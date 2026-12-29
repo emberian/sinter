@@ -933,6 +933,27 @@ theorem casesBorrowedField_ok :
       { cells := #[.live 1 (.ctor 1 [.scalar 42]), .free], freshAllocs := 2, freeCount := 1 }) :=
   ⟨rfl, rfl, rfl⟩
 
+/-- Verifies that the production `Anf.perceusCompileModule` pass ITSELF (not just `elabPerceusSafe`)
+    satisfies `checkPerceusModule` and exact leak-free `evalRcExp` on all three Round-1 Perceus fixes:
+    (5a) borrowed tail-call demotion, (5b) outer owned capture across `.jp`/`.jmp`, and
+    (5c) non-reset boxed `.cases` live-field `dup` before scrutinee consumption! -/
+theorem perceusCompileModule_passes_all_three_rc_fixes :
+    let rA := perceusCompileModule tailCallBorrowMod
+    let rB := perceusCompileModule jpFreeOwnedMod
+    let rC := perceusCompileModule casesBorrowedFieldUafMod
+    checkPerceusModule tailCallBorrowMod rA = true ∧
+    evalRcExp 48 rA.funcs {} { owned := [(1, .scalar 42), (2, .scalar 99)] } [] rA.funcs[rA.entryFunc]!.body =
+      .ok (.scalar 42, {}) ∧
+    checkPerceusModule jpFreeOwnedMod rB = true ∧
+    evalRcExp 48 rB.funcs {} { owned := [(0, .scalar 37)] } [] rB.funcs[rB.entryFunc]!.body =
+      .ok (.scalar 42, {}) ∧
+    checkPerceusModule casesBorrowedFieldUafMod rC = true ∧
+    evalRcExp 48 rC.funcs {} {} [] rC.funcs[rC.entryFunc]!.body = .ok (.ptr 0,
+      { cells := #[.live 1 (.ctor 1 [.scalar 42]), .free], freshAllocs := 2, freeCount := 1 }) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms perceusCompileModule_passes_all_three_rc_fixes
+
 def triple (b : AnfExp) : AnfModule :=
   { funcs := [{ name := "triple", params := [(0,.owned), (1,.owned), (2,.owned)], body := b }] }
 

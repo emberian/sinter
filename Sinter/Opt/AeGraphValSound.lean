@@ -20,15 +20,36 @@ def upperWordExample : SinterModule :=
       .fpSimd FpSimdOp.v128Extract64.code 4 3 noReg noReg 1,
       .ret .i64 4 1] #[0]] }
 
-/-- `#tooth`: the original validator accepts a change observable via extract. -/
-theorem tooth_accepted_upper_word :
-    checkAeRewrite upperWordExample (optimizeAeGraph upperWordExample).1
-      (optimizeAeGraph upperWordExample).2 = true ∧
-    evalModule 4 upperWordExample [7] #[] = some (.returned 0 #[] []) ∧
-    evalModule 4 (optimizeAeGraph upperWordExample).1 [7] #[] = some (.returned 7 #[] []) :=
-  ⟨rfl, rfl, rfl⟩
+/-- Mutated unsound candidate that rewrites `.aluImm .add64 3 2 0` to `.mov .i64 3 2`,
+    corrupting `regsHi[3]` from `0` to `regsHi[2] = 7`. -/
+def upperWordBuggyOpt : SinterModule :=
+  { entryFunc := 0, funcs := #[SinterFunc.ofSlots "upper_word" 1 .i64
+    #[.i64, .tok, .i64, .i64, .i64]
+    #[{ startOp := 0, endOp := 4, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.fpSimd FpSimdOp.v128FromPair64.code 2 0 0 noReg 0,
+      .mov .i64 3 2,
+      .fpSimd FpSimdOp.v128Extract64.code 4 3 noReg noReg 1,
+      .ret .i64 4 1] #[0]] }
 
-#trjitt_verify_axioms tooth_accepted_upper_word
+def upperWordBuggyTrace : AeModTrace :=
+  { funcs := #[{ steps := #[.id, .alg .add64ZeroR, .id, .id] }] }
+
+/-- `#tooth`: `checkAeRewrite` rejects the upper-word-corrupting move rewrite,
+    while `optimizeAeGraph` preserves exact semantics (`0` returned, not `7`). -/
+theorem tooth_upper_word_mov_refused :
+    checkAeRewrite upperWordExample upperWordBuggyOpt upperWordBuggyTrace = false ∧
+    evalModule 4 upperWordExample [7] #[] = some (.returned 0 #[] []) ∧
+    evalModule 4 upperWordBuggyOpt [7] #[] = some (.returned 7 #[] []) ∧
+    evalModule 4 (optimizeAeGraph upperWordExample).1 [7] #[] = some (.returned 0 #[] []) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms tooth_upper_word_mov_refused
+
+theorem evalAlu_or64_zero_left (x : UInt64) : evalAlu .or64 0 x = some x := by
+  unfold evalAlu; dsimp only
+  congr 1
+  apply UInt64.eq_of_toBitVec_eq
+  simp
 
 theorem evalAlu_shl64_zero (x : UInt64) : evalAlu .shl64 x 0 = some x := by
   simp [evalAlu]
@@ -180,7 +201,7 @@ def simplify (op : AluOp) (x y : Expr) : Expr :=
     match y with
     | .num m => mask x m
     | _ => .bin op x y
-  | .or64 => if x = y then x else .bin op x y
+  | .or64 => if x = y then x else if y = .num 0 then x else if x = .num 0 then y else .bin op x y
   | .xor64 => if x = y then .num 0 else if y = .num 0 then x else .bin op x y
   | .mul64 => if y = .num 1 then x else if x = .num 1 then y else
     if y = .num 0 then .num 0 else .bin op x y
@@ -199,7 +220,8 @@ theorem simplify_sound (ρ : Base) (op : AluOp) (x y : Expr) (a b : UInt64)
     subst_vars
     simp_all [mask_sound, eval, val, alu, evalAlu_add64_zero_right, evalAlu_add64_zero_left,
       evalAlu_sub64_zero, evalAlu_sub64_self, evalAlu_and64_self, evalAlu_and64_zero,
-      evalAlu_or64_self, evalAlu_xor64_zero, evalAlu_xor64_self, evalAlu_mul64_zero_right,
+      evalAlu_or64_self, evalAlu_or64_zero, evalAlu_or64_zero_left,
+      evalAlu_xor64_zero, evalAlu_xor64_self, evalAlu_mul64_zero_right,
       evalAlu_mul64_one_right, evalAlu_mul64_one_left, evalAlu_shl64_zero, evalAlu_lshr64_zero]
 
 def norm (op : AluOp) (x y : Expr) : Expr :=
@@ -443,14 +465,24 @@ theorem high_of_holds {ρ : Base} {t : Table} {r u u' : Words} {scalar : Bool}
   rw [clean hs i] at hi
   exact (Except.ok.inj hi).symm
 
-theorem restart {scalar : Bool} {u u' : Words} (r : Words) (a : Memory)
-    (h : High scalar u u') :
-    Holds ⟨r,u,a⟩ (empty scalar) r u ∧ Holds ⟨r,u,a⟩ (empty scalar) r u' := by
-  constructor <;> intro i <;> refine ⟨rfl, ?_⟩ <;> cases scalar
-  · rfl
-  · exact congrArg Except.ok ((h i).2 rfl).symm
-  · exact congrArg Except.ok (h i).1
-  · exact congrArg Except.ok (((h i).2 rfl).symm.trans (h i).1)
+abbrev BlockFacts := ConstMap × MaskMap
+
+def startTable (entry : Bool) (fs : BlockFacts) : Table :=
+  ⟨fun i =>
+    match fs.1.find? (fun p => p.1 == i) with
+    | some (_, v) => .num v
+    | none =>
+      match fs.2.find? (fun p => p.1 == i) with
+      | some (_, b, m) => .bin .and64 (.input b false) (.num (signImm m))
+      | none => .input i false,
+   fun i => if entry then .num 0 else .input i true⟩
+
+def FactsHoldWords (fs : BlockFacts) (r : Words) : Prop :=
+  (∀ kv ∈ fs.1, rd r kv.1 = kv.2) ∧
+  (∀ kbm ∈ fs.2, rd r kbm.1 = rd r kbm.2.1 &&& signImm kbm.2.2)
+
+theorem factsHold_empty (r : Words) : FactsHoldWords ([], []) r :=
+  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩
 
 theorem bind_size (r : Words) (ds : List VReg) (vs : List UInt64) :
     (bind r ds vs).size = r.size := by
@@ -484,18 +516,132 @@ theorem high_copy {scalar : Bool} {u u' : Words} (h : High scalar u u')
       · exact h z
       · exact hv i
 
-def edgeOk (f g : SinterFunc) (scalar : Bool) (e : Edge) : Bool :=
+theorem restartFacts {scalar : Bool} {u u' : Words} {fs : BlockFacts} (r : Words) (a : Memory)
+    (h : High scalar u u') (hf : FactsHoldWords fs r) :
+    Holds ⟨r,u,a⟩ (startTable scalar fs) r u ∧ Holds ⟨r,u,a⟩ (startTable scalar fs) r u' := by
+  have loOk (i : VReg) : eval ⟨r,u,a⟩ ((startTable scalar fs).lo i) = .ok (rd r i) := by
+    unfold startTable
+    dsimp only
+    cases h1 : fs.1.find? (fun p => p.1 == i) with
+    | some kv =>
+      have hm := List.mem_of_find?_eq_some h1
+      have hs : kv.1 = i := by have := List.find?_some h1; simpa using this
+      have eq := hf.1 kv hm
+      rw [hs] at eq
+      simp [eval, eq]
+    | none =>
+      cases h2 : fs.2.find? (fun p => p.1 == i) with
+      | some kbm =>
+        have hm := List.mem_of_find?_eq_some h2
+        have hs : kbm.1 = i := by have := List.find?_some h2; simpa using this
+        have eq := hf.2 kbm hm
+        rw [hs] at eq
+        simp [eval, val, alu, evalAlu, eq]
+      | none => rfl
+  constructor <;> intro i <;> refine ⟨loOk i, ?_⟩ <;> cases scalar
+  · rfl
+  · exact congrArg Except.ok ((h i).2 rfl).symm
+  · exact congrArg Except.ok (h i).1
+  · exact congrArg Except.ok (((h i).2 rfl).symm.trans (h i).1)
+
+def postEdge (lo : VReg → Expr) (ys xs : List VReg) : VReg → Expr :=
+  (ys.zip xs).foldl (fun f (d, x) i => if d = i then lo x else f i) lo
+
+theorem postEdge_holds {ρ : Base} {lo : VReg → Expr} {r : Words}
+    (hlo : ∀ i, eval ρ (lo i) = .ok (rd r i))
+    (ys xs : List VReg) (valid : ∀ d ∈ ys, d.toNat < r.size) :
+    ∀ i, eval ρ (postEdge lo ys xs i) = .ok (rd (bind r ys (xs.map (rd r))) i) := by
+  suffices aux : ∀ (ds zs : List VReg) (f : VReg → Expr) (cur : Words),
+      cur.size = r.size →
+      (∀ i, eval ρ (f i) = .ok (rd cur i)) →
+      (∀ d ∈ ds, d.toNat < r.size) →
+      ∀ i, eval ρ ((ds.zip zs).foldl (fun g (d, x) j => if d = j then lo x else g j) f i) =
+           .ok (rd (bind cur ds (zs.map (rd r))) i) from
+    aux ys xs lo r rfl hlo valid
+  intro ds
+  induction ds with
+  | nil => exact fun _ _ _ _ hf _ i => hf i
+  | cons d ds ih =>
+    intro zs f cur hsz hf hd i
+    cases zs with
+    | nil => exact hf i
+    | cons z zs =>
+      have hd0 : d.toNat < cur.size := hsz ▸ hd d (by simp)
+      refine ih zs (fun j => if d = j then lo z else f j) (wr cur d (rd r z))
+        ((wr_size ..).trans hsz) (fun j => ?_) (fun x hx => hd x (List.mem_cons_of_mem d hx)) i
+      rw [rd_wr _ _ _ _ hd0]
+      split
+      · exact hlo z
+      · exact hf j
+
+def factsCheck (lo : VReg → Expr) (fs : BlockFacts) : Bool :=
+  fs.1.all (fun (k, v) => decide (lo k = .num v)) &&
+  fs.2.all (fun (k, b, m) =>
+    decide (lo k = .bin .and64 (lo b) (.num (signImm m)) ∨
+            lo k = mask (lo b) (signImm m)))
+
+theorem factsCheck_sound {ρ : Base} {lo : VReg → Expr} {r : Words} {fs : BlockFacts}
+    (hlo : ∀ i, eval ρ (lo i) = .ok (rd r i))
+    (hok : factsCheck lo fs = true) :
+    FactsHoldWords fs r := by
+  simp only [factsCheck, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hok
+  constructor
+  · intro kv hmem
+    have h1 := hok.1 kv hmem
+    have e1 := hlo kv.1
+    rw [h1] at e1
+    exact (Except.ok.inj e1).symm
+  · intro kbm hmem
+    have h2 := hok.2 kbm hmem
+    have e1 := hlo kbm.1
+    have eb := hlo kbm.2.1
+    rcases h2 with hbin | hmsk
+    · rw [hbin, eval, eb] at e1
+      exact (Except.ok.inj e1).symm
+    · rw [hmsk, mask_sound, eb] at e1
+      exact (Except.ok.inj e1).symm
+
+def filterFacts (lo : VReg → Expr) (fs : BlockFacts) : BlockFacts :=
+  (fs.1.filter (fun (k, v) => decide (lo k = .num v)),
+   fs.2.filter (fun (k, b, m) =>
+     decide (lo k = .bin .and64 (lo b) (.num (signImm m)) ∨
+             lo k = mask (lo b) (signImm m))))
+
+theorem filterFacts_sound {ρ : Base} {lo : VReg → Expr} {r : Words} {fs : BlockFacts}
+    (hlo : ∀ i, eval ρ (lo i) = .ok (rd r i)) :
+    FactsHoldWords (filterFacts lo fs) r := by
+  apply factsCheck_sound hlo
+  simp only [factsCheck, filterFacts, Bool.and_eq_true, List.all_eq_true, List.mem_filter]
+  exact ⟨fun _ h => h.2, fun _ h => h.2⟩
+
+def trackFacts (fs : BlockFacts) (s : SinterSlot) (d : VReg) (x : Expr) : BlockFacts :=
+  let cs0 := fs.1.filter (fun p => p.1 != d)
+  let ms0 := fs.2.filter (fun p => p.1 != d && p.2.1 != d)
+  match x with
+  | .num v => ((d, v) :: cs0, ms0)
+  | _ =>
+    match s with
+    | .aluImm .and64 _ base m =>
+      if (cs0.find? (fun p => p.1 == base)).isNone && (ms0.find? (fun p => p.1 == base)).isNone then
+        (cs0, (d, base, m) :: ms0)
+      else (cs0, ms0)
+    | _ => (cs0, ms0)
+
+def edgeOk (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts) (t : Table) (e : Edge) : Bool :=
   let (b,o,c) := e
   if hf : b.toNat < f.blocks.size then
     if hg : b.toNat < g.blocks.size then
-      let p := f.blocks[b.toNat]
-      let q := g.blocks[b.toNat]
-      match f.getArgs o c, f.getArgs p.paramsOff p.paramsCnt with
-      | some xs, some ys =>
-        (scalar || b != 0) && p.startOp == q.startOp &&
-          g.getArgs o c == some xs && g.getArgs q.paramsOff q.paramsCnt == some ys &&
-          ys.all (·.toNat < f.numRegs.toNat)
-      | _, _ => false
+      if hh : b.toNat < hints.size then
+        let p := f.blocks[b.toNat]
+        let q := g.blocks[b.toNat]
+        match f.getArgs o c, f.getArgs p.paramsOff p.paramsCnt with
+        | some xs, some ys =>
+          (scalar || b != 0) && p.startOp == q.startOp &&
+            g.getArgs o c == some xs && g.getArgs q.paramsOff q.paramsCnt == some ys &&
+            ys.all (·.toNat < f.numRegs.toNat) &&
+            factsCheck (postEdge t.lo ys xs) hints[b.toNat]
+        | _, _ => false
+      else false
     else false
   else false
 
@@ -505,7 +651,8 @@ def moveOk (t : Table) (s : SinterSlot) : SinterSlot → Bool
   | .mov .i64 d x => slotEq s (.mov .i64 d x) || decide (t.hi x = .num 0)
   | _ => true
 
-def checkBlock (f g : SinterFunc) (scalar : Bool) : Nat → UInt32 → Table → Bool
+def checkBlock (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
+    (fs : BlockFacts) : Nat → UInt32 → Table → Bool
   | 0, _, _ => false
   | k+1, pc, t =>
     match f.getSlot? pc.toNat, g.getSlot? pc.toNat with
@@ -516,26 +663,39 @@ def checkBlock (f g : SinterFunc) (scalar : Bool) : Nat → UInt32 → Table →
           match a with
           | .set d x y =>
             d.toNat < f.numRegs.toNat && (!scalar || decide (y = .num 0)) &&
-              checkBlock f g scalar k (pc+1) (t.put d x y)
-          | .store .. => checkBlock f g scalar k (pc+1) (empty scalar)
-          | .observe .. => checkBlock f g scalar k (pc+1) t
-          | .branch _ yes no => edgeOk f g scalar yes && edgeOk f g scalar no
+              checkBlock f g scalar hints (trackFacts fs s d x) k (pc+1) (t.put d x y)
+          | .store .. =>
+            let fs' := filterFacts t.lo fs
+            checkBlock f g scalar hints fs' k (pc+1) (startTable scalar fs')
+          | .observe .. => checkBlock f g scalar hints fs k (pc+1) t
+          | .branch _ yes no =>
+            edgeOk f g scalar hints t yes && edgeOk f g scalar hints t no
           | .ret .. | .trap .. => true
       | _, _ => false
     | _, _ => false
 
-def checkBlocks (f g : SinterFunc) (scalar : Bool) : Bool :=
+def checkBlocks (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts) : Bool :=
+  hints.size == f.blocks.size &&
+  (match hints[0]? with | some ([], []) => true | _ => false) &&
   (List.range f.blocks.size).all fun i =>
     if h : i < f.blocks.size then
-      let b := f.blocks[i]
-      checkBlock f g scalar (b.endOp.toNat - b.startOp.toNat) b.startOp (empty (scalar || i == 0))
+      if hh : i < hints.size then
+        let b := f.blocks[i]
+        let fs := hints[i]
+        checkBlock f g scalar hints fs (b.endOp.toNat - b.startOp.toNat) b.startOp
+          (startTable (scalar || i == 0) fs)
+      else false
     else false
 
-theorem at_block {f g : SinterFunc} {scalar : Bool} (ok : checkBlocks f g scalar = true)
-    (i : Nat) (h : i < f.blocks.size) :
-    ∃ k, checkBlock f g scalar k f.blocks[i].startOp (empty (scalar || i == 0)) = true := by
-  have hi := List.all_eq_true.mp ok i (List.mem_range.mpr h)
-  simp only [h, ↓reduceDIte] at hi
+theorem at_block {f g : SinterFunc} {scalar : Bool} {hints : Array BlockFacts}
+    (ok : checkBlocks f g scalar hints = true)
+    (i : Nat) (h : i < f.blocks.size) (hh : i < hints.size) :
+    ∃ k, checkBlock f g scalar hints hints[i] k f.blocks[i].startOp
+      (startTable (scalar || i == 0) hints[i]) = true := by
+  unfold checkBlocks at ok
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at ok
+  have hi := ok.2 i (List.mem_range.mpr h)
+  simp only [h, hh, ↓reduceDIte] at hi
   exact ⟨_,hi⟩
 
 def resume (m : SinterModule) (fuel : Nat) : Option StepOutcome → Option StepOutcome
@@ -543,19 +703,22 @@ def resume (m : SinterModule) (fuel : Nat) : Option StepOutcome → Option StepO
   | some (.next st) => runSteps fuel m st
   | some done => some done
 
-def Sim (m n : SinterModule) (f g : SinterFunc) (scalar : Bool) (fuel : Nat) : Prop :=
+def Sim (m n : SinterModule) (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
+    (fuel : Nat) : Prop :=
   ∀ (b : UInt16) (pc : UInt32) (r u u' : Words) (ρ : Base) (t : Table)
-    (sn : List ObserveSnap) (k : Nat),
+    (fs : BlockFacts) (sn : List ObserveSnap) (k : Nat),
     b.toNat < f.blocks.size → b.toNat < g.blocks.size → r.size = f.numRegs.toNat →
     Clean scalar t → Holds ρ t r u → Holds ρ t r u' →
-    checkBlock f g scalar k pc t = true →
+    checkBlock f g scalar hints fs k pc t = true →
     runSteps fuel n (state n b pc r u' ρ.mem sn) = runSteps fuel m (state m b pc r u ρ.mem sn)
 
-theorem jump_sound {m n : SinterModule} {f g : SinterFunc} {scalar : Bool} {fuel : Nat}
-    (all : checkBlocks f g scalar = true) (ih : Sim m n f g scalar fuel)
-    (r u u' : Words) (a : Memory) (sn : List ObserveSnap) (edge : Edge)
-    (sz : r.size = f.numRegs.toNat) (hu : High scalar u u') (he : edgeOk f g scalar edge = true) :
-    resume n fuel (jump n g r u' a sn edge) = resume m fuel (jump m f r u a sn edge) := by
+theorem jump_sound {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
+    {hints : Array BlockFacts} {fuel : Nat}
+    (all : checkBlocks f g scalar hints = true) (ih : Sim m n f g scalar hints fuel)
+    {ρ : Base} {t : Table} (r u u' : Words) (sn : List ObserveSnap) (edge : Edge)
+    (sz : r.size = f.numRegs.toNat) (ht : Holds ρ t r u)
+    (hu : High scalar u u') (he : edgeOk f g scalar hints t edge = true) :
+    resume n fuel (jump n g r u' ρ.mem sn edge) = resume m fuel (jump m f r u ρ.mem sn edge) := by
   rcases edge with ⟨b,o,c⟩
   unfold edgeOk at he
   dsimp only at he
@@ -564,11 +727,13 @@ theorem jump_sound {m n : SinterModule} {f g : SinterFunc} {scalar : Bool} {fuel
   split at he <;> try contradiction
   rename_i hg
   split at he <;> try contradiction
+  rename_i hh
+  split at he <;> try contradiction
   rename_i xs ys hx hy
   simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at he
-  obtain ⟨⟨⟨⟨hb,pc⟩,hx'⟩,hy'⟩,valid⟩ := he
+  obtain ⟨⟨⟨⟨⟨hb,pc⟩,hx'⟩,hy'⟩,valid⟩,hfc⟩ := he
   simp only [jump, hf, hg, ↓reduceDIte, hx, hy, hx', hy', ← pc, resume]
-  obtain ⟨k,hk⟩ := at_block all b.toNat hf
+  obtain ⟨k,hk⟩ := at_block all b.toNat hf hh
   have start : (scalar || b.toNat == 0) = scalar := by
     cases scalar
     · simp at hb
@@ -577,18 +742,23 @@ theorem jump_sound {m n : SinterModule} {f g : SinterFunc} {scalar : Bool} {fuel
     · rfl
   rw [start] at hk
   have copy := high_copy hu r.size ys xs (by rw [sz]; exact valid)
-  obtain ⟨h,h'⟩ := restart (bind r ys (xs.map (rd r))) a copy
-  exact ih b _ _ _ _ _ _ sn k hf hg ((bind_size ..).trans sz)
-    (by intro hs i; simp [empty,hs]) h h' hk
+  have postH := postEdge_holds (fun i => (ht i).1) ys xs (by rw [sz]; exact valid)
+  have hfacts := factsCheck_sound postH hfc
+  obtain ⟨h,h'⟩ := restartFacts (bind r ys (xs.map (rd r))) ρ.mem copy hfacts
+  exact ih b _ _ _ _ ⟨bind r ys (xs.map (rd r)), bindHi r.size u ys (xs.map (rd u)), ρ.mem⟩
+    (startTable scalar hints[b.toNat]) hints[b.toNat] sn k
+    hf hg ((bind_size ..).trans sz)
+    (by intro hs i; simp [startTable,hs]) h h' hk
 
 theorem lockstep {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
+    {hints : Array BlockFacts}
     (hm : Entry m f) (hn : Entry n g) (idEq : n.entryFunc = m.entryFunc)
-    (all : checkBlocks f g scalar = true) (fuel : Nat) :
-    Sim m n f g scalar fuel := by
+    (all : checkBlocks f g scalar hints = true) (fuel : Nat) :
+    Sim m n f g scalar hints fuel := by
   induction fuel with
   | zero => unfold Sim; intros; rfl
   | succ fuel ih =>
-    intro b pc r u u' ρ t sn k hf hg sz clean h h' ok
+    intro b pc r u u' ρ t fs sn k hf hg sz clean h h' ok
     cases k with
     | zero => contradiction
     | succ k =>
@@ -623,12 +793,12 @@ theorem lockstep {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
           cases ey : eval ρ y with
           | error => rfl
           | ok v =>
-            exact ih b (pc+1) _ _ _ ρ _ sn k hf hg ((wr_size ..).trans sz) clean'
+            exact ih b (pc+1) _ _ _ ρ _ _ sn k hf hg ((wr_size ..).trans sz) clean'
               (holds_put ρ t r u d x y a v _ h hd ex ey (keep_hi ha))
               (holds_put ρ t r u' d x y a v _ h' hd ex ey (keep_hi ha')) cont
       | observe id =>
         simp only [perform, idEq, resume]
-        exact ih b (pc+1) r u u' ρ t _ k hf hg sz clean h h' next
+        exact ih b (pc+1) r u u' ρ t fs _ k hf hg sz clean h h' next
       | store w v idx lo hi off =>
         simp only [perform]
         split
@@ -638,32 +808,112 @@ theorem lockstep {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
           let x := val (eval ρ lo)
           let v' := if w == .w128 then view.writeMasked128 i off x (val (eval ρ hi))
                     else view.writeMasked w i off x
-          obtain ⟨hr,hr'⟩ := restart r (ρ.mem.set! v.toNat v') hh
-          exact ih b (pc+1) r u u' _ _ sn k hf hg sz (by intro sc j; simp [empty,sc]) hr hr' next
+          have hfs' := filterFacts_sound (fs := fs) (fun j => (h j).1)
+          obtain ⟨hr,hr'⟩ := restartFacts r (ρ.mem.set! v.toNat v') hh hfs'
+          exact ih b (pc+1) r u u' _ _ _ sn k hf hg sz
+            (by intro sc j; simp [startTable,sc]) hr hr' next
         · rfl
       | branch c yes no =>
         obtain ⟨ht,hf'⟩ := Bool.and_eq_true_iff.mp next
         simp only [perform]
         split
-        · exact jump_sound all ih r u u' ρ.mem sn yes sz (high_of_holds clean h h') ht
-        · exact jump_sound all ih r u u' ρ.mem sn no sz (high_of_holds clean h h') hf'
+        · exact jump_sound all ih r u u' sn yes sz h (high_of_holds clean h h') ht
+        · exact jump_sound all ih r u u' sn no sz h (high_of_holds clean h h') hf'
 
 #trjitt_verify_axioms high_of_holds
-#trjitt_verify_axioms restart
+#trjitt_verify_axioms restartFacts
+#trjitt_verify_axioms postEdge_holds
+#trjitt_verify_axioms factsCheck_sound
+#trjitt_verify_axioms filterFacts_sound
 #trjitt_verify_axioms bind_size
 #trjitt_verify_axioms high_copy
 #trjitt_verify_axioms at_block
 #trjitt_verify_axioms jump_sound
 #trjitt_verify_axioms lockstep
 
+/-- Untrusted dominator-based entry-fact hint generator for `Strict.checkEntry`.
+    Soundness of `checkEntry` does NOT depend on this function's correctness! -/
+def inferBlockFacts (fn : SinterFunc) : Array BlockFacts :=
+  match splitBlockSlices fn with
+  | none => Array.replicate fn.blocks.size ([], [])
+  | some bSlices =>
+    let dom := computeDomInfoFromSlices fn.blocks.size bSlices
+    let (entryHints, _) := (List.range fn.blocks.size).foldl
+      (init := ((Array.empty : Array BlockFacts), (Array.empty : Array BlockFacts)))
+      fun (hintsAcc, exitAcc) bi =>
+        let blk := fn.blocks[bi]!
+        let params := if blk.paramsCnt == 0 then [] else (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+        let (cs0, ms0) : BlockFacts :=
+          if bi == 0 then ([], [])
+          else
+            match dom.domParent[bi]! with
+            | none => ([], [])
+            | some d =>
+              let (dCs, dMs) := exitAcc[d]!
+              let baseCs := if params.isEmpty then dCs else dCs.filter fun (r, _) => !params.contains r
+              let baseMs := if params.isEmpty then dMs else dMs.filter fun (r, b, _) => !params.contains r && !params.contains b
+              match dom.singleFwd[bi]! with
+              | some (_, aOff, aCnt) =>
+                if params.isEmpty || aCnt == 0 then (baseCs, baseMs)
+                else
+                  let actuals := (fn.getArgs aOff aCnt).getD []
+                  (params.zip actuals).foldl (init := (baseCs, baseMs)) fun (cs, ms) (formal, actual) =>
+                    match dCs.find? (fun p => p.1 == actual) with
+                    | some (_, v) => ((formal, v) :: cs, ms)
+                    | none =>
+                      match dMs.find? (fun p => p.1 == actual) with
+                      | some (_, base, m) =>
+                        if !params.contains base && (cs.find? (fun p => p.1 == base)).isNone &&
+                           (ms.find? (fun p => p.1 == base)).isNone then
+                          (cs, (formal, base, m) :: ms)
+                        else (cs, ms)
+                      | none => (cs, ms)
+              | none => (baseCs, baseMs)
+        let (csEnd, msEnd) := (bSlices[bi]!).foldl (init := (cs0, ms0)) fun (cs, ms) sl =>
+          match sl with
+          | .const64 .i64 d imm => ((d, imm) :: cs, ms)
+          | .aluImm .and64 d s1 imm =>
+            match cs.find? (fun p => p.1 == s1) with
+            | some (_, v1) => ((d, v1 &&& signImm imm) :: cs, ms)
+            | none =>
+              match ms.find? (fun p => p.1 == s1) with
+              | some (_, b, m1) => (cs, (d, b, m1 &&& imm) :: ms)
+              | none => (cs, (d, s1, imm) :: ms)
+          | .alu op d s1 s2 =>
+            match cs.find? (fun p => p.1 == s1), cs.find? (fun p => p.1 == s2) with
+            | some (_, v1), some (_, v2) =>
+              match evalAlu op v1 v2 with
+              | some res => ((d, res) :: cs, ms)
+              | none => (cs, ms)
+            | _, _ => (cs, ms)
+          | .aluImm op d s1 imm =>
+            match cs.find? (fun p => p.1 == s1) with
+            | some (_, v1) =>
+              match evalAlu op v1 (signImm imm) with
+              | some res => ((d, res) :: cs, ms)
+              | none => (cs, ms)
+            | none => (cs, ms)
+          | .mov .i64 d s =>
+            let cs' := match cs.find? (fun p => p.1 == s) with
+              | some (_, v) => (d, v) :: cs | none => cs
+            let ms' := match ms.find? (fun p => p.1 == s) with
+              | some (_, b, m) => (d, b, m) :: ms | none => ms
+            (cs', ms')
+          | _ => (cs, ms)
+        (hintsAcc.push (cs0, ms0), exitAcc.push (csEnd, msEnd))
+    entryHints
+
 def checkEntry (f g : SinterFunc) : Bool :=
   if hf : 0 < f.blocks.size then
     if hg : 0 < g.blocks.size then
       let b := f.blocks[0]
       let c := g.blocks[0]
+      let hints := inferBlockFacts f
+      let emptyHints := Array.replicate f.blocks.size ([], [])
       f.numRegs == g.numRegs && b.startOp == c.startOp &&
         f.getArgs b.paramsOff b.paramsCnt == g.getArgs c.paramsOff c.paramsCnt &&
-        (checkBlocks f g true || checkBlocks f g false)
+        (checkBlocks f g true hints || checkBlocks f g false hints ||
+         checkBlocks f g true emptyHints || checkBlocks f g false emptyHints)
     else false
   else false
 
@@ -678,10 +928,27 @@ theorem entry_sound {m n : SinterModule} {f g : SinterFunc}
   rename_i hg
   simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true] at ok
   obtain ⟨⟨⟨sz,pc⟩,params⟩,either⟩ := ok
-  obtain ⟨scalar,all⟩ : ∃ scalar, checkBlocks f g scalar = true :=
-    either.elim (fun h => ⟨true,h⟩) (fun h => ⟨false,h⟩)
-  obtain ⟨k,hk⟩ := at_block all 0 hf
-  simp only [beq_self_eq_true, Bool.or_true] at hk
+  obtain ⟨scalar,hints,all⟩ : ∃ scalar hints, checkBlocks f g scalar hints = true := by
+    rcases either with ((h | h) | h) | h
+    · exact ⟨true, _, h⟩
+    · exact ⟨false, _, h⟩
+    · exact ⟨true, _, h⟩
+    · exact ⟨false, _, h⟩
+  have hszHints : hints.size = f.blocks.size := by
+    unfold checkBlocks at all
+    simp only [Bool.and_eq_true, beq_iff_eq] at all
+    exact all.1.1
+  have h0Hints : hints[0]'(by omega) = ([], []) := by
+    unfold checkBlocks at all
+    simp only [Bool.and_eq_true] at all
+    have h0 := all.1.2
+    have hget : hints[0]? = some (hints[0]'(by omega)) := Array.getElem?_eq_getElem (by omega)
+    rw [hget] at h0
+    rcases heq : hints[0]'(by omega) with ⟨cs, ms⟩
+    cases cs <;> cases ms <;> simp [heq] at h0
+    rfl
+  obtain ⟨k,hk⟩ := at_block all 0 hf (by omega)
+  simp only [beq_self_eq_true, Bool.or_true, h0Hints] at hk
   obtain ⟨hm₀,hm₁⟩ := hm
   obtain ⟨hn₀,hn₁⟩ := hn
   simp only [evalModule, hm₀, hn₀, hm₁, hn₁, hf, hg, ↓reduceDIte, ← sz, ← pc, ← params]
@@ -691,12 +958,13 @@ theorem entry_sound {m n : SinterModule} {f g : SinterFunc}
     by_cases arity : (xs.length == args.length) = true <;>
       simp only [arity, Bool.false_eq_true, ↓reduceIte]
     · let r := bind (Array.replicate f.numRegs.toNat 0) xs args
-      have h : Holds ⟨r,#[],a⟩ (empty true) r #[] := by
+      have h : Holds ⟨r,#[],a⟩ (startTable true ([], [])) r #[] := by
         intro i
         refine ⟨rfl, ?_⟩
-        simp [empty,eval,rd]
+        simp [startTable,eval,rd]
       exact lockstep ⟨hm₀,hm₁⟩ ⟨hn₀,hn₁⟩ idEq all fuel 0 _ r #[] #[] ⟨r,#[],a⟩
-        (empty true) [] k hf hg (by simp [r,bind_size]) (by intro _ i; rfl) h h hk
+        (startTable true ([], [])) ([], []) [] k hf hg (by simp [r,bind_size])
+        (by intro _ i; rfl) h h hk
 
 #trjitt_verify_axioms entry_sound
 
@@ -731,8 +999,31 @@ theorem checkAeRewrite_evalModule_sound (src opt : SinterModule) (trace : AeModT
 #trjitt_verify_axioms checkAeRewrite_evalModule_sound
 
 theorem tooth_strict_upper_word_refused :
+    checkAeRewriteStrict upperWordExample upperWordBuggyOpt upperWordBuggyTrace = false := by
+  decide +kernel
+
+theorem upperWordExample_opt_strict :
     checkAeRewriteStrict upperWordExample (optimizeAeGraph upperWordExample).1
-      (optimizeAeGraph upperWordExample).2 = false := by decide +kernel
+      (optimizeAeGraph upperWordExample).2 = true := by decide +kernel
+
+theorem upperWordExample_universal_equiv (fuel : Nat) (x : UInt64) (a : Array ArenaView) :
+    evalModule fuel (optimizeAeGraph upperWordExample).1 [x] a =
+    evalModule fuel upperWordExample [x] a :=
+  checkAeRewrite_evalModule_sound _ _ _ _ _ _ upperWordExample_opt_strict
+
+theorem sampleDomPropMod_strict :
+    checkAeRewriteStrict sampleDomPropMod (optimizeAeGraph sampleDomPropMod).1
+      (optimizeAeGraph sampleDomPropMod).2 = true := by decide +kernel
+
+theorem sampleDomPropMod_universal_equiv (fuel : Nat) (x : UInt64) (a : Array ArenaView) :
+    evalModule fuel (optimizeAeGraph sampleDomPropMod).1 [x] a =
+    evalModule fuel sampleDomPropMod [x] a :=
+  checkAeRewrite_evalModule_sound _ _ _ _ _ _ sampleDomPropMod_strict
+
+#trjitt_verify_axioms upperWordExample_opt_strict
+#trjitt_verify_axioms upperWordExample_universal_equiv
+#trjitt_verify_axioms sampleDomPropMod_strict
+#trjitt_verify_axioms sampleDomPropMod_universal_equiv
 
 theorem sampleAeSrcMod_strict :
     checkAeRewriteStrict sampleAeSrcMod (optimizeAeGraph sampleAeSrcMod).1
