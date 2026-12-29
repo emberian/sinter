@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Perceus.UnboxContify
 import Mach.Frontend.LeanExpr
 import Mach.Cert.CheckNative
@@ -102,8 +102,8 @@ def smallOlean : ByteArray :=
   ⟨⟨(encodeOleanV4Header smallHeader).data.toList ++
     [0,0,0,0,8,0,0,1, 0,0,0,0,8,0,0,2]⟩⟩
 
-example : smallHeader.valid = true := by decide +kernel
-example : validateOleanV4 smallOlean = some (smallHeader,⟨0,8,0,2⟩) := by decide +kernel
+private theorem smallHeader_valid : smallHeader.valid = true := by decide +kernel
+private theorem smallOlean_valid : validateOleanV4 smallOlean = some (smallHeader,⟨0,8,0,2⟩) := by decide +kernel
 
 theorem checkCompactPtr_in_bounds (h : OleanV4Header) (p : UInt64)
     (hp : checkCompactPtr h p = true) :
@@ -164,6 +164,13 @@ theorem parseOleanV4Header_valid {bin : ByteArray} {h : OleanV4Header}
   have hv := (Option.filter_eq_some_iff.mp hp).2
   exact ⟨hv,(Bool.and_eq_true _ _ |>.mp hv).2⟩
 
+#trjitt_verify_axioms smallHeader_valid
+#trjitt_verify_axioms smallOlean_valid
+#trjitt_verify_axioms halves
+#trjitt_verify_axioms read_pair
+#trjitt_verify_axioms read_word
+#trjitt_verify_axioms read_last
+#trjitt_verify_axioms split_bytes
 #trjitt_verify_axioms parseOleanV4Header_valid
 
 #trjitt_verify_axioms parseOleanV4Header_encodeOleanV4Header
@@ -622,6 +629,32 @@ private theorem rebuild_parts (n : KName) : rebuild (parts n) = n := by
   unfold rebuild
   induction n <;> simp_all [parts]
 
+#trjitt_verify_axioms digit_nibble
+#trjitt_verify_axioms read_extra
+#trjitt_verify_axioms hex_ok
+#trjitt_verify_axioms escape_ok
+#trjitt_verify_axioms char_ok
+#trjitt_verify_axioms hex_stop
+#trjitt_verify_axioms no_escape
+#trjitt_verify_axioms clean_append
+#trjitt_verify_axioms raw_good
+#trjitt_verify_axioms unguarded
+#trjitt_verify_axioms digit_special
+#trjitt_verify_axioms num_lead
+#trjitt_verify_axioms num_digits
+#trjitt_verify_axioms sep
+#trjitt_verify_axioms scan_ok
+#trjitt_verify_axioms raw_length
+#trjitt_verify_axioms splitDigits
+#trjitt_verify_axioms join_tail
+#trjitt_verify_axioms read_num
+#trjitt_verify_axioms read_str
+#trjitt_verify_axioms read_ok
+#trjitt_verify_axioms nonempty
+#trjitt_verify_axioms encoded_len
+#trjitt_verify_axioms decode_encode
+#trjitt_verify_axioms rebuild_parts
+
 end Symbol
 
 /-- Re-encode to reject noncanonical spellings and truncated escapes. -/
@@ -630,7 +663,7 @@ def unmangleLeanSymbol (sym : String) : Option KName :=
   let n := Symbol.rebuild (Symbol.decode cs.length cs)
   if mangleLeanSymbol n == sym then some n else none
 
-example : mangleLeanSymbol (.str (.num (.mkStr2 "A_" "foo!") 12) "x42") =
+private theorem sample_symbol_encoding : mangleLeanSymbol (.str (.num (.mkStr2 "A_" "foo!") 12) "x42") =
     "l_A___00foo_x21_12__00x42" := by decide +kernel
 
 theorem unmangleLeanSymbol_mangleLeanSymbol (n : KName) :
@@ -639,6 +672,7 @@ theorem unmangleLeanSymbol_mangleLeanSymbol (n : KName) :
   simp only [unmangleLeanSymbol,mangleLeanSymbol,String.toList_ofList,List.drop_succ_cons,
     List.drop_zero,hx,Symbol.rebuild_parts,beq_self_eq_true,ite_true]
 
+#trjitt_verify_axioms sample_symbol_encoding
 #trjitt_verify_axioms unmangleLeanSymbol_mangleLeanSymbol
 
 
@@ -668,8 +702,48 @@ def arm64Adapter (arity : Nat) : List UInt8 :=
   (List.range arity).reverse.flatMap fun i =>
     Arm64.encMov64 (Arm64.abiArgReg i) i.toUInt8
 
-example : x64Adapter 1 = [0x48,0x89,0xfe] := by decide +kernel
-example : arm64Adapter 1 = [0xe1,0x03,0x00,0xaa] := by decide +kernel
+private theorem x64Adapter_unary : x64Adapter 1 = [0x48,0x89,0xfe] := by decide +kernel
+private theorem arm64Adapter_unary : arm64Adapter 1 = [0xe1,0x03,0x00,0xaa] := by decide +kernel
+
+#trjitt_verify_axioms x64Adapter_unary
+#trjitt_verify_axioms arm64Adapter_unary
+
+/-- This adapter moves tagged object words unchanged. Lean's enum ABI uses
+    unboxed integers for ordinary multi-constructor enums, including Bool.
+    Recognize only a monomorphic nullary singleton with matching metadata. -/
+private def taggedObject (env : KEnv) : KExpr → Bool
+  | .const name [] =>
+    if name == KName.mkSimple "Nat" then true
+    else if ["UInt8", "UInt16", "UInt32", "UInt64", "USize", "Bool", "Float", "Float32"].any
+        (fun s => name == KName.mkSimple s) then false
+    else
+      match env.findIndType? name, env.findCtorListForInd name with
+      | some ind, [ctor] =>
+        ind.levelParams.isEmpty && ind.numParams == 0 && ind.numIndices == 0 &&
+        ind.type == .sort (.succ .zero) && ind.ctors == [ctor.name] &&
+        ctor.levelParams.isEmpty && ctor.numParams == 0 && ctor.numFields == 0 &&
+        ctor.cidx == 0 && ctor.type == .const name []
+      | _, _ => false
+  | _ => false
+
+private def taggedSignature (env : KEnv) : Nat → KExpr → Bool
+  | 0, result => taggedObject env result
+  | n + 1, .forallE _ arg rest => taggedObject env arg && taggedSignature env n rest
+  | _, _ => false
+
+private def taggedEntry (env : KEnv) (arity : Nat) (entry : KName) : Bool :=
+  match env.findDecl? entry with
+  | some (.defn _ [] ty _ none) | some (.opaqueDecl _ [] ty (some _)) =>
+    taggedSignature env arity ty
+  | _ => false
+
+/-- Validate both the named C export and any implementation selected
+    by the frontend's already checked rewrite table. -/
+def taggedABI (env : KEnv) (entry : KName) (arity : Nat) : Bool :=
+  taggedEntry env arity entry &&
+    match env.csimpRules.find? (fun rule => rule.srcConst == entry) with
+    | none => true
+    | some rule => taggedEntry env arity rule.targetConst
 
 /-- The runtime-free lowerer has no allocator. Refuse residual heap
     operations, including any in a helper or an untaken branch. -/
@@ -725,7 +799,7 @@ def buildLeanDynlibPlugin (env : KEnv) (entry : KName) : Except PluginError Lean
   let opt := UnboxContify.unboxContify m
   let some top := opt.funcs.head? | throw .unsupportedABI
   let sym := mangleLeanSymbol entry
-  if opt.entryFunc != 0 || sym.utf8ByteSize > 400 ||
+  if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length ||
       !opt.funcs.all (fun d => d.params.length ≤ 5 && scalarBody d.body) then
     throw .unsupportedABI
   let ir := lowerAnfToMachModule (perceusCompileModule opt)
@@ -753,6 +827,59 @@ def sampleLeanPlugin : KEnv :=
       .defn sampleName [] ty (.lam x n (.app (.const helper []) (.app (.const helper []) (.bvar 0)))) ] }
 
 def samplePlugin := buildLeanDynlibPlugin sampleLeanPlugin sampleName
+
+private def u64Entry := KName.mkSimple "u64Inc"
+
+private def u64PluginEnv : KEnv :=
+  let u64 := KExpr.const (KName.mkSimple "UInt64") []
+  let x := KName.mkSimple "x"
+  { decls := [.defn u64Entry [] (.forallE x u64 u64)
+      (.lam x u64 (KExpr.mkApps (.const (KName.mkStr2 "UInt64" "add") [])
+        [.bvar 0, .lit (.natVal 1)]))] }
+
+set_option maxRecDepth 65536 in
+/-- #tooth The direct UInt64 ABI passes raw 10. A tagged entry would
+    interpret it as 5 and return 13. Refuse before either emitter. -/
+theorem tooth_u64_plugin_refused :
+    (match buildLeanDynlibPlugin u64PluginEnv u64Entry with
+     | .error .unsupportedABI => true
+     | _ => false) = true := by decide +kernel
+
+/-- #tooth Validate both sides of the arrow and the lowered arity. -/
+theorem tooth_mixed_signature_refused :
+    let nat := KExpr.const (.mkSimple "Nat") []
+    let scalar := fun name => KExpr.const (.mkSimple name) []
+    let arrow := KExpr.forallE (.mkSimple "x")
+    taggedSignature {} 1 (arrow nat (scalar "Bool")) = false ∧
+    taggedSignature {} 1 (arrow (scalar "UInt32") nat) = false ∧
+    taggedSignature {} 1 (arrow nat (scalar "UInt8")) = false ∧
+    taggedABI sampleLeanPlugin sampleName 0 = false ∧
+    taggedABI sampleLeanPlugin sampleName 2 = false := by decide +kernel
+
+theorem sample_nullary_singleton_abi :
+    let name := KName.mkSimple "Token"
+    let ctor := KName.mkStr2 "Token" "mk"
+    let ty := KExpr.const name []
+    let env : KEnv := { decls := [
+      .indBlock [⟨name, [], .sort (.succ .zero), [name], [ctor], 0, 0, false, 0⟩]
+        [⟨ctor, [], ty, name, 0, 0, 0⟩] []] }
+    taggedSignature env 1 (.forallE (.mkSimple "x") ty ty) = true := by decide +kernel
+
+#trjitt_verify_axioms sample_nullary_singleton_abi
+
+set_option maxRecDepth 100000 in
+/-- Exercise both helper calls using the tagged Lean input and result. -/
+theorem sample_nat_plugin_round_trip :
+    (match samplePlugin with
+     | .ok p =>
+       match evalModule 64 p.ir [tagScalar 10] #[] with
+       | some (.returned v _ _) => v == tagScalar 12 && untagScalar v == 12
+       | _ => false
+     | _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_u64_plugin_refused
+#trjitt_verify_axioms tooth_mixed_signature_refused
+#trjitt_verify_axioms sample_nat_plugin_round_trip
 
 /-- #tooth. Both refusals happen at erasure, before either emitter runs. -/
 theorem tooth_unsupported_declaration :

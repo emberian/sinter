@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.AxiomGate
 import Mach.Ir.MachSsa
 import Mach.Ir.Sem
@@ -137,7 +137,7 @@ abbrev ContStore := Array ContCell
 
 inductive EffectError where
   | noHandler | badDestination | staleGeneration | alreadyConsumed | awaitingHost
-  | notOwned | badDomain | exhausted | empty | full | readOnly
+  | mutableCapture | notOwned | badDomain | exhausted | empty | full | readOnly
   | cap (why : CapError) | invalidBank | badSlice | pinned | badCompletion
   deriving DecidableEq, Repr
 
@@ -151,13 +151,16 @@ structure Dispatch where
 def Dispatch.status (d : Dispatch) : FiberStatus := .suspended d.key
 
 /-- The lookup, cut and single slot publication are independent of stack depth.
-No array of frames is sliced or walked. -/
-def performEffect (s : ContStore) (f : Fiber) (op : EffectOp) (arg : UInt64) :
+An operation-only call infers the payload types from its prompt. Typed
+sites supply the performed signature, including both argument and reply. -/
+def performEffect (s : ContStore) (f : Fiber) (op : EffectOp) (arg : UInt64)
+    (expected : Option EffectSig := none) :
     Except EffectError (ContStore × Dispatch) :=
   match f.prompts[op.index]?.getD [] with
   | [] => .error .noHandler
   | p :: _ =>
-    if p.clause.signature ≠ { op } then .error .noHandler else
+    if p.clause.signature.op ≠ op ∨ p.clause.signature ≠ expected.getD p.clause.signature then
+      .error .noHandler else
     if f.top.dst = noReg ∨ f.top.dst.toNat ≥ f.top.snap.regs.size then .error .badDestination else
     match f.frames[p.boundary]? with
     | none => .error .noHandler
@@ -197,14 +200,76 @@ private def resumeCore (host : Bool) (s : ContStore) (k : ContHandle) (reply : U
 
 def resumeOneShot := resumeCore false
 
+/-- A mutable object is at exactly one location until reclaimed.
+A frozen object has one publication record and any number of readers. -/
+inductive Place where
+  | owned (domainId : Nat)
+  | transit (dst slot : Nat)
+  | dropping (domainId : Nat)
+  | frozen
+  deriving DecidableEq
+
+structure ArenaLedger where
+  slots : Place → List UInt64
+  next : Nat → Nat
+  dropLimit : Nat
+
+structure Domain where
+  domainId : Nat
+  ownedHandles : List UInt64
+  runnable : List FiberId
+  dropQueue : List UInt64
+  bump : Nat
+
+structure LinearChan where
+  head : Nat := 0
+  tail : Nat := 0
+  capacity : Nat := 64
+
+def LinearChan.front (q : LinearChan) := q.head % q.capacity
+def LinearChan.back (q : LinearChan) := q.tail % q.capacity
+
+structure DomainPool where
+  count : Nat
+  ledger : ArenaLedger
+  ready : Nat → List FiberId
+  inbox : Nat → LinearChan
+
+def DomainPool.init (n limit : Nat) (queues : Nat → List FiberId) : DomainPool :=
+  ⟨n, ⟨fun _ => [], fun _ => 128, limit⟩, queues, fun _ => {}⟩
+
+def DomainPool.domain (p : DomainPool) (d : Nat) : Domain :=
+  ⟨d, p.ledger.slots (.owned d), p.ready d, p.ledger.slots (.dropping d), p.ledger.next d⟩
+
+/-- All words retained by the capture, including shadowed register values,
+    high halves and the saved machine caller stack. A raw word equal to a
+    live handle is conservatively treated as a reference. -/
+def FiberFrame.savedWords (f : FiberFrame) : List UInt64 :=
+  f.snap.regs.toList ++ f.regsHi.toList ++ f.writes.map Prod.snd ++
+    f.callers.flatMap (fun c => c.callerRegs.toList ++ c.callerRegsHi.toList)
+
+def Fiber.savedWords (f : Fiber) : List UInt64 :=
+  f.top.savedWords ++ f.frames.toList.flatMap FiberFrame.savedWords
+
+/-- A clone can run on any domain. Check the current ledger, including
+    channel slots awaiting receipt. Frozen publications are shareable. -/
+def DomainPool.holdsMutable (p : DomainPool) (f : Fiber) : Bool :=
+  let words := f.savedWords
+  (List.range p.count).any fun d =>
+    (p.ledger.slots (.owned d)).any (fun h => words.contains h) ||
+    let q := p.inbox d
+    (List.range (q.tail - q.head)).any fun i =>
+      (p.ledger.slots (.transit d ((q.head + i) % q.capacity))).any (fun h => words.contains h)
+
 /-- Fork consumes the parent. Both fresh indices initially name the same
 immutable capture. Pending host operations have exactly one completion. -/
-def cloneMultiShotCow (s : ContStore) (k : ContHandle) :
+def cloneMultiShotCow (p : DomainPool) (s : ContStore) (k : ContHandle) :
     Except EffectError (ContStore × ContHandle × ContHandle) :=
   match readCont s k with
   | .error e => .error e
   | .ok c =>
     if c.op = .ioSubmit then .error .awaitingHost else
+    if p.holdsMutable c.fiber then .error .mutableCapture else
     let a : ContHandle := ⟨s.size, k.gen + 1⟩
     let b : ContHandle := ⟨s.size + 1, k.gen + 1⟩
     let live : ContCell := ⟨a.gen, some c⟩
@@ -234,11 +299,13 @@ def sampleFiber (id : Nat) (op : EffectOp) (mode : HandlerMode := .deep) : Fiber
 
 def sampleUser := EffectOp.userEffect 3
 
+def samplePool := DomainPool.init 2 1 (fun i => if i = 0 then [1, 3] else [2])
+
 def sampleCapture := performEffect #[] (sampleFiber 1 sampleUser) sampleUser 32
 
 def sampleBranches : Except EffectError (UInt64 × UInt64 × UInt64 × UInt64) := do
   let (s, d) ← sampleCapture
-  let (s, a, b) ← cloneMultiShotCow s d.key
+  let (s, a, b) ← cloneMultiShotCow samplePool s d.key
   let s ← writeLocal s a 0 99
   let (s, left) ← resumeOneShot s a 33
   let (_, right) ← resumeOneShot s b 44
@@ -262,6 +329,27 @@ def sampleNested : Except EffectError (UInt32 × UInt32 × UInt32 × UInt32) := 
   if above.snap.obsId ≠ 12 then throw .badDestination
   return (first.handlerFrame.snap.obsId, below.snap.obsId,
     second.handlerFrame.snap.obsId, third.handlerFrame.snap.obsId)
+
+private def typedDispatch (arg reply : ValTy) (expected : Option EffectSig) :
+    Except EffectError EffectSig := do
+  let clause : HandlerClause := ⟨⟨sampleUser, arg, reply⟩, .deep, .ret (.var 0)⟩
+  let f := installHandler { id := 1, gen := 1, top := sampleFrame 1 } (sampleFrame 2) clause
+  let (_, d) ← performEffect #[] f sampleUser 0 expected
+  return d.clause.signature
+
+theorem sample_typed_dispatch :
+    typedDispatch .f64 .f64 none = .ok ⟨sampleUser, .f64, .f64⟩ ∧
+    typedDispatch .f32 .v128 (some ⟨sampleUser, .f32, .v128⟩) = .ok ⟨sampleUser, .f32, .v128⟩ ∧
+    typedDispatch .v128 .f32 (some ⟨sampleUser, .v128, .f32⟩) = .ok ⟨sampleUser, .v128, .f32⟩ :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- #tooth An operation match alone cannot override explicit payload types. -/
+theorem tooth_incompatible_signature_refused :
+    typedDispatch .f64 .f32 (some ⟨sampleUser, .i64, .f32⟩) = .error .noHandler ∧
+    typedDispatch .f64 .f32 (some ⟨sampleUser, .f64, .v128⟩) = .error .noHandler := ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms sample_typed_dispatch
+#trjitt_verify_axioms tooth_incompatible_signature_refused
 
 theorem sampleNested_eval : sampleNested = .ok (11, 9, 9, 9) := rfl
 
@@ -304,7 +392,7 @@ theorem tooth_wrong_generation_refused :
 theorem tooth_cloned_parent_refused :
     (do
       let (s, d) ← sampleCapture
-      let (t, _, _) ← cloneMultiShotCow s d.key
+      let (t, _, _) ← cloneMultiShotCow samplePool s d.key
       resumeOneShot t d.key 0) = .error .alreadyConsumed := rfl
 
 #trjitt_verify_axioms sampleBranches_eval
@@ -361,12 +449,12 @@ theorem Spent.edit {s : ContStore} {k j : ContHandle} (h : Spent s k)
 /-- Every table edit used by the scheduler, including host completion. -/
 inductive ContHistory (start : ContStore) : ContStore → Prop where
   | init : ContHistory start start
-  | perform {s t f op arg d} : ContHistory start s →
-      performEffect s f op arg = .ok (t, d) → ContHistory start t
+  | perform {s t f op arg expected d} : ContHistory start s →
+      performEffect s f op arg expected = .ok (t, d) → ContHistory start t
   | resume {s t host k v f} : ContHistory start s →
       resumeCore host s k v = .ok (t, f) → ContHistory start t
-  | fork {s t k a b} : ContHistory start s →
-      cloneMultiShotCow s k = .ok (t, a, b) → ContHistory start t
+  | fork {p s t k a b} : ContHistory start s →
+      cloneMultiShotCow p s k = .ok (t, a, b) → ContHistory start t
   | write {s t k r v} : ContHistory start s →
       writeLocal s k r v = .ok t → ContHistory start t
 
@@ -395,6 +483,7 @@ theorem Spent.persistent {s t : ContStore} {k : ContHandle}
     unfold cloneMultiShotCow at step
     split at step <;> try contradiction
     rename_i c ok
+    split at step <;> try contradiction
     split at step <;> try contradiction
     simp only [Except.ok.injEq, Prod.mk.injEq] at step
     rw [← step.1]
@@ -447,8 +536,8 @@ theorem writeLocal_sound {t u : ContStore} {a b : ContHandle} {c : Capture}
 
 /-- The original is dead, both indices are fresh and distinct, and a successful
 write to the first changes its readback while preserving the entire second capture. -/
-theorem cloneMultiShotCow_isolation_sound {s t : ContStore} {k a b : ContHandle}
-    (ok : cloneMultiShotCow s k = .ok (t, a, b)) :
+theorem cloneMultiShotCow_isolation_sound {p : DomainPool} {s t : ContStore} {k a b : ContHandle}
+    (ok : cloneMultiShotCow p s k = .ok (t, a, b)) :
     Spent t k ∧ a.contId = s.size ∧ b.contId = s.size + 1 ∧ a.contId ≠ b.contId ∧
     ∃ c, readCont s k = .ok c ∧ readCont t a = .ok c ∧ readCont t b = .ok c ∧
       ∀ r v u, writeLocal t a r v = .ok u →
@@ -456,6 +545,7 @@ theorem cloneMultiShotCow_isolation_sound {s t : ContStore} {k a b : ContHandle}
   unfold cloneMultiShotCow at ok
   split at ok <;> try contradiction
   rename_i c live
+  split at ok <;> try contradiction
   split at ok <;> try contradiction
   simp only [Except.ok.injEq, Prod.mk.injEq] at ok
   rcases ok with ⟨rfl, rfl, rfl⟩
@@ -485,47 +575,6 @@ theorem cloneMultiShotCow_isolation_sound {s t : ContStore} {k a b : ContHandle}
 #trjitt_verify_axioms cloneMultiShotCow_isolation_sound
 
 /-! ## Ownership and local scheduling -/
-
-/-- A mutable object is at exactly one location until reclaimed.
-A frozen object has one publication record and any number of readers. -/
-inductive Place where
-  | owned (domainId : Nat)
-  | transit (dst slot : Nat)
-  | dropping (domainId : Nat)
-  | frozen
-  deriving DecidableEq
-
-structure ArenaLedger where
-  slots : Place → List UInt64
-  next : Nat → Nat
-  dropLimit : Nat
-
-structure Domain where
-  domainId : Nat
-  ownedHandles : List UInt64
-  runnable : List FiberId
-  dropQueue : List UInt64
-  bump : Nat
-
-structure LinearChan where
-  head : Nat := 0
-  tail : Nat := 0
-  capacity : Nat := 64
-
-def LinearChan.front (q : LinearChan) := q.head % q.capacity
-def LinearChan.back (q : LinearChan) := q.tail % q.capacity
-
-structure DomainPool where
-  count : Nat
-  ledger : ArenaLedger
-  ready : Nat → List FiberId
-  inbox : Nat → LinearChan
-
-def DomainPool.init (n limit : Nat) (queues : Nat → List FiberId) : DomainPool :=
-  ⟨n, ⟨fun _ => [], fun _ => 128, limit⟩, queues, fun _ => {}⟩
-
-def DomainPool.domain (p : DomainPool) (d : Nat) : Domain :=
-  ⟨d, p.ledger.slots (.owned d), p.ready d, p.ledger.slots (.dropping d), p.ledger.next d⟩
 
 def DomainPool.inFlight (p : DomainPool) (h : UInt64) : Prop :=
   ∃ d i, h ∈ p.ledger.slots (.transit d i)
@@ -682,7 +731,69 @@ def domainRun (p : DomainPool) : List DomainOp → Except EffectError DomainPool
     | .error e => .error e
     | .ok q => domainRun q rest
 
-def samplePool := DomainPool.init 2 1 (fun i => if i = 0 then [1, 3] else [2])
+/-- No successful fork can duplicate a word currently borrowable as
+    mutable, on any domain, even if it occurs only in a saved caller. -/
+theorem cloneMultiShotCow_excludes_mutable {p : DomainPool} {s t : ContStore}
+    {k a b : ContHandle} {c : Capture} {d : Nat} {h v : UInt64}
+    (live : readCont s k = .ok c) (ok : cloneMultiShotCow p s k = .ok (t, a, b))
+    (borrow : borrowMutable p d h = .ok v) : h ∉ c.fiber.savedWords := by
+  simp only [cloneMultiShotCow, live] at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i safe
+  unfold borrowMutable at borrow
+  split at borrow <;> try contradiction
+  rename_i valid
+  split at borrow <;> try contradiction
+  split at borrow <;> try contradiction
+  rename_i owned
+  intro mem
+  apply safe
+  refine List.any_eq_true.mpr ⟨d, List.mem_range.mpr (by omega), ?_⟩
+  exact Bool.or_eq_true_iff.mpr (.inl (List.any_eq_true.mpr ⟨h, owned, by simp [mem]⟩))
+
+private def sampleHandleFiber : Fiber :=
+  { sampleFiber 1 sampleUser with top := { sampleFrame 42 with snap.regs := #[128, 0, 0] } }
+
+/-- #tooth A domain-zero mutable buffer cannot appear in both children.
+    The same capture becomes shareable after frozen publication. -/
+theorem tooth_clone_mutable_refused :
+    (do
+      let p ← domainAlloc samplePool 0
+      let (s, d) ← performEffect #[] sampleHandleFiber sampleUser 0
+      cloneMultiShotCow p s d.key) = .error .mutableCapture ∧
+    (do
+      let p ← domainRun samplePool [.alloc 0, .broadcast 0 128]
+      let (s, d) ← performEffect #[] sampleHandleFiber sampleUser 0
+      let (s, a, b) ← cloneMultiShotCow p s d.key
+      let (s, l) ← resumeOneShot s a 1
+      let (_, r) ← resumeOneShot s b 2
+      return (l.top.read 0, r.top.read 0, readFrozen p 0 128)) =
+      .ok (some 128, some 128, some (128, packObjHdr 0 arrayObjTag 0)) := ⟨rfl, rfl⟩
+
+/-- #tooth A delta written after suspension must participate in the guard. -/
+theorem tooth_clone_delta_refused :
+    (do
+      let p ← domainAlloc samplePool 0
+      let (s, d) ← sampleCapture
+      let s ← writeLocal s d.key 2 128
+      cloneMultiShotCow p s d.key) = .error .mutableCapture := rfl
+
+/-- #tooth An in-flight handle in the high half of a saved caller register
+    cannot become two borrows when its receiver dequeues it. -/
+theorem tooth_clone_saved_caller_refused :
+    (do
+      let p ← domainRun samplePool [.alloc 0, .send 0 1 128]
+      let caller : CallFrame := ⟨0, 0, 1, 0, #[0], #[128]⟩
+      let f := { sampleFiber 1 sampleUser with
+        frames := #[{ sampleFrame 8 with callers := [caller] }, sampleFrame 9] }
+      let (s, d) ← performEffect #[] f sampleUser 0
+      cloneMultiShotCow p s d.key) = .error .mutableCapture := rfl
+
+#trjitt_verify_axioms tooth_clone_saved_caller_refused
+#trjitt_verify_axioms cloneMultiShotCow_excludes_mutable
+#trjitt_verify_axioms tooth_clone_mutable_refused
+#trjitt_verify_axioms tooth_clone_delta_refused
 
 def sampleTransfer := domainRun samplePool [.alloc 0, .send 0 1 128]
 
@@ -1115,7 +1226,7 @@ def submitSysEffect (s : SysRing) (f : Fiber) (r : SysIoRequest) :
   | .error e => .error e
   | .ok _ =>
     if sliceValid s.port.view r then
-      match performEffect s.store f .ioSubmit s.tail.toUInt64 with
+      match performEffect s.store f .ioSubmit s.tail.toUInt64 (some { op := .ioSubmit }) with
       | .error e => .error e
       | .ok (store, d) =>
         let v := s.port.view
@@ -1228,7 +1339,7 @@ theorem tooth_recycled_row_refused :
 theorem tooth_clone_pending_host_refused :
     (do
       let (s, sub) ← samplePending
-      cloneMultiShotCow s.store sub.key) = .error .awaitingHost := rfl
+      cloneMultiShotCow samplePool s.store sub.key) = .error .awaitingHost := rfl
 
 /-- #tooth. The host cannot report more bytes than authorized. -/
 theorem tooth_oversize_completion_refused :
@@ -1335,11 +1446,13 @@ theorem sliceValid_sound {v : ArenaView} {r : SysIoRequest} (ok : sliceValid v r
   have logical := wf.2
   omega
 
-theorem performEffect_live {s t : ContStore} {f : Fiber} {op : EffectOp} {arg : UInt64} {d : Dispatch}
-    (ok : performEffect s f op arg = .ok (t, d)) :
+theorem performEffect_live {s t : ContStore} {f : Fiber} {op : EffectOp} {arg : UInt64}
+    {expected : Option EffectSig} {d : Dispatch}
+    (ok : performEffect s f op arg expected = .ok (t, d)) :
     d.key.contId = s.size ∧ d.key.gen = f.gen ∧
     ∃ p, readCont t d.key = .ok ⟨f, p, op⟩ ∧ p.clause = d.clause ∧
-      p.clause.signature = { op } ∧ f.frames[p.boundary]? = some d.handlerFrame ∧
+      p.clause.signature.op = op ∧ p.clause.signature = expected.getD p.clause.signature ∧
+      f.frames[p.boundary]? = some d.handlerFrame ∧
       d.outer = ⟨f.frames, p.boundary⟩ := by
   unfold performEffect at ok
   split at ok <;> try contradiction
@@ -1351,7 +1464,9 @@ theorem performEffect_live {s t : ContStore} {f : Fiber} {op : EffectOp} {arg : 
   rename_i frame lookup
   simp only [Except.ok.injEq, Prod.mk.injEq] at ok
   rcases ok with ⟨rfl, rfl⟩
-  refine ⟨rfl, rfl, p, ?_, rfl, Decidable.byContradiction sig, lookup, rfl⟩
+  simp only [not_or] at sig
+  refine ⟨rfl, rfl, p, ?_, rfl, Decidable.byContradiction sig.1,
+    Decidable.byContradiction sig.2, lookup, rfl⟩
   simp only [readCont, Array.getElem?_push, ↓reduceIte]
   simp
 

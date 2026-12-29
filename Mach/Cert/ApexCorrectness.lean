@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import ZellicX86.Spec.MemoryEval
 import Mach.Frontend.LeanExpr
 import Mach.Perceus.RcSound
@@ -487,6 +487,16 @@ theorem apex_zero_tcb_lean_to_native_pipeline_sound (bin : ByteArray) (entry : K
     · cases ok
   · cases ok
 
+#trjitt_verify_axioms replaySound
+#trjitt_verify_axioms foldedTyped
+#trjitt_verify_axioms buildFacts
+#trjitt_verify_axioms buildAccepted
+#trjitt_verify_axioms frontendStages
+#trjitt_verify_axioms scalarOwnership
+#trjitt_verify_axioms runSound
+#trjitt_verify_axioms slackOfWf
+#trjitt_verify_axioms elfAuditOfCheck
+#trjitt_verify_axioms darwinAuditOfCheck
 #trjitt_verify_axioms apex_zero_tcb_lean_to_native_pipeline_sound
 
 theorem apex_zero_tcb_pipeline_inhabited :
@@ -634,12 +644,20 @@ structure Ready (t : AccessTrace) : Prop where
     t.call cid args h = some (rv, h') → checkObjHeapWf t.dag h' = true ∧
       ((∃ i : cid.toNat < t.summaries.size, t.summaries[cid.toNat]'i = .preservesAllShapes) →
         PreservesHeapShapes h h')
+  viewZero : t.viewId = 0
   tf : t.x.cpu.rflags.tf = false
-  fetch0 : fetchByte t.profile.feat t.x 0 = some 0x48#8
-  fetch1 : fetchByte t.profile.feat t.x 1 = some 0x21#8
-  fetch2 : fetchByte t.profile.feat t.x 2 = some 0xD0#8
+  ac : t.x.cpu.rflags.ac = false
+  fetch0 : fetchByte t.profile.feat t.x 0 = some 0x49#8
+  fetch1 : fetchByte t.profile.feat t.x 1 = some 0x23#8
+  fetch2 : fetchByte t.profile.feat t.x 2 = some 0x47#8
+  fetch3 : fetchByte t.profile.feat t.x 3 = some 0x08#8
+  canonical : (byteAddrs (t.x.cpu.gpr.r15 + 8#64) 8).any
+    (fun a => !a.canonical t.profile.feat.la57) = false
+  readable : faultingPages t.profile.feat t.x.cpu.pkru t.x.proc.mm.mem .read
+    (byteAddrs (t.x.cpu.gpr.r15 + 8#64) 8) = []
   rax : t.x.cpu.gpr.rax = t.addr
-  rdx : t.x.cpu.gpr.rdx = t.view.maskPow2Minus1.toBitVec
+  mask : ofBytesLE 64 (readBytes t.x.proc.mm.mem (t.x.cpu.gpr.r15 + 8#64) 8) =
+    t.view.maskPow2Minus1.toBitVec
   noErr : read_err t.arm = StateError.None
   fetchA : fetch_inst (read_pc t.arm) t.arm =
     some (Arm64.encAndReg true Arm64.x13 Arm64.x13 Arm64.x14).toBitVec
@@ -657,7 +675,7 @@ def Safe (t : AccessTrace) : Prop :=
   (∃ z d, t.ops.head? = some (.sliceLoad t.width z d t.viewId t.indexReg t.tok t.displacement) ∧
     t.atLoad.regs[t.indexReg.toNat]? = some t.idx) ∧
   (∃ s' k, (ZellicX86.instruction t.profile t.x).runStream t.oracle 0 =
-      (.running s' none, k) ∧ s'.cpu.rip = t.x.cpu.rip.add 3 ∧
+      (.running s' none, k) ∧ s'.cpu.rip = t.x.cpu.rip.add 4 ∧
     read_err (stepi t.arm) = StateError.None ∧ read_pc (stepi t.arm) = read_pc t.arm + 4#64 ∧
     s'.cpu.gpr.rax = r (StateField.GPR 13#5) (stepi t.arm) ∧
     s'.cpu.gpr.rax.toNat = t.view.maskedOff t.idx t.displacement ∧
@@ -671,23 +689,26 @@ end AccessTrace
 namespace MaskExample
 open ZellicX86
 
-/-- Single RX page at 0x1000. The oracle makes even undefined flag bits
-    concrete. No assumption about a successful fetch is left to a caller. -/
+/-- The RX page holds the memory-source AND at 0x1000 and the view-zero
+    mask at 0x1108. RDX is zero so a register-source AND would give the
+    wrong result. The oracle makes even undefined flag bits concrete. -/
 def state : State :=
   let prot : Prot := { read := true, write := false, exec := true }
   let page : Mapping := {
     prot, backing := 0, pkey := 0, special := false,
     origin := none, area := 0, maxProt := prot, growsDown := false }
   let frame : Frame := fun i => match i.toNat with
-    | 0 => 0x48 | 1 => 0x21 | 2 => 0xD0 | _ => 0
+    | 0 => 0x49 | 1 => 0x23 | 2 => 0x47 | 3 => 0x08
+    | 0x108 => 31
+    | _ => 0
   let mem : ZellicX86.Memory := {
     map := mapOn [(1, 1)] (fun _ => some page)
     backings := fun _ => .priv frame
     files := { page := fun _ _ => 0, size := fun _ => 0, denyWrite := fun _ => false, regular := fun _ => false }
     growsDown := [], fresh := 1, cover := [(1, 1)], covers := mapOn_covers }
   let cpu : Cpu := {
-    gpr := { rax := 56, rdx := 31, rcx := 0, rbx := 0, rsp := 0, rbp := 0, rsi := 0, rdi := 0,
-             r8 := 0, r9 := 0, r10 := 0, r11 := 0, r12 := 0, r13 := 0, r14 := 0, r15 := 0 }
+    gpr := { rax := 56, rdx := 0, rcx := 0, rbx := 0, rsp := 0, rbp := 0, rsi := 0, rdi := 0,
+             r8 := 0, r9 := 0, r10 := 0, r11 := 0, r12 := 0, r13 := 0, r14 := 0, r15 := 0x1100 }
     rip := 0x1000
     rflags := { cf := false, pf := false, af := false, zf := false, sf := false, tf := false,
                 if_ := true, df := false, of := false, iopl := 0, nt := false, rf := false,
@@ -804,7 +825,8 @@ set_option maxRecDepth 65536 in
 set_option maxHeartbeats 1200000 in
 theorem ready : trace.Ready := by
   refine ⟨rfl, ?_, rfl, by decide, by decide, ⟨true, 2, rfl⟩, rfl, rfl, rfl, ?_,
-    rfl, rfl, rfl, rfl, rfl, rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide +kernel, by decide +kernel, rfl,
+    by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
   · intro i hi
     change i < 1 at hi
     have : i = 0 := by omega
@@ -814,6 +836,23 @@ theorem ready : trace.Ready := by
     change some (args.head?.getD 0 + 1, h) = some (rv, h') at eq
     cases eq
     exact ⟨wf, fun _ => ⟨Nat.le_refl _, fun _ _ _ => ⟨rfl, rfl⟩⟩⟩
+
+set_option maxRecDepth 65536 in
+/-- #tooth Check the actual optimized slot against the four bytes fetched
+    by the trace. The old register mask would zero this nonzero offset. -/
+theorem tooth_emitted_memory_mask :
+    (match trace.ops.head? with
+     | some slot =>
+       let code := X64.emitBodySlot trace.fn (linearScanAlloc trace.fn 10) #[0, 0] 0 slot
+       (List.range code.length).any fun i =>
+         (code.drop i).take 4 == [0x49, 0x23, 0x47, 0x08] &&
+         (List.range 4).all fun j =>
+           fetchByte profile.feat state j == (code[i+j]?).map UInt8.toBitVec
+     | none => false) = true ∧
+    (state.cpu.gpr.rax &&& state.cpu.gpr.rdx).toNat = 0 ∧
+    trace.view.maskedOff trace.idx trace.displacement = 24 := by decide +kernel
+
+#trjitt_verify_axioms tooth_emitted_memory_mask
 
 end MaskExample
 
@@ -833,9 +872,10 @@ theorem apex_in_process_spatial_sfi_and_linear_shape_safety (t : AccessTrace) (h
     exact preserves _ _ h.arenas h.step _ h.viewBound
   have bound := ArenaView.maskedOff_in_bounds t.view viewWf t.idx t.displacement t.width
   obtain ⟨x', k, hx, pc, ax, _⟩ :=
-    X64.step_x64_and64_rax_rdx t.profile t.x t.oracle 0 h.tf h.fetch0 h.fetch1 h.fetch2
+    X64.step_x64_and64_rax_mem_r15 t.profile t.x t.oracle 0 h.tf h.ac
+      h.fetch0 h.fetch1 h.fetch2 h.fetch3 h.canonical h.readable
   obtain ⟨err, apc, gpr, _⟩ := Arm64.step_arm64_and64_x13_x14 t.arm h.noErr h.fetchA
-  rw [h.rax, h.rdx] at ax
+  rw [h.rax, h.mask] at ax
   rw [h.x13, h.x14] at gpr
   obtain ⟨out, hout⟩ := Option.isSome_iff_exists.mp h.typed
   have shapes := shapeGuard_linear_tok_sound t.dag t.summaries t.ir.funcs t.fn t.call h.calls
@@ -850,6 +890,7 @@ theorem apex_in_process_spatial_sfi_and_linear_shape_safety (t : AccessTrace) (h
   · rw [ax]; exact bound
   · rw [gpr]; exact bound
 
+#trjitt_verify_axioms optimizeQuantities
 #trjitt_verify_axioms apex_in_process_spatial_sfi_and_linear_shape_safety
 
 open MaskExample in
@@ -997,6 +1038,9 @@ private theorem certify (key : SessionKey) (fuel : Nat) {h : Hop} {m : MachModul
   refine ⟨slack, wf, packetEq, ?_, by rw [d]; exact resumeOk, by rw [d]; exact run⟩
   rw [packetEq]
   exact deserializeEssence_serializeEssence _ wf
+
+#trjitt_verify_axioms recoveredSize
+#trjitt_verify_axioms certify
 
 end Hop
 
@@ -1256,6 +1300,10 @@ private theorem deny (f : VatFrame) (h : f.ancestor.toNat < 64) (a : SoaSceneAre
   obtain ⟨_, _, bit⟩ := dep
   exact fun _ _ => bit
 
+#trjitt_verify_axioms spawnAt
+#trjitt_verify_axioms membraneColumn
+#trjitt_verify_axioms deny
+
 end VatFrame
 
 namespace FrameExample
@@ -1299,6 +1347,8 @@ set_option maxRecDepth 65536 in
 theorem ready : frame.Ready := by
   refine ⟨by decide, ⟨by decide, by decide, by decide⟩, rfl, reachable, ?_⟩
   exact MigrationExample.ready
+
+#trjitt_verify_axioms reachable
 
 end FrameExample
 

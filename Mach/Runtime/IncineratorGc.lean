@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.AxiomGate
 import Mach.Ir.MachSsa
 import Mach.Ir.Sem
@@ -256,7 +256,7 @@ def Segment.setOwned (s : Segment) (i : Nat) (v : Bool) : Segment :=
            ownedSize := by simp [putSlot, s.ownedSize] }
 
 def freeMask (allocWord : UInt64) (cursorBit : Nat) : UInt64 :=
-  (~~~allocWord) &&& (allOnes <<< cursorBit.toUInt64)
+  if cursorBit < 64 then (~~~allocWord) &&& (allOnes <<< cursorBit.toUInt64) else 0
 
 def tzcnt (mask : UInt64) : Nat := mask.toBitVec.ctz.toNat
 
@@ -275,7 +275,7 @@ private theorem freeMask_spec (x : UInt64) {c i : Nat} (hc : c < 64) (hi : i < 6
     rw [show c.toUInt64.toNat = c from UInt64.toNat_ofNat_of_lt' (by unfold UInt64.size; omega),
         Nat.mod_eq_of_lt hc]
   unfold bit freeMask
-  rw [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_shiftLeft,
+  rw [ite_eq_left hc, UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_shiftLeft,
       BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.shiftLeft_eq', hs,
       BitVec.getLsbD_shiftLeft, show allOnes.toBitVec = ~~~(0#64) from rfl, BitVec.getLsbD_not, BitVec.getLsbD_zero]
   simp [hi, show i - c < 64 by omega, and_comm]
@@ -480,8 +480,9 @@ theorem sweepSegmentBitwise_preserves_perceus_and_marked (s : Segment) (i : Nat)
 
 The heap projects pointer fields out of the payload. Counts use mathematical
 naturals. A free slot is distinguished from a shared one by the allocation
-bit. The mutator owns the count until publication. Local destruction and
-unique shell recycling below run outside the concurrent tracing trace.
+bit. The mutator owns the count until publication. The phase and deletion
+buffers live with the heap so local operations, including deferred drops,
+cannot discard edges when used directly during a collection.
 -/
 
 def RC_INCINERATOR : Nat := 0
@@ -489,7 +490,21 @@ def RC_INCINERATOR : Nat := 0
 private def replaceAt {α : Type} (f : Nat → α) (i : Nat) (v : α) : Nat → α :=
   fun j => if j = i then v else f j
 
+inductive Phase where
+  | async | sync1 | sync2 | mark | sweep
+  deriving DecidableEq, BEq, Repr
+
+def Phase.black : Phase → Bool
+  | .sync2 | .mark => true
+  | _ => false
+
+def Phase.logging : Phase → Bool
+  | .sync1 | .sync2 | .mark => true
+  | _ => false
+
 structure Heap where
+  phase : Phase := .async
+  satb : Nat → List Nat := fun _ => []
   seg : Segment := Segment.empty
   rc : Nat → Nat := fun _ => RC_INCINERATOR
   refs : Nat → List Nat := fun _ => []
@@ -513,11 +528,18 @@ def alloc (h : Heap) (count : Nat) (black : Bool) (tag : UInt16) (fields : List 
   | none => none
   | some (i, s) => some (i, h.install s i count black tag fields)
 
-/-- Publish only after transferring the outgoing references to tracing
-    or registering them as roots. Promotion is one-way for this lifetime. -/
-def promote (h : Heap) (i : Nat) : Option Heap :=
+def logFields (h : Heap) (t : Nat) (old : List Nat) : Nat → List Nat :=
+  if h.phase.logging then replaceAt h.satb t (old ++ h.satb t) else h.satb
+
+/-- Publish black and transfer every outgoing edge to the tracer. Sync1
+    additionally queues the cell itself across the snapshot mark reset. -/
+def promote (h : Heap) (i : Nat) (t : Nat := 0) : Option Heap :=
   if h.seg.isAllocated i && h.seg.isOwned i && h.rc i > 0 then
-    some { h with seg := h.seg.setOwned i false, rc := replaceAt h.rc i RC_INCINERATOR }
+    let s := h.seg.setOwned i false
+    some { h with
+      seg := if h.phase.logging then s.setMark i true else s
+      rc := replaceAt h.rc i RC_INCINERATOR
+      satb := h.logFields t (if h.phase = .sync1 then i :: h.refs i else h.refs i) }
   else none
 
 def dup (h : Heap) (i : Nat) : Option Heap :=
@@ -526,28 +548,29 @@ def dup (h : Heap) (i : Nat) : Option Heap :=
     else some { h with rc := replaceAt h.rc i (h.rc i + 1) }
   else none
 
-/-- Transfer a whole frame to the worklist in constant time. Each later
-    pop processes at most one reference, even for a wide constructor. -/
-def release (h : Heap) (i : Nat) (hi : i < 512) : Heap :=
+/-- Transfer the frame to the drop worklist and protect its outgoing
+    edges before the slot becomes available for immediate reallocation. -/
+def release (h : Heap) (i : Nat) (hi : i < 512) (t : Nat := 0) : Heap :=
   { h with
+    satb := h.logFields t (h.refs i)
     seg := ((h.seg.setAllocated i hi false).setOwned i false).setMark i false
     rc := replaceAt h.rc i 0
     refs := replaceAt h.refs i []
     drops := h.refs i :: h.drops }
 
-def drop (h : Heap) (i : Nat) : Option Heap :=
+def drop (h : Heap) (i : Nat) (t : Nat := 0) : Option Heap :=
   if h.seg.isAllocated i then
     if h.rc i = RC_INCINERATOR then some h
     else if h.rc i = 1 then
-      if hi : i < 512 then some (h.release i hi) else none
+      if hi : i < 512 ∧ h.seg.isOwned i = true then some (h.release i hi.1 t) else none
     else some { h with rc := replaceAt h.rc i (h.rc i - 1) }
   else none
 
-def popDrop (h : Heap) : Option Heap :=
+def popDrop (h : Heap) (t : Nat := 0) : Option Heap :=
   match h.drops with
   | [] => none
   | [] :: rest => some { h with drops := rest }
-  | (i :: tail) :: rest => drop { h with drops := tail :: rest } i
+  | (i :: tail) :: rest => drop { h with drops := tail :: rest } i t
 
 def drainDrops : Nat → Heap → Nat × Heap
   | 0, h => (0, h)
@@ -571,14 +594,15 @@ def reset (h : Heap) (i : Nat) : Option Shell :=
 
 /-- Return ownership of the detached fields to the caller. A size mismatch
     or a non-unique reference refuses this fast path. -/
-def resetReuse (h : Heap) (i : Nat) (newTag : UInt16) (fields : List Nat) :
+def resetReuse (h : Heap) (i : Nat) (newTag : UInt16) (fields : List Nat) (t : Nat := 0) :
     Option (List Nat × Heap) :=
   match h.reset i with
   | none => none
   | some tok =>
     if tok.fields.length = fields.length then
       some (tok.fields, { h with tag := replaceAt h.tag tok.slot newTag
-                                 refs := replaceAt h.refs tok.slot fields })
+                                 refs := replaceAt h.refs tok.slot fields
+                                 satb := h.logFields t tok.fields })
     else none
 
 theorem sampleLocalLifecycle :
@@ -637,8 +661,10 @@ theorem promotion_transfers_ownership {h out : Heap} {i : Nat}
     simp only [Bool.and_eq_true] at guard
     have hi := Segment.allocated_lt guard.1.1
     have z : replaceAt h.rc i RC_INCINERATOR i = RC_INCINERATOR := by simp [replaceAt]
-    refine ⟨guard.1.1, ?_, z, shared_zero_writes guard.1.1 z⟩
-    exact (test_putSlot h.seg.ownedSize hi false i).trans (ite_eq_left rfl)
+    by_cases active : h.phase.logging = true <;> simp only [active, ↓reduceIte] <;>
+      exact ⟨guard.1.1,
+        (test_putSlot h.seg.ownedSize hi false i).trans (ite_eq_left rfl), z,
+        shared_zero_writes guard.1.1 z⟩
   · contradiction
 
 theorem resetReuse_preserves_bitmap {h h' : Heap} {i : Nat} {t : UInt16} {fs old : List Nat}
@@ -655,10 +681,10 @@ theorem resetReuse_preserves_bitmap {h h' : Heap} {i : Nat} {t : UInt16} {fs old
     · contradiction
 
 theorem last_drop_clears {h : Heap} {i : Nat} (hi : i < 512) (a : h.seg.isAllocated i = true)
-    (one : h.rc i = 1) :
+    (owned : h.seg.isOwned i = true) (one : h.rc i = 1) :
     ∃ out, h.drop i = some out ∧ out.seg.isAllocated i = false ∧
       out.seg.isOwned i = false ∧ out.drops = h.refs i :: h.drops := by
-  refine ⟨h.release i hi, by simp [drop, a, one, RC_INCINERATOR, hi], ?_, ?_, rfl⟩
+  refine ⟨h.release i hi, by simp [drop, a, one, RC_INCINERATOR, hi, owned], ?_, ?_, rfl⟩
   · exact (h.seg.isAllocated_set i hi false i).trans (ite_eq_left rfl)
   · exact (test_putSlot h.seg.ownedSize hi false i).trans (ite_eq_left rfl)
 
@@ -691,25 +717,14 @@ logging, Sync2 publishes roots, and the final Mark handshake closes the
 work queues. Entry into Sweep tests both queues in the same transition.
 -/
 
-inductive Phase where
-  | async | sync1 | sync2 | mark | sweep
-  deriving DecidableEq, BEq, Repr
-
-def Phase.black : Phase → Bool
-  | .sync2 | .mark => true
-  | _ => false
-
-def Phase.logging : Phase → Bool
-  | .sync1 | .sync2 | .mark => true
-  | _ => false
-
 structure GC where
   heap : Heap
   participants : Nat
-  phase : Phase := .async
   ack : Nat → Nat := fun _ => 0
   todo : List Nat := []
-  satb : Nat → List Nat := fun _ => []
+
+def GC.phase (g : GC) := g.heap.phase
+def GC.satb (g : GC) := g.heap.satb
 
 def GC.allAck (g : GC) : Bool :=
   (List.range g.participants).all fun t => g.ack t == 1
@@ -718,7 +733,7 @@ def GC.buffered (g : GC) : List Nat :=
   (List.range g.participants).flatMap g.satb
 
 private def GC.atPhase (g : GC) (p : Phase) : GC :=
-  { g with phase := p, ack := fun _ => 0 }
+  { g with heap := { g.heap with phase := p }, ack := fun _ => 0 }
 
 def acknowledge (g : GC) (t : Nat) : Option GC :=
   if g.phase.logging && t < g.participants && g.ack t == 0 then
@@ -732,8 +747,9 @@ def beginCycle (g : GC) : Option GC :=
     any external incoming references. Logs accumulated in Sync1 survive. -/
 private def startSnapshot (g : GC) (roots : List Nat) : GC :=
   { g.atPhase .sync2 with
-    todo := roots
+    todo := roots ++ g.todo
     heap := { g.heap with
+      phase := .sync2
       seg := { g.heap.seg with markWords := emptyWords, markSize := rfl } } }
 
 def enterSync2 (g : GC) (roots : List Nat) : Option GC :=
@@ -743,8 +759,7 @@ def enterMark (g : GC) : Option GC :=
   if g.phase = .sync2 ∧ g.allAck = true then some (g.atPhase .mark) else none
 
 def satbWriteBarrier (g : GC) (t old : Nat) : GC :=
-  if g.phase.logging then { g with satb := replaceAt g.satb t (old :: g.satb t) }
-  else g
+  { g with heap := { g.heap with satb := g.heap.logFields t [old] } }
 
 private def writeField (g : GC) (src field target : Nat) : GC :=
   { g with heap := { g.heap with
@@ -761,19 +776,28 @@ def swap (g : GC) (t src field target : Nat) : Option GC :=
 
 def fresh (g : GC) (t count : Nat) (tag : UInt16) (fields : List Nat) : Option GC :=
   if t < g.participants then
-    match g.heap.alloc count g.phase.black tag fields with
+    match g.heap.alloc count g.phase.logging tag fields with
     | some (_, heap) => some { g with heap }
     | none => none
   else none
 
-/-- The reference operations use the same header test as the local path. -/
-def sharedRef (g : GC) (t i : Nat) (clone : Bool) : Option GC :=
-  if t < g.participants ∧ g.heap.seg.isAllocated i = true ∧ g.heap.rc i = RC_INCINERATOR then
-    (if clone then g.heap.dup i else g.heap.drop i).map fun h => { g with heap := h }
+def promote (g : GC) (t i : Nat) : Option GC :=
+  if t < g.participants then (g.heap.promote i t).map fun h => { g with heap := h }
+  else none
+
+def resetReuse (g : GC) (t i : Nat) (tag : UInt16) (fields : List Nat) : Option GC :=
+  if t < g.participants then
+    (g.heap.resetReuse i tag fields t).map fun hit => { g with heap := hit.2 }
+  else none
+
+/-- Both shared RC-zero operations and vat-local count changes. -/
+def refOp (g : GC) (t i : Nat) (clone : Bool) : Option GC :=
+  if t < g.participants then
+    (if clone then g.heap.dup i else g.heap.drop i t).map fun h => { g with heap := h }
   else none
 
 def publish (g : GC) : GC :=
-  { g with todo := g.buffered ++ g.todo, satb := fun _ => [] }
+  { g with todo := g.buffered ++ g.todo, heap := { g.heap with satb := fun _ => [] } }
 
 /-- Scan only a newly discovered object. Marking and enqueuing the
     current outgoing edges constitute one collector step. -/
@@ -782,17 +806,17 @@ def scan (g : GC) : Option GC :=
     match g.todo with
     | [] => none
     | i :: tail =>
-      if g.heap.seg.isMarked i then some { g with todo := tail }
-      else if i < 512 ∧ g.heap.seg.isAllocated i = true then
+      if g.heap.seg.isMarked i ∨ g.heap.seg.isAllocated i = false then
+        some { g with todo := tail }
+      else
         some { g with
           todo := g.heap.refs i ++ tail
           heap := { g.heap with seg := g.heap.seg.setMark i true } }
-      else none
   else none
 
 def enterSweep (g : GC) : Option GC :=
   if g.phase = .mark ∧ g.allAck = true ∧ g.todo = [] ∧ g.buffered = [] then
-    some { g.atPhase .sweep with heap := { g.heap with seg := sweepSegmentBitwise g.heap.seg } }
+    some { g.atPhase .sweep with heap := { g.heap with phase := .sweep, seg := sweepSegmentBitwise g.heap.seg } }
   else none
 
 def finishCycle (g : GC) : Option GC :=
@@ -805,19 +829,23 @@ inductive Event where
   | swap (t src field target : Nat)
   | dup (t i : Nat)
   | drop (t i : Nat)
+  | promote (t i : Nat)
+  | resetReuse (t i : Nat) (tag : UInt16) (fields : List Nat)
   | publish
   | scan
 
-/-- Executable schedules between entry into Sync2 and the sweep cut. -/
+/-- Executable schedules between entry into Sync1 and the sweep cut. -/
 def step (g : GC) (e : Event) : Option GC :=
-  if g.phase.black then
+  if g.phase.logging then
     match e with
     | .ack t => acknowledge g t
     | .mark => enterMark g
     | .alloc t count tag fields => fresh g t count tag fields
     | .swap t x k y => swap g t x k y
-    | .dup t i => sharedRef g t i true
-    | .drop t i => sharedRef g t i false
+    | .dup t i => refOp g t i true
+    | .drop t i => refOp g t i false
+    | .promote t i => promote g t i
+    | .resetReuse t i tag fields => resetReuse g t i tag fields
     | .publish => some (publish g)
     | .scan => scan g
   else none
@@ -927,6 +955,51 @@ theorem tooth_white_allocation_reclaimed :
       (sweepSegmentBitwise h.seg).isAllocated i
     survives false = some false ∧ survives true = some true := by decide +kernel
 
+/-- #tooth Promotion after the mark reset must protect even an unqueued slot. -/
+theorem tooth_promoted_cell_survives :
+    (do
+      let s ← sampleSnapshot
+      let p ← run s [.promote 1 6]
+      let swept := sweepSegmentBitwise p.heap.seg
+      return (s.heap.seg.isOwned 6, p.heap.rc 6, p.heap.seg.isOwned 6,
+        p.heap.seg.isMarked 6, swept.isAllocated 6)) = some (true, 0, false, true, true) := by
+  decide +kernel
+
+private def hybridHeap : Heap :=
+  { seg := Segment.ofWords #[9,0,0,0,0,0,0,0] #[1,0,0,0,0,0,0,0] emptyWords rfl rfl rfl 4
+    rc := fun i => if i = 0 then 1 else 0
+    refs := fun i => if i = 0 then [3] else [] }
+
+private def hybridTrial (edits scans : List Event) : Option (List Nat × Bool × Bool) := do
+  let a ← beginCycle { heap := hybridHeap, participants := 1 }
+  let s ← enterSync2 (← acknowledge a 0) [0]
+  let m ← run s ([.ack 0, .mark] ++ edits)
+  let last ← run m (scans ++ [.publish, .scan, .ack 0])
+  let swept ← enterSweep last
+  return (m.satb 0, swept.heap.seg.isAllocated 0, swept.heap.seg.isAllocated 3)
+
+/-- #tooth Reset hides the only edge to 3. A last drop even frees the queued
+    root. In both cases only the published old edge can save the child. -/
+theorem tooth_hybrid_child_survives :
+    hybridTrial [.resetReuse 0 0 7 [0]] [.scan, .scan] = some ([3], true, true) ∧
+    hybridTrial [.drop 0 0] [.scan] = some ([3], false, true) ∧
+    hybridTrial [.promote 0 0] [.scan] = some ([3], true, true) := by decide +kernel
+
+/-- #tooth The initial handshake cannot erase an earlier promotion. -/
+theorem tooth_sync1_promotion_survives :
+    (do
+      let a ← beginCycle { heap := hybridHeap, participants := 1 }
+      let b ← run a [.promote 0 0, .publish, .ack 0]
+      let s ← enterSync2 b []
+      let last ← run s [.ack 0, .mark, .publish, .scan, .scan, .scan, .ack 0]
+      let swept ← enterSweep last
+      return (b.heap.seg.isMarked 0, swept.heap.seg.isAllocated 0, swept.heap.seg.isAllocated 3)) =
+        some (true, true, true) := by decide +kernel
+
+#trjitt_verify_axioms tooth_promoted_cell_survives
+#trjitt_verify_axioms tooth_hybrid_child_survives
+#trjitt_verify_axioms tooth_sync1_promotion_survives
+
 theorem acknowledge_once {g out : GC} {t : Nat} (ok : acknowledge g t = some out) :
     t < g.participants ∧ g.ack t = 0 ∧ out.ack t = 1 ∧
     (∀ u, u ≠ t → out.ack u = g.ack u) ∧ (acknowledge out t).isNone = true := by
@@ -970,54 +1043,81 @@ theorem handshake_resets {g out : GC} {roots : List Nat}
 
 /-! ## Safety for arbitrary successful interleavings
 
-A target is discovered if it is marked, queued for scanning, or in any
-mutator buffer. The key invariant concerns each *old* edge. Either its
-target has been discovered, or its still-white source retains the edge.
-The collector never consults a saved graph when making a decision.
+A released local slot is finished just like a black one. Its children
+have been logged and any later allocation in that slot is black. Shared
+cells cannot be released locally. Every old edge is either protected or
+still present on a white allocated source, including across slot reuse.
 -/
 
+private def Finished (s : Segment) (i : Nat) : Prop :=
+  s.isMarked i = true ∨ s.isAllocated i = false
+
+private def Shared (s : Segment) (i : Nat) : Prop :=
+  s.isAllocated i = true ∧ s.isOwned i = false
+
 private def Seen (g : GC) (i : Nat) : Prop :=
-  g.heap.seg.isMarked i = true ∨ i ∈ g.todo ∨ i ∈ g.buffered
+  Finished g.heap.seg i ∨ i ∈ g.todo ∨ i ∈ g.buffered
 
 private structure Progress (a b : GC) : Prop where
-  alloc : ∀ i, a.heap.seg.isAllocated i = true → b.heap.seg.isAllocated i = true
-  mark : ∀ i, a.heap.seg.isMarked i = true → b.heap.seg.isMarked i = true
-  black : ∀ i, a.heap.seg.isAllocated i = false → b.heap.seg.isAllocated i = true →
-    b.heap.seg.isMarked i = true
+  shared : ∀ i, Shared a.heap.seg i → Shared b.heap.seg i
+  finished : ∀ i, Finished a.heap.seg i → Finished b.heap.seg i
   seen : ∀ i, Seen a i → Seen b i
-  edge : ∀ x y, a.heap.seg.isAllocated x = true → a.heap.seg.isMarked x = false →
-    y ∈ a.heap.refs x → Seen b y ∨ (b.heap.seg.isMarked x = false ∧ y ∈ b.heap.refs x)
+  edge : ∀ x y, ¬Finished a.heap.seg x → y ∈ a.heap.refs x →
+    Seen b y ∨ (¬Finished b.heap.seg x ∧ y ∈ b.heap.refs x)
 
 private theorem Progress.trans {a b c : GC} (ab : Progress a b) (bc : Progress b c) :
     Progress a c := by
-  refine ⟨fun i h => bc.alloc i (ab.alloc i h), fun i h => bc.mark i (ab.mark i h),
-    ?_, fun i h => bc.seen i (ab.seen i h), ?_⟩
-  · intro i ha hc
-    cases hb : b.heap.seg.isAllocated i with
-    | true => exact bc.mark i (ab.black i ha hb)
-    | false => exact bc.black i hb hc
-  · intro x y hx white ref
-    rcases ab.edge x y hx white ref with done | ⟨still, intact⟩
-    · exact Or.inl (bc.seen y done)
-    · exact bc.edge x y (ab.alloc x hx) still intact
+  refine ⟨fun i h => bc.shared i (ab.shared i h), fun i h => bc.finished i (ab.finished i h),
+    fun i h => bc.seen i (ab.seen i h), ?_⟩
+  intro x y white ref
+  rcases ab.edge x y white ref with done | ⟨still, intact⟩
+  · exact Or.inl (bc.seen y done)
+  · exact bc.edge x y still intact
 
-private theorem progress_unchanged {a b : GC} (heap : b.heap = a.heap)
-    (queue : b.todo = a.todo) (buffers : b.buffered = a.buffered) : Progress a b := by
-  constructor <;> simp [Seen, heap, queue, buffers] <;> grind
+private theorem progress_unchanged {a b : GC} (seg : b.heap.seg = a.heap.seg)
+    (refs : b.heap.refs = a.heap.refs) (queue : b.todo = a.todo)
+    (buffers : b.buffered = a.buffered) : Progress a b := by
+  constructor <;> simp [Seen, seg, refs, queue, buffers] <;> grind
 
 private theorem progress_publish (g : GC) : Progress g (publish g) := by
-  refine ⟨fun _ h => h, fun _ h => h, ?_, ?_, fun _ _ _ w r => .inr ⟨w, r⟩⟩
-  · intro i ha hb
-    exact absurd (show g.heap.seg.isAllocated i = true from hb) (by simp [ha])
-  · intro i h
-    rcases h with m | q | b
-    · exact .inl m
-    · exact .inr (.inl (List.mem_append_right _ q))
-    · exact .inr (.inl (List.mem_append_left _ b))
+  refine ⟨fun _ h => h, fun _ h => h, ?_, fun _ _ w r => .inr ⟨w, r⟩⟩
+  intro i h
+  rcases h with m | q | b
+  · exact .inl m
+  · exact .inr (.inl (List.mem_append_right _ q))
+  · exact .inr (.inl (List.mem_append_left _ b))
 
 private theorem buffered_iff (g : GC) (i : Nat) :
     i ∈ g.buffered ↔ ∃ t, t < g.participants ∧ i ∈ g.satb t := by
   simp [GC.buffered]
+
+private theorem progress_logged {g : GC} {h : Heap} {t : Nat} {old : List Nat}
+    (active : g.phase.logging = true) (ht : t < g.participants)
+    (log : h.satb = g.heap.logFields t old)
+    (shared : ∀ i, Shared g.heap.seg i → Shared h.seg i)
+    (finished : ∀ i, Finished g.heap.seg i → Finished h.seg i)
+    (edges : ∀ x y, ¬Finished g.heap.seg x → y ∈ g.heap.refs x →
+      y ∈ old ∨ (¬Finished h.seg x ∧ y ∈ h.refs x)) :
+    Progress g { g with heap := h } := by
+  change g.heap.phase.logging = true at active
+  rw [Heap.logFields, ite_eq_left active] at log
+  refine ⟨shared, finished, ?_, ?_⟩
+  · intro i seen
+    rcases seen with m | q | b
+    · exact .inl (finished i m)
+    · exact .inr (.inl q)
+    · obtain ⟨u, hu, mem⟩ := (buffered_iff g i).mp b
+      refine .inr (.inr ((buffered_iff _ i).mpr ⟨u, hu, ?_⟩))
+      change i ∈ h.satb u
+      change i ∈ g.heap.satb u at mem
+      by_cases eq : u = t
+      · subst u; simp [log, replaceAt, mem]
+      · simp [log, replaceAt, eq, mem]
+  · intro x y white ref
+    refine (edges x y white ref).imp (fun mem => ?_) id
+    refine .inr (.inr ((buffered_iff _ _).mpr ⟨t, ht, ?_⟩))
+    change y ∈ h.satb t
+    simp [log, replaceAt, mem]
 
 private theorem progress_swap {g out : GC} {t src field target : Nat}
     (logging : g.phase.logging = true) (ok : swap g t src field target = some out) :
@@ -1028,38 +1128,117 @@ private theorem progress_swap {g out : GC} {t src field target : Nat}
     split at ok
     · contradiction
     · next old read =>
-      simp only [satbWriteBarrier, logging, ↓reduceIte, Option.some.injEq] at ok
+      cases ok
+      refine progress_logged (old := [old]) logging valid.1 rfl (fun _ h => h) (fun _ h => h) ?_
+      intro x y white ref
+      by_cases h : x = src
+      · subst x
+        obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp ref
+        by_cases he : field = k
+        · subst k; rw [read] at hk; cases hk; exact .inl (by simp)
+        · refine .inr ⟨white, List.mem_iff_getElem?.mpr ⟨k, ?_⟩⟩
+          simp [satbWriteBarrier, replaceAt, List.getElem?_set_ne he, hk]
+      · exact .inr ⟨white, by simp [satbWriteBarrier, replaceAt, h, ref]⟩
+  · contradiction
+
+private theorem progress_promote {g out : GC} {t i : Nat}
+    (active : g.phase.logging = true) (ok : promote g t i = some out) :
+    Progress g out := by
+  unfold promote Heap.promote at ok
+  split at ok
+  · next ht =>
+    split at ok
+    · next good =>
+      simp only [Bool.and_eq_true] at good
+      have hi := Segment.allocated_lt good.1.1
+      change g.heap.phase.logging = true at active
+      simp only [active, ↓reduceIte, Option.map_some, Option.some.injEq] at ok
       subst out
-      refine ⟨fun _ h => h, fun _ h => h, ?_, ?_, ?_⟩
-      · intro i ha hb
-        exact absurd (show g.heap.seg.isAllocated i = true from hb) (by simp [ha])
-      · intro i h
-        rcases h with m | q | b
-        · exact .inl m
-        · exact .inr (.inl q)
-        · obtain ⟨u, hu, mem⟩ := (buffered_iff g i).mp b
-          refine .inr (.inr ((buffered_iff _ i).mpr ⟨u, hu, ?_⟩))
-          change i ∈ replaceAt g.satb t (old :: g.satb t) u
-          by_cases h : u = t
-          · subst u; simp [replaceAt, mem]
-          · simp [replaceAt, h, mem]
-      · intro x y _ white ref
-        by_cases h : x = src
-        · subst x
-          obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp ref
-          by_cases he : field = k
-          · subst k
-            rw [read] at hk
-            cases hk
-            refine .inl (.inr (.inr ((buffered_iff _ _).mpr ⟨t, valid.1, ?_⟩)))
-            simp [writeField, replaceAt]
-          · refine .inr ⟨white, List.mem_iff_getElem?.mpr ⟨k, ?_⟩⟩
-            simp [writeField, replaceAt, List.getElem?_set_ne he, hk]
-        · exact .inr ⟨white, by simp [writeField, replaceAt, h, ref]⟩
+      refine progress_logged (old := if g.heap.phase = .sync1 then i :: g.heap.refs i
+        else g.heap.refs i) active ht rfl ?_ ?_ ?_
+      · intro j hj
+        refine ⟨hj.1, ?_⟩
+        exact (test_putSlot g.heap.seg.ownedSize hi false j).trans (by split; rfl; exact hj.2)
+      · intro j hj
+        refine hj.imp (fun m => ?_) id
+        exact (test_putSlot g.heap.seg.markSize hi true j).trans (by split; rfl; exact m)
+      · intro x y white ref
+        by_cases eq : x = i
+        · subst x; left; split <;> simp [ref]
+        · refine .inr ⟨fun done => white (done.imp (fun m => ?_) id), ref⟩
+          exact ((test_putSlot g.heap.seg.markSize hi true x).trans (ite_eq_right eq)).symm.trans m
+    · contradiction
+  · contradiction
+
+private theorem progress_reset {g out : GC} {t i : Nat} {tag : UInt16} {fs : List Nat}
+    (active : g.phase.logging = true) (ok : resetReuse g t i tag fs = some out) :
+    Progress g out := by
+  unfold resetReuse Heap.resetReuse Heap.reset at ok
+  split at ok
+  · next ht =>
+    split at ok
+    · contradiction
+    · next tok hit =>
+      simp at hit
+      obtain ⟨_, rfl⟩ := hit
+      split at ok
+      · cases ok
+        refine progress_logged (old := g.heap.refs i) active ht rfl (fun _ h => h) (fun _ h => h) ?_
+        intro x y white ref
+        by_cases eq : x = i
+        · subst x; exact .inl ref
+        · exact .inr ⟨white, by simp [replaceAt, eq, ref]⟩
+      · contradiction
+  · contradiction
+
+private theorem progress_release {g : GC} {t i : Nat} (active : g.phase.logging = true)
+    (ht : t < g.participants) (hi : i < 512) (owned : g.heap.seg.isOwned i = true) :
+    Progress g { g with heap := g.heap.release i hi t } := by
+  have other (j : Nat) (ne : j ≠ i) :
+      Finished (g.heap.release i hi t).seg j ↔ Finished g.heap.seg j := by
+    unfold Finished
+    rw [show (g.heap.release i hi t).seg.isMarked j = g.heap.seg.isMarked j from
+          (test_putSlot g.heap.seg.markSize hi false j).trans (ite_eq_right ne),
+        show (g.heap.release i hi t).seg.isAllocated j = g.heap.seg.isAllocated j from
+          (g.heap.seg.isAllocated_set i hi false j).trans (ite_eq_right ne)]
+  refine progress_logged (old := g.heap.refs i) active ht rfl ?_ ?_ ?_
+  · intro j hj
+    have ne : j ≠ i := by intro eq; subst j; exact Bool.noConfusion (owned.symm.trans hj.2)
+    exact ⟨(g.heap.seg.isAllocated_set i hi false j).trans ((ite_eq_right ne).trans hj.1),
+      (test_putSlot g.heap.seg.ownedSize hi false j).trans ((ite_eq_right ne).trans hj.2)⟩
+  · intro j hj
+    by_cases eq : j = i
+    · subst j; exact .inr ((g.heap.seg.isAllocated_set i hi false i).trans (ite_eq_left rfl))
+    · exact (other j eq).mpr hj
+  · intro x y white ref
+    by_cases eq : x = i
+    · subst x; exact .inl ref
+    · exact .inr ⟨fun h => white ((other x eq).mp h), by simp [Heap.release, replaceAt, eq, ref]⟩
+
+private theorem progress_ref {g out : GC} {t i : Nat} {clone : Bool}
+    (active : g.phase.logging = true) (ok : refOp g t i clone = some out) : Progress g out := by
+  unfold refOp at ok
+  split at ok
+  · next ht =>
+    cases clone
+    · simp only [Bool.false_eq_true, ↓reduceIte, Heap.drop] at ok
+      split at ok
+      · split at ok
+        · cases ok; exact progress_unchanged rfl rfl rfl rfl
+        · split at ok
+          · split at ok
+            · next valid => cases ok; exact progress_release active ht valid.1 valid.2
+            · contradiction
+          · cases ok; exact progress_unchanged rfl rfl rfl rfl
+      · contradiction
+    · simp only [↓reduceIte, Heap.dup] at ok
+      split at ok
+      · split at ok <;> cases ok <;> exact progress_unchanged rfl rfl rfl rfl
+      · contradiction
   · contradiction
 
 private theorem progress_fresh {g out : GC} {t count : Nat} {tag : UInt16} {fields : List Nat}
-    (active : g.phase.black = true) (ok : fresh g t count tag fields = some out) :
+    (active : g.phase.logging = true) (ok : fresh g t count tag fields = some out) :
     Progress g out := by
   unfold fresh Heap.alloc at ok
   split at ok
@@ -1077,26 +1256,26 @@ private theorem progress_fresh {g out : GC} {t count : Nat} {tag : UInt16} {fiel
         change testSlot (putSlot s.markWords i true) j = _
         rw [test_putSlot s.markSize hi, metadata]
         rfl
-      have mono (j : Nat) (h : g.heap.seg.isMarked j = true) :
-          (g.heap.install s i count true tag fields).seg.isMarked j = true := by
-        simp [marks, h]
-      refine ⟨?_, mono, ?_, ?_, ?_⟩
+      have otherDone (j : Nat) (ne : j ≠ i) :
+          Finished (g.heap.install s i count true tag fields).seg j ↔ Finished g.heap.seg j := by
+        unfold Finished
+        rw [marks, ite_eq_right ne, show (g.heap.install s i count true tag fields).seg.isAllocated j =
+          g.heap.seg.isAllocated j from other j ne]
+      have mono (j : Nat) (h : Finished g.heap.seg j) :
+          Finished (g.heap.install s i count true tag fields).seg j := by
+        by_cases eq : j = i
+        · exact .inl ((marks j).trans (ite_eq_left eq))
+        · exact (otherDone j eq).mpr h
+      refine ⟨?_, mono, fun j h => h.imp (mono j) id, ?_⟩
       · intro j hj
-        have ne : j ≠ i := by intro h; subst j; simp [free] at hj
-        exact (other j ne).trans hj
-      · intro j hj hj'
-        have he : j = i := by
-          by_cases hn : j = i
-          · exact hn
-          have bad := (other j hn).trans hj
-          exact absurd (show s.isAllocated j = true from hj') (by simp [bad])
-        subst j
-        exact (marks i).trans (ite_eq_left rfl)
-      · intro j h
-        exact h.imp (mono j) id
-      · intro x y hx white ref
-        have ne : x ≠ i := by intro h; subst x; simp [free] at hx
-        refine .inr ⟨(marks x).trans (by simp [ne, white]), ?_⟩
+        have ne : j ≠ i := by intro h; subst j; exact Bool.noConfusion (free.symm.trans hj.1)
+        refine ⟨(other j ne).trans hj.1, ?_⟩
+        apply (test_putSlot s.ownedSize hi (count != RC_INCINERATOR) j).trans
+        rw [ite_eq_right ne, (allocSlotBitmap_preserves_metadata ha).2]
+        exact hj.2
+      · intro x y white ref
+        have ne : x ≠ i := by intro h; subst x; exact white (.inr free)
+        refine .inr ⟨fun h => white ((otherDone x ne).mp h), ?_⟩
         simp [Heap.install, replaceAt, ne, ref]
   · contradiction
 
@@ -1104,6 +1283,11 @@ private theorem progress_fresh {g out : GC} {t count : Nat} {tag : UInt16} {fiel
 #trjitt_verify_axioms progress_unchanged
 #trjitt_verify_axioms progress_publish
 #trjitt_verify_axioms buffered_iff
+#trjitt_verify_axioms progress_logged
+#trjitt_verify_axioms progress_promote
+#trjitt_verify_axioms progress_reset
+#trjitt_verify_axioms progress_release
+#trjitt_verify_axioms progress_ref
 #trjitt_verify_axioms progress_swap
 #trjitt_verify_axioms progress_fresh
 
@@ -1116,9 +1300,7 @@ private theorem progress_scan {g out : GC} (ok : scan g = some out) : Progress g
       split at ok
       · next marked =>
         cases ok
-        refine ⟨fun _ h => h, fun _ h => h, ?_, ?_, fun _ _ _ w r => .inr ⟨w, r⟩⟩
-        · intro j ha hb
-          exact absurd (show g.heap.seg.isAllocated j = true from hb) (by simp [ha])
+        refine ⟨fun _ h => h, fun _ h => h, ?_, fun _ _ w r => .inr ⟨w, r⟩⟩
         · intro j h
           rcases h with m | q | b
           · exact .inl m
@@ -1127,41 +1309,33 @@ private theorem progress_scan {g out : GC} (ok : scan g = some out) : Progress g
             · exact .inl marked
             · exact .inr (.inl mem)
           · exact .inr (.inr b)
-      · split at ok
-        · next valid =>
-          cases ok
-          have marks (j : Nat) :
-              (g.heap.seg.setMark i true).isMarked j =
-                if j = i then true else g.heap.seg.isMarked j :=
-            test_putSlot g.heap.seg.markSize valid.1 true j
-          have mono (j : Nat) (h : g.heap.seg.isMarked j = true) :
-              (g.heap.seg.setMark i true).isMarked j = true := by simp [marks, h]
-          refine ⟨fun _ h => h, mono, ?_, ?_, ?_⟩
-          · intro j ha hb
-            exact absurd (show g.heap.seg.isAllocated j = true from hb) (by simp [ha])
-          · intro j h
-            rcases h with m | q | b
-            · exact .inl (mono _ m)
-            · rw [todo, List.mem_cons] at q
-              rcases q with rfl | mem
-              · exact .inl ((marks _).trans (ite_eq_left rfl))
-              · exact .inr (.inl (List.mem_append_right _ mem))
-            · exact .inr (.inr b)
-          · intro x y _ white ref
-            by_cases he : x = i
-            · subst x; exact .inl (.inr (.inl (List.mem_append_left _ ref)))
-            · exact .inr ⟨(marks x).trans (by simp [he, white]), ref⟩
-        · contradiction
-  · contradiction
-
-private theorem sharedRef_eq {g out : GC} {t i : Nat} {clone : Bool}
-    (ok : sharedRef g t i clone = some out) : out = g := by
-  unfold sharedRef at ok
-  split at ok
-  · next h =>
-    obtain ⟨d, r⟩ := Heap.shared_zero_writes h.2.1 h.2.2
-    simp [d, r] at ok
-    exact ok.symm
+      · next pending =>
+        cases ok
+        have alloc : g.heap.seg.isAllocated i = true := by
+          cases he : g.heap.seg.isAllocated i
+          · exact False.elim (pending (.inr he))
+          · rfl
+        have marks (j : Nat) :
+            (g.heap.seg.setMark i true).isMarked j =
+              if j = i then true else g.heap.seg.isMarked j :=
+          test_putSlot g.heap.seg.markSize (Segment.allocated_lt alloc) true j
+        have mono (j : Nat) (h : Finished g.heap.seg j) :
+            Finished (g.heap.seg.setMark i true) j :=
+          h.imp (fun m => by simp [marks, m]) id
+        refine ⟨fun _ h => h, mono, ?_, ?_⟩
+        · intro j h
+          rcases h with m | q | b
+          · exact .inl (mono _ m)
+          · rw [todo, List.mem_cons] at q
+            rcases q with rfl | mem
+            · exact .inl (.inl ((marks _).trans (ite_eq_left rfl)))
+            · exact .inr (.inl (List.mem_append_right _ mem))
+          · exact .inr (.inr b)
+        · intro x y white ref
+          by_cases he : x = i
+          · subst x; exact .inl (.inr (.inl (List.mem_append_left _ ref)))
+          · refine .inr ⟨fun h => white (h.imp (fun m => ?_) id), ref⟩
+            exact ((marks x).trans (ite_eq_right he)).symm.trans m
   · contradiction
 
 private theorem progress_step {g out : GC} {e : Event} (ok : step g e = some out) :
@@ -1174,25 +1348,22 @@ private theorem progress_step {g out : GC} {e : Event} (ok : step g e = some out
       change acknowledge g t = some out at ok
       unfold acknowledge at ok
       split at ok
-      · cases ok; exact progress_unchanged rfl rfl rfl
+      · cases ok; exact progress_unchanged rfl rfl rfl rfl
       · contradiction
     | mark =>
       change enterMark g = some out at ok
       unfold enterMark at ok
       split at ok
-      · cases ok; exact progress_unchanged rfl rfl rfl
+      · cases ok; exact progress_unchanged rfl rfl rfl rfl
       · contradiction
     | alloc t c tag fs => exact progress_fresh (t := t) (count := c) (tag := tag) (fields := fs) active ok
     | swap t x k y =>
-      have logging : g.phase.logging = true := by
-        cases hp : g.phase <;> simp [hp, Phase.black, Phase.logging] at active ⊢
-      exact progress_swap (t := t) (src := x) (field := k) (target := y) logging ok
-    | dup t i =>
-      have := sharedRef_eq (g := g) (t := t) (i := i) (clone := true) (out := out) ok
-      subst out; exact progress_unchanged rfl rfl rfl
-    | drop t i =>
-      have := sharedRef_eq (g := g) (t := t) (i := i) (clone := false) (out := out) ok
-      subst out; exact progress_unchanged rfl rfl rfl
+      exact progress_swap (t := t) (src := x) (field := k) (target := y) active ok
+    | dup t i => exact progress_ref (t := t) (i := i) (clone := true) active ok
+    | drop t i => exact progress_ref (t := t) (i := i) (clone := false) active ok
+    | promote t i => exact progress_promote (t := t) (i := i) active ok
+    | resetReuse t i tag fs =>
+      exact progress_reset (t := t) (i := i) (tag := tag) (fs := fs) active ok
     | publish =>
       change some (publish g) = some out at ok
       cases ok; exact progress_publish _
@@ -1204,7 +1375,7 @@ private theorem progress_run {g out : GC} {events : List Event} (ok : run g even
   induction events generalizing g with
   | nil =>
     cases ok
-    exact progress_unchanged rfl rfl rfl
+    exact progress_unchanged rfl rfl rfl rfl
   | cons e es ih =>
     rw [run, Option.bind_eq_some_iff] at ok
     obtain ⟨mid, first, rest⟩ := ok
@@ -1217,79 +1388,119 @@ private theorem startSnapshot_white (g : GC) (roots : List Nat) (i : Nat) :
   rw [Array.getElem?_replicate]
   split <;> simp [bit]
 
-private theorem marked_at_cut {g : GC} {i : Nat} (empty : g.todo = []) (quiet : g.buffered = [])
-    (seen : Seen g i) : g.heap.seg.isMarked i = true := by
+private theorem finished_at_cut {g : GC} {i : Nat} (empty : g.todo = []) (quiet : g.buffered = [])
+    (seen : Seen g i) : Finished g.heap.seg i := by
   simpa [Seen, empty, quiet] using seen
 
-private theorem live_marked {g snap last : GC} {roots : List Nat} {i : Nat}
+private theorem live_finished {g snap last : GC} {roots : List Nat} {i : Nat}
     (start : enterSync2 g roots = some snap)
     (valid : ∀ x, Reachable snap.heap roots x → snap.heap.seg.isAllocated x = true)
     (steps : Progress snap last) (empty : last.todo = []) (quiet : last.buffered = [])
-    (live : Reachable snap.heap roots i) : last.heap.seg.isMarked i = true := by
+    (live : Reachable snap.heap roots i) : Finished last.heap.seg i := by
   unfold enterSync2 at start
   split at start
   · cases start
     induction live with
-    | root mem => exact marked_at_cut empty quiet (steps.seen _ (.inr (.inl mem)))
+    | root mem => exact finished_at_cut empty quiet (steps.seen _ (.inr (.inl (List.mem_append_left _ mem))))
     | @edge x y path ref ih =>
-      rcases steps.edge x y (valid _ path) (startSnapshot_white _ _ x) ref with found | intact
-      · exact marked_at_cut empty quiet found
-      · rw [intact.1] at ih; contradiction
+      have white : ¬Finished (startSnapshot g roots).heap.seg x := by
+        simp [Finished, startSnapshot_white, valid _ path]
+      rcases steps.edge x y white ref with found | intact
+      · exact finished_at_cut empty quiet found
+      · exact False.elim (intact.1 ih)
   · contradiction
 
-/-- Snapshot safety for a single sweep. A valid enumeration names allocated
-    objects along all root paths. The second disjunct covers every slot born
-    after the snapshot, even if it is in no root or edge. -/
+private theorem sweep_finished {last swept : GC} {i : Nat}
+    (cut : enterSweep last = some swept) (alloc : last.heap.seg.isAllocated i = true)
+    (done : Finished last.heap.seg i) : swept.heap.seg.isAllocated i = true := by
+  have mark : last.heap.seg.isMarked i = true := done.resolve_right (by simp [alloc])
+  unfold enterSweep at cut
+  split at cut
+  · cases cut
+    change (sweepSegmentBitwise last.heap.seg).isAllocated i = true
+    rw [sweepSegmentBitwise_preserves_perceus_and_marked _ _ (Segment.allocated_lt alloc),
+        alloc, mark]
+    simp
+  · contradiction
+
+/-- Every reachable shared cell survives, even across last drops of local
+    ancestors. Reachable local cells and fresh allocations also survive
+    unless explicitly released by their owner before the sweep. -/
 theorem incinerator_satb_never_reclaims_live {g snap last swept : GC} {roots : List Nat}
     {events : List Event} {i : Nat}
     (start : enterSync2 g roots = some snap)
     (valid : ∀ x, Reachable snap.heap roots x → snap.heap.seg.isAllocated x = true)
     (trace : run snap events = some last) (cut : enterSweep last = some swept)
-    (live : Reachable snap.heap roots i ∨
+    (live : (Reachable snap.heap roots i ∧
+        (snap.heap.seg.isOwned i = false ∨ last.heap.seg.isAllocated i = true)) ∨
       (snap.heap.seg.isAllocated i = false ∧ last.heap.seg.isAllocated i = true)) :
     swept.heap.seg.isAllocated i = true := by
   have steps := progress_run trace
-  unfold enterSweep at cut
-  split at cut
-  · next ready =>
-    cases cut
-    have both : last.heap.seg.isAllocated i = true ∧ last.heap.seg.isMarked i = true := by
-      rcases live with path | ⟨free, alloc⟩
-      · exact ⟨steps.alloc i (valid _ path), live_marked start valid steps ready.2.2.1 ready.2.2.2 path⟩
-      · exact ⟨alloc, steps.black i free alloc⟩
-    change (sweepSegmentBitwise last.heap.seg).isAllocated i = true
-    rw [sweepSegmentBitwise_preserves_perceus_and_marked _ _ (Segment.allocated_lt both.1),
-        both.1, both.2]
-    simp
-  · contradiction
+  rcases live with ⟨path, keep⟩ | ⟨free, alloc⟩
+  · have alloc := keep.elim (fun shared => (steps.shared i ⟨valid _ path, shared⟩).1) id
+    apply sweep_finished cut alloc
+    unfold enterSweep at cut
+    split at cut
+    · next ready => exact live_finished start valid steps ready.2.2.1 ready.2.2.2 path
+    · contradiction
+  · exact sweep_finished cut alloc (steps.finished i (.inr free))
 
 #trjitt_verify_axioms progress_scan
-#trjitt_verify_axioms sharedRef_eq
+#trjitt_verify_axioms sweep_finished
 #trjitt_verify_axioms progress_step
 #trjitt_verify_axioms progress_run
 #trjitt_verify_axioms startSnapshot_white
-#trjitt_verify_axioms marked_at_cut
-#trjitt_verify_axioms live_marked
+#trjitt_verify_axioms finished_at_cut
+#trjitt_verify_axioms live_finished
 #trjitt_verify_axioms incinerator_satb_never_reclaims_live
 
-/-- No survival assumption at the end of marking is needed for an
-    allocation observed at *any* intermediate point in the schedule. -/
+/-- Once black and shared, a slot survives every remaining interleaving. -/
+theorem incinerator_black_shared_survives {mid last swept : GC} {after : List Event}
+    {i : Nat} (post : run mid after = some last) (cut : enterSweep last = some swept)
+    (alloc : mid.heap.seg.isAllocated i = true) (shared : mid.heap.seg.isOwned i = false)
+    (mark : mid.heap.seg.isMarked i = true) : swept.heap.seg.isAllocated i = true := by
+  have steps := progress_run post
+  exact sweep_finished cut (steps.shared i ⟨alloc, shared⟩).1 (steps.finished i (.inl mark))
+
+/-- No root membership or final allocation hypothesis is needed for a
+    promotion followed by any successful schedule through the sweep cut. -/
+theorem incinerator_promoted_survives_suffix {g mid last swept : GC} {after : List Event}
+    {t i : Nat} (promoted : step g (.promote t i) = some mid)
+    (post : run mid after = some last) (cut : enterSweep last = some swept) :
+    swept.heap.seg.isAllocated i = true := by
+  unfold step at promoted
+  split at promoted
+  · next active =>
+    change promote g t i = some mid at promoted
+    unfold promote Heap.promote at promoted
+    split at promoted
+    · split at promoted
+      · next good =>
+        simp only [Bool.and_eq_true] at good
+        have hi := Segment.allocated_lt good.1.1
+        change g.heap.phase.logging = true at active
+        simp only [active, ↓reduceIte, Option.map_some, Option.some.injEq] at promoted
+        subst mid
+        exact incinerator_black_shared_survives post cut good.1.1
+          ((test_putSlot g.heap.seg.ownedSize hi false i).trans (ite_eq_left rfl))
+          ((test_putSlot g.heap.seg.markSize hi true i).trans (ite_eq_left rfl))
+      · contradiction
+    · contradiction
+  · contradiction
+
+#trjitt_verify_axioms incinerator_promoted_survives_suffix
+
 theorem incinerator_fresh_survives_suffix {snap mid last swept : GC} {before after : List Event}
     {i : Nat} (pre : run snap before = some mid) (post : run mid after = some last)
     (old : snap.heap.seg.isAllocated i = false) (born : mid.heap.seg.isAllocated i = true)
-    (cut : enterSweep last = some swept) : swept.heap.seg.isAllocated i = true := by
-  have black := (progress_run pre).black i old born
-  have alloc := (progress_run post).alloc i born
-  have mark := (progress_run post).mark i black
-  unfold enterSweep at cut
-  split at cut
-  · cases cut
-    change (sweepSegmentBitwise last.heap.seg).isAllocated i = true
-    rw [sweepSegmentBitwise_preserves_perceus_and_marked _ _ (Segment.allocated_lt alloc), alloc, mark]
-    simp
-  · contradiction
+    (shared : mid.heap.seg.isOwned i = false)
+    (cut : enterSweep last = some swept) : swept.heap.seg.isAllocated i = true :=
+  incinerator_black_shared_survives post cut born shared
+    (((progress_run pre).finished i (.inr old)).resolve_right (by simp [born]))
 
-private theorem sampleHeap_valid (i : Nat) (path : Reachable sampleHeap [0] i) :
+#trjitt_verify_axioms incinerator_black_shared_survives
+
+private theorem sampleHeap_valid (i : Nat) (path : Reachable { sampleHeap with phase := .sync2 } [0] i) :
     sampleHeap.seg.isAllocated i = true := by
   have range : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by
     induction path with
@@ -1307,7 +1518,7 @@ theorem sampleTrace_inhabited :
       run snap sampleTrace = some last ∧ enterSweep last = some swept ∧
       Reachable snap.heap [0] 3 ∧
       (snap.heap.seg.isAllocated 8 = false ∧ last.heap.seg.isAllocated 8 = true) := by
-  let g : GC := { heap := sampleHeap, participants := 2, phase := .sync1,
+  let g : GC := { heap := { sampleHeap with phase := .sync1 }, participants := 2,
                   ack := replaceAt (replaceAt (fun _ => 0) 1 1) 0 1 }
   let snap := startSnapshot g [0]
   have success : ((run snap sampleTrace).bind enterSweep).isSome = true := by
@@ -1333,50 +1544,72 @@ begin at byte 0, the ownership words at 64, and the mark words at 128.
 The low three bits of the word argument select a word in each bitmap.
 -/
 
-/-- Arguments are payload pointer, word index and cursor bit. Return the
-    segment base with the word-local free bit packed into its low bits.
-    A low value of 64 means the cursor suffix is exhausted. -/
+/-- Arguments are payload pointer, word index, cursor bit and view base.
+    The return packs the absolute segment base with the word-local free
+    bit. A low value of 64 means the cursor suffix is exhausted. -/
 def mach_incinerator_seg_base_and_free : MachFunc :=
-  MachFunc.ofSlots "mach_incinerator_seg_base_and_free" 3 .i64
-    #[.i64, .i64, .i64, .tok, .i64, .i64, .i64, .i64,
-      .i64, .i64, .i64, .i64, .i64, .i64, .i64, .i64]
-    #[{ startOp := 0, endOp := 13, paramsOff := 0, paramsCnt := 3, tokParam := 3 }]
-    #[.const64 .i64 4 segBaseMask,
-      .alu .and64 5 0 4,
-      .aluImm .and64 6 1 7,
-      .aluImm .shl64 7 6 3,
-      .alu .or64 8 5 7,
-      .sliceLoad .w64 true 9 0 8 3 0,
-      .const64 .i64 10 allOnes,
-      .alu .xor64 11 9 10,
-      .alu .shl64 12 10 2,
-      .alu .and64 13 11 12,
-      .alu .ctz64 14 13 13,
-      .alu .or64 15 5 14,
-      .ret .i64 15 3]
-    #[0, 1, 2]
+  MachFunc.ofSlots "mach_incinerator_seg_base_and_free" 4 .i64
+    #[.i64, .i64, .i64, .i64, .tok, .i64, .i64, .i64,
+      .i64, .i64, .i64, .i64, .i64, .i64, .i64, .i64,
+      .i64, .i64, .i64, .i64, .i64, .i64]
+    #[{ startOp := 0, endOp := 18, paramsOff := 0, paramsCnt := 4, tokParam := 4 }]
+    #[.const64 .i64 5 segBaseMask,
+      .alu .and64 6 0 5,
+      .aluImm .and64 7 1 7,
+      .aluImm .shl64 8 7 3,
+      .alu .sub64 9 6 3,
+      .alu .or64 10 9 8,
+      .sliceLoad .w64 true 11 0 10 4 0,
+      .const64 .i64 12 allOnes,
+      .alu .xor64 13 11 12,
+      .const64 .i64 14 64,
+      .cmp .ult false 15 2 14,
+      .const64 .i64 16 0,
+      .select .i64 17 15 12 16,
+      .alu .shl64 18 17 2,
+      .alu .and64 19 13 18,
+      .alu .ctz64 20 19 19,
+      .alu .or64 21 6 20,
+      .ret .i64 21 4]
+    #[0, 1, 2, 3]
 
 private def sweepKernel (retTok : VReg) : MachFunc :=
-  MachFunc.ofSlots "mach_incinerator_sweep_word64" 2 .i64
-    #[.i64, .i64, .tok, .i64, .i64, .i64, .i64, .i64,
-      .i64, .i64, .i64, .i64, .i64, .tok]
-    #[{ startOp := 0, endOp := 12, paramsOff := 0, paramsCnt := 2, tokParam := 2 }]
-    #[.const64 .i64 3 segBaseMask,
-      .alu .and64 4 0 3,
-      .aluImm .and64 5 1 7,
-      .aluImm .shl64 6 5 3,
-      .alu .or64 7 4 6,
-      .sliceLoad .w64 true 8 0 7 2 0,
-      .sliceLoad .w64 true 9 0 7 2 64,
-      .sliceLoad .w64 true 10 0 7 2 128,
-      .alu .or64 11 9 10,
-      .alu .and64 12 8 11,
-      .sliceStore .w64 13 0 7 12 2 0,
-      .ret .i64 12 retTok]
-    #[0, 1]
+  MachFunc.ofSlots "mach_incinerator_sweep_word64" 3 .i64
+    #[.i64, .i64, .i64, .tok, .i64, .i64, .i64, .i64,
+      .i64, .i64, .i64, .i64, .i64, .i64, .i64, .tok,
+      .i64, .tok, .i64, .i64, .i64, .i64, .i64, .i64,
+      .i64, .i64, .i64, .tok]
+    #[{ startOp := 0, endOp := 25, paramsOff := 0, paramsCnt := 3, tokParam := 3 }]
+    #[.const64 .i64 4 segBaseMask,
+      .alu .and64 5 0 4,
+      .alu .sub64 6 5 2,
+      .aluImm .and64 7 1 7,
+      .aluImm .shl64 8 7 3,
+      .alu .or64 9 6 8,
+      .sliceLoad .w64 true 10 0 9 3 0,
+      .sliceLoad .w64 true 11 0 9 3 64,
+      .sliceLoad .w64 true 12 0 9 3 128,
+      .alu .or64 13 11 12,
+      .alu .and64 14 10 13,
+      .sliceStore .w64 15 0 9 14 3 0,
+      .const64 .i64 16 0,
+      .sliceStore .w64 17 0 9 16 15 128,
+      .sliceLoad .w64 true 18 0 6 17 192,
+      .const64 .i64 19 allOnes,
+      .cmp .eq false 20 14 19,
+      .const64 .i64 21 1,
+      .alu .shl64 22 21 7,
+      .alu .xor64 23 22 19,
+      .alu .and64 24 18 23,
+      .alu .shl64 25 20 7,
+      .alu .or64 26 24 25,
+      .sliceStore .w64 27 0 6 26 17 192,
+      .ret .i64 14 retTok]
+    #[0, 1, 2]
 
-/-- Sweep one word and return the stored survivor mask. -/
-def mach_incinerator_sweep_word64 : MachFunc := sweepKernel 13
+/-- Arguments are payload pointer, word index and view base. Store and
+    return the survivors, clear the marks and update summary bit w at +192. -/
+def mach_incinerator_sweep_word64 : MachFunc := sweepKernel 27
 
 def incineratorRuntimeFuncs : Array MachFunc :=
   #[mach_incinerator_seg_base_and_free, mach_incinerator_sweep_word64]
@@ -1391,28 +1624,8 @@ private def sampleMetadata : ArenaView :=
   let b := baWriteU64LE b 8 0x5b
   let b := baWriteU64LE b 72 1
   let b := baWriteU64LE b 136 0x1a
+  let b := baWriteU64LE b 192 3
   { basePtr := 0x18000, maskPow2Minus1 := 255, byteLen := 256, bytes := b }
-
-set_option maxRecDepth 8192 in
-theorem sampleRuntimeExecution :
-    sampleMetadata.wf = true ∧
-    (match evalModule 13 incineratorRuntimeModule [0x1dfe0, 9, 3] #[sampleMetadata] with
-     | some (.returned rv _ _) => rv == 0x18005
-     | _ => false) = true ∧
-    (match evalModule 12 { incineratorRuntimeModule with entryFunc := 1 }
-       [0x1dfe0, 9] #[sampleMetadata] with
-     | some (.returned rv views _) =>
-       rv == sweepWord64 0x5b 1 0x1a && baReadU64LE views[0]!.bytes 8 == 0x1b
-     | _ => false) = true := by decide +kernel
-
-set_option maxRecDepth 8192 in
-theorem incineratorRuntimeModule_wf : checkModuleWf incineratorRuntimeModule = true := by
-  decide +kernel
-
-set_option maxRecDepth 8192 in
-/-- #tooth Returning with the pre-store arena token is rejected. -/
-theorem tooth_stale_sweep_token_refused :
-    checkModuleWf { funcs := #[sweepKernel 2], entryFunc := 0 } = false := by decide +kernel
 
 private theorem test_shifted_bit (x : UInt64) (i : Nat) (hi : i < 64) :
     (((x >>> i.toUInt64) &&& 1) == 1) = bit x i := by
@@ -1466,8 +1679,81 @@ theorem eval_free_scan (a : UInt64) (c : Nat) (hc : c < 64) :
         Nat.mod_eq_of_lt hc]
   change evalAlu .ctz64 ((a ^^^ allOnes) &&& (allOnes <<< (c.toUInt64 &&& 63)))
     ((a ^^^ allOnes) &&& (allOnes <<< (c.toUInt64 &&& 63))) = _
-  rw [evalAlu_ctz64, hmask, show a ^^^ allOnes = ~~~a from UInt64.xor_neg_one]
-  rfl
+  rw [evalAlu_ctz64, hmask, show a ^^^ allOnes = ~~~a from UInt64.xor_neg_one, freeMask, ite_eq_left hc]
+
+/-- Metadata addresses in both kernels are offsets from the view base. -/
+def bitmapOffset (v : ArenaView) (ptr w : UInt64) : UInt64 :=
+  (segmentBase ptr - v.basePtr) ||| ((w &&& 7) <<< 3)
+
+private theorem guarded_suffix (a c : UInt64) :
+    (a ^^^ allOnes) &&& ((if evalCmp .ult false c 64 != 0 then allOnes else 0) <<< (c &&& 63)) =
+      freeMask a c.toNat := by
+  rw [show a ^^^ allOnes = ~~~a from UInt64.xor_neg_one]
+  by_cases hc : c < 64
+  · have small : c.toNat < 64 := hc
+    have mask : c &&& 63 = c := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_and, show (63 : UInt64).toNat = 2^6 - 1 from rfl,
+          Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt small]
+    simp [evalCmp, hc, freeMask, small, mask]
+  · have big : ¬c.toNat < 64 := hc
+    simp [evalCmp, hc, freeMask, big]
+
+/-- The guarded shift gives the width sentinel on every exhausted cursor. -/
+theorem eval_guarded_free_scan (a c : UInt64) :
+    (do
+      let inv ← evalAlu .xor64 a allOnes
+      let seed := if evalCmp .ult false c 64 != 0 then allOnes else 0
+      let suffix ← evalAlu .shl64 seed c
+      let free ← evalAlu .and64 inv suffix
+      evalAlu .ctz64 free free) =
+    some (if c < 64 then (tzcnt (freeMask a c.toNat)).toUInt64 else 64) := by
+  let m := (a ^^^ allOnes) &&& ((if evalCmp .ult false c 64 != 0 then allOnes else 0) <<< (c &&& 63))
+  change evalAlu .ctz64 m m = _
+  rw [evalAlu_ctz64, show m = freeMask a c.toNat from guarded_suffix a c]
+  split
+  · rfl
+  · next big =>
+    rw [freeMask, ite_eq_right (show ¬c.toNat < 64 from big)]
+    rfl
+
+set_option maxRecDepth 16384 in
+/-- #tooth A 32 KiB aligned arena spanning two segments must select
+    word one at byte 8, then at 32776. An exhausted cursor never wraps. -/
+theorem tooth_cursor_and_segment_offset :
+    let v := { sampleMetadata with maskPow2Minus1 := 0xffff, byteLen := 0x10000 }
+    v.maskedOff (bitmapOffset v 0x1dfe0 9) 0 = 8 ∧
+    v.maskedOff (bitmapOffset v 0x25fe0 9) 0 = 32776 ∧
+    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 9, 64, 0x18000] #[sampleMetadata] with
+     | some (.returned rv _ _) => rv == 0x18040
+     | _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_cursor_and_segment_offset
+#trjitt_verify_axioms guarded_suffix
+#trjitt_verify_axioms eval_guarded_free_scan
+
+set_option maxRecDepth 8192 in
+theorem sampleRuntimeExecution :
+    sampleMetadata.wf = true ∧
+    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 9, 3, 0x18000] #[sampleMetadata] with
+     | some (.returned rv _ _) => rv == 0x18005
+     | _ => false) = true ∧
+    (match evalModule 25 { incineratorRuntimeModule with entryFunc := 1 }
+       [0x1dfe0, 9, 0x18000] #[sampleMetadata] with
+     | some (.returned rv views _) =>
+       rv == sweepWord64 0x5b 1 0x1a && baReadU64LE views[0]!.bytes 8 == 0x1b &&
+       baReadU64LE views[0]!.bytes 136 == 0 && baReadU64LE views[0]!.bytes 192 == 1
+     | _ => false) = true := by
+  decide +kernel
+
+set_option maxRecDepth 8192 in
+theorem incineratorRuntimeModule_wf : checkModuleWf incineratorRuntimeModule = true := by
+  decide +kernel
+
+set_option maxRecDepth 8192 in
+/-- #tooth Returning with the first store token is rejected. -/
+theorem tooth_stale_sweep_token_refused :
+    checkModuleWf { funcs := #[sweepKernel 15], entryFunc := 0 } = false := by decide +kernel
 
 #trjitt_verify_axioms test_shifted_bit
 #trjitt_verify_axioms evalAlu_ctz64
