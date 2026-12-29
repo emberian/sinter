@@ -201,20 +201,6 @@ To keep what is kernel-proved strictly distinct from what is empirically tested:
 
 ---
 
-## Comparison with CakeML & Pancake
-
-[CakeML](https://cakeml.org/) (Kumar et al. POPL'14; Tan et al. JFP'19) and its systems frontend [Pancake](https://cakeml.org/pancake.html) (Åman Pohjola et al. PLOS'23; `arXiv:2501.08249`) are the gold-standard verified functional and systems compilers in HOL4:
-
-| Dimension | CakeML (HOL4) | Pancake (HOL4 → CakeML `WordLang`) | Sinter (Lean 4.37.1) |
-|---|---|---|---|
-| **End-to-End Proof & Bootstrap Maturity** | **Complete** whole-compiler functional big-step refinement (source → 12 IRs → 5 ISAs, diverging I/O traces, static stack bounds) + in-logic HOL4 bootstrap (Myreen 2021) | **Complete** end-to-end refinement (`panLang → crepLang → loopLang → WordLang → machine bytes`) + static stack-overflow absence | **Certificate-checked load path** (`Optimize`, `UnboxContify`, `TailModMonoid`, `AeGraph`, `SsaDce`, `checkModuleWf`, `CheckNative`) + universal subset theorems (`ApexCorrectness`, `NativeIsaSim`); full multi-block ISA simulation & self-bootstrap in progress |
-| **Source Language & Proofs-in-Source** | Impure SML dialect (Hindley–Milner; program proofs written externally over deep AST embeddings in HOL4) | Untyped imperative C-lite (words, code pointers, flat structs; `0` polymorphism, `0` ADTs, `0` closures) | **Dependently typed Lean 4** (specifications, proofs, and executable code live in one language; `.zero`-quantity `Prop`/type indices erase to `0` runtime bits) |
-| **Memory Management** | Stop-the-world copying / generational tracing GC in `DataLang`/`StackLang` | Statically allocated fixed memory only (`0` `malloc`/`free`, `0` dynamic structures) | **Unified spectrum:** `--no-runtime` zero-heap mode, **Perceus** `rc == 1` in-place reuse + split `[Ptrs \| Raw]` headers + `TMC`, and **non-moving `Incinerator`** 32 KiB `TZCNT + BLSR` segments + `rc = 0` zero-write shared DAGs (`0` moving-GC pauses or `CAMLparam` FFI roots) |
-| **Low-Level IR, SIMD & GPU** | Tree-structured scalar `WordLang` (loops compiled to tail calls; `0` SIMD vectors) | Shares scalar `WordLang` → `StackLang` → `LabLang` (`0` SIMD vectors) | Flat 16 B/op **`SinterSSA`** CFG (`i64`, IEEE-754 `f32`/`f64`, **99-opcode `v128` SIMD**, `lock orq`/`ldaxr-stlxr` atomics, `ObservePt` fibers/cross-ISA OSR) + **`LeanSpv` SPIR-V 1.6** & **Vulkan 1.3** host contracts |
-| **Linking, FFI & Inline Tuning** | Closed-world whole-program binary parameterized by a deterministic `io_event` FFI oracle | Closed-world binary + `ExtCall` C FFI shims (`2501.08249` adds shared-memory `LabLang` ops) | Standalone `.so`/`.dylib` & `--load-dynlib` plugins, **Spectre-v1 masked `ArenaView` SFI**, **Patterson–Ahmed `CCC` linking** against arbitrary re-entrant foreign opponents, and **interactive `#sinter_xray` / `#sinter_schedule` + `Sinter.Hints`** inside Lean |
-
----
-
 ## License
 
 Copyright (C) 2026 Ember and contributors.
