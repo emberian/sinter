@@ -1,0 +1,299 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.OleanPlugin
+import Sinter.Frontend.OleanLower
+import Sinter.Frontend.Wasm
+import Sinter.Runtime.Allocator
+import Sinter.Cert.CheckNative
+import Sinter.Object.Elf64Host
+import Sinter.Object.MachO64Host
+
+/-!
+# `sinterc` — Standalone Zero-C Native Compiler CLI (`Sinter.Cli`)
+
+Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and WebAssembly 2.0
+`.wasm` binaries) directly into certified standalone zero-C Linux x86-64 ELF64 `.so` (`0`
+`DT_NEEDED`) and Apple Silicon ARM64 Mach-O64 `.dylib` (`0` `LC_LOAD_DYLIB`) shared libraries:
+
+- **`sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Decl2> ...] --out-dir <dir>`**:
+  Decodes `.olean` v4 compacted object graphs directly from disk via `decodeOleanToKEnv`
+  (zero `leanexport`, zero JSON, zero HOAS), merges their `KEnv`s, lowers through
+  `LeanExpr → ANF-Perceus → SinterSSA` (linked with `Sinter.Runtime.runtimeFuncs` by default, or
+  arena-free Lean `--load-dynlib` C-ABI mode with `--plugin`), gates emission with `checkModuleWf`,
+  `checkNativeModuleX64`, `checkNativeModuleArm64`, `checkStandaloneHostElf64`, and
+  `checkStandaloneMachO64`, and writes `<out-dir>/lib<name>.so` + `<out-dir>/lib<name>.dylib`.
+- **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
+- **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
+- **`sinterc inspect-olean <in.olean>`**: decodes and reports `.olean` v4 header and declaration stats.
+-/
+
+set_option autoImplicit false
+
+namespace Sinter.Cli
+
+open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Frontend Sinter.Frontend.OleanPlugin
+open Sinter.Frontend.Wasm Sinter.Runtime
+open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
+
+private def usageText : String :=
+  "sinterc — Sinter zero-C certified native compiler\n\n" ++
+  "Usage:\n" ++
+  "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
+  "                        --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
+  "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
+  "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
+  "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
+  "  sinterc inspect-olean <in.olean>\n\n" ++
+  "  --plugin takes one entry and uses its mangled Lean name as the symbol and library stem.\n"
+
+/-- Parse a dotted Lean declaration name (`Foo.Bar.baz`) into a `KName`. -/
+def parseKName (s : String) : KName :=
+  let parts := s.splitOn "."
+  parts.foldl (init := KName.anonymous) fun acc seg =>
+    if seg.isEmpty then acc
+    else match seg.toNat? with
+      | some n => .num acc n
+      | none   => .str acc seg
+
+/-- Parse `--entry` accepting either `DeclName` (symbol defaults to `mangleLeanSymbol`)
+    or `c_symbol=DeclName`. -/
+def parseEntrySpec (s : String) : String × KName :=
+  match s.splitOn "=" with
+  | [sym, decl] => (sym, parseKName decl)
+  | _ =>
+    let nm := parseKName s
+    (mangleLeanSymbol nm, nm)
+
+private structure CliOpts where
+  mode       : String := ""
+  inputs     : List String := []
+  entries    : List String := []
+  outDir     : String := "."
+  libStem    : String := "sinter_out"
+  pluginMode : Bool := false
+  noRuntime  : Bool := false
+  fuel       : Nat := 512
+
+private def parseArgs : List String → CliOpts → Except String CliOpts
+  | [], opts => .ok opts
+  | "--help" :: _, _ | "-h" :: _, _ => .error "HELP"
+  | "--entry" :: e :: rest, opts =>
+    parseArgs rest { opts with entries := opts.entries ++ [e] }
+  | "--out-dir" :: d :: rest, opts =>
+    parseArgs rest { opts with outDir := d }
+  | "--name" :: nm :: rest, opts =>
+    parseArgs rest { opts with libStem := nm }
+  | "--plugin" :: rest, opts =>
+    parseArgs rest { opts with pluginMode := true }
+  | "--no-runtime" :: rest, opts =>
+    parseArgs rest { opts with noRuntime := true }
+  | "--fuel" :: fStr :: rest, opts =>
+    match fStr.toNat? with
+    | some n => parseArgs rest { opts with fuel := n }
+    | none   => .error s!"invalid --fuel value: {fStr}"
+  | "--machkenv" :: path :: rest, opts =>
+    parseArgs rest { opts with mode := "compile-machkenv", inputs := opts.inputs ++ [path] }
+  | "--wasm" :: path :: rest, opts =>
+    parseArgs rest { opts with mode := "compile-wasm", inputs := opts.inputs ++ [path] }
+  | arg :: rest, opts =>
+    if arg.startsWith "--" then
+      .error s!"unknown option: {arg}"
+    else if opts.mode.isEmpty &&
+        (arg == "compile-olean" || arg == "compile-machkenv" ||
+         arg == "compile-wasm" || arg == "inspect-olean") then
+      parseArgs rest { opts with mode := arg }
+    else
+      parseArgs rest { opts with inputs := opts.inputs ++ [arg] }
+
+private def emitCertifiedModule (mod : SinterModule) (exports : List (String × Nat))
+    (outDir libStem : String) : IO UInt32 := do
+  let symbols := exports.map Prod.fst
+  if symbols.any String.isEmpty || symbols.eraseDups.length != symbols.length then
+    IO.eprintln "sinterc: export symbols must be nonempty and unique"
+    return 2
+  if exports.any (fun (_, fi) => fi >= mod.funcs.size) then
+    IO.eprintln "sinterc: export index outside the lowered module"
+    return 1
+  unless checkModuleWf mod do
+    IO.eprintln "sinterc: FAIL checkModuleWf rejected lowered SinterModule"
+    return 1
+  let some (x64Code, x64Wit) := X64.emitModuleX64 mod
+    | IO.eprintln "sinterc: FAIL X64.emitModuleX64 returned none"; return 1
+  unless checkNativeModuleX64 mod x64Code x64Wit do
+    IO.eprintln "sinterc: FAIL checkNativeModuleX64 rejected emitted x86-64 machine code"
+    return 1
+  let some (armCode, armWit) := Arm64.emitModuleArm64 mod
+    | IO.eprintln "sinterc: FAIL Arm64.emitModuleArm64 returned none"; return 1
+  unless checkNativeModuleArm64 mod armCode armWit do
+    IO.eprintln "sinterc: FAIL checkNativeModuleArm64 rejected emitted ARM64 machine code"
+    return 1
+  let nf := mod.funcs.size
+  let elfExports : List ElfExport := exports.map fun (sym, fi) =>
+    let off := x64Wit.funcs[fi]!.entryOff
+    let nextOff := if fi + 1 < nf then x64Wit.funcs[fi + 1]!.entryOff else x64Code.size
+    { name := sym, codeOff := off, size := nextOff - off }
+  let machoExports : List MachOExport := exports.map fun (sym, fi) =>
+    { name := sym, codeOff := armWit.funcs[fi]!.entryOff }
+  let so := writeHostElf64So elfExports x64Code
+  unless checkStandaloneHostElf64 so do
+    IO.eprintln "sinterc: FAIL checkStandaloneHostElf64 rejected ELF64 .so container"
+    return 1
+  let dylibName := s!"lib{libStem}.dylib"
+  let soName    := s!"lib{libStem}.so"
+  let dylib := writeHostMachO64Dylib s!"@rpath/{dylibName}" machoExports armCode
+  unless checkStandaloneMachO64 dylib do
+    IO.eprintln "sinterc: FAIL checkStandaloneMachO64 rejected Mach-O64 .dylib container"
+    return 1
+  IO.FS.createDirAll outDir
+  IO.FS.writeBinFile s!"{outDir}/{soName}" so
+  IO.FS.writeBinFile s!"{outDir}/{dylibName}" dylib
+  let syms := String.intercalate ", " symbols
+  IO.println s!"CERTIFIED {outDir}/{soName} ({so.size} B, x86-64 code {x64Code.size} B, {mod.funcs.size} procs, {x64Wit.observeTable.size} ObservePts)"
+  IO.println s!"CERTIFIED {outDir}/{dylibName} ({dylib.size} B, arm64 code {armCode.size} B, {mod.funcs.size} procs, {armWit.observeTable.size} ObservePts)"
+  IO.println s!"EXPORTS   [{syms}]"
+  return 0
+
+private def runCompileKEnv (env : KEnv) (opts : CliOpts) : IO UInt32 := do
+  if opts.entries.isEmpty then
+    IO.eprintln "sinterc: missing --entry <Lean.DeclName>"
+    return 2
+  if opts.pluginMode then
+    let [entry] := opts.entries
+      | IO.eprintln "sinterc: --plugin requires exactly one --entry"; return 2
+    let (symbol, entryNm) := parseEntrySpec entry
+    unless symbol == mangleLeanSymbol entryNm do
+      IO.eprintln "sinterc: --plugin requires the mangled Lean symbol"
+      return 2
+    match buildLeanDynlibPlugin env entryNm opts.fuel with
+    | .error err =>
+      IO.eprintln s!"sinterc: plugin compilation failed: {reprStr err}"
+      return 1
+    | .ok plugin =>
+      let so := plugin.so
+      let dylib := plugin.dylib
+      unless checkStandaloneHostElf64 so do
+        IO.eprintln "sinterc: FAIL checkStandaloneHostElf64 rejected plugin .so"
+        return 1
+      unless checkStandaloneMachO64 dylib do
+        IO.eprintln "sinterc: FAIL checkStandaloneMachO64 rejected plugin .dylib"
+        return 1
+      IO.FS.createDirAll opts.outDir
+      let soPath    := s!"{opts.outDir}/lib{plugin.symbol}.so"
+      let dylibPath := s!"{opts.outDir}/lib{plugin.symbol}.dylib"
+      IO.FS.writeBinFile soPath so
+      IO.FS.writeBinFile dylibPath dylib
+      IO.println s!"CERTIFIED PLUGIN {soPath} ({so.size} B, x86-64 code {plugin.xcode.size} B, symbol={plugin.symbol}, arity={plugin.arity})"
+      IO.println s!"CERTIFIED PLUGIN {dylibPath} ({dylib.size} B, arm64 code {plugin.acode.size} B, symbol={plugin.symbol}, arity={plugin.arity})"
+      return 0
+  else
+    let entrySpecs := opts.entries.map parseEntrySpec
+    let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
+    match compileKernelEnvEntriesToMachSsa env entrySpecs rt opts.fuel with
+    | .error err =>
+      IO.eprintln s!"sinterc: compilation failed: {reprStr err}"
+      return 1
+    | .ok (mod, kernelExports) =>
+      let rtExports : List (String × Nat) :=
+        if opts.noRuntime then []
+        else [("mach_alloc_obj", procAllocIdx.toNat), ("mach_drop_lazy", procDropLazyIdx.toNat),
+              ("mach_drain_drops", procDrainDropsIdx.toNat)]
+      emitCertifiedModule mod (rtExports ++ kernelExports) opts.outDir opts.libStem
+
+private def runInspectOlean (path : String) : IO UInt32 := do
+  let bytes ← IO.FS.readBinFile path
+  match decodeOleanModuleData bytes with
+  | .error err =>
+    IO.eprintln s!"sinterc: decode failed for {path}: {reprStr err}"
+    return 1
+  | .ok m =>
+    let tc := String.fromUTF8? (ByteArray.mk ⟨m.header.toolchain.takeWhile (· != 0)⟩) |>.getD "?"
+    let mut nDef := 0
+    let mut nThm := 0
+    let mut nInd := 0
+    let mut nAx  := 0
+    let mut nOp  := 0
+    let mut nQt  := 0
+    let mut nRec := 0
+    for d in m.kenv.decls do
+      match d with
+      | .defn ..       => nDef := nDef + 1
+      | .thm ..        => nThm := nThm + 1
+      | .indBlock ..   => nInd := nInd + 1
+      | .auxRec ..     => nRec := nRec + 1
+      | .axiomDecl ..  => nAx  := nAx + 1
+      | .opaqueDecl .. => nOp  := nOp + 1
+      | .quotDecl ..   => nQt  := nQt + 1
+    IO.println s!"OLEAN v{m.header.formatVersion} toolchain={tc} isModule={m.isModule} payloadBytes={m.header.payloadBytes} baseAddr=0x{Nat.toDigits 16 m.header.baseAddr.toNat |> String.ofList}"
+    IO.println s!"CONSTANTS={m.constCount} DECLS={m.kenv.decls.length} (defn={nDef} thm={nThm} indBlock={nInd} auxRec={nRec} axiom={nAx} opaque={nOp} quot={nQt}) externs={m.externCount} csimps={m.kenv.csimpRules.length}"
+    return 0
+
+def runCli (args : List String) : IO UInt32 := do
+  match parseArgs args {} with
+  | .error "HELP" =>
+    IO.println usageText
+    return 0
+  | .error msg =>
+    IO.eprintln s!"sinterc: {msg}\n\n{usageText}"
+    return 2
+  | .ok opts =>
+    match opts.mode with
+    | "inspect-olean" =>
+      match opts.inputs with
+      | [path] => runInspectOlean path
+      | _ =>
+        IO.eprintln "sinterc inspect-olean requires exactly one <input.olean> path"
+        return 2
+    | "compile-olean" =>
+      if opts.inputs.isEmpty then
+        IO.eprintln "sinterc compile-olean requires at least one <input.olean> path"
+        return 2
+      let mut envs : List KEnv := []
+      let mut totalConsts := 0
+      for path in opts.inputs do
+        let bytes ← IO.FS.readBinFile path
+        match decodeOleanModuleData bytes with
+        | .error err =>
+          IO.eprintln s!"sinterc: failed to decode {path}: {reprStr err}"
+          return 1
+        | .ok m =>
+          totalConsts := totalConsts + m.constCount
+          envs := envs ++ [m.kenv]
+      let merged := mergeKEnvs envs
+      IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
+      runCompileKEnv (OleanLower.prepare merged) opts
+    | "compile-machkenv" =>
+      match opts.inputs with
+      | [path] =>
+        let bytes ← IO.FS.readBinFile path
+        match decodeKEnvBin bytes with
+        | .error msg =>
+          IO.eprintln s!"sinterc: failed to decode MACHKENV {path}: {msg}"
+          return 1
+        | .ok env =>
+          IO.println s!"DECODED MACHKENV {path}: {env.decls.length} KDecls, {env.csimpRules.length} csimps"
+          runCompileKEnv env opts
+      | _ =>
+        IO.eprintln "sinterc compile-machkenv requires exactly one <input.sinterkv> path"
+        return 2
+    | "compile-wasm" =>
+      match opts.inputs with
+      | [path] =>
+        let bytes ← IO.FS.readBinFile path
+        let entryExport := opts.entries.headD "run"
+        match compileWasmBinaryTier2 bytes entryExport with
+        | none =>
+          IO.eprintln s!"sinterc: malformed or unsupported Wasm module {path} (entry={entryExport})"
+          return 1
+        | some (mm, _) =>
+          let exports := (List.range mm.funcs.size).map fun fi => (mm.funcs[fi]!.name, fi)
+          emitCertifiedModule mm exports opts.outDir opts.libStem
+      | _ =>
+        IO.eprintln "sinterc compile-wasm requires exactly one <input.wasm> path"
+        return 2
+    | _ =>
+      IO.eprintln s!"sinterc: missing or unrecognized subcommand\n\n{usageText}"
+      return 2
+
+end Sinter.Cli
+
+def main (args : List String) : IO UInt32 :=
+  Sinter.Cli.runCli args

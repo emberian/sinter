@@ -22,6 +22,8 @@ import Sinter.Frontend.LeanExpr
 import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.Specialize
 import Sinter.Frontend.SpecializeTest
+import Sinter.Frontend.OleanGraph
+import Sinter.Frontend.OleanLower
 import Sinter.Frontend.OleanPlugin
 import Sinter.Perceus.Anf
 import Sinter.Perceus.Optimize

@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.UnboxContify
-import Sinter.Frontend.LeanExpr
+import Sinter.Frontend.OleanGraph
+import Sinter.Frontend.OleanLower
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
@@ -8,189 +9,6 @@ import Sinter.Object.MachO64Host
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
 open Sinter.Perceus Sinter.Ir Sinter.Backend Sinter.Cert
-
-/-!
-The fixed file header occupies 96 bytes. Its first payload word is a root
-pointer, so a complete prefix for this decoder is 104 bytes. Addresses are
-checked as naturals before subtraction. No file pointer is dereferenced.
--/
-
-structure OleanV4Header where
-  formatVersion : UInt8 := 4
-  flags : UInt8 := 1
-  /-- The complete 33-byte field, including the NUL padding. -/
-  toolchain : List UInt8
-  commit : List UInt8
-  baseAddr : UInt64
-  payloadBytes : UInt64
-  rootObjectPtr : UInt64
-  deriving DecidableEq, Repr
-
-private def word (x : UInt64) :=
-  u32LeBytes x.toUInt32 ++ u32LeBytes (x.toNat / 2^32).toUInt32
-
-private def readWord (bs : List UInt8) : Option (UInt64 × List UInt8) := do
-  let (lo,bs) ← rdU32Le bs
-  let (hi,bs) ← rdU32Le bs
-  return ((lo.toNat + hi.toNat * 2^32).toUInt64,bs)
-
-def checkCompactPtr (h : OleanV4Header) (p : UInt64) : Bool :=
-  p.toNat % 8 == 0 &&
-  h.baseAddr.toNat + 104 ≤ p.toNat &&
-  p.toNat + 8 ≤ h.baseAddr.toNat + 96 + h.payloadBytes.toNat &&
-  h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64
-
-private def paddedVersion (bs : List UInt8) :=
-  let s := bs.takeWhile (· != 0)
-  !s.isEmpty && s.length < 33 && s.all (fun b => 32 ≤ b && b ≤ 126) &&
-    (bs.drop s.length).all (· == 0)
-
-private def lowerHex (b : UInt8) := (48 ≤ b && b ≤ 57) || (97 ≤ b && b ≤ 102)
-
-def OleanV4Header.valid (h : OleanV4Header) : Bool :=
-  h.formatVersion == 4 && h.flags == 1 && h.toolchain.length == 33 &&
-  paddedVersion h.toolchain && h.commit.length == 40 && h.commit.all lowerHex &&
-  h.baseAddr.toNat % 4096 == 0 && h.payloadBytes.toNat % 8 == 0 &&
-  checkCompactPtr h h.rootObjectPtr
-
-def encodeOleanV4Header (h : OleanV4Header) : ByteArray :=
-  ⟨⟨[0x6f,0x6c,0x65,0x61,0x6e,h.formatVersion,h.flags] ++
-      (h.toolchain ++ (h.commit ++ (word h.baseAddr ++ (word h.payloadBytes ++ word h.rootObjectPtr))))⟩⟩
-
-private def decodeHeader : List UInt8 → Option OleanV4Header
-  | 0x6f::0x6c::0x65::0x61::0x6e::ver::flags::bs => do
-    let version := bs.take 33
-    let tail := bs.drop 33
-    let commit := tail.take 40
-    let (baseAddr,rest) ← readWord (tail.drop 40)
-    let (payloadBytes,rest) ← readWord rest
-    let (rootObjectPtr,_) ← readWord rest
-    return ⟨ver,flags,version,commit,baseAddr,payloadBytes,rootObjectPtr⟩
-  | _ => none
-
-def parseOleanV4Header (bin : ByteArray) : Option OleanV4Header :=
-  (decodeHeader (bin.data.extract 0 104).toList).filter OleanV4Header.valid
-
-structure CompactObjectHeader where
-  rc : Int32
-  csSize : UInt16
-  other : UInt8
-  tag : UInt8
-  deriving DecidableEq, Repr
-
-/-- Read only persistent object headers in the validated region. -/
-def readCompactObject (bin : ByteArray) (h : OleanV4Header) (p : UInt64) :
-    Option CompactObjectHeader := do
-  if !checkCompactPtr h p then none else
-  let off := p.toNat - h.baseAddr.toNat
-  if off + 8 > bin.size then none else
-  let (rc,[lo,hi,other,tag]) ← rdU32Le (bin.data.extract off (off+8)).toList | none
-  if rc != 0 then none else
-  return ⟨rc.toInt32,lo.toUInt16 ||| (hi.toUInt16 <<< 8),other,tag⟩
-
-def validateOleanV4 (bin : ByteArray) : Option (OleanV4Header × CompactObjectHeader) := do
-  let h ← parseOleanV4Header bin
-  if bin.size < 96 + h.payloadBytes.toNat then none else
-  return (h, ← readCompactObject bin h h.rootObjectPtr)
-
-def smallHeader : OleanV4Header :=
-  { toolchain := [52,46,51,55,46,49] ++ List.replicate 27 0
-    commit := "6be762c4573d467cf3159beda61a8e74cc269a36".toUTF8.data.toList
-    baseAddr := 0x31fc9d500000, payloadBytes := 24, rootObjectPtr := 0x31fc9d500070 }
-
-def smallOlean : ByteArray :=
-  ⟨⟨(encodeOleanV4Header smallHeader).data.toList ++
-    [0,0,0,0,8,0,0,1, 0,0,0,0,8,0,0,2]⟩⟩
-
-private theorem smallHeader_valid : smallHeader.valid = true := by decide +kernel
-private theorem smallOlean_valid : validateOleanV4 smallOlean = some (smallHeader,⟨0,8,0,2⟩) := by decide +kernel
-
-theorem checkCompactPtr_in_bounds (h : OleanV4Header) (p : UInt64)
-    (hp : checkCompactPtr h p = true) :
-    p.toNat % 8 = 0 ∧ h.baseAddr.toNat + 104 ≤ p.toNat ∧
-    p.toNat < h.baseAddr.toNat + 96 + h.payloadBytes.toNat ∧
-    p.toNat - h.baseAddr.toNat + 8 ≤ 96 + h.payloadBytes.toNat ∧
-    h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64 := by
-  simp [checkCompactPtr] at hp
-  omega
-
-set_option maxHeartbeats 15000 in
-private theorem halves (w : UInt64) :
-    (w.toUInt32.toNat + (w.toNat / 2^32).toUInt32.toNat * 2^32).toUInt64 = w := by
-  apply UInt64.toNat_inj.mp
-  simp only [Nat.toUInt64_eq,UInt64.toNat_ofNat',UInt64.toNat_toUInt32,Nat.toUInt32_eq,UInt32.toNat_ofNat']
-  have ht : w.toNat / 2^32 < 2^32 := (Nat.div_lt_iff_lt_mul (by decide)).mpr w.toNat_lt
-  rw [Nat.mod_eq_of_lt ht,Nat.mul_comm _ (2^32),Nat.mod_add_div,Nat.mod_eq_of_lt w.toNat_lt]
-
-set_option maxHeartbeats 15000 in
-private theorem read_pair (lo hi : UInt32) (rest : List UInt8) :
-    readWord ((u32LeBytes lo ++ u32LeBytes hi) ++ rest) =
-    some ((lo.toNat + hi.toNat * 2^32).toUInt64,rest) := by
-  simp only [List.append_assoc,readWord,rdU32Le_u32LeBytes,Bind.bind,Option.bind_some,pure]
-
-private theorem read_word (w : UInt64) (rest : List UInt8) :
-    readWord (word w ++ rest) = some (w,rest) := by
-  rw [word,read_pair,halves]
-
-private theorem read_last (w : UInt64) : readWord (word w) = some (w,[]) := by
-  simpa using read_word w []
-
-private theorem split_bytes (a b : List UInt8) (n : Nat) (h : a.length = n) :
-    (a ++ b).take n = a ∧ (a ++ b).drop n = b := by subst n; simp
-
-theorem parseOleanV4Header_encodeOleanV4Header (h : OleanV4Header) (hv : h.valid = true) :
-    parseOleanV4Header (encodeOleanV4Header h) = some h := by
-  have hw (x : UInt64) : (word x).length = 8 := rfl
-  have ha := hv
-  simp only [OleanV4Header.valid,Bool.and_eq_true,beq_iff_eq] at ha
-  have hvlen : h.toolchain.length = 33 := ha.1.1.1.1.1.1.2
-  have hclen : h.commit.length = 40 := ha.1.1.1.1.2
-  have len : (encodeOleanV4Header h).data.size = 104 := by
-    simp [encodeOleanV4Header,hw,hvlen,hclen]
-  unfold parseOleanV4Header
-  rw [← len,Array.extract_size]
-  let words := word h.baseAddr ++ (word h.payloadBytes ++ word h.rootObjectPtr)
-  change (decodeHeader (0x6f::0x6c::0x65::0x61::0x6e::h.formatVersion::h.flags::
-    (h.toolchain ++ (h.commit ++ words)))).filter OleanV4Header.valid = some h
-  have h1 := split_bytes h.toolchain (h.commit ++ words) 33 hvlen
-  have h2 := split_bytes h.commit words 40 hclen
-  rw [decodeHeader]
-  simp only [h1.1,h1.2,h2.1,h2.2]
-  simp only [words,read_word,read_last,Bind.bind,Option.bind_some,pure,Option.filter,hv,ite_true]
-
-theorem parseOleanV4Header_valid {bin : ByteArray} {h : OleanV4Header}
-    (hp : parseOleanV4Header bin = some h) :
-    h.valid = true ∧ checkCompactPtr h h.rootObjectPtr = true := by
-  have hv := (Option.filter_eq_some_iff.mp hp).2
-  exact ⟨hv,(Bool.and_eq_true _ _ |>.mp hv).2⟩
-
-#trjitt_verify_axioms smallHeader_valid
-#trjitt_verify_axioms smallOlean_valid
-#trjitt_verify_axioms halves
-#trjitt_verify_axioms read_pair
-#trjitt_verify_axioms read_word
-#trjitt_verify_axioms read_last
-#trjitt_verify_axioms split_bytes
-#trjitt_verify_axioms parseOleanV4Header_valid
-
-#trjitt_verify_axioms parseOleanV4Header_encodeOleanV4Header
-#trjitt_verify_axioms checkCompactPtr_in_bounds
-
-
-/-- #tooth. Reject a damaged signature, an unaligned root, a pointer into
-    the root slot, a one-past-end pointer and a truncated persistent object. -/
-theorem tooth_compact_mutations :
-    parseOleanV4Header ⟨⟨smallOlean.data.toList.set 0 0⟩⟩ = none ∧
-    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500069}) = none ∧
-    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500060}) = none ∧
-    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500078}) = none ∧
-    checkCompactPtr smallHeader 0x31fc9d500080 = false ∧
-    readCompactObject smallOlean smallHeader 0x31fc9d500060 = none ∧
-    validateOleanV4 (encodeOleanV4Header smallHeader) = none ∧
-    validateOleanV4 ⟨⟨smallOlean.data.toList.set 112 1⟩⟩ = none := by decide +kernel
-
-#trjitt_verify_axioms tooth_compact_mutations
-
 
 /-! Lean's C symbol spelling. String components use fixed-width hexadecimal
     escapes of Unicode scalar values. A leading 00 distinguishes a string
@@ -794,8 +612,9 @@ end LeanDynlibPlugin
     The frontend's first result has already passed optimizeAnf. RC is
     regenerated after removing boxes. The 400-byte cap leaves room for
     the install name and all load commands before the Mach-O code offset. -/
-def buildLeanDynlibPlugin (env : KEnv) (entry : KName) : Except PluginError LeanDynlibPlugin := do
-  let (m,_) ← (compileKernelToAnf env entry).mapError PluginError.frontend
+def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
+    Except PluginError LeanDynlibPlugin := do
+  let (m,_) ← (compileKernelToAnf env entry fuel).mapError PluginError.frontend
   let opt := UnboxContify.unboxContify m
   let some top := opt.funcs.head? | throw .unsupportedABI
   let sym := mangleLeanSymbol entry
@@ -904,11 +723,40 @@ def verifySample (p : LeanDynlibPlugin) :=
   ZellicX86.dynSymbol (rdByte p.so) (p.symbol.toUTF8.data.toList.map UInt8.toBitVec) == some 4096 &&
   lookupMachOSym p.dylib p.symbol.toUTF8.data.toList == some 1024
 
+-- ELF virtual reads near the dynamic table would each traverse >8 KiB
+-- of padding. Share prefixes in 256-byte chunks during kernel reduction.
+private def fastRead : Nat → List UInt8 → Nat → ZellicX86.Byte
+  | 0, bs, i => rdByteList bs i
+  | k+1, bs, i => if i < 256 then rdByteList bs i else fastRead k (bs.drop 256) (i - 256)
+
+private theorem fastRead_ok (k : Nat) (bs : List UInt8) (i : Nat) :
+    fastRead k bs i = rdByteList bs i := by
+  induction k generalizing bs i with
+  | zero => rfl
+  | succ k ih =>
+    rw [fastRead]
+    split
+    · rfl
+    · rw [ih,rdByteList, List.drop_drop, Nat.add_sub_of_le (by omega : 256 ≤ i)]
+      rfl
+
+private def fastByte (b : ByteArray) (i : Nat) := fastRead 64 b.data.toList i
+
+private theorem rdFast : rdByte = fastByte := by funext b i; exact (fastRead_ok _ _ _).symm
+
+#trjitt_verify_axioms fastRead_ok
+#trjitt_verify_axioms rdFast
+
+def verifyResult (r : Except PluginError LeanDynlibPlugin) : Bool :=
+  match r with
+  | .ok p => verifySample p
+  | .error _ => false
+
 set_option maxRecDepth 100000 in
 theorem sampleLeanPlugin_x64_and_arm64_certified :
-    (match samplePlugin with
-     | .ok p => verifySample p
-     | .error _ => false) = true := by decide +kernel
+    verifyResult samplePlugin = true := by
+  simp only [verifyResult, verifySample, checkStandaloneHostElf64, rdFast]
+  decide +kernel
 
 #trjitt_verify_axioms sampleLeanPlugin_x64_and_arm64_certified
 
@@ -919,5 +767,48 @@ theorem tooth_wrong_export (p : LeanDynlibPlugin) :
     Bool.and_false,Bool.false_and]
 
 #trjitt_verify_axioms tooth_wrong_export
+
+/-- Build a certified arena-free `--load-dynlib` plugin directly from raw `.olean` v4 bytes! -/
+def buildLeanDynlibFromOlean (bin : ByteArray) (entry : KName) : Except PluginError LeanDynlibPlugin :=
+  match decodeOleanToKEnv bin with
+  | .error err => .error (.invalidBundle (reprStr err))
+  | .ok env    => buildLeanDynlibPlugin (OleanLower.prepare env) entry
+
+private theorem ok_of_toOption {ε α : Type} {x : Except ε α} {a : α}
+    (h : x.toOption = some a) : x = .ok a := by
+  cases x with
+  | error => contradiction
+  | ok b => exact congrArg Except.ok (Option.some.inj h)
+
+#trjitt_verify_axioms ok_of_toOption
+
+set_option maxHeartbeats 800000 in
+set_option maxRecDepth 65536 in
+/-- Exact `.olean` v4 → `KEnv` round-trip witness recovering `sampleLeanPlugin` byte-for-byte
+    (including `Expr.mdata` unwrapping and shared compacted DAG nodes). -/
+theorem samplePluginOleanV4_decodes_eq_sampleLeanPlugin :
+    decodeOleanToKEnv OleanTestBuilder.samplePluginOleanV4 = .ok sampleLeanPlugin := by
+  apply ok_of_toOption
+  decide +kernel
+
+theorem buildLeanDynlibFromOlean_of_decode {bin : ByteArray} {env : KEnv} (entry : KName)
+    (h : decodeOleanToKEnv bin = .ok env) :
+    buildLeanDynlibFromOlean bin entry = buildLeanDynlibPlugin (OleanLower.prepare env) entry := by
+  unfold buildLeanDynlibFromOlean
+  rw [h]
+
+#trjitt_verify_axioms buildLeanDynlibFromOlean_of_decode
+
+/-- Compose the raw byte round trip with both native certificate and container checks. -/
+theorem samplePluginOleanV4_compiles_certified :
+    verifyResult (buildLeanDynlibFromOlean OleanTestBuilder.samplePluginOleanV4 sampleName) = true := by
+  have he : OleanLower.prepare sampleLeanPlugin = sampleLeanPlugin := by decide +kernel
+  exact (congrArg verifyResult
+    ((buildLeanDynlibFromOlean_of_decode sampleName samplePluginOleanV4_decodes_eq_sampleLeanPlugin).trans
+      (congrArg (fun env => buildLeanDynlibPlugin env sampleName) he))).trans
+        sampleLeanPlugin_x64_and_arm64_certified
+
+#trjitt_verify_axioms samplePluginOleanV4_decodes_eq_sampleLeanPlugin
+#trjitt_verify_axioms samplePluginOleanV4_compiles_certified
 
 end Sinter.Frontend.OleanPlugin

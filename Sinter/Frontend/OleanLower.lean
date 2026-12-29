@@ -1,0 +1,151 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.LeanExpr
+
+/-! Recover ordinary structural recursion from the course-of-values form
+    produced by Lean's equation compiler. This runs after decoding, leaving
+    the original kernel environment available for inspection. -/
+
+set_option autoImplicit false
+namespace Sinter.Frontend.OleanLower
+
+private def body? (env : KEnv) (n : KName) : Option KExpr := do
+  let some (.defn _ _ _ v none) := env.findDecl? n | none
+  return v
+
+/-- Reduce generated matchers only on a known constructor. Leave other
+    applications alone. Recursive calls are still represented by the IH. -/
+private def reduceMatch (env : KEnv) : Nat → KExpr → KExpr
+  | 0, e => e
+  | fuel+1, e => Id.run do
+    let (head, args) := e.getAppFnArgs
+    if let .lam .. := head then
+      if !args.isEmpty then return reduceMatch env fuel (betaApps head args)
+    let .const (.str parent name) _ := head | return e
+    if name == "_f" || name.startsWith "match_" then
+      let some v := body? env (.str parent name) | return e
+      return reduceMatch env fuel (betaApps v args)
+    if name == "casesOn" then
+      let _ :: major :: rest := args | return e
+      let (.const ctor _, fields) := major.getAppFnArgs | return e
+      let some cv := env.findCtor? ctor | return e
+      let some iv := env.findIndType? parent | return e
+      unless cv.induct == parent && iv.numParams == 0 && iv.numIndices == 0 &&
+          fields.length == cv.numFields && iv.ctors[cv.cidx]? == some ctor do return e
+      let some branch := rest[cv.cidx]? | return e
+      return reduceMatch env fuel (betaApps branch (fields ++ rest.drop iv.ctors.length))
+    return e
+
+private def pprod := KName.mkSimple "PProd"
+
+private def pair? (e : KExpr) : Option (KExpr × KExpr) :=
+  match e.getAppFnArgs with
+  | (.const n _, [_, _, a, b]) => if n == .str pprod "mk" then some (a,b) else none
+  | _ => none
+
+private def project : KExpr → KExpr
+  | .proj n i e =>
+    let v := project e
+    match pair? v with
+    | some (a,b) => if n == pprod && i < 2 then (if i == 0 then a else b) else .proj n i v
+    | none => .proj n i v
+  | e => e
+
+/-- Each induction hypothesis used to contain a pair (result, history).
+    Replace direct result projections by the new IH. Abort the rewrite if
+    any branch needs the history or passes the pair on to another function. -/
+private def stripHistory (count depth : Nat) : KExpr → Option KExpr
+  | .bvar i => if depth ≤ i && i < depth + count then none else some (.bvar i)
+  | .proj n i e => do
+    let v := project e
+    if let .bvar j := v then
+      if n == pprod && i == 0 && depth ≤ j && j < depth + count then return v
+    return .proj n i (← stripHistory count depth e)
+  | .app f a => return .app (← stripHistory count depth f) (← stripHistory count depth a)
+  | .lam n t b => return .lam n (← stripHistory count depth t) (← stripHistory count (depth+1) b)
+  | .forallE n t b => return .forallE n (← stripHistory count depth t) (← stripHistory count (depth+1) b)
+  | .letE n t v b =>
+    return .letE n (← stripHistory count depth t) (← stripHistory count depth v)
+      (← stripHistory count (depth+1) b)
+  | e => some e
+
+private def minor? (env : KEnv) (fields ihs : Nat) : KExpr → Option KExpr
+  | .lam n t b => do
+    if fields > 0 then return .lam n t (← minor? env (fields-1) ihs b)
+    let (.const nm _, [resultTy, _]) := t.getAppFnArgs | none
+    guard (nm == pprod)
+    let (fn, args) := resultTy.getAppFnArgs
+    return .lam n (betaApps fn args) (← minor? env 0 (ihs+1) b)
+  | e => do
+    guard (fields == 0)
+    let (result, _) ← pair? e
+    let body := reduceMatch env 16 result
+    stripHistory ihs 0 body
+
+/-- Use the actual `brecOn.go` minors. A different layout, mutual or indexed
+    recursion, or a deeper course-of-values access keeps the original term. -/
+private def specialize? (env : KEnv) (e : KExpr) : Option KExpr := do
+  let (.const (.str ind "brecOn") us, motive :: major :: step :: extra) := e.getAppFnArgs | none
+  let iv ← env.findIndType? ind
+  guard (iv.numParams == 0 && iv.numIndices == 0 && iv.all == [ind] && iv.numNested == 0)
+  let wrapper ← body? env (.str ind "brecOn")
+  let .proj p 0 call := betaApps wrapper [motive,major,step] | none
+  guard (p == pprod)
+  let (.const go _, goArgs) := call.getAppFnArgs | none
+  guard (go == .str (.str ind "brecOn") "go")
+  let goBody ← body? env go
+  let (.const recName _, _ :: args) := (betaApps goBody goArgs).getAppFnArgs | none
+  guard (recName == .str ind "rec" && args.length == iv.ctors.length + 1 && args.getLast? == some major)
+  let minors ← (iv.ctors.zip args).mapM fun (ctor, minor) => do
+    let cv ← env.findCtor? ctor
+    minor? env cv.numFields 0 minor
+  return KExpr.mkApps (.const recName us) (motive :: minors ++ major :: extra)
+
+/-- The canonical Nat literal dictionary is a single-field wrapper around
+    the literal. Custom `OfNat` instances must keep their own behavior. -/
+private def literals : KExpr → KExpr
+  | .app f a =>
+    match f, a with
+    | .app (.app (.const ofNat _) (.const ty _)) (.lit (.natVal n)),
+      .app (.const inst _) (.lit (.natVal m)) =>
+      if ofNat == .mkStr2 "OfNat" "ofNat" && ty == .mkSimple "Nat" &&
+          inst == .mkSimple "instOfNatNat" && n == m then .lit (.natVal n)
+      else .app f a
+    | _, _ => .app (literals f) (literals a)
+  | .lam n t b => .lam n t (literals b)
+  | .letE n t v b => .letE n t (literals v) (literals b)
+  | .proj n i e => .proj n i (literals e)
+  | e => e
+
+private def prepareBody (env : KEnv) : KExpr → KExpr
+  | .lam n t b => .lam n t (prepareBody env b)
+  | e => literals ((specialize? env e).getD e)
+
+def prepare (env : KEnv) : KEnv :=
+  { env with decls := env.decls.map fun
+    | .defn n us t v none => .defn n us t (prepareBody env v) none
+    | d => d }
+
+/-- #tooth. A direct projection may pass through a binder. A whole pair,
+    the predecessor's history, and a second predecessor must stay boxed. -/
+theorem tooth_history :
+    stripHistory 1 1 (.proj pprod 0 (.bvar 1)) = some (.bvar 1) ∧
+    stripHistory 1 1 (.bvar 1) = none ∧
+    stripHistory 1 1 (.proj pprod 1 (.bvar 1)) = none ∧
+    stripHistory 1 1 (.proj pprod 0 (.proj pprod 1 (.bvar 1))) = none := by
+  decide +kernel
+
+/-- #tooth. Only the matching, standard dictionary can be eliminated. -/
+theorem tooth_literal_dictionary :
+    let mk := fun (inst : String) (n : Nat) =>
+      KExpr.mkApps (.const (.mkStr2 "OfNat" "ofNat") [])
+        [.const (.mkSimple "Nat") [], .lit (.natVal 3),
+         .app (.const (.mkSimple inst) []) (.lit (.natVal n))]
+    literals (mk "instOfNatNat" 3) = .lit (.natVal 3) ∧
+    literals (mk "custom" 3) = mk "custom" 3 ∧
+    literals (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
+  decide +kernel
+
+#trjitt_verify_axioms tooth_history
+#trjitt_verify_axioms tooth_literal_dictionary
+
+end Sinter.Frontend.OleanLower

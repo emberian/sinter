@@ -26,6 +26,9 @@ lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 lean_lib «Sinter» where
 
+lean_exe «sinterc» where
+  root := `Sinter.Cli
+
 lean_exe «sinter-emit-sbpf» where
   root := `Sinter.Bootstrap.EmitSbpf
 

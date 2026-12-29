@@ -1,0 +1,1584 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.LeanExport
+
+set_option autoImplicit false
+namespace Sinter.Frontend.OleanPlugin
+
+/-!
+The fixed file header occupies 96 bytes. Its first payload word is a root
+pointer, so a complete prefix for this decoder is 104 bytes. Addresses are
+checked as naturals before subtraction. No file pointer is dereferenced.
+-/
+
+structure OleanV4Header where
+  formatVersion : UInt8 := 4
+  flags : UInt8 := 1
+  /-- The complete 33-byte field, including the NUL padding. -/
+  toolchain : List UInt8
+  commit : List UInt8
+  baseAddr : UInt64
+  payloadBytes : UInt64
+  rootObjectPtr : UInt64
+  deriving DecidableEq, Repr
+
+private def word (x : UInt64) :=
+  u32LeBytes x.toUInt32 ++ u32LeBytes (x.toNat / 2^32).toUInt32
+
+private def readWord (bs : List UInt8) : Option (UInt64 × List UInt8) := do
+  let (lo,bs) ← rdU32Le bs
+  let (hi,bs) ← rdU32Le bs
+  return ((lo.toNat + hi.toNat * 2^32).toUInt64,bs)
+
+def checkCompactPtr (h : OleanV4Header) (p : UInt64) : Bool :=
+  p.toNat % 8 == 0 &&
+  h.baseAddr.toNat + 104 ≤ p.toNat &&
+  p.toNat + 8 ≤ h.baseAddr.toNat + 96 + h.payloadBytes.toNat &&
+  h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64
+
+private def paddedVersion (bs : List UInt8) :=
+  let s := bs.takeWhile (· != 0)
+  !s.isEmpty && s.length < 33 && s.all (fun b => 32 ≤ b && b ≤ 126) &&
+    (bs.drop s.length).all (· == 0)
+
+private def lowerHex (b : UInt8) := (48 ≤ b && b ≤ 57) || (97 ≤ b && b ≤ 102)
+
+def OleanV4Header.valid (h : OleanV4Header) : Bool :=
+  h.formatVersion == 4 && h.flags == 1 && h.toolchain.length == 33 &&
+  paddedVersion h.toolchain && h.commit.length == 40 && h.commit.all lowerHex &&
+  h.baseAddr.toNat % 4096 == 0 && h.payloadBytes.toNat % 8 == 0 &&
+  checkCompactPtr h h.rootObjectPtr
+
+def encodeOleanV4Header (h : OleanV4Header) : ByteArray :=
+  ⟨⟨[0x6f,0x6c,0x65,0x61,0x6e,h.formatVersion,h.flags] ++
+      (h.toolchain ++ (h.commit ++ (word h.baseAddr ++ (word h.payloadBytes ++ word h.rootObjectPtr))))⟩⟩
+
+private def decodeHeader : List UInt8 → Option OleanV4Header
+  | 0x6f::0x6c::0x65::0x61::0x6e::ver::flags::bs => do
+    let version := bs.take 33
+    let tail := bs.drop 33
+    let commit := tail.take 40
+    let (baseAddr,rest) ← readWord (tail.drop 40)
+    let (payloadBytes,rest) ← readWord rest
+    let (rootObjectPtr,_) ← readWord rest
+    return ⟨ver,flags,version,commit,baseAddr,payloadBytes,rootObjectPtr⟩
+  | _ => none
+
+def parseOleanV4Header (bin : ByteArray) : Option OleanV4Header :=
+  (decodeHeader (bin.data.extract 0 104).toList).filter OleanV4Header.valid
+
+-- Bound the native ByteArray → Array conversion to the 104-byte prefix.
+private def parsePrefix (bin : ByteArray) : Option OleanV4Header :=
+  (decodeHeader (bin.extract 0 104).data.toList).filter OleanV4Header.valid
+
+@[csimp] private theorem parsePrefix_eq : parseOleanV4Header = parsePrefix := by
+  funext bin
+  simp only [parseOleanV4Header, parsePrefix, ByteArray.data_extract]
+
+#trjitt_verify_axioms parsePrefix_eq
+
+structure CompactObjectHeader where
+  rc : Int32
+  csSize : UInt16
+  other : UInt8
+  tag : UInt8
+  deriving DecidableEq, Repr
+
+/-- Deterministic error diagnostics for malformed, truncated, or cyclic `.olean` v4 files. -/
+inductive OleanDecodeError where
+  | invalidHeader
+  | truncatedPayload (expected actual : Nat)
+  | nullPointer
+  | invalidPointer (ptr : UInt64)
+  | nonPersistentRc (off : Nat) (rc : Int32)
+  | truncatedObject (off needed limit : Nat)
+  | cyclicPointer (ptr : UInt64)
+  | fuelExhausted (off : Nat)
+  | unexpectedScalar (val : Nat) (expected : String)
+  | unexpectedTag (off : Nat) (tag : UInt8) (expected : String)
+  | badCtorArity (off : Nat) (got need : Nat) (expected : String)
+  | badScalarSize (off : Nat) (got need : Nat) (expected : String)
+  | invalidString (off : Nat)
+  | invalidArray (off : Nat)
+  | invalidMpz (off : Nat)
+  | unsupportedMVar (off : Nat)
+  | invalidUtf8 (off : Nat)
+  | constCountMismatch (namesCount constsCount : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Raw data only. The decoder establishes `wf` on entry. Even when called
+    separately, the readers clip the declared window to the available bytes. -/
+structure OleanRegion where
+  bin : ByteArray
+  hdr : OleanV4Header
+
+namespace OleanRegion
+
+def wf (r : OleanRegion) : Bool :=
+  r.hdr.valid && 96 + r.hdr.payloadBytes.toNat ≤ r.bin.size
+
+@[inline] def regionEnd (r : OleanRegion) : Nat :=
+  min (96 + r.hdr.payloadBytes.toNat) r.bin.size
+
+theorem regionEnd_le_size (r : OleanRegion) : r.regionEnd ≤ r.bin.size := Nat.min_le_right _ _
+
+#trjitt_verify_axioms regionEnd_le_size
+
+/-- Relocate a 64-bit compacted interior pointer to its file byte offset with proved bounds. -/
+def relocatePtr (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat :=
+  if p == 0 then .error .nullPointer
+  else if (p &&& 1) == 1 then .error (.unexpectedScalar (p >>> 1).toNat "object pointer")
+  else if checkCompactPtr r.hdr p then .ok (p.toNat - r.hdr.baseAddr.toNat)
+  else .error (.invalidPointer p)
+
+/- In the kernel, `Array.get` walks a list from its head on every access.
+   Share one little-endian integer across reads in a reduction. Compiled
+   readers use a direct byte load by the checked equality below. -/
+private def pack : List UInt8 → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 256 * pack bs
+
+private theorem packed_byte (bs : List UInt8) (i : Nat) (h : i < bs.length) :
+    (pack bs / 256 ^ i).toUInt8 = bs[i] := by
+  induction bs generalizing i with
+  | nil => simp at h
+  | cons b bs ih =>
+    cases i with
+    | zero =>
+      apply UInt8.toNat_inj.mp
+      rw [pack, Nat.pow_zero, Nat.div_one, Nat.toUInt8_eq, UInt8.toNat_ofNat',
+        Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt b.toNat_lt]
+      rfl
+    | succ i =>
+      rw [pack,Nat.pow_succ', ← Nat.div_div_eq_div_mul,
+        Nat.add_mul_div_left _ _ (by decide),Nat.div_eq_of_lt b.toNat_lt, Nat.zero_add]
+      exact ih i (Nat.lt_of_succ_lt_succ h)
+
+def rdU8Safe (r : OleanRegion) (off : Nat) (_ : off < r.bin.size) : UInt8 :=
+  (pack r.bin.data.toList / 256 ^ off).toUInt8
+
+@[inline] private def rdU8Direct (r : OleanRegion) (off : Nat) (h : off < r.bin.size) : UInt8 :=
+  r.bin[off]'h
+
+@[csimp] private theorem rdU8Safe_eq : rdU8Safe = rdU8Direct := by
+  funext r off h
+  exact packed_byte r.bin.data.toList off h
+
+#trjitt_verify_axioms packed_byte
+#trjitt_verify_axioms rdU8Safe_eq
+
+@[inline] def rdU16LeSafe (r : OleanRegion) (off : Nat) (h : off + 2 ≤ r.bin.size) : UInt16 :=
+  let b0 := r.rdU8Safe off (by omega)
+  let b1 := r.rdU8Safe (off + 1) (by omega)
+  b0.toUInt16 ||| (b1.toUInt16 <<< 8)
+
+@[inline] def rdU32LeSafe (r : OleanRegion) (off : Nat) (h : off + 4 ≤ r.bin.size) : UInt32 :=
+  let b0 := r.rdU8Safe off (by omega)
+  let b1 := r.rdU8Safe (off + 1) (by omega)
+  let b2 := r.rdU8Safe (off + 2) (by omega)
+  let b3 := r.rdU8Safe (off + 3) (by omega)
+  b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+
+@[inline] def rdU64LeSafe (r : OleanRegion) (off : Nat) (h : off + 8 ≤ r.bin.size) : UInt64 :=
+  let lo := rdU32LeSafe r off (by omega)
+  let hi := rdU32LeSafe r (off + 4) (by omega)
+  lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+
+/-- Read and validate the 8-byte persistent `lean_object` header at a relocated pointer. -/
+def readObjHdr (r : OleanRegion) (p : UInt64) :
+    Except OleanDecodeError (Nat × CompactObjectHeader) := do
+  let off ← r.relocatePtr p
+  if h8 : off + 8 ≤ r.bin.size then
+    let rcU32 := r.rdU32LeSafe off (by omega)
+    let rc := rcU32.toInt32
+    if rc != 0 then
+      throw (.nonPersistentRc off rc)
+    let csSize := r.rdU16LeSafe (off + 4) (by omega)
+    let other  := r.rdU8Safe (off + 6) (by omega)
+    let tag    := r.rdU8Safe (off + 7) (by omega)
+    return (off, ⟨rc, csSize, other, tag⟩)
+  else
+    throw (.truncatedObject off (off + 8) r.bin.size)
+
+end OleanRegion
+
+/-- The validator and the graph decoder use the very same persistent header read. -/
+def readCompactObject (bin : ByteArray) (h : OleanV4Header) (p : UInt64) :
+    Option CompactObjectHeader :=
+  ((OleanRegion.mk bin h).readObjHdr p).toOption.map Prod.snd
+
+def validateOleanV4 (bin : ByteArray) : Option (OleanV4Header × CompactObjectHeader) := do
+  let h ← parseOleanV4Header bin
+  if bin.size < 96 + h.payloadBytes.toNat then none else
+  return (h, ← readCompactObject bin h h.rootObjectPtr)
+
+def smallHeader : OleanV4Header :=
+  { toolchain := [52,46,51,55,46,49] ++ List.replicate 27 0
+    commit := "6be762c4573d467cf3159beda61a8e74cc269a36".toUTF8.data.toList
+    baseAddr := 0x31fc9d500000, payloadBytes := 24, rootObjectPtr := 0x31fc9d500070 }
+
+def smallOlean : ByteArray :=
+  ⟨⟨(encodeOleanV4Header smallHeader).data.toList ++
+    [0,0,0,0,8,0,0,1, 0,0,0,0,8,0,0,2]⟩⟩
+
+private theorem smallHeader_valid : smallHeader.valid = true := by decide +kernel
+private theorem smallOlean_valid : validateOleanV4 smallOlean = some (smallHeader,⟨0,8,0,2⟩) := by decide +kernel
+
+theorem checkCompactPtr_in_bounds (h : OleanV4Header) (p : UInt64)
+    (hp : checkCompactPtr h p = true) :
+    p.toNat % 8 = 0 ∧ h.baseAddr.toNat + 104 ≤ p.toNat ∧
+    p.toNat < h.baseAddr.toNat + 96 + h.payloadBytes.toNat ∧
+    p.toNat - h.baseAddr.toNat + 8 ≤ 96 + h.payloadBytes.toNat ∧
+    h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64 := by
+  simp [checkCompactPtr] at hp
+  omega
+
+set_option maxHeartbeats 15000 in
+private theorem halves (w : UInt64) :
+    (w.toUInt32.toNat + (w.toNat / 2^32).toUInt32.toNat * 2^32).toUInt64 = w := by
+  apply UInt64.toNat_inj.mp
+  simp only [Nat.toUInt64_eq,UInt64.toNat_ofNat',UInt64.toNat_toUInt32,Nat.toUInt32_eq,UInt32.toNat_ofNat']
+  have ht : w.toNat / 2^32 < 2^32 := (Nat.div_lt_iff_lt_mul (by decide)).mpr w.toNat_lt
+  rw [Nat.mod_eq_of_lt ht,Nat.mul_comm _ (2^32),Nat.mod_add_div,Nat.mod_eq_of_lt w.toNat_lt]
+
+set_option maxHeartbeats 15000 in
+private theorem read_pair (lo hi : UInt32) (rest : List UInt8) :
+    readWord ((u32LeBytes lo ++ u32LeBytes hi) ++ rest) =
+    some ((lo.toNat + hi.toNat * 2^32).toUInt64,rest) := by
+  simp only [List.append_assoc,readWord,rdU32Le_u32LeBytes,Bind.bind,Option.bind_some,pure]
+
+private theorem read_word (w : UInt64) (rest : List UInt8) :
+    readWord (word w ++ rest) = some (w,rest) := by
+  rw [word,read_pair,halves]
+
+private theorem read_last (w : UInt64) : readWord (word w) = some (w,[]) := by
+  simpa using read_word w []
+
+private theorem split_bytes (a b : List UInt8) (n : Nat) (h : a.length = n) :
+    (a ++ b).take n = a ∧ (a ++ b).drop n = b := by subst n; simp
+
+theorem parseOleanV4Header_encodeOleanV4Header (h : OleanV4Header) (hv : h.valid = true) :
+    parseOleanV4Header (encodeOleanV4Header h) = some h := by
+  have hw (x : UInt64) : (word x).length = 8 := rfl
+  have ha := hv
+  simp only [OleanV4Header.valid,Bool.and_eq_true,beq_iff_eq] at ha
+  have hvlen : h.toolchain.length = 33 := ha.1.1.1.1.1.1.2
+  have hclen : h.commit.length = 40 := ha.1.1.1.1.2
+  have len : (encodeOleanV4Header h).data.size = 104 := by
+    simp [encodeOleanV4Header,hw,hvlen,hclen]
+  unfold parseOleanV4Header
+  rw [← len,Array.extract_size]
+  let words := word h.baseAddr ++ (word h.payloadBytes ++ word h.rootObjectPtr)
+  change (decodeHeader (0x6f::0x6c::0x65::0x61::0x6e::h.formatVersion::h.flags::
+    (h.toolchain ++ (h.commit ++ words)))).filter OleanV4Header.valid = some h
+  have h1 := split_bytes h.toolchain (h.commit ++ words) 33 hvlen
+  have h2 := split_bytes h.commit words 40 hclen
+  rw [decodeHeader]
+  simp only [h1.1,h1.2,h2.1,h2.2]
+  simp only [words,read_word,read_last,Bind.bind,Option.bind_some,pure,Option.filter,hv,ite_true]
+
+theorem parseOleanV4Header_valid {bin : ByteArray} {h : OleanV4Header}
+    (hp : parseOleanV4Header bin = some h) :
+    h.valid = true ∧ checkCompactPtr h h.rootObjectPtr = true := by
+  have hv := (Option.filter_eq_some_iff.mp hp).2
+  exact ⟨hv,(Bool.and_eq_true _ _ |>.mp hv).2⟩
+
+#trjitt_verify_axioms smallHeader_valid
+#trjitt_verify_axioms smallOlean_valid
+#trjitt_verify_axioms halves
+#trjitt_verify_axioms read_pair
+#trjitt_verify_axioms read_word
+#trjitt_verify_axioms read_last
+#trjitt_verify_axioms split_bytes
+#trjitt_verify_axioms parseOleanV4Header_valid
+
+#trjitt_verify_axioms parseOleanV4Header_encodeOleanV4Header
+#trjitt_verify_axioms checkCompactPtr_in_bounds
+
+
+/-- #tooth. Reject a damaged signature, an unaligned root, a pointer into
+    the root slot, a one-past-end pointer and a truncated persistent object. -/
+theorem tooth_compact_mutations :
+    parseOleanV4Header ⟨⟨smallOlean.data.toList.set 0 0⟩⟩ = none ∧
+    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500069}) = none ∧
+    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500060}) = none ∧
+    parseOleanV4Header (encodeOleanV4Header {smallHeader with rootObjectPtr := 0x31fc9d500078}) = none ∧
+    checkCompactPtr smallHeader 0x31fc9d500080 = false ∧
+    readCompactObject smallOlean smallHeader 0x31fc9d500060 = none ∧
+    validateOleanV4 (encodeOleanV4Header smallHeader) = none ∧
+    validateOleanV4 ⟨⟨smallOlean.data.toList.set 112 1⟩⟩ = none := by decide +kernel
+
+#trjitt_verify_axioms tooth_compact_mutations
+
+
+/-! ## Total, Proved-Bounds-Safe `.olean` v4 Compacted Object-Graph Decoder (`decodeOleanToKEnv`)
+
+Decodes real Lean 4.37.1 compacted `.olean` v4 binaries straight into `Sinter.Frontend.KEnv`
+with structural recursion and bounds-checked reads. The decoder needs no exporter or JSON intermediary.
+
+- **Relocation & Bounds**: Every 64-bit interior pointer `p` (`(p &&& 1) == 0 && p ≠ 0`) is
+  validated by `checkCompactPtr` (`p % 8 == 0`, `baseAddr + 104 ≤ p`,
+  `p + 8 ≤ baseAddr + 96 + payloadBytes ≤ 2^64`) before relocating to `off := p - baseAddr`.
+- **Linear-Time DAG Memoization & Cycle Refusal**: Shared compacted `Name`/`Level`/`Expr`/`String`
+  sub-DAGs are memoized in a pure inductive radix-2 bit-trie (`NatTrie`) keyed by `off / 8`,
+  while an explicit `visiting : NatTrie Unit` ancestor set refuses any cyclic compacted pointer
+  immediately with `OleanDecodeError.cyclicPointer`.
+- **Empirical Lean 4.37.1 Layouts**: Decodes `ModuleData` (`isModule`, `constNames`, `constants`,
+  `entries`), `LeanArray` (`246`), `LeanString` (`249`), `LeanMPZ` (`250`, multi-limb arbitrary
+  precision `Nat`), `Name`, `Level`, `Literal`, `Expr` (including `mdata` unwrapping and `proj`),
+  all 8 `ConstantInfo` variants (`axiomInfo`..`recInfo` grouped into `KDecl.indBlock` / `auxRec`),
+  `Lean.externAttr`, and `Lean.Compiler.CSimp.ext`.
+-/
+
+/-- Pure inductive LSB radix-2 bit-trie for `O(log off)` DAG memoization and cycle tracking
+    with zero `USize`, zero `partial`, and full kernel reducibility (`decide +kernel`). -/
+inductive NatTrie (α : Type) where
+  | empty
+  | node (val? : Option α) (even odd : NatTrie α)
+  deriving Repr, Inhabited
+
+namespace NatTrie
+
+def lookupAux {α : Type} : Nat → Nat → NatTrie α → Option α
+  | _, _, .empty => none
+  | 0, k, .node v _ _ => if k == 0 then v else none
+  | d + 1, k, .node v e o =>
+    if k == 0 then v
+    else if k % 2 == 0 then lookupAux d (k / 2) e
+    else lookupAux d (k / 2) o
+
+def insertAux {α : Type} : Nat → Nat → α → NatTrie α → NatTrie α
+  | 0, _, x, .empty => .node (some x) .empty .empty
+  | 0, _, x, .node _ e o => .node (some x) e o
+  | d + 1, k, x, .empty =>
+    if k == 0 then .node (some x) .empty .empty
+    else if k % 2 == 0 then .node none (insertAux d (k / 2) x .empty) .empty
+    else .node none .empty (insertAux d (k / 2) x .empty)
+  | d + 1, k, x, .node v e o =>
+    if k == 0 then .node (some x) e o
+    else if k % 2 == 0 then .node v (insertAux d (k / 2) x e) o
+    else .node v e (insertAux d (k / 2) x o)
+
+def lookup {α : Type} (t : NatTrie α) (k : Nat) : Option α := lookupAux 61 k t
+def insert {α : Type} (t : NatTrie α) (k : Nat) (x : α) : NatTrie α := insertAux 61 k x t
+def contains (t : NatTrie Unit) (k : Nat) : Bool := (t.lookup k).isSome
+
+theorem lookup_empty {α : Type} (k : Nat) : (NatTrie.empty : NatTrie α).lookup k = none := by
+  rfl
+
+theorem lookupAux_insertAux_self {α : Type} (d k : Nat) (x : α) (t : NatTrie α)
+    (hk : k < 2 ^ d) : lookupAux d k (insertAux d k x t) = some x := by
+  induction d generalizing k t with
+  | zero =>
+    have hk0 : k = 0 := by omega
+    subst hk0
+    cases t <;> rfl
+  | succ d ih =>
+    by_cases hz : k = 0
+    · subst hz
+      cases t <;> rfl
+    · have hk2 : k / 2 < 2 ^ d := by
+        rw [Nat.pow_succ] at hk
+        omega
+      by_cases hev : k % 2 = 0
+      · cases t with
+        | empty =>
+          simp only [insertAux, beq_iff_eq, hz, ite_false, hev, ite_true, lookupAux]
+          exact ih (k / 2) .empty hk2
+        | node v e o =>
+          simp only [insertAux, beq_iff_eq, hz, ite_false, hev, ite_true, lookupAux]
+          exact ih (k / 2) e hk2
+      · cases t with
+        | empty =>
+          simp only [insertAux, beq_iff_eq, hz, ite_false, hev, lookupAux]
+          exact ih (k / 2) .empty hk2
+        | node v e o =>
+          simp only [insertAux, beq_iff_eq, hz, ite_false, hev, lookupAux]
+          exact ih (k / 2) o hk2
+
+theorem lookup_insert_self {α : Type} (k : Nat) (x : α) (t : NatTrie α) (hk : k < 2 ^ 61) :
+    (t.insert k x).lookup k = some x :=
+  lookupAux_insertAux_self 61 k x t hk
+
+end NatTrie
+
+#trjitt_verify_axioms NatTrie.lookup_empty
+#trjitt_verify_axioms NatTrie.lookupAux_insertAux_self
+#trjitt_verify_axioms NatTrie.lookup_insert_self
+
+namespace OleanRegion
+
+theorem relocatePtr_bounds (r : OleanRegion) (hw : r.wf = true) (p : UInt64) (off : Nat)
+    (h : r.relocatePtr p = .ok off) :
+    off % 8 = 0 ∧ 104 ≤ off ∧ off + 8 ≤ r.regionEnd ∧ off + 8 ≤ r.bin.size := by
+  unfold relocatePtr at h
+  split at h
+  · nomatch h
+  · split at h
+    · nomatch h
+    · split at h
+      next hcp =>
+        injection h with hoff
+        subst hoff
+        have hb := checkCompactPtr_in_bounds r.hdr p hcp
+        have hba : r.hdr.baseAddr.toNat % 4096 = 0 := by
+          have hv := (Bool.and_eq_true _ _ |>.mp hw).1
+          simp only [OleanV4Header.valid, Bool.and_eq_true, beq_iff_eq] at hv
+          exact hv.1.1.2
+        have hba8 : r.hdr.baseAddr.toNat % 8 = 0 := by omega
+        have hsz : 96 + r.hdr.payloadBytes.toNat ≤ r.bin.size := of_decide_eq_true (Bool.and_eq_true _ _ |>.mp hw).2
+        unfold regionEnd
+        omega
+      · nomatch h
+
+/-- Validated compacted constructor object metadata (non-dependent for fast kernel WHNF). -/
+structure CompactCtor where
+  off       : Nat
+  hdr       : CompactObjectHeader
+  scalarLen : Nat
+  deriving DecidableEq, Repr
+
+def readCtor (r : OleanRegion) (p : UInt64) (expected : String) :
+    Except OleanDecodeError CompactCtor := do
+  let (off, hdr) ← r.readObjHdr p
+  if hdr.tag > 243 then
+    throw (.unexpectedTag off hdr.tag expected)
+  let fieldEnd := 8 + 8 * hdr.other.toNat
+  if fieldEnd ≤ hdr.csSize.toNat then
+    if off + hdr.csSize.toNat ≤ r.regionEnd then
+      return ⟨off, hdr, hdr.csSize.toNat - fieldEnd⟩
+    else
+      throw (.truncatedObject off (off + hdr.csSize.toNat) r.regionEnd)
+  else
+    throw (.truncatedObject off fieldEnd hdr.csSize.toNat)
+
+@[inline] def ctorObjPtr (r : OleanRegion) (c : CompactCtor) (idx : Nat) :
+    Except OleanDecodeError UInt64 :=
+  if idx < c.hdr.other.toNat then
+    let byteOff := c.off + 8 + 8 * idx
+    if h : byteOff + 8 ≤ r.bin.size then
+      .ok (r.rdU64LeSafe byteOff h)
+    else .error (.truncatedObject c.off (byteOff + 8) r.bin.size)
+  else .error (.badCtorArity c.off c.hdr.other.toNat (idx + 1) "ctorObjPtr")
+
+@[inline] def ctorScalarByte (r : OleanRegion) (c : CompactCtor) (sIdx : Nat) :
+    Except OleanDecodeError UInt8 :=
+  if sIdx < c.scalarLen then
+    let byteOff := c.off + 8 + 8 * c.hdr.other.toNat + sIdx
+    if h : byteOff < r.bin.size then
+      .ok (r.rdU8Safe byteOff h)
+    else .error (.truncatedObject c.off (byteOff + 1) r.bin.size)
+  else .error (.badScalarSize c.off c.scalarLen (sIdx + 1) "ctorScalarByte")
+
+private def readU64ListAux (r : OleanRegion) (baseOff : Nat) :
+    (rem : Nat) → (h : baseOff + 8 * rem ≤ r.bin.size) → List UInt64 → List UInt64
+  | 0, _, acc => acc
+  | rem + 1, h, acc =>
+    let w := r.rdU64LeSafe (baseOff + 8 * rem) (by omega)
+    readU64ListAux r baseOff rem (by omega) (w :: acc)
+
+/-- Decode a `LeanArray` (`tag == 246`) with full `Nat`-precision overflow & truncation checks. -/
+def readArray (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (List UInt64) := do
+  let (off, hdr) ← r.readObjHdr p
+  if hdr.tag != 246 then
+    throw (.unexpectedTag off hdr.tag "LeanArray")
+  if h24 : off + 24 ≤ r.regionEnd then
+    have hSz := r.regionEnd_le_size
+    let sz  := r.rdU64LeSafe (off + 8) (by omega)
+    let cap := r.rdU64LeSafe (off + 16) (by omega)
+    if sz.toNat > cap.toNat then
+      throw (.invalidArray off)
+    if hPay : off + 24 + 8 * sz.toNat ≤ r.regionEnd then
+      return readU64ListAux r (off + 24) sz.toNat (by omega) []
+    else
+      throw (.invalidArray off)
+  else
+    throw (.invalidArray off)
+
+private def copySliceAux (r : OleanRegion) (start : Nat) :
+    (rem : Nat) → (h : start + rem ≤ r.bin.size) → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | rem + 1, h, acc =>
+    let b := r.rdU8Safe (start + rem) (by omega)
+    copySliceAux r start rem (by omega) (b :: acc)
+
+private def isContByte (b : UInt8) : Bool := (b &&& 0xC0) == 0x80
+
+/-- Pure structural RFC-3629 UTF-8 decoder (`0` `WellFounded.fix`, kernel-reducible). -/
+private def decodeUtf8Aux : List UInt8 → List Char → Option String
+  | [], revAcc => some (String.ofList revAcc.reverse)
+  | b0 :: rest, revAcc =>
+    let n0 := b0.toNat
+    if n0 < 0x80 then
+      decodeUtf8Aux rest (Char.ofNat n0 :: revAcc)
+    else if 0xC2 ≤ n0 && n0 ≤ 0xDF then
+      match rest with
+      | b1 :: rest' =>
+        if isContByte b1 then
+          let cp := ((n0 - 0xC0) * 64) + (b1.toNat - 0x80)
+          decodeUtf8Aux rest' (Char.ofNat cp :: revAcc)
+        else none
+      | _ => none
+    else if 0xE0 ≤ n0 && n0 ≤ 0xEF then
+      match rest with
+      | b1 :: b2 :: rest' =>
+        if isContByte b1 && isContByte b2 then
+          let cp := ((n0 - 0xE0) * 4096) + ((b1.toNat - 0x80) * 64) + (b2.toNat - 0x80)
+          if 0x800 ≤ cp && !(0xD800 ≤ cp && cp ≤ 0xDFFF) then
+            decodeUtf8Aux rest' (Char.ofNat cp :: revAcc)
+          else none
+        else none
+      | _ => none
+    else if 0xF0 ≤ n0 && n0 ≤ 0xF4 then
+      match rest with
+      | b1 :: b2 :: b3 :: rest' =>
+        if isContByte b1 && isContByte b2 && isContByte b3 then
+          let cp := ((n0 - 0xF0) * 262144) + ((b1.toNat - 0x80) * 4096) +
+                    ((b2.toNat - 0x80) * 64) + (b3.toNat - 0x80)
+          if 0x10000 ≤ cp && cp ≤ 0x10FFFF then
+            decodeUtf8Aux rest' (Char.ofNat cp :: revAcc)
+          else none
+        else none
+      | _ => none
+    else none
+
+/-- Decode a `LeanString` (`tag == 249`), verifying NUL termination, capacity, bounds, and UTF-8. -/
+def readString (r : OleanRegion) (p : UInt64) : Except OleanDecodeError String := do
+  let (off, hdr) ← r.readObjHdr p
+  if hdr.tag != 249 then
+    throw (.unexpectedTag off hdr.tag "LeanString")
+  if h32 : off + 32 ≤ r.regionEnd then
+    have hSz := r.regionEnd_le_size
+    let sz  := r.rdU64LeSafe (off + 8) (by omega)
+    let cap := r.rdU64LeSafe (off + 16) (by omega)
+    if hMin : 1 ≤ sz.toNat then
+      if sz.toNat > cap.toNat then
+        throw (.invalidString off)
+      if hPay : off + 32 + sz.toNat ≤ r.regionEnd then
+        let nul := r.rdU8Safe (off + 32 + (sz.toNat - 1)) (by omega)
+        if nul != 0 then
+          throw (.invalidString off)
+        let rawBytes := copySliceAux r (off + 32) (sz.toNat - 1) (by omega) []
+        match decodeUtf8Aux rawBytes [] with
+        | some s => return s
+        | none   => throw (.invalidUtf8 off)
+      else
+        throw (.invalidString off)
+    else
+      throw (.invalidString off)
+  else
+    throw (.invalidString off)
+
+private def foldLimbsAux (r : OleanRegion) (baseOff : Nat) :
+    (rem : Nat) → (h : baseOff + 8 * rem ≤ r.bin.size) → Nat → Nat
+  | 0, _, acc => acc
+  | rem + 1, h, acc =>
+    let limb := r.rdU64LeSafe (baseOff + 8 * rem) (by omega)
+    foldLimbsAux r baseOff rem (by omega) (acc * 2 ^ 64 + limb.toNat)
+
+/-- Decode a `Nat`: either a tagged scalar `(p &&& 1) == 1 → p >>> 1` or a non-negative `LeanMPZ` (`tag == 250`). -/
+def readNat (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat := do
+  if (p &&& 1) == 1 then
+    return (p >>> 1).toNat
+  let (off, hdr) ← r.readObjHdr p
+  if hdr.tag != 250 then
+    throw (.unexpectedTag off hdr.tag "Nat/LeanMPZ")
+  if h24 : off + 24 ≤ r.regionEnd then
+    have hSz := r.regionEnd_le_size
+    let mpAlloc := r.rdU32LeSafe (off + 8) (by omega)
+    let mpSize  := r.rdU32LeSafe (off + 12) (by omega)
+    let mpDPtr  := r.rdU64LeSafe (off + 16) (by omega)
+    -- Sign bit (bit 31) set means negative `mp_size` or corrupt `mp_alloc`; refuse for `Nat`.
+    if mpAlloc.toNat ≥ 2 ^ 31 || mpSize.toNat ≥ 2 ^ 31 || mpSize.toNat > mpAlloc.toNat then
+      throw (.invalidMpz off)
+    if mpSize == 0 then
+      return 0
+    let limbCount := mpSize.toNat
+    let limbOff ← r.relocatePtr mpDPtr
+    if hLimbs : limbOff + 8 * limbCount ≤ r.regionEnd then
+      return foldLimbsAux r limbOff limbCount (by omega) 0
+    else
+      throw (.invalidMpz off)
+  else
+    throw (.invalidMpz off)
+
+end OleanRegion
+
+#trjitt_verify_axioms OleanRegion.relocatePtr_bounds
+
+/-- Memoization tables for linear-time decoding of shared compacted DAGs. -/
+private structure DecodeCache where
+  names  : NatTrie KName  := .empty
+  levels : NatTrie KLevel := .empty
+  exprs  : NatTrie KExpr  := .empty
+  strs   : NatTrie String := .empty
+  deriving Inhabited
+
+/-- Iota-strict state+error monad for `.olean` DAG decoding (`0` `StateT` WHNF blowup). -/
+private structure OleanM (α : Type) where
+  run : DecodeCache → Except OleanDecodeError (α × DecodeCache)
+
+private instance : Monad OleanM where
+  pure a := ⟨fun c => .ok (a, c)⟩
+  bind m f := ⟨fun c =>
+    match m.run c with
+    | .ok (a, ⟨ns, ls, es, ss⟩) => (f a).run ⟨ns, ls, es, ss⟩
+    | .error err => .error err⟩
+
+private instance : MonadExceptOf OleanDecodeError OleanM where
+  throw err := ⟨fun _ => .error err⟩
+  tryCatch m h := ⟨fun c =>
+    match m.run c with
+    | .ok res => .ok res
+    | .error err => (h err).run c⟩
+
+private def liftOlean {α : Type} (x : Except OleanDecodeError α) : OleanM α :=
+  ⟨fun c => match x with | .ok a => .ok (a, c) | .error e => .error e⟩
+
+private def getCache : OleanM DecodeCache := ⟨fun c => .ok (c, c)⟩
+private def setCache (c : DecodeCache) : OleanM Unit := ⟨fun _ => .ok ((), c)⟩
+
+private def decodeStringCached (r : OleanRegion) (p : UInt64) : OleanM String := do
+  let off ← liftOlean (r.relocatePtr p)
+  let key := off / 8
+  if let some s := (← getCache).strs.lookup key then
+    return s
+  let s ← liftOlean (r.readString p)
+  let c ← getCache
+  setCache { c with strs := c.strs.insert key s }
+  return s
+
+private def decodeName (r : OleanRegion) : Nat → NatTrie Unit → UInt64 → OleanM KName
+  | 0, _, p => throw (.fuelExhausted p.toNat)
+  | fuel + 1, visiting, p => do
+    if (p &&& 1) == 1 then
+      let v := (p >>> 1).toNat
+      if v == 0 then return .anonymous
+      else throw (.unexpectedScalar v "Name")
+    let c ← liftOlean (r.readCtor p "Name")
+    let key := c.off / 8
+    if visiting.contains key then
+      throw (.cyclicPointer p)
+    if let some cached := (← getCache).names.lookup key then
+      return cached
+    let vis' := visiting.insert key ()
+    let nm ←
+      if c.hdr.tag == 0 then
+        if c.hdr.other == 0 then pure KName.anonymous
+        else throw (.badCtorArity c.off c.hdr.other.toNat 0 "Name.anonymous")
+      else if c.hdr.tag == 1 then
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Name.str")
+        let p0 ← liftOlean (r.ctorObjPtr c 0)
+        let p1 ← liftOlean (r.ctorObjPtr c 1)
+        let pre ← decodeName r fuel vis' p0
+        let s   ← decodeStringCached r p1
+        pure (.str pre s)
+      else if c.hdr.tag == 2 then
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Name.num")
+        let p0 ← liftOlean (r.ctorObjPtr c 0)
+        let p1 ← liftOlean (r.ctorObjPtr c 1)
+        let pre ← decodeName r fuel vis' p0
+        let n   ← liftOlean (r.readNat p1)
+        pure (.num pre n)
+      else
+        throw (.unexpectedTag c.off c.hdr.tag "Name")
+    let cache ← getCache
+    setCache { cache with names := cache.names.insert key nm }
+    return nm
+
+private def decodeLevel (r : OleanRegion) : Nat → NatTrie Unit → UInt64 → OleanM KLevel
+  | 0, _, p => throw (.fuelExhausted p.toNat)
+  | fuel + 1, visiting, p => do
+    if (p &&& 1) == 1 then
+      let v := (p >>> 1).toNat
+      if v == 0 then return .zero
+      else throw (.unexpectedScalar v "Level")
+    let c ← liftOlean (r.readCtor p "Level")
+    let key := c.off / 8
+    if visiting.contains key then
+      throw (.cyclicPointer p)
+    if let some cached := (← getCache).levels.lookup key then
+      return cached
+    let vis' := visiting.insert key ()
+    let lvl ←
+      if c.hdr.tag == 0 then
+        if c.hdr.other == 0 then pure KLevel.zero
+        else throw (.badCtorArity c.off c.hdr.other.toNat 0 "Level.zero")
+      else if c.hdr.tag == 1 then
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Level.succ")
+        pure (.succ (← decodeLevel r fuel vis' (← liftOlean (r.ctorObjPtr c 0))))
+      else if c.hdr.tag == 2 then
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Level.max")
+        let a ← decodeLevel r fuel vis' (← liftOlean (r.ctorObjPtr c 0))
+        let b ← decodeLevel r fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        pure (.max a b)
+      else if c.hdr.tag == 3 then
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Level.imax")
+        let a ← decodeLevel r fuel vis' (← liftOlean (r.ctorObjPtr c 0))
+        let b ← decodeLevel r fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        pure (.imax a b)
+      else if c.hdr.tag == 4 then
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Level.param")
+        pure (.param (← decodeName r fuel .empty (← liftOlean (r.ctorObjPtr c 0))))
+      else if c.hdr.tag == 5 then
+        throw (.unsupportedMVar c.off)
+      else
+        throw (.unexpectedTag c.off c.hdr.tag "Level")
+    let cache ← getCache
+    setCache { cache with levels := cache.levels.insert key lvl }
+    return lvl
+
+private def decodeList {α : Type} (r : OleanRegion) (elemFn : UInt64 → OleanM α) :
+    Nat → NatTrie Unit → UInt64 → List α → OleanM (List α)
+  | 0, _, p, _ => throw (.fuelExhausted p.toNat)
+  | fuel + 1, visiting, p, revAcc => do
+    if (p &&& 1) == 1 then
+      let v := (p >>> 1).toNat
+      if v == 0 then return revAcc.reverse
+      else throw (.unexpectedScalar v "List")
+    let c ← liftOlean (r.readCtor p "List")
+    let key := c.off / 8
+    if visiting.contains key then
+      throw (.cyclicPointer p)
+    let vis' := visiting.insert key ()
+    if c.hdr.tag == 0 then
+      if c.hdr.other == 0 then return revAcc.reverse
+      else throw (.badCtorArity c.off c.hdr.other.toNat 0 "List.nil")
+    else if c.hdr.tag == 1 then
+      if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "List.cons")
+      let hd ← elemFn (← liftOlean (r.ctorObjPtr c 0))
+      decodeList r elemFn fuel vis' (← liftOlean (r.ctorObjPtr c 1)) (hd :: revAcc)
+    else
+      throw (.unexpectedTag c.off c.hdr.tag "List")
+
+private def decodeLiteral (r : OleanRegion) (p : UInt64) : OleanM KLit := do
+  let c ← liftOlean (r.readCtor p "Literal")
+  if c.hdr.tag == 0 then
+    if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Literal.natVal")
+    return .natVal (← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 0))))
+  else if c.hdr.tag == 1 then
+    if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Literal.strVal")
+    return .strVal (← decodeStringCached r (← liftOlean (r.ctorObjPtr c 0)))
+  else
+    throw (.unexpectedTag c.off c.hdr.tag "Literal")
+
+private def decodeExpr (r : OleanRegion) (maxFuel : Nat) : Nat → NatTrie Unit → UInt64 → OleanM KExpr
+  | 0, _, p => throw (.fuelExhausted p.toNat)
+  | fuel + 1, visiting, p => do
+    let c ← liftOlean (r.readCtor p "Expr")
+    let key := c.off / 8
+    if visiting.contains key then
+      throw (.cyclicPointer p)
+    if let some cached := (← getCache).exprs.lookup key then
+      return cached
+    let vis' := visiting.insert key ()
+    let expr ←
+      match c.hdr.tag with
+      | 0 =>
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.bvar")
+        pure (.bvar (← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 0)))))
+      | 1 =>
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.fvar")
+        pure (.fvar (← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))))
+      | 2 =>
+        throw (.unsupportedMVar c.off)
+      | 3 =>
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.sort")
+        pure (.sort (← decodeLevel r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))))
+      | 4 =>
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.const")
+        let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+        let us ← decodeList r (decodeLevel r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr c 1)) []
+        pure (.const nm us)
+      | 5 =>
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.app")
+        let fn  ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 0))
+        let arg ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        pure (.app fn arg)
+      | 6 =>
+        if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.lam")
+        let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (.lam nm ty bd)
+      | 7 =>
+        if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.forallE")
+        let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (.forallE nm ty bd)
+      | 8 =>
+        if c.hdr.other != 4 then throw (.badCtorArity c.off c.hdr.other.toNat 4 "Expr.letE")
+        let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let vl ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 3))
+        pure (.letE nm ty vl bd)
+      | 9 =>
+        if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.lit")
+        pure (.lit (← decodeLiteral r (← liftOlean (r.ctorObjPtr c 0))))
+      | 10 =>
+        if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.mdata")
+        decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+      | 11 =>
+        if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.proj")
+        let snm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+        let idx ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 1)))
+        let se  ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (.proj snm idx se)
+      | otherTag => throw (.unexpectedTag c.off otherTag "Expr")
+    let cache ← getCache
+    setCache { cache with exprs := cache.exprs.insert key expr }
+    return expr
+
+private structure DecodedConstVal where
+  name        : KName
+  levelParams : List KName
+  type        : KExpr
+
+private def decodeConstantVal (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : OleanM DecodedConstVal := do
+  let c ← liftOlean (r.readCtor p "ConstantVal")
+  if c.hdr.tag != 0 then throw (.unexpectedTag c.off c.hdr.tag "ConstantVal")
+  if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "ConstantVal")
+  let nm  ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+  let lps ← decodeList r (decodeName r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr c 1)) []
+  let ty  ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr c 2))
+  return ⟨nm, lps, ty⟩
+
+private def decodeRecRule (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : OleanM KRecRule := do
+  let c ← liftOlean (r.readCtor p "RecursorRule")
+  if c.hdr.tag != 0 then throw (.unexpectedTag c.off c.hdr.tag "RecursorRule")
+  if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "RecursorRule")
+  let ctorNm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+  let nf     ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 1)))
+  let rhs    ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr c 2))
+  return { ctor := ctorNm, nfields := nf, rhs }
+
+private inductive DecodedConstant where
+  | axiomInfo  (cv : DecodedConstVal)
+  | defnInfo   (cv : DecodedConstVal) (val : KExpr)
+  | thmInfo    (cv : DecodedConstVal) (val : KExpr)
+  | opaqueInfo (cv : DecodedConstVal) (val : KExpr)
+  | quotInfo   (cv : DecodedConstVal) (kind : KQuotKind)
+  | inductInfo (iv : KIndTypeVal)
+  | ctorInfo   (cv : KCtorVal)
+  | recInfo    (rv : KRecVal)
+
+private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : OleanM DecodedConstant := do
+  let ci ← liftOlean (r.readCtor p "ConstantInfo")
+  if ci.hdr.other != 1 then throw (.badCtorArity ci.off ci.hdr.other.toNat 1 "ConstantInfo")
+  let valPtr ← liftOlean (r.ctorObjPtr ci 0)
+  match ci.hdr.tag with
+  | 0 =>
+    let v ← liftOlean (r.readCtor valPtr "AxiomVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "AxiomVal")
+    if v.hdr.other != 1 then throw (.badCtorArity v.off v.hdr.other.toNat 1 "AxiomVal")
+    let cv ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    return .axiomInfo cv
+  | 1 =>
+    let v ← liftOlean (r.readCtor valPtr "DefinitionVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "DefinitionVal")
+    if v.hdr.other != 4 then throw (.badCtorArity v.off v.hdr.other.toNat 4 "DefinitionVal")
+    let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
+    return .defnInfo cv val
+  | 2 =>
+    let v ← liftOlean (r.readCtor valPtr "TheoremVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "TheoremVal")
+    if v.hdr.other != 3 then throw (.badCtorArity v.off v.hdr.other.toNat 3 "TheoremVal")
+    let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
+    return .thmInfo cv val
+  | 3 =>
+    let v ← liftOlean (r.readCtor valPtr "OpaqueVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "OpaqueVal")
+    if v.hdr.other != 3 then throw (.badCtorArity v.off v.hdr.other.toNat 3 "OpaqueVal")
+    let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
+    return .opaqueInfo cv val
+  | 4 =>
+    let v ← liftOlean (r.readCtor valPtr "QuotVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "QuotVal")
+    if v.hdr.other != 1 then throw (.badCtorArity v.off v.hdr.other.toNat 1 "QuotVal")
+    let cv ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let b  ← liftOlean (r.ctorScalarByte v 0)
+    let qk ← match b with
+      | 0 => pure KQuotKind.type
+      | 1 => pure KQuotKind.ctor
+      | 2 => pure KQuotKind.lift
+      | 3 => pure KQuotKind.ind
+      | other => throw (.unexpectedTag v.off other "QuotKind")
+    return .quotInfo cv qk
+  | 5 =>
+    let v ← liftOlean (r.readCtor valPtr "InductiveVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "InductiveVal")
+    if v.hdr.other != 6 then throw (.badCtorArity v.off v.hdr.other.toNat 6 "InductiveVal")
+    if v.scalarLen < 3 then throw (.badScalarSize v.off v.scalarLen 3 "InductiveVal")
+    let cv     ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let nPar   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 1)))
+    let nIdx   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 2)))
+    let allNms ← decodeList r (decodeName r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr v 3)) []
+    let ctors  ← decodeList r (decodeName r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr v 4)) []
+    let nNest  ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 5)))
+    let isRec  := (← liftOlean (r.ctorScalarByte v 0)) != 0
+    return .inductInfo {
+      name := cv.name, levelParams := cv.levelParams, type := cv.type,
+      all := allNms, ctors := ctors,
+      numParams := nPar, numIndices := nIdx,
+      isRec := isRec, numNested := nNest }
+  | 6 =>
+    let v ← liftOlean (r.readCtor valPtr "ConstructorVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "ConstructorVal")
+    if v.hdr.other != 5 then throw (.badCtorArity v.off v.hdr.other.toNat 5 "ConstructorVal")
+    let cv     ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let indNm  ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
+    let cidx   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 2)))
+    let nPar   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 3)))
+    let nFlds  ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 4)))
+    return .ctorInfo {
+      name := cv.name, levelParams := cv.levelParams, type := cv.type,
+      induct := indNm, cidx := cidx, numParams := nPar, numFields := nFlds }
+  | 7 =>
+    let v ← liftOlean (r.readCtor valPtr "RecursorVal")
+    if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "RecursorVal")
+    if v.hdr.other != 7 then throw (.badCtorArity v.off v.hdr.other.toNat 7 "RecursorVal")
+    if v.scalarLen < 2 then throw (.badScalarSize v.off v.scalarLen 2 "RecursorVal")
+    let cv     ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
+    let allNms ← decodeList r (decodeName r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr v 1)) []
+    let nPar   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 2)))
+    let nIdx   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 3)))
+    let nMot   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 4)))
+    let nMin   ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr v 5)))
+    let rules  ← decodeList r (decodeRecRule r maxFuel) maxFuel .empty (← liftOlean (r.ctorObjPtr v 6)) []
+    let isK    := (← liftOlean (r.ctorScalarByte v 0)) != 0
+    return .recInfo {
+      name := cv.name, levelParams := cv.levelParams, type := cv.type,
+      all := allNms, numParams := nPar, numIndices := nIdx,
+      numMotives := nMot, numMinors := nMin, rules := rules, k := isK }
+  | otherTag => throw (.unexpectedTag ci.off otherTag "ConstantInfo")
+
+private def decodeConstListAux (r : OleanRegion) (maxFuel : Nat) :
+    List UInt64 → List DecodedConstant → OleanM (List DecodedConstant)
+  | [], revAcc => return revAcc.reverse
+  | p :: rest, revAcc => do
+    let dc ← decodeConstantInfo r maxFuel p
+    decodeConstListAux r maxFuel rest (dc :: revAcc)
+
+private def decodeExternEntry (r : OleanRegion) (maxFuel : Nat) (p : UInt64) :
+    OleanM (Option (KName × String)) := do
+  if (p &&& 1) == 1 then
+    return none
+  let c ← liftOlean (r.readCtor p "ExternEntry")
+  if c.hdr.tag == 2 then
+    if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "ExternEntry.standard")
+    let backend ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
+    let fnName  ← decodeStringCached r (← liftOlean (r.ctorObjPtr c 1))
+    return some (backend, fnName)
+  else
+    return none
+
+private def pickExternSym (entries : List (Option (KName × String))) : Option String :=
+  let stds := entries.filterMap id
+  match stds.find? (fun p => p.1 == KName.mkSimple "all") with
+  | some (_, fn) => some fn
+  | none =>
+    match stds.head? with
+    | some (_, fn) => some fn
+    | none => none
+
+private def decodeExternAttrItemsAux (r : OleanRegion) (maxFuel : Nat) :
+    List UInt64 → List (KName × String) → OleanM (List (KName × String))
+  | [], revAcc => return revAcc.reverse
+  | it :: rest, revAcc => do
+    let pair ← liftOlean (r.readCtor it "ExternAttrItem")
+    if pair.hdr.tag == 0 && pair.hdr.other.toNat >= 2 then
+      let declNm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 0))
+      let entries ← decodeList r (decodeExternEntry r maxFuel) maxFuel .empty (← liftOlean (r.ctorObjPtr pair 1)) []
+      match pickExternSym entries with
+      | some sym => decodeExternAttrItemsAux r maxFuel rest ((declNm, sym) :: revAcc)
+      | none     => decodeExternAttrItemsAux r maxFuel rest revAcc
+    else decodeExternAttrItemsAux r maxFuel rest revAcc
+
+private def decodeCsimpItemsAux (r : OleanRegion) (maxFuel : Nat) :
+    List UInt64 → List KCsimpRule → OleanM (List KCsimpRule)
+  | [], revAcc => return revAcc.reverse
+  | it :: rest, revAcc => do
+    let wrap ← liftOlean (r.readCtor it "ScopedEntry")
+    let innerPtr? ←
+      if wrap.hdr.tag == 0 && wrap.hdr.other.toNat >= 1 then
+        pure (some (← liftOlean (r.ctorObjPtr wrap 0)))
+      else if wrap.hdr.tag == 1 && wrap.hdr.other.toNat >= 2 then
+        pure (some (← liftOlean (r.ctorObjPtr wrap 1)))
+      else pure none
+    match innerPtr? with
+    | none => decodeCsimpItemsAux r maxFuel rest revAcc
+    | some ip =>
+      let entry ← liftOlean (r.readCtor ip "CSimp.Entry")
+      if entry.hdr.tag == 0 && entry.hdr.other.toNat >= 3 then
+        let src ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr entry 0))
+        let tgt ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr entry 1))
+        let thm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr entry 2))
+        decodeCsimpItemsAux r maxFuel rest ({ srcConst := src, targetConst := tgt, proofThm := thm } :: revAcc)
+      else decodeCsimpItemsAux r maxFuel rest revAcc
+
+private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
+    (externExtNm csimpExtNm : KName) :
+    List UInt64 → List (KName × String) → List KCsimpRule →
+    OleanM (List (KName × String) × List KCsimpRule)
+  | [], exts, csimps => return (exts, csimps)
+  | ep :: rest, exts, csimps => do
+    let pair ← liftOlean (r.readCtor ep "ModuleData.entry")
+    if pair.hdr.tag != 0 then throw (.unexpectedTag pair.off pair.hdr.tag "ModuleData.entry")
+    if pair.hdr.other.toNat >= 2 then
+      let extNm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 0))
+      if extNm == externExtNm then
+        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
+        let more ← decodeExternAttrItemsAux r maxFuel items []
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (exts ++ more) csimps
+      else if extNm == csimpExtNm then
+        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
+        let more ← decodeCsimpItemsAux r maxFuel items []
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts (csimps ++ more)
+      else
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps
+    else
+      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps
+
+private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
+    OleanM (List (KName × String) × List KCsimpRule) := do
+  let extPairs ← liftOlean (r.readArray entriesArrPtr)
+  let externExtNm := KName.mkStr2 "Lean" "externAttr"
+  let csimpExtNm  := KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext"
+  decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm extPairs [] []
+
+private def insertCtorByCidx (c : KCtorVal) : List KCtorVal → List KCtorVal
+  | [] => [c]
+  | x :: xs => if c.cidx ≤ x.cidx then c :: x :: xs else x :: insertCtorByCidx c xs
+
+private def sortCtorsByCidx (cs : List KCtorVal) : List KCtorVal :=
+  cs.foldr insertCtorByCidx []
+
+private def lookupExtern (externs : List (KName × String)) (nm : KName) : Option String :=
+  (externs.find? (fun p => p.1 == nm)).map Prod.snd
+
+private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
+    (externs : List (KName × String)) (csimps : List KCsimpRule) : KEnv :=
+  let allInds : List KIndTypeVal := consts.filterMap fun | .inductInfo iv => some iv | _ => none
+  let allCtors : List KCtorVal   := consts.filterMap fun | .ctorInfo cv => some cv | _ => none
+  let allRecs : List KRecVal     := consts.filterMap fun | .recInfo rv => some rv | _ => none
+  let thmNames : List KName      := consts.filterMap fun | .thmInfo cv _ => some cv.name | _ => none
+  -- Group mutual inductives together with their constructors (sorted by `cidx`) and recursors.
+  let (indDeclsRev, _, usedRecs) := allInds.foldl
+    (init := (([] : List KDecl), ([] : List KName), ([] : List KName)))
+    fun (acc, seenInds, seenRecs) iv =>
+      if seenInds.contains iv.name then (acc, seenInds, seenRecs)
+      else
+        let blockNames := if iv.all.isEmpty then [iv.name] else iv.all
+        let bInds  := allInds.filter fun x => blockNames.contains x.name
+        let bCtors := sortCtorsByCidx (allCtors.filter fun c => blockNames.contains c.induct)
+        let bRecs  := allRecs.filter fun rv =>
+          !seenRecs.contains rv.name && (rv.all == blockNames || rv.all.any (blockNames.contains ·))
+        let seenInds' := bInds.map (·.name) ++ seenInds
+        let seenRecs' := bRecs.map (·.name) ++ seenRecs
+        (.indBlock bInds bCtors bRecs :: acc, seenInds', seenRecs')
+  let auxRecDecls : List KDecl :=
+    (allRecs.filter fun rv => !usedRecs.contains rv.name).map KDecl.auxRec
+  let otherDecls : List KDecl := consts.filterMap fun
+    | .axiomInfo cv => some (.axiomDecl cv.name cv.levelParams cv.type)
+    | .defnInfo cv val => some (.defn cv.name cv.levelParams cv.type val (lookupExtern externs cv.name))
+    | .thmInfo cv val => some (.thm cv.name cv.levelParams cv.type val)
+    | .opaqueInfo cv val =>
+      match lookupExtern externs cv.name with
+      | some sym => some (.defn cv.name cv.levelParams cv.type val (some sym))
+      | none     => some (.opaqueDecl cv.name cv.levelParams cv.type (some val))
+    | .quotInfo cv qk => some (.quotDecl cv.name cv.levelParams cv.type qk)
+    | .inductInfo _ | .ctorInfo _ | .recInfo _ => none
+  -- Module-system public `.olean` files strip theorem proofs into `axiomInfo`; keep all
+  -- `@[csimp]` entries on non-module `.olean`s and only proof-bearing ones on stripped modules.
+  let activeCsimps :=
+    if !isModule then csimps
+    else csimps.filter fun r => thmNames.contains r.proofThm
+  { decls := indDeclsRev.reverse ++ auxRecDecls ++ otherDecls
+    csimpRules := activeCsimps }
+
+/-- Decoded `.olean` v4 module metadata together with its typed kernel environment. -/
+structure DecodedOleanModule where
+  header      : OleanV4Header
+  isModule    : Bool
+  constCount  : Nat
+  externCount : Nat
+  csimpCount  : Nat
+  kenv        : KEnv
+  deriving Repr
+
+private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
+    (root : OleanRegion.CompactCtor) : OleanM DecodedOleanModule := do
+  if root.hdr.tag != 0 then
+    throw (.unexpectedTag root.off root.hdr.tag "ModuleData")
+  if root.hdr.other != 7 then
+    throw (.badCtorArity root.off root.hdr.other.toNat 7 "ModuleData")
+  if root.scalarLen < 1 then
+    throw (.badScalarSize root.off root.scalarLen 1 "ModuleData")
+  let isMod := (← liftOlean (region.ctorScalarByte root 0)) != 0
+  let cnPtrs ← liftOlean (region.readArray (← liftOlean (region.ctorObjPtr root 1)))
+  let ciPtrs ← liftOlean (region.readArray (← liftOlean (region.ctorObjPtr root 2)))
+  if cnPtrs.length != ciPtrs.length then
+    throw (.constCountMismatch cnPtrs.length ciPtrs.length)
+  let consts ← decodeConstListAux region maxFuel ciPtrs []
+  let (externs, csimps) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
+  let kenv := assembleKEnv isMod consts externs csimps
+  return {
+    header := region.hdr
+    isModule := isMod
+    constCount := ciPtrs.length
+    externCount := externs.length
+    csimpCount := csimps.length
+    kenv := kenv }
+
+/-- Decode a complete `.olean` v4 binary into `DecodedOleanModule` with proved bounds safety,
+    linear-time DAG memoization, and immediate cycle refusal. -/
+def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOleanModule := do
+  match parseOleanV4Header bin with
+  | none => .error .invalidHeader
+  | some hdr =>
+    if 96 + hdr.payloadBytes.toNat ≤ bin.size then
+      let region : OleanRegion := ⟨bin, hdr⟩
+      -- At most one distinct pointer per aligned word on a recursion path.
+      let maxFuel := bin.size / 8
+      let root ← region.readCtor hdr.rootObjectPtr "ModuleData"
+      match (decodeModuleAfterRoot region maxFuel root).run {} with
+      | .ok (res, _) => return res
+      | .error err   => throw err
+    else
+      .error (.truncatedPayload (96 + hdr.payloadBytes.toNat) bin.size)
+
+/-- Primary total, proved-bounds-safe `.olean` v4 compacted object-graph decoder into `KEnv`. -/
+def decodeOleanToKEnv (bin : ByteArray) : Except OleanDecodeError KEnv :=
+  (decodeOleanModuleData bin).map (·.kenv)
+
+private def declSingleName? : KDecl → Option KName
+  | .defn nm ..       => some nm
+  | .thm nm ..        => some nm
+  | .auxRec rv        => some rv.name
+  | .quotDecl nm ..   => some nm
+  | .axiomDecl nm ..  => some nm
+  | .opaqueDecl nm .. => some nm
+  | .indBlock ..      => none
+
+private def isAxiomDecl : KDecl → Bool
+  | .axiomDecl .. => true
+  | _             => false
+
+/-- Merge multiple decoded `KEnv`s (e.g., `Init/Prelude.olean` + user `.olean`s), letting concrete
+    definitions/theorems override stripped module-system `axiomDecl` stubs of the same name. -/
+def mergeKEnvs (envs : List KEnv) : KEnv :=
+  let rawDecls  := envs.foldl (fun acc e => acc ++ e.decls) []
+  let rawCsimps := envs.foldl (fun acc e => acc ++ e.csimpRules) []
+  let nonAxiomNames : List KName := rawDecls.filterMap fun d =>
+    if isAxiomDecl d then none else declSingleName? d
+  let filtered := rawDecls.filter fun d =>
+    match d with
+    | .axiomDecl nm .. => !nonAxiomNames.contains nm
+    | _ => true
+  { decls := filtered, csimpRules := rawCsimps }
+
+/-- Every successful decode passes the independent file window check and
+    has a persistent in-bounds root header. -/
+theorem decodeOleanToKEnv_implies_validateOleanV4 {bin : ByteArray} {env : KEnv}
+    (hOk : decodeOleanToKEnv bin = .ok env) :
+    ∃ hdr ch, validateOleanV4 bin = some (hdr, ch) := by
+  unfold decodeOleanToKEnv decodeOleanModuleData at hOk
+  cases hp : parseOleanV4Header bin with
+  | none => rw [hp] at hOk; contradiction
+  | some hdr =>
+    rw [hp] at hOk
+    by_cases hs : 96 + hdr.payloadBytes.toNat ≤ bin.size
+    · simp only [hs, ite_true, OleanRegion.readCtor, Bind.bind, Except.bind] at hOk
+      cases hr : (OleanRegion.mk bin hdr).readObjHdr hdr.rootObjectPtr with
+      | error e => rw [hr] at hOk; contradiction
+      | ok pair =>
+        refine ⟨hdr, pair.2, ?_⟩
+        simp [validateOleanV4, hp, Nat.not_lt.mpr hs, readCompactObject, hr, Except.toOption]
+    · simp only [hs, ite_false] at hOk
+      contradiction
+
+theorem decodeOleanToKEnv_rejects_bad_header {bin : ByteArray}
+    (hBad : parseOleanV4Header bin = none) :
+    decodeOleanToKEnv bin = .error .invalidHeader := by
+  unfold decodeOleanToKEnv decodeOleanModuleData
+  rw [hBad]
+  rfl
+
+#trjitt_verify_axioms decodeOleanToKEnv_implies_validateOleanV4
+#trjitt_verify_axioms decodeOleanToKEnv_rejects_bad_header
+
+/-! ## Synthetic Real-Layout `.olean` v4 Builder, End-to-End Round-Trip & `#tooth` Adversarial Refusals -/
+
+namespace OleanTestBuilder
+
+def testBase : UInt64 := 0x31fc9d500000
+
+/-- Linear-time compacted region builder matching Lean 4.37.1's exact on-disk layout. -/
+structure Buf where
+  bytesRev : List UInt8 := [] -- reversed payload starting at file offset 104 (`testBase + 104`)
+  len      : Nat := 0
+
+def Buf.nextOff (b : Buf) : Nat := 104 + b.len
+def Buf.nextPtr (b : Buf) : UInt64 := testBase + (b.nextOff).toUInt64
+
+def u16Le (w : UInt16) : List UInt8 :=
+  [(w &&& 0xFF).toUInt8, ((w >>> 8) &&& 0xFF).toUInt8]
+
+def u64Le (w : UInt64) : List UInt8 :=
+  u32LeBytes w.toUInt32 ++ u32LeBytes (w >>> 32).toUInt32
+
+def pad8 (bs : List UInt8) : List UInt8 :=
+  let rem := bs.length % 8
+  if rem == 0 then bs else bs ++ List.replicate (8 - rem) 0
+
+def boxScalar (n : Nat) : UInt64 := ((n.toUInt64) <<< 1) ||| 1
+
+def Buf.emitRaw (b : Buf) (bs : List UInt8) : UInt64 × Buf :=
+  let ptr := b.nextPtr
+  let p := pad8 bs
+  (ptr, { bytesRev := p.reverse ++ b.bytesRev, len := b.len + p.length })
+
+def Buf.emitCtor (b : Buf) (tag : UInt8) (objs : List UInt64) (scalars : List UInt8 := []) : UInt64 × Buf :=
+  let rawSz := 8 + 8 * objs.length + scalars.length
+  let csSz := if rawSz % 8 == 0 then rawSz else rawSz + (8 - rawSz % 8)
+  let hdr := [0, 0, 0, 0] ++ u16Le csSz.toUInt16 ++ [objs.length.toUInt8, tag]
+  let objBytes := objs.flatMap u64Le
+  b.emitRaw (hdr ++ objBytes ++ scalars)
+
+def Buf.emitArray (b : Buf) (elems : List UInt64) : UInt64 × Buf :=
+  let hdr := [0, 0, 0, 0, 1, 0, 0, 246]
+  let sz := elems.length.toUInt64
+  b.emitRaw (hdr ++ u64Le sz ++ u64Le sz ++ elems.flatMap u64Le)
+
+def Buf.emitString (b : Buf) (s : String) : UInt64 × Buf :=
+  let utf8 := s.toUTF8.data.toList
+  let sz := (utf8.length + 1).toUInt64
+  let hdr := [0, 0, 0, 0, 1, 0, 0, 249]
+  b.emitRaw (hdr ++ u64Le sz ++ u64Le sz ++ u64Le s.length.toUInt64 ++ utf8 ++ [0])
+
+def Buf.emitMpz (b : Buf) (limbs : List UInt64) : UInt64 × Buf :=
+  let ptr := b.nextPtr
+  let limbPtr := ptr + 24
+  let csSz := 24 + 8 * limbs.length
+  let hdr := [0, 0, 0, 0] ++ u16Le csSz.toUInt16 ++ [0, 250]
+  let n := limbs.length.toUInt32
+  b.emitRaw (hdr ++ u32LeBytes n ++ u32LeBytes n ++ u64Le limbPtr ++ limbs.flatMap u64Le)
+
+def Buf.emitList (b : Buf) (elems : List UInt64) : UInt64 × Buf :=
+  elems.foldr (init := (boxScalar 0, b)) fun el (tl, cur) => cur.emitCtor 1 [el, tl]
+
+def Buf.emitNameStr (b : Buf) (pre : UInt64) (s : String) : UInt64 × Buf :=
+  let (sp, b) := b.emitString s
+  b.emitCtor 1 [pre, sp] (List.replicate 8 0)
+
+def Buf.emitNameNum (b : Buf) (pre : UInt64) (n : Nat) : UInt64 × Buf :=
+  b.emitCtor 2 [pre, boxScalar n] (List.replicate 8 0)
+
+def Buf.finalize (b : Buf) (rootPtr : UInt64) : ByteArray :=
+  let payloadBytes := (8 + b.len).toUInt64
+  let hdr : OleanV4Header := {
+    toolchain := [52, 46, 51, 55, 46, 49] ++ List.replicate 27 0
+    commit := "6be762c4573d467cf3159beda61a8e74cc269a36".toUTF8.data.toList
+    baseAddr := testBase
+    payloadBytes := payloadBytes
+    rootObjectPtr := rootPtr }
+  ByteArray.mk ⟨(encodeOleanV4Header hdr).data.toList ++ b.bytesRev.reverse⟩
+
+/-- Compact byte-authentic Lean 4.37.1 `.olean` v4 image of `sampleLeanPlugin` (`Mach.inc`
+    wrapped in `Expr.mdata` + `Mach.bump`), proving exact `.olean -> KEnv -> X64/Arm64 plugin`! -/
+def samplePluginOleanV4 : ByteArray :=
+  let b : Buf := {}
+  let anon := boxScalar 0
+  let (nMach, b)   := b.emitNameStr anon "Mach"
+  let (nInc, b)    := b.emitNameStr nMach "inc"
+  let (nBump, b)   := b.emitNameStr nMach "bump"
+  let (nNat, b)    := b.emitNameStr anon "Nat"
+  let (nNatAdd, b) := b.emitNameStr nNat "add"
+  let (nX, b)      := b.emitNameStr anon "x"
+  let usEmpty := boxScalar 0
+  let (eNat, b)     := b.emitCtor 4 [nNat, usEmpty] (List.replicate 8 0)
+  let (eNatAdd, b)  := b.emitCtor 4 [nNatAdd, usEmpty] (List.replicate 8 0)
+  let (eB0, b)      := b.emitCtor 0 [boxScalar 0] (List.replicate 8 0)
+  let (lit1, b)     := b.emitCtor 0 [boxScalar 1]
+  let (eLit1, b)    := b.emitCtor 9 [lit1] (List.replicate 8 0)
+  let (eTyNatNat, b) := b.emitCtor 7 [nX, eNat, eNat] (List.replicate 16 0)
+  let (eAdd1, b)    := b.emitCtor 5 [eNatAdd, eB0] (List.replicate 8 0)
+  let (eAdd2, b)    := b.emitCtor 5 [eAdd1, eLit1] (List.replicate 8 0)
+  let (eIncRaw, b)  := b.emitCtor 6 [nX, eNat, eAdd2] (List.replicate 16 0)
+  let (eIncVal, b)  := b.emitCtor 10 [boxScalar 0, eIncRaw] (List.replicate 8 0)
+  let (eIncC, b)    := b.emitCtor 4 [nInc, usEmpty] (List.replicate 8 0)
+  let (eApp1, b)    := b.emitCtor 5 [eIncC, eB0] (List.replicate 8 0)
+  let (eApp2, b)    := b.emitCtor 5 [eIncC, eApp1] (List.replicate 8 0)
+  let (eBumpVal, b) := b.emitCtor 6 [nX, eNat, eApp2] (List.replicate 16 0)
+  let mkDefn (b : Buf) (nm ty val : UInt64) : UInt64 × Buf :=
+    let (cv, b) := b.emitCtor 0 [nm, usEmpty, ty]
+    let (allL, b) := b.emitList [nm]
+    let (dv, b) := b.emitCtor 0 [cv, val, boxScalar 1, allL] [1, 0, 0, 0, 0, 0, 0, 0]
+    b.emitCtor 1 [dv]
+  let (ciInc, b)  := mkDefn b nInc eTyNatNat eIncVal
+  let (ciBump, b) := mkDefn b nBump eTyNatNat eBumpVal
+  let (emptyArr, b) := b.emitArray []
+  let (cnArr, b) := b.emitArray [nInc, nBump]
+  let (ciArr, b) := b.emitArray [ciInc, ciBump]
+  let (rootPtr, b) := b.emitCtor 0 [emptyArr, cnArr, ciArr, emptyArr, emptyArr, boxScalar 0, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  b.finalize rootPtr
+
+/-- Byte-authentic Lean 4.37.1 `.olean` v4 image containing:
+    - `inductive Token | mk` + `Token.rec` (with `RecursorRule`),
+    - 128-bit `LeanMPZ` (`123456789012345678901234567890`), `LeanString` (`"hi"`),
+    - `thm`, `opaque` + `Lean.externAttr` (`"lean_nat_add"`), `quotInfo` (`Quot.mk`),
+      and `Lean.Compiler.CSimp.ext`. -/
+def sampleFullOleanV4 : ByteArray :=
+  let b : Buf := {}
+  let anon := boxScalar 0
+  let (nNat, b)     := b.emitNameStr anon "Nat"
+  let (nTok, b)     := b.emitNameStr anon "Token"
+  let (nTokMk, b)   := b.emitNameStr nTok "mk"
+  let (nTokRec, b)  := b.emitNameStr nTok "rec"
+  let (nU, b)       := b.emitNameStr anon "u"
+  let (nBig, b)     := b.emitNameStr anon "bigNat"
+  let (nStr, b)     := b.emitNameStr anon "greeting"
+  let (nExt, b)     := b.emitNameStr anon "extAdd"
+  let (nQ, b)       := b.emitNameStr anon "Quot"
+  let (nQMk, b)     := b.emitNameStr nQ "mk"
+  let (nSlow, b)    := b.emitNameStr anon "slowBump"
+  let (nFast, b)    := b.emitNameStr anon "fastBump"
+  let (nThm, b)     := b.emitNameStr anon "slowBump_eq_fastBump"
+  let (nLean, b)    := b.emitNameStr anon "Lean"
+  let (nExtAttr, b) := b.emitNameStr nLean "externAttr"
+  let (nComp, b)    := b.emitNameStr nLean "Compiler"
+  let (nCSimp, b)   := b.emitNameStr nComp "CSimp"
+  let (nCExt, b)    := b.emitNameStr nCSimp "ext"
+  let (nAll, b)     := b.emitNameStr anon "all"
+  let lvlZero := boxScalar 0
+  let (lvlOne, b) := b.emitCtor 1 [lvlZero] (List.replicate 8 0)
+  let (lvlParamU, b) := b.emitCtor 4 [nU] (List.replicate 8 0)
+  let usEmpty := boxScalar 0
+  let (eNat, b) := b.emitCtor 4 [nNat, usEmpty] (List.replicate 8 0)
+  let (eB0, b) := b.emitCtor 0 [boxScalar 0] (List.replicate 8 0)
+  -- `bigNat := 123456789012345678901234567890` via real 2-limb LeanMPZ!
+  let (mpzBig, b) := b.emitMpz [0xc373e0ee4e3f0ad2, 0x000000018ee90ff6]
+  let (litBig, b) := b.emitCtor 0 [mpzBig]
+  let (eBigVal, b) := b.emitCtor 9 [litBig] (List.replicate 8 0)
+  -- `greeting := "hi"`
+  let (sHi, b) := b.emitString "hi"
+  let (litHi, b) := b.emitCtor 1 [sHi]
+  let (eHiVal, b) := b.emitCtor 9 [litHi] (List.replicate 8 0)
+  -- `Token` inductive + `Token.mk` + `Token.rec`
+  let (eType0, b) := b.emitCtor 3 [lvlOne] (List.replicate 8 0)
+  let (eTok, b) := b.emitCtor 4 [nTok, usEmpty] (List.replicate 8 0)
+  let (eSortU, b) := b.emitCtor 3 [lvlParamU] (List.replicate 8 0)
+  let (lpsU, b) := b.emitList [nU]
+  let (allTok, b) := b.emitList [nTok]
+  let (ctorsTok, b) := b.emitList [nTokMk]
+  let (cvTok, b) := b.emitCtor 0 [nTok, usEmpty, eType0]
+  let (ivTok, b) := b.emitCtor 0 [cvTok, boxScalar 0, boxScalar 0, allTok, ctorsTok, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  let (ciTok, b) := b.emitCtor 5 [ivTok]
+  let (cvTokMk, b) := b.emitCtor 0 [nTokMk, usEmpty, eTok]
+  let (ctTokMk, b) := b.emitCtor 0 [cvTokMk, nTok, boxScalar 0, boxScalar 0, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  let (ciTokMk, b) := b.emitCtor 6 [ctTokMk]
+  let (ruleTok, b) := b.emitCtor 0 [nTokMk, boxScalar 0, eB0]
+  let (rulesTok, b) := b.emitList [ruleTok]
+  let (cvTokRec, b) := b.emitCtor 0 [nTokRec, lpsU, eSortU]
+  let (rvTok, b) := b.emitCtor 0 [cvTokRec, allTok, boxScalar 0, boxScalar 0, boxScalar 1, boxScalar 1, rulesTok] [1, 0, 0, 0, 0, 0, 0, 0]
+  let (ciTokRec, b) := b.emitCtor 7 [rvTok]
+  let mkDefn (b : Buf) (nm ty val : UInt64) : UInt64 × Buf :=
+    let (cv, b) := b.emitCtor 0 [nm, usEmpty, ty]
+    let (dv, b) := b.emitCtor 0 [cv, val, boxScalar 1, usEmpty] [1, 0, 0, 0, 0, 0, 0, 0]
+    b.emitCtor 1 [dv]
+  let (ciBig, b)  := mkDefn b nBig eNat eBigVal
+  let (ciStr, b)  := mkDefn b nStr eNat eHiVal
+  -- `thmInfo`
+  let (cvThm, b)    := b.emitCtor 0 [nThm, usEmpty, eType0]
+  let (tvThm, b)    := b.emitCtor 0 [cvThm, eB0, usEmpty]
+  let (ciThm, b)    := b.emitCtor 2 [tvThm]
+  -- `extAdd` (opaqueInfo + Lean.externAttr "lean_nat_add")
+  let (cvExt, b)    := b.emitCtor 0 [nExt, usEmpty, eNat]
+  let (ovExt, b)    := b.emitCtor 0 [cvExt, eB0, usEmpty] [0, 0, 0, 0, 0, 0, 0, 0]
+  let (ciExt, b)    := b.emitCtor 3 [ovExt]
+  -- `Quot.mk` (quotInfo, kind = 1)
+  let (cvQMk, b)    := b.emitCtor 0 [nQMk, usEmpty, eType0]
+  let (qvQMk, b)    := b.emitCtor 0 [cvQMk] [1, 0, 0, 0, 0, 0, 0, 0]
+  let (ciQMk, b)    := b.emitCtor 4 [qvQMk]
+  -- Arrays for ModuleData
+  let (emptyArr, b) := b.emitArray []
+  let (cnArr, b) := b.emitArray [nTok, nTokMk, nTokRec, nBig, nStr, nThm, nExt, nQMk]
+  let (ciArr, b) := b.emitArray [ciTok, ciTokMk, ciTokRec, ciBig, ciStr, ciThm, ciExt, ciQMk]
+  -- ModuleData.entries: Lean.externAttr + Lean.Compiler.CSimp.ext
+  let (sLeanNatAdd, b) := b.emitString "lean_nat_add"
+  let (extStd, b)      := b.emitCtor 2 [nAll, sLeanNatAdd]
+  let (extList, b)     := b.emitList [extStd]
+  let (extPair, b)     := b.emitCtor 0 [nExt, extList]
+  let (extItemsArr, b) := b.emitArray [extPair]
+  let (extModEntry, b) := b.emitCtor 0 [nExtAttr, extItemsArr]
+  let (csimpCore, b)   := b.emitCtor 0 [nSlow, nFast, nThm]
+  let (csimpWrap, b)   := b.emitCtor 0 [csimpCore]
+  let (csimpArr, b)    := b.emitArray [csimpWrap]
+  let (csimpModEnt, b) := b.emitCtor 0 [nCExt, csimpArr]
+  let (entriesArr, b)  := b.emitArray [extModEntry, csimpModEnt]
+  let (rootPtr, b) := b.emitCtor 0 [emptyArr, cnArr, ciArr, emptyArr, entriesArr, boxScalar 0, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  b.finalize rootPtr
+
+/-- Build a minimal ModuleData wrapping a single `defnInfo` whose name/value pointer is crafted
+    adversarially for `#tooth` refusal proofs. -/
+def mkAdversarialSingleDefOlean (buildBody : Buf → UInt64 × UInt64 × Buf) : ByteArray :=
+  let b : Buf := {}
+  let (nmPtr, valPtr, b) := buildBody b
+  let (eSort0, b) := b.emitCtor 3 [boxScalar 0] (List.replicate 8 0)
+  let (cv, b) := b.emitCtor 0 [nmPtr, boxScalar 0, eSort0]
+  let (dv, b) := b.emitCtor 0 [cv, valPtr, boxScalar 1, boxScalar 0] [1, 0, 0, 0, 0, 0, 0, 0]
+  let (ci, b) := b.emitCtor 1 [dv]
+  let (emptyArr, b) := b.emitArray []
+  let (cnArr, b) := b.emitArray [nmPtr]
+  let (ciArr, b) := b.emitArray [ci]
+  let (rootPtr, b) := b.emitCtor 0 [emptyArr, cnArr, ciArr, emptyArr, emptyArr, boxScalar 0, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  b.finalize rootPtr
+
+/-- #tooth payload 1: `Name.str` whose `pre` pointer points to ITSELF! -/
+def selfCyclicNameOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (sA, b) := b.emitString "loop"
+    let selfPtr := b.nextPtr
+    let (nmCycle, b) := b.emitCtor 1 [selfPtr, sA] (List.replicate 8 0)
+    let (eB0, b) := b.emitCtor 0 [boxScalar 0] (List.replicate 8 0)
+    (nmCycle, eB0, b)
+
+/-- #tooth payload 2: 2-node cyclic `Expr.app` (`A → B → A`)! -/
+def twoCycleExprOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "cyc"
+    let ptrA := b.nextPtr
+    let ptrB := ptrA + 32
+    let (_, b) := b.emitCtor 5 [ptrB, ptrB] (List.replicate 8 0)
+    let (_, b) := b.emitCtor 5 [ptrA, ptrA] (List.replicate 8 0)
+    (nm, ptrA, b)
+
+/-- #tooth payload 3: out-of-window pointer (`testBase + 0x100000`). -/
+def outOfWindowPtrOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "oob"
+    (nm, testBase + 0x100000, b)
+
+/-- #tooth payload 4: unaligned even pointer (`testBase + 106`). -/
+def unalignedPtrOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "unaligned"
+    (nm, testBase + 106, b)
+
+/-- #tooth payload 5: null pointer (`0`). -/
+def nullPtrOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "nullp"
+    (nm, 0, b)
+
+/-- #tooth payload 6: non-persistent object (`rc = 1` instead of `0`). -/
+def nonPersistentRcOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "rc1"
+    -- Emit an `Expr.bvar` header with `rc = 1` instead of `0`
+    let (badExpr, b) := b.emitRaw ([1, 0, 0, 0, 24, 0, 1, 0] ++ u64Le (boxScalar 0) ++ List.replicate 8 0)
+    (nm, badExpr, b)
+
+/-- #tooth payload 7: truncated `LeanArray` (`size = 999` exceeding region) and overflow `size = 0x2000000000000000`. -/
+def truncatedArrayOlean (fakeSize : UInt64) : ByteArray :=
+  let b : Buf := {}
+  let (emptyArr, b) := b.emitArray []
+  let (badArr, b) := b.emitRaw ([0, 0, 0, 0, 1, 0, 0, 246] ++ u64Le fakeSize ++ u64Le fakeSize)
+  let (rootPtr, b) := b.emitCtor 0 [emptyArr, badArr, badArr, emptyArr, emptyArr, boxScalar 0, boxScalar 0] [0, 0, 0, 0, 0, 0, 0, 0]
+  b.finalize rootPtr
+
+/-- #tooth payload 8: truncated `LeanString` (`size = 500` exceeding region) and non-NUL `LeanString`. -/
+def badStringOlean (fakeSize : UInt64) (lastByte : UInt8) : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "badstr"
+    let (badS, b) := b.emitRaw ([0, 0, 0, 0, 1, 0, 0, 249] ++
+      u64Le fakeSize ++ u64Le fakeSize ++ u64Le 1 ++ [0x41, lastByte])
+    let (lit, b) := b.emitCtor 1 [badS]
+    let (eLit, b) := b.emitCtor 9 [lit] (List.replicate 8 0)
+    (nm, eLit, b)
+
+/-- #tooth payload 9: negative `LeanMPZ` (`mp_size = -1 = 0xFFFFFFFF`). -/
+def negativeMpzOlean : ByteArray :=
+  mkAdversarialSingleDefOlean fun b =>
+    let (nm, b) := b.emitNameStr (boxScalar 0) "negmpz"
+    let limbPtr := b.nextPtr + 24
+    let (badMpz, b) := b.emitRaw ([0, 0, 0, 0, 32, 0, 0, 250] ++
+      u32LeBytes 1 ++ u32LeBytes 0xFFFFFFFF ++ u64Le limbPtr ++ u64Le 1)
+    let (lit, b) := b.emitCtor 0 [badMpz]
+    let (eLit, b) := b.emitCtor 9 [lit] (List.replicate 8 0)
+    (nm, eLit, b)
+
+end OleanTestBuilder
+
+set_option maxHeartbeats 1600000 in
+set_option maxRecDepth 131072 in
+/-- **Full-Construct `.olean` v4 Decoder Round-Trip Witness:**
+    Decodes `sampleFullOleanV4` (128-bit `LeanMPZ` = `123456789012345678901234567890`,
+    `LeanString` = `"hi"`, `inductive Token | mk` + `Token.rec` + `RecursorRule`, `thm`,
+    `Quot.mk`, `opaque` + `Lean.externAttr` `"lean_nat_add"`, and `Lean.Compiler.CSimp.ext`). -/
+theorem sampleFullOleanV4_decodes_all_constructs :
+    (match decodeOleanToKEnv OleanTestBuilder.sampleFullOleanV4 with
+     | .ok env =>
+       let hasBigNat := match env.findDecl? (KName.mkSimple "bigNat") with
+         | some (.defn _ [] _ (.lit (.natVal 123456789012345678901234567890)) none) => true
+         | _ => false
+       let hasGreeting := match env.findDecl? (KName.mkSimple "greeting") with
+         | some (.defn _ [] _ (.lit (.strVal "hi")) none) => true
+         | _ => false
+       let hasExtern := match env.findDecl? (KName.mkSimple "extAdd") with
+         | some (.defn _ [] _ _ (some "lean_nat_add")) => true
+         | _ => false
+       let hasInd := (env.findIndType? (KName.mkSimple "Token")).isSome &&
+         (env.findCtor? (KName.mkStr2 "Token" "mk")).isSome &&
+         (env.findRec? (KName.mkStr2 "Token" "rec")).isSome
+       let hasQuot := match env.findDecl? (KName.mkStr2 "Quot" "mk") with
+         | some (.quotDecl _ [] _ .ctor) => true
+         | _ => false
+       let hasCsimp := env.csimpRules == [{
+         srcConst := KName.mkSimple "slowBump",
+         targetConst := KName.mkSimple "fastBump",
+         proofThm := KName.mkSimple "slowBump_eq_fastBump" }]
+       hasBigNat && hasGreeting && hasExtern && hasInd && hasQuot && hasCsimp
+     | .error _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms sampleFullOleanV4_decodes_all_constructs
+
+set_option maxHeartbeats 800000 in
+set_option maxRecDepth 65536 in
+/-- `#tooth` adversarial `.olean` refusal witness: deterministically refuses self-cyclic pointers,
+    2-node `Expr` cycles, out-of-window pointers, unaligned pointers, null pointers, non-persistent
+    `rc != 0` objects, truncated and multiplication-overflow `LeanArray` headers, truncated and
+    non-NUL `LeanString` payloads, and negative `LeanMPZ` integers without any out-of-bounds read! -/
+theorem tooth_olean_graph_adversarial_refusals :
+    (match decodeOleanToKEnv OleanTestBuilder.selfCyclicNameOlean with
+     | .error (.cyclicPointer _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.twoCycleExprOlean with
+     | .error (.cyclicPointer _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.outOfWindowPtrOlean with
+     | .error (.invalidPointer _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.unalignedPtrOlean with
+     | .error (.invalidPointer _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.nullPtrOlean with
+     | .error .nullPointer => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.nonPersistentRcOlean with
+     | .error (.nonPersistentRc _ 1) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv (OleanTestBuilder.truncatedArrayOlean 999) with
+     | .error (.invalidArray _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv (OleanTestBuilder.truncatedArrayOlean 0x2000000000000000) with
+     | .error (.invalidArray _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv (OleanTestBuilder.badStringOlean 500 0) with
+     | .error (.invalidString _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv (OleanTestBuilder.badStringOlean 2 0x42) with
+     | .error (.invalidString _) => true | _ => false) = true ∧
+    (match decodeOleanToKEnv OleanTestBuilder.negativeMpzOlean with
+     | .error (.invalidMpz _) => true | _ => false) = true :=
+  by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+#trjitt_verify_axioms tooth_olean_graph_adversarial_refusals
+
+end Sinter.Frontend.OleanPlugin

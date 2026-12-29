@@ -42,7 +42,7 @@ Sinter separates constructor-level memory management from flat word/SIMD registe
 | `Sinter/Backend/{RegAlloc,X64,Arm64}.lean` | Backward-liveness linear-scan GPR + 128-bit SIMD allocator with Poletto–Sarkar eviction and cycle-breaking parallel-move scheduling; x86-64 (`ZellicX86`, `step_x64_and64_rax_mem_r15`) and Apple/Linux ARM64 (`Arm`, `physGprOf_ne_x18`, `step_arm64_and64_x13_x14`) emitters |
 | `Sinter/Object/{Elf64Host,MachO64Host}.lean` | Standalone zero-dependency `EM_X86_64` ELF64 `ET_DYN` (`.so`) and `CPU_TYPE_ARM64` Mach-O64 `MH_DYLIB` (`.dylib`, `LC_DYLD_EXPORTS_TRIE` for `dyld4`) shared-object writers |
 | `Sinter/Cert/{CheckNative,NativeIsaSim,CompositionalLink,ApexCorrectness}.lean` | Per-instruction liveness & byte-stream binary certificate verifiers (`checkNativeModuleX64_sound`, `checkNativeModuleArm64_sound`), multi-step `ZellicX86`/`Arm` operational machine simulation (`native_x64_straightline_alu_simulates`, `native_arm64_straightline_alu_simulates`), Patterson–Ahmed `CCC` linking & `RichWasm`-style re-entrant opponent safety (`robust_reentrant_foreign_context_safety`), and composed apex theorems |
-| `Sinter/Frontend/{LeanExport,LeanExpr,CicErasureSim,Specialize,OleanPlugin}.lean` | Binary `MACHKENV` postorder DAG slab codec (`deserializeKEnvDag_serializeKEnvDag`), proof-gated `@[csimp]` computational erasure, forward CIC $\to$ pure ANF simulation (`cic_erasure_simulation_sound`), and Lean 4.37 `.olean` v4 compact-header validation + `--load-dynlib` C-ABI plugin emission (`mangleLeanSymbol_injective`) |
+| `Sinter/Frontend/{LeanExport,LeanExpr,CicErasureSim,Specialize,OleanGraph,OleanLower,OleanPlugin}.lean` | Binary `MACHKENV` postorder DAG slab codec (`deserializeKEnvDag_serializeKEnvDag`), proof-gated `@[csimp]` computational erasure, forward CIC $\to$ pure ANF simulation (`cic_erasure_simulation_sound`), and direct Lean 4.37.1 `.olean` v4 object-graph decoding and `--load-dynlib` C-ABI plugin emission (`mangleLeanSymbol_injective`) |
 | `Sinter/Perceus/{Anf,Optimize,UnboxContify,Scalar,RcSound,CheckPerceusSim,LowerSsaSim}.lean` | Constructor-level `ANF-Perceus`, trace-validated call-pattern specialization (`checkAnfSpecialize_sound`), Fluet–Weeks contification & non-escaping box elimination (`unboxContify_sound`), connected multi-variable Perceus linear/borrow validation (`checkPerceusModule_sound`, `compile_sound`), and `Scalar`/CFG lowering simulation (`LowerSsaSim`) |
 | `Sinter/Runtime/{Allocator,IncineratorGc,IncineratorRuntime,IncineratorFastInline,DomainEffects}.lean` | Bounded-budget lazy drop queue (`drainDropsSpec_steps_le_maxSteps`); hybrid Perceus (`rc ≥ 1`) + Ueno–Ohori `Incinerator` (`rc = 0` zero-atomic shared/cyclic) 32 KiB non-moving bitmap collector (`incinerator_satb_never_reclaims_live`), 64-slot `TZCNT + BLSR` register-batched word leases (`wordLease_commit_and_flush_exact`) & `v128` SIMD sweeps; and OCaml-5-style `ObservePt` algebraic effect fibers + zero-STW multi-core `Domain`s (`domainRun_preserves_disjoint_owned`) |
 | `Sinter/Frontend/{Wasm,WasmCfgSim}.lean` | Total WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`) parser, validator, reference `WasmSem`, Spectre-v1-clean masked compiler (`wasmMemAccess_spectre_v1_clean`), and structured multi-block CFG simulation (`structuredWasm_to_machSsa_eval_sound`) |
@@ -134,7 +134,38 @@ To keep what is machine-checked strictly distinct from what is empirically teste
 ## How to Use Sinter
 
 ### 1. Compile Computational Lean 4 Declarations to Zero-C `.so` / `.dylib` or `--load-dynlib` Plugins
-Sinter ingests either binary `MACHKENV` postorder DAG slabs (`Sinter.Frontend.decodeKEnvBin`) or `leanexport` `.ndjson` streams (`Sinter.Frontend.parseNdjsonStream`), verifies `@[csimp]` rules against kernel `@Eq` theorems, runs call-pattern specialization (`optimizeAnf`), unboxing/contification (`unboxContify`), and Perceus reference counting, and emits certified x86-64 ELF64 `.so` and ARM64 Mach-O64 `.dylib` libraries (`0` `libleanshared`, `0` `libc`):
+
+`sinterc` reads Lean 4.37.1 compacted v4 object graphs directly. Pass the modules
+that contain the required definitions, including Prelude when needed. From the
+project root on Linux x86-64, build and run the native gate with
+`bash tests/run_olean_selfhost_gate.sh`. To compile just the example libraries,
+run the following commands.
+
+```sh
+lake build sinterc
+mkdir -p build
+lake env lean -o build/example.olean tests/real_lean_prog.lean
+.lake/build/bin/sinterc inspect-olean build/example.olean
+.lake/build/bin/sinterc compile-olean \
+  "$(lake env lean --print-prefix)/lib/lean/Init/Prelude.olean" build/example.olean \
+  --entry real_scalar_bench --entry real_tree_bench --name example --out-dir build
+```
+
+The exports in `build/libexample.so` and `build/libexample.dylib` take an arena
+table followed by tagged arguments. See `tests/real_lean_prog_host.c` for the
+calling convention. With a single scalar entry, `--plugin` uses the mangled
+Lean symbol as the library stem and omits the arena argument. It rejects
+remaining heap operations. Copy both gate-generated `.dylib` files to a
+directory on Apple Silicon and run `bash tests/run_olean_selfhost_gate.sh DIR`
+there to sign and test the same binaries.
+
+The decoder checks file bounds and object layouts. It assumes Lean has already
+typechecked the input. Native replay checks the lowered SSA and its machine
+code. The gate compares the final tagged results with independent reference
+formulas, including after specialization of structural recursion.
+
+The library API also accepts binary `MACHKENV` slabs and `leanexport` streams.
+For example, a slab can be compiled into an arena-free plugin as follows.
 
 ```lean
 import Sinter.Frontend.OleanPlugin
@@ -142,19 +173,16 @@ import Sinter.Frontend.OleanPlugin
 -- Emit both x86-64 ELF64 (.so) and ARM64 Mach-O64 (.dylib) with mangled `l_<Decl>` C-ABI symbols
 -- verified in-kernel by `checkNativeModuleX64` and `checkNativeModuleArm64`:
 def emitPlugin (kenvSlab : ByteArray) (entry : Sinter.Frontend.KName) :
-    Except Sinter.Frontend.PluginError (ByteArray × ByteArray) := do
+    Except Sinter.Frontend.OleanPlugin.PluginError (ByteArray × ByteArray) := do
   let pkg ← Sinter.Frontend.OleanPlugin.buildLeanDynlibFromBin kenvSlab entry
   return (pkg.so, pkg.dylib)
 ```
 
-Load the resulting library directly into unmodified upstream `lean` (or any C/Rust host via `dlopen`/`dlsym`):
+On Linux, load the gate's scalar plugin into Lean with the same declaration
+name and tagged `Nat → Nat` signature.
 
 ```sh
-# On macOS ARM64, ad-hoc sign the emitted Mach-O64 dylib once before dlopen:
-codesign -s - -f libMyModule.dylib
-
-# Load directly into unmodified Lean 4 (`OleanPlugin` verified 29,791 mangled names against Lean.Name.mangle):
-lean --load-dynlib=libMyModule.so MyConsumer.lean
+lake env lean --load-dynlib=./build/olean-selfhost/libl_real__scalar__bench.so tests/real_lean_plugin.lean
 ```
 
 ### 2. Compile WebAssembly (`.wasm` + `simd128` + `tail-call`) to Standalone Native `.so` / `.dylib`
