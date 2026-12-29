@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Bootstrap.PerceusBench
 
 /-!
@@ -193,7 +193,7 @@ private def renderStep3CertLean (mod : SinterModule)
     (armCode : ByteArray) (armWit : Arm64.Arm64ModWitness)
     (papX64Code : ByteArray) (papX64Wit : X64.X64ModWitness)
     (papArmCode : ByteArray) (papArmWit : Arm64.Arm64ModWitness) : String :=
-  "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
+  "-- SPDX-License-Identifier: AGPL-3.0-only\n" ++
   "import Sinter.Bootstrap.PerceusBench\n" ++
   "import Sinter.Perceus.RcSound\n\n" ++
   "set_option autoImplicit false\n" ++
@@ -252,7 +252,7 @@ def timeCompileX64So (bin : ByteArray) : Option ByteArray := do
   match compileKernelBinEntriesToMachSsa bin step3KernelEntrySpecs
           Sinter.Runtime.runtimeFuncs 512 with
   | .ok (mod, kernelExports) =>
-    let expIdxs := [("mach_alloc_obj", 0), ("mach_drop_lazy", 2), ("mach_drain_drops", 6)] ++ kernelExports
+    let expIdxs := Sinter.Runtime.runtimeExports ++ kernelExports
     let (x64Code, x64Wit) ← X64.emitModuleX64 mod
     let nf := mod.funcs.size
     let elfExports : List ElfExport := expIdxs.map fun (sym, fi) =>
@@ -267,7 +267,7 @@ def timeCompileAndCertBothIsas (bin : ByteArray) : Option (Nat × Nat) := do
           Sinter.Runtime.runtimeFuncs 512 with
   | .ok (mod, kernelExports) =>
     unless checkModuleWf mod do none
-    let expIdxs := [("mach_alloc_obj", 0), ("mach_drop_lazy", 2), ("mach_drain_drops", 6)] ++ kernelExports
+    let expIdxs := Sinter.Runtime.runtimeExports ++ kernelExports
     let (x64Code, x64Wit) ← X64.emitModuleX64 mod
     unless checkNativeModuleX64 mod x64Code x64Wit do none
     let (armCode, armWit) ← Arm64.emitModuleArm64 mod

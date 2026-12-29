@@ -18,6 +18,7 @@ import Sinter.Bootstrap.PerceusBench
 import Sinter.Frontend.Wasm
 import Sinter.Frontend.WasmCfgSim
 import Sinter.Frontend.LeanExport
+import Sinter.Builtins
 import Sinter.Frontend.LeanExpr
 import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.Specialize
@@ -40,6 +41,8 @@ import Sinter.Perceus.CheckPerceusSim
 import Sinter.Perceus.LowerSsaSim
 import Sinter.Runtime.Allocator
 import Sinter.Runtime.ArrayChecks
+import Sinter.Runtime.IncineratorOps
+import Sinter.Runtime.AllocatorChecks
 import Sinter.Runtime.IncineratorGc
 import Sinter.Runtime.DomainEffects
 import Sinter.Vat.Shape

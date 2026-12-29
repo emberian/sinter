@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Perceus.ArrayLayout
 import Trjitt.ByteBounds
 import Sinter.Ir.SinterSsa
@@ -138,6 +138,12 @@ def evalAnfPrim (op : AnfPrimOp) (a b : UInt64) : UInt64 :=
   | .mask16 => a &&& 0xFFFF
   | .mask32 => a &&& 0xFFFFFFFF
 
+/-- Runtime calls are effects. The pure evaluators and scalar specializer
+    refuse them. The RC pass consumes the packet or object exactly once. -/
+inductive RuntimeOp where
+  | promoteShared | sendLinear | recvLinear | perform
+  deriving DecidableEq, Repr, Inhabited
+
 /-- Right-hand side of an `ANF-Perceus` `letVal` binding. -/
 inductive AnfRhs where
   | atom        (a : AnfAtom)
@@ -156,6 +162,7 @@ inductive AnfRhs where
   | arrayGet    (arr : AnfVar) (idx : AnfAtom)
   | arraySetCow (arr : AnfVar) (idx val : AnfAtom)
   | arrayPushCow (arr : AnfVar) (val : AnfAtom)
+  | runtimeCall (op : RuntimeOp) (args : List AnfAtom)
   deriving DecidableEq, Repr, Inhabited
 
 mutual
@@ -322,6 +329,7 @@ def evalPureRhs (fuel : Nat) (decls : List AnfFunDecl) (env : PureEnv) (rhs : An
   | 0 => none
   | fuel' + 1 =>
     match rhs with
+    | .runtimeCall .. => none
     | .atom a => evalPureAtom env a
     | .prim op a b =>
       match evalPureAtom env a, evalPureAtom env b with
@@ -788,6 +796,7 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
   | 0 => .error .outOfFuel
   | fuel' + 1 =>
     match rhs with
+    | .runtimeCall .. => .error .typeMismatch
     | .atom a => do
       let (v, env') ← env.consumeAtom a
       .ok (v, h, env')
@@ -1059,7 +1068,7 @@ def rhsOwnedUses (decls : List AnfFunDecl) (x : AnfVar) : AnfRhs → Nat
   | .directCall fIdx as  => callArgsConsumeVar decls x fIdx as
   | .mkPap _ _ cap       => atomsConsumeList x cap
   | .applyN fn as        => atomConsumesVar x fn + atomsConsumeList x as
-  | .mkArray es          => atomsConsumeList x es
+  | .mkArray es | .runtimeCall _ es => atomsConsumeList x es
   | .arrayReserve _      => 0
   | .arrayReplicate _ v  => atomConsumesVar x v
   | .arraySwapCow a _ _  => if x == a then 1 else 0
@@ -1081,7 +1090,7 @@ def rhsTouchesVar (x : AnfVar) : AnfRhs → Bool
   | .directCall _ as      => as.any (atomTouchesVar x)
   | .mkPap _ _ cap        => cap.any (atomTouchesVar x)
   | .applyN fn as         => atomTouchesVar x fn || as.any (atomTouchesVar x)
-  | .mkArray es           => es.any (atomTouchesVar x)
+  | .mkArray es | .runtimeCall _ es => es.any (atomTouchesVar x)
   | .arrayReserve c       => atomTouchesVar x c
   | .arrayReplicate n v   => atomTouchesVar x n || atomTouchesVar x v
   | .arraySwapCow a i j   => x == a || atomTouchesVar x i || atomTouchesVar x j
@@ -1270,7 +1279,7 @@ def perceusElabExpWith : Nat → List AnfFunDecl → List (Nat × List AnfVar) �
       let (rhsOwnedVars, rhsBorrowedVars) : List AnfVar × List AnfVar :=
         match rhs with
         | .atom (.var x) => ([x], [])
-        | .ctorBox _ fs | .reuseCtor _ _ fs | .mkPap _ _ fs | .mkArray fs =>
+        | .ctorBox _ fs | .reuseCtor _ _ fs | .mkPap _ _ fs | .mkArray fs | .runtimeCall _ fs =>
           (fs.filterMap atomVarOpt, [])
         | .directCall fIdx as =>
           match decls[fIdx]? with
@@ -1541,7 +1550,7 @@ def packOverflowArityModule (m : AnfModule) (fuel : Nat := 256) : AnfModule :=
 /-- Runtime procedure indices in a lowered `SinterModule` (matching `Sinter.Runtime.Allocator.runtimeFuncs`):
     `0 = mach_alloc_obj`, `1 = mach_dup_val`, `2 = mach_drop_lazy`, `3 = mach_reset_obj`,
     `4 = mach_reuse_or_alloc`, `5 = mach_free_shell`, `6 = mach_drain_drops`.
-    User ANF procedures start at index `runtimeBaseFuncs` (`7` when linked with `runtimeFuncs`,
+    User ANF procedures start at index `runtimeBaseFuncs` (`runtimeFuncs.size` when linked,
     or `0` in standalone scalar/unboxed lowering). -/
 def runtimeAllocIdx      : UInt16 := 0
 def runtimeDupIdx        : UInt16 := 1
@@ -1550,6 +1559,10 @@ def runtimeResetIdx      : UInt16 := 3
 def runtimeReuseAllocIdx : UInt16 := 4
 def runtimeFreeShellIdx  : UInt16 := 5
 def runtimeDrainDropsIdx : UInt16 := 6
+def runtimePromoteIdx    : UInt16 := ArrayLayout.get + 1
+def runtimeSweepIdx      : UInt16 := ArrayLayout.get + 2
+def runtimePerformIdx    : UInt16 := ArrayLayout.get + 3
+def runtimeTransferIdx   : UInt16 := ArrayLayout.get + 4
 
 /-- Tagged scalar metadata word stored at `[clos + 8]` of a `closureObjTag` PAP heap object:
     bit 0 = 1 (unboxed scalar tag so `mach_drain_drops` skips `+8`!),
@@ -1864,12 +1877,7 @@ private def enterBox (v : VReg) (done : Edge) : LowerM Unit := do
   enter box
 
 private def emitDup (v : VReg) : LowerM Unit := do
-  let done ← reserve
-  enterBox v done
-  let hdr ← emitHeapLoad v 0
-  emitHeapStore v (← aluImm .add64 hdr 1) 0
-  jump done
-  enter done
+  let _ ← emitCallSlot runtimeDupIdx [v]
 
 private def emitDrop (v : VReg) : LowerM Unit := do
   let done ← reserve
@@ -1921,7 +1929,7 @@ private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   jump done [sr]
   enter shared
   fields.forM emitDup
-  emitHeapStore sr (← aluImm .sub64 hdr 1) 0
+  let _ ← emitCallSlot runtimeDropIdx [sr]
   jump done [zero]
   enter done
   return done.regs[0]!
@@ -1953,45 +1961,26 @@ private def emitReuse (token : VReg) (tag : UInt16) (n raw : Nat) : LowerM VReg 
   enter done
   return done.regs[0]!
 
-/-- Pop a fixed-size shell or carve out a checked bump allocation. The
-    runtime owns the variable classes, OOM trap and its own accounting. -/
+/-- All constructors, including destination-passing loops, share the
+    allocator's lease. Only detached shells can bypass allocation. -/
 private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
-  let slowAlloc := emitCallSlot runtimeAllocIdx
-  if n == 0 || n > 8 then
-    return ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
-  let zero ← emitConst 0
-  let flOff := (48 + 8 * (n - 1)).toUInt32
-  let head ← emitHeapLoad zero flOff
-  let pop ← reserve
-  let bump ← reserve
-  let commit ← reserve
-  let write ← reserve true
-  let slow ← reserve
-  let done ← reserve true
-  branch head pop bump
-  enter pop
-  emitHeapStore zero (← emitHeapLoad head 8) flOff
-  jump write [head]
-  enter bump
-  let ptr ← emitHeapLoad zero 0
-  let limit ← emitHeapLoad zero 8
-  let next ← aluImm .add64 ptr (8 * (n + 1)).toUInt32
-  let fits ← cmp .ule next limit
-  let noWrap ← cmp .uge next ptr
-  branch (← alu .and64 fits noWrap) commit slow
-  enter commit
-  emitHeapStore zero next 0
-  jump write [ptr]
-  enter write
-  let out := write.regs[0]!
-  incrementCounter zero 24
-  emitHeapStore out (← emitConst (packSplitObjHdr 1 tag (n - raw).toUInt8 raw.toUInt8)) 0
-  jump done [out]
-  enter slow
-  let fallback ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
-  jump done [fallback]
-  enter done
-  return done.regs[0]!
+  emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+
+private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) : LowerM VReg := do
+  if (← get).baseFuncs <= runtimeTransferIdx.toNat then return ← emitCallSlot noReg []
+  match op, args with
+  | .promoteShared, [a] => emitCallSlot runtimePromoteIdx [← resolveAtom a]
+  | .sendLinear, [src,dst,payload] =>
+    emitCallSlot runtimeTransferIdx
+      [← emitConst 0, ← resolveWord true src, ← resolveWord true dst, ← resolveAtom payload]
+  | .recvLinear, [dst] =>
+    let z ← emitConst 0
+    emitCallSlot runtimeTransferIdx [← emitConst 1, z, ← resolveWord true dst, z]
+  | .perform, [id,fiber,gen,arg] =>
+    emitTag (← emitCallSlot runtimePerformIdx (← [id,fiber,gen,arg].mapM (resolveWord true)))
+  | _, _ =>
+    -- Malformed hand-written ANF cannot turn into a valid call.
+    emitCallSlot noReg []
 
 /-- An incomplete runtime must fail module validation, even when the user
     happens to have a function with the same index and arity. -/
@@ -2002,6 +1991,7 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VRe
   let layout := (← get).layout
   let wide := layout.wide.contains dst
   match rhs with
+  | .runtimeCall op args => emitRuntimeCall op args
   | .atom a => resolveWord wide a
   | .prim op a b =>
     if !layout.wide.isEmpty then
@@ -2549,7 +2539,7 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUni
     jump callBlk
     enter sRel
     capRegs.forM emitDup
-    emitHeapStore clos (← aluImm .sub64 hdr 1) 0
+    let _ ← emitCallSlot runtimeDropIdx [clos]
     jump callBlk
     enter callBlk
     -- apply_1 and its captures use the generic tagged ABI. Adapt the
@@ -2656,7 +2646,7 @@ def buildApply1Func (baseFuncs : Nat) (decls : List AnfFunDecl) : SinterFunc :=
     let _ ← emitCallSlot runtimeFreeShellIdx [clos]
     jump retNew
     enter decShared
-    emitHeapStore clos (← aluImm .sub64 hdr 1) 0
+    let _ ← emitCallSlot runtimeDropIdx [clos]
     jump retNew
     enter retNew
     sealAllocatedBlock (.ret .i64 newPtr (← get).liveTok)

@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Trjitt.AxiomGate
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
@@ -1552,17 +1552,13 @@ the consumed bit. Only the success edge writes, and it publishes its
 observation after the store. The failure path leaves the header intact.
 -/
 
-def consumeContProc (exitTok : VReg) : SinterFunc :=
-  SinterFunc.ofSlots "mach_resume_consume" 3 .i64
-    #[.i64, .i64, .i64, .tok, .i64, .i64, .i64, .i64, .i64, .i64,
-      .i64, .i64, .i64, .i64, .i64, .i64, .i64, .tok, .tok, .tok]
-    #[⟨0, 14, 0, 3, 3⟩, ⟨14, 17, 3, 0, 17⟩, ⟨17, 18, 3, 0, 19⟩]
+private def ticketGuard (view : UInt16) : Array SinterSlot :=
     #[.const64 .i64 4 0,
       .const64 .i64 5 1,
-      .sliceLoad .w64 true 6 0 4 3 0,
-      .sliceLoad .w64 true 7 0 4 3 8,
-      .sliceLoad .w64 true 8 0 4 3 16,
-      .sliceLoad .w64 true 9 0 4 3 24,
+      .sliceLoad .w64 true 6 view 4 3 0,
+      .sliceLoad .w64 true 7 view 4 3 8,
+      .sliceLoad .w64 true 8 view 4 3 16,
+      .sliceLoad .w64 true 9 view 4 3 24,
       .cmp .eq false 10 6 0,
       .cmp .eq false 11 7 1,
       .cmp .eq false 12 8 2,
@@ -1570,12 +1566,33 @@ def consumeContProc (exitTok : VReg) : SinterFunc :=
       .alu .and64 14 10 11,
       .alu .and64 15 12 13,
       .alu .and64 16 14 15,
-      .brCond 16 1 3 0 2 3 0 3,
-      .sliceStore .w64 18 0 4 5 17 24,
-      .observePt 42 18,
-      .ret .i64 5 exitTok,
-      .ret .i64 4 19]
-    #[0, 1, 2]
+      .brCond 16 1 3 0 2 3 0 3]
+
+private def ticketTypes : Array ValTy :=
+  #[.i64, .i64, .i64, .tok, .i64, .i64, .i64, .i64, .i64, .i64,
+    .i64, .i64, .i64, .i64, .i64, .i64, .i64, .tok, .tok, .tok]
+
+def consumeContProc (exitTok : VReg) : SinterFunc :=
+  SinterFunc.ofSlots "mach_resume_consume" 3 .i64 ticketTypes
+    #[⟨0, 14, 0, 3, 3⟩, ⟨14, 17, 3, 0, 17⟩, ⟨17, 18, 3, 0, 19⟩]
+    (ticketGuard 0 ++ #[.sliceStore .w64 18 0 4 5 17 24,
+      .observePt 42 18, .ret .i64 5 exitTok, .ret .i64 4 19]) #[0, 1, 2]
+
+/-- Scheduler-selected view. The first four words are the same ticket as
+    consumeContProc. Word 4 carries the request and word 5 the reply.
+    At observation 42 the handler can replace the preinstalled reply.
+    Only successful consumption publishes a request or an observation. -/
+def schedulerViewId : UInt16 := 2
+
+def effectPerform1ShotFunc : SinterFunc :=
+  SinterFunc.ofSlots "mach_effect_perform_1shot" 4 .i64 (ticketTypes ++ #[.i64,.tok,.i64])
+    #[⟨0, 14, 0, 4, 3⟩, ⟨14, 19, 4, 0, 17⟩, ⟨19, 20, 4, 0, 19⟩]
+    (ticketGuard schedulerViewId ++ #[
+      .sliceStore .w64 18 schedulerViewId 4 20 17 32,
+      .sliceStore .w64 21 schedulerViewId 4 5 18 24,
+      .observePt 42 21,
+      .sliceLoad .w64 true 22 schedulerViewId 4 21 40,
+      .ret .i64 22 21, .ret .i64 4 19]) #[0, 1, 2, 20]
 
 def domainEffectsRuntimeModule : SinterModule :=
   { funcs := #[consumeContProc 18], entryFunc := 0 }

@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.Wasm
@@ -201,8 +201,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let kernelExports := artifact.exports
       let rtExports : List (String × Nat) :=
         if opts.noRuntime then []
-        else [("mach_alloc_obj", procAllocIdx.toNat), ("mach_drop_lazy", procDropLazyIdx.toNat),
-              ("mach_drain_drops", procDrainDropsIdx.toNat)]
+        else Sinter.Runtime.runtimeExports
       let rc ← emitCertifiedModule mod (rtExports ++ kernelExports) opts.outDir opts.libStem
       if rc == 0 then
         let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"

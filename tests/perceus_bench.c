@@ -50,6 +50,14 @@ typedef uint64_t (*fn_1_t)(SinterArenaHdr *arenas, uint64_t a0);
 typedef uint64_t (*fn_2_t)(SinterArenaHdr *arenas, uint64_t a0, uint64_t a1);
 typedef uint64_t (*fn_3_t)(SinterArenaHdr *arenas, uint64_t a0, uint64_t a1, uint64_t a2);
 
+typedef uint64_t (*fn_4_t)(SinterArenaHdr *, uint64_t, uint64_t, uint64_t, uint64_t);
+
+/* The existing dense input is host-owned. New WordList nodes occupy
+ * 32-byte slots in aligned segments with a 256-byte metadata prefix. */
+static uint64_t copy_slot(uint64_t end, uint64_t i) {
+    return ((end + 32767) / 32768 + i / 512) * 32768 + 256 + (i % 512) * 32;
+}
+
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -152,6 +160,10 @@ int main(int argc, char **argv) {
                " bump_delta=%" PRIu64 " reuse_hits=%" PRIu64 " sum=%" PRIu64 "\n",
                n_keys, n_upd, alloc_after - alloc_before,
                bump_after - bump_before, reuse_after - reuse_before, sum);
+        if (sum != UINT64_C(134912)) {
+            fprintf(stderr, "FAIL: focused RBMap sum changed\n");
+            return 1;
+        }
         if (alloc_after != alloc_before || bump_after != bump_before || reuse_after <= reuse_before) {
             fprintf(stderr, "FAIL: non-zero allocation during Perceus unique RBMap update!\n");
             return 1;
@@ -191,6 +203,10 @@ int main(int argc, char **argv) {
            " | update_time=%.3f ms (total=%.3f ms)\n",
            rb_keys, rb_upds, alloc_a - alloc_b, bump_a - bump_b, reuse_a - reuse_b,
            rb_sum, (double)(t_upd1 - t_upd0) / 1e6, (double)(t1 - t0) / 1e6);
+    if (rb_sum != UINT64_C(531968)) {
+        fprintf(stderr, "FAIL: RBMap sum changed\n");
+        return 1;
+    }
     if (alloc_a != alloc_b || bump_a != bump_b || reuse_a <= reuse_b) {
         fprintf(stderr, "FAIL: RBMap Perceus reuse allocated heap memory on unique path updates!\n");
         return 1;
@@ -212,6 +228,10 @@ int main(int argc, char **argv) {
            " | eval=%" PRIu64 " initial_allocs=%" PRIu64 " in_place_reuses=%" PRIu64
            " | time=%.3f ms\n",
            ast_depth, ast_rounds, ast_val, ast_allocs, ast_reuses, (double)(t1 - t0) / 1e6);
+    if (ast_val != UINT64_C(517420348)) {
+        fprintf(stderr, "FAIL: AST value changed\n");
+        return 1;
+    }
     if (ast_reuses < ast_rounds * 1000) {
         fprintf(stderr, "FAIL: AST rewriter expected >= 200,000 in-place Perceus reuses!\n");
         return 1;
@@ -367,7 +387,7 @@ int main(int argc, char **argv) {
     fn_drop_lazy(arenas, pair);
     if (fn_drain_drops(arenas, 8) != 1 || (uint32_t)rd_ctrl(heap_buf, live) != 1 ||
         fn_alloc(arenas, 1, 2) != pair) {
-        fprintf(stderr, "FAIL: raw scan or total-size free list\n");
+        fprintf(stderr, "FAIL: raw scan or total-size class\n");
         return 1;
     }
 
@@ -398,20 +418,139 @@ int main(int argc, char **argv) {
      * shared parent must also be retained, forcing fresh output cells. */
     wr_ctrl(heap_buf, first, hdr + 1);
     uint64_t copy = map_words(arenas, first);
-    if (copy != end || rd_ctrl(heap_buf, OFF_ALLOC_COUNT) != big_nodes) {
+    if (copy != copy_slot(end, 0) || rd_ctrl(heap_buf, OFF_ALLOC_COUNT) != big_nodes) {
         fprintf(stderr, "FAIL: shared map did not copy the whole spine\n");
         return 1;
     }
-    for (uint64_t p = first; p < end; p += 24, copy += 24) {
+    for (uint64_t p = first; p < end; p += 24) {
+        uint64_t i = (p - first) / 24;
+        if (copy != copy_slot(end, i)) {
+            fprintf(stderr, "FAIL: expected a fresh segmented copy at index %" PRIu64 "\n", i);
+            return 1;
+        }
         if (rd_ctrl(heap_buf, p) != hdr || rd_ctrl(heap_buf, copy) != hdr ||
             rd_ctrl(heap_buf, p + 16) != high + p + 1 || rd_ctrl(heap_buf, copy + 16) != high + p + 2 ||
             rd_ctrl(heap_buf, p + 8) != (p + 24 == end ? TAG_SCALAR(0) : p + 24) ||
-            rd_ctrl(heap_buf, copy + 8) != (p + 24 == end ? TAG_SCALAR(0) : copy + 24)) {
+            rd_ctrl(heap_buf, copy + 8) != (p + 24 == end ? TAG_SCALAR(0) : copy_slot(end, i + 1))) {
             fprintf(stderr, "FAIL: shared map alias at %" PRIu64 "\n", p);
             return 1;
         }
+        copy = rd_ctrl(heap_buf, copy + 8);
     }
     printf("[TMC] 100000 unique reuses, 100000 shared copies, UInt64 and split scans passed\n");
+
+    /* Exercise the four Lean entrypoints and the scheduler's sweep ABI. */
+    fn_1_t promote = (fn_1_t)dlsym(h, "mach_promote_word");
+    fn_1_t dup = (fn_1_t)dlsym(h, "mach_dup_val");
+    fn_1_t sweep = (fn_1_t)dlsym(h, "mach_sweep_segment512");
+    fn_3_t send = (fn_3_t)dlsym(h, "mach_send_word");
+    fn_1_t recv = (fn_1_t)dlsym(h, "mach_recv_word");
+    fn_4_t perform = (fn_4_t)dlsym(h, "mach_perform_word");
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL: %s\n", #expr); return 1; } } while (0)
+    CHECK(promote && dup && sweep && send && recv && perform);
+    reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
+    uint64_t scheduler[18] = {11, 12, 13, 0, 0, 42};
+    SinterArenaHdr views[3] = {arenas[0], arenas[1], {(uintptr_t)scheduler, 127, 128, 0}};
+    CHECK(perform(views, TAG_SCALAR(11), TAG_SCALAR(12), TAG_SCALAR(14), TAG_SCALAR(7)) == 1);
+    CHECK(!scheduler[3] && !scheduler[4]);
+    CHECK(perform(views, TAG_SCALAR(11), TAG_SCALAR(12), TAG_SCALAR(13), TAG_SCALAR(7)) == TAG_SCALAR(42));
+    CHECK(scheduler[3] == 1 && scheduler[4] == 7);
+    CHECK(perform(views, TAG_SCALAR(11), TAG_SCALAR(12), TAG_SCALAR(13), TAG_SCALAR(9)) == 1);
+    CHECK(scheduler[4] == 7);
+
+    uint64_t packet = fn_alloc(views, 1, 1);
+    wr_ctrl(heap_buf, packet + 8, 1);
+    CHECK(send(views, 1, 3, packet) == 1 && scheduler[9] == packet);
+    CHECK(send(views, 1, 5, packet) == packet && !scheduler[10]);
+    CHECK(recv(views, 3) == 1 && scheduler[9] == packet);
+    scheduler[6] = 1;
+    CHECK(recv(views, 3) == packet && !scheduler[9] && (uint32_t)rd_ctrl(heap_buf, packet) == 1);
+    CHECK(recv(views, 3) == 1);
+
+    uint64_t p0 = pack_word(views, high, 1);
+    uint64_t seg = p0 & ~UINT64_C(32767);
+    CHECK(seg && p0 == seg + 256 && rd_ctrl(heap_buf, seg + 240) == UINT64_MAX - 1);
+    CHECK(promote(views, p0) == p0);
+    CHECK(rd_ctrl(heap_buf, p0) == UINT64_C(0x0101000000000000));
+    CHECK(!(rd_ctrl(heap_buf, seg + 64) & 1) && (rd_ctrl(heap_buf, seg) & 1));
+    CHECK(dup(views, p0) == p0 && !fn_drop_lazy(views, p0) && !reset_obj(views, p0));
+    CHECK(!rd_ctrl(heap_buf, OFF_WORK_HEAD) && project_word(views, p0) == high);
+    CHECK(rd_ctrl(heap_buf, p0) == UINT64_C(0x0101000000000000));
+    wr_ctrl(heap_buf, seg + 128, 1);
+    CHECK(!sweep(views, seg) && rd_ctrl(heap_buf, seg) == 1);
+    CHECK(!rd_ctrl(heap_buf, seg + 128) && !rd_ctrl(heap_buf, seg + 240));
+    CHECK(!sweep(views, seg) && !rd_ctrl(heap_buf, seg));
+    CHECK(fn_alloc(views, 0, 2) == p0);
+
+    /* Word seven, exhausted segment, promotion in the marking phase,
+     * reopening while another segment of the same class holds a lease. */
+    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(views, 0, 2) == p0 + 32 * i);
+    uint64_t p511 = p0 + 32 * 511;
+    CHECK(rd_ctrl(heap_buf, seg + 192) == 255 && !rd_ctrl(heap_buf, seg + 240));
+    uint64_t other = fn_alloc(views, 0, 2);
+    CHECK(other == p0 + 32768);
+    wr_ctrl(heap_buf, seg + 216, 2);
+    CHECK(promote(views, p511) == p511 && sweep(views, seg) == 255);
+    CHECK(sweep(views, seg) == 127);
+    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(views, 0, 2) == other + 32 * i);
+    CHECK(fn_alloc(views, 0, 2) == p511);
+    /* Sentinel bits of each partial final word survive a SIMD sweep. */
+    for (unsigned shift = 6; shift <= 12; shift++) {
+        uint64_t stride = UINT64_C(1) << shift;
+        uint64_t layout = stride == 4096 ? 65535 : stride / 16;
+        uint64_t off = stride > 256 ? stride : 256;
+        uint64_t count = (32768 - off) / stride;
+        uint64_t start = fn_alloc(views, 0, layout);
+        CHECK((start & 32767) == off);
+        for (uint64_t i = 1; i < count; i++) CHECK(fn_alloc(views, 0, layout) == start + stride * i);
+        CHECK(sweep(views, start) == 255);
+        CHECK(fn_alloc(views, 0, layout) == start + 32768);
+    }
+    /* A single segment, no growth possible. The blocked allocation may
+     * drain one 64-node slice, leaving the other 64 on the worklist. */
+    reset_arenas(heap_buf, 65536, work_buf, work_pow2, arenas);
+    uint64_t base = fn_alloc(arenas, 0, 0);
+    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(arenas, 0, 0) == base + 16 * i);
+    for (uint64_t i = 0; i < 128; i++) CHECK(fn_drop_lazy(arenas, base + 16 * i) == 1);
+    CHECK(fn_alloc(arenas, 0, 0) == base + 64 * 16);
+    CHECK(rd_ctrl(heap_buf, OFF_DROP_STEPS) == 64 && rd_ctrl(heap_buf, OFF_WORK_HEAD) == 64);
+    CHECK(fn_drain_drops(arenas, 64) == 64 && !rd_ctrl(heap_buf, OFF_WORK_HEAD));
+    /* Copy-on-write and the dynamic array scan are separate from the
+     * fixed-count constructor format. Cover both leased and large arrays. */
+    fn_1_t reserve = (fn_1_t)dlsym(h, "mach_array_alloc");
+    fn_2_t push = (fn_2_t)dlsym(h, "mach_array_push");
+    fn_1_t share = (fn_1_t)dlsym(h, "mach_promote_shared_rc0");
+    CHECK(reserve && push && share);
+    reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
+    uint64_t keep = fn_alloc(arenas, 7, 0);
+    uint64_t alias = fn_alloc(arenas, 0xfffd, 0x100);
+    wr_ctrl(heap_buf, alias + 8, keep);
+    CHECK(fn_drop_lazy(arenas, alias) == 1 && fn_drain_drops(arenas, 8) == 1);
+    CHECK((uint32_t)rd_ctrl(heap_buf, keep) == 1);
+    const uint64_t capacities[] = {2, 508, 509, 5000};
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t cap = capacities[i];
+        uint64_t arr = reserve(arenas, cap);
+        uint64_t elem = fn_alloc(arenas, 9, 0);
+        CHECK(push(arenas, arr, elem) == arr);
+        wr_ctrl(heap_buf, arr + 32, keep); /* Uninitialized spare capacity. */
+        CHECK(fn_drop_lazy(arenas, arr) == 1 && fn_drain_drops(arenas, 8) == 2);
+        CHECK(!(uint32_t)rd_ctrl(heap_buf, elem) && (uint32_t)rd_ctrl(heap_buf, keep) == 1);
+        uint64_t fresh = reserve(arenas, cap);
+        CHECK(fresh == arr && !rd_ctrl(heap_buf, fresh + 8));
+        CHECK(share(arenas, fresh) == fresh);
+        uint64_t copied = push(arenas, fresh, TAG_SCALAR(5));
+        CHECK(copied != fresh && !(uint32_t)rd_ctrl(heap_buf, fresh));
+        CHECK(!rd_ctrl(heap_buf, fresh + 8) && rd_ctrl(heap_buf, copied + 8) == 1);
+        CHECK(rd_ctrl(heap_buf, copied + 24) == TAG_SCALAR(5));
+        CHECK(fn_drop_lazy(arenas, copied) == 1 && fn_drain_drops(arenas, 8) == 1);
+        sweep(arenas, fresh);
+        uint64_t first_recycled = reserve(arenas, cap);
+        uint64_t second_recycled = reserve(arenas, cap);
+        CHECK((first_recycled == fresh && second_recycled == copied) ||
+              (first_recycled == copied && second_recycled == fresh));
+    }
+    printf("[Runtime] leases, shared RC, SIMD sweep, effects, linear transfer and arrays passed\n");
 
     free(heap_buf);
     free(work_buf);

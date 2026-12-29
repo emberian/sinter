@@ -21,14 +21,16 @@ private def cowDriver : AnfFunDecl := {
 private def cowModule := lowerAnfToSinterModule ⟨[cowDriver],0⟩ runtimeFuncs
 
 private def inspectCow (m : SinterModule) : Bool :=
-  match evalModulePredecoded 1500 m [] (mkFreshHeapArenas 512 64) with
+  match evalModulePredecoded 1500 m [] (mkFreshHeapArenas 1024 64) with
   | some (ptr, heap :: _) =>
     let atWord := fun (off : Nat) => Trjitt.FastByteSlab.baReadU64LE ⟨⟨heap⟩⟩ off
-    ptr == 248 && atWord 24 == 4 &&
-      atWord 256 == 128 && atWord 264 == 168 && atWord 272 == 208 &&
-      atWord 136 == 1 && atWord 152 == tagScalar 4 &&
-      atWord 176 == 2 && atWord 192 == tagScalar 8 && atWord 200 == tagScalar 9 &&
-      atWord 216 == 2 && atWord 232 == tagScalar 4 && atWord 240 == tagScalar 5
+    let x := atWord (ptr.toNat + 8)
+    let y := atWord (ptr.toNat + 16)
+    let z := atWord (ptr.toNat + 24)
+    ptr == 576 && atWord 24 == 4 && x == 384 && y == 448 && z == 512 &&
+      atWord (x.toNat + 8) == 1 && atWord (x.toNat + 24) == tagScalar 4 &&
+      atWord (y.toNat + 8) == 2 && atWord (y.toNat + 24) == tagScalar 8 && atWord (y.toNat + 32) == tagScalar 9 &&
+      atWord (z.toNat + 8) == 2 && atWord (z.toNat + 24) == tagScalar 4 && atWord (z.toNat + 32) == tagScalar 5
   | _ => false
 
 set_option maxRecDepth 131072 in
@@ -49,4 +51,37 @@ theorem tooth_array_ssa_refuses_destructive_update :
 
 #trjitt_verify_axioms array_ssa_witness
 #trjitt_verify_axioms tooth_array_ssa_refuses_destructive_update
+
+/-- The alternate dynamic scan is impossible for any nonempty raw
+    suffix, even for an object whose tag equals the reserved array tag. -/
+theorem raw_excludes_dynamic (h : UInt64) (tail : unpackHdrNumRawWords h ≠ 0) :
+    evalCmp .eq false (h >>> 32) Perceus.arrayObjTag.toUInt64 = 0 := by
+  have ne : h >>> 32 ≠ Perceus.arrayObjTag.toUInt64 := by
+    intro eq
+    have high := congrArg UInt64.toNat eq
+    rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+      show (32 : UInt64).toNat % 64 = 32 from rfl,
+      show Perceus.arrayObjTag.toUInt64.toNat = 65533 from rfl] at high
+    have noCounts : h >>> 48 = 0 := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+        show (48 : UInt64).toNat % 64 = 48 from rfl, show (0 : UInt64).toNat = 0 from rfl]
+      omega
+    apply tail
+    unfold unpackHdrNumRawWords Perceus.unpackObjNumRawWords Perceus.unpackObjNFields
+    rw [noCounts]
+    rfl
+  simp [evalCmp, ne]
+
+#trjitt_verify_axioms raw_excludes_dynamic
+
+/-- #tooth A tag-only dispatch would treat this raw slot as a length. -/
+theorem tooth_array_tag_with_raw :
+    let h := packSplitHdr 1 Perceus.arrayObjTag 0 1
+    unpackHdrTag h = Perceus.arrayObjTag ∧ unpackHdrNumRawWords h = 1 ∧
+    evalCmp .eq false (h >>> 32) Perceus.arrayObjTag.toUInt64 = 0 :=
+  by decide +kernel
+
+#trjitt_verify_axioms tooth_array_tag_with_raw
+
 end Sinter.Runtime

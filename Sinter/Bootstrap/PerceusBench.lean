@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.TmcWitness
 import Sinter.Runtime.Allocator
@@ -622,6 +622,26 @@ private def projectWord : KDecl :=
   .defn (kn1 "projectWord") [] (fnTy [pairTy] wordTy)
     (kLam "pair" pairTy fun p => .proj (kn1 "WordPair") 0 p) none
 
+/-- Keep these as kernel expressions so the native gate also checks
+    erasure of the type argument, tagged words and call relocation. -/
+private def packetTy := KExpr.app (.const (KName.mkStr3 "Sinter" "Domain" "TransferPacket") []) listTy
+private def promoteWord : KDecl :=
+  .defn (kn1 "promoteWord") [] (fnTy [pairTy] pairTy)
+    (kLam "p" pairTy fun p => KExpr.mkApps (.const (kn2 "Sinter" "promoteShared") []) [pairTy,p]) none
+private def sendWord : KDecl :=
+  .defn (kn1 "sendWord") [] (fnTy [natTy,natTy,packetTy] packetTy)
+    (kLam "src" natTy fun src => kLam "dst" natTy fun dst => kLam "p" packetTy fun p =>
+      KExpr.mkApps (.const (KName.mkStr3 "Sinter" "Domain" "sendLinear") []) [listTy,src,dst,p]) none
+private def recvWord : KDecl :=
+  .defn (kn1 "recvWord") [] (fnTy [natTy] packetTy)
+    (kLam "dst" natTy fun dst =>
+      KExpr.mkApps (.const (KName.mkStr3 "Sinter" "Domain" "recvLinear") []) [listTy,dst]) none
+private def performWord : KDecl :=
+  .defn (kn1 "performWord") [] (fnTy [natTy,natTy,natTy,natTy] natTy)
+    (kLam "id" natTy fun id => kLam "fiber" natTy fun f =>
+      kLam "gen" natTy fun g => kLam "arg" natTy fun a =>
+        KExpr.mkApps (.const (KName.mkStr3 "Sinter" "Effect" "perform") []) [id,f,g,a]) none
+
 /- Pass a wide value through a non-tail match and the fifth position of
    a six-argument call. The overflow tuple has source order [word,list]. -/
 private def overflowWord : KDecl :=
@@ -651,7 +671,8 @@ def step3BenchKEnv : KEnv :=
       cicOneCheckDecl, step3MiniCicDecl,
       manfIndDecl, buildMiniAnfDecl, selfTryReuseDecl, selfPerceusElabDecl,
       countSelfPerceusDecl, step3SelfPerceusLoopDecl, step3SelfPerceusDecl,
-      listInd, mapWords, pairInd, packWord, projectWord, overflowWord, matchWord
+      listInd, mapWords, pairInd, packWord, projectWord, overflowWord, matchWord,
+      promoteWord, sendWord, recvWord, performWord
     ],
     csimpRules := [
       { srcConst := kn1 "cicTallySlow"
@@ -673,21 +694,19 @@ def step3KernelEntrySpecs : List (String × KName) :=
    ("mach_map_words", kn1 "mapWords"),
    ("mach_pack_word", kn1 "packWord"),
    ("mach_project_word", kn1 "projectWord"),
-   ("mach_match_word", kn1 "matchWord")]
+   ("mach_match_word", kn1 "matchWord"),
+   ("mach_promote_word", kn1 "promoteWord"),
+   ("mach_send_word", kn1 "sendWord"),
+   ("mach_recv_word", kn1 "recvWord"),
+   ("mach_perform_word", kn1 "performWord")]
 
 /-- Compile `step3BenchMachKEnvBin` through `decodeKEnvBin → LeanExpr → ANF-Perceus → SinterSSA`
-    linked with the 7 Zero-C `Sinter.Runtime.Allocator.runtimeFuncs` (`proc 0..6`). -/
+    linked with the Zero-C `Sinter.Runtime.Allocator.runtimeFuncs`. -/
 def buildStep3ModuleAndExports : Option (SinterModule × List (String × Nat)) :=
   match compileKernelBinEntriesToMachSsa step3BenchMachKEnvBin step3KernelEntrySpecs
           Sinter.Runtime.runtimeFuncs 512 with
   | .ok (mod, kernelExports) =>
-    let rtExports : List (String × Nat) :=
-      [("mach_alloc_obj",   0),
-       ("mach_drop_lazy",   2),
-       ("mach_reset_obj",   3),
-       ("mach_reuse_or_alloc", 4),
-       ("mach_drain_drops", 6)]
-    some (mod, rtExports ++ kernelExports)
+    some (mod, Sinter.Runtime.runtimeExports ++ kernelExports)
   | .error _ => none
 
 def buildStep3SharedLibraries :
@@ -732,7 +751,7 @@ set_option maxHeartbeats 3200000 in
 set_option maxRecDepth 131072 in
 /-- **Inhabited End-to-End `MACHKENV → ANF-Perceus → SinterSSA` Zero-Alloc RBMap Witness:**
     1. Encodes `step3RbSliceKEnv` to a `MACHKENV` binary DAG slab (`encodeKEnvBin`) and compiles
-       `step3_rbmap_build`, `step3_rbmap_update`, and `step3_rbmap_sum` linked with all 7 Zero-C
+       `step3_rbmap_build`, `step3_rbmap_update`, and `step3_rbmap_sum` linked with all Zero-C
        `Sinter.Runtime.Allocator` procedures (`checkModuleWf = true`, every procedure `arity ≤ 5`), and
     2. Executes `step3_rbmap_build 2` followed by `step3_rbmap_update tree 2 2` over
        `mkFreshHeapArenas`, proving `2` initial 5-field RBTree allocations (`alloc1 == 2`) and
@@ -864,7 +883,7 @@ theorem dynamicPapDispatch_eval_sound :
      let hasApply := dynamicPapSsaMod.funcs.toList.any fun f => f.name == "__sinter_apply_1"
      let arenas0 := Sinter.Runtime.mkFreshHeapArenas 1024 64
      let ssaCheck (ch exp : UInt64) : Bool :=
-       match Sinter.Runtime.evalModulePredecoded 1200 dynamicPapSsaMod [tagScalar ch, tagScalar 5] arenas0 with
+       match Sinter.Runtime.evalModulePredecoded 2400 dynamicPapSsaMod [tagScalar ch, tagScalar 5] arenas0 with
        | some (rv, _) => rv == tagScalar exp
        | _ => false
      pure1 && pure0 && rcCheck 1 140 && rcCheck 0 210 && wfOk && arityOk && hasApply &&
@@ -879,8 +898,8 @@ def buildDynamicPapNativeCert :
     Option (ByteArray × X64.X64ModWitness × ByteArray × Arm64.Arm64ModWitness × ByteArray) := do
   unless checkModuleWf dynamicPapSsaMod do none
   let arenas0 := Sinter.Runtime.mkFreshHeapArenas 1024 64
-  match evalModule 2000 dynamicPapSsaMod [tagScalar 1, tagScalar 5] arenas0,
-        evalModule 2000 dynamicPapSsaMod [tagScalar 0, tagScalar 5] arenas0 with
+  match evalModule 3000 dynamicPapSsaMod [tagScalar 1, tagScalar 5] arenas0,
+        evalModule 3000 dynamicPapSsaMod [tagScalar 0, tagScalar 5] arenas0 with
   | some (.returned rv1 _ _), some (.returned rv0 _ _) =>
     unless rv1 == tagScalar 140 && rv0 == tagScalar 210 do none
   | _, _ => none

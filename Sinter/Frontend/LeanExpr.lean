@@ -1,4 +1,5 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Builtins
 import Trjitt.AxiomGate
 import Sinter.Frontend.OperationalBodies
 import Sinter.Perceus.TmcAndLayout
@@ -18,7 +19,7 @@ the **entire computational Lean 4 kernel calculus** into `ANF-Perceus` and `Sint
      (`0` proof AST traversal, `0` runtime closures, `0` heap allocation).
 2. **General `inductive` Blocks, `rec` / `recRule` Compilation & Zero-Alloc `Acc.rec` (`WellFounded.fix`)**:
    - Supports arbitrary constructors/fields (nullary → unboxed tagged scalar `(cidx <<< 1) ||| 1`;
-     non-nullary → boxed `[rc_u32 | cidx_u16 | nfields_u16]`), recursive, mutual, nested, and
+     non-nullary → boxed `[rc_u32 | cidx_u16 | scan_u8 | raw_u8]`), recursive, mutual, nested, and
      higher-order inductives via kernel `recRule.rhs` ι-lowering.
    - **`Acc.rec` (`WellFounded.fix`)**: Because `Acc r x : Prop` erases to `.scalar 0`, `Acc.rec`
      compiles directly to zero-allocation tail/general fixpoint recursion (`acc_fix`) **without**
@@ -61,11 +62,13 @@ inductive EraseError where
   | unknownConstant     (constName : KName)
   | illFormedRecursor   (recName : KName)
   | fuelExhausted
+  | runtimeRequired
   deriving DecidableEq, Repr, Inhabited
 
 /-- Closed allowlist of verified zero-C arithmetic & COW-slice `@[extern]` primitives implemented
     natively in `ANF-Perceus` / `SinterSSA` (`0` C FFI calls!). -/
 inductive BuiltinPrim where
+  | runtime (op : RuntimeOp)
   | natAdd | natSub | natMul | natDiv | natMod | natBeq | natBle | natBlt
   | u8OfNat | u16OfNat | u32OfNat | u64OfNat
   | u64Add | u64Sub | u64Mul | u64Div | u64Mod
@@ -82,7 +85,11 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   let s := match nm with
     | .str (.str .anonymous "USize") op => "UInt64." ++ op
     | _ => nm.toString
-  if s == "Nat.add" then some .natAdd
+  if s == "Sinter.promoteShared" then some (.runtime .promoteShared)
+  else if s == "Sinter.Domain.sendLinear" then some (.runtime .sendLinear)
+  else if s == "Sinter.Domain.recvLinear" then some (.runtime .recvLinear)
+  else if s == "Sinter.Effect.perform" then some (.runtime .perform)
+  else if s == "Nat.add" then some .natAdd
   else if s == "Nat.sub" then some .natSub
   else if s == "Nat.mul" then some .natMul
   else if s == "Nat.div" then some .natDiv
@@ -227,6 +234,9 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
     | _ => none
 
 def BuiltinPrim.compArity : BuiltinPrim → Nat
+  | .runtime .promoteShared | .runtime .recvLinear => 1
+  | .runtime .sendLinear => 3
+  | .runtime .perform => 4
   | .u8OfNat | .u16OfNat | .u32OfNat | .u64OfNat => 1
   | .toNat | .wordNeg | .wordNot | .u32Neg | .u32Not | .intNegSucc | .intAbs | .arrayReserve => 1
   | .arraySwap => 3
@@ -561,6 +571,7 @@ private def implementation? (env : KEnv) (ops : OperationalBodies) (n : KName) :
   return some dst
 
 structure EraseSt where
+  needsRuntime : Bool := false
   env        : KEnv
   csimpMap   : List (KName × KName) := []
   fnTable    : List CompiledFnEntry := []
@@ -580,8 +591,8 @@ instance : Monad EraseM where
   pure a := ⟨fun s => .ok (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | .ok (a, ⟨env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) =>
-      (f a).run ⟨env, cm, ft, of, nv, ns, ly, ap, ops, used⟩
+    | .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) =>
+      (f a).run ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩
     | .error err => .error err⟩
 
 instance : MonadStateOf EraseSt EraseM where
@@ -589,7 +600,7 @@ instance : MonadStateOf EraseSt EraseM where
   set s' := ⟨fun _ => .ok ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) => .ok (a, ⟨env, cm, ft, of, nv, ns, ly, ap, ops, used⟩)⟩
+    | (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) => .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩)⟩
 
 instance : MonadExceptOf EraseError EraseM where
   throw err := ⟨fun _ => .error err⟩
@@ -742,6 +753,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
         k a
     | _ => k
   match prim, compAtoms with
+  | .runtime op, xs => bindRhs (.runtimeCall op xs) k
   | .natAdd, [a, b] | .u64Add, [a, b] => bindRhs (.prim .add a b) k
   | .natSub, [a, b]                   => bindRhs (.prim .sub a b) k
   | .u64Sub, [a, b] => bindRhs (.prim .sub64 a b) k
@@ -1247,12 +1259,22 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
       | _ => return ← k (.scalar 0)
     if let some prim := lookupBuiltinByName? nm then
       let isArrayNs := match nm with | .str (.str .anonymous "Array") _ => true | _ => false
-      let compArgExprs :=
+      let normalArgs :=
         if isArrayNs then
           let xs := args.drop 1
           if s == "Array.get!" then xs.drop (xs.length - 2)
           else xs.take prim.compArity
         else if ["UInt8.ofNatCore", "UInt16.ofNatCore", "UInt32.ofNatCore", "UInt64.ofNatCore"].contains s then args.take 1 else args
+      let compArgExprs := match prim with
+        | .runtime .perform => args
+        | .runtime _ => args.drop 1  -- implicit type argument
+        | _ => normalArgs
+      if let .runtime _ := prim then
+        if compArgExprs.length != prim.compArity then throw (.unknownConstant nm)
+        if let .runtime .promoteShared := prim then
+          if args[0]?.any fullWord then
+            return ← lowerExprCps fuel' locals fvars compArgExprs[0]! k
+        modify fun st => { st with needsRuntime := true }
       if compArgExprs.length == prim.compArity then
         return ← lowerExprListCps fuel' locals fvars compArgExprs fun atoms =>
           if isArrayNs then emitArrayBuiltin (args.headD (.sort .zero)) prim atoms k
@@ -1760,7 +1782,8 @@ theorem checkedAe_eval (src : SinterModule) (fuel : Nat) (args : List UInt64)
 /-- Full pipeline: validate all `@[csimp]` theorems in `env`, compile `entryConst` (and its
     reachable computational cone) to pure ANF, replay specialization, unbox and contify each declaration, then pack
     overflow arguments and insert RC. Return the specialized pure ANF and its RC version. -/
-def compileKernelToAnf (env : KEnv) (entryConst : KName) (fuel : Nat := 256) :
+def compileKernelToAnf (env : KEnv) (entryConst : KName) (fuel : Nat := 256)
+    (withRuntime : Bool := true) :
     Except EraseError (AnfModule × AnfModule) := do
   let csimpMap ← verifyAllCsimps env
   let targetEntry := match csimpMap.find? (fun p => p.1 == entryConst) with
@@ -1785,6 +1808,7 @@ def compileKernelToAnf (env : KEnv) (entryConst : KName) (fuel : Nat := 256) :
       return fIdx
     | _ => throw (.unknownConstant targetEntry)
   let (entryIdx, st) ← act.run { env, csimpMap }
+  if !withRuntime && st.needsRuntime then throw .runtimeRequired
   let pureMod   : AnfModule := { funcs := st.outFuncs.toList, entryFunc := entryIdx }
   return Sinter.Frontend.Specialize.compileAnf pureMod
 
@@ -1793,7 +1817,7 @@ def compileKernelToAnf (env : KEnv) (entryConst : KName) (fuel : Nat := 256) :
 def compileKernelToMachSsa (env : KEnv) (entryConst : KName)
     (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256) :
     Except EraseError SinterModule := do
-  let (opt, rcMod) ← compileKernelToAnf env entryConst fuel
+  let (opt, rcMod) ← compileKernelToAnf env entryConst fuel (runtimeFuncs.size > runtimeTransferIdx.toNat)
   -- Preserve the exact pure/RC pair used by ApexCorrectness. Runtime
   -- compilation can infer borrowing on the specialized, packed program.
   let rc := if runtimeFuncs.size >= 7 then compileWithBorrows (packOverflowArityModule opt) else rcMod
@@ -1843,6 +1867,7 @@ def lowerExecutableEntries (env : KEnv) (entries : List (String × KName))
         else throw (.customAxiom nm)
       | _ => throw (.unknownConstant tgt)
   let (anfExports, st) ← act.run { env, csimpMap, allowPartial, operational }
+  if st.needsRuntime && runtimeFuncs.size <= runtimeTransferIdx.toNat then throw .runtimeRequired
   let firstIdx := match anfExports.head? with | some (_, i) => i | none => 0
   let pureMod   : AnfModule := { funcs := st.outFuncs.toList, entryFunc := firstIdx }
   let (opt, exports) := Sinter.Frontend.Specialize.optimizeEntries pureMod anfExports

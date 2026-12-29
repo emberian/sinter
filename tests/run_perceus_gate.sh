@@ -3,7 +3,7 @@
 set -euo pipefail
 
 LEAN_BIN="$(lake env lean --print-prefix)/bin"
-lake build Sinter.Perceus.RcSound Sinter.Runtime.Allocator Sinter.Frontend.LeanExport Sinter.Frontend.LeanExpr \
+lake build Sinter.Perceus.RcSound Sinter.Runtime.AllocatorChecks Sinter.Runtime.ArrayChecks Sinter.Frontend.LeanExport Sinter.Frontend.LeanExpr \
   Sinter.Bootstrap.PerceusBench Sinter.Bootstrap.EmitPerceus sinter-emit-perceus
 
 mkdir -p perceus-artifacts

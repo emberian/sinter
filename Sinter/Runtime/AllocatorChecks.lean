@@ -1,0 +1,256 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Runtime.Allocator
+
+set_option autoImplicit false
+namespace Sinter.Runtime
+open Sinter.Ir Trjitt.FastByteSlab
+
+private def wordBytes (w : UInt64) : List UInt8 :=
+  (List.range 8).map fun i => (w >>> (8*i).toUInt64).toUInt8
+
+namespace RcGuard
+
+/-- Check a path in the decoded SSA, recording every heap address read.
+    Only parameter-free internal edges are admitted. Stores, calls and
+    unknown instructions have no success case. -/
+def readOnly (blocks : List (List SinterSlot)) (mem : UInt64 → UInt64) :
+    Nat → List SinterSlot → (VReg → UInt64) → List UInt64 → Option (UInt64 × List UInt64)
+  | 0, _, _, _ | _, [], _, _ => none
+  | k+1, op :: ops, regs, reads =>
+    let put := fun d x r => if r == d then x else regs r
+    match op with
+    | .const64 .i64 d x => readOnly blocks mem k ops (put d x) reads
+    | .aluImm .and64 d src 1 => readOnly blocks mem k ops (put d (regs src &&& 1)) reads
+    | .alu .or64 d a b => readOnly blocks mem k ops (put d (regs a ||| regs b)) reads
+    | .cmp cc small d a b =>
+      readOnly blocks mem k ops (put d (evalCmp cc small (regs a) (regs b))) reads
+    | .sliceLoad .w64 true d 0 i _ 0 =>
+      readOnly blocks mem k ops (put d (mem (regs i))) (regs i :: reads)
+    | .brCond cond t _ 0 f _ 0 _ =>
+      let next := if regs cond != 0 then t else f
+      readOnly blocks mem k (blocks[next.toNat]?.getD []) regs reads
+    | .ret .i64 r _ => some (regs r, reads.reverse)
+    | _ => none
+
+/-- Include block and entry metadata in the decoding check. An edge
+    escaping this three-block prefix cannot make the proof succeed. -/
+def window (dup : Bool) : List (List SinterSlot) :=
+  let fn := runtimeFuncs[(if dup then procDupIdx else procDropLazyIdx).toNat]!
+  let b := fn.blocks[0]!
+  if fn.getArgs b.paramsOff b.paramsCnt == some [0] &&
+      fn.blocks[1]!.paramsCnt == 0 && fn.blocks[2]!.paramsCnt == 0 then
+    (fn.blockSlices.getD #[]).toList.take 3
+  else []
+
+private def expected (dup : Bool) : List (List SinterSlot) :=
+  [[.const64 .i64 5 0, .aluImm .and64 6 0 1, .const64 .i64 7 128,
+    .cmp .ult false 8 0 7, .alu .or64 9 6 8, .brCond 9 2 1 0 1 1 0 1],
+   [.sliceLoad .w64 true 10 0 0 2 0, .cmp .eq true 11 10 5, .brCond 11 2 1 0 3 1 0 2],
+   [.ret .i64 (if dup then 0 else 5) 3]]
+
+set_option maxRecDepth 65536 in
+private theorem packed (dup : Bool) : window dup = expected dup := by
+  cases dup <;> decide +kernel
+
+/-- Both linked procedures have a terminating store-free path with
+    exactly the header read, for every payload and every zero RC. -/
+theorem shared_no_write (dup : Bool) (p : UInt64) (mem : UInt64 → UInt64)
+    (box : isBoxedPtr p = true) (shared : (mem p).toUInt32 = 0) :
+    readOnly (window dup) mem 10 ((window dup).headD []) (fun r => if r == 0 then p else 0) [] =
+      some (if dup then p else 0, [p]) := by
+  have skip : (p &&& 1) ||| evalCmp .ult false p 128 = 0 := by
+    simp [isBoxedPtr, heapDataStart] at box
+    simp [evalCmp, box.1]
+    exact of_decide_eq_true box.2
+  have zero : evalCmp .eq true (mem p) 0 = 1 := by simp [evalCmp, shared]
+  rw [packed]
+  cases dup <;> simp [expected, readOnly, skip, zero]
+
+#trjitt_verify_axioms packed
+#trjitt_verify_axioms shared_no_write
+
+/-- #tooth A store that merely rewrites the same value is still a write. -/
+theorem tooth_idempotent_write :
+    readOnly [] (fun _ => 0) 2 [.sliceStore .w64 2 0 0 1 1 0, .ret .i64 0 2]
+      (fun _ => 0) [] = none := rfl
+
+#trjitt_verify_axioms tooth_idempotent_write
+
+end RcGuard
+
+
+/-- A ready lease for the last two slots of a compact heap. Use a warm
+    word so the byte-array and list interpreters compare the pop directly. -/
+private def leasedFixture : Array ArenaView :=
+  let h := (mkFreshHeapArenas 512 64)[0]!
+  let ones := IncineratorGc.allOnes
+  let ws : List UInt64 := [512,512] ++ List.replicate 6 0 ++ [128] ++ List.replicate 7 0 ++
+    List.replicate 16 ones ++ List.replicate 8 0 ++ [255,0,6,0,0,256,3,0] ++ List.replicate 18 0
+  #[{ h with bytes := ByteArray.mk ⟨ws.flatMap wordBytes⟩ }]
+
+set_option maxHeartbeats 6400000 in
+set_option maxRecDepth 65536 in
+/-- Inhabited concrete equivalence witness confirming `evalModulePredecoded` and `Sinter.Ir.evalModule`
+    agree on the popped slot and every byte of the resulting heap. -/
+theorem evalModulePredecoded_agrees_with_evalModule_on_alloc :
+    (let m : SinterModule := { funcs := runtimeFuncs, entryFunc := procAllocIdx }
+     let ars := leasedFixture
+     match evalModule 96 m [10, 2] ars, evalModulePredecoded 96 m [10, 2] ars with
+     | some (.returned rv1 ars1 _), some (rv2, bs2 :: _) =>
+       rv1 == 384 && rv1 == rv2 && ars1[0]!.bytes.data.toList == bs2
+     | _, _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms evalModulePredecoded_agrees_with_evalModule_on_alloc
+
+private def schedulerTrial : Option (List UInt64) := do
+  let h := (mkFreshHeapArenas 256 64)[0]!
+  let sched := (h.writeMasked .w64 0 0 11).writeMasked .w64 0 8 12
+  let sched := (sched.writeMasked .w64 0 16 13).writeMasked .w64 0 40 42
+  let heap := (h.writeMasked .w64 0 0 152).writeMasked .w64 128 0 (packSplitHdr 1 1 1 0)
+  let call := fun id args views => do
+    let (r,[b,_,s]) ← evalModulePredecoded 80 { allocatorModule with entryFunc := id } args views | none
+    return (r, #[{h with bytes := ByteArray.mk ⟨b⟩}, h, {h with bytes := ByteArray.mk ⟨s⟩}])
+  let effect := call procPerformIdx
+  let chan := call procTransferIdx
+  let (a,va) ← effect [11,12,14,9] #[heap,h,sched]
+  let (b,vb) ← effect [11,12,13,7] va
+  let (c,vc) ← effect [11,12,13,8] vb
+  let (d,vd) ← chan [0,0,1,128] vc
+  let (e,ve) ← chan [0,0,2,128] vd
+  let (f,vf) ← chan [1,0,1,0] ve
+  let dest := vf.set! 2 (vf[2]!.writeMasked .w64 0 48 1)
+  let (g,vg) ← chan [1,0,1,0] dest
+  let (i,vi) ← chan [1,0,1,0] vg
+  return [a,b,c,vc[2]!.readMasked .w64 true 0 32,d,e,f,g,i,
+      vd[0]!.readMasked .w32 true 128 0, vi[0]!.readMasked .w32 true 128 0]
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 3200000 in
+/-- #tooth Wrong generation and replay neither publish nor consume.
+    Duplicate send, wrong owner and duplicate receipt all fail. -/
+theorem tooth_scheduler_replay :
+    schedulerTrial = some [0,42,0,7,1,128,1,128,1,0,1] := by decide +kernel
+
+#trjitt_verify_axioms tooth_scheduler_replay
+
+/-- Use an actual prompt and handler from DomainEffects. The packed
+    procedure publishes its argument at 42 and the resumed fiber
+    receives the reply returned by the linked slot. -/
+private def linkedTicket : Option (UInt64 × UInt64 × List UInt32) := do
+  let f := sampleFiber 12 sampleUser
+  let (store,d) ← (performEffect #[] f sampleUser 40).toOption
+  let answer ← d.clause.run d.argument 8
+  let h := (mkFreshHeapArenas 64 64)[1]!
+  let args := [d.key.contId.toUInt64, f.id.toUInt64, d.key.gen]
+  let b := (args ++ [0,0,answer,0,0,0,0]).flatMap wordBytes
+  let sched := { h with bytes := ByteArray.mk ⟨b⟩ }
+  let m := { allocatorModule with entryFunc := procPerformIdx }
+  let some (.returned r v snaps) := evalModule 24 m (args ++ [d.argument]) #[h,h,sched] | none
+  let (_,resumed) ← (resumeOneShot store d.key r).toOption
+  return (← resumed.reply.toOption, v[2]!.readMasked .w64 true 0 32, snaps.map ObserveSnap.obsId)
+
+set_option maxRecDepth 65536 in
+theorem effect_observed : linkedTicket = some (42,40,[42]) := by decide +kernel
+
+#trjitt_verify_axioms effect_observed
+
+/-! The packed loop bodies and lease operation are part of the gate.
+    Check the actual register and edge bindings as well as the arithmetic. -/
+
+open IncineratorFastInline in
+theorem lease_pop_eval (m : UInt64) (nz : m ≠ 0) :
+    (do
+      let bit ← evalAlu .ctz64 m m
+      let prev ← evalAlu .sub64 m 1
+      let rest ← evalAlu .and64 m prev
+      return (bit,rest)) = some ((popFreeBitBlsr m).1.toUInt64, (popFreeBitBlsr m).2) ∧
+    testBit m (ctz64 m) = true ∧ testBit (popFreeBitBlsr m).2 (ctz64 m) = false := by
+  obtain ⟨hit, clear, _⟩ := blsr_clears_ctz_and_preserves_others m nz
+  refine ⟨?_,hit,clear⟩
+  rw [IncineratorGc.evalAlu_ctz64]
+  rfl
+
+#trjitt_verify_axioms lease_pop_eval
+
+private def blockOps (fn : SinterFunc) (i : Nat) : List SinterSlot :=
+  ((fn.blockSlices.getD #[])[i]?).getD []
+
+set_option maxRecDepth 65536 in
+theorem packed_lease_pop :
+    let fn := runtimeFuncs[procAllocIdx.toNat]!
+    fn.getArgs fn.blocks[9]!.paramsOff fn.blocks[9]!.paramsCnt = some [13,14] ∧
+    (blockOps fn 9).take 5 = [.alu .ctz64 138 13 13,
+       .aluImm .sub64 139 13 1, .alu .and64 140 13 139,
+       .sliceStore .w64 141 heapViewId 9 140 15 offLease, .alu .or64 142 14 138] :=
+  by decide +kernel
+
+set_option maxRecDepth 65536 in
+/-- In both scans, the low count byte bounds the branch to the only
+    child load. The argument slab passes the loaded word to lazy drop.
+    Only the reserved zero-layout array tag selects the dynamic count.
+    Both back edges carry the count unchanged. -/
+theorem packed_scan_loops :
+    let r := runtimeFuncs[procResetIdx.toNat]!
+    let d := runtimeFuncs[procDrainDropsIdx.toNat]!
+    (blockOps r 4).take 2 = [.aluImm .lshr64 30 8 48, .aluImm .and64 31 30 255] ∧
+    (blockOps r 4).getLast? = some (.br 5 11 2 34) ∧
+    r.getArgs 11 5 = some [16,31,38,41,11] ∧
+    r.getArgs r.blocks[5]!.paramsOff r.blocks[5]!.paramsCnt = some [10,11] ∧
+    blockOps r 5 = [.observePt 30 12, .cmp .ult false 35 10 11, .brCond 35 6 13 0 7 13 0 12] ∧
+    blockOps r 6 = [.aluImm .shl64 36 10 3,.alu .add64 37 0 36,
+      .sliceLoad .w64 true 38 0 37 13 8,.call .i64 39 40 procDropLazyIdx 13 1 13,
+      .aluImm .add64 41 10 1,.br 5 14 2 40] ∧
+    (blockOps d 2).drop 4 = [.sliceLoad .w64 true 22 0 21 19 0,
+      .aluImm .lshr64 23 22 48,.aluImm .and64 24 23 255,
+      .aluImm .lshr64 25 22 32,.const64 .i64 26 65533,.cmp .eq false 27 25 26,
+      .brCond 27 3 6 0 4 6 3 19] ∧
+    blockOps d 3 = [.sliceLoad .w64 true 28 0 21 5 8, .aluImm .add64 29 21 16, .br 4 9 3 5] ∧
+    d.getArgs 6 10 = some [13,24,21,13,28,29,33,36,7,8] ∧
+    d.getArgs d.blocks[4]!.paramsOff d.blocks[4]!.paramsCnt = some [6,7,8] ∧
+    blockOps d 4 = [.observePt 61 9,.cmp .ult false 30 6 7,.brCond 30 5 12 0 6 12 0 9] ∧
+    blockOps d 5 = [.aluImm .shl64 31 6 3,.alu .add64 32 8 31,
+      .sliceLoad .w64 true 33 0 32 10 8,.call .i64 34 35 procDropLazyIdx 12 1 10,
+      .aluImm .add64 36 6 1,.br 4 13 3 35] := by decide +kernel
+
+#trjitt_verify_axioms packed_lease_pop
+#trjitt_verify_axioms packed_scan_loops
+
+/-- #tooth A blocked third allocation can only succeed if a pending last
+    drop is available. Neither the two-slot capacity nor the worklist
+    can wrap around the masked view. -/
+private def pressureTrial (release : Bool) : Option (UInt64 × UInt64) := do
+  let run := fun idx args (vs : Array ArenaView) => do
+    let (r,[h,w]) ← evalModulePredecoded 600 {allocatorModule with entryFunc := idx} args vs | none
+    return (r, #[{vs[0]! with bytes := ByteArray.mk ⟨h⟩}, {vs[1]! with bytes := ByteArray.mk ⟨w⟩}])
+  let (p,v) ← run procAllocIdx [1,0] (mkFreshHeapArenas 512 64)
+  let (_,v) ← run procAllocIdx [1,0] v
+  let (_,v) ← run procDropLazyIdx [if release then p else 1] v
+  let (q,v) ← run procAllocIdx [2,0] v
+  return (q,v[0]!.readMasked .w64 true 0 offDropSteps)
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 1600000 in
+theorem tooth_pressure :
+    pressureTrial true = some (384,1) ∧ pressureTrial false = none := by decide +kernel
+
+#trjitt_verify_axioms tooth_pressure
+
+/-- Compare the reference interpreter on the two linked entrypoints,
+    including the untouched worklist and scheduler bytes. -/
+private def sharedSample (idx : UInt16) : Option (UInt64 × Bool) := do
+  let x := packSplitHdr 0 41 1 1
+  let bs := (List.replicate 16 0 ++ [x,128,128] ++ List.replicate 15 0).flatMap wordBytes
+  let heap := { (mkFreshHeapArenas 256 64)[0]! with bytes := ByteArray.mk ⟨bs⟩ }
+  let views := #[heap,heap,heap]
+  let some (.returned r v []) := evalModule 10 {allocatorModule with entryFunc := idx} [128] views
+    | none
+  return (r,v.toList.map (fun a => a.bytes.data.toList) == [bs,bs,bs])
+
+set_option maxRecDepth 65536 in
+theorem shared_interpreter :
+    sharedSample procDupIdx = some (128,true) ∧
+    sharedSample procDropLazyIdx = some (0,true) := by decide +kernel
+
+#trjitt_verify_axioms shared_interpreter
+
+end Sinter.Runtime
