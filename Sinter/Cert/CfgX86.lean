@@ -1,0 +1,336 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Cert.CfgX86Steps
+
+/-! # Checking scalar paths against executable x86 memory -/
+
+set_option autoImplicit false
+set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
+namespace Sinter.Cert.Cfg.X
+open Sinter.Ir Sinter.Backend Compositional ZellicX86
+open Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
+
+/-- Every byte must be executable and mapped at its actual address. -/
+def loaded (code : ByteArray) (pc : Addr) (bs : List Byte) : Bool :=
+  let s := x64CallEntry code []
+  (List.range bs.length).all fun i =>
+    (pc.add i).canonical prof.feat.la57 &&
+    (s.proc.mm.mem.check prof.feat s.cpu.pkru .fetch (pc.add i)).isNone &&
+    decide (bs[i]? = some (s.proc.mm.mem.readByte (pc.add i)))
+
+structure Ready (code : ByteArray) (s : State) (pc : Addr) : Prop where
+  rip : s.cpu.rip = pc
+  mem : s.proc.mm.mem = (x64CallEntry code []).proc.mm.mem
+  pk : s.cpu.pkru = 0
+  tf : s.cpu.rflags.tf = false
+  ac : s.cpu.rflags.ac = false
+  sh : s.thread.shstk = none
+  sp : s.cpu.gpr.rsp = 0x11ff8
+  bp : s.cpu.gpr.rbp = (x64CallEntry code []).cpu.gpr.rbp
+
+variable {code : ByteArray} {pc : Addr} {s t : State}
+
+theorem Ready.bytes (h : Ready code s pc) {bs : List Byte} (ok : loaded code pc bs = true) :
+    BytesAt prof.feat s s.cpu.rip bs := by
+  intro i hi
+  have a := List.all_eq_true.mp ok i (List.mem_range.mpr hi)
+  simp only [Bool.and_eq_true,decide_eq_true_eq,List.getElem?_eq_getElem hi,
+    Option.some.injEq] at a
+  rw [h.rip,h.mem,h.pk]
+  exact ⟨a.1.1,a.1.2,a.2.symm⟩
+
+theorem Ready.next (h : Ready code s pc) {p : Addr} {g : Gprs}
+    (q : StateAt s t p g) (hs : g.get rsp = s.cpu.gpr.get rsp)
+    (hb : g.get rbp = s.cpu.gpr.get rbp) : Ready code t p :=
+  ⟨q.rip_eq,by rw [q.proc_eq,h.mem],q.pkru_eq.trans h.pk,q.tf_false,q.ac_eq.trans h.ac,
+    by rw [q.thread_eq,h.sh], by rw [q.gprs_eq]; exact hs.trans h.sp,
+    by rw [q.gprs_eq]; exact hb.trans h.bp⟩
+
+def file (s : State) : File := fun r => UInt64.ofBitVec (s.cpu.gpr.get r)
+
+def shiftOp (left : Bool) : X64ShiftOp := if left then .shl else .shr
+def shiftIR (left : Bool) : AluOp := if left then .shl64 else .lshr64
+
+theorem shift_sound (left : Bool) (x y : UInt64) :
+    UInt64.ofBitVec (evalX64Shift (shiftOp left) x.toBitVec (y.toNat % 64)) =
+      (evalAlu (shiftIR left) x y).getD 0 := by
+  have mask : ((y &&& 63).toBitVec % 64#64).toNat = y.toNat % 64 := by
+    rw [BitVec.toNat_umod]
+    change (y &&& 63).toNat % 64 = _
+    rw [UInt64.toNat_and,show (63:UInt64).toNat = 2^6-1 from rfl,Nat.and_two_pow_sub_one_eq_mod]
+    exact Nat.mod_mod ..
+  apply UInt64.eq_of_toBitVec_eq
+  cases left
+  · change x.toBitVec >>> (y.toNat % 64) = (x >>> (y &&& 63)).toBitVec
+    rw [UInt64.toBitVec_shiftRight,← mask]
+    rfl
+  · change x.toBitVec <<< (y.toNat % 64) = (x <<< (y &&& 63)).toBitVec
+    rw [UInt64.toBitVec_shiftLeft,← mask]
+    rfl
+
+inductive Data where
+  | cl (left : Bool)
+  | si (left : Bool) (n : UInt64) (byte : UInt8)
+  | mov (r : Reg)
+  | li (x : UInt64)
+  | li32 (x : UInt32)
+  | zero
+  | dec (r : Reg)
+  | addOffset (r : Reg) (k : Int32)
+  | rr (op : X64AluOp) (r : Reg)
+  | ri (op : X64AluOp) (k : Int32)
+
+def Data.bytes (d : Reg) : Data → List Byte
+  | .cl l => shift64cl (shiftOp l) d
+  | .si l _ b => shift64imm (shiftOp l) d b
+  | .mov r => mov64rr d r
+  | .li x => mov64ri d x
+  | .li32 x => mov32ri d x
+  | .zero => alu32rr .xor d d
+  | .dec r => lea64Disp d r (-1)
+  | .addOffset r k => lea64Disp d r k
+  | .rr op r => alu64rr op d r
+  | .ri op k => alu64ri32 op d k
+
+def Data.valid : Data → Bool
+  | .si _ n b => decide (b.toNat % 64 = n.toNat % 64)
+  | .rr op _ | .ri op _ => decide (op ≠ .cmp)
+  | _ => true
+
+def bin : X64AluOp → AluOp
+  | .add => .add64
+  | .sub => .sub64
+  | .and => .and64
+  | .or => .or64
+  | .xor => .xor64
+  | .cmp => .sub64
+
+def ext (k : Int32) := UInt64.ofBitVec (k.toBitVec.signExtend 64)
+
+def Data.term (x : Bank) (d : Reg) : Data → Option Term
+  | .cl l => do return .bin (shiftIR l) (← x d) (← x rcx)
+  | .si l n _ => (x d).map fun e => .bin (shiftIR l) e (.lit n)
+  | .mov r => x r
+  | .li n => some (.lit n)
+  | .li32 n => some (.lit n.toUInt64)
+  | .zero => some (.lit 0)
+  | .dec r => (x r).map fun e => .bin .sub64 e (.lit 1)
+  | .addOffset r k => (x r).map fun e => .bin .add64 e (.lit (ext k))
+  | .rr op r => do return .bin (bin op) (← x d) (← x r)
+  | .ri op k => (x d).map fun e => .bin (bin op) e (.lit (ext k))
+
+def Data.value (g : Gprs) (d : Reg) : Data → BitVec 64
+  | .cl l => evalX64Shift (shiftOp l) (g.get d) ((g.get rcx).toNat % 64)
+  | .si l n _ => evalX64Shift (shiftOp l) (g.get d) (n.toNat % 64)
+  | .mov r => g.get r
+  | .li n => n.toBitVec
+  | .li32 n => n.toUInt64.toBitVec
+  | .zero => 0
+  | .dec r => g.get r + (-1 : Int32).toBitVec.signExtend 64
+  | .addOffset r k => g.get r + (ext k).toBitVec
+  | .rr op r => evalX64Alu op (g.get d) (g.get r)
+  | .ri op k => evalX64Alu op (g.get d) (ext k).toBitVec
+
+theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {d : Reg} {i : Data}
+    (h : Holds ρ x (file s)) (ok : i.valid = true) (eq : i.term x d = some e) :
+    UInt64.ofBitVec (i.value s.cpu.gpr d) = e.val ρ := by
+  cases i with
+  | cl l =>
+    simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
+    obtain ⟨z,hz,y,hy,he⟩ := eq
+    cases he
+    rw [Term.val,← h _ _ hz,← h _ _ hy]
+    exact shift_sound l (file s d) (file s rcx)
+  | si l n b =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    rw [Term.val,← h _ _ hz]
+    exact shift_sound l (file s d) n
+  | mov => exact h _ _ eq
+  | li | li32 | zero => cases eq; rfl
+  | dec r =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    change UInt64.ofBitVec _ = z.val ρ - 1
+    rw [← h _ _ hz]
+    apply UInt64.eq_of_toBitVec_eq
+    change s.cpu.gpr.get r + (-1 : Int32).toBitVec.signExtend 64 = s.cpu.gpr.get r - 1
+    rw [BitVec.sub_eq_add_neg]
+    rfl
+  | addOffset r k =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    change UInt64.ofBitVec _ = z.val ρ + ext k
+    rw [← h _ _ hz]
+    rfl
+  | rr op r =>
+    simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
+    obtain ⟨z,hz,y,hy,he⟩ := eq
+    cases he
+    rw [Term.val,← h _ _ hz,← h _ _ hy]
+    cases op <;> first | rfl | contradiction
+  | ri op k =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    rw [Term.val,← h _ _ hz]
+    cases op <;> first | rfl | contradiction
+
+theorem Data.run (d : Reg) (i : Data) (tf : s.cpu.rflags.tf = false) (ok : i.valid = true)
+    (bs : BytesAt prof.feat s s.cpu.rip (i.bytes d)) :
+    Update s (i.bytes d) d (i.value s.cpu.gpr d) := by
+  cases i with
+  | cl l =>
+    have eq : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 = (s.cpu.gpr.get rcx).toNat % 64 := by
+      rw [BitVec.toNat_setWidth]
+      omega
+    dsimp only [Data.value]
+    rw [← eq]
+    exact byCL tf (shiftOp l) d bs
+  | si l n b =>
+    dsimp only [Data.value]
+    rw [← (of_decide_eq_true ok : b.toNat % 64 = n.toNat % 64)]
+    exact byImm tf (shiftOp l) d b bs
+  | mov r => exact move tf d r bs
+  | li x => exact literal tf d x bs
+  | li32 x => exact small tf d x bs
+  | zero => exact clear tf d bs
+  | dec r => exact lea tf d r (-1) bs
+  | addOffset r k => exact lea tf d r k bs
+  | rr op r => exact binary tf op (of_decide_eq_true ok) d r bs
+  | ri op k => exact immediate tf op (of_decide_eq_true ok) d k bs
+
+inductive Ins where
+  | set (d : Reg) (i : Data)
+  | go (off : Rel)
+  | branchZero (r : Reg) (nz taken : Bool) (off : Rel)
+
+def ccOf (nz : Bool) : X64Cond := if nz then .ne else .e
+
+theorem checked {α : Type} {pred : Prop} [Decidable pred] {x y : α}
+    (h : (if pred then some x else none) = some y) : pred ∧ x = y := by
+  by_cases hp : pred <;> simp [hp] at h
+  exact ⟨hp,h⟩
+
+def step (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
+  | .set d i =>
+    if d ≠ rsp ∧ d ≠ rbp ∧ i.valid = true ∧ loaded code u.addr (i.bytes d) = true then
+      some ⟨u.addr.add (i.bytes d).length,writes u.bank d (i.term u.bank d)⟩
+    else none
+  | .go off =>
+    let dst := u.addr.add (jmp off).length + delta off
+    if loaded code u.addr (jmp off) && dst.canonical prof.feat.la57 then some ⟨dst,u.bank⟩
+    else none
+  | .branchZero r nz taken off =>
+    let b := jcc (ccOf nz) off
+    let next := (u.addr.add 3).add b.length
+    let dst := next + delta off
+    if checksGuard u.bank r (if taken then nz else !nz) c &&
+        loaded code u.addr (test64rr r r) && loaded code (u.addr.add 3) b &&
+        dst.canonical prof.feat.la57 then
+      some ⟨if taken then dst else next,u.bank⟩
+    else none
+
+def isa : ISA Ins where
+  base := 0x20000
+  args := inputs [(6,0),(2,1),(1,2),(8,3),(9,4)]
+  step := step
+  ret := fun code pc => loaded code pc ret
+
+abbrev Stream := State × Nat
+
+def Reach (o : Oracle) (s t : Stream) : Prop :=
+  ∃ n, runX64Steps prof o n s.1 s.2 = some t
+
+theorem trans {o : Oracle} {a b c : Stream} (h : Reach o a b) (j : Reach o b c) : Reach o a c := by
+  obtain ⟨n,hn⟩ := h
+  obtain ⟨m,hm⟩ := j
+  refine ⟨n+m,?_⟩
+  rw [runX64Steps_add,hn]
+  exact hm
+
+theorem one {P : State → Prop} (h : One s P) (o : Oracle) (k : Nat) :
+    ∃ t, Reach o (s,k) t ∧ P t.1 := by
+  obtain ⟨t,i,hr,hp⟩ := h o k
+  exact ⟨(t,i),⟨1,hr⟩,hp⟩
+
+private theorem cond_eq {r : Reg} {nz taken : Bool}
+    (flag : t.cpu.rflags.zf = (s.cpu.gpr.get r == 0))
+    (value : (file s r != 0) = if taken then nz else !nz) :
+    { t.cpu.rflags with rf := false }.cond (ccOf nz).code = taken := by
+  have v : (!(s.cpu.gpr.get r == 0)) = (if taken then nz else !nz) := value
+  cases nz <;> cases taken <;>
+    simp [ccOf,X64Cond.code,Rflags.cond,flag] at v ⊢ <;> simp_all
+
+theorem advance (o : Oracle) {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {ρ : Values}
+    (h : Ready code p.1 u.addr) (hc : Enabled ρ c) (hg : Holds ρ u.bank (file p.1))
+    (ok : step code c u i = some v) :
+    ∃ q, Reach o p q ∧ Ready code q.1 v.addr ∧ Holds ρ v.bank (file q.1) := by
+  cases i with
+  | set d i =>
+    dsimp only [step] at ok
+    obtain ⟨⟨hs,hb,valid,bs⟩,rfl⟩ := checked ok
+    obtain ⟨q,rq,g⟩ := one (i.run d h.tf valid (h.bytes bs)) o p.2
+    rw [h.rip] at g
+    refine ⟨q,rq,h.next g (gprs_get_set_ne _ hs _)
+      (gprs_get_set_ne _ hb _),hg.write ?_ ?_⟩
+    · intro e he
+      unfold file
+      rw [g.gprs_eq,gprs_get_set_self]
+      exact Data.sound hg valid he
+    · intro r ne
+      unfold file
+      rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
+  | go off =>
+    dsimp only [step] at ok
+    obtain ⟨cond,rfl⟩ := checked ok
+    obtain ⟨bs,can⟩ := Bool.and_eq_true_iff.mp cond
+    rw [← h.rip] at can
+    obtain ⟨q,rq,g⟩ := one (branch h.tf off (h.bytes bs) can) o p.2
+    rw [h.rip] at g
+    refine ⟨q,rq,h.next g rfl rfl,?_⟩
+    unfold file
+    rw [g.gprs_eq]
+    exact hg
+  | branchZero r nz taken off =>
+    dsimp only [step] at ok
+    obtain ⟨cond,rfl⟩ := checked ok
+    simp only [Bool.and_eq_true] at cond
+    obtain ⟨⟨⟨test,bs⟩,jb⟩,can⟩ := cond
+    obtain ⟨w,rw',gw,flag⟩ := one (testReg h.tf r (h.bytes bs)) o p.2
+    rw [h.rip] at gw
+    have hw := h.next gw rfl rfl
+    rw [← hw.rip] at can
+    obtain ⟨q,rq,g⟩ := one (conditional hw.tf (ccOf nz) off (hw.bytes jb) can) o w.2
+    rw [cond_eq (nz := nz) (taken := taken) flag (hg.test hc test),hw.rip] at g
+    refine ⟨q,trans rw' rq,hw.next g rfl rfl,?_⟩
+    unfold file
+    rw [g.gprs_eq,gw.gprs_eq]
+    exact hg
+
+def End (s : State) (v : UInt64) := s.cpu.rip = 0x100 ∧
+  s.cpu.gpr.rsp = 0x12000 ∧ s.cpu.gpr.rax = v.toBitVec
+
+def machine (code : ByteArray) (o : Oracle) : Semantics isa code Stream where
+  entry := fun args => (x64CallEntry code args,0)
+  reach := Reach o
+  refl := fun _ => ⟨0,rfl⟩
+  trans := trans
+  ready := fun s => Ready code s.1
+  file := fun s => file s.1
+  final := fun s => End s.1
+  start := by
+    intro args _
+    refine ⟨⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩,?_⟩
+    intro r e he
+    obtain ⟨x,hx,rfl⟩ := Option.map_eq_some_iff.mp he
+    have mem := lookup_mem hx
+    change (r,x) ∈ ([(6,0),(2,1),(1,2),(8,3),(9,4)] : List (Reg × VReg)) at mem
+    simp only [List.mem_cons,List.not_mem_nil,or_false,Prod.mk.injEq] at mem
+    rcases mem with (⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩) <;> rfl
+  advance := advance o
+  finish := by
+    intro p pc h ok
+    exact one (returnToCaller h.tf code (h.bytes ok) h.mem h.sp h.pk h.ac h.sh) o p.2
+
+#trjitt_verify_axioms Data.run
+#trjitt_verify_axioms Data.sound
+#trjitt_verify_axioms advance
+#trjitt_verify_axioms machine
+
+end Sinter.Cert.Cfg.X

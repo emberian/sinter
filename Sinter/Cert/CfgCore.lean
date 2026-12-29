@@ -1,0 +1,516 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Cert.NativeIsaSim
+
+/-!
+# Translation validation for scalar control flow
+
+A certificate is a finite graph. A vertex names an SSA instruction, a native
+address and the values available there. Arcs describe *instruction encodings*.
+The validator checks both arms, including the destination of every jump.
+It forgets intermediate expressions at the next vertex. Consequently a cycle
+needs one finite check, independent of the input and the number of iterations.
+-/
+
+set_option autoImplicit false
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+namespace Sinter.Cert.Cfg
+open Sinter.Ir Sinter.Backend Compositional ZellicX86
+
+inductive Term where
+  | var (r : VReg)
+  | lit (v : UInt64)
+  | bin (op : AluOp) (x y : Term)
+  | cmp (cc : CmpCond) (w : Bool) (x y : Term)
+  deriving DecidableEq
+
+abbrev Values := VReg → UInt64
+
+def Term.val (ρ : Values) : Term → UInt64
+  | .var r => ρ r
+  | .lit x => x
+  | .bin op x y => (evalAlu op (x.val ρ) (y.val ρ)).getD 0
+  | .cmp cc w x y => evalCmp cc w (x.val ρ) (y.val ρ)
+
+/-- Parallel substitution. All right hand sides read the old register file. -/
+abbrev Subst := VReg → Term
+
+def put (σ : Subst) (d : VReg) (e : Term) : Subst := fun r => if d = r then e else σ r
+
+def rename (σ : Subst) (formals : List VReg) (es : List Term) : Subst :=
+  (formals.zip es).foldl (fun t p => put t p.1 p.2) σ
+
+def Models (ρ : Values) (σ : Subst) (regs : Array UInt64) :=
+  ∀ r, rdReg regs r = (σ r).val ρ
+
+theorem Models.write {ρ : Values} {σ : Subst} {regs : Array UInt64}
+    (h : Models ρ σ regs) (d : VReg) (e : Term) (hd : d.toNat < regs.size) :
+    Models ρ (put σ d e) (wrReg regs d (e.val ρ)) := by
+  intro r
+  unfold put
+  split
+  · subst r
+    exact rdRegAt_wrRegAt_self _ _ _ hd
+  · rename_i hn
+    exact (rdRegAt_wrRegAt_ne regs hn _).trans (h r)
+
+theorem Models.bind {ρ : Values} {σ : Subst} {regs : Array UInt64}
+    (h : Models ρ σ regs) (fs : List VReg) (es : List Term)
+    (hd : ∀ r ∈ fs, r.toNat < regs.size) :
+    let rs := bindParams regs fs (es.map (Term.val ρ))
+    rs.size = regs.size ∧ Models ρ (rename σ fs es) rs := by
+  induction fs generalizing σ regs es with
+  | nil => exact ⟨rfl,h⟩
+  | cons f fs ih =>
+    cases es with
+    | nil => exact ⟨rfl,h⟩
+    | cons e es =>
+      have sz : (wrReg regs f (e.val ρ)).size = regs.size := wrRegAt_size ..
+      have a := ih (h.write f e (hd _ (by simp))) es (by
+        intro r hr
+        rw [sz]
+        exact hd r (by simp [hr]))
+      exact ⟨a.1.trans sz, a.2⟩
+
+structure Point where
+  block : UInt16
+  pc : UInt32
+  deriving DecidableEq
+
+inductive Dest where
+  | toPoint (p : Point) (σ : Subst)
+  | out (r : VReg)
+
+def jump (fn : SinterFunc) (t o : UInt16) (n : UInt8) : Option Dest :=
+  if h : t.toNat < fn.blocks.size then
+    let b := fn.blocks[t.toNat]
+    match fn.getArgs o n, fn.getArgs b.paramsOff b.paramsCnt with
+    | some xs, some fs =>
+      if fs.all (fun r => r.toNat < fn.numRegs.toNat) then
+        some (.toPoint ⟨t,b.startOp⟩ (rename .var fs (xs.map Term.var)))
+      else none
+    | _, _ => none
+  else none
+
+def assign (fn : SinterFunc) (p : Point) (d : VReg) (e : Term) : Option Dest :=
+  if d.toNat < fn.numRegs.toNat then
+    some (.toPoint ⟨p.block, p.pc+1⟩ (put .var d e))
+  else none
+
+def sext (v : UInt32) := UInt64.ofBitVec (v.toBitVec.signExtend 64)
+
+def allowed : AluOp → Bool
+  | .add64 | .sub64 | .and64 | .or64 | .xor64 | .shl64 | .lshr64 => true
+  | _ => false
+
+def target (fn : SinterFunc) (p : Point) (taken : Bool) : SinterSlot → Option Dest
+  | .const64 _ d v => assign fn p d (.lit v)
+  | .mov _ d a => assign fn p d (.var a)
+  | .alu op d a b =>
+    if allowed op then assign fn p d (.bin op (.var a) (.var b)) else none
+  | .aluImm op d a v =>
+    if allowed op then assign fn p d (.bin op (.var a) (.lit (sext v))) else none
+  | .cmp cc w d a b => assign fn p d (.cmp cc w (.var a) (.var b))
+  | .observePt .. => some (.toPoint ⟨p.block,p.pc+1⟩ .var)
+  | .br t o n _ => jump fn t o n
+  | .brCond _ t o n f q k _ => if taken then jump fn t o n else jump fn f q k
+  | .ret _ r _ => some (.out r)
+  | _ => none
+
+def test : SinterSlot → Option VReg
+  | .brCond c .. => some c
+  | _ => none
+
+def choose (ρ : Values) (sl : SinterSlot) : Bool := (test sl).any fun c => ρ c != 0
+
+structure Here (fn : SinterFunc) (p : Point) (st : ExecState) : Prop where
+  func : st.funcId = 0
+  block : st.blkId = p.block
+  pc : st.pc = p.pc
+  frames : st.frames = []
+  size : st.regs.size = fn.numRegs.toNat
+
+def Corresponds (fn : SinterFunc) (ρ : Values) (d : Dest) (z : Option StepOutcome) : Prop :=
+  match d, z with
+  | .out r, some (.returned v _ _) => v = ρ r
+  | .toPoint p σ, some (.next st) => Here fn p st ∧ Models ρ σ st.regs
+  | _, _ => False
+
+private def doJump (fn : SinterFunc) (st : ExecState) (t o : UInt16) (n : UInt8) :=
+  if h : t.toNat < fn.blocks.size then
+    let b := fn.blocks[t.toNat]
+    match fn.getArgs o n, fn.getArgs b.paramsOff b.paramsCnt with
+    | some xs, some fs =>
+      some (StepOutcome.next { st with
+        blkId := t, pc := b.startOp, regs := bindParams st.regs fs (xs.map (rdReg st.regs)),
+        regsHi := bindParamsHi st.regs.size st.regsHi fs (xs.map (rdReg st.regsHi)) })
+    | _, _ => none
+  else none
+
+private theorem jump_sound {fn : SinterFunc} {st : ExecState} {p : Point} {d : Dest}
+    (hs : Here fn p st) (t o : UInt16) (n : UInt8) (h : jump fn t o n = some d) :
+    Corresponds fn (rdReg st.regs) d (doJump fn st t o n) := by
+  unfold jump at h
+  unfold doJump
+  split at h <;> try contradiction
+  rename_i ht
+  rw [dite_eq_left ht]
+  dsimp only at h ⊢
+  split at h <;> try contradiction
+  rename_i xs fs hx hf
+  split at h <;> try contradiction
+  rename_i hb
+  cases h
+  have i : Models (rdReg st.regs) .var st.regs := fun _ => rfl
+  have a := i.bind fs (xs.map Term.var) (by simpa [hs.size] using hb)
+  simp only [List.map_map, show Term.val (rdReg st.regs) ∘ Term.var = rdReg st.regs from rfl] at a
+  exact ⟨⟨hs.func,rfl,rfl,hs.frames,a.1.trans hs.size⟩, a.2⟩
+
+private theorem assign_sound {fn : SinterFunc} {st : ExecState} {p : Point} {d : Dest}
+    (hs : Here fn p st) (dst : VReg) (e : Term) (hi : Array UInt64)
+    (h : assign fn p dst e = some d) :
+    Corresponds fn (rdReg st.regs) d (some (.next { st with
+      pc := st.pc + 1, regs := wrReg st.regs dst (e.val (rdReg st.regs)), regsHi := hi })) := by
+  unfold assign at h
+  split at h <;> try contradiction
+  rename_i hd
+  cases h
+  have i : Models (rdReg st.regs) .var st.regs := fun _ => rfl
+  exact ⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,
+    (wrRegAt_size ..).trans hs.size⟩, i.write dst e (hs.size.symm ▸ hd)⟩
+
+theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : SinterSlot}
+    {st : ExecState} {d : Dest} (hm : m.funcs[0]? = some fn)
+    (hs : Here fn p st) (hb : p.block.toNat < fn.blocks.size)
+    (hi : fn.getSlot? p.pc.toNat = some sl)
+    (ht : target fn p (choose (rdReg st.regs) sl) sl = some d) :
+    Corresponds fn (rdReg st.regs) d (stepState m st) := by
+  have hf : st.funcId.toNat < m.funcs.size := by
+    rw [hs.func]
+    exact (Array.getElem?_eq_some_iff.mp hm).choose
+  have he : m.funcs[st.funcId.toNat] = fn := by
+    have he : m.funcs[st.funcId.toNat]? = some fn := by rw [hs.func]; exact hm
+    exact (Array.getElem?_eq_some_iff.mp he).choose_spec
+  have hh : st.blkId.toNat < m.funcs[st.funcId.toNat].blocks.size := by
+    rw [he,hs.block]; exact hb
+  have slot : fn.getSlot? st.pc.toNat = some sl := hs.pc.symm ▸ hi
+  unfold stepState
+  rw [dite_eq_left hf, dite_eq_left hh, he, slot]
+  cases sl with
+  | const64 _ dst v =>
+    exact assign_sound hs dst (.lit v) (wrRegHi st.regs.size st.regsHi dst 0) ht
+  | mov _ dst a =>
+    exact assign_sound hs dst (.var a) (wrRegHi st.regs.size st.regsHi dst (rdReg st.regsHi a)) ht
+  | alu op dst a b =>
+    cases op <;> simp only [target, allowed, Bool.false_eq_true, ↓reduceIte,
+      reduceCtorEq] at ht <;> first | contradiction | exact assign_sound hs _ _ st.regsHi ht
+  | aluImm op dst a v =>
+    cases op <;> simp only [target, allowed, Bool.false_eq_true, ↓reduceIte,
+      reduceCtorEq] at ht <;> first | contradiction | exact assign_sound hs _ _ st.regsHi ht
+  | cmp cc w dst a b => exact assign_sound hs dst (.cmp cc w (.var a) (.var b)) st.regsHi ht
+  | observePt =>
+    simp only [target, Option.some.injEq] at ht
+    subst d
+    exact ⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,hs.size⟩, fun _ => rfl⟩
+  | br t o n _ => exact jump_sound hs t o n ht
+  | brCond c t o n f q k _ =>
+    dsimp only [target,choose,test,Option.any] at ht ⊢
+    cases hc : (rdReg st.regs c != 0) <;> simp only [hc, Bool.false_eq_true, ↓reduceIte] at ht ⊢
+    · exact jump_sound hs f q k ht
+    · exact jump_sound hs t o n ht
+  | ret =>
+    simp only [target, Option.some.injEq] at ht
+    subst d
+    dsimp only
+    rw [hs.frames]
+    rfl
+  | _ => simp [target] at ht
+
+#trjitt_verify_axioms target_sound
+
+/-! ## A finite check on instruction paths -/
+
+abbrev Bank := Reg → Option Term
+abbrev File := Reg → UInt64
+abbrev Guard := Option (VReg × Bool)
+
+def Holds (ρ : Values) (x : Bank) (g : File) :=
+  ∀ r e, x r = some e → g r = e.val ρ
+
+def Enabled (ρ : Values) : Guard → Prop
+  | none => True
+  | some (r,b) => (ρ r != 0) = b
+
+def writes (x : Bank) (d : Reg) (v : Option Term) : Bank :=
+  fun r => if r = d then v else x r
+
+theorem Holds.write {ρ : Values} {x : Bank} {g g' : File} {d : Reg} {v : Option Term}
+    (h : Holds ρ x g) (self : ∀ e, v = some e → g' d = e.val ρ)
+    (other : ∀ r, r ≠ d → g' r = g r) : Holds ρ (writes x d v) g' := by
+  intro r e eq
+  unfold writes at eq
+  split at eq
+  · subst r; exact self _ eq
+  · rename_i ne; exact (other r ne).trans (h r e eq)
+
+def checksGuard (x : Bank) (r : Reg) (nonzero : Bool) : Guard → Bool
+  | some (v,b) => decide (x r = some (.var v)) && b == nonzero
+  | none => false
+
+theorem Holds.test {ρ : Values} {x : Bank} {g : File} {r : Reg} {b : Bool} {c : Guard}
+    (h : Holds ρ x g) (hc : Enabled ρ c) (ok : checksGuard x r b c = true) :
+    (g r != 0) = b := by
+  cases c with
+  | none => contradiction
+  | some p =>
+    rcases p with ⟨v,i⟩
+    simp only [checksGuard,Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq] at ok
+    rw [h _ _ ok.1, ← ok.2]
+    exact hc
+
+structure Cursor where
+  addr : Addr
+  bank : Bank
+
+/-- The address, bytes, and symbolic input bank determine whether an instruction
+    can occur on the path. No runtime arguments enter this check. -/
+structure ISA (I : Type) where
+  base : Addr
+  args : Bank
+  step : ByteArray → Guard → Cursor → I → Option Cursor
+  ret : ByteArray → Addr → Bool
+
+structure Semantics {I : Type} (a : ISA I) (code : ByteArray) (S : Type) where
+  entry : List UInt64 → S
+  reach : S → S → Prop
+  refl : ∀ s, reach s s
+  trans : ∀ {s t u}, reach s t → reach t u → reach s u
+  ready : S → Addr → Prop
+  file : S → File
+  final : S → UInt64 → Prop
+  start : ∀ args, args.length ≤ 5 → ready (entry args) a.base ∧
+    Holds (fun r => args[r.toNat]?.getD 0) a.args (file (entry args))
+  advance : ∀ {s c u i v ρ}, ready s u.addr → Enabled ρ c → Holds ρ u.bank (file s) →
+    a.step code c u i = some v → ∃ t, reach s t ∧ ready t v.addr ∧ Holds ρ v.bank (file t)
+  finish : ∀ {s pc}, ready s pc → a.ret code pc = true → ∃ t, reach s t ∧ final t (file s 0)
+
+variable {I S : Type} {a : ISA I} {code : ByteArray}
+
+def walk (a : ISA I) (code : ByteArray) (c : Guard) : Cursor → List I → Option Cursor
+  | u, [] => some u
+  | u, i :: is => (a.step code c u i).bind fun v => walk a code c v is
+
+theorem walk_sound (M : Semantics a code S) {c : Guard} {s : S} {u v : Cursor}
+    {is : List I} {ρ : Values} (ok : walk a code c u is = some v)
+    (h : M.ready s u.addr) (hc : Enabled ρ c) (hg : Holds ρ u.bank (M.file s)) :
+    ∃ t, M.reach s t ∧ M.ready t v.addr ∧ Holds ρ v.bank (M.file t) := by
+  induction is generalizing u s with
+  | nil =>
+    cases ok
+    exact ⟨_,M.refl _,h,hg⟩
+  | cons i is ih =>
+    rw [walk,Option.bind_eq_some_iff] at ok
+    obtain ⟨w,one,tail⟩ := ok
+    obtain ⟨t,rt,ht,gt⟩ := M.advance h hc hg one
+    obtain ⟨z,rz,hz,gz⟩ := ih tail ht gt
+    exact ⟨_,M.trans rt rz,hz,gz⟩
+
+structure Node (I : Type) where
+  pos : Point
+  addr : Addr
+  live : List (Reg × VReg)
+  no : List I
+  yes : List I := no
+
+structure Graph (I : Type) where
+  prologue : List I
+  nodes : List (Node I)
+
+def inputs (live : List (Reg × VReg)) : Bank :=
+  fun r => (live.lookup r).map Term.var
+
+def matchesNode (p : Point) (σ : Subst) (v : Cursor) (n : Node I) : Bool :=
+  decide (p = n.pos) && v.addr == n.addr &&
+    n.live.all fun (r,x) => decide (v.bank r = some (σ x))
+
+def passes (a : ISA I) (code : ByteArray) (g : Graph I) (v : Cursor) : Dest → Bool
+  | .toPoint p σ => g.nodes.any (matchesNode p σ v)
+  | .out r => decide (v.bank 0 = some (.var r)) && a.ret code v.addr
+
+def checkArc (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n : Node I)
+    (sl : SinterSlot) (b : Bool) : Bool :=
+  let c := (test sl).map (·,b)
+  match target fn n.pos b sl, walk a code c ⟨n.addr,inputs n.live⟩ (if b then n.yes else n.no) with
+  | some d, some v => passes a code g v d
+  | _, _ => false
+
+def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n : Node I) :=
+  n.pos.block.toNat < fn.blocks.size &&
+    match fn.getSlot? n.pos.pc.toNat with
+    | some sl => checkArc a code g fn n sl false && checkArc a code g fn n sl true
+    | none => false
+
+def entryTerms (n : Nat) := (List.range n).map fun i => Term.var i.toUInt16
+
+def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
+  match m.funcs[0]? with
+  | none => false
+  | some fn =>
+    m.entryFunc == 0 && g.nodes.all (checkNode a code g fn) &&
+    match fn.blocks[0]?, walk a code none ⟨a.base,a.args⟩ g.prologue with
+    | some b, some v =>
+      match fn.getArgs b.paramsOff b.paramsCnt with
+      | some fs =>
+        fs.length ≤ 5 && fs.length == fn.arity.toNat &&
+        fs.all (fun f => f.toNat < fn.numRegs.toNat) &&
+        g.nodes.any (matchesNode ⟨0,b.startOp⟩ (rename (fun _ => .lit 0) fs (entryTerms fs.length)) v)
+      | none => false
+    | _, _ => false
+
+theorem lookup_mem {r : Reg} {x : VReg} {rs : List (Reg × VReg)}
+    (h : rs.lookup r = some x) : (r,x) ∈ rs := by
+  induction rs with
+  | nil => contradiction
+  | cons a rs ih =>
+    rcases a with ⟨k,v⟩
+    by_cases e : r = k
+    · subst k
+      simp [List.lookup] at h
+      simp [h]
+    · exact List.mem_cons_of_mem _ (ih (by simpa [List.lookup,beq_eq_false_iff_ne.mpr e] using h))
+
+theorem match_sound {p : Point} {σ : Subst} {v : Cursor} {n : Node I}
+    {ρ : Values} {regs : Array UInt64} {f : File}
+    (h : matchesNode p σ v n = true) (hρ : Models ρ σ regs) (hg : Holds ρ v.bank f) :
+    p = n.pos ∧ v.addr = n.addr ∧ Holds (rdReg regs) (inputs n.live) f := by
+  simp only [matchesNode, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,List.all_eq_true] at h
+  refine ⟨h.1.1,h.1.2,?_⟩
+  intro r e he
+  unfold inputs at he
+  obtain ⟨x,hx,rfl⟩ := Option.map_eq_some_iff.mp he
+  have hm := h.2 (r,x) (lookup_mem hx)
+  exact (hg _ _ hm).trans (hρ x).symm
+
+private theorem checkArc_sound (M : Semantics a code S) {g : Graph I} {fn : SinterFunc}
+    {n : Node I} {s : S} {sl : SinterSlot} {ρ : Values}
+    (arc : checkArc a code g fn n sl (choose ρ sl) = true)
+    (ready : M.ready s n.addr) (values : Holds ρ (inputs n.live) (M.file s)) :
+    ∃ d v t, target fn n.pos (choose ρ sl) sl = some d ∧ passes a code g v d = true ∧
+      M.reach s t ∧ M.ready t v.addr ∧ Holds ρ v.bank (M.file t) := by
+  have hc : Enabled ρ ((test sl).map (·, choose ρ sl)) := by
+    unfold choose
+    cases test sl <;> first | trivial | rfl
+  unfold checkArc at arc
+  dsimp only at arc
+  split at arc <;> try contradiction
+  rename_i d v hd hv
+  obtain ⟨t,ht⟩ := walk_sound M hv ready hc values
+  exact ⟨d,v,t,hd,arc,ht⟩
+
+theorem simulate_steps (M : Semantics a code S) {g : Graph I} {m : SinterModule}
+    {fn : SinterFunc} (hm : m.funcs[0]? = some fn)
+    (hall : ∀ n ∈ g.nodes, checkNode a code g fn n = true)
+    {fuel : Nat} {st : ExecState} {s : S} {n : Node I} {v : UInt64}
+    {ar : Array ArenaView} {sn : List ObserveSnap}
+    (hn : n ∈ g.nodes) (hs : Here fn n.pos st)
+    (h : M.ready s n.addr) (hg : Holds (rdReg st.regs) (inputs n.live) (M.file s))
+    (ev : runSteps fuel m st = some (.returned v ar sn)) :
+    ∃ t, M.reach s t ∧ M.final t v := by
+  induction fuel generalizing n st s with
+  | zero => contradiction
+  | succ k ih =>
+    have ck := hall n hn
+    simp only [checkNode, Bool.and_eq_true,decide_eq_true_eq] at ck
+    obtain ⟨hb,ck⟩ := ck
+    split at ck <;> try contradiction
+    rename_i sl hi
+    have arc : checkArc a code g fn n sl (choose (rdReg st.regs) sl) = true := by
+      cases choose (rdReg st.regs) sl
+      · exact (Bool.and_eq_true_iff.mp ck).1
+      · exact (Bool.and_eq_true_iff.mp ck).2
+    obtain ⟨d,w,t,hd,hp,rt,ht,gt⟩ := checkArc_sound M arc h hg
+    have cor := target_sound hm hs hb hi hd
+    rw [runSteps] at ev
+    cases hstep : stepState m st with
+    | none => rw [hstep] at ev; contradiction
+    | some z =>
+      rw [hstep] at ev cor
+      cases z with
+      | trapped => cases ev
+      | returned rv ar' sn' =>
+        cases ev
+        cases d with
+        | toPoint => contradiction
+        | out x =>
+          simp only [passes,Bool.and_eq_true,decide_eq_true_eq] at hp
+          obtain ⟨u,ru,ret⟩ := M.finish ht hp.2
+          rw [gt _ _ hp.1] at ret
+          exact ⟨_,M.trans rt ru, (show _ = rdReg st.regs x from cor).symm ▸ ret⟩
+      | next st' =>
+        cases d with
+        | out => contradiction
+        | toPoint p σ =>
+          obtain ⟨n',hn',hm'⟩ := List.any_eq_true.mp hp
+          change Here fn p st' ∧ Models (rdReg st.regs) σ st'.regs at cor
+          obtain ⟨eq,ea,ga⟩ := match_sound hm' cor.2 gt
+          obtain ⟨u,ru,hu⟩ := ih hn' (eq ▸ cor.1) (ea ▸ ht) ga ev
+          exact ⟨_,M.trans rt ru,hu⟩
+
+private theorem entryTerms_val (args : List UInt64) (h : args.length ≤ 5) :
+    (entryTerms args.length).map (Term.val (fun r => args[r.toNat]?.getD 0)) = args := by
+  match args with
+  | [] | [_] | [_,_] | [_,_,_] | [_,_,_,_] | [_,_,_,_,_] => rfl
+  | _::_::_::_::_::_::_ => simp at h
+
+private theorem emptyModels (ρ : Values) (n : Nat) :
+    Models ρ (fun _ => .lit 0) (Array.replicate n 0) := by
+  intro r
+  simp [rdReg,Term.val]
+
+theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
+    (ok : supportedCfgFragment a code g m = true)
+    {args : List UInt64} {fuel : Nat} {v : UInt64} {ar : Array ArenaView} {sn : List ObserveSnap}
+    (ev : evalModule fuel m args #[] = some (.returned v ar sn)) :
+    ∃ t, M.reach (M.entry args) t ∧ M.final t v := by
+  unfold supportedCfgFragment at ok
+  split at ok <;> try contradiction
+  rename_i fn hm
+  simp only [Bool.and_eq_true,beq_iff_eq] at ok
+  obtain ⟨⟨he,hall⟩,ok⟩ := ok
+  split at ok <;> try contradiction
+  rename_i b w hb hw
+  split at ok <;> try contradiction
+  rename_i fs hf
+  simp only [Bool.and_eq_true,List.all_eq_true,List.any_eq_true,decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨h5,_⟩,bounds⟩,n,hn,hmatch⟩ := ok
+  obtain ⟨h0,hfn⟩ := Array.getElem?_eq_some_iff.mp hm
+  obtain ⟨h1,heq⟩ := Array.getElem?_eq_some_iff.mp hb
+  unfold evalModule at ev
+  rw [he] at ev
+  simp only [show (0 : UInt16).toNat = 0 from rfl,dite_eq_left h0,hfn,dite_eq_left h1,
+    heq,hf] at ev
+  split at ev <;> try contradiction
+  rename_i hlen
+  have len := beq_iff_eq.mp hlen
+  let ρ : Values := fun r => args[r.toNat]?.getD 0
+  have bd : args.length ≤ 5 := len ▸ h5
+  obtain ⟨hr,hg⟩ := M.start args bd
+  obtain ⟨s,rs,hs,gs⟩ := walk_sound M hw hr (by trivial) hg
+  have hbind := (emptyModels ρ fn.numRegs.toNat).bind fs (entryTerms fs.length) (by simpa using bounds)
+  have init : (entryTerms fs.length).map (Term.val ρ) = args := by
+    rw [len]; exact entryTerms_val args bd
+  rw [init] at hbind
+  obtain ⟨ep,ea,ga⟩ := match_sound hmatch hbind.2 gs
+  have epos := congrArg Point.block ep
+  have epc := congrArg Point.pc ep
+  obtain ⟨t,rt,ht⟩ := simulate_steps M hm (List.all_eq_true.mp hall) hn
+    (st := { funcId := 0, blkId := 0, pc := b.startOp, frames := [], snaps := [], arenas := #[],
+             regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
+    ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
+  exact ⟨_,M.trans rs rt,ht⟩
+
+#trjitt_verify_axioms walk_sound
+#trjitt_verify_axioms simulate_steps
+#trjitt_verify_axioms simulate
+
+end Sinter.Cert.Cfg
