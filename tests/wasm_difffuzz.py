@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """
 Step 2 Deterministic & Random WebAssembly 2.0 (`wasm32` + `simd128` + `tail-call`)
 Generator & 10,000+ Module Differential Fuzz Harness against `wasmtime` / `mach-emit-step2`.

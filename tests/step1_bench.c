@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Step 1 Native Gate & Callgrind Harness for libmach_step1.{so,dylib}
  *
  * Tests BOTH self-hosted MachSSA passes compiled into standalone zero-C native code:

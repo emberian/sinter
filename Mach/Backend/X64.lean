@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Backend.RegAlloc
 import Mach.Isa.FloatSimd
 import ZellicX86.Spec.Step

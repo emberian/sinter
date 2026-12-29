@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Mach 1 kHz Multi-Vat, 50,000-Node SoA Scene, 32-Way COW Fork, Vulkan 1.3 GLCompute
 // SPIR-V 1.6 Rasterizer & < 15 us Bounded-Slack Cross-ISA Live Teleportation Harness

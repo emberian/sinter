@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * clang -std=c11 -O3 -pthread tests/incinerator_bench.c -o bench [-ldl]
  * ./bench LIB check
  * ./bench LIB tree|map|cycles|sweep|dag incin|fresh|malloc|mi|atomic [MIMALLOC_LIB]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 #version 460
 
 // Mach 1 kHz UI GLCompute Fine Tile Rasterizer with Non-Occludable Trusted System Chrome (SPIR-V 1.6).

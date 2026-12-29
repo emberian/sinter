@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // #![no_std] WebAssembly 2.0 + SIMD128 BLAKE3 4-Way & Single-Block Compression Kernel
 // Compile: rustc --edition 2021 --target wasm32-unknown-unknown -C opt-level=3 \
 //          -C target-feature=+simd128,+tail-call --crate-type cdylib blake3_simd.rs -o blake3_simd.wasm

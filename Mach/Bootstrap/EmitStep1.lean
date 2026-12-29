@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Bootstrap.Step1Kernels
 
 /-!
@@ -134,7 +134,7 @@ private def renderCertLean (x64Code : ByteArray) (x64Wit : X64.X64ModWitness)
   let x64Off1 := x64Wit.funcs[1]!.entryOff
   let armOff0 := armWit.funcs[0]!.entryOff
   let armOff1 := armWit.funcs[1]!.entryOff
-  "/- SPDX-License-Identifier: Apache-2.0 -/\n" ++
+  "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
   "import Mach.Bootstrap.Step1Kernels\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 131072\n" ++

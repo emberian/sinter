@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.AxiomGate
 import ZellicX86.Spec.Step
 import ZellicX86.Spec.Float

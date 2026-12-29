@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Single-header C11 host for the four Mach procedures. Use on little-endian
  * 64-bit POSIX with _POSIX_C_SOURCE >= 200809L. Each attached thread owns
  * one vat and its segments. Keep the participant set fixed until join.

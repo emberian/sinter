@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // #![no_std] WebAssembly 2.0 + SIMD128 SoA Flexbox 2D Layout Kernel
 // Solves flex-grow / flex-shrink / min-max clamping & cumulative child offsets across 4-wide f32x4 lanes.
 #![no_std]

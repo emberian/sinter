@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Frontend.Wasm
 import Mach.Cert.CheckNative
 import Mach.Object.Elf64Host
@@ -495,7 +495,7 @@ def renderStep2CertLean (mod : MachModule)
     ", size := " ++ toString (nextOff - off) ++ " }") ++ "]"
   let machoExStr := "[" ++ String.intercalate ", " ((List.range nf).map fun fi =>
     "{ name := \"" ++ mod.funcs[fi]!.name ++ "\", codeOff := " ++ toString armWit.funcs[fi]!.entryOff ++ " }") ++ "]"
-  "/- SPDX-License-Identifier: Apache-2.0 -/\n" ++
+  "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
   "import Mach.Bootstrap.EmitStep2\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 131072\n" ++

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Step 2 Native Gate, Callgrind Tier-1 Speed, & Tier-2 Throughput Harness
  * for libmach_step2.{so,dylib}
  *

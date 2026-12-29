@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Interleaved In-Process Benchmark: Mach Tier-2 (`AEGraph` + `checkNativeModuleX64`)
  * vs Wasmtime v52.0.1 Cranelift `-O3` (`WASMTIME_OPT_LEVEL_SPEED`) on real `#![no_std]`
  * Rust `wasm32-unknown-unknown +simd128,+tail-call` kernels!
