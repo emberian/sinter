@@ -6,10 +6,12 @@ import Sinter.Opt.AeGraph
 import Sinter.Opt.AeGraphValSound
 import Sinter.Opt.SsaDce
 import Sinter.Opt.SsaDceTest
+import Sinter.Opt.SsaSpillSplitTest
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.MachO64Host
 import Sinter.Backend.RegAlloc
+import Sinter.Backend.TreeScanTest
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
 import Sinter.Cert.CheckNative
@@ -48,6 +50,7 @@ import Sinter.Frontend.ExecutableChecks
 import Sinter.Perceus.Anf
 import Sinter.Perceus.AnfLoopChecks
 import Sinter.Perceus.TaggedWord
+import Sinter.Perceus.PapReuseTest
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.TailModMonoid
 import Sinter.Perceus.TailModMonoidTest

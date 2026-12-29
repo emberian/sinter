@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Object.Elf64Host
+import ZellicX86.Spec.Decode.Decode
 
 /-! Freestanding Linux x86-64 executables. One file-backed RX mapping and
     an explicit non-executable stack. Position-independent certified code
@@ -121,11 +122,12 @@ private def callText (off : Nat) : Part :=
 
 -- mmap(NULL, capacity, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
 -- The kernel zeroes fresh anonymous pages, including the control block.
+-- Linux x86-64 syscall errors lie in [-4095, -1], i.e. unsigned rax > -4096 (0xfffffffffffff000).
 private def arena (disp : UInt8) (capacity : UInt32) : List Part :=
   [.bytes ([0x31,0xff,0xbe] ++ u32Bytes capacity ++
     [0xba,3,0,0,0, 0x41,0xba,0x22,0,0,0, 0x49,0xc7,0xc0,0xff,0xff,0xff,0xff,
-     0x45,0x31,0xc9, 0xb8,9,0,0,0, 0x0f,0x05, 0x48,0x85,0xc0]),
-   .branch [0x0f,0x88] .fail,
+     0x45,0x31,0xc9, 0xb8,9,0,0,0, 0x0f,0x05, 0x48,0x3d,0x00,0xf0,0xff,0xff]),
+   .branch [0x0f,0x87] .fail,
    .bytes [0x48,0x89,0x44,0x24,disp,            -- base
            0x48,0x89,0x74,0x24,disp+16,        -- size
            0x48,0xff,0xce, 0x48,0x89,0x74,0x24,disp+8, -- mask
@@ -190,10 +192,13 @@ private def helpers : List Part :=
    .bytes [0xb9,10,0,0,0], .mark .more,
    .bytes [0x31,0xd2, 0x48,0xf7,0xf1, 0x80,0xc2,48, 0x48,0xff,0xce,
            0x88,0x16, 0x48,0x85,0xc0], .branch [0x0f,0x85] .more, .bytes [0xc3],
-   -- SYS_write. Retry EINTR, advance after a short write, fail on no progress.
+   -- SYS_write. Retry EINTR (-4), reject Linux errors (> -4096), zero progress,
+   -- or rax > rdx (preventing rdx underflow), advance rsi and decrement rdx on short writes.
    .mark .write, .bytes [0xbf,1,0,0,0], .mark .retry,
    .bytes [0xb8,1,0,0,0, 0x0f,0x05, 0x48,0x83,0xf8,0xfc], .branch [0x0f,0x84] .retry,
-   .bytes [0x48,0x85,0xc0], .branch [0x0f,0x8e] .fail,
+   .bytes [0x48,0x3d,0x00,0xf0,0xff,0xff], .branch [0x0f,0x87] .fail,
+   .bytes [0x48,0x85,0xc0], .branch [0x0f,0x84] .fail,
+   .bytes [0x48,0x39,0xd0], .branch [0x0f,0x87] .fail,
    .bytes [0x48,0x01,0xc6, 0x48,0x29,0xc2], .branch [0x0f,0x85] .retry, .bytes [0xc3],
    .mark .invalid, .bytes [0xbf,2,0,0,0], .branch [0xe9] .done,
    .mark .fail, .bytes [0xbf,1,0,0,0],
@@ -304,5 +309,54 @@ theorem tooth_static_exe :
   by decide +kernel
 
 #trjitt_verify_axioms tooth_static_exe
+
+private def baseFeat : Features := {
+  ssse3 := false, sse41 := false, sha := false, bmi1 := false, lzcnt := false,
+  avx := false, avx512f := false, apx := false, pku := false, nx := true,
+  la57 := false, sse42 := false, bmi2 := false, avx2 := false, avx512bw := false,
+  avx512dq := false, avx512vl := false, movbe := false, rdtscp := false, sse3 := false,
+  fma := false, cetSs := false, rtm := false, hle := false, xsavec := false
+}
+
+/-- Verify that every instruction in the emitted `_start` stub decodes cleanly under
+    `ZellicX86.Decode.decode` and ends exactly at the stub length, and verify the Linux
+    `IS_ERR_VALUE` boundary (`cmp rax, -4096; ja .fail`) accepts `0xfffffffffffff000`
+    while rejecting `0xfffffffffffff001` (`-4095`) and `0xfffffffffffffff4` (`-ENOMEM`). -/
+private def decodeAllStub (feat : Features) (bs : List UInt8) : Nat → Nat → Bool
+  | 0, pos => pos == bs.length
+  | fuel + 1, pos =>
+    if pos == bs.length then true
+    else
+      let fetch (i : Nat) : Option Byte := (bs.drop (pos + i)).head?.map UInt8.toBitVec
+      match Decode.decode feat fetch with
+      | .ok inst =>
+        if inst.len > 0 && pos + inst.len ≤ bs.length then
+          decodeAllStub feat bs fuel (pos + inst.len)
+        else false
+      | _ => false
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 4000000 in
+theorem startBytes_decodes_and_mmap_errno_exact :
+    (match startBytes sampleLaunch, startBytes ⟨2, .pair, 0, 5, 5⟩, startBytes ⟨1, .bytes, 0, 5, 5⟩ with
+     | some s0, some s1, some s2 =>
+       decodeAllStub baseFeat s0 s0.length 0 &&
+       decodeAllStub baseFeat s1 s1.length 0 &&
+       decodeAllStub baseFeat s2 s2.length 0 &&
+       -- Frame allocation 4224 = 0x1080 preserves 16-byte RSP alignment before `call rax`
+       (4224 % 16 == 0) &&
+       -- Linux mmap error check `cmp rax, -4096; ja .fail` (`48 3d 00 f0 ff ff 0f 87`)
+       (match Decode.decode baseFeat (fun i => ([0x48,0x3d,0x00,0xf0,0xff,0xff].drop i).head?.map UInt8.toBitVec) with
+        | .ok inst => (match inst.mn with | .cmp => inst.len == 6 | _ => false)
+        | _ => false) &&
+       -- Unsigned comparison `a > 0xfffffffffffff000`: accepts 0xfffffffffffff000 and 0x8000000000000000,
+       -- rejects -4095 (0xfffffffffffff001) and -ENOMEM (-12)
+       !((0xfffffffffffff000 : UInt64) > 0xfffffffffffff000) &&
+       !((0x8000000000000000 : UInt64) > 0xfffffffffffff000) &&
+       ((0xfffffffffffff001 : UInt64) > 0xfffffffffffff000) &&
+       ((0xfffffffffffffff4 : UInt64) > 0xfffffffffffff000)
+     | _, _, _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms startBytes_decodes_and_mmap_errno_exact
 
 end Sinter.Object.Elf64Exe

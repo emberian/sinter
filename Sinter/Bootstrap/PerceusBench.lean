@@ -780,11 +780,15 @@ private def beforeDce (src : Lowered) : Lowered := do
   let (m, exports) ← src
   return (checkedAe m, exports)
 
+private def hasSplitEdits (m : SinterModule) : Bool :=
+  let n := { m with funcs := m.funcs.map fun f => Sinter.Opt.ssaSpillSplit f }
+  (m.funcs.toList.zip n.funcs.toList).any fun (f, g) => f.numOps != g.numOps
+
 private def hasEdits (m : SinterModule) : Bool :=
   (m.funcs.toList.zip (Sinter.Opt.eliminateDeadPureSlots m).funcs.toList).any
-    fun (a,b) => b.numOps < a.numOps
+    (fun (a,b) => b.numOps < a.numOps) || hasSplitEdits m
 
-/-- A no-change witness for the actual DCE predicate lets independent
+/-- A no-change witness for the actual DCE + Split predicates lets independent
     kernel proofs share the decision without redoing module liveness. -/
 private theorem noCompaction (src : Lowered)
     (h : (beforeDce src).toOption.any (fun p => hasEdits p.1) = false) :
@@ -796,12 +800,23 @@ private theorem noCompaction (src : Lowered)
   | ok p =>
     obtain ⟨m,ex⟩ := p
     change hasEdits (checkedAe m) = false at h
-    change Except.ok (Sinter.Opt.checkedDce (checkedAe m),ex) = (Except.ok (checkedAe m,ex) : Lowered)
-    unfold Sinter.Opt.checkedDce
-    dsimp only
     unfold hasEdits at h
-    rw [h]
-    rfl
+    obtain ⟨hdce, hspl⟩ := Bool.or_eq_false_iff.mp h
+    change Except.ok (Sinter.Opt.checkedSplit (Sinter.Opt.checkedDce (checkedAe m)), ex) =
+      (Except.ok (checkedAe m, ex) : Lowered)
+    have h1 : Sinter.Opt.checkedDce (checkedAe m) = checkedAe m := by
+      unfold Sinter.Opt.checkedDce
+      dsimp only
+      rw [hdce]
+      rfl
+    rw [h1]
+    have h2 : Sinter.Opt.checkedSplit (checkedAe m) = checkedAe m := by
+      unfold Sinter.Opt.checkedSplit
+      unfold hasSplitEdits at hspl
+      dsimp only at hspl ⊢
+      rw [hspl]
+      rfl
+    rw [h2]
 
 private def rbRaw :=
   lowerKernelBinEntries (encodeKEnvBin step3RbSliceKEnv) rbSpecs Sinter.Runtime.runtimeFuncs 256

@@ -383,6 +383,32 @@ private def emitCallerSavesForCall (live : List (VReg × List VReg)) (plan : All
         liveAcross.any fun r => plan.locOf r == .physGpr p
       emitCallerSavesList liveVol
 
+/-- Save and restore 128-bit NEON registers (`v0..v7, v16..v23` are caller-saved in AAPCS64)
+    in 16-byte-aligned chunks (`0` bytes when empty). -/
+private def emitCallerSimdSavesList (regs : List UInt8) : List UInt8 × List UInt8 :=
+  if regs.isEmpty then ([], []) else
+  let bytes : Nat := 16 * regs.length
+  let save := wBytes (encAddSubImm true true xsp xsp bytes.toUInt32) ++
+    (regs.zipIdx.flatMap fun (p, i) => wBytes (encStr128UOff (physSimdOf p) xsp (16 * i)))
+  let restore :=
+    (regs.zipIdx.flatMap fun (p, i) => wBytes (encLdr128UOff (physSimdOf p) xsp (16 * i))) ++
+    wBytes (encAddSubImm true false xsp xsp bytes.toUInt32)
+  (save, restore)
+
+/-- Per-call-site volatile NEON saves for every `physSimd` register live across `.call` (`tokOut`). -/
+def emitCallerSimdSavesForCall (live : List (VReg × List VReg)) (plan : AllocPlan) (tokOut : VReg) :
+    List UInt8 × List UInt8 :=
+  let usedSimd := ((List.range 16).map Nat.toUInt8).filter fun p =>
+    plan.locs.contains (.physSimd p)
+  if usedSimd.isEmpty then ([], [])
+  else
+    match live.find? (fun p => p.1 == tokOut) with
+    | none => emitCallerSimdSavesList usedSimd
+    | some (_, liveAcross) =>
+      let liveSimd := usedSimd.filter fun p =>
+        liveAcross.any fun r => plan.locOf r == .physSimd p
+      emitCallerSimdSavesList liveSimd
+
 /-- X1..X7 are allocation indices 0..6. Schedule the GPR copies against
     those locations before loading spills or moving values out of SIMD. -/
 private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : List UInt8 :=
@@ -741,15 +767,23 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
   wBytes (encAndReg true x13 x13 x14) ++ wBytes (encLdr64UOff x15 x19 vOff)
 
 private def emitCall? (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan)
-    (funcOffs : Array Nat) (curOff : Nat) (dst tokOut calleeId aOff : UInt16)
+    (funcOffs : Array Nat) (curOff : Nat) (retTy : ValTy) (dst tokOut calleeId aOff : UInt16)
     (aCnt : UInt8) : Option (List UInt8) :=
     if aCnt > 7 then none else
     let actuals := (fn.getArgs aOff aCnt).getD []
     let (saveCaller, restoreCaller) := emitCallerSavesForCall live plan tokOut
-    let prep := saveCaller ++ emitCallRegs plan actuals heap
+    let (saveSimd, restoreSimd) := emitCallerSimdSavesForCall live plan tokOut
+    let prep := saveCaller ++ saveSimd ++ emitCallRegs plan actuals heap
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let blPc : Int := (curOff + prep.length : Nat)
-    some (prep ++ wBytes (encBl (calleeEntry - blPc)) ++ restoreCaller ++ storeFromIntoVReg plan x0 dst)
+    let isSimdRet := retTy == .f32 || retTy == .f64 || retTy == .v128
+    let retSave := if isSimdRet && !restoreSimd.isEmpty then encMovSimd16B v28 0 else []
+    let storeRet :=
+      if isSimdRet then
+        storeSimdFrom plan (if restoreSimd.isEmpty then 0 else v28) dst
+      else
+        storeFromIntoVReg plan x0 dst
+    some (prep ++ wBytes (encBl (calleeEntry - blPc)) ++ retSave ++ restoreSimd ++ restoreCaller ++ storeRet)
 
 /-- Emit 4-byte-aligned ARM64 machine words for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
     Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, `call` with `aCnt > 7`,
@@ -905,6 +939,7 @@ def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
       yes ++ no ++ test ++ wBytes (encCmpReg true rc xsp) ++
       wBytes (encCsel64 rd rn rm 0x1) ++ wb
   | .sliceLoad w zext dst vid idx _ disp =>
+    if vid >= 1024 then none else
     some <|
     let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
@@ -913,6 +948,7 @@ def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
       let (rd, wb) := gprOutput plan dst
       addrMask ++ wBytes (encLdrReg w zext rd x15 x13) ++ wb
   | .sliceStore w _ vid idx valReg _ disp =>
+    if vid >= 1024 then none else
     some <|
     let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
@@ -928,12 +964,13 @@ def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
       wBytes 0xC800FDAF ++                 -- stlxr w0, x15, [x13]
       wBytes 0x35FFFFA0)                   -- cbnz w0, retry
   | .viewLen dst vid _ =>
+    if vid >= 1024 then none else
     let vOff := 32 * vid.toNat
     some (wBytes (encLdr64UOff x0 x19 (vOff + 16)) ++ storeFromIntoVReg plan x0 dst)
   | .observePt _ _ =>
     some []
-  | .call _ dst tokOut calleeId aOff aCnt _ =>
-    emitCall? false live fn plan funcOffs curOff dst tokOut calleeId aOff aCnt
+  | .call retTy dst tokOut calleeId aOff aCnt _ =>
+    emitCall? false live fn plan funcOffs curOff retTy dst tokOut calleeId aOff aCnt
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
     if (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isNone then none
     else some (emitFpSimdArm64 plan opCode dst s1 s2 s3 imm32)
@@ -1052,8 +1089,8 @@ def heapBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
     (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
   let masked := fun _ : Unit => emitBodySlotWith? live fn plan offs pc sl
   match sl with
-  | .call _ dst tokOut calleeId aOff aCnt _ =>
-    emitCall? true live fn plan offs pc dst tokOut calleeId aOff aCnt
+  | .call retTy dst tokOut calleeId aOff aCnt _ =>
+    emitCall? true live fn plan offs pc retTy dst tokOut calleeId aOff aCnt
   | .sliceLoad .w64 true dst vid idx _ disp =>
     if !Perceus.heapWord vid disp then masked () else
     let (pre, ri) := gprInput plan idx x13
@@ -1308,7 +1345,16 @@ theorem call_crossing_zero_caller_saves_arm64 :
     let plan := linearScanAlloc sampleCallAndMovFunc 16 16
     emitCallerSavesForCall (computeCallLiveSets sampleCallAndMovFunc) plan 6 = ([], []) := by decide +kernel
 
+/-- Universal AAPCS64 16-byte stack-alignment theorem: `frameBytes` is always divisible by 16
+    for every spill-slot and 128-bit spill-slot count. -/
+theorem frameBytes_mod16 (numSpills numSpill128 : UInt16) :
+    frameBytes numSpills numSpill128 % 16 = 0 := by
+  unfold frameBytes
+  simp only [beq_iff_eq]
+  split <;> omega
+
 #trjitt_verify_axioms call_crossing_zero_caller_saves_arm64
+#trjitt_verify_axioms frameBytes_mod16
 
 /-! ## 5. Authoritative `LNSym` (`Arm.Decode.decode_raw_inst` & `Arm.Exec.stepi`) Certification -/
 

@@ -1803,6 +1803,10 @@ structure LowerSt where
   scalarPool : Option (List (UInt64 × VReg)) := none
   /-- Synthesized `__sinter_apply_1(clos, arg)` dispatcher index when the module uses `.applyN`. -/
   applyFnIdx : Option UInt16 := none
+  applyTwo : Option UInt16 := none
+  applyThree : Option UInt16 := none
+  /-- Fresh token register identifies the reset, even across shadowing and nested cases. -/
+  resetFields : List (VReg × List (AnfVar × VReg)) := []
   layout     : FieldLayout := {}
   wideArgs   : Array (List Bool) := #[]
   tmc        : Option TmcLoop := none
@@ -1817,16 +1821,16 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, ly, wa, tc, ds, loop⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, ly, wa, tc, ds, loop⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, ly, wa, tc, ds, loop⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, ly, wa, tc, ds, loop⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop⟩)⟩
 
 namespace LowerM
 
@@ -2208,8 +2212,9 @@ private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   let _ ← emitCallSlot runtimeDrainDropsIdx [← emitConst 64]
   branch (← cmp .eq (← emitHeapLoad sr 0) one true) unique shared
   enter unique
-  let hi ← aluImm .lshr64 hdr 32
-  emitHeapStore sr (← aluImm .shl64 hi 32) 0
+  -- The linear token owns the detached shell. As for a consumed
+  -- unique closure, freeShell accepts RC=1. Keep the header intact so
+  -- a same-layout reuse needs no RC round trip.
   incrementCounter zero 32
   jump done [sr]
   enter shared
@@ -2224,27 +2229,60 @@ private def layoutWord (n raw : Nat) : UInt64 :=
   if raw > n || raw > 255 || n - raw > 255 then 65536
   else (packCounts (n - raw).toUInt8 raw.toUInt8).toUInt64
 
-private def emitReuse (token : VReg) (tag : UInt16) (n raw : Nat) : LowerM VReg := do
+private def storeFields (ptr : VReg) (fields : List VReg) : LowerM Unit :=
+  fields.zipIdx.forM fun (fr,i) => emitHeapStore ptr fr (8 * (i+1)).toUInt32
+
+private def reuseHeader (tag : UInt16) (n raw : Nat) : UInt64 :=
+  packSplitObjHdr 1 tag (n - raw).toUInt8 raw.toUInt8
+
+private def unchanged (orig : List (AnfVar × VReg)) (i : Nat) (a : AnfAtom) (r : VReg) : Bool :=
+  match a with
+  | .var v => orig[i]? == some (v,r)
+  | _ => false
+
+/-- Compare the full header, including both counts. A zero token, a
+    different tag, or even a scan/raw repartition of the same size goes
+    through reuseOrAlloc, which installs the new header. Only the slow path needs
+    the original fields. Write changed fields once after the join. -/
+private def emitReuse (token : VReg) (tag : UInt16) (args : List AnfAtom)
+    (fields : List VReg) (raw : Nat) : LowerM VReg := do
+  let n := fields.length
   if layoutWord n raw > 65535 then
     return ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst 65536]
-  let checkSize ← reserve
+  let orig := ((← get).resetFields.lookup token).getD []
+  let check ← reserve
   let hit ← reserve
   let slow ← reserve
   let done ← reserve true
-  let nf ← emitConst (layoutWord n raw)
-  branch token checkSize slow
-  enter checkSize
-  let counts ← aluImm .lshr64 (← emitHeapLoad token 0) 48
-  let size ← alu .add64 (← aluImm .and64 counts 255) (← aluImm .lshr64 counts 8)
-  branch (← cmp .eq size (← emitConst n.toUInt64)) hit slow
+  branch token check slow
+  enter check
+  let hdr ← emitHeapLoad token 0
+  let wanted ← emitConst (reuseHeader tag n raw)
+  branch (← cmp .eq hdr wanted) hit slow
   enter hit
-  emitHeapStore token (← emitConst (packSplitObjHdr 1 tag (n - raw).toUInt8 raw.toUInt8)) 0
   jump done [token]
   enter slow
-  let ptr ← emitCallSlot runtimeReuseAllocIdx [token, ← emitConst tag.toUInt64, nf]
+  let ptr ← emitCallSlot runtimeReuseAllocIdx
+    [token, ← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+  let indexed := (args.zip fields).zipIdx
+  indexed.forM fun ((a,r),i) => do
+    if unchanged orig i a r then emitHeapStore ptr r (8 * (i+1)).toUInt32
   jump done [ptr]
   enter done
-  return done.regs[0]!
+  let dst := done.regs[0]!
+  indexed.forM fun ((a,r),i) => do
+    unless unchanged orig i a r do emitHeapStore dst r (8 * (i+1)).toUInt32
+  return dst
+
+/-- #tooth. Cross-tag and layout changes, shadowing and reordered fields. -/
+theorem tooth_reuseHeader :
+    let h := packSplitObjHdr 1 7 2 1
+    let fs := [(1,9),(2,10)]
+    h == reuseHeader 7 3 1 && h != reuseHeader 8 3 1 && h != reuseHeader 7 3 2 &&
+      unchanged fs 0 (.var 1) 9 && !unchanged fs 0 (.var 1) 11 &&
+      !unchanged fs 1 (.var 1) 9 := by decide +kernel
+
+#trjitt_verify_axioms tooth_reuseHeader
 
 /-- All constructors, including destination-passing loops, share the
     allocator's lease. Only detached shells can bypass allocation. -/
@@ -2351,10 +2389,10 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VRe
     let scan := fields.length - raw
     let fRegs ← fields.zipIdx.mapM fun (a,i) => resolveWord (i >= scan) a
     if !hasRuntime then return ← emitConst (tagScalar tag.toUInt64)
-    let ptr ← match rhs with
-      | .reuseCtor reuseVar .. => do emitReuse (← resolveAtom (.var reuseVar)) tag fields.length raw
-      | _ => emitAlloc tag fields.length raw
-    fRegs.zipIdx.forM fun (fr, i) => emitHeapStore ptr fr (8 * (i + 1)).toUInt32
+    if let .reuseCtor reuseVar .. := rhs then
+      return ← emitReuse (← resolveAtom (.var reuseVar)) tag fields fRegs raw
+    let ptr ← emitAlloc tag fields.length raw
+    storeFields ptr fRegs
     return ptr
   | .projField obj idx =>
     let objR ← resolveAtom (.var obj)
@@ -2380,7 +2418,13 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VRe
   | .applyN clos args =>
     let aRegs ← args.mapM resolveAtom
     let closR ← resolveAtom clos
-    match (← get).applyFnIdx with
+    let st ← get
+    let multi := match aRegs.length with
+      | 2 => st.applyTwo
+      | 3 => st.applyThree
+      | _ => none
+    if let some f := multi then return ← emitCallSlot f (closR :: aRegs)
+    match st.applyFnIdx with
     | some applyIdx =>
       aRegs.foldlM (fun curClos argR => emitCallSlot applyIdx [curClos, argR]) closR
     | none =>
@@ -2615,6 +2659,10 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       let sr ← resolveAtom (.var scrut)
       let fields ← loadFields sr (fieldDsts.take nfields) body
       let tokR ← if hasRuntime then emitReset sr fields else emitConst 0
+      if hasRuntime then
+        let vm := (← get).varMap
+        let orig := (fieldDsts.take nfields).map fun v => (v,(vm.lookup v).getD noReg)
+        modify fun s => { s with resetFields := (tokR,orig) :: s.resetFields }
       bindAnfVar reuseDst tokR
       lowerExpInBlock fuel' hasRuntime body fuse
     | .jp jpId params jpBody body =>
@@ -2936,7 +2984,8 @@ private def canonicalizeFuncBlocks (blocks : Array SinterBlock) (slots : Array S
       | other => other).toArray
     (newBlocks, newSlots)
 
-private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUnique : VReg) :
+private def emitApplyDispatch (baseFuncs : Nat) (clos fIdxR arityR isUnique : VReg)
+    (supplied : List VReg) :
     Nat → List (AnfFunDecl × Nat) → LowerM Unit
   | 0, _ => sealAllocatedBlock (.trap 91)
   | _, [] => sealAllocatedBlock (.trap 91)
@@ -2950,7 +2999,7 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUni
     enter trapBlk
     sealAllocatedBlock (.trap 91)
     enter hitBlk
-    let capRegs ← (List.range (k - 1)).mapM fun i =>
+    let capRegs ← (List.range (k - supplied.length)).mapM fun i =>
       emitHeapLoad clos (8 * (i + 2)).toUInt32
     let uRel ← reserve
     let sRel ← reserve
@@ -2964,9 +3013,9 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUni
     let _ ← emitCallSlot runtimeDropIdx [clos]
     jump callBlk
     enter callBlk
-    -- apply_1 and its captures use the generic tagged ABI. Adapt the
+    -- The dispatcher and its captures use the generic tagged ABI. Adapt the
     -- typed direct call on both sides, including the borrowed cleanup.
-    let pairs := decl.params.zip (capRegs ++ [arg])
+    let pairs := decl.params.zip (capRegs ++ supplied)
     let allArgs ← pairs.mapM fun ((v,_),r) =>
       if decl.layout.wide.contains v then aluImm .lshr64 r 1 else pure r
     let borrowedToDrop := pairs.filterMap fun ((_,bm),r) =>
@@ -2989,9 +3038,9 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUni
     let rightBlk ← reserve
     branch goLeft leftBlk rightBlk
     enter leftBlk
-    emitApplyDispatch baseFuncs clos arg hdr fIdxR arityR isUnique fuel' left
+    emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied fuel' left
     enter rightBlk
-    emitApplyDispatch baseFuncs clos arg hdr fIdxR arityR isUnique fuel' right
+    emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied fuel' right
 
 /-- Synthesize the module-level native PAP single-argument dispatcher `__sinter_apply_1(clos, arg)`:
     - Unpacks `fIdx`, `arity`, `ncap` from tagged `[clos + 8]`;
@@ -3002,7 +3051,7 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos arg hdr fIdxR arityR isUni
     - On exact saturation (`ncap + 1 == arity`), dispatches via balanced binary search over `fIdx`
       directly to the target procedure (`tailCall` when all params are owned; `call` + post-call
       `drop` for borrowed params). -/
-def buildApply1Func (baseFuncs : Nat) (decls : List AnfFunDecl) : SinterFunc :=
+private def buildUnary (baseFuncs : Nat) (cands : List (AnfFunDecl × Nat)) : SinterFunc :=
   let act : LowerM Unit := do
     let (b0, pRegs, tokP, pOff, pCnt) ← allocBlockHeader [0, 1]
     startAllocatedBlock b0 [0, 1] pRegs tokP pOff pCnt
@@ -3074,11 +3123,77 @@ def buildApply1Func (baseFuncs : Nat) (decls : List AnfFunDecl) : SinterFunc :=
     sealAllocatedBlock (.ret .i64 newPtr (← get).liveTok)
     -- Exact saturation path: balanced binary-search dispatch over `fIdx`
     enter satBlk
-    let cands := decls.zipIdx.filter fun (d, _) => d.params.length >= 1
-    emitApplyDispatch baseFuncs clos arg hdr fIdxR arityR isUnique (cands.length + 4) cands
+    let valid ← reserve
+    let bad ← reserve
+    branch (← cmp .eq newNcap arityR) valid bad
+    enter bad
+    sealAllocatedBlock (.trap 91)
+    enter valid
+    let supplied := [arg]
+    emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied (cands.length + 4) cands
   let (_, st) := act.run { baseFuncs }
   let (cBlocks, cSlots) := canonicalizeFuncBlocks st.blocks st.slots
   SinterFunc.ofSlots "__sinter_apply_1" 2 .i64 st.regTypes cBlocks cSlots st.args
+
+/-- The exact path transfers captures once. Other applications retain
+    the unary semantics, including when the first result is a closure. -/
+private def buildMulti (base k : Nat) (unary : UInt16)
+    (targets : List (AnfFunDecl × Nat)) : SinterFunc :=
+  let act : LowerM Unit := do
+    let params := List.range (k+1)
+    let (b,regs,t,o,c) ← allocBlockHeader params
+    startAllocatedBlock b params regs t o c
+    emitObs
+    let clos := regs[0]!
+    let args := regs.tail
+    let papMeta ← emitHeapLoad clos 8
+    let arity ← aluImm .and64 (← aluImm .lshr64 papMeta 17) 0xffff
+    let count ← aluImm .and64 (← aluImm .lshr64 papMeta 33) 0xffff
+    let exactBlk ← reserve
+    let fallback ← reserve
+    branch (← cmp .eq (← aluImm .add64 count k.toUInt32) arity) exactBlk fallback
+    enter fallback
+    let v ← args.foldlM (fun f x => emitCallSlot unary [f,x]) clos
+    sealAllocatedBlock (.ret .i64 v (← get).liveTok)
+    enter exactBlk
+    let index ← aluImm .and64 (← aluImm .lshr64 papMeta 1) 0xffff
+    let uniq ← cmp .eq (← emitHeapLoad clos 0) (← emitConst 1) true
+    let cands := targets.filter fun (d,_) => k <= d.params.length
+    emitApplyDispatch base clos index arity uniq args (cands.length + 4) cands
+  let (_,st) := act.run { baseFuncs := base }
+  let (blocks,slots) := canonicalizeFuncBlocks st.blocks st.slots
+  SinterFunc.ofSlots ("__sinter_apply_" ++ toString k) (k+1).toUInt8 .i64 st.regTypes blocks slots st.args
+
+private structure PapUses where
+  targets : Nat := 0
+  two : Bool := false
+  three : Bool := false
+
+mutual
+private def collectPap (u : PapUses) : AnfExp → PapUses
+  | .letVal _ rhs rest =>
+    let v := match rhs with
+      | .mkPap i .. => if i < 65536 then { u with targets := u.targets ||| (1 <<< i) } else u
+      | .applyN _ xs => { u with two := u.two || xs.length == 2, three := u.three || xs.length == 3 }
+      | _ => u
+    collectPap v rest
+  | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => collectPap u b
+  | .ifScalar _ t f | .jp _ _ t f => collectPap (collectPap u t) f
+  | .cases _ alts d =>
+    let v := collectPapAlts u alts
+    match d with | some b => collectPap v b | none => v
+  | _ => u
+private def collectPapAlts (u : PapUses) : List AnfAlt → PapUses
+  | [] => u
+  | .mk _ _ _ b :: rest => collectPapAlts (collectPap u b) rest
+end
+
+-- Filtering the indexed declarations emits each target once, in order.
+private def papTargets (ds : List AnfFunDecl) (u : PapUses) :=
+  ds.zipIdx.filter fun (d,i) => u.targets.testBit i && !d.params.isEmpty
+
+def buildApply1Func (base : Nat) (ds : List AnfFunDecl) : SinterFunc :=
+  buildUnary base (papTargets ds (ds.foldl (fun u d => collectPap u d.body) {}))
 
 mutual
 private def hasSelfTail (i : Nat) : AnfExp → Bool
@@ -3107,7 +3222,8 @@ private def startTailLoop (i : Nat) (vs : List AnfVar) (rs : List VReg) : LowerM
 def lowerAnfDecl (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat := 512)
     (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
-    (self : Option Nat := none) (decls : List AnfFunDecl := []) : SinterFunc :=
+    (self : Option Nat := none) (decls : List AnfFunDecl := [])
+    (applyTwo applyThree : Option UInt16 := none) : SinterFunc :=
   let paramVars := d.params.map Prod.fst
   let hasRt := runtimeFuncs.size >= 7
   let act : LowerM Unit := do
@@ -3120,7 +3236,7 @@ def lowerAnfDecl (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat 
     | _, _ => pure ()
     let fusion := if hasRt && !d.layout.wide.isEmpty then comparePrefix true else fuse
     lowerExpInBlock fuel hasRt d.body fusion
-  let (_, st) := act.run { baseFuncs := runtimeFuncs.size, applyFnIdx, wideArgs, decls,
+  let (_, st) := act.run { baseFuncs := runtimeFuncs.size, applyFnIdx, applyTwo, applyThree, wideArgs, decls,
                             layout := if hasRt then d.layout else {} }
   let (cBlocks, cSlots) := canonicalizeFuncBlocks st.blocks st.slots
   SinterFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes cBlocks cSlots st.args
@@ -3137,11 +3253,19 @@ def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #
     if needApply then some (runtimeFuncs.size + m.funcs.length).toUInt16 else none
   let wideArgs := if hasRt then (m.funcs.map fun d =>
     d.params.map fun p => d.layout.wide.contains p.1).toArray else #[]
+  let use := if needApply then m.funcs.foldl (fun u d => collectPap u d.body) {} else {}
+  let unary := applyIdx?.getD noReg
+  let two := if use.two then some (unary + 1) else none
+  let three := if use.three then some (unary + (if use.two then 2 else 1)) else none
   let userFuncs := (m.funcs.zipIdx.map fun (d,i) =>
     let loop := if hasRt && tmc i d then some i else none
     lowerAnfDecl runtimeFuncs d fuel fuse applyIdx? loop wideArgs (some i)
-      (if hasRt then m.funcs else [])).toArray
-  let extraFuncs := if needApply then #[buildApply1Func runtimeFuncs.size m.funcs] else #[]
+      (if hasRt then m.funcs else []) two three).toArray
+  let extraFuncs := if !needApply then #[] else
+    let targets := papTargets m.funcs use
+    let fs := #[buildUnary runtimeFuncs.size targets]
+    let fs := if use.two then fs.push (buildMulti runtimeFuncs.size 2 unary targets) else fs
+    if use.three then fs.push (buildMulti runtimeFuncs.size 3 unary targets) else fs
   { funcs     := runtimeFuncs ++ userFuncs ++ extraFuncs
     entryFunc := (runtimeFuncs.size + m.entryFunc).toUInt16 }
 

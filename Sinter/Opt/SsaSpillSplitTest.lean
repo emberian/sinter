@@ -1,0 +1,80 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Opt.SsaSpillSplit
+
+set_option autoImplicit false
+namespace Sinter.Opt.Split.Tests
+open Sinter.Ir Sinter.Backend
+
+private def idFn := SinterFunc.ofSlots "id" 1 .i64 #[.i64,.tok]
+  #[⟨0,1,0,1,1⟩] #[.ret .i64 0 1] #[0]
+
+private def exampleModule (extra : List SinterSlot) (arg : VReg) : SinterModule :=
+  let ss := [.observePt 1 1,.const64 .i64 2 7,.call .i64 3 4 1 0 1 1] ++
+    extra ++ [.alu .add64 5 arg 3,.ret .i64 5 4]
+  let f := SinterFunc.ofSlots "postCall" 1 .i64 #[.i64,.tok,.i64,.i64,.tok,.i64,.i64]
+    #[⟨0,ss.length.toUInt32,0,1,1⟩] ss.toArray #[0]
+  { funcs := #[f,idFn], entryFunc := 0 }
+
+-- The constant is also passed to the call. Only the post-call use
+-- may be rewritten. Neither the call slab nor the live token changes.
+private def literalArg : SinterFunc :=
+  SinterFunc.ofSlots "literalArg" 0 .i64 #[.tok,.i64,.i64,.tok,.i64,.i64]
+    #[⟨0,4,0,0,0⟩]
+    #[.const64 .i64 1 21,.call .i64 2 3 1 0 1 0,
+      .alu .add64 4 1 2,.ret .i64 4 3] #[1]
+
+set_option maxRecDepth 65536 in
+theorem passedLiteral :
+    let m : SinterModule := { funcs := #[literalArg,idFn], entryFunc := 0 }
+    let n := checkedSplit m
+    checkSsaSplit m n && n.funcs[0]!.numOps == 5 &&
+      (n.funcs[0]!.getSlot? 2).any (fun | .const64 .i64 5 21 => true | _ => false) &&
+      match evalModule 6 n [] #[] with
+      | some (.returned v _ _) => v == 42
+      | _ => false := by decide +kernel
+
+#trjitt_verify_axioms passedLiteral
+
+private def before := exampleModule [] 2
+private def after := exampleModule [.const64 .i64 6 7] 6
+
+set_option maxRecDepth 65536 in
+theorem postCall :
+    checkSsaSplit before after = true ∧
+    checkSsaSplit before (exampleModule [.mov .i64 6 2] 6) = true ∧
+    (checkedSplit before).funcs[0]!.numOps = 6 ∧
+    (match evalModule 7 (checkedSplit before) [35] #[] with
+     | some (.returned x _ [snap]) => x == 42 && snap.pc == 0 && snap.regs.size == 7
+     | _ => false) = true := by decide +kernel
+
+/- #tooth. Both mutants typecheck, one changes the immediate and one
+    copies the argument instead of the literal. -/
+set_option maxRecDepth 65536 in
+theorem tooth_wrong_value :
+    let c := exampleModule [.const64 .i64 6 8] 6
+    let m := exampleModule [.mov .i64 6 0] 6
+    checkModuleWf c && checkModuleWf m && !checkSsaSplit before c && !checkSsaSplit before m :=
+  by decide +kernel
+
+#trjitt_verify_axioms postCall
+#trjitt_verify_axioms tooth_wrong_value
+
+/-- A live-through argument is used exclusively after the loop. -/
+private def exitUse : SinterFunc :=
+  SinterFunc.ofSlots "exitUse" 2 .i64 #[.i64,.i64,.tok,.i64,.tok,.tok,.tok,.i64]
+    #[⟨0,1,0,2,2⟩,⟨1,3,2,1,4⟩,⟨3,5,0,0,5⟩,⟨5,6,0,0,6⟩]
+    #[.br 1 0 1 2,.observePt 1 4,.brCond 3 2 0 0 3 0 0 4,
+      .aluImm .sub64 7 3 1,.br 1 3 1 5,.ret .i64 1 6] #[0,1,3,7]
+
+set_option maxRecDepth 65536 in
+theorem headerPriority :
+    let flow := TreeScan.analyze exitUse
+    let tree := TreeScan.dominators flow
+    let next := Min.distances exitUse flow tree
+    let w := (Min.plan exitUse flow tree 1 1).entry[1]!
+    checkFuncWf #[exitUse] exitUse && next.loops.heads[1]! &&
+      next.outs[1]!.lookup 1 == some 100000 && w.lookup 3 == some 1 && (w.lookup 1).isNone :=
+  by decide +kernel
+
+#trjitt_verify_axioms headerPriority
+end Sinter.Opt.Split.Tests

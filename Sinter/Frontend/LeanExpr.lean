@@ -5,7 +5,7 @@ import Sinter.Frontend.CompileEnv
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
-import Sinter.Opt.SsaDce
+import Sinter.Opt.SsaSpillSplit
 
 /-!
 # Full Computational Lean 4 Kernel Frontend → `ANF-Perceus` → `SinterSSA` (`Sinter.Frontend.LeanExpr`)
@@ -2014,13 +2014,13 @@ theorem checkedAe_eval (src : SinterModule) (fuel : Nat) (args : List UInt64)
 #trjitt_verify_axioms checkedAe_eval
 
 def checkedMiddleEnd (src : SinterModule) : SinterModule :=
-  Sinter.Opt.checkedDce (checkedAe src)
+  Sinter.Opt.checkedSplit (Sinter.Opt.checkedDce (checkedAe src))
 
 theorem checkedMiddleEnd_eval (src : SinterModule) (args : List UInt64)
     (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k (checkedMiddleEnd src) args mem = some o) ↔
     (∃ k, evalModule k src args mem = some o) := by
-  rw [checkedMiddleEnd, Sinter.Opt.checkedDce_eval]
+  rw [checkedMiddleEnd, Sinter.Opt.checkedSplit_eval, Sinter.Opt.checkedDce_eval]
   simp only [checkedAe_eval]
 
 #trjitt_verify_axioms checkedMiddleEnd_eval
@@ -2118,6 +2118,10 @@ def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool
   let packedMod : AnfModule := packOverflowArityModule opt fuel
   let rcMod     : AnfModule := compileWithBorrows packedMod
   let mSsa      : SinterModule := Tmc.lower rcMod runtimeFuncs
+  -- Reserve split names before the first observable execution state.
+  let mSsa := if runtimeFuncs.isEmpty then mSsa else
+    { mSsa with funcs := (mSsa.funcs.toList.zipIdx.map fun (f,i) =>
+        if i < runtimeFuncs.size then f else Sinter.Opt.Split.reserve f).toArray }
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
   ⟨mSsa, machExports, used⟩
 

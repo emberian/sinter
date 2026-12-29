@@ -1,20 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Ir.Sem
+import Sinter.Opt.SsaMin
 
-/-!
-# 2-Pass Backward Liveness & Linear-Scan Register Allocator (`Sinter.Backend.RegAlloc`)
-
-Target-parameterized 2-pass linear-scan register allocator + `ObservePt` side-table recovery:
-1. **Pass 1 (Backward Liveness)**: Computes live intervals `(defPos, lastUsePos)` across CFG
-   blocks and loop back-edges so loop-carried dominating SSA values remain live throughout
-   the loop body.
-2. **Pass 2 (Linear-Scan Allocation)**: Assigns each non-token `VReg` either a physical GPR
-   index `0 .. numPhysGprs - 1` or a 64-bit stack spill slot `0 .. numSpills - 1`, while
-   linear `WireQty.one` tokens (`ValTy.tok`) and ghost `ValTy.shapeGuard` proofs erase to zero
-   runtime registers (`0` physical register pressure!).
-3. **`ObservePt` Side-Table**: Builds `ObserveEntry` descriptors at every `SinterSlot.observePt`
-   with a proved state-recovery theorem `recoverObserveRegs_sound`.
--/
+/-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
+Tokens and shape guards erase. Copy preferences never merge interfering
+live ranges. See Hack, Grund and Goos (2006), sections 3 and 4. -/
 
 set_option autoImplicit false
 
@@ -111,48 +100,13 @@ def aluOpSupportsImm : AluOp → Bool
     or native certificate checking). -/
 def slotSupportedNative : SinterSlot → Bool
   | .const64 .. | .mov .. | .alu .. | .wide .. | .cmp .. | .select ..
-  | .sliceLoad .. | .sliceStore .. | .viewLen .. | .observePt .. | .call ..
+  | .observePt .. | .call ..
   | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => true
-  | .atomicOr64 _ vid .. => vid < 1024  -- A64 scaled LDR of the view base
+  | .sliceLoad _ _ _ vid .. | .sliceStore _ _ vid ..
+  | .viewLen _ vid .. | .atomicOr64 _ vid .. => vid < 1024  -- A64 scaled LDR of the view table
   | .aluImm op .. => aluOpSupportsImm op
   | .fpSimd opCode .. => (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isSome
   | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => false
-
-/-- Extract value registers *used* (read) by a `SinterSlot` (excluding erased linear tokens/guards). -/
-def slotUses (fn : SinterFunc) (s : SinterSlot) : List VReg :=
-  match s with
-  | .const64 .. | .viewLen .. | .observePt .. | .trap .. => []
-  | .mov _ _ src => [src]
-  | .alu _ _ s1 s2 => [s1, s2]
-  | .aluImm _ _ s1 _ => [s1]
-  | .wide _ _ _ s1 s2 s3 => if s3 == noReg then [s1, s2] else [s1, s2, s3]
-  | .cmp _ _ _ s1 s2 => [s1, s2]
-  | .select _ _ c vt vf => [c, vt, vf]
-  | .sliceLoad _ _ _ _ idx _ _ => [idx]
-  | .sliceStore _ _ _ idx valReg _ _ => [idx, valReg]
-  | .atomicOr64 _ _ val _ => [val]
-  | .call _ _ _ _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
-  | .fpSimd _ _ s1 s2 s3 _ =>
-    [s1] ++ (if s2 == noReg then [] else [s2]) ++ (if s3 == noReg then [] else [s3])
-  | .shapeGuard _ obj _ _ => [obj]
-  | .shapeLoad _ obj _ _ _ => [obj]
-  | .shapeStore _ obj valReg _ _ _ => [obj, valReg]
-  | .br _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
-  | .brCond cond _ tOff tCnt _ fOff fCnt _ =>
-    [cond] ++ (fn.getArgs tOff tCnt).getD [] ++ (fn.getArgs fOff fCnt).getD []
-  | .tailCall _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
-  | .ret _ valReg _ => [valReg]
-
-/-- Extract non-erased value registers *defined* by a `SinterSlot`. -/
-def slotDefs (s : SinterSlot) : List VReg :=
-  match s with
-  | .const64 _ d _ | .mov _ d _ | .alu _ d _ _ | .aluImm _ d _ _
-  | .cmp _ _ d _ _ | .select _ d _ _ _ | .sliceLoad _ _ d _ _ _ _
-  | .viewLen d _ _ | .call _ d _ _ _ _ _ | .fpSimd _ d _ _ _ _
-  | .shapeLoad d _ _ _ _ => [d]
-  | .wide _ dLo dHi _ _ _ => [dLo, dHi]
-  | .sliceStore .. | .atomicOr64 .. | .observePt .. | .shapeGuard .. | .shapeStore ..
-  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => []
 
 /-- How the emitter represents a definition near a conditional branch. -/
 inductive BranchValue where
@@ -252,383 +206,221 @@ def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo := Id.run do
       return { values := vs.set! r.toNat .result, delayed := some start }
   return info
 
-private def unionRegs (a b : List VReg) : List VReg :=
-  b.foldl (fun acc r => if acc.contains r then acc else r :: acc) a
+namespace TreeScan
 
-private def diffRegs (a rem : List VReg) : List VReg :=
-  a.filter fun r => !rem.contains r
+structure Points where
+  obs : List Obs := []
+  calls : List (VReg × List VReg) := []
 
-private def nthD {α : Type} (xs : Array α) (i : Nat) (d : α) : α :=
-  xs[i]?.getD d
+def points (fn : SinterFunc) (flow : Flow) : Points := Id.run do
+  let mut result : Points := {}
+  for b in (List.range fn.blocks.size).reverse do
+    let mut live := flow.outs[b]!
+    let mut pc := fn.blocks[b]!.endOp
+    for sl in flow.bodies[b]!.reverse do
+      pc := pc - 1
+      for r in slotDefs sl do live := live.erase r
+      if let .call _ _ tok .. := sl then
+        result := { result with calls := (tok,live) :: result.calls }
+      for r in slotUses fn sl do
+        if !live.contains r then live := r :: live
+      if let .observePt obsId _ := sl then
+        result := { result with obs := (obsId,b.toUInt16,pc,live) :: result.obs }
+  return result
 
-private abbrev LiveSets := Array (List VReg)
+end TreeScan
 
-private def liveFixLoop (nb : Nat) (blkInfo : Array (List VReg × List VReg × List Nat)) :
-    Nat → LiveSets → LiveSets → LiveSets × LiveSets
-  | 0, curIn, curOut => (curIn, curOut)
-  | fuel + 1, curIn, _ =>
-    let (nextIn, nextOut) := (List.range nb).reverse.foldl
-      (init := (curIn, Array.replicate nb ([] : List VReg)))
-      fun (lIn, lOut) bi =>
-        let (uses, defs, succs) := nthD blkInfo bi ([], [], [])
-        let outB := succs.foldl (fun acc s => unionRegs acc (nthD lIn s [])) []
-        let inB  := unionRegs uses (diffRegs outB defs)
-        (lIn.set! bi inB, lOut.set! bi outB)
-    if nextIn == curIn then (nextIn, nextOut)
-    else liveFixLoop nb blkInfo fuel nextIn nextOut
-
-/-- Fast backward liveness returning only the per-`ObservePt` live register sets (without allocating
-    a per-register interval `Array` — used by `checkAllocNonAliasing` in kernel WHNF!). -/
-def computeObserveLiveSets (fn : SinterFunc) : List (UInt32 × UInt16 × UInt32 × List VReg) :=
-  let blks := fn.blocks
-  let nb := blks.size
-  let slices := fn.blockSlices.getD #[]
-  let blkInfo : List (List VReg × List VReg × List Nat) :=
-    (List.range nb).map fun bi =>
-      let blk := nthD blks bi default
-      let bSlots := nthD slices bi []
-      let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
-      let (uses, defs) := bSlots.foldl
-        (init := (([] : List VReg), params))
-        fun (uAcc, dAcc) sl =>
-          let newUses := (slotUses fn sl).filter fun r => !dAcc.contains r
-          (unionRegs uAcc newUses, unionRegs dAcc (slotDefs sl))
-      let succs : List Nat :=
-        match bSlots.getLast? with
-        | some (.br tgt ..) => if tgt.toNat < nb then [tgt.toNat] else []
-        | some (.brCond _ tb _ _ fb _ _ _) =>
-          (if tb.toNat < nb then [tb.toNat] else []) ++
-          (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
-        | _ => []
-      (uses, defs, succs)
-  let initLive : LiveSets := Array.replicate nb []
-  let (_, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
-  (List.range nb).foldl
-    (init := ([] : List (UInt32 × UInt16 × UInt32 × List VReg)))
-    fun obsAcc0 bi =>
-      let blk := nthD blks bi default
-      let bSlots := nthD slices bi []
-      let stop := blk.endOp.toNat
-      let (_, _, blkObs) := bSlots.reverse.foldl
-        (init := (stop, nthD liveOut bi [], ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
-        fun (nextPc, liveHere, oAcc) sl =>
-          let pc := nextPc - 1
-          let defs := slotDefs sl
-          let uses := slotUses fn sl
-          let liveBefore := unionRegs uses (diffRegs liveHere defs)
-          let oAcc' :=
-            match sl with
-            | .observePt obsId _ => (obsId, bi.toUInt16, pc.toUInt32, liveBefore) :: oAcc
-            | _ => oAcc
-          (pc, liveBefore, oAcc')
-      obsAcc0 ++ blkObs
-
-/-- Fast backward liveness returning the exact set of value registers live across each
-    `.call` slot (indexed by the call's unique `tokOut` token). -/
+def computeObserveLiveSets (fn : SinterFunc) : List TreeScan.Obs :=
+  (TreeScan.points fn (TreeScan.analyze fn)).obs
 def computeCallLiveSets (fn : SinterFunc) : List (VReg × List VReg) :=
-  let blks := fn.blocks
-  let nb := blks.size
-  let slices := fn.blockSlices.getD #[]
-  let blkInfo : List (List VReg × List VReg × List Nat) :=
-    (List.range nb).map fun bi =>
-      let blk := nthD blks bi default
-      let bSlots := nthD slices bi []
-      let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
-      let (uses, defs) := bSlots.foldl
-        (init := (([] : List VReg), params))
-        fun (uAcc, dAcc) sl =>
-          let newUses := (slotUses fn sl).filter fun r => !dAcc.contains r
-          (unionRegs uAcc newUses, unionRegs dAcc (slotDefs sl))
-      let succs : List Nat :=
-        match bSlots.getLast? with
-        | some (.br tgt ..) => if tgt.toNat < nb then [tgt.toNat] else []
-        | some (.brCond _ tb _ _ fb _ _ _) =>
-          (if tb.toNat < nb then [tb.toNat] else []) ++
-          (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
-        | _ => []
-      (uses, defs, succs)
-  let initLive : LiveSets := Array.replicate nb []
-  let (_, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
-  (List.range nb).foldl
-    (init := ([] : List (VReg × List VReg)))
-    fun callAcc0 bi =>
-      let bSlots := nthD slices bi []
-      let (_, blkCalls) := bSlots.reverse.foldl
-        (init := (nthD liveOut bi [], ([] : List (VReg × List VReg))))
-        fun (liveHere, cAcc) sl =>
-          let defs := slotDefs sl
-          let uses := slotUses fn sl
-          let liveBefore := unionRegs uses (diffRegs liveHere defs)
-          let cAcc' :=
-            match sl with
-            | .call _ dst tokOut _ _ _ _ => (tokOut, diffRegs liveHere [dst]) :: cAcc
-            | _ => cAcc
-          (liveBefore, cAcc')
-      callAcc0 ++ blkCalls
+  (TreeScan.points fn (TreeScan.analyze fn)).calls
 
-/-- Allocation metadata: live intervals, `ObservePt` live sets, call-crossing registers,
-    whether `fn` contains any `.call`, and copy-affinity edges from `.mov`/`.br`/`.brCond`. -/
-private structure AllocMeta where
-  ivals        : Array (Option (Nat × Nat))
-  obsLive      : List (UInt32 × UInt16 × UInt32 × List VReg)
-  hasCall      : Bool
-  callCrossing : List VReg
-  affinities   : List (VReg × VReg)
-
-/-- Allocation distinguishes reads at 2*pc from writes at 2*pc+1. A last-use
-    operand can then supply the result register, including in the first slot of
-    a block. Block parameters arrive together before the first read. -/
-private def computeAllocMeta (fn : SinterFunc) (split : Bool) : AllocMeta :=
-  let blks := fn.blocks
-  let nb := blks.size
-  let nr := fn.numRegs.toNat
-  let slices := fn.blockSlices.getD #[]
-  let blkParamsList : List (List VReg) :=
-    (List.range nb).map fun bi =>
-      let blk := nthD blks bi default
-      (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
-  let blkParams := blkParamsList.toArray
-  let blkInfo : List (List VReg × List VReg × List Nat) :=
-    (List.range nb).map fun bi =>
-      let bSlots := nthD slices bi []
-      let params := nthD blkParams bi []
-      let (uses, defs) := bSlots.foldl
-        (init := (([] : List VReg), params))
-        fun (uAcc, dAcc) sl =>
-          let newUses := (slotUses fn sl).filter fun r => !dAcc.contains r
-          (unionRegs uAcc newUses, unionRegs dAcc (slotDefs sl))
-      let succs : List Nat :=
-        match bSlots.getLast? with
-        | some (.br tgt ..) => if tgt.toNat < nb then [tgt.toNat] else []
-        | some (.brCond _ tb _ _ fb _ _ _) =>
-          (if tb.toNat < nb then [tb.toNat] else []) ++
-          (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
-        | _ => []
-      (uses, defs, succs)
-  let initLive : LiveSets := Array.replicate nb []
-  let (liveIn, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
-  let readPos (pc : Nat) := if split then 2 * pc else pc
-  let writePos (pc : Nat) := if split then 2 * pc + 1 else pc
-  let initIvals : Array (Option (Nat × Nat)) := Array.replicate nr none
-  let extendIval (iv : Array (Option (Nat × Nat))) (r : VReg) (pos : Nat) : Array (Option (Nat × Nat)) :=
-    if h : r.toNat < iv.size then
-      match iv[r.toNat] with
-      | none => iv.set r.toNat (some (pos, pos))
-      | some (lo, hi) => iv.set r.toNat (some (min lo pos, max hi pos))
-    else iv
-  let edgeAff (tgt : UInt16) (aOff : UInt16) (aCnt : UInt8) : List (VReg × VReg) :=
-    if tgt.toNat < nb then
-      let actuals := (fn.getArgs aOff aCnt).getD []
-      let formals := nthD blkParams tgt.toNat []
-      actuals.zip formals
-    else []
-  let (ivalsList, obsOut, hasCall, callCrossing, affinities) := (List.range nb).foldl
-    (init := (initIvals, ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
-              false, ([] : List VReg), ([] : List (VReg × VReg))))
-    fun (ivals0, obsAcc0, hasC0, cross0, aff0) bi =>
-      let blk := nthD blks bi default
-      let bSlots := nthD slices bi []
-      let start := blk.startOp.toNat
-      let stop  := blk.endOp.toNat
-      let params := nthD blkParams bi []
-      let ivals1 := params.foldl (fun iv r => extendIval iv r (readPos start)) ivals0
-      let ivals2 := (nthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
-      let ivals3 := (nthD liveOut bi []).foldl (fun iv r => extendIval iv r (writePos (stop - 1))) ivals2
-      let (_, _, ivals4, blkObs, hasC1, cross1, aff1) := bSlots.reverse.foldl
-        (init := (stop, nthD liveOut bi [], ivals3,
-                  ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
-                  hasC0, cross0, aff0))
-        fun (nextPc, liveHere, iv, oAcc, hasC, cross, aff) sl =>
-          let pc := nextPc - 1
-          let defs := slotDefs sl
-          let uses := slotUses fn sl
-          let iv := defs.foldl (fun a r =>
-            if liveHere.contains r then extendIval a r (writePos pc) else a) iv
-          let iv := uses.foldl (fun a r => extendIval a r (readPos pc)) iv
-          let liveBefore := unionRegs uses (diffRegs liveHere defs)
-          let oAcc' :=
-            match sl with
-            | .observePt obsId _ => (obsId, bi.toUInt16, pc.toUInt32, liveBefore) :: oAcc
-            | _ => oAcc
-          let (hasC', cross') :=
-            match sl with
-            | .call _ dst _ _ _ _ _ => (true, unionRegs cross (diffRegs liveHere [dst]))
-            | _ => (hasC, cross)
-          let aff' :=
-            match sl with
-            | .mov _ dst src => (src, dst) :: aff
-            | .br tgt aOff aCnt _ => edgeAff tgt aOff aCnt ++ aff
-            | .brCond _ tb tOff tCnt fb fOff fCnt _ =>
-              edgeAff tb tOff tCnt ++ edgeAff fb fOff fCnt ++ aff
-            | _ => aff
-          (pc, liveBefore, iv, oAcc', hasC', cross', aff')
-      (ivals4, obsAcc0 ++ blkObs, hasC1, cross1, aff1)
-  { ivals := ivalsList, obsLive := obsOut, hasCall, callCrossing, affinities }
-
-/-- Inclusive slot intervals. Dead definitions occupy just their defining slot.
-    Observation and interval positions in this public view are always op indices. -/
+/-- Diagnostic hulls only. Never used to decide interference. -/
 def computeLiveIntervals (fn : SinterFunc) :
-    Array (Option (Nat × Nat)) × List (UInt32 × UInt16 × UInt32 × List VReg) :=
-  let am := computeAllocMeta fn false
-  (am.ivals, am.obsLive)
+    Array (Option (Nat × Nat)) × List TreeScan.Obs := Id.run do
+  let flow := TreeScan.analyze fn
+  let extend (a : Array (Option (Nat × Nat))) (pc : Nat) (r : VReg) :=
+    if h : r.toNat < a.size then
+      let (lo,hi) := a[r.toNat].getD (pc,pc)
+      a.set r.toNat (some (min lo pc,max hi pc))
+    else a
+  let mut a := Array.replicate fn.numRegs.toNat none
+  for b in List.range fn.blocks.size do
+    let mut pc := fn.blocks[b]!.startOp.toNat
+    for r in flow.ins[b]! ++ flow.params[b]! do a := extend a pc r
+    for sl in flow.bodies[b]! do
+      for r in slotUses fn sl ++ slotDefs sl do a := extend a pc r
+      pc := pc + 1
+    for r in flow.outs[b]! do a := extend a (pc - 1) r
+  return (a,(TreeScan.points fn flow).obs)
 
-/-- Default callee-saved physical GPR indices for standard targets
-    (`0..3` = `rbx, r12..r14` on x86-64 `10`-GPR pool; `12..15` = `x20..x23` on ARM64 `16`-GPR pool). -/
 def defaultCalleeSavedGprs (numPhysGprs : Nat) : List UInt8 :=
   if numPhysGprs == 16 then [12, 13, 14, 15]
-  else if numPhysGprs == 10 then [0, 1, 2, 3]
+  else if numPhysGprs == 10 || numPhysGprs == 9 then [0, 1, 2, 3]
   else []
 
-/-- Pass 2: Coalescing & call-aware linear-scan physical GPR, 128-bit FP/SIMD, & stack-spill
-    allocator over `[defPos, lastUsePos]`:
-    - Prefers callee-saved GPRs for intervals live across any `.call`, and caller-saved GPRs
-      for leaf/short intervals that do not cross a `.call`.
-    - Coalesces `.mov` and `.br`/`.brCond` block-argument pairs into the same physical register
-      whenever an affine partner's register is free, eliminating redundant `MOV` instructions. -/
+namespace TreeScan
+
+structure Bank where
+  phys : UInt32 := 0
+  stack : Nat := 0
+
+private def bit (p : UInt8) : UInt32 := 1 <<< p.toUInt32
+
+private def ctz (x : UInt32) : UInt8 :=
+  ((x &&& (0 - x)).toNat.log2).toUInt8
+
+private def full (n : Nat) : UInt32 :=
+  if n >= 32 then 0xffffffff else (1 <<< n.toUInt32) - 1
+
+private def Bank.mark (a : Bank) (l : RegLoc) (on : Bool) : Bank :=
+  match l with
+  | .physGpr p | .physSimd p =>
+    { a with phys := if on then a.phys ||| bit p else a.phys &&& ~~~(bit p) }
+  | .spill p | .spill128 p =>
+    let m := 1 <<< p.toNat
+    { a with stack := if on then a.stack ||| m else a.stack - (a.stack &&& m) }
+  | .erased => a
+
+private structure Colors where
+  locs : Array RegLoc
+  int : Bank := {}
+  vec : Bank := {}
+  gprs : Nat := 0
+  simds : Nat := 0
+  spills : Nat := 0
+  wide : Nat := 0
+
+private def Colors.mark (s : Colors) (l : RegLoc) (on : Bool) : Colors :=
+  if l.isSimd then { s with vec := s.vec.mark l on }
+  else { s with int := s.int.mark l on }
+
+private structure Config where
+  flow : Flow
+  types : Array ValTy
+  cross : Array Bool
+  gp : UInt32
+  fp : UInt32
+  saved : UInt32
+  cold : Array Bool := #[]
+
+private def hint (vec : Bool) (pool : UInt32) (l : RegLoc) : UInt32 :=
+  if vec != l.isSimd then 0 else match l with
+    | .physGpr p | .physSimd p => pool &&& bit p
+    | _ => 0
+
+private def paint (cfg : Config) (s : Colors) (r : VReg) (reuse : RegLoc) : Colors :=
+  let i := r.toNat
+  let ty := cfg.types[i]?.getD .tok
+  if ty == .tok || ty == .shapeGuard || i >= s.locs.size then s else
+  let vec := ty == .v128 || ty == .f32 || ty == .f64
+  let bank := if vec then s.vec else s.int
+  let avail := if !vec && cfg.cold[i]?.getD false then 0 else
+    (if vec then cfg.fp else cfg.gp) &&& ~~~bank.phys
+  let loc := if avail == 0 then
+      -- Lowest clear bit, also for frames larger than 32 slots.
+      let slot := ((bank.stack + 1) ^^^ bank.stack).log2.toUInt16
+      if vec then RegLoc.spill128 slot else .spill slot
+    else
+      let pref := if vec then avail else
+        avail &&& (if cfg.cross[i]! then cfg.saved else ~~~cfg.saved)
+      let pool := if pref == 0 then avail else pref
+      let bias := cfg.flow.partners[i]!.foldl (init := 0) fun a y =>
+        a ||| hint vec pool s.locs[y.toNat]!
+      let dying := hint vec pool reuse
+      let p := ctz (if bias != 0 then bias else if dying != 0 then dying else pool)
+      if vec then RegLoc.physSimd p else .physGpr p
+  let s := { s with locs := s.locs.set! i loc }
+  let s := match loc with
+    | .physGpr p => { s with gprs := max s.gprs (p.toNat+1) }
+    | .physSimd p => { s with simds := max s.simds (p.toNat+1) }
+    | .spill p => { s with spills := max s.spills (p.toNat+1) }
+    | .spill128 p => { s with wide := max s.wide (p.toNat+1) }
+    | .erased => s
+  s.mark loc true
+
+-- Distinguish read and write phases. Compute last uses in a single
+-- reverse walk, using the block index as a generation stamp.
+private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.run do
+  let flow := cfg.flow
+  let mut s : Colors := { locs := Array.replicate fn.numRegs.toNat .erased }
+  let mut seen := Array.replicate fn.numRegs.toNat fn.blocks.size
+  for b in tree.order do
+    s := { s with int := {}, vec := {} }
+    for r in flow.ins[b]! do s := s.mark s.locs[r.toNat]! true
+    for r in flow.outs[b]! do seen := seen.set! r.toNat b
+    let mut body := []
+    for sl in flow.bodies[b]!.reverse do
+      let mut kills := []
+      for r in slotUses fn sl do
+        if r.toNat < seen.size && seen[r.toNat]! != b then
+          seen := seen.set! r.toNat b
+          kills := r :: kills
+      body := (kills,slotDefs sl) :: body
+    -- Take available incoming colors before unhinted parameters can
+    -- occupy them. Parameters are simultaneous, including dead ones.
+    let mut later := []
+    for r in flow.params[b]! do
+      let free := (flow.partners[r.toNat]?.getD []).any fun x =>
+        let l := s.locs[x.toNat]!
+        hint l.isSimd (~~~(if l.isSimd then s.vec.phys else s.int.phys)) l != 0
+      if free then s := paint cfg s r .erased else later := r :: later
+    -- Use reverse parameter order on ties, as in the ABI trace witnesses.
+    for r in later do s := paint cfg s r .erased
+    for r in flow.params[b]! do
+      if r.toNat < seen.size && seen[r.toNat]! != b then s := s.mark s.locs[r.toNat]! false
+    for (kills,defs) in body do
+      let mut dying := RegLoc.erased
+      let mut latest := 0
+      for r in kills do
+        let l := s.locs[r.toNat]!
+        s := s.mark l false
+        if r.toNat >= latest then
+          dying := l
+          latest := r.toNat
+      for d in defs do
+        if cfg.flow.used[d.toNat]?.getD false then s := paint cfg s d dying
+  return s
+
+-- A MIN miss in one arm can be expensive if the same unsplit
+-- name is read often in another arm. Compare the two legal colorings
+-- by counting actual frame accesses, without building a conflict graph.
+private def frameCost (fn : SinterFunc) (flow : Flow) (c : Colors) : Nat := Id.run do
+  let mut cost := 0
+  for body in flow.bodies do
+    for s in body do
+      for r in slotUses fn s ++ slotDefs s do
+        if let some (.spill _) := c.locs[r.toNat]? then cost := cost + 1
+  return cost
+
+def allocate (fn : SinterFunc) (ng nv : Nat) (saved : List UInt8) : AllocPlan := Id.run do
+  let flow := analyze fn
+  let pts := points fn flow
+  let mut cross := Array.replicate fn.numRegs.toNat false
+  for (_,rs) in pts.calls do
+    for r in rs do
+      if r.toNat < cross.size then cross := cross.set! r.toNat true
+  let mask := saved.foldl (fun a p => if p < 32 then a ||| bit p else a) 0
+  let tree := dominators flow
+  let cfg : Config := ⟨flow,fn.regTypes,cross,full ng,full nv,mask,#[]⟩
+  let first := color fn tree cfg
+  -- A perfect coloring never pays for MIN. Under pressure reserve
+  -- homes before coloring, so a replacement cannot retroactively
+  -- invalidate a color in a previously visited sibling subtree.
+  let c := if first.spills == 0 || ng == 0 then first else
+    let homes := (Sinter.Opt.Min.plan fn flow tree ng ng true).cold
+    let second := color fn tree { cfg with cold := homes }
+    if frameCost fn flow second <= frameCost fn flow first then second else first
+  let obs := pts.obs.map fun (id,b,pc,rs) =>
+    (id,b,pc,rs.map fun r => (r,c.locs[r.toNat]?.getD .erased))
+  return ⟨c.gprs.toUInt8,c.simds.toUInt8,c.spills.toUInt16,c.wide.toUInt16,c.locs,obs⟩
+
+end TreeScan
+
+/-- Compatibility entry point for native emitters and existing certificates. -/
 def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat := 12)
     (calleeSavedGprs : List UInt8 := defaultCalleeSavedGprs numPhysGprs) : AllocPlan :=
-  let am := computeAllocMeta fn true
-  let ivals := am.ivals
-  let obsLive := am.obsLive
-  let hasCall := am.hasCall
-  let callCrossing := am.callCrossing
-  let affinities := am.affinities
-  let nr := fn.numRegs.toNat
-  let isSimdTy (ty : ValTy) : Bool := ty == .f32 || ty == .f64 || ty == .v128
-  -- Collect non-erased integer vs FP/SIMD registers sorted by ascending `defPos`
-  let gprRegs : List (VReg × Nat × Nat) :=
-    (List.range nr).filterMap fun ri =>
-      let ty := if h : ri < fn.regTypes.size then fn.regTypes[ri] else .tok
-      if ty == .tok || ty == .shapeGuard || isSimdTy ty then none else
-      match ivals[ri]! with
-      | some (lo, hi) => some (ri.toUInt16, lo, hi)
-      | none          => none
-  let simdRegs : List (VReg × Nat × Nat) :=
-    (List.range nr).filterMap fun ri =>
-      let ty := if h : ri < fn.regTypes.size then fn.regTypes[ri] else .tok
-      if !isSimdTy ty then none else
-      match ivals[ri]! with
-      | some (lo, hi) => some (ri.toUInt16, lo, hi)
-      | none          => none
-  let rec insertByLo (item : VReg × Nat × Nat) : List (VReg × Nat × Nat) → List (VReg × Nat × Nat)
-    | [] => [item]
-    | x :: xs => if item.2.1 < x.2.1 then item :: x :: xs else x :: insertByLo item xs
-  let sortedGpr  := gprRegs.foldr insertByLo []
-  let sortedSimd := simdRegs.foldr insertByLo []
-  let freeGprInit : List UInt8 := (List.range numPhysGprs).map Nat.toUInt8
-  let calleeSaved := calleeSavedGprs.filter fun p => p.toNat < numPhysGprs
-  let (locs1, _, maxPhys, numSpills) := sortedGpr.foldl
-    (init := (Array.replicate nr RegLoc.erased,
-              ([] : List (VReg × UInt8 × Nat)),
-              (0 : Nat), (0 : UInt16)))
-    fun (locsAcc, livePhys, maxP, spills) (r, lo, hi) =>
-      let stillLive := livePhys.filter fun (_, _, endPos) => lo ≤ endPos
-      let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
-      let usedSet := stillLive.map (·.2.1)
-      let availAll := (freed ++ freeGprInit).filter fun p => !usedSet.contains p
-      let availCallee := availAll.filter fun p => calleeSaved.contains p
-      let availCaller := availAll.filter fun p => !calleeSaved.contains p
-      let findCoalesced (pool : List UInt8) : Option UInt8 :=
-        affinities.findSome? fun (u, v) =>
-          let partner? := if u == r then some v else if v == r then some u else none
-          match partner? with
-          | some partner =>
-            if h : partner.toNat < locsAcc.size then
-              match locsAcc[partner.toNat] with
-              | .physGpr p => if pool.contains p then some p else none
-              | _ => none
-            else none
-          | none => none
-      let chosen? : Option UInt8 :=
-        if hasCall && !calleeSaved.isEmpty then
-          if callCrossing.contains r then
-            match findCoalesced availCallee with
-            | some p => some p
-            | none =>
-              match availCallee with
-              | p :: _ => some p
-              | [] =>
-                match findCoalesced availCaller with
-                | some p => some p
-                | none => availCaller.head?
-          else
-            match findCoalesced availAll with
-            | some p => some p
-            | none => (availCaller ++ availCallee).head?
-        else
-          match findCoalesced availAll with
-          | some p => some p
-          | none => (availCaller ++ availCallee).head?
-      match chosen? with
-      | some p =>
-        let maxP' := max maxP (p.toNat + 1)
-        (locsAcc.set! r.toNat (.physGpr p), (r, p, hi) :: stillLive, maxP', spills)
-      | none =>
-        -- Poletto-Sarkar longest-future-end eviction: keep short-lived inner temporaries in GPRs!
-        let maxActive := stillLive.foldl (fun best cur =>
-          match best with
-          | none => some cur
-          | some b => if cur.2.2 > b.2.2 then some cur else some b) none
-        match maxActive with
-        | some (evR, evP, evEnd) =>
-          if evEnd > hi then
-            let still' := (r, evP, hi) :: (stillLive.filter fun (vr, _, _) => vr != evR)
-            ((locsAcc.set! evR.toNat (.spill spills)).set! r.toNat (.physGpr evP), still', maxP, spills + 1)
-          else
-            (locsAcc.set! r.toNat (.spill spills), stillLive, maxP, spills + 1)
-        | none =>
-          (locsAcc.set! r.toNat (.spill spills), stillLive, maxP, spills + 1)
-  let freeSimdInit : List UInt8 := (List.range numPhysSimds).map Nat.toUInt8
-  let (locs, _, maxSimd, numSpill128) := sortedSimd.foldl
-    (init := (locs1,
-              ([] : List (VReg × UInt8 × Nat)),
-              (0 : Nat), (0 : UInt16)))
-    fun (locsAcc, livePhys, maxS, spills) (r, lo, hi) =>
-      let stillLive := livePhys.filter fun (_, _, endPos) => lo ≤ endPos
-      let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
-      let usedSet := stillLive.map (·.2.1)
-      let avail := (freed ++ freeSimdInit).filter fun p => !usedSet.contains p
-      let findCoalescedSimd : Option UInt8 :=
-        affinities.findSome? fun (u, v) =>
-          let partner? := if u == r then some v else if v == r then some u else none
-          match partner? with
-          | some partner =>
-            if h : partner.toNat < locsAcc.size then
-              match locsAcc[partner.toNat] with
-              | .physSimd p => if avail.contains p then some p else none
-              | _ => none
-            else none
-          | none => none
-      let chosenSimd? : Option UInt8 :=
-        match findCoalescedSimd with
-        | some p => some p
-        | none => avail.head?
-      match chosenSimd? with
-      | some p =>
-        let maxS' := max maxS (p.toNat + 1)
-        (locsAcc.set! r.toNat (.physSimd p), (r, p, hi) :: stillLive, maxS', spills)
-      | none =>
-        let maxActive := stillLive.foldl (fun best cur =>
-          match best with
-          | none => some cur
-          | some b => if cur.2.2 > b.2.2 then some cur else some b) none
-        match maxActive with
-        | some (evR, evP, evEnd) =>
-          if evEnd > hi then
-            let still' := (r, evP, hi) :: (stillLive.filter fun (vr, _, _) => vr != evR)
-            ((locsAcc.set! evR.toNat (.spill128 spills)).set! r.toNat (.physSimd evP), still', maxS, spills + 1)
-          else
-            (locsAcc.set! r.toNat (.spill128 spills), stillLive, maxS, spills + 1)
-        | none =>
-          (locsAcc.set! r.toNat (.spill128 spills), stillLive, maxS, spills + 1)
-  let liveAtObs := obsLive.map fun (obsId, blkId, pc, regs) =>
-    (obsId, blkId, pc, regs.map fun r => (r, if h : r.toNat < locs.size then locs[r.toNat] else .erased))
-  { numPhysUsed := maxPhys.toUInt8
-    numSimdUsed := maxSimd.toUInt8
-    numSpills
-    numSpill128
-    locs
-    liveAtObs }
+  TreeScan.allocate fn numPhysGprs numPhysSimds calleeSavedGprs
 
 /-! ## Canonical State Recovery from Physical Registers & Stack Spills at `ObservePt` -/
 

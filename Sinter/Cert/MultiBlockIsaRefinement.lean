@@ -158,12 +158,22 @@ def aGraph : Graph AInstruction := ordinary (I := A.Ins) <|
       yes := [.branchZero 1 false false 6] ++ aMoves ++ [.go (-6)] },
     na 2 6 36 [(2,5)] [.set 0 (.mov 2)]] }
 
+private theorem emit_eq_getD {α : Type} [Inhabited α] (o : Option α) (h : o.isSome = true) :
+    o = some (o.getD default) := by
+  cases o with
+  | none => cases h
+  | some _ => rfl
+
 theorem emitted :
     checkModuleWf swap = true ∧ X64.emitModuleX64 swap = some xResult ∧
     Arm64.emitModuleArm64 swap = some aResult ∧
     checkNativeModuleX64 swap xResult.1 xResult.2 = true ∧
-    checkNativeModuleArm64 swap aResult.1 aResult.2 = true := by
-  refine ⟨?_,?_,?_,?_,?_⟩ <;> with_unfolding_all rfl
+    checkNativeModuleArm64 swap aResult.1 aResult.2 = true :=
+  ⟨by decide +kernel,
+   emit_eq_getD _ (by decide +kernel),
+   emit_eq_getD _ (by decide +kernel),
+   by decide +kernel,
+   by decide +kernel⟩
 
 theorem xValid : checkGraph xIsa xGraph swap (layoutX64 swap xResult.2) = true := by
   decide +kernel
@@ -385,20 +395,20 @@ def xGraph : Graph XInstruction :=
     nodes := [
       xNode 0 0 6 [(7,0),(6,1)] [.cmp 7 6],
       { xNode 0 1 9 [(15,3)] [.jump false true (.inl 9)] with yes := [.jump false false (.inl 9)] },
-      xNode 1 2 11 [] [.ordinary (.set 7 (.li32 1))],
-      xNode 1 3 16 [(7,6)] [.ordinary (.set 0 (.mov 7))],
-      xNode 2 4 20 [] [.ordinary (.set 7 (.li32 2))],
-      xNode 2 5 25 [(7,7)] [.ordinary (.set 0 (.mov 7))]] }
+      xNode 1 2 11 [] [.ordinary (.set 6 (.li32 1))],
+      xNode 1 3 16 [(6,6)] [.ordinary (.set 0 (.mov 6))],
+      xNode 2 4 20 [] [.ordinary (.set 6 (.li32 2))],
+      xNode 2 5 25 [(6,7)] [.ordinary (.set 0 (.mov 6))]] }
 
 def aGraph : Graph AInstruction :=
   { prologue := [.ordinary (.set 13 (.mov 1)),.ordinary (.set 1 (.mov 2)),.ordinary (.set 2 (.mov 13))]
     nodes := [
       aNode 0 0 12 [(2,0),(1,1)] [.cmp 2 1],
       { aNode 0 1 16 [(15,3)] [.jump false true 4] with yes := [.jump false false 4] },
-      aNode 1 2 20 [] [.ordinary (.set 2 (.li 1))],
-      aNode 1 3 24 [(2,6)] [.ordinary (.set 0 (.mov 2))],
-      aNode 2 4 32 [] [.ordinary (.set 2 (.li 2))],
-      aNode 2 5 36 [(2,7)] [.ordinary (.set 0 (.mov 2))]] }
+      aNode 1 2 20 [] [.ordinary (.set 1 (.li 1))],
+      aNode 1 3 24 [(1,6)] [.ordinary (.set 0 (.mov 1))],
+      aNode 2 4 32 [] [.ordinary (.set 1 (.li 2))],
+      aNode 2 5 36 [(1,7)] [.ordinary (.set 0 (.mov 1))]] }
 
 theorem valid :
     checkNativeModuleX64 gate xOut.1 xOut.2 = true ∧
@@ -442,5 +452,499 @@ theorem machines (x y : UInt64) (o : Oracle) :
 
 #trjitt_verify_axioms valid
 #trjitt_verify_axioms machines
+
+/-- #tooth. Corrupt the fused `CMP` in `Fused.gate` (flipping `JE`/`JNE` opcode bit on x64 and
+    inverting `B.NE` to `B.EQ` on ARM64) without changing image lengths. Both the structural
+    native checkers and the fused-flag CFG validator must refuse the mutated binaries. -/
+private def overwriteFused (code : ByteArray) (atByte : Nat) (bytes : List UInt8) : ByteArray :=
+  ByteArray.mk (code.data.toList.take atByte ++ bytes ++ code.data.toList.drop (atByte + bytes.length)).toArray
+
+theorem tooth_fused_condition_flip :
+    let badX := overwriteFused xOut.1 9 [0x74]  -- JNE (0x75) -> JE (0x74)
+    let badA := overwriteFused aOut.1 16 [0x80] -- B.NE (cond=1 -> 0x81) -> B.EQ (cond=0 -> 0x80)
+    badX.size = xOut.1.size ∧ badA.size = aOut.1.size ∧
+    checkNativeModuleX64 gate badX xOut.2 = false ∧
+    checkNativeModuleArm64 gate badA aOut.2 = false ∧
+    supportedCfgFragment xIsa badX xGraph gate = false ∧
+    supportedCfgFragment aIsa badA aGraph gate = false := by
+  decide +kernel
+
+#trjitt_verify_axioms tooth_fused_condition_flip
 end Fused
+
+/-! ## Automatic CFG Machine-Refinement Certificate Generator (`buildGraphX64` / `buildGraphArm64`)
+
+Synthesizes `Graph XInstruction` and `Graph AInstruction` certificates automatically from
+`(m : SinterModule)` and its backend witness `(X64ModWitness / Arm64ModWitness)`. The generator
+sits completely outside the trust boundary: every generated graph is checked independently by
+`checkGraph` before invoking `simulates_multiblock_cfg_x64` / `simulates_multiblock_cfg_arm64`. -/
+namespace AutoGraph
+
+private def xRegOf? (plan : AllocPlan) (r : VReg) : Option Reg :=
+  match plan.locOf r with
+  | .physGpr p => if p < 10 then some (regOf (X64.physGprOf p).toNat) else none
+  | _ => none
+
+private def aRegOf? (plan : AllocPlan) (r : VReg) : Option Reg :=
+  match plan.locOf r with
+  | .physGpr p => if p < 12 then some (regOf (Arm64.physGprOf p).toNat) else none
+  | _ => none
+
+private def blockLiveBefore (fn : SinterFunc) (flow : TreeScan.Flow) (bi : Nat) : List (List VReg) :=
+  let slots := flow.bodies[bi]!
+  (slots.foldr (init := (flow.outs[bi]!, ([] : List (List VReg)))) fun sl (after, acc) =>
+    let before := (slotUses fn sl ++ after.filter (fun r => !(slotDefs sl).contains r)).eraseDups
+    (before, before :: acc)).2
+
+private def livePairs (regOf? : VReg → Option Reg) (info : BranchInfo) (sl : SinterSlot)
+    (rs : List VReg) : Option (List (Reg × VReg)) :=
+  let fusedCond? : Option VReg :=
+    match sl with
+    | .brCond c .. => if info.atReg c == .flags .eq none then some c else none
+    | _ => none
+  rs.foldrM (init := []) fun r acc =>
+    if fusedCond? == some r then some ((15, r) :: acc)
+    else match regOf? r with
+      | some reg => some ((reg, r) :: acc)
+      | none => none
+
+private def xRel (short : Bool) (d : Int) : X.Rel :=
+  if short then .inl (Int8.ofInt d) else .inr (Int32.ofInt d)
+
+private def xMov (d s : Reg) : List XInstruction :=
+  if d == s then [] else [.ordinary (.set d (.mov s))]
+
+private def xPrologue? (fn : SinterFunc) (plan : AllocPlan) : Option (List XInstruction) := do
+  guard (plan.numSpills == 0 && plan.numSpill128 == 0 && !usesTable fn && !hasCalls fn &&
+    (savedGprs plan [0, 1, 2, 3]).isEmpty)
+  let args := entryFormals fn
+  guard (args.length ≤ 5)
+  let regs ← args.zipIdx.mapM fun (f, i) => do
+    match plan.locOf f with
+    | .physGpr p =>
+      guard (p < 10)
+      some ((X64.abiArgReg i).toUInt16, (X64.physGprOf p).toUInt16)
+    | _ => none
+  let bank := { plan with locs := ((List.range 16).map fun i => RegLoc.physGpr i.toUInt8).toArray }
+  let moves := scheduleParallelMoves bank bank (regs.map Prod.fst) (regs.map Prod.snd) false
+  return moves.flatMap fun
+    | .copy a f => xMov (regOf f.toNat) (regOf a.toNat)
+    | .save a => xMov 0 (regOf a.toNat)
+    | .restore f => xMov (regOf f.toNat) 0
+
+private def xBodySlot? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
+    (sl : SinterSlot) : Option (List XInstruction) := do
+  let reg := xRegOf? plan
+  match sl with
+  | .observePt .. => some []
+  | .const64 _ d v =>
+    if info.atReg d == .omit then some []
+    else if plan.locOf d == .erased then some []
+    else do
+      let rD ← reg d
+      some [.ordinary (.set rD (X.literalOp v))]
+  | .mov _ d a =>
+    if plan.locOf d == .erased then some []
+    else do
+      let rD ← reg d
+      let rA ← reg a
+      some (xMov rD rA)
+  | .alu op d a b =>
+    if plan.locOf d == .erased then some []
+    else do
+      let rD ← reg d
+      let rA ← reg a
+      let rB ← reg b
+      match op with
+      | .shl64 | .lshr64 =>
+        some (xMov 0 rA ++ xMov 2 rB ++ xMov 1 2 ++
+              [.ordinary (.set 0 (.cl (op == .shl64)))] ++ xMov rD 0)
+      | .add64 | .sub64 | .and64 | .or64 | .xor64 =>
+        if op == .add64 && fn.blocks.size > 1 && rD ≠ rA && rD ≠ rB then none
+        else if rD ≠ rB then
+          some (xMov rD rA ++ [.ordinary (.set rD (.rr (X.opcode op) rB))])
+        else if op == .sub64 then
+          some (xMov 0 rA ++ [.ordinary (.set 0 (.rr .sub rB))] ++ xMov rD 0)
+        else
+          some [.ordinary (.set rD (.rr (X.opcode op) rA))]
+      | _ => none
+  | .aluImm op d a k =>
+    match info.atReg d with
+    | .omit | .flags .. => some []
+    | _ =>
+      if plan.locOf d == .erased then some []
+      else do
+        let rD ← reg d
+        let rA ← reg a
+        let imm := Int32.ofBitVec k.toBitVec
+        match op with
+        | .sub64 =>
+          if fn.blocks.size > 1 && k == 1 then some [.ordinary (.set rD (.dec rA))]
+          else some (xMov rD rA ++ [.ordinary (.set rD (.ri .sub imm))])
+        | .add64 => some [.ordinary (.set rD (.addOffset rA imm))]
+        | .and64 | .or64 | .xor64 =>
+          some (xMov rD rA ++ [.ordinary (.set rD (.ri (X.opcode op) imm))])
+        | .shl64 | .lshr64 =>
+          some (xMov rD rA ++ [.ordinary (.set rD (.si (op == .shl64) (sext k) (k &&& 63).toUInt8))])
+        | _ => none
+  | .cmp .eq false d a b =>
+    if info.atReg d == .flags .eq none then do
+      let rA ← reg a
+      let rB ← reg b
+      some [.cmp rA rB]
+    else none
+  | _ => none
+
+private def xTerm? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (s1 s2 : Bool) (term : SinterSlot) :
+    Option (List XInstruction × List XInstruction) := do
+  let edgeMoves := fun (t o : UInt16) (n : UInt8) => do
+    let blk ← fn.blocks[t.toNat]?
+    let actuals ← fn.getArgs o n
+    let formals ← fn.getArgs blk.paramsOff blk.paramsCnt
+    let bs := X64.emitParallelMoves plan plan actuals formals
+    let ms ← scheduled xCopies plan actuals formals
+    return (bs, ms.map Flags.Ins.ordinary)
+  let jumpIns := fun (t : UInt16) (atPc : Nat) (short fall : Bool) =>
+    if fall && t.toNat == bi + 1 then [] else
+    let d : Int := ((offs[t.toNat]?.getD 0 : Nat) : Int) - (atPc + if short then 2 else 5 : Nat)
+    [.ordinary (.go (xRel short d))]
+  match term with
+  | .ret .i64 r _ =>
+    let rR ← xRegOf? plan r
+    let ins := xMov 0 rR
+    return (ins, ins)
+  | .br t o n _ =>
+    let (bs, ms) ← edgeMoves t o n
+    let ins := ms ++ jumpIns t (pc + bs.length) s1 true
+    return (ins, ins)
+  | .brCond c t toff tn f foff fnn _ =>
+    let (tm, tms) ← edgeMoves t toff tn
+    let (fm, fms) ← edgeMoves f foff fnn
+    let fusedEq := info.atReg c == .flags .eq none
+    let headLen ←
+      match info.atReg c with
+      | .flags .eq none => some 0
+      | .flags .. => none
+      | _ => some 3 -- `test r64, r64`
+    let rC? := xRegOf? plan c
+    let base := pc + headLen
+    let flip := t.toNat == bi + 1 || (!tm.isEmpty && fm.isEmpty && f.toNat != bi + 1)
+    let (a, am, ams, b, bm, bms) :=
+      if flip then (f, fm, fms, t, tm, tms) else (t, tm, tms, f, fm, fms)
+    let firstLen : Nat :=
+      if am.isEmpty then (if s1 then 2 else 6)
+      else
+        let skip : Int := (am.length + if s1 then 2 else 5 : Nat)
+        (if X64.fitsDisp8 skip then 2 else 6) + am.length + (if s1 then 2 else 5)
+    let jmpB := jumpIns b (base + firstLen + bm.length) s2 true
+    let (armA, armB) ←
+      if am.isEmpty then
+        let d : Int := ((offs[a.toNat]?.getD 0 : Nat) : Int) - (base + if s1 then 2 else 6 : Nat)
+        let rel := xRel s1 d
+        if fusedEq then
+          let eqFlag := !flip
+          some ([.jump eqFlag true rel], [.jump eqFlag false rel] ++ bms ++ jmpB)
+        else do
+          let rC ← rC?
+          let nzFlag := !flip
+          some ([.ordinary (.branchZero rC nzFlag true rel)],
+                [.ordinary (.branchZero rC nzFlag false rel)] ++ bms ++ jmpB)
+      else
+        let skip : Int := (am.length + if s1 then 2 else 5 : Nat)
+        let gShort := X64.fitsDisp8 skip
+        let gRel := xRel gShort skip
+        let gLen := if gShort then 2 else 6
+        let jmpA := jumpIns a (base + gLen + am.length) s1 false
+        if fusedEq then
+          let gEq := flip
+          some ([.jump gEq false gRel] ++ ams ++ jmpA, [.jump gEq true gRel] ++ bms ++ jmpB)
+        else do
+          let rC ← rC?
+          let gNz := flip
+          some ([.ordinary (.branchZero rC gNz false gRel)] ++ ams ++ jmpA,
+                [.ordinary (.branchZero rC gNz true gRel)] ++ bms ++ jmpB)
+    return if flip then (armA, armB) else (armB, armA)
+  | _ => none
+
+/-- Automatically synthesize a `Graph XInstruction` certificate for a single-function scalar
+    multi-block module from its `X64ModWitness`. -/
+def buildGraphX64 (m : SinterModule) (w : X64.X64ModWitness) : Option (Graph XInstruction) := do
+  guard (m.funcs.size == 1 && m.entryFunc == 0 && w.funcs.size == 1)
+  let fn ← m.funcs[0]?
+  let fw ← w.funcs[0]?
+  let plan := fw.alloc
+  let info := X64.flow fn plan false
+  let pro ← xPrologue? fn plan
+  let flow := TreeScan.analyze fn
+  let live := computeCallLiveSets fn
+  let bodyFn := X64.bodyTemplate false live fn plan #[fw.entryOff] info
+  let mut nodes : List (Node XInstruction) := []
+  for bi in List.range fn.blocks.size do
+    let blk ← fn.blocks[bi]?
+    let slots := flow.bodies[bi]!
+    let lives := blockLiveBefore fn flow bi
+    let (s1, s2) ← fw.shortFlags[bi]?
+    let mut off ← fw.blkOffs[bi]?
+    let mut pc := blk.startOp.toNat
+    for (sl, lv) in (slots.take (slots.length - 1)).zip (lives.take (lives.length - 1)) do
+      let bs ← bodyFn off sl
+      let ins ← xBodySlot? fn plan info sl
+      let lp ← livePairs (xRegOf? plan) info sl lv
+      nodes := nodes ++ [{ pos := ⟨bi.toUInt16, pc.toUInt32⟩, addr := Addr.add 0x20000 off,
+                           live := lp, no := ins }]
+      off := off + bs.length
+      pc := pc + 1
+    let term ← slots.getLast?
+    let lv ← lives.getLast?
+    let (noIns, yesIns) ← xTerm? fn plan info bi fw.blkOffs off s1 s2 term
+    let lp ← livePairs (xRegOf? plan) info term lv
+    nodes := nodes ++ [{ pos := ⟨bi.toUInt16, pc.toUInt32⟩, addr := Addr.add 0x20000 off,
+                         live := lp, no := noIns, yes := yesIns }]
+  return { prologue := pro, nodes }
+
+private def aMov (d s : Reg) : List AInstruction :=
+  if d == s then [] else [.ordinary (.set d (.mov s))]
+
+private def aPrologue? (fn : SinterFunc) (plan : AllocPlan) : Option (List AInstruction) := do
+  guard ((Arm64.frameRegs fn plan false).isEmpty)
+  let args := entryFormals fn
+  guard (args.length ≤ 5)
+  let moves := Arm64.entryMoves plan args
+  let mut out : List AInstruction := []
+  for (src, dst?) in moves do
+    let rS := regOf src.toNat
+    match dst? with
+    | none => out := out ++ aMov 13 rS
+    | some d =>
+      let rD ← aRegOf? plan d
+      out := out ++ aMov rD rS
+  return out
+
+private def aBodySlot? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
+    (sl : SinterSlot) : Option (List AInstruction) := do
+  let reg := aRegOf? plan
+  match sl with
+  | .observePt .. => some []
+  | .const64 _ d v =>
+    if info.atReg d == .omit then some []
+    else if plan.locOf d == .erased then some []
+    else do
+      guard (v < 65536)
+      let rD ← reg d
+      some [.ordinary (.set rD (.li (BitVec.ofNat 16 v.toNat)))]
+  | .mov _ d a =>
+    if plan.locOf d == .erased then some []
+    else do
+      let rD ← reg d
+      let rA ← reg a
+      some (aMov rD rA)
+  | .alu op d a b =>
+    if plan.locOf d == .erased then some []
+    else do
+      guard (fn.blocks.size > 1)
+      let rD ← reg d
+      let rA ← reg a
+      let rB ← reg b
+      let aOp ← match op with
+        | .add64 => some A.Bin.add
+        | .sub64 => some A.Bin.sub
+        | .and64 => some A.Bin.and
+        | .or64  => some A.Bin.or
+        | .xor64 => some A.Bin.xor
+        | _ => none
+      some [.ordinary (.set rD (.bin aOp rA rB))]
+  | .aluImm op d a k =>
+    match info.atReg d with
+    | .omit | .flags .. => some []
+    | _ =>
+      if plan.locOf d == .erased then some []
+      else do
+        guard (fn.blocks.size > 1 && k < 4096)
+        let rD ← reg d
+        let rA ← reg a
+        match op with
+        | .add64 => some [.ordinary (.set rD (.imm false rA (BitVec.ofNat 12 k.toNat)))]
+        | .sub64 => some [.ordinary (.set rD (.imm true rA (BitVec.ofNat 12 k.toNat)))]
+        | _ => none
+  | .cmp .eq false d a b =>
+    if info.atReg d == .flags .eq none then do
+      let rA ← reg a
+      let rB ← reg b
+      some [.cmp rA rB]
+    else none
+  | _ => none
+
+private def aRel19 (d : Int) : BitVec 19 := BitVec.ofInt 19 (d / 4)
+private def aRel26 (d : Int) : BitVec 26 := BitVec.ofInt 26 (d / 4)
+
+private def aTerm? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (term : SinterSlot) :
+    Option (List AInstruction × List AInstruction) := do
+  let edgeMoves := fun (t o : UInt16) (n : UInt8) => do
+    let blk ← fn.blocks[t.toNat]?
+    let actuals ← fn.getArgs o n
+    let formals ← fn.getArgs blk.paramsOff blk.paramsCnt
+    let bs := Arm64.emitParallelMoves plan plan actuals formals
+    let ms ← scheduled aCopies plan actuals formals
+    return (bs, ms.map Flags.Ins.ordinary)
+  match term with
+  | .ret .i64 r _ =>
+    let rR ← aRegOf? plan r
+    let ins := aMov 0 rR
+    return (ins, ins)
+  | .br t o n _ =>
+    let (bs, ms) ← edgeMoves t o n
+    let j := if t.toNat == bi + 1 then [] else
+      let d : Int := ((offs[t.toNat]?.getD 0 : Nat) : Int) - (pc + bs.length : Nat)
+      [.ordinary (.go (aRel26 d))]
+    return (ms ++ j, ms ++ j)
+  | .brCond c t toff tn f foff fnn _ =>
+    let (tm, tms) ← edgeMoves t toff tn
+    let (fm, fms) ← edgeMoves f foff fnn
+    let fusedEq := info.atReg c == .flags .eq none
+    match info.atReg c with
+    | .flags .eq none | .ordinary => pure ()
+    | _ => none
+    let rC? := aRegOf? plan c
+    let base := pc
+    let flip := t.toNat == bi + 1 || (!tm.isEmpty && fm.isEmpty && f.toNat != bi + 1)
+    let (a, am, ams, b, bm, bms) :=
+      if flip then (f, fm, fms, t, tm, tms) else (t, tm, tms, f, fm, fms)
+    let target := fun (r : UInt16) => ((offs[r.toNat]?.getD 0 : Nat) : Int)
+    let d := target a - base
+    let direct := am.isEmpty && fn.numOps.toNat < 4096 && fn.argsSlab.size < 16384
+    let firstLen : Nat := if direct then 4 else 8 + am.length
+    let jmpB : List AInstruction :=
+      if b.toNat == bi + 1 then [] else
+      [.ordinary (.go (aRel26 (target b - (base + firstLen + bm.length : Nat))))]
+    let (armA, armB) ←
+      if direct then
+        let rel := aRel19 d
+        if fusedEq then
+          let eqFlag := !flip
+          some ([.jump eqFlag true rel], [.jump eqFlag false rel] ++ bms ++ jmpB)
+        else do
+          let rC ← rC?
+          let nzFlag := !flip
+          some ([.ordinary (.branchZero rC nzFlag true rel)],
+                [.ordinary (.branchZero rC nzFlag false rel)] ++ bms ++ jmpB)
+      else
+        let skipRel := aRel19 (8 + am.length : Nat)
+        let jmpA : List AInstruction := [.ordinary (.go (aRel26 (d - (4 + am.length : Nat))))]
+        if fusedEq then
+          let gEq := flip
+          some ([.jump gEq false skipRel] ++ ams ++ jmpA,
+                [.jump gEq true skipRel] ++ bms ++ jmpB)
+        else do
+          let rC ← rC?
+          let gNz := flip
+          some ([.ordinary (.branchZero rC gNz false skipRel)] ++ ams ++ jmpA,
+                [.ordinary (.branchZero rC gNz true skipRel)] ++ bms ++ jmpB)
+    return if flip then (armA, armB) else (armB, armA)
+  | _ => none
+
+/-- Automatically synthesize a `Graph AInstruction` certificate for a single-function scalar
+    multi-block module from its `Arm64ModWitness`. -/
+def buildGraphArm64 (m : SinterModule) (w : Arm64.Arm64ModWitness) : Option (Graph AInstruction) := do
+  guard (m.funcs.size == 1 && m.entryFunc == 0 && w.funcs.size == 1)
+  let fn ← m.funcs[0]?
+  let fw ← w.funcs[0]?
+  let plan := fw.alloc
+  let info := Arm64.flow fn plan false
+  let pro ← aPrologue? fn plan
+  let flow := TreeScan.analyze fn
+  let live := computeCallLiveSets fn
+  let bodyFn := Arm64.bodyTemplate false live fn plan #[fw.entryOff] info
+  let mut nodes : List (Node AInstruction) := []
+  for bi in List.range fn.blocks.size do
+    let blk ← fn.blocks[bi]?
+    let slots := flow.bodies[bi]!
+    let lives := blockLiveBefore fn flow bi
+    let mut off ← fw.blkOffs[bi]?
+    let mut pc := blk.startOp.toNat
+    for (sl, lv) in (slots.take (slots.length - 1)).zip (lives.take (lives.length - 1)) do
+      let bs ← bodyFn off sl
+      let ins ← aBodySlot? fn plan info sl
+      let lp ← livePairs (aRegOf? plan) info sl lv
+      nodes := nodes ++ [{ pos := ⟨bi.toUInt16, pc.toUInt32⟩, addr := BitVec.ofNat 64 off,
+                           live := lp, no := ins }]
+      off := off + bs.length
+      pc := pc + 1
+    let term ← slots.getLast?
+    let lv ← lives.getLast?
+    let (noIns, yesIns) ← aTerm? fn plan info bi fw.blkOffs off term
+    let lp ← livePairs (aRegOf? plan) info term lv
+    nodes := nodes ++ [{ pos := ⟨bi.toUInt16, pc.toUInt32⟩, addr := BitVec.ofNat 64 off,
+                         live := lp, no := noIns, yes := yesIns }]
+  return { prologue := pro, nodes }
+
+/-- Zero hand-written graphs: `buildGraphX64` and `buildGraphArm64` automatically synthesize
+    passing CFG refinement certificates for both `Swap.swap` and `Fused.gate`. -/
+theorem auto_swap_and_fused_valid :
+    (match buildGraphX64 Swap.swap Swap.xResult.2, buildGraphArm64 Swap.swap Swap.aResult.2,
+           buildGraphX64 Fused.gate Fused.xOut.2, buildGraphArm64 Fused.gate Fused.aOut.2 with
+     | some gxS, some gaS, some gxF, some gaF =>
+       checkGraph xIsa gxS Swap.swap (layoutX64 Swap.swap Swap.xResult.2) &&
+       checkGraph aIsa gaS Swap.swap (layoutArm64 Swap.swap Swap.aResult.2) &&
+       checkGraph xIsa gxF Fused.gate (layoutX64 Fused.gate Fused.xOut.2) &&
+       checkGraph aIsa gaF Fused.gate (layoutArm64 Fused.gate Fused.aOut.2)
+     | _, _, _, _ => false) = true := by decide +kernel
+
+/-- Multi-block countdown loop with fused `cmp .eq` exit test and parallel-move back-edge,
+    certified end-to-end via `buildGraphX64` / `buildGraphArm64` with zero hand-authored graphs! -/
+def loopFusedFn : SinterFunc :=
+  SinterFunc.ofSlots "loop_fused_eq" 2 .i64
+    #[.i64, .i64, .tok, .i64, .i64, .i64, .tok, .i64, .tok, .i64, .i64, .tok]
+    #[⟨0, 2, 0, 2, 2⟩, ⟨2, 5, 4, 2, 6⟩, ⟨5, 6, 0, 0, 8⟩, ⟨6, 9, 0, 0, 11⟩]
+    #[.const64 .i64 3 0, .br 1 2 2 2,
+      .observePt 1 6, .cmp .eq false 7 4 3, .brCond 7 2 0 0 3 0 0 6,
+      .ret .i64 5 8,
+      .aluImm .sub64 9 4 1, .alu .xor64 10 5 1, .br 1 6 2 11]
+    #[0, 1, 0, 1, 4, 5, 9, 10]
+
+def loopFusedMod : SinterModule := { funcs := #[loopFusedFn], entryFunc := 0 }
+def loopFusedX := (X64.emitModuleX64 loopFusedMod).getD (ByteArray.empty, default)
+def loopFusedA := (Arm64.emitModuleArm64 loopFusedMod).getD (ByteArray.empty, default)
+def loopFusedXGraph := (buildGraphX64 loopFusedMod loopFusedX.2).getD ⟨[], []⟩
+def loopFusedAGraph := (buildGraphArm64 loopFusedMod loopFusedA.2).getD ⟨[], []⟩
+
+private theorem emit_eq_getD {α : Type} [Inhabited α] (o : Option α) (h : o.isSome = true) :
+    o = some (o.getD default) := by
+  cases o with
+  | none => cases h
+  | some _ => rfl
+
+theorem auto_loopFused_certified :
+    checkModuleWf loopFusedMod = true ∧
+    X64.emitModuleX64 loopFusedMod = some loopFusedX ∧
+    Arm64.emitModuleArm64 loopFusedMod = some loopFusedA ∧
+    checkNativeModuleX64 loopFusedMod loopFusedX.1 loopFusedX.2 = true ∧
+    checkNativeModuleArm64 loopFusedMod loopFusedA.1 loopFusedA.2 = true ∧
+    checkGraph xIsa loopFusedXGraph loopFusedMod (layoutX64 loopFusedMod loopFusedX.2) = true ∧
+    checkGraph aIsa loopFusedAGraph loopFusedMod (layoutArm64 loopFusedMod loopFusedA.2) = true :=
+  ⟨by decide +kernel,
+   emit_eq_getD _ (by decide +kernel),
+   emit_eq_getD _ (by decide +kernel),
+   by decide +kernel,
+   by decide +kernel,
+   by decide +kernel,
+   by decide +kernel⟩
+
+theorem auto_loopFused_machines (n k : UInt64) (o : Oracle) {fuel : Nat} {v : UInt64}
+    {ar : Array ArenaView} {sn : List ObserveSnap}
+    (ev : evalModule fuel loopFusedMod [n, k] #[] = some (.returned v ar sn)) :
+    (∃ steps s t, runX64Steps Scalar.baseProfile o steps (x64CallEntry loopFusedX.1 [n, k]) 0 = some (s, t) ∧
+      s.cpu.gpr.rax = v.toBitVec ∧ s.cpu.gpr.rsp = 0x12000 ∧ s.cpu.rip = 0x100) ∧
+    (∃ steps s, runArm64Steps steps (armCallEntry loopFusedA.1 0 [n, k]) = s ∧
+      read_err s = .None ∧ read_gpr 64 0 s = v.toBitVec ∧ read_gpr 64 31 s = armStackTop ∧
+      read_pc s = 0x100) :=
+  ⟨simulates_multiblock_cfg_x64 auto_loopFused_certified.2.2.2.1 auto_loopFused_certified.2.2.2.2.2.1 o ev,
+   simulates_multiblock_cfg_arm64 auto_loopFused_certified.2.2.2.2.1 auto_loopFused_certified.2.2.2.2.2.2 ev⟩
+
+#trjitt_verify_axioms auto_swap_and_fused_valid
+#trjitt_verify_axioms auto_loopFused_certified
+#trjitt_verify_axioms auto_loopFused_machines
+
+end AutoGraph
 end Sinter.Cert

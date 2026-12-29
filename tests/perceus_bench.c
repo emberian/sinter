@@ -373,13 +373,17 @@ int main(int argc, char **argv) {
     reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
     uint64_t live = fn_alloc(arenas, 1, 1);
     wr_ctrl(heap_buf, live + 8, TAG_SCALAR(0));
+    /* project_word consumes its owned argument. Keep a distinct, live
+     * reference for the later reset and cross-layout reuse assertion. */
+    uint64_t projected = project_word(arenas, pack_word(arenas, high, TAG_SCALAR(0)));
     uint64_t pair = pack_word(arenas, high, TAG_SCALAR(0));
     /* Returning the projected field consumes the pair. Keep one reference
      * for the reset test and check that projection releases its own. */
     dup(arenas, pair);
     if ((rd_ctrl(heap_buf, pair) >> 48) != 0x101 ||
         rd_ctrl(heap_buf, pair + 8) != TAG_SCALAR(0) ||
-        rd_ctrl(heap_buf, pair + 16) != high || project_word(arenas, pair) != high ||
+        rd_ctrl(heap_buf, pair + 16) != high || projected != high ||
+        project_word(arenas, pair) != high ||
         (uint32_t)rd_ctrl(heap_buf, pair) != 1) {
         fprintf(stderr, "FAIL: UInt64 field permutation or projection\n");
         return 1;

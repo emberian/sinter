@@ -31,6 +31,10 @@ EXPECTED = {
     "selfhost_sinter_pass": (625967421, 997015037)
 }
 phase, dest, *names = sys.argv[1:]
+# The focused PAP regression is opt-in so historical suite totals stay comparable.
+if "saturated_pap" in names:
+    CASES["saturated_pap"] = (99, 100000)
+    EXPECTED["saturated_pap"] = (5247, 5000350000)
 out = Path(dest).resolve()
 src = Path("tests/macrobench")
 runs = int(os.getenv("SAMPLES", "7"))
@@ -121,6 +125,8 @@ def execute(name):
         v = pair["leanc"]["value"]
         if v != pair["sinter"]["value"] or (i > 0 and v != data["value"]):
             raise ValueError(f"mismatch {size} {pair}")
+        if name == "saturated_pap" and pair["sinter"]["allocations"] > 3:
+            raise ValueError(f"unexpected intermediate PAP allocations {pair['sinter']}")
         if name == "liasolver":
             h = size
             for x in map(int, (src / "ex-50-50-1.expected").read_text().split()[1:]):

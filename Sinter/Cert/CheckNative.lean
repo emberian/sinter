@@ -1353,7 +1353,7 @@ set_option maxRecDepth 65536 in
 theorem sampleTailLoop_arm64_certified :
     (match Arm64.emitModuleArm64 sampleTailLoopModule with
      | some (code, wit) => checkNativeModuleArm64 sampleTailLoopModule code wit && code.size > 40 && wit.observeTable.size == 1
-     | none => false) = true := rfl
+     | none => false) = true := by decide +kernel
 
 set_option maxRecDepth 65536 in
 /-- `#tooth` witness (x86-64): flipping 1 byte inside the emitted x86-64 code stream is refused! -/
@@ -1371,7 +1371,7 @@ theorem tooth_arm64_mutated_code_refused :
      | some (code, wit) =>
        let badCode := ByteArray.mk { toList := code.data.toList.set 24 (code.get! 24 ^^^ 0xFF) }
        checkNativeModuleArm64 sampleTailLoopModule badCode wit
-     | none => true) = false := rfl
+     | none => true) = false := by decide +kernel
 
 #trjitt_verify_axioms sampleTailLoop_x64_certified
 #trjitt_verify_axioms sampleTailLoop_arm64_certified
@@ -1427,17 +1427,19 @@ theorem tooth_aliased_refused :
 theorem tooth_scratch_refused :
     checkAllocNonAliasing sampleFinalizeFunc forgedScratchSimdPlan 10 = false := rfl
 
+set_option maxRecDepth 65536 in
 theorem tooth_missing_observation_refused :
     (match X64.emitModuleX64 sampleTailLoopModule with
      | some (code, wit) => checkNativeModuleX64 sampleTailLoopModule code { wit with observeTable := #[] }
      | none => true) = false := by decide +kernel
 
+set_option maxRecDepth 65536 in
 theorem tooth_arm_observation_map_refused :
     (match Arm64.emitModuleArm64 sampleTailLoopModule with
      | some (code, wit) =>
        let bad := wit.observeTable.toList.map fun row => { row with liveMap := #[] }
        checkNativeModuleArm64 sampleTailLoopModule code { wit with observeTable := bad.toArray }
-     | none => true) = false := rfl
+     | none => true) = false := by decide +kernel
 
 theorem tooth_wrong_bank_refused :
     checkAllocNonAliasing sampleFinalizeFunc
@@ -1540,6 +1542,90 @@ theorem tooth_dead_def_wrong_bank_refused :
 #trjitt_verify_axioms tooth_aluImm_udiv64_refused
 #trjitt_verify_axioms tooth_unlowered_shape_slots_refused
 #trjitt_verify_axioms tooth_dead_def_wrong_bank_refused
+
+/-- `#tooth`: `viewId = 1024` overflows ARM64's 12-bit scaled offset (`32 * 1024 / 8 = 4096`)
+    and would silently wrap to view `0` without bounds rejection. Both emitters and both checkers
+    must refuse `vid ≥ 1024` on `.sliceLoad`, `.sliceStore`, and `.viewLen`. -/
+private def oobViewLoadFunc : SinterFunc :=
+  SinterFunc.ofSlots "oob_view_load" 1 .i64
+    #[.i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.sliceLoad .w64 true 2 1024 0 1 0, .ret .i64 2 1]
+    #[0]
+
+private def oobViewStoreFunc : SinterFunc :=
+  SinterFunc.ofSlots "oob_view_store" 1 .i64
+    #[.i64, .tok, .tok]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.sliceStore .w64 2 1024 0 0 1 0, .ret .i64 0 2]
+    #[0]
+
+private def oobViewLenFunc : SinterFunc :=
+  SinterFunc.ofSlots "oob_view_len" 1 .i64
+    #[.i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.viewLen 2 1024 1, .ret .i64 2 1]
+    #[0]
+
+theorem tooth_view_id_1024_refused :
+    let mLoad  : SinterModule := { funcs := #[oobViewLoadFunc],  entryFunc := 0 }
+    let mStore : SinterModule := { funcs := #[oobViewStoreFunc], entryFunc := 0 }
+    let mLen   : SinterModule := { funcs := #[oobViewLenFunc],   entryFunc := 0 }
+    checkModuleWf mLoad && checkModuleWf mStore && checkModuleWf mLen &&
+    (X64.emitModuleX64 mLoad).isNone && (Arm64.emitModuleArm64 mLoad).isNone &&
+    (X64.emitModuleX64 mStore).isNone && (Arm64.emitModuleArm64 mStore).isNone &&
+    (X64.emitModuleX64 mLen).isNone && (Arm64.emitModuleArm64 mLen).isNone &&
+    (Arm64.emitBodySlot? oobViewLoadFunc forgedUdivImmPlan #[0] 0 (.sliceLoad .w64 true 2 1024 0 1 0)).isNone &&
+    (Arm64.emitBodySlot? oobViewStoreFunc forgedUdivImmPlan #[0] 0 (.sliceStore .w64 2 1024 0 0 1 0)).isNone &&
+    (Arm64.emitBodySlot? oobViewLenFunc forgedUdivImmPlan #[0] 0 (.viewLen 2 1024 1)).isNone := by
+  decide +kernel
+
+/-- Multi-function SIMD/FP call-crossing & `v128`-return witness:
+    - `proc 1` (`mk_vec`): packs `(a, b)` into a `v128` via `v128FromPair64` and returns `.v128`.
+    - `proc 0` (`simd_live_across_call`): holds a live `v128` (`r3`) across a `.call .v128` to
+      `proc 1` (`r4`), adds both 128-bit vectors with `i64x2Add`, and extracts the upper 64-bit
+      lane (`imm32 = 1`) — proving BOTH live caller-saved SIMD preservation AND full 128-bit
+      `v128` return preservation across `.call` on both x86-64 and ARM64! -/
+private def mkVecFunc : SinterFunc :=
+  SinterFunc.ofSlots "mk_vec" 2 .v128
+    #[.i64, .i64, .tok, .v128]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 2, tokParam := 2 }]
+    #[.fpSimd (Sinter.Isa.FloatSimd.FpSimdOp.v128FromPair64.code) 3 0 1 noReg 0,
+      .ret .v128 3 2]
+    #[0, 1]
+
+private def simdCallFunc : SinterFunc :=
+  SinterFunc.ofSlots "simd_live_across_call" 2 .i64
+    #[.i64, .i64, .tok, .v128, .v128, .tok, .v128, .i64]
+    #[{ startOp := 0, endOp := 5, paramsOff := 0, paramsCnt := 2, tokParam := 2 }]
+    #[.fpSimd (Sinter.Isa.FloatSimd.FpSimdOp.v128FromPair64.code) 3 0 1 noReg 0,
+      .call .v128 4 5 1 0 2 2,
+      .fpSimd (Sinter.Isa.FloatSimd.FpSimdOp.i64x2Add.code) 6 3 4 noReg 0,
+      .fpSimd (Sinter.Isa.FloatSimd.FpSimdOp.v128Extract64.code) 7 6 noReg noReg 1,
+      .ret .i64 7 5]
+    #[0, 1]
+
+private def simdCallMod : SinterModule :=
+  { funcs := #[simdCallFunc, mkVecFunc], entryFunc := 0 }
+
+set_option maxRecDepth 131072 in
+theorem simd_live_across_call_certified :
+    let live := computeCallLiveSets simdCallFunc
+    let pX := linearScanAlloc simdCallFunc 10 12
+    let pA := linearScanAlloc simdCallFunc 16 16
+    checkModuleWf simdCallMod &&
+    !(X64.callerSimdSavesForCall live pX 5).isEmpty &&
+    !(Arm64.emitCallerSimdSavesForCall live pA 5).1.isEmpty &&
+    (match X64.emitModuleX64 simdCallMod, Arm64.emitModuleArm64 simdCallMod with
+     | some (x, wx), some (a, wa) =>
+       checkNativeModuleX64 simdCallMod x wx && checkNativeModuleArm64 simdCallMod a wa
+     | _, _ => false) &&
+    match evalModule 16 simdCallMod [10, 21] #[] with
+    | some (.returned v _ _) => v == 42
+    | _ => false := by decide +kernel
+
+#trjitt_verify_axioms tooth_view_id_1024_refused
+#trjitt_verify_axioms simd_live_across_call_certified
 
 end NativeTests
 end Sinter.Cert

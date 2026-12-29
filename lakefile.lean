@@ -27,8 +27,14 @@ lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 lean_lib «Sinter» where
 
+@[default_target]
 lean_exe «sinterc» where
   root := `Sinter.Cli
+
+@[default_target]
+lean_exe «sinter-check-env» where
+  root := `Sinter.EnvAudit
+  supportInterpreter := true
 
 lean_exe «sinter-upfront-test» where
   srcDir := "tests/upfront"

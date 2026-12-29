@@ -381,6 +381,32 @@ private def callerSavesForCall (live : List (VReg × List VReg)) (plan : AllocPl
         liveAcross.any fun r => plan.locOf r == .physGpr p
       callerSavesList liveVol
 
+/-- Per-call-site volatile SIMD saves: all allocatable `xmm0..xmm11` are caller-saved on
+    SysV AMD64. Save every `physSimd` register holding a value live across `.call` (`tokOut`). -/
+def callerSimdSavesForCall (live : List (VReg × List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+  let usedSimd := ((List.range 12).map Nat.toUInt8).filter fun p =>
+    plan.locs.contains (RegLoc.physSimd p)
+  if usedSimd.isEmpty then []
+  else
+    let liveSimd :=
+      match live.find? (fun p => p.1 == tokOut) with
+      | none => usedSimd
+      | some (_, liveAcross) =>
+        usedSimd.filter fun p =>
+          liveAcross.any fun r => plan.locOf r == RegLoc.physSimd p
+    liveSimd.map physSimdOf
+
+/-- Save and restore 128-bit XMM registers on the stack in 16-byte-aligned chunks (`0` bytes when empty). -/
+private def emitSimdCallerSaves (regs : List PReg) : List UInt8 × List UInt8 :=
+  if regs.isEmpty then ([], []) else
+  let bytes : Nat := 16 * regs.length
+  let save := encGrp1Imm true 5 rsp bytes ++
+    (regs.zipIdx.flatMap fun (x, i) => encMovdquStDisp rsp x (16 * i : Int))
+  let restore :=
+    (regs.zipIdx.flatMap fun (x, i) => encMovdquLdDisp x rsp (16 * i : Int)) ++
+    encGrp1Imm true 0 rsp bytes
+  (save, restore)
+
 /-- Schedule in architectural register numbers so RDX and RCX, which have
     no allocation index, participate just like RSI, R8 and R9. Delay all
     non-GPR sources until the old argument registers have no readers.
@@ -1090,16 +1116,25 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
   | .observePt _ _ =>
     -- Coarse ObservePt has ZERO runtime instructions! Recorded purely in the side-table!
     some []
-  | .call _ dst tokOut calleeId aOff aCnt _ =>
+  | .call retTy dst tokOut calleeId aOff aCnt _ =>
     some <|
     let actuals := (fn.getArgs aOff aCnt).getD []
     let saves := callerSavesForCall live plan tokOut
+    let simdRegs := callerSimdSavesForCall live plan tokOut
+    let (saveSimd, restoreSimd) := emitSimdCallerSaves simdRegs
     let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
-    let prep := saves.flatMap encPush ++ stackArgs ++ emitCallRegs plan actuals heap
+    let prep := saves.flatMap encPush ++ saveSimd ++ stackArgs ++ emitCallRegs plan actuals heap
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let callEnd : Int := (curOff + prep.length + 5 : Nat)
-    prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ saves.reverse.flatMap encPop ++
-    storeFromIntoVReg plan rax dst
+    let isSimdRet := retTy == .f32 || retTy == .f64 || retTy == .v128
+    let retSave := if isSimdRet && !simdRegs.isEmpty then encSseRR [0xF3] [0x0F, 0x6F] xmm12 0 else []
+    let storeRet :=
+      if isSimdRet then
+        storeSimdFrom plan (if simdRegs.isEmpty then 0 else xmm12) dst
+      else
+        storeFromIntoVReg plan rax dst
+    prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ retSave ++ restoreSimd ++
+    saves.reverse.flatMap encPop ++ storeRet
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
     if (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isNone then none
     else if plan.locOf dst == .erased then some []
@@ -1512,7 +1547,50 @@ theorem call_crossing_zero_caller_saves_x64 :
     let plan := linearScanAlloc sampleCallAndMovFunc 10
     callerSavesForCall (computeCallLiveSets sampleCallAndMovFunc) plan 6 = [] := by decide +kernel
 
+/-- Universal SysV AMD64 16-byte stack-alignment theorem: whenever a procedure can execute
+    `CALL` (`hasCalls fn = true`, or spilling with a frame pointer), the prologue pushes/subtracts
+    an `8 mod 16` byte delta from entry `RSP` (`RSP_entry % 16 == 8`), so `RSP % 16 == 0`
+    before every `CALL` for all counts of saved callee-saved GPRs (`0..5`, even or odd) and
+    all spill-slot counts. -/
+theorem frameLayout_rsp_aligned (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
+    (hcall : hasCalls fn = true ∨ plan.numSpills ≠ 0 ∨ plan.numSpill128 ≠ 0) :
+    let (_, saves, fp, bytes) := frameLayout fn plan heap
+    let delta := (if fp then 8 else 0) + 8 * saves.length + bytes
+    delta % 16 = 8 := by
+  unfold frameLayout
+  have hsaveLen : ((savedGprs plan [0, 1, 2, 3]).map physGprOf ++
+      if (!heap && usesTable fn) = true then [r15] else []).length ≤ 5 := by
+    have h1 : (savedGprs plan [0, 1, 2, 3]).length ≤ 4 := by
+      unfold savedGprs
+      exact List.length_filter_le _ [0, 1, 2, 3]
+    simp only [List.length_append, List.length_map]
+    split <;> simp <;> omega
+  dsimp only
+  generalize ((savedGprs plan [0, 1, 2, 3]).map physGprOf ++
+    if (!heap && usesTable fn) = true then [r15] else []).length = sLen at hsaveLen ⊢
+  by_cases hsp : (plan.numSpills != 0 || plan.numSpill128 != 0) = true
+  · simp only [hsp, ↓reduceIte]
+    have hraw : 40 ≤ 40 + 8 * plan.numSpills.toNat + 16 * plan.numSpill128.toNat +
+        if (plan.numSpill128 == 0) = true then 0 else 8 := by omega
+    generalize (40 + 8 * plan.numSpills.toNat + 16 * plan.numSpill128.toNat +
+      if (plan.numSpill128 == 0) = true then 0 else 8) = raw at hraw ⊢
+    omega
+  · have hspF : (plan.numSpills != 0 || plan.numSpill128 != 0) = false :=
+      Bool.eq_false_iff.mpr hsp
+    simp only [hspF, Bool.false_eq_true, ↓reduceIte]
+    have hc : hasCalls fn = true := by
+      rcases hcall with hc | h1 | h2
+      · exact hc
+      · exfalso; apply hsp; simp [bne_iff_ne, h1]
+      · exfalso; apply hsp; simp [bne_iff_ne, h2]
+    simp only [hc, Bool.true_and]
+    by_cases hev : sLen % 2 = 0
+    · simp only [hev, beq_self_eq_true, ↓reduceIte]; omega
+    · have hne : (sLen % 2 == 0) = false := beq_eq_false_iff_ne.mpr hev
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]; omega
+
 #trjitt_verify_axioms call_crossing_zero_caller_saves_x64
+#trjitt_verify_axioms frameLayout_rsp_aligned
 
 /-! ## 6. Authoritative `ZellicX86.Decode.decode` & `ZellicX86.instruction` Certification -/
 
