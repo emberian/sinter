@@ -5,20 +5,20 @@
  * Verifies:
  *   1. Persistent RBMap (`mach_step3_rbmap_build`, `mach_step3_rbmap_update`, `mach_step3_rbmap_sum`):
  *      - Builds a 1,024-node persistent 5-field RBTree (`allocCount == 1024`),
- *      - Executes 10,000 persistent RBMap path updates on unique (`rc == 1`) `treePtr`,
+ *      - Executes 20,000 persistent RBMap path updates on unique (`rc == 1`) `treePtr`,
  *      - Asserts **ZERO fresh heap allocations (`allocAfter - allocBefore == 0`)** and `reuseCount > 0`!
  *   2. Bounded O(1) Lazy-Drop Worklist Latency (`100,000`-node persistent RBTree):
- *      - Builds a **100,000-node** 5-field persistent RBTree (`allocCount == 100,000`),
+ *      - Builds a **100,000-node** two-child tree (`allocCount == 100,000`),
  *      - Drops the root via `mach_drop_lazy(arenas, root)` in $O(1)$ (`1` node enqueued, zero pause),
  *      - Drains all `100,000` nodes in deterministic `maxSteps = 64` slices via `mach_drain_drops`,
  *        recording per-tick latency (`p50`, `p99`, `p99.9`, `max` in microseconds) and asserting
  *        `stepsDone <= 64` on every tick and `totalDrained == 100000`!
  *   3. Symbolic Algebraic AST Rewriter (`mach_step3_ast_rewrite`):
- *      - Depth-10 (`1,023`-node) algebraic AST rewritten across `200` bottom-up Perceus `reset`/`reuse` rounds.
+ *      - Depth-10 (`2,047`-node) algebraic AST rewritten across `200` bottom-up Perceus `reset`/`reuse` rounds.
  *   4. Miniature CIC Kernel Typechecker (`mach_step3_mini_cic`):
  *      - `5,000` universe-polymorphic β-WHNF + `DefEq` + `Acc.rec` + `Quot.lift` + `@[csimp]` derivations.
  *   5. `Mach`'s Own Self-Hosted `ANF-Perceus` Pass (`mach_step3_self_perceus`):
- *      - `128`-arm `MiniAnf` program elaborated across `1,000` Perceus `reset`/`reuse` + `dup`/`drop` rounds.
+ *      - `100`-arm `MiniAnf` program elaborated across `1,000` Perceus `reset`/`reuse` + `dup`/`drop` rounds.
  */
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -200,9 +200,10 @@ int main(int argc, char **argv) {
     printf("[1/5 RBMap Perceus Reuse] keys=%" PRIu64 " updates=%" PRIu64
            " | fresh_allocs_on_update=%" PRIu64 " bump_delta=%" PRIu64
            " reuse_hits=%" PRIu64 " | sum=%" PRIu64
-           " | update_time=%.3f ms (total=%.3f ms)\n",
+           " | update_time=%.3f ms (update+sum=%.3f ms, total=%.3f ms)\n",
            rb_keys, rb_upds, alloc_a - alloc_b, bump_a - bump_b, reuse_a - reuse_b,
-           rb_sum, (double)(t_upd1 - t_upd0) / 1e6, (double)(t1 - t0) / 1e6);
+           rb_sum, (double)(t_upd1 - t_upd0) / 1e6, (double)(t1 - t_upd0) / 1e6,
+           (double)(t1 - t0) / 1e6);
     if (rb_sum != UINT64_C(531968)) {
         fprintf(stderr, "FAIL: RBMap sum changed\n");
         return 1;
@@ -320,6 +321,7 @@ int main(int argc, char **argv) {
     uint64_t *tick_ns = (uint64_t *)malloc(max_ticks * sizeof(uint64_t));
     size_t n_ticks = 0;
     uint64_t total_drained = 0;
+    uint64_t drain_start = now_ns();
     while (rd_ctrl(heap_buf, OFF_WORK_HEAD) > 0) {
         uint64_t s0 = now_ns();
         uint64_t done = fn_drain_drops(arenas, budget_per_tick);
@@ -332,6 +334,7 @@ int main(int argc, char **argv) {
         total_drained += done;
         if (n_ticks < max_ticks) tick_ns[n_ticks++] = (s1 - s0);
     }
+    uint64_t drain_ns = now_ns() - drain_start;
     qsort(tick_ns, n_ticks, sizeof(uint64_t), cmp_u64);
     double root_us = (double)(drop_root_t1 - drop_root_t0) / 1e3;
     double p50_us  = (double)tick_ns[n_ticks / 2] / 1e3;
@@ -341,9 +344,9 @@ int main(int argc, char **argv) {
     free(tick_ns);
 
     printf("[5/5 100k-Node Lazy Drop] nodes=%" PRIu64 " drained=%" PRIu64 " ticks=%zu (budget=%" PRIu64 "/tick)"
-           " | root_drop=%.3f us | tick p50=%.3f us p99=%.3f us p99.9=%.3f us max=%.3f us\n",
+           " | drain=%.3f ms | root_drop=%.3f us | tick p50=%.3f us p99=%.3f us p99.9=%.3f us max=%.3f us\n",
            big_nodes, total_drained, n_ticks, budget_per_tick,
-           root_us, p50_us, p99_us, p999_us, max_us);
+           (double)drain_ns / 1e6, root_us, p50_us, p99_us, p999_us, max_us);
     if (total_drained != big_nodes) {
         fprintf(stderr, "FAIL: drained %" PRIu64 " != %" PRIu64 " nodes!\n", total_drained, big_nodes);
         return 1;

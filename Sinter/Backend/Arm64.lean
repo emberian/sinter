@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
+import Sinter.Perceus.HeapProgram
 import Sinter.Isa.FloatSimd
 import Arm.Exec
 
@@ -950,7 +951,42 @@ structure Arm64ModWitness where
   observeTable : Array ObserveEntry
   deriving Repr, Inhabited
 
-def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
+/-- Direct BL/B targets are inside one flat image with no veneers or PLT.
+    Reserve IP0 across those edges. Public entries initialize it from view 0,
+    while X19 continues to pin the complete table for other views. -/
+def heapBase : AReg := 16
+def heapEntry : List UInt8 := wBytes (encLdr64UOff heapBase x0 0)
+
+private def heapMov (store : Bool) (reg index : AReg) (disp : UInt32) : List UInt8 :=
+  if disp == 0 then
+    wBytes (if store then encStrReg .w64 reg heapBase index
+            else encLdrReg .w64 true reg heapBase index)
+  else
+    wBytes (encAddReg true x13 heapBase index) ++
+    wBytes (if store then encStr64UOff reg x13 disp.toNat
+            else encLdr64UOff reg x13 disp.toNat)
+
+def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+    (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
+  let masked := fun _ : Unit => emitBodySlot? fn plan offs pc sl
+  match sl with
+  | .sliceLoad .w64 true dst vid idx _ disp =>
+    if !Perceus.heapWord vid disp then masked () else
+    let (pre, ri) := gprInput plan idx x13
+    let (rd, wb) := gprOutput plan dst
+    some (pre ++ heapMov false rd ri disp ++ wb)
+  | .sliceStore .w64 _ vid idx val _ disp =>
+    if !Perceus.heapWord vid disp then masked () else
+    let (pre, ri) := gprInput plan idx x13
+    let (src, rs) := gprInput plan val x0
+    some (pre ++ src ++ heapMov true rs ri disp)
+  | _ => masked ()
+
+private def bodyBytes (heap : Bool) (fn : SinterFunc) (plan : AllocPlan)
+    (offs : Array Nat) (pc : Nat) (sl : SinterSlot) : List UInt8 :=
+  ((if heap then heapBodySlot? else emitBodySlot?) fn plan offs pc sl).getD []
+
+private def layoutOffsetsWith (heap : Bool) (m : SinterModule) (plans : Array AllocPlan) :
     Array Nat × Array (Array Nat) :=
   let nf := m.funcs.size
   let dummyFuncOffs := Array.replicate nf 0
@@ -960,7 +996,7 @@ def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
       let fn := m.funcs[fi]!
       let plan := plans[fi]!
       let fEntry := cur
-      let afterPro := cur + (emitPrologue fn plan).length
+      let afterPro := cur + (if heap then heapEntry.length else 0) + (emitPrologue fn plan).length
       let nb := fn.blocks.size
       let dummyBlkOffs := Array.replicate nb 0
       let (endFunc, blkOffs) := (List.range nb).foldl
@@ -972,7 +1008,7 @@ def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
           let bodyLen := (stop - start) - 1
           let afterBody := (List.range bodyLen).foldl (init := bCur) fun oCur k =>
             match fn.getSlot? (start + k) with
-            | some sl => oCur + (emitBodySlot fn plan dummyFuncOffs oCur sl).length
+            | some sl => oCur + (bodyBytes heap fn plan dummyFuncOffs oCur sl).length
             | none    => oCur
           let termLen :=
             match fn.getSlot? (stop - 1) with
@@ -982,8 +1018,11 @@ def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
       (endFunc, fAcc.push fEntry, bAcc.push blkOffs)
   (fOffs, bOffsAll)
 
+def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
+    Array Nat × Array (Array Nat) := layoutOffsetsWith false m plans
+
 /-- Emit standalone AArch64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
-def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
+private def emitWith (heap : Bool) (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
   -- X0 carries the arenas. Reject excess parameters before abiArgReg wraps
   -- around to X1. Well-formed calls and tail calls match the callee arity.
   if !checkModuleWf m || m.funcs.toList.any (·.arity > 7) then none else
@@ -991,14 +1030,15 @@ def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! 16 16)
-  let (funcOffs, blkOffsAll) := layoutOffsetsArm64 m plans
+  let (funcOffs, blkOffsAll) := layoutOffsetsWith heap m plans
+  let targets := if heap then funcOffs.map (· + heapEntry.length) else funcOffs
   let (codeList, fWits, obsAll) := (List.range nf).foldl
     (init := (([] : List UInt8), Array.empty, Array.empty))
     fun (bytesAcc, fwAcc, oAcc) fi =>
       let fn := m.funcs[fi]!
       let plan := plans[fi]!
       let blkOffs := blkOffsAll[fi]!
-      let pro := emitPrologue fn plan
+      let pro := (if heap then heapEntry else []) ++ emitPrologue fn plan
       let nb := fn.blocks.size
       let (fnBytes, fnObs) := (List.range nb).foldl
         (init := (pro, oAcc))
@@ -1036,17 +1076,23 @@ def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :
                       obsId, blockId := bi.toUInt16, opIdx := pc.toUInt32,
                       nativeOff := curAbsOff.toUInt32, liveMap := physMap }
                   | _ => oS
-                (sBytes ++ emitBodySlot fn plan funcOffs curAbsOff sl, oS')
+                (sBytes ++ bodyBytes heap fn plan targets curAbsOff sl, oS')
           let termAbsOff := funcOffs[fi]! + afterBodyBytes.length
           let termBytes :=
             match fn.getSlot? (stop - 1) with
-            | some term => emitTermSlot fn plan funcOffs blkOffs termAbsOff term
+            | some term => emitTermSlot fn plan targets blkOffs termAbsOff term
             | none      => []
           (afterBodyBytes ++ termBytes, oBody)
       let fw : Arm64FuncWitness := {
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs }
       (bytesAcc ++ fnBytes, fwAcc.push fw, fnObs)
   some (ByteArray.mk { toList := codeList }, { funcs := fWits, observeTable := obsAll })
+
+def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
+  emitWith false m
+
+def emitHeapArm64 (p : Perceus.HeapProgram) : Option (ByteArray × Arm64ModWitness) :=
+  emitWith true p.ir
 
 /-- Read X3 before the spill overwrites it, swap X1 and X2, and pad the
     caller save with XZR. The field offset uses ADD X13, X3, #40 directly. -/

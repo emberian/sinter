@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
+import Sinter.Perceus.HeapProgram
 import Sinter.Isa.FloatSimd
 import ZellicX86.Spec.Step
 
@@ -1156,8 +1157,42 @@ structure X64ModWitness where
   observeTable : Array ObserveEntry
   deriving Repr, Inhabited
 
+/-- A public entry loads the base from the first view. Direct internal calls
+    and tail jumps skip this prefix. R11 is reserved throughout the closed
+    image, including functions that only forward calls. R15 still holds the
+    full table for worklist accesses. -/
+def heapEntry : List UInt8 := encLoad64Disp r11 rdi 0
+
+private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : List UInt8 :=
+  let modBits := if disp == 0 then 0 else if disp ≤ 127 then 1 else 2
+  [rex true (reg ≥ 8) (index ≥ 8) true, if store then 0x89 else 0x8B,
+    modrm modBits reg 4, sib 0 index r11] ++
+    if disp == 0 then [] else if disp ≤ 127 then [disp.toUInt8] else u32LE disp
+
+/-- Direct word templates preserve both spill temporaries. A dying index
+    can share its register with the load destination. -/
+def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+    (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
+  let masked := fun _ : Unit => emitBodySlot? fn plan offs pc sl
+  match sl with
+  | .sliceLoad .w64 true dst vid idx _ disp =>
+    if !Perceus.heapWord vid disp then masked () else
+    let (pre, ri) := gprInput plan idx rax
+    let (rd, wb) := gprOutput plan dst
+    some (pre ++ heapMov false rd ri disp ++ wb)
+  | .sliceStore .w64 _ vid idx val _ disp =>
+    if !Perceus.heapWord vid disp then masked () else
+    let (pre, ri) := gprInput plan idx rax
+    let (src, rs) := gprInput plan val rcx
+    some (pre ++ src ++ heapMov true rs ri disp)
+  | _ => masked ()
+
+private def bodyBytes (heap : Bool) (fn : SinterFunc) (plan : AllocPlan)
+    (offs : Array Nat) (pc : Nat) (sl : SinterSlot) : List UInt8 :=
+  ((if heap then heapBodySlot? else emitBodySlot?) fn plan offs pc sl).getD []
+
 /-- Compute exact after-body offsets for every block in `m` under `shorts`. -/
-private def layoutOffsetsAndBodyEnds (m : SinterModule) (plans : Array AllocPlan)
+private def layoutOffsetsAndBodyEnds (heap : Bool) (m : SinterModule) (plans : Array AllocPlan)
     (shorts : Array (Array (Bool × Bool))) : Array Nat × Array (Array Nat) × Array (Array Nat) :=
   let nf := m.funcs.size
   let dummyFuncOffs := Array.replicate nf 0
@@ -1168,7 +1203,7 @@ private def layoutOffsetsAndBodyEnds (m : SinterModule) (plans : Array AllocPlan
       let plan := plans[fi]!
       let shF := shorts[fi]!
       let fEntry := cur
-      let afterPro := cur + (emitPrologue fn plan).length
+      let afterPro := cur + (if heap then heapEntry.length else 0) + (emitPrologue fn plan).length
       let nb := fn.blocks.size
       let dummyBlkOffs := Array.replicate nb 0
       let (endFunc, blkOffs, bodyEnds) := (List.range nb).foldl
@@ -1180,7 +1215,7 @@ private def layoutOffsetsAndBodyEnds (m : SinterModule) (plans : Array AllocPlan
           let bodyLen := (stop - start) - 1
           let afterBody := (List.range bodyLen).foldl (init := bCur) fun oCur k =>
             match fn.getSlot? (start + k) with
-            | some sl => oCur + (emitBodySlot fn plan dummyFuncOffs oCur sl).length
+            | some sl => oCur + (bodyBytes heap fn plan dummyFuncOffs oCur sl).length
             | none    => oCur
           let (s1, s2) := shF[bi]!
           let termLen :=
@@ -1194,7 +1229,7 @@ private def layoutOffsetsAndBodyEnds (m : SinterModule) (plans : Array AllocPlan
 /-- Compute exact function & block offsets for a given set of `(short1, short2)` per-block flags. -/
 def layoutOffsets (m : SinterModule) (plans : Array AllocPlan)
     (shorts : Array (Array (Bool × Bool))) : Array Nat × Array (Array Nat) :=
-  let (fOffs, bOffsAll, _) := layoutOffsetsAndBodyEnds m plans shorts
+  let (fOffs, bOffsAll, _) := layoutOffsetsAndBodyEnds false m plans shorts
   (fOffs, bOffsAll)
 
 /-- Exact signed 8-bit displacement check matching `CheckNative.shortValidX64` (never overflows when shrinking!). -/
@@ -1239,7 +1274,7 @@ private def checkShortFlagsFit (fn : SinterFunc) (plan : AllocPlan) (blkOffs : A
   | _ => (false, false)
 
 /-- Emit standalone x86-64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
-def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
+private def emitWith (heap : Bool) (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
   if !checkModuleWf m then none else
   if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then none else
   -- A must-tail jump cannot grow its caller's stack argument area. Only
@@ -1251,13 +1286,13 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
       | _ => false) then none else
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
-    acc.push (linearScanAlloc m.funcs[fi]! 10)
+    acc.push (linearScanAlloc m.funcs[fi]! (if heap then 9 else 10) 12 [0, 1, 2, 3])
   -- Pass 1: pessimistic near-branch layout (`short = false`), then relax only jumps whose exact
   -- post-body displacement fits `disp8` (since shrinking jumps monotonically decreases distances,
   -- every jump that fits under `initShorts` stays within `disp8` after relaxation!).
   let initShorts : Array (Array (Bool × Bool)) := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (Array.replicate m.funcs[fi]!.blocks.size (false, false))
-  let (_, bOffs0, bodyEnds0) := layoutOffsetsAndBodyEnds m plans initShorts
+  let (_, bOffs0, bodyEnds0) := layoutOffsetsAndBodyEnds heap m plans initShorts
   let relaxedShorts : Array (Array (Bool × Bool)) := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     let fn := m.funcs[fi]!
     let plan := plans[fi]!
@@ -1272,7 +1307,8 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
       | none => bAcc.push (false, false)
     acc.push sh
   -- Pass 2: exact offset layout under `relaxedShorts` + forward byte emission
-  let (funcOffs, blkOffsAll) := layoutOffsets m plans relaxedShorts
+  let (funcOffs, blkOffsAll, _) := layoutOffsetsAndBodyEnds heap m plans relaxedShorts
+  let targets := if heap then funcOffs.map (· + heapEntry.length) else funcOffs
   let (codeList, fWits, obsAll) := (List.range nf).foldl
     (init := (([] : List UInt8), Array.empty, Array.empty))
     fun (bytesAcc, fwAcc, oAcc) fi =>
@@ -1280,7 +1316,7 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
       let plan := plans[fi]!
       let blkOffs := blkOffsAll[fi]!
       let shF := relaxedShorts[fi]!
-      let pro := emitPrologue fn plan
+      let pro := (if heap then heapEntry else []) ++ emitPrologue fn plan
       let nb := fn.blocks.size
       let (fnBytes, fnObs) := (List.range nb).foldl
         (init := (pro, oAcc))
@@ -1318,18 +1354,24 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
                       obsId, blockId := bi.toUInt16, opIdx := pc.toUInt32,
                       nativeOff := curAbsOff.toUInt32, liveMap := physMap }
                   | _ => oS
-                (sBytes ++ emitBodySlot fn plan funcOffs curAbsOff sl, oS')
+                (sBytes ++ bodyBytes heap fn plan targets curAbsOff sl, oS')
           let (s1, s2) := shF[bi]!
           let termAbsOff := funcOffs[fi]! + afterBodyBytes.length
           let termBytes :=
             match fn.getSlot? (stop - 1) with
-            | some term => emitTermSlot fn plan funcOffs blkOffs termAbsOff s1 s2 term
+            | some term => emitTermSlot fn plan targets blkOffs termAbsOff s1 s2 term
             | none      => []
           (afterBodyBytes ++ termBytes, oBody)
       let fw : X64FuncWitness := {
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs, shortFlags := shF }
       (bytesAcc ++ fnBytes, fwAcc.push fw, fnObs)
   some (ByteArray.mk { toList := codeList }, { funcs := fWits, observeTable := obsAll })
+
+def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
+  emitWith false m
+
+def emitHeapX64 (p : Perceus.HeapProgram) : Option (ByteArray × X64ModWitness) :=
+  emitWith true p.ir
 
 /-- No stack traffic for register arguments. RSI feeds two destinations,
     including a swap with R8, and RDI is read before installation of R15. -/

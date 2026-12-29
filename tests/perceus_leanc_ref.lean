@@ -3,7 +3,7 @@
 /-!
 # Reference Lean 4 (`leanc + clang -O3 + libleanshared/mimalloc`) Benchmark (`tests/perceus_leanc_ref.lean`)
 
-Runs the exact same 4 functional Lean 4 workloads and sizes as `tests/perceus_bench.c`
+Runs the same four functional workloads and bounded tree drain as `tests/perceus_bench.c`
 (`RBTree` 1,024-key 20,000-update persistent RBMap, `SymAst` depth-10 200-round algebraic AST
 rewriter, `CicTerm` 5,000-derivation β-WHNF + `DefEq` typechecker, and `MiniAnf` 100-arm 1,000-round
 `ANF-Perceus` pass) compiled via upstream `leanc + clang -O3` for head-to-head runtime comparison
@@ -169,6 +169,31 @@ partial def selfPerceusLoop (pl rem acc : UInt64) : UInt64 :=
 @[never_extract, noinline] def blackboxU64 (x : UInt64) : IO UInt64 :=
   pure x
 
+/- The same complete binary tree (indices 1..100000) and explicit LIFO
+   schedule as the slab drain. Consuming a node releases it to Lean RC.
+   Build and enqueue before timing. Each tick consumes at most 64 cells. -/
+inductive DropTree where
+  | leaf
+  | node (l r : DropTree)
+  deriving Inhabited
+
+@[noinline] partial def buildDrops (i limit : UInt64) : DropTree :=
+  if i > limit then .leaf
+  else .node (buildDrops (i*2) limit) (buildDrops (i*2+1) limit)
+
+private def pushDrop (t : DropTree) (work : List DropTree) : List DropTree :=
+  match t with
+  | .leaf => work
+  | .node .. => t :: work
+
+@[noinline] partial def drainTick (work : List DropTree) (left : UInt64) :
+    List DropTree × UInt64 :=
+  if left == 0 then (work, left) else
+  match work with
+  | [] => ([], left)
+  | .node l r :: rest => drainTick (pushDrop r (pushDrop l rest)) (left - 1)
+  | .leaf :: rest => drainTick rest left
+
 def main (args : List String) : IO Unit := do
   let rbKeys ← blackboxU64 (args.head?.bind String.toNat? |>.getD 1024).toUInt64
   let rbUpds ← blackboxU64 20000
@@ -200,3 +225,20 @@ def main (args : List String) : IO Unit := do
   let pVal ← blackboxU64 (selfPerceusLoop prcLen prcRds 0)
   let p1 ← IO.monoNanosNow
   IO.println s!"[leanc -O3 SelfPerceus] score={pVal} ms={(p1 - p0).toFloat / 1e6}"
+
+  let count ← blackboxU64 100000
+  let mut work := [buildDrops 1 count]
+  let mut ticks := 0
+  let mut drained : UInt64 := 0
+  let d0 ← IO.monoNanosNow
+  while !work.isEmpty do
+    let _ ← IO.monoNanosNow
+    let (rest, left) := drainTick work 64
+    let _ ← IO.monoNanosNow
+    if left >= 64 then throw (IO.userError "empty drain tick")
+    drained := drained + (64 - left)
+    ticks := ticks + 1
+    work := rest
+  let d1 ← IO.monoNanosNow
+  if drained != count || ticks != 1563 then throw (IO.userError "wrong drain count")
+  IO.println s!"[leanc -O3 DrainDrops] drained={drained} ticks={ticks} ms={(d1 - d0).toFloat / 1e6}"

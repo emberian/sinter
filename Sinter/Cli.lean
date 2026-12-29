@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.Wasm
@@ -43,6 +43,8 @@ private def usageText : String :=
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
   "  sinterc inspect-olean <in.olean>\n\n" ++
+  "  --trusted-heap enables direct object words for trusted standalone Lean inputs.\n" ++
+  "  Use a private slab with valid runtime objects and control words.\n" ++
   "  --plugin takes one entry and uses its mangled Lean name as the symbol and library stem.\n"
 
 /-- Parse a dotted Lean declaration name (`Foo.Bar.baz`) into a `KName`. -/
@@ -72,6 +74,7 @@ private structure CliOpts where
   allowPartial : Bool := false
   pluginMode : Bool := false
   noRuntime  : Bool := false
+  trustedHeap : Bool := false
   fuel       : Nat := 512
 
 private def parseArgs : List String → CliOpts → Except String CliOpts
@@ -86,6 +89,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--allow-partial" :: rest, opts => parseArgs rest { opts with allowPartial := true }
   | "--plugin" :: rest, opts =>
     parseArgs rest { opts with pluginMode := true }
+  | "--trusted-heap" :: rest, opts =>
+    parseArgs rest { opts with trustedHeap := true }
   | "--no-runtime" :: rest, opts =>
     parseArgs rest { opts with noRuntime := true }
   | "--fuel" :: fStr :: rest, opts =>
@@ -106,8 +111,10 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     else
       parseArgs rest { opts with inputs := opts.inputs ++ [arg] }
 
-private def emitCertifiedModule (mod : SinterModule) (exports : List (String × Nat))
+/-- The origin travels with the exact module, never with a binary witness. -/
+private def emitCertifiedModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram) (exports : List (String × Nat))
     (outDir libStem : String) : IO UInt32 := do
+  let mod := src.elim id (·.ir)
   let symbols := exports.map Prod.fst
   if symbols.any String.isEmpty || symbols.eraseDups.length != symbols.length then
     IO.eprintln "sinterc: export symbols must be nonempty and unique"
@@ -118,15 +125,15 @@ private def emitCertifiedModule (mod : SinterModule) (exports : List (String × 
   unless checkModuleWf mod do
     IO.eprintln "sinterc: FAIL checkModuleWf rejected lowered SinterModule"
     return 1
-  let some (x64Code, x64Wit) := X64.emitModuleX64 mod
-    | IO.eprintln "sinterc: FAIL X64.emitModuleX64 returned none"; return 1
-  unless checkNativeModuleX64 mod x64Code x64Wit do
-    IO.eprintln "sinterc: FAIL checkNativeModuleX64 rejected emitted x86-64 machine code"
+  let some (x64Code, x64Wit) := src.elim X64.emitModuleX64 X64.emitHeapX64
+    | IO.eprintln "sinterc: FAIL X64 emission returned none"; return 1
+  unless src.elim checkNativeModuleX64 checkHeapX64 x64Code x64Wit do
+    IO.eprintln "sinterc: FAIL X64 checker rejected emitted x86-64 machine code"
     return 1
-  let some (armCode, armWit) := Arm64.emitModuleArm64 mod
-    | IO.eprintln "sinterc: FAIL Arm64.emitModuleArm64 returned none"; return 1
-  unless checkNativeModuleArm64 mod armCode armWit do
-    IO.eprintln "sinterc: FAIL checkNativeModuleArm64 rejected emitted ARM64 machine code"
+  let some (armCode, armWit) := src.elim Arm64.emitModuleArm64 Arm64.emitHeapArm64
+    | IO.eprintln "sinterc: FAIL Arm64 emission returned none"; return 1
+  unless src.elim checkNativeModuleArm64 checkHeapArm64 armCode armWit do
+    IO.eprintln "sinterc: FAIL Arm64 checker rejected emitted ARM64 machine code"
     return 1
   let nf := mod.funcs.size
   let elfExports : List ElfExport := exports.map fun (sym, fi) =>
@@ -192,7 +199,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
   else
     let entrySpecs := opts.entries.map parseEntrySpec
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
-    match lowerExecutableEntries env entrySpecs rt opts.fuel opts.allowPartial ops with
+    match compiled : lowerExecutableEntries env entrySpecs rt opts.fuel opts.allowPartial ops with
     | .error err =>
       IO.eprintln s!"sinterc: compilation failed: {reprStr err}"
       return 1
@@ -202,7 +209,15 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let rtExports : List (String × Nat) :=
         if opts.noRuntime then []
         else Sinter.Runtime.runtimeExports
-      let rc ← emitCertifiedModule mod (rtExports ++ kernelExports) opts.outDir opts.libStem
+      let src : SinterModule ⊕ Sinter.Perceus.HeapProgram :=
+        if hr : opts.noRuntime = false then
+          if opts.trustedHeap then
+            .inr ⟨mod, .executable (env := env) (specs := entrySpecs) (fuel := opts.fuel)
+              (allowPartial := opts.allowPartial) (ops := ops) (a := artifact)
+              (by simpa only [rt, hr, Bool.false_eq_true, ↓reduceIte] using compiled)⟩
+          else .inl mod
+        else .inl mod
+      let rc ← emitCertifiedModule src (rtExports ++ kernelExports) opts.outDir opts.libStem
       if rc == 0 then
         let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"
         IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
@@ -246,6 +261,10 @@ def runCli (args : List String) : IO UInt32 := do
     IO.eprintln s!"sinterc: {msg}\n\n{usageText}"
     return 2
   | .ok opts =>
+    if opts.trustedHeap && (opts.pluginMode || opts.noRuntime ||
+        (opts.mode != "compile-olean" && opts.mode != "compile-machkenv")) then
+      IO.eprintln "sinterc: --trusted-heap requires standalone Lean compilation with the runtime"
+      return 2
     match opts.mode with
     | "inspect-olean" =>
       match opts.inputs with
@@ -299,7 +318,7 @@ def runCli (args : List String) : IO UInt32 := do
           return 1
         | some (mm, _) =>
           let exports := (List.range mm.funcs.size).map fun fi => (mm.funcs[fi]!.name, fi)
-          emitCertifiedModule mm exports opts.outDir opts.libStem
+          emitCertifiedModule (.inl mm) exports opts.outDir opts.libStem
       | _ =>
         IO.eprintln "sinterc compile-wasm requires exactly one <input.wasm> path"
         return 2

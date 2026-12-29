@@ -1,8 +1,8 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.TmcWitness
 import Sinter.Runtime.Allocator
-import Sinter.Cert.CheckNative
+import Sinter.Cert.DirectHeap
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 
@@ -21,7 +21,7 @@ declarations (`step3BenchKEnv : KEnv`) serialized into a **`MACHKENV` binary DAG
     → `Sinter.Ir.SinterSsa` + `Sinter.Runtime.Allocator` (`0` C, `0` `mimalloc`, `0` `libleanshared`,
        size-class free lists + bounded `$O(1)$` lazy drop worklist `mach_drain_drops`)
     → `Sinter.Backend.X64` (`libsinter_perceus.so`) & `Sinter.Backend.Arm64` (`libsinter_perceus.dylib`),
-      certified in-kernel by `checkNativeModuleX64` & `checkNativeModuleArm64`!
+      certified in-kernel by `checkHeapX64` & `checkHeapArm64`!
 
 ### The 4 Step 3 Workloads (+ Bounded Lazy-Drop Runtime Entrypoints)
 1. **Persistent RBMap Insert, Lookup & In-Place Path Update (`RBTree`)**:
@@ -702,21 +702,24 @@ def step3KernelEntrySpecs : List (String × KName) :=
 
 /-- Compile `step3BenchMachKEnvBin` through `decodeKEnvBin → LeanExpr → ANF-Perceus → SinterSSA`
     linked with the Zero-C `Sinter.Runtime.Allocator.runtimeFuncs`. -/
-def buildStep3ModuleAndExports : Option (SinterModule × List (String × Nat)) :=
-  match compileKernelBinEntriesToMachSsa step3BenchMachKEnvBin step3KernelEntrySpecs
-          Sinter.Runtime.runtimeFuncs 512 with
-  | .ok (mod, kernelExports) =>
-    some (mod, Sinter.Runtime.runtimeExports ++ kernelExports)
+def buildStep3ProgramAndExports : Option (HeapProgram × List (String × Nat)) :=
+  match compileHeapProgram step3BenchMachKEnvBin step3KernelEntrySpecs 512 with
+  | .ok (p, kernelExports) => some (p, Sinter.Runtime.runtimeExports ++ kernelExports)
   | .error _ => none
+
+def buildStep3ModuleAndExports : Option (SinterModule × List (String × Nat)) := do
+  let (p, exports) ← buildStep3ProgramAndExports
+  pure (p.ir, exports)
 
 def buildStep3SharedLibraries :
     Option (SinterModule × ByteArray × X64.X64ModWitness × ByteArray × Arm64.Arm64ModWitness × ByteArray × ByteArray) := do
-  let (mod, expIdxs) ← buildStep3ModuleAndExports
+  let (p, expIdxs) ← buildStep3ProgramAndExports
+  let mod := p.ir
   unless checkModuleWf mod do none
-  let (x64Code, x64Wit) ← X64.emitModuleX64 mod
-  unless checkNativeModuleX64 mod x64Code x64Wit do none
-  let (armCode, armWit) ← Arm64.emitModuleArm64 mod
-  unless checkNativeModuleArm64 mod armCode armWit do none
+  let (x64Code, x64Wit) ← X64.emitHeapX64 p
+  unless checkHeapX64 p x64Code x64Wit do none
+  let (armCode, armWit) ← Arm64.emitHeapArm64 p
+  unless checkHeapArm64 p armCode armWit do none
   let nf := mod.funcs.size
   let elfExports : List ElfExport := expIdxs.map fun (sym, fi) =>
     let off := x64Wit.funcs[fi]!.entryOff
@@ -733,8 +736,8 @@ def buildStep3SharedLibraries :
 /-! ## 7. In-Kernel `MACHKENV` Round-Trip & Zero-Alloc Perceus RBMap Witness (`#trjitt_verify_axioms`)
 
     Note: The concrete emitted `SinterModule` and machine-code `ByteArray`s for all 4 Step 3
-    benchmarks are certified in-kernel via `checkModuleWf`, `checkNativeModuleX64`, and
-    `checkNativeModuleArm64` inside `Sinter.Bootstrap.PerceusCert` (emitted by `sinter-emit-perceus`,
+    benchmarks are certified in-kernel via `checkModuleWf`, `checkHeapX64`, and
+    `checkHeapArm64` inside `Sinter.Bootstrap.PerceusCert` (emitted by `sinter-emit-perceus`,
     and verified by `con-ron --verified` + `nanoda_bin` with `0` axioms!). Here we verify
     a compact in-kernel `MACHKENV → LeanExpr → ANF-Perceus → SinterSSA` RBMap slice (`rbIndDecl`,
     `rbInsertDecl`, `rbBuildLoopDecl`, `step3RbmapBuildDecl`, `rbUpdateLoopDecl`,
@@ -860,6 +863,8 @@ def dynamicPapDispatchMod : AnfModule :=
 def dynamicPapSsaMod : SinterModule :=
   lowerAnfToSinterModule (perceusCompileModule dynamicPapDispatchMod) Sinter.Runtime.runtimeFuncs
 
+def dynamicPapProgram : HeapProgram := ⟨dynamicPapSsaMod, .anf dynamicPapDispatchMod⟩
+
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 131072 in
 /-- **Inhabited End-to-End Unspecialized Dynamic Higher-Order Closure / PAP Dispatch Witness:**
@@ -891,7 +896,7 @@ theorem dynamicPapDispatch_eval_sound :
 
 #trjitt_verify_axioms dynamicPapDispatch_eval_sound
 
-/-- Emit and dual-ISA certify (`checkNativeModuleX64` + `checkNativeModuleArm64` + standalone ELF/Mach-O)
+/-- Emit and dual-ISA certify (`checkHeapX64` + `checkHeapArm64` + standalone ELF/Mach-O)
     the unspecialized dynamic higher-order PAP module (`__sinter_apply_1`), also checking exact
     `Sinter.Ir.evalModule` semantics on both dynamic closure choices! -/
 def buildDynamicPapNativeCert :
@@ -903,10 +908,10 @@ def buildDynamicPapNativeCert :
   | some (.returned rv1 _ _), some (.returned rv0 _ _) =>
     unless rv1 == tagScalar 140 && rv0 == tagScalar 210 do none
   | _, _ => none
-  let (xCode, xWit) ← X64.emitModuleX64 dynamicPapSsaMod
-  unless checkNativeModuleX64 dynamicPapSsaMod xCode xWit do none
-  let (aCode, aWit) ← Arm64.emitModuleArm64 dynamicPapSsaMod
-  unless checkNativeModuleArm64 dynamicPapSsaMod aCode aWit do none
+  let (xCode, xWit) ← X64.emitHeapX64 dynamicPapProgram
+  unless checkHeapX64 dynamicPapProgram xCode xWit do none
+  let (aCode, aWit) ← Arm64.emitHeapArm64 dynamicPapProgram
+  unless checkHeapArm64 dynamicPapProgram aCode aWit do none
   let nf := dynamicPapSsaMod.funcs.size
   let expIdxs : List (String × Nat) :=
     [("mach_drain_drops", 6), ("dynamic_pap_entry", dynamicPapSsaMod.entryFunc.toNat)]

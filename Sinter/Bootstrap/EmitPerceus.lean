@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Bootstrap.PerceusBench
 
 /-!
@@ -7,8 +7,8 @@ import Sinter.Bootstrap.PerceusBench
 1. Emits standalone zero-C `libsinter_perceus.so` (Linux x86-64 `ET_DYN`, `0` `DT_NEEDED`, `0` `libc`,
    `0` `libleanshared`, `0` `mimalloc`), `libsinter_perceus.dylib` (macOS ARM64 `MH_DYLIB`, `0`
    `LC_LOAD_DYLIB`), and `perceus_bench.sinterkv` (`MACHKENV` binary `KEnv` DAG slab) to `OUTDIR`,
-   gated by `checkModuleWf`, `checkNativeModuleX64`, `checkStandaloneHostElf64`,
-   `checkNativeModuleArm64`, and `checkStandaloneMachO64`.
+   gated by `checkModuleWf`, `checkHeapX64`, `checkStandaloneHostElf64`,
+   `checkHeapArm64`, and `checkStandaloneMachO64`.
 2. When `--emit-cert-lean <PATH>` is passed, writes the concrete `ByteArray` machine-code &
    register-allocation witnesses into `Sinter.Bootstrap.PerceusCert` so `lean`, `con-ron --verified`,
    and `nanoda_bin` (`permitted_axioms: []`) certify the exact emitted Step 3 x86-64 & ARM64
@@ -21,8 +21,19 @@ open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Frontend
 open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
 open Sinter.Bootstrap.Perceus
 
-private def fmtByteList (bs : List UInt8) : String :=
-  "[" ++ String.intercalate ", " (bs.map fun b => toString b.toNat) ++ "]"
+/-- Keep byte literals small in the elaborator and the kernel. Each natural
+    encodes at most 64 bytes, low byte first. Explicit counts preserve zeros. -/
+private def fmtByteList (bs : List UInt8) : String := Id.run do
+  if bs.isEmpty then return "[]"
+  let mut rest := bs
+  let mut parts := #[]
+  for _ in [0:(bs.length + 63) / 64] do
+    let chunk := rest.take 64
+    let n := chunk.foldr (fun b acc => b.toNat + 256 * acc) 0
+    parts := parts.push s!"certBytes {chunk.length} {n}"
+    rest := rest.drop 64
+  if parts.size == 1 then return parts[0]!
+  return "([" ++ String.intercalate ", " parts.toList ++ "] : List (List UInt8)).flatten"
 
 private def fmtByteArray (ba : ByteArray) : String :=
   "ByteArray.mk { toList := " ++ fmtByteList ba.data.toList ++ " }"
@@ -151,10 +162,47 @@ private def renderChecks (n : Nat) (isa regs : String) : String :=
   String.join checks ++ "\nprivate theorem all" ++ isa ++ " : (List.range step3CertifiedModule.funcs.size).all " ++
   pred ++ " = true :=\n  " ++ proof ++ "\n\n"
 
+/-- Each subproof reconstructs one function and appends its *actual* byte
+    pieces and observations to the preceding layout. The final check still
+    consumes the complete code and observation table. -/
+private def renderLayout (stem isa ir wit : String) (m : SinterModule)
+    (step : NativeLayout → Nat → Option NativeLayout) : String := Id.run do
+  let name := stem ++ isa ++ "Layout"
+  let stepFn := "layoutHeap" ++ isa ++ "Step " ++ ir ++ " " ++ wit
+  let mut text := "private def " ++ name ++ "0 : NativeLayout := {}\n" ++
+    "private theorem " ++ name ++ "Prefix0 : (List.range 0).foldlM (" ++ stepFn ++
+    ") {} = some " ++ name ++ "0 := rfl\n"
+  let mut cursor := 0
+  for i in [:m.funcs.size] do
+    let some out := step {cursor} i | return "invalid_layout_step"
+    let prev := name ++ toString i
+    let next := name ++ toString (i+1)
+    let pieces := String.intercalate ", " (out.piecesRev.map fmtByteList)
+    let obs := String.intercalate ", " (out.obsRev.map fmtObsEntry)
+    text := text ++ "private def " ++ next ++ " : NativeLayout :=\n" ++
+      "  { cursor := " ++ toString out.cursor ++ ",\n" ++
+      "    piecesRev := [" ++ pieces ++ "] ++ " ++ prev ++ ".piecesRev,\n" ++
+      "    obsRev := [" ++ obs ++ "] ++ " ++ prev ++ ".obsRev }\n" ++
+      "private theorem " ++ next ++ "Step : " ++ stepFn ++ " " ++ prev ++ " " ++ toString i ++
+      " = some " ++ next ++ " := by decide +kernel\n" ++
+      "private theorem " ++ name ++ "Prefix" ++ toString (i+1) ++ " : (List.range " ++
+      toString (i+1) ++ ").foldlM (" ++ stepFn ++ ") {} = some " ++ next ++ " :=\n" ++
+      "  layoutPrefixStep " ++ name ++ "Prefix" ++ toString i ++ " " ++ next ++ "Step\n"
+    cursor := out.cursor
+  return text ++ "\nprivate theorem " ++ name ++ "Ok : layoutHeap" ++ isa ++ " " ++ ir ++
+    " " ++ wit ++ " = some " ++ name ++ toString m.funcs.size ++ " :=\n  " ++ name ++
+    "Prefix" ++ toString m.funcs.size ++ "\n\n"
+
+private def useLayout (stem isa ir : String) : String :=
+  "      · change checkLayout (layoutHeap" ++ isa ++ " " ++ ir ++ " " ++ stem ++ isa ++
+    "Wit) " ++ stem ++ isa ++ "Code " ++ stem ++ isa ++ "Wit.observeTable = true\n" ++
+  "        rw [" ++ stem ++ isa ++ "LayoutOk]\n" ++
+  "        decide +kernel\n  · decide +kernel\n\n"
+
 private def renderBinaryProof (isa : String) : String :=
-  "  rw [checkNativeModule" ++ isa ++ ", machStep3_module_wf_certified]\n" ++
+  "  rw [checkHeap" ++ isa ++ ", show step3CertifiedProgram.ir = step3CertifiedModule from rfl, machStep3_module_wf_certified]\n" ++
   "  apply combineAnd\n  · apply combineAnd\n    · decide +kernel\n    · apply combineAnd\n" ++
-  "      · exact all" ++ isa ++ "\n      · decide +kernel\n  · decide +kernel\n\n"
+  "      · exact all" ++ isa ++ "\n" ++ useLayout "step3" isa "step3CertifiedProgram"
 
 private def renderPapChecks (n : Nat) (isa regs : String) : String :=
   let pred := "papAlloc" ++ isa
@@ -184,24 +232,50 @@ private def renderPapWf (n : Nat) : String :=
   "  unfold checkModuleWf\n  rw [Bool.and_eq_true]\n  exact ⟨by decide +kernel, " ++ proof ++ "⟩\n\n"
 
 private def renderPapBinaryProof (isa : String) : String :=
-  "  rw [checkNativeModule" ++ isa ++ ", dynamicPap_module_wf_certified]\n" ++
+  "  rw [checkHeap" ++ isa ++ ", show dynamicPapProgram.ir = dynamicPapSsaMod from rfl, dynamicPap_module_wf_certified]\n" ++
   "  apply combineAnd\n  · apply combineAnd\n    · decide +kernel\n    · apply combineAnd\n" ++
-  "      · exact papAll" ++ isa ++ "\n      · decide +kernel\n  · decide +kernel\n\n"
+  "      · exact papAll" ++ isa ++ "\n" ++ useLayout "dynamicPap" isa "dynamicPapProgram"
 
-private def renderStep3CertLean (mod : SinterModule)
+private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
     (x64Code : ByteArray) (x64Wit : X64.X64ModWitness)
     (armCode : ByteArray) (armWit : Arm64.Arm64ModWitness)
     (papX64Code : ByteArray) (papX64Wit : X64.X64ModWitness)
     (papArmCode : ByteArray) (papArmWit : Arm64.Arm64ModWitness) : String :=
-  "-- SPDX-License-Identifier: AGPL-3.0-only\n" ++
+  let mod := p.ir
+  "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
   "import Sinter.Bootstrap.PerceusBench\n" ++
   "import Sinter.Perceus.RcSound\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 262144\n" ++
   "set_option maxHeartbeats 32000000\n\n" ++
   "namespace Sinter.Bootstrap.Perceus\n\n" ++
-  "open Sinter.Ir Sinter.Backend Sinter.Cert\n\n" ++
+  "open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Perceus Sinter.Frontend\n" ++
+  "set_option Elab.async false\n\n" ++
+  "private def certBytes : Nat → Nat → List UInt8\n" ++
+  "  | 0, _ => []\n" ++
+  "  | n + 1, w => w.toUInt8 :: certBytes n (w / 256)\n\n" ++
+  "deriving instance DecidableEq for NativeLayout\n" ++
+  "deriving instance DecidableEq for SinterFunc\n" ++
+  "deriving instance DecidableEq for SinterModule\n" ++
+  "private theorem kernel_origin {bin : ByteArray} {specs : List (String × KName)} {ir : SinterModule}\n" ++
+  "    (h : (compileKernelBinEntriesToMachSsa bin specs Sinter.Runtime.runtimeFuncs 512).toOption.map Prod.fst = some ir) :\n" ++
+  "    HeapOrigin ir := by\n" ++
+  "  cases hc : compileKernelBinEntriesToMachSsa bin specs Sinter.Runtime.runtimeFuncs 512 with\n" ++
+  "  | error msg => rw [hc] at h; contradiction\n" ++
+  "  | ok pair =>\n" ++
+  "    rcases pair with ⟨m, e⟩\n" ++
+  "    rw [hc] at h\n" ++
+  "    have hm : m = ir := Option.some.inj h\n" ++
+  "    subst ir\n" ++
+  "    exact .kernel hc\n" ++
+  "#trjitt_verify_axioms kernel_origin\n\n" ++
   "def step3CertifiedModule : SinterModule :=\n  " ++ fmtSinterModule mod ++ "\n\n" ++
+  "def step3CertifiedInput : ByteArray :=\n  " ++ fmtByteArray step3BenchMachKEnvBin ++ "\n\n" ++
+  "theorem step3_kernel_origin : HeapOrigin step3CertifiedModule := by\n" ++
+  "  apply kernel_origin (bin := step3CertifiedInput) (specs := step3KernelEntrySpecs)\n" ++
+  "  decide +kernel\n\n" ++
+  "#trjitt_verify_axioms step3_kernel_origin\n\n" ++
+  "def step3CertifiedProgram : HeapProgram := ⟨step3CertifiedModule, step3_kernel_origin⟩\n\n" ++
   "def step3X64Code : ByteArray :=\n  " ++ fmtByteArray x64Code ++ "\n\n" ++
   "def step3X64Wit : X64.X64ModWitness :=\n  " ++ fmtX64Witness x64Wit ++ "\n\n" ++
   "def step3Arm64Code : ByteArray :=\n  " ++ fmtByteArray armCode ++ "\n\n" ++
@@ -210,35 +284,38 @@ private def renderStep3CertLean (mod : SinterModule)
   "def dynamicPapX64Wit : X64.X64ModWitness :=\n  " ++ fmtX64Witness papX64Wit ++ "\n\n" ++
   "def dynamicPapArm64Code : ByteArray :=\n  " ++ fmtByteArray papArmCode ++ "\n\n" ++
   "def dynamicPapArm64Wit : Arm64.Arm64ModWitness :=\n  " ++ fmtArm64Witness papArmWit ++ "\n\n" ++
-  "set_option Elab.async false\n\n" ++
   renderWf mod.funcs.size ++
   "private theorem combineAnd {a b : Bool} (ha : a = true) (hb : b = true) :\n" ++
   "    (a && b) = true := by simp [ha, hb]\n" ++
   "private theorem allCons {p : Nat → Bool} {i : Nat} {is : List Nat} (h : p i = true)\n" ++
   "    (t : is.all p = true) : (i :: is).all p = true := by simp [h, t]\n\n" ++
-  renderChecks mod.funcs.size "X64" "10 12" ++
+  renderLayout "step3" "X64" "step3CertifiedProgram" "step3X64Wit" p.ir (layoutHeapX64Step p x64Wit) ++
+  renderLayout "step3" "Arm64" "step3CertifiedProgram" "step3Arm64Wit" p.ir (layoutHeapArm64Step p armWit) ++
+  renderChecks mod.funcs.size "X64" "9 12" ++
   renderChecks mod.funcs.size "Arm64" "16 16" ++
   "/-- Concrete Step 3 x86-64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep3_x64_binary_certified :\n" ++
-  "    (checkNativeModuleX64 step3CertifiedModule step3X64Code step3X64Wit &&\n" ++
+  "    (checkHeapX64 step3CertifiedProgram step3X64Code step3X64Wit &&\n" ++
   "     decide (step3X64Code.size > 1000)) = true := by\n" ++
   renderBinaryProof "X64" ++
   "/-- Concrete Step 3 AArch64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep3_arm64_binary_certified :\n" ++
-  "    (checkNativeModuleArm64 step3CertifiedModule step3Arm64Code step3Arm64Wit &&\n" ++
+  "    (checkHeapArm64 step3CertifiedProgram step3Arm64Code step3Arm64Wit &&\n" ++
   "     decide (step3Arm64Code.size > 1000)) = true := by\n" ++
   renderBinaryProof "Arm64" ++
   renderPapWf dynamicPapSsaMod.funcs.size ++
-  renderPapChecks dynamicPapSsaMod.funcs.size "X64" "10 12" ++
+  renderLayout "dynamicPap" "X64" "dynamicPapProgram" "dynamicPapX64Wit" dynamicPapProgram.ir (layoutHeapX64Step dynamicPapProgram papX64Wit) ++
+  renderLayout "dynamicPap" "Arm64" "dynamicPapProgram" "dynamicPapArm64Wit" dynamicPapProgram.ir (layoutHeapArm64Step dynamicPapProgram papArmWit) ++
+  renderPapChecks dynamicPapSsaMod.funcs.size "X64" "9 12" ++
   renderPapChecks dynamicPapSsaMod.funcs.size "Arm64" "16 16" ++
   "/-- Concrete x86-64 binary certificate for unspecialized dynamic higher-order PAP dispatch (`__sinter_apply_1`)! -/\n" ++
   "theorem dynamicPap_x64_binary_certified :\n" ++
-  "    (checkNativeModuleX64 dynamicPapSsaMod dynamicPapX64Code dynamicPapX64Wit &&\n" ++
+  "    (checkHeapX64 dynamicPapProgram dynamicPapX64Code dynamicPapX64Wit &&\n" ++
   "     decide (dynamicPapX64Code.size > 500)) = true := by\n" ++
   renderPapBinaryProof "X64" ++
   "/-- Concrete AArch64 binary certificate for unspecialized dynamic higher-order PAP dispatch (`__sinter_apply_1`)! -/\n" ++
   "theorem dynamicPap_arm64_binary_certified :\n" ++
-  "    (checkNativeModuleArm64 dynamicPapSsaMod dynamicPapArm64Code dynamicPapArm64Wit &&\n" ++
+  "    (checkHeapArm64 dynamicPapProgram dynamicPapArm64Code dynamicPapArm64Wit &&\n" ++
   "     decide (dynamicPapArm64Code.size > 500)) = true := by\n" ++
   renderPapBinaryProof "Arm64" ++
   "#trjitt_verify_axioms machStep3_module_wf_certified\n" ++
@@ -249,11 +326,11 @@ private def renderStep3CertLean (mod : SinterModule)
   "end Sinter.Bootstrap.Perceus\n"
 
 def timeCompileX64So (bin : ByteArray) : Option ByteArray := do
-  match compileKernelBinEntriesToMachSsa bin step3KernelEntrySpecs
-          Sinter.Runtime.runtimeFuncs 512 with
-  | .ok (mod, kernelExports) =>
+  match Sinter.Perceus.compileHeapProgram bin step3KernelEntrySpecs 512 with
+  | .ok (p, kernelExports) =>
+    let mod := p.ir
     let expIdxs := Sinter.Runtime.runtimeExports ++ kernelExports
-    let (x64Code, x64Wit) ← X64.emitModuleX64 mod
+    let (x64Code, x64Wit) ← X64.emitHeapX64 p
     let nf := mod.funcs.size
     let elfExports : List ElfExport := expIdxs.map fun (sym, fi) =>
       let off := x64Wit.funcs[fi]!.entryOff
@@ -263,15 +340,15 @@ def timeCompileX64So (bin : ByteArray) : Option ByteArray := do
   | .error _ => none
 
 def timeCompileAndCertBothIsas (bin : ByteArray) : Option (Nat × Nat) := do
-  match compileKernelBinEntriesToMachSsa bin step3KernelEntrySpecs
-          Sinter.Runtime.runtimeFuncs 512 with
-  | .ok (mod, kernelExports) =>
+  match Sinter.Perceus.compileHeapProgram bin step3KernelEntrySpecs 512 with
+  | .ok (p, kernelExports) =>
+    let mod := p.ir
     unless checkModuleWf mod do none
     let expIdxs := Sinter.Runtime.runtimeExports ++ kernelExports
-    let (x64Code, x64Wit) ← X64.emitModuleX64 mod
-    unless checkNativeModuleX64 mod x64Code x64Wit do none
-    let (armCode, armWit) ← Arm64.emitModuleArm64 mod
-    unless checkNativeModuleArm64 mod armCode armWit do none
+    let (x64Code, x64Wit) ← X64.emitHeapX64 p
+    unless checkHeapX64 p x64Code x64Wit do none
+    let (armCode, armWit) ← Arm64.emitHeapArm64 p
+    unless checkHeapArm64 p armCode armWit do none
     let nf := mod.funcs.size
     let elfExports : List ElfExport := expIdxs.map fun (sym, fi) =>
       let off := x64Wit.funcs[fi]!.entryOff
@@ -298,7 +375,7 @@ def main (args : List String) : IO UInt32 := do
   IO.FS.createDirAll outDir
   match buildStep3SharedLibraries, buildDynamicPapNativeCert with
   | none, _ =>
-    IO.eprintln "FAIL: buildStep3SharedLibraries failed (checkModuleWf or checkNativeModule* rejected)"
+    IO.eprintln "FAIL: buildStep3SharedLibraries failed (checkModuleWf or checkHeap* rejected)"
     return 1
   | _, none =>
     IO.eprintln "FAIL: buildDynamicPapNativeCert failed (dynamic PAP evalModule or dual-ISA cert rejected)"
@@ -332,10 +409,11 @@ def main (args : List String) : IO UInt32 := do
       | none => pure ()
     let t2 ← IO.monoNanosNow
     IO.println s!"[COMPILE+LINK LATENCY] Sinter MACHKENV -> ANF-Perceus -> SinterSSA -> x86-64 ELF .so (0 C/clang/ld): {fmtMsFromNs (t1 - t0) iters} ms/compile (avg over {iters} runs, verified {sumBytes} B)"
-    IO.println s!"[COMPILE+CERT+LINK]    Sinter MACHKENV -> X64 .so + ARM64 .dylib + checkModuleWf + checkNativeModule(X64+Arm64): {fmtMsFromNs (t2 - t1) iters} ms/compile (avg over {iters} runs, verified {sumCertBytes} B)"
+    IO.println s!"[COMPILE+CERT+LINK]    Sinter MACHKENV -> X64 .so + ARM64 .dylib + checkModuleWf + checkHeap(X64+Arm64): {fmtMsFromNs (t2 - t1) iters} ms/compile (avg over {iters} runs, verified {sumCertBytes} B)"
     match args.drop 1 with
     | ["--emit-cert-lean", certPath] =>
-      IO.FS.writeFile certPath (renderStep3CertLean mod x64Code x64Wit armCode armWit papX64Code papX64Wit papArmCode papArmWit)
+      let some (p, _) := buildStep3ProgramAndExports | return 1
+      IO.FS.writeFile certPath (renderStep3CertLean p x64Code x64Wit armCode armWit papX64Code papX64Wit papArmCode papArmWit)
       IO.println s!"EMITTED concrete binary certificate module {certPath}"
       return 0
     | _ => return 0

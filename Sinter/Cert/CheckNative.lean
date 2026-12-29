@@ -309,16 +309,18 @@ private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout) 
   guard (stop == fn.numOps.toNat)
   pure out
 
-def layoutX64 (ir : SinterModule) (w : X64ModWitness) : Option NativeLayout :=
-  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
-  (List.range ir.funcs.size).foldlM (init := {}) fun l fi => do
+private def stepX64With (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
+  let entries := (w.funcs.toList.map (·.entryOff)).toArray
+  let offsets := if heap then entries.map (· + X64.heapEntry.length) else entries
+  fun l fi => do
     let fn ← ir.funcs[fi]?
     let fw ← w.funcs[fi]?
     let a := fw.alloc
     guard (fw.shortFlags.size == fn.blocks.size)
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
-      prologue := X64.emitPrologue fn a, body := X64.emitBodySlot? fn a offsets
+      prologue := if heap then X64.heapEntry ++ X64.emitPrologue fn a else X64.emitPrologue fn a
+      body := if heap then X64.heapBodySlot? fn a offsets else X64.emitBodySlot? fn a offsets
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
         guard (shortValidX64 fn fw off s1 s2 sl)
@@ -330,16 +332,30 @@ def layoutX64 (ir : SinterModule) (w : X64ModWitness) : Option NativeLayout :=
         | .spill128 s => .stackSlot (Int32.ofInt (X64.spill128Disp a.numSpills s))
         | .erased => .constVal 0 } l
 
-def layoutArm64 (ir : SinterModule) (w : Arm64ModWitness) : Option NativeLayout :=
-  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
-  (List.range ir.funcs.size).foldlM (init := {}) fun l fi => do
+def layoutX64Step (ir : SinterModule) (w : X64ModWitness) :=
+  stepX64With false ir w
+
+def layoutX64 (ir : SinterModule) (w : X64ModWitness) : Option NativeLayout :=
+  (List.range ir.funcs.size).foldlM (layoutX64Step ir w) {}
+
+def layoutHeapX64Step (p : Perceus.HeapProgram) (w : X64ModWitness) :=
+  stepX64With true p.ir w
+
+def layoutHeapX64 (p : Perceus.HeapProgram) (w : X64ModWitness) : Option NativeLayout :=
+  (List.range p.ir.funcs.size).foldlM (layoutHeapX64Step p w) {}
+
+private def stepArm64With (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
+  let entries := (w.funcs.toList.map (·.entryOff)).toArray
+  let offsets := if heap then entries.map (· + Arm64.heapEntry.length) else entries
+  fun l fi => do
     let fn ← ir.funcs[fi]?
     let fw ← w.funcs[fi]?
     let a := fw.alloc
     guard (fn.arity ≤ 7)
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
-      prologue := Arm64.emitPrologue fn a, body := Arm64.emitBodySlot? fn a offsets
+      prologue := if heap then Arm64.heapEntry ++ Arm64.emitPrologue fn a else Arm64.emitPrologue fn a
+      body := if heap then Arm64.heapBodySlot? fn a offsets else Arm64.emitBodySlot? fn a offsets
       term := fun _ off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl
       physical := fun
         | .physGpr p => .gpr (Arm64.physGprOf p)
@@ -348,6 +364,18 @@ def layoutArm64 (ir : SinterModule) (w : Arm64ModWitness) : Option NativeLayout 
         | .spill128 s => .stackSlot (Int32.ofInt (Arm64.spill128ByteOff a.numSpills s : Int))
         | .erased => .constVal 0 } l
 
+def layoutArm64Step (ir : SinterModule) (w : Arm64ModWitness) :=
+  stepArm64With false ir w
+
+def layoutArm64 (ir : SinterModule) (w : Arm64ModWitness) : Option NativeLayout :=
+  (List.range ir.funcs.size).foldlM (layoutArm64Step ir w) {}
+
+def layoutHeapArm64Step (p : Perceus.HeapProgram) (w : Arm64ModWitness) :=
+  stepArm64With true p.ir w
+
+def layoutHeapArm64 (p : Perceus.HeapProgram) (w : Arm64ModWitness) : Option NativeLayout :=
+  (List.range p.ir.funcs.size).foldlM (layoutHeapArm64Step p w) {}
+
 /-- The table has one complete row per observation, in function, block and
     instruction order. Each row includes the exact native byte offset. -/
 def NativePartition (layout : Option NativeLayout) (code : ByteArray)
@@ -355,13 +383,27 @@ def NativePartition (layout : Option NativeLayout) (code : ByteArray)
   ∃ l, layout = some l ∧ code.data.toList = l.bytes ∧
     l.cursor = code.size ∧ table.toList = l.obsRev.reverse
 
-private def checkLayout (layout : Option NativeLayout) (code : ByteArray)
+def checkLayout (layout : Option NativeLayout) (code : ByteArray)
     (table : Array ObserveEntry) : Bool :=
   match layout with
   | none => false
   | some l =>
     l.cursor == code.size && decide (table.toList = l.obsRev.reverse) &&
       stripPrefix l.bytes code.data.toList == some []
+
+/-- Replay one procedure from the exact previous cursor, bytes and
+    observation table. This lets the kernel release intermediate reductions. -/
+theorem layoutPrefixStep {step : NativeLayout → Nat → Option NativeLayout}
+    {i : Nat} {before after : NativeLayout}
+    (prefixOk : (List.range i).foldlM step {} = some before)
+    (one : step before i = some after) :
+    (List.range (i+1)).foldlM step {} = some after := by
+  rw [List.range_succ, List.foldlM_append, prefixOk]
+  change (step before i >>= fun x => some x) = _
+  rw [one]
+  rfl
+
+#trjitt_verify_axioms layoutPrefixStep
 
 private theorem checkLayout_sound {layout code table} (h : checkLayout layout code table = true) :
     NativePartition layout code table := by
@@ -391,6 +433,51 @@ def checkNativeModuleArm64 (ir : SinterModule) (codeBytes : ByteArray) (w : Arm6
     w.observeTable.toList.all (fun oe =>
       oe.nativeOff.toNat ≤ codeBytes.size && oe.nativeOff.toNat % 4 == 0) &&
     checkFuncsArm64 ir w codeBytes
+
+
+/-! ## Closed Perceus images
+
+The proof belongs to the compiler input. Neither the register plan nor the
+byte witness selects the ABI. Check the narrower x86 register bank throughout
+the module and bound the image so every internal call reaches its direct
+target without a linker veneer. -/
+
+def checkHeapX64 (p : Perceus.HeapProgram) (code : ByteArray) (w : X64ModWitness) : Bool :=
+  checkModuleWf p.ir && w.funcs.size == p.ir.funcs.size && code.size < 2147483648 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+    ((List.range p.ir.funcs.size).all (fun i =>
+      checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 9 12) &&
+      checkLayout (layoutHeapX64 p w) code w.observeTable)
+
+def checkHeapArm64 (p : Perceus.HeapProgram) (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  checkModuleWf p.ir && w.funcs.size == p.ir.funcs.size && code.size < 134217728 &&
+    code.size % 4 == 0 && w.observeTable.toList.all (fun oe =>
+      oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
+    ((List.range p.ir.funcs.size).all (fun i =>
+      checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 16 16) &&
+      checkLayout (layoutHeapArm64 p w) code w.observeTable)
+
+theorem checkHeapX64_sound {p code w} (h : checkHeapX64 p code w = true) :
+    checkModuleWf p.ir = true ∧ w.funcs.size = p.ir.funcs.size ∧
+    (∀ i, i < p.ir.funcs.size →
+      checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 9 12 = true) ∧
+    NativePartition (layoutHeapX64 p w) code w.observeTable := by
+  simp only [checkHeapX64, Bool.and_eq_true, beq_iff_eq] at h
+  exact ⟨h.1.1.1.1, h.1.1.1.2, fun i hi => List.all_eq_true.mp h.2.1 i (List.mem_range.mpr hi),
+    checkLayout_sound h.2.2⟩
+
+theorem checkHeapArm64_sound {p code w} (h : checkHeapArm64 p code w = true) :
+    checkModuleWf p.ir = true ∧ w.funcs.size = p.ir.funcs.size ∧
+    code.size % 4 = 0 ∧
+    (∀ i, i < p.ir.funcs.size →
+      checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 16 16 = true) ∧
+    NativePartition (layoutHeapArm64 p w) code w.observeTable := by
+  simp only [checkHeapArm64, Bool.and_eq_true, beq_iff_eq] at h
+  exact ⟨h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.2,
+    fun i hi => List.all_eq_true.mp h.2.1 i (List.mem_range.mpr hi), checkLayout_sound h.2.2⟩
+
+#trjitt_verify_axioms checkHeapX64_sound
+#trjitt_verify_axioms checkHeapArm64_sound
 
 /-! ## Structural soundness -/
 
@@ -977,8 +1064,8 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
       code.data.toList = pre ++ X64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
   obtain ⟨_, hSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
   obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
-  unfold layoutX64 at hLay
-  dsimp only at hLay
+  unfold layoutX64 layoutX64Step stepX64With at hLay
+  simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   let offsets := (w.funcs.toList.map (·.entryOff)).toArray
   let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
     let fn ← ir.funcs[i]?
@@ -1055,8 +1142,8 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
       code.data.toList = pre ++ Arm64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
   obtain ⟨_, hSz, _, _, _, _, ⟨l, hLay, hCodeBytes, _, _⟩, _⟩ :=
     checkNativeModuleArm64_sound ir code w hcert
-  unfold layoutArm64 at hLay
-  dsimp only at hLay
+  unfold layoutArm64 layoutArm64Step stepArm64With at hLay
+  simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   let offsets := (w.funcs.toList.map (·.entryOff)).toArray
   let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
     let fn ← ir.funcs[i]?
@@ -1129,7 +1216,8 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
   obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
   have h0Lt : 0 < ir.funcs.size := by omega
   have hW0Lt : 0 < w.funcs.size := by omega
-  unfold layoutX64 at hLay
+  unfold layoutX64 layoutX64Step stepX64With at hLay
+  simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   rw [hSz1] at hLay
   simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
              Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hLay
@@ -1187,7 +1275,8 @@ theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w :
     checkNativeModuleArm64_sound ir code w hcert
   have h0Lt : 0 < ir.funcs.size := by omega
   have hW0Lt : 0 < w.funcs.size := by omega
-  unfold layoutArm64 at hLay
+  unfold layoutArm64 layoutArm64Step stepArm64With at hLay
+  simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   rw [hSz1] at hLay
   simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
              Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hLay

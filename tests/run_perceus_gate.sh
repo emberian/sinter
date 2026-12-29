@@ -14,6 +14,16 @@ echo "=== 1. VERIFY STEP 3 BINARY CERTIFICATE + PERCEUS + ERASURE IN LEAN + CON-
 lake build Sinter.Bootstrap.PerceusCert
 
 lake env "$LEAN_BIN/leanexport" Sinter.Bootstrap.PerceusCert -- \
+  Sinter.Cert.DirectHeap.anf_heap_slots \
+  Sinter.Cert.DirectHeap.direct_word \
+  Sinter.Cert.DirectHeap.slab_word_fits \
+  Sinter.Cert.DirectHeap.tooth_untrusted_heap_refused \
+  Sinter.Cert.DirectHeap.direct_word_encodings \
+  Sinter.Cert.DirectHeap.slab_word_witness \
+  Sinter.Cert.DirectHeap.tooth_pinned_register_refused \
+  Sinter.Cert.DirectHeap.other_views_masked \
+  Sinter.Cert.checkHeapX64_sound \
+  Sinter.Cert.checkHeapArm64_sound \
   Sinter.Bootstrap.Perceus.machStep3_module_wf_certified \
   Sinter.Bootstrap.Perceus.machStep3_x64_binary_certified \
   Sinter.Bootstrap.Perceus.machStep3_arm64_binary_certified \

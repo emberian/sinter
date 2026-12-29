@@ -12,6 +12,10 @@ import Sinter.Backend.Arm64
 import Sinter.Cert.CheckNative
 import Sinter.Cert.NativeIsaSim
 import Sinter.Cert.CompositionalLink
+import Sinter.Bootstrap.WitnessText
+import Sinter.Perceus.ObjectHeader
+import Sinter.Perceus.HeapProgram
+import Sinter.Cert.DirectHeap
 import Sinter.Cert.ApexCorrectness
 import Sinter.Bootstrap.SbpfBootstrap
 import Sinter.Bootstrap.PerceusBench
