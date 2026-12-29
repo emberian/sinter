@@ -357,9 +357,10 @@ int main(int argc, char **argv) {
     fn_2_t pack_word = (fn_2_t)dlsym(h, "mach_pack_word");
     fn_1_t project_word = (fn_1_t)dlsym(h, "mach_project_word");
     fn_1_t match_word = (fn_1_t)dlsym(h, "mach_match_word");
+    fn_1_t dup = (fn_1_t)dlsym(h, "mach_dup_val");
     fn_1_t reset_obj = (fn_1_t)dlsym(h, "mach_reset_obj");
     fn_3_t reuse = (fn_3_t)dlsym(h, "mach_reuse_or_alloc");
-    if (!map_words || !pack_word || !project_word || !match_word || !reset_obj || !reuse) {
+    if (!map_words || !pack_word || !project_word || !match_word || !dup || !reset_obj || !reuse) {
         fprintf(stderr, "FAIL: missing TMC or layout export\n");
         return 1;
     }
@@ -373,9 +374,13 @@ int main(int argc, char **argv) {
     uint64_t live = fn_alloc(arenas, 1, 1);
     wr_ctrl(heap_buf, live + 8, TAG_SCALAR(0));
     uint64_t pair = pack_word(arenas, high, TAG_SCALAR(0));
+    /* Returning the projected field consumes the pair. Keep one reference
+     * for the reset test and check that projection releases its own. */
+    dup(arenas, pair);
     if ((rd_ctrl(heap_buf, pair) >> 48) != 0x101 ||
         rd_ctrl(heap_buf, pair + 8) != TAG_SCALAR(0) ||
-        rd_ctrl(heap_buf, pair + 16) != high || project_word(arenas, pair) != high) {
+        rd_ctrl(heap_buf, pair + 16) != high || project_word(arenas, pair) != high ||
+        (uint32_t)rd_ctrl(heap_buf, pair) != 1) {
         fprintf(stderr, "FAIL: UInt64 field permutation or projection\n");
         return 1;
     }
@@ -444,7 +449,6 @@ int main(int argc, char **argv) {
 
     /* Exercise the four Lean entrypoints and the scheduler's sweep ABI. */
     fn_1_t promote = (fn_1_t)dlsym(h, "mach_promote_word");
-    fn_1_t dup = (fn_1_t)dlsym(h, "mach_dup_val");
     fn_1_t sweep = (fn_1_t)dlsym(h, "mach_sweep_segment512");
     fn_3_t send = (fn_3_t)dlsym(h, "mach_send_word");
     fn_1_t recv = (fn_1_t)dlsym(h, "mach_recv_word");

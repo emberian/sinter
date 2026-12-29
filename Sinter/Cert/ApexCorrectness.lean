@@ -11,6 +11,7 @@ import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.WasmCfgSim
 import Sinter.Perceus.CheckPerceusSim
 import Sinter.Perceus.LowerSsaSim
+import Sinter.Perceus.TaggedWord
 import Sinter.Opt.AeGraphValSound
 
 /-!
@@ -1641,9 +1642,9 @@ def prog : Program :=
 
 def body : AnfExp := .letVal 2 (.prim .add (.var 0) (.var 0)) (.ret (.var 2))
 def code : List SinterSlot :=
-  [.aluImm .lshr64 2 0 1, .alu .add64 3 2 2, .aluImm .shl64 4 3 1, .aluImm .or64 5 4 1]
-def sum : Wire := .alu .add64 (Examples.untag 0) (Examples.untag 0)
-def regs (x : UInt64) : Regs := #[tagScalar x,0,0,0,0,0]
+  [.aluImm .sub64 2 0 1, .alu .add64 3 2 0]
+def sum : Wire := .alu .add64 (.alu .sub64 (.reg 0) (.lit 1)) (.reg 0)
+def regs (x : UInt64) : Regs := #[tagScalar x,0,0,0]
 
 inductive Inv : Invariant where
   | start (x : UInt64) :
@@ -1662,19 +1663,19 @@ theorem stages : prog.pureAnf = specialized ∧ prog.rc = elaborated := ⟨rfl,r
 set_option maxRecDepth 65536 in
 theorem facts :
     prog.check = true ∧
-    prog.ssa.entryFunc = 0 ∧ readEntry prog.ssa 0 = some (0,6,[0]) ∧
-    checkSlice prog.ssa ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,5⟩ = true ∧
-    checkSlice prog.ssa ⟨0,0,5⟩ [.ret .i64 5 1] ⟨0,0,6⟩ = true ∧
-    validate 6 code (.ret 5) sum.tag = true := by
+    prog.ssa.entryFunc = 0 ∧ readEntry prog.ssa 0 = some (0,4,[0]) ∧
+    checkSlice prog.ssa ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,3⟩ = true ∧
+    checkSlice prog.ssa ⟨0,0,3⟩ [.ret .i64 3 1] ⟨0,0,4⟩ = true ∧
+    validate 4 code (.ret 3) sum = true := by
   unfold Program.check Program.tier2 Program.ssa
   rw [stages.1, stages.2]
   decide +kernel
 
 private theorem cfg {m : SinterModule} (main : m.entryFunc = 0)
-    (en : readEntry m 0 = some (0,6,[0]))
-    (ops : checkSlice m ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,5⟩ = true)
-    (ret : checkSlice m ⟨0,0,5⟩ [.ret .i64 5 1] ⟨0,0,6⟩ = true)
-    (checked : validate 6 code (.ret 5) sum.tag = true) :
+    (en : readEntry m 0 = some (0,4,[0]))
+    (ops : checkSlice m ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,3⟩ = true)
+    (ret : checkSlice m ⟨0,0,3⟩ [.ret .i64 3 1] ⟨0,0,4⟩ = true)
+    (checked : validate 4 code (.ret 3) sum = true) :
     Certified specialized m Inv 6 := by
   constructor
   · intro ρ js e p rs live
@@ -1684,14 +1685,14 @@ private theorem cfg {m : SinterModule} (main : m.entryFunc = 0)
       have safe : Cell.Safe .add a.cell a.cell := by intro h; contradiction
       let z := Symbol.combine .add a a safe
       obtain ⟨r,run,out⟩ := validate_sound (rs := regs x) checked
-      change rd r 5 = z.term.tag.val (regs x) at out
-      simp only [Wire.tag, Wire.val,evalAlu,Option.getD_some] at out
-      change rd r 5 = tagScalar (z.term.val (regs x)) at out
-      rw [z.valid] at out
+      change rd r 3 = tagScalar x - 1 + tagScalar x at out
+      have hsum : rd r 3 = tagScalar z.cell.raw := by
+        rw [Cell.tagged, LowerSsaSim.tag_payload]
+        exact out.trans (Perceus.tagged_add x x)
       exact ⟨[(0,.input x)],.observePt 100 1 :: code,_,rfl,by decide,checkSlice_sound ops,
         .emit (rs' := regs x) rfl (Region.prepend run
           (.prim (u := a.cell) (v := a.cell) rfl rfl safe
-            (.done (.ret (.ret (c := z.cell) rfl out) (checkSlice_sound ret).first))))⟩
+            (.done (.ret (.ret (c := z.cell) rfl hsum) (checkSlice_sound ret).first))))⟩
   · intro d hd args _ len
     have he : some ({ name := "cic.0", params := [(0,.owned)], body, nextFreshId := 5 }
         : AnfFunDecl) = some d := hd

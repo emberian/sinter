@@ -288,21 +288,12 @@ def encStore128Indexed (base idx src : PReg) : List UInt8 :=
 
 /-! ## 3. Stack Frame & `RegLoc` Materialization Helpers -/
 
-/-- Byte offset below `rbp` for spill slot `s`:
-    `[rbp - 8]`=`rbx`, `[rbp - 16]`=`r12`, `[rbp - 24]`=`r13`, `[rbp - 32]`=`r14`, `[rbp - 40]`=`r15`,
-    spill slots start at `[rbp - 48 - 8 * s]`. -/
+/-- Fixed offsets leave space for up to five saved registers below RBP. -/
 @[inline] def spillDisp (s : UInt16) : Int :=
   -(48 + 8 * (s.toNat : Int))
 
 @[inline] def spill128Disp (numSpills s128 : UInt16) : Int :=
   -(48 + 8 * (numSpills.toNat : Int) + 16 * ((s128.toNat : Int) + 1))
-
-/-- Aligned sub-`rsp` stack allocation below the 5 pushed callee-saved GPRs (`6 * 8 = 48 B` from entry `rsp`,
-    which enters at `16k - 8`, so `rbp` is `16k - 16` aligned, 5 pushes reach `rbp - 40`, and `subBytes`
-    must be `8 mod 16` so `rsp` is 16-byte aligned before any nested `call`!). -/
-def frameSubBytes (numSpills : UInt16) (numSpill128 : UInt16 := 0) : Nat :=
-  let raw := 8 * numSpills.toNat + 16 * numSpill128.toNat
-  if raw % 16 == 8 then raw else raw + 8
 
 /-- Read an SSA `VReg` into target physical GPR `dst`. -/
 def loadVRegInto (plan : AllocPlan) (r : VReg) (dst : PReg) : List UInt8 :=
@@ -394,7 +385,7 @@ private def callerSavesForCall (live : List (VReg × List VReg)) (plan : AllocPl
     no allocation index, participate just like RSI, R8 and R9. Delay all
     non-GPR sources until the old argument registers have no readers.
     RDI may itself hold an actual, so install the arena pointer last. -/
-private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) : List UInt8 :=
+private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : List UInt8 :=
   let args := (actuals.take 5).zipIdx
   let regs := args.filterMap fun (a, i) =>
     match plan.locOf a with
@@ -410,7 +401,7 @@ private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) : List UInt8 :
     match plan.locOf a with
     | .physGpr _ => []
     | _ => loadVRegInto plan a (abiArgReg i)
-  copies ++ loads ++ encMov64rr rdi r15
+  copies ++ loads ++ if heap then [] else encMov64rr rdi r15
 
 /-- Only arguments beyond R9 occupy outgoing stack slots. Push right to
     left before overwriting any sources, with padding above the last word.
@@ -425,32 +416,70 @@ private def emitStackArgs (plan : AllocPlan) (args : List VReg) : List UInt8 × 
   ((if pad == 0 then [] else encPush rax) ++ stores,
     encGrp1Imm true 0 rsp (8 * (args.length + pad) : Nat))
 
-/-- SysV AMD64 Procedure Prologue:
-    Saves `rbp, rbx, r12, r13, r14, r15`, aligns `rsp`, pins `r15 := rdi` (`arenas`), and moves
-    incoming C-ABI scalar parameters `rsi, rdx, rcx, r8, r9` into Block 0's formal `VReg`s! -/
-def emitPrologue (fn : SinterFunc) (plan : AllocPlan) : List UInt8 :=
-  let subB := frameSubBytes plan.numSpills plan.numSpill128
-  let entryParams :=
-    if fn.blocks.size > 0 then
-      (fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []
-    else []
-  let pushArgs := (List.range entryParams.length).foldl (fun acc i =>
-    if i < 5 then acc ++ encPush (abiArgReg i)
-    else acc ++ encLoad64Disp rax rbp ((16 + 8 * (i - 5) : Nat) : Int) ++ encPush rax) []
-  let popArgs := entryParams.reverse.foldl (fun acc f => acc ++ encPop rax ++ storeFromIntoVReg plan rax f) []
-  encPush rbp ++
-  encMov64rr rbp rsp ++
-  encPush rbx ++ encPush r12 ++ encPush r13 ++ encPush r14 ++ encPush r15 ++
-  encGrp1Imm true 5 rsp (subB : Int) ++
-  encMov64rr r15 rdi ++
-  pushArgs ++ popArgs
+/-- Store incoming spill/SIMD words before any register is overwritten.
+    Schedule the remaining copies by architectural register number, using
+    RAX to rotate cycles. Stack words are loaded after the last copy. -/
+def incoming (fn : SinterFunc) (plan : AllocPlan) (stackBase := rbp) (first : Nat := 16) : List UInt8 :=
+  let args := entryFormals fn
+  let ins := (args.take 5).zipIdx
+  let stores := ins.flatMap fun (f,i) =>
+    match plan.locOf f with
+    | .physGpr _ => []
+    | _ => storeFromIntoVReg plan (abiArgReg i) f
+  let regs := ins.filterMap fun (f,i) =>
+    match plan.locOf f with
+    | .physGpr p => some ((abiArgReg i).toUInt16, (physGprOf p).toUInt16)
+    | _ => none
+  let bank := { plan with locs := ((List.range 16).map fun i => RegLoc.physGpr i.toUInt8).toArray }
+  let moves := scheduleParallelMoves bank bank (regs.map Prod.fst) (regs.map Prod.snd) false
+  let copies := moves.flatMap fun
+    | .copy a f => encMov64rr f.toUInt8 a.toUInt8
+    | .save a => encMov64rr rax a.toUInt8
+    | .restore f => encMov64rr f.toUInt8 rax
+  let stack := (args.drop 5).zipIdx.flatMap fun (f,i) =>
+    let disp : Int := (first + 8 * i : Nat)
+    match plan.locOf f with
+    | .physGpr p => encLoad64Disp (physGprOf p) stackBase disp
+    | .erased => []
+    | _ => encLoad64Disp rax stackBase disp ++ storeFromIntoVReg plan rax f
+  stores ++ copies ++ stack
 
-/-- SysV AMD64 Frame Teardown (restores `rsp` and callee-saved `r15..rbx, rbp`). -/
-def emitFrameTeardown (plan : AllocPlan) : List UInt8 :=
-  let subB := frameSubBytes plan.numSpills plan.numSpill128
-  encGrp1Imm true 0 rsp (subB : Int) ++
-  encPop r15 ++ encPop r14 ++ encPop r13 ++ encPop r12 ++ encPop rbx ++
-  encPop rbp
+/-- Reserve the fixed observation spill offsets only for spilling functions.
+    With no spills the alignment pad depends just on the pushed words. -/
+private def frameLayout (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :
+    Bool × List PReg × Bool × Nat :=
+  let pin := !heap && usesTable fn
+  let saves := (savedGprs plan [0,1,2,3]).map physGprOf ++ if pin then [r15] else []
+  let spills := plan.numSpills != 0 || plan.numSpill128 != 0
+  let bytes := if spills then
+      let raw := 40 + 8 * plan.numSpills.toNat + 16 * plan.numSpill128.toNat +
+        (if plan.numSpill128 == 0 then 0 else 8)
+      (raw + 15) / 16 * 16 - 8 * saves.length
+    else if hasCalls fn && saves.length % 2 == 0 then 8 else 0
+  (pin, saves, spills, bytes)
+
+/-- Incoming stack words are addressed through RSP in a frameless
+    function, including when reusing the caller's words for a tail call. -/
+private def stackWords (fp : Bool) (saved bytes : Nat) : PReg × Nat :=
+  if fp then (rbp,16) else (rsp,8 * (saved + 1) + bytes)
+
+private def frame (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :
+    List UInt8 × List UInt8 :=
+  let (pin, saves, fp, bytes) := frameLayout fn plan heap
+  let (base, first) := stackWords fp saves.length bytes
+  let setup := (if fp then encPush rbp ++ encMov64rr rbp rsp else []) ++
+    saves.flatMap encPush ++ (if bytes == 0 then [] else encGrp1Imm true 5 rsp bytes) ++
+    (if pin then encMov64rr r15 rdi else []) ++
+    incoming fn plan base first
+  let teardown := (if bytes == 0 then [] else encGrp1Imm true 0 rsp bytes) ++
+    saves.reverse.flatMap encPop ++ (if fp then encPop rbp else [])
+  (setup, teardown)
+
+def emitPrologue (fn : SinterFunc) (plan : AllocPlan) : List UInt8 :=
+  (frame fn plan false).1
+
+def flow (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :=
+  branchInfo fn (heap && (incoming fn plan).isEmpty)
 
 /-! ## 4. Per-Slot Deterministic x86-64 Machine-Code Template (`emitSlotBytes`) -/
 
@@ -842,7 +871,7 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
 /-- Emit machine bytes for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
     Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, unlowered
     `shape*` ops, or terminators — zero silent wrong-code or empty-byte wildcards. -/
-def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : Option (List UInt8) :=
   match s with
   | .const64 _ dst imm =>
@@ -1058,7 +1087,7 @@ def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
     let actuals := (fn.getArgs aOff aCnt).getD []
     let saves := callerSavesForCall live plan tokOut
     let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
-    let prep := saves.flatMap encPush ++ stackArgs ++ emitCallRegs plan actuals
+    let prep := saves.flatMap encPush ++ stackArgs ++ emitCallRegs plan actuals heap
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let callEnd : Int := (curOff + prep.length + 5 : Nat)
     prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ saves.reverse.flatMap encPop ++
@@ -1069,6 +1098,8 @@ def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
     else some (emitFpSimdX64 plan opCode dst s1 s2 s3 imm32)
   | .shapeGuard .. | .shapeLoad .. | .shapeStore ..
   | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => none
+
+def emitBodySlotWith? := emitBodyWith? false
 
 def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : Option (List UInt8) :=
@@ -1081,52 +1112,65 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
 private def tailArgsFit (fn : SinterFunc) (count : UInt8) : Bool :=
   count ≤ 5 || count ≤ fn.arity
 
-/-- Emit machine bytes for a block terminator `SinterSlot` given `shortBr1`/`shortBr2` branch-width flags.
-    Returns `none` for non-terminators or unsupported stack-growing tail calls. -/
+/-- Return bytes and displacement checks together. The verifier checks
+    the final addresses independently of the relaxation pass. -/
+def branchBytes (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (s1 s2 : Bool) (term : SinterSlot) :
+    List UInt8 × Bool × Bool :=
+  let moves := fun (t o : UInt16) (n : UInt8) =>
+    let formals := if h : t.toNat < fn.blocks.size then
+      (fn.getArgs fn.blocks[t.toNat].paramsOff fn.blocks[t.toNat].paramsCnt).getD [] else []
+    emitParallelMoves plan plan ((fn.getArgs o n).getD []) formals
+  let jump := fun (t : UInt16) (atPc : Nat) (short fall : Bool) =>
+    if fall && t.toNat == bi + 1 then ([], true) else
+    let d : Int := ((offs[t.toNat]?.getD 0 : Nat) : Int) - (atPc + if short then 2 else 5 : Nat)
+    (encJmp short d, !short || fitsDisp8 d)
+  match term with
+  | .br t o n _ =>
+    let m := moves t o n
+    let (j, ok) := jump t (pc + m.length) s1 true
+    (m ++ j, ok, !s2)
+  | .brCond c t toff tn f foff fnn _ =>
+    let tm := moves t toff tn
+    let fm := moves f foff fnn
+    let (head, cc) := match info.atReg c with
+      | .flags cond _ => ([], x64CondCode cond)
+      | _ =>
+        let (pre, r) := gprInput plan c rcx
+        (pre ++ encBinRr true 0x85 r r, x64CondCode .ne)
+    let base := pc + head.length
+    -- Put the next block last. When only one edge has moves, branch
+    -- directly to the empty edge if that avoids a local skip.
+    let flip := t.toNat == bi + 1 || (!tm.isEmpty && fm.isEmpty && f.toNat != bi + 1)
+    let (a, am, b, bm, code) := if flip then (f,fm,t,tm,cc ^^^ 1) else (t,tm,f,fm,cc)
+    let (first, ok) := if am.isEmpty then
+        let d : Int := ((offs[a.toNat]?.getD 0 : Nat) : Int) - (base + if s1 then 2 else 6 : Nat)
+        (encJcc code s1 d, !s1 || fitsDisp8 d)
+      else
+        let skip : Int := (am.length + if s1 then 2 else 5 : Nat)
+        let guardBytes := encJcc (code ^^^ 1) (fitsDisp8 skip) skip
+        let (j, good) := jump a (base + guardBytes.length + am.length) s1 false
+        (guardBytes ++ am ++ j, good)
+    let (last, ok2) := jump b (base + first.length + bm.length) s2 true
+    (head ++ first ++ bm ++ last, ok, ok2)
+  | _ => ([], !s1, !s2)
+
 def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
-    (short1 short2 : Bool) (s : SinterSlot) : Option (List UInt8) :=
+    (short1 short2 : Bool) (s : SinterSlot) (bi : Nat := 0)
+    (info : BranchInfo := {}) (heap := false) : Option (List UInt8) :=
   match s with
-  | .br tgt aOff aCnt _ =>
-    let actuals := (fn.getArgs aOff aCnt).getD []
-    let formals := if h : tgt.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[tgt.toNat].paramsOff fn.blocks[tgt.toNat].paramsCnt).getD [] else []
-    let moves := emitParallelMoves plan plan actuals formals
-    let jLen := if short1 then 2 else 5
-    let tgtOff : Int := if h : tgt.toNat < blkOffs.size then (blkOffs[tgt.toNat] : Int) else 0
-    let disp := tgtOff - ((curOff + moves.length + jLen : Nat) : Int)
-    some (moves ++ encJmp short1 disp)
-  | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
-    -- Clean general diamondless sequence:
-    --   `rcx := cond; test rcx, rcx; je skipTrue; <trueMoves>; jmp tb; skipTrue: <falseMoves>; jmp fb`!
-    let tActuals := (fn.getArgs tOff tCnt).getD []
-    let tFormals := if h : tb.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[tb.toNat].paramsOff fn.blocks[tb.toNat].paramsCnt).getD [] else []
-    let fActuals := (fn.getArgs fOff fCnt).getD []
-    let fFormals := if h : fb.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[fb.toNat].paramsOff fn.blocks[fb.toNat].paramsCnt).getD [] else []
-    let tMoves := emitParallelMoves plan plan tActuals tFormals
-    let fMoves := emitParallelMoves plan plan fActuals fFormals
-    let jT := if short1 then 2 else 5
-    let jF := if short2 then 2 else 5
-    let head := loadVRegInto plan cond rcx ++ [0x48, 0x85, 0xC9] -- test rcx, rcx
-    let skipDisp : Int := (tMoves.length + jT : Nat)
-    let skipShort := fitsDisp8 skipDisp
-    let skipBytes := encJcc 0x4 skipShort skipDisp -- JE skipTrue
-    let jmpTOff := curOff + head.length + skipBytes.length + tMoves.length
-    let tbOff : Int := if h : tb.toNat < blkOffs.size then (blkOffs[tb.toNat] : Int) else 0
-    let dispT := tbOff - ((jmpTOff + jT : Nat) : Int)
-    let jmpFOff := jmpTOff + jT + fMoves.length
-    let fbOff : Int := if h : fb.toNat < blkOffs.size then (blkOffs[fb.toNat] : Int) else 0
-    let dispF := fbOff - ((jmpFOff + jF : Nat) : Int)
-    some (head ++ skipBytes ++ tMoves ++ encJmp short1 dispT ++ fMoves ++ encJmp short2 dispF)
+  | .br .. | .brCond .. =>
+    some (branchBytes fn plan info bi blkOffs curOff short1 short2 s).1
   | .tailCall calleeId aOff aCnt _ =>
-    -- Reuse incoming stack slots while RBP and all argument sources are intact.
+    -- Reuse the incoming words before tearing down any local frame.
     if !tailArgsFit fn aCnt then none else
     let actuals := (fn.getArgs aOff aCnt).getD []
+    let (_, saves, fp, bytes) := frameLayout fn plan heap
+    let (base, first) := stackWords fp saves.length bytes
     let stackArgs := (actuals.drop 5).zipIdx.flatMap fun (a, i) =>
       let (pre, src) := gprInput plan a rax
-      pre ++ encStore64Disp rbp src (16 + 8 * i : Nat)
-    let prep := stackArgs ++ emitCallRegs plan actuals ++ emitFrameTeardown plan
+      pre ++ encStore64Disp base src (first + 8 * i : Nat)
+    let prep := stackArgs ++ emitCallRegs plan actuals heap ++ (frame fn plan heap).2
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let disp := calleeEntry - ((curOff + prep.length + 5 : Nat) : Int)
     some (prep ++ encJmp false disp)
@@ -1136,7 +1180,8 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
         loadSimdInto plan valReg 0 ++ encSseRR [0x66] [0x0F, 0x7E] 0 rax true
       else
         loadVRegInto plan valReg rax
-    some (loadRet ++ emitFrameTeardown plan ++ encRet)
+    if bi == 1 && info.delayed.isSome then some encRet
+    else some (loadRet ++ (frame fn plan heap).2 ++ encRet)
   | .trap _ =>
     some encUd2
   | .const64 .. | .mov .. | .alu .. | .aluImm .. | .wide .. | .cmp .. | .select ..
@@ -1161,11 +1206,25 @@ structure X64ModWitness where
   observeTable : Array ObserveEntry
   deriving Repr, Inhabited
 
-/-- A public entry loads the base from the first view. Direct internal calls
-    and tail jumps skip this prefix. R11 is reserved throughout the closed
-    image, including functions that only forward calls. R15 still holds the
-    full table for worklist accesses. -/
-def heapEntry : List UInt8 := encLoad64Disp r11 rdi 0
+/-- Pin the view table and heap base once at public entry. The public
+    caller owns the saved R15. Internal calls and tail jumps enter after
+    this bridge. Copy any stack words above the internal return address. -/
+def heapEntry (arity : UInt8) : List UInt8 :=
+  let n := arity.toNat - 5
+  let pad := n % 2
+  let stack := (if pad == 0 then [] else encPush rax) ++
+    (List.range n).flatMap fun _ =>
+      encLoad64Disp rax rsp (8 * (n + pad + 1) : Nat) ++ encPush rax
+  let done := (if n == 0 then [] else encGrp1Imm true 0 rsp (8 * (n + pad) : Nat)) ++
+    encPop r15 ++ encRet
+  encPush r15 ++ encMov64rr r15 rdi ++ encLoad64Disp r11 rdi 0 ++ stack ++
+    encCallRel32 done.length ++ done
+
+def heapTargets (m : SinterModule) (entries : Array Nat) :=
+  (entries.toList.zip m.funcs.toList).map (fun (pc,fn) => pc + (heapEntry fn.arity).length) |>.toArray
+
+def heapPrologue (fn : SinterFunc) (plan : AllocPlan) : List UInt8 :=
+  heapEntry fn.arity ++ if (flow fn plan true).delayed.isSome then [] else (frame fn plan true).1
 
 private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : List UInt8 :=
   let modBits := if disp == 0 then 0 else if disp ≤ 127 then 1 else 2
@@ -1177,7 +1236,7 @@ private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : List UIn
     can share its register with the load destination. -/
 def heapBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
-  let masked := fun _ : Unit => emitBodySlotWith? live fn plan offs pc sl
+  let masked := fun _ : Unit => emitBodyWith? true live fn plan offs pc sl
   match sl with
   | .sliceLoad .w64 true dst vid idx _ disp =>
     if !Perceus.heapWord vid disp then masked () else
@@ -1195,9 +1254,54 @@ def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
   heapBodySlotWith? (computeCallLiveSets fn) fn plan offs pc sl
 
-private def bodyBytes (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan)
-    (offs : Array Nat) (pc : Nat) (sl : SinterSlot) : List UInt8 :=
-  ((if heap then heapBodySlotWith? else emitBodySlotWith?) live fn plan offs pc sl).getD []
+def bodyTemplate (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+    (offs : Array Nat) (info : BranchInfo) : Nat → SinterSlot → Option (List UInt8) :=
+  let normal := if heap then heapBodySlotWith? live fn plan offs else emitBodySlotWith? live fn plan offs
+  if fn.blocks.size == 1 then normal else
+  fun pc sl => do
+    let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
+    let setup := if delayed then (frame fn plan heap).1 else []
+    let bytes ← match sl with
+    | .const64 _ d n =>
+      match info.atReg d with
+      | .omit => some []
+      | .result => some (encMov64ri rax n)
+      | _ => normal (pc + setup.length) sl
+    | .cmp _ is32 d a b =>
+      match info.atReg d with
+      | .flags _ imm =>
+        let (pre, lhs) := gprInput plan a rax
+        match imm with
+        | some n => some (pre ++ encGrp1Imm (!is32) 7 lhs n.toNat)
+        | none =>
+          let (rhs, r) := gprInput plan b rdx
+          some (pre ++ rhs ++ encBinRr (!is32) 0x39 lhs r)
+      | _ => normal (pc + setup.length) sl
+    | .aluImm .and64 d a 1 =>
+      if info.atReg d == .flags .ne none then
+        let (pre,r) := gprInput plan a rax
+        some (pre ++ [rex false false false (r ≥ 8), 0xF6, modrm 3 0 r, 1])
+      else normal (pc + setup.length) sl
+    | .aluImm op d a n =>
+      match info.atReg d with
+      | .omit | .flags .. => some []
+      | _ => match op, n, plan.locOf a, plan.locOf d with
+        | .sub64, 1, .physGpr s, .physGpr dst =>
+          some (encLeaDisp (physGprOf dst) (physGprOf s) (-1))
+        | _, _, _, _ => normal (pc + setup.length) sl
+    | .alu .add64 d a b =>
+      match plan.locOf a, plan.locOf b, plan.locOf d with
+      | .physGpr ra, .physGpr rb, .physGpr rd =>
+        if rd == ra || rd == rb then normal (pc + setup.length) sl else
+        let base := physGprOf ra
+        let idx := physGprOf rb
+        let dst := physGprOf rd
+        let disp := base &&& 7 == 5
+        some ([rex true (dst ≥ 8) (idx ≥ 8) (base ≥ 8), 0x8D,
+          modrm (if disp then 1 else 0) dst 4, sib 0 idx base] ++ if disp then [0] else [])
+      | _, _, _ => normal (pc + setup.length) sl
+    | _ => normal (pc + setup.length) sl
+    return setup ++ bytes
 
 /-- Compute exact after-body offsets for every block in `m` under `shorts`. -/
 private def layoutOffsetsAndBodyEnds (heap : Bool) (m : SinterModule) (plans : Array AllocPlan)
@@ -1212,7 +1316,9 @@ private def layoutOffsetsAndBodyEnds (heap : Bool) (m : SinterModule) (plans : A
       let live := computeCallLiveSets fn
       let shF := shorts[fi]!
       let fEntry := cur
-      let afterPro := cur + (if heap then heapEntry.length else 0) + (emitPrologue fn plan).length
+      let info := flow fn plan heap
+      let body := bodyTemplate heap live fn plan dummyFuncOffs info
+      let afterPro := cur + (if heap then heapPrologue fn plan else emitPrologue fn plan).length
       let nb := fn.blocks.size
       let dummyBlkOffs := Array.replicate nb 0
       let (endFunc, blkOffs, bodyEnds) := (List.range nb).foldl
@@ -1224,12 +1330,12 @@ private def layoutOffsetsAndBodyEnds (heap : Bool) (m : SinterModule) (plans : A
           let bodyLen := (stop - start) - 1
           let afterBody := (List.range bodyLen).foldl (init := bCur) fun oCur k =>
             match fn.getSlot? (start + k) with
-            | some sl => oCur + (bodyBytes heap live fn plan dummyFuncOffs oCur sl).length
+            | some sl => oCur + ((body oCur sl).getD []).length
             | none    => oCur
           let (s1, s2) := shF[bi]!
           let termLen :=
             match fn.getSlot? (stop - 1) with
-            | some term => (emitTermSlot fn plan dummyFuncOffs dummyBlkOffs afterBody s1 s2 term).length
+            | some term => ((emitTermSlot? fn plan dummyFuncOffs dummyBlkOffs afterBody s1 s2 term bi info heap).getD encUd2).length
             | none      => 0
           (afterBody + termLen, blksAcc.push bCur, endsAcc.push afterBody)
       (endFunc, fAcc.push fEntry, bAcc.push blkOffs, eAcc.push bodyEnds)
@@ -1241,46 +1347,11 @@ def layoutOffsets (m : SinterModule) (plans : Array AllocPlan)
   let (fOffs, bOffsAll, _) := layoutOffsetsAndBodyEnds false m plans shorts
   (fOffs, bOffsAll)
 
-/-- Exact signed 8-bit displacement check matching `CheckNative.shortValidX64` (never overflows when shrinking!). -/
-private def checkShortFlagsFit (fn : SinterFunc) (plan : AllocPlan) (blkOffs : Array Nat)
-    (afterBodyOff : Nat) (s1 s2 : Bool) (term : SinterSlot) : Bool × Bool :=
-  match term with
-  | .br tgt aOff aCnt _ =>
-    if !s1 then (false, false) else
-    let actuals := (fn.getArgs aOff aCnt).getD []
-    let formals := if h : tgt.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[tgt.toNat].paramsOff fn.blocks[tgt.toNat].paramsCnt).getD [] else []
-    let movesLen := (emitParallelMoves plan plan actuals formals).length
-    let tOff : Int := if h : tgt.toNat < blkOffs.size then (blkOffs[tgt.toNat] : Int) else 0
-    (fitsDisp8 (tOff - ((afterBodyOff + movesLen + 2 : Nat) : Int)), false)
-  | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
-    let tActuals := (fn.getArgs tOff tCnt).getD []
-    let tFormals := if h : tb.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[tb.toNat].paramsOff fn.blocks[tb.toNat].paramsCnt).getD [] else []
-    let fActuals := (fn.getArgs fOff fCnt).getD []
-    let fFormals := if h : fb.toNat < fn.blocks.size then
-      (fn.getArgs fn.blocks[fb.toNat].paramsOff fn.blocks[fb.toNat].paramsCnt).getD [] else []
-    let tLen := (emitParallelMoves plan plan tActuals tFormals).length
-    let fLen := (emitParallelMoves plan plan fActuals fFormals).length
-    let headLen := (loadVRegInto plan cond rcx).length + 3
-    let tryPair (try1 try2 : Bool) : Bool × Bool :=
-      let jT := if try1 then 2 else 5
-      let skipShort := fitsDisp8 ((tLen + jT : Nat) : Int)
-      let skipLen := if skipShort then 2 else 6
-      let jmpTOff := afterBodyOff + headLen + skipLen + tLen
-      let tbOff : Int := if h : tb.toNat < blkOffs.size then (blkOffs[tb.toNat] : Int) else 0
-      let ok1 := !try1 || fitsDisp8 (tbOff - ((jmpTOff + 2 : Nat) : Int))
-      let jT' := if ok1 && try1 then 2 else 5
-      let skipLen' := if fitsDisp8 ((tLen + jT' : Nat) : Int) then 2 else 6
-      let jmpTOff' := afterBodyOff + headLen + skipLen' + tLen
-      let jmpFOff := jmpTOff' + jT' + fLen
-      let fbOff : Int := if h : fb.toNat < blkOffs.size then (blkOffs[fb.toNat] : Int) else 0
-      let ok2 := !try2 || fitsDisp8 (fbOff - ((jmpFOff + 2 : Nat) : Int))
-      (ok1 && try1, ok2 && try2)
-    let (r1, r2) := tryPair s1 s2
-    -- Re-verify `(r1, r2)` together in case `r1` dropped from `true` to `false` and shifted `jmpFOff`
-    tryPair r1 r2
-  | _ => (false, false)
+private def relax (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
+    (bi : Nat) (offs : Array Nat) (pc : Nat) (term : SinterSlot) : Bool × Bool :=
+  let (a,b) := (branchBytes fn plan info bi offs pc true true term).2
+  let (_,ok) := (branchBytes fn plan info bi offs pc a b term).2
+  (a,b && ok)
 
 /-- Emit standalone x86-64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
 private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true) : Option (ByteArray × X64ModWitness) :=
@@ -1307,16 +1378,17 @@ private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = t
     let bOffs := bOffs0[fi]!
     let bEnds := bodyEnds0[fi]!
     let nb := fn.blocks.size
+    let info := flow fn plan heap
     let sh := (List.range nb).foldl (init := Array.empty) fun bAcc bi =>
       let blk := fn.blocks[bi]!
       match fn.getSlot? (blk.endOp.toNat - 1) with
       | some term =>
-        bAcc.push (checkShortFlagsFit fn plan bOffs bEnds[bi]! true true term)
+        bAcc.push (relax fn plan info bi bOffs bEnds[bi]! term)
       | none => bAcc.push (false, false)
     acc.push sh
   -- Pass 2: exact offset layout under `relaxedShorts` + forward byte emission
   let (funcOffs, blkOffsAll, _) := layoutOffsetsAndBodyEnds heap m plans relaxedShorts
-  let targets := if heap then funcOffs.map (· + heapEntry.length) else funcOffs
+  let targets := if heap then heapTargets m funcOffs else funcOffs
   -- Track the absolute cursor and flatten reversed slot fragments once.
   let (pieces, fWits, obsAll) := (List.range nf).foldl
     (init := (([] : List (List UInt8)), Array.empty, Array.empty))
@@ -1326,7 +1398,9 @@ private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = t
       let live := computeCallLiveSets fn
       let blkOffs := blkOffsAll[fi]!
       let shF := relaxedShorts[fi]!
-      let pro := (if heap then heapEntry else []) ++ emitPrologue fn plan
+      let info := flow fn plan heap
+      let body := bodyTemplate heap live fn plan targets info
+      let pro := if heap then heapPrologue fn plan else emitPrologue fn plan
       let nb := fn.blocks.size
       let ((fnBytes, _), fnObs) := (List.range nb).foldl
         (init := ((pro :: bytesAcc, funcOffs[fi]! + pro.length), oAcc))
@@ -1364,13 +1438,13 @@ private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = t
                       obsId, blockId := bi.toUInt16, opIdx := pc.toUInt32,
                       nativeOff := curAbsOff.toUInt32, liveMap := physMap }
                   | _ => oS
-                let bs := bodyBytes heap live fn plan targets curAbsOff sl
+                let bs := (body curAbsOff sl).getD []
                 ((bs :: sBytes.1, curAbsOff + bs.length), oS')
           let (s1, s2) := shF[bi]!
           let termAbsOff := afterBodyBytes.2
           let termBytes :=
             match fn.getSlot? (stop - 1) with
-            | some term => emitTermSlot fn plan targets blkOffs termAbsOff s1 s2 term
+            | some term => (emitTermSlot? fn plan targets blkOffs termAbsOff s1 s2 term bi info heap).getD encUd2
             | none      => []
           ((termBytes :: afterBodyBytes.1, termAbsOff + termBytes.length), oBody)
       let fw : X64FuncWitness := {

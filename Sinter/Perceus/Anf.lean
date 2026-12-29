@@ -1871,13 +1871,51 @@ def emitRawPrim (op : AnfPrimOp) (ua ub : VReg) : LowerM VReg := do
   | .mask32 => emitSlot (.alu .zext32 raw ua ua)
   return raw
 
-/-- Emit tagged-scalar primitive operation (`untag` → `SinterSSA` ALU/CMP → `tagScalar`). -/
+private def aluImm (op : AluOp) (x : VReg) (n : UInt32) : LowerM VReg := do
+  let r ← freshVReg
+  emitSlot (.aluImm op r x n)
+  return r
+
+private def alu (op : AluOp) (x y : VReg) : LowerM VReg := do
+  let r ← freshVReg
+  emitSlot (.alu op r x y)
+  return r
+
+/-- The witness is checked against the complete word. In particular zero is
+    never a power of two, and the shift count never wraps modulo 64. -/
+def pow2Shift? (d : UInt64) : Option Nat :=
+  let k := d.toNat.log2
+  if k < 64 && d.toNat == 2 ^ k then some k else none
+
+/-- The immediate ALU sign-extends from 32 bits. Larger masks must use
+    a full-width constant. Both input and output are untagged here. -/
+def emitPow2 (op : AnfPrimOp) (x : VReg) (k : Nat) : LowerM VReg := do
+  if op == .div then return ← aluImm .lshr64 x k.toUInt32
+  let mask := (2 ^ k - 1 : Nat).toUInt64
+  if k ≤ 31 then return ← aluImm .and64 x mask.toUInt32
+  alu .and64 x (← emitConst mask)
+
+/-- Arithmetic on odd scalar words. The low tag is part of the sum and
+    cancels in a difference. Comparisons still return a tagged Boolean. -/
 def emitTaggedPrim (op : AnfPrimOp) (ra rb : VReg) : LowerM VReg := do
-  let ua ← freshVReg .i64
-  let ub ← freshVReg .i64
-  emitSlot (.aluImm .lshr64 ua ra 1)
-  emitSlot (.aluImm .lshr64 ub rb 1)
-  emitTag (← emitRawPrim op ua ub)
+  match op with
+  | .add => alu .add64 (← aluImm .sub64 ra 1) rb
+  | .bitAnd => alu .and64 ra rb
+  | .bitOr => alu .or64 ra rb
+  | .bitXor => aluImm .or64 (← alu .xor64 ra rb) 1
+  | .sub =>
+    let le ← freshVReg
+    emitSlot (.cmp .ule false le ra rb)
+    let one ← emitConst 1
+    let diff ← aluImm .or64 (← alu .sub64 ra rb) 1
+    let out ← freshVReg
+    emitSlot (.select .i64 out le one diff)
+    return out
+  | .eq | .lt | .le => emitTag (← emitRawPrim op ra rb)
+  | _ =>
+    let ua ← aluImm .lshr64 ra 1
+    let ub ← aluImm .lshr64 rb 1
+    emitTag (← emitRawPrim op ua ub)
 
 /-- Internal CFG edges carry only a linear token and, at a value join, one
     anonymous i64. No ANF variable is introduced for a temporary join. -/
@@ -1901,16 +1939,6 @@ private def jump (b : Edge) (args : List VReg := []) : LowerM Unit := do
 
 private def branch (cond : VReg) (yes no : Edge) : LowerM Unit := do
   sealAllocatedBlock (.brCond cond yes.id 0 0 no.id 0 0 (← get).liveTok)
-
-private def aluImm (op : AluOp) (x : VReg) (n : UInt32) : LowerM VReg := do
-  let r ← freshVReg
-  emitSlot (.aluImm op r x n)
-  return r
-
-private def alu (op : AluOp) (x y : VReg) : LowerM VReg := do
-  let r ← freshVReg
-  emitSlot (.alu op r x y)
-  return r
 
 private def cmp (cc : CmpCond) (x y : VReg) (is32 := false) : LowerM VReg := do
   let r ← freshVReg
@@ -1966,14 +1994,18 @@ private def readField (sr : VReg) (v : AnfVar) (i : Nat) : LowerM VReg := do
   let l := (← get).layout
   if l.rawReads.contains v && !l.wide.contains v then emitTag r else pure r
 
-/-- Bind the entire payload but pass just the pointer prefix to shared reset. -/
-private def loadFields (sr : VReg) (vars : List AnfVar) : LowerM (List VReg) := do
+/-- Keep the original physical index when skipping a wildcard. Test the
+    elaborated continuation, including RC operations and captured join uses.
+    Only loaded scanned fields need duplicates on the shared reset edge. -/
+private def loadFields (sr : VReg) (vars : List AnfVar) (body : AnfExp) : LowerM (List VReg) := do
   let raw := (← get).layout.rawReads
-  let regs ← vars.zipIdx.mapM fun (v, i) => do
-    let fr ← readField sr v i
-    bindAnfVar v fr
-    return (v, fr)
-  return regs.filterMap fun (v,r) => if raw.contains v then none else some r
+  let mut scanned := []
+  for (v,i) in vars.zipIdx do
+    if expMentionsVar v body then
+      let fr ← readField sr v i
+      bindAnfVar v fr
+      if !raw.contains v then scanned := fr :: scanned
+  return scanned.reverse
 
 /-- A unique parent gives the extracted fields its own references. Only a
     shared parent needs new references for the fields. -/
@@ -2108,6 +2140,15 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VRe
   | .runtimeCall op args => emitRuntimeCall op args
   | .atom a => resolveWord wide a
   | .prim op a b =>
+    if op == .div || op == .mod then
+      if let .scalar n := b then
+        let d := if layout.wide.isEmpty then untagScalar (tagScalar n) else n
+        if let some k := pow2Shift? d then
+          let x ← match a with
+            | .scalar m => emitConst (if layout.wide.isEmpty then untagScalar (tagScalar m) else m)
+            | _ => resolveWord true a
+          let raw ← emitPow2 op x k
+          if wide then return raw else return ← emitTag raw
     if !layout.wide.isEmpty then
       let raw ← emitRawPrim op (← resolveWord true a) (← resolveWord true b)
       if wide then return raw else return ← emitTag raw
@@ -2184,7 +2225,7 @@ private def bindArmFields (hasRuntime : Bool) (sr : VReg) (isSc : Bool)
     if let .reset _ scrut n dsts _ := body then
       let src := (← get).varMap.find? (fun p => p.1 == scrut)
       if dsts == vars && n == vars.length && src == some (scrut, sr) then return
-  let _ ← loadFields sr vars
+  let _ ← loadFields sr vars body
 
 private def rhsIsScalar (vars : List AnfVar) : AnfRhs → Bool
   | .atom (.scalar _) | .prim .. | .arrayLen _ => true
@@ -2358,7 +2399,7 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       lowerExpInBlock fuel' hasRuntime body fuse
     | .reset reuseDst scrut nfields fieldDsts body =>
       let sr ← resolveAtom (.var scrut)
-      let fields ← loadFields sr (fieldDsts.take nfields)
+      let fields ← loadFields sr (fieldDsts.take nfields) body
       let tokR ← if hasRuntime then emitReset sr fields else emitConst 0
       bindAnfVar reuseDst tokR
       lowerExpInBlock fuel' hasRuntime body fuse

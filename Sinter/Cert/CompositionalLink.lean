@@ -205,9 +205,10 @@ private def projX : ByteArray × X64.X64ModWitness :=
   let body := X64.emitTermSlot (projection 0) erasedPlan #[0] #[pro.length] pro.length
     false false (.ret .i64 0 2)
   let start := pro.length + body.length
-  let pc := start + pro.length
+  let next := X64.emitPrologue forward erasedPlan
+  let pc := start + next.length
   let jump := X64.emitTermSlot forward erasedPlan #[0,start] #[pc] pc false false (.tailCall 0 0 2 2)
-  (ByteArray.mk (pro ++ body ++ pro ++ jump).toArray,
+  (ByteArray.mk (pro ++ body ++ next ++ jump).toArray,
     ⟨#[⟨erasedPlan, 0, #[pro.length], #[(false,false)]⟩,
        ⟨erasedPlan, start, #[pc], #[(false,false)]⟩], #[]⟩)
 
@@ -216,9 +217,10 @@ private def projA : ByteArray × Arm64.Arm64ModWitness :=
   let body := Arm64.emitTermSlot (projection 0) erasedPlan #[0] #[pro.length] pro.length
     (.ret .i64 0 2)
   let start := pro.length + body.length
-  let pc := start + pro.length
+  let next := Arm64.emitPrologue forward erasedPlan
+  let pc := start + next.length
   let jump := Arm64.emitTermSlot forward erasedPlan #[0,start] #[pc] pc (.tailCall 0 0 2 2)
-  (ByteArray.mk (pro ++ body ++ pro ++ jump).toArray,
+  (ByteArray.mk (pro ++ body ++ next ++ jump).toArray,
     ⟨#[⟨erasedPlan, 0, #[pro.length]⟩, ⟨erasedPlan, start, #[pc]⟩], #[]⟩)
 
 set_option maxRecDepth 32768 in
@@ -253,7 +255,7 @@ theorem no_checker_only_execution (observe : ByteArray → UInt64) :
   have hx : (match bothX with
       | some (code, w) => checkNativeModuleX64 (projections 0) code w &&
           checkNativeModuleX64 (projections 1) code w
-      | none => false) = true := rfl
+      | none => false) = true := by decide +kernel
   have ha : (match bothA with
       | some (code, w) => checkNativeModuleArm64 (projections 0) code w &&
           checkNativeModuleArm64 (projections 1) code w
@@ -320,7 +322,7 @@ theorem tooth_erased_parameters_refused :
      | none => false) = true ∧
     (match Arm64.emitModuleArm64 binaryIR with
      | some (code, w) => checkLinkedArm64 binaryIR code w
-     | none => false) = true := ⟨rfl, rfl, rfl, rfl⟩
+     | none => false) = true := by decide +kernel
 
 #trjitt_verify_axioms checkStorage_sound
 #trjitt_verify_axioms tooth_erased_parameters_refused
@@ -663,7 +665,7 @@ theorem linked_certificates :
      | none => false) = true ∧
     (match Arm64.emitModuleArm64 binaryIR with
      | some (code, w) => checkNativeModuleArm64 binaryIR code w
-     | none => false) = true := ⟨rfl, rfl⟩
+     | none => false) = true := by decide +kernel
 
 /-- The two certificate implications are independent. Both use the same
     horizontal proof and the same elimination of the empty handler table. -/

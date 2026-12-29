@@ -133,6 +133,7 @@ theorem other_views_masked (fn : SinterFunc) (p : AllocPlan) (f : Array Nat) (pc
   simp only [X64.heapBodySlot?, Arm64.heapBodySlot?, X64.heapBodySlotWith?,
     Arm64.heapBodySlotWith?, X64.emitBodySlot?, Arm64.emitBodySlot?, no,
     Bool.not_false, ↓reduceIte, and_self]
+  exact ⟨rfl, rfl, trivial⟩
 
 #trjitt_verify_axioms other_views_masked
 

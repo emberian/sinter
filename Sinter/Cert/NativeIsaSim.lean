@@ -8,7 +8,7 @@ import Trjitt.Tactics.LnsymSim
 /-! # Machine execution of a scalar SinterSSA procedure
 
 The code images below come from the module emitters. Execution starts at the
-ABI entry point, including the argument saves, and ends *after* the return.
+ABI entry point, including the parameter shuffle, and ends *after* the return.
 The x86 stream carries the position of the next oracle answer across steps.
 -/
 
@@ -240,113 +240,6 @@ theorem packedX_eq (x : BitVec 64) :
 
 #trjitt_verify_axioms packedX_eq
 
-private theorem save1 (s : ArmState) (ok : read_err s = .None)
-    (hf : fetch_inst (read_pc s) s = some (Arm64.encStp64 3 1 1 31 (-16)).toBitVec)
-    (ha : CheckSPAlignment s) :
-    (stepi s).mem = (write_mem_bytes 16 (read_gpr 64 31 s + (-16))
-      (read_gpr 64 1 s ++ read_gpr 64 1 s) s).mem := by
-  have h : stepi s = LDST.exec_reg_pair_pre_indexed
-      { opc := 2, V := 0, L := 0, imm7 := 126, Rt2 := 1, Rn := 31, Rt := 1 } s := by
-    unfold stepi
-    simp only [ok, hf]
-    machine_rfl
-  rw [h]
-  simp [state_simp_rules, minimal_theory, bitvec_rules, ha]
-
-private theorem save2 (s : ArmState) (ok : read_err s = .None)
-    (hf : fetch_inst (read_pc s) s = some (Arm64.encStp64 3 2 2 31 (-16)).toBitVec)
-    (ha : CheckSPAlignment s) :
-    (stepi s).mem = (write_mem_bytes 16 (read_gpr 64 31 s + (-16))
-      (read_gpr 64 2 s ++ read_gpr 64 2 s) s).mem := by
-  have h : stepi s = LDST.exec_reg_pair_pre_indexed
-      { opc := 2, V := 0, L := 0, imm7 := 126, Rt2 := 2, Rn := 31, Rt := 2 } s := by
-    unfold stepi
-    simp only [ok, hf]
-    machine_rfl
-  rw [h]
-  simp [state_simp_rules, minimal_theory, bitvec_rules, ha]
-
-private theorem restore (s : ArmState) (ok : read_err s = .None)
-    (hf : fetch_inst (read_pc s) s = some (Arm64.encLdp64 1 13 14 31 16).toBitVec)
-    (ha : CheckSPAlignment s) :
-    (stepi s).mem = s.mem ∧
-    read_gpr 64 13 (stepi s) =
-      (read_mem_bytes 16 (read_gpr 64 31 s) s).extractLsb' 0 64 := by
-  have h : stepi s = LDST.exec_reg_pair_post_indexed
-      { opc := 2, V := 0, L := 1, imm7 := 2, Rt2 := 14, Rn := 31, Rt := 13 } s := by
-    unfold stepi
-    simp only [ok, hf]
-    machine_rfl
-  rw [h]
-  simp [state_simp_rules, minimal_theory, bitvec_rules, ha]
-
-private theorem mov1_mem (s : ArmState) (ok : read_err s = .None)
-    (hf : fetch_inst (read_pc s) s = some 0xAA0D03E1) :
-    (stepi s).mem = s.mem := by
-  have h : stepi s = write_gpr 64 1 (amov (read_gpr 64 13 s)) (write_pc (read_pc s + 4) s) := by
-    unfold stepi
-    simp only [ok, hf]
-    machine_rfl
-  rw [h]
-  simp [state_simp_rules]
-
-private theorem read_pair (m : _root_.Memory) (v : BitVec 64) (base : BitVec 64)
-    (bound : base.toNat + 16 ≤ 2^64) :
-    ((m.write_bytes 16 base (v ++ v)).read_bytes 16 base).extractLsb' 0 64 = v := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  have small : (BitVec.ofNat 64 (i / 8)).toNat = i / 8 := by
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  have addr : (base + BitVec.ofNat 64 (i / 8)).toNat = base.toNat + i / 8 := by
-    rw [BitVec.toNat_add, small, Nat.mod_eq_of_lt (by omega)]
-  have h₁ : i % 8 ≤ 7 := by omega
-  have h₂ : i / 8 * 8 + i % 8 = i := by omega
-  rw [BitVec.getLsbD_extractLsb', Nat.zero_add, Memory.getLsbD_read_bytes (by decide),
-    Memory.write_bytes_eq_extractLsByte (by omega) (by omega) bound,
-    BitVec.add_comm base, BitVec.add_sub_cancel, small]
-  simp [hi, BitVec.getLsbD_extractLsByte, h₁, h₂, show i < 128 by omega]
-  exact (BitVec.getElem_append (x := v) (y := v) (i := i) (by omega)).trans (dite_eq_left hi)
-
-private theorem pop_first (m : _root_.Memory) (v : BitVec 128) :
-    (m.write_bytes 16 0x11fa0 v).read_bytes 16 0x11fb0 = m.read_bytes 16 0x11fb0 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  rw [Memory.getLsbD_read_bytes (by decide), Memory.getLsbD_read_bytes (by decide),
-      Memory.write_bytes_eq_of_ge _ (by decide)]
-  rw [BitVec.toNat_add, BitVec.toNat_ofNat]
-  change (73648 + i / 8 % 2^64) % 2^64 ≥ 73632 + 16
-  omega
-
-private theorem arm_inputs (x y : UInt64) :
-    read_gpr 64 13 (ars x y 12) = x.toBitVec ∧ read_gpr 64 13 (ars x y 10) = y.toBitVec := by
-  let s := ars x y
-  have sm : (s 8).mem = (write_mem_bytes 16 0x11fb0 (x.toBitVec ++ x.toBitVec) (s 7)).mem := by
-    have h := save1 (s 7) (by machine_rfl) (by machine_rfl) (of_decide_eq_true (by machine_rfl))
-    rw [show read_gpr 64 31 (s 7) = 0x11fc0 by machine_rfl,
-        show read_gpr 64 1 (s 7) = x.toBitVec by machine_rfl] at h
-    exact h
-  have sn : (s 9).mem = (write_mem_bytes 16 0x11fa0 (y.toBitVec ++ y.toBitVec) (s 8)).mem := by
-    have h := save2 (s 8) (by machine_rfl) (by machine_rfl) (of_decide_eq_true (by machine_rfl))
-    rw [show read_gpr 64 31 (s 8) = 0x11fb0 by machine_rfl,
-        show read_gpr 64 2 (s 8) = y.toBitVec by machine_rfl] at h
-    exact h
-  have sx := restore (s 11) (by machine_rfl) (by machine_rfl) (of_decide_eq_true (by machine_rfl))
-  have sy := restore (s 9) (by machine_rfl) (by machine_rfl) (of_decide_eq_true (by machine_rfl))
-  have mv : (s 11).mem = (s 10).mem := mov1_mem (s 10) (by machine_rfl) (by machine_rfl)
-  have mem : (s 10).mem = (s 9).mem := sy.1
-  rw [Memory.write_mem_bytes_eq_mem_write_bytes] at sm sn
-  have hx := sx.2
-  have hy := sy.2
-  rw [show read_gpr 64 31 (s 11) = 0x11fb0 by machine_rfl,
-      Memory.State.read_mem_bytes_eq_mem_read_bytes, mv, mem, sn] at hx
-  rw [show read_gpr 64 31 (s 9) = 0x11fa0 by machine_rfl,
-      Memory.State.read_mem_bytes_eq_mem_read_bytes, sn] at hy
-  dsimp only at hx hy
-  rw [pop_first, sm] at hx
-  dsimp only at hx
-  rw [read_pair _ _ _ (by decide)] at hx hy
-  exact ⟨hx, hy⟩
-
 def ag (x y : UInt64) (n : Nat) (i : BitVec 5) := read_gpr 64 i (ars x y n)
 
 private def rawArm (word : BitVec 32) (s : ArmState) : ArmState :=
@@ -419,9 +312,9 @@ structure Boundary where
   live : List VReg
 
 def points : List Boundary :=
-  [⟨0, 15, 13, [0,1]⟩, ⟨1, 16, 14, [0,1,3]⟩, ⟨2, 17, 18, [1,4]⟩,
-   ⟨3, 18, 19, [1,4,5]⟩, ⟨4, 19, 23, [1,6]⟩, ⟨5, 20, 27, [7]⟩,
-   ⟨6, 21, 28, [7,8]⟩, ⟨7, 24, 32, [9]⟩]
+  [⟨0, 2, 3, [0,1]⟩, ⟨1, 3, 4, [0,1,3]⟩, ⟨2, 4, 8, [1,4]⟩,
+   ⟨3, 5, 9, [1,4,5]⟩, ⟨4, 6, 13, [1,6]⟩, ⟨5, 7, 17, [7]⟩,
+   ⟨6, 8, 18, [7,8]⟩, ⟨7, 11, 22, [9]⟩]
 
 /-- Recompute the set of live scalar registers before each slot in
     a single straight-line block, starting with no live values after RET. -/
@@ -484,72 +377,70 @@ private theorem ssa_trace (x y : UInt64) :
 private theorem x_trace (o : Oracle) (x y : UInt64) :
     points.mapM (atX o x y) = some (observations x.toBitVec y.toBitVec) := by
   have raw : points.mapM (atX o x y) =
-      let a := packedX x.toBitVec
-      let b := packedX y.toBitVec
+      let a := x.toBitVec
+      let b := y.toBitVec
       let d := a &&& a
       let sum := 27 + d + 0
       let masked := sum &&& b
       some [[a,b], [a,b,a], [b,d], [b,d,27], [b,sum], [masked], [masked,5], [masked-5-0]] := by
     machine_rfl
-  simp [packedX_eq] at raw
+  simp at raw
   rw [BitVec.add_comm (27#64)] at raw
   exact raw
 
 private theorem arm_prologue (x y : UInt64) :
-    ag x y 13 2 = x.toBitVec ∧ ag x y 13 1 = y.toBitVec := by
-  have regs : (ag x y 13 2, ag x y 13 1) =
-      (amov (read_gpr 64 13 (ars x y 12)), amov (read_gpr 64 13 (ars x y 10))) := by
-    machine_rfl
-  rw [(arm_inputs x y).1, (arm_inputs x y).2] at regs
-  simpa only [amov, BitVec.shiftLeft_zero, BitVec.zero_or, Prod.mk.injEq] using regs
+    ag x y 3 2 = x.toBitVec ∧ ag x y 3 1 = y.toBitVec := by
+  have regs : (ag x y 3 2, ag x y 3 1) =
+      (amov (amov x.toBitVec), amov y.toBitVec) := by machine_rfl
+  simpa [amov] using regs
 
 private theorem arm_trace (x y : UInt64) :
     points.mapM (atArm x y) = some (observations x.toBitVec y.toBitVec) := by
   have raw : points.mapM (atArm x y) =
-      some [[ag x y 13 2, ag x y 13 1], [ag x y 14 2, ag x y 14 1, ag x y 14 3],
-            [ag x y 18 1, ag x y 18 3], [ag x y 19 1, ag x y 19 3, ag x y 19 2],
-            [ag x y 23 1, ag x y 23 2], [ag x y 27 2], [ag x y 28 2, ag x y 28 1],
-            [ag x y 32 1]] := by machine_rfl
+      some [[ag x y 3 2, ag x y 3 1], [ag x y 4 2, ag x y 4 1, ag x y 4 3],
+            [ag x y 8 1, ag x y 8 3], [ag x y 9 1, ag x y 9 3, ag x y 9 2],
+            [ag x y 13 1, ag x y 13 2], [ag x y 17 2], [ag x y 18 2, ag x y 18 1],
+            [ag x y 22 1]] := by machine_rfl
   have hp := arm_prologue x y
   rw [raw]
-  have h14 : ars x y 14 = amove 3 2 (ars x y 13) :=
-    (armStep (ars x y 13) 0xaa0203e3 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203e3 _)
-  have h15 : ars x y 15 = amove 13 2 (ars x y 14) :=
-    (armStep (ars x y 14) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
-  have h16 : ars x y 16 = amove 14 3 (ars x y 15) :=
-    (armStep (ars x y 15) 0xaa0303ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0303ee _)
-  have h17 : ars x y 17 = abinary (fun a b => a &&& (b <<< 0)) (ars x y 16) :=
-    (armStep (ars x y 16) 0x8a0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8a0e01a0 _)
-  have h18 : ars x y 18 = amove 3 0 (ars x y 17) :=
-    (armStep (ars x y 17) 0xaa0003e3 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e3 _)
-  have h19 : ars x y 19 = aconst 2 27 (ars x y 18) :=
-    (armStep (ars x y 18) 0xd2800362 (by machine_rfl) (by machine_rfl)).trans (step_0xd2800362 _)
-  have h20 : ars x y 20 = amove 13 3 (ars x y 19) :=
-    (armStep (ars x y 19) 0xaa0303ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0303ed _)
-  have h21 : ars x y 21 = amove 14 2 (ars x y 20) :=
-    (armStep (ars x y 20) 0xaa0203ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ee _)
-  have h22 : ars x y 22 = abinary (fun a b => (AddWithCarry a (b <<< 0) 0#1).1) (ars x y 21) :=
-    (armStep (ars x y 21) 0x8b0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8b0e01a0 _)
-  have h23 : ars x y 23 = amove 2 0 (ars x y 22) :=
-    (armStep (ars x y 22) 0xaa0003e2 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e2 _)
-  have h24 : ars x y 24 = amove 13 2 (ars x y 23) :=
-    (armStep (ars x y 23) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
-  have h25 : ars x y 25 = amove 14 1 (ars x y 24) :=
-    (armStep (ars x y 24) 0xaa0103ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0103ee _)
-  have h26 : ars x y 26 = abinary (fun a b => a &&& (b <<< 0)) (ars x y 25) :=
-    (armStep (ars x y 25) 0x8a0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8a0e01a0 _)
-  have h27 : ars x y 27 = amove 2 0 (ars x y 26) :=
-    (armStep (ars x y 26) 0xaa0003e2 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e2 _)
-  have h28 : ars x y 28 = aconst 1 5 (ars x y 27) :=
-    (armStep (ars x y 27) 0xd28000a1 (by machine_rfl) (by machine_rfl)).trans (step_0xd28000a1 _)
-  have h29 : ars x y 29 = amove 13 2 (ars x y 28) :=
-    (armStep (ars x y 28) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
-  have h30 : ars x y 30 = amove 14 1 (ars x y 29) :=
-    (armStep (ars x y 29) 0xaa0103ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0103ee _)
-  have h31 : ars x y 31 = abinary (fun a b => (AddWithCarry a (~~~(b <<< 0)) 1#1).1) (ars x y 30) :=
-    (armStep (ars x y 30) 0xcb0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0xcb0e01a0 _)
-  have h32 : ars x y 32 = amove 1 0 (ars x y 31) :=
-    (armStep (ars x y 31) 0xaa0003e1 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e1 _)
+  have h14 : ars x y 4 = amove 3 2 (ars x y 3) :=
+    (armStep (ars x y 3) 0xaa0203e3 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203e3 _)
+  have h15 : ars x y 5 = amove 13 2 (ars x y 4) :=
+    (armStep (ars x y 4) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
+  have h16 : ars x y 6 = amove 14 3 (ars x y 5) :=
+    (armStep (ars x y 5) 0xaa0303ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0303ee _)
+  have h17 : ars x y 7 = abinary (fun a b => a &&& (b <<< 0)) (ars x y 6) :=
+    (armStep (ars x y 6) 0x8a0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8a0e01a0 _)
+  have h18 : ars x y 8 = amove 3 0 (ars x y 7) :=
+    (armStep (ars x y 7) 0xaa0003e3 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e3 _)
+  have h19 : ars x y 9 = aconst 2 27 (ars x y 8) :=
+    (armStep (ars x y 8) 0xd2800362 (by machine_rfl) (by machine_rfl)).trans (step_0xd2800362 _)
+  have h20 : ars x y 10 = amove 13 3 (ars x y 9) :=
+    (armStep (ars x y 9) 0xaa0303ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0303ed _)
+  have h21 : ars x y 11 = amove 14 2 (ars x y 10) :=
+    (armStep (ars x y 10) 0xaa0203ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ee _)
+  have h22 : ars x y 12 = abinary (fun a b => (AddWithCarry a (b <<< 0) 0#1).1) (ars x y 11) :=
+    (armStep (ars x y 11) 0x8b0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8b0e01a0 _)
+  have h23 : ars x y 13 = amove 2 0 (ars x y 12) :=
+    (armStep (ars x y 12) 0xaa0003e2 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e2 _)
+  have h24 : ars x y 14 = amove 13 2 (ars x y 13) :=
+    (armStep (ars x y 13) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
+  have h25 : ars x y 15 = amove 14 1 (ars x y 14) :=
+    (armStep (ars x y 14) 0xaa0103ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0103ee _)
+  have h26 : ars x y 16 = abinary (fun a b => a &&& (b <<< 0)) (ars x y 15) :=
+    (armStep (ars x y 15) 0x8a0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0x8a0e01a0 _)
+  have h27 : ars x y 17 = amove 2 0 (ars x y 16) :=
+    (armStep (ars x y 16) 0xaa0003e2 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e2 _)
+  have h28 : ars x y 18 = aconst 1 5 (ars x y 17) :=
+    (armStep (ars x y 17) 0xd28000a1 (by machine_rfl) (by machine_rfl)).trans (step_0xd28000a1 _)
+  have h29 : ars x y 19 = amove 13 2 (ars x y 18) :=
+    (armStep (ars x y 18) 0xaa0203ed (by machine_rfl) (by machine_rfl)).trans (step_0xaa0203ed _)
+  have h30 : ars x y 20 = amove 14 1 (ars x y 19) :=
+    (armStep (ars x y 19) 0xaa0103ee (by machine_rfl) (by machine_rfl)).trans (step_0xaa0103ee _)
+  have h31 : ars x y 21 = abinary (fun a b => (AddWithCarry a (~~~(b <<< 0)) 1#1).1) (ars x y 20) :=
+    (armStep (ars x y 20) 0xcb0e01a0 (by machine_rfl) (by machine_rfl)).trans (step_0xcb0e01a0 _)
+  have h32 : ars x y 22 = amove 1 0 (ars x y 21) :=
+    (armStep (ars x y 21) 0xaa0003e1 (by machine_rfl) (by machine_rfl)).trans (step_0xaa0003e1 _)
   unfold ag at hp ⊢
   simp only [h14, h15, h16, h17, h18, h19, h20, h21, h22, h23, h24, h25, h26, h27, h28, h29, h30, h31, h32]
   simp [state_simp_rules, minimal_theory, bitvec_rules, amove, abinary, aconst, amov,
@@ -618,7 +509,7 @@ theorem arm_emitted : ∃ w, Arm64.emitModuleArm64 aluModule = some (aCode, w) �
     checkNativeModuleArm64 aluModule aCode w = true ∧ w.funcs[0]!.alloc = aPlan := by
   refine ⟨((Arm64.emitModuleArm64 aluModule).map Prod.snd).getD default, ?_, ?_, ?_⟩ <;> machine_rfl
 
-private def beforeRet : Boundary := ⟨7, 24, 32, [9]⟩
+private def beforeRet : Boundary := ⟨7, 11, 22, [9]⟩
 
 private theorem last_value {f : Boundary → Option (List (BitVec 64))} {x y : UInt64}
     (h : points.mapM f = some (observations x.toBitVec y.toBitVec)) :
@@ -637,27 +528,27 @@ private theorem x64_exit {m : Option (State × Nat)} {v : BitVec 64}
     simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq, List.cons.injEq, and_true] at value ret
     exact ⟨s, by rw [ret.2.2], value, ret.1, ret.2.1⟩
 
-/-- The epilogue moves the live return value to RAX, pops the saved registers
+/-- The epilogue moves the live return value to RAX
     and returns to the address stored on the entry stack. -/
 theorem x64_ret (o : Oracle) (x y : UInt64) :
-    ∃ s, xs o x y 33 = some (s, 2) ∧ s.cpu.gpr.rax = (result x y).toBitVec ∧
+    ∃ s, xs o x y 13 = some (s, 2) ∧ s.cpu.gpr.rax = (result x y).toBitVec ∧
       s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 := by
-  have raw : (xs o x y 33).map (fun p => [p.1.cpu.gpr.rax]) =
-      let a := packedX x.toBitVec
-      let b := packedX y.toBitVec
+  have raw : (xs o x y 13).map (fun p => [p.1.cpu.gpr.rax]) =
+      let a := x.toBitVec
+      let b := y.toBitVec
       some [(((27 + (a &&& a) + 0) &&& b) - 5) - 0] := by machine_rfl
-  have ret : (xs o x y 33).map (fun p => (p.1.cpu.rip, p.1.cpu.gpr.rsp, p.2)) =
+  have ret : (xs o x y 13).map (fun p => (p.1.cpu.rip, p.1.cpu.gpr.rsp, p.2)) =
       some (0x100, 0x12000, 2) := by machine_rfl
   refine x64_exit (raw.trans ?_) ret
-  simp [packedX_eq, result]
+  simp [result]
   rw [BitVec.add_comm (27#64)]
 
 theorem arm64_ret (x y : UInt64) :
-    read_err (ars x y 39) = .None ∧ read_gpr 64 0 (ars x y 39) = (result x y).toBitVec ∧
-      read_pc (ars x y 39) = 0x100 ∧ read_gpr 64 31 (ars x y 39) = 0x12000 := by
-  have reg : atArm x y beforeRet = some [ag x y 32 1] := by machine_rfl
+    read_err (ars x y 24) = .None ∧ read_gpr 64 0 (ars x y 24) = (result x y).toBitVec ∧
+      read_pc (ars x y 24) = 0x100 ∧ read_gpr 64 31 (ars x y 24) = 0x12000 := by
+  have reg : atArm x y beforeRet = some [ag x y 22 1] := by machine_rfl
   have equal := reg.symm.trans (last_value (arm_trace x y))
-  have ret : read_gpr 64 0 (ars x y 39) = amov (ag x y 32 1) := by machine_rfl
+  have ret : read_gpr 64 0 (ars x y 24) = amov (ag x y 22 1) := by machine_rfl
   simp only [Option.some.injEq, List.cons.injEq, and_true] at equal
   refine ⟨by machine_rfl, ?_, by machine_rfl, by machine_rfl⟩
   rw [ret, equal]
@@ -727,10 +618,10 @@ theorem return_slot_simulates (o : Oracle) (x y : UInt64) :
     ∃ st s t final,
       ssaState x y 7 = some st ∧
       stepState aluModule st = some (.returned (result x y) #[] []) ∧
-      xs o x y 24 = some (s,t) ∧ runX64Steps baseProfile o 9 s t = some (final,2) ∧
+      xs o x y 11 = some (s,t) ∧ runX64Steps baseProfile o 2 s t = some (final,2) ∧
       final.cpu.gpr.rax = (result x y).toBitVec ∧ final.cpu.rip = 0x100 ∧
-      read_gpr 64 0 (runArm64Steps 7 (ars x y 32)) = (result x y).toBitVec ∧
-      read_pc (runArm64Steps 7 (ars x y 32)) = 0x100 := by
+      read_gpr 64 0 (runArm64Steps 2 (ars x y 22)) = (result x y).toBitVec ∧
+      read_pc (runArm64Steps 2 (ars x y 22)) = 0x100 := by
   obtain ⟨st,s,t,hs,hx,_⟩ := x64_slots o x y beforeRet (by simp [points, beforeRet])
   have ev : (ssaState x y 7).bind (stepState aluModule) = evalModule 8 aluModule [x,y] #[] := by
     machine_rfl
@@ -746,10 +637,10 @@ theorem return_slot_simulates (o : Oracle) (x y : UInt64) :
 /-- Swapping the live argument registers loses agreement for unequal inputs. -/
 theorem tooth_wrong_register_mapping :
     ¬ SimulatesRegsArm64 { aPlan with locs := (aPlan.locs.set! 0 (aPlan.locOf 1)).set! 1 (aPlan.locOf 0) }
-      #[8,9] (ars 8 9 13) [0,1] := by
+      #[8,9] (ars 8 9 3) [0,1] := by
   rintro ⟨vs,hs,ha⟩
   have h : armValues { aPlan with locs := (aPlan.locs.set! 0 (aPlan.locOf 1)).set! 1 (aPlan.locOf 0) }
-      (ars 8 9 13) [0,1] = some [ag 8 9 13 1, ag 8 9 13 2] := by machine_rfl
+      (ars 8 9 3) [0,1] = some [ag 8 9 3 1, ag 8 9 3 2] := by machine_rfl
   rw [h, (arm_prologue 8 9).1, (arm_prologue 8 9).2] at ha
   change some [8#64,9#64] = some vs at hs
   have bad : some [9#64,8#64] = some [8#64,9#64] := ha.trans hs.symm
@@ -771,7 +662,7 @@ open Scalar
     argument or on the oracle stream. -/
 theorem native_x64_straightline_alu_simulates (o : Oracle) (x y v : UInt64)
     (ev : evalModule 8 aluModule [x,y] #[] = some (.returned v #[] [])) :
-    ∃ s, runX64Steps baseProfile o 33 (x64Entry xCode x y) 0 = some (s,2) ∧
+    ∃ s, runX64Steps baseProfile o 13 (x64Entry xCode x y) 0 = some (s,2) ∧
       s.cpu.gpr.rax = v.toBitVec ∧ s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 := by
   rw [eval_alu] at ev
   cases ev
@@ -779,7 +670,7 @@ theorem native_x64_straightline_alu_simulates (o : Oracle) (x y v : UInt64)
 
 theorem native_arm64_straightline_alu_simulates (x y v : UInt64)
     (ev : evalModule 8 aluModule [x,y] #[] = some (.returned v #[] [])) :
-    let s := runArm64Steps 39 (armEntry aCode x y)
+    let s := runArm64Steps 24 (armEntry aCode x y)
     read_err s = .None ∧ read_gpr 64 0 s = v.toBitVec ∧
       read_pc s = 0x100 ∧ read_gpr 64 31 s = 0x12000 := by
   rw [eval_alu] at ev
@@ -813,7 +704,7 @@ def view : ArenaView :=
 def codeX := ((X64.emitModuleX64 ir).map Prod.fst).getD ByteArray.empty
 def codeA := ((Arm64.emitModuleArm64 ir).map Prod.fst).getD ByteArray.empty
 
-def execX (o : Oracle) (x y : UInt64) := runX64Steps baseProfile o 31 (x64Entry codeX x y) 0
+def execX (o : Oracle) (x y : UInt64) := runX64Steps baseProfile o 14 (x64Entry codeX x y) 0
 def execA (x y : UInt64) (n : Nat) := runArm64Steps n (armEntry codeA x y)
 
 theorem eval_masked (x y : UInt64) :
@@ -834,11 +725,11 @@ theorem native_x64_masked_load_simulates (o : Oracle) (x y v : UInt64)
   rw [eval_masked] at ev
   cases ev
   have raw : (execX o x y).map (fun p => [p.1.cpu.gpr.rax]) =
-      some [(27 + packedX x.toBitVec + 0) &&& packedX y.toBitVec] := by machine_rfl
+      some [(27 + x.toBitVec + 0) &&& y.toBitVec] := by machine_rfl
   have ret : (execX o x y).map (fun p => (p.1.cpu.rip, p.1.cpu.gpr.rsp, p.2)) =
       some (0x100, 0x12000, 2) := by machine_rfl
   refine x64_exit (raw.trans ?_) ret
-  simp [packedX_eq]
+  simp
   rw [BitVec.add_comm (27#64)]
 
 #trjitt_verify_axioms eval_masked
@@ -848,29 +739,29 @@ theorem native_x64_masked_load_simulates (o : Oracle) (x y v : UInt64)
 /-- The view and mask are read successfully, but the next word is a
     register-offset LDR. The imported model has no decoder for this form. -/
 theorem arm64_masked_prefix (x y : UInt64) :
-    let s := execA x y 18
+    let s := execA x y 11
     read_err s = .None ∧ read_gpr 64 13 s = 3 ∧ read_gpr 64 15 s = 0x12020 ∧
     fetch_inst (read_pc s) s = some (Arm64.encLdrReg .w64 true 3 15 13).toBitVec ∧
     decode_raw_inst (Arm64.encLdrReg .w64 true 3 15 13).toBitVec = none ∧
-    ∃ msg, read_err (execA x y 19) = .Unimplemented msg := by
+    ∃ msg, read_err (execA x y 12) = .Unimplemented msg := by
   dsimp only
   refine ⟨by machine_rfl, by machine_rfl, by machine_rfl, by machine_rfl, by machine_rfl, ?_⟩
   let i := (Arm64.encLdrReg .w64 true 3 15 13).toBitVec
-  let pc := read_pc (execA x y 18)
+  let pc := read_pc (execA x y 11)
   exact ⟨s!"Could not decode instruction {i} at PC {pc}!", by machine_rfl⟩
 
 /-- Extra fuel cannot make this masked-load image return successfully. -/
 theorem arm64_masked_stuck (x y : UInt64) (n : Nat) :
-    ∃ msg, read_err (execA x y (19+n)) = .Unimplemented msg := by
+    ∃ msg, read_err (execA x y (12+n)) = .Unimplemented msg := by
   induction n with
   | zero => exact (arm64_masked_prefix x y).2.2.2.2.2
   | succ n ih =>
     obtain ⟨msg,h⟩ := ih
-    have stuck : stepi (execA x y (19+n)) = execA x y (19+n) := by
+    have stuck : stepi (execA x y (12+n)) = execA x y (12+n) := by
       unfold stepi
       simp only [h]
     refine ⟨msg, ?_⟩
-    change read_err (stepi (execA x y (19+n))) = _
+    change read_err (stepi (execA x y (12+n))) = _
     rw [stuck, h]
 
 #trjitt_verify_axioms arm64_masked_prefix
@@ -2361,8 +2252,8 @@ structure ArmBodyInv (plan : AllocPlan) (fb : Nat) (ssaRegs : Array UInt64)
   err       : read_err s = .None
   pcEq      : read_pc s = BitVec.ofNat 64 pc
   spEq      : _root_.r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 fb
-  fpEq      : _root_.r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb
-  savedLr   : (s.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64
+  fpEq      : Arm64.spills plan = true → _root_.r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb
+  savedLr   : _root_.r (.GPR 30#5) s = 0x100#64
   liveAgree : ∀ r ∈ live, ∃ v, ssaRegs[r.toNat]?.map UInt64.toBitVec = some v ∧ locValArm64 plan s r = some v
 
 private theorem arm_sp_aligned_of_fb {fb : Nat} (hfb16 : fb % 16 = 0) (hfbLe : fb ≤ 4080)
@@ -2457,6 +2348,15 @@ private theorem step_arm_loadVRegInto (plan : AllocPlan) (s : ArmState) (pc : Na
 
 /-- Step `Arm64.storeFromIntoVReg plan src d` for any `d` (`physGpr`, `spill`, or `erased`),
     preserving `savedLr`, `sp`, `fp`, and every live register `r' ≠ d` whose location differs from `d`. -/
+private theorem arm_phys_ne_lr (p : UInt8) :
+    (30#5 : BitVec 5) ≠ BitVec.ofNat 5 (Arm64.physGprOf p).toNat := by
+  intro he
+  have hn := congrArg BitVec.toNat he
+  simp [Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 p; omega :
+    (Arm64.physGprOf p).toNat < 32)] at hn
+  exact (arm_physGprOf_ne_scratch p).2.2.2.2.2.2.1
+    (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hn.symm))
+
 private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : ArmState) (pc : Nat)
     (src : Arm64.AReg) (d : VReg)
     (hsrc : src.toNat < 31)
@@ -2468,7 +2368,7 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
       | _ => False)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (_hsp : _root_.r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 fb)
-    (hfp : _root_.r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb)
+    (hfp : Arm64.spills plan = true → _root_.r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb)
     (hbytes : ArmBytesAt s pc (Arm64.storeFromIntoVReg plan src d)) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
@@ -2476,7 +2376,11 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
       s'.program = s.program ∧
       _root_.r (.GPR 31#5) s' = _root_.r (.GPR 31#5) s ∧
       _root_.r (.GPR 29#5) s' = _root_.r (.GPR 29#5) s ∧
-      s'.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb) = s.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb) ∧
+      _root_.r (.GPR 30#5) s' = _root_.r (.GPR 30#5) s ∧
+      (∀ j, _root_.r (.GPR j) s' = match plan.locOf d with
+        | .physGpr p => if j = BitVec.ofNat 5 (Arm64.physGprOf p).toNat then
+            _root_.r (.GPR (BitVec.ofNat 5 src.toNat)) s else _root_.r (.GPR j) s
+        | _ => _root_.r (.GPR j) s) ∧
       (plan.locOf d ≠ .erased → locValArm64 plan s' d = some (_root_.r (.GPR (BitVec.ofNat 5 src.toNat)) s)) ∧
       (∀ r' : VReg, plan.locOf r' ≠ plan.locOf d →
         (match plan.locOf r' with | .physGpr p' => p'.toNat < 16 | .spill sl' => sl' < plan.numSpills ∧ 64 + 8 * sl'.toNat + 8 ≤ fb | _ => True) →
@@ -2490,7 +2394,7 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
   cases hd : plan.locOf d with
   | erased =>
     rw [hd] at hbytes
-    exact Arm64Reach.refl ⟨herr, by simp [hpc], rfl, rfl, rfl, rfl, fun hne => absurd rfl hne, fun _ _ _ => rfl⟩
+    exact Arm64Reach.refl ⟨herr, by simp [hpc], rfl, rfl, rfl, rfl, fun _ => rfl, fun hne => absurd rfl hne, fun _ _ _ => rfl⟩
   | physGpr p =>
     rw [hd] at hBounds hbytes
     have hNe := arm_physGprOf_ne_scratch p
@@ -2507,7 +2411,7 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
       simp [Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 p; omega : (Arm64.physGprOf p).toNat < 32)] at this
       exact hNe.2.2.2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this.symm))
     refine ⟨he', hp', hpr', by rw [hrg' 31#5, ite_eq_right hNe31], by rw [hrg' 29#5, ite_eq_right hNe29],
-            by rw [hm'], ?_, ?_⟩
+            by rw [hrg' 30#5, ite_eq_right (arm_phys_ne_lr p)], hrg', ?_, ?_⟩
     · intro _; unfold locValArm64; simp only [hd, hpLt, ↓reduceIte, hrg']
     · intro r' hne hB'
       unfold locValArm64
@@ -2528,6 +2432,9 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
   | spill sl =>
     rw [hd] at hBounds hbytes
     obtain ⟨hslLt, hslFb⟩ := hBounds
+    have hfp := hfp (by
+      simp only [Arm64.spills, bne_iff_ne, Bool.or_eq_true]
+      exact Or.inl (by intro e; rw [e] at hslLt; simp at hslLt))
     have hDiv : Arm64.spillByteOff sl % 8 = 0 := by unfold Arm64.spillByteOff; omega
     have hK : Arm64.spillByteOff sl / 8 < 4096 := by unfold Arm64.spillByteOff; omega
     have hFetch := hbytes.single_wBytes
@@ -2541,12 +2448,7 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
           Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega : Arm64.spillByteOff sl < 2 ^ 64),
           Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega)]
     simp [Arm64.x29, hfp] at hm'
-    refine ⟨he', by simpa [Arm64.wBytes] using hp', hpr', hrg' 31#5, hrg' 29#5, ?_, ?_, ?_⟩
-    · rw [hm']
-      exact mem_read_write_disjoint s.mem 8 16 _ _ _ (by decide) (by decide)
-        (by rw [hAddrNat]; unfold Arm64.spillByteOff; omega)
-        (by rw [hBaseNat]; omega)
-        (Or.inr (by rw [hBaseNat, hAddrNat]; unfold Arm64.spillByteOff; omega))
+    refine ⟨he', by simpa [Arm64.wBytes] using hp', hpr', hrg' 31#5, hrg' 29#5, hrg' 30#5, hrg', ?_, ?_⟩
     · intro _
       unfold locValArm64
       simp only [hd, hslLt, ↓reduceIte, hrg' 29#5, hfp, hm']
@@ -2610,7 +2512,7 @@ private theorem locValArm64_pres_of_scratch {plan : AllocPlan} {s s' : ArmState}
 private theorem arm_loc_scalar_bound {fn : SinterFunc} {plan : AllocPlan} {fb : Nat}
     (hTyAll : fn.regTypes.toList.all (fun ty => ty == .i64 || ty == .tok) = true)
     (hSz : plan.locs.size = fn.numRegs.toNat)
-    (hFb : 64 + 8 * plan.numSpills.toNat ≤ fb)
+    (hFb : Arm64.spills plan = true → 64 + 8 * plan.numSpills.toNat ≤ fb)
     (hBounds : ∀ r : VReg, match plan.locOf r with
       | .physGpr p => p < plan.numPhysUsed ∧ p.toNat < 16
       | .physSimd p => p < plan.numSimdUsed ∧ p.toNat < 16
@@ -2633,6 +2535,9 @@ private theorem arm_loc_scalar_bound {fn : SinterFunc} {plan : AllocPlan} {fb : 
   | spill sl =>
     rw [hl] at hb
     have hsl : sl.toNat < plan.numSpills.toNat := by simpa [UInt16.lt_iff_toNat_lt] using hb
+    have hpos := hFb (by
+      simp only [Arm64.spills, bne_iff_ne, Bool.or_eq_true]
+      exact Or.inl (by intro e; rw [e] at hsl; simp at hsl))
     exact ⟨hb, by omega⟩
   | physSimd p =>
     exfalso
@@ -2808,7 +2713,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         exact hNe.2.2.2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this.symm))
       have hpLt : p < 16 := by rw [UInt8.lt_iff_toNat_lt]; exact hD
       refine ⟨hpr', he', hp', by rw [hrg' 31#5, ite_eq_right hNe31, hInv.spEq],
-              by rw [hrg' 29#5, ite_eq_right hNe29, hInv.fpEq], by rw [hm', hInv.savedLr], ?_⟩
+              fun h => by rw [hrg' 29#5, ite_eq_right hNe29, hInv.fpEq h], by rw [hrg' 30#5, ite_eq_right (arm_phys_ne_lr p), hInv.savedLr], ?_⟩
       apply arm_liveAgree_after_write hAfterSz hNoAlias
         (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
       · intro _; unfold locValArm64; simp only [hd, hpLt, ↓reduceIte, hrg']
@@ -2838,17 +2743,18 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         unfold Arm64.storeFromIntoVReg; rw [hd]; exact (hBytes.append_right hLen4).of_program_eq hpr1
       have hSp1 : _root_.r (.GPR 31#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
         rw [hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
-      have hFp1 : _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
-        rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq]
+      have hFp1 : Arm64.spills plan = true → _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
+        intro h
+        rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
       have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + (Arm64.encMovImm64 Arm64.x0 imm).length)
         Arm64.x0 dst (by decide) hfbLe (hScalar dst) he1 hp1 hSp1 hFp1 hBy2
       apply hStep2.mono
-      rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, hdst2, hoth2⟩
+      rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, _, hdst2, hoth2⟩
       have hStoreEq : Arm64.storeFromIntoVReg plan Arm64.x0 dst = Arm64.wBytes (Arm64.encStr64UOff Arm64.x0 Arm64.x29 (Arm64.spillByteOff sl)) := by
         unfold Arm64.storeFromIntoVReg; rw [hd]
       rw [hStoreEq] at hp2
       refine ⟨hpr2.trans hpr1, he2, by simpa [List.length_append, Nat.add_assoc] using hp2,
-              hsp2.trans hSp1, hfp2.trans hFp1, by rw [hlr2, hm1, hInv.savedLr], ?_⟩
+              hsp2.trans hSp1, fun h => hfp2.trans (hFp1 h), by rw [hlr2, hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
       apply arm_liveAgree_after_write hAfterSz hNoAlias
         (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
       · intro hne
@@ -2882,7 +2788,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
       have hStep := step_arm_storeFromIntoVReg plan fb s pc (Arm64.physGprOf pS) dst
         (arm_physGprOf_lt_31 pS) hfbLe hDstB hInv.err hInv.pcEq hInv.spEq hInv.fpEq hBytes'
       apply hStep.mono
-      rintro s' ⟨he', hp', hpr', hsp', hfp', hlr', hdst', hoth'⟩
+      rintro s' ⟨he', hp', hpr', hsp', hfp', hlr', _, hdst', hoth'⟩
       have hSrcVal : _root_.r (.GPR (BitVec.ofNat 5 (Arm64.physGprOf pS).toNat)) s = (rdRegAt ssaRegs src).toBitVec := by
         unfold locValArm64 at hSrcLoc
         rw [hs] at hSrcLoc hSrcB
@@ -2890,7 +2796,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         simp only [hpLt, ↓reduceIte] at hSrcLoc
         exact Option.some.inj hSrcLoc
       refine ⟨hpr', he', hp',
-              hsp'.trans hInv.spEq, hfp'.trans hInv.fpEq, by rw [hlr', hInv.savedLr], ?_⟩
+              hsp'.trans hInv.spEq, fun h => hfp'.trans (hInv.fpEq h), by rw [hlr', hInv.savedLr], ?_⟩
       apply arm_liveAgree_after_write hAfterSz hNoAlias
         (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
       · intro hne; rw [← hSrcVal]; exact hdst' hne
@@ -2917,8 +2823,8 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         have hpLt : pD < 16 := by rw [UInt8.lt_iff_toNat_lt]; exact hDstB
         refine ⟨hpr', he', hp',
                 by rw [hrg' 31#5, ite_eq_right hNe31, hInv.spEq],
-                by rw [hrg' 29#5, ite_eq_right hNe29, hInv.fpEq],
-                by rw [hm', hInv.savedLr], ?_⟩
+                fun h => by rw [hrg' 29#5, ite_eq_right hNe29, hInv.fpEq h],
+                by rw [hrg' 30#5, ite_eq_right (arm_phys_ne_lr pD), hInv.savedLr], ?_⟩
         apply arm_liveAgree_after_write hAfterSz hNoAlias
           (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
         · intro _; unfold locValArm64; simp only [hd, hpLt, ↓reduceIte, hrg']
@@ -2947,14 +2853,15 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         rintro s1 ⟨he1, hp1, hpr1, hm1, hrg1⟩
         have hSp1 : _root_.r (.GPR 31#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
           rw [hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
-        have hFp1 : _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
-          rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq]
+        have hFp1 : Arm64.spills plan = true → _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
+          intro h
+          rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
         have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + (Arm64.loadVRegInto plan src Arm64.x13).length)
           Arm64.x13 dst (by decide) hfbLe hDstB he1 hp1 hSp1 hFp1 ((hBytes'.append_right hLen1).of_program_eq hpr1)
         apply hStep2.mono
-        rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, hdst2, hoth2⟩
+        rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, _, hdst2, hoth2⟩
         refine ⟨hpr2.trans hpr1, he2, by simpa [Nat.add_assoc] using hp2,
-                hsp2.trans hSp1, hfp2.trans hFp1, by rw [hlr2, hm1, hInv.savedLr], ?_⟩
+                hsp2.trans hSp1, fun h => hfp2.trans (hFp1 h), by rw [hlr2, hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
         apply arm_liveAgree_after_write hAfterSz hNoAlias
           (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
         · intro hne; have h0 := hdst2 hne; simpa [hrg1, Arm64.x13] using h0
@@ -3007,12 +2914,13 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     obtain ⟨he3, hp3, hpr3, hm3, hrg3⟩ := hOpStep
     have hSp3 : _root_.r (.GPR 31#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
       rw [hrg3 31#5, ite_eq_right (by decide), hrg2 31#5, ite_eq_right (by decide), hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
-    have hFp3 : _root_.r (.GPR 29#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
-      rw [hrg3 29#5, ite_eq_right (by decide), hrg2 29#5, ite_eq_right (by decide), hrg1 29#5, ite_eq_right (by decide), hInv.fpEq]
+    have hFp3 : Arm64.spills plan = true → _root_.r (.GPR 29#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
+      intro h
+      rw [hrg3 29#5, ite_eq_right (by decide), hrg2 29#5, ite_eq_right (by decide), hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
     have hStep4 := step_arm_storeFromIntoVReg plan fb (stepi s2st) _ Arm64.x0 dst
       (by decide) hfbLe (hScalar dst) he3 hp3 hSp3 hFp3 (hBy3.of_program_eq hpr3)
     apply hStep4.mono
-    rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, hdst4, hoth4⟩
+    rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, _, hdst4, hoth4⟩
     have hPcFinal : pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length +
         (Arm64.loadVRegInto plan s2 Arm64.x14).length + 4 +
         (Arm64.storeFromIntoVReg plan Arm64.x0 dst).length =
@@ -3020,7 +2928,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
               Arm64.wBytes opWord ++ Arm64.storeFromIntoVReg plan Arm64.x0 dst).length := by
       simp [Arm64.wBytes]; omega
     refine ⟨hpr4.trans (hpr3.trans (hpr2.trans hpr1)), he4, by rw [hp4, hPcFinal],
-            hsp4.trans hSp3, hfp4.trans hFp3, by rw [hlr4, hm3, hm2, hm1, hInv.savedLr], ?_⟩
+            hsp4.trans hSp3, fun h => hfp4.trans (hFp3 h), by rw [hlr4, hrg3 30#5, ite_eq_right (by decide), hrg2 30#5, ite_eq_right (by decide), hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
     apply arm_liveAgree_after_write hAfterSz hNoAlias
       (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
     · intro hne
@@ -3071,12 +2979,13 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     obtain ⟨he3, hp3, hpr3, hm3, hrg3⟩ := hOpStep
     have hSp3 : _root_.r (.GPR 31#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
       rw [hrg3 31#5, ite_eq_right (by decide), hrg2 31#5, ite_eq_right (by decide), hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
-    have hFp3 : _root_.r (.GPR 29#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
-      rw [hrg3 29#5, ite_eq_right (by decide), hrg2 29#5, ite_eq_right (by decide), hrg1 29#5, ite_eq_right (by decide), hInv.fpEq]
+    have hFp3 : Arm64.spills plan = true → _root_.r (.GPR 29#5) (stepi s2st) = armStackTop - BitVec.ofNat 64 fb := by
+      intro h
+      rw [hrg3 29#5, ite_eq_right (by decide), hrg2 29#5, ite_eq_right (by decide), hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
     have hStep4 := step_arm_storeFromIntoVReg plan fb (stepi s2st) _ Arm64.x0 dst
       (by decide) hfbLe (hScalar dst) he3 hp3 hSp3 hFp3 (hBy3.of_program_eq hpr3)
     apply hStep4.mono
-    rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, hdst4, hoth4⟩
+    rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, _, hdst4, hoth4⟩
     have hPcFinal : pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length +
         (Arm64.encMovImm64 Arm64.x14 imm64).length + 4 +
         (Arm64.storeFromIntoVReg plan Arm64.x0 dst).length =
@@ -3084,7 +2993,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
               Arm64.wBytes opWord ++ Arm64.storeFromIntoVReg plan Arm64.x0 dst).length := by
       simp [Arm64.wBytes]; omega
     refine ⟨hpr4.trans (hpr3.trans (hpr2.trans hpr1)), he4, by rw [hp4, hPcFinal],
-            hsp4.trans hSp3, hfp4.trans hFp3, by rw [hlr4, hm3, hm2, hm1, hInv.savedLr], ?_⟩
+            hsp4.trans hSp3, fun h => hfp4.trans (hFp3 h), by rw [hlr4, hrg3 30#5, ite_eq_right (by decide), hrg2 30#5, ite_eq_right (by decide), hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
     apply arm_liveAgree_after_write hAfterSz hNoAlias
       (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
     · intro hne
@@ -3187,25 +3096,327 @@ theorem simulates_body_slots_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOff
 #trjitt_verify_axioms simulates_body_slot_arm64
 #trjitt_verify_axioms simulates_body_slots_arm64
 
+
+/-- The provenance table describes the origin of machine registers and of
+    all initialized locations. No concrete argument values enter the check. -/
+private structure EntryInv (p : AllocPlan) (fb : Nat) (init : ArmState)
+    (o : Arm64.Origins) (pc : Nat) (s : ArmState) : Prop where
+  err : read_err s = .None
+  pcEq : read_pc s = BitVec.ofNat 64 pc
+  prog : s.program = init.program
+  sp : r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 fb
+  fp : Arm64.spills p = true → r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb
+  lr : r (.GPR 30#5) s = 0x100#64
+  regs : ∀ j, r (.GPR j) s = r (.GPR (o.reg j)) init
+  locs : ∀ v j, p.locOf v ≠ .erased → o.value v = some j →
+    locValArm64 p s v = some (r (.GPR j) init)
+
+private def ScalarLocs (p : AllocPlan) (fb : Nat) : Prop :=
+  ∀ v : VReg, match p.locOf v with
+    | .physGpr i => i.toNat < 16
+    | .spill sl => sl < p.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ fb
+    | .erased => True
+    | _ => False
+
+private theorem scalarLoc {p : AllocPlan} {fb : Nat} (h : ScalarLocs p fb) (v : VReg) :
+    match p.locOf v with | .physGpr _ | .spill _ | .erased => True | _ => False := by
+  have hv := h v
+  cases e : p.locOf v <;> rw [e] at hv <;> first | assumption | trivial
+
+private theorem read_if (init : ArmState) (c : Prop) [Decidable c] (a b : BitVec 5) :
+    (if c then r (.GPR a) init else r (.GPR b) init) =
+      r (.GPR (if c then a else b)) init := by
+  exact (apply_ite (fun i : BitVec 5 => (r (.GPR i) init : BitVec 64)) c a b).symm
+
+private theorem entry_step {p : AllocPlan} {fb pc : Nat} {init s : ArmState} {o : Arm64.Origins}
+    (small : fb ≤ 4080) (bound : ScalarLocs p fb) (m : Arm64.EntryMove)
+    (ok : m.1.toNat < 31) (inv : EntryInv p fb init o pc s)
+    (bytes : ArmBytesAt s pc (Arm64.entryBytes p m)) :
+    Arm64Reach s fun t => EntryInv p fb init (Arm64.transfer p o m)
+      (pc + (Arm64.entryBytes p m).length) t := by
+  rcases m with ⟨src, _|dst⟩
+  · apply (step_arm_encMov64 s pc Arm64.x13 src (by decide) ok inv.err inv.pcEq bytes).mono
+    rintro t ⟨he,hp,hpr,hm,hr⟩
+    refine ⟨he,hp,hpr.trans inv.prog, by rw [hr, ite_eq_right (by decide), inv.sp],
+      fun h => by rw [hr, ite_eq_right (by decide), inv.fp h],
+      by rw [hr, ite_eq_right (by decide), inv.lr], ?_, ?_⟩
+    · intro j
+      simp only [Arm64.transfer, hr, inv.regs, show BitVec.ofNat 5 Arm64.x13.toNat = 13#5 from rfl]
+      exact read_if init _ _ _
+    · intro v j hn ho
+      rw [locValArm64_pres_of_scratch hm (Or.inr (Or.inl rfl))
+        (fun i hi => by rw [hr, Arm64.x13, ite_eq_right hi])]
+      exact inv.locs v j hn ho
+  · apply (step_arm_storeFromIntoVReg p fb s pc src dst ok small (bound dst)
+      inv.err inv.pcEq inv.sp inv.fp bytes).mono
+    rintro t ⟨he,hp,hpr,hsp,hfp,hlr,hr,hd,ho⟩
+    refine ⟨he,hp,hpr.trans inv.prog,hsp.trans inv.sp,fun h => hfp.trans (inv.fp h),
+      hlr.trans inv.lr,?_,?_⟩
+    · intro j
+      rw [hr]
+      simp only [Arm64.transfer]
+      cases e : p.locOf dst <;> simp only [inv.regs]
+      exact read_if init _ _ _
+    · intro v j hn orig
+      simp only [Arm64.transfer] at orig
+      by_cases hv : p.locOf v = p.locOf dst
+      · simp only [hv, ↓reduceIte, Option.some.injEq] at orig
+        subst j
+        rw [← inv.regs]
+        have eq : locValArm64 p t v = locValArm64 p t dst := by unfold locValArm64; rw [hv]
+        rw [eq]
+        exact hd (hv ▸ hn)
+      · simp only [hv, ↓reduceIte] at orig
+        rw [ho v hv]
+        · exact inv.locs v j hn orig
+        · have h := bound v
+          cases e : p.locOf v <;> rw [e] at h <;> first | assumption | trivial
+
+private theorem entry_aligned {p : AllocPlan} {fb : Nat} (bound : ScalarLocs p fb)
+    (m : Arm64.EntryMove) : (Arm64.entryBytes p m).length % 4 = 0 := by
+  rcases m with ⟨src, _|dst⟩
+  · simp only [Arm64.entryBytes, Arm64.encMov64]; split <;> simp [Arm64.wBytes] <;> split <;> simp
+  · exact arm_storeFromIntoVReg_len4 p src dst (scalarLoc bound dst)
+
+private theorem entry_steps {p : AllocPlan} {fb : Nat} {init : ArmState}
+    (small : fb ≤ 4080) (bound : ScalarLocs p fb) (moves : List Arm64.EntryMove)
+    {o : Arm64.Origins} {pc : Nat} {s : ArmState}
+    (ok : moves.all (fun m => m.1.toNat < 31) = true)
+    (inv : EntryInv p fb init o pc s)
+    (bytes : ArmBytesAt s pc (moves.flatMap (Arm64.entryBytes p))) :
+    Arm64Reach s fun t => EntryInv p fb init (moves.foldl (Arm64.transfer p) o)
+      (pc + (moves.flatMap (Arm64.entryBytes p)).length) t := by
+  induction moves generalizing o pc s with
+  | nil => exact Arm64Reach.refl (by simpa using inv)
+  | cons m ms ih =>
+    simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at ok
+    rw [List.flatMap_cons] at bytes
+    have ha := entry_aligned bound m
+    apply (entry_step small bound m ok.1 inv (bytes.append_left ha)).trans
+    intro t ht
+    simp only [List.foldl_cons, List.flatMap_cons, List.length_append, ← Nat.add_assoc]
+    exact ih ok.2 ht ((bytes.append_right ha).of_program_eq (ht.prog.trans inv.prog.symm))
+
+private def leafRegs (p : AllocPlan) : List Arm64.AReg :=
+  (if Arm64.spills p then [Arm64.x29] else []) ++ Arm64.calleeRegs p
+
+private def leafBytes (p : AllocPlan) :=
+  if (leafRegs p).isEmpty then 0 else Arm64.frameBytes p.numSpills p.numSpill128
+
+private theorem leaf_props (p : AllocPlan) (small : Arm64.frameBytes p.numSpills p.numSpill128 ≤ 4080) :
+    leafBytes p ≤ 4080 ∧ leafBytes p % 16 = 0 ∧
+    (Arm64.spills p = true → 64 + 8 * p.numSpills.toNat ≤ leafBytes p) := by
+  obtain ⟨al, ge⟩ := arm_frameBytes_props p.numSpills p.numSpill128
+  unfold leafBytes
+  split
+  · rename_i e
+    refine ⟨by decide,rfl,fun h => ?_⟩
+    simp [leafRegs, h] at e
+  · exact ⟨small, al, fun _ => ge⟩
+
+private theorem saved_range {p : AllocPlan} {q : Arm64.AReg} (mem : q ∈ leafRegs p) :
+    q.toNat < 31 ∧ Arm64.saveOffset q % 8 = 0 ∧ Arm64.saveOffset q / 8 < 4096 ∧
+    (0#5 : BitVec 5) ≠ BitVec.ofNat 5 q.toNat ∧
+    (30#5 : BitVec 5) ≠ BitVec.ofNat 5 q.toNat ∧
+    (31#5 : BitVec 5) ≠ BitVec.ofNat 5 q.toNat := by
+  simp only [leafRegs, List.mem_append, Arm64.calleeRegs, savedGprs, List.mem_map,
+    List.mem_filter] at mem
+  rcases mem with h | ⟨i, ⟨h,_⟩,rfl⟩
+  · split at h
+    · obtain rfl := List.mem_singleton.mp h
+      decide
+    · contradiction
+  · simp at h
+    rcases h with rfl | rfl | rfl | rfl <;> decide
+
+private theorem save_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ q ∈ rs, q ∈ leafRegs p)
+    {pc : Nat} {s : ArmState} (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
+    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap Arm64.saveReg)) :
+    Arm64Reach s fun t => read_err t = .None ∧
+      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap Arm64.saveReg).length) ∧
+      t.program = s.program ∧ (∀ j, r (.GPR j) t = r (.GPR j) s) := by
+  induction rs generalizing pc s with
+  | nil => exact Arm64Reach.refl ⟨he,by simpa using hp,rfl,fun _ => rfl⟩
+  | cons q qs ih =>
+    obtain ⟨lt,div,k,_⟩ := saved_range (sub q (List.mem_cons_self ..))
+    rw [List.flatMap_cons, Arm64.saveReg] at bs
+    obtain ⟨hf,bt⟩ := bs.head_wBytes
+    obtain ⟨he',hp',pr,_,hr⟩ := step_arm_str64UOff s pc q Arm64.xsp _ lt (by decide) div k
+      (fun _ => al) he hp hf
+    have al' : CheckSPAlignment (stepi s) := by
+      unfold CheckSPAlignment read_gpr at al ⊢
+      rw [hr]
+      exact al
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s) rfl)
+    rintro _ rfl
+    apply (ih (fun a h => sub a (List.mem_cons_of_mem _ h)) he' hp' al' (bt.of_program_eq pr)).mono
+    rintro t ⟨err,pc',prog,reg⟩
+    exact ⟨err,by rw [List.flatMap_cons, List.length_append, ← Nat.add_assoc]; exact pc',
+      prog.trans pr,fun i => (reg i).trans (hr i)⟩
+
+private theorem restore_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ q ∈ rs, q ∈ leafRegs p)
+    {pc : Nat} {s : ArmState} (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
+    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap Arm64.restoreReg)) :
+    Arm64Reach s fun t => read_err t = .None ∧
+      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap Arm64.restoreReg).length) ∧
+      t.program = s.program ∧ r (.GPR 0#5) t = r (.GPR 0#5) s ∧
+      r (.GPR 30#5) t = r (.GPR 30#5) s ∧ r (.GPR 31#5) t = r (.GPR 31#5) s := by
+  induction rs generalizing pc s with
+  | nil => exact Arm64Reach.refl ⟨he,by simpa using hp,rfl,rfl,rfl,rfl⟩
+  | cons q qs ih =>
+    obtain ⟨lt,div,k,n0,n30,n31⟩ := saved_range (sub q (List.mem_cons_self ..))
+    rw [List.flatMap_cons, Arm64.restoreReg] at bs
+    obtain ⟨hf,bt⟩ := bs.head_wBytes
+    obtain ⟨he',hp',pr,_,hr⟩ := step_arm_ldr64UOff s pc q Arm64.xsp _ lt (by decide) div k
+      (fun _ => al) he hp hf
+    have hs := (hr 31#5).trans (ite_eq_right n31)
+    have al' : CheckSPAlignment (stepi s) := by
+      unfold CheckSPAlignment read_gpr at al ⊢
+      rw [hs]
+      exact al
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s) rfl)
+    rintro _ rfl
+    apply (ih (fun a h => sub a (List.mem_cons_of_mem _ h)) he' hp' al' (bt.of_program_eq pr)).mono
+    rintro t ⟨err,pc',prog,h0,h30,h31⟩
+    exact ⟨err,by rw [List.flatMap_cons, List.length_append, ← Nat.add_assoc]; exact pc',
+      prog.trans pr, by rw [h0,hr,ite_eq_right n0], by rw [h30,hr,ite_eq_right n30], h31.trans hs⟩
+
+private theorem save_lengths (rs : List Arm64.AReg) :
+    (rs.flatMap Arm64.saveReg).length = rs.length * 4 ∧
+    (rs.flatMap Arm64.restoreReg).length = rs.length * 4 := by
+  induction rs with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons a as ih =>
+    simp only [List.flatMap_cons, List.length_append, ih.1, ih.2, List.length_cons,
+      show (Arm64.saveReg a).length = 4 from rfl, show (Arm64.restoreReg a).length = 4 from rfl]
+    omega
+
+private theorem leaf_frame {p : AllocPlan} {fn : SinterFunc}
+    (hc : hasCalls fn = false) (ht : usesTable fn = false) :
+    Arm64.frameRegs fn p false = leafRegs p := by
+  simp [Arm64.frameRegs, leafRegs, hc, ht]
+
+private theorem setup_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState}
+    (hc : hasCalls fn = false) (ht : usesTable fn = false)
+    (small : Arm64.frameBytes p.numSpills p.numSpill128 ≤ 4080)
+    (he : read_err s = .None) (hp : read_pc s = 0#64)
+    (sp : r (.GPR 31#5) s = armStackTop)
+    (bs : ArmBytesAt s 0 (Arm64.frameSetup fn p false)) :
+    Arm64Reach s fun t => read_err t = .None ∧
+      read_pc t = BitVec.ofNat 64 (Arm64.frameSetup fn p false).length ∧
+      t.program = s.program ∧ r (.GPR 31#5) t = armStackTop - BitVec.ofNat 64 (leafBytes p) ∧
+      (Arm64.spills p = true → r (.GPR 29#5) t = armStackTop - BitVec.ofNat 64 (leafBytes p)) ∧
+      ∀ j, j ≠ 31#5 → j ≠ 29#5 → r (.GPR j) t = r (.GPR j) s := by
+  have eq := leaf_frame (p := p) hc ht
+  simp only [Arm64.frameSetup, eq, ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+    List.append_nil] at bs ⊢
+  cases empty : (leafRegs p).isEmpty with
+  | true =>
+    have nil := List.isEmpty_iff.mp empty
+    have no : Arm64.spills p = false := by
+      cases h : Arm64.spills p
+      · rfl
+      · simp [leafRegs, h] at nil
+    apply Arm64Reach.refl
+    simp [nil, no, he, hp, sp, leafBytes]
+  | false =>
+    obtain ⟨al,_⟩ := arm_frameBytes_props p.numSpills p.numSpill128
+    simp only [leafBytes, empty, Bool.false_eq_true, ↓reduceIte, Arm64.emitSubSp, small] at bs ⊢
+    rw [List.append_assoc] at bs
+    obtain ⟨hf,bt⟩ := bs.head_wBytes
+    obtain ⟨he1,hp1,pr1,_,hr1⟩ := step_arm_addSubImm_sp s 0 true _ small he hp hf
+    have hs : r (.GPR 31#5) (stepi s) = armStackTop -
+        BitVec.ofNat 64 (Arm64.frameBytes p.numSpills p.numSpill128) := by
+      rw [hr1, ite_eq_left rfl, sp]; rfl
+    have ha := arm_sp_aligned_of_fb al small _ hs
+    have div : ((leafRegs p).flatMap Arm64.saveReg).length % 4 = 0 := by
+      rw [(save_lengths _).1]; omega
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s) rfl)
+    rintro _ rfl
+    apply (save_steps (leafRegs p) (fun _ h => h) he1 hp1 ha ((bt.of_program_eq pr1).append_left div)).trans
+    rintro u ⟨heu,hpu,pru,hru⟩
+    have spu := (hru 31#5).trans hs
+    have keep : ∀ j, j ≠ 31#5 → r (.GPR j) u = r (.GPR j) s := by
+      intro j hj
+      rw [hru, hr1, ite_eq_right hj]
+    have tail := ((bt.of_program_eq pr1).append_right div).of_program_eq pru
+    cases spill : Arm64.spills p with
+    | false =>
+      apply Arm64Reach.refl
+      exact ⟨heu,by simp only [List.length_append]; exact hpu,pru.trans pr1,spu,by simp,
+        fun j hj _ => keep j hj⟩
+    | true =>
+      rw [spill, ite_eq_left rfl] at tail
+      change ArmBytesAt u _ (Arm64.wBytes (Arm64.encAddSubImm true false Arm64.x29 Arm64.xsp 0)) at tail
+      obtain ⟨he2,hp2,pr2,_,hr2⟩ := step_arm_mov_x29_sp u _ heu hpu tail.single_wBytes
+      apply Arm64Reach.one
+      refine ⟨he2,?_,pr2.trans (pru.trans pr1),by rw [hr2, ite_eq_right (by decide), spu],
+        fun _ => by rw [hr2, ite_eq_left rfl, spu],fun j hj hn => by rw [hr2, ite_eq_right hn, keep j hj]⟩
+      simp only [List.length_append]
+      exact hp2
+
+private theorem finish_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState} {pc : Nat}
+    (hc : hasCalls fn = false) (ht : usesTable fn = false)
+    (small : Arm64.frameBytes p.numSpills p.numSpill128 ≤ 4080)
+    (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
+    (sp : r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 (leafBytes p))
+    (lr : r (.GPR 30#5) s = 0x100#64)
+    (bs : ArmBytesAt s pc (Arm64.emitFrameTeardown fn p false ++ Arm64.wBytes Arm64.encRet)) :
+    Arm64Reach s fun t => read_err t = .None ∧ read_gpr 64 0 t = r (.GPR 0#5) s ∧
+      read_pc t = 0x100#64 ∧ read_gpr 64 31 t = armStackTop := by
+  rw [Arm64.emitFrameTeardown, leaf_frame hc ht, List.append_assoc] at bs
+  have div : ((leafRegs p).flatMap Arm64.restoreReg).length % 4 = 0 := by
+    rw [(save_lengths _).2]; omega
+  obtain ⟨le,al,_⟩ := leaf_props p small
+  apply (restore_steps (leafRegs p) (fun _ h => h) he hp
+    (arm_sp_aligned_of_fb al le s sp) (bs.append_left div)).trans
+  rintro u ⟨heu,hpu,pru,retu,lru,spu⟩
+  have tail := (bs.append_right div).of_program_eq pru
+  have retStep : ∀ (t : ArmState) (i : Nat), read_err t = .None → read_pc t = BitVec.ofNat 64 i →
+      r (.GPR 0#5) t = r (.GPR 0#5) s → r (.GPR 30#5) t = 0x100#64 →
+      r (.GPR 31#5) t = armStackTop → ArmBytesAt t i (Arm64.wBytes Arm64.encRet) →
+      Arm64Reach t fun z => read_err z = .None ∧ read_gpr 64 0 z = r (.GPR 0#5) s ∧
+        read_pc z = 0x100#64 ∧ read_gpr 64 31 z = armStackTop := by
+    intro t i err pcEq x0 x30 x31 bytes
+    obtain ⟨he',hp',_,_,hr⟩ := step_arm_ret t i err pcEq bytes.single_wBytes
+    exact Arm64Reach.one ⟨he',(hr _).trans x0,hp'.trans x30,(hr _).trans x31⟩
+  have hs := spu.trans sp
+  cases empty : (leafRegs p).isEmpty with
+  | true =>
+    simp only [leafBytes, empty, ↓reduceIte, BitVec.sub_zero] at hs
+    rw [empty, ite_eq_left rfl, List.nil_append] at tail
+    exact retStep u _ heu hpu retu (lru.trans lr) hs tail
+  | false =>
+    simp only [leafBytes, empty, Bool.false_eq_true, ↓reduceIte, Arm64.emitAddSp, small] at hs tail
+    obtain ⟨hf,bt⟩ := tail.head_wBytes
+    obtain ⟨he',hp',pr,_,hr⟩ := step_arm_addSubImm_sp u _ false _ small heu hpu hf
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi u) rfl)
+    rintro _ rfl
+    apply retStep _ _ he' hp' _ _ _ (bt.of_program_eq pr)
+    · rw [hr, ite_eq_right (by decide), retu]
+    · rw [hr, ite_eq_right (by decide), lru, lr]
+    · rw [hr, ite_eq_left rfl, ite_eq_right (by decide), hs, BitVec.sub_add_cancel]
+
 /-- Step `emitFrameTeardown plan ++ wBytes encRet` after loading return value into `x0`. -/
 private theorem simulates_ret_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs blkOffs : Array Nat}
     {valReg tok : VReg} {ssaRegs : Array UInt64} {pc : Nat} {s : ArmState} {termBytes : List UInt8}
+    (hc : hasCalls fn = false) (ht : usesTable fn = false)
     (hfbLe : Arm64.frameBytes plan.numSpills plan.numSpill128 ≤ 4080)
     (hScalar : ∀ r : VReg, match plan.locOf r with
       | .physGpr p => p.toNat < 16
-      | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ Arm64.frameBytes plan.numSpills plan.numSpill128
+      | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ leafBytes plan
       | .erased => True
       | _ => False)
     (hEmit : Arm64.emitTermSlot? fn plan funcOffs blkOffs pc (.ret .i64 valReg tok) = some termBytes)
-    (hInv : ArmBodyInv plan (Arm64.frameBytes plan.numSpills plan.numSpill128) ssaRegs [valReg] pc s)
+    (hInv : ArmBodyInv plan (leafBytes plan) ssaRegs [valReg] pc s)
     (hBytes : ArmBytesAt s pc termBytes) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
       read_gpr 64 0 s' = (rdRegAt ssaRegs valReg).toBitVec ∧
       read_pc s' = 0x100#64 ∧
       read_gpr 64 31 s' = armStackTop := by
-  let fb := Arm64.frameBytes plan.numSpills plan.numSpill128
-  obtain ⟨hfb16, hfb64⟩ := arm_frameBytes_props plan.numSpills plan.numSpill128
+  let fb := leafBytes plan
+  obtain ⟨small, _, _⟩ := leaf_props plan hfbLe
   have hScalarSimple : match plan.locOf valReg with | .physGpr _ | .spill _ | .erased => True | _ => False := by
     have hloc := hScalar valReg; cases heq : plan.locOf valReg <;> simp [heq] at hloc ⊢ <;> assumption
   have hSpillK : match plan.locOf valReg with | .spill sl => Arm64.spillByteOff sl / 8 < 4096 | _ => True := by
@@ -3222,11 +3433,11 @@ private theorem simulates_ret_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOf
     · rw [getElem?_pos ssaRegs valReg.toNat hlt] at hSsa; rw [dite_eq_left hlt]; exact (Option.some.inj hSsa).symm
     · rw [getElem?_neg ssaRegs valReg.toNat hlt] at hSsa; cases hSsa
   rw [hvEq] at hLoc
-  unfold Arm64.emitTermSlot? Arm64.emitFrameTeardown Arm64.emitAddSp at hEmit
-  simp only [↓reduceIte, hfbLe, Option.some.injEq] at hEmit
-  subst hEmit
+  change some (Arm64.loadVRegInto plan valReg Arm64.x0 ++ Arm64.emitFrameTeardown fn plan false ++
+    Arm64.wBytes Arm64.encRet) = some termBytes at hEmit
+  cases hEmit
   have hL0 := arm_loadVRegInto_len4 plan valReg Arm64.x0 hScalarSimple
-  rw [List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc] at hBytes
+  rw [List.append_assoc] at hBytes
   have hStep0 := step_arm_loadVRegInto plan s pc valReg Arm64.x0 (rdRegAt ssaRegs valReg).toBitVec
     (by decide) hLoc hSpillK hInv.err hInv.pcEq (hBytes.append_left hL0)
   apply hStep0.trans
@@ -3234,64 +3445,11 @@ private theorem simulates_ret_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOf
   have hBy1 := (hBytes.append_right hL0).of_program_eq hpr1
   have hSp1 : _root_.r (.GPR 31#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
     rw [hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
-  have hAl1 : CheckSPAlignment s1 := arm_sp_aligned_of_fb hfb16 hfbLe s1 hSp1
-  -- LDR x23, [sp, #48]
-  obtain ⟨hF1, hBy2⟩ := hBy1.head_wBytes
-  have hSt1 := step_arm_ldr64UOff s1 _ Arm64.x23 Arm64.xsp 48 (by decide) (by decide) rfl (by decide)
-    (fun _ => hAl1) he1 hp1 hF1
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s1) rfl)
-  rintro _ rfl
-  obtain ⟨he2, hp2, hpr2, hm2, hrg2⟩ := hSt1
-  have hSp2 : _root_.r (.GPR 31#5) (stepi s1) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg2 31#5, ite_eq_right (by decide), hSp1]
-  have hAl2 : CheckSPAlignment (stepi s1) := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp2
-  -- LDP x21, x22, [sp, #32]
-  obtain ⟨hF2, hBy3⟩ := (hBy2.of_program_eq hpr2).head_wBytes
-  have hSt2 := step_arm_ldp64_signed (stepi s1) _ Arm64.x21 Arm64.x22 32 (Or.inr (Or.inr ⟨rfl, rfl, rfl⟩))
-    hAl2 he2 hp2 hF2
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi (stepi s1)) rfl)
-  rintro _ rfl
-  obtain ⟨he3, hp3, hpr3, hm3, hrg3⟩ := hSt2
-  have hSp3 : _root_.r (.GPR 31#5) (stepi (stepi s1)) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg3 31#5, ite_eq_right (by decide), ite_eq_right (by decide), hSp2]
-  have hAl3 : CheckSPAlignment _ := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp3
-  -- LDP x19, x20, [sp, #16]
-  obtain ⟨hF3, hBy4⟩ := (hBy3.of_program_eq hpr3).head_wBytes
-  have hSt3 := step_arm_ldp64_signed _ _ Arm64.x19 Arm64.x20 16 (Or.inr (Or.inl ⟨rfl, rfl, rfl⟩))
-    hAl3 he3 hp3 hF3
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi s1)))) rfl)
-  rintro _ rfl
-  obtain ⟨he4, hp4, hpr4, hm4, hrg4⟩ := hSt3
-  have hSp4 : _root_.r (.GPR 31#5) (stepi (stepi (stepi s1))) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg4 31#5, ite_eq_right (by decide), ite_eq_right (by decide), hSp3]
-  have hAl4 : CheckSPAlignment _ := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp4
-  -- LDP x29, x30, [sp, #0]
-  obtain ⟨hF4, hBy5⟩ := (hBy4.of_program_eq hpr4).head_wBytes
-  have hSt4 := step_arm_ldp64_signed _ _ Arm64.x29 Arm64.x30 0 (Or.inl ⟨rfl, rfl, rfl⟩)
-    hAl4 he4 hp4 hF4
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi (stepi s1))))) rfl)
-  rintro _ rfl
-  obtain ⟨he5, hp5, hpr5, hm5, hrg5⟩ := hSt4
-  -- ADD sp, sp, #fb
-  obtain ⟨hF5, hBy6⟩ := (hBy5.of_program_eq hpr5).head_wBytes
-  have hSt5 := step_arm_addSubImm_sp _ _ false fb hfbLe he5 hp5 hF5
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi (stepi (stepi s1)))))) rfl)
-  rintro _ rfl
-  obtain ⟨he6, hp6, hpr6, hm6, hrg6⟩ := hSt5
-  -- RET
-  have hF6 := (hBy6.of_program_eq hpr6).single_wBytes
-  have hSt6 := step_arm_ret _ _ he6 hp6 hF6
-  apply Arm64Reach.one
-  obtain ⟨he7, hp7, _, _, hrg7⟩ := hSt6
-  refine ⟨he7, ?_, ?_, ?_⟩
-  · change _root_.r (.GPR 0#5) _ = _
-    rw [hrg7, hrg6, ite_eq_right (by decide), hrg5, ite_eq_right (by decide), ite_eq_right (by decide),
-      hrg4, ite_eq_right (by decide), ite_eq_right (by decide), hrg3, ite_eq_right (by decide),
-      ite_eq_right (by decide), hrg2, ite_eq_right (by decide), hrg1, ite_eq_left (by decide)]
-  · rw [hp7, hrg6, ite_eq_right (by decide), hrg5, ite_eq_left (by decide),
-      hSp4, BitVec.add_zero, hm4, hm3, hm2, hm1, hInv.savedLr]
-  · change _root_.r (.GPR 31#5) _ = _
-    rw [hrg7, hrg6, ite_eq_left rfl, ite_eq_right (by decide), hrg5, ite_eq_right (by decide), ite_eq_right (by decide), hSp4, BitVec.sub_add_cancel]
+  have lr : r (.GPR 30#5) s1 = 0x100#64 := by
+    rw [hrg1, ite_eq_right (by decide), hInv.savedLr]
+  apply (finish_steps hc ht hfbLe he1 hp1 hSp1 lr hBy1).mono
+  rintro t ⟨e,v,hpc,sp⟩
+  exact ⟨e, v.trans ((hrg1 _).trans (ite_eq_left rfl)),hpc,sp⟩
 
 /-- Step `Arm64.emitPrologue fn plan` from `armCallEntry` (`≤ 5` args) into `ArmBodyInv`. -/
 private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
@@ -3301,22 +3459,23 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
     (hArity : formals.length ≤ 5)
     (hArgsLen : formals.length = args.length)
     (hNodup : formals.Nodup)
+    (hc : hasCalls fn = false) (ht : usesTable fn = false)
     (hfbLe : Arm64.frameBytes plan.numSpills plan.numSpill128 ≤ 4080)
     (hScalar : ∀ r : VReg, match plan.locOf r with
       | .physGpr p => p.toNat < 16
-      | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ Arm64.frameBytes plan.numSpills plan.numSpill128
+      | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ leafBytes plan
       | .erased => True
       | _ => False)
     (hEntrySub : ∀ r ∈ entryLive, r ∈ formals ∧ plan.locOf r ≠ .erased ∧ r.toNat < fn.numRegs.toNat)
-    (hNoAlias : noDupLocs ((joinRegs entryLive formals).map plan.locOf) = true)
+    (hValid : Arm64.entryValid plan formals = true)
     (hBytes : ArmBytesAt (armCallEntry code 0 args) 0 (Arm64.emitPrologue fn plan)) :
     Arm64Reach (armCallEntry code 0 args) fun s' =>
       s'.program = (armCallEntry code 0 args).program ∧
-      ArmBodyInv plan (Arm64.frameBytes plan.numSpills plan.numSpill128)
+      ArmBodyInv plan (leafBytes plan)
         ((formals.zip args).foldl (fun acc (f, v) => wrRegAt acc f v) (Array.replicate fn.numRegs.toNat 0))
         entryLive (Arm64.emitPrologue fn plan).length s' := by
-  let fb := Arm64.frameBytes plan.numSpills plan.numSpill128
-  obtain ⟨hfb16, hfb64⟩ := arm_frameBytes_props plan.numSpills plan.numSpill128
+  let fb := leafBytes plan
+  obtain ⟨small, _, _⟩ := leaf_props plan hfbLe
   let s0 := armCallEntry code 0 args
   -- Verify initial registers of `s0 = armCallEntry code 0 args`
   have hInitFold : ∀ (xs : List (UInt64 × Nat)) (st : ArmState),
@@ -3407,533 +3566,28 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
   have hS0Arg : ∀ (k : Nat) (hk : k < args.length), k < 5 →
       _root_.r (.GPR (BitVec.ofNat 5 (k + 1))) s0 = (args[k]'hk).toBitVec :=
     fun k hk hk5 => hArgRegAt args _ k hk hk5
-  -- Unfold `Arm64.emitPrologue`
-  have hProUnfold : Arm64.emitPrologue fn plan =
-      Arm64.wBytes (Arm64.encAddSubImm true true Arm64.xsp Arm64.xsp fb.toUInt32) ++
-      Arm64.wBytes (Arm64.encStp64 2 Arm64.x29 Arm64.x30 Arm64.xsp 0) ++
-      Arm64.wBytes (Arm64.encStp64 2 Arm64.x19 Arm64.x20 Arm64.xsp 16) ++
-      Arm64.wBytes (Arm64.encStp64 2 Arm64.x21 Arm64.x22 Arm64.xsp 32) ++
-      Arm64.wBytes (Arm64.encStr64UOff Arm64.x23 Arm64.xsp 48) ++
-      Arm64.wBytes (Arm64.encAddSubImm true false Arm64.x29 Arm64.xsp 0) ++
-      Arm64.wBytes ((0xAA0003E0 : UInt32) ||| ((Arm64.x0 &&& 31).toUInt32 <<< 16) ||| (Arm64.x19 &&& 31).toUInt32) ++
-      (((List.range formals.length).map Arm64.abiArgReg).foldl
-        (fun acc ar => acc ++ Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))) []) ++
-      (formals.reverse.foldl (fun acc f =>
-        acc ++ Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++
-        Arm64.storeFromIntoVReg plan Arm64.x13 f) []) := by
-    unfold Arm64.emitPrologue Arm64.emitSubSp
-    have hPos : 0 < fn.blocks.size := by omega
-    simp only [hPos, ↓reduceIte, hParams, Option.getD_some, hfbLe]
-    rfl
-  rw [hProUnfold] at hBytes ⊢
-  simp only [List.append_assoc] at hBytes
-  -- Fixed 7-instruction prologue prefix: SUB sp, 3x STP, STR, MOV x29, MOV x19
-  obtain ⟨hF0, hB1⟩ := hBytes.head_wBytes
-  have hSt0 := step_arm_addSubImm_sp s0 0 true fb hfbLe hS0Err hS0Pc hF0
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s0) rfl)
-  rintro _ rfl
-  obtain ⟨he1, hp1, hpr1, hm1, hrg1⟩ := hSt0
-  have hSp1 : _root_.r (.GPR 31#5) (stepi s0) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg1 31#5, ite_eq_left rfl, hS0Sp]; rfl
-  have hAl1 := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp1
-  obtain ⟨hF1, hB2⟩ := (hB1.of_program_eq hpr1).head_wBytes
-  have hSt1 := step_arm_stp64_signed (stepi s0) 4 Arm64.x29 Arm64.x30 0 (Or.inl ⟨rfl, rfl, rfl⟩)
-    hAl1 he1 hp1 hF1
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi (stepi s0)) rfl)
-  rintro _ rfl
-  obtain ⟨he2, hp2, hpr2, hm2, hrg2⟩ := hSt1
-  have hSp2 : _root_.r (.GPR 31#5) (stepi (stepi s0)) = armStackTop - BitVec.ofNat 64 fb := by rw [hrg2 31#5, hSp1]
-  have hAl2 := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp2
-  obtain ⟨hF2, hB3⟩ := (hB2.of_program_eq hpr2).head_wBytes
-  have hSt2 := step_arm_stp64_signed _ 8 Arm64.x19 Arm64.x20 16 (Or.inr (Or.inl ⟨rfl, rfl, rfl⟩))
-    hAl2 he2 hp2 hF2
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi s0)))) rfl)
-  rintro _ rfl
-  obtain ⟨he3, hp3, hpr3, hm3, hrg3⟩ := hSt2
-  have hSp3 : _root_.r (.GPR 31#5) (stepi (stepi (stepi s0))) = armStackTop - BitVec.ofNat 64 fb := by rw [hrg3 31#5, hSp2]
-  have hAl3 := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp3
-  obtain ⟨hF3, hB4⟩ := (hB3.of_program_eq hpr3).head_wBytes
-  have hSt3 := step_arm_stp64_signed _ 12 Arm64.x21 Arm64.x22 32 (Or.inr (Or.inr ⟨rfl, rfl, rfl⟩))
-    hAl3 he3 hp3 hF3
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi (stepi s0))))) rfl)
-  rintro _ rfl
-  obtain ⟨he4, hp4, hpr4, hm4, hrg4⟩ := hSt3
-  have hSp4 : _root_.r (.GPR 31#5) (stepi (stepi (stepi (stepi s0)))) = armStackTop - BitVec.ofNat 64 fb := by rw [hrg4 31#5, hSp3]
-  have hAl4 := arm_sp_aligned_of_fb hfb16 hfbLe _ hSp4
-  obtain ⟨hF4, hB5⟩ := (hB4.of_program_eq hpr4).head_wBytes
-  have hSt4 := step_arm_str64UOff _ 16 Arm64.x23 Arm64.xsp 48 (by decide) (by decide) rfl (by decide)
-    (fun _ => hAl4) he4 hp4 hF4
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi (stepi (stepi s0)))))) rfl)
-  rintro _ rfl
-  obtain ⟨he5, hp5, hpr5, hm5, hrg5⟩ := hSt4
-  have hSp5 : _root_.r (.GPR 31#5) (stepi (stepi (stepi (stepi (stepi s0))))) = armStackTop - BitVec.ofNat 64 fb := by rw [hrg5 31#5, hSp4]
-  obtain ⟨hF5, hB6⟩ := (hB5.of_program_eq hpr5).head_wBytes
-  have hSt5 := step_arm_mov_x29_sp _ 20 he5 hp5 hF5
-  apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = (stepi (stepi (stepi (stepi (stepi (stepi s0))))))) rfl)
-  rintro _ rfl
-  obtain ⟨he6, hp6, hpr6, hm6, hrg6⟩ := hSt5
-  have hSp6 : _root_.r (.GPR 31#5) (stepi (stepi (stepi (stepi (stepi (stepi s0)))))) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg6 31#5, ite_eq_right (by decide), hSp5]
-  have hFp6 : _root_.r (.GPR 29#5) (stepi (stepi (stepi (stepi (stepi (stepi s0)))))) = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg6 29#5, ite_eq_left rfl, hSp5]
-  have hB7 := ((hB6.of_program_eq hpr6).append_right (by rfl))
-  have hMov19 := (hB6.of_program_eq hpr6).append_left (by rfl)
-  have hSt6 := step_arm_encMov64 _ 24 Arm64.x19 Arm64.x0 (by decide) (by decide) he6 hp6 hMov19
-  apply hSt6.trans
-  rintro s7 ⟨he7, hp7, hpr7, hm7, hrg7⟩
-  simp [Arm64.xsp] at hm5
-  simp only [show BitVec.ofNat 5 Arm64.x19.toNat = 19#5 from rfl] at hrg7
-  have hBaseNat : (armStackTop - BitVec.ofNat 64 fb).toNat = 0x20000 - fb := by
-    unfold armStackTop
-    rw [BitVec.toNat_sub_of_le]
-    · simp [Nat.mod_eq_of_lt (by omega : fb < 2 ^ 64)]
-    · rw [BitVec.le_def]; simp [Nat.mod_eq_of_lt (by omega : fb < 2 ^ 64)]; omega
-  have hSavedLr7 : (s7.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64 := by
-    rw [hm7, hm6, hm5, hm4, hm3, hm2]
-    have hD1 : (armStackTop - BitVec.ofNat 64 fb + 48#64).toNat = 0x20000 - fb + 48 := by
-      rw [BitVec.toNat_add, hBaseNat]; simp; omega
-    have hD2 : (armStackTop - BitVec.ofNat 64 fb + 32#64).toNat = 0x20000 - fb + 32 := by
-      rw [BitVec.toNat_add, hBaseNat]; simp; omega
-    have hD3 : (armStackTop - BitVec.ofNat 64 fb + 16#64).toNat = 0x20000 - fb + 16 := by
-      rw [BitVec.toNat_add, hBaseNat]; simp; omega
-    rw [hSp4, hSp3, hSp2, hSp1, BitVec.add_zero]
-    rw [mem_read_write_disjoint _ 8 16 _ _ _ (by decide) (by decide) (by rw [hD1]; omega) (by rw [hBaseNat]; omega) (Or.inr (by rw [hBaseNat, hD1]; omega))]
-    rw [mem_read_write_disjoint _ 16 16 _ _ _ (by decide) (by decide) (by rw [hD2]; omega) (by rw [hBaseNat]; omega) (Or.inr (by rw [hBaseNat, hD2]; omega))]
-    rw [mem_read_write_disjoint _ 16 16 _ _ _ (by decide) (by decide) (by rw [hD3]; omega) (by rw [hBaseNat]; omega) (Or.inr (by rw [hBaseNat, hD3]; omega))]
-    rw [(mem_read16_write16_pair _ _ _ _ (by rw [hBaseNat]; omega)).2]
-    change _root_.r (.GPR 30#5) (stepi s0) = _
-    rw [hrg1, ite_eq_right (by decide), hS0Lr]
-  have hArg7 : ∀ (k : Nat) (hk : k < args.length), k < 5 →
-      _root_.r (.GPR (BitVec.ofNat 5 (k + 1))) s7 = (args[k]'hk).toBitVec := by
-    intro k hk hk5
-    have hNe19 : BitVec.ofNat 5 (k + 1) ≠ 19#5 := by
-      intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : k + 1 < 32)] at this; omega
-    have hNe29 : BitVec.ofNat 5 (k + 1) ≠ 29#5 := by
-      intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : k + 1 < 32)] at this; omega
-    have hNe31 : BitVec.ofNat 5 (k + 1) ≠ 31#5 := by
-      intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : k + 1 < 32)] at this; omega
-    rw [hrg7 _ , ite_eq_right hNe19, hrg6 _, ite_eq_right hNe29, hrg5 _, hrg4 _, hrg3 _, hrg2 _, hrg1 _, ite_eq_right hNe31]
-    exact hS0Arg k hk hk5
-  have hSp7 : _root_.r (.GPR 31#5) s7 = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg7 31#5, ite_eq_right (by decide), hSp6]
-  have hFp7 : _root_.r (.GPR 29#5) s7 = armStackTop - BitVec.ofNat 64 fb := by
-    rw [hrg7 29#5, ite_eq_right (by decide), hFp6]
-  have hPr7 : s7.program = s0.program := hpr7.trans (hpr6.trans (hpr5.trans (hpr4.trans (hpr3.trans (hpr2.trans hpr1)))))
-  have hBy7 := hB7.of_program_eq hpr7
-  -- Phase 2: Push `args[0..k-1]` (`k = formals.length ≤ 5`) via `STP abiArgReg(i), abiArgReg(i), [SP, #-16]!`
-  have hFoldPushEq : ∀ (xs : List Arm64.AReg) (init : List UInt8),
-      xs.foldl (fun acc ar => acc ++ Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))) init =
-        init ++ xs.flatMap (fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))) := by
-    intro xs
-    induction xs with
-    | nil => intro init; simp
-    | cons x tl ih => intro init; simp [List.foldl_cons, ih, List.append_assoc]
-  have hFoldPopEq : ∀ (fs : List VReg) (init : List UInt8),
-      fs.foldl (fun acc f => acc ++ Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++
-          Arm64.storeFromIntoVReg plan Arm64.x13 f) init =
-        init ++ fs.flatMap (fun f => Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++
-          Arm64.storeFromIntoVReg plan Arm64.x13 f) := by
-    intro fs
-    induction fs with
-    | nil => intro init; simp
-    | cons f tl ih => intro init; rw [List.foldl_cons, ih, List.flatMap_cons]; simp only [List.append_assoc]
-  let pushBytes := ((List.range formals.length).map Arm64.abiArgReg).flatMap
-    (fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16)))
-  let popBytes := formals.reverse.flatMap
-    (fun f => Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++
-      Arm64.storeFromIntoVReg plan Arm64.x13 f)
-  have hPushLen4 : pushBytes.length % 4 = 0 := by
-    have hLen : ∀ (xs : List Arm64.AReg),
-        (xs.flatMap fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))).length = 4 * xs.length := by
-      intro xs; induction xs with
-      | nil => rfl
-      | cons x tl ih => rw [List.flatMap_cons, List.length_append, ih]; simp [Arm64.wBytes]; omega
-    rw [hLen]; omega
-  rw [hFoldPushEq, hFoldPopEq, List.nil_append, List.nil_append]
-  have hPop := hFoldPopEq formals.reverse []
-  simp only [List.append_assoc] at hPop
-  rw [hFoldPushEq, hPop, List.nil_append, List.nil_append] at hBy7
-  change ArmBytesAt s7 28 (pushBytes ++ popBytes) at hBy7
-  -- Induction on prefix of pushed args `0 .. m` (`m ≤ formals.length`)
-  have hPushLoop : ∀ (m : Nat) (hm : m ≤ formals.length),
-      Arm64Reach s7 fun sm =>
-        read_err sm = .None ∧
-        read_pc sm = BitVec.ofNat 64 (28 + 4 * m) ∧
-        sm.program = s0.program ∧
-        _root_.r (.GPR 31#5) sm = armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * m) ∧
-        _root_.r (.GPR 29#5) sm = armStackTop - BitVec.ofNat 64 fb ∧
-        (sm.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64 ∧
-        (∀ (k : Nat) (hk : k < args.length), k < 5 → _root_.r (.GPR (BitVec.ofNat 5 (k + 1))) sm = (args[k]'hk).toBitVec) ∧
-        (∀ (j : Nat) (hj : j < m),
-          (sm.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (j + 1)))).extractLsb' 0 64 =
-            (args[j]'(by omega)).toBitVec) := by
-    intro m
-    induction m with
-    | zero =>
-      intro _
-      refine Arm64Reach.refl ⟨he7, ?_, hPr7, by simpa using hSp7, hFp7, hSavedLr7, hArg7, fun _ hj => nomatch hj⟩
-      exact hp7
-    | succ m' ih =>
-      intro hm
-      have hPrev := ih (by omega)
-      apply hPrev.trans
-      rintro sm ⟨hem, hpm, hprm, hspm, hfpm, hlrm, hargm, hstkm⟩
-      have hAlM : CheckSPAlignment sm := by
-        unfold CheckSPAlignment; simp only [read_gpr, hspm, BitVec.setWidth_eq, Aligned]
-        apply BitVec.eq_of_toNat_eq
-        have hSub : (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * m')).toNat = 0x20000 - fb - 16 * m' := by
-          rw [BitVec.toNat_sub_of_le]
-          · rw [hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * m' < 2 ^ 64)]
-          · rw [BitVec.le_def, hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * m' < 2 ^ 64)]; omega
-        simp only [BitVec.extractLsb', Nat.shiftRight_zero]
-        rw [hSub]; simp; omega
-      have hFetchM : fetch_inst (BitVec.ofNat 64 (28 + 4 * m')) sm =
-          some (Arm64.encStp64 3 (Arm64.abiArgReg m') (Arm64.abiArgReg m') Arm64.xsp (-16)).toBitVec := by
-        have hByM := (hBy7.append_left hPushLen4).of_program_eq (hprm.trans hPr7.symm)
-        have hTake : pushBytes =
-            ((List.range m').map Arm64.abiArgReg).flatMap (fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))) ++
-            (Arm64.wBytes (Arm64.encStp64 3 (Arm64.abiArgReg m') (Arm64.abiArgReg m') Arm64.xsp (-16)) ++
-            ((List.range' (m' + 1) (formals.length - (m' + 1))).map Arm64.abiArgReg).flatMap
-              (fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16)))) := by
-          have hSplit : List.range formals.length = List.range m' ++ m' :: List.range' (m' + 1) (formals.length - (m' + 1)) := by
-            rw [List.range_eq_range', List.range_eq_range']
-            have h := List.range'_append_1 (s := 0) (m := m') (n := formals.length - (m' + 1) + 1)
-            rw [show m' + (formals.length - (m' + 1) + 1) = formals.length by omega,
-              Nat.zero_add, List.range'_succ] at h
-            exact h.symm
-          simp only [pushBytes, hSplit, List.map_append, List.map_cons, List.flatMap_append, List.flatMap_cons]
-        have hPrefLen : (((List.range m').map Arm64.abiArgReg).flatMap
-            (fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16)))).length = 4 * m' := by
-          have hLen : ∀ (xs : List Arm64.AReg),
-              (xs.flatMap fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))).length = 4 * xs.length := by
-            intro xs; induction xs with
-            | nil => rfl
-            | cons x tl ihL => rw [List.flatMap_cons, List.length_append, ihL]; simp [Arm64.wBytes]; omega
-          simp [hLen]
-        rw [hTake] at hByM
-        have hR := hByM.append_right (by rw [hPrefLen]; omega)
-        rw [hPrefLen] at hR
-        exact hR.head_wBytes.1
-      have hArLt : (Arm64.abiArgReg m').toNat = m' + 1 := by
-        unfold Arm64.abiArgReg
-        rw [Nat.mod_eq_of_lt (by omega : m' < 7), Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-        omega
-      have hStepM := step_arm_stp64_pre16 sm (28 + 4 * m') (Arm64.abiArgReg m') (by omega)
-        hAlM hem hpm hFetchM
-      apply Arm64Reach.one
-      obtain ⟨he', hp', hpr', hm', hrg'⟩ := hStepM
-      have hSpSub : armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * m') - 16#64 =
-          armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (m' + 1)) := by
-        rw [BitVec.sub_sub, ← BitVec.ofNat_add]; congr 1
-      have hSlotNat : ∀ j : Nat, j ≤ 5 →
-          (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * j)).toNat = 0x20000 - fb - 16 * j := by
-        intro j hj
-        rw [BitVec.toNat_sub_of_le]
-        · rw [hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * j < 2 ^ 64)]
-        · rw [BitVec.le_def, hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * j < 2 ^ 64)]; omega
-      rw [hspm, hSpSub] at hm'
-      refine ⟨he', by rw [hp']; congr 1, hpr'.trans hprm,
-              by rw [hrg' 31#5, ite_eq_left rfl, hspm, hSpSub],
-              by rw [hrg' 29#5, ite_eq_right (by decide), hfpm], ?_, ?_, ?_⟩
-      · rw [hm', mem_read_write_disjoint _ 16 16 _ _ _ (by decide) (by decide)
-            (by rw [hSlotNat (m' + 1) (by omega)]; omega)
-            (by rw [hBaseNat]; omega)
-            (Or.inl (by rw [hSlotNat (m' + 1) (by omega), hBaseNat]; omega)), hlrm]
-      · intro k hk hk5
-        have hNe31 : BitVec.ofNat 5 (k + 1) ≠ 31#5 := by
-          intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : k + 1 < 32)] at this; omega
-        rw [hrg' _, ite_eq_right hNe31]; exact hargm k hk hk5
-      · intro j hj
-        by_cases hjm : j = m'
-        · subst hjm
-          rw [hm', (mem_read16_write16_pair _ _ _ _ (by rw [hSlotNat (j + 1) (by omega)]; omega)).1, hArLt]
-          exact hargm j (by omega) (by omega)
-        · have hjlt : j < m' := by omega
-          rw [hm', mem_read_write_disjoint _ 16 16 _ _ _ (by decide) (by decide)
-              (by rw [hSlotNat (m' + 1) (by omega)]; omega)
-              (by rw [hSlotNat (j + 1) (by omega)]; omega)
-              (Or.inl (by rw [hSlotNat (m' + 1) (by omega), hSlotNat (j + 1) (by omega)]; omega))]
-          exact hstkm j hjlt
-  -- Run the push loop for `m = formals.length`
-  have hAfterPush := hPushLoop formals.length (Nat.le_refl _)
-  apply hAfterPush.trans
-  rintro sPushed ⟨heP, hpP, hprP, hspP, hfpP, hlrP, _, hstkP⟩
-  -- Phase 3: Pop `formals.reverse` from `[SP]` into their `plan` locations!
-  have hPopLoop : ∀ (rem : List VReg) (done : List (VReg × UInt64)) (pcCur : Nat) (sCur : ArmState),
-      ∀ (_hLen : rem.length ≤ formals.length),
-      rem.reverse = formals.take rem.length →
-      done = (formals.zip args).drop rem.length →
-      read_err sCur = .None →
-      read_pc sCur = BitVec.ofNat 64 pcCur →
-      sCur.program = s0.program →
-      _root_.r (.GPR 31#5) sCur = armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * rem.length) →
-      _root_.r (.GPR 29#5) sCur = armStackTop - BitVec.ofNat 64 fb →
-      (sCur.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64 →
-      (∀ (j : Nat) (hj : j < rem.length),
-        (sCur.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (j + 1)))).extractLsb' 0 64 =
-          (args[j]'(by omega)).toBitVec) →
-      (∀ p ∈ done, plan.locOf p.1 ≠ .erased → locValArm64 plan sCur p.1 = some p.2.toBitVec) →
-      ArmBytesAt sCur pcCur (rem.flatMap fun f =>
-        Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++ Arm64.storeFromIntoVReg plan Arm64.x13 f) →
-      Arm64Reach sCur fun sEnd =>
-        read_err sEnd = .None ∧
-        read_pc sEnd = BitVec.ofNat 64 (pcCur + (rem.flatMap fun f =>
-          Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++ Arm64.storeFromIntoVReg plan Arm64.x13 f).length) ∧
-        sEnd.program = s0.program ∧
-        _root_.r (.GPR 31#5) sEnd = armStackTop - BitVec.ofNat 64 fb ∧
-        _root_.r (.GPR 29#5) sEnd = armStackTop - BitVec.ofNat 64 fb ∧
-        (sEnd.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64 ∧
-        (∀ p ∈ formals.zip args, plan.locOf p.1 ≠ .erased → locValArm64 plan sEnd p.1 = some p.2.toBitVec) := by
-    intro rem
-    induction rem with
-    | nil =>
-      intro done pcCur sCur _ _ hDone heC hpC hprC hspC hfpC hlrC _ hDoneLoc _
-      refine Arm64Reach.refl ⟨heC, by simpa using hpC, hprC, by simpa using hspC, hfpC, hlrC, ?_⟩
-      intro p hp hne
-      have hpInDone : p ∈ done := by simpa [hDone] using hp
-      exact hDoneLoc p hpInDone hne
-    | cons f rest ih =>
-      intro done pcCur sCur hLenLe hTake hDone heC hpC hprC hspC hfpC hlrC hStk hDoneLoc hByRem
-      have hRestLt : rest.length < formals.length := hLenLe
-      have hAlC : CheckSPAlignment sCur := by
-        unfold CheckSPAlignment; simp only [read_gpr, hspC, BitVec.setWidth_eq, Aligned, List.length_cons]
-        apply BitVec.eq_of_toNat_eq
-        have hSub : (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (rest.length + 1))).toNat =
-            0x20000 - fb - 16 * (rest.length + 1) := by
-          rw [BitVec.toNat_sub_of_le]
-          · rw [hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * (rest.length + 1) < 2 ^ 64)]
-          · rw [BitVec.le_def, hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * (rest.length + 1) < 2 ^ 64)]; omega
-        simp only [BitVec.extractLsb', Nat.shiftRight_zero]
-        rw [hSub]; simp; omega
-      simp only [List.flatMap_cons, List.append_assoc] at hByRem ⊢
-      obtain ⟨hFetchLdp, hByAfterLdp⟩ := hByRem.head_wBytes
-      have hLdp := step_arm_ldp64_post16 sCur pcCur hAlC heC hpC hFetchLdp
-      apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi sCur) rfl)
-      rintro _ rfl
-      obtain ⟨he1, hp1, hpr1, hm1, hrg1⟩ := hLdp
-      have hSp1 : _root_.r (.GPR 31#5) (stepi sCur) = armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * rest.length) := by
-        rw [hrg1 31#5, ite_eq_left rfl, hspC, List.length_cons]
-        have hAdd16 : armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (rest.length + 1)) + 16#64 =
-            armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * rest.length) := by
-          have : BitVec.ofNat 64 (16 * (rest.length + 1)) = BitVec.ofNat 64 (16 * rest.length) + 16#64 := by
-            rw [← BitVec.ofNat_add]; congr 1
-          rw [this, ← BitVec.sub_sub, BitVec.sub_add_cancel]
-        exact hAdd16
-      have hFp1 : _root_.r (.GPR 29#5) (stepi sCur) = armStackTop - BitVec.ofNat 64 fb := by
-        rw [hrg1 29#5, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), hfpC]
-      have hX13 : _root_.r (.GPR 13#5) (stepi sCur) = (args[rest.length]'(by simp at hLenLe; omega)).toBitVec := by
-        rw [hrg1 13#5, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left rfl, hspC, List.length_cons]
-        exact hStk rest.length (by simp)
-      have hStLen4 := arm_storeFromIntoVReg_len4 plan Arm64.x13 f (by have hloc := hScalar f; cases heq : plan.locOf f <;> simp [heq] at hloc ⊢ <;> assumption)
-      have hByStore := (hByAfterLdp.of_program_eq hpr1).append_left hStLen4
-      have hStoreStep : Arm64Reach (stepi sCur) fun s2 =>
-          read_err s2 = .None ∧
-          read_pc s2 = BitVec.ofNat 64 (pcCur + 4 + (Arm64.storeFromIntoVReg plan Arm64.x13 f).length) ∧
-          s2.program = s0.program ∧
-          _root_.r (.GPR 31#5) s2 = armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * rest.length) ∧
-          _root_.r (.GPR 29#5) s2 = armStackTop - BitVec.ofNat 64 fb ∧
-          (s2.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb)).extractLsb' 64 64 = 0x100#64 ∧
-          (∀ (j : Nat) (hj : j < rest.length),
-            (s2.mem.read_bytes 16 (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (j + 1)))).extractLsb' 0 64 =
-              (args[j]'(by simp at hLenLe; omega)).toBitVec) ∧
-          (plan.locOf f ≠ .erased → locValArm64 plan s2 f = some (args[rest.length]'(by simp at hLenLe; omega)).toBitVec) ∧
-          (∀ r' : VReg, plan.locOf r' ≠ plan.locOf f → locValArm64 plan s2 r' = locValArm64 plan sCur r') := by
-        have hPresLdp : ∀ r' : VReg, locValArm64 plan (stepi sCur) r' = locValArm64 plan sCur r' := by
-          intro r'
-          unfold locValArm64
-          cases hr' : plan.locOf r' with
-          | physGpr p' =>
-            have hns := arm_physGprOf_ne_scratch p'
-            have hlt := arm_physGprOf_lt_31 p'
-            have hNe31 : BitVec.ofNat 5 (Arm64.physGprOf p').toNat ≠ 31#5 := by
-              intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p').toNat < 32)] at this; omega
-            have hNe14 : BitVec.ofNat 5 (Arm64.physGprOf p').toNat ≠ 14#5 := by
-              intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p').toNat < 32)] at this
-              exact hns.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this))
-            have hNe13 : BitVec.ofNat 5 (Arm64.physGprOf p').toNat ≠ 13#5 := by
-              intro h; have := congrArg BitVec.toNat h; simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p').toNat < 32)] at this
-              exact hns.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this))
-            simp [hrg1 _, hNe31, hNe14, hNe13]
-          | spill _ => simp [hm1, hFp1, hfpC]
-          | _ => rfl
-        have hFB := hScalar f
-        unfold Arm64.storeFromIntoVReg at hByStore ⊢
-        cases hf : plan.locOf f with
-        | erased =>
-          rw [hf] at hByStore
-          exact Arm64Reach.refl ⟨he1, by simpa using hp1, hpr1.trans hprC, hSp1, hFp1,
-            by rw [hm1, hlrC], fun j hj => by rw [hm1]; exact hStk j (by simp; omega),
-            fun hne => absurd rfl hne, fun r' _ => hPresLdp r'⟩
-        | physGpr pF =>
-          rw [hf] at hFB hByStore
-          have hSt := step_arm_encMov64 (stepi sCur) (pcCur + 4) (Arm64.physGprOf pF) Arm64.x13
-            (arm_physGprOf_lt_31 pF) (by decide) he1 hp1 hByStore
-          apply hSt.mono
-          rintro s2 ⟨he2, hp2, hpr2, hm2, hrg2⟩
-          have hNe := arm_physGprOf_ne_scratch pF
-          have hNe31 : (31#5 : BitVec 5) ≠ BitVec.ofNat 5 (Arm64.physGprOf pF).toNat := by
-            intro hc; have := congrArg BitVec.toNat hc
-            simp [Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 pF; omega : (Arm64.physGprOf pF).toNat < 32)] at this
-            have := arm_physGprOf_lt_31 pF; omega
-          have hNe29 : (29#5 : BitVec 5) ≠ BitVec.ofNat 5 (Arm64.physGprOf pF).toNat := by
-            intro hc; have := congrArg BitVec.toNat hc
-            simp [Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 pF; omega : (Arm64.physGprOf pF).toNat < 32)] at this
-            exact hNe.2.2.2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this.symm))
-          have hpLt : pF < 16 := by rw [UInt8.lt_iff_toNat_lt]; exact hFB
-          refine ⟨he2, hp2, hpr2.trans (hpr1.trans hprC),
-                  by rw [hrg2 31#5, ite_eq_right hNe31, hSp1], by rw [hrg2 29#5, ite_eq_right hNe29, hFp1],
-                  by rw [hm2, hm1, hlrC], fun j hj => by rw [hm2, hm1]; exact hStk j (by simp; omega),
-                  fun _ => by unfold locValArm64; simp only [hf, hpLt, ↓reduceIte, hrg2]; exact congrArg some hX13, ?_⟩
-          intro r' hne
-          rw [← hPresLdp r']
-          have hB' := hScalar r'
-          unfold locValArm64
-          cases hr' : plan.locOf r' with
-          | physGpr p' =>
-            rw [hr'] at hne hB'
-            have hpNe : p' ≠ pF := fun h => hne (by rw [h])
-            have hRegNe : BitVec.ofNat 5 (Arm64.physGprOf p').toNat ≠ BitVec.ofNat 5 (Arm64.physGprOf pF).toNat := by
-              intro hc; have := congrArg BitVec.toNat hc
-              simp [Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 p'; omega : (Arm64.physGprOf p').toNat < 32),
-                    Nat.mod_eq_of_lt (by have := arm_physGprOf_lt_31 pF; omega : (Arm64.physGprOf pF).toNat < 32)] at this
-              exact hpNe (arm_physGprOf_inj hB' hFB (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this)))
-            simp [hrg2 _, hRegNe]
-          | spill _ => simp [hm2, hrg2 29#5, hNe29]
-          | _ => rfl
-        | spill slF =>
-          rw [hf] at hFB hByStore
-          obtain ⟨hslLt, hslFb⟩ := hFB
-          have hDiv : Arm64.spillByteOff slF % 8 = 0 := by unfold Arm64.spillByteOff; omega
-          have hK : Arm64.spillByteOff slF / 8 < 4096 := by unfold Arm64.spillByteOff; omega
-          have hSt := step_arm_str64UOff (stepi sCur) (pcCur + 4) Arm64.x13 Arm64.x29 (Arm64.spillByteOff slF)
-            (by decide) (by decide) hDiv hK (fun hc => by cases hc) he1 hp1 hByStore.single_wBytes
-          apply Arm64Reach.one
-          obtain ⟨he2, hp2, hpr2, hm2, hrg2⟩ := hSt
-          have hAddrNat : (armStackTop - BitVec.ofNat 64 fb + BitVec.ofNat 64 (Arm64.spillByteOff slF)).toNat =
-              0x20000 - fb + Arm64.spillByteOff slF := by
-            rw [BitVec.toNat_add, hBaseNat, BitVec.toNat_ofNat,
-                Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega : Arm64.spillByteOff slF < 2 ^ 64),
-                Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega)]
-          change (stepi (stepi sCur)).mem = (stepi sCur).mem.write_bytes 8
-            (_root_.r (.GPR 29#5) (stepi sCur) + BitVec.ofNat 64 (Arm64.spillByteOff slF))
-            (_root_.r (.GPR 13#5) (stepi sCur)) at hm2
-          rw [hFp1] at hm2
-          refine ⟨he2, by simpa [Arm64.wBytes] using hp2, hpr2.trans (hpr1.trans hprC),
-                  by rw [hrg2 31#5, hSp1], by rw [hrg2 29#5, hFp1], ?_, ?_, ?_, ?_⟩
-          · rw [hm2, mem_read_write_disjoint _ 8 16 _ _ _ (by decide) (by decide)
-                (by rw [hAddrNat]; unfold Arm64.spillByteOff; omega)
-                (by rw [hBaseNat]; omega)
-                (Or.inr (by rw [hBaseNat, hAddrNat]; unfold Arm64.spillByteOff; omega)), hm1, hlrC]
-          · intro j hj
-            have hSlotNat : (armStackTop - BitVec.ofNat 64 fb - BitVec.ofNat 64 (16 * (j + 1))).toNat =
-                0x20000 - fb - 16 * (j + 1) := by
-              rw [BitVec.toNat_sub_of_le]
-              · rw [hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * (j + 1) < 2 ^ 64)]
-              · rw [BitVec.le_def, hBaseNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 16 * (j + 1) < 2 ^ 64)]; simp at hLenLe; omega
-            rw [hm2, mem_read_write_disjoint _ 8 16 _ _ _ (by decide) (by decide)
-                (by rw [hAddrNat]; unfold Arm64.spillByteOff; omega)
-                (by rw [hSlotNat]; simp at hLenLe; omega)
-                (Or.inr (by rw [hSlotNat, hAddrNat]; unfold Arm64.spillByteOff; simp at hLenLe; omega)), hm1]
-            exact hStk j (by simp; omega)
-          · intro _
-            unfold locValArm64
-            simp only [hf, hslLt, ↓reduceIte]
-            rw [hrg2 29#5, hFp1, hm2, mem_read8_write8_same _ _ _ (by rw [hAddrNat]; unfold Arm64.spillByteOff; omega), hX13]
-          · intro r' hne
-            rw [← hPresLdp r']
-            have hB' := hScalar r'
-            unfold locValArm64
-            cases hr' : plan.locOf r' with
-            | physGpr _ => simp [hrg2]
-            | spill sl' =>
-              rw [hr'] at hne hB'
-              by_cases hsl' : sl' < plan.numSpills
-              · simp only [hsl', ↓reduceIte, hrg2 29#5, hFp1, hm2]
-                have hslNe : sl'.toNat ≠ slF.toNat := fun h => hne (by
-                  have : sl' = slF := UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h); rw [this])
-                have hAddr' : (armStackTop - BitVec.ofNat 64 fb + BitVec.ofNat 64 (Arm64.spillByteOff sl')).toNat =
-                    0x20000 - fb + Arm64.spillByteOff sl' := by
-                  rw [BitVec.toNat_add, hBaseNat, BitVec.toNat_ofNat,
-                      Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega : Arm64.spillByteOff sl' < 2 ^ 64),
-                      Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega)]
-                exact congrArg some (mem_read_write_disjoint _ 8 8 _ _ _ (by decide) (by decide)
-                  (by rw [hAddrNat]; unfold Arm64.spillByteOff; omega)
-                  (by rw [hAddr']; unfold Arm64.spillByteOff; omega)
-                  (by rw [hAddrNat, hAddr']; unfold Arm64.spillByteOff; omega))
-              · simp [hsl']
-            | _ => rfl
-        | physSimd _ => rw [hf] at hFB; cases hFB
-        | spill128 _ => rw [hf] at hFB; cases hFB
-      apply hStoreStep.trans
-      rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, hstk2, hf2, hoth2⟩
-      have hRestLen : rest.length < formals.length := by simp at hLenLe; omega
-      have hfEq : formals[rest.length]'hRestLen = f := by
-        have hRev := congrArg List.getLast? hTake
-        rw [List.reverse_cons, List.length_cons, List.take_succ_eq_append_getElem hRestLen] at hRev
-        have hg (xs : List VReg) (y : VReg) : (xs ++ [y]).getLast? = some y := by simp
-        rw [hg, hg] at hRev
-        exact Option.some.inj hRev.symm
-      have hTake' : rest.reverse = formals.take rest.length := by
-        have h1 : rest.reverse ++ [f] = formals.take rest.length ++ [formals[rest.length]'hRestLen] := by
-          rw [← List.reverse_cons, hTake, List.length_cons, List.take_succ_eq_append_getElem hRestLen]
-        rw [hfEq] at h1
-        exact List.append_inj_left' h1 rfl
-      have hDone' : (f, args[rest.length]'(by omega)) :: done = (formals.zip args).drop rest.length := by
-        rw [hDone, List.length_cons]
-        have hltZ : rest.length < (formals.zip args).length := by simp [hArgsLen]; omega
-        rw [List.drop_eq_getElem_cons hltZ]
-        simp [List.getElem_zip, hfEq]
-      have hDoneLoc' : ∀ p ∈ (f, args[rest.length]'(by omega)) :: done,
-          plan.locOf p.1 ≠ .erased → locValArm64 plan s2 p.1 = some p.2.toBitVec := by
-        intro p hp hneP
-        rcases List.mem_cons.mp hp with rfl | hpOld
-        · exact hf2 hneP
-        · have hMemDrop : p ∈ (formals.zip args).drop (rest.length + 1) := by
-            simpa [hDone] using hpOld
-          obtain ⟨j, hjLt, hjEq⟩ := List.mem_iff_getElem.mp hMemDrop
-          have hjTot : rest.length + 1 + j < formals.length := by
-            simp only [List.length_drop, List.length_zip, hArgsLen, Nat.min_self] at hjLt; omega
-          have hp1Eq : p.1 = formals[rest.length + 1 + j]'hjTot := by
-            have h1 := congrArg Prod.fst hjEq
-            simp [List.getElem_drop, List.getElem_zip] at h1
-            exact h1.symm
-          have hPNeF : p.1 ≠ f := by
-            rw [hp1Eq, ← hfEq]
-            exact Ne.symm (List.pairwise_iff_getElem.mp hNodup _ _ hRestLen hjTot (by omega))
-          have hPInF : p.1 ∈ formals := by rw [hp1Eq]; exact List.getElem_mem hjTot
-          have hFInF : f ∈ formals := by rw [← hfEq]; exact List.getElem_mem hRestLen
-          have hLocNe : plan.locOf p.1 ≠ plan.locOf f :=
-            noDupLocs_map_ne hNoAlias (mem_joinRegs.mpr (Or.inr hPInF)) (mem_joinRegs.mpr (Or.inr hFInF)) hPNeF hneP
-          rw [hoth2 p.1 hLocNe]
-          exact hDoneLoc p hpOld hneP
-      have hByNext : ArmBytesAt s2 (pcCur + 4 + (Arm64.storeFromIntoVReg plan Arm64.x13 f).length)
-          (rest.flatMap fun f =>
-            Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++ Arm64.storeFromIntoVReg plan Arm64.x13 f) :=
-        ((hByAfterLdp.of_program_eq hpr1).append_right hStLen4).of_program_eq (hpr2.trans (hpr1.trans hprC).symm)
-      have hRec := ih ((f, args[rest.length]'(by omega)) :: done)
-        (pcCur + 4 + (Arm64.storeFromIntoVReg plan Arm64.x13 f).length) s2
-        (by omega) hTake' hDone' he2 hp2 hpr2 hsp2 hfp2 hlr2 hstk2 hDoneLoc' hByNext
-      apply hRec.mono
-      rintro sEnd ⟨heE, hpE, hprE, hspE, hfpE, hlrE, hAllE⟩
-      refine ⟨heE, ?_, hprE, hspE, hfpE, hlrE, hAllE⟩
-      rw [hpE, List.length_append, List.length_append, show (Arm64.wBytes _).length = 4 from rfl]
-      simp only [Nat.add_assoc]
-  -- Instantiate `hPopLoop` with `rem = formals.reverse`, `done = []`
-  have hPushLen : pushBytes.length = 4 * formals.length := by
-    have hLen : ∀ (xs : List Arm64.AReg),
-        (xs.flatMap fun ar => Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))).length = 4 * xs.length := by
-      intro xs; induction xs with
-      | nil => rfl
-      | cons x tl ihL => rw [List.flatMap_cons, List.length_append, ihL]; simp [Arm64.wBytes]; omega
-    simp [pushBytes, hLen]
-  have hByPop : ArmBytesAt sPushed (28 + 4 * formals.length) popBytes := by
-    have hR := (hBy7.append_right hPushLen4).of_program_eq (hprP.trans hPr7.symm)
-    simpa [hPushLen] using hR
-  have hDoneNil : ([] : List (VReg × UInt64)) = (formals.zip args).drop formals.reverse.length := by
-    simp [hArgsLen]
-  have hFinalPop := hPopLoop formals.reverse [] (28 + 4 * formals.length) sPushed
-    (by simp) (by simp) hDoneNil heP hpP hprP (by simpa using hspP) hfpP hlrP
-    (by simpa using hstkP) (fun _ hp => nomatch hp) hByPop
+  have hF : entryFormals fn = formals := by
+    simp only [entryFormals, show fn.blocks.size > 0 by omega, ↓reduceIte, hParams, Option.getD_some]
+  have ha : (Arm64.frameSetup fn plan false).length % 4 = 0 := by
+    simp only [Arm64.frameSetup, leaf_frame hc ht, ht, Bool.and_false, Bool.false_eq_true,
+      ↓reduceIte, List.append_nil, List.length_append, (save_lengths _).1]
+    split <;> split <;> simp only [Arm64.emitSubSp, hfbLe, ↓reduceIte, List.length_nil,
+      show (Arm64.encMov64 Arm64.x29 Arm64.xsp).length = 4 from rfl,
+      Arm64.wBytes, List.length_cons] <;> omega
+  rw [Arm64.emitPrologue, Arm64.incoming, hF] at hBytes ⊢
+  apply (setup_steps hc ht hfbLe hS0Err hS0Pc hS0Sp (hBytes.append_left ha)).trans
+  rintro t ⟨err,pc,prog,sp,fp,keep⟩
+  have inv : EntryInv plan fb t (Arm64.initialOrigins plan) (Arm64.frameSetup fn plan false).length t := by
+    refine ⟨err,pc,rfl,sp,fp,(keep _ (by decide) (by decide)).trans hS0Lr, fun _ => rfl, ?_⟩
+    intro v j _ orig
+    have b := hScalar v
+    cases eq : plan.locOf v <;> simp [Arm64.initialOrigins, locValArm64, eq] at orig b ⊢
+    rw [orig]; exact ⟨by simpa [UInt8.lt_iff_toNat_lt] using b, rfl⟩
+  have tail := (hBytes.append_right ha).of_program_eq prog
+  rw [Nat.zero_add] at tail
+  simp only [Arm64.entryValid, Bool.and_eq_true] at hValid
+  apply (entry_steps small hScalar _ hValid.1.2 inv tail).mono
+  intro t' hout
   have hBindAt : ∀ (pairs : List (VReg × UInt64)) (init : Array UInt64),
       (pairs.map Prod.fst).Nodup →
       ∀ p ∈ pairs, p.1.toNat < init.size →
@@ -3961,19 +3615,8 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
         rw [hPresNotMem tl (wrRegAt init f0 v0) f0 hNotIn]
         exact array_getElem?_wrRegAt_self init f0 v0 hpLt
       · exact ihB (wrRegAt init f0 v0) hndTl p hpTl (by rw [wrRegAt_size]; exact hpLt)
-  apply hFinalPop.mono
-  rintro sEnd ⟨heE, hpE, hprE, hspE, hfpE, hlrE, hAllE⟩
-  have hProLen : 28 + 4 * formals.length + popBytes.length =
-      (Arm64.wBytes (Arm64.encAddSubImm true true Arm64.xsp Arm64.xsp fb.toUInt32) ++
-       Arm64.wBytes (Arm64.encStp64 2 Arm64.x29 Arm64.x30 Arm64.xsp 0) ++
-       Arm64.wBytes (Arm64.encStp64 2 Arm64.x19 Arm64.x20 Arm64.xsp 16) ++
-       Arm64.wBytes (Arm64.encStp64 2 Arm64.x21 Arm64.x22 Arm64.xsp 32) ++
-       Arm64.wBytes (Arm64.encStr64UOff Arm64.x23 Arm64.xsp 48) ++
-       Arm64.wBytes (Arm64.encAddSubImm true false Arm64.x29 Arm64.xsp 0) ++
-       Arm64.wBytes ((0xAA0003E0 : UInt32) ||| ((Arm64.x0 &&& 31).toUInt32 <<< 16) ||| (Arm64.x19 &&& 31).toUInt32) ++
-       pushBytes ++ popBytes).length := by
-    simp [Arm64.wBytes, hPushLen]; omega
-  refine ⟨hprE, heE, by rw [hpE, hProLen], hspE, hfpE, hlrE, ?_⟩
+  refine ⟨hout.prog.trans prog, hout.err, by rw [List.length_append]; exact hout.pcEq,
+    hout.sp, hout.fp, hout.lr, ?_⟩
   intro r hr
   obtain ⟨hRInF, hRNeE, hRLt⟩ := hEntrySub r hr
   obtain ⟨i, hi, hiEq⟩ := List.mem_iff_getElem.mp hRInF
@@ -3983,9 +3626,22 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
       simp [List.getElem_zip, hiEq]
     rw [← hg]; exact List.getElem_mem hltZ
   have hMapFst : (formals.zip args).map Prod.fst = formals := List.map_fst_zip (by omega)
-  refine ⟨(args[i]'(by omega)).toBitVec, ?_, hAllE _ hpMem hRNeE⟩
-  exact hBindAt (formals.zip args) (Array.replicate fn.numRegs.toNat 0)
-    (by rw [hMapFst]; exact hNodup) _ hpMem (by simpa using hRLt)
+  have hzi : (r,i) ∈ formals.zipIdx := by
+    have hi' : i < formals.zipIdx.length := by simpa using hi
+    have he : formals.zipIdx[i]'hi' = (r,i) := by simp [List.getElem_zipIdx, hiEq]
+    rw [← he]; exact List.getElem_mem hi'
+  have orig := List.all_eq_true.mp hValid.2 _ hzi
+  simp only [Bool.or_eq_true, beq_iff_eq, hRNeE, false_or] at orig
+  have no : ∀ j : BitVec 5, 5 < j.toNat → BitVec.ofNat 5 (i+1) ≠ j := by
+    intro j hj eq
+    have n := congrArg BitVec.toNat eq
+    simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : i+1 < 2^5)] at n
+    omega
+  refine ⟨(args[i]'(by omega)).toBitVec, ?_, ?_⟩
+  · exact hBindAt (formals.zip args) (Array.replicate fn.numRegs.toNat 0)
+      (by rw [hMapFst]; exact hNodup) _ hpMem (by simpa using hRLt)
+  · rw [hout.locs r _ hRNeE orig, keep _ (no _ (by decide)) (no _ (by decide)),
+      hS0Arg i (by omega) (by omega)]
 
 /-! ### 2d. End-to-End Universal ARM64 Straight-Line Theorem -/
 
@@ -4279,8 +3935,8 @@ private theorem emitBodySlotsBytes_align {body : Nat → SinterSlot → Option (
 
 private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : SinterFunc} {plan : AllocPlan} {code : ByteArray}
     {bodySlots : List SinterSlot} {valReg tok : VReg} {bodyBytes termBytes : List UInt8}
-    (hBlks : fn.blocks.size = 1)
-    (hParamsLen : ((fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []).length ≤ 5)
+    (hc : hasCalls fn = false) (ht : usesTable fn = false)
+    (hValid : Arm64.entryValid plan (entryFormals fn) = true)
     (hLen : bodySlots.length + 1 = fn.numOps.toNat)
     (hfbLe : Arm64.frameBytes plan.numSpills plan.numSpill128 ≤ 4080)
     (hAllOk : bodySlots.all isIsaSimBodySlot = true)
@@ -4379,41 +4035,42 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
       have h1 := hSlotLe s cur b1 hok.1 hb1
       have h2 := ih _ b2 hok.2 hb2
       simp only [List.length_append, List.length_cons]; omega
+  have hRegs : (leafRegs plan).length ≤ 5 := by
+    have h : (Arm64.calleeRegs plan).length ≤ 4 := by
+      rw [Arm64.calleeRegs, List.length_map, savedGprs]
+      exact List.length_filter_le _ _
+    rw [leafRegs, List.length_append]
+    split <;> simp only [List.length_cons, List.length_nil] <;> omega
   have hProLe : (Arm64.emitPrologue fn plan).length ≤ 200 := by
-    unfold Arm64.emitPrologue Arm64.emitSubSp
-    have hPos : 0 < fn.blocks.size := by omega
-    simp only [hPos, ↓reduceIte, hfbLe]
-    have hFPush : ∀ (xs : List Arm64.AReg) (init : List UInt8),
-        (xs.foldl (fun acc ar => acc ++ Arm64.wBytes (Arm64.encStp64 3 ar ar Arm64.xsp (-16))) init).length =
-          init.length + 4 * xs.length := by
-      intro xs; induction xs with
-      | nil => intro init; simp
-      | cons x tl ih => intro init; rw [List.foldl_cons, ih]; simp [Arm64.wBytes]; omega
-    have hFPop : ∀ (fs : List VReg) (init : List UInt8),
-        (fs.foldl (fun acc f => acc ++ Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++
-            Arm64.storeFromIntoVReg plan Arm64.x13 f) init).length ≤ init.length + 8 * fs.length := by
-      intro fs; induction fs with
-      | nil => intro init; simp
-      | cons f tl ih =>
-        intro init; rw [List.foldl_cons]
-        have h1 := ih (init ++ Arm64.wBytes (Arm64.encLdp64 1 Arm64.x13 Arm64.x14 Arm64.xsp 16) ++ Arm64.storeFromIntoVReg plan Arm64.x13 f)
-        have h2 := hStoreLe Arm64.x13 f
-        simp only [List.length_append, Arm64.wBytes, List.length_cons, List.length_nil] at h1 ⊢; omega
-    have h1 := hFPush ((List.range ((fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []).length).map Arm64.abiArgReg) []
-    have h2 := hFPop ((fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []).reverse []
-    simp only [List.length_append, Arm64.wBytes, List.length_cons, List.length_map, List.length_range,
-               List.length_reverse, List.length_nil] at h1 h2 ⊢
-    have hm1 : (Arm64.encMov64 Arm64.x29 Arm64.xsp).length = 4 := rfl
-    have hm2 : (Arm64.encMov64 Arm64.x19 Arm64.x0).length = 4 := rfl
-    omega
-  have hTermLe : termBytes.length ≤ 40 := by
-    unfold Arm64.emitTermSlot? Arm64.emitFrameTeardown Arm64.emitAddSp at hEmitTerm
-    simp only [↓reduceIte, hfbLe, Option.some.injEq] at hEmitTerm
-    subst hEmitTerm
+    have bound : ∀ moves : List Arm64.EntryMove,
+        (moves.flatMap (Arm64.entryBytes plan)).length ≤ 4 * moves.length := by
+      intro moves
+      induction moves with
+      | nil => simp
+      | cons m ms ih =>
+        have hm : (Arm64.entryBytes plan m).length ≤ 4 := by
+          rcases m with ⟨src, _|d⟩
+          · simp only [Arm64.entryBytes, Arm64.encMov64]
+            split <;> simp [Arm64.wBytes] <;> split <;> simp
+          · exact hStoreLe src d
+        rw [List.flatMap_cons, List.length_append, List.length_cons]
+        omega
+    simp only [Arm64.entryValid, Bool.and_eq_true, decide_eq_true_eq] at hValid
+    have hInc := bound (Arm64.entryMoves plan (entryFormals fn))
+    simp only [Arm64.emitPrologue, Arm64.incoming, Arm64.frameSetup, leaf_frame hc ht,
+      ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.length_append,
+      (save_lengths _).1]
+    split <;> split <;> simp only [Arm64.emitSubSp, hfbLe, ↓reduceIte, List.length_nil,
+      show (Arm64.encMov64 Arm64.x29 Arm64.xsp).length = 4 from rfl,
+      Arm64.wBytes, List.length_cons] <;> omega
+  have hTermLe : termBytes.length ≤ 44 := by
+    change some (Arm64.loadVRegInto plan valReg Arm64.x0 ++ Arm64.emitFrameTeardown fn plan false ++
+      Arm64.wBytes Arm64.encRet) = some termBytes at hEmitTerm
+    cases hEmitTerm
     have h1 := hLoadLe valReg Arm64.x0
-    simp only [List.length_append, Arm64.wBytes, List.length_cons, List.length_nil,
-      show (ValTy.i64 == .f32 || ValTy.i64 == .f64 || ValTy.i64 == .v128) = false from rfl,
-      Bool.false_eq_true, ↓reduceIte]; omega
+    simp only [Arm64.emitFrameTeardown, leaf_frame hc ht, List.length_append, (save_lengths _).2]
+    split <;> simp only [Arm64.emitAddSp, hfbLe, ↓reduceIte, Arm64.wBytes, List.length_cons,
+      List.length_nil] <;> omega
   have hBL := hBodyLe bodySlots _ bodyBytes hAllOk hEmitBody
   have hOpsLt : fn.numOps.toNat < 2 ^ 32 := fn.numOps.toBitVec.isLt
   have hSzEq : code.size = code.data.toList.length := Array.length_toList.symm
@@ -4599,6 +4256,21 @@ private theorem straightline_inputs {m : SinterModule} {plan : AllocPlan} {maxPh
           hRvEq, hRegs0Sz, hUsesNonErased, hLiveOk, hEntryInFormals plan⟩
       | _ => cases hLastMatch
 
+private theorem straight_leaf {fn : SinterFunc} {xs : List SinterSlot} {v tok : VReg}
+    (hd : fn.decodeAllSlots = some (xs ++ [.ret .i64 v tok]))
+    (h : xs.all isIsaSimBodySlot = true) : hasCalls fn = false ∧ usesTable fn = false := by
+  simp only [hasCalls, usesTable, hd, Option.getD_some, List.any_append, List.any_cons, List.any_nil,
+    Bool.or_false]
+  clear hd
+  induction xs with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons x xs ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    obtain ⟨a,b⟩ := ih h.2
+    have hx := h.1
+    cases x <;> simp only [List.any_cons, a, b, Bool.or_false] <;>
+      first | exact ⟨trivial,trivial⟩ | contradiction
+
 /-- **End-to-End Universal ARM64 (`Arm.Exec`) Straight-Line Simulation Theorem (`#trjitt_verify_axioms`)**:
     For EVERY single-function straight-line module `m` satisfying `checkIsaSimFragment m = true`
     (arbitrary length `N` of `const64 .i64`, `mov .i64`, `alu`/`aluImm` over
@@ -4630,12 +4302,13 @@ theorem simulates_straightline_func_arm64
     hRegs0Sz, hUsesNonErased, hLiveOk, hEntryInFormals⟩ :=
       straightline_inputs hWf (hAllocAll 0) hfrag heval
   let regs0 := initialRegs fn formals args
-  obtain ⟨hPlanSz, _, _, hPlanBounds, hPlanWr, _, _, hEntryNoAlias⟩ :=
+  obtain ⟨hPlanSz, _, _, hPlanBounds, hPlanWr, _, _, _⟩ :=
     checkAllocNonAliasing_singleBlock (ty := .i64) (vr := valReg) (tok := tok)
       (hAllocAll 0 (by omega)) hBlks hDecSplit hStart hEnd (by simpa using hBodyLen) (by simp) (by simp)
-  obtain ⟨bodyBytes, termBytes, hEntOff0, hProAl, hEmitBody, _, hEmitTerm, _, hCodeEq⟩ :=
+  obtain ⟨bodyBytes, termBytes, hValid, hEntOff0, hProAl, hEmitBody, _, hEmitTerm, _, hCodeEq⟩ :=
     layoutArm64_singleFunc_exact hcert hSz1 hBlks hDecSplit hStart hEnd hBodyLen
-  obtain ⟨_, hfb64⟩ := arm_frameBytes_props plan.numSpills plan.numSpill128
+  obtain ⟨hc,ht⟩ := straight_leaf hDecSplit hAllBody
+  obtain ⟨small,_,hfb64⟩ := leaf_props plan hframe
   have hScalar := arm_loc_scalar_bound hTyAll hPlanSz hfb64 hPlanBounds hPlanWr
   have hScalarSimple : ∀ r : VReg, match plan.locOf r with | .physGpr _ | .spill _ | .erased => True | _ => False := by
     intro r; have hloc := hScalar r; unfold plan; cases heq : wit.funcs[0]!.alloc.locOf r <;> simp [heq] at hloc ⊢ <;> assumption
@@ -4646,7 +4319,7 @@ theorem simulates_straightline_func_arm64
     obtain ⟨hne, hlt⟩ := hUsesNonErased sl' hMem r hU
     exact ⟨hEntryInFormals r hr, hne, hlt⟩
   have hCodeSz : code.size < 2 ^ 64 :=
-    arm_straightline_code_lt_2_64 hBlks (by rw [hParams]; exact hFormalsLe5)
+    arm_straightline_code_lt_2_64 hc ht hValid
       hBodyLen hframe hAllBody hScalarSimple hEmitBody hEmitTerm hCodeEq
   have hFullBytes : ArmBytesAt (armCallEntry code 0 args) 0
       (Arm64.emitPrologue fn plan ++ bodyBytes ++ termBytes) := by
@@ -4669,10 +4342,13 @@ theorem simulates_straightline_func_arm64
   have hBodyAl4 := emitBodySlotsBytes_align bodySlots _ bodyBytes hEmitBody
   -- Compose Prologue → Body → Epilogue/RET!
   rw [hEntOff0]
-  rw [hParams, Option.getD_some] at hEntryNoAlias
+  have hF : entryFormals fn = formals := by
+    unfold fn
+    simp only [entryFormals, show m.funcs[0]!.blocks.size > 0 by omega, ↓reduceIte, hParams, Option.getD_some]
+  rw [show entryFormals m.funcs[0]! = formals from hF] at hValid
   rw [List.append_assoc] at hFullBytes
   have hStepPro := simulates_prologue_arm64 hBlks hParams hFormalsLe5 hArgsLen hNodup
-    hframe hScalar hEntrySub hEntryNoAlias (hFullBytes.append_left hProAl)
+    hc ht hframe hScalar hEntrySub hValid (hFullBytes.append_left hProAl)
   have hReachAll : Arm64Reach (armCallEntry code 0 args) fun s' =>
       read_err s' = .None ∧ read_gpr 64 0 s' = rv.toBitVec ∧
       read_pc s' = 0x100#64 ∧ read_gpr 64 31 s' = armStackTop := by
@@ -4680,12 +4356,12 @@ theorem simulates_straightline_func_arm64
     rintro s1 ⟨hpr1, hInv1⟩
     have hByBodyTerm := (hFullBytes.append_right hProAl).of_program_eq hpr1
     rw [Nat.zero_add] at hByBodyTerm
-    have hStepBody := simulates_body_slots_arm64 hframe hScalar (fun _ _ _ _ => trivial)
+    have hStepBody := simulates_body_slots_arm64 small hScalar (fun _ _ _ _ => trivial)
       bodySlots bodyBytes regs0 (Arm64.emitPrologue fn plan).length s1 hRegs0Sz hAllBody
       hUsesNonErased hEmitBody hLiveOk hInv1 (hByBodyTerm.append_left hBodyAl4)
     apply hStepBody.trans
     rintro s2 ⟨hpr2, hInv2⟩
-    have hStepRet := simulates_ret_arm64 hframe hScalar hEmitTerm hInv2
+    have hStepRet := simulates_ret_arm64 hc ht hframe hScalar hEmitTerm hInv2
       ((hByBodyTerm.append_right hBodyAl4).of_program_eq hpr2)
     apply hStepRet.mono
     rintro s3 ⟨he3, hx0, hpc3, hsp3⟩

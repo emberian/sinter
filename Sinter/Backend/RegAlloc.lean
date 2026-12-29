@@ -154,6 +154,104 @@ def slotDefs (s : SinterSlot) : List VReg :=
   | .sliceStore .. | .atomicOr64 .. | .observePt .. | .shapeGuard .. | .shapeStore ..
   | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => []
 
+/-- How the emitter represents a definition near a conditional branch. -/
+inductive BranchValue where
+  | ordinary
+  | flags (cc : CmpCond) (imm : Option UInt64)
+  | omit
+  | result
+  deriving Inhabited, DecidableEq
+
+structure BranchInfo where
+  values : Array BranchValue := #[]
+  delayed : Option VReg := none
+  deriving Inhabited
+
+def BranchInfo.atReg (b : BranchInfo) (r : VReg) :=
+  b.values[r.toNat]?.getD .ordinary
+
+def entryFormals (fn : SinterFunc) : List VReg :=
+  if fn.blocks.size > 0 then
+    (fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []
+  else []
+
+def usesTable (fn : SinterFunc) : Bool :=
+  (fn.decodeAllSlots.getD []).any fun
+    | .sliceLoad .. | .sliceStore .. | .viewLen .. | .atomicOr64 .. | .call .. | .tailCall .. => true
+    | _ => false
+
+def hasCalls (fn : SinterFunc) : Bool :=
+  (fn.decodeAllSlots.getD []).any fun | .call .. => true | _ => false
+
+def savedGprs (plan : AllocPlan) (bank : List UInt8) : List UInt8 :=
+  bank.filter fun i => i < plan.numPhysUsed && plan.locs.contains (.physGpr i)
+
+/-- A guard on the incoming word followed by an immediate return. No
+    alternate edges may enter the unframed blocks or repeat the frame setup.
+    The slow successor must start with a value definition, before any
+    observation or use of a spill. -/
+private def earlyReturn? (fn : SinterFunc) (blocks : Array (List SinterSlot))
+    (vs : BranchInfo) : Option (VReg × VReg) := do
+  let [p] := entryFormals fn | none
+  let entry ← blocks[0]?
+  let [.aluImm .and64 d a 1, .brCond c 1 _ 0 2 _ 0 _] :=
+    entry.dropWhile (fun | .observePt .. => true | _ => false) | none
+  guard (p == a && d == c && vs.atReg c == .flags .ne none)
+  let [.const64 .i64 v _, .ret .i64 r _] ← blocks[1]? | none
+  guard (v == r)
+  let some first := (← blocks[2]?).head? | none
+  let [start] := slotDefs first | none
+  guard ((blocks.toList.drop 1).all fun b =>
+    match b.getLast? with
+    | some (.br t ..) => t > 2
+    | some (.brCond _ t _ _ f ..) => t > 2 && f > 2
+    | _ => true)
+  return (v, start)
+
+/-- A fused definition must immediately precede its sole consumer in the
+    same block. Count *all* uses, including edge arguments and dominated
+    blocks. An adjacent one-use constant can become a compare immediate. -/
+def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo := Id.run do
+  if fn.blocks.size == 1 then return {}
+  let some blocks := fn.blockSlices | return {}
+  let mut uses := Array.replicate fn.numRegs.toNat (0 : Nat)
+  for block in blocks do
+    for sl in block do
+      for r in slotUses fn sl do
+        uses := uses.modify r.toNat (· + 1)
+  let once := fun (r : VReg) => uses[r.toNat]? == some 1
+  let mut vs := Array.replicate fn.numRegs.toNat BranchValue.ordinary
+  for block in blocks do
+    let .brCond c .. :: sl :: rest := block.reverse | continue
+    if !once c then continue
+    match sl with
+    | .cmp cc _ d _ b =>
+      if d == c then
+        let mut imm := none
+        if let .const64 _ r n :: _ := rest then
+          if b == r && once r && n < 4096 then
+            imm := some n
+            vs := vs.set! r.toNat .omit
+        vs := vs.set! c.toNat (.flags cc imm)
+    | .aluImm .and64 d _ 1 =>
+      if d == c then vs := vs.set! c.toNat (.flags .ne none)
+    | .aluImm .lshr64 d word 1 =>
+      -- A scalar comparison can cross a lowering region as a tagged Bool.
+      -- Only elide a complete, contiguous, single-use encode/decode pair.
+      let .aluImm .or64 w sh 1 :: .aluImm .shl64 u raw 1 :: .cmp cc _ v _ _ :: _ := rest
+        | continue
+      if c == d && word == w && sh == u && raw == v && once w && once u && once v then
+        vs := vs.set! v.toNat (.flags cc none)
+        vs := vs.set! u.toNat .omit
+        vs := vs.set! w.toNat .omit
+        vs := vs.set! c.toNat (.flags cc none)
+    | _ => pure ()
+  let info : BranchInfo := { values := vs }
+  if canDelay then
+    if let some (r, start) := earlyReturn? fn blocks info then
+      return { values := vs.set! r.toNat .result, delayed := some start }
+  return info
+
 private def unionRegs (a b : List VReg) : List VReg :=
   b.foldl (fun acc r => if acc.contains r then acc else r :: acc) a
 
@@ -460,7 +558,7 @@ def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat :=
         else
           match findCoalesced availAll with
           | some p => some p
-          | none => availAll.head?
+          | none => (availCaller ++ availCallee).head?
       match chosen? with
       | some p =>
         let maxP' := max maxP (p.toNat + 1)

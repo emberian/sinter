@@ -211,6 +211,10 @@ private def primitive (op : AnfPrimOp) (a b : Raw) : M Raw := do
         let d ← liftM (freshVReg .i64)
         liftM (emitSlot (.aluImm alu d r y.toUInt32))
         return .reg d width
+  if op == .div || op == .mod then
+    if let .lit d := b then
+      if let some k := pow2Shift? d then
+        return .reg (← liftM (emitPow2 op (← operand true a) k)) width
   let strict := (rawAlu? op).isNone
   let x ← operand strict a
   let y ← operand strict b
@@ -288,8 +292,31 @@ private def seed (e : AnfExp) : LowerM (List (UInt64 × VReg)) := do
   modify fun s => { s with scalarPool := some cs }
   return cs
 
+/-- Leave mixed arithmetic in the raw region. A chain with only
+    tag-preserving operations can consume the incoming words directly. -/
+private def taggedExit : AnfExp → Bool
+  | .letVal _ (.prim op _ _) rest =>
+    match op with
+    | .add | .bitAnd | .bitXor | .bitOr | .sub => taggedExit rest
+    | .eq | .lt | .le => true
+    | _ => false
+  | .dup _ b | .drop _ b => taggedExit b
+  | _ => true
+
 def fuse : PrefixLowering := fun e => do
   let cs ← seed e
+  if let .letVal x (.prim op a b) rest := e then
+    if op == .eq || op == .lt || op == .le then
+      if let .ifScalar (.var c) yes no := rest then
+        if c == x && !expMentionsVar x yes && !expMentionsVar x no then
+          let cond ← emitRawPrim op (← resolveAtom a) (← resolveAtom b)
+          return (rest, some cond)
+    if let (.var u, .var v) := (a,b) then
+      if taggedExit e then
+        -- Like `read` in a raw region, record that the primitive consumed
+        -- scalar operands. Their elaborated dup/drop operations are inert.
+        modify fun s => { s with scalarVars := u :: v :: s.scalarVars }
+        return (e,none)
   let (r,_) ← (consume e >>= finish).run { constants := cs }
   return r
 
@@ -331,11 +358,11 @@ def original (m : AnfModule) := lowerAnfToSinterModule (perceusCompileModule m)
 def fused (m : AnfModule) := lower (perceusCompileModule m)
 
 set_option maxRecDepth 8192 in
-example : slots (original chain) = 38 := by decide +kernel
+example : slots (original chain) = 32 := by decide +kernel
 
 set_option maxRecDepth 8192 in
 theorem chain_slots :
-    slots (original chain) = 38 ∧ slots (fused chain) = 8 ∧
+    slots (original chain) = 32 ∧ slots (fused chain) = 8 ∧
     checkModuleWf (fused chain) = true ∧
     ((fused chain).funcs[0]?.bind (·.decodeAllSlots)) =
       some [.observePt 100 1, .aluImm .lshr64 2 0 1, .aluImm .add64 3 2 7,
