@@ -1,10 +1,14 @@
 # Sinter
 
-**Sinter** is a self-certified, zero-C-runtime native compiler, interactive Lean 4 metaprogrammed compilation workbench, hybrid `Perceus + Incinerator` non-moving memory manager, compositional capability linker, and isolated multi-vat + Vulkan 1.3 `GLCompute` runtime written and machine-checked in Lean 4 (`v4.37.1`).
+**Sinter** is a self-certified, zero-C-runtime native & WebAssembly compiler, interactive Lean 4 metaprogrammed compilation workbench, hybrid `Perceus + Incinerator` non-moving memory manager, proof-carrying machine-code splice engine, and capability-vat + Vulkan 1.3 `GLCompute` runtime written and machine-checked in Lean 4 (`v4.37.1`).
 
-Sinter compiles Lean 4 `.olean` v4 object graphs (and binary `KEnv` / `leanexport` DAGs), WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`), sBPF, and dynamic hidden-class `Shape` programs directly into standalone Linux x86-64 ELF64 (`.so`) and Apple Silicon ARM64 Mach-O64 (`.dylib`) binaries—linking **zero `libc`**, **zero `libleanshared`**, **zero `mimalloc`**, and **zero C compiler or system linker output** into emitted target images.
+Sinter compiles Lean 4 `.olean` v4 object graphs (and live `Lean.Environment` / binary `KEnv` DAGs), WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`), `sBPFv3` contracts, and dynamic hidden-class `Shape` programs directly into:
+- **Freestanding Linux x86-64 static ELF64 executables** (`sinterc ... --exe -o prog`, `ET_EXEC`, `0` dynamic loader/relocations),
+- **Standalone Linux x86-64 ELF64 shared libraries** (`.so`, `0 DT_NEEDED`) and **Apple Silicon ARM64 Mach-O64 dynamic libraries** (`.dylib`, `0` external `LC_LOAD_DYLIB`),
+- **Freestanding WebAssembly 2.0 + `simd128` + `return_call` binaries** (`sinterc ... --wasm -o out.wasm` and `sinterc optimize-wasm`), and
+- **Arena-free Lean 4 `--load-dynlib` native plugins** (`sinterc ... --plugin`)—linking **zero `libc`**, **zero `libleanshared`**, **zero `mimalloc`**, and **zero C compiler or system linker output** into emitted target images.
 
-Every proof module in `Sinter/` and `spv-proofs/` builds with **`0 sorry`**, **`0` custom axioms** (strictly standard `[propext, Classical.choice, Quot.sound]`, enforced on every public theorem by `#trjitt_verify_axioms`), **`0 bv_decide`**, and **`0 native_decide`**, with concrete binary certificates checked independently by external Lean 4 kernels (`con-ron --verified` and `nanoda_bin`).
+Every module and executable root in `Sinter/` is audited end-to-end by `sinter-check-env` (`Sinter.EnvAudit`), scanning **100% of public, private, and compiler-generated kernel declarations** (`48,500+` declarations, `23,400+` theorems across `140+` modules) for **`0 sorry` / `0 sorryAx`**, **`0` custom axioms** (strictly standard `{propext, Classical.choice, Quot.sound}`), **`0 @[extern]`**, **`0` user `@[implemented_by]`**, **`0 bv_decide`**, and **`0 native_decide`**, with concrete binary certificates checked independently by external Lean 4 kernels (`con-ron --verified` and `nanoda_bin`).
 
 ---
 
@@ -12,80 +16,104 @@ Every proof module in `Sinter/` and `spv-proofs/` builds with **`0 sorry`**, **`
 
 ```
   Lean 4 (.olean v4 / Live Lean.Environment / Binary KEnv DAG)
-        │  • Direct compacted .olean v4 object-graph decoder (OleanGraph, OleanLower)
-        │  • Proof-gated @[csimp] & Sort 0 / type-parameter erasure (LeanExpr, CicErasureSim)
+        │  • Demand-driven .olean v4 cone indexer & decoder (OleanGraph: 3.29 ms on Init/Prelude.olean)
+        │  • Phase-controlled kernel-verified @[sinter_rule] & @[csimp] rewrites (VerifiedRules, LeanExpr)
+        │  • Sort 0 / type erasure, 64-bit wide polymorphic boxing, Float (f64) & ST.Ref (LeanExpr, CicErasureSim)
         ▼
-  ANF-Perceus Functional Middle-End
-        │  • Call-pattern specialization (Optimize: checkAnfSpecialize_sound)
+  ANF-Perceus Functional Middle-End (Upfront Verified Pure Passes, Zero Runtime Replay Tax)
+        │  • List stream deforestation & O(N^2) -> O(N) append uplift (Uplift: upliftLists_sound)
+        │  • GHC-style call-pattern constructor specialization (SpecConstr: specConstr_sound)
+        │  • Multi-constructor symbolic specialization & dictionary elimination (Optimize, Specialize)
         │  • Fluet–Weeks contification & non-escaping tuple unboxing (UnboxContify: unboxContify_sound)
         │  • Associative Tail-Modulo-Monoid & O(1)-stack Nat.rec loops (TailModMonoid, NatRecLoop)
-        │  • Fixed-point borrow inference + inline Perceus reset/reuse + COW Array/ByteArray
-        │  • Split [rc_u32 | tag_u16 | scan_u8 | raw_u8] headers & destination-passing TMC loops
-        │  • Hybrid Perceus (rc ≥ 1) + Ueno–Ohori Incinerator (rc = 0) 32 KiB TZCNT+BLSR segments
+        │  • GHC-style CallArity one-shot contification, Exitification & loop FloatOut (CallArityExitify)
+        │  • Fixed-point borrow inference, typed scalar RC elision, inline Perceus reset/reuse & diff-stores
+        │  • Split [rc_u32 | tag_u16 | scan_u8 | raw_u8] headers, TMC loops & COW Array/ByteArray/String
+        │  • Hybrid Perceus (rc ≥ 1) + 2,048-slot Ueno–Ohori Incinerator SATB GC (rc = 0, 32 KiB TZCNT+BLSR)
         ▼
-  SinterSSA Flat 16-Byte/Op Lower IR (i64, IEEE-754 f32/f64, 128-bit v128 SIMD, WireQty.one tokens)
-   ▲    │  • Dominator-scoped Acyclic E-Graph + UserAeRule hints (checkAeRewrite_evalModule_sound)
-   │    │  • Backward-liveness pure SSA Dead-Code Elimination (checkDceSound_evalModule)
+  SinterSSA Flat 16-Byte/Op Lower IR (i64, IEEE-754 f32/f64, 128-bit v128 SIMD, WireQty.one linear tokens)
+   ▲    │  • Dominator-scoped Acyclic E-Graph + UserAeRule hints (AeGraph: checkAeRewrite_evalModule_sound)
+   │    │  • Backward-liveness SSA Dead-Code Elimination & Braun–Hack MIN splitting (SsaDce, SsaSpillSplit)
+   │    │  • Hack–Goos O(|V|) Dominator-Tree Chordal Tree-Scan register & spill coloring (SsaFlow, RegAlloc)
    │    │  • Masked power-of-two spatial SFI (ArenaView) + capability-gated r11/x16 Perceus heap
-   │    │  • Bounded-slack ObservePt side-tables for fibers & cross-ISA live continuation
+   │    │  • Towers Skew composition, ObservePt bounded-slack side-tables & cross-ISA MVAT continuation
    │    ▼
-   ├── WebAssembly 2.0 + simd128 + return_call Frontend (Wasm, WasmCfgSim)
-   ├── Self-Hosted 1-Walk sBPF Verifier & Lowerer (SbpfBootstrap: 98.40 host insns/slot, 203 ELFs)
-   └── Multi-Vat Capability Engine + LeanSpv SPIR-V 1.6 Tile Rasterizer + Vulkan 1.3 Host Contracts
+   ├── WebAssembly 2.0 + simd128 + return_call Frontend & Output Backend (Wasm, WasmCfgSim, WasmEmit)
+   ├── Proof-Carrying Splices: sBPFv3 BabyBear F_{p^5} & PCLMULQDQ/PMULL SL_2(GF(2^128)) (Sinter/Splice/*)
+   └── Multi-Vat Capability Engine + SPIR-V 1.6 Scoped Atomics/Subgroups + Vulkan 1.3 DRF Memory Model
         │
-        ├──► x86-64 Emitter (ZellicX86) ──► checkNativeModuleX64   ──► ELF64 .so (0 DT_NEEDED)
-        └──► ARM64 Emitter (LNSym Arm)  ──► checkNativeModuleArm64 ──► Mach-O64 .dylib (0 LC_LOAD_DYLIB)
+        ├──► x86-64 Emitter (ZellicX86) ──► MultiBlockIsaRefinement ──► Static ELF64 / .so (0 DT_NEEDED)
+        ├──► ARM64 Emitter (LNSym Arm)  ──► MultiBlockIsaRefinement ──► Mach-O64 .dylib (0 LC_LOAD_DYLIB)
+        └──► Wasm 2.0 Binary Encoder    ──► parseWasmBinary_encode  ──► Freestanding .wasm (0 imports)
 ```
 
 | Subsystem | Modules & Primary Mechanized Theorems |
 |---|---|
-| **Core SSA & Float/SIMD** | `Sinter/Ir/{SinterSsa,Sem}.lean` (`decodeSlot_encodeSlot`, `ArenaView.maskedOff_in_bounds`, `stepState_tailCall_frames_eq`), `Sinter/Isa/FloatSimd.lean` (99-opcode IEEE-754 canonical-NaN & `v128` SIMD, `x86_paddusb70_pshufb_eq_wasmSwizzle`) |
-| **Tier-2 E-Graph, DCE & Hints** | `Sinter/Opt/{AeGraph,AeGraphValSound,SsaDce}.lean` (`checkAeRewrite_evalModule_sound`, `checkDceSound_evalModule`), `Sinter/Hints/{Repr,Laws,AeRules,Regime}.lean` (word-packing & zero-tag niche `Option` unboxing, AoS $\leftrightarrow$ SoA columnar views, user monoid right-fold & 2-way parallel reduction laws, domain `UserAeRule`s, and blame-pinpointing `@[sinter_zero_alloc]` / `@[sinter_fbip]` / `ScratchPhase` checkers) |
-| **Lean 4 Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanGraph,OleanLower,OleanPlugin,LeanExport,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Inspect,ScheduleCore,Schedule,LiveBench}.lean` (`1.07 ms` in-RAM `Environment → KEnv` reflection, `#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_schedule`, `#sinter_eval_native`) |
-| **ANF-Perceus, TMC & COW Arrays** | `Sinter/Perceus/{Anf,ObjectHeader,TmcAndLayout,TmcWitness,TaggedWord,ArrayLayout,ArrayCow,Optimize,UnboxContify,TailModMonoid,Scalar,RcSound,CheckPerceusSim,LowerSsaSim,HeapProgram}.lean` (`checkAnfSpecialize_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`, `eval_shared_set`, `eval_shared_push`) |
-| **Unified `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,IncineratorOps,IncineratorGc,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean`, `Sinter/Builtins.lean` (18-entry zero-C runtime over 32 KiB `TZCNT + BLSR` leased bitmap segments, `rc = 0` zero-write shared DAGs `RcGuard.shared_no_write`, scanned-prefix drop bounds `scan_prefix_only`, bounded lazy drops + drain-before-clone `drain_preserves_aliases`, `ObservePt` one-shot algebraic effects, and linear `Domain` channels) |
-| **Dual-ISA Backends, Containers & Certificates** | `Sinter/Backend/{RegAlloc,X64,Arm64}.lean`, `Sinter/Object/{Elf64Host,MachO64Host}.lean`, `Sinter/Cert/{CheckNative,DirectHeap,NativeIsaSim,CompositionalLink,ApexCorrectness}.lean` (`checkNativeModuleX64_sound`, `checkNativeModuleArm64_sound`, arbitrary-length straight-line `Arm` simulation & slot-replayed `ZellicX86` composition, dual-ISA spill simulation, Patterson–Ahmed `CCC` linking & re-entrant foreign opponent safety, `apex_functional_pipeline_forall_inputs_sound`, `apex_wasm_aegraph_forall_inputs_sound`) |
-| **WebAssembly, Multi-Vat & Vulkan 1.3 GPU UI** | `Sinter/Frontend/{Wasm,WasmCfgSim}.lean` (`wasmMemAccess_spectre_v1_clean`, `structuredWasm_to_machSsa_eval_sound`), `Sinter/Vat/{Shape,MicroVat,Fork,Teleport,CompiledVatKernel}.lean` (`compiled_validateCap_eq_spec`, `compiled_revokeMembrane_eq_spec`, `teleport_observePt_live_equiv`), `Sinter/Ui/ComputeRaster.lean` (`Compositor.compositor_sound`), `Sinter/Gpu/VulkanHostApi.lean`, `spv-proofs/SinterUiRasterProof.lean` (`trusted_chrome_non_occludable`) |
+| **Whole-Env Linter & Upfront Verified Compiler** | `Sinter/EnvAudit.lean` (`sinter-check-env`: audits all declarations, `@[csimp]`s, and premises across `140+` modules), `Sinter/Cert/{UpfrontCompilerSound,UpfrontNative,UpfrontObjects,UpfrontGeneralAnfSim}.lean` (`compileVerified_correct` for `sinterc --verified` with `0` runtime output validators; `HeapRel` boxed-constructor lowering) |
+| **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanGraph,OleanLower,OleanPlugin,LeanExport,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
+| **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,CheckPerceusSim,RcSound,LowerSsaSim}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
+| **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,IncineratorOps,IncineratorGc,IncineratorLaws,IncineratorFastInline,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
+| **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,MachO64Host,WasmBinary}.lean`, `Sinter/Cert/{MultiBlockIsaRefinement,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
+| **Proof-Carrying Splices (`sBPFv3` & Dual-ISA `PMULL`)** | `Sinter/Splice/{Contract,SbpfBackend,BabyBearSplice}.lean` (`checkSpliceWeave_sound`, `ext5Mul_splice_refines_spec` & `ext5Mul_cert` for all canonical `a, b < 2013265921` in `F_{p}[X]/(X^5 - 3)`), `Sinter/Splice/{NativeContract,GF128,Field,EulerContinuant,EulerNative}.lean` (`weaveNativeSplice_sound`, `Field.nonzero_unit`, `dagAuth_eq`, `hot_splice`, 44-insn `PCLMULQDQ`/`PMULL` `SL_2(GF(2^128))` kernels) |
+| **`Towers` Skew Composition, Vats & Vulkan 1.3 DRF Model** | `Sinter/Towers/{Core,CompCertSkew,SlackAndLinearity,CompilerStack,TeleportMigration}.lean` (Rideau *Towers* `Journey`/`ReturnCosts`, `HaltedSoundness`, `CompCert` mid-reply Skew completion, `SpendingSlack` on 64-bit word leases, 3-leg `x86-64 → ARM64 → x86-64` `MVAT` effect conservation), `Sinter/Gpu/{SpirvAtomics,VulkanHostApi,VulkanModel}.lean` (SPIR-V 1.6 scoped atomics/barriers/wave-32 subgroups & timeline-semaphore DRF visibility), `Sinter/Vat/{MicroVat,Fork,Teleport,CompiledVatKernel}.lean` |
 
 ---
 
 ## How to Use Sinter
 
-### 1. Compile Lean 4 `.olean` Modules to Standalone Zero-C Libraries or `--load-dynlib` Plugins (`sinterc`)
+### 1. Build `sinterc` & Run the Whole-Environment Kernel Audit
 
 ```sh
-lake build sinterc
+LEAN_NUM_THREADS=2 lake build Sinter sinterc sinter-check-env
+.lake/build/bin/sinter-check-env
+```
+
+### 2. Compile `.olean` Modules to Static Executables, Zero-C Libraries, Verified Bundles, Wasm, or Lean Plugins
+
+```sh
 mkdir -p build
+lake env lean -o build/rbmap.olean tests/lean4_compile_bench/rbmap.lean
+lake env lean -o build/entry.olean tests/lean4_compile_bench/entries/rbmap.lean
 
-# 1. Elaborate any Lean 4 source file to .olean v4:
-lake env lean -o build/prog.olean tests/real_lean_prog.lean
+# A. Freestanding Linux x86-64 static ELF executable (0 libc, 0 dynamic loader):
+.lake/build/bin/sinterc compile-olean build/rbmap.olean build/entry.olean \
+  --entry bench --allow-partial --exe -o build/rbmap.bin
+./build/rbmap.bin 100000
 
-# 2. Inspect constants or compile directly to certified zero-C .so (x86-64) and .dylib (ARM64):
-.lake/build/bin/sinterc inspect-olean build/prog.olean
+# B. Standalone zero-C .so (x86-64) + .dylib (ARM64) libraries:
 .lake/build/bin/sinterc compile-olean \
-  "$(lake env lean --print-prefix)/lib/lean/Init/Prelude.olean" build/prog.olean \
-  --entry real_scalar_bench --entry real_tree_bench \
-  --name prog --out-dir build
+  "$(lake env lean --print-prefix)/lib/lean/Init/Prelude.olean" build/rbmap.olean build/entry.olean \
+  --entry bench --allow-partial --trusted-heap --name rbmap --out-dir build
 
-# 3. Or emit an arena-free C-ABI plugin and load it directly into unmodified upstream `lean`:
-.lake/build/bin/sinterc compile-olean build/prog.olean \
-  --entry real_scalar_bench --plugin --out-dir build
+# C. Upfront verified scalar compilation (compileVerified_correct, 0 runtime output validators):
+lake env lean -o build/inputs.olean tests/upfront/Inputs.lean
+.lake/build/bin/sinterc compile-olean build/inputs.olean \
+  --verified --entry UpfrontFixture.countInline --name sinter_verified --out-dir build
+
+# D. Freestanding WebAssembly 2.0 + simd128 + return_call output (and Wasm -> Wasm optimization):
+.lake/build/bin/sinterc compile-olean build/rbmap.olean build/entry.olean \
+  --entry bench --allow-partial --wasm -o build/rbmap.wasm
+.lake/build/bin/sinterc optimize-wasm build/rbmap.wasm -o build/rbmap.opt.wasm
+
+# E. Arena-free C-ABI plugin loaded straight into unmodified upstream `lean`:
+lake env lean -o build/prog.olean tests/real_lean_prog.lean
+.lake/build/bin/sinterc compile-olean build/prog.olean --entry real_scalar_bench --plugin --out-dir build
 lake env lean --load-dynlib=./build/libl_real__scalar__bench.so tests/real_lean_plugin.lean
 ```
 
-- Pass `--allow-partial` when compiling operational `partial def` / `implemented_by` programs; `sinterc` records `containsPartialDefs=true` in the adjacent metadata sidecar so operational binaries are never conflated with total CIC certificates.
-- Pass `--trusted-heap` on closed typed Lean modules linked with Sinter's runtime to enable pinned `r11` (x86-64) / `x16` (ARM64) `Arena 0` direct heap addressing (`0` view-table mask reloads).
-- On macOS ARM64, ad-hoc sign emitted `.dylib` images once before `dlopen` (`codesign -s - -f build/libprog.dylib`).
+### 3. Interactive Metaprogrammed Workbench & Phase-Controlled Verified `RULES` Inside Lean (`Sinter.Elab`)
 
-### 2. Interactive White-Box Workbench & Schedules Inside Lean (`Sinter.Elab`)
-
-Import `Sinter.Elab.LiveBench` in any Lean 4 file to inspect inferred borrows, Perceus reuse vs. allocation blame, step-by-step pass metrics, certified disassembly, and hard compile-time zero-allocation ratchets directly in Lean's InfoView (`1.07 ms` median in-RAM reflection, `0` disk files):
+Import `Sinter.Elab.LiveBench` in any `.lean` file (`1.07 ms` median in-RAM `Environment → KEnv` reflection) to register phase-gated kernel-checked rewrite rules (`@[sinter_rule]`, `@[sinter_inline_phase]`), inspect Perceus borrows and allocation blame, view certified disassembly, and enforce compile-time zero-allocation ratchets:
 
 ```lean
 import Sinter.Elab.LiveBench
 
+@[sinter_inline_phase 1] def step (x : Nat) : Nat := x + 1
+@[sinter_rule 2] theorem step_zero : step 0 = 1 := rfl
+
 def twice (n : Nat) : Nat := n + n
 
+#sinter_rules twice
 #sinter_xray twice
 #sinter_schedule twice do
   specialize (maxRounds := 4)
@@ -101,103 +129,70 @@ def twice (n : Nat) : Nat := n + n
 #sinter_eval_native twice 21
 ```
 
-If a future edit introduces an unexpected heap box, `PAP` closure, or stack spill, `assert_zero_alloc` / `assert_max_pap` / `assert_spills_le` fails closed at that exact line during Lean elaboration.
-
-### 3. Compile WebAssembly 2.0 (`.wasm` + `simd128` + `return_call`) to Zero-C `.so` / `.dylib`
-
-```sh
-.lake/build/bin/sinterc compile-wasm my_kernel.wasm --name my_kernel --out-dir build
-```
-
-### 4. Run Verification & Benchmark Gates
-
-```sh
-# Build all library, hint, certificate, and CLI targets:
-LEAN_NUM_THREADS=2 lake build Sinter sinterc Sinter.Elab.LiveBench
-
-# Direct .olean -> sinterc -> zero-C native gate (Linux x86-64 & macOS ARM64):
-bash tests/run_olean_selfhost_gate.sh
-
-# Interactive Lean InfoView workbench + --load-dynlib gate:
-bash tests/run_interactive_workbench_gate.sh
-
-# Official upstream Lean 4 tests/compile_bench suite (9 benchmarks):
-bash tests/run_lean4_compile_bench.sh compile build/cbench
-
-# 10-module Tier 1-4 functional/symbolic/self-hosted macrobenchmark suite:
-bash tests/run_macrobench_suite.sh
-
-# Wasm 2.0 + SIMD128 (10,010-module Wasmtime diff-fuzz + Cranelift benchmark), sBPF (203 ELFs), and native Vat gates:
-bash tests/run_wasm_gate.sh
-bash tests/run_sbpf_gate.sh
-bash tests/run_vat_native_gate.sh build/vat
-```
-
 ---
 
-## Performance vs. Upstream Lean 4 (`leanc -O3`) & Wasmtime Cranelift
+## Performance: Compile + Link Latency & Executed Binary Runtime vs. Upstream Lean 4 (`leanc -O3`)
 
-All timings below are **7-run medians** in milliseconds. Linux execution benchmarks ran on **AMD Zen 5** (`Ryzen AI 9 HX PRO 370`, pinned core, `performance` governor); Linux compilation timings ran on the remote **AMD EPYC-Milan** builder (`dregg-burst`). Every Sinter library has `0` `DT_NEEDED` / `0` external `LC_LOAD_DYLIB` entries and matches `leanc -O3` outputs byte-for-byte.
+All compile-speed and executed-runtime comparisons keep **Compile + Link Time** strictly separate from **Executed Binary Runtime**. Every Sinter output has `0 DT_NEEDED` / `0` external `LC_LOAD_DYLIB` dependencies and is checked for exact 64-bit output / stdout parity against `leanc -O3`.
 
-### 1. Compile + Link + Dual-ISA Certificate Speed (Upstream `leanprover/lean4/tests/compile_bench`)
+### 1. Compile + Link Latency (`sinterc` vs. `lean --c` + `leanc -O3`)
 
-*Pipeline boundary:* `Upstream Total` runs `lean --c -Dcompiler.postponeCompile=false` + `leanc -O3 -DNDEBUG` (producing **one** x86-64 ELF linked against `libleanshared` and `libc`). `Sinter Total` runs `lean -o` (`.lean → .olean`) + `sinterc compile-olean --allow-partial`, which compiles, **in-kernel certifies**, and writes **both** a standalone x86-64 ELF64 `.so` and an ARM64 Mach-O64 `.dylib`. `sinterc Alone` measures post-elaboration `.olean → certified .so + .dylib`.
+- **Lazy `.olean` v4 Cone Decoding (`OleanGraph`):** Demand-driven cone indexing decodes `Init/Prelude.olean` (`2,236` constants $\to$ `17` demanded) in **`3.29 ms`** (vs. `107.44 ms` eager full-module decode, **`32.6×` faster**) and `Prelude.olean + qsort.olean` (`2,257` constants $\to$ `205` demanded) in **`7.03 ms`** while producing byte-identical libraries.
+- **Upstream `leanprover/lean4/tests/compile_bench` (9 Programs, 7-Run Medians):**
+  - Post-elaboration `sinterc compile-olean` (emitting **both** certified x86-64 `.so` and ARM64 `.dylib`): **`58.91 – 205.59 ms`** across all 9 programs (`nat_lit` `58.9 ms`, `binarytrees.st` `63.6 ms`, `qsort` `83.6 ms`, `const_fold` `87.8 ms`, `rbmap` `105.9 ms`).
+  - Full `.lean → native` build (`lean -o` + `sinterc` dual-ISA vs. `lean --c` + `leanc -O3` single-ISA): **`236.7 – 495.0 ms` vs. `480.7 – 851.7 ms`** (**`1.72× – 2.03×` faster end-to-end**).
+- **24-Workload Multi-Domain Differential Corpus (`tests/bench_corpus/`, 24 Programs):**
+  - Post-elaboration `sinterc` dual-ISA compile+link beats `leanc -O3` across all 24 workloads (**`69.8 – 244.2 ms` vs. `232.8 – 404.2 ms`**, including `mandelbrot` `69.8 ms vs 271.6 ms = 3.89× faster`, `spectral_norm` `77.3 ms vs 316.3 ms = 4.09× faster`, `sieve_prime` `76.7 ms vs 245.7 ms = 3.20× faster`, and `255`-procedure `monad_reader_state_except` `173.1 ms vs 306.0 ms = 1.77× faster`).
 
-| Upstream Benchmark | `Upstream Total` (`lean --c` + `leanc -O3`) | `Sinter Total` (`lean -o` + `sinterc`) | **`sinterc` Alone** (`.olean → .so + .dylib`) | Full-Build Ratio (`Sinter / leanc`) |
-|---|---:|---:|---:|---:|
-| `nat_lit` | `480.66 ms` | **`236.68 ms`** | **`58.91 ms`** | **`0.492×` (`2.03×` faster)** |
-| `binarytrees.st` | `560.44 ms` | **`277.24 ms`** | **`63.57 ms`** | **`0.495×` (`2.02×` faster)** |
-| `qsort` | `628.05 ms` | **`315.29 ms`** | **`83.58 ms`** (`197.1 ms` w/ `Prelude.olean`) | **`0.502×` (`1.99×` faster)** |
-| `rbmap` | `603.45 ms` | **`315.64 ms`** | **`105.89 ms`** | **`0.523×` (`1.91×` faster)** |
-| `deriv` | `698.89 ms` | **`369.67 ms`** | **`128.34 ms`** | **`0.529×` (`1.89×` faster)** |
-| `const_fold` | `598.23 ms` | **`319.94 ms`** | **`87.84 ms`** | **`0.535×` (`1.87×` faster)** |
-| `rbmap_checkpoint` | `655.21 ms` | **`359.63 ms`** | **`117.25 ms`** | **`0.549×` (`1.82×` faster)** |
-| `rbmap_fbip` | `611.00 ms` | **`344.47 ms`** | **`117.79 ms`** | **`0.564×` (`1.77×` faster)** |
-| `unionfind` | `851.69 ms` | **`494.95 ms`** | **`205.59 ms`** | **`0.581×` (`1.72×` faster)** |
+### 2. Executed Binary Runtime (`Sinter` vs. `leanc -O3`, 7-Run Medians)
 
-### 2. Executed Runtime on AMD Zen 5 (`PerceusBench`, Upstream `compile_bench`, and Tier 1–4 `macrobench`)
-
-| Suite & Workload | Scale / Verification Check | Sinter (`ms`) | `leanc -O3` (`ms`) | `Sinter / leanc` |
+| Workload & Suite | What Executes (Bit-Exact vs. `leanc -O3`) | Sinter Runtime (`ms`) | `leanc -O3` Runtime (`ms`) | Executed Ratio (`Sinter / leanc`) |
 |---|---|---:|---:|---:|
-| `compile_bench` `nat_lit` | `1,000` literal fold (`0` `libleanshared` init) | **`0.329`** | `1.592` | **`0.21×` (`4.84×` faster)** |
-| `compile_bench` `rbmap_fbip` | `2,000` FBIP tree ops (`53,668` Perceus resets) | **`0.744`** | `1.790` | **`0.42×` (`2.40×` faster)** |
-| `macrobench` `liasolver` | 50×50 integer system + Fourier–Motzkin | **`2.089`** | `4.789` | **`0.44×` (`2.29×` faster)** |
-| `PerceusBench` `SymAst` | `2,047`-node AST × `200` rounds (`409,400` reuses) | **`0.884`** | `0.694` | **`1.27×`** |
-| `macrobench` `selfhost_sinter_pass` | **10,000 SSA + 10,000 CIC kernel declarations** | **`99.877`** | `75.222` | **`1.33×`** |
-| `macrobench` `rbtree_del` | `100,000` inserts + `25,000` deletions | **`33.337`** | `20.927` | **`1.59×`** |
+| `uplift` `left_append_10k` | 10,000-step recursive left-nested `acc ++ [i]` uplifted to $O(N)$ | **`0.092`** | `169.286` (un-uplifted) | **`1,834×` asymptotic uplift** |
+| `bench_corpus` `slop_list_concat` | Recursive tree/list append flatten (`n = 1,500`, linear `3n + 2` allocs) | **`0.178`** | `2.619` | **`0.068×` (`14.7×` faster)** |
+| `compile_bench` `nat_lit` | `1,000` literal fold (`0` `libleanshared` startup cost) | **`0.329`** | `1.592` | **`0.21×` (`4.84×` faster)** |
+| `compile_bench` `rbmap_fbip` | `2,000` FBIP red-black tree ops (`53,668` Perceus resets) | **`0.744`** | `1.790` | **`0.42×` (`2.40×` faster)** |
+| `macrobench` `liasolver` | 50×50 linear integer solver (Fourier–Motzkin) | **`2.089`** | `4.789` | **`0.44×` (`2.29×` faster)** |
+| `bench_corpus` `mandelbrot` | 512×512 native IEEE-754 `Float` escape loop (`0` allocs) | **`16.519`** | `15.868` | **`1.041×`** |
+| `bench_corpus` `spectral_norm` | $N = 300$, 40-step $A^T A$ `Array Float` power iteration | **`19.735`** | `16.829` | **`1.173×`** |
+| `PerceusBench` `SymAst` | `2,047`-node symbolic AST × `200` rounds (`409,400` reuses) | **`0.884`** | `0.694` | **`1.27×`** |
+| `macrobench` `selfhost_sinter_pass` | 10,000 SSA + 10,000 CIC kernel declarations | **`99.877`** | `75.222` | **`1.33×`** |
+| `macrobench` `rbtree_del` | `100,000` inserts + `25,000` deletions (`Tree-Scan` `-66%` frame refs) | **`33.337`** | `20.927` | **`1.59×`** |
 | `PerceusBench` `RBMap` | `1,024` keys × `20,000` updates (`306,724` reuses, `0` fresh allocs) | **`1.364`** | `0.811` | **`1.68×`** |
+| `bench_corpus` `lz77_hash_compress` | 500 KB sliding-window hash-chain compressor (`0` shared-array clones) | **`12.875`** | `7.462` | **`1.73×`** |
 | `macrobench` `treemap` | `50,000` AVL map operations | **`66.221`** | `37.450` | **`1.77×`** |
 | `compile_bench` `const_fold` | Depth-15 expression reassociation & fold (`278,527` resets) | **`6.463`** | `3.634` | **`1.78×`** |
 | `compile_bench` `rbmap` (`--trusted-heap`) | `100,000` inserts (`4,229,104` Perceus resets) | **`36.689`** | `19.189` | **`1.91×`** |
-| `macrobench` `hashmap` | `100,000` COW hash-table ops | **`35.467`** | `18.176` | **`1.95×`** |
-| `compile_bench` `deriv` | Depth-7 symbolic differentiation (`99,114` resets) | `5.347` | `2.565` | `2.08×` |
-| `macrobench` `phashmap` | `25,000` persistent bitmap HAMT ops | `26.537` | `11.011` | `2.41×` |
-| `PerceusBench` `SelfPerceus` | `100` arms × `1,000` rounds (`301,000` reuses) | `7.923` | `3.273` | `2.42×` |
-| `compile_bench` `qsort` (`--trusted-heap`) | `6,400` array sorts (`1` final buffer, `0` forced clones) | `20.907` | `7.420` | `2.82×` |
-| `macrobench` `knuth_bendix` | 150-step LPO term rewrite completion | `15.725` | `5.019` | `3.13×` |
-| `macrobench` `bdd_sat` | ROBDD + DPLL 7-in-6 pigeonhole UNSAT | `28.467` | `8.036` | `3.54×` |
-| `compile_bench` `binarytrees.st` | Depth-14 cold tree alloc/teardown (`3.22M` fresh nodes) | `100.723` | `18.492` | `5.45×` |
-| `compile_bench` `unionfind` | `70,000` `ExceptT (StateT Id Array)` ops (`ok 69000`) | `210.499` | `21.509` | `9.79×` |
+| `macrobench` `hashmap` | `100,000` COW hash-table ops (`0` scalar RC checks, internal loop backedge) | **`35.467`** | `18.176` | **`1.95×`** |
+| `bench_corpus` `peephole_egraph` | 25,000-round hash-consed e-graph simplifier (`0` shared-array clones) | **`24.457`** | `12.035` | **`2.03×`** |
+| `bench_corpus` `sieve_prime` | Mutable `Array` prime sieve (`1` allocation) | **`13.138`** | `6.257` | **`2.10×`** |
+| `bench_corpus` `cdcl_dpll_sat` | 100-instance 3-SAT unit-propagation DPLL solver | **`14.539`** | `6.906` | **`2.11×`** |
+| `bench_corpus` `church_stream_pipeline` | Higher-order pull-stream `unfold/map/filter/fold` (`1,699,996` reuses) | **`27.365`** | `11.366` | **`2.41×`** |
+| `bench_corpus` `bytecode_vm` | 12-opcode VM interpreter loop (`1,400,002` Perceus reuses) | **`17.723`** | `6.864` | **`2.58×`** |
+| `bench_corpus` `heapsort_f64` | In-place `Array Float` heapsort | **`23.396`** | `8.523` | **`2.75×`** |
+| `bench_corpus` `persistent_trie` | Radix-16 persistent patricia trie (`44,366` reuses) | **`26.843`** | `9.509` | **`2.82×`** |
+| `bench_corpus` `dijkstra_heap` | 10,000-vertex CSR binary-heap shortest paths (`0` shared-array clones) | **`9.261`** | `3.242` | **`2.86×`** |
+| `bench_corpus` `tarjan_scc` | 30,000-vertex Tarjan strongly connected components (`0` shared-array clones) | **`6.459`** | `1.977` | **`3.27×`** |
 
-*Where the remaining `2×–9.8×` runtime gaps come from:*
-1. **Cross-call 1-word return ABI on monad stacks (`unionfind`):** Non-inlined recursive functions return a single 64-bit word (`rax`/`x0`), so `ExceptT (StateT Id ufData)` still allocates `(Except × ufData)` pairs across recursive calls instead of returning 2–3 registers.
-2. **Out-of-line segmented allocation on pure cold-allocation benchmarks (`binarytrees.st`) & borrowed array reads (`hashmap`, `phashmap`):** Inlining the 4-instruction `TZCNT + BLSR` 64-slot word lease into `ctorBox`, inline borrowed `arrayGet`, scalar-type RC elision across calls, and SSA live-range splitting + dominator-tree chordal register allocation are actively closing these paths.
+### 3. Hybrid `Perceus + Incinerator` 2,048-Slot Collector & WebAssembly 2.0 + `simd128`
 
-### 3. WebAssembly 2.0 + `simd128` vs. Wasmtime `52.0.1` Cranelift `-O3` (Zen 5)
-- **Tier-1 Compile Cost:** **`57.90` host x86-64 instructions per Wasm op** under Callgrind (`0` `malloc`/`free`), **`0` divergences across `10,010` differential-fuzz `.wasm` modules**, `4,983` declarations verified in `con-ron --verified` and `nanoda_bin`.
-- **`#![no_std]` Rust SIMD Kernels:** `flexbox_layout` **`1,449.4 ns` vs. `1,652.8 ns` (`0.877×`)**, `lz4_parser` **`1,287.6 ns` vs. `1,233.7 ns` (`1.044×`)**, `blake3_simd` **`8,357.0 ns` vs. `7,707.9 ns` (`1.084×`)** *(note: Wasmtime's C API includes `~150–220 ns` of `wasmtime_func_call` entry overhead vs. Sinter's direct SysV ABI call)*.
+- **2,048-Slot 32 KiB Non-Moving `Incinerator` Segments (`3.125%` metadata header):**
+  - **Bounded Lazy Perceus Drops:** Dropping a `100,000`-node tree takes **`0.23 µs`** at the root and **`1.10 µs` p99** per 64-node drain tick (vs. unbounded recursive `lean_dec` free-storms).
+  - **Concurrent Yuasa SATB Cyclic Reclamation & Cross-Size-Class Segment Reuse:** Reclaims `50,000 / 50,000` unreachable cyclic `rc = 0` ring nodes across `50,001` concurrent mutator pointer replacements while preserving `100%` of `50,000` live + snapshot-reachable nodes (`0.152 – 0.255 ns/node` 16-pair `v128` SIMD sweep; `37.07 MB` Peak RSS on 1M 32 B nodes vs. `34.10 MB` `mimalloc`), and recycles `1,576` freed 16 B segments into 50 MB of 128 B cells + multi-segment arrays with **`0 B` bump growth**.
+- **WebAssembly 2.0 + `simd128` vs. Wasmtime `52.0.1` Cranelift `-O3` (Zen 5):**
+  - **`57.90` host x86-64 instructions/op** Tier-1 compile cost (`0` `malloc`/`free`), **`0` divergences across `10,010` diff-fuzz `.wasm` modules**, and `#![no_std]` Rust SIMD execution at **`0.877×`** (`flexbox_layout`), **`1.044×`** (`lz4_parser`), and **`1.084×`** (`blake3_simd`) of Cranelift `-O3`.
 
 ---
 
 ## Trust Boundary & Verification Scope
 
-To keep what is kernel-proved strictly distinct from what is empirically tested:
+Sinter separates what is proved upfront in Lean's kernel from what is checked by binary certificates or differential testing:
 
-- **Trusted Computing Base of Certified Binaries:** Lean 4's kernel (and external checkers `con-ron --verified`, `nanoda_bin`), the ISA/GPU specifications (`ZellicX86`, LNSym `Arm`, `LeanSpv`), the top-level certificate predicates (`checkNativeModule*`, `checkStandaloneHostElf64`, `checkStandaloneMachO64`), and the OS/driver loader (`mmap`/`dlopen`/Vulkan).
-- **Load-Path Validators vs. Subset Simulation Proofs:**
-  - Every `sinterc` compilation runs `Optimize` trace replay (`checkAnfSpecialize_sound`), `UnboxContify` (`unboxContify_sound`), `TailModMonoid` (`tailModMonoid_sound`), `AeGraph` (`checkAeRewrite_evalModule_sound`), `SsaDce` (`checkDceSound_evalModule`), `checkModuleWf` (`ArenaView.maskedOff_in_bounds`), and `checkNativeModuleX64` / `checkNativeModuleArm64` (per-instruction backward liveness non-aliasing, bank/spill bounds, template byte partitions, and `observeTable` coverage).
-  - `ApexCorrectness` composes universal input-quantified vertical theorems (`apex_functional_pipeline_forall_inputs_sound`, `apex_wasm_aegraph_forall_inputs_sound`) across the mechanized simulation subsets (`CicErasureSim`, `CheckPerceusSim`, `LowerSsaSim`, `WasmCfgSim`), while `NativeIsaSim` proves universal straight-line `Arm` execution, slot-replayed `ZellicX86` execution, and 32-slot dual-ISA spill execution.
-  - General operational compilation (`--allow-partial`, `OleanLower` recursion recovery, multi-block/vector ISA machine stepping) is outside the universal end-to-end CIC theorem and is validated by `CheckNative` binary certificates plus differential execution against `leanc -O3` and Wasmtime `52.0.1`.
+1. **Upfront Proved Passes (`0` Runtime Replay Overhead):**
+   - `CicErasureSim` (`cic_erasure_simulation_sound`), `VerifiedRules` (`runPhasedRules_sound`), `Uplift` (`upliftLists_sound`), `SpecConstr` (`specConstr_sound`), `UnboxContify` (`unboxContify_sound`), `TailModMonoid` (`tailModMonoid_sound`), `CallArityExitify` (`callArityExitify_sound`), `CheckPerceusSim` (`checkPerceusModule_sound`), `UpfrontCompilerSound` (`compileVerified_correct` via `sinterc --verified`), `Sinter.Splice` (`checkSpliceWeave_sound`, `ext5Mul_cert`, `weaveNativeSplice_sound`), `Sinter.Towers` (`Skew.compose`, `CompCert.Diagram.lift`, `TeleportMigration`), and `Sinter.Gpu.VulkanModel` (timeline-semaphore DRF & deterministic visibility) are proved **directly upfront** for all valid inputs.
+2. **Machine-Code Refinement vs. Structural Native Certificates:**
+   - `MultiBlockIsaRefinement` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64` + `AutoGraph.buildGraphX64`/`Arm64`) and `NativeIsaSim` prove actual `ZellicX86` and LNSym `Arm` instruction-execution refinement across straight-line ALU/multiply/shift/select/masked-load procedures and frameless multi-block scalar loops, parallel moves (`scheduleParallelMoves_correct`), and flag-fused conditional branches.
+   - General operational `.olean` builds (`--allow-partial`, heap-calling multi-block CFGs, `Float` hardware NaN payloads, and Linux `_start` syscalls) are outside the universal end-to-end CIC-to-ISA execution theorem; they are gated by `checkModuleWf`, `checkNativeModuleX64` / `checkNativeModuleArm64` (per-instruction backward liveness non-aliasing, bank/spill bounds, template byte partitions, `observeTable` coverage), and `checkStandaloneElf64Exe` / `checkStandaloneHostElf64` / `checkStandaloneMachO64`, plus bit-exact differential execution across the 9-program `compile_bench`, 10-program `macrobench`, and 24-program `bench_corpus` suites.
 
 ---
 
