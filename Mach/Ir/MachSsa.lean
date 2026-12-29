@@ -1,0 +1,1194 @@
+/- SPDX-License-Identifier: Apache-2.0 -/
+import Trjitt.AxiomGate
+import Trjitt.ByteBounds
+
+/-!
+# `MachSSA`: Flat 16-Byte Slab CFG + Block-Parameter SSA IR (`Mach.Ir.MachSsa`)
+
+Core register/word SSA intermediate representation for `Mach`:
+1. **Flat `16 B`-per-op `ByteArray` slab**: Every instruction and block terminator packs losslessly
+   into two little-endian 64-bit words `(w0, w1 : UInt64)` inside `opsSlab : ByteArray`
+   (`decodeSlot_encodeSlot` proved in pure kernel logic with `#trjitt_verify_axioms`).
+2. **Linear memory/arena state tokens (`WireQty.one`)**: Every block enters with a unique live
+   linear token `tokParam : VReg`. Reads (`sliceLoad`, `viewLen`, `observePt`, `shapeGuard`,
+   `shapeLoad`) borrow the current live token; mutations and calls (`sliceStore`, `call`,
+   `shapeStore`) consume `tok → tok'`; terminators consume the live token into the successor
+   block or exit. Reusing a stale token after mutation is statically rejected (`#tooth` witness).
+3. **Coarse bounded-slack `ObservePt`s**: Placed only at loop back-edges and call/yield sites
+   (never per-instruction), verified by `checkObserveBounded` so every CFG cycle traverses an
+   `ObservePt` within `maxSlackOps` (`< 15 µs` roll-forward slack).
+-/
+
+set_option autoImplicit false
+
+namespace Mach.Ir
+
+open Trjitt.FastByteSlab
+
+/-- Virtual SSA register identifier (`0xFFFF` denotes no register). -/
+abbrev VReg := UInt16
+
+def noReg : VReg := 0xFFFF
+
+/-- Resource quantity discipline (`WireQty.one` for linear heap/arena tokens). -/
+inductive WireQty where
+  | many
+  | one
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Value types carried by `MachSSA` virtual registers across Steps 1–4. -/
+inductive ValTy where
+  | i8
+  | i16
+  | i32
+  | i64
+  | f32
+  | f64
+  | v128
+  | tok
+  | shapeGuard
+  deriving DecidableEq, Repr, Inhabited
+
+namespace ValTy
+
+@[inline] def qty : ValTy → WireQty
+  | .tok => .one
+  | _    => .many
+
+@[inline] def code : ValTy → UInt8
+  | .i8         => 0
+  | .i16        => 1
+  | .i32        => 2
+  | .i64        => 3
+  | .f32        => 4
+  | .f64        => 5
+  | .v128       => 6
+  | .tok        => 7
+  | .shapeGuard => 8
+
+@[inline] def ofCode? : UInt8 → Option ValTy
+  | 0 => some .i8
+  | 1 => some .i16
+  | 2 => some .i32
+  | 3 => some .i64
+  | 4 => some .f32
+  | 5 => some .f64
+  | 6 => some .v128
+  | 7 => some .tok
+  | 8 => some .shapeGuard
+  | _ => none
+
+theorem ofCode_code (t : ValTy) : ofCode? t.code = some t := by
+  cases t <;> rfl
+
+end ValTy
+
+/-- Scalar integer & bit-manipulation ALU operations (`i8`/`i16`/`i32`/`i64`). -/
+inductive AluOp where
+  | add64 | sub64 | and64 | or64 | xor64 | mul64 | shl64 | lshr64 | ashr64
+  | add32 | sub32 | and32 | or32 | xor32 | mul32 | shl32 | lshr32 | ashr32
+  | udiv64 | urem64 | sdiv64 | srem64
+  | udiv32 | urem32 | sdiv32 | srem32
+  | clz64 | ctz64 | popcnt64 | clz32 | ctz32 | popcnt32
+  | bswap64 | bswap32 | bswap16
+  | zext8 | zext16 | zext32 | sext8 | sext16 | sext32
+  deriving DecidableEq, Repr, Inhabited
+
+namespace AluOp
+
+@[inline] def code : AluOp → UInt8
+  | .add64 => 0   | .sub64 => 1   | .and64 => 2   | .or64 => 3    | .xor64 => 4
+  | .mul64 => 5   | .shl64 => 6   | .lshr64 => 7  | .ashr64 => 8
+  | .add32 => 9   | .sub32 => 10  | .and32 => 11  | .or32 => 12   | .xor32 => 13
+  | .mul32 => 14  | .shl32 => 15  | .lshr32 => 16 | .ashr32 => 17
+  | .udiv64 => 18 | .urem64 => 19 | .sdiv64 => 20 | .srem64 => 21
+  | .udiv32 => 22 | .urem32 => 23 | .sdiv32 => 24 | .srem32 => 25
+  | .clz64 => 26  | .ctz64 => 27  | .popcnt64 => 28
+  | .clz32 => 29  | .ctz32 => 30  | .popcnt32 => 31
+  | .bswap64 => 32 | .bswap32 => 33 | .bswap16 => 34
+  | .zext8 => 35  | .zext16 => 36 | .zext32 => 37
+  | .sext8 => 38  | .sext16 => 39 | .sext32 => 40
+
+@[inline] def ofCode? : UInt8 → Option AluOp
+  | 0 => some .add64   | 1 => some .sub64   | 2 => some .and64   | 3 => some .or64    | 4 => some .xor64
+  | 5 => some .mul64   | 6 => some .shl64   | 7 => some .lshr64  | 8 => some .ashr64
+  | 9 => some .add32   | 10 => some .sub32  | 11 => some .and32  | 12 => some .or32   | 13 => some .xor32
+  | 14 => some .mul32  | 15 => some .shl32  | 16 => some .lshr32 | 17 => some .ashr32
+  | 18 => some .udiv64 | 19 => some .urem64 | 20 => some .sdiv64 | 21 => some .srem64
+  | 22 => some .udiv32 | 23 => some .urem32 | 24 => some .sdiv32 | 25 => some .srem32
+  | 26 => some .clz64  | 27 => some .ctz64  | 28 => some .popcnt64
+  | 29 => some .clz32  | 30 => some .ctz32  | 31 => some .popcnt32
+  | 32 => some .bswap64 | 33 => some .bswap32 | 34 => some .bswap16
+  | 35 => some .zext8  | 36 => some .zext16 | 37 => some .zext32
+  | 38 => some .sext8  | 39 => some .sext16 | 40 => some .sext32
+  | _ => none
+
+theorem ofCode_code (op : AluOp) : ofCode? op.code = some op := by
+  cases op <;> rfl
+
+end AluOp
+
+/-- 128-bit wide carry / borrow / double-width multiply operations producing `(dstLo, dstHi)`. -/
+inductive WideOp where
+  | addCarry64
+  | subBorrow64
+  | umulWide64
+  | smulWide64
+  deriving DecidableEq, Repr, Inhabited
+
+namespace WideOp
+
+@[inline] def code : WideOp → UInt8
+  | .addCarry64  => 0
+  | .subBorrow64 => 1
+  | .umulWide64  => 2
+  | .smulWide64  => 3
+
+@[inline] def ofCode? : UInt8 → Option WideOp
+  | 0 => some .addCarry64
+  | 1 => some .subBorrow64
+  | 2 => some .umulWide64
+  | 3 => some .smulWide64
+  | _ => none
+
+theorem ofCode_code (op : WideOp) : ofCode? op.code = some op := by
+  cases op <;> rfl
+
+end WideOp
+
+/-- Integer comparison predicates. -/
+inductive CmpCond where
+  | eq | ne | ult | ule | ugt | uge | slt | sle | sgt | sge
+  deriving DecidableEq, Repr, Inhabited
+
+namespace CmpCond
+
+@[inline] def code : CmpCond → UInt8
+  | .eq => 0 | .ne => 1 | .ult => 2 | .ule => 3 | .ugt => 4
+  | .uge => 5 | .slt => 6 | .sle => 7 | .sgt => 8 | .sge => 9
+
+@[inline] def ofCode? : UInt8 → Option CmpCond
+  | 0 => some .eq  | 1 => some .ne  | 2 => some .ult | 3 => some .ule | 4 => some .ugt
+  | 5 => some .uge | 6 => some .slt | 7 => some .sle | 8 => some .sgt | 9 => some .sge
+  | _ => none
+
+theorem ofCode_code (c : CmpCond) : ofCode? c.code = some c := by
+  cases c <;> rfl
+
+end CmpCond
+
+/-- Memory access byte width (`1, 2, 4, 8, 16` bytes). -/
+inductive MemWidth where
+  | w8 | w16 | w32 | w64 | w128
+  deriving DecidableEq, Repr, Inhabited
+
+namespace MemWidth
+
+@[inline] def bytes : MemWidth → Nat
+  | .w8   => 1
+  | .w16  => 2
+  | .w32  => 4
+  | .w64  => 8
+  | .w128 => 16
+
+theorem bytes_le_16 (w : MemWidth) : w.bytes ≤ 16 := by
+  cases w <;> decide
+
+@[inline] def code : MemWidth → UInt8
+  | .w8   => 0
+  | .w16  => 1
+  | .w32  => 2
+  | .w64  => 3
+  | .w128 => 4
+
+@[inline] def ofCode? : UInt8 → Option MemWidth
+  | 0 => some .w8
+  | 1 => some .w16
+  | 2 => some .w32
+  | 3 => some .w64
+  | 4 => some .w128
+  | _ => none
+
+theorem ofCode_code (w : MemWidth) : ofCode? w.code = some w := by
+  cases w <;> rfl
+
+end MemWidth
+
+/-- One 16-byte operation or block terminator slot in `MachSSA`. -/
+inductive MachSlot where
+  | const64    (ty : ValTy) (dst : VReg) (imm : UInt64)
+  | mov        (ty : ValTy) (dst src : VReg)
+  | alu        (op : AluOp) (dst src1 src2 : VReg)
+  | aluImm     (op : AluOp) (dst src1 : VReg) (imm32 : UInt32)
+  | wide       (op : WideOp) (dstLo dstHi src1 src2 src3 : VReg)
+  | cmp        (cc : CmpCond) (is32 : Bool) (dst src1 src2 : VReg)
+  | select     (ty : ValTy) (dst cond vTrue vFalse : VReg)
+  | sliceLoad  (w : MemWidth) (zext : Bool) (dst : VReg) (viewId : UInt16) (idx tok : VReg) (disp : UInt32)
+  | sliceStore (w : MemWidth) (tokOut : VReg) (viewId : UInt16) (idx valReg tokIn : VReg) (disp : UInt32)
+  | viewLen    (dst : VReg) (viewId : UInt16) (tok : VReg)
+  | observePt  (obsId : UInt32) (tok : VReg)
+  | call       (retTy : ValTy) (dst tokOut calleeId argsOff : UInt16) (argsCnt : UInt8) (tokIn : VReg)
+  | fpSimd     (opCode : UInt8) (dst src1 src2 src3 : VReg) (imm32 : UInt32)
+  | shapeGuard (dstGuard obj tok : VReg) (shapeId : UInt32)
+  | shapeLoad  (dst obj guardReg tok : VReg) (slotIdx : UInt32)
+  | shapeStore (tokOut obj valReg guardReg tokIn : VReg) (slotIdx : UInt32)
+  | br         (targetBlk argsOff : UInt16) (argsCnt : UInt8) (tokIn : VReg)
+  | brCond     (cond trueBlk tArgsOff : UInt16) (tArgsCnt : UInt8) (falseBlk fArgsOff : UInt16) (fArgsCnt : UInt8) (tokIn : VReg)
+  | tailCall   (calleeId argsOff : UInt16) (argsCnt : UInt8) (tokIn : VReg)
+  | ret        (retTy : ValTy) (valReg tokIn : VReg)
+  | trap       (trapCode : UInt32)
+  deriving DecidableEq, Repr, Inhabited
+
+namespace MachSlot
+
+@[inline] def isTerminator : MachSlot → Bool
+  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => true
+  | _ => false
+
+/-! ## 16-Byte Little-Endian Word Packing (`(w0, w1) : UInt64 × UInt64`) -/
+
+@[inline] def packW0 (tag sub : UInt8) (a b c : UInt16) : UInt64 :=
+  tag.toUInt64 |||
+  (sub.toUInt64 <<< 8) |||
+  (a.toUInt64 <<< 16) |||
+  (b.toUInt64 <<< 32) |||
+  (c.toUInt64 <<< 48)
+
+@[inline] def packW1 (d e : UInt16) (imm32 : UInt32) : UInt64 :=
+  d.toUInt64 |||
+  (e.toUInt64 <<< 16) |||
+  (imm32.toUInt64 <<< 32)
+
+@[inline] def unpackTag (w0 : UInt64) : UInt8 := (w0 &&& 0xFF).toUInt8
+@[inline] def unpackSub (w0 : UInt64) : UInt8 := ((w0 >>> 8) &&& 0xFF).toUInt8
+@[inline] def unpackA   (w0 : UInt64) : UInt16 := ((w0 >>> 16) &&& 0xFFFF).toUInt16
+@[inline] def unpackB   (w0 : UInt64) : UInt16 := ((w0 >>> 32) &&& 0xFFFF).toUInt16
+@[inline] def unpackC   (w0 : UInt64) : UInt16 := ((w0 >>> 48) &&& 0xFFFF).toUInt16
+
+@[inline] def unpackD     (w1 : UInt64) : UInt16 := (w1 &&& 0xFFFF).toUInt16
+@[inline] def unpackE     (w1 : UInt64) : UInt16 := ((w1 >>> 16) &&& 0xFFFF).toUInt16
+@[inline] def unpackImm32 (w1 : UInt64) : UInt32 := (w1 >>> 32).toUInt32
+
+private theorem unpack_packW0 (tag sub : UInt8) (a b c : UInt16) :
+    unpackTag (packW0 tag sub a b c) = tag ∧
+    unpackSub (packW0 tag sub a b c) = sub ∧
+    unpackA (packW0 tag sub a b c) = a ∧
+    unpackB (packW0 tag sub a b c) = b ∧
+    unpackC (packW0 tag sub a b c) = c := by
+  have hshl (x y : UInt64) : (x <<< y).toNat = x.toNat * 2 ^ (y.toNat % 64) % 2 ^ 64 :=
+    (UInt64.toNat_shiftLeft x y).trans (congrArg (· % 2 ^ 64) (Nat.shiftLeft_eq _ _))
+  have hshr (x y : UInt64) : (x >>> y).toNat = x.toNat / 2 ^ (y.toNat % 64) :=
+    (UInt64.toNat_shiftRight x y).trans (Nat.shiftRight_eq_div_pow _ _)
+  have ht := tag.toNat_lt
+  have hs := sub.toNat_lt
+  have ha := a.toNat_lt
+  have hb := b.toNat_lt
+  have hc := c.toNat_lt
+  have hw0 : (packW0 tag sub a b c).toNat =
+      tag.toNat + sub.toNat * 256 + a.toNat * 65536 + b.toNat * 4294967296 + c.toNat * 281474976710656 := by
+    unfold packW0
+    simp only [UInt64.toNat_or, hshl, UInt8.toNat_toUInt64, UInt16.toNat_toUInt64]
+    rw [show (8 : UInt64).toNat % 64 = 8 from rfl,
+        show (16 : UInt64).toNat % 64 = 16 from rfl,
+        show (32 : UInt64).toNat % 64 = 32 from rfl,
+        show (48 : UInt64).toNat % 64 = 48 from rfl,
+        Nat.mod_eq_of_lt (by omega : sub.toNat * 2 ^ 8 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : a.toNat * 2 ^ 16 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : b.toNat * 2 ^ 32 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : c.toNat * 2 ^ 48 < 2 ^ 64)]
+    have h1 : tag.toNat ||| sub.toNat * 2 ^ 8 = tag.toNat + sub.toNat * 2 ^ 8 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    have h2 : (tag.toNat + sub.toNat * 2 ^ 8) ||| a.toNat * 2 ^ 16 =
+        tag.toNat + sub.toNat * 2 ^ 8 + a.toNat * 2 ^ 16 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    have h3 : (tag.toNat + sub.toNat * 2 ^ 8 + a.toNat * 2 ^ 16) ||| b.toNat * 2 ^ 32 =
+        tag.toNat + sub.toNat * 2 ^ 8 + a.toNat * 2 ^ 16 + b.toNat * 2 ^ 32 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    have h4 : (tag.toNat + sub.toNat * 2 ^ 8 + a.toNat * 2 ^ 16 + b.toNat * 2 ^ 32) ||| c.toNat * 2 ^ 48 =
+        tag.toNat + sub.toNat * 2 ^ 8 + a.toNat * 2 ^ 16 + b.toNat * 2 ^ 32 + c.toNat * 2 ^ 48 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    rw [h1, h2, h3, h4]
+  have hmask8 (x : Nat) : x &&& 255 = x % 256 := by
+    change x &&& (2 ^ 8 - 1) = x % 2 ^ 8
+    exact Nat.and_two_pow_sub_one_eq_mod x 8
+  have hmask16 (x : Nat) : x &&& 65535 = x % 65536 := by
+    change x &&& (2 ^ 16 - 1) = x % 2 ^ 16
+    exact Nat.and_two_pow_sub_one_eq_mod x 16
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · apply UInt8.toNat_inj.mp
+    unfold unpackTag
+    rw [UInt64.toNat_toUInt8, UInt64.toNat_and, hw0, show (0xFF : UInt64).toNat = 255 from rfl, hmask8]
+    omega
+  · apply UInt8.toNat_inj.mp
+    unfold unpackSub
+    rw [UInt64.toNat_toUInt8, UInt64.toNat_and, hshr, show (8 : UInt64).toNat % 64 = 8 from rfl, hw0,
+        show (0xFF : UInt64).toNat = 255 from rfl, hmask8]
+    omega
+  · apply UInt16.toNat_inj.mp
+    unfold unpackA
+    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (16 : UInt64).toNat % 64 = 16 from rfl, hw0,
+        show (0xFFFF : UInt64).toNat = 65535 from rfl, hmask16]
+    omega
+  · apply UInt16.toNat_inj.mp
+    unfold unpackB
+    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (32 : UInt64).toNat % 64 = 32 from rfl, hw0,
+        show (0xFFFF : UInt64).toNat = 65535 from rfl, hmask16]
+    omega
+  · apply UInt16.toNat_inj.mp
+    unfold unpackC
+    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (48 : UInt64).toNat % 64 = 48 from rfl, hw0,
+        show (0xFFFF : UInt64).toNat = 65535 from rfl, hmask16]
+    omega
+
+private theorem unpack_packW1 (d e : UInt16) (imm32 : UInt32) :
+    unpackD (packW1 d e imm32) = d ∧
+    unpackE (packW1 d e imm32) = e ∧
+    unpackImm32 (packW1 d e imm32) = imm32 := by
+  have hshl (x y : UInt64) : (x <<< y).toNat = x.toNat * 2 ^ (y.toNat % 64) % 2 ^ 64 :=
+    (UInt64.toNat_shiftLeft x y).trans (congrArg (· % 2 ^ 64) (Nat.shiftLeft_eq _ _))
+  have hshr (x y : UInt64) : (x >>> y).toNat = x.toNat / 2 ^ (y.toNat % 64) :=
+    (UInt64.toNat_shiftRight x y).trans (Nat.shiftRight_eq_div_pow _ _)
+  have hd := d.toNat_lt
+  have he := e.toNat_lt
+  have hi := imm32.toNat_lt
+  have hw1 : (packW1 d e imm32).toNat = d.toNat + e.toNat * 65536 + imm32.toNat * 4294967296 := by
+    unfold packW1
+    simp only [UInt64.toNat_or, hshl, UInt16.toNat_toUInt64, UInt32.toNat_toUInt64]
+    rw [show (16 : UInt64).toNat % 64 = 16 from rfl,
+        show (32 : UInt64).toNat % 64 = 32 from rfl,
+        Nat.mod_eq_of_lt (by omega : e.toNat * 2 ^ 16 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : imm32.toNat * 2 ^ 32 < 2 ^ 64)]
+    have h1 : d.toNat ||| e.toNat * 2 ^ 16 = d.toNat + e.toNat * 2 ^ 16 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    have h2 : (d.toNat + e.toNat * 2 ^ 16) ||| imm32.toNat * 2 ^ 32 =
+        d.toNat + e.toNat * 2 ^ 16 + imm32.toNat * 2 ^ 32 := by
+      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
+    rw [h1, h2]
+  have hmask16 (x : Nat) : x &&& 65535 = x % 65536 := by
+    change x &&& (2 ^ 16 - 1) = x % 2 ^ 16
+    exact Nat.and_two_pow_sub_one_eq_mod x 16
+  refine ⟨?_, ?_, ?_⟩
+  · apply UInt16.toNat_inj.mp
+    unfold unpackD
+    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hw1, show (0xFFFF : UInt64).toNat = 65535 from rfl, hmask16]
+    omega
+  · apply UInt16.toNat_inj.mp
+    unfold unpackE
+    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (16 : UInt64).toNat % 64 = 16 from rfl, hw1,
+        show (0xFFFF : UInt64).toNat = 65535 from rfl, hmask16]
+    omega
+  · apply UInt32.toNat_inj.mp
+    unfold unpackImm32
+    rw [UInt64.toNat_toUInt32, hshr, show (32 : UInt64).toNat % 64 = 32 from rfl, hw1]
+    omega
+
+/-- Encode any `MachSlot` into 16 bytes `(w0, w1 : UInt64)`. -/
+def encodeSlot : MachSlot → UInt64 × UInt64
+  | .const64 ty dst imm =>
+    (packW0 1 ty.code dst 0 0, imm)
+  | .mov ty dst src =>
+    (packW0 2 ty.code dst src 0, 0)
+  | .alu op dst src1 src2 =>
+    (packW0 3 op.code dst src1 src2, 0)
+  | .aluImm op dst src1 imm32 =>
+    (packW0 4 op.code dst src1 0, packW1 0 0 imm32)
+  | .wide op dstLo dstHi src1 src2 src3 =>
+    (packW0 5 op.code dstLo dstHi src1, packW1 src2 src3 0)
+  | .cmp cc is32 dst src1 src2 =>
+    (packW0 6 (cc.code + if is32 then 16 else 0) dst src1 src2, 0)
+  | .select ty dst cond vTrue vFalse =>
+    (packW0 7 ty.code dst cond vTrue, packW1 vFalse 0 0)
+  | .sliceLoad w zext dst viewId idx tok disp =>
+    (packW0 8 (w.code + if zext then 16 else 0) dst viewId idx, packW1 tok 0 disp)
+  | .sliceStore w tokOut viewId idx valReg tokIn disp =>
+    (packW0 9 w.code tokOut viewId idx, packW1 valReg tokIn disp)
+  | .viewLen dst viewId tok =>
+    (packW0 10 0 dst viewId tok, 0)
+  | .observePt obsId tok =>
+    (packW0 11 0 tok 0 0, packW1 0 0 obsId)
+  | .call retTy dst tokOut calleeId argsOff argsCnt tokIn =>
+    (packW0 12 retTy.code dst tokOut calleeId, packW1 argsOff tokIn argsCnt.toUInt32)
+  | .fpSimd opCode dst src1 src2 src3 imm32 =>
+    (packW0 13 opCode dst src1 src2, packW1 src3 0 imm32)
+  | .shapeGuard dstGuard obj tok shapeId =>
+    (packW0 14 0 dstGuard obj tok, packW1 0 0 shapeId)
+  | .shapeLoad dst obj guardReg tok slotIdx =>
+    (packW0 15 0 dst obj guardReg, packW1 tok 0 slotIdx)
+  | .shapeStore tokOut obj valReg guardReg tokIn slotIdx =>
+    (packW0 16 0 tokOut obj valReg, packW1 guardReg tokIn slotIdx)
+  | .br targetBlk argsOff argsCnt tokIn =>
+    (packW0 20 argsCnt targetBlk argsOff tokIn, 0)
+  | .brCond cond trueBlk tArgsOff tArgsCnt falseBlk fArgsOff fArgsCnt tokIn =>
+    (packW0 21 tArgsCnt cond trueBlk tArgsOff,
+     packW1 falseBlk fArgsOff (fArgsCnt.toUInt32 + tokIn.toUInt32 * 65536))
+  | .tailCall calleeId argsOff argsCnt tokIn =>
+    (packW0 22 argsCnt calleeId argsOff tokIn, 0)
+  | .ret retTy valReg tokIn =>
+    (packW0 23 retTy.code valReg tokIn 0, 0)
+  | .trap trapCode =>
+    (packW0 24 0 0 0 0, packW1 0 0 trapCode)
+
+/-- Decode a 16-byte `(w0, w1 : UInt64)` pair from `opsSlab` into a `MachSlot`. -/
+def decodeSlot (w0 w1 : UInt64) : Option MachSlot :=
+  let tag := unpackTag w0
+  let sub := unpackSub w0
+  let a   := unpackA w0
+  let b   := unpackB w0
+  let c   := unpackC w0
+  let d   := unpackD w1
+  let e   := unpackE w1
+  let imm := unpackImm32 w1
+  match tag with
+  | 1 => (ValTy.ofCode? sub).map fun ty => .const64 ty a w1
+  | 2 => (ValTy.ofCode? sub).map fun ty => .mov ty a b
+  | 3 => (AluOp.ofCode? sub).map fun op => .alu op a b c
+  | 4 => (AluOp.ofCode? sub).map fun op => .aluImm op a b imm
+  | 5 => (WideOp.ofCode? sub).map fun op => .wide op a b c d e
+  | 6 =>
+    let is32 := decide (16 ≤ sub)
+    let base := if is32 then sub - 16 else sub
+    (CmpCond.ofCode? base).map fun cc => .cmp cc is32 a b c
+  | 7 => (ValTy.ofCode? sub).map fun ty => .select ty a b c d
+  | 8 =>
+    let zext := decide (16 ≤ sub)
+    let base := if zext then sub - 16 else sub
+    (MemWidth.ofCode? base).map fun w => .sliceLoad w zext a b c d imm
+  | 9 => (MemWidth.ofCode? sub).map fun w => .sliceStore w a b c d e imm
+  | 10 => some (.viewLen a b c)
+  | 11 => some (.observePt imm a)
+  | 12 =>
+    if imm < 256 then
+      (ValTy.ofCode? sub).map fun ty => .call ty a b c d imm.toUInt8 e
+    else none
+  | 13 => some (.fpSimd sub a b c d imm)
+  | 14 => some (.shapeGuard a b c imm)
+  | 15 => some (.shapeLoad a b c d imm)
+  | 16 => some (.shapeStore a b c d e imm)
+  | 20 => some (.br a b sub c)
+  | 21 =>
+    let fCnt := imm &&& 0xFFFF
+    let tok  := (imm >>> 16).toUInt16
+    if fCnt < 256 then
+      some (.brCond a b c sub d e fCnt.toUInt8 tok)
+    else none
+  | 22 => some (.tailCall a b sub c)
+  | 23 => (ValTy.ofCode? sub).map fun ty => .ret ty a b
+  | 24 => some (.trap imm)
+  | _  => none
+
+/-- Exact round-trip bijection for the 16-byte `MachSSA` slab codec. -/
+theorem decodeSlot_encodeSlot (s : MachSlot) :
+    decodeSlot (encodeSlot s).1 (encodeSlot s).2 = some s := by
+  cases s with
+  | const64 ty dst imm =>
+    obtain ⟨h1, h2, h3, _, _⟩ := unpack_packW0 1 ty.code dst 0 0
+    simp [encodeSlot, decodeSlot, h1, h2, h3, ValTy.ofCode_code]
+  | mov ty dst src =>
+    obtain ⟨h1, h2, h3, h4, _⟩ := unpack_packW0 2 ty.code dst src 0
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, ValTy.ofCode_code]
+  | alu op dst s1 s2 =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 3 op.code dst s1 s2
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, AluOp.ofCode_code]
+  | aluImm op dst s1 imm32 =>
+    obtain ⟨h1, h2, h3, h4, _⟩ := unpack_packW0 4 op.code dst s1 0
+    obtain ⟨_, _, hi⟩ := unpack_packW1 0 0 imm32
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, hi, AluOp.ofCode_code]
+  | wide op dLo dHi s1 s2 s3 =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 5 op.code dLo dHi s1
+    obtain ⟨hd, he, _⟩ := unpack_packW1 s2 s3 0
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, he, WideOp.ofCode_code]
+  | cmp cc is32 dst s1 s2 =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 6 (cc.code + if is32 then 16 else 0) dst s1 s2
+    simp only [encodeSlot, decodeSlot, h1, h2, h3, h4, h5]
+    cases cc <;> cases is32 <;> rfl
+  | select ty dst cond vt vf =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 7 ty.code dst cond vt
+    obtain ⟨hd, _, _⟩ := unpack_packW1 vf 0 0
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, ValTy.ofCode_code]
+  | sliceLoad w zext dst vid idx tok disp =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 8 (w.code + if zext then 16 else 0) dst vid idx
+    obtain ⟨hd, _, hi⟩ := unpack_packW1 tok 0 disp
+    simp only [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, hi]
+    cases w <;> cases zext <;> rfl
+  | sliceStore w tokOut vid idx valReg tokIn disp =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 9 w.code tokOut vid idx
+    obtain ⟨hd, he, hi⟩ := unpack_packW1 valReg tokIn disp
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, he, hi, MemWidth.ofCode_code]
+  | viewLen dst vid tok =>
+    obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 10 0 dst vid tok
+    simp [encodeSlot, decodeSlot, h1, h3, h4, h5]
+  | observePt obsId tok =>
+    obtain ⟨h1, _, h3, _, _⟩ := unpack_packW0 11 0 tok 0 0
+    obtain ⟨_, _, hi⟩ := unpack_packW1 0 0 obsId
+    simp [encodeSlot, decodeSlot, h1, h3, hi]
+  | call retTy dst tokOut callee argsOff argsCnt tokIn =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 12 retTy.code dst tokOut callee
+    obtain ⟨hd, he, hi⟩ := unpack_packW1 argsOff tokIn argsCnt.toUInt32
+    have hlt : argsCnt.toUInt32 < 256 := by
+      rw [UInt32.lt_iff_toNat_lt, UInt8.toNat_toUInt32]
+      exact argsCnt.toNat_lt
+    have hcast : argsCnt.toUInt32.toUInt8 = argsCnt := by
+      apply UInt8.toNat_inj.mp
+      rw [UInt32.toNat_toUInt8, UInt8.toNat_toUInt32, Nat.mod_eq_of_lt argsCnt.toNat_lt]
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, he, hi, hlt, hcast, ValTy.ofCode_code]
+  | fpSimd opCode dst s1 s2 s3 imm32 =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 13 opCode dst s1 s2
+    obtain ⟨hd, _, hi⟩ := unpack_packW1 s3 0 imm32
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, hi]
+  | shapeGuard dg obj tok sid =>
+    obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 14 0 dg obj tok
+    obtain ⟨_, _, hi⟩ := unpack_packW1 0 0 sid
+    simp [encodeSlot, decodeSlot, h1, h3, h4, h5, hi]
+  | shapeLoad dst obj gr tok sidx =>
+    obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 15 0 dst obj gr
+    obtain ⟨hd, _, hi⟩ := unpack_packW1 tok 0 sidx
+    simp [encodeSlot, decodeSlot, h1, h3, h4, h5, hd, hi]
+  | shapeStore tokOut obj vr gr tokIn sidx =>
+    obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 16 0 tokOut obj vr
+    obtain ⟨hd, he, hi⟩ := unpack_packW1 gr tokIn sidx
+    simp [encodeSlot, decodeSlot, h1, h3, h4, h5, hd, he, hi]
+  | br tgt aOff aCnt tokIn =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 20 aCnt tgt aOff tokIn
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5]
+  | brCond cond tb tOff tCnt fb fOff fCnt tokIn =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 21 tCnt cond tb tOff
+    obtain ⟨hd, he, hi⟩ := unpack_packW1 fb fOff (fCnt.toUInt32 + tokIn.toUInt32 * 65536)
+    have hf := fCnt.toNat_lt
+    have ht := tokIn.toNat_lt
+    have himmNat : (fCnt.toUInt32 + tokIn.toUInt32 * 65536).toNat = fCnt.toNat + tokIn.toNat * 65536 := by
+      rw [UInt32.toNat_add, UInt32.toNat_mul, UInt8.toNat_toUInt32, UInt16.toNat_toUInt32,
+          show (65536 : UInt32).toNat = 65536 from rfl,
+          Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    have hmask16 : ((fCnt.toUInt32 + tokIn.toUInt32 * 65536) &&& 0xFFFF) = fCnt.toUInt32 := by
+      apply UInt32.toNat_inj.mp
+      rw [UInt32.toNat_and, himmNat, show (0xFFFF : UInt32).toNat = 2 ^ 16 - 1 from rfl,
+          Nat.and_two_pow_sub_one_eq_mod, UInt8.toNat_toUInt32]
+      omega
+    have hshr16 : ((fCnt.toUInt32 + tokIn.toUInt32 * 65536) >>> 16).toUInt16 = tokIn := by
+      apply UInt16.toNat_inj.mp
+      rw [UInt32.toNat_toUInt16, UInt32.toNat_shiftRight, show (16 : UInt32).toNat % 32 = 16 from rfl,
+          Nat.shiftRight_eq_div_pow, himmNat]
+      omega
+    have hlt : fCnt.toUInt32 < 256 := by
+      rw [UInt32.lt_iff_toNat_lt, UInt8.toNat_toUInt32]; exact hf
+    have hcast : fCnt.toUInt32.toUInt8 = fCnt := by
+      apply UInt8.toNat_inj.mp
+      rw [UInt32.toNat_toUInt8, UInt8.toNat_toUInt32, Nat.mod_eq_of_lt hf]
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, he, hi, hmask16, hshr16, hlt, hcast]
+  | tailCall callee aOff aCnt tokIn =>
+    obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 22 aCnt callee aOff tokIn
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5]
+  | ret retTy valReg tokIn =>
+    obtain ⟨h1, h2, h3, h4, _⟩ := unpack_packW0 23 retTy.code valReg tokIn 0
+    simp [encodeSlot, decodeSlot, h1, h2, h3, h4, ValTy.ofCode_code]
+  | trap code =>
+    obtain ⟨h1, _, _, _, _⟩ := unpack_packW0 24 0 0 0 0
+    obtain ⟨_, _, hi⟩ := unpack_packW1 0 0 code
+    simp [encodeSlot, decodeSlot, h1, hi]
+
+#trjitt_verify_axioms decodeSlot_encodeSlot
+
+end MachSlot
+
+/-! ## Basic Blocks, Procedures, and Flat `ByteArray` Slab Modules -/
+
+/-- Basic-block header over a `MachFunc`'s flat `opsSlab` and `argsSlab`.
+    Every block carries its value parameters `paramsOff..paramsOff+paramsCnt` plus its explicit
+    `WireQty.one` linear arena/heap state token parameter `tokParam`. -/
+structure MachBlock where
+  startOp   : UInt32
+  endOp     : UInt32
+  paramsOff : UInt16
+  paramsCnt : UInt8
+  tokParam  : VReg
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Side-table location of a canonical `MachSSA` virtual register at an `ObservePt`. -/
+inductive PhysLoc where
+  | gpr       (regIdx : UInt8)
+  | simd      (regIdx : UInt8)
+  | stackSlot (frameDisp : Int32)
+  | constVal  (bits : UInt64)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Coarse bounded-slack observation descriptor (`< 15 µs` roll-forward slack). -/
+structure ObserveEntry where
+  obsId     : UInt32
+  blockId   : UInt16
+  opIdx     : UInt32
+  nativeOff : UInt32
+  liveMap   : Array (VReg × PhysLoc)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A callable `MachSSA` procedure (`λ`) backed by flat `16 B`-per-op `opsSlab : ByteArray`
+    and `2 B`-per-reg `argsSlab : ByteArray`. -/
+structure MachFunc where
+  name      : String
+  numRegs   : UInt16
+  arity     : UInt8
+  retTy     : ValTy
+  numOps    : UInt32
+  opsSlab   : ByteArray
+  argsSlab  : ByteArray
+  blocks    : Array MachBlock
+  regTypes  : Array ValTy
+  deriving Inhabited
+
+namespace MachFunc
+
+/-- Read the 16-byte `MachSlot` at index `i` directly from `opsSlab`. -/
+@[inline] def getSlot? (fn : MachFunc) (i : Nat) : Option MachSlot :=
+  if i < fn.numOps.toNat ∧ 16 * (i + 1) ≤ fn.opsSlab.size then
+    MachSlot.decodeSlot (baReadU64LE fn.opsSlab (16 * i)) (baReadU64LE fn.opsSlab (16 * i + 8))
+  else
+    none
+
+private def decodeArgsStream : Nat → List UInt8 → Option (List VReg)
+  | 0, _ => some []
+  | n + 1, b0 :: b1 :: rest =>
+    match decodeArgsStream n rest with
+    | some tail => some ((b0.toUInt16 ||| (b1.toUInt16 <<< 8)) :: tail)
+    | none => none
+  | _ + 1, _ => none
+
+/-- Read `cnt` `VReg` arguments starting at index `off` in `argsSlab` (`2 B` per `VReg`). -/
+def getArgs (fn : MachFunc) (off : UInt16) (cnt : UInt8) : Option (List VReg) :=
+  let start := off.toNat
+  let n := cnt.toNat
+  if 2 * (start + n) ≤ fn.argsSlab.size then
+    decodeArgsStream n (fn.argsSlab.data.toList.drop (2 * start))
+  else
+    none
+
+/-- Linear $O(N)$ streaming decoder over `opsSlab` (`16 B` per `MachSlot`, zero random `ByteArray.get!` walks). -/
+def decodeSlotsStream : Nat → List UInt8 → Option (List MachSlot)
+  | 0, [] => some []
+  | 0, _ :: _ => none
+  | n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest =>
+    let w0 : UInt64 :=
+      b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
+      (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)
+    let w1 : UInt64 :=
+      c0.toUInt64 ||| (c1.toUInt64 <<< 8) ||| (c2.toUInt64 <<< 16) ||| (c3.toUInt64 <<< 24) |||
+      (c4.toUInt64 <<< 32) ||| (c5.toUInt64 <<< 40) ||| (c6.toUInt64 <<< 48) ||| (c7.toUInt64 <<< 56)
+    match MachSlot.decodeSlot w0 w1, decodeSlotsStream n rest with
+    | some sl, some tail => some (sl :: tail)
+    | _, _ => none
+  | _ + 1, _ => none
+
+def decodeAllSlots (fn : MachFunc) : Option (List MachSlot) :=
+  decodeSlotsStream fn.numOps.toNat fn.opsSlab.data.toList
+
+def blockSlices (fn : MachFunc) : Option (Array (List MachSlot)) :=
+  match fn.decodeAllSlots with
+  | none => none
+  | some allSlots =>
+    (List.range fn.blocks.size).foldlM (init := Array.empty) fun acc bi =>
+      let blk := fn.blocks[bi]!
+      let start := blk.startOp.toNat
+      let stop  := blk.endOp.toNat
+      if start < stop && stop ≤ fn.numOps.toNat then
+        let slice := (allSlots.drop start).take (stop - start)
+        if slice.length == stop - start then some (acc.push slice) else none
+      else none
+
+private def u16LeBytes (w : UInt16) : List UInt8 :=
+  [(w &&& 0xFF).toUInt8, ((w >>> 8) &&& 0xFF).toUInt8]
+
+private def u64LeBytes (w : UInt64) : List UInt8 :=
+  [(w &&& 0xFF).toUInt8,
+   ((w >>> 8)  &&& 0xFF).toUInt8,
+   ((w >>> 16) &&& 0xFF).toUInt8,
+   ((w >>> 24) &&& 0xFF).toUInt8,
+   ((w >>> 32) &&& 0xFF).toUInt8,
+   ((w >>> 40) &&& 0xFF).toUInt8,
+   ((w >>> 48) &&& 0xFF).toUInt8,
+   ((w >>> 56) &&& 0xFF).toUInt8]
+
+/-- Build a `MachFunc` from structured `Array MachSlot` into packed slabs in $O(N)$ structural `List`
+    concatenation (Tomar `2611.00373` kernel-WHNF discipline: zero quadratic `ByteArray.push`/`set!`
+    chains, zero `Std.Range`/`USize`/`WellFounded.fix`). -/
+def ofSlots (name : String) (arity : UInt8) (retTy : ValTy)
+    (regTypes : Array ValTy) (blocks : Array MachBlock)
+    (slots : Array MachSlot) (args : Array VReg) : MachFunc :=
+  let opsList := slots.toList.flatMap fun s =>
+    let (w0, w1) := MachSlot.encodeSlot s
+    u64LeBytes w0 ++ u64LeBytes w1
+  let argsList := args.toList.flatMap u16LeBytes
+  { name
+    numRegs  := regTypes.size.toUInt16
+    arity
+    retTy
+    numOps   := slots.size.toUInt32
+    opsSlab  := ByteArray.mk { toList := opsList }
+    argsSlab := ByteArray.mk { toList := argsList }
+    blocks
+    regTypes }
+
+end MachFunc
+
+/-- Module of mutually-callable `MachSSA` procedures (`call` & stack-neutral `tailCall`). -/
+structure MachModule where
+  funcs     : Array MachFunc
+  entryFunc : UInt16
+  rodata    : ByteArray := ByteArray.empty
+  deriving Inhabited
+
+/-! ## Linear State-Token (`WireQty.one`), Shape-Guard, & Coarse `ObservePt` Typechecker -/
+
+/-- Tracked active `ShapeGuard(obj, shapeId, tok)` fact in a basic block. -/
+structure GuardFact where
+  guardReg : VReg
+  objReg   : VReg
+  tokReg   : VReg
+  shapeId  : UInt32
+  deriving DecidableEq, Repr
+
+def regTy? (fn : MachFunc) (r : VReg) : Option ValTy :=
+  if h : r.toNat < fn.regTypes.size then some fn.regTypes[r.toNat] else none
+
+def isDefinedNonTok (fn : MachFunc) (defined : List VReg) (r : VReg) : Bool :=
+  defined.contains r &&
+  match regTy? fn r with
+  | some ty => ty != .tok && ty != .shapeGuard
+  | none    => false
+
+def isDefinedTy (fn : MachFunc) (defined : List VReg) (r : VReg) (expected : ValTy) : Bool :=
+  defined.contains r && (regTy? fn r == some expected)
+
+def checkDefineNonTok (fn : MachFunc) (defined : List VReg) (dst : VReg) (expected : ValTy) :
+    Option (List VReg) :=
+  if expected != .tok && !defined.contains dst && (regTy? fn dst == some expected) then
+    some (dst :: defined)
+  else
+    none
+
+def checkDefineFreshTok (fn : MachFunc) (defined : List VReg) (tokOut : VReg) :
+    Option (List VReg) :=
+  if !defined.contains tokOut && (regTy? fn tokOut == some .tok) then
+    some (tokOut :: defined)
+  else
+    none
+
+/-- Verify a linear sequence of non-terminator ops `[pc, lastOp)` under current live token `curTok`,
+    defined registers `defined`, and active `ShapeGuard` facts `guards`.
+    Notice: EVERY `tok → tok'` transition (`sliceStore`, `call`, `shapeStore`) advances `curTok := tok'`
+    and leaves `guards` referring to the old `tok` unusable whenever `shapeLoad`/`shapeStore` checks
+    `gf.tokReg == curTok`! -/
+def checkBlockOps (mods : Array MachFunc) (fn : MachFunc) :
+    List MachSlot → VReg → List VReg → List GuardFact → Option (VReg × List VReg × List GuardFact)
+  | [], curTok, defined, guards => some (curTok, defined, guards)
+  | s :: rest, curTok, defined, guards =>
+    if s.isTerminator then none else
+    match s with
+    | .const64 ty dst _ =>
+      match checkDefineNonTok fn defined dst ty with
+      | some def' => checkBlockOps mods fn rest curTok def' guards
+      | none => none
+    | .mov ty dst src =>
+      if isDefinedTy fn defined src ty then
+        match checkDefineNonTok fn defined dst ty with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .alu _ dst s1 s2 =>
+      if isDefinedNonTok fn defined s1 && isDefinedNonTok fn defined s2 then
+        match regTy? fn dst with
+        | some ty =>
+          match checkDefineNonTok fn defined dst ty with
+          | some def' => checkBlockOps mods fn rest curTok def' guards
+          | none => none
+        | none => none
+      else none
+    | .aluImm _ dst s1 _ =>
+      if isDefinedNonTok fn defined s1 then
+        match regTy? fn dst with
+        | some ty =>
+          match checkDefineNonTok fn defined dst ty with
+          | some def' => checkBlockOps mods fn rest curTok def' guards
+          | none => none
+        | none => none
+      else none
+    | .wide _ dLo dHi s1 s2 s3 =>
+      if dLo != dHi && isDefinedTy fn defined s1 .i64 && isDefinedTy fn defined s2 .i64 &&
+         (s3 == noReg || isDefinedTy fn defined s3 .i64) then
+        match checkDefineNonTok fn defined dLo .i64 with
+        | some def1 =>
+          match checkDefineNonTok fn def1 dHi .i64 with
+          | some def2 => checkBlockOps mods fn rest curTok def2 guards
+          | none => none
+        | none => none
+      else none
+    | .cmp _ _ dst s1 s2 =>
+      if isDefinedNonTok fn defined s1 && isDefinedNonTok fn defined s2 then
+        match checkDefineNonTok fn defined dst .i64 with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .select ty dst cond vt vf =>
+      if isDefinedNonTok fn defined cond && isDefinedTy fn defined vt ty && isDefinedTy fn defined vf ty then
+        match checkDefineNonTok fn defined dst ty with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .sliceLoad w _ dst _ idx tok _ =>
+      let resTy : ValTy := if w == .w128 then .v128 else .i64
+      if tok == curTok && isDefinedTy fn defined idx .i64 then
+        match checkDefineNonTok fn defined dst resTy with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .sliceStore w tokOut _ idx valReg tokIn _ =>
+      let okVal := if w == .w128 then isDefinedTy fn defined valReg .v128 else isDefinedNonTok fn defined valReg
+      if tokIn == curTok && isDefinedTy fn defined idx .i64 && okVal then
+        match checkDefineFreshTok fn defined tokOut with
+        | some def' => checkBlockOps mods fn rest tokOut def' guards
+        | none => none
+      else none
+    | .viewLen dst _ tok =>
+      if tok == curTok then
+        match checkDefineNonTok fn defined dst .i64 with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .observePt _ tok =>
+      if tok == curTok then
+        checkBlockOps mods fn rest curTok defined guards
+      else none
+    | .call retTy dst tokOut calleeId argsOff argsCnt tokIn =>
+      if h : calleeId.toNat < mods.size then
+        let callee := mods[calleeId.toNat]
+        match fn.getArgs argsOff argsCnt with
+        | some argRegs =>
+          if tokIn == curTok && callee.arity == argsCnt && callee.retTy == retTy &&
+             argRegs.all (isDefinedNonTok fn defined) then
+            match checkDefineNonTok fn defined dst retTy with
+            | some def1 =>
+              match checkDefineFreshTok fn def1 tokOut with
+              | some def2 => checkBlockOps mods fn rest tokOut def2 guards
+              | none => none
+            | none => none
+          else none
+        | none => none
+      else none
+    | .fpSimd _ dst s1 s2 s3 _ =>
+      let s1Ok := isDefinedNonTok fn defined s1
+      let s2Ok := s2 == noReg || isDefinedNonTok fn defined s2
+      let s3Ok := s3 == noReg || isDefinedNonTok fn defined s3
+      if s1Ok && s2Ok && s3Ok then
+        match regTy? fn dst with
+        | some ty =>
+          match checkDefineNonTok fn defined dst ty with
+          | some def' => checkBlockOps mods fn rest curTok def' guards
+          | none => none
+        | none => none
+      else none
+    | .shapeGuard dstGuard obj tok shapeId =>
+      if tok == curTok && isDefinedTy fn defined obj .i64 &&
+         !defined.contains dstGuard && (regTy? fn dstGuard == some .shapeGuard) then
+        let gf : GuardFact := { guardReg := dstGuard, objReg := obj, tokReg := curTok, shapeId }
+        checkBlockOps mods fn rest curTok (dstGuard :: defined) (gf :: guards)
+      else none
+    | .shapeLoad dst obj guardReg tok _ =>
+      let validGuard := guards.any fun gf =>
+        gf.guardReg == guardReg && gf.objReg == obj && gf.tokReg == curTok
+      if tok == curTok && validGuard && isDefinedTy fn defined obj .i64 then
+        match checkDefineNonTok fn defined dst .i64 with
+        | some def' => checkBlockOps mods fn rest curTok def' guards
+        | none => none
+      else none
+    | .shapeStore tokOut obj valReg guardReg tokIn _ =>
+      let validGuard := guards.any fun gf =>
+        gf.guardReg == guardReg && gf.objReg == obj && gf.tokReg == curTok
+      if tokIn == curTok && validGuard && isDefinedTy fn defined obj .i64 &&
+         isDefinedNonTok fn defined valReg then
+        -- Notice: in-place slot write to an ALREADY-allocated Shape slot preserves `obj`'s Shape,
+        -- so we may re-bind `guardReg`'s token ONLY for `obj` if desired, OR require re-guarding
+        -- across arbitrary heap mutations (`sliceStore` / `call`). Keeping strict `tokOut` invalidation
+        -- forces explicit re-guard or `PreservesShape` proof!
+        match checkDefineFreshTok fn defined tokOut with
+        | some def' => checkBlockOps mods fn rest tokOut def' guards
+        | none => none
+      else none
+    | _ => none
+
+private def checkJumpEdge (fn : MachFunc) (defined : List VReg) (tgtBlk : UInt16)
+    (argsOff : UInt16) (argsCnt : UInt8) : Bool :=
+  if h : tgtBlk.toNat < fn.blocks.size then
+    let b := fn.blocks[tgtBlk.toNat]
+    if b.paramsCnt != argsCnt then false else
+    match fn.getArgs argsOff argsCnt, fn.getArgs b.paramsOff b.paramsCnt with
+    | some actuals, some formals =>
+      actuals.length == formals.length &&
+      (actuals.zip formals).all fun (a, f) =>
+        isDefinedNonTok fn defined a && (regTy? fn a == regTy? fn f)
+    | _, _ => false
+  else false
+
+/-- Compute CFG predecessor block indices from pre-decoded block slices. -/
+def blockPredsFromSlices (nb : Nat) (bSlices : Array (List MachSlot)) : Array (List Nat) :=
+  (List.range nb).foldl (init := Array.replicate nb []) fun preds bi =>
+    match bSlices[bi]!.getLast? with
+    | some (.br tgt _ _ _) =>
+      if tgt.toNat < nb then
+        preds.set! tgt.toNat (bi :: preds[tgt.toNat]!)
+      else preds
+    | some (.brCond _ tb _ _ fb _ _ _) =>
+      let p1 := if tb.toNat < nb then preds.set! tb.toNat (bi :: preds[tb.toNat]!) else preds
+      if fb.toNat < nb && fb != tb then
+        p1.set! fb.toNat (bi :: p1[fb.toNat]!)
+      else p1
+    | _ => preds
+
+def blockPreds (fn : MachFunc) : Array (List Nat) :=
+  match fn.blockSlices with
+  | some bSlices => blockPredsFromSlices fn.blocks.size bSlices
+  | none => Array.replicate fn.blocks.size []
+
+/-- Non-token registers defined inside `blk` itself (its value parameters + its non-token op destinations). -/
+def blockLocalNonTokDefsSlice (fn : MachFunc) (blk : MachBlock) (bSlots : List MachSlot) : Option (List VReg) :=
+  match fn.getArgs blk.paramsOff blk.paramsCnt with
+  | none => none
+  | some params =>
+    (bSlots.take (bSlots.length - 1)).foldlM (init := params) fun acc slot =>
+      match slot with
+      | .const64 _ d _ | .mov _ d _ | .alu _ d _ _ | .aluImm _ d _ _
+      | .cmp _ _ d _ _ | .select _ d _ _ _ | .sliceLoad _ _ d _ _ _ _
+      | .viewLen d _ _ | .call _ d _ _ _ _ _ | .fpSimd _ d _ _ _ _
+      | .shapeLoad d _ _ _ _ =>
+        if acc.contains d then none else some (d :: acc)
+      | .wide _ dLo dHi _ _ _ =>
+        if dLo == dHi || acc.contains dLo || acc.contains dHi then none
+        else some (dHi :: dLo :: acc)
+      | .sliceStore .. | .observePt .. | .shapeGuard .. | .shapeStore .. =>
+        some acc
+      | _ => none
+
+private def addUniqueRegs : List VReg → List VReg → Option (List VReg)
+  | [], seen => some seen
+  | r :: rs, seen =>
+    if seen.contains r then none else addUniqueRegs rs (r :: seen)
+
+private def addBlockTokAndGuardDefsSlice (bSlots : List MachSlot) (seen : List VReg) :
+    Option (List VReg) :=
+  (bSlots.take (bSlots.length - 1)).foldlM (init := seen) fun acc sl =>
+    match sl with
+    | .sliceStore _ tOut .. | .call _ _ tOut .. | .shapeStore tOut .. =>
+      if acc.contains tOut then none else some (tOut :: acc)
+    | .shapeGuard gOut .. =>
+      if acc.contains gOut then none else some (gOut :: acc)
+    | _ => some acc
+
+private def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
+    Nat → Array (List VReg) → Array (List VReg) → Array (List VReg)
+  | 0, domIn, _ => domIn
+  | fuel + 1, _, curOut =>
+    let (nIn, nOut) := (List.range nb).foldl (init := (Array.empty, Array.empty))
+      fun (accIn, accOut) bi =>
+        if bi == 0 then
+          (accIn.push [], accOut.push localDefs[0]!)
+        else
+          match preds[bi]! with
+          | [] => (accIn.push [], accOut.push localDefs[bi]!)
+          | p0 :: ps =>
+            let inter := ps.foldl (fun acc p => acc.filter (curOut[p]!.contains)) curOut[p0]!
+            (accIn.push inter, accOut.push (localDefs[bi]! ++ inter))
+    if nOut == curOut then nIn else domFixLoop nb preds localDefs fuel nIn nOut
+
+/-- Compute dominating non-token definitions `domIn[b]` available at entry of each block `b`
+    using pre-decoded `bSlices` + early-exit fixed-point convergence. -/
+def computeDomDefsFromSlices (fn : MachFunc) (bSlices : Array (List MachSlot)) : Option (Array (List VReg)) :=
+  let nb := fn.blocks.size
+  if nb == 0 || bSlices.size != nb then none else
+  let stepChk := (List.range nb).foldlM (init := (([] : List VReg), ([] : List (List VReg))))
+    fun (allDefs, localRev) bi =>
+      let blk := fn.blocks[bi]!
+      let bSlots := bSlices[bi]!
+      match blockLocalNonTokDefsSlice fn blk bSlots with
+      | none => none
+      | some ldefs =>
+        if allDefs.contains blk.tokParam || ldefs.contains blk.tokParam then none else
+        match addUniqueRegs ldefs (blk.tokParam :: allDefs) with
+        | none => none
+        | some seen1 =>
+          match addBlockTokAndGuardDefsSlice bSlots seen1 with
+          | none => none
+          | some seen2 => some (seen2, ldefs :: localRev)
+  match stepChk with
+  | none => none
+  | some (allDefs, localRev) =>
+    let localDefs := localRev.reverse.toArray
+    let preds := blockPredsFromSlices nb bSlices
+    let initOut : Array (List VReg) := (List.range nb).foldl (init := Array.empty) fun acc bi =>
+      acc.push (if bi == 0 then localDefs[0]! else allDefs)
+    some (domFixLoop nb preds localDefs nb (Array.replicate nb []) initOut)
+
+def computeDomDefs (fn : MachFunc) : Option (Array (List VReg)) :=
+  match fn.blockSlices with
+  | some bSlices => computeDomDefsFromSlices fn bSlices
+  | none => none
+
+private def nodupRegs : List VReg → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && nodupRegs xs
+
+/-- Check one basic block's linear-token, SSA-dominance, and terminator typing on pre-decoded `slots`. -/
+def checkBlockWfSlice (mods : Array MachFunc) (fn : MachFunc) (blkIdx : Nat) (blk : MachBlock)
+    (slots : List MachSlot) (domIn : List VReg) : Bool :=
+  let start := blk.startOp.toNat
+  let stop  := blk.endOp.toNat
+  if !(start < stop && stop ≤ fn.numOps.toNat && slots.length == stop - start) then false else
+  if blkIdx == 0 && blk.paramsCnt != fn.arity then false else
+  if regTy? fn blk.tokParam != some .tok then false else
+  match fn.getArgs blk.paramsOff blk.paramsCnt with
+  | none => false
+  | some params =>
+    if params.contains blk.tokParam || !nodupRegs params then false else
+    if params.any domIn.contains then false else
+    if !params.all (fun p => match regTy? fn p with | some ty => ty != .tok && ty != .shapeGuard | none => false) then false else
+    let bodySlots := slots.take (slots.length - 1)
+    match slots.getLast? with
+    | none => false
+    | some term =>
+      if !term.isTerminator then false else
+      match checkBlockOps mods fn bodySlots blk.tokParam (blk.tokParam :: (params ++ domIn)) [] with
+      | none => false
+      | some (liveTok, defined, _) =>
+        match term with
+        | .br tgt aOff aCnt tokIn =>
+          tokIn == liveTok && checkJumpEdge fn defined tgt aOff aCnt
+        | .brCond cond tb tOff tCnt fb fOff fCnt tokIn =>
+          tokIn == liveTok && isDefinedNonTok fn defined cond &&
+          checkJumpEdge fn defined tb tOff tCnt &&
+          checkJumpEdge fn defined fb fOff fCnt
+        | .tailCall calleeId aOff aCnt tokIn =>
+          if h : calleeId.toNat < mods.size then
+            let callee := mods[calleeId.toNat]
+            match fn.getArgs aOff aCnt with
+            | some argRegs =>
+              tokIn == liveTok && callee.arity == aCnt && callee.retTy == fn.retTy &&
+              argRegs.all (isDefinedNonTok fn defined)
+            | none => false
+          else false
+        | .ret retTy valReg tokIn =>
+          tokIn == liveTok && retTy == fn.retTy && isDefinedTy fn defined valReg retTy
+        | .trap _ => true
+        | _ => false
+
+def checkBlockWf (mods : Array MachFunc) (fn : MachFunc) (blkIdx : Nat) (blk : MachBlock)
+    (domIn : List VReg) : Bool :=
+  match fn.blockSlices with
+  | some bSlices =>
+    if blkIdx < bSlices.size then checkBlockWfSlice mods fn blkIdx blk bSlices[blkIdx]! domIn else false
+  | none => false
+
+private def sliceHasObservePt (slots : List MachSlot) : Bool :=
+  slots.any fun sl => match sl with | .observePt .. => true | _ => false
+
+def checkObserveBoundedSlices (fn : MachFunc) (bSlices : Array (List MachSlot)) (maxSlackOps : Nat := 2048) : Bool :=
+  bSlices.size == fn.blocks.size &&
+  (List.range fn.blocks.size).all fun bi =>
+    let slots := bSlices[bi]!
+    let len := slots.length
+    if len == 0 || len > maxSlackOps then false else
+    match slots.getLast? with
+    | some (.br tgt _ _ _) =>
+      if tgt.toNat ≤ bi then
+        sliceHasObservePt slots || (tgt.toNat < bSlices.size && sliceHasObservePt bSlices[tgt.toNat]!)
+      else true
+    | some (.brCond _ tb _ _ fb _ _ _) =>
+      let okT := if tb.toNat ≤ bi then sliceHasObservePt slots || (tb.toNat < bSlices.size && sliceHasObservePt bSlices[tb.toNat]!) else true
+      let okF := if fb.toNat ≤ bi then sliceHasObservePt slots || (fb.toNat < bSlices.size && sliceHasObservePt bSlices[fb.toNat]!) else true
+      okT && okF
+    | some term => term.isTerminator
+    | none => false
+
+def checkObserveBounded (fn : MachFunc) (maxSlackOps : Nat := 2048) : Bool :=
+  match fn.blockSlices with
+  | some bSlices => checkObserveBoundedSlices fn bSlices maxSlackOps
+  | none => false
+
+/-- Full procedure well-formedness check (`16 B` slab geometry + global SSA dominance + linear tokens + coarse `ObservePt` slack). -/
+def checkFuncWf (mods : Array MachFunc) (fn : MachFunc) : Bool :=
+  fn.blocks.size > 0 &&
+  fn.regTypes.size == fn.numRegs.toNat &&
+  fn.opsSlab.size == 16 * fn.numOps.toNat &&
+  match fn.blockSlices with
+  | none => false
+  | some bSlices =>
+    checkObserveBoundedSlices fn bSlices &&
+    match computeDomDefsFromSlices fn bSlices with
+    | none => false
+    | some domIn =>
+      (List.range fn.blocks.size).all fun bi =>
+        checkBlockWfSlice mods fn bi fn.blocks[bi]! bSlices[bi]! domIn[bi]!
+
+/-- Full module well-formedness check (`toList.all` avoids `Array.all`'s `USize` kernel blocker). -/
+def checkModuleWf (m : MachModule) : Bool :=
+  m.entryFunc.toNat < m.funcs.size &&
+  m.funcs.toList.all (checkFuncWf m.funcs)
+
+/-! ## `#tooth` Mutation-Sensitivity Witnesses (Stale Linear Token & Unobserved Loop Refusal) -/
+
+/-- Valid minimal function: reads from view 0, mutates view 0 (`tok0 → tok1`), reads under `tok1`, returns. -/
+def sampleValidFunc : MachFunc :=
+  MachFunc.ofSlots "valid_tok" 1 .i64
+    #[.i64, .tok, .i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 4, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.sliceLoad .w64 true 2 0 0 1 0,
+      .sliceStore .w64 3 0 0 2 1 8,
+      .sliceLoad .w64 true 4 0 0 3 8,
+      .ret .i64 4 3]
+    #[0]
+
+/-- Mutated function (`#tooth` #1): attempts to reuse stale `tok0` (`reg 1`) AFTER `sliceStore` consumed `1 → 3`! -/
+def sampleStaleTokFunc : MachFunc :=
+  MachFunc.ofSlots "stale_tok" 1 .i64
+    #[.i64, .tok, .i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 4, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.sliceLoad .w64 true 2 0 0 1 0,
+      .sliceStore .w64 3 0 0 2 1 8,
+      .sliceLoad .w64 true 4 0 0 1 8,  -- STALE token 1!
+      .ret .i64 4 3]
+    #[0]
+
+/-- Mutated function (`#tooth` #2): attempts to use a `ShapeGuard` bound to `tok0` (`reg 1`) AFTER `sliceStore`
+    mutated the heap (`1 → 4`), defeating V8 CVE-2021-30632 across-mutation shape confusion! -/
+def sampleStaleShapeGuardFunc : MachFunc :=
+  MachFunc.ofSlots "stale_shape_guard" 1 .i64
+    #[.i64, .tok, .shapeGuard, .i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 5, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.shapeGuard 2 0 1 42,
+      .const64 .i64 3 99,
+      .sliceStore .w64 4 0 0 3 1 0,    -- mutates heap: tok 1 -> tok 4!
+      .shapeLoad 5 0 2 4 0,            -- guard 2 was bound to tok 1, NOT tok 4!
+      .ret .i64 5 4]
+    #[0]
+
+/-- Mutated function (`#tooth` #3): tight self-loop back-edge with NO `observePt`! -/
+def sampleUnobservedLoopFunc : MachFunc :=
+  MachFunc.ofSlots "unobserved_loop" 1 .i64
+    #[.i64, .tok]
+    #[{ startOp := 0, endOp := 1, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.br 0 0 1 1]
+    #[0]
+
+theorem sampleValidFunc_accepted :
+    checkModuleWf { funcs := #[sampleValidFunc], entryFunc := 0 } = true := rfl
+
+theorem tooth_stale_token_use_refused :
+    checkModuleWf { funcs := #[sampleStaleTokFunc], entryFunc := 0 } = false := rfl
+
+theorem tooth_stale_shape_guard_refused :
+    checkModuleWf { funcs := #[sampleStaleShapeGuardFunc], entryFunc := 0 } = false := rfl
+
+theorem tooth_unobserved_backedge_refused :
+    checkModuleWf { funcs := #[sampleUnobservedLoopFunc], entryFunc := 0 } = false := rfl
+
+#trjitt_verify_axioms sampleValidFunc_accepted
+#trjitt_verify_axioms tooth_stale_token_use_refused
+#trjitt_verify_axioms tooth_stale_shape_guard_refused
+#trjitt_verify_axioms tooth_unobserved_backedge_refused
+
+end Mach.Ir

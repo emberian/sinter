@@ -1,0 +1,17 @@
+.lake/
+build/
+*.so
+*.dylib
+*.ndjson
+*.export
+*.spv
+*.o
+*.bin
+*.out
+step1-artifacts/
+step2-artifacts/
+step3-artifacts/
+step4-artifacts/
+Mach/Bootstrap/Step1Cert.lean
+Mach/Bootstrap/Step2Cert.lean
+Mach/Bootstrap/Step3Cert.lean
