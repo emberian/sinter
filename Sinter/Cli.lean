@@ -54,10 +54,11 @@ open Sinter.Object.Elf64Host Sinter.Object.MachO64Host Sinter.Object.Elf64Exe
 private def usageText : String :=
   "sinterc — Sinter zero-C certified native compiler\n\n" ++
   "Usage:\n" ++
-  "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
-  "                        --out-dir <dir> [--name <stem>] [--verified] [--plugin] [--allow-partial] [--profile] [--no-runtime] [--fuel <N>]\n" ++
-  "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> --exe -o <path> [--allow-partial]\n" ++
-  "    Linux x86-64, 0..5 decimal Nat arguments, returns Nat, Nat × Nat, or Array UInt8.\n" ++
+  "  sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl> ...] --out-dir <dir> [--name <stem>]\n" ++
+  "                        [--verified] [--plugin] [--allow-partial] [--profile] [--no-runtime] [--fuel <N>]\n" ++
+  "    (Omitting --entry exports all computable definitions declared in the final .olean module.)\n" ++
+  "  sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl>] --exe -o <path> [--allow-partial]\n" ++
+  "    (Omitting --entry defaults to `main`; 0..5 decimal Nat args -> Nat, Nat × Nat, or Array UInt8.)\n" ++
   "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
@@ -109,6 +110,7 @@ private structure CliOpts where
   pluginMode : Bool := false
   noRuntime  : Bool := false
   trustedHeap : Bool := false
+  autoEntries : Bool := false
   fuel       : Nat := 512
 
 private def parseArgs : List String → CliOpts → Except String CliOpts
@@ -326,13 +328,59 @@ private def optimizeWasm (opts : CliOpts) (input : ByteArray) : IO UInt32 := do
     return 1
   writeWasm opts (WasmEmit.reemit src (checkedMiddleEnd raw))
 
+private def kNameToDotted : KName → String
+  | .anonymous => ""
+  | .str .anonymous s => s
+  | .str p s => kNameToDotted p ++ "." ++ s
+  | .num .anonymous n => toString n
+  | .num p n => kNameToDotted p ++ "." ++ toString n
+
+private def isAutoExportableName : KName → Bool
+  | .anonymous => false
+  | .num p _ => isAutoExportableName p
+  | .str p s =>
+    let internalSeg :=
+      s.startsWith "_" || s == "rec" || s == "recOn" || s == "casesOn" ||
+      s == "brecOn" || s == "below" || s == "ibelow" || s == "noConfusion" ||
+      s == "noConfusionType" || s == "ctorIdx" || s == "inj" || s == "injEq" ||
+      s == "sizeOf_spec" || s.startsWith "match_" || s.startsWith "eq_" ||
+      s.startsWith "proof_"
+    !internalSeg && (p == .anonymous || isAutoExportableName p)
+
+private def returnsSort (ty : KExpr) : Bool :=
+  match stripForalls ty with
+  | .sort _ => true
+  | _ => false
+
+private def discoverModuleEntries (m : DecodedOleanModule) (forExe : Bool) : List KName :=
+  if forExe then
+    let candidates : List KName :=
+      [.mkSimple "main", .mkSimple "sinterMain", .mkSimple "entry"] ++
+      m.kenv.decls.filterMap fun
+        | .defn nm@(.str _ "main") [] _ _ _ => some nm
+        | .defn nm@(.str _ "sinterMain") [] _ _ _ => some nm
+        | _ => none
+    match candidates.find? fun nm => (entryAbi m.kenv nm).isSome with
+    | some nm => [nm]
+    | none => [.mkSimple "main"]
+  else
+    m.kenv.decls.filterMap fun
+      | .defn nm [] ty _ _ =>
+        if isAutoExportableName nm && !returnsSort ty then some nm else none
+      | _ => none
+
 private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodies := {}) : IO UInt32 := do
   if opts.allowPartial && (opts.pluginMode || opts.mode != "compile-olean") then
     IO.eprintln "sinterc: --allow-partial requires standalone compile-olean"
     return 2
-  if opts.entries.isEmpty then
+  if opts.entries.isEmpty && !opts.autoEntries then
     IO.eprintln "sinterc: missing --entry <Lean.DeclName>"
     return 2
+  if opts.entries.isEmpty && opts.autoEntries && !opts.exe then
+    let rtExports := if opts.noRuntime then [] else Sinter.Runtime.runtimeExports
+    if opts.wasm then
+      return ← writeWasm opts (WasmEmit.emitWasmModule Sinter.Runtime.allocatorModule rtExports)
+    return ← emitCertifiedModule (.inl Sinter.Runtime.allocatorModule) rtExports opts.outDir opts.libStem opts
   if opts.pluginMode then
     let [entry] := opts.entries
       | IO.eprintln "sinterc: --plugin requires exactly one --entry"; return 2
@@ -362,10 +410,10 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       IO.println s!"CERTIFIED PLUGIN {dylibPath} ({dylib.size} B, arm64 code {plugin.acode.size} B, symbol={plugin.symbol}, arity={plugin.arity})"
       return 0
   else
-    let entrySpecs := opts.entries.map parseEntrySpec
+    let rawEntrySpecs := opts.entries.map parseEntrySpec
     let mut opts := opts
     if opts.exe then
-      let [(_, name)] := entrySpecs | return 2
+      let [(_, name)] := rawEntrySpecs | return 2
       let some abi := entryAbi env name | do
         IO.eprintln "sinterc: --exe requires 0..5 Nat arguments returning Nat, Nat × Nat or Array UInt8"
         return 2
@@ -375,6 +423,30 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
           return 2
       opts := { opts with launch := some abi }
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
+    let entrySpecs ← do
+      if opts.autoEntries && !opts.exe && !opts.trustedHeap then
+        match verifyAllCsimps env with
+        | .error _ => pure rawEntrySpecs
+        | .ok csimps =>
+          let execEnv := if opts.allowPartial then { env with decls := ops.bodies ++ env.decls } else env
+          let index := CompileEnv.indexed execEnv
+          let opIndex := if opts.allowPartial then OpLookup.indexed ops else {}
+          let kernel := if opts.allowPartial then CompileEnv.indexed env else index
+          let view := if opts.mode == "compile-olean" then
+              { index with prepareBody := Dictionary.prepare kernel, reduceApp? := Dictionary.reduce? kernel }
+            else index
+          let hasTransfer := rt.size > Sinter.Perceus.runtimeTransferIdx.toNat
+          pure <| rawEntrySpecs.filter fun spec =>
+            match eraseEntriesWith view [spec] opts.fuel hasTransfer opts.allowPartial opIndex csimps with
+            | .ok _ => true
+            | .error _ => false
+      else
+        pure rawEntrySpecs
+    if entrySpecs.isEmpty && opts.autoEntries && !opts.exe then
+      let rtExports := if opts.noRuntime then [] else Sinter.Runtime.runtimeExports
+      if opts.wasm then
+        return ← writeWasm opts (WasmEmit.emitWasmModule Sinter.Runtime.allocatorModule rtExports)
+      return ← emitCertifiedModule (.inl Sinter.Runtime.allocatorModule) rtExports opts.outDir opts.libStem opts
     if opts.trustedHeap then
       let .isTrue hr := (inferInstance : Decidable (opts.noRuntime = false)) | do
         IO.eprintln "sinterc: --trusted-heap requires the runtime"
@@ -486,7 +558,13 @@ def runCli (args : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln s!"sinterc: {msg}\n\n{usageText}"
     return 2
-  | .ok opts =>
+  | .ok rawOpts =>
+    let opts :=
+      if rawOpts.mode == "compile-olean" && rawOpts.entries.isEmpty &&
+          !rawOpts.pluginMode && !rawOpts.verified then
+        { rawOpts with autoEntries := true }
+      else
+        rawOpts
     if opts.mode == "optimize-wasm" then
       let [path] := opts.inputs | do
         IO.eprintln "sinterc: optimize-wasm expects one input"
@@ -501,8 +579,9 @@ def runCli (args : List String) : IO UInt32 := do
       IO.eprintln "sinterc: --wasm requires standalone compile-olean with -o <out.wasm>"
       return 2
     if (opts.exe || opts.wasm) != opts.output.isSome || (opts.exe && (opts.mode != "compile-olean" ||
-        opts.verified || opts.pluginMode || opts.noRuntime || opts.entries.length != 1)) then
-      IO.eprintln "sinterc: --exe -o <path> requires compile-olean with one entry and the runtime"
+        opts.verified || opts.pluginMode || opts.noRuntime ||
+        (!opts.autoEntries && opts.entries.length != 1))) then
+      IO.eprintln "sinterc: --exe -o <path> requires compile-olean with at most one --entry and the runtime"
       return 2
     if opts.verified && (opts.mode != "compile-olean" || opts.exe || opts.allowPartial || opts.pluginMode ||
         opts.trustedHeap || opts.explicitFuel) then
@@ -544,7 +623,20 @@ def runCli (args : List String) : IO UInt32 := do
         IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
         return ← runVerified merged opts
       let files ← opts.inputs.mapM fun (path : String) => IO.FS.readBinFile path
-      let roots := opts.entries.map fun e => (parseEntrySpec e).2
+      let mut opts := opts
+      let roots ← do
+        if opts.autoEntries then
+          let some lastBytes := files.getLast? | return 2
+          match decodeOleanModuleData lastBytes with
+          | .error err =>
+            IO.eprintln s!"sinterc: failed to decode target .olean: {reprStr err}"
+            return 1
+          | .ok targetMod =>
+            let discovered := discoverModuleEntries targetMod opts.exe
+            opts := { opts with entries := discovered.map fun nm => s!"{mangleLeanSymbol nm}={kNameToDotted nm}" }
+            pure discovered
+        else
+          pure (opts.entries.map fun e => (parseEntrySpec e).2)
       let result := decodeOleanCone files roots
       let .ok cone := result | do
         if let .error err := result then

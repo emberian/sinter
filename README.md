@@ -1,6 +1,74 @@
 # Sinter
 
-**Sinter** is a self-certified, zero-C-runtime native & WebAssembly compiler, interactive Lean 4 metaprogrammed compilation workbench, hybrid `Perceus + Incinerator` non-moving memory manager, proof-carrying machine-code splice engine, and capability-vat + Vulkan 1.3 `GLCompute` runtime written and machine-checked in Lean 4 (`v4.37.1`).
+**Sinter** is a self-certified, zero-C-runtime native & WebAssembly compiler, interactive Lean 4 metaprogrammed compilation workbench, hybrid `Perceus + Incinerator` non-moving memory manager, and proof-carrying machine-code splice engine written and machine-checked in Lean 4 (`v4.37.1`).
+
+---
+
+## Drop-In Setup: Use Sinter by Default in Any Lean 4 Project
+
+Sinter exports `module_facet sinter`, `library_facet sinter`, and `package_facet sinter` directly into Lake, with automatic computable-definition discovery (zero source annotations or `--entry` flags required).
+
+### Option A: `lakefile.toml` (Lean 4 Default)
+
+Add `sinter` to `lakefile.toml` and attach `"sinter"` to `defaultFacets`:
+
+```toml
+[[require]]
+name = "sinter"
+git = "https://github.com/emberian/sinter"
+rev = "main"
+
+[[lean_lib]]
+name = "MyApp"
+defaultFacets = ["leanArts", "sinter"]
+
+[[lean_exe]]
+name = "my-app"
+root = "Main"
+```
+
+- **`lake build`** now compiles `MyApp` through Sinter **by default**, automatically discovering every computable definition and emitting certified zero-C `libMyApp*.so` / `libMyApp*.dylib` libraries into `.lake/build/lib/`.
+- **`lake build :sinter`** compiles every `lean_lib` **and** every `lean_exe` in the workspace (`0 libc`, `0 libleanshared`, `0` C compiler/linker; standalone static Linux `x86-64` executables emit directly to `.lake/build/bin/<exe>`).
+
+### Option B: `lakefile.lean` (Default on Bare `lake build` for Both Libraries & Executables)
+
+```lean
+import Lake
+open Lake DSL
+
+require sinter from git "https://github.com/emberian/sinter" @ "main"
+
+package «my-app»
+
+@[default_target]
+lean_lib «MyApp» where
+  defaultFacets := #[LeanLib.leanArtsFacet, `sinter]
+
+lean_exe «my-app» where
+  root := `Main
+
+@[default_target]
+target sinterAll pkg : Array FilePath :=
+  fetch <| pkg.facet `sinter
+```
+
+Running plain **`lake build`** now emits both `.olean`s and certified zero-C Sinter libraries + `.lake/build/bin/my-app` executables automatically.
+
+### Option C: Drop Into Any `.lean` File (Live InfoView Native Execution, Disassembly & Schedules)
+
+```lean
+import Sinter.Elab.LiveBench
+
+def twice (n : Nat) : Nat := n + n
+
+#sinter_xray twice            -- live Perceus borrows, reuse pairs & allocation blame in InfoView
+#sinter_asm twice             -- certified x86-64 & ARM64 machine code in InfoView
+#sinter_eval_native twice 21  -- 1.07 ms in-RAM compile -> loadDynlib -> checked native run
+```
+
+---
+
+## Overview
 
 Sinter compiles Lean 4 `.olean` v4 object graphs (and live `Lean.Environment` / binary `KEnv` DAGs), WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`), `sBPFv3` contracts, and dynamic hidden-class `Shape` programs directly into:
 - **Freestanding Linux x86-64 static ELF64 executables** (`sinterc ... --exe -o prog`, `ET_EXEC`, `0` dynamic loader/relocations),

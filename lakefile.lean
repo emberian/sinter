@@ -10,7 +10,7 @@ open Lake DSL
 def ltoArgs : Array String :=
   if (get_config? lto).isSome then #["-flto=thin"] else #[]
 
-package «trjitt» where
+package «sinter» where
   version := v!"0.1.0"
   -- `ffi/trjitt_inline.h` goes in front of every generated C file. The path is not part of the trace. The number is: raise it with the header.
   moreLeancArgs := #["-O3", "-DNDEBUG", "-DTRJITT_INLINE_H_VERSION=1"] ++ ltoArgs
@@ -30,6 +30,95 @@ lean_lib «Sinter» where
 @[default_target]
 lean_exe «sinterc» where
   root := `Sinter.Cli
+
+/-- Compile a Lean `Module` (and its transitive `.olean` cone) directly through `sinterc`
+    into certified zero-C native code (either a standalone executable when `exePath?` is set,
+    or `lib<Mod>.so` + `lib<Mod>.dylib` in the package's shared library directory). -/
+def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : FetchM (Job FilePath) := do
+  let some sintercExe ← findLeanExe? `sinterc
+    | error "sinter: missing `sinterc` executable target in workspace"
+  let sintercJob ← sintercExe.exe.fetch
+  let oleanJob ← mod.olean.fetch
+  let transImports ← (← mod.transImports.fetch).await
+  let impJobs ← transImports.mapM (·.olean.fetch)
+  let impArrayJob := Job.collectArray impJobs "sinter import oleans"
+  sintercJob.bindM fun sintercBin =>
+  impArrayJob.bindM fun impOleans =>
+  oleanJob.mapM fun modOlean => do
+    addPlatformTrace
+    let leanLibDir ← getLeanLibDir
+    let prelude := leanLibDir / "lean" / "Init" / "Prelude.olean"
+    let mut oleans : Array String := #[]
+    if ← prelude.pathExists then
+      oleans := oleans.push prelude.toString
+    for p in impOleans do
+      let s := p.toString
+      unless oleans.contains s do oleans := oleans.push s
+    unless oleans.contains modOlean.toString do
+      oleans := oleans.push modOlean.toString
+    match exePath? with
+    | some outExe =>
+      let stem := mod.name.toStringWithSep "_" (escape := false)
+      let outDir := mod.pkg.sharedLibDir
+      let outLib := outDir / nameToSharedLib stem
+      if let some dir := outExe.parent then IO.FS.createDirAll dir
+      let res ← IO.Process.output {
+        cmd := sintercBin.toString
+        args := #["compile-olean"] ++ oleans ++ #["--allow-partial", "--exe", "-o", outExe.toString]
+      }
+      if res.exitCode == 0 then
+        unless res.stdout.isEmpty do logInfo res.stdout.trimAscii.toString
+        return outExe
+      else
+        buildFileUnlessUpToDate' outLib do
+          IO.FS.createDirAll outDir
+          proc {
+            cmd := sintercBin.toString
+            args := #["compile-olean"] ++ oleans ++
+              #["--allow-partial", "--out-dir", outDir.toString, "--name", stem]
+          }
+        return outLib
+    | none =>
+      let stem := mod.name.toStringWithSep "_" (escape := false)
+      let outDir := mod.pkg.sharedLibDir
+      let outLib := outDir / nameToSharedLib stem
+      buildFileUnlessUpToDate' outLib do
+        IO.FS.createDirAll outDir
+        proc {
+          cmd := sintercBin.toString
+          args := #["compile-olean"] ++ oleans ++
+            #["--allow-partial", "--out-dir", outDir.toString, "--name", stem]
+        }
+      return outLib
+
+/-- Drop-in module facet (`lake build MyMod:sinter`): compiles `MyMod.olean` directly to
+    certified zero-C `.so` / `.dylib` libraries via `sinterc`. -/
+module_facet sinter (mod : Module) : FilePath :=
+  buildSinterModuleJob mod none
+
+/-- Drop-in library facet (`defaultFacets = ["leanArts", "sinter"]` in `lakefile.toml` or
+    `defaultFacets := #[LeanLib.leanArtsFacet, `sinter]` in `lakefile.lean`): makes plain
+    `lake build` compile the library's modules through Sinter by default. -/
+library_facet sinter (lib : LeanLib) : Array FilePath := do
+  let mods ← (← lib.modules.fetch).await
+  let jobs ← mods.mapM (fun m => fetch <| m.facet `sinter)
+  return Job.collectArray jobs s!"{lib.name}:sinter"
+
+/-- Drop-in package facet (`lake build :sinter`, or attach as a `@[default_target]`):
+    compiles every `lean_lib` and `lean_exe` in the downstream package through Sinter. -/
+package_facet sinter (pkg : Package) : Array FilePath := do
+  let mut jobs : Array (Job FilePath) := #[]
+  for lib in pkg.leanLibs do
+    let mods ← (← lib.modules.fetch).await
+    for m in mods do
+      jobs := jobs.push (← fetch <| m.facet `sinter)
+  for exe in pkg.leanExes do
+    unless pkg.baseName == `sinter do
+      if System.Platform.isLinux && System.Platform.target.startsWith "x86_64" then
+        jobs := jobs.push (← buildSinterModuleJob exe.root (some exe.file))
+      else
+        jobs := jobs.push (← fetch <| exe.root.facet `sinter)
+  return Job.collectArray jobs s!"{pkg.baseName}:sinter"
 
 @[default_target]
 lean_exe «sinter-check-env» where
