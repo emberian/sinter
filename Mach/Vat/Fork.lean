@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Vat.MicroVat
 
 /-!
@@ -15,7 +15,8 @@ Step 4.2b of the `Mach` 1 kHz Multi-Vat Engine:
      explore 32 candidate UI interactions in parallel without leaking a single byte of external I/O.
 2. **Atomic & Per-Cone `stitch` (`stitchCowFork`, `stitchCowByCone`)**:
    - Monotone facts merge by duplicate-free union (`stitch_grown_comm`, `stitch_grown_idem`).
-   - Deferred external I/O effects replay in order against the main host runner; atomic `stitchCowFork`
+   - Stale epochs are refused before replay or fact union. For a current fork,
+     deferred external I/O effects replay in order against the main host runner. Atomic `stitchCowFork`
      commits both the COW SoA overlay rows and the replayed host state iff zero conflicts occur
      (preserving `SoaSceneArena.wf`), and otherwise leaves the main `SoaSceneArena` and host state
      100% untouched while returning every `(effect, refusal)` conflict witness verbatim!
@@ -228,22 +229,51 @@ theorem applyOverlayRows_preserves_wf (base : SoaSceneArena) (hwf : base.wf = tr
       exact ih (cur.writeRow hd.1 hd.2) (cur.writeRow_preserves_wf hc hd.1 hd.2)
   exact go ov.reverse base hwf
 
-/-- **Atomic Counterfactual `stitch`**:
-    1. Merges monotone `grownFacts` by `unionFacts` (commutes across forks in any order!).
-    2. Replays `f.deferredIo` through `stepHost`.
-    3. If `conflicts` is empty, atomically commits **both** `applyOverlayRows baseSoa f.overlayRows`
-       and the replayed `hostSt'`; if **any** deferred I/O effect is refused, leaves `(baseSoa, hostSt)`
-       100% untouched and returns every `(eff, err)` conflict section! -/
+/-- Epoch conflicts are independent of host refusals. A stale fork may have no effects at all. -/
+structure StaleEpoch where
+  expected : UInt32
+  actual : UInt32
+  deriving DecidableEq, Repr
+
+abbrev CowSettlement (HostSt IoErr : Type) :=
+  (SoaSceneArena × HostSt × List UInt64) × List (DeferredIoEffect × IoErr)
+
+/-- Commit against the current parent epoch. A stale fork cannot contribute even facts.
+    A current fork merges facts on either replay outcome, advancing the epoch only when
+    both the overlay and the host effects commit. -/
+def stitchCowForkAt {HostSt IoErr : Type}
+    (stepHost : HostSt → DeferredIoEffect → Except IoErr HostSt)
+    (baseSoa : SoaSceneArena) (hostSt : HostSt) (mainFacts : List UInt64) (f : CowVatFork)
+    (mainEpoch : UInt32) : Except StaleEpoch (UInt32 × CowSettlement HostSt IoErr) :=
+  if f.baseEpoch = mainEpoch then
+    let (tentHost, conflicts) := replayDeferredIo stepHost hostSt f.deferredIo
+    let mergedFacts := unionFacts mainFacts f.grownFacts
+    if conflicts.isEmpty then
+      .ok (mainEpoch + 1, (applyOverlayRows baseSoa f.overlayRows, tentHost, mergedFacts), [])
+    else
+      .ok (mainEpoch, (baseSoa, hostSt, mergedFacts), conflicts)
+  else .error ⟨f.baseEpoch, mainEpoch⟩
+
+/-- State projection for a single settlement. Omitting the epoch is for callers working
+    on the original immutable fork base. Pass the current epoch when reusing a parent.
+    Use `stitchCowForkAt` to thread the next epoch and distinguish stale from I/O conflicts. -/
 def stitchCowFork {HostSt IoErr : Type}
     (stepHost : HostSt → DeferredIoEffect → Except IoErr HostSt)
-    (baseSoa : SoaSceneArena) (hostSt : HostSt) (mainFacts : List UInt64) (f : CowVatFork) :
-    (SoaSceneArena × HostSt × List UInt64) × List (DeferredIoEffect × IoErr) :=
-  let (tentHost, conflicts) := replayDeferredIo stepHost hostSt f.deferredIo
-  let mergedFacts := unionFacts mainFacts f.grownFacts
-  if conflicts.isEmpty then
-    ((applyOverlayRows baseSoa f.overlayRows, tentHost, mergedFacts), [])
-  else
-    ((baseSoa, hostSt, mergedFacts), conflicts)
+    (baseSoa : SoaSceneArena) (hostSt : HostSt) (mainFacts : List UInt64) (f : CowVatFork)
+    (mainEpoch : UInt32 := f.baseEpoch) : CowSettlement HostSt IoErr :=
+  match stitchCowForkAt stepHost baseSoa hostSt mainFacts f mainEpoch with
+  | .ok (_, settled) => settled
+  | .error _ => ((baseSoa, hostSt, mainFacts), [])
+
+theorem stitchCowFork_stale {HostSt IoErr : Type}
+    (stepHost : HostSt → DeferredIoEffect → Except IoErr HostSt)
+    (base : SoaSceneArena) (host : HostSt) (facts : List UInt64) (f : CowVatFork)
+    (epoch : UInt32) (stale : f.baseEpoch ≠ epoch) :
+    stitchCowForkAt stepHost base host facts f epoch = .error ⟨f.baseEpoch, epoch⟩ ∧
+    stitchCowFork stepHost base host facts f epoch = ((base, host, facts), []) := by
+  simp [stitchCowFork, stitchCowForkAt, stale]
+
+#trjitt_verify_axioms stitchCowFork_stale
 
 /-! ## 4. End-to-End COW Isolation & `stitch` Soundness Theorem (`#trjitt_verify_axioms`) -/
 
@@ -292,6 +322,17 @@ private theorem cowReachable_invariants {isSharedTok : UInt64 → Bool} {idx : U
           rw [hc] at hStep
           injection hStep with hEq; subst hEq; exact ih
 
+/-- Counterfactual steps cannot rebase a stale sibling. -/
+theorem CowReachable.baseEpoch_eq {shared : UInt64 → Bool} {start f : CowVatFork}
+    (reach : CowReachable shared start f) : f.baseEpoch = start.baseEpoch := by
+  induction reach with
+  | init => rfl
+  | step op _ hs ih =>
+    cases op <;> simp only [stepCowFork] at hs <;>
+      repeat' first | split at hs | contradiction | injection hs with he; subst he; exact ih
+
+#trjitt_verify_axioms CowReachable.baseEpoch_eq
+
 private theorem replayDeferredIo_conflict_witness {HostSt IoErr : Type}
     (stepHost : HostSt → DeferredIoEffect → Except IoErr HostSt) :
     ∀ (es : List DeferredIoEffect) (st : HostSt) {e : DeferredIoEffect} {err : IoErr},
@@ -331,13 +372,14 @@ theorem fork_cow_isolation_and_stitch_sound {HostSt IoErr : Type}
     (baseSoa : SoaSceneArena) (hBaseWf : baseSoa.wf = true)
     (hostSt : HostSt) (mainFacts : List UInt64)
     (idx : UInt8) (ep : UInt32) (f : CowVatFork)
-    (hReach : CowReachable isSharedTok ⟨idx, ep, [], [], [], [], [], 0⟩ f) :
+    (hReach : CowReachable isSharedTok ⟨idx, ep, [], [], [], [], [], 0⟩ f)
+    (mainEpoch : UInt32 := f.baseEpoch) (current : f.baseEpoch = mainEpoch := by rfl) :
     f.leakedHostIoCount = 0 ∧
     (∀ t, isSharedTok t = true → stepCowFork isSharedTok f (.spendTok t) = .error (.notMine t)) ∧
     (∀ r v q,
       readForkRow baseSoa { f with overlayRows := (r, v) :: f.overlayRows } q =
         if q == r then some v else readForkRow baseSoa f q) ∧
-    (let ((soa', host', facts'), conflicts) := stitchCowFork stepHost baseSoa hostSt mainFacts f
+    (let ((soa', host', facts'), conflicts) := stitchCowFork stepHost baseSoa hostSt mainFacts f mainEpoch
      soa'.wf = true ∧
      (∀ x, x ∈ facts' ↔ x ∈ mainFacts ∨ x ∈ f.grownFacts) ∧
      ((conflicts = [] ∧ soa' = applyOverlayRows baseSoa f.overlayRows ∧
@@ -364,7 +406,7 @@ theorem fork_cow_isolation_and_stitch_sound {HostSt IoErr : Type}
     · have hneq : (q == r) = false := by
         rw [Bool.eq_false_iff]; intro h1; exact hqr (beq_iff_eq.mpr (beq_iff_eq.mp h1).symm)
       simp [hqr, hneq]
-  · unfold stitchCowFork
+  · simp only [stitchCowFork, stitchCowForkAt, current, ↓reduceIte]
     cases hRep : replayDeferredIo stepHost hostSt f.deferredIo with
     | mk tentHost conflicts =>
       dsimp only
@@ -411,7 +453,7 @@ def runSample32Counterfactuals : Bool :=
       | .error _  => acc.push f
   let winner := stepped[17]!
   let ((soaStitched, remBudget, facts), conflicts) :=
-    stitchCowFork sampleForkHostStep base 100 [1] winner
+    stitchCowFork sampleForkHostStep base 100 [1] winner 1
   -- Base arena was NEVER mutated; stitched arena has fork 17's style `117`, budget `100 - 34 = 66`!
   base.style_u32[1]! == 0 &&
   conflicts.isEmpty &&
@@ -436,10 +478,31 @@ theorem tooth_conflicting_deferred_io_rolls_back_soa_overlay :
            stepCowFork (· < 1000) f1 (.deferExternalIo badEff) with
      | .ok fBad =>
        let ((soaAfter, hostAfter, _), conflicts) :=
-         stitchCowFork sampleForkHostStep sampleSoa1 100 [] fBad
+         stitchCowFork sampleForkHostStep sampleSoa1 100 [] fBad 1
        soaAfter.style_u32[1]! == 0 && hostAfter == 100 && conflicts.length == 1
      | .error _ => false) = true := rfl
 
+/-- `#tooth` Two siblings write the same row. After the first commit the second
+    cannot overwrite it, spend the remaining budget or publish a stale fact. -/
+theorem tooth_stale_epoch_stitch_refused :
+    (let siblings := spawn32CowForks 1
+     let update (i : Nat) (style : UInt32) : CowVatFork :=
+       { siblings[i]! with
+         overlayRows := [(1, ⟨noNodeU32, noNodeU32, noNodeU32, style, liveRowBit, default⟩)]
+         deferredIo := [⟨0, 1, none, 10⟩]
+         grownFacts := [style.toUInt64] }
+     match stitchCowForkAt sampleForkHostStep sampleSoa1 100 [] (update 0 17) 1 with
+     | .ok (epoch, (base, host, facts), []) =>
+       let loser := update 1 99
+       let ((after, budget, published), _) :=
+         stitchCowFork sampleForkHostStep base host facts loser epoch
+       match stitchCowForkAt sampleForkHostStep base host facts loser epoch with
+       | .error ⟨1, 2⟩ =>
+         after.style_u32[1]! == 17 && budget == 90 && published == [17]
+       | _ => false
+     | _ => false) = true := rfl
+
+#trjitt_verify_axioms tooth_stale_epoch_stitch_refused
 #trjitt_verify_axioms sample32WayFork_eval_and_stitch
 #trjitt_verify_axioms tooth_cow_fork_shared_token_spend_refused
 #trjitt_verify_axioms tooth_conflicting_deferred_io_rolls_back_soa_overlay

@@ -1,28 +1,22 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Backend.RegAlloc
 import Mach.Vat.Fork
 
 /-!
-# Essence-Only `< 15 µs` Bounded-Slack `ObservePt` Cross-ISA Live Vat Teleportation (`Mach.Vat.Teleport`)
+# Bounded-slack migration at MachSSA observation points
 
-Step 4.2c / 4.4 of the `Mach` 1 kHz Multi-Vat Engine (`Towers` / `SkewSpan` runtime migration protocol):
-1. **Portable Canonical Vat Essence Codec (`serializeEssence` / `deserializeEssence`, `< 200 KB`)**:
-   - Encodes ONLY portable execution & arena essence (`vatId`, `obsId`, `funcId`, `blkId`, `resumePc`,
-     `schemaEpoch`, `livePinsMask`, canonical `MachSSA` live virtual registers, and compact arena bytes),
-     explicitly dropping derived x86-64/ARM64 native JIT machine code, derived Flexbox layout boxes,
-     and transient GPU tile buffers (`essenceMaxBytes = 204,800` B).
-   - Proves `deserializeEssence_serializeEssence` (`0 bv_decide`, `#trjitt_verify_axioms`) + `#tooth`
-     magic-corruption and `≥ 200 KB` budget refusals.
-2. **Bounded-Slack Roll-Forward & Cross-ISA Teleportation Equivalence (`teleport_observePt_equiv`)**:
-   - Proves that interrupting a running procedure at ANY instruction, rolling forward `k ≤ maxSlackOps`
-     (`< 15 µs`) to an `ObservePt`, recovering canonical `MachSSA` virtual registers from the source
-     ISA's physical GPRs and stack spill slots via `RegAlloc.recoverObserveState`, serializing to the
-     portable wire format, deserializing on the opposite ISA (`x86-64 ↔ ARM64`), and resuming native
-     execution produces **bit-identical return values and arena state** as uninterrupted execution!
-3. **Concrete Multi-Hop `x86-64 → ARM64 → x86-64` Mid-Loop Live Teleportation Witness**:
-   - Interrupts `sampleTailLoopModule` mid-loop, teleports from x86-64 (`10`-GPR `AllocPlan`) to
-     ARM64 (`16`-GPR `AllocPlan`), runs 1 loop iteration on ARM64, teleports back to x86-64, finishes
-     the must-tail call, and matches uninterrupted `evalModule` bit-for-bit!
+MVAT v2 transports a single arena, both halves of the virtual register file,
+the pending caller stack and observation history. Executable low words come
+from the allocator's live map. Diagnostic snapshots preserve even dead words.
+The wire budget includes all of these data and excludes derived native code.
+
+`teleport_observePt_live_equiv` checks source reads until each missing word
+is overwritten or execution ends. It proves equality of fuel-bounded IR
+outcomes, including histories. Slack is an instruction count. The two-hop
+example uses the two-GPR and sixteen-GPR allocation plans.
+
+`MVATv1` retains the original low-word format and its explicit continuation
+interface for callers certified against the old budget.
 -/
 
 set_option autoImplicit false
@@ -32,12 +26,15 @@ namespace Mach.Vat
 open Trjitt.FastByteSlab
 open Mach.Ir Mach.Backend
 
-/-! ## 1. Canonical Portable Vat Essence Wire Format (`MVAT` v1, `< 200 KB`) -/
+/-! ## 1. Canonical Portable Vat Essence Wire Format (`MVAT` v1 and v2, `< 200 KB`) -/
 
 /-- Little-endian `"MVAT"` magic (`0x5441564D`) and strict `< 200 KB` portable essence cap. -/
 def essenceMagic    : UInt32 := 0x5441564D
-def essenceVersion  : UInt32 := 1
 def essenceMaxBytes : Nat    := 200 * 1024
+
+namespace MVATv1
+
+def essenceVersion : UInt32 := 1
 
 /-- Portable ISA-independent snapshot of a live micro-vat at an `ObservePt`
     (drops derived x86-64/ARM64 JIT machine bytes, derived Flexbox boxes, and GPU buffers). -/
@@ -83,7 +80,7 @@ private def pushLeU64 (b : ByteArray) (v : UInt64) : ByteArray :=
 
 /-- Serialize a `VatEssence` into its portable 64-byte-header little-endian binary packet.
     Returns `ByteArray.empty` if `e` exceeds the `< 200 KB` essence budget! -/
-def serializeEssence (e : VatEssence) : ByteArray :=
+def serializeBody (e : VatEssence) : ByteArray :=
   if !e.wf then ByteArray.empty else
   let hdr := ByteArray.empty
   let hdr := pushLeU32 hdr essenceMagic            -- [0..4)
@@ -104,7 +101,7 @@ def serializeEssence (e : VatEssence) : ByteArray :=
 
 /-- Deserialize a portable `VatEssence` packet, enforcing magic, version, `< 200 KB` budget, and
     exact payload framing. -/
-def deserializeEssence (pkt : ByteArray) : Option VatEssence :=
+def deserializeBody (pkt : ByteArray) : Option VatEssence :=
   if pkt.size < 64 || pkt.size ≥ essenceMaxBytes then none else
   if baReadU32LE pkt 0 != essenceMagic || baReadU32LE pkt 4 != essenceVersion then none else
   let vatId       := baReadU32LE pkt 8
@@ -135,7 +132,7 @@ def deserializeEssence (pkt : ByteArray) : Option VatEssence :=
     arena0Bytes := arenaBytes }
   if res.wf then some res else none
 
-/-! ### Little-Endian Push/Read Round-Trip Lemmas (`0 bv_decide`) -/
+/-! ### Little-Endian Push/Read Round-Trip Lemmas -/
 
 private theorem pushLeU16_data (b : ByteArray) (v : UInt16) :
     (pushLeU16 b v).data.toList =
@@ -339,12 +336,13 @@ private theorem flatMap_u64Bytes_split : ∀ (ws : List UInt64) (i : Nat) (hi : 
       rw [h8]; omega
 
 set_option maxHeartbeats 1200000 in
-/-- **Portable Canonical Vat Essence Binary Codec Round-Trip Theorem (`0 bv_decide`, `#trjitt_verify_axioms`)**:
+/-- **Portable Canonical Vat Essence Binary Codec Round-Trip Theorem (`#trjitt_verify_axioms`)**:
     Every well-formed `VatEssence` (`< 200 KB`) round-trips through `serializeEssence` and
     `deserializeEssence` to the exact same `VatEssence` structure! -/
-theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true) :
-    deserializeEssence (serializeEssence e) = some e := by
-  let pkt := serializeEssence e
+theorem body_roundtrip (e : VatEssence) (hwf : e.wf = true) :
+    deserializeBody (serializeBody e) = some e ∧
+    (serializeBody e).size = e.wireBytesLen ∧ (serializeBody e).data[4]? = some 1 := by
+  let pkt := serializeBody e
   have hWfProp : e.regs.size < 65536 ∧ e.wireBytesLen < essenceMaxBytes := by
     unfold VatEssence.wf at hwf
     simpa [Bool.and_eq_true, decide_eq_true_eq] using hwf
@@ -358,7 +356,7 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
   have hHdrLen : hdrBytes.length = 64 := by
     simp [hdrBytes, pushLeU64_data, pushLeU32_data, pushLeU16_data, u64Bytes]
   have hPktList : pkt.data.toList = hdrBytes ++ e.regs.toList.flatMap u64Bytes ++ e.arena0Bytes.data.toList := by
-    dsimp [pkt, serializeEssence]
+    dsimp [pkt, serializeBody]
     simp only [hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     rw [foldl_pushByte_data, foldl_pushLeU64_data, List.append_assoc]
   have hPktSize : pkt.size = 64 + 8 * e.regs.size + e.arena0Bytes.size := by
@@ -366,12 +364,8 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
     have hAL : e.arena0Bytes.data.toList.length = e.arena0Bytes.size := Array.length_toList
     rw [hL, hPktList, List.length_append, List.length_append, hHdrLen,
         flatMap_u64Bytes_len, Array.length_toList, hAL]
+  refine ⟨?_, hPktSize, ?_⟩
   -- Verify every header field read at its exact byte offset `[0..64)`
-  have hTakeSplit : ∀ {α : Type} (l1 l2 tail : List α) (n : Nat),
-      l1.length = n → (l1 ++ l2).take n = l1 ∧ ((l1 ++ l2) ++ tail) = l1 ++ (l2 ++ tail) := by
-    intro α l1 l2 tail n hn
-    subst hn
-    exact ⟨List.take_left, List.append_assoc l1 l2 tail⟩
   let bMag := [(essenceMagic &&& 0xFF).toUInt8, ((essenceMagic >>> 8) &&& 0xFF).toUInt8,
                ((essenceMagic >>> 16) &&& 0xFF).toUInt8, ((essenceMagic >>> 24) &&& 0xFF).toUInt8]
   let bVer := [(essenceVersion &&& 0xFF).toUInt8, ((essenceVersion >>> 8) &&& 0xFF).toUInt8,
@@ -502,7 +496,7 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
           | nil => simp
           | cons x tl ih =>
             intro init
-            simp [List.foldl_cons, ih (init.push (f x)), Array.toList_push]
+            simp [List.foldl_cons]
         have h0 := gen (List.range arr.size) (#[] : Array α)
         rw [Array.toList_empty, List.nil_append] at h0
         exact h0
@@ -557,9 +551,9 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
       baReadU64LE p 56 = e.arena0Meta.2.2 →
       (List.range e.regs.size).foldl (init := Array.empty) (fun acc i => acc.push (baReadU64LE p (64 + 8 * i))) = e.regs →
       (List.range e.arena0Bytes.size).foldl (init := ByteArray.empty) (fun acc k => acc.push (p.get! (64 + 8 * e.regs.size + k))) = e.arena0Bytes →
-      deserializeEssence p = some e := by
+      deserializeBody p = some e := by
     intro p hpSz r0 r4 r8 r12 r16 r18 r20 r24 r28 r32 r40 r48 r56 hRg hAr
-    unfold deserializeEssence
+    unfold deserializeBody
     have hSzBounds : ¬ ((decide (p.size < 64) || decide (p.size ≥ essenceMaxBytes)) = true) := by
       have hWire : p.size = e.wireBytesLen := hpSz
       have h1 := hWfProp.2
@@ -568,7 +562,7 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
       · have := of_decide_eq_true hL; omega
       · have := of_decide_eq_true hR; omega
     have hMagOk : ¬ (((baReadU32LE p 0 != essenceMagic) || (baReadU32LE p 4 != essenceVersion)) = true) := by
-      rw [r0, r4]; decide
+      simp [r0, r4]
     have hNRegsBounds : ¬ ((decide (e.regs.size ≥ 65536) || decide (64 + 8 * e.regs.size > p.size)) = true) := by
       have h1 := hWfProp.1
       intro hc
@@ -588,8 +582,21 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
       rcases e with ⟨v, o, f, b, r, s, l, rg, ⟨m1, m2, m3⟩, ab⟩; rfl
     rw [hResEq, ite_eq_left hwf]
   exact hCheck pkt hPktSize rd0 rd4 rd8 rd12 rd16 rd18 rd20 rd24 rd28 rd32 rd40 rd48 rd56 hRegsEq hArenaEq
+  change pkt.data[4]? = some 1
+  rw [← Array.getElem?_toList, hPktList]
+  simp only [hdrBytes, pushLeU64_data, pushLeU32_data, pushLeU16_data, List.append_assoc]
+  rfl
+
+def serializeEssence := serializeBody
+def deserializeEssence := deserializeBody
+
+theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true) :
+    deserializeEssence (serializeEssence e) = some e :=
+  (body_roundtrip e hwf).1
 
 #trjitt_verify_axioms deserializeEssence_serializeEssence
+
+end MVATv1
 
 /-! ## 2. `< 15 µs` Bounded-Slack `ObservePt` Roll-Forward & Cross-ISA Teleportation Theorem -/
 
@@ -616,6 +623,8 @@ def rollForwardToObserve : Nat → MachModule → ExecState → Option (Nat × U
       | some (.next st') =>
         (rollForwardToObserve slack m st').map fun (k, oid, sObs) => (k + 1, oid, sObs)
       | _ => none
+
+namespace MVATv1
 
 /-- Capture portable `< 200 KB` `VatEssence` bytes at an `ObservePt` from source ISA physical registers
     and stack spill slots `(readGprSrc, readSpillSrc)` using `RegAlloc.recoverObserveState`! -/
@@ -662,6 +671,8 @@ def resumeTeleportPacket (pkt : ByteArray) (priorFrames : List CallFrame := [])
       frames := priorFrames
       arenas := #[a0]
       snaps  := priorSnaps ++ [snapHere] }
+
+end MVATv1
 
 private theorem runSteps_rollForward_eq :
     ∀ (maxSlack k : Nat) (m : MachModule) (st stObs : ExecState) (obsId : UInt32) (remFuel : Nat),
@@ -751,7 +762,7 @@ private theorem recoverObserveState_eq_regs (regs : Array UInt64)
             (xs.foldl (fun acc i => acc.push (f i)) init).toList = init.toList ++ xs.map f := by
           intro xs; induction xs with
           | nil => simp
-          | cons x tl ih => intro init; simp [List.foldl_cons, ih (init.push (f x)), Array.toList_push]
+          | cons x tl ih => intro init; simp [List.foldl_cons]
         have h0 := gen (List.range arr.size) (#[] : Array α)
         rw [Array.toList_empty, List.nil_append] at h0
         exact h0
@@ -783,6 +794,8 @@ private theorem recoverObserveState_eq_regs (regs : Array UInt64)
         rw [← hRec, hEq2]
         simp [hi16, hi]
 
+namespace MVATv1
+
 /-- **Bounded-Slack Cross-ISA Live Vat Teleportation Equivalence Theorem (`#trjitt_verify_axioms`)**:
     Suppose an active execution `st` on the source ISA (`x86-64` or `ARM64`) is interrupted at ANY
     instruction and rolled forward `slackUsed ≤ maxSlack` steps (`< 15 µs`) to `ObservePt obsId` (`stObs`
@@ -803,7 +816,7 @@ theorem teleport_observePt_equiv
     (hArenas : stObs.arenas = #[a0])
     (hBlk : ∀ (hf : stObs.funcId.toNat < m.funcs.size),
       stObs.blkId.toNat < (m.funcs[stObs.funcId.toNat]'hf).blocks.size)
-    (hPcNoWrap : stObs.pc.toNat + 1 < 2 ^ 32)
+    (_hPcNoWrap : stObs.pc.toNat + 1 < 2 ^ 32)
     (hRegsLt : stObs.regs.size < 65536)
     (hBudget : 64 + 8 * stObs.regs.size + a0.bytes.size < essenceMaxBytes)
     (hnodup : (liveMap.map Prod.fst).Nodup)
@@ -882,6 +895,814 @@ theorem teleport_observePt_equiv
 
 #trjitt_verify_axioms teleport_observePt_equiv
 
+end MVATv1
+
+/-! ### MVAT v2
+
+The 64-byte header counts the entire word table. Two length words delimit
+the low and high files. The remaining words encode the current diagnostic
+snapshot, suspended callers and prior observations. This separate copy allows scratch
+registers to be absent from the executable live map without rewriting history.
+-/
+
+def essenceVersion : UInt32 := 2
+
+structure VatEssence where
+  vatId        : UInt32
+  obsId        : UInt32
+  funcId       : UInt16
+  blkId        : UInt16
+  resumePc     : UInt32
+  schemaEpoch  : UInt32
+  livePinsMask : UInt64
+  regs         : Array UInt64
+  arena0Meta   : UInt64 × UInt64 × UInt64
+  arena0Bytes  : ByteArray
+  regsHi       : Array UInt64 := #[]
+  continuation : Array UInt64 := #[0]
+  deriving DecidableEq, Inhabited
+
+namespace VatEssence
+
+def wireBytesLen (e : VatEssence) : Nat :=
+  64 + 8 * (2 + e.regs.size + e.regsHi.size + e.continuation.size) + e.arena0Bytes.size
+
+def wf (e : VatEssence) : Bool :=
+  e.regs.size < 65536 && e.wireBytesLen < essenceMaxBytes
+
+private def pack (e : VatEssence) : MVATv1.VatEssence :=
+  let table := e.regs.size.toUInt64 :: e.regsHi.size.toUInt64 ::
+    (e.regs.toList ++ (e.regsHi.toList ++ e.continuation.toList))
+  ⟨e.vatId, e.obsId, e.funcId, e.blkId, e.resumePc, e.schemaEpoch,
+   e.livePinsMask, table.toArray, e.arena0Meta, e.arena0Bytes⟩
+
+private def unpack (b : MVATv1.VatEssence) : Option VatEssence :=
+  match b.regs.toList with
+  | n :: h :: ws =>
+    if n.toNat + h.toNat > ws.length then none else
+    let rest := ws.drop n.toNat
+    some ⟨b.vatId, b.obsId, b.funcId, b.blkId, b.resumePc, b.schemaEpoch, b.livePinsMask,
+          (ws.take n.toNat).toArray, b.arena0Meta, b.arena0Bytes,
+          (rest.take h.toNat).toArray, (rest.drop h.toNat).toArray⟩
+  | _ => none
+
+private theorem pack_ok (e : VatEssence) (hw : e.wf = true) :
+    e.pack.wf = true ∧ unpack e.pack = some e := by
+  simp only [wf, wireBytesLen, essenceMaxBytes, Bool.and_eq_true, decide_eq_true_eq] at hw
+  have budget : 64 + 8 * (2 + e.regs.size + e.regsHi.size + e.continuation.size) +
+      e.arena0Bytes.size < 204800 := of_decide_eq_true hw.2
+  have low : e.regs.size.toUInt64.toNat = e.regs.size := by
+    rw [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have high : e.regsHi.size.toUInt64.toNat = e.regsHi.size := by
+    rw [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  constructor
+  · simp only [pack, MVATv1.VatEssence.wf, MVATv1.VatEssence.wireBytesLen,
+      List.size_toArray, List.length_cons, List.length_append, Array.length_toList,
+      Bool.and_eq_true, decide_eq_true_eq, essenceMaxBytes]
+    omega
+  · simp only [unpack, pack, List.toList_toArray, low, high, List.length_append, Array.length_toList,
+      show ¬ (e.regs.size + e.regsHi.size >
+        e.regs.size + (e.regsHi.size + e.continuation.size)) by omega, ↓reduceIte]
+    rw [← Array.length_toList (xs := e.regs), List.take_left, List.drop_left,
+        ← Array.length_toList (xs := e.regsHi), List.take_left, List.drop_left]
+
+end VatEssence
+
+/-- The two versions share a binary envelope. Only byte 4 changes in
+    its header. Check it before decoding, then reuse the v1 framing proof. -/
+def serializeEssence (e : VatEssence) : ByteArray :=
+  if e.wf then (MVATv1.serializeBody e.pack).set! 4 essenceVersion.toUInt8 else ByteArray.empty
+
+def deserializeEssence (pkt : ByteArray) : Option VatEssence :=
+  if pkt.size ≥ essenceMaxBytes then none else
+  if pkt.data[4]? = some essenceVersion.toUInt8 then
+    (MVATv1.deserializeBody (pkt.set! 4 1)).bind VatEssence.unpack
+  else none
+
+private theorem retag (p : ByteArray) (h : p.data[4]? = some 1) :
+    (p.set! 4 essenceVersion.toUInt8).data[4]? = some essenceVersion.toUInt8 ∧
+    (p.set! 4 essenceVersion.toUInt8).set! 4 1 = p := by
+  obtain ⟨a⟩ := p
+  change a[4]? = some 1 at h
+  have lt : 4 < a.size := by
+    by_cases l : 4 < a.size
+    · exact l
+    · rw [Array.getElem?_eq_none (Nat.le_of_not_lt l)] at h
+      contradiction
+  constructor
+  · exact Array.getElem?_setIfInBounds_self_of_lt lt
+  · change ByteArray.mk ((a.setIfInBounds 4 essenceVersion.toUInt8).setIfInBounds 4 1) = _
+    apply congrArg ByteArray.mk
+    apply Array.ext_getElem?
+    intro i
+    by_cases hi : 4 = i
+    · subst i
+      rw [Array.getElem?_setIfInBounds_self_of_lt (by simpa using lt), h]
+    · simp only [Array.getElem?_setIfInBounds_ne hi]
+
+theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true) :
+    deserializeEssence (serializeEssence e) = some e := by
+  obtain ⟨hp, hu⟩ := VatEssence.pack_ok e hwf
+  obtain ⟨decode, sz, tag⟩ := MVATv1.body_roundtrip _ hp
+  obtain ⟨tagged, restored⟩ := retag _ tag
+  have bound : ¬ (MVATv1.serializeBody e.pack |>.set! 4 essenceVersion.toUInt8).size ≥ essenceMaxBytes := by
+    have hn := (Bool.and_eq_true _ _).mp hp
+    have len := of_decide_eq_true hn.2
+    rw [show ∀ p : ByteArray, (p.set! 4 essenceVersion.toUInt8).size = p.size by
+        intro p; exact Array.size_setIfInBounds, sz]
+    exact Nat.not_le_of_lt len
+  rw [serializeEssence, ite_eq_left hwf, deserializeEssence, ite_eq_right bound, ite_eq_left tagged, restored,
+      decode, Option.bind_some, hu]
+
+#trjitt_verify_axioms deserializeEssence_serializeEssence
+
+/-! #### Portable caller stack and observation history
+
+The suffix starts with the exact low words seen by the diagnostic observation.
+Older snapshots and suspended callers follow as tagged, length-delimited records.
+The decoder uses the number of available words as its recursion bound. -/
+
+private def putFile (xs : Array UInt64) (tail : List UInt64) : List UInt64 :=
+  xs.size.toUInt64 :: (xs.toList ++ tail)
+
+private def getFile : List UInt64 → Option (Array UInt64 × List UInt64)
+  | [] => none
+  | n :: ws =>
+    if n.toNat > ws.length then none else some ((ws.take n.toNat).toArray, ws.drop n.toNat)
+
+private theorem putFile_length (xs : Array UInt64) (tail : List UInt64) :
+    (putFile xs tail).length = xs.size + tail.length + 1 := by simp [putFile]
+
+private theorem getFile_putFile (xs : Array UInt64) (tail : List UInt64)
+    (small : xs.size < 204800) : getFile (putFile xs tail) = some (xs, tail) := by
+  have cast : xs.size.toUInt64.toNat = xs.size := by
+    rw [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  simp only [getFile, putFile, cast, List.length_append, Array.length_toList,
+    show ¬ xs.size > xs.size + tail.length by omega, ↓reduceIte]
+  rw [← Array.length_toList (xs := xs), List.take_left, List.drop_left]
+
+private def putSnaps : List ObserveSnap → List UInt64
+  | [] => []
+  | s :: ss => 0 :: s.obsId.toUInt64 :: s.funcId.toUInt64 :: s.blkId.toUInt64 ::
+      s.pc.toUInt64 :: putFile s.regs (putSnaps ss)
+
+private def putFrames : List CallFrame → List UInt64 → List UInt64
+  | [], tail => tail
+  | f :: fs, tail => 1 :: f.callerFunc.toUInt64 :: f.callerBlk.toUInt64 :: f.resumePc.toUInt64 ::
+      f.retDst.toUInt64 :: putFile f.callerRegs (putFile f.callerRegsHi (putFrames fs tail))
+
+private def getHistory : Nat → List UInt64 → Option (List CallFrame × List ObserveSnap)
+  | _, [] => some ([], [])
+  | n + 1, 0 :: oid :: fn :: blk :: pc :: ws => do
+    let (regs, tail) ← getFile ws
+    let ([], snaps) ← getHistory n tail | none
+    return ([], ⟨oid.toUInt32, fn.toUInt16, blk.toUInt16, pc.toUInt32, regs⟩ :: snaps)
+  | n + 1, 1 :: fn :: blk :: pc :: dst :: ws => do
+    let (regs, rest) ← getFile ws
+    let (hi, tail) ← getFile rest
+    let (frames, snaps) ← getHistory n tail
+    return (⟨fn.toUInt16, blk.toUInt16, pc.toUInt32, dst.toUInt16, regs, hi⟩ :: frames, snaps)
+  | _, _ => none
+
+private theorem getHistory_snaps (ss : List ObserveSnap) (n : Nat)
+    (fuel : (putSnaps ss).length ≤ n) (small : (putSnaps ss).length < 204800) :
+    getHistory n (putSnaps ss) = some ([], ss) := by
+  induction ss generalizing n with
+  | nil => cases n <;> rfl
+  | cons s ss ih =>
+    simp only [putSnaps, List.length_cons, putFile_length] at fuel small
+    cases n with
+    | zero => omega
+    | succ n =>
+      rw [putSnaps, getHistory, getFile_putFile _ _ (by omega)]
+      simp [ih n (by omega) (by omega)]
+
+private theorem getHistory_frames (fs : List CallFrame) (ss : List ObserveSnap) (n : Nat)
+    (fuel : (putFrames fs (putSnaps ss)).length ≤ n)
+    (small : (putFrames fs (putSnaps ss)).length < 204800) :
+    getHistory n (putFrames fs (putSnaps ss)) = some (fs, ss) := by
+  induction fs generalizing n with
+  | nil => exact getHistory_snaps ss n fuel small
+  | cons f fs ih =>
+    simp only [putFrames, List.length_cons, putFile_length] at fuel small
+    cases n with
+    | zero => omega
+    | succ n =>
+      rw [putFrames, getHistory, getFile_putFile _ _ (by omega)]
+      simp [getFile_putFile f.callerRegsHi _ (by omega), ih n (by omega) (by omega)]
+
+def continuationWords (s : ExecState) : Array UInt64 :=
+  (putFile s.regs (putFrames s.frames (putSnaps s.snaps))).toArray
+
+private def readContinuation (ws : Array UInt64) :
+    Option (Array UInt64 × List CallFrame × List ObserveSnap) := do
+  let (here, tail) ← getFile ws.toList
+  let history ← getHistory tail.length tail
+  return (here, history)
+
+theorem continuation_roundtrip (s : ExecState) (small : (continuationWords s).size < 204800) :
+    readContinuation (continuationWords s) = some (s.regs, s.frames, s.snaps) := by
+  simp only [continuationWords, List.size_toArray, putFile_length] at small
+  simp only [readContinuation, continuationWords, List.toList_toArray, getFile_putFile s.regs _ (by omega)]
+  simp [getHistory_frames s.frames s.snaps _ (Nat.le_refl _) (by omega)]
+
+#trjitt_verify_axioms continuation_roundtrip
+
+/-- Capture portable `< 200 KB` `VatEssence` bytes at an `ObservePt` from source ISA physical registers
+    and stack spill slots `(readGprSrc, readSpillSrc)` using `RegAlloc.recoverObserveState`! -/
+def captureEssence (vatId schemaEpoch : UInt32) (livePinsMask : UInt64)
+    (obsId : UInt32) (stObs : ExecState) (liveMap : List (VReg × RegLoc))
+    (readGprSrc : UInt8 → UInt64) (readSpillSrc : UInt16 → UInt64) : VatEssence :=
+  let recoveredRegs := recoverObserveState stObs.regs.size liveMap readGprSrc readSpillSrc
+  let a0 := if h : 0 < stObs.arenas.size then stObs.arenas[0] else
+    { basePtr := 0, maskPow2Minus1 := 0, byteLen := 0, bytes := ByteArray.empty }
+  let ess : VatEssence := {
+    vatId
+    obsId
+    funcId       := stObs.funcId
+    blkId        := stObs.blkId
+    resumePc     := stObs.pc + 1
+    schemaEpoch
+    livePinsMask
+    regs         := recoveredRegs
+    regsHi       := stObs.regsHi
+    continuation := continuationWords stObs
+    arena0Meta   := (a0.basePtr, a0.maskPow2Minus1, a0.byteLen)
+    arena0Bytes  := a0.bytes }
+  ess
+
+def captureTeleportPacket (vatId schemaEpoch : UInt32) (livePinsMask : UInt64)
+    (obsId : UInt32) (stObs : ExecState) (liveMap : List (VReg × RegLoc))
+    (readGprSrc : UInt8 → UInt64) (readSpillSrc : UInt16 → UInt64) : ByteArray :=
+  serializeEssence (captureEssence vatId schemaEpoch livePinsMask obsId stObs liveMap readGprSrc readSpillSrc)
+
+private def restoreEssence (ess : VatEssence) (priorFrames : Option (List CallFrame))
+    (priorSnaps : Option (List ObserveSnap)) (priorRegsHi : Option (Array UInt64)) : Option ExecState :=
+  (readContinuation ess.continuation).map fun (here, frames, snaps) =>
+    let a0 : ArenaView := ⟨ess.arena0Meta.1, ess.arena0Meta.2.1, ess.arena0Meta.2.2, ess.arena0Bytes⟩
+    let snap : ObserveSnap := ⟨ess.obsId, ess.funcId, ess.blkId, ess.resumePc - 1, here⟩
+    { funcId := ess.funcId, blkId := ess.blkId, pc := ess.resumePc
+      regs := ess.regs, regsHi := priorRegsHi.getD ess.regsHi
+      frames := priorFrames.getD frames, arenas := #[a0]
+      snaps := priorSnaps.getD snaps ++ [snap] }
+
+/-- Resume from the packet alone. Explicit overrides replace the corresponding
+    saved component, including when the override is an empty array or list. -/
+def resumeTeleportPacket (pkt : ByteArray) (priorFrames : Option (List CallFrame) := none)
+    (priorSnaps : Option (List ObserveSnap) := none) (priorRegsHi : Option (Array UInt64) := none) :
+    Option ExecState :=
+  match priorRegsHi with
+  | some hi =>
+    -- A v1 packet can only be resumed with an explicit external high file.
+    if pkt.data[4]? = some 1 then
+      MVATv1.resumeTeleportPacket pkt (priorFrames.getD []) (priorSnaps.getD []) hi
+    else (deserializeEssence pkt).bind fun e => restoreEssence e priorFrames priorSnaps (some hi)
+  | none => (deserializeEssence pkt).bind fun e => restoreEssence e priorFrames priorSnaps none
+
+private theorem serialized_size (e : VatEssence) (hw : e.wf = true) :
+    (serializeEssence e).size = e.wireBytesLen := by
+  rw [serializeEssence, ite_eq_left hw,
+      show ∀ p : ByteArray, (p.set! 4 essenceVersion.toUInt8).size = p.size by
+        intro p; exact Array.size_setIfInBounds, (MVATv1.body_roundtrip _ (VatEssence.pack_ok e hw).1).2.1]
+  simp only [MVATv1.VatEssence.wireBytesLen, VatEssence.pack, VatEssence.wireBytesLen,
+    List.size_toArray, List.length_cons, List.length_append, Array.length_toList]
+  omega
+
+set_option maxRecDepth 16384 in
+theorem teleport_v128_regsHi_preserved :
+    let stObs : ExecState := {
+      funcId := 0, blkId := 0, pc := 0, regs := #[0x1111], regsHi := #[0x2222],
+      frames := [], arenas := #[sampleArena0], snaps := [] }
+    let pkt := captureTeleportPacket 1 1 0xFF 7 stObs [(0, .physSimd 0)] (fun _ => 0x1111) (fun _ => 0)
+    (resumeTeleportPacket pkt).map (fun s => (s.regs, s.regsHi)) =
+      some (#[0x1111], #[0x2222]) := rfl
+
+#trjitt_verify_axioms teleport_v128_regsHi_preserved
+
+/-! ### Liveness after an observation -/
+
+private def rdReg (xs : Array UInt64) (r : VReg) : UInt64 :=
+  if h : r.toNat < xs.size then xs[r.toNat] else 0
+
+private def wrReg (xs : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
+  if r.toNat < xs.size then xs.set! r.toNat v else xs
+
+def _root_.Mach.Ir.ExecState.getReg (s : ExecState) (r : VReg) := rdReg s.regs r
+def _root_.Mach.Ir.ExecState.getRegHi (s : ExecState) (r : VReg) := rdReg s.regsHi r
+
+structure ExecStatesAgreeOnLive (liveRegs : List VReg) (s t : ExecState) : Prop where
+  func : s.funcId = t.funcId
+  block : s.blkId = t.blkId
+  pc : s.pc = t.pc
+  arenas : s.arenas = t.arenas
+  frames : s.frames = t.frames
+  snaps : s.snaps = t.snaps
+  regs : ∀ r ∈ liveRegs, s.getReg r = t.getReg r ∧ s.getRegHi r = t.getRegHi r
+
+/-- Low register files agree except on a shrinking set of scratch locations.
+    High words come from the packet in their entirety. -/
+private structure AgreeExcept (d : List VReg) (xs ys : Array UInt64) : Prop where
+  size : xs.size = ys.size
+  small : xs.size < 65536
+  read : ∀ r, r ∉ d → rdReg xs r = rdReg ys r
+
+private theorem AgreeExcept.eq {xs ys : Array UInt64} (h : AgreeExcept [] xs ys) : xs = ys := by
+  apply Array.ext h.size
+  intro i hx hy
+  have hi : i.toUInt16.toNat = i := by
+    rw [Nat.toUInt16, UInt16.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans hx h.small)]
+  simpa [rdReg, hi, hx, hy] using h.read i.toUInt16 (by simp)
+
+private def killDefs (d defs : List VReg) := d.filter fun r => !defs.contains r
+
+private theorem AgreeExcept.write {d : List VReg} {xs ys : Array UInt64}
+    (h : AgreeExcept d xs ys) (dst : VReg) (v : UInt64) :
+    AgreeExcept (killDefs d [dst]) (wrReg xs dst v) (wrReg ys dst v) := by
+  have point (a : Array UInt64) (r : VReg) :
+      rdReg (wrReg a dst v) r = if dst = r then (if dst.toNat < a.size then v else 0) else rdReg a r := by
+    by_cases lt : dst.toNat < a.size
+    · have get (b : Array UInt64) : rdReg b r = b[r.toNat]?.getD 0 := by
+        by_cases hr : r.toNat < b.size
+        · rw [Array.getElem?_eq_getElem hr]; simp [rdReg, hr]
+        · rw [Array.getElem?_eq_none (Nat.le_of_not_lt hr)]; simp [rdReg, hr]
+      rw [get, get]
+      simp only [wrReg, lt, ↓reduceIte, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds,
+        UInt16.toNat_inj]
+      split <;> rfl
+    · by_cases he : dst = r
+      · subst r; simp [rdReg, wrReg, lt]
+      · simp [wrReg, lt, he]
+  refine ⟨by simp [wrReg, h.size]; split <;> simp [h.size],
+    by unfold wrReg; split <;> simpa using h.small, ?_⟩
+  intro r hr
+  rw [point, point, h.size]
+  by_cases he : dst = r
+  · simp [he]
+  · rw [ite_eq_right he, ite_eq_right he]
+    exact h.read r (fun hm => hr (by simp [killDefs, hm, Ne.symm he]))
+
+private theorem AgreeExcept.keepWrite {d : List VReg} {xs ys : Array UInt64}
+    (h : AgreeExcept d xs ys) (dst : VReg) (v : UInt64) :
+    AgreeExcept d (wrReg xs dst v) (wrReg ys dst v) :=
+  let w := h.write dst v
+  ⟨w.size, w.small, fun r hr => w.read r (fun m => hr (List.mem_filter.mp m).1)⟩
+
+private def safeSlot (fn : MachFunc) (slot : MachSlot) (d : List VReg) : Bool :=
+  match slot with
+  | .observePt .. | .call .. => false
+  | _ => (slotUses fn slot).all fun r => !d.contains r
+
+/-- The low words which could differ after zero-filling holes in the physical map.
+    An absent word that is already zero agrees without a physical location. -/
+def missingWords (regs : Array UInt64) (live : List VReg) : List VReg :=
+  ((List.range regs.size).map Nat.toUInt16).filter fun r =>
+    !live.contains r && rdReg regs r != 0
+
+/-- The checker is unary. It inspects the source trace only. A call saves the
+    whole caller register array, and an observation saves it in a snapshot.
+    Such bulk reads require all outstanding differences to have been killed. -/
+def readsCovered : Nat → MachModule → ExecState → List VReg → Bool
+  | 0, _, _, _ => true
+  | fuel + 1, m, s, missing =>
+    if missing.isEmpty then true else
+    if hf : s.funcId.toNat < m.funcs.size then
+      let fn := m.funcs[s.funcId.toNat]
+      match fn.getSlot? s.pc.toNat with
+      | none => true
+      | some slot =>
+        safeSlot fn slot missing &&
+          match stepState m s with
+          | some (.next t) =>
+            readsCovered fuel m t (killDefs missing (slotDefs slot))
+          | _ => true
+    else true
+
+private inductive StepAgree (d : List VReg) : Option StepOutcome → Option StepOutcome → Prop where
+  | same (o) : StepAgree d o o
+  | next (s : ExecState) (ys : Array UInt64) (h : AgreeExcept d s.regs ys) :
+      StepAgree d (some (.next s)) (some (.next {s with regs := ys}))
+
+private theorem AgreeExcept.bind {d : List VReg} {xs ys : Array UInt64}
+    (h : AgreeExcept d xs ys) (pairs : List (VReg × UInt64)) :
+    AgreeExcept d (pairs.foldl (fun a p => wrReg a p.1 p.2) xs)
+      (pairs.foldl (fun a p => wrReg a p.1 p.2) ys) := by
+  induction pairs generalizing xs ys with
+  | nil => exact h
+  | cons p ps ih => exact ih (h.keepWrite p.1 p.2)
+
+set_option maxHeartbeats 1200000 in
+private theorem step_covered (m : MachModule) (s : ExecState) (ys : Array UInt64)
+    (d : List VReg) (h : AgreeExcept d s.regs ys)
+    (hf : s.funcId.toNat < m.funcs.size) (sl : MachSlot)
+    (hs : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat = some sl)
+    (ok : safeSlot m.funcs[s.funcId.toNat] sl d = true) :
+    StepAgree (killDefs d (slotDefs sl)) (stepState m s) (stepState m {s with regs := ys}) := by
+  by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size
+  · simp only [stepState, hf, hb, ↓reduceDIte, hs]
+    have read (r : VReg) (hr : d.contains r = false) : rdReg s.regs r = rdReg ys r :=
+      h.read r (by simpa using hr)
+    -- Expose the interpreter's private read under our local name. `change`
+    -- checks definitional equality, so a semantic change in Sem fails here.
+    run_tac Lean.Elab.Tactic.liftMetaTactic1 fun g => do
+      let t ← g.getType
+      g.change (t.replace fun e => do
+        let n ← e.constName?
+        guard (Lean.privateToUserName? n == some `Mach.Ir.rdReg)
+        return Lean.mkConst ``rdReg)
+    have mapped (rs : List VReg) (ok : (rs.all fun r => !d.contains r) = true) :
+        rs.map (rdReg s.regs) = rs.map (rdReg ys) :=
+      List.map_congr_left fun r hr => read r ((Bool.not_eq_true' _).mp (List.all_eq_true.mp ok r hr))
+    have keep : AgreeExcept (killDefs d []) s.regs ys := by
+      have e : killDefs d [] = d := by
+        apply List.filter_eq_self.mpr
+        simp
+      rw [e]; exact h
+    cases sl <;> simp only [safeSlot, slotUses, List.all_cons, List.all_nil,
+      Bool.and_true, Bool.not_eq_true', Bool.and_eq_true, Bool.false_eq_true, slotDefs] at ok ⊢
+    case const64 _ dst imm =>
+      rw [h.size]
+      exact .next _ _ (h.write dst imm)
+    case cmp cc b dst x y =>
+      rw [read x ok.1, read y ok.2]
+      exact .next _ _ (h.write dst _)
+    case mov _ dst x =>
+      rw [read x ok, h.size]
+      exact .next _ _ (h.write dst _)
+    case alu op dst x y =>
+      rw [read x ok.1, read y ok.2]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case aluImm op dst x imm =>
+      rw [read x ok]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case wide op lo hi x y z =>
+      have both (v w : UInt64) : AgreeExcept (killDefs d [lo, hi])
+          (wrReg (wrReg s.regs lo v) hi w) (wrReg (wrReg ys lo v) hi w) := by
+        simpa [killDefs, List.filter_filter, Bool.not_or, Bool.and_comm] using
+          (h.write lo v).write hi w
+      split at ok <;> rename_i hz <;> simp [hz] at ok ⊢
+      · rw [h.read x ok.1, h.read y ok.2]
+        exact .next _ _ (both _ _)
+      · rw [h.read x ok.1, h.read y ok.2.1, h.read z ok.2.2]
+        exact .next _ _ (both _ _)
+    case select _ dst c x y =>
+      rw [read c ok.1, read x ok.2.1, read y ok.2.2, h.size]
+      exact .next _ _ (h.write dst _)
+    case sliceLoad w z dst vid idx _ disp =>
+      rw [read idx ok, h.size]
+      split
+      · split <;> exact .next _ _ (h.write dst _)
+      · exact .same _
+    case sliceStore w _ vid idx v _ disp =>
+      rw [read idx ok.1, read v ok.2]
+      split
+      · exact .next _ _ keep
+      · exact .same _
+    case viewLen dst vid _ =>
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case fpSimd op dst x y z imm =>
+      simp only [List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
+        Bool.not_eq_true'] at ok
+      have input (r : VReg) (hr : ((if r == noReg then [] else [r]).all fun a => !d.contains a) = true) :
+          (if r == noReg then 0 else rdReg s.regs r) = (if r == noReg then 0 else rdReg ys r) := by
+        split
+        · rfl
+        · rename_i hn; simp [hn] at hr; exact h.read r hr
+      rw [read x ok.1.1, input y ok.1.2, input z ok.2, h.size]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case br tgt off cnt _ =>
+      rw [h.size]
+      split
+      · split
+        · rename_i actuals formals ha hform
+          rw [ha] at ok
+          rw [ha, hform, mapped actuals ok]
+          exact .next _ _ (keep.bind (formals.zip (actuals.map (rdReg ys))))
+        · exact .same _
+      · exact .same _
+    case brCond c t ot ct f of' cf _ =>
+      simp only [List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
+        Bool.not_eq_true'] at ok
+      rw [read c ok.1.1, h.size]
+      split
+      · split
+        · split
+          · rename_i actuals formals ha hform
+            have ht := ok.1.2
+            rw [ha] at ht
+            rw [ha, hform, mapped actuals ht]
+            exact .next _ _ (keep.bind (formals.zip (actuals.map (rdReg ys))))
+          · exact .same _
+        · exact .same _
+      · split
+        · split
+          · rename_i actuals formals ha hform
+            have hf' := ok.2
+            rw [ha] at hf'
+            rw [ha, hform, mapped actuals hf']
+            exact .next _ _ (keep.bind (formals.zip (actuals.map (rdReg ys))))
+          · exact .same _
+        · exact .same _
+    case tailCall callee off cnt _ =>
+      split
+      · split
+        · split
+          · rename_i actuals formals ha hform
+            rw [ha] at ok
+            rw [ha, hform, mapped actuals ok]
+            exact .same _
+          · exact .same _
+        · exact .same _
+      · exact .same _
+    case ret _ v _ =>
+      rw [read v ok]
+      exact .same _
+    all_goals exact .same _
+  · simp only [stepState, hf, hb, ↓reduceDIte]
+    exact .same _
+
+/-- Multi-step simulation. No assumption on the contents of `ys` at any
+    scratch location. The read check runs solely on the uninterrupted trace. -/
+private theorem run_covered (fuel : Nat) (m : MachModule) (s : ExecState)
+    (ys : Array UInt64) (d : List VReg) (h : AgreeExcept d s.regs ys)
+    (ok : readsCovered fuel m s d = true) :
+    runSteps fuel m {s with regs := ys} = runSteps fuel m s := by
+  induction fuel generalizing s ys d with
+  | zero => rfl
+  | succ n ih =>
+    by_cases empty : d.isEmpty = true
+    · have hd := List.isEmpty_iff.mp empty
+      subst d
+      rw [← h.eq]
+    rw [readsCovered, ite_eq_right empty] at ok
+    rw [runSteps, runSteps]
+    by_cases hf : s.funcId.toNat < m.funcs.size
+    · rw [dite_eq_left hf] at ok
+      cases hs : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
+      | none =>
+        by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size <;>
+          simp [stepState, hf, hb, hs]
+      | some sl =>
+        simp only [hs, Bool.and_eq_true] at ok
+        have step := step_covered m s ys d h hf sl hs ok.1
+        generalize stepState m s = src at step ok ⊢
+        generalize stepState m {s with regs := ys} = dst at step ⊢
+        cases step with
+        | same => rfl
+        | next s' ys' h' => exact ih _ _ _ h' ok.2
+    · simp [stepState, hf]
+
+private theorem recovered_agrees (xs : Array UInt64) (map : List (VReg × RegLoc))
+    (g : UInt8 → UInt64) (sp : UInt16 → UInt64) (small : xs.size < 65536)
+    (unique : (map.map Prod.fst).Nodup)
+    (physical : ∀ r l, (r, l) ∈ map → readRegLoc g sp l = rdReg xs r) :
+    AgreeExcept (missingWords xs (map.map Prod.fst)) xs (recoverObserveState xs.size map g sp) := by
+  let ys := recoverObserveState xs.size map g sp
+  let val := fun (i : Nat) => (recoverObserveReg? map g sp i.toUInt16).getD 0
+  have fold (is : List Nat) (a : Array UInt64) :
+      (is.foldl (fun acc i => acc.push (val i)) a).toList = a.toList ++ is.map val := by
+    induction is generalizing a with
+    | nil => simp
+    | cons i is ih => simp
+  have rep : ys.toList = (List.range xs.size).map val := by
+    exact (fold (List.range xs.size) #[]).trans (by simp)
+  have sz : xs.size = ys.size := by
+    rw [← Array.length_toList (xs := ys), rep, List.length_map, List.length_range]
+  refine ⟨sz, small, ?_⟩
+  intro r hr
+  change rdReg xs r = rdReg ys r
+  by_cases lt : r.toNat < xs.size
+  · have lt' := lt
+    rw [sz] at lt'
+    have get : rdReg ys r = (recoverObserveReg? map g sp r).getD 0 := by
+      have hL : r.toNat < ys.toList.length := by simpa using lt'
+      rw [rdReg, dite_eq_left lt']
+      change ys.toList[r.toNat]'hL = _
+      simp [rep, val]
+    rw [get]
+    by_cases mem : r ∈ map.map Prod.fst
+    · obtain ⟨⟨r', loc⟩, hm, he⟩ := List.mem_map.mp mem
+      change r' = r at he
+      subst r'
+      rw [recoverObserveReg?_eq map g sp (rdReg xs) unique physical r loc hm]
+      rfl
+    · have hz : rdReg xs r = 0 := by
+        apply Decidable.byContradiction
+        intro ne
+        apply hr
+        apply List.mem_filter.mpr
+        exact ⟨List.mem_map.mpr ⟨r.toNat, List.mem_range.mpr lt, by simp⟩, by simp [mem, ne]⟩
+      have miss : map.find? (fun p => p.1 == r) = none := by
+        apply List.find?_eq_none.mpr
+        intro p hp
+        simp only [beq_iff_eq]
+        intro he
+        exact mem (List.mem_map.mpr ⟨p, hp, he⟩)
+      simp [hz, recoverObserveReg?, miss]
+  · have nlt : ¬r.toNat < ys.size := by rwa [← sz]
+    simp [rdReg, lt, nlt]
+
+private theorem live_not_missing (xs : Array UInt64) (live : List VReg) (r : VReg)
+    (hr : r ∈ live) : r ∉ missingWords xs live := by
+  simp [missingWords, hr]
+
+/-- A successful check for the next operator gives a one-step simulation,
+    preserving even the unprojected history. -/
+theorem stepState_live_equiv (m : MachModule) (s : ExecState) (ys : Array UInt64)
+    (live d : List VReg) (hdisjoint : ∀ r ∈ live, r ∉ d)
+    (size : s.regs.size = ys.size) (small : s.regs.size < 65536)
+    (agree : ∀ r, r ∉ d → s.getReg r = ({s with regs := ys} : ExecState).getReg r)
+    (cover : readsCovered 1 m s d = true) :
+    stepState m s = stepState m {s with regs := ys} ∨
+    ∃ a b, stepState m s = some (.next a) ∧ stepState m {s with regs := ys} = some (.next b) ∧
+      ExecStatesAgreeOnLive live a b := by
+  have h : AgreeExcept d s.regs ys := ⟨size, small, agree⟩
+  by_cases empty : d.isEmpty = true
+  · have hd := List.isEmpty_iff.mp empty
+    subst d
+    rw [← h.eq]
+    exact .inl rfl
+  rw [readsCovered, ite_eq_right empty] at cover
+  by_cases hf : s.funcId.toNat < m.funcs.size
+  · rw [dite_eq_left hf] at cover
+    cases hs : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
+    | none =>
+      left
+      by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size <;>
+        simp [stepState, hf, hb, hs]
+    | some sl =>
+      simp only [hs, Bool.and_eq_true] at cover
+      have step := step_covered m s ys d h hf sl hs cover.1
+      generalize stepState m s = src at step ⊢
+      generalize stepState m {s with regs := ys} = dst at step ⊢
+      cases step with
+      | same => exact .inl rfl
+      | next s' ys' h' =>
+        refine .inr ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+        exact fun r hr => ⟨h'.read r (fun mem => hdisjoint r hr (List.mem_filter.mp mem).1), rfl⟩
+  · left; simp [stepState, hf]
+
+#trjitt_verify_axioms stepState_live_equiv
+
+/-- Full outcome equality for arbitrary low scratch contents. When high words
+    are restored verbatim, agreeing on the live low words suffices wherever
+    the source trace covers every read before the next definition. -/
+theorem runSteps_live_equiv (fuel : Nat) (m : MachModule) (s t : ExecState)
+    (live : List VReg) (same : ExecStatesAgreeOnLive live s t)
+    (size : s.regs.size = t.regs.size) (small : s.regs.size < 65536)
+    (high : s.regsHi = t.regsHi)
+    (cover : readsCovered fuel m s
+      (((List.range s.regs.size).map Nat.toUInt16).filter fun r => !live.contains r) = true) :
+    runSteps fuel m t = runSteps fuel m s := by
+  have dst : t = { s with regs := t.regs } := by
+    rw [same.func, same.block, same.pc, same.arenas, same.frames, same.snaps, high]
+  have agree : AgreeExcept (((List.range s.regs.size).map Nat.toUInt16).filter fun r =>
+      !live.contains r) s.regs t.regs := by
+    refine ⟨size, small, ?_⟩
+    intro r hr
+    by_cases lt : r.toNat < s.regs.size
+    · by_cases hl : r ∈ live
+      · exact (same.regs r hl).1
+      · exact False.elim (hr (List.mem_filter.mpr
+          ⟨List.mem_map.mpr ⟨r.toNat, List.mem_range.mpr lt, by simp⟩, by simp [hl]⟩))
+    · have lt' : ¬r.toNat < t.regs.size := by rwa [← size]
+      simp [rdReg, lt, lt']
+  exact (congrArg (runSteps fuel m) dst).trans (run_covered fuel m s t.regs _ agree cover)
+
+#trjitt_verify_axioms runSteps_live_equiv
+
+/-- The actual observation appends the original low file to the history. -/
+def afterObserve (s : ExecState) (obs : UInt32) : ExecState :=
+  { s with pc := s.pc + 1
+           snaps := s.snaps ++ [⟨obs, s.funcId, s.blkId, s.pc, s.regs⟩] }
+
+private theorem observe_step (m : MachModule) (s : ExecState) (obs : UInt32)
+    (atObs : currentObservePt? m s = some obs)
+    (block : ∀ hf : s.funcId.toNat < m.funcs.size,
+      s.blkId.toNat < (m.funcs[s.funcId.toNat]'hf).blocks.size) :
+    stepState m s = some (.next (afterObserve s obs)) := by
+  unfold currentObservePt? at atObs
+  split at atObs
+  · rename_i hf
+    cases hs : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
+    | none => simp [hs] at atObs
+    | some sl =>
+      rw [hs] at atObs
+      cases sl <;> simp at atObs
+      subst obs
+      simp only [stepState, hf, block hf, ↓reduceDIte, hs, afterObserve]
+  · contradiction
+
+/-- Liveness-scoped migration. Check the physical map and the downstream
+    reads on the source only. No hypothesis requires unmapped registers to
+    be zero. Exact histories include the original diagnostic snapshot.
+    The single-arena receiver consumes only the packet. -/
+theorem teleport_observePt_live_equiv
+    (maxSlack slackUsed remFuel : Nat) (m : MachModule) (st stObs : ExecState)
+    (vatId schemaEpoch obsId : UInt32) (livePinsMask : UInt64)
+    (a0 : ArenaView) (liveMap : List (VReg × RegLoc))
+    (gpr : UInt8 → UInt64) (spill : UInt16 → UInt64)
+    (hRoll : rollForwardToObserve maxSlack m st = some (slackUsed, obsId, stObs))
+    (hArenas : stObs.arenas = #[a0])
+    (hBlk : ∀ hf : stObs.funcId.toNat < m.funcs.size,
+      stObs.blkId.toNat < (m.funcs[stObs.funcId.toNat]'hf).blocks.size)
+    (hRegsLt : stObs.regs.size < 65536)
+    (hBudget : 64 + 8 * (2 + stObs.regs.size + stObs.regsHi.size + (continuationWords stObs).size)
+        + a0.bytes.size < essenceMaxBytes)
+    (hnodup : (liveMap.map Prod.fst).Nodup)
+    (hmatch : ∀ r loc, (r, loc) ∈ liveMap → readRegLoc gpr spill loc = stObs.getReg r)
+    (hcover : readsCovered remFuel m (afterObserve stObs obsId)
+        (missingWords stObs.regs (liveMap.map Prod.fst)) = true) :
+    slackUsed ≤ maxSlack ∧
+    stepState m stObs = some (.next (afterObserve stObs obsId)) ∧
+    ∃ dest : ExecState,
+      resumeTeleportPacket
+        (captureTeleportPacket vatId schemaEpoch livePinsMask obsId stObs liveMap gpr spill)
+        = some dest ∧
+      ExecStatesAgreeOnLive (liveMap.map Prod.fst) (afterObserve stObs obsId) dest ∧
+      runSteps remFuel m dest = runSteps (slackUsed + 1 + remFuel) m st := by
+  obtain ⟨slack, atObs, splitRun⟩ :=
+    runSteps_rollForward_eq maxSlack slackUsed m st stObs obsId remFuel hRoll
+  have step := observe_step m stObs obsId atObs hBlk
+  have agree := recovered_agrees stObs.regs liveMap gpr spill hRegsLt hnodup hmatch
+  let ys := recoverObserveState stObs.regs.size liveMap gpr spill
+  let dst := { afterObserve stObs obsId with regs := ys }
+  refine ⟨slack, step, dst, ?_, ?_, ?_⟩
+  · let e := captureEssence vatId schemaEpoch livePinsMask obsId stObs liveMap gpr spill
+    have wf : e.wf = true := by
+      simp only [e, captureEssence, VatEssence.wf, VatEssence.wireBytesLen, hArenas,
+        ← agree.size, Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hRegsLt, hBudget⟩
+    simp only [resumeTeleportPacket, captureTeleportPacket]
+    rw [deserializeEssence_serializeEssence e wf]
+    have pc : stObs.pc + 1 - 1 = stObs.pc := by
+      apply UInt32.eq_of_toBitVec_eq
+      simp
+    have lim : (continuationWords stObs).size < 204800 := by
+      unfold essenceMaxBytes at hBudget
+      omega
+    simp [e, captureEssence, restoreEssence, dst, ys, afterObserve, hArenas, pc,
+      continuation_roundtrip stObs lim]
+  · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    exact fun r hr => ⟨agree.read r (live_not_missing _ _ _ hr), rfl⟩
+  · rw [splitRun, step]
+    exact run_covered remFuel m (afterObserve stObs obsId) ys _ agree hcover
+
+#trjitt_verify_axioms teleport_observePt_live_equiv
+
+/-- The original sufficient condition is the special case with no
+    outstanding scratch differences. The v2 bound includes all three files. -/
+theorem teleport_observePt_equiv
+    (maxSlack slackUsed remFuel : Nat) (m : MachModule) (st stObs : ExecState)
+    (vatId schemaEpoch obsId : UInt32) (livePinsMask : UInt64)
+    (a0 : ArenaView) (liveMap : List (VReg × RegLoc))
+    (readGprSrc : UInt8 → UInt64) (readSpillSrc : UInt16 → UInt64)
+    (hRoll : rollForwardToObserve maxSlack m st = some (slackUsed, obsId, stObs))
+    (hArenas : stObs.arenas = #[a0])
+    (hBlk : ∀ hf : stObs.funcId.toNat < m.funcs.size,
+      stObs.blkId.toNat < (m.funcs[stObs.funcId.toNat]'hf).blocks.size)
+    (_hPcNoWrap : stObs.pc.toNat + 1 < 2 ^ 32)
+    (hRegsLt : stObs.regs.size < 65536)
+    (hBudget : 64 + 8 * (2 + stObs.regs.size + stObs.regsHi.size + (continuationWords stObs).size)
+        + a0.bytes.size < essenceMaxBytes)
+    (hnodup : (liveMap.map Prod.fst).Nodup)
+    (hmatch : ∀ r loc, (r, loc) ∈ liveMap → readRegLoc readGprSrc readSpillSrc loc =
+      (if h : r.toNat < stObs.regs.size then stObs.regs[r.toNat] else 0))
+    (hcover : ∀ (i : Nat) (hi : i < stObs.regs.size), i < 65536 →
+      (∃ loc, (i.toUInt16, loc) ∈ liveMap) ∨ stObs.regs[i]'hi = 0) :
+    slackUsed ≤ maxSlack ∧
+    ∃ stDest : ExecState,
+      resumeTeleportPacket
+        (captureTeleportPacket vatId schemaEpoch livePinsMask obsId stObs liveMap readGprSrc readSpillSrc)
+        = some stDest ∧
+      runSteps remFuel m stDest = runSteps (slackUsed + 1 + remFuel) m st := by
+  have empty : missingWords stObs.regs (liveMap.map Prod.fst) = [] := by
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro r hr
+    obtain ⟨mem, dirty⟩ := List.mem_filter.mp hr
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp mem
+    have lt := List.mem_range.mp hi
+    have small := Nat.lt_trans lt hRegsLt
+    rcases hcover i lt small with ⟨loc, atLoc⟩ | zero
+    · exact live_not_missing _ _ _ (List.mem_map.mpr ⟨(_, loc), atLoc, rfl⟩) hr
+    · have cast : i.toUInt16.toNat = i := by
+        rw [Nat.toUInt16, UInt16.toNat_ofNat', Nat.mod_eq_of_lt small]
+      simp [rdReg, cast, lt, zero] at dirty
+  obtain ⟨slack, _, dst, resume, _, run⟩ :=
+    teleport_observePt_live_equiv maxSlack slackUsed remFuel m st stObs vatId schemaEpoch obsId
+      livePinsMask a0 liveMap readGprSrc readSpillSrc hRoll hArenas hBlk hRegsLt hBudget hnodup hmatch
+      (by rw [empty]; cases remFuel <;> rfl)
+  exact ⟨slack, dst, resume, run⟩
+
+#trjitt_verify_axioms teleport_observePt_equiv
+
 /-! ## 3. Concrete Multi-Hop `x86-64 → ARM64 → x86-64` Mid-Loop Live Teleportation Witness (`Rule 14`) -/
 
 /-- Populate physical host registers and spill slots from a non-overlapping `ObservePt` side-table
@@ -890,46 +1711,140 @@ theorem teleport_observePt_equiv
 def hostReadersOfLiveMap (liveMap : List (VReg × RegLoc)) (canonRegs : Array UInt64) :
     (UInt8 → UInt64) × (UInt16 → UInt64) :=
   let gprFn : UInt8 → UInt64 := fun p =>
-    match liveMap.find? (fun (_, loc) => loc == .physGpr p) with
+    match liveMap.find? (fun (_, loc) => match loc with
+      | .physGpr n => n == p
+      | .physSimd n => 128 + n == p
+      | _ => false) with
     | some (r, _) => if h : r.toNat < canonRegs.size then canonRegs[r.toNat] else 0
     | none        => 0
   let spillFn : UInt16 → UInt64 := fun s =>
-    match liveMap.find? (fun (_, loc) => loc == .spill s) with
+    match liveMap.find? (fun (_, loc) => match loc with
+      | .spill n => n == s
+      | .spill128 n => 32768 + n == s
+      | _ => false) with
     | some (r, _) => if h : r.toNat < canonRegs.size then canonRegs[r.toNat] else 0
     | none        => 0
   (gprFn, spillFn)
 
+set_option maxRecDepth 32768 in
+/-- Both physical encodings, a suspended SIMD register and an explicit
+    empty override. No continuation argument is needed on the normal path. -/
+theorem teleport_simd_spill_and_frame :
+    let s : ExecState := {
+      funcId := 0, blkId := 0, pc := 0, regs := #[11, 22], regsHi := #[33, 44],
+      frames := [⟨1, 2, 3, 4, #[55], #[66]⟩], arenas := #[sampleArena0], snaps := [] }
+    let table := [(0, RegLoc.physSimd 2), (1, RegLoc.spill128 3)]
+    let readers := hostReadersOfLiveMap table s.regs
+    let pkt := captureTeleportPacket 1 1 0 7 s table readers.1 readers.2
+    ((resumeTeleportPacket pkt).map fun t => (t.regs, t.regsHi, t.frames.head!.callerRegsHi)) =
+      some (#[11, 22], #[33, 44], #[66]) ∧
+    (resumeTeleportPacket pkt (priorRegsHi := some #[])).map (·.regsHi) = some #[] :=
+  ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms teleport_simd_spill_and_frame
+
+namespace SampleHopOne
+
+def start : ExecState :=
+  { funcId := 0, blkId := 0, pc := 0,
+    regs := (Array.replicate sampleLoopFunc.numRegs.toNat (0 : UInt64)).set! 0 3,
+    frames := [], arenas := #[sampleArena0], snaps := [] }
+
+def interrupt : Option ExecState :=
+  (List.range 8).foldlM (init := start) fun s _ =>
+    match stepState sampleTailLoopModule s with
+    | some (.next t) => some t
+    | _ => none
+
+def mid := interrupt.getD default
+def obs := ((rollForwardToObserve 16 sampleTailLoopModule mid).getD default).2.2
+def arena := obs.arenas[0]!
+def map := (linearScanAlloc sampleLoopFunc 2).liveAtObs.head!.2.2.2
+def readers := hostReadersOfLiveMap map obs.regs
+
+end SampleHopOne
+
+open SampleHopOne in
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 1600000 in
+/-- The real interruption, x64 spill plan and physical readers. Register 7
+    actually differs in the resumed state. The next comparison kills it. -/
+theorem sampleDoubleTeleport_hop1_satisfies_live_cover :
+    interrupt = some mid ∧
+    rollForwardToObserve 16 sampleTailLoopModule mid = some (4, 7, obs) ∧
+    7 ∉ map.map Prod.fst ∧ obs.getReg 7 = 1 ∧
+    (captureEssence 101 1 0xFF 7 obs map readers.1 readers.2).regs[7]? = some 0 ∧
+    readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
+      (missingWords obs.regs (map.map Prod.fst)) = true ∧
+    ∃ dest, resumeTeleportPacket
+      (captureTeleportPacket 101 1 0xFF 7 obs map readers.1 readers.2)
+      = some dest ∧
+      ExecStatesAgreeOnLive (map.map Prod.fst) (afterObserve obs 7) dest ∧
+      runSteps 32 sampleTailLoopModule dest = runSteps (4 + 1 + 32) sampleTailLoopModule mid := by
+  have roll : rollForwardToObserve 16 sampleTailLoopModule mid = some (4, 7, obs) := rfl
+  have cover : readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
+      (missingWords obs.regs (map.map Prod.fst)) = true := rfl
+  have physical : map.all (fun p => readRegLoc readers.1 readers.2 p.2 == obs.getReg p.1) = true := rfl
+  refine ⟨rfl, roll, by decide, rfl, rfl, cover, ?_⟩
+  exact (teleport_observePt_live_equiv 16 4 32 sampleTailLoopModule mid obs
+    101 1 7 0xFF arena map readers.1 readers.2 roll rfl (fun _ => by change 1 < (4 : Nat); decide)
+    (by decide) (by decide) (by decide)
+    (fun r l mem => beq_iff_eq.mp (List.all_eq_true.mp physical (r, l) mem)) cover).2.2
+
+#trjitt_verify_axioms sampleDoubleTeleport_hop1_satisfies_live_cover
+
+open SampleHopOne in
+set_option maxRecDepth 32768 in
+/-- `#tooth` Losing the live loop index is observable at the very next compare. -/
+theorem tooth_hop1_missing_read_refused :
+    readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
+      (missingWords obs.regs ((map.map Prod.fst).erase 4)) = false := rfl
+
+#trjitt_verify_axioms tooth_hop1_missing_read_refused
+
+/-- Check the same byte stream that is consumed by the receiver. -/
+private def packetHop (e : VatEssence) : Nat × Option ExecState :=
+  let pkt := serializeEssence e
+  (pkt.size, resumeTeleportPacket pkt)
+
+/-- Reduce the two-hop proof using the general codec theorem. This avoids
+    evaluating nested byte readers in the kernel for each hop. -/
+private theorem packetHop_spec (e : VatEssence) :
+    packetHop e = if e.wf then (e.wireBytesLen, restoreEssence e none none none)
+    else (0, none) := by
+  unfold packetHop resumeTeleportPacket
+  dsimp only
+  split
+  · rename_i h
+    rw [serialized_size e h, deserializeEssence_serializeEssence e h]
+    rfl
+  · rename_i h
+    rw [serializeEssence, ite_eq_right h]
+    rfl
+
 /-- End-to-end multi-hop live teleportation test over `sampleTailLoopModule`:
-    1. Start `sum_arena_loop(3)` on **x86-64** (`linearScanAlloc ... 2` forcing real physical GPR +
-       stack-spill allocation!), run 8 instructions (completing iteration 0 and interrupting mid-iteration 1!).
+    1. Start `sum_arena_loop(3)` with two GPRs and stack spills. Interrupt after eight instructions.
     2. Roll forward `≤ 8` slack instructions (`< 15 µs`) to `ObservePt 7`, recover canonical `MachSSA`
        live registers from x86-64's `AllocPlan` side-table (`GPR` + `spill`), and serialize portable
-       `MVAT` essence (`232` bytes `< 200 KB`!).
-    3. Deserialize on **ARM64** (`linearScanAlloc ... 16` all-in-GPR layout!), run 7 instructions
-       (completing iteration 1 and interrupting mid-iteration 2 on ARM64!).
+       `MVAT` essence (`664` bytes `< 200 KB`!).
+    3. Resume with the sixteen-GPR allocation and run another seven instructions.
     4. Roll forward `≤ 8` slack instructions to `ObservePt 7` on ARM64, recover from ARM64's `AllocPlan`
        side-table, and serialize portable `MVAT` essence back to **x86-64**!
     5. Deserialize on **x86-64**, finish iteration 2 + the must-tail call `tailCall finalize_tag`,
        and verify the final return value `1060` and arena sum `60` match uninterrupted `evalModule`
        bit-for-bit! -/
-def runDoubleHopCrossIsaTeleport : Bool :=
+private def runDoubleHopWith (transfer : VatEssence → Nat × Option ExecState) : Bool :=
   let fn0 := sampleLoopFunc
   let x64Plan   := linearScanAlloc fn0 2   -- 2 GPRs + stack spills (exercises GPR↔spill cross-ISA remap!)
   let arm64Plan := linearScanAlloc fn0 16  -- 16 GPRs + 0 spills
-  let (_, _, _, x64ObsMap)   := x64Plan.liveAtObs.head!
+  let x64ObsMap := SampleHopOne.map
   let (_, _, _, arm64ObsMap) := arm64Plan.liveAtObs.head!
-  -- Start execution on x86-64: arg0 = 3 in r0
-  let regs0 := (Array.replicate fn0.numRegs.toNat (0 : UInt64)).set! 0 3
-  let st0 : ExecState := {
-    funcId := 0, blkId := 0, pc := 0, regs := regs0,
-    frames := [], arenas := #[sampleArena0], snaps := [] }
-  -- Step 8 instructions on x86-64 (interrupts mid-loop inside block 2!)
   let stepN (n : Nat) (s : ExecState) : Option ExecState :=
     (List.range n).foldlM (init := s) fun cur _ =>
       match stepState sampleTailLoopModule cur with
       | some (.next nxt) => some nxt
       | _                => none
-  match stepN 8 st0 with
+  match SampleHopOne.interrupt with
   | none => false
   | some stMidX64 =>
     -- Hop 1: x86-64 -> roll forward (< 15 us) -> ObservePt -> MVAT wire packet -> ARM64!
@@ -937,12 +1852,12 @@ def runDoubleHopCrossIsaTeleport : Bool :=
     | none => false
     | some (slack1, obs1, stObsX64) =>
       let (rdGprX64, rdSpillX64) := hostReadersOfLiveMap x64ObsMap stObsX64.regs
-      let pktX64ToArm := captureTeleportPacket 101 1 0xFF obs1 stObsX64 x64ObsMap rdGprX64 rdSpillX64
-      if pktX64ToArm.size == 0 || pktX64ToArm.size ≥ essenceMaxBytes then false else
-      match resumeTeleportPacket pktX64ToArm with
+      let (bytes1, hop1) := transfer (captureEssence 101 1 0xFF obs1 stObsX64 x64ObsMap rdGprX64 rdSpillX64)
+      if bytes1 == 0 || bytes1 ≥ essenceMaxBytes then false else
+      match hop1 with
       | none => false
       | some stOnArm =>
-        -- Step 7 instructions on ARM64 (interrupts mid-iteration 2!)
+        -- Interrupt again before the back edge.
         match stepN 7 stOnArm with
         | none => false
         | some stMidArm =>
@@ -951,26 +1866,31 @@ def runDoubleHopCrossIsaTeleport : Bool :=
           | none => false
           | some (slack2, obs2, stObsArm) =>
             let (rdGprArm, rdSpillArm) := hostReadersOfLiveMap arm64ObsMap stObsArm.regs
-            let pktArmToX64 := captureTeleportPacket 101 1 0xFF obs2 stObsArm arm64ObsMap rdGprArm rdSpillArm
-            match resumeTeleportPacket pktArmToX64 with
+            let (bytes2, hop2) := transfer (captureEssence 101 1 0xFF obs2 stObsArm arm64ObsMap rdGprArm rdSpillArm)
+            match hop2 with
             | none => false
             | some stBackOnX64 =>
               match runSteps 32 sampleTailLoopModule stBackOnX64 with
-              | some (.returned rv arenas _) =>
+              | some (.returned rv arenas snaps) =>
                 x64Plan.numSpills > 0 && arm64Plan.numSpills == 0 &&
                 slack1 ≤ 8 && slack2 ≤ 8 &&
-                pktX64ToArm.size == 232 && pktArmToX64.size == 232 &&
+                bytes1 == 664 && bytes2 == 832 && snaps.length == 4 &&
                 rv == 1060 && baReadU64LE arenas[0]!.bytes 24 == 60
               | _ => false
+
+def runDoubleHopCrossIsaTeleport : Bool := runDoubleHopWith packetHop
 
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 800000 in
 theorem sampleDoubleTeleport_x64_arm64_x64_bit_exact :
-    runDoubleHopCrossIsaTeleport = true := rfl
+    runDoubleHopCrossIsaTeleport = true := by
+  rw [runDoubleHopCrossIsaTeleport, funext packetHop_spec]
+  decide +kernel
 
+set_option maxRecDepth 16384 in
 /-- `#tooth` #1: Corrupting 1 byte of the `"MVAT"` magic header causes `deserializeEssence` to refuse (`none`)! -/
 theorem tooth_corrupted_essence_magic_refused :
-    (let ess : VatEssence := ⟨1, 7, 0, 1, 4, 1, 0xFF, #[3, 10], (0x10000, 31, 32), ByteArray.mk #[1, 2, 3, 4]⟩
+    (let ess : VatEssence := ⟨1, 7, 0, 1, 4, 1, 0xFF, #[3, 10], (0x10000, 31, 32), ByteArray.mk #[1, 2, 3, 4], #[], #[]⟩
      let pkt := serializeEssence ess
      let bad := pkt.set! 0 0x00
      pkt.size > 64 && (deserializeEssence bad).isNone) = true := rfl
@@ -996,8 +1916,7 @@ theorem tooth_oversize_200kb_essence_refused :
     decide
   have hDesNone : deserializeEssence { data := ⟨List.replicate essenceMaxBytes 0⟩ } = none := by
     unfold deserializeEssence
-    rw [hSz]
-    decide
+    rw [ite_eq_left (Nat.le_of_eq hSz.symm)]
   dsimp only
   unfold serializeEssence
   rw [hWfFalse, hDesNone]
@@ -1008,3 +1927,15 @@ theorem tooth_oversize_200kb_essence_refused :
 #trjitt_verify_axioms tooth_oversize_200kb_essence_refused
 
 end Mach.Vat
+
+/- The original Hop certificate explicitly specifies the v1 byte budget, ten-field
+   representation and external continuation. Keep these names local to that
+   certificate. The default Mach.Vat API uses the versioned high-word format. -/
+namespace Mach.Cert.Hop
+export Mach.Vat.MVATv1 (VatEssence serializeEssence deserializeEssence
+  deserializeEssence_serializeEssence captureTeleportPacket resumeTeleportPacket
+  teleport_observePt_equiv)
+namespace VatEssence
+export Mach.Vat.MVATv1.VatEssence (wf wireBytesLen)
+end VatEssence
+end Mach.Cert.Hop

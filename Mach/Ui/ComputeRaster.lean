@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Vat.Teleport
 
 /-!
@@ -8,7 +8,7 @@ Step 4.3 of the `Mach` 1 kHz Multi-Vat Engine:
 1. **Dirty-Cone SoA Flexbox Layout (`layoutDirtyConeSoa`)**:
    - Operates in-place over flat SIMD-aligned `SoaSceneArena` columns (`parent_u32`, `first_child_u32`,
      `next_sib_u32`, `style_u32`, `flags_dirty_u32`, `box_f32x4`) with zero pointer-chasing DOM heap trees.
-   - Updates only rows inside dirty layout cones (`(flags_dirty_u32[r] &&& dirtyLayoutBit) != 0`) and clears
+   - Updates live rows dirtied locally or by a relaid-out parent and clears
      `dirtyLayoutBit` while setting `dirtyPaintBit`, leaving clean cached subtrees completely untouched
      (`layoutDirtyCone_clean_preserved`, `layoutDirtyCone_preserves_wf`, plus `#tooth`
      `tooth_naive_full_relayout_clobbers_clean_cached_boxes`).
@@ -96,65 +96,104 @@ def computeFlexBoxForRow (a : SoaSceneArena) (boxes : Array BoxF32x4) (chromeHei
       let stepX := st.intrinsicW + pSt.gap
       ⟨pBox.xBits + pSt.pad + ord * stepX, pBox.yBits + pSt.pad, st.intrinsicW, st.intrinsicH⟩
 
-/-- Top-down dirty-cone box fold over the first `k` rows of `a`. -/
-def layoutBoxesPrefix (a : SoaSceneArena) (chromeHeight : UInt32) : Nat → Array BoxF32x4
-  | 0 => a.box_f32x4
-  | k + 1 =>
-    let prev := layoutBoxesPrefix a chromeHeight k
-    let fl := a.flags_dirty_u32[k]?.getD 0
-    if (fl &&& liveRowBit) != 0 && (fl &&& dirtyLayoutBit) != 0 then
-      if hk : k < prev.size then
-        prev.set k (computeFlexBoxForRow a prev chromeHeight k) hk
-      else prev
-    else prev
+/-- In topological order only an earlier parent can invalidate a cached box. -/
+def layoutParent (a : SoaSceneArena) (r : Nat) : Nat :=
+  (a.parent_u32[r]?.getD noNodeU32).toNat
 
-theorem layoutBoxesPrefix_size (a : SoaSceneArena) (chromeHeight : UInt32) :
-    ∀ k, (layoutBoxesPrefix a chromeHeight k).size = a.box_f32x4.size
-  | 0 => rfl
-  | k + 1 => by
-    unfold layoutBoxesPrefix
+/-- A clean row with a clean chain of earlier ancestors. This predicate reads
+    only the input scene, independently of the propagation algorithm. -/
+inductive cleanAncestorChain (a : SoaSceneArena) : Nat → Prop where
+  | clean (r : Nat) (own : ((a.flags_dirty_u32[r]?.getD 0) &&& dirtyLayoutBit) == 0)
+      (parent : layoutParent a r < r → cleanAncestorChain a (layoutParent a r)) :
+      cleanAncestorChain a r
+
+private structure LayoutPass where
+  boxes : Array BoxF32x4
+  flags : Array UInt32
+  changed : Array Bool
+
+/-- Keep the propagation bit separate from paint invalidation. A cached
+    paint-only parent does not force its children through layout. -/
+private def layoutRow (a : SoaSceneArena) (chrome : UInt32) (s : LayoutPass) (r : Nat) : LayoutPass :=
+  let fl := a.flags_dirty_u32[r]?.getD 0
+  let p := layoutParent a r
+  let inherited := decide (p < r) && s.changed[p]?.getD false
+  if (fl &&& liveRowBit) != 0 && ((fl &&& dirtyLayoutBit) != 0 || inherited) then
+    { boxes := s.boxes.setIfInBounds r (computeFlexBoxForRow a s.boxes chrome r)
+      flags := s.flags.setIfInBounds r ((fl &&& (0xFFFFFFFF ^^^ dirtyLayoutBit)) ||| dirtyPaintBit)
+      changed := s.changed.setIfInBounds r true }
+  else s
+
+private def layoutPrefix (a : SoaSceneArena) (chrome : UInt32) (k : Nat) : LayoutPass :=
+  (List.range k).foldl (layoutRow a chrome)
+    ⟨a.box_f32x4, a.flags_dirty_u32, Array.replicate a.size false⟩
+
+private theorem layoutPrefix_succ (a : SoaSceneArena) (chrome : UInt32) (k : Nat) :
+    layoutPrefix a chrome (k + 1) = layoutRow a chrome (layoutPrefix a chrome k) k := by
+  simp [layoutPrefix, List.range_succ]
+
+/-- Top-down dirty-cone box fold over the first `k` rows of `a`. -/
+def layoutBoxesPrefix (a : SoaSceneArena) (chromeHeight : UInt32) (k : Nat) : Array BoxF32x4 :=
+  (layoutPrefix a chromeHeight k).boxes
+
+private theorem layoutPrefix_sizes (a : SoaSceneArena) (chrome : UInt32) (k : Nat) :
+    (layoutPrefix a chrome k).boxes.size = a.box_f32x4.size ∧
+    (layoutPrefix a chrome k).flags.size = a.flags_dirty_u32.size := by
+  induction k with
+  | zero => exact ⟨rfl, rfl⟩
+  | succ k ih =>
+    rw [layoutPrefix_succ]
+    unfold layoutRow
     dsimp only
-    split
-    · split
-      · rw [Array.size_set, layoutBoxesPrefix_size a chromeHeight k]
-      · exact layoutBoxesPrefix_size a chromeHeight k
-    · exact layoutBoxesPrefix_size a chromeHeight k
+    split <;> simp [ih]
+
+theorem layoutBoxesPrefix_size (a : SoaSceneArena) (chromeHeight : UInt32) (k : Nat) :
+    (layoutBoxesPrefix a chromeHeight k).size = a.box_f32x4.size :=
+  (layoutPrefix_sizes a chromeHeight k).1
+
+private theorem layoutPrefix_clean (a : SoaSceneArena) (chrome : UInt32) (k r : Nat)
+    (hc : cleanAncestorChain a r) :
+    ((layoutPrefix a chrome k).changed[r]?.getD false) = false ∧
+    (layoutPrefix a chrome k).boxes[r]? = a.box_f32x4[r]? ∧
+    (layoutPrefix a chrome k).flags[r]? = a.flags_dirty_u32[r]? := by
+  induction k generalizing r with
+  | zero =>
+    refine ⟨?_, rfl, rfl⟩
+    change (Array.replicate a.size false)[r]?.getD false = false
+    rw [Array.getElem?_replicate]
+    split <;> rfl
+  | succ k ih =>
+    rw [layoutPrefix_succ]
+    have prev := ih r hc
+    by_cases eq : k = r
+    · subst k
+      cases hc with
+      | clean _ own parent =>
+        have inherited : (decide (layoutParent a r < r) &&
+            (layoutPrefix a chrome r).changed[layoutParent a r]?.getD false) = false := by
+          by_cases hp : layoutParent a r < r
+          · simp [(ih _ (parent hp)).1]
+          · simp [hp]
+        simp only [layoutRow, bne, own, Bool.not_true, Bool.false_or, inherited,
+          Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+        exact prev
+    · unfold layoutRow
+      dsimp only
+      split
+      · simp only [Array.getElem?_setIfInBounds_ne eq]
+        exact prev
+      · exact prev
 
 theorem layoutBoxesPrefix_clean_getElem? (a : SoaSceneArena) (chromeHeight : UInt32)
-    (r : Nat) (hClean : ((a.flags_dirty_u32[r]?.getD 0) &&& dirtyLayoutBit) == 0) :
-    ∀ k, (layoutBoxesPrefix a chromeHeight k)[r]? = a.box_f32x4[r]?
-  | 0 => rfl
-  | k + 1 => by
-    unfold layoutBoxesPrefix
-    dsimp only
-    by_cases hkr : k = r
-    · subst hkr
-      have hFalse : (((a.flags_dirty_u32[k]?.getD 0) &&& dirtyLayoutBit) != 0) = false := by
-        simp [bne, hClean]
-      simp only [hFalse, Bool.and_false, Bool.false_eq_true, ite_false]
-      exact layoutBoxesPrefix_clean_getElem? a chromeHeight k hClean k
-    · split
-      · split
-        · simp only [Array.getElem?_set, hkr, ite_false]
-          exact layoutBoxesPrefix_clean_getElem? a chromeHeight r hClean k
-        · exact layoutBoxesPrefix_clean_getElem? a chromeHeight r hClean k
-      · exact layoutBoxesPrefix_clean_getElem? a chromeHeight r hClean k
+    (r : Nat) (hClean : cleanAncestorChain a r) (k : Nat) :
+    (layoutBoxesPrefix a chromeHeight k)[r]? = a.box_f32x4[r]? :=
+  (layoutPrefix_clean a chromeHeight k r hClean).2.1
 
-/-- Dirty-cone SoA Flexbox pass:
-    For each row `r < a.size` in topological parent-before-child order, if `liveRowBit` and
-    `dirtyLayoutBit` are set in `flags_dirty_u32[r]`, recomputes `box_f32x4[r]` from resolved parent
-    boxes, clears `dirtyLayoutBit`, and sets `dirtyPaintBit`; otherwise preserves `box_f32x4[r]`
-    and `flags_dirty_u32[r]` untouched! -/
+/-- Topological pass. Each live row is laid out if it is locally dirty or
+    its parent was laid out. Only those rows transition from layout to paint. -/
 def layoutDirtyConeSoa (a : SoaSceneArena) (chromeHeight : UInt32) : SoaSceneArena :=
-  let n := a.size
-  let newBoxes := layoutBoxesPrefix a chromeHeight n
-  let newFlags := Array.ofFn (n := n) fun (i : Fin n) =>
-    let fl := a.flags_dirty_u32[i.val]?.getD 0
-    if (fl &&& liveRowBit) != 0 && (fl &&& dirtyLayoutBit) != 0 then
-      (fl &&& (0xFFFFFFFF ^^^ dirtyLayoutBit)) ||| dirtyPaintBit
-    else
-      fl
-  { a with box_f32x4 := newBoxes, flags_dirty_u32 := newFlags }
+  let s := layoutPrefix a chromeHeight a.size
+  { a with box_f32x4 := s.boxes, flags_dirty_u32 := s.flags }
 
 /-- `#tooth` Naive full-tree relayout pass that ignores `dirtyLayoutBit` and unconditionally overwrites
     every live row's cached `box_f32x4`. -/
@@ -173,48 +212,21 @@ theorem layoutDirtyCone_preserves_wf (a : SoaSceneArena) (chromeHeight : UInt32)
     (hwf : a.wf = true) :
     (layoutDirtyConeSoa a chromeHeight).wf = true ∧
     (layoutDirtyConeSoa a chromeHeight).size = a.size := by
-  have hFlg : a.flags_dirty_u32.size = a.parent_u32.size := by
-    unfold SoaSceneArena.wf at hwf
-    simp only [Bool.and_eq_true, beq_iff_eq] at hwf
-    exact hwf.1.1.1.1.2
+  have sizes := layoutPrefix_sizes a chromeHeight a.size
   refine ⟨?_, rfl⟩
-  unfold SoaSceneArena.wf at hwf ⊢
-  unfold layoutDirtyConeSoa SoaSceneArena.size
-  dsimp only
-  rw [layoutBoxesPrefix_size, Array.size_ofFn,
-      show (a.parent_u32.size == a.parent_u32.size) = (a.flags_dirty_u32.size == a.parent_u32.size) by rw [hFlg]]
+  simp only [layoutDirtyConeSoa, SoaSceneArena.wf, sizes.1, sizes.2]
   exact hwf
 
 #trjitt_verify_axioms layoutDirtyCone_preserves_wf
 
-/-- **Clean Subtree Preservation Theorem (`0` redundant clean-node relayout)**:
-    Every row `r < a.size` whose `dirtyLayoutBit` is `0` retains its exact cached `box_f32x4[r]` and
-    `flags_dirty_u32[r]` across `layoutDirtyConeSoa`. -/
+/-- A clean chain preserves both the exact cached box and all flag bits,
+    including pre-existing paint invalidations. -/
 theorem layoutDirtyCone_clean_preserved (a : SoaSceneArena) (chromeHeight : UInt32)
-    (hwf : a.wf = true) (r : Nat) (hr : r < a.size)
-    (hClean : ((a.flags_dirty_u32[r]?.getD 0) &&& dirtyLayoutBit) == 0) :
+    (_hwf : a.wf = true) (r : Nat) (_hr : r < a.size)
+    (hClean : cleanAncestorChain a r) :
     (layoutDirtyConeSoa a chromeHeight).box_f32x4[r]? = a.box_f32x4[r]? ∧
-    (layoutDirtyConeSoa a chromeHeight).flags_dirty_u32[r]? = a.flags_dirty_u32[r]? := by
-  have hwf0 := hwf
-  unfold SoaSceneArena.wf at hwf0
-  simp only [Bool.and_eq_true, beq_iff_eq] at hwf0
-  rcases hwf0 with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hFlgSz⟩, _⟩, _⟩, _⟩, _⟩
-  have hrFlg : r < a.flags_dirty_u32.size := by unfold SoaSceneArena.size at hr; omega
-  have hNeFalse : (((a.flags_dirty_u32[r]?.getD 0) &&& dirtyLayoutBit) != 0) = false := by
-    simp [bne, hClean]
-  unfold layoutDirtyConeSoa
-  dsimp only
-  refine ⟨layoutBoxesPrefix_clean_getElem? a chromeHeight r hClean a.size, ?_⟩
-  have hrOfFn : r < (Array.ofFn (n := a.size) fun (i : Fin a.size) =>
-      let fl := a.flags_dirty_u32[i.val]?.getD 0
-      if (fl &&& liveRowBit) != 0 && (fl &&& dirtyLayoutBit) != 0 then
-        (fl &&& (0xFFFFFFFF ^^^ dirtyLayoutBit)) ||| dirtyPaintBit
-      else fl).size := by
-    rw [Array.size_ofFn]; exact hr
-  rw [Array.getElem?_eq_getElem hrOfFn, Array.getElem_ofFn]
-  simp only [hNeFalse, Bool.and_false, Bool.false_eq_true, ite_false]
-  rw [Array.getElem?_eq_getElem hrFlg]
-  rfl
+    (layoutDirtyConeSoa a chromeHeight).flags_dirty_u32[r]? = a.flags_dirty_u32[r]? :=
+  (layoutPrefix_clean a chromeHeight a.size r hClean).2
 
 #trjitt_verify_axioms layoutDirtyCone_clean_preserved
 
@@ -491,6 +503,25 @@ def sampleUiScene : SoaSceneArena :=
     box_f32x4       := #[ ⟨0, 0, 0, 0⟩, ⟨0, 0, 0, 0⟩, ⟨0, 0, 0, 0⟩, ⟨12, 3, 3, 2⟩ ]
     gen_u16         := #[1, 1, 1, 1]
     membrane_u8     := #[0, 0, 0, 0] }
+
+/-- `#tooth` Only the root starts dirty. Its child and grandchild have
+    stale boxes, while a separate paint-only root must retain its cached box. -/
+theorem dirty_parent_relayouts_child_witness :
+    let a := { sampleUiScene with
+      parent_u32 := #[noNodeU32, 0, 1, noNodeU32]
+      first_child_u32 := #[1, 2, noNodeU32, noNodeU32]
+      next_sib_u32 := Array.replicate 4 noNodeU32
+      flags_dirty_u32 := #[liveRowBit ||| dirtyLayoutBit, liveRowBit, liveRowBit,
+                           liveRowBit ||| dirtyPaintBit] }
+    let b := layoutDirtyConeSoa a 2
+    a.wf = true ∧
+    a.box_f32x4[1]? ≠ b.box_f32x4[1]? ∧
+    b.box_f32x4 = #[⟨1, 3, 14, 3⟩, ⟨2, 4, 4, 2⟩, ⟨2, 4, 4, 2⟩, ⟨12, 3, 3, 2⟩] ∧
+    b.flags_dirty_u32 = Array.replicate 4 (liveRowBit ||| dirtyPaintBit) ∧
+    layoutDirtyConeSoa b 2 = b := by
+  decide
+
+#trjitt_verify_axioms dirty_parent_relayouts_child_witness
 
 theorem sampleUiFrame_dirtyCone_and_raster_ok :
     let laidOut := layoutDirtyConeSoa sampleUiScene 2
