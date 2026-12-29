@@ -1384,13 +1384,37 @@ def perceusElabAlts (fuel : Nat) (decls : List AnfFunDecl) (scrut : AnfVar) (scr
     (otherOwned : List AnfVar) (freshId : Nat) (alts : List AnfAlt) : List AnfAlt × Nat :=
   perceusElabAltsWith fuel decls [] [] scrut scrutOwned otherOwned freshId alts
 
+mutual
+/-- Tail calls demoted to allow post-call drops introduce result variables
+    *after* typed lowering. Recover their representation from the callee.
+    Reset tokens are fresh too, but are not call results. -/
+private def freshWideCalls (decls : List AnfFunDecl) (first : Nat) : AnfExp → List AnfVar
+  | .letVal v rhs b =>
+    let vs := freshWideCalls decls first b
+    match rhs with
+    | .directCall f _ =>
+      if first ≤ v && decls[f]?.any (·.layout.wideResult) then v :: vs else vs
+    | _ => vs
+  | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => freshWideCalls decls first b
+  | .ifScalar _ a b | .jp _ _ a b => freshWideCalls decls first a ++ freshWideCalls decls first b
+  | .cases _ alts d =>
+    freshWideAlts decls first alts ++ (match d with | some b => freshWideCalls decls first b | none => [])
+  | _ => []
+
+private def freshWideAlts (decls : List AnfFunDecl) (first : Nat) : List AnfAlt → List AnfVar
+  | [] => []
+  | .mk _ _ _ b :: rest => freshWideCalls decls first b ++ freshWideAlts decls first rest
+end
+
 /-- Compile a pure `AnfFunDecl` with Perceus precise RC (`dup`/`drop` + `reset`/`reuse` + borrow elision). -/
 def perceusCompileDecl (decls : List AnfFunDecl) (d : AnfFunDecl) (fuel : Nat := 256) : AnfFunDecl :=
   let initOwned := d.params.filterMap fun (v, bm) =>
     match bm with | .owned => some v | .borrowed => none
   let startFresh := max d.nextFreshId (maxVarDecl d + 1)
   let (body', fresh') := perceusElabExpWith fuel decls [] [] initOwned startFresh d.body
-  { d with body := body', nextFreshId := fresh' }
+  let extra := if d.layout.wideResult && fresh' > startFresh then
+      freshWideCalls decls startFresh body' else []
+  { d with body := body', nextFreshId := fresh', layout := { d.layout with wide := extra ++ d.layout.wide } }
 
 /-- Compile an entire `AnfModule` with Perceus precise RC. -/
 def perceusCompileModule (m : AnfModule) : AnfModule :=

@@ -412,6 +412,31 @@ def paramErasureMask (env : KEnv) : KExpr → List Bool
   | .forallE _ dom body => isErasedParamType env dom :: paramErasureMask env body
   | _                   => []
 
+/-- A field such as `h : p x` has a bound predicate head. Its declaration
+    in the constructor telescope tells us whether it produces proofs. Require
+    full application, since a partial application is still a function. -/
+private def appliedPredicate : KExpr → List KExpr → Bool
+  | .sort u, [] => u.isAlwaysZero
+  | .forallE _ _ body, _ :: rest => appliedPredicate body rest
+  | _, _ => false
+
+private def ctorErasureMask (env : KEnv) (ctx : List KExpr) : KExpr → List Bool
+  | .forallE _ dom body =>
+    let (head, args) := dom.getAppFnArgs
+    let proof := match head with
+      | .bvar i => ctx[i]?.any fun ty => appliedPredicate ty args
+      | _ => false
+    (proof || isErasedParamType env dom) :: ctorErasureMask env (dom :: ctx) body
+  | _ => []
+
+private theorem appliedPredicate_sort_check (x : KExpr) :
+    appliedPredicate (.forallE .anonymous x (.sort .zero)) [x] = true ∧
+    appliedPredicate (.forallE .anonymous x (.sort .zero)) [] = false ∧
+    appliedPredicate (.forallE .anonymous x (.sort (.succ .zero))) [x] = false :=
+  ⟨rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms appliedPredicate_sort_check
+
 private def binderTypes : KExpr → List KExpr
   | .forallE _ t b => t :: binderTypes b
   | _ => []
@@ -1263,7 +1288,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
       if isPropInductive env cv.induct then
         return ← k (.scalar 0)
       let fieldExprs := args.drop cv.numParams
-      let ctorMask := (paramErasureMask env cv.type).drop cv.numParams
+      let ctorMask := (ctorErasureMask env [] cv.type).drop cv.numParams
       let erasedFieldExprs := (List.range fieldExprs.length).map fun i =>
         if ctorMask[i]?.getD false then KExpr.sort .zero else fieldExprs[i]!
       let missing := cv.numParams + cv.numFields - args.length
