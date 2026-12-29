@@ -45,6 +45,7 @@ import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.OperationalBodies
 import Sinter.Frontend.ExecutableChecks
 import Sinter.Perceus.Anf
+import Sinter.Perceus.AnfLoopChecks
 import Sinter.Perceus.TaggedWord
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.TailModMonoid

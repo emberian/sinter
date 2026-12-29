@@ -210,4 +210,93 @@ theorem tooth_identity_and_pair :
 
 #trjitt_verify_axioms identity_and_pair_witness
 #trjitt_verify_axioms tooth_identity_and_pair
+namespace ScalarSignature
+
+/-- Every constructor that qualifies through the enum path is present,
+    belongs to this inductive, and is emitted as a tagged immediate. -/
+theorem enum_no_payload (env : CompileEnv) (n : KName) (us : List KLevel)
+    (ordinary : ["Nat","UInt8","UInt16","UInt32","UInt64","USize","Int","Float","Bool","Char"].contains
+      n.toString = false)
+    (accept : taggedScalarType env (.const n us) = true) :
+    ∃ ind, env.findIndType? n = some ind ∧ ind.ctors ≠ [] ∧
+      ∀ c ∈ ind.ctors, ∃ cv, env.findCtor? c = some cv ∧ cv.induct = n ∧ cv.numFields = 0 ∧
+        isTaggedScalar (tagScalar cv.cidx.toUInt64) = true := by
+  have raw := (Bool.and_eq_true _ _).mp accept |>.2
+  change (_ || (env.findIndType? n).any _) = true at raw
+  rw [ordinary, Bool.false_or] at raw
+  cases hi : env.findIndType? n with
+  | none => simp [hi] at raw
+  | some ind =>
+    simp only [hi, Option.any_some, Bool.and_eq_true, List.all_eq_true] at raw
+    refine ⟨ind,rfl,by simpa using raw.1,?_⟩
+    intro c hc
+    have test := raw.2 c hc
+    cases he : env.findCtor? c with
+    | none => simp [he] at test
+    | some cv =>
+      simp [he] at test
+      exact ⟨cv,rfl,test.1,test.2,isTaggedScalar_tagScalar _⟩
+
+#trjitt_verify_axioms enum_no_payload
+
+private def ty (s : String) := KExpr.const (.mkSimple s) []
+private def colors (missing : Bool) (fields : Nat) : KEnv :=
+  let n := KName.mkSimple "Color"
+  let ctors := [KName.str n "red", KName.str n "blue"]
+  let t : KIndTypeVal := {
+    name := n, levelParams := [], type := .sort (.succ .zero)
+    all := [n], ctors, numParams := 0, numIndices := 0}
+  let mk := fun (i : Nat) => KCtorVal.mk ctors[i]! [] (ty "Color") n i 0 (if i == 0 then 0 else fields)
+  {decls := [.indBlock [t] (if missing then [mk 0] else [mk 0,mk 1]) []]}
+
+/-- Inspect the real erasure result for an identity at the specified type. -/
+private def facts (env : KEnv) (t : KExpr) : Option (Bool × Bool) := do
+  let act := EraseM.ensureDefCompiled 32 f [] (.forallE f t t) (.lam f t (.bvar 0)) none
+  let (i,s) ← (act.run {env}).toOption
+  let d ← s.outFuncs[i]?
+  let [(x,_)] := d.params | none
+  return (d.layout.scalarParams.contains x, d.layout.scalarResult)
+
+set_option maxRecDepth 32768 in
+theorem tagged_signatures :
+    ["Nat","UInt8","UInt16","UInt32","Bool","Char"].all
+      (fun n => facts {} (ty n) == some (true,true)) = true ∧
+    facts (colors false 0) (ty "Color") = some (true,true) := by decide +kernel
+
+set_option maxRecDepth 32768 in
+/-- #tooth Neither one nullary constructor nor an incomplete table is
+    enough. Reject generic containers, open formals and raw ABI words. -/
+theorem tooth_boxed_signatures :
+    facts {} (.app (ty "List") nat) = some (false,false) ∧
+    facts {} (.app (ty "Option") (ty "Boxed")) = some (false,false) ∧
+    facts (colors true 0) (ty "Color") = some (false,false) ∧
+    facts (colors false 1) (ty "Color") = some (false,false) ∧
+    facts {} (.bvar 0) = some (false,false) ∧
+    facts {} (ty "UInt64") = some (false,false) := by decide +kernel
+
+#trjitt_verify_axioms tagged_signatures
+#trjitt_verify_axioms tooth_boxed_signatures
+/-- #tooth. A later nullary constructor is a valid default. A missing
+    or payload-bearing constructor cannot be guessed from its name. -/
+theorem defaults :
+    let elem := ty "Color"
+    let inst := KExpr.mkApps (.const (.mkStr2 "Inhabited" "mk") [])
+      [elem,.const (.mkStr2 "Color" "blue") []]
+    EraseM.arrayDefault? (colors false 0) elem inst = some 1 ∧
+    EraseM.arrayDefault? (colors true 0) elem inst = none ∧
+    EraseM.arrayDefault? (colors false 1) elem inst = none ∧
+    EraseM.arrayDefault? (colors false 0) nat inst = none := by decide +kernel
+
+#trjitt_verify_axioms defaults
+private def charA := KExpr.mkApps (.const (.mkStr2 "Char" "mk") [])
+  [.lit (.natVal 65),.sort .zero]
+
+theorem char_projection :
+    runTerm charA = some 65 ∧
+    runTerm (.proj (.mkSimple "Char") 0 charA) = some 65 ∧
+    runTerm (.app (.const (.mkStr2 "Char" "val") []) charA) = some 65 := by decide +kernel
+
+#trjitt_verify_axioms char_projection
+end ScalarSignature
+
 end Sinter.Frontend

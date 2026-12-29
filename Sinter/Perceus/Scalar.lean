@@ -213,8 +213,7 @@ private def primitive (op : AnfPrimOp) (a b : Raw) : M Raw := do
         return .reg d width
   if op == .div || op == .mod then
     if let .lit d := b then
-      if let some k := pow2Shift? d then
-        return .reg (← liftM (emitPow2 op (← operand true a) k)) width
+      return .reg (← liftM (emitConstDiv (op == .mod) (← operand true a) d)) width
   let strict := (rawAlu? op).isNone
   let x ← operand strict a
   let y ← operand strict b
@@ -305,12 +304,9 @@ private def taggedExit : AnfExp → Bool
 
 def fuse : PrefixLowering := fun e => do
   let cs ← seed e
-  if let .letVal x (.prim op a b) rest := e then
-    if op == .eq || op == .lt || op == .le then
-      if let .ifScalar (.var c) yes no := rest then
-        if c == x && !expMentionsVar x yes && !expMentionsVar x no then
-          let cond ← emitRawPrim op (← resolveAtom a) (← resolveAtom b)
-          return (rest, some cond)
+  let (rest, cond) ← comparePrefix false e
+  if cond.isSome then return (rest,cond)
+  if let .letVal _ (.prim _ a b) _ := e then
     if let (.var u, .var v) := (a,b) then
       if taggedExit e then
         -- Like `read` in a raw region, record that the primitive consumed

@@ -321,8 +321,10 @@ def tailEdge : Bool :=
   match m.funcs[1]!.decodeAllSlots with
   | none => false
   | some slots =>
-    slots.any (fun s => match s with | .tailCall 1 _ 2 _ => true | _ => false) &&
-    slots.all (fun s => match s with | .call _ _ _ 1 .. => false | _ => true)
+    -- The two-argument header has an entry edge and a recursive edge.
+    slots.countP (fun | .br 1 _ 2 _ => true | _ => false) == 2 &&
+    Sinter.Ir.checkObserveBounded m.funcs[1]! &&
+    slots.all (fun | .call _ _ _ 1 .. | .tailCall 1 .. => false | _ => true)
 
 set_option maxRecDepth 65536 in
 theorem worker_tail_edge : tailEdge = true := by decide +kernel

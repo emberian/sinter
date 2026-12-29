@@ -2726,6 +2726,11 @@ private def fastEvalSteps (fns : List FastAllocFunc) :
           match evalAlu op (rd s1) imm64 with
           | some v => fastEvalSteps fns fuel fid bid (pc + 1) (regs.set dst.toNat v) frames arenas
           | none   => none
+        | .wide op dstLo dstHi s1 s2 s3 =>
+          let carry := if s3 == noReg then 0 else rd s3
+          let (lo,hi) := evalWide op (rd s1) (rd s2) carry
+          fastEvalSteps fns fuel fid bid (pc + 1)
+            ((regs.set dstLo.toNat lo).set dstHi.toNat hi) frames arenas
         | .cmp cc is32 dst s1 s2 =>
           let v := evalCmp cc is32 (rd s1) (rd s2)
           fastEvalSteps fns fuel fid bid (pc + 1) (regs.set dst.toNat v) frames arenas
@@ -2822,6 +2827,26 @@ def evalModulePredecoded (fuel : Nat) (m : SinterModule) (args : List UInt64) (a
           { mask := a.maskPow2Minus1, byteLen := a.byteLen, words := chunkWords a.bytes.data.toList }
         (fastEvalSteps fns fuel m.entryFunc.toNat 0 b0.startOp.toNat regs0 [] fArenas).map fun (rv, ars) =>
           (rv, ars.map fun ar => ar.words.flatten)
+
+private def wideResultAt (result : VReg) : Option (UInt64 × UInt64) := do
+  let f := SinterFunc.ofSlots "product" 2 .i64 #[.i64,.i64,.tok,.i64,.i64]
+    #[{startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 2, tokParam := 2}]
+    #[.wide .umulWide64 3 4 0 1 noReg, .ret .i64 result 2] #[0,1]
+  let m : SinterModule := {funcs := #[f], entryFunc := 0}
+  let xs := [0xffffffffffffffff,0xffffffffffffffff]
+  guard (checkModuleWf m)
+  let .returned word .. ← evalModule 2 m xs #[] | none
+  let (fast,_) ← evalModulePredecoded 2 m xs #[]
+  return (word,fast)
+
+set_option maxRecDepth 16384 in
+/-- #tooth. Swapping the two destinations or discarding the high half
+    breaks agreement with the exact product of two maximal words. -/
+theorem predecoded_wide_product :
+    wideResultAt 3 = some (1,1) ∧
+    wideResultAt 4 = some (0xfffffffffffffffe,0xfffffffffffffffe) := by decide +kernel
+
+#trjitt_verify_axioms predecoded_wide_product
 
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 131072 in

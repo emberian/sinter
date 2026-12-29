@@ -82,12 +82,18 @@ private def reduce (op : AnfPrimOp) (d : UInt64) :=
   ((lowerRhs false (.prim op (.var 0) (.scalar d)) 1).run init).2.slots.toList
 
 /-- #tooth. Sign extension prevents encoding a 32-bit low mask as -1.
-    A non-power retains the guarded division path. -/
+    Three takes the reciprocal path. A variable divisor still needs
+    both the safe operand and the result selection for zero. -/
 theorem tooth_power_two :
     reduce .div 2 = [.aluImm .lshr64 1 0 1] ∧
     reduce .mod 2 = [.aluImm .and64 1 0 1] ∧
     reduce .mod 4294967296 = [.const64 .i64 1 4294967295, .alu .and64 2 0 1] ∧
-    ((reduce .div 3).any fun | .alu .udiv64 .. => true | _ => false) = true := by decide +kernel
+    ((reduce .div 3).any fun | .wide .umulWide64 .. => true | _ => false) = true ∧
+    ((reduce .div 3).any fun | .alu .udiv64 .. | .select .. => true | _ => false) = false ∧
+    (let init : LowerSt := {regTypes := #[.i64,.i64], varMap := [(0,0),(1,1)], layout := {wide := [0,1,2]}}
+     let ops := ((lowerRhs false (.prim .div (.var 0) (.var 1)) 2).run init).2.slots.toList
+     ops.countP (fun | .select .. => true | _ => false) = 2 ∧
+     ops.any (fun | .alu .udiv64 .. => true | _ => false) = true) := by decide +kernel
 
 #trjitt_verify_axioms tooth_identity
 #trjitt_verify_axioms register_cycles

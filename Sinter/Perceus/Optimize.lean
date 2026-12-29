@@ -1025,7 +1025,13 @@ private def worker (m : AnfModule) (ws : List Key) (w : Key) (t : Trace) :
   let (body, fresh) ← reify ws t w.arity 1
   let name := if w == plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (ws.idxOf w)
   if w.arity > 255 then none else
+  -- Only a direct formal keeps its original parameter type. A reference
+  -- nested in a box or PAP is a field or a capture with its own type.
+  let scalarParams := (d.params.zip w.pattern).filterMap fun
+    | ((v,_), .ref i) => if d.layout.scalarParams.contains v then some (2*i) else none
+    | _ => none
   return { name, params := (List.range w.arity).map (fun i => (2*i,.owned)), body,
+           layout := { scalarParams, scalarResult := d.layout.scalarResult }
            nextFreshId := fresh + 1 }
 
 def specializeRoots? (m : AnfModule) (roots : List Nat) (l : Limits := {}) :

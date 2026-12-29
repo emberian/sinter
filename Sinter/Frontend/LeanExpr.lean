@@ -491,7 +491,7 @@ private def wordMotive : KExpr → Bool
 def rawFieldType (env : CompileEnv) (t : KExpr) : Bool :=
   match t.getAppFnArgs.1 with
   | .const n _ =>
-    ["Nat", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int", "Float", "Bool"].contains n.toString ||
+    ["Nat", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int", "Float", "Bool", "Char"].contains n.toString ||
       (env.findIndType? n).any fun ind =>
         !ind.ctors.isEmpty && ind.ctors.all fun c =>
           (env.findCtor? c).any fun cv => cv.induct == n && cv.numFields == 0
@@ -504,10 +504,19 @@ def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
   let ts := fieldTypes cv
   (List.range cv.numFields).map fun i => ts[i]?.any (rawFieldType env)
 
+/-- A *tagged* scalar cannot be a wide ABI result. An applied or open
+    type may hide a pointer, even if one constructor has no payload. -/
+def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool :=
+  match ty with
+  | .const _ _ => !fullWord ty && rawFieldType env ty
+  | _ => false
+
 private def signature (env : CompileEnv) (ty : KExpr) (ps : List AnfVar) : FieldLayout :=
   let ts := (binderTypes ty).filter fun t => !isErasedParamType env t
   { wide := (ps.zip ts).filterMap fun (x,t) => if fullWord t then some x else none
-    wideResult := ts.length == ps.length && fullWord (stripForalls ty) }
+    wideResult := ts.length == ps.length && fullWord (stripForalls ty)
+    scalarParams := (ps.zip ts).filterMap fun (x,t) => if taggedScalarType env t then some x else none
+    scalarResult := ts.length == ps.length && taggedScalarType env (stripForalls ty) }
 
 /-! ## 4. de Bruijn Substitution Helper for General `recRule.rhs` & Inline `Acc.rec` Lowering -/
 
@@ -878,6 +887,29 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     atomToVar arr fun av => bindRhs (.arraySetCow av idx v) k
   | _, _ => k (.scalar 0)
 
+/-- Follow closed, non-extern definitions only. In particular the default
+    need not be the first constructor of its inductive. -/
+private def unfoldDefault (env : CompileEnv) : Nat → KExpr → KExpr
+  | k+1, e@(.const n _) =>
+    match env.findDecl? n with
+    | some (.defn _ _ _ v none) => unfoldDefault env k v
+    | _ => e
+  | _, e => e
+
+def arrayDefault? (env : CompileEnv) (elem inst : KExpr) : Option UInt64 := do
+  guard (!fullWord elem)
+  let (.const ctorName _, [ty, value]) := (unfoldDefault env 4 inst).getAppFnArgs | none
+  guard (ctorName == .mkStr2 "Inhabited" "mk" && ty == elem)
+  let v := unfoldDefault env 4 value
+  if let .lit (.natVal n) := v then
+    guard (extractHeadConst? elem == some (.mkSimple "Nat") && n < 2^63)
+    return n.toUInt64
+  let (.const name _, args) := v.getAppFnArgs | none
+  let cv ← env.findCtor? name
+  guard (cv.numFields == 0 && args.length == cv.numParams &&
+    extractHeadConst? elem == some cv.induct)
+  return cv.cidx.toUInt64
+
 /-- An array slot must be a tagged scalar or a scanned reference. Store
     full-width words in one-raw-field boxes so the tag never costs bit 63.
     Generic swaps and copies move such boxes without inspecting them. -/
@@ -1168,7 +1200,9 @@ def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr �
               if let .scalar _ := valAtom then markWide valVar
             lowerExprCps fuel (.runtime valVar :: locals) fvars bodyExpr k
     | .proj structNm idx structExpr =>
-      if isPropInductive env structNm then
+      if structNm == .mkSimple "Char" then
+        if idx == 0 then lowerExprCps fuel locals fvars structExpr k else k (.scalar 0)
+      else if isPropInductive env structNm then
         k (.scalar 0)
       else
         lowerExprCps fuel locals fvars structExpr fun sAtom =>
@@ -1202,7 +1236,7 @@ def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr �
         params := (allCapParams.map (·, .owned)) ++ [(lamParamVar, .owned)]
         body := .ret (.scalar 0) }
       modify fun s => { s with outFuncs := s.outFuncs.push placeholder }
-      let saved ← swapLayout
+      let saved ← swapLayout { scalarParams := if taggedScalarType env domTy then [lamParamVar] else [] }
       let lamBody ← lowerExprCps fuel innerLocals innerFVars bodyExpr (fun a => pure (.ret a))
       let layout ← swapLayout saved
       let nextFresh := (← get).nextVar + 16
@@ -1243,6 +1277,17 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
     let s := nm.toString
     if s == "Classical.choice" then
       throw (.noncomputableChoice nm)
+    -- Char has one computational field. Keep construction, projection
+    -- and elimination consistent with its tagged UInt32 representation.
+    if s == "Char.mk" && args.length == 2 || s == "Char.val" && args.length == 1 then
+      return ← lowerExprCps fuel' locals fvars args[0]! k
+    if (s == "Char.rec" || s == "Char.recOn" || s == "Char.casesOn") && args.length >= 3 then
+      let (major,minor) := if s == "Char.rec" then (args[2]!,args[1]!) else (args[1]!,args[2]!)
+      return ← lowerExprCps fuel' locals fvars major fun a =>
+        atomToVar a fun v => do
+          let field := KName.mkSimple s!"_char_{v}"
+          let term := betaApps minor (.fvar field :: .sort .zero :: args.drop 3)
+          lowerExprCps fuel' locals ((field,v)::fvars) term k
     if s == "instInhabitedUInt32" && args.isEmpty then
       return ← bindRhs (.ctorBox 0 [.scalar 0]) k
     if s == "instDecidableEqString" || s == "String.decEq" then
@@ -1343,7 +1388,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
             extractHeadConst? args[4]! == some (.mkStr2 "Array" "instGetElemNatLtSize")) then
           let first := if bang then 6 else 5
           return ← lowerExprListCps fuel' locals fvars ((args.drop first).take 2) fun atoms =>
-            emitArrayBuiltin args[2]! .arrayGet atoms k
+            match atoms, if bang then arrayDefault? env args[2]! args[5]! else none with
+            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) k
+            | _, _ => emitArrayBuiltin args[2]! .arrayGet atoms k
     if let .str (.str ..) leaf := nm then
       if leaf.startsWith "match_" || leaf.startsWith "_sparseCasesOn_" ||
           (leaf == "casesOn" && s != "Bool.casesOn") then
@@ -1406,7 +1453,11 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         modify fun st => { st with needsRuntime := true }
       if compArgExprs.length == prim.compArity then
         return ← lowerExprListCps fuel' locals fvars compArgExprs fun atoms =>
-          if isArrayNs then emitArrayBuiltin (args.headD (.sort .zero)) prim atoms k
+          if isArrayNs then
+            let elem := args.headD (.sort .zero)
+            match atoms, if s == "Array.get!" && args.length == 4 then arrayDefault? env elem args[1]! else none with
+            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) k
+            | _, _ => emitArrayBuiltin elem prim atoms k
           else emitBuiltinCall prim atoms k
     if s == "Nat.zero" then return ← k (.scalar 0)
     if s == "Nat.succ" then
@@ -1933,7 +1984,7 @@ where
     borrowed-parameter field elision, mixed owned/borrowed calls, tail-call borrow demotion,
     and join-point capture preservation in a single pass). -/
 private def compileWithBorrows (packed : AnfModule) : AnfModule :=
-  perceusCompileModule (inferBorrowsModule packed)
+  perceusCompileModule (inferBorrowsModule packed) (eraseScalarRc := true)
 
 /-- The strict value checker has no description for calls. Avoid
     constructing a module-wide trace when the entry contains one.

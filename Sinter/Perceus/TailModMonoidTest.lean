@@ -48,13 +48,17 @@ def countdown : AnfModule :=
             (.letVal 3 (.prim .add (.var 0) (.var 2)) (.ret (.var 3)))))
         (.ret (.scalar 0)) }],0⟩
 
-def onlyTail (m : SinterModule) : Bool :=
-  m.funcs.toList.all fun d =>
-    match d.decodeAllSlots with
-    | some ss =>
-      ss.any (fun s => match s with | .tailCall 1 .. => true | _ => false) &&
-      ss.all (fun s => match s with | .call .. => false | _ => true)
-    | none => false
+/-- The wrapper transfers to the worker. The worker has one entry
+    edge and one recursive edge to its internal header. -/
+def onlyTail (m : SinterModule) : Bool := Id.run do
+  let [wrapper,worker] := m.funcs.toList | return false
+  let some start := wrapper.decodeAllSlots | return false
+  let some loop := worker.decodeAllSlots | return false
+  return start.any (fun | .tailCall 1 .. => true | _ => false) &&
+    !start.any (fun | .call .. => true | _ => false) &&
+    !loop.any (fun | .call .. | .tailCall .. => true | _ => false) &&
+    loop.countP (fun | .br 1 .. => true | _ => false) == 2 &&
+    checkObserveBounded worker
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 65536 in

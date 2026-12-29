@@ -123,7 +123,9 @@ def lowered (c : Plan) (d : AnfFunDecl) (w : Bool) : AnfFunDecl :=
     params := if w then (c.acc,.owned) :: d.params else d.params
     body := rewrite c w d.body
     nextFreshId := c.temp+1
-    layout := { l with wide } }
+    layout := { l with
+      wide
+      scalarParams := if w && l.scalarResult then c.acc :: l.scalarParams else l.scalarParams } }
 
 def closedRhs (k : Nat) : AnfRhs → Bool
   | .applyN .. => false

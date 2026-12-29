@@ -1,0 +1,333 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Perceus.Anf
+
+/-! Correctness of the literal divider and regression checks for native RC lowering. -/
+set_option autoImplicit false
+set_option warningAsError true
+
+namespace Sinter.Perceus.AnfLoopChecks
+open Sinter.Ir LowerM
+
+private theorem reciprocal_floor (x d m w : Nat) (hx : x < 2^64) (hd : 0 < d)
+    (hw : 0 < w) (lo : 2^64 * w ≤ d * m) (hi : d * m < 2^64 * w + w) :
+    x * m / (2^64 * w) = x / d := by
+  apply Nat.div_eq_of_lt_le
+  · calc
+      _ ≤ x / d * (d * m) := Nat.mul_le_mul_left _ lo
+      _ = x / d * d * m := (Nat.mul_assoc ..).symm
+      _ ≤ x * m := Nat.mul_le_mul_right _ (Nat.div_mul_le_self ..)
+  · apply Nat.lt_of_mul_lt_mul_right (a := d)
+    calc
+      x * m * d = x * (d * m) := by ac_rfl
+      _ ≤ x * (2^64 * w + w) := Nat.mul_le_mul_left _ (Nat.le_of_lt hi)
+      _ = x * (2^64 * w) + x * w := Nat.mul_add ..
+      _ < x * (2^64 * w) + 2^64 * w := Nat.add_lt_add_left (Nat.mul_lt_mul_of_pos_right hx hw) _
+      _ = (x + 1) * (2^64 * w) := (Nat.succ_mul ..).symm
+      _ ≤ (d * (x / d + 1)) * (2^64 * w) :=
+        Nat.mul_le_mul_right _ (Nat.lt_mul_div_succ x hd)
+      _ = _ := by ac_rfl
+
+/-- High multiply followed by the overflow-free average and shift.
+    This covers the entire UInt64 range, including bit 63. -/
+def magicQuot (x m : UInt64) (k : Nat) : UInt64 :=
+  let hi := (evalWide .umulWide64 x m 0).2
+  (hi + ((x - hi) >>> 1)) >>> k.toUInt64
+
+theorem reciprocal_correct (x d m : UInt64) (k : Nat)
+    (valid : validReciprocal d.toNat m k = true) :
+    magicQuot x m k = x / d ∧ x - magicQuot x m k * d = x % d := by
+  unfold validReciprocal at valid
+  obtain ⟨hd,hk,lo,hi⟩ := of_decide_eq_true valid
+  have hx := x.toNat_lt
+  have h := reciprocal_floor x.toNat _ _ _ hx hd
+    (Nat.mul_pos (by decide : 0 < 2) (Nat.two_pow_pos k)) lo hi
+  rw [Nat.mul_add, Nat.mul_comm x.toNat (2^64), ← Nat.div_div_eq_div_mul,
+      Nat.mul_add_div (by decide : 0 < 2^64), ← Nat.div_div_eq_div_mul] at h
+  have high : x.toNat * m.toNat / 2^64 ≤ x.toNat := by
+    apply Nat.le_of_mul_le_mul_right _ (by decide : 0 < 2^64)
+    exact Nat.le_trans (Nat.div_mul_le_self ..) (Nat.mul_le_mul_left _ (Nat.le_of_lt m.toNat_lt))
+  let u := (evalWide .umulWide64 x m 0).2
+  have hu : u.toNat = x.toNat * m.toNat / 2^64 := by
+    change (UInt64.ofNat _).toNat = _
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have le : u ≤ x := by change u.toNat ≤ x.toNat; omega
+  have q : magicQuot x m k = x / d := by
+    apply UInt64.toNat_inj.mp
+    change ((u + ((x - u) >>> 1)) >>> k.toUInt64).toNat = _
+    rw [UInt64.toNat_div, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+      show k.toUInt64.toNat % 64 = k by simp [Nat.toUInt64, UInt64.toNat_ofNat',
+        Nat.mod_eq_of_lt hk, Nat.mod_eq_of_lt (show k < 2^64 by omega)],
+      UInt64.toNat_add, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+      show (1 : UInt64).toNat % 64 = 1 from rfl, UInt64.toNat_sub_of_le _ _ le, ← h]
+    congr 1
+    omega
+  refine ⟨q, ?_⟩
+  rw [q]
+  have bound := Nat.div_mul_le_self x.toNat d.toNat
+  have prod : (x / d * d).toNat = x.toNat / d.toNat * d.toNat := by
+    rw [UInt64.toNat_mul, UInt64.toNat_div, Nat.mod_eq_of_lt (by omega)]
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_sub_of_le _ _ (by change (x / d * d).toNat ≤ x.toNat; omega), prod, UInt64.toNat_mod, Nat.mod_eq_sub_div_mul]
+
+#trjitt_verify_axioms reciprocal_correct
+
+/-- #tooth The neighbouring low multiplier rounds an exact multiple down. -/
+theorem reciprocal_65521 :
+    let m := reciprocal 65521 15
+    validReciprocal 65521 m 15 = true ∧
+    validReciprocal 65521 (m-1) 15 = false ∧
+    magicQuot 65521 (m-1) 15 ≠ 1 ∧
+    magicQuot 0xffffffffffffffff m 15 = 0xffffffffffffffff / 65521 := by decide +kernel
+
+#trjitt_verify_axioms reciprocal_65521
+
+theorem scalar_rc (n : UInt64) (h : RcHeap) (fuel : Nat) :
+    isTaggedScalar (tagScalar n) = true ∧ h.dupVal (.scalar n) = .ok h ∧
+      h.dropVal fuel (.scalar n) = .ok h :=
+  ⟨isTaggedScalar_tagScalar n, rfl, by cases fuel <;> rfl⟩
+
+/-- Any borrowed pointer for which this frame owns a reference forces
+    cleanup. A borrowed parameter backed by an outer owner does not. -/
+theorem tail_holds_iff (owned borrowed free : List AnfVar) (v : AnfVar) :
+    v ∈ tailHolds owned borrowed free ↔ v ∈ owned ∧ v ∈ borrowed ∧ v ∉ free := by
+  simp [tailHolds]
+
+private def next (body : AnfExp) : AnfFunDecl :=
+  { name := "next", params := [(0,.borrowed),(1,.owned)], body }
+
+/-- For any heap and subsequent body, move the pending drop before a
+    transfer. The callee sees the borrowed value unchanged. -/
+theorem forwarded_borrow (h : RcHeap) (a dead : RcVal) (k : Nat) (body : AnfExp) :
+    let ds := [next body]
+    let edge := (perceusElabExp 8 ds [1] 10 (.tailCall 0 [.var 0,.scalar 0]) true).1
+    evalRcExp (k+2) ds h {owned := [(1,dead)], borrowed := [(0,a)]} [] edge =
+      (do
+        let h' ← h.dropVal (k+1) dead
+        evalRcExp k ds h' {owned := [(1,.scalar 0)], borrowed := [(0,a)]} [] body) := by
+  rfl
+
+#trjitt_verify_axioms scalar_rc
+#trjitt_verify_axioms tail_holds_iff
+#trjitt_verify_axioms forwarded_borrow
+
+private def reader : AnfFunDecl :=
+  { name := "read", params := [(0,.borrowed)]
+    body := .letVal 1 (.projField 0 0) (.ret (.var 1)) }
+
+private def run (b : AnfExp) (h : RcHeap) :=
+  let caller : AnfFunDecl := { name := "caller", params := [(0,.owned)], body := b }
+  let m := perceusCompileModule ⟨[reader,caller],1⟩ true
+  evalRcExp 40 m.funcs h {owned := [(0,.ptr 0)]} [] m.funcs[1]!.body
+
+/-- #tooth A locally owned argument cannot be dropped before the read.
+    A loan without an owner still names the original, now freed, cell. -/
+theorem local_owner (n : UInt64) :
+    let h : RcHeap := {cells := #[.live 1 (.ctor 0 [.scalar n])]}
+    run (.tailCall 0 [.var 0]) h = .ok (.scalar n, {cells := #[.free], freeCount := 1}) ∧
+    evalRcExp 16 [reader] h {owned := [(1,.ptr 0)], borrowed := [(0,.ptr 0)]} []
+      (.drop 1 (.tailCall 0 [.var 0])) = .error (.useAfterFree 0) := by
+  constructor <;> rfl
+
+#trjitt_verify_axioms local_owner
+
+private def withUpdate (op : AnfRhs) : AnfExp :=
+  .letVal 2 op (.letVal 3 (.directCall 0 [.var 1]) (.ret (.var 3)))
+
+private def write := AnfRhs.arraySetCow 0 (.scalar 0) (.scalar 0)
+
+set_option maxRecDepth 8192 in
+/-- #tooth A slot overwritten before its first use needs an independent
+    retain. The array and old element each reach zero exactly once. -/
+theorem slot_lifetime :
+    canBorrowSlot [reader] 0 1 (.letVal 2 (.directCall 0 [.var 1]) (.ret (.var 0))) = true ∧
+    canBorrowSlot [reader] 0 1 (withUpdate write) = false ∧
+    canBorrowSlot [reader] 0 1 (withUpdate (.arrayPushCow 0 (.scalar 0))) = false ∧
+    canBorrowSlot [reader] 0 1 (withUpdate (.arraySwapCow 0 (.scalar 0) (.scalar 1))) = false ∧
+    run (.letVal 1 (.arrayGet 0 (.scalar 0)) (withUpdate write))
+      {cells := #[.live 1 (.array [.ptr 1]),.live 1 (.ctor 0 [.scalar 42])]} =
+      .ok (.scalar 42, {cells := #[.free,.free], freeCount := 2, reuseHits := 1}) :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms slot_lifetime
+
+/-- Every admitted parameter is justified by all entrance and loop
+    edges with the final facts in scope. No monotonicity assumption on
+    the back-edge analysis is required for this safety property. -/
+theorem all_join_edges (ps : List AnfVar) (entries : List (List Bool))
+    (back : List AnfVar → List (List Bool)) (fuel : Nat) (x : AnfVar) :
+    let final := stabilizeScalars ps back fuel (ps.filter (scalarEdges ps entries))
+    x ∈ final → ∀ edge ∈ entries ++ back final,
+      edge.length = ps.length ∧ edge[ps.idxOf x]? = some true := by
+  have step (n : Nat) (xs : List AnfVar) :
+      let ys := stabilizeScalars ps back n xs
+      x ∈ ys → x ∈ xs ∧ scalarEdges ps (back ys) x = true := by
+    induction n generalizing xs with
+    | zero => simp [stabilizeScalars]
+    | succ n ih =>
+      rw [stabilizeScalars]
+      dsimp only
+      split
+      · next eq =>
+        intro mem
+        exact ⟨mem, (List.mem_filter.mp ((beq_iff_eq.mp eq) ▸ mem :
+          x ∈ xs.filter (scalarEdges ps (back xs)))).2⟩
+      · intro mem
+        obtain ⟨prior,ok⟩ := ih _ mem
+        exact ⟨(List.mem_filter.mp prior).1,ok⟩
+  intro final hx edge member
+  obtain ⟨prior,ok⟩ := step fuel _ hx
+  have check : (edge.length == ps.length && edge[ps.idxOf x]?.getD false) = true := by
+    rcases List.mem_append.mp member with left | right
+    · exact List.all_eq_true.mp (List.mem_filter.mp prior).2 edge left
+    · exact List.all_eq_true.mp ok edge right
+  have both := Bool.and_eq_true _ _ |>.mp check
+  refine ⟨beq_iff_eq.mp both.1, ?_⟩
+  cases h : edge[ps.idxOf x]? with
+  | none => simp [h] at both
+  | some b => simpa [h] using both.2
+
+#trjitt_verify_axioms all_join_edges
+
+private def scalarFn : AnfFunDecl :=
+  {name := "zero", params := [], body := .ret (.scalar 0), layout := {scalarResult := true}}
+
+/-- #tooth Removing a fact on one back edge invalidates another
+    parameter on the next round. No entry provides no evidence. -/
+theorem join_witness :
+    let start := AnfExp.letVal 3 (.directCall 0 []) (.jmp 9 [.var 3,.var 0])
+    let good := AnfExp.jmp 9 [.var 2,.var 1]
+    let bad := AnfExp.jmp 9 [.var 2,.var 4]
+    joinScalars [scalarFn] [0] 9 [1,2] good start = [1,2] ∧
+    joinScalars [scalarFn] [0] 9 [1,2] bad start = [] ∧
+    joinScalars [scalarFn] [0] 9 [1,2] good (.ret (.scalar 0)) = [] ∧
+    joinScalars [scalarFn] [0] 9 [1,2] (.ret (.scalar 0))
+      (.ifScalar (.var 0) start (.jmp 9 [.var 4,.scalar 0])) = [2] := by decide +kernel
+
+#trjitt_verify_axioms join_witness
+
+private def result (m : SinterModule) (xs : List UInt64) : Option UInt64 := do
+  let .returned x _ _ ← evalModule 160 m xs #[] | none
+  return x
+
+private def countdown : AnfModule :=
+  ⟨[{ name := "countdown", params := [(0,.owned),(1,.borrowed)]
+      body := .ifScalar (.var 0)
+        (.letVal 2 (.prim .sub (.var 0) (.scalar 1)) (.tailCall 0 [.var 2,.var 1]))
+        (.ret (.var 1)) }],0⟩
+
+private def hasCall (f : SinterFunc) : Bool :=
+  f.decodeAllSlots.any fun ops => ops.any fun
+    | .tailCall .. | .call .. => true
+    | _ => false
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 3000000 in
+theorem counted_loop :
+    let m := lowerAnfToSinterModule (perceusCompileModule countdown true)
+    checkModuleWf m = true ∧ checkObserveBounded m.funcs[0]! = true ∧
+    hasCall m.funcs[0]! = false ∧ result m [tagScalar 3,tagScalar 42] = some (tagScalar 42) :=
+  by decide +kernel
+
+#trjitt_verify_axioms counted_loop
+
+/-- Exercise encode, decode and execution of the actual emitted operations. -/
+private def divResult (op : AnfPrimOp) (x d : UInt64) : Option UInt64 := do
+  let decl : AnfFunDecl := {
+    name := "divide", params := [(0,.owned)]
+    layout := {wide := [0,1], wideResult := true}
+    body := .letVal 1 (.prim op (.var 0) (.scalar d)) (.ret (.var 1))}
+  let f := lowerAnfDecl (Array.replicate 7 default) decl
+  let m : SinterModule := {funcs := #[f], entryFunc := 0}
+  guard (checkModuleWf m)
+  let ops ← f.decodeAllSlots
+  guard (!ops.any fun
+    | .select .. | .alu .udiv64 .. | .alu .urem64 .. => true
+    | _ => false)
+  result m [x]
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 3000000 in
+theorem divider_slots :
+    divResult .div 0xffffffffffffffff 65521 = some (0xffffffffffffffff / 65521) ∧
+    divResult .mod 0xffffffffffffffff 65521 = some (0xffffffffffffffff % 65521) ∧
+    divResult .div 0x8000000000000000 0x8000000000000000 = some 1 ∧
+    divResult .mod 0x8000000000000005 0x8000000000000000 = some 5 ∧
+    divResult .mod 7 0 = some 7 ∧ divResult .div 7 0 = some 0 := by decide +kernel
+
+#trjitt_verify_axioms divider_slots
+
+private def arrayResult (index : UInt64) (fallback : Option UInt64) : Option UInt64 := do
+  let f := lowerAnfDecl (Array.replicate 14 default) {
+    name := "read", params := [(0,.borrowed),(1,.borrowed)]
+    body := .letVal 2 (.arrayGet 0 (.var 1) fallback) (.ret (.var 2)) }
+  let m : SinterModule := {funcs := #[f], entryFunc := 0}
+  guard (checkModuleWf m && !hasCall f)
+  let a : ArenaView := ⟨0,255,256,ByteArray.mk {toList := List.replicate 272 0}⟩
+  let a := a.writeMasked .w64 128 ArrayLayout.sizeOff 1
+  let a := a.writeMasked .w64 128 ArrayLayout.dataOff (tagScalar 42)
+  match ← evalModule 40 m [128,tagScalar index] #[a] with
+  | .returned x .. => return x
+  | .trapped 11 .. => return 0
+  | _ => none
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 3000000 in
+/-- #tooth. A miss with no default must trap. A supplied default must
+    not override a hit or read a neighbouring slot. -/
+theorem bounds_witness :
+    arrayResult 0 (some 7) = some (tagScalar 42) ∧
+    arrayResult 1 (some 7) = some (tagScalar 7) ∧
+    arrayResult 1 none = some 0 := by decide +kernel
+
+#trjitt_verify_axioms bounds_witness
+
+private def scalarCaller : AnfFunDecl := {
+  name := "caller", params := [(0,.owned)], layout := {scalarParams := [0], scalarResult := true}
+  body := .letVal 1 (.directCall 0 []) (.jp 3 [2] (.ret (.scalar 0)) (.jmp 3 [.var 1])) }
+
+private def calls (d : AnfFunDecl) (ds : List AnfFunDecl) : Option (List UInt16) := do
+  let fn := lowerAnfDecl (Array.replicate 7 default) d (decls := ds)
+  return (← fn.decodeAllSlots).filterMap fun
+    | .call _ _ _ f .. => some f
+    | _ => none
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 1800000 in
+/-- #tooth. Changing only the return convention of the callee forces
+    cleanup at the join. Test both linear and native elaboration. -/
+theorem signature_chain :
+    let ds := [scalarFn,scalarCaller]
+    let ordinary := perceusCompileDecl ds scalarCaller
+    let native := perceusCompileDecl ds scalarCaller (eraseScalarRc := true)
+    let unknown := [{scalarFn with layout := {}},scalarCaller]
+    native.body = scalarCaller.body ∧
+    calls ordinary ds = some [7] ∧ calls native ds = some [7] ∧
+    (calls (perceusCompileDecl unknown scalarCaller (eraseScalarRc := true)) unknown).any
+      (·.contains runtimeDropIdx) = true := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms signature_chain
+
+private def comparison (op : AnfPrimOp) (keep : Bool) : Option Bool := do
+  let f := lowerAnfDecl (Array.replicate 7 default) {
+    name := "branch", params := [(0,.owned)], layout := {wide := [0]}
+    body := .letVal 1 (.prim op (.var 0) (.scalar 3))
+      (.ifScalar (.var 1) (.ret (if keep then .var 1 else .scalar 1)) (.ret (.scalar 0))) }
+  let slots ← f.decodeAllSlots
+  let m : SinterModule := {funcs := #[f],entryFunc := 0}
+  guard (checkModuleWf m && result m [0xffffffffffffffff] == some (tagScalar 0))
+  return slots.any fun
+    | .aluImm .shl64 .. | .aluImm .or64 .. | .aluImm .lshr64 .. => true
+    | _ => false
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 1800000 in
+/-- #tooth. A comparison result that also escapes as a value still
+    needs its tagged binding in the chosen branch. -/
+theorem comparison_slots :
+    comparison .eq false = some false ∧ comparison .lt false = some false ∧
+    comparison .le false = some false ∧ comparison .le true = some true := by decide +kernel
+
+#trjitt_verify_axioms comparison_slots
+
+end Sinter.Perceus.AnfLoopChecks

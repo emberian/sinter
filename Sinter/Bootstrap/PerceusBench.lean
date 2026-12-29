@@ -741,17 +741,153 @@ def buildStep3SharedLibraries :
     and verified by `con-ron --verified` + `nanoda_bin` with `0` axioms!). Here we verify
     a compact in-kernel `MACHKENV → LeanExpr → ANF-Perceus → SinterSSA` RBMap slice (`rbIndDecl`,
     `rbInsertDecl`, `rbBuildLoopDecl`, `step3RbmapBuildDecl`, `rbUpdateLoopDecl`,
-    `step3RbmapUpdateDecl`, `step3RbmapSumDecl`) in `< 5s` kernel time! -/
+    `step3RbmapUpdateDecl`, `step3RbmapSumDecl`) with separate kernel proofs for decoding, validation and evaluation. -/
 
-/-- Focused `RBTree` kernel environment slice for fast `< 5s` in-kernel WHNF verification. -/
+/-- Focused `RBTree` kernel environment slice for in-kernel WHNF verification. -/
 def step3RbSliceKEnv : KEnv :=
   { decls := [
       rbIndDecl, rbInsertDecl, rbBuildLoopDecl, step3RbmapBuildDecl,
       rbUpdateLoopDecl, step3RbmapUpdateDecl, step3RbmapSumDecl
     ] }
 
+-- Each proof runs the kernel on a separate reduction graph. In
+-- particular decoding the same slab is unnecessary inside the evaluator.
+set_option Elab.async false
+
+private def rbSpecs := [("mach_step3_rbmap_build", kn1 "step3_rbmap_build"),
+                        ("mach_step3_rbmap_update", kn1 "step3_rbmap_update"),
+                        ("mach_step3_rbmap_sum", kn1 "step3_rbmap_sum")]
+
+private def rbCompiled :=
+  compileKernelBinEntriesToMachSsa (encodeKEnvBin step3RbSliceKEnv) rbSpecs
+    Sinter.Runtime.runtimeFuncs 256
+
 set_option maxHeartbeats 3200000 in
 set_option maxRecDepth 131072 in
+private theorem rbRoundTrip :
+    decodeKEnvBin (encodeKEnvBin step3RbSliceKEnv) = .ok step3RbSliceKEnv := by
+  have eq : (decodeKEnvBin (encodeKEnvBin step3RbSliceKEnv)).toOption =
+      some step3RbSliceKEnv := by decide +kernel
+  cases h : decodeKEnvBin (encodeKEnvBin step3RbSliceKEnv) with
+  | error _ => simp [h, Except.toOption] at eq
+  | ok env =>
+    have same : env = step3RbSliceKEnv := Option.some.inj (by rw [h] at eq; exact eq)
+    rw [same]
+
+private abbrev Lowered := Except String (SinterModule × List (String × Nat))
+
+private def beforeDce (src : Lowered) : Lowered := do
+  let (m, exports) ← src
+  return (checkedAe m, exports)
+
+private def hasEdits (m : SinterModule) : Bool :=
+  (m.funcs.toList.zip (Sinter.Opt.eliminateDeadPureSlots m).funcs.toList).any
+    fun (a,b) => b.numOps < a.numOps
+
+/-- A no-change witness for the actual DCE predicate lets independent
+    kernel proofs share the decision without redoing module liveness. -/
+private theorem noCompaction (src : Lowered)
+    (h : (beforeDce src).toOption.any (fun p => hasEdits p.1) = false) :
+    (do
+      let (m, exports) ← src
+      return (checkedMiddleEnd m, exports) : Lowered) = beforeDce src := by
+  cases src with
+  | error _ => rfl
+  | ok p =>
+    obtain ⟨m,ex⟩ := p
+    change hasEdits (checkedAe m) = false at h
+    change Except.ok (Sinter.Opt.checkedDce (checkedAe m),ex) = (Except.ok (checkedAe m,ex) : Lowered)
+    unfold Sinter.Opt.checkedDce
+    dsimp only
+    unfold hasEdits at h
+    rw [h]
+    rfl
+
+private def rbRaw :=
+  lowerKernelBinEntries (encodeKEnvBin step3RbSliceKEnv) rbSpecs Sinter.Runtime.runtimeFuncs 256
+
+set_option maxHeartbeats 3200000 in
+set_option maxRecDepth 131072 in
+private theorem rbUnchanged :
+    (beforeDce rbRaw).toOption.any (fun p => hasEdits p.1) = false := by
+  unfold rbRaw lowerKernelBinEntries
+  rw [rbRoundTrip]
+  decide +kernel
+
+private theorem rbStage : rbCompiled = beforeDce rbRaw :=
+  noCompaction rbRaw rbUnchanged
+
+#trjitt_verify_axioms rbStage
+
+private def rbWellFormed : Bool :=
+  match rbCompiled with
+  | .ok (mod, _) => checkModuleWf mod && mod.funcs.toList.all (fun f => f.arity <= 5)
+  | .error _ => false
+
+private def rbExecution : Bool :=
+  match rbCompiled with
+  | .ok (mod, expIdxs) =>
+    let findFn (nm : String) : UInt16 :=
+      match expIdxs.find? (fun p => p.1 == nm) with | some (_, i) => i.toUInt16 | none => 0
+    let buildIdx := findFn "mach_step3_rbmap_build"
+    let updIdx   := findFn "mach_step3_rbmap_update"
+    let sumIdx   := findFn "mach_step3_rbmap_sum"
+    let arenas0  := Sinter.Runtime.mkFreshHeapArenas 512 64
+    let rdU64 (bs : List UInt8) (off : Nat) : UInt64 :=
+      match bs.drop off with
+      | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
+        b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
+        (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)
+      | _ => 0
+    let toArenas (ars : List (List UInt8)) : Array ArenaView :=
+      match ars with
+      | [b0, b1] =>
+        #[{ arenas0[0]! with bytes := ByteArray.mk { toList := b0 } },
+          { arenas0[1]! with bytes := ByteArray.mk { toList := b1 } }]
+      | _ => arenas0
+    let rbOk :=
+      match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := buildIdx } [tagScalar 2] arenas0 with
+      | some (treePtr, ars1) =>
+        let b0_1 := ars1.headD []
+        let alloc1 := rdU64 b0_1 Sinter.Runtime.offAllocCount.toNat
+        match Sinter.Runtime.evalModulePredecoded 1200 { mod with entryFunc := updIdx } [treePtr, tagScalar 2, tagScalar 2] (toArenas ars1) with
+        | some (treePtr2, ars2) =>
+          let b0_2 := ars2.headD []
+          let alloc2 := rdU64 b0_2 Sinter.Runtime.offAllocCount.toNat
+          let reuse2 := rdU64 b0_2 Sinter.Runtime.offReuseCount.toNat
+          match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := sumIdx } [treePtr2] (toArenas ars2) with
+          | some (sumWord, _) =>
+            let header := rdU64 b0_2 treePtr2.toNat
+            unpackHdrNumScanFields header == 2 && unpackHdrNumRawWords header == 3 &&
+              alloc1 == 2 && alloc2 == 2 && reuse2 >= 2 && untagScalar sumWord == 17
+          | _ => false
+        | _ => false
+      | _ => false
+    rbOk
+  | .error _ => false
+
+set_option maxHeartbeats 3200000 in
+set_option maxRecDepth 131072 in
+private theorem rbWf : rbWellFormed = true := by
+  unfold rbWellFormed
+  rw [rbStage]
+  unfold rbRaw lowerKernelBinEntries
+  rw [rbRoundTrip]
+  decide +kernel
+
+set_option maxHeartbeats 3200000 in
+set_option maxRecDepth 131072 in
+private theorem rbRun : rbExecution = true := by
+  unfold rbExecution
+  rw [rbStage]
+  unfold rbRaw lowerKernelBinEntries
+  rw [rbRoundTrip]
+  decide +kernel
+
+#trjitt_verify_axioms rbRoundTrip
+#trjitt_verify_axioms rbWf
+#trjitt_verify_axioms rbRun
+
 /-- **Inhabited End-to-End `MACHKENV → ANF-Perceus → SinterSSA` Zero-Alloc RBMap Witness:**
     1. Encodes `step3RbSliceKEnv` to a `MACHKENV` binary DAG slab (`encodeKEnvBin`) and compiles
        `step3_rbmap_build`, `step3_rbmap_update`, and `step3_rbmap_sum` linked with all Zero-C
@@ -761,52 +897,8 @@ set_option maxRecDepth 131072 in
        **2 persistent RBMap path updates with ZERO fresh heap allocations (`alloc2 == 2`,
        `reuse2 >= 2`, `sum == 17`)**! -/
 theorem step3BenchModule_wf_and_rbmap_zero_alloc_witness :
-    (let bin := encodeKEnvBin step3RbSliceKEnv
-     let specs := [("mach_step3_rbmap_build",  kn1 "step3_rbmap_build"),
-                   ("mach_step3_rbmap_update", kn1 "step3_rbmap_update"),
-                   ("mach_step3_rbmap_sum",    kn1 "step3_rbmap_sum")]
-     match compileKernelBinEntriesToMachSsa bin specs Sinter.Runtime.runtimeFuncs 256 with
-     | .ok (mod, expIdxs) =>
-       let wfOk := checkModuleWf mod
-       let arityOk := mod.funcs.toList.all (fun f => f.arity <= 5)
-       let findFn (nm : String) : UInt16 :=
-         match expIdxs.find? (fun p => p.1 == nm) with | some (_, i) => i.toUInt16 | none => 0
-       let buildIdx := findFn "mach_step3_rbmap_build"
-       let updIdx   := findFn "mach_step3_rbmap_update"
-       let sumIdx   := findFn "mach_step3_rbmap_sum"
-       let arenas0  := Sinter.Runtime.mkFreshHeapArenas 512 64
-       let rdU64 (bs : List UInt8) (off : Nat) : UInt64 :=
-         match bs.drop off with
-         | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
-           b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
-           (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)
-         | _ => 0
-       let toArenas (ars : List (List UInt8)) : Array ArenaView :=
-         match ars with
-         | [b0, b1] =>
-           #[{ arenas0[0]! with bytes := ByteArray.mk { toList := b0 } },
-             { arenas0[1]! with bytes := ByteArray.mk { toList := b1 } }]
-         | _ => arenas0
-       let rbOk :=
-         match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := buildIdx } [tagScalar 2] arenas0 with
-         | some (treePtr, ars1) =>
-           let b0_1 := ars1.headD []
-           let alloc1 := rdU64 b0_1 Sinter.Runtime.offAllocCount.toNat
-           match Sinter.Runtime.evalModulePredecoded 1200 { mod with entryFunc := updIdx } [treePtr, tagScalar 2, tagScalar 2] (toArenas ars1) with
-           | some (treePtr2, ars2) =>
-             let b0_2 := ars2.headD []
-             let alloc2 := rdU64 b0_2 Sinter.Runtime.offAllocCount.toNat
-             let reuse2 := rdU64 b0_2 Sinter.Runtime.offReuseCount.toNat
-             match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := sumIdx } [treePtr2] (toArenas ars2) with
-             | some (sumWord, _) =>
-               let header := rdU64 b0_2 treePtr2.toNat
-               unpackHdrNumScanFields header == 2 && unpackHdrNumRawWords header == 3 &&
-                 alloc1 == 2 && alloc2 == 2 && reuse2 >= 2 && untagScalar sumWord == 17
-             | _ => false
-           | _ => false
-         | _ => false
-       wfOk && arityOk && rbOk
-     | .error _ => false) = true := by decide +kernel
+    (rbWellFormed && rbExecution) = true :=
+  Bool.and_eq_true_iff.mpr ⟨rbWf,rbRun⟩
 
 #trjitt_verify_axioms step3BenchModule_wf_and_rbmap_zero_alloc_witness
 
