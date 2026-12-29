@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 460
+
+// `#tooth` Mutated Shader: Omits the `py < pc.chromeHeight` non-occludable trusted chrome guard!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint numPixels;
+    uint fbWidth;
+    uint chromeHeight;
+    uint chromeBannerRgba;
+    uint bgRgba;
+    uint numCmds;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer CmdTapeIn {
+    uint cmdTape[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer FrameOut {
+    uint outRgba[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.numPixels) {
+        return;
+    }
+    uint py = i / pc.fbWidth;
+    // BUG / MUTATION: missing `if (py < pc.chromeHeight) { outRgba[i] = ...; return; }`!
+    uint px = i - py * pc.fbWidth;
+    uint acc = pc.bgRgba;
+    uint c = 0u;
+    while (c < pc.numCmds) {
+        uint base = c * 8u;
+        uint kind = cmdTape[base];
+        uint x0   = cmdTape[base + 1u];
+        uint y0   = cmdTape[base + 2u];
+        uint x1   = cmdTape[base + 3u];
+        uint y1   = cmdTape[base + 4u];
+        uint rgba = cmdTape[base + 5u];
+        uint inX  = ((px >= x0) ? 1u : 0u) & ((px < x1) ? 1u : 0u);
+        uint inY  = ((py >= y0) ? 1u : 0u) & ((py < y1) ? 1u : 0u);
+        uint hit  = ((kind == 1u) ? 1u : 0u) & inX & inY;
+        acc = (hit != 0u) ? rgba : acc;
+        c = c + 1u;
+    }
+    outRgba[i] = acc;
+}

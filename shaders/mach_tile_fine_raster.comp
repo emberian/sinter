@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 460
+
+// Mach 1 kHz UI GLCompute Fine Tile Rasterizer with Non-Occludable Trusted System Chrome (SPIR-V 1.6).
+// Push constants:
+//   [0] numPixels         (fbWidth * fbHeight)
+//   [1] fbWidth           (pixels per scanline, > 0)
+//   [2] chromeHeight      (top trusted origin/consent band y < chromeHeight)
+//   [3] chromeBannerRgba  (trusted chrome pixel color; alpha forced opaque 0xFF000000u)
+//   [4] bgRgba            (vat canvas background color)
+//   [5] numCmds           (number of 8-word 32-byte 2D DrawCmd entries in cmdTape[])
+//
+// Command tape layout (8 x uint32 = 32 bytes per command `c`):
+//   cmdTape[c*8 + 0] = kind   (1=solidRect, 2=roundedRect, 3=clipRect, 4=alphaBlend, 5=glyphRun)
+//   cmdTape[c*8 + 1] = x0
+//   cmdTape[c*8 + 2] = y0
+//   cmdTape[c*8 + 3] = x1
+//   cmdTape[c*8 + 4] = y1
+//   cmdTape[c*8 + 5] = rgba   (0xAABBGGRR)
+//   cmdTape[c*8 + 6] = radius (corner radius for roundedRect)
+//   cmdTape[c*8 + 7] = glyphBits (8x4 1-bit glyph mask for glyphRun)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint numPixels;
+    uint fbWidth;
+    uint chromeHeight;
+    uint chromeBannerRgba;
+    uint bgRgba;
+    uint numCmds;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer CmdTapeIn {
+    uint cmdTape[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer FrameOut {
+    uint outRgba[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.numPixels) {
+        return;
+    }
+    uint py = i / pc.fbWidth;
+    if (py < pc.chromeHeight) {
+        // Non-occludable trusted system-chrome / origin / consent band:
+        // Untrusted vat command tape is NEVER even consulted for py < chromeHeight!
+        outRgba[i] = pc.chromeBannerRgba | 0xFF000000u;
+        return;
+    }
+    uint px = i - py * pc.fbWidth;
+    uint acc = pc.bgRgba;
+    uint clipOk = 1u;
+    uint c = 0u;
+    while (c < pc.numCmds) {
+        uint base   = c * 8u;
+        uint kind   = cmdTape[base];
+        uint x0     = cmdTape[base + 1u];
+        uint y0     = cmdTape[base + 2u];
+        uint x1     = cmdTape[base + 3u];
+        uint y1     = cmdTape[base + 4u];
+        uint rgba   = cmdTape[base + 5u];
+        uint rad    = cmdTape[base + 6u];
+        uint glyph  = cmdTape[base + 7u];
+
+        // Branchless box hit test (`inside == 1u` iff `x0 <= px < x1 && y0 <= py < y1`, else `0u`):
+        // Notice: only holds when `x0 < x1` and `y0 < y1`, so inside-box distances `px - x0` and `x1 - 1 - px` never underflow!
+        uint inX = ((px >= x0) ? 1u : 0u) & ((px < x1) ? 1u : 0u);
+        uint inY = ((py >= y0) ? 1u : 0u) & ((py < y1) ? 1u : 0u);
+        uint inside = inX & inY;
+
+        // 1. solidRect (kind == 1)
+        uint cSolid = rgba;
+
+        // 2. roundedRect (kind == 2): Manhattan corner bevel `dx + dy <= rad`
+        uint rx0  = px - x0;
+        uint rx1  = (x1 - 1u) - px;
+        uint srx1 = rad - rx1;
+        uint srx0 = rad - rx0;
+        uint dx1  = (rx1 < rad) ? srx1 : 0u;
+        uint dx   = (rx0 < rad) ? srx0 : dx1;
+        uint ry0  = py - y0;
+        uint ry1  = (y1 - 1u) - py;
+        uint sry1 = rad - ry1;
+        uint sry0 = rad - ry0;
+        uint dy1  = (ry1 < rad) ? sry1 : 0u;
+        uint dy   = (ry0 < rad) ? sry0 : dy1;
+        uint cRound = ((dx + dy) <= rad) ? rgba : acc;
+
+        // 4. alphaBlend (kind == 4): exact >>8 Porter-Duff over
+        uint a  = (rgba >> 24u) & 0xFFu;
+        uint ia = 256u - a;
+        uint rb = ((((rgba & 0x00FF00FFu) * a) + ((acc & 0x00FF00FFu) * ia)) >> 8u) & 0x00FF00FFu;
+        uint g  = ((((rgba & 0x0000FF00u) * a) + ((acc & 0x0000FF00u) * ia)) >> 8u) & 0x0000FF00u;
+        uint cBlend = rb | g | 0xFF000000u;
+
+        // 5. glyphRun (kind == 5): 8x4 1-bit glyph mask
+        uint bitIdx = (((ry0 & 7u) * 4u) + (rx0 & 3u)) & 31u;
+        uint cGlyph = (((glyph >> bitIdx) & 1u) != 0u) ? rgba : acc;
+
+        uint d5 = (kind == 5u) ? cGlyph : acc;
+        uint d4 = (kind == 4u) ? cBlend : d5;
+        uint d2 = (kind == 2u) ? cRound : d4;
+        uint drawn = (kind == 1u) ? cSolid : d2;
+
+        uint isHit = clipOk & inside;
+        uint hitAcc = (isHit != 0u) ? drawn : acc;
+        acc = (kind == 3u) ? acc : hitAcc;
+        clipOk = (kind == 3u) ? inside : clipOk;
+
+        c = c + 1u;
+    }
+    outRgba[i] = acc;
+}

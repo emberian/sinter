@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Mach 1 kHz UI GLCompute Tile-Binning & 4-Wave32 Prefix-Scan Kernel (SPIR-V 1.6).
+// 128 UI tiles (16x8 grid covering 1024x512 @ 64x64 tiles, or one 128-tile strip):
+//   - Binding 0: startOffset, maxWriteCap, tileHitCount[128]
+//   - Binding 1: tileCmdWriteOffset[128]
+// Four Wave32 subgroups run an exclusive prefix scan in each wave, hand wave totals over
+// shared memory `spine[4]` across `barrier()`, and sum preceding wave totals via `subgroupAdd`,
+// clamping to `maxWriteCap` so untrusted command counts can never overflow the tile command tape!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer TileCountsIn {
+    uint startOffset;
+    uint maxWriteCap;
+    uint tileHitCount[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer TileOffsetsOut {
+    uint tileWriteOffset[];
+};
+
+shared uint spine[4];
+
+void main() {
+    uint tileIdx = gl_LocalInvocationIndex;
+    uint lane    = gl_SubgroupInvocationID;
+    uint wave    = gl_SubgroupID;
+
+    uint count = tileHitCount[tileIdx];
+    uint scan  = subgroupExclusiveAdd(count);
+    if (lane == 31u) {
+        spine[wave] = scan + count;
+    }
+    barrier();
+    uint carry = subgroupAdd(lane < wave ? spine[lane] : 0u);
+    tileWriteOffset[tileIdx] = min(startOffset + carry + scan, maxWriteCap);
+}
