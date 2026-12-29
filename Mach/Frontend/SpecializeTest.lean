@@ -1,0 +1,61 @@
+/- SPDX-License-Identifier: Apache-2.0 -/
+import Mach.Frontend.LeanExpr
+
+/-! A KEnv dictionary whose method captures a run-time value. Exercise the
+same eraser, specialization, RC insertion and lowering as the public entry. -/
+set_option autoImplicit false
+namespace Mach.Frontend.SpecializeTest
+
+open Mach.Ir Mach.Perceus Mach.Perceus.Specialize
+
+def entry := KName.mkSimple "driver"
+
+def env : KEnv :=
+  let D := KName.mkSimple "Step"
+  let mk := KName.mkStr2 "Step" "mk"
+  let twice := KName.mkSimple "twice"
+  let x := KName.mkSimple "x"
+  let d := KName.mkSimple "d"
+  let ty := KExpr.const (KName.mkSimple "Nat") []
+  let fn := KExpr.forallE x ty ty
+  let dict := KExpr.const D []
+  let ind : KIndTypeVal :=
+    { name := D, levelParams := [], type := .sort (.succ .zero), all := [D],
+      ctors := [mk], numParams := 0, numIndices := 0 }
+  let ctor : KCtorVal :=
+    { name := mk, levelParams := [], type := .forallE x fn dict,
+      induct := D, cidx := 0, numParams := 0, numFields := 1 }
+  let method := KExpr.proj D 0 (.bvar 1)
+  let run := KExpr.lam d dict (.lam x ty (.app method (.app method (.bvar 0))))
+  let add := KExpr.lam x ty
+    (KExpr.mkApps (.const (KName.mkStr2 "Nat" "add") []) [.bvar 1, .bvar 0])
+  let driver := KExpr.lam x ty
+    (KExpr.mkApps (.const twice []) [.app (.const mk []) add, .lit (.natVal 12)])
+  { decls := [
+      .indBlock [ind] [ctor] [],
+      .defn twice [] (.forallE d dict fn) run none,
+      .defn entry [] fn driver none ], csimpRules := [] }
+
+private def raw : Option AnfModule := do
+  let .defn nm us ty value ext ← env.findDecl? entry | none
+  let .ok (i,s) := (EraseM.ensureDefCompiled 64 nm us ty value ext).run { env := env } | none
+  return ⟨s.outFuncs.toList,i⟩
+
+private def measure (m : AnfModule) := (count m, rcMeasure m 15)
+
+set_option maxRecDepth 32768 in
+example : raw.map measure = some (⟨1,2,1,1⟩, some (42,2)) := by decide +kernel
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 800000 in
+theorem kernel_dictionary :
+    raw.map measure = some (⟨1,2,1,1⟩, some (42,2)) ∧
+    (compileKernelToAnf env entry 64).toOption.map (fun p => measure p.1) =
+      some (⟨0,0,0,0⟩, some (42,0)) ∧
+    (compileKernelToMachSsa env entry #[] 64).toOption.map
+      (fun m => (checkModuleWf m, Scalar.runWord m 15)) = some (true, some (tagScalar 42)) :=
+  by decide +kernel
+
+#trjitt_verify_axioms kernel_dictionary
+
+end Mach.Frontend.SpecializeTest
