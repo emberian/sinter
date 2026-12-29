@@ -132,7 +132,7 @@ def slot : Mask → Nat → AnfAtom
 def captures (Γ : Mask) : List AnfAtom := (ports Γ).map AnfAtom.var
 
 def worker (k : Nat) (Γ : Mask) (body : AnfExp) (extra : Nat := 0) : AnfFunDecl :=
-  ⟨s!"cic.{k}", (ports Γ).map (·, .owned), body, Γ.length + 4 + extra⟩
+  { name := s!"cic.{k}", params := (ports Γ).map (·, .owned), body, nextFreshId := Γ.length + 4 + extra }
 
 def finish (rhs : AnfRhs) : AnfExp := .letVal 3 rhs (.ret (.var 3))
 

@@ -26,6 +26,8 @@ import Sinter.Frontend.OleanGraph
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.OleanPlugin
 import Sinter.Perceus.Anf
+import Sinter.Perceus.TmcAndLayout
+import Sinter.Perceus.TmcWitness
 import Sinter.Perceus.Optimize
 import Sinter.Perceus.UnboxContify
 import Sinter.Perceus.Scalar
@@ -40,12 +42,13 @@ import Sinter.Vat.MicroVat
 import Sinter.Vat.Fork
 import Sinter.Vat.Teleport
 import Sinter.Ui.ComputeRaster
+import Sinter.Vat.CompiledVatKernel
 import Sinter.Gpu.VulkanHostApi
 
 /-!
 # Sinter: Self-Certified Zero-C Native Compiler, Hybrid `Perceus + Incinerator` Runtime & Capability-Vat Engine
 
-Umbrella root module importing all 42 standalone `Sinter` compiler, runtime, binary-certificate,
+Umbrella root module importing the standalone `Sinter` compiler, runtime, binary-certificate,
 compositional-linking, multi-vat, and Vulkan host verification modules.
 -/
 

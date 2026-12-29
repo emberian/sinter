@@ -18,6 +18,13 @@ lake env "$LEAN_BIN/leanexport" Sinter.Bootstrap.PerceusCert -- \
   Sinter.Bootstrap.Perceus.machStep3_x64_binary_certified \
   Sinter.Bootstrap.Perceus.machStep3_arm64_binary_certified \
   Sinter.Bootstrap.Perceus.step3BenchModule_wf_and_rbmap_zero_alloc_witness \
+  Sinter.Perceus.unpack_packSplitObjHdr \
+  Sinter.Perceus.packSplitObjHdr_zero_raw \
+  Sinter.Perceus.permuteCtorFields_sound \
+  Sinter.Perceus.orderFields_project \
+  Sinter.Perceus.tmc_destination_passing_sound \
+  Sinter.Perceus.tmc_list_map_constant_stack_witness \
+  Sinter.Perceus.tooth_tmc_shared_dst_refused \
   Sinter.Perceus.perceus_rc_sound \
   Sinter.Perceus.reset_reuse_sound \
   Sinter.Runtime.drainDropsSpec_steps_le_maxSteps \
@@ -47,9 +54,10 @@ echo "=== 2. LDD STANDALONE ZERO-C / ZERO-LIBLEANSHARED / ZERO-MIMALLOC CHECK ==
 ldd perceus-artifacts/libsinter_perceus.so || true
 readelf -d perceus-artifacts/libsinter_perceus.so | grep -E "NEEDED|HASH|SYMTAB|STRTAB" || true
 
-echo "=== 3. NATIVE X86-64 BENCHMARKS + 100,000-NODE BOUNDED O(1) LAZY DROP GATE ==="
+echo "=== 3. NATIVE X86-64 BENCHMARKS + 100,000-NODE LAZY DROP + TMC LIST MAP ==="
 cc -O3 -Wall -Wextra tests/perceus_bench.c -o perceus-artifacts/perceus_bench -ldl
-./perceus-artifacts/perceus_bench perceus-artifacts/libsinter_perceus.so
+# Limit the native workload to 512 KiB, including the 100,000-element maps.
+(ulimit -s 512 && ./perceus-artifacts/perceus_bench perceus-artifacts/libsinter_perceus.so)
 
 echo "=== 4. CALLGRIND ZERO-ALLOCATION PERCEUS REUSE & ZERO MALLOC/MIMALLOC GATE ==="
 if command -v valgrind >/dev/null 2>&1; then

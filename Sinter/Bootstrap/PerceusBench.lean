@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
+import Sinter.Perceus.TmcWitness
 import Sinter.Runtime.Allocator
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
@@ -595,6 +596,47 @@ private def step3SelfPerceusDecl : KDecl :=
         KExpr.mkApps (.const (kn1 "step3SelfPerceusLoop") []) [pl, rds, kLit 0]
   .defn (kn1 "step3_self_perceus") [] (fnTy [natTy, natTy] natTy) body none
 
+/- A monomorphic list exposes the wide-field path in the native gate.
+   Its source-level head precedes the tail. The physical order is reversed. -/
+private def wordTy := KExpr.const (kn1 "UInt64") []
+private def listTy := KExpr.const (kn1 "WordList") []
+private def listInd := mkCasesIndBlock "WordList" [("nil", []), ("cons", [wordTy,listTy])]
+
+private def mapWords : KDecl :=
+  let name := kn1 "mapWords"
+  let body := kLam "xs" listTy fun xs =>
+    kCases "WordList" listTy xs [
+      .const (kn2 "WordList" "nil") [],
+      kLam "hd" wordTy fun hd => kLam "tl" listTy fun tl =>
+        KExpr.mkApps (.const (kn2 "WordList" "cons") [])
+          [KExpr.mkApps (.const (kn2 "UInt64" "add") []) [hd, kLit 1], .app (.const name []) tl]]
+  .defn name [] (fnTy [listTy] listTy) body none
+
+private def pairTy := KExpr.const (kn1 "WordPair") []
+private def pairInd := mkCasesIndBlock "WordPair" [("mk", [wordTy,listTy])]
+private def packWord : KDecl :=
+  .defn (kn1 "packWord") [] (fnTy [wordTy,listTy] pairTy)
+    (kLam "key" wordTy fun x => kLam "rest" listTy fun xs =>
+      KExpr.mkApps (.const (kn2 "WordPair" "mk") []) [x,xs]) none
+private def projectWord : KDecl :=
+  .defn (kn1 "projectWord") [] (fnTy [pairTy] wordTy)
+    (kLam "pair" pairTy fun p => .proj (kn1 "WordPair") 0 p) none
+
+/- Pass a wide value through a non-tail match and the fifth position of
+   a six-argument call. The overflow tuple has source order [word,list]. -/
+private def overflowWord : KDecl :=
+  .defn (kn1 "overflowWord") [] (fnTy [natTy,natTy,natTy,natTy,wordTy,listTy] wordTy)
+    (kLam "a" natTy fun _ => kLam "b" natTy fun _ =>
+      kLam "c" natTy fun _ => kLam "d" natTy fun _ =>
+        kLam "x" wordTy fun x => kLam "ys" listTy fun _ => x) none
+
+private def matchWord : KDecl :=
+  .defn (kn1 "matchWord") [] (fnTy [pairTy] wordTy)
+    (kLam "p" pairTy fun p =>
+      let word := kCases "WordPair" wordTy p [kLam "x" wordTy fun x => kLam "xs" listTy fun _ => x]
+      KExpr.mkApps (.const (kn1 "overflowWord") [])
+        [kLit 0,kLit 0,kLit 0,kLit 0,word,.const (kn2 "WordList" "nil") []]) none
+
 /-! ## 6. Complete `step3BenchKEnv`, `MACHKENV` Binary DAG Slab & Unified `SinterModule` -/
 
 /-- Complete Lean 4 kernel environment for all 4 Step 3 benchmarks. -/
@@ -608,7 +650,8 @@ def step3BenchKEnv : KEnv :=
       polyIdDecl, cicTallySlowDecl, cicTallyFastDecl, cicTallyEqThmDecl,
       cicOneCheckDecl, step3MiniCicDecl,
       manfIndDecl, buildMiniAnfDecl, selfTryReuseDecl, selfPerceusElabDecl,
-      countSelfPerceusDecl, step3SelfPerceusLoopDecl, step3SelfPerceusDecl
+      countSelfPerceusDecl, step3SelfPerceusLoopDecl, step3SelfPerceusDecl,
+      listInd, mapWords, pairInd, packWord, projectWord, overflowWord, matchWord
     ],
     csimpRules := [
       { srcConst := kn1 "cicTallySlow"
@@ -626,7 +669,11 @@ def step3KernelEntrySpecs : List (String × KName) :=
    ("mach_step3_rbmap_sum",    kn1 "step3_rbmap_sum"),
    ("mach_step3_ast_rewrite",  kn1 "step3_ast_rewrite"),
    ("mach_step3_mini_cic",     kn1 "step3_mini_cic"),
-   ("mach_step3_self_perceus", kn1 "step3_self_perceus")]
+   ("mach_step3_self_perceus", kn1 "step3_self_perceus"),
+   ("mach_map_words", kn1 "mapWords"),
+   ("mach_pack_word", kn1 "packWord"),
+   ("mach_project_word", kn1 "projectWord"),
+   ("mach_match_word", kn1 "matchWord")]
 
 /-- Compile `step3BenchMachKEnvBin` through `decodeKEnvBin → LeanExpr → ANF-Perceus → SinterSSA`
     linked with the 7 Zero-C `Sinter.Runtime.Allocator.runtimeFuncs` (`proc 0..6`). -/
@@ -637,6 +684,8 @@ def buildStep3ModuleAndExports : Option (SinterModule × List (String × Nat)) :
     let rtExports : List (String × Nat) :=
       [("mach_alloc_obj",   0),
        ("mach_drop_lazy",   2),
+       ("mach_reset_obj",   3),
+       ("mach_reuse_or_alloc", 4),
        ("mach_drain_drops", 6)]
     some (mod, rtExports ++ kernelExports)
   | .error _ => none
@@ -728,7 +777,9 @@ theorem step3BenchModule_wf_and_rbmap_zero_alloc_witness :
              let reuse2 := rdU64 b0_2 Sinter.Runtime.offReuseCount.toNat
              match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := sumIdx } [treePtr2] (toArenas ars2) with
              | some (sumWord, _) =>
-               alloc1 == 2 && alloc2 == 2 && reuse2 >= 2 && untagScalar sumWord == 17
+               let header := rdU64 b0_2 treePtr2.toNat
+               unpackHdrNumScanFields header == 2 && unpackHdrNumRawWords header == 3 &&
+                 alloc1 == 2 && alloc2 == 2 && reuse2 >= 2 && untagScalar sumWord == 17
              | _ => false
            | _ => false
          | _ => false

@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
+import Sinter.Perceus.ObjectHeader
 import Trjitt.ByteBounds
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
@@ -103,68 +103,27 @@ def heapDataStart : UInt64 := 128
 @[inline] def isBoxedPtr (w : UInt64) : Bool :=
   (w &&& 1) == 0 && heapDataStart ≤ w
 
-/-- Pack 64-bit boxed object header `rc ||| (tag <<< 32) ||| (nfields <<< 48)`. -/
-@[inline] def packHdr (rc : UInt32) (tag : UInt16) (nfields : UInt16) : UInt64 :=
-  rc.toUInt64 ||| (tag.toUInt64 <<< 32) ||| (nfields.toUInt64 <<< 48)
+/-- A layout is a pair of bytes, scan count first. -/
+abbrev packHdr := Perceus.packObjHdr
+abbrev packSplitHdr := Perceus.packSplitObjHdr
+abbrev unpackHdrRc := Perceus.unpackObjRc
+abbrev unpackHdrTag := Perceus.unpackObjTag
+abbrev unpackHdrNumScanFields := Perceus.unpackObjNumScanFields
+abbrev unpackHdrNumRawWords := Perceus.unpackObjNumRawWords
+abbrev unpackHdrNFields := Perceus.unpackObjTotalFields
 
-@[inline] def unpackHdrRc      (hdr : UInt64) : UInt32 := (hdr &&& 0xFFFFFFFF).toUInt32
-@[inline] def unpackHdrTag     (hdr : UInt64) : UInt16 := ((hdr >>> 32) &&& 0xFFFF).toUInt16
-@[inline] def unpackHdrNFields (hdr : UInt64) : UInt16 := ((hdr >>> 48) &&& 0xFFFF).toUInt16
-
-/-- Concrete inhabited witness for `packHdr` / `unpackHdr*`. -/
 theorem packHdr_sample_witness :
-    let h := packHdr 2 77 3
-    unpackHdrRc h == 2 && unpackHdrTag h == 77 && unpackHdrNFields h == 3 := rfl
+    let h := packSplitHdr 2 77 2 3
+    unpackHdrRc h == 2 && unpackHdrTag h == 77 && unpackHdrNFields h == 5 := rfl
 
 #trjitt_verify_axioms packHdr_sample_witness
 
-/-- Exact bit-level round-trip theorem for the 64-bit `Arena 0` object header word. -/
-theorem unpack_packHdr (rc : UInt32) (tag : UInt16) (nfields : UInt16) :
-    unpackHdrRc (packHdr rc tag nfields) = rc ∧
-    unpackHdrTag (packHdr rc tag nfields) = tag ∧
-    unpackHdrNFields (packHdr rc tag nfields) = nfields := by
-  have hshl (x y : UInt64) : (x <<< y).toNat = x.toNat * 2 ^ (y.toNat % 64) % 2 ^ 64 :=
-    (UInt64.toNat_shiftLeft x y).trans (congrArg (· % 2 ^ 64) (Nat.shiftLeft_eq _ _))
-  have hshr (x y : UInt64) : (x >>> y).toNat = x.toNat / 2 ^ (y.toNat % 64) :=
-    (UInt64.toNat_shiftRight x y).trans (Nat.shiftRight_eq_div_pow _ _)
-  have hrc := rc.toNat_lt
-  have htg := tag.toNat_lt
-  have hnf := nfields.toNat_lt
-  have hhdr : (packHdr rc tag nfields).toNat =
-      rc.toNat + tag.toNat * 2 ^ 32 + nfields.toNat * 2 ^ 48 := by
-    unfold packHdr
-    simp only [UInt64.toNat_or, hshl, UInt32.toNat_toUInt64, UInt16.toNat_toUInt64]
-    rw [show (32 : UInt64).toNat % 64 = 32 from rfl,
-        show (48 : UInt64).toNat % 64 = 48 from rfl,
-        Nat.mod_eq_of_lt (by omega : tag.toNat * 2 ^ 32 < 2 ^ 64),
-        Nat.mod_eq_of_lt (by omega : nfields.toNat * 2 ^ 48 < 2 ^ 64)]
-    have h1 : rc.toNat ||| tag.toNat * 2 ^ 32 = rc.toNat + tag.toNat * 2 ^ 32 := by
-      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
-    have h2 : (rc.toNat + tag.toNat * 2 ^ 32) ||| nfields.toNat * 2 ^ 48 =
-        rc.toNat + tag.toNat * 2 ^ 32 + nfields.toNat * 2 ^ 48 := by
-      rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt (by omega), Nat.shiftLeft_eq]; omega
-    rw [h1, h2]
-  have hm32 (x : Nat) : x &&& 4294967295 = x % 4294967296 := by
-    change x &&& (2 ^ 32 - 1) = x % 2 ^ 32
-    exact Nat.and_two_pow_sub_one_eq_mod x 32
-  have hm16 (x : Nat) : x &&& 65535 = x % 65536 := by
-    change x &&& (2 ^ 16 - 1) = x % 2 ^ 16
-    exact Nat.and_two_pow_sub_one_eq_mod x 16
-  refine ⟨?_, ?_, ?_⟩
-  · apply UInt32.toNat_inj.mp
-    unfold unpackHdrRc
-    rw [UInt64.toNat_toUInt32, UInt64.toNat_and, hhdr, show (0xFFFFFFFF : UInt64).toNat = 4294967295 from rfl, hm32]
-    omega
-  · apply UInt16.toNat_inj.mp
-    unfold unpackHdrTag
-    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (32 : UInt64).toNat % 64 = 32 from rfl, hhdr,
-        show (0xFFFF : UInt64).toNat = 65535 from rfl, hm16]
-    omega
-  · apply UInt16.toNat_inj.mp
-    unfold unpackHdrNFields
-    rw [UInt64.toNat_toUInt16, UInt64.toNat_and, hshr, show (48 : UInt64).toNat % 64 = 48 from rfl, hhdr,
-        show (0xFFFF : UInt64).toNat = 65535 from rfl, hm16]
-    omega
+theorem unpack_packHdr (rc : UInt32) (tag : UInt16) (scan raw : UInt8) :
+    let h := packSplitHdr rc tag scan raw
+    unpackHdrRc h = rc ∧ unpackHdrTag h = tag ∧
+    unpackHdrNumScanFields h = scan ∧ unpackHdrNumRawWords h = raw ∧
+    unpackHdrNFields h = scan.toUInt16 + raw.toUInt16 :=
+  Perceus.unpack_packSplitObjHdr rc tag scan raw
 
 #trjitt_verify_axioms unpack_packHdr
 
@@ -284,6 +243,11 @@ def aluI (op : AluOp) (a : VReg) (imm : UInt32) : AllocBuildM VReg := do
   emit (.aluImm op d a imm)
   return d
 
+/-- The scan bound is just the low byte. Slab classes count both bytes.
+    Keep high bits of oversized requests until the allocation trap checks them. -/
+private def totalFields (layout : VReg) : AllocBuildM VReg := do
+  alu .add64 (← aluI .and64 layout 255) (← aluI .lshr64 layout 8)
+
 def cmp (cc : CmpCond) (a b : VReg) (is32 : Bool := false) : AllocBuildM VReg := do
   let d ← freshReg .i64
   emit (.cmp cc is32 d a b)
@@ -358,11 +322,11 @@ end AllocBuildM
 /-! ## 3. The 7 Zero-C `SinterSSA` Runtime Procedures (`runtimeFuncs`) -/
 
 open AllocBuildM in
-/-- `proc 0` — `mach_alloc_obj(tag, nfields) -> ptr`:
-    Increments `allocCount` (`Arena0[24]`). If `1 ≤ nfields ≤ 8` and `freeHead[nfields] != 0`,
-    pops `ptr` from `freeHead[nfields]` in $O(1)$, writes header `1 ||| (tag <<< 32) ||| (nfields <<< 48)`
+/-- `proc 0` — `mach_alloc_obj(tag, layout) -> ptr`:
+    With `layout = scan + 256 * raw` and `nfields = scan + raw`, increments `allocCount` (`Arena0[24]`). If `1 ≤ nfields ≤ 8` and `freeHead[nfields] != 0`,
+    pops `ptr` from `freeHead[nfields]` in $O(1)$, writes header `1 ||| (tag <<< 32) ||| (layout <<< 48)`
     at `Arena0[ptr]`, and returns `ptr`. Otherwise bump-allocates `(max 1 nfields + 1) * 8` bytes
-    from `bumpPtr` (`Arena0[0]`), writes header, and returns `ptr` (trapping if `nfields > 0xFFFF`
+    from `bumpPtr` (`Arena0[0]`), writes header, and returns `ptr` (trapping if `layout > 0xFFFF`
     or `bumpPtr + bytes > heapLimit`). -/
 def allocObjFunc : SinterFunc :=
   buildProc "mach_alloc_obj" 2 do
@@ -374,10 +338,11 @@ def allocObjFunc : SinterFunc :=
     let bWrite   ← reserveBlock [.i64]
     let bOomTrap ← reserveBlock []
 
-    -- Block 0: Entry (`tag`, `nfields`)
+    -- Block 0: Entry (`tag`, `layout`)
     enterBlock bEntry
     let tag     := bEntry.params[0]!
-    let nfields := bEntry.params[1]!
+    let layout  := bEntry.params[1]!
+    let nfields ← totalFields layout
     let cZero   ← constI64 0
     let cOne    ← constI64 1
     let cEight  ← constI64 8
@@ -405,7 +370,7 @@ def allocObjFunc : SinterFunc :=
     -- Block 3: Bump-allocate `(max 1 nfields + 1) * 8` bytes from `Arena0[0]`
     enterBlock bBump
     let cMaxNf  ← constI64 0xFFFF
-    let nfFits  ← cmp .ule nfields cMaxNf
+    let nfFits  ← cmp .ule layout cMaxNf
     let isZeroN ← cmp .eq nfields cZero
     let cTwo    ← constI64 2
     let nfp1    ← aluI .add64 nfields 1
@@ -434,7 +399,7 @@ def allocObjFunc : SinterFunc :=
     store64 heapViewId cZero newCnt offAllocCount
     let tag16   ← aluI .and64 tag 0xFFFF
     let tagSh   ← aluI .shl64 tag16 32
-    let nfSh    ← aluI .shl64 nfields 48
+    let nfSh    ← aluI .shl64 layout 48
     let hdr     ← alu .or64 (← alu .or64 cOne tagSh) nfSh
     store64 heapViewId outPtr hdr 0
     endRet outPtr
@@ -536,9 +501,9 @@ def dropLazyFunc : SinterFunc :=
 open AllocBuildM in
 /-- `proc 3` — `mach_reset_obj(scrut) -> reuseTok`:
     $O(1)$-depth Perceus `reset`! If `(scrut &&& 1) != 0` or `scrut < 128`, returns `0`.
-    Reads `hdr := Arena0[scrut]`, `rc := hdr &&& 0xFFFFFFFF`, `nfields := (hdr >>> 48) &&& 0xFFFF`:
+    Reads `hdr := Arena0[scrut]`, `rc := hdr &&& 0xFFFFFFFF`, `scan := (hdr >>> 48) &&& 255`:
     - If `rc > 1`: writes `hdr - 1` to `Arena0[scrut]` and returns `0`.
-    - If `rc == 1`: clears `rc := 0` in `Arena0[scrut]`, loops `i = 0 .. nfields - 1` (with
+    - If `rc == 1`: clears `rc := 0` in `Arena0[scrut]`, loops `i = 0 .. scan - 1` (with
       `ObservePt`) calling `mach_drop_lazy` (`proc 2`) on each child `Arena0[scrut + 8*(i+1)]`,
       increments `reuseCount` (`Arena0[32]`), and returns `scrut` as the ready-to-reuse shell! -/
 def resetObjFunc : SinterFunc :=
@@ -585,11 +550,11 @@ def resetObjFunc : SinterFunc :=
 
     enterBlock bDetach
     let hdrU     := bDetach.params[0]!
-    let nfields  ← aluI .and64 (← aluI .lshr64 hdrU 48) 0xFFFF
+    let scan     ← aluI .and64 (← aluI .lshr64 hdrU 48) 255
     let maskHi32 ← constI64 0xFFFFFFFF00000000
     let hdrClr   ← alu .and64 hdrU maskHi32
     store64 heapViewId scrut hdrClr 0
-    endBr bLoopHdr [cZero, nfields]
+    endBr bLoopHdr [cZero, scan]
 
     enterBlock bLoopHdr
     let idx := bLoopHdr.params[0]!
@@ -615,12 +580,12 @@ def resetObjFunc : SinterFunc :=
     endRet cZero
 
 open AllocBuildM in
-/-- `proc 4` — `mach_reuse_or_alloc(reuseTok, tag, nfields) -> ptr`:
-    If `reuseTok ≥ 128`, `(reuseTok &&& 1) == 0`, and `((Arena0[reuseTok] >>> 48) &&& 0xFFFF) == nfields`:
-    writes new header `1 ||| (tag <<< 32) ||| (nfields <<< 48)` in place at `Arena0[reuseTok]`
+/-- `proc 4` — `mach_reuse_or_alloc(reuseTok, tag, layout) -> ptr`:
+    If `reuseTok ≥ 128`, `(reuseTok &&& 1) == 0`, and `totalFields(Arena0[reuseTok] >>> 48) == totalFields(layout)`:
+    writes new header `1 ||| (tag <<< 32) ||| (layout <<< 48)` in place at `Arena0[reuseTok]`
     (`0` increment to `allocCount`!) and returns `reuseTok`.
     Otherwise recycles `reuseTok` (if boxed) via `proc 5` (`mach_free_shell`) and tail-calls
-    `proc 0` (`mach_alloc_obj(tag, nfields)`). -/
+    `proc 0` (`mach_alloc_obj(tag, layout)`). -/
 def reuseOrAllocFunc : SinterFunc :=
   buildProc "mach_reuse_or_alloc" 3 do
     let bEntry     ← reserveBlock [.i64, .i64, .i64]
@@ -632,7 +597,8 @@ def reuseOrAllocFunc : SinterFunc :=
     enterBlock bEntry
     let reuseTok := bEntry.params[0]!
     let tag      := bEntry.params[1]!
-    let nfields  := bEntry.params[2]!
+    let layout   := bEntry.params[2]!
+    let nfields  ← totalFields layout
     let cZero    ← constI64 0
     let cOne     ← constI64 1
     let cStart   ← constI64 heapDataStart
@@ -644,14 +610,14 @@ def reuseOrAllocFunc : SinterFunc :=
 
     enterBlock bCheckSize
     let shellHdr ← load64 heapViewId reuseTok 0
-    let shellNf  ← aluI .and64 (← aluI .lshr64 shellHdr 48) 0xFFFF
-    let matchNf  ← cmp .eq shellNf nfields
+    let shellNf  ← totalFields (← aluI .lshr64 shellHdr 48)
+    let matchNf  ← alu .and64 (← cmp .eq shellNf nfields) (← cmp .ule layout (← constI64 0xFFFF))
     endBrCond matchNf bReuseHit [] bFreeMiss []
 
     enterBlock bReuseHit
     let tag16 ← aluI .and64 tag 0xFFFF
     let tagSh ← aluI .shl64 tag16 32
-    let nfSh  ← aluI .shl64 nfields 48
+    let nfSh  ← aluI .shl64 layout 48
     let hdr   ← alu .or64 (← alu .or64 cOne tagSh) nfSh
     store64 heapViewId reuseTok hdr 0
     endRet reuseTok
@@ -661,14 +627,14 @@ def reuseOrAllocFunc : SinterFunc :=
     endBr bFallback []
 
     enterBlock bFallback
-    endTailCall procAllocIdx [tag, nfields]
+    endTailCall procAllocIdx [tag, layout]
 
 open AllocBuildM in
 /-- `proc 5` — `mach_free_shell(ptr) -> 0`:
     If `ptr < 128` or `(ptr &&& 1) != 0`, returns `0`.
-    Otherwise reads `nfields := (Arena0[ptr] >>> 48) &&& 0xFFFF`, computes size-class free-list
+    Otherwise reads `layout := Arena0[ptr] >>> 48`, sums both counts for `nfields`, computes size-class free-list
     head offset (`48 + 8*(nfields - 1)` for `1 ≤ nfields ≤ 8`, else `112`), writes
-    `Arena0[ptr] := (nfields <<< 48)`, `Arena0[ptr + 8] := Arena0[headOff]`,
+    `Arena0[ptr] := (layout <<< 48)`, `Arena0[ptr + 8] := Arena0[headOff]`,
     `Arena0[headOff] := ptr`, and returns `0`. -/
 def freeShellFunc : SinterFunc :=
   buildProc "mach_free_shell" 1 do
@@ -691,7 +657,8 @@ def freeShellFunc : SinterFunc :=
 
     enterBlock bFree
     let hdr      ← load64 heapViewId ptr 0
-    let nfields  ← aluI .and64 (← aluI .lshr64 hdr 48) 0xFFFF
+    let layout   ← aluI .lshr64 hdr 48
+    let nfields  ← totalFields layout
     let cOne     ← constI64 1
     let cEight   ← constI64 8
     let cVarOff  ← constI64 112
@@ -702,7 +669,7 @@ def freeShellFunc : SinterFunc :=
     let smallOff ← aluI .add64 (← aluI .shl64 nfm1 3) 48
     let headOff  ← sel isSmall smallOff cVarOff
     let oldHead  ← load64 heapViewId headOff 0
-    let freeHdr  ← aluI .shl64 nfields 48
+    let freeHdr  ← aluI .shl64 layout 48
     store64 heapViewId ptr freeHdr 0
     store64 heapViewId ptr oldHead 8
     store64 heapViewId headOff ptr 0
@@ -712,7 +679,7 @@ open AllocBuildM in
 /-- `proc 6` — `mach_drain_drops(maxSteps) -> stepsDone`:
     Bounded-budget worklist drain loop! While `steps < maxSteps` and `workHead > 0`:
     pops `ptr := Arena1[(workHead - 1) * 8]` (`workHead := workHead - 1`), reads
-    `nfields := (Arena0[ptr] >>> 48) &&& 0xFFFF`, loops `i = 0 .. nfields - 1` (with `ObservePt`)
+    `scan := (Arena0[ptr] >>> 48) &&& 255`, loops `i = 0 .. scan - 1` (with `ObservePt`)
     calling `proc 2` (`mach_drop_lazy`) on each child `Arena0[ptr + 8*(i+1)]`, calls `proc 5`
     (`mach_free_shell(ptr)`) to push `ptr` onto its size-class free list, increments `dropSteps`
     (`Arena0[40]`) and `steps`, and returns `steps` (`steps ≤ maxSteps`). -/
@@ -746,13 +713,13 @@ def drainDropsFunc : SinterFunc :=
     let wOff    ← aluI .shl64 newHead 3
     let ptr     ← load64 worklistViewId wOff 0
     let hdr     ← load64 heapViewId ptr 0
-    let nfields ← aluI .and64 (← aluI .lshr64 hdr 48) 0xFFFF
+    let scan    ← aluI .and64 (← aluI .lshr64 hdr 48) 255
     endBr bInnerHdr [cZero]
 
     enterBlock bInnerHdr
     let childIdx := bInnerHdr.params[0]!
     obs 61
-    let moreChild ← cmp .ult childIdx nfields
+    let moreChild ← cmp .ult childIdx scan
     endBrCond moreChild bInnerBdy [] bRecycle []
 
     enterBlock bInnerBdy
@@ -1044,7 +1011,7 @@ def resetSpec (s : SlabModel) (addr : Nat) : SlabModel × Option Nat :=
     Pops from uniform size-class free list `0..7` when `1 ≤ nfields ≤ 8` and non-empty; otherwise
     bump-allocates `(max 1 nfields + 1) * 8` bytes at `s.bumpPtr` within `s.heapLimit`. -/
 def allocSpec (s : SlabModel) (tag : UInt16) (nfields : Nat) : Option (Nat × SlabModel) :=
-  if hSmall : 1 ≤ nfields ∧ nfields ≤ 8 then
+  if _hSmall : 1 ≤ nfields ∧ nfields ≤ 8 then
     match popFreeClass (nfields - 1) s.freeEntries with
     | some (addr, free') =>
       some (addr, { s with

@@ -46,7 +46,7 @@ Sinter separates constructor-level memory management from flat word/SIMD registe
 | `Sinter/Perceus/{Anf,Optimize,UnboxContify,Scalar,RcSound,CheckPerceusSim,LowerSsaSim}.lean` | Constructor-level `ANF-Perceus`, trace-validated call-pattern specialization (`checkAnfSpecialize_sound`), Fluet–Weeks contification & non-escaping box elimination (`unboxContify_sound`), connected multi-variable Perceus linear/borrow validation (`checkPerceusModule_sound`, `compile_sound`), and `Scalar`/CFG lowering simulation (`LowerSsaSim`) |
 | `Sinter/Runtime/{Allocator,IncineratorGc,IncineratorRuntime,IncineratorFastInline,DomainEffects}.lean` | Bounded-budget lazy drop queue (`drainDropsSpec_steps_le_maxSteps`); hybrid Perceus (`rc ≥ 1`) + Ueno–Ohori `Incinerator` (`rc = 0` zero-atomic shared/cyclic) 32 KiB non-moving bitmap collector (`incinerator_satb_never_reclaims_live`), 64-slot `TZCNT + BLSR` register-batched word leases (`wordLease_commit_and_flush_exact`) & `v128` SIMD sweeps; and OCaml-5-style `ObservePt` algebraic effect fibers + zero-STW multi-core `Domain`s (`domainRun_preserves_disjoint_owned`) |
 | `Sinter/Frontend/{Wasm,WasmCfgSim}.lean` | Total WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`) parser, validator, reference `WasmSem`, Spectre-v1-clean masked compiler (`wasmMemAccess_spectre_v1_clean`), and structured multi-block CFG simulation (`structuredWasm_to_machSsa_eval_sound`) |
-| `Sinter/Vat/{Shape,MicroVat,Fork,Teleport}.lean` | 64-bit NaN-boxed `DynVal`, hidden-class `Shape` DAGs, C4 `[primary, around]` flat vtables, linear-token `ShapeGuard` across-call safety (`shapeGuard_linear_tok_sound`), cycle-free SIMD SoA UI arenas, unboxed 64-bit `CapHandle`s, transitive `MembraneBank` revocation, 32-way COW `Fork`, and `"MVAT"` v2 cross-ISA `ObservePt` live teleportation (`teleport_observePt_live_equiv`) |
+| `Sinter/Vat/{Shape,MicroVat,Fork,Teleport,CompiledVatKernel}.lean` | 64-bit NaN-boxed `DynVal`, hidden-class `Shape` DAGs, C4 `[primary, around]` flat vtables, linear-token `ShapeGuard` across-call safety (`shapeGuard_linear_tok_sound`), cycle-free SIMD SoA UI arenas, unboxed 64-bit `CapHandle`s, transitive `MembraneBank` revocation, 32-way COW `Fork`, and `"MVAT"` v2 cross-ISA `ObservePt` live teleportation (`teleport_observePt_live_equiv`) |
 | `Sinter/Ui/ComputeRaster.lean`, `Sinter/Gpu/VulkanHostApi.lean`, `spv-proofs/SinterUiRasterProof.lean` | Dirty-cone SoA Flexbox layout; `LeanSpv`-verified SPIR-V 1.6 `GLCompute` Wave32 tile-binning & fine-raster shaders with non-occludable trusted system chrome (`SinterTileFineRaster.verified`, `trusted_chrome_non_occludable`); and mechanized Vulkan 1.3 `VK_KHR_synchronization2` (`VUID-03900`), Timeline Semaphore, and `OpAtomicIAdd` worklist host contracts |
 
 ---
@@ -109,14 +109,50 @@ Measured across the 33-procedure functional Lean 4 suite (`perceus_bench.sinterk
 
 ---
 
-### 4. Multi-Vat Capability Runtime, `LeanSpv` Vulkan 1.3 `GLCompute` UI & Live Cross-ISA Teleportation (`host/vat_compositor_bench.c`)
-- **Memory Footprint:** `100` isolated micro-vats × **`32.00 KB/vat`** (`3.12 MB`) + `50,000`-node SIMD-aligned SoA UI scene (`1.86 MB`, `39 B/node`, `0` RC cycles).
-- **10,000-Frame Continuous Tick & Layout Loop (`100` vats + `50k` SoA nodes + dirty-cone Flexbox + 128-tile composite):**
-  - **Zen 5 (`4.0 GHz`):** `p50 = 77.46 µs` | `p99 = 82.45 µs` | **`p99.9 = 83.08 µs`** (`fb_digest = 0xcc5c2f4feaf423ec`).
-  - **Apple M2 Max:** `p50 = 123.00 µs` | `p99 = 212.00 µs` | **`p99.9 = 300.00 µs`** (`fb_digest = 0xcc5c2f4feaf423ec`, bit-identical 10,000-frame digest).
-  - **Live `RADV STRIX1` Vulkan 1.3 `GLCompute` Execution:** `0 / 128` bin-scan mismatches, `0 / 57,344` pixel mismatches against the `LeanSpv` specification, `0` trusted-chrome occlusion violations (`p50 = 141.3 µs` across 1,000 GPU dispatches).
-- **32-Way COW Counterfactual `Fork` + UI Step + Diff + Atomic `stitch`:** **`p50 = 0.39 µs`, `p99.9 = 0.93 µs`** on Zen 5 (`p50 = 1.00 µs`, `p99.9 = 93.00 µs` on M2 Max).
-- **3-Hop Live Cross-ISA Vat Teleportation (`x86-64 Linux → ARM64 macOS → x86-64 Linux`, 300-frame animation):** Mid-frame interrupt $\to$ `ObservePt` roll-forward + `"MVAT"` essence serialization in **`1.21 µs`** (`3,696 B`, dropping derived JIT code and GPU buffers) $\to$ ARM64 continuation $\to$ x86-64 return with **100% bit-exact final state (`0x3c84434957e991e4`)**.
+### 4. Native vat and compositor gate
+
+`Sinter/Vat/CompiledVatKernel.lean` builds one SinterSSA module for both
+architectures. The Linux emitter creates the scene, a small evaluator oracle,
+the two standalone libraries and a Lean certificate for the concrete text
+and allocation witnesses. The gate times only the dynamically loaded tick.
+Each frame advances 100 phases, checks the selected delegated handles, scans
+50,000 rows in topological order and appends damage commands. A paint-only
+parent keeps its cached layout. Hashing all logical arena bytes and rasterizing
+the final damage tape are separate from the tick timing.
+
+```sh
+# Linux x86-64
+bash tests/run_vat_native_gate.sh vat-artifacts
+# Apple Silicon, after copying the same artifact directory
+bash tests/run_vat_native_gate.sh vat-artifacts vat-artifacts/x86_64.trace
+# Optional CPU and Vulkan raster checks and COW overlay benchmark on either host
+cc -O3 -std=c11 host/vat_compositor_bench.c -ldl -o vat-artifacts/raster
+vat-artifacts/raster vat-artifacts/vat.draw
+```
+
+The arena table uses the usual Sinter four-word descriptors. Keep view 0
+eight-byte aligned. The validator returns a row or `UINT64_MAX`. Revocation
+performs an atomic OR and returns 1 for ids below 64, otherwise 0. The tick
+returns a command count, `UINT64_MAX` on invalid dimensions, or `UINT64_MAX-1`
+at a cooperative yield. A quota of zero runs to completion. The sliced fixture
+allows eight vats or nodes per call. The script compares the complete frame
+against 6,263 such calls, including the cache and command bytes.
+
+To exercise a live architecture switch, run these commands inside the
+artifact directory, copying the named intermediate file between hosts.
+The gate transports full logical views including the continuation cursor.
+This test exercises a cooperative loop-header resume. The compact MVAT
+codec and register-recovery proofs live in `Sinter/Vat/Teleport.lean`.
+
+```sh
+# Linux, pause in the vat loop
+./gate-x86_64 ./libsinter_vat.so vat.slice first.bin 12
+# macOS, resume and pause during layout
+./gate-arm64 ./libsinter_vat.dylib first.bin second.bin 3100
+# Linux, finish and compare with an uninterrupted call
+./gate-x86_64 ./libsinter_vat.so second.bin final.bin 3151
+cmp x86_64.trace.full final.bin
+```
 
 ---
 
@@ -214,7 +250,7 @@ lake env "$LEAN_BIN/leanexport" Sinter.Bootstrap.SbpfCert -- \
 Sinter's Lean modules build against a Lean 4 (`v4.37.1`) workspace providing `ZellicX86`, `Arm`, and `Trjitt.AxiomGate` / `Trjitt.ByteBounds`, while `spv-proofs/SinterUiRasterProof.lean` checks against [`lean-spv`](https://github.com/emberian/lean-spv):
 
 ```sh
-# Check all 42 compiler, runtime, multi-vat, and certificate modules
+# Check the compiler, runtime, multi-vat, and certificate modules
 lake build Sinter
 
 # Run 203-ELF sBPF zero-C bootstrap + con-ron / nanoda_bin + Callgrind gate

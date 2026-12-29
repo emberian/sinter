@@ -38,6 +38,9 @@ lean_exe «sinter-emit-wasm» where
 lean_exe «sinter-emit-perceus» where
   root := `Sinter.Bootstrap.EmitPerceus
 
+lean_exe «sinter-emit-vat» where
+  root := `Sinter.Bootstrap.EmitVat
+
 lean_exe «sinter-emit-incin» where
   root := `Sinter.Runtime.IncineratorRuntime
 

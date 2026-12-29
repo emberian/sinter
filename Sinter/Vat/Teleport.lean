@@ -1356,6 +1356,11 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
       split
       · split <;> exact .next _ _ (h.write dst _)
       · exact .same _
+    case atomicOr64 _ vid v _ =>
+      rw [read v ok]
+      split
+      · exact .next _ _ keep
+      · exact .same _
     case sliceStore w _ vid idx v _ disp =>
       rw [read idx ok.1, read v ok.2]
       split

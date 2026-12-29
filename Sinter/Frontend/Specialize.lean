@@ -1,10 +1,10 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.Optimize
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Perceus.UnboxContify
 
 /-!
-The shared kernel frontend stage after erasure. Specialize before overflow
-packing, since the worker's flattened argument list can change its ABI.
-Keep all exports as roots when compiling a bundle.
+After erasure, specialize call patterns and forward unboxed constructor
+fields before overflow packing. Contification preserves procedure indices
+so the same remapped exports work after either bundle strategy.
 -/
 set_option autoImplicit false
 namespace Sinter.Frontend.Specialize
@@ -33,12 +33,12 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   let roots := m.entryFunc :: exports.map Prod.snd
   match together? m exports roots l with
-  | some bundle => bundle
-  | none => (specializeIndependently m roots l, exports)
+  | some (out, names) => (UnboxContify.unboxContify out, names)
+  | none => (UnboxContify.unboxContify (specializeIndependently m roots l), exports)
 
 /-- The first component is precisely the pre-packing pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := optimizeAnf m l
+  let opt := UnboxContify.unboxContify (optimizeAnf m l)
   (opt, perceusCompileModule (packOverflowArityModule opt))
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
@@ -50,7 +50,7 @@ example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scala
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
-  optimizeAnf_sound m l xs v
+  UnboxContify.optimize_unboxContify_sound m l xs v
 
 #trjitt_verify_axioms compileAnf_pure_sound
 
@@ -87,7 +87,7 @@ theorem independent_exports :
     specializeRoots? arrayBundle [3,0,2] = none ∧
     mixed.2 = mixedExports ∧ mixed.1.entryFunc = 3 ∧
     mixed.1.funcs.length = 5 ∧ mixed.1.funcs[3]? = arrayBundle.funcs[3]? ∧
-    count ⟨[mixed.1.funcs[0]!,mixed.1.funcs[4]!],0⟩ = ⟨0,0,0,1⟩ ∧
+    count ⟨[mixed.1.funcs[0]!,mixed.1.funcs[4]!],0⟩ = ⟨0,0,0,0⟩ ∧
     evalPureModule 32 mixed.1 [.scalar 15] = some (.scalar 42) ∧
     evalPureModule 32 {mixed.1 with entryFunc := 0} [.scalar 15] = some (.scalar 42) ∧
     evalPureModule 32 {mixed.1 with entryFunc := 2} [.scalar 7,.scalar 35] = some (.scalar 42) :=

@@ -1,5 +1,6 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Vat.Teleport
+import Sinter.Gpu.VulkanHostApi
 
 /-!
 # Dirty-Cone SoA Flexbox Layout, 2D `GLCompute` Command Tape, Tile-Bin Prefix Scan & Non-Occludable Trusted System Chrome (`Sinter.Ui.ComputeRaster`)
@@ -554,4 +555,246 @@ theorem sampleUiFrame_dirtyCone_and_raster_ok :
 
 #trjitt_verify_axioms sampleUiFrame_dirtyCone_and_raster_ok
 
+
+/-! ## Vulkan recording and submission for a draw tape
+
+The scan reads its 130-word header and writes 128 offsets. The current
+fine kernel reads DrawCmd32 records, so offsets must never replace those
+records. Pack header, draw tape and offsets in that order. The scan input
+descriptor protects the whole read-only prefix. The fine input descriptor
+leases the tape and its offset suffix. VulkanHostApi orders the overlapping
+descriptor bytes conservatively, even if the shader skips the suffix.
+-/
+namespace Compositor
+open Sinter.Gpu.VulkanHostApi
+open Sinter.Gpu.VulkanHostApi.Sinter
+
+structure Frame where
+  width : UInt32
+  height : UInt32
+  chromeHeight : UInt32
+  banner : UInt32
+  background : UInt32
+  tape : Array DrawCmd32
+  hits : Fin 128 → UInt32
+
+def Frame.pixels (f : Frame) := f.width.toNat * f.height.toNat
+def Frame.groups (f : Frame) := (f.pixels + 63) / 64
+
+/-- Exactly one launch of each shader. An empty command tape is allowed. -/
+structure Valid (f : Frame) : Prop where
+  width : 0 < f.width.toNat
+  pixels : 0 < f.pixels
+  grid : f.groups ≤ 65535
+  commands : f.tape.size < 2^29
+
+/-- Pad the 520-byte header and the tape to 256-byte boundaries. -/
+def Frame.tapeBytes (f : Frame) := ((f.tape.size + 7) / 8) * 256
+
+def Frame.scene (f : Frame) : VkBuffer :=
+  ⟨0, 0, 768 + f.tapeBytes + 512, [.storage, .mappedCoherent]⟩
+
+def Frame.nodes (f : Frame) : View := ⟨f.scene, 0, 768 + f.tapeBytes⟩
+def Frame.bins (f : Frame) : View := ⟨f.scene, 768 + f.tapeBytes, 512⟩
+def Frame.input (f : Frame) : View := ⟨f.scene, 768, f.tapeBytes + 512⟩
+
+def Frame.output (f : Frame) : View :=
+  ⟨⟨1,0,f.groups * 256,[.storage]⟩, 0, f.groups * 256⟩
+
+def Frame.push (f : Frame) : PushWrite :=
+  ⟨0, [f.pixels.toUInt32, f.width, f.chromeHeight, f.banner, f.background, f.tape.size.toUInt32]⟩
+
+def Frame.publish (f : Frame) : VkBufferMemoryBarrier2 :=
+  ⟨f.bins.span, [.computeShader], [.shaderStorageWrite], [.computeShader], [.shaderStorageRead]⟩
+
+/-- The sinter_tile_fine_raster contract at the uploaded command count. -/
+def Frame.fine (f : Frame) := fineRasterFor f.tape.size
+def Frame.grid (f : Frame) : Grid := ⟨f.groups,1,1⟩
+
+def Frame.stream (f : Frame) (dest : View) (barriers : List Command) : List Action :=
+  commands ([.vkBeginCommandBuffer false, .vkCmdBindPipeline sinter_tile_bin_scan,
+    .vkCmdBindDescriptorSet 0 (pair f.nodes dest), .vkCmdDispatch ⟨1,1,1⟩] ++ barriers ++
+    [.vkCmdBindPipeline f.fine, .vkCmdBindDescriptorSet 0 (pair f.input f.output),
+     .vkCmdPushConstants f.push, .vkCmdDispatch f.grid, .vkEndCommandBuffer]) ++
+    [.vkQueueSubmit2 0 0 1]
+
+/-- Two scan words, 128 counts, alignment padding and the exact tape
+    consumed by evalTileRasterFrameSpec. Never upload into the bin suffix. -/
+def Frame.upload (f : Frame) : List UInt32 :=
+  [0, f.tape.size.toUInt32] ++ List.ofFn f.hits ++ List.replicate 62 0 ++
+  (encodeDrawTapeWords f.tape).map UInt32.ofBitVec ++
+  List.replicate (f.tapeBytes / 4 - 8 * f.tape.size) 0
+
+def Frame.submit (f : Frame) : List Action :=
+  .hostWriteMappedBuffer f.nodes f.upload ::
+    f.stream f.bins [.vkCmdPipelineBarrier2 f.publish]
+
+def Frame.ops (f : Frame) : List Op :=
+  [.use (dispatchTouches sinter_tile_bin_scan (pair f.nodes f.bins)),
+   .barrier f.publish, .use (dispatchTouches f.fine (pair f.input f.output))]
+
+variable {f : Frame}
+
+private theorem capacity (v : Valid f) :
+    768 + f.tapeBytes + 512 < 2^64 ∧ f.tape.size * 32 ≤ f.tapeBytes := by
+  have := v.commands
+  unfold Frame.tapeBytes
+  omega
+
+set_option maxHeartbeats 800000 in
+theorem scan_valid (v : Valid f) :
+    checkDispatchContract sinter_tile_bin_scan (pair f.nodes f.bins) [] ⟨1,1,1⟩ = true := by
+  have := (capacity v).1
+  simp [checkDispatchContract, sinter_tile_bin_scan, storage, pair, BindingRequirement.check,
+    BindingRequirement.key, BindingRequirement.lookup, BindingRequirement.compatible,
+    BindingRequirement.usage, BindingRequirement.footprint, View.valid, View.span,
+    Frame.nodes, Frame.bins, Frame.scene, Span.overlaps, Span.hi, List.find?]
+  <;> omega
+
+set_option maxHeartbeats 1200000 in
+theorem fine_valid (v : Valid f) :
+    checkDispatchContract f.fine (pair f.input f.output) [f.push] f.grid = true := by
+  have width := v.width
+  have upper := f.width.toNat_lt
+  have cmd := v.commands
+  have pos := v.pixels
+  have grid := v.grid
+  have groups : f.groups = (f.pixels + 63) / 64 := rfl
+  have np : f.pixels.toUInt32.toNat = f.pixels := by
+    rw [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have nc : f.tape.size.toUInt32.toNat = f.tape.size := by
+    rw [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  obtain ⟨bytes, tape⟩ := capacity v
+  simp [checkDispatchContract, Frame.fine, fineRasterFor, rasterOutput, storage, pair,
+    BindingRequirement.check, BindingRequirement.key, BindingRequirement.lookup,
+    BindingRequirement.compatible, BindingRequirement.usage, BindingRequirement.footprint,
+    View.valid, View.span, Frame.input, Frame.output, Frame.scene, Span.overlaps, Span.hi,
+    List.find?, Frame.push, Frame.grid, PushWrite.covers, PushWrite.valid, WordLimit.check,
+    PushExtent.fits, readWord, List.findSome?, np, nc]
+  <;> omega
+
+theorem barrier_valid (v : Valid f) : f.publish.valid = true := by
+  have := (capacity v).1
+  simp [Frame.publish, Frame.bins, Frame.scene, View.span, Span.hi, VkBufferMemoryBarrier2.valid,
+    stageSupportsAccess, stageCovers]
+  <;> omega
+
+set_option maxHeartbeats 1200000 in
+theorem synchronized (v : Valid f) : checkSync2 f.ops = true := by
+  change (_ && (f.publish.valid && _)) = true
+  rw [barrier_valid v]
+  simp [checkSync2, checkAfter, release, VkBufferMemoryBarrier2.releases,
+    VkBufferMemoryBarrier2.acquires, stageCovers, accessCovers, Touch.conflicts,
+    VkAccessFlags2.writes, dispatchTouches, BindingRequirement.lookup, BindingRequirement.accesses,
+    sinter_tile_bin_scan, Frame.fine, fineRasterFor, rasterOutput, storage, pair, List.find?,
+    Frame.publish, Frame.input, Frame.bins, Frame.nodes, Frame.output, Frame.scene,
+    View.span, Span.overlaps, Span.hi]
+  <;> omega
+
+theorem upload_size (v : Valid f) : f.nodes.range = f.upload.length * 4 := by
+  have len : (encodeDrawTapeWords f.tape).length = 8 * f.tape.size := by
+    unfold encodeDrawTapeWords
+    generalize f.tape = xs
+    cases xs with
+    | mk xs =>
+      simp only [Array.size]
+      induction xs with
+      | nil => rfl
+      | cons a xs ih =>
+        simp only [List.flatMap_cons, List.length_append, List.length_cons, List.length_nil, ih]
+        omega
+  have cap := (capacity v).2
+  simp only [Frame.nodes,Frame.upload,List.length_append,List.length_cons,List.length_nil,
+    List.length_ofFn,List.length_replicate,List.length_map,len]
+  unfold Frame.tapeBytes at *
+  omega
+
+set_option maxHeartbeats 1800000 in
+private theorem recorded (v : Valid f) (uploads : List (Span × List UInt32)) :
+    (run { uploads } (f.stream f.bins [.vkCmdPipelineBarrier2 f.publish])).isSome = true := by
+  have a := scan_valid v
+  have b := fine_valid v
+  have c := barrier_valid v
+  have d := synchronized v
+  simp [Frame.ops, pair, Frame.push, Frame.fine, fineRasterFor] at a b d
+  simp [Frame.stream, commands, Gpu.VulkanHostApi.run, Gpu.VulkanHostApi.step, Host.idle, Host.put,
+    record, dispatch, CmdBufState.isPending, guard, a, b, c, d, vkQueueSubmit2,
+    Host.canSubmit, Host.free, TimelineSemaphore.wait, pair, PushWrite.valid, Frame.push,
+    Frame.fine, fineRasterFor]
+
+private theorem uploaded (v : Valid f) :
+    hostWriteMappedBuffer {} f.nodes f.upload = some { uploads := [(f.nodes.span,f.upload)] } := by
+  have hv : f.nodes.valid .mappedCoherent = true := by
+    have := (capacity v).1
+    simp [View.valid,Frame.nodes,Frame.scene]
+    <;> omega
+  simp [hostWriteMappedBuffer,hv,upload_size v,Host.free]
+
+theorem submit_valid (v : Valid f) :
+    (run {} f.submit).isSome = true := by
+  rw [Frame.submit,Gpu.VulkanHostApi.run,Gpu.VulkanHostApi.step,uploaded v,Option.bind_some]
+  exact recorded v _
+
+theorem compositor_sound (v : Valid f) :
+    HazardFree f.ops ∧ ∃ final, run {} f.submit = some final ∧ SafeFrames {} f.submit final := by
+  obtain ⟨final, h⟩ := Option.isSome_iff_exists.mp (submit_valid v)
+  exact ⟨checkSync2_sound (synchronized v), final, h, timeline_cpu_gpu_frame_aliasing_free h⟩
+
+def sample : Frame :=
+  ⟨16,6,2,0xFF112233,0xFF000000,emitSoaDrawTape (layoutDirtyConeSoa sampleUiScene 2)
+    (fun _ => 0xFF00AA44),fun _ => 1⟩
+
+theorem sample_submitted : (run {} sample.submit).isSome = true :=
+  submit_valid ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+
+private theorem missing_barrier (f : Frame) :
+    checkSync2 [.use (dispatchTouches sinter_tile_bin_scan (pair f.nodes f.bins)),
+      .use (dispatchTouches f.fine (pair f.input f.output))] = false := by
+  simp [checkSync2, checkAfter, Touch.conflicts, VkAccessFlags2.writes, dispatchTouches,
+    BindingRequirement.lookup, BindingRequirement.accesses, sinter_tile_bin_scan, Frame.fine,
+    fineRasterFor, rasterOutput, storage, pair, List.find?, Frame.input, Frame.bins,
+    Frame.nodes, Frame.output, Frame.scene, View.span, Span.overlaps, Span.hi]
+  <;> omega
+
+private theorem aliased_bins (f : Frame) :
+    checkDispatchContract sinter_tile_bin_scan (pair f.nodes f.nodes) [] ⟨1,1,1⟩ = false := by
+  simp [checkDispatchContract, sinter_tile_bin_scan, storage, pair, BindingRequirement.key,
+    BindingRequirement.compatible, BindingRequirement.lookup, View.span,
+    Frame.nodes, Frame.scene, Span.overlaps, Span.hi, List.find?]
+  <;> omega
+
+set_option maxHeartbeats 1800000 in
+/-- #tooth. Keep the upload and both launches. Removing only the barrier
+    fails at vkEndCommandBuffer. Binding the writable bins to the read-only nodes
+    instead fails at the scan dispatch, even with the barrier present. -/
+theorem tooth_ui_interpass_hazards (v : Valid f) :
+    run {} (.hostWriteMappedBuffer f.nodes f.upload :: f.stream f.bins []) = none ∧
+    run {} (.hostWriteMappedBuffer f.nodes f.upload ::
+      f.stream f.nodes [.vkCmdPipelineBarrier2 f.publish]) = none := by
+  have a := scan_valid v
+  have b := fine_valid v
+  have h := missing_barrier f
+  have aliasing := aliased_bins f
+  have failed : (failure : Option Unit) = none := rfl
+  simp [pair, Frame.push, Frame.fine, fineRasterFor] at a b h aliasing
+  simp [Frame.stream, commands, Gpu.VulkanHostApi.run, Gpu.VulkanHostApi.step, uploaded v,
+    Host.idle, Host.put, record, dispatch, CmdBufState.isPending, guard, failed, a, b, h, aliasing,
+    vkQueueSubmit2, Host.canSubmit, Host.free, TimelineSemaphore.wait, pair, PushWrite.valid,
+    Frame.push, Frame.fine, fineRasterFor]
+
+#trjitt_verify_axioms missing_barrier
+#trjitt_verify_axioms aliased_bins
+#trjitt_verify_axioms uploaded
+#trjitt_verify_axioms scan_valid
+#trjitt_verify_axioms fine_valid
+#trjitt_verify_axioms barrier_valid
+#trjitt_verify_axioms synchronized
+#trjitt_verify_axioms upload_size
+#trjitt_verify_axioms recorded
+#trjitt_verify_axioms submit_valid
+#trjitt_verify_axioms compositor_sound
+#trjitt_verify_axioms sample_submitted
+#trjitt_verify_axioms tooth_ui_interpass_hazards
+
+end Compositor
 end Sinter.Ui

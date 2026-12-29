@@ -22,8 +22,8 @@ Compiles `SinterModule` directly to standalone SysV AMD64 machine code (`ByteArr
    Short `EB rel8` / `7x rel8` jumps when displacement fits `[-128, 127]`, `E9 rel32` / `0F 8x rel32`
    otherwise, emitting exact `(codeBytes, X64ModWitness)` for `Sinter.Cert.CheckNative`.
 4. **Pure-Kernel `ZellicX86` Decode & Step Theorems**:
-   Proved directly against `ZellicX86.Decode.decode` and `ZellicX86.instruction` with `0 sorry`,
-   `0 bv_decide`, `0 native_decide` (`#trjitt_verify_axioms`).
+   Proved directly against `ZellicX86.Decode.decode` and `ZellicX86.instruction`.
+   Each public proof is audited by `#trjitt_verify_axioms`.
 -/
 
 set_option autoImplicit false
@@ -364,11 +364,30 @@ def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg
     | .restore f => storeSimdFrom dstPlan xmm14 f
   gprBytes ++ simdBytes
 
+/-- Save only the given volatile allocation indices (`4..9`), padding an odd count with
+    the one-byte PUSH/POP of scratch RCX to keep RSP 16-byte aligned. -/
+private def callerSavesList (regs : List UInt8) : List PReg :=
+  (regs.map physGprOf) ++ (if regs.length % 2 == 0 then [] else [rcx])
+
 /-- The allocator uses a prefix of the register file. Save just its volatile
     suffix, padding an odd count with the one-byte PUSH/POP of scratch RCX. -/
 private def callerSaves (plan : AllocPlan) : List PReg :=
-  let regs := ([4, 5, 6, 7, 8, 9] : List UInt8).filter (· < plan.numPhysUsed)
-  (regs.map physGprOf) ++ (if regs.length % 2 == 0 then [] else [rcx])
+  callerSavesList (([4, 5, 6, 7, 8, 9] : List UInt8).filter (· < plan.numPhysUsed))
+
+/-- Per-call-site volatile GPR saves: only save volatile physical GPRs (`4..9`) that hold
+    a value actually live across this `.call` (`tokOut`). Falls back to `callerSaves plan`
+    if `fn` does not record `tokOut` (e.g. standalone slot tests). -/
+private def callerSavesForCall (fn : SinterFunc) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+  let usedVolatile := ([4, 5, 6, 7, 8, 9] : List UInt8).filter fun p =>
+    plan.locs.toList.contains (.physGpr p)
+  if usedVolatile.isEmpty then []
+  else
+    match (computeCallLiveSets fn).find? (fun p => p.1 == tokOut) with
+    | none => callerSaves plan
+    | some (_, liveAcross) =>
+      let liveVol := usedVolatile.filter fun p =>
+        liveAcross.any fun r => plan.locOf r == .physGpr p
+      callerSavesList liveVol
 
 /-- Schedule in architectural register numbers so RDX and RCX, which have
     no allocation index, participate just like RSI, R8 and R9. Delay all
@@ -819,11 +838,14 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
   sum ++ [rex true false false true, 0x23] ++ memBaseDisp rax r15 (vOff + 8) ++
   encLoad64Disp rdx r15 vOff
 
-/-- Emit machine bytes for a non-terminator `SinterSlot` (`0` bytes for `observePt`!). -/
-def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
-    (s : SinterSlot) : List UInt8 :=
+/-- Emit machine bytes for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
+    Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, unlowered
+    `shape*` ops, or terminators — zero silent wrong-code or empty-byte wildcards. -/
+def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+    (s : SinterSlot) : Option (List UInt8) :=
   match s with
   | .const64 _ dst imm =>
+    some <|
     match plan.locOf dst with
     | .physGpr p  => encMov64ri (physGprOf p) imm
     | .spill sl   => encMov64ri rax imm ++ encStore64Disp rbp rax (spillDisp sl)
@@ -831,11 +853,13 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
     | .spill128 sl => encMov64ri rax imm ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax true ++ encMovdquStDisp rbp xmm15 (spill128Disp plan.numSpills sl)
     | .erased     => []
   | .mov ty dst src =>
+    some <|
     if ty == .f32 || ty == .f64 || ty == .v128 then
       copySimd plan plan src dst
     else
       copyGpr plan plan src dst
   | .alu op dst s1 s2 =>
+    some <|
     if plan.locOf dst == .erased && op != .udiv64 && op != .urem64 && op != .sdiv64 && op != .srem64 &&
        op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then []
     else
@@ -919,37 +943,41 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
         | .sext32   => [0x48, 0x63, 0xC0]             -- movsxd rax, eax
       loadInputs ++ body ++ storeFromIntoVReg plan rax dst
   | .aluImm op dst s1 imm32 =>
-    if plan.locOf dst == .erased && op != .udiv64 && op != .urem64 && op != .sdiv64 && op != .srem64 &&
-       op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then []
+    if !aluOpSupportsImm op then none
+    else if plan.locOf dst == .erased then some []
     else
     let simm : Int := (Int32.ofBitVec imm32.toBitVec).toInt
     let (tReg, wb) := gprOutput plan dst
     match op with
     | .add64  =>
       let (pre, base) := gprInput plan s1 tReg
-      pre ++ encLeaDisp tReg base simm ++ wb
-    | .sub64  => loadVRegInto plan s1 tReg ++ encGrp1Imm true  5 tReg simm ++ wb
-    | .and64  => loadVRegInto plan s1 tReg ++ encGrp1Imm true  4 tReg simm ++ wb
-    | .or64   => loadVRegInto plan s1 tReg ++ encGrp1Imm true  1 tReg simm ++ wb
-    | .xor64  => loadVRegInto plan s1 tReg ++ encGrp1Imm true  6 tReg simm ++ wb
-    | .shl64  => loadVRegInto plan s1 tReg ++ encShiftImm true  4 tReg (imm32 &&& 63).toUInt8 ++ wb
-    | .lshr64 => loadVRegInto plan s1 tReg ++ encShiftImm true  5 tReg (imm32 &&& 63).toUInt8 ++ wb
-    | .ashr64 => loadVRegInto plan s1 tReg ++ encShiftImm true  7 tReg (imm32 &&& 63).toUInt8 ++ wb
-    | .add32  => loadVRegInto plan s1 tReg ++ encGrp1Imm false 0 tReg simm ++ wb
-    | .sub32  => loadVRegInto plan s1 tReg ++ encGrp1Imm false 5 tReg simm ++ wb
-    | .and32  => loadVRegInto plan s1 tReg ++ encGrp1Imm false 4 tReg simm ++ wb
-    | .or32   => loadVRegInto plan s1 tReg ++ encGrp1Imm false 1 tReg simm ++ wb
-    | .xor32  => loadVRegInto plan s1 tReg ++ encGrp1Imm false 6 tReg simm ++ wb
-    | .shl32  => loadVRegInto plan s1 tReg ++ encShiftImm false 4 tReg (imm32 &&& 31).toUInt8 ++ wb
-    | .lshr32 => loadVRegInto plan s1 tReg ++ encShiftImm false 5 tReg (imm32 &&& 31).toUInt8 ++ wb
-    | .ashr32 => loadVRegInto plan s1 tReg ++ encShiftImm false 7 tReg (imm32 &&& 31).toUInt8 ++ wb
+      some (pre ++ encLeaDisp tReg base simm ++ wb)
+    | .sub64  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm true  5 tReg simm ++ wb)
+    | .and64  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm true  4 tReg simm ++ wb)
+    | .or64   => some (loadVRegInto plan s1 tReg ++ encGrp1Imm true  1 tReg simm ++ wb)
+    | .xor64  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm true  6 tReg simm ++ wb)
+    | .shl64  => some (loadVRegInto plan s1 tReg ++ encShiftImm true  4 tReg (imm32 &&& 63).toUInt8 ++ wb)
+    | .lshr64 => some (loadVRegInto plan s1 tReg ++ encShiftImm true  5 tReg (imm32 &&& 63).toUInt8 ++ wb)
+    | .ashr64 => some (loadVRegInto plan s1 tReg ++ encShiftImm true  7 tReg (imm32 &&& 63).toUInt8 ++ wb)
+    | .add32  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm false 0 tReg simm ++ wb)
+    | .sub32  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm false 5 tReg simm ++ wb)
+    | .and32  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm false 4 tReg simm ++ wb)
+    | .or32   => some (loadVRegInto plan s1 tReg ++ encGrp1Imm false 1 tReg simm ++ wb)
+    | .xor32  => some (loadVRegInto plan s1 tReg ++ encGrp1Imm false 6 tReg simm ++ wb)
+    | .shl32  => some (loadVRegInto plan s1 tReg ++ encShiftImm false 4 tReg (imm32 &&& 31).toUInt8 ++ wb)
+    | .lshr32 => some (loadVRegInto plan s1 tReg ++ encShiftImm false 5 tReg (imm32 &&& 31).toUInt8 ++ wb)
+    | .ashr32 => some (loadVRegInto plan s1 tReg ++ encShiftImm false 7 tReg (imm32 &&& 31).toUInt8 ++ wb)
     | .mul64  =>
       let imm64 := UInt64.ofBitVec ((Int32.ofBitVec imm32.toBitVec).toBitVec.signExtend 64)
-      loadVRegInto plan s1 tReg ++ encMov64ri rdx imm64 ++ encImulRr true tReg rdx ++ wb
+      some (loadVRegInto plan s1 tReg ++ encMov64ri rdx imm64 ++ encImulRr true tReg rdx ++ wb)
     | .mul32  =>
       let imm64 := UInt64.ofBitVec ((Int32.ofBitVec imm32.toBitVec).toBitVec.signExtend 64)
-      loadVRegInto plan s1 tReg ++ encMov64ri rdx imm64 ++ encImulRr false tReg rdx ++ wb
-    | _       => loadVRegInto plan s1 tReg ++ encGrp1Imm true 0 tReg simm ++ wb
+      some (loadVRegInto plan s1 tReg ++ encMov64ri rdx imm64 ++ encImulRr false tReg rdx ++ wb)
+    | .udiv64 | .urem64 | .sdiv64 | .srem64
+    | .udiv32 | .urem32 | .sdiv32 | .srem32
+    | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
+    | .bswap64 | .bswap32 | .bswap16
+    | .zext8 | .zext16 | .zext32 | .sext8 | .sext16 | .sext32 => none
   | .wide op dLo dHi s1 s2 s3 =>
     let loadAB := loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rcx
     let loadC  := if s3 == noReg then encMov64ri rdx 0 else loadVRegInto plan s3 rdx
@@ -965,8 +993,9 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
         [0x48, 0xF7, 0xE1] -- mul rcx -> rdx:rax
       | .smulWide64 =>
         [0x48, 0xF7, 0xE9] -- imul rcx -> rdx:rax
-    loadAB ++ loadC ++ body ++ storeFromIntoVReg plan rax dLo ++ storeFromIntoVReg plan rdx dHi
+    some (loadAB ++ loadC ++ body ++ storeFromIntoVReg plan rax dLo ++ storeFromIntoVReg plan rdx dHi)
   | .cmp cc is32 dst s1 s2 =>
+    some <|
     if plan.locOf dst == .erased then []
     else
     let (lhs, r1) := gprInput plan s1 rax
@@ -974,6 +1003,7 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
     let (rd, wb) := gprOutput plan dst
     lhs ++ rhs ++ encBinRr (!is32) 0x39 r1 r2 ++ encSetccInto rd (x64CondCode cc) ++ wb
   | .select ty dst cond vt vf =>
+    some <|
     let (pre, rc) := gprInput plan cond rcx
     let test := pre ++ encBinRr true 0x85 rc rc
     if ty == .f32 || ty == .f64 || ty == .v128 then
@@ -990,6 +1020,7 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
                     else encMov64rr rd rf ++ encCmov 0x5 rd rt
       yes ++ no ++ test ++ choose ++ wb
   | .sliceLoad w zext dst vid idx _ disp =>
+    some <|
     let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
       match plan.locOf dst with
@@ -1000,6 +1031,7 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
       | .physGpr p => addrMask ++ encLoadIndexed w zext (physGprOf p) rdx rax
       | _          => addrMask ++ encLoadIndexed w zext rax rdx rax ++ storeFromIntoVReg plan rax dst
   | .sliceStore w _ vid idx valReg _ disp =>
+    some <|
     let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
       match plan.locOf valReg with
@@ -1008,17 +1040,22 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
     else
       let (pre, src) := gprInput plan valReg rcx
       addrMask ++ pre ++ encStoreIndexed w rdx rax src
+  | .atomicOr64 _ vid val _ =>
+    some (loadVRegInto plan val rax ++ encLoad64Disp rdx r15 (32 * (vid.toNat : Int)) ++
+      [0xF0, 0x48, 0x09, 0x02])  -- lock orq %rax, (%rdx)
   | .viewLen dst vid _ =>
+    some <|
     let vOff : Int := 32 * (vid.toNat : Int)
     match plan.locOf dst with
     | .physGpr pD => encLoad64Disp (physGprOf pD) r15 (vOff + 16)
     | _           => encLoad64Disp rax r15 (vOff + 16) ++ storeFromIntoVReg plan rax dst
   | .observePt _ _ =>
     -- Coarse ObservePt has ZERO runtime instructions! Recorded purely in the side-table!
-    []
-  | .call _ dst _ calleeId aOff aCnt _ =>
+    some []
+  | .call _ dst tokOut calleeId aOff aCnt _ =>
+    some <|
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let saves := callerSaves plan
+    let saves := callerSavesForCall fn plan tokOut
     let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
     let prep := saves.flatMap encPush ++ stackArgs ++ emitCallRegs plan actuals
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
@@ -1026,16 +1063,23 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
     prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ saves.reverse.flatMap encPop ++
     storeFromIntoVReg plan rax dst
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
-    if plan.locOf dst == .erased then []
-    else emitFpSimdX64 plan opCode dst s1 s2 s3 imm32
-  | _ => []
+    if (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isNone then none
+    else if plan.locOf dst == .erased then some []
+    else some (emitFpSimdX64 plan opCode dst s1 s2 s3 imm32)
+  | .shapeGuard .. | .shapeLoad .. | .shapeStore ..
+  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => none
+
+def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+    (s : SinterSlot) : List UInt8 :=
+  (emitBodySlot? fn plan funcOffs curOff s).getD []
 
 private def tailArgsFit (fn : SinterFunc) (count : UInt8) : Bool :=
   count ≤ 5 || count ≤ fn.arity
 
-/-- Emit machine bytes for a block terminator `SinterSlot` given `shortBr1`/`shortBr2` branch-width flags. -/
-def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
-    (short1 short2 : Bool) (s : SinterSlot) : List UInt8 :=
+/-- Emit machine bytes for a block terminator `SinterSlot` given `shortBr1`/`shortBr2` branch-width flags.
+    Returns `none` for non-terminators or unsupported stack-growing tail calls. -/
+def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
+    (short1 short2 : Bool) (s : SinterSlot) : Option (List UInt8) :=
   match s with
   | .br tgt aOff aCnt _ =>
     let actuals := (fn.getArgs aOff aCnt).getD []
@@ -1045,9 +1089,8 @@ def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array 
     let jLen := if short1 then 2 else 5
     let tgtOff : Int := if h : tgt.toNat < blkOffs.size then (blkOffs[tgt.toNat] : Int) else 0
     let disp := tgtOff - ((curOff + moves.length + jLen : Nat) : Int)
-    moves ++ encJmp short1 disp
+    some (moves ++ encJmp short1 disp)
   | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
-    -- Load `cond` into `rcx`; `test rcx, rcx`; `jne trueStub` / or if false Moves empty, jump nicely:
     -- Clean general diamondless sequence:
     --   `rcx := cond; test rcx, rcx; je skipTrue; <trueMoves>; jmp tb; skipTrue: <falseMoves>; jmp fb`!
     let tActuals := (fn.getArgs tOff tCnt).getD []
@@ -1070,11 +1113,10 @@ def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array 
     let jmpFOff := jmpTOff + jT + fMoves.length
     let fbOff : Int := if h : fb.toNat < blkOffs.size then (blkOffs[fb.toNat] : Int) else 0
     let dispF := fbOff - ((jmpFOff + jF : Nat) : Int)
-    head ++ skipBytes ++ tMoves ++ encJmp short1 dispT ++ fMoves ++ encJmp short2 dispF
+    some (head ++ skipBytes ++ tMoves ++ encJmp short1 dispT ++ fMoves ++ encJmp short2 dispF)
   | .tailCall calleeId aOff aCnt _ =>
     -- Reuse incoming stack slots while RBP and all argument sources are intact.
-    -- The certificate checker can also invoke this template independently.
-    if !tailArgsFit fn aCnt then encUd2 else
+    if !tailArgsFit fn aCnt then none else
     let actuals := (fn.getArgs aOff aCnt).getD []
     let stackArgs := (actuals.drop 5).zipIdx.flatMap fun (a, i) =>
       let (pre, src) := gprInput plan a rax
@@ -1082,17 +1124,23 @@ def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array 
     let prep := stackArgs ++ emitCallRegs plan actuals ++ emitFrameTeardown plan
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let disp := calleeEntry - ((curOff + prep.length + 5 : Nat) : Int)
-    prep ++ encJmp false disp
+    some (prep ++ encJmp false disp)
   | .ret retTy valReg _ =>
     let loadRet :=
       if retTy == .f32 || retTy == .f64 || retTy == .v128 then
         loadSimdInto plan valReg 0 ++ encSseRR [0x66] [0x0F, 0x7E] 0 rax true
       else
         loadVRegInto plan valReg rax
-    loadRet ++ emitFrameTeardown plan ++ encRet
+    some (loadRet ++ emitFrameTeardown plan ++ encRet)
   | .trap _ =>
-    encUd2
-  | _ => encUd2
+    some encUd2
+  | .const64 .. | .mov .. | .alu .. | .aluImm .. | .wide .. | .cmp .. | .select ..
+  | .sliceLoad .. | .sliceStore .. | .atomicOr64 .. | .viewLen .. | .observePt .. | .call ..
+  | .fpSimd .. | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => none
+
+def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
+    (short1 short2 : Bool) (s : SinterSlot) : List UInt8 :=
+  (emitTermSlot? fn plan funcOffs blkOffs curOff short1 short2 s).getD encUd2
 
 /-! ## 5. 2-Pass Flat Module Emitter + Relaxation Witness (`X64ModWitness`) -/
 
@@ -1193,6 +1241,7 @@ private def checkShortFlagsFit (fn : SinterFunc) (plan : AllocPlan) (blkOffs : A
 /-- Emit standalone x86-64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
 def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
   if !checkModuleWf m then none else
+  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then none else
   -- A must-tail jump cannot grow its caller's stack argument area. Only
   -- modules with a stack-parameter callee need the extra terminator check.
   if m.funcs.toList.any (·.arity > 5) && m.funcs.toList.any (fun fn =>
@@ -1295,6 +1344,14 @@ theorem call_register_shuffle :
       [0, 0, 0, 0, 0, 2, 2, 4, 4, 6, 6] := by decide +kernel
 
 #trjitt_verify_axioms call_register_shuffle
+
+/-- When call-crossing values fit in callee-saved GPRs (`0..3`) and leaf values use
+    caller-saved GPRs (`4..9`), per-call-site volatile saves shrink to `0` PUSH/POPs. -/
+theorem call_crossing_zero_caller_saves_x64 :
+    let plan := linearScanAlloc sampleCallAndMovFunc 10
+    callerSavesForCall sampleCallAndMovFunc plan 6 = [] := by decide +kernel
+
+#trjitt_verify_axioms call_crossing_zero_caller_saves_x64
 
 /-! ## 6. Authoritative `ZellicX86.Decode.decode` & `ZellicX86.instruction` Certification -/
 

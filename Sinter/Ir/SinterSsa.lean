@@ -225,6 +225,8 @@ inductive SinterSlot where
   | select     (ty : ValTy) (dst cond vTrue vFalse : VReg)
   | sliceLoad  (w : MemWidth) (zext : Bool) (dst : VReg) (viewId : UInt16) (idx tok : VReg) (disp : UInt32)
   | sliceStore (w : MemWidth) (tokOut : VReg) (viewId : UInt16) (idx valReg tokIn : VReg) (disp : UInt32)
+  /-- Atomic read-modify-write on the naturally aligned first word of a view. -/
+  | atomicOr64 (tokOut : VReg) (viewId : UInt16) (valReg tokIn : VReg)
   | viewLen    (dst : VReg) (viewId : UInt16) (tok : VReg)
   | observePt  (obsId : UInt32) (tok : VReg)
   | call       (retTy : ValTy) (dst tokOut calleeId argsOff : UInt16) (argsCnt : UInt8) (tokIn : VReg)
@@ -402,6 +404,8 @@ def encodeSlot : SinterSlot → UInt64 × UInt64
     (packW0 8 (w.code + if zext then 16 else 0) dst viewId idx, packW1 tok 0 disp)
   | .sliceStore w tokOut viewId idx valReg tokIn disp =>
     (packW0 9 w.code tokOut viewId idx, packW1 valReg tokIn disp)
+  | .atomicOr64 tokOut vid val tokIn =>
+    (packW0 17 0 tokOut vid val, packW1 tokIn 0 0)
   | .viewLen dst viewId tok =>
     (packW0 10 0 dst viewId tok, 0)
   | .observePt obsId tok =>
@@ -464,6 +468,7 @@ def decodeSlot (w0 w1 : UInt64) : Option SinterSlot :=
   | 14 => some (.shapeGuard a b c imm)
   | 15 => some (.shapeLoad a b c d imm)
   | 16 => some (.shapeStore a b c d e imm)
+  | 17 => some (.atomicOr64 a b c d)
   | 20 => some (.br a b sub c)
   | 21 =>
     let fCnt := imm &&& 0xFFFF
@@ -514,6 +519,10 @@ theorem decodeSlot_encodeSlot (s : SinterSlot) :
     obtain ⟨h1, h2, h3, h4, h5⟩ := unpack_packW0 9 w.code tokOut vid idx
     obtain ⟨hd, he, hi⟩ := unpack_packW1 valReg tokIn disp
     simp [encodeSlot, decodeSlot, h1, h2, h3, h4, h5, hd, he, hi, MemWidth.ofCode_code]
+  | atomicOr64 tokOut vid val tokIn =>
+    obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 17 0 tokOut vid val
+    obtain ⟨hd, _, _⟩ := unpack_packW1 tokIn 0 0
+    simp [encodeSlot, decodeSlot, h1, h3, h4, h5, hd]
   | viewLen dst vid tok =>
     obtain ⟨h1, _, h3, h4, h5⟩ := unpack_packW0 10 0 dst vid tok
     simp [encodeSlot, decodeSlot, h1, h3, h4, h5]
@@ -846,6 +855,12 @@ def checkBlockOps (mods : Array SinterFunc) (fn : SinterFunc) :
         | some def' => checkBlockOps mods fn rest tokOut def' guards
         | none => none
       else none
+    | .atomicOr64 tokOut _ val tokIn =>
+      if tokIn == curTok && isDefinedTy fn defined val .i64 then
+        match checkDefineFreshTok fn defined tokOut with
+        | some def' => checkBlockOps mods fn rest tokOut def' guards
+        | none => none
+      else none
     | .viewLen dst _ tok =>
       if tok == curTok then
         match checkDefineNonTok fn defined dst .i64 with
@@ -961,7 +976,7 @@ def blockLocalNonTokDefsSlice (fn : SinterFunc) (blk : SinterBlock) (bSlots : Li
       | .wide _ dLo dHi _ _ _ =>
         if dLo == dHi || acc.contains dLo || acc.contains dHi then none
         else some (dHi :: dLo :: acc)
-      | .sliceStore .. | .observePt .. | .shapeGuard .. | .shapeStore .. =>
+      | .sliceStore .. | .atomicOr64 .. | .observePt .. | .shapeGuard .. | .shapeStore .. =>
         some acc
       | _ => none
 
@@ -974,7 +989,7 @@ private def addBlockTokAndGuardDefsSlice (bSlots : List SinterSlot) (seen : List
     Option (List VReg) :=
   (bSlots.take (bSlots.length - 1)).foldlM (init := seen) fun acc sl =>
     match sl with
-    | .sliceStore _ tOut .. | .call _ _ tOut .. | .shapeStore tOut .. =>
+    | .sliceStore _ tOut .. | .atomicOr64 tOut .. | .call _ _ tOut .. | .shapeStore tOut .. =>
       if acc.contains tOut then none else some (tOut :: acc)
     | .shapeGuard gOut .. =>
       if acc.contains gOut then none else some (gOut :: acc)

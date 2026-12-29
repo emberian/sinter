@@ -82,7 +82,7 @@ private def legalOp (c : OpenComponent) (s : ExternSig) (f : SinterFunc) (op : S
   match op with
   | .call _ _ _ id off n _ | .tailCall id off n _ => callOK id off n
   | .sliceLoad _ _ _ i .. | .viewLen _ i _ => allowed i
-  | .sliceStore _ _ i .. => allowed i && (!s.preservesPrivateHeap || s.borrow == some i)
+  | .atomicOr64 _ i .. | .sliceStore _ _ i .. => allowed i && (!s.preservesPrivateHeap || s.borrow == some i)
   | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => false
   | _ => true
 

@@ -1,12 +1,13 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import LeanSpv.Verify.ViewLiteral
 import LeanSpv.Verify.FissionScan
 import LeanSpv.Verify.WordMap
 
 /-!
-# Mach 1 kHz `GLCompute` UI Tile-Binning, Fine Rasterizer & Non-Occludable Trusted System Chrome (`SinterUiRasterProof`)
+# Sinter `GLCompute` UI Tile-Binning, Fine Rasterizer & Non-Occludable Trusted System Chrome (`SinterUiRasterProof`)
 
 End-to-end machine-checked SPIR-V 1.6 (`vulkan1.3`) proofs in `LeanSpv` (`0 sorry`, `0` custom axioms,
-`0 bv_decide`, `0 native_decide`) for the compiled `glslc -O` Vulkan compute shaders of the Mach 1 kHz UI
+`0 bv_decide`, `0 native_decide`) for the compiled `glslc -O` Vulkan compute shaders of the Sinter UI
 compositor:
 
 1. **`SinterTileBinScan` (`shaders/sinter_tile_bin_scan.spv`)**:

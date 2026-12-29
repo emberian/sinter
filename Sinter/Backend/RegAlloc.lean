@@ -95,6 +95,29 @@ def scheduleParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List 
         .save saved :: loop fuel rest
   loop (2 * pairs.length) pairs
 
+/-- Decidable predicate: `AluOp`s lowered by native `aluImm` emitters (zero wildcards). -/
+def aluOpSupportsImm : AluOp → Bool
+  | .add64 | .sub64 | .and64 | .or64 | .xor64 | .mul64 | .shl64 | .lshr64 | .ashr64
+  | .add32 | .sub32 | .and32 | .or32 | .xor32 | .mul32 | .shl32 | .lshr32 | .ashr32 => true
+  | .udiv64 | .urem64 | .sdiv64 | .srem64
+  | .udiv32 | .urem32 | .sdiv32 | .srem32
+  | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
+  | .bswap64 | .bswap32 | .bswap16
+  | .zext8 | .zext16 | .zext32 | .sext8 | .sext16 | .sext32 => false
+
+/-- Decidable predicate: `SinterSlot`s that have total native machine-code lowering
+    (rejecting unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, and unlowered
+    abstract-heap `shape*` ops so zero silent miscompilations can ever pass emission
+    or native certificate checking). -/
+def slotSupportedNative : SinterSlot → Bool
+  | .const64 .. | .mov .. | .alu .. | .wide .. | .cmp .. | .select ..
+  | .sliceLoad .. | .sliceStore .. | .viewLen .. | .observePt .. | .call ..
+  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => true
+  | .atomicOr64 _ vid .. => vid < 1024  -- A64 scaled LDR of the view base
+  | .aluImm op .. => aluOpSupportsImm op
+  | .fpSimd opCode .. => (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isSome
+  | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => false
+
 /-- Extract value registers *used* (read) by a `SinterSlot` (excluding erased linear tokens/guards). -/
 def slotUses (fn : SinterFunc) (s : SinterSlot) : List VReg :=
   match s with
@@ -107,6 +130,7 @@ def slotUses (fn : SinterFunc) (s : SinterSlot) : List VReg :=
   | .select _ _ c vt vf => [c, vt, vf]
   | .sliceLoad _ _ _ _ idx _ _ => [idx]
   | .sliceStore _ _ _ idx valReg _ _ => [idx, valReg]
+  | .atomicOr64 _ _ val _ => [val]
   | .call _ _ _ _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
   | .fpSimd _ _ s1 s2 s3 _ =>
     [s1] ++ (if s2 == noReg then [] else [s2]) ++ (if s3 == noReg then [] else [s3])
@@ -127,7 +151,7 @@ def slotDefs (s : SinterSlot) : List VReg :=
   | .viewLen d _ _ | .call _ d _ _ _ _ _ | .fpSimd _ d _ _ _ _
   | .shapeLoad d _ _ _ _ => [d]
   | .wide _ dLo dHi _ _ _ => [dLo, dHi]
-  | .sliceStore .. | .observePt .. | .shapeGuard .. | .shapeStore ..
+  | .sliceStore .. | .atomicOr64 .. | .observePt .. | .shapeGuard .. | .shapeStore ..
   | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => []
 
 private def unionRegs (a b : List VReg) : List VReg :=
@@ -199,20 +223,74 @@ def computeObserveLiveSets (fn : SinterFunc) : List (UInt32 × UInt16 × UInt32 
           (pc, liveBefore, oAcc')
       obsAcc0 ++ blkObs
 
-/-- Allocation distinguishes reads at 2*pc from writes at 2*pc+1. A last-use
-    operand can then supply the result register, including in the first slot of
-    a block. Block parameters arrive together before the first read. -/
-private def computeIntervals (fn : SinterFunc) (split : Bool) :
-    Array (Option (Nat × Nat)) × List (UInt32 × UInt16 × UInt32 × List VReg) :=
+/-- Fast backward liveness returning the exact set of value registers live across each
+    `.call` slot (indexed by the call's unique `tokOut` token). -/
+def computeCallLiveSets (fn : SinterFunc) : List (VReg × List VReg) :=
   let blksList := fn.blocks.toList
   let nb := blksList.length
-  let nr := fn.numRegs.toNat
   let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
   let blkInfo : List (List VReg × List VReg × List Nat) :=
     (List.range nb).map fun bi =>
       let blk := listNthD blksList bi default
       let bSlots := listNthD bSlicesList bi []
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+      let (uses, defs) := bSlots.foldl
+        (init := (([] : List VReg), params))
+        fun (uAcc, dAcc) sl =>
+          let newUses := (slotUses fn sl).filter fun r => !dAcc.contains r
+          (unionRegs uAcc newUses, unionRegs dAcc (slotDefs sl))
+      let succs : List Nat :=
+        match bSlots.getLast? with
+        | some (.br tgt ..) => if tgt.toNat < nb then [tgt.toNat] else []
+        | some (.brCond _ tb _ _ fb _ _ _) =>
+          (if tb.toNat < nb then [tb.toNat] else []) ++
+          (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
+        | _ => []
+      (uses, defs, succs)
+  let initLive : List (List VReg) := List.replicate nb []
+  let (_, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
+  (List.range nb).foldl
+    (init := ([] : List (VReg × List VReg)))
+    fun callAcc0 bi =>
+      let bSlots := listNthD bSlicesList bi []
+      let (_, blkCalls) := bSlots.reverse.foldl
+        (init := (listNthD liveOut bi [], ([] : List (VReg × List VReg))))
+        fun (liveHere, cAcc) sl =>
+          let defs := slotDefs sl
+          let uses := slotUses fn sl
+          let liveBefore := unionRegs uses (diffRegs liveHere defs)
+          let cAcc' :=
+            match sl with
+            | .call _ dst tokOut _ _ _ _ => (tokOut, diffRegs liveHere [dst]) :: cAcc
+            | _ => cAcc
+          (liveBefore, cAcc')
+      callAcc0 ++ blkCalls
+
+/-- Allocation metadata: live intervals, `ObservePt` live sets, call-crossing registers,
+    whether `fn` contains any `.call`, and copy-affinity edges from `.mov`/`.br`/`.brCond`. -/
+private structure AllocMeta where
+  ivals        : Array (Option (Nat × Nat))
+  obsLive      : List (UInt32 × UInt16 × UInt32 × List VReg)
+  hasCall      : Bool
+  callCrossing : List VReg
+  affinities   : List (VReg × VReg)
+
+/-- Allocation distinguishes reads at 2*pc from writes at 2*pc+1. A last-use
+    operand can then supply the result register, including in the first slot of
+    a block. Block parameters arrive together before the first read. -/
+private def computeAllocMeta (fn : SinterFunc) (split : Bool) : AllocMeta :=
+  let blksList := fn.blocks.toList
+  let nb := blksList.length
+  let nr := fn.numRegs.toNat
+  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let blkParamsList : List (List VReg) :=
+    (List.range nb).map fun bi =>
+      let blk := listNthD blksList bi default
+      (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+  let blkInfo : List (List VReg × List VReg × List Nat) :=
+    (List.range nb).map fun bi =>
+      let bSlots := listNthD bSlicesList bi []
+      let params := listNthD blkParamsList bi []
       let (uses, defs) := bSlots.foldl
         (init := (([] : List VReg), params))
         fun (uAcc, dAcc) sl =>
@@ -237,20 +315,29 @@ private def computeIntervals (fn : SinterFunc) (split : Bool) :
       | none => iv.set r.toNat (some (pos, pos))
       | some (lo, hi) => iv.set r.toNat (some (min lo pos, max hi pos))
     else iv
-  let (ivalsList, obsOut) := (List.range nb).foldl
-    (init := (initIvals, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
-    fun (ivals0, obsAcc0) bi =>
+  let edgeAff (tgt : UInt16) (aOff : UInt16) (aCnt : UInt8) : List (VReg × VReg) :=
+    if tgt.toNat < nb then
+      let actuals := (fn.getArgs aOff aCnt).getD []
+      let formals := listNthD blkParamsList tgt.toNat []
+      actuals.zip formals
+    else []
+  let (ivalsList, obsOut, hasCall, callCrossing, affinities) := (List.range nb).foldl
+    (init := (initIvals, ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
+              false, ([] : List VReg), ([] : List (VReg × VReg))))
+    fun (ivals0, obsAcc0, hasC0, cross0, aff0) bi =>
       let blk := listNthD blksList bi default
       let bSlots := listNthD bSlicesList bi []
       let start := blk.startOp.toNat
       let stop  := blk.endOp.toNat
-      let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+      let params := listNthD blkParamsList bi []
       let ivals1 := params.foldl (fun iv r => extendIval iv r (readPos start)) ivals0
       let ivals2 := (listNthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
       let ivals3 := (listNthD liveOut bi []).foldl (fun iv r => extendIval iv r (writePos (stop - 1))) ivals2
-      let (_, _, ivals4, blkObs) := bSlots.reverse.foldl
-        (init := (stop, listNthD liveOut bi [], ivals3, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
-        fun (nextPc, liveHere, iv, oAcc) sl =>
+      let (_, _, ivals4, blkObs, hasC1, cross1, aff1) := bSlots.reverse.foldl
+        (init := (stop, listNthD liveOut bi [], ivals3,
+                  ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
+                  hasC0, cross0, aff0))
+        fun (nextPc, liveHere, iv, oAcc, hasC, cross, aff) sl =>
           let pc := nextPc - 1
           let defs := slotDefs sl
           let uses := slotUses fn sl
@@ -262,19 +349,49 @@ private def computeIntervals (fn : SinterFunc) (split : Bool) :
             match sl with
             | .observePt obsId _ => (obsId, bi.toUInt16, pc.toUInt32, liveBefore) :: oAcc
             | _ => oAcc
-          (pc, liveBefore, iv, oAcc')
-      (ivals4, obsAcc0 ++ blkObs)
-  (ivalsList.toArray, obsOut)
+          let (hasC', cross') :=
+            match sl with
+            | .call _ dst _ _ _ _ _ => (true, unionRegs cross (diffRegs liveHere [dst]))
+            | _ => (hasC, cross)
+          let aff' :=
+            match sl with
+            | .mov _ dst src => (src, dst) :: aff
+            | .br tgt aOff aCnt _ => edgeAff tgt aOff aCnt ++ aff
+            | .brCond _ tb tOff tCnt fb fOff fCnt _ =>
+              edgeAff tb tOff tCnt ++ edgeAff fb fOff fCnt ++ aff
+            | _ => aff
+          (pc, liveBefore, iv, oAcc', hasC', cross', aff')
+      (ivals4, obsAcc0 ++ blkObs, hasC1, cross1, aff1)
+  { ivals := ivalsList.toArray, obsLive := obsOut, hasCall, callCrossing, affinities }
 
 /-- Inclusive slot intervals. Dead definitions occupy just their defining slot.
     Observation and interval positions in this public view are always op indices. -/
 def computeLiveIntervals (fn : SinterFunc) :
     Array (Option (Nat × Nat)) × List (UInt32 × UInt16 × UInt32 × List VReg) :=
-  computeIntervals fn false
+  let am := computeAllocMeta fn false
+  (am.ivals, am.obsLive)
 
-/-- Pass 2: Linear-scan physical GPR, 128-bit FP/SIMD, & stack-spill allocator over `[defPos, lastUsePos]`. -/
-def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat := 12) : AllocPlan :=
-  let (ivals, obsLive) := computeIntervals fn true
+/-- Default callee-saved physical GPR indices for standard targets
+    (`0..3` = `rbx, r12..r14` on x86-64 `10`-GPR pool; `12..15` = `x20..x23` on ARM64 `16`-GPR pool). -/
+def defaultCalleeSavedGprs (numPhysGprs : Nat) : List UInt8 :=
+  if numPhysGprs == 16 then [12, 13, 14, 15]
+  else if numPhysGprs == 10 then [0, 1, 2, 3]
+  else []
+
+/-- Pass 2: Coalescing & call-aware linear-scan physical GPR, 128-bit FP/SIMD, & stack-spill
+    allocator over `[defPos, lastUsePos]`:
+    - Prefers callee-saved GPRs for intervals live across any `.call`, and caller-saved GPRs
+      for leaf/short intervals that do not cross a `.call`.
+    - Coalesces `.mov` and `.br`/`.brCond` block-argument pairs into the same physical register
+      whenever an affine partner's register is free, eliminating redundant `MOV` instructions. -/
+def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat := 12)
+    (calleeSavedGprs : List UInt8 := defaultCalleeSavedGprs numPhysGprs) : AllocPlan :=
+  let am := computeAllocMeta fn true
+  let ivals := am.ivals
+  let obsLive := am.obsLive
+  let hasCall := am.hasCall
+  let callCrossing := am.callCrossing
+  let affinities := am.affinities
   let nr := fn.numRegs.toNat
   let isSimdTy (ty : ValTy) : Bool := ty == .f32 || ty == .f64 || ty == .v128
   -- Collect non-erased integer vs FP/SIMD registers sorted by ascending `defPos`
@@ -298,6 +415,7 @@ def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat :=
   let sortedGpr  := gprRegs.foldr insertByLo []
   let sortedSimd := simdRegs.foldr insertByLo []
   let freeGprInit : List UInt8 := (List.range numPhysGprs).map Nat.toUInt8
+  let calleeSaved := calleeSavedGprs.filter fun p => p.toNat < numPhysGprs
   let (locs1, _, maxPhys, numSpills) := sortedGpr.foldl
     (init := (Array.replicate nr RegLoc.erased,
               ([] : List (VReg × UInt8 × Nat)),
@@ -306,12 +424,45 @@ def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat :=
       let stillLive := livePhys.filter fun (_, _, endPos) => lo ≤ endPos
       let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
       let usedSet := stillLive.map (·.2.1)
-      let avail := (freed ++ freeGprInit).filter fun p => !usedSet.contains p
-      match avail with
-      | p :: _ =>
+      let availAll := (freed ++ freeGprInit).filter fun p => !usedSet.contains p
+      let availCallee := availAll.filter fun p => calleeSaved.contains p
+      let availCaller := availAll.filter fun p => !calleeSaved.contains p
+      let findCoalesced (pool : List UInt8) : Option UInt8 :=
+        affinities.findSome? fun (u, v) =>
+          let partner? := if u == r then some v else if v == r then some u else none
+          match partner? with
+          | some partner =>
+            if h : partner.toNat < locsAcc.size then
+              match locsAcc[partner.toNat] with
+              | .physGpr p => if pool.contains p then some p else none
+              | _ => none
+            else none
+          | none => none
+      let chosen? : Option UInt8 :=
+        if hasCall && !calleeSaved.isEmpty then
+          if callCrossing.contains r then
+            match findCoalesced availCallee with
+            | some p => some p
+            | none =>
+              match availCallee with
+              | p :: _ => some p
+              | [] =>
+                match findCoalesced availCaller with
+                | some p => some p
+                | none => availCaller.head?
+          else
+            match findCoalesced availAll with
+            | some p => some p
+            | none => (availCaller ++ availCallee).head?
+        else
+          match findCoalesced availAll with
+          | some p => some p
+          | none => availAll.head?
+      match chosen? with
+      | some p =>
         let maxP' := max maxP (p.toNat + 1)
         (locsAcc.set! r.toNat (.physGpr p), (r, p, hi) :: stillLive, maxP', spills)
-      | [] =>
+      | none =>
         -- Poletto-Sarkar longest-future-end eviction: keep short-lived inner temporaries in GPRs!
         let maxActive := stillLive.foldl (fun best cur =>
           match best with
@@ -336,11 +487,26 @@ def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat :=
       let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
       let usedSet := stillLive.map (·.2.1)
       let avail := (freed ++ freeSimdInit).filter fun p => !usedSet.contains p
-      match avail with
-      | p :: _ =>
+      let findCoalescedSimd : Option UInt8 :=
+        affinities.findSome? fun (u, v) =>
+          let partner? := if u == r then some v else if v == r then some u else none
+          match partner? with
+          | some partner =>
+            if h : partner.toNat < locsAcc.size then
+              match locsAcc[partner.toNat] with
+              | .physSimd p => if avail.contains p then some p else none
+              | _ => none
+            else none
+          | none => none
+      let chosenSimd? : Option UInt8 :=
+        match findCoalescedSimd with
+        | some p => some p
+        | none => avail.head?
+      match chosenSimd? with
+      | some p =>
         let maxS' := max maxS (p.toNat + 1)
         (locsAcc.set! r.toNat (.physSimd p), (r, p, hi) :: stillLive, maxS', spills)
-      | [] =>
+      | none =>
         let maxActive := stillLive.foldl (fun best cur =>
           match best with
           | none => some cur
@@ -426,5 +592,77 @@ theorem recoverObserveReg?_eq (liveMap : List (VReg × RegLoc))
       · exact ih hndTl (fun r' l' hm' => hmatch r' l' (.tail _ hm')) r loc htl
 
 #trjitt_verify_axioms recoverObserveReg?_eq
+
+/-! ## Coalescing & Call-Crossing Allocation Witnesses -/
+
+/-- Sample function with a short leaf value (`r0`, dies at `.call`) and a call-crossing
+    value (`r1`, live across `.call`), plus a dying `.mov` (`r3 → r4`) that coalesces. -/
+def sampleCallAndMovFunc : SinterFunc :=
+  SinterFunc.ofSlots "call_and_mov" 2 .i64
+    #[.i64, .i64, .tok, .i64, .i64, .i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 5, paramsOff := 0, paramsCnt := 2, tokParam := 2 }]
+    #[.aluImm .add64 3 0 7,
+      .mov .i64 4 3,
+      .call .i64 5 6 0 2 1 2,
+      .alu .add64 7 5 1,
+      .ret .i64 7 6]
+    #[0, 1, 4]
+
+/-- Two-parameter countdown loop where exit block precedes loop body so both loop-carried
+    parameters `(i, acc)` coalesce across the back-edge with zero parallel moves. -/
+def sampleCoalesceLoopFunc : SinterFunc :=
+  SinterFunc.ofSlots "coalesce_loop" 1 .i64
+    #[.i64, .tok, .i64, .i64, .i64, .tok, .i64, .tok, .tok, .i64, .i64]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 },
+      { startOp := 2, endOp := 5, paramsOff := 3, paramsCnt := 2, tokParam := 5 },
+      { startOp := 5, endOp := 6, paramsOff := 5, paramsCnt := 0, tokParam := 7 },
+      { startOp := 6, endOp := 9, paramsOff := 5, paramsCnt := 0, tokParam := 8 }]
+    #[.const64 .i64 2 0,
+      .br 1 1 2 1,
+      .observePt 1 5,
+      .cmp .eq false 6 3 2,
+      .brCond 6 2 5 0 3 5 0 5,
+      .ret .i64 4 7,
+      .alu .add64 9 4 3,
+      .aluImm .sub64 10 3 1,
+      .br 1 5 2 8]
+    #[0, 0, 2, 3, 4, 10, 9]
+
+set_option maxRecDepth 32768 in
+/-- Coalescing witness:
+    1. In `sampleLoopFunc`, entry param `3 → 5` and back-edge index `13 → 4` coalesce.
+    2. In `sampleCoalesceLoopFunc`, BOTH loop back-edge arguments `(10 → 3, 9 → 4)` coalesce
+       to `scheduleParallelMoves = []` (`0`-byte back-edge parallel moves on both x64 & ARM64!).
+    3. In `sampleCallAndMovFunc`, dying `.mov` (`3 → 4`) coalesces to the same GPR (`0` bytes!). -/
+theorem regalloc_coalesces_mov_and_loop_backedge :
+    let pLoopX := linearScanAlloc sampleLoopFunc 10
+    let pLoopA := linearScanAlloc sampleLoopFunc 16 16
+    let pCoalX := linearScanAlloc sampleCoalesceLoopFunc 10
+    let pCoalA := linearScanAlloc sampleCoalesceLoopFunc 16 16
+    let pCallX := linearScanAlloc sampleCallAndMovFunc 10
+    pLoopX.locOf 13 == pLoopX.locOf 4 &&
+    pLoopX.locOf 3 == pLoopX.locOf 5 &&
+    pLoopA.locOf 13 == pLoopA.locOf 4 &&
+    pLoopA.locOf 3 == pLoopA.locOf 5 &&
+    scheduleParallelMoves pCoalX pCoalX [10, 9] [3, 4] false == [] &&
+    scheduleParallelMoves pCoalA pCoalA [10, 9] [3, 4] false == [] &&
+    pCallX.locOf 4 == pCallX.locOf 3 := by decide +kernel
+
+set_option maxRecDepth 32768 in
+/-- Call-crossing witness: on both x86-64 (`0..3` callee-saved, `4..9` caller-saved) and ARM64
+    (`12..15` callee-saved, `0..11` caller-saved), call-crossing `r1` gets a callee-saved GPR
+    while non-call-crossing `r0` gets a caller-saved GPR! -/
+theorem regalloc_prefers_callee_saved_across_call :
+    let pX := linearScanAlloc sampleCallAndMovFunc 10
+    let pA := linearScanAlloc sampleCallAndMovFunc 16 16
+    (match pX.locOf 1, pX.locOf 0 with
+     | .physGpr c, .physGpr l => c < 4 && 4 ≤ l
+     | _, _ => false) &&
+    (match pA.locOf 1, pA.locOf 0 with
+     | .physGpr c, .physGpr l => 12 ≤ c && l < 12
+     | _, _ => false) := by decide +kernel
+
+#trjitt_verify_axioms regalloc_coalesces_mov_and_loop_backedge
+#trjitt_verify_axioms regalloc_prefers_callee_saved_across_call
 
 end Sinter.Backend

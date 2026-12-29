@@ -806,7 +806,7 @@ theorem checkBlockOps_fresh_tok_never_returns {mods : Array SinterFunc} {fn : Si
                 obtain ⟨hFr, rfl⟩ := hDefFreshTok hF
                 rw [stepFreshTok tokOut defined (fun _ h => h) hFr] at hChk
                 nomatch hChk
-          case shapeStore tokOut _ _ _ _ _ =>
+          case atomicOr64 tokOut _ _ _ | shapeStore tokOut _ _ _ _ _ =>
             split at hChk
             · cases hF : checkDefineFreshTok fn defined tokOut with
               | none => simp [hF] at hChk
@@ -897,13 +897,13 @@ def PreservesHeapShapes (heap heap' : ObjHeap) : Prop :=
     (heap'[i]'hi').shapeId = (heap[i]'hi).shapeId ∧
     (heap'[i]'hi').slots.size = (heap[i]'hi).slots.size
 
-/-- Static check that `fn` satisfies `.preservesAllShapes`: contains no `sliceStore` (raw memory write
+/-- Static check that `fn` satisfies `.preservesAllShapes`: contains no `sliceStore` or `atomicOr64` (raw memory write
     that could overwrite headers) and every `call`/`tailCall` targets a `.preservesAllShapes` callee. -/
 def verifyFuncPreservesShapes (summaries : Array CalleeShapeSummary) (fn : SinterFunc) : Bool :=
   (List.range fn.numOps.toNat).all fun i =>
     match fn.getSlot? i with
     | none => false
-    | some (.sliceStore ..) => false
+    | some (.sliceStore ..) | some (.atomicOr64 ..) => false
     | some (.call _ _ _ cid ..) | some (.tailCall cid ..) =>
       if h : cid.toNat < summaries.size then summaries[cid.toNat] == .preservesAllShapes else false
     | some _ => true
@@ -961,6 +961,10 @@ def checkBlockShapeOps (dag : ShapeDag) (summaries : Array CalleeShapeSummary)
       let rTy : ValTy := if w == .w128 then .v128 else .i64
       if tok == curTok && shapeDefTy fn defined idx .i64 then
         (shapeBindVal fn defined dst rTy).bind fun d' => checkBlockShapeOps dag summaries mods fn rest curTok d' guards
+      else none
+    | .atomicOr64 tokOut _ val tokIn =>
+      if tokIn == curTok && shapeDefTy fn defined val .i64 then
+        (shapeBindTok fn defined tokOut).bind fun d' => checkBlockShapeOps dag summaries mods fn rest tokOut d' guards
       else none
     | .sliceStore w tokOut _ idx valReg tokIn _ =>
       let okV := if w == .w128 then shapeDefTy fn defined valReg .v128 else shapeDefNonTok fn defined valReg
@@ -1077,6 +1081,11 @@ def execBlockShapeOps (fn : SinterFunc)
       if h : vid.toNat < arenas.size then
         let v := arenas[vid.toNat].readMasked w zext (rdR regs idx) disp
         execBlockShapeOps fn callOracle rest gEnv (wrR regs dst v) arenas heap
+      else .trapped 2
+    | .atomicOr64 _ vid val _ =>
+      if h : vid.toNat < arenas.size then
+        let a' := arenas[vid.toNat].atomicOr64 (rdR regs val)
+        execBlockShapeOps fn callOracle rest gEnv regs (arenas.set! vid.toNat a') heap
       else .trapped 2
     | .sliceStore w _ vid idx valReg _ disp =>
       if h : vid.toNat < arenas.size then
@@ -1343,6 +1352,27 @@ theorem shapeGuard_linear_tok_sound
             by_cases hv : vid.toNat < arenas.size
             · simp only [hv, ↓reduceDIte]
               exact stepValReg dst (arenas[vid.toNat].readMasked w zext (rdR regs idx) disp) hNotIn hChk
+            · simp [hv]
+        · nomatch hChk
+      case atomicOr64 tokOut vid val tokIn =>
+        split at hChk
+        · cases hB : shapeBindTok fn defined tokOut with
+          | none => rw [hB] at hChk; nomatch hChk
+          | some d' =>
+            rw [hB] at hChk; dsimp only [Bind.bind, Option.bind] at hChk
+            obtain ⟨hFresh, rfl⟩ := extractBindTok hB
+            unfold execBlockShapeOps
+            by_cases hv : vid.toNat < arenas.size
+            · simp only [hv, ↓reduceDIte]
+              apply shapeGuard_linear_tok_sound dag summaries mods fn callOracle hOracleWf
+                rest tokOut (tokOut :: defined) guards outState gEnv regs _ heap hChk
+                (List.mem_cons_self ..) hHeapWf
+              intro gf hgm
+              obtain ⟨h1, h2, h3, _⟩ := hHold gf hgm
+              have hNe : gf.tokReg ≠ tokOut := by
+                intro heq; subst heq; rw [List.contains_iff_mem.mpr h1] at hFresh; nomatch hFresh
+              exact ⟨List.mem_cons_of_mem _ h1, List.mem_cons_of_mem _ h2, List.mem_cons_of_mem _ h3,
+                     fun heq => absurd heq hNe⟩
             · simp [hv]
         · nomatch hChk
       case sliceStore w tokOut vid idx valReg tokIn disp =>

@@ -219,12 +219,14 @@ def edge (c : Config) (f : Nat) (xs : List Sym) : Option (Key × List Sym) := do
   else none
 
 private def short : Nat → AnfExp → Bool
-  | _, .ret _ => true
+  -- CIC delta wrappers forward to a closed declaration. Expose the
+  -- returned PAP to the caller under the same depth and cycle checks.
+  | _, .ret _ | _, .tailCall _ [] => true
   | k+1, .letVal _ _ b => short k b
   | _, _ => false
 
 def inlineCall (c : Config) (path : List Nat) (f : Nat) (d : AnfFunDecl) (xs : List Sym) : Bool :=
-  c.workers.isNone && path.length ≤ c.inlineDepth && !path.contains f &&
+  d.layout.isEmpty && c.workers.isNone && path.length ≤ c.inlineDepth && !path.contains f &&
     (short 6 d.body || (short 18 d.body && xs.any fun
       | .box .. | .pap .. => true
       | _ => false))
@@ -950,6 +952,9 @@ private def collect (c : Config) (b : Nat) :
       match steps with
       | 0 => none
       | k+1 => do
+        -- Reification renumbers binders. Keep the original declaration when
+        -- a trace would discard a field layout or change the wide-word ABI.
+        guard (← c.ds[w.fn]?).layout.isEmpty
         let t ← summarize c b w
         collect c b k (discover t ws) (t :: ts)
 

@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: AGPL-3.0-only -/
+-- SPDX-License-Identifier: AGPL-3.0-only
 import ZellicX86.Spec.MemoryEval
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.RcSound
@@ -7,15 +7,25 @@ import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 import Sinter.Opt.AeGraph
 import Sinter.Ui.ComputeRaster
+import Sinter.Frontend.CicErasureSim
+import Sinter.Frontend.WasmCfgSim
+import Sinter.Perceus.CheckPerceusSim
+import Sinter.Perceus.LowerSsaSim
+import Sinter.Opt.AeGraphValSound
 
 /-!
 # End-to-end certificates
 
-* Compilation takes an exported kernel environment. The frontend checks rewrite
+* `apex_functional_pipeline_forall_inputs_sound` relates terminating CIC
+  calls to specialized ANF, RC with an empty final heap, and both SSA runs.
+  `apex_wasm_aegraph_forall_inputs_sound` covers all i64 arguments and
+  memories, including traps, and checks both native images. The executable
+  checks and CFG proof are independent of the inputs.
+* A separate closed-entry packaging regression takes an exported kernel environment. The frontend checks rewrite
   declarations. In addition we replay monomorphic reflexive equality between
   definitions with the same type and body. Typing of the original environment is external.
   Specialization preserves all terminating pure results in both directions.
-  The certificate runs a closed scalar entry through Perceus and SinterSSA.
+  Only this regression replays a closed scalar entry through Perceus and SinterSSA.
   Evaluation failure, fuel exhaustion and residual heap cells fail closed.
 * Native refinement here means exact emitter output and acceptance by both
   byte checkers. Instruction semantics below concern the two AND instructions.
@@ -61,7 +71,7 @@ def package (env : KEnv) (opt rc : AnfModule) (m : SinterModule)
 
 /-- The scalar ABI has 63 payload bits. Check the concrete return value,
     all heap addresses (including potential cycles), and the lowered result. -/
-def checkRun (opt rc : AnfModule) (m : SinterModule) : Bool :=
+def checkClosedScalar (opt rc : AnfModule) (m : SinterModule) : Bool :=
   match evalPureModule 256 opt [], rc.funcs[rc.entryFunc]? with
   | some (.scalar v), some d =>
     match evalRcExp 512 rc.funcs {} {} [] d.body, evalModule 2048 m [] #[] with
@@ -127,7 +137,7 @@ private theorem replaySound {env : KEnv} (ok : env.csimpRules.all (replayRewrite
     exact ⟨ty, body, eq, hd, ht⟩
   · cases good
 
-/-- `compileKernelToAnf` already invokes `optimizeAnf`, packs overflow
+/-- `compileKernelToAnf` already invokes `optimizeAnf` and `unboxContify`, packs overflow
     arguments and runs `perceusCompileModule`. Use its actual pair once. -/
 def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
     Except String CertifiedDualIsaArtifact :=
@@ -139,7 +149,7 @@ def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
     | .ok (opt, rc) =>
       if !(env.csimpRules.all (replayRewrite env)) then .error "unverified equality proof" else
       let m := lowerAnfToSinterModule rc
-      if checkRun opt rc m then
+      if checkClosedScalar opt rc m then
         match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
         | some (x, wx), some (a, wa) =>
           let art := package env opt rc m x wx a wa
@@ -276,7 +286,7 @@ private theorem buildAccepted :
 private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
     (he : compileKernelToAnf env entry = .ok (opt, rc)) :
     ∃ rules p, verifyAllCsimps env = .ok rules ∧ eraseCone env entry rules = .ok p ∧
-      opt = Perceus.Specialize.optimizeAnf (erasedAnf p) ∧
+      opt = UnboxContify.unboxContify (Perceus.Specialize.optimizeAnf (erasedAnf p)) ∧
       rc = perceusCompileModule (packOverflowArityModule opt) := by
   change (do
     let rules ← verifyAllCsimps env
@@ -325,8 +335,8 @@ def ScalarRun (raw opt rc : AnfModule) (m : SinterModule) : Prop :=
 
 private theorem runSound (raw opt rc : AnfModule) (m : SinterModule)
     (back : ∀ v, evalPureModule 256 opt [] = some v → ∃ fuel, evalPureModule fuel raw [] = some v)
-    (ok : checkRun opt rc m = true) : ScalarRun raw opt rc m := by
-  unfold checkRun at ok
+    (ok : checkClosedScalar opt rc m = true) : ScalarRun raw opt rc m := by
+  unfold checkClosedScalar at ok
   split at ok
   · rename_i v d hv hd
     split at ok
@@ -437,7 +447,7 @@ def PipelineSound (bin : ByteArray) (entry : KName) (a : CertifiedDualIsaArtifac
   compileKernelToAnf a.kenv entry = .ok (a.optimized, a.rc) ∧
   RewritesVerified a.kenv ∧
   (∃ rules p, verifyAllCsimps a.kenv = .ok rules ∧ eraseCone a.kenv entry rules = .ok p ∧
-    a.optimized = Perceus.Specialize.optimizeAnf (erasedAnf p) ∧
+    a.optimized = UnboxContify.unboxContify (Perceus.Specialize.optimizeAnf (erasedAnf p)) ∧
     a.rc = perceusCompileModule (packOverflowArityModule a.optimized) ∧
     (∀ xs v, (∃ f, evalPureModule f (erasedAnf p) xs = some v) ↔
              (∃ g, evalPureModule g a.optimized xs = some v)) ∧
@@ -474,7 +484,7 @@ theorem apex_zero_tcb_lean_to_native_pipeline_sound (bin : ByteArray) (entry : K
             (∃ f, evalPureModule f (erasedAnf p) xs = some v) ↔
             (∃ g, evalPureModule g opt xs = some v) := by
           rw [ho]
-          exact Perceus.Specialize.optimizeAnf_sound _ _ _ _
+          exact UnboxContify.optimize_unboxContify_sound _ _ _ _
         have exec := runSound (erasedAnf p) opt rc _ (fun v h => (equiv [] v).mpr ⟨_, h⟩) hrun
         refine ⟨hd, he, replaySound hg, ⟨rules, p, hv, hp, ho, hr, equiv, exec⟩, ?_⟩
         simp only [checkBytes, Bool.and_eq_true] at hb
@@ -1413,5 +1423,368 @@ theorem apex_multivat_frame_inhabited :
     (proof.chrome 0 (by decide) (by decide)).1⟩
 
 #trjitt_verify_axioms apex_multivat_frame_inhabited
+
+/-! ## Input-quantified certificates
+
+The CIC compiler and the general kernel frontend have different erasers.
+Use the one proved by CicErasureSim here and the same post-erasure stages
+as the load path. Each validation obligation is independent of runtime
+values. The CFG invariant relates the pure program to the actual lowering
+of its RC elaboration, so both simulations meet at the same scalar result.
+-/
+
+namespace Functional
+open CicErasureSim CheckPerceusSim
+
+structure Program where
+  env : KEnv
+  entry : KName
+  mask : Mask
+  raw : AnfModule
+  limits : Perceus.Specialize.Limits := {}
+
+def Program.pureAnf (p : Program) := (Frontend.Specialize.compileAnf p.raw p.limits).1
+def Program.rc (p : Program) := (Frontend.Specialize.compileAnf p.raw p.limits).2
+def Program.ssa (p : Program) := Tmc.lower p.rc #[]
+def Program.tier2 (p : Program) := (optimizeAeGraph p.ssa).1
+
+def Program.check (p : Program) : Bool :=
+  checkPerceusModule p.pureAnf p.rc &&
+  checkAeRewriteStrict p.ssa p.tier2 (optimizeAeGraph p.ssa).2
+
+structure Ready (p : Program) (I : LowerSsaSim.Invariant) (budget : Nat) : Prop where
+  erased : eraseCicToAnf p.env p.mask p.entry = .ok p.raw
+  checked : p.check = true
+  cfg : LowerSsaSim.Certified p.pureAnf p.ssa I budget
+
+/-- Compile and replay the two executable validators once per program.
+    The remaining proof obligation is the CFG invariant for the emitted code. -/
+def compile (env : KEnv) (entry : KName) (ms : Mask) (limits : Perceus.Specialize.Limits := {}) :
+    Option Program :=
+  match eraseCicToAnf env ms entry with
+  | .error _ => none
+  | .ok raw =>
+    let p : Program := ⟨env,entry,ms,raw,limits⟩
+    if p.check then some p else none
+
+theorem ready_of_compile {env : KEnv} {entry : KName} {ms : Mask}
+    {limits : Perceus.Specialize.Limits} {p : Program} {I : LowerSsaSim.Invariant} {budget : Nat}
+    (accepted : compile env entry ms limits = some p)
+    (cfg : LowerSsaSim.Certified p.pureAnf p.ssa I budget) : Ready p I budget := by
+  unfold compile at accepted
+  split at accepted
+  · cases accepted
+  next raw erased =>
+    dsimp only at accepted
+    split at accepted
+    next checked =>
+      cases accepted
+      exact ⟨erased,checked,cfg⟩
+    · cases accepted
+
+#trjitt_verify_axioms ready_of_compile
+
+/-- The empty set is closed under heap edges and covers a scalar root.
+    Exactness therefore rules out even disconnected cycles. -/
+theorem free_of_scalar {h : RcHeap} {v : UInt64} (e : Exact h (.scalar v)) :
+    ∀ i, h.getCell i = .free := by
+  intro i
+  cases hi : h.getCell i with
+  | free => rfl
+  | reuseHole k => exact False.elim (e.noHoles i k hi)
+  | live n pl =>
+    exact False.elim ((e.live i n pl hi).2 (fun _ => False)
+      (fun _ hv => (Nat.lt_irrefl 0) hv) (fun _ h => False.elim h))
+
+def Result (p : Program) (budget : Nat) (args : List UInt64) (v : UInt64) : Prop :=
+  ∃ before after h bound,
+    evalPureModule before p.raw (args.map PureVal.scalar) = some (.scalar v) ∧
+    evalPureModule after p.pureAnf (args.map PureVal.scalar) = some (.scalar v) ∧
+    (∀ k ≥ bound, evalRcModule k p.rc (args.map PureVal.scalar) = .ok (.scalar v,h)) ∧
+    Exact h (.scalar v) ∧ ClosedRcInv h {owned := [(0,.scalar v)]} ∧
+    (∀ i, h.getCell i = .free) ∧
+    ∀ k ≥ after * budget, ∃ snaps,
+      evalModule k p.ssa (args.map tagScalar) #[] = some (.returned (tagScalar v) #[] snaps) ∧
+      evalModule k p.tier2 (args.map tagScalar) #[] = some (.returned (tagScalar v) #[] snaps)
+
+#trjitt_verify_axioms free_of_scalar
+end Functional
+
+open CicErasureSim CheckPerceusSim in
+/-- Forward simulation of each terminating scalar call. Arguments must fit
+    the tagged ABI. The result is stated in terms of the exported tag. -/
+theorem apex_functional_pipeline_forall_inputs_sound
+    {p : Functional.Program} {I : LowerSsaSim.Invariant} {budget : Nat}
+    (cert : Functional.Ready p I budget) :
+    ∀ (args : List UInt64) (actuals : List KExpr) (ρ : List CicVal) (fuel : Nat) (v : UInt64),
+      (∀ x ∈ args, x.toNat < 2^63) →
+      Inputs p.env actuals p.mask ρ (args.map PureVal.scalar) →
+      evalCic fuel p.env [] (KExpr.mkApps (.const p.entry []) actuals) = some (.scalar v) →
+      Functional.Result p budget args v := by
+  intro args actuals ρ fuel v small inputs run
+  obtain ⟨n,_,raw,_,rel⟩ := cic_erasure_simulation_sound inputs cert.erased run
+  cases rel
+  have spec := (Perceus.Specialize.optimizeAnf_sound p.raw p.limits _ _).mp ⟨n,raw⟩
+  obtain ⟨k,pureRun⟩ := (UnboxContify.unboxContify_sound _ _ _).mp spec
+  change evalPureModule k p.pureAnf _ = _ at pureRun
+  obtain ⟨rcOk,aeOk⟩ := Bool.and_eq_true_iff.mp cert.checked
+  obtain ⟨_,heap,bound,stable,values,exactHeap⟩ := checkPerceusModule_sound rcOk pureRun
+  cases values
+  refine ⟨n,k,heap,bound,raw,pureRun,stable,exactHeap,exactHeap.ownership,
+    Functional.free_of_scalar exactHeap,?_⟩
+  intro steps enough
+  obtain ⟨snaps,lowered⟩ :=
+    LowerSsaSim.anf_to_machssa_cfg_simulates cert.cfg args small pureRun enough
+  exact ⟨snaps,lowered,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ aeOk).trans lowered⟩
+
+#trjitt_verify_axioms apex_functional_pipeline_forall_inputs_sound
+
+/-! The structured Wasm path uses the exact output of the strict rewrite as
+    input to both emitters. The native conclusion concerns byte partitions,
+    host packaging and the standalone image checks. -/
+namespace WasmPipeline
+open Wasm.Cfg
+
+structure Image where
+  fn : SinterFunc
+  x : ByteArray
+  wx : X64.X64ModWitness
+  arm : ByteArray
+  wa : Arm64.Arm64ModWitness
+
+def Image.ir (a : Image) := (optimizeAeGraph (single a.fn)).1
+def Image.elf (a : Image) := Elf64Host.writeHostElf64So (elfExports a.ir a.wx a.x.size) a.x
+def Image.dylib (a : Image) :=
+  MachO64Host.writeHostMachO64Dylib "@rpath/libmach.dylib" (darwinExports a.ir a.wa) a.arm
+
+def Image.check (a : Image) : Bool :=
+  checkNativeModuleX64 a.ir a.x a.wx && checkNativeModuleArm64 a.ir a.arm a.wa &&
+  Elf64Host.checkStandaloneHostElf64 a.elf && MachO64Host.checkStandaloneMachO64 a.dylib
+
+def compile (q : Code) (arity : Nat) : Option Image := do
+  let f ← compileStructuredWasm q arity
+  let (ir,t) := optimizeAeGraph (single f)
+  if checkAeRewriteStrict (single f) ir t then
+    let (x,wx) ← X64.emitModuleX64 ir
+    let (arm,wa) ← Arm64.emitModuleArm64 ir
+    let a : Image := ⟨f,x,wx,arm,wa⟩
+    if a.check then some a else none
+  else none
+
+structure Native (a : Image) : Prop where
+  wf : checkModuleWf a.ir = true
+  xEmit : X64.emitModuleX64 a.ir = some (a.x,a.wx)
+  armEmit : Arm64.emitModuleArm64 a.ir = some (a.arm,a.wa)
+  xCheck : checkNativeModuleX64 a.ir a.x a.wx = true
+  armCheck : checkNativeModuleArm64 a.ir a.arm a.wa = true
+  xBytes : NativePartition (layoutX64 a.ir a.wx) a.x a.wx.observeTable
+  armBytes : NativePartition (layoutArm64 a.ir a.wa) a.arm a.wa.observeTable
+  elf : Elf64Host.checkStandaloneHostElf64 a.elf = true ∧ ElfAudit a.elf
+  darwin : MachO64Host.checkStandaloneMachO64 a.dylib = true ∧ DarwinAudit a.dylib
+
+theorem link {a : Image} (x : X64.emitModuleX64 a.ir = some (a.x,a.wx))
+    (arm : Arm64.emitModuleArm64 a.ir = some (a.arm,a.wa)) (ok : a.check = true) :
+    Native a := by
+  simp only [Image.check, Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨cx,ca⟩,elf⟩,mac⟩ := ok
+  obtain ⟨wf,_,_,_,_,_,part,_⟩ := checkNativeModuleArm64_sound _ _ _ ca
+  exact ⟨wf,x,arm,cx,ca,checkNativeModuleX64_partition cx,part,
+    ⟨elf,elfAuditOfCheck _ _ elf⟩,⟨mac,darwinAuditOfCheck _ _ _ mac⟩⟩
+
+#trjitt_verify_axioms link
+end WasmPipeline
+
+set_option maxHeartbeats 1200000 in
+open Wasm.Cfg in
+/-- All arguments and all linear memories, including executions that trap.
+    Both evaluators produce the same entire outcome, including memory. -/
+theorem apex_wasm_aegraph_forall_inputs_sound {q : Code} {arity : Nat} {a : WasmPipeline.Image}
+    (ok : WasmPipeline.compile q arity = some a) :
+    WasmPipeline.Native a ∧
+    ∀ (args : List UInt64) (mem : ArenaView), args.length = arity →
+      checkModuleWf (single a.fn) = true ∧
+      evalModule a.fn.numOps.toNat a.ir args #[mem] = some (evalStructured q args mem) := by
+  unfold WasmPipeline.compile at ok
+  obtain ⟨f,hf,ok⟩ := Option.bind_eq_some_iff.mp ok
+  dsimp only at ok
+  split at ok
+  case isFalse => cases ok
+  next ae =>
+    obtain ⟨⟨x,wx⟩,hx,ok⟩ := Option.bind_eq_some_iff.mp ok
+    obtain ⟨⟨y,wy⟩,hy,ok⟩ := Option.bind_eq_some_iff.mp ok
+    dsimp only at ok
+    split at ok
+    case isFalse => cases ok
+    next valid =>
+      cases ok
+      refine ⟨WasmPipeline.link hx hy valid,?_⟩
+      intro args mem len
+      have sim := structuredWasm_to_machSsa_eval_sound q f args mem (len.symm ▸ hf)
+      exact ⟨sim.1,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ ae).trans sim.2⟩
+
+#trjitt_verify_axioms apex_wasm_aegraph_forall_inputs_sound
+
+namespace Functional.Twice
+open LowerSsaSim
+
+/-- A kernel definition with an actual argument. Delta reduction creates
+    closure calls. Specialization exposes the addition and RC drops x. -/
+def name := KName.mkSimple "twice"
+def env : KEnv :=
+  let word := KExpr.const (.mkSimple "UInt64") []
+  ⟨[.defn name [] (.forallE .anonymous word word)
+     (.lam .anonymous word (KExpr.mkApps (.const (.mkStr2 "UInt64" "add") []) [.bvar 0,.bvar 0])) none], []⟩
+
+def prog : Program :=
+  { env, entry := name, mask := [false]
+    raw := (CicErasureSim.eraseCicToAnf env [false] name).toOption.getD ⟨[],0⟩
+    limits := { inlineDepth := 12, budget := 96 } }
+
+def body : AnfExp := .letVal 2 (.prim .add (.var 0) (.var 0)) (.ret (.var 2))
+def code : List SinterSlot :=
+  [.aluImm .lshr64 2 0 1, .alu .add64 3 2 2, .aluImm .shl64 4 3 1, .aluImm .or64 5 4 1]
+def sum : Wire := .alu .add64 (Examples.untag 0) (Examples.untag 0)
+def regs (x : UInt64) : Regs := #[tagScalar x,0,0,0,0,0]
+
+inductive Inv : Invariant where
+  | start (x : UInt64) :
+    Inv (project [(0,.input x)]) [] body ⟨0,0,0⟩ (regs x)
+
+def specialized : AnfModule :=
+  ⟨[{name := "cic.0", params := [(0,.owned)], body, nextFreshId := 5}],0⟩
+
+def elaborated : AnfModule :=
+  ⟨[{name := "cic.0", params := [(0,.owned)], nextFreshId := 5,
+     body := .letVal 2 (.prim .add (.var 0) (.var 0)) (.drop 0 (.ret (.var 2)))}],0⟩
+
+set_option maxRecDepth 32768 in
+theorem stages : prog.pureAnf = specialized ∧ prog.rc = elaborated := ⟨rfl,rfl⟩
+
+set_option maxRecDepth 65536 in
+theorem facts :
+    prog.check = true ∧
+    prog.ssa.entryFunc = 0 ∧ readEntry prog.ssa 0 = some (0,6,[0]) ∧
+    checkSlice prog.ssa ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,5⟩ = true ∧
+    checkSlice prog.ssa ⟨0,0,5⟩ [.ret .i64 5 1] ⟨0,0,6⟩ = true ∧
+    validate 6 code (.ret 5) sum.tag = true := by
+  unfold Program.check Program.tier2 Program.ssa
+  rw [stages.1, stages.2]
+  decide +kernel
+
+private theorem cfg {m : SinterModule} (main : m.entryFunc = 0)
+    (en : readEntry m 0 = some (0,6,[0]))
+    (ops : checkSlice m ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,5⟩ = true)
+    (ret : checkSlice m ⟨0,0,5⟩ [.ret .i64 5 1] ⟨0,0,6⟩ = true)
+    (checked : validate 6 code (.ret 5) sum.tag = true) :
+    Certified specialized m Inv 6 := by
+  constructor
+  · intro ρ js e p rs live
+    cases live with
+    | start x =>
+      let a : Symbol (regs x) := .input 0 x rfl
+      have safe : Cell.Safe .add a.cell a.cell := by intro h; contradiction
+      let z := Symbol.combine .add a a safe
+      obtain ⟨r,run,out⟩ := validate_sound (rs := regs x) checked
+      change rd r 5 = z.term.tag.val (regs x) at out
+      simp only [Wire.tag, Wire.val,evalAlu,Option.getD_some] at out
+      change rd r 5 = tagScalar (z.term.val (regs x)) at out
+      rw [z.valid] at out
+      exact ⟨[(0,.input x)],.observePt 100 1 :: code,_,rfl,by decide,checkSlice_sound ops,
+        .emit (rs' := regs x) rfl (Region.prepend run
+          (.prim (u := a.cell) (v := a.cell) rfl rfl safe
+            (.done (.ret (.ret (c := z.cell) rfl out) (checkSlice_sound ret).first))))⟩
+  · intro d hd args _ len
+    have he : some ({ name := "cic.0", params := [(0,.owned)], body, nextFreshId := 5 }
+        : AnfFunDecl) = some d := hd
+    cases he
+    change 1 = args.length at len
+    match args with
+    | [x] =>
+      rw [main]
+      exact ⟨_,_,readEntry_sound en rfl,.start x⟩
+    | [] | _::_::_ => simp at len
+
+#trjitt_verify_axioms cfg
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 1200000 in
+theorem ready : Ready prog Inv 6 := by
+  obtain ⟨ok,main,en,ops,ret,checked⟩ := facts
+  have erased : CicErasureSim.eraseCicToAnf env [false] name = .ok prog.raw := rfl
+  have compiled : compile env name [false] prog.limits = some prog := by
+    unfold compile
+    rw [erased]
+    change (if prog.check then some prog else none) = _
+    rw [ok,ite_eq_left rfl]
+  apply ready_of_compile compiled
+  rw [stages.1]
+  exact cfg main en ops ret checked
+
+#trjitt_verify_axioms ready
+
+def word (x : UInt64) := KExpr.app (.const (.mkStr2 "UInt64" "ofNat") []) (.lit (.natVal x.toNat))
+
+open CicErasureSim in
+private theorem literal (x : UInt64) :
+    readExpr env (resolveBase env) none [] (.lit (.natVal x.toNat)) = .ok ⟨.word x,[]⟩ := by
+  simp [readExpr,bounded,x.toNat_lt]
+
+open CicErasureSim in
+theorem all_inputs (x : UInt64) (small : x.toNat < 2^63) :
+    Result prog 6 [x] (x+x) := by
+  have val : evalCic 8 env [] (word x) = some (.scalar x) := by
+    unfold evalCic decode word
+    rw [readExpr,literal]
+    rfl
+  have args : Inputs env [word x] [false] [.scalar x] [.scalar x] := by
+    simpa [Datum.source,Datum.target] using
+      Inputs.live (env := env) (word x) (.word x) 8 .nil (by rw [Datum.source]; exact val)
+  have call : evalCic 32 env [] (KExpr.app (.const name []) (word x)) = some (.scalar (x+x)) := by
+    unfold evalCic decode word
+    rw [readExpr,readExpr,readExpr,literal]
+    rfl
+  exact apex_functional_pipeline_forall_inputs_sound ready [x] [word x] [.scalar x] 32 (x+x)
+    (by simpa using small) args call
+
+/-- #tooth. Removing the final drop leaves ownership of the input unaccounted for. -/
+theorem tooth_missing_drop :
+    CheckPerceusSim.checkPerceusModule prog.pureAnf prog.pureAnf = false := by
+  rw [stages.1]
+  decide +kernel
+
+#trjitt_verify_axioms stages
+#trjitt_verify_axioms facts
+#trjitt_verify_axioms literal
+#trjitt_verify_axioms all_inputs
+#trjitt_verify_axioms tooth_missing_drop
+end Functional.Twice
+
+namespace WasmPipeline
+open Wasm.Cfg
+
+/-- One i64 address, including addresses outside the supplied arena.
+    The guard and both outcomes are part of the checked CFG. -/
+def load64 : Code := .instr (.localGet 0) (.instr (.memLoad false .w64 true 0) .done)
+
+set_option maxRecDepth 200000 in
+set_option maxHeartbeats 4000000 in
+theorem load64_accepted : (compile load64 1).isSome = true := by decide +kernel
+
+theorem load64_all_memories :
+    ∃ a, compile load64 1 = some a ∧ Native a ∧
+      ∀ (addr : UInt64) (mem : ArenaView),
+        evalModule a.fn.numOps.toNat a.ir [addr] #[mem] =
+          some (evalStructured load64 [addr] mem) := by
+  obtain ⟨a,ok⟩ := Option.isSome_iff_exists.mp load64_accepted
+  obtain ⟨native,sim⟩ := apex_wasm_aegraph_forall_inputs_sound ok
+  exact ⟨a,ok,native,fun addr mem => (sim [addr] mem rfl).2⟩
+
+/-- #tooth. The address local is unavailable at arity zero. -/
+theorem tooth_missing_address : compile load64 0 = none := by rfl
+
+#trjitt_verify_axioms load64_accepted
+#trjitt_verify_axioms load64_all_memories
+#trjitt_verify_axioms tooth_missing_address
+end WasmPipeline
 
 end Sinter.Cert

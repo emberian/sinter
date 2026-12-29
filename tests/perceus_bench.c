@@ -166,6 +166,10 @@ int main(int argc, char **argv) {
     const uint64_t rb_upds = 20000;
     uint64_t t0 = now_ns();
     uint64_t rb_tree = fn_rb_build(arenas, TAG_SCALAR(rb_keys));
+    if ((rd_ctrl(heap_buf, rb_tree) >> 48) != 0x302) {
+        fprintf(stderr, "FAIL: expected two scanned and three raw RBTree slots\n");
+        return 1;
+    }
     uint64_t alloc_b = rd_ctrl(heap_buf, OFF_ALLOC_COUNT);
     uint64_t bump_b  = rd_ctrl(heap_buf, OFF_BUMP_PTR);
     uint64_t reuse_b = rd_ctrl(heap_buf, OFF_REUSE_COUNT);
@@ -324,6 +328,90 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: drained %" PRIu64 " != %" PRIu64 " nodes!\n", total_drained, big_nodes);
         return 1;
     }
+
+    /* The typed WordList map goes through the KEnv binary and real load path. */
+    fn_1_t map_words = (fn_1_t)dlsym(h, "mach_map_words");
+    fn_2_t pack_word = (fn_2_t)dlsym(h, "mach_pack_word");
+    fn_1_t project_word = (fn_1_t)dlsym(h, "mach_project_word");
+    fn_1_t match_word = (fn_1_t)dlsym(h, "mach_match_word");
+    fn_1_t reset_obj = (fn_1_t)dlsym(h, "mach_reset_obj");
+    fn_3_t reuse = (fn_3_t)dlsym(h, "mach_reuse_or_alloc");
+    if (!map_words || !pack_word || !project_word || !match_word || !reset_obj || !reuse) {
+        fprintf(stderr, "FAIL: missing TMC or layout export\n");
+        return 1;
+    }
+    reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
+    const uint64_t high = UINT64_C(0x8000000000000080);
+    if (match_word(arenas, pack_word(arenas, high, TAG_SCALAR(0))) != high) {
+        fprintf(stderr, "FAIL: UInt64 through match and overflow argument tuple\n");
+        return 1;
+    }
+    reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
+    uint64_t live = fn_alloc(arenas, 1, 1);
+    wr_ctrl(heap_buf, live + 8, TAG_SCALAR(0));
+    uint64_t pair = pack_word(arenas, high, TAG_SCALAR(0));
+    if ((rd_ctrl(heap_buf, pair) >> 48) != 0x101 ||
+        rd_ctrl(heap_buf, pair + 8) != TAG_SCALAR(0) ||
+        rd_ctrl(heap_buf, pair + 16) != high || project_word(arenas, pair) != high) {
+        fprintf(stderr, "FAIL: UInt64 field permutation or projection\n");
+        return 1;
+    }
+    /* An even, aligned raw word aliases a live unrelated object. Neither
+     * reset nor drain may visit it. A different split of the same size fits. */
+    wr_ctrl(heap_buf, pair + 16, live);
+    if (reset_obj(arenas, pair) != pair || rd_ctrl(heap_buf, OFF_WORK_HEAD) ||
+        reuse(arenas, pair, 1, 0x200) != pair || rd_ctrl(heap_buf, pair) >> 48 != 0x200) {
+        fprintf(stderr, "FAIL: split reset or cross-layout shell reuse\n");
+        return 1;
+    }
+    fn_drop_lazy(arenas, pair);
+    if (fn_drain_drops(arenas, 8) != 1 || (uint32_t)rd_ctrl(heap_buf, live) != 1 ||
+        fn_alloc(arenas, 1, 2) != pair) {
+        fprintf(stderr, "FAIL: raw scan or total-size free list\n");
+        return 1;
+    }
+
+    reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
+    const uint64_t hdr = UINT64_C(0x0101000100000001);
+    const uint64_t first = 128;
+    const uint64_t end = first + 24 * big_nodes;
+    wr_ctrl(heap_buf, OFF_BUMP_PTR, end);
+    for (uint64_t p = first; p < end; p += 24) {
+        wr_ctrl(heap_buf, p, hdr);
+        wr_ctrl(heap_buf, p + 8, p + 24 == end ? TAG_SCALAR(0) : p + 24);
+        wr_ctrl(heap_buf, p + 16, high + p);
+    }
+    if (map_words(arenas, TAG_SCALAR(0)) != TAG_SCALAR(0) ||
+        map_words(arenas, first) != first || rd_ctrl(heap_buf, OFF_BUMP_PTR) != end ||
+        rd_ctrl(heap_buf, OFF_REUSE_COUNT) != big_nodes || rd_ctrl(heap_buf, OFF_ALLOC_COUNT)) {
+        fprintf(stderr, "FAIL: list map fast entry or unique reuse\n");
+        return 1;
+    }
+    for (uint64_t p = first; p < end; p += 24) {
+        if (rd_ctrl(heap_buf, p) != hdr || rd_ctrl(heap_buf, p + 16) != high + p + 1 ||
+            rd_ctrl(heap_buf, p + 8) != (p + 24 == end ? TAG_SCALAR(0) : p + 24)) {
+            fprintf(stderr, "FAIL: bad mapped list node at %" PRIu64 "\n", p);
+            return 1;
+        }
+    }
+    /* Keep an alias to the original spine. Every child reached via a
+     * shared parent must also be retained, forcing fresh output cells. */
+    wr_ctrl(heap_buf, first, hdr + 1);
+    uint64_t copy = map_words(arenas, first);
+    if (copy != end || rd_ctrl(heap_buf, OFF_ALLOC_COUNT) != big_nodes) {
+        fprintf(stderr, "FAIL: shared map did not copy the whole spine\n");
+        return 1;
+    }
+    for (uint64_t p = first; p < end; p += 24, copy += 24) {
+        if (rd_ctrl(heap_buf, p) != hdr || rd_ctrl(heap_buf, copy) != hdr ||
+            rd_ctrl(heap_buf, p + 16) != high + p + 1 || rd_ctrl(heap_buf, copy + 16) != high + p + 2 ||
+            rd_ctrl(heap_buf, p + 8) != (p + 24 == end ? TAG_SCALAR(0) : p + 24) ||
+            rd_ctrl(heap_buf, copy + 8) != (p + 24 == end ? TAG_SCALAR(0) : copy + 24)) {
+            fprintf(stderr, "FAIL: shared map alias at %" PRIu64 "\n", p);
+            return 1;
+        }
+    }
+    printf("[TMC] 100000 unique reuses, 100000 shared copies, UInt64 and split scans passed\n");
 
     free(heap_buf);
     free(work_buf);

@@ -270,6 +270,7 @@ def substCanonOperands (c : CanonMap) : SinterSlot → SinterSlot
   | .sliceLoad w z d vid idx tok disp => .sliceLoad w z d vid (canonReg c idx) tok disp
   | .sliceStore w tOut vid idx val tIn disp =>
     .sliceStore w tOut vid (canonReg c idx) (canonReg c val) tIn disp
+  | .atomicOr64 out vid val t => .atomicOr64 out vid (canonReg c val) t
   | .viewLen d vid tok => .viewLen d vid tok
   | .observePt id tok => .observePt id tok
   | .call ty d tOut cid aOff aCnt tIn => .call ty d tOut cid aOff aCnt tIn
@@ -504,12 +505,14 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
   -- Hard token invariant: any stateful / token-bearing op MUST have identical token wires!
   let nextTok? : Option VReg :=
     match srcS, optS with
+    | .atomicOr64 tOut1 _ _ tIn1, .atomicOr64 tOut2 _ _ tIn2
     | .sliceStore _ tOut1 _ _ _ tIn1 _, .sliceStore _ tOut2 _ _ _ tIn2 _ =>
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
     | .call _ _ tOut1 _ _ _ tIn1, .call _ _ tOut2 _ _ _ tIn2 =>
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
     | .shapeStore tOut1 _ _ _ tIn1 _, .shapeStore tOut2 _ _ _ tIn2 _ =>
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
+    | .atomicOr64 .., _ | _, .atomicOr64 ..
     | .sliceStore .., _ | _, .sliceStore ..
     | .call .., _ | _, .call ..
     | .shapeStore .., _ | _, .shapeStore .. => none
@@ -779,7 +782,7 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     let norm := substCanonOperands canon raw
     let nextTok : VReg :=
       match raw with
-      | .sliceStore _ tOut .. | .call _ _ tOut .. | .shapeStore tOut .. => tOut
+      | .sliceStore _ tOut .. | .atomicOr64 tOut .. | .call _ _ tOut .. | .shapeStore tOut .. => tOut
       | _ => curTok
     -- 1. Try constant folding on pure binary ALU / aluImm (requires `regsHi[d] == 0`)
     let tryFold : Option (SinterSlot × AeSlotStep × ConstMap) :=

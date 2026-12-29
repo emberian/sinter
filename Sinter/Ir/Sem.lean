@@ -103,6 +103,10 @@ def writeMasked (v : ArenaView) (w : MemWidth) (idx : UInt64) (disp : UInt32) (v
     | .w64 | .w128 => baWriteU64LE v.bytes off val
   { v with bytes := b' }
 
+/-- One linearization point, with no intermediate state visible to another vat. -/
+def atomicOr64 (v : ArenaView) (bits : UInt64) : ArenaView :=
+  v.writeMasked .w64 0 0 (v.readMasked .w64 true 0 0 ||| bits)
+
 theorem writeMasked_preserves_wf (v : ArenaView) (hwf : v.wf = true)
     (w : MemWidth) (idx : UInt64) (disp : UInt32) (val : UInt64) :
     (v.writeMasked w idx disp val).wf = true := by
@@ -397,6 +401,11 @@ def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
                 st.arenas[vid.toNat].writeMasked w (rdReg st.regs idx) disp (rdReg st.regs valReg)
             some (.next { st with pc := st.pc + 1, arenas := st.arenas.set! vid.toNat view' })
           else some (.trapped 2 st.arenas st.snaps)
+        | .atomicOr64 _ vid val _ =>
+          if hv : vid.toNat < st.arenas.size then
+            let v := st.arenas[vid.toNat].atomicOr64 (rdReg st.regs val)
+            some (.next { st with pc := st.pc + 1, arenas := st.arenas.set! vid.toNat v })
+          else some (.trapped 2 st.arenas st.snaps)
         | .viewLen dst vid _ =>
           if hv : vid.toNat < st.arenas.size then
             some (.next { st with pc := st.pc + 1, regs := wrReg st.regs dst st.arenas[vid.toNat].byteLen })
@@ -560,6 +569,12 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
               cases hw : (w == .w128) <;> simp only [hw, Bool.false_eq_true, ↓reduceIte] at hstep
               · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
               · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
+            · rw [dite_eq_right hv] at hstep; nomatch hstep
+          case atomicOr64 _ vid val _ =>
+            by_cases hv : vid.toNat < st.arenas.size
+            · rw [dite_eq_left hv] at hstep
+              injection hstep with h1; injection h1 with h2; subst h2
+              exact Or.inr ⟨vid, hv, _, ArenaView.writeMasked_preserves_wf _ (hwf vid.toNat hv) _ _ _ _, rfl⟩
             · rw [dite_eq_right hv] at hstep; nomatch hstep
           case viewLen _ vid _ =>
             by_cases hv : vid.toNat < st.arenas.size

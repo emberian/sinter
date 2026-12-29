@@ -57,7 +57,7 @@ theorem stripPrefix_self_append (expected rem : List UInt8) :
 
 /-! ## 2. Live-Set Register/Spill Non-Aliasing Validator (`checkAllocNonAliasing`) -/
 
-private def noDupLocs : List RegLoc → Bool
+def noDupLocs : List RegLoc → Bool
   | [] => true
   | .erased :: ls => noDupLocs ls
   | l :: ls => !ls.contains l && noDupLocs ls
@@ -65,8 +65,77 @@ private def noDupLocs : List RegLoc → Bool
 private abbrev RegSet := List VReg
 
 -- Insert each member once, including when a slot reads an operand twice.
-private def joinRegs (xs ys : RegSet) : RegSet :=
+def joinRegs (xs ys : RegSet) : RegSet :=
   ys.foldl (fun acc r => if acc.contains r then acc else r :: acc) xs
+
+theorem noDupLocs_map_ne {α : Type} {f : α → RegLoc} :
+    ∀ {xs : List α}, noDupLocs (xs.map f) = true →
+      ∀ {a b : α}, a ∈ xs → b ∈ xs → a ≠ b → f a ≠ .erased → f a ≠ f b
+  | [], _, _, _, ha, _, _, _ => nomatch ha
+  | x :: xs, hnd, a, b, ha, hb, hab, hne => by
+    simp only [List.map_cons] at hnd
+    cases hx : f x with
+    | erased =>
+      rw [hx] at hnd
+      simp only [noDupLocs] at hnd
+      rcases List.mem_cons.mp ha with rfl | ha'
+      · exact absurd hx hne
+      · rcases List.mem_cons.mp hb with rfl | hb'
+        · rw [hx]; exact hne
+        · exact noDupLocs_map_ne hnd ha' hb' hab hne
+    | physGpr _ | physSimd _ | spill _ | spill128 _ =>
+      rw [hx] at hnd
+      simp only [noDupLocs, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+                 decide_eq_false_iff_not] at hnd
+      obtain ⟨hnotIn, hndTl⟩ := hnd
+      rcases List.mem_cons.mp ha with rfl | ha'
+      · rcases List.mem_cons.mp hb with rfl | hb'
+        · exact absurd rfl hab
+        · intro heq
+          apply hnotIn
+          rw [← hx, heq]
+          exact List.mem_map_of_mem (f := f) hb'
+      · rcases List.mem_cons.mp hb with rfl | hb'
+        · intro heq
+          apply hnotIn
+          rw [← hx, ← heq]
+          exact List.mem_map_of_mem (f := f) ha'
+        · exact noDupLocs_map_ne hndTl ha' hb' hab hne
+
+theorem mem_joinRegs {xs ys : List VReg} {r : VReg} :
+    r ∈ joinRegs xs ys ↔ r ∈ xs ∨ r ∈ ys := by
+  induction ys generalizing xs with
+  | nil => simp [joinRegs]
+  | cons y ys ih =>
+    simp only [joinRegs, List.foldl_cons] at ih ⊢
+    rw [ih]
+    by_cases hc : xs.contains y
+    · simp only [hc, ↓reduceIte, List.mem_cons]
+      have hy : y ∈ xs := List.contains_iff_mem.mp hc
+      constructor
+      · rintro (h | h)
+        · exact Or.inl h
+        · exact Or.inr (Or.inr h)
+      · rintro (h | rfl | h)
+        · exact Or.inl h
+        · exact Or.inl hy
+        · exact Or.inr h
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte, List.mem_cons]
+      exact ⟨fun h => by rcases h with (rfl | h) | h; exact Or.inr (Or.inl rfl); exact Or.inl h; exact Or.inr (Or.inr h),
+             fun h => by rcases h with h | rfl | h; exact Or.inl (Or.inr h); exact Or.inl (Or.inl rfl); exact Or.inr h⟩
+
+theorem locList_eq_locOf (plan : AllocPlan) (r : VReg) :
+    (plan.locs.toList[r.toNat]?.getD .erased) = plan.locOf r := by
+  unfold AllocPlan.locOf
+  by_cases h : r.toNat < plan.locs.size
+  · have hl : r.toNat < plan.locs.toList.length := by simpa using h
+    rw [dite_eq_left h, List.getElem?_eq_getElem hl, Option.getD_some]; rfl
+  · have hl : plan.locs.toList.length ≤ r.toNat := by simp; omega
+    rw [dite_eq_right h, List.getElem?_eq_none hl, Option.getD_none]
+
+#trjitt_verify_axioms noDupLocs_map_ne
+#trjitt_verify_axioms mem_joinRegs
+#trjitt_verify_axioms locList_eq_locOf
 
 private structure Flow where
   params : RegSet
@@ -122,9 +191,17 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
     | none => false
     | some ty => ty == .tok || ty == .shapeGuard ||
         (loc r != .erased && (loc r).isSimd == (ty == .f32 || ty == .f64 || ty == .v128))
+  let writable (r : VReg) := match types[r.toNat]? with
+    | none => false
+    | some ty =>
+      let l := loc r
+      if l == .erased then true
+      else ty != .tok && ty != .shapeGuard &&
+        l.isSimd == (ty == .f32 || ty == .f64 || ty == .v128)
   let distinct (rs : RegSet) := noDupLocs (rs.map loc)
   let some slots := fn.decodeAllSlots | return false
-  if !slots.all (fun sl => (slotUses fn sl).all readable) then return false
+  if !(List.range fn.numRegs.toNat).all (fun i => writable i.toUInt16) then return false
+  if !slots.all (fun sl => (slotUses fn sl).all readable && (slotDefs sl).all writable) then return false
   let obs := (computeObserveLiveSets fn).map fun (id, bi, pc, rs) =>
     (id, bi, pc, rs.map fun r => (r, loc r))
   if plan.liveAtObs != obs then return false
@@ -192,7 +269,7 @@ private structure Templates where
   offsets : Array Nat
   alignment : Nat
   prologue : List UInt8
-  body : Nat → SinterSlot → List UInt8
+  body : Nat → SinterSlot → Option (List UInt8)
   term : Nat → Nat → SinterSlot → Option (List UInt8)
   physical : RegLoc → PhysLoc
 
@@ -210,7 +287,8 @@ private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout) 
     let term ← slots.getLast?
     let (body, _) ← (slots.take (slots.length - 1)).foldlM
         (init := (cur, first)) fun (l, pc) sl => do
-      let bytes := t.body l.cursor sl
+      guard (slotSupportedNative sl)
+      let bytes ← t.body l.cursor sl
       guard (bytes.length % t.alignment == 0)
       let next := l.push bytes
       match sl with
@@ -224,6 +302,7 @@ private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout) 
             (live.map fun (r, loc) => (r, t.physical loc)).toArray⟩
         pure ({ next with obsRev := row :: l.obsRev }, pc + 1)
       | _ => pure (next, pc + 1)
+    guard (slotSupportedNative term)
     let endBytes ← t.term bi body.cursor term
     guard (endBytes.length % t.alignment == 0)
     pure (body.push endBytes, blk.endOp.toNat)
@@ -239,11 +318,11 @@ def layoutX64 (ir : SinterModule) (w : X64ModWitness) : Option NativeLayout :=
     guard (fw.shortFlags.size == fn.blocks.size)
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
-      prologue := X64.emitPrologue fn a, body := X64.emitBodySlot fn a offsets
+      prologue := X64.emitPrologue fn a, body := X64.emitBodySlot? fn a offsets
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
         guard (shortValidX64 fn fw off s1 s2 sl)
-        pure (X64.emitTermSlot fn a offsets fw.blkOffs off s1 s2 sl)
+        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl
       physical := fun
         | .physGpr p => .gpr (X64.physGprOf p)
         | .physSimd p => .simd (X64.physSimdOf p)
@@ -257,10 +336,11 @@ def layoutArm64 (ir : SinterModule) (w : Arm64ModWitness) : Option NativeLayout 
     let fn ← ir.funcs[fi]?
     let fw ← w.funcs[fi]?
     let a := fw.alloc
+    guard (fn.arity ≤ 7)
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
-      prologue := Arm64.emitPrologue fn a, body := Arm64.emitBodySlot fn a offsets
-      term := fun _ off sl => some (Arm64.emitTermSlot fn a offsets fw.blkOffs off sl)
+      prologue := Arm64.emitPrologue fn a, body := Arm64.emitBodySlot? fn a offsets
+      term := fun _ off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl
       physical := fun
         | .physGpr p => .gpr (Arm64.physGprOf p)
         | .physSimd p => .simd (Arm64.physSimdOf p)
@@ -377,6 +457,769 @@ theorem checkNativeModuleArm64_sound (ir : SinterModule) (codeBytes : ByteArray)
 
 #trjitt_verify_axioms checkNativeModuleArm64_sound
 
+/-! ## 5b. Compositional Decomposition Lemmas for `checkAllocNonAliasing` & `layout*` -/
+
+/-- Exact backward-liveness non-aliasing fold matching `checkAllocNonAliasing` on a single
+    basic block with no outgoing CFG successors (e.g. ending in `.ret`). -/
+def singleBlockLiveCheck (fn : SinterFunc) (plan : AllocPlan) (slots : List SinterSlot) :
+    List VReg × Bool :=
+  slots.reverse.foldl (init := ([], true)) fun (after, ok) sl =>
+    let defs := slotDefs sl
+    let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
+    (before, ok && noDupLocs ((joinRegs after defs).map plan.locOf) && noDupLocs (before.map plan.locOf))
+
+theorem singleBlockLiveCheck_cons (fn : SinterFunc) (plan : AllocPlan) (sl : SinterSlot)
+    (rest : List SinterSlot) :
+    let (after, okRest) := singleBlockLiveCheck fn plan rest
+    let defs := slotDefs sl
+    let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
+    singleBlockLiveCheck fn plan (sl :: rest) =
+      (before, okRest && noDupLocs ((joinRegs after defs).map plan.locOf) && noDupLocs (before.map plan.locOf)) := by
+  simp [singleBlockLiveCheck, List.reverse_cons, List.foldl_append]
+
+/-- Unpack `checkAllocNonAliasing` on any single-block function ending in `.ret`. -/
+theorem checkAllocNonAliasing_singleBlock {fn : SinterFunc} {plan : AllocPlan}
+    {maxPhys maxSimd : Nat} {slots : List SinterSlot} {ty : ValTy} {vr tok : VReg}
+    (hAlloc : checkAllocNonAliasing fn plan maxPhys maxSimd = true)
+    (hBlks : fn.blocks.size = 1)
+    (hDec : fn.decodeAllSlots = some slots)
+    (hStart : fn.blocks[0]!.startOp = 0)
+    (hEnd : fn.blocks[0]!.endOp = fn.numOps)
+    (hLen : slots.length = fn.numOps.toNat)
+    (hPos : 0 < slots.length)
+    (hTerm : slots.getLast? = some (.ret ty vr tok)) :
+    plan.locs.size = fn.numRegs.toNat ∧
+    plan.numPhysUsed.toNat ≤ maxPhys ∧
+    plan.numSimdUsed.toNat ≤ maxSimd ∧
+    (∀ r : VReg, match plan.locOf r with
+      | .physGpr p => p < plan.numPhysUsed ∧ p.toNat < maxPhys
+      | .physSimd p => p < plan.numSimdUsed ∧ p.toNat < maxSimd
+      | .spill s => s < plan.numSpills
+      | .spill128 s => s < plan.numSpill128
+      | .erased => True) ∧
+    (∀ r : VReg, r.toNat < fn.numRegs.toNat → plan.locOf r ≠ .erased →
+      ∃ rty, regTy? fn r = some rty ∧ rty ≠ .tok ∧ rty ≠ .shapeGuard ∧
+        (plan.locOf r).isSimd = (rty == .f32 || rty == .f64 || rty == .v128)) ∧
+    (∀ sl ∈ slots, ∀ r ∈ slotUses fn sl,
+      ∃ rty, regTy? fn r = some rty ∧
+        (rty = .tok ∨ rty = .shapeGuard ∨
+          (plan.locOf r ≠ .erased ∧
+           (plan.locOf r).isSimd = (rty == .f32 || rty == .f64 || rty == .v128)))) ∧
+    (singleBlockLiveCheck fn plan slots).2 = true ∧
+    noDupLocs ((joinRegs (singleBlockLiveCheck fn plan slots).1
+      ((fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD [])).map plan.locOf) = true := by
+  have hSlices : fn.blockSlices = some #[slots] := by
+    unfold SinterFunc.blockSlices
+    rw [hDec]
+    simp only [hBlks, List.range_succ, List.range_zero, List.nil_append,
+               List.foldlM_cons, List.foldlM_nil]
+    have h0 : fn.blocks[0]!.startOp.toNat = 0 := by rw [hStart]; rfl
+    have h1 : fn.blocks[0]!.endOp.toNat = slots.length := by rw [hEnd, hLen]
+    have h2 : slots.length ≤ fn.numOps.toNat := by omega
+    simp [h0, h1, hPos, h2, Nat.sub_zero, List.take_of_length_le]
+    rfl
+  have hBlkList : fn.blocks.toList = [fn.blocks[0]!] := by
+    have hsz : fn.blocks.toList.length = 1 := by simpa using hBlks
+    cases hl : fn.blocks.toList with
+    | nil => rw [hl] at hsz; cases hsz
+    | cons b bs =>
+      rw [hl] at hsz
+      cases bs with
+      | cons _ _ => cases hsz
+      | nil =>
+        have hb0 : fn.blocks[0]! = b := by
+          have hlt : 0 < fn.blocks.size := by omega
+          rw [getElem!_pos fn.blocks 0 hlt, ← Array.getElem_toList]
+          simp [hl]
+        rw [hb0]
+  unfold checkAllocNonAliasing at hAlloc
+  simp only [Id.run, pure, Pure.pure] at hAlloc
+  by_cases hHeader : (plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
+      plan.numSimdUsed.toNat > maxSimd) = true
+  · simp [hHeader] at hAlloc
+  simp only [hHeader, Bool.false_eq_true, ↓reduceIte] at hAlloc
+  have hSz : plan.locs.size = fn.numRegs.toNat := by
+    apply Decidable.byContradiction
+    intro hne
+    apply hHeader
+    simp [bne_iff_ne, hne]
+  have hMaxP : plan.numPhysUsed.toNat ≤ maxPhys := by
+    apply Decidable.byContradiction
+    intro hgt
+    apply hHeader
+    simp [Nat.lt_of_not_ge hgt]
+  have hMaxS : plan.numSimdUsed.toNat ≤ maxSimd := by
+    apply Decidable.byContradiction
+    intro hgt
+    apply hHeader
+    simp [Nat.lt_of_not_ge hgt]
+  split at hAlloc
+  · contradiction
+  rename_i hNotBounds
+  have hBounds : plan.locs.toList.all (fun
+      | .physGpr p => p < plan.numPhysUsed && p.toNat < maxPhys
+      | .physSimd p => p < plan.numSimdUsed && p.toNat < maxSimd
+      | .spill s => s < plan.numSpills
+      | .spill128 s => s < plan.numSpill128
+      | .erased => true) = true := by
+    cases hb : plan.locs.toList.all _
+    · exfalso; exact hNotBounds (by simp [hb])
+    · rfl
+  rw [hSlices] at hAlloc
+  dsimp only at hAlloc
+  cases hIns : solveLive
+      ((fn.blocks.toList.zip (#[slots] : Array (List SinterSlot)).toList).map fun (b, sls) => flowOf fn b sls)
+      (((fn.blocks.toList.zip (#[slots] : Array (List SinterSlot)).toList).map fun (b, sls) => flowOf fn b sls).length + 1)
+      (List.replicate ((fn.blocks.toList.zip (#[slots] : Array (List SinterSlot)).toList).map fun (b, sls) => flowOf fn b sls).length []) with
+  | none => rw [hIns] at hAlloc; contradiction
+  | some ins =>
+    rw [hIns] at hAlloc
+    dsimp only at hAlloc
+    rw [hDec] at hAlloc
+    dsimp only at hAlloc
+    split at hAlloc
+    · contradiction
+    rename_i hNotWr
+    have hWr : (List.range fn.numRegs.toNat).all (fun i =>
+        match fn.regTypes.toList[i.toUInt16.toNat]? with
+        | none => false
+        | some ty =>
+          let l := plan.locs.toList[i.toUInt16.toNat]?.getD .erased
+          if l == .erased then true
+          else ty != .tok && ty != .shapeGuard &&
+            l.isSimd == (ty == .f32 || ty == .f64 || ty == .v128)) = true := by
+      cases hw : (List.range fn.numRegs.toNat).all _
+      · exfalso; exact hNotWr (by change (!_) = true; rw [hw]; rfl)
+      · rfl
+    split at hAlloc
+    · contradiction
+    rename_i hNotSlots
+    have hSlotsOk : slots.all (fun sl =>
+        (slotUses fn sl).all (fun r =>
+          match fn.regTypes.toList[r.toNat]? with
+          | none => false
+          | some ty => ty == .tok || ty == .shapeGuard ||
+              (plan.locs.toList[r.toNat]?.getD .erased != .erased &&
+               (plan.locs.toList[r.toNat]?.getD .erased).isSimd ==
+                 (ty == .f32 || ty == .f64 || ty == .v128))) &&
+        (slotDefs sl).all (fun r =>
+          match fn.regTypes.toList[r.toNat]? with
+          | none => false
+          | some ty =>
+            let l := plan.locs.toList[r.toNat]?.getD .erased
+            if l == .erased then true
+            else ty != .tok && ty != .shapeGuard &&
+              l.isSimd == (ty == .f32 || ty == .f64 || ty == .v128))) = true := by
+      cases hs : slots.all _
+      · exfalso; exact hNotSlots (by change (!_) = true; rw [hs]; rfl)
+      · rfl
+    split at hAlloc
+    · contradiction
+    have hLocFn : (fun r : VReg => plan.locs.toList[r.toNat]?.getD .erased) = plan.locOf := by
+      funext r; exact locList_eq_locOf plan r
+    have hRegTy : ∀ r : VReg, fn.regTypes.toList[r.toNat]? = regTy? fn r := by
+      intro r
+      unfold regTy?
+      by_cases hr : r.toNat < fn.regTypes.size
+      · have hrl : r.toNat < fn.regTypes.toList.length := by simpa using hr
+        rw [dite_eq_left hr, List.getElem?_eq_getElem hrl]; rfl
+      · have hrl : fn.regTypes.toList.length ≤ r.toNat := by simp; omega
+        rw [dite_eq_right hr, List.getElem?_eq_none hrl]
+    refine ⟨hSz, hMaxP, hMaxS, ?_, ?_, ?_, ?_, ?_⟩
+    · intro r
+      unfold AllocPlan.locOf
+      by_cases hr : r.toNat < plan.locs.size
+      · rw [dite_eq_left hr]
+        have hmem : plan.locs[r.toNat] ∈ plan.locs.toList := by
+          rw [← Array.getElem_toList]
+          exact List.getElem_mem (by simpa using hr)
+        have hb := List.all_eq_true.mp hBounds _ hmem
+        cases hloc : plan.locs[r.toNat] with
+        | erased => trivial
+        | physGpr p =>
+          rw [hloc] at hb; simpa [Bool.and_eq_true, decide_eq_true_eq] using hb
+        | physSimd p =>
+          rw [hloc] at hb; simpa [Bool.and_eq_true, decide_eq_true_eq] using hb
+        | spill s =>
+          rw [hloc] at hb; simpa [decide_eq_true_eq] using hb
+        | spill128 s =>
+          rw [hloc] at hb; simpa [decide_eq_true_eq] using hb
+      · rw [dite_eq_right hr]; trivial
+    · intro r hr hne
+      have h16 : r.toNat.toUInt16 = r := by
+        apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+        change r.toNat.toUInt16.toNat = r.toNat
+        rw [Nat.toUInt16, UInt16.toNat_ofNat', Nat.mod_eq_of_lt r.toNat_lt]
+      have hw := List.all_eq_true.mp hWr r.toNat (List.mem_range.mpr hr)
+      rw [h16, hRegTy, locList_eq_locOf] at hw
+      cases hrt : regTy? fn r with
+      | none => rw [hrt] at hw; cases hw
+      | some rty =>
+        rw [hrt] at hw
+        have hneB : (plan.locOf r == .erased) = false := beq_eq_false_iff_ne.mpr hne
+        simp only [hneB, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, bne_iff_ne,
+                   beq_iff_eq] at hw
+        exact ⟨rty, rfl, hw.1.1, hw.1.2, hw.2⟩
+    · intro sl hsl r hr
+      have hs := (Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hSlotsOk sl hsl)).1
+      have hru := List.all_eq_true.mp hs r hr
+      rw [hRegTy, locList_eq_locOf] at hru
+      cases hrt : regTy? fn r with
+      | none => rw [hrt] at hru; cases hru
+      | some rty =>
+        rw [hrt] at hru
+        simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hru
+        rcases hru with (h1 | h2) | h3
+        · exact ⟨rty, rfl, Or.inl h1⟩
+        · exact ⟨rty, rfl, Or.inr (Or.inl h2)⟩
+        · exact ⟨rty, rfl, Or.inr (Or.inr h3)⟩
+    · rw [hBlkList] at hAlloc
+      simp only [List.zip_cons_cons, List.zip_nil_right,
+                 List.map_cons, List.map_nil, List.all_cons, List.all_nil, Bool.and_true] at hAlloc
+      have hSucc : (flowOf fn fn.blocks[0]! slots).succs = [] := by
+        simp [flowOf, hTerm]
+      have hLO : liveOut ins (flowOf fn fn.blocks[0]! slots) = [] := by
+        simp [liveOut, hSucc]
+      rw [hLO] at hAlloc
+      simp only [flowOf, hLocFn] at hAlloc
+      have hFold :
+          slots.reverse.foldl (init := ([], true)) (fun (after, ok) sl =>
+            let defs := slotDefs sl
+            let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
+            (before, ok && noDupLocs ((joinRegs after defs).map plan.locOf) && noDupLocs (before.map plan.locOf))) =
+          singleBlockLiveCheck fn plan slots := rfl
+      rw [hFold] at hAlloc
+      exact (Bool.and_eq_true _ _ |>.mp hAlloc).1
+    · rw [hBlkList] at hAlloc
+      simp only [List.zip_cons_cons, List.zip_nil_right,
+                 List.map_cons, List.map_nil, List.all_cons, List.all_nil, Bool.and_true] at hAlloc
+      have hSucc : (flowOf fn fn.blocks[0]! slots).succs = [] := by
+        simp [flowOf, hTerm]
+      have hLO : liveOut ins (flowOf fn fn.blocks[0]! slots) = [] := by
+        simp [liveOut, hSucc]
+      rw [hLO] at hAlloc
+      simp only [flowOf, hLocFn] at hAlloc
+      have hFold :
+          slots.reverse.foldl (init := ([], true)) (fun (after, ok) sl =>
+            let defs := slotDefs sl
+            let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
+            (before, ok && noDupLocs ((joinRegs after defs).map plan.locOf) && noDupLocs (before.map plan.locOf))) =
+          singleBlockLiveCheck fn plan slots := rfl
+      rw [hFold] at hAlloc
+      exact (Bool.and_eq_true _ _ |>.mp hAlloc).2
+
+#trjitt_verify_axioms singleBlockLiveCheck_cons
+#trjitt_verify_axioms checkAllocNonAliasing_singleBlock
+
+/-- Recursive byte concatenation of body slots under `body` template and alignment `align`,
+    matching `layoutFunc`'s inner fold exactly. -/
+def emitBodySlotsBytes (body : Nat → SinterSlot → Option (List UInt8)) (align : Nat) :
+    Nat → List SinterSlot → Option (List UInt8)
+  | _, [] => some []
+  | cur, sl :: rest => do
+    guard (slotSupportedNative sl)
+    let bs ← body cur sl
+    guard (bs.length % align == 0)
+    let tail ← emitBodySlotsBytes body align (cur + bs.length) rest
+    pure (bs ++ tail)
+
+private theorem NativeLayout.bytes_push (l : NativeLayout) (bs : List UInt8) :
+    (l.push bs).bytes = l.bytes ++ bs := by
+  simp [NativeLayout.bytes, NativeLayout.push]
+
+private theorem opt_guard_eq_some {p : Bool} {u : Unit}
+    (h : (guard (p = true) : Option Unit) = some u) : p = true := by
+  cases p
+  · simp [guard] at h
+  · rfl
+
+private theorem opt_guard_true (p : Bool) (hp : p = true) :
+    (guard (p = true) : Option Unit) = some () := by
+  rw [hp]; rfl
+
+private theorem layoutFunc_body_step (t : Templates) (bi : Nat) :
+    ∀ (sls : List SinterSlot) (cur : NativeLayout) (pc0 : Nat) (out : NativeLayout) (pcEnd : Nat),
+      sls.foldlM (init := (cur, pc0)) (fun (l, pc) sl => do
+        guard (slotSupportedNative sl)
+        let bytes ← t.body l.cursor sl
+        guard (bytes.length % t.alignment == 0)
+        let next := l.push bytes
+        match sl with
+        | .observePt id _ =>
+          guard (bi < 65536 && l.cursor < 4294967296)
+          let (_, _, _, live) ← t.plan.liveAtObs.find? fun (i, b, p, _) =>
+            i == id && b.toNat == bi && p.toNat == pc
+          let row : ObserveEntry :=
+            ⟨id, bi.toUInt16, pc.toUInt32, l.cursor.toUInt32,
+              (live.map fun (r, loc) => (r, t.physical loc)).toArray⟩
+          pure ({ next with obsRev := row :: l.obsRev }, pc + 1)
+        | _ => pure (next, pc + 1)) = some (out, pcEnd) →
+      ∃ bodyBytes,
+        emitBodySlotsBytes t.body t.alignment cur.cursor sls = some bodyBytes ∧
+        out.bytes = cur.bytes ++ bodyBytes ∧
+        out.cursor = cur.cursor + bodyBytes.length
+  | [], cur, pc0, out, pcEnd, h => by
+    simp only [List.foldlM_nil, Option.pure_def, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl⟩
+    exact ⟨[], rfl, by simp, by simp⟩
+  | sl :: rest, cur, pc0, out, pcEnd, h => by
+    rw [List.foldlM_cons] at h
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨⟨mid, pcMid⟩, ⟨_, hSupG, bs, hB, _, hAlG, hMid⟩, hRest⟩ := h
+    have hSup := opt_guard_eq_some hSupG
+    have hAl := opt_guard_eq_some hAlG
+    have hMidEq : mid.bytes = cur.bytes ++ bs ∧ mid.cursor = cur.cursor + bs.length := by
+      cases sl with
+      | observePt id tok =>
+        simp only [Option.bind_eq_some_iff, Option.pure_def,
+                   Option.some.injEq, Prod.mk.injEq] at hMid
+        obtain ⟨_, _, _, _, rfl, _⟩ := hMid
+        exact ⟨NativeLayout.bytes_push cur bs, rfl⟩
+      | _ =>
+        simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at hMid
+        rcases hMid with ⟨rfl, _⟩
+        exact ⟨NativeLayout.bytes_push cur bs, rfl⟩
+    obtain ⟨tailBytes, hTailEmit, hOutBytes, hOutCur⟩ :=
+      layoutFunc_body_step t bi rest mid pcMid out pcEnd hRest
+    refine ⟨bs ++ tailBytes, ?_, ?_, ?_⟩
+    · unfold emitBodySlotsBytes
+      simp only [Option.bind_eq_bind, Option.pure_def, opt_guard_true _ hSup, opt_guard_true _ hAl,
+                 hB, ← hMidEq.2, hTailEmit, Option.bind_some]
+    · rw [hOutBytes, hMidEq.1, List.append_assoc]
+    · rw [hOutCur, hMidEq.2, List.length_append, Nat.add_assoc]
+
+private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
+    (slices : Array (List SinterSlot)) :
+    ∀ (bis : List Nat) (cur : NativeLayout) (first : Nat) (out : NativeLayout) (stop : Nat),
+      bis.foldlM (init := (cur, first)) (fun (cur, first) bi => do
+        let blk ← fn.blocks[bi]?
+        let offset ← t.offsets[bi]?
+        guard (offset == cur.cursor && blk.startOp.toNat == first)
+        let slots ← slices[bi]?
+        let term ← slots.getLast?
+        let (body, _) ← (slots.take (slots.length - 1)).foldlM
+            (init := (cur, first)) fun (l, pc) sl => do
+          guard (slotSupportedNative sl)
+          let bytes ← t.body l.cursor sl
+          guard (bytes.length % t.alignment == 0)
+          let next := l.push bytes
+          match sl with
+          | .observePt id _ =>
+            guard (bi < 65536 && l.cursor < 4294967296)
+            let (_, _, _, live) ← t.plan.liveAtObs.find? fun (i, b, p, _) =>
+              i == id && b.toNat == bi && p.toNat == pc
+            let row : ObserveEntry :=
+              ⟨id, bi.toUInt16, pc.toUInt32, l.cursor.toUInt32,
+                (live.map fun (r, loc) => (r, t.physical loc)).toArray⟩
+            pure ({ next with obsRev := row :: l.obsRev }, pc + 1)
+          | _ => pure (next, pc + 1)
+        guard (slotSupportedNative term)
+        let endBytes ← t.term bi body.cursor term
+        guard (endBytes.length % t.alignment == 0)
+        pure (body.push endBytes, blk.endOp.toNat)) = some (out, stop) →
+      ∃ bs, out.bytes = cur.bytes ++ bs ∧ out.cursor = cur.cursor + bs.length
+  | [], cur, _, out, _, h => by
+    simp only [List.foldlM_nil, Option.pure_def, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, _⟩
+    exact ⟨[], by simp, by simp⟩
+  | bi :: rest, cur, first, out, stop, h => by
+    rw [List.foldlM_cons] at h
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨⟨mid, nextFirst⟩, ⟨blk, _, off, _, _, _, sls, _, term, _, ⟨bodyLay, pcEnd⟩, hBody, _, _, endBytes, _, _, _, hPush⟩, hRest⟩ := h
+    simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at hPush
+    rcases hPush with ⟨rfl, _⟩
+    obtain ⟨bsRest, hOutBytes, hOutCur⟩ :=
+      layoutFunc_blocks_append fn t slices rest (bodyLay.push endBytes) nextFirst out stop hRest
+    obtain ⟨bodyBytes, _, hBodyBytes, hBodyCur⟩ :=
+      layoutFunc_body_step t bi (sls.take (sls.length - 1)) cur first bodyLay pcEnd hBody
+    refine ⟨bodyBytes ++ endBytes ++ bsRest, ?_, ?_⟩
+    · rw [hOutBytes, NativeLayout.bytes_push, hBodyBytes]
+      simp [List.append_assoc]
+    · rw [hOutCur]; dsimp [NativeLayout.push]; rw [hBodyCur]
+      simp [List.length_append]; omega
+
+private theorem layoutFunc_append (fn : SinterFunc) (t : Templates) (start out : NativeLayout)
+    (h : layoutFunc fn t start = some out) :
+    start.cursor = t.entry ∧
+    ∃ bs, out.bytes = start.bytes ++ bs ∧ out.cursor = start.cursor + bs.length := by
+  unfold layoutFunc at h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, hG, slices, _, ⟨mid, stop⟩, hFold, _, _, hOut⟩ := h
+  simp only [Option.pure_def, Option.some.injEq] at hOut
+  subst hOut
+  have hG' := opt_guard_eq_some hG
+  simp only [Bool.and_eq_true, beq_iff_eq] at hG'
+  obtain ⟨bsBlk, hMidBytes, hMidCur⟩ :=
+    layoutFunc_blocks_append fn t slices (List.range fn.blocks.size) (start.push t.prologue) 0 mid stop hFold
+  refine ⟨hG'.1.1.1, t.prologue ++ bsBlk, ?_, ?_⟩
+  · rw [hMidBytes, NativeLayout.bytes_push, List.append_assoc]
+  · rw [hMidCur]; dsimp [NativeLayout.push]; rw [List.length_append, Nat.add_assoc]
+
+private theorem layoutFunc_singleBlock (fn : SinterFunc) (t : Templates) (start out : NativeLayout)
+    (bodySlots : List SinterSlot) (term : SinterSlot)
+    (h : layoutFunc fn t start = some out)
+    (hBlks : fn.blocks.size = 1)
+    (hDec : fn.decodeAllSlots = some (bodySlots ++ [term]))
+    (hStart : fn.blocks[0]!.startOp = 0)
+    (hEnd : fn.blocks[0]!.endOp = fn.numOps)
+    (hLen : bodySlots.length + 1 = fn.numOps.toNat) :
+    start.cursor = t.entry ∧
+    t.entry % t.alignment = 0 ∧
+    t.prologue.length % t.alignment = 0 ∧
+    ∃ bodyBytes termBytes,
+      emitBodySlotsBytes t.body t.alignment (t.entry + t.prologue.length) bodySlots = some bodyBytes ∧
+      slotSupportedNative term = true ∧
+      t.term 0 (t.entry + t.prologue.length + bodyBytes.length) term = some termBytes ∧
+      termBytes.length % t.alignment = 0 ∧
+      out.bytes = start.bytes ++ t.prologue ++ bodyBytes ++ termBytes ∧
+      out.cursor = start.cursor + t.prologue.length + bodyBytes.length + termBytes.length := by
+  have hSlices : fn.blockSlices = some #[bodySlots ++ [term]] := by
+    unfold SinterFunc.blockSlices
+    rw [hDec]
+    simp only [hBlks, List.range_succ, List.range_zero, List.nil_append,
+               List.foldlM_cons, List.foldlM_nil]
+    have h0 : fn.blocks[0]!.startOp.toNat = 0 := by rw [hStart]; rfl
+    have h1 : fn.blocks[0]!.endOp.toNat = bodySlots.length + 1 := by rw [hEnd, hLen]
+    have hPos : 0 < bodySlots.length + 1 := by omega
+    have h2 : bodySlots.length + 1 ≤ fn.numOps.toNat := by omega
+    have hLenAll : (bodySlots ++ [term]).length = bodySlots.length + 1 := by simp
+    simp [h0, h1, hPos, h2, Nat.sub_zero, List.take_of_length_le (by rw [hLenAll]; exact Nat.le_refl _)]
+    rfl
+  unfold layoutFunc at h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, hG, slices, hSl, ⟨mid, stop⟩, hFold, _, _, hOut⟩ := h
+  simp only [Option.pure_def, Option.some.injEq] at hOut
+  subst hOut
+  have hG' := opt_guard_eq_some hG
+  simp only [Bool.and_eq_true, beq_iff_eq] at hG'
+  obtain ⟨⟨⟨hCurEq, hEntAl⟩, hProAl⟩, _⟩ := hG'
+  rw [hSlices] at hSl
+  cases hSl
+  rw [hBlks] at hFold
+  simp only [List.range_succ, List.range_zero, List.nil_append,
+             List.foldlM_cons, List.foldlM_nil, Option.bind_eq_bind,
+             Option.bind_eq_some_iff, Option.pure_def] at hFold
+  obtain ⟨⟨mid', stop'⟩, ⟨blk, hBlk, _, _, _, _, sls, hSls, term', hLast, ⟨bodyLay, pcEnd⟩, hBody, _, hSupG, termBytes, hTerm, _, hTermAlG, hPush⟩, hEq⟩ := hFold
+  simp only [Option.some.injEq, Prod.mk.injEq] at hPush hEq
+  rcases hEq with ⟨rfl, rfl⟩
+  rcases hPush with ⟨rfl, _⟩
+  have hSlsEq : sls = bodySlots ++ [term] := by simpa using hSls.symm
+  subst sls
+  have hTermEq : term' = term := by simpa using hLast.symm
+  subst term'
+  have hTake : (bodySlots ++ [term]).take ((bodySlots ++ [term]).length - 1) = bodySlots := by simp
+  rw [hTake] at hBody
+  obtain ⟨bodyBytes, hEmitBody, hBodyBytes, hBodyCur⟩ :=
+    layoutFunc_body_step t 0 bodySlots (start.push t.prologue) 0 bodyLay pcEnd hBody
+  have hStartProCur : (start.push t.prologue).cursor = t.entry + t.prologue.length := by
+    dsimp [NativeLayout.push]; rw [hCurEq]
+  rw [hStartProCur] at hEmitBody hBodyCur
+  rw [hBodyCur] at hTerm
+  refine ⟨hCurEq, hEntAl, hProAl, bodyBytes, termBytes, hEmitBody, opt_guard_eq_some hSupG,
+    hTerm, beq_iff_eq.mp (opt_guard_eq_some hTermAlG), ?_, ?_⟩
+  · rw [NativeLayout.bytes_push, hBodyBytes, NativeLayout.bytes_push, List.append_assoc]
+  · dsimp [NativeLayout.push]; rw [hBodyCur, hCurEq]
+
+private theorem foldlM_layout_split (step : NativeLayout → Nat → Option NativeLayout)
+    (hStep : ∀ l i l', step l i = some l' → ∃ bs, l'.bytes = l.bytes ++ bs ∧ l'.cursor = l.cursor + bs.length) :
+    ∀ (xs : List Nat) (l0 out : NativeLayout),
+      l0.bytes.length = l0.cursor →
+      xs.foldlM step l0 = some out →
+      (∃ bs, out.bytes = l0.bytes ++ bs ∧ out.cursor = l0.cursor + bs.length) ∧
+      (∀ i ∈ xs, ∃ lPre lPost post,
+        lPre.bytes.length = lPre.cursor ∧
+        step lPre i = some lPost ∧
+        out.bytes = lPre.bytes ++ (lPost.bytes.drop lPre.bytes.length) ++ post) := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro l0 out _ h
+    simp only [List.foldlM_nil, Option.pure_def, Option.some.injEq] at h
+    subst h
+    exact ⟨⟨[], by simp, by simp⟩, fun _ hi => nomatch hi⟩
+  | cons x rest ih =>
+    intro l0 out hEq0 h
+    rw [List.foldlM_cons] at h
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨l1, hx, hrest⟩ := h
+    obtain ⟨bs1, hL1Bytes, hL1Cur⟩ := hStep l0 x l1 hx
+    have hEq1 : l1.bytes.length = l1.cursor := by
+      rw [hL1Bytes, hL1Cur, List.length_append, hEq0]
+    obtain ⟨⟨bsRest, hOutBytes, hOutCur⟩, hMem⟩ := ih l1 out hEq1 hrest
+    refine ⟨⟨bs1 ++ bsRest, by rw [hOutBytes, hL1Bytes, List.append_assoc],
+             by rw [hOutCur, hL1Cur, List.length_append, Nat.add_assoc]⟩, ?_⟩
+    intro i hi
+    rcases List.mem_cons.mp hi with rfl | hiRest
+    · refine ⟨l0, l1, bsRest, hEq0, hx, ?_⟩
+      rw [hOutBytes, hL1Bytes, List.drop_left]
+    · exact hMem i hiRest
+
+/-- Extract the exact byte slice of a single-block entry function from `checkNativeModuleX64`. -/
+theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : X64ModWitness}
+    {fi : Nat} (hfi : fi < ir.funcs.size)
+    {bodySlots : List SinterSlot} {term : SinterSlot}
+    (hcert : checkNativeModuleX64 ir code w = true)
+    (hBlks : ir.funcs[fi].blocks.size = 1)
+    (hDec : ir.funcs[fi].decodeAllSlots = some (bodySlots ++ [term]))
+    (hStart : ir.funcs[fi].blocks[0]!.startOp = 0)
+    (hEnd : ir.funcs[fi].blocks[0]!.endOp = ir.funcs[fi].numOps)
+    (hLen : bodySlots.length + 1 = ir.funcs[fi].numOps.toNat) :
+    let fn := ir.funcs[fi]
+    let fw := w.funcs[fi]!
+    let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+    ∃ pre bodyBytes termBytes post s1 s2,
+      pre.length = fw.entryOff ∧
+      emitBodySlotsBytes (X64.emitBodySlot? fn fw.alloc offsets) 1
+        (fw.entryOff + (X64.emitPrologue fn fw.alloc).length) bodySlots = some bodyBytes ∧
+      slotSupportedNative term = true ∧
+      X64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
+        (fw.entryOff + (X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term = some termBytes ∧
+      code.data.toList = pre ++ X64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
+  obtain ⟨_, hSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
+  obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
+  unfold layoutX64 at hLay
+  dsimp only at hLay
+  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+  let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
+    let fn ← ir.funcs[i]?
+    let fw ← w.funcs[i]?
+    let a := fw.alloc
+    guard (fw.shortFlags.size == fn.blocks.size)
+    layoutFunc fn {
+      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
+      prologue := X64.emitPrologue fn a, body := X64.emitBodySlot? fn a offsets
+      term := fun bi off sl => do
+        let (s1, s2) ← fw.shortFlags[bi]?
+        guard (shortValidX64 fn fw off s1 s2 sl)
+        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl
+      physical := fun
+        | .physGpr p => .gpr (X64.physGprOf p)
+        | .physSimd p => .simd (X64.physSimdOf p)
+        | .spill s => .stackSlot (Int32.ofInt (X64.spillDisp s))
+        | .spill128 s => .stackSlot (Int32.ofInt (X64.spill128Disp a.numSpills s))
+        | .erased => .constVal 0 } l
+  have hStepApp : ∀ l0 i l1, step l0 i = some l1 →
+      ∃ bs, l1.bytes = l0.bytes ++ bs ∧ l1.cursor = l0.cursor + bs.length := by
+    intro l0 i l1 hs
+    simp only [step, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+    obtain ⟨fni, _, fwi, _, _, _, hLf⟩ := hs
+    exact (layoutFunc_append fni _ l0 l1 hLf).2
+  have hSplit := (foldlM_layout_split step hStepApp (List.range ir.funcs.size) {} l rfl hLay).2
+    fi (List.mem_range.mpr hfi)
+  obtain ⟨lPre, lPost, post, hPreLen0, hStepFi, hOutBytes⟩ := hSplit
+  simp only [step, Option.bind_eq_bind, Option.bind_eq_some_iff] at hStepFi
+  obtain ⟨fn', hFn', fw', hFw', _, _, hLf⟩ := hStepFi
+  have hFnEq : fn' = ir.funcs[fi] := Option.some.inj (hFn'.symm.trans (getElem?_pos ir.funcs fi hfi))
+  subst hFnEq
+  have hFwLt : fi < w.funcs.size := by omega
+  have hFwEq : fw' = w.funcs[fi]! := Option.some.inj
+    (hFw'.symm.trans ((getElem?_pos w.funcs fi hFwLt).trans (congrArg some (getElem!_pos w.funcs fi hFwLt).symm)))
+  subst hFwEq
+  obtain ⟨hCurEq, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hPostBytes, _⟩ :=
+    layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
+  dsimp only at hCurEq hEmitBody hTermOpt hPostBytes
+  simp only [Option.bind_eq_some_iff] at hTermOpt
+  obtain ⟨⟨s1, s2⟩, _, _, _, hTermSome⟩ := hTermOpt
+  refine ⟨lPre.bytes, bodyBytes, termBytes, post, s1, s2, ?_, hEmitBody, hSupTerm, hTermSome, ?_⟩
+  · rw [hPreLen0, hCurEq]
+  · rw [hCodeBytes, hOutBytes, hPostBytes]
+    have hDrop : (lPre.bytes ++ X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes).drop lPre.bytes.length =
+        X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes := by
+      simp only [List.append_assoc, List.drop_left]
+    rw [hDrop]
+    simp [List.append_assoc]
+
+/-- Extract the exact 4-byte-aligned byte slice of a single-block entry function from `checkNativeModuleArm64`. -/
+theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : Arm64ModWitness}
+    {fi : Nat} (hfi : fi < ir.funcs.size)
+    {bodySlots : List SinterSlot} {term : SinterSlot}
+    (hcert : checkNativeModuleArm64 ir code w = true)
+    (hBlks : ir.funcs[fi].blocks.size = 1)
+    (hDec : ir.funcs[fi].decodeAllSlots = some (bodySlots ++ [term]))
+    (hStart : ir.funcs[fi].blocks[0]!.startOp = 0)
+    (hEnd : ir.funcs[fi].blocks[0]!.endOp = ir.funcs[fi].numOps)
+    (hLen : bodySlots.length + 1 = ir.funcs[fi].numOps.toNat) :
+    let fn := ir.funcs[fi]
+    let fw := w.funcs[fi]!
+    let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+    ∃ pre bodyBytes termBytes post,
+      pre.length = fw.entryOff ∧
+      fw.entryOff % 4 = 0 ∧
+      (Arm64.emitPrologue fn fw.alloc).length % 4 = 0 ∧
+      emitBodySlotsBytes (Arm64.emitBodySlot? fn fw.alloc offsets) 4
+        (fw.entryOff + (Arm64.emitPrologue fn fw.alloc).length) bodySlots = some bodyBytes ∧
+      slotSupportedNative term = true ∧
+      Arm64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
+        (fw.entryOff + (Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term = some termBytes ∧
+      termBytes.length % 4 = 0 ∧
+      code.data.toList = pre ++ Arm64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
+  obtain ⟨_, hSz, _, _, _, _, ⟨l, hLay, hCodeBytes, _, _⟩, _⟩ :=
+    checkNativeModuleArm64_sound ir code w hcert
+  unfold layoutArm64 at hLay
+  dsimp only at hLay
+  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+  let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
+    let fn ← ir.funcs[i]?
+    let fw ← w.funcs[i]?
+    let a := fw.alloc
+    guard (fn.arity ≤ 7)
+    layoutFunc fn {
+      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
+      prologue := Arm64.emitPrologue fn a, body := Arm64.emitBodySlot? fn a offsets
+      term := fun _ off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl
+      physical := fun
+        | .physGpr p => .gpr (Arm64.physGprOf p)
+        | .physSimd p => .simd (Arm64.physSimdOf p)
+        | .spill s => .stackSlot (Int32.ofInt (Arm64.spillByteOff s : Int))
+        | .spill128 s => .stackSlot (Int32.ofInt (Arm64.spill128ByteOff a.numSpills s : Int))
+        | .erased => .constVal 0 } l
+  have hStepApp : ∀ l0 i l1, step l0 i = some l1 →
+      ∃ bs, l1.bytes = l0.bytes ++ bs ∧ l1.cursor = l0.cursor + bs.length := by
+    intro l0 i l1 hs
+    simp only [step, Option.bind_eq_bind, Option.bind_eq_some_iff] at hs
+    obtain ⟨fni, _, fwi, _, _, _, hLf⟩ := hs
+    exact (layoutFunc_append fni _ l0 l1 hLf).2
+  have hSplit := (foldlM_layout_split step hStepApp (List.range ir.funcs.size) {} l rfl hLay).2
+    fi (List.mem_range.mpr hfi)
+  obtain ⟨lPre, lPost, post, hPreLen0, hStepFi, hOutBytes⟩ := hSplit
+  simp only [step, Option.bind_eq_bind, Option.bind_eq_some_iff] at hStepFi
+  obtain ⟨fn', hFn', fw', hFw', _, _, hLf⟩ := hStepFi
+  have hFnEq : fn' = ir.funcs[fi] := Option.some.inj (hFn'.symm.trans (getElem?_pos ir.funcs fi hfi))
+  subst hFnEq
+  have hFwLt : fi < w.funcs.size := by omega
+  have hFwEq : fw' = w.funcs[fi]! := Option.some.inj
+    (hFw'.symm.trans ((getElem?_pos w.funcs fi hFwLt).trans (congrArg some (getElem!_pos w.funcs fi hFwLt).symm)))
+  subst hFwEq
+  obtain ⟨hCurEq, hEntAl, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hPostBytes, _⟩ :=
+    layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
+  dsimp only at hCurEq hEntAl hProAl hEmitBody hTermOpt hTermAl hPostBytes
+  refine ⟨lPre.bytes, bodyBytes, termBytes, post, ?_, hEntAl, hProAl, hEmitBody, hSupTerm, hTermOpt, hTermAl, ?_⟩
+  · rw [hPreLen0, hCurEq]
+  · rw [hCodeBytes, hOutBytes, hPostBytes]
+    have hDrop : (lPre.bytes ++ Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes).drop lPre.bytes.length =
+        Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes := by
+      simp only [List.append_assoc, List.drop_left]
+    rw [hDrop]
+    simp [List.append_assoc]
+
+#trjitt_verify_axioms layoutX64_singleBlock_slice
+#trjitt_verify_axioms layoutArm64_singleBlock_slice
+
+/-- Single-function exact byte decomposition for `checkNativeModuleX64` (`entryOff = 0`, no pre/post padding). -/
+theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X64ModWitness}
+    {bodySlots : List SinterSlot} {term : SinterSlot}
+    (hcert : checkNativeModuleX64 ir code w = true)
+    (hSz1 : ir.funcs.size = 1)
+    (hBlks : ir.funcs[0]!.blocks.size = 1)
+    (hDec : ir.funcs[0]!.decodeAllSlots = some (bodySlots ++ [term]))
+    (hStart : ir.funcs[0]!.blocks[0]!.startOp = 0)
+    (hEnd : ir.funcs[0]!.blocks[0]!.endOp = ir.funcs[0]!.numOps)
+    (hLen : bodySlots.length + 1 = ir.funcs[0]!.numOps.toNat) :
+    let fn := ir.funcs[0]!
+    let fw := w.funcs[0]!
+    ∃ bodyBytes termBytes s1 s2,
+      fw.entryOff = 0 ∧
+      emitBodySlotsBytes (X64.emitBodySlot? fn fw.alloc #[0]) 1
+        (X64.emitPrologue fn fw.alloc).length bodySlots = some bodyBytes ∧
+      slotSupportedNative term = true ∧
+      X64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
+        ((X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term = some termBytes ∧
+      code.data.toList = X64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes := by
+  obtain ⟨_, hWSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
+  obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
+  have h0Lt : 0 < ir.funcs.size := by omega
+  have hW0Lt : 0 < w.funcs.size := by omega
+  unfold layoutX64 at hLay
+  rw [hSz1] at hLay
+  simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
+             Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hLay
+  obtain ⟨l1, ⟨fn', hFn', fw', hFw', _, _, hLf⟩, hEqL⟩ := hLay
+  cases hEqL
+  have hFnEq : fn' = ir.funcs[0]! := Option.some.inj
+    (hFn'.symm.trans ((getElem?_pos ir.funcs 0 h0Lt).trans (congrArg some (getElem!_pos ir.funcs 0 h0Lt).symm)))
+  have hFwEq : fw' = w.funcs[0]! := Option.some.inj
+    (hFw'.symm.trans ((getElem?_pos w.funcs 0 hW0Lt).trans (congrArg some (getElem!_pos w.funcs 0 hW0Lt).symm)))
+  subst hFnEq; subst hFwEq
+  obtain ⟨hCur0, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hOutBytes, _⟩ :=
+    layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
+  dsimp only at hCur0 hEmitBody hTermOpt hOutBytes
+  have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
+  have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
+    have hwl : w.funcs.toList.length = 1 := by simpa [hSz1] using hWSz
+    cases hwL : w.funcs.toList with
+    | nil => rw [hwL] at hwl; cases hwl
+    | cons x tl =>
+      rw [hwL] at hwl; cases tl with
+      | cons _ _ => cases hwl
+      | nil =>
+        have hx : x = w.funcs[0]! := by rw [getElem!_pos w.funcs 0 hW0Lt, ← Array.getElem_toList]; simp [hwL]
+        simp [hx, hEnt0]
+  rw [hOffsEq, hEnt0, Nat.zero_add] at hEmitBody hTermOpt
+  simp only [Option.bind_eq_some_iff] at hTermOpt
+  obtain ⟨⟨s1, s2⟩, _, _, _, hTermSome⟩ := hTermOpt
+  refine ⟨bodyBytes, termBytes, s1, s2, hEnt0, hEmitBody, hSupTerm, hTermSome, ?_⟩
+  rw [hCodeBytes, hOutBytes]
+  simp [NativeLayout.bytes]
+
+/-- Single-function exact 4-byte-aligned byte decomposition for `checkNativeModuleArm64` (`entryOff = 0`, no pre/post padding). -/
+theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : Arm64ModWitness}
+    {bodySlots : List SinterSlot} {term : SinterSlot}
+    (hcert : checkNativeModuleArm64 ir code w = true)
+    (hSz1 : ir.funcs.size = 1)
+    (hBlks : ir.funcs[0]!.blocks.size = 1)
+    (hDec : ir.funcs[0]!.decodeAllSlots = some (bodySlots ++ [term]))
+    (hStart : ir.funcs[0]!.blocks[0]!.startOp = 0)
+    (hEnd : ir.funcs[0]!.blocks[0]!.endOp = ir.funcs[0]!.numOps)
+    (hLen : bodySlots.length + 1 = ir.funcs[0]!.numOps.toNat) :
+    let fn := ir.funcs[0]!
+    let fw := w.funcs[0]!
+    ∃ bodyBytes termBytes,
+      fw.entryOff = 0 ∧
+      (Arm64.emitPrologue fn fw.alloc).length % 4 = 0 ∧
+      emitBodySlotsBytes (Arm64.emitBodySlot? fn fw.alloc #[0]) 4
+        (Arm64.emitPrologue fn fw.alloc).length bodySlots = some bodyBytes ∧
+      slotSupportedNative term = true ∧
+      Arm64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
+        ((Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term = some termBytes ∧
+      termBytes.length % 4 = 0 ∧
+      code.data.toList = Arm64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes := by
+  obtain ⟨_, hWSz, _, _, _, _, ⟨l, hLay, hCodeBytes, _, _⟩, _⟩ :=
+    checkNativeModuleArm64_sound ir code w hcert
+  have h0Lt : 0 < ir.funcs.size := by omega
+  have hW0Lt : 0 < w.funcs.size := by omega
+  unfold layoutArm64 at hLay
+  rw [hSz1] at hLay
+  simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
+             Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at hLay
+  obtain ⟨l1, ⟨fn', hFn', fw', hFw', _, _, hLf⟩, hEqL⟩ := hLay
+  cases hEqL
+  have hFnEq : fn' = ir.funcs[0]! := Option.some.inj
+    (hFn'.symm.trans ((getElem?_pos ir.funcs 0 h0Lt).trans (congrArg some (getElem!_pos ir.funcs 0 h0Lt).symm)))
+  have hFwEq : fw' = w.funcs[0]! := Option.some.inj
+    (hFw'.symm.trans ((getElem?_pos w.funcs 0 hW0Lt).trans (congrArg some (getElem!_pos w.funcs 0 hW0Lt).symm)))
+  subst hFnEq; subst hFwEq
+  obtain ⟨hCur0, _, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hOutBytes, _⟩ :=
+    layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
+  dsimp only at hCur0 hProAl hEmitBody hTermOpt hTermAl hOutBytes
+  have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
+  have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
+    have hwl : w.funcs.toList.length = 1 := by simpa [hSz1] using hWSz
+    cases hwL : w.funcs.toList with
+    | nil => rw [hwL] at hwl; cases hwl
+    | cons x tl =>
+      rw [hwL] at hwl; cases tl with
+      | cons _ _ => cases hwl
+      | nil =>
+        have hx : x = w.funcs[0]! := by rw [getElem!_pos w.funcs 0 hW0Lt, ← Array.getElem_toList]; simp [hwL]
+        simp [hx, hEnt0]
+  rw [hOffsEq, hEnt0, Nat.zero_add] at hEmitBody hTermOpt
+  refine ⟨bodyBytes, termBytes, hEnt0, hProAl, hEmitBody, hSupTerm, hTermOpt, hTermAl, ?_⟩
+  rw [hCodeBytes, hOutBytes]
+  simp [NativeLayout.bytes]
+
+#trjitt_verify_axioms layoutX64_singleFunc_exact
+#trjitt_verify_axioms layoutArm64_singleFunc_exact
+
 /-! ## 6. Concrete Kernel-Evaluated Binary Certificates & `#tooth` Refusal Witnesses -/
 
 set_option maxRecDepth 65536 in
@@ -486,6 +1329,88 @@ theorem tooth_spill_refused :
     checkAllocNonAliasing sampleFinalizeFunc
       { forgedErasedPlan with locs := #[.spill 0, .erased, .spill 0] } 10 = false := rfl
 
+/-- `#tooth` (Probe 2b): `.aluImm .udiv64` / `.zext8` / `.ctz64` are refused by both native
+    emitters and both native certificate checkers (no silent fallback to `ADD64`). -/
+def unsupportedAluImmFunc (op : AluOp) : SinterFunc :=
+  SinterFunc.ofSlots "bad_alu_imm" 1 .i64
+    #[.i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.aluImm op 2 0 7, .ret .i64 2 1]
+    #[0]
+
+def forgedUdivImmPlan : AllocPlan :=
+  { numPhysUsed := 2, numSimdUsed := 0, numSpills := 0, numSpill128 := 0,
+    locs := #[.physGpr 0, .erased, .physGpr 1], liveAtObs := [] }
+
+theorem tooth_aluImm_udiv64_refused :
+    let fn := unsupportedAluImmFunc .udiv64
+    let mod : SinterModule := { funcs := #[fn], entryFunc := 0 }
+    let proX := X64.emitPrologue fn forgedUdivImmPlan
+    let retX := X64.emitTermSlot fn forgedUdivImmPlan #[0] #[proX.length] proX.length false false (.ret .i64 2 1)
+    let witX : X64.X64ModWitness :=
+      { funcs := #[{ alloc := forgedUdivImmPlan, entryOff := 0, blkOffs := #[proX.length], shortFlags := #[(false, false)] }],
+        observeTable := #[] }
+    let proA := Arm64.emitPrologue fn forgedUdivImmPlan
+    let retA := Arm64.emitTermSlot fn forgedUdivImmPlan #[0] #[proA.length] proA.length (.ret .i64 2 1)
+    let witA : Arm64.Arm64ModWitness :=
+      { funcs := #[{ alloc := forgedUdivImmPlan, entryOff := 0, blkOffs := #[proA.length] }],
+        observeTable := #[] }
+    checkModuleWf mod = true ∧
+    X64.emitModuleX64 mod = none ∧
+    Arm64.emitModuleArm64 mod = none ∧
+    checkNativeModuleX64 mod (ByteArray.mk { toList := proX ++ retX }) witX = false ∧
+    checkNativeModuleArm64 mod (ByteArray.mk { toList := proA ++ retA }) witA = false ∧
+    X64.emitModuleX64 { funcs := #[unsupportedAluImmFunc .zext8], entryFunc := 0 } = none ∧
+    Arm64.emitModuleArm64 { funcs := #[unsupportedAluImmFunc .ctz64], entryFunc := 0 } = none := by
+  decide +kernel
+
+/-- `#tooth` (Probe 2a): unlowered abstract-heap `.shapeGuard`/`.shapeLoad`/`.shapeStore`
+    slots are refused by both emitters and both checkers (no silent 0-byte acceptance). -/
+def unloweredShapeFunc : SinterFunc :=
+  SinterFunc.ofSlots "unlowered_shape" 1 .i64
+    #[.i64, .tok, .shapeGuard, .i64, .tok]
+    #[{ startOp := 0, endOp := 4, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.shapeGuard 2 0 1 7, .shapeLoad 3 0 2 1 0, .shapeStore 4 0 3 2 1 0, .ret .i64 3 4]
+    #[0]
+
+theorem tooth_unlowered_shape_slots_refused :
+    let mod : SinterModule := { funcs := #[unloweredShapeFunc], entryFunc := 0 }
+    let plan := linearScanAlloc unloweredShapeFunc 10
+    let proX := X64.emitPrologue unloweredShapeFunc plan
+    let retX := X64.emitTermSlot unloweredShapeFunc plan #[0] #[proX.length] proX.length false false (.ret .i64 3 4)
+    let witX : X64.X64ModWitness :=
+      { funcs := #[{ alloc := plan, entryOff := 0, blkOffs := #[proX.length], shortFlags := #[(false, false)] }],
+        observeTable := #[] }
+    let planA := linearScanAlloc unloweredShapeFunc 16 16
+    let proA := Arm64.emitPrologue unloweredShapeFunc planA
+    let retA := Arm64.emitTermSlot unloweredShapeFunc planA #[0] #[proA.length] proA.length (.ret .i64 3 4)
+    let witA : Arm64.Arm64ModWitness :=
+      { funcs := #[{ alloc := planA, entryOff := 0, blkOffs := #[proA.length] }],
+        observeTable := #[] }
+    checkModuleWf mod = true ∧
+    X64.emitModuleX64 mod = none ∧
+    Arm64.emitModuleArm64 mod = none ∧
+    checkNativeModuleX64 mod (ByteArray.mk { toList := proX ++ retX }) witX = false ∧
+    checkNativeModuleArm64 mod (ByteArray.mk { toList := proA ++ retA }) witA = false := by
+  decide +kernel
+
+/-- `#tooth` (Round 3 B.3): a dead `i64` `slotDefs` register assigned to a SIMD register bank
+    (`.physSimd 0`) is rejected by `checkAllocNonAliasing`. -/
+def deadDefFunc : SinterFunc :=
+  SinterFunc.ofSlots "dead_def" 1 .i64
+    #[.i64, .tok, .i64]
+    #[{ startOp := 0, endOp := 2, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.const64 .i64 2 99, .ret .i64 0 1]
+    #[0]
+
+theorem tooth_dead_def_wrong_bank_refused :
+    let badPlan : AllocPlan :=
+      { numPhysUsed := 1, numSimdUsed := 1, numSpills := 0, numSpill128 := 0,
+        locs := #[.physGpr 0, .erased, .physSimd 0], liveAtObs := [] }
+    checkModuleWf { funcs := #[deadDefFunc], entryFunc := 0 } = true ∧
+    checkAllocNonAliasing deadDefFunc badPlan 10 = false := by
+  decide +kernel
+
 #trjitt_verify_axioms tooth_erased_refused
 #trjitt_verify_axioms tooth_aliased_refused
 #trjitt_verify_axioms tooth_scratch_refused
@@ -493,6 +1418,9 @@ theorem tooth_spill_refused :
 #trjitt_verify_axioms tooth_arm_observation_map_refused
 #trjitt_verify_axioms tooth_wrong_bank_refused
 #trjitt_verify_axioms tooth_spill_refused
+#trjitt_verify_axioms tooth_aluImm_udiv64_refused
+#trjitt_verify_axioms tooth_unlowered_shape_slots_refused
+#trjitt_verify_axioms tooth_dead_def_wrong_bank_refused
 
 end NativeTests
 end Sinter.Cert
