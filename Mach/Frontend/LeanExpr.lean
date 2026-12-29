@@ -224,45 +224,56 @@ def checkProofConeAxiomFree : Nat → KEnv → List KName → List KName → Boo
       | some (.indBlock ..) | some (.auxRec ..) | some (.quotDecl ..) =>
         checkProofConeAxiomFree fuel env seen' rest
 
-/-- **Proof-Gated `@[csimp]` Rule Validator (`verifyCsimpRule`):**
-    Accepts `srcConst ↦ targetConst` justified by `proofThm` **if and only if**:
-    1. `proofThm` is an actual `KDecl.thm` (NEVER an `axiomDecl` or missing constant!) in `env`,
-    2. Both `srcConst` and `targetConst` exist in `env`,
-    3. `stripForalls thmType` has the exact shape `@Eq ty lhs rhs` where `(head(lhs), head(rhs))`
-       equals `(srcConst, targetConst)` (or symmetric `(targetConst, srcConst)`), and
-    4. `thmValue`'s transitive constant cone in `env` contains zero custom axioms and zero bodyless opaques! -/
+/-- Recover the universe telescope of the particular constant, including
+    members of an inductive block. Only monomorphic builtins can omit it. -/
+private def csimpLevelParams? (env : KEnv) (nm : KName) : Option (List KName) :=
+  match env.findDecl? nm with
+  | some (.defn _ ps ..) | some (.thm _ ps ..) | some (.opaqueDecl _ ps ..)
+  | some (.axiomDecl _ ps ..) | some (.quotDecl _ ps ..) => some ps
+  | some (.auxRec rv) => some rv.levelParams
+  | some (.indBlock ts cs rs) =>
+    ((ts.find? (·.name == nm)).map (·.levelParams)) <|>
+    ((cs.find? (·.name == nm)).map (·.levelParams)) <|>
+    ((rs.find? (·.name == nm)).map (·.levelParams))
+  | none =>
+    match lookupBuiltinByName? nm with
+    | none | some .arrayEmpty | some .arrayPush | some .arrayGet | some .arraySet | some .arraySize => none
+    | some _ => some []
+
+/-- A global rewrite needs an unconditional theorem `@Eq α src target` on
+    bare constants, generic in exactly the declared universes. Check the
+    proof's dependency cone after validating the statement. -/
 def verifyCsimpRule (env : KEnv) (rule : KCsimpRule) : Except EraseError (KName × KName) := do
-  if (env.findDecl? rule.srcConst).isNone && (lookupBuiltinByName? rule.srcConst).isNone then
+  let some srcParams := csimpLevelParams? env rule.srcConst |
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "source constant not declared")
-  if (env.findDecl? rule.targetConst).isNone && (lookupBuiltinByName? rule.targetConst).isNone then
+  let some dstParams := csimpLevelParams? env rule.targetConst |
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "target constant not declared")
   match env.findDecl? rule.proofThm with
   | none =>
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "proof theorem missing from environment")
   | some (.axiomDecl ..) =>
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "axiom cannot justify @[csimp]; checked theorem required")
-  | some (.thm _ _ thmTy thmVal) =>
-    let concl := stripForalls thmTy
-    let (hd, args) := concl.getAppFnArgs
-    match hd, args with
-    | .const eqNm _, [_, lhs, rhs] =>
-      if eqNm.toString != "Eq" then
+  | some (.thm _ thmParams thmTy thmVal) =>
+    match thmTy.getAppFnArgs with
+    | (.const eqNm [_], [_, lhs, rhs]) =>
+      if eqNm != KName.mkSimple "Eq" then
         throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "conclusion is not @Eq")
-      match extractHeadConst? lhs, extractHeadConst? rhs with
-      | some lNm, some rNm =>
-        let matchesDir :=
-          (lNm == rule.srcConst && rNm == rule.targetConst) ||
-          (lNm == rule.targetConst && rNm == rule.srcConst)
-        if !matchesDir then
+      match lhs, rhs with
+      | .const lNm us, .const rNm vs =>
+        if lNm != rule.srcConst || rNm != rule.targetConst then
           throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm
-            s!"@Eq relates ({lNm}, {rNm}), not ({rule.srcConst}, {rule.targetConst})")
+            s!"expected @Eq _ {rule.srcConst} {rule.targetConst}, got @Eq _ {lNm} {rNm}")
+        if srcParams != dstParams || thmParams != srcParams || us != vs ||
+            us != thmParams.map KLevel.param then
+          throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm
+            "expected matching universe parameters and generic instantiations")
         if !checkProofConeAxiomFree 256 env [] (exprUsedConsts thmTy ++ exprUsedConsts thmVal) then
           throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm
             "proof cone depends on unpermitted axiom or bodyless opaque")
         return (rule.srcConst, rule.targetConst)
       | _, _ =>
-        throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "cannot extract head constants of @Eq")
-    | _, _ =>
+        throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "expected bare constants in @Eq")
+    | _ =>
       throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "theorem type is not 3-argument @Eq")
   | some _ =>
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "proof entry is not a theorem declaration")
@@ -767,13 +778,33 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
       if isPropInductive env cv.induct then
         return ← k (.scalar 0)
       let fieldExprs := args.drop cv.numParams
+      let ctorMask := (paramErasureMask env cv.type).drop cv.numParams
+      let erasedFieldExprs := (List.range fieldExprs.length).map fun i =>
+        if ctorMask[i]?.getD false then KExpr.sort .zero else fieldExprs[i]!
+      let missing := cv.numParams + cv.numFields - args.length
+      if missing > 0 then
+        -- Eta-expand as one PAP. Evaluate supplied fields once in their
+        -- original scope. Missing parameters precede the remaining fields
+        -- and are ignored by the saturated constructor, as usual.
+        return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun captured => do
+          let sid ← freshSynthId
+          let arity := captured.length + missing
+          let params ← (List.range arity).mapM (fun _ => freshVar)
+          -- The last numFields binders are the fields in declaration order.
+          -- Reuse saturated lowering for erased fields and scalar constructors.
+          let fullArgs := List.replicate cv.numParams (KExpr.sort .zero) ++
+            (List.range cv.numFields).reverse.map KExpr.bvar
+          let body ← lowerConstApp fuel' (params.reverse.map LocalBind.runtime) [] nm fullArgs
+            (fun a => pure (.ret a))
+          let idx := (← get).outFuncs.size
+          let decl : AnfFunDecl := { name := s!"_ctor_{sid}", params := params.map (·, .owned),
+                                     body, nextFreshId := (← get).nextVar + 16 }
+          modify fun s => { s with outFuncs := s.outFuncs.push decl }
+          bindRhs (.mkPap idx arity captured) k
       if fieldExprs.length == cv.numFields then
         if cv.numFields == 0 then
           return ← k (.scalar cv.cidx.toUInt64)
         else
-          let ctorMask := (paramErasureMask env cv.type).drop cv.numParams
-          let erasedFieldExprs := (List.range fieldExprs.length).map fun i =>
-            if ctorMask[i]?.getD false then KExpr.sort .zero else fieldExprs[i]!
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun fAtoms =>
             bindRhs (.ctorBox cv.cidx.toUInt16 fAtoms) k
     if s == "Nat.rec" || s == "Nat.brecOn" then
@@ -1690,5 +1721,56 @@ theorem tooth_custom_axiom_opaque_extern_refused :
 #trjitt_verify_axioms tooth_unproved_csimp_axiom_smuggle_refused
 #trjitt_verify_axioms tooth_classical_choice_refused
 #trjitt_verify_axioms tooth_custom_axiom_opaque_extern_refused
+
+/-- Probe 7a. The functions coincide at zero but disagree at 99. -/
+private def csimpBypassEnv : KEnv :=
+  let natTy := KExpr.const (KName.mkSimple "Nat") []
+  let fnTy  := KExpr.forallE (KName.mkSimple "n") natTy natTy
+  let fVal  := KExpr.lam (KName.mkSimple "n") natTy
+                 (KExpr.mkApps (.const (KName.mkStr2 "Nat" "add") []) [.bvar 0, .lit (.natVal 1)])
+  let gVal  := KExpr.lam (KName.mkSimple "n") natTy (.lit (.natVal 1))
+  let eqStmt := KExpr.mkApps (.const (KName.mkSimple "Eq") [.succ .zero])
+    [natTy,
+     .app (.const (KName.mkSimple "f") []) (.lit (.natVal 0)),
+     .app (.const (KName.mkSimple "g") []) (.lit (.natVal 0))]
+  let eqPf := KExpr.mkApps (.const (KName.mkStr2 "Eq" "refl") [.succ .zero]) [natTy, .lit (.natVal 1)]
+  let entryVal := .app (.const (KName.mkSimple "f") []) (.lit (.natVal 99))
+  { decls := [
+      .defn (KName.mkSimple "f") [] fnTy fVal none,
+      .defn (KName.mkSimple "g") [] fnTy gVal none,
+      .thm  (KName.mkSimple "f0_eq_g0") [] eqStmt eqPf,
+      .defn (KName.mkSimple "callF99") [] natTy entryVal none ],
+    csimpRules := [{ srcConst := KName.mkSimple "f", targetConst := KName.mkSimple "g", proofThm := KName.mkSimple "f0_eq_g0" }] }
+
+theorem tooth_pointwise_eq_csimp_refused :
+    compileKernelToAnf csimpBypassEnv (KName.mkSimple "callF99") 64 =
+      .error (.unprovedCsimp (KName.mkSimple "f") (KName.mkSimple "g")
+        (KName.mkSimple "f0_eq_g0") "expected bare constants in @Eq") := rfl
+
+#trjitt_verify_axioms tooth_pointwise_eq_csimp_refused
+
+/-- Probe 7c. A partially applied two-field constructor returns a closure. -/
+private def partialCtorEnv : KEnv :=
+  let natTy := KExpr.const (KName.mkSimple "Nat") []
+  let pairNm := KName.mkSimple "Pair"
+  let mkNm := KName.mkStr2 "Pair" "mk"
+  let ind : KIndTypeVal := {
+    name := pairNm, levelParams := [], type := .sort (.succ .zero),
+    all := [pairNm], ctors := [mkNm], numParams := 0, numIndices := 0 }
+  let ctor : KCtorVal := {
+    name := mkNm, levelParams := [],
+    type := .forallE (KName.mkSimple "a") natTy (.forallE (KName.mkSimple "b") natTy (.const pairNm [])),
+    induct := pairNm, cidx := 0, numParams := 0, numFields := 2 }
+  let defVal := .app (.const mkNm []) (.lit (.natVal 42))
+  { decls := [
+      .indBlock [ind] [ctor] [],
+      .defn (KName.mkSimple "partialPair") [] (.forallE (KName.mkSimple "b") natTy (.const pairNm [])) defVal none ] }
+
+theorem partialPair_applied_to_10 :
+    (match compileKernelToAnf partialCtorEnv (KName.mkSimple "partialPair") 64 with
+     | .ok (m, _) => (evalPureModule 16 m []).bind fun v => evalPureApply 16 m.funcs v [.scalar 10]
+     | .error _ => none) = some (.ctor 0 [.scalar 42, .scalar 10]) := rfl
+
+#trjitt_verify_axioms partialPair_applied_to_10
 
 end Mach.Frontend

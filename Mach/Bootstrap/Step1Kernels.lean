@@ -324,6 +324,24 @@ end BuildM
 
 /-! ## 3. Procedure 0: Fused sBPF Verifier + 16-B Slot Lowerer in `MachSSA` -/
 
+open BuildM in
+private def jumpFallthrough (raw target pcPlus1 : VReg) : BuildM VReg := do
+  -- JA has just one successor. A conditional backedge to entry still splits the block.
+  let isCond ← cmp .ne (← aluI .and64 raw 0xFF) (← constI64 0x05)
+  sel isCond pcPlus1 target
+
+open BuildM in
+private def markLeaders (nSlots entryPc target fallthrough : VReg) : BuildM Unit := do
+  -- Entry was marked in block 0, so it doubles as a no-op for absent leaders.
+  -- SHL64 masks the shift count to the low six bits.
+  let mark (idx : VReg) : BuildM Unit := do
+    let atPc ← sel (← cmp .ult idx nSlots) idx entryPc
+    let byteOff ← aluI .shl64 (← aluI .lshr64 atPc 6) 3
+    let bit ← alu .shl64 (← constI64 1) atPc
+    store .w64 2 byteOff (← alu .or64 (← load .w64 true 2 byteOff) bit)
+  mark target
+  mark fallthrough
+
 set_option maxRecDepth 65536 in
 open BuildM in
 /-- `mach_sbpf_verify_lower(nSlots, verFlags, entryPc)`:
@@ -461,7 +479,8 @@ def machSbpfVerifyLowerFunc : MachFunc :=
     let jmpTgtOpc ← load .w8 true 0 (← aluI .shl64 jmpDest 3)
     let jmpNotMid ← cmp .ne jmpTgtOpc (← constI64 0)
     let jmpAllOk  ← alu .and64 (← alu .and64 jBaseOk jmpInBnd) jmpNotMid
-    endBr bNext [jmpAllOk, jmpDest, jPc1, fl]
+    let ftIdx     ← jumpFallthrough jRaw jmpDest jPc1
+    endBr bNext [jmpAllOk, jmpDest, ftIdx, jPc1, fl]
 
     -- Block 9: For shift classes 9 and 10 the exclusive bounds are 32
     -- and 64. Both operands of the subtraction fit comfortably in 64 bits.
@@ -510,7 +529,7 @@ def machSbpfVerifyLowerFunc : MachFunc :=
     let newCallFl ← sel srcEq1 callFl1 (← sel srcEq0 callFl2 (← sel isStat callFl1 callFl2))
     let callOk  ← alu .and64 baseOkC (← sel srcEq1 intOk cOne)
     let markTgt ← sel (← alu .and64 srcEq1 cInBnd) callDst cPc1
-    endBrCond isCall bNext [callOk, markTgt, cPc1, newCallFl] bWide [cRaw, cKind, cPc1, baseOkC]
+    endBrCond isCall bNext [callOk, markTgt, cPc1, cPc1, newCallFl] bWide [cRaw, cKind, cPc1, baseOkC]
 
     -- Block 12: Test `kind == 8 (LDDW wide)` BEFORE writing wide slot!
     let (_, wParams) ← beginBlock [.i64, .i64, .i64, .i64]
@@ -531,7 +550,7 @@ def machSbpfVerifyLowerFunc : MachFunc :=
     let wOutOff ← aluI .shl64 pc 4
     store .w64 3 wOutOff (← aluI .or64 wDstSh 6) 0
     store .w64 3 wOutOff (← alu .or64 (← aluI .lshr64 wdRaw 32) wHiTop) 8
-    endBr bNext [wideOk, entryPc, pcPlus2, fl]
+    endBr bNext [wideOk, entryPc, entryPc, pcPlus2, fl]
 
     -- Block 14: Remaining classes (`2=callx, 4=endian, 11=exit`)
     let (_, mParams) ← beginBlock [.i64, .i64, .i64, .i64]
@@ -556,22 +575,13 @@ def machSbpfVerifyLowerFunc : MachFunc :=
     let flCx    ← aluI .or64 fl 5
     let miscFl  ← sel isCallx flCx fl
     let leadNext ← sel (← alu .or64 isCallx isExit) mPc1 entryPc
-    endBr bNext [miscOk, leadNext, mPc1, miscFl]
+    endBr bNext [miscOk, leadNext, leadNext, mPc1, miscFl]
 
-    -- Block 15: Leader-setter + next-PC step `(okFlag, tgt1, nextPc, nextFl)`
-    let (_, nParams) ← beginBlock [.i64, .i64, .i64, .i64]
-    let okFlag := nParams[0]!; let tgt1 := nParams[1]!; let nextPc := nParams[2]!; let nextFl := nParams[3]!
-    -- The entry bit was set in block 0, so marking it again is a no-op.
-    -- SHL64 already masks the shift count to the low six bits.
-    let markLeader (atPc : VReg) : BuildM Unit := do
-      let byteOff ← aluI .shl64 (← aluI .lshr64 atPc 6) 3
-      let bit ← alu .shl64 (← constI64 1) atPc
-      store .w64 2 byteOff (← alu .or64 (← load .w64 true 2 byteOff) bit)
-    let t1In   ← cmp .ult tgt1 nSlots
-    markLeader (← sel t1In tgt1 entryPc)
-    let npIn   ← cmp .ult nextPc nSlots
-    let setNp  ← alu .and64 npIn (← cmp .ne tgt1 entryPc)
-    markLeader (← sel setNp nextPc entryPc)
+    -- Block 15: Bound each leader independently of the scan cursor and the other leader.
+    let (_, nParams) ← beginBlock [.i64, .i64, .i64, .i64, .i64]
+    let okFlag := nParams[0]!; let tgt1 := nParams[1]!; let ftIdx := nParams[2]!
+    let nextPc := nParams[3]!; let nextFl := nParams[4]!
+    markLeaders nSlots entryPc tgt1 ftIdx
     endBrCond okFlag bHdr [nextPc, nextFl] bReject []
 
     -- Block 16: Accept — return `(nSlots << 8) | fl`
@@ -584,6 +594,30 @@ def machSbpfVerifyLowerFunc : MachFunc :=
     let _ ← beginBlock []
     let errCode ← constI64 0xFFFFFFFFFFFFFFFF
     endRet errCode
+
+open BuildM in
+/-- Execute the two leader operations from blocks 8 and 15 with entry and target at zero. -/
+private def backedgeLeaders (raw : UInt64) : Option UInt64 :=
+  let fn := buildFunc "backedge" 0 do
+    let _ ← beginBlock []
+    let entry ← constI64 0
+    let next ← constI64 1
+    let ft ← jumpFallthrough (← constI64 raw) entry next
+    markLeaders (← constI64 2) entry entry ft
+    endRet (← load .w64 true 2 entry)
+  let view : ArenaView := { basePtr := 0, maskPow2Minus1 := 7, byteLen := 8,
+                            bytes := ByteArray.mk (#[1] ++ Array.replicate 23 0) }
+  match evalModule 40 { funcs := #[fn], entryFunc := 0 } [] #[view, view, view] with
+  | some (.returned word _ _) => some word
+  | _ => none
+
+set_option maxRecDepth 16384 in
+/-- Probe 4. `jeq r1, 0, -1` splits off the exit at slot 1. `ja -1` has no fallthrough. -/
+theorem tooth_entry_backedge_marks_fallthrough :
+    backedgeLeaders 0xffff0115 = some 0b0011 ∧ backedgeLeaders 0xffff0005 = some 0b0001 :=
+  ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms tooth_entry_backedge_marks_fallthrough
 
 /-! ## 4. Procedure 1: `MachSSA`'s Own Flat x86-64 Machine-Code Emitter Kernel in `MachSSA` -/
 

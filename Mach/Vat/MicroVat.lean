@@ -212,13 +212,26 @@ def wf (b : MembraneBank) : Bool :=
   b.ancMask.size == 64 &&
   (List.range 64).all fun i => ((b.ancMask[i]! &&& (1 <<< i.toUInt64)) != 0)
 
-/-- Derive child membrane `childId` wrapped inside `parentId` (and optional channel membrane `viaId`,
-    covering 3-party `WormholeHandoff`!). -/
+/-- Scan the fixed bank without allocating a list. Skip the slot's own singleton. -/
+private def referenced (masks : Array UInt64) (bit : UInt64) : Nat → Bool
+  | 0 => false
+  | i + 1 =>
+    let mask := masks[i]!
+    (mask != bit && (mask &&& bit) != 0) || referenced masks bit i
+
+/-- A fresh slot is a non-root singleton that no other membrane depends on.
+    A parent or channel can still have its initial singleton mask, so also
+    check references before changing its ancestry. Revocation is permanent. -/
 def deriveChild (b : MembraneBank) (childId parentId viaId : UInt8) : Option MembraneBank :=
   if h : childId.toNat < b.ancMask.size ∧ parentId.toNat < b.ancMask.size ∧ viaId.toNat < b.ancMask.size then
-    let merged := (1 <<< childId.toUInt64) ||| (b.ancMask[parentId.toNat]'h.2.1) ||| (b.ancMask[viaId.toNat]'h.2.2)
-    if (merged &&& b.revokedMask) == 0 then
-      some { b with ancMask := b.ancMask.set! childId.toNat merged }
+    let bit : UInt64 := 1 <<< childId.toUInt64
+    let inherited := b.ancMask[parentId.toNat]'h.2.1 ||| b.ancMask[viaId.toNat]'h.2.2
+    let merged := bit ||| inherited
+    if b.ancMask[childId.toNat]'h.1 != bit then none
+    else if merged != bit && b.ancMask.size == 64 && childId != 0 &&
+        (inherited &&& bit) == 0 && (merged &&& b.revokedMask) == 0 &&
+        !referenced b.ancMask bit b.ancMask.size then
+      some { b with ancMask := b.ancMask.set childId.toNat merged h.1 }
     else none
   else none
 
@@ -365,6 +378,36 @@ theorem tooth_revoked_ancestor_membrane_cap_refused :
       validateCapAccess (bank1.revoke 1) sampleSoa1 rightRead sampleCapLive = .error .membraneRevoked :=
   ⟨_, rfl, rfl, rfl⟩
 
+/-- Probe 8b. Reparenting the child or its already active parent must fail. -/
+theorem tooth_rederive_existing_membrane_refused :
+    ∃ b, MembraneBank.init64.deriveChild 2 1 0 = some b ∧
+      b.deriveChild 2 0 0 = none ∧ b.deriveChild 1 0 0 = none ∧
+      validateCapAccess (b.revoke 1) sampleSoa1 rightRead sampleCapLive = .error .membraneRevoked :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+theorem tooth_root_and_revoked_membranes_refused :
+    MembraneBank.init64.deriveChild 0 1 2 = none ∧
+    (MembraneBank.init64.revoke 2).deriveChild 2 1 0 = none ∧
+    MembraneBank.init64.deriveChild 2 2 0 = none := ⟨rfl, rfl, rfl⟩
+
+/-- Once assigned, a child cannot be derived again under any parent or channel. -/
+theorem MembraneBank.deriveChild_once (b b' : MembraneBank) (child parent via p v : UInt8)
+    (h : b.deriveChild child parent via = some b') :
+    b'.deriveChild child p v = none := by
+  unfold deriveChild at h
+  split at h <;> try contradiction
+  dsimp only at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  rename_i guard
+  simp only [Bool.and_eq_true, bne_iff_ne] at guard
+  have hUsed := guard.1.1.1.1.1
+  cases h
+  unfold deriveChild
+  split
+  · simp [hUsed]
+  · rfl
+
 /-- Attempting to delegate `rightMutateTree` from a handle lacking `rightMutateTree` is refused (`#tooth` #3)! -/
 theorem tooth_escalated_rights_delegation_refused :
     delegateCapHandle MembraneBank.init64 sampleSoa1 sampleCapLive (rightRead ||| rightMutateTree) =
@@ -372,6 +415,9 @@ theorem tooth_escalated_rights_delegation_refused :
 
 #trjitt_verify_axioms tooth_stale_generation_cap_refused
 #trjitt_verify_axioms tooth_revoked_ancestor_membrane_cap_refused
+#trjitt_verify_axioms tooth_rederive_existing_membrane_refused
+#trjitt_verify_axioms tooth_root_and_revoked_membranes_refused
+#trjitt_verify_axioms MembraneBank.deriveChild_once
 #trjitt_verify_axioms tooth_escalated_rights_delegation_refused
 
 /-! ## 3. `Slot` Fine-Grained Dependency Bitsets (`moved_pin_blocks` → `ObservePt` OSR Deopt) -/
@@ -592,10 +638,22 @@ def buildUpgradedMicroVat (M : VatSchemaMorphism) (v : MicroVat) : MicroVat :=
     knownFields := newKnown
     caveats     := newCaveats }
 
-/-- Apply a verified live schema morphism to `v : MicroVat`, refusing if budget `< 50 KB` or
-    polarized schema/caveat laws fail. -/
+/-- Check coverage against the live vat. The morphism alone can omit a field
+    from both its source list and its dispositions. Duplicate live keys would
+    also lose values because the builder looks up only the first match. -/
+def checkVatSchemaUpgrade (M : VatSchemaMorphism) (v : MicroVat) : Bool :=
+  checkVatSchemaMorphism M && checkVatCaveatsPreserved M v.caveats.toList &&
+  match M.polarity with
+  | .positiveData => true
+  | .negativeAuthority =>
+    let ids := v.knownFields.toList.map Prod.fst
+    nodupU32 ids && ids.all fun id => M.dispositions.any fun
+      | .mapped src _ _ => src == id
+      | .dropped .. => false
+
+/-- Require the live schema checks and the upgraded vat's memory budget. -/
 def applyLiveVatUpgrade (M : VatSchemaMorphism) (v : MicroVat) : Option MicroVat :=
-  if checkVatSchemaMorphism M && checkVatCaveatsPreserved M v.caveats.toList then
+  if checkVatSchemaUpgrade M v then
     let upgraded := buildUpgradedMicroVat M v
     if upgraded.withinBudget then some upgraded else none
   else none
@@ -625,13 +683,13 @@ theorem liveVatUpgrade_polarized_sound (M : VatSchemaMorphism) (v v' : MicroVat)
         ∃ tr ∈ M.caveatTranslations, ∃ dc ∈ v'.caveats.toList,
           tr.1 = c.caveatId ∧ tr.2.1 = dc.caveatId ∧ tr.2.2 = true ∧ dc.mustUnderstand = true)) := by
   unfold applyLiveVatUpgrade at hUp
-  by_cases hGate : (checkVatSchemaMorphism M && checkVatCaveatsPreserved M v.caveats.toList)
+  by_cases hGate : checkVatSchemaUpgrade M v
   · simp only [hGate, ↓reduceIte] at hUp
     by_cases hBud : (buildUpgradedMicroVat M v).withinBudget
     · simp only [hBud, ↓reduceIte, Option.some.injEq] at hUp
       subst hUp
-      simp only [Bool.and_eq_true] at hGate
-      rcases hGate with ⟨hSm, hCav⟩
+      simp only [checkVatSchemaUpgrade, Bool.and_eq_true] at hGate
+      rcases hGate with ⟨⟨hSm, hCav⟩, _⟩
       unfold checkVatSchemaMorphism at hSm
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hSm
       rcases hSm with ⟨⟨⟨⟨hLin, _⟩, _⟩, hSum⟩, hPolBranch⟩
@@ -697,7 +755,33 @@ theorem sampleMicroVat_budget_and_upgrade_ok :
 theorem tooth_negativeAuthority_caveat_downgrade_refused :
     applyLiveVatUpgrade sampleBadDropCaveatUpgrade sampleMicroVat = none := rfl
 
+/-- Probe 8a. Even a structurally valid, caveat-preserving morphism cannot
+    omit field 10 by declaring an empty source schema. -/
+theorem tooth_negativeAuthority_field_wipeout_refused :
+    let wipe := { sampleValidNegUpgrade with
+      srcFields := [], dispositions := [], srcSumTags := [1], dstSumTags := [1], sumArmPairs := [(1, 1)] }
+    checkVatSchemaMorphism wipe = true ∧
+    checkVatCaveatsPreserved wipe sampleMicroVat.caveats.toList = true ∧
+    applyLiveVatUpgrade wipe sampleMicroVat = none := ⟨rfl, rfl, rfl⟩
+
+theorem negativeAuthority_covers_known_fields (M : VatSchemaMorphism) (v v' : MicroVat)
+    (pol : M.polarity = .negativeAuthority) (ok : applyLiveVatUpgrade M v = some v') :
+    ∀ id ∈ v.knownFields.toList.map Prod.fst, ∃ dst delta, .mapped id dst delta ∈ M.dispositions := by
+  unfold applyLiveVatUpgrade at ok
+  split at ok <;> try contradiction
+  rename_i gate
+  simp only [checkVatSchemaUpgrade, pol, Bool.and_eq_true] at gate
+  intro id hid
+  obtain ⟨d, hd, hit⟩ := List.any_eq_true.mp (List.all_eq_true.mp gate.2.2 id hid)
+  cases d with
+  | dropped _ _ => contradiction
+  | mapped src dst delta =>
+    have eq : src = id := beq_iff_eq.mp hit
+    exact ⟨dst, delta, eq ▸ hd⟩
+
 #trjitt_verify_axioms sampleMicroVat_budget_and_upgrade_ok
 #trjitt_verify_axioms tooth_negativeAuthority_caveat_downgrade_refused
+#trjitt_verify_axioms tooth_negativeAuthority_field_wipeout_refused
+#trjitt_verify_axioms negativeAuthority_covers_known_fields
 
 end Mach.Vat
