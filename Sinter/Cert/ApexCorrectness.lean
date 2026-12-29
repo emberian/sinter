@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import ZellicX86.Spec.MemoryEval
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.RcSound
@@ -137,7 +137,7 @@ private theorem replaySound {env : KEnv} (ok : env.csimpRules.all (replayRewrite
     exact ⟨ty, body, eq, hd, ht⟩
   · cases good
 
-/-- `compileKernelToAnf` already invokes `optimizeAnf` and `unboxContify`, packs overflow
+/-- `compileKernelToAnf` specializes, unboxes and lifts monoid workers, packs overflow
     arguments and runs `perceusCompileModule`. Use its actual pair once. -/
 def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
     Except String CertifiedDualIsaArtifact :=
@@ -286,7 +286,7 @@ private theorem buildAccepted :
 private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
     (he : compileKernelToAnf env entry = .ok (opt, rc)) :
     ∃ rules p, verifyAllCsimps env = .ok rules ∧ eraseCone env entry rules = .ok p ∧
-      opt = UnboxContify.unboxContify (Perceus.Specialize.optimizeAnf (erasedAnf p)) ∧
+      opt = (Frontend.Specialize.compileAnf (erasedAnf p)).1 ∧
       rc = perceusCompileModule (packOverflowArityModule opt) := by
   change (do
     let rules ← verifyAllCsimps env
@@ -447,7 +447,7 @@ def PipelineSound (bin : ByteArray) (entry : KName) (a : CertifiedDualIsaArtifac
   compileKernelToAnf a.kenv entry = .ok (a.optimized, a.rc) ∧
   RewritesVerified a.kenv ∧
   (∃ rules p, verifyAllCsimps a.kenv = .ok rules ∧ eraseCone a.kenv entry rules = .ok p ∧
-    a.optimized = UnboxContify.unboxContify (Perceus.Specialize.optimizeAnf (erasedAnf p)) ∧
+    a.optimized = (Frontend.Specialize.compileAnf (erasedAnf p)).1 ∧
     a.rc = perceusCompileModule (packOverflowArityModule a.optimized) ∧
     (∀ xs v, (∃ f, evalPureModule f (erasedAnf p) xs = some v) ↔
              (∃ g, evalPureModule g a.optimized xs = some v)) ∧
@@ -484,7 +484,7 @@ theorem apex_zero_tcb_lean_to_native_pipeline_sound (bin : ByteArray) (entry : K
             (∃ f, evalPureModule f (erasedAnf p) xs = some v) ↔
             (∃ g, evalPureModule g opt xs = some v) := by
           rw [ho]
-          exact UnboxContify.optimize_unboxContify_sound _ _ _ _
+          exact Frontend.Specialize.compileAnf_pure_sound _ _ _ _
         have exec := runSound (erasedAnf p) opt rc _ (fun v h => (equiv [] v).mpr ⟨_, h⟩) hrun
         refine ⟨hd, he, replaySound hg, ⟨rules, p, hv, hp, ho, hr, equiv, exec⟩, ?_⟩
         simp only [checkBytes, Bool.and_eq_true] at hb
@@ -1524,8 +1524,7 @@ theorem apex_functional_pipeline_forall_inputs_sound
   intro args actuals ρ fuel v small inputs run
   obtain ⟨n,_,raw,_,rel⟩ := cic_erasure_simulation_sound inputs cert.erased run
   cases rel
-  have spec := (Perceus.Specialize.optimizeAnf_sound p.raw p.limits _ _).mp ⟨n,raw⟩
-  obtain ⟨k,pureRun⟩ := (UnboxContify.unboxContify_sound _ _ _).mp spec
+  obtain ⟨k,pureRun⟩ := (Frontend.Specialize.compileAnf_pure_sound p.raw p.limits _ _).mp ⟨n,raw⟩
   change evalPureModule k p.pureAnf _ = _ at pureRun
   obtain ⟨rcOk,aeOk⟩ := Bool.and_eq_true_iff.mp cert.checked
   obtain ⟨_,heap,bound,stable,values,exactHeap⟩ := checkPerceusModule_sound rcOk pureRun

@@ -1181,12 +1181,6 @@ theorem teleport_v128_regsHi_preserved :
 
 /-! ### Liveness after an observation -/
 
-private def rdReg (xs : Array UInt64) (r : VReg) : UInt64 :=
-  if h : r.toNat < xs.size then xs[r.toNat] else 0
-
-private def wrReg (xs : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
-  if r.toNat < xs.size then xs.set! r.toNat v else xs
-
 def _root_.Sinter.Ir.ExecState.getReg (s : ExecState) (r : VReg) := rdReg s.regs r
 def _root_.Sinter.Ir.ExecState.getRegHi (s : ExecState) (r : VReg) := rdReg s.regsHi r
 
@@ -1301,14 +1295,6 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
   · simp only [stepState, hf, hb, ↓reduceDIte, hs]
     have read (r : VReg) (hr : d.contains r = false) : rdReg s.regs r = rdReg ys r :=
       h.read r (by simpa using hr)
-    -- Expose the interpreter's private read under our local name. `change`
-    -- checks definitional equality, so a semantic change in Sem fails here.
-    run_tac Lean.Elab.Tactic.liftMetaTactic1 fun g => do
-      let t ← g.getType
-      g.change (t.replace fun e => do
-        let n ← e.constName?
-        guard (Lean.privateToUserName? n == some `Sinter.Ir.rdReg)
-        return Lean.mkConst ``rdReg)
     have mapped (rs : List VReg) (ok : (rs.all fun r => !d.contains r) = true) :
         rs.map (rdReg s.regs) = rs.map (rdReg ys) :=
       List.map_congr_left fun r hr => read r ((Bool.not_eq_true' _).mp (List.all_eq_true.mp ok r hr))

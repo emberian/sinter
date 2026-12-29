@@ -324,20 +324,20 @@ inductive StepOutcome where
   | returned (retVal : UInt64) (arenas : Array ArenaView) (snaps : List ObserveSnap)
   | trapped  (code : UInt32) (arenas : Array ArenaView) (snaps : List ObserveSnap)
 
-@[inline] private def rdReg (regs : Array UInt64) (r : VReg) : UInt64 :=
+@[inline] def rdReg (regs : Array UInt64) (r : VReg) : UInt64 :=
   if h : r.toNat < regs.size then regs[r.toNat] else 0
 
-@[inline] private def wrReg (regs : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
+@[inline] def wrReg (regs : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
   if r.toNat < regs.size then regs.set! r.toNat v else regs
 
-@[inline] private def wrRegHi (numRegs : Nat) (regsHi : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
+@[inline] def wrRegHi (numRegs : Nat) (regsHi : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
   let padded := if regsHi.size < numRegs then regsHi ++ Array.replicate (numRegs - regsHi.size) 0 else regsHi
   if r.toNat < padded.size then padded.set! r.toNat v else padded
 
-private def bindParams (regs : Array UInt64) (formals : List VReg) (vals : List UInt64) : Array UInt64 :=
+def bindParams (regs : Array UInt64) (formals : List VReg) (vals : List UInt64) : Array UInt64 :=
   (formals.zip vals).foldl (fun acc (f, v) => wrReg acc f v) regs
 
-private def bindParamsHi (numRegs : Nat) (regsHi : Array UInt64) (formals : List VReg) (valsHi : List UInt64) : Array UInt64 :=
+def bindParamsHi (numRegs : Nat) (regsHi : Array UInt64) (formals : List VReg) (valsHi : List UInt64) : Array UInt64 :=
   (formals.zip valsHi).foldl (fun acc (f, v) => wrRegHi numRegs acc f v) regsHi
 
 /-- Single small-step transition of `SinterModule`. -/

@@ -465,24 +465,53 @@ theorem high_of_holds {ρ : Base} {t : Table} {r u u' : Words} {scalar : Bool}
   rw [clean hs i] at hi
   exact (Except.ok.inj hi).symm
 
-abbrev BlockFacts := ConstMap × MaskMap
+/-- Facts name current registers. Recheck every equation after parallel
+    edge binding, including on backedges, before replaying it in a fresh
+    symbolic environment. Neither dominance nor SSA is a proof premise. -/
+inductive Rhs where
+  | lit (v : UInt64)
+  | copy (x : VReg)
+  | bin (op : AluOp) (x y : VReg)
+  | imm (op : AluOp) (x : VReg) (y : UInt32)
+  deriving Inhabited
+
+abbrev BlockFacts := List (VReg × Rhs)
+
+def Rhs.expr (lo : VReg → Expr) : Rhs → Expr
+  | .lit v => .num v
+  | .copy x => lo x
+  | .bin op x y => norm op (lo x) (lo y)
+  | .imm op x y => norm op (lo x) (.num (signImm y))
+
+def Rhs.value (r : Words) : Rhs → Result
+  | .lit v => .ok v
+  | .copy x => .ok (rd r x)
+  | .bin op x y => alu op (rd r x) (rd r y)
+  | .imm op x y => alu op (rd r x) (signImm y)
+
+theorem Rhs.sound {ρ : Base} {r : Words} {lo : VReg → Expr}
+    (h : ∀ i, eval ρ (lo i) = .ok (rd r i)) (q : Rhs) :
+    eval ρ (q.expr lo) = q.value r := by
+  cases q with
+  | lit => rfl
+  | copy => exact h _
+  | bin => exact norm_sound _ _ _ _ _ _ (h _) (h _)
+  | imm => exact norm_sound _ _ _ _ _ _ (h _) rfl
+
+def replay : BlockFacts → VReg → Expr
+  | [] => fun i => .input i false
+  | (d,q) :: fs =>
+    let lo := replay fs
+    let rhs := q.expr lo
+    fun i => if d = i then rhs else lo i
 
 def startTable (entry : Bool) (fs : BlockFacts) : Table :=
-  ⟨fun i =>
-    match fs.1.find? (fun p => p.1 == i) with
-    | some (_, v) => .num v
-    | none =>
-      match fs.2.find? (fun p => p.1 == i) with
-      | some (_, b, m) => .bin .and64 (.input b false) (.num (signImm m))
-      | none => .input i false,
-   fun i => if entry then .num 0 else .input i true⟩
+  ⟨replay fs, fun i => if entry then .num 0 else .input i true⟩
 
 def FactsHoldWords (fs : BlockFacts) (r : Words) : Prop :=
-  (∀ kv ∈ fs.1, rd r kv.1 = kv.2) ∧
-  (∀ kbm ∈ fs.2, rd r kbm.1 = rd r kbm.2.1 &&& signImm kbm.2.2)
+  ∀ p ∈ fs, p.2.value r = .ok (rd r p.1)
 
-theorem factsHold_empty (r : Words) : FactsHoldWords ([], []) r :=
-  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+theorem factsHold_empty (r : Words) : FactsHoldWords [] r := by simp [FactsHoldWords]
 
 theorem bind_size (r : Words) (ds : List VReg) (vs : List UInt64) :
     (bind r ds vs).size = r.size := by
@@ -520,24 +549,19 @@ theorem restartFacts {scalar : Bool} {u u' : Words} {fs : BlockFacts} (r : Words
     (h : High scalar u u') (hf : FactsHoldWords fs r) :
     Holds ⟨r,u,a⟩ (startTable scalar fs) r u ∧ Holds ⟨r,u,a⟩ (startTable scalar fs) r u' := by
   have loOk (i : VReg) : eval ⟨r,u,a⟩ ((startTable scalar fs).lo i) = .ok (rd r i) := by
-    unfold startTable
-    dsimp only
-    cases h1 : fs.1.find? (fun p => p.1 == i) with
-    | some kv =>
-      have hm := List.mem_of_find?_eq_some h1
-      have hs : kv.1 = i := by have := List.find?_some h1; simpa using this
-      have eq := hf.1 kv hm
-      rw [hs] at eq
-      simp [eval, eq]
-    | none =>
-      cases h2 : fs.2.find? (fun p => p.1 == i) with
-      | some kbm =>
-        have hm := List.mem_of_find?_eq_some h2
-        have hs : kbm.1 = i := by have := List.find?_some h2; simpa using this
-        have eq := hf.2 kbm hm
-        rw [hs] at eq
-        simp [eval, val, alu, evalAlu, eq]
-      | none => rfl
+    change eval _ (replay fs i) = _
+    clear h
+    induction fs generalizing i with
+    | nil => rfl
+    | cons p fs ih =>
+      rcases p with ⟨d,q⟩
+      have tail := ih (fun p hp => hf p (List.mem_cons_of_mem _ hp))
+      rw [replay]
+      dsimp only
+      split
+      · subst i
+        exact (q.sound tail).trans (hf (d,q) (by simp))
+      · exact tail i
   constructor <;> intro i <;> refine ⟨loOk i, ?_⟩ <;> cases scalar
   · rfl
   · exact congrArg Except.ok ((h i).2 rfl).symm
@@ -574,58 +598,40 @@ theorem postEdge_holds {ρ : Base} {lo : VReg → Expr} {r : Words}
       · exact hlo z
       · exact hf j
 
+def validFact (lo : VReg → Expr) (p : VReg × Rhs) : Bool :=
+  decide (lo p.1 = p.2.expr lo)
+
 def factsCheck (lo : VReg → Expr) (fs : BlockFacts) : Bool :=
-  fs.1.all (fun (k, v) => decide (lo k = .num v)) &&
-  fs.2.all (fun (k, b, m) =>
-    decide (lo k = .bin .and64 (lo b) (.num (signImm m)) ∨
-            lo k = mask (lo b) (signImm m)))
+  fs.all (validFact lo)
 
 theorem factsCheck_sound {ρ : Base} {lo : VReg → Expr} {r : Words} {fs : BlockFacts}
     (hlo : ∀ i, eval ρ (lo i) = .ok (rd r i))
     (hok : factsCheck lo fs = true) :
     FactsHoldWords fs r := by
-  simp only [factsCheck, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hok
-  constructor
-  · intro kv hmem
-    have h1 := hok.1 kv hmem
-    have e1 := hlo kv.1
-    rw [h1] at e1
-    exact (Except.ok.inj e1).symm
-  · intro kbm hmem
-    have h2 := hok.2 kbm hmem
-    have e1 := hlo kbm.1
-    have eb := hlo kbm.2.1
-    rcases h2 with hbin | hmsk
-    · rw [hbin, eval, eb] at e1
-      exact (Except.ok.inj e1).symm
-    · rw [hmsk, mask_sound, eb] at e1
-      exact (Except.ok.inj e1).symm
+  intro p hp
+  have eq := of_decide_eq_true (List.all_eq_true.mp hok p hp)
+  rw [← p.2.sound hlo, ← eq, hlo]
 
 def filterFacts (lo : VReg → Expr) (fs : BlockFacts) : BlockFacts :=
-  (fs.1.filter (fun (k, v) => decide (lo k = .num v)),
-   fs.2.filter (fun (k, b, m) =>
-     decide (lo k = .bin .and64 (lo b) (.num (signImm m)) ∨
-             lo k = mask (lo b) (signImm m))))
+  fs.filter (validFact lo)
 
 theorem filterFacts_sound {ρ : Base} {lo : VReg → Expr} {r : Words} {fs : BlockFacts}
     (hlo : ∀ i, eval ρ (lo i) = .ok (rd r i)) :
     FactsHoldWords (filterFacts lo fs) r := by
   apply factsCheck_sound hlo
-  simp only [factsCheck, filterFacts, Bool.and_eq_true, List.all_eq_true, List.mem_filter]
-  exact ⟨fun _ h => h.2, fun _ h => h.2⟩
+  exact List.all_eq_true.mpr fun _ h => (List.mem_filter.mp h).2
+
+def recordFact (fs : BlockFacts) : SinterSlot → BlockFacts
+  | .const64 _ d v => (d, .lit v) :: fs
+  | .mov _ d x => (d, .copy x) :: fs
+  | .alu op d x y => (d, .bin op x y) :: fs
+  | .aluImm op d x y => (d, .imm op x y) :: fs
+  | _ => fs
 
 def trackFacts (fs : BlockFacts) (s : SinterSlot) (d : VReg) (x : Expr) : BlockFacts :=
-  let cs0 := fs.1.filter (fun p => p.1 != d)
-  let ms0 := fs.2.filter (fun p => p.1 != d && p.2.1 != d)
   match x with
-  | .num v => ((d, v) :: cs0, ms0)
-  | _ =>
-    match s with
-    | .aluImm .and64 _ base m =>
-      if (cs0.find? (fun p => p.1 == base)).isNone && (ms0.find? (fun p => p.1 == base)).isNone then
-        (cs0, (d, base, m) :: ms0)
-      else (cs0, ms0)
-    | _ => (cs0, ms0)
+  | .num v => (d, .lit v) :: fs
+  | _ => recordFact fs s
 
 def edgeOk (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts) (t : Table) (e : Edge) : Bool :=
   let (b,o,c) := e
@@ -676,7 +682,7 @@ def checkBlock (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
 
 def checkBlocks (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts) : Bool :=
   hints.size == f.blocks.size &&
-  (match hints[0]? with | some ([], []) => true | _ => false) &&
+  (match hints[0]? with | some [] => true | _ => false) &&
   (List.range f.blocks.size).all fun i =>
     if h : i < f.blocks.size then
       if hh : i < hints.size then
@@ -835,72 +841,23 @@ theorem lockstep {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
     Soundness of `checkEntry` does NOT depend on this function's correctness! -/
 def inferBlockFacts (fn : SinterFunc) : Array BlockFacts :=
   match splitBlockSlices fn with
-  | none => Array.replicate fn.blocks.size ([], [])
+  | none => Array.replicate fn.blocks.size []
   | some bSlices =>
     let dom := computeDomInfoFromSlices fn.blocks.size bSlices
     let (entryHints, _) := (List.range fn.blocks.size).foldl
       (init := ((Array.empty : Array BlockFacts), (Array.empty : Array BlockFacts)))
-      fun (hintsAcc, exitAcc) bi =>
+      fun (hintsAcc, exits) bi =>
+        let prev := match dom.domParent[bi]! with
+          | some d => exits[d]?.getD []
+          | none => []
         let blk := fn.blocks[bi]!
-        let params := if blk.paramsCnt == 0 then [] else (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
-        let (cs0, ms0) : BlockFacts :=
-          if bi == 0 then ([], [])
-          else
-            match dom.domParent[bi]! with
-            | none => ([], [])
-            | some d =>
-              let (dCs, dMs) := exitAcc[d]!
-              let baseCs := if params.isEmpty then dCs else dCs.filter fun (r, _) => !params.contains r
-              let baseMs := if params.isEmpty then dMs else dMs.filter fun (r, b, _) => !params.contains r && !params.contains b
-              match dom.singleFwd[bi]! with
-              | some (_, aOff, aCnt) =>
-                if params.isEmpty || aCnt == 0 then (baseCs, baseMs)
-                else
-                  let actuals := (fn.getArgs aOff aCnt).getD []
-                  (params.zip actuals).foldl (init := (baseCs, baseMs)) fun (cs, ms) (formal, actual) =>
-                    match dCs.find? (fun p => p.1 == actual) with
-                    | some (_, v) => ((formal, v) :: cs, ms)
-                    | none =>
-                      match dMs.find? (fun p => p.1 == actual) with
-                      | some (_, base, m) =>
-                        if !params.contains base && (cs.find? (fun p => p.1 == base)).isNone &&
-                           (ms.find? (fun p => p.1 == base)).isNone then
-                          (cs, (formal, base, m) :: ms)
-                        else (cs, ms)
-                      | none => (cs, ms)
-              | none => (baseCs, baseMs)
-        let (csEnd, msEnd) := (bSlices[bi]!).foldl (init := (cs0, ms0)) fun (cs, ms) sl =>
-          match sl with
-          | .const64 .i64 d imm => ((d, imm) :: cs, ms)
-          | .aluImm .and64 d s1 imm =>
-            match cs.find? (fun p => p.1 == s1) with
-            | some (_, v1) => ((d, v1 &&& signImm imm) :: cs, ms)
-            | none =>
-              match ms.find? (fun p => p.1 == s1) with
-              | some (_, b, m1) => (cs, (d, b, m1 &&& imm) :: ms)
-              | none => (cs, (d, s1, imm) :: ms)
-          | .alu op d s1 s2 =>
-            match cs.find? (fun p => p.1 == s1), cs.find? (fun p => p.1 == s2) with
-            | some (_, v1), some (_, v2) =>
-              match evalAlu op v1 v2 with
-              | some res => ((d, res) :: cs, ms)
-              | none => (cs, ms)
-            | _, _ => (cs, ms)
-          | .aluImm op d s1 imm =>
-            match cs.find? (fun p => p.1 == s1) with
-            | some (_, v1) =>
-              match evalAlu op v1 (signImm imm) with
-              | some res => ((d, res) :: cs, ms)
-              | none => (cs, ms)
-            | none => (cs, ms)
-          | .mov .i64 d s =>
-            let cs' := match cs.find? (fun p => p.1 == s) with
-              | some (_, v) => (d, v) :: cs | none => cs
-            let ms' := match ms.find? (fun p => p.1 == s) with
-              | some (_, b, m) => (d, b, m) :: ms | none => ms
-            (cs', ms')
-          | _ => (cs, ms)
-        (hintsAcc.push (cs0, ms0), exitAcc.push (csEnd, msEnd))
+        let facts := match dom.singleFwd[bi]! with
+          | some (_, o, c) =>
+            let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+            let args := (fn.getArgs o c).getD []
+            (params.zip args).foldl (init := prev) fun fs (d,x) => (d,.copy x) :: fs
+          | none => prev
+        (hintsAcc.push facts, exits.push ((bSlices[bi]!).foldl recordFact facts))
     entryHints
 
 def checkEntry (f g : SinterFunc) : Bool :=
@@ -909,7 +866,7 @@ def checkEntry (f g : SinterFunc) : Bool :=
       let b := f.blocks[0]
       let c := g.blocks[0]
       let hints := inferBlockFacts f
-      let emptyHints := Array.replicate f.blocks.size ([], [])
+      let emptyHints := Array.replicate f.blocks.size []
       f.numRegs == g.numRegs && b.startOp == c.startOp &&
         f.getArgs b.paramsOff b.paramsCnt == g.getArgs c.paramsOff c.paramsCnt &&
         (checkBlocks f g true hints || checkBlocks f g false hints ||
@@ -938,14 +895,13 @@ theorem entry_sound {m n : SinterModule} {f g : SinterFunc}
     unfold checkBlocks at all
     simp only [Bool.and_eq_true, beq_iff_eq] at all
     exact all.1.1
-  have h0Hints : hints[0]'(by omega) = ([], []) := by
+  have h0Hints : hints[0]'(by omega) = [] := by
     unfold checkBlocks at all
     simp only [Bool.and_eq_true] at all
     have h0 := all.1.2
     have hget : hints[0]? = some (hints[0]'(by omega)) := Array.getElem?_eq_getElem (by omega)
     rw [hget] at h0
-    rcases heq : hints[0]'(by omega) with ⟨cs, ms⟩
-    cases cs <;> cases ms <;> simp [heq] at h0
+    cases heq : hints[0]'(by omega) <;> simp [heq] at h0
     rfl
   obtain ⟨k,hk⟩ := at_block all 0 hf (by omega)
   simp only [beq_self_eq_true, Bool.or_true, h0Hints] at hk
@@ -958,12 +914,12 @@ theorem entry_sound {m n : SinterModule} {f g : SinterFunc}
     by_cases arity : (xs.length == args.length) = true <;>
       simp only [arity, Bool.false_eq_true, ↓reduceIte]
     · let r := bind (Array.replicate f.numRegs.toNat 0) xs args
-      have h : Holds ⟨r,#[],a⟩ (startTable true ([], [])) r #[] := by
+      have h : Holds ⟨r,#[],a⟩ (startTable true []) r #[] := by
         intro i
         refine ⟨rfl, ?_⟩
         simp [startTable,eval,rd]
       exact lockstep ⟨hm₀,hm₁⟩ ⟨hn₀,hn₁⟩ idEq all fuel 0 _ r #[] #[] ⟨r,#[],a⟩
-        (startTable true ([], [])) ([], []) [] k hf hg (by simp [r,bind_size])
+        (startTable true []) [] [] k hf hg (by simp [r,bind_size])
         (by intro _ i; rfl) h h hk
 
 #trjitt_verify_axioms entry_sound
@@ -1165,5 +1121,31 @@ theorem observedLoop_equiv (fuel : Nat) (x : UInt64) (a : Array ArenaView) :
 
 #trjitt_verify_axioms observedLoop_strict
 #trjitt_verify_axioms observedLoop_equiv
+
+/-- The representative lives above a diamond. A move in the entry
+    block also has to be canonicalized to recognize the expression. -/
+def diamond : SinterModule :=
+  { entryFunc := 0, funcs := #[SinterFunc.ofSlots "diamond" 1 .i64
+    #[.i64,.tok,.i64,.i64,.tok,.tok,.tok,.i64]
+    #[{ startOp := 0, endOp := 3, paramsOff := 0, paramsCnt := 1, tokParam := 1 },
+      { startOp := 3, endOp := 4, paramsOff := 1, paramsCnt := 0, tokParam := 4 },
+      { startOp := 4, endOp := 5, paramsOff := 1, paramsCnt := 0, tokParam := 5 },
+      { startOp := 5, endOp := 7, paramsOff := 1, paramsCnt := 0, tokParam := 6 }]
+    #[.mov .i64 2 0, .alu .mul64 3 0 0, .brCond 0 1 1 0 2 1 0 1,
+      .br 3 1 0 4, .br 3 1 0 5, .alu .mul64 7 2 0, .ret .i64 7 6] #[0]] }
+
+set_option maxRecDepth 65536 in
+theorem diamond_strict :
+    (optimizeAeGraph diamond).2.funcs[0]!.steps[5]! = .pureGvn 1 ∧
+    (optimizeAeGraph diamond).1.funcs[0]!.getSlot? 5 = some (.mov .i64 7 3) ∧
+    checkAeRewriteStrict diamond (optimizeAeGraph diamond).1
+      (optimizeAeGraph diamond).2 = true := by decide +kernel
+
+theorem diamond_equiv (k : Nat) (xs : List UInt64) (a : Array ArenaView) :
+    evalModule k (optimizeAeGraph diamond).1 xs a = evalModule k diamond xs a :=
+  checkAeRewrite_evalModule_sound _ _ _ _ _ _ diamond_strict.2.2
+
+#trjitt_verify_axioms diamond_strict
+#trjitt_verify_axioms diamond_equiv
 
 end Sinter.Opt.AeGraph

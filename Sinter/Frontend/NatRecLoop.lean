@@ -1,0 +1,80 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.LeanExpr
+
+/-! Ascending order matters. Starting at 1, append the decimal digits
+    0 through n-1. A descending traversal would return 13210 at n = 4. -/
+namespace Sinter.Frontend.NatRecLoop
+open Sinter.Ir Sinter.Perceus
+
+def entry := KName.mkSimple "digits"
+
+def env : KEnv :=
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let times := KExpr.mkApps (.const (.mkStr2 "Nat" "mul") []) [.bvar 0,.lit (.natVal 10)]
+  let add := KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [times,.bvar 1]
+  let step := KExpr.lam .anonymous nat (.lam .anonymous nat add)
+  let body := KExpr.mkApps (.const (.mkStr2 "Nat" "rec") [.succ .zero])
+    [.lam .anonymous nat nat,.lit (.natVal 1),step,.bvar 0]
+  { decls := [.defn entry [] (.forallE .anonymous nat nat) (.lam .anonymous nat body) none] }
+
+def digits (n : Nat) : Nat := Nat.rec (motive := fun _ => Nat) 1 (fun i ih => ih * 10 + i) n
+
+def callFree (m : SinterModule) : Bool :=
+  m.funcs.toList.all fun f =>
+    (List.range f.numOps.toNat).all fun p =>
+      match f.getSlot? p with
+      | some (.call ..) => false
+      | _ => true
+
+/-- Applies to every reachable step, with no bound on the input or
+    number of backedges. Only ordinary calls can push a frame. -/
+theorem frames {m : SinterModule} (free : callFree m = true) (s t : ExecState)
+    (empty : s.frames = []) (h : stepState m s = some (.next t)) : t.frames = [] := by
+  unfold stepState at h
+  split at h <;> try contradiction
+  rename_i hf
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  rename_i op hs
+  have inRange : s.pc.toNat < m.funcs[s.funcId.toNat].numOps.toNat := by
+    unfold SinterFunc.getSlot? at hs
+    split at hs <;> first | contradiction | exact (by rename_i h; exact h.1)
+  have valid := List.all_eq_true.mp free m.funcs[s.funcId.toNat] (by simp)
+  have notCall := List.all_eq_true.mp valid _ (List.mem_range.mpr inRange)
+  rw [hs] at notCall
+  cases op <;> try contradiction
+  all_goals
+    try simp only [empty] at h
+    repeat first | (split at h) | (injection h with h; injection h with h; subst t; first | rfl | exact empty)
+                 | contradiction | nomatch h
+
+#trjitt_verify_axioms frames
+
+set_option maxHeartbeats 2000000 in
+set_option maxRecDepth 65536 in
+theorem digits_loop :
+    (match compileKernelToAnf env entry, compileKernelToMachSsa env entry with
+    | .ok (pureCode,_), .ok m =>
+      let run := fun (n : Nat) =>
+        evalPureModule 128 pureCode [.scalar n.toUInt64] == some (.scalar (digits n).toUInt64) &&
+        match evalModule 512 m [tagScalar n.toUInt64] #[] with
+        | some (.returned x _ _) => x == tagScalar (digits n).toUInt64
+        | _ => false
+      checkModuleWf m && m.funcs.size == 1 && callFree m &&
+        m.funcs[0]!.blocks.size > 1 && run 0 && run 1 && run 4 && digits 4 == 10123
+    | _, _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms digits_loop
+
+/-- Specialize the frame theorem to the very module checked above. -/
+theorem digits_constant_stack :
+    ∃ m, compileKernelToMachSsa env entry = .ok m ∧
+    ∀ (s t : ExecState), s.frames = [] → stepState m s = some (.next t) → t.frames = [] := by
+  have h := digits_loop
+  split at h <;> try contradiction
+  simp only [Bool.and_eq_true] at h
+  exact ⟨_,by assumption,frames h.1.1.1.1.1.2⟩
+
+#trjitt_verify_axioms digits_constant_stack
+
+end Sinter.Frontend.NatRecLoop

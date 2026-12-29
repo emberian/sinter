@@ -234,7 +234,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         IO.eprintln s!"sinterc: compilation failed: {reprStr err}"
         return 1
       | .ok artifact =>
-        let mod := checkedAe artifact.ssa
+        let mod := checkedMiddleEnd artifact.ssa
         let kernelExports := artifact.exports
         let rtExports : List (String × Nat) :=
           if opts.noRuntime then []
@@ -276,7 +276,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let optimized ← phaseTime opts "Specialize+Unbox" erased
       let artifact := lowerEntries opt exports used rt opts.fuel
       let lowered ← phaseTime opts "Perceus+Lower" optimized
-      let mod := checkedAe artifact.ssa
+      let mod := checkedMiddleEnd artifact.ssa
       let checked ← phaseTime opts "AeGraph" lowered
       let kernelExports := artifact.exports
       let rtExports : List (String × Nat) :=

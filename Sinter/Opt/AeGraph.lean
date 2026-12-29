@@ -321,6 +321,29 @@ private def reachesDom (idom : Array (Option Nat)) : Nat → Nat → Nat → Boo
       | some (some p) => reachesDom idom fuel p target
       | _ => false
 
+def DomInfo.dominates (dom : DomInfo) (ancestor bi : Nat) : Bool :=
+  reachesDom dom.domParent dom.domParent.size bi ancestor
+
+private abbrev PureSeen := List (Nat × SinterSlot)
+
+-- Global SSA uniqueness is checked by checkModuleWf. In particular no
+-- child parameter can overwrite a definition available at its parent.
+private def inherited {α : Type} [Inhabited α] (dom : DomInfo) (bi : Nat)
+    (exits : Array α) : α :=
+  match dom.domParent[bi]? with
+  | some (some p) => if dom.dominates p bi then exits[p]?.getD default else default
+  | _ => default
+
+private def earlierPure (fn : SinterFunc) (slices : Array (List SinterSlot)) (dom : DomInfo) (bi pc : Nat) : Option SinterSlot := do
+  let d ← (List.range bi).find? fun i =>
+    let b := fn.blocks[i]!
+    b.startOp.toNat ≤ pc && pc < b.endOp.toNat
+  guard (dom.dominates d bi)
+  let sl ← (← slices[d]?)[pc - fn.blocks[d]!.startOp.toNat]?
+  match sl with
+  | .alu .. | .aluImm .. => some sl
+  | _ => none
+
 private def refineDomLoop (nb : Nat) (allPreds : Array (List Nat)) :
     Nat → Array (Option Nat) → Array (Option Nat)
   | 0, idom => idom
@@ -499,7 +522,7 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
     (consts : ConstMap)
     (masks : MaskMap)
     (hiState : HiState)
-    (step : AeSlotStep) :
+    (step : AeSlotStep) (prior : Nat → Option SinterSlot := fun _ => none) :
     Option (VReg × CanonMap × ConstMap × MaskMap × HiState) :=
   let normSrc := substCanonOperands canon srcS
   -- Hard token invariant: any stateful / token-bearing op MUST have identical token wires!
@@ -631,8 +654,8 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
       some (nextTok, canon', consts', masks', hiNext)
     | .pureGvn domIdx =>
       let domPc := domIdx.toNat
-      if !(blkStart ≤ domPc && domPc < pc) then none else
-      match optBlkArr[domPc - blkStart]? with
+      if domPc >= pc then none else
+      match (if domPc < blkStart then prior domPc else optBlkArr[domPc - blkStart]?) with
       | none => none
       | some domS =>
         if !isPureValueSlot normSrc || !isPureValueSlot domS then none else
@@ -673,27 +696,27 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
         else none
       | _, _, _ => none
 
-private def checkBlockSlots (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
+private def checkBlockSlots (prior : Nat → Option SinterSlot) (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
     (scalarHi : Bool) (blkStart : Nat) :
     Nat → List SinterSlot → List SinterSlot → List AeSlotStep →
     VReg → CanonMap → ConstMap → MaskMap → HiState →
-    Option (ConstMap × MaskMap)
-  | _, [], [], [], _, _, consts, masks, _ => some (consts, masks)
+    Option (ConstMap × MaskMap × CanonMap)
+  | _, [], [], [], _, canon, consts, masks, _ => some (consts, masks, canon)
   | pc, s :: ss, o :: os, stp :: stps, curTok, canon, consts, masks, hiState =>
     match checkAeSlotDecoded srcFn optFn optBlkArr scalarHi blkStart pc s o
-            curTok canon consts masks hiState stp with
+            curTok canon consts masks hiState stp prior with
     | none => none
     | some (nextTok, canon', consts', masks', hiNext) =>
-      checkBlockSlots srcFn optFn optBlkArr scalarHi blkStart (pc + 1) ss os stps
+      checkBlockSlots prior srcFn optFn optBlkArr scalarHi blkStart (pc + 1) ss os stps
         nextTok canon' consts' masks' hiNext
   | _, _, _, _, _, _, _, _, _ => none
 
-private def checkAeBlocksAux (srcFn optFn : SinterFunc) (dom : DomInfo)
+private def checkAeBlocksAux (srcFn optFn : SinterFunc) (slices : Array (List SinterSlot)) (dom : DomInfo)
     (scalarHi isEntry : Bool) (allSteps : List AeSlotStep) :
     Nat → List SinterBlock → List (List SinterSlot) → List (List SinterSlot) →
-    Nat → List AeSlotStep → Array (ConstMap × MaskMap) → Bool
-  | _, [], [], [], _, _, _ => true
-  | bi, blk :: blks, sBlk :: sRest, oBlk :: oRest, pos, remSteps, exitStates =>
+    Nat → List AeSlotStep → Array (ConstMap × MaskMap) → Array CanonMap → Bool
+  | _, [], [], [], _, _, _, _ => true
+  | bi, blk :: blks, sBlk :: sRest, oBlk :: oRest, pos, remSteps, exitStates, aliases =>
     let start := blk.startOp.toNat
     let stop  := blk.endOp.toNat
     let len := stop - start
@@ -709,14 +732,14 @@ private def checkAeBlocksAux (srcFn optFn : SinterFunc) (dom : DomInfo)
     | none => false
     | some stepBlk =>
       let (consts0, masks0, hi0) := initBlockFacts srcFn dom scalarHi isEntry exitStates bi
-      match checkBlockSlots srcFn optFn oBlk.toArray scalarHi start start
-              sBlk oBlk stepBlk blk.tokParam [] consts0 masks0 hi0 with
+      match checkBlockSlots (earlierPure optFn slices dom bi) srcFn optFn oBlk.toArray scalarHi start start
+              sBlk oBlk stepBlk blk.tokParam (inherited dom bi aliases) consts0 masks0 hi0 with
       | none => false
-      | some (constsEnd, masksEnd) =>
-        checkAeBlocksAux srcFn optFn dom scalarHi isEntry allSteps
+      | some (constsEnd, masksEnd, canonEnd) =>
+        checkAeBlocksAux srcFn optFn slices dom scalarHi isEntry allSteps
           (bi + 1) blks sRest oRest (if start == pos then stop else pos) remSteps'
-          (exitStates.push (constsEnd, masksEnd))
-  | _, _, _, _, _, _, _ => false
+          (exitStates.push (constsEnd, masksEnd)) (aliases.push canonEnd)
+  | _, _, _, _, _, _, _, _ => false
 
 private def checkAeFuncWith (scalarHi isEntry : Bool) (srcFn optFn : SinterFunc) (ft : AeFuncTrace) : Bool :=
   if srcFn.numRegs != optFn.numRegs || srcFn.arity != optFn.arity ||
@@ -733,8 +756,8 @@ private def checkAeFuncWith (scalarHi isEntry : Bool) (srcFn optFn : SinterFunc)
     | some srcSlices, some optSlices =>
       let dom := computeDomInfoFromSlices srcFn.blocks.size srcSlices
       let allSteps := ft.steps.toList
-      checkAeBlocksAux srcFn optFn dom scalarHi isEntry allSteps
-        0 srcFn.blocks.toList srcSlices.toList optSlices.toList 0 allSteps Array.empty
+      checkAeBlocksAux srcFn optFn optSlices dom scalarHi isEntry allSteps
+        0 srcFn.blocks.toList srcSlices.toList optSlices.toList 0 allSteps Array.empty Array.empty
     | _, _ => false
 
 /-- Proved total kernel validator for Tier-2 Dominator-Scoped Acyclic E-Graph rewrites. -/
@@ -775,9 +798,9 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     VReg → CanonMap → ConstMap → MaskMap → HiState →
     List (Nat × SinterSlot) → List (Nat × SinterSlot) →
     List SinterSlot → List AeSlotStep →
-    ConstMap × MaskMap × List SinterSlot × List AeSlotStep
-  | _, [], _, _, consts, masks, _, _, _, slAcc, stAcc =>
-    (consts, masks, slAcc, stAcc)
+    ConstMap × MaskMap × CanonMap × PureSeen × List SinterSlot × List AeSlotStep
+  | _, [], _, canon, consts, masks, _, pureSeen, _, slAcc, stAcc =>
+    (consts, masks, canon, pureSeen, slAcc, stAcc)
   | pc, raw :: rest, curTok, canon, consts, masks, hiState, pureSeen, loadSeen, slAcc, stAcc =>
     let norm := substCanonOperands canon raw
     let nextTok : VReg :=
@@ -963,16 +986,21 @@ def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc 
     | none => (fn.opsSlab, Array.replicate fn.numOps.toNat .id)
     | some bSlices =>
       let dom := computeDomInfoFromSlices fn.blocks.size bSlices
-      let (_, outSlotsRev, outStepsRev) := (List.range fn.blocks.size).foldl
-        (init := ((Array.empty : Array (ConstMap × MaskMap)),
+      let (_, _, outSlotsRev, outStepsRev) := (List.range fn.blocks.size).foldl
+        (init := ((Array.empty : Array (ConstMap × MaskMap)), (Array.empty : Array (CanonMap × PureSeen)),
                   ([] : List SinterSlot), ([] : List AeSlotStep)))
-        fun (exitStates, slAcc0, stAcc0) bi =>
+        fun (exitStates, available, slAcc0, stAcc0) bi =>
           let blk := fn.blocks[bi]!
           let start := blk.startOp.toNat
           let (consts0, masks0, hi0) := initBlockFacts fn dom scalarHi isEntry exitStates bi
-          let (constsEnd, masksEnd, slBlk, stBlk) :=
-            optBlockSlots fn scalarHi start bSlices[bi]! blk.tokParam [] consts0 masks0 hi0 [] [] slAcc0 stAcc0
-          (exitStates.push (constsEnd, masksEnd), slBlk, stBlk)
+          let (canon, seen) := inherited dom bi available
+          let (constsEnd, masksEnd, canonEnd, seenEnd, slBlk, stBlk) :=
+            optBlockSlots fn scalarHi start bSlices[bi]! blk.tokParam canon consts0 masks0 hi0 seen [] slAcc0 stAcc0
+          -- Loads belong to the current token. SIMD requires both lanes
+          -- at the edge, so only scalar expressions cross this boundary.
+          let pureEnd := seenEnd.filter fun (_, sl) =>
+            match sl with | .alu .. | .aluImm .. => true | _ => false
+          (exitStates.push (constsEnd, masksEnd), available.push (canonEnd, pureEnd), slBlk, stBlk)
       (encodeOpsSlab outSlotsRev.reverse, outStepsRev.reverse.toArray)
   ({ fn with opsSlab := newSlab }, { steps := newSteps })
 

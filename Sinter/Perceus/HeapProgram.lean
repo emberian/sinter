@@ -28,7 +28,7 @@ inductive HeapOrigin : SinterModule → Prop where
   | executable {env : KEnv} {specs : List (String × KName)} {fuel : Nat}
       {allowPartial : Bool} {ops : OperationalBodies} {a : ExecutableArtifact}
       (compiled : lowerExecutableEntries env specs Runtime.runtimeFuncs fuel allowPartial ops = .ok a) :
-      HeapOrigin (checkedAe a.ssa)
+      HeapOrigin (checkedMiddleEnd a.ssa)
   | kernel {bin : ByteArray} {specs : List (String × KName)} {fuel : Nat}
       {ir : SinterModule} {exports : List (String × Nat)}
       (compiled : compileKernelBinEntriesToMachSsa bin specs Runtime.runtimeFuncs fuel =

@@ -1,5 +1,6 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.UnboxContify
+import Sinter.Perceus.TailModMonoid
 
 /-!
 After erasure, specialize call patterns and forward unboxed constructor
@@ -33,12 +34,12 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   let roots := m.entryFunc :: exports.map Prod.snd
   match together? m exports roots l with
-  | some (out, names) => (UnboxContify.unboxContify out, names)
-  | none => (UnboxContify.unboxContify (specializeIndependently m roots l), exports)
+  | some (out, names) => (tailModMonoid (UnboxContify.unboxContify out), names)
+  | none => (tailModMonoid (UnboxContify.unboxContify (specializeIndependently m roots l)), exports)
 
 /-- The first component is precisely the pre-packing pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := UnboxContify.unboxContify (optimizeAnf m l)
+  let opt := tailModMonoid (UnboxContify.unboxContify (optimizeAnf m l))
   (opt, perceusCompileModule (packOverflowArityModule opt))
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
@@ -50,7 +51,7 @@ example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scala
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
-  UnboxContify.optimize_unboxContify_sound m l xs v
+  (UnboxContify.optimize_unboxContify_sound m l xs v).trans (tailModMonoid_sound _ xs v)
 
 #trjitt_verify_axioms compileAnf_pure_sound
 

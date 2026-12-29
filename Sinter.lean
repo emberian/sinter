@@ -4,6 +4,8 @@ import Sinter.Ir.Sem
 import Sinter.Isa.FloatSimd
 import Sinter.Opt.AeGraph
 import Sinter.Opt.AeGraphValSound
+import Sinter.Opt.SsaDce
+import Sinter.Opt.SsaDceTest
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 import Sinter.Backend.RegAlloc
@@ -27,6 +29,7 @@ import Sinter.Frontend.WasmCfgSim
 import Sinter.Frontend.LeanExport
 import Sinter.Builtins
 import Sinter.Frontend.LeanExpr
+import Sinter.Frontend.NatRecLoop
 import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.Specialize
 import Sinter.Frontend.SpecializeTest
@@ -37,6 +40,8 @@ import Sinter.Frontend.OperationalBodies
 import Sinter.Frontend.ExecutableChecks
 import Sinter.Perceus.Anf
 import Sinter.Perceus.TmcAndLayout
+import Sinter.Perceus.TailModMonoid
+import Sinter.Perceus.TailModMonoidTest
 import Sinter.Perceus.TmcWitness
 import Sinter.Perceus.ArrayLayout
 import Sinter.Perceus.ArrayCow

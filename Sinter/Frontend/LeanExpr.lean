@@ -5,7 +5,7 @@ import Sinter.Frontend.CompileEnv
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
-import Sinter.Opt.AeGraphValSound
+import Sinter.Opt.SsaDce
 
 /-!
 # Full Computational Lean 4 Kernel Frontend → `ANF-Perceus` → `SinterSSA` (`Sinter.Frontend.LeanExpr`)
@@ -869,7 +869,7 @@ private def dedupCaptures (xs : List (Nat × AnfVar)) : List (Nat × AnfVar) :=
     if acc.any (fun q => q.2 == p.2) then acc else acc ++ [p]
 
 /-- Collect free named bindings `(nm, anfVar)` from `fvars` referenced inside `e` so synthesized
-    top-level procedures (`_lam_`, `_acc_fix_`, `_nat_rec_`, `_rec_`) capture enclosing `fvars`! -/
+    top-level procedures (`_lam_`, `_acc_fix_`, `_rec_`) capture enclosing `fvars`! -/
 def collectCapturedFVars (fvars : List (KName × AnfVar)) : KExpr → List (KName × AnfVar)
   | .fvar nm =>
     match lookupFVarBind fvars nm with
@@ -1416,7 +1416,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         let sMinor := args[2]!
         let major  := args[3]!
         let extra  := args.drop 4
-        return ← lowerNatRecFixpoint fuel' locals fvars zMinor sMinor major extra k
+        return ← lowerNatRecFixpoint fuel' locals fvars (wordMotive args[0]!) zMinor sMinor major extra k
     if let some rv := env.findRec? nm then
       return ← lowerGeneralRec fuel' locals fvars rv args k
     -- Resolve the operational target before forming the key. A worker
@@ -1523,62 +1523,33 @@ def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → 
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
       bindRhs (.directCall fixFnIdx (capAtoms ++ callAtoms)) k
 
-def lowerNatRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → KExpr → KExpr → KExpr → List KExpr →
+def lowerNatRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → Bool → KExpr → KExpr → KExpr → List KExpr →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
-  | 0, _, _, _, _, _, _, _ => throw .fuelExhausted
-  | fuel' + 1, locals, fvars, zMinor, sMinor, major, extra, k => do
-    let sid ← freshSynthId
-    let rawCaps := dedupCaptures (
-      collectCapturedLocals 0 locals fvars zMinor ++ collectCapturedLocals 0 locals fvars sMinor)
-    let fvarCaps := dedupFVarCaptures (
-      collectCapturedFVars fvars zMinor ++ collectCapturedFVars fvars sMinor)
-    let capVars ← rawCaps.mapM (fun _ => freshVar)
-    let fvarCapVars ← fvarCaps.mapM (fun _ => freshVar)
-    let nVar ← freshVar
-    let extraVars ← (List.range extra.length).mapM (fun _ => freshVar)
-    let fnIdx := (← get).outFuncs.size
-    let fnConst := KName.mkSimple s!"_nat_rec_{sid}"
-    let allParams := capVars ++ fvarCapVars ++ [nVar] ++ extraVars
-    let placeholder : AnfFunDecl := {
-      name := s!"_nat_rec_{sid}", params := allParams.map (·, .owned), body := .ret (.scalar 0) }
-    let entry : CompiledFnEntry := {
-      constName := fnConst, anfIdx := fnIdx,
-      eraseMask := List.replicate allParams.length false, compArity := allParams.length }
-    modify fun s => { s with outFuncs := s.outFuncs.push placeholder, fnTable := entry :: s.fnTable }
-    let maxSlot := rawCaps.foldl (fun m (idx, _) => Nat.max m (idx + 1)) 0
-    let liftedLocals : List LocalBind := (List.range maxSlot).map fun idx =>
-      match rawCaps.find? (fun p => p.1 == idx) with
-      | some (_, origV) =>
-        match (rawCaps.map Prod.snd |>.zip capVars).find? (fun q => q.1 == origV) with
-        | some (_, cpV) => .runtime cpV
-        | none          => .erased
-      | none => .erased
-    let capNms := (List.range capVars.length).map fun i => KName.mkSimple s!"_nrc_{sid}_{i}"
-    let fvarCapNms := fvarCaps.map Prod.fst
-    let extraNms := (List.range extraVars.length).map fun i => KName.mkSimple s!"_nre_{sid}_{i}"
-    let predVar ← freshVar
-    let predNm := KName.mkSimple s!"_nrp_{sid}"
-    let recFVars := (capNms.zip capVars) ++ (fvarCapNms.zip fvarCapVars) ++ [(predNm, predVar)] ++ (extraNms.zip extraVars)
-    let saved ← swapLayout
-    let zBody ← lowerExprCps fuel' liftedLocals recFVars (betaApps zMinor (extraNms.map KExpr.fvar))
-      (fun a => pure (.ret a))
-    let ihCall := KExpr.mkApps (.const fnConst []) ((capNms ++ fvarCapNms).map KExpr.fvar ++ [.fvar predNm])
-    let sBodyInner ← lowerExprCps fuel' liftedLocals recFVars
-      (betaApps sMinor ([.fvar predNm, ihCall] ++ extraNms.map KExpr.fvar))
-      (fun a => pure (.ret a))
-    let condVar ← freshVar
-    let fullBody : AnfExp :=
-      .letVal condVar (.prim .eq (.var nVar) (.scalar 0))
-        (.ifScalar (.var condVar)
-          zBody
-          (.letVal predVar (.prim .sub (.var nVar) (.scalar 1)) sBodyInner))
-    let layout ← swapLayout saved
-    let nextFresh := (← get).nextVar + 16
-    modify fun s => { s with
-      outFuncs := s.outFuncs.set! fnIdx { placeholder with layout, body := promoteSelfTailCall fnIdx fullBody, nextFreshId := nextFresh } }
-    lowerExprListCps fuel' locals fvars (major :: extra) fun callAtoms => do
-      let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
-      bindRhs (.directCall fnIdx (capAtoms ++ callAtoms)) k
+  | 0, _, _, _, _, _, _, _, _ => throw .fuelExhausted
+  | fuel' + 1, locals, fvars, wide, zMinor, sMinor, major, extra, k => do
+    -- Keep the loop lexical. Free variables (including the bound) are
+    -- already in scope. The IH is a value, even when the motive returns
+    -- a function. Apply trailing arguments once, on exit.
+    lowerExprCps fuel' locals fvars major fun n =>
+      lowerExprCps fuel' locals fvars zMinor fun z => do
+        let sid ← freshSynthId
+        let i ← freshVar
+        let acc ← freshVar
+        let test ← freshVar
+        let iName := KName.mkSimple s!"_nri_{sid}"
+        let aName := KName.mkSimple s!"_nra_{sid}"
+        let bindings := (iName,i) :: (aName,acc) :: fvars
+        if wide then markWide acc
+        let step ← lowerExprCps fuel' locals bindings
+          (betaApps sMinor [.fvar iName, .fvar aName]) fun next =>
+            bindRhs (.prim .add (.var i) (.scalar 1)) fun j =>
+              pure (.jmp sid [j,next])
+        let done ← if extra.isEmpty then k (.var acc)
+          else lowerExprListCps fuel' locals fvars extra fun args =>
+            bindRhs (.applyN (.var acc) args) k
+        return .jp sid [i,acc]
+          (.letVal test (.prim .lt (.var i) n) (.ifScalar (.var test) step done))
+          (.jmp sid [.scalar 0,z])
 
 def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRecVal → List KExpr →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
@@ -1931,8 +1902,20 @@ theorem checkedAe_eval (src : SinterModule) (fuel : Nat) (args : List UInt64)
 
 #trjitt_verify_axioms checkedAe_eval
 
+def checkedMiddleEnd (src : SinterModule) : SinterModule :=
+  Sinter.Opt.checkedDce (checkedAe src)
+
+theorem checkedMiddleEnd_eval (src : SinterModule) (args : List UInt64)
+    (mem : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k (checkedMiddleEnd src) args mem = some o) ↔
+    (∃ k, evalModule k src args mem = some o) := by
+  rw [checkedMiddleEnd, Sinter.Opt.checkedDce_eval]
+  simp only [checkedAe_eval]
+
+#trjitt_verify_axioms checkedMiddleEnd_eval
+
 /-- Full pipeline: validate all `@[csimp]` theorems in `env`, compile `entryConst` (and its
-    reachable computational cone) to pure ANF, replay specialization, unbox and contify each declaration, then pack
+    reachable computational cone) to pure ANF, replay specialization, unbox, contify and lift monoid workers, then pack
     overflow arguments and insert RC. Return the specialized pure ANF and its RC version. -/
 def compileKernelToAnf (env : KEnv) (entryConst : KName) (fuel : Nat := 256)
     (withRuntime : Bool := true) :
@@ -1973,7 +1956,7 @@ def compileKernelToMachSsa (env : KEnv) (entryConst : KName)
   -- Preserve the exact pure/RC pair used by ApexCorrectness. Runtime
   -- compilation can infer borrowing on the specialized, packed program.
   let rc := if runtimeFuncs.size >= 7 then compileWithBorrows (packOverflowArityModule opt) else rcMod
-  return checkedAe (Tmc.lower rc runtimeFuncs)
+  return checkedMiddleEnd (Tmc.lower rc runtimeFuncs)
 
 /-- Primary high-speed binary pipeline: decode a `MACHKENV` binary DAG slab (`decodeKEnvBin`)
     and compile `entryConst` directly to `(pureAnf, perceusAnf)` with zero JSON parsing! -/
@@ -2052,7 +2035,7 @@ def compileKernelEnvEntriesToMachSsa (env : KEnv) (entries : List (String × KNa
     (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256) :
     Except EraseError (SinterModule × List (String × Nat)) := do
   let (m, exports) ← lowerKernelEnvEntries env entries runtimeFuncs fuel
-  return (checkedAe m, exports)
+  return (checkedMiddleEnd m, exports)
 
 /-- Compile multiple exported kernel entrypoints `[(exportSym, constName), ...]` from a `MACHKENV`
     binary DAG slab into ONE unified `SinterModule` (sharing `runtimeFuncs` and reachable helpers),
@@ -2070,7 +2053,7 @@ def compileKernelBinEntriesToMachSsa (bin : ByteArray) (entries : List (String �
     (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256) :
     Except String (SinterModule × List (String × Nat)) := do
   let (m, exports) ← lowerKernelBinEntries bin entries runtimeFuncs fuel
-  return (checkedAe m, exports)
+  return (checkedMiddleEnd m, exports)
 
 /-! ## 6. Mechanized Computational Erasure & Lowering Soundness (`#trjitt_verify_axioms`) -/
 
