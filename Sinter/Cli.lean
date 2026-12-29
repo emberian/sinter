@@ -38,7 +38,7 @@ private def usageText : String :=
   "sinterc — Sinter zero-C certified native compiler\n\n" ++
   "Usage:\n" ++
   "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
-  "                        --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
+  "                        --out-dir <dir> [--name <stem>] [--plugin] [--allow-partial] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
@@ -69,6 +69,7 @@ private structure CliOpts where
   entries    : List String := []
   outDir     : String := "."
   libStem    : String := "sinter_out"
+  allowPartial : Bool := false
   pluginMode : Bool := false
   noRuntime  : Bool := false
   fuel       : Nat := 512
@@ -82,6 +83,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest { opts with outDir := d }
   | "--name" :: nm :: rest, opts =>
     parseArgs rest { opts with libStem := nm }
+  | "--allow-partial" :: rest, opts => parseArgs rest { opts with allowPartial := true }
   | "--plugin" :: rest, opts =>
     parseArgs rest { opts with pluginMode := true }
   | "--no-runtime" :: rest, opts =>
@@ -152,7 +154,10 @@ private def emitCertifiedModule (mod : SinterModule) (exports : List (String × 
   IO.println s!"EXPORTS   [{syms}]"
   return 0
 
-private def runCompileKEnv (env : KEnv) (opts : CliOpts) : IO UInt32 := do
+private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodies := {}) : IO UInt32 := do
+  if opts.allowPartial && (opts.pluginMode || opts.mode != "compile-olean") then
+    IO.eprintln "sinterc: --allow-partial requires standalone compile-olean"
+    return 2
   if opts.entries.isEmpty then
     IO.eprintln "sinterc: missing --entry <Lean.DeclName>"
     return 2
@@ -187,16 +192,23 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) : IO UInt32 := do
   else
     let entrySpecs := opts.entries.map parseEntrySpec
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
-    match compileKernelEnvEntriesToMachSsa env entrySpecs rt opts.fuel with
+    match lowerExecutableEntries env entrySpecs rt opts.fuel opts.allowPartial ops with
     | .error err =>
       IO.eprintln s!"sinterc: compilation failed: {reprStr err}"
       return 1
-    | .ok (mod, kernelExports) =>
+    | .ok artifact =>
+      let mod := checkedAe artifact.ssa
+      let kernelExports := artifact.exports
       let rtExports : List (String × Nat) :=
         if opts.noRuntime then []
         else [("mach_alloc_obj", procAllocIdx.toNat), ("mach_drop_lazy", procDropLazyIdx.toNat),
               ("mach_drain_drops", procDrainDropsIdx.toNat)]
-      emitCertifiedModule mod (rtExports ++ kernelExports) opts.outDir opts.libStem
+      let rc ← emitCertifiedModule mod (rtExports ++ kernelExports) opts.outDir opts.libStem
+      if rc == 0 then
+        let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"
+        IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
+        IO.println tagLine
+      return rc
 
 private def runInspectOlean (path : String) : IO UInt32 := do
   let bytes ← IO.FS.readBinFile path
@@ -247,6 +259,7 @@ def runCli (args : List String) : IO UInt32 := do
         IO.eprintln "sinterc compile-olean requires at least one <input.olean> path"
         return 2
       let mut envs : List KEnv := []
+      let mut ops : OperationalBodies := {}
       let mut totalConsts := 0
       for path in opts.inputs do
         let bytes ← IO.FS.readBinFile path
@@ -257,9 +270,11 @@ def runCli (args : List String) : IO UInt32 := do
         | .ok m =>
           totalConsts := totalConsts + m.constCount
           envs := envs ++ [m.kenv]
+          ops := { bodies := ops.bodies ++ m.operational.bodies
+                   implementedBy := ops.implementedBy ++ m.operational.implementedBy }
       let merged := mergeKEnvs envs
       IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
-      runCompileKEnv (OleanLower.prepare merged) opts
+      runCompileKEnv (OleanLower.prepare merged) opts ops
     | "compile-machkenv" =>
       match opts.inputs with
       | [path] =>

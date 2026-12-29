@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.LeanExport
+import Sinter.Frontend.OperationalBodies
 
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
@@ -855,7 +855,7 @@ private def decodeRecRule (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : Olean
 
 private inductive DecodedConstant where
   | axiomInfo  (cv : DecodedConstVal)
-  | defnInfo   (cv : DecodedConstVal) (val : KExpr)
+  | defnInfo   (cv : DecodedConstVal) (val : KExpr) (safety : UInt8)
   | thmInfo    (cv : DecodedConstVal) (val : KExpr)
   | opaqueInfo (cv : DecodedConstVal) (val : KExpr)
   | quotInfo   (cv : DecodedConstVal) (kind : KQuotKind)
@@ -880,7 +880,9 @@ private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : 
     if v.hdr.other != 4 then throw (.badCtorArity v.off v.hdr.other.toNat 4 "DefinitionVal")
     let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
     let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
-    return .defnInfo cv val
+    let safety ← liftOlean (r.ctorScalarByte v 0)
+    if safety > 2 then throw (.unexpectedTag v.off safety "DefinitionSafety")
+    return .defnInfo cv val safety
   | 2 =>
     let v ← liftOlean (r.readCtor valPtr "TheoremVal")
     if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "TheoremVal")
@@ -1020,12 +1022,23 @@ private def decodeCsimpItemsAux (r : OleanRegion) (maxFuel : Nat) :
         decodeCsimpItemsAux r maxFuel rest ({ srcConst := src, targetConst := tgt, proofThm := thm } :: revAcc)
       else decodeCsimpItemsAux r maxFuel rest revAcc
 
+private def decodeOverrides (r : OleanRegion) (maxFuel : Nat) :
+    List UInt64 → List (KName × KName) → OleanM (List (KName × KName))
+  | [], acc => return acc.reverse
+  | p :: rest, acc => do
+    let pair ← liftOlean (r.readCtor p "implementedByAttr")
+    if pair.hdr.tag != 0 || pair.hdr.other != 2 then
+      throw (.badCtorArity pair.off pair.hdr.other.toNat 2 "implementedByAttr")
+    let src ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 0))
+    let dst ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 1))
+    decodeOverrides r maxFuel rest ((src,dst) :: acc)
+
 private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
     (externExtNm csimpExtNm : KName) :
-    List UInt64 → List (KName × String) → List KCsimpRule →
-    OleanM (List (KName × String) × List KCsimpRule)
-  | [], exts, csimps => return (exts, csimps)
-  | ep :: rest, exts, csimps => do
+    List UInt64 → List (KName × String) → List KCsimpRule → List (KName × KName) →
+    OleanM (List (KName × String) × List KCsimpRule × List (KName × KName))
+  | [], exts, csimps, impl => return (exts, csimps, impl)
+  | ep :: rest, exts, csimps, impl => do
     let pair ← liftOlean (r.readCtor ep "ModuleData.entry")
     if pair.hdr.tag != 0 then throw (.unexpectedTag pair.off pair.hdr.tag "ModuleData.entry")
     if pair.hdr.other.toNat >= 2 then
@@ -1033,22 +1046,26 @@ private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
       if extNm == externExtNm then
         let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
         let more ← decodeExternAttrItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (exts ++ more) csimps
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (exts ++ more) csimps impl
       else if extNm == csimpExtNm then
         let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
         let more ← decodeCsimpItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts (csimps ++ more)
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts (csimps ++ more) impl
+      else if extNm == KName.mkStr3 "Lean" "Compiler" "implementedByAttr" then
+        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
+        let more ← decodeOverrides r maxFuel items []
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps (impl ++ more)
       else
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps impl
     else
-      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps
+      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps impl
 
 private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
-    OleanM (List (KName × String) × List KCsimpRule) := do
+    OleanM (List (KName × String) × List KCsimpRule × List (KName × KName)) := do
   let extPairs ← liftOlean (r.readArray entriesArrPtr)
   let externExtNm := KName.mkStr2 "Lean" "externAttr"
   let csimpExtNm  := KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext"
-  decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm extPairs [] []
+  decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm extPairs [] [] []
 
 private def insertCtorByCidx (c : KCtorVal) : List KCtorVal → List KCtorVal
   | [] => [c]
@@ -1084,12 +1101,20 @@ private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
     (allRecs.filter fun rv => !usedRecs.contains rv.name).map KDecl.auxRec
   let otherDecls : List KDecl := consts.filterMap fun
     | .axiomInfo cv => some (.axiomDecl cv.name cv.levelParams cv.type)
-    | .defnInfo cv val => some (.defn cv.name cv.levelParams cv.type val (lookupExtern externs cv.name))
+    | .defnInfo cv val safety =>
+      if safety == 1 then some (.defn cv.name cv.levelParams cv.type val (lookupExtern externs cv.name))
+      else some (.opaqueDecl cv.name cv.levelParams cv.type none)
     | .thmInfo cv val => some (.thm cv.name cv.levelParams cv.type val)
     | .opaqueInfo cv val =>
       match lookupExtern externs cv.name with
       | some sym => some (.defn cv.name cv.levelParams cv.type val (some sym))
-      | none     => some (.opaqueDecl cv.name cv.levelParams cv.type (some val))
+      | none =>
+        -- Lean installs an Inhabited fallback for partial declarations. It is
+        -- never the operational implementation, nor a total erasure witness.
+        let hidden := consts.any fun
+          | .defnInfo d _ 2 => d.name == .str cv.name "_unsafe_rec"
+          | _ => false
+        some (.opaqueDecl cv.name cv.levelParams cv.type (if hidden then none else some val))
     | .quotInfo cv qk => some (.quotDecl cv.name cv.levelParams cv.type qk)
     | .inductInfo _ | .ctorInfo _ | .recInfo _ => none
   -- Module-system public `.olean` files strip theorem proofs into `axiomInfo`; keep all
@@ -1108,6 +1133,7 @@ structure DecodedOleanModule where
   externCount : Nat
   csimpCount  : Nat
   kenv        : KEnv
+  operational : OperationalBodies := {}
   deriving Repr
 
 private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
@@ -1124,14 +1150,20 @@ private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
   if cnPtrs.length != ciPtrs.length then
     throw (.constCountMismatch cnPtrs.length ciPtrs.length)
   let consts ← decodeConstListAux region maxFuel ciPtrs []
-  let (externs, csimps) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
+  let (externs, csimps, implementedBy) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
   let kenv := assembleKEnv isMod consts externs csimps
+  let bodies := consts.filterMap fun
+    | .defnInfo cv val safety =>
+      if safety == 1 then none
+      else some (KDecl.defn cv.name cv.levelParams cv.type val (lookupExtern externs cv.name))
+    | _ => none
   return {
     header := region.hdr
     isModule := isMod
     constCount := ciPtrs.length
     externCount := externs.length
     csimpCount := csimps.length
+    operational := { implementedBy, bodies }
     kenv := kenv }
 
 /-- Decode a complete `.olean` v4 binary into `DecodedOleanModule` with proved bounds safety,

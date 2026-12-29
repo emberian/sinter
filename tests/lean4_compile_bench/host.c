@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Standalone Sinter ABI. Tagged scalars and arena offsets are distinct.
+#include <dlfcn.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint64_t word;
+typedef struct { word base, mask, size, reserved; } Arena;
+typedef word (*One)(Arena *, word);
+typedef word (*Two)(Arena *, word, word);
+typedef word (*Three)(Arena *, word, word, word);
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "line %d failed %s\n", __LINE__, #c); exit(1); } } while (0)
+static Arena arenas[2];
+static word *heap;
+static void *image;
+static word tag(word x) { return 2*x+1; }
+static word scalar(word x) { CHECK(x & 1); return x >> 1; }
+static word *object(word p) {
+    CHECK(!(p % 8) && p >= 128 && p < heap[0]);
+    return heap + p/8;
+}
+static word rc(word p) { return (uint32_t)*object(p); }
+static void *sym(const char *s) {
+    void *p = dlsym(image,s);
+    if (!p) { fprintf(stderr, "%s\n",dlerror()); exit(2); }
+    return p;
+}
+static One drop, drain;
+static void release(word p) {
+    drop(arenas,p);
+    drain(arenas,UINT64_MAX);
+    CHECK(heap[2] == 0);
+}
+static void test_primitives(void) {
+    Arena *a = arenas;
+    CHECK(((Two)sym("sub64"))(a,0,1) == UINT64_MAX);
+    CHECK(((Two)sym("subSize"))(a,0,1) == UINT64_MAX);
+    CHECK(((Two)sym("sub32"))(a,tag(0),tag(1)) == tag(UINT32_MAX));
+    CHECK(((Two)sym("subNat"))(a,tag(0),tag(1)) == tag(0));
+    CHECK(((Two)sym("shift32"))(a,tag(3),tag(33)) == tag(6));
+    CHECK(((Two)sym("shr32"))(a,tag(0x80000000),tag(63)) == tag(1));
+    CHECK(((Two)sym("div32"))(a,tag(UINT32_MAX),tag(4)) == tag(UINT32_MAX/4));
+    CHECK(((Two)sym("mod32"))(a,tag(UINT32_MAX),tag(0)) == tag(UINT32_MAX));
+    CHECK(((Two)sym("le32"))(a,tag(UINT32_MAX),tag(UINT32_MAX)) == tag(1));
+    CHECK(((Two)sym("eq32"))(a,tag(42),tag(42)) == tag(1));
+    CHECK(((Two)sym("lt32"))(a,tag(UINT32_MAX),tag(0)) == tag(0));
+    CHECK(((One)sym("round32"))(a,tag(0x100000002)) == tag(2));
+    CHECK(((Two)sym("divSize"))(a,UINT64_MAX,2) == UINT64_MAX/2);
+    CHECK(((Two)sym("modSize"))(a,UINT64_MAX,0) == UINT64_MAX);
+    CHECK(((Two)sym("shrSize"))(a,UINT64_MAX,65) == UINT64_MAX/2);
+    CHECK(((Two)sym("wideArray"))(a,UINT64_MAX,7) == (UINT64_MAX^7));
+    CHECK(((One)sym("signedArray"))(a,(word)INT64_MIN) == (word)INT64_MIN);
+    drain(a,UINT64_MAX);
+    CHECK(((One)sym("intCtor"))(a,tag(41)) == (word)-42);
+    CHECK(((One)sym("implemented"))(a,tag(12)) == tag(14));
+    CHECK(((One)sym("partialSum"))(a,tag(12)) == tag(78));
+    for (int64_t x=-19; x<=19; x++) for (int64_t y=-5; y<=5; y++) {
+        CHECK(((Two)sym("intCalc"))(a,x,y) == (word)(x*y+x+y));
+        int64_t q = y ? x/y : 0, r = y ? x%y : x;
+        CHECK(((Two)sym("tdiv"))(a,x,y) == (word)q);
+        CHECK(((Two)sym("tmod"))(a,x,y) == (word)r);
+        if (y && r<0) { q += y<0 ? 1 : -1; r += y<0 ? -y : y; }
+        CHECK(((Two)sym("ediv"))(a,x,y) == (word)q);
+        CHECK(((Two)sym("emod"))(a,x,y) == (word)r);
+        CHECK(((Two)sym("intLt"))(a,x,y) == tag(x<y));
+        CHECK(((Two)sym("intLe"))(a,x,y) == tag(x<=y));
+        CHECK(((Two)sym("intEq"))(a,x,y) == tag(x==y));
+    }
+    One empty = sym("emptyArray");
+    Two push = sym("pushArray"), repeat = sym("repeatArray");
+    Three set = sym("setArray"), swap = sym("swapArray");
+    word xs = empty(a,tag(2)), before = heap[3];
+    CHECK(object(xs)[1] == 0 && object(xs)[2] == 2);
+    CHECK(push(a,xs,tag(11)) == xs && push(a,xs,tag(22)) == xs);
+    CHECK(set(a,xs,tag(0),tag(33)) == xs);
+    CHECK(swap(a,xs,tag(0),tag(1)) == xs && object(xs)[3] == tag(22));
+    CHECK(swap(a,xs,tag(1),tag(2)) == xs && object(xs)[4] == tag(33));
+    CHECK(heap[3] == before);
+    word grown = push(a,xs,tag(44));
+    CHECK(grown != xs && heap[3] == before+1 && object(grown)[2] == 4);
+    CHECK(object(grown)[1] == 3 && object(grown)[3] == tag(22) && object(grown)[5] == tag(44));
+    word old = empty(a,tag(2));
+    CHECK(old == xs);
+    release(old);
+    release(grown);
+    for (int op=0; op<3; ++op) {
+        xs = repeat(a,tag(2),tag(7));
+        xs = set(a,xs,tag(1),tag(8));
+        word pair = op == 2 ? ((One)sym("sharedSwap"))(a,xs)
+                           : ((Two)sym(op ? "sharedPush" : "sharedSet"))(a,xs,tag(9));
+        word l = object(pair)[1], r = object(pair)[2];
+        CHECK(l == xs && l != r && rc(l) == 1 && rc(r) == 1);
+        CHECK(object(l)[1] == 2 && object(l)[3] == tag(7) && object(l)[4] == tag(8));
+        CHECK(object(r)[1] == (op == 1 ? 3u : 2u));
+        CHECK(object(r)[3] == tag(op == 0 ? 9 : op == 1 ? 7 : 8));
+        CHECK(object(r)[4] == tag(op == 2 ? 7 : 8));
+        if (op == 1) CHECK(object(r)[5] == tag(9));
+        release(pair);
+        CHECK(!rc(l) && !rc(r));
+    }
+    // Transfer, clone, overwrite and drain repeated references to one box.
+    word box = ((Two)sym("mach_alloc_obj"))(a,5,1);
+    object(box)[1] = tag(33);
+    xs = repeat(a,tag(2),box);
+    CHECK(rc(box) == 2);
+    xs = push(a,xs,tag(0));
+    CHECK(rc(box) == 2);
+    word pair = ((Two)sym("sharedSet"))(a,xs,tag(99));
+    CHECK(rc(box) == 3);
+    release(pair);
+    CHECK(!rc(box));
+}
+static int compare_elem(const void *l, const void *r) {
+    uint32_t x = *(const uint32_t *)l, y = *(const uint32_t *)r;
+    return (x > y) - (x < y);
+}
+int main(int argc, char **argv) {
+    CHECK(argc >= 3);
+    image = dlopen(argv[1], RTLD_NOW);
+    if (!image) { fprintf(stderr,"%s\n",dlerror()); return 2; }
+    for (int i=0; i<2; i++) {
+        word bytes = 1ULL << (i ? 27 : 31);
+        void *mem = calloc(1,bytes+64);
+        CHECK(mem);
+        arenas[i] = (Arena){(uintptr_t)mem,bytes-1,bytes,0};
+    }
+    heap = (word *)(uintptr_t)arenas[0].base;
+    heap[0] = 128;
+    heap[1] = arenas[0].size;
+    drop = sym("mach_drop_lazy");
+    drain = sym("mach_drain_drops");
+    const char *k = argv[2];
+    Arena *a = arenas;
+    word n = argc>3 ? strtoull(argv[3],NULL,10) : 0;
+    if (!strcmp(k,"primitives")) {
+        test_primitives();
+    } else if (!strcmp(k,"lia_arithmetic")) {
+        Two divide = sym("roundedDiv"), mod = sym("roundedMod");
+        for (int64_t x=-100; x<=100; ++x) for (int64_t y=-18; y<=18; ++y) {
+            // Nearest integer, ties away from zero. Use C truncation as
+            // an independent oracle for the upstream Euclidean formula.
+            int64_t q = y ? x/y : 0;
+            int64_t r = x - y*q;
+            if (y && 2*llabs(r) >= llabs(y)) q += (x<0) == (y<0) ? 1 : -1;
+            CHECK(divide(a,x,y) == (word)q);
+            CHECK(mod(a,x,y) == (word)(x-y*q));
+        }
+    } else if (!strcmp(k,"binarytrees.st")) {
+        One make = sym("make"), check = sym("check");
+        Three sum = sym("sumT");
+        if (n < 6) n = 6;
+        word t = make(a,tag(n+1));
+        printf("stretch tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n+1,scalar(check(a,t)));
+        release(t);
+        word keep = make(a,tag(n));
+        for (word d=4; d<=n; d+=2) {
+            word count = 1ULL << (n-d+4);
+            word v = scalar(sum(a,tag(d),tag(count),tag(0)));
+            printf("%" PRIu64 "\t trees of depth %" PRIu64 "\t check: %" PRIu64 "\n",count,d,v);
+            drain(a,UINT64_MAX);
+        }
+        printf("long lived tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n,scalar(check(a,keep)));
+        release(keep);
+    } else if (!strcmp(k,"deriv")) {
+        word e = ((One)sym("start"))(a,tag(0));
+        One step = sym("bench");
+        for (word i=1; i<=n; i++) {
+            word p = step(a,e);
+            printf("%" PRIu64 " count: %" PRIu64 "\n",i,scalar(object(p)[1]));
+            e = object(p)[2];
+            object(p)[2] = tag(0);
+            release(p);
+        }
+        release(e);
+    } else if (!strcmp(k,"qsort")) {
+        One sort = sym("bench");
+        for (word j=0; j<n; j++) for (word i=0; i<n; i++) {
+            word xs = sort(a,tag(i));
+            word *buf = object(xs);
+            CHECK(buf[1] == i);
+            for (word p=1; p<i; p++) CHECK(scalar(buf[2+p]) <= scalar(buf[3+p]));
+            // Untimed preflight also checks the precise input multiset.
+            if (argc == 5 && !j && i) {
+                uint32_t *ref = malloc(i*sizeof(*ref));
+                CHECK(ref);
+                uint32_t seed = i;
+                for (word k=0; k<i; ++k) {
+                    ref[k] = seed;
+                    seed = seed*1664525u + 1013904223u;
+                }
+                qsort(ref,i,sizeof(*ref),compare_elem);
+                for (word k=0; k<i; ++k) CHECK(scalar(buf[k+3]) == ref[k]);
+                free(ref);
+            }
+            release(xs);
+        }
+    } else if (!strcmp(k,"const_fold") || !strcmp(k,"rbmap_checkpoint")) {
+        word p = argc==5 ? ((Two)sym("bench"))(a,tag(n),tag(strtoull(argv[4],NULL,10)))
+                         : ((One)sym("bench"))(a,tag(n));
+        printf("%" PRIu64 " %" PRIu64 "\n",scalar(object(p)[1]),scalar(object(p)[2]));
+        release(p);
+    } else {
+        word v = scalar(((One)sym("bench"))(a,tag(n)));
+        printf("%s%" PRIu64 "\n",!strcmp(k,"unionfind") ? "ok " : "",v);
+    }
+    drain(a,UINT64_MAX);
+    CHECK(heap[0] <= heap[1] && !heap[2]);
+    return 0;
+}

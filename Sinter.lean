@@ -25,9 +25,13 @@ import Sinter.Frontend.SpecializeTest
 import Sinter.Frontend.OleanGraph
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.OleanPlugin
+import Sinter.Frontend.OperationalBodies
+import Sinter.Frontend.ExecutableChecks
 import Sinter.Perceus.Anf
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.TmcWitness
+import Sinter.Perceus.ArrayLayout
+import Sinter.Perceus.ArrayCow
 import Sinter.Perceus.Optimize
 import Sinter.Perceus.UnboxContify
 import Sinter.Perceus.Scalar
@@ -35,6 +39,7 @@ import Sinter.Perceus.RcSound
 import Sinter.Perceus.CheckPerceusSim
 import Sinter.Perceus.LowerSsaSim
 import Sinter.Runtime.Allocator
+import Sinter.Runtime.ArrayChecks
 import Sinter.Runtime.IncineratorGc
 import Sinter.Runtime.DomainEffects
 import Sinter.Vat.Shape

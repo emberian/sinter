@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.ObjectHeader
+import Sinter.Perceus.ArrayLayout
 import Trjitt.ByteBounds
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
@@ -7,7 +7,7 @@ import Sinter.Ir.Sem
 /-!
 # Zero-C Size-Class Slab & Bounded-Budget Lazy-Drop Allocator in `SinterSSA` (`Sinter.Runtime.Allocator`)
 
-Implements the standalone `Mach` runtime heap and Perceus memory-recycling engine directly as 7
+Implements the standalone `Mach` runtime heap and Perceus memory-recycling engine directly as 14
 verified `SinterSSA` procedures (`0` C runtime lines, `0` `mimalloc`, `0` `libleanshared`):
 
 1. **Two-Arena Zero-C Memory Geometry**:
@@ -22,7 +22,7 @@ verified `SinterSSA` procedures (`0` C runtime lines, `0` `mimalloc`, `0` `lible
        eliminating unbounded recursive drop cascades so every 1 kHz frame tick bounds reclamation
        work strictly by `maxSteps`.
 
-2. **7 `SinterSSA` Runtime Procedures (`runtimeFuncs`)**:
+2. **Core `SinterSSA` Runtime Procedures (`runtimeFuncs`)**:
    - `proc 0` (`mach_alloc_obj`): $O(1)$ size-class free-list pop (`1..8` fields) or bump-pointer
      carve with OOM trap check (`bumpPtr + bytes ≤ heapLimit`).
    - `proc 1` (`mach_dup_val`): 1-branch unboxed scalar short-circuit or `rc + 1` header update.
@@ -667,7 +667,9 @@ def freeShellFunc : SinterFunc :=
     let isSmall  ← alu .and64 ge1 le8
     let nfm1     ← aluI .sub64 nfields 1
     let smallOff ← aluI .add64 (← aluI .shl64 nfm1 3) 48
-    let headOff  ← sel isSmall smallOff cVarOff
+    let tag ← aluI .and64 (← aluI .lshr64 hdr 32) 65535
+    let arr ← cmp .eq tag (← constI64 Perceus.arrayObjTag.toUInt64)
+    let headOff ← sel arr (← constI64 Perceus.ArrayLayout.freeHead.toUInt64) (← sel isSmall smallOff cVarOff)
     let oldHead  ← load64 heapViewId headOff 0
     let freeHdr  ← aluI .shl64 layout 48
     store64 heapViewId ptr freeHdr 0
@@ -713,7 +715,12 @@ def drainDropsFunc : SinterFunc :=
     let wOff    ← aluI .shl64 newHead 3
     let ptr     ← load64 worklistViewId wOff 0
     let hdr     ← load64 heapViewId ptr 0
-    let scan    ← aluI .and64 (← aluI .lshr64 hdr 48) 255
+    let fixed ← aluI .and64 (← aluI .lshr64 hdr 48) 255
+    let tag ← aluI .and64 (← aluI .lshr64 hdr 32) 65535
+    let arr ← cmp .eq tag (← constI64 Perceus.arrayObjTag.toUInt64)
+    -- The smallest slab has one word after the header.
+    let scan ← sel arr (← load64 0 ptr Perceus.ArrayLayout.sizeOff) fixed
+    let payloadBase ← sel arr (← aluI .add64 ptr (Perceus.ArrayLayout.dataOff - 8)) ptr
     endBr bInnerHdr [cZero]
 
     enterBlock bInnerHdr
@@ -723,7 +730,7 @@ def drainDropsFunc : SinterFunc :=
     endBrCond moreChild bInnerBdy [] bRecycle []
 
     enterBlock bInnerBdy
-    let slotOff  ← alu .add64 ptr (← aluI .shl64 childIdx 3)
+    let slotOff  ← alu .add64 payloadBase (← aluI .shl64 childIdx 3)
     let childVal ← load64 heapViewId slotOff 8
     let _        ← callI64 procDropLazyIdx [childVal]
     let nextIdx  ← aluI .add64 childIdx 1
@@ -740,10 +747,207 @@ def drainDropsFunc : SinterFunc :=
     enterBlock bDone
     endRet steps
 
+open AllocBuildM Perceus in
+/-- Allocate an empty buffer. The free chain links through the former size
+    slot, preserving capacity. Unlink only exact matches. -/
+def arrayAllocFunc : SinterFunc :=
+  buildProc "mach_array_alloc" 1 do
+    let entry ← reserveBlock [.i64]
+    let search ← reserveBlock [.i64]
+    let inspect ← reserveBlock []
+    let pop ← reserveBlock []
+    let bump ← reserveBlock []
+    let commit ← reserveBlock []
+    let init ← reserveBlock [.i64]
+    let oom ← reserveBlock []
+    enterBlock entry
+    let cap := entry.params[0]!
+    let z ← constI64 0
+    let head ← constI64 ArrayLayout.freeHead.toUInt64
+    endBrCond (← cmp .ule cap (← constI64 (2^61 - 4))) search [head] oom []
+    enterBlock search
+    obs 70
+    let link := search.params[0]!
+    let p ← load64 0 link
+    endBrCond (← cmp .eq p z) bump [] inspect []
+    enterBlock inspect
+    let next ← aluI .add64 p ArrayLayout.sizeOff
+    endBrCond (← cmp .eq (← load64 0 p ArrayLayout.capOff) cap) pop [] search [next]
+    enterBlock pop
+    store64 0 link (← load64 0 next)
+    endBr init [p]
+    enterBlock bump
+    let base ← load64 0 z offBumpPtr
+    let bytes ← aluI .add64 (← aluI .shl64 cap 3) ArrayLayout.dataOff
+    let stop ← alu .add64 base bytes
+    let fits ← cmp .ule stop (← load64 0 z offHeapLimit)
+    endBrCond (← alu .and64 fits (← cmp .uge stop base)) commit [] oom []
+    enterBlock commit
+    store64 0 z stop offBumpPtr
+    endBr init [base]
+    enterBlock init
+    let out := init.params[0]!
+    store64 0 out (← constI64 (packObjHdr 1 arrayObjTag 0))
+    store64 0 out z ArrayLayout.sizeOff
+    store64 0 out cap ArrayLayout.capOff
+    store64 0 z (← aluI .add64 (← load64 0 z offAllocCount) 1) offAllocCount
+    endRet out
+    enterBlock oom
+    endTrap 10
+
+open AllocBuildM Perceus in
+/-- Consume one reference, yielding a unique buffer. A growing unique
+    buffer transfers its references. Shared copies acquire each slot. -/
+def arrayPrepareFunc : SinterFunc :=
+  buildProc "mach_array_prepare" 2 do
+    let entry ← reserveBlock [.i64,.i64]
+    let reuse ← reserveBlock []
+    let clone ← reserveBlock []
+    let loop ← reserveBlock [.i64]
+    let copy ← reserveBlock []
+    let retain ← reserveBlock []
+    let write ← reserveBlock []
+    let finish ← reserveBlock []
+    let free ← reserveBlock []
+    let dec ← reserveBlock []
+    enterBlock entry
+    let a := entry.params[0]!
+    let push := entry.params[1]!
+    let z ← constI64 0
+    let one ← constI64 1
+    let hdr ← load64 0 a
+    let unique ← cmp .eq hdr one true
+    let n ← load64 0 a ArrayLayout.sizeOff
+    let cap ← load64 0 a ArrayLayout.capOff
+    let grow ← alu .and64 push (← cmp .eq n cap)
+    endBrCond (← alu .and64 unique (← cmp .eq grow z)) reuse [] clone []
+    enterBlock reuse
+    endRet a
+    enterBlock clone
+    let twice ← aluI .shl64 cap 1
+    let four ← constI64 4
+    let bigger ← sel (← cmp .ult twice four) four twice
+    let dst ← callI64 ArrayLayout.alloc [← sel grow bigger cap]
+    store64 0 dst n ArrayLayout.sizeOff
+    endBr loop [z]
+    enterBlock loop
+    obs 80
+    let i := loop.params[0]!
+    endBrCond (← cmp .ult i n) copy [] finish []
+    enterBlock copy
+    let off ← aluI .shl64 i 3
+    let v ← load64 0 (← alu .add64 a off) ArrayLayout.dataOff
+    endBrCond unique write [] retain []
+    enterBlock retain
+    let _ ← callI64 procDupIdx [v]
+    endBr write []
+    enterBlock write
+    store64 0 (← alu .add64 dst off) v ArrayLayout.dataOff
+    endBr loop [← aluI .add64 i 1]
+    enterBlock finish
+    endBrCond unique free [] dec []
+    enterBlock free
+    let _ ← callI64 procFreeShellIdx [a]
+    endRet dst
+    enterBlock dec
+    store64 0 a (← aluI .sub64 hdr 1)
+    endRet dst
+
+open AllocBuildM Perceus in
+def arrayPushFunc : SinterFunc :=
+  buildProc "mach_array_push" 2 do
+    let entry ← reserveBlock [.i64,.i64]
+    enterBlock entry
+    let dst ← callI64 ArrayLayout.prepare [entry.params[0]!, ← constI64 1]
+    let n ← load64 0 dst ArrayLayout.sizeOff
+    store64 0 (← alu .add64 dst (← aluI .shl64 n 3)) entry.params[1]! ArrayLayout.dataOff
+    store64 0 dst (← aluI .add64 n 1) ArrayLayout.sizeOff
+    endRet dst
+
+open AllocBuildM Perceus in
+/-- Check indices before making a copy. An out-of-range set still consumes
+    the supplied value. A swap transfers slots without changing their RCs. -/
+def arrayUpdateFunc (swap : Bool) : SinterFunc :=
+  buildProc (if swap then "mach_array_swap" else "mach_array_set") 3 do
+    let entry ← reserveBlock [.i64,.i64,.i64]
+    let update ← reserveBlock []
+    let skip ← reserveBlock []
+    enterBlock entry
+    let a := entry.params[0]!
+    let i := entry.params[1]!
+    let x := entry.params[2]!
+    let n ← load64 0 a ArrayLayout.sizeOff
+    let valid ← cmp .ult i n
+    let ok ← if swap then do alu .and64 valid (← cmp .ult x n) else pure valid
+    endBrCond ok update [] skip []
+    enterBlock update
+    let dst ← callI64 ArrayLayout.prepare [a, ← constI64 0]
+    let pi ← alu .add64 dst (← aluI .shl64 i 3)
+    let old ← load64 0 pi ArrayLayout.dataOff
+    if swap then
+      let pj ← alu .add64 dst (← aluI .shl64 x 3)
+      let other ← load64 0 pj ArrayLayout.dataOff
+      store64 0 pj old ArrayLayout.dataOff
+      store64 0 pi other ArrayLayout.dataOff
+    else
+      let _ ← callI64 procDropLazyIdx [old]
+      store64 0 pi x ArrayLayout.dataOff
+    endRet dst
+    enterBlock skip
+    if !swap then
+      let _ ← callI64 procDropLazyIdx [x]
+      pure ()
+    endRet a
+
+open AllocBuildM Perceus in
+def arrayReplicateFunc : SinterFunc :=
+  buildProc "mach_array_replicate" 2 do
+    let entry ← reserveBlock [.i64,.i64]
+    let loop ← reserveBlock [.i64]
+    let fill ← reserveBlock []
+    let done ← reserveBlock []
+    enterBlock entry
+    let n := entry.params[0]!
+    let v := entry.params[1]!
+    let a ← callI64 ArrayLayout.alloc [n]
+    endBr loop [← constI64 0]
+    enterBlock loop
+    obs 120
+    let i := loop.params[0]!
+    endBrCond (← cmp .ult i n) fill [] done []
+    enterBlock fill
+    let _ ← callI64 procDupIdx [v]
+    store64 0 (← alu .add64 a (← aluI .shl64 i 3)) v ArrayLayout.dataOff
+    endBr loop [← aluI .add64 i 1]
+    enterBlock done
+    let _ ← callI64 procDropLazyIdx [v]
+    store64 0 a n ArrayLayout.sizeOff
+    endRet a
+
+open AllocBuildM Perceus in
+def arrayGetFunc : SinterFunc :=
+  buildProc "mach_array_get" 2 do
+    let entry ← reserveBlock [.i64,.i64]
+    let read ← reserveBlock []
+    let invalid ← reserveBlock []
+    enterBlock entry
+    let a := entry.params[0]!
+    let i := entry.params[1]!
+    endBrCond (← cmp .ult i (← load64 0 a ArrayLayout.sizeOff)) read [] invalid []
+    enterBlock read
+    endRet (← load64 0 (← alu .add64 a (← aluI .shl64 i 3)) ArrayLayout.dataOff)
+    enterBlock invalid
+    endTrap 11
+
 /-- All 7 Zero-C `SinterSSA` runtime allocator & Perceus RC procedures (`proc 0 .. proc 6`). -/
-def runtimeFuncs : Array SinterFunc :=
+def coreRuntimeFuncs : Array SinterFunc :=
   #[allocObjFunc, dupValFunc, dropLazyFunc, resetObjFunc,
     reuseOrAllocFunc, freeShellFunc, drainDropsFunc]
+
+/-- Keep the original seven entry indices stable. -/
+def runtimeFuncs := coreRuntimeFuncs ++
+  #[arrayAllocFunc, arrayPrepareFunc, arrayPushFunc, arrayUpdateFunc false,
+    arrayUpdateFunc true, arrayReplicateFunc, arrayGetFunc]
 
 /-- Standalone `SinterModule` for the Zero-C allocator runtime (`entryFunc = 6`: `mach_drain_drops`). -/
 def allocatorModule : SinterModule :=
@@ -776,7 +980,7 @@ theorem mkFreshHeapArenas_wf :
 
 set_option maxRecDepth 65536 in
 /-- Full SSA dominance, `WireQty.one` linear arena-token discipline, and coarse `ObservePt`
-    loop-back-edge slack verification for all 7 runtime procedures in `allocatorModule`. -/
+    loop-back-edge slack verification for all runtime procedures in `allocatorModule`. -/
 theorem allocatorModule_wf :
     checkModuleWf allocatorModule = true := rfl
 
@@ -2113,9 +2317,9 @@ def treeLifecycleDriver : SinterFunc :=
     let rv ← alu .or64 w4 (← aluI .shl64 recycledNode 40)
     endRet rv
 
-/-- 8-procedure test `SinterModule` (`runtimeFuncs.push treeLifecycleDriver`, `entryFunc = 7`). -/
+/-- 8-procedure test `SinterModule` (`coreRuntimeFuncs.push treeLifecycleDriver`, `entryFunc = 7`). -/
 def treeLifecycleModule : SinterModule :=
-  { funcs := runtimeFuncs.push treeLifecycleDriver, entryFunc := 7 }
+  { funcs := coreRuntimeFuncs.push treeLifecycleDriver, entryFunc := 7 }
 
 set_option maxRecDepth 65536 in
 theorem treeLifecycleModule_wf :

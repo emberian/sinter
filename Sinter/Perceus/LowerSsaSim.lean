@@ -103,7 +103,7 @@ def widthOf (op : AnfPrimOp) (a b : Nat) : Nat :=
   | .eq | .lt | .le => 1
   | .add => min 64 (1 + max a b)
   | .mul => min 64 (a + b)
-  | .shl => 64
+  | .shl | .sub64 => 64
   | .bitAnd => min a b
   | .bitOr | .bitXor => max a b
   | .mask8 => 8
@@ -167,7 +167,7 @@ theorem compute_fits (op : AnfPrimOp) (a b : Cell) :
     · rw [UInt64.toNat_div]; exact Nat.lt_of_le_of_lt (Nat.div_le_self ..) ex
   case mod =>
     split
-    · decide
+    · exact ex
     · rw [UInt64.toNat_mod]; exact Nat.lt_of_le_of_lt (Nat.mod_le ..) ex
   case bitAnd =>
     rw [UInt64.toNat_and]
@@ -176,7 +176,7 @@ theorem compute_fits (op : AnfPrimOp) (a b : Cell) :
     · rw [Nat.min_eq_right l]; exact Nat.lt_of_le_of_lt Nat.and_le_right hb
   case bitOr => rw [UInt64.toNat_or]; exact Nat.or_lt_two_pow xa xb
   case bitXor => rw [UInt64.toNat_xor]; exact Nat.xor_lt_two_pow xa xb
-  case shl => exact UInt64.toNat_lt _
+  case shl | sub64 => exact UInt64.toNat_lt _
   case lshr =>
     rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
     exact Nat.lt_of_le_of_lt (Nat.div_le_self ..) ex
@@ -315,7 +315,7 @@ theorem emitRawPrim_correct (o : AnfPrimOp) (a b : UInt64) :
     unfold rawResult
     first
     | rw [show emitted .div = pre ++ [.alu .udiv64 7 0 6, .select .i64 2 3 4 7] from rfl]
-    | rw [show emitted .mod = pre ++ [.alu .urem64 7 0 6, .select .i64 2 3 4 7] from rfl]
+    | rw [show emitted .mod = pre ++ [.alu .urem64 7 0 6, .select .i64 2 3 0 7] from rfl]
     rw [runSlots_append, before, Option.bind_some]
     by_cases hb : b = 0
     · subst b; rfl
@@ -338,6 +338,27 @@ theorem emitRawPrim_correct (o : AnfPrimOp) (a b : UInt64) :
 #trjitt_verify_axioms runSlots_cons
 #trjitt_verify_axioms runSlots_append
 #trjitt_verify_axioms emitRawPrim_correct
+
+theorem modular_subtraction (a b : UInt64) :
+    emitted .sub64 = [.alu .sub64 2 0 1] ∧
+    rawResult .sub64 a b = some (a - b) ∧
+    evalAnfPrim .mask32 (evalAnfPrim .sub64 a b) 0 =
+      (a.toUInt32 - b.toUInt32).toUInt64 := by
+  refine ⟨rfl, emitRawPrim_correct _ _ _, ?_⟩
+  rw [← UInt64.toUInt32_sub]
+  apply UInt64.toNat_inj.mp
+  simp only [evalAnfPrim, UInt64.toNat_and, UInt32.toNat_toUInt64, UInt64.toNat_toUInt32]
+  exact Nat.and_two_pow_sub_one_eq_mod _ 32
+
+/-- #tooth. Substituting the natural-number lowering loses both borrows. -/
+theorem tooth_subtraction_underflow :
+    rawResult .sub64 0 1 = some 0xffffffffffffffff ∧
+    rawResult .mask32 (evalAnfPrim .sub64 0 1) 0 = some 0xffffffff ∧
+    rawResult .sub 0 1 = some 0 ∧ rawResult .sub 0 1 ≠ rawResult .sub64 0 1 := by
+  decide +kernel
+
+#trjitt_verify_axioms modular_subtraction
+#trjitt_verify_axioms tooth_subtraction_underflow
 
 structure PC where
   fn : UInt16
@@ -1429,10 +1450,11 @@ def exactOperand (width : Nat) (a : Wire) :=
 def prim (op : AnfPrimOp) (a b : Wire) : Wire :=
   match op with
   | .add => .alu .add64 a b
+  | .sub64 => .alu .sub64 a b
   | .sub => .mux (.cmp .ult false a b) (.lit 0) (.alu .sub64 a b)
   | .mul => .alu .mul64 a b
   | .div => .mux (.cmp .eq false b (.lit 0)) (.lit 0) (.alu .udiv64 a (guard b))
-  | .mod => .mux (.cmp .eq false b (.lit 0)) (.lit 0) (.alu .urem64 a (guard b))
+  | .mod => .mux (.cmp .eq false b (.lit 0)) a (.alu .urem64 a (guard b))
   | .bitAnd => .alu .and64 a b
   | .bitOr => .alu .or64 a b
   | .bitXor => .alu .xor64 a b

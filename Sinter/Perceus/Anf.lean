@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.ObjectHeader
+import Sinter.Perceus.ArrayLayout
 import Trjitt.ByteBounds
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
@@ -48,7 +48,6 @@ open Sinter.Ir
 
 /-- Special boxed object tags for higher-order closures (PAPs) and COW arrays/byte-slices. -/
 def closureObjTag : UInt16 := 0xFFFE
-def arrayObjTag   : UInt16 := 0xFFFD
 
 /-- Tag an unboxed 63-bit scalar or nullary constructor index as `(v <<< 1) ||| 1`. -/
 @[inline] def tagScalar (v : UInt64) : UInt64 :=
@@ -113,7 +112,7 @@ inductive AnfAtom where
 
 /-- Unboxed scalar ALU & comparison primitives. -/
 inductive AnfPrimOp where
-  | add | sub | mul | div | mod
+  | add | sub | sub64 | mul | div | mod
   | bitAnd | bitOr | bitXor | shl | lshr
   | eq | lt | le
   | mask8 | mask16 | mask32
@@ -122,10 +121,11 @@ inductive AnfPrimOp where
 def evalAnfPrim (op : AnfPrimOp) (a b : UInt64) : UInt64 :=
   match op with
   | .add    => a + b
+  | .sub64  => a - b
   | .sub    => if a < b then 0 else a - b
   | .mul    => a * b
   | .div    => if b == 0 then 0 else a / b
-  | .mod    => if b == 0 then 0 else a % b
+  | .mod    => if b == 0 then a else a % b
   | .bitAnd => a &&& b
   | .bitOr  => a ||| b
   | .bitXor => a ^^^ b
@@ -149,6 +149,9 @@ inductive AnfRhs where
   | mkPap       (funcIdx : Nat) (arity : Nat) (captured : List AnfAtom)
   | applyN      (clos : AnfAtom) (args : List AnfAtom)
   | mkArray     (elems : List AnfAtom)
+  | arrayReserve (cap : AnfAtom)
+  | arrayReplicate (count val : AnfAtom)
+  | arraySwapCow (arr : AnfVar) (i j : AnfAtom)
   | arrayLen    (arr : AnfVar)
   | arrayGet    (arr : AnfVar) (idx : AnfAtom)
   | arraySetCow (arr : AnfVar) (idx val : AnfAtom)
@@ -346,6 +349,19 @@ def evalPureRhs (fuel : Nat) (decls : List AnfFunDecl) (env : PureEnv) (rhs : An
       | _, _ => none
     | .mkArray elems =>
       (evalPureAtoms env elems).map .array
+    | .arrayReserve cap => do
+      let .scalar _ ← evalPureAtom env cap | none
+      return .array []
+    | .arrayReplicate count val => do
+      let .scalar n ← evalPureAtom env count | none
+      return .array (List.replicate n.toNat (← evalPureAtom env val))
+    | .arraySwapCow arr i j => do
+      let .array es ← env.lookup? arr | none
+      let .scalar x ← evalPureAtom env i | none
+      let .scalar y ← evalPureAtom env j | none
+      match es[x.toNat]?, es[y.toNat]? with
+      | some a, some b => return .array ((es.set x.toNat b).set y.toNat a)
+      | _, _ => return .array es
     | .arrayLen arr =>
       match env.lookup? arr with
       | some (.array es) => some (.scalar es.length.toUInt64)
@@ -829,6 +845,30 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
       let (evals, env') ← env.consumeAtoms elems
       let (addr, h') := h.allocFresh (.array evals)
       .ok (.ptr addr, h', env')
+    | .arrayReserve cap => do
+      let .scalar _ ← env.peekAtom cap | throw .typeMismatch
+      let (a,h') := h.allocFresh (.array [])
+      return (.ptr a,h',env)
+    | .arrayReplicate count val => do
+      let .scalar n ← env.peekAtom count | throw .typeMismatch
+      let (v,env') ← env.consumeAtom val
+      let h' ← if n == 0 then h.dropVal fuel' v else h.dupVals (List.replicate (n.toNat - 1) v)
+      let (a,h'') := h'.allocFresh (.array (List.replicate n.toNat v))
+      return (.ptr a,h'',env')
+    | .arraySwapCow arr i j => do
+      let .scalar x ← env.peekAtom i | throw .typeMismatch
+      let .scalar y ← env.peekAtom j | throw .typeMismatch
+      let (.ptr a,env') ← env.consumeOwned arr | throw .typeMismatch
+      let .live rc (.array es) := h.getCell a | throw .typeMismatch
+      if rc == 0 then throw (.zeroRefCount a)
+      let some vx := es[x.toNat]? | return (.ptr a,h,env')
+      let some vy := es[y.toNat]? | return (.ptr a,h,env')
+      let swapped := (es.set x.toNat vy).set y.toNat vx
+      if rc == 1 then
+        return (.ptr a, { h.setCell a (.live 1 (.array swapped)) with reuseHits := h.reuseHits + 1 }, env')
+      let h' ← (h.setCell a (.live (rc - 1) (.array es))).dupVals es
+      let (a',h'') := h'.allocFresh (.array swapped)
+      return (.ptr a',h'',env')
     | .arrayLen arr =>
       match env.peekVar? arr with
       | some (.ptr a) =>
@@ -1020,6 +1060,9 @@ def rhsOwnedUses (decls : List AnfFunDecl) (x : AnfVar) : AnfRhs → Nat
   | .mkPap _ _ cap       => atomsConsumeList x cap
   | .applyN fn as        => atomConsumesVar x fn + atomsConsumeList x as
   | .mkArray es          => atomsConsumeList x es
+  | .arrayReserve _      => 0
+  | .arrayReplicate _ v  => atomConsumesVar x v
+  | .arraySwapCow a _ _  => if x == a then 1 else 0
   | .arrayLen _          => 0
   | .arrayGet _ _        => 0
   | .arraySetCow arr _ v => (if x == arr then 1 else 0) + atomConsumesVar x v
@@ -1039,6 +1082,9 @@ def rhsTouchesVar (x : AnfVar) : AnfRhs → Bool
   | .mkPap _ _ cap        => cap.any (atomTouchesVar x)
   | .applyN fn as         => atomTouchesVar x fn || as.any (atomTouchesVar x)
   | .mkArray es           => es.any (atomTouchesVar x)
+  | .arrayReserve c       => atomTouchesVar x c
+  | .arrayReplicate n v   => atomTouchesVar x n || atomTouchesVar x v
+  | .arraySwapCow a i j   => x == a || atomTouchesVar x i || atomTouchesVar x j
   | .arrayLen arr         => x == arr
   | .arrayGet arr idx     => x == arr || atomTouchesVar x idx
   | .arraySetCow arr i v  => x == arr || atomTouchesVar x i || atomTouchesVar x v
@@ -1237,6 +1283,8 @@ def perceusElabExpWith : Nat → List AnfFunDecl → List (Nat × List AnfVar) �
               | _,         _      => (own, bor)) ([], [])
         | .applyN fn as =>
           ((fn :: as).filterMap atomVarOpt, [])
+        | .arraySwapCow arr .. => ([arr], [])
+        | .arrayReplicate _ v => ([v].filterMap atomVarOpt, [])
         | .arraySetCow arr _ v | .arrayPushCow arr v =>
           (arr :: ([v].filterMap atomVarOpt), [])
         | _ => ([], [])
@@ -1690,6 +1738,7 @@ def emitRawPrim (op : AnfPrimOp) (ua ub : VReg) : LowerM VReg := do
   let raw ← freshVReg .i64
   match op with
   | .add    => emitSlot (.alu .add64 raw ua ub)
+  | .sub64  => emitSlot (.alu .sub64 raw ua ub)
   | .sub    =>
     let ltR ← freshVReg .i64
     let zR ← emitConst 0
@@ -1717,7 +1766,7 @@ def emitRawPrim (op : AnfPrimOp) (ua ub : VReg) : LowerM VReg := do
     emitSlot (.cmp .eq false isZ ub zR)
     emitSlot (.select .i64 safeB isZ oR ub)
     emitSlot (.alu .urem64 rR ua safeB)
-    emitSlot (.select .i64 raw isZ zR rR)
+    emitSlot (.select .i64 raw isZ ua rR)
   | .bitAnd => emitSlot (.alu .and64 raw ua ub)
   | .bitOr  => emitSlot (.alu .or64 raw ua ub)
   | .bitXor => emitSlot (.alu .xor64 raw ua ub)
@@ -1920,6 +1969,11 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
+/-- An incomplete runtime must fail module validation, even when the user
+    happens to have a function with the same index and arity. -/
+private def arrayCall (idx : UInt16) (args : List VReg) : LowerM VReg := do
+  emitCallSlot (if (← get).baseFuncs > ArrayLayout.get.toNat then idx else 0xffff) args
+
 def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VReg := do
   let layout := (← get).layout
   let wide := layout.wide.contains dst
@@ -1970,52 +2024,25 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0) : LowerM VRe
     | none =>
       return closR
   | .mkArray elems =>
-    let eRegs ← elems.mapM resolveAtom
-    if hasRuntime then
-      let tagR ← emitConst arrayObjTag.toUInt64
-      let nfR  ← emitConst (layoutWord eRegs.length 0)
-      let ptrR ← emitCallSlot runtimeAllocIdx [tagR, nfR]
-      (List.range eRegs.length).forM fun i =>
-        emitHeapStore ptrR eRegs[i]! ((8 * (i + 1)).toUInt32)
-      return ptrR
-    else
-      emitConst erasedScalarWord
+    let n ← emitConst elems.length.toUInt64
+    let ptr ← arrayCall ArrayLayout.alloc [n]
+    elems.zipIdx.forM fun (e,i) =>
+      do emitHeapStore ptr (← resolveAtom e) (ArrayLayout.dataOff + (8*i).toUInt32)
+    emitHeapStore ptr n ArrayLayout.sizeOff
+    return ptr
+  | .arrayReserve cap => arrayCall ArrayLayout.alloc [← resolveWord true cap]
+  | .arrayReplicate count val =>
+    arrayCall ArrayLayout.replicate [← resolveWord true count, ← resolveAtom val]
   | .arrayLen arr =>
-    let arrR ← resolveAtom (.var arr)
-    let hdrR ← emitHeapLoad arrR 0
-    let nfR ← freshVReg .i64
-    let shlR ← freshVReg .i64
-    let tagR ← freshVReg .i64
-    emitSlot (.aluImm .lshr64 nfR hdrR 48)
-    emitSlot (.aluImm .shl64 shlR nfR 1)
-    emitSlot (.aluImm .or64 tagR shlR 1)
-    return tagR
+    emitTag (← emitHeapLoad (← resolveAtom (.var arr)) ArrayLayout.sizeOff)
   | .arrayGet arr idx =>
-    let arrR ← resolveAtom (.var arr)
-    let idxR ← resolveAtom idx
-    let uIdx ← freshVReg .i64
-    let offR ← freshVReg .i64
-    let ptrOff ← freshVReg .i64
-    emitSlot (.aluImm .lshr64 uIdx idxR 1)
-    emitSlot (.aluImm .shl64 offR uIdx 3)
-    emitSlot (.alu .add64 ptrOff arrR offR)
-    emitHeapLoad ptrOff 8
+    arrayCall ArrayLayout.get [← resolveAtom (.var arr), ← resolveWord true idx]
   | .arraySetCow arr idx val =>
-    let arrR ← resolveAtom (.var arr)
-    let idxR ← resolveAtom idx
-    let valR ← resolveAtom val
-    let uIdx ← freshVReg .i64
-    let offR ← freshVReg .i64
-    let ptrOff ← freshVReg .i64
-    emitSlot (.aluImm .lshr64 uIdx idxR 1)
-    emitSlot (.aluImm .shl64 offR uIdx 3)
-    emitSlot (.alu .add64 ptrOff arrR offR)
-    emitHeapStore ptrOff valR 8
-    return arrR
+    arrayCall ArrayLayout.set [← resolveAtom (.var arr), ← resolveWord true idx, ← resolveAtom val]
   | .arrayPushCow arr val =>
-    let arrR ← resolveAtom (.var arr)
-    let _ ← resolveAtom val
-    return arrR
+    arrayCall ArrayLayout.push [← resolveAtom (.var arr), ← resolveAtom val]
+  | .arraySwapCow arr i j =>
+    arrayCall ArrayLayout.swap [← resolveAtom (.var arr), ← resolveWord true i, ← resolveWord true j]
 
 /-- A local lowering pass may emit a pure scalar prefix and supply an already
 decoded condition when its remaining expression starts with an ifScalar. -/
