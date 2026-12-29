@@ -82,13 +82,23 @@ structure Key where
   arity : Nat
   deriving DecidableEq, Repr, Inhabited
 
+mutual
 inductive Trace where
   | ret (v : Sym)
   | prim (op : AnfPrimOp) (a b : Sym) (next : Trace)
   | call (key : Key) (args : List Sym) (next : Trace)
   | branch (c : Sym) (yes no : Trace)
-  | listCase (i : Nat) (nilTag consTag : UInt16) (nil cons : Trace)
+  | casesRef (scrutSlot : Nat) (arms : TraceArms)
   deriving DecidableEq, Repr, Inhabited
+
+/-- Ordered alternatives with an optional default at the end. Keep field
+    counts but abstract over the source and worker's choice of binder names. -/
+inductive TraceArms where
+  | miss
+  | otherwise (body : Trace)
+  | arm (tag : UInt16) (scalar : Bool) (arity : Nat) (body : Trace) (rest : TraceArms)
+  deriving DecidableEq, Repr, Inhabited
+end
 
 def inputs (arity : Nat) := (List.range arity).map Sym.ref
 def plain (fn arity : Nat) : Key := ⟨fn, inputs arity, arity⟩
@@ -144,11 +154,21 @@ def action (ds : List AnfFunDecl) (s : Env) : AnfRhs → Option Action
     else none
   | _ => none
 
-def knownArm (s : Env) (t : UInt16) (xs : List Sym) : List AnfAlt → Option (Env × AnfExp)
-  | [] => none
+/-- Statically known scrutinees visit only the first matching arm or the
+    default. A dynamic scrutinee goes through `driveArms` instead. -/
+private def selectStatic (s : Env) (v : Sym) (d : Option AnfExp) : List AnfAlt → Option (Env × AnfExp)
+  | [] => d.map (s, ·)
   | .mk tag sc ps e :: rest =>
-    if !sc && t == tag && ps.length == xs.length then some (bind s ps xs, e)
-    else knownArm s t xs rest
+    match sc, v with
+    | true, .lit u =>
+      if u == tag.toUInt64 && ps.isEmpty then some (s,e) else selectStatic s v d rest
+    | false, .box t xs =>
+      if t == tag && ps.length == xs.length then some (bind s ps xs, e)
+      else selectStatic s v d rest
+    | _, _ => selectStatic s v d rest
+
+def knownArm (s : Env) (t : UInt16) (xs : List Sym) : List AnfAlt → Option (Env × AnfExp) :=
+  selectStatic s (.box t xs) none
 
 /-- Derive a bounded static spine and the actual arguments for its holes.
     Flattening is untrusted. The replay checks the reconstruction equation. -/
@@ -235,17 +255,18 @@ def emitAction (c : Config) (recur : List Nat → Env → AnfExp → Nat → K �
       let (w, vs) ← edge c f xs
       return .call w vs (← k (n+1) (.ref n))
 
-private structure ListForm where
-  nilTag : UInt16
-  consTag : UInt16
-  x : Nat
-  y : Nat
-  nil : AnfExp
-  cons : AnfExp
+private def bindFields : Env → Nat → List Nat → Env
+  | s, _, [] => s
+  | s, n, x :: xs => bindFields ((x,.ref n)::s) (n+1) xs
 
-private def listForm : List AnfAlt → Option AnfExp → Option ListForm
-  | [.mk a true [] e, .mk b false [x,y] f], none => some ⟨a,b,x,y,e,f⟩
-  | _, _ => none
+private def driveArms (visit : Env → AnfExp → Nat → Option Trace) (s : Env) (n : Nat)
+    (d : Option AnfExp) : List AnfAlt → Option TraceArms
+  | [] => match d with
+    | none => some .miss
+    | some e => (visit s e n).map .otherwise
+  | .mk tag sc ps e :: rest => do
+    let body ← visit (bindFields s n ps) e (n + ps.length)
+    return .arm tag sc ps.length body (← driveArms visit s n d rest)
 
 def drive (c : Config) : Nat → List Nat → Env → AnfExp → Nat → K → Option Trace
   | 0, _, _, _, _, _ => none
@@ -260,15 +281,12 @@ def drive (c : Config) : Nat → List Nat → Env → AnfExp → Nat → K → O
       emitAction c (drive c b) path n k (.call 0 f xs)
     | .cases x alts d => do
       match ← atom s (.var x) with
-      | .box t xs =>
-        let (s', body) ← knownArm s t xs alts
-        drive c b path s' body n k
       | .ref i =>
-        let a ← listForm alts d
-        let s' := (a.y,Sym.ref (n+1)) :: (a.x,Sym.ref n) :: s
-        return .listCase i a.nilTag a.consTag (← drive c b path s a.nil n k)
-          (← drive c b path s' a.cons (n+2) k)
-      | _ => none
+        let arms ← driveArms (fun s e n => drive c b path s e n k) s n d alts
+        return .casesRef i arms
+      | v =>
+        let (s', body) ← selectStatic s v d alts
+        drive c b path s' body n k
     | .ifScalar a yes no => do
       let v ← atom s a
       return .branch v (← drive c b path s yes n k) (← drive c b path s no n k)
@@ -329,26 +347,39 @@ private theorem subst_val (ρ : Store) (vs : List Sym) (x : Sym) :
   | nil => rfl
   | cons _ _ ih it => simp only [List.map_cons, ih, it]
 
-private theorem arm_val (ρ : Store) (s : Env) (t : UInt16) (xs : List Sym)
-    (alts : List AnfAlt) (s' : Env) (body : AnfExp)
-    (h : knownArm s t xs alts = some (s',body)) :
-    ∃ ps, findMatchingPureAlt (.ctor t (xs.map (Sym.val ρ))) alts =
-          some (ps, xs.map (Sym.val ρ), body) ∧
-       Env.val ρ s' = PureEnv.bindMany (Env.val ρ s) ps (xs.map (Sym.val ρ)) := by
+private def selectPure (env : PureEnv) (v : PureVal) (alts : List AnfAlt) (d : Option AnfExp) :=
+  match findMatchingPureAlt v alts with
+  | some (ps,vs,e) => some (env.bindMany ps vs,e)
+  | none => d.map (env, ·)
+
+private theorem arm_val (ρ : Store) {s s' : Env} {v : Sym} {d : Option AnfExp}
+    {alts : List AnfAlt} {body : AnfExp} (hv : ∀ i, v ≠ .ref i)
+    (h : selectStatic s v d alts = some (s',body)) :
+    selectPure (Env.val ρ s) (v.val ρ) alts d = some (Env.val ρ s',body) := by
   induction alts with
-  | nil => cases h
+  | nil => cases d <;> cases h; rfl
   | cons alt alts ih =>
     obtain ⟨tag,sc,ps,e⟩ := alt
-    cases sc
-    · simp only [knownArm, Bool.not_false, Bool.true_and] at h
-      simp only [findMatchingPureAlt, List.length_map]
-      split at h
-      · next he =>
-          cases h
-          rw [ite_eq_left he]
-          exact ⟨_, rfl, bind_val ..⟩
-      · next he => rw [ite_eq_right he]; exact ih h
-    · exact ih h
+    rw [selectStatic.eq_def] at h
+    cases v with
+    | ref i => exact False.elim (hv i rfl)
+    | lit u =>
+      cases sc
+      · exact ih h
+      · simp only [selectPure, Sym.val, findMatchingPureAlt] at ih ⊢
+        dsimp only at h
+        split at h
+        · next he => cases h; rw [ite_eq_left he]; rfl
+        · next he => rw [ite_eq_right he]; exact ih h
+    | box t xs =>
+      cases sc
+      · simp only [selectPure, Sym.val, symVals_map, findMatchingPureAlt, List.length_map] at ih ⊢
+        dsimp only at h
+        split at h
+        · next he => cases h; rw [ite_eq_left he, bind_val]
+        · next he => rw [ite_eq_right he]; exact ih h
+      · exact ih h
+    | pap => cases sc <;> exact ih h
 
 private def primVal (op : AnfPrimOp) : PureVal → PureVal → Option PureVal
   | .scalar a, .scalar b => some (.scalar (evalAnfPrim op a b))
@@ -479,6 +510,11 @@ abbrev Oracle := Key → List PureVal → PureVal → Prop
 private def thenVal (o : Option PureVal) (k : PureVal → Prop) : Prop :=
   match o with | none => False | some v => k v
 
+private def putFields : Store → Nat → List PureVal → Store
+  | ρ, _, [] => ρ
+  | ρ, n, v :: vs => putFields (put ρ n v) (n+1) vs
+
+mutual
 private def Trace.run (calls : Oracle) (result : PureVal) :
     Trace → Nat → Store → Prop
   | .ret x, _, ρ => x.val ρ = result
@@ -490,13 +526,23 @@ private def Trace.run (calls : Oracle) (result : PureVal) :
     match x.val ρ with
     | .scalar u => if u != 0 then yes.run calls result n ρ else no.run calls result n ρ
     | _ => False
+  | .casesRef i arms, n, ρ => arms.run calls result (ρ i) n ρ
 
-  | .listCase i a b nil cons, n, ρ =>
-    match ρ i with
-    | .scalar u => if u == a.toUInt64 then nil.run calls result n ρ else False
-    | .ctor t [hd,tl] => if t == b then
-        cons.run calls result (n+2) (put (put ρ n hd) (n+1) tl) else False
-    | _ => False
+private def TraceArms.run (calls : Oracle) (result : PureVal) (v : PureVal) (n : Nat)
+    (ρ : Store) : TraceArms → Prop
+  | .miss => False
+  | .otherwise t => t.run calls result n ρ
+  | .arm tag sc arity t rest =>
+    match sc, v with
+    | true, .scalar u =>
+      if u == tag.toUInt64 && arity == 0 then t.run calls result n ρ
+      else rest.run calls result v n ρ
+    | false, .ctor c vs =>
+      if c == tag && arity == vs.length then
+        t.run calls result (n + arity) (putFields ρ n vs)
+      else rest.run calls result v n ρ
+    | _, _ => rest.run calls result v n ρ
+end
 
 private def Dir (fw : Bool) (p q : Prop) : Prop := if fw then p → q else q → p
 private def Enough (fw : Bool) (base b fuel : Nat) : Prop :=
@@ -601,12 +647,86 @@ private theorem extend_k {n m : Nat} {ρ σ : Store} {fw : Bool} {calls : Oracle
   exact hk _ _ v t (Nat.le_trans hm hl)
     (fun i hi => (ht i (Nat.lt_of_lt_of_le hi hm)).trans (he i hi))
 
-private theorem list_form_eq (alts : List AnfAlt) (d : Option AnfExp) (a : ListForm)
-    (h : listForm alts d = some a) :
-    alts = [.mk a.nilTag true [] a.nil, .mk a.consTag false [a.x,a.y] a.cons] ∧ d = none := by
-  unfold listForm at h
-  split at h <;> cases h
-  exact ⟨rfl,rfl⟩
+/-- Each field occupies the next trace slot. Older bindings and the
+    continuation remain valid even when an arm shadows a source variable. -/
+private theorem fields_ok {ρ : Store} {n : Nat} {s : Env} (hs : Stable ρ n s)
+    (ps : List Nat) (vs : List PureVal) (hl : ps.length = vs.length) :
+    Ext ρ n (putFields ρ n vs) ∧
+    Stable (putFields ρ n vs) (n + ps.length) (bindFields s n ps) ∧
+    Env.val (putFields ρ n vs) (bindFields s n ps) = (Env.val ρ s).bindMany ps vs := by
+  induction ps generalizing ρ n s vs with
+  | nil =>
+    cases vs <;> try contradiction
+    exact ⟨fun _ _ => rfl, hs, rfl⟩
+  | cons x ps ih =>
+    cases vs with
+    | nil => contradiction
+    | cons v vs =>
+      let σ := put ρ n v
+      have he : Ext ρ n σ := fun i hi => by simp [σ, put, Nat.ne_of_lt hi]
+      have hσ : Stable σ (n+1) ((x,.ref n)::s) := by
+        intro τ ht
+        have he' : Ext ρ n τ := fun i hi => (ht i (by omega)).trans (he i hi)
+        change (x,τ n) :: Env.val τ s = (x,σ n) :: Env.val σ s
+        rw [ht n (by omega), hs τ he', hs σ he]
+      obtain ⟨he',hst,hval⟩ := ih hσ vs (Nat.succ.inj hl)
+      have henv : Env.val σ ((x,.ref n)::s) = (Env.val ρ s).bind x v := by
+        change (x,σ n) :: Env.val σ s = _
+        rw [hs σ he]
+        simp [σ, put, PureEnv.bind]
+      rw [henv] at hval
+      rw [List.length_cons, show n + (ps.length + 1) = n + 1 + ps.length by omega]
+      exact ⟨fun i hi => (he' i (by omega)).trans (he i hi), hst, hval⟩
+
+private def evalArms (fuel : Nat) (ds : List AnfFunDecl) (env : PureEnv) (v : PureVal)
+    (alts : List AnfAlt) (d : Option AnfExp) : Option PureVal :=
+  match findMatchingPureAlt v alts with
+  | some (ps,vs,e) => evalPureExp fuel ds (env.bindMany ps vs) [] e
+  | none => match d with
+    | some e => evalPureExp fuel ds env [] e
+    | none => none
+
+private theorem arms_sim {c : Config} {fw : Bool} {base b fuel : Nat} {calls : Oracle}
+    {result : PureVal} (ih : Sim c fw base calls result b) (hf : Enough fw base b fuel)
+    {ρ : Store} {n : Nat} {s : Env} (hs : Stable ρ n s)
+    {k : K} {p : PureVal → Prop} (hk : KontOk fw calls result n ρ k p)
+    (v : PureVal) {path : List Nat} {alts : List AnfAlt} {d : Option AnfExp} {ts : TraceArms}
+    (ha : driveArms (fun s e n => drive c b path s e n k) s n d alts = some ts) :
+    Dir fw (thenVal (evalArms fuel c.ds (Env.val ρ s) v alts d) p)
+      (ts.run calls result v n ρ) := by
+  induction alts generalizing ts with
+  | nil =>
+    cases d with
+    | none =>
+      cases ha
+      cases fw <;> simp [Dir, evalArms, findMatchingPureAlt, thenVal, TraceArms.run]
+    | some e =>
+      obtain ⟨t,ht,rfl⟩ := Option.map_eq_some_iff.mp ha
+      exact ih _ _ _ _ _ _ _ _ _ ht hf hs hk
+  | cons a alts tail =>
+    obtain ⟨tag,sc,ps,e⟩ := a
+    simp only [driveArms, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ha
+    obtain ⟨body,hb,rest,hr,rfl⟩ := ha
+    have ht := tail hr
+    unfold evalArms at ht ⊢
+    rw [TraceArms.run.eq_def]
+    cases sc <;> cases v <;> try exact ht
+    · rename_i t vs
+      by_cases h : (t == tag && ps.length == vs.length) = true
+      · simp only [findMatchingPureAlt, h, ite_true]
+        obtain ⟨he,hst,hval⟩ := fields_ok hs ps vs (beq_iff_eq.mp (Bool.and_eq_true _ _ |>.mp h).2)
+        have step := ih _ _ _ _ _ _ _ _ _ hb hf hst (extend_k (Nat.le_add_right ..) he hk)
+        rw [hval] at step
+        exact step
+      · simpa only [findMatchingPureAlt, h, Bool.false_eq_true, ite_false] using ht
+    · rename_i u
+      have hempty : (ps.length == 0) = ps.isEmpty := by cases ps <;> rfl
+      by_cases h : (u == tag.toUInt64 && ps.isEmpty) = true
+      · simp only [findMatchingPureAlt, hempty, h, ite_true]
+        have he := List.isEmpty_iff.mp (Bool.and_eq_true _ _ |>.mp h).2
+        subst ps
+        exact ih _ _ _ _ _ _ _ _ _ hb hf hs hk
+      · simpa only [findMatchingPureAlt, hempty, h, Bool.false_eq_true, ite_false] using ht
 
 private theorem drive_sim {c : Config} {fw : Bool} {base : Nat} {calls : Oracle}
     (hc : CallsOk c fw base calls) (result : PureVal) (b : Nat) :
@@ -684,66 +804,28 @@ private theorem drive_sim {c : Config} {fw : Bool} {base : Nat} {calls : Oracle}
       case cases x alts d =>
         simp only [Bind.bind, Option.bind_eq_some_iff] at h
         obtain ⟨v,hv,h⟩ := h
-        cases v <;> try contradiction
-        case ref i =>
+        have eq := atom_val ρ s (.var x)
+        rw [evalPureAtom, hv, Option.map_some] at eq
+        split at h
+        · next i =>
           simp only [Option.bind_eq_some_iff, pure, Option.some.injEq] at h
-          obtain ⟨a,ha,y,hy,z,hz,rfl⟩ := h
-          obtain ⟨rfl,rfl⟩ := list_form_eq alts d a ha
-          have eq := atom_val ρ s (.var x)
-          rw [evalPureAtom, hv, Option.map_some, Sym.val] at eq
-          have hn := ih _ _ _ _ _ _ _ _ _ hy hf' hs hk
-          have hcons (hd tl : PureVal) :
-              Dir fw (thenVal (evalPureExp fuel c.ds
-                ((a.y,tl)::(a.x,hd)::Env.val ρ s) [] a.cons) p)
-                (z.run calls result (n+2) (put (put ρ n hd) (n+1) tl)) := by
-            let σ := put (put ρ n hd) (n+1) tl
-            have he : Ext ρ n σ := by
-              intro j hj
-              simp [σ, put, show j ≠ n+1 by omega, Nat.ne_of_lt hj]
-            have hs' : Stable σ (n+2) ((a.y,.ref (n+1))::(a.x,.ref n)::s) := by
-              intro τ hτ
-              have he' : Ext ρ n τ := fun j hj => (hτ j (by omega)).trans (he j hj)
-              change (a.y,τ (n+1)) :: (a.x,τ n) :: Env.val τ s =
-                (a.y,σ (n+1)) :: (a.x,σ n) :: Env.val σ s
-              rw [hτ _ (by omega), hτ n (by omega), hs τ he', hs σ he]
-            have hu := ih _ _ _ _ _ _ _ _ _ hz hf' hs' (extend_k (by omega) he hk)
-            have hev : Env.val σ ((a.y,.ref (n+1))::(a.x,.ref n)::s) =
-                (a.y,tl)::(a.x,hd)::Env.val ρ s := by
-              change (a.y,σ (n+1)) :: (a.x,σ n) :: Env.val σ s = _
-              rw [hs σ he]
-              simp [σ,put]
-            rw [hev] at hu
-            exact hu
-          simp only [evalPureExp.eq_def (fuel+1), eq, Trace.run]
-          cases ρ i with
-          | scalar u =>
-            by_cases ht : u == a.nilTag.toUInt64
-            · simpa [findMatchingPureAlt, ht, PureEnv.bindMany] using hn
-            · cases fw <;> simp [findMatchingPureAlt, ht, Dir, thenVal]
-          | ctor tag fs =>
-            match fs with
-            | [hd,tl] =>
-              by_cases ht : tag == a.consTag
-              · simpa [findMatchingPureAlt, ht, PureEnv.bindMany, PureEnv.bind] using hcons hd tl
-              · cases fw <;> simp [findMatchingPureAlt, ht, Dir, thenVal]
-            | [] | [_] | _::_::_::_ =>
-              cases fw <;> simp [findMatchingPureAlt, Dir, thenVal]
-          | pap | array => cases fw <;> simp [findMatchingPureAlt, Dir, thenVal]
-        case box tag xs =>
-          simp only [Option.bind_eq_some_iff] at h
-          obtain ⟨⟨s',body⟩,ha,ht⟩ := h
-          have eq := atom_val ρ s (.var x)
-          rw [evalPureAtom, hv, Option.map_some, Sym.val, symVals_map] at eq
-          obtain ⟨ps,hps,he⟩ := arm_val ρ s tag xs alts s' body ha
+          obtain ⟨ts,ha,rfl⟩ := h
+          simp only [evalPureExp.eq_def (fuel+1), eq, Sym.val, Trace.run]
+          exact arms_sim ih hf' hs hk (ρ i) ha
+        · next hknown =>
+          obtain ⟨⟨s',body⟩,ha,ht⟩ := Option.bind_eq_some_iff.mp h
+          have he := arm_val ρ hknown ha
           have hs' : Stable ρ n s' := by
             intro σ hσ
-            obtain ⟨qs,hqs,he'⟩ := arm_val σ s tag xs alts s' body ha
-            have hx := atom_stable hs hv σ hσ
-            simp only [Sym.val, symVals_map, PureVal.ctor.injEq] at hx
-            rw [hx.2, hps] at hqs
-            cases hqs
-            rw [he', hs σ hσ, hx.2, he]
-          simp only [evalPureExp.eq_def (fuel+1), eq, hps, ← he]
+            have he' := arm_val σ hknown ha
+            rw [hs σ hσ, atom_stable hs hv σ hσ, he] at he'
+            exact (Prod.mk.inj (Option.some.inj he')).1.symm
+          have hev : evalPureExp (fuel+1) c.ds (Env.val ρ s) [] (.cases x alts d) =
+              (selectPure (Env.val ρ s) (v.val ρ) alts d).bind
+                (fun (env,e) => evalPureExp fuel c.ds env [] e) := by
+            simp only [evalPureExp.eq_def (fuel+1), eq, selectPure]
+            cases findMatchingPureAlt (v.val ρ) alts <;> cases d <;> rfl
+          rw [hev, he]
           exact ih _ _ _ _ _ _ _ _ _ ht hf' hs' hk
 
 private theorem summary_sim {c : Config} {fw : Bool} {base b : Nat} {calls : Oracle}
@@ -809,25 +891,34 @@ structure Limits where
 
 def source (m : AnfModule) (l : Limits) (ws : List Key) : Config :=
   { ds := m.funcs, allowed := ws.contains, depth := l.depth, inlineDepth := l.inlineDepth }
-def target (m : AnfModule) (ws : List Key) : Config :=
-  { ds := m.funcs, workers := some ws, allowed := ws.contains }
+/-- Slots also include untouched declarations in a partially optimized
+    module. Only workers in the replayed set may be called from its traces. -/
+private def targetAt (m : AnfModule) (slots ws : List Key) : Config :=
+  { ds := m.funcs, workers := some slots, allowed := ws.contains }
+
+def target (m : AnfModule) (ws : List Key) : Config := targetAt m ws ws
 
 def matchesTrace (a b : Option Trace) : Bool :=
   match a, b with
   | some x, some y => x == y
   | _, _ => false
 
-/-- No user-provided proof terms or test vectors. Replay every worker, including
-    its outgoing calls. A failed replay on either side always refuses. -/
-def checkAnfSpecialize (m out : AnfModule) (ws : List Key) (l : Limits := {}) : Bool :=
+private def checkWorkers (m out : AnfModule) (slots ws : List Key) (l : Limits) : Bool :=
+  out.funcs.length == slots.length &&
+  ws.all fun w => matchesTrace (summarize (source m l ws) l.budget w)
+    (summarize (targetAt out slots ws) l.budget w)
+
+/-- Replay the closed set of workers at their actual positions, including
+    every outgoing call. Both the entry and its arity must be accounted for. -/
+def checkAnfSpecializeAt (m out : AnfModule) (slots ws : List Key) (l : Limits := {}) : Bool :=
   match m.funcs[m.entryFunc]? with
   | none => false
   | some d =>
     let root := plain m.entryFunc d.params.length
-    ws.contains root && out.entryFunc == ws.idxOf root &&
-    out.funcs.length == ws.length &&
-    ws.all fun w => matchesTrace (summarize (source m l ws) l.budget w)
-      (summarize (target out ws) l.budget w)
+    ws.contains root && out.entryFunc == slots.idxOf root && checkWorkers m out slots ws l
+
+def checkAnfSpecialize (m out : AnfModule) (ws : List Key) (l : Limits := {}) : Bool :=
+  checkAnfSpecializeAt m out ws ws l
 
 /-! Worker discovery and ANF reconstruction. Even names are trace registers.
 Odd names are fresh heap temporaries. A PAP which escapes the specialization
@@ -836,11 +927,19 @@ would require preserving its external function index, so decline that case. -/
 private def enqueue (todo : List Key) (k : Key) :=
   if todo.contains k then todo else todo ++ [k]
 
+mutual
 private def discover : Trace → List Key → List Key
   | .ret _, ws => ws
   | .prim _ _ _ t, ws => discover t ws
   | .call w _ t, ws => discover t (enqueue ws w)
-  | .branch _ y n, ws | .listCase _ _ _ y n, ws => discover n (discover y ws)
+  | .branch _ y n, ws => discover n (discover y ws)
+  | .casesRef _ arms, ws => discoverArms arms ws
+
+private def discoverArms : TraceArms → List Key → List Key
+  | .miss, ws => ws
+  | .otherwise t, ws => discover t ws
+  | .arm _ _ _ t rest, ws => discoverArms rest (discover t ws)
+end
 
 private def collect (c : Config) (b : Nat) :
     Nat → List Key → List Trace → Option (List Key × List Trace)
@@ -876,6 +975,7 @@ private def materializeArgs (j : Nat) : List Sym → Option (Emit (List AnfAtom)
     return ⟨a.value :: b.value,b.next,a.wrap ∘ b.wrap⟩
 end
 
+mutual
 private def reify (ws : List Key) : Trace → Nat → Nat → Option (AnfExp × Nat)
   | .ret x, n, j => do
     let a ← materialize j x
@@ -892,15 +992,27 @@ private def reify (ws : List Key) : Trace → Nat → Nat → Option (AnfExp × 
       if i == n then return (a.wrap (.tailCall f a.value), max (2*n) a.next)
     let (body,limit) ← reify ws t (n+1) a.next
     return (a.wrap (.letVal (2*n) (.directCall f a.value) body),limit)
-  | .listCase i a b y z, n, j => do
-    let (nil,p) ← reify ws y n j
-    let (cons,q) ← reify ws z (n+2) j
-    return (.cases (2*i) [.mk a true [] nil, .mk b false [2*n,2*(n+1)] cons] none, max p q)
+  | .casesRef i arms, n, j => do
+    let (alts,d,limit) ← reifyArms ws arms n j
+    return (.cases (2*i) alts d, limit)
   | .branch x y z, n, j => do
     let a ← materialize j x
     let (yes,p) ← reify ws y n a.next
     let (no,q) ← reify ws z n a.next
     return (a.wrap (.ifScalar a.value yes no), max p q)
+
+private def reifyArms (ws : List Key) : TraceArms → Nat → Nat →
+    Option (List AnfAlt × Option AnfExp × Nat)
+  | .miss, n, j => some ([], none, max (2*n) j)
+  | .otherwise t, n, j => do
+    let (body,limit) ← reify ws t n j
+    return ([], some body, limit)
+  | .arm tag sc arity t rest, n, j => do
+    let (body,p) ← reify ws t (n+arity) j
+    let (alts,d,q) ← reifyArms ws rest n j
+    let ps := (List.range arity).map fun i => 2*(n+i)
+    return (.mk tag sc ps body :: alts, d, max p q)
+end
 
 private def worker (m : AnfModule) (ws : List Key) (w : Key) (t : Trace) :
     Option AnfFunDecl := do
@@ -923,6 +1035,40 @@ def specializeRoots? (m : AnfModule) (roots : List Nat) (l : Limits := {}) :
 
 def specialize? (m : AnfModule) (l : Limits := {}) : Option (AnfModule × List Key) :=
   specializeRoots? m [m.entryFunc] l
+
+/-- Discover each root with its own limits. Reject a cone independently
+    if reconstruction or replay fails, even if discovery succeeded. -/
+private def cone (m : AnfModule) (l : Limits) (i : Nat) : List Key :=
+  let root := {m with entryFunc := i}
+  match specialize? root l with
+  | some (out,ws) => if checkAnfSpecialize root out ws l then ws else []
+  | none => []
+
+private def originalSlots (m : AnfModule) :=
+  m.funcs.zipIdx.map fun (d,i) => plain i d.params.length
+
+private def rebuild (m : AnfModule) (l : Limits) (slots ws : List Key) :
+    Option (List AnfFunDecl) :=
+  slots.mapM fun w => do
+    if ws.contains w then
+      let t ← summarize (source m l ws) l.budget w
+      worker m slots w t
+    else m.funcs[w.fn]?
+
+/-- Keep the original ABI slots for direct calls, tail calls and PAPs in
+    skipped code. Rebuild the accepted cones together to share workers and
+    resolve calls at their final indices, then replay the combined table. -/
+def specializeIndependently (m : AnfModule) (roots : List Nat) (l : Limits := {}) :
+    AnfModule :=
+  let ws := (roots.eraseDups.flatMap (cone m l)).eraseDups
+  if ws.isEmpty || !roots.all (· < m.funcs.length) then m else
+  let originals := originalSlots m
+  let slots := originals ++ ws.filter fun w => !originals.contains w
+  match rebuild m l slots ws with
+  | none => m
+  | some ds =>
+    let out := {m with funcs := ds}
+    if checkWorkers m out slots ws l then out else m
 
 /-- Unsupported operations and exhausted budgets leave the whole module intact. -/
 def optimizeAnf (m : AnfModule) (l : Limits := {}) : AnfModule :=
@@ -1033,10 +1179,10 @@ private theorem inputs_val (xs : List PureVal) :
   · intro i hi hj
     simp [inputs, Sym.val, store, hj]
 
-private theorem checked_pair {m out : AnfModule} {ws : List Key} {l : Limits}
+private theorem checked_pair {m out : AnfModule} {slots ws : List Key} {l : Limits}
     (h : ws.all (fun w => matchesTrace (summarize (source m l ws) l.budget w)
-      (summarize (target out ws) l.budget w)) = true) :
-    Paired (source m l ws) (target out ws) l.budget := by
+      (summarize (targetAt out slots ws) l.budget w)) = true) :
+    Paired (source m l ws) (targetAt out slots ws) l.budget := by
   refine ⟨fun _ => rfl, ?_⟩
   intro w hw
   have hp := List.all_eq_true.mp h w (List.contains_iff_mem.mp hw)
@@ -1056,20 +1202,20 @@ private theorem entry_arity {m : AnfModule} {xs : List PureVal} {v : PureVal} {f
 
 /-- Both directions quantify over arbitrary PureVal inputs, including non-scalars.
 Fuel is an interpreter depth bound. The trace can charge different depths on the two sides. -/
-theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits)
-    (h : checkAnfSpecialize m out ws l = true) (args : List PureVal) (v : PureVal) :
+theorem checkAnfSpecializeAt_sound (m out : AnfModule) (slots ws : List Key) (l : Limits)
+    (h : checkAnfSpecializeAt m out slots ws l = true) (args : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m args = some v) ↔ (∃ g, evalPureModule g out args = some v) := by
-  unfold checkAnfSpecialize at h
+  unfold checkAnfSpecializeAt checkWorkers at h
   cases hd : m.funcs[m.entryFunc]? with
   | none => rw [hd] at h; contradiction
   | some d =>
     rw [hd] at h
     simp only [Bool.and_eq_true, beq_iff_eq] at h
-    obtain ⟨⟨⟨hw,ho⟩,_⟩,hall⟩ := h
+    obtain ⟨⟨hw,ho⟩,_,hall⟩ := h
     let w := plain m.entryFunc d.params.length
     have hp := checked_pair hall
     have hw' : (source m l ws).allowed w = true := hw
-    have hrev : Paired (target out ws) (source m l ws) l.budget :=
+    have hrev : Paired (targetAt out slots ws) (source m l ws) l.budget :=
       ⟨fun _ => rfl, fun k hk => by
         obtain ⟨t,a,b⟩ := hp.2 k hk
         exact ⟨t,b,a⟩⟩
@@ -1079,9 +1225,9 @@ theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits
       rw [ha, inputs_val]
       rfl
     have right (ha : d.params.length = args.length) (f : Nat) :
-        (target out ws).exec w args f = evalPureModule f out args := by
-      change invoke out.funcs (ws.idxOf w) f ((inputs d.params.length).map _) = _
-      change out.entryFunc = ws.idxOf w at ho
+        (targetAt out slots ws).exec w args f = evalPureModule f out args := by
+      change invoke out.funcs (slots.idxOf w) f ((inputs d.params.length).map _) = _
+      change out.entryFunc = slots.idxOf w at ho
       rw [ha, inputs_val, ← ho]
       rfl
     constructor
@@ -1095,16 +1241,75 @@ theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits
       obtain ⟨d',hd',ht⟩ := ht
       split at ht <;> try contradiction
       next ok =>
-        change out.funcs[ws.idxOf w]? = some d' at hd'
-        change out.entryFunc = ws.idxOf w at ho
+        change out.funcs[slots.idxOf w]? = some d' at hd'
+        change out.entryFunc = slots.idxOf w at ho
         rw [← ho] at hd'
         have ha : d.params.length = args.length := by
-          simp [Config.formals, target, inputs, w, plain] at ok
+          simp [Config.formals, targetAt, inputs, w, plain] at ok
           exact ok.1.trans (entry_arity hg d' hd')
         rw [← right ha] at hg
         exact ⟨_, (left ha _).symm.trans (transfer hrev g w args v hw' hg _ (Nat.le_refl _))⟩
 
+#trjitt_verify_axioms checkAnfSpecializeAt_sound
+
+theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits)
+    (h : checkAnfSpecialize m out ws l = true) (args : List PureVal) (v : PureVal) :
+    (∃ f, evalPureModule f m args = some v) ↔ (∃ g, evalPureModule g out args = some v) :=
+  checkAnfSpecializeAt_sound m out ws ws l h args v
+
 #trjitt_verify_axioms checkAnfSpecialize_sound
+
+private theorem original_index {m : AnfModule} {i : Nat} {d : AnfFunDecl}
+    (hd : m.funcs[i]? = some d) (extra : List Key) :
+    (originalSlots m ++ extra).idxOf (plain i d.params.length) = i := by
+  have hi : (originalSlots m)[i]? = some (plain i d.params.length) := by
+    simp [originalSlots, List.getElem?_zipIdx, hd]
+  have hm := List.mem_of_getElem? hi
+  rw [List.idxOf_append, ite_eq_left hm]
+  have he := congrArg Key.fn (List.getElem_idxOf (List.idxOf_lt_length_iff.mpr hm))
+  simpa only [originalSlots, List.getElem_map, List.getElem_zipIdx, Nat.zero_add, plain] using he
+
+/-- Every independently accepted export retains its semantics in the
+    merged module at its original index, even when the main entry failed. -/
+theorem specializeIndependently_sound (m : AnfModule) (roots : List Nat) (l : Limits)
+    (i : Nat) (hi : i ∈ roots) (out : AnfModule) (keys : List Key)
+    (hs : specialize? {m with entryFunc := i} l = some (out,keys))
+    (hc : checkAnfSpecialize {m with entryFunc := i} out keys l = true)
+    (args : List PureVal) (v : PureVal) :
+    (∃ f, evalPureModule f {m with entryFunc := i} args = some v) ↔
+    (∃ g, evalPureModule g {specializeIndependently m roots l with entryFunc := i}
+      args = some v) := by
+  have hk : cone m l i = keys := by simp only [cone, hs, hc, ite_true]
+  unfold checkAnfSpecialize checkAnfSpecializeAt at hc
+  dsimp only at hc
+  cases hd : m.funcs[i]? with
+  | none => rw [hd] at hc; contradiction
+  | some d =>
+    rw [hd] at hc
+    simp only [Bool.and_eq_true] at hc
+    let ws := (roots.eraseDups.flatMap (cone m l)).eraseDups
+    have hm : plain i d.params.length ∈ ws := by
+      apply List.mem_eraseDups.mpr
+      apply List.mem_flatMap.mpr
+      exact ⟨i, List.mem_eraseDups.mpr hi, hk.symm ▸ List.contains_iff_mem.mp hc.1.1⟩
+    unfold specializeIndependently
+    dsimp only
+    split
+    · rfl
+    split
+    · rfl
+    split
+    · next h =>
+      let slots := originalSlots m ++ ws.filter fun w => !(originalSlots m).contains w
+      apply checkAnfSpecializeAt_sound _ _ slots ws l _ args v
+      unfold checkAnfSpecializeAt
+      dsimp only
+      rw [hd]
+      simp only [Bool.and_eq_true, beq_iff_eq]
+      exact ⟨⟨List.contains_iff_mem.mpr hm, (original_index hd _).symm⟩, h⟩
+    · rfl
+
+#trjitt_verify_axioms specializeIndependently_sound
 
 set_option maxRecDepth 8192 in
 example : evalPureModule 5 (optimizeAnf dictBench) [.scalar 7] = some (.scalar 26) := rfl
@@ -1181,6 +1386,48 @@ theorem list_worker :
 
 #trjitt_verify_axioms list_worker
 
+/-- A runtime search tree with empty, leaf and five-field colored node
+    constructors. Pass the comparison method in a one-field dictionary. -/
+def rbtreeBench : AnfModule :=
+  let driver : AnfFunDecl := {
+    name := "lookup", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.mkPap 2 2 []) (
+      .letVal 3 (.ctorBox 0 [.var 2]) (.tailCall 1 [.var 3,.var 0,.var 1])) }
+  let leaf := AnfExp.letVal 5 (.prim .eq (.var 1) (.var 3))
+    (.ifScalar (.var 5) (.ret (.var 4)) (.ret (.scalar 0)))
+  -- color, left, key, value, right
+  let node := AnfExp.letVal 8 (.projField 0 0) (
+    .letVal 9 (.applyN (.var 8) [.var 1,.var 5]) (
+    .ifScalar (.var 9) (.tailCall 1 [.var 0,.var 1,.var 4]) (
+      .letVal 10 (.applyN (.var 8) [.var 5,.var 1]) (
+      .ifScalar (.var 10) (.tailCall 1 [.var 0,.var 1,.var 7]) (.ret (.var 6))))))
+  let search : AnfFunDecl := {
+    name := "search", params := [(0,.owned),(1,.owned),(2,.owned)]
+    body := .cases 2 [.mk 0 true [] (.ret (.scalar 0)), .mk 1 false [3,4] leaf,
+      .mk 2 false [3,4,5,6,7] node] (some (.ret (.scalar 99))) }
+  let lt : AnfFunDecl := {
+    name := "lt", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.prim .lt (.var 0) (.var 1)) (.ret (.var 2)) }
+  ⟨[driver,search,lt],0⟩
+
+private def tree : PureVal :=
+  .ctor 2 [.scalar 0, .ctor 1 [.scalar 3,.scalar 42], .scalar 5, .scalar 17,
+    .ctor 1 [.scalar 8,.scalar 23]]
+
+set_option maxRecDepth 32768 in
+theorem rbtree_dictionary_specialized :
+    count rbtreeBench = ⟨1,2,1,3⟩ ∧
+    count (optimizeAnf rbtreeBench) = ⟨0,0,0,3⟩ ∧
+    evalPureModule 48 rbtreeBench [.scalar 3,tree] = some (.scalar 42) ∧
+    evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,tree] = some (.scalar 42) ∧
+    evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 5,tree] = some (.scalar 17) ∧
+    evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 8,tree] = some (.scalar 23) ∧
+    evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,.scalar 0] = some (.scalar 0) ∧
+    evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,.ctor 2 []] = some (.scalar 99) :=
+  ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms rbtree_dictionary_specialized
+
 /-- A direct call remains visible when inlining is disabled. Both captures
     and actual arguments still have to agree with the worker signature. -/
 def noInline : Limits := { inlineDepth := 0 }
@@ -1194,6 +1441,28 @@ theorem direct_saturation :
     rcMeasure (optimizeAnf dictBench noInline) 15 = some (42,0) := ⟨rfl,rfl⟩
 
 #trjitt_verify_axioms direct_saturation
+
+/-- The only call lives in the default. Replaying a different default
+    must fail even when every explicit alternative still agrees. -/
+private def defaultBench (n : UInt64) : AnfModule :=
+  let d : AnfFunDecl := {
+    name := "fallback", params := [(0,.owned)]
+    body := .cases 0 [.mk 0 true [] (.ret (.scalar 0)),
+      .mk 1 false [1] (.ret (.var 1)), .mk 2 false [] (.ret (.scalar 2))]
+      (some (.tailCall 1 [.scalar 40,.scalar n])) }
+  ⟨[d,dictBench.funcs[2]!],0⟩
+
+set_option maxRecDepth 16384 in
+theorem tooth_default_refused :
+    (match specialize? (defaultBench 2) noInline with
+    | none => false
+    | some (out,ws) => checkAnfSpecialize (defaultBench 2) out ws noInline &&
+        !checkAnfSpecialize (defaultBench 3) out ws noInline) = true ∧
+    evalPureModule 16 (optimizeAnf (defaultBench 2) noInline) [.array []] = some (.scalar 42) ∧
+    evalPureModule 16 (optimizeAnf (defaultBench 2) noInline) [.ctor 2 []] = some (.scalar 2) :=
+  ⟨rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms tooth_default_refused
 
 /-- #tooth. A one-argument call to a binary PAP must not become a direct call.
 The pure program returns a function. A forged worker drops the capture. -/

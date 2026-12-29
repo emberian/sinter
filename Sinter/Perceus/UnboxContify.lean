@@ -323,7 +323,7 @@ def lowerDefault (visit : Scope → AnfExp → Option AnfExp) (s : Scope) :
   | some d => (visit s d).map some
 
 /-- A failed scope check, unsupported operation or exhausted depth budget
-    causes a transactional fallback to the input module. -/
+    leaves the enclosing declaration unchanged. -/
 def rewriteExp (loop : Option Nat) : Nat → Scope → AnfExp → Option AnfExp
   | 0, _, _ => none
   | b+1, s, e =>
@@ -722,9 +722,7 @@ private def transformDecl (contify : Bool) (ds : List AnfFunDecl) (d : AnfFunDec
                    nextFreshId := max d.nextFreshId helper.nextFreshId }
 
 private def transform (contify : Bool) (m : AnfModule) : AnfModule :=
-  match m.funcs.mapM (transformDecl contify m.funcs) with
-  | none => m
-  | some ds => {m with funcs := ds}
+  {m with funcs := m.funcs.map fun d => (transformDecl contify m.funcs d).getD d}
 
 def unboxKnownCtors (m : AnfModule) : AnfModule := transform false m
 
@@ -781,19 +779,6 @@ private theorem block_ok {c : Frame} (hc : Calls c) {d : AnfFunDecl} {e : AnfExp
   exact rewrite_ok hc budget _ _ _ _ _ _ _ (extend_ok (valid_nil [] σ) he
     (by rw [List.length_map,hl])) hb hf
 
-private theorem map_at {ds os : List AnfFunDecl} {fn : AnfFunDecl → Option AnfFunDecl}
-    (h : ds.mapM fn = some os) (f : Nat) :
-    (ds[f]? = none ∧ os[f]? = none) ∨
-    ∃ d o, ds[f]? = some d ∧ os[f]? = some o ∧ fn d = some o := by
-  induction ds generalizing os f with
-  | nil => cases h; left; simp
-  | cons d ds ih =>
-    simp only [List.mapM_cons,Bind.bind,Option.bind_eq_some_iff,pure,Option.some.injEq] at h
-    obtain ⟨o,ho,rest,hr,rfl⟩ := h
-    cases f with
-    | zero => exact .inr ⟨d,o,rfl,rfl,ho⟩
-    | succ f => exact ih hr f
-
 private def Runs (ds os : List AnfFunDecl) (fw : Bool) (n : Nat) :=
   ∀ i j f vs, (if fw then i ≤ n ∧ (budget+1)*n ≤ j else j ≤ n ∧ (budget+1)*n ≤ i) →
     Dir fw (invoke ds f i vs) (invoke os f j vs) ∧
@@ -806,11 +791,85 @@ private theorem smaller {ds os : List AnfFunDecl} {fw : Bool} {n : Nat} (ih : Ru
   have h := ih i j f vs (by cases fw <;> simp [Enough] at hf ⊢ <;> omega)
   exact ⟨h.1,fun e => h.2 js (ok f e)⟩
 
+/-- A skipped body still runs with the new declaration table. Simulate
+    identical syntax at the same fuel bounds as calls, including PAPs that
+    may invoke a rewritten function and then apply further arguments. -/
+private def Unchanged (ds os : List AnfFunDecl) (fw : Bool) (n : Nat) :=
+  ∀ i j, (if fw then i ≤ n ∧ (budget+1)*n ≤ j else j ≤ n ∧ (budget+1)*n ≤ i) →
+    (∀ ρ js e, Dir fw (evalPureExp i ds ρ js e) (evalPureExp j os ρ js e)) ∧
+    (∀ ρ r, Dir fw (evalPureRhs i ds ρ r) (evalPureRhs j os ρ r)) ∧
+    (∀ v vs, Dir fw (evalPureApply i ds v vs) (evalPureApply j os v vs))
+
+private theorem unchanged_succ {ds os : List AnfFunDecl} {fw : Bool} {n : Nat}
+    (calls : Runs ds os fw n) (prev : Unchanged ds os fw n) : Unchanged ds os fw (n+1) := by
+  intro i j hf
+  rw [Nat.mul_succ] at hf
+  cases i <;> cases j
+  case zero.zero | zero.succ | succ.zero =>
+    cases fw <;> simp [Dir,evalPureExp,evalPureRhs,evalPureApply] at hf ⊢
+  rename_i i j
+  have bound : if fw then i ≤ n ∧ (budget+1)*n ≤ j else j ≤ n ∧ (budget+1)*n ≤ i := by
+    cases fw <;> simp at hf ⊢ <;> omega
+  obtain ⟨exp,rhs,ap⟩ := prev i j bound
+  have call (f : Nat) (vs : List PureVal) := (calls i j f vs bound).1
+  have direct (ρ : PureEnv) (f : Nat) (xs : List AnfAtom) :
+      Dir fw (evalPureRhs (i+1) ds ρ (.directCall f xs))
+        (evalPureRhs (j+1) os ρ (.directCall f xs)) := by
+    rw [evalPureRhs,evalPureRhs]
+    cases evalPureAtoms ρ xs with
+    | none => cases ds[f]? <;> cases os[f]? <;> exact reflDir _ _
+    | some vs =>
+      have h := call f vs
+      simp only [invoke,evalPureModule] at h
+      cases hd : ds[f]? <;> cases ho : os[f]? <;> rw [hd,ho] at h <;> exact h
+  refine ⟨?_,?_,?_⟩
+  · intro ρ js e
+    cases e <;> simp only [evalPureExp.eq_def (i+1),evalPureExp.eq_def (j+1)] <;>
+      try exact exp _ _ _
+    case letVal x r e =>
+      have h := bindDir (rhs ρ r) (fun v => evalPureExp i ds (ρ.bind x v) js e)
+        (fun v => evalPureExp j os (ρ.bind x v) js e) (fun _ => exp _ _ _)
+      cases hi : evalPureRhs i ds ρ r <;> cases hj : evalPureRhs j os ρ r <;>
+        rw [hi,hj] at h <;> exact h
+    case tailCall f xs => exact direct ρ f xs
+    all_goals (repeat' first | exact exp _ _ _ | exact reflDir _ _ | split)
+  · intro ρ r
+    cases r <;> rw [evalPureRhs,evalPureRhs] <;> try exact reflDir _ _
+    case directCall f xs => exact direct ρ f xs
+    case applyN => split <;> first | exact ap _ _ | exact reflDir _ _
+  · intro v vs
+    cases v <;> try exact reflDir _ _
+    rename_i f ar cs
+    by_cases h : (cs ++ vs).length < ar
+    · simp only [evalPureApply,h,ite_true]; exact reflDir _ _
+    have run (fs : List AnfFunDecl) (k : Nat) :
+        evalPureApply (k+1) fs (.pap f ar cs) vs =
+          (invoke fs f k ((cs ++ vs).take ar)).bind fun w =>
+            if ((cs ++ vs).drop ar).isEmpty then some w
+            else evalPureApply k fs w ((cs ++ vs).drop ar) := by
+      simp only [evalPureApply,h,ite_false,invoke,evalPureModule,List.length_take,
+        Nat.min_eq_left (Nat.le_of_not_lt h)]
+      cases fs[f]? with
+      | none => rfl
+      | some d =>
+        by_cases he : d.params.length = ar
+        · simp only [he,beq_self_eq_true,bne_self_eq_false,Bool.false_eq_true,ite_true,ite_false]
+          cases evalPureExp k fs _ [] d.body <;> rfl
+        · simp [he]
+    rw [run,run]
+    apply bindDir (call _ _)
+    intro w
+    split <;> first | exact ap _ _ | exact reflDir _ _
 
 private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
-    (h : ds.mapM (transformDecl flag ds) = some os) (n : Nat) : Runs ds os fw n := by
+    (h : os = ds.map fun d => (transformDecl flag ds d).getD d) (n : Nat) :
+    Runs ds os fw n ∧ Unchanged ds os fw n := by
   induction n with
   | zero =>
+    constructor
+    case right =>
+      intro i j hf
+      cases fw <;> simp at hf <;> subst_vars <;> simp [Dir,evalPureExp,evalPureRhs,evalPureApply]
     intro i j f vs hf
     have empty (fs : List AnfFunDecl) : invoke fs f 0 vs = none := by
       unfold invoke evalPureModule
@@ -828,16 +887,27 @@ private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
       obtain ⟨rfl,_⟩ := hf
       simp [Dir,empty]
   | succ n ih =>
+    obtain ⟨ih,prev⟩ := ih
+    have same := unchanged_succ ih prev
+    refine ⟨?_,same⟩
     intro i j f vs hf
+    have keep := (same i j hf).1
     rw [Nat.mul_succ] at hf
     have direct := smaller ih none [] (by intro _ h; contradiction)
     have loop (k : Nat) (js : List PureJp) (ok : Joined ds k js) :=
       smaller ih (some k) js (fun _ e => by cases e; exact ok)
     constructor
-    · rcases map_at h f with ⟨hd,ho⟩ | ⟨d,o,hd,ho,ht⟩
-      · simp only [invoke,evalPureModule,hd,ho]
-        exact reflDir _ _
-      simp only [invoke,evalPureModule,hd,ho]
+    · have ho := congrArg (fun fs : List AnfFunDecl => fs[f]?) h
+      simp only [List.getElem?_map] at ho
+      simp only [invoke,evalPureModule,ho]
+      cases ds[f]?
+      · exact reflDir _ _
+      rename_i d
+      simp only [Option.map_some]
+      cases ht : transformDecl flag ds d
+      · simp only [Option.getD_none]
+        split <;> first | exact keep _ _ _ | exact reflDir _ _
+      simp only [Option.getD_some]
       unfold transformDecl at ht
       split at ht
       next =>
@@ -880,17 +950,16 @@ private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
 private theorem transform_sound (flag : Bool) (m : AnfModule) (xs : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m xs = some v) ↔
     (∃ j, evalPureModule j (transform flag m) xs = some v) := by
-  unfold transform
-  split
-  next => rfl
-  next os h =>
-    constructor
-    · rintro ⟨i,hi⟩
-      exact ⟨(budget+1)*i,(transfer (fw := true) h i i ((budget+1)*i) m.entryFunc xs
-        ⟨Nat.le_refl _,Nat.le_refl _⟩).1 v hi⟩
-    · rintro ⟨j,hj⟩
-      exact ⟨(budget+1)*j,(transfer (fw := false) h j ((budget+1)*j) j m.entryFunc xs
-        ⟨Nat.le_refl _,Nat.le_refl _⟩).1 v hj⟩
+  let os := (transform flag m).funcs
+  have runs (fw : Bool) (n : Nat) :=
+    (transfer (ds := m.funcs) (os := os) (flag := flag) (fw := fw) rfl n).1
+  constructor
+  · rintro ⟨i,hi⟩
+    exact ⟨(budget+1)*i,(runs true i i ((budget+1)*i) m.entryFunc xs
+      ⟨Nat.le_refl _,Nat.le_refl _⟩).1 v hi⟩
+  · rintro ⟨j,hj⟩
+    exact ⟨(budget+1)*j,(runs false j ((budget+1)*j) j m.entryFunc xs
+      ⟨Nat.le_refl _,Nat.le_refl _⟩).1 v hj⟩
 
 theorem unboxKnownCtors_sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m xs = some v) ↔

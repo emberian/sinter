@@ -980,6 +980,22 @@ private def addBlockTokAndGuardDefsSlice (bSlots : List SinterSlot) (seen : List
       if acc.contains gOut then none else some (gOut :: acc)
     | _ => some acc
 
+/-- Single-pass topological dominance fast-path for acyclic forward CFGs (`p < bi` for all preds). -/
+private def domForward? (nb : Nat) (preds : Array (List Nat))
+    (localDefs : Array (List VReg)) : Option (Array (List VReg)) := do
+  let (ins, _) ← (List.range nb).foldlM
+    (init := ((#[] : Array (List VReg)), (#[] : Array (List VReg)))) fun (ins, outs) i => do
+      let incoming ← match preds[i]! with
+        | [] => some []
+        | p :: ps => do
+          let first ← outs[p]?
+          ps.foldlM (init := first) fun shared q => do
+            let other ← outs[q]?
+            return shared.filter other.contains
+      return (ins.push incoming, outs.push (localDefs[i]! ++ incoming))
+  return ins
+
+/-- Gauss-Seidel greatest-fixed-point dominance solver for cyclic CFGs (`~2` passes on natural loops). -/
 private def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
     Nat → Array (List VReg) → Array (List VReg) → Array (List VReg)
   | 0, domIn, _ => domIn
@@ -992,12 +1008,14 @@ private def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array 
           match preds[bi]! with
           | [] => (accIn.push [], accOut.push localDefs[bi]!)
           | p0 :: ps =>
-            let inter := ps.foldl (fun acc p => acc.filter (curOut[p]!.contains)) curOut[p0]!
+            let getOut (p : Nat) : List VReg :=
+              if p < bi then accOut[p]! else curOut[p]!
+            let inter := ps.foldl (fun acc p => acc.filter (getOut p).contains) (getOut p0)
             (accIn.push inter, accOut.push (localDefs[bi]! ++ inter))
     if nOut == curOut then nIn else domFixLoop nb preds localDefs fuel nIn nOut
 
 /-- Compute dominating non-token definitions `domIn[b]` available at entry of each block `b`
-    using pre-decoded `bSlices` + early-exit fixed-point convergence. -/
+    using pre-decoded `bSlices` + 1-pass DAG fast-path / Gauss-Seidel loop convergence. -/
 def computeDomDefsFromSlices (fn : SinterFunc) (bSlices : Array (List SinterSlot)) : Option (Array (List VReg)) :=
   let nb := fn.blocks.size
   if nb == 0 || bSlices.size != nb then none else
@@ -1020,9 +1038,12 @@ def computeDomDefsFromSlices (fn : SinterFunc) (bSlices : Array (List SinterSlot
   | some (allDefs, localRev) =>
     let localDefs := localRev.reverse.toArray
     let preds := blockPredsFromSlices nb bSlices
-    let initOut : Array (List VReg) := (List.range nb).foldl (init := Array.empty) fun acc bi =>
-      acc.push (if bi == 0 then localDefs[0]! else allDefs)
-    some (domFixLoop nb preds localDefs nb (Array.replicate nb []) initOut)
+    match domForward? nb preds localDefs with
+    | some ins => some ins
+    | none =>
+      let initOut : Array (List VReg) := (List.range nb).foldl (init := Array.empty) fun acc bi =>
+        acc.push (if bi == 0 then localDefs[0]! else allDefs)
+      some (domFixLoop nb preds localDefs nb (Array.replicate nb []) initOut)
 
 def computeDomDefs (fn : SinterFunc) : Option (Array (List VReg)) :=
   match fn.blockSlices with
