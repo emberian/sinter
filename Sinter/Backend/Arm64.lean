@@ -370,13 +370,13 @@ private def emitCallerSaves (plan : AllocPlan) : List UInt8 × List UInt8 :=
 /-- Per-call-site volatile GPR saves: only save volatile physical GPRs (`0..11`) that hold
     a value actually live across this `.call` (`tokOut`). Falls back to `emitCallerSaves plan`
     if `fn` does not record `tokOut` (e.g. standalone slot tests). -/
-private def emitCallerSavesForCall (fn : SinterFunc) (plan : AllocPlan) (tokOut : VReg) :
+private def emitCallerSavesForCall (live : List (VReg × List VReg)) (plan : AllocPlan) (tokOut : VReg) :
     List UInt8 × List UInt8 :=
   let usedVolatile := ((List.range 12).map Nat.toUInt8).filter fun p =>
-    plan.locs.toList.contains (.physGpr p)
+    plan.locs.contains (.physGpr p)
   if usedVolatile.isEmpty then ([], [])
   else
-    match (computeCallLiveSets fn).find? (fun p => p.1 == tokOut) with
+    match live.find? (fun p => p.1 == tokOut) with
     | none => emitCallerSaves plan
     | some (_, liveAcross) =>
       let liveVol := usedVolatile.filter fun p =>
@@ -686,7 +686,7 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
 /-- Emit 4-byte-aligned ARM64 machine words for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
     Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, `call` with `aCnt > 7`,
     unlowered `shape*` ops, or terminators — zero silent wrong-code or empty-byte wildcards. -/
-def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+def emitBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : Option (List UInt8) :=
   match s with
   | .const64 _ dst imm =>
@@ -867,7 +867,7 @@ def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (c
   | .call _ dst tokOut calleeId aOff aCnt _ =>
     if aCnt > 7 then none else
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let (saveCaller, restoreCaller) := emitCallerSavesForCall fn plan tokOut
+    let (saveCaller, restoreCaller) := emitCallerSavesForCall live plan tokOut
     let prep := saveCaller ++ emitCallRegs plan actuals
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let blPc : Int := (curOff + prep.length : Nat)
@@ -877,6 +877,10 @@ def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (c
     else some (emitFpSimdArm64 plan opCode dst s1 s2 s3 imm32)
   | .shapeGuard .. | .shapeLoad .. | .shapeStore ..
   | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => none
+
+def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+    (s : SinterSlot) : Option (List UInt8) :=
+  emitBodySlotWith? (computeCallLiveSets fn) fn plan funcOffs curOff s
 
 def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : List UInt8 :=
@@ -966,9 +970,9 @@ private def heapMov (store : Bool) (reg index : AReg) (disp : UInt32) : List UIn
     wBytes (if store then encStr64UOff reg x13 disp.toNat
             else encLdr64UOff reg x13 disp.toNat)
 
-def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+def heapBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
-  let masked := fun _ : Unit => emitBodySlot? fn plan offs pc sl
+  let masked := fun _ : Unit => emitBodySlotWith? live fn plan offs pc sl
   match sl with
   | .sliceLoad .w64 true dst vid idx _ disp =>
     if !Perceus.heapWord vid disp then masked () else
@@ -982,9 +986,13 @@ def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     some (pre ++ src ++ heapMov true rs ri disp)
   | _ => masked ()
 
-private def bodyBytes (heap : Bool) (fn : SinterFunc) (plan : AllocPlan)
+def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+    (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
+  heapBodySlotWith? (computeCallLiveSets fn) fn plan offs pc sl
+
+private def bodyBytes (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (pc : Nat) (sl : SinterSlot) : List UInt8 :=
-  ((if heap then heapBodySlot? else emitBodySlot?) fn plan offs pc sl).getD []
+  ((if heap then heapBodySlotWith? else emitBodySlotWith?) live fn plan offs pc sl).getD []
 
 private def layoutOffsetsWith (heap : Bool) (m : SinterModule) (plans : Array AllocPlan) :
     Array Nat × Array (Array Nat) :=
@@ -995,6 +1003,7 @@ private def layoutOffsetsWith (heap : Bool) (m : SinterModule) (plans : Array Al
     fun (cur, fAcc, bAcc) fi =>
       let fn := m.funcs[fi]!
       let plan := plans[fi]!
+      let live := computeCallLiveSets fn
       let fEntry := cur
       let afterPro := cur + (if heap then heapEntry.length else 0) + (emitPrologue fn plan).length
       let nb := fn.blocks.size
@@ -1008,7 +1017,7 @@ private def layoutOffsetsWith (heap : Bool) (m : SinterModule) (plans : Array Al
           let bodyLen := (stop - start) - 1
           let afterBody := (List.range bodyLen).foldl (init := bCur) fun oCur k =>
             match fn.getSlot? (start + k) with
-            | some sl => oCur + (bodyBytes heap fn plan dummyFuncOffs oCur sl).length
+            | some sl => oCur + (bodyBytes heap live fn plan dummyFuncOffs oCur sl).length
             | none    => oCur
           let termLen :=
             match fn.getSlot? (stop - 1) with
@@ -1022,26 +1031,28 @@ def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
     Array Nat × Array (Array Nat) := layoutOffsetsWith false m plans
 
 /-- Emit standalone AArch64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
-private def emitWith (heap : Bool) (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
+private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true) : Option (ByteArray × Arm64ModWitness) :=
   -- X0 carries the arenas. Reject excess parameters before abiArgReg wraps
   -- around to X1. Well-formed calls and tail calls match the callee arity.
-  if !checkModuleWf m || m.funcs.toList.any (·.arity > 7) then none else
+  if m.funcs.toList.any (·.arity > 7) then none else
   if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then none else
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! 16 16)
   let (funcOffs, blkOffsAll) := layoutOffsetsWith heap m plans
   let targets := if heap then funcOffs.map (· + heapEntry.length) else funcOffs
-  let (codeList, fWits, obsAll) := (List.range nf).foldl
-    (init := (([] : List UInt8), Array.empty, Array.empty))
+  -- Track the absolute cursor and flatten reversed slot fragments once.
+  let (pieces, fWits, obsAll) := (List.range nf).foldl
+    (init := (([] : List (List UInt8)), Array.empty, Array.empty))
     fun (bytesAcc, fwAcc, oAcc) fi =>
       let fn := m.funcs[fi]!
       let plan := plans[fi]!
+      let live := computeCallLiveSets fn
       let blkOffs := blkOffsAll[fi]!
       let pro := (if heap then heapEntry else []) ++ emitPrologue fn plan
       let nb := fn.blocks.size
-      let (fnBytes, fnObs) := (List.range nb).foldl
-        (init := (pro, oAcc))
+      let ((fnBytes, _), fnObs) := (List.range nb).foldl
+        (init := ((pro :: bytesAcc, funcOffs[fi]! + pro.length), oAcc))
         fun (bBytes, oCur) bi =>
           let blk := fn.blocks[bi]!
           let start := blk.startOp.toNat
@@ -1051,7 +1062,7 @@ private def emitWith (heap : Bool) (m : SinterModule) : Option (ByteArray × Arm
             (init := (bBytes, oCur))
             fun (sBytes, oS) k =>
               let pc := start + k
-              let curAbsOff := funcOffs[fi]! + sBytes.length
+              let curAbsOff := sBytes.2
               match fn.getSlot? pc with
               | none => (sBytes, oS)
               | some sl =>
@@ -1076,23 +1087,27 @@ private def emitWith (heap : Bool) (m : SinterModule) : Option (ByteArray × Arm
                       obsId, blockId := bi.toUInt16, opIdx := pc.toUInt32,
                       nativeOff := curAbsOff.toUInt32, liveMap := physMap }
                   | _ => oS
-                (sBytes ++ bodyBytes heap fn plan targets curAbsOff sl, oS')
-          let termAbsOff := funcOffs[fi]! + afterBodyBytes.length
+                let bs := bodyBytes heap live fn plan targets curAbsOff sl
+                ((bs :: sBytes.1, curAbsOff + bs.length), oS')
+          let termAbsOff := afterBodyBytes.2
           let termBytes :=
             match fn.getSlot? (stop - 1) with
             | some term => emitTermSlot fn plan targets blkOffs termAbsOff term
             | none      => []
-          (afterBodyBytes ++ termBytes, oBody)
+          ((termBytes :: afterBodyBytes.1, termAbsOff + termBytes.length), oBody)
       let fw : Arm64FuncWitness := {
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs }
-      (bytesAcc ++ fnBytes, fwAcc.push fw, fnObs)
-  some (ByteArray.mk { toList := codeList }, { funcs := fWits, observeTable := obsAll })
+      (fnBytes, fwAcc.push fw, fnObs)
+  some (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+
+def emitModuleArm64OfWf (m : SinterModule) (wf : checkModuleWf m = true) :=
+  emitWith false m wf
 
 def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
-  emitWith false m
+  if h : checkModuleWf m then emitModuleArm64OfWf m h else none
 
 def emitHeapArm64 (p : Perceus.HeapProgram) : Option (ByteArray × Arm64ModWitness) :=
-  emitWith true p.ir
+  if h : checkModuleWf p.ir then emitWith true p.ir h else none
 
 /-- Read X3 before the spill overwrites it, swap X1 and X2, and pad the
     caller save with XZR. The field offset uses ADD X13, X3, #40 directly. -/
@@ -1116,7 +1131,7 @@ theorem call_register_shuffle_and_field_offset :
     use caller-saved GPRs (`0..11`), per-call-site volatile saves shrink to `0` STP/LDPs. -/
 theorem call_crossing_zero_caller_saves_arm64 :
     let plan := linearScanAlloc sampleCallAndMovFunc 16 16
-    emitCallerSavesForCall sampleCallAndMovFunc plan 6 = ([], []) := by decide +kernel
+    emitCallerSavesForCall (computeCallLiveSets sampleCallAndMovFunc) plan 6 = ([], []) := by decide +kernel
 
 #trjitt_verify_axioms call_crossing_zero_caller_saves_arm64
 

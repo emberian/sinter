@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Runtime.IncineratorOps
 import Sinter.Runtime.DomainEffects
 import Trjitt.ByteBounds
@@ -546,6 +546,20 @@ def dropLazyFunc : SinterFunc :=
     endTrap 12
 
 open AllocBuildM in
+/-- The worklist is a stack with zero as its empty head. Only a shared
+    candidate can benefit from paying down deferred releases. Read the
+    header again after the call, including for the shared decrement. -/
+private def refreshedHeader (ptr zero one : VReg) (drain ready : BlkHandle) : AllocBuildM VReg := do
+  let shared ← cmp .ugt (← load64 heapViewId ptr) one true
+  let work ← cmp .ne (← load64 heapViewId zero offWorkHead) zero
+  endBrCond (← alu .and64 shared work) drain [] ready []
+  enterBlock drain
+  let _ ← callI64 procDrainDropsIdx [← constI64 64]
+  endBr ready []
+  enterBlock ready
+  load64 heapViewId ptr
+
+open AllocBuildM in
 /-- `proc 3` — `mach_reset_obj(scrut) -> reuseTok`:
     $O(1)$-depth Perceus `reset`! If `(scrut &&& 1) != 0` or `scrut < 128`, returns `0`.
     Reads `hdr := Arena0[scrut]`, `rc := hdr &&& 0xFFFFFFFF`, `scan := (hdr >>> 48) &&& 255`:
@@ -557,6 +571,8 @@ def resetObjFunc : SinterFunc :=
   buildProc "mach_reset_obj" 1 do
     let bEntry   ← reserveBlock [.i64]
     let bInspect ← reserveBlock []
+    let drain ← reserveBlock []
+    let ready ← reserveBlock []
     let bDecRc   ← reserveBlock [.i64]
     let bTestOne ← reserveBlock [.i64, .i64]
     let bDetach  ← reserveBlock [.i64]
@@ -577,7 +593,7 @@ def resetObjFunc : SinterFunc :=
     endBrCond skip bRetZero [] bInspect []
 
     enterBlock bInspect
-    let hdr      ← load64 heapViewId scrut 0
+    let hdr      ← refreshedHeader scrut cZero cOne drain ready
     let maskLo32 ← constI64 0xFFFFFFFF
     let rc       ← alu .and64 hdr maskLo32
     let gt1      ← cmp .ugt rc cOne
@@ -1041,6 +1057,8 @@ open AllocBuildM Perceus in
 def arrayPrepareFunc : SinterFunc :=
   buildProc "mach_array_prepare" 2 do
     let entry ← reserveBlock [.i64,.i64]
+    let drain ← reserveBlock []
+    let ready ← reserveBlock []
     let reuse ← reserveBlock []
     let clone ← reserveBlock []
     let loop ← reserveBlock [.i64]
@@ -1055,7 +1073,7 @@ def arrayPrepareFunc : SinterFunc :=
     let push := entry.params[1]!
     let z ← constI64 0
     let one ← constI64 1
-    let hdr ← load64 0 a
+    let hdr ← refreshedHeader a z one drain ready
     let unique ← cmp .eq hdr one true
     let n ← load64 0 a ArrayLayout.sizeOff
     let cap ← load64 0 a ArrayLayout.capOff

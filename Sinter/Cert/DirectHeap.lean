@@ -130,7 +130,9 @@ theorem other_views_masked (fn : SinterFunc) (p : AllocPlan) (f : Array Nat) (pc
     cases h : heapWord vid off with
     | false => rfl
     | true => exact (other (heapWord_view h).1).elim
-  simp only [X64.heapBodySlot?, Arm64.heapBodySlot?, no, Bool.not_false, ↓reduceIte, and_self]
+  simp only [X64.heapBodySlot?, Arm64.heapBodySlot?, X64.heapBodySlotWith?,
+    Arm64.heapBodySlotWith?, X64.emitBodySlot?, Arm64.emitBodySlot?, no,
+    Bool.not_false, ↓reduceIte, and_self]
 
 #trjitt_verify_axioms other_views_masked
 

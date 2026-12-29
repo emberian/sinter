@@ -1,7 +1,7 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Builtins
 import Trjitt.AxiomGate
-import Sinter.Frontend.OperationalBodies
+import Sinter.Frontend.CompileEnv
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
@@ -394,7 +394,7 @@ def isTypeOrMotiveFormer : KExpr → Bool
   | _                => false
 
 /-- True iff inductive type `indNm` in `env` lives in `Prop` (`Sort 0`). -/
-def isPropInductive (env : KEnv) (indNm : KName) : Bool :=
+def isPropInductive (env : CompileEnv) (indNm : KName) : Bool :=
   let s := indNm.toString
   if s == "Eq" || s == "Acc" || s == "True" || s == "False" || s == "And" || s == "Or" ||
      s == "Iff" || s == "Exists" || s == "HEq" then true
@@ -404,7 +404,7 @@ def isPropInductive (env : KEnv) (indNm : KName) : Bool :=
     | none    => false
 
 /-- True iff a value of type `ty` is a `Prop` proof (`Sort 0` inhabitant → erases to `.scalar 0`). -/
-def isPropProofType (env : KEnv) : KExpr → Bool
+def isPropProofType (env : CompileEnv) : KExpr → Bool
   | .forallE _ _ body => isPropProofType env body -- `imax u 0 = 0`: Π into Prop is Prop!
   | e =>
     match e.getAppFnArgs.1 with
@@ -413,12 +413,12 @@ def isPropProofType (env : KEnv) : KExpr → Bool
 
 /-- True iff a parameter of declared type `paramTy` has `.zero` runtime quantity
     (either a `Sort u` type/type-family parameter OR a `Sort 0` `Prop` proof parameter!). -/
-def isErasedParamType (env : KEnv) (paramTy : KExpr) : Bool :=
+def isErasedParamType (env : CompileEnv) (paramTy : KExpr) : Bool :=
   isTypeOrMotiveFormer paramTy || isPropProofType env paramTy
 
 /-- Extract the parameter-by-parameter `.zero`-erasure mask `[b_0, b_1, ...]` from a `forallE`
     declaration type (`true` = erase argument at compile time, `false` = runtime computational argument). -/
-def paramErasureMask (env : KEnv) : KExpr → List Bool
+def paramErasureMask (env : CompileEnv) : KExpr → List Bool
   | .forallE _ dom body => isErasedParamType env dom :: paramErasureMask env body
   | _                   => []
 
@@ -430,7 +430,7 @@ private def appliedPredicate : KExpr → List KExpr → Bool
   | .forallE _ _ body, _ :: rest => appliedPredicate body rest
   | _, _ => false
 
-private def ctorErasureMask (env : KEnv) (ctx : List KExpr) : KExpr → List Bool
+private def ctorErasureMask (env : CompileEnv) (ctx : List KExpr) : KExpr → List Bool
   | .forallE _ dom body =>
     let (head, args) := dom.getAppFnArgs
     let proof := match head with
@@ -461,7 +461,7 @@ private def wordMotive : KExpr → Bool
 
 /-- Only closed primitive heads and complete nullary inductives qualify.
     A polymorphic field keeps the generic tagged representation. -/
-def rawFieldType (env : KEnv) (t : KExpr) : Bool :=
+def rawFieldType (env : CompileEnv) (t : KExpr) : Bool :=
   match t.getAppFnArgs.1 with
   | .const n _ =>
     ["Nat", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int", "Bool"].contains n.toString ||
@@ -473,11 +473,11 @@ def rawFieldType (env : KEnv) (t : KExpr) : Bool :=
 private def fieldTypes (cv : KCtorVal) : List KExpr :=
   (binderTypes cv.type).drop cv.numParams |>.take cv.numFields
 
-def ctorRawMask (env : KEnv) (cv : KCtorVal) : List Bool :=
+def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
   let ts := fieldTypes cv
   (List.range cv.numFields).map fun i => ts[i]?.any (rawFieldType env)
 
-private def signature (env : KEnv) (ty : KExpr) (ps : List AnfVar) : FieldLayout :=
+private def signature (env : CompileEnv) (ty : KExpr) (ps : List AnfVar) : FieldLayout :=
   let ts := (binderTypes ty).filter fun t => !isErasedParamType env t
   { wide := (ps.zip ts).filterMap fun (x,t) => if fullWord t then some x else none
     wideResult := ts.length == ps.length && fullWord (stripForalls ty) }
@@ -537,6 +537,7 @@ structure CompiledFnEntry where
   anfIdx    : Nat
   eraseMask : List Bool
   compArity : Nat
+  staticArgs : List (Nat × KExpr) := []
   deriving Repr, Inhabited
 
 /-- Local variable binding during `KExpr → ANF-Perceus` translation (innermost de Bruijn `0` at head):
@@ -552,13 +553,13 @@ structure ExecutableArtifact where
   exports : List (String × Nat)
   containsPartialDefs : Bool
 
-private def implementation? (env : KEnv) (ops : OperationalBodies) (n : KName) :
+private def implementation? (env : CompileEnv) (ops : OpLookup) (n : KName) :
     Except EraseError (Option KName) := do
   let recName := KName.str n "_unsafe_rec"
   -- Only accept a generated companion from the separately decoded bodies.
-  if (ops.implementedBy.lookup n).isNone &&
-      !ops.bodies.any (fun | .defn d .. => d == recName | _ => false) then return none
-  let dst := match ops.implementedBy.lookup n with
+  if (ops.implementedBy n).isNone &&
+      !ops.hasBody recName then return none
+  let dst := match ops.implementedBy n with
     | some d => d
     | none => recName
   let some (.defn _ us ty ..) := env.findDecl? dst
@@ -572,7 +573,7 @@ private def implementation? (env : KEnv) (ops : OperationalBodies) (n : KName) :
 
 structure EraseSt where
   needsRuntime : Bool := false
-  env        : KEnv
+  env        : CompileEnv
   csimpMap   : List (KName × KName) := []
   fnTable    : List CompiledFnEntry := []
   outFuncs   : Array AnfFunDecl := #[]
@@ -580,7 +581,7 @@ structure EraseSt where
   nextSynth  : Nat := 0
   layout     : FieldLayout := {}
   allowPartial : Bool := false
-  operational : OperationalBodies := {}
+  operational : OpLookup := {}
   containsPartialDefs : Bool := false
 
 /-- Iota-strict state+error monad (`0` `StateT` $2^N$ beta-duplication in kernel WHNF!). -/
@@ -631,12 +632,13 @@ def resolveCsimp (nm : KName) : EraseM KName := do
     set { s with containsPartialDefs := true }
     return dst
   | .ok none =>
-    if s.operational.bodies.any (fun | .defn name .. => name == n | _ => false) then
+    if s.operational.hasBody n then
       set { s with containsPartialDefs := true }
     return n
 
-def lookupCompiledFn? (nm : KName) : EraseM (Option CompiledFnEntry) := do
-  return (← get).fnTable.find? (fun e => e.constName == nm)
+def lookupCompiledFn? (nm : KName) (key : List (Nat × KExpr) := []) :
+    EraseM (Option CompiledFnEntry) := do
+  return (← get).fnTable.find? (fun e => e.constName == nm && e.staticArgs == key)
 
 def lookupFVarBind (fvars : List (KName × AnfVar)) (nm : KName) : Option AnfVar :=
   (fvars.find? (fun p => p.1 == nm)).map Prod.snd
@@ -1027,6 +1029,46 @@ private def standardOp? (s : String) (args : List KExpr) :
     return (← lookupBuiltinByName? (.mkStr2 ty fn), [a,b])
   | _,_ => none
 
+/-- Specialize only syntactically closed values. Named locals introduced
+    by a recursor minor are captures too, independent of binder depth. -/
+private def closedAt (depth : Nat) : KExpr → Bool
+  | .bvar i => i < depth
+  | .fvar _ => false
+  | .app f a => closedAt depth f && closedAt depth a
+  | .lam _ t b | .forallE _ t b => closedAt depth t && closedAt (depth+1) b
+  | .letE _ t v b => closedAt depth t && closedAt depth v && closedAt (depth+1) b
+  | .proj _ _ x => closedAt depth x
+  | _ => true
+
+/-- Beta-specialization of closed callbacks and the builtin Inhabited
+    dictionary. Keep a dummy type binder for each removed parameter, so
+    the existing erasure mask applies unchanged to the original call. -/
+private def specializeValues (env : CompileEnv) (i : Nat) :
+    List KExpr → KExpr → KExpr → List (Nat × KExpr) × KExpr × KExpr
+  | a :: args, .forallE n dom ty, .lam m t body =>
+    let fixed : Bool := match a with
+      | .lam .. => !isErasedParamType env dom && closedAt 0 a
+      | .const name _ => name == .mkSimple "instInhabitedUInt32" &&
+          extractHeadConst? dom == some (.mkSimple "Inhabited")
+      | _ => false
+    if fixed then
+      let replace := fun e => liftBVar 0 1 (substBVar0 0 a e)
+      let (key,ty',b') := specializeValues env (i+1) args (replace ty) (replace body)
+      ((i,a) :: key, .forallE n (.sort .zero) ty', .lam m (.sort .zero) b')
+    else
+      let (key,ty',b') := specializeValues env (i+1) args ty body
+      (key, .forallE n dom ty', .lam m t b')
+  | _, ty, b => ([],ty,b)
+
+/-- #tooth. Reject a callback closing over a local or an opened field. -/
+theorem tooth_callback_capture :
+    closedAt 0 (.lam .anonymous (.sort .zero) (.bvar 0)) = true ∧
+    closedAt 0 (.lam .anonymous (.sort .zero) (.bvar 1)) = false ∧
+    closedAt 0 (.lam .anonymous (.sort .zero) (.fvar .anonymous)) = false :=
+  ⟨rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms tooth_callback_capture
+
 mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
 def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr →
@@ -1149,6 +1191,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
           lowerExprCps fuel' locals fvars b fun y => stringEq x y k
     if let some (op,xs) := standardOp? s args then
       return ← lowerExprListCps fuel' locals fvars xs fun atoms => emitBuiltinCall op atoms k
+    if let some e := env.reduceApp? nm args then
+      return ← lowerExprCps fuel' locals fvars e k
     if s == "Id.run" && args.length >= 2 then
       return ← lowerExprCps fuel' locals fvars (betaApps args[1]! (args.drop 2)) k
     if s == "Pure.pure" && args.length == 4 then
@@ -1177,6 +1221,30 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         let body ← lowerExprCps fuel' locals ((name,pred) :: fvars)
           (betaApps args[3]! (.fvar name :: args.drop 4)) k
         return .ifScalar n (.letVal pred (.prim .sub n (.scalar 1)) body) zero
+    if s == "Option.none" && args.length == 1 then return ← k (.scalar 0)
+    if (s == "Option.some" && args.length == 2) ||
+        ((s == "Except.ok" || s == "Except.error") && args.length == 3) then
+      return ← lowerExprCps fuel' locals fvars args.getLast! fun a =>
+        bindRhs (.ctorBox (if s == "Except.error" then 0 else 1) [a]) k
+    if ["Option.casesOn", "Option.rec", "Option.recOn",
+        "Except.casesOn", "Except.rec", "Except.recOn"].contains s then
+      let opt := s.startsWith "Option."
+      let arity := if opt then 5 else 6
+      if args.length >= arity then
+        let majorLast := s.endsWith ".rec"
+        let major := args[if majorLast then arity-1 else arity-3]!
+        let first := if majorLast then arity-3 else arity-2
+        let extra := args.drop arity
+        return ← lowerExprCps fuel' locals fvars major fun a =>
+          atomToVar a fun v => do
+            let arms ← ([0,1] : List Nat).mapM fun i => do
+              let scalar := opt && i == 0
+              let xs ← if scalar then pure [] else do pure [← freshVar]
+              let ns := xs.map fun x => KName.mkSimple s!"_payload_{x}"
+              let b := betaApps args[first+i]! (ns.map KExpr.fvar ++ extra)
+              let arm ← lowerExprCps fuel' locals (ns.zip xs ++ fvars) b k
+              return AnfAlt.mk i.toUInt16 scalar xs arm
+            return .cases v arms none
     if s == "List.nil" && args.length == 1 then return ← k (.scalar 0)
     if s == "List.cons" && args.length == 3 then
       return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms =>
@@ -1211,7 +1279,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
     if s == "GetElem?.getElem!" || s == "GetElem.getElem" then
       let bang := s == "GetElem?.getElem!"
       if let .const ty _ := (args.headD (.sort .zero)).getAppFnArgs.1 then
-        if ty.toString == "Array" && args.length == 8 then
+        if args.length == 8 && (ty.toString == "Array" ||
+            extractHeadConst? args[4]! == some (.mkStr2 "Array" "instGetElemNatLtSize")) then
           let first := if bang then 6 else 5
           return ← lowerExprListCps fuel' locals fvars ((args.drop first).take 2) fun atoms =>
             emitArrayBuiltin args[2]! .arrayGet atoms k
@@ -1350,7 +1419,16 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         return ← lowerNatRecFixpoint fuel' locals fvars zMinor sMinor major extra k
     if let some rv := env.findRec? nm then
       return ← lowerGeneralRec fuel' locals fvars rv args k
-    if let some entry := ← lookupCompiledFn? nm then
+    -- Resolve the operational target before forming the key. A worker
+    -- is shared only by calls with the same closed values in the same slots.
+    let mut key : List (Nat × KExpr) := []
+    if (← get).allowPartial && args.any (fun | .lam .. => true | _ => false) then
+      if let some (.defn _ us ty v none) := env.findDecl? nm then
+        let (fixed,t,b) := specializeValues env 0 args ty v
+        if !fixed.isEmpty then
+          let _ ← ensureWorker fuel' nm us t b none fixed
+          key := fixed
+    if let some entry := ← lookupCompiledFn? nm key then
       let compArgs := filterCompArgs entry.eraseMask args
       if compArgs.length == entry.compArity then
         return ← lowerExprListCps fuel' locals fvars compArgs fun atoms =>
@@ -1378,10 +1456,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
     | some (.opaqueDecl opNm _ _ none) =>
       throw (.bodylessOpaque opNm)
     | some (.opaqueDecl opNm lps ty (some val)) =>
-      let _ ← ensureDefCompiled fuel' opNm lps ty val none
+      let _ ← ensureWorker fuel' opNm lps ty val none []
       lowerConstApp fuel' locals fvars opNm args k
     | some (.defn defNm lps ty val ext?) =>
-      let _ ← ensureDefCompiled fuel' defNm lps ty val ext?
+      let _ ← ensureWorker fuel' defNm lps ty val ext? []
       lowerConstApp fuel' locals fvars defNm args k
     | some (.auxRec rv) =>
       lowerGeneralRec fuel' locals fvars rv args k
@@ -1652,10 +1730,11 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
       bindRhs (.directCall recFnIdx (capAtoms ++ callAtoms)) k
 
-def ensureDefCompiled : Nat → KName → List KName → KExpr → KExpr → Option String → EraseM Nat
-  | 0, _, _, _, _, _ => throw .fuelExhausted
-  | fuel' + 1, nm, _lps, ty, val, ext? => do
-    if let some existing := ← lookupCompiledFn? nm then
+def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option String →
+    List (Nat × KExpr) → EraseM Nat
+  | 0, _, _, _, _, _, _ => throw .fuelExhausted
+  | fuel' + 1, nm, _lps, ty, val, ext?, staticArgs => do
+    if let some existing := ← lookupCompiledFn? nm staticArgs then
       return existing.anfIdx
     if let some sym := ext? then
       let some prim := lookupBuiltinExternSym? sym | throw (.unregisteredExtern nm sym)
@@ -1673,7 +1752,7 @@ def ensureDefCompiled : Nat → KName → List KName → KExpr → KExpr → Opt
       modify fun s => { s with outFuncs := s.outFuncs.push decl, fnTable := entry :: s.fnTable }
       return fIdx
     let env := (← get).env
-    let (paramBinds, compParamVars, bodyCore, eraseMask) ← peelTopLambdas env ty val
+    let (paramBinds, compParamVars, bodyCore, eraseMask) ← peelTopLambdas env ty (env.prepareBody ty val)
     let fIdx := (← get).outFuncs.size
     let placeholder : AnfFunDecl := {
       name := nm.toString
@@ -1684,7 +1763,8 @@ def ensureDefCompiled : Nat → KName → List KName → KExpr → KExpr → Opt
       constName := nm
       anfIdx    := fIdx
       eraseMask
-      compArity := compParamVars.length }
+      compArity := compParamVars.length
+      staticArgs }
     modify fun s => { s with outFuncs := s.outFuncs.push placeholder, fnTable := entry :: s.fnTable }
     let saved ← swapLayout placeholder.layout
     let anfBody0 ← lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
@@ -1695,7 +1775,7 @@ def ensureDefCompiled : Nat → KName → List KName → KExpr → KExpr → Opt
       outFuncs := s.outFuncs.set! fIdx { placeholder with layout, body := anfBody, nextFreshId := nextFresh } }
     return fIdx
 where
-  peelTopLambdas (env : KEnv) : KExpr → KExpr →
+  peelTopLambdas (env : CompileEnv) : KExpr → KExpr →
       EraseM (List LocalBind × List AnfVar × KExpr × List Bool)
     | .forallE _ dom tyRest, .lam _ _ valRest => do
       let erased := isErasedParamType env dom
@@ -1718,30 +1798,88 @@ where
     | _, core => return ([], [], core, [])
 end
 
+def ensureDefCompiled (fuel : Nat) (nm : KName) (us : List KName) (ty val : KExpr)
+    (ext : Option String) : EraseM Nat :=
+  ensureWorker fuel nm us ty val ext []
+
 end EraseM
 
 mutual
-/-- Use Perceus's consumption rules, including conservative ownership for
-    dynamic apply. A pure match needs its scrutinee for reset only when an
-    arm can actually reuse the shell. -/
-private def needsOwned (ds : List AnfFunDecl) (x : AnfVar) : AnfExp → Bool
-  | .ret a => atomTouchesVar x a
-  | .tailCall f args => callArgsConsumeVar ds x f args != 0
-  | .jmp _ args => args.any (atomTouchesVar x)
-  | .letVal v rhs b => rhsOwnedUses ds x rhs != 0 || (v != x && needsOwned ds x b)
-  | .ifScalar _ t f => needsOwned ds x t || needsOwned ds x f
-  | .jp _ ps j b => (!ps.contains x && needsOwned ds x j) || needsOwned ds x b
-  | .reset r s _ vs b => x == s || (x != r && !vs.contains x && needsOwned ds x b)
-  | .dup _ b | .drop _ b | .dropReuse _ b => needsOwned ds x b
-  | .cases s as d => needsOwnedAlts ds x s as || (match d with
-      | some b => needsOwned ds x b | none => false)
+/-- Inspect the same constructor sites as tryInsertReuse without building
+    a rewritten tree or allocating tokens during borrow inference. -/
+private def canInsertReuse (width : Nat) : AnfExp → Bool
+  | .letVal _ (.ctorBox _ fs) tail => fs.length == width || canInsertReuse width tail
+  | .letVal _ _ tail => canInsertReuse width tail
+  | .ifScalar _ a b => canInsertReuse width a || canInsertReuse width b
+  | .cases _ arms d => reusableArms width arms || (match d with
+      | some b => canInsertReuse width b | none => false)
+  | _ => false
 
-private def needsOwnedAlts (ds : List AnfFunDecl) (x s : AnfVar) : List AnfAlt → Bool
+private def reusableArms (width : Nat) : List AnfAlt → Bool
   | [] => false
-  | .mk _ scalar vs b :: rest =>
-    (x == s && !scalar && !vs.isEmpty && !expMentionsVar x b && (tryInsertReuse 0 vs.length b).2) ||
-    (!vs.contains x && needsOwned ds x b) || needsOwnedAlts ds x s rest
+  | .mk _ _ _ b :: rest => canInsertReuse width b || reusableArms width rest
 end
+
+private def ownedAtoms (xs : List AnfAtom) : List Nat :=
+  xs.filterMap fun | .var x => some x | .scalar _ => none
+
+private def ownedCall (ds : Array AnfFunDecl) (f : Nat) (xs : List AnfAtom) : List Nat :=
+  match ds[f]? with
+  | none => ownedAtoms xs
+  | some d => (d.params.zip xs).filterMap fun
+    | ((_,.owned),.var x) => some x
+    | _ => none
+
+private def ownedRhs (ds : Array AnfFunDecl) : AnfRhs → List Nat
+  | .atom a | .arrayReplicate _ a => ownedAtoms [a]
+  | .ctorBox _ xs | .reuseCtor _ _ xs | .mkPap _ _ xs | .mkArray xs
+  | .runtimeCall _ xs => ownedAtoms xs
+  | .applyN fn xs => ownedAtoms (fn :: xs)
+  | .directCall f xs => ownedCall ds f xs
+  | .arraySwapCow a .. => [a]
+  | .arraySetCow a _ v | .arrayPushCow a v => a :: ownedAtoms [v]
+  | .arrayGet .. | .arrayLen .. | .arrayReserve .. | .prim .. | .projField .. => []
+
+mutual
+/-- Compute all owned uses together, removing bound variables on the
+    return path. A consumed projection propagates demand to its parent. -/
+private def ownedUses (ds : Array AnfFunDecl) : AnfExp → List Nat
+  | .ret a => ownedAtoms [a]
+  | .tailCall f xs => ownedCall ds f xs
+  | .jmp _ xs => ownedAtoms xs
+  | .letVal v rhs b =>
+    let rest := ownedUses ds b
+    let outer := rest.filter (· != v)
+    match rhs with
+    | .projField obj _ => if rest.contains v then obj :: outer else outer
+    | _ => ownedRhs ds rhs ++ outer
+  | .ifScalar _ t f => ownedUses ds t ++ ownedUses ds f
+  | .jp _ ps j b => (ownedUses ds j).filter (fun x => !ps.contains x) ++ ownedUses ds b
+  | .reset r s _ vs b => s :: (ownedUses ds b).filter (fun x => x != r && !vs.contains x)
+  | .dup _ b | .drop _ b | .dropReuse _ b => ownedUses ds b
+  | .cases s as d => ownedArms ds s as ++ (match d with
+      | some b => ownedUses ds b | none => [])
+
+private def ownedArms (ds : Array AnfFunDecl) (s : Nat) : List AnfAlt → List Nat
+  | [] => []
+  | .mk _ scalar vs b :: rest =>
+    let uses := (ownedUses ds b).filter (fun x => !vs.contains x) ++ ownedArms ds s rest
+    if !scalar && !vs.isEmpty && !expMentionsVar s b && canInsertReuse vs.length b
+    then s :: uses else uses
+end
+
+/-- #tooth. Consuming a field needs the parent. Scalar peeks and
+    constructor-width mismatches must not cause an ownership promotion. -/
+theorem tooth_ownedUses :
+    let field := fun b => AnfExp.letVal 1 (.projField 0 0) b
+    let alloc := AnfExp.letVal 3 (.ctorBox 0 [.scalar 0]) (.ret (.var 3))
+    let nested := AnfExp.cases 2 [.mk 0 true [] alloc] none
+    ownedUses #[] (field (.ret (.var 1))) = [0] ∧
+    ownedUses #[] (field (.letVal 2 (.prim .sub (.var 1) (.scalar 1)) (.ret (.var 2)))) = [] ∧
+    canInsertReuse 1 nested = true ∧ canInsertReuse 2 nested = false := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms tooth_ownedUses
 
 /-- Least fixed point over the call graph, including mutually recursive
     functions. Each changing round promotes at least one parameter. -/
@@ -1753,8 +1891,11 @@ where
   loop : Nat → List AnfFunDecl → List AnfFunDecl
     | 0, ds => ds
     | n+1, ds =>
-      let next := ds.map fun d => { d with params := d.params.map fun (v, mode) =>
-        (v, if mode == .owned || needsOwned ds v d.body then .owned else .borrowed) }
+      let table := ds.toArray
+      let next := ds.map fun d =>
+        let uses := ownedUses table d.body
+        { d with params := d.params.map fun (v, mode) =>
+          (v, if mode == .owned || uses.contains v then .owned else .borrowed) }
       if next.map (·.params) == ds.map (·.params) then ds else loop n next
 
 /-- Borrow inference + Perceus precise RC elaboration (`perceusElabExp` now natively handles
@@ -1763,8 +1904,17 @@ where
 private def compileWithBorrows (packed : AnfModule) : AnfModule :=
   perceusCompileModule (inferBorrowsModule packed)
 
-/-- Only accept a Tier-2 candidate after replay on the original SSA. -/
+/-- The strict value checker has no description for calls. Avoid
+    constructing a module-wide trace when the entry contains one.
+    Any candidate we do install must pass the complete strict replay. -/
+private def supportsEntry (src : SinterModule) : Bool :=
+  src.funcs[src.entryFunc.toNat]?.any fun fn =>
+    fn.decodeAllSlots.any fun slots => slots.all fun
+      | .call .. | .tailCall .. => false
+      | _ => true
+
 def checkedAe (src : SinterModule) : SinterModule :=
+  if !supportsEntry src then src else
   let (opt, trace) := Sinter.Opt.AeGraph.optimizeAeGraph src
   if Sinter.Opt.AeGraph.checkAeRewriteStrict src opt trace then opt else src
 
@@ -1772,6 +1922,8 @@ theorem checkedAe_eval (src : SinterModule) (fuel : Nat) (args : List UInt64)
     (mem : Array ArenaView) :
     evalModule fuel (checkedAe src) args mem = evalModule fuel src args mem := by
   unfold checkedAe
+  split
+  · rfl
   dsimp only
   split
   · exact Sinter.Opt.AeGraph.checkAeRewrite_evalModule_sound _ _ _ _ _ _ (by assumption)
@@ -1842,15 +1994,10 @@ def compileKernelBinToMachSsa (bin : ByteArray) (entryConst : KName)
   | .ok m      => .ok m
   | .error err => .error (reprStr err)
 
-/-- Compile multiple exported kernel entrypoints `[(exportSym, constName), ...]` from a `KEnv`
-    into ONE unified `SinterModule` (sharing `runtimeFuncs` and reachable helpers), returning
-    `(machModule, [(exportSym, machFuncIdx), ...])` ready for host `.so` / `.dylib` emission! -/
-def lowerExecutableEntries (env : KEnv) (entries : List (String × KName))
-    (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256)
-    (allowPartial : Bool := false) (operational : OperationalBodies := {}) :
-    Except EraseError ExecutableArtifact := do
-  let csimpMap ← verifyAllCsimps env
-  let env := if allowPartial then { env with decls := operational.bodies ++ env.decls } else env
+/-- Erase all exports together, compiling a reachable declaration only once. -/
+def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel : Nat)
+    (hasRuntime allowPartial : Bool) (operational : OpLookup) (csimpMap : List (KName × KName)) :
+    Except EraseError (AnfModule × List (String × Nat) × Bool) := do
   let act : EraseM (List (String × Nat)) :=
     entries.mapM fun (sym, rawNm) => do
       let tgt ← EraseM.resolveCsimp rawNm
@@ -1867,15 +2014,31 @@ def lowerExecutableEntries (env : KEnv) (entries : List (String × KName))
         else throw (.customAxiom nm)
       | _ => throw (.unknownConstant tgt)
   let (anfExports, st) ← act.run { env, csimpMap, allowPartial, operational }
-  if st.needsRuntime && runtimeFuncs.size <= runtimeTransferIdx.toNat then throw .runtimeRequired
+  if st.needsRuntime && !hasRuntime then throw .runtimeRequired
   let firstIdx := match anfExports.head? with | some (_, i) => i | none => 0
   let pureMod   : AnfModule := { funcs := st.outFuncs.toList, entryFunc := firstIdx }
-  let (opt, exports) := Sinter.Frontend.Specialize.optimizeEntries pureMod anfExports
+  return (pureMod, anfExports, st.containsPartialDefs)
+
+def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
+    (runtimeFuncs : Array SinterFunc) (fuel : Nat) : ExecutableArtifact :=
   let packedMod : AnfModule := packOverflowArityModule opt fuel
   let rcMod     : AnfModule := compileWithBorrows packedMod
   let mSsa      : SinterModule := Tmc.lower rcMod runtimeFuncs
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
-  return ⟨mSsa, machExports, st.containsPartialDefs⟩
+  ⟨mSsa, machExports, used⟩
+
+/-- Compile multiple exported kernel entrypoints `[(exportSym, constName), ...]` from a `KEnv`
+    into ONE unified `SinterModule` (sharing `runtimeFuncs` and reachable helpers), returning
+    `(machModule, [(exportSym, machFuncIdx), ...])` ready for host `.so` / `.dylib` emission! -/
+def lowerExecutableEntries (env : KEnv) (entries : List (String × KName))
+    (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256)
+    (allowPartial : Bool := false) (operational : OperationalBodies := {}) :
+    Except EraseError ExecutableArtifact := do
+  let csimpMap ← verifyAllCsimps env
+  let env := if allowPartial then { env with decls := operational.bodies ++ env.decls } else env
+  let (pureMod, anfExports, used) ← eraseEntriesWith env entries fuel (runtimeFuncs.size > runtimeTransferIdx.toNat) allowPartial operational csimpMap
+  let (opt, exports) := Specialize.optimizeEntries pureMod anfExports
+  return lowerEntries opt exports used runtimeFuncs fuel
 
 /-- Kernel-only APIs have no parameter for operational implementations. -/
 def lowerKernelEnvEntries (env : KEnv) (entries : List (String × KName))

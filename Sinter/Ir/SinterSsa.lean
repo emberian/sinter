@@ -652,6 +652,8 @@ namespace SinterFunc
   else
     none
 
+/-- Read only the requested argument window. The stream decoder below
+    still handles malformed input, including an odd trailing byte. -/
 private def decodeArgsStream : Nat → List UInt8 → Option (List VReg)
   | 0, _ => some []
   | n + 1, b0 :: b1 :: rest =>
@@ -668,6 +670,35 @@ def getArgs (fn : SinterFunc) (off : UInt16) (cnt : UInt8) : Option (List VReg) 
     decodeArgsStream n (fn.argsSlab.data.toList.drop (2 * start))
   else
     none
+
+private theorem decodeArgs_take (n : Nat) (bs : List UInt8) :
+    decodeArgsStream n (bs.take (2*n)) = decodeArgsStream n bs := by
+  induction n generalizing bs with
+  | zero => rfl
+  | succ n ih =>
+    rw [Nat.mul_succ]
+    match bs with
+    | [] | [_] => rfl
+    | a :: b :: rest =>
+      simp only [List.take_succ_cons, decodeArgsStream, ih]
+
+/-- Extraction is proportional to the arity at runtime. The kernel can
+    keep reducing the simple list specification for concrete witnesses. -/
+def getArgsWindow (fn : SinterFunc) (off : UInt16) (cnt : UInt8) : Option (List VReg) :=
+  let start := off.toNat
+  let n := cnt.toNat
+  if 2 * (start + n) ≤ fn.argsSlab.size then
+    decodeArgsStream n (fn.argsSlab.extract (2 * start) (2 * (start + n))).data.toList
+  else
+    none
+
+@[csimp] theorem getArgs_eq_window : @getArgs = @getArgsWindow := by
+  funext fn off cnt
+  unfold getArgs getArgsWindow
+  simp only [ByteArray.data_extract, Array.toList_extract, List.extract_eq_take_drop, Nat.mul_add,
+    Nat.add_sub_cancel_left, decodeArgs_take]
+
+#trjitt_verify_axioms getArgs_eq_window
 
 /-- Linear $O(N)$ streaming decoder over `opsSlab` (`16 B` per `SinterSlot`, zero random `ByteArray.get!` walks). -/
 def decodeSlotsStream : Nat → List UInt8 → Option (List SinterSlot)
@@ -701,6 +732,30 @@ def blockSlices (fn : SinterFunc) : Option (Array (List SinterSlot)) :=
         let slice := (allSlots.drop start).take (stop - start)
         if slice.length == stop - start then some (acc.push slice) else none
       else none
+
+/-- Index decoded slots once per procedure, including for layouts whose
+    block ranges overlap or appear out of order. -/
+private def blockWindows (fn : SinterFunc) : Option (Array (List SinterSlot)) :=
+  match fn.decodeAllSlots with
+  | none => none
+  | some allSlots =>
+    let slots := allSlots.toArray
+    (List.range fn.blocks.size).foldlM (init := Array.empty) fun acc bi =>
+      let blk := fn.blocks[bi]!
+      let start := blk.startOp.toNat
+      let stop  := blk.endOp.toNat
+      if start < stop && stop ≤ fn.numOps.toNat then
+        let slice := (slots.extract start stop).toList
+        if slice.length == stop - start then some (acc.push slice) else none
+      else none
+
+@[csimp] private theorem blockSlices_eq_windows : @blockSlices = @blockWindows := by
+  funext fn
+  unfold blockSlices blockWindows
+  cases fn.decodeAllSlots <;>
+    simp only [Array.toList_extract, List.extract_eq_take_drop, List.toList_toArray]
+
+#trjitt_verify_axioms blockSlices_eq_windows
 
 private def u16LeBytes (w : UInt16) : List UInt8 :=
   [(w &&& 0xFF).toUInt8, ((w >>> 8) &&& 0xFF).toUInt8]

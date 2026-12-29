@@ -146,6 +146,30 @@ def rdByteList (bs : List UInt8) (i : Nat) : ZellicX86.Byte :=
 def rdByte (img : ByteArray) (i : Nat) : ZellicX86.Byte :=
   rdByteList img.data.toList i
 
+/-- Read the requested byte directly during native certificate replay.
+    An out-of-range read has exactly the list model's zero result. -/
+private def rdByteDirect (img : ByteArray) (i : Nat) : ZellicX86.Byte :=
+  if h : i < img.size then img[i].toBitVec else 0#8
+
+@[csimp] private theorem rdByte_direct : @rdByte = @rdByteDirect := by
+  funext img i
+  have aux (bs : List UInt8) :
+      rdByteList bs i = (bs[i]?.getD 0).toBitVec := by
+    rw [← List.head?_drop]
+    unfold rdByteList
+    cases bs.drop i <;> rfl
+  rw [rdByte, aux, Array.getElem?_toList]
+  unfold rdByteDirect
+  split
+  · rename_i h
+    rw [Array.getElem?_eq_getElem (show i < img.data.size from h)]
+    rfl
+  · rename_i h
+    rw [Array.getElem?_eq_none (show img.data.size ≤ i from Nat.le_of_not_gt h)]
+    rfl
+
+#trjitt_verify_axioms rdByte_direct
+
 /-- Audit checker verifying an ELF64 image is a standalone `EM_X86_64` `ET_DYN` shared object
     with ZERO `DT_NEEDED` (`tag == 1`) runtime dependencies (`0` `libc`/`libleanshared`/`mimalloc`). -/
 def checkStandaloneHostElf64 (img : ByteArray) : Bool :=

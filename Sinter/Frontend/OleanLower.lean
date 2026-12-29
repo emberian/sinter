@@ -8,13 +8,13 @@ import Sinter.Frontend.LeanExpr
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanLower
 
-private def body? (env : KEnv) (n : KName) : Option KExpr := do
+private def body? (env : CompileEnv) (n : KName) : Option KExpr := do
   let some (.defn _ _ _ v none) := env.findDecl? n | none
   return v
 
 /-- Reduce generated matchers only on a known constructor. Leave other
     applications alone. Recursive calls are still represented by the IH. -/
-private def reduceMatch (env : KEnv) : Nat → KExpr → KExpr
+private def reduceMatch (env : CompileEnv) : Nat → KExpr → KExpr
   | 0, e => e
   | fuel+1, e => Id.run do
     let (head, args) := e.getAppFnArgs
@@ -25,12 +25,15 @@ private def reduceMatch (env : KEnv) : Nat → KExpr → KExpr
       let some v := body? env (.str parent name) | return e
       return reduceMatch env fuel (betaApps v args)
     if name == "casesOn" then
-      let _ :: major :: rest := args | return e
-      let (.const ctor _, fields) := major.getAppFnArgs | return e
-      let some cv := env.findCtor? ctor | return e
       let some iv := env.findIndType? parent | return e
-      unless cv.induct == parent && iv.numParams == 0 && iv.numIndices == 0 &&
-          fields.length == cv.numFields && iv.ctors[cv.cidx]? == some ctor do return e
+      let _ :: major :: rest := args.drop iv.numParams | return e
+      let (.const ctor _, allFields) := major.getAppFnArgs | return e
+      let some cv := env.findCtor? ctor | return e
+      unless cv.induct == parent && cv.numParams == iv.numParams && iv.numIndices == 0 &&
+          allFields.length == iv.numParams + cv.numFields &&
+          allFields.take iv.numParams == args.take iv.numParams &&
+          iv.ctors[cv.cidx]? == some ctor do return e
+      let fields := allFields.drop iv.numParams
       let some branch := rest[cv.cidx]? | return e
       return reduceMatch env fuel (betaApps branch (fields ++ rest.drop iv.ctors.length))
     return e
@@ -68,7 +71,7 @@ private def stripHistory (count depth : Nat) : KExpr → Option KExpr
       (← stripHistory count (depth+1) b)
   | e => some e
 
-private def minor? (env : KEnv) (fields ihs : Nat) : KExpr → Option KExpr
+private def minor? (env : CompileEnv) (fields ihs : Nat) : KExpr → Option KExpr
   | .lam n t b => do
     if fields > 0 then return .lam n t (← minor? env (fields-1) ihs b)
     let (.const nm _, [resultTy, _]) := t.getAppFnArgs | none
@@ -83,22 +86,27 @@ private def minor? (env : KEnv) (fields ihs : Nat) : KExpr → Option KExpr
 
 /-- Use the actual `brecOn.go` minors. A different layout, mutual or indexed
     recursion, or a deeper course-of-values access keeps the original term. -/
-private def specialize? (env : KEnv) (e : KExpr) : Option KExpr := do
-  let (.const (.str ind "brecOn") us, motive :: major :: step :: extra) := e.getAppFnArgs | none
+private def specialize? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  let (.const (.str ind "brecOn") us, actuals) := e.getAppFnArgs | none
   let iv ← env.findIndType? ind
-  guard (iv.numParams == 0 && iv.numIndices == 0 && iv.all == [ind] && iv.numNested == 0)
+  guard (iv.numIndices == 0 && iv.all == [ind] && iv.numNested == 0)
+  let params := actuals.take iv.numParams
+  let motive :: major :: step :: extra := actuals.drop iv.numParams | none
   let wrapper ← body? env (.str ind "brecOn")
-  let .proj p 0 call := betaApps wrapper [motive,major,step] | none
+  let .proj p 0 call := betaApps wrapper (params ++ [motive,major,step]) | none
   guard (p == pprod)
   let (.const go _, goArgs) := call.getAppFnArgs | none
   guard (go == .str (.str ind "brecOn") "go")
   let goBody ← body? env go
-  let (.const recName _, _ :: args) := (betaApps goBody goArgs).getAppFnArgs | none
+  let (.const recName _, recArgs) := (betaApps goBody goArgs).getAppFnArgs | none
+  guard (recArgs.take iv.numParams == params)
+  let _ :: args := recArgs.drop iv.numParams | none
   guard (recName == .str ind "rec" && args.length == iv.ctors.length + 1 && args.getLast? == some major)
   let minors ← (iv.ctors.zip args).mapM fun (ctor, minor) => do
     let cv ← env.findCtor? ctor
+    guard (cv.numParams == iv.numParams && cv.induct == ind)
     minor? env cv.numFields 0 minor
-  return KExpr.mkApps (.const recName us) (motive :: minors ++ major :: extra)
+  return KExpr.mkApps (.const recName us) (params ++ motive :: minors ++ major :: extra)
 
 /-- The canonical Nat literal dictionary is a single-field wrapper around
     the literal. Custom `OfNat` instances must keep their own behavior. -/
@@ -116,13 +124,16 @@ private def literals : KExpr → KExpr
   | .proj n i e => .proj n i (literals e)
   | e => e
 
-private def prepareBody (env : KEnv) : KExpr → KExpr
+def prepareBody (env : CompileEnv) : KExpr → KExpr
   | .lam n t b => .lam n t (prepareBody env b)
   | e => literals ((specialize? env e).getD e)
 
+/-- Compatibility path for plugin compilation. The standalone compiler
+    prepares individual workers on demand. -/
 def prepare (env : KEnv) : KEnv :=
+  let index := CompileEnv.indexed env
   { env with decls := env.decls.map fun
-    | .defn n us t v none => .defn n us t (prepareBody env v) none
+    | .defn n us t v none => .defn n us t (prepareBody index v) none
     | d => d }
 
 /-- #tooth. A direct projection may pass through a binder. A whole pair,

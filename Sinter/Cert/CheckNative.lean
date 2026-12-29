@@ -162,10 +162,23 @@ private def liveOut (ins : List RegSet) (b : Flow) : RegSet :=
 private def solveLive (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
   | 0, _ => none
   | fuel + 1, ins =>
+    let indexed := ins.toArray
     let next := blocks.map fun b =>
-      joinRegs b.uses ((liveOut ins b).filter fun r => !b.defs.contains r)
+      let out := b.succs.foldl (fun acc i => joinRegs acc (indexed[i]?.getD [])) []
+      joinRegs b.uses (out.filter fun r => !b.defs.contains r)
     if (next.zip ins).all (fun (n, old) => n.length == old.length && n.all old.contains)
     then some ins else solveLive blocks fuel next
+
+/-- Keep the verifier's concrete reductions over lists but compile a
+    constant-time read. The equivalence holds for out-of-bounds reads too. -/
+private def regRead {α : Type} (a : Array α) (i : Nat) := a.toList[i]?
+private def regReadFast {α : Type} (a : Array α) (i : Nat) := a[i]?
+
+@[csimp] private theorem regRead_eq : @regRead = @regReadFast := by
+  funext α a i
+  simp [regRead, regReadFast]
+
+#trjitt_verify_axioms regRead_eq
 
 /-- The read and write phases are distinct. A result may reuse a dying input,
     but even an unused result with storage must not overwrite a live value. -/
@@ -174,7 +187,7 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
   if plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
       plan.numSimdUsed.toNat > maxSimd then return false
   let locs := plan.locs.toList
-  let loc (r : VReg) := locs[r.toNat]?.getD .erased
+  let loc (r : VReg) := (regRead plan.locs r.toNat).getD .erased
   let boundsOk := locs.all fun
     | .physGpr p => p < plan.numPhysUsed && p.toNat < maxPhys
     | .physSimd p => p < plan.numSimdUsed && p.toNat < maxSimd
@@ -186,12 +199,11 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
   let blocks := (fn.blocks.toList.zip slices.toList).map fun (b, sls) => flowOf fn b sls
   let some ins := solveLive blocks (blocks.length + 1) (List.replicate blocks.length [])
     | return false
-  let types := fn.regTypes.toList
-  let readable (r : VReg) := match types[r.toNat]? with
+  let readable (r : VReg) := match regRead fn.regTypes r.toNat with
     | none => false
     | some ty => ty == .tok || ty == .shapeGuard ||
         (loc r != .erased && (loc r).isSimd == (ty == .f32 || ty == .f64 || ty == .v128))
-  let writable (r : VReg) := match types[r.toNat]? with
+  let writable (r : VReg) := match regRead fn.regTypes r.toNat with
     | none => false
     | some ty =>
       let l := loc r
@@ -317,10 +329,14 @@ private def stepX64With (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : 
     let fw ← w.funcs[fi]?
     let a := fw.alloc
     guard (fw.shortFlags.size == fn.blocks.size)
+    -- Capture liveness before choosing the ABI. Computing it inside
+    -- either branch of the callback repeats the analysis for every slot.
+    let live := computeCallLiveSets fn
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
       prologue := if heap then X64.heapEntry ++ X64.emitPrologue fn a else X64.emitPrologue fn a
-      body := if heap then X64.heapBodySlot? fn a offsets else X64.emitBodySlot? fn a offsets
+      body := if heap then X64.heapBodySlotWith? live fn a offsets
+              else X64.emitBodySlotWith? live fn a offsets
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
         guard (shortValidX64 fn fw off s1 s2 sl)
@@ -352,10 +368,14 @@ private def stepArm64With (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness
     let fw ← w.funcs[fi]?
     let a := fw.alloc
     guard (fn.arity ≤ 7)
+    -- Capture liveness before choosing the ABI. Computing it inside
+    -- either branch of the callback repeats the analysis for every slot.
+    let live := computeCallLiveSets fn
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
       prologue := if heap then Arm64.heapEntry ++ Arm64.emitPrologue fn a else Arm64.emitPrologue fn a
-      body := if heap then Arm64.heapBodySlot? fn a offsets else Arm64.emitBodySlot? fn a offsets
+      body := if heap then Arm64.heapBodySlotWith? live fn a offsets
+              else Arm64.emitBodySlotWith? live fn a offsets
       term := fun _ off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl
       physical := fun
         | .physGpr p => .gpr (Arm64.physGprOf p)
@@ -428,11 +448,40 @@ def checkNativeModuleX64 (ir : SinterModule) (codeBytes : ByteArray) (w : X64Mod
     w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ codeBytes.size) &&
     checkFuncsX64 ir w codeBytes
 
+/-- Reuse the same successful module check for both targets. -/
+def checkNativeModuleX64OfWf (ir : SinterModule) (codeBytes : ByteArray) (w : X64ModWitness)
+    (_wf : checkModuleWf ir = true) : Bool :=
+  w.funcs.size == ir.funcs.size &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ codeBytes.size) &&
+    checkFuncsX64 ir w codeBytes
+
+theorem checkNativeModuleX64OfWf_eq (ir : SinterModule) (code : ByteArray) (w : X64ModWitness)
+    (wf : checkModuleWf ir = true) :
+    checkNativeModuleX64OfWf ir code w wf = checkNativeModuleX64 ir code w := by
+  simp [checkNativeModuleX64OfWf, checkNativeModuleX64, wf]
+
+#trjitt_verify_axioms checkNativeModuleX64OfWf_eq
+
 def checkNativeModuleArm64 (ir : SinterModule) (codeBytes : ByteArray) (w : Arm64ModWitness) : Bool :=
   checkModuleWf ir && w.funcs.size == ir.funcs.size && codeBytes.size % 4 == 0 &&
     w.observeTable.toList.all (fun oe =>
       oe.nativeOff.toNat ≤ codeBytes.size && oe.nativeOff.toNat % 4 == 0) &&
     checkFuncsArm64 ir w codeBytes
+
+/-- Reuse the same successful module check for both targets. -/
+def checkNativeModuleArm64OfWf (ir : SinterModule) (codeBytes : ByteArray) (w : Arm64ModWitness)
+    (_wf : checkModuleWf ir = true) : Bool :=
+  w.funcs.size == ir.funcs.size && codeBytes.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe =>
+      oe.nativeOff.toNat ≤ codeBytes.size && oe.nativeOff.toNat % 4 == 0) &&
+    checkFuncsArm64 ir w codeBytes
+
+theorem checkNativeModuleArm64OfWf_eq (ir : SinterModule) (code : ByteArray) (w : Arm64ModWitness)
+    (wf : checkModuleWf ir = true) :
+    checkNativeModuleArm64OfWf ir code w wf = checkNativeModuleArm64 ir code w := by
+  simp [checkNativeModuleArm64OfWf, checkNativeModuleArm64, wf]
+
+#trjitt_verify_axioms checkNativeModuleArm64OfWf_eq
 
 
 /-! ## Closed Perceus images
@@ -619,7 +668,7 @@ theorem checkAllocNonAliasing_singleBlock {fn : SinterFunc} {plan : AllocPlan}
           rw [getElem!_pos fn.blocks 0 hlt, ← Array.getElem_toList]
           simp [hl]
         rw [hb0]
-  unfold checkAllocNonAliasing at hAlloc
+  unfold checkAllocNonAliasing regRead at hAlloc
   simp only [Id.run, pure, Pure.pure] at hAlloc
   by_cases hHeader : (plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
       plan.numSimdUsed.toNat > maxSimd) = true

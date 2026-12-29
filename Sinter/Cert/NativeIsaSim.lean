@@ -2773,14 +2773,14 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     rw [← hvEq]; exact ⟨hSsa, hLoc⟩
   cases sl with
   | observePt obsId tok =>
-    simp only [Arm64.emitBodySlot?, Option.some.injEq] at hEmit
+    simp only [Arm64.emitBodySlot?, Arm64.emitBodySlotWith?, Option.some.injEq] at hEmit
     subst hEmit
     refine Arm64Reach.refl ⟨rfl, hInv.err, by simp [hInv.pcEq], hInv.spEq, hInv.fpEq, hInv.savedLr, ?_⟩
     intro r hr
     exact hKeepBefore r hr (by simp [slotDefs])
   | const64 ty dst imm =>
     cases ty <;> simp [isIsaSimBodySlot] at hSlotOk
-    unfold Arm64.emitBodySlot? at hEmit
+    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
     simp only [Option.some.injEq] at hEmit
     subst hEmit
     have hD := hScalar dst
@@ -2863,7 +2863,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     | spill128 _ => rw [hd] at hD; cases hD
   | mov ty dst src =>
     cases ty <;> simp [isIsaSimBodySlot] at hSlotOk
-    unfold Arm64.emitBodySlot? at hEmit
+    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
     let copy := match plan.locOf src, plan.locOf dst with
       | .physGpr p, _ => Arm64.storeFromIntoVReg plan (Arm64.physGprOf p) dst
       | _, .physGpr p => Arm64.loadVRegInto plan src (Arm64.physGprOf p)
@@ -2981,7 +2981,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         Arm64.wBytes opWord ++
         Arm64.storeFromIntoVReg plan Arm64.x0 dst := by
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? at hEmit; simp only [Option.some.injEq] at hEmit;
+        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [Option.some.injEq] at hEmit;
          rw [← hEmit] <;> simp [opWord, List.append_assoc])
     rw [hBsEq] at hBytes ⊢
     have hL1 := arm_loadVRegInto_len4 plan s1 Arm64.x13 (hScalarSimple s1)
@@ -3047,7 +3047,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         Arm64.wBytes opWord ++
         Arm64.storeFromIntoVReg plan Arm64.x0 dst := by
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? at hEmit; simp only [aluOpSupportsImm, Bool.not_true,
+        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [aluOpSupportsImm, Bool.not_true,
            Bool.false_eq_true, ↓reduceIte, Option.map_some, Option.some.injEq] at hEmit;
          rw [← hEmit] <;> simp [opWord, imm64, List.append_assoc])
     rw [hBsEq] at hBytes ⊢
@@ -4321,11 +4321,11 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
       Arm64.emitBodySlot? fn plan #[0] cur sl = some bs → bs.length ≤ 48 := by
     intro sl cur bs hok he
     cases sl with
-    | observePt _ _ => simp [Arm64.emitBodySlot?] at he; subst he; decide
+    | observePt _ _ => simp [Arm64.emitBodySlot?, Arm64.emitBodySlotWith?] at he; subst he; decide
     | const64 ty dst imm =>
       cases ty <;> simp [isIsaSimBodySlot] at hok
       have hs := hScalar dst
-      unfold Arm64.emitBodySlot? at he; simp only [Option.some.injEq] at he; subst he
+      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.some.injEq] at he; subst he
       cases hd : plan.locOf dst with
       | physGpr p => exact Nat.le_trans (hMovImmLe _ _) (by decide)
       | spill sl =>
@@ -4352,13 +4352,13 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
         have := hStoreLe Arm64.x13 dst
         omega
     | alu op dst s1 s2 =>
-      unfold Arm64.emitBodySlot? at he; simp only [Option.some.injEq] at he; subst he
+      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.some.injEq] at he; subst he
       have h1 := hLoadLe s1 Arm64.x13; have h2 := hLoadLe s2 Arm64.x14; have h3 := hStoreLe Arm64.x0 dst
       cases op <;> simp [isIsaSimBodySlot, isStraightlineAluOp] at hok <;> (simp [Arm64.wBytes]; omega)
     | aluImm op dst s1 imm32 =>
       have hop : isStraightlineAluOp op = true := hok
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? at he; simp only [aluOpSupportsImm, Bool.not_true,
+        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [aluOpSupportsImm, Bool.not_true,
            Bool.false_eq_true, ↓reduceIte, Option.map_some, Option.some.injEq] at he; subst he;
          have h1 := hLoadLe s1 Arm64.x13; have h2 := hMovImmLe Arm64.x14 (UInt64.ofBitVec (imm32.toBitVec.signExtend 64)); have h3 := hStoreLe Arm64.x0 dst;
          simp [Arm64.wBytes]; omega)

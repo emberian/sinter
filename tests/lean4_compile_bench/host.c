@@ -36,6 +36,11 @@ static void release(word p) {
 }
 static void test_primitives(void) {
     Arena *a = arenas;
+    CHECK(((One)sym("optionCase"))(a,tag(0)) == tag(17));
+    CHECK(((One)sym("optionCase"))(a,tag(5)) == tag(9));
+    CHECK(((One)sym("optionRec"))(a,tag(0)) == tag(19));
+    CHECK(((One)sym("optionRec"))(a,tag(5)) == tag(11));
+    drain(a,UINT64_MAX);
     CHECK(((Two)sym("sub64"))(a,0,1) == UINT64_MAX);
     CHECK(((Two)sym("subSize"))(a,0,1) == UINT64_MAX);
     CHECK(((Two)sym("sub32"))(a,tag(0),tag(1)) == tag(UINT32_MAX));
@@ -101,6 +106,72 @@ static void test_primitives(void) {
         release(pair);
         CHECK(!rc(l) && !rc(r));
     }
+    // Queue a parent which owns two references. A live sibling must
+    // force a copy even after both of those references have gone away.
+    for (int alias=0; alias<=1; ++alias) for (int op=0; op<3; ++op) {
+        xs = empty(a,tag(4));
+        xs = push(a,xs,tag(11));
+        xs = push(a,xs,tag(22));
+        word parent = ((Two)sym("mach_alloc_obj"))(a,5,3);
+        object(parent)[1] = object(parent)[3] = xs;
+        object(parent)[2] = tag(0);
+        *object(xs) += 2 + alias;
+        CHECK(drop(a,parent) == 1 && heap[2] == 1);
+        before = heap[3];
+        word out = op == 0 ? set(a,xs,tag(1),tag(33)) :
+                   op == 1 ? push(a,xs,tag(33)) : swap(a,xs,tag(0),tag(1));
+        CHECK(!heap[2] && rc(out) == 1 && (out != xs) == alias);
+        CHECK(heap[3] == before + alias);
+        CHECK(object(out)[3] == tag(op == 2 ? 22 : 11));
+        CHECK(object(out)[4] == tag(op == 2 ? 11 : op == 1 ? 22 : 33));
+        if (op == 1) CHECK(object(out)[5] == tag(33));
+        if (alias) {
+            CHECK(rc(xs) == 1 && object(xs)[1] == 2);
+            CHECK(object(xs)[3] == tag(11) && object(xs)[4] == tag(22));
+            release(xs);
+        }
+        release(out);
+    }
+    for (int alias=0; alias<=1; ++alias) {
+        Two alloc = sym("mach_alloc_obj");
+        word child = alloc(a,5,1), parent = alloc(a,5,2);
+        object(child)[1] = tag(42);
+        object(parent)[1] = object(parent)[2] = child;
+        *object(child) += 2 + alias;
+        CHECK(drop(a,parent) == 1 && heap[2] == 1);
+        word tok = ((One)sym("mach_reset_obj"))(a,child);
+        CHECK(!heap[2] && tok == (alias ? 0 : child));
+        if (alias) {
+            CHECK(rc(child) == 1 && object(child)[1] == tag(42));
+            release(child);
+        } else {
+            CHECK(!rc(tok));
+            ((One)sym("mach_free_shell"))(a,tok);
+        }
+    }
+    // At the budget boundary, even one unprocessed edge forbids reuse.
+    for (word depth=64; depth<=65; ++depth) {
+        Two alloc = sym("mach_alloc_obj");
+        word child = alloc(a,5,1);
+        object(child)[1] = tag(42);
+        for (word i=0; i<depth; ++i) {
+            word parent = alloc(a,5,1);
+            object(parent)[1] = child;
+            ++*object(child);
+            CHECK(drop(a,parent) == 1);
+        }
+        CHECK(heap[2] == depth && rc(child) == depth+1);
+        word tok = ((One)sym("mach_reset_obj"))(a,child);
+        CHECK(heap[2] == depth-64 && tok == (depth == 64 ? child : 0));
+        if (tok) {
+            CHECK(!rc(tok));
+            ((One)sym("mach_free_shell"))(a,tok);
+        } else {
+            CHECK(rc(child) == 1 && object(child)[1] == tag(42));
+            drain(a,UINT64_MAX);
+            CHECK(!heap[2] && !rc(child));
+        }
+    }
     // Transfer, clone, overwrite and drain repeated references to one box.
     word box = ((Two)sym("mach_alloc_obj"))(a,5,1);
     object(box)[1] = tag(33);
@@ -137,6 +208,14 @@ int main(int argc, char **argv) {
     word n = argc>3 ? strtoull(argv[3],NULL,10) : 0;
     if (!strcmp(k,"primitives")) {
         test_primitives();
+    } else if (!strcmp(k,"structural")) {
+        // At most one cell per input constructor, no course-of-values pairs.
+        CHECK(((One)sym("bench"))(a,tag(17)) == tag(3));
+        CHECK(heap[3] <= 5);
+        drain(a,UINT64_MAX);
+        word prev = heap[3];
+        CHECK(((One)sym("listBench"))(a,tag(5)) == tag(4));
+        CHECK(heap[3] <= prev+4);
     } else if (!strcmp(k,"lia_arithmetic")) {
         Two divide = sym("roundedDiv"), mod = sym("roundedMod");
         for (int64_t x=-100; x<=100; ++x) for (int64_t y=-18; y<=18; ++y) {
@@ -177,6 +256,31 @@ int main(int argc, char **argv) {
         release(e);
     } else if (!strcmp(k,"qsort")) {
         One sort = sym("bench");
+        if (argc == 5) {
+            // Isolate the first sort, before smaller calls populate the free list.
+            word xs = sort(a,tag(79));
+            CHECK(object(xs)[1] == 79 && rc(xs) == 1);
+            word cap = object(xs)[2], total = 0, full = 0;
+            // Small arrays use fixed-stride slots. A released slot retains
+            // its header until recycled. Count distinct physical buffers.
+            word array_tag = (object(xs)[0] >> 32) & 65535;
+            for (word seg=32768; seg<heap[0]; seg+=32768) {
+                word shift = object(seg)[26], off = object(seg)[29];
+                CHECK(shift >= 4 && shift <= 12 && off >= 256 && off < 32768);
+                word stride = 1ULL << shift;
+                for (word q=seg+off; q+stride<=seg+32768; q+=stride) {
+                    if (((object(q)[0] >> 32) & 65535) != array_tag) continue;
+                    ++total;
+                    if (object(q)[2] == cap) ++full;
+                }
+            }
+            CHECK(full == 1);
+            release(xs);
+            if (getenv("SINTER_ALLOC_STATS"))
+                fprintf(stderr,"length=79 capacity=%" PRIu64 " buffers=%" PRIu64
+                        " final_capacity_buffers=%" PRIu64 " allocations=%" PRIu64 "\n",
+                        cap,total,full,heap[3]);
+        }
         for (word j=0; j<n; j++) for (word i=0; i<n; i++) {
             word xs = sort(a,tag(i));
             word *buf = object(xs);
@@ -197,6 +301,11 @@ int main(int argc, char **argv) {
             }
             release(xs);
         }
+    } else if (!strcmp(k,"unionfind")) {
+        word result = ((One)sym("bench"))(a,tag(n));
+        CHECK(((*object(result) >> 32) & 65535) == 1);
+        printf("ok %" PRIu64 "\n",scalar(object(result)[1]));
+        release(result);
     } else if (!strcmp(k,"const_fold") || !strcmp(k,"rbmap_checkpoint")) {
         word p = argc==5 ? ((Two)sym("bench"))(a,tag(n),tag(strtoull(argv[4],NULL,10)))
                          : ((One)sym("bench"))(a,tag(n));
@@ -204,9 +313,12 @@ int main(int argc, char **argv) {
         release(p);
     } else {
         word v = scalar(((One)sym("bench"))(a,tag(n)));
-        printf("%s%" PRIu64 "\n",!strcmp(k,"unionfind") ? "ok " : "",v);
+        printf("%" PRIu64 "\n",v);
     }
     drain(a,UINT64_MAX);
     CHECK(heap[0] <= heap[1] && !heap[2]);
+    if (getenv("SINTER_ALLOC_STATS"))
+        fprintf(stderr,"bytes=%" PRIu64 " allocations=%" PRIu64 " reuse=%" PRIu64 " drops=%" PRIu64 "\n",
+                heap[0],heap[3],heap[4],heap[5]);
     return 0;
 }

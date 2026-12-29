@@ -16,13 +16,14 @@ out = Path(destination).resolve()
 mac = platform.system() == "Darwin"
 ext = "dylib" if mac else "so"
 runs = 7
-programs = programs or ["primitives", "lia_arithmetic", "rbmap", "rbmap_checkpoint", "rbmap_fbip",
-                        "const_fold", "binarytrees.st", "nat_lit", "deriv", "qsort"]
+fixtures = ("primitives", "lia_arithmetic", "structural")
+programs = programs or [*fixtures, "rbmap", "rbmap_checkpoint", "rbmap_fbip",
+                        "const_fold", "binarytrees.st", "nat_lit", "deriv", "qsort", "unionfind"]
 prims = """sub64 sub32 subSize subNat shift32 tdiv tmod ediv emod intLt intLe intEq
 emptyArray pushArray setArray swapArray repeatArray sharedSet sharedPush sharedSwap
 partialSum implemented div32 mod32 le32 eq32 lt32 shr32 round32 divSize modSize shrSize
-intCtor intCalc wideArray signedArray""".split()
-exports = {"primitives": prims, "lia_arithmetic": ["roundedDiv=Int.roundedDiv","roundedMod=Int.mod'"], "deriv": ["bench", "start"],
+intCtor intCalc wideArray signedArray optionCase optionRec""".split()
+exports = {"structural": ["bench", "listBench"], "primitives": prims, "lia_arithmetic": ["roundedDiv=Int.roundedDiv","roundedMod=Int.mod'"], "deriv": ["bench", "start"],
            "binarytrees.st": ["make", "check", "sumT"]}
 large = bool(os.getenv("TEST_BENCH"))
 limit = resource.getrlimit(resource.RLIMIT_STACK)[1]
@@ -55,7 +56,7 @@ def build(name):
     prefix = Path(os.environ["LEAN_SYSROOT"]) / "bin"
     lean = prefix / "lean"
     src = root / (("liasolver" if name == "lia_arithmetic" else name)+".lean")
-    if phase in ("compile", "reference") and name not in ("primitives", "lia_arithmetic"):
+    if phase in ("compile", "reference") and name not in fixtures:
         c = out / (name+".c")
         def reference():
             command([lean, f"--c={c}", "-Dcompiler.postponeCompile=false", src])
@@ -68,7 +69,12 @@ def build(name):
     unit.write_bytes(src.read_bytes() + b"\n" + (wrapper.read_bytes() if wrapper.exists() else b""))
     obj = out / (name+".olean")
     cli = [Path(".lake/build/bin/sinterc"), "compile-olean", obj]
-    args = ["--out-dir", out, "--name", name, "--allow-partial"]
+    prelude = prefix.parent / "lib/lean/Init/Prelude.olean"
+    args = ["--out-dir", out, "--name", name]
+    if name == "structural":
+        cli.insert(2, prelude)
+    else:
+        args.append("--allow-partial")
     for fn in exports.get(name, ["bench"]):
         args.extend(["--entry", fn if "=" in fn else fn+"="+fn])
 
@@ -76,7 +82,27 @@ def build(name):
         command([lean, "-o", obj, unit])
         command(cli + args)
 
-    measure(name, "sinter-build", sinter, 1 if name in ("primitives", "lia_arithmetic") else runs)
+    measure(name, "sinter-build", sinter, 1 if name in fixtures else runs)
+    if name not in fixtures and os.getenv("SINTER_PROFILE"):
+        def profile(base, label):
+            samples = {}
+            for _ in range(runs):
+                result = subprocess.run(base + args + ["--profile"], check=True, capture_output=True)
+                for line in result.stderr.decode().splitlines():
+                    if line.startswith("PROFILE "):
+                        _, key, ns, _ = line.split()
+                        samples.setdefault(key, []).append(int(ns))
+            if any(len(xs) != runs for xs in samples.values()) or "RegAlloc+Emit" not in samples:
+                raise RuntimeError("incomplete compiler profile")
+            (out / f"{name}.{label}.json").write_text(json.dumps(samples)+"\n")
+
+        measure(name, "sinter-cli", lambda: command(cli + args))
+        profile(cli, "profile")
+        if name == "qsort":
+            extended = cli[:2] + [prelude, obj]
+            measure(name, "sinter-prelude", lambda: command(extended + args))
+            profile(extended, "profile-prelude")
+            command(cli + args)
     if name == "primitives":
         total = cli + ["--entry", "partialSum", "--out-dir", out, "--name", "refuse"]
         p = subprocess.run(total, capture_output=True)
@@ -93,7 +119,7 @@ def run(name):
     if mac:
         command(["codesign", "-s", "-", "-f", lib])
         command(["codesign", "--verify", "--strict", lib])
-    if name in ("primitives", "lia_arithmetic"):
+    if name in fixtures:
         command([out / "host", lib, name])
         print("PASS", name, flush=True)
         return

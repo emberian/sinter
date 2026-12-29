@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.OperationalBodies
+import Sinter.Frontend.CompileEnv
 
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
@@ -1074,29 +1074,75 @@ private def insertCtorByCidx (c : KCtorVal) : List KCtorVal → List KCtorVal
 private def sortCtorsByCidx (cs : List KCtorVal) : List KCtorVal :=
   cs.foldr insertCtorByCidx []
 
-private def lookupExtern (externs : List (KName × String)) (nm : KName) : Option String :=
-  (externs.find? (fun p => p.1 == nm)).map Prod.snd
+/-- Keep tiny tables as association lists so kernel reduction does
+    not need machine hash operations. Promote once after eight inserts. -/
+private inductive Table (α : Type) where
+  | small (entries : List (KName × α))
+  | large (entries : Std.HashMap KName α)
+
+private def Table.insert {α} (t : Table α) (k : KName) (v : α) : Table α :=
+  match t with
+  | .small xs =>
+    if xs.length < 8 then .small ((k,v)::xs)
+    else .large (xs.foldr (fun p (m : Std.HashMap KName α) => m.insert p.1 p.2) {} |>.insert k v)
+  | .large m => .large (m.insert k v)
+
+private def Table.lookup {α} (t : Table α) (k : KName) : Option α :=
+  match t with
+  | .small xs => xs.lookup k
+  | .large m => m[k]?
+
+private def Table.contains {α} (t : Table α) (k : KName) : Bool :=
+  (t.lookup k).isSome
+
+private abbrev Names := Table Unit
+private abbrev ExternIndex := Table String
+
+/-- Keep the first metadata entry for each name. -/
+private def externIndex (xs : List (KName × String)) : ExternIndex :=
+  xs.foldr (fun p (m : ExternIndex) => m.insert p.1 p.2) (.small [])
+
+private def lookupExtern (externs : ExternIndex) (nm : KName) : Option String :=
+  externs.lookup nm
+
+/-- Keep file order in each bucket, including recursors which belong
+    to multiple types. Mutually recursive blocks use the original order
+    across the whole block. -/
+private def byName {α : Type} (xs : List α) (keys : α → List KName) :
+    Table (List α) :=
+  xs.foldr (fun x (index : Table (List α)) =>
+    (keys x).eraseDups.foldl (fun m k => m.insert k (x :: (m.lookup k).getD [])) index) (.small [])
 
 private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
-    (externs : List (KName × String)) (csimps : List KCsimpRule) : KEnv :=
+    (externs : ExternIndex) (csimps : List KCsimpRule) : KEnv :=
   let allInds : List KIndTypeVal := consts.filterMap fun | .inductInfo iv => some iv | _ => none
   let allCtors : List KCtorVal   := consts.filterMap fun | .ctorInfo cv => some cv | _ => none
   let allRecs : List KRecVal     := consts.filterMap fun | .recInfo rv => some rv | _ => none
-  let thmNames : List KName      := consts.filterMap fun | .thmInfo cv _ => some cv.name | _ => none
-  -- Group mutual inductives together with their constructors (sorted by `cidx`) and recursors.
+  let thmNames := consts.foldl (init := (.small [] : Names)) fun m c => match c with
+    | .thmInfo cv _ => m.insert cv.name ()
+    | _ => m
+  let unsafeNames := consts.foldl (init := (.small [] : Names)) fun m c => match c with
+    | .defnInfo d _ 2 => m.insert d.name ()
+    | _ => m
+  let inds := byName allInds (fun iv => [iv.name])
+  let ctors := byName allCtors (fun cv => [cv.induct])
+  let recs := byName allRecs (·.all)
   let (indDeclsRev, _, usedRecs) := allInds.foldl
-    (init := (([] : List KDecl), ([] : List KName), ([] : List KName)))
+    (init := (([] : List KDecl), (.small [] : Names), (.small [] : Names)))
     fun (acc, seenInds, seenRecs) iv =>
       if seenInds.contains iv.name then (acc, seenInds, seenRecs)
       else
         let blockNames := if iv.all.isEmpty then [iv.name] else iv.all
-        let bInds  := allInds.filter fun x => blockNames.contains x.name
-        let bCtors := sortCtorsByCidx (allCtors.filter fun c => blockNames.contains c.induct)
-        let bRecs  := allRecs.filter fun rv =>
-          !seenRecs.contains rv.name && (rv.all == blockNames || rv.all.any (blockNames.contains ·))
-        let seenInds' := bInds.map (·.name) ++ seenInds
-        let seenRecs' := bRecs.map (·.name) ++ seenRecs
-        (.indBlock bInds bCtors bRecs :: acc, seenInds', seenRecs')
+        let (bInds,cs,rs) := match blockNames with
+          | [n] => ((inds.lookup n).getD [], (ctors.lookup n).getD [], (recs.lookup n).getD [])
+          | _ =>
+            (allInds.filter fun x => blockNames.contains x.name,
+             allCtors.filter fun c => blockNames.contains c.induct,
+             allRecs.filter fun rv => rv.all.any (blockNames.contains ·))
+        let bRecs := rs.filter fun rv => !seenRecs.contains rv.name
+        let seenInds' := bInds.foldl (fun m x => m.insert x.name ()) seenInds
+        let seenRecs' := bRecs.foldl (fun m x => m.insert x.name ()) seenRecs
+        (.indBlock bInds (sortCtorsByCidx cs) bRecs :: acc, seenInds', seenRecs')
   let auxRecDecls : List KDecl :=
     (allRecs.filter fun rv => !usedRecs.contains rv.name).map KDecl.auxRec
   let otherDecls : List KDecl := consts.filterMap fun
@@ -1111,9 +1157,7 @@ private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
       | none =>
         -- Lean installs an Inhabited fallback for partial declarations. It is
         -- never the operational implementation, nor a total erasure witness.
-        let hidden := consts.any fun
-          | .defnInfo d _ 2 => d.name == .str cv.name "_unsafe_rec"
-          | _ => false
+        let hidden := unsafeNames.contains (.str cv.name "_unsafe_rec")
         some (.opaqueDecl cv.name cv.levelParams cv.type (if hidden then none else some val))
     | .quotInfo cv qk => some (.quotDecl cv.name cv.levelParams cv.type qk)
     | .inductInfo _ | .ctorInfo _ | .recInfo _ => none
@@ -1151,6 +1195,8 @@ private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
     throw (.constCountMismatch cnPtrs.length ciPtrs.length)
   let consts ← decodeConstListAux region maxFuel ciPtrs []
   let (externs, csimps, implementedBy) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
+  let externCount := externs.length
+  let externs := externIndex externs
   let kenv := assembleKEnv isMod consts externs csimps
   let bodies := consts.filterMap fun
     | .defnInfo cv val safety =>
@@ -1161,7 +1207,7 @@ private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
     header := region.hdr
     isModule := isMod
     constCount := ciPtrs.length
-    externCount := externs.length
+    externCount := externCount
     csimpCount := csimps.length
     operational := { implementedBy, bodies }
     kenv := kenv }
@@ -1205,8 +1251,11 @@ private def isAxiomDecl : KDecl → Bool
 def mergeKEnvs (envs : List KEnv) : KEnv :=
   let rawDecls  := envs.foldl (fun acc e => acc ++ e.decls) []
   let rawCsimps := envs.foldl (fun acc e => acc ++ e.csimpRules) []
-  let nonAxiomNames : List KName := rawDecls.filterMap fun d =>
-    if isAxiomDecl d then none else declSingleName? d
+  let nonAxiomNames := rawDecls.foldl (init := ({} : Std.HashMap KName Unit)) fun m d =>
+    if isAxiomDecl d then m else
+      match declSingleName? d with
+      | some n => m.insert n ()
+      | none => m
   let filtered := rawDecls.filter fun d =>
     match d with
     | .axiomDecl nm .. => !nonAxiomNames.contains nm

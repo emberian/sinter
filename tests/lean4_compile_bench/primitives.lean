@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 def sub64 (x y : UInt64) := UInt64.sub x y
 def sub32 (x y : UInt32) := UInt32.sub x y
 def subSize (x y : USize) := USize.sub x y
@@ -45,3 +45,13 @@ def wideArray (x y : UInt64) : UInt64 :=
 def signedArray (x : Int) : Int :=
   let a := (Array.mkEmpty 1).push x
   a[0]!
+
+def optionCase (n : Nat) : Nat :=
+  let x := if n == 0 then none else some n
+  Option.casesOn (motive := fun _ => Nat) x 17 (fun a => a + 4)
+
+-- Keep the direct recursor in the olean for the Sinter native test.
+-- Lean's own code generator rejects direct applications of Option.rec.
+noncomputable def optionRec (n : Nat) : Nat :=
+  let x := if n == 0 then none else some n
+  Option.rec (motive := fun _ => Nat) 19 (fun a => a + 6) x

@@ -16,6 +16,9 @@ import Sinter.Bootstrap.WitnessText
 import Sinter.Perceus.ObjectHeader
 import Sinter.Perceus.HeapProgram
 import Sinter.Cert.DirectHeap
+import Sinter.Frontend.CompileEnv
+import Sinter.Frontend.Dictionary
+import Sinter.Runtime.DrainChecks
 import Sinter.Cert.ApexCorrectness
 import Sinter.Bootstrap.SbpfBootstrap
 import Sinter.Bootstrap.PerceusBench

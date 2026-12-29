@@ -160,33 +160,35 @@ private def unionRegs (a b : List VReg) : List VReg :=
 private def diffRegs (a rem : List VReg) : List VReg :=
   a.filter fun r => !rem.contains r
 
-private def listNthD {α : Type} (xs : List α) (i : Nat) (d : α) : α :=
-  ((xs.drop i).head?).getD d
+private def nthD {α : Type} (xs : Array α) (i : Nat) (d : α) : α :=
+  xs[i]?.getD d
 
-private def liveFixLoop (nb : Nat) (blkInfo : List (List VReg × List VReg × List Nat)) :
-    Nat → List (List VReg) → List (List VReg) → List (List VReg) × List (List VReg)
+private abbrev LiveSets := Array (List VReg)
+
+private def liveFixLoop (nb : Nat) (blkInfo : Array (List VReg × List VReg × List Nat)) :
+    Nat → LiveSets → LiveSets → LiveSets × LiveSets
   | 0, curIn, curOut => (curIn, curOut)
   | fuel + 1, curIn, _ =>
     let (nextIn, nextOut) := (List.range nb).reverse.foldl
-      (init := (curIn, List.replicate nb ([] : List VReg)))
+      (init := (curIn, Array.replicate nb ([] : List VReg)))
       fun (lIn, lOut) bi =>
-        let (uses, defs, succs) := listNthD blkInfo bi ([], [], [])
-        let outB := succs.foldl (fun acc s => unionRegs acc (listNthD lIn s [])) []
+        let (uses, defs, succs) := nthD blkInfo bi ([], [], [])
+        let outB := succs.foldl (fun acc s => unionRegs acc (nthD lIn s [])) []
         let inB  := unionRegs uses (diffRegs outB defs)
-        (lIn.set bi inB, lOut.set bi outB)
+        (lIn.set! bi inB, lOut.set! bi outB)
     if nextIn == curIn then (nextIn, nextOut)
     else liveFixLoop nb blkInfo fuel nextIn nextOut
 
 /-- Fast backward liveness returning only the per-`ObservePt` live register sets (without allocating
     a per-register interval `Array` — used by `checkAllocNonAliasing` in kernel WHNF!). -/
 def computeObserveLiveSets (fn : SinterFunc) : List (UInt32 × UInt16 × UInt32 × List VReg) :=
-  let blksList := fn.blocks.toList
-  let nb := blksList.length
-  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let blks := fn.blocks
+  let nb := blks.size
+  let slices := fn.blockSlices.getD #[]
   let blkInfo : List (List VReg × List VReg × List Nat) :=
     (List.range nb).map fun bi =>
-      let blk := listNthD blksList bi default
-      let bSlots := listNthD bSlicesList bi []
+      let blk := nthD blks bi default
+      let bSlots := nthD slices bi []
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
       let (uses, defs) := bSlots.foldl
         (init := (([] : List VReg), params))
@@ -201,16 +203,16 @@ def computeObserveLiveSets (fn : SinterFunc) : List (UInt32 × UInt16 × UInt32 
           (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
         | _ => []
       (uses, defs, succs)
-  let initLive : List (List VReg) := List.replicate nb []
-  let (_, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
+  let initLive : LiveSets := Array.replicate nb []
+  let (_, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
   (List.range nb).foldl
     (init := ([] : List (UInt32 × UInt16 × UInt32 × List VReg)))
     fun obsAcc0 bi =>
-      let blk := listNthD blksList bi default
-      let bSlots := listNthD bSlicesList bi []
+      let blk := nthD blks bi default
+      let bSlots := nthD slices bi []
       let stop := blk.endOp.toNat
       let (_, _, blkObs) := bSlots.reverse.foldl
-        (init := (stop, listNthD liveOut bi [], ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
+        (init := (stop, nthD liveOut bi [], ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
         fun (nextPc, liveHere, oAcc) sl =>
           let pc := nextPc - 1
           let defs := slotDefs sl
@@ -226,13 +228,13 @@ def computeObserveLiveSets (fn : SinterFunc) : List (UInt32 × UInt16 × UInt32 
 /-- Fast backward liveness returning the exact set of value registers live across each
     `.call` slot (indexed by the call's unique `tokOut` token). -/
 def computeCallLiveSets (fn : SinterFunc) : List (VReg × List VReg) :=
-  let blksList := fn.blocks.toList
-  let nb := blksList.length
-  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let blks := fn.blocks
+  let nb := blks.size
+  let slices := fn.blockSlices.getD #[]
   let blkInfo : List (List VReg × List VReg × List Nat) :=
     (List.range nb).map fun bi =>
-      let blk := listNthD blksList bi default
-      let bSlots := listNthD bSlicesList bi []
+      let blk := nthD blks bi default
+      let bSlots := nthD slices bi []
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
       let (uses, defs) := bSlots.foldl
         (init := (([] : List VReg), params))
@@ -247,14 +249,14 @@ def computeCallLiveSets (fn : SinterFunc) : List (VReg × List VReg) :=
           (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
         | _ => []
       (uses, defs, succs)
-  let initLive : List (List VReg) := List.replicate nb []
-  let (_, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
+  let initLive : LiveSets := Array.replicate nb []
+  let (_, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
   (List.range nb).foldl
     (init := ([] : List (VReg × List VReg)))
     fun callAcc0 bi =>
-      let bSlots := listNthD bSlicesList bi []
+      let bSlots := nthD slices bi []
       let (_, blkCalls) := bSlots.reverse.foldl
-        (init := (listNthD liveOut bi [], ([] : List (VReg × List VReg))))
+        (init := (nthD liveOut bi [], ([] : List (VReg × List VReg))))
         fun (liveHere, cAcc) sl =>
           let defs := slotDefs sl
           let uses := slotUses fn sl
@@ -279,18 +281,19 @@ private structure AllocMeta where
     operand can then supply the result register, including in the first slot of
     a block. Block parameters arrive together before the first read. -/
 private def computeAllocMeta (fn : SinterFunc) (split : Bool) : AllocMeta :=
-  let blksList := fn.blocks.toList
-  let nb := blksList.length
+  let blks := fn.blocks
+  let nb := blks.size
   let nr := fn.numRegs.toNat
-  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let slices := fn.blockSlices.getD #[]
   let blkParamsList : List (List VReg) :=
     (List.range nb).map fun bi =>
-      let blk := listNthD blksList bi default
+      let blk := nthD blks bi default
       (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+  let blkParams := blkParamsList.toArray
   let blkInfo : List (List VReg × List VReg × List Nat) :=
     (List.range nb).map fun bi =>
-      let bSlots := listNthD bSlicesList bi []
-      let params := listNthD blkParamsList bi []
+      let bSlots := nthD slices bi []
+      let params := nthD blkParams bi []
       let (uses, defs) := bSlots.foldl
         (init := (([] : List VReg), params))
         fun (uAcc, dAcc) sl =>
@@ -304,37 +307,37 @@ private def computeAllocMeta (fn : SinterFunc) (split : Bool) : AllocMeta :=
           (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
         | _ => []
       (uses, defs, succs)
-  let initLive : List (List VReg) := List.replicate nb []
-  let (liveIn, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
+  let initLive : LiveSets := Array.replicate nb []
+  let (liveIn, liveOut) := liveFixLoop nb blkInfo.toArray (nb + 1) initLive initLive
   let readPos (pc : Nat) := if split then 2 * pc else pc
   let writePos (pc : Nat) := if split then 2 * pc + 1 else pc
-  let initIvals : List (Option (Nat × Nat)) := List.replicate nr none
-  let extendIval (iv : List (Option (Nat × Nat))) (r : VReg) (pos : Nat) : List (Option (Nat × Nat)) :=
-    if r.toNat < nr then
-      match listNthD iv r.toNat none with
+  let initIvals : Array (Option (Nat × Nat)) := Array.replicate nr none
+  let extendIval (iv : Array (Option (Nat × Nat))) (r : VReg) (pos : Nat) : Array (Option (Nat × Nat)) :=
+    if h : r.toNat < iv.size then
+      match iv[r.toNat] with
       | none => iv.set r.toNat (some (pos, pos))
       | some (lo, hi) => iv.set r.toNat (some (min lo pos, max hi pos))
     else iv
   let edgeAff (tgt : UInt16) (aOff : UInt16) (aCnt : UInt8) : List (VReg × VReg) :=
     if tgt.toNat < nb then
       let actuals := (fn.getArgs aOff aCnt).getD []
-      let formals := listNthD blkParamsList tgt.toNat []
+      let formals := nthD blkParams tgt.toNat []
       actuals.zip formals
     else []
   let (ivalsList, obsOut, hasCall, callCrossing, affinities) := (List.range nb).foldl
     (init := (initIvals, ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
               false, ([] : List VReg), ([] : List (VReg × VReg))))
     fun (ivals0, obsAcc0, hasC0, cross0, aff0) bi =>
-      let blk := listNthD blksList bi default
-      let bSlots := listNthD bSlicesList bi []
+      let blk := nthD blks bi default
+      let bSlots := nthD slices bi []
       let start := blk.startOp.toNat
       let stop  := blk.endOp.toNat
-      let params := listNthD blkParamsList bi []
+      let params := nthD blkParams bi []
       let ivals1 := params.foldl (fun iv r => extendIval iv r (readPos start)) ivals0
-      let ivals2 := (listNthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
-      let ivals3 := (listNthD liveOut bi []).foldl (fun iv r => extendIval iv r (writePos (stop - 1))) ivals2
+      let ivals2 := (nthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
+      let ivals3 := (nthD liveOut bi []).foldl (fun iv r => extendIval iv r (writePos (stop - 1))) ivals2
       let (_, _, ivals4, blkObs, hasC1, cross1, aff1) := bSlots.reverse.foldl
-        (init := (stop, listNthD liveOut bi [], ivals3,
+        (init := (stop, nthD liveOut bi [], ivals3,
                   ([] : List (UInt32 × UInt16 × UInt32 × List VReg)),
                   hasC0, cross0, aff0))
         fun (nextPc, liveHere, iv, oAcc, hasC, cross, aff) sl =>
@@ -362,7 +365,7 @@ private def computeAllocMeta (fn : SinterFunc) (split : Bool) : AllocMeta :=
             | _ => aff
           (pc, liveBefore, iv, oAcc', hasC', cross', aff')
       (ivals4, obsAcc0 ++ blkObs, hasC1, cross1, aff1)
-  { ivals := ivalsList.toArray, obsLive := obsOut, hasCall, callCrossing, affinities }
+  { ivals := ivalsList, obsLive := obsOut, hasCall, callCrossing, affinities }
 
 /-- Inclusive slot intervals. Dead definitions occupy just their defining slot.
     Observation and interval positions in this public view are always op indices. -/

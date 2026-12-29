@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Runtime.Allocator
 
 set_option autoImplicit false
@@ -185,21 +185,31 @@ theorem packed_lease_pop :
   by decide +kernel
 
 set_option maxRecDepth 65536 in
-/-- In both scans, the low count byte bounds the branch to the only
+/-- A shared reset drains up to 64 items on a nonempty worklist.
+    Both paths reload the header before testing the reference count.
+    In both scans, the low count byte bounds the branch to the only
     child load. The argument slab passes the loaded word to lazy drop.
     Only the reserved zero-layout array tag selects the dynamic count.
     Both back edges carry the count unchanged. -/
 theorem packed_scan_loops :
     let r := runtimeFuncs[procResetIdx.toNat]!
     let d := runtimeFuncs[procDrainDropsIdx.toNat]!
-    (blockOps r 4).take 2 = [.aluImm .lshr64 30 8 48, .aluImm .and64 31 30 255] ∧
-    (blockOps r 4).getLast? = some (.br 5 11 2 34) ∧
-    r.getArgs 11 5 = some [16,31,38,41,11] ∧
-    r.getArgs r.blocks[5]!.paramsOff r.blocks[5]!.paramsCnt = some [10,11] ∧
-    blockOps r 5 = [.observePt 30 12, .cmp .ult false 35 10 11, .brCond 35 6 13 0 7 13 0 12] ∧
-    blockOps r 6 = [.aluImm .shl64 36 10 3,.alu .add64 37 0 36,
-      .sliceLoad .w64 true 38 0 37 13 8,.call .i64 39 40 procDropLazyIdx 13 1 13,
-      .aluImm .add64 41 10 1,.br 5 14 2 40] ∧
+    blockOps r 1 = [.sliceLoad .w64 true 25 0 0 2 0, .cmp .ugt true 26 25 19,
+      .sliceLoad .w64 true 27 0 18 2 offWorkHead, .cmp .ne false 28 27 18,
+      .alu .and64 29 26 28, .brCond 29 2 7 0 3 7 0 2] ∧
+    blockOps r 2 = [.const64 .i64 30 64, .call .i64 31 32 procDrainDropsIdx 7 1 3,
+      .br 3 8 0 32] ∧
+    blockOps r 3 = [.sliceLoad .w64 true 33 0 0 4 0, .const64 .i64 34 0xffffffff,
+      .alu .and64 35 33 34, .cmp .ugt false 36 35 19, .brCond 36 4 8 1 5 9 2 4] ∧
+    r.getArgs 7 5 = some [30,33,33,35,7] ∧
+    (blockOps r 6).take 2 = [.aluImm .lshr64 40 10 48, .aluImm .and64 41 40 255] ∧
+    (blockOps r 6).getLast? = some (.br 7 12 2 44) ∧
+    r.getArgs 12 5 = some [18,41,48,51,13] ∧
+    r.getArgs r.blocks[7]!.paramsOff r.blocks[7]!.paramsCnt = some [12,13] ∧
+    blockOps r 7 = [.observePt 30 14, .cmp .ult false 45 12 13, .brCond 45 8 14 0 9 14 0 14] ∧
+    blockOps r 8 = [.aluImm .shl64 46 12 3,.alu .add64 47 0 46,
+      .sliceLoad .w64 true 48 0 47 15 8,.call .i64 49 50 procDropLazyIdx 14 1 15,
+      .aluImm .add64 51 12 1,.br 7 15 2 50] ∧
     (blockOps d 2).drop 4 = [.sliceLoad .w64 true 22 0 21 19 0,
       .aluImm .lshr64 23 22 48,.aluImm .and64 24 23 255,
       .aluImm .lshr64 25 22 32,.const64 .i64 26 65533,.cmp .eq false 27 25 26,
