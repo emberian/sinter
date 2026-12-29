@@ -91,10 +91,9 @@ private def propagate (pred : Array (List Nat)) (d r : Nat) :
       (p :: ts, { s with sent := s.sent.set! p r, outs := s.outs.set! p (r.toUInt16 :: s.outs[p]!) })
     propagate pred d r n todo w
 
-def analyze (fn : SinterFunc) : Flow := Id.run do
+def analyzeWithSlices (fn : SinterFunc) (bodies : Array (List SinterSlot)) : Flow := Id.run do
   let nb := fn.blocks.size
   let nr := fn.numRegs.toNat
-  let bodies := fn.blockSlices.getD (Array.replicate nb [])
   let params := (fn.blocks.toList.map fun b => (fn.getArgs b.paramsOff b.paramsCnt).getD []).toArray
   let mut defs := Array.replicate nr nb
   let mut uses : Array (List Nat) := Array.replicate nr []
@@ -125,6 +124,9 @@ def analyze (fn : SinterFunc) : Flow := Id.run do
     -- At most nb different seeds and nb predecessor insertions.
     w := propagate pred defs[r]! r (2*nb) uses[r]! w
   return ⟨bodies,params,pred,succ,w.ins,w.outs,(uses.toList.map (!·.isEmpty)).toArray,partners⟩
+
+def analyze (fn : SinterFunc) : Flow :=
+  analyzeWithSlices fn (fn.blockSlices.getD (Array.replicate fn.blocks.size []))
 
 /-- Iterative DFS. Finish events give reverse postorder without a
 recursive call per successor on the native stack. -/

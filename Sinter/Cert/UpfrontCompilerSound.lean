@@ -133,7 +133,7 @@ structure Static (b : VerifiedNativeBundle) : Prop where
   macho : Object.MachO64Host.checkStandaloneMachO64 b.machO64Dylib = true
 
 theorem assemble_sound (n : Nat) (erased optimized : AnfModule) (p : Upfront.Kernel)
-    (lo : lower optimized = .ok p) (frag : p ≠ .mux) : Static (assemble n erased optimized p) := by
+    (lo : lower optimized = .ok p) : Static (assemble n erased optimized p) := by
   obtain ⟨x,xe,xp,xs⟩ := p.emitVerifiedX64_sound
   obtain ⟨a,ae,ap,asize,frame⟩ := p.emitVerifiedArm64_sound
   have lowered : lowerVerifiedAnfToSsa optimized = .ok p.ssa := by
@@ -142,7 +142,7 @@ theorem assemble_sound (n : Nat) (erased optimized : AnfModule) (p : Upfront.Ker
     rfl
   exact ⟨lowered, rfl, p.elabPerceusSafe_checks, p.wf,
     X64.emitSupported_eq _ p.wf p.supportsX64, Arm64.emitSupported_eq _ p.wf p.supportsArm64,
-    x,a,xe,ae,frame,p.fragment frag,rfl,rfl,
+    x,a,xe,ae,frame,p.fragment,rfl,rfl,
     UpfrontObjects.elf_text _ xp, UpfrontObjects.macho_text _ ap,
     UpfrontObjects.elf_ok _ xp xs, UpfrontObjects.macho_ok _ ap asize⟩
 
@@ -206,8 +206,8 @@ end UpfrontCompiler
 
 open UpfrontCompiler
 
-/-- Compile one scalar entry with the Sinter view-table ABI. A residual
-    select is supported by SSA lowering but outside the current Arm proof. -/
+/-- Compile one scalar entry with the Sinter view-table ABI, including
+    multiplication, bitwise word ops, and conditional select (`mux`). -/
 def compileVerified (env : KEnv) (entry : KName) : Except String VerifiedNativeBundle :=
   match eraseEntry env entry with
   | .error e => .error e
@@ -215,9 +215,7 @@ def compileVerified (env : KEnv) (entry : KName) : Except String VerifiedNativeB
     let opt := optimize m
     match lower opt with
     | .error e => .error e
-    | .ok p =>
-      if p = .mux then .error "select is outside the verified Arm fragment"
-      else .ok (assemble n m opt p)
+    | .ok p => .ok (assemble n m opt p)
 
 /-- Admission discharges all static obligations. The remaining premises
     concern a runtime call only. Tagged arithmetic preserves the returned
@@ -237,10 +235,8 @@ theorem compileVerified_correct {env : KEnv} {entry : KName} {b : VerifiedNative
   dsimp only at ok
   split at ok <;> try contradiction
   rename_i p lo
-  split at ok <;> try contradiction
-  rename_i frag
   cases ok
-  have cert := assemble_sound n m (optimize m) p lo frag
+  have cert := assemble_sound n m (optimize m) p lo
   exact ⟨(erase_spec (eraseEntry_eq er)).1,eraseEntry_eq er,rfl,cert,run_sound er lo cert⟩
 
 #trjitt_verify_axioms compileVerified_correct

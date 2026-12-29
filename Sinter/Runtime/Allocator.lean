@@ -818,18 +818,28 @@ def drainDropsFunc : SinterFunc := buildDrain AllocBuildM.scanBound
 
 open AllocBuildM in
 /-- Publish an allocated object, preserving its tag and both counts.
-    While logging, promotion must also protect the new traced root. -/
+    Refuses promotion if any scanned child (or initialized array element)
+    still carries a positive local reference count (`rc > 0`), preserving
+    the shared-graph invariant that traced objects never retain local RC edges.
+    While logging, promotion also protects the new traced root. -/
 def promoteSharedRc0Func : SinterFunc :=
   buildProc "mach_promote_shared_rc0" 1 do
     let entry ← reserveBlock [.i64]
     let inspect ← reserveBlock
     let owned ← reserveBlock
+    let goScan ← reserveBlock
+    let dynArr ← reserveBlock
+    let scanHdr ← reserveBlock [.i64, .i64, .i64]
+    let scanBdy ← reserveBlock
+    let checkChild ← reserveBlock
+    let scanNext ← reserveBlock
     let publish ← reserveBlock
     let done ← reserveBlock
     enterBlock entry
     let ptr := entry.params[0]!
     let z ← constI64 0
-    let skip ← alu .or64 (← cmp .ult ptr (← constI64 heapDataStart)) (← aluI .and64 ptr 1)
+    let cStart ← constI64 heapDataStart
+    let skip ← alu .or64 (← cmp .ult ptr cStart) (← aluI .and64 ptr 1)
     endBrCond skip done [] inspect []
 
     enterBlock inspect
@@ -841,7 +851,38 @@ def promoteSharedRc0Func : SinterFunc :=
     let slot ← slotOf seg ptr
     let addr ← wordAddr seg slot
     let bit ← alu .shl64 (← constI64 1) slot
-    endBrCond (← alu .and64 (← load64 heapViewId addr offOwned) bit) publish [] done []
+    let isOwned ← alu .and64 (← load64 heapViewId addr offOwned) bit
+    let fixed ← scanBound hdr
+    let dynamic ← cmp .eq (← aluI .lshr64 hdr 32) (← constI64 Perceus.arrayObjTag.toUInt64)
+    endBrCond isOwned goScan [] done []
+
+    enterBlock goScan
+    endBrCond dynamic dynArr [] scanHdr [z, fixed, ptr]
+
+    enterBlock dynArr
+    let arrSz ← load64 heapViewId ptr Perceus.ArrayLayout.sizeOff
+    let arrBase ← aluI .add64 ptr (Perceus.ArrayLayout.dataOff - 8)
+    endBr scanHdr [z, arrSz, arrBase]
+
+    enterBlock scanHdr
+    let ci := scanHdr.params[0]!
+    let cnt := scanHdr.params[1]!
+    let base := scanHdr.params[2]!
+    obs 140
+    endBrCond (← cmp .ult ci cnt) scanBdy [] publish []
+
+    enterBlock scanBdy
+    let child ← load64 heapViewId (← alu .add64 base (← aluI .shl64 ci 3)) 8
+    let childSkip ← alu .or64 (← alu .or64 (← cmp .ult child cStart) (← aluI .and64 child 1))
+      (← cmp .eq child ptr)
+    endBrCond childSkip scanNext [] checkChild []
+
+    enterBlock checkChild
+    let chHdr ← load64 heapViewId child
+    endBrCond (← cmp .eq chHdr z true) scanNext [] done []
+
+    enterBlock scanNext
+    endBr scanHdr [← aluI .add64 ci 1, cnt, base]
 
     enterBlock publish
     clearBits addr (← negateBits bit) offOwned
@@ -1012,12 +1053,15 @@ def arrayAllocFunc : SinterFunc :=
     let bump ← load64 0 z offBumpPtr
     let mask ← constI64 IncineratorGc.segBaseMask
     let base ← alu .and64 (← aluI .add64 bump 32767) mask
-    let bytes ← alu .and64 (← aluI .add64 (← aluI .shl64 cap 3)
-      (32767 + 256 + ArrayLayout.dataOff)) mask
+    let minBytes ← aluI .add64 (← aluI .shl64 cap 3) (256 + ArrayLayout.dataOff)
+    let bytes ← alu .and64 (← aluI .add64 minBytes 32767) mask
     let stop ← alu .add64 base bytes
-    let sizeOk ← cmp .ule cap (← aluI .lshr64 limit 3)
-    let bumpOk ← alu .and64 (← cmp .uge bump (← constI64 128)) (← cmp .ult bump limit)
-    let fits ← alu .and64 (← cmp .ule stop limit) (← cmp .ule limit (← viewSize heapViewId))
+    let sizeOk ← alu .and64 (← cmp .ule cap (← aluI .lshr64 limit 3))
+      (← alu .and64 (← cmp .ule minBytes bytes) (← cmp .ugt bytes z))
+    let bumpOk ← alu .and64 (← cmp .uge bump (← constI64 128))
+      (← alu .and64 (← cmp .ult bump limit) (← cmp .uge base bump))
+    let fits ← alu .and64 (← cmp .ult base stop)
+      (← alu .and64 (← cmp .ule stop limit) (← cmp .ule limit (← viewSize heapViewId)))
     endBrCond (← alu .and64 (← alu .and64 sizeOk bumpOk) fits) commit [] oom []
 
     enterBlock commit
@@ -1082,9 +1126,11 @@ def arrayPrepareFunc : SinterFunc :=
     enterBlock reuse
     endRet a
     enterBlock clone
+    let maxCap ← constI64 0x7fffffffffffffff
     let twice ← aluI .shl64 cap 1
     let four ← constI64 4
-    let bigger ← sel (← cmp .ult twice four) four twice
+    let doubled ← sel (← cmp .ult twice four) four twice
+    let bigger ← sel (← cmp .ule cap maxCap) doubled maxCap
     let dst ← callI64 ArrayLayout.alloc [← sel grow bigger cap]
     store64 0 dst n ArrayLayout.sizeOff
     endBr loop [z]
@@ -1148,8 +1194,8 @@ def arrayUpdateFunc (swap : Bool) : SinterFunc :=
       store64 0 pj old ArrayLayout.dataOff
       store64 0 pi other ArrayLayout.dataOff
     else
-      let _ ← callI64 procDropLazyIdx [old]
       store64 0 pi x ArrayLayout.dataOff
+      let _ ← callI64 procDropLazyIdx [old]
     endRet dst
     enterBlock skip
     if !swap then

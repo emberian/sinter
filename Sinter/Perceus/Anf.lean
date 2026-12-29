@@ -1336,6 +1336,7 @@ def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) : AnfExp → Bool
     v != arr && v != x && rhsOwnedUses ds arr rhs == 0 && rhsOwnedUses ds x rhs == 0 &&
     (match rhs with
      | .projField y _ | .arrayGet y .. => y != x
+     | .reuseCtor tok _ _ => tok != arr && tok != x
      | .directCall f args => ds[f]?.any fun d => d.params.length == args.length
      | _ => true) &&
     (if expMentionsVar x body then canBorrowSlot ds arr x body
@@ -1381,6 +1382,33 @@ private def maxVarDecl (d : AnfFunDecl) : Nat :=
 def tailHolds (owned borrowed scalars : List AnfVar) : List AnfVar :=
   owned.filter fun v => borrowed.contains v && !scalars.contains v
 
+private def substAtom (old new : AnfVar) : AnfAtom → AnfAtom
+  | .var v => .var (if v == old then new else v)
+  | .scalar n => .scalar n
+
+private def substRhs (old new : AnfVar) : AnfRhs → AnfRhs
+  | .atom a => .atom (substAtom old new a)
+  | .prim op a b => .prim op (substAtom old new a) (substAtom old new b)
+  | .ctorBox tag fs => .ctorBox tag (fs.map (substAtom old new))
+  | .reuseCtor tok tag fs =>
+    .reuseCtor (if tok == old then new else tok) tag (fs.map (substAtom old new))
+  | .projField obj idx => .projField (if obj == old then new else obj) idx
+  | .directCall f as => .directCall f (as.map (substAtom old new))
+  | .mkPap f ar cap => .mkPap f ar (cap.map (substAtom old new))
+  | .applyN fn as => .applyN (substAtom old new fn) (as.map (substAtom old new))
+  | .mkArray es => .mkArray (es.map (substAtom old new))
+  | .arrayReserve c => .arrayReserve (substAtom old new c)
+  | .arrayReplicate n v => .arrayReplicate (substAtom old new n) (substAtom old new v)
+  | .arraySwapCow arr i j =>
+    .arraySwapCow (if arr == old then new else arr) (substAtom old new i) (substAtom old new j)
+  | .arrayLen arr => .arrayLen (if arr == old then new else arr)
+  | .arrayGet arr idx fb => .arrayGet (if arr == old then new else arr) (substAtom old new idx) fb
+  | .arraySetCow arr i v =>
+    .arraySetCow (if arr == old then new else arr) (substAtom old new i) (substAtom old new v)
+  | .arrayPushCow arr v =>
+    .arrayPushCow (if arr == old then new else arr) (substAtom old new v)
+  | .runtimeCall op as => .runtimeCall op (as.map (substAtom old new))
+
 mutual
 /-- Bottom-up Perceus precise reference-counting & `reset`/`reuse` elaboration (structurally bounded
     by `fuel` for zero-`WellFounded.fix` kernel WHNF reduction):
@@ -1419,7 +1447,7 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       -- A caller-backed borrow is absent from ownedVars. Keep a local
       -- owner across the call even on a recursive edge, including when
       -- the same variable is also transferred in another argument.
-      let hold := tailHolds ownedVars borrowedVars knownScalars
+      let hold := dedupVars (tailHolds ownedVars borrowedVars (if eraseScalarRc then knownScalars else []))
       let toDrop := ownedVars.filter fun v => !consumedVars.contains v && !borrowedVars.contains v
       let extra := if hold.isEmpty then
           ownedVars.filter fun v => consumedVars.contains v && borrowedVars.contains v
@@ -1477,17 +1505,37 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
         rhsBorrowedVars.contains v || (!rhsOwnedVars.contains v && rhsTouchesVar v rhs))
       let dropBeforeRhs := deadAfterBody.filter (fun v =>
         !rhsOwnedVars.contains v && !rhsBorrowedVars.contains v && !rhsTouchesVar v rhs)
-      let innerBody := prependDrops dropAfterRhs body'
-      let coreLet := AnfExp.letVal dst rhs (if retain then .dup dst innerBody else innerBody)
-      let allDupCands := dedupVars (rhsOwnedVars.filter needsRc)
-      let withDups := allDupCands.foldl (fun acc x =>
-        let kRhs := countVarOcc x rhsOwnedVars
-        let kKeep := if kept.contains x then 1 else 0
-        let kAfter := if dropAfterRhs.contains x then 1 else 0
-        let totalNeeded := kRhs + kKeep + kAfter
-        let haveOwned := if ownedVars.contains x then 1 else 0
-        prependDups x (totalNeeded - haveOwned) acc) coreLet
-      (prependDrops dropBeforeRhs withDups, fresh1)
+      if dropAfterRhs.contains dst then
+        -- Shadowing a live owned variable read by `rhs`: move old `dst` to a
+        -- fresh temporary first so the post-RHS drop releases the old owner
+        -- rather than the freshly bound `dst` (preventing both UAF and leaks).
+        let tmp := fresh1
+        let rhs' := substRhs dst tmp rhs
+        let dropAfterRhs' := dropAfterRhs.map fun v => if v == dst then tmp else v
+        let rhsOwnedVars' := rhsOwnedVars.map fun v => if v == dst then tmp else v
+        let innerBody := prependDrops dropAfterRhs' body'
+        let coreLet := AnfExp.letVal dst rhs' (if retain then .dup dst innerBody else innerBody)
+        let allDupCands := dedupVars (rhsOwnedVars'.filter fun x => x == tmp || needsRc x)
+        let withDups := allDupCands.foldl (fun acc x =>
+          let kRhs := countVarOcc x rhsOwnedVars'
+          let kKeep := if x != tmp && kept.contains x then 1 else 0
+          let kAfter := if dropAfterRhs'.contains x then 1 else 0
+          let totalNeeded := kRhs + kKeep + kAfter
+          let haveOwned := if x == tmp || ownedVars.contains x then 1 else 0
+          prependDups x (totalNeeded - haveOwned) acc) coreLet
+        (prependDrops dropBeforeRhs (.letVal tmp (.atom (.var dst)) withDups), fresh1 + 1)
+      else
+        let innerBody := prependDrops dropAfterRhs body'
+        let coreLet := AnfExp.letVal dst rhs (if retain then .dup dst innerBody else innerBody)
+        let allDupCands := dedupVars (rhsOwnedVars.filter needsRc)
+        let withDups := allDupCands.foldl (fun acc x =>
+          let kRhs := countVarOcc x rhsOwnedVars
+          let kKeep := if kept.contains x then 1 else 0
+          let kAfter := if dropAfterRhs.contains x then 1 else 0
+          let totalNeeded := kRhs + kKeep + kAfter
+          let haveOwned := if ownedVars.contains x then 1 else 0
+          prependDups x (totalNeeded - haveOwned) acc) coreLet
+        (prependDrops dropBeforeRhs withDups, fresh1)
     | .ifScalar cond tB fB =>
       let (tB', fresh1) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars freshId tB
       let (fB', fresh2) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars fresh1 fB
@@ -2182,16 +2230,29 @@ private def readField (sr : VReg) (v : AnfVar) (i : Nat) : LowerM VReg := do
 
 /-- Keep the original physical index when skipping a wildcard. Test the
     elaborated continuation, including RC operations and captured join uses.
-    Only loaded scanned fields need duplicates on the shared reset edge. -/
-private def loadFields (sr : VReg) (vars : List AnfVar) (body : AnfExp) : LowerM (List VReg) := do
-  let raw := (← get).layout.rawReads
+    Only loaded scanned fields need duplicates on the shared reset edge.
+    Record each slot's exact loaded register inline (using `noReg` for unloaded
+    wildcards or re-tagged raw reads) so duplicate binders or outer shadows
+    can never spoof an unchanged field during diff-store `reuseCtor`. -/
+private def loadFieldsWithOrig (sr : VReg) (vars : List AnfVar) (body : AnfExp) :
+    LowerM (List VReg × List (AnfVar × VReg)) := do
+  let l := (← get).layout
+  let raw := l.rawReads
   let mut scanned := []
+  let mut orig := []
   for (v,i) in vars.zipIdx do
     if expMentionsVar v body then
       let fr ← readField sr v i
       bindAnfVar v fr
       if !raw.contains v then scanned := fr :: scanned
-  return scanned.reverse
+      let retagged := raw.contains v && !l.wide.contains v
+      orig := (v, if retagged then noReg else fr) :: orig
+    else
+      orig := (v, noReg) :: orig
+  return (scanned.reverse, orig.reverse)
+
+private def loadFields (sr : VReg) (vars : List AnfVar) (body : AnfExp) : LowerM (List VReg) := do
+  return (← loadFieldsWithOrig sr vars body).1
 
 /-- A unique parent gives the extracted fields its own references. Only a
     shared parent needs new references for the fields. -/
@@ -2237,7 +2298,7 @@ private def reuseHeader (tag : UInt16) (n raw : Nat) : UInt64 :=
 
 private def unchanged (orig : List (AnfVar × VReg)) (i : Nat) (a : AnfAtom) (r : VReg) : Bool :=
   match a with
-  | .var v => orig[i]? == some (v,r)
+  | .var v => r != noReg && orig[i]? == some (v,r)
   | _ => false
 
 /-- Compare the full header, including both counts. A zero token, a
@@ -2357,8 +2418,8 @@ private def updateArray (swap : Bool) (a i x : VReg) : LowerM VReg := do
     emitHeapStore pj old ArrayLayout.dataOff
     emitHeapStore pi other ArrayLayout.dataOff
   else
-    emitDrop old
     emitHeapStore pi x ArrayLayout.dataOff
+    emitDrop old
   jump done [a]
   enter slow
   jump done [← arrayCall op [a,i,x]]
@@ -2657,11 +2718,9 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       lowerExpInBlock fuel' hasRuntime body fuse
     | .reset reuseDst scrut nfields fieldDsts body =>
       let sr ← resolveAtom (.var scrut)
-      let fields ← loadFields sr (fieldDsts.take nfields) body
+      let (fields, orig) ← loadFieldsWithOrig sr (fieldDsts.take nfields) body
       let tokR ← if hasRuntime then emitReset sr fields else emitConst 0
       if hasRuntime then
-        let vm := (← get).varMap
-        let orig := (fieldDsts.take nfields).map fun v => (v,(vm.lookup v).getD noReg)
         modify fun s => { s with resetFields := (tokR,orig) :: s.resetFields }
       bindAnfVar reuseDst tokR
       lowerExpInBlock fuel' hasRuntime body fuse
@@ -3018,8 +3077,10 @@ private def emitApplyDispatch (baseFuncs : Nat) (clos fIdxR arityR isUnique : VR
     let pairs := decl.params.zip (capRegs ++ supplied)
     let allArgs ← pairs.mapM fun ((v,_),r) =>
       if decl.layout.wide.contains v then aluImm .lshr64 r 1 else pure r
-    let borrowedToDrop := pairs.filterMap fun ((_,bm),r) =>
-      match bm with | .borrowed => some r | .owned => none
+    let borrowedToDrop := pairs.filterMap fun ((v,bm),r) =>
+      match bm with
+      | .borrowed => if decl.layout.wide.contains v || decl.layout.scalarParams.contains v then none else some r
+      | .owned => none
     if borrowedToDrop.isEmpty && !decl.layout.wideResult then
       let (aOff, aCnt) ← pushArgRegs allArgs
       sealAllocatedBlock (.tailCall (baseFuncs + fIdx).toUInt16 aOff aCnt (← get).liveTok)

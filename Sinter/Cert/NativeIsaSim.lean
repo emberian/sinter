@@ -778,7 +778,7 @@ support physical registers and stack spills. -/
 
 /-- Decidable predicate for the 64-bit ALU opcodes covered by universal ISA simulation. -/
 def isStraightlineAluOp : AluOp → Bool
-  | .add64 | .sub64 | .and64 | .or64 | .xor64 => true
+  | .add64 | .sub64 | .and64 | .or64 | .xor64 | .mul64 | .shl64 | .lshr64 => true
   | _ => false
 
 /-- Decidable predicate for straight-line body slots covered by universal ISA simulation. -/
@@ -787,6 +787,7 @@ def isIsaSimBodySlot : SinterSlot → Bool
   | .mov .i64 _ _ => true
   | .alu op _ _ _ => isStraightlineAluOp op
   | .aluImm op _ _ _ => isStraightlineAluOp op
+  | .select .i64 _ _ _ _ => true
   | .observePt _ _ => true
   | _ => false
 
@@ -1009,24 +1010,32 @@ def stepBodyRegs (regs : Array UInt64) (sl : SinterSlot) : Array UInt64 :=
     let a := rdRegAt regs s1
     let b := rdRegAt regs s2
     let v := match op with
-      | .add64 => a + b
-      | .sub64 => a - b
-      | .and64 => a &&& b
-      | .or64  => a ||| b
-      | .xor64 => a ^^^ b
-      | _      => a
+      | .add64  => a + b
+      | .sub64  => a - b
+      | .and64  => a &&& b
+      | .or64   => a ||| b
+      | .xor64  => a ^^^ b
+      | .mul64  => a * b
+      | .shl64  => a <<< (b &&& 63)
+      | .lshr64 => a >>> (b &&& 63)
+      | _       => a
     wrRegAt regs dst v
   | .aluImm op dst s1 imm32 =>
     let a := rdRegAt regs s1
     let imm64 := UInt64.ofBitVec ((Int32.ofBitVec imm32.toBitVec).toBitVec.signExtend 64)
     let v := match op with
-      | .add64 => a + imm64
-      | .sub64 => a - imm64
-      | .and64 => a &&& imm64
-      | .or64  => a ||| imm64
-      | .xor64 => a ^^^ imm64
-      | _      => a
+      | .add64  => a + imm64
+      | .sub64  => a - imm64
+      | .and64  => a &&& imm64
+      | .or64   => a ||| imm64
+      | .xor64  => a ^^^ imm64
+      | .mul64  => a * imm64
+      | .shl64  => a <<< (imm64 &&& 63)
+      | .lshr64 => a >>> (imm64 &&& 63)
+      | _       => a
     wrRegAt regs dst v
+  | .select .i64 dst cond vt vf =>
+    wrRegAt regs dst (if rdRegAt regs cond != 0 then rdRegAt regs vt else rdRegAt regs vf)
   | .observePt _ _ => regs
   | _ => regs
 
@@ -1037,6 +1046,7 @@ theorem stepBodyRegs_size (regs : Array UInt64) (sl : SinterSlot) :
   case mov ty _ _ => cases ty <;> simp [stepBodyRegs, wrRegAt_size]
   case alu => simp [stepBodyRegs, wrRegAt_size]
   case aluImm => simp [stepBodyRegs, wrRegAt_size]
+  case select ty _ _ _ _ => cases ty <;> simp [stepBodyRegs, wrRegAt_size]
 
 def evalBodyRegs : List SinterSlot → Array UInt64 → Array UInt64
   | [], regs => regs
@@ -1079,6 +1089,9 @@ private theorem stepState_bodySlot {m : SinterModule} {st : ExecState} {sl : Sin
   | aluImm op dst s1 imm32 =>
     cases op <;> simp [isIsaSimBodySlot, isStraightlineAluOp] at hok <;>
       exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | select ty dst cond vt vf =>
+    cases ty <;> simp [isIsaSimBodySlot] at hok
+    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | observePt obsId tok =>
     exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | _ => simp [isIsaSimBodySlot] at hok
@@ -1891,26 +1904,64 @@ private theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg)
     exact heq
   · simp only [hrg3, hreg, ↓reduceIte, hrg2, hrg1, hregs1]
 
-/-- Step `ADD`/`SUB`/`AND`/`ORR`/`EOR X0, X13, X14` on `Arm.Exec`. -/
+private theorem int_mod64_toNat (b : BitVec 64) :
+    (b.toInt % 64).toNat = b.toNat % 64 := by
+  have hlt := b.isLt
+  rw [BitVec.toInt]
+  split <;> omega
+
+private theorem nat_and63_mod64 (n : Nat) : (n &&& 63) % 64 = n % 64 := by
+  change (n &&& (2 ^ 6 - 1)) % 2 ^ 6 = n % 2 ^ 6
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+
+private theorem u64_toBitVec_shl (a b : UInt64) :
+    a.toBitVec <<< (b.toBitVec.toNat % 64) = (a <<< (b &&& 63)).toBitVec := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_shiftLeft]
+  simp only [UInt64.toNat_toBitVec, UInt64.toNat_shiftLeft, UInt64.toNat_and,
+    show (63 : UInt64).toNat = 63 from rfl, nat_and63_mod64]
+
+private theorem u64_toBitVec_lshr (a b : UInt64) :
+    a.toBitVec >>> (b.toBitVec.toNat % 64) = (a >>> (b &&& 63)).toBitVec := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ushiftRight]
+  simp only [UInt64.toNat_toBitVec, UInt64.toNat_shiftRight, UInt64.toNat_and,
+    show (63 : UInt64).toNat = 63 from rfl, nat_and63_mod64]
+
+private theorem u64_toBitVec_select (c t f : UInt64) :
+    (if c.toBitVec = 0#64 then f.toBitVec else t.toBitVec) =
+    (if c != 0 then t else f).toBitVec := by
+  by_cases hc : c = 0
+  · subst hc; rfl
+  · have hne : c.toBitVec ≠ 0#64 := fun h => hc (UInt64.eq_of_toBitVec_eq h)
+    simp [hc, hne]
+
+/-- Step `ADD`/`SUB`/`AND`/`ORR`/`EOR`/`MUL`/`LSLV`/`LSRV X0, X13, X14` on `Arm.Exec`. -/
 private theorem step_arm_alu64 (s : ArmState) (pc : Nat) (op : AluOp)
     (hop : isStraightlineAluOp op = true)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hfetch : fetch_inst (BitVec.ofNat 64 pc) s =
       some (match op with
-        | .add64 => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
-        | .sub64 => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
-        | .and64 => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
-        | .or64  => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
-        | _      => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14).toBitVec) :
+        | .add64  => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .sub64  => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .and64  => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .or64   => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .xor64  => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .mul64  => Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14
+        | .shl64  => Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14
+        | _       => Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14).toBitVec) :
     let s' := stepi s
     let a := r (.GPR 13#5) s
     let b := r (.GPR 14#5) s
     let res := match op with
-      | .add64 => a + b
-      | .sub64 => a - b
-      | .and64 => a &&& b
-      | .or64  => a ||| b
-      | _      => a ^^^ b
+      | .add64  => a + b
+      | .sub64  => a - b
+      | .and64  => a &&& b
+      | .or64   => a ||| b
+      | .xor64  => a ^^^ b
+      | .mul64  => a * b
+      | .shl64  => a <<< (b.toNat % 64)
+      | _       => a >>> (b.toNat % 64)
     read_err s' = .None ∧
     read_pc s' = BitVec.ofNat 64 (pc + 4) ∧
     s'.program = s.program ∧
@@ -1931,32 +1982,181 @@ private theorem step_arm_alu64 (s : ArmState) (pc : Nat) (op : AluOp)
   have hDecEor : decode_raw_inst (Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14).toBitVec =
       some (.DPR (.Logical_shifted_reg { sf := 1#1, opc := 0b10#2, shift := 0#2, N := 0#1, Rm := 14#5, imm6 := 0#6, Rn := 13#5, Rd := 0#5 })) := by
     decide +kernel
+  have hDecMul : decode_raw_inst (Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14).toBitVec =
+      some (.DPR (.Data_processing_three_source { sf := 1#1, op54 := 0b00#2, op31 := 0b000#3, Rm := 14#5, o0 := 0#1, Ra := 31#5, Rn := 13#5, Rd := 0#5 })) := by
+    decide +kernel
+  have hDecShl : decode_raw_inst (Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14).toBitVec =
+      some (.DPR (.Data_processing_two_source { sf := 1#1, S := 0#1, Rm := 14#5, opcode := 0b001000#6, Rn := 13#5, Rd := 0#5 })) := by
+    decide +kernel
+  have hDecLshr : decode_raw_inst (Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14).toBitVec =
+      some (.DPR (.Data_processing_two_source { sf := 1#1, S := 0#1, Rm := 14#5, opcode := 0b001001#6, Rn := 13#5, Rd := 0#5 })) := by
+    decide +kernel
   cases op <;> simp [isStraightlineAluOp] at hop
-  · dsimp only
+  case add64 =>
+    dsimp only
     rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecAdd]
-    unfold read_err at herr
-    unfold read_pc at hpc
-    arm_project
-  · dsimp only
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case sub64 =>
+    dsimp only
     rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecSub]
-    unfold read_err at herr
-    unfold read_pc at hpc
-    arm_project
-  · dsimp only
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case mul64 =>
+    dsimp only
+    rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecMul]
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case and64 =>
+    dsimp only
     rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecAnd]
-    unfold read_err at herr
-    unfold read_pc at hpc
-    arm_project
-  · dsimp only
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case or64 =>
+    dsimp only
     rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecOrr]
-    unfold read_err at herr
-    unfold read_pc at hpc
-    arm_project
-  · dsimp only
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case xor64 =>
+    dsimp only
     rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecEor]
-    unfold read_err at herr
-    unfold read_pc at hpc
-    arm_project
+    unfold read_err at herr; unfold read_pc at hpc; arm_project
+  case shl64 =>
+    dsimp only
+    rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecShl]
+    unfold read_err at herr; unfold read_pc at hpc
+    simp [exec_inst, state_simp_rules, minimal_theory, bitvec_rules, gpr_write,
+      BitVec.ofNat_add, int_mod64_toNat, *]
+  case lshr64 =>
+    dsimp only
+    rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch hDecLshr]
+    unfold read_err at herr; unfold read_pc at hpc
+    simp [exec_inst, state_simp_rules, minimal_theory, bitvec_rules, gpr_write,
+      BitVec.ofNat_add, int_mod64_toNat, *]
+
+private theorem decode_arm_cmp_zr (rn : Arm64.AReg) (hrn : rn.toNat < 31) :
+    decode_raw_inst (Arm64.encCmpReg true rn Arm64.xsp).toBitVec =
+      some (.DPR (.Add_sub_shifted_reg {
+        sf := 1#1, op := 1#1, S := 1#1, shift := 0#2,
+        Rm := 31#5, imm6 := 0#6, Rn := BitVec.ofNat 5 rn.toNat, Rd := 31#5 })) := by
+  have hrnBv := u32_rField_toBitVec rn (by omega)
+  have hEq : (Arm64.encCmpReg true rn Arm64.xsp).toBitVec =
+      (0xEB1F001F#32 ||| ((BitVec.ofNat 5 rn.toNat).setWidth 32 <<< 5)) := by
+    change ((0xEB00001F : UInt32) ||| ((31 &&& 31).toUInt32 <<< 16) ||| ((rn &&& 31).toUInt32 <<< 5)).toBitVec = _
+    simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, hrnBv]
+    rfl
+  rw [hEq]
+  generalize BitVec.ofNat 5 rn.toNat = rnv
+  trjitt_lnsym_decode
+
+set_option maxRecDepth 32768 in
+private theorem step_arm_cmp_zr (s : ArmState) (pc : Nat) (rn : Arm64.AReg)
+    (hrn : rn.toNat < 31)
+    (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
+    (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some (Arm64.encCmpReg true rn Arm64.xsp).toBitVec) :
+    let s' := stepi s
+    read_err s' = .None ∧
+    read_pc s' = BitVec.ofNat 64 (pc + 4) ∧
+    s'.program = s.program ∧
+    s'.mem = s.mem ∧
+    read_flag .Z s' = (if r (.GPR (BitVec.ofNat 5 rn.toNat)) s = 0#64 then 1#1 else 0#1) ∧
+    (∀ reg : BitVec 5, r (.GPR reg) s' = r (.GPR reg) s) := by
+  have hRnNe31 : BitVec.ofNat 5 rn.toNat ≠ 31#5 := by
+    intro h; have := congrArg BitVec.toNat h
+    simp [Nat.mod_eq_of_lt (by omega : rn.toNat < 32)] at this; omega
+  dsimp only
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch
+        (decode_arm_cmp_zr rn hrn)]
+  unfold read_err at herr; unfold read_pc at hpc
+  have hZFlag (x : BitVec 64) : (AddWithCarry x (~~~0#64) 1#1).2.z = (if x = 0#64 then 1#1 else 0#1) := by
+    have hiff := addWithCarry_sub_z_iff x 0#64
+    by_cases hx : x = 0#64
+    · rw [ite_eq_left hx]; exact hiff.mpr hx
+    · rw [ite_eq_right hx]
+      have hne1 : (AddWithCarry x (~~~0#64) 1#1).2.z ≠ 1#1 := fun h => hx (hiff.mp h)
+      have hlt : (AddWithCarry x (~~~0#64) 1#1).2.z.toNat < 2 := (AddWithCarry x (~~~0#64) 1#1).2.z.isLt
+      have hne1' : (AddWithCarry x (~~~0#64) 1#1).2.z.toNat ≠ 1 := fun h1 => hne1 (BitVec.eq_of_toNat_eq h1)
+      apply BitVec.eq_of_toNat_eq
+      change (AddWithCarry x (~~~0#64) 1#1).2.z.toNat = 0
+      omega
+  have hNotZero : (18446744073709551615#64 : BitVec 64) = ~~~0#64 := by decide
+  have hZFlag' (x : BitVec 64) : (AddWithCarry x 18446744073709551615#64 1#1).2.z = (if x = 0#64 then 1#1 else 0#1) := by
+    rw [hNotZero]; exact hZFlag x
+  have hCmpExec : exec_inst (ArmInst.DPR (DataProcRegInst.Add_sub_shifted_reg {
+      sf := 1#1, op := 1#1, S := 1#1, shift := 0#2,
+      Rm := 31#5, imm6 := 0#6, Rn := BitVec.ofNat 5 rn.toNat, Rd := 31#5 })) s =
+      write_pstate (AddWithCarry (r (.GPR (BitVec.ofNat 5 rn.toNat)) s) (~~~0#64) 1#1).2
+        (write_pc (read_pc s + 4#64) s) := by
+    unfold exec_inst DPR.exec_add_sub_shifted_reg write_gpr_zr read_gpr_zr read_gpr shift_reg decode_shift
+    have h32 : (32 <<< (1#1).toNat : Nat) = 64 := rfl
+    have hNe31Self : (31#5 ≠ (31#5 : BitVec 5)) = False := by decide
+    simp only [BitVec.zero, h32, BitVec.setWidth_eq,
+      show ((0#6 : BitVec 6).toNat : Nat) = 0 from rfl, BitVec.shiftLeft_zero,
+      hRnNe31, hNe31Self, ↓reduceIte,
+      show (0#2 = (3#2 : BitVec 2)) = False from by decide,
+      show ((1#1 : BitVec 1) = 0 ∧ (0#6 : BitVec 6).lsb 5 = 1) = False from by decide]
+    rw [ite_eq_left hRnNe31]
+    change write_pstate (AddWithCarry (BitVec.setWidth 64 (r (.GPR (BitVec.ofNat 5 rn.toNat)) s)) (~~~0#64) 1#1).2
+      (write_pc (read_pc s + 4#64) s) = _
+    rw [BitVec.setWidth_eq]
+  rw [hCmpExec]
+  simp [read_err, read_pc, read_flag, write_pstate, write_pc, state_simp_rules, minimal_theory,
+    BitVec.ofNat_add, hZFlag', herr, hpc]
+
+private theorem decode_arm_csel_ne (rd rn rm : Arm64.AReg)
+    (hrd : rd.toNat < 31) (hrn : rn.toNat < 31) (hrm : rm.toNat < 31) :
+    decode_raw_inst (Arm64.encCsel64 rd rn rm 0x1).toBitVec =
+      some (.DPR (.Conditional_select {
+        sf := 1#1, op := 0#1, S := 0#1, Rm := BitVec.ofNat 5 rm.toNat,
+        cond := 0x1#4, op2 := 0#2, Rn := BitVec.ofNat 5 rn.toNat, Rd := BitVec.ofNat 5 rd.toNat })) := by
+  have hrdBv := u32_rField_toBitVec rd (by omega)
+  have hrnBv := u32_rField_toBitVec rn (by omega)
+  have hrmBv := u32_rField_toBitVec rm (by omega)
+  have hEq : (Arm64.encCsel64 rd rn rm 0x1).toBitVec =
+      (0x9A800000#32 ||| ((BitVec.ofNat 5 rm.toNat).setWidth 32 <<< 16) |||
+       0x1000#32 ||| ((BitVec.ofNat 5 rn.toNat).setWidth 32 <<< 5) |||
+       (BitVec.ofNat 5 rd.toNat).setWidth 32) := by
+    change ((0x9A800000 : UInt32) ||| ((rm &&& 31).toUInt32 <<< 16) |||
+      (((0x1 : UInt32) &&& 15) <<< 12) ||| ((rn &&& 31).toUInt32 <<< 5) ||| (rd &&& 31).toUInt32).toBitVec = _
+    simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, hrdBv, hrnBv, hrmBv]
+    rfl
+  rw [hEq]
+  generalize BitVec.ofNat 5 rd.toNat = rdv
+  generalize BitVec.ofNat 5 rn.toNat = rnv
+  generalize BitVec.ofNat 5 rm.toNat = rmv
+  trjitt_lnsym_decode
+
+private theorem step_arm_csel_ne (s : ArmState) (pc : Nat) (rd rn rm : Arm64.AReg)
+    (hrd : rd.toNat < 31) (hrn : rn.toNat < 31) (hrm : rm.toNat < 31)
+    (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
+    (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some (Arm64.encCsel64 rd rn rm 0x1).toBitVec) :
+    let s' := stepi s
+    read_err s' = .None ∧
+    read_pc s' = BitVec.ofNat 64 (pc + 4) ∧
+    s'.program = s.program ∧
+    s'.mem = s.mem ∧
+    (∀ reg : BitVec 5, r (.GPR reg) s' =
+      if reg = BitVec.ofNat 5 rd.toNat then
+        if read_flag .Z s = 1#1 then r (.GPR (BitVec.ofNat 5 rm.toNat)) s
+        else r (.GPR (BitVec.ofNat 5 rn.toNat)) s
+      else r (.GPR reg) s) := by
+  have hRdNe31 : BitVec.ofNat 5 rd.toNat ≠ 31#5 := by
+    intro h; have := congrArg BitVec.toNat h
+    simp [Nat.mod_eq_of_lt (by omega : rd.toNat < 32)] at this; omega
+  have hRnNe31 : BitVec.ofNat 5 rn.toNat ≠ 31#5 := by
+    intro h; have := congrArg BitVec.toNat h
+    simp [Nat.mod_eq_of_lt (by omega : rn.toNat < 32)] at this; omega
+  have hRmNe31 : BitVec.ofNat 5 rm.toNat ≠ 31#5 := by
+    intro h; have := congrArg BitVec.toNat h
+    simp [Nat.mod_eq_of_lt (by omega : rm.toNat < 32)] at this; omega
+  have hCond : ConditionHolds 0x1#4 s = !(decide (read_flag .Z s = 1#1)) := by
+    unfold ConditionHolds
+    simp [BitVec.lsb]
+  dsimp only
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s (BitVec.ofNat 64 pc) _ _ herr hpc hfetch
+        (decode_arm_csel_ne rd rn rm hrd hrn hrm)]
+  unfold read_err at herr; unfold read_pc at hpc
+  simp only [exec_inst, DPR.exec_conditional_select, hCond, state_simp_rules, minimal_theory,
+    bitvec_rules, gpr_write, BitVec.ofNat_add, hRdNe31, hRnNe31, hRmNe31, herr, hpc, ↓reduceIte,
+    Bool.not_eq_true', decide_eq_false_iff_not, true_and]
+  intro reg
+  split <;> try rfl
+  by_cases hz : r (.FLAG .Z) s = 1#1 <;> simp [hz] <;> rfl
 
 /-- Step `LDR Xt, [Xn, #byteOff]` (`rt < 31`, `rn < 32`, `byteOff = 8 * k`, `k < 4096`). -/
 private theorem step_arm_ldr64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg) (byteOff : Nat)
@@ -2485,11 +2685,11 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
 private theorem locValArm64_pres_of_scratch {plan : AllocPlan} {s s' : ArmState} {r : VReg}
     {scratch : Arm64.AReg}
     (hMem : s'.mem = s.mem)
-    (hScratch : scratch = 0 ∨ scratch = 13 ∨ scratch = 14)
+    (hScratch : scratch = 0 ∨ scratch = 13 ∨ scratch = 14 ∨ scratch = 15)
     (hRegs : ∀ reg : BitVec 5, reg ≠ BitVec.ofNat 5 scratch.toNat → _root_.r (.GPR reg) s' = _root_.r (.GPR reg) s) :
     locValArm64 plan s' r = locValArm64 plan s r := by
   have hNe29 : (29#5 : BitVec 5) ≠ BitVec.ofNat 5 scratch.toNat := by
-    rcases hScratch with rfl | rfl | rfl <;> decide
+    rcases hScratch with rfl | rfl | rfl | rfl <;> decide
   unfold locValArm64
   cases hl : plan.locOf r with
   | physGpr p =>
@@ -2498,13 +2698,15 @@ private theorem locValArm64_pres_of_scratch {plan : AllocPlan} {s s' : ArmState}
       have hlt := arm_physGprOf_lt_31 p
       intro hc
       have hn := congrArg BitVec.toNat hc
-      rcases hScratch with rfl | rfl | rfl
+      rcases hScratch with rfl | rfl | rfl | rfl
       · simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at hn
         exact hns.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hn))
       · simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at hn
         exact hns.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hn))
       · simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at hn
         exact hns.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hn))
+      · simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at hn
+        exact hns.2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hn))
     simp [hRegs _ hNeP]
   | spill sl => simp [hMem, hRegs 29#5 hNe29]
   | _ => rfl
@@ -2878,11 +3080,14 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     have ⟨_, hLoc1⟩ := hReadUse s1 (by simp [slotUses])
     have ⟨_, hLoc2⟩ := hReadUse s2 (by simp [slotUses])
     let opWord : UInt32 := match op with
-      | .add64 => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .sub64 => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .and64 => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .or64  => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | _      => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .add64  => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .sub64  => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .and64  => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .or64   => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .xor64  => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .mul64  => Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .shl64  => Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14
+      | _       => Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14
     have hBsEq : bs = Arm64.loadVRegInto plan s1 Arm64.x13 ++
         Arm64.loadVRegInto plan s2 Arm64.x14 ++
         Arm64.wBytes opWord ++
@@ -2934,22 +3139,26 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     · intro hne
       have h0 := hdst4 hne
       simp [hrg3, hrg2, hrg1, Arm64.x0, Arm64.x13, Arm64.x14] at h0
-      cases op <;> simp [isStraightlineAluOp] at hop <;> exact h0
+      cases op <;> simp [isStraightlineAluOp] at hop <;>
+        simp [u64_toBitVec_shl, u64_toBitVec_lshr, nat_and63_mod64, UInt64.toBitVec_mul] at h0 ⊢ <;> exact h0
     · intro r' hne
       rw [hoth4 r' hne (by have hloc := hScalar r'; cases heq : plan.locOf r' <;> simp [heq] at hloc ⊢ <;> assumption),
           locValArm64_pres_of_scratch hm3 (Or.inl rfl) (fun reg hne0 => by change reg ≠ 0#5 at hne0; rw [hrg3 reg, ite_eq_right hne0]),
-          locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr rfl)) (fun reg hne14 => by change reg ≠ 14#5 at hne14; simp [hrg2, Arm64.x14, hne14]),
+          locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr (Or.inl rfl))) (fun reg hne14 => by change reg ≠ 14#5 at hne14; simp [hrg2, Arm64.x14, hne14]),
           locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) (fun reg hne13 => by change reg ≠ 13#5 at hne13; simp [hrg1, Arm64.x13, hne13])]
   | aluImm op dst s1 imm32 =>
     have hop : isStraightlineAluOp op = true := hSlotOk
     have ⟨_, hLoc1⟩ := hReadUse s1 (by simp [slotUses])
     let imm64 := UInt64.ofBitVec ((Int32.ofBitVec imm32.toBitVec).toBitVec.signExtend 64)
     let opWord : UInt32 := match op with
-      | .add64 => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .sub64 => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .and64 => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | .or64  => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
-      | _      => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .add64  => Arm64.encAddReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .sub64  => Arm64.encSubReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .and64  => Arm64.encAndReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .or64   => Arm64.encOrrReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .xor64  => Arm64.encEorReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .mul64  => Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14
+      | .shl64  => Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14
+      | _       => Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14
     have hBsEq : bs = Arm64.loadVRegInto plan s1 Arm64.x13 ++
         Arm64.encMovImm64 Arm64.x14 imm64 ++
         Arm64.wBytes opWord ++
@@ -2999,12 +3208,235 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     · intro hne
       have h0 := hdst4 hne
       simp [hrg3, hrg2, hrg1, Arm64.x0, Arm64.x13, Arm64.x14] at h0
-      cases op <;> simp [isStraightlineAluOp] at hop <;> exact h0
+      cases op <;> simp [isStraightlineAluOp] at hop <;>
+        simp [u64_toBitVec_shl, u64_toBitVec_lshr, nat_and63_mod64, UInt64.toBitVec_mul] at h0 ⊢ <;> exact h0
     · intro r' hne
       rw [hoth4 r' hne (by have hloc := hScalar r'; cases heq : plan.locOf r' <;> simp [heq] at hloc ⊢ <;> assumption),
           locValArm64_pres_of_scratch hm3 (Or.inl rfl) (fun reg hne0 => by change reg ≠ 0#5 at hne0; rw [hrg3 reg, ite_eq_right hne0]),
-          locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr rfl)) (fun reg hne14 => by change reg ≠ 14#5 at hne14; simp [hrg2, Arm64.x14, hne14]),
+          locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr (Or.inl rfl))) (fun reg hne14 => by change reg ≠ 14#5 at hne14; simp [hrg2, Arm64.x14, hne14]),
           locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) (fun reg hne13 => by change reg ≠ 13#5 at hne13; simp [hrg1, Arm64.x13, hne13])]
+  | select ty dst cond vt vf =>
+    cases ty <;> simp [isIsaSimBodySlot] at hSlotOk
+    have ⟨_, hLocC⟩ := hReadUse cond (by simp [slotUses])
+    have ⟨_, hLocT⟩ := hReadUse vt (by simp [slotUses])
+    have ⟨_, hLocF⟩ := hReadUse vf (by simp [slotUses])
+    let yes := (Arm64.gprInput plan vt Arm64.x13).1
+    let rn  := (Arm64.gprInput plan vt Arm64.x13).2
+    let no  := (Arm64.gprInput plan vf Arm64.x14).1
+    let rm  := (Arm64.gprInput plan vf Arm64.x14).2
+    let test := (Arm64.gprInput plan cond Arm64.x15).1
+    let rc  := (Arm64.gprInput plan cond Arm64.x15).2
+    let rd  := (Arm64.gprOutput plan dst).1
+    let wb  := (Arm64.gprOutput plan dst).2
+    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
+    dsimp only at hEmit
+    rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at hEmit
+    simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hEmit
+    subst hEmit
+    have stepGIn (st0 : ArmState) (pc0 : Nat) (r : VReg) (sc : Arm64.AReg) (v : BitVec 64)
+        (hSc : sc = 13 ∨ sc = 14 ∨ sc = 15) (hL : locValArm64 plan st0 r = some v)
+        (he : read_err st0 = .None) (hp : read_pc st0 = BitVec.ofNat 64 pc0)
+        (hb : ArmBytesAt st0 pc0 (Arm64.gprInput plan r sc).1) :
+        (Arm64.gprInput plan r sc).2.toNat < 31 ∧
+        ((Arm64.gprInput plan r sc).2 = sc ∨ ∃ p, (Arm64.gprInput plan r sc).2 = Arm64.physGprOf p) ∧
+        Arm64Reach st0 fun st1 =>
+          read_err st1 = .None ∧
+          read_pc st1 = BitVec.ofNat 64 (pc0 + (Arm64.gprInput plan r sc).1.length) ∧
+          st1.program = st0.program ∧
+          st1.mem = st0.mem ∧
+          _root_.r (.GPR (BitVec.ofNat 5 (Arm64.gprInput plan r sc).2.toNat)) st1 = v ∧
+          (∀ reg : BitVec 5, reg ≠ BitVec.ofNat 5 sc.toNat → _root_.r (.GPR reg) st1 = _root_.r (.GPR reg) st0) := by
+      have hScLt : sc.toNat < 31 := by rcases hSc with rfl | rfl | rfl <;> decide
+      unfold Arm64.gprInput at hb ⊢
+      cases hr : plan.locOf r with
+      | physGpr p =>
+        have hP := hScalar r; rw [hr] at hP
+        have hpLt : p < 16 := by rw [UInt8.lt_iff_toNat_lt]; exact hP
+        have hv : _root_.r (.GPR (BitVec.ofNat 5 (Arm64.physGprOf p).toNat)) st0 = v := by
+          unfold locValArm64 at hL; simp only [hr, hpLt, ↓reduceIte] at hL; exact Option.some.inj hL
+        exact ⟨arm_physGprOf_lt_31 p, Or.inr ⟨p, rfl⟩,
+          Arm64Reach.refl ⟨he, by simpa using hp, rfl, rfl, hv, fun _ _ => rfl⟩⟩
+      | _ =>
+        have hb' : ArmBytesAt st0 pc0 (Arm64.loadVRegInto plan r sc) := by simpa only [hr] using hb
+        refine ⟨hScLt, Or.inl rfl, ?_⟩
+        apply (step_arm_loadVRegInto plan st0 pc0 r sc v hScLt hL (hSpillK r) he hp hb').mono
+        rintro st1 ⟨he1, hp1, hpr1, hm1, hrg1⟩
+        refine ⟨he1, hp1, hpr1, hm1, by simpa using hrg1 (BitVec.ofNat 5 sc.toNat),
+          fun reg hne => by rw [hrg1 reg, ite_eq_right hne]⟩
+    have lenGIn (r : VReg) (sc : Arm64.AReg) : (Arm64.gprInput plan r sc).1.length % 4 = 0 := by
+      unfold Arm64.gprInput
+      cases plan.locOf r
+      · rfl
+      all_goals exact arm_loadVRegInto_len4 plan r sc (hScalarSimple r)
+    have hL1 := lenGIn vt Arm64.x13
+    have hL2 := lenGIn vf Arm64.x14
+    have hL3 := lenGIn cond Arm64.x15
+    simp only [List.append_assoc] at hBytes
+    obtain ⟨hrnLt, hrnKind, hStep1⟩ := stepGIn s pc vt Arm64.x13 (rdRegAt ssaRegs vt).toBitVec
+      (Or.inl rfl) hLocT hInv.err hInv.pcEq (hBytes.append_left hL1)
+    apply hStep1.trans
+    rintro s1 ⟨he1, hp1, hpr1, hm1, hValT1, hrg1⟩
+    have hBy1 := (hBytes.append_right hL1).of_program_eq hpr1
+    have hLocF1 : locValArm64 plan s1 vf = some (rdRegAt ssaRegs vf).toBitVec := by
+      rw [locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) hrg1]; exact hLocF
+    have hLocC1 : locValArm64 plan s1 cond = some (rdRegAt ssaRegs cond).toBitVec := by
+      rw [locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) hrg1]; exact hLocC
+    obtain ⟨hrmLt, hrmKind, hStep2⟩ := stepGIn s1 (pc + yes.length) vf Arm64.x14 (rdRegAt ssaRegs vf).toBitVec
+      (Or.inr (Or.inl rfl)) hLocF1 he1 hp1 (hBy1.append_left hL2)
+    apply hStep2.trans
+    rintro s2 ⟨he2, hp2, hpr2, hm2, hValF2, hrg2⟩
+    have hBy2 := (hBy1.append_right hL2).of_program_eq hpr2
+    have hLocC2 : locValArm64 plan s2 cond = some (rdRegAt ssaRegs cond).toBitVec := by
+      rw [locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr (Or.inl rfl))) hrg2]; exact hLocC1
+    have hrnNe14 : BitVec.ofNat 5 rn.toNat ≠ BitVec.ofNat 5 Arm64.x14.toNat := by
+      rcases hrnKind with h | ⟨p, hp⟩
+      · dsimp only [rn]; rw [h]; decide
+      · dsimp only [rn]; rw [hp]; intro hc; have := congrArg BitVec.toNat hc
+        have hlt := arm_physGprOf_lt_31 p
+        simp [Arm64.x14, Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this
+        exact (arm_physGprOf_ne_scratch p).2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this))
+    have hValT2 : _root_.r (.GPR (BitVec.ofNat 5 rn.toNat)) s2 = (rdRegAt ssaRegs vt).toBitVec :=
+      (hrg2 _ hrnNe14).trans hValT1
+    obtain ⟨hrcLt, _, hStep3⟩ := stepGIn s2 (pc + yes.length + no.length) cond Arm64.x15 (rdRegAt ssaRegs cond).toBitVec
+      (Or.inr (Or.inr rfl)) hLocC2 he2 hp2 (hBy2.append_left hL3)
+    apply hStep3.trans
+    rintro s3 ⟨he3, hp3, hpr3, hm3, hValC3, hrg3⟩
+    have hBy3 := (hBy2.append_right hL3).of_program_eq hpr3
+    have hrnNe15 : BitVec.ofNat 5 rn.toNat ≠ BitVec.ofNat 5 Arm64.x15.toNat := by
+      rcases hrnKind with h | ⟨p, hp⟩
+      · dsimp only [rn]; rw [h]; decide
+      · dsimp only [rn]; rw [hp]; intro hc; have := congrArg BitVec.toNat hc
+        have hlt := arm_physGprOf_lt_31 p
+        simp [Arm64.x15, Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this
+        exact (arm_physGprOf_ne_scratch p).2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this))
+    have hrmNe15 : BitVec.ofNat 5 rm.toNat ≠ BitVec.ofNat 5 Arm64.x15.toNat := by
+      rcases hrmKind with h | ⟨p, hp⟩
+      · dsimp only [rm]; rw [h]; decide
+      · dsimp only [rm]; rw [hp]; intro hc; have := congrArg BitVec.toNat hc
+        have hlt := arm_physGprOf_lt_31 p
+        simp [Arm64.x15, Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this
+        exact (arm_physGprOf_ne_scratch p).2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this))
+    have hValT3 : _root_.r (.GPR (BitVec.ofNat 5 rn.toNat)) s3 = (rdRegAt ssaRegs vt).toBitVec :=
+      (hrg3 _ hrnNe15).trans hValT2
+    have hValF3 : _root_.r (.GPR (BitVec.ofNat 5 rm.toNat)) s3 = (rdRegAt ssaRegs vf).toBitVec :=
+      (hrg3 _ hrmNe15).trans hValF2
+    obtain ⟨hFetchCmp, hBy4⟩ := hBy3.head_wBytes
+    have hCmp := step_arm_cmp_zr s3 _ rc hrcLt he3 hp3 hFetchCmp
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s3) rfl)
+    rintro _ rfl
+    obtain ⟨he4, hp4, hpr4, hm4, hZ4, hrg4⟩ := hCmp
+    have hBy4' := hBy4.of_program_eq hpr4
+    obtain ⟨hFetchCsel, hBy5⟩ := hBy4'.head_wBytes
+    have hrdLt : rd.toNat < 31 := by
+      dsimp only [rd]; unfold Arm64.gprOutput
+      cases plan.locOf dst with
+      | physGpr p => exact arm_physGprOf_lt_31 p
+      | _ => exact by show Arm64.x0.toNat < 31; decide
+    have hCsel := step_arm_csel_ne (stepi s3) _ rd rn rm hrdLt hrnLt hrmLt he4 hp4 hFetchCsel
+    apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi (stepi s3)) rfl)
+    rintro _ rfl
+    obtain ⟨he5, hp5, hpr5, hm5, hrg5⟩ := hCsel
+    have hBy5' := hBy5.of_program_eq hpr5
+    have hSelVal : (if read_flag .Z (stepi s3) = 1#1
+        then _root_.r (.GPR (BitVec.ofNat 5 rm.toNat)) (stepi s3)
+        else _root_.r (.GPR (BitVec.ofNat 5 rn.toNat)) (stepi s3)) =
+        (if rdRegAt ssaRegs cond != 0 then rdRegAt ssaRegs vt else rdRegAt ssaRegs vf).toBitVec := by
+      rw [hZ4, hValC3, hrg4, hrg4, hValT3, hValF3, ← u64_toBitVec_select]
+      by_cases hcz : (rdRegAt ssaRegs cond).toBitVec = 0#64
+      · simp [hcz]
+      · simp [hcz]
+    have hSp3 : _root_.r (.GPR 31#5) s3 = armStackTop - BitVec.ofNat 64 fb := by
+      rw [hrg3 31#5 (by decide), hrg2 31#5 (by decide), hrg1 31#5 (by decide), hInv.spEq]
+    have hFp3 : Arm64.spills plan = true → _root_.r (.GPR 29#5) s3 = armStackTop - BitVec.ofNat 64 fb := by
+      intro h; rw [hrg3 29#5 (by decide), hrg2 29#5 (by decide), hrg1 29#5 (by decide), hInv.fpEq h]
+    have hLr3 : _root_.r (.GPR 30#5) s3 = 0x100#64 := by
+      rw [hrg3 30#5 (by decide), hrg2 30#5 (by decide), hrg1 30#5 (by decide), hInv.savedLr]
+    have hPc5 : pc + yes.length + no.length + test.length + 4 + 4 + wb.length =
+        pc + (yes ++ no ++ test ++ Arm64.wBytes (Arm64.encCmpReg true rc Arm64.xsp) ++
+              Arm64.wBytes (Arm64.encCsel64 rd rn rm 0x1) ++ wb).length := by
+      simp [Arm64.wBytes]; omega
+    cases hDst : plan.locOf dst with
+    | physGpr p =>
+      have hP := hScalar dst; rw [hDst] at hP
+      have hpLt : p < 16 := by rw [UInt8.lt_iff_toNat_lt]; exact hP
+      have hRdEq : rd = Arm64.physGprOf p := by simp [rd, Arm64.gprOutput, hDst]
+      have hWbEq : wb = [] := by simp [wb, Arm64.gprOutput, hDst]
+      have hNe := arm_physGprOf_ne_scratch p
+      have hPNe31 : (31#5 : BitVec 5) ≠ BitVec.ofNat 5 (Arm64.physGprOf p).toNat := by
+        intro hc; have := congrArg BitVec.toNat hc
+        have hlt := arm_physGprOf_lt_31 p
+        simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this; omega
+      have hPNe29 : (29#5 : BitVec 5) ≠ BitVec.ofNat 5 (Arm64.physGprOf p).toNat := by
+        intro hc; have := congrArg BitVec.toNat hc
+        have hlt := arm_physGprOf_lt_31 p
+        simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this
+        exact hNe.2.2.2.2.2.1 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this.symm))
+      apply Arm64Reach.refl
+      refine ⟨hpr5.trans (hpr4.trans (hpr3.trans (hpr2.trans hpr1))), he5,
+        by rw [hp5, ← hPc5, hWbEq, List.length_nil, Nat.add_zero],
+        by rw [hrg5 31#5, hRdEq, ite_eq_right hPNe31, hrg4, hSp3],
+        fun h => by rw [hrg5 29#5, hRdEq, ite_eq_right hPNe29, hrg4, hFp3 h],
+        by rw [hrg5 30#5, hRdEq, ite_eq_right (arm_phys_ne_lr p), hrg4, hLr3], ?_⟩
+      apply arm_liveAgree_after_write hAfterSz hNoAlias
+        (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
+      · intro _
+        unfold locValArm64
+        simp only [hDst, hpLt, ↓reduceIte, ← hRdEq, hrg5, hSelVal]
+      · intro r' hne
+        have hStep5Pres : locValArm64 plan (stepi (stepi s3)) r' = locValArm64 plan s3 r' := by
+          unfold locValArm64
+          cases hr' : plan.locOf r' with
+          | physGpr p' =>
+            have hneP : p' ≠ p := fun h => hne (by rw [hr', hDst, h])
+            have hneReg : BitVec.ofNat 5 (Arm64.physGprOf p').toNat ≠ BitVec.ofNat 5 rd.toNat := by
+              rw [hRdEq]; intro hc; have := congrArg BitVec.toNat hc
+              have hl1 := arm_physGprOf_lt_31 p'; have hl2 := arm_physGprOf_lt_31 p
+              simp [Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p').toNat < 32),
+                    Nat.mod_eq_of_lt (by omega : (Arm64.physGprOf p).toNat < 32)] at this
+              have hp' := hScalar r'; rw [hr'] at hp'
+              exact hneP (arm_physGprOf_inj hp' hP (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq this)))
+            simp [hrg5, hneReg, hrg4]
+          | spill sl' =>
+            simp [hm5, hm4, hrg5, hRdEq, hPNe29, hrg4]
+          | _ => rfl
+        rw [hStep5Pres,
+            locValArm64_pres_of_scratch hm3 (Or.inr (Or.inr (Or.inr rfl))) hrg3,
+            locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr (Or.inl rfl))) hrg2,
+            locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) hrg1]
+    | _ =>
+      have hRdEq : rd = Arm64.x0 := by simp [rd, Arm64.gprOutput, hDst]
+      have hWbEq : wb = Arm64.storeFromIntoVReg plan Arm64.x0 dst := by simp [wb, Arm64.gprOutput, hDst]
+      have hSp5 : _root_.r (.GPR 31#5) (stepi (stepi s3)) = armStackTop - BitVec.ofNat 64 fb := by
+        rw [hrg5 31#5, hRdEq, ite_eq_right (by decide), hrg4, hSp3]
+      have hFp5 : Arm64.spills plan = true → _root_.r (.GPR 29#5) (stepi (stepi s3)) = armStackTop - BitVec.ofNat 64 fb := by
+        intro h; rw [hrg5 29#5, hRdEq, ite_eq_right (by decide), hrg4, hFp3 h]
+      have hBy5'' : ArmBytesAt (stepi (stepi s3))
+          (pc + yes.length + no.length + test.length + 4 + 4)
+          (Arm64.storeFromIntoVReg plan Arm64.x0 dst) := by
+        simpa only [Arm64.gprOutput, hDst] using hBy5'
+      have hStep6 := step_arm_storeFromIntoVReg plan fb (stepi (stepi s3)) _ Arm64.x0 dst
+        (by decide) hfbLe (hScalar dst) he5 hp5 hSp5 hFp5 hBy5''
+      apply hStep6.mono
+      rintro s6 ⟨he6, hp6, hpr6, hsp6, hfp6, hlr6, _, hdst6, hoth6⟩
+      refine ⟨hpr6.trans (hpr5.trans (hpr4.trans (hpr3.trans (hpr2.trans hpr1)))), he6,
+        by rw [hp6, ← hWbEq, hPc5],
+        hsp6.trans hSp5, fun h => hfp6.trans (hFp5 h),
+        by rw [hlr6, hrg5 30#5, hRdEq, ite_eq_right (by decide), hrg4, hLr3], ?_⟩
+      apply arm_liveAgree_after_write hAfterSz hNoAlias
+        (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
+      · intro hne
+        have h0 := hdst6 hne
+        rw [← hRdEq, hrg5] at h0
+        simpa [hSelVal] using h0
+      · intro r' hne
+        rw [hoth6 r' hne (by have hloc := hScalar r'; cases heq : plan.locOf r' <;> simp [heq] at hloc ⊢ <;> assumption),
+            locValArm64_pres_of_scratch hm5 (Or.inl rfl) (fun reg hne0 => by
+              change reg ≠ BitVec.ofNat 5 Arm64.x0.toNat at hne0
+              rw [hrg5 reg, hRdEq, ite_eq_right hne0, hrg4]),
+            locValArm64_pres_of_scratch hm4 (Or.inl rfl) (fun reg _ => hrg4 reg),
+            locValArm64_pres_of_scratch hm3 (Or.inr (Or.inr (Or.inr rfl))) hrg3,
+            locValArm64_pres_of_scratch hm2 (Or.inr (Or.inr (Or.inl rfl))) hrg2,
+            locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) hrg1]
   | _ => simp [isIsaSimBodySlot] at hSlotOk
 
 private theorem live_has_use {fn : SinterFunc} {plan : AllocPlan} {r : VReg}
@@ -3889,6 +4321,45 @@ private theorem checkFuncWf_singleBlock_facts {mods : Array SinterFunc} {fn : Si
                     · simp only [slotUses, List.mem_singleton] at hU; subst hU
                       exact ⟨h1In, h1nt⟩
             · cases hC
+          | select ty dst cond vt vf =>
+            have hTail := hOk.2
+            cases ty <;> simp [isIsaSimBodySlot] at hOk
+            simp only [SinterSlot.isTerminator, Bool.false_eq_true, ↓reduceIte] at hC
+            split at hC
+            · rename_i hUsesDef
+              simp only [Bool.and_eq_true] at hUsesDef
+              cases hD : checkDefineNonTok fn defined dst .i64 with
+              | none => rw [hD] at hC; cases hC
+              | some def' =>
+                rw [hD] at hC; have hEq := hDefEq hD; subst hEq
+                obtain ⟨hUTl, hLTl⟩ := ihO _ _ _ _ _ _ hTail hC
+                obtain ⟨hCIn, hCnt, hCns⟩ := hIsDefNonTok hUsesDef.1.1
+                have hTDef := hUsesDef.1.2
+                have hFDef := hUsesDef.2
+                unfold isDefinedTy at hTDef hFDef
+                simp only [Bool.and_eq_true, List.contains_iff_mem, beq_iff_eq] at hTDef hFDef
+                refine ⟨fun sl hsl => ?_, fun plan hFin r hr => ?_⟩
+                · rcases List.mem_cons.mp hsl with rfl | hsl'
+                  · intro r hr; simp only [slotUses, List.mem_cons, List.mem_nil_iff, or_false] at hr
+                    rcases hr with rfl | rfl | rfl
+                    · exact ⟨hCnt, hCns⟩
+                    · rw [hTDef.2]; exact ⟨by decide, by decide⟩
+                    · rw [hFDef.2]; exact ⟨by decide, by decide⟩
+                  · exact hUTl sl hsl'
+                · rw [List.cons_append, singleBlockLiveCheck_cons] at hr; dsimp only at hr
+                  rcases mem_joinRegs.mp hr with hF | hU
+                  · obtain ⟨hm, hnd⟩ := List.mem_filter.mp hF
+                    have hne : r ≠ dst := by simp [slotDefs] at hnd; exact hnd
+                    obtain ⟨hIn, hnt⟩ := hLTl plan hFin r hm
+                    rcases List.mem_cons.mp hIn with rfl | hIn'
+                    · exact absurd rfl hne
+                    · exact ⟨hIn', hnt⟩
+                  · simp only [slotUses, List.mem_cons, List.mem_nil_iff, or_false] at hU
+                    rcases hU with rfl | rfl | rfl
+                    · exact ⟨hCIn, hCnt⟩
+                    · exact ⟨hTDef.1, by rw [hTDef.2]; decide⟩
+                    · exact ⟨hFDef.1, by rw [hFDef.2]; decide⟩
+            · cases hC
           | _ => simp [isIsaSimBodySlot] at hOk
       obtain ⟨hUsesBody, hLiveEntry⟩ :=
         hOpsBoth bodySlots fn.blocks[0]!.tokParam (fn.blocks[0]!.tokParam :: formals) []
@@ -3974,7 +4445,7 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
     | spill128 _ => rw [hl] at hs; cases hs
   have hSlotLe : ∀ (sl : SinterSlot) (cur : Nat) (bs : List UInt8),
       isIsaSimBodySlot sl = true →
-      Arm64.emitBodySlot? fn plan #[0] cur sl = some bs → bs.length ≤ 48 := by
+      Arm64.emitBodySlot? fn plan #[0] cur sl = some bs → bs.length ≤ 64 := by
     intro sl cur bs hok he
     cases sl with
     | observePt _ _ => simp [Arm64.emitBodySlot?, Arm64.emitBodySlotWith?] at he; subst he; decide
@@ -4018,11 +4489,28 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
            Bool.false_eq_true, ↓reduceIte, Option.map_some, Option.some.injEq] at he; subst he;
          have h1 := hLoadLe s1 Arm64.x13; have h2 := hMovImmLe Arm64.x14 (UInt64.ofBitVec (imm32.toBitVec.signExtend 64)); have h3 := hStoreLe Arm64.x0 dst;
          simp [Arm64.wBytes]; omega)
+    | select ty dst cond vt vf =>
+      cases ty <;> simp [isIsaSimBodySlot] at hok
+      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he
+      dsimp only at he
+      rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at he
+      simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at he
+      subst he
+      have hy : (Arm64.gprInput plan vt Arm64.x13).1.length ≤ 16 := by
+        unfold Arm64.gprInput; cases plan.locOf vt <;> first | exact Nat.zero_le _ | exact hLoadLe vt Arm64.x13
+      have hn : (Arm64.gprInput plan vf Arm64.x14).1.length ≤ 16 := by
+        unfold Arm64.gprInput; cases plan.locOf vf <;> first | exact Nat.zero_le _ | exact hLoadLe vf Arm64.x14
+      have ht : (Arm64.gprInput plan cond Arm64.x15).1.length ≤ 16 := by
+        unfold Arm64.gprInput; cases plan.locOf cond <;> first | exact Nat.zero_le _ | exact hLoadLe cond Arm64.x15
+      have hw : (Arm64.gprOutput plan dst).2.length ≤ 4 := by
+        unfold Arm64.gprOutput; cases plan.locOf dst <;> first | exact Nat.zero_le _ | exact hStoreLe Arm64.x0 dst
+      simp only [List.length_append, Arm64.wBytes, List.length_cons, List.length_nil]
+      omega
     | _ => simp [isIsaSimBodySlot] at hok
   have hBodyLe : ∀ (sls : List SinterSlot) (cur : Nat) (bs : List UInt8),
       sls.all isIsaSimBodySlot = true →
       emitBodySlotsBytes (Arm64.emitBodySlot? fn plan #[0]) 4 cur sls = some bs →
-      bs.length ≤ 48 * sls.length := by
+      bs.length ≤ 64 * sls.length := by
     intro sls
     induction sls with
     | nil => intro _ bs _ h; simp [emitBodySlotsBytes] at h; subst h; omega
@@ -4443,11 +4931,14 @@ private def x64WriteOK (plan : AllocPlan) (s s' : State) (live : List VReg)
 
 private def x64Alu (op : AluOp) (a b : UInt64) : UInt64 :=
   match op with
-  | .add64 => a + b
-  | .sub64 => a - b
-  | .and64 => a &&& b
-  | .or64 => a ||| b
-  | .xor64 => a ^^^ b
+  | .add64  => a + b
+  | .sub64  => a - b
+  | .and64  => a &&& b
+  | .or64   => a ||| b
+  | .xor64  => a ^^^ b
+  | .mul64  => a * b
+  | .shl64  => a <<< (b &&& 63)
+  | .lshr64 => a >>> (b &&& 63)
   | _ => a
 
 def checkX64SlotEffect (plan : AllocPlan) (s s' : State) (live : List VReg) : SinterSlot → Bool
@@ -4458,6 +4949,11 @@ def checkX64SlotEffect (plan : AllocPlan) (s s' : State) (live : List VReg) : Si
       (locValX64 plan s b).any fun y => x64WriteOK plan s s' live d (x64Alu op x y)
   | .aluImm op d a imm => isStraightlineAluOp op && (locValX64 plan s a).any fun x =>
       x64WriteOK plan s s' live d (x64Alu op x (UInt64.ofBitVec (imm.toBitVec.signExtend 64)))
+  | .select .i64 d c t f =>
+      (locValX64 plan s c).any fun cv =>
+      (locValX64 plan s t).any fun tv =>
+      (locValX64 plan s f).any fun fv =>
+      x64WriteOK plan s s' live d (if cv != 0 then tv else fv)
   | _ => false
 
 theorem simulates_body_slot_x64 {fn : SinterFunc} {plan : AllocPlan} {sl : SinterSlot}
@@ -4506,6 +5002,11 @@ theorem simulates_body_slot_x64 {fn : SinterFunc} {plan : AllocPlan} {sl : Sinte
   | aluImm op d a imm =>
     simp only [checkX64SlotEffect, Bool.and_eq_true, read a (by simp [slotUses])] at hEff
     exact write d (x64Alu op (rdRegAt regs a) (UInt64.ofBitVec (imm.toBitVec.signExtend 64))) rfl hEff.2
+  | select ty d c t f =>
+    cases ty <;> try contradiction
+    simp only [checkX64SlotEffect, read c (by simp [slotUses]), read t (by simp [slotUses]),
+      read f (by simp [slotUses])] at hEff
+    exact write d (if rdRegAt regs c != 0 then rdRegAt regs t else rdRegAt regs f) rfl hEff
   | _ => contradiction
 
 #trjitt_verify_axioms simulates_body_slot_x64

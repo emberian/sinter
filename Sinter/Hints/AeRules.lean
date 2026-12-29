@@ -327,11 +327,17 @@ def emit (p : AePat) (s : Emitter) : Option (VReg × Emitter) :=
       let (b,u) ← emit y t
       emitNode u p (fun d => .alu op d a b)
 
+def patUsesReg (r : VReg) : AePat → Bool
+  | .var i => i == r
+  | .lit _ => false
+  | .bin _ x y => patUsesReg r x || patUsesReg r y
+
 def candidate (m : SinterModule) (s : Summary) (p : AePat) : Option SinterModule := do
   let f ← m.funcs[m.entryFunc.toNat]?
   let b ← f.blocks[0]?
   let free := (List.range f.numRegs.toNat).filterMap fun i =>
-    if !s.formals.contains i.toUInt16 && f.regTypes[i]? == some .i64 then some i.toUInt16
+    if !s.formals.contains i.toUInt16 && !patUsesReg i.toUInt16 p && f.regTypes[i]? == some .i64 then
+      some i.toUInt16
     else none
   let (r,out) ← emit p { free }
   let code := out.code.push (.ret .i64 r b.tokParam)
@@ -442,6 +448,21 @@ theorem tooth_dead_division :
     evalModule 2 dst [7,0] #[] = some (.returned 7 #[] []) :=
   ⟨rfl,rfl,rfl⟩
 
+/-- #tooth `candidate` must not allocate an uninitialized register referenced
+    in the rewritten pattern as a scratch destination. -/
+theorem tooth_candidate_preserves_uninit_reg :
+    let m := moduleOf #[.const64 .i64 4 1, .alu .add64 5 3 4, .alu .add64 6 5 0, .ret .i64 6 2]
+    let p := AePat.bin .add64 (.lit 1) (.var 3)
+    (match DomainAe.summarize m with
+    | .ok s =>
+      match DomainAe.candidate m s p with
+      | some n => match DomainAe.summarize n with
+        | .ok t => t.result == p
+        | .error _ => false
+      | none => false
+    | .error _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_candidate_preserves_uninit_reg
 #trjitt_verify_axioms tooth_dead_division
 #trjitt_verify_axioms two_step
 #trjitt_verify_axioms compact

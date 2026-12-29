@@ -619,7 +619,7 @@ def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
   let some top := opt.funcs.head? | throw .unsupportedABI
   let sym := mangleLeanSymbol entry
   if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length ||
-      !opt.funcs.all (fun d => d.params.length ≤ 5 && scalarBody d.body) then
+      !opt.funcs.all (fun d => d.params.length ≤ 5 && d.layout.isEmpty && scalarBody d.body) then
     throw .unsupportedABI
   let ir := lowerAnfToSinterModule (perceusCompileModule opt)
   let some (xc,xw) := X64.emitModuleX64 ir | throw .emissionFailed
@@ -655,6 +655,31 @@ private def u64PluginEnv : KEnv :=
   { decls := [.defn u64Entry [] (.forallE x u64 u64)
       (.lam x u64 (KExpr.mkApps (.const (KName.mkStr2 "UInt64" "add") [])
         [.bvar 0, .lit (.natVal 1)]))] }
+
+private def wideHelperEntry := KName.mkSimple "natViaU64"
+
+private def wideHelperPluginEnv : KEnv :=
+  let nat := KExpr.const (KName.mkSimple "Nat") []
+  let u64 := KExpr.const (KName.mkSimple "UInt64") []
+  let x := KName.mkSimple "x"
+  let h := KName.mkSimple "u64Bump"
+  { decls := [
+      .defn h [] (.forallE x u64 u64)
+        (.lam x u64 (KExpr.mkApps (.const (KName.mkStr2 "UInt64" "add") [])
+          [.bvar 0, .lit (.natVal 1)])),
+      .defn wideHelperEntry [] (.forallE x nat nat)
+        (.lam x nat (.app (.const (KName.mkStr2 "UInt64" "toNat") [])
+          (.app (.const h []) (.app (.const (KName.mkStr2 "UInt64" "ofNat") []) (.bvar 0))))) ] }
+
+set_option maxRecDepth 65536 in
+/-- #tooth A `Nat → Nat` entry calling a wide `UInt64` helper cannot run under
+    the arena-free plugin lowerer (which drops `wideArgs`); refuse with `unsupportedABI`. -/
+theorem tooth_wide_helper_plugin_refused :
+    (match buildLeanDynlibPlugin wideHelperPluginEnv wideHelperEntry with
+     | .error .unsupportedABI => true
+     | _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_wide_helper_plugin_refused
 
 set_option maxRecDepth 65536 in
 /-- #tooth The direct UInt64 ABI passes raw 10. A tagged entry would

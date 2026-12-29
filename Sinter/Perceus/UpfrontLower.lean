@@ -17,7 +17,7 @@ open Sinter.Ir Sinter.Opt Sinter.Opt.AeGraph CheckPerceusSim
 
 inductive Kernel where
   | copy | succ | twice | four
-  | first | second | sum | sumTwice | diff | band | bor | bxor
+  | first | second | sum | sumTwice | diff | mul | band | bor | bxor
   | sum3 | mux
   deriving Repr, DecidableEq
 
@@ -37,6 +37,7 @@ def expr : Kernel → Expr
   | .sum => .prim .add (.arg 0) (.arg 1)
   | .sumTwice => .prim .add (.prim .add (.arg 0) (.arg 1)) (.arg 1)
   | .diff => .prim .sub64 (.arg 0) (.arg 1)
+  | .mul => .prim .mul (.arg 0) (.arg 1)
   | .band => .prim .bitAnd (.arg 0) (.arg 1)
   | .bor => .prim .bitOr (.arg 0) (.arg 1)
   | .bxor => .prim .bitXor (.arg 0) (.arg 1)
@@ -44,7 +45,7 @@ def expr : Kernel → Expr
   | .mux => .cond (.arg 0) (.arg 1) (.arg 2)
 
 def forms : List Kernel :=
-  [.copy,.succ,.twice,.four,.first,.second,.sum,.sumTwice,.diff,.band,.bor,.bxor,.sum3,.mux]
+  [.copy,.succ,.twice,.four,.first,.second,.sum,.sumTwice,.diff,.mul,.band,.bor,.bxor,.sum3,.mux]
 
 def pick (n : Nat) (e : Expr) : Option Kernel :=
   forms.find? fun p => p.arity == n && decide (p.expr = e)
@@ -65,6 +66,7 @@ def body : Kernel → AnfExp
   | .sum => lastOp .add (.var 0) (.var 1)
   | .sumTwice => .letVal 3 (.prim .add (.var 0) (.var 1)) (lastOp .add (.var 3) (.var 1))
   | .diff => lastOp .sub64 (.var 0) (.var 1)
+  | .mul => lastOp .mul (.var 0) (.var 1)
   | .band => lastOp .bitAnd (.var 0) (.var 1)
   | .bor => lastOp .bitOr (.var 0) (.var 1)
   | .bxor => lastOp .bitXor (.var 0) (.var 1)
@@ -117,12 +119,13 @@ def slots : Kernel → List SinterSlot × VReg
   | .sumTwice => ([.aluImm .sub64 3 0 1, .alu .add64 4 3 1,
                    .aluImm .sub64 5 4 1, .alu .add64 6 5 1],6)
   | .diff => ([.alu .sub64 3 0 1, .aluImm .add64 4 3 1],4)
+  | .mul => ([.aluImm .lshr64 3 0 1, .aluImm .sub64 4 1 1, .alu .mul64 5 3 4, .aluImm .add64 6 5 1],6)
   | .band => ([.alu .and64 3 0 1],3)
   | .bor => ([.alu .or64 3 0 1],3)
   | .bxor => ([.alu .xor64 3 0 1, .aluImm .or64 4 3 1],4)
   | .sum3 => ([.aluImm .sub64 4 0 1, .alu .add64 5 4 1,
                .aluImm .sub64 6 5 1, .alu .add64 7 6 2],7)
-  | .mux => ([.const64 .i64 4 1, .cmp .eq false 5 0 4, .select .i64 6 5 2 1],6)
+  | .mux => ([.aluImm .sub64 4 0 1, .select .i64 5 4 1 2],5)
 
 def raw (p : Kernel) : SinterModule :=
   let (ss,r) := p.slots
@@ -166,12 +169,63 @@ theorem tag_succ (x : UInt64) : tagScalar x + 2 = tagScalar (x+1) := by
   change _ = tagScalar x - 1 + (1+2)
   rw [← UInt64.add_assoc, UInt64.sub_add_cancel]
 
+theorem tag_mul (x y : UInt64) :
+    (tagScalar x >>> 1) * (tagScalar y - 1) + 1 = tagScalar (x * y) := by
+  apply UInt64.toNat_inj.mp
+  have odd (v : UInt64) : (tagScalar v).toNat = (v.toNat * 2) % 2^64 + 1 := by
+    unfold tagScalar
+    rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, show (1 : UInt64).toNat = 1 from rfl]
+    change (((v.toNat <<< 1) % 2^64) ||| 1) = _
+    rw [Nat.shiftLeft_eq]
+    have h : v.toNat * 2 ^ 1 % 2 ^ 64 = ((v.toNat * 2) % 2 ^ 64 / 2) <<< 1 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [h, ← Nat.shiftLeft_add_eq_or_of_lt (by decide : 1 < 2 ^ 1), Nat.shiftLeft_eq]
+  have hsh : (tagScalar x >>> 1).toNat = x.toNat % 2^63 := by
+    rw [UInt64.toNat_shiftRight, show (1 : UInt64).toNat % 64 = 1 from rfl,
+      Nat.shiftRight_eq_div_pow, odd x]
+    omega
+  have hsub : (tagScalar y - 1).toNat = (y.toNat * 2) % 2^64 := by
+    rw [UInt64.toNat_sub, odd y, show (1 : UInt64).toNat = 1 from rfl]
+    omega
+  rw [UInt64.toNat_add, UInt64.toNat_mul, hsh, hsub, odd (x * y), UInt64.toNat_mul,
+    show (1 : UInt64).toNat = 1 from rfl]
+  have hmod : (x.toNat % 2^63) * ((y.toNat * 2) % 2^64) % 2^64 =
+      ((x.toNat * y.toNat % 2^64) * 2) % 2^64 := by
+    have h1 : (x.toNat % 2^63) * (y.toNat * 2) % 2^64 = (x.toNat * y.toNat * 2) % 2^64 := by
+      have hx : x.toNat = x.toNat % 2^63 + (x.toNat / 2^63) * 2^63 := by omega
+      conv => rhs; rw [hx]
+      have hmul : (x.toNat % 2^63 + x.toNat / 2^63 * 2^63) * y.toNat * 2 =
+          (x.toNat % 2^63) * (y.toNat * 2) + ((x.toNat / 2^63) * y.toNat) * 2^64 := by
+        have : 2^63 * 2 = 2^64 := by decide
+        calc (x.toNat % 2^63 + x.toNat / 2^63 * 2^63) * y.toNat * 2
+            = (x.toNat % 2^63) * y.toNat * 2 + (x.toNat / 2^63 * 2^63) * y.toNat * 2 := by
+              rw [Nat.add_mul, Nat.add_mul]
+          _ = (x.toNat % 2^63) * (y.toNat * 2) + (x.toNat / 2^63 * y.toNat) * (2^63 * 2) := by
+              simp only [Nat.mul_assoc, Nat.mul_comm (2^63) y.toNat]
+          _ = _ := by rw [this]
+      rw [hmul, Nat.add_mul_mod_self_right]
+    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod, h1, Nat.mul_mod,
+      Nat.mod_eq_of_lt (by decide : 2 < 2^64)]
+  rw [hmod]
+  have heven : ((x.toNat * y.toNat % 2^64) * 2) % 2^64 < 2^64 - 1 := by omega
+  omega
+
 theorem tag_mux (x y z : UInt64) (small : x.toNat < 2^63) :
-    (if (if tagScalar x == 1 then (1 : UInt64) else 0) != 0 then tagScalar z else tagScalar y) =
+    (if (tagScalar x - 1) != 0 then tagScalar y else tagScalar z) =
       tagScalar (if x != 0 then y else z) := by
-  have h : tagScalar x = 1 ↔ x = 0 := (tagged_order x 0 small (by decide)).1
-  simp only [beq_iff_eq, h]
-  by_cases hx : x = 0 <;> simp [hx]
+  have h : tagScalar x - 1 = 0 ↔ x = 0 := by
+    have h0 := (tagged_order x 0 small (by decide)).1
+    constructor
+    · intro hsub
+      apply h0.mp
+      have : tagScalar x - 1 + 1 = 0 + 1 := congrArg (· + 1) hsub
+      rw [UInt64.sub_add_cancel] at this
+      exact this
+    · intro hx; subst hx; rfl
+  by_cases hx : x = 0
+  · subst hx; rfl
+  · have hnz : tagScalar x - 1 ≠ 0 := fun e => hx (h.mp e)
+    simp [hx, hnz]
 
 -- Leave reduction of packed slot fetches to the kernel, as in NativeIsaSim.
 local elab "slot_rfl" : tactic => Lean.Elab.Tactic.liftMetaTactic fun g => g.withContext do
@@ -189,6 +243,7 @@ theorem raw_eval (p : Kernel) (a : Args) (h : a.length = p.arity)
     | obtain ⟨x,y,z,rfl⟩ := three h
   case succ => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tag_succ x)); slot_rfl
   case diff => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tag_diff x y)); slot_rfl
+  case mul => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tag_mul x y)); slot_rfl
   case band => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tagged_bits x y).1); slot_rfl
   case bor => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tagged_bits x y).2.1); slot_rfl
   case bxor => refine Eq.trans ?_ (congrArg (fun v => some (StepOutcome.returned v #[] [])) (tagged_bits x y).2.2); slot_rfl

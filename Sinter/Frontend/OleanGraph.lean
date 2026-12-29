@@ -188,7 +188,8 @@ def rdU8Safe (r : OleanRegion) (off : Nat) (_ : off < r.bin.size) : UInt8 :=
 def readObjHdr (r : OleanRegion) (p : UInt64) :
     Except OleanDecodeError (Nat × CompactObjectHeader) := do
   let off ← r.relocatePtr p
-  if h8 : off + 8 ≤ r.bin.size then
+  if h8 : off + 8 ≤ r.regionEnd then
+    have hSz := r.regionEnd_le_size
     let rcU32 := r.rdU32LeSafe off (by omega)
     let rc := rcU32.toInt32
     if rc != 0 then
@@ -198,7 +199,7 @@ def readObjHdr (r : OleanRegion) (p : UInt64) :
     let tag    := r.rdU8Safe (off + 7) (by omega)
     return (off, ⟨rc, csSize, other, tag⟩)
   else
-    throw (.truncatedObject off (off + 8) r.bin.size)
+    throw (.truncatedObject off (off + 8) r.regionEnd)
 
 end OleanRegion
 
@@ -688,19 +689,31 @@ private def modifyCache (f : DecodeCache → DecodeCache) : OleanM Unit := ⟨fu
 -- Testing alignment before division prevents forged low bits from
 -- aliasing a memoized pointer.
 @[inline] private def cached? {α} (m : Memo α) (r : OleanRegion) (p : UInt64) : Option α :=
-  if (p &&& 7) == 0 then m.lookup ((p - r.hdr.baseAddr) >>> 3).toNat else none
+  if checkCompactPtr r.hdr p then m.lookup ((p.toNat - r.hdr.baseAddr.toNat) / 8) else none
+
+private theorem cached_invalid_ptr {α} (m : Memo α) (r : OleanRegion) (p : UInt64)
+    (bad : checkCompactPtr r.hdr p = false) : cached? m r p = none := by
+  simp [cached?, bad]
 
 private theorem cached_unaligned {α} (m : Memo α) (r : OleanRegion) (p : UInt64)
     (bad : p &&& 7 ≠ 0) : cached? m r p = none := by
-  simp [cached?, bad]
+  have hmod : p.toNat % 8 ≠ 0 := by
+    intro h0
+    apply bad
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_and, show (7 : UInt64).toNat = 2 ^ 3 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
+    exact h0
+  exact cached_invalid_ptr m r p (by simp [checkCompactPtr, hmod])
 
+#trjitt_verify_axioms cached_invalid_ptr
 #trjitt_verify_axioms cached_unaligned
 
 private def decodeStringCached (r : OleanRegion) (p : UInt64) : OleanM String := do
   if let some s := cached? (← getCache).strs r p then
     return s
   let s ← liftOlean (r.readString p)
-  modifyCache fun c => { c with strs := c.strs.insert ((p - r.hdr.baseAddr) >>> 3).toNat s }
+  modifyCache fun c => { c with strs := c.strs.insert ((p.toNat - r.hdr.baseAddr.toNat) / 8) s }
   return s
 
 private def decodeName (r : OleanRegion) : Nat → Path → UInt64 → OleanM KName
@@ -1091,8 +1104,8 @@ private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
     (externExtNm csimpExtNm : KName) :
     List UInt64 → List (KName × String) → List KCsimpRule → List (KName × KName) →
     OleanM (List (KName × String) × List KCsimpRule × List (KName × KName))
-  | [], exts, csimps, impl => return (exts, csimps, impl)
-  | ep :: rest, exts, csimps, impl => do
+  | [], extsRev, csimpsRev, implRev => return (extsRev.reverse, csimpsRev.reverse, implRev.reverse)
+  | ep :: rest, extsRev, csimpsRev, implRev => do
     let pair ← liftOlean (r.readCtor ep "ModuleData.entry")
     if pair.hdr.tag != 0 then throw (.unexpectedTag pair.off pair.hdr.tag "ModuleData.entry")
     if pair.hdr.other.toNat >= 2 then
@@ -1100,19 +1113,19 @@ private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
       if extNm == externExtNm then
         let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
         let more ← decodeExternAttrItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (exts ++ more) csimps impl
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (more.reverse ++ extsRev) csimpsRev implRev
       else if extNm == csimpExtNm then
         let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
         let more ← decodeCsimpItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts (csimps ++ more) impl
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev (more.reverse ++ csimpsRev) implRev
       else if extNm == KName.mkStr3 "Lean" "Compiler" "implementedByAttr" then
         let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
         let more ← decodeOverrides r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps (impl ++ more)
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev (more.reverse ++ implRev)
       else
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps impl
+        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev implRev
     else
-      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest exts csimps impl
+      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev implRev
 
 private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
     OleanM (List (KName × String) × List KCsimpRule × List (KName × KName)) := do
@@ -1168,11 +1181,11 @@ private def byName {α : Type} (xs : List α) (keys : α → List KName) :
     (keys x).eraseDups.foldl (fun m k => m.insert k (x :: (m.lookup k).getD [])) index) (.small [])
 
 private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
-    (externs : ExternIndex) (csimps : List KCsimpRule) : KEnv :=
+    (externs : ExternIndex) (csimps : List KCsimpRule) (extraThms : Names := .small []) : KEnv :=
   let allInds : List KIndTypeVal := consts.filterMap fun | .inductInfo iv => some iv | _ => none
   let allCtors : List KCtorVal   := consts.filterMap fun | .ctorInfo cv => some cv | _ => none
   let allRecs : List KRecVal     := consts.filterMap fun | .recInfo rv => some rv | _ => none
-  let thmNames := consts.foldl (init := (.small [] : Names)) fun m c => match c with
+  let thmNames := consts.foldl (init := extraThms) fun m c => match c with
     | .thmInfo cv _ => m.insert cv.name ()
     | _ => m
   let unsafeNames := consts.foldl (init := (.small [] : Names)) fun m c => match c with
@@ -1186,16 +1199,22 @@ private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
     fun (acc, seenInds, seenRecs) iv =>
       if seenInds.contains iv.name then (acc, seenInds, seenRecs)
       else
-        let blockNames := if iv.all.isEmpty then [iv.name] else iv.all
-        let (bInds,cs,rs) := match blockNames with
-          | [n] => ((inds.lookup n).getD [], (ctors.lookup n).getD [], (recs.lookup n).getD [])
+        let blockNames := (if iv.all.isEmpty then [iv.name] else iv.all).eraseDups
+        let (bInds, cs, bRecs, seenRecs') : List KIndTypeVal × List KCtorVal × List KRecVal × Names :=
+          match blockNames with
+          | [n] =>
+            let rs : List KRecVal := ((recs.lookup n).getD []).filter fun rv => !seenRecs.contains rv.name
+            let sr' : Names := rs.foldl (fun (m : Names) (x : KRecVal) => m.insert x.name ()) seenRecs
+            ((inds.lookup n).getD [], (ctors.lookup n).getD [], rs, sr')
           | _ =>
-            (allInds.filter fun x => blockNames.contains x.name,
-             allCtors.filter fun c => blockNames.contains c.induct,
-             allRecs.filter fun rv => rv.all.any (blockNames.contains ·))
-        let bRecs := rs.filter fun rv => !seenRecs.contains rv.name
-        let seenInds' := bInds.foldl (fun m x => m.insert x.name ()) seenInds
-        let seenRecs' := bRecs.foldl (fun m x => m.insert x.name ()) seenRecs
+            let bi : List KIndTypeVal := blockNames.flatMap fun n => (inds.lookup n).getD []
+            let bc : List KCtorVal := blockNames.flatMap fun n => (ctors.lookup n).getD []
+            let (brRev, sr') := blockNames.foldl (init := (([] : List KRecVal), seenRecs)) fun (rAcc, sr) n =>
+              ((recs.lookup n).getD []).foldl (init := (rAcc, sr)) fun (rAcc, (sr : Names)) (rv : KRecVal) =>
+                if sr.contains rv.name then (rAcc, sr)
+                else (rv :: rAcc, sr.insert rv.name ())
+            (bi, bc, brRev.reverse, sr')
+        let seenInds' : Names := bInds.foldl (fun (m : Names) (x : KIndTypeVal) => m.insert x.name ()) seenInds
         (.indBlock bInds (sortCtorsByCidx cs) bRecs :: acc, seenInds', seenRecs')
   let auxRecDecls : List KDecl :=
     (allRecs.filter fun rv => !usedRecs.contains rv.name).map KDecl.auxRec
@@ -1251,10 +1270,11 @@ private def moduleArrays (region : OleanRegion)
 
 private def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     (consts : List DecodedConstant) (externs : List (KName × String))
-    (csimps : List KCsimpRule) (implementedBy : List (KName × KName)) : DecodedOleanModule :=
+    (csimps : List KCsimpRule) (implementedBy : List (KName × KName))
+    (extraThms : Names := .small []) : DecodedOleanModule :=
   let externCount := externs.length
   let externs := externIndex externs
-  let kenv := assembleKEnv isMod consts externs csimps
+  let kenv := assembleKEnv isMod consts externs csimps extraThms
   let bodies := consts.filterMap fun
     | .defnInfo cv val safety =>
       if safety == 1 then none
@@ -1297,29 +1317,24 @@ def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOle
 def decodeOleanToKEnv (bin : ByteArray) : Except OleanDecodeError KEnv :=
   (decodeOleanModuleData bin).map (·.kenv)
 
-private def declSingleName? : KDecl → Option KName
-  | .defn nm ..       => some nm
-  | .thm nm ..        => some nm
-  | .auxRec rv        => some rv.name
-  | .quotDecl nm ..   => some nm
-  | .axiomDecl nm ..  => some nm
-  | .opaqueDecl nm .. => some nm
-  | .indBlock ..      => none
-
-private def isAxiomDecl : KDecl → Bool
-  | .axiomDecl .. => true
-  | _             => false
+private def insertNonAxiomNames (m : Names) : KDecl → Names
+  | .axiomDecl ..     => m
+  | .defn nm ..       => m.insert nm ()
+  | .thm nm ..        => m.insert nm ()
+  | .auxRec rv        => m.insert rv.name ()
+  | .quotDecl nm ..   => m.insert nm ()
+  | .opaqueDecl nm .. => m.insert nm ()
+  | .indBlock ts cs rs =>
+    let m := ts.foldl (fun acc iv => acc.insert iv.name ()) m
+    let m := cs.foldl (fun acc cv => acc.insert cv.name ()) m
+    rs.foldl (fun acc rv => acc.insert rv.name ()) m
 
 /-- Merge multiple decoded `KEnv`s (e.g., `Init/Prelude.olean` + user `.olean`s), letting concrete
-    definitions/theorems override stripped module-system `axiomDecl` stubs of the same name. -/
+    definitions/theorems/inductives override stripped module-system `axiomDecl` stubs of the same name. -/
 def mergeKEnvs (envs : List KEnv) : KEnv :=
-  let rawDecls  := envs.foldl (fun acc e => acc ++ e.decls) []
-  let rawCsimps := envs.foldl (fun acc e => acc ++ e.csimpRules) []
-  let nonAxiomNames := rawDecls.foldl (init := (.small [] : Names)) fun m d =>
-    if isAxiomDecl d then m else
-      match declSingleName? d with
-      | some n => m.insert n ()
-      | none => m
+  let rawDecls  := envs.flatMap (·.decls)
+  let rawCsimps := envs.flatMap (·.csimpRules)
+  let nonAxiomNames := rawDecls.foldl insertNonAxiomNames (.small [])
   let filtered := rawDecls.filter fun d =>
     match d with
     | .axiomDecl nm .. => !nonAxiomNames.contains nm
@@ -1382,8 +1397,9 @@ private def DecodedConstant.name : DecodedConstant → KName
 private def blockMembers (budget : Nat) : DecodedConstant → List KName
   | .inductInfo d =>
     let recName := KName.str d.name "rec"
+    let extraRecs := min budget (d.numNested + d.all.length)
     d.all ++ d.ctors ++ [recName] ++
-      (List.range (min budget d.numNested)).map (fun i => .str d.name s!"rec_{i+1}")
+      (List.range extraRecs).map (fun i => .str d.name s!"rec_{i+1}")
   | .ctorInfo d => [d.induct]
   | .recInfo d => d.all ++ d.rules.map (·.ctor)
   | _ => []
@@ -1446,11 +1462,19 @@ def decodeOleanCone (oleans : List ByteArray) (roots : List KName) :
     files := files.push { f with cache }
     idx := next
   let (seen, selected) ← visitCone idx idx.budget (enqueue idx {} roots) files
+  -- Cross-file theorem visibility lets a `module` file keep `@[csimp]` rules whose
+  -- proof theorem was decoded from a sibling `.olean` or `.olean.private` in the cone.
+  let allThms : Names := selected.foldl (init := .small []) fun acc f =>
+    f.selected.foldl (init := acc) fun m (_, dc) =>
+      match dc with
+      | .thmInfo cv _ => m.insert cv.name ()
+      | _ => m
   let mods := selected.toList.map fun f =>
     let consts := (f.selected.mergeSort fun x y => x.1 ≤ y.1).map Prod.snd
     finishModule f.region f.isMod f.count consts f.externs
       (f.csimps.filter fun rule => seen.contains rule.srcConst)
       (f.impl.filter fun p => seen.contains p.1)
+      allThms
   return {
     kenv := mergeKEnvs (mods.map (·.kenv))
     operational := { bodies := mods.flatMap (·.operational.bodies)
@@ -1876,5 +1900,65 @@ theorem tooth_demanded_bodies :
      | _ => false) = true := by decide +kernel
 
 #trjitt_verify_axioms tooth_demanded_bodies
+
+/-- #tooth. Out-of-bounds, null, and unaligned pointers must never hit the memo cache,
+    even if an earlier valid entry is present at an aliasing modular offset. -/
+theorem tooth_cached_rejects_invalid_ptrs :
+    let r : OleanRegion := ⟨smallOlean, smallHeader⟩
+    let m : Memo KName := .tree (NatTrie.empty.insert 14 (.mkSimple "valid"))
+    cached? m r 0x31fc9d500070 = some (.mkSimple "valid") ∧
+    cached? m r 0 = none ∧
+    cached? m r 0x31fc9d500068 = none ∧
+    cached? m r 0x31fc9d500078 = none ∧
+    cached? m r 0x31fc9d500072 = none := by decide +kernel
+
+/-- #tooth. A concrete `indBlock` in a later `.olean` overrides a stripped `axiomDecl` stub
+    of the same inductive, constructor, or recursor name during `mergeKEnvs`. -/
+theorem tooth_mergeKEnvs_indBlock_overrides_axiom :
+    let n := KName.mkSimple "Color"
+    let c := KName.mkStr2 "Color" "red"
+    let stub : KEnv := { decls := [.axiomDecl n [] (.sort (.succ .zero)),
+                                   .axiomDecl c [] (.const n [])] }
+    let concrete : KEnv := { decls := [
+      .indBlock [⟨n, [], .sort (.succ .zero), [n], [c], 0, 0, false, 0⟩]
+        [⟨c, [], .const n [], n, 0, 0, 0⟩] []] }
+    let merged := mergeKEnvs [stub, concrete]
+    (merged.decls.any fun | .axiomDecl .. => true | _ => false) = false ∧
+    (merged.findIndType? n).isSome = true ∧
+    (merged.findCtor? c).isSome = true := by decide +kernel
+
+/-- #tooth. `blockMembers` includes mutual recursors `rec_1` alongside `rec` so lazy cone
+    decoding never drops secondary mutual-inductive recursors. -/
+theorem tooth_mutual_blockMembers_recursors :
+    let a := KName.mkSimple "Even"
+    let b := KName.mkSimple "Odd"
+    let iv : KIndTypeVal := ⟨a, [], .sort (.succ .zero), [a, b], [.mkStr2 "Even" "z"], 0, 0, true, 0⟩
+    let ms := blockMembers 16 (.inductInfo iv)
+    ms.contains (.str a "rec") = true ∧
+    ms.contains (.str a "rec_1") = true ∧
+    ms.contains b = true := by decide +kernel
+
+/-- #tooth. In a multi-file cone, a `module` file (`isModule = true`) citing a `@[csimp]` proof
+    theorem defined in a sibling `.olean` preserves that rule (whereas a stripped single-file
+    `module` whose proof is only an `axiomInfo` still drops it). -/
+theorem tooth_cross_file_module_csimp_preserved :
+    let nat := KExpr.const (.mkSimple "Nat") []
+    let src := KName.mkSimple "slowFn"
+    let tgt := KName.mkSimple "fastFn"
+    let thm := KName.mkSimple "slow_eq_fast"
+    let rule : KCsimpRule := { srcConst := src, targetConst := tgt, proofThm := thm }
+    let modConsts : List DecodedConstant := [
+      .defnInfo ⟨src, [], nat⟩ (.lit (.natVal 1)) 1,
+      .defnInfo ⟨tgt, [], nat⟩ (.lit (.natVal 1)) 1,
+      .axiomInfo ⟨thm, [], .sort .zero⟩ ]
+    let strippedOnly := assembleKEnv true modConsts (.small []) [rule]
+    let withSiblingThm := assembleKEnv true modConsts (.small []) [rule] ((.small [] : Names).insert thm ())
+    strippedOnly.csimpRules.isEmpty = true ∧
+    withSiblingThm.csimpRules == [rule] := by decide +kernel
+
+#trjitt_verify_axioms tooth_cached_rejects_invalid_ptrs
+#trjitt_verify_axioms tooth_mergeKEnvs_indBlock_overrides_axiom
+#trjitt_verify_axioms tooth_mutual_blockMembers_recursors
+#trjitt_verify_axioms tooth_cross_file_module_csimp_preserved
 
 end Sinter.Frontend.OleanPlugin

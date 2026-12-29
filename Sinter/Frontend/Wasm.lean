@@ -175,46 +175,35 @@ structure WasmModule where
 @[inline] private def listNth? {α : Type} (xs : List α) (i : Nat) : Option α :=
   (xs.drop i).head?
 
-private def parseUlebAux : Nat → Nat → Nat → List UInt8 → Option (Nat × List UInt8)
-  | 0, _, _, _ => none
-  | fuel + 1, shift, acc, b :: rest =>
-    let payload := (b &&& 0x7F).toNat
-    let acc' := acc + (payload <<< shift)
-    if (b &&& 0x80) == 0 then some (acc', rest)
-    else parseUlebAux fuel (shift + 7) acc' rest
-  | _ + 1, _, _, [] => none
+/-- Each recursive call consumes a byte. Decode from the most significant
+    group back down so the signed case needs no variable-width shifts. -/
+def parseUlebAux : Nat → List UInt8 → Option (Nat × List UInt8)
+  | 0, _ | _ + 1, [] => none
+  | k + 1, b :: bs =>
+    if b.toNat < 128 then some (b.toNat, bs)
+    else (parseUlebAux k bs).map fun (n, rest) => (b.toNat - 128 + 128 * n, rest)
 
-@[inline] def parseUleb32 (bs : List UInt8) : Option (Nat × List UInt8) :=
-  match parseUlebAux 5 0 0 bs with
-  | some (v, rest) => if v < 0x100000000 then some (v, rest) else none
-  | none => none
+@[inline] def parseUleb32 (bs : List UInt8) : Option (Nat × List UInt8) := do
+  let (n, rest) ← parseUlebAux 5 bs
+  guard (n < 4294967296)
+  return (n, rest)
 
-private def parseSlebAux : Nat → Nat → Nat → List UInt8 → Option (Int × List UInt8)
-  | 0, _, _, _ => none
-  | fuel + 1, shift, acc, b :: rest =>
-    let payload := (b &&& 0x7F).toNat
-    let acc' := acc ||| (payload <<< shift)
-    let shift' := shift + 7
-    if (b &&& 0x80) == 0 then
-      if (b &&& 0x40) != 0 then
-        some (Int.ofNat acc' - Int.ofNat (1 <<< shift'), rest)
-      else
-        some (Int.ofNat acc', rest)
-    else parseSlebAux fuel shift' acc' rest
-  | _ + 1, _, _, [] => none
+def parseSlebAux : Nat → List UInt8 → Option (Int × List UInt8)
+  | 0, _ | _ + 1, [] => none
+  | k + 1, b :: bs =>
+    let v : Int := b.toNat
+    if b.toNat < 128 then some (if b.toNat < 64 then v else v - 128, bs)
+    else (parseSlebAux k bs).map fun (n, rest) => (v - 128 + 128 * n, rest)
 
-def parseSleb32 (bs : List UInt8) : Option (UInt32 × List UInt8) :=
-  match parseSlebAux 5 0 0 bs with
-  | some (i, rest) =>
-    if -2147483648 ≤ i && i ≤ 2147483647 then
-      some ((Int32.ofInt i).toUInt32, rest)
-    else none
-  | none => none
+def parseSleb32 (bs : List UInt8) : Option (UInt32 × List UInt8) := do
+  let (i, rest) ← parseSlebAux 5 bs
+  guard (-2147483648 ≤ i ∧ i < 2147483648)
+  return ((Int32.ofInt i).toUInt32, rest)
 
-def parseSleb64 (bs : List UInt8) : Option (UInt64 × List UInt8) :=
-  match parseSlebAux 10 0 0 bs with
-  | some (i, rest) => some ((Int64.ofInt i).toUInt64, rest)
-  | none => none
+def parseSleb64 (bs : List UInt8) : Option (UInt64 × List UInt8) := do
+  let (i, rest) ← parseSlebAux 10 bs
+  guard (-9223372036854775808 ≤ i ∧ i < 9223372036854775808)
+  return ((Int64.ofInt i).toUInt64, rest)
 
 def parseFixed32 : List UInt8 → Option (UInt32 × List UInt8)
   | b0 :: b1 :: b2 :: b3 :: rest =>
@@ -231,24 +220,27 @@ def parseFixed64 (bs : List UInt8) : Option (UInt64 × List UInt8) :=
     | none => none
   | none => none
 
-private def parseVec {α : Type} (pElem : List UInt8 → Option (α × List UInt8))
-    (bs : List UInt8) : Option (List α × List UInt8) :=
-  match parseUleb32 bs with
-  | none => none
-  | some (cnt, r0) =>
-    (List.range cnt).foldlM (init := (([] : List α), r0)) fun (acc, rCur) _ =>
-      match pElem rCur with
-      | some (x, rNext) => some (acc ++ [x], rNext)
-      | none => none
+/-- Avoid allocating a range of untrusted length before reading any elements. -/
+def parseMany {α : Type} (p : List UInt8 → Option (α × List UInt8)) :
+    Nat → List α → List UInt8 → Option (List α × List UInt8)
+  | 0, acc, bs => some (acc.reverse, bs)
+  | n+1, acc, bs =>
+    match p bs with
+    | some (x, rest) => parseMany p n (x :: acc) rest
+    | none => none
 
-private def parseBytesVec (bs : List UInt8) : Option (List UInt8 × List UInt8) :=
+def parseVec {α : Type} (p : List UInt8 → Option (α × List UInt8))
+    (bs : List UInt8) : Option (List α × List UInt8) :=
+  (parseUleb32 bs).bind fun (n, rest) => parseMany p n [] rest
+
+def parseBytesVec (bs : List UInt8) : Option (List UInt8 × List UInt8) :=
   match parseUleb32 bs with
   | none => none
   | some (len, r0) =>
     if r0.length < len then none
     else some (r0.take len, r0.drop len)
 
-private def decodeUtf8Chars : List UInt8 → Option (List Char)
+def decodeUtf8Chars : List UInt8 → Option (List Char)
   | [] => some []
   | b0 :: rest =>
     if b0 < 0x80 then
@@ -284,13 +276,13 @@ private def decodeUtf8Chars : List UInt8 → Option (List Char)
       | _ => none
     else none
 
-private def parseName (bs : List UInt8) : Option (String × List UInt8) :=
+def parseName (bs : List UInt8) : Option (String × List UInt8) :=
   match parseBytesVec bs with
   | none => none
   | some (raw, rest) =>
     (decodeUtf8Chars raw).map fun cs => (String.ofList cs, rest)
 
-private def parseLimits (bs : List UInt8) : Option (WasmLimits × List UInt8) :=
+def parseLimits (bs : List UInt8) : Option (WasmLimits × List UInt8) :=
   match bs with
   | 0x00 :: r0 =>
     match parseUleb32 r0 with
@@ -305,11 +297,11 @@ private def parseLimits (bs : List UInt8) : Option (WasmLimits × List UInt8) :=
     | none => none
   | _ => none
 
-private def parseValTy : List UInt8 → Option (WasmTy × List UInt8)
+def parseValTy : List UInt8 → Option (WasmTy × List UInt8)
   | b :: rest => (WasmTy.ofByte? b).map fun t => (t, rest)
   | [] => none
 
-private def parseBlockType (types : List WasmFuncType) : List UInt8 → Option (Option WasmTy × List UInt8)
+def parseBlockType (types : List WasmFuncType) : List UInt8 → Option (Option WasmTy × List UInt8)
   | 0x40 :: rest => some (none, rest)
   | b :: rest =>
     match WasmTy.ofByte? b with
@@ -323,7 +315,7 @@ private def parseBlockType (types : List WasmFuncType) : List UInt8 → Option (
       | none => none
   | [] => none
 
-private def parseMemArg (bs : List UInt8) : Option (UInt32 × List UInt8) :=
+def parseMemArg (bs : List UInt8) : Option (UInt32 × List UInt8) :=
   match parseUleb32 bs with
   | none => none
   | some (_align, r1) =>
@@ -331,7 +323,7 @@ private def parseMemArg (bs : List UInt8) : Option (UInt32 × List UInt8) :=
     | some (off, r2) => some (off.toUInt32, r2)
     | none => none
 
-private def parseConstExpr : List UInt8 → Option (WasmVal × List UInt8)
+def parseConstExpr : List UInt8 → Option (WasmVal × List UInt8)
   | 0x41 :: r0 =>
     match parseSleb32 r0 with
     | some (v, 0x0B :: r1) => some ({ lo := v.toUInt64 }, r1)
@@ -361,7 +353,7 @@ private def parseConstExpr : List UInt8 → Option (WasmVal × List UInt8)
   | _ => none
 
 /-- Parse a `0xFD` SIMD128 instruction after the `0xFD` prefix byte. -/
-private def parseSimdInstr (bs : List UInt8) : Option (WasmInstr × List UInt8) :=
+def parseSimdInstr (bs : List UInt8) : Option (WasmInstr × List UInt8) :=
   match parseUleb32 bs with
   | none => none
   | some (sub, r0) =>
@@ -440,6 +432,116 @@ private def parseSimdInstr (bs : List UInt8) : Option (WasmInstr × List UInt8) 
     | 244 => some (.fpSimdBin .f64x2Min .v128 .v128 .v128 0, r0)
     | 245 => some (.fpSimdBin .f64x2Max .v128 .v128 .v128 0, r0)
     | _   => none
+
+/-- Scalar operations without immediates. -/
+def parseNumeric : UInt8 → Option WasmInstr
+  -- Integer comparisons (`0x45..0x5A`)
+  | 0x45 => some (.intEqz false)
+  | 0x46 => some (.intCmp false .eq)
+  | 0x47 => some (.intCmp false .ne)
+  | 0x48 => some (.intCmp false .slt)
+  | 0x49 => some (.intCmp false .ult)
+  | 0x4A => some (.intCmp false .sgt)
+  | 0x4B => some (.intCmp false .ugt)
+  | 0x4C => some (.intCmp false .sle)
+  | 0x4D => some (.intCmp false .ule)
+  | 0x4E => some (.intCmp false .sge)
+  | 0x4F => some (.intCmp false .uge)
+  | 0x50 => some (.intEqz true)
+  | 0x51 => some (.intCmp true .eq)
+  | 0x52 => some (.intCmp true .ne)
+  | 0x53 => some (.intCmp true .slt)
+  | 0x54 => some (.intCmp true .ult)
+  | 0x55 => some (.intCmp true .sgt)
+  | 0x56 => some (.intCmp true .ugt)
+  | 0x57 => some (.intCmp true .sle)
+  | 0x58 => some (.intCmp true .ule)
+  | 0x59 => some (.intCmp true .sge)
+  | 0x5A => some (.intCmp true .uge)
+  -- Floating-point comparisons (`0x5B..0x66`)
+  | 0x5B => some (.fpSimdBin .f32Eq .f32 .f32 .i32 0)
+  | 0x5C => some (.fpSimdBin .f32Ne .f32 .f32 .i32 0)
+  | 0x5D => some (.fpSimdBin .f32Lt .f32 .f32 .i32 0)
+  | 0x5E => some (.fpSimdBin .f32Gt .f32 .f32 .i32 0)
+  | 0x5F => some (.fpSimdBin .f32Le .f32 .f32 .i32 0)
+  | 0x60 => some (.fpSimdBin .f32Ge .f32 .f32 .i32 0)
+  | 0x61 => some (.fpSimdBin .f64Eq .f64 .f64 .i32 0)
+  | 0x62 => some (.fpSimdBin .f64Ne .f64 .f64 .i32 0)
+  | 0x63 => some (.fpSimdBin .f64Lt .f64 .f64 .i32 0)
+  | 0x64 => some (.fpSimdBin .f64Gt .f64 .f64 .i32 0)
+  | 0x65 => some (.fpSimdBin .f64Le .f64 .f64 .i32 0)
+  | 0x66 => some (.fpSimdBin .f64Ge .f64 .f64 .i32 0)
+  -- i32 & i64 ALU (`0x67..0x8A`)
+  | 0x67 => some (.intUn false .clz32)
+  | 0x68 => some (.intUn false .ctz32)
+  | 0x69 => some (.intUn false .popcnt32)
+  | 0x6A => some (.intBin false .add32)
+  | 0x6B => some (.intBin false .sub32)
+  | 0x6C => some (.intBin false .mul32)
+  | 0x6D => some (.intBin false .sdiv32)
+  | 0x6E => some (.intBin false .udiv32)
+  | 0x6F => some (.intBin false .srem32)
+  | 0x70 => some (.intBin false .urem32)
+  | 0x71 => some (.intBin false .and32)
+  | 0x72 => some (.intBin false .or32)
+  | 0x73 => some (.intBin false .xor32)
+  | 0x74 => some (.intBin false .shl32)
+  | 0x75 => some (.intBin false .ashr32)
+  | 0x76 => some (.intBin false .lshr32)
+  | 0x79 => some (.intUn true .clz64)
+  | 0x7A => some (.intUn true .ctz64)
+  | 0x7B => some (.intUn true .popcnt64)
+  | 0x7C => some (.intBin true .add64)
+  | 0x7D => some (.intBin true .sub64)
+  | 0x7E => some (.intBin true .mul64)
+  | 0x7F => some (.intBin true .sdiv64)
+  | 0x80 => some (.intBin true .udiv64)
+  | 0x81 => some (.intBin true .srem64)
+  | 0x82 => some (.intBin true .urem64)
+  | 0x83 => some (.intBin true .and64)
+  | 0x84 => some (.intBin true .or64)
+  | 0x85 => some (.intBin true .xor64)
+  | 0x86 => some (.intBin true .shl64)
+  | 0x87 => some (.intBin true .ashr64)
+  | 0x88 => some (.intBin true .lshr64)
+  -- f32 & f64 IEEE-754 unary/binary arithmetic (`0x8B..0xA6`)
+  | 0x8B => some (.fpSimdUn .f32Abs .f32 .f32 0)
+  | 0x8C => some (.fpSimdUn .f32Neg .f32 .f32 0)
+  | 0x91 => some (.fpSimdUn .f32Sqrt .f32 .f32 0)
+  | 0x92 => some (.fpSimdBin .f32Add .f32 .f32 .f32 0)
+  | 0x93 => some (.fpSimdBin .f32Sub .f32 .f32 .f32 0)
+  | 0x94 => some (.fpSimdBin .f32Mul .f32 .f32 .f32 0)
+  | 0x95 => some (.fpSimdBin .f32Div .f32 .f32 .f32 0)
+  | 0x96 => some (.fpSimdBin .f32Min .f32 .f32 .f32 0)
+  | 0x97 => some (.fpSimdBin .f32Max .f32 .f32 .f32 0)
+  | 0x98 => some (.fpSimdBin .f32Copysign .f32 .f32 .f32 0)
+  | 0x99 => some (.fpSimdUn .f64Abs .f64 .f64 0)
+  | 0x9A => some (.fpSimdUn .f64Neg .f64 .f64 0)
+  | 0x9F => some (.fpSimdUn .f64Sqrt .f64 .f64 0)
+  | 0xA0 => some (.fpSimdBin .f64Add .f64 .f64 .f64 0)
+  | 0xA1 => some (.fpSimdBin .f64Sub .f64 .f64 .f64 0)
+  | 0xA2 => some (.fpSimdBin .f64Mul .f64 .f64 .f64 0)
+  | 0xA3 => some (.fpSimdBin .f64Div .f64 .f64 .f64 0)
+  | 0xA4 => some (.fpSimdBin .f64Min .f64 .f64 .f64 0)
+  | 0xA5 => some (.fpSimdBin .f64Max .f64 .f64 .f64 0)
+  | 0xA6 => some (.fpSimdBin .f64Copysign .f64 .f64 .f64 0)
+  -- Conversions & bit-reinterpretations (`0xA7..0xBF`)
+  | 0xA7 => some (.i32WrapI64)
+  | 0xAC => some (.i64ExtendI32 true)
+  | 0xAD => some (.i64ExtendI32 false)
+  | 0xB2 => some (.fpSimdUn .f32ConvertSI32 .i32 .f32 0)
+  | 0xB3 => some (.fpSimdUn .f32ConvertUI32 .i32 .f32 0)
+  | 0xB6 => some (.fpSimdUn .f32DemoteF64 .f64 .f32 0)
+  | 0xB7 => some (.fpSimdUn .f64ConvertSI32 .i32 .f64 0)
+  | 0xB8 => some (.fpSimdUn .f64ConvertUI32 .i32 .f64 0)
+  | 0xB9 => some (.fpSimdUn .f64ConvertSI64 .i64 .f64 0)
+  | 0xBA => some (.fpSimdUn .f64ConvertUI64 .i64 .f64 0)
+  | 0xBB => some (.fpSimdUn .f64PromoteF32 .f32 .f64 0)
+  | 0xBC => some (.fpSimdUn .i32FromBitsF32 .f32 .i32 0)
+  | 0xBD => some (.fpSimdUn .i64FromBitsF64 .f64 .i64 0)
+  | 0xBE => some (.fpSimdUn .f32FromBitsI32 .i32 .f32 0)
+  | 0xBF => some (.fpSimdUn .f64FromBitsI64 .i64 .f64 0)
+  | _ => none
 
 /-- Fuel-bounded structured instruction-sequence parser stopping at `0x0B` (`end`) or `0x05` (`else`).
     Returns `(instrs, stoppedAtElse, remainingBytes)`. -/
@@ -555,119 +657,16 @@ def parseInstrSeq (types : List WasmFuncType) :
     | 0x42 => (parseSleb64 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.i64Const v]) r1
     | 0x43 => (parseFixed32 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.f32Const v]) r1
     | 0x44 => (parseFixed64 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.f64Const v]) r1
-    -- Integer comparisons (`0x45..0x5A`)
-    | 0x45 => parseInstrSeq types fuel (acc ++ [.intEqz false]) r0
-    | 0x46 => parseInstrSeq types fuel (acc ++ [.intCmp false .eq])  r0
-    | 0x47 => parseInstrSeq types fuel (acc ++ [.intCmp false .ne])  r0
-    | 0x48 => parseInstrSeq types fuel (acc ++ [.intCmp false .slt]) r0
-    | 0x49 => parseInstrSeq types fuel (acc ++ [.intCmp false .ult]) r0
-    | 0x4A => parseInstrSeq types fuel (acc ++ [.intCmp false .sgt]) r0
-    | 0x4B => parseInstrSeq types fuel (acc ++ [.intCmp false .ugt]) r0
-    | 0x4C => parseInstrSeq types fuel (acc ++ [.intCmp false .sle]) r0
-    | 0x4D => parseInstrSeq types fuel (acc ++ [.intCmp false .ule]) r0
-    | 0x4E => parseInstrSeq types fuel (acc ++ [.intCmp false .sge]) r0
-    | 0x4F => parseInstrSeq types fuel (acc ++ [.intCmp false .uge]) r0
-    | 0x50 => parseInstrSeq types fuel (acc ++ [.intEqz true]) r0
-    | 0x51 => parseInstrSeq types fuel (acc ++ [.intCmp true .eq])  r0
-    | 0x52 => parseInstrSeq types fuel (acc ++ [.intCmp true .ne])  r0
-    | 0x53 => parseInstrSeq types fuel (acc ++ [.intCmp true .slt]) r0
-    | 0x54 => parseInstrSeq types fuel (acc ++ [.intCmp true .ult]) r0
-    | 0x55 => parseInstrSeq types fuel (acc ++ [.intCmp true .sgt]) r0
-    | 0x56 => parseInstrSeq types fuel (acc ++ [.intCmp true .ugt]) r0
-    | 0x57 => parseInstrSeq types fuel (acc ++ [.intCmp true .sle]) r0
-    | 0x58 => parseInstrSeq types fuel (acc ++ [.intCmp true .ule]) r0
-    | 0x59 => parseInstrSeq types fuel (acc ++ [.intCmp true .sge]) r0
-    | 0x5A => parseInstrSeq types fuel (acc ++ [.intCmp true .uge]) r0
-    -- Floating-point comparisons (`0x5B..0x66`)
-    | 0x5B => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Eq .f32 .f32 .i32 0]) r0
-    | 0x5C => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Ne .f32 .f32 .i32 0]) r0
-    | 0x5D => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Lt .f32 .f32 .i32 0]) r0
-    | 0x5E => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Gt .f32 .f32 .i32 0]) r0
-    | 0x5F => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Le .f32 .f32 .i32 0]) r0
-    | 0x60 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Ge .f32 .f32 .i32 0]) r0
-    | 0x61 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Eq .f64 .f64 .i32 0]) r0
-    | 0x62 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Ne .f64 .f64 .i32 0]) r0
-    | 0x63 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Lt .f64 .f64 .i32 0]) r0
-    | 0x64 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Gt .f64 .f64 .i32 0]) r0
-    | 0x65 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Le .f64 .f64 .i32 0]) r0
-    | 0x66 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Ge .f64 .f64 .i32 0]) r0
-    -- i32 & i64 ALU (`0x67..0x8A`)
-    | 0x67 => parseInstrSeq types fuel (acc ++ [.intUn false .clz32])    r0
-    | 0x68 => parseInstrSeq types fuel (acc ++ [.intUn false .ctz32])    r0
-    | 0x69 => parseInstrSeq types fuel (acc ++ [.intUn false .popcnt32]) r0
-    | 0x6A => parseInstrSeq types fuel (acc ++ [.intBin false .add32])   r0
-    | 0x6B => parseInstrSeq types fuel (acc ++ [.intBin false .sub32])   r0
-    | 0x6C => parseInstrSeq types fuel (acc ++ [.intBin false .mul32])   r0
-    | 0x6D => parseInstrSeq types fuel (acc ++ [.intBin false .sdiv32])  r0
-    | 0x6E => parseInstrSeq types fuel (acc ++ [.intBin false .udiv32])  r0
-    | 0x6F => parseInstrSeq types fuel (acc ++ [.intBin false .srem32])  r0
-    | 0x70 => parseInstrSeq types fuel (acc ++ [.intBin false .urem32])  r0
-    | 0x71 => parseInstrSeq types fuel (acc ++ [.intBin false .and32])   r0
-    | 0x72 => parseInstrSeq types fuel (acc ++ [.intBin false .or32])    r0
-    | 0x73 => parseInstrSeq types fuel (acc ++ [.intBin false .xor32])   r0
-    | 0x74 => parseInstrSeq types fuel (acc ++ [.intBin false .shl32])   r0
-    | 0x75 => parseInstrSeq types fuel (acc ++ [.intBin false .ashr32])  r0
-    | 0x76 => parseInstrSeq types fuel (acc ++ [.intBin false .lshr32])  r0
-    | 0x79 => parseInstrSeq types fuel (acc ++ [.intUn true .clz64])     r0
-    | 0x7A => parseInstrSeq types fuel (acc ++ [.intUn true .ctz64])     r0
-    | 0x7B => parseInstrSeq types fuel (acc ++ [.intUn true .popcnt64])  r0
-    | 0x7C => parseInstrSeq types fuel (acc ++ [.intBin true .add64])    r0
-    | 0x7D => parseInstrSeq types fuel (acc ++ [.intBin true .sub64])    r0
-    | 0x7E => parseInstrSeq types fuel (acc ++ [.intBin true .mul64])    r0
-    | 0x7F => parseInstrSeq types fuel (acc ++ [.intBin true .sdiv64])   r0
-    | 0x80 => parseInstrSeq types fuel (acc ++ [.intBin true .udiv64])   r0
-    | 0x81 => parseInstrSeq types fuel (acc ++ [.intBin true .srem64])   r0
-    | 0x82 => parseInstrSeq types fuel (acc ++ [.intBin true .urem64])   r0
-    | 0x83 => parseInstrSeq types fuel (acc ++ [.intBin true .and64])    r0
-    | 0x84 => parseInstrSeq types fuel (acc ++ [.intBin true .or64])     r0
-    | 0x85 => parseInstrSeq types fuel (acc ++ [.intBin true .xor64])    r0
-    | 0x86 => parseInstrSeq types fuel (acc ++ [.intBin true .shl64])    r0
-    | 0x87 => parseInstrSeq types fuel (acc ++ [.intBin true .ashr64])   r0
-    | 0x88 => parseInstrSeq types fuel (acc ++ [.intBin true .lshr64])   r0
-    -- f32 & f64 IEEE-754 unary/binary arithmetic (`0x8B..0xA6`)
-    | 0x8B => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32Abs .f32 .f32 0]) r0
-    | 0x8C => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32Neg .f32 .f32 0]) r0
-    | 0x91 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32Sqrt .f32 .f32 0]) r0
-    | 0x92 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Add .f32 .f32 .f32 0]) r0
-    | 0x93 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Sub .f32 .f32 .f32 0]) r0
-    | 0x94 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Mul .f32 .f32 .f32 0]) r0
-    | 0x95 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Div .f32 .f32 .f32 0]) r0
-    | 0x96 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Min .f32 .f32 .f32 0]) r0
-    | 0x97 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Max .f32 .f32 .f32 0]) r0
-    | 0x98 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f32Copysign .f32 .f32 .f32 0]) r0
-    | 0x99 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64Abs .f64 .f64 0]) r0
-    | 0x9A => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64Neg .f64 .f64 0]) r0
-    | 0x9F => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64Sqrt .f64 .f64 0]) r0
-    | 0xA0 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Add .f64 .f64 .f64 0]) r0
-    | 0xA1 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Sub .f64 .f64 .f64 0]) r0
-    | 0xA2 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Mul .f64 .f64 .f64 0]) r0
-    | 0xA3 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Div .f64 .f64 .f64 0]) r0
-    | 0xA4 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Min .f64 .f64 .f64 0]) r0
-    | 0xA5 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Max .f64 .f64 .f64 0]) r0
-    | 0xA6 => parseInstrSeq types fuel (acc ++ [.fpSimdBin .f64Copysign .f64 .f64 .f64 0]) r0
-    -- Conversions & bit-reinterpretations (`0xA7..0xBF`)
-    | 0xA7 => parseInstrSeq types fuel (acc ++ [.i32WrapI64]) r0
-    | 0xAC => parseInstrSeq types fuel (acc ++ [.i64ExtendI32 true]) r0
-    | 0xAD => parseInstrSeq types fuel (acc ++ [.i64ExtendI32 false]) r0
-    | 0xB2 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32ConvertSI32 .i32 .f32 0]) r0
-    | 0xB3 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32ConvertUI32 .i32 .f32 0]) r0
-    | 0xB6 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32DemoteF64 .f64 .f32 0]) r0
-    | 0xB7 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64ConvertSI32 .i32 .f64 0]) r0
-    | 0xB8 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64ConvertUI32 .i32 .f64 0]) r0
-    | 0xB9 => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64ConvertSI64 .i64 .f64 0]) r0
-    | 0xBA => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64ConvertUI64 .i64 .f64 0]) r0
-    | 0xBB => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64PromoteF32 .f32 .f64 0]) r0
-    | 0xBC => parseInstrSeq types fuel (acc ++ [.fpSimdUn .i32FromBitsF32 .f32 .i32 0]) r0
-    | 0xBD => parseInstrSeq types fuel (acc ++ [.fpSimdUn .i64FromBitsF64 .f64 .i64 0]) r0
-    | 0xBE => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f32FromBitsI32 .i32 .f32 0]) r0
-    | 0xBF => parseInstrSeq types fuel (acc ++ [.fpSimdUn .f64FromBitsI64 .i64 .f64 0]) r0
     | 0xFD =>
       match parseSimdInstr r0 with
       | some (ins, r1) => parseInstrSeq types fuel (acc ++ [ins]) r1
       | none => none
-    | _ => none
+    | _ =>
+      match parseNumeric opc with
+      | some ins => parseInstrSeq types fuel (acc ++ [ins]) r0
+      | none => none
 
-private def parseFuncType : List UInt8 → Option (WasmFuncType × List UInt8)
+def parseFuncType : List UInt8 → Option (WasmFuncType × List UInt8)
   | 0x60 :: r0 =>
     match parseVec parseValTy r0 with
     | some (params, r1) =>
@@ -678,26 +677,65 @@ private def parseFuncType : List UInt8 → Option (WasmFuncType × List UInt8)
     | none => none
   | _ => none
 
-private def parseCodeBody (types : List WasmFuncType) (typeIdx : Nat) (bs : List UInt8) :
+def parseTable : List UInt8 → Option (WasmLimits × List UInt8)
+  | 0x70 :: r1 => parseLimits r1
+  | _ => none
+
+def parseGlobal (r : List UInt8) : Option (WasmGlobal × List UInt8) :=
+  match parseValTy r with
+  | some (ty, mutB :: r1) =>
+    if mutB ≤ 1 then
+      (parseConstExpr r1).map fun (iv, r2) => ({ ty, mutable := mutB == 1, init := iv }, r2)
+    else none
+  | _ => none
+
+def parseExport (r : List UInt8) : Option (WasmExport × List UInt8) :=
+  (parseName r).bind fun (nm, r1) =>
+  match r1 with
+  | k :: r2 => if k ≤ 3 then (parseUleb32 r2).map fun (idx, r3) => ({ name := nm, kind := k, idx }, r3) else none
+  | [] => none
+
+def parseElemSeg : List UInt8 → Option (WasmElemSeg × List UInt8)
+  | 0x00 :: r1 =>
+    (parseConstExpr r1).bind fun (offV, r2) =>
+    (parseVec parseUleb32 r2).map fun (fidxs, r3) => ({ offset := offV.lo.toNat, funcIndices := fidxs }, r3)
+  | _ => none
+
+def parseDataSeg : List UInt8 → Option (WasmDataSeg × List UInt8)
+  | 0x00 :: r1 =>
+    (parseConstExpr r1).bind fun (offV, r2) =>
+    (parseBytesVec r2).map fun (bs, r3) => ({ offset := offV.lo.toNat, bytes := bs }, r3)
+  | _ => none
+
+def parseLocalRun (r : List UInt8) : Option ((Nat × WasmTy) × List UInt8) :=
+  match parseUleb32 r with
+  | some (cnt, r1) => (parseValTy r1).map fun (ty, r2) => ((cnt, ty), r2)
+  | none => none
+
+def parseCodeBody (types : List WasmFuncType) (typeIdx : Nat) (bs : List UInt8) :
     Option (WasmFunc × List UInt8) :=
   match parseBytesVec bs with
   | none => none
   | some (bodyBytes, restAfterFunc) =>
-    let parseLocalRun (r : List UInt8) : Option ((Nat × WasmTy) × List UInt8) :=
-      match parseUleb32 r with
-      | some (cnt, r1) => (parseValTy r1).map fun (ty, r2) => ((cnt, ty), r2)
-      | none => none
     match parseVec parseLocalRun bodyBytes with
     | none => none
     | some (runs, instrBytes) =>
       let totalLocals := runs.foldl (fun s (c, _) => s + c) 0
       if totalLocals > 1024 then none else
-      let locals := runs.foldl (fun acc (c, ty) => acc ++ List.replicate c ty) []
+      let locals := runs.flatMap fun (c, ty) => List.replicate c ty
       match parseInstrSeq types (instrBytes.length + 1) [] instrBytes with
       | some (body, false, []) => some ({ typeIdx, locals, body }, restAfterFunc)
       | _ => none
 
-private def parseSections : Nat → WasmModule → List UInt8 → Option WasmModule
+def parseBodies (types : List WasmFuncType) :
+    List Nat → List WasmFunc → List UInt8 → Option (List WasmFunc × List UInt8)
+  | [], acc, bs => some (acc.reverse, bs)
+  | idx :: rest, acc, bs =>
+    match parseCodeBody types idx bs with
+    | some (fn, more) => parseBodies types rest (fn :: acc) more
+    | none => none
+
+def parseSections : Nat → WasmModule → List UInt8 → Option WasmModule
   | _, wm, [] =>
     if wm.funcTypes.length == wm.funcs.length then some wm else none
   | 0, _, _ :: _ => none
@@ -730,10 +768,7 @@ private def parseSections : Nat → WasmModule → List UInt8 → Option WasmMod
         | some (ftIdxs, []) => parseSections fuel { wm with funcTypes := ftIdxs } nextSecs
         | _ => none
       | 4 =>
-        let pTbl : List UInt8 → Option (WasmLimits × List UInt8)
-          | 0x70 :: r1 => parseLimits r1
-          | _ => none
-        match parseVec pTbl secBytes with
+        match parseVec parseTable secBytes with
         | some (tbls, []) => parseSections fuel { wm with tables := tbls } nextSecs
         | _ => none
       | 5 =>
@@ -741,33 +776,16 @@ private def parseSections : Nat → WasmModule → List UInt8 → Option WasmMod
         | some (mems, []) => parseSections fuel { wm with memories := mems } nextSecs
         | _ => none
       | 6 =>
-        let pGlob (r : List UInt8) : Option (WasmGlobal × List UInt8) :=
-          match parseValTy r with
-          | some (ty, mutB :: r1) =>
-            if mutB ≤ 1 then
-              (parseConstExpr r1).map fun (iv, r2) => ({ ty, mutable := mutB == 1, init := iv }, r2)
-            else none
-          | _ => none
-        match parseVec pGlob secBytes with
+        match parseVec parseGlobal secBytes with
         | some (globs, []) => parseSections fuel { wm with globals := globs } nextSecs
         | _ => none
       | 7 =>
-        let pExp (r : List UInt8) : Option (WasmExport × List UInt8) :=
-          (parseName r).bind fun (nm, r1) =>
-          match r1 with
-          | k :: r2 => if k ≤ 3 then (parseUleb32 r2).map fun (idx, r3) => ({ name := nm, kind := k, idx }, r3) else none
-          | [] => none
-        match parseVec pExp secBytes with
+        match parseVec parseExport secBytes with
         | some (exps, []) => parseSections fuel { wm with exports := exps } nextSecs
         | _ => none
       | 8 | 12 => parseSections fuel wm nextSecs
       | 9 =>
-        let pElem : List UInt8 → Option (WasmElemSeg × List UInt8)
-          | 0x00 :: r1 =>
-            (parseConstExpr r1).bind fun (offV, r2) =>
-            (parseVec parseUleb32 r2).map fun (fidxs, r3) => ({ offset := offV.lo.toNat, funcIndices := fidxs }, r3)
-          | _ => none
-        match parseVec pElem secBytes with
+        match parseVec parseElemSeg secBytes with
         | some (els, []) => parseSections fuel { wm with elems := els } nextSecs
         | _ => none
       | 10 =>
@@ -775,22 +793,11 @@ private def parseSections : Nat → WasmModule → List UInt8 → Option WasmMod
         | none => none
         | some (cnt, rBodies) =>
           if cnt != wm.funcTypes.length then none else
-          let parsed := (List.range cnt).foldlM (init := (([] : List WasmFunc), rBodies))
-            fun (fAcc, rCur) i =>
-              let tIdx := (listNth? wm.funcTypes i).getD 0
-              match parseCodeBody wm.types tIdx rCur with
-              | some (fn, rNext) => some (fAcc ++ [fn], rNext)
-              | none => none
-          match parsed with
+          match parseBodies wm.types wm.funcTypes [] rBodies with
           | some (fns, []) => parseSections fuel { wm with funcs := fns } nextSecs
           | _ => none
       | 11 =>
-        let pData : List UInt8 → Option (WasmDataSeg × List UInt8)
-          | 0x00 :: r1 =>
-            (parseConstExpr r1).bind fun (offV, r2) =>
-            (parseBytesVec r2).map fun (bs, r3) => ({ offset := offV.lo.toNat, bytes := bs }, r3)
-          | _ => none
-        match parseVec pData secBytes with
+        match parseVec parseDataSeg secBytes with
         | some (ds, []) => parseSections fuel { wm with datas := ds } nextSecs
         | _ => none
       | _ => none

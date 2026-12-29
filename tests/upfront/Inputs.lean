@@ -28,6 +28,12 @@ noncomputable def countInline (seed n : Nat) : Nat :=
 
 def diff (x y : UInt64) : UInt64 := UInt64.sub x y
 def product (x y : UInt64) : UInt64 := UInt64.mul x y
+def band (x y : UInt64) : UInt64 := UInt64.land x y
+def bor (x y : UInt64) : UInt64 := UInt64.lor x y
+def bxor (x y : UInt64) : UInt64 := UInt64.xor x y
+def choose (c : Nat) (x y : UInt64) : UInt64 :=
+  Nat.casesOn (motive := fun _ => UInt64) c y (fun _ => x)
+def quotient (x y : UInt64) : UInt64 := UInt64.div x y
 
 partial def forever (x : UInt64) : UInt64 := forever x
 end UpfrontFixture

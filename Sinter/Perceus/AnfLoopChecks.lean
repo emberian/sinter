@@ -330,4 +330,74 @@ theorem comparison_slots :
 
 #trjitt_verify_axioms comparison_slots
 
+/-- Whenever `canBorrowSlot` approves borrowing an array element `x` from `arr`,
+    the owner `arr` is guaranteed free/live at entry of `e` (preventing early drop
+    before the borrowed use). -/
+theorem canBorrowSlot_owner_live (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp)
+    (h : canBorrowSlot ds arr x e = true) :
+    expMentionsVar arr e = true := by
+  match e with
+  | .letVal v rhs body =>
+    unfold canBorrowSlot at h
+    simp only [Bool.and_eq_true, bne_iff_ne] at h
+    obtain ⟨⟨⟨⟨⟨hva, _⟩, _⟩, _⟩, _⟩, htail⟩ := h
+    have hneq : (v == arr) = false := beq_eq_false_iff_ne.mpr hva
+    simp only [expMentionsVar, hneq, Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true]
+    split at htail
+    · exact Or.inr (canBorrowSlot_owner_live ds arr x body htail)
+    · exact Or.inr (Bool.and_eq_true_iff.mp htail).2
+  | .ret _ | .dup _ _ | .drop _ _ | .dropReuse _ _ | .reset _ _ _ _ _
+  | .cases _ _ _ | .ifScalar _ _ _ | .jp _ _ _ _ | .jmp _ _ | .tailCall _ _ =>
+    simp [canBorrowSlot] at h
+
+#trjitt_verify_axioms canBorrowSlot_owner_live
+
+private def consumer : AnfFunDecl :=
+  { name := "consumeArr", params := [(0,.owned)]
+    body := .letVal 1 (.arraySetCow 0 (.scalar 0) (.scalar 99)) (.ret (.var 1)) }
+
+set_option maxRecDepth 16384 in
+/-- #tooth. An owned call that mutates or consumes `arr` between `arrayGet` and use
+    forces `canBorrowSlot = false`, retaining the element and preventing UAF.
+    Shadowing a live owned variable read by `rhs` moves the old owner to a fresh
+    temporary before binding `dst`, preventing both UAF and leaks. -/
+theorem tooth_borrow_and_shadow_safety :
+    let ds := [reader, consumer]
+    let afterOwnedCall := AnfExp.letVal 2 (.directCall 1 [.var 0])
+      (.letVal 3 (.directCall 0 [.var 1]) (.ret (.var 3)))
+    let shadowProj := AnfExp.letVal 0 (.projField 0 0) (.ret (.var 0))
+    let shadowRead := AnfExp.letVal 0 (.directCall 0 [.var 0]) (.ret (.var 0))
+    let hArr : RcHeap := {cells := #[.live 1 (.array [.ptr 1]), .live 1 (.ctor 0 [.scalar 42])]}
+    let hNested : RcHeap := {cells := #[.live 1 (.ctor 0 [.ptr 1]), .live 1 (.ctor 0 [.scalar 77])]}
+    let hOne : RcHeap := {cells := #[.live 1 (.ctor 0 [.scalar 55])]}
+    let caller : AnfFunDecl :=
+      { name := "c", params := [(0,.owned)]
+        body := .letVal 1 (.arrayGet 0 (.scalar 0)) afterOwnedCall }
+    let m := perceusCompileModule ⟨[reader, consumer, caller], 2⟩ true
+    canBorrowSlot ds 0 1 afterOwnedCall = false ∧
+    evalRcExp 64 m.funcs hArr {owned := [(0,.ptr 0)]} [] m.funcs[2]!.body =
+      .ok (.scalar 42, {cells := #[.free, .free], freeCount := 2, reuseHits := 1}) ∧
+    (match run shadowProj hNested with
+     | .ok (.ptr 1, hOut) => hOut.getCell 0 == .free && hOut.getCell 1 == .live 1 (.ctor 0 [.scalar 77])
+     | _ => false) = true ∧
+    run shadowRead hOne = .ok (.scalar 55, {cells := #[.free], freeCount := 1}) := by
+  refine ⟨rfl, rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms tooth_borrow_and_shadow_safety
+
+/-- #tooth. Under linear (`eraseScalarRc = false`) elaboration, passing an owned
+    known-scalar variable to both `.owned` and `.borrowed` tailCall parameters
+    demotes cleanly with matching post-call drop instead of leaking an unmatched `dup`. -/
+theorem tooth_tailCall_linear_no_unmatched_dup :
+    let callee : AnfFunDecl := { name := "g", params := [(0,.owned),(1,.borrowed)], body := .ret (.var 0) }
+    let caller : AnfFunDecl :=
+      { name := "f", params := [(0,.owned)], layout := {scalarParams := [0]}
+        body := .tailCall 0 [.var 0, .var 0] }
+    let compiled := perceusCompileDecl [callee, caller] caller (eraseScalarRc := false)
+    (match compiled.body with
+     | .dup 0 (.letVal _ (.directCall 0 [.var 0, .var 0]) (.drop 0 (.ret (.var _)))) => true
+     | _ => false) = true := rfl
+
+#trjitt_verify_axioms tooth_tailCall_linear_no_unmatched_dup
+
 end Sinter.Perceus.AnfLoopChecks

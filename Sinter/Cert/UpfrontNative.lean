@@ -31,8 +31,8 @@ theorem emitVerifiedArm64_sound (p : Kernel) :
     Arm64.frameBytes w.funcs[0]!.alloc.numSpills w.funcs[0]!.alloc.numSpill128 ≤ 4080 := by
   cases p <;> decide +kernel
 
-theorem fragment (p : Kernel) (h : p ≠ .mux) : checkIsaSimFragment p.ssa = true := by
-  cases p <;> first | contradiction | decide +kernel
+theorem fragment (p : Kernel) : checkIsaSimFragment p.ssa = true := by
+  cases p <;> decide +kernel
 
 #trjitt_verify_axioms emitVerifiedX64_sound
 #trjitt_verify_axioms emitVerifiedArm64_sound

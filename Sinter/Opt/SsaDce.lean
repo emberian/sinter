@@ -104,11 +104,84 @@ def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 →
         (inputs f s).all l.has && special l fresh p q s &&
         (s.isTerminator || check f g l k false (p+1) (q+1))
 
+def bytesEqAt (a b : ByteArray) : (n : Nat) → n ≤ a.size → n ≤ b.size → Bool
+  | 0, _, _ => true
+  | i + 1, ha, hb =>
+    a[i]'(Nat.lt_of_succ_le ha) == b[i]'(Nat.lt_of_succ_le hb) &&
+    bytesEqAt a b i (Nat.le_of_succ_le ha) (Nat.le_of_succ_le hb)
+
+private theorem bytesEqAt_refl (a : ByteArray) :
+    ∀ (n : Nat) (h : n ≤ a.size), bytesEqAt a a n h h = true
+  | 0, _ => rfl
+  | i + 1, h => by simp [bytesEqAt, bytesEqAt_refl a i (Nat.le_of_succ_le h)]
+
+private theorem bytesEqAt_get {a b : ByteArray} :
+    ∀ {n : Nat} {ha : n ≤ a.size} {hb : n ≤ b.size},
+      bytesEqAt a b n ha hb = true → ∀ (i : Nat) (hi : i < n),
+        a[i]'(Nat.lt_of_lt_of_le hi ha) = b[i]'(Nat.lt_of_lt_of_le hi hb)
+  | 0, _, _, _, _, hi => absurd hi (Nat.not_lt_zero _)
+  | n + 1, ha, hb, h, i, hi => by
+    simp only [bytesEqAt, Bool.and_eq_true, beq_iff_eq] at h
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hi) with hlt | rfl
+    · exact bytesEqAt_get h.2 i hlt
+    · exact h.1
+
+/-- Zero-allocation byte-array equality with O(1) pointer-identity fast path. -/
+def byteArrayEq (a b : ByteArray) : Bool :=
+  withPtrEq a b (fun _ =>
+    if h : a.size = b.size then bytesEqAt a b a.size (Nat.le_refl _) (h ▸ Nat.le_refl _) else false) (by
+    rintro rfl
+    simp [bytesEqAt_refl])
+
+theorem byteArrayEq_refl (a : ByteArray) : byteArrayEq a a = true := by
+  unfold byteArrayEq withPtrEq
+  simp [bytesEqAt_refl]
+
+theorem byteArrayEq_eq {a b : ByteArray} (h : byteArrayEq a b = true) : a = b := by
+  unfold byteArrayEq withPtrEq at h
+  split at h
+  · rename_i hsz
+    cases a with | mk da =>
+    cases b with | mk db =>
+    congr 1
+    apply Array.ext hsz
+    intro i ha hb
+    exact bytesEqAt_get h i ha
+  · contradiction
+
+/-- Exact procedure equality with O(1) pointer-identity fast path for unchanged functions. -/
+def exactFuncEq (f g : SinterFunc) : Bool :=
+  withPtrEq f g (fun _ =>
+    f.name == g.name && f.numRegs == g.numRegs && f.arity == g.arity &&
+    f.retTy == g.retTy && f.numOps == g.numOps &&
+    byteArrayEq f.opsSlab g.opsSlab && byteArrayEq f.argsSlab g.argsSlab &&
+    f.blocks == g.blocks && f.regTypes == g.regTypes) (by
+    rintro rfl
+    simp [byteArrayEq_refl])
+
+theorem exactFuncEq_refl (f : SinterFunc) : exactFuncEq f f = true := by
+  unfold exactFuncEq withPtrEq
+  simp [byteArrayEq_refl]
+
+theorem exactFuncEq_eq {f g : SinterFunc} (h : exactFuncEq f g = true) : f = g := by
+  unfold exactFuncEq withPtrEq at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hn, hr⟩, ha⟩, hrt⟩, ho⟩, hops⟩, hargs⟩, hb⟩, ht⟩ := h
+  have eops := byteArrayEq_eq hops
+  have eargs := byteArrayEq_eq hargs
+  cases f; cases g
+  simp only at hn hr ha hrt ho eops eargs hb ht
+  subst hn hr ha hrt ho eops eargs hb ht
+  rfl
+
 /-- An identical slab with every register live needs no per-PC decode.
     Check the actual bytes, not a hash, and keep the ordinary replay for
     any function which may have removed an instruction. -/
 def identityCode (f g : SinterFunc) : Bool :=
-  f.numOps == g.numOps && f.opsSlab.data.toList == g.opsSlab.data.toList
+  f.numOps == g.numOps && byteArrayEq f.opsSlab g.opsSlab
+
+def effectiveLive (f g : SinterFunc) : Live :=
+  if exactFuncEq f g then ⟨true,0⟩ else liveness f
 
 def cursor (f g : SinterFunc) (l : Live) (k : Nat) (fresh : Bool) (p q : UInt32) : Bool :=
   ((l.pin && identityCode f g) && k != 0 && p == q) || check f g l k fresh p q
@@ -123,11 +196,7 @@ theorem fromCheck {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q : 
 theorem sameSlab {f g : SinterFunc} (h : identityCode f g = true) :
     f.getSlot? = g.getSlot? := by
   simp only [identityCode,Bool.and_eq_true,beq_iff_eq] at h
-  have e : f.opsSlab = g.opsSlab := by
-    cases ef : f.opsSlab; cases eg : g.opsSlab
-    have := h.2
-    simp [ef,eg] at this
-    simp [this]
+  have e : f.opsSlab = g.opsSlab := byteArrayEq_eq h.2
   funext x
   simp only [SinterFunc.getSlot?,e,h.1]
 
@@ -166,7 +235,8 @@ def layoutOk (f g : SinterFunc) : Bool :=
     (f.blocks.toList.zip g.blocks.toList).all (fun (x,y) => x.tokParam == y.tokParam)
 
 def checkFn (f g : SinterFunc) : Bool :=
-  (layoutOk f g && f.numRegs == g.numRegs) && f.argsSlab.data.toList == g.argsSlab.data.toList &&
+  exactFuncEq f g ||
+  ((layoutOk f g && f.numRegs == g.numRegs) && byteArrayEq f.argsSlab g.argsSlab &&
   f.blocks.size == g.blocks.size &&
   let l := liveness f
   let fast := l.pin && identityCode f g
@@ -180,7 +250,7 @@ def checkFn (f g : SinterFunc) : Bool :=
           ((fast && k != 0 && x.startOp == y.startOp) ||
             check f g l k (b == 0) x.startOp y.startOp)
       else false
-    else false
+    else false)
 
 end Dce
 
@@ -188,7 +258,7 @@ def eliminateDeadPureSlots (m : SinterModule) : SinterModule :=
   { m with funcs := m.funcs.map Dce.compact }
 
 def checkDceSound (m n : SinterModule) : Bool :=
-  (m.rodata.data.toList == n.rodata.data.toList && checkModuleWf m) && checkModuleWf n && m.entryFunc == n.entryFunc &&
+  (Dce.byteArrayEq m.rodata n.rodata && checkModuleWf m) && checkModuleWf n && m.entryFunc == n.entryFunc &&
   m.funcs.size == n.funcs.size &&
   (List.range m.funcs.size).all fun i =>
     if hm : i < m.funcs.size then
@@ -319,34 +389,46 @@ variable {m n : SinterModule} {i b : UInt16} {f g : SinterFunc}
 theorem Pair.info (h : Pair m n i f g) :
     f.numRegs = g.numRegs ∧ f.blocks.size = g.blocks.size ∧ f.getArgs = g.getArgs := by
   have a := h.ok
-  simp only [checkFn,Bool.and_eq_true,beq_iff_eq] at a
-  refine ⟨a.1.1.1.2,a.1.2,?_⟩
-  have e : f.argsSlab = g.argsSlab := by
-    cases ef : f.argsSlab; cases eg : g.argsSlab
-    have := a.1.1.2
-    simp [ef,eg] at this
-    simp [this]
-  funext x y
-  simp only [SinterFunc.getArgs,e]
+  unfold checkFn at a
+  rcases Bool.or_eq_true_iff.mp a with heq | a
+  · cases exactFuncEq_eq heq
+    exact ⟨rfl, rfl, rfl⟩
+  · simp only [Bool.and_eq_true, beq_iff_eq] at a
+    refine ⟨a.1.1.1.2, a.1.2, ?_⟩
+    have e : f.argsSlab = g.argsSlab := byteArrayEq_eq a.1.1.2
+    funext x y
+    simp only [SinterFunc.getArgs, e]
 
 theorem Pair.block (h : Pair m n i f g) {j : Nat}
     (hf : j < f.blocks.size) (hg : j < g.blocks.size) :
     f.blocks[j].paramsOff = g.blocks[j].paramsOff ∧
     f.blocks[j].paramsCnt = g.blocks[j].paramsCnt ∧
-    ∃ k, cursor f g (liveness f) k (j == 0) f.blocks[j].startOp g.blocks[j].startOp = true := by
+    ∃ k, cursor f g (effectiveLive f g) k (j == 0) f.blocks[j].startOp g.blocks[j].startOp = true := by
   have a := h.ok
-  simp only [checkFn,Bool.and_eq_true,List.all_eq_true] at a
-  have hb := a.2 j (List.mem_range.mpr hf)
-  simp only [hf,hg,↓reduceDIte,Bool.and_eq_true,beq_iff_eq] at hb
-  exact ⟨hb.1.1,hb.1.2,_,hb.2⟩
+  unfold checkFn at a
+  rcases Bool.or_eq_true_iff.mp a with heq | a
+  · have hfg := exactFuncEq_eq heq
+    subst hfg
+    refine ⟨rfl, rfl, 1, ?_⟩
+    simp [cursor, effectiveLive, heq, identityCode, byteArrayEq_refl]
+  · by_cases heq : exactFuncEq f g = true
+    · have hfg := exactFuncEq_eq heq
+      subst hfg
+      refine ⟨rfl, rfl, 1, ?_⟩
+      simp [cursor, effectiveLive, heq, identityCode, byteArrayEq_refl]
+    · simp only [Bool.and_eq_true, List.all_eq_true] at a
+      have hb := a.2 j (List.mem_range.mpr hf)
+      simp only [hf, hg, ↓reduceDIte, Bool.and_eq_true, beq_iff_eq] at hb
+      refine ⟨hb.1.1, hb.1.2, f.blocks[j].endOp.toNat - f.blocks[j].startOp.toNat, ?_⟩
+      simpa [cursor, effectiveLive, heq] using hb.2
 
 inductive Stack (m n : SinterModule) : List CallFrame → List CallFrame → Prop
   | nil : Stack m n [] []
   | push {i b : UInt16} {f g : SinterFunc} {k : Nat} {p q : UInt32} {r s u v : Words}
       {d : VReg} {xs ys : List CallFrame}
       (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
-      (valid : cursor f g (liveness f) k false p q = true)
-      (lo : Same (liveness f) r s) (hi : Upper (liveness f) r.size u v)
+      (valid : cursor f g (effectiveLive f g) k false p q = true)
+      (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v)
       (tail : Stack m n xs ys) :
       Stack m n (⟨i,b,p,d,r,u⟩ :: xs) (⟨i,b,q,d,s,v⟩ :: ys)
 
@@ -359,8 +441,8 @@ inductive Related (m n : SinterModule) : Nat → ExecState → ExecState → Pro
       {p q : UInt32} {r s u v : Words} {xs ys : List CallFrame}
       {a : Strict.Memory} {sn : List ObserveSnap}
       (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
-      (valid : cursor f g (liveness f) k fresh p q = true)
-      (lo : Same (liveness f) r s) (hi : Upper (liveness f) r.size u v)
+      (valid : cursor f g (effectiveLive f g) k fresh p q = true)
+      (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v)
       (eq : fresh = true → r = s) (stk : Stack m n xs ys) :
       Related m n k (atPC i b p r u xs a sn) (atPC i b q s v ys a sn)
 
@@ -391,8 +473,8 @@ theorem map_eq (lo : Same l r s) (hi : Upper l r.size u v)
    List.map_congr_left fun x hx => hi.read x (h x hx)⟩
 
 theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
-    (lo : Same (liveness f) r s) (hi : Upper (liveness f) r.size u v)
-    (stk : Stack m n xs ys) (ok : ((liveness f).pin || b.toNat != 0) = true)
+    (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v)
+    (stk : Stack m n xs ys) (ok : ((effectiveLive f g).pin || b.toNat != 0) = true)
     (ds : List VReg) (vs ws : List UInt64) (a : Strict.Memory) (sn : List ObserveSnap) :
     ∃ j, Related m n j
       (atPC i b f.blocks[b.toNat].startOp (bindParams r ds vs) (bindParamsHi r.size u ds ws) xs a sn)
@@ -405,10 +487,10 @@ theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.to
 
 
 theorem jumpMove (pair : Pair m n i f g)
-    (lo : Same (liveness f) r s) (hi : Upper (liveness f) r.size u v) (stk : Stack m n xs ys)
+    (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v) (stk : Stack m n xs ys)
     (k : Nat) (t : ExecState) (a : Strict.Memory) (sn : List ObserveSnap)
-    (b o : UInt16) (c : UInt8) (ok : ((liveness f).pin || b.toNat != 0) = true)
-    (reads : ∀ x ∈ (f.getArgs o c).getD [], (liveness f).has x = true) :
+    (b o : UInt16) (c : UInt8) (ok : ((effectiveLive f g).pin || b.toNat != 0) = true)
+    (reads : ∀ x ∈ (f.getArgs o c).getD [], (effectiveLive f g).has x = true) :
     Move m n k t
       (if h : b.toNat < f.blocks.size then
         let z := f.blocks[b.toNat]
@@ -455,8 +537,8 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
       exact .stuck
     simp only [stepState,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs]
     rcases mv with ⟨dead,cont⟩|⟨ho,reads,spec,j,more⟩
-    · have skip (d : VReg) (hd : (liveness f).has d = false) (x : UInt64) {w : Words}
-          (hw : Upper (liveness f) r.size w v) :
+    · have skip (d : VReg) (hd : (effectiveLive f g).has d = false) (x : UInt64) {w : Words}
+          (hw : Upper (effectiveLive f g) r.size w v) :
           Related m n k (atPC i b (p+1) (wrReg r d x) w xs a sn) (atPC i b q s v ys a sn) :=
         .mk pair hf hg cont (lo.skip hd x) (by rw [size_wr]; exact hw) (by simp) stk
       cases sl <;> simp only [dropSlot,removable,Option.any,Bool.not_eq_true'] at dead <;>
@@ -474,15 +556,15 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
             simp [hv]) _ _ ha |>.elim
         · exact .skip (skip _ dead _ hi)
     · rw [ho]
-      have advance (cont : cursor f g (liveness f) j false (p+1) (q+1) = true)
+      have advance (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
           {r' s' u' v' : Words} {a' : Strict.Memory} {sn' : List ObserveSnap}
-          (hl : Same (liveness f) r' s') (hh : Upper (liveness f) r'.size u' v') :
+          (hl : Same (effectiveLive f g) r' s') (hh : Upper (effectiveLive f g) r'.size u' v') :
           Move m n k (atPC i b q s v ys a sn)
             (some (.next (atPC i b (p+1) r' u' xs a' sn')))
             (some (.next (atPC i b (q+1) s' v' ys a' sn'))) :=
         .next (.mk pair hf hg cont hl hh (by simp) stk)
-      have write (cont : cursor f g (liveness f) j false (p+1) (q+1) = true)
-          (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (liveness f) r.size u' v') :
+      have write (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
+          (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (effectiveLive f g) r.size u' v') :
           Move m n k (atPC i b q s v ys a sn)
             (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a sn)))
             (some (.next (atPC i b (q+1) (wrReg s d z) v' ys a sn))) :=

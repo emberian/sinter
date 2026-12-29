@@ -1,9 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.UnboxContify
-import Sinter.Perceus.TailModMonoid
+import Sinter.Perceus.SpecConstr
+import Sinter.Perceus.Uplift
 
 /-!
-After erasure, specialize call patterns and forward unboxed constructor
+After erasure, specialize recursive calls and joins before the existing
+dictionary and closure specializer. Forward unboxed constructor
 fields before overflow packing. Contification preserves procedure indices
 so the same remapped exports work after either bundle strategy.
 -/
@@ -32,6 +33,8 @@ private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l 
     retain original function indices for all exports and skipped code. -/
 def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
+  -- Match complete list producers before specialization changes their arities.
+  let m := specConstr (upliftLists m)
   let roots := m.entryFunc :: exports.map Prod.snd
   match together? m exports roots l with
   | some (out, names) => (tailModMonoid (UnboxContify.unboxContify out), names)
@@ -39,7 +42,7 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
 
 /-- The first component is precisely the pre-packing pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := tailModMonoid (UnboxContify.unboxContify (optimizeAnf m l))
+  let opt := tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l))
   (opt, perceusCompileModule (packOverflowArityModule opt))
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
@@ -51,7 +54,9 @@ example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scala
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
-  (UnboxContify.optimize_unboxContify_sound m l xs v).trans (tailModMonoid_sound _ xs v)
+  (upliftLists_sound m xs v).trans <|
+    (specConstr_sound (upliftLists m) xs v).trans <|
+      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans (tailModMonoid_sound _ xs v)
 
 #trjitt_verify_axioms compileAnf_pure_sound
 

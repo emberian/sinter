@@ -101,4 +101,95 @@ theorem tooth_crossTag : recycle 9 && recycle 8 := by decide +kernel
 #trjitt_verify_axioms saturated
 #trjitt_verify_axioms tooth_crossTag
 
+/-- #tooth. Duplicate binder `[2, 2]` in `reset` must still store slot 0 when
+    reusing `[.var 2, .var 2]` (not leave old slot 0 intact!). -/
+private def dupBinderReuse : Bool :=
+  let d : AnfFunDecl := {
+    name := "dupBinder", params := []
+    body := .letVal 0 (.ctorBox 9 [.scalar 5, .scalar 7])
+      (.reset 1 0 2 [2, 2]
+        (.letVal 4 (.reuseCtor 1 9 [.var 2, .var 2]) (.ret (.var 4)))) }
+  let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
+  checkModuleWf m &&
+    match evalModulePredecoded 1200 m [] (mkFreshHeapArenas 1024 64) with
+    | some (p, h :: _) =>
+      word h 24 == 1 && word h 32 == 1 &&
+      word h p.toNat == packSplitObjHdr 1 9 2 0 &&
+      word h (p.toNat + 8) == tagScalar 7 &&
+      word h (p.toNat + 16) == tagScalar 7
+    | _ => false
+
+/-- #tooth. Cross-split `(scan=2, raw=0) -> (scan=1, raw=1)` reuse updates the
+    split header and writes the unboxed raw field without corrupting slot 0. -/
+private def crossSplitReuse : Bool :=
+  let d : AnfFunDecl := {
+    name := "crossSplit", params := []
+    layout := { rawCounts := [(4, 1)] }
+    body := .letVal 0 (.ctorBox 9 [.scalar 5, .scalar 7])
+      (.reset 1 0 2 [2, 3]
+        (.letVal 4 (.reuseCtor 1 9 [.var 2, .scalar 19]) (.ret (.var 4)))) }
+  let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
+  checkModuleWf m &&
+    match evalModulePredecoded 1200 m [] (mkFreshHeapArenas 1024 64) with
+    | some (p, h :: _) =>
+      word h 24 == 1 && word h 32 == 1 &&
+      word h p.toNat == packSplitObjHdr 1 9 1 1 &&
+      word h (p.toNat + 8) == tagScalar 5 &&
+      word h (p.toNat + 16) == 19
+    | _ => false
+
+/-- #tooth. Saturated `__sinter_apply_2` with mixed `.owned`/`.borrowed` params,
+    shared (`rc == 2`) vs unique (`rc == 1`) closure with boxed capture, plus
+    over-application (`ncap + 2 > arity`) and under-application (`ncap + 2 < arity`). -/
+private def multiPapMixedAndOverUnder : Bool :=
+  let mix3 : AnfFunDecl := {
+    name := "mix3", params := [(0, .owned), (1, .borrowed), (2, .owned)]
+    body := .cases 0 [.mk 0 false [10]
+      (.cases 1 [.mk 0 false [11]
+        (.letVal 12 (.prim .add (.var 10) (.var 11))
+          (.letVal 13 (.prim .add (.var 12) (.var 2)) (.ret (.var 13))))] none)] none }
+  let mkAdd : AnfFunDecl := {
+    name := "mkAdd", params := [(0, .owned)]
+    body := .letVal 1 (.mkPap 2 2 [.var 0]) (.ret (.var 1)) }
+  let add2 : AnfFunDecl := {
+    name := "add2", params := [(0, .owned), (1, .owned)]
+    body := .letVal 2 (.prim .add (.var 0) (.var 1)) (.ret (.var 2)) }
+  let entry : AnfFunDecl := {
+    name := "entry", params := []
+    body :=
+      .letVal 0 (.ctorBox 0 [.scalar 10])
+      (.letVal 1 (.ctorBox 0 [.scalar 20])
+      (.letVal 2 (.mkPap 0 3 [.var 0])
+      -- Shared (`rc == 2`) then unique (`rc == 1`) `__sinter_apply_2` with borrowed arg `1`
+      (.letVal 3 (.applyN (.var 2) [.var 1, .scalar 5])
+      (.letVal 4 (.applyN (.var 2) [.var 1, .scalar 7])
+      -- Over-application through `__sinter_apply_2` (`arity = 1`, supplied = 2)
+      (.letVal 5 (.mkPap 1 1 [])
+      (.letVal 6 (.applyN (.var 5) [.var 3, .var 4])
+      -- Under-application through `__sinter_apply_2` (`arity = 3`, supplied = 2 -> PAP, then 1)
+      (.letVal 7 (.ctorBox 0 [.scalar 3])
+      (.letVal 8 (.ctorBox 0 [.scalar 4])
+      (.letVal 9 (.mkPap 0 3 [])
+      (.letVal 10 (.applyN (.var 9) [.var 7, .var 8])
+      (.letVal 11 (.applyN (.var 10) [.scalar 1])
+      (.letVal 12 (.prim .add (.var 6) (.var 11)) (.ret (.var 12)))))))))))))) }
+  let m := lowerAnfToSinterModule (perceusCompileModule ⟨[mix3, mkAdd, add2, entry], 3⟩) runtimeFuncs
+  checkModuleWf m &&
+    match evalModulePredecoded 5000 m [] (mkFreshHeapArenas 2048 128) with
+    | some (rv, _) => rv == tagScalar ((10 + 20 + 5) + (10 + 20 + 7) + (3 + 4 + 1))
+    | _ => false
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 8000000 in
+theorem tooth_reuse_dup_and_split :
+    dupBinderReuse = true ∧ crossSplitReuse = true := by decide +kernel
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 12000000 in
+theorem tooth_multi_pap_mixed_over_under :
+    multiPapMixedAndOverUnder = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_reuse_dup_and_split
+#trjitt_verify_axioms tooth_multi_pap_mixed_over_under
+
 end Sinter.Perceus.DispatchTests

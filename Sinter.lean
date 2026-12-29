@@ -77,6 +77,18 @@ import Sinter.Ui.ComputeRaster
 import Sinter.Vat.CompiledVatKernel
 import Sinter.Gpu.VulkanHostApi
 import Sinter.Cert.MultiBlockIsaRefinement
+import Sinter.Splice.Contract
+import Sinter.Splice.Witness
+import Sinter.Towers.CompCertSkew
+import Sinter.Towers.SlackAndLinearity
+import Sinter.Towers.CompilerStack
+import Sinter.Towers.TeleportMigration
+import Sinter.Perceus.SpecConstrTest
+import Sinter.Perceus.UpliftTest
+import Sinter.Backend.WasmEmit
+import Sinter.Cert.UpfrontGeneralAnfSim
+import Sinter.Gpu.SpirvAtomics
+import Sinter.Gpu.VulkanModel
 
 /-!
 # Sinter: Self-Certified Zero-C Native Compiler, Hybrid `Perceus + Incinerator` Runtime & Capability-Vat Engine

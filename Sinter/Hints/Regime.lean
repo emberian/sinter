@@ -541,6 +541,7 @@ def prefer (pool : List UInt8) (hot hotAcross : List VReg) (p : AllocPlan) (r : 
   | _ => return p
   let donor := pool.find? fun g =>
     !hot.any (fun i => p.locOf i == .physGpr g) &&
+      !hotAcross.any (fun i => p.locOf i == .physGpr g) &&
       (!(isSpill old) || p.locs.toList.contains (.physGpr g))
   match donor with
   | some g => return exchange p old g
@@ -657,6 +658,13 @@ theorem tooth_spill128 :
       .error ⟨"vector",.reg 0,.spill 0 (.spill128 0)⟩ :=
   ⟨rfl,rfl⟩
 
+/-- #tooth A donor caller-save register already holding a value live across
+    a hot call must not be swapped with a cold-crossing value. -/
+theorem tooth_cold_prefer_protects_hotAcross :
+    let p : AllocPlan := { locs := #[.physGpr 1, .physGpr 0], numPhysUsed := 2, numSpills := 0, liveAtObs := [] }
+    prefer [0] [0] [1] p 0 = p := rfl
+
+#trjitt_verify_axioms tooth_cold_prefer_protects_hotAcross
 #trjitt_verify_axioms tooth_spill128
 #trjitt_verify_axioms cold_changes_placement
 #trjitt_verify_axioms tooth_spill

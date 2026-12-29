@@ -75,7 +75,7 @@ inductive BuiltinPrim where
   | u8OfNat | u16OfNat | u32OfNat | u64OfNat
   | u64Add | u64Sub | u64Mul | u64Div | u64Mod
   | u64And | u64Or | u64Xor | u64Shl | u64Shr | u64Beq | u64Ult | u64Ule
-  | u32Add | u32Sub | u32Mul | u32And | u32Or | u32Xor
+  | u32Add | u32Sub | u32Mul | u32Div | u32Mod | u32And | u32Or | u32Xor
   | u32Shl | u32Shr | toNat | wordNeg | wordNot | u32Neg | u32Not
   | intNegSucc | intAbs | intLt | intLe | intTDiv | intTMod | intEDiv | intEMod
   | arrayReserve | arrayReplicate | arraySwap
@@ -134,8 +134,8 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   else if s == "UInt32.land" then some .u32And
   else if s == "UInt32.lor" then some .u32Or
   else if s == "UInt32.xor" then some .u32Xor
-  else if s == "UInt32.div" then some .u64Div
-  else if s == "UInt32.mod" then some .u64Mod
+  else if s == "UInt32.div" then some .u32Div
+  else if s == "UInt32.mod" then some .u32Mod
   else if s == "UInt32.decLt" || s == "UInt32.ult" then some .u64Ult
   else if s == "UInt32.decLe" || s == "UInt32.ule" then some .u64Ule
   else if s == "UInt32.decEq" || s == "UInt32.beq" then some .u64Beq
@@ -216,8 +216,8 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
     | "lean_uint32_add" => some .u32Add
     | "lean_uint32_sub" => some .u32Sub
     | "lean_uint32_mul" => some .u32Mul
-    | "lean_uint32_div" => some .u64Div
-    | "lean_uint32_mod" => some .u64Mod
+    | "lean_uint32_div" => some .u32Div
+    | "lean_uint32_mod" => some .u32Mod
     | "lean_uint32_land" => some .u32And
     | "lean_uint32_lor" => some .u32Or
     | "lean_uint32_xor" => some .u32Xor
@@ -289,15 +289,18 @@ def extractHeadConst? : KExpr → Option KName
     | .const nm _ => some nm
     | _           => none
 
-/-- Collect all constant names referenced in a `KExpr`. -/
-def exprUsedConsts : KExpr → List KName
-  | .bvar _ | .fvar _ | .sort _ | .lit _ => []
-  | .const nm _     => [nm]
-  | .app f a        => exprUsedConsts f ++ exprUsedConsts a
-  | .lam _ t b      => exprUsedConsts t ++ exprUsedConsts b
-  | .forallE _ t b  => exprUsedConsts t ++ exprUsedConsts b
-  | .letE _ t v b   => exprUsedConsts t ++ exprUsedConsts v ++ exprUsedConsts b
-  | .proj _ _ e     => exprUsedConsts e
+private def exprUsedConstsAcc (acc : List KName) : KExpr → List KName
+  | .bvar _ | .fvar _ | .sort _ | .lit _ => acc
+  | .const nm _     => nm :: acc
+  | .app f a        => exprUsedConstsAcc (exprUsedConstsAcc acc a) f
+  | .lam _ t b      => exprUsedConstsAcc (exprUsedConstsAcc acc b) t
+  | .forallE _ t b  => exprUsedConstsAcc (exprUsedConstsAcc acc b) t
+  | .letE _ t v b   => exprUsedConstsAcc (exprUsedConstsAcc (exprUsedConstsAcc acc b) v) t
+  | .proj _ _ e     => exprUsedConstsAcc acc e
+
+/-- Collect all constant names referenced in a `KExpr` in linear time. -/
+def exprUsedConsts (e : KExpr) : List KName :=
+  exprUsedConstsAcc [] e
 
 /-- Standard foundational `Prop` axioms allowed inside propositional equality proofs (`propext`,
     `Quot.sound`), whereas `Classical.choice` or any custom `axiomDecl` is forbidden from
@@ -321,34 +324,52 @@ def isBuiltinPreludeConst (c : KName) : Bool :=
     s == "Acc" || s == "Acc.intro" || s == "Acc.rec" || s == "Acc.ndrec" || s == "Acc.recOn" ||
     s == "Quot" || s == "Quot.mk" || s == "Quot.lift" || s == "Quot.ind"
 
-def checkProofConeAxiomFree : Nat → KEnv → List KName → List KName → Bool
+private inductive SeenNames where
+  | small (xs : List KName)
+  | large (m : Std.HashMap KName Unit)
+
+private def SeenNames.contains : SeenNames → KName → Bool
+  | .small xs, k => xs.contains k
+  | .large m, k => m.contains k
+
+private def SeenNames.insert : SeenNames → KName → SeenNames
+  | .small xs, k =>
+    if xs.length < 16 then .small (k :: xs)
+    else .large (xs.foldl (fun m n => m.insert n ()) ({} : Std.HashMap KName Unit) |>.insert k ())
+  | .large m, k => .large (m.insert k ())
+
+private def checkProofConeAux : Nat → CompileEnv → SeenNames → List KName → Bool
   | 0, _, _, _ => false
   | _, _, _, [] => true
   | fuel + 1, env, seen, c :: rest =>
     if seen.contains c then
-      checkProofConeAxiomFree fuel env seen rest
+      checkProofConeAux fuel env seen rest
     else
-      let seen' := c :: seen
+      let seen' := seen.insert c
       match env.findDecl? c with
       | none =>
         if isBuiltinPreludeConst c then
-          checkProofConeAxiomFree fuel env seen' rest
+          checkProofConeAux fuel env seen' rest
         else false
       | some (.axiomDecl nm _ _) =>
-        isPermittedPropAxiom nm && checkProofConeAxiomFree fuel env seen' rest
+        isPermittedPropAxiom nm && checkProofConeAux fuel env seen' rest
       | some (.opaqueDecl _ _ _ none) => false
       | some (.opaqueDecl _ _ ty (some v)) =>
-        checkProofConeAxiomFree fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
+        checkProofConeAux fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
       | some (.defn _ _ ty v _) =>
-        checkProofConeAxiomFree fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
+        checkProofConeAux fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
       | some (.thm _ _ ty v) =>
-        checkProofConeAxiomFree fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
+        checkProofConeAux fuel env seen' (exprUsedConsts ty ++ exprUsedConsts v ++ rest)
       | some (.indBlock ..) | some (.auxRec ..) | some (.quotDecl ..) =>
-        checkProofConeAxiomFree fuel env seen' rest
+        checkProofConeAux fuel env seen' rest
+
+def checkProofConeAxiomFree (fuel : Nat) (env : KEnv) (seen : List KName) (todo : List KName) : Bool :=
+  let view : CompileEnv := if env.decls.length > 16 then CompileEnv.indexed env else env
+  checkProofConeAux fuel view (.small seen) todo
 
 /-- Recover the universe telescope of the particular constant, including
     members of an inductive block. Only monomorphic builtins can omit it. -/
-private def csimpLevelParams? (env : KEnv) (nm : KName) : Option (List KName) :=
+private def csimpLevelParamsWith? (env : CompileEnv) (nm : KName) : Option (List KName) :=
   match env.findDecl? nm with
   | some (.defn _ ps ..) | some (.thm _ ps ..) | some (.opaqueDecl _ ps ..)
   | some (.axiomDecl _ ps ..) | some (.quotDecl _ ps ..) => some ps
@@ -363,15 +384,13 @@ private def csimpLevelParams? (env : KEnv) (nm : KName) : Option (List KName) :=
     | none | some .arrayEmpty | some .arrayPush | some .arrayGet | some .arraySet | some .arraySize => none
     | some _ => some []
 
-/-- A global rewrite needs an unconditional theorem `@Eq α src target` on
-    bare constants, generic in exactly the declared universes. Check the
-    proof's dependency cone after validating the statement. -/
-def verifyCsimpRule (env : KEnv) (rule : KCsimpRule) : Except EraseError (KName × KName) := do
-  let some srcParams := csimpLevelParams? env rule.srcConst |
+private def verifyCsimpRuleWith (view : CompileEnv) (fuel : Nat) (rule : KCsimpRule) :
+    Except EraseError (KName × KName) := do
+  let some srcParams := csimpLevelParamsWith? view rule.srcConst |
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "source constant not declared")
-  let some dstParams := csimpLevelParams? env rule.targetConst |
+  let some dstParams := csimpLevelParamsWith? view rule.targetConst |
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "target constant not declared")
-  match env.findDecl? rule.proofThm with
+  match view.findDecl? rule.proofThm with
   | none =>
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "proof theorem missing from environment")
   | some (.axiomDecl ..) =>
@@ -390,7 +409,7 @@ def verifyCsimpRule (env : KEnv) (rule : KCsimpRule) : Except EraseError (KName 
             us != thmParams.map KLevel.param then
           throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm
             "expected matching universe parameters and generic instantiations")
-        if !checkProofConeAxiomFree 256 env [] (exprUsedConsts thmTy ++ exprUsedConsts thmVal) then
+        if !checkProofConeAux fuel view (.small []) (exprUsedConsts thmTy ++ exprUsedConsts thmVal) then
           throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm
             "proof cone depends on unpermitted axiom or bodyless opaque")
         return (rule.srcConst, rule.targetConst)
@@ -401,8 +420,19 @@ def verifyCsimpRule (env : KEnv) (rule : KCsimpRule) : Except EraseError (KName 
   | some _ =>
     throw (.unprovedCsimp rule.srcConst rule.targetConst rule.proofThm "proof entry is not a theorem declaration")
 
+/-- A global rewrite needs an unconditional theorem `@Eq α src target` on
+    bare constants, generic in exactly the declared universes. Check the
+    proof's dependency cone after validating the statement. -/
+def verifyCsimpRule (env : KEnv) (rule : KCsimpRule) : Except EraseError (KName × KName) :=
+  let view : CompileEnv := if env.decls.length > 16 then CompileEnv.indexed env else env
+  verifyCsimpRuleWith view (Nat.max 4096 (env.decls.length * 2 + 256)) rule
+
 def verifyAllCsimps (env : KEnv) : Except EraseError (List (KName × KName)) :=
-  env.csimpRules.mapM (verifyCsimpRule env)
+  if env.csimpRules.isEmpty then .ok []
+  else
+    let view : CompileEnv := if env.decls.length > 16 then CompileEnv.indexed env else env
+    let fuel := Nat.max 4096 (env.decls.length * 2 + 256)
+    env.csimpRules.mapM (verifyCsimpRuleWith view fuel)
 
 /-! ## 3. Quantitative `Sort 0` (`Prop`) & `.zero`-Quantity Type-Parameter Classifier -/
 
@@ -574,6 +604,7 @@ structure CompiledFnEntry where
   eraseMask : List Bool
   compArity : Nat
   staticArgs : List (Nat × KExpr) := []
+  declTy    : KExpr := .sort .zero
   deriving Repr, Inhabited
 
 /-- Local variable binding during `KExpr → ANF-Perceus` translation (innermost de Bruijn `0` at head):
@@ -619,6 +650,7 @@ structure EraseSt where
   allowPartial : Bool := false
   operational : OpLookup := {}
   containsPartialDefs : Bool := false
+  varTypes   : List (AnfVar × KExpr) := []
 
 /-- Iota-strict state+error monad (`0` `StateT` $2^N$ beta-duplication in kernel WHNF!). -/
 structure EraseM (α : Type) where
@@ -628,8 +660,8 @@ instance : Monad EraseM where
   pure a := ⟨fun s => .ok (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) =>
-      (f a).run ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩
+    | .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used, vt⟩) =>
+      (f a).run ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used, vt⟩
     | .error err => .error err⟩
 
 instance : MonadStateOf EraseSt EraseM where
@@ -637,7 +669,7 @@ instance : MonadStateOf EraseSt EraseM where
   set s' := ⟨fun _ => .ok ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩) => .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used⟩)⟩
+    | (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used, vt⟩) => .ok (a, ⟨rt, env, cm, ft, of, nv, ns, ly, ap, ops, used, vt⟩)⟩
 
 instance : MonadExceptOf EraseError EraseM where
   throw err := ⟨fun _ => .error err⟩
@@ -862,6 +894,8 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     bindRhs (.prim .sub64 a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
   | .u32Mul, [a, b] =>
     bindRhs (.prim .mul a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
+  | .u32Div, [a, b] => bindRhs (.prim .div a b) k
+  | .u32Mod, [a, b] => bindRhs (.prim .mod a b) k
   | .u32And, [a, b] =>
     bindRhs (.prim .bitAnd a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
   | .u32Or,  [a, b] =>
@@ -910,6 +944,116 @@ def arrayDefault? (env : CompileEnv) (elem inst : KExpr) : Option UInt64 := do
     extractHeadConst? elem == some cv.induct)
   return cv.cidx.toUInt64
 
+/-- Box a full-width 64-bit word (`UInt64`, `USize`, `Int`, `Float`) into a 1-raw-field
+    unscanned cell when crossing into a polymorphic/generic scanned slot (such as `Option`,
+    `Except`, `List`, `Prod`, polymorphic constructors, polymorphic calls, or `mkPap` captures)
+    so bit 63 is never truncated by scalar tagging and Perceus RC never scans raw bits as pointers. -/
+private def boxWideWord (ty : KExpr) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  if !fullWord ty then return ← k a
+  let dst ← freshVar
+  modify fun s => { s with layout := { s.layout with rawCounts := (dst, 1) :: s.layout.rawCounts } }
+  let body ← k (.var dst)
+  return .letVal dst (.ctorBox 0 [a]) body
+
+/-- Unbox a full-width 64-bit word from a 1-raw-field cell when crossing from a polymorphic/generic
+    scanned slot back to a monomorphic `fullWord` type. -/
+private def unboxWideWord (ty : KExpr) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  if !fullWord ty then return ← k a
+  atomToVar a fun bv => do
+    let dst ← freshVar
+    markField dst ty
+    return .letVal dst (.projField bv 0) (← k (.var dst))
+
+private def boxWideWords : List (KExpr × AnfAtom) → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | [], k => k []
+  | (ty, a) :: rest, k =>
+    boxWideWord ty a fun a' =>
+      boxWideWords rest fun as' => k (a' :: as')
+
+private def unboxWideVars : List (KExpr × AnfVar) → (List AnfVar → EraseM AnfExp) → EraseM AnfExp
+  | [], k => k []
+  | (ty, v) :: rest, k =>
+    if !fullWord ty then
+      unboxWideVars rest fun vs => k (v :: vs)
+    else do
+      let dst ← freshVar
+      markField dst ty
+      let tail ← unboxWideVars rest fun vs => k (dst :: vs)
+      return .letVal dst (.projField v 0) tail
+
+private def recordVarType (v : AnfVar) (ty : KExpr) : EraseM Unit := do
+  match ty with
+  | .app .. | .const .. =>
+    modify fun s => { s with varTypes := (v, ty) :: s.varTypes }
+  | _ => pure ()
+
+/-- Instantiate a declaration's `forallE` telescope against supplied `args`, returning
+    `([(declParamTy, instParamTy), ...], (declRetTy, instRetTy))`. -/
+private def instCallTypes : KExpr → KExpr → List KExpr → List (KExpr × KExpr) × (KExpr × KExpr)
+  | .forallE _ dDom dBody, .forallE _ iDom iBody, a :: rest =>
+    let (ps, ret) := instCallTypes dBody (substBVar0 0 a iBody) rest
+    ((dDom, iDom) :: ps, ret)
+  | dTy, iTy, _ => ([], (dTy, iTy))
+
+private def instFieldTypes (cv : KCtorVal) (params : List KExpr) : List KExpr :=
+  let iTy := (instCallTypes cv.type cv.type (params.take cv.numParams)).2.2
+  (binderTypes iTy).take cv.numFields
+
+private def inferStructType? (env : CompileEnv) (varTypes : List (AnfVar × KExpr))
+    (locals : List LocalBind) (fvars : List (KName × AnfVar)) (e : KExpr) : Option KExpr :=
+  match e with
+  | .bvar i =>
+    match locals[i]? with
+    | some (.runtime v) => varTypes.lookup v
+    | _ => none
+  | .fvar nm =>
+    (lookupFVarBind fvars nm).bind fun v => varTypes.lookup v
+  | _ =>
+    let (hd, args) := e.getAppFnArgs
+    match hd with
+    | .const nm _ =>
+      if nm == .mkStr2 "Prod" "mk" && args.length >= 2 then
+        some (KExpr.mkApps (.const (.mkSimple "Prod") []) (args.take 2))
+      else if let some cv := env.findCtor? nm then
+        some (KExpr.mkApps (.const cv.induct []) (args.take cv.numParams))
+      else match env.findDecl? nm with
+        | some (.defn _ _ ty _ _) | some (.opaqueDecl _ _ ty _) =>
+          some (instCallTypes ty ty args).2.2
+        | _ => none
+    | _ => none
+
+/-- If `structExpr` has an inferred polymorphic structure type whose field `idx` is declared
+    scanned (`!rawFieldType`) but instantiated at a `fullWord` type, return that `fullWord` type. -/
+private def projInstWideType? (env : CompileEnv) (varTypes : List (AnfVar × KExpr))
+    (locals : List LocalBind) (fvars : List (KName × AnfVar))
+    (structNm : KName) (idx : Nat) (structExpr : KExpr) : Option KExpr := do
+  let ty ← inferStructType? env varTypes locals fvars structExpr
+  let (.const tyNm _, params) := ty.getAppFnArgs | none
+  guard (tyNm == structNm)
+  if structNm == .mkSimple "Prod" then
+    let fTy ← params[idx]?
+    guard (fullWord fTy)
+    return fTy
+  let [cv] := env.findCtorListForInd structNm | none
+  guard (!(ctorRawMask env cv)[idx]?.getD false)
+  let fTy ← (instFieldTypes cv params)[idx]?
+  guard (fullWord fTy)
+  return fTy
+
+/-- Map ALL captured de Bruijn slots (including distinct indices aliased to the same `AnfVar`
+    via `let y := x`) to their corresponding lifted parameter variables. -/
+private def buildLiftedLocals (allCaps uniqueCaps : List (Nat × AnfVar))
+    (capParamVars : List AnfVar) : List LocalBind :=
+  let varMap := (uniqueCaps.map Prod.snd).zip capParamVars
+  let maxSlot := allCaps.foldl (fun m (idx, _) => Nat.max m (idx + 1)) 0
+  (List.range maxSlot).map fun idx =>
+    match allCaps.find? (fun p => p.1 == idx) with
+    | some (_, origV) =>
+      match varMap.lookup origV with
+      | some cpV => .runtime cpV
+      | none     => .erased
+    | none => .erased
+
 /-- An array slot must be a tagged scalar or a scanned reference. Store
     full-width words in one-raw-field boxes so the tag never costs bit 63.
     Generic swaps and copies move such boxes without inspecting them. -/
@@ -954,8 +1098,8 @@ def collectCapturedLocals (depth : Nat) (locals : List LocalBind) (fvars : List 
   | .proj _ _ s    => collectCapturedLocals depth locals fvars s
 
 private def dedupCaptures (xs : List (Nat × AnfVar)) : List (Nat × AnfVar) :=
-  xs.foldl (init := []) fun acc p =>
-    if acc.any (fun q => q.2 == p.2) then acc else acc ++ [p]
+  (xs.foldl (init := []) fun acc p =>
+    if acc.any (fun q => q.2 == p.2) then acc else p :: acc).reverse
 
 /-- Collect free named bindings `(nm, anfVar)` from `fvars` referenced inside `e` so synthesized
     top-level procedures (`_lam_`, `_acc_fix_`, `_rec_`) capture enclosing `fvars`! -/
@@ -975,8 +1119,8 @@ def collectCapturedFVars (fvars : List (KName × AnfVar)) : KExpr → List (KNam
   | .proj _ _ s    => collectCapturedFVars fvars s
 
 private def dedupFVarCaptures (xs : List (KName × AnfVar)) : List (KName × AnfVar) :=
-  xs.foldl (init := []) fun acc p =>
-    if acc.any (fun q => q.1 == p.1) then acc else acc ++ [p]
+  (xs.foldl (init := []) fun acc p =>
+    if acc.any (fun q => q.1 == p.1) then acc else p :: acc).reverse
 
 mutual
 def promoteSelfTailCall (selfIdx : Nat) : AnfExp → AnfExp
@@ -1161,6 +1305,192 @@ theorem tooth_callback_capture :
 
 #trjitt_verify_axioms tooth_callback_capture
 
+/-! Keep standard list operations first-order through erasure. These
+helpers describe the original, allocating program. Uplift recognizes the
+actual bodies, including each scalar operation and use of a list. -/
+namespace Lists
+open Uplift
+
+private def nat := KExpr.const (.mkSimple "Nat") []
+private def lit (n : Nat) := KExpr.lit (.natVal n)
+
+private def number? : KExpr → Option UInt64
+  | .lit (.natVal n) => if n < 2^63 then some n.toUInt64 else none
+  | e => do
+    let (.const n _,args) := e.getAppFnArgs | none
+    let (.toNat,[.lit (.natVal k)]) ← standardOp? n.toString args | none
+    guard (k < 2^63)
+    return k.toUInt64
+
+private def binary? (e : KExpr) : Option (AnfPrimOp × KExpr × KExpr) := do
+  let (.const n _,args) := e.getAppFnArgs | none
+  let (op,[a,b]) ← standardOp? n.toString args <|>
+    (lookupBuiltinByName? n).map (·,args) | none
+  let prim ← match op with
+    | .natAdd => some AnfPrimOp.add
+    | .natSub => some .sub
+    | .natMul => some .mul
+    | .natDiv => some .div
+    | .natMod => some .mod
+    | .natBeq => some .eq
+    | .natBle => some .le
+    | .natBlt => some .lt
+    | _ => none
+  return (prim,a,b)
+
+private def unary? (e : KExpr) : Option (AnfPrimOp × UInt64) := do
+  if e == .bvar 0 then return (.add,0)
+  let (op,.bvar 0,b) ← binary? e | none
+  return (op,← number? b)
+
+private def maps? (fn : KExpr) : Option (List Stage) := do
+  let body := betaApps (liftBVar 0 1 fn) [.bvar 0]
+  if let some (op,k) := unary? body then return [.map op k]
+  let (op,a,b) ← binary? body
+  let (prev,k) ← unary? a
+  return [.map prev k,.map op (← number? b)]
+
+private def filter? (fn : KExpr) : Option Stage := do
+  let body := betaApps (liftBVar 0 1 fn) [.bvar 0]
+  let (op,a,b) ← binary? body
+  let c ← number? b
+  if op == .eq then
+    let (prev,k) ← unary? a
+    return .filter prev k c
+  guard (a == .bvar 0 && (op == .lt || op == .le))
+  return .filter op c 1
+
+structure Stream where
+  n : KExpr
+  start : KExpr
+  stride : UInt64
+  stages : List Stage
+  inputList : Bool := false
+
+private def producer : Nat → KExpr → List Stage → Option Stream
+  | 0, _, _ => none
+  | fuel+1, e, stages => do
+    let existing := if stages.isEmpty then none else some (Stream.mk e (lit 0) 0 stages true)
+    let (.const name _,args) := e.getAppFnArgs | existing
+    match name.toString,args with
+    | "List.range",[n] => return ⟨n,lit 0,1,stages,false⟩
+    | "List.range'",[start,n,step] => return ⟨n,start,← number? step,stages,false⟩
+    | "List.replicate",[t,n,x] =>
+      guard (t == nat)
+      return ⟨n,x,0,stages,false⟩
+    | "List.map",[a,b,fn,xs] =>
+      guard (a == nat && b == nat)
+      producer fuel xs ((← maps? fn) ++ stages)
+    | "List.filter",[a,fn,xs] =>
+      guard (a == nat)
+      producer fuel xs ((← filter? fn)::stages)
+    | _,_ => existing
+
+def stream? (nm : KName) (args : List KExpr) : Option (Stream × Sink × KExpr) := do
+  match nm.toString,args with
+  | "List.foldl",[a,b,g,z,xs] =>
+    guard (a == nat && b == nat)
+    let (op,.bvar 1,.bvar 0) ← binary? (betaApps (liftBVar 0 2 g) [.bvar 1,.bvar 0]) | none
+    return (← producer 64 xs [],.fold op,z)
+  | "List.sum",[t,.const add _,zero,xs] =>
+    guard (t == nat && add == .mkSimple "instAddNat")
+    let (.const z _,[ty,inst]) := zero.getAppFnArgs | none
+    guard (z == .mkStr2 "Zero" "ofOfNat0" && ty == nat &&
+      inst == .app (.const (.mkSimple "instOfNatNat") []) (lit 0))
+    return (← producer 64 xs [],.fold .add,lit 0)
+  | "List.length",[t,xs] =>
+    guard (t == nat)
+    return (← producer 64 xs [],.length,lit 0)
+  | "List.all",[t,xs,fn] | "List.any",[t,xs,fn] =>
+    guard (t == nat)
+    let all := nm == .mkStr2 "List" "all"
+    return (← producer 64 xs (← maps? fn),.fold (if all then .bitAnd else .bitOr),
+      lit (if all then 1 else 0))
+  | "List.map",_ | "List.filter",_ =>
+    return (← producer 64 (KExpr.mkApps (.const nm []) args) [],.collect,lit 0)
+  | _,_ => none
+
+def helper (name : String) (ps : List Nat) (body : Nat → AnfExp)
+    (scalarParams : List Nat := []) (scalarResult := false) : EraseM Nat := do
+  let i := (← get).outFuncs.size
+  let code := body i
+  let decl : AnfFunDecl := {
+    name := s!"_list_{name}_{i}", params := ps.map (·,.owned), body := code
+    layout := { scalarParams, scalarResult } }
+  modify fun st => { st with outFuncs := st.outFuncs.push decl }
+  return i
+
+def stream (p : Stream) (s : Sink) : EraseM Nat := do
+  let ss ← p.stages.mapM fun t => do
+    let f ← helper "stage" [0] (stageBody · t)
+    return (f,t)
+  let scalar := match s with | .collect => false | _ => true
+  let sink ← helper "consume" [0,1] (sinkBody · s) (if scalar then [1] else []) scalar
+  if p.inputList then
+    if let (i,_)::rest := ss then
+      return ← helper "scan" [0,4,2] (fun _ => fromList i sink rest)
+        (if scalar then [4,2] else [4]) scalar
+  let src ← helper "range" [0,1] (sourceBody · p.stride) [0,1]
+  helper "chain" [0,1,2] (fun _ => pipeline src sink ss) (if scalar then [0,1,2] else [0,1]) scalar
+
+def appendArgs? (nm : KName) (args : List KExpr) : Option (KExpr × KExpr) := do
+  match nm.toString,args with
+  | "List.append",[_,x,y] => return (x,y)
+  | "HAppend.hAppend",[a,b,c,inst,x,y] =>
+    let (.const cls _,[t,dict]) := inst.getAppFnArgs | none
+    let (.const impl _,[ty]) := dict.getAppFnArgs | none
+    guard (a == b && b == c && c == t && cls == .mkSimple "instHAppendOfAppend" &&
+      impl == .mkStr2 "List" "instAppend")
+    let (.const list _,[elt]) := t.getAppFnArgs | none
+    guard (list == .mkSimple "List" && elt == ty)
+    return (x,y)
+  | _,_ => none
+
+private def appended? (e : KExpr) : Option (KExpr × KExpr) := do
+  let (.const name _,as) := e.getAppFnArgs | none
+  appendArgs? name as
+
+def appendChain? (x : KExpr) := appended? x
+
+private def unfoldStep? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  let (.const nm _,as) := e.getAppFnArgs | none
+  let some (.defn _ _ _ body none) := env.findDecl? nm | none
+  return reduceMinor 8 (betaApps body as)
+
+/-- Inspect both actual arms of the equation compiler's Nat matcher.
+    Only a direct IH projection on the predecessor is admitted. The
+    symbolic indices distinguish the bound, history, accumulator and i. -/
+def builder? (env : CompileEnv) (nm : KName) (args : List KExpr) :
+    Option (KExpr × KExpr × Option KExpr) := do
+  let (n,acc,zero,succ,ih) : KExpr × KExpr × KExpr × KExpr × KExpr ← match nm.toString,args with
+    | "Nat.brecOn",[_,n,step,acc] => do
+      let m ← unfoldStep? env (KExpr.mkApps (liftBVar 0 4 step) [.bvar 2,.bvar 1,.bvar 0])
+      let casesExpr ← unfoldStep? env m
+      let (.const c _,[_,.bvar 2,z,s,.bvar 1]) := casesExpr.getAppFnArgs | none
+      guard (c == .mkStr2 "Nat" "casesOn")
+      pure (n,acc,reduceMinor 8 (betaApps z [.bvar 1]),reduceMinor 8 (betaApps s [.bvar 3,.bvar 1]),
+        KExpr.proj (.mkSimple "PProd") 0 (.bvar 1))
+    | "Nat.rec",[_,z,s,n,acc] => do
+      let z := liftBVar 0 4 z
+      let s := liftBVar 0 4 s
+      pure (n,acc,reduceMinor 8 (betaApps z [.bvar 0]),
+        reduceMinor 8 (betaApps s [.bvar 3,.bvar 1,.bvar 0]),KExpr.bvar 1)
+    | _,_ => none
+  guard (zero == .bvar 0)
+  let .app recFn arg := succ | none
+  guard (recFn == ih)
+  let (.bvar 0,chunk) ← appended? arg | none
+  -- Variables above the four symbolic binders are loop-invariant captures.
+  if let .bvar j := chunk then
+    guard (j ≥ 4)
+    return (n,acc,some (.bvar (j-4)))
+  let (.const cons _,[ty,.bvar 3,tail]) := chunk.getAppFnArgs | none
+  let (.const nil _,[ty']) := tail.getAppFnArgs | none
+  guard (cons == .mkStr2 "List" "cons" && nil == .mkStr2 "List" "nil" && ty == nat && ty' == nat)
+  return (n,acc,none)
+
+end Lists
+
 mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
 def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr →
@@ -1198,6 +1528,7 @@ def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr �
           atomToVar valAtom fun valVar => do
             if fullWord valTy then
               if let .scalar _ := valAtom then markWide valVar
+            recordVarType valVar valTy
             lowerExprCps fuel (.runtime valVar :: locals) fvars bodyExpr k
     | .proj structNm idx structExpr =>
       if structNm == .mkSimple "Char" then
@@ -1205,29 +1536,36 @@ def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr �
       else if isPropInductive env structNm then
         k (.scalar 0)
       else
+        let wideTy? := projInstWideType? env (← get).varTypes locals fvars structNm idx structExpr
         lowerExprCps fuel locals fvars structExpr fun sAtom =>
           atomToVar sAtom fun sVar =>
-            bindProjection structNm sVar idx k
+            bindProjection structNm sVar idx fun fieldAtom =>
+              match wideTy? with
+              | some wt => unboxWideWord wt fieldAtom k
+              | none    => k fieldAtom
     | .lam _ domTy bodyExpr =>
       -- Lift computational (or erased-parameter) lambda into a top-level `AnfFunDecl` + `mkPap`!
       let sid ← freshSynthId
       let isDomErased := isErasedParamType env domTy
-      let rawCaps := dedupCaptures (collectCapturedLocals 1 locals fvars bodyExpr)
+      let allLocalCaps := collectCapturedLocals 1 locals fvars bodyExpr
+      let rawCaps := dedupCaptures allLocalCaps
       let fvarCaps := dedupFVarCaptures (collectCapturedFVars fvars bodyExpr)
       let capParamVars ← rawCaps.mapM (fun _ => freshVar)
       let fvarCapParamVars ← fvarCaps.mapM (fun _ => freshVar)
       let lamParamVar ← freshVar
-      -- Reconstruct inner `locals` and `fvars` for the lifted lambda body
-      let maxSlot := rawCaps.foldl (fun m (idx, _) => Nat.max m (idx + 1)) 0
-      let liftedOuter : List LocalBind := (List.range maxSlot).map fun idx =>
-        match rawCaps.find? (fun p => p.1 == idx) with
-        | some (_, origV) =>
-          match (rawCaps.map Prod.snd |>.zip capParamVars).find? (fun q => q.1 == origV) with
-          | some (_, cpV) => .runtime cpV
-          | none          => .erased
-        | none => .erased
+      recordVarType lamParamVar domTy
+      let outerWide := (← get).layout.wide
+      let wideLocalFlags := rawCaps.map fun (_, origV) => outerWide.contains origV
+      let wideFVarFlags := fvarCaps.map fun (_, origV) => outerWide.contains origV
+      -- Unbox captured `fullWord` variables inside the lambda body so PAP slots hold
+      -- 1-raw-field scanned boxes (preserving bit 63 and Perceus RC safety).
+      let innerCapVars ← (capParamVars.zip wideLocalFlags).mapM fun (cpV, isW) =>
+        if isW then freshVar else pure cpV
+      let innerFVarCapVars ← (fvarCapParamVars.zip wideFVarFlags).mapM fun (cpV, isW) =>
+        if isW then freshVar else pure cpV
+      let liftedOuter := buildLiftedLocals allLocalCaps rawCaps innerCapVars
       let innerLocals := (if isDomErased then LocalBind.erased else .runtime lamParamVar) :: liftedOuter
-      let innerFVars := (fvarCaps.map Prod.fst).zip fvarCapParamVars
+      let innerFVars := (fvarCaps.map Prod.fst).zip innerFVarCapVars
       -- Reserve function slot BEFORE compiling body
       let fIdx := (← get).outFuncs.size
       let allCapParams := capParamVars ++ fvarCapParamVars
@@ -1236,14 +1574,27 @@ def lowerExprCps : Nat → List LocalBind → List (KName × AnfVar) → KExpr �
         params := (allCapParams.map (·, .owned)) ++ [(lamParamVar, .owned)]
         body := .ret (.scalar 0) }
       modify fun s => { s with outFuncs := s.outFuncs.push placeholder }
-      let saved ← swapLayout { scalarParams := if taggedScalarType env domTy then [lamParamVar] else [] }
-      let lamBody ← lowerExprCps fuel innerLocals innerFVars bodyExpr (fun a => pure (.ret a))
+      let wideUnboxed :=
+        ((capParamVars.zip innerCapVars).zip wideLocalFlags ++
+         (fvarCapParamVars.zip innerFVarCapVars).zip wideFVarFlags).filterMap fun ((cpV, unbV), isW) =>
+          if isW then some (cpV, unbV) else none
+      let unboxedWideVars := wideUnboxed.map Prod.snd
+      let saved ← swapLayout {
+        wide := unboxedWideVars
+        rawReads := unboxedWideVars
+        scalarParams := if taggedScalarType env domTy then [lamParamVar] else [] }
+      let lamBodyCore ← lowerExprCps fuel innerLocals innerFVars bodyExpr (fun a => pure (.ret a))
+      let lamBody := wideUnboxed.foldr (fun (cpV, unbV) acc => .letVal unbV (.projField cpV 0) acc) lamBodyCore
       let layout ← swapLayout saved
       let nextFresh := (← get).nextVar + 16
       modify fun s => { s with
         outFuncs := s.outFuncs.set! fIdx { placeholder with layout, body := lamBody, nextFreshId := nextFresh } }
-      let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
-      bindRhs (.mkPap fIdx (allCapParams.length + 1) capAtoms) k
+      let u64Ty := KExpr.const (.mkSimple "UInt64") []
+      let capSpecs : List (KExpr × AnfAtom) :=
+        (rawCaps.zip wideLocalFlags).map (fun ((_, v), isW) => (if isW then u64Ty else .sort .zero, AnfAtom.var v)) ++
+        (fvarCaps.zip wideFVarFlags).map (fun ((_, v), isW) => (if isW then u64Ty else .sort .zero, AnfAtom.var v))
+      boxWideWords capSpecs fun capAtoms =>
+        bindRhs (.mkPap fIdx (allCapParams.length + 1) capAtoms) k
     | _ =>
       -- General application spine `head args` (including bare `.const nm us` when `args = []`!)
       let (head, args) := expr.getAppFnArgs
@@ -1294,6 +1645,23 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
       if let [a,b] := args then
         return ← lowerExprCps fuel' locals fvars a fun x =>
           lowerExprCps fuel' locals fvars b fun y => stringEq x y k
+    if let some (p,sink,z) := Lists.stream? nm args then
+      return ← lowerExprListCps fuel' locals fvars [p.n,p.start,z] fun atoms => do
+        let f ← Lists.stream p sink
+        bindRhs (.directCall f atoms) k
+    if let some (n,acc,chunk) := Lists.builder? env nm args then
+      return ← lowerExprListCps fuel' locals fvars ([n,acc] ++ chunk.toList) fun atoms => do
+        let a ← Lists.helper "append" [0,1] Uplift.appendBody
+        let f ← if chunk.isSome then Lists.helper "chunks" [0,1,7] (Uplift.chunkBody · a) [0]
+          else Lists.helper "build" [0,1] (Uplift.buildBody · a) [0]
+        bindRhs (.directCall f atoms) k
+    if let some (x,y) := Lists.appendArgs? nm args then
+      let a ← Lists.helper "append" [0,1] Uplift.appendBody
+      if let some (l,r) := Lists.appendChain? x then
+        return ← lowerExprListCps fuel' locals fvars [l,r,y] fun atoms => do
+          let f ← Lists.helper "append3" [0,1,2] (fun _ => Uplift.assocBody a false)
+          bindRhs (.directCall f atoms) k
+      return ← lowerExprListCps fuel' locals fvars [x,y] fun atoms => bindRhs (.directCall a atoms) k
     if let some (op,xs) := standardOp? s args then
       return ← lowerExprListCps fuel' locals fvars xs fun atoms => emitBuiltinCall op atoms k
     if let some e := env.reduceApp? nm args then
@@ -1329,8 +1697,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
     if s == "Option.none" && args.length == 1 then return ← k (.scalar 0)
     if (s == "Option.some" && args.length == 2) ||
         ((s == "Except.ok" || s == "Except.error") && args.length == 3) then
+      let elemTy := if s == "Option.some" || s == "Except.error" then args[0]! else args[1]!
       return ← lowerExprCps fuel' locals fvars args.getLast! fun a =>
-        bindRhs (.ctorBox (if s == "Except.error" then 0 else 1) [a]) k
+        boxWideWord elemTy a fun a' =>
+          bindRhs (.ctorBox (if s == "Except.error" then 0 else 1) [a']) k
     if ["Option.casesOn", "Option.rec", "Option.recOn",
         "Except.casesOn", "Except.rec", "Except.recOn"].contains s then
       let opt := s.startsWith "Option."
@@ -1345,16 +1715,25 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
             let arms ← ([0,1] : List Nat).mapM fun i => do
               let scalar := opt && i == 0
               let xs ← if scalar then pure [] else do pure [← freshVar]
+              let elemTy := if opt then args[0]! else if i == 0 then args[0]! else args[1]!
               let ns := xs.map fun x => KName.mkSimple s!"_payload_{x}"
-              let b := betaApps args[first+i]! (ns.map KExpr.fvar ++ extra)
-              let arm ← lowerExprCps fuel' locals (ns.zip xs ++ fvars) b k
+              let arm ← unboxWideVars (xs.map fun x => (elemTy, x)) fun uxs => do
+                uxs.forM (recordVarType · elemTy)
+                let b := betaApps args[first+i]! (ns.map KExpr.fvar ++ extra)
+                lowerExprCps fuel' locals (ns.zip uxs ++ fvars) b k
               return AnfAlt.mk i.toUInt16 scalar xs arm
             return .cases v arms none
     if s == "List.nil" && args.length == 1 then return ← k (.scalar 0)
     if s == "List.cons" && args.length == 3 then
+      let elemTy := args[0]!
       return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms =>
-        bindRhs (.ctorBox 1 atoms) k
+        match atoms with
+        | [hd, tl] =>
+          boxWideWord elemTy hd fun hd' =>
+            bindRhs (.ctorBox 1 [hd', tl]) k
+        | _ => bindRhs (.ctorBox 1 atoms) k
     if s == "List.casesOn" && args.length >= 5 then
+      let elemTy := args[0]!
       return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
         atomToVar a fun v => do
           let head ← freshVar
@@ -1362,25 +1741,45 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
           let h := KName.mkSimple s!"_head_{head}"
           let t := KName.mkSimple s!"_tail_{tail}"
           let nil ← lowerExprCps fuel' locals fvars (betaApps args[3]! (args.drop 5)) k
-          let cons ← lowerExprCps fuel' locals ((h,head)::(t,tail)::fvars)
-            (betaApps args[4]! (.fvar h :: .fvar t :: args.drop 5)) k
+          let cons ← unboxWideVars [(elemTy, head)] fun uHeads => do
+            let uHead := uHeads.headD head
+            recordVarType uHead elemTy
+            recordVarType tail (.app (.const (.mkSimple "List") []) elemTy)
+            lowerExprCps fuel' locals ((h,uHead)::(t,tail)::fvars)
+              (betaApps args[4]! (.fvar h :: .fvar t :: args.drop 5)) k
           return .cases v [.mk 0 true [] nil, .mk 1 false [head,tail] cons] none
     if s == "Prod.casesOn" && args.length >= 5 then
+      let tyA := args[0]!
+      let tyB := args[1]!
       return ← lowerExprCps fuel' locals fvars args[3]! fun a =>
         atomToVar a fun v => do
           let x ← freshVar
           let y ← freshVar
           let fst := KName.mkSimple s!"_fst_{x}"
           let snd := KName.mkSimple s!"_snd_{y}"
-          let arm ← lowerExprCps fuel' locals ((fst,x)::(snd,y)::fvars)
-            (betaApps args[4]! (.fvar fst :: .fvar snd :: args.drop 5)) k
+          let arm ← unboxWideVars [(tyA, x), (tyB, y)] fun uxy => do
+            let ux := uxy[0]?.getD x
+            let uy := uxy[1]?.getD y
+            recordVarType ux tyA
+            recordVarType uy tyB
+            lowerExprCps fuel' locals ((fst,ux)::(snd,uy)::fvars)
+              (betaApps args[4]! (.fvar fst :: .fvar snd :: args.drop 5)) k
           return .cases v [.mk 0 false [x,y] arm] none
     if s == "Prod.mk" && args.length == 4 then
+      let tyA := args[0]!
+      let tyB := args[1]!
       return ← lowerExprListCps fuel' locals fvars (args.drop 2) fun atoms =>
-        bindRhs (.ctorBox 0 atoms) k
+        match atoms with
+        | [a, b] =>
+          boxWideWords [(tyA, a), (tyB, b)] fun boxed =>
+            bindRhs (.ctorBox 0 boxed) k
+        | _ => bindRhs (.ctorBox 0 atoms) k
     if (s == "Prod.fst" || s == "Prod.snd") && args.length == 3 then
+      let projTy := if s == "Prod.fst" then args[0]! else args[1]!
       return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
-        atomToVar a fun v => bindRhs (.projField v (if s == "Prod.fst" then 0 else 1)) k
+        atomToVar a fun v =>
+          bindRhs (.projField v (if s == "Prod.fst" then 0 else 1)) fun fieldAtom =>
+            unboxWideWord projTy fieldAtom k
     if s == "GetElem?.getElem!" || s == "GetElem.getElem" then
       let bang := s == "GetElem?.getElem!"
       if let .const ty _ := (args.headD (.sort .zero)).getAppFnArgs.1 then
@@ -1415,13 +1814,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         return ← k (.scalar 0)
     if s == "Acc.rec" || s == "Acc.ndrec" then
       match args with
-      | _α :: _r :: _mot :: introFn :: aArg :: _accPf :: extra =>
-        return ← lowerAccRecFixpoint fuel' locals fvars introFn (aArg :: extra) k
+      | αTy :: _r :: mot :: introFn :: aArg :: _accPf :: extra =>
+        return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
       | _ => return ← k (.scalar 0)
     if s == "Acc.recOn" then
       match args with
-      | _α :: _r :: _mot :: aArg :: _accPf :: introFn :: extra =>
-        return ← lowerAccRecFixpoint fuel' locals fvars introFn (aArg :: extra) k
+      | αTy :: _r :: mot :: aArg :: _accPf :: introFn :: extra =>
+        return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
       | _ => return ← k (.scalar 0)
     if s == "Eq.rec" || s == "Eq.ndrec" then
       match args with
@@ -1435,12 +1834,15 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
       | _ => return ← k (.scalar 0)
     if let some prim := lookupBuiltinByName? nm then
       let isArrayNs := match nm with | .str (.str .anonymous "Array") _ => true | _ => false
-      let normalArgs :=
+      let (normalArgs, extraArrArgs) :=
         if isArrayNs then
           let xs := args.drop 1
-          if s == "Array.get!" then xs.drop (xs.length - 2)
-          else xs.take prim.compArity
-        else if ["UInt8.ofNatCore", "UInt16.ofNatCore", "UInt32.ofNatCore", "UInt64.ofNatCore"].contains s then args.take 1 else args
+          if s == "Array.get!" then ((xs.drop 1).take 2, xs.drop 3)
+          else (xs.take prim.compArity, [])
+        else if ["UInt8.ofNatCore", "UInt16.ofNatCore", "UInt32.ofNatCore",
+                 "UInt64.ofNatCore", "USize.ofNatCore"].contains s then (args.take 1, [])
+        else if s == "ByteArray.uget" || s == "ByteArray.uset" then (args.take prim.compArity, [])
+        else (args, [])
       let compArgExprs := match prim with
         | .runtime .perform => args
         | .runtime _ => args.drop 1  -- implicit type argument
@@ -1452,13 +1854,18 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
             return ← lowerExprCps fuel' locals fvars compArgExprs[0]! k
         modify fun st => { st with needsRuntime := true }
       if compArgExprs.length == prim.compArity then
+        let kFin : AnfAtom → EraseM AnfExp :=
+          if extraArrArgs.isEmpty then k
+          else fun fnAtom =>
+            lowerExprListCps fuel' locals fvars extraArrArgs fun remAtoms =>
+              bindRhs (.applyN fnAtom remAtoms) k
         return ← lowerExprListCps fuel' locals fvars compArgExprs fun atoms =>
           if isArrayNs then
             let elem := args.headD (.sort .zero)
-            match atoms, if s == "Array.get!" && args.length == 4 then arrayDefault? env elem args[1]! else none with
-            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) k
-            | _, _ => emitArrayBuiltin elem prim atoms k
-          else emitBuiltinCall prim atoms k
+            match atoms, if s == "Array.get!" && args.length >= 4 then arrayDefault? env elem args[1]! else none with
+            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) kFin
+            | _, _ => emitArrayBuiltin elem prim atoms kFin
+          else emitBuiltinCall prim atoms kFin
     if s == "Nat.zero" then return ← k (.scalar 0)
     if s == "Nat.succ" then
       match args with
@@ -1519,8 +1926,14 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
         if cv.numFields == 0 then
           return ← k (.scalar cv.cidx.toUInt64)
         else
+          let rawMask := ctorRawMask env cv
+          let instTys := instFieldTypes cv (args.take cv.numParams)
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun fAtoms =>
-            bindConstructor cv fAtoms k
+            let boxSpecs := fAtoms.zipIdx.map fun (a, i) =>
+              let needsBox := !rawMask[i]?.getD false && fullWord (instTys[i]?.getD (.sort .zero))
+              (if needsBox then instTys[i]?.getD (.sort .zero) else .sort .zero, a)
+            boxWideWords boxSpecs fun boxedAtoms =>
+              bindConstructor cv boxedAtoms k
     if s == "Nat.rec" || s == "Nat.brecOn" then
       if s == "Nat.rec" && args.length >= 4 then
         let zMinor := args[1]!
@@ -1541,19 +1954,36 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
           key := fixed
     if let some entry := ← lookupCompiledFn? nm key then
       let compArgs := filterCompArgs entry.eraseMask args
+      let (paramPairs, (declRetTy, instRetTy)) :=
+        instCallTypes entry.declTy entry.declTy (args.take entry.eraseMask.length)
+      let compPairs := (entry.eraseMask.zip paramPairs).filterMap fun (er, pair) =>
+        if er then none else some pair
+      let boxArgSpecs (atoms : List AnfAtom) : List (KExpr × AnfAtom) :=
+        atoms.zipIdx.map fun (a, i) =>
+          match compPairs[i]? with
+          | some (dTy, iTy) => (if !fullWord dTy && fullWord iTy then iTy else .sort .zero, a)
+          | none => (.sort .zero, a)
+      let unboxRet? : Option KExpr :=
+        if !fullWord declRetTy && fullWord instRetTy then some instRetTy else none
+      let kRet : AnfAtom → EraseM AnfExp := match unboxRet? with
+        | some wt => fun r => unboxWideWord wt r k
+        | none    => k
       if compArgs.length == entry.compArity then
         return ← lowerExprListCps fuel' locals fvars compArgs fun atoms =>
-          bindRhs (.directCall entry.anfIdx atoms) k
+          boxWideWords (boxArgSpecs atoms) fun boxedAtoms =>
+            bindRhs (.directCall entry.anfIdx boxedAtoms) kRet
       else if compArgs.length < entry.compArity then
         return ← lowerExprListCps fuel' locals fvars compArgs fun atoms =>
-          bindRhs (.mkPap entry.anfIdx entry.compArity atoms) k
+          boxWideWords (boxArgSpecs atoms) fun boxedAtoms =>
+            bindRhs (.mkPap entry.anfIdx entry.compArity boxedAtoms) k
       else
         let satExprs := compArgs.take entry.compArity
         let remExprs := compArgs.drop entry.compArity
         return ← lowerExprListCps fuel' locals fvars satExprs fun satAtoms =>
-          bindRhs (.directCall entry.anfIdx satAtoms) fun closAtom =>
-            lowerExprListCps fuel' locals fvars remExprs fun remAtoms =>
-              bindRhs (.applyN closAtom remAtoms) k
+          boxWideWords (boxArgSpecs satAtoms) fun boxedSat =>
+            bindRhs (.directCall entry.anfIdx boxedSat) fun closAtom =>
+              lowerExprListCps fuel' locals fvars remExprs fun remAtoms =>
+                bindRhs (.applyN closAtom remAtoms) k
     match env.findDecl? nm with
     | none => throw (.unknownConstant nm)
     | some (.thm ..) => k (.scalar 0)
@@ -1575,32 +2005,44 @@ def lowerConstApp : Nat → List LocalBind → List (KName × AnfVar) → KName 
     | some (.auxRec rv) =>
       lowerGeneralRec fuel' locals fvars rv args k
 
-def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → KExpr → List KExpr →
+def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → KExpr → KExpr → KExpr → List KExpr →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
-  | 0, _, _, _, _, _ => throw .fuelExhausted
-  | fuel' + 1, locals, fvars, introFn, callArgs, k => do
+  | 0, _, _, _, _, _, _, _ => throw .fuelExhausted
+  | fuel' + 1, locals, fvars, αTy, mot, introFn, callArgs, k => do
+    let env := (← get).env
     let sid ← freshSynthId
-    let rawCaps := dedupCaptures (collectCapturedLocals 0 locals fvars introFn)
+    let allLocalCaps := collectCapturedLocals 0 locals fvars introFn
+    let rawCaps := dedupCaptures allLocalCaps
     let fvarCaps := dedupFVarCaptures (collectCapturedFVars fvars introFn)
     let capVars ← rawCaps.mapM (fun _ => freshVar)
     let fvarCapVars ← fvarCaps.mapM (fun _ => freshVar)
     let xVar ← freshVar
+    recordVarType xVar αTy
     let extraCount := callArgs.length - 1
     let extraVars ← (List.range extraCount).mapM (fun _ => freshVar)
     let fixFnIdx := (← get).outFuncs.size
     let fixName := KName.mkSimple s!"_acc_fix_const_{sid}"
     let allParamVars := capVars ++ fvarCapVars ++ [xVar] ++ extraVars
+    let outerWide := (← get).layout.wide
+    let capWide :=
+      (rawCaps.zip capVars).filterMap (fun ((_, origV), cpV) => if outerWide.contains origV then some cpV else none) ++
+      (fvarCaps.zip fvarCapVars).filterMap (fun ((_, origV), cpV) => if outerWide.contains origV then some cpV else none) ++
+      (if fullWord αTy then [xVar] else [])
+    let isWideRes := extraCount == 0 && wordMotive mot
     let placeholder : AnfFunDecl := {
       name := s!"_acc_fix_{sid}"
       params := allParamVars.map (·, .owned)
+      layout := { wide := capWide, wideResult := isWideRes }
       body := .ret (.scalar 0) }
     let xNm := KName.mkSimple s!"_acc_x_{sid}"
     let extraNms := (List.range extraCount).map fun i => KName.mkSimple s!"_acc_e_{sid}_{i}"
     let capNms := (List.range capVars.length).map fun i => KName.mkSimple s!"_acc_c_{sid}_{i}"
     let fvarCapNms := fvarCaps.map Prod.fst
     let capExprs := (capNms ++ fvarCapNms).map KExpr.fvar
+    -- Use a non-erased domain for `y` so `ihExpr` never erases `y` if left unreduced.
+    let yDom := if isErasedParamType env αTy then KExpr.const (.mkSimple "Nat") [] else αTy
     let ihExpr : KExpr :=
-      .lam (KName.mkSimple "y") (.sort .zero)
+      .lam (KName.mkSimple "y") yDom
         (.lam (KName.mkSimple "hy") (.sort .zero)
           (KExpr.mkApps (.const fixName []) (capExprs ++ [.bvar 1])))
     let fixEntry : CompiledFnEntry := {
@@ -1611,19 +2053,12 @@ def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → 
     modify fun s => { s with
       outFuncs := s.outFuncs.push placeholder
       fnTable  := fixEntry :: s.fnTable }
-    let maxSlot := rawCaps.foldl (fun m (idx, _) => Nat.max m (idx + 1)) 0
-    let liftedLocals : List LocalBind := (List.range maxSlot).map fun idx =>
-      match rawCaps.find? (fun p => p.1 == idx) with
-      | some (_, origV) =>
-        match (rawCaps.map Prod.snd |>.zip capVars).find? (fun q => q.1 == origV) with
-        | some (_, cpV) => .runtime cpV
-        | none          => .erased
-      | none => .erased
+    let liftedLocals := buildLiftedLocals allLocalCaps rawCaps capVars
     let fixFVars :=
       (capNms.zip capVars) ++ (fvarCapNms.zip fvarCapVars) ++ [(xNm, xVar)] ++ (extraNms.zip extraVars)
     let expandedBody := betaApps introFn
       ([.fvar xNm, .sort .zero, ihExpr] ++ extraNms.map KExpr.fvar)
-    let saved ← swapLayout
+    let saved ← swapLayout placeholder.layout
     let rawAnfBody ← lowerExprCps fuel' liftedLocals fixFVars expandedBody (fun a => pure (.ret a))
     let optAnfBody := promoteSelfTailCall fixFnIdx rawAnfBody
     let layout ← swapLayout saved
@@ -1749,10 +2184,18 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
               let some cv := env.findCtor? rule.ctor | throw (.illFormedRecursor rv.name)
               let fVars ← (List.range rule.nfields).mapM (fun _ => freshVar)
               let fNms := (List.range rule.nfields).map fun i => KName.mkSimple s!"_cf_{sid}_{cv.cidx}_{i}"
-              let armFVars := (fNms.zip fVars) ++ (extraNms.zip extraVars) ++ fvars
-              let rhsApp := betaApps rule.rhs (preArgs ++ fNms.map KExpr.fvar ++ extraNms.map KExpr.fvar)
-              let armAnf ← lowerExprCps fuel' locals armFVars rhsApp armCont
-              return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) (← fieldBinders cv fVars) armAnf
+              let rawMask := ctorRawMask env cv
+              let instTys := instFieldTypes cv (preArgs.take cv.numParams)
+              let unboxSpecs := fVars.zipIdx.map fun (v, i) =>
+                let needsUnbox := !rawMask[i]?.getD false && fullWord (instTys[i]?.getD (.sort .zero))
+                (if needsUnbox then instTys[i]?.getD (.sort .zero) else .sort .zero, v)
+              let fs ← fieldBinders cv fVars
+              let armAnf ← unboxWideVars unboxSpecs fun uVars => do
+                (uVars.zip instTys).forM fun (v, ty) => recordVarType v ty
+                let armFVars := (fNms.zip uVars) ++ (extraNms.zip extraVars) ++ fvars
+                let rhsApp := minor rule (fNms.map KExpr.fvar) (extraNms.map KExpr.fvar)
+                lowerExprCps fuel' locals armFVars rhsApp armCont
+              return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) fs armAnf
             let casesExp : AnfExp := .cases majVar alts none
             let boundCases := (extraVars.zip extraAtoms).foldr
               (fun (v, a) body =>
@@ -1762,7 +2205,8 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
               casesExp
             return if needsJp then .jp sid [resVar] contBody boundCases else boundCases
     let sid ← freshSynthId
-    let rawCaps := dedupCaptures (preArgs.foldl (fun acc e => acc ++ collectCapturedLocals 0 locals fvars e) [])
+    let allLocalCaps := preArgs.foldl (fun acc e => acc ++ collectCapturedLocals 0 locals fvars e) []
+    let rawCaps := dedupCaptures allLocalCaps
     let fvarCaps := dedupFVarCaptures (preArgs.foldl (fun acc e => acc ++ collectCapturedFVars fvars e) [])
     let capVars ← rawCaps.mapM (fun _ => freshVar)
     let fvarCapVars ← fvarCaps.mapM (fun _ => freshVar)
@@ -1770,39 +2214,44 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
     let extraVars ← (List.range extraArgs.length).mapM (fun _ => freshVar)
     let recFnIdx := (← get).outFuncs.size
     let allParams := capVars ++ fvarCapVars ++ [majVar] ++ extraVars
+    let outerWide := (← get).layout.wide
+    let capWide :=
+      (rawCaps.zip capVars).filterMap (fun ((_, origV), cpV) => if outerWide.contains origV then some cpV else none) ++
+      (fvarCaps.zip fvarCapVars).filterMap (fun ((_, origV), cpV) => if outerWide.contains origV then some cpV else none)
+    let isWideRes := rv.numMotives == 1 && extraArgs.isEmpty && preArgs[rv.numParams]?.any wordMotive
     let placeholder : AnfFunDecl := {
       name := s!"_rec_{rv.name}_{sid}"
       params := allParams.map (·, .owned)
+      layout := { wide := capWide, wideResult := isWideRes }
       body := .ret (.scalar 0) }
-    modify fun s => { s with outFuncs := s.outFuncs.push placeholder }
-    let maxSlot := rawCaps.foldl (fun m (idx, _) => Nat.max m (idx + 1)) 0
-    let liftedLocals : List LocalBind := (List.range maxSlot).map fun idx =>
-      match rawCaps.find? (fun p => p.1 == idx) with
-      | some (_, origV) =>
-        match (rawCaps.map Prod.snd |>.zip capVars).find? (fun q => q.1 == origV) with
-        | some (_, cpV) => .runtime cpV
-        | none          => .erased
-      | none => .erased
+    let helperNm := KName.mkSimple s!"_rec_self_{sid}"
+    let helperEntry : CompiledFnEntry := {
+      constName := helperNm, anfIdx := recFnIdx,
+      eraseMask := List.replicate allParams.length false, compArity := allParams.length }
+    modify fun s => { s with outFuncs := s.outFuncs.push placeholder, fnTable := helperEntry :: s.fnTable }
+    let liftedLocals := buildLiftedLocals allLocalCaps rawCaps capVars
     let extraNms := (List.range extraVars.length).map fun i => KName.mkSimple s!"_re_{sid}_{i}"
     let fvarCapNms := fvarCaps.map Prod.fst
-    let baseFVars := (fvarCapNms.zip fvarCapVars) ++ (extraNms.zip extraVars)
-    let saved ← swapLayout
+    let capNms := (List.range capVars.length).map fun i => KName.mkSimple s!"_rc_{sid}_{i}"
+    let baseFVars := (capNms.zip capVars) ++ (fvarCapNms.zip fvarCapVars) ++ (extraNms.zip extraVars)
+    let saved ← swapLayout placeholder.layout
     let alts ← rv.rules.mapM fun rule => do
       let some cv := env.findCtor? rule.ctor | throw (.illFormedRecursor rv.name)
       let fVars ← (List.range rule.nfields).mapM (fun _ => freshVar)
       let fNms := (List.range rule.nfields).map fun i => KName.mkSimple s!"_rf_{sid}_{cv.cidx}_{i}"
-      let armFVars := (fNms.zip fVars) ++ baseFVars
-      let rhsApp := betaApps rule.rhs (preArgs ++ fNms.map KExpr.fvar ++ extraNms.map KExpr.fvar)
-      let capNms := (List.range capVars.length).map fun i => KName.mkSimple s!"_rc_{sid}_{i}"
-      let armFVarsFull := (capNms.zip capVars) ++ armFVars
-      let helperNm := KName.mkSimple s!"_rec_self_{sid}"
-      let helperEntry : CompiledFnEntry := {
-        constName := helperNm, anfIdx := recFnIdx,
-        eraseMask := List.replicate allParams.length false, compArity := allParams.length }
-      modify fun s => { s with fnTable := helperEntry :: s.fnTable }
-      let specializedRhs := rewriteRecSelfCalls 64 rv.name preArgs rv.numIndices helperNm ((capNms ++ fvarCapNms).map KExpr.fvar) rhsApp
-      let armAnf ← lowerExprCps fuel' liftedLocals armFVarsFull specializedRhs (fun a => pure (.ret a))
-      return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) (← fieldBinders cv fVars) armAnf
+      let rawMask := ctorRawMask env cv
+      let instTys := instFieldTypes cv (preArgs.take cv.numParams)
+      let unboxSpecs := fVars.zipIdx.map fun (v, i) =>
+        let needsUnbox := !rawMask[i]?.getD false && fullWord (instTys[i]?.getD (.sort .zero))
+        (if needsUnbox then instTys[i]?.getD (.sort .zero) else .sort .zero, v)
+      let fs ← fieldBinders cv fVars
+      let armAnf ← unboxWideVars unboxSpecs fun uVars => do
+        (uVars.zip instTys).forM fun (v, ty) => recordVarType v ty
+        let armFVarsFull := (fNms.zip uVars) ++ baseFVars
+        let rhsApp := betaApps rule.rhs (preArgs ++ fNms.map KExpr.fvar ++ extraNms.map KExpr.fvar)
+        let specializedRhs := rewriteRecSelfCalls 64 rv.name preArgs rv.numIndices helperNm ((capNms ++ fvarCapNms).map KExpr.fvar) rhsApp
+        lowerExprCps fuel' liftedLocals armFVarsFull specializedRhs (fun a => pure (.ret a))
+      return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) fs armAnf
     let layout ← swapLayout saved
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
@@ -1830,7 +2279,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       let decl : AnfFunDecl := {
         name := nm.toString, params := pVars.map (·, .owned), layout, body, nextFreshId := (← get).nextVar + 16 }
       let entry : CompiledFnEntry := {
-        constName := nm, anfIdx := fIdx, eraseMask := mask.take (mask.length), compArity := ar }
+        constName := nm, anfIdx := fIdx, eraseMask := mask.take (mask.length), compArity := ar, declTy := ty }
       modify fun s => { s with outFuncs := s.outFuncs.push decl, fnTable := entry :: s.fnTable }
       return fIdx
     let env := (← get).env
@@ -1846,7 +2295,8 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       anfIdx    := fIdx
       eraseMask
       compArity := compParamVars.length
-      staticArgs }
+      staticArgs
+      declTy    := ty }
     modify fun s => { s with outFuncs := s.outFuncs.push placeholder, fnTable := entry :: s.fnTable }
     let saved ← swapLayout placeholder.layout
     let anfBody0 ← lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
@@ -1866,6 +2316,7 @@ where
         return (.erased :: locs, cVars, core, true :: mRest)
       else
         let pv ← freshVar
+        recordVarType pv dom
         let (locs, cVars, core, mRest) ← peelTopLambdas env tyRest valRest
         return (.runtime pv :: locs, pv :: cVars, core, false :: mRest)
     | _, .lam _ dom valRest => do
@@ -1875,6 +2326,7 @@ where
         return (.erased :: locs, cVars, core, true :: mRest)
       else
         let pv ← freshVar
+        recordVarType pv dom
         let (locs, cVars, core, mRest) ← peelTopLambdas env (.sort .zero) valRest
         return (.runtime pv :: locs, pv :: cVars, core, false :: mRest)
     | _, core => return ([], [], core, [])

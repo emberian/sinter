@@ -263,4 +263,45 @@ theorem shared_interpreter :
 
 #trjitt_verify_axioms shared_interpreter
 
+/-- #tooth. Promoting an object whose scanned child still has a local RC (`rc > 0`)
+    must be refused (leaving parent owned with `rc = 1`). Once the child is promoted
+    to `rc = 0`, promoting the parent succeeds. -/
+private def promoteGuardTrial : Option (UInt64 × UInt64 × UInt64) := do
+  let run := fun idx args (vs : Array ArenaView) => do
+    let (r,[h,w]) ← evalModulePredecoded 900 {allocatorModule with entryFunc := idx} args vs | none
+    return (r, #[{vs[0]! with bytes := ByteArray.mk ⟨h⟩}, {vs[1]! with bytes := ByteArray.mk ⟨w⟩}])
+  let (child, v) ← run procAllocIdx [10, 0] (mkFreshHeapArenas 1024 64)
+  let (parent, v) ← run procAllocIdx [20, 1] v
+  let v := v.set! 0 (v[0]!.writeMasked .w64 parent 8 child)
+  -- Attempt to promote `parent` while `child` still has local `rc = 1` -> must be refused!
+  let (_, v) ← run procPromoteSharedIdx [parent] v
+  let rcRefused := v[0]!.readMasked .w32 true parent 0
+  -- Promote `child` first (`rc := 0`), then promote `parent` -> must succeed!
+  let (_, v) ← run procPromoteSharedIdx [child] v
+  let childRc := v[0]!.readMasked .w32 true child 0
+  let (_, v) ← run procPromoteSharedIdx [parent] v
+  let parentRc := v[0]!.readMasked .w32 true parent 0
+  return (rcRefused, childRc, parentRc)
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 6400000 in
+theorem tooth_promote_refuses_local_child :
+    promoteGuardTrial = some (1, 0, 0) := by decide +kernel
+
+/-- #tooth. Huge overflowing capacities passed to `mach_array_alloc` must trap cleanly
+    (code 10) without wrapping `bytes` or `stop` and without mutating `offBumpPtr`. -/
+private def overflowArrayTrap (cap : UInt64) : Bool :=
+  let vs := mkFreshHeapArenas 1024 64
+  match evalModule 120 { allocatorModule with entryFunc := Perceus.ArrayLayout.alloc } [cap] vs with
+  | some (.trapped 10 vs' _) => vs'[0]!.readMasked .w64 true 0 offBumpPtr == heapDataStart
+  | _ => false
+
+set_option maxRecDepth 65536 in
+theorem tooth_array_alloc_overflow_traps :
+    overflowArrayTrap 0x2000000000000001 = true ∧
+    overflowArrayTrap 0xffffffffffffffff = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_promote_refuses_local_child
+#trjitt_verify_axioms tooth_array_alloc_overflow_traps
+
 end Sinter.Runtime

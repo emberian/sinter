@@ -17,6 +17,11 @@ cases = {
     "next": lambda x: x + 1,
     "add": lambda x, y: x + y,
     "diff": lambda x, y: x - y,
+    "product": lambda x, y: (x * y) & ((1 << 63) - 1),
+    "band": lambda x, y: x & y,
+    "bor": lambda x, y: x | y,
+    "bxor": lambda x, y: x ^ y,
+    "choose": lambda c, x, y: x if c != 0 else y,
     "sum3": lambda x, y, z: x + y + z,
     "addTwice": lambda x, y: x + 2 * y,
     "countFrom": lambda seed, n: seed + n,
@@ -67,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for i, (entry, src, needle, flags) in enumerate([
         ("UpfrontFixture.forever", inputs, "opaqueDecl", []),
         ("UpfrontBad.slow", bad_rule, "stripped @[csimp]", []),
-        ("UpfrontFixture.product", inputs, "unsupported residual", []),
+        ("UpfrontFixture.quotient", inputs, "unknown", []),
         ("UpfrontFixture.forever", inputs, "--allow-partial", ["--allow-partial"]),
     ]):
         out = root / f"bad{i}"

@@ -54,8 +54,35 @@ theorem lexical_loop :
 theorem dynamic_select :
     (lower Kernel.mux.anf).toOption = some .mux := by decide +kernel
 
+/-- End-to-end compileVerified witnesses for multiplication, bitwise ops,
+    commutative normalization (`1 + x`), and conditional select (`Nat.casesOn` → `mux`). -/
+def mulEnv : KEnv :=
+  let u64 := KExpr.const (.mkSimple "UInt64") []
+  ⟨[.defn (.mkSimple "mul") [] (piE u64 (piE u64 u64))
+      (lam u64 (lam u64 (KExpr.mkApps (constE (.mkStr2 "UInt64" "mul")) [.bvar 1, .bvar 0]))),
+    .defn (.mkSimple "band") [] (piE u64 (piE u64 u64))
+      (lam u64 (lam u64 (KExpr.mkApps (constE (.mkStr2 "UInt64" "land")) [.bvar 1, .bvar 0]))),
+    .defn (.mkSimple "succComm") [] (piE nat nat)
+      (lam nat (KExpr.mkApps (constE (.mkStr2 "Nat" "add")) [num 1, .bvar 0])),
+    .defn (.mkSimple "choose") [] (piE nat (piE u64 (piE u64 u64)))
+      (lam nat (lam u64 (lam u64
+        (KExpr.mkApps (.const (.mkStr2 "Nat" "casesOn") [one])
+          [lam nat u64, .bvar 2, .bvar 0, lam nat (.bvar 2)]))))], []⟩
+
+theorem upfront_mul_band_comm_mux_compile :
+    accepts mulEnv (.mkSimple "mul") = true ∧
+    accepts mulEnv (.mkSimple "band") = true ∧
+    accepts mulEnv (.mkSimple "succComm") = true ∧
+    accepts mulEnv (.mkSimple "choose") = true ∧
+    evalCic 32 mulEnv [] (KExpr.mkApps (constE (.mkSimple "mul")) [num 6, num 7]) = some (.scalar 42) ∧
+    evalCic 32 mulEnv [] (KExpr.mkApps (constE (.mkSimple "choose")) [num 0, num 10, num 42]) = some (.scalar 42) ∧
+    evalCic 32 mulEnv [] (KExpr.mkApps (constE (.mkSimple "choose")) [num 3, num 42, num 10]) = some (.scalar 42) := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, rfl, rfl, rfl⟩
+
 theorem real_dce : Kernel.four.ssa.funcs[0]!.numOps < Kernel.four.raw.funcs[0]!.numOps := by
   decide +kernel
+
+#trjitt_verify_axioms upfront_mul_band_comm_mux_compile
 
 #trjitt_verify_axioms count_compiles
 #trjitt_verify_axioms count_runs
@@ -81,6 +108,8 @@ private def sym (name : String) := KName.mkStr2 "UpfrontFixture" name
 private def samples : List (String × List UInt64 × UInt64) :=
   [("keep",[7],7),("double",[13],26),("quadruple",[8],32),("next",[40],41),
    ("add",[16,26],42),("sum3",[10,12,20],42),("diff",[53,11],42),
+   ("product",[6,7],42),("band",[0x7f,42],42),("bor",[32,10],42),("bxor",[63,21],42),
+   ("choose",[0,10,42],42),("choose",[5,42,10],42),
    ("addTwice",[12,15],42),("countFrom",[9,33],42),("countInline",[9,33],42)]
 
 private def testOne (env : KEnv) (name : String) (args : List UInt64) (v : UInt64) : IO Unit := do

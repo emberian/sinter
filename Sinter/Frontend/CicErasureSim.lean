@@ -31,7 +31,7 @@ inductive EraseError where
 
 /-- Nat operations fail outside the representable range. Word operations wrap. -/
 inductive Op where
-  | add | sub | mul | natAdd | natSub | natMul
+  | add | sub | mul | bitAnd | bitOr | bitXor | shl | lshr | natAdd | natSub | natMul
   deriving Repr, DecidableEq
 
 def bounded (n : Nat) : Option UInt64 :=
@@ -42,6 +42,11 @@ def compute (op : Op) (x y : UInt64) : Option UInt64 :=
   | .add => some (x + y)
   | .sub => some (x - y)
   | .mul => some (x * y)
+  | .bitAnd => some (x &&& y)
+  | .bitOr => some (x ||| y)
+  | .bitXor => some (x ^^^ y)
+  | .shl => some (x <<< y)
+  | .lshr => some (x >>> y)
   | .natAdd => bounded (x.toNat + y.toNat)
   | .natSub => some (if x < y then 0 else x - y)
   | .natMul => bounded (x.toNat * y.toNat)
@@ -58,6 +63,7 @@ inductive Term where
   | app (zero : Bool) (fn arg : Term)
   | prim (op : Op)
   | natLoop (index : UInt64)
+  | natCases
   | pack (tag : UInt16) (params : Nat) (fields : List Nat)
   | proj (i : Nat) (obj : Term)
   | split (major : Nat) (tag : UInt16) (arity : Nat) (yes no : Term)
@@ -102,6 +108,12 @@ def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
         do
           let acc ← reduce k [f,.scalar i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2))
           reduce k [.scalar (n-1), f, acc] (.natLoop (i+1))
+      | _, _, _ => none
+    | .natCases =>
+      match ρ[2]?, ρ[1]?, ρ[0]? with
+      | some (CicVal.scalar n), some z, some s =>
+        if n = 0 then some z else
+        reduce k [s] (.app false (.var 0) (.word (n-1)))
       | _, _, _ => none
     | .prim op => do
       let .scalar x ← ρ[1]? | none
@@ -150,6 +162,11 @@ def arith (op : Op) (x y : AnfAtom) : AnfExp :=
   match op with
   | .add | .natAdd => finish (.prim .add x y)
   | .mul | .natMul => finish (.prim .mul x y)
+  | .bitAnd => finish (.prim .bitAnd x y)
+  | .bitOr => finish (.prim .bitOr x y)
+  | .bitXor => finish (.prim .bitXor x y)
+  | .shl => finish (.prim .shl x y)
+  | .lshr => finish (.prim .lshr x y)
   | .natSub => finish (.prim .sub x y)
   | .sub =>
     .letVal 0 (.prim .bitXor y (.scalar (-1)))
@@ -189,6 +206,11 @@ def emit (Γ : Mask) (k : Nat) : Term → Table
     worker k Γ (callBody Γ z (k+1) r) :: (l ++ if z then [] else emit Γ r a)
   | .natLoop i =>
     [worker k Γ (ScalarIter.start (slot Γ 0) (slot Γ 1) (slot Γ 2) (.scalar i)) 4]
+  | .natCases =>
+    [worker k Γ (.ifScalar (slot Γ 2)
+      (.letVal 0 (.prim .sub64 (slot Γ 2) (.scalar 1))
+        (finish (.applyN (slot Γ 0) [.var 0])))
+      (.ret (slot Γ 1)))]
   | .prim op => [worker k Γ (arith op (slot Γ 1) (slot Γ 0))]
   | .pack tag _ fs => [worker k Γ (makeCtor tag (fs.map (slot Γ)))]
   | .proj i obj =>
@@ -422,6 +444,16 @@ theorem wrap_sub (x y : UInt64) : x + ((y ^^^ (-1)) + 1) = x - y := by
   rw [UInt64.xor_neg_one, UInt64.not_eq_neg_sub, UInt64.sub_add_cancel,
     UInt64.sub_eq_add_neg]
 
+private theorem u64_shl_and63 (x y : UInt64) : x <<< (y &&& 63) = x <<< y := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_shiftLeft, UInt64.toNat_shiftLeft, UInt64.toNat_and,
+    show (63 : UInt64).toNat = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+
+private theorem u64_lshr_and63 (x y : UInt64) : x >>> (y &&& 63) = x >>> y := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_shiftRight, UInt64.toNat_shiftRight, UInt64.toNat_and,
+    show (63 : UInt64).toNat = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+
 theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
     (hx : evalPureAtom e (slot Γ 1) = some (.scalar x))
     (hy : evalPureAtom e (slot Γ 0) = some (.scalar y))
@@ -450,10 +482,10 @@ theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
     apply finish_eval
     simp [evalPureRhs, hx, hy, evalAnfPrim, Nat.toUInt64, UInt64.ofNat_add,
       UInt64.ofNat_mul]
-  | add | mul | natSub =>
+  | add | mul | bitAnd | bitOr | bitXor | shl | lshr | natSub =>
     cases hc
     apply finish_eval
-    simp [evalPureRhs, hx, hy, evalAnfPrim]
+    simp [evalPureRhs, hx, hy, evalAnfPrim, u64_shl_and63, u64_lshr_and63]
 
 #trjitt_verify_axioms Located.head
 #trjitt_verify_axioms Located.tail
@@ -792,6 +824,52 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       refine ⟨p,rp,fr.enter loc ?_⟩
       rw [ScalarIter.start_eq en ef ez (show evalPureAtom (locals Γ vs) (.scalar i) = _ from rfl)]
       exact run
+    | natCases =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      split at ev <;> try contradiction
+      rename_i u zVal sVal hu hz hs
+      obtain ⟨_, ru, eu⟩ := read.2 _ _ hu
+      cases ru
+      obtain ⟨pz, rz, ez⟩ := read.2 _ _ hz
+      obtain ⟨ps, rs, es⟩ := read.2 _ _ hs
+      split at ev
+      · rename_i huz
+        subst u
+        cases ev
+        refine ⟨pz, rz, fr.enter loc ?_⟩
+        rw [evalPureExp, eu]
+        exact ez
+      · rename_i hunz
+        obtain _|fuel' := fuel
+        · contradiction
+        obtain ⟨b, σ, x, hf', hx, hb⟩ := app_inv ev
+        obtain _|fuel'' := fuel'
+        · contradiction
+        change some sVal = some _ at hf'
+        change some (CicVal.scalar (u - 1)) = some _ at hx
+        cases hf'; cases hx
+        cases rs with
+        | @clos _ _ _ Γc vsc kc cap code =>
+          have pushed := cap.push (.scalar (u - 1))
+          obtain ⟨p, hp, ep⟩ := outer (fuel'' + 1) (by omega) (n := m + 1) hb pushed code (by omega)
+          refine ⟨p, hp, fr.enter loc ?_⟩
+          rw [evalPureExp, eu]
+          change evalPureExp (m + 5) ds (locals Γ vs) []
+            (if u != 0 then .letVal 0 (.prim .sub64 (slot Γ 2) (.scalar 1))
+              (finish (.applyN (slot Γ 0) [.var 0])) else .ret (slot Γ 1)) = some p
+          rw [ite_eq_left (by simpa using hunz)]
+          have hsub : evalPureRhs (m + 4) ds (locals Γ vs) (.prim .sub64 (slot Γ 2) (.scalar 1)) =
+              some (.scalar (u - 1)) := by
+            simp only [evalPureRhs, eu]; rfl
+          rw [evalPureExp, hsub]
+          apply finish_eval
+          have hes : evalPureAtom ((locals Γ vs).bind 0 (.scalar (u - 1))) (slot Γ 0) =
+              some (.pap kc (ports (false :: Γc)).length vsc) := by
+            rw [slot_bind (by decide : 0 < 4), es]
+          rw [evalPureRhs, hes]
+          change evalPureApply (m + 2) ds (.pap kc (ports (false :: Γc)).length vsc) [PureVal.scalar (u - 1)] = some p
+          exact applyPap pushed.lengths ep
     | prim op =>
       rw [emit] at loc
       obtain ⟨x, y, w, hx, hy, hc, rfl⟩ := prim_inv ev
@@ -992,6 +1070,11 @@ def prim? (n : KName) : Option Op :=
   if n == .mkStr2 "UInt64" "add" then some .add else
   if n == .mkStr2 "UInt64" "sub" then some .sub else
   if n == .mkStr2 "UInt64" "mul" then some .mul else
+  if n == .mkStr2 "UInt64" "land" then some .bitAnd else
+  if n == .mkStr2 "UInt64" "lor" then some .bitOr else
+  if n == .mkStr2 "UInt64" "xor" then some .bitXor else
+  if n == .mkStr2 "UInt64" "shiftLeft" then some .shl else
+  if n == .mkStr2 "UInt64" "shiftRight" then some .lshr else
   if n == .mkStr2 "Nat" "add" then some .natAdd else
   if n == .mkStr2 "Nat" "sub" then some .natSub else
   if n == .mkStr2 "Nat" "mul" then some .natMul else none
@@ -1063,6 +1146,9 @@ def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
   if n == .mkStr2 "Nat" "rec" && (env.findRec? n).isNone then
     unless us.length == 1 do throw (.badLevels n)
     return eta [true,false,false,false] (.natLoop 0)
+  if n == .mkStr2 "Nat" "casesOn" && (env.findRec? n).isNone then
+    unless us.length == 1 do throw (.badLevels n)
+    return eta [true,false,false,false] .natCases
   if n == .mkStr2 "Nat" "succ" then
     unless us.isEmpty do throw (.badLevels n)
     return eta [false] (.app false (.lam false (.prim .natAdd)) (.word 1))
@@ -1330,6 +1416,12 @@ theorem reduce_mono {t : Term} {n : Nat} (h : reduce k ρ t = some v) (le : k �
         rcases branch with ⟨rfl,rfl⟩ | ⟨nz,acc,happ,hr⟩
         · rfl
         · simp [nz,ih happ hn,ih hr hn]
+      | natCases =>
+        rw [reduce] at h ⊢
+        split at h <;> try contradiction
+        split at h
+        · rename_i huz; simp [huz, h]
+        · rename_i hunz; simp [hunz, ih h hn]
       | delta b =>
         rw [reduce] at h ⊢
         exact ih h hn

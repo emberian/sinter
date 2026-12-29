@@ -30,23 +30,45 @@ def binary (op : AnfPrimOp) (x y : Expr) : Expr :=
   match op, x, y with
   | _, .lit u, .lit v => .lit (evalAnfPrim op u v)
   | .add, .lit 0, e | .add, e, .lit 0 => e
+  | .add, .lit u, e => .prim .add e (.lit u)
   | .add, u, .prim .add (.prim .bitXor v (.lit 0xffffffffffffffff)) (.lit 1) =>
     .prim .sub64 u v
+  | .add, .arg j, .arg i => if i < j then .prim .add (.arg i) (.arg j) else .prim .add (.arg j) (.arg i)
+  | .sub64, e, .lit 0 => e
   | .mul, .lit 0, _ | .mul, _, .lit 0 => .lit 0
   | .mul, .lit 1, e | .mul, e, .lit 1 => e
   | .mul, .lit 2, e | .mul, e, .lit 2 => .prim .add e e
+  | .mul, .lit u, e => .prim .mul e (.lit u)
+  | .mul, .arg j, .arg i => if i < j then .prim .mul (.arg i) (.arg j) else .prim .mul (.arg j) (.arg i)
+  | .bitAnd, .lit 0, _ | .bitAnd, _, .lit 0 => .lit 0
+  | .bitAnd, .arg j, .arg i => if i < j then .prim .bitAnd (.arg i) (.arg j) else .prim .bitAnd (.arg j) (.arg i)
+  | .bitOr, .lit 0, e | .bitOr, e, .lit 0 => e
+  | .bitOr, .arg j, .arg i => if i < j then .prim .bitOr (.arg i) (.arg j) else .prim .bitOr (.arg j) (.arg i)
+  | .bitXor, .lit 0, e | .bitXor, e, .lit 0 => e
+  | .bitXor, .arg j, .arg i => if i < j then .prim .bitXor (.arg i) (.arg j) else .prim .bitXor (.arg j) (.arg i)
   | _, _, _ => .prim op x y
 
 theorem eval_binary (a : Args) (op : AnfPrimOp) (x y : Expr) :
     (binary op x y).eval a = evalAnfPrim op (x.eval a) (y.eval a) := by
   unfold binary
   split <;> try rfl
-  all_goals simp only [Expr.eval, evalAnfPrim, UInt64.add_zero, UInt64.zero_add,
-    UInt64.zero_mul, UInt64.mul_zero, UInt64.one_mul, UInt64.mul_one]
+  all_goals
+    try split
+    all_goals simp only [Expr.eval, evalAnfPrim, UInt64.add_zero, UInt64.zero_add,
+      UInt64.sub_zero, UInt64.zero_mul, UInt64.mul_zero, UInt64.one_mul, UInt64.mul_one,
+      UInt64.zero_and, UInt64.and_zero, UInt64.zero_or, UInt64.or_zero,
+      UInt64.zero_xor, UInt64.xor_zero]
+  · exact UInt64.add_comm _ _
   · rw [show (0xffffffffffffffff : UInt64) = -1 from rfl, UInt64.xor_neg_one,
       UInt64.not_eq_neg_sub, UInt64.sub_add_cancel, UInt64.sub_eq_add_neg]
+  · exact UInt64.add_comm _ _
   · rw [show (2 : UInt64) = 1+1 from rfl, UInt64.add_mul, UInt64.one_mul]
   · rw [show (2 : UInt64) = 1+1 from rfl, UInt64.mul_add, UInt64.mul_one]
+  · exact UInt64.mul_comm _ _
+  · exact UInt64.mul_comm _ _
+  · exact UInt64.and_comm _ _
+  · exact UInt64.or_comm _ _
+  · exact UInt64.xor_comm _ _
 
 inductive Value where
   | scalar (e : Expr)

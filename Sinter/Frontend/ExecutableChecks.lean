@@ -223,7 +223,14 @@ theorem enum_no_payload (env : CompileEnv) (n : KName) (us : List KLevel)
         isTaggedScalar (tagScalar cv.cidx.toUInt64) = true := by
   have raw := (Bool.and_eq_true _ _).mp accept |>.2
   change (_ || (env.findIndType? n).any _) = true at raw
-  rw [ordinary, Bool.false_or] at raw
+  have narrow : (!["UInt64","USize","Int","Float"].contains n.toString) = true :=
+    ((Bool.and_eq_true _ _).mp accept).1
+  have primitive : ["Nat","UInt8","UInt16","UInt32","UInt64","USize","Int","Float","Bool","Char"].contains
+      n.toString = false := by
+    simp only [Bool.not_eq_true', Bool.eq_false_iff, List.contains_iff_mem, List.mem_cons,
+      List.not_mem_nil] at narrow ordinary ⊢
+    grind
+  rw [primitive, Bool.false_or] at raw
   cases hi : env.findIndType? n with
   | none => simp [hi] at raw
   | some ind =>
@@ -297,6 +304,119 @@ theorem char_projection :
     runTerm (.app (.const (.mkStr2 "Char" "val") []) charA) = some 65 := by decide +kernel
 
 #trjitt_verify_axioms char_projection
+
+/-- #tooth. Distinct de Bruijn indices aliased to the same `AnfVar` via `let y := x`
+    must BOTH remain live when captured by a nested lambda (not erase `y` to `0`). -/
+theorem tooth_alias_local_capture :
+    let body :=
+      KExpr.lam (.mkSimple "x") nat
+        (.letE (.mkSimple "y") nat (.bvar 0)
+          (.lam (.mkSimple "z") nat
+            (KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [.bvar 2, .bvar 1])))
+    let expr := KExpr.mkApps body [.lit (.natVal 5), .lit (.natVal 0)]
+    runTerm expr = some 10 ∧ runTerm expr ≠ some 5 := by decide +kernel
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+/-- #tooth. Polymorphic containers (`Option UInt64`, `Prod Float UInt64`, `List UInt64`),
+    `Expr.proj Prod`, polymorphic calls (`polyId UInt64`), and closures capturing `UInt64`
+    must box full-width 64-bit words in 1-raw-field cells (`rawCounts`) and unbox them into
+    `wide` registers so bit 63 is never truncated. -/
+theorem tooth_wide_containers_and_closures_preserve_bit63 :
+    let u64 := ty "UInt64"
+    let flt := ty "Float"
+    let hiWord : UInt64 := 0x8000000000000005
+    let negOne : UInt64 := 0xbff0000000000000
+    let litHi := KExpr.app (.const (.mkStr2 "UInt64" "ofNat") []) (.lit (.natVal hiWord.toNat))
+    let litNeg := KExpr.app (.const (.mkStr2 "Float" "ofBits") [])
+      (.app (.const (.mkStr2 "UInt64" "ofNat") []) (.lit (.natVal negOne.toNat)))
+    -- 1. `Option.casesOn (Option.some UInt64 hiWord) 0 id`
+    let optExpr :=
+      let someE := KExpr.mkApps (.const (.mkStr2 "Option" "some") []) [u64, litHi]
+      KExpr.mkApps (.const (.mkStr2 "Option" "casesOn") [])
+        [u64, .sort .zero, someE, .lit (.natVal 0), .lam (.mkSimple "v") u64 (.bvar 0)]
+    let optOk := match (EraseM.lowerExprCps 64 [] [] optExpr (fun a => pure (.ret a))).run { env := {} } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar hiWord) &&
+        st.layout.rawCounts.length == 1 && !st.layout.rawReads.isEmpty
+      | .error _ => false
+    -- 2. `let p : Prod Float UInt64 := Prod.mk Float UInt64 negOne hiWord; p.1` via `Expr.proj`
+    let prodTy := KExpr.mkApps (.const (.mkSimple "Prod") []) [flt, u64]
+    let prodMk := KExpr.mkApps (.const (.mkStr2 "Prod" "mk") []) [flt, u64, litNeg, litHi]
+    let projFst := KExpr.letE (.mkSimple "p") prodTy prodMk (.proj (.mkSimple "Prod") 0 (.bvar 0))
+    let prodFstOk := match (EraseM.lowerExprCps 64 [] [] projFst (fun a => pure (.ret a))).run { env := {} } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar negOne) &&
+        st.layout.rawCounts.length == 2 && !st.layout.rawReads.isEmpty
+      | .error _ => false
+    let prodSnd := KExpr.mkApps (.const (.mkStr2 "Prod" "snd") []) [flt, u64, prodMk]
+    let prodSndOk := match (EraseM.lowerExprCps 64 [] [] prodSnd (fun a => pure (.ret a))).run { env := {} } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar hiWord) &&
+        st.layout.rawCounts.length == 2 && !st.layout.rawReads.isEmpty
+      | .error _ => false
+    -- 3. `List.casesOn (List.cons UInt64 hiWord List.nil) 0 (fun h _ => h)`
+    let listExpr :=
+      let nilE := KExpr.app (.const (.mkStr2 "List" "nil") []) u64
+      let consE := KExpr.mkApps (.const (.mkStr2 "List" "cons") []) [u64, litHi, nilE]
+      KExpr.mkApps (.const (.mkStr2 "List" "casesOn") [])
+        [u64, .sort .zero, consE, .lit (.natVal 0),
+         .lam (.mkSimple "h") u64 (.lam (.mkSimple "t") (.app (ty "List") u64) (.bvar 1))]
+    let listOk := match (EraseM.lowerExprCps 64 [] [] listExpr (fun a => pure (.ret a))).run { env := {} } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar hiWord) &&
+        st.layout.rawCounts.length == 1 && !st.layout.rawReads.isEmpty
+      | .error _ => false
+    -- 4. Closure capturing `u : UInt64` with bit 63 set (`fun n => u >>> 63`)
+    let capExpr :=
+      KExpr.letE (.mkSimple "u") u64 litHi
+        (.letE (.mkSimple "clos") (.forallE (.mkSimple "n") nat u64)
+          (.lam (.mkSimple "n") nat
+            (KExpr.mkApps (.const (.mkStr2 "UInt64" "shiftRight") []) [.bvar 1, .lit (.natVal 63)]))
+          (.app (.bvar 0) (.lit (.natVal 0))))
+    let capOk := match (EraseM.lowerExprCps 64 [] [] capExpr (fun a => pure (.ret a))).run { env := {} } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar 1) &&
+        st.layout.rawCounts.length == 1 &&
+        st.outFuncs.any (fun d => !d.layout.rawReads.isEmpty && !d.layout.wide.isEmpty)
+      | .error _ => false
+    -- 5. Polymorphic call `polyId UInt64 hiWord`
+    let polyIdNm := KName.mkSimple "polyId"
+    let polyEnv : KEnv := { decls := [
+      .defn polyIdNm [.mkSimple "u"]
+        (.forallE (.mkSimple "α") (.sort (.param (.mkSimple "u")))
+          (.forallE (.mkSimple "x") (.bvar 0) (.bvar 1)))
+        (.lam (.mkSimple "α") (.sort (.param (.mkSimple "u")))
+          (.lam (.mkSimple "x") (.bvar 0) (.bvar 0))) none ] }
+    let polyCall := KExpr.mkApps (.const polyIdNm [.succ .zero]) [u64, litHi]
+    let polyOk := match (EraseM.lowerExprCps 64 [] [] polyCall (fun a => pure (.ret a))).run { env := polyEnv } with
+      | .ok (e, st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] e == some (.scalar hiWord) &&
+        st.layout.rawCounts.length == 1 && !st.layout.rawReads.isEmpty
+      | .error _ => false
+    (optOk && prodFstOk && prodSndOk && listOk && capOk && polyOk) = true := by decide +kernel
+
+/-- #tooth. `UInt32.div` and `UInt32.mod` stay in the tagged scalar layout (`layout.isEmpty = true`)
+    instead of spuriously marking results `wide`. -/
+theorem tooth_u32_div_mod_keeps_tagged_layout :
+    let u32 := ty "UInt32"
+    let divNm := KName.mkSimple "u32DivFn"
+    let env : KEnv := { decls := [
+      .defn divNm [] (.forallE (.mkSimple "a") u32 (.forallE (.mkSimple "b") u32 u32))
+        (.lam (.mkSimple "a") u32 (.lam (.mkSimple "b") u32
+          (KExpr.mkApps (.const (.mkStr2 "UInt32" "div") []) [.bvar 1, .bvar 0]))) none ] }
+    runPrim .u32Div [17, 5] = some 3 ∧
+    runPrim .u32Mod [17, 5] = some 2 ∧
+    (match (EraseM.ensureDefCompiled 32 divNm []
+        (.forallE (.mkSimple "a") u32 (.forallE (.mkSimple "b") u32 u32))
+        (.lam (.mkSimple "a") u32 (.lam (.mkSimple "b") u32
+          (KExpr.mkApps (.const (.mkStr2 "UInt32" "div") []) [.bvar 1, .bvar 0]))) none).run { env } with
+     | .ok (i, st) => st.outFuncs[i]?.any (fun d => d.layout.isEmpty)
+     | .error _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_alias_local_capture
+#trjitt_verify_axioms tooth_wide_containers_and_closures_preserve_bit63
+#trjitt_verify_axioms tooth_u32_div_mod_keeps_tagged_layout
 end ScalarSignature
 
 end Sinter.Frontend

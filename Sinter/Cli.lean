@@ -3,12 +3,14 @@ import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.Wasm
+import Sinter.Backend.WasmEmit
 import Sinter.Runtime.Allocator
 import Sinter.Cert.CheckNative
 import Sinter.Cert.UpfrontCompilerSound
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.MachO64Host
+import Sinter.Splice.EulerNative
 
 /-!
 # `sinterc` — Standalone Zero-C Native Compiler CLI (`Sinter.Cli`)
@@ -34,6 +36,10 @@ Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and
   The compiler refuses unsupported residual forms before writing either file.
 - **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
 - **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
+- **`sinterc compile-olean <in.olean> --entry <Decl> --wasm -o <out.wasm>`**
+  emits freestanding wasm32 with tagged i64 exports and private linear memory.
+- **`sinterc optimize-wasm <in.wasm> -o <out.wasm>`** preserves the source
+  function signatures, exports, memory and data while optimizing through SSA.
 - **`sinterc inspect-olean <in.olean>`**: decodes and reports `.olean` v4 header and declaration stats.
 -/
 
@@ -55,6 +61,12 @@ private def usageText : String :=
   "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
+  "  sinterc compile-olean <in.olean> ... --entry <Decl> --wasm -o <out.wasm> [--allow-partial]\n" ++
+  "  sinterc optimize-wasm <in.wasm> -o <out.wasm>\n" ++
+  "  sinterc emit-continuant <dir>\n" ++
+  "    Write inline PCLMULQDQ and PMULL bodies and their physical vector indices.\n" ++
+  "    Ports in order are a b c d symbol 0x86 scratch0 scratch1 scratch2 scratch3.\n" ++
+  "    Matrix entries update in place. Both bodies fall through.\n" ++
   "  sinterc inspect-olean <in.olean>\n\n" ++
   "  --verified takes one scalar entry and exports sinter_entry(views, tagged_args...).\n" ++
   "  It emits standalone libraries without a runtime. Unsupported forms are refused.\n" ++
@@ -87,6 +99,7 @@ private structure CliOpts where
   outDir     : String := "."
   libStem    : String := "sinter_out"
   exe : Bool := false
+  wasm : Bool := false
   output : Option String := none
   launch : Option (Nat × Output) := none
   verified : Bool := false
@@ -127,14 +140,19 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     | none   => .error s!"invalid --fuel value: {fStr}"
   | "--machkenv" :: path :: rest, opts =>
     parseArgs rest { opts with mode := "compile-machkenv", inputs := opts.inputs ++ [path] }
-  | "--wasm" :: path :: rest, opts =>
-    parseArgs rest { opts with mode := "compile-wasm", inputs := opts.inputs ++ [path] }
+  | "--wasm" :: rest, opts =>
+    if opts.mode == "compile-olean" then parseArgs rest { opts with wasm := true }
+    else if opts.mode.isEmpty then
+      match rest with
+      | path :: tail => parseArgs tail { opts with mode := "compile-wasm", inputs := opts.inputs ++ [path] }
+      | _ => .error "missing Wasm input"
+    else .error "--wasm output requires compile-olean"
   | arg :: rest, opts =>
     if arg.startsWith "--" then
       .error s!"unknown option: {arg}"
     else if opts.mode.isEmpty &&
         (arg == "compile-olean" || arg == "compile-machkenv" ||
-         arg == "compile-wasm" || arg == "inspect-olean") then
+         arg == "compile-wasm" || arg == "optimize-wasm" || arg == "inspect-olean") then
       parseArgs rest { opts with mode := arg }
     else
       parseArgs rest { opts with inputs := opts.inputs ++ [arg] }
@@ -284,6 +302,30 @@ private def runVerified (env : KEnv) (opts : CliOpts) : IO UInt32 := do
     IO.println s!"EXPORTS   [{UpfrontObjects.symbol}] arity={b.arity} abi=tagged63"
     return 0
 
+private def writeWasm (opts : CliOpts) (wm : Option WasmModule) : IO UInt32 := do
+  let some path := opts.output | return 2
+  let some m := wm | do
+    IO.eprintln "sinterc: Wasm output cannot represent this module or its export list"
+    return 1
+  let bytes := Sinter.Object.WasmBinary.encodeWasmBinary m
+  IO.FS.writeBinFile path bytes
+  IO.println s!"WASM {path} ({bytes.size} B, {m.funcs.length} functions, zero imports)"
+  return 0
+
+private def optimizeWasm (opts : CliOpts) (input : ByteArray) : IO UInt32 := do
+  let some src := parseWasmBinary input | do
+    IO.eprintln "sinterc: malformed or unsupported Wasm input"
+    return 1
+  unless WasmEmit.noStart input.size (input.data.toList.drop 8) &&
+      src.funcs.all (fun fn => WasmEmit.directOnly 64 fn.body) &&
+      src.funcs.length ≤ 65535 && src.types.all (fun t => t.params.length ≤ 255) do
+    IO.eprintln "sinterc: optimizer requires direct calls, no start section and SSA-sized indices"
+    return 1
+  let some raw := compileWasmModule src | do
+    IO.eprintln "sinterc: invalid Wasm input or unsupported SSA lowering"
+    return 1
+  writeWasm opts (WasmEmit.reemit src (checkedMiddleEnd raw))
+
 private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodies := {}) : IO UInt32 := do
   if opts.allowPartial && (opts.pluginMode || opts.mode != "compile-olean") then
     IO.eprintln "sinterc: --allow-partial requires standalone compile-olean"
@@ -390,6 +432,13 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let rtExports : List (String × Nat) :=
         if opts.noRuntime then []
         else Sinter.Runtime.runtimeExports
+      if opts.wasm then
+        unless checkModuleWf mod do
+          IO.eprintln "sinterc: ill-formed SSA after lowering"
+          return 1
+        let rc ← writeWasm opts (WasmEmit.emitWasmModule mod (rtExports ++ kernelExports))
+        if rc == 0 then IO.println s!"containsPartialDefs={artifact.containsPartialDefs}"
+        return rc
       let rc ← emitCertifiedModule (.inl mod) (rtExports ++ kernelExports) opts.outDir opts.libStem opts
       let _ ← phaseTime opts "RegAlloc+Emit" checked
       if rc == 0 then
@@ -427,6 +476,9 @@ private def runInspectOlean (path : String) : IO UInt32 := do
     return 0
 
 def runCli (args : List String) : IO UInt32 := do
+  if let ["emit-continuant", dir] := args then
+    Sinter.Splice.Euler.writeKernel dir
+    return 0
   match parseArgs args {} with
   | .error "HELP" =>
     IO.println usageText
@@ -435,7 +487,20 @@ def runCli (args : List String) : IO UInt32 := do
     IO.eprintln s!"sinterc: {msg}\n\n{usageText}"
     return 2
   | .ok opts =>
-    if opts.exe != opts.output.isSome || (opts.exe && (opts.mode != "compile-olean" ||
+    if opts.mode == "optimize-wasm" then
+      let [path] := opts.inputs | do
+        IO.eprintln "sinterc: optimize-wasm expects one input"
+        return 2
+      if opts.output.isNone || opts.exe || opts.wasm || opts.pluginMode || opts.verified ||
+          opts.allowPartial || opts.noRuntime || opts.trustedHeap || !opts.entries.isEmpty then
+        IO.eprintln "sinterc: expected optimize-wasm <in.wasm> -o <out.wasm>"
+        return 2
+      return ← optimizeWasm opts (← IO.FS.readBinFile path)
+    if opts.wasm && (opts.mode != "compile-olean" || opts.exe || opts.pluginMode ||
+        opts.verified || opts.trustedHeap || opts.output.isNone) then
+      IO.eprintln "sinterc: --wasm requires standalone compile-olean with -o <out.wasm>"
+      return 2
+    if (opts.exe || opts.wasm) != opts.output.isSome || (opts.exe && (opts.mode != "compile-olean" ||
         opts.verified || opts.pluginMode || opts.noRuntime || opts.entries.length != 1)) then
       IO.eprintln "sinterc: --exe -o <path> requires compile-olean with one entry and the runtime"
       return 2
@@ -460,7 +525,7 @@ def runCli (args : List String) : IO UInt32 := do
         return 2
       let start ← IO.monoNanosNow
       if opts.verified then
-        let mut envs : List KEnv := []
+        let mut envsRev : List KEnv := []
         let mut totalConsts := 0
         for path in opts.inputs do
           let bytes ← IO.FS.readBinFile path
@@ -473,9 +538,9 @@ def runCli (args : List String) : IO UInt32 := do
               IO.eprintln "sinterc: verified compilation refused: stripped @[csimp] witness"
               return 1
             totalConsts := totalConsts + m.constCount
-            envs := envs ++ [m.kenv]
+            envsRev := m.kenv :: envsRev
         let _ ← phaseTime opts "decodeOlean" start
-        let merged := mergeKEnvs envs
+        let merged := mergeKEnvs envsRev.reverse
         IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
         return ← runVerified merged opts
       let files ← opts.inputs.mapM fun (path : String) => IO.FS.readBinFile path

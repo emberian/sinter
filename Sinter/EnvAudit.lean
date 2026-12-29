@@ -258,22 +258,41 @@ private def discoverSinterModules : IO (Array Name) := do
           mods := mods.push m
   return mods
 
-private def definesMain (m : Name) : IO Bool := do
+private def moduleInfo (m : Name) : IO (Bool × Array Name) := do
   let olean ← findOLean m
-  unless ← olean.pathExists do return false
-  let (data, region) ← readModuleData olean
-  let hasMain := data.constNames.contains `main
-  unsafe region.free
-  return hasMain
+  unless ← olean.pathExists do return (false, #[])
+  let (data, _) ← readModuleData olean
+  return (data.constNames.contains `main, data.imports.map (·.module))
+
+private partial def reachesMain (info : Std.HashMap Name (Bool × Array Name))
+    (memo : Std.HashMap Name Bool) (m : Name) : Bool × Std.HashMap Name Bool :=
+  if let some ans := memo.get? m then (ans, memo)
+  else
+    let (direct, imps) := info.getD m (false, #[])
+    let memo := memo.insert m direct -- cycle guard
+    if direct then (true, memo)
+    else
+      let (anyImp, memo) := imps.foldl (init := (false, memo)) fun (acc, mem) imp =>
+        if acc then (true, mem)
+        else reachesMain info mem imp
+      (anyImp, memo.insert m anyImp)
 
 private unsafe def loadEnvironments (mods : Array Name) : IO (Array Environment) := do
   let present ← mods.filterM fun m => do pure (← (← findOLean m).pathExists)
-  let exes ← present.filterM definesMain
-  let lib := (present.filter (!exes.contains ·)).map fun m => { module := m : Import }
+  let mut info : Std.HashMap Name (Bool × Array Name) := {}
+  for m in present do
+    info := info.insert m (← moduleInfo m)
+  let mut memo : Std.HashMap Name Bool := {}
+  let mut exes : Array Name := #[]
+  let mut libNames : Array Name := #[]
+  for m in present do
+    let (hasM, memo') := reachesMain info memo m
+    memo := memo'
+    if hasM then exes := exes.push m else libNames := libNames.push m
+  let lib := libNames.map fun m => { module := m : Import }
   let (_, base) ← withImporting <| (importModulesCore lib).run
   let mut envs := #[]
-  for extra in #[#[]] ++ exes.map (fun m => #[{ module := m : Import }]) do
-    if lib.isEmpty && extra.isEmpty then continue
+  for extra in (if lib.isEmpty then #[] else #[#[]]) ++ exes.map (fun m => #[{ module := m : Import }]) do
     enableInitializersExecution
     let env ← withImporting do
       let (_, state) ← (importModulesCore extra).run base

@@ -28,6 +28,14 @@ theorem laws {op : AnfPrimOp} {z : UInt64} (ok : unit? op = some z) (a b c : UIn
 
 #trjitt_verify_axioms laws
 
+theorem commutative {op : AnfPrimOp} {z : UInt64} (ok : unit? op = some z) (a b : UInt64) :
+    evalAnfPrim op a b = evalAnfPrim op b a := by
+  cases op <;> simp [unit?] at ok <;>
+    simp [evalAnfPrim, UInt64.add_comm, UInt64.mul_comm, UInt64.or_comm,
+      UInt64.and_comm, UInt64.xor_comm]
+
+#trjitt_verify_axioms commutative
+
 structure Plan where
   self : Nat
   worker : Nat
@@ -50,12 +58,16 @@ def ordinary (c : Plan) : AnfRhs → Bool
   | .directCall f args => f != c.self && f < c.worker && args.all (small c)
   | _ => false
 
+/-- Normalize the recursive operand on either side. Reject a second
+    occurrence of the recursive result in the other operand. -/
 def site (c : Plan) (r : Nat) (xs : List AnfAtom) : AnfExp → Option AnfAtom
-  | .letVal y (.prim op a (.var b)) (.ret (.var z)) =>
-    if b = r ∧ y = z ∧ op = c.op ∧ small c a ∧ ¬atomTouchesVar r a ∧
-       xs.all (small c) ∧ xs.length = c.arity ∧
+  | .letVal y (.prim op a b) (.ret (.var z)) =>
+    if y = z ∧ op = c.op ∧ xs.all (small c) ∧ xs.length = c.arity ∧
        c.layout.wide.contains r = c.layout.wideResult ∧
-       c.layout.wide.contains y = c.layout.wideResult then some a else none
+       c.layout.wide.contains y = c.layout.wideResult then
+      if b = .var r ∧ small c a ∧ ¬atomTouchesVar r a then some a
+      else if a = .var r ∧ small c b ∧ ¬atomTouchesVar r b then some b else none
+    else none
   | _ => none
 
 def selfArgs (f : Nat) : AnfRhs → Option (List AnfAtom)
@@ -449,24 +461,63 @@ theorem dstStep (h : Fits c acc ρ σ) (os : Table) (j : Nat) {a : AnfAtom} {xs 
     simp only [evalPureAtom,lookup_bind,ite_true]
     cases evalPureAtoms ρ xs <;> rfl
 
+theorem swap_step (law : unit? c.op = some c.unit) (i y : Nat) (ρ : PureEnv)
+    (a b : AnfAtom) :
+    evalPureExp i ds ρ [] (.letVal y (.prim c.op b a) (.ret (.var y))) =
+    evalPureExp i ds ρ [] (.letVal y (.prim c.op a b) (.ret (.var y))) := by
+  cases i with
+  | zero => rfl
+  | succ i =>
+    rw [evalPureExp,evalPureExp]
+    cases i with
+    | zero => rfl
+    | succ i =>
+      rw [evalPureRhs,evalPureRhs]
+      cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
+      case some.some v w =>
+        cases v <;> cases w <;> first | rfl | simp [commutative law]
+      all_goals rename_i v; cases v <;> rfl
+
 theorem site_ok {r : Nat} {xs : List AnfAtom} {e : AnfExp}
-    (hs : (site c r xs e).isSome = true) :
-    ∃ y a, e = .letVal y (.prim c.op a (.var r)) (.ret (.var y)) ∧
+    (law : unit? c.op = some c.unit) (hs : (site c r xs e).isSome = true) :
+    ∃ y a, (∀ ds i ρ, evalPureExp i ds ρ [] e =
+      evalPureExp i ds ρ [] (.letVal y (.prim c.op a (.var r)) (.ret (.var y)))) ∧
       (site c r xs e).getD (.scalar 0) = a ∧ small c a = true ∧
       ¬atomTouchesVar r a = true ∧ xs.all (small c) = true := by
-  unfold site at hs
-  split at hs <;> try contradiction
-  split at hs <;> try contradiction
+  generalize he : site c r xs e = res at hs ⊢
+  unfold site at he
+  split at he <;> try (subst res; contradiction)
+  split at he <;> try (subst res; contradiction)
   rename_i h
-  obtain ⟨rfl,rfl,rfl,ha,hr,hxs,rest⟩ := h
-  exact ⟨_,_,rfl,by simp only [site,ha,hr,hxs,rest.1,rest.2.1,rest.2.2]; simp,ha,hr,hxs⟩
+  obtain ⟨rfl,rfl,hxs,_⟩ := h
+  split at he
+  · rename_i h
+    obtain ⟨rfl,ha,hr⟩ := h
+    subst res
+    exact ⟨_,_,fun _ _ _ => rfl,rfl,ha,hr,hxs⟩
+  split at he <;> try (subst res; contradiction)
+  rename_i h
+  obtain ⟨rfl,ha,hr⟩ := h
+  subst res
+  exact ⟨_,_,fun _ _ _ => swap_step law _ _ _ _ _,rfl,ha,hr,hxs⟩
+
+#trjitt_verify_axioms swap_step
+#trjitt_verify_axioms site_ok
 
 theorem recurse (law : unit? c.op = some c.unit) (calls : Calls c ds os fw i j)
     (h : Fits c acc ρ σ) {r : Nat} {xs : List AnfAtom} {e : AnfExp}
     (hs : (site c r xs e).isSome = true) :
     Dir fw (post c acc (evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs) e)))
       (evalPureExp (j+2) os σ [] (backedge c acc.isSome ((site c r xs e).getD (.scalar 0)) xs)) := by
-  obtain ⟨y,a,rfl,hget,ha,hr,hxs⟩ := site_ok hs
+  obtain ⟨y,a,he,hget,ha,hr,hxs⟩ := site_ok law hs
+  have orig : evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs) e) =
+      evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs)
+        (.letVal y (.prim c.op a (.var r)) (.ret (.var y)))) := by
+    rw [evalPureExp,evalPureExp]
+    split
+    · exact he _ _ _
+    · rfl
+  rw [orig]
   rw [hget,srcStep _ _ _ _ _ _ _ hr,dstStep h os j ha hxs]
   cases evalPureAtom ρ a with
   | none => cases acc <;> exact same _ _

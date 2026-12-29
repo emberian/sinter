@@ -530,12 +530,12 @@ def emitCanonNanArm64 (is64 : Bool) : List UInt8 :=
   wBytes ((0x6E601C00 : UInt32) ||| (rField v31 <<< 16) ||| (rField v28 <<< 5) ||| rField v30) ++ -- BSL V30.16B, V28.16B, V31.16B
   encMovSimd16B v28 v30
 
-private def gprInput (plan : AllocPlan) (r : VReg) (scratch : AReg) : List UInt8 × AReg :=
+def gprInput (plan : AllocPlan) (r : VReg) (scratch : AReg) : List UInt8 × AReg :=
   match plan.locOf r with
   | .physGpr p => ([], physGprOf p)
   | _ => (loadVRegInto plan r scratch, scratch)
 
-private def gprOutput (plan : AllocPlan) (r : VReg) : AReg × List UInt8 :=
+def gprOutput (plan : AllocPlan) (r : VReg) : AReg × List UInt8 :=
   match plan.locOf r with
   | .physGpr p => (physGprOf p, [])
   | _ => (x0, storeFromIntoVReg plan x0 r)

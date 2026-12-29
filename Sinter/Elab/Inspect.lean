@@ -106,10 +106,20 @@ private def one (env : Environment) (cs : Compiler.CSimp.State) (n : Name) : M U
       modify fun s => { s with rules := ⟨k,kernelName r.toDeclName,kernelName r.thmName⟩ :: s.rules }
   match info with
   | .defnInfo v =>
-    let ext := if isExtern env n then some ((getExternNameFor env `c n).getD n.toString) else none
-    add (.defn k ps (← expr v.type) (← expr v.value) ext)
+    if v.safety == .safe then
+      let ext := if isExtern env n then some ((getExternNameFor env `c n).getD n.toString) else none
+      add (.defn k ps (← expr v.type) (← expr v.value) ext)
+    else
+      add (.opaqueDecl k ps (← expr v.type) none)
   | .thmInfo v => add (.thm k ps (← expr v.type) (← expr v.value))
-  | .opaqueInfo v => add (.opaqueDecl k ps (← expr v.type) (some (← expr v.value)))
+  | .opaqueInfo v =>
+    if isExtern env n then
+      let ext := some ((getExternNameFor env `c n).getD n.toString)
+      add (.defn k ps (← expr v.type) (← expr v.value) ext)
+    else if env.contains (.str n "_unsafe_rec") then
+      add (.opaqueDecl k ps (← expr v.type) none)
+    else
+      add (.opaqueDecl k ps (← expr v.type) (some (← expr v.value)))
   | .axiomInfo v => add (.axiomDecl k ps (← expr v.type))
   | .quotInfo v => add (.quotDecl k ps (← expr v.type) (match v.kind with
     | .type => .type | .ctor => .ctor | .lift => .lift | .ind => .ind))
@@ -151,7 +161,9 @@ def eraseEntry (env : KEnv) (entry : KName) : Except EraseError (Nat × EraseSt)
     | some (.defn nm ps ty v ext) => EraseM.ensureDefCompiled 512 nm ps ty v ext
     | some (.opaqueDecl nm ps ty (some v)) => EraseM.ensureDefCompiled 512 nm ps ty v none
     | some (.opaqueDecl nm _ _ none) => throw (.bodylessOpaque nm)
-    | some (.axiomDecl nm ..) => throw (.customAxiom nm)
+    | some (.axiomDecl nm ..) =>
+      if nm.toString == "Classical.choice" then throw (.noncomputableChoice nm)
+      else throw (.customAxiom nm)
     | _ => throw (.unknownConstant target)
   let index := CompileEnv.indexed env
   let view := { index with prepareBody := Dictionary.prepare index, reduceApp? := Dictionary.reduce? index }
@@ -269,14 +281,14 @@ private def describe (m : AnfModule) (d : AnfFunDecl) (explain managed : Bool) (
 
 def showMemory (m : AnfModule) (explain : Bool) (managed : Bool := true) : String := Id.run do
   let s := memory m
-  let mut lines := [s!"ANF  ctorBox {s.boxes}  mkPap {s.paps}  reset {s.resets}  reuseCtor {s.reuses}  dup {s.dups}"]
+  let mut lines := #[s!"ANF  ctorBox {s.boxes}  mkPap {s.paps}  reset {s.resets}  reuseCtor {s.reuses}  dup {s.dups}"]
   for (d,j) in m.funcs.zipIdx do
     let args := d.params.map fun (x,b) =>
       s!"v{x} " ++ (if b == .borrowed then ".borrowed" else ".owned")
-    lines := lines ++ [s!"  f{j} {d.name}({String.intercalate ", " args})"]
+    lines := lines.push s!"  f{j} {d.name}({String.intercalate ", " args})"
     for (site,k) in (sites d.body).zipIdx do
-      lines := lines ++ [s!"    #{k} {describe m d explain managed site}"]
-  return String.intercalate "\n" lines
+      lines := lines.push s!"    #{k} {describe m d explain managed site}"
+  return String.intercalate "\n" lines.toList
 
 private def regName (x86 simd : Bool) (r : UInt8) : String :=
   if x86 then
@@ -318,23 +330,23 @@ def showBackend {m : AnfModule} (p : Image m) (explain : Bool) : String := Id.ru
   let pre := slotCount before
   let rt := ir.funcs.size - p.rc.funcs.length
   let blocks := ir.funcs.foldl (fun n f => n + f.blocks.size) 0
-  let mut lines := [s!"SSA  {blocks} blocks  slots {pre} → {slotCount ir}  ObservePt {p.xw.observeTable.size}"]
+  let mut lines := #[s!"SSA  {blocks} blocks  slots {pre} → {slotCount ir}  ObservePt {p.xw.observeTable.size}"]
   for (isa,x86,bytes,plans) in [("x86-64",true,p.x.size,p.xw.funcs.map (·.alloc)),
                                 ("ARM64",false,p.a.size,p.aw.funcs.map (·.alloc))] do
     let n := plans.foldl (fun total a => total + spills a) 0
-    lines := lines ++ [s!"{isa}  {bytes} B [CERTIFIED]  GPR {registerList plans x86 false}  SIMD {registerList plans x86 true}  spills {n}"]
+    lines := lines.push s!"{isa}  {bytes} B [CERTIFIED]  GPR {registerList plans x86 false}  SIMD {registerList plans x86 true}  spills {n}"
     let offsets := if x86 then p.xw.funcs.map (·.entryOff) else p.aw.funcs.map (·.entryOff)
     if ir.funcs.size == 1 then
-      if explain then lines := lines ++ showSpills ir plans x86
+      if explain then lines := lines.append (showSpills ir plans x86).toArray
       continue
     for j in [rt:ir.funcs.size] do
       let fn := ir.funcs[j]!
       let plan := plans[j]!
       let size := (offsets[j+1]?.getD bytes) - offsets[j]!
-      lines := lines ++ [s!"  f{j-rt} {fn.name} · {size} B · {fn.blocks.size} blocks · slots {before.funcs[j]!.numOps} → {fn.numOps} · ObservePt {plan.liveAtObs.length} · spills {spills plan} ({plan.numSpills} word, {plan.numSpill128} vector)",
-        s!"    GPR {registerList #[plan] x86 false}  SIMD {registerList #[plan] x86 true}"]
-    if explain then lines := lines ++ showSpills ir plans x86
-  return String.intercalate "\n" lines
+      lines := lines.push s!"  f{j-rt} {fn.name} · {size} B · {fn.blocks.size} blocks · slots {before.funcs[j]!.numOps} → {fn.numOps} · ObservePt {plan.liveAtObs.length} · spills {spills plan} ({plan.numSpills} word, {plan.numSpill128} vector)"
+      lines := lines.push s!"    GPR {registerList #[plan] x86 false}  SIMD {registerList #[plan] x86 true}"
+    if explain then lines := lines.append (showSpills ir plans x86).toArray
+  return String.intercalate "\n" lines.toList
 
 private def inspectDecl (id : Ident) (explain : Bool) : CommandElabM Unit := do
   let i ← reflectInput id
@@ -400,6 +412,8 @@ private def decodeAt (code : ByteArray) (pc : Nat) (x86 : Bool) : Except String 
       | throw s!"x86-64 decode failed at +0x{hex pc 8}"
     return (inst.len,mnemonic (reprStr inst.mn))
   else
+    if pc + 4 > code.size then
+      throw s!"truncated ARM64 instruction at +0x{hex pc 8}"
     let word := (List.range 4).foldl (fun w i =>
       w ||| (code[pc+i]!.toUInt32 <<< (8*i).toUInt32)) (0 : UInt32)
     match decode_raw_inst word.toBitVec with

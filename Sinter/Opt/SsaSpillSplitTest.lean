@@ -77,4 +77,26 @@ theorem headerPriority :
   by decide +kernel
 
 #trjitt_verify_axioms headerPriority
+
+/-- Low-pressure leaf function with spare `.i64` registers: pre-filter skips
+    `TreeScan`/`Min` and `checkSsaSplit` hits the O(1) unchanged-function fast path. -/
+private def lowLeaf : SinterFunc :=
+  SinterFunc.ofSlots "lowLeaf" 1 .i64 #[.i64, .tok, .i64, .i64, .i64, .i64]
+    #[⟨0, 3, 0, 1, 1⟩]
+    #[.aluImm .add64 2 0 1, .alu .mul64 3 2 0, .ret .i64 3 1] #[0]
+
+set_option maxRecDepth 65536 in
+theorem tooth_unchanged_fast_skip_and_prefilter :
+    let m : SinterModule := { funcs := #[lowLeaf, idFn], entryFunc := 0 }
+    let bad := SinterFunc.ofSlots "lowLeaf" 1 .i64 #[.i64, .tok, .i64, .i64, .i64, .i64]
+      #[⟨0, 3, 0, 1, 1⟩]
+      #[.aluImm .add64 2 0 2, .alu .mul64 3 2 0, .ret .i64 3 1] #[0]
+    Dce.exactFuncEq lowLeaf (ssaSpillSplit lowLeaf) &&
+    Dce.exactFuncEq lowLeaf lowLeaf &&
+    !Dce.exactFuncEq lowLeaf bad &&
+    checkSsaSplit m m &&
+    !checkSsaSplit m { m with funcs := #[bad, idFn] } := by decide +kernel
+
+#trjitt_verify_axioms tooth_unchanged_fast_skip_and_prefilter
+
 end Sinter.Opt.Split.Tests

@@ -93,14 +93,14 @@ def alias : Scope → List Nat → List AnfAtom → Scope
   | s, x::xs, a::as => alias ((x,.atom a)::s) xs as
   | s, _, _ => s
 
-private def Valid (s : Scope) (ρ σ : PureEnv) :=
+def Valid (s : Scope) (ρ σ : PureEnv) :=
   ∀ x r, get s x = some r → ∃ v, ρ.lookup? x = some v ∧ r.read σ = some v
 
-private theorem valid_nil (ρ σ : PureEnv) : Valid [] ρ σ := by
+theorem valid_nil (ρ σ : PureEnv) : Valid [] ρ σ := by
   intro x r h
   cases h
 
-private theorem arg_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
+theorem arg_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {a b : AnfAtom} (h : arg s a = some b) :
     ∃ v, evalPureAtom ρ a = some v ∧ evalPureAtom σ b = some v := by
   cases a with
@@ -110,7 +110,7 @@ private theorem arg_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     split at h <;> try contradiction
     next he => cases h; exact hs _ _ he
 
-private theorem args_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
+theorem args_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {as bs : List AnfAtom} (h : args s as = some bs) :
     ∃ vs, evalPureAtoms ρ as = some vs ∧ evalPureAtoms σ bs = some vs := by
   induction as generalizing bs with
@@ -122,13 +122,13 @@ private theorem args_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     obtain ⟨vs,h₃,h₄⟩ := ih hc
     exact ⟨v::vs, by rw [evalPureAtoms,h₁,h₃], by rw [evalPureAtoms,h₂,h₄]⟩
 
-private theorem atom_bind (σ : PureEnv) (x : Nat) (v : PureVal) (a : AnfAtom)
+theorem atom_bind (σ : PureEnv) (x : Nat) (v : PureVal) (a : AnfAtom)
     (h : atomTouchesVar x a = false) : evalPureAtom (σ.bind x v) a = evalPureAtom σ a := by
   cases a with
   | scalar => rfl
   | var y => simp [evalPureAtom,PureEnv.bind,PureEnv.lookup?,List.find?,show (x == y) = false from h]
 
-private theorem atoms_bind (σ : PureEnv) (x : Nat) (v : PureVal) (as : List AnfAtom)
+theorem atoms_bind (σ : PureEnv) (x : Nat) (v : PureVal) (as : List AnfAtom)
     (h : as.any (atomTouchesVar x) = false) :
     evalPureAtoms (σ.bind x v) as = evalPureAtoms σ as := by
   induction as with
@@ -137,7 +137,7 @@ private theorem atoms_bind (σ : PureEnv) (x : Nat) (v : PureVal) (as : List Anf
     simp only [List.any_cons,Bool.or_eq_false_iff] at h
     rw [evalPureAtoms,atom_bind _ _ _ _ h.1,ih h.2,evalPureAtoms]
 
-private theorem same_bind {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
+theorem same_bind {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {x : Nat} (hx : fresh s x = true) (v : PureVal) :
     Valid ((x,.atom (.var x))::s) (ρ.bind x v) (σ.bind x v) := by
   intro y r hr
@@ -156,7 +156,7 @@ private theorem same_bind {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     · rw [Rep.read,atom_bind _ _ _ _ h]; exact hw'
     · rw [Rep.read,atoms_bind _ _ _ _ h]; exact hw'
 
-private theorem shadow {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
+theorem shadow {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {x : Nat} {v : PureVal} {r : Rep} (hr : r.read σ = some v) :
     Valid ((x,r)::s) (ρ.bind x v) σ := by
   intro y q h
@@ -170,7 +170,7 @@ private theorem shadow {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     obtain ⟨w,hw,hw'⟩ := hs _ _ h'
     exact ⟨w,by simpa [PureEnv.bind,PureEnv.lookup?,List.find?,eq] using hw,hw'⟩
 
-private theorem extend_ok {s s' : Scope} {ρ σ : PureEnv} {xs : List Nat} {vs : List PureVal}
+theorem extend_ok {s s' : Scope} {ρ σ : PureEnv} {xs : List Nat} {vs : List PureVal}
     (hs : Valid s ρ σ) (he : extend s xs = some s') (hl : xs.length = vs.length) :
     Valid s' (ρ.bindMany xs vs) (σ.bindMany xs vs) := by
   induction xs generalizing s ρ σ vs with
@@ -183,7 +183,7 @@ private theorem extend_ok {s s' : Scope} {ρ σ : PureEnv} {xs : List Nat} {vs :
       split at he <;> try contradiction
       next hx => exact ih (same_bind hs hx v) he (Nat.succ.inj hl)
 
-private theorem vals_len {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
+theorem vals_len {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
     (h : evalPureAtoms σ fs = some vs) : fs.length = vs.length := by
   induction fs generalizing vs with
   | nil => cases h; rfl
@@ -192,7 +192,7 @@ private theorem vals_len {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
     split at h <;> try contradiction
     next he => cases h; exact congrArg Nat.succ (ih he)
 
-private theorem alias_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
+theorem alias_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     (xs : List Nat) {fs : List AnfAtom} {vs : List PureVal} (h : evalPureAtoms σ fs = some vs) :
     Valid (alias s xs fs) (ρ.bindMany xs vs) σ := by
   induction xs generalizing ρ s fs vs with
@@ -205,7 +205,7 @@ private theorem alias_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
       split at h <;> try contradiction
       next ha ht => cases h; exact ih (shadow hs (r := .atom a) ha) ht
 
-private theorem projection {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
+theorem projection {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
     (h : evalPureAtoms σ fs = some vs) {i : Nat} {a : AnfAtom} (ha : fs[i]? = some a) :
     vs[i]? = evalPureAtom σ a := by
   induction fs generalizing i vs with
@@ -232,7 +232,7 @@ private theorem outside (ys : List Nat) (ws : List PureVal) (τ : PureEnv) (x : 
       exact (ih ws (τ.bind y w) h.2).trans (by
         simp [PureEnv.bind,PureEnv.lookup?,List.find?,Ne.symm h.1])
 
-private theorem fields_read (σ : PureEnv) (xs : List Nat) (vs : List PureVal)
+theorem fields_read (σ : PureEnv) (xs : List Nat) (vs : List PureVal)
     (hn : xs.Nodup) (hl : xs.length = vs.length) :
     evalPureAtoms (σ.bindMany xs vs) (xs.map AnfAtom.var) = some vs := by
   induction xs generalizing vs σ with
@@ -278,7 +278,7 @@ def selectArm (t : UInt16) (n : Nat) : List AnfAlt → Option (List Nat × AnfEx
   | .mk tag sc ps e :: rest =>
     if !sc && t == tag && ps.length == n then some (ps,e) else selectArm t n rest
 
-private theorem select_ok (t : UInt16) (vs : List PureVal) (as : List AnfAlt) :
+theorem select_ok (t : UInt16) (vs : List PureVal) (as : List AnfAlt) :
     findMatchingPureAlt (.ctor t vs) as =
       (selectArm t vs.length as).map fun (ps,e) => (ps,vs,e) := by
   induction as with
@@ -287,6 +287,20 @@ private theorem select_ok (t : UInt16) (vs : List PureVal) (as : List AnfAlt) :
     cases a with
     | mk tag sc ps e =>
       cases sc <;> simp [findMatchingPureAlt,selectArm,ih] <;> split <;> rfl
+
+#trjitt_verify_axioms valid_nil
+#trjitt_verify_axioms arg_ok
+#trjitt_verify_axioms args_ok
+#trjitt_verify_axioms atom_bind
+#trjitt_verify_axioms atoms_bind
+#trjitt_verify_axioms same_bind
+#trjitt_verify_axioms shadow
+#trjitt_verify_axioms extend_ok
+#trjitt_verify_axioms vals_len
+#trjitt_verify_axioms alias_ok
+#trjitt_verify_axioms projection
+#trjitt_verify_axioms fields_read
+#trjitt_verify_axioms select_ok
 
 inductive Action where
   | emit (r : AnfRhs)

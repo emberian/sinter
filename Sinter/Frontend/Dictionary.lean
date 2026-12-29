@@ -110,8 +110,13 @@ private def localST : Nat → Cells → KExpr → Option KExpr
     let modify := op == .mkStr3 "ST" "Ref" "modify"
     guard (swap || modify || op == .mkStr3 "ST" "Ref" "set")
     let v := if modify then betaApps arg [.bvar prev] else arg
-    let result := if swap then KExpr.bvar prev else .const (.mkStr2 "Unit" "unit") []
-    let next := liftBVar 0 1 (substBVar0 0 result body)
+    if swap then
+      -- Bind the old payload under its own fresh binder so it never collides
+      -- with cell `id` when `prev == id` (e.g. swapping immediately after `mkRef`).
+      let updated := xs.map fun (k,i) => (k+2, if k == id then 1 else i+2)
+      return .letE .anonymous t v
+        (.letE name (liftBVar 0 1 ty) (.bvar (prev + 1)) (← localST fuel updated (liftBVar 1 1 body)))
+    let next := liftBVar 0 1 (substBVar0 0 (.const (.mkStr2 "Unit" "unit") []) body)
     let updated := xs.map fun (k,i) => (k+1, if k == id then 0 else i+1)
     return .letE .anonymous t v (← localST fuel updated next)
 
@@ -140,7 +145,8 @@ def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr :
     let m :: dict :: rest := args | none
     let inst ← monad? nm m dict
     if let .const name _ := inst then
-      if name == .mkStr2 "Id" "instMonad" && extractHeadConst? m == some (.mkSimple "Id") then
+      let isExactId := match m with | .const (.mkSimple "Id") _ => true | _ => false
+      if name == .mkStr2 "Id" "instMonad" && isExactId then
         if nm == .mkStr2 "Pure" "pure" then
           let _ :: x :: extra := rest | none
           return betaApps x extra
@@ -154,6 +160,7 @@ def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr :
   let _ :: inst :: _ := args | none
   let some (.defn _ _ (.forallE _ _ (.forallE _ dom _)) v none) := env.findDecl? nm | none
   guard (extractHeadConst? dom == some (.mkSimple "Monad"))
+  guard (!(exprUsedConsts v).contains nm)
   let (.const name _, _) := inst.getAppFnArgs | none
   guard (name == .mkStr2 "Id" "instMonad" || (body? env name).isSome)
   return betaApps v args
@@ -193,5 +200,64 @@ theorem tooth_pure_instance :
   decide +kernel
 
 #trjitt_verify_axioms tooth_pure_instance
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+/-- #tooth. Swapping a freshly allocated `ST.Ref` (where `prev == id`) must keep the
+    returned old value distinct from the cell binder and pass `noEscape`, evaluating to `10 + 20 = 30`. -/
+theorem tooth_swap_fresh_ref :
+    let nat := KExpr.const (.mkSimple "Nat") []
+    let stW := KExpr.app (.const (.mkSimple "ST") []) (.bvar 0)
+    let stW1 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 1)
+    let stW2 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 2)
+    let stW3 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 3)
+    let mkBind (w m a b act cont : KExpr) :=
+      let inst := KExpr.app (.const (.mkSimple "instMonadST") []) w
+      let bindInst := KExpr.mkApps (.const (.mkStr2 "Monad" "toBind") []) [m, inst]
+      KExpr.mkApps (.const (.mkStr2 "Bind" "bind") []) [m, bindInst, a, b, act, cont]
+    let mkPure (w m a v : KExpr) :=
+      let inst := KExpr.app (.const (.mkSimple "instMonadST") []) w
+      let appInst := KExpr.mkApps (.const (.mkStr2 "Monad" "toApplicative") []) [m, inst]
+      let pureInst := KExpr.mkApps (.const (.mkStr2 "Applicative" "toPure") []) [m, appInst]
+      KExpr.mkApps (.const (.mkStr2 "Pure" "pure") []) [m, pureInst, a, v]
+    let mkOp (op : KName) (w m : KExpr) (extra : List KExpr) :=
+      let lift := KExpr.app (.const (.mkSimple "instMonadLiftT") []) m
+      KExpr.mkApps (.const op []) (w :: m :: lift :: nat :: extra)
+    -- `runST fun σ => do let r ← ST.mkRef 10; let old ← r.swap 20; let cur ← r.get; pure (old + cur)`
+    let retAdd := mkPure (.bvar 3) stW3 nat
+      (KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [.bvar 1, .bvar 0])
+    let stepGet := mkBind (.bvar 2) stW2 nat nat
+      (mkOp (.mkStr3 "ST" "Ref" "get") (.bvar 2) stW2 [.bvar 1])
+      (.lam (.mkSimple "cur") nat retAdd)
+    let stepSwap := mkBind (.bvar 1) stW1 nat nat
+      (mkOp (.mkStr3 "ST" "Ref" "swap") (.bvar 1) stW1 [.bvar 0, .lit (.natVal 20)])
+      (.lam (.mkSimple "old") nat stepGet)
+    let body := mkBind (.bvar 0) stW nat nat
+      (mkOp (.mkStr2 "ST" "mkRef") (.bvar 0) stW [.lit (.natVal 10)])
+      (.lam (.mkSimple "r") nat stepSwap)
+    (match reduce? {} (.mkSimple "runST") [nat, .lam (.mkSimple "σ") (.sort (.succ .zero)) body] with
+     | some lowered =>
+       match (EraseM.lowerExprCps 64 [] [] lowered (fun a => pure (.ret a))).run { env := {} } with
+       | .ok (anf, st) => Sinter.Perceus.evalPureExp 64 st.outFuncs.toList [] [] anf == some (.scalar 30)
+       | .error _ => false
+     | none => false) = true := by decide +kernel
+
+/-- #tooth. A self-recursive `[Monad m]` function must NOT be unfolded unconditionally by `reduce?`. -/
+theorem tooth_recursive_monad_no_unroll :
+    let nat := KExpr.const (.mkSimple "Nat") []
+    let mRec := KName.mkSimple "monadLoop"
+    let monadApp := KExpr.app (.const (.mkSimple "Monad") []) (.bvar 0)
+    let ty := KExpr.forallE (.mkSimple "m") (.sort (.succ .zero))
+      (.forallE (.mkSimple "inst") monadApp (.forallE (.mkSimple "n") nat nat))
+    let body := KExpr.lam (.mkSimple "m") (.sort (.succ .zero))
+      (.lam (.mkSimple "inst") monadApp
+        (.lam (.mkSimple "n") nat
+          (KExpr.mkApps (.const mRec []) [.bvar 2, .bvar 1, .bvar 0])))
+    let env : KEnv := { decls := [.defn mRec [] ty body none] }
+    reduce? env mRec [.const (.mkSimple "Id") [], .const (.mkStr2 "Id" "instMonad") [], .lit (.natVal 3)] = none := by
+  decide +kernel
+
+#trjitt_verify_axioms tooth_swap_fresh_ref
+#trjitt_verify_axioms tooth_recursive_monad_no_unroll
 
 end Sinter.Frontend.Dictionary
