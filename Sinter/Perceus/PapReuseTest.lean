@@ -75,7 +75,7 @@ two or three arguments must not allocate an intermediate closure. -/
 theorem saturated :
     let m := lowerAnfToSinterModule source runtimeFuncs
     checkModuleWf m &&
-      match evalModulePredecoded 1500 m [] (mkFreshHeapArenas 1024 64) with
+      match evalModulePredecoded 2700 m [] (mkFreshHeapArenas 2048 64) with
       | some (rv,h :: _) => rv == tagScalar 21 && word h 24 == 2
       | _ => false := by decide +kernel
 
@@ -85,7 +85,7 @@ private def recycle (oldTag : UInt16) : Bool :=
     body := .letVal 0 (.ctorBox oldTag [.scalar 5,.scalar 7]) reuse.body }
   let m := lowerAnfToSinterModule ⟨[d],0⟩ runtimeFuncs
   checkModuleWf m &&
-    match evalModulePredecoded 1200 m [] (mkFreshHeapArenas 1024 64) with
+    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
     | some (p,h :: _) =>
       word h 24 == 1 && word h 32 == 1 &&
       word h p.toNat == packSplitObjHdr 1 9 2 0 &&
@@ -111,7 +111,7 @@ private def dupBinderReuse : Bool :=
         (.letVal 4 (.reuseCtor 1 9 [.var 2, .var 2]) (.ret (.var 4)))) }
   let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
   checkModuleWf m &&
-    match evalModulePredecoded 1200 m [] (mkFreshHeapArenas 1024 64) with
+    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
     | some (p, h :: _) =>
       word h 24 == 1 && word h 32 == 1 &&
       word h p.toNat == packSplitObjHdr 1 9 2 0 &&
@@ -130,7 +130,7 @@ private def crossSplitReuse : Bool :=
         (.letVal 4 (.reuseCtor 1 9 [.var 2, .scalar 19]) (.ret (.var 4)))) }
   let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
   checkModuleWf m &&
-    match evalModulePredecoded 1200 m [] (mkFreshHeapArenas 1024 64) with
+    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
     | some (p, h :: _) =>
       word h 24 == 1 && word h 32 == 1 &&
       word h p.toNat == packSplitObjHdr 1 9 1 1 &&

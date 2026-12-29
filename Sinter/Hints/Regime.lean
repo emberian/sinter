@@ -50,7 +50,7 @@ structure PerfViolation where
 
 /-! ## Scratch lifetime
 
-The segment owns a contiguous range of 512 heap slots. Bulk clear writes
+The segment owns a contiguous range of 2048 heap slots. Bulk clear writes
 only the fixed metadata. The projected RcHeap is a denotational view, never
 built by the clear operation. A cleared allocation bit hides stale storage. -/
 
@@ -62,7 +62,7 @@ structure ScratchPhase where
 namespace ScratchPhase
 
 def localSlot (p : ScratchPhase) (i : HeapAddr) : Bool :=
-  p.base ≤ i && i < p.base + 512
+  p.base ≤ i && i < p.base + 2048
 
 def clear (p : ScratchPhase) : ScratchPhase := { p with seg := Segment.empty }
 
@@ -71,11 +71,11 @@ def heap (p : ScratchPhase) : RcHeap :=
       if p.localSlot i.val && !p.seg.isAllocated (i.val - p.base) then .free
       else p.backing.cells[i] }
 
-/-- Three 512-bit planes, four 128-bit stores per plane. No payload scan. -/
+/-- Three 2048-bit planes, sixteen 128-bit stores per plane. No payload scan. -/
 theorem clear_metadata (p : ScratchPhase) :
-    p.clear.seg.allocWords = Array.replicate 8 0 ∧
-    p.clear.seg.markWords = Array.replicate 8 0 ∧
-    p.clear.seg.perceusOwnedWords = Array.replicate 8 0 ∧
+    p.clear.seg.allocWords = Array.replicate 32 0 ∧
+    p.clear.seg.markWords = Array.replicate 32 0 ∧
+    p.clear.seg.perceusOwnedWords = Array.replicate 32 0 ∧
     p.clear.seg.fullSummary = 0 ∧ p.clear.backing = p.backing :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
 

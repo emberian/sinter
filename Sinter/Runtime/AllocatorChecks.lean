@@ -82,10 +82,11 @@ end RcGuard
 /-- A ready lease for the last two slots of a compact heap. Use a warm
     word so the byte-array and list interpreters compare the pop directly. -/
 private def leasedFixture : Array ArenaView :=
-  let h := (mkFreshHeapArenas 512 64)[0]!
+  let h := (mkFreshHeapArenas 2048 64)[0]!
   let ones := IncineratorGc.allOnes
-  let ws : List UInt64 := [512,512] ++ List.replicate 6 0 ++ [128] ++ List.replicate 7 0 ++
-    List.replicate 16 ones ++ List.replicate 8 0 ++ [255,0,6,0,0,256,3,0] ++ List.replicate 18 0
+  let ws : List UInt64 := [1408,1408] ++ List.replicate 6 0 ++ [256] ++ List.replicate 23 0 ++
+    List.replicate 64 ones ++ List.replicate 32 0 ++ [fullSummary,0,6,0,2,1024,3,0,1152] ++
+    List.replicate 121 0
   #[{ h with bytes := ByteArray.mk ⟨ws.flatMap wordBytes⟩ }]
 
 set_option maxHeartbeats 6400000 in
@@ -97,7 +98,7 @@ theorem evalModulePredecoded_agrees_with_evalModule_on_alloc :
      let ars := leasedFixture
      match evalModule 96 m [10, 2] ars, evalModulePredecoded 96 m [10, 2] ars with
      | some (.returned rv1 ars1 _), some (rv2, bs2 :: _) =>
-       rv1 == 384 && rv1 == rv2 && ars1[0]!.bytes.data.toList == bs2
+       rv1 == 1280 && rv1 == rv2 && ars1[0]!.bytes.data.toList == bs2
      | _, _ => false) = true := by decide +kernel
 
 #trjitt_verify_axioms evalModulePredecoded_agrees_with_evalModule_on_alloc
@@ -125,7 +126,7 @@ private def schedulerTrial : Option (List UInt64) := do
       vd[0]!.readMasked .w32 true 128 0, vi[0]!.readMasked .w32 true 128 0]
 
 set_option maxRecDepth 131072 in
-set_option maxHeartbeats 3200000 in
+set_option maxHeartbeats 8000000 in
 /-- #tooth Wrong generation and replay neither publish nor consume.
     Duplicate send, wrong owner and duplicate receipt all fail. -/
 theorem tooth_scheduler_replay :
@@ -178,10 +179,10 @@ private def blockOps (fn : SinterFunc) (i : Nat) : List SinterSlot :=
 set_option maxRecDepth 65536 in
 theorem packed_lease_pop :
     let fn := runtimeFuncs[procAllocIdx.toNat]!
-    fn.getArgs fn.blocks[9]!.paramsOff fn.blocks[9]!.paramsCnt = some [13,14] ∧
-    (blockOps fn 9).take 5 = [.alu .ctz64 138 13 13,
-       .aluImm .sub64 139 13 1, .alu .and64 140 13 139,
-       .sliceStore .w64 141 heapViewId 9 140 15 offLease, .alu .or64 142 14 138] :=
+    fn.getArgs fn.blocks[12]!.paramsOff fn.blocks[12]!.paramsCnt = some [18,19] ∧
+    (blockOps fn 12).take 5 = [.alu .ctz64 143 18 18,
+       .aluImm .sub64 144 18 1, .alu .and64 145 18 144,
+       .sliceStore .w64 146 heapViewId 14 145 20 offLease, .alu .or64 147 19 143] :=
   by decide +kernel
 
 set_option maxRecDepth 65536 in
@@ -204,23 +205,25 @@ theorem packed_scan_loops :
     r.getArgs 7 5 = some [30,33,33,35,7] ∧
     (blockOps r 6).take 2 = [.aluImm .lshr64 40 10 48, .aluImm .and64 41 40 255] ∧
     (blockOps r 6).getLast? = some (.br 7 12 2 44) ∧
-    r.getArgs 12 5 = some [18,41,48,51,13] ∧
+    r.getArgs 12 6 = some [18,41,48,48,53,13] ∧
     r.getArgs r.blocks[7]!.paramsOff r.blocks[7]!.paramsCnt = some [12,13] ∧
     blockOps r 7 = [.observePt 30 14, .cmp .ult false 45 12 13, .brCond 45 8 14 0 9 14 0 14] ∧
     blockOps r 8 = [.aluImm .shl64 46 12 3,.alu .add64 47 0 46,
-      .sliceLoad .w64 true 48 0 47 15 8,.call .i64 49 50 procDropLazyIdx 14 1 15,
-      .aluImm .add64 51 12 1,.br 7 15 2 50] ∧
+      .sliceLoad .w64 true 48 0 47 15 8,.call .i64 49 50 procSatbLogIdx 14 1 15,
+      .call .i64 51 52 procDropLazyIdx 15 1 50,
+      .aluImm .add64 53 12 1,.br 7 16 2 52] ∧
     (blockOps d 2).drop 4 = [.sliceLoad .w64 true 22 0 21 19 0,
       .aluImm .lshr64 23 22 48,.aluImm .and64 24 23 255,
       .aluImm .lshr64 25 22 32,.const64 .i64 26 65533,.cmp .eq false 27 25 26,
       .brCond 27 3 6 0 4 6 3 19] ∧
     blockOps d 3 = [.sliceLoad .w64 true 28 0 21 5 8, .aluImm .add64 29 21 16, .br 4 9 3 5] ∧
-    d.getArgs 6 10 = some [13,24,21,13,28,29,33,36,7,8] ∧
+    d.getArgs 6 11 = some [13,24,21,13,28,29,33,33,38,7,8] ∧
     d.getArgs d.blocks[4]!.paramsOff d.blocks[4]!.paramsCnt = some [6,7,8] ∧
     blockOps d 4 = [.observePt 61 9,.cmp .ult false 30 6 7,.brCond 30 5 12 0 6 12 0 9] ∧
     blockOps d 5 = [.aluImm .shl64 31 6 3,.alu .add64 32 8 31,
-      .sliceLoad .w64 true 33 0 32 10 8,.call .i64 34 35 procDropLazyIdx 12 1 10,
-      .aluImm .add64 36 6 1,.br 4 13 3 35] := by decide +kernel
+      .sliceLoad .w64 true 33 0 32 10 8,.call .i64 34 35 procSatbLogIdx 12 1 10,
+      .call .i64 36 37 procDropLazyIdx 13 1 35,
+      .aluImm .add64 38 6 1,.br 4 14 3 37] := by decide +kernel
 
 #trjitt_verify_axioms packed_lease_pop
 #trjitt_verify_axioms packed_scan_loops
@@ -229,19 +232,20 @@ theorem packed_scan_loops :
     drop is available. Neither the two-slot capacity nor the worklist
     can wrap around the masked view. -/
 private def pressureTrial (release : Bool) : Option (UInt64 × UInt64) := do
-  let run := fun idx args (vs : Array ArenaView) => do
-    let (r,[h,w]) ← evalModulePredecoded 600 {allocatorModule with entryFunc := idx} args vs | none
+  let run := fun idx (args : List UInt64) (vs : Array ArenaView) => do
+    let (r,[h,w]) ← evalModulePredecoded 1500 {allocatorModule with entryFunc := idx} args vs | none
     return (r, #[{vs[0]! with bytes := ByteArray.mk ⟨h⟩}, {vs[1]! with bytes := ByteArray.mk ⟨w⟩}])
-  let (p,v) ← run procAllocIdx [1,0] (mkFreshHeapArenas 512 64)
+  let vs := mkFreshHeapArenas 2048 64
+  let (p,v) ← run procAllocIdx [1,0] (vs.set! 0 (vs[0]!.writeMasked .w64 0 8 1408))
   let (_,v) ← run procAllocIdx [1,0] v
   let (_,v) ← run procDropLazyIdx [if release then p else 1] v
   let (q,v) ← run procAllocIdx [2,0] v
   return (q,v[0]!.readMasked .w64 true 0 offDropSteps)
 
 set_option maxRecDepth 131072 in
-set_option maxHeartbeats 1600000 in
+set_option maxHeartbeats 9000000 in
 theorem tooth_pressure :
-    pressureTrial true = some (384,1) ∧ pressureTrial false = none := by decide +kernel
+    pressureTrial true = some (1280,1) ∧ pressureTrial false = none := by decide +kernel
 
 #trjitt_verify_axioms tooth_pressure
 
@@ -268,9 +272,9 @@ theorem shared_interpreter :
     to `rc = 0`, promoting the parent succeeds. -/
 private def promoteGuardTrial : Option (UInt64 × UInt64 × UInt64) := do
   let run := fun idx args (vs : Array ArenaView) => do
-    let (r,[h,w]) ← evalModulePredecoded 900 {allocatorModule with entryFunc := idx} args vs | none
+    let (r,[h,w]) ← evalModulePredecoded 1500 {allocatorModule with entryFunc := idx} args vs | none
     return (r, #[{vs[0]! with bytes := ByteArray.mk ⟨h⟩}, {vs[1]! with bytes := ByteArray.mk ⟨w⟩}])
-  let (child, v) ← run procAllocIdx [10, 0] (mkFreshHeapArenas 1024 64)
+  let (child, v) ← run procAllocIdx [10, 0] (mkFreshHeapArenas 2048 64)
   let (parent, v) ← run procAllocIdx [20, 1] v
   let v := v.set! 0 (v[0]!.writeMasked .w64 parent 8 child)
   -- Attempt to promote `parent` while `child` still has local `rc = 1` -> must be refused!
@@ -291,8 +295,8 @@ theorem tooth_promote_refuses_local_child :
 /-- #tooth. Huge overflowing capacities passed to `mach_array_alloc` must trap cleanly
     (code 10) without wrapping `bytes` or `stop` and without mutating `offBumpPtr`. -/
 private def overflowArrayTrap (cap : UInt64) : Bool :=
-  let vs := mkFreshHeapArenas 1024 64
-  match evalModule 120 { allocatorModule with entryFunc := Perceus.ArrayLayout.alloc } [cap] vs with
+  let vs := mkFreshHeapArenas 2048 64
+  match evalModule 160 { allocatorModule with entryFunc := Perceus.ArrayLayout.alloc } [cap] vs with
   | some (.trapped 10 vs' _) => vs'[0]!.readMasked .w64 true 0 offBumpPtr == heapDataStart
   | _ => false
 
@@ -303,5 +307,33 @@ theorem tooth_array_alloc_overflow_traps :
 
 #trjitt_verify_axioms tooth_promote_refuses_local_child
 #trjitt_verify_axioms tooth_array_alloc_overflow_traps
+
+set_option maxRecDepth 65536 in
+/-- Inspect the linked procedure, including both argument bindings.
+    There is only one phase load on the inactive path. -/
+theorem packed_barrier :
+    let f := runtimeFuncs[procBarrierIdx.toNat]!
+    blockOps f 0 = [.const64 .i64 5 0, .sliceLoad .w64 true 6 0 5 2 offGcPhase,
+      .aluImm .sub64 7 6 1, .const64 .i64 8 3, .cmp .ult false 9 7 8,
+      .brCond 9 1 2 0 2 2 0 2] ∧
+    blockOps f 1 = [.sliceLoad .w64 true 10 0 0 3 0,
+      .call .i64 11 12 procSatbLogIdx 2 1 3, .call .i64 13 14 procSatbLogIdx 3 1 12,
+      .br 2 4 0 14] ∧ f.getArgs 2 2 = some [10,1] ∧
+    blockOps f 2 = [.sliceStore .w64 15 0 0 1 4 0, .ret .i64 1 15] := by decide +kernel
+
+#trjitt_verify_axioms packed_barrier
+
+/-- The native partition checker consumes the operation slab in block
+    order. SSA dominance alone also admits scrambled block descriptors. -/
+private def coversSlab (f : SinterFunc) : Bool :=
+  let (stop,ok) := f.blocks.toList.foldl (fun (start,ok) b =>
+    (b.endOp, ok && b.startOp == start && b.startOp < b.endOp)) (0,true)
+  ok && stop == f.numOps
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+theorem native_block_order : runtimeFuncs.toList.all coversSlab = true := by decide +kernel
+
+#trjitt_verify_axioms native_block_order
 
 end Sinter.Runtime

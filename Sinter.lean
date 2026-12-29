@@ -68,6 +68,7 @@ import Sinter.Runtime.ArrayChecks
 import Sinter.Runtime.IncineratorOps
 import Sinter.Runtime.AllocatorChecks
 import Sinter.Runtime.IncineratorGc
+import Sinter.Runtime.IncineratorLaws
 import Sinter.Runtime.DomainEffects
 import Sinter.Vat.Shape
 import Sinter.Vat.MicroVat

@@ -21,13 +21,13 @@ private def cowDriver : AnfFunDecl := {
 private def cowModule := lowerAnfToSinterModule ⟨[cowDriver],0⟩ runtimeFuncs
 
 private def inspectCow (m : SinterModule) : Bool :=
-  match evalModulePredecoded 1500 m [] (mkFreshHeapArenas 1024 64) with
+  match evalModulePredecoded 2700 m [] (mkFreshHeapArenas 2048 64) with
   | some (ptr, heap :: _) =>
     let atWord := fun (off : Nat) => Trjitt.FastByteSlab.baReadU64LE ⟨⟨heap⟩⟩ off
     let x := atWord (ptr.toNat + 8)
     let y := atWord (ptr.toNat + 16)
     let z := atWord (ptr.toNat + 24)
-    ptr == 576 && atWord 24 == 4 && x == 384 && y == 448 && z == 512 &&
+    ptr == 1472 && atWord 24 == 4 && x == 1280 && y == 1344 && z == 1408 &&
       atWord (x.toNat + 8) == 1 && atWord (x.toNat + 24) == tagScalar 4 &&
       atWord (y.toNat + 8) == 2 && atWord (y.toNat + 24) == tagScalar 8 && atWord (y.toNat + 32) == tagScalar 9 &&
       atWord (z.toNat + 8) == 2 && atWord (z.toNat + 24) == tagScalar 4 && atWord (z.toNat + 32) == tagScalar 5

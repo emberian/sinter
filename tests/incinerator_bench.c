@@ -89,7 +89,7 @@ static void report(uint64_t ops, uint64_t result) {
            samples[(nsamples * 99 + 99) / 100 - 1] / 1000., nsamples, kb, result);
 }
 
-static bool bit_at(SinterObj *o, const uint64_t map[8]) {
+static bool bit_at(SinterObj *o, const uint64_t map[32]) {
     size_t i = sinter_slot(sinter_base(o), o);
     return (map[i / 64] >> (i % 64)) & 1;
 }
@@ -103,14 +103,14 @@ static size_t audit_pool(SinterPool *p) {
     for (size_t i = 0; i < p->used; ++i) {
         SinterSegmentHdr *s = sinter_segment(p, i);
         unsigned summary = 0;
-        for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned w = 0; w < 32; ++w) {
             uint64_t reserved = sinter_reserved(sinter_capacity(s), w);
             CHECK((s->perceus[w] & reserved) == reserved);
             CHECK(!(s->perceus[w] & ~s->alloc[w]) && !s->mark[w]);
             live += __builtin_popcountll(s->alloc[w] & ~reserved);
-            summary |= (s->alloc[w] == UINT64_MAX) << w;
+            summary |= (unsigned)(s->alloc[w] == UINT64_MAX) << w;
         }
-        CHECK(summary == s->fullSummary && s->cursor < 512);
+        CHECK(summary == s->fullSummary && s->cursor < 2048);
     }
     return live;
 }
@@ -130,7 +130,7 @@ static uint64_t random_word(void) {
 
 static uint64_t summary(const SinterSegmentHdr *s) {
     uint64_t full = 0;
-    for (unsigned w = 0; w < 8; ++w) full |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
+    for (unsigned w = 0; w < 32; ++w) full |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
     return full;
 }
 
@@ -145,7 +145,7 @@ static void differential(void) {
         SinterView view = sinter_view(s);
         size_t cap = sinter_capacity(s);
         for (unsigned t = 0; t < 4096; ++t) {
-            for (unsigned w = 0; w < 8; ++w) {
+            for (unsigned w = 0; w < 32; ++w) {
                 uint64_t pad = sinter_reserved(cap, w);
                 s->alloc[w] = (t % 13 == 0 || (random_word() & 3) == 0) ?
                               UINT64_MAX : random_word() | pad;
@@ -153,7 +153,7 @@ static void differential(void) {
                 s->mark[w] = random_word() & s->alloc[w] & ~pad;
             }
             s->fullSummary = summary(s);
-            s->cursor = t % 512;
+            s->cursor = t % 2048;
             s->phase = t % 4;
             s->prototype = UINT64_C(0x0001a55a00000001);
             SinterSegmentHdr ref = *s;
@@ -174,7 +174,7 @@ static void differential(void) {
                 ref.alloc[i/64] |= b;
                 ref.perceus[i/64] |= b;
                 if (ref.phase >= SINTER_SYNC2) ref.mark[i/64] |= b;
-                ref.cursor = (i+1) % 512;
+                ref.cursor = (i+1) % 2048;
                 ref.fullSummary = summary(&ref);
                 CHECK(!memcmp(s, &ref, sizeof ref));
                 if (t & 4) {
@@ -200,7 +200,7 @@ static void differential(void) {
             ref.fullSummary = summary(&ref);
             CHECK(code.sweep(&view) == ref.fullSummary && !memcmp(s, &ref, sizeof ref));
         }
-        s->cursor = 512;
+        s->cursor = 2048;
         SinterSegmentHdr before = *s;
         CHECK(code.alloc(&view, c) == UINT64_MAX && !memcmp(s, &before, sizeof before));
     }
@@ -208,13 +208,13 @@ static void differential(void) {
 }
 
 static void geometry(void) {
-    static const unsigned caps[] = {512,512,508,254,127,63};
+    static const unsigned caps[] = {1984,992,496,248,124,62};
     CHECK(sinter_pool_init(&pool, code, 12, 1));
     vat = sinter_attach(&pool, 0);
     CHECK(!sinter_alloc(vat, 513, 0, 0) && !sinter_alloc(vat, 16, 0, 2));
     for (unsigned c = 0; c < 6; ++c) {
         size_t bytes = 16u << c;
-        SinterObj *a[513];
+        SinterObj *a[1985];
         for (unsigned i = 0; i <= caps[c]; ++i) {
             SinterObj *o = a[i] = sinter_alloc(vat, bytes, 42, 1);
             CHECK(o && o->rc == 1 && o->tag == 42 && o->nfields == 1 && !sinter_read(o, 0));
@@ -226,7 +226,7 @@ static void geometry(void) {
             atomic_store(sinter_fields(o), NULL);
         }
         SinterView view = sinter_view(sinter_base(a[0]));
-        CHECK(view.base != sinter_base(a[caps[c]]) && view.base->fullSummary == 255);
+        CHECK(view.base != sinter_base(a[caps[c]]) && view.base->fullSummary == UINT32_MAX);
         CHECK(code.alloc(&view, c) == UINT64_MAX);
         sinter_release(vat, a[1]);
         view.base->cursor = 61;
@@ -546,7 +546,7 @@ static void cycle_bench(void) {
     }
     for (unsigned round = 0; round < TRIALS; ++round) {
         fill_cycles(!round);
-        if (native) CHECK(pool.used == (N+511)/512 && audit_pool(&pool) == N);
+        if (native) CHECK(pool.used == (N+991)/992 && audit_pool(&pool) == N);
         uint64_t pause = 0;
         begin();
         if (native) {
@@ -589,15 +589,16 @@ static void sweep_bench(void) {
     roots = calloc(GROUPS, sizeof *roots);
     CHECK(objects && roots);
     fill_cycles(true);
-    CHECK(pool.used == (N+511)/512 && audit_pool(&pool) == N);
+    CHECK(pool.used == (N+991)/992 && audit_pool(&pool) == N);
     for (unsigned t = 0; t < TRIALS; ++t) {
         for (size_t i = 0; i < pool.used; ++i) {
             SinterSegmentHdr *s = sinter_segment(&pool, i);
             s->fullSummary = 0;
-            for (unsigned w = 0; w < 8; ++w) {
-                size_t off = i*512 + w*64;
-                s->alloc[w] = ~sinter_reserved(N, (unsigned)(off/64));
-                s->mark[w] = ~sinter_reserved(4*GROUPS, (unsigned)(off/64));
+            for (unsigned w = 0; w < 32; ++w) {
+                size_t off = i * 992;
+                uint64_t reserved = sinter_reserved(992, w);
+                s->alloc[w] = reserved | ~sinter_reserved(N - off, w);
+                s->mark[w] = ~sinter_reserved(off < 4*GROUPS ? 4*GROUPS-off : 0, w);
                 s->fullSummary |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
             }
         }
@@ -829,7 +830,7 @@ int main(int argc, char **argv) {
     if (counter < 0) perror("PMU unavailable, cycles missing");
 #endif
     if (native) {
-        size_t capacity = !strcmp(work, "map") ? 40 : !strcmp(work, "dag") ? 1 : (N+511)/512;
+        size_t capacity = !strcmp(work, "map") ? 40 : !strcmp(work, "dag") ? 1 : (N+991)/992;
         CHECK(sinter_pool_init(&pool, code, capacity, 1));
         vat = sinter_attach(&pool, 0);
     }

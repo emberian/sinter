@@ -102,11 +102,11 @@ theorem addrToSlotIdx_slotAddr (b : UInt64) (off shift i : Nat)
     when importing a pointer that has not already been validated. -/
 def payloadIndex? (ptr : UInt64) (off shift : Nat) : Option Nat :=
   let i := addrToSlotIdx ptr off shift
-  if i < 512 ∧ off + ((i + 1) <<< shift) ≤ 32768 ∧
+  if i < 2048 ∧ off + ((i + 1) <<< shift) ≤ 32768 ∧
       ptr = slotAddr (segmentBase ptr) off shift i then some i else none
 
 theorem payloadIndex_slotAddr (b : UInt64) (off shift i : Nat)
-    (aligned : b.toNat % 32768 = 0) (hi : i < 512)
+    (aligned : b.toNat % 32768 = 0) (hi : i < 2048)
     (fits : off + ((i + 1) <<< shift) ≤ 32768) :
     payloadIndex? (slotAddr b off shift i) off shift = some i := by
   have start : off + (i <<< shift) < 32768 := by
@@ -134,7 +134,7 @@ theorem tooth_header_is_not_payload :
 #trjitt_verify_axioms segmentBase_slotAddr
 #trjitt_verify_axioms addrToSlotIdx_slotAddr
 
-/-! ## Eight allocation words and one summary byte -/
+/-! ## 32 allocation words and one summary word -/
 
 def allOnes : UInt64 := 0xffffffffffffffff
 def bit (x : UInt64) (i : Nat) : Bool := x.toBitVec.getLsbD i
@@ -149,7 +149,7 @@ def putSlot (a : Array UInt64) (i : Nat) (v : Bool) : Array UInt64 :=
   let w := i / 64
   a.setIfInBounds w (putBit (word a w) (i % 64) v)
 
-def emptyWords : Array UInt64 := Array.replicate 8 0
+def emptyWords : Array UInt64 := Array.replicate 32 0
 
 private theorem bit_putBit (x : UInt64) {i j : Nat} (hi : i < 64) (hj : j < 64) (v : Bool) :
     bit (putBit x i v) j = if j = i then v else bit x j := by
@@ -158,8 +158,8 @@ private theorem bit_putBit (x : UInt64) {i j : Nat} (hi : i < 64) (hj : j < 64) 
     cases v <;> simp [bit, putBit, hi]
   · cases v <;> simp [bit, putBit, hj, Ne.symm h]
 
-private theorem test_putSlot {a : Array UInt64} (ha : a.size = 8) {i : Nat}
-    (hi : i < 512) (v : Bool) (j : Nat) :
+theorem test_putSlot {a : Array UInt64} (ha : a.size = 32) {i : Nat}
+    (hi : i < 2048) (v : Bool) (j : Nat) :
     testSlot (putSlot a i v) j = if j = i then v else testSlot a j := by
   unfold testSlot putSlot word
   simp only [Array.getElem?_setIfInBounds, ite_eq_left (show i / 64 < a.size by omega)]
@@ -169,7 +169,7 @@ private theorem test_putSlot {a : Array UInt64} (ha : a.size = 8) {i : Nat}
   · rw [ite_eq_right hw, ite_eq_right (show j ≠ i by omega)]
 
 def SummaryOK (a : Array UInt64) (s : UInt64) : Prop :=
-  ∀ w, w < 64 → bit s w = (decide (w < 8) && (word a w == allOnes))
+  ∀ w, w < 64 → bit s w = (decide (w < 32) && (word a w == allOnes))
 
 private def summarize (a : Array UInt64) : Nat → UInt64
   | 0 => 0
@@ -193,38 +193,38 @@ structure Segment where
   markWords : Array UInt64
   fullSummary : UInt64
   cursor : Nat
-  allocSize : allocWords.size = 8
-  ownedSize : perceusOwnedWords.size = 8
-  markSize : markWords.size = 8
+  allocSize : allocWords.size = 32
+  ownedSize : perceusOwnedWords.size = 32
+  markSize : markWords.size = 32
   summary : SummaryOK allocWords fullSummary
 
 def Segment.wf (s : Segment) : Prop :=
-  s.allocWords.size = 8 ∧ s.perceusOwnedWords.size = 8 ∧ s.markWords.size = 8 ∧
-  ∀ w, w < 64 → (bit s.fullSummary w = true ↔ w < 8 ∧ word s.allocWords w = allOnes)
+  s.allocWords.size = 32 ∧ s.perceusOwnedWords.size = 32 ∧ s.markWords.size = 32 ∧
+  ∀ w, w < 64 → (bit s.fullSummary w = true ↔ w < 32 ∧ word s.allocWords w = allOnes)
 
 theorem Segment.wellFormed (s : Segment) : s.wf := by
   refine ⟨s.allocSize, s.ownedSize, s.markSize, fun w hw => ?_⟩
   rw [s.summary w hw]
   simp
 
-def Segment.ofWords (a p m : Array UInt64) (ha : a.size = 8) (hp : p.size = 8)
-    (hm : m.size = 8) (cursor : Nat := 0) : Segment :=
-  ⟨a, p, m, summarize a 8, cursor, ha, hp, hm, summarize_spec a 8 (by decide)⟩
+def Segment.ofWords (a p m : Array UInt64) (ha : a.size = 32) (hp : p.size = 32)
+    (hm : m.size = 32) (cursor : Nat := 0) : Segment :=
+  ⟨a, p, m, summarize a 32, cursor, ha, hp, hm, summarize_spec a 32 (by decide)⟩
 
 def Segment.empty : Segment := Segment.ofWords emptyWords emptyWords emptyWords rfl rfl rfl
 def Segment.isAllocated (s : Segment) := testSlot s.allocWords
 def Segment.isMarked (s : Segment) := testSlot s.markWords
 def Segment.isOwned (s : Segment) := testSlot s.perceusOwnedWords
 
-theorem Segment.allocated_lt {s : Segment} {i : Nat} (h : s.isAllocated i = true) : i < 512 := by
-  by_cases hi : i < 512
+theorem Segment.allocated_lt {s : Segment} {i : Nat} (h : s.isAllocated i = true) : i < 2048 := by
+  by_cases hi : i < 2048
   · exact hi
   · have hw : s.allocWords.size ≤ i / 64 := by rw [s.allocSize]; omega
     simp [Segment.isAllocated, testSlot, word, Array.getElem?_eq_none hw, bit] at h
 
 #trjitt_verify_axioms Segment.allocated_lt
 
-def Segment.setAllocated (s : Segment) (i : Nat) (hi : i < 512) (v : Bool) : Segment :=
+def Segment.setAllocated (s : Segment) (i : Nat) (hi : i < 2048) (v : Bool) : Segment :=
   let a := putSlot s.allocWords i v
   let w := i / 64
   { s with
@@ -233,7 +233,7 @@ def Segment.setAllocated (s : Segment) (i : Nat) (hi : i < 512) (v : Bool) : Seg
     fullSummary := putBit s.fullSummary w (word a w == allOnes)
     summary := by
       intro j hj
-      have hw : w < 8 := by unfold w; omega
+      have hw : w < 32 := by unfold w; omega
       rw [bit_putBit _ (by omega) hj]
       by_cases h : j = w
       · subst j; simp [hw]
@@ -243,7 +243,7 @@ def Segment.setAllocated (s : Segment) (i : Nat) (hi : i < 512) (v : Bool) : Seg
           rw [Array.getElem?_setIfInBounds_ne (Ne.symm h)]
         rw [he] }
 
-theorem Segment.isAllocated_set (s : Segment) (i : Nat) (hi : i < 512) (v : Bool) (j : Nat) :
+theorem Segment.isAllocated_set (s : Segment) (i : Nat) (hi : i < 2048) (v : Bool) (j : Nat) :
     (s.setAllocated i hi v).isAllocated j = if j = i then v else s.isAllocated j :=
   test_putSlot s.allocSize hi v j
 
@@ -304,9 +304,9 @@ theorem tzcnt_freeMask (x : UInt64) (c : Nat) (hc : c < 64)
     rw [earlier j hj'] at bad
     contradiction
 
-private abbrev FreeSlot (s : Segment) := {i : Nat // i < 512 ∧ s.isAllocated i = false}
+private abbrev FreeSlot (s : Segment) := {i : Nat // i < 2048 ∧ s.isAllocated i = false}
 
-private def scanWord (s : Segment) (w c : Nat) (hw : w < 8) (hc : c < 64) : Option (FreeSlot s) :=
+private def scanWord (s : Segment) (w c : Nat) (hw : w < 32) (hc : c < 64) : Option (FreeSlot s) :=
   let k := tzcnt (freeMask (word s.allocWords w) c)
   if h : k < 64 then
     some ⟨w * 64 + k, by omega, by
@@ -318,22 +318,22 @@ private def scanWord (s : Segment) (w c : Nat) (hw : w < 8) (hc : c < 64) : Opti
 /-- Try the cursor suffix, then the lowest non-full word, including a
     possible hole before the cursor in the same word. No payload access. -/
 private def nextSlot (s : Segment) : Option (FreeSlot s) :=
-  match scanWord s (s.cursor / 64 % 8) (s.cursor % 64) (by omega) (by omega) with
+  match scanWord s (s.cursor / 64 % 32) (s.cursor % 64) (by omega) (by omega) with
   | some hit => some hit
   | none =>
-    let w := tzcnt ((~~~s.fullSummary) &&& 0xff)
-    if h : w < 8 then scanWord s w 0 h (by decide) else none
+    let w := tzcnt ((~~~s.fullSummary) &&& 0xffffffff)
+    if h : w < 32 then scanWord s w 0 h (by decide) else none
 
 def allocSlotBitmap (s : Segment) : Option (Nat × Segment) :=
   match nextSlot s with
   | none => none
   | some i =>
-    some (i.val, { s.setAllocated i.val i.property.1 true with cursor := (i.val + 1) % 512 })
+    some (i.val, { s.setAllocated i.val i.property.1 true with cursor := (i.val + 1) % 2048 })
 
 /-- #tooth A last-bit allocation fills word zero, then the cursor
     hits a second full word and must skip it. -/
 theorem sampleBitmapBoundary :
-    let s := Segment.ofWords #[0x7fffffffffffffff, allOnes, 3, 0, 0, 0, 0, 0]
+    let s := Segment.ofWords (#[0x7fffffffffffffff, allOnes, 3, 0, 0, 0, 0, 0] ++ Array.replicate 24 0)
       emptyWords emptyWords rfl rfl rfl 62
     (do
       let (i, a) ← allocSlotBitmap s
@@ -342,12 +342,12 @@ theorem sampleBitmapBoundary :
       some (63, 3, 130, true, true) := by decide +kernel
 
 theorem tooth_full_segment_refuses_allocation :
-    (allocSlotBitmap (Segment.ofWords (Array.replicate 8 allOnes) emptyWords emptyWords
+    (allocSlotBitmap (Segment.ofWords (Array.replicate 32 allOnes) emptyWords emptyWords
       rfl rfl rfl)).isNone = true := by decide +kernel
 
 theorem allocSlotBitmap_sound {s s' : Segment} {i : Nat}
     (h : allocSlotBitmap s = some (i, s')) :
-    i < 512 ∧ s.isAllocated i = false ∧ s'.isAllocated i = true ∧
+    i < 2048 ∧ s.isAllocated i = false ∧ s'.isAllocated i = true ∧
     (∀ j, j ≠ i → s'.isAllocated j = s.isAllocated j) ∧ s'.wf := by
   unfold allocSlotBitmap at h
   split at h
@@ -381,19 +381,19 @@ private theorem tzcnt_le_of_bit {x : UInt64} {i : Nat} (h : bit x i = true) : tz
   have no : bit x i = false := BitVec.getLsbD_false_of_lt_ctz lt
   simp [h] at no
 
-private theorem summary_free (s : Segment) {w : Nat} (hw : w < 8) :
-    bit ((~~~s.fullSummary) &&& 0xff) w = true ↔ word s.allocWords w ≠ allOnes := by
-  have low : bit 0xff w = true := by
-    change Nat.testBit (2^8 - 1) w = true
+private theorem summary_free (s : Segment) {w : Nat} (hw : w < 32) :
+    bit ((~~~s.fullSummary) &&& 0xffffffff) w = true ↔ word s.allocWords w ≠ allOnes := by
+  have low : bit 0xffffffff w = true := by
+    change Nat.testBit (2^32 - 1) w = true
     rw [Nat.testBit_two_pow_sub_one, decide_eq_true hw]
   have hw' : w < 64 := by omega
-  change ((~~~s.fullSummary) &&& 0xff).toBitVec.getLsbD w = true ↔ _
+  change ((~~~s.fullSummary) &&& 0xffffffff).toBitVec.getLsbD w = true ↔ _
   rw [UInt64.toBitVec_and, BitVec.getLsbD_and, UInt64.toBitVec_not, BitVec.getLsbD_not]
-  change (decide (w < 64) && !bit s.fullSummary w && bit 0xff w) = true ↔ _
+  change (decide (w < 64) && !bit s.fullSummary w && bit 0xffffffff w) = true ↔ _
   rw [s.summary w hw', low]
   simp [hw, hw']
 
-private theorem scan_empty_full (s : Segment) (w : Nat) (hw : w < 8)
+private theorem scan_empty_full (s : Segment) (w : Nat) (hw : w < 32)
     (fail : scanWord s w 0 hw (by decide) = none) : word s.allocWords w = allOnes := by
   apply (full_bits _).mpr
   intro i hi
@@ -409,7 +409,7 @@ private theorem scan_empty_full (s : Segment) (w : Nat) (hw : w < 8)
 /-- The summary fallback also finds holes behind the cursor. There are
     no spurious allocation failures, regardless of cursor position. -/
 theorem allocSlotBitmap_none_iff (s : Segment) :
-    allocSlotBitmap s = none ↔ ∀ i, i < 512 → s.isAllocated i = true := by
+    allocSlotBitmap s = none ↔ ∀ i, i < 2048 → s.isAllocated i = true := by
   constructor
   · intro fail i hi
     have miss : nextSlot s = none := by
@@ -423,7 +423,7 @@ theorem allocSlotBitmap_none_iff (s : Segment) :
         intro full
         have hit : s.isAllocated i = true := (full_bits _).mp full (i % 64) (by omega)
         simp [hit] at he
-      have hw : i / 64 < 8 := by omega
+      have hw : i / 64 < 32 := by omega
       have small := Nat.lt_of_le_of_lt (tzcnt_le_of_bit ((summary_free s hw).mpr free)) hw
       have chosen := (summary_free s small).mp (tzcnt_first _ (Nat.lt_trans small (by decide))).1
       unfold nextSlot at miss
@@ -447,23 +447,23 @@ theorem allocSlotBitmap_none_iff (s : Segment) :
 
 def sweepWord64 (a p m : UInt64) : UInt64 := a &&& (p ||| m)
 
-/-- Eight independent 64-bit updates. Clear the trace bitmap for the next
+/-- Thirty-two independent 64-bit updates. Clear the trace bitmap for the next
     cycle and rebuild the summary from the survivors. -/
 def sweepSegmentBitwise (s : Segment) : Segment :=
-  let a := Array.ofFn fun w : Fin 8 =>
+  let a := Array.ofFn fun w : Fin 32 =>
     sweepWord64 (word s.allocWords w) (word s.perceusOwnedWords w) (word s.markWords w)
   Segment.ofWords a s.perceusOwnedWords emptyWords (by simp [a]) s.ownedSize rfl
 
 theorem sampleSweep :
-    let s := Segment.ofWords #[15,0,0,0,0,0,0,allOnes] #[1,0,0,0,0,0,0,0]
-      #[10,0,0,0,0,0,0,allOnes] rfl rfl rfl
-    (sweepSegmentBitwise s).allocWords = #[11,0,0,0,0,0,0,allOnes] ∧
+    let s := Segment.ofWords (#[15,0,0,0,0,0,0,allOnes] ++ Array.replicate 24 0) (#[1,0,0,0,0,0,0,0] ++ Array.replicate 24 0)
+      (#[10,0,0,0,0,0,0,allOnes] ++ Array.replicate 24 0) rfl rfl rfl
+    (sweepSegmentBitwise s).allocWords = (#[11,0,0,0,0,0,0,allOnes] ++ Array.replicate 24 0) ∧
     (sweepSegmentBitwise s).fullSummary = 128 := by decide +kernel
 
-theorem sweepSegmentBitwise_preserves_perceus_and_marked (s : Segment) (i : Nat) (hi : i < 512) :
+theorem sweepSegmentBitwise_preserves_perceus_and_marked (s : Segment) (i : Nat) (hi : i < 2048) :
     (sweepSegmentBitwise s).isAllocated i =
       (s.isAllocated i && (s.isOwned i || s.isMarked i)) := by
-  have hw : i / 64 < 8 := by omega
+  have hw : i / 64 < 32 := by omega
   simp only [sweepSegmentBitwise, Segment.ofWords, Segment.isAllocated, Segment.isOwned,
     Segment.isMarked, testSlot, word, Array.getElem?_ofFn, dite_eq_left hw, Option.getD_some,
     sweepWord64, bit, UInt64.toBitVec_and, UInt64.toBitVec_or, BitVec.getLsbD_and, BitVec.getLsbD_or]
@@ -550,7 +550,7 @@ def dup (h : Heap) (i : Nat) : Option Heap :=
 
 /-- Transfer the frame to the drop worklist and protect its outgoing
     edges before the slot becomes available for immediate reallocation. -/
-def release (h : Heap) (i : Nat) (hi : i < 512) (t : Nat := 0) : Heap :=
+def release (h : Heap) (i : Nat) (hi : i < 2048) (t : Nat := 0) : Heap :=
   { h with
     satb := h.logFields t (h.refs i)
     seg := ((h.seg.setAllocated i hi false).setOwned i false).setMark i false
@@ -562,7 +562,7 @@ def drop (h : Heap) (i : Nat) (t : Nat := 0) : Option Heap :=
   if h.seg.isAllocated i then
     if h.rc i = RC_INCINERATOR then some h
     else if h.rc i = 1 then
-      if hi : i < 512 ∧ h.seg.isOwned i = true then some (h.release i hi.1 t) else none
+      if hi : i < 2048 ∧ h.seg.isOwned i = true then some (h.release i hi.1 t) else none
     else some { h with rc := replaceAt h.rc i (h.rc i - 1) }
   else none
 
@@ -680,7 +680,7 @@ theorem resetReuse_preserves_bitmap {h h' : Heap} {i : Nat} {t : UInt16} {fs old
     · cases ok; simp [replaceAt]
     · contradiction
 
-theorem last_drop_clears {h : Heap} {i : Nat} (hi : i < 512) (a : h.seg.isAllocated i = true)
+theorem last_drop_clears {h : Heap} {i : Nat} (hi : i < 2048) (a : h.seg.isAllocated i = true)
     (owned : h.seg.isOwned i = true) (one : h.rc i = 1) :
     ∃ out, h.drop i = some out ∧ out.seg.isAllocated i = false ∧
       out.seg.isOwned i = false ∧ out.drops = h.refs i :: h.drops := by
@@ -758,8 +758,8 @@ def enterSync2 (g : GC) (roots : List Nat) : Option GC :=
 def enterMark (g : GC) : Option GC :=
   if g.phase = .sync2 ∧ g.allAck = true then some (g.atPhase .mark) else none
 
-def satbWriteBarrier (g : GC) (t old : Nat) : GC :=
-  { g with heap := { g.heap with satb := g.heap.logFields t [old] } }
+def satbWriteBarrier (g : GC) (t old target : Nat) : GC :=
+  { g with heap := { g.heap with satb := g.heap.logFields t [old,target] } }
 
 private def writeField (g : GC) (src field target : Nat) : GC :=
   { g with heap := { g.heap with
@@ -771,7 +771,7 @@ def swap (g : GC) (t src field target : Nat) : Option GC :=
       g.heap.seg.isAllocated target = true then
     match (g.heap.refs src)[field]? with
     | none => none
-    | some old => some (writeField (satbWriteBarrier g t old) src field target)
+    | some old => some (writeField (satbWriteBarrier g t old target) src field target)
   else none
 
 def fresh (g : GC) (t count : Nat) (tag : UInt16) (fields : List Nat) : Option GC :=
@@ -865,7 +865,7 @@ inductive Reachable (h : Heap) (roots : List Nat) : Nat → Prop where
     closes the live cycle. The disconnected 4 ↔ 5 cycle is garbage.
     Slot 6 belongs to Perceus. -/
 def sampleHeap : Heap :=
-  { seg := Segment.ofWords #[127,0,0,0,0,0,0,0] #[64,0,0,0,0,0,0,0] emptyWords rfl rfl rfl 7
+  { seg := Segment.ofWords (#[127,0,0,0,0,0,0,0] ++ Array.replicate 24 0) (#[64,0,0,0,0,0,0,0] ++ Array.replicate 24 0) emptyWords rfl rfl rfl 7
     rc := fun i => if i = 6 then 1 else 0
     refs := fun i => match i with
       | 0 => [1,2]
@@ -882,12 +882,12 @@ def sampleSnapshot : Option GC := do
   enterSync2 c [0]
 
 /-- Allocate slot 7 during Sync2 and 8 after scanning the root. Overwrite
-    both references to 3 before scanning either parent. Two barrier entries
+    both references to 3 before scanning either parent. The two deletion records
     are the only way to discover 3. -/
 def sampleTrace : List Event :=
   [.ack 0, .alloc 0 0 10 [], .ack 1, .mark, .dup 1 1, .scan, .swap 0 1 0 0,
    .alloc 1 0 11 [], .drop 1 1, .swap 1 2 0 0, .scan, .scan, .scan, .scan,
-   .publish, .scan, .scan, .scan, .ack 1, .ack 0]
+   .publish, .scan, .scan, .scan, .scan, .scan, .ack 1, .ack 0]
 
 def sampleResult : Option GC := do
   let snap ← sampleSnapshot
@@ -925,7 +925,7 @@ private def mutationTrial (barrier : Bool) : Option Bool := do
   let m ← run s [.ack 0, .mark]
   let changed ← if barrier then swap m 0 1 0 1 else some (writeField m 1 0 1)
   let drained ← run changed [.scan, .scan, .publish]
-  let drained ← if barrier then run drained [.scan, .scan, .scan, .scan, .scan] else some drained
+  let drained ← if barrier then run drained [.scan, .scan, .scan, .scan, .scan, .scan] else some drained
   let swept ← enterSweep (← acknowledge drained 0)
   return swept.heap.seg.isAllocated 3
 
@@ -947,7 +947,7 @@ theorem tooth_buffered_target_refused :
       let b ← swap a 0 1 0 1
       let s ← enterSync2 (← acknowledge b 0) []
       let m ← run s [.ack 0, .mark, .ack 0]
-      return (m.buffered, (enterSweep m).isNone)) = some ([3], true) := by decide +kernel
+      return (m.buffered, (enterSweep m).isNone)) = some ([3,1], true) := by decide +kernel
 
 /-- #tooth A fresh shared cell with no mark is lost in the very next word sweep. -/
 theorem tooth_white_allocation_reclaimed :
@@ -966,7 +966,7 @@ theorem tooth_promoted_cell_survives :
   decide +kernel
 
 private def hybridHeap : Heap :=
-  { seg := Segment.ofWords #[9,0,0,0,0,0,0,0] #[1,0,0,0,0,0,0,0] emptyWords rfl rfl rfl 4
+  { seg := Segment.ofWords (#[9,0,0,0,0,0,0,0] ++ Array.replicate 24 0) (#[1,0,0,0,0,0,0,0] ++ Array.replicate 24 0) emptyWords rfl rfl rfl 4
     rc := fun i => if i = 0 then 1 else 0
     refs := fun i => if i = 0 then [3] else [] }
 
@@ -1119,6 +1119,30 @@ private theorem progress_logged {g : GC} {h : Heap} {t : Nat} {old : List Nat}
     change y ∈ h.satb t
     simp [log, replaceAt, mem]
 
+/-- Every successful logged overwrite protects both the snapshot edge
+    and the new referent. In particular a black source cannot create a
+    white edge with no gray witness. Deletion logging alone would only
+    imply the first conjunct. -/
+theorem swap_gray_witness {g out : GC} {t src field target old : Nat}
+    (active : g.phase.logging = true) (prior : (g.heap.refs src)[field]? = some old)
+    (ok : swap g t src field target = some out) :
+    old ∈ out.buffered ∧ target ∈ out.buffered ∧
+      (out.heap.refs src)[field]? = some target := by
+  unfold swap at ok
+  split at ok
+  · next valid =>
+    rw [prior] at ok
+    cases ok
+    change g.heap.phase.logging = true at active
+    obtain ⟨bound,_⟩ := List.getElem?_eq_some_iff.mp prior
+    refine ⟨(buffered_iff _ _).mpr ⟨t,valid.1,?_⟩,
+      (buffered_iff _ _).mpr ⟨t,valid.1,?_⟩, ?_⟩
+    all_goals simp [GC.satb, writeField, satbWriteBarrier, Heap.logFields, active, replaceAt,
+      List.getElem?_set_self, bound]
+  · contradiction
+
+#trjitt_verify_axioms swap_gray_witness
+
 private theorem progress_swap {g out : GC} {t src field target : Nat}
     (logging : g.phase.logging = true) (ok : swap g t src field target = some out) :
     Progress g out := by
@@ -1129,7 +1153,7 @@ private theorem progress_swap {g out : GC} {t src field target : Nat}
     · contradiction
     · next old read =>
       cases ok
-      refine progress_logged (old := [old]) logging valid.1 rfl (fun _ h => h) (fun _ h => h) ?_
+      refine progress_logged (old := [old,target]) logging valid.1 rfl (fun _ h => h) (fun _ h => h) ?_
       intro x y white ref
       by_cases h : x = src
       · subst x
@@ -1192,7 +1216,7 @@ private theorem progress_reset {g out : GC} {t i : Nat} {tag : UInt16} {fs : Lis
   · contradiction
 
 private theorem progress_release {g : GC} {t i : Nat} (active : g.phase.logging = true)
-    (ht : t < g.participants) (hi : i < 512) (owned : g.heap.seg.isOwned i = true) :
+    (ht : t < g.participants) (hi : i < 2048) (owned : g.heap.seg.isOwned i = true) :
     Progress g { g with heap := g.heap.release i hi t } := by
   have other (j : Nat) (ne : j ≠ i) :
       Finished (g.heap.release i hi t).seg j ↔ Finished g.heap.seg j := by
@@ -1539,9 +1563,9 @@ theorem sampleTrace_inhabited :
 
 /-! ## Packed SinterSSA kernels
 
-Arena 0 is segment aligned. Within each segment the eight allocation words
-begin at byte 0, the ownership words at 64, and the mark words at 128.
-The low three bits of the word argument select a word in each bitmap.
+Arena 0 is segment aligned. Within each segment the 32 allocation words
+begin at byte 0, the ownership words at 256, and the mark words at 512.
+The low five bits of the word argument select a word in each bitmap.
 -/
 
 /-- Arguments are payload pointer, word index, cursor bit and view base.
@@ -1555,7 +1579,7 @@ def mach_incinerator_seg_base_and_free : SinterFunc :=
     #[{ startOp := 0, endOp := 18, paramsOff := 0, paramsCnt := 4, tokParam := 4 }]
     #[.const64 .i64 5 segBaseMask,
       .alu .and64 6 0 5,
-      .aluImm .and64 7 1 7,
+      .aluImm .and64 7 1 31,
       .aluImm .shl64 8 7 3,
       .alu .sub64 9 6 3,
       .alu .or64 10 9 8,
@@ -1583,18 +1607,18 @@ private def sweepKernel (retTok : VReg) : SinterFunc :=
     #[.const64 .i64 4 segBaseMask,
       .alu .and64 5 0 4,
       .alu .sub64 6 5 2,
-      .aluImm .and64 7 1 7,
+      .aluImm .and64 7 1 31,
       .aluImm .shl64 8 7 3,
       .alu .or64 9 6 8,
       .sliceLoad .w64 true 10 0 9 3 0,
-      .sliceLoad .w64 true 11 0 9 3 64,
-      .sliceLoad .w64 true 12 0 9 3 128,
+      .sliceLoad .w64 true 11 0 9 3 256,
+      .sliceLoad .w64 true 12 0 9 3 512,
       .alu .or64 13 11 12,
       .alu .and64 14 10 13,
       .sliceStore .w64 15 0 9 14 3 0,
       .const64 .i64 16 0,
-      .sliceStore .w64 17 0 9 16 15 128,
-      .sliceLoad .w64 true 18 0 6 17 192,
+      .sliceStore .w64 17 0 9 16 15 512,
+      .sliceLoad .w64 true 18 0 6 17 768,
       .const64 .i64 19 allOnes,
       .cmp .eq false 20 14 19,
       .const64 .i64 21 1,
@@ -1603,12 +1627,12 @@ private def sweepKernel (retTok : VReg) : SinterFunc :=
       .alu .and64 24 18 23,
       .alu .shl64 25 20 7,
       .alu .or64 26 24 25,
-      .sliceStore .w64 27 0 6 26 17 192,
+      .sliceStore .w64 27 0 6 26 17 768,
       .ret .i64 14 retTok]
     #[0, 1, 2]
 
 /-- Arguments are payload pointer, word index and view base. Store and
-    return the survivors, clear the marks and update summary bit w at +192. -/
+    return the survivors, clear the marks and update summary bit w at +768. -/
 def mach_incinerator_sweep_word64 : SinterFunc := sweepKernel 27
 
 def incineratorRuntimeFuncs : Array SinterFunc :=
@@ -1620,12 +1644,12 @@ open Trjitt.FastByteSlab
 
 /-- A view of one segment's metadata, including the guard tail. -/
 private def sampleMetadata : ArenaView :=
-  let b := ByteArray.mk { toList := List.replicate 272 0 }
+  let b := ByteArray.mk { toList := List.replicate 1040 0 }
   let b := baWriteU64LE b 8 0x5b
-  let b := baWriteU64LE b 72 1
-  let b := baWriteU64LE b 136 0x1a
-  let b := baWriteU64LE b 192 3
-  { basePtr := 0x18000, maskPow2Minus1 := 255, byteLen := 256, bytes := b }
+  let b := baWriteU64LE b 264 1
+  let b := baWriteU64LE b 520 0x1a
+  let b := baWriteU64LE b 768 3
+  { basePtr := 0x18000, maskPow2Minus1 := 1023, byteLen := 1024, bytes := b }
 
 private theorem test_shifted_bit (x : UInt64) (i : Nat) (hi : i < 64) :
     (((x >>> i.toUInt64) &&& 1) == 1) = bit x i := by
@@ -1683,7 +1707,7 @@ theorem eval_free_scan (a : UInt64) (c : Nat) (hc : c < 64) :
 
 /-- Metadata addresses in both kernels are offsets from the view base. -/
 def bitmapOffset (v : ArenaView) (ptr w : UInt64) : UInt64 :=
-  (segmentBase ptr - v.basePtr) ||| ((w &&& 7) <<< 3)
+  (segmentBase ptr - v.basePtr) ||| ((w &&& 31) <<< 3)
 
 private theorem guarded_suffix (a c : UInt64) :
     (a ^^^ allOnes) &&& ((if evalCmp .ult false c 64 != 0 then allOnes else 0) <<< (c &&& 63)) =
@@ -1722,9 +1746,9 @@ set_option maxRecDepth 16384 in
     word one at byte 8, then at 32776. An exhausted cursor never wraps. -/
 theorem tooth_cursor_and_segment_offset :
     let v := { sampleMetadata with maskPow2Minus1 := 0xffff, byteLen := 0x10000 }
-    v.maskedOff (bitmapOffset v 0x1dfe0 9) 0 = 8 ∧
-    v.maskedOff (bitmapOffset v 0x25fe0 9) 0 = 32776 ∧
-    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 9, 64, 0x18000] #[sampleMetadata] with
+    v.maskedOff (bitmapOffset v 0x1dfe0 33) 0 = 8 ∧
+    v.maskedOff (bitmapOffset v 0x25fe0 33) 0 = 32776 ∧
+    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 33, 64, 0x18000] #[sampleMetadata] with
      | some (.returned rv _ _) => rv == 0x18040
      | _ => false) = true := by decide +kernel
 
@@ -1732,25 +1756,25 @@ theorem tooth_cursor_and_segment_offset :
 #trjitt_verify_axioms guarded_suffix
 #trjitt_verify_axioms eval_guarded_free_scan
 
-set_option maxRecDepth 8192 in
+set_option maxRecDepth 32768 in
 theorem sampleRuntimeExecution :
     sampleMetadata.wf = true ∧
-    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 9, 3, 0x18000] #[sampleMetadata] with
+    (match evalModule 18 incineratorRuntimeModule [0x1dfe0, 33, 3, 0x18000] #[sampleMetadata] with
      | some (.returned rv _ _) => rv == 0x18005
      | _ => false) = true ∧
     (match evalModule 25 { incineratorRuntimeModule with entryFunc := 1 }
-       [0x1dfe0, 9, 0x18000] #[sampleMetadata] with
+       [0x1dfe0, 33, 0x18000] #[sampleMetadata] with
      | some (.returned rv views _) =>
        rv == sweepWord64 0x5b 1 0x1a && baReadU64LE views[0]!.bytes 8 == 0x1b &&
-       baReadU64LE views[0]!.bytes 136 == 0 && baReadU64LE views[0]!.bytes 192 == 1
+       baReadU64LE views[0]!.bytes 520 == 0 && baReadU64LE views[0]!.bytes 768 == 1
      | _ => false) = true := by
   decide +kernel
 
-set_option maxRecDepth 8192 in
+set_option maxRecDepth 32768 in
 theorem incineratorRuntimeModule_wf : checkModuleWf incineratorRuntimeModule = true := by
   decide +kernel
 
-set_option maxRecDepth 8192 in
+set_option maxRecDepth 32768 in
 /-- #tooth Returning with the first store token is rejected. -/
 theorem tooth_stale_sweep_token_refused :
     checkModuleWf { funcs := #[sweepKernel 15], entryFunc := 0 } = false := by decide +kernel

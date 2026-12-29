@@ -29,16 +29,17 @@ typedef struct { uint32_t rc; uint16_t tag, nfields; } SinterObj;
 typedef _Atomic(SinterObj *) SinterField;
 typedef struct SinterVat SinterVat;
 typedef struct SinterSegmentHdr {
-    uint64_t alloc[8], perceus[8], mark[8];
+    uint64_t alloc[32], perceus[32], mark[32];
     uint64_t fullSummary, cursor, slot_shift, phase, prototype, payload_off;
     struct SinterSegmentHdr *next;
     SinterVat *owner;
+    uint64_t padding[24];
 } SinterSegmentHdr;
 typedef struct { SinterSegmentHdr *base; uint64_t mask, len, pad; } SinterView;
 _Static_assert(sizeof(SinterObj) == 8 && sizeof(SinterField) == 8 &&
-               sizeof(SinterView) == 32 && sizeof(SinterSegmentHdr) == 256 &&
-               offsetof(SinterSegmentHdr, fullSummary) == 192 &&
-               offsetof(SinterSegmentHdr, payload_off) == 232, "Mach ABI");
+               sizeof(SinterView) == 32 && sizeof(SinterSegmentHdr) == 1024 &&
+               offsetof(SinterSegmentHdr, fullSummary) == 768 &&
+               offsetof(SinterSegmentHdr, payload_off) == 808, "Mach ABI");
 
 typedef uint64_t (*SinterUnary)(SinterView *, uint64_t);
 typedef uint64_t (*SinterSweep)(SinterView *);
@@ -55,7 +56,7 @@ static inline bool sinter_load(SinterCode *k, const char *path) {
         (SinterUnary)dlsym(image, "sinter_incin_alloc_fast"),
         (SinterUnary)dlsym(image, "sinter_incin_free_perceus"),
         (SinterUnary)dlsym(image, "sinter_incin_promote_shared"),
-        (SinterSweep)dlsym(image, "sinter_incin_sweep_segment512")};
+        (SinterSweep)dlsym(image, "sinter_incin_sweep_segment2048")};
     if (k->alloc && k->release && k->promote && k->sweep) return true;
     dlclose(image);
     *k = (SinterCode){0};
@@ -73,7 +74,7 @@ typedef struct {
     atomic_uint request;
     /* The collector colors here while mutators set black allocation bits
        in segment headers. Only the final handshake merges the two maps. */
-    uint64_t (*seen)[8];
+    uint64_t (*seen)[32];
     SinterObj **todo;
     size_t pending;
 } SinterPool;
@@ -113,7 +114,7 @@ static inline unsigned sinter_class(size_t bytes) {
 
 static inline size_t sinter_capacity(const SinterSegmentHdr *s) {
     size_t n = (SINTER_SEG - s->payload_off) >> s->slot_shift;
-    return n < 512 ? n : 512;
+    return n;
 }
 
 static inline size_t sinter_slot(const SinterSegmentHdr *s, const SinterObj *obj) {
@@ -146,12 +147,12 @@ static inline bool sinter_pool_init(SinterPool *p, SinterCode k, size_t segments
     p->memory = buf;
     p->vats = calloc(vats, sizeof *p->vats);
     p->seen = calloc(segments, sizeof *p->seen);
-    p->todo = calloc(segments * 512, sizeof *p->todo);
+    p->todo = calloc(segments * 1984, sizeof *p->todo);
     if (!p->vats || !p->seen || !p->todo) goto fail;
     for (size_t i = 0; i < vats; ++i) {
         p->vats[i].pool = p;
         /* Only final references enter this stack, at most one per slot. */
-        p->vats[i].drops = calloc(segments * 512, sizeof(SinterObj *));
+        p->vats[i].drops = calloc(segments * 1984, sizeof(SinterObj *));
         if (!p->vats[i].drops) goto fail;
     }
     if (pthread_mutex_init(&p->lock, NULL)) goto fail;
@@ -200,9 +201,9 @@ static inline SinterSegmentHdr *sinter_refill(SinterVat *v, unsigned c) {
     pthread_mutex_lock(&p->lock);
     SinterSegmentHdr *s = p->used < p->limit ? sinter_segment(p, p->used++) : NULL;
     if (s) {
-        *s = (SinterSegmentHdr){.slot_shift = c + 4, .payload_off = c == 5 ? 512 : 256,
+        *s = (SinterSegmentHdr){.slot_shift = c + 4, .payload_off = 1024,
                                 .owner = v};
-        for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned w = 0; w < 32; ++w) {
             uint64_t r = sinter_reserved(sinter_capacity(s), w);
             s->alloc[w] = s->perceus[w] = r;
             s->fullSummary |= (uint64_t)(r == UINT64_MAX) << w;
@@ -224,7 +225,7 @@ static inline SinterObj *sinter_alloc(SinterVat *v, size_t bytes, uint16_t tag, 
         s->prototype = 1 | ((uint64_t)tag << 32) | ((uint64_t)nf << 48);
         SinterView view = sinter_view(s);
         uint64_t off = v->pool->code.alloc(&view, c);
-        if (s->fullSummary == 255) {
+        if (s->fullSummary == UINT32_MAX) {
             v->active[c] = s->next;
             s->next = NULL;
             if (off == UINT64_MAX) continue;
@@ -253,7 +254,7 @@ static inline void sinter_release(SinterVat *v, SinterObj *o) {
         s->slot_shift >= 4 + SINTER_CLASSES) return;
     sinter_log_fields(v, o);
     unsigned c = (unsigned)s->slot_shift - 4;
-    if (s->fullSummary == 255 && v->active[c] != s) {
+    if (s->fullSummary == UINT32_MAX && v->active[c] != s) {
         s->next = v->active[c];
         v->active[c] = s;
     }
@@ -275,7 +276,7 @@ static inline void sinter_drop(SinterVat *v, SinterObj *o) {
     if (!v || !o || sinter_base(o)->owner != v || !o->rc) return;
     if (o->rc > 1) --o->rc;
     else {
-        if (!v->pool || !v->drops || v->depth >= v->pool->limit * 512) return;
+        if (!v->pool || !v->drops || v->depth >= v->pool->limit * 1984) return;
         v->drops[v->depth++] = o;
     }
 }
@@ -388,7 +389,7 @@ static inline void sinter_roots(SinterPool *p) {
        including pending drops. Skip reserved positions in the last word. */
     for (size_t i = 0; i < p->used; ++i) {
         SinterSegmentHdr *s = sinter_segment(p, i);
-        for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned w = 0; w < 32; ++w) {
             uint64_t bits = s->perceus[w] & ~sinter_reserved(sinter_capacity(s), w);
             while (bits) {
                 SinterObj *o = sinter_at(s, 64 * w + (unsigned)__builtin_ctzll(bits));
@@ -414,13 +415,13 @@ static inline void sinter_sweep_all(SinterPool *p) {
         memset(p->vats[i].active, 0, sizeof p->vats[i].active);
     for (size_t i = 0; i < p->used; ++i) {
         SinterSegmentHdr *s = sinter_segment(p, i);
-        for (unsigned w = 0; w < 8; ++w) s->mark[w] |= p->seen[i][w];
+        for (unsigned w = 0; w < 32; ++w) s->mark[w] |= p->seen[i][w];
         SinterView view = sinter_view(s);
         uint64_t full = p->code.sweep(&view);
         unsigned c = (unsigned)s->slot_shift - 4;
         s->phase = SINTER_IDLE;
         s->next = NULL;
-        if (full != 255) {
+        if (full != UINT32_MAX) {
             s->next = s->owner->active[c];
             s->owner->active[c] = s;
         }

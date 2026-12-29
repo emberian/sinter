@@ -41,13 +41,13 @@ static inline bool sinter_fast_load(SinterFastCode *k, const char *path) {
 }
 
 /* The export writes allocation and mark vectors. Finish the summary
- * here, while the eight resulting words are still hot. */
+ * here, while the 32 resulting words are still hot. */
 static inline uint64_t sinter_fast_sweep(SinterView *view) {
     SinterSegmentHdr *s = view->base;
     SinterFastPool *p = (SinterFastPool *)s->owner->pool;
     p->vector(view);
     uint64_t summary = 0;
-    for (unsigned w = 0; w < 8; ++w)
+    for (unsigned w = 0; w < 32; ++w)
         summary |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
     return s->fullSummary = summary;
 }
@@ -68,7 +68,7 @@ static inline void sinter_fast_clear_maps(SinterSegmentHdr *s, unsigned w, uint6
  * objects. A segment goes back on its class list exactly once. */
 static inline void sinter_fast_clear(SinterVat *v, SinterSegmentHdr *s,
                                      unsigned w, uint64_t mask) {
-    if (s->fullSummary == 255) {
+    if (s->fullSummary == UINT32_MAX) {
         unsigned c = (unsigned)s->slot_shift - 4;
         s->next = v->active[c];
         v->active[c] = s;
@@ -108,7 +108,7 @@ static inline bool sinter_fast_claim(SinterVat *v, SinterLease *l, unsigned c) {
     assert(!l->free_mask);
     SinterSegmentHdr *s = v->active[c];
     if (!s && !(s = sinter_refill(v, c))) return false;
-    assert(s->owner == v && s->slot_shift == c + 4 && s->fullSummary < 255);
+    assert(s->owner == v && s->slot_shift == c + 4 && s->fullSummary < UINT32_MAX);
     unsigned w = (unsigned)__builtin_ctzll(~s->fullSummary);
     uint64_t available = ~s->alloc[w];
     assert(available);
@@ -116,8 +116,8 @@ static inline bool sinter_fast_claim(SinterVat *v, SinterLease *l, unsigned c) {
     s->perceus[w] |= available;
     if (v->phase >= SINTER_SYNC2) s->mark[w] |= available;
     s->fullSummary |= UINT64_C(1) << w;
-    s->cursor = ((w + 1) & 7u) * 64;
-    if (s->fullSummary == 255) {
+    s->cursor = ((w + 1) & 31u) * 64;
+    if (s->fullSummary == UINT32_MAX) {
         v->active[c] = s->next;
         s->next = NULL;
     }
@@ -196,7 +196,7 @@ static inline uint64_t sinter_fast_promote_hook(SinterView *view, uint64_t ptr) 
 static inline void sinter_fast_clear_pairs(SinterVat *v, uintptr_t group, uint64_t mask) {
     SinterSegmentHdr *s = sinter_base((void *)group);
     assert(s->owner == v && s->slot_shift == 5);
-    sinter_fast_clear(v, s, (unsigned)((group >> 11) & 7), mask);
+    sinter_fast_clear(v, s, (unsigned)((group >> 11) & 15), mask);
 }
 
 /* Specialized drop for a forest of unique, local, 32-byte binary nodes
@@ -217,7 +217,7 @@ static inline size_t sinter_fast_drain_unique_pairs(SinterVat *v, size_t budget)
         --depth;
         SinterObj *left = atomic_load_explicit(sinter_fields(o), memory_order_relaxed);
         SinterObj *right = atomic_load_explicit(sinter_fields(o) + 1, memory_order_relaxed);
-        uintptr_t offset = (uintptr_t)o - 256;
+        uintptr_t offset = (uintptr_t)o - 1024;
         uintptr_t key = offset & ~(uintptr_t)2047;
         if (key != group) {
             if (mask) sinter_fast_clear_pairs(v, group, mask);

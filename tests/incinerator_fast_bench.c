@@ -92,7 +92,7 @@ static void report(uint64_t ops, uint64_t result) {
            samples[(nsamples * 99 + 99) / 100 - 1] / 1000., nsamples, kb, result);
 }
 
-static bool bit_at(SinterObj *o, const uint64_t map[8]) {
+static bool bit_at(SinterObj *o, const uint64_t map[32]) {
     size_t i = sinter_slot(sinter_base(o), o);
     return (map[i / 64] >> (i % 64)) & 1;
 }
@@ -106,14 +106,14 @@ static size_t audit_pool(SinterPool *p) {
     for (size_t i = 0; i < p->used; ++i) {
         SinterSegmentHdr *s = sinter_segment(p, i);
         unsigned summary = 0;
-        for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned w = 0; w < 32; ++w) {
             uint64_t reserved = sinter_reserved(sinter_capacity(s), w);
             CHECK((s->perceus[w] & reserved) == reserved);
             CHECK(!(s->perceus[w] & ~s->alloc[w]) && !s->mark[w]);
             live += __builtin_popcountll(s->alloc[w] & ~reserved);
-            summary |= (s->alloc[w] == UINT64_MAX) << w;
+            summary |= (unsigned)(s->alloc[w] == UINT64_MAX) << w;
         }
-        CHECK(summary == s->fullSummary && s->cursor < 512);
+        CHECK(summary == s->fullSummary && s->cursor < 2048);
     }
     return live;
 }
@@ -133,7 +133,7 @@ static uint64_t random_word(void) {
 
 static uint64_t summary(const SinterSegmentHdr *s) {
     uint64_t full = 0;
-    for (unsigned w = 0; w < 8; ++w) full |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
+    for (unsigned w = 0; w < 32; ++w) full |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
     return full;
 }
 
@@ -148,7 +148,7 @@ static void differential(void) {
         SinterView view = sinter_view(s);
         size_t cap = sinter_capacity(s);
         for (unsigned t = 0; t < 4096; ++t) {
-            for (unsigned w = 0; w < 8; ++w) {
+            for (unsigned w = 0; w < 32; ++w) {
                 uint64_t pad = sinter_reserved(cap, w);
                 s->alloc[w] = (t % 13 == 0 || (random_word() & 3) == 0) ?
                               UINT64_MAX : random_word() | pad;
@@ -156,18 +156,18 @@ static void differential(void) {
                 s->mark[w] = random_word() & s->alloc[w] & ~pad;
             }
             s->fullSummary = summary(s);
-            s->cursor = t % 512;
+            s->cursor = t % 2048;
             vat->phase = t % 4;
-            vat->active[c] = s->fullSummary == 255 ? NULL : s;
+            vat->active[c] = s->fullSummary == UINT32_MAX ? NULL : s;
             s->next = NULL;
             SinterSegmentHdr ref = *s;
             unsigned w = 0;
-            while (w < 8 && ref.alloc[w] == UINT64_MAX) ++w;
-            if (w < 8) {
+            while (w < 32 && ref.alloc[w] == UINT64_MAX) ++w;
+            if (w < 32) {
                 SinterLease *l = &sinter_fast_leases(vat)[c];
                 CHECK(sinter_fast_claim(vat, l, c) && l->word == w);
                 CHECK(l->free_mask == ~ref.alloc[w] && s->alloc[w] == UINT64_MAX);
-                ref.cursor = ((w+1) & 7) * 64;
+                ref.cursor = ((w+1) & 31) * 64;
                 unsigned max = (unsigned)__builtin_popcountll(l->free_mask);
                 unsigned count = t % 5 == 0 ? max : random_word() % (max + 1);
                 unsigned b = 0;
@@ -185,7 +185,7 @@ static void differential(void) {
                 }
                 sinter_fast_flush(vat);
                 ref.fullSummary = summary(&ref);
-                CHECK(!l->free_mask && vat->active[c] == (ref.fullSummary == 255 ? NULL : s));
+                CHECK(!l->free_mask && vat->active[c] == (ref.fullSummary == UINT32_MAX ? NULL : s));
             }
             CHECK(!memcmp(s, &ref, sizeof ref));
             for (unsigned j = 0; j < cap; ++j) {
@@ -202,13 +202,13 @@ static void differential(void) {
 }
 
 static void geometry(void) {
-    static const unsigned caps[] = {512,512,508,254,127,63};
+    static const unsigned caps[] = {1984,992,496,248,124,62};
     CHECK(sinter_fast_pool_init(&arena, code, 12, 1));
     vat = sinter_attach(&arena.base, 0);
     CHECK(!sinter_fast_alloc(vat, 513, 0, 0) && !sinter_fast_alloc(vat, 16, 0, 2));
     for (unsigned c = 0; c < 6; ++c) {
         size_t bytes = 16u << c;
-        SinterObj *a[513];
+        SinterObj *a[1985];
         for (unsigned i = 0; i <= caps[c]; ++i) {
             SinterObj *o = a[i] = sinter_fast_alloc(vat, bytes, 42, 1);
             CHECK(o && o->rc == 1 && o->tag == 42 && o->nfields == 1 && !sinter_read(o, 0));
@@ -220,7 +220,7 @@ static void geometry(void) {
             atomic_store(sinter_fields(o), NULL);
         }
         SinterView view = sinter_view(sinter_base(a[0]));
-        CHECK(view.base != sinter_base(a[caps[c]]) && view.base->fullSummary == 255);
+        CHECK(view.base != sinter_base(a[caps[c]]) && view.base->fullSummary == UINT32_MAX);
         sinter_fast_flush(vat);
         sinter_fast_release(vat, a[1]);
         view.base->cursor = 61;
@@ -240,35 +240,35 @@ static void geometry(void) {
 static void lease_edges(void) {
     CHECK(sinter_fast_pool_init(&arena, code, 2, 1));
     vat = sinter_attach(&arena.base, 0);
-    SinterObj *a[1024];
-    for (unsigned i = 0; i < 513; ++i) {
+    SinterObj *a[1984];
+    for (unsigned i = 0; i < 993; ++i) {
         a[i] = sinter_fast_alloc(vat, 32, 5, 2);
         CHECK(a[i]);
     }
     sinter_fast_release(vat, a[63]);
-    for (unsigned i = 513; i < 576; ++i) {
+    for (unsigned i = 993; i < 1056; ++i) {
         a[i] = sinter_fast_alloc(vat, 32, 5, 2);
-        CHECK(a[i] == sinter_at(sinter_segment(&arena.base, 1), i-512));
+        CHECK(a[i] == sinter_at(sinter_segment(&arena.base, 1), i-992));
     }
     CHECK(sinter_fast_alloc(vat, 32, 5, 2) == a[63]);
-    for (unsigned i = 576; i < 1024; ++i) {
+    for (unsigned i = 1056; i < 1984; ++i) {
         a[i] = sinter_fast_alloc(vat, 32, 5, 2);
         CHECK(a[i]);
     }
     CHECK(!sinter_fast_alloc(vat, 32, 5, 2) && !vat->active[1]);
-    CHECK(audit_pool(&arena.base) == 1024);
+    CHECK(audit_pool(&arena.base) == 1984);
     for (unsigned i = 448; i < 512; ++i) sinter_fast_release(vat, a[i]);
     CHECK(sinter_fast_alloc(vat, 32, 5, 2) == a[448]);
     sinter_fast_release(vat, a[448]);
     collect(vat);
-    CHECK(audit_pool(&arena.base) == 960 && vat->allocations - vat->frees == 960);
+    CHECK(audit_pool(&arena.base) == 1920 && vat->allocations - vat->frees == 1920);
     CHECK(!sinter_fast_leases(vat)[1].free_mask && vat->active[1] && !vat->active[1]->next);
     for (unsigned i = 448; i < 512; ++i) CHECK(sinter_fast_alloc(vat, 32, 5, 2) == a[i]);
     CHECK(!sinter_fast_alloc(vat, 32, 5, 2));
     /* A permutation spanning both segments exercises non-contiguous
      * partial masks. Alternate single-edge and whole-node budgets. */
-    for (unsigned i = 0; i < 1023; ++i)
-        sinter_store(vat, a[(i*513)%1024], i%2, a[((i+1)*513)%1024]);
+    for (unsigned i = 0; i < 1983; ++i)
+        sinter_store(vat, a[(i*993)%1984], i%2, a[((i+1)*993)%1984]);
     sinter_drop(vat, a[0]);
     CHECK(!sinter_fast_drain_unique_pairs(vat, 0));
     size_t steps = 0;
@@ -280,7 +280,7 @@ static void lease_edges(void) {
         CHECK(audit_pool(&arena.base) == vat->allocations - vat->frees);
         if (turn == 3) collect(vat);
     }
-    CHECK(steps == 3 * 1024 && !audit_pool(&arena.base));
+    CHECK(steps == 3 * 1984 && !audit_pool(&arena.base));
     sinter_fast_pool_destroy(&arena);
 }
 
@@ -426,7 +426,7 @@ static void tree(void) {
     end();
     uint64_t build = elapsed;
     if (native) {
-        CHECK(arena.base.used == (N + 511) / 512 && audit_pool(&arena.base) == N);
+        CHECK(arena.base.used == (N + 991) / 992 && audit_pool(&arena.base) == N);
         for (size_t i = 0; i < arena.base.used; ++i) {
             SinterSegmentHdr *s = sinter_segment(&arena.base, i);
             CHECK(!memcmp(s->alloc, s->perceus, sizeof s->alloc));
@@ -633,7 +633,7 @@ static void cycle_bench(void) {
     }
     for (unsigned round = 0; round < TRIALS; ++round) {
         fill_cycles(!round);
-        if (native) CHECK(arena.base.used == (N+511)/512 && audit_pool(&arena.base) == N);
+        if (native) CHECK(arena.base.used == (N+991)/992 && audit_pool(&arena.base) == N);
         uint64_t pause = 0;
         begin();
         if (native) {
@@ -676,15 +676,16 @@ static void sweep_bench(void) {
     roots = calloc(GROUPS, sizeof *roots);
     CHECK(objects && roots);
     fill_cycles(true);
-    CHECK(arena.base.used == (N+511)/512 && audit_pool(&arena.base) == N);
+    CHECK(arena.base.used == (N+991)/992 && audit_pool(&arena.base) == N);
     for (unsigned t = 0; t < TRIALS; ++t) {
         for (size_t i = 0; i < arena.base.used; ++i) {
             SinterSegmentHdr *s = sinter_segment(&arena.base, i);
             s->fullSummary = 0;
-            for (unsigned w = 0; w < 8; ++w) {
-                size_t off = i*512 + w*64;
-                s->alloc[w] = ~sinter_reserved(N, (unsigned)(off/64));
-                s->mark[w] = ~sinter_reserved(4*GROUPS, (unsigned)(off/64));
+            for (unsigned w = 0; w < 32; ++w) {
+                size_t off = i * 992;
+                uint64_t reserved = sinter_reserved(992, w);
+                s->alloc[w] = reserved | ~sinter_reserved(N - off, w);
+                s->mark[w] = ~sinter_reserved(off < 4*GROUPS ? 4*GROUPS-off : 0, w);
                 s->fullSummary |= (uint64_t)(s->alloc[w] == UINT64_MAX) << w;
             }
         }
@@ -918,7 +919,7 @@ int main(int argc, char **argv) {
     if (counter < 0) perror("PMU unavailable, cycles missing");
 #endif
     if (native) {
-        size_t capacity = !strcmp(work, "map") ? 40 : !strcmp(work, "dag") ? 1 : (N+511)/512;
+        size_t capacity = !strcmp(work, "map") ? 40 : !strcmp(work, "dag") ? 1 : (N+991)/992;
         CHECK(sinter_fast_pool_init(&arena, code, capacity, 1));
         vat = sinter_attach(&arena.base, 0);
     }

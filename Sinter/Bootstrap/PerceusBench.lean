@@ -780,43 +780,33 @@ private def beforeDce (src : Lowered) : Lowered := do
   let (m, exports) ← src
   return (checkedAe m, exports)
 
-private def hasSplitEdits (m : SinterModule) : Bool :=
-  let n := { m with funcs := m.funcs.map fun f => Sinter.Opt.ssaSpillSplit f }
-  (m.funcs.toList.zip n.funcs.toList).any fun (f, g) => f.numOps != g.numOps
+private def withoutDce (src : Lowered) : Lowered := do
+  let (m, exports) ← beforeDce src
+  return (Sinter.Opt.checkedSplit m, exports)
 
 private def hasEdits (m : SinterModule) : Bool :=
   (m.funcs.toList.zip (Sinter.Opt.eliminateDeadPureSlots m).funcs.toList).any
-    (fun (a,b) => b.numOps < a.numOps) || hasSplitEdits m
+    fun (a,b) => b.numOps < a.numOps
 
-/-- A no-change witness for the actual DCE + Split predicates lets independent
+/-- A no-change witness for the actual DCE predicate lets independent
     kernel proofs share the decision without redoing module liveness. -/
 private theorem noCompaction (src : Lowered)
     (h : (beforeDce src).toOption.any (fun p => hasEdits p.1) = false) :
     (do
       let (m, exports) ← src
-      return (checkedMiddleEnd m, exports) : Lowered) = beforeDce src := by
+      return (checkedMiddleEnd m, exports) : Lowered) = withoutDce src := by
   cases src with
   | error _ => rfl
   | ok p =>
     obtain ⟨m,ex⟩ := p
     change hasEdits (checkedAe m) = false at h
+    change Except.ok (Sinter.Opt.checkedSplit (Sinter.Opt.checkedDce (checkedAe m)),ex) =
+      (Except.ok (Sinter.Opt.checkedSplit (checkedAe m),ex) : Lowered)
+    unfold Sinter.Opt.checkedDce
+    dsimp only
     unfold hasEdits at h
-    obtain ⟨hdce, hspl⟩ := Bool.or_eq_false_iff.mp h
-    change Except.ok (Sinter.Opt.checkedSplit (Sinter.Opt.checkedDce (checkedAe m)), ex) =
-      (Except.ok (checkedAe m, ex) : Lowered)
-    have h1 : Sinter.Opt.checkedDce (checkedAe m) = checkedAe m := by
-      unfold Sinter.Opt.checkedDce
-      dsimp only
-      rw [hdce]
-      rfl
-    rw [h1]
-    have h2 : Sinter.Opt.checkedSplit (checkedAe m) = checkedAe m := by
-      unfold Sinter.Opt.checkedSplit
-      unfold hasSplitEdits at hspl
-      dsimp only at hspl ⊢
-      rw [hspl]
-      rfl
-    rw [h2]
+    rw [h]
+    rfl
 
 private def rbRaw :=
   lowerKernelBinEntries (encodeKEnvBin step3RbSliceKEnv) rbSpecs Sinter.Runtime.runtimeFuncs 256
@@ -829,7 +819,7 @@ private theorem rbUnchanged :
   rw [rbRoundTrip]
   decide +kernel
 
-private theorem rbStage : rbCompiled = beforeDce rbRaw :=
+private theorem rbStage : rbCompiled = withoutDce rbRaw :=
   noCompaction rbRaw rbUnchanged
 
 #trjitt_verify_axioms rbStage
@@ -847,7 +837,7 @@ private def rbExecution : Bool :=
     let buildIdx := findFn "mach_step3_rbmap_build"
     let updIdx   := findFn "mach_step3_rbmap_update"
     let sumIdx   := findFn "mach_step3_rbmap_sum"
-    let arenas0  := Sinter.Runtime.mkFreshHeapArenas 512 64
+    let arenas0  := Sinter.Runtime.mkFreshHeapArenas 2048 64
     let rdU64 (bs : List UInt8) (off : Nat) : UInt64 :=
       match bs.drop off with
       | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
@@ -861,16 +851,16 @@ private def rbExecution : Bool :=
           { arenas0[1]! with bytes := ByteArray.mk { toList := b1 } }]
       | _ => arenas0
     let rbOk :=
-      match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := buildIdx } [tagScalar 2] arenas0 with
+      match Sinter.Runtime.evalModulePredecoded 2100 { mod with entryFunc := buildIdx } [tagScalar 2] arenas0 with
       | some (treePtr, ars1) =>
         let b0_1 := ars1.headD []
         let alloc1 := rdU64 b0_1 Sinter.Runtime.offAllocCount.toNat
-        match Sinter.Runtime.evalModulePredecoded 1200 { mod with entryFunc := updIdx } [treePtr, tagScalar 2, tagScalar 2] (toArenas ars1) with
+        match Sinter.Runtime.evalModulePredecoded 2400 { mod with entryFunc := updIdx } [treePtr, tagScalar 2, tagScalar 2] (toArenas ars1) with
         | some (treePtr2, ars2) =>
           let b0_2 := ars2.headD []
           let alloc2 := rdU64 b0_2 Sinter.Runtime.offAllocCount.toNat
           let reuse2 := rdU64 b0_2 Sinter.Runtime.offReuseCount.toNat
-          match Sinter.Runtime.evalModulePredecoded 900 { mod with entryFunc := sumIdx } [treePtr2] (toArenas ars2) with
+          match Sinter.Runtime.evalModulePredecoded 2100 { mod with entryFunc := sumIdx } [treePtr2] (toArenas ars2) with
           | some (sumWord, _) =>
             let header := rdU64 b0_2 treePtr2.toNat
             unpackHdrNumScanFields header == 2 && unpackHdrNumRawWords header == 3 &&
@@ -993,9 +983,9 @@ theorem dynamicPapDispatch_eval_sound :
      let wfOk := checkModuleWf dynamicPapSsaMod
      let arityOk := dynamicPapSsaMod.funcs.toList.all fun f => f.arity <= 5
      let hasApply := dynamicPapSsaMod.funcs.toList.any fun f => f.name == "__sinter_apply_1"
-     let arenas0 := Sinter.Runtime.mkFreshHeapArenas 1024 64
+     let arenas0 := Sinter.Runtime.mkFreshHeapArenas 2048 64
      let ssaCheck (ch exp : UInt64) : Bool :=
-       match Sinter.Runtime.evalModulePredecoded 2400 dynamicPapSsaMod [tagScalar ch, tagScalar 5] arenas0 with
+       match Sinter.Runtime.evalModulePredecoded 3600 dynamicPapSsaMod [tagScalar ch, tagScalar 5] arenas0 with
        | some (rv, _) => rv == tagScalar exp
        | _ => false
      pure1 && pure0 && rcCheck 1 140 && rcCheck 0 210 && wfOk && arityOk && hasApply &&
@@ -1009,9 +999,9 @@ theorem dynamicPapDispatch_eval_sound :
 def buildDynamicPapNativeCert :
     Option (ByteArray × X64.X64ModWitness × ByteArray × Arm64.Arm64ModWitness × ByteArray) := do
   unless checkModuleWf dynamicPapSsaMod do none
-  let arenas0 := Sinter.Runtime.mkFreshHeapArenas 1024 64
-  match evalModule 3000 dynamicPapSsaMod [tagScalar 1, tagScalar 5] arenas0,
-        evalModule 3000 dynamicPapSsaMod [tagScalar 0, tagScalar 5] arenas0 with
+  let arenas0 := Sinter.Runtime.mkFreshHeapArenas 2048 64
+  match evalModule 4200 dynamicPapSsaMod [tagScalar 1, tagScalar 5] arenas0,
+        evalModule 4200 dynamicPapSsaMod [tagScalar 0, tagScalar 5] arenas0 with
   | some (.returned rv1 _ _), some (.returned rv0 _ _) =>
     unless rv1 == tagScalar 140 && rv0 == tagScalar 210 do none
   | _, _ => none

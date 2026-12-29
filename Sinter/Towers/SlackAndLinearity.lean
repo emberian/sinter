@@ -197,7 +197,7 @@ theorem can_pop_iff (w : Nat) (l : WordLease) (k : Nat) (enough : k ≤ balance 
 
 /-- At any early handoff return unused reservations. The returned maps
 and slot sequence agree with scalar allocation, including black marking. -/
-theorem lease_flush (h : Heap) (w : Nat) (hw : w < 8)
+theorem lease_flush (h : Heap) (w : Nat) (hw : w < 32)
     (start : h.seg.cursor = w*64) (clean : (maps h.seg w).clean)
     (black : Bool) (k : Nat) (enough : k ≤ popcount (~~~(maps h.seg w).alloc)) :
     let l := claimFreeWord (maps h.seg w) black

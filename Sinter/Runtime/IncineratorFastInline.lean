@@ -48,18 +48,18 @@ private theorem pop_count {m : UInt64} (hm : m ≠ 0) :
 
 /-- Reduce the actual cursor-first branch of the collector. No property
     of the fallback scan is needed while this word still has free bits. -/
-private theorem atCursor (s : Segment) (w b : Nat) (hw : w < 8)
-    (hc : s.cursor / 64 % 8 = w)
+private theorem atCursor (s : Segment) (w b : Nat) (hw : w < 32)
+    (hc : s.cursor / 64 % 32 = w)
     (hb : tzcnt (freeMask (word s.allocWords w) (s.cursor % 64)) = b)
     (bound : b < 64) :
     allocSlotBitmap s = some (w * 64 + b,
-      { s.setAllocated (w * 64 + b) (by omega) true with cursor := (w * 64 + b + 1) % 512 }) := by
-  have lt : tzcnt (freeMask (word s.allocWords (s.cursor / 64 % 8)) (s.cursor % 64)) < 64 := by
+      { s.setAllocated (w * 64 + b) (by omega) true with cursor := (w * 64 + b + 1) % 2048 }) := by
+  have lt : tzcnt (freeMask (word s.allocWords (s.cursor / 64 % 32)) (s.cursor % 64)) < 64 := by
     rw [hc, hb]; exact bound
-  let x := s.cursor / 64 % 8
+  let x := s.cursor / 64 % 32
   let y := tzcnt (freeMask (word s.allocWords x) (s.cursor % 64))
-  have mk (h : y < 64) : x * 64 + y < 512 ∧ s.isAllocated (x * 64 + y) = false := by
-    have hx : x < 8 := by unfold x; omega
+  have mk (h : y < 64) : x * 64 + y < 2048 ∧ s.isAllocated (x * 64 + y) = false := by
+    have hx : x < 32 := by unfold x; omega
     refine ⟨by omega, ?_⟩
     unfold Segment.isAllocated testSlot
     rw [show (x * 64 + y) / 64 = x by omega, show (x * 64 + y) % 64 = y by omega]
@@ -70,7 +70,7 @@ private theorem atCursor (s : Segment) (w b : Nat) (hw : w < 8)
     split at hslot <;> rename_i hscan
     all_goals
       change (if h : y < 64 then some ⟨x * 64 + y, mk h⟩ else none :
-        Option {i : Nat // i < 512 ∧ s.isAllocated i = false}) = _ at hscan
+        Option {i : Nat // i < 2048 ∧ s.isAllocated i = false}) = _ at hscan
       rw [dite_eq_left lt] at hscan
       cases hscan <;> cases hslot <;> simp only [y, x, hc, hb]
 
@@ -180,8 +180,8 @@ private theorem suffix_eq {a m : UInt64} (hm : m = ~~~a) {c : Nat}
   · rw [BitVec.getLsbD_false_of_lt_ctz (Nat.lt_of_lt_of_le before le), Bool.false_and]
   · simp [show c ≤ i by omega, hi, show i - c < 64 by omega]
 
-private theorem update_bit {a : Array UInt64} (ha : a.size = 8)
-    {w b j : Nat} (hw : w < 8) (hb : b < 64) (hj : j < 64) (v : Bool) :
+private theorem update_bit {a : Array UInt64} (ha : a.size = 32)
+    {w b j : Nat} (hw : w < 32) (hb : b < 64) (hj : j < 64) (v : Bool) :
     bit (word (putSlot a (w * 64 + b) v) w) j = if j = b then v else bit (word a w) j := by
   unfold word putSlot
   rw [show (w * 64 + b) / 64 = w by omega, show (w * 64 + b) % 64 = b by omega,
@@ -253,9 +253,9 @@ def scalarMany (h : Heap) (black : Bool) : Nat → Option (List Nat × Heap)
     return (i :: is, out)
 
 private def CursorOK (w : Nat) (s : Segment) (l : WordLease) : Prop :=
-  l.remaining ≠ 0 → s.cursor / 64 % 8 = w ∧ s.cursor % 64 ≤ ctz64 l.remaining
+  l.remaining ≠ 0 → s.cursor / 64 % 32 = w ∧ s.cursor % 64 ≤ ctz64 l.remaining
 
-private theorem pop_one {w : Nat} (hw : w < 8) {h : Heap} {black : Bool} {l : WordLease}
+private theorem pop_one {w : Nat} (hw : w < 32) {h : Heap} {black : Bool} {l : WordLease}
     (inv : Matches l (maps h.seg w) black) (ok : CursorOK w h.seg l) (nz : l.remaining ≠ 0) :
     ∃ h', h.alloc 1 black 0 [] = some (w * 64 + ctz64 l.remaining, h') ∧
       Matches (afterPop l) (maps h'.seg w) black ∧ CursorOK w h'.seg (afterPop l) := by
@@ -278,11 +278,11 @@ private theorem pop_one {w : Nat} (hw : w < 8) {h : Heap} {black : Bool} {l : Wo
   · intro more
     have past : b < ctz64 (afterPop l).remaining := next_ctz nz more
     have := ctz_bound more
-    change (w * 64 + b + 1) % 512 / 64 % 8 = w ∧
-      (w * 64 + b + 1) % 512 % 64 ≤ ctz64 (afterPop l).remaining
+    change (w * 64 + b + 1) % 2048 / 64 % 32 = w ∧
+      (w * 64 + b + 1) % 2048 % 64 ≤ ctz64 (afterPop l).remaining
     omega
 
-private theorem pop_many {w : Nat} (hw : w < 8) {h : Heap} {black : Bool} {l : WordLease}
+private theorem pop_many {w : Nat} (hw : w < 32) {h : Heap} {black : Bool} {l : WordLease}
     (inv : Matches l (maps h.seg w) black) (ok : CursorOK w h.seg l) (k : Nat)
     (enough : k ≤ popcount l.remaining) :
     let run := popMany w l k
@@ -322,7 +322,7 @@ private theorem pop_many {w : Nat} (hw : w < 8) {h : Heap} {black : Bool} {l : W
     order, by the lease and by repeated scalar allocations. This concerns
     all three bitmaps, for scalar constructors with empty fields.
     The fast cursor itself points to the next word after the claim. -/
-theorem wordLease_commit_and_flush_exact (h : Heap) (w : Nat) (hw : w < 8)
+theorem wordLease_commit_and_flush_exact (h : Heap) (w : Nat) (hw : w < 32)
     (start : h.seg.cursor = w * 64) (clean : (maps h.seg w).clean)
     (black : Bool) (k : Nat) (enough : k ≤ popcount (~~~(maps h.seg w).alloc)) :
     let run := popMany w (claimFreeWord (maps h.seg w) black) k
@@ -351,8 +351,8 @@ theorem tooth_unflushed_black :
 /-! ## Sweep on pairs of 64-bit words -/
 
 /-- Each group consumes its predecessor's last store token. Register 2 is
-    a single zero vector shared by all four mark clears. The caller folds
-    the resulting eight words into the summary before relinking segments. -/
+    a single zero vector shared by all sixteen mark clears. The caller folds
+    the resulting 32 words into the summary before relinking segments. -/
 private def sweepPair (j : Nat) : List SinterSlot :=
   let r := (3 + 7*j).toUInt16
   let d := (16*j).toUInt32
@@ -362,21 +362,21 @@ private def sweepPair (j : Nat) : List SinterSlot :=
 private def kernel (last : VReg) : SinterFunc :=
   let ops : Array SinterSlot :=
     #[.const64 .i64 1 0, .fpSimd FpSimdOp.i64x2Splat.code 2 1 noReg noReg 0] ++
-    ((List.range 4).flatMap sweepPair).toArray ++ #[.ret .i64 1 last]
+    ((List.range 16).flatMap sweepPair).toArray ++ #[.ret .i64 1 last]
   let tys : Array ValTy := #[.tok, .i64, .v128] ++
-    (List.replicate 4 [ValTy.v128,.v128,.v128,.v128,.v128,.tok,.tok]).flatten.toArray
+    (List.replicate 16 [ValTy.v128,.v128,.v128,.v128,.v128,.tok,.tok]).flatten.toArray
   SinterFunc.ofSlots "sinter_incin_sweep_v128" 0 .i64 tys
     #[{ startOp := 0, endOp := ops.size.toUInt32, paramsOff := 0, paramsCnt := 0, tokParam := 0 }]
     ops #[]
 
-def sinter_incin_sweep_v128 : SinterFunc := kernel 30
+def sinter_incin_sweep_v128 : SinterFunc := kernel 114
 def runtime : SinterModule := { funcs := #[sinter_incin_sweep_v128], entryFunc := 0 }
 
 theorem module_wf : checkModuleWf runtime = true := by decide +kernel
 
 /-- #tooth Returning the token preceding the final mark clear is invalid. -/
 theorem tooth_stale_mark_store :
-    checkModuleWf { funcs := #[kernel 29], entryFunc := 0 } = false := by decide +kernel
+    checkModuleWf { funcs := #[kernel 113], entryFunc := 0 } = false := by decide +kernel
 
 private def flip (code : ByteArray) : ByteArray :=
   ByteArray.mk { toList := code.data.toList.set 0 (code.get! 0 ^^^ 1) }
@@ -402,18 +402,19 @@ theorem arm64_certified :
 
 open Trjitt.FastByteSlab
 
-/-- Exercise all four address triples in the packed interpreter. The final
+/-- Exercise all sixteen address triples in the packed interpreter. The final
     high half has both a live top bit and a dead bit, and the word after
     the maps is a canary for the last store. -/
 private def sweepExample : Option (List UInt64) :=
   let input : List UInt64 :=
-    [15,15,15,15,15,15,15,allOnes, 1,2,4,8,0,0,0,1, 2,4,8,1,1,2,4,0x8000000000000000, 77]
-  let bytes := ByteArray.mk { toList := List.replicate 272 0 }
+    [15,15,15,15,15,15,15] ++ List.replicate 24 0 ++ [allOnes,1,2,4,8] ++
+    List.replicate 27 0 ++ [1,2,4,8,1,1,2,4] ++ List.replicate 24 0 ++ [0x8000000000000000,77]
+  let bytes := ByteArray.mk { toList := List.replicate 1040 0 }
   let bytes := input.zipIdx.foldl (fun a (x,i) => baWriteU64LE a (8*i) x) bytes
-  let v : ArenaView := { basePtr := 0x18000, maskPow2Minus1 := 255, byteLen := 256, bytes }
-  match evalModule 40 runtime [] #[v] with
+  let v : ArenaView := { basePtr := 0x18000, maskPow2Minus1 := 1023, byteLen := 1024, bytes }
+  match evalModule 120 runtime [] #[v] with
   | some (.returned r vs _) =>
-    some (r :: (List.range 25).map fun i => baReadU64LE vs[0]!.bytes (8*i))
+    some (r :: ([0,1,2,3,4,5,6,31,32,33,34,35,36,37,38,63,64,65,66,67,68,69,70,95,96] : List Nat).map fun i => baReadU64LE vs[0]!.bytes (8*i))
   | _ => none
 
 theorem packed_sweep :

@@ -82,11 +82,11 @@ theorem simd128_sweep_eq_bitwise_sweep (al ah pl ph ml mh : UInt64) :
     vector registers followed by two store tokens. -/
 def sweepPairAt (base zero t r : VReg) (d : UInt32) : List SinterSlot :=
   [.sliceLoad .w128 true r 0 base t d,
-   .sliceLoad .w128 true (r+1) 0 base t (64+d),
-   .sliceLoad .w128 true (r+2) 0 base t (128+d),
+   .sliceLoad .w128 true (r+1) 0 base t (256+d),
+   .sliceLoad .w128 true (r+2) 0 base t (512+d),
    .fpSimd FpSimdOp.v128Or.code (r+3) (r+1) (r+2) noReg 0,
    .fpSimd FpSimdOp.v128And.code (r+4) r (r+3) noReg 0,
    .sliceStore .w128 (r+5) 0 base (r+4) t d,
-   .sliceStore .w128 (r+6) 0 base zero (r+5) (128+d)]
+   .sliceStore .w128 (r+6) 0 base zero (r+5) (512+d)]
 
 end Sinter.Runtime.IncineratorFastInline

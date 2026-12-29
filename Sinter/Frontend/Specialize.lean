@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.SpecConstr
 import Sinter.Perceus.Uplift
+import Sinter.Perceus.CallArityExitify
 
 /-!
 After erasure, specialize recursive calls and joins before the existing
@@ -31,7 +32,7 @@ private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l 
 /-- Prefer a compact shared table. If any export is unsupported or the
     bundle exceeds its budget, give each root a separate attempt and
     retain original function indices for all exports and skipped code. -/
-def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
+def specializeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   -- Match complete list producers before specialization changes their arities.
   let m := specConstr (upliftLists m)
@@ -40,9 +41,16 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
   | some (out, names) => (tailModMonoid (UnboxContify.unboxContify out), names)
   | none => (tailModMonoid (UnboxContify.unboxContify (specializeIndependently m roots l)), exports)
 
+/-- Run after worker construction so local closures and lexical loops are
+    visible, before ownership inference or overflow packing. -/
+def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
+    AnfModule × Exports :=
+  let (workers, names) := specializeEntries m exports l
+  (callArityExitify workers, names)
+
 /-- The first component is precisely the pre-packing pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l))
+  let opt := callArityExitify (tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l)))
   (opt, perceusCompileModule (packOverflowArityModule opt))
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
@@ -54,9 +62,10 @@ example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scala
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
-  (upliftLists_sound m xs v).trans <|
+  ((upliftLists_sound m xs v).trans <|
     (specConstr_sound (upliftLists m) xs v).trans <|
-      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans (tailModMonoid_sound _ xs v)
+      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans (tailModMonoid_sound _ xs v)).trans
+    (callArityExitify_sound _ xs v)
 
 #trjitt_verify_axioms compileAnf_pure_sound
 

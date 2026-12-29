@@ -53,9 +53,9 @@ typedef uint64_t (*fn_3_t)(SinterArenaHdr *arenas, uint64_t a0, uint64_t a1, uin
 typedef uint64_t (*fn_4_t)(SinterArenaHdr *, uint64_t, uint64_t, uint64_t, uint64_t);
 
 /* The existing dense input is host-owned. New WordList nodes occupy
- * 32-byte slots in aligned segments with a 256-byte metadata prefix. */
+ * 32-byte slots in aligned segments with a 1024-byte metadata prefix. */
 static uint64_t copy_slot(uint64_t end, uint64_t i) {
-    return ((end + 32767) / 32768 + i / 512) * 32768 + 256 + (i % 512) * 32;
+    return ((end + 32767) / 32768 + i / 992) * 32768 + 1024 + (i % 992) * 32;
 }
 
 static uint64_t now_ns(void) {
@@ -77,7 +77,7 @@ static void wr_ctrl(uint8_t *heap_base, size_t off, uint64_t v) {
 static void reset_arenas(uint8_t *heap_buf, size_t heap_pow2,
                          uint8_t *work_buf, size_t work_pow2,
                          SinterArenaHdr arenas[2]) {
-    memset(heap_buf, 0, 128);
+    memset(heap_buf, 0, 256);
     wr_ctrl(heap_buf, OFF_BUMP_PTR, 128ULL);
     wr_ctrl(heap_buf, OFF_HEAP_LIMIT, (uint64_t)heap_pow2);
     arenas[0].base_ptr = (uint64_t)(uintptr_t)heap_buf;
@@ -405,7 +405,7 @@ int main(int argc, char **argv) {
 
     reset_arenas(heap_buf, heap_pow2, work_buf, work_pow2, arenas);
     const uint64_t hdr = UINT64_C(0x0101000100000001);
-    const uint64_t first = 128;
+    const uint64_t first = 256;
     const uint64_t end = first + 24 * big_nodes;
     wr_ctrl(heap_buf, OFF_BUMP_PTR, end);
     for (uint64_t p = first; p < end; p += 24) {
@@ -453,7 +453,7 @@ int main(int argc, char **argv) {
 
     /* Exercise the four Lean entrypoints and the scheduler's sweep ABI. */
     fn_1_t promote = (fn_1_t)dlsym(h, "mach_promote_word");
-    fn_1_t sweep = (fn_1_t)dlsym(h, "mach_sweep_segment512");
+    fn_1_t sweep = (fn_1_t)dlsym(h, "mach_sweep_segment2048");
     fn_3_t send = (fn_3_t)dlsym(h, "mach_send_word");
     fn_1_t recv = (fn_1_t)dlsym(h, "mach_recv_word");
     fn_4_t perform = (fn_4_t)dlsym(h, "mach_perform_word");
@@ -480,48 +480,48 @@ int main(int argc, char **argv) {
 
     uint64_t p0 = pack_word(views, high, 1);
     uint64_t seg = p0 & ~UINT64_C(32767);
-    CHECK(seg && p0 == seg + 256 && rd_ctrl(heap_buf, seg + 240) == UINT64_MAX - 1);
+    CHECK(seg && p0 == seg + 1024 && rd_ctrl(heap_buf, seg + 816) == UINT64_MAX - 1);
     CHECK(promote(views, p0) == p0);
     CHECK(rd_ctrl(heap_buf, p0) == UINT64_C(0x0101000000000000));
-    CHECK(!(rd_ctrl(heap_buf, seg + 64) & 1) && (rd_ctrl(heap_buf, seg) & 1));
+    CHECK(!(rd_ctrl(heap_buf, seg + 256) & 1) && (rd_ctrl(heap_buf, seg) & 1));
     CHECK(dup(views, p0) == p0 && !fn_drop_lazy(views, p0) && !reset_obj(views, p0));
     CHECK(!rd_ctrl(heap_buf, OFF_WORK_HEAD) && project_word(views, p0) == high);
     CHECK(rd_ctrl(heap_buf, p0) == UINT64_C(0x0101000000000000));
-    wr_ctrl(heap_buf, seg + 128, 1);
-    CHECK(!sweep(views, seg) && rd_ctrl(heap_buf, seg) == 1);
-    CHECK(!rd_ctrl(heap_buf, seg + 128) && !rd_ctrl(heap_buf, seg + 240));
+    wr_ctrl(heap_buf, seg + 512, 1);
+    CHECK(sweep(views, seg) == 0xffff0000 && rd_ctrl(heap_buf, seg) == 1);
+    CHECK(!rd_ctrl(heap_buf, seg + 512) && !rd_ctrl(heap_buf, seg + 816));
     CHECK(!sweep(views, seg) && !rd_ctrl(heap_buf, seg));
     CHECK(fn_alloc(views, 0, 2) == p0);
 
-    /* Word seven, exhausted segment, promotion in the marking phase,
+    /* Word fifteen, exhausted segment, promotion with a supplied mark,
      * reopening while another segment of the same class holds a lease. */
-    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(views, 0, 2) == p0 + 32 * i);
-    uint64_t p511 = p0 + 32 * 511;
-    CHECK(rd_ctrl(heap_buf, seg + 192) == 255 && !rd_ctrl(heap_buf, seg + 240));
+    for (uint64_t i = 1; i < 992; i++) CHECK(fn_alloc(views, 0, 2) == p0 + 32 * i);
+    uint64_t p991 = p0 + 32 * 991;
+    CHECK(rd_ctrl(heap_buf, seg + 768) == UINT32_MAX && !rd_ctrl(heap_buf, seg + 816));
     uint64_t other = fn_alloc(views, 0, 2);
     CHECK(other == p0 + 32768);
-    wr_ctrl(heap_buf, seg + 216, 2);
-    CHECK(promote(views, p511) == p511 && sweep(views, seg) == 255);
-    CHECK(sweep(views, seg) == 127);
-    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(views, 0, 2) == other + 32 * i);
-    CHECK(fn_alloc(views, 0, 2) == p511);
+    wr_ctrl(heap_buf, seg + 512 + 15*8, UINT64_C(1) << 31);
+    CHECK(promote(views, p991) == p991 && sweep(views, seg) == UINT32_MAX);
+    CHECK(sweep(views, seg) == 0xffff7fff);
+    for (uint64_t i = 1; i < 992; i++) CHECK(fn_alloc(views, 0, 2) == other + 32 * i);
+    CHECK(fn_alloc(views, 0, 2) == p991);
     /* Sentinel bits of each partial final word survive a SIMD sweep. */
     for (unsigned shift = 6; shift <= 12; shift++) {
         uint64_t stride = UINT64_C(1) << shift;
         uint64_t layout = stride == 4096 ? 65535 : stride / 16;
-        uint64_t off = stride > 256 ? stride : 256;
+        uint64_t off = stride > 1024 ? stride : 1024;
         uint64_t count = (32768 - off) / stride;
         uint64_t start = fn_alloc(views, 0, layout);
         CHECK((start & 32767) == off);
         for (uint64_t i = 1; i < count; i++) CHECK(fn_alloc(views, 0, layout) == start + stride * i);
-        CHECK(sweep(views, start) == 255);
+        CHECK(sweep(views, start) == UINT32_MAX);
         CHECK(fn_alloc(views, 0, layout) == start + 32768);
     }
     /* A single segment, no growth possible. The blocked allocation may
      * drain one 64-node slice, leaving the other 64 on the worklist. */
     reset_arenas(heap_buf, 65536, work_buf, work_pow2, arenas);
     uint64_t base = fn_alloc(arenas, 0, 0);
-    for (uint64_t i = 1; i < 512; i++) CHECK(fn_alloc(arenas, 0, 0) == base + 16 * i);
+    for (uint64_t i = 1; i < 1984; i++) CHECK(fn_alloc(arenas, 0, 0) == base + 16 * i);
     for (uint64_t i = 0; i < 128; i++) CHECK(fn_drop_lazy(arenas, base + 16 * i) == 1);
     CHECK(fn_alloc(arenas, 0, 0) == base + 64 * 16);
     CHECK(rd_ctrl(heap_buf, OFF_DROP_STEPS) == 64 && rd_ctrl(heap_buf, OFF_WORK_HEAD) == 64);
