@@ -110,12 +110,60 @@ inductive AnfAtom where
   | scalar (val : UInt64)
   deriving DecidableEq, Repr, Inhabited
 
+/-- The scalar subset only. The ANF value and constructor representations
+    are raw words. Only the SSA instructions between bitcasts use FP registers. -/
+inductive F64Prim where
+  | add | sub | mul | div | sqrt | neg | eq | lt | le | fromUInt
+  deriving DecidableEq, Repr, Inhabited
+
+open Sinter.Isa.FloatSimd in
+def F64Prim.opcode : F64Prim → FpSimdOp
+  | .add => .f64Add
+  | .sub => .f64Sub
+  | .mul => .f64Mul
+  | .div => .f64Div
+  | .sqrt => .f64Sqrt
+  | .neg => .f64Neg
+  | .eq => .f64Eq
+  | .lt => .f64Lt
+  | .le => .f64Le
+  | .fromUInt => .f64ConvertUI64
+
+def F64Prim.isComparison : F64Prim → Bool
+  | .eq | .lt | .le => true
+  | _ => false
+
+def F64Prim.unary : F64Prim → Bool
+  | .sqrt | .neg | .fromUInt => true
+  | _ => false
+
+open Sinter.Isa.FloatSimd in
+def F64Prim.eval (op : F64Prim) (a b : UInt64) : UInt64 :=
+  match op with
+  | .add => evalF64Bin .add a b
+  | .sub => evalF64Bin .sub a b
+  | .mul => evalF64Bin .mul a b
+  | .div => evalF64Bin .div a b
+  | .sqrt => evalF64Un .sqrt a
+  | .neg => evalF64Un .neg a
+  | .eq => evalF64Cmp .eq a b
+  | .lt => evalF64Cmp .lt a b
+  | .le => evalF64Cmp .le a b
+  | .fromUInt => evalF64ConvertI64 false a
+
+theorem F64Prim.opcode_correct (op : F64Prim) (a b ah bh : UInt64) :
+    Sinter.Isa.FloatSimd.evalFpSimdCode op.opcode.code a ah b bh 0 0 0 =
+      some (op.eval a b, 0) := by cases op <;> rfl
+
+#trjitt_verify_axioms F64Prim.opcode_correct
+
 /-- Unboxed scalar ALU & comparison primitives. -/
 inductive AnfPrimOp where
   | add | sub | sub64 | mul | div | mod
   | bitAnd | bitOr | bitXor | shl | lshr
   | eq | lt | le
   | mask8 | mask16 | mask32
+  | fp (op : F64Prim)
   deriving DecidableEq, Repr, Inhabited
 
 def evalAnfPrim (op : AnfPrimOp) (a b : UInt64) : UInt64 :=
@@ -137,6 +185,7 @@ def evalAnfPrim (op : AnfPrimOp) (a b : UInt64) : UInt64 :=
   | .mask8  => a &&& 0xFF
   | .mask16 => a &&& 0xFFFF
   | .mask32 => a &&& 0xFFFFFFFF
+  | .fp op => op.eval a b
 
 /-- Runtime calls are effects. The pure evaluators and scalar specializer
     refuse them. The RC pass consumes the packet or object exactly once. -/
@@ -1869,6 +1918,20 @@ def emitRawPrim (op : AnfPrimOp) (ua ub : VReg) : LowerM VReg := do
   | .mask8  => emitSlot (.aluImm .and64 raw ua 0xFF)
   | .mask16 => emitSlot (.aluImm .and64 raw ua 0xFFFF)
   | .mask32 => emitSlot (.alu .zext32 raw ua ua)
+  | .fp op =>
+    let fromBits := Sinter.Isa.FloatSimd.FpSimdOp.f64FromBitsI64.code
+    let toBits := Sinter.Isa.FloatSimd.FpSimdOp.i64FromBitsF64.code
+    let a ← if op == .fromUInt then pure ua else do
+      let r ← freshVReg .f64
+      emitSlot (.fpSimd fromBits r ua noReg noReg 0)
+      pure r
+    let b ← if op.unary then pure noReg else do
+      let r ← freshVReg .f64
+      emitSlot (.fpSimd fromBits r ub noReg noReg 0)
+      pure r
+    let dst ← if op.isComparison then pure raw else freshVReg .f64
+    emitSlot (.fpSimd op.opcode.code dst a b noReg 0)
+    unless op.isComparison do emitSlot (.fpSimd toBits raw dst noReg noReg 0)
   return raw
 
 private def aluImm (op : AluOp) (x : VReg) (n : UInt32) : LowerM VReg := do

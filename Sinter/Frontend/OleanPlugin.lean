@@ -614,7 +614,7 @@ end LeanDynlibPlugin
     the install name and all load commands before the Mach-O code offset. -/
 def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
     Except PluginError LeanDynlibPlugin := do
-  let (m,_) ← (compileKernelToAnf env entry fuel).mapError PluginError.frontend
+  let (m,_) ← (compileKernelToAnf env entry fuel false).mapError PluginError.frontend
   let opt := UnboxContify.unboxContify m
   let some top := opt.funcs.head? | throw .unsupportedABI
   let sym := mangleLeanSymbol entry

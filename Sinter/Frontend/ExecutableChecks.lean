@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
 
 namespace Sinter.Frontend
@@ -91,6 +91,35 @@ theorem tooth_wide_array_layout :
 
 #trjitt_verify_axioms wide_array_witness
 #trjitt_verify_axioms tooth_wide_array_layout
+
+private def floatCall (op : String) (xs : List UInt64) : Option UInt64 := do
+  let p ← lookupBuiltinByName? (.mkStr2 "Float" op)
+  guard (xs.length == p.compArity)
+  runPrim p xs
+
+set_option maxRecDepth 32768 in
+/-- Exercise name lookup, erasure, full-width ANF and the raw array box. -/
+theorem float_arithmetic_witness :
+    floatCall "add" [0x3ff8000000000000,0x4002000000000000] = some 0x400e000000000000 ∧
+    floatCall "toUInt64" [0x400e000000000000] = some 3 ∧
+    floatCall "toUInt64" [0x43efffffffffffff] = some 0xfffffffffffff800 ∧
+    floatCall "toUInt64" [0x7ff0000000000000] = some 0xffffffffffffffff ∧
+    floatCall "ofBits" [0xfff8123456789abc] = some 0xfff8123456789abc ∧
+    arrayRoundTrip "Float" = some (0xffffffffffffffff,1,1) := by decide +kernel
+
+set_option maxRecDepth 32768 in
+/-- #tooth. Unordered comparison, signed zeros, negative and NaN conversion
+    and a missing operand catch integer interpretations of IEEE words. -/
+theorem tooth_float_bits :
+    floatCall "beq" [0x8000000000000000,0] = some 1 ∧
+    floatCall "decLe" [0x7ff8000000000001,0] = some 0 ∧
+    floatCall "decLt" [0xbff0000000000000,0] = some 1 ∧
+    floatCall "toUInt64" [0xbff0000000000000] = some 0 ∧
+    floatCall "toUInt64" [0x7ff8000000000001] = some 0 ∧
+    floatCall "mul" [0] = none := by decide +kernel
+
+#trjitt_verify_axioms float_arithmetic_witness
+#trjitt_verify_axioms tooth_float_bits
 
 private def minorTerm (idx : Nat) : KExpr :=
   let recArg := KExpr.app (.const f []) (.lit (.natVal 2))

@@ -42,9 +42,95 @@ private def project? (env : CompileEnv) (method : KName) (inst : KExpr) : Option
   let [_,f] ← args? seqRight (.mkStr2 "SeqRight" "mk") | none
   return f
 
+/-! Local ST references. A cell is identified by its allocation binder,
+    independently of the current payload binder. Aliases share an identity,
+    reads retain their old value, and each store binds its RHS exactly once.
+    Only straight-line blocks with the standard ST dictionaries are eligible. -/
+private abbrev Cells := List (Nat × Nat)
+
+private def shiftCells (xs : Cells) : Cells :=
+  xs.map fun (cell,v) => (cell+1, v+1)
+
+private def noEscape (xs : Cells) (depth : Nat) : KExpr → Bool
+  | .bvar k => k < depth || (xs.lookup (k-depth)).isNone
+  | .app f a => noEscape xs depth f && noEscape xs depth a
+  | .lam _ t e | .forallE _ t e => noEscape xs depth t && noEscape xs (depth+1) e
+  | .letE _ t v b => noEscape xs depth t && noEscape xs depth v && noEscape xs (depth+1) b
+  | .proj _ _ e => noEscape xs depth e
+  | _ => true
+
+private def stMonad (method : KName) (m dict : KExpr) : Option Unit := do
+  let [world] ← args? m (.mkSimple "ST") | none
+  let inst ← monad? method m dict
+  let [w] ← args? inst (.mkSimple "instMonadST") | none
+  guard (world == w)
+
+private def refArgs (e : KExpr) : Option (KName × KExpr × List KExpr) := do
+  let (.const op _, w :: m :: lift :: t :: rest) := e.getAppFnArgs | none
+  let [world] ← args? m (.mkSimple "ST") | none
+  let [target] ← args? lift (.mkSimple "instMonadLiftT") | none
+  guard (w == world && target == m)
+  return (op,t,rest)
+
+private def readRef (xs : Cells) (e : KExpr) : Option KExpr := do
+  let (op,_,[.bvar id]) ← refArgs e | none
+  guard (op == .mkStr3 "ST" "Ref" "get")
+  return .bvar (← xs.lookup id)
+
+private def localST : Nat → Cells → KExpr → Option KExpr
+  | 0, _, _ => none
+  | fuel+1, xs, e => do
+    if let .letE n t v body := e then
+      if let .bvar i := v then
+        if (xs.lookup i).isSome then
+          return ← localST fuel xs (substBVar0 0 v body)
+      guard (noEscape xs 0 v)
+      return .letE n t v (← localST fuel (shiftCells xs) body)
+    if let some v := readRef xs e then return v
+    let (.const method _, m :: dict :: args) := e.getAppFnArgs | none
+    if method == .mkStr2 "Pure" "pure" then
+      stMonad method m dict
+      let [_,v] := args | none
+      guard (noEscape xs 0 v)
+      return v
+    guard (method == .mkStr2 "Bind" "bind")
+    stMonad method m dict
+    let [_,_,action,.lam name ty body] := args | none
+    if let some value := readRef xs action then
+      return .letE name ty value (← localST fuel (shiftCells xs) body)
+    let (op,t,params) ← refArgs action
+    if op == .mkStr2 "ST" "mkRef" then
+      let [v] := params | none
+      guard (noEscape xs 0 v)
+      return .letE name t v (← localST fuel ((0,0)::shiftCells xs) body)
+    let [.bvar id,arg] := params | none
+    let prev ← xs.lookup id
+    guard (noEscape xs 0 arg)
+    let swap := op == .mkStr3 "ST" "Ref" "swap"
+    let modify := op == .mkStr3 "ST" "Ref" "modify"
+    guard (swap || modify || op == .mkStr3 "ST" "Ref" "set")
+    let v := if modify then betaApps arg [.bvar prev] else arg
+    let result := if swap then KExpr.bvar prev else .const (.mkStr2 "Unit" "unit") []
+    let next := liftBVar 0 1 (substBVar0 0 result body)
+    let updated := xs.map fun (k,i) => (k+1, if k == id then 0 else i+1)
+    return .letE .anonymous t v (← localST fuel updated next)
+
+-- #tooth. Reading a captured cell outside a recognized reference operation
+-- is an escape, even under a lambda. A different local binder is harmless.
+theorem tooth_cell_escape :
+    let t := KExpr.const (.mkSimple "Nat") []
+    noEscape [(0,2)] 0 (.lam .anonymous t (.bvar 1)) = false ∧
+    noEscape [(0,2)] 0 (.lam .anonymous t (.bvar 0)) = true ∧
+    noEscape [(0,2)] 0 (.bvar 2) = true := ⟨rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms tooth_cell_escape
+
 /-- Specialize concrete dictionaries at the application, before erasure
     of the type and monad parameters. Unknown dictionaries fall through. -/
 def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr := do
+  if nm == .mkSimple "runST" then
+    let [_,.lam _ _ body] := args | none
+    return ← localST 512 [] (substBVar0 0 (.const (.mkSimple "Unit") []) body)
   if nm == .mkStr2 "EmptyCollection" "emptyCollection" then
     let [_,inst] := args | none
     let [_] ← args? inst (.mkStr2 "Array" "instEmptyCollection") | none

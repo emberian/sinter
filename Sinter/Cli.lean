@@ -6,6 +6,7 @@ import Sinter.Frontend.Wasm
 import Sinter.Runtime.Allocator
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
+import Sinter.Object.Elf64Exe
 import Sinter.Object.MachO64Host
 
 /-!
@@ -16,12 +17,16 @@ Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and
 `DT_NEEDED`) and Apple Silicon ARM64 Mach-O64 `.dylib` (`0` `LC_LOAD_DYLIB`) shared libraries:
 
 - **`sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Decl2> ...] --out-dir <dir>`**:
-  Decodes `.olean` v4 compacted object graphs directly from disk via `decodeOleanToKEnv`
+  Decodes `.olean` v4 compacted object graphs directly from disk via `decodeOleanCone`
   (zero `leanexport`, zero JSON, zero HOAS), merges their `KEnv`s, lowers through
   `LeanExpr → ANF-Perceus → SinterSSA` (linked with `Sinter.Runtime.runtimeFuncs` by default, or
   arena-free Lean `--load-dynlib` C-ABI mode with `--plugin`), gates emission with `checkModuleWf`,
   `checkNativeModuleX64`, `checkNativeModuleArm64`, `checkStandaloneHostElf64`, and
   `checkStandaloneMachO64`, and writes `<out-dir>/lib<name>.so` + `<out-dir>/lib<name>.dylib`.
+- **`sinterc compile-olean <input.olean> --entry <Decl> --exe -o <path>`**
+  packages the checked x86-64 text with a Linux process entry point. Arguments are
+  decimal naturals smaller than 2^63. Results can be a Nat, a pair of Nats or a
+  stdout buffer (Array UInt8). Operational bodies still require `--allow-partial`.
 - **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
 - **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
 - **`sinterc inspect-olean <in.olean>`**: decodes and reports `.olean` v4 header and declaration stats.
@@ -33,13 +38,15 @@ namespace Sinter.Cli
 
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Frontend Sinter.Frontend.OleanPlugin
 open Sinter.Frontend.Wasm Sinter.Runtime
-open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
+open Sinter.Object.Elf64Host Sinter.Object.MachO64Host Sinter.Object.Elf64Exe
 
 private def usageText : String :=
   "sinterc — Sinter zero-C certified native compiler\n\n" ++
   "Usage:\n" ++
   "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                        --out-dir <dir> [--name <stem>] [--plugin] [--allow-partial] [--profile] [--no-runtime] [--fuel <N>]\n" ++
+  "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> --exe -o <path> [--allow-partial]\n" ++
+  "    Linux x86-64, 0..5 decimal Nat arguments, returns Nat, Nat × Nat, or Array UInt8.\n" ++
   "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
@@ -72,6 +79,9 @@ private structure CliOpts where
   entries    : List String := []
   outDir     : String := "."
   libStem    : String := "sinter_out"
+  exe : Bool := false
+  output : Option String := none
+  launch : Option (Nat × Output) := none
   profile : Bool := false
   allowPartial : Bool := false
   pluginMode : Bool := false
@@ -84,6 +94,11 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--help" :: _, _ | "-h" :: _, _ => .error "HELP"
   | "--entry" :: e :: rest, opts =>
     parseArgs rest { opts with entries := opts.entries ++ [e] }
+  | "--exe" :: rest, opts => parseArgs rest { opts with exe := true }
+  | "-o" :: path :: rest, opts =>
+    if path.isEmpty || path.startsWith "--" || opts.output.isSome then .error "expected a single nonempty output path"
+    else parseArgs rest { opts with output := some path }
+  | ["-o"], _ => .error "missing -o path"
   | "--out-dir" :: d :: rest, opts =>
     parseArgs rest { opts with outDir := d }
   | "--name" :: nm :: rest, opts =>
@@ -119,6 +134,30 @@ private def phaseTime (opts : CliOpts) (phase : String) (start : Nat) : IO Nat :
   if opts.profile then IO.eprintln s!"PROFILE {phase} {tick - start} ns"
   return tick
 
+/-- Reject pointers, words and packed argument tuples at the process
+    boundary. Matching the function arity alone would allow a tagged
+    decimal to be used as an object offset. -/
+private def entryAbi (env : KEnv) (n : KName) : Option (Nat × Output) := do
+  let ty ← match env.findDecl? n with
+    | some (.defn _ _ t ..) | some (.opaqueDecl _ _ t ..) => some t
+    | _ => none
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let rec arity : KExpr → Option Nat
+    | .forallE _ t b => if t == nat then (arity b).map (·+1) else none
+    | _ => some 0
+  let k ← arity ty
+  guard (k ≤ 5)
+  let result := stripForalls ty
+  if result == nat then return (k, .scalar)
+  match result.getAppFnArgs with
+  | (.const name _, [a,b]) =>
+    guard (name == .mkSimple "Prod" && a == nat && b == nat)
+    return (k, .pair)
+  | (.const name _, [a]) =>
+    guard (name == .mkSimple "Array" && a == .const (.mkSimple "UInt8") [])
+    return (k, .bytes)
+  | _ => none
+
 /-- Share the module check for ordinary SSA. Direct access still
     requires the original HeapProgram and both heap-specific verifiers. -/
 private def onChecked {α : Type}
@@ -153,6 +192,30 @@ private def emitCertifiedModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgr
     IO.eprintln "sinterc: FAIL checkNativeModuleX64 rejected emitted x86-64 machine code"
     return 1
   let t3 ← phaseTime opts "backend.checkX64" t2
+  if opts.exe then
+    let some path := opts.output | return 2
+    let some (arity, output) := opts.launch | return 2
+    let some (_, entry) := exports.getLast? | return 2
+    let some fn := mod.funcs[entry]? | return 1
+    let some drop := exports.lookup "mach_drop_lazy" | return 1
+    let some drain := exports.lookup "mach_drain_drops" | return 1
+    unless fn.arity.toNat == arity do
+      IO.eprintln "sinterc: entry arity changed during lowering"
+      return 1
+    let cfg : Launch := { arity, output, entry := x64Wit.funcs[entry]!.entryOff
+                          drop := x64Wit.funcs[drop]!.entryOff
+                          drain := x64Wit.funcs[drain]!.entryOff }
+    let some img := writeStandaloneElf64Exe cfg x64Code
+      | IO.eprintln "sinterc: invalid standalone layout"; return 1
+    unless checkLaunch cfg x64Code img do
+      IO.eprintln "sinterc: failed standalone ELF64 validation"
+      return 1
+    IO.FS.writeBinFile path img
+    IO.setAccessRights path { user := { read := true, write := true, execution := true }
+                              group := { read := true, execution := true }
+                              other := { read := true, execution := true } }
+    IO.println s!"CERTIFIED {path} ({img.size} B, static x86-64, {arity} arguments)"
+    return 0
   let some (armCode, armWit) := onChecked Arm64.emitModuleArm64OfWf Arm64.emitHeapArm64 src wf
     | IO.eprintln "sinterc: FAIL Arm64.emitModuleArm64 returned none"; return 1
   let t4 ← phaseTime opts "backend.emitArm64" t3
@@ -224,6 +287,17 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       return 0
   else
     let entrySpecs := opts.entries.map parseEntrySpec
+    let mut opts := opts
+    if opts.exe then
+      let [(_, name)] := entrySpecs | return 2
+      let some abi := entryAbi env name | do
+        IO.eprintln "sinterc: --exe requires 0..5 Nat arguments returning Nat, Nat × Nat or Array UInt8"
+        return 2
+      if let some rule := env.csimpRules.find? (·.srcConst == name) then
+        unless entryAbi env rule.targetConst == some abi do
+          IO.eprintln "sinterc: csimp target has a different process ABI"
+          return 2
+      opts := { opts with launch := some abi }
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
     if opts.trustedHeap then
       let .isTrue hr := (inferInstance : Decidable (opts.noRuntime = false)) | do
@@ -246,12 +320,12 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         let rc ← emitCertifiedModule (.inr origin) (rtExports ++ kernelExports) opts.outDir opts.libStem opts
         if rc == 0 then
           let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"
-          IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
+          unless opts.exe do IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
           IO.println tagLine
         return rc
 
     let start ← IO.monoNanosNow
-    -- Validate the complete kernel environment first. Only the eraser
+    -- Validate every reachable kernel rewrite first. Only the eraser
     -- sees operational definitions. Its worklist drives body preparation.
     let validation := verifyAllCsimps env
     let .ok csimps := validation | do
@@ -286,7 +360,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let _ ← phaseTime opts "RegAlloc+Emit" checked
       if rc == 0 then
         let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"
-        IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
+        unless opts.exe do IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
         IO.println tagLine
       return rc
 
@@ -327,6 +401,10 @@ def runCli (args : List String) : IO UInt32 := do
     IO.eprintln s!"sinterc: {msg}\n\n{usageText}"
     return 2
   | .ok opts =>
+    if opts.exe != opts.output.isSome || (opts.exe && (opts.mode != "compile-olean" ||
+        opts.pluginMode || opts.noRuntime || opts.entries.length != 1)) then
+      IO.eprintln "sinterc: --exe -o <path> requires compile-olean with one entry and the runtime"
+      return 2
     if opts.trustedHeap && (opts.pluginMode || opts.noRuntime ||
         (opts.mode != "compile-olean" && opts.mode != "compile-machkenv")) then
       IO.eprintln "sinterc: --trusted-heap requires standalone Lean compilation with the runtime"
@@ -343,23 +421,17 @@ def runCli (args : List String) : IO UInt32 := do
         IO.eprintln "sinterc compile-olean requires at least one <input.olean> path"
         return 2
       let start ← IO.monoNanosNow
-      let mut envs : List KEnv := []
-      let mut ops : OperationalBodies := {}
-      let mut totalConsts := 0
-      for path in opts.inputs do
-        let bytes ← IO.FS.readBinFile path
-        match decodeOleanModuleData bytes with
-        | .error err =>
-          IO.eprintln s!"sinterc: failed to decode {path}: {reprStr err}"
-          return 1
-        | .ok m =>
-          totalConsts := totalConsts + m.constCount
-          envs := envs ++ [m.kenv]
-          ops := { bodies := ops.bodies ++ m.operational.bodies
-                   implementedBy := ops.implementedBy ++ m.operational.implementedBy }
+      let files ← opts.inputs.mapM fun (path : String) => IO.FS.readBinFile path
+      let roots := opts.entries.map fun e => (parseEntrySpec e).2
+      let result := decodeOleanCone files roots
+      let .ok cone := result | do
+        if let .error err := result then
+          IO.eprintln s!"sinterc: failed to decode input cone: {reprStr err}"
+        return 1
       let decoded ← phaseTime opts "decodeOlean" start
-      let merged := mergeKEnvs envs
-      IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
+      let merged := cone.kenv
+      let ops := cone.operational
+      IO.println s!"DECODED {opts.inputs.length} .olean file(s): {cone.indexed} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps ({cone.decoded} demanded)"
       let prepared := if opts.pluginMode || opts.trustedHeap then OleanLower.prepare merged else merged
       let _ ← phaseTime opts "conePrune+OleanLower" decoded
       runCompileKEnv prepared opts ops

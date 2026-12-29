@@ -7,6 +7,7 @@ import Sinter.Opt.AeGraphValSound
 import Sinter.Opt.SsaDce
 import Sinter.Opt.SsaDceTest
 import Sinter.Object.Elf64Host
+import Sinter.Object.Elf64Exe
 import Sinter.Object.MachO64Host
 import Sinter.Backend.RegAlloc
 import Sinter.Backend.X64

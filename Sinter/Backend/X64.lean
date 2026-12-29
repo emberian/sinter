@@ -663,8 +663,16 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
       loadVRegInto plan s1 rax ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax false ++ storeSimdFrom plan xmm12 dst
     | .f64ConvertUI32 =>
       loadVRegInto plan s1 rax ++ [0x89, 0xC0] ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
-    | .f64ConvertSI64 | .f64ConvertUI64 =>
+    | .f64ConvertSI64 =>
       loadVRegInto plan s1 rax ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+    | .f64ConvertUI64 =>
+      -- CVTSI2SD is signed. In the upper half halve with a sticky low bit
+      -- before rounding, then double the result exactly.
+      let cvt := encSseRR [0xF2] [0x0F,0x2A] xmm12 rax true
+      let high := [0x48,0x89,0xc2, 0x83,0xe2,1, 0x48,0xd1,0xe8, 0x48,0x09,0xd0] ++
+        cvt ++ encSseRR [0xF2] [0x0F,0x58] xmm12 xmm12
+      loadVRegInto plan s1 rax ++ [0x48,0x85,0xc0, 0x78,(cvt.length+2).toUInt8] ++
+        cvt ++ [0xeb,high.length.toUInt8] ++ high ++ storeSimdFrom plan xmm12 dst
     | .f64PromoteF32 =>
       loadSimdInto plan s1 xmm12 ++ encSseRR [0xF3] [0x0F, 0x5A] xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
     | .f32DemoteF64 =>

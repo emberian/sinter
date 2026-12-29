@@ -103,7 +103,7 @@ def widthOf (op : AnfPrimOp) (a b : Nat) : Nat :=
   | .eq | .lt | .le => 1
   | .add => min 64 (1 + max a b)
   | .mul => min 64 (a + b)
-  | .shl | .sub64 => 64
+  | .shl | .sub64 | .fp _ => 64
   | .bitAnd => min a b
   | .bitOr | .bitXor => max a b
   | .mask8 => 8
@@ -176,7 +176,7 @@ theorem compute_fits (op : AnfPrimOp) (a b : Cell) :
     · rw [Nat.min_eq_right l]; exact Nat.lt_of_le_of_lt Nat.and_le_right hb
   case bitOr => rw [UInt64.toNat_or]; exact Nat.or_lt_two_pow xa xb
   case bitXor => rw [UInt64.toNat_xor]; exact Nat.xor_lt_two_pow xa xb
-  case shl | sub64 => exact UInt64.toNat_lt _
+  case shl | sub64 | fp => exact UInt64.toNat_lt _
   case lshr =>
     rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
     exact Nat.lt_of_le_of_lt (Nat.div_le_self ..) ex
@@ -271,6 +271,12 @@ def assign (rs : Regs) (fs : List VReg) (xs : List UInt64) : Regs :=
 def extend (k : UInt32) : UInt64 :=
   UInt64.ofBitVec ((Int32.ofBitVec k.toBitVec).toBitVec.signExtend 64)
 
+-- Only operations independent of both high halves may participate in
+-- low-word replay. Include the two register-bank moves used by emitRawPrim.
+private def scalarFp (c : UInt8) : Bool :=
+  c == 20 || c == 21 || c == 22 || c == 23 || c == 24 || c == 25 ||
+  c == 30 || c == 31 || c == 32 || c == 34 || c == 35 || c == 41
+
 def transfer (rs : Regs) : SinterSlot → Option Regs
   | .const64 _ d k => some (wr rs d k)
   | .mov _ d a => some (wr rs d (rd rs a))
@@ -278,6 +284,11 @@ def transfer (rs : Regs) : SinterSlot → Option Regs
   | .aluImm o d a k => (evalAlu o (rd rs a) (extend k)).map (wr rs d)
   | .cmp c w d a b => some (wr rs d (evalCmp c w (rd rs a) (rd rs b)))
   | .select _ d c a b => some (wr rs d (if rd rs c != 0 then rd rs a else rd rs b))
+  | .fpSimd c d a b _ _ =>
+    if scalarFp c then
+      (Sinter.Isa.FloatSimd.evalFpSimdCode c (rd rs a) 0
+        (if b == noReg then 0 else rd rs b) 0 0 0 0).map fun v => wr rs d v.1
+    else none
   | .observePt .. => some rs
   | _ => none
 
@@ -306,6 +317,7 @@ set_option maxHeartbeats 1600000 in
 theorem emitRawPrim_correct (o : AnfPrimOp) (a b : UInt64) :
     rawResult o a b = some (evalAnfPrim o a b) := by
   cases o
+  case fp op => cases op <;> rfl
   case div | mod =>
     let pre : List SinterSlot := [.const64 .i64 4 0, .const64 .i64 5 1,
       .cmp .eq false 3 1 4, .select .i64 6 3 5 1]
@@ -390,6 +402,14 @@ theorem transfer_step {m : SinterModule} {p : PC} {s : SinterSlot} {rs rs' : Reg
   simp only [stepState, state, hf, hb, ↓reduceDIte, hs]
   cases s <;> simp only [transfer] at h
   all_goals try contradiction
+  case fpSimd c d a b z i =>
+    split at h <;> try contradiction
+    rename_i ok
+    simp only [scalarFp, Bool.or_eq_true, beq_iff_eq] at ok
+    rcases ok with (((((((((((rfl|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)
+    all_goals
+      cases h
+      exact ⟨_, _, rfl⟩
   case alu o d a b =>
     cases he : evalAlu o (rd rs a) (rd rs b) <;> rw [he] at h
     · contradiction
@@ -1308,6 +1328,7 @@ inductive Wire where
   | lit (k : UInt64)
   | alu (o : AluOp) (a b : Wire)
   | cmp (c : CmpCond) (is32 : Bool) (a b : Wire)
+  | float (op : F64Prim) (a b : Wire)
   | mux (c x y : Wire)
   deriving DecidableEq
 
@@ -1318,6 +1339,7 @@ def val (rs : Regs) : Wire → UInt64
   | .lit k => k
   | .alu o a b => (evalAlu o (val rs a) (val rs b)).getD 0
   | .cmp c w a b => evalCmp c w (val rs a) (val rs b)
+  | .float op a b => op.eval (val rs a) (val rs b)
   | .mux c x y => if val rs c != 0 then val rs x else val rs y
 
 def guard (y : Wire) : Wire := .mux (.cmp .eq false y (.lit 0)) (.lit 1) y
@@ -1466,6 +1488,7 @@ def prim (op : AnfPrimOp) (a b : Wire) : Wire :=
   | .mask8 => .alu .and64 a (.lit 255)
   | .mask16 => .alu .and64 a (.lit 65535)
   | .mask32 => .alu .zext32 a a
+  | .fp op => .float op a b
 
 theorem prim_val (op : AnfPrimOp) (a b : Wire) :
     (prim op a b).val rs = evalAnfPrim op (a.val rs) (b.val rs) := by

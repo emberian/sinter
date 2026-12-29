@@ -69,6 +69,8 @@ inductive EraseError where
     natively in `ANF-Perceus` / `SinterSSA` (`0` C FFI calls!). -/
 inductive BuiltinPrim where
   | runtime (op : RuntimeOp)
+  | fp (op : F64Prim)
+  | floatToUInt | floatBits
   | natAdd | natSub | natMul | natDiv | natMod | natBeq | natBle | natBlt
   | u8OfNat | u16OfNat | u32OfNat | u64OfNat
   | u64Add | u64Sub | u64Mul | u64Div | u64Mod
@@ -97,6 +99,18 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   else if s == "Nat.beq" || s == "Nat.decEq" then some .natBeq
   else if s == "Nat.ble" || s == "Nat.decLe" then some .natBle
   else if s == "Nat.blt" || s == "Nat.decLt" then some .natBlt
+  else if s == "Float.add" then some (.fp .add)
+  else if s == "Float.sub" then some (.fp .sub)
+  else if s == "Float.mul" then some (.fp .mul)
+  else if s == "Float.div" then some (.fp .div)
+  else if s == "Float.sqrt" then some (.fp .sqrt)
+  else if s == "Float.neg" then some (.fp .neg)
+  else if s == "Float.beq" || s == "Float.decEq" then some (.fp .eq)
+  else if s == "Float.blt" || s == "Float.lt" || s == "Float.decLt" then some (.fp .lt)
+  else if s == "Float.ble" || s == "Float.le" || s == "Float.decLe" then some (.fp .le)
+  else if s == "Float.ofNat" || s == "UInt64.toFloat" then some (.fp .fromUInt)
+  else if s == "Float.toUInt64" then some .floatToUInt
+  else if s == "Float.ofBits" || s == "Float.toBits" then some .floatBits
   else if s == "UInt8.ofNat" || s == "UInt8.ofNatCore" then some .u8OfNat
   else if s == "UInt16.ofNat" || s == "UInt16.ofNatCore" then some .u16OfNat
   else if s == "UInt32.ofNat" || s == "UInt32.ofNatCore" then some .u32OfNat
@@ -188,6 +202,17 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
   else if sym == "lean_byte_array_fset" then some .byteArraySet
   else if sym == "lean_byte_array_size" then some .byteArraySize
   else match sym with
+    | "lean_float_add" => some (.fp .add)
+    | "lean_float_sub" => some (.fp .sub)
+    | "lean_float_mul" => some (.fp .mul)
+    | "lean_float_div" => some (.fp .div)
+    | "lean_float_negate" => some (.fp .neg)
+    | "sqrt" => some (.fp .sqrt)
+    | "lean_float_beq" => some (.fp .eq)
+    | "lean_float_decLt" => some (.fp .lt)
+    | "lean_float_decLe" => some (.fp .le)
+    | "lean_float_to_uint64" => some .floatToUInt
+    | "lean_float_of_bits" | "lean_float_to_bits" => some .floatBits
     | "lean_uint32_add" => some .u32Add
     | "lean_uint32_sub" => some .u32Sub
     | "lean_uint32_mul" => some .u32Mul
@@ -237,6 +262,8 @@ def BuiltinPrim.compArity : BuiltinPrim → Nat
   | .runtime .promoteShared | .runtime .recvLinear => 1
   | .runtime .sendLinear => 3
   | .runtime .perform => 4
+  | .fp op => if op.unary then 1 else 2
+  | .floatToUInt | .floatBits => 1
   | .u8OfNat | .u16OfNat | .u32OfNat | .u64OfNat => 1
   | .toNat | .wordNeg | .wordNot | .u32Neg | .u32Not | .intNegSucc | .intAbs | .arrayReserve => 1
   | .arraySwap => 3
@@ -290,7 +317,7 @@ def isBuiltinPreludeConst (c : KName) : Bool :=
     s == "Nat" || s == "Nat.zero" || s == "Nat.succ" || s == "Nat.rec" ||
     s == "Bool" || s == "Bool.false" || s == "Bool.true" || s == "Bool.rec" ||
     s == "String" || s == "UInt8" || s == "UInt16" || s == "UInt32" || s == "UInt64" ||
-    s == "Array" || s == "ByteArray" ||
+    s == "Float" || s == "Array" || s == "ByteArray" ||
     s == "Acc" || s == "Acc.intro" || s == "Acc.rec" || s == "Acc.ndrec" || s == "Acc.recOn" ||
     s == "Quot" || s == "Quot.mk" || s == "Quot.lift" || s == "Quot.ind"
 
@@ -452,7 +479,7 @@ private def binderTypes : KExpr → List KExpr
   | _ => []
 
 private def fullWord : KExpr → Bool
-  | .const n _ => ["UInt64", "USize", "Int"].contains n.toString
+  | .const n _ => ["UInt64", "USize", "Int", "Float"].contains n.toString
   | _ => false
 
 private def wordMotive : KExpr → Bool
@@ -464,7 +491,7 @@ private def wordMotive : KExpr → Bool
 def rawFieldType (env : CompileEnv) (t : KExpr) : Bool :=
   match t.getAppFnArgs.1 with
   | .const n _ =>
-    ["Nat", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int", "Bool"].contains n.toString ||
+    ["Nat", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int", "Float", "Bool"].contains n.toString ||
       (env.findIndType? n).any fun ind =>
         !ind.ctors.isEmpty && ind.ctors.all fun c =>
           (env.findCtor? c).any fun cv => cv.induct == n && cv.numFields == 0
@@ -746,8 +773,33 @@ private def signedDivMod (euclidean remainder : Bool) (a b : AnfAtom)
       widePrim .div x y fun q =>
       widePrim .add q adjust fun mag => conditionalNeg sign mag k
 
+/-- Truncate toward zero with Lean's saturating UInt64 conversion. The
+    unsigned interval [1,+inf] excludes negative values and all NaNs.
+    In [1,2^64) the implicit leading bit goes to position 63, then the
+    biased exponent determines a right shift in [0,63]. Outside that
+    interval masks discard the speculative shift result. -/
+private def floatToUInt64 (x : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .lshr x (.scalar 52) fun exp =>
+  widePrim .shl x (.scalar 11) fun frac =>
+  widePrim .bitOr frac (.scalar 0x8000000000000000) fun sig =>
+  widePrim .sub64 (.scalar 1086) exp fun shift =>
+  widePrim .lshr sig shift fun value =>
+  widePrim .le (.scalar 1023) exp fun atLeastOne =>
+  widePrim .le x (.scalar 0x7ff0000000000000) fun atMostInf =>
+  widePrim .bitAnd atLeastOne atMostInf fun valid =>
+  widePrim .sub64 (.scalar 0) valid fun mask =>
+  widePrim .lt (.scalar 1086) exp fun overflow =>
+  widePrim .sub64 (.scalar 0) overflow fun saturate =>
+  widePrim .bitOr value saturate fun capped =>
+  widePrim .bitAnd capped mask k
+
 def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  -- The runtime-free lowering currently drops FieldLayout, including
+  -- wide registers. Refuse that ABI before it can discard a sign bit.
+  match prim with
+  | .fp _ | .floatToUInt | .floatBits => modify fun st => { st with needsRuntime := true }
+  | _ => pure ()
   let k := match prim with
     | .u64Add | .u64Sub | .u64Mul | .u64Div | .u64Mod | .u64And | .u64Or | .u64Xor | .u64Shl | .u64Shr =>
       fun a => do
@@ -755,6 +807,11 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
         k a
     | _ => k
   match prim, compAtoms with
+  | .fp op, [a] => widePrim (.fp op) a (.scalar 0) k
+  | .fp op, [a,b] =>
+    if op.isComparison then bindRhs (.prim (.fp op) a b) k
+    else widePrim (.fp op) a b k
+  | .floatToUInt, [a] => floatToUInt64 a k
   | .runtime op, xs => bindRhs (.runtimeCall op xs) k
   | .natAdd, [a, b] | .u64Add, [a, b] => bindRhs (.prim .add a b) k
   | .natSub, [a, b]                   => bindRhs (.prim .sub a b) k
@@ -784,7 +841,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .u8OfNat,  [a]                    => bindRhs (.prim .mask8 a (.scalar 0)) k
   | .u16OfNat, [a]                    => bindRhs (.prim .mask16 a (.scalar 0)) k
   | .u32OfNat, [a]                    => bindRhs (.prim .mask32 a (.scalar 0)) k
-  | .u64OfNat, [a] => widePrim .add a (.scalar 0) k
+  | .u64OfNat, [a] | .floatBits, [a] => widePrim .add a (.scalar 0) k
   | .u64And, [a, b]                   => bindRhs (.prim .bitAnd a b) k
   | .u64Or,  [a, b]                   => bindRhs (.prim .bitOr a b) k
   | .u64Xor, [a, b]                   => bindRhs (.prim .bitXor a b) k
@@ -991,6 +1048,7 @@ private def standardOp? (s : String) (args : List KExpr) :
     let (.const head _, [m]) := inst.getAppFnArgs | none
     guard (n == m)
     match head.toString with
+    | "instOfNatFloat" | "Float.instOfNat" => return (.fp .fromUInt,[n])
     | "instOfNatNat" => return (.toNat,[n])
     | "UInt32.instOfNat" => return (.u32OfNat,[n])
     | "UInt64.instOfNat" | "USize.instOfNat" => return (.u64OfNat,[n])
@@ -1003,6 +1061,7 @@ private def standardOp? (s : String) (args : List KExpr) :
   | "instDecidableEqUInt32", [a,b] | "instDecidableEqUInt64", [a,b]
   | "instDecidableEqUSize", [a,b] => return (.natBeq,[a,b])
   | "Neg.neg", [_,.const inst _,a] =>
+    if inst == .mkSimple "instNegFloat" then return (.fp .neg,[a])
     guard (["Int.instNeg","Int.instNegInt","instNegInt"].contains inst.toString)
     return (.wordNeg,[a])
   | "BEq.beq", [_, .app (.app (.const cls _) _) (.const inst _),a,b] =>
@@ -1011,6 +1070,7 @@ private def standardOp? (s : String) (args : List KExpr) :
             "instDecidableEqUInt64"].contains inst.toString)
     return (.natBeq,[a,b])
   | "BEq.beq", [_, .const inst _,a,b] =>
+    if inst == .mkSimple "instBEqFloat" then return (.fp .eq,[a,b])
     guard (["instBEqNat","instBEqBool","instBEqUInt32","instBEqUInt64"].contains inst.toString)
     return (.natBeq,[a,b])
   | _, [_,_,_,inst,a,b] =>
@@ -1023,7 +1083,7 @@ private def standardOp? (s : String) (args : List KExpr) :
       | _ => none
     let (.const cls _, [_,.const impl _]) := inst.getAppFnArgs | none
     guard (cls.toString == "instH" ++ op)
-    let some ty := ["Nat","UInt32","UInt64","USize","Int"].find? (fun ty =>
+    let some ty := ["Nat","UInt32","UInt64","USize","Int","Float"].find? (fun ty =>
       impl.toString == "inst" ++ op ++ ty || impl.toString == ty ++ ".inst" ++ op) | none
     let fn := if ty == "Int" && (op == "Div" || op == "Mod") then "e" ++ method else method
     return (← lookupBuiltinByName? (.mkStr2 ty fn), [a,b])
