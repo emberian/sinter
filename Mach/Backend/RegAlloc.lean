@@ -136,33 +136,33 @@ private def unionRegs (a b : List VReg) : List VReg :=
 private def diffRegs (a rem : List VReg) : List VReg :=
   a.filter fun r => !rem.contains r
 
-private def liveFixLoop (nb : Nat) (blkInfo : Array (List VReg × List VReg × List Nat)) :
-    Nat → Array (List VReg) → Array (List VReg) → Array (List VReg) × Array (List VReg)
+private def listNthD {α : Type} (xs : List α) (i : Nat) (d : α) : α :=
+  ((xs.drop i).head?).getD d
+
+private def liveFixLoop (nb : Nat) (blkInfo : List (List VReg × List VReg × List Nat)) :
+    Nat → List (List VReg) → List (List VReg) → List (List VReg) × List (List VReg)
   | 0, curIn, curOut => (curIn, curOut)
   | fuel + 1, curIn, _ =>
     let (nextIn, nextOut) := (List.range nb).reverse.foldl
-      (init := (curIn, Array.replicate nb ([] : List VReg)))
+      (init := (curIn, List.replicate nb ([] : List VReg)))
       fun (lIn, lOut) bi =>
-        let (uses, defs, succs) := blkInfo[bi]!
-        let outB := succs.foldl (fun acc s => unionRegs acc lIn[s]!) []
+        let (uses, defs, succs) := listNthD blkInfo bi ([], [], [])
+        let outB := succs.foldl (fun acc s => unionRegs acc (listNthD lIn s [])) []
         let inB  := unionRegs uses (diffRegs outB defs)
-        (lIn.set! bi inB, lOut.set! bi outB)
+        (lIn.set bi inB, lOut.set bi outB)
     if nextIn == curIn then (nextIn, nextOut)
     else liveFixLoop nb blkInfo fuel nextIn nextOut
 
-/-- Allocation distinguishes reads at 2*pc from writes at 2*pc+1. A last-use
-    operand can then supply the result register, including in the first slot of
-    a block. Block parameters arrive together before the first read. -/
-private def computeIntervals (fn : MachFunc) (split : Bool) :
-    Array (Option (Nat × Nat)) × List (UInt32 × UInt16 × UInt32 × List VReg) :=
-  let nb := fn.blocks.size
-  let nr := fn.numRegs.toNat
-  let bSlices := (fn.blockSlices).getD (Array.replicate nb [])
-  -- Per-block (useBeforeDef, allBlockDefs, succs)
-  let blkInfo : Array (List VReg × List VReg × List Nat) :=
-    (List.range nb).foldl (init := Array.empty) fun acc bi =>
-      let blk := fn.blocks[bi]!
-      let bSlots := bSlices[bi]!
+/-- Fast backward liveness returning only the per-`ObservePt` live register sets (without allocating
+    a per-register interval `Array` — used by `checkAllocNonAliasing` in kernel WHNF!). -/
+def computeObserveLiveSets (fn : MachFunc) : List (UInt32 × UInt16 × UInt32 × List VReg) :=
+  let blksList := fn.blocks.toList
+  let nb := blksList.length
+  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let blkInfo : List (List VReg × List VReg × List Nat) :=
+    (List.range nb).map fun bi =>
+      let blk := listNthD blksList bi default
+      let bSlots := listNthD bSlicesList bi []
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
       let (uses, defs) := bSlots.foldl
         (init := (([] : List VReg), params))
@@ -176,43 +176,89 @@ private def computeIntervals (fn : MachFunc) (split : Bool) :
           (if tb.toNat < nb then [tb.toNat] else []) ++
           (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
         | _ => []
-      acc.push (uses, defs, succs)
-  -- Backward liveness iteration with early convergence exit
-  let initLive : Array (List VReg) := Array.replicate nb []
+      (uses, defs, succs)
+  let initLive : List (List VReg) := List.replicate nb []
+  let (_, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
+  (List.range nb).foldl
+    (init := ([] : List (UInt32 × UInt16 × UInt32 × List VReg)))
+    fun obsAcc0 bi =>
+      let blk := listNthD blksList bi default
+      let bSlots := listNthD bSlicesList bi []
+      let stop := blk.endOp.toNat
+      let (_, _, blkObs) := bSlots.reverse.foldl
+        (init := (stop, listNthD liveOut bi [], ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
+        fun (nextPc, liveHere, oAcc) sl =>
+          let pc := nextPc - 1
+          let defs := slotDefs sl
+          let uses := slotUses fn sl
+          let liveBefore := unionRegs uses (diffRegs liveHere defs)
+          let oAcc' :=
+            match sl with
+            | .observePt obsId _ => (obsId, bi.toUInt16, pc.toUInt32, liveBefore) :: oAcc
+            | _ => oAcc
+          (pc, liveBefore, oAcc')
+      obsAcc0 ++ blkObs
+
+/-- Allocation distinguishes reads at 2*pc from writes at 2*pc+1. A last-use
+    operand can then supply the result register, including in the first slot of
+    a block. Block parameters arrive together before the first read. -/
+private def computeIntervals (fn : MachFunc) (split : Bool) :
+    Array (Option (Nat × Nat)) × List (UInt32 × UInt16 × UInt32 × List VReg) :=
+  let blksList := fn.blocks.toList
+  let nb := blksList.length
+  let nr := fn.numRegs.toNat
+  let bSlicesList := ((fn.blockSlices).map Array.toList).getD (List.replicate nb [])
+  let blkInfo : List (List VReg × List VReg × List Nat) :=
+    (List.range nb).map fun bi =>
+      let blk := listNthD blksList bi default
+      let bSlots := listNthD bSlicesList bi []
+      let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+      let (uses, defs) := bSlots.foldl
+        (init := (([] : List VReg), params))
+        fun (uAcc, dAcc) sl =>
+          let newUses := (slotUses fn sl).filter fun r => !dAcc.contains r
+          (unionRegs uAcc newUses, unionRegs dAcc (slotDefs sl))
+      let succs : List Nat :=
+        match bSlots.getLast? with
+        | some (.br tgt ..) => if tgt.toNat < nb then [tgt.toNat] else []
+        | some (.brCond _ tb _ _ fb _ _ _) =>
+          (if tb.toNat < nb then [tb.toNat] else []) ++
+          (if fb.toNat < nb && fb != tb then [fb.toNat] else [])
+        | _ => []
+      (uses, defs, succs)
+  let initLive : List (List VReg) := List.replicate nb []
   let (liveIn, liveOut) := liveFixLoop nb blkInfo (nb + 1) initLive initLive
   let readPos (pc : Nat) := if split then 2 * pc else pc
   let writePos (pc : Nat) := if split then 2 * pc + 1 else pc
-  let initIvals : Array (Option (Nat × Nat)) := Array.replicate nr none
-  let extendIval (iv : Array (Option (Nat × Nat))) (r : VReg) (pos : Nat) : Array (Option (Nat × Nat)) :=
-    if h : r.toNat < iv.size then
-      match iv[r.toNat] with
-      | none => iv.set! r.toNat (some (pos, pos))
-      | some (lo, hi) => iv.set! r.toNat (some (min lo pos, max hi pos))
+  let initIvals : List (Option (Nat × Nat)) := List.replicate nr none
+  let extendIval (iv : List (Option (Nat × Nat))) (r : VReg) (pos : Nat) : List (Option (Nat × Nat)) :=
+    if r.toNat < nr then
+      match listNthD iv r.toNat none with
+      | none => iv.set r.toNat (some (pos, pos))
+      | some (lo, hi) => iv.set r.toNat (some (min lo pos, max hi pos))
     else iv
-  (List.range nb).foldl
+  let (ivalsList, obsOut) := (List.range nb).foldl
     (init := (initIvals, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
     fun (ivals0, obsAcc0) bi =>
-      let blk := fn.blocks[bi]!
-      let bSlots := bSlices[bi]!
+      let blk := listNthD blksList bi default
+      let bSlots := listNthD bSlicesList bi []
       let start := blk.startOp.toNat
       let stop  := blk.endOp.toNat
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
       let ivals1 := params.foldl (fun iv r => extendIval iv r (readPos start)) ivals0
-      let ivals2 := liveIn[bi]!.foldl (fun iv r => extendIval iv r (readPos start)) ivals1
-      -- A forward successor's live-in already covers this exit. Only edges to
-      -- earlier code need an explicit extension through the terminator.
-      let ivals3 := blkInfo[bi]!.2.2.foldl (init := ivals2) fun iv succ =>
-        if fn.blocks[succ]!.startOp.toNat < stop then
-          liveIn[succ]!.foldl (fun a r => extendIval a r (readPos (stop - 1))) iv
+      let ivals2 := (listNthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
+      let ivals3 := (listNthD blkInfo bi ([], [], [])).2.2.foldl (init := ivals2) fun iv succ =>
+        if (listNthD blksList succ default).startOp.toNat < stop then
+          (listNthD liveIn succ []).foldl (fun a r => extendIval a r (readPos (stop - 1))) iv
         else iv
-      -- Backward walk inside block to capture exact live set at any `observePt`
       let (_, _, ivals4, blkObs) := bSlots.reverse.foldl
-        (init := (stop, liveOut[bi]!, ivals3, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
+        (init := (stop, listNthD liveOut bi [], ivals3, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
         fun (nextPc, liveHere, iv, oAcc) sl =>
           let pc := nextPc - 1
           let defs := slotDefs sl
           let uses := slotUses fn sl
-          let iv := defs.foldl (fun a r => extendIval a r (writePos pc)) iv
+          let iv := defs.foldl (fun a r =>
+            if liveHere.contains r then extendIval a r (writePos pc) else a) iv
           let iv := uses.foldl (fun a r => extendIval a r (readPos pc)) iv
           let liveBefore := unionRegs uses (diffRegs liveHere defs)
           let oAcc' :=
@@ -221,6 +267,7 @@ private def computeIntervals (fn : MachFunc) (split : Bool) :
             | _ => oAcc
           (pc, liveBefore, iv, oAcc')
       (ivals4, obsAcc0 ++ blkObs)
+  (ivalsList.toArray, obsOut)
 
 /-- Inclusive slot intervals. Dead definitions occupy just their defining slot.
     Observation and interval positions in this public view are always op indices. -/
@@ -255,32 +302,61 @@ def linearScanAlloc (fn : MachFunc) (numPhysGprs : Nat) (numPhysSimds : Nat := 1
   let sortedSimd := simdRegs.foldr insertByLo []
   let freeGprInit : List UInt8 := (List.range numPhysGprs).map Nat.toUInt8
   let (locs1, _, maxPhys, numSpills) := sortedGpr.foldl
-    (init := (Array.replicate nr RegLoc.erased, ([] : List (UInt8 × Nat)), (0 : Nat), (0 : UInt16)))
+    (init := (Array.replicate nr RegLoc.erased,
+              ([] : List (VReg × UInt8 × Nat)),
+              (0 : Nat), (0 : UInt16)))
     fun (locsAcc, livePhys, maxP, spills) (r, lo, hi) =>
-      let stillLive := livePhys.filter fun (_, endPos) => lo ≤ endPos
-      let freed : List UInt8 := (livePhys.filter fun (_, endPos) => endPos < lo).map (·.1)
-      let usedSet := stillLive.map (·.1)
+      let stillLive := livePhys.filter fun (_, _, endPos) => lo ≤ endPos
+      let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
+      let usedSet := stillLive.map (·.2.1)
       let avail := (freed ++ freeGprInit).filter fun p => !usedSet.contains p
       match avail with
       | p :: _ =>
         let maxP' := max maxP (p.toNat + 1)
-        (locsAcc.set! r.toNat (.physGpr p), (p, hi) :: stillLive, maxP', spills)
+        (locsAcc.set! r.toNat (.physGpr p), (r, p, hi) :: stillLive, maxP', spills)
       | [] =>
-        (locsAcc.set! r.toNat (.spill spills), stillLive, maxP, spills + 1)
+        -- Poletto-Sarkar longest-future-end eviction: keep short-lived inner temporaries in GPRs!
+        let maxActive := stillLive.foldl (fun best cur =>
+          match best with
+          | none => some cur
+          | some b => if cur.2.2 > b.2.2 then some cur else some b) none
+        match maxActive with
+        | some (evR, evP, evEnd) =>
+          if evEnd > hi then
+            let still' := (r, evP, hi) :: (stillLive.filter fun (vr, _, _) => vr != evR)
+            ((locsAcc.set! evR.toNat (.spill spills)).set! r.toNat (.physGpr evP), still', maxP, spills + 1)
+          else
+            (locsAcc.set! r.toNat (.spill spills), stillLive, maxP, spills + 1)
+        | none =>
+          (locsAcc.set! r.toNat (.spill spills), stillLive, maxP, spills + 1)
   let freeSimdInit : List UInt8 := (List.range numPhysSimds).map Nat.toUInt8
   let (locs, _, maxSimd, numSpill128) := sortedSimd.foldl
-    (init := (locs1, ([] : List (UInt8 × Nat)), (0 : Nat), (0 : UInt16)))
+    (init := (locs1,
+              ([] : List (VReg × UInt8 × Nat)),
+              (0 : Nat), (0 : UInt16)))
     fun (locsAcc, livePhys, maxS, spills) (r, lo, hi) =>
-      let stillLive := livePhys.filter fun (_, endPos) => lo ≤ endPos
-      let freed : List UInt8 := (livePhys.filter fun (_, endPos) => endPos < lo).map (·.1)
-      let usedSet := stillLive.map (·.1)
+      let stillLive := livePhys.filter fun (_, _, endPos) => lo ≤ endPos
+      let freed : List UInt8 := (livePhys.filter fun (_, _, endPos) => endPos < lo).map (·.2.1)
+      let usedSet := stillLive.map (·.2.1)
       let avail := (freed ++ freeSimdInit).filter fun p => !usedSet.contains p
       match avail with
       | p :: _ =>
         let maxS' := max maxS (p.toNat + 1)
-        (locsAcc.set! r.toNat (.physSimd p), (p, hi) :: stillLive, maxS', spills)
+        (locsAcc.set! r.toNat (.physSimd p), (r, p, hi) :: stillLive, maxS', spills)
       | [] =>
-        (locsAcc.set! r.toNat (.spill128 spills), stillLive, maxS, spills + 1)
+        let maxActive := stillLive.foldl (fun best cur =>
+          match best with
+          | none => some cur
+          | some b => if cur.2.2 > b.2.2 then some cur else some b) none
+        match maxActive with
+        | some (evR, evP, evEnd) =>
+          if evEnd > hi then
+            let still' := (r, evP, hi) :: (stillLive.filter fun (vr, _, _) => vr != evR)
+            ((locsAcc.set! evR.toNat (.spill128 spills)).set! r.toNat (.physSimd evP), still', maxS, spills + 1)
+          else
+            (locsAcc.set! r.toNat (.spill128 spills), stillLive, maxS, spills + 1)
+        | none =>
+          (locsAcc.set! r.toNat (.spill128 spills), stillLive, maxS, spills + 1)
   let liveAtObs := obsLive.map fun (obsId, blkId, pc, regs) =>
     (obsId, blkId, pc, regs.map fun r => (r, if h : r.toNat < locs.size then locs[r.toNat] else .erased))
   { numPhysUsed := maxPhys.toUInt8

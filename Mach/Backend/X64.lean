@@ -580,10 +580,18 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .f32DemoteF64 =>
       loadSimdInto plan s1 xmm12 ++ encSseRR [0xF2] [0x0F, 0x5A] xmm12 xmm12 ++ emitCanonNanX64 false ++ storeSimdFrom plan xmm12 dst
     | .v128FromPair64 =>
-      loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rdx ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rdx 1 true ++ -- PINSRQ xmm12, rdx, 1
-      storeSimdFrom plan xmm12 dst
+      match plan.locOf dst with
+      | .physSimd pD =>
+        let xD := physSimdOf pD
+        let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+        let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rdx, rdx)
+        pre1 ++ pre2 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 true ++ encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 1 true
+      | .erased => []
+      | _ =>
+        loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rdx ++
+        encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++
+        encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rdx 1 true ++
+        storeSimdFrom plan xmm12 dst
     | .v128Extract64 =>
       let lane := (imm32 &&& 1).toUInt8
       loadSimdInto plan s1 xmm12 ++
@@ -611,22 +619,28 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
       storeFromIntoVReg plan rax dst
     | .v128Replace64 =>
       let lane := (imm32 &&& 1).toUInt8
-      loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rax lane true ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
+      loadSimdInto plan s1 xD ++ pre2 ++
+      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 lane true ++ post
     | .f64x2ReplaceLane =>
       let lane := (imm32 &&& 1).toUInt8
-      loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s1 xD ++
       encSseRR [0x66] [0x0F, 0x7E] xmm13 rax true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rax lane true ++ storeSimdFrom plan xmm12 dst
+      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD rax lane true ++ post
     | .v128Replace32 =>
       let lane := (imm32 &&& 3).toUInt8
-      loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rax lane false ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
+      loadSimdInto plan s1 xD ++ pre2 ++
+      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 lane false ++ post
     | .f32x4ReplaceLane =>
       let lane := (imm32 &&& 3).toUInt8
-      loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s1 xD ++
       encSseRR [0x66] [0x0F, 0x7E] xmm13 rax false ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rax lane false ++ storeSimdFrom plan xmm12 dst
+      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD rax lane false ++ post
     | .v128And => emitSimdBinDirect plan true  [0x66] [0x0F, 0xDB] dst s1 s2
     | .v128Or  => emitSimdBinDirect plan true  [0x66] [0x0F, 0xEB] dst s1 s2
     | .v128Xor => emitSimdBinDirect plan true  [0x66] [0x0F, 0xEF] dst s1 s2
@@ -649,18 +663,23 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .i8x16Eq  => emitSimdBinDirect plan true  [0x66] [0x0F, 0x74] dst s1 s2
     | .i8x16Swizzle =>
       -- Proved `x86_paddusb70_pshufb_eq_wasmSwizzle` lowering: `PADDUSB(idx, splat(0x70)); PSHUFB`!
-      loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s2 xmm13 ++
+      (if xD == xmm13 then encSseRR [0xF3] [0x0F, 0x6F] xmm13 xD else []) ++
+      loadSimdInto plan s1 xD ++
       encMov64ri rax 0x7070707070707070 ++
       encSseRR [0x66] [0x0F, 0x6E] xmm14 rax true ++
       encSseRRI [0x66] [0x0F, 0x70] xmm14 xmm14 0x44 ++
       encSseRR [0x66] [0x0F, 0xDC] xmm13 xmm14 ++      -- PADDUSB xmm13, xmm14
-      encSseRR [0x66] [0x0F, 0x38, 0x00] xmm12 xmm13 ++ -- PSHUFB xmm12, xmm13
-      storeSimdFrom plan xmm12 dst
+      encSseRR [0x66] [0x0F, 0x38, 0x00] xD xmm13 ++   -- PSHUFB xD, xmm13
+      post
     | .i8x16Splat =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax false ++
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+      pre1 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 false ++
       encSseRR [0x66] [0x0F, 0xEF] xmm14 xmm14 ++
-      encSseRR [0x66] [0x0F, 0x38, 0x00] xmm12 xmm14 ++ -- PSHUFB xmm12, zero -> broadcasts byte 0!
-      storeSimdFrom plan xmm12 dst
+      encSseRR [0x66] [0x0F, 0x38, 0x00] xD xmm14 ++
+      post
     | .i8x16Bitmask =>
       let (pre, xS) := match plan.locOf s1 with | .physSimd p => ([], physSimdOf p) | _ => (loadSimdInto plan s1 xmm12, xmm12)
       match plan.locOf dst with
@@ -678,19 +697,25 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .i32x4Mul => emitSimdBinDirect plan true  [0x66] [0x0F, 0x38, 0x40] dst s1 s2
     | .i32x4Eq  => emitSimdBinDirect plan true  [0x66] [0x0F, 0x76] dst s1 s2
     | .i32x4Shl =>
-      loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xF2] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
+      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xF2] xD xmm13 ++ post
     | .i32x4ShrU =>
-      loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xD2] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
+      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xD2] xD xmm13 ++ post
     | .i32x4ShrS =>
-      loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xE2] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
+      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xE2] xD xmm13 ++ post
     | .i32x4Splat =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax false ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm12 xmm12 0x00 ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+      pre1 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 false ++
+      encSseRRI [0x66] [0x0F, 0x70] xD xD 0x00 ++ post
     | .f32x4Splat =>
-      loadSimdInto plan s1 xmm12 ++ encSseRRI [0x66] [0x0F, 0x70] xmm12 xmm12 0x00 ++ storeSimdFrom plan xmm12 dst
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s1 xD ++ encSseRRI [0x66] [0x0F, 0x70] xD xD 0x00 ++ post
     | .i64x2Add => emitSimdBinDirect plan true  [0x66] [0x0F, 0xD4] dst s1 s2
     | .i64x2Sub => emitSimdBinDirect plan false [0x66] [0x0F, 0xFB] dst s1 s2
     | .i64x2Mul =>
@@ -770,6 +795,9 @@ def emitBodySlot (fn : MachFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curO
     else
       copyGpr plan plan src dst
   | .alu op dst s1 s2 =>
+    if plan.locOf dst == .erased && op != .udiv64 && op != .urem64 && op != .sdiv64 && op != .srem64 &&
+       op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then []
+    else
     let directBin? : Option (Bool × UInt8) :=
       match op with
       | .add64 => some (true,  0x01)
@@ -850,6 +878,9 @@ def emitBodySlot (fn : MachFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curO
         | .sext32   => [0x48, 0x63, 0xC0]             -- movsxd rax, eax
       loadInputs ++ body ++ storeFromIntoVReg plan rax dst
   | .aluImm op dst s1 imm32 =>
+    if plan.locOf dst == .erased && op != .udiv64 && op != .urem64 && op != .sdiv64 && op != .srem64 &&
+       op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then []
+    else
     let simm : Int := (Int32.ofBitVec imm32.toBitVec).toInt
     let (tReg, wb) := gprOutput plan dst
     match op with
@@ -895,6 +926,8 @@ def emitBodySlot (fn : MachFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curO
         [0x48, 0xF7, 0xE9] -- imul rcx -> rdx:rax
     loadAB ++ loadC ++ body ++ storeFromIntoVReg plan rax dLo ++ storeFromIntoVReg plan rdx dHi
   | .cmp cc is32 dst s1 s2 =>
+    if plan.locOf dst == .erased then []
+    else
     let (lhs, r1) := gprInput plan s1 rax
     let (rhs, r2) := gprInput plan s2 rdx
     let (rd, wb) := gprOutput plan dst
@@ -959,7 +992,8 @@ def emitBodySlot (fn : MachFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curO
     restoreCaller ++
     storeFromIntoVReg plan rax dst
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
-    emitFpSimdX64 plan opCode dst s1 s2 s3 imm32
+    if plan.locOf dst == .erased then []
+    else emitFpSimdX64 plan opCode dst s1 s2 s3 imm32
   | _ => []
 
 /-- Emit machine bytes for a block terminator `MachSlot` given `shortBr1`/`shortBr2` branch-width flags. -/
