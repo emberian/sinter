@@ -10,7 +10,7 @@ Compiles `SinterModule` directly to standalone AAPCS64 / Apple Darwin ARM64 mach
 1. **AAPCS64 + Apple Darwin Zero-C ABI**:
    - `x0`: pointer to `SinterArenaHdr` array (`{ base_ptr, mask, byte_len, pad }`, 32 B/arena),
      pinned in callee-saved `x19` throughout the procedure.
-   - `x1..x5`: up to 5 direct 64-bit scalar entry parameters (`a0..a4`).
+   - `x1..x7`: up to 7 direct 64-bit scalar entry parameters (`a0..a6`).
    - `16` allocatable SSA GPRs: `x1..x12` (`0..11`) and `x20..x23` (`12..15`).
    - `4` dedicated scratch GPRs: `x0, x13, x14, x15` (**`x18` NEVER TOUCHED** for Apple Darwin XNU!).
    - Frame `x29` (`fp`), `x30` (`lr`), 16-byte-aligned `sp`; must-tail `tailCall` tears down the
@@ -62,7 +62,7 @@ theorem physGprOf_ne_x18 (idx : UInt8) : physGprOf idx ≠ 18 := by
     rw [UInt8.toNat_add, show (1 : UInt8).toNat = 1 from rfl, show (18 : UInt8).toNat = 18 from rfl,
         Nat.mod_eq_of_lt (by omega)] at hn
     omega
-  · simp only [h, Bool.false_eq_true, ↓reduceIte]
+  · simp only [h, ↓reduceIte]
     intro heq
     have hn := congrArg UInt8.toNat heq
     have hand : ((idx - 12) &&& 3).toNat ≤ 3 := by
@@ -345,6 +345,35 @@ def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg
     | .restore f => storeSimdFrom dstPlan v30 f
   gprBytes ++ simdBytes
 
+/-- Only the first twelve allocation indices are volatile. Update SP once
+    in each direction, using XZR (register 31) for an odd final partner. -/
+private def emitCallerSaves (plan : AllocPlan) : List UInt8 × List UInt8 :=
+  let count := min 12 plan.numPhysUsed.toNat
+  let pairs := (count + 1) / 2
+  let bytes : Int := (16 * pairs : Nat)
+  (List.range pairs).foldr (init := ([], [])) fun i (save, restore) =>
+    let lo := physGprOf (2 * i).toUInt8
+    let hi := if 2 * i + 1 < count then physGprOf (2 * i + 1).toUInt8 else xsp
+    let off : Int := (16 * i : Nat)
+    let stp := if i == 0 then encStp64 3 lo hi xsp (-bytes) else encStp64 2 lo hi xsp off
+    let ldp := if i == 0 then encLdp64 1 lo hi xsp bytes else encLdp64 2 lo hi xsp off
+    (wBytes stp ++ save, restore ++ wBytes ldp)
+
+/-- X1..X7 are allocation indices 0..6. Schedule the GPR copies against
+    those locations before loading spills or moving values out of SIMD. -/
+private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) : List UInt8 :=
+  let (regs, loads) := actuals.zipIdx.partition fun (a, _) =>
+    match plan.locOf a with
+    | .physGpr _ => true
+    | _ => false
+  let dst := { plan with locs := ((List.range 7).map fun i => RegLoc.physGpr i.toUInt8).toArray }
+  let moves := scheduleParallelMoves plan dst (regs.map Prod.fst) (regs.map (·.2.toUInt16)) false
+  let copies := moves.flatMap fun
+    | .copy a i => loadVRegInto plan a (abiArgReg i.toNat)
+    | .save a => loadVRegInto plan a x13
+    | .restore i => encMov64 (abiArgReg i.toNat) x13
+  copies ++ (loads.flatMap fun (a, i) => loadVRegInto plan a (abiArgReg i)) ++ encMov64 x0 x19
+
 def emitSubSp (fb : Nat) : List UInt8 :=
   if fb ≤ 4080 then wBytes (encAddSubImm true true xsp xsp fb.toUInt32)
   else encMovImm64 x13 fb.toUInt64 ++ wBytes (encAddSubSpExt true x13)
@@ -616,6 +645,20 @@ def emitFpSimdArm64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (i
     | .f64x2Min   => loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ neon3 0x4EE0F400 v28 v28 v29 ++ emitCanonNanArm64 true ++ storeSimdFrom plan v28 dst
     | .f64x2Max   => loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ neon3 0x4E60F400 v28 v28 v29 ++ emitCanonNanArm64 true ++ storeSimdFrom plan v28 dst
 
+/-- X13 = (idx + zeroExtend(disp)) & view.mask, X15 = view.base.
+    ADD reads the allocated source directly, including for the large
+    displacement case where X14 holds the materialized constant. -/
+private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
+    List UInt8 :=
+  let vOff := 32 * vid.toNat
+  let (pre, src) := gprInput plan idx x13
+  let sum :=
+    if disp == 0 then encMov64 x13 src
+    else if disp < 4096 then wBytes (encAddSubImm true false x13 src disp)
+    else encMovImm64 x14 disp.toUInt64 ++ wBytes (encAddReg true x13 src x14)
+  pre ++ sum ++ wBytes (encLdr64UOff x14 x19 (vOff + 8)) ++
+  wBytes (encAndReg true x13 x13 x14) ++ wBytes (encLdr64UOff x15 x19 vOff)
+
 /-- Emit 4-byte-aligned ARM64 machine words for a non-terminator `SinterSlot` (`0` bytes for `observePt`!). -/
 def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : List UInt8 :=
@@ -763,28 +806,14 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
       yes ++ no ++ test ++ wBytes (encCmpReg true rc xsp) ++
       wBytes (encCsel64 rd rn rm 0x1) ++ wb
   | .sliceLoad w zext dst vid idx _ disp =>
-    let vOff := 32 * vid.toNat
-    let addDisp := if disp == 0 then [] else encMovImm64 x14 disp.toUInt64 ++ wBytes (encAddReg true x13 x13 x14)
-    let addrMask :=
-      loadVRegInto plan idx x13 ++
-      addDisp ++
-      wBytes (encLdr64UOff x14 x19 (vOff + 8)) ++
-      wBytes (encAndReg true x13 x13 x14) ++
-      wBytes (encLdr64UOff x15 x19 vOff)
+    let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
       addrMask ++ wBytes (encLdr128Reg v28 x15 x13) ++ storeSimdFrom plan v28 dst
     else
       let (rd, wb) := gprOutput plan dst
       addrMask ++ wBytes (encLdrReg w zext rd x15 x13) ++ wb
   | .sliceStore w _ vid idx valReg _ disp =>
-    let vOff := 32 * vid.toNat
-    let addDisp := if disp == 0 then [] else encMovImm64 x14 disp.toUInt64 ++ wBytes (encAddReg true x13 x13 x14)
-    let addrMask :=
-      loadVRegInto plan idx x13 ++
-      addDisp ++
-      wBytes (encLdr64UOff x14 x19 (vOff + 8)) ++
-      wBytes (encAndReg true x13 x13 x14) ++
-      wBytes (encLdr64UOff x15 x19 vOff)
+    let addrMask := emitSliceAddress plan vid idx disp
     if w == .w128 then
       addrMask ++ loadSimdInto plan valReg v28 ++ wBytes (encStr128Reg v28 x15 x13)
     else
@@ -797,32 +826,13 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
   | .observePt _ _ =>
     []
   | .call _ dst _ calleeId aOff aCnt _ =>
-    -- Save caller-saved `x1..x12` (6 pairs = 96 B, 16B aligned!), pass args in `x1..x5` + `x0 := x19`, `BL`, restore!
+    if aCnt > 7 then wBytes encBrk else
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let saveCaller :=
-      wBytes (encStp64 3 1 2 xsp (-96)) ++
-      wBytes (encStp64 2 3 4 xsp 16) ++
-      wBytes (encStp64 2 5 6 xsp 32) ++
-      wBytes (encStp64 2 7 8 xsp 48) ++
-      wBytes (encStp64 2 9 10 xsp 64) ++
-      wBytes (encStp64 2 11 12 xsp 80)
-    let pushActuals := actuals.foldl (fun acc r =>
-      acc ++ loadVRegInto plan r x13 ++ wBytes (encStp64 3 x13 x13 xsp (-16))) []
-    let popIntoAbi := (List.range actuals.length).reverse.foldl (fun acc i =>
-      acc ++ wBytes (encLdp64 1 (abiArgReg i) x14 xsp 16)) []
-    let restoreCaller :=
-      wBytes (encLdp64 2 11 12 xsp 80) ++
-      wBytes (encLdp64 2 9 10 xsp 64) ++
-      wBytes (encLdp64 2 7 8 xsp 48) ++
-      wBytes (encLdp64 2 5 6 xsp 32) ++
-      wBytes (encLdp64 2 3 4 xsp 16) ++
-      wBytes (encLdp64 1 1 2 xsp 96)
-    let preLen := saveCaller.length + pushActuals.length + popIntoAbi.length + (encMov64 x0 x19).length
+    let (saveCaller, restoreCaller) := emitCallerSaves plan
+    let prep := saveCaller ++ emitCallRegs plan actuals
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
-    let blPc : Int := (curOff + preLen : Nat)
-    saveCaller ++ pushActuals ++ popIntoAbi ++ encMov64 x0 x19 ++
-    wBytes (encBl (calleeEntry - blPc)) ++
-    restoreCaller ++
+    let blPc : Int := (curOff + prep.length : Nat)
+    prep ++ wBytes (encBl (calleeEntry - blPc)) ++ restoreCaller ++
     storeFromIntoVReg plan x0 dst
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
     emitFpSimdArm64 plan opCode dst s1 s2 s3 imm32
@@ -860,14 +870,9 @@ def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array 
     tMoves ++ wBytes (encB (tbOff - bTPc)) ++
     fMoves ++ wBytes (encB (fbOff - bFPc))
   | .tailCall calleeId aOff aCnt _ =>
-    -- Must-tail call: stage actuals onto stack, pop into `x1..x5`, restore `x0 := x19`,
-    -- tear down stack frame restoring `sp = sp₀`, `x29, x30`, `x19..x23`, and `B calleeEntry`!
+    if aCnt > 7 then wBytes encBrk else
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let pushActuals := actuals.foldl (fun acc r =>
-      acc ++ loadVRegInto plan r x13 ++ wBytes (encStp64 3 x13 x13 xsp (-16))) []
-    let popIntoAbi := (List.range actuals.length).reverse.foldl (fun acc i =>
-      acc ++ wBytes (encLdp64 1 (abiArgReg i) x14 xsp 16)) []
-    let prep := pushActuals ++ popIntoAbi ++ encMov64 x0 x19 ++ emitFrameTeardown plan
+    let prep := emitCallRegs plan actuals ++ emitFrameTeardown plan
     let bPc : Int := (curOff + prep.length : Nat)
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     prep ++ wBytes (encB (calleeEntry - bPc))
@@ -929,7 +934,9 @@ def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
 
 /-- Emit standalone AArch64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
 def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
-  if !checkModuleWf m then none else
+  -- X0 carries the arenas. Reject excess parameters before abiArgReg wraps
+  -- around to X1. Well-formed calls and tail calls match the callee arity.
+  if !checkModuleWf m || m.funcs.toList.any (·.arity > 7) then none else
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! 16 16)
@@ -989,6 +996,24 @@ def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs }
       (bytesAcc ++ fnBytes, fwAcc.push fw, fnObs)
   some (ByteArray.mk { toList := codeList }, { funcs := fWits, observeTable := obsAll })
+
+/-- Read X3 before the spill overwrites it, swap X1 and X2, and pad the
+    caller save with XZR. The field offset uses ADD X13, X3, #40 directly. -/
+theorem call_register_shuffle_and_field_offset :
+    let plan : AllocPlan :=
+      { numPhysUsed := 3, numSpills := 1, liveAtObs := [],
+        locs := #[.physGpr 0, .physGpr 1, .physGpr 2, .spill 0] }
+    emitCallRegs plan [1, 0, 3, 2] =
+      encMov64 4 3 ++ encMov64 x13 2 ++ encMov64 2 1 ++ encMov64 1 x13 ++
+      wBytes (encLdr64UOff 3 x29 64) ++ encMov64 x0 x19 ∧
+    emitCallerSaves plan =
+      (wBytes (encStp64 3 1 2 xsp (-32)) ++ wBytes (encStp64 2 3 31 xsp 16),
+       wBytes (encLdp64 2 3 31 xsp 16) ++ wBytes (encLdp64 1 1 2 xsp 32)) ∧
+    emitSliceAddress plan 0 2 40 =
+      wBytes 0x9100A06D ++ wBytes (encLdr64UOff x14 x19 8) ++
+      wBytes (encAndReg true x13 x13 x14) ++ wBytes (encLdr64UOff x15 x19 0) := by decide +kernel
+
+#trjitt_verify_axioms call_register_shuffle_and_field_offset
 
 /-! ## 5. Authoritative `LNSym` (`Arm.Decode.decode_raw_inst` & `Arm.Exec.stepi`) Certification -/
 
@@ -1054,7 +1079,7 @@ theorem step_arm64_and64_x13_x14 (s : ArmState)
   dsimp only
   unfold exec_inst DPR.exec_logical_shifted_reg
   dsimp only
-  simp [state_simp_rules, minimal_theory, bitvec_rules, herr]
+  simp [state_simp_rules, minimal_theory, bitvec_rules]
   exact herr
 
 #trjitt_verify_axioms step_arm64_and64_x13_x14

@@ -10,7 +10,7 @@ Compiles `SinterModule` directly to standalone SysV AMD64 machine code (`ByteArr
 1. **SysV AMD64 Zero-C ABI**:
    - `rdi`: pointer to `SinterArenaHdr` array (`{ base_ptr, mask, byte_len, pad }`, 32 B/arena),
      pinned in callee-saved `r15` throughout the procedure.
-   - `rsi, rdx, rcx, r8, r9`: up to 5 direct 64-bit scalar entry parameters (`a0..a4`).
+   - `rsi, rdx, rcx, r8, r9`: first 5 scalar parameters. Further words go on the stack.
    - `10` allocatable SSA GPRs: `rbx, r12, r13, r14, rsi, rdi, r8, r9, r10, r11`.
    - `3` dedicated scratch GPRs (never assigned to SSA values): `rax, rcx, rdx`.
    - Return value in `rax`; stack 16-byte aligned; must-tail `tailCall` tears down the frame and
@@ -363,6 +363,47 @@ def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg
     | .save a => loadSimdInto srcPlan a xmm14
     | .restore f => storeSimdFrom dstPlan xmm14 f
   gprBytes ++ simdBytes
+
+/-- The allocator uses a prefix of the register file. Save just its volatile
+    suffix, padding an odd count with the one-byte PUSH/POP of scratch RCX. -/
+private def callerSaves (plan : AllocPlan) : List PReg :=
+  let regs := ([4, 5, 6, 7, 8, 9] : List UInt8).filter (· < plan.numPhysUsed)
+  (regs.map physGprOf) ++ (if regs.length % 2 == 0 then [] else [rcx])
+
+/-- Schedule in architectural register numbers so RDX and RCX, which have
+    no allocation index, participate just like RSI, R8 and R9. Delay all
+    non-GPR sources until the old argument registers have no readers.
+    RDI may itself hold an actual, so install the arena pointer last. -/
+private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) : List UInt8 :=
+  let args := (actuals.take 5).zipIdx
+  let regs := args.filterMap fun (a, i) =>
+    match plan.locOf a with
+    | .physGpr p => some ((physGprOf p).toUInt16, (abiArgReg i).toUInt16)
+    | _ => none
+  let bank := { plan with locs := ((List.range 16).map fun i => RegLoc.physGpr i.toUInt8).toArray }
+  let moves := scheduleParallelMoves bank bank (regs.map Prod.fst) (regs.map Prod.snd) false
+  let copies := moves.flatMap fun
+    | .copy src dst => encMov64rr dst.toUInt8 src.toUInt8
+    | .save src => encMov64rr rax src.toUInt8
+    | .restore dst => encMov64rr dst.toUInt8 rax
+  let loads := args.flatMap fun (a, i) =>
+    match plan.locOf a with
+    | .physGpr _ => []
+    | _ => loadVRegInto plan a (abiArgReg i)
+  copies ++ loads ++ encMov64rr rdi r15
+
+/-- Only arguments beyond R9 occupy outgoing stack slots. Push right to
+    left before overwriting any sources, with padding above the last word.
+    Spill loads remain relative to RBP throughout. -/
+private def emitStackArgs (plan : AllocPlan) (args : List VReg) : List UInt8 × List UInt8 :=
+  if args.isEmpty then ([], []) else
+  let pad := args.length % 2
+  let stores := args.reverse.flatMap fun a =>
+    match plan.locOf a with
+    | .physGpr p => encPush (physGprOf p)
+    | _ => loadVRegInto plan a rax ++ encPush rax
+  ((if pad == 0 then [] else encPush rax) ++ stores,
+    encGrp1Imm true 0 rsp (8 * (args.length + pad) : Nat))
 
 /-- SysV AMD64 Procedure Prologue:
     Saves `rbp, rbx, r12, r13, r14, r15`, aligns `rsp`, pins `r15 := rdi` (`arenas`), and moves
@@ -976,25 +1017,21 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
     -- Coarse ObservePt has ZERO runtime instructions! Recorded purely in the side-table!
     []
   | .call _ dst _ calleeId aOff aCnt _ =>
-    -- Save caller-live scratch-overlapping GPRs `rsi, rdi, r8, r9, r10, r11` (6 regs = 48 B, keeps 16B alignment!),
-    -- load callee args into `rsi, rdx, rcx, r8, r9` + `rdi := r15`, `call rel32`, restore, store `rax -> dst`!
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let saveCaller := encPush rsi ++ encPush rdi ++ encPush r8 ++ encPush r9 ++ encPush r10 ++ encPush r11
-    let pushActuals := actuals.foldl (fun acc r => acc ++ loadVRegInto plan r rax ++ encPush rax) []
-    let popIntoAbi := (List.range actuals.length).reverse.foldl
-      (fun acc i => acc ++ encPop (abiArgReg i)) []
-    let restoreCaller := encPop r11 ++ encPop r10 ++ encPop r9 ++ encPop r8 ++ encPop rdi ++ encPop rsi
-    let preCallLen := saveCaller.length + pushActuals.length + popIntoAbi.length + (encMov64rr rdi r15).length
+    let saves := callerSaves plan
+    let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
+    let prep := saves.flatMap encPush ++ stackArgs ++ emitCallRegs plan actuals
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
-    let callEnd : Int := (curOff + preCallLen + 5 : Nat)
-    saveCaller ++ pushActuals ++ popIntoAbi ++ encMov64rr rdi r15 ++
-    encCallRel32 (calleeEntry - callEnd) ++
-    restoreCaller ++
+    let callEnd : Int := (curOff + prep.length + 5 : Nat)
+    prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ saves.reverse.flatMap encPop ++
     storeFromIntoVReg plan rax dst
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
     if plan.locOf dst == .erased then []
     else emitFpSimdX64 plan opCode dst s1 s2 s3 imm32
   | _ => []
+
+private def tailArgsFit (fn : SinterFunc) (count : UInt8) : Bool :=
+  count ≤ 5 || count ≤ fn.arity
 
 /-- Emit machine bytes for a block terminator `SinterSlot` given `shortBr1`/`shortBr2` branch-width flags. -/
 def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
@@ -1035,13 +1072,14 @@ def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array 
     let dispF := fbOff - ((jmpFOff + jF : Nat) : Int)
     head ++ skipBytes ++ tMoves ++ encJmp short1 dispT ++ fMoves ++ encJmp short2 dispF
   | .tailCall calleeId aOff aCnt _ =>
-    -- Must-tail call: stage actuals onto stack, pop into `rsi, rdx, rcx, r8, r9`, restore `rdi := r15`,
-    -- tear down stack frame restoring `rsp = rsp₀` and all callee-saved GPRs, and `jmp rel32 calleeEntry`!
+    -- Reuse incoming stack slots while RBP and all argument sources are intact.
+    -- The certificate checker can also invoke this template independently.
+    if !tailArgsFit fn aCnt then encUd2 else
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let pushActuals := actuals.foldl (fun acc r => acc ++ loadVRegInto plan r rax ++ encPush rax) []
-    let popIntoAbi := (List.range actuals.length).reverse.foldl
-      (fun acc i => acc ++ encPop (abiArgReg i)) []
-    let prep := pushActuals ++ popIntoAbi ++ encMov64rr rdi r15 ++ emitFrameTeardown plan
+    let stackArgs := (actuals.drop 5).zipIdx.flatMap fun (a, i) =>
+      let (pre, src) := gprInput plan a rax
+      pre ++ encStore64Disp rbp src (16 + 8 * i : Nat)
+    let prep := stackArgs ++ emitCallRegs plan actuals ++ emitFrameTeardown plan
     let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
     let disp := calleeEntry - ((curOff + prep.length + 5 : Nat) : Int)
     prep ++ encJmp false disp
@@ -1155,6 +1193,13 @@ private def checkShortFlagsFit (fn : SinterFunc) (plan : AllocPlan) (blkOffs : A
 /-- Emit standalone x86-64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
 def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
   if !checkModuleWf m then none else
+  -- A must-tail jump cannot grow its caller's stack argument area. Only
+  -- modules with a stack-parameter callee need the extra terminator check.
+  if m.funcs.toList.any (·.arity > 5) && m.funcs.toList.any (fun fn =>
+    fn.blocks.toList.any fun b =>
+      match fn.getSlot? (b.endOp.toNat - 1) with
+      | some (.tailCall _ _ cnt _) => !tailArgsFit fn cnt
+      | _ => false) then none else
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! 10)
@@ -1237,6 +1282,20 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
       (bytesAcc ++ fnBytes, fwAcc.push fw, fnObs)
   some (ByteArray.mk { toList := codeList }, { funcs := fWits, observeTable := obsAll })
 
+/-- No stack traffic for register arguments. RSI feeds two destinations,
+    including a swap with R8, and RDI is read before installation of R15. -/
+theorem call_register_shuffle :
+    let plan : AllocPlan :=
+      { numPhysUsed := 8, numSpills := 1, liveAtObs := [],
+        locs := #[.physGpr 4, .physGpr 5, .physGpr 6, .physGpr 7, .spill 0] }
+    emitCallRegs plan [2, 0, 1, 0, 4] =
+      encMov64rr rdx rsi ++ encMov64rr rcx rdi ++ encMov64rr rax r8 ++
+      encMov64rr r8 rsi ++ encMov64rr rsi rax ++ encLoad64Disp r9 rbp (-48) ++ encMov64rr rdi r15 ∧
+    (List.range 11).map (fun n => (callerSaves { plan with numPhysUsed := n.toUInt8 }).length) =
+      [0, 0, 0, 0, 0, 2, 2, 4, 4, 6, 6] := by decide +kernel
+
+#trjitt_verify_axioms call_register_shuffle
+
 /-! ## 6. Authoritative `ZellicX86.Decode.decode` & `ZellicX86.instruction` Certification -/
 
 /-- Fetch stream starting with concrete `prefixBytes` followed by arbitrary trailing bytes `tail`. -/
@@ -1317,15 +1376,13 @@ theorem step_x64_and64_rax_rdx (prof : Profile) (s : State) (o : Oracle) (t : Na
   unfold instruction
   simp only [htf, Bool.false_eq_true, ↓reduceIte, hdec]
   have hsetW (x : BitVec 64) : x.setWidth 64 = x := by
-    apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_setWidth, Nat.mod_eq_of_lt x.isLt]
+    simp
   simp only [ZellicX86.exec, ZellicX86.Sem.and, ZellicX86.alu, ZellicX86.logicOp,
-             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done, ZellicX86.Decode.Opd.width,
+             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done,
              ZellicX86.Prog.readReg, ZellicX86.Prog.writeReg, ZellicX86.Prog.readFlags,
              ZellicX86.Prog.writeFlags, ZellicX86.Prog.undefined, ZellicX86.Prog.undefinedBit,
-             ZellicX86.Prog.bind, ZellicX86.Prog.run, ZellicX86.Op.Ret, ZellicX86.State.modCpu,
-             Bind.bind, Pure.pure, Monad.toBind,
-             ZellicX86.Req.bind, ZellicX86.Req.pure, ZellicX86.Req.request, ZellicX86.Req.runStream,
-             Gprs.get, Gprs.set, regOf, hsetW]
+             ZellicX86.Prog.bind, ZellicX86.Op.Ret, ZellicX86.State.modCpu,
+             Bind.bind, Pure.pure, regOf, hsetW]
   exact ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 #trjitt_verify_axioms step_x64_and64_rax_rdx
@@ -1387,26 +1444,25 @@ theorem step_x64_and64_rax_mem_r15 (prof : Profile) (s : State) (o : Oracle) (t 
   rw [hdec]
   simp only [htf, Bool.false_eq_true, ↓reduceIte]
   have hsetW (x : BitVec 64) : x.setWidth 64 = x := by
-    apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_setWidth, Nat.mod_eq_of_lt x.isLt]
-  have hval0 : (Fin.ofNat 16 0 : Fin 16).val = 0 := rfl
+    simp
   have hval15 : (Fin.ofNat 16 15 : Fin 16).val = 15 := rfl
   have haddr : s.cpu.gpr.r15 + (0 : BitVec 64) * 1#64 + 8#64 = s.cpu.gpr.r15 + 8#64 := by
     have h0 : (0 : BitVec 64) * 1#64 = 0#64 := rfl
     rw [h0, BitVec.add_zero]
   simp only [ZellicX86.exec, ZellicX86.Sem.and, ZellicX86.alu, ZellicX86.logicOp,
-             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done, ZellicX86.Decode.Opd.width,
+             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done,
              ZellicX86.memRef, ZellicX86.effOffset,
              ZellicX86.Prog.read, ZellicX86.Prog.readReg, ZellicX86.Prog.writeReg,
              ZellicX86.Prog.readFlags, ZellicX86.Prog.writeFlags,
              ZellicX86.Prog.undefined, ZellicX86.Prog.undefinedBit,
-             ZellicX86.Prog.bind, ZellicX86.Prog.pure, ZellicX86.Prog.run,
+             ZellicX86.Prog.bind, ZellicX86.Prog.run,
              ZellicX86.Op.Ret, ZellicX86.State.modCpu,
              ZellicX86.checkAccess, ZellicX86.checkBytes,
-             Bind.bind, Pure.pure, Monad.toBind,
-             ZellicX86.Req.bind, ZellicX86.Req.pure, ZellicX86.Req.request, ZellicX86.Req.runStream,
-             Gprs.get, Gprs.set, regOf, hval0, hval15, hsetW, haddr, hac, hcan, hflt, Bool.false_eq_true, ↓reduceIte]
+             Bind.bind, Pure.pure,
+             ZellicX86.Req.bind, ZellicX86.Req.request, ZellicX86.Req.runStream,
+             Gprs.get, regOf, hval15, hsetW, haddr, hac, hcan, hflt, Bool.false_eq_true, ↓reduceIte]
   refine ⟨_, _, rfl, rfl, ?_, rfl, rfl, rfl, rfl⟩
-  simp [ZellicX86.State.modCpu, Gprs.set, hval0, hval15, hsetW, haddr]
+  simp [ZellicX86.State.modCpu, Gprs.set]
 
 #trjitt_verify_axioms step_x64_and64_rax_mem_r15
 
