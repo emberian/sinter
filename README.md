@@ -1,6 +1,6 @@
 # Sinter
 
-**Sinter** is a self-certified, zero-C-runtime native compiler, multi-language capability linker, hybrid `Perceus + Incinerator` non-moving memory manager, and 1 kHz multi-vat + GPU compute UI engine written and machine-checked in Lean 4.
+**Sinter** is a self-certified, zero-C-runtime native compiler, multi-language capability linker, hybrid `Perceus + Incinerator` non-moving memory manager, and isolated capability-vat + GPU compute UI runtime written and machine-checked in Lean 4.
 
 In metallurgy, *sintering* fuses distinct materials directly into solid metal under pressure without melting them into liquid. Sinter fuses computational Lean 4 kernel environments, WebAssembly 2.0 (`wasm32` + `simd128` + `tail-call`), sBPF, dynamic hidden-class `Shape` programs, and SPIR-V 1.6 `GLCompute` shaders directly into standalone x86-64 ELF64 (`.so`) and ARM64 Mach-O64 (`.dylib`) machine images—linking **zero `libc`**, **zero `libleanshared`**, **zero `mimalloc`**, and **zero LLVM or C compiler output** into emitted target binaries.
 
@@ -99,9 +99,9 @@ Compiled from `#![no_std]` Rust (`rustc --target wasm32-unknown-unknown -C opt-l
 | **512-Slot Segment Bitwise Sweep (`101M` slots)** | `sinter_incin_sweep_segment512` (`1,954` × 32 KiB segments) | `0.025 ns/slot` (`12.8 ns/seg`) | `0.094 ns/slot` (`48.2 ns/seg`) | `40B` / `10.6B` slots/s |
 | **Cold Fresh 1M-Node Tree (`0` `reuse`)** | Unbatched `dlsym` `sinter_incin_alloc_fast` vs. inline `mimalloc` | `35.49 ns` vs. `15.67 ns` | `33.15 ns` vs. `10.61 ns` | `0.44×` / `0.32×` (`1.18×` faster than glibc `malloc` on Linux) |
 
-### 4. 1 kHz Multi-Vat Engine, `LeanSpv` Vulkan 1.3 `GLCompute` UI & Live Cross-ISA Teleportation (`host/vat_1khz_bench.c`)
+### 4. Multi-Vat Capability Runtime, `LeanSpv` Vulkan 1.3 `GLCompute` UI & Live Cross-ISA Teleportation (`host/vat_1khz_bench.c`)
 - **Memory Footprint:** `100` isolated micro-vats × **`32.00 KB/vat`** (`3.12 MB`) + `50,000`-node SIMD-aligned SoA UI scene (`1.86 MB`, `39 B/node`, `0` RC cycles).
-- **10,000-Frame 1 kHz Stress Loop (`100` vats + `50k` SoA nodes + dirty-cone Flexbox + 128-tile composite):**
+- **10,000-Frame Continuous Tick & Layout Loop (`100` vats + `50k` SoA nodes + dirty-cone Flexbox + 128-tile composite):**
   - **Zen 5 (`4.0 GHz`):** `p50 = 77.46 µs` | `p99 = 82.45 µs` | **`p99.9 = 83.08 µs`** (`fb_digest = 0xcc5c2f4feaf423ec`).
   - **Apple M2 Max:** `p50 = 123.00 µs` | `p99 = 212.00 µs` | **`p99.9 = 300.00 µs`** (`fb_digest = 0xcc5c2f4feaf423ec`, bit-identical 10,000-frame digest).
   - **Live `RADV STRIX1` Vulkan 1.3 `GLCompute` Execution:** `0 / 128` bin-scan mismatches, `0 / 57,344` pixel mismatches against the `LeanSpv` specification, `0` trusted-chrome occlusion violations (`p50 = 141.3 µs` across 1,000 GPU dispatches).
@@ -121,18 +121,67 @@ To keep what is machine-checked strictly distinct from what is empirically teste
 
 ---
 
-## Building & Verifying
+## How to Use Sinter
 
+### 1. Compile Computational Lean 4 Declarations to Zero-C `.so` / `.dylib` or `--load-dynlib` Plugins
+Sinter ingests either binary `MACHKENV` postorder DAG slabs (`Mach.Frontend.decodeKEnvBin`) or `leanexport` `.ndjson` streams (`Mach.Frontend.parseNdjsonKEnv`), verifies any `@[csimp]` rules against kernel `@Eq` theorems, runs call-pattern specialization (`optimizeAnf`), unboxing/contification (`unboxContify`), and Perceus reference counting, and emits certified x86-64 ELF64 `.so` and ARM64 Mach-O64 `.dylib` libraries (`0` `libleanshared`, `0` `libc`):
+
+```lean
+import Mach.Frontend.OleanPlugin
+
+-- Emit both x86-64 ELF64 (.so) and ARM64 Mach-O64 (.dylib) with mangled `l_<Decl>` C-ABI symbols
+-- verified in-kernel by `checkNativeModuleX64` and `checkNativeModuleArm64`:
+def emitPlugin (kenvSlab : ByteArray) (entry : Mach.Frontend.KName) :
+    Except Mach.Frontend.PluginBuildError (ByteArray × ByteArray) := do
+  let pkg ← Mach.Frontend.buildLeanDynlibFromBin kenvSlab entry
+  return (pkg.elf64So, pkg.machO64Dylib)
+```
+
+Load the resulting library directly into unmodified upstream `lean` (or any C/Rust host via `dlopen`/`dlsym`):
+
+```sh
+# On macOS ARM64, ad-hoc sign the emitted Mach-O64 dylib once before dlopen:
+codesign -s - -f libMyModule.dylib
+
+# Load directly into unmodified Lean 4 for native evaluation / tactics:
+lean --load-dynlib=libMyModule.so MyConsumer.lean
+```
+
+### 2. Compile WebAssembly (`.wasm` + `simd128` + `tail-call`) to Standalone Native `.so` / `.dylib`
+```sh
+lake build mach-emit-step2
+.lake/build/bin/mach-emit-step2 --compile-wasm my_kernel.wasm ./out_dir
+# Emits standalone ./out_dir/libwasm_out.so (Linux x86-64) and ./out_dir/libwasm_out.dylib (macOS ARM64)
+```
+
+Each exported Wasm procedure compiles to a direct C-ABI function taking `(MachArenaHdr *arenas, uint64_t arg0, ...)` over a power-of-two masked linear-memory arena (`0` trap-trampoline setup, `0` 4 GiB virtual-memory guard pages).
+
+### 3. Verify Concrete Emitted Binary Certificates Externally (`con-ron` & `nanoda_bin`)
+```sh
+# Emit target libraries together with an in-kernel concrete certificate module:
+.lake/build/bin/mach-emit-step1 ./artifacts --emit-cert-lean Mach/Bootstrap/Step1Cert.lean
+lake build Mach.Bootstrap.Step1Cert
+
+# Export kernel proof DAG and verify independently in con-ron and nanoda_bin:
+LEAN_BIN="$(lake env lean --print-prefix)/bin"
+lake env "$LEAN_BIN/leanexport" Mach.Bootstrap.Step1Cert -- \
+  Mach.Bootstrap.machStep1_x64_binary_certified \
+  Mach.Bootstrap.machStep1_arm64_binary_certified \
+  > ./artifacts/cert.ndjson
+"$LEAN_BIN/con-ron" --verified --jobs=4 ./artifacts/cert.ndjson
+```
+
+### 4. Run Test & Benchmark Suites
 Sinter's Lean modules build against a Lean 4 (`v4.37.1`) workspace providing `ZellicX86`, `Arm`, and `Trjitt.AxiomGate` / `Trjitt.ByteBounds`, while `spv-proofs/MachUiRasterProof.lean` checks against [`lean-spv`](https://github.com/emberian/lean-spv):
 
 ```sh
 # Check core compiler, runtime, multi-vat, and certificate modules
 lake build Mach
 
-# Run Step 1 (203-ELF sBPF zero-C bootstrap + con-ron / nanoda_bin + Callgrind)
+# Run 203-ELF sBPF zero-C bootstrap + con-ron / nanoda_bin + Callgrind gate
 bash tests/run_step1_gate.sh
 
-# Run Step 2 (Wasm 2.0 + SIMD128 + 10,010-module Wasmtime diff-fuzz + Cranelift benchmark)
+# Run Wasm 2.0 + SIMD128 + 10,010-module Wasmtime diff-fuzz + Cranelift benchmark
 bash tests/run_step2_gate.sh
 
 # Run native multi-segment Perceus + Incinerator benchmark & concurrent SATB stress suite
