@@ -21,6 +21,10 @@ import Sinter.Cert.DirectHeap
 import Sinter.Frontend.CompileEnv
 import Sinter.Frontend.Dictionary
 import Sinter.Runtime.DrainChecks
+import Sinter.Hints.Repr
+import Sinter.Hints.Laws
+import Sinter.Hints.AeRules
+import Sinter.Hints.Regime
 import Sinter.Cert.ApexCorrectness
 import Sinter.Bootstrap.SbpfBootstrap
 import Sinter.Bootstrap.PerceusBench
