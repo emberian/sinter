@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.AxiomGate
 import Mach.Frontend.LeanExport
 import Mach.Perceus.Anf
@@ -576,27 +576,50 @@ def promoteSelfTailCallAlts (selfIdx : Nat) : List AnfAlt → List AnfAlt
     .mk tg isS fv (promoteSelfTailCall selfIdx b) :: promoteSelfTailCallAlts selfIdx rest
 end
 
-def rewriteRecSelfCalls : Nat → KName → Nat → Nat → KName → List KExpr → KExpr → KExpr
-  | 0, _, _, _, _, _, e => e
-  | fuel + 1, recNm, preLen, numIdx, helperNm, capExprs, e =>
+def exprHasSelfRecCall : Nat → KName → List KExpr → Nat → KExpr → Bool
+  | 0, _, _, _, _ => true
+  | fuel + 1, recNm, preArgs, numIdx, e =>
+    let preLen := preArgs.length
     let (hd, as) := e.getAppFnArgs
-    let as' := as.map (rewriteRecSelfCalls fuel recNm preLen numIdx helperNm capExprs)
+    let argsHave := as.any (exprHasSelfRecCall fuel recNm preArgs numIdx)
     match hd with
     | .const c _ =>
-      if c == recNm && as'.length >= preLen + numIdx + 1 then
+      (c == recNm && as.length >= preLen + numIdx + 1 && as.take preLen == preArgs) || argsHave
+    | .lam _ _ b =>
+      let preArgs1 := preArgs.map (liftBVar 0 1)
+      exprHasSelfRecCall fuel recNm preArgs1 numIdx b || argsHave
+    | .letE _ _ v b =>
+      let preArgs1 := preArgs.map (liftBVar 0 1)
+      exprHasSelfRecCall fuel recNm preArgs numIdx v ||
+      exprHasSelfRecCall fuel recNm preArgs1 numIdx b || argsHave
+    | .proj _ _ x =>
+      exprHasSelfRecCall fuel recNm preArgs numIdx x || argsHave
+    | _ => argsHave
+
+def rewriteRecSelfCalls : Nat → KName → List KExpr → Nat → KName → List KExpr → KExpr → KExpr
+  | 0, _, _, _, _, _, e => e
+  | fuel + 1, recNm, preArgs, numIdx, helperNm, capExprs, e =>
+    let preLen := preArgs.length
+    let (hd, as) := e.getAppFnArgs
+    let as' := as.map (rewriteRecSelfCalls fuel recNm preArgs numIdx helperNm capExprs)
+    match hd with
+    | .const c _ =>
+      if c == recNm && as'.length >= preLen + numIdx + 1 && as'.take preLen == preArgs then
         let subMaj := as'[preLen + numIdx]!
         let subExtra := as'.drop (preLen + numIdx + 1)
         KExpr.mkApps (.const helperNm []) (capExprs ++ [subMaj] ++ subExtra)
       else
         KExpr.mkApps hd as'
     | .lam n t b =>
-      KExpr.mkApps (.lam n t (rewriteRecSelfCalls fuel recNm preLen numIdx helperNm capExprs b)) as'
+      let preArgs1 := preArgs.map (liftBVar 0 1)
+      KExpr.mkApps (.lam n t (rewriteRecSelfCalls fuel recNm preArgs1 numIdx helperNm capExprs b)) as'
     | .letE n t v b =>
+      let preArgs1 := preArgs.map (liftBVar 0 1)
       KExpr.mkApps (.letE n t
-        (rewriteRecSelfCalls fuel recNm preLen numIdx helperNm capExprs v)
-        (rewriteRecSelfCalls fuel recNm preLen numIdx helperNm capExprs b)) as'
+        (rewriteRecSelfCalls fuel recNm preArgs numIdx helperNm capExprs v)
+        (rewriteRecSelfCalls fuel recNm preArgs1 numIdx helperNm capExprs b)) as'
     | .proj s i x =>
-      KExpr.mkApps (.proj s i (rewriteRecSelfCalls fuel recNm preLen numIdx helperNm capExprs x)) as'
+      KExpr.mkApps (.proj s i (rewriteRecSelfCalls fuel recNm preArgs numIdx helperNm capExprs x)) as'
     | _ => KExpr.mkApps hd as'
 
 mutual
@@ -959,7 +982,7 @@ def lowerNatRecFixpoint : Nat → List LocalBind → List (KName × AnfVar) → 
           (.letVal predVar (.prim .sub (.var nVar) (.scalar 1)) sBodyInner))
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
-      outFuncs := s.outFuncs.set! fnIdx { placeholder with body := fullBody, nextFreshId := nextFresh } }
+      outFuncs := s.outFuncs.set! fnIdx { placeholder with body := promoteSelfTailCall fnIdx fullBody, nextFreshId := nextFresh } }
     lowerExprListCps fuel' locals fvars (major :: extra) fun callAtoms => do
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
       bindRhs (.directCall fnIdx (capAtoms ++ callAtoms)) k
@@ -988,6 +1011,45 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
     let preArgs := args.take preLen
     let majorArg := args[majorPos]!
     let extraArgs := args.drop (majorPos + 1)
+    let isNonRecCases := rv.rules.all fun rule =>
+      let dummyFields := (List.range rule.nfields).map fun i => KExpr.fvar (KName.mkSimple s!"_chk_f_{i}")
+      let dummyExtra  := (List.range extraArgs.length).map fun i => KExpr.fvar (KName.mkSimple s!"_chk_e_{i}")
+      !exprHasSelfRecCall 64 rv.name preArgs rv.numIndices
+        (betaApps rule.rhs (preArgs ++ dummyFields ++ dummyExtra))
+    if isNonRecCases then
+      -- Inline tail-position non-recursive `casesOn`/`cases` directly as flat `AnfExp.cases`,
+      -- preserving Perceus `reset`/`reuse` and `promoteSelfTailCall` inside every arm while
+      -- keeping non-tail `casesOn` on the captured `_rec_` path (avoiding `.jmp` outer-var drops)!
+      let savedState ← get
+      let probeVar ← freshVar
+      let probeBody ← k (.var probeVar)
+      let isTailCont := match probeBody with
+        | .ret (.var r) => r == probeVar
+        | _ => false
+      set savedState
+      if isTailCont then
+        let sid ← freshSynthId
+        return ← lowerExprCps fuel' locals fvars majorArg fun majAtom =>
+          atomToVar majAtom fun majVar =>
+            lowerExprListCps fuel' locals fvars extraArgs fun extraAtoms => do
+              let extraVars ← extraAtoms.mapM fun a => do
+                match a with | .var v => return v | .scalar _ => freshVar
+              let extraNms := (List.range extraVars.length).map fun i => KName.mkSimple s!"_ce_{sid}_{i}"
+              let alts ← rv.rules.mapM fun rule => do
+                let some cv := env.findCtor? rule.ctor | throw (.illFormedRecursor rv.name)
+                let fVars ← (List.range rule.nfields).mapM (fun _ => freshVar)
+                let fNms := (List.range rule.nfields).map fun i => KName.mkSimple s!"_cf_{sid}_{cv.cidx}_{i}"
+                let armFVars := (fNms.zip fVars) ++ (extraNms.zip extraVars) ++ fvars
+                let rhsApp := betaApps rule.rhs (preArgs ++ fNms.map KExpr.fvar ++ extraNms.map KExpr.fvar)
+                let armAnf ← lowerExprCps fuel' locals armFVars rhsApp (fun a => pure (.ret a))
+                return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) fVars armAnf
+              let casesExp : AnfExp := .cases majVar alts none
+              return (extraVars.zip extraAtoms).foldr
+                (fun (v, a) body =>
+                  match a with
+                  | .var v' => if v == v' then body else .letVal v (.atom (.var v')) body
+                  | .scalar n => .letVal v (.atom (.scalar n)) body)
+                casesExp
     let sid ← freshSynthId
     let rawCaps := dedupCaptures (preArgs.foldl (fun acc e => acc ++ collectCapturedLocals 0 locals fvars e) [])
     let fvarCaps := dedupFVarCaptures (preArgs.foldl (fun acc e => acc ++ collectCapturedFVars fvars e) [])
@@ -1026,13 +1088,13 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × AnfVar) → KRec
         constName := helperNm, anfIdx := recFnIdx,
         eraseMask := List.replicate allParams.length false, compArity := allParams.length }
       modify fun s => { s with fnTable := helperEntry :: s.fnTable }
-      let specializedRhs := rewriteRecSelfCalls 64 rv.name preLen rv.numIndices helperNm ((capNms ++ fvarCapNms).map KExpr.fvar) rhsApp
+      let specializedRhs := rewriteRecSelfCalls 64 rv.name preArgs rv.numIndices helperNm ((capNms ++ fvarCapNms).map KExpr.fvar) rhsApp
       let armAnf ← lowerExprCps fuel' liftedLocals armFVarsFull specializedRhs (fun a => pure (.ret a))
       return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) fVars armAnf
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
       outFuncs := s.outFuncs.set! recFnIdx {
-        placeholder with body := .cases majVar alts none, nextFreshId := nextFresh } }
+        placeholder with body := promoteSelfTailCall recFnIdx (.cases majVar alts none), nextFreshId := nextFresh } }
     lowerExprListCps fuel' locals fvars (majorArg :: extraArgs) fun callAtoms => do
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v)
       bindRhs (.directCall recFnIdx (capAtoms ++ callAtoms)) k
@@ -1068,7 +1130,8 @@ def ensureDefCompiled : Nat → KName → List KName → KExpr → KExpr → Opt
       eraseMask
       compArity := compParamVars.length }
     modify fun s => { s with outFuncs := s.outFuncs.push placeholder, fnTable := entry :: s.fnTable }
-    let anfBody ← lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
+    let anfBody0 ← lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
+    let anfBody := promoteSelfTailCall fIdx anfBody0
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
       outFuncs := s.outFuncs.set! fIdx { placeholder with body := anfBody, nextFreshId := nextFresh } }

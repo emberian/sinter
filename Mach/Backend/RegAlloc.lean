@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Ir.Sem
 
 /-!
@@ -247,10 +247,7 @@ private def computeIntervals (fn : MachFunc) (split : Bool) :
       let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
       let ivals1 := params.foldl (fun iv r => extendIval iv r (readPos start)) ivals0
       let ivals2 := (listNthD liveIn bi []).foldl (fun iv r => extendIval iv r (readPos start)) ivals1
-      let ivals3 := (listNthD blkInfo bi ([], [], [])).2.2.foldl (init := ivals2) fun iv succ =>
-        if (listNthD blksList succ default).startOp.toNat < stop then
-          (listNthD liveIn succ []).foldl (fun a r => extendIval a r (readPos (stop - 1))) iv
-        else iv
+      let ivals3 := (listNthD liveOut bi []).foldl (fun iv r => extendIval iv r (writePos (stop - 1))) ivals2
       let (_, _, ivals4, blkObs) := bSlots.reverse.foldl
         (init := (stop, listNthD liveOut bi [], ivals3, ([] : List (UInt32 × UInt16 × UInt32 × List VReg))))
         fun (nextPc, liveHere, iv, oAcc) sl =>

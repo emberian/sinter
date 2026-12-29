@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.AxiomGate
 import Trjitt.ByteBounds
 import Mach.Ir.MachSsa
@@ -1293,8 +1293,11 @@ def perceusElabAlts : Nat → List AnfFunDecl → AnfVar → Bool → List AnfVa
         let (rest', f2) := perceusElabAlts fuel decls scrut scrutOwned otherOwned f1 rest
         (resetDropArm :: rest', f2)
     else
-      let fullOwned := if scrutOwned then scrut :: otherOwned else otherOwned
-      let (elabBody, f1) := perceusElabExp fuel decls fullOwned freshId armBody
+      let retainedFVars := if !isSc then fvars.filter (fun fv => expMentionsVar fv armBody) else []
+      let baseOwned := if scrutOwned then scrut :: otherOwned else otherOwned
+      let fullOwned := retainedFVars ++ baseOwned.filter (fun v => !retainedFVars.contains v)
+      let (elabBody0, f1) := perceusElabExp fuel decls fullOwned freshId armBody
+      let elabBody := retainedFVars.foldr AnfExp.dup elabBody0
       let (rest', f2) := perceusElabAlts fuel decls scrut scrutOwned otherOwned f1 rest
       (.mk tag isSc fvars elabBody :: rest', f2)
 end
@@ -1902,6 +1905,38 @@ where
       return both
 end
 
+/-- Sort sealed basic blocks into ascending `startOp` order and rewrite intra-procedure
+    `.br` / `.brCond` block targets so `blocks` partitions `0 .. numOps` contiguously
+    (matching `Mach.Cert.layoutFunc`'s `blk.startOp == first` invariant!). -/
+private def canonicalizeFuncBlocks (blocks : Array MachBlock) (slots : Array MachSlot) :
+    Array MachBlock × Array MachSlot :=
+  let n := blocks.size
+  let indexed : List (Nat × MachBlock) := (List.range n).map fun i => (i, blocks[i]!)
+  let rec insertByStart (x : Nat × MachBlock) : List (Nat × MachBlock) → List (Nat × MachBlock)
+    | [] => [x]
+    | y :: ys => if x.2.startOp.toNat < y.2.startOp.toNat then x :: y :: ys else y :: insertByStart x ys
+  let sorted := indexed.foldr insertByStart []
+  let isAlreadySorted := (List.range n).all fun i =>
+    match (sorted.drop i).head? with
+    | some (oldIdx, _) => oldIdx == i
+    | none => true
+  if isAlreadySorted then (blocks, slots)
+  else
+    let remapList : List (Nat × UInt16) :=
+      (List.range sorted.length).filterMap fun newIdx =>
+        ((sorted.drop newIdx).head?).map fun (oldIdx, _) => (oldIdx, newIdx.toUInt16)
+    let mapBlk (b : UInt16) : UInt16 :=
+      match remapList.find? (fun p => p.1 == b.toNat) with
+      | some (_, nb) => nb
+      | none         => b
+    let newBlocks := (sorted.map Prod.snd).toArray
+    let newSlots := (slots.toList.map fun sl =>
+      match sl with
+      | .br tgt aO aC tIn => .br (mapBlk tgt) aO aC tIn
+      | .brCond c tb tO tC fb fO fC tIn => .brCond c (mapBlk tb) tO tC (mapBlk fb) fO fC tIn
+      | other => other).toArray
+    (newBlocks, newSlots)
+
 /-- Lower a single `AnfFunDecl` into a `MachFunc` (`ObservePt` emitted at procedure entry so mutual
     tail-calls and self-loops satisfy `checkObserveBounded`). -/
 def lowerAnfDecl (runtimeFuncs : Array MachFunc) (d : AnfFunDecl) (fuel : Nat := 512)
@@ -1914,7 +1949,8 @@ def lowerAnfDecl (runtimeFuncs : Array MachFunc) (d : AnfFunDecl) (fuel : Nat :=
     emitObs
     lowerExpInBlock fuel hasRt b0 d.body fuse
   let (_, st) := act.run { baseFuncs := runtimeFuncs.size }
-  MachFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes st.blocks st.slots st.args
+  let (cBlocks, cSlots) := canonicalizeFuncBlocks st.blocks st.slots
+  MachFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes cBlocks cSlots st.args
 
 /-- Lower a complete `ANF-Perceus` module (linking `runtimeFuncs` at `0..k-1` when provided) into a `MachModule`. -/
 def lowerAnfToMachModule (m : AnfModule) (runtimeFuncs : Array MachFunc := #[]) (fuel : Nat := 512)
