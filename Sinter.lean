@@ -15,6 +15,7 @@ import Sinter.Backend.Arm64
 import Sinter.Cert.CheckNative
 import Sinter.Cert.CodegenChecks
 import Sinter.Cert.NativeIsaSim
+import Sinter.Cert.UpfrontCompilerSound
 import Sinter.Cert.CompositionalLink
 import Sinter.Bootstrap.WitnessText
 import Sinter.Perceus.ObjectHeader

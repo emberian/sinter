@@ -5,6 +5,7 @@ import Sinter.Frontend.OleanLower
 import Sinter.Frontend.Wasm
 import Sinter.Runtime.Allocator
 import Sinter.Cert.CheckNative
+import Sinter.Cert.UpfrontCompilerSound
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.MachO64Host
@@ -27,6 +28,10 @@ Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and
   packages the checked x86-64 text with a Linux process entry point. Arguments are
   decimal naturals smaller than 2^63. Results can be a Nat, a pair of Nats or a
   stdout buffer (Array UInt8). Operational bodies still require `--allow-partial`.
+- **`sinterc compile-olean ... --verified`** uses the single-entry scalar compiler.
+  The fixed export is `sinter_entry` with a view-table argument followed by one
+  to three tagged words. The fixed install name is `@rpath/libsinter_verified.dylib`.
+  The compiler refuses unsupported residual forms before writing either file.
 - **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
 - **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
 - **`sinterc inspect-olean <in.olean>`**: decodes and reports `.olean` v4 header and declaration stats.
@@ -44,13 +49,15 @@ private def usageText : String :=
   "sinterc — Sinter zero-C certified native compiler\n\n" ++
   "Usage:\n" ++
   "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
-  "                        --out-dir <dir> [--name <stem>] [--plugin] [--allow-partial] [--profile] [--no-runtime] [--fuel <N>]\n" ++
+  "                        --out-dir <dir> [--name <stem>] [--verified] [--plugin] [--allow-partial] [--profile] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-olean <in1.olean> [in2.olean ...] --entry <Decl> --exe -o <path> [--allow-partial]\n" ++
   "    Linux x86-64, 0..5 decimal Nat arguments, returns Nat, Nat × Nat, or Array UInt8.\n" ++
   "  sinterc compile-machkenv <in.sinterkv> --entry <Decl> [--entry <Sym=Decl> ...]\n" ++
   "                           --out-dir <dir> [--name <stem>] [--plugin] [--no-runtime] [--fuel <N>]\n" ++
   "  sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir> [--name <stem>]\n" ++
   "  sinterc inspect-olean <in.olean>\n\n" ++
+  "  --verified takes one scalar entry and exports sinter_entry(views, tagged_args...).\n" ++
+  "  It emits standalone libraries without a runtime. Unsupported forms are refused.\n" ++
   "  --trusted-heap enables direct object words for trusted standalone Lean inputs.\n" ++
   "  Use a private slab with valid runtime objects and control words.\n" ++
   "  --plugin takes one entry and uses its mangled Lean name as the symbol and library stem.\n"
@@ -82,6 +89,8 @@ private structure CliOpts where
   exe : Bool := false
   output : Option String := none
   launch : Option (Nat × Output) := none
+  verified : Bool := false
+  explicitFuel : Bool := false
   profile : Bool := false
   allowPartial : Bool := false
   pluginMode : Bool := false
@@ -104,6 +113,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--name" :: nm :: rest, opts =>
     parseArgs rest { opts with libStem := nm }
   | "--allow-partial" :: rest, opts => parseArgs rest { opts with allowPartial := true }
+  | "--verified" :: rest, opts => parseArgs rest { opts with verified := true }
   | "--profile" :: rest, opts => parseArgs rest { opts with profile := true }
   | "--plugin" :: rest, opts =>
     parseArgs rest { opts with pluginMode := true }
@@ -113,7 +123,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest { opts with noRuntime := true }
   | "--fuel" :: fStr :: rest, opts =>
     match fStr.toNat? with
-    | some n => parseArgs rest { opts with fuel := n }
+    | some n => parseArgs rest { opts with fuel := n, explicitFuel := true }
     | none   => .error s!"invalid --fuel value: {fStr}"
   | "--machkenv" :: path :: rest, opts =>
     parseArgs rest { opts with mode := "compile-machkenv", inputs := opts.inputs ++ [path] }
@@ -249,6 +259,30 @@ private def emitCertifiedModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgr
   IO.println s!"CERTIFIED {outDir}/{dylibName} ({dylib.size} B, arm64 code {armCode.size} B, {mod.funcs.size} procs, {armWit.observeTable.size} ObservePts)"
   IO.println s!"EXPORTS   [{syms}]"
   return 0
+
+private def runVerified (env : KEnv) (opts : CliOpts) : IO UInt32 := do
+  let [spec] := opts.entries
+    | IO.eprintln "sinterc: --verified requires exactly one --entry"; return 2
+  let (sym,entry) := parseEntrySpec spec
+  if spec.contains '=' && sym != UpfrontObjects.symbol then
+    IO.eprintln "sinterc: --verified exports sinter_entry"
+    return 2
+  let start ← IO.monoNanosNow
+  match compileVerified env entry with
+  | .error why =>
+    IO.eprintln s!"sinterc: verified compilation refused: {why}"
+    return 1
+  | .ok b =>
+    let _ ← phaseTime opts "verified.compile" start
+    let stem := s!"{opts.outDir}/lib{opts.libStem}"
+    IO.FS.createDirAll opts.outDir
+    IO.FS.writeBinFile (stem ++ ".so") b.elf64So
+    IO.FS.writeBinFile (stem ++ ".dylib") b.machO64Dylib
+    IO.FS.writeFile (stem ++ ".metadata")
+      s!"containsPartialDefs=false\nexport={UpfrontObjects.symbol}\narity={b.arity}\nabi=tagged63\n"
+    IO.println s!"VERIFIED {stem}.so ({b.x64.size} B code) {stem}.dylib ({b.arm64.size} B code)"
+    IO.println s!"EXPORTS   [{UpfrontObjects.symbol}] arity={b.arity} abi=tagged63"
+    return 0
 
 private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodies := {}) : IO UInt32 := do
   if opts.allowPartial && (opts.pluginMode || opts.mode != "compile-olean") then
@@ -402,8 +436,12 @@ def runCli (args : List String) : IO UInt32 := do
     return 2
   | .ok opts =>
     if opts.exe != opts.output.isSome || (opts.exe && (opts.mode != "compile-olean" ||
-        opts.pluginMode || opts.noRuntime || opts.entries.length != 1)) then
+        opts.verified || opts.pluginMode || opts.noRuntime || opts.entries.length != 1)) then
       IO.eprintln "sinterc: --exe -o <path> requires compile-olean with one entry and the runtime"
+      return 2
+    if opts.verified && (opts.mode != "compile-olean" || opts.exe || opts.allowPartial || opts.pluginMode ||
+        opts.trustedHeap || opts.explicitFuel) then
+      IO.eprintln "sinterc: --verified requires standalone compile-olean without --exe, --allow-partial, --plugin, --trusted-heap or --fuel"
       return 2
     if opts.trustedHeap && (opts.pluginMode || opts.noRuntime ||
         (opts.mode != "compile-olean" && opts.mode != "compile-machkenv")) then
@@ -421,6 +459,25 @@ def runCli (args : List String) : IO UInt32 := do
         IO.eprintln "sinterc compile-olean requires at least one <input.olean> path"
         return 2
       let start ← IO.monoNanosNow
+      if opts.verified then
+        let mut envs : List KEnv := []
+        let mut totalConsts := 0
+        for path in opts.inputs do
+          let bytes ← IO.FS.readBinFile path
+          match decodeOleanModuleData bytes with
+          | .error err =>
+            IO.eprintln s!"sinterc: failed to decode {path}: {reprStr err}"
+            return 1
+          | .ok m =>
+            if m.csimpCount != m.kenv.csimpRules.length then
+              IO.eprintln "sinterc: verified compilation refused: stripped @[csimp] witness"
+              return 1
+            totalConsts := totalConsts + m.constCount
+            envs := envs ++ [m.kenv]
+        let _ ← phaseTime opts "decodeOlean" start
+        let merged := mergeKEnvs envs
+        IO.println s!"DECODED {opts.inputs.length} .olean file(s): {totalConsts} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps"
+        return ← runVerified merged opts
       let files ← opts.inputs.mapM fun (path : String) => IO.FS.readBinFile path
       let roots := opts.entries.map fun e => (parseEntrySpec e).2
       let result := decodeOleanCone files roots

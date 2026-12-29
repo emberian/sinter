@@ -1,3 +1,4 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Lake
 open System (FilePath)
 open Lake DSL
@@ -28,6 +29,10 @@ lean_lib «Sinter» where
 
 lean_exe «sinterc» where
   root := `Sinter.Cli
+
+lean_exe «sinter-upfront-test» where
+  srcDir := "tests/upfront"
+  root := `UpfrontTest
 
 lean_exe «sinter-emit-sbpf» where
   root := `Sinter.Bootstrap.EmitSbpf

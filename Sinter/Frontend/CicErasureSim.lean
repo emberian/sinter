@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExport
 import Sinter.Perceus.Anf
+import Sinter.Perceus.ScalarIter
 
 /-!
 # Computational reduction of exported terms and simulation by pure ANF
@@ -56,6 +57,7 @@ inductive Term where
   | lam (zero : Bool) (body : Term)
   | app (zero : Bool) (fn arg : Term)
   | prim (op : Op)
+  | natLoop (index : UInt64)
   | pack (tag : UInt16) (params : Nat) (fields : List Nat)
   | proj (i : Nat) (obj : Term)
   | split (major : Nat) (tag : UInt16) (arity : Nat) (yes no : Term)
@@ -93,6 +95,14 @@ def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
       if w != z then none else
         let v ← if z then some CicVal.erasedTypeOrProp else reduce k ρ a
         reduce k (v :: σ) b
+    | .natLoop i =>
+      match ρ[0]?, ρ[1]?, ρ[2]? with
+      | some (CicVal.scalar n), some f, some z =>
+        if n = 0 then some z else
+        do
+          let acc ← reduce k [f,.scalar i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2))
+          reduce k [.scalar (n-1), f, acc] (.natLoop (i+1))
+      | _, _, _ => none
     | .prim op => do
       let .scalar x ← ρ[1]? | none
       let .scalar y ← ρ[0]? | none
@@ -177,6 +187,8 @@ def emit (Γ : Mask) (k : Nat) : Term → Table
     let l := emit Γ (k+1) f
     let r := k+1+l.length
     worker k Γ (callBody Γ z (k+1) r) :: (l ++ if z then [] else emit Γ r a)
+  | .natLoop i =>
+    [worker k Γ (ScalarIter.start (slot Γ 0) (slot Γ 1) (slot Γ 2) (.scalar i)) 4]
   | .prim op => [worker k Γ (arith op (slot Γ 1) (slot Γ 0))]
   | .pack tag _ fs => [worker k Γ (makeCtor tag (fs.map (slot Γ)))]
   | .proj i obj =>
@@ -638,6 +650,85 @@ theorem rep_inv {q : Term} (ev : reduce (k+1) ρ (.rep q) = some v) :
 #trjitt_verify_axioms app_live
 #trjitt_verify_axioms app_zero
 
+/-- The motive is erased. The other slots are the trip count, the curried
+    step closure and the running accumulator, in that order. -/
+theorem loop_inv {i : UInt64} (h : reduce (k+1) ρ (.natLoop i) = some v) :
+    ∃ n f z, ρ[0]? = some (.scalar n) ∧ ρ[1]? = some f ∧ ρ[2]? = some z ∧
+      ((n = 0 ∧ z = v) ∨ (n ≠ 0 ∧ ∃ acc,
+        reduce k [f,.scalar i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2)) = some acc ∧
+        reduce k [.scalar (n-1),f,acc] (.natLoop (i+1)) = some v)) := by
+  rw [reduce] at h
+  split at h <;> try contradiction
+  rename_i n f z hn hf hz
+  refine ⟨n,f,z,hn,hf,hz,?_⟩
+  split at h
+  · exact .inl ⟨by assumption, Option.some.inj h⟩
+  rename_i nz
+  refine .inr ⟨nz,?_⟩
+  exact Option.bind_eq_some_iff.mp h
+
+private def Simulates (ds : Table) (fuel : Nat) :=
+  ∀ {n k : Nat} {t : Term} {v : CicVal} {Γ : Mask} {ρ : List CicVal} {vs : List PureVal},
+    reduce fuel ρ t = some v → Frame ds Γ ρ vs → Located ds k (emit Γ k t) →
+    6 * fuel ≤ n → ∃ p, Related ds v p ∧ enter n ds k vs = some p
+
+private theorem loop_sim {fuel steps : Nat} {i : UInt64} (e : PureEnv)
+    (outer : ∀ j < fuel, Simulates ds j)
+    (ev : reduce fuel ρ (.natLoop i) = some v) (fr : Frame ds Γ ρ vs)
+    (enough : 6 * fuel ≤ steps+2) :
+    ∃ n f z p, evalPureAtom (locals Γ vs) (slot Γ 0) = some (.scalar n) ∧
+      evalPureAtom (locals Γ vs) (slot Γ 1) = some f ∧
+      evalPureAtom (locals Γ vs) (slot Γ 2) = some z ∧
+      Related ds v p ∧ ScalarIter.run ds e [] steps n f z i = some p := by
+  induction fuel generalizing steps i v Γ ρ vs with
+  | zero => contradiction
+  | succ k ih =>
+    have read := (fr.read (preserved _ _)).2
+    obtain ⟨n,f,z,hn,hf,hz,branch⟩ := loop_inv ev
+    obtain ⟨_,rn,en⟩ := read _ _ hn
+    cases rn
+    obtain ⟨pf,rf,ef⟩ := read _ _ hf
+    obtain ⟨pz,rz,ez⟩ := read _ _ hz
+    suffices out : ∃ p, Related ds v p ∧ ScalarIter.run ds e [] steps n pf pz i = some p by
+      obtain ⟨p,rp,ep⟩ := out
+      exact ⟨n,pf,pz,p,en,ef,ez,rp,ep⟩
+    rcases branch with ⟨rfl,rfl⟩ | ⟨nz,acc,happ,hr⟩
+    · obtain ⟨s,rfl⟩ : ∃ s, steps = s+2 := ⟨steps-2,by omega⟩
+      exact ⟨pz,rz,ScalarIter.done i⟩
+    · obtain _|k := k
+      · contradiction
+      obtain ⟨c,τ,x,hg,hx,ha⟩ := app_inv happ
+      obtain _|k := k
+      · contradiction
+      obtain ⟨b,σ,u,hf',hu,hc⟩ := app_inv hg
+      obtain _|k := k
+      · contradiction
+      change some f = some _ at hf'
+      change some (CicVal.scalar i) = some _ at hu
+      change some z = some _ at hx
+      cases hf'
+      cases hu
+      cases hx
+      obtain ⟨s,rfl⟩ : ∃ s, steps = s+6 := ⟨steps-6,by omega⟩
+      cases rf with
+      | clos cap code =>
+        have ff := cap.push (.scalar i)
+        obtain ⟨g,rg,eg⟩ := outer (k+1) (by omega) (n := s+2) hc ff code (by omega)
+        cases rg with
+        | clos cap' code' =>
+          have zz := cap'.push rz
+          obtain ⟨a,ra,ea⟩ := outer (k+2) (by omega) (n := s+1) ha zz code' (by omega)
+          have next := ((Frame.nil.push ra).push (.clos cap code)).push (.scalar (n-1))
+          obtain ⟨_,_,_,p,eq1,eq2,eq3,rp,run⟩ := ih (steps := s)
+            (fun j hj => outer j (by omega)) hr next (by omega)
+          cases eq1
+          cases eq2
+          cases eq3
+          refine ⟨p,rp,?_⟩
+          rw [ScalarIter.step nz,applyPap ff.lengths eg]
+          simp only [Option.bind_some,applyPap zz.lengths ea]
+          exact run
+
 set_option maxHeartbeats 1200000 in
 /-- A single induction handles both evaluation of a function subtree and
 entry into an arbitrary closure recovered from data or from the caller.
@@ -645,9 +736,12 @@ No termination, first-order restriction or target evaluation premise is needed. 
 theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
     (fr : Frame ds Γ ρ vs) (loc : Located ds k (emit Γ k t)) (hn : 6 * fuel ≤ n) :
     ∃ p, Related ds v p ∧ enter n ds k vs = some p := by
-  induction fuel generalizing n t v Γ ρ vs k with
-  | zero => contradiction
-  | succ fuel ih =>
+  induction fuel using Nat.strongRecOn generalizing n t v Γ ρ vs k with
+  | ind j outer =>
+    obtain _|fuel := j
+    · contradiction
+    have prev : ∀ j < fuel+1, Simulates ds j := fun j hj _ _ _ _ _ _ _ => outer j hj
+    have ih : Simulates ds fuel := prev fuel (by omega)
     obtain ⟨m, rfl⟩ : ∃ m, n = m+6 := ⟨n-6, by omega⟩
     have read := fr.read (preserved _ _)
     cases t with
@@ -691,6 +785,13 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
           have pushed := cap.push rq
           obtain ⟨p, hp, ep⟩ := ih (n := m+1) hb pushed code (by omega)
           exact ⟨p, hp, fr.enter loc (app_live fr ef eq pushed.lengths ep)⟩
+    | natLoop i =>
+      rw [emit] at loc
+      obtain ⟨n,f,z,p,en,ef,ez,rp,run⟩ :=
+        loop_sim (steps := m+4) (locals Γ vs) prev ev fr hn
+      refine ⟨p,rp,fr.enter loc ?_⟩
+      rw [ScalarIter.start_eq en ef ez (show evalPureAtom (locals Γ vs) (.scalar i) = _ from rfl)]
+      exact run
     | prim op =>
       rw [emit] at loc
       obtain ⟨x, y, w, hx, hy, hc, rfl⟩ := prim_inv ev
@@ -959,6 +1060,9 @@ def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
   if let some op := prim? n then
     unless us.isEmpty do throw (.badLevels n)
     return eta [false, false] (.prim op)
+  if n == .mkStr2 "Nat" "rec" && (env.findRec? n).isNone then
+    unless us.length == 1 do throw (.badLevels n)
+    return eta [true,false,false,false] (.natLoop 0)
   if n == .mkStr2 "Nat" "succ" then
     unless us.isEmpty do throw (.badLevels n)
     return eta [false] (.app false (.lam false (.prim .natAdd)) (.word 1))
@@ -1220,6 +1324,12 @@ theorem reduce_mono {t : Term} {n : Nat} (h : reduce k ρ t = some v) (le : k �
       have hn : k ≤ n := by omega
       cases t with
       | var | word | lam | erased | prim | pack | stuck => exact h
+      | natLoop i =>
+        obtain ⟨u,f,z,hu,hf,hz,branch⟩ := loop_inv h
+        rw [reduce,hu,hf,hz]
+        rcases branch with ⟨rfl,rfl⟩ | ⟨nz,acc,happ,hr⟩
+        · rfl
+        · simp [nz,ih happ hn,ih hr hn]
       | delta b =>
         rw [reduce] at h ⊢
         exact ih h hn

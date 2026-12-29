@@ -1361,16 +1361,21 @@ private def relax (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
   let (_,ok) := (branchBytes fn plan info bi offs pc a b term).2
   (a,b && ok)
 
-/-- Emit standalone x86-64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
-private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true) : Option (ByteArray × X64ModWitness) :=
-  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then none else
+/-- Source restrictions for this backend. A producer targeting a known
+    instruction set can discharge these once for its entire output family. -/
+def supportedModule (m : SinterModule) : Bool :=
+  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then false else
   -- A must-tail jump cannot grow its caller's stack argument area. Only
   -- modules with a stack-parameter callee need the extra terminator check.
   if m.funcs.toList.any (·.arity > 5) && m.funcs.toList.any (fun fn =>
     fn.blocks.toList.any fun b =>
       match fn.getSlot? (b.endOp.toNat - 1) with
       | some (.tailCall _ _ cnt _) => !tailArgsFit fn cnt
-      | _ => false) then none else
+      | _ => false) then false else
+  true
+
+private def emitSupportedWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true)
+    (_supported : supportedModule m = true) : ByteArray × X64ModWitness :=
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! (if heap then 9 else 10) 12 [0, 1, 2, 3])
@@ -1458,13 +1463,31 @@ private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = t
       let fw : X64FuncWitness := {
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs, shortFlags := shF }
       (fnBytes, fwAcc.push fw, fnObs)
-  some (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+  (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+
+/-- All proof arguments erase. This is the same allocation, layout and
+    byte emission as the checked entry point. -/
+def emitSupported (m : SinterModule) (wf : checkModuleWf m = true)
+    (supported : supportedModule m = true) :=
+  emitSupportedWith false m wf supported
+
+private def emitWith (heap : Bool) (m : SinterModule) (wf : checkModuleWf m = true) :=
+  if h : supportedModule m then some (emitSupportedWith heap m wf h) else none
+
 
 def emitModuleX64OfWf (m : SinterModule) (wf : checkModuleWf m = true) :=
   emitWith false m wf
 
 def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
   if h : checkModuleWf m then emitModuleX64OfWf m h else none
+
+theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
+    (supported : supportedModule m = true) :
+    emitModuleX64 m = some (emitSupported m wf supported) := by
+  simp only [emitModuleX64, emitModuleX64OfWf, emitWith, wf, supported, ↓reduceDIte]
+  rfl
+
+#trjitt_verify_axioms emitSupported_eq
 
 def emitHeapX64 (p : Perceus.HeapProgram) : Option (ByteArray × X64ModWitness) :=
   if h : checkModuleWf p.ir then emitWith true p.ir h else none

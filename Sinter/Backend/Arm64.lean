@@ -1180,12 +1180,17 @@ private def layoutOffsetsWith (heap : Bool) (m : SinterModule) (plans : Array Al
 def layoutOffsetsArm64 (m : SinterModule) (plans : Array AllocPlan) :
     Array Nat × Array (Array Nat) := layoutOffsetsWith false m plans
 
-/-- Emit standalone AArch64 native bytes + complete binary-certificate witness + `ObservePt` side-table. -/
-private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true) : Option (ByteArray × Arm64ModWitness) :=
+/-- Source restrictions for this backend. A producer targeting a known
+    instruction set can discharge these once for its entire output family. -/
+def supportedModule (m : SinterModule) : Bool :=
   -- X0 carries the arenas. Reject excess parameters before abiArgReg wraps
   -- around to X1. Well-formed calls and tail calls match the callee arity.
-  if m.funcs.toList.any (·.arity > 7) then none else
-  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then none else
+  if m.funcs.toList.any (·.arity > 7) then false else
+  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then false else
+  true
+
+private def emitSupportedWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true)
+    (_supported : supportedModule m = true) : ByteArray × Arm64ModWitness :=
   let nf := m.funcs.size
   let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
     acc.push (linearScanAlloc m.funcs[fi]! 16 16)
@@ -1250,13 +1255,31 @@ private def emitWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = t
       let fw : Arm64FuncWitness := {
         alloc := plan, entryOff := funcOffs[fi]!, blkOffs }
       (fnBytes, fwAcc.push fw, fnObs)
-  some (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+  (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+
+/-- All proof arguments erase. This is the same allocation, layout and
+    byte emission as the checked entry point. -/
+def emitSupported (m : SinterModule) (wf : checkModuleWf m = true)
+    (supported : supportedModule m = true) :=
+  emitSupportedWith false m wf supported
+
+private def emitWith (heap : Bool) (m : SinterModule) (wf : checkModuleWf m = true) :=
+  if h : supportedModule m then some (emitSupportedWith heap m wf h) else none
+
 
 def emitModuleArm64OfWf (m : SinterModule) (wf : checkModuleWf m = true) :=
   emitWith false m wf
 
 def emitModuleArm64 (m : SinterModule) : Option (ByteArray × Arm64ModWitness) :=
   if h : checkModuleWf m then emitModuleArm64OfWf m h else none
+
+theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
+    (supported : supportedModule m = true) :
+    emitModuleArm64 m = some (emitSupported m wf supported) := by
+  simp only [emitModuleArm64, emitModuleArm64OfWf, emitWith, wf, supported, ↓reduceDIte]
+  rfl
+
+#trjitt_verify_axioms emitSupported_eq
 
 def emitHeapArm64 (p : Perceus.HeapProgram) : Option (ByteArray × Arm64ModWitness) :=
   if h : checkModuleWf p.ir then emitWith true p.ir h else none
