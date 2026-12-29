@@ -1,0 +1,1778 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.LeanExport
+import Sinter.Perceus.Anf
+
+/-!
+# Computational reduction of exported terms and simulation by pure ANF
+
+This module uses the computational fragment of an already type-checked export.
+It does not check typing derivations. The source uses de Bruijn substitutions,
+including slots for proofs and types. The target passes only the live slots.
+-/
+set_option autoImplicit false
+set_option warningAsError true
+namespace Sinter.Frontend.CicErasureSim
+open Sinter.Perceus
+
+inductive EraseError where
+  | choice
+  | axiomDecl (name : KName)
+  | opaqueDecl (name : KName)
+  | unverifiedExtern (name : KName) (sym : String)
+  | unverifiedCsimp
+  | unknown (name : KName)
+  | badLevels (name : KName)
+  | badLayout (name : KName)
+  | badMask
+  | unsupported
+  | deltaDepth
+  deriving Repr, DecidableEq
+
+/-- Nat operations fail outside the representable range. Word operations wrap. -/
+inductive Op where
+  | add | sub | mul | natAdd | natSub | natMul
+  deriving Repr, DecidableEq
+
+def bounded (n : Nat) : Option UInt64 :=
+  if n < 2^64 then some n.toUInt64 else none
+
+def compute (op : Op) (x y : UInt64) : Option UInt64 :=
+  match op with
+  | .add => some (x + y)
+  | .sub => some (x - y)
+  | .mul => some (x * y)
+  | .natAdd => bounded (x.toNat + y.toNat)
+  | .natSub => some (if x < y then 0 else x - y)
+  | .natMul => bounded (x.toNat * y.toNat)
+
+/-- Source syntax after resolving names, annotating binder relevance and exposing
+the reduction rules of constants. A delta step enters a closed definition.
+The indices on pack and split refer to the local de Bruijn substitution. -/
+inductive Term where
+  | var (i : Nat)
+  | word (n : UInt64)
+  | erased
+  | delta (body : Term)
+  | lam (zero : Bool) (body : Term)
+  | app (zero : Bool) (fn arg : Term)
+  | prim (op : Op)
+  | pack (tag : UInt16) (params : Nat) (fields : List Nat)
+  | proj (i : Nat) (obj : Term)
+  | split (major : Nat) (tag : UInt16) (arity : Nat) (yes no : Term)
+  | mkQ (a : Term)
+  | rep (q : Term)
+  | stuck
+  deriving Repr
+
+inductive CicVal where
+  | scalar (n : UInt64)
+  | erasedTypeOrProp
+  | indCtor (tag : UInt16) (erasedParams : Nat) (fields : List CicVal)
+  | quotMk (a : CicVal)
+  | closure (zero : Bool) (body : Term) (subst : List CicVal)
+  deriving Repr
+
+def gather (ρ : List CicVal) : List Nat → Option (List CicVal)
+  | [] => some []
+  | i :: is => do return (← ρ[i]?) :: (← gather ρ is)
+
+/-- Strict computational beta reduction. Zero binders still extend the source
+substitution. The application must agree with the actual closure's domain. -/
+def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
+  match fuel with
+  | 0 => none
+  | k+1 =>
+    match t with
+    | .var i => ρ[i]?
+    | .word n => some (.scalar n)
+    | .erased => some .erasedTypeOrProp
+    | .delta b => reduce k [] b
+    | .lam z b => some (.closure z b ρ)
+    | .app z f a => do
+      let .closure w b σ ← reduce k ρ f | none
+      if w != z then none else
+        let v ← if z then some CicVal.erasedTypeOrProp else reduce k ρ a
+        reduce k (v :: σ) b
+    | .prim op => do
+      let .scalar x ← ρ[1]? | none
+      let .scalar y ← ρ[0]? | none
+      return .scalar (← compute op x y)
+    | .pack tag np fs => (gather ρ fs).map (.indCtor tag np)
+    | .proj i obj => do
+      let .indCtor _ _ vs ← reduce k ρ obj | none
+      vs[i]?
+    | .split i tag ar yes no => do
+      let .indCtor c _ fs ← ρ[i]? | none
+      reduce k ρ (if c == tag && ar == fs.length then yes else no)
+    | .mkQ a => (reduce k ρ a).map .quotMk
+    | .rep q => do
+      let .quotMk a ← reduce k ρ q | none
+      return a
+    | .stuck => none
+
+/-! ## Closure conversion
+
+Each expression is a worker. Its parameters are the computational slots of
+its context, oldest first. Variables 0 through 3 are temporaries. A lambda
+captures the current frame. Even a zero binder has a suspension, forced with
+an empty argument vector, so erasure never speculatively executes its body.
+-/
+abbrev Mask := List Bool
+abbrev Table := List AnfFunDecl
+
+def ports : Mask → List Nat
+  | [] => []
+  | z :: Γ => if z then ports Γ else ports Γ ++ [Γ.length + 4]
+
+def slot : Mask → Nat → AnfAtom
+  | [], _ => .scalar erasedScalarWord
+  | z :: Γ, 0 => if z then .scalar erasedScalarWord else .var (Γ.length + 4)
+  | _ :: Γ, i+1 => slot Γ i
+
+def captures (Γ : Mask) : List AnfAtom := (ports Γ).map AnfAtom.var
+
+def worker (k : Nat) (Γ : Mask) (body : AnfExp) (extra : Nat := 0) : AnfFunDecl :=
+  ⟨s!"cic.{k}", (ports Γ).map (·, .owned), body, Γ.length + 4 + extra⟩
+
+def finish (rhs : AnfRhs) : AnfExp := .letVal 3 rhs (.ret (.var 3))
+
+def arith (op : Op) (x y : AnfAtom) : AnfExp :=
+  match op with
+  | .add | .natAdd => finish (.prim .add x y)
+  | .mul | .natMul => finish (.prim .mul x y)
+  | .natSub => finish (.prim .sub x y)
+  | .sub =>
+    .letVal 0 (.prim .bitXor y (.scalar (-1)))
+      (.letVal 1 (.prim .add (.var 0) (.scalar 1)) (finish (.prim .add x (.var 1))))
+
+def makeCtor (tag : UInt16) (fs : List AnfAtom) : AnfExp :=
+  if fs.isEmpty then .ret (.scalar tag.toUInt64) else finish (.ctorBox tag fs)
+
+def callBody (Γ : Mask) (z : Bool) (left right : Nat) : AnfExp :=
+  .letVal 0 (.directCall left (captures Γ))
+    (if z then finish (.applyN (.var 0) []) else
+     .letVal 1 (.directCall right (captures Γ)) (finish (.applyN (.var 0) [.var 1])))
+
+/-- The alternative discards the pattern variables. A lexical join point
+restores the original context for the chosen rule, which projects its fields. -/
+def oneArm (Γ : Mask) (tag : UInt16) (ar : Nat) : List AnfAlt :=
+  [.mk tag (ar == 0) (List.range' (Γ.length + 4) ar) (.jmp 0 [])]
+
+def branchBody (Γ : Mask) (i : Nat) (tag : UInt16) (ar left right : Nat) : AnfExp :=
+  .letVal 0 (.atom (slot Γ i))
+    (.jp 0 [] (.tailCall left (captures Γ))
+      (.cases 0 (oneArm Γ tag ar)
+        (some (.tailCall right (captures Γ)))))
+
+/-- Preorder layout. The right subtree starts immediately after the left one. -/
+def emit (Γ : Mask) (k : Nat) : Term → Table
+  | .var i => [worker k Γ (.ret (slot Γ i))]
+  | .word n => [worker k Γ (.ret (.scalar n))]
+  | .erased => [worker k Γ (.ret (.scalar erasedScalarWord))]
+  | .delta b => worker k Γ (.tailCall (k+1) []) :: emit [] (k+1) b
+  | .lam z b =>
+    worker k Γ (finish (.mkPap (k+1) (ports (z :: Γ)).length (captures Γ))) ::
+      emit (z :: Γ) (k+1) b
+  | .app z f a =>
+    let l := emit Γ (k+1) f
+    let r := k+1+l.length
+    worker k Γ (callBody Γ z (k+1) r) :: (l ++ if z then [] else emit Γ r a)
+  | .prim op => [worker k Γ (arith op (slot Γ 1) (slot Γ 0))]
+  | .pack tag _ fs => [worker k Γ (makeCtor tag (fs.map (slot Γ)))]
+  | .proj i obj =>
+    worker k Γ (.letVal 0 (.directCall (k+1) (captures Γ)) (finish (.projField 0 i))) ::
+      emit Γ (k+1) obj
+  | .split i tag ar yes no =>
+    let l := emit Γ (k+1) yes
+    let r := k+1+l.length
+    worker k Γ (branchBody Γ i tag ar (k+1) r) ar ::
+      (l ++ emit Γ r no)
+  | .mkQ a | .rep a =>
+    worker k Γ (.tailCall (k+1) (captures Γ)) :: emit Γ (k+1) a
+  | .stuck => [worker k Γ (.cases 0 [] none)]
+
+def Located (ds : Table) (k : Nat) (block : Table) : Prop :=
+  ∃ tail, ds.drop k = block ++ tail
+
+mutual
+/-- Closures are tied to their actual code address and captured substitution.
+The quotient case forgets exactly one wrapper. -/
+inductive Related (ds : Table) : CicVal → PureVal → Prop where
+  | scalar (n) : Related ds (.scalar n) (.scalar n)
+  | erased : Related ds .erasedTypeOrProp (.scalar erasedScalarWord)
+  | enum (tag np) : Related ds (.indCtor tag np []) (.scalar tag.toUInt64)
+  | box {tag np a as' ps} : Fields ds (a :: as') ps →
+      Related ds (.indCtor tag np (a :: as')) (.ctor tag ps)
+  | quot {a p} : Related ds a p → Related ds (.quotMk a) p
+  | clos {z b ρ Γ vs k} : Frame ds Γ ρ vs → Located ds k (emit (z :: Γ) k b) →
+      Related ds (.closure z b ρ) (.pap k (ports (z :: Γ)).length vs)
+inductive Fields (ds : Table) : List CicVal → List PureVal → Prop where
+  | nil : Fields ds [] []
+  | cons {v p xs ps} : Related ds v p → Fields ds xs ps → Fields ds (v :: xs) (p :: ps)
+inductive Frame (ds : Table) : Mask → List CicVal → List PureVal → Prop where
+  | nil : Frame ds [] [] []
+  | skip {Γ ρ vs} : Frame ds Γ ρ vs →
+      Frame ds (true :: Γ) (.erasedTypeOrProp :: ρ) vs
+  | push {Γ ρ vs v p} : Frame ds Γ ρ vs → Related ds v p →
+      Frame ds (false :: Γ) (v :: ρ) (vs ++ [p])
+end
+
+def ErasureRel (v : CicVal) (p : PureVal) : Prop := ∃ ds, Related ds v p
+
+variable {ds : Table} {Γ : Mask} {ρ : List CicVal} {vs : List PureVal}
+  {v : CicVal} {p : PureVal} {k : Nat}
+
+theorem Located.head {d : AnfFunDecl} {xs : Table} (h : Located ds k (d :: xs)) :
+    ds[k]? = some d := by
+  obtain ⟨tail, he⟩ := h
+  simpa using congrArg List.head? he
+
+theorem Located.tail {d : AnfFunDecl} {xs : Table} (h : Located ds k (d :: xs)) :
+    Located ds (k+1) xs := by
+  obtain ⟨tail, he⟩ := h
+  exact ⟨tail, by rw [← List.drop_drop, he]; rfl⟩
+
+theorem Located.left {xs ys : Table} (h : Located ds k (xs ++ ys)) :
+    Located ds k xs := by
+  obtain ⟨tail, he⟩ := h
+  exact ⟨ys ++ tail, by rw [he, List.append_assoc]⟩
+
+theorem Located.right {xs ys : Table} (h : Located ds k (xs ++ ys)) :
+    Located ds (k + xs.length) ys := by
+  obtain ⟨tail, he⟩ := h
+  exact ⟨tail, by rw [← List.drop_drop, he, List.append_assoc, List.drop_left]⟩
+
+def locals (Γ : Mask) (vs : List PureVal) := PureEnv.bindMany [] (ports Γ) vs
+
+theorem Frame.lengths (h : Frame ds Γ ρ vs) : (ports Γ).length = vs.length := by
+  induction Γ generalizing ρ vs with
+  | nil => cases h; rfl
+  | cons _ Γ ih =>
+    cases h with
+    | skip h => exact ih h
+    | push h _ => simp [ports, ih h]
+
+theorem locals_push (h : Frame ds Γ ρ vs) (a : PureVal) :
+    locals (false :: Γ) (vs ++ [a]) = (locals Γ vs).bind (Γ.length + 4) a := by
+  simp [locals, PureEnv.bindMany, ports, List.zip_append h.lengths]
+
+/-- An extension may shadow temporary variables, but not the live interval. -/
+def Preserves (Γ : Mask) (e base : PureEnv) : Prop :=
+  ∀ i, 4 ≤ i → i < Γ.length + 4 → e.lookup? i = base.lookup? i
+
+theorem Preserves.bind {e base : PureEnv} (h : Preserves Γ e base)
+    {i : Nat} (hi : i < 4) (a : PureVal) : Preserves Γ (e.bind i a) base := by
+  intro j hj hj'
+  have ne : i ≠ j := by omega
+  simpa [PureEnv.lookup?, PureEnv.bind, ne] using h j hj hj'
+
+theorem preserved (Γ : Mask) (e : PureEnv) : Preserves Γ e e := fun _ _ _ => rfl
+
+theorem Frame.read {e : PureEnv} (h : Frame ds Γ ρ vs) (he : Preserves Γ e (locals Γ vs)) :
+    evalPureAtoms e (captures Γ) = some vs ∧
+    ∀ i a, ρ[i]? = some a → ∃ q, Related ds a q ∧ evalPureAtom e (slot Γ i) = some q := by
+  induction Γ generalizing ρ vs with
+  | nil =>
+    cases h
+    exact ⟨rfl, by simp⟩
+  | cons z Γ ih =>
+    cases h with
+    | skip h =>
+      obtain ⟨hc, hv⟩ := ih h (fun i lo hi => he i lo (by simp; omega))
+      refine ⟨hc, ?_⟩
+      intro i a ha
+      cases i with
+      | zero =>
+        cases ha
+        exact ⟨_, .erased, rfl⟩
+      | succ j => exact hv j a ha
+    | @push _ _ us a q h r =>
+      rw [locals_push h] at he
+      have hq : e.lookup? (Γ.length + 4) = some q := by
+        rw [he _ (by omega) (by simp), PureEnv.lookup?, PureEnv.bind]
+        simp
+      have hr : Preserves Γ e (locals Γ us) := by
+        intro j lo hi
+        rw [he _ lo (by simp; omega)]
+        have ne : Γ.length + 4 ≠ j := by omega
+        simp [PureEnv.lookup?, PureEnv.bind, ne]
+      obtain ⟨hc, hv⟩ := ih h hr
+      constructor
+      · have aux : ∀ as' ws, evalPureAtoms e as' = some ws →
+            evalPureAtoms e (as' ++ [.var (Γ.length + 4)]) = some (ws ++ [q]) := by
+          intro as'
+          induction as' with
+          | nil => intro ws hw; cases hw; simp [evalPureAtoms, evalPureAtom, hq]
+          | cons x xs ih' =>
+            intro ws hw
+            simp only [evalPureAtoms] at hw
+            split at hw <;> try contradiction
+            next _ _ hx hxs =>
+              cases hw
+              simp [evalPureAtoms, hx, ih' _ hxs]
+        simpa [captures, ports] using aux _ _ hc
+      · intro i b hb
+        cases i with
+        | zero => cases hb; exact ⟨q, r, hq⟩
+        | succ j => exact hv j b hb
+
+theorem Fields.lengths {xs : List CicVal} (h : Fields ds xs vs) : vs.length = xs.length := by
+  induction xs generalizing vs with
+  | nil => cases h; rfl
+  | cons _ _ ih => cases h with | cons _ h => simp [ih h]
+
+theorem Fields.get {xs : List CicVal} (h : Fields ds xs vs)
+    {i : Nat} (hx : xs[i]? = some v) : ∃ q, Related ds v q ∧ vs[i]? = some q := by
+  induction xs generalizing i vs with
+  | nil => simp at hx
+  | cons _ _ ih =>
+    cases h with
+    | cons r h =>
+      cases i with
+      | zero => cases hx; exact ⟨_, r, rfl⟩
+      | succ i => exact ih h hx
+
+theorem Frame.collect (h : Frame ds Γ ρ vs) {is : List Nat} {xs : List CicVal}
+    (hg : gather ρ is = some xs) :
+    ∃ ps, Fields ds xs ps ∧ evalPureAtoms (locals Γ vs) (is.map (slot Γ)) = some ps := by
+  induction is generalizing xs with
+  | nil => cases hg; exact ⟨[], .nil, rfl⟩
+  | cons i is ih =>
+    cases hv : ρ[i]? with
+    | none => simp [gather, hv] at hg
+    | some a =>
+      cases hs : gather ρ is with
+      | none => simp [gather, hv, hs] at hg
+      | some as' =>
+        simp [gather, hv, hs] at hg
+        subst xs
+        obtain ⟨p, r, hp⟩ := (h.read (preserved _ _)).2 _ _ hv
+        obtain ⟨ps, rs, hps⟩ := ih hs
+        exact ⟨_, .cons r rs, by simp [evalPureAtoms, hp, hps]⟩
+
+theorem slot_bind {e : PureEnv} {i j : Nat} (hi : i < 4) (q : PureVal) :
+    evalPureAtom (e.bind i q) (slot Γ j) = evalPureAtom e (slot Γ j) := by
+  induction Γ generalizing j with
+  | nil => rfl
+  | cons z Γ ih =>
+    cases j with
+    | succ j => exact ih
+    | zero =>
+      have ne : i ≠ Γ.length + 4 := by omega
+      cases z <;> simp [slot, evalPureAtom, PureEnv.lookup?, PureEnv.bind, ne]
+
+abbrev enter (n : Nat) (ds : Table) (k : Nat) (vs : List PureVal) : Option PureVal :=
+  evalPureModule n ⟨ds, k⟩ vs
+
+theorem Frame.enter {n extra : Nat} {b : AnfExp} {tail : Table} (fr : Frame ds Γ ρ vs)
+    (h : Located ds k (worker k Γ b extra :: tail))
+    (ev : evalPureExp n ds (locals Γ vs) [] b = some p) :
+    CicErasureSim.enter n ds k vs = some p := by
+  simpa [CicErasureSim.enter, evalPureModule, h.head, worker, fr.lengths, locals,
+    Function.comp_def] using ev
+
+theorem direct {n : Nat} {e : PureEnv} {as' : List AnfAtom}
+    (ha : evalPureAtoms e as' = some vs) (hr : enter n ds k vs = some p) :
+    evalPureRhs (n+1) ds e (.directCall k as') = some p := by
+  unfold enter evalPureModule at hr
+  cases hd : ds[k]? <;> simp [evalPureRhs, hd, ha] at hr ⊢
+  exact hr
+
+theorem tailCall {n : Nat} {e : PureEnv} {as' : List AnfAtom} {js : List PureJp}
+    (ha : evalPureAtoms e as' = some vs) (hr : enter n ds k vs = some p) :
+    evalPureExp (n+1) ds e js (.tailCall k as') = some p := by
+  unfold enter evalPureModule at hr
+  cases hd : ds[k]? <;> simp [evalPureExp, hd, ha] at hr ⊢
+  exact hr
+
+theorem applyPap {n : Nat} {args : List PureVal} {ar : Nat}
+    (ha : ar = (vs ++ args).length) (hr : enter n ds k (vs ++ args) = some p) :
+    evalPureApply (n+1) ds (.pap k ar vs) args = some p := by
+  subst ar
+  unfold enter evalPureModule at hr
+  cases hd : ds[k]? with
+  | none => simp [hd] at hr
+  | some d =>
+    by_cases he : d.params.length = (vs ++ args).length
+    · simp only [evalPureApply, Nat.lt_irrefl, ↓reduceIte, hd, he, bne_self_eq_false,
+        Bool.false_eq_true, List.take_length, List.drop_length, List.isEmpty_nil,
+        show evalPureExp n ds (PureEnv.bindMany [] (d.params.map Prod.fst) (vs ++ args)) []
+          d.body = some p from by simpa [hd, he] using hr]
+    · simp only [hd, beq_iff_eq, he, ↓reduceIte, reduceCtorEq] at hr
+
+theorem finish_eval {n : Nat} {e : PureEnv} {rhs : AnfRhs}
+    (h : evalPureRhs (n+1) ds e rhs = some p) :
+    evalPureExp (n+2) ds e [] (finish rhs) = some p := by
+  simp [finish, evalPureExp, h, evalPureAtom, PureEnv.lookup?, PureEnv.bind]
+
+/-- The target's saturating subtraction is never used for a word subtraction. -/
+theorem wrap_sub (x y : UInt64) : x + ((y ^^^ (-1)) + 1) = x - y := by
+  rw [UInt64.xor_neg_one, UInt64.not_eq_neg_sub, UInt64.sub_add_cancel,
+    UInt64.sub_eq_add_neg]
+
+theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
+    (hx : evalPureAtom e (slot Γ 1) = some (.scalar x))
+    (hy : evalPureAtom e (slot Γ 0) = some (.scalar y))
+    (hc : compute op x y = some w) :
+    evalPureExp (n+4) ds e [] (arith op (slot Γ 1) (slot Γ 0)) = some (.scalar w) := by
+  cases op with
+  | sub =>
+    cases hc
+    have h0 : evalPureRhs (n+3) ds e (.prim .bitXor (slot Γ 0) (.scalar (-1))) =
+        some (.scalar (y ^^^ (-1))) := by
+      simp only [evalPureRhs, hy]; rfl
+    let e' := e.bind 0 (.scalar (y ^^^ (-1)))
+    have h1 : evalPureRhs (n+2) ds e' (.prim .add (.var 0) (.scalar 1)) =
+        some (.scalar ((y ^^^ (-1)) + 1)) := rfl
+    rw [arith, evalPureExp, h0]
+    change evalPureExp (n+3) ds e' [] _ = _
+    rw [evalPureExp, h1]
+    apply finish_eval
+    simp only [evalPureRhs, e', slot_bind (by decide : 1 < 4),
+      slot_bind (by decide : 0 < 4), hx]
+    rw [← wrap_sub]; rfl
+  | natAdd | natMul =>
+    simp only [compute, bounded] at hc
+    split at hc <;> try contradiction
+    cases hc
+    apply finish_eval
+    simp [evalPureRhs, hx, hy, evalAnfPrim, Nat.toUInt64, UInt64.ofNat_add,
+      UInt64.ofNat_mul]
+  | add | mul | natSub =>
+    cases hc
+    apply finish_eval
+    simp [evalPureRhs, hx, hy, evalAnfPrim]
+
+#trjitt_verify_axioms Located.head
+#trjitt_verify_axioms Located.tail
+#trjitt_verify_axioms Located.left
+#trjitt_verify_axioms Located.right
+#trjitt_verify_axioms Frame.lengths
+#trjitt_verify_axioms locals_push
+#trjitt_verify_axioms Preserves.bind
+#trjitt_verify_axioms preserved
+#trjitt_verify_axioms Frame.read
+#trjitt_verify_axioms Fields.lengths
+#trjitt_verify_axioms Fields.get
+#trjitt_verify_axioms Frame.collect
+#trjitt_verify_axioms slot_bind
+#trjitt_verify_axioms Frame.enter
+#trjitt_verify_axioms direct
+#trjitt_verify_axioms tailCall
+#trjitt_verify_axioms applyPap
+#trjitt_verify_axioms finish_eval
+#trjitt_verify_axioms wrap_sub
+#trjitt_verify_axioms arith_eval
+
+theorem match_arm (Γ : Mask) {c : UInt16} {np : Nat} {fs : List CicVal} {q : PureVal}
+    (h : Related ds (.indCtor c np fs) q) (tag : UInt16) (ar : Nat) :
+    ∃ ps, findMatchingPureAlt q (oneArm Γ tag ar) =
+      if c == tag && ar == fs.length then some (List.range' (Γ.length + 4) ar, ps, .jmp 0 []) else none := by
+  cases h with
+  | enum =>
+    refine ⟨[], ?_⟩
+    cases ar <;> simp [oneArm, findMatchingPureAlt, UInt16.toUInt64_inj]
+  | @box _ _ a as' ps hf =>
+    refine ⟨ps, ?_⟩
+    cases ar <;> simp [oneArm, findMatchingPureAlt, hf.lengths]
+
+theorem branch_eval {n i l r np ar : Nat} {c tag : UInt16} {fs : List CicVal}
+    (fr : Frame ds Γ ρ vs) (hv : ρ[i]? = some (.indCtor c np fs))
+    (ht : if c == tag && ar == fs.length then enter (n+1) ds l vs = some p
+      else enter (n+2) ds r vs = some p) :
+    evalPureExp (n+6) ds (locals Γ vs) [] (branchBody Γ i tag ar l r) = some p := by
+  obtain ⟨q, hq, he⟩ := (fr.read (preserved _ _)).2 _ _ hv
+  obtain ⟨ps, hm⟩ := match_arm Γ hq tag ar
+  let e := (locals Γ vs).bind 0 q
+  have hcap : evalPureAtoms e (captures Γ) = some vs :=
+    (fr.read ((preserved _ _).bind (by decide : 0 < 4) q)).1
+  let jp : PureJp := ⟨0, [], e, .tailCall l (captures Γ)⟩
+  have h0 : evalPureRhs (n+5) ds (locals Γ vs) (.atom (slot Γ i)) = some q := he
+  rw [branchBody, evalPureExp, h0]
+  change evalPureExp (n+4) ds e [jp]
+    (.cases 0 (oneArm Γ tag ar) (some (.tailCall r (captures Γ)))) = _
+  simp only [evalPureExp.eq_def (n+4), show e.lookup? 0 = some q from rfl, hm]
+  split at ht
+  next h =>
+    rw [ite_eq_left h]
+    exact tailCall (js := [jp]) hcap ht
+  next h =>
+    rw [ite_eq_right h]
+    exact tailCall (js := [jp]) hcap ht
+
+theorem app_zero {n l r j ar : Nat} {us : List PureVal} (fr : Frame ds Γ ρ vs)
+    (hf : enter (n+3) ds l vs = some (.pap j ar us))
+    (ha : ar = us.length) (hb : enter (n+1) ds j us = some p) :
+    evalPureExp (n+5) ds (locals Γ vs) [] (callBody Γ true l r) = some p := by
+  have h0 := direct (fr.read (preserved _ _)).1 hf
+  rw [callBody, evalPureExp, h0]
+  apply finish_eval
+  exact applyPap (vs := us) (args := []) (by simpa using ha) (by simpa using hb)
+
+theorem app_live {n l r j ar : Nat} {us : List PureVal} {q : PureVal} (fr : Frame ds Γ ρ vs)
+    (hf : enter (n+3) ds l vs = some (.pap j ar us))
+    (hx : enter (n+2) ds r vs = some q)
+    (ha : ar = (us ++ [q]).length) (hb : enter n ds j (us ++ [q]) = some p) :
+    evalPureExp (n+5) ds (locals Γ vs) [] (callBody Γ false l r) = some p := by
+  have h0 := direct (fr.read (preserved _ _)).1 hf
+  have h1 := direct (fr.read ((preserved _ _).bind (by decide : 0 < 4) (.pap j ar us))).1 hx
+  rw [callBody, evalPureExp, h0]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [evalPureExp, h1]
+  apply finish_eval
+  exact applyPap ha hb
+
+theorem proj_eval {n l i np : Nat} {c : UInt16} {fs : List CicVal} {q : PureVal}
+    (fr : Frame ds Γ ρ vs) (hf : enter (n+2) ds l vs = some q)
+    (r : Related ds (.indCtor c np fs) q) (hx : fs[i]? = some v) :
+    ∃ p, Related ds v p ∧ evalPureExp (n+4) ds (locals Γ vs) []
+      (.letVal 0 (.directCall l (captures Γ)) (finish (.projField 0 i))) = some p := by
+  cases r with
+  | enum => simp at hx
+  | box fs =>
+    obtain ⟨p, hp, he⟩ := fs.get hx
+    refine ⟨p, hp, ?_⟩
+    rw [evalPureExp, direct (fr.read (preserved _ _)).1 hf]
+    apply finish_eval
+    exact he
+
+theorem pack_eval {n np : Nat} {tag : UInt16} {is : List Nat} {fs : List CicVal}
+    (fr : Frame ds Γ ρ vs) (h : gather ρ is = some fs) :
+    ∃ p, Related ds (.indCtor tag np fs) p ∧
+      evalPureExp (n+2) ds (locals Γ vs) [] (makeCtor tag (is.map (slot Γ))) = some p := by
+  obtain ⟨ps, rs, he⟩ := fr.collect h
+  cases is with
+  | nil =>
+    cases h
+    exact ⟨_, .enum _ _, rfl⟩
+  | cons i is =>
+    cases fs with
+    | nil => cases hv : ρ[i]? <;> cases hs : gather ρ is <;> simp [gather, hv, hs] at h
+    | cons a as' =>
+      refine ⟨_, .box rs, ?_⟩
+      apply finish_eval
+      simp only [evalPureRhs, he, Option.map_some]
+
+theorem app_inv {z : Bool} {f a : Term}
+    (ev : reduce (k+1) ρ (.app z f a) = some v) :
+    ∃ b σ x, reduce k ρ f = some (.closure z b σ) ∧
+      (if z then some .erasedTypeOrProp else reduce k ρ a) = some x ∧
+      reduce k (x :: σ) b = some v := by
+  rw [reduce] at ev
+  cases hf : reduce k ρ f with
+  | none => simp [hf] at ev
+  | some fn =>
+    cases fn with
+    | closure w b σ =>
+      by_cases hw : w = z
+      · subst w
+        cases z with
+        | true => exact ⟨b, σ, .erasedTypeOrProp, rfl, rfl, by simpa [hf] using ev⟩
+        | false =>
+          cases hx : reduce k ρ a with
+          | none => simp [hf, hx] at ev
+          | some x => exact ⟨b, σ, x, rfl, rfl, by simpa [hf, hx] using ev⟩
+      · simp [hf, hw] at ev
+    | _ => simp [hf] at ev
+
+theorem prim_inv {op : Op} (ev : reduce (k+1) ρ (.prim op) = some v) :
+    ∃ x y w, ρ[1]? = some (.scalar x) ∧ ρ[0]? = some (.scalar y) ∧
+      compute op x y = some w ∧ v = .scalar w := by
+  rw [reduce] at ev
+  cases h : ρ[1]? with
+  | none => simp [h] at ev
+  | some a =>
+    cases a with
+    | scalar x =>
+      cases h' : ρ[0]? with
+      | none => simp [h, h'] at ev
+      | some b =>
+        cases b with
+        | scalar y =>
+          cases hw : compute op x y with
+          | none => simp [h, h', hw] at ev
+          | some w => exact ⟨x, y, w, rfl, rfl, hw, by simpa [h, h', hw] using ev.symm⟩
+        | _ => simp [h, h'] at ev
+    | _ => simp [h] at ev
+
+theorem proj_inv {i : Nat} {obj : Term} (ev : reduce (k+1) ρ (.proj i obj) = some v) :
+    ∃ c np fs, reduce k ρ obj = some (.indCtor c np fs) ∧ fs[i]? = some v := by
+  rw [reduce] at ev
+  cases h : reduce k ρ obj with
+  | none => simp [h] at ev
+  | some a =>
+    cases a with
+    | indCtor c np fs => exact ⟨c, np, fs, rfl, by simpa [h] using ev⟩
+    | _ => simp [h] at ev
+
+theorem split_inv {i ar : Nat} {tag : UInt16} {yes no : Term}
+    (ev : reduce (k+1) ρ (.split i tag ar yes no) = some v) :
+    ∃ c np fs, ρ[i]? = some (.indCtor c np fs) ∧
+      reduce k ρ (if c == tag && ar == fs.length then yes else no) = some v := by
+  rw [reduce] at ev
+  cases h : ρ[i]? with
+  | none => simp [h] at ev
+  | some a =>
+    cases a with
+    | indCtor c np fs => exact ⟨c, np, fs, rfl, by simpa [h] using ev⟩
+    | _ => simp [h] at ev
+
+theorem rep_inv {q : Term} (ev : reduce (k+1) ρ (.rep q) = some v) :
+    reduce k ρ q = some (.quotMk v) := by
+  rw [reduce] at ev
+  cases h : reduce k ρ q with
+  | none => simp [h] at ev
+  | some a =>
+    cases a <;> simp [h] at ev
+    rw [ev]
+
+#trjitt_verify_axioms match_arm
+#trjitt_verify_axioms proj_eval
+#trjitt_verify_axioms pack_eval
+#trjitt_verify_axioms app_inv
+#trjitt_verify_axioms prim_inv
+#trjitt_verify_axioms proj_inv
+#trjitt_verify_axioms split_inv
+#trjitt_verify_axioms rep_inv
+#trjitt_verify_axioms branch_eval
+#trjitt_verify_axioms app_live
+#trjitt_verify_axioms app_zero
+
+set_option maxHeartbeats 1200000 in
+/-- A single induction handles both evaluation of a function subtree and
+entry into an arbitrary closure recovered from data or from the caller.
+No termination, first-order restriction or target evaluation premise is needed. -/
+theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
+    (fr : Frame ds Γ ρ vs) (loc : Located ds k (emit Γ k t)) (hn : 6 * fuel ≤ n) :
+    ∃ p, Related ds v p ∧ enter n ds k vs = some p := by
+  induction fuel generalizing n t v Γ ρ vs k with
+  | zero => contradiction
+  | succ fuel ih =>
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+6 := ⟨n-6, by omega⟩
+    have read := fr.read (preserved _ _)
+    cases t with
+    | var i =>
+      rw [emit] at loc
+      obtain ⟨p, hp, he⟩ := read.2 i v ev
+      exact ⟨p, hp, fr.enter loc he⟩
+    | word w =>
+      cases ev
+      rw [emit] at loc
+      exact ⟨_, .scalar w, fr.enter loc rfl⟩
+    | erased =>
+      cases ev
+      rw [emit] at loc
+      exact ⟨_, .erased, fr.enter loc rfl⟩
+    | stuck => contradiction
+    | delta b =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      obtain ⟨p, hp, he⟩ := ih (n := m+5) ev .nil loc.tail (by omega)
+      exact ⟨p, hp, fr.enter loc (tailCall (vs := []) rfl he)⟩
+    | lam z b =>
+      cases ev
+      rw [emit] at loc
+      refine ⟨_, .clos fr loc.tail, fr.enter loc (finish_eval ?_)⟩
+      simp [evalPureRhs, read.1]
+    | app z f a =>
+      rw [emit] at loc
+      obtain ⟨b, σ, x, hf, hx, hb⟩ := app_inv ev
+      obtain ⟨fn, rf, ef⟩ := ih (n := m+4) hf fr loc.tail.left (by omega)
+      cases rf with
+      | clos cap code =>
+        cases z with
+        | true =>
+          cases hx
+          obtain ⟨p, hp, ep⟩ := ih (n := m+2) hb (.skip cap) code (by omega)
+          exact ⟨p, hp, fr.enter loc (app_zero fr ef cap.lengths ep)⟩
+        | false =>
+          have ha : reduce fuel ρ a = some x := hx
+          obtain ⟨q, rq, eq⟩ := ih (n := m+3) ha fr loc.tail.right (by omega)
+          have pushed := cap.push rq
+          obtain ⟨p, hp, ep⟩ := ih (n := m+1) hb pushed code (by omega)
+          exact ⟨p, hp, fr.enter loc (app_live fr ef eq pushed.lengths ep)⟩
+    | prim op =>
+      rw [emit] at loc
+      obtain ⟨x, y, w, hx, hy, hc, rfl⟩ := prim_inv ev
+      obtain ⟨_, rx, ex⟩ := read.2 _ _ hx
+      obtain ⟨_, ry, ey⟩ := read.2 _ _ hy
+      cases rx
+      cases ry
+      exact ⟨_, .scalar w, fr.enter loc (arith_eval ex ey hc)⟩
+    | pack tag np is =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      obtain ⟨fs, hg, rfl⟩ := Option.map_eq_some_iff.mp ev
+      obtain ⟨p, hp, ep⟩ := pack_eval (tag := tag) (np := np) (n := m+4) fr hg
+      exact ⟨p, hp, fr.enter loc ep⟩
+    | proj i obj =>
+      rw [emit] at loc
+      obtain ⟨c, np, fs, ha, hx⟩ := proj_inv ev
+      obtain ⟨q, rq, eq⟩ := ih (n := m+4) ha fr loc.tail (by omega)
+      obtain ⟨p, hp, ep⟩ := proj_eval (n := m+2) fr eq rq hx
+      exact ⟨p, hp, fr.enter loc ep⟩
+    | split i tag ar yes no =>
+      rw [emit] at loc
+      obtain ⟨c, np, fs, hv, he⟩ := split_inv ev
+      split at he
+      next h =>
+        obtain ⟨p, hp, ep⟩ := ih (n := m+1) he fr loc.tail.left (by omega)
+        exact ⟨p, hp, fr.enter loc (branch_eval fr hv (by rw [ite_eq_left h]; exact ep))⟩
+      next h =>
+        obtain ⟨p, hp, ep⟩ := ih (n := m+2) he fr loc.tail.right (by omega)
+        exact ⟨p, hp, fr.enter loc (branch_eval fr hv (by rw [ite_eq_right h]; exact ep))⟩
+    | mkQ a =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      obtain ⟨v, hv, rfl⟩ := Option.map_eq_some_iff.mp ev
+      obtain ⟨p, hp, ep⟩ := ih (n := m+5) hv fr loc.tail (by omega)
+      exact ⟨p, .quot hp, fr.enter loc (tailCall read.1 ep)⟩
+    | rep q =>
+      rw [emit] at loc
+      obtain ⟨p, hp, ep⟩ := ih (n := m+5) (rep_inv ev) fr loc.tail (by omega)
+      cases hp with
+      | quot r => exact ⟨p, r, fr.enter loc (tailCall read.1 ep)⟩
+
+#trjitt_verify_axioms simulate
+
+/-! ## Reading the computational fragment of an export
+
+A binder's quantity and the fact that it denotes a proposition are distinct.
+For example, in (P : Prop) (h : P), P has both flags and h has only the first.
+A family (α : Type u) has only the first, so its elements remain live.
+-/
+structure Binder where
+  zero : Bool
+  propFamily : Bool
+  domains : Mask
+
+def endsInSort : KExpr → Option KLevel
+  | .sort u => some u
+  | .forallE _ _ b => endsInSort b
+  | _ => none
+
+def propFamily (ty : KExpr) : Bool :=
+  (endsInSort ty).any KLevel.isAlwaysZero
+
+def namedProp (env : KEnv) (n : KName) (us : List KLevel) : Bool :=
+  if [KName.mkSimple "Eq", .mkSimple "True", .mkSimple "False",
+      .mkSimple "And", .mkSimple "Or", .mkSimple "Not"].contains n then true else
+  match env.findDecl? n with
+  | some (.defn _ ps ty ..) | some (.opaqueDecl _ ps ty ..) | some (.axiomDecl _ ps ty) =>
+    propFamily (ty.instLevels (ps.zip us))
+  | _ =>
+    match env.findIndType? n with
+    | some it => propFamily (it.type.instLevels (it.levelParams.zip us))
+    | none => false
+
+def zeroType (env : KEnv) (ctx : List Binder) : KExpr → Bool
+  | .sort _ => true
+  | .forallE _ a b =>
+    zeroType env (⟨false, propFamily a, []⟩ :: ctx) b
+  | .app f _ => zeroType env ctx f
+  | .bvar i => (ctx[i]?).any Binder.propFamily
+  | .const n us => namedProp env n us
+  | _ => false
+
+def domains (env : KEnv) (ctx : List Binder) : KExpr → Mask
+  | .forallE _ a b =>
+    let z := zeroType env ctx a
+    z :: domains env (⟨z, propFamily a, []⟩ :: ctx) b
+  | _ => []
+
+def binder (env : KEnv) (ctx : List Binder) (ty : KExpr) : Binder :=
+  ⟨zeroType env ctx ty, propFamily ty, domains env ctx ty⟩
+
+/-- Canonicalize binder annotations only. Variables are already de Bruijn indices. -/
+def alpha : KExpr → KExpr
+  | .app f a => .app (alpha f) (alpha a)
+  | .lam _ t b => .lam .anonymous (alpha t) (alpha b)
+  | .forallE _ t b => .forallE .anonymous (alpha t) (alpha b)
+  | .letE _ t a b => .letE .anonymous (alpha t) (alpha a) (alpha b)
+  | .proj n i a => .proj n i (alpha a)
+  | t => t
+
+/-- Only transparent definitions without external implementations can be
+substituted. Keeping the refusal reasons in lookup prevents name overrides
+of even the primitive operations by an axiom or opaque declaration. -/
+inductive Global where
+  | delta (params : List KName) (ty body : KExpr)
+  | proof
+  | intrinsic (name : KName)
+  | refuse (why : EraseError)
+  deriving DecidableEq
+
+def lookup (env : KEnv) (n : KName) : Global :=
+  if n == .mkStr2 "Classical" "choice" then .refuse .choice else
+  match env.findDecl? n with
+  | some (.axiomDecl ..) => .refuse (.axiomDecl n)
+  | some (.opaqueDecl ..) => .refuse (.opaqueDecl n)
+  | some (.defn _ _ _ _ (some sym)) => .refuse (.unverifiedExtern n sym)
+  | some (.defn _ ps ty body none) => .delta ps ty (alpha body)
+  | some (.thm ..) => .proof
+  | _ => .intrinsic n
+
+structure Source where
+  term : Term
+  mask : Mask := []
+
+def Source.call (f a : Source) : Source :=
+  ⟨.app (f.mask.headD false) f.term a.term, f.mask.drop 1⟩
+
+def eta (ms : Mask) (body : Term) : Source := ⟨ms.foldr Term.lam body, ms⟩
+
+abbrev Resolve := KName → List KLevel → Except EraseError Source
+
+structure SelfRef where
+  name : KName
+  levels : List KLevel
+  mask : Mask
+
+def fieldMask (env : KEnv) (c : KCtorVal) (us : List KLevel) : Mask :=
+  ((domains env [] (c.type.instLevels (c.levelParams.zip us))).drop c.numParams).take c.numFields
+
+def telescope (env : KEnv) (ctx : List Binder) : KExpr → List Binder
+  | .forallE _ a b =>
+    let x := binder env ctx a
+    x :: telescope env (x :: ctx) b
+  | _ => []
+
+/-- Project by the index in the *source* telescope, counting only earlier
+computational fields for the dense record representation. -/
+def project (env : KEnv) (n : KName) (i : Nat) (obj : Term) : Except EraseError Source := do
+  let [c] := env.findCtorListForInd n | throw (.badLayout n)
+  let fs := ((telescope env [] c.type).drop c.numParams).take c.numFields
+  let some x := fs[i]? | throw (.badLayout n)
+  -- A projection carries no universe arguments. Reject layouts whose
+  -- field offsets can change when a level parameter becomes zero.
+  let zeros := c.levelParams.map fun _ => KLevel.zero
+  unless fs.map Binder.zero == fieldMask env c zeros do throw (.badLayout n)
+  if x.zero then return ⟨.erased, []⟩
+  return ⟨.proj (((fs.take i).map Binder.zero).count false) obj, x.domains⟩
+
+/-- Decode expression structure independently of the depth of delta unfolding.
+Recursive occurrences in recursor equations denote the recursor itself.
+A let is a strict single beta redex. -/
+def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
+    (ctx : List Binder) : KExpr → Except EraseError Source
+  | .bvar i => .ok ⟨.var i, (ctx[i]?.map Binder.domains).getD []⟩
+  | .fvar _ | .lit (.strVal _) => .error .unsupported
+  | .lit (.natVal n) =>
+    match bounded n with
+    | some w => .ok ⟨.word w, []⟩
+    | none => .error .unsupported
+  | .forallE .. | .sort _ => .ok ⟨.erased, []⟩
+  | .const n us =>
+    match self with
+    | some s =>
+      if s.name == n && s.levels == us then
+        let i := ctx.length + s.mask.length
+        .ok ⟨.app false (.var i) (.var i), s.mask⟩
+      else resolve n us
+    | none => resolve n us
+  | .app f a => do
+    let fn ← readExpr env resolve self ctx f
+    let arg ← readExpr env resolve self ctx a
+    return fn.call arg
+  | .lam _ ty b => do
+    let x := binder env ctx ty
+    let body ← readExpr env resolve self (x :: ctx) b
+    return ⟨.lam x.zero body.term, x.zero :: body.mask⟩
+  | .letE _ ty a b => do
+    let x := binder env ctx ty
+    let val ← readExpr env resolve self ctx a
+    let body ← readExpr env resolve self ({ x with domains := val.mask } :: ctx) b
+    return ⟨.app x.zero (.lam x.zero body.term) val.term, body.mask⟩
+  | .proj n i a => do
+    let val ← readExpr env resolve self ctx a
+    project env n i val.term
+
+def prim? (n : KName) : Option Op :=
+  if n == .mkStr2 "UInt64" "add" then some .add else
+  if n == .mkStr2 "UInt64" "sub" then some .sub else
+  if n == .mkStr2 "UInt64" "mul" then some .mul else
+  if n == .mkStr2 "Nat" "add" then some .natAdd else
+  if n == .mkStr2 "Nat" "sub" then some .natSub else
+  if n == .mkStr2 "Nat" "mul" then some .natMul else none
+
+def ctorSource (env : KEnv) (c : KCtorVal) (us : List KLevel) : Except EraseError Source := do
+  unless us.length == c.levelParams.length do throw (.badLevels c.name)
+  let ms := domains env [] (c.type.instLevels (c.levelParams.zip us))
+  unless c.cidx < 65536 && ms.length == c.numParams + c.numFields do
+    throw (.badLayout c.name)
+  let indices := (ms.drop c.numParams).zipIdx.filterMap fun (z, i) =>
+    if z then none else some (c.numFields - 1 - i)
+  return eta ms (.pack c.cidx.toUInt16 c.numParams indices)
+
+/-- Supply the projected fields to a minor in telescope order. The source
+minor still consumes proof arguments, which take no field in the record. -/
+def feedFields (major : Nat) (ms : Mask) (fn : Term) : Term :=
+  (ms.foldl (fun (s : Term × Nat) z =>
+    if z then (.app true s.1 .erased, s.2)
+    else (.app false s.1 (.proj s.2 (.var major)), s.2 + 1)) (fn, 0)).1
+
+def casesSource (env : KEnv) (n : KName) (us : List KLevel) : Except EraseError Source := do
+  let some it := env.findIndType? n | throw (.unknown (.str n "casesOn"))
+  let cs := env.findCtorListForInd n
+  unless us.length == it.levelParams.length + 1 do throw (.badLevels n)
+  let ls := us.drop 1
+  let ms := domains env [] (it.type.instLevels (it.levelParams.zip ls))
+  let args := ms.take it.numParams ++ [true] ++ ms.drop it.numParams ++
+    [false] ++ List.replicate cs.length false
+  let mut body := Term.stuck
+  for c in cs.reverse do
+    let fields := fieldMask env c ls
+    unless c.cidx < cs.length && c.cidx < 65536 && fields.length == c.numFields do
+      throw (.badLayout n)
+    let arm := feedFields cs.length fields (.var (cs.length - 1 - c.cidx))
+    body := .split cs.length c.cidx.toUInt16 (fields.count false) arm body
+  return eta args body
+
+/-- The exported iota equation receives parameters, motives and minors,
+followed by the constructor fields. Indices and the major are not part of
+that prefix. Self application ties the recursive equations under the lambdas,
+without recursively expanding the recursor in the compiler. -/
+def recSource (env : KEnv) (resolve : Resolve) (rv : KRecVal)
+    (us : List KLevel) : Except EraseError Source := do
+  unless rv.levelParams.length == us.length do throw (.badLevels rv.name)
+  let u := rv.levelParams.zip us
+  let ms := domains env [] (rv.type.instLevels u)
+  let pre := rv.numParams + rv.numMotives + rv.numMinors
+  unless ms.length == pre + rv.numIndices + 1 && ms.getLast? == some false do
+    throw (.badLayout rv.name)
+  let mut body := Term.stuck
+  for rule in rv.rules.reverse do
+    let some c := env.findCtor? rule.ctor | throw (.badLayout rv.name)
+    let fs := fieldMask env c (us.drop (us.length - c.levelParams.length))
+    unless rv.all.contains c.induct && c.cidx < 65536 && c.numFields == rule.nfields &&
+        fs.length == rule.nfields do throw (.badLayout rv.name)
+    let rhs ← readExpr env resolve (some ⟨rv.name, us, ms⟩) [] (rule.rhs.instLevels u)
+    let fn := (ms.take pre).zipIdx.foldl (fun t (z, i) =>
+      Term.app z t (.var (ms.length - 1 - i))) rhs.term
+    let arm := feedFields 0 fs fn
+    body := .split 0 c.cidx.toUInt16 (fs.count false) arm body
+  let fix := Term.lam false (.app false (.var 0) (.var 0))
+  return ⟨.app false fix (.lam false (eta ms body).term), ms⟩
+
+def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
+    Except EraseError Source := do
+  if let some op := prim? n then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false, false] (.prim op)
+  if n == .mkStr2 "Nat" "succ" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false] (.app false (.lam false (.prim .natAdd)) (.word 1))
+  if n == .mkStr2 "UInt64" "ofNat" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false] (.var 0)
+  let quotKind ← match env.findDecl? n with
+    | some (.quotDecl _ params _ kind) => do
+      unless params.length == us.length do throw (.badLevels n)
+      pure (some kind)
+    | _ => pure (if n == .mkStr2 "Quot" "mk" then some KQuotKind.ctor
+                else if n == .mkStr2 "Quot" "lift" then some KQuotKind.lift else none)
+  if let some kind := quotKind then
+    match kind with
+    | .ctor => return eta [true, true, false] (.mkQ (.var 0))
+    | .lift => return eta [true, true, true, false, true, false] (.app false (.var 2) (.rep (.var 0)))
+    | .type | .ind => return ⟨.erased, []⟩
+  if let some c := env.findCtor? n then return ← ctorSource env c us
+  if let some rv := env.findRec? n then return ← recSource env resolve rv us
+  if let .str ind "casesOn" := n then return ← casesSource env ind us
+  if (env.findIndType? n).isSome || [KName.mkSimple "Nat", .mkSimple "UInt64",
+      .mkSimple "Quot", .mkSimple "Eq", .mkSimple "True", .mkSimple "False"].contains n then
+    return ⟨.erased, []⟩
+  throw (.unknown n)
+
+def resolveGlobal (env : KEnv) (next : Resolve) (us : List KLevel) :
+    Global → Except EraseError Source
+  | .refuse why => .error why
+  | .proof => .ok ⟨.erased, []⟩
+  | .intrinsic n => intrinsic env next n us
+  | .delta ps _ body => do
+    unless ps.length == us.length do throw .unsupported
+    let b ← readExpr env next none [] (body.instLevels (ps.zip us))
+    return ⟨.delta b.term, b.mask⟩
+
+def resolveAt (env : KEnv) (get : KName → Global) : Nat → Resolve
+  | 0 => fun _ _ => .error .deltaDepth
+  | d+1 => fun n us => resolveGlobal env (resolveAt env get d) us (get n)
+
+def resolveBase (env : KEnv) : Resolve :=
+  resolveAt env (lookup env) (env.decls.length + 2)
+
+def decode (env : KEnv) : KExpr → Except EraseError Source :=
+  readExpr env (resolveBase env) none []
+
+/-- Source evaluation never consults the replacement table or any ANF code. -/
+def evalCic (fuel : Nat) (env : KEnv) (subst : List CicVal) (e : KExpr) : Option CicVal :=
+  (decode env e).toOption.bind fun src => reduce fuel subst src.term
+
+def applyArgs (fuel : Nat) : CicVal → List CicVal → Option CicVal
+  | v, [] => some v
+  | .closure z b σ, x :: xs => do
+    let r ← reduce fuel ((if z then .erasedTypeOrProp else x) :: σ) b
+    applyArgs fuel r xs
+  | _, _ :: _ => none
+
+def evalCicApp (fuel : Nat) (env : KEnv) (n : KName) (args : List CicVal)
+    (us : List KLevel := []) : Option CicVal := do
+  let fn ← evalCic fuel env [] (.const n us)
+  applyArgs fuel fn args
+
+/-! ## Closed, definitionally equal replacement rules -/
+
+def levelClosed (ps : List KName) : KLevel → Bool
+  | .zero => true
+  | .param n => ps.contains n
+  | .succ u => levelClosed ps u
+  | .max u v | .imax u v => levelClosed ps u && levelClosed ps v
+
+def wellScoped (ps : List KName) (d : Nat) : KExpr → Bool
+  | .bvar i => i < d
+  | .fvar _ => false
+  | .sort u => levelClosed ps u
+  | .const _ us => us.all (levelClosed ps)
+  | .app f a => wellScoped ps d f && wellScoped ps d a
+  | .lam _ a b | .forallE _ a b => wellScoped ps d a && wellScoped ps (d+1) b
+  | .letE _ a v b => wellScoped ps d a && wellScoped ps d v && wellScoped ps (d+1) b
+  | .proj _ _ a => wellScoped ps d a
+  | .lit _ => true
+
+def bareEq (l : KLevel) (ty lhs rhs : KExpr) : KExpr :=
+  .app (.app (.app (.const (.mkSimple "Eq") [l]) ty) lhs) rhs
+
+def reflTerm (l : KLevel) (ty lhs : KExpr) : KExpr :=
+  .app (.app (.const (.mkStr2 "Eq" "refl") [l]) ty) lhs
+
+/-- Check the entire type, including its equality universe, sides and level
+vectors. For this decidable subset we also require a reflexivity proof term.
+There is no stripping of hypotheses, applications or universe parameters. -/
+def bareWitness (env : KEnv) (r : KCsimpRule) : Bool :=
+  match lookup env r.srcConst, env.findDecl? r.proofThm with
+  | .delta ps ty body, some (.thm _ qs thmTy proof) =>
+    match thmTy with
+    | .app (.app (.app (.const _ [l]) _) _) _ =>
+      let lhs := KExpr.const r.srcConst (ps.map KLevel.param)
+      let rhs := KExpr.const r.targetConst (ps.map KLevel.param)
+      ps == qs && decide ps.Nodup && levelClosed ps l &&
+        wellScoped ps 0 ty && wellScoped ps 0 body &&
+        thmTy == bareEq l ty lhs rhs && proof == reflTerm l ty lhs
+    | _ => false
+  | _, _ => false
+
+def checkBareCsimpDefEq (env : KEnv) (r : KCsimpRule) : Bool :=
+  bareWitness env r && decide (lookup env r.srcConst = lookup env r.targetConst)
+
+def baseEnv (env : KEnv) : KEnv := { env with csimpRules := [] }
+
+def ValidRule (env : KEnv) (r : KCsimpRule) : Prop :=
+  bareWitness env r = true ∧
+  ∀ (fuel : Nat) (args : List CicVal) (us : List KLevel),
+    evalCicApp fuel (baseEnv env) r.srcConst args us =
+    evalCicApp fuel (baseEnv env) r.targetConst args us
+
+def VerifiedCsimpEnv (env : KEnv) : Prop :=
+  ∀ r ∈ env.csimpRules, ValidRule env r
+
+def checkRules (env : KEnv) : Bool := env.csimpRules.all (checkBareCsimpDefEq env)
+
+theorem lookup_congr {env : KEnv} {a b : KName} (h : lookup env a = lookup env b)
+    (us : List KLevel) :
+    decode env (.const a us) = decode env (.const b us) := by
+  change resolveGlobal env _ us (lookup env a) = resolveGlobal env _ us (lookup env b)
+  rw [h]
+
+theorem checkBareCsimpDefEq_sound {env : KEnv} {r : KCsimpRule}
+    (h : checkBareCsimpDefEq env r = true) : ValidRule env r := by
+  simp only [checkBareCsimpDefEq, Bool.and_eq_true, decide_eq_true_eq] at h
+  refine ⟨h.1, ?_⟩
+  intro fuel args us
+  have eq : lookup (baseEnv env) r.srcConst = lookup (baseEnv env) r.targetConst := h.2
+  unfold evalCicApp evalCic
+  rw [lookup_congr eq us]
+
+theorem checkRules_sound {env : KEnv} (h : checkRules env = true) :
+    VerifiedCsimpEnv env := by
+  intro r hr
+  exact checkBareCsimpDefEq_sound (List.all_eq_true.mp h r hr)
+
+def redirect (env : KEnv) (n : KName) : KName :=
+  match env.csimpRules.find? (fun r => r.srcConst == n) with
+  | some r => r.targetConst
+  | none => n
+
+/-- For the compiler the table is used at every delta lookup, including
+lookups in the bodies of other definitions and recursor equations. -/
+def rewritten (env : KEnv) (n : KName) : Global := lookup env (redirect env n)
+
+theorem rewritten_sound {env : KEnv} (h : checkRules env = true) :
+    rewritten env = lookup env := by
+  funext n
+  unfold rewritten redirect
+  cases hr : env.csimpRules.find? (fun r => r.srcConst == n) with
+  | none => rfl
+  | some r =>
+    have hm := List.mem_of_find?_eq_some hr
+    have found := List.find?_some hr
+    have hn : r.srcConst = n := eq_of_beq found
+    have hc := List.all_eq_true.mp h r hm
+    simp only [checkBareCsimpDefEq, Bool.and_eq_true, decide_eq_true_eq] at hc
+    exact hn ▸ hc.2.symm
+
+#trjitt_verify_axioms lookup_congr
+#trjitt_verify_axioms checkBareCsimpDefEq_sound
+#trjitt_verify_axioms checkRules_sound
+#trjitt_verify_axioms rewritten_sound
+
+def declaredNames : KDecl → List KName
+  | .defn n .. | .opaqueDecl n .. | .axiomDecl n .. | .thm n .. | .quotDecl n .. => [n]
+  | .auxRec r => [r.name]
+  | .indBlock ts cs rs => ts.map (·.name) ++ cs.map (·.name) ++ rs.map (·.name)
+
+/-- Integrity of the exported name table and semantic validity of rewrites.
+The simulation below in fact does not need uniqueness (lookup is first-match). -/
+structure CicEnvWf (env : KEnv) : Prop where
+  unique : (env.decls.flatMap declaredNames).Nodup
+  verified : VerifiedCsimpEnv env
+
+/-- A closed entry is called with an arbitrary prefix of its telescope.
+The caller's environment lists the newest argument first. -/
+def wrapper (fn : Source) (i : Nat) : Nat → Source
+  | 0 => ⟨.delta fn.term, fn.mask⟩
+  | n+1 => (wrapper fn (i+1) n).call ⟨.var i, []⟩
+
+def compileSource (mask : Mask) (fn : Source) : Except EraseError AnfModule :=
+  if fn.mask.take mask.length == mask then
+    .ok ⟨emit mask.reverse 0 (wrapper fn 0 mask.length).term, 0⟩
+  else .error .badMask
+
+def eraseAtLevels (env : KEnv) (mask : Mask) (entry : KName) (us : List KLevel) :
+    Except EraseError AnfModule :=
+  if checkRules env then
+    match resolveAt env (rewritten env) (env.decls.length + 2) entry us with
+    | .ok fn => compileSource mask fn
+    | .error why => .error why
+  else .error .unverifiedCsimp
+
+def eraseCicToAnf (env : KEnv) (mask : List Bool) (entry : KName) :
+    Except EraseError AnfModule := eraseAtLevels env mask entry []
+
+theorem erase_spec {env : KEnv} {mask : Mask} {entry : KName} {us : List KLevel}
+    {m : AnfModule} (h : eraseAtLevels env mask entry us = .ok m) :
+    VerifiedCsimpEnv env ∧ ∃ fn rest,
+      decode env (.const entry us) = .ok fn ∧ fn.mask = mask ++ rest ∧
+      m = ⟨emit mask.reverse 0 (wrapper fn 0 mask.length).term, 0⟩ := by
+  unfold eraseAtLevels at h
+  split at h
+  next hc =>
+    rw [rewritten_sound hc] at h
+    refine ⟨checkRules_sound hc, ?_⟩
+    split at h
+    next fn hf =>
+      unfold compileSource at h
+      split at h
+      next hm =>
+        cases h
+        refine ⟨fn, fn.mask.drop mask.length, hf, ?_, rfl⟩
+        exact (List.take_append_drop mask.length fn.mask).symm.trans
+          (congrArg (· ++ fn.mask.drop mask.length) (eq_of_beq hm))
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
+#trjitt_verify_axioms erase_spec
+
+theorem ports_count (mask : Mask) : (ports mask).length = mask.count false := by
+  induction mask with
+  | nil => rfl
+  | cons z mask ih => cases z <;> simp [ports, ih]
+
+theorem emit_arity (t : Term) (mask : Mask) (i : Nat) :
+    ∃ d, (emit mask i t).head? = some d ∧ d.params.length = mask.count false := by
+  cases t <;> refine ⟨_, rfl, ?_⟩ <;> simp [worker, ports_count]
+
+/-- In particular no erased input occupies a parameter slot, independently
+of whether the caller or the callee terminates. -/
+theorem erased_entry_arity {env : KEnv} {mask : Mask} {entry : KName} {us : List KLevel}
+    {m : AnfModule} (h : eraseAtLevels env mask entry us = .ok m) :
+    ∃ d, m.funcs[m.entryFunc]? = some d ∧ d.params.length = mask.count false := by
+  obtain ⟨_, fn, _, _, _, rfl⟩ := erase_spec h
+  obtain ⟨d, hd, len⟩ := emit_arity (wrapper fn 0 mask.length).term mask.reverse 0
+  refine ⟨d, ?_, by simpa using len⟩
+  rw [← List.head?_drop]
+  exact hd
+
+#trjitt_verify_axioms ports_count
+#trjitt_verify_axioms emit_arity
+#trjitt_verify_axioms erased_entry_arity
+
+/-! ## Concrete arguments and the entry calling convention -/
+
+theorem reduce_mono {t : Term} {n : Nat} (h : reduce k ρ t = some v) (le : k ≤ n) :
+    reduce n ρ t = some v := by
+  induction k generalizing ρ t v n with
+  | zero => contradiction
+  | succ k ih =>
+    cases n with
+    | zero => omega
+    | succ n =>
+      have hn : k ≤ n := by omega
+      cases t with
+      | var | word | lam | erased | prim | pack | stuck => exact h
+      | delta b =>
+        rw [reduce] at h ⊢
+        exact ih h hn
+      | app z f a =>
+        obtain ⟨b, σ, x, hf, hx, hb⟩ := app_inv h
+        rw [reduce]
+        cases z with
+        | true =>
+          cases hx
+          simp [ih hf hn, ih hb hn]
+        | false =>
+          have ha : reduce k ρ a = some x := hx
+          simp [ih hf hn, ih ha hn, ih hb hn]
+      | proj i obj =>
+        obtain ⟨tag, np, fs, ho, hv⟩ := proj_inv h
+        rw [reduce]
+        simp [ih ho hn, hv]
+      | split i tag ar yes no =>
+        obtain ⟨c, np, fs, hv, hb⟩ := split_inv h
+        rw [reduce]
+        simpa [hv] using ih hb hn
+      | mkQ a =>
+        rw [reduce] at h ⊢
+        obtain ⟨w, hw, rfl⟩ := Option.map_eq_some_iff.mp h
+        rw [ih hw hn]; rfl
+      | rep q =>
+        rw [reduce]
+        simp [ih (rep_inv h) hn]
+
+theorem reduce_unique {t : Term} {w : CicVal} {n : Nat}
+    (h : reduce k ρ t = some v) (h' : reduce n ρ t = some w) : v = w := by
+  exact Option.some.inj ((reduce_mono h (Nat.le_max_left k n)).symm.trans
+    (reduce_mono h' (Nat.le_max_right k n)))
+
+/-- Ground data carry neither a target address nor a target execution proof. -/
+inductive Datum where
+  | word (n : UInt64)
+  | data (tag : UInt16) (params : Nat) (fields : List Datum)
+  | quot (rep : Datum)
+  deriving Repr
+
+def Datum.source : Datum → CicVal
+  | .word x => .scalar x
+  | .quot a => .quotMk a.source
+  | .data c np fs => .indCtor c np (fs.map Datum.source)
+
+def Datum.target : Datum → PureVal
+  | .word x => .scalar x
+  | .quot a => a.target
+  | .data c _ fs => if fs.isEmpty then .scalar c.toUInt64 else .ctor c (fs.map Datum.target)
+
+mutual
+theorem Datum.related (d : Datum) : Related ds d.source d.target := by
+  cases d with
+  | word x => rw [source, target]; exact .scalar x
+  | quot a => rw [source, target]; exact .quot (Datum.related a)
+  | data c np fs =>
+    rw [source, target]
+    have h := Datum.fields_related fs
+    cases fs with
+    | nil => exact .enum c np
+    | cons a as' => exact .box h
+termination_by structural d
+
+theorem Datum.fields_related (fs : List Datum) :
+    Fields ds (fs.map Datum.source) (fs.map Datum.target) := by
+  cases fs with
+  | nil => exact .nil
+  | cons a as' => exact .cons (Datum.related a) (Datum.fields_related as')
+termination_by structural fs
+end
+
+/-- A vector of actual kernel expressions in application order. A live actual
+can be any closed computation producing the given datum, with its own fuel.
+Zero arguments need neither a target value nor evaluation of their proof. -/
+inductive Inputs (env : KEnv) : List KExpr → Mask → List CicVal → List PureVal → Prop where
+  | nil : Inputs env [] [] [] []
+  | skip {es ms ρ ps} (a : KExpr) : Inputs env es ms ρ ps →
+      Inputs env (es ++ [a]) (ms ++ [true]) (.erasedTypeOrProp :: ρ) ps
+  | live {es ms ρ ps} (a : KExpr) (d : Datum) (fuel : Nat) : Inputs env es ms ρ ps →
+      evalCic fuel env [] a = some d.source →
+      Inputs env (es ++ [a]) (ms ++ [false]) (d.source :: ρ) (ps ++ [d.target])
+
+variable {env : KEnv} {es : List KExpr} {ms : Mask}
+
+theorem Inputs.frame (h : Inputs env es ms ρ vs) : Frame ds ms.reverse ρ vs := by
+  induction h with
+  | nil => exact .nil
+  | skip _ _ ih => simpa using Frame.skip ih
+  | live _ d _ _ _ ih => simpa using Frame.push ih (Datum.related d)
+
+theorem decode_app {f a : KExpr} {r : Source} (h : decode env (.app f a) = .ok r) :
+    ∃ fn arg, decode env f = .ok fn ∧ decode env a = .ok arg ∧ r = fn.call arg := by
+  change (do
+    let fn ← decode env f
+    let arg ← decode env a
+    pure (fn.call arg) : Except EraseError Source) = .ok r at h
+  cases hf : decode env f <;> cases ha : decode env a <;> rw [hf, ha] at h <;>
+    first | contradiction | cases h; exact ⟨_, _, rfl, rfl, rfl⟩
+
+theorem mkApps_snoc (e a : KExpr) (es : List KExpr) :
+    e.mkApps (es ++ [a]) = .app (e.mkApps es) a := by
+  simp [KExpr.mkApps]
+
+theorem Inputs.wrap {e : KExpr} {fn g : Source} {rest : Mask}
+    (inputs : Inputs env es ms ρ vs)
+    (hd : decode env e = .ok fn) (hm : fn.mask = ms ++ rest)
+    (hg : decode env (e.mkApps es) = .ok g) (pre : List CicVal) :
+    g.mask = rest ∧ (wrapper fn pre.length ms.length).mask = rest ∧
+    ∀ fuel v, reduce fuel [] g.term = some v →
+      reduce (fuel+1) (pre ++ ρ) (wrapper fn pre.length ms.length).term = some v := by
+  induction inputs generalizing g pre rest with
+  | nil =>
+    change decode env e = .ok g at hg
+    rw [hd] at hg
+    cases hg
+    exact ⟨hm, hm, fun _ _ h => h⟩
+  | @skip es ms ρ ps a prev ih =>
+    rw [mkApps_snoc] at hg
+    obtain ⟨f, x, hf, _, rfl⟩ := decode_app hg
+    obtain ⟨h1, h2, sim⟩ := ih (rest := true :: rest) (by simpa using hm) hf
+      (pre ++ [.erasedTypeOrProp])
+    simp only [List.length_append, List.length_singleton, List.append_assoc, List.singleton_append]
+      at h2 sim
+    simp only [List.length_append, List.length_singleton, wrapper, Source.call, h1, h2,
+      List.drop_succ_cons, List.drop_zero, List.headD_cons, eq_self, true_and]
+    intro fuel v ev
+    cases fuel with
+    | zero => contradiction
+    | succ fuel =>
+      obtain ⟨b, σ, y, he, hx, hb⟩ := app_inv ev
+      cases hx
+      rw [reduce]
+      simp [sim _ _ he, reduce_mono hb (Nat.le_succ _)]
+  | @live es ms ρ ps a d k prev ha ih =>
+    rw [mkApps_snoc] at hg
+    obtain ⟨f, x, hf, hx, rfl⟩ := decode_app hg
+    obtain ⟨h1, h2, sim⟩ := ih (rest := false :: rest) (by simpa using hm) hf
+      (pre ++ [d.source])
+    simp only [List.length_append, List.length_singleton, List.append_assoc, List.singleton_append]
+      at h2 sim
+    simp only [List.length_append, List.length_singleton, wrapper, Source.call, h1, h2,
+      List.drop_succ_cons, List.drop_zero, List.headD_cons, eq_self, true_and]
+    intro fuel v ev
+    cases fuel with
+    | zero => contradiction
+    | succ fuel =>
+      obtain ⟨b, σ, y, he, hy, hb⟩ := app_inv ev
+      unfold evalCic at ha
+      rw [hx] at ha
+      have eq : y = d.source := reduce_unique (t := x.term) (k := fuel) (n := k) (ρ := []) hy ha
+      subst y
+      rw [reduce]
+      have hv : reduce (fuel+1) (pre ++ d.source :: ρ) (.var pre.length) = some d.source := by
+        rw [reduce]; simp
+      simp [sim _ _ he, hv, reduce_mono hb (Nat.le_succ _)]
+
+#trjitt_verify_axioms reduce_unique
+#trjitt_verify_axioms Datum.fields_related
+#trjitt_verify_axioms Inputs.frame
+#trjitt_verify_axioms decode_app
+#trjitt_verify_axioms mkApps_snoc
+#trjitt_verify_axioms reduce_mono
+#trjitt_verify_axioms Datum.related
+#trjitt_verify_axioms Inputs.wrap
+
+/-! ## Inhabited kernel environments and mutations -/
+
+namespace Examples
+
+def nat : KExpr := .const (.mkSimple "Nat") []
+def num (n : Nat) : KExpr := .lit (.natVal n)
+def one : KLevel := .succ .zero
+def u : KName := .mkSimple "u"
+def U : KLevel := .param u
+def typeU : KExpr := .sort (.succ U)
+def lam (ty b : KExpr) : KExpr := .lam .anonymous ty b
+def piE (ty b : KExpr) : KExpr := .forallE .anonymous ty b
+def constE (n : KName) : KExpr := .const n []
+def pairName : KName := .mkSimple "Pair"
+def pair : KExpr := constE pairName
+def pairMk : KName := .mkStr2 "Pair" "mk"
+def pairBlock : KDecl :=
+  .indBlock [⟨pairName, [], .sort one, [pairName], [pairMk], 0, 0, false, 0⟩]
+    [⟨pairMk, [], piE nat (piE nat pair), pairName, 0, 0, 2⟩] []
+
+def optionName : KName := .mkSimple "Option"
+def noneName : KName := .mkStr2 "Option" "none"
+def someName : KName := .mkStr2 "Option" "some"
+def opt (l : KLevel) (a : KExpr) : KExpr := .app (.const optionName [l]) a
+def optionBlock : KDecl :=
+  .indBlock [⟨optionName, [u], piE typeU typeU, [optionName],
+    [noneName, someName], 1, 0, false, 0⟩]
+    [⟨noneName, [u], piE typeU (opt U (.bvar 0)), optionName, 0, 1, 0⟩,
+     ⟨someName, [u], piE typeU (piE (.bvar 0) (opt U (.bvar 1))), optionName, 1, 1, 1⟩] []
+
+def truth : KExpr := constE (.mkSimple "True")
+def trivialProof : KExpr := constE (.mkStr2 "True" "intro")
+def trueBlock : KDecl :=
+  let n := KName.mkSimple "True"
+  let c := KName.mkStr2 "True" "intro"
+  .indBlock [⟨n, [], .sort .zero, [n], [c], 0, 0, false, 0⟩]
+    [⟨c, [], truth, n, 0, 0, 0⟩] []
+
+def original : KName := .mkSimple "applyPoly"
+def optimized : KName := .mkSimple "applyPolyFast"
+def proofName : KName := .mkSimple "applyPoly_eq"
+def rule : KCsimpRule := ⟨original, optimized, proofName⟩
+
+/-- (α : Type u) → (α → Nat) → α → Nat. The two binders use different names. -/
+def polyTy : KExpr := piE typeU (piE (piE (.bvar 0) nat) (piE (.bvar 1) nat))
+def polyBody (x : KName) : KExpr :=
+  lam typeU (lam (piE (.bvar 0) nat) (.lam x (.bvar 1) (.app (.bvar 1) (.bvar 0))))
+def lhs : KExpr := .const original [U]
+def rhs : KExpr := .const optimized [U]
+def eqLevel : KLevel := .succ (.succ U)
+def theoremTy : KExpr := bareEq eqLevel polyTy lhs rhs
+
+def polyDecls : List KDecl :=
+  [.defn original [u] polyTy (polyBody (.mkSimple "x")),
+   .defn optimized [u] polyTy (polyBody (.mkSimple "y")),
+   .thm proofName [u] theoremTy (reflTerm eqLevel polyTy lhs)]
+
+def addPair : KExpr :=
+  lam pair (KExpr.mkApps (constE (.mkStr2 "Nat" "add"))
+    [.proj pairName 0 (.bvar 0), .proj pairName 1 (.bvar 0)])
+
+def choosePair (x : KExpr) : KExpr :=
+  let boxed := KExpr.mkApps (constE pairMk) [x, num 10]
+  let major := KExpr.mkApps (.const someName [.zero]) [pair, boxed]
+  let onSome := KExpr.mkApps (.const original [.zero]) [pair, addPair]
+  KExpr.mkApps (.const (.mkStr2 "Option" "casesOn") [one, .zero])
+    [pair, lam (opt .zero pair) nat, major, num 0, onSome]
+
+/-- Quotient by equality. The respectfulness proof is λ x y h, h. -/
+def liftId (x : KExpr) : KExpr :=
+  let r := KExpr.app (.const (.mkSimple "Eq") [one]) nat
+  let q := KExpr.mkApps (.const (.mkStr2 "Quot" "mk") [one]) [nat, r, x]
+  let h := lam nat (lam nat (lam (KExpr.mkApps r [.bvar 1, .bvar 0]) (.bvar 0)))
+  KExpr.mkApps (.const (.mkStr2 "Quot" "lift") [one, one])
+    [nat, r, nat, lam nat (.bvar 0), h, q]
+
+def mainName : KName := .mkSimple "exampleMain"
+def mainDecl : KDecl :=
+  .defn mainName [] (piE (.sort .zero) (piE (.bvar 0) (piE nat nat)))
+    (lam (.sort .zero) (lam (.bvar 0) (lam nat
+      (.letE .anonymous (.bvar 2) (.bvar 1) (liftId (choosePair (.bvar 1)))))))
+
+def multi : KEnv :=
+  ⟨[trueBlock, pairBlock, optionBlock] ++ polyDecls ++ [mainDecl], [rule]⟩
+
+def actuals : List KExpr := [truth, trivialProof, num 42]
+def erasedMask : Mask := [true, true, false]
+def application : KExpr := (constE mainName).mkApps actuals
+
+def pairEntry : KName := .mkSimple "partialPair"
+def partialPair : KEnv :=
+  let applyTen := lam (piE nat pair) (.app (.bvar 0) (num 10))
+  let pap := KExpr.app (constE pairMk) (num 42)
+  ⟨[pairBlock, .defn pairEntry [] pair (.app applyTen pap)], []⟩
+
+def wordEntry : KName := .mkSimple "wordSub"
+def word (x : Nat) := KExpr.app (constE (.mkStr2 "UInt64" "ofNat")) (num x)
+def wrapping : KEnv :=
+  ⟨[.defn wordEntry [] (constE (.mkSimple "UInt64"))
+    (KExpr.mkApps (constE (.mkStr2 "UInt64" "sub")) [word 0, word 1])], []⟩
+
+def runCompiled (fuel : Nat) (env : KEnv) (mask : Mask) (entry : KName)
+    (args : List PureVal) : Option PureVal := do
+  let m ← (eraseCicToAnf env mask entry).toOption
+  evalPureModule fuel m args
+
+theorem multi_wf : CicEnvWf multi :=
+  ⟨by decide, checkRules_sound rfl⟩
+
+theorem multi_inputs : Inputs multi actuals erasedMask
+    [.scalar 42, .erasedTypeOrProp, .erasedTypeOrProp] [.scalar 42] := by
+  simpa [Datum.source, Datum.target, actuals, erasedMask] using
+    Inputs.live (env := multi) (num 42) (.word 42) 2
+      (.skip trivialProof (.skip truth .nil)) (by rw [Datum.source]; rfl)
+
+theorem multi_redirect : redirect multi original = optimized := rfl
+
+theorem multi_source : evalCic 48 multi [] application = some (.scalar 52) := rfl
+
+theorem partial_ctor_source :
+    evalCic 20 partialPair [] (constE pairEntry) =
+      some (.indCtor 0 0 [.scalar 42, .scalar 10]) := rfl
+
+theorem wrapping_source :
+    evalCic 16 wrapping [] (constE wordEntry) = some (.scalar 0xFFFFFFFFFFFFFFFF) := rfl
+
+set_option maxRecDepth 8000 in
+theorem partial_ctor_target :
+    runCompiled 64 partialPair [] pairEntry [] = some (.ctor 0 [.scalar 42, .scalar 10]) := rfl
+
+set_option maxRecDepth 8000 in
+theorem wrapping_target :
+    runCompiled 64 wrapping [] wordEntry [] = some (.scalar 0xFFFFFFFFFFFFFFFF) := rfl
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 2000000 in
+theorem multi_target : runCompiled 192 multi erasedMask mainName [.scalar 42] =
+    some (.scalar 52) := rfl
+
+#trjitt_verify_axioms multi_wf
+#trjitt_verify_axioms multi_inputs
+#trjitt_verify_axioms multi_redirect
+#trjitt_verify_axioms multi_source
+#trjitt_verify_axioms partial_ctor_source
+#trjitt_verify_axioms wrapping_source
+#trjitt_verify_axioms partial_ctor_target
+#trjitt_verify_axioms wrapping_target
+#trjitt_verify_axioms multi_target
+
+/-! ### Dense projection, a captured closure and a recursive exported recursor -/
+
+def stamp : KName := .mkSimple "Stamp"
+def stamped : KName := .mkStr2 "Stamp" "mk"
+def stampEntry : KName := .mkSimple "readStamp"
+def aliasName : KName := .mkSimple "Precondition"
+def stampTy : KExpr := piE (.sort .zero) (piE (.bvar 0) (piE nat nat))
+
+/-- The function stored after the proof captures the enclosing let-bound x.
+Its own first two parameters are erased at the indirect call. -/
+def stampEnv : KEnv :=
+  let decl := KDecl.indBlock
+    [⟨stamp, [], .sort one, [stamp], [stamped], 0, 0, false, 0⟩]
+    [⟨stamped, [], piE (constE aliasName) (piE stampTy (constE stamp)), stamp, 0, 0, 2⟩] []
+  let fn := lam (.sort .zero) (lam (.bvar 0) (lam nat
+    (KExpr.mkApps (constE (.mkStr2 "Nat" "add")) [.bvar 0, .bvar 3])))
+  let obj := KExpr.mkApps (constE stamped) [trivialProof, fn]
+  let get := KExpr.mkApps (.proj stamp 1 obj) [truth, trivialProof, num 1]
+  ⟨[trueBlock, .defn aliasName [] (.sort .zero) truth, decl,
+    .defn stampEntry [] nat (.letE .anonymous nat (num 41) get)], []⟩
+
+theorem stamp_projection :
+    evalCic 32 stampEnv [] (constE stampEntry) = some (.scalar 42) ∧
+    runCompiled 96 stampEnv [] stampEntry [] = some (.scalar 42) := ⟨rfl, rfl⟩
+
+def chain : KName := .mkSimple "Chain"
+def stop : KName := .mkStr2 "Chain" "stop"
+def more : KName := .mkStr2 "Chain" "more"
+def foldName : KName := .mkStr2 "Chain" "rec"
+def countName : KName := .mkSimple "countFromFive"
+
+/-- Exported equations for a unary inductive. The successor rule makes a
+recursive call on its field before passing the result to the step minor. -/
+def chainRec : KRecVal :=
+  let ty := constE chain
+  let mot := piE ty (.sort U)
+  let base := KExpr.app (.bvar 0) (constE stop)
+  let step := piE ty (piE (.app (.bvar 2) (.bvar 0))
+    (.app (.bvar 3) (.app (constE more) (.bvar 1))))
+  let recTy := piE mot (piE base (piE step (piE ty (.app (.bvar 3) (.bvar 0)))))
+  let call := KExpr.mkApps (.const foldName [U]) [.bvar 3, .bvar 2, .bvar 1, .bvar 0]
+  let onStop := lam mot (lam base (lam step (.bvar 1)))
+  let onMore := lam mot (lam base (lam step (lam ty (.app (.app (.bvar 1) (.bvar 0)) call))))
+  ⟨foldName, [u], recTy, [chain], 0, 0, 1, 2,
+    [⟨stop, 0, onStop⟩, ⟨more, 1, onMore⟩], false⟩
+
+def chainEnv : KEnv :=
+  let ty := constE chain
+  let block := KDecl.indBlock [⟨chain, [], .sort one, [chain], [stop, more], 0, 0, true, 0⟩]
+    [⟨stop, [], ty, chain, 0, 0, 0⟩, ⟨more, [], piE ty ty, chain, 1, 0, 1⟩] [chainRec]
+  let inc := lam ty (lam nat (KExpr.mkApps (constE (.mkStr2 "Nat" "add")) [num 1, .bvar 0]))
+  let fold := KExpr.mkApps (.const foldName [one]) [lam ty nat, num 5, inc]
+  ⟨[block, .defn countName [] (piE ty nat) fold], []⟩
+
+def two : KExpr := .app (constE more) (.app (constE more) (constE stop))
+def twoData : Datum := .data 1 0 [.data 1 0 [.data 0 0 []]]
+
+theorem chain_input : Inputs chainEnv [two] [false] [twoData.source] [twoData.target] :=
+  .live two twoData 12 .nil (by simp [twoData, Datum.source]; rfl)
+
+set_option maxRecDepth 16384 in
+theorem chain_source :
+    evalCic 80 chainEnv [] (.app (constE countName) two) = some (.scalar 7) := rfl
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 2000000 in
+theorem chain_target :
+    runCompiled 240 chainEnv [false] countName [.ctor 1 [.ctor 1 [.scalar 0]]] =
+      some (.scalar 7) := rfl
+
+#trjitt_verify_axioms stamp_projection
+#trjitt_verify_axioms chain_input
+#trjitt_verify_axioms chain_source
+#trjitt_verify_axioms chain_target
+
+/-- Inspect the unsaturated value before any subsequent indirect call. -/
+theorem partial_ctor_is_pap :
+    let e := KExpr.app (constE pairMk) (num 42)
+    let ctx : KEnv := ⟨[pairBlock, .defn pairEntry [] (piE nat pair) e], []⟩
+    (match evalCic 12 ctx [] (constE pairEntry), runCompiled 48 ctx [] pairEntry [] with
+    | some (.closure false _ [.scalar 42]), some (.pap _ 2 [.scalar 42]) => true
+    | _, _ => false) = true := rfl
+
+/-- The same input words have different subtraction semantics at different
+types. A bounded Nat overflow is outside the source domain. -/
+theorem nat_bounds :
+    evalCic 12 {} [] (KExpr.mkApps (constE (.mkStr2 "Nat" "sub")) [num 0, num 1]) =
+      some (.scalar 0) ∧
+    evalCic 12 {} [] (.app (constE (.mkStr2 "Nat" "succ")) (num 0xFFFFFFFFFFFFFFFF)) =
+      none := ⟨rfl, rfl⟩
+
+/-- The returned function accepts the second operand after the first
+application has completed. The multiplication wraps before the addition. -/
+def overEntry : KName := .mkSimple "over"
+def overEnv : KEnv :=
+  let ty := constE (.mkSimple "UInt64")
+  let add := constE (.mkStr2 "UInt64" "add")
+  let mul := constE (.mkStr2 "UInt64" "mul")
+  let factory := lam ty (.app add (.app (.app mul (.bvar 0)) (word 2)))
+  ⟨[.defn overEntry [] ty (KExpr.mkApps factory [word 0xFFFFFFFFFFFFFFFF, word 7])], []⟩
+
+theorem over_application :
+    evalCic 24 overEnv [] (constE overEntry) = some (.scalar 5) ∧
+    runCompiled 96 overEnv [] overEntry [] = some (.scalar 5) := ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms partial_ctor_is_pap
+#trjitt_verify_axioms nat_bounds
+#trjitt_verify_axioms over_application
+
+def badRule : KCsimpRule := ⟨.mkSimple "f", .mkSimple "g", .mkSimple "bad"⟩
+def f : KExpr := constE badRule.srcConst
+def g : KExpr := constE badRule.targetConst
+def funEq : KExpr := bareEq one (piE nat nat) f g
+
+def withEquality (prop proof : KExpr) : KEnv :=
+  ⟨[.defn badRule.srcConst [] (piE nat nat)
+      (lam nat (KExpr.mkApps (constE (.mkStr2 "Nat" "add")) [.bvar 0, num 1])),
+    .defn badRule.targetConst [] (piE nat nat) (lam nat (num 1)),
+    .thm badRule.proofThm [] prop proof], [badRule]⟩
+
+def pointwise : KEnv :=
+  withEquality (bareEq one nat (.app f (num 0)) (.app g (num 0)))
+    (reflTerm one nat (.app f (num 0)))
+
+def guarded : KEnv :=
+  let bot := constE (.mkSimple "False")
+  withEquality (piE bot funEq) (lam bot (KExpr.mkApps
+    (.const (.mkStr2 "False" "elim") [.zero]) [funEq, .bvar 0]))
+
+/-- #tooth. The true equation at zero says nothing about the value at 99. -/
+theorem tooth_pointwise :
+    evalCic 16 pointwise [] (.app f (num 99)) = some (.scalar 100) ∧
+    evalCic 16 pointwise [] (.app g (num 99)) = some (.scalar 1) ∧
+    bareWitness pointwise badRule = false ∧
+    eraseCicToAnf pointwise [false] badRule.srcConst = .error .unverifiedCsimp :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- #tooth. Do not descend through a hypothesis to find an equality. -/
+theorem tooth_guarded :
+    bareWitness guarded badRule = false ∧
+    eraseCicToAnf guarded [false] badRule.srcConst = .error .unverifiedCsimp := ⟨rfl, rfl⟩
+
+/-- Even a fabricated reflexivity proof of the right shape fails if the
+two definitions do not agree. -/
+theorem tooth_forged :
+    let env := withEquality funEq (reflTerm one (piE nat nat) f)
+    bareWitness env badRule = true ∧ checkBareCsimpDefEq env badRule = false := ⟨rfl, rfl⟩
+
+def forbidden : KName := .mkSimple "forbidden"
+
+/-- #tooth. Choice is detected behind an ordinary definition. -/
+theorem tooth_choice :
+    eraseCicToAnf ⟨[.defn forbidden [] nat (constE (.mkStr2 "Classical" "choice"))], []⟩
+      [] forbidden = .error .choice := rfl
+
+/-- #tooth. An axiom cannot masquerade as a primitive by borrowing its name. -/
+theorem tooth_axiom :
+    let n := KName.mkStr2 "UInt64" "sub"
+    eraseCicToAnf ⟨[.axiomDecl n [] nat], []⟩ [] n = .error (.axiomDecl n) := rfl
+
+theorem tooth_opaque :
+    eraseCicToAnf ⟨[.opaqueDecl forbidden [] nat (some (num 1))], []⟩ [] forbidden =
+      .error (.opaqueDecl forbidden) := rfl
+
+theorem tooth_extern :
+    eraseCicToAnf ⟨[.defn forbidden [] nat (num 1) (some "unchecked")], []⟩ [] forbidden =
+      .error (.unverifiedExtern forbidden "unchecked") := rfl
+
+theorem tooth_wrong_mask :
+    eraseCicToAnf multi [true, true, true] mainName = .error .badMask := rfl
+
+#trjitt_verify_axioms tooth_pointwise
+#trjitt_verify_axioms tooth_guarded
+#trjitt_verify_axioms tooth_forged
+#trjitt_verify_axioms tooth_choice
+#trjitt_verify_axioms tooth_axiom
+#trjitt_verify_axioms tooth_opaque
+#trjitt_verify_axioms tooth_extern
+#trjitt_verify_axioms tooth_wrong_mask
+
+end Examples
+
+/-! ## Simulation at the exported entry point -/
+
+/-- A compile success entails semantic validity of every substitution.
+The result relation records the actual emitted function table, even when
+the result contains higher-order functions. The bound allows one extra
+source step for the wrapper's transition to the closed entry environment. -/
+theorem cic_erasure_simulation_at_levels {entry : KName} {us : List KLevel}
+    {m : AnfModule} {fuel n : Nat}
+    (args : Inputs env es ms ρ vs)
+    (compiled : eraseAtLevels env ms entry us = .ok m)
+    (ev : evalCic fuel env [] (KExpr.mkApps (.const entry us) es) = some v)
+    (enough : 6 * (fuel + 1) ≤ n) :
+    VerifiedCsimpEnv env ∧ ∃ p, evalPureModule n m vs = some p ∧ Related m.funcs v p := by
+  obtain ⟨valid, fn, rest, hd, hm, rfl⟩ := erase_spec compiled
+  refine ⟨valid, ?_⟩
+  unfold evalCic at ev
+  cases hg : decode env (KExpr.mkApps (.const entry us) es) with
+  | error why => rw [hg] at ev; contradiction
+  | ok g =>
+    rw [hg] at ev
+    have h := (args.wrap hd hm hg []).2.2 fuel v ev
+    let ds := emit ms.reverse 0 (wrapper fn 0 ms.length).term
+    have loc : Located ds 0 ds := ⟨[], by simp⟩
+    obtain ⟨p, hp, run⟩ := simulate h (args.frame (ds := ds)) loc enough
+    exact ⟨p, run, hp⟩
+
+/-- Forward simulation for concrete calls. This includes all well-formed
+environments. No external validity hypothesis for csimp is required. -/
+theorem cic_erasure_simulation_sound {entry : KName} {m : AnfModule} {fuel : Nat}
+    (args : Inputs env es ms ρ vs)
+    (compiled : eraseCicToAnf env ms entry = .ok m)
+    (ev : evalCic fuel env [] (KExpr.mkApps (.const entry []) es) = some v) :
+    ∃ anfFuel p, evalPureModule anfFuel m vs = some p ∧ ErasureRel v p := by
+  obtain ⟨_, p, run, rel⟩ := cic_erasure_simulation_at_levels args compiled ev (Nat.le_refl _)
+  exact ⟨_, p, run, m.funcs, rel⟩
+
+#trjitt_verify_axioms cic_erasure_simulation_at_levels
+#trjitt_verify_axioms cic_erasure_simulation_sound
+
+namespace Examples
+
+/-- All premises of the universal statement realized simultaneously. -/
+theorem multi_simulation :
+    CicEnvWf multi ∧ ∃ m, eraseCicToAnf multi erasedMask mainName = .ok m ∧
+      ∃ n p, evalPureModule n m [.scalar 42] = some p ∧ ErasureRel (.scalar 52) p := by
+  refine ⟨multi_wf, ?_⟩
+  cases h : eraseCicToAnf multi erasedMask mainName with
+  | error why =>
+    have he := multi_target
+    unfold runCompiled at he
+    rw [h] at he
+    contradiction
+  | ok m =>
+    exact ⟨m, rfl, cic_erasure_simulation_sound multi_inputs h multi_source⟩
+
+#trjitt_verify_axioms multi_simulation
+
+end Examples
+end Sinter.Frontend.CicErasureSim

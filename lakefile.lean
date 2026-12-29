@@ -24,16 +24,22 @@ lean_lib «Specs» where
 lean_lib «Arm» where
 lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
-lean_lib «Mach» where
+lean_lib «Sinter» where
 
-lean_exe «mach-emit-step1» where
-  root := `Mach.Bootstrap.EmitStep1
+lean_exe «sinter-emit-sbpf» where
+  root := `Sinter.Bootstrap.EmitSbpf
 
-lean_exe «mach-emit-step2» where
-  root := `Mach.Bootstrap.EmitStep2
+lean_exe «sinter-emit-wasm» where
+  root := `Sinter.Bootstrap.EmitWasm
 
-lean_exe «mach-emit-step3» where
-  root := `Mach.Bootstrap.EmitStep3
+lean_exe «sinter-emit-perceus» where
+  root := `Sinter.Bootstrap.EmitPerceus
+
+lean_exe «sinter-emit-incin» where
+  root := `Sinter.Runtime.IncineratorRuntime
+
+lean_exe «sinter-emit-incin-fast» where
+  root := `Sinter.Runtime.IncineratorFastInline
 
 @[default_target]
 lean_exe «trjitt» where

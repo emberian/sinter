@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """
 Step 2 Deterministic & Random WebAssembly 2.0 (`wasm32` + `simd128` + `tail-call`)
-Generator & 10,000+ Module Differential Fuzz Harness against `wasmtime` / `mach-emit-step2`.
+Generator & 10,000+ Module Differential Fuzz Harness against `wasmtime` / `sinter-emit-wasm`.
 
 Covers:
   1. Spec edge cases:
@@ -15,7 +15,7 @@ Covers:
      - Tail calls (`return_call` `0x12`) running 50,000+ iterations in O(1) stack depth
      - Linear memory loads/stores (in-bounds masked reads/writes + out-of-bounds traps)
   2. Negative malformed `.wasm` `#tooth` cases (bad magic, type mismatch, invalid `br` depth,
-     out-of-range local/func index) that BOTH `Mach.Frontend.Wasm` and `wasmtime` must reject.
+     out-of-range local/func index) that BOTH `Sinter.Frontend.Wasm` and `wasmtime` must reject.
   3. Seeded random well-typed `.wasm` program synthesis (`--count 10000 --seed 42`).
 """
 

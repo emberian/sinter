@@ -8,10 +8,10 @@ build/
 *.o
 *.bin
 *.out
-step1-artifacts/
-step2-artifacts/
-step3-artifacts/
-step4-artifacts/
-Mach/Bootstrap/Step1Cert.lean
-Mach/Bootstrap/Step2Cert.lean
-Mach/Bootstrap/Step3Cert.lean
+sbpf-artifacts/
+wasm-artifacts/
+perceus-artifacts/
+vat-artifacts/
+Sinter/Bootstrap/SbpfCert.lean
+Sinter/Bootstrap/WasmCert.lean
+Sinter/Bootstrap/PerceusCert.lean
