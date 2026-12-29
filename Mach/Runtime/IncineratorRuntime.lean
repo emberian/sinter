@@ -146,7 +146,7 @@ theorem reserved_survive (s : Segment) (c : SizeClass)
 
 Metadata offsets are byte displacements from the start of view 0. The host
 sets the template (tag and pointer count, initial RC one) before allocation.
-The only branch to the refill return precedes all stores.
+All branches to the refill return precede every store.
 -/
 
 private def types (n : Nat) (tokens : List VReg) : Array ValTy :=
@@ -158,7 +158,9 @@ def allocFast : MachFunc :=
     .sliceLoad .w64 true 4 0 2 1 208, .aluImm .add64 5 0 4, .cmp .ne false 6 4 5,
     .sliceLoad .w64 true 7 0 2 1 192, .aluImm .xor64 8 7 255, .cmp .eq false 9 8 2,
     .alu .or64 10 6 9, .sliceLoad .w64 true 12 0 2 1 200,
-    .aluImm .lshr64 58 12 9, .alu .or64 59 10 58, .brCond 59 4 0 0 1 0 0 1]
+    -- Only the low eight summary bits describe allocation words.
+    .aluImm .lshr64 61 7 8, .alu .or64 62 10 61,
+    .aluImm .lshr64 58 12 9, .alu .or64 59 62 58, .brCond 59 4 0 0 1 0 0 1]
   -- Pass (word, available bits) to the common install block.
   let scan : Array MachSlot := #[
     -- The cursor names a slot, so 64 advances to word one, bit zero.
@@ -168,7 +170,9 @@ def allocFast : MachFunc :=
     .brCond 18 3 1 2 2 0 0 11]
   let fallback : Array MachSlot := #[
     .alu .ctz64 20 8 8, .aluImm .shl64 21 20 3,
-    .sliceLoad .w64 true 22 0 21 19 0, .alu .xor64 23 22 3, .br 3 3 2 19]
+    .sliceLoad .w64 true 22 0 21 19 0, .alu .xor64 23 22 3,
+    -- A stale summary can select a full word. Never install from ctz(0).
+    .brCond 23 3 3 2 4 0 0 19]
   let install : Array MachSlot := #[
     .alu .ctz64 27 25 25, .const64 .i64 28 1, .alu .shl64 29 28 27,
     .aluImm .shl64 30 24 3, .sliceLoad .w64 true 31 0 30 26 0,
@@ -186,12 +190,12 @@ def allocFast : MachFunc :=
     .sliceLoad .w64 true 55 0 2 51 224, .sliceStore .w64 56 0 54 55 51 0,
     .ret .i64 54 56]
   MachFunc.ofSlots "sinter_incin_alloc_fast" 1 .i64
-    (types 61 [1,11,19,26,33,37,40,46,51,56,57])
-    #[{ startOp := 0, endOp := 13, paramsOff := 0, paramsCnt := 1, tokParam := 1 },
-      { startOp := 13, endOp := 21, paramsOff := 0, paramsCnt := 0, tokParam := 11 },
-      { startOp := 21, endOp := 26, paramsOff := 0, paramsCnt := 0, tokParam := 19 },
-      { startOp := 26, endOp := 57, paramsOff := 5, paramsCnt := 2, tokParam := 26 },
-      { startOp := 57, endOp := 58, paramsOff := 0, paramsCnt := 0, tokParam := 57 }]
+    (types 63 [1,11,19,26,33,37,40,46,51,56,57])
+    #[{ startOp := 0, endOp := 15, paramsOff := 0, paramsCnt := 1, tokParam := 1 },
+      { startOp := 15, endOp := 23, paramsOff := 0, paramsCnt := 0, tokParam := 11 },
+      { startOp := 23, endOp := 28, paramsOff := 0, paramsCnt := 0, tokParam := 19 },
+      { startOp := 28, endOp := 59, paramsOff := 5, paramsCnt := 2, tokParam := 26 },
+      { startOp := 59, endOp := 60, paramsOff := 0, paramsCnt := 0, tokParam := 57 }]
     (guardOps ++ scan ++ fallback ++ install ++ #[.ret .i64 3 57])
     #[0,13,18,20,23,24,25]
 
@@ -306,6 +310,17 @@ theorem tooth_wrong_class_or_full :
     (invoke { v with bytes := baWriteU64LE v.bytes 192 255 } 0 [1]).map Prod.fst =
       some allOnes := by decide +kernel
 
+/-- #tooth Reject upper bits even if the cursor would find a free slot.
+    Also refuse a stale low byte that directs fallback to a full word. -/
+theorem tooth_corrupt_high_summary_refused :
+    let v := fixture 0
+    let full := baWriteU64LE v.bytes 0 allOnes
+    (invoke { v with bytes := baWriteU64LE full 192 0x1ff } 0 [1]).map Prod.fst =
+      some allOnes ∧
+    (invoke { v with bytes := baWriteU64LE v.bytes 192 0x100 } 0 [1]).map Prod.fst =
+      some allOnes ∧
+    (invoke { v with bytes := full } 0 [1]).map Prod.fst = some allOnes := by decide +kernel
+
 theorem cursor_fallback :
     let v := fixture 0
     let b := baWriteU64LE (baWriteU64LE v.bytes 200 63) 0 0x8000000000000001
@@ -315,6 +330,7 @@ theorem cursor_fallback :
 #trjitt_verify_axioms packed_lifecycle
 #trjitt_verify_axioms black_promotion
 #trjitt_verify_axioms tooth_wrong_class_or_full
+#trjitt_verify_axioms tooth_corrupt_high_summary_refused
 
 private def flip (code : ByteArray) : ByteArray :=
   ByteArray.mk { toList := code.data.toList.set 0 (code.get! 0 ^^^ 1) }
