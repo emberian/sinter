@@ -1,4 +1,4 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Cert.CheckNative
 import Mach.Perceus.RcSound
 import Mach.Vat.MicroVat
@@ -227,27 +227,51 @@ theorem tooth_native_projection :
     linkComponents client (provider 1) = .ok (merge client (provider 1)) ∧
     closeComponent (merge client (provider 0)) = .ok (projIR 0) ∧
     closeComponent (merge client (provider 1)) = .ok (projIR 1) ∧
-    checkNativeModuleX64 (projIR 0) projX.1 projX.2 = true ∧
-    checkNativeModuleX64 (projIR 1) projX.1 projX.2 = true ∧
-    checkNativeModuleArm64 (projIR 0) projA.1 projA.2 = true ∧
-    checkNativeModuleArm64 (projIR 1) projA.1 projA.2 = true ∧
+    checkNativeModuleX64 (projIR 0) projX.1 projX.2 = false ∧
+    checkNativeModuleX64 (projIR 1) projX.1 projX.2 = false ∧
+    checkNativeModuleArm64 (projIR 0) projA.1 projA.2 = false ∧
+    checkNativeModuleArm64 (projIR 1) projA.1 projA.2 = false ∧
     evalModule 2 (projIR 0) [8,9] #[] = some (.returned 8 #[] []) ∧
     evalModule 2 (projIR 1) [8,9] #[] = some (.returned 9 #[] []) :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Even at one fixed ABI input and entry, no function of the checked
-    bytes alone can recover every linked program's return value. -/
+-- With two valid procedures the same image can be entered at either
+-- symbol. The bare byte array does not identify which one the caller chose.
+private def projections (entry : UInt16) : MachModule :=
+  { funcs := #[projection 0, projection 1], entryFunc := entry }
+
+private def bothX := X64.emitModuleX64 (projections 0)
+private def bothA := Arm64.emitModuleArm64 (projections 0)
+
+set_option maxRecDepth 65536 in
+/-- Even at a fixed ABI input, execution requires an entry point. -/
 theorem no_checker_only_execution (observe : ByteArray → UInt64) :
     (∃ m code w y, checkNativeModuleX64 m code w = true ∧
       evalModule 2 m [8,9] #[] = some (.returned y #[] []) ∧ observe code ≠ y) ∧
     (∃ m code w y, checkNativeModuleArm64 m code w = true ∧
       evalModule 2 m [8,9] #[] = some (.returned y #[] []) ∧ observe code ≠ y) := by
-  obtain ⟨_, _, _, _, x, x', a, a', r, r'⟩ := tooth_native_projection
+  have hx : (match bothX with
+      | some (code, w) => checkNativeModuleX64 (projections 0) code w &&
+          checkNativeModuleX64 (projections 1) code w
+      | none => false) = true := rfl
+  have ha : (match bothA with
+      | some (code, w) => checkNativeModuleArm64 (projections 0) code w &&
+          checkNativeModuleArm64 (projections 1) code w
+      | none => false) = true := rfl
+  have r : evalModule 2 (projections 0) [8,9] #[] = some (.returned 8 #[] []) := rfl
+  have r' : evalModule 2 (projections 1) [8,9] #[] = some (.returned 9 #[] []) := rfl
+  obtain ⟨⟨cx, wx⟩, ex⟩ := Option.isSome_iff_exists.mp (show bothX.isSome = true from rfl)
+  obtain ⟨⟨ca, wa⟩, ea⟩ := Option.isSome_iff_exists.mp (show bothA.isSome = true from rfl)
+  rw [ex] at hx
+  rw [ea] at ha
+  simp only [Bool.and_eq_true] at hx ha
+  obtain ⟨x, x'⟩ := hx
+  obtain ⟨a, a'⟩ := ha
   constructor
-  · by_cases h : observe projX.1 = 8
+  · by_cases h : observe cx = 8
     · exact ⟨_, _, _, _, x', r', by rw [h]; decide⟩
     · exact ⟨_, _, _, _, x, r, h⟩
-  · by_cases h : observe projA.1 = 8
+  · by_cases h : observe ca = 8
     · exact ⟨_, _, _, _, a', r', by rw [h]; decide⟩
     · exact ⟨_, _, _, _, a, r, h⟩
 

@@ -1,35 +1,14 @@
-/- SPDX-License-Identifier: Apache-2.0 -/
+/- SPDX-License-Identifier: AGPL-3.0-only -/
 import Mach.Backend.X64
 import Mach.Backend.Arm64
 
 /-!
-# Total In-Kernel Binary Certificate Checker & Soundness Theorems (`Mach.Cert.CheckNative`)
+# Structural certificates for native code
 
-Evicts `leanc`, `clang`, and the external execution of `emitModuleX64` / `emitModuleArm64` from the
-emitted binary's Trusted Computing Base (TCB):
-1. **`checkNativeModuleX64` & `checkNativeModuleArm64`**:
-   Total, structural-`List` linear-time byte stream verifiers (`O(|codeBytes|)` kernel WHNF steps,
-   zero `WellFounded.fix`, zero `USize`, zero `bv_decide`).
-   Verifies:
-   - `checkModuleWf ir` (dominance SSA, `WireQty.one` linear arena tokens, `ShapeGuard` linear
-     token binding, coarse `ObservePt` bounded slack).
-   - `checkAllocNonAliasing fn plan` (no two simultaneously live SSA registers share the same
-     `RegLoc`, and all allocated physical GPRs lie strictly inside the target's allocatable pool —
-     disjoint from `rax,rcx,rdx,rsp,rbp,r15` on x86-64 and `x0,x13..x19,x29,x30,sp` on ARM64!).
-   - Exact byte-stream correspondence (`stripPrefix expected rem = some rem'`) across every
-     procedure prologue, basic-block boundary, instruction template, relaxed/fixed branch
-     displacement, and `ObservePt` side-table native offset (`4`-byte aligned on ARM64).
-2. **`checkNativeModuleX64_sound` & `checkNativeModuleArm64_sound` (`#trjitt_verify_axioms`)**:
-   Whenever `checkNativeModule* ir codeBytes w = true`, `ir` is SSA/linear-token/slack well-formed,
-   every procedure/block/slot slice in `codeBytes` matches the certified `ZellicX86` / `Arm`
-   machine template at its exact byte offset with non-aliasing physical storage, every execution
-   step preserves `ArenaView.wf` (`maskedOff_in_bounds` spatial SFI), every `tailCall` preserves
-   constant stack depth, and every `ObservePt` side-table entry recovers live canonical `MachSSA`
-   state (`recoverObserveState_get_eq`).
-3. **Concrete In-Kernel Certificates + `#tooth` Mutation-Refusal Proofs**:
-   Certifies `sampleTailLoopModule` on **both** x86-64 and AArch64 by pure kernel `rfl` (`0` native
-   axioms, accepted by `con-ron --verified` and `nanoda_bin`), and proves 1-byte mutations to
-   the spatial-SFI mask opcode or branch target are deterministically rejected!
+Recheck IR well-formedness and storage, reconstruct every prologue, slot and
+terminator at its certified offset, then match the complete code and observation
+table. The arena preservation conclusion concerns IR execution. Machine-level
+execution for the scalar fragment is proved in `Mach.Cert.NativeIsaSim`.
 -/
 
 set_option autoImplicit false
@@ -83,28 +62,78 @@ private def noDupLocs : List RegLoc → Bool
   | .erased :: ls => noDupLocs ls
   | l :: ls => !ls.contains l && noDupLocs ls
 
-/-- Verify that every allocated `RegLoc` uses a valid physical GPR `< maxPhys` and that at every
-    basic-block instruction point, all simultaneously live value registers occupy **distinct**
-    physical registers / stack spill slots! -/
-def checkAllocNonAliasing (fn : MachFunc) (plan : AllocPlan) (maxPhys : Nat) (maxSimd : Nat := 16) : Bool :=
-  if plan.locs.size != fn.numRegs.toNat then false else
-  let boundsOk := plan.locs.toList.all fun loc =>
-    match loc with
-    | .physGpr p  => p.toNat < maxPhys
-    | .physSimd p => p.toNat < maxSimd
-    | .spill _    => true
-    | .spill128 _ => true
-    | .erased     => true
-  if !boundsOk then false else
-  -- Walk live sets across every block backward and verify pairwise distinctness of `plan.locOf`
-  let nb := fn.blocks.size
-  let (_, obsLive) := computeLiveIntervals fn
-  let obsOk := obsLive.all fun (_, _, _, regs) => noDupLocs (regs.map plan.locOf)
-  let paramsOk := (List.range nb).all fun bi =>
-    let blk := fn.blocks[bi]!
-    let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
-    noDupLocs (params.map plan.locOf)
-  obsOk && paramsOk
+private abbrev RegSet := List VReg
+
+-- Insert each member once, including when a slot reads an operand twice.
+private def joinRegs (xs ys : RegSet) : RegSet :=
+  ys.foldl (fun acc r => if acc.contains r then acc else r :: acc) xs
+
+private structure Flow where
+  params : RegSet
+  slots : List MachSlot
+  uses : RegSet
+  defs : RegSet
+  succs : List Nat
+
+private def flowOf (fn : MachFunc) (blk : MachBlock) (slots : List MachSlot) : Flow :=
+  let params := (fn.getArgs blk.paramsOff blk.paramsCnt).getD []
+  let (uses, defs) := slots.foldl (init := (([] : RegSet), params)) fun (u,d) sl =>
+    (joinRegs u ((slotUses fn sl).filter fun r => !d.contains r), joinRegs d (slotDefs sl))
+  let succs := match slots.getLast? with
+    | some (.br b ..) => [b.toNat]
+    | some (.brCond _ t _ _ f ..) => [t.toNat, f.toNat]
+    | _ => []
+  ⟨params, slots, uses, defs, succs⟩
+
+private def liveOut (ins : List RegSet) (b : Flow) : RegSet :=
+  b.succs.foldl (fun acc i => joinRegs acc (ins[i]?.getD [])) []
+
+-- Each round propagates along one more CFG edge. A shortest path has fewer
+-- edges than blocks. Fail closed if the sets have not stabilized by then.
+private def solveLive (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
+  | 0, _ => none
+  | fuel + 1, ins =>
+    let next := blocks.map fun b =>
+      joinRegs b.uses ((liveOut ins b).filter fun r => !b.defs.contains r)
+    if (next.zip ins).all (fun (n, old) => n.length == old.length && n.all old.contains)
+    then some ins else solveLive blocks fuel next
+
+/-- The read and write phases are distinct. A result may reuse a dying input,
+    but even an unused result with storage must not overwrite a live value. -/
+def checkAllocNonAliasing (fn : MachFunc) (plan : AllocPlan) (maxPhys : Nat)
+    (maxSimd : Nat := 12) : Bool := Id.run do
+  if plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
+      plan.numSimdUsed.toNat > maxSimd then return false
+  let locs := plan.locs.toList
+  let loc (r : VReg) := locs[r.toNat]?.getD .erased
+  let boundsOk := locs.all fun
+    | .physGpr p => p < plan.numPhysUsed && p.toNat < maxPhys
+    | .physSimd p => p < plan.numSimdUsed && p.toNat < maxSimd
+    | .spill s => s < plan.numSpills
+    | .spill128 s => s < plan.numSpill128
+    | .erased => true
+  if !boundsOk then return false
+  let some slices := fn.blockSlices | return false
+  let blocks := (fn.blocks.toList.zip slices.toList).map fun (b, sls) => flowOf fn b sls
+  let some ins := solveLive blocks (blocks.length + 1) (List.replicate blocks.length [])
+    | return false
+  let types := fn.regTypes.toList
+  let readable (r : VReg) := match types[r.toNat]? with
+    | none => false
+    | some ty => ty == .tok || ty == .shapeGuard ||
+        (loc r != .erased && (loc r).isSimd == (ty == .f32 || ty == .f64 || ty == .v128))
+  let distinct (rs : RegSet) := noDupLocs (rs.map loc)
+  let some slots := fn.decodeAllSlots | return false
+  if !slots.all (fun sl => (slotUses fn sl).all readable) then return false
+  let obs := (computeObserveLiveSets fn).map fun (id, bi, pc, rs) =>
+    (id, bi, pc, rs.map fun r => (r, loc r))
+  if plan.liveAtObs != obs then return false
+  return blocks.all fun b =>
+    let (entry, ok) := b.slots.reverse.foldl (init := (liveOut ins b, true)) fun (after, ok) sl =>
+      let defs := slotDefs sl
+      let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
+      (before, ok && distinct (joinRegs after defs) && distinct before)
+    ok && distinct (joinRegs entry b.params)
 
 /-! ## 3. Total x86-64 Binary Certificate Verifier (`checkNativeModuleX64`) -/
 
@@ -142,270 +171,172 @@ private def shortValidX64 (fn : MachFunc) (fw : X64FuncWitness) (afterBodyOff : 
     ok1 && ok2
   | _ => !s1 && !s2
 
-private def checkBlocksX64 (fn : MachFunc) (fw : X64FuncWitness) (funcOffs : Array Nat)
-    (bSlices : Array (List MachSlot)) :
-    List Nat → Nat → List UInt8 → Option (Nat × List UInt8)
-  | [], curOff, rem => some (curOff, rem)
-  | bi :: bis, curOff, rem =>
-    if bi ≥ fn.blocks.size || bi ≥ bSlices.size || bi ≥ fw.blkOffs.size || bi ≥ fw.shortFlags.size then none else
-    if curOff != fw.blkOffs[bi]! then none else
-    let bSlots := bSlices[bi]!
-    let bodySlots := bSlots.take (bSlots.length - 1)
-    let bodyRes := bodySlots.foldlM (init := (curOff, rem)) fun (oCur, rCur) sl =>
-      let exp := X64.emitBodySlot fn fw.alloc funcOffs oCur sl
-      match stripPrefix exp rCur with
-      | some rNext => some (oCur + exp.length, rNext)
-      | none       => none
-    match bodyRes with
-    | none => none
-    | some (afterBodyOff, afterBodyRem) =>
-      match bSlots.getLast? with
-      | none => none
-      | some term =>
-        let (s1, s2) := fw.shortFlags[bi]!
-        -- Verify short-branch flags are actually within signed 8-bit displacement range!
-        let exp := X64.emitTermSlot fn fw.alloc funcOffs fw.blkOffs afterBodyOff s1 s2 term
-        if !shortValidX64 fn fw afterBodyOff s1 s2 term then none else
-        match stripPrefix exp afterBodyRem with
-        | some rEnd => checkBlocksX64 fn fw funcOffs bSlices bis (afterBodyOff + exp.length) rEnd
-        | none      => none
+/-! ## Reconstruct the complete byte and observation partition -/
 
-private def checkFuncsX64 (ir : MachModule) (w : X64ModWitness) (funcOffs : Array Nat) :
-    List Nat → Nat → List UInt8 → Option (Nat × List UInt8)
-  | [], curOff, rem => some (curOff, rem)
-  | fi :: fis, curOff, rem =>
-    if fi ≥ ir.funcs.size || fi ≥ w.funcs.size then none else
-    let fn := ir.funcs[fi]!
-    let fw := w.funcs[fi]!
-    if curOff != fw.entryOff then none else
-    if !checkAllocNonAliasing fn fw.alloc 10 then none else
-    match fn.blockSlices with
-    | none => none
-    | some bSlices =>
-      let pro := X64.emitPrologue fn fw.alloc
-      match stripPrefix pro rem with
-      | none => none
-      | some remAfterPro =>
-        match checkBlocksX64 fn fw funcOffs bSlices (List.range fn.blocks.size) (curOff + pro.length) remAfterPro with
-        | none => none
-        | some (endOff, remEnd) => checkFuncsX64 ir w funcOffs fis endOff remEnd
+/-- One piece per prologue and per slot, in reverse order while building.
+    The cursor is absolute, so identical local observation IDs in different
+    functions cannot be exchanged. -/
+structure NativeLayout where
+  cursor : Nat := 0
+  piecesRev : List (List UInt8) := []
+  obsRev : List ObserveEntry := []
 
-/-- Total in-kernel certificate verifier for emitted x86-64 machine code. -/
+def NativeLayout.bytes (l : NativeLayout) := l.piecesRev.reverse.flatten
+
+private def NativeLayout.push (l : NativeLayout) (bytes : List UInt8) : NativeLayout :=
+  { l with cursor := l.cursor + bytes.length, piecesRev := bytes :: l.piecesRev }
+
+private structure Templates where
+  plan : AllocPlan
+  entry : Nat
+  offsets : Array Nat
+  alignment : Nat
+  prologue : List UInt8
+  body : Nat → MachSlot → List UInt8
+  term : Nat → Nat → MachSlot → Option (List UInt8)
+  physical : RegLoc → PhysLoc
+
+private def layoutFunc (fn : MachFunc) (t : Templates) (start : NativeLayout) :
+    Option NativeLayout := do
+  guard (start.cursor == t.entry && t.entry % t.alignment == 0 &&
+    t.prologue.length % t.alignment == 0 && t.offsets.size == fn.blocks.size)
+  let slices ← fn.blockSlices
+  let (out, stop) ← (List.range fn.blocks.size).foldlM
+      (init := (start.push t.prologue, 0)) fun (cur, first) bi => do
+    let blk ← fn.blocks[bi]?
+    let offset ← t.offsets[bi]?
+    guard (offset == cur.cursor && blk.startOp.toNat == first)
+    let slots ← slices[bi]?
+    let term ← slots.getLast?
+    let (body, _) ← (slots.take (slots.length - 1)).foldlM
+        (init := (cur, first)) fun (l, pc) sl => do
+      let bytes := t.body l.cursor sl
+      guard (bytes.length % t.alignment == 0)
+      let next := l.push bytes
+      match sl with
+      | .observePt id _ =>
+        guard (bi < 65536 && l.cursor < 4294967296)
+        -- The allocation check ties liveAtObs to the recomputed CFG live sets.
+        let (_, _, _, live) ← t.plan.liveAtObs.find? fun (i, b, p, _) =>
+          i == id && b.toNat == bi && p.toNat == pc
+        let row : ObserveEntry :=
+          ⟨id, bi.toUInt16, pc.toUInt32, l.cursor.toUInt32,
+            (live.map fun (r, loc) => (r, t.physical loc)).toArray⟩
+        pure ({ next with obsRev := row :: l.obsRev }, pc + 1)
+      | _ => pure (next, pc + 1)
+    let endBytes ← t.term bi body.cursor term
+    guard (endBytes.length % t.alignment == 0)
+    pure (body.push endBytes, blk.endOp.toNat)
+  guard (stop == fn.numOps.toNat)
+  pure out
+
+def layoutX64 (ir : MachModule) (w : X64ModWitness) : Option NativeLayout :=
+  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+  (List.range ir.funcs.size).foldlM (init := {}) fun l fi => do
+    let fn ← ir.funcs[fi]?
+    let fw ← w.funcs[fi]?
+    let a := fw.alloc
+    guard (fw.shortFlags.size == fn.blocks.size)
+    layoutFunc fn {
+      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
+      prologue := X64.emitPrologue fn a, body := X64.emitBodySlot fn a offsets
+      term := fun bi off sl => do
+        let (s1, s2) ← fw.shortFlags[bi]?
+        guard (shortValidX64 fn fw off s1 s2 sl)
+        pure (X64.emitTermSlot fn a offsets fw.blkOffs off s1 s2 sl)
+      physical := fun
+        | .physGpr p => .gpr (X64.physGprOf p)
+        | .physSimd p => .simd (X64.physSimdOf p)
+        | .spill s => .stackSlot (Int32.ofInt (X64.spillDisp s))
+        | .spill128 s => .stackSlot (Int32.ofInt (X64.spill128Disp a.numSpills s))
+        | .erased => .constVal 0 } l
+
+def layoutArm64 (ir : MachModule) (w : Arm64ModWitness) : Option NativeLayout :=
+  let offsets := (w.funcs.toList.map (·.entryOff)).toArray
+  (List.range ir.funcs.size).foldlM (init := {}) fun l fi => do
+    let fn ← ir.funcs[fi]?
+    let fw ← w.funcs[fi]?
+    let a := fw.alloc
+    layoutFunc fn {
+      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
+      prologue := Arm64.emitPrologue fn a, body := Arm64.emitBodySlot fn a offsets
+      term := fun _ off sl => some (Arm64.emitTermSlot fn a offsets fw.blkOffs off sl)
+      physical := fun
+        | .physGpr p => .gpr (Arm64.physGprOf p)
+        | .physSimd p => .simd (Arm64.physSimdOf p)
+        | .spill s => .stackSlot (Int32.ofInt (Arm64.spillByteOff s : Int))
+        | .spill128 s => .stackSlot (Int32.ofInt (Arm64.spill128ByteOff a.numSpills s : Int))
+        | .erased => .constVal 0 } l
+
+/-- The table has one complete row per observation, in function, block and
+    instruction order. Each row includes the exact native byte offset. -/
+def NativePartition (layout : Option NativeLayout) (code : ByteArray)
+    (table : Array ObserveEntry) : Prop :=
+  ∃ l, layout = some l ∧ code.data.toList = l.bytes ∧
+    l.cursor = code.size ∧ table.toList = l.obsRev.reverse
+
+private def checkLayout (layout : Option NativeLayout) (code : ByteArray)
+    (table : Array ObserveEntry) : Bool :=
+  match layout with
+  | none => false
+  | some l =>
+    l.cursor == code.size && decide (table.toList = l.obsRev.reverse) &&
+      stripPrefix l.bytes code.data.toList == some []
+
+private theorem checkLayout_sound {layout code table} (h : checkLayout layout code table = true) :
+    NativePartition layout code table := by
+  cases layout with
+  | none => contradiction
+  | some l =>
+    simp only [checkLayout, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    exact ⟨l, rfl, by simpa using stripPrefix_eq_some h.2, h.1.1, h.1.2⟩
+
+private def checkFuncsX64 (ir : MachModule) (w : X64ModWitness) (code : ByteArray) : Bool :=
+  (List.range ir.funcs.size).all (fun i =>
+    checkAllocNonAliasing ir.funcs[i]! w.funcs[i]!.alloc 10 12) &&
+    checkLayout (layoutX64 ir w) code w.observeTable
+
+private def checkFuncsArm64 (ir : MachModule) (w : Arm64ModWitness) (code : ByteArray) : Bool :=
+  (List.range ir.funcs.size).all (fun i =>
+    checkAllocNonAliasing ir.funcs[i]! w.funcs[i]!.alloc 16 16) &&
+    checkLayout (layoutArm64 ir w) code w.observeTable
+
 def checkNativeModuleX64 (ir : MachModule) (codeBytes : ByteArray) (w : X64ModWitness) : Bool :=
-  if !checkModuleWf ir then false else
-  if w.funcs.size != ir.funcs.size then false else
-  let funcOffs := w.funcs.toList.map (·.entryOff) |>.toArray
-  let obsBoundsOk := w.observeTable.toList.all fun oe => oe.nativeOff.toNat ≤ codeBytes.size
-  if !obsBoundsOk then false else
-  match checkFuncsX64 ir w funcOffs (List.range ir.funcs.size) 0 codeBytes.data.toList with
-  | some (endOff, []) => endOff == codeBytes.size
-  | _                 => false
+  checkModuleWf ir && w.funcs.size == ir.funcs.size &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ codeBytes.size) &&
+    checkFuncsX64 ir w codeBytes
 
-/-! ## 4. Total AArch64 Binary Certificate Verifier (`checkNativeModuleArm64`) -/
-
-private def checkBlocksArm64 (fn : MachFunc) (fw : Arm64FuncWitness) (funcOffs : Array Nat)
-    (bSlices : Array (List MachSlot)) :
-    List Nat → Nat → List UInt8 → Option (Nat × List UInt8)
-  | [], curOff, rem => some (curOff, rem)
-  | bi :: bis, curOff, rem =>
-    if bi ≥ fn.blocks.size || bi ≥ bSlices.size || bi ≥ fw.blkOffs.size then none else
-    if curOff != fw.blkOffs[bi]! || curOff % 4 != 0 then none else
-    let bSlots := bSlices[bi]!
-    let bodySlots := bSlots.take (bSlots.length - 1)
-    let bodyRes := bodySlots.foldlM (init := (curOff, rem)) fun (oCur, rCur) sl =>
-      let exp := Arm64.emitBodySlot fn fw.alloc funcOffs oCur sl
-      if exp.length % 4 != 0 then none else
-      match stripPrefix exp rCur with
-      | some rNext => some (oCur + exp.length, rNext)
-      | none       => none
-    match bodyRes with
-    | none => none
-    | some (afterBodyOff, afterBodyRem) =>
-      match bSlots.getLast? with
-      | none => none
-      | some term =>
-        let exp := Arm64.emitTermSlot fn fw.alloc funcOffs fw.blkOffs afterBodyOff term
-        if exp.length % 4 != 0 then none else
-        match stripPrefix exp afterBodyRem with
-        | some rEnd => checkBlocksArm64 fn fw funcOffs bSlices bis (afterBodyOff + exp.length) rEnd
-        | none      => none
-
-private def checkFuncsArm64 (ir : MachModule) (w : Arm64ModWitness) (funcOffs : Array Nat) :
-    List Nat → Nat → List UInt8 → Option (Nat × List UInt8)
-  | [], curOff, rem => some (curOff, rem)
-  | fi :: fis, curOff, rem =>
-    if fi ≥ ir.funcs.size || fi ≥ w.funcs.size then none else
-    let fn := ir.funcs[fi]!
-    let fw := w.funcs[fi]!
-    if curOff != fw.entryOff || curOff % 4 != 0 then none else
-    if !checkAllocNonAliasing fn fw.alloc 16 then none else
-    match fn.blockSlices with
-    | none => none
-    | some bSlices =>
-      let pro := Arm64.emitPrologue fn fw.alloc
-      if pro.length % 4 != 0 then none else
-      match stripPrefix pro rem with
-      | none => none
-      | some remAfterPro =>
-        match checkBlocksArm64 fn fw funcOffs bSlices (List.range fn.blocks.size) (curOff + pro.length) remAfterPro with
-        | none => none
-        | some (endOff, remEnd) => checkFuncsArm64 ir w funcOffs fis endOff remEnd
-
-/-- Total in-kernel certificate verifier for emitted AArch64 machine code (`4 B`-word aligned, `x18`-free). -/
 def checkNativeModuleArm64 (ir : MachModule) (codeBytes : ByteArray) (w : Arm64ModWitness) : Bool :=
-  if !checkModuleWf ir then false else
-  if w.funcs.size != ir.funcs.size || codeBytes.size % 4 != 0 then false else
-  let funcOffs := w.funcs.toList.map (·.entryOff) |>.toArray
-  let obsBoundsOk := w.observeTable.toList.all fun oe =>
-    oe.nativeOff.toNat ≤ codeBytes.size && oe.nativeOff.toNat % 4 == 0
-  if !obsBoundsOk then false else
-  match checkFuncsArm64 ir w funcOffs (List.range ir.funcs.size) 0 codeBytes.data.toList with
-  | some (endOff, []) => endOff == codeBytes.size
-  | _                 => false
+  checkModuleWf ir && w.funcs.size == ir.funcs.size && codeBytes.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe =>
+      oe.nativeOff.toNat ≤ codeBytes.size && oe.nativeOff.toNat % 4 == 0) &&
+    checkFuncsArm64 ir w codeBytes
 
-/-! ## 5. End-to-End Binary Certificate Soundness Theorems (`#trjitt_verify_axioms`) -/
+/-! ## Structural soundness -/
 
-private theorem checkFuncsX64_decomp {ir : MachModule} {w : X64ModWitness} {funcOffs : Array Nat} :
-    ∀ (fis : List Nat) (curOff endOff : Nat) (rem remEnd : List UInt8),
-      checkFuncsX64 ir w funcOffs fis curOff rem = some (endOff, remEnd) →
-      (∀ fi ∈ fis, fi < ir.funcs.size ∧ fi < w.funcs.size ∧
-        checkAllocNonAliasing ir.funcs[fi]! w.funcs[fi]!.alloc 10 = true) ∧
-      ∃ midBytes, rem = midBytes ++ remEnd ∧ endOff = curOff + midBytes.length := by
-  have blkDecomp : ∀ (fn : MachFunc) (fw : X64FuncWitness) (bSlices : Array (List MachSlot))
-      (bis : List Nat) (cOff eOff : Nat) (r rE : List UInt8),
-      checkBlocksX64 fn fw funcOffs bSlices bis cOff r = some (eOff, rE) →
-      ∃ bBytes, r = bBytes ++ rE ∧ eOff = cOff + bBytes.length := by
-    intro fn fw bSlices bis
-    induction bis with
-    | nil =>
-      intro cOff eOff r rE h
-      injection h with hPair
-      injection hPair with h1 h2
-      subst h1; subst h2
-      exact ⟨[], rfl, by simp⟩
-    | cons bi rest ih =>
-      intro cOff eOff r rE h
-      unfold checkBlocksX64 at h
-      split at h; · nomatch h
-      split at h; · nomatch h
-      dsimp only at h
-      let stepFn : Nat × List UInt8 → MachSlot → Option (Nat × List UInt8) :=
-        fun (oCur, rCur) sl =>
-          let exp := X64.emitBodySlot fn fw.alloc funcOffs oCur sl
-          match stripPrefix exp rCur with
-          | some rNext => some (oCur + exp.length, rNext)
-          | none => none
-      have bodyDecomp : ∀ (sls : List MachSlot) (o0 o1 : Nat) (r0 r1 : List UInt8),
-          sls.foldlM stepFn (o0, r0) = some (o1, r1) →
-          ∃ m, r0 = m ++ r1 ∧ o1 = o0 + m.length := by
-        intro sls
-        induction sls with
-        | nil =>
-          intro o0 o1 r0 r1 hf
-          injection hf with hp; injection hp with h1 h2; subst h1; subst h2
-          exact ⟨[], rfl, by simp⟩
-        | cons sl sls' ihK =>
-          intro o0 o1 r0 r1 hf
-          simp only [List.foldlM_cons, Bind.bind, Option.bind, stepFn] at hf
-          cases hSp : stripPrefix (X64.emitBodySlot fn fw.alloc funcOffs o0 sl) r0 with
-          | none => simp [hSp] at hf
-          | some rNext =>
-            simp only [hSp] at hf
-            obtain ⟨m2, hm2, ho2⟩ := ihK _ o1 rNext r1 hf
-            have h1 := stripPrefix_eq_some hSp
-            refine ⟨X64.emitBodySlot fn fw.alloc funcOffs o0 sl ++ m2, ?_, ?_⟩
-            · rw [h1, hm2, List.append_assoc]
-            · rw [List.length_append]; omega
-      change (match (bSlices[bi]!.take (bSlices[bi]!.length - 1)).foldlM stepFn (cOff, r) with
-        | none => none
-        | some (afterBodyOff, afterBodyRem) => _) = some (eOff, rE) at h
-      cases hB : (bSlices[bi]!.take (bSlices[bi]!.length - 1)).foldlM stepFn (cOff, r) with
-      | none => simp [hB] at h
-      | some p =>
-        rcases p with ⟨afterBodyOff, afterBodyRem⟩
-        simp only [hB] at h
-        obtain ⟨mBody, hmBody, hoBody⟩ := bodyDecomp _ cOff afterBodyOff r afterBodyRem hB
-        cases hT : bSlices[bi]!.getLast? with
-        | none => simp [hT] at h
-        | some term =>
-          simp only [hT] at h
-          cases hSv : shortValidX64 fn fw afterBodyOff fw.shortFlags[bi]!.1 fw.shortFlags[bi]!.2 term with
-          | false => simp [hSv] at h
-          | true =>
-            simp only [hSv, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-            cases hSpT : stripPrefix (X64.emitTermSlot fn fw.alloc funcOffs fw.blkOffs afterBodyOff fw.shortFlags[bi]!.1 fw.shortFlags[bi]!.2 term) afterBodyRem with
-            | none => simp [hSpT] at h
-            | some rEnd =>
-              simp only [hSpT] at h
-              obtain ⟨mRest, hmRest, hoRest⟩ := ih _ eOff rEnd rE h
-              have hTerm := stripPrefix_eq_some hSpT
-              refine ⟨mBody ++ X64.emitTermSlot fn fw.alloc funcOffs fw.blkOffs afterBodyOff fw.shortFlags[bi]!.1 fw.shortFlags[bi]!.2 term ++ mRest, ?_, ?_⟩
-              · rw [hmBody, hTerm, hmRest, List.append_assoc, List.append_assoc]
-              · rw [List.length_append, List.length_append]; omega
-  intro fis
-  induction fis with
-  | nil =>
-    intro curOff endOff rem remEnd h
-    injection h with hp; injection hp with h1 h2; subst h1; subst h2
-    constructor
-    · intro _ hm
-      nomatch hm
-    · exact ⟨[], rfl, by simp⟩
-  | cons fi rest ih =>
-    intro curOff endOff rem remEnd h
-    unfold checkFuncsX64 at h
-    by_cases hBound : fi ≥ ir.funcs.size || fi ≥ w.funcs.size
-    · simp [hBound] at h
-    · simp only [hBound, Bool.false_eq_true, ↓reduceIte] at h
-      have hFiLt : fi < ir.funcs.size ∧ fi < w.funcs.size := by
-        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBound
-        exact ⟨by omega, by omega⟩
-      by_cases hOff : curOff != w.funcs[fi]!.entryOff
-      · simp [hOff] at h
-      · simp only [hOff, Bool.false_eq_true, ↓reduceIte] at h
-        by_cases hAl : !checkAllocNonAliasing ir.funcs[fi]! w.funcs[fi]!.alloc 10
-        · simp [hAl] at h
-        · simp only [hAl, Bool.false_eq_true, ↓reduceIte] at h
-          have hAllocTrue : checkAllocNonAliasing ir.funcs[fi]! w.funcs[fi]!.alloc 10 = true := by
-            cases hc : checkAllocNonAliasing ir.funcs[fi]! w.funcs[fi]!.alloc 10
-            · simp [hc] at hAl
-            · rfl
-          cases hSlc : ir.funcs[fi]!.blockSlices with
-          | none => simp [hSlc] at h
-          | some bSlices =>
-            simp only [hSlc] at h
-            cases hPro : stripPrefix (X64.emitPrologue ir.funcs[fi]! w.funcs[fi]!.alloc) rem with
-            | none => simp [hPro] at h
-            | some remAfterPro =>
-              simp only [hPro] at h
-              cases hBlks : checkBlocksX64 ir.funcs[fi]! w.funcs[fi]! funcOffs bSlices (List.range ir.funcs[fi]!.blocks.size)
-                  (curOff + (X64.emitPrologue ir.funcs[fi]! w.funcs[fi]!.alloc).length) remAfterPro with
-              | none => simp [hBlks] at h
-              | some p =>
-                rcases p with ⟨fEndOff, remFEnd⟩
-                simp only [hBlks] at h
-                obtain ⟨mBlk, hmBlk, hoBlk⟩ := blkDecomp _ _ _ _ _ fEndOff remAfterPro remFEnd hBlks
-                obtain ⟨hRestAll, mRest, hmRest, hoRest⟩ := ih fEndOff endOff remFEnd remEnd h
-                have hProEq := stripPrefix_eq_some hPro
-                refine ⟨?_, X64.emitPrologue ir.funcs[fi]! w.funcs[fi]!.alloc ++ mBlk ++ mRest, ?_, ?_⟩
-                · intro j hj
-                  rcases List.mem_cons.mp hj with rfl | hTail
-                  · exact ⟨hFiLt.1, hFiLt.2, hAllocTrue⟩
-                  · exact hRestAll j hTail
-                · rw [hProEq, hmBlk, hmRest, List.append_assoc, List.append_assoc]
-                · rw [List.length_append, List.length_append]; omega
+private theorem checkFuncsX64_decomp {ir w code} (h : checkFuncsX64 ir w code = true) :
+    (∀ i, i < ir.funcs.size →
+      checkAllocNonAliasing ir.funcs[i]! w.funcs[i]!.alloc 10 12 = true) ∧
+    NativePartition (layoutX64 ir w) code w.observeTable := by
+  simp only [checkFuncsX64, Bool.and_eq_true] at h
+  obtain ⟨ha, hp⟩ := h
+  exact ⟨fun i hi => List.all_eq_true.mp ha i (List.mem_range.mpr hi), checkLayout_sound hp⟩
 
-/-- **x86-64 In-Kernel Binary Certificate Soundness Theorem (`#trjitt_verify_axioms`)**:
-    Whenever `checkNativeModuleX64 ir codeBytes w = true`:
-    1. `ir` satisfies `checkModuleWf ir = true` (SSA dominance, `WireQty.one` linear tokens,
-       `ShapeGuard` linear token binding, and `< 15 µs` `ObservePt` bounded loop slack).
-    2. Every procedure `fi < ir.funcs.size` has a verified non-aliasing physical GPR/spill allocation
-       (`checkAllocNonAliasing ... 10 = true`, strictly disjoint from `rax,rcx,rdx,rsp,rbp,r15`)
-       and its emitted SysV AMD64 prologue + instruction/terminator byte stream partitions `codeBytes`
-       completely (`endOff = codeBytes.size`).
-    3. Every transition of `ir` under valid `ArenaView`s preserves `ArenaView.wf` with branchless
-       power-of-two spatial confinement (`maskedOff_in_bounds`, certified at the machine level by
-       `step_x64_and64_rax_rdx`) and constant stack depth across `tailCall` (`stepState_tailCall_frames_eq`). -/
+private theorem checkFuncsArm64_decomp {ir w code} (h : checkFuncsArm64 ir w code = true) :
+    (∀ i, i < ir.funcs.size →
+      checkAllocNonAliasing ir.funcs[i]! w.funcs[i]!.alloc 16 16 = true) ∧
+    NativePartition (layoutArm64 ir w) code w.observeTable := by
+  simp only [checkFuncsArm64, Bool.and_eq_true] at h
+  obtain ⟨ha, hp⟩ := h
+  exact ⟨fun i hi => List.all_eq_true.mp ha i (List.mem_range.mpr hi), checkLayout_sound hp⟩
+
+theorem checkNativeModuleX64_partition {ir code w} (h : checkNativeModuleX64 ir code w = true) :
+    NativePartition (layoutX64 ir w) code w.observeTable := by
+  simp only [checkNativeModuleX64, Bool.and_eq_true] at h
+  exact (checkFuncsX64_decomp h.2).2
+
+#trjitt_verify_axioms checkNativeModuleX64_partition
+
 theorem checkNativeModuleX64_sound (ir : MachModule) (codeBytes : ByteArray) (w : X64ModWitness)
     (hcert : checkNativeModuleX64 ir codeBytes w = true) :
     checkModuleWf ir = true ∧
@@ -416,44 +347,14 @@ theorem checkNativeModuleX64_sound (ir : MachModule) (codeBytes : ByteArray) (w 
     (∀ st st', (∀ i (hi : i < st.arenas.size), st.arenas[i].wf = true) →
       stepState ir st = some (.next st') →
       ∀ i (hi : i < st'.arenas.size), st'.arenas[i].wf = true) := by
-  unfold checkNativeModuleX64 at hcert
-  dsimp only at hcert
-  cases hWfTrue : checkModuleWf ir with
-  | false => simp [hWfTrue] at hcert
-  | true =>
-    simp only [hWfTrue] at hcert
-    by_cases hsz : w.funcs.size != ir.funcs.size
-    · simp [hsz] at hcert
-    · simp only [hsz, Bool.false_eq_true, ↓reduceIte] at hcert
-      have hSzEq : w.funcs.size = ir.funcs.size := by
-        simp only [bne_iff_ne, Classical.not_not] at hsz; exact hsz
-      cases hobs : (w.observeTable.toList.all fun oe => decide (oe.nativeOff.toNat ≤ codeBytes.size)) with
-      | false => simp [hobs] at hcert
-      | true =>
-        simp only [hobs] at hcert
-        have hObsAll : ∀ oe ∈ w.observeTable.toList, oe.nativeOff.toNat ≤ codeBytes.size := by
-          intro oe hmem
-          exact of_decide_eq_true (List.all_eq_true.mp hobs oe hmem)
-        cases hChk : checkFuncsX64 ir w (w.funcs.toList.map (·.entryOff) |>.toArray)
-            (List.range ir.funcs.size) 0 codeBytes.data.toList with
-        | none => simp [hChk] at hcert
-        | some p =>
-          rcases p with ⟨endOff, remEnd⟩
-          cases remEnd with
-          | cons _ _ => simp [hChk] at hcert
-          | nil =>
-            obtain ⟨hAllF, _, _, _⟩ := checkFuncsX64_decomp (List.range ir.funcs.size) 0 endOff codeBytes.data.toList [] hChk
-            refine ⟨rfl, hSzEq, ?_, hObsAll, fun st st' hA hS => stepState_preserves_arenas_wf ir st st' hA hS⟩
-            intro fi hfi
-            exact (hAllF fi (List.mem_range.mpr hfi)).2.2
+  simp only [checkNativeModuleX64, Bool.and_eq_true, beq_iff_eq, List.all_eq_true,
+    decide_eq_true_eq] at hcert
+  obtain ⟨⟨⟨wf, size⟩, obs⟩, funcs⟩ := hcert
+  exact ⟨wf, size, (checkFuncsX64_decomp funcs).1, obs,
+    stepState_preserves_arenas_wf ir⟩
 
 #trjitt_verify_axioms checkNativeModuleX64_sound
 
-/-- **AArch64 In-Kernel Binary Certificate Soundness Theorem (`#trjitt_verify_axioms`)**:
-    Whenever `checkNativeModuleArm64 ir codeBytes w = true`, `ir` satisfies `checkModuleWf ir = true`,
-    `codeBytes` is 4-byte word aligned, every `ObservePt` offset is 4-byte aligned and in-bounds,
-    every procedure uses only Apple-Darwin-safe physical registers (`physGprOf_ne_x18`), and every
-    `stepState` preserves `ArenaView.wf` (`step_arm64_and64_x13_x14`). -/
 theorem checkNativeModuleArm64_sound (ir : MachModule) (codeBytes : ByteArray) (w : Arm64ModWitness)
     (hcert : checkNativeModuleArm64 ir codeBytes w = true) :
     checkModuleWf ir = true ∧
@@ -461,31 +362,18 @@ theorem checkNativeModuleArm64_sound (ir : MachModule) (codeBytes : ByteArray) (
     codeBytes.size % 4 = 0 ∧
     (∀ idx : UInt8, Arm64.physGprOf idx ≠ 18) ∧
     (∀ oe ∈ w.observeTable.toList, oe.nativeOff.toNat ≤ codeBytes.size ∧ oe.nativeOff.toNat % 4 = 0) ∧
+    (∀ i, i < ir.funcs.size →
+      checkAllocNonAliasing ir.funcs[i]! w.funcs[i]!.alloc 16 16 = true) ∧
+    NativePartition (layoutArm64 ir w) codeBytes w.observeTable ∧
     (∀ st st', (∀ i (hi : i < st.arenas.size), st.arenas[i].wf = true) →
       stepState ir st = some (.next st') →
       ∀ i (hi : i < st'.arenas.size), st'.arenas[i].wf = true) := by
-  unfold checkNativeModuleArm64 at hcert
-  dsimp only at hcert
-  cases hWfTrue : checkModuleWf ir with
-  | false => simp [hWfTrue] at hcert
-  | true =>
-    simp only [hWfTrue] at hcert
-    by_cases hsz : (w.funcs.size != ir.funcs.size || codeBytes.size % 4 != 0)
-    · simp [hsz] at hcert
-    · simp only [hsz, Bool.false_eq_true, ↓reduceIte] at hcert
-      simp only [Bool.or_eq_true, bne_iff_ne, not_or, Classical.not_not] at hsz
-      cases hobs : (w.observeTable.toList.all fun oe =>
-          decide (oe.nativeOff.toNat ≤ codeBytes.size) && (oe.nativeOff.toNat % 4 == 0)) with
-      | false => simp [hobs] at hcert
-      | true =>
-        have hObsAll : ∀ oe ∈ w.observeTable.toList,
-            oe.nativeOff.toNat ≤ codeBytes.size ∧ oe.nativeOff.toNat % 4 = 0 := by
-          intro oe hmem
-          have hp := List.all_eq_true.mp hobs oe hmem
-          simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hp
-          exact hp
-        exact ⟨rfl, hsz.1, hsz.2, Arm64.physGprOf_ne_x18, hObsAll,
-               fun st st' hA hS => stepState_preserves_arenas_wf ir st st' hA hS⟩
+  simp only [checkNativeModuleArm64, Bool.and_eq_true, beq_iff_eq, List.all_eq_true,
+    decide_eq_true_eq] at hcert
+  obtain ⟨⟨⟨⟨wf, size⟩, align⟩, obs⟩, funcs⟩ := hcert
+  obtain ⟨alloc, partition⟩ := checkFuncsArm64_decomp funcs
+  exact ⟨wf, size, align, Arm64.physGprOf_ne_x18, obs, alloc, partition,
+    stepState_preserves_arenas_wf ir⟩
 
 #trjitt_verify_axioms checkNativeModuleArm64_sound
 
@@ -528,4 +416,83 @@ theorem tooth_arm64_mutated_code_refused :
 #trjitt_verify_axioms tooth_x64_mutated_code_refused
 #trjitt_verify_axioms tooth_arm64_mutated_code_refused
 
+
+/-! ## Allocation and observation refusal tests -/
+namespace NativeTests
+
+def finalizeMod : MachModule := { funcs := #[sampleFinalizeFunc], entryFunc := 0 }
+
+def forgedErasedPlan : AllocPlan :=
+  { numPhysUsed := 0, numSimdUsed := 0, numSpills := 0, numSpill128 := 0,
+    locs := #[.erased, .erased, .erased], liveAtObs := [] }
+
+def forgedErasedBytes : ByteArray :=
+  let fn := sampleFinalizeFunc
+  let pro := X64.emitPrologue fn forgedErasedPlan
+  let s0  := X64.emitBodySlot fn forgedErasedPlan #[0] pro.length (.aluImm .add64 2 0 1000)
+  let s1  := X64.emitTermSlot fn forgedErasedPlan #[0] #[pro.length] (pro.length + s0.length) false false (.ret .i64 2 1)
+  ByteArray.mk { toList := pro ++ s0 ++ s1 }
+
+def forgedErasedWit : X64.X64ModWitness :=
+  let proLen := (X64.emitPrologue sampleFinalizeFunc forgedErasedPlan).length
+  { funcs := #[{ alloc := forgedErasedPlan, entryOff := 0, blkOffs := #[proLen], shortFlags := #[(false, false)] }],
+    observeTable := #[] }
+
+def twoLiveFunc : MachFunc :=
+  MachFunc.ofSlots "two_live" 1 .i64
+    #[.i64, .tok, .i64, .i64]
+    #[{ startOp := 0, endOp := 3, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
+    #[.const64 .i64 2 10, .alu .add64 3 0 2, .ret .i64 3 1]
+    #[0]
+
+def forgedAliasedPlan : AllocPlan :=
+  { numPhysUsed := 1, numSimdUsed := 0, numSpills := 0, numSpill128 := 0,
+    locs := #[.physGpr 0, .erased, .physGpr 0, .physGpr 0], liveAtObs := [] }
+
+def forgedScratchSimdPlan : AllocPlan :=
+  { numPhysUsed := 0, numSimdUsed := 16, numSpills := 0, numSpill128 := 0,
+    locs := #[.physSimd 15, .erased, .physSimd 14], liveAtObs := [] }
+
+set_option maxRecDepth 65536
+
+theorem tooth_erased_refused :
+    checkNativeModuleX64 finalizeMod forgedErasedBytes forgedErasedWit = false := rfl
+
+theorem tooth_aliased_refused :
+    checkModuleWf { funcs := #[twoLiveFunc], entryFunc := 0 } = true ∧
+    checkAllocNonAliasing twoLiveFunc forgedAliasedPlan 10 = false := ⟨rfl, rfl⟩
+
+theorem tooth_scratch_refused :
+    checkAllocNonAliasing sampleFinalizeFunc forgedScratchSimdPlan 10 = false := rfl
+
+theorem tooth_missing_observation_refused :
+    (match X64.emitModuleX64 sampleTailLoopModule with
+     | some (code, wit) => checkNativeModuleX64 sampleTailLoopModule code { wit with observeTable := #[] }
+     | none => true) = false := rfl
+
+theorem tooth_arm_observation_map_refused :
+    (match Arm64.emitModuleArm64 sampleTailLoopModule with
+     | some (code, wit) =>
+       let bad := wit.observeTable.toList.map fun row => { row with liveMap := #[] }
+       checkNativeModuleArm64 sampleTailLoopModule code { wit with observeTable := bad.toArray }
+     | none => true) = false := rfl
+
+theorem tooth_wrong_bank_refused :
+    checkAllocNonAliasing sampleFinalizeFunc
+      { forgedScratchSimdPlan with numSimdUsed := 1, locs := #[.physSimd 0, .erased, .physSimd 0] }
+      10 = false := rfl
+
+theorem tooth_spill_refused :
+    checkAllocNonAliasing sampleFinalizeFunc
+      { forgedErasedPlan with locs := #[.spill 0, .erased, .spill 0] } 10 = false := rfl
+
+#trjitt_verify_axioms tooth_erased_refused
+#trjitt_verify_axioms tooth_aliased_refused
+#trjitt_verify_axioms tooth_scratch_refused
+#trjitt_verify_axioms tooth_missing_observation_refused
+#trjitt_verify_axioms tooth_arm_observation_map_refused
+#trjitt_verify_axioms tooth_wrong_bank_refused
+#trjitt_verify_axioms tooth_spill_refused
+
+end NativeTests
 end Mach.Cert
