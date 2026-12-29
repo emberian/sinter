@@ -133,7 +133,7 @@ static inline SinterField *sinter_fields(SinterObj *o) {
 }
 
 static inline SinterObj *sinter_read(SinterObj *o, unsigned i) {
-    assert(i < o->nfields);
+    if (!o || i >= o->nfields) return NULL;
     return atomic_load_explicit(&sinter_fields(o)[i], memory_order_acquire);
 }
 
@@ -229,9 +229,9 @@ static inline SinterObj *sinter_alloc(SinterVat *v, size_t bytes, uint16_t tag, 
             s->next = NULL;
             if (off == UINT64_MAX) continue;
         } else if (off == UINT64_MAX) {
-            return NULL; /* invalid class or cursor, never form a pointer */
+            return NULL; /* invalid segment metadata, never form a pointer */
         }
-        assert(off >= s->payload_off && off + bytes <= SINTER_SEG);
+        if (off < s->payload_off || off > SINTER_SEG - bytes) return NULL;
         SinterObj *o = (SinterObj *)((unsigned char *)s + off);
         for (unsigned i = 0; i < nf; ++i) atomic_init(&sinter_fields(o)[i], NULL);
         ++v->allocations;
@@ -247,8 +247,10 @@ static inline void sinter_log_fields(SinterVat *v, SinterObj *o) {
 }
 
 static inline void sinter_release(SinterVat *v, SinterObj *o) {
+    if (!v || !o || !v->pool) return;
     SinterSegmentHdr *s = sinter_base(o);
-    assert(s->owner == v && o->rc == 1);
+    if (s->owner != v || o->rc != 1 || s->slot_shift < 4 ||
+        s->slot_shift >= 4 + SINTER_CLASSES) return;
     sinter_log_fields(v, o);
     unsigned c = (unsigned)s->slot_shift - 4;
     if (s->fullSummary == 255 && v->active[c] != s) {
@@ -269,10 +271,11 @@ static inline SinterObj *sinter_dup(SinterObj *o) {
 }
 
 static inline void sinter_drop(SinterVat *v, SinterObj *o) {
-    if (!o || !o->rc) return;
+    /* Shared readers may pass a null vat. Never change another vat's count. */
+    if (!v || !o || sinter_base(o)->owner != v || !o->rc) return;
     if (o->rc > 1) --o->rc;
     else {
-        assert(v->depth < v->pool->limit * 512);
+        if (!v->pool || !v->drops || v->depth >= v->pool->limit * 512) return;
         v->drops[v->depth++] = o;
     }
 }
@@ -300,7 +303,8 @@ static inline size_t sinter_drain(SinterVat *v, size_t budget) {
 /* Caller takes ownership of the old fields and reinstalls or drops them.
  * Shared objects and aliased constructors cannot be reset. */
 static inline SinterObj *sinter_reset_reuse(SinterVat *v, SinterObj *o, uint16_t tag, uint16_t nf) {
-    if (o->rc != 1 || o->nfields != nf) return NULL;
+    if (!o || sinter_base(o)->owner != v) return NULL;
+    if (!v || o->rc != 1 || o->nfields != nf) return NULL;
     sinter_log_fields(v, o);
     o->tag = tag;
     ++v->reuses;
@@ -313,9 +317,11 @@ static inline void sinter_shade(SinterPool *p, SinterObj *o) {
     if (!o) return;
     SinterSegmentHdr *s = sinter_base(o);
     size_t seg = ((uintptr_t)s - (uintptr_t)p->memory) / SINTER_SEG;
-    assert(seg < p->limit);
+    /* A malformed root must stop collection before a live graph is swept. */
+    if (seg >= p->limit || s->slot_shift < 4 || s->slot_shift >= 4 + SINTER_CLASSES ||
+        s->payload_off >= SINTER_SEG) abort();
     size_t i = sinter_slot(s, o);
-    assert(i < sinter_capacity(s) && sinter_at(s, i) == o && !o->rc);
+    if (i >= sinter_capacity(s) || sinter_at(s, i) != o || o->rc) abort();
     uint64_t bit = UINT64_C(1) << (i % 64);
     uint64_t *word = &p->seen[seg][i / 64];
     if (!(*word & bit)) {
@@ -343,7 +349,7 @@ static inline void sinter_log(SinterVat *v, SinterObj *o) {
 /* Return the detached edge to the caller. Log before the successful CAS,
  * retrying on contention. Also shade insertions from black constructors. */
 static inline SinterObj *sinter_store(SinterVat *v, SinterObj *o, unsigned i, SinterObj *next) {
-    assert(i < o->nfields && (o->rc || !next || !next->rc));
+    if (!v || !o || i >= o->nfields || (!o->rc && next && next->rc)) return NULL;
     SinterField *f = &sinter_fields(o)[i];
     SinterObj *old = atomic_load_explicit(f, memory_order_acquire);
     sinter_log(v, next);

@@ -11,8 +11,8 @@ Two buffer views into one allocation can therefore conflict even at different bi
 
 A shader contract is an upper bound supplied by the shader proof. For indirect dispatch
 the argument producer must also establish the supplied grid bound. The host checks the
-argument fetch itself. A dispatch is one batch of accesses, with intra-dispatch ordering
-left to the shader memory model. The worklist result below isolates its RMW obligation.
+argument fetch itself. A dispatch may share bytes across read-only bindings. Ordering
+within a single binding belongs to the shader. The worklist result isolates its RMW obligation.
 
 This is a sufficient synchronization discipline. It requires a direct dependency covering
 each conflicting intersection, permits execution-only WAR dependencies, and excludes
@@ -95,6 +95,12 @@ inductive AccessMode where
   | read | write | readWrite | atomicIAdd
   deriving DecidableEq, Repr
 
+/-- A pushed element count imposes a second bound independent of the launch grid. -/
+structure PushExtent where
+  index : Nat
+  elementBytes : Nat
+  deriving Repr
+
 structure BindingRequirement where
   set : Nat
   binding : Nat
@@ -104,6 +110,7 @@ structure BindingRequirement where
   bytesPerWorkgroupX : Nat
   bytesPerWorkgroupY : Nat
   bytesPerWorkgroupZ : Nat := 0
+  extent : Option PushExtent := none
   deriving Repr
 
 structure Descriptor where
@@ -138,18 +145,28 @@ structure PushWrite where
   words : List UInt32
   deriving Repr
 
+def PushWrite.valid (p : PushWrite) (bytes : Nat) : Bool :=
+  decide (p.offset % 4 = 0 ∧ 0 < p.words.length ∧ p.offset + p.words.length * 4 ≤ bytes)
+
 def PushWrite.covers (p : PushWrite) (i : Nat) : Bool :=
   decide (p.offset ≤ i ∧ i < p.offset + p.words.length * 4)
 
 /-- Push writes are newest first. Later writes can replace just one word. -/
 def readWord (push : List PushWrite) (index : Nat) : Option UInt32 :=
   push.findSome? fun p =>
-    if p.offset ≤ 4 * index then p.words[index - p.offset / 4]? else none
+    if p.offset % 4 = 0 ∧ p.offset ≤ 4 * index then p.words[index - p.offset / 4]? else none
 
 def WordLimit.check (limit : WordLimit) (push : List PushWrite) : Bool :=
   match readWord push limit.index with
   | none => false
   | some w => decide (limit.lower ≤ w.toNat ∧ w.toNat ≤ limit.upper)
+
+def PushExtent.fits (e : PushExtent) (push : List PushWrite) (bytes : Nat) : Bool :=
+  match readWord push e.index with
+  | none => false
+  | some w => decide (e.elementBytes * w.toNat ≤ bytes)
+
+def BindingRequirement.key (r : BindingRequirement) := (r.set, r.binding)
 
 def BindingRequirement.lookup (r : BindingRequirement) (ds : List Descriptor) :=
   ds.find? fun d => decide (d.set = r.set ∧ d.binding = r.binding)
@@ -163,23 +180,37 @@ def BindingRequirement.usage (r : BindingRequirement) : Usage :=
   | .storageBuffer => .storage
   | .uniformBuffer => .uniform
 
-def BindingRequirement.check (r : BindingRequirement) (ds : List Descriptor) (g : Grid) : Bool :=
+def BindingRequirement.check (r : BindingRequirement) (ds : List Descriptor) (g : Grid)
+    (push : List PushWrite) : Bool :=
   match r.lookup ds with
   | none => false
   | some d =>
     d.view.valid r.usage &&
     decide (d.descriptorType = r.descriptorType ∧
       (r.descriptorType = .uniformBuffer → r.accessMode = .read) ∧
-      r.footprint g ≤ d.view.range)
+      r.footprint g ≤ d.view.range) &&
+    r.extent.all (fun e => e.fits push d.view.range)
+
+/-- Compare the physical ranges of distinct bindings, including aliased buffers
+and bindings with the same number in different sets. Only two reads may overlap. -/
+def BindingRequirement.compatible (r s : BindingRequirement) (ds : List Descriptor) : Bool :=
+  if r.key ≠ s.key ∧ (r.accessMode ≠ .read ∨ s.accessMode ≠ .read) then
+    match r.lookup ds, s.lookup ds with
+    | some a, some b => !a.view.span.overlaps b.view.span
+    | _, _ => false
+  else true
 
 def checkDispatchContract (c : ShaderInterfaceContract) (ds : List Descriptor)
     (push : List PushWrite) (g : Grid) : Bool :=
   decide (g.gx ≤ 65535 ∧ g.gy ≤ 65535 ∧ g.gz ≤ 65535 ∧
     g.gx ≤ c.gridLimit.gx ∧ g.gy ≤ c.gridLimit.gy ∧ g.gz ≤ c.gridLimit.gz ∧
     c.pushConstantBytes ≤ 128 ∧ c.pushConstantBytes % 4 = 0) &&
+  push.all (fun p => p.valid c.pushConstantBytes) &&
   c.wordLimits.all (fun l => l.check push) &&
   (List.range c.pushConstantBytes).all (fun i => push.any (·.covers i)) &&
-  c.bindings.all (fun r => r.check ds g)
+  decide (c.bindings.map BindingRequirement.key).Nodup &&
+  c.bindings.all (fun r => r.check ds g push) &&
+  c.bindings.all (fun r => c.bindings.all (fun s => r.compatible s ds))
 
 def BindingRequirement.accesses (r : BindingRequirement) : List VkAccessFlags2 :=
   match r.descriptorType, r.accessMode with
@@ -216,6 +247,22 @@ def stageCovers (mask : List VkPipelineStageFlags2) (s : VkPipelineStageFlags2) 
 
 instance (m : List VkPipelineStageFlags2) (s : VkPipelineStageFlags2) :
     Decidable (stageCovers m s) := by unfold stageCovers; infer_instance
+
+/-- Each access bit needs a supporting stage in its own scope. ALL_COMMANDS
+covers every modeled device stage and excludes HOST. -/
+def stageSupportsAccess (stage : VkPipelineStageFlags2) (access : VkAccessFlags2) : Bool :=
+  let required := match access with
+    | .hostRead | .hostWrite => VkPipelineStageFlags2.host
+    | .transferRead | .transferWrite => .transfer
+    | .indirectCommandRead => .drawIndirect
+    | .shaderStorageRead | .shaderStorageWrite | .shaderAtomicRead | .shaderAtomicWrite
+    | .uniformRead => .computeShader
+  decide (stageCovers [stage] required)
+
+def VkBufferMemoryBarrier2.valid (b : VkBufferMemoryBarrier2) : Bool :=
+  decide (0 < b.span.size ∧ b.span.hi < 2^64) &&
+  b.srcAccessMask.all (fun a => b.srcStageMask.any (stageSupportsAccess · a)) &&
+  b.dstAccessMask.all (fun a => b.dstStageMask.any (stageSupportsAccess · a))
 
 /-- Atomic tags refine storage accesses. The corresponding storage mask also
 covers each atomic access, so a host can use the ordinary storage bits. -/
@@ -270,7 +317,7 @@ def checkAfter (x : Touch) (cache : Cache) : List Op → Bool
 
 def checkSync2 : List Op → Bool
   | [] => true
-  | .barrier _ :: tail => checkSync2 tail
+  | .barrier b :: tail => b.valid && checkSync2 tail
   | .use xs :: tail => xs.all (fun x => checkAfter x [] tail) && checkSync2 tail
 
 /-! ## Recording, submission and completion -/
@@ -325,10 +372,10 @@ def record (cb : CommandBuffer) : Command → Option CommandBuffer
       return { cb with bound := ds ++ cb.bound.filter (fun d => decide (d.set ≠ set)) }
     | .vkCmdPushConstants p =>
       let c ← cb.pipeline
-      guard (p.offset % 4 = 0 ∧ 0 < p.words.length ∧ p.offset + p.words.length * 4 ≤ c.pushConstantBytes)
+      guard (p.valid c.pushConstantBytes)
       return { cb with push := p :: cb.push }
     | .vkCmdPipelineBarrier2 b =>
-      guard (0 < b.span.size ∧ b.span.hi < 2^64)
+      guard b.valid
       return { cb with ops := cb.ops ++ [.barrier b] }
     | .vkCmdDispatch g => dispatch cb g
     | .vkCmdDispatchIndirect args g =>
@@ -451,7 +498,7 @@ def run (s : Host) : List Action → Option Host
 namespace Sinter
 
 def storage (binding : Nat) (mode : AccessMode) (fixed stride : Nat) : BindingRequirement :=
-  ⟨0, binding, .storageBuffer, mode, fixed, stride, 0, 0⟩
+  ⟨0, binding, .storageBuffer, mode, fixed, stride, 0, 0, none⟩
 
 /-- One group scans a two-word header and 128 counts into 128 offsets. -/
 def mach_tile_bin_scan : ShaderInterfaceContract :=
@@ -459,13 +506,16 @@ def mach_tile_bin_scan : ShaderInterfaceContract :=
     pushConstantBytes := 0
     gridLimit := ⟨1, 1, 1⟩ }
 
-/-- Bound numCmds by both the tape capacity and the eight-word uint32 index
-calculation. The rasterizer divides by fbWidth and writes 64 RGBA pixels per group. -/
+def rasterOutput : BindingRequirement :=
+  { storage 1 .write 0 256 with extent := some ⟨0, 4⟩ }
+
+/-- Bound numCmds by both the tape capacity and the strict eight-word uint32
+index limit. The framebuffer must hold numPixels and 64 RGBA pixels per group. -/
 def fineRasterFor (maxCmds : Nat) : ShaderInterfaceContract :=
-  { bindings := [storage 0 .read (maxCmds * 32) 0, storage 1 .write 0 256]
+  { bindings := [storage 0 .read (maxCmds * 32) 0, rasterOutput]
     pushConstantBytes := 24
     gridLimit := ⟨65535, 1, 1⟩
-    wordLimits := [⟨1, 1, 0xFFFFFFFF⟩, ⟨5, 0, min maxCmds (2^29)⟩] }
+    wordLimits := [⟨1, 1, 0xFFFFFFFF⟩, ⟨5, 0, min maxCmds (2^29 - 1)⟩] }
 
 def mach_tile_fine_raster := fineRasterFor 1
 
@@ -531,6 +581,60 @@ theorem sampleSinterVulkan2PassFrame_ok :
   decide
 
 #trjitt_verify_axioms sampleSinterVulkan2PassFrame_ok
+
+/-- #tooth An identical tape and framebuffer fail before submission. Even one
+shared byte across different buffer windows conflicts with an atomic write. -/
+theorem tooth_intra_dispatch_alias_refused :
+    let tape : View := ⟨⟨3, 511, 32, [.storage]⟩, 0, 32⟩
+    let check := fun mode =>
+      checkDispatchContract
+        { bindings := [storage 0 mode 32 0, storage 1 .read 512 0], pushConstantBytes := 0 }
+        (pair tape pixels) [] ⟨1,1,1⟩
+    checkDispatchContract mach_tile_fine_raster (pair pixels pixels) [constants] ⟨2,1,1⟩ = false ∧
+    accepted (commands ([.vkBeginCommandBuffer false] ++
+      raster pixels [.vkCmdPushConstants constants] 2) ++ [.vkQueueSubmit2 0 0 1]) = false ∧
+    check .atomicIAdd = false ∧ check .readWrite = false ∧ check .read = true := by decide
+
+/-- #tooth Extra unsupported bits invalidate either scope even when the required
+RAW bits are present. HOST must be named explicitly alongside ALL_COMMANDS. -/
+theorem tooth_invalid_stage_access_refused :
+    let src := { publishOffsets with srcAccessMask := [.shaderStorageWrite, .transferWrite] }
+    let dst := { publishOffsets with dstAccessMask := [.shaderStorageRead, .indirectCommandRead] }
+    let host : VkBufferMemoryBarrier2 :=
+      ⟨offsets.span, [.allCommands], [.hostWrite], [.allCommands], [.hostRead]⟩
+    let barrier := fun b => accepted (commands
+      [.vkBeginCommandBuffer false, .vkCmdPipelineBarrier2 b, .vkEndCommandBuffer])
+    accepted (dependent src) = false ∧ accepted (dependent dst) = false ∧
+    barrier host = false ∧ checkSync2 [.barrier host] = false ∧
+    barrier { host with srcStageMask := [.host], dstStageMask := [.host] } = true ∧
+    accepted (dependent { src with
+      srcStageMask := [.transfer, .computeShader]
+      dstStageMask := [.allCommands]
+      dstAccessMask := dst.dstAccessMask }) = true := by decide
+
+/-- #tooth Neither an overflowing patch nor a short unaligned patch may hide
+the aligned value of a push word from the standalone checker. -/
+theorem tooth_misaligned_pushwrite_refused :
+    let push : List PushWrite := [⟨1, [0,16,2,0,0,1]⟩, ⟨0, [96,0,0,0,0,9999]⟩]
+    let check := fun ps =>
+      checkDispatchContract mach_tile_fine_raster (pair (slot 0) pixels) ps ⟨2,1,1⟩
+    readWord push 5 = some 9999 ∧ check push = false ∧
+    check [⟨1, [96]⟩, constants] = false := by decide
+
+/-- #tooth Exercise the two independent limits at their exact boundaries.
+The pixel count is measured against the selected view, even on a smaller launch. -/
+theorem tooth_fine_raster_boundary_refused :
+    let bytes := 2^29 * 32
+    let tape : View := ⟨⟨0, 0, bytes, [.storage]⟩, 0, bytes⟩
+    let check := fun n p => checkDispatchContract (fineRasterFor (2^29)) (pair tape pixels)
+      [⟨0, [p,16,2,0,0,n]⟩] ⟨1,1,1⟩
+    check (2^29 - 1) 128 = true ∧ check (2^29) 128 = false ∧
+    check 1 129 = false ∧ check 1 0xFFFFFFFF = false := by decide
+
+#trjitt_verify_axioms tooth_intra_dispatch_alias_refused
+#trjitt_verify_axioms tooth_invalid_stage_access_refused
+#trjitt_verify_axioms tooth_misaligned_pushwrite_refused
+#trjitt_verify_axioms tooth_fine_raster_boundary_refused
 
 /-- #tooth A release alone leaves byte zero available to memory but invisible to the read. -/
 theorem availability_without_visibility_refused :
@@ -618,25 +722,37 @@ def View.inBounds (v : View) (byte : Nat) : Prop :=
 
 /-- A local invocation may touch any byte below the declared envelope through its
 own group. This allows shared fixed tables, strided payloads, and reads of preceding
-groups' data. The conclusion covers the selected descriptor, the device allocation,
-and the lease used by both synchronization and timeline checks. -/
+groups' data. The conclusion covers push layout, the selected descriptor, the device
+allocation, the lease and pairwise separation of conflicting binding ranges. -/
 theorem checkDispatchContract_spatial_bounds_sound
     {c : ShaderInterfaceContract} {ds : List Descriptor} {push : List PushWrite} {g : Grid}
     (ok : checkDispatchContract c ds push g = true) :
+    g.gx ≤ 65535 ∧
+    (∀ p ∈ push, p.offset % 4 = 0 ∧ 0 < p.words.length ∧
+      p.offset + p.words.length * 4 ≤ c.pushConstantBytes) ∧
     (∀ l ∈ c.wordLimits, ∃ w, readWord push l.index = some w ∧
       l.lower ≤ w.toNat ∧ w.toNat ≤ l.upper) ∧
     (∀ i, i < c.pushConstantBytes → ∃ p ∈ push, p.offset ≤ i ∧ i < p.offset + p.words.length * 4) ∧
+    (c.bindings.map BindingRequirement.key).Nodup ∧
+    (∀ r ∈ c.bindings, ∀ s ∈ c.bindings, r.key ≠ s.key →
+      (r.accessMode ≠ .read ∨ s.accessMode ≠ .read) →
+      ∀ a b, r.lookup ds = some a → s.lookup ds = some b →
+        a.view.span.overlaps b.view.span = false) ∧
     ∀ r ∈ c.bindings, ∃ d ∈ ds,
       r.lookup ds = some d ∧ d.set = r.set ∧ d.binding = r.binding ∧
       d.descriptorType = r.descriptorType ∧ r.usage ∈ d.view.buffer.usageFlags ∧
+      r.footprint g ≤ d.view.range ∧
+      (∀ e, r.extent = some e → ∃ w, readWord push e.index = some w ∧
+        e.elementBytes * w.toNat ≤ d.view.range) ∧
       (∀ a ∈ r.accesses, Touch.mk d.view.span .computeShader a ∈ dispatchTouches c ds) ∧
       ∀ wx wy wz, wx < g.gx → wy < g.gy → wz < g.gz →
       ∀ byte, byte < r.footprint ⟨wx+1, wy+1, wz+1⟩ →
         d.view.inBounds byte := by
-  simp only [checkDispatchContract, Bool.and_eq_true, List.all_eq_true] at ok
-  refine ⟨?_, ?_, ?_⟩
+  simp only [checkDispatchContract, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨grid, writes⟩, limits⟩, covers⟩, distinct⟩, bindings⟩, pairs⟩ := ok
+  refine ⟨grid.1, fun p hp => of_decide_eq_true (writes p hp), ?_, ?_, distinct, ?_, ?_⟩
   · intro l hl
-    have valid := ok.1.1.2 l hl
+    have valid := limits l hl
     unfold WordLimit.check at valid
     split at valid
     · contradiction
@@ -644,17 +760,29 @@ theorem checkDispatchContract_spatial_bounds_sound
       exact ⟨w, hw, of_decide_eq_true valid⟩
   · intro i hi
     simpa only [List.any_eq_true, PushWrite.covers, decide_eq_true_eq] using
-      ok.1.2 i (List.mem_range.mpr hi)
+      covers i (List.mem_range.mpr hi)
+  · intro r hr s hs ne wr a b ha hb
+    simpa only [BindingRequirement.compatible, ite_eq_left (And.intro ne wr), ha, hb,
+      Bool.not_eq_true'] using pairs r hr s hs
   intro r hr
-  have checked := ok.2 r hr
+  have checked := bindings r hr
   unfold BindingRequirement.check at checked
   cases h : r.lookup ds with
   | none => simp [h] at checked
   | some d =>
     simp only [h, View.valid, Bool.and_eq_true, decide_eq_true_eq] at checked
+    obtain ⟨⟨valid, typeEq, _, rangeOk⟩, extentOk⟩ := checked
     have hk := List.find?_some (p := fun d : Descriptor => decide (d.set = r.set ∧ d.binding = r.binding)) h
     have key := of_decide_eq_true hk
-    refine ⟨d, List.mem_of_find?_eq_some h, rfl, key.1, key.2, checked.2.1, checked.1.1, ?_, ?_⟩
+    refine ⟨d, List.mem_of_find?_eq_some h, rfl, key.1, key.2, typeEq, valid.1, rangeOk, ?_, ?_, ?_⟩
+    · intro e he
+      rw [he] at extentOk
+      change e.fits push d.view.range = true at extentOk
+      unfold PushExtent.fits at extentOk
+      split at extentOk
+      · contradiction
+      · rename_i w hw
+        exact ⟨w, hw, of_decide_eq_true extentOk⟩
     · intro a ha
       refine List.mem_flatMap.mpr ⟨r, hr, ?_⟩
       rw [h]
@@ -663,38 +791,47 @@ theorem checkDispatchContract_spatial_bounds_sound
     have hbound : r.footprint ⟨wx+1, wy+1, wz+1⟩ ≤ r.footprint g :=
       Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (Nat.le_refl _)
         (Nat.mul_le_mul_right _ hx)) (Nat.mul_le_mul_right _ hy)) (Nat.mul_le_mul_right _ hz)
-    have hrange := Nat.lt_of_lt_of_le hbyte (Nat.le_trans hbound checked.2.2.2)
-    have hoff := checked.1.2.2.1
-    have hmem := checked.1.2.2.2
+    have hrange := Nat.lt_of_lt_of_le hbyte (Nat.le_trans hbound rangeOk)
+    have hoff := valid.2.2.1
+    have hmem := valid.2.2.2
     simp only [View.inBounds, Span.contains, Span.hi, View.span]
     omega
 
 #trjitt_verify_axioms checkDispatchContract_spatial_bounds_sound
 
 /-- Instantiate the envelope with the word arithmetic in mach_tile_fine_raster.
-Every eight-word command fetch and every byte of an RGBA store is in bounds.
-The unsigned command index calculation cannot wrap. -/
+The tape and framebuffer are disjoint. The strict command index, declared pixel
+count and launch bounds hold even for a grid with no active workgroups. -/
 theorem fineRaster_addresses {maxCmds : Nat} {ds : List Descriptor}
     {push : List PushWrite} {g : Grid}
     (ok : checkDispatchContract (fineRasterFor maxCmds) ds push g = true) :
-    ∃ width numCmds tape output,
+    ∃ width numCmds numPixels tape output,
       readWord push 1 = some width ∧ 0 < width.toNat ∧ readWord push 5 = some numCmds ∧
+      readWord push 0 = some numPixels ∧
       (storage 0 .read (maxCmds * 32) 0).lookup ds = some tape ∧
-      (storage 1 .write 0 256).lookup ds = some output ∧
+      rasterOutput.lookup ds = some output ∧
+      tape.view.span.overlaps output.view.span = false ∧
+      8 * numCmds.toNat < 2^32 ∧ 32 * numCmds.toNat ≤ tape.view.range ∧
+      4 * numPixels.toNat ≤ output.view.range ∧ g.gx * 64 ≤ 2^32 ∧
       ∀ wx wy wz, wx < g.gx → wy < g.gy → wz < g.gz →
         (∀ cmd, cmd < numCmds.toNat → ∀ word, word < 8 →
           cmd * 8 + word < 2^32 ∧
           ∀ b, b < 4 → tape.view.inBounds ((cmd * 8 + word) * 4 + b)) ∧
         (∀ localId, localId < 64 → ∀ b, b < 4 →
           output.view.inBounds ((wx * 64 + localId) * 4 + b)) := by
-  obtain ⟨limits, _, bindings⟩ := checkDispatchContract_spatial_bounds_sound ok
+  obtain ⟨gx, _, limits, _, _, apart, bindings⟩ := checkDispatchContract_spatial_bounds_sound ok
   obtain ⟨width, hw, pos, _⟩ := limits _ (.head _)
   obtain ⟨n, hn, _, bound⟩ := limits _ (.tail _ (.head _))
-  obtain ⟨src, _, hs, _, _, _, _, _, reads⟩ := bindings _ (.head _)
-  obtain ⟨dst, _, hd, _, _, _, _, _, stores⟩ := bindings _ (.tail _ (.head _))
-  refine ⟨width, n, src, dst, hw, pos, hn, hs, hd, ?_⟩
+  obtain ⟨src, _, hs, _, _, _, _, size, _, _, reads⟩ := bindings _ (.head _)
+  obtain ⟨dst, _, hd, _, _, _, _, _, extent, _, stores⟩ := bindings _ (.tail _ (.head _))
+  obtain ⟨pixels, hp, fits⟩ := extent ⟨0, 4⟩ rfl
+  have separate := apart _ (.head _) _ (.tail _ (.head _))
+    (by simp [BindingRequirement.key, storage, rasterOutput]) (.inr (by decide)) src dst hs hd
+  change n.toNat ≤ min maxCmds (2^29 - 1) at bound
+  simp only [BindingRequirement.footprint, storage, Nat.mul_zero, Nat.add_zero] at size
+  refine ⟨width, n, pixels, src, dst, hw, pos, hn, hp, hs, hd, separate,
+    by omega, by omega, fits, by omega, ?_⟩
   intro wx wy wz hx hy hz
-  change n.toNat ≤ min maxCmds (2^29) at bound
   constructor
   · intro cmd hc word hwrd
     refine ⟨by omega, ?_⟩
@@ -704,7 +841,7 @@ theorem fineRaster_addresses {maxCmds : Nat} {ds : List Descriptor}
     omega
   · intro localId hlocal b hb
     apply stores wx wy wz hx hy hz
-    simp only [BindingRequirement.footprint, storage, Nat.mul_zero]
+    simp only [BindingRequirement.footprint, rasterOutput, storage, Nat.mul_zero]
     omega
 
 #trjitt_verify_axioms fineRaster_addresses
@@ -794,7 +931,7 @@ private theorem sync_suffix (pre rest : List Op) (h : checkSync2 (pre ++ rest) =
   | nil => exact h
   | cons op _ ih =>
     cases op with
-    | barrier _ => exact ih h
+    | barrier _ => exact ih (Bool.and_eq_true_iff.mp h).2
     | use _ => exact ih (Bool.and_eq_true_iff.mp h).2
 
 #trjitt_verify_axioms sync_suffix
@@ -1271,7 +1408,6 @@ def checkAllocation {n : Nat} (counter tiles : View) (cap : Nat) (g : Grid)
     (start : UInt32) (count : Fin n → UInt32) : Bool :=
   checkCounter start count &&
   decide (0 < g.gx ∧ 0 < g.gy ∧ 0 < g.gz ∧ counter.span.lo % 4 = 0 ∧ tiles.span.lo % 4 = 0) &&
-  !counter.span.overlaps tiles.span &&
   checkDispatchContract (shader cap) (pair counter tiles) [] g
 
 /-- Adjacent suballocations are valid. Overwriting the counter or truncating
@@ -1307,17 +1443,20 @@ theorem allocation_bytes_sound {n : Nat} {count old : Fin n → UInt32} {co : Li
     (∀ i j k l, writes cap count old i k → writes cap count old j l →
       ∀ b c, b < 4 → c < 4 →
         tiles.span.lo + (k*4 + b) = tiles.span.lo + (l*4 + c) → i = j) := by
-  simp only [checkAllocation, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at checked
-  obtain ⟨⟨⟨fits, hx, hy, hz, _⟩, separate⟩, abi⟩ := checked
+  simp only [checkAllocation, Bool.and_eq_true, decide_eq_true_eq] at checked
+  obtain ⟨⟨fits, hx, hy, hz, _⟩, abi⟩ := checked
   obtain ⟨sum, _, bounds, unique, _⟩ :=
     atomicIAdd_rmw_intervals_pairwise_disjoint_and_exact_sum cap perm chain fits
-  obtain ⟨_, _, bindings⟩ := checkDispatchContract_spatial_bounds_sound abi
-  obtain ⟨a, _, ha, _, _, _, _, _, atomic⟩ := bindings _ (.head _)
-  obtain ⟨d, _, hd, _, _, _, _, _, store⟩ := bindings _ (.tail _ (.head _))
+  obtain ⟨_, _, _, _, _, apart, bindings⟩ := checkDispatchContract_spatial_bounds_sound abi
+  obtain ⟨a, _, ha, _, _, _, _, _, _, _, atomic⟩ := bindings _ (.head _)
+  obtain ⟨d, _, hd, _, _, _, _, _, _, _, store⟩ := bindings _ (.tail _ (.head _))
+  have separate := apart _ (.head _) _ (.tail _ (.head _))
+    (by simp [BindingRequirement.key, storage]) (.inl (by decide)) a d ha hd
   change some (Descriptor.mk 0 0 .storageBuffer counter) = some a at ha
   change some (Descriptor.mk 0 1 .storageBuffer tiles) = some d at hd
   cases ha
   cases hd
+  change counter.span.overlaps tiles.span = false at separate
   refine ⟨sum, fun b hb => atomic 0 0 0 hx hy hz b hb, ?_, ?_⟩
   · intro i k owns b hb
     have lt := (bounds i k owns).2
