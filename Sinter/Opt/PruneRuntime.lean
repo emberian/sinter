@@ -98,6 +98,294 @@ private theorem lookup (ok : check m p = true) (i : UInt16) :
     simp only [original,Array.getElem?_eq_none h,Option.getD_none]
     exact Nat.not_lt_of_ge sz
 
+/-! Relocation of calls does not change CFG edges, definitions, or
+    observation points. Only the two call typing rules consult the table.
+    Transport their bounds and signatures through the inverse index. -/
+namespace Typing
+
+private abbrev Slots := List SinterSlot
+private abbrev Slices := Array Slots
+variable {ρ : UInt16 → UInt16} {f g : SinterFunc} {a b : Array SinterFunc}
+
+private structure Header (f g : SinterFunc) : Prop where
+  blocks : f.blocks = g.blocks
+  ops : f.numOps = g.numOps
+  regs : f.numRegs = g.numRegs
+  types : f.regTypes = g.regTypes
+  arity : f.arity = g.arity
+  ret : f.retTy = g.retTy
+  ext : f.opExt = g.opExt
+  args : f.getArgs = g.getArgs
+  table : f.getTable = g.getTable
+
+private theorem header (h : checkRow ρ f g = true) : Header f g := by
+  have e := Dce.exactFuncEq_eq (Bool.and_eq_true_iff.mp h).1
+  have x0 := congrArg SinterFunc.blocks e
+  have x1 := congrArg SinterFunc.numOps e
+  have x2 := congrArg SinterFunc.numRegs e
+  have x3 := congrArg SinterFunc.regTypes e
+  have x4 := congrArg SinterFunc.arity e
+  have x5 := congrArg SinterFunc.retTy e
+  have x6 := congrArg SinterFunc.opExt e
+  have x7 := congrArg SinterFunc.getArgs e
+  have x8 := congrArg SinterFunc.getTable e
+  exact ⟨x0,x1,x2,x3,x4,x5,x6,x7,x8⟩
+
+private theorem Header.edges (h : Header f g) : f.tableEdges = g.tableEdges := by
+  funext o n d
+  simp only [SinterFunc.tableEdges,h.table]
+
+private theorem Header.reg (h : Header f g) : regTy? f = regTy? g := by
+  funext r
+  simp only [regTy?,h.types]
+
+private def back (ρ : UInt16 → UInt16) (ys : Slices) := ys.map (List.map (rename ρ))
+
+private theorem back_at (ρ : UInt16 → UInt16) (ys : Slices) (i : Nat) :
+    (back ρ ys)[i]! = ys[i]!.map (rename ρ) := by
+  simp only [back,Array.getElem!_eq_getD,Array.getD_eq_getD_getElem?,Array.getElem?_map]
+  cases ys[i]? <;> rfl
+
+private theorem slices (h : Header f g) {ss : Slots} (df : f.decodeAllSlots = some (ss.map (rename ρ)))
+    (dg : g.decodeAllSlots = some ss) : f.blockSlices = g.blockSlices.map (back ρ) := by
+  rw [← SinterFunc.blockSlices_eq_windows]
+  simp only [SinterFunc.blockSlicesList,SinterFunc.slicesList,df,dg,h.blocks,h.ops]
+  have aux (xs : List Nat) (s t : Slices → Nat → Option Slices)
+      (ok : ∀ v i, s (back ρ v) i = (t v i).map (back ρ)) (v : Slices) :
+      xs.foldlM s (back ρ v) = (xs.foldlM t v).map (back ρ) := by
+    induction xs generalizing v with
+    | nil => rfl
+    | cons i xs ih =>
+      rw [List.foldlM_cons,List.foldlM_cons,ok]
+      cases t v i <;> simp [ih]
+  have emp : back ρ Array.empty = Array.empty := by apply Array.ext'; simp [back]; rfl
+  conv => lhs; arg 2; rw [← emp]
+  refine aux _ _ _ ?_ Array.empty
+  intro v i
+  simp only [← List.map_drop,← List.map_take,List.length_map]
+  split <;> try rfl
+  split <;> simp [back]
+
+private theorem pred (h : Header f g) (ρ : UInt16 → UInt16) (ys : Slices) (n : Nat) :
+    blockPredsFromSlices f n (back ρ ys) = blockPredsFromSlices g n ys := by
+  unfold blockPredsFromSlices
+  congr 1
+  funext ps i
+  rw [back_at,List.getLast?_map,h.edges]
+  cases ys[i]!.getLast? with
+  | none => rfl
+  | some t => cases t <;> rfl
+
+private theorem localDefs (h : Header f g) (ρ : UInt16 → UInt16) (xs : Slots) (blk : SinterBlock) :
+    blockLocalNonTokDefsSlice f blk (xs.map (rename ρ)) = blockLocalNonTokDefsSlice g blk xs := by
+  simp only [blockLocalNonTokDefsSlice,h.args,List.length_map,← List.map_take]
+  split <;> try rfl
+  rw [List.foldlM_map]
+  congr 1
+  funext ds s
+  cases s <;> rfl
+
+private theorem tokens (ρ : UInt16 → UInt16) (xs : Slots) (ds : List VReg) :
+    addBlockTokAndGuardDefsSlice (xs.map (rename ρ)) ds = addBlockTokAndGuardDefsSlice xs ds := by
+  simp only [addBlockTokAndGuardDefsSlice,List.length_map,← List.map_take,List.foldlM_map]
+  congr 1
+  funext ds s
+  cases s <;> rfl
+
+private theorem dom (h : Header f g) (ρ : UInt16 → UInt16) (ys : Slices) :
+    computeDomDefsFromSlices f (back ρ ys) = computeDomDefsFromSlices g ys := by
+  have size : (back ρ ys).size = ys.size := by simp [back]
+  simp only [computeDomDefsFromSlices,h.blocks,size,back_at,localDefs h,tokens,pred h]
+
+private theorem obs (ρ : UInt16 → UInt16) (ss : Slots) :
+    sliceHasObservePt (ss.map (rename ρ)) = sliceHasObservePt ss := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih =>
+    unfold sliceHasObservePt at *
+    cases s <;> simp only [List.map_cons,List.any_cons,ih] <;> rfl
+
+private theorem observed (h : Header f g) (ρ : UInt16 → UInt16) (ys : Slices) :
+    checkObserveBoundedSlices f (back ρ ys) = checkObserveBoundedSlices g ys := by
+  have size : (back ρ ys).size = ys.size := by simp [back]
+  simp only [checkObserveBoundedSlices,h.blocks,size,back_at,List.length_map,List.getLast?_map,obs,h.edges]
+  congr 2
+  funext i
+  cases ys[i]!.getLast? with
+  | none => rfl
+  | some t => cases t <;> rfl
+
+
+
+
+private def Calls (ρ : UInt16 → UInt16) (a b : Array SinterFunc) : Prop :=
+  ∀ i (hi : (ρ i).toNat < a.size), ∃ hj : i.toNat < b.size,
+    a[(ρ i).toNat].arity = b[i.toNat].arity ∧ a[(ρ i).toNat].retTy = b[i.toNat].retTy
+
+set_option maxHeartbeats 2500000 in
+private theorem ops (h : Header f g) (c : Calls ρ a b) (ss : Slots)
+    (k : VReg) (ds : List VReg) (gs : List GuardFact) (v)
+    (ok : checkBlockOps a f (ss.map (rename ρ)) k ds gs = some v) :
+    checkBlockOps b g ss k ds gs = some v := by
+  induction ss generalizing k ds gs with
+  | nil => exact ok
+  | cons s ss ih =>
+    have non : isDefinedNonTok f = isDefinedNonTok g := by
+      funext xs r; simp only [isDefinedNonTok,h.reg]
+    have ty : isDefinedTy f = isDefinedTy g := by
+      funext xs r t; simp only [isDefinedTy,h.reg]
+    have defn : checkDefineNonTok f = checkDefineNonTok g := by
+      funext xs r t; simp only [checkDefineNonTok,h.reg]
+    have tok : checkDefineFreshTok f = checkDefineFreshTok g := by
+      funext xs r; simp only [checkDefineFreshTok,h.reg]
+    cases s <;> simp only [List.map_cons,rename,checkBlockOps,SinterSlot.isTerminator,
+      Bool.false_eq_true,↓reduceIte,non,ty,defn,tok,h.reg,h.args,bind,Option.bind] at ok ⊢ <;> try contradiction
+    case' call _ _ _ i _ _ _ =>
+      split at ok <;> try contradiction
+      rename_i valid
+      obtain ⟨hj,ar,ret⟩ := c i valid
+      simp only [hj,↓reduceDIte,ar,ret] at ok ⊢
+    all_goals
+      repeat' first | contradiction | split at ok | simp only at ok
+      simp (disch := assumption) only [*,↓reduceIte]
+    all_goals
+      split <;> simp_all only [Bool.false_eq_true] <;> grind
+
+
+
+private theorem block (h : Header f g) (c : Calls ρ a b) (ss : Slots)
+    (i : Nat) (blk : SinterBlock) (ds : List VReg)
+    (ok : checkBlockWfSlice a f i blk (ss.map (rename ρ)) ds = true) :
+    checkBlockWfSlice b g i blk ss ds = true := by
+  have jump : checkJumpEdge f = checkJumpEdge g := by
+    funext ds t o n
+    simp only [checkJumpEdge,h.blocks,h.args,isDefinedNonTok,h.reg]
+  have table : f.validTable = g.validTable := by
+    funext o n d
+    simp only [SinterFunc.validTable,h.table,h.blocks]
+  simp only [checkBlockWfSlice,h.ops,h.arity,h.ret,h.args,h.reg,List.length_map,List.getLast?_map,
+    ← List.map_take,jump,table,isDefinedNonTok,isDefinedTy] at ok ⊢
+  cases he : ss.getLast? with
+  | none => rw [he] at ok; exact ok
+  | some t =>
+    rw [he] at ok
+    simp only [Option.map_some] at ok
+    have term : (rename ρ t).isTerminator = t.isTerminator := by cases t <;> rfl
+    rw [term] at ok
+    iterate 9 (split at ok <;> try contradiction)
+    all_goals
+      rename_i _ tok defs gs pass
+      have hx := ops h c _ _ _ _ _ pass
+      simp only [*,Bool.false_eq_true,↓reduceIte]
+      cases t <;> simp only [rename] at ok <;> first | exact ok | rfl | contradiction | skip
+      have non : isDefinedNonTok f = isDefinedNonTok g := by
+        funext xs r; simp only [isDefinedNonTok,h.reg]
+      split at ok <;> try contradiction
+      rename_i valid
+      obtain ⟨hj,ar,ret⟩ := c _ valid
+      simpa only [hj,↓reduceDIte,ar,ret,non] using ok
+
+
+
+private theorem transport (c : Calls ρ a b) (r : checkRow ρ f g = true)
+    (live : g.blockSlices.all (Liveness.valid g) = true)
+    (dg : g.decodeAllSlots.isSome = true) (ok : checkFuncWf a f = true) :
+    checkFuncWf b g = true := by
+  obtain ⟨ss,hg⟩ := Option.isSome_iff_exists.mp dg
+  have h := header r
+  have df : f.decodeAllSlots = some (ss.map (rename ρ)) := by
+    obtain ⟨_,eq⟩ := Bool.and_eq_true_iff.mp r
+    cases hf : f.decodeAllSlots with
+    | none =>
+      simp only [checkFuncWf,checkFuncSlices,← SinterFunc.blockSlices_eq_windows,
+        SinterFunc.blockSlicesList,SinterFunc.slicesList,hf,Bool.and_false] at ok
+      contradiction
+    | some xs =>
+      simp only [hf,hg,decide_eq_true_eq] at eq
+      rw [eq]
+  have bytes : g.opsSlab.size = 16 * g.numOps.toNat := by
+    have len := SinterFunc.decoded_length _ _ _ (g.decode_spec.symm.trans hg)
+    rw [Array.length_toList] at len
+    exact len
+  simp only [checkFuncWf,checkFuncSlices,h.blocks,h.ops,h.regs,h.types,h.ext,
+    slices h df hg,Bool.and_eq_true] at ok ⊢
+  refine ⟨⟨ok.1.1,beq_iff_eq.mpr bytes⟩,?_⟩
+  cases hs : g.blockSlices with
+  | none => simp [hs] at ok
+  | some ys =>
+    have pass := ok.2
+    simp only [hs,Option.map_some,observed h,dom h,Bool.and_eq_true,back_at] at pass
+    rw [Bool.and_eq_true]
+    simp only [hs, Option.all_some] at live
+    refine ⟨Bool.and_eq_true_iff.mpr ⟨pass.1.1,live⟩,?_⟩
+    have all := pass.2
+    split at all <;> try contradiction
+    rename_i ds he
+    exact List.all_eq_true.mpr fun i hi => block h c _ _ _ _ (List.all_eq_true.mp all i hi)
+
+end Typing
+
+/-- Check relocated liveness and the partition of the relocation table. A call into the
+    original runtime must still point inside the retained prefix. -/
+def partitioned (p : RuntimeSlice) (n : Nat) : Bool :=
+  (p.ir.funcs.toList.take p.rtCount).all (fun g => g.blockSlices.all (Liveness.valid g)) &&
+  p.rtCount ≤ p.ir.funcs.size && p.ir.funcs.size ≤ 65535 && n ≤ 65535 &&
+  (List.range p.ir.funcs.size).all fun i =>
+    decide (i < p.rtCount ↔ (p.original i.toUInt16).toNat < n)
+
+/-- A linker witness and the original library proof suffice for every
+    runtime row. The suffix is free to change its implementation. -/
+theorem prefix_wf {rt : Array SinterFunc} {dst : SinterModule}
+    (src : ∀ i (hi : i < rt.size) (hj : i < m.funcs.size), m.funcs[i] = rt[i])
+    (wf : rt.toList.all (checkFuncWf rt) = true)
+    (link : check m p = true) (part : p.partitioned rt.size = true)
+    (size : p.ir.funcs.size = dst.funcs.size)
+    (same : ∀ i (hi : i < p.ir.funcs.size) (hj : i < dst.funcs.size), i < p.rtCount →
+      dst.funcs[i] = p.ir.funcs[i])
+    (decoded : ∀ i (hi : i < dst.funcs.size), i < p.rtCount → dst.funcs[i].decodeAllSlots.isSome = true) :
+    (dst.funcs.toList.take p.rtCount).all (checkFuncWf dst.funcs) = true := by
+  simp only [check,Bool.and_eq_true,beq_iff_eq] at link
+  simp only [partitioned,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at part
+  obtain ⟨⟨⟨⟨live,_⟩,small⟩,bound⟩,index⟩ := part
+  have row (i : Nat) (hi : i < p.ir.funcs.size) (hj : i < dst.funcs.size) (h : i < p.rtCount)
+      (old : (p.original i.toUInt16).toNat < rt.size) :
+      checkRow p.original rt[(p.original i.toUInt16).toNat] dst.funcs[i] = true := by
+    rw [same i hi hj h]
+    have r := List.all_eq_true.mp link.2 i (List.mem_range.mpr hi)
+    simp only [hi,↓reduceDIte] at r
+    split at r <;> try contradiction
+    rename_i h'
+    rwa [src _ old h'] at r
+  have calls : Typing.Calls p.original rt dst.funcs := by
+    intro i hi
+    have h : i.toNat < p.ir.funcs.size := by
+      by_cases he : i.toNat < p.ir.funcs.size
+      · exact he
+      · have le : p.oldIds.size ≤ i.toNat := link.1.1.2 ▸ Nat.le_of_not_lt he
+        simp only [original,Array.getElem?_eq_none le,Option.getD_none] at hi
+        exact False.elim (Nat.not_lt_of_ge bound hi)
+    have hj : i.toNat < dst.funcs.size := size ▸ h
+    have inside := (index _ (List.mem_range.mpr h)).mpr (by simpa using hi)
+    have r := row _ h hj inside (by simpa using hi)
+    simp only [UInt16.ofNat_toNat] at r
+    exact ⟨hj,(Typing.header r).arity,(Typing.header r).ret⟩
+  apply List.all_eq_true.mpr
+  intro g hg
+  obtain ⟨i,hi,eq⟩ := List.getElem_of_mem hg
+  simp only [List.length_take,Array.length_toList] at hi
+  have hd : i < dst.funcs.size := by omega
+  have hp : i < p.ir.funcs.size := by omega
+  have h : i < p.rtCount := by omega
+  rw [List.getElem_take,Array.getElem_toList] at eq
+  subst g
+  have old := (index i (List.mem_range.mpr hp)).mp h
+  have lv : dst.funcs[i].blockSlices.all (Liveness.valid dst.funcs[i]) = true := by
+    rw [same i hp hd h]
+    apply live
+    have l : i < (p.ir.funcs.toList.take p.rtCount).length := by simp; omega
+    simpa using List.getElem_mem (l := p.ir.funcs.toList.take p.rtCount) l
+  exact Typing.transport calls (row i hp hd h old) lv (decoded i hd h) (List.all_eq_true.mp wf _ (by simp))
+
 def restoreSnap (p : RuntimeSlice) (s : ObserveSnap) : ObserveSnap :=
   {s with funcId := p.original s.funcId}
 
@@ -118,9 +406,9 @@ set_option maxHeartbeats 1800000 in
 private theorem step (ok : check m p = true) (s : ExecState) :
     stepState m (p.restoreState s) = (stepState p.ir s).map p.restore := by
   rcases lookup ok s.funcId with ⟨hf,hg⟩ | ⟨hf,hg,r⟩
-  · simp only [stepState,restoreState,hf,hg,↓reduceDIte,Option.map_none]
+  · simp only [stepState, stepWith,restoreState,hf,hg,↓reduceDIte,Option.map_none]
   unfold restoreState
-  simp only [stepState,hf,hg,↓reduceDIte]
+  simp only [stepState, stepWith,hf,hg,↓reduceDIte]
   rw [r.slots, r.args, r.table]
   rw [r.blocks]
   split

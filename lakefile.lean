@@ -27,9 +27,20 @@ lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 lean_lib «Sinter» where
 
+/-- The Linux host driver can serve static usage before starting the Lean runtime.
+    This object is linked only into the host compiler. -/
+target sinter_usage.o pkg : FilePath := do
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_usage.c")
+  let usage ← inputTextFile (pkg.dir / "Sinter" / "CliUsage.txt")
+  let deps := src.zipWith (fun path _ => path) usage
+  buildO (pkg.buildDir / "c" / "sinter_usage.o") deps #[] #["-std=c23", "-O2", "-fPIC"]
+    ((← getLeanSysroot) / "bin" / "leanc") getLeanTrace
+
 @[default_target]
 lean_exe «sinterc» where
   root := `Sinter.Cli
+  moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o] else #[]
+  moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
 
 lean_exe «sinter-emit-tables» where
   root := `tests.decision_tree
@@ -158,18 +169,11 @@ lean_exe «sinter-check-env» where
 lean_lib «Inputs» where
   srcDir := "tests/upfront"
 
-lean_exe «sinter-upfront-test» where
-  srcDir := "tests/upfront"
-  root := `UpfrontTest
-
 lean_exe «sinter-emit-sbpf» where
   root := `Sinter.Bootstrap.EmitSbpf
 
 lean_exe «sinter-emit-wasm» where
   root := `Sinter.Bootstrap.EmitWasm
-
-lean_exe «sinter-emit-perceus» where
-  root := `Sinter.Bootstrap.EmitPerceus
 
 lean_exe «sinter-emit-vat» where
   root := `Sinter.Bootstrap.EmitVat
@@ -179,12 +183,6 @@ lean_exe «sinter-atomic-native» where
 
 lean_exe «sinter-atomic-frontend» where
   root := `tests.AtomicFrontend
-
-lean_exe «sinter-emit-incin» where
-  root := `Sinter.Bootstrap.EmitIncin
-
-lean_exe «sinter-emit-incin-fast» where
-  root := `Sinter.Bootstrap.EmitIncinFast
 
 @[default_target]
 lean_exe «trjitt» where

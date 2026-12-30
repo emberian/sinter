@@ -182,7 +182,7 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : FuncAt m m.entryFu
         exact total_ok op safe.1 _ _
       have step : stepState m (state m.entryFunc 0 pc r u [] a []) =
           some (.next (state m.entryFunc 0 (pc+1) (wr r d (evalPat q env)) u [] a [])) := by
-        unfold stepState
+        unfold stepState stepWith
         simp only [state, hi, he, hb', hs, ↓reduceDIte]
         change (match evalAlu op (rd r x) (rd r y) with
           | some w => some (StepOutcome.next (state m.entryFunc 0 (pc+1) (wr r d w) u [] a []))
@@ -196,7 +196,7 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : FuncAt m m.entryFu
       rename_i safe
       have step : stepState m (state m.entryFunc 0 pc r u [] a []) =
           some (.next (state m.entryFunc 0 (pc+1) (wr r d w) (wr (pad r.size u) d 0) [] a [])) := by
-        unfold stepState
+        unfold stepState stepWith
         simp only [state, hi, he, hb', hs, ↓reduceDIte]
         rfl
       rw [step]
@@ -204,7 +204,7 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : FuncAt m m.entryFu
     · rename_i x tok hs
       cases ok
       rw [agree]
-      unfold stepState
+      unfold stepState stepWith
       simp only [state, hi, he, hb', hs, ↓reduceDIte]
       rfl
     · contradiction

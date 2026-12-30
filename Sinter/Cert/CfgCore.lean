@@ -243,7 +243,7 @@ theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : Sint
   have hh : st.blkId.toNat < m.funcs[st.funcId.toNat].blocks.size := by
     rw [he,hs.block]; exact hb
   have slot : fn.getSlot? st.pc.toNat = some sl := hs.pc.symm ▸ hi
-  unfold stepState
+  unfold stepState stepWith
   rw [dite_eq_left hf, dite_eq_left hh, he, slot]
   cases sl with
   | const64 _ dst v =>

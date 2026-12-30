@@ -220,7 +220,7 @@ theorem tooth_atomic_motion_refused (o : MemOrder) (op : AtomicRmwOp) :
     let slots : List SinterSlot :=
       [.atomicLoad64 2 3 o 0 0 1 0, .atomicStore64 3 o 0 0 0 1 0,
        .atomicCas64 2 3 o 0 0 0 0 1 8, .atomicRmw64 op 2 3 o 0 0 0 1 8, .atomicFence 3 o 1]
-    slots.all (fun s => (Motion.read s).isNone && !Dce.dropSlot ⟨false, ByteArray.empty⟩ s) = true := rfl
+    slots.all (fun s => (Motion.read s).isNone && !Dce.dropSlot ⟨false, #[]⟩ s) = true := rfl
 
 private def atomicPair (a b c : SinterSlot) (tok : VReg) : SinterModule :=
   { funcs := #[SinterFunc.ofSlots "atomic_pair" 1 .i64

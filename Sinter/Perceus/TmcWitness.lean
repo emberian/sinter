@@ -15,9 +15,9 @@ open Sinter.Ir.Slab
 def mapSucc : AnfModule :=
   let step := AnfExp.letVal 3 (.prim .add (.var 2) (.scalar 1))
     (.letVal 4 (.directCall 0 [.var 1])
-      (.letVal 5 (.ctorBox 1 [.var 4, .var 3]) (.ret (.var 5))))
+      (.letVal 5 (.ctorBox 1 [.var 4, .var 3]) (.ret (.var 5)) (.scannedPtr 1)))
   ⟨[{ name := "mapSucc", params := [(0,.owned)],
-      layout := {rawCounts := [(5,1)], rawReads := [2]},
+      signature := .reads [2],
       body := .cases 0 [.mk 0 true [] (.ret (.scalar 0)), .mk 1 false [1,2] step] none }], 0⟩
 
 def mapSsa := lower (perceusCompileModule mapSucc) Runtime.runtimeFuncs
@@ -54,10 +54,10 @@ local elab "eval_template" : term => abstractOp ``evalModule ``runSteps
 private def stepWith : (SinterFunc → Nat → Option SinterSlot) →
     SinterModule → ExecState → Option StepOutcome := step_template
 
-private def indexedStep := stepWith SinterFunc.slotReader
+private def indexedStep := stepWith SinterFunc.indexedReader
 
 private theorem indexedStep_eq : indexedStep = stepState := by
-  rw [indexedStep, SinterFunc.slotReader_eq]
+  rw [indexedStep, SinterFunc.indexedReader_eq, SinterFunc.slotReader_eq]
   rfl
 
 private def indexedRun : Nat → SinterModule → ExecState → Option StepOutcome

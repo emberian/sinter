@@ -51,14 +51,14 @@ private def stores (slots : List SinterSlot) (d : UInt32) : Nat :=
     | .sliceStore _ _ _ _ _ _ off => d == off
     | _ => false).length
 
--- The sole header store must target the child loaded from the first
--- field on the shared path. The reusable parent keeps its header.
-private def childIncrementOnly (slots : List SinterSlot) : Bool :=
+-- The shared-edge retain targets the child. The other two stores
+-- decrement the shared parent or reinstall the unique shell header.
+private def childIncrement (slots : List SinterSlot) : Bool :=
   let targets := slots.filterMap fun
     | .sliceStore .w64 _ 0 p _ _ 0 => some p
     | _ => none
   slots.any fun
-    | .sliceLoad .w64 true child 0 0 _ 8 => child != 0 && targets == [child]
+    | .sliceLoad .w64 true child 0 0 _ 8 => child != 0 && targets.count child == 1
     | _ => false
 
 -- First field on the slow edge only. Second once after the join.
@@ -66,8 +66,8 @@ set_option maxRecDepth 65536 in
 theorem diffStores :
     let f := lowerAnfDecl stubs reuse
     let slots := f.decodeAllSlots.getD []
-    stores slots 8 == 1 && stores slots 16 == 1 && stores slots 0 == 1 && childIncrementOnly slots &&
-      stores slots 32 == 1 && !direct f runtimeDupIdx && direct f runtimeReuseAllocIdx := by decide +kernel
+    stores slots 8 == 1 && stores slots 16 == 1 && stores slots 0 == 3 && childIncrement slots &&
+      stores slots 32 == 1 && !direct f runtimeDupIdx && !direct f runtimeReuseAllocIdx && direct f runtimeAllocIdx := by decide +kernel
 
 private def dupOnly : SinterModule :=
   let f := lowerAnfDecl stubs {
@@ -112,12 +112,18 @@ private theorem checked_iff (m : SinterModule) (fuel work : Nat) (post : Result 
       post (evalModulePredecoded fuel m [] (mkFreshHeapArenas 2048 work)) = true := by
   rw [checked, checkModuleWf_eq_fast, checkSuffix_eq _ runtimeFuncs_wf m hp, Bool.and_eq_true]
 
--- The mixed dispatcher has a much larger CFG. Bound its peak with
--- separate checks, but share the reduction for the small single-row tests.
-local macro "replay_pap" : tactic =>
+-- Check each generated procedure separately. In particular, the dispatcher
+-- and the execution trace need independent kernel reduction caches.
+local macro "replay_pap " n:num : tactic =>
   `(tactic| (
     rw [checkModuleWf_eq_fast, checkSuffix_eq runtimeFuncs runtimeFuncs_wf, eval_runtime]
-    · decide +kernel
+    · rw [Bool.and_eq_true]
+      refine ⟨?_, by as_aux_lemma => decide +kernel⟩
+      rw [checkSuffix, Bool.and_eq_true]
+      refine ⟨by decide +kernel, ?_⟩
+      iterate $n
+        refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+      decide +kernel
     all_goals witness_refl))
 
 private def word (bs : List UInt8) (off : Nat) : UInt64 :=
@@ -134,7 +140,7 @@ theorem saturated :
       | some (rv,h :: _) => rv == tagScalar 21 && word h 24 == 2
       | _ => false := by
   dsimp only
-  replay_pap
+  replay_pap 5
 
 private def recycle (oldTag : UInt16) : Bool :=
   let d := { reuse with
@@ -156,7 +162,7 @@ set_option maxHeartbeats 6400000 in
 Both executions consume a unique shell and return one live object. -/
 theorem tooth_crossTag : recycle 9 && recycle 8 := by
   apply Bool.and_eq_true_iff.mpr
-  constructor <;> dsimp only [recycle, checked] <;> replay_pap
+  constructor <;> dsimp only [recycle, checked] <;> replay_pap 1
 
 /-- #tooth. Duplicate binder `[2, 2]` in `reset` must still store slot 0 when
     reusing `[.var 2, .var 2]` (not leave old slot 0 intact!). -/
@@ -182,10 +188,9 @@ private def dupBinderReuse : Bool :=
 private def crossSplitReuse : Bool :=
   let d : AnfFunDecl := {
     name := "crossSplit", params := []
-    layout := { rawCounts := [(4, 1)] }
     body := .letVal 0 (.ctorBox 9 [.scalar 5, .scalar 7])
       (.reset 1 0 2 [2, 3]
-        (.letVal 4 (.reuseCtor 1 9 [.var 2, .scalar 19]) (.ret (.var 4)))) }
+        (.letVal 4 (.reuseCtor 1 9 [.var 2, .scalar 19]) (.ret (.var 4)) (.scannedPtr 1))) }
   let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
   checked m 2400 64 fun result =>
     match result with
@@ -244,9 +249,9 @@ theorem tooth_reuse_dup_and_split :
     dupBinderReuse = true ∧ crossSplitReuse = true := by
   constructor
   · dsimp only [dupBinderReuse, checked]
-    replay_pap
+    replay_pap 1
   · dsimp only [crossSplitReuse, checked]
-    replay_pap
+    replay_pap 1
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 12000000 in
@@ -255,7 +260,13 @@ theorem tooth_multi_pap_mixed_over_under :
   dsimp only [multiPapMixedAndOverUnder]
   apply (checked_iff _ _ _ _ (by witness_refl)).mpr
   constructor
-  · decide +kernel
+  · rw [checkSuffix, Bool.and_eq_true]
+    refine ⟨by decide +kernel, ?_⟩
+    iterate 3
+      refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+    check_next_proc
+    check_next_proc
+    decide +kernel
   · rw [eval_runtime]
     · decide +kernel
     · witness_refl

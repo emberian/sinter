@@ -1,0 +1,118 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Perceus.TmcAndLayout
+import Sinter.Runtime.Allocator
+import Sinter.Cert.CheckNative
+import Sinter.Object.Elf64Host
+
+open Sinter.Perceus Sinter.Runtime Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Object.Elf64Host
+
+private def grow : AnfFunDecl := {
+  name := "grow", params := [(0,.owned)]
+  body := .cases 0 [.mk 2 false [1,2]
+    (.letVal 4 (.ctorBox 3 [.var 1,.var 2,.scalar 19]) (.ret (.var 4)) (.scannedPtr 1))] none }
+
+private def shrink : AnfFunDecl := {
+  name := "shrink", params := [(0,.owned)], signature := .reads [3]
+  body := .cases 0 [.mk 3 false [1,2,3]
+    (.letVal 4 (.ctorBox 2 [.var 1,.var 2]) (.ret (.var 4)))] none }
+
+private def consume : AnfFunDecl := {
+  name := "consume", params := [(0,.owned)], signature := .reads [3]
+  body := .cases 0 [.mk 3 false [1,2,3] (.ret (.var 1))] none }
+
+private def spine : AnfFunDecl := {
+  name := "spine", params := [(0,.owned)], signature := .scalars [0]
+  body := .ifScalar (.var 0)
+    (.letVal 1 (.prim .sub (.var 0) (.scalar 1))
+      (.letVal 2 (.directCall 3 [.var 1])
+        (.letVal 3 (.ctorBox 8 [.var 0,.var 2])
+          (.letVal 4 (.ctorBox 9 [.var 3,.var 0]) (.ret (.var 4))))))
+    (.tailCall 4 [.var 0]) }
+
+private def baseCase : AnfFunDecl := {
+  name := "finish", params := [(0,.owned)], body := .ret (.var 0) }
+
+private def reader : AnfFunDecl := {
+  name := "readSecond", params := [(0,.borrowed)]
+  body := .letVal 1 (.projField 0 1) (.ret (.var 1)) }
+
+private def temporary (pap : Bool) : AnfFunDecl := {
+  name := if pap then "localPap" else "localCtor", params := [(0,.owned)]
+  body := .letVal 1 (if pap then .mkPap 8 2 [.var 0] else .ctorBox 6 [.scalar 7,.var 0])
+    (.tailCall 5 [.var 1]) }
+
+private def target : AnfFunDecl := {
+  name := "target", params := [(0,.owned),(1,.owned)], body := .ret (.var 0) }
+
+private def src : AnfModule :=
+  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target],0⟩
+
+private def rc := perceusCompileModule src true
+
+set_option maxRecDepth 16384 in
+example : Tmc.eligible 3 rc.funcs[3]! &&
+    !(tmcSite? {} 2 (.letVal 3 (.ctorBox 1 [.var 2,.var 2]) (.ret (.var 3)))).isSome &&
+    !(tmcSite? {slots := [(3,.scannedPtr 1,false)]} 2 (.letVal 3 (.ctorBox 1 [.var 2]) (.ret (.var 3)))).isSome &&
+    !(tmcSite? {} 2 (.letVal 3 (.ctorBox 1 [.var 2])
+      (.letVal 4 (.ctorBox 2 [.var 3,.var 2]) (.ret (.var 4))))).isSome := by decide +kernel
+
+example :
+    let box := AnfRhs.ctorBox 6 [.scalar 7,.var 0]
+    let call := AnfExp.letVal 2 (.directCall 0 [.var 1]) (.drop 1 (.ret (.var 2)))
+    LowerM.frameEligible [reader] 1 box call &&
+    !LowerM.frameEligible [{reader with body := .dup 0 (.ret (.var 0))}] 1 box call &&
+    !LowerM.frameEligible [target] 1 box call &&
+    !LowerM.frameEligible [] 1 box (.ret (.var 1)) &&
+    !LowerM.frameEligible [] 1 box (.letVal 2 (.mkArray [.var 1]) (.drop 1 (.ret (.var 2)))) := by
+  decide +kernel
+
+-- Exercise actual machine argument moves, including reversals which
+-- would corrupt the incoming area with sequential overlapping stores.
+private def stackCalls (offset n : Nat) : List AnfFunDecl :=
+  let ps := List.range n
+  let params := ps.map (·,BorrowMode.owned)
+  let signature := FieldLayout.words ps true
+  let xs := ps.map fun i => AnfAtom.scalar (0x8000000000000000 + i.toUInt64)
+  let order := (ps.take 5) ++ (ps.drop 5).reverse
+  [{name := s!"stack{n}", params := [], body := .tailCall (offset+1) xs,
+    signature := .words [] true},
+   {name := s!"reverse{n}", params, signature,
+    body := .letVal n (.directCall (offset+2) (order.map AnfAtom.var)) (.ret (.var n)) (.rawWord 64)},
+   {name := s!"sixth{n}", params, signature, body := .ret (.var 5)}]
+
+def main (args : List String) : IO Unit := do
+  let calls := (List.range 11).flatMap fun i => stackCalls (rc.funcs.length + 3*i) (i+6)
+  let m := Tmc.lower {rc with funcs := rc.funcs ++ calls} runtimeFuncs
+  for i in [0:11] do
+    let f := m.funcs[runtimeFuncs.size + rc.funcs.length + 3*i + 1]!
+    unless (f.decodeAllSlots.getD []).any (fun
+      | .tailCall _ _ n _ => n.toNat == i+6 | _ => false) do
+      throw (IO.userError s!"lost stack tail call in {f.name}")
+  for f in m.funcs do
+    unless checkFuncWf m.funcs f do throw (IO.userError s!"invalid SSA {f.name}")
+  for i in [0,1,2,3] do
+    let f := m.funcs[runtimeFuncs.size+i]!
+    let some ops := f.decodeAllSlots | throw (IO.userError "slot decoding failed")
+    if i == 2 then
+      unless ops.any (fun | .call _ _ _ f .. => f == runtimeFreeShellIdx | _ => false) &&
+          ops.any (fun | .sliceStore .w64 _ 0 _ _ _ d => d == offLease | _ => false) &&
+          !ops.any (fun
+            | .sliceStore .w64 _ 0 _ _ _ d => d == offSummary || d == offNonFullSummary || d == offNext
+            | _ => false) do
+        throw (IO.userError "shell release must outline bitmap and link updates")
+    for op in ops do
+      if let .call _ _ _ callee .. := op then
+        if callee == runtimeReuseAllocIdx || callee.toNat == runtimeFuncs.size+i then
+          throw (IO.userError s!"unexpected helper or self call in {f.name}")
+  let some (code,w) := X64.emitModuleX64 m | throw (IO.userError "x86 emission")
+  unless checkNativeModuleX64 m code w do throw (IO.userError "x86 certificate")
+  let some (arm,aw) := Arm64.emitModuleArm64 m | throw (IO.userError "ARM emission")
+  unless checkNativeModuleArm64 m arm aw do throw (IO.userError "ARM certificate")
+  let exports : List ElfExport := (List.range m.funcs.size).map fun i =>
+    let off := w.funcs[i]!.entryOff
+    let stop := if i+1 < m.funcs.size then w.funcs[i+1]!.entryOff else code.size
+    { name := m.funcs[i]!.name, codeOff := off, size := stop-off }
+  let elf := writeHostElf64So exports code
+  unless checkStandaloneHostElf64 elf do throw (IO.userError "ELF certificate")
+  IO.FS.writeBinFile (args.headD "build/reuse.so") elf
+  IO.println "PASS Perceus SSA, x86-64 and ARM64 certificates"

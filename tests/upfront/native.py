@@ -3,21 +3,21 @@
 import ctypes
 from pathlib import Path
 import random
-import statistics
 import subprocess
 import sys
 import tempfile
-import time
 
 compiler, inputs, bad_rule = sys.argv[1:]
 cases = {
+    "mix": lambda x, y, z, w: (x + y) ^ (z - w),
+    "quotient": lambda x, y: x // y,
     "keep": lambda x: x,
     "double": lambda x: x * 2,
     "quadruple": lambda x: x * 4,
     "next": lambda x: x + 1,
     "add": lambda x, y: x + y,
     "diff": lambda x, y: x - y,
-    "product": lambda x, y: (x * y) & ((1 << 63) - 1),
+    "product": lambda x, y: (x * y) & ((1 << 64) - 1),
     "band": lambda x, y: x & y,
     "bor": lambda x, y: x | y,
     "bxor": lambda x, y: x ^ y,
@@ -32,12 +32,11 @@ cases = {
 random_words = random.Random(68291)
 
 
-def compile_one(output, entry, mode, source=inputs, *extra):
-    args = [compiler, "compile-olean", source, mode, "--entry",
-            "sinter_entry=" + entry, "--out-dir", str(output), *extra]
-    start = time.perf_counter_ns()
-    result = subprocess.run(args, capture_output=True, text=True)
-    return result, time.perf_counter_ns() - start
+def compile_one(output, entry, source=inputs, *extra):
+    symbol = "l_" + entry.replace(".", "_") if "--plugin" in extra else "sinter_entry"
+    args = [compiler, "compile-olean", source, "--entry",
+            symbol + "=" + entry, "--out-dir", str(output), *extra]
+    return subprocess.run(args, capture_output=True, text=True)
 
 
 def require(condition, detail):
@@ -46,17 +45,31 @@ def require(condition, detail):
 
 
 def exercise(out, name, fn):
-    result, _ = compile_one(out, "UpfrontFixture." + name, "--verified")
+    # Exercise ordinary emission directly as well as linked libraries.
+    flags = ["--sandbox-heap", "--fresh-runtime", "--profile"] if name in ("mix", "quotient") else []
+    result = compile_one(out, "UpfrontFixture." + name, inputs, *flags)
     require(result.returncode == 0, result.stderr)
     require((out / "libsinter_out.dylib").read_bytes()[:4] == bytes.fromhex("cffaedfe"), name)
+    if flags:
+        for target in ("X64", "Arm64"):
+            require("backend.emit" + target in result.stderr, result.stderr)
+            require("backend.check" + target not in result.stderr, result.stderr)
     metadata = (out / "libsinter_out.metadata").read_text()
     n = fn.__code__.co_argcount
-    require(f"arity={n}\n" in metadata and "containsPartialDefs=false" in metadata, metadata)
+    require("containsPartialDefs=false" in metadata, metadata)
     f = ctypes.CDLL(str(out / "libsinter_out.so")).sinter_entry
     f.argtypes = [ctypes.c_void_p] + n * [ctypes.c_uint64]
     f.restype = ctypes.c_uint64
+    heap = ctypes.create_string_buffer((1 << 20) + 16)
+    work = ctypes.create_string_buffer((1 << 16) + 16)
+    word = ctypes.c_uint64
+    views = (word * 8)(ctypes.addressof(heap), (1 << 20) - 1, 1 << 20, 0,
+                       ctypes.addressof(work), (1 << 16) - 1, 1 << 16, 0)
+    word.from_buffer(heap, 0).value = 128
+    word.from_buffer(heap, 8).value = 1 << 20
     samples = [[0] * n, [1] * n, [(1 << 61) - 1] * n]
-    samples.extend([[random_words.randrange(1 << 60) for _ in range(n)] for _ in range(1000)])
+    limit = 1 << (64 if name in ("mix", "quotient", "product", "diff") else 60)
+    samples.extend([[random_words.randrange(limit) for _ in range(n)] for _ in range(1000)])
     # The recursor now executes one backedge per successor. Keep the
     # random seeds full width and the iteration budgets executable.
     if name in ("countFrom", "countInline", "counted"):
@@ -65,8 +78,16 @@ def exercise(out, name, fn):
     for args in samples:
         if name == "diff":
             args.sort(reverse=True)
-        expected = 2 * fn(*args) + 1
-        actual = f(None, *(2 * v + 1 for v in args))
+        if name == "quotient":
+            args[1] = max(1, args[1])
+        # Nat crosses this ABI as a tagged word. UInt64 is unboxed.
+        nat = name in ("next", "countFrom", "countInline", "counted")
+        raw = [(2 * v + 1 if nat or (i == 0 and name in ("choose", "branch")) else v)
+               for i, v in enumerate(args)]
+        expected = fn(*args) % (1 << 64)
+        if nat:
+            expected = expected * 2 + 1
+        actual = f(views, *raw)
         require(expected == actual, (name, args, expected, actual))
     print("PASS", name, len(samples), "x86-64 calls")
 
@@ -77,29 +98,12 @@ with tempfile.TemporaryDirectory() as tmp:
         exercise(root / name, name, fn)
 
     for i, (entry, src, needle, flags) in enumerate([
-        ("UpfrontFixture.forever", inputs, "opaqueDecl", []),
-        ("UpfrontBad.slow", bad_rule, "stripped @[csimp]", []),
-        ("UpfrontFixture.quotient", inputs, "unknown", []),
-        ("UpfrontFixture.forever", inputs, "--allow-partial", ["--allow-partial"]),
+        ("UpfrontFixture.forever", inputs, "bodylessOpaque", []),
+        ("UpfrontFixture.missing", inputs, "unknownConstant", []),
+        ("UpfrontBad.slow", bad_rule, "unsupportedABI", ["--plugin"]),
     ]):
         out = root / f"bad{i}"
-        r, _ = compile_one(out, entry, "--verified", src, *flags)
+        r = compile_one(out, entry, src, *flags)
         require(r.returncode in (1, 2) and needle in r.stderr, (r.stderr, r.returncode))
         require(not out.exists(), "refusal produced artifacts")
         print("REFUSED", entry, needle)
-
-    # Alternate order and take whole-process times, including file IO.
-    for name in cases:
-        times = {"--verified": [], "--no-runtime": []}
-        entry = "UpfrontFixture." + name
-        baseline, _ = compile_one(root / "bench", entry, "--no-runtime")
-        if baseline.returncode:
-            print("NO_BASELINE", name, baseline.stderr[:160])
-            continue
-        for i in range(24):
-            for mode in (list(times) if i % 2 else list(reversed(times))):
-                r, elapsed = compile_one(root / "bench", entry, mode)
-                require(r.returncode == 0, r.stderr)
-                if i >= 4:
-                    times[mode].append(elapsed)
-        print("CLI_MEDIAN_NS", name, *(int(statistics.median(v)) for v in times.values()))

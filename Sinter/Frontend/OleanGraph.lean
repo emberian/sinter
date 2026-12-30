@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.CompileEnv
+import Sinter.Frontend.KernelBinary
 import Sinter.Frontend.OleanCatalog
 
 set_option autoImplicit false
@@ -1121,39 +1122,53 @@ private def decodeOverrides (r : OleanRegion) (maxFuel : Nat) :
     let dst ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 1))
     decodeOverrides r maxFuel rest ((src,dst) :: acc)
 
-private def decodeModuleEntriesAux (r : OleanRegion) (maxFuel : Nat)
-    (externExtNm csimpExtNm : KName) :
-    List UInt64 → List (KName × String) → List KCsimpRule → List (KName × KName) →
-    OleanM (List (KName × String) × List KCsimpRule × List (KName × KName))
-  | [], extsRev, csimpsRev, implRev => return (extsRev.reverse, csimpsRev.reverse, implRev.reverse)
-  | ep :: rest, extsRev, csimpsRev, implRev => do
-    let pair ← liftOlean (r.readCtor ep "ModuleData.entry")
-    if pair.hdr.tag != 0 then throw (.unexpectedTag pair.off pair.hdr.tag "ModuleData.entry")
-    if pair.hdr.other.toNat >= 2 then
-      let extNm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 0))
-      if extNm == externExtNm then
-        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
-        let more ← decodeExternAttrItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest (more.reverse ++ extsRev) csimpsRev implRev
-      else if extNm == csimpExtNm then
-        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
-        let more ← decodeCsimpItemsAux r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev (more.reverse ++ csimpsRev) implRev
-      else if extNm == KName.mkStr3 "Lean" "Compiler" "implementedByAttr" then
-        let items ← liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
-        let more ← decodeOverrides r maxFuel items []
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev (more.reverse ++ implRev)
-      else
-        decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev implRev
-    else
-      decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm rest extsRev csimpsRev implRev
+private def ruleExtension (n : KName) : Bool :=
+  let ns := KName.mkStr3 "Sinter" "Elab" "Rules"
+  let old := KName.num (.str (.str (.str (.mkSimple "_private") "Sinter") "Elab") "Rules") 0
+  n == .str ns "sinterRuleExt" ||
+    n == .str (.str (.str (.str old "Sinter") "Elab") "Rules") "registry"
+
+private def readRuleTag (r : OleanRegion) (fuel : Nat) (p : UInt64) :
+    OleanM (Option RuleTag) := do
+  let wrap ← liftOlean (r.readCtor p "ScopedEntry")
+  -- Namespace-scoped entries require an open scope at the use site.
+  -- A standalone job can only activate global entries.
+  if wrap.hdr.tag == 1 then return none
+  unless wrap.hdr.tag == 0 && wrap.hdr.other == 1 do
+    throw (.unexpectedTag wrap.off wrap.hdr.tag "Sinter scoped rule")
+  let item ← liftOlean (r.readCtor (← liftOlean (r.ctorObjPtr wrap 0)) "Sinter rule")
+  unless item.hdr.tag == 0 && item.hdr.other == 2 do
+    throw (.badCtorArity item.off item.hdr.other.toNat 2 "Sinter rule")
+  let name ← decodeName r fuel .empty (← liftOlean (r.ctorObjPtr item 0))
+  let head ← decodeName r fuel .empty (← liftOlean (r.ctorObjPtr item 1))
+  let phase ← liftOlean (r.ctorScalarByte item 0)
+  let inlineFlag ← liftOlean (r.ctorScalarByte item 1)
+  if phase > 2 then throw (.unexpectedTag item.off phase "Sinter phase")
+  if inlineFlag > 1 then throw (.unexpectedTag item.off inlineFlag "Sinter inline flag")
+  return some ⟨name,head,phase,inlineFlag == 1⟩
 
 private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
-    OleanM (List (KName × String) × List KCsimpRule × List (KName × KName)) := do
+    OleanM (List (KName × String) × List KCsimpRule × List (KName × KName) × List RuleTag) := do
   let extPairs ← liftOlean (r.readArray entriesArrPtr)
-  let externExtNm := KName.mkStr2 "Lean" "externAttr"
-  let csimpExtNm  := KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext"
-  decodeModuleEntriesAux r maxFuel externExtNm csimpExtNm extPairs [] [] []
+  let mut externs := []
+  let mut rules := []
+  let mut impl := []
+  let mut tags := []
+  for ep in extPairs do
+    let pair ← liftOlean (r.readCtor ep "ModuleData.entry")
+    if pair.hdr.tag != 0 then throw (.unexpectedTag pair.off pair.hdr.tag "ModuleData.entry")
+    if pair.hdr.other < 2 then continue
+    let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr pair 0))
+    let items := fun _ : Unit => do liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
+    if nm == KName.mkStr2 "Lean" "externAttr" then
+      externs := externs ++ (← decodeExternAttrItemsAux r maxFuel (← items ()) [])
+    else if nm == KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext" then
+      rules := rules ++ (← decodeCsimpItemsAux r maxFuel (← items ()) [])
+    else if nm == KName.mkStr3 "Lean" "Compiler" "implementedByAttr" then
+      impl := impl ++ (← decodeOverrides r maxFuel (← items ()) [])
+    else if ruleExtension nm then
+      tags := tags ++ (← (← items ()).filterMapM (readRuleTag r maxFuel))
+  return (externs,rules,impl,tags)
 
 private def insertCtorByCidx (c : KCtorVal) : List KCtorVal → List KCtorVal
   | [] => [c]
@@ -1166,22 +1181,34 @@ private def sortCtorsByCidx (cs : List KCtorVal) : List KCtorVal :=
     not need machine hash operations. Promote once after eight inserts. -/
 private inductive Table (α : Type) where
   | small (entries : List (KName × α))
-  | large (entries : Std.HashMap KName α)
+  | large (entries : NameMap α)
 
 private def Table.insert {α} (t : Table α) (k : KName) (v : α) : Table α :=
   match t with
   | .small xs =>
     if xs.length < 8 then .small ((k,v)::xs)
-    else .large (xs.foldr (fun p (m : Std.HashMap KName α) => m.insert p.1 p.2) {} |>.insert k v)
+    else .large (xs.foldr (fun p (m : NameMap α) => m.insert p.1 p.2) {} |>.insert k v)
   | .large m => .large (m.insert k v)
 
 private def Table.lookup {α} (t : Table α) (k : KName) : Option α :=
   match t with
   | .small xs => xs.lookup k
-  | .large m => m[k]?
+  | .large m => m.find? k
 
 private def Table.contains {α} (t : Table α) (k : KName) : Bool :=
-  (t.lookup k).isSome
+  match t with
+  | .small xs => (xs.lookup k).isSome
+  | .large m => m.ids.contains k
+
+/-- Group aliases with a single name probe per catalog slot. -/
+private def Table.prepend {α} (t : Table (List α)) (k : KName) (v : α) : Table (List α) :=
+  match t with
+  | .small _ => t.insert k (v :: (t.lookup k).getD [])
+  | .large m =>
+    let (i,ids) := m.ids.intern k
+    let vs := if i.toNat == m.values.size then m.values.push [v]
+      else m.values.modify i.toNat (v :: ·)
+    .large ⟨ids,vs⟩
 
 private abbrev Names := Table Unit
 private abbrev ExternIndex := Table String
@@ -1292,7 +1319,7 @@ private def moduleArrays (region : OleanRegion)
 private def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     (consts : List DecodedConstant) (externs : List (KName × String))
     (csimps : List KCsimpRule) (implementedBy : List (KName × KName))
-    (extraThms : Names := .small []) : DecodedOleanModule :=
+    (extraThms : Names := .small []) (directives : List RuleTag := []) : DecodedOleanModule :=
   let externCount := externs.length
   let externs := externIndex externs
   let kenv := assembleKEnv isMod consts externs csimps extraThms
@@ -1307,15 +1334,15 @@ private def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     constCount := count
     externCount := externCount
     csimpCount := csimps.length
-    operational := { implementedBy, bodies }
+    operational := { implementedBy, bodies, directives }
     kenv := kenv }
 
 private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
     (root : OleanRegion.CompactCtor) : OleanM DecodedOleanModule := do
   let (isMod, _, ciPtrs) ← moduleArrays region root
   let consts ← decodeConstListAux region maxFuel ciPtrs []
-  let (externs, csimps, implementedBy) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
-  return finishModule region isMod ciPtrs.length consts externs csimps implementedBy
+  let (externs, csimps, implementedBy, tags) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
+  return finishModule region isMod ciPtrs.length consts externs csimps implementedBy (directives := tags)
 
 /-- Decode a complete `.olean` v4 binary into `DecodedOleanModule` with proved bounds safety,
     linear-time DAG memoization, and immediate cycle refusal. -/
@@ -1457,10 +1484,13 @@ private structure ConeFile where
   externs : List (KName × String)
   csimps : List KCsimpRule
   impl : List (KName × KName)
+  tags : List RuleTag
   cache : DecodeCache := {}
   selected : List (Nat × DecodedConstant) := []
   order : Nat := 0
   runtimeProof : Bool := false
+  dependencies : List KName := []
+  content : UInt64 := 0
 
 private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     (publicRules : Option (List KCsimpRule) := none) :
@@ -1468,25 +1498,27 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
   let fuel := r.bin.size / 8
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
   let (isMod, names, ptrs) ← moduleArrays r root
-  let (exts, rules, impl) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
+  let (exts, rules, impl, tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
   -- Automatic executable lookup retains public rewrite visibility.
   -- A private rewrite requires an explicit proof-bearing input.
   let rules := publicRules.getD rules
   let mut slots := if file == 0 && names.length > 8 then
-    Table.large (Std.HashMap.emptyWithCapacity names.length) else idx.slots
+    Table.large (.reserve names.length) else idx.slots
   let mut ordinal := 0
   for np in names, p in ptrs do
     let n ← decodeName r fuel .empty np
-    slots := slots.insert n (⟨file, ordinal, p⟩ :: (slots.lookup n).getD [])
+    slots := slots.prepend n ⟨file, ordinal, p⟩
     ordinal := ordinal + 1
   let mut edges := idx.edges
+  for tag in tags do
+    edges := edges.insert tag.head (tag.name :: (edges.lookup tag.head).getD [])
   for rule in rules do
     let n := rule.srcConst
     edges := edges.insert n (rule.targetConst :: rule.proofThm :: (edges.lookup n).getD [])
   for (n, target) in impl do
     edges := edges.insert n (target :: (edges.lookup n).getD [])
-  return (⟨r, isMod, ordinal, exts, rules, impl, {}, [], file, publicRules.isSome && rules.isEmpty⟩,
-    ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length, idx.imported⟩)
+  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, publicRules.isSome && rules.isEmpty && tags.isEmpty, [], 0⟩,
+    ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length + tags.length, idx.imported⟩)
 
 private def DecodedConstant.name : DecodedConstant → KName
   | .axiomInfo d | .defnInfo d .. | .thmInfo d .. | .opaqueInfo d .. | .quotInfo d .. => d.name
@@ -1508,11 +1540,16 @@ private structure Demand where
   seen : Names := .small []
   todo : List KName := []
   pending : List KName := []
+  -- Even a resolved, already visited project slot is a dependency if
+  -- imported code names it. Such closures require an exact boundary.
+  touchesProject : Bool := false
 
 -- Charge one unit per distinct source in the index, including sources
 -- of rewrites whose declaration lives outside this set of files.
 private def enqueue (idx : ConeIndex) (q : Demand) (names : List KName) : Demand :=
   names.foldl (init := q) fun q n =>
+    let q := if !idx.imported.isEmpty && !q.touchesProject && idx.slots.contains n then
+        {q with touchesProject := true} else q
     if q.seen.contains n then q
     else if idx.contains n then
       { q with seen := q.seen.insert n (), todo := n :: q.todo }
@@ -1520,10 +1557,10 @@ private def enqueue (idx : ConeIndex) (q : Demand) (names : List KName) : Demand
 
 private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
     Except OleanDecodeError (Demand × Array ConeFile)
-  | _, q@⟨_, [], _⟩, files => return (q, files)
+  | _, q@⟨_, [], _, _⟩, files => return (q, files)
   | 0, _, _ => throw (.fuelExhausted 0)
-  | fuel+1, ⟨seen, n :: ns, pending⟩, files => do
-    let mut q := enqueue idx ⟨seen, ns, pending⟩ (idx.findEdges n)
+  | fuel+1, ⟨seen, n :: ns, pending, backEdge⟩, files => do
+    let mut q := enqueue idx ⟨seen, ns, pending, backEdge⟩ (idx.findEdges n)
     let mut files := files
     for slot in idx.findSlots n do
       let some f := files[slot.file]? | throw (.invalidArray slot.file)
@@ -1533,24 +1570,44 @@ private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
       files := files.setIfInBounds slot.file f
       let (dc, cache) ← (decodeConstantInfo f.region (f.region.bin.size / 8) slot.ptr f.runtimeProof).run cache
       if dc.name != n then throw (.wrongConstantName n dc.name)
-      q := enqueue idx q cache.refs
+      let mut refs := cache.refs
       if n == .mkStr3 "Std" "HashMap" "instForInProdOfMonad" then
-        q := enqueue idx q [.mkStr3 "Std" "HashMap" "toArray"]
+        refs := refs ++ [.mkStr3 "Std" "HashMap" "toArray"]
       if n == .mkStr2 "List" "mergeSort" then
-        q := enqueue idx q [.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂"]
-      q := enqueue idx q (blockMembers f.count dc)
-      -- Lean emits companions for structural definitions as well as opaques.
-      match dc with
-      | .opaqueInfo .. | .defnInfo .. => q := enqueue idx q [.str n "_unsafe_rec"]
-      | _ => pure ()
-      files := files.setIfInBounds slot.file { f with cache := { cache with refs := [] }
-                                                      selected := (slot.ordinal, dc) :: f.selected }
+        refs := refs ++ [.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂"]
+      let extra : List KName := match dc with
+        | .opaqueInfo .. | .defnInfo .. => [.str n "_unsafe_rec"]
+        | _ => []
+      refs := refs ++ blockMembers f.count dc ++ extra
+      q := enqueue idx q refs
+      files := files.setIfInBounds slot.file { f with
+        cache := {cache with refs := []}, selected := (slot.ordinal,dc) :: f.selected
+        dependencies := refs ++ f.dependencies }
     visitCone idx fuel q files
 
 structure ConeViews where
   kernel : CompileEnv
   executable : CompileEnv
   operations : OpLookup
+
+/-- Only definitions from the immutable part of this particular resolution.
+    Stencil keys additionally include the specialized code and its callees. -/
+abbrev DeclConeHash := UInt64 × UInt64
+
+/-- An over-approximation of the reachable declaration cone, shared by
+the immutable workers of a demand. Include every selected file/ordinal
+pair (including proof and operational dependencies) in manifest order.
+Keep the exact witness as well as the two routing words. -/
+structure ClosedCone where
+  manifest : ByteArray
+  slots : Array (Nat × Nat)
+  digest : DeclConeHash
+  symbols : InternTable
+
+structure LibraryUnits where
+  directory : String
+  names : Std.HashMap String Unit
+  closed : Option ClosedCone := none
 
 structure DecodedCone where
   kenv : KEnv
@@ -1559,6 +1616,7 @@ structure DecodedCone where
   decoded : Nat
   inputCount : Nat := 0
   views : Option (Thunk ConeViews) := none
+  units : Option LibraryUnits := none
 
 private def selectedTheorems (selected : Array ConeFile) (initial : Names := .small []) : Names :=
   selected.foldl (init := initial) fun acc f =>
@@ -1572,14 +1630,15 @@ private def finishCone (seen : Names) (selected : Array ConeFile)
   -- A public rewrite may be witnessed by a theorem in another input.
   let allThms := selectedTheorems selected otherThms
   let mods := selected.toList.map fun f =>
-    let consts := (f.selected.mergeSort fun x y => x.1 ≤ y.1).map Prod.snd
+    let consts := (List.MergeSort.Internal.mergeSortTR₂ f.selected fun x y => x.1 ≤ y.1).map Prod.snd
     finishModule f.region f.isMod f.count consts f.externs
       (f.csimps.filter fun rule => seen.contains rule.srcConst)
       (f.impl.filter fun p => seen.contains p.1)
-      allThms
+      allThms (f.tags.filter fun t => seen.contains t.head)
   return {
     kenv := mergeKEnvs (mods.map (·.kenv))
     operational := { bodies := mods.flatMap (·.operational.bodies)
+                     directives := mods.flatMap (·.operational.directives)
                      implementedBy := mods.flatMap (·.operational.implementedBy) }
     indexed := selected.foldl (fun i f => i + f.count) 0
     inputCount := selected.size
@@ -1626,7 +1685,7 @@ private def catalog (path : String) (r : OleanRegion) (i : Nat) (routes : Routes
   let (isMod, names, ptrs) ← moduleArrays r root
   if !isMod then return (routes,⟨path,r,names.length,false,[]⟩)
   let fuel := r.bin.size / 8
-  let (_,rules,impl) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
+  let (_,rules,impl,tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
   let witnesses := rules.map fun rule => (routeHash rule.proofThm,rule.proofThm)
   let mut stripped : Names := .small []
   let mut routes := routes
@@ -1646,7 +1705,7 @@ private def catalog (path : String) (r : OleanRegion) (i : Nat) (routes : Routes
   -- Preserve the public module policy of assembleKEnv. Recovering a
   -- theorem for erasure does not by itself enable a stripped rewrite.
   let visible := rules.filter fun rule => !stripped.contains rule.proofThm
-  for n in visible.map (·.srcConst) ++ impl.map Prod.fst do
+  for n in visible.map (·.srcConst) ++ impl.map Prod.fst ++ tags.map (·.head) do
     let key := routeHash n
     routes := routes.insert key (i :: routes.getD key [])
   return (routes,⟨path,r,names.length,true,visible⟩)
@@ -1697,14 +1756,14 @@ private def buildIndex (paths : Array String) : IO OleanCatalog.Index := do
     flags := flags.push (if !src.isMod then 0 else if src.rules.isEmpty then 1 else 2)
   return OleanCatalog.pack paths indexed flags routes
 
-private def getIndex (paths : Array String) (opts : CatalogOptions) : IO OleanCatalog.Index := do
+private def getIndex (paths : Array String) (opts : CatalogOptions) : IO (OleanCatalog.Index × String × ByteArray) := do
   let header ← OleanCatalog.manifest paths
   let path ← OleanCatalog.cachePath opts header
   if ← System.FilePath.pathExists path then
     let bytes ← IO.FS.readBinFile path
     if let some idx := OleanCatalog.decode paths header bytes then
       if opts.profile then IO.eprintln "CATALOG disk"
-      return idx
+      return (idx,path,header)
     -- Never overwrite an unrelated file passed by mistake.
     unless bytes.isEmpty || bytes.extract 0 8 == "SINTCAT1".toUTF8 do
       throw (IO.userError s!"{path}: invalid catalog magic")
@@ -1714,7 +1773,7 @@ private def getIndex (paths : Array String) (opts : CatalogOptions) : IO OleanCa
   catch err =>
     if opts.path.isSome then throw err
     if opts.profile then IO.eprintln s!"CATALOG write failed: {err}"
-  return idx
+  return (idx,path,header)
 
 /-- Only pinned toolchain paths may survive requests. In particular a
     package's .lake/build/lib/lean is a mutable project directory. -/
@@ -1745,10 +1804,13 @@ private structure Imports where
   theorems : Names
   modules : Nat
   views : Option (Thunk ConeViews)
+  -- Imported slots and failed lookups define the shadowing boundary.
+  -- Never close over project files, expressions, or slot tables.
+  independent : Option (Boundary → Bool) := none
 
 private def indexViews (c : DecodedCone) : ConeViews :=
-  let exec := { c.kenv with decls := c.operational.bodies ++ c.kenv.decls }
-  ⟨CompileEnv.indexed c.kenv, CompileEnv.indexed exec, OpLookup.indexed c.operational⟩
+  let kernel := CompileEnv.indexed c.kenv
+  ⟨kernel, kernel.overlay c.operational.bodies, OpLookup.indexed c.operational⟩
 
 private def combineViews (a b : ConeViews) : ConeViews :=
   let union (x y : CompileEnv) : CompileEnv :=
@@ -1765,18 +1827,21 @@ private def combineViews (a b : ConeViews) : ConeViews :=
 private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexed : Nat) : DecodedCone :=
   let fresh := finishCone imports.seen project imports.theorems
   let shared := imports.cone
-  { indexed, decoded := shared.decoded + fresh.decoded
+  { indexed, units := shared.units, decoded := shared.decoded + fresh.decoded
     views := imports.views.map fun v => Thunk.mk fun _ => combineViews v.get (indexViews fresh)
     kenv := if imports.views.isSome then
       { decls := shared.kenv.decls ++ fresh.kenv.decls
         csimpRules := shared.kenv.csimpRules ++ fresh.kenv.csimpRules }
       else mergeKEnvs [shared.kenv,fresh.kenv]
     operational := { bodies := shared.operational.bodies ++ fresh.operational.bodies
+                     directives := shared.operational.directives ++ fresh.operational.directives
                      implementedBy := shared.operational.implementedBy ++ fresh.operational.implementedBy } }
 
 private structure Library where
   key : Option String
   manifest : Option (String × String)
+  directory : String
+  header : ByteArray
   index : OleanCatalog.Index
   eager : List Nat
   -- A ConeFile owns the ByteArray(s) as well as their checked relocation
@@ -1808,9 +1873,9 @@ private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptio
   for lib in (← ref.get).libraries do
     if lib.key == opts.path && lib.manifest == manifest && lib.index.paths == paths then
       return (some lib,rest)
-  let index ← getIndex paths opts
+  let (index,path,header) ← getIndex paths opts
   let eager := (List.range paths.size).filter fun i => index.flags[i]! == 0
-  let lib : Library := ⟨opts.path,manifest,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef []⟩
+  let lib : Library := ⟨opts.path,manifest,path ++ ".units",header,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef []⟩
   ref.modify fun s => { libraries := lib :: s.libraries.take 3 }
   return (some lib,rest)
 
@@ -1826,6 +1891,69 @@ private def openSource (src : Source) (explicit : Bool) (file : Nat) (idx : Cone
   let visible := if r.parts.isEmpty || explicit then none else some src.rules
   let ((f,next),cache) ← checked path ((indexModule r file idx visible).run initial)
   return ({ f with cache },next,if r.parts.isEmpty then 0 else 2)
+
+/-- Share a closure across distinct projects when the same library
+    requests led to it. A new slot must neither shadow a loaded library
+    slot nor satisfy a previously unresolved reference. Keep the stricter
+    exact boundary for projects contributing rewrites or proof witnesses. -/
+private def independentBoundary (catalog : OleanCatalog.Index) (idx : ConeIndex)
+    (q : Demand) (key : Boundary) (imports : Array ConeFile) : Option (Boundary → Bool) := do
+  guard (!q.touchesProject && key.edges.isEmpty)
+  let imported : ConeIndex := { imported := idx.imported }
+  guard (key.slots.all fun n => !imported.contains n)
+  -- A public rewrite can acquire a witness from a different input.
+  -- Protect even stripped theorem names that lack a loaded declaration.
+  let proofs := imports.foldl (init := (Table.small [] : Names)) fun ps f =>
+    f.csimps.foldl (fun ps r => ps.insert r.proofThm ()) ps
+  guard (key.theorems.all fun n => !proofs.contains n)
+  let negative := q.pending.foldl (fun (t : Names) n => t.insert n ()) proofs
+  let requests := fun (b : Boundary) => b.pending.filter fun n =>
+    let owner := match n with | .str p "_unsafe_rec" => p | _ => n
+    imported.contains n || (privateModule? owner).any (fun suffix =>
+      catalog.paths.any fun p => p == suffix || p.endsWith ("/" ++ suffix)) ||
+      !(catalog.lookup (routeHash owner)).isEmpty
+  let deps := requests key
+  return fun b => b.edges.isEmpty &&
+    (b.slots.all fun n => !imported.contains n && !negative.contains n) &&
+    requests b == deps
+
+/-- Resolve the negative boundary per source file. A reference from a
+project declaration to its own helpers is harmless. A reference in the
+opposite direction, even to a previously visited slot, blocks import.
+Include rewrite witnesses and implicit operational companions. -/
+private def independentFiles (imports project : Array ConeFile) (idx : ConeIndex) : Bool :=
+  let external := fun n => !idx.slots.contains n && !idx.edges.contains n
+  project.all (fun f => f.tags.isEmpty) &&
+    imports.all fun f =>
+      f.selected.all (fun (_,dc) => external dc.name) &&
+      f.dependencies.all external &&
+      f.csimps.all (fun r => external r.srcConst && external r.targetConst && external r.proofThm) &&
+      f.impl.all (fun p => external p.1 && external p.2) &&
+      f.tags.all (fun t => external t.head && external t.name)
+
+private def immutableUnits (lib : Library) (imports : Array ConeFile)
+    (idx : ConeIndex) (independent := false) : LibraryUnits := Id.run do
+  let mut symbols : InternTable := {}
+  let mut slots := #[]
+  let mut a := hash lib.header
+  let mut b := mixHash 0xd1b54a32d192ed03 a
+  let mut names : Std.HashMap String Unit := {}
+  for f in imports do
+    if independent && !f.selected.isEmpty then
+      a := mixHash a f.content
+      b := mixHash f.content b
+    for (ord,dc) in f.selected.mergeSort (fun x y => x.1 ≤ y.1) do
+      if independent then
+        symbols := (symbols.intern dc.name).2
+        slots := slots.push (f.order,ord)
+        a := mixHash (mixHash a f.order.toUInt64) ord.toUInt64
+        b := mixHash dc.name.indexHash (mixHash ord.toUInt64 b)
+      if idx.slots.contains dc.name || idx.edges.contains dc.name then continue
+      match dc with
+      | .defnInfo .. | .opaqueInfo .. => names := names.insert dc.name.toString ()
+      | _ => pure ()
+  return ⟨lib.directory, names,
+    if independent then some ⟨lib.header,slots,(a,b),symbols⟩ else none⟩
 
 /-- Resolve a demand against the packed library directory and the fresh
     project index. Selections, proof visibility and DAG state are job-local. -/
@@ -1884,7 +2012,8 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
             let flag := lib.index.flags[i]!
             let src ← if flag == 2 then Prod.snd <$> readSource path i {}
               else do pure (Source.mk path (← readPublic path) 0 (flag == 1) [])
-            let (f,part,extra) ← openSource src explicit 0 {}
+            let (raw,part,extra) ← openSource src explicit 0 {}
+            let f := {raw with content := hash raw.region.bin}
             reads := reads + 1 + extra
             unless explicit do lib.loaded.modify (·.set! i (some (f,part)))
             pure (f,part)
@@ -1906,14 +2035,15 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     if round == 0 && files.size == sources.size && idx.imported.isEmpty && required.isEmpty then
       if let some lib := lib then
         let key : Boundary := ⟨q.pending,q.seen.keys,idx.slots.keys,idx.edges.keys,(selectedTheorems files).keys⟩
-        if let some hit := (← lib.closures.get).find? (·.boundary == key) then
+        if let some hit := (← lib.closures.get).find? (fun c =>
+            c.boundary == key || c.independent.any (· key)) then
           if opts.profile then
             IO.eprintln s!"CONE inputs={count} modules={files.size+hit.modules} reads={reads} reused"
-          let project := (files.toList.mergeSort (fun a b => a.order ≤ b.order)).toArray
+          let project := (List.MergeSort.Internal.mergeSortTR₂ files.toList (fun a b => a.order ≤ b.order)).toArray
           return { hit.merge project indexed with inputCount := count }
         boundary := some (key,files.foldl (fun k f => k + f.selected.length) 0)
   if opts.profile then IO.eprintln s!"CONE inputs={count} modules={files.size} reads={reads}"
-  let selected := (files.toList.mergeSort (fun a b => a.order ≤ b.order)).toArray
+  let selected := (List.MergeSort.Internal.mergeSortTR₂ files.toList (fun a b => a.order ≤ b.order)).toArray
   if let some (key,initial) := boundary then
     if let some lib := lib then
       let (imports,project) := selected.partition (·.order < paths.size)
@@ -1925,11 +2055,17 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
         -- Across disjoint declaration sets, a project axiom cannot mask a
         -- library definition (or conversely). Preserve first-hit order.
         let separate := imports.all fun f => f.selected.all fun (_,dc) => !idx.slots.contains dc.name
+        let isolated := separate && independentFiles imports project idx
+        let shared := {shared with units := some (immutableUnits lib imports idx isolated)}
         let views := if separate then some (Thunk.mk fun _ => indexViews shared) else none
-        let hit : Imports := ⟨key,shared,q.seen,selectedTheorems imports,imports.size,views⟩
+        let hit : Imports := ⟨key,shared,q.seen,selectedTheorems imports,imports.size,views,
+          independentBoundary lib.index idx q key imports⟩
         lib.closures.modify fun xs => hit :: xs.take 63
         return { hit.merge project indexed with inputCount := count }
-  return { finishCone q.seen selected with indexed, inputCount := count }
+  let units := lib.map fun l =>
+    let (imports,project) := selected.partition (·.order < paths.size)
+    immutableUnits l imports idx (required.isEmpty && independentFiles imports project idx)
+  return { finishCone q.seen selected with indexed, inputCount := count, units }
 
 def decodeOleanFiles (inputs required : List String) (roots : List KName) : IO DecodedCone := do
   decodeOleanConeLazy (← IO.mkRef {}) { enabled := some false } inputs required roots

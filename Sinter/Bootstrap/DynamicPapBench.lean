@@ -78,7 +78,12 @@ set_option maxRecDepth 131072 in
 private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by
   rw [checkModuleWf_eq_fast, Sinter.Runtime.checkSuffix_eq Sinter.Runtime.allocatorRuntime
     Sinter.Runtime.allocatorRuntime_wf]
-  · decide +kernel
+  · rw [Sinter.Runtime.checkSuffix, Bool.and_eq_true]
+    refine ⟨by decide +kernel, ?_⟩
+    iterate 6
+      refine Sinter.Runtime.checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+    check_next_proc
+    decide +kernel
   · witness_refl
 
 set_option maxHeartbeats 6400000 in

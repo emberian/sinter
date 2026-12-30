@@ -32,7 +32,7 @@ for entry in sys.argv[1:] or entries:
              "-Dcompiler.postponeCompile=false", "Workload.lean"], work)
     command([tools / "leanc", "-O3", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-shared",
              "Workload.c", "-o", "reference.so", "-Wl,--no-as-needed", "-lleanshared"], work)
-    _, log = command([cli, "compile-olean", *(libdir / p for p in deps), "Workload.olean",
+    _, log = command([cli, "compile-olean", "--target", "all", *(libdir / p for p in deps), "Workload.olean",
                       "--entry", f"bench={entry}", "--allow-partial", "--name", "native",
                       "--out-dir", "."], work)
     print(entry, log.splitlines()[0], flush=True)
@@ -72,7 +72,7 @@ def ok (n : Nat) := n
     command([tools / "lean", "-o", "Guard.olean", "Guard.lean"], out)
 
     def compile_guard(entry, explicit=True):
-        return command([cli, "compile-olean", *(["--private-olean"] if explicit else []),
+        return command([cli, "compile-olean", "--target", "all", *(["--private-olean"] if explicit else []),
                         base, "Guard.olean", "--entry", entry, "--allow-partial", "--out-dir", "."], out)
 
     def refuse(entry, expected):

@@ -119,11 +119,11 @@ def Sound (f : SinterFunc) (c : Test) (s : Sem) : Prop :=
     runSteps k (single f) (state p r u m) = some (s (e.map (read r)) m)
 
 def fetch (f : SinterFunc) (p : Pos) : Option SinterSlot :=
-  if p.b.toNat < f.blocks.size then f.slotReader p.pc.toNat else none
+  if p.b.toNat < f.blocks.size then f.indexedReader p.pc.toNat else none
 
 theorem fetched {f : SinterFunc} {p : Pos} {sl : SinterSlot} (h : fetch f p = some sl) :
     p.b.toNat < f.blocks.size ∧ f.getSlot? p.pc.toNat = some sl := by
-  rw [fetch, SinterFunc.slotReader_eq] at h; split at h <;> simp_all
+  rw [fetch, SinterFunc.indexedReader_eq, SinterFunc.slotReader_eq] at h; split at h <;> simp_all
 
 /-- Scalar operations that write one fresh name. Operands are in pop order. -/
 inductive Prim where
@@ -196,7 +196,7 @@ private theorem prim_step (f : SinterFunc) (a : Prim) (p : Pos) (d t : VReg)
       | none => some (trap 1 m)
       | some x => some (.next (state p.next (put r d x) u' m)) := by
   obtain ⟨hb,hg⟩ := fetched hf
-  unfold stepState
+  unfold stepState stepWith
   simp only [state, single, UInt16.toNat_zero, ↓reduceDIte, List.getElem_toArray,
     List.getElem_cons_zero, hb, hg]
   cases a <;> simp only [scalar, pops] at hs hl
@@ -328,7 +328,7 @@ theorem jump_sound {f : SinterFunc} {k : Test} {s : Sem} (ih : Sound f k s) :
   rename_i n b o c t hs
   obtain ⟨hb,hg⟩ := fetched hs
   have hstep : stepState (single f) (state p r u m) = jump f r u m b o c := by
-    unfold stepState
+    unfold stepState stepWith
     simp only [state, single, UInt16.toNat_zero, List.getElem_toArray, List.getElem_cons_zero, hb, hg, ↓reduceDIte]
     rfl
   rw [runSteps,hstep]
@@ -347,7 +347,7 @@ theorem cond_sound {f : SinterFunc} {kt kf : Test} {st sf : Sem}
   have hstep : stepState (single f) (state p r u m) =
       (let (a,v,w) := if read r i != 0 then (b,o,c) else (b',o',c')
        jump f r u m a v w) := by
-    unfold stepState
+    unfold stepState stepWith
     simp only [state, single, UInt16.toNat_zero, List.getElem_toArray, List.getElem_cons_zero, hb, hg, ↓reduceDIte]
     rfl
   rw [runSteps,hstep]
@@ -379,7 +379,7 @@ theorem store_sound {f : SinterFunc} {k : Test} {s : Sem} (w : MemWidth) (off : 
   obtain ⟨hb,hg⟩ := fetched hs
   have hstep : stepState (single f) (state p r u m) =
       some (.next (state p.next r u (m.writeMasked w (read r i) off (read r v)))) := by
-    unfold stepState
+    unfold stepState stepWith
     simp only [state, single, UInt16.toNat_zero, List.getElem_toArray, List.getElem_cons_zero, hb, hg, ↓reduceDIte]
     cases w <;> first | contradiction | rfl
   simp only [runSteps,hstep,semStore,Env.map,hx,List.map_cons]
@@ -486,7 +486,7 @@ theorem plan_sound (f : SinterFunc) (q : Plan) : Sound f (test f q) (denote q) :
     rename_i n d hs
     obtain rfl := beq_iff_eq.mp h
     obtain ⟨hb,hg⟩ := fetched hs
-    simp only [runSteps, stepState, state, single, UInt16.toNat_zero,
+    simp only [runSteps, stepState, stepWith, state, single, UInt16.toNat_zero,
       List.getElem_toArray, List.getElem_cons_zero, hb, hg, ↓reduceDIte]
     rfl
   | ret =>
@@ -496,7 +496,7 @@ theorem plan_sound (f : SinterFunc) (q : Plan) : Sound f (test f q) (denote q) :
     rename_i n x ty y t hx hs
     obtain rfl := beq_iff_eq.mp h
     obtain ⟨hb,hg⟩ := fetched hs
-    simp only [runSteps, stepState, state, single, UInt16.toNat_zero,
+    simp only [runSteps, stepState, stepWith, state, single, UInt16.toNat_zero,
       List.getElem_toArray, List.getElem_cons_zero, hb, hg, ↓reduceDIte,
       denote,finish,Env.map,hx,List.map_cons,List.map_nil]
     rfl

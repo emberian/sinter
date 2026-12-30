@@ -15,7 +15,7 @@ per-theorem `#*_verify_axioms` boilerplate:
 3. **`tcb.implemented_by` (`P0`)**: Zero user `@[implemented_by]` overrides permitted anywhere in
    `Sinter` (only Lean's own protected structural `*.ctorIdx._impl` pairs are recognized).
 4. **`tcb.csimp` (`P0`)**: Every `@[csimp]` theorem in `Sinter` must be safe, non-partial, and
-   depend only on `{propext, Classical.choice, Quot.sound}`.
+   depend only on `{propext, Quot.sound}`.
 5. **`spec.contradiction` / `spec.uninhabited_class` (`P0`)**: Rejects public theorems with
    contradictory hypotheses (`P` and `¬P`, disjoint `Nat` bounds, distinct constructors/literals)
    or instance binders with zero global instances.
@@ -88,7 +88,7 @@ private def checkCsimps (env : Environment) (idx : ModuleIdx) (mod : Name) (r : 
     let detail := s!"{e.fromDeclName} → {e.toDeclName}"
     let ci ← getConstInfo e.thmName
     let axioms ← collectAxioms e.thmName
-    if ci.isUnsafe || ci.isPartial || !axioms.all (allowedAxioms.contains ·) then
+    if ci.isUnsafe || ci.isPartial || !axioms.all (fun ax => ax == `propext || ax == `Quot.sound) then
       r := { r with findings := r.findings.push ⟨"P0", "tcb.csimp", mod, e.thmName, detail⟩ }
     else
       r := { r with csimp := r.csimp.push ⟨mod, e.thmName, detail⟩ }

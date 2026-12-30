@@ -93,11 +93,10 @@ private def literal : AnfFunDecl :=
 private def staticTrial : Option Bool := do
   let fn := lowerAnfDecl runtimeFuncs literal
   let m : SinterModule := ⟨#[fn],0, .empty⟩
-  let some (p, q, out :: _) := replayTwice 150 m (mkFreshHeapArenas 65536 64) | none
-  let rd := fun i => baReadU64LE ⟨⟨(out.drop i).take 8⟩⟩ 0
-  return p == 4168 && q == p && rd 0 == 128 && rd 24 == 0 &&
-    rd 4096 == packSplitObjHdr 0 1 1 0 && rd 4104 == tagScalar 42 &&
-    rd 4168 == packSplitObjHdr 0 3 2 0 && rd 4176 == 4096 && rd 4184 == tagScalar 9
+  let some (p, q, rd :: _) := replayTwiceIndexed 150 m (mkFreshHeapArenas 65536 64) | none
+  return p == 16456 && q == p && rd 0 == 128 && rd 24 == 0 &&
+    rd 16384 == packSplitObjHdr 0 1 1 0 && rd 16392 == tagScalar 42 &&
+    rd 16456 == packSplitObjHdr 0 3 2 0 && rd 16464 == 16384 && rd 16472 == tagScalar 9
 
 theorem immortal_dag : staticTrial = some true := by decide +kernel
 

@@ -107,10 +107,10 @@ private def transfersWith (f : SinterFunc) (common t : Facts) : SinterSlot → B
 def transfers (f g : SinterFunc) := transfersWith f (entryFacts f g)
 
 def base (f g : SinterFunc) : Live :=
-  if Dce.exactFuncEq f g || Dce.identityCode f g then ⟨true,.empty⟩ else
+  if Dce.exactFuncEq f g || Dce.identityCode f g then ⟨true,#[]⟩ else
   let slots := g.decodeAllSlots.getD []
-  if observed g slots then ⟨true,.empty⟩ else
-  let initial := ByteArray.mk (Array.replicate ((g.numRegs.toNat + 7) / 8) 0)
+  if observed g slots then ⟨true,#[]⟩ else
+  let initial := Dce.emptyBits g.numRegs.toNat
   let bits := slots.foldl (init := initial) fun a s =>
     (inputs g s ++ slotDefs s).foldl Dce.mark a
   ⟨false,bits⟩
@@ -297,21 +297,12 @@ structure Pair (m n : SinterModule) (i : UInt16) (f g : SinterFunc) : Prop where
   dst : n.funcs[i.toNat] = g
   ok : checkFn f g = true
 
-theorem lookup {m n : SinterModule} (h : valid m n = true) (i : UInt16) :
+theorem lookup {m n : SinterModule} (h : ModulePairs checkFn m n) (i : UInt16) :
     (i.toNat ≥ m.funcs.size ∧ i.toNat ≥ n.funcs.size) ∨ ∃ f g, Pair m n i f g := by
-  simp only [valid,Bool.and_eq_true,beq_iff_eq,List.all_eq_true] at h
   by_cases hm : i.toNat < m.funcs.size
-  · have hn := h.1.2 ▸ hm
-    have hf := h.2 _ (List.mem_range.mpr hm)
-    simp only [hm,hn,↓reduceDIte] at hf
-    have hok : checkFn m.funcs[i.toNat] n.funcs[i.toNat] = true := by
-      unfold checkFn
-      rcases Bool.or_eq_true_iff.mp hf with heq | hslow
-      · exact Bool.or_eq_true_iff.mpr (.inl heq)
-      · simp only [Bool.and_eq_true] at hslow
-        exact Bool.or_eq_true_iff.mpr (.inr hslow.2)
-    exact .inr ⟨_,_,hm,hn,rfl,rfl,hok⟩
-  · exact .inl ⟨by omega, by rw [← h.1.2]; omega⟩
+  · have hn := h.size ▸ hm
+    exact .inr ⟨_,_,hm,hn,rfl,rfl,h.atIdx _ hm hn⟩
+  · exact .inl ⟨by omega, by rw [← h.size]; omega⟩
 
 variable {m n : SinterModule} {i b : UInt16} {f g : SinterFunc}
 
@@ -326,7 +317,7 @@ theorem Pair.info (h : Pair m n i f g) :
     refine ⟨a.1.1.1.2,a.1.2,?_⟩
     have e : f.argsSlab = g.argsSlab := Dce.byteArrayEq_eq a.1.1.2
     funext x y
-    simp only [SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,e]
+    simp only [SinterFunc.getArgs, SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,e]
 
 theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
   have a := h.ok
@@ -500,7 +491,7 @@ theorem jumpMove {facts : Facts} (pair : Pair m n i f g)
     exact .stuck
 
 set_option maxHeartbeats 8000000 in
-theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
+theorem step (h : ModulePairs checkFn m n) {k : Nat} {x y : ExecState}
     (rel : Related m n (k+1) x y) :
     Move m n k y (stepState m x) (stepState n y) := by
   cases rel with
@@ -517,7 +508,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
       have hfacts : ∀ {r' u' s' v'}, Holds t r' u' s' v' :=
         fun {_ _ _ _} => ⟨by simp [hcopy], by simp [hlit]⟩
       unfold atPC
-      simp only [stepState, pair.hm, pair.hn, ↓reduceDIte, pair.src, pair.dst, hf, hg]
+      simp only [stepState, stepWith, pair.hm, pair.hn, ↓reduceDIte, pair.src, pair.dst, hf, hg]
       cases hs : f.getSlot? p.toNat with
       | none => exact .stuck
       | some op =>
@@ -662,7 +653,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
       obtain ⟨safe,replay⟩ := Bool.and_eq_true_iff.mp replay
       rw [← sz] at safe
       unfold atPC
-      simp only [stepState,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs]
+      simp only [stepState, stepWith,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs]
       split at replay
       · rename_i dead
         cases sl <;> simp only at replay <;> try contradiction
@@ -890,7 +881,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
             exact .stuck
 
 theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
-    (h : valid m n = true) (rel : Related m n k x y)
+    (h : ModulePairs checkFn m n) (rel : Related m n k x y)
     (fuel : Nat) (run : runSteps fuel m x = some o) :
     ∃ j ≤ fuel, runSteps j n y = some o := by
   induction fuel generalizing k x y with
@@ -914,7 +905,7 @@ theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
         exact ⟨j+1,Nat.succ_le_succ hj,by rw [runSteps,hy]; exact eq⟩
 
 theorem backward {x y : ExecState} {k : Nat} {o : StepOutcome}
-    (h : valid m n = true) (rel : Related m n k x y)
+    (h : ModulePairs checkFn m n) (rel : Related m n k x y)
     (fuel : Nat) (run : runSteps fuel n y = some o) :
     ∃ j, runSteps j m x = some o := by
   induction fuel generalizing k x y with
@@ -939,12 +930,10 @@ theorem backward {x y : ExecState} {k : Nat} {o : StepOutcome}
 
 /-- Fuel counts individual slots, so exact outcomes (including traps,
     memory and snapshots) are compared up to a change in step count. -/
-theorem valid_evalModule {m n : SinterModule} (h : valid m n = true)
+theorem pairs_evalModule {m n : SinterModule} (h : ModulePairs checkFn m n)
     (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o) := by
-  have e := h
-  simp only [valid,Bool.and_eq_true,beq_iff_eq] at e
-  have idEq := e.1.1.2
+  have idEq := h.entry
   unfold evalModule
   rw [← idEq]
   rcases lookup h m.entryFunc with ⟨bad,bad'⟩ | ⟨f,g,pair⟩
@@ -970,6 +959,19 @@ theorem valid_evalModule {m n : SinterModule} (h : valid m n = true)
       · simp [len]
   · have hg := pair.info.2.1 ▸ hf
     simp [hf,hg]
+
+theorem pairs_of_valid {m n : SinterModule} (h : valid m n = true) :
+    ModulePairs checkFn m n := by
+  simp only [valid, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
+  refine ⟨h.1.1.2, h.1.2, fun i hm hn => ?_⟩
+  have ok := h.2 i (List.mem_range.mpr hm)
+  simp only [hm, hn, ↓reduceDIte, Bool.or_eq_true, Bool.and_eq_true] at ok
+  exact Bool.or_eq_true_iff.mpr (ok.imp_right And.right)
+
+theorem valid_evalModule {m n : SinterModule} (h : valid m n = true)
+    (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o) :=
+  pairs_evalModule (pairs_of_valid h) args mem o
 
 end Split
 

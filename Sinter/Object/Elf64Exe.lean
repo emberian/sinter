@@ -48,7 +48,7 @@ def Launch.targets (c : Launch) : List Nat :=
   | none => [c.add,c.mul]
   | some p => [p.port,p.arrayAlloc,p.arrayPrepare,p.alloc]
 
-private def header (size : Nat) : List UInt8 :=
+def exeHeader (size : Nat) : List UInt8 :=
   [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1] ++ List.replicate 9 0 ++
   u16Bytes 2 ++ u16Bytes 62 ++ u32Bytes 1 ++ u64Bytes (base + startOff).toUInt64 ++
   u64Bytes 64 ++ u64Bytes 0 ++ u32Bytes 0 ++ u16Bytes 64 ++ u16Bytes 56 ++
@@ -77,7 +77,7 @@ def checkStandaloneElf64Exe (img : ByteArray) : Bool :=
     zero-extended 32-bit address, independently of the stub length. -/
 private inductive Label where
   | arg | digit | parsed | invalid | fail | done | decimal | more
-  | write | retry | copy | flush | released
+  | write | retry | copy | storeByte | flush | released
   | slowDigit | advance | boxed | quotient | column | sendDigits
   deriving DecidableEq
 
@@ -157,7 +157,7 @@ private def parseArgs (cfg : Launch) : List Part :=
 private def objectBase : List Part :=
   [.bytes [0x49,0x81,0xfc,128,0,0,0], .branch [0x0f,0x82] .fail,
    .bytes [0x41,0xf6,0xc4,7], .branch [0x0f,0x85] .fail,
-   .bytes ([0x49,0x81,0xfc] ++ u32Bytes (0x4000000-24)), .branch [0x0f,0x87] .fail,
+   .bytes ([0x49,0x81,0xfc] ++ u32Bytes (0x40000000-24)), .branch [0x0f,0x87] .fail,
    .bytes [0x4c,0x8b,0x2c,0x24, 0x4d,0x01,0xe5]] -- r13 = heap + offset
 
 private def separator (byte : UInt8) : List Part :=
@@ -171,15 +171,20 @@ private def printNumbers (pair : Bool) : List Part :=
    else [.bytes [0x4c,0x89,0xe0]]) ++
   [.branch [0xe8] .decimal] ++ separator 10
 
--- Array UInt8 / ByteArray stores one tagged word per element. Pack into
--- a 4096-byte scratch buffer without changing the RC-visible array.
+-- Array UInt8 may use either tagged words or a stride-one raw array.
+-- r15b records the raw header across write calls. Keep the RC-visible
+-- payload intact while packing into a 4096-byte scratch buffer.
 private def printBytes : List Part :=
   objectBase ++
   [.bytes [0x4d,0x8b,0x75,8, 0x4d,0x3b,0x75,16], .branch [0x0f,0x87] .fail,
-   .bytes ([0xb8] ++ u32Bytes (0x4000000-24) ++ [0x4c,0x29,0xe0,0x48,0xc1,0xe8,3,
+   .bytes ([0xb8] ++ u32Bytes (0x40000000-24) ++ [0x4c,0x29,0xe0,0x48,0xc1,0xe8,3,
            0x49,0x39,0xc6]), .branch [0x0f,0x87] .fail,
+   -- cmp dword ptr [r13+4], 0x0100fff8; sete r15b
+   .bytes [0x41,0x81,0x7d,4,0xf8,0xff,0,1, 0x41,0x0f,0x94,0xc7],
    .bytes [0x49,0x83,0xc5,24, 0x31,0xd2, 0x4d,0x85,0xf6], .branch [0x0f,0x84] .released,
-   .mark .copy, .bytes [0x49,0x8b,0x45,0, 0x48,0xd1,0xe8], .branch [0x0f,0x83] .fail,
+   .mark .copy, .bytes [0x49,0x8b,0x45,0, 0x45,0x84,0xff], .branch [0x0f,0x85] .storeByte,
+   .bytes [0x48,0xd1,0xe8], .branch [0x0f,0x83] .fail,
+   .mark .storeByte, .bytes [0x48,0x3d,255,0,0,0], .branch [0x0f,0x87] .fail,
    .bytes [0x88,0x84,0x14,128,0,0,0, 0x49,0x83,0xc5,8, 0xff,0xc2, 0x49,0xff,0xce],
    .branch [0x0f,0x84] .flush, .bytes [0x81,0xfa,0,16,0,0], .branch [0x0f,0x82] .copy,
    .mark .flush, .bytes [0x48,0x8d,0xb4,0x24,128,0,0,0], .branch [0xe8] .write,
@@ -196,7 +201,7 @@ private def helpers : List Part :=
    -- Validate offset, tag, scan count and extent before copying the limbs.
    .mark .boxed, .bytes [0x48,0x3d,128,0,0,0], .branch [0x0f,0x82] .fail,
    .bytes [0xa8,7], .branch [0x0f,0x85] .fail,
-   .bytes ([0xba] ++ u32Bytes (0x4000000-24) ++ [0x48,0x29,0xc2]), .branch [0x0f,0x82] .fail,
+   .bytes ([0xba] ++ u32Bytes (0x40000000-24) ++ [0x48,0x29,0xc2]), .branch [0x0f,0x82] .fail,
    .bytes [0x48,0xc1,0xea,3, 0x4c,0x8d,0x34,0x03, 0x41,0x81,0x7e,4,0xfb,0xff,0,0],
    .branch [0x0f,0x85] .fail,
    .bytes [0x4d,0x8b,0x7e,8, 0x4d,0x85,0xff], .branch [0x0f,0x84] .fail,
@@ -259,9 +264,9 @@ private def processStart (cfg : Launch) (p : ProcessLayout) (unit : Bool) : Opti
     [Part.bytes [0x48,0x89,0xe7, 0xbe,8,0,0,0, 0x4c,0x89,0xe2],
      callText p.port, .bytes [0x48,0x89,0xc6]]
   link (processStack ++
-    arena 0 0x20000000 ++
+    arena 0 0x40000000 ++
     [.bytes [0x48,0xc7,0x00,128,0,0,0, 0x48,0xff,0xc6, 0x48,0x89,0x70,8]] ++
-    arena 32 0x1000000 ++ table ++ args ++
+    arena 32 0x2000000 ++ table ++ args ++
     [.bytes [0x48,0x89,0xe7], callText cfg.entry,
      .bytes [0x48,0x89,0xc6, 0x48,0x8b,0x14,0x24, 0x48,0x01,0xc2,
              0x41,0xbc,1,0,0,0, 0x66,0x83,0x7a,4,0],
@@ -285,9 +290,9 @@ def startBytes (cfg : Launch) : Option (List UInt8) := do
     | .io _ => []
   link ([.bytes [0x49,0x89,0xe4, 0x48,0x81,0xec,0x80,0x10,0,0,
                  0x49,0x83,0x3c,0x24,(cfg.arity+1).toUInt8], .branch [0x0f,0x85] .invalid] ++
-    arena 0 0x4000000 ++
+    arena 0 0x40000000 ++
     [.bytes [0x48,0xc7,0x00,128,0,0,0, 0x48,0xff,0xc6, 0x48,0x89,0x70,8]] ++
-    arena 32 0x400000 ++ parseArgs cfg ++ [.bytes [0x48,0x89,0xe7], .bytes (loads.take cfg.arity).flatten,
+    arena 32 0x2000000 ++ parseArgs cfg ++ [.bytes [0x48,0x89,0xe7], .bytes (loads.take cfg.arity).flatten,
     callText cfg.entry, .bytes [0x49,0x89,0xc4]] ++ output ++
     [.bytes [0x48,0x89,0xe7, 0x4c,0x89,0xe6], callText cfg.drop] ++
     [.bytes [0x48,0x89,0xe7, 0x48,0xc7,0xc6,0xff,0xff,0xff,0xff], callText cfg.drain,
@@ -313,7 +318,7 @@ def writeStandaloneElf64Exe (cfg : Launch) (code : ByteArray) : Option ByteArray
   guard (cfg.arity ≤ 5 && cfg.targets.all (· < code.size) &&
          base + codeOff + code.size ≤ 2^32)
   let start ← startBytes cfg
-  let pre := header (codeOff + code.size) ++ start
+  let pre := exeHeader (codeOff + code.size) ++ start
   guard (pre.length ≤ codeOff)
   return appendText (pre ++ List.replicate (codeOff - pre.length) 0) code
 
@@ -331,8 +336,8 @@ private theorem programHeader_length (k fl : UInt32) (off addr file mem align : 
   simp only [double, word]
   rfl
 
-private theorem header_length (n : Nat) : (header n).length = startOff := by
-  simp only [header, List.length_append, programHeader_length]
+private theorem header_length (n : Nat) : (exeHeader n).length = startOff := by
+  simp only [exeHeader, List.length_append, programHeader_length]
   decide +kernel
 
 /-- Direct writer theorem. The complete first page, including e_entry's
@@ -341,9 +346,9 @@ private theorem header_length (n : Nat) : (header n).length = startOff := by
 theorem writeStandaloneElf64Exe_sound (cfg : Launch) (code img : ByteArray)
     (w : writeStandaloneElf64Exe cfg code = some img) :
     (∃ start pad, startBytes cfg = some start ∧
-      (header (codeOff + code.size)).length = startOff ∧
+      (exeHeader (codeOff + code.size)).length = startOff ∧
       startOff + start.length + pad = codeOff ∧
-      img.data.toList = header (codeOff + code.size) ++ start ++
+      img.data.toList = exeHeader (codeOff + code.size) ++ start ++
         List.replicate pad 0 ++ code.data.toList) ∧
     img.size = codeOff + code.size ∧
     ∀ off ∈ cfg.targets, base + codeOff + off < base + img.size ∧
@@ -362,8 +367,8 @@ theorem writeStandaloneElf64Exe_sound (cfg : Launch) (code img : ByteArray)
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨_,bounds⟩,limit⟩ := h
   rw [List.length_append,len] at fits
-  have length : (appendText (header (codeOff + code.size) ++ start ++
-      List.replicate (codeOff - (header (codeOff + code.size) ++ start).length) 0) code).size =
+  have length : (appendText (exeHeader (codeOff + code.size) ++ start ++
+      List.replicate (codeOff - (exeHeader (codeOff + code.size) ++ start).length) 0) code).size =
       codeOff + code.size := by
     have measure (pre : List UInt8) : (appendText pre code).size = pre.length + code.size := by
       change (pre ++ code.data.toList).length = _

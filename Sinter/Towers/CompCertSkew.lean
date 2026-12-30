@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Towers.Core
-import Sinter.Cert.NativeIsaSim
+import Sinter.Towers.ScalarTrace
 
 /-!
 # Step diagrams at arbitrary instruction boundaries

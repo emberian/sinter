@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Perceus.Inline
+import Sinter.Perceus.SlotRewrite
 
 /-! Representation inference for saturated closures. Equate values that must
 share an ABI, including recursive edges, lexical jumps, and the fields of
@@ -103,7 +103,7 @@ private def scan (ds : Array AnfFunDecl) (f : Nat) (layout : FieldLayout) :
         fields (v x) (ps.map fun y => some (v y))
         go b
       if let some b := fb then go b
-    | .letVal x r b =>
+    | .letVal x r b _ =>
       let z := v x
       match r with
       | .atom a => assign z (node f a)
@@ -211,21 +211,18 @@ private def fresh (n : Nat) : StateM Nat (List Nat) := do
   set (base+n)
   return (List.range n).map (base + ·)
 
-private def edit (lookup : Nat → List Label) : Nat → AnfExp → StateM Nat AnfExp
+private def lowerDispatch : Nat → AnfExp → StateM Nat AnfExp
   | 0, e => pure e
   | fuel+1, e => do
-    let go := edit lookup fuel
+    let go := lowerDispatch fuel
     match e with
-    | .letVal x r b =>
+    | .letVal x r b rep =>
       let k ← go b
       match r with
-      | .mkPap g _ xs =>
-        let some i := (lookup x).idxOf? (g,xs.length) | return .letVal x r k
-        let rhs := if xs.isEmpty then AnfRhs.atom (.scalar i.toUInt64) else .ctorBox i.toUInt16 xs
-        return .letVal x rhs k
-      | .applyN (.var y) args =>
-        let labels := lookup y
-        if labels.isEmpty then return .letVal x r k
+      | .papData i _ _ xs =>
+        let rhs := if xs.isEmpty then AnfRhs.atom (.scalar i.toUInt64) else .ctorBox i xs
+        return .letVal x rhs k rep
+      | .dispatch labels (.var y) args =>
         let tail := match k with | .ret (.var z) => z == x | _ => false
         -- With one possible target the continuation has just one use.
         -- Keep its cases adjacent to the direct call for CPR, and let
@@ -233,7 +230,7 @@ private def edit (lookup : Nat → List Label) : Nat → AnfExp → StateM Nat A
         if let [(g,n)] := labels then
           let ps ← fresh n
           let xs := ps.map AnfAtom.var ++ args
-          let arm := if tail then AnfExp.tailCall g xs else .letVal x (.directCall g xs) k
+          let arm := if tail then AnfExp.tailCall g xs else .letVal x (.directCall g xs) k rep
           return .cases y [.mk 0 (n == 0) ps arm] none
         let j ← get
         set (j+1)
@@ -247,7 +244,7 @@ private def edit (lookup : Nat → List Label) : Nat → AnfExp → StateM Nat A
           return AnfAlt.mk i.toUInt16 (n == 0) ps arm
         let dispatch := AnfExp.cases y arms none
         return if tail then dispatch else .jp j [x] k dispatch
-      | _ => return .letVal x r k
+      | _ => return .letVal x r k rep
     | .cases x alts fb =>
       return .cases x (← alts.mapM fun (.mk t sc ps b) => do return .mk t sc ps (← go b)) (← fb.mapM go)
     | .ifScalar a l r => return .ifScalar a (← go l) (← go r)
@@ -274,7 +271,7 @@ private def carriers (s : Flow) (chosen : Groups) : Std.HashSet Node := Id.run d
 
 /-- On success the parameter modes are the lower bounds for subsequent
     borrow inference. Splitting workers copies these modes unchanged. -/
-def prepare? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option AnfModule := do
+private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option SlotRewrite.Plan := do
   guard (LowerM.modHasApplyN m)
   let ds := m.funcs.toArray
   let act : Scan Unit := do
@@ -286,16 +283,30 @@ def prepare? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option AnfModul
   let chosen ← select ds s
   guard (!chosen.isEmpty)
   let consumed := carriers s chosen
-  let funcs ← m.funcs.zipIdx.mapM fun (d,f) => do
-    let lookup := fun x => chosen[root s.parents (.localVar f x)]?.getD []
-    let (body,next) := (edit lookup fuel d.body).run (max s.next (Inline.ceilingDecl d))
-    guard (Inline.depth body < fuel)
-    let params := d.params.map fun (x,_) =>
-      let owns := consumed.contains (.localVar f x) &&
-        !d.layout.wide.contains x && !d.layout.scalarParams.contains x
-      (x, if owns then BorrowMode.owned else .borrowed)
-    return {d with body, params, nextFreshId := next}
-  return {m with funcs}
+  return {rule := fun f _ =>
+    let d := ds[f]!
+    {labels := fun x => chosen[root s.parents (.localVar f x)]?.getD []
+     next := max s.next (Inline.ceilingDecl d)
+     mode := fun x _ =>
+       let owns := consumed.contains (.localVar f x) &&
+         !d.layout.wide.contains x && !d.layout.scalarParams.contains x
+       if owns then .owned else .borrowed}}
+
+def prepare? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option AnfModule :=
+  (plan? m exports fuel).map (fun p => SlotRewrite.run p m)
+
+theorem prepare?_sound {m out : AnfModule} {exports : List Nat} {fuel : Nat}
+    (ok : prepare? m exports fuel = some out) (n : Nat) (args : List PureVal) (v : PureVal)
+    (eval : evalPureModule n m args = some v) : evalPureModule n out args = some v := by
+  obtain ⟨plan,_,rfl⟩ := Option.map_eq_some_iff.mp ok
+  exact SlotRewrite.sound plan m n args v eval
+
+/-- Lower the closed label sets to ordinary cases and direct calls before
+    ownership inference can insert any retains around the captures. -/
+def lower (m : AnfModule) : AnfModule :=
+  {m with funcs := m.funcs.map fun d =>
+    let (body,next) := (lowerDispatch (Inline.depth d.body + 1) d.body).run (Inline.ceilingDecl d)
+    {d with body, nextFreshId := next}}
 
 def run (m : AnfModule) (exports : List Nat) (fuel : Nat := 512) : AnfModule :=
   (prepare? m exports fuel).getD m

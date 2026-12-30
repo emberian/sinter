@@ -2,7 +2,7 @@
 import Sinter.Perceus.UnboxContify
 import Sinter.Frontend.OleanGraph
 import Sinter.Frontend.OleanLower
-import Sinter.Cert.CheckNative
+import Sinter.Cert.EmitCorrect
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 
@@ -526,7 +526,7 @@ def taggedABI (env : KEnv) (entry : KName) (arity : Nat) : Bool :=
     operations, including any in a helper or an untaken branch. -/
 def scalarBody : AnfExp → Bool
   | .ret _ | .jmp .. | .tailCall .. => true
-  | .letVal _ r body =>
+  | .letVal _ r body _ =>
     (match r with
      | .prim .. | .atom .. | .directCall .. => true
      | .runtimeCall (.numeric op) _ =>
@@ -540,7 +540,6 @@ inductive PluginError where
   | invalidBundle (msg : String)
   | unsupportedABI
   | emissionFailed
-  | badCertificate
   deriving Repr
 
 /-- Keep both replay witnesses with the module that was actually lowered.
@@ -574,9 +573,10 @@ end LeanDynlibPlugin
 /-- Only the arena-free tagged plugin ABI promises that inputs and all
     intermediates fit in immediate words. Use the straight-line operations
     under that contract. Linked programs retain the promotion edges. -/
-private def pluginScalars : AnfExp → AnfExp
-  | .letVal i rhs b =>
+private def pluginScalars (index : Nat → Nat) : AnfExp → AnfExp
+  | .letVal i rhs b rep =>
     let rhs := match rhs with
+      | .directCall f xs => .directCall (index f) xs
       | .runtimeCall (.numeric op) [x,y] =>
         match op with
         | .add => .prim .add x y
@@ -592,10 +592,31 @@ private def pluginScalars : AnfExp → AnfExp
         | .bxor => .prim .bitXor x y
         | _ => rhs
       | _ => rhs
-    .letVal i rhs (pluginScalars b)
-  | .jp j ps t e => .jp j ps (pluginScalars t) (pluginScalars e)
-  | .ifScalar c t e => .ifScalar c (pluginScalars t) (pluginScalars e)
+    .letVal i rhs (pluginScalars index b) rep
+  | .tailCall f xs => .tailCall (index f) xs
+  | .jp j ps t e => .jp j ps (pluginScalars index t) (pluginScalars index e)
+  | .ifScalar c t e => .ifScalar c (pluginScalars index t) (pluginScalars index e)
   | e => e
+
+/-- A scalar loop may block whole-cone specialization. Replay the entry
+    separately, then retain only the first-order procedures reachable
+    from it. No function values can survive the scalar ABI check. -/
+private def scalarPlugin (m : AnfModule) : Option AnfModule := do
+  let permitted := fun d : AnfFunDecl =>
+    d.params.length ≤ 5 && d.layout.isEmpty && scalarBody d.body
+  if m.funcs.all permitted then
+    return {m with funcs := m.funcs.map fun d => {d with body := pluginScalars id d.body}}
+  guard (m.funcs.all fun d => d.layout.isEmpty)
+  let first := (Specialize.optimizeEntries m []).1
+  let graph := (first.funcs.map (Inline.edges ·.body)).toArray
+  let seen := (Inline.dfs graph graph.size ⟨Array.replicate graph.size false,[]⟩ first.entryFunc).seen
+  let ids := (List.range graph.size).filter fun i => seen[i]?.getD false
+  guard (ids.head? == some 0)
+  let ds ← ids.mapM fun i => do
+    let d ← first.funcs[i]?
+    guard (permitted d && (Inline.edges d.body).all ids.contains)
+    return {d with body := pluginScalars ids.idxOf d.body}
+  return ⟨ds,0⟩
 
 /-- Compile an arena-free entry with at most five tagged scalar arguments.
     Callers must use the small-value representation and stay within its
@@ -613,20 +634,15 @@ def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
   let opt := UnboxContify.unboxContify m
   let some top := opt.funcs.head? | throw .unsupportedABI
   let sym := mangleLeanSymbol entry
-  if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length ||
-      !opt.funcs.all (fun d => d.params.length ≤ 5 && d.layout.isEmpty && scalarBody d.body) then
+  if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length then
     throw .unsupportedABI
-  let small := { opt with funcs := opt.funcs.map fun f => { f with body := pluginScalars f.body } }
+  let some small := scalarPlugin opt | throw .unsupportedABI
   let ir := lowerAnfToSinterModule (perceusCompileModule small)
   let .isTrue wf := (inferInstance : Decidable (checkModuleWf ir = true)) | throw .emissionFailed
-  let some d := (ir.funcs.mapM decodeNative).attach | throw .emissionFailed
-  let some (xc,xw) := X64.emitPrepared (.inl ir) wf d | throw .emissionFailed
-  let some (ac,aw) := Arm64.emitPrepared (.inl ir) wf d | throw .emissionFailed
-  if hx : checkNativeModuleX64 ir xc xw then
-    if ha : checkNativeModuleArm64 ir ac aw then
-      return ⟨sym,top.params.length,ir,xc,xw,ac,aw,hx,ha⟩
-    else throw .badCertificate
-  else throw .badCertificate
+  let some ⟨(xc,xw),hx⟩ := (X64.emitModuleX64OfWf ir wf).attach | throw .emissionFailed
+  let some ⟨(ac,aw),ha⟩ := (Arm64.emitModuleArm64OfWf ir wf).attach | throw .emissionFailed
+  return ⟨sym,top.params.length,ir,xc,xw,ac,aw,
+    X64.emitModuleX64_certified ir wf hx,Arm64.emitModuleArm64_certified ir wf ha⟩
 
 def buildLeanDynlibFromBin (slab : ByteArray) (entry : KName) : Except PluginError LeanDynlibPlugin :=
   (decodeKEnvBin slab).mapError PluginError.invalidBundle |>.bind (buildLeanDynlibPlugin · entry)

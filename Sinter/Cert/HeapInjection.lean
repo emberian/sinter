@@ -2,7 +2,7 @@
 import Sinter.Perceus.CheckPerceusSim
 
 set_option autoImplicit false
-namespace Sinter.Cert.UpfrontGeneralAnfSim
+namespace Sinter.Cert.HeapInjection
 open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
 
 /-! A byte-level constructor heap. A detached shell reserves space just
@@ -704,4 +704,4 @@ theorem Image.store_rc {view : ArenaView} (im : Image h view.bytes u ρ)
   rw [slab.address (by change (ρ a).toNat + 0 + 8 ≤ u; omega)]
   exact im.changeRC live pos lim
 
-end Sinter.Cert.UpfrontGeneralAnfSim
+end Sinter.Cert.HeapInjection

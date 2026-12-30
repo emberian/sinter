@@ -54,15 +54,8 @@ private def fresh : M Nat := do
 private def binder (s : Scope) (x : Nat) : M Nat := do
   let y ← fresh
   let l := s.layout
-  modify fun st =>
-    let out := st.layout
-    {st with layout := {out with
-      rawCounts := match l.rawCounts.lookup x with
-        | some n => (y,n)::out.rawCounts
-        | none => out.rawCounts
-      wide := if l.wide.contains x then y::out.wide else out.wide
-      rawReads := if l.rawReads.contains x then y::out.rawReads else out.rawReads
-      scalarParams := if l.scalarParams.contains x then y::out.scalarParams else out.scalarParams}}
+  if let some (rep,read) := l.slots.lookup x then
+    modify fun st => {st with layout := st.layout.bind y rep read}
   return y
 
 private def name (s : Scope) (x : Nat) : M Nat := do
@@ -74,6 +67,7 @@ private def atom (s : Scope) : AnfAtom → M AnfAtom
   | a => pure a
 
 private def rename (s : Scope) : AnfRhs → M AnfRhs
+  | .returnFields .. | .readResult .. | .dispatch .. | .papData .. => failure
   | .atom a => return .atom (← atom s a)
   | .prim op a b => return .prim op (← atom s a) (← atom s b)
   | .ctorBox t xs => return .ctorBox t (← xs.mapM (atom s))
@@ -128,8 +122,8 @@ private def simplify (ds : Array AnfFunDecl) (flat : Bool) (fs : Facts) : AnfRhs
   | r => r
 
 private def resultBox : AnfExp → Bool
-  | .letVal x (.ctorBox ..) (.ret (.var y)) => x == y
-  | .letVal _ _ b => resultBox b
+  | .letVal x (.ctorBox ..) (.ret (.var y)) _ => x == y
+  | .letVal _ _ b _ => resultBox b
   | .ifScalar _ l r => resultBox l || resultBox r
   | _ => false
 
@@ -137,33 +131,33 @@ private def resultBox : AnfExp → Bool
     consumed by a case, every failure can jump to the same continuation
     and the final constructor can also disappear. -/
 private def optionProducer : AnfExp → Bool
-  | .letVal x (.ctorBox 1 [_]) (.ret (.var y)) => x == y
-  | .letVal _ _ b => optionProducer b
+  | .letVal x (.ctorBox 1 [_]) (.ret (.var y)) _ => x == y
+  | .letVal _ _ b _ => optionProducer b
   | .cases _ [.mk 0 true [] (.ret (.scalar 0)), .mk 1 false [_] b] none => optionProducer b
   | _ => false
 
 private def bindsClosure : AnfExp → Bool
-  | .letVal _ (.mkPap ..) _ => true
-  | .letVal _ _ b => bindsClosure b
+  | .letVal _ (.mkPap ..) _ _ => true
+  | .letVal _ _ b _ => bindsClosure b
   | _ => false
 
 private def consumes (x : Nat) : AnfExp → Bool
-  | .cases y .. | .letVal _ (.applyN (.var y) _) _ => x == y
+  | .cases y .. | .letVal _ (.applyN (.var y) _) _ _ => x == y
   | _ => false
 
 /-- A small straight-line record producer can feed a flat store directly.
     Retain the layout when freshening its projections and arithmetic. -/
 private def recordKernel : Nat → AnfExp → Bool
-  | n+1, .letVal x (.ctorBox ..) (.ret (.var y)) => x == y
-  | n+1, .letVal _ (.prim ..) b | n+1, .letVal _ (.projField ..) b
-  | n+1, .letVal _ (.ctorBox ..) b | n+1, .letVal _ (.atom ..) b => recordKernel n b
+  | n+1, .letVal x (.ctorBox ..) (.ret (.var y)) _ => x == y
+  | n+1, .letVal _ (.prim ..) b _ | n+1, .letVal _ (.projField ..) b _
+  | n+1, .letVal _ (.ctorBox ..) b _ | n+1, .letVal _ (.atom ..) b _ => recordKernel n b
   | _, _ => false
 
 /-- Look for a projection of an actual record argument near the entry
     of the callee. This also exposes field reads in consumers that
     branch after examining the row, such as intersection predicates. -/
 private def projectsRecord (xs : List Nat) : Nat → AnfExp → Bool
-  | n+1, .letVal v r b =>
+  | n+1, .letVal v r b _ =>
     (match r with | .projField x _ => xs.contains x | _ => false) ||
       projectsRecord (xs.erase v) n b
   | _, _ => false
@@ -232,7 +226,7 @@ private def visit (ds : Array AnfFunDecl) :
       | [] => return .ret v
       | c::ks =>
         params c.scope fs [c.dst] [v] fun s' fs' => go fs' s' c.rest ks
-    | .letVal x r b =>
+    | .letVal x r b _ =>
       -- Keep a shared continuation outside an inlined case producer.
       -- The result must be absent from the continuation itself.
       if let .jp j ps jb inner := b then
@@ -318,8 +312,8 @@ private def visit (ds : Array AnfFunDecl) :
 
 mutual
 private def hasFlat : AnfExp → Bool
-  | .letVal _ (.runtimeCall (.flat ..) _) _ => true
-  | .letVal _ _ b => hasFlat b
+  | .letVal _ (.runtimeCall (.flat ..) _) _ _ => true
+  | .letVal _ _ b _ => hasFlat b
   | .ifScalar _ a b | .jp _ _ a b => hasFlat a || hasFlat b
   | .cases _ arms none => flatArms arms
   | .cases _ arms (some b) => flatArms arms || hasFlat b
@@ -331,7 +325,7 @@ end
 
 mutual
 private def nodes : AnfExp → Nat
-  | .letVal _ _ b | .drop _ b | .dup _ b | .dropReuse _ b | .reset _ _ _ _ b => 1 + nodes b
+  | .letVal _ _ b _ | .drop _ b | .dup _ b | .dropReuse _ b | .reset _ _ _ _ b => 1 + nodes b
   | .jp _ _ l r | .ifScalar _ l r => 1 + nodes l + nodes r
   | .cases _ arms d => 1 + armNodes arms + (match d with | some b => nodes b | none => 0)
   | _ => 1
@@ -342,7 +336,8 @@ end
 
 private def edit (ds : Array AnfFunDecl) (d : AnfFunDecl) : AnfFunDecl := Id.run do
   let names := d.params.map fun p => (p.1,p.1)
-  let init : Build := {next := Inline.ceilingDecl d, layout := d.layout, flat := hasFlat d.body}
+  let signature := {d.signature with slots := d.signature.slots.filter fun p => names.contains (p.1,p.1)}
+  let init : Build := {next := Inline.ceilingDecl d, layout := signature, flat := hasFlat d.body}
   let some (body,st) := (visit ds 380 [] {names,layout := d.layout} d.body []).run init
     | return d
   if st.changes == 0 || Inline.depth body > 190 then return d
@@ -351,7 +346,7 @@ private def edit (ds : Array AnfFunDecl) (d : AnfFunDecl) : AnfFunDecl := Id.run
   let before := nodes d.body
   -- Allow small pipelines to fuse a chain of short producers.
   if nodes body > max 96 (before + before / 2) then return d
-  return {d with body, nextFreshId := st.next, layout := st.layout}
+  return AnfFunDecl.closeSlots {d with body, nextFreshId := st.next, signature := st.layout}
 
 def fuse (m : AnfModule) : AnfModule :=
   let ds := m.funcs.toArray

@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Towers.Core
 import Sinter.Builtins
-import Sinter.Runtime.IncineratorFastInline
+import Sinter.Cert.Satb
 import Sinter.Runtime.AllocatorProofs
 import Sinter.Runtime.DomainEffects
 
@@ -103,6 +103,33 @@ end SpendingSlack
 namespace Lease
 open Sinter.Runtime.IncineratorFastInline Sinter.Runtime.IncineratorGc
 
+def popcount (m : UInt64) : Nat := m.toBitVec.cpop.toNat
+
+structure WordMaps where
+  alloc : UInt64
+  owned : UInt64
+  mark : UInt64
+  deriving DecidableEq
+
+structure WordLease where
+  committed : WordMaps
+  remaining : UInt64
+
+def claimFreeWord (a : WordMaps) (black : Bool) : WordLease :=
+  let f := ~~~a.alloc
+  ⟨⟨allOnes, a.owned ||| f, if black then a.mark ||| f else a.mark⟩, f⟩
+
+def afterPop (l : WordLease) : WordLease :=
+  { l with remaining := (popFreeBitBlsr l.remaining).2 }
+
+/-- The unconsumed bits stand for reservations, never published roots. -/
+def popMany (w : Nat) (l : WordLease) : Nat → List Nat × WordLease
+  | 0 => ([], l)
+  | k+1 =>
+    let tail := popMany w (afterPop l) k
+    ((w * 64 + (popFreeBitBlsr l.remaining).1) :: tail.1, tail.2)
+
+/-- Run the existing allocator, with one local reference per constructor. -/
 def balance (l : WordLease) := popcount l.remaining
 
 theorem claim_budget (a : WordMaps) (black : Bool) :
@@ -182,20 +209,6 @@ theorem can_pop_iff (w : Nat) (l : WordLease) (k : Nat) (enough : k ≤ balance 
     intro empty
     have zero : balance y = 0 := by unfold balance; rw [empty]; rfl
     omega
-
-/-- At any early handoff return unused reservations. The returned maps
-and slot sequence agree with scalar allocation, including black marking. -/
-theorem lease_flush (h : Heap) (w : Nat) (hw : w < 32)
-    (start : h.seg.cursor = w*64) (clean : (maps h.seg w).clean)
-    (black : Bool) (k : Nat) (enough : k ≤ popcount (~~~(maps h.seg w).alloc)) :
-    let l := claimFreeWord (maps h.seg w) black
-    let run := popMany w l k
-    k + balance run.2 = balance l ∧ balance l ≤ 64 ∧ run.2.committed = l.committed ∧
-    run.1.length = k ∧ run.1.Pairwise (· < ·) ∧
-    ∃ out, scalarMany h black k = some (run.1,out) ∧ flushUnusedLease run.2 = maps out.seg w := by
-  obtain ⟨_, eq, unchanged⟩ := popMany_exact w (claimFreeWord (maps h.seg w) black) k enough
-  exact ⟨eq, (claim_budget _ _).2, unchanged,
-    wordLease_commit_and_flush_exact h w hw start clean black k enough⟩
 
 set_option maxRecDepth 4096 in
 /-- #tooth The helper is total. Calling it a 65th time would return

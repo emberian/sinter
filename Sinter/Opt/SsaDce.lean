@@ -1,13 +1,14 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.AeGraphValSound
+import Sinter.Opt.AeGraph
+import Sinter.Refine.BitSet
 
-/-! Backwards demand over SSA definitions. The validator replays the
-    compacted slab with two PCs, checking all kept reads independently
-    of the analysis. Register numbers stay stable for the allocator.
+/-! Backwards demand over SSA definitions. A two-PC simulation relates
+    the compacted slab to its source. Both the simulation invariant and
+    SSA well-formedness are proved for the output of compaction. Register numbers stay stable for the allocator.
     Observation exposes both PC and the entire low register array. -/
 set_option autoImplicit false
 namespace Sinter.Opt
-open Sinter.Ir AeGraph
+open Sinter.Ir AeGraph Sinter.Refine
 namespace Dce
 
 def totalAlu : AluOp → Bool
@@ -40,70 +41,29 @@ def inputs (f : SinterFunc) : SinterSlot → List VReg
   | .shapeLoad _ x g .. => [x,g]
   | .shapeStore _ x y g .. => [x,y,g]
 
+abbrev Bits := Array UInt64
+
+def emptyBits (nr : Nat) : Bits := (BitSet.empty ((nr + 63) / 64)).words
+
 structure Live where
   pin : Bool
-  bits : ByteArray
+  bits : Bits
 
-/-- Register numbers are 16-bit. A single machine word cannot hold the
-    live set of a large procedure. Address the appropriate byte explicitly. -/
-def mark (bits : ByteArray) (i : VReg) : ByteArray :=
-  let pos := i.toNat / 8
-  if i == noReg || pos ≥ bits.size then bits
-  else bits.set! pos (bits[pos]! ||| (1 <<< (i.toNat % 8).toUInt8))
+-- DCE derives the width from the procedure. The view borrows its buffer.
+@[inline] private def row (a : Bits) : BitSet a.size := ⟨a,rfl⟩
 
-def Live.has (l : Live) (i : VReg) : Bool :=
-  let pos := i.toNat / 8
-  l.pin || i == noReg || (pos < l.bits.size &&
-    l.bits[pos]! &&& (1 <<< (i.toNat % 8).toUInt8) != 0)
+@[inline] def mark (bits : Bits) (i : VReg) : Bits :=
+  if i == noReg then bits else ((row bits).insert i).words
+
+@[inline] def Live.has (l : Live) (i : VReg) : Bool :=
+  l.pin || i == noReg || (row l.bits).mem i
 
 theorem tooth_high_registers :
-    let l := Live.mk false (mark (mark (ByteArray.mk (Array.replicate 16 0)) 64) 127)
+    let l := Live.mk false (mark (mark (emptyBits 128) 64) 127)
     l.has 64 && l.has 127 && !l.has 0 && !l.has 63 && !l.has 128 := by decide +kernel
 
 def dropSlot (l : Live) (s : SinterSlot) : Bool :=
   (removable s).any fun d => !l.has d
-
--- A dense demand set makes one reverse sweep cheap both in the kernel
--- and in compiled code. Never allocate bit 65535 for an absent operand.
-private def close (f : SinterFunc) (rev : List SinterSlot) : Nat → ByteArray → ByteArray
-  | 0, live => live
-  | k+1, live =>
-    let next := rev.foldl (init := live) fun a s =>
-      if dropSlot ⟨false,a⟩ s then a else
-        (inputs f s).foldl mark a
-    if next.data.toList == live.data.toList then live else close f rev k next
-
-def liveness (f : SinterFunc) : Live :=
-  match f.decodeAllSlots with
-  | none => ⟨true,.empty⟩
-  | some ss =>
-    -- An entry observation runs on identical freshly bound arguments.
-    -- Other observations can see values on a subsequent iteration.
-    if ss.tail.any (fun s => match s with | .observePt .. => true | _ => false) ||
-       ss.any (fun s => match s with
-          | .brTable _ o n d _ => (f.tableEdges o n d).contains 0
-          | .br b .. => b == 0
-          | .brCond _ t _ _ b .. => t == 0 || b == 0
-          | _ => false) then ⟨true,.empty⟩
-    else
-      let bits := ByteArray.mk (Array.replicate ((f.numRegs.toNat + 7) / 8) 0)
-      let l : Live := ⟨false, close f ss.reverse (f.numRegs.toNat+1) bits⟩
-      if ss.any (dropSlot l) then l else ⟨true,.empty⟩
-
-def compact (f : SinterFunc) : SinterFunc := Id.run do
-  let l := liveness f
-  if l.pin then return f
-  let some ss := splitBlockSlices f | return f
-  let mut blocks := #[]
-  let mut slots := #[]
-  for (b,body) in f.blocks.toList.zip ss.toList do
-    let start := slots.size
-    for s in body do
-      unless dropSlot l s do slots := slots.push s
-    blocks := blocks.push { b with startOp := start.toUInt32, endOp := slots.size.toUInt32 }
-  if slots.size == f.numOps.toNat then return f
-  let g := SinterFunc.ofSlots f.name f.arity f.retTy f.regTypes blocks slots #[]
-  return { g with argsSlab := f.argsSlab }
 
 def special (f : SinterFunc) (l : Live) (fresh : Bool) (p q : UInt32) : SinterSlot → Bool
   | .observePt .. => (fresh || l.pin) && p == q
@@ -111,6 +71,166 @@ def special (f : SinterFunc) (l : Live) (fresh : Bool) (p q : UInt32) : SinterSl
   | .br b .. => l.pin || b.toNat != 0
   | .brCond _ t _ _ b .. => (l.pin || t.toNat != 0) && (l.pin || b.toNat != 0)
   | _ => true
+
+-- Track growth as we go. No copy of the incoming bitset is retained for
+-- an end-of-sweep equality test. An out-of-domain operand never stabilizes.
+private def demand (f : SinterFunc) (state : Bits × Bool) (s : SinterSlot) : Bits × Bool :=
+  let l : Live := ⟨false, state.1⟩
+  if dropSlot l s then state else
+  let xs := inputs f s
+  if xs.all l.has then state else (xs.foldl mark state.1, true)
+
+private def close (f : SinterFunc) (rev : List SinterSlot) : Nat → Bits → Live
+  | 0, _ => ⟨true,#[]⟩
+  | k+1, live =>
+    let next := rev.foldl (demand f) (live,false)
+    if next.2 then close f rev k next.1 else ⟨false, live⟩
+
+private def unpinned (f : SinterFunc) (xs : List SinterSlot) : Bool :=
+  match xs with
+  | [] => false
+  | x :: rest =>
+    special f ⟨false,#[]⟩ true 0 0 x && rest.all (special f ⟨false,#[]⟩ false 0 0)
+
+def liveness (f : SinterFunc) : Live :=
+  match f.decodeAllSlots with
+  | none => ⟨true,#[]⟩
+  | some ss =>
+    if unpinned f ss then
+      let l := close f ss.reverse (f.numRegs.toNat+1) (emptyBits f.numRegs.toNat)
+      if ss.any (dropSlot l) then l else ⟨true,#[]⟩
+    else ⟨true,#[]⟩
+
+private def retain (l : Live) (s : SinterSlot) := !dropSlot l s
+
+private def offset (l : Live) (ss : List SinterSlot) (p : Nat) :=
+  ((ss.take p).filter (retain l)).length
+
+-- Both endpoints use exactly the same monotone PC map, even for
+-- overlapping or non-contiguous block windows.
+private def moveBlock (pc : Nat → Nat) (b : SinterBlock) :=
+  { b with startOp := (pc b.startOp.toNat).toUInt32, endOp := (pc b.endOp.toNat).toUInt32 }
+
+private def relocate (l : Live) (ss : List SinterSlot) (bs : Array SinterBlock) :=
+  bs.map (moveBlock (offset l ss))
+
+private def relocateExec (l : Live) (ss : List SinterSlot) (bs : Array SinterBlock) :=
+  let counts := (ss.scanl (fun n s => if retain l s then n+1 else n) 0).toArray
+  bs.map (moveBlock (fun p => match counts[p]? with | some n => n | none => offset l ss p))
+
+private theorem relocate_eq : @relocate = @relocateExec := by
+  funext l ss bs
+  have count (xs : List SinterSlot) (n : Nat) :
+      xs.foldl (fun n s => if retain l s then n+1 else n) n = n + (xs.filter (retain l)).length := by
+    induction xs generalizing n with
+    | nil => simp
+    | cons x xs ih =>
+      simp only [List.foldl_cons, ih, List.filter_cons]
+      split <;> simp <;> omega
+  have eq : (fun p => match (ss.scanl (fun n s => if retain l s then n+1 else n) 0).toArray[p]? with
+      | some n => n | none => offset l ss p) = offset l ss := by
+    funext p
+    simp only [List.getElem?_toArray, List.getElem?_scanl]
+    by_cases h : p ≤ ss.length <;> simp [h,count,offset]
+  simp only [relocate, relocateExec, eq]
+
+private def windows (f : SinterFunc) (ss : List SinterSlot) : Bool :=
+  let slots := ss.toArray
+  (List.range f.blocks.size).all fun i =>
+    let b := f.blocks[i]!
+    b.startOp < b.endOp && (i == 0 || b.startOp != 0) &&
+      slots[b.endOp.toNat-1]?.any SinterSlot.isTerminator
+
+private def pack (f : SinterFunc) (l : Live) (ss : List SinterSlot) : SinterFunc :=
+  let slots := (ss.filter (retain l)).toArray
+  let ops := SinterFunc.encodeOps slots.toList
+  let ext := SinterSlot.extensions slots
+  { f with
+    blocks := relocate l ss f.blocks, numOps := slots.size.toUInt32,
+    opsSlab := ops, opExt := ext, decoded := SinterFunc.fromSlots slots ops ext rfl rfl }
+
+-- Removing dead values can shorten a live-through row. Check the new
+-- call-token index against the independent backwards equations.
+private def liveRows (g : SinterFunc) :=
+  g.blockSlices.any (Liveness.valid g)
+
+def compactSpec (f : SinterFunc) : SinterFunc :=
+  let l := liveness f
+  if l.pin then f else
+  match f.decodeAllSlots with
+  | some ss => if windows f ss && liveRows (pack f l ss) then pack f l ss else f
+  | none => f
+
+@[inline] private def pushWord (out : ByteArray) (w : UInt64) : ByteArray :=
+  let out := (out.push w.toUInt8).push (w >>> 8).toUInt8
+  let out := (out.push (w >>> 16).toUInt8).push (w >>> 24).toUInt8
+  let out := (out.push (w >>> 32).toUInt8).push (w >>> 40).toUInt8
+  (out.push (w >>> 48).toUInt8).push (w >>> 56).toUInt8
+
+private def emitKept (l : Live) (ss : List SinterSlot) : List SinterSlot × ByteArray :=
+  let (rev,bytes) := ss.foldl (init := ([], ByteArray.emptyWithCapacity (16*ss.length)))
+    fun (rev,bytes) s =>
+      if retain l s then
+        let (a,b) := s.encodeSlot
+        (s :: rev,pushWord (pushWord bytes a) b)
+      else (rev,bytes)
+  (rev.reverse,bytes)
+
+private def keptSpec (l : Live) (ss : List SinterSlot) :=
+  let kept := ss.filter (retain l)
+  (kept,SinterFunc.encodeOps kept)
+
+private theorem emitKept_eq (l : Live) (ss : List SinterSlot) :
+    emitKept l ss = keptSpec l ss := by
+  let step := fun (p : List SinterSlot × ByteArray) (s : SinterSlot) =>
+    if retain l s then
+      let (a,b) := s.encodeSlot
+      (s :: p.1, pushWord (pushWord p.2 a) b)
+    else p
+  have aux (xs rev : List SinterSlot) (bytes : ByteArray) :
+      let p := xs.foldl step (rev,bytes)
+      p.1.reverse = rev.reverse ++ (xs.filter (retain l)) ∧
+      p.2.data.toList = bytes.data.toList ++ (SinterFunc.encodeOps (xs.filter (retain l))).data.toList := by
+    induction xs generalizing rev bytes with
+    | nil => simp [SinterFunc.encodeOps]
+    | cons s xs ih =>
+      rw [List.foldl_cons, List.filter_cons]
+      by_cases h : retain l s = true
+      · simp only [step,h,↓reduceIte] at ih ⊢
+        rw [(ih _ _).1, (ih _ _).2]
+        simp [pushWord, ByteArray.data_push, SinterFunc.encodeOps, SinterFunc.prependWord]
+      · simpa only [step,h,Bool.false_eq_true,↓reduceIte] using ih rev bytes
+  obtain ⟨h,k⟩ := aux ss [] (ByteArray.emptyWithCapacity (16*ss.length))
+  exact Prod.ext h (ByteArray.ext (Array.ext' k))
+
+private def assemble (f : SinterFunc) (l : Live) (ss : List SinterSlot)
+    (p : List SinterSlot × ByteArray) (ok : p = keptSpec l ss) : SinterFunc :=
+  let slots := p.1.toArray
+  let ext := SinterSlot.extensions slots
+  have enc : SinterFunc.encodeOps slots.toList = p.2 := by simp [slots,ok,keptSpec]
+  { f with
+    blocks := relocateExec l ss f.blocks, numOps := slots.size.toUInt32,
+    opsSlab := p.2, opExt := ext, decoded := SinterFunc.fromSlots slots p.2 ext enc rfl }
+
+def compact (f : SinterFunc) : SinterFunc :=
+  let l := liveness f
+  if l.pin then f else
+  match f.decodeAllSlots with
+  | some ss => if windows f ss && liveRows (assemble f l ss (emitKept l ss) (emitKept_eq ..)) then assemble f l ss (emitKept l ss) (emitKept_eq ..) else f
+  | none => f
+
+theorem compact_eq : @compactSpec = @compact := by
+  have aux (f : SinterFunc) (l : Live) (ss : List SinterSlot)
+      (p : List SinterSlot × ByteArray) (ok : p = keptSpec l ss) :
+      assemble f l ss p ok = pack f l ss := by
+    subst p
+    unfold assemble pack
+    rw [relocate_eq]
+    rfl
+  funext f
+  simp only [compactSpec,compact,aux]
+
+theorem compact_refines : (Eq ⇒ᵣ Eq) compactSpec compact := Arrow.of_eq compact_eq
 
 def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 → Bool
   | 0, _, _, _ => false
@@ -124,29 +244,18 @@ def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 →
         (inputs f s).all l.has && special f l fresh p q s &&
         (s.isTerminator || check f g l k false (p+1) (q+1))
 
-/-- Zero-allocation byte-array equality: linear `List` comparison in the kernel,
-    `O(1)` pointer identity + `ByteArray.beq` (`memcmp`) at runtime via `@[csimp]`. -/
+/-- Pointer identity followed by the primitive byte comparison. -/
 def byteArrayEq (a b : ByteArray) : Bool :=
-  decide (a.data.toList = b.data.toList)
-
-private def byteArrayEqExec (a b : ByteArray) : Bool :=
   withPtrEq a b (fun _ => ByteArray.beq a b) (by
     rintro rfl
     exact beq_self_eq_true _)
 
-@[csimp] private theorem byteArrayEq_csimp : @byteArrayEq = @byteArrayEqExec := by
-  funext a b
-  unfold byteArrayEq byteArrayEqExec withPtrEq
-  apply Bool.eq_iff_iff.mpr
-  change decide (a.data.toList = b.data.toList) = true ↔ (a == b) = true
-  rw [decide_eq_true_eq, beq_iff_eq]
-  exact ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩
-
 theorem byteArrayEq_refl (a : ByteArray) : byteArrayEq a a = true := by
-  simp [byteArrayEq]
+  unfold byteArrayEq withPtrEq
+  exact beq_self_eq_true _
 
 theorem byteArrayEq_eq {a b : ByteArray} (h : byteArrayEq a b = true) : a = b :=
-  ByteArray.ext (Array.ext' (of_decide_eq_true h))
+  beq_iff_eq.mp h
 
 /-- Exact procedure equality with O(1) pointer-identity fast path at runtime
     and zero `Array.beq` `WellFounded.fix` loops in the kernel. -/
@@ -185,7 +294,7 @@ def identityCode (f g : SinterFunc) : Bool :=
   decide (f.opExt.toList = g.opExt.toList) && f.numOps == g.numOps && byteArrayEq f.opsSlab g.opsSlab
 
 def effectiveLive (f g : SinterFunc) : Live :=
-  if exactFuncEq f g then ⟨true,.empty⟩ else liveness f
+  if exactFuncEq f g then ⟨true,#[]⟩ else liveness f
 
 def cursor (f g : SinterFunc) (l : Live) (k : Nat) (fresh : Bool) (p q : UInt32) : Bool :=
   ((l.pin && identityCode f g) && k != 0 && p == q) || check f g l k fresh p q
@@ -257,6 +366,1150 @@ def checkFn (f g : SinterFunc) : Bool :=
       else false
     else false)
 
+private def Closed (f : SinterFunc) (xs : List SinterSlot) (l : Live) : Prop :=
+  ∀ s ∈ xs, dropSlot l s ≠ true → (inputs f s).all l.has = true
+
+private theorem stable (f : SinterFunc) (xs : List SinterSlot) (st : Bits × Bool)
+    (ok : (xs.foldl (demand f) st).2 = false) :
+    st.2 = false ∧ Closed f xs ⟨false,st.1⟩ := by
+  induction xs generalizing st with
+  | nil => exact ⟨ok, by simp [Closed]⟩
+  | cons x xs ih =>
+    obtain ⟨flag,tail⟩ := ih _ ok
+    unfold demand at flag tail
+    dsimp only at flag tail
+    split at flag
+    next hd =>
+      simp only [hd, ↓reduceIte] at tail
+      exact ⟨flag, fun s hs h => tail s ((List.mem_cons.mp hs).resolve_left (by rintro rfl; contradiction)) h⟩
+    next hd =>
+      split at flag
+      next yes =>
+        simp only [hd, yes, ↓reduceIte] at tail
+        refine ⟨flag, fun s hs h => ?_⟩
+        rcases List.mem_cons.mp hs with rfl | hs
+        · exact yes
+        · exact tail _ hs h
+      · contradiction
+
+private theorem close_closed (f : SinterFunc) (xs : List SinterSlot) (n : Nat) (bits : Bits) :
+    Closed f xs (close f xs n bits) := by
+  induction n generalizing bits with
+  | zero => simp [close, Closed, Live.has]
+  | succ n ih =>
+    rw [close]
+    dsimp only
+    split
+    · exact ih _
+    next no => exact (stable f xs (bits,false) (by simpa using no)).2
+
+private theorem live_spec {f : SinterFunc} {ss : List SinterSlot}
+    (h : f.decodeAllSlots = some ss) (unp : (liveness f).pin ≠ true) :
+    unpinned f ss = true ∧ Closed f ss (liveness f) := by
+  simp only [liveness, h] at unp ⊢
+  split
+  next ok =>
+    split
+    · exact ⟨ok, fun s hs => close_closed f ss.reverse _ _ s (List.mem_reverse.mpr hs)⟩
+    next no => simp [ok,no] at unp
+  next no => simp [no] at unp
+
+private theorem decode_pack {f : SinterFunc} {ss : List SinterSlot}
+    (h : f.decodeAllSlots = some ss) (l : Live) :
+    (pack f l ss).decodeAllSlots = some (ss.filter (retain l)) := by
+  have bound : (ss.filter (retain l)).length < 2^32 :=
+    Nat.lt_of_le_of_lt (List.length_filter_le _ _) (by rw [SinterFunc.length_of_decode h]; exact f.numOps.toNat_lt)
+  have size : (ss.filter (retain l)).toArray.size.toUInt32.toNat =
+      (ss.filter (retain l)).toArray.size := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt bound]
+  simp only [pack, SinterFunc.decodeAllSlots, SinterFunc.fromSlots, size, ↓reduceDIte,
+    Option.map_some, List.toList_toArray]
+
+private theorem offset_le (l : Live) (ss : List SinterSlot) (p : Nat) :
+    offset l ss p ≤ p :=
+  Nat.le_trans (List.length_filter_le _ _) (by simp; omega)
+
+private theorem kept_at {l : Live} {ss : List SinterSlot} {p : Nat} (hp : p < ss.length)
+    (hd : dropSlot l ss[p] ≠ true) :
+    (ss.filter (retain l))[offset l ss p]? = some ss[p] := by
+  have e : ss.filter (retain l) =
+      (ss.take p).filter (retain l) ++ ss[p] :: ((ss.drop (p+1)).filter (retain l)) := by
+    conv => lhs; arg 2; rw [← List.take_append_drop (p+1) ss]
+    rw [List.take_succ_eq_append_getElem hp, List.filter_append, List.filter_append]
+    simp [retain,hd]
+  rw [e, List.getElem?_append_right (by exact Nat.le_refl _)]
+  simp [offset]
+
+private theorem allowed {f : SinterFunc} {ss : List SinterSlot} {l : Live}
+    (u : unpinned f ss = true) (pin : l.pin ≠ true)
+    (p : Nat) (hp : p < ss.length) (fresh : Bool) (first : p = 0 → fresh = true) :
+    special f l fresh p.toUInt32 (offset l ss p).toUInt32 ss[p] = true := by
+  cases ss with
+  | nil => simp at hp
+  | cons s ss =>
+    have off : l.pin = false := by simpa using pin
+    obtain ⟨head,tail⟩ := Bool.and_eq_true_iff.mp u
+    cases p with
+    | zero =>
+      rw [first rfl]
+      cases s <;> simp [special, off, offset] at head ⊢ <;> assumption
+    | succ p =>
+      have hp' : p < ss.length := by simpa using hp
+      have h := List.all_eq_true.mp tail ss[p] (List.getElem_mem _)
+      simp only [List.getElem_cons_succ]
+      generalize ss[p] = x at h ⊢
+      cases x <;> simp [special, off] at h ⊢ <;> assumption
+
+private theorem term_kept (s : SinterSlot) (l : Live) (h : s.isTerminator = true) :
+    dropSlot l s ≠ true := by
+  cases s <;> simp [SinterSlot.isTerminator,dropSlot,removable] at *
+
+private theorem check_range {f : SinterFunc} {ss : List SinterSlot} {l : Live}
+    (h : f.decodeAllSlots = some ss) (u : unpinned f ss = true)
+    (pin : l.pin ≠ true) (reads : Closed f ss l)
+    (k p : Nat) (fresh : Bool) (first : p = 0 → fresh = true)
+    (pos : 0 < k) (endOk : p + k ≤ ss.length)
+    (term : ss[p+k-1].isTerminator = true) :
+    check f (pack f l ss) l k fresh p.toUInt32 (offset l ss p).toUInt32 = true := by
+  induction k generalizing p fresh with
+  | zero => omega
+  | succ k ih =>
+    have hp : p < ss.length := by omega
+    have lt : p < 2^32 := Nat.lt_trans hp (by rw [SinterFunc.length_of_decode h]; exact f.numOps.toNat_lt)
+    have le := offset_le l ss p
+    have pnat : p.toUInt32.toNat = p := by simp [Nat.toUInt32,Nat.mod_eq_of_lt lt]
+    have qnat : (offset l ss p).toUInt32.toNat = offset l ss p := by
+      simp [Nat.toUInt32,Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt le lt)]
+    have here : f.slotReader p.toUInt32.toNat = some ss[p] := by
+      rw [SinterFunc.slotReader_eq, pnat, SinterFunc.getSlot?_eq_getElem? h, List.getElem?_eq_getElem hp]
+    have next (hk : 0 < k) :
+        check f (pack f l ss) l k false (p.toUInt32+1) (offset l ss (p+1)).toUInt32 = true := by
+      have e : p.toUInt32 + 1 = (p+1).toUInt32 := by simp [Nat.toUInt32, UInt32.ofNat_add]
+      rw [e]
+      apply ih _ _ (by omega) hk (by omega)
+      simpa only [show p+1+k = p+(k+1) by omega] using term
+    have atEnd (hk : k = 0) : ss[p].isTerminator = true := by
+      subst k
+      simpa using term
+    have advance : offset l ss (p+1) =
+        offset l ss p + (if dropSlot l ss[p] then 0 else 1) := by
+      unfold offset
+      rw [List.take_succ_eq_append_getElem hp, List.filter_append, List.length_append]
+      cases d : dropSlot l ss[p] <;> simp [retain,d]
+    simp only [check, here]
+    split
+    next hd =>
+      have hk : 0 < k := Nat.pos_of_ne_zero fun e => term_kept _ l (atEnd e) hd
+      simpa only [advance, hd, ↓reduceIte, Nat.add_zero] using next hk
+    next hd =>
+      have there : (pack f l ss).slotReader (offset l ss p).toUInt32.toNat = some ss[p] := by
+        rw [SinterFunc.slotReader_eq, qnat, SinterFunc.getSlot?_eq_getElem? (decode_pack h l)]
+        exact kept_at hp hd
+      refine Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr
+        ⟨by rw [there]; exact (slotEq_iff ..).mpr rfl, reads _ (List.getElem_mem hp) hd⟩,
+        allowed u pin p hp fresh first⟩, ?_⟩
+      by_cases hk : k = 0
+      · exact Bool.or_eq_true_iff.mpr (.inl (atEnd hk))
+      · have e : (offset l ss (p+1)).toUInt32 = (offset l ss p).toUInt32 + 1 := by
+          simp only [advance, hd]; simp [Nat.toUInt32, UInt32.ofNat_add]
+        exact Bool.or_eq_true_iff.mpr (.inr (e ▸ next (by omega)))
+
+private theorem pack_layout (f : SinterFunc) (l : Live) (ss : List SinterSlot) :
+    layoutOk f (pack f l ss) = true := by
+  simp only [layoutOk, pack, relocate, Array.toList_map, beq_self_eq_true, Bool.true_and]
+  generalize f.blocks.toList = bs
+  induction bs with
+  | nil => rfl
+  | cons b bs ih => simp [moveBlock] at ih ⊢; exact ih
+
+private theorem check_pack {f : SinterFunc} {ss : List SinterSlot}
+    (h : f.decodeAllSlots = some ss) (pin : (liveness f).pin ≠ true)
+    (w : windows f ss = true) : checkFn f (pack f (liveness f) ss) = true := by
+  obtain ⟨u,reads⟩ := live_spec h pin
+  have sz : (pack f (liveness f) ss).blocks.size = f.blocks.size := by
+    simp [pack,relocate]
+  apply Bool.or_eq_true_iff.mpr
+  right
+  refine Bool.and_eq_true_iff.mpr ⟨?_, List.all_eq_true.mpr ?_⟩
+  · rw [pack_layout,sz]
+    simp [pack,byteArrayEq_refl]
+  intro i hi
+  have hf := List.mem_range.mp hi
+  have hg : i < (pack f (liveness f) ss).blocks.size := sz.symm ▸ hf
+  have info := List.all_eq_true.mp w i hi
+  simp only [getElem!_pos f.blocks i hf, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true,
+    beq_iff_eq,bne_iff_ne,List.getElem?_toArray,Option.any_eq_true] at info
+  obtain ⟨⟨lt,first⟩,s,hs,term⟩ := info
+  obtain ⟨last,eq⟩ := List.getElem?_eq_some_iff.mp hs
+  subst s
+  let b := f.blocks[i]
+  have lt' : b.startOp.toNat < b.endOp.toNat := lt
+  have last' : b.endOp.toNat - 1 < ss.length := last
+  have ok := check_range h u pin reads (b.endOp.toNat - b.startOp.toNat) b.startOp.toNat
+    (i == 0) (by intro hz; simp only [beq_iff_eq]; exact first.resolve_right (fun ne => ne (UInt32.toNat_inj.mp hz)))
+    (by omega) (by omega) (by simpa only [Nat.add_sub_of_le (Nat.le_of_lt lt')] using term)
+  simp only [Nat.toUInt32, UInt32.ofNat_toNat] at ok
+  simp only [hf,hg,↓reduceDIte]
+  refine Bool.and_eq_true_iff.mpr ⟨?_, Bool.or_eq_true_iff.mpr (.inr ?_)⟩
+  · simp [pack,relocate,moveBlock]
+  · simpa only [pack,relocate,Array.getElem_map,moveBlock,b,Nat.toUInt32] using ok
+
+/-- Even for malformed inputs, each block's two PCs are related by the
+    rank of its retained slots. No dynamic replay of the image is needed. -/
+theorem checkFn_compact (f : SinterFunc) : checkFn f (compact f) = true := by
+  have same : checkFn f f = true := Bool.or_eq_true_iff.mpr (.inl (exactFuncEq_refl f))
+  rw [← compact_eq]
+  unfold compactSpec
+  dsimp only
+  split
+  · exact same
+  next pin =>
+    cases h : f.decodeAllSlots with
+    | none => exact same
+    | some ss =>
+      dsimp only
+      split
+      next ok => exact check_pack h pin (Bool.and_eq_true_iff.mp ok).1
+      · exact same
+
+theorem compact_signature (f : SinterFunc) :
+    (compact f).arity = f.arity ∧ (compact f).retTy = f.retTy ∧
+    (compact f).numRegs = f.numRegs ∧ (compact f).argsSlab = f.argsSlab := by
+  rw [← compact_eq]
+  unfold compactSpec
+  dsimp only
+  split
+  · exact ⟨rfl,rfl,rfl,rfl⟩
+  · split
+    · split <;> exact ⟨rfl,rfl,rfl,rfl⟩
+    · exact ⟨rfl,rfl,rfl,rfl⟩
+
+/-! ## Preservation of SSA well-formedness
+
+Definitions shrink by deletion of dead values. At each block boundary
+we relate the two sets in both directions on live registers, and by
+inclusion on all registers. This also handles joins and cyclic CFGs.
+The same invariant then discharges the operand and freshness checks.
+-/
+namespace Typing
+
+private abbrev Ds := List VReg
+private abbrev Rows := Array Ds
+
+-- Removing definitions may make more names fresh. Every name still
+-- read by a kept instruction must retain its original availability.
+private structure Sub (l : Live) (a b : Ds) : Prop where
+  sub : b ⊆ a
+  live : ∀ r, l.has r = true → r ∈ a → r ∈ b
+
+variable {l : Live} {a b c d : Ds} {x : VReg}
+
+private theorem Sub.refl (a : Ds) : Sub l a a := ⟨fun _ h => h,fun _ _ h => h⟩
+
+private theorem Sub.cons (h : Sub l a b) (x : VReg) : Sub l (x :: a) (x :: b) :=
+  ⟨List.cons_subset_cons _ h.sub,fun r hr hx => List.mem_cons.mpr
+    ((List.mem_cons.mp hx).imp_right (h.live r hr))⟩
+
+private theorem Sub.skip (h : Sub l a b) (hx : l.has x = false) : Sub l (x :: a) b := by
+  refine ⟨fun r hr => List.mem_cons.mpr (.inr (h.sub hr)), fun r hr hm => ?_⟩
+  exact h.live r hr ((List.mem_cons.mp hm).resolve_left (by rintro rfl; simp [hr] at hx))
+
+private theorem Sub.fresh (h : Sub l a b) (hx : a.contains x = false) : b.contains x = false := by
+  simp only [← Bool.not_eq_true,List.contains_iff_mem] at *
+  exact fun hm => hx (h.sub hm)
+
+private theorem Sub.read (h : Sub l a b) (hx : l.has x = true) : b.contains x = a.contains x := by
+  rw [Bool.eq_iff_iff, List.contains_iff_mem,List.contains_iff_mem]
+  exact ⟨fun hm => h.sub hm, h.live _ hx⟩
+
+private theorem Sub.append (h : Sub l a b) (k : Sub l c d) : Sub l (a++c) (b++d) :=
+  ⟨fun _ hm => List.mem_append.mpr ((List.mem_append.mp hm).imp (fun h' => h.sub h') (fun h' => k.sub h')),
+   fun _ hr hm => List.mem_append.mpr ((List.mem_append.mp hm).imp (h.live _ hr) (k.live _ hr))⟩
+
+private theorem Sub.meet (h : Sub l a b) (k : Sub l c d) :
+    Sub l (a.filter c.contains) (b.filter d.contains) := by
+  constructor
+  · intro r hr
+    simp only [List.mem_filter,List.contains_iff_mem] at *
+    exact ⟨h.sub hr.1,k.sub hr.2⟩
+  · intro r hr hm
+    simp only [List.mem_filter,List.contains_iff_mem] at *
+    exact ⟨h.live _ hr hm.1,k.live _ hr hm.2⟩
+
+private structure SubRows (l : Live) (a b : Rows) : Prop where
+  size : a.size = b.size
+  atIdx : ∀ i : Nat, Sub l a[i]! b[i]!
+
+private theorem SubRows.refl (a : Rows) : SubRows l a a := ⟨rfl,fun _ => Sub.refl _⟩
+
+private theorem SubRows.push {u v : Rows} (h : SubRows l u v) (h' : Sub l a b) :
+    SubRows l (u.push a) (v.push b) := by
+  refine ⟨by simp [h.size],fun i => ?_⟩
+  have t := h.atIdx i
+  simp only [Array.getElem!_eq_getD,Array.getD_eq_getD_getElem?,Array.getElem?_push,h.size] at *
+  split
+  · exact h'
+  · exact t
+
+private theorem foldRel {α β : Type} (R : α → α → Prop) {f g : α → β → α}
+    (xs : List β) (step : ∀ a b i, R a b → R (f a i) (g b i))
+    {u v : α} (h : R u v) : R (xs.foldl f u) (xs.foldl g v) := by
+  induction xs generalizing u v with
+  | nil => exact h
+  | cons i xs ih => exact ih (step _ _ i h)
+
+private def Both {α : Type} (R : α → α → Prop) (x y : Option α) :=
+  match x,y with
+  | none,none => True
+  | some a,some b => R a b
+  | _,_ => False
+
+private theorem foldBoth {α β : Type} (R : α → α → Prop) {f g : α → β → Option α}
+    (xs : List β) (step : ∀ a b i, i ∈ xs → R a b → Both R (f a i) (g b i))
+    {u v : α} (h : R u v) :
+    Both R (xs.foldlM f u) (xs.foldlM g v) := by
+  induction xs generalizing u v with
+  | nil => exact h
+  | cons i xs ih =>
+    have rel := step _ _ i (by simp) h
+    rw [List.foldlM_cons,List.foldlM_cons]
+    cases left : f u i <;> cases right : g v i <;> simp only [left,right,Both] at rel
+    · trivial
+    · exact ih (fun a b j hj => step a b j (by simp [hj])) rel
+
+private theorem SubRows.get {u v : Rows} (h : SubRows l u v) (i : Nat) :
+    Both (Sub l) u[i]? v[i]? := by
+  have hh := h.atIdx i
+  by_cases lt : i < u.size
+  · have lt' := h.size ▸ lt
+    simpa [Both,lt,lt'] using hh
+  · have le := Nat.le_of_not_gt lt
+    rw [Array.getElem?_eq_none le, Array.getElem?_eq_none (h.size ▸ le)]
+    trivial
+
+private theorem forward {u v : Rows} (defs : SubRows l u v) (n : Nat) (ps : Array (List Nat)) :
+    Both (SubRows l) (domForward? n ps u) (domForward? n ps v) := by
+  let R := fun a b : Rows × Rows => SubRows l a.1 b.1 ∧ SubRows l a.2 b.2
+  let step : Rows → Rows × Rows → Nat → Option (Rows × Rows) := fun ds z i => do
+    let incoming ← match ps[i]! with
+      | [] => some []
+      | p :: preds => do
+        let first ← z.2[p]?
+        preds.foldlM (init := first) fun shared q => do
+          let other ← z.2[q]?
+          return shared.filter other.contains
+    return (z.1.push incoming,z.2.push (ds[i]! ++ incoming))
+  have pass : ∀ a b i, i ∈ List.range n → R a b → Both R (step u a i) (step v b i) := by
+    rintro ⟨ai,ao⟩ ⟨bi,bo⟩ i _ ⟨ins,outs⟩
+    let read : Rows → Ds → Nat → Option Ds := fun os acc q => do
+      let other ← os[q]?
+      return acc.filter other.contains
+    have one (a b : Ds) (q : Nat) (ab : Sub l a b) :
+        Both (Sub l) (read ao a q) (read bo b q) := by
+      have eq := outs.get q
+      unfold read
+      cases ha : ao[q]? <;> cases hb : bo[q]? <;> simp only [ha,hb,Both] at eq
+      · trivial
+      · exact ab.meet eq
+    have push (a b : Option Ds) (rel : Both (Sub l) a b) :
+        Both R (a.bind fun x => some (ai.push x,ao.push (u[i]! ++ x)))
+          (b.bind fun x => some (bi.push x,bo.push (v[i]! ++ x))) := by
+      cases a <;> cases b <;> simp only [Both] at rel
+      · trivial
+      · exact ⟨ins.push rel,outs.push ((defs.atIdx i).append rel)⟩
+    unfold step
+    cases ps[i]! with
+    | nil => exact push (some []) (some []) (Sub.refl _)
+    | cons p preds =>
+      have eq := outs.get p
+      dsimp only
+      cases ha : ao[p]? <;> cases hb : bo[p]? <;> simp only [ha,hb,Both] at eq
+      · trivial
+      · exact push _ _ (foldBoth (Sub l) preds (fun a b q _ => one a b q) eq)
+  have pair := foldBoth R (f := step u) (g := step v) _ pass
+    (u := (#[],#[])) (v := (#[],#[])) ⟨SubRows.refl _,SubRows.refl _⟩
+  change Both (SubRows l) (((List.range n).foldlM (step u) (#[],#[])).bind fun p => some p.1)
+    (((List.range n).foldlM (step v) (#[],#[])).bind fun p => some p.1)
+  generalize (List.range n).foldlM (step u) (#[],#[]) = x at pair ⊢
+  generalize (List.range n).foldlM (step v) (#[],#[]) = y at pair ⊢
+  cases x <;> cases y <;> simp only [Both] at pair
+  · trivial
+  · exact pair.1
+
+private def domStep (n : Nat) (ps : Array (List Nat)) (defs old : Rows) :=
+  (List.range n).foldl (init := ((#[] : Rows),(#[] : Rows))) fun (ins,outs) i =>
+    if i == 0 then (ins.push [],outs.push defs[0]!)
+    else match ps[i]! with
+    | [] => (ins.push [],outs.push defs[i]!)
+    | p :: qs =>
+      let get (j : Nat) := if j < i then outs[j]! else old[j]!
+      let acc := qs.foldl (fun a q => a.filter (get q).contains) (get p)
+      (ins.push acc,outs.push (defs[i]! ++ acc))
+
+private theorem fix_step (n : Nat) (ps : Array (List Nat)) (defs : Rows) (k : Nat)
+    (ins outs : Rows) :
+    domFixLoop n ps defs (k+1) ins outs =
+      domFixLoop n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
+  have eq : domFixLoop n ps defs (k+1) ins outs =
+      if (domStep n ps defs outs).2 == outs then (domStep n ps defs outs).1
+      else domFixLoop n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
+    rw [domFixLoop]
+    rfl
+  rw [eq]
+  split
+  next h =>
+    rw [beq_iff_eq.mp h]
+    cases k with
+    | zero => rfl
+    | succ k =>
+      rw [domFixLoop]
+      change _ = if (domStep n ps defs outs).2 == outs then (domStep n ps defs outs).1 else _
+      rw [ite_eq_left h]
+  · rfl
+
+private theorem fix {u v : Rows} (defs : SubRows l u v) (n : Nat) (ps : Array (List Nat))
+    (k : Nat) {a b c d : Rows} (ins : SubRows l a b) (outs : SubRows l c d) :
+    SubRows l (domFixLoop n ps u k a c) (domFixLoop n ps v k b d) := by
+  induction k generalizing a b c d with
+  | zero => exact ins
+  | succ k ih =>
+    let R := fun x y : Rows × Rows => SubRows l x.1 y.1 ∧ SubRows l x.2 y.2
+    have step : R (domStep n ps u c) (domStep n ps v d) := by
+      unfold domStep
+      apply foldRel R
+      · rintro ⟨ai,ao⟩ ⟨bi,bo⟩ i ⟨hi,ho⟩
+        dsimp only at *
+        split
+        · exact ⟨hi.push (Sub.refl _),ho.push (defs.atIdx 0)⟩
+        cases ps[i]! with
+        | nil => exact ⟨hi.push (Sub.refl _),ho.push (defs.atIdx i)⟩
+        | cons p qs =>
+          have get (j : Nat) : Sub l (if j < i then ao[j]! else c[j]!)
+              (if j < i then bo[j]! else d[j]!) := by
+            split
+            · exact ho.atIdx j
+            · exact outs.atIdx j
+          have shared := foldRel (Sub l)
+            (f := fun acc q => acc.filter (if q < i then ao[q]! else c[q]!).contains)
+            (g := fun acc q => acc.filter (if q < i then bo[q]! else d[q]!).contains)
+            qs (fun _ _ q h => h.meet (get q)) (get p)
+          exact ⟨hi.push shared,ho.push ((defs.atIdx i).append shared)⟩
+      · exact ⟨SubRows.refl _,SubRows.refl _⟩
+    rw [fix_step,fix_step]
+    exact ih step.1 step.2
+
+-- A retained terminator anchors every window and keeps the edges fixed.
+private def body (xs : List SinterSlot) := xs.take (xs.length-1)
+
+private theorem parts {xs : List SinterSlot} {t : SinterSlot} (last : xs.getLast? = some t) :
+    xs = body xs ++ [t] := by
+  have h := List.getLast?_eq_some_iff.mp last
+  obtain ⟨ys,rfl⟩ := h
+  simp [body]
+
+private theorem body_filter {xs : List SinterSlot} {t : SinterSlot}
+    (last : xs.getLast? = some t) (term : t.isTerminator = true) (l : Live) :
+    body (xs.filter (retain l)) = (body xs).filter (retain l) ∧
+    (xs.filter (retain l)).getLast? = some t := by
+  conv => lhs; lhs; arg 1; arg 2; rw [parts last]
+  conv => rhs; lhs; arg 1; arg 2; rw [parts last]
+  simp [body, retain, term_kept t l term]
+
+private inductive Thin (l : Live) : Ds → Ds → Prop
+  | nil : Thin l [] []
+  | keep (x : VReg) {a b : Ds} : Thin l a b → Thin l (x::a) (x::b)
+  | skip (x : VReg) {a b : Ds} : l.has x = false → Thin l a b → Thin l (x::a) b
+
+private theorem Thin.refl (xs : Ds) : Thin l xs xs := by
+  induction xs with
+  | nil => exact .nil
+  | cons x xs ih => exact .keep x ih
+
+private theorem Thin.rel (h : Thin l a b) : Sub l a b := by
+  induction h with
+  | nil => exact .refl _
+  | keep x _ ih => exact ih.cons x
+  | skip x hx _ ih => exact ih.skip hx
+
+private theorem unique (h : Thin l a b) (sub : Sub l c d) {r : Ds} (e : addUniqueRegs a c = some r) :
+    ∃ s, addUniqueRegs b d = some s ∧ Sub l r s := by
+  induction h generalizing c d with
+  | nil =>
+    simp only [addUniqueRegs,Option.some.injEq] at e
+    exact ⟨_,rfl,e ▸ sub⟩
+  | keep x h ih =>
+    rw [addUniqueRegs] at e ⊢
+    split at e
+    · contradiction
+    next fresh =>
+      simp only [sub.fresh (by simpa using fresh),Bool.false_eq_true,↓reduceIte]
+      exact ih (sub.cons x) e
+  | skip x hx h ih =>
+    rw [addUniqueRegs] at e
+    split at e
+    · contradiction
+    · exact ih (sub.skip hx) e
+
+private def Sim {α : Type} (R : α → α → Prop) (x y : Option α) : Prop :=
+  ∀ a, x = some a → ∃ b, y = some b ∧ R a b
+
+private theorem foldSim {α β : Type} (R : α → α → Prop) {f g : α → β → Option α}
+    (xs : List β) (step : ∀ a b i, i ∈ xs → R a b → Sim R (f a i) (g b i))
+    {u v : α} (h : R u v) :
+    Sim R (xs.foldlM f u) (xs.foldlM g v) := by
+  induction xs generalizing u v with
+  | nil =>
+    intro z hz
+    cases hz
+    exact ⟨_,rfl,h⟩
+  | cons i xs ih =>
+    intro z hz
+    rw [List.foldlM_cons] at hz ⊢
+    cases he : f u i with
+    | none => rw [he] at hz; contradiction
+    | some t =>
+      obtain ⟨t',eq,rel⟩ := step _ _ i (by simp) h _ he
+      rw [he] at hz
+      rw [eq]
+      exact ih (fun a b j hj => step a b j (by simp [hj])) rel z hz
+
+private theorem filterSim {α : Type} (R : α → α → Prop) (p : SinterSlot → Bool)
+    {step : α → SinterSlot → Option α} (xs : List SinterSlot)
+    (ok : ∀ a b i, R a b → Sim R (step a i) (if p i then step b i else some b))
+    {a b : α} (rel : R a b) :
+    Sim R (xs.foldlM step a) ((xs.filter p).foldlM step b) := by
+  have eq (ys : List SinterSlot) (init : α) :
+      (ys.filter p).foldlM step init =
+      ys.foldlM (fun z i => if p i then step z i else some z) init := by
+    induction ys generalizing init with
+    | nil => rfl
+    | cons y ys ih =>
+      rw [List.filter_cons,List.foldlM_cons]
+      split
+      · rw [List.foldlM_cons]; simp only [ih]
+      · exact ih init
+  rw [eq]
+  exact foldSim _ _ (fun u v i _ => ok u v i) rel
+
+private theorem locals (l : Live) (f : SinterFunc) (blk : SinterBlock) (xs : List SinterSlot)
+    {t : SinterSlot} (last : xs.getLast? = some t) (term : t.isTerminator = true) :
+    Sim (Thin l) (blockLocalNonTokDefsSlice f blk xs)
+      (blockLocalNonTokDefsSlice f blk (xs.filter (retain l))) := by
+  unfold blockLocalNonTokDefsSlice
+  cases f.getArgs blk.paramsOff blk.paramsCnt with
+  | none => intro _ h; contradiction
+  | some ps =>
+    simp only [show (xs.filter (retain l)).take ((xs.filter (retain l)).length-1) =
+      (body xs).filter (retain l) from (body_filter last term l).1]
+    refine filterSim (Thin l) (retain l) (body xs) ?_ (Thin.refl _)
+    intro a b s h x hx
+    cases s <;> simp only [retain,dropSlot,removable,Option.any_none,Option.any_some,
+      Bool.not_false,Bool.not_not,↓reduceIte] at hx ⊢ <;>
+      repeat' first | contradiction | split at hx
+    all_goals
+      simp only [Option.some.injEq] at hx
+      subst x
+      first
+      | exact ⟨_,rfl,h⟩
+      | (rename_i ha
+         have hb := (h.rel.fresh (by simpa using ha))
+         rw [hb]
+         simp only [Bool.false_eq_true,↓reduceIte]
+         repeat' split
+         all_goals first | exact ⟨_,rfl,.keep _ h⟩ | exact ⟨_,rfl,.skip _ (by simp_all) h⟩)
+      | (rename_i ha
+         simp only [Bool.or_eq_true, not_or] at ha
+         simp only [ha.1.1, h.rel.fresh (by simpa using ha.1.2), h.rel.fresh (by simpa using ha.2),
+           Bool.or_self,Bool.false_eq_true,↓reduceIte]
+         exact ⟨_,rfl,.keep _ (.keep _ h)⟩)
+
+private theorem tokens {xs : List SinterSlot} {t : SinterSlot}
+    (last : xs.getLast? = some t) (term : t.isTerminator = true) (h : Sub l a b) :
+    Sim (Sub l) (addBlockTokAndGuardDefsSlice xs a)
+      (addBlockTokAndGuardDefsSlice (xs.filter (retain l)) b) := by
+  unfold addBlockTokAndGuardDefsSlice
+  simp only [show (xs.filter (retain l)).take ((xs.filter (retain l)).length-1) =
+    (body xs).filter (retain l) from (body_filter last term l).1]
+  refine filterSim (Sub l) (retain l) (body xs) ?_ h
+  intro a b s h x hx
+  cases s <;> simp only [ite_self,retain,dropSlot,removable,Option.any_none,Option.any_some,
+    Bool.not_not,Bool.not_false,↓reduceIte] at hx ⊢ <;> repeat' first | contradiction | split at hx
+  all_goals
+    simp only [Option.some.injEq] at hx
+    subst x
+    first
+    | exact ⟨_,rfl,h⟩
+    | (refine ⟨b, ?_, h⟩; split <;> simp)
+    | (rename_i op dst _ _
+       cases he : totalAlu op <;> simp [he,h])
+    | (rename_i ha
+       rw [h.fresh (by simpa using ha)]
+       exact ⟨_,rfl,h.cons _⟩)
+
+private abbrev Slices := Array (List SinterSlot)
+
+private structure Frame (f g : SinterFunc) (l : Live) (xs ys : Slices) : Prop where
+  size : f.blocks.size = g.blocks.size
+  args : f.getArgs = g.getArgs
+  edges : f.tableEdges = g.tableEdges
+  block : ∀ i : Nat, i < f.blocks.size →
+    g.blocks[i]!.paramsOff = f.blocks[i]!.paramsOff ∧
+    g.blocks[i]!.paramsCnt = f.blocks[i]!.paramsCnt ∧
+    g.blocks[i]!.tokParam = f.blocks[i]!.tokParam
+  count : xs.size = ys.size
+  slot : ∀ i : Nat, i < f.blocks.size → ys[i]! = xs[i]!.filter (retain l)
+  last : ∀ i : Nat, i < f.blocks.size → ∃ t, xs[i]!.getLast? = some t ∧ t.isTerminator = true
+
+variable {f g : SinterFunc} {xs ys : Slices}
+
+private theorem Frame.term (fr : Frame f g l xs ys) {i : Nat} (hi : i < f.blocks.size) :
+    ys[i]!.getLast? = xs[i]!.getLast? := by
+  obtain ⟨t,last,term⟩ := fr.last i hi
+  rw [fr.slot i hi,last]
+  exact (body_filter last term l).2
+
+private theorem Frame.preds (fr : Frame f g l xs ys) :
+    blockPredsFromSlices g f.blocks.size ys = blockPredsFromSlices f f.blocks.size xs := by
+  unfold blockPredsFromSlices
+  have aux {α : Type} (xs : List Nat) {s t : α → Nat → α} (z : α)
+      (h : ∀ a i, i ∈ xs → s a i = t a i) : xs.foldl s z = xs.foldl t z := by
+    induction xs generalizing z with
+    | nil => rfl
+    | cons i xs ih =>
+      rw [List.foldl_cons,List.foldl_cons,h z i (by simp)]
+      exact ih _ fun a j hj => h a j (by simp [hj])
+  apply aux
+  intro a i hi
+  rw [fr.term (List.mem_range.mp hi),fr.edges]
+
+private abbrev State := Ds × List Ds
+private def Gather (l : Live) (p q : State) :=
+  Sub l p.1 q.1 ∧ SubRows l p.2.reverse.toArray q.2.reverse.toArray
+
+private def gather (f : SinterFunc) (xs : Slices) (p : State) (i : Nat) : Option State :=
+  let b := f.blocks[i]!
+  match blockLocalNonTokDefsSlice f b xs[i]! with
+  | none => none
+  | some ds =>
+    if p.1.contains b.tokParam || ds.contains b.tokParam then none else
+    match addUniqueRegs ds (b.tokParam :: p.1) with
+    | none => none
+    | some next =>
+      match addBlockTokAndGuardDefsSlice xs[i]! next with
+      | none => none
+      | some out => some (out,ds :: p.2)
+
+private theorem Frame.gather (fr : Frame f g l xs ys) (a b : State) (i : Nat)
+    (hi : i ∈ List.range f.blocks.size) (rel : Gather l a b) :
+    Sim (Gather l) (gather f xs a i) (gather g ys b i) := by
+  have bound := List.mem_range.mp hi
+  obtain ⟨off,cnt,tok⟩ := fr.block i bound
+  obtain ⟨t,last,term⟩ := fr.last i bound
+  have eq : blockLocalNonTokDefsSlice g g.blocks[i]! ys[i]! =
+      blockLocalNonTokDefsSlice f f.blocks[i]! (xs[i]!.filter (retain l)) := by
+    unfold blockLocalNonTokDefsSlice
+    rw [off,cnt,fr.args,fr.slot i bound]
+  intro z ok
+  simp only [Typing.gather] at ok ⊢
+  rw [eq,tok,fr.slot i bound]
+  split at ok <;> try contradiction
+  rename_i ds hd
+  obtain ⟨ds',hd',thin⟩ := locals l f f.blocks[i]! xs[i]! last term ds hd
+  rw [hd']
+  split at ok <;> try contradiction
+  rename_i fresh
+  simp only [Bool.or_eq_true,not_or] at fresh
+  simp only [rel.1.fresh (by simpa using fresh.1),thin.rel.fresh (by simpa using fresh.2),
+    Bool.or_self,Bool.false_eq_true,↓reduceIte]
+  split at ok <;> try contradiction
+  rename_i next he
+  obtain ⟨next',he',mid⟩ := unique thin (rel.1.cons _) he
+  rw [he']
+  split at ok <;> try contradiction
+  rename_i out ho
+  obtain ⟨out',ho',final⟩ := tokens last term mid _ ho
+  rw [ho']
+  cases ok
+  refine ⟨_,rfl,final,?_⟩
+  simpa only [List.reverse_cons,List.push_toArray] using rel.2.push thin.rel
+
+private def result (n : Nat) (pred : Array (List Nat)) (p : State) : Rows :=
+  let ds := p.2.reverse.toArray
+  match domForward? n pred ds with
+  | some ins => ins
+  | none =>
+    let init := (List.range n).foldl (init := (#[] : Rows)) fun a i =>
+      a.push (if i == 0 then ds[0]! else p.1)
+    domFixLoop n pred ds n (Array.replicate n []) init
+
+private theorem result_sub (n : Nat) (pred : Array (List Nat)) (u v : State) (h : Gather l u v) :
+    SubRows l (result n pred u) (result n pred v) := by
+  have pass := forward h.2 n pred
+  unfold result
+  dsimp only
+  cases he : domForward? n pred u.2.reverse.toArray <;>
+    cases he' : domForward? n pred v.2.reverse.toArray <;> simp only [he,he',Both] at pass
+  case some.some => exact pass
+  · apply fix h.2 _ _ _ (SubRows.refl _)
+    apply foldRel (SubRows l)
+    · intro a b i rel
+      apply rel.push
+      split
+      · exact h.2.atIdx _
+      · exact h.1
+    · exact SubRows.refl _
+
+private theorem dom_eq (f : SinterFunc) (xs : Slices) :
+    computeDomDefsFromSlices f xs =
+      if f.blocks.size == 0 || xs.size != f.blocks.size then none else
+      ((List.range f.blocks.size).foldlM (gather f xs) ([],[])).map
+        (result f.blocks.size (blockPredsFromSlices f f.blocks.size xs)) := by
+  simp only [computeDomDefsFromSlices]
+  split
+  · rfl
+  · split <;> rename_i h
+    · rw [show (List.range f.blocks.size).foldlM (gather f xs) ([],[]) = none from h]; rfl
+    · rename_i all ds
+      rw [show (List.range f.blocks.size).foldlM (gather f xs) ([],[]) = some (all,ds) from h]
+      simp only [Option.map_some,result]
+      cases domForward? f.blocks.size (blockPredsFromSlices f f.blocks.size xs) ds.reverse.toArray <;> rfl
+
+private theorem Frame.dom (fr : Frame f g l xs ys) :
+    Sim (SubRows l) (computeDomDefsFromSlices f xs) (computeDomDefsFromSlices g ys) := by
+  rw [dom_eq,dom_eq,← fr.size,← fr.count,fr.preds]
+  intro rows h
+  split at h <;> try contradiction
+  rename_i no
+  rw [ite_eq_right no]
+  obtain ⟨p,he,rfl⟩ := Option.map_eq_some_iff.mp h
+  obtain ⟨q,hq,rel⟩ := foldSim (Gather l) _ fr.gather
+    (u := ([],[])) (v := ([],[])) ⟨Sub.refl _,SubRows.refl _⟩ _ he
+  rw [hq]
+  exact ⟨_,rfl,result_sub _ _ _ _ rel⟩
+
+private theorem Sub.val (h : Sub l a b) (f : SinterFunc) {r : VReg} (hr : l.has r = true) :
+    isDefinedNonTok f b r = isDefinedNonTok f a r := by
+  simp only [isDefinedNonTok,h.read hr]
+
+private theorem Sub.ty (h : Sub l a b) (f : SinterFunc) {r : VReg} (hr : l.has r = true) (ty : ValTy) :
+    isDefinedTy f b r ty = isDefinedTy f a r ty := by
+  simp only [isDefinedTy,h.read hr]
+
+private theorem Sub.args (h : Sub l a b) (f : SinterFunc) {rs : Ds} (hr : rs.all l.has = true) :
+    rs.all (isDefinedNonTok f b) = rs.all (isDefinedNonTok f a) := by
+  rw [Bool.eq_iff_iff]
+  simp only [List.all_eq_true] at hr ⊢
+  exact ⟨fun ok r hm => (h.val f (hr r hm)) ▸ ok r hm,
+         fun ok r hm => (h.val f (hr r hm)).symm ▸ ok r hm⟩
+
+private theorem ifsome {α : Type} (p : Prop) [Decidable p] (x y : α) :
+    (if p then some x else none) = some y ↔ p ∧ y = x := by
+  split <;> simp_all [eq_comm]
+
+set_option maxHeartbeats 4000000 in
+private theorem ops (mods : Array SinterFunc) (f : SinterFunc) (ss : List SinterSlot)
+    {tok t : VReg} {gs zs : List GuardFact}
+    (h : Sub l a b) (reads : Closed f ss l)
+    (ok : checkBlockOps mods f ss tok a gs = some (t,c,zs)) :
+    ∃ d, checkBlockOps mods f (ss.filter (retain l)) tok b gs = some (t,d,zs) ∧ Sub l c d := by
+  induction ss generalizing tok a b gs with
+  | nil =>
+    simp only [checkBlockOps,Option.some.injEq,Prod.mk.injEq] at ok
+    obtain ⟨rfl,rfl,rfl⟩ := ok
+    exact ⟨_,rfl,h⟩
+  | cons s ss ih =>
+    have rest : Closed f ss l := fun x hx => reads _ (List.mem_cons_of_mem _ hx)
+    have use := reads s (by simp)
+    by_cases dead : dropSlot l s = true
+    · rw [List.filter_cons_of_neg (by simp [retain,dead])]
+      cases s <;> simp [dropSlot,removable] at dead
+      all_goals
+        try split at dead <;> simp at dead
+        simp only [checkBlockOps,SinterSlot.isTerminator,Bool.false_eq_true,↓reduceIte,
+          checkDefineNonTok] at ok
+        repeat' first | contradiction | split at ok
+        simp_all only [ifsome]
+        exact ih (h.skip dead) trivial ok
+    rw [List.filter_cons_of_pos (by simp [retain,dead])]
+    specialize use dead
+    cases s <;> simp only [checkBlockOps,SinterSlot.isTerminator,Bool.false_eq_true,
+      ↓reduceIte,checkDefineNonTok,checkDefineFreshTok,bind,Option.bind] at ok ⊢ <;> try contradiction
+    all_goals
+      simp only [inputs,List.all_cons,List.all_nil,Bool.and_true,Bool.and_eq_true] at use
+      repeat' first | contradiction | split at ok | simp only at ok
+    all_goals
+      simp_all only [ifsome, Option.getD_some,List.contains_cons,Bool.and_eq_true,
+        Bool.not_eq_true',Bool.or_eq_false_iff]
+      try simp (disch := grind) only [*,h.val f,h.ty f,h.args f,h.fresh,List.contains_cons,Bool.or_eq_false_iff,ite_eq_left,↓reduceIte]
+      first
+      | exact ih h trivial ok
+      | exact ih (h.cons _) trivial ok
+      | exact ih ((h.cons _).cons _) trivial ok
+
+variable {ss : List SinterSlot}
+
+private theorem ops_pack (mods : Array SinterFunc) (f : SinterFunc) (l : Live) (ss : List SinterSlot) :
+    checkBlockOps mods (pack f l ss) = checkBlockOps mods f := by
+  funext slots
+  induction slots with
+  | nil => rfl
+  | cons s xs ih =>
+    funext tok ds gs
+    simp only [checkBlockOps,ih]
+    rfl
+
+private theorem jump (h : Sub l a b) (f : SinterFunc) (ss : List SinterSlot) (t o : UInt16) (n : UInt8)
+    (read : ((f.getArgs o n).getD []).all l.has = true) :
+    checkJumpEdge (pack f l ss) b t o n = checkJumpEdge f a t o n := by
+  have args : (pack f l ss).getArgs = f.getArgs := rfl
+  have reg : regTy? (pack f l ss) = regTy? f := rfl
+  have non : isDefinedNonTok (pack f l ss) = isDefinedNonTok f := rfl
+  have bs : (pack f l ss).blocks = f.blocks.map (moveBlock (offset l ss)) := rfl
+  simp only [checkJumpEdge,args,reg,non,bs,Array.size_map,Array.getElem_map,moveBlock]
+  split <;> try rfl
+  split <;> try rfl
+  cases he : f.getArgs o n <;> try rfl
+  rename_i actual
+  simp only [he, Option.getD_some] at read
+  cases f.getArgs f.blocks[t.toNat].paramsOff f.blocks[t.toNat].paramsCnt <;> try rfl
+  rw [Bool.eq_iff_iff,Bool.and_eq_true, Bool.and_eq_true]
+  apply and_congr_right
+  intro _
+  rw [List.all_eq_true,List.all_eq_true]
+  apply forall_congr'
+  rintro ⟨x,y⟩
+  apply forall_congr'
+  intro hm
+  rw [h.val f ((List.all_eq_true.mp read) _ ((List.of_mem_zip hm).1))]
+
+private theorem table (f : SinterFunc) (l : Live) (ss : List SinterSlot) :
+    (pack f l ss).validTable = f.validTable := by
+  have eq : (pack f l ss).getTable = f.getTable := rfl
+  funext o n d
+  simp only [SinterFunc.validTable,eq]
+  have same (t : UInt16) :
+      ((pack f l ss).blocks[t.toNat]?).any (fun b => b.paramsCnt == 0) =
+        (f.blocks[t.toNat]?).any (fun b => b.paramsCnt == 0) := by
+    simp only [pack,relocate,Array.getElem?_map]
+    cases f.blocks[t.toNat]? <;> rfl
+  simp only [same]
+
+private def Valid (f : SinterFunc) (b : SinterBlock) (xs : List SinterSlot) : Prop :=
+  b.startOp.toNat < b.endOp.toNat ∧ b.endOp.toNat ≤ f.numOps.toNat ∧
+    xs.length = b.endOp.toNat - b.startOp.toNat
+
+set_option maxHeartbeats 1800000 in
+private theorem block (mods : Array SinterFunc) (ss : List SinterSlot)
+    (fr : Frame f (pack f l ss) l xs ys) (i : Nat) (hi : i < f.blocks.size)
+    (good : Valid (pack f l ss) (pack f l ss).blocks[i]! ys[i]!)
+    (reads : Closed f xs[i]! l) (sub : Sub l a b)
+    (ok : checkBlockWfSlice mods f i f.blocks[i]! xs[i]! a = true) :
+    checkBlockWfSlice mods (pack f l ss) i (pack f l ss).blocks[i]! ys[i]! b = true := by
+  obtain ⟨off,cnt,tok⟩ := fr.block i hi
+  obtain ⟨t,last,term⟩ := fr.last i hi
+  have reg : regTy? (pack f l ss) = regTy? f := rfl
+  have non : isDefinedNonTok (pack f l ss) = isDefinedNonTok f := rfl
+  have ty : isDefinedTy (pack f l ss) = isDefinedTy f := rfl
+  have ar : (pack f l ss).arity = f.arity := rfl
+  have ret : (pack f l ss).retTy = f.retTy := rfl
+  obtain ⟨lt,le,len⟩ := good
+  simp only [checkBlockWfSlice,last,term,Bool.not_true,Bool.false_eq_true,↓reduceIte] at ok
+  simp only [checkBlockWfSlice,lt,le,len,decide_true,beq_self_eq_true,Bool.and_self,
+    Bool.not_true,Bool.false_eq_true,↓reduceIte,fr.term hi,last,term,reg,non,ty,
+    off,cnt,tok,ar,ret,← fr.args,ops_pack,table]
+  have bodyEq := (body_filter last term l).1
+  unfold body at bodyEq
+  rw [← len,fr.slot i hi,bodyEq]
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i bad1 bad2 bad3 _ params hp
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i bad4 bad5 bad6
+  have disj : ¬params.any b.contains = true := by
+    simp only [List.any_eq_true] at bad5 ⊢
+    rintro ⟨r,hr,he⟩
+    exact bad5 ⟨r,hr,List.contains_iff_mem.mpr (sub.sub (List.contains_iff_mem.mp he))⟩
+  simp only [bad2,bad3,bad4,disj,bad6]
+  split at ok <;> try contradiction
+  rename_i _ k ds gs pass
+  have init := ((Sub.refl params).append sub).cons f.blocks[i]!.tokParam
+  obtain ⟨d,hd,h⟩ := ops mods f _ init
+    (fun s hs => reads s (List.mem_of_mem_take hs)) pass
+  rw [hd]
+  have read := reads t (by rw [parts last]; simp) (term_kept t l term)
+  cases t <;> simp only [SinterSlot.isTerminator] at term <;> try contradiction
+  all_goals
+    simp only [inputs,List.all_cons,List.all_append,List.all_nil,Bool.and_true,Bool.and_eq_true] at read
+    simp only [Bool.false_eq_true,↓reduceIte] at ok ⊢
+    try simp (disch := grind) only [h.val f,h.ty f,jump h f ss]
+    try exact ok
+  all_goals
+    repeat' first | contradiction | split at ok
+    simp_all only [Option.getD_some,↓reduceDIte]
+    rw [h.args f read]
+    exact ok
+
+private theorem observe_filter (l : Live) (ss : List SinterSlot) :
+    sliceHasObservePt (ss.filter (retain l)) = sliceHasObservePt ss := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih =>
+    unfold sliceHasObservePt at *
+    cases s <;> simp only [List.filter_cons,List.any_cons] <;>
+      split <;> simp_all [List.any_cons,retain,dropSlot,removable]
+
+private theorem Frame.observe (fr : Frame f g l xs ys)
+    (ok : checkObserveBoundedSlices f xs = true) :
+    checkObserveBoundedSlices g ys = true := by
+  simp only [checkObserveBoundedSlices,Bool.and_eq_true,beq_iff_eq,List.all_eq_true,
+    ← fr.size,← fr.count] at ok ⊢
+  have obs (i : Nat) : sliceHasObservePt ys[i]! = sliceHasObservePt xs[i]! := by
+    by_cases hi : i < f.blocks.size
+    · rw [fr.slot i hi,observe_filter]
+    · have h₁ : ¬ i < xs.size := by rw [ok.1]; exact hi
+      have h₂ : ¬ i < ys.size := by rw [← fr.count]; exact h₁
+      simp [Array.getElem!_eq_getD,Array.getD_eq_getD_getElem?,Array.getElem?_eq_none (Nat.le_of_not_lt h₁),
+        Array.getElem?_eq_none (Nat.le_of_not_lt h₂)]
+  refine ⟨ok.1,fun i hi => ?_⟩
+  have orig := ok.2 i hi
+  have bound := List.mem_range.mp hi
+  obtain ⟨t,last,term⟩ := fr.last i bound
+  split at orig <;> try contradiction
+  rename_i valid
+  have nz : ys[i]!.length ≠ 0 := by
+    have he := (fr.term bound).trans last
+    intro h
+    simp [List.length_eq_zero_iff.mp h] at he
+  have le : ys[i]!.length ≤ xs[i]!.length := by
+    rw [fr.slot i bound]
+    exact List.length_filter_le _ _
+  simp only [Bool.or_eq_true,beq_iff_eq,decide_eq_true_eq] at valid
+  simp only [beq_eq_false_iff_ne.mpr nz,show ¬ ys[i]!.length > 2048 by omega,decide_false,Bool.or_self,Bool.false_eq_true,
+    ↓reduceIte,fr.term bound,obs,← fr.edges]
+  exact orig
+
+private def cut (ss : List SinterSlot) (b : SinterBlock) :=
+  (ss.drop b.startOp.toNat).take (b.endOp.toNat-b.startOp.toNat)
+
+private def slicesOf (f : SinterFunc) (ss : List SinterSlot) : Slices :=
+  ((List.range f.blocks.size).map (fun i => cut ss f.blocks[i]!)).toArray
+
+private theorem slices_at (f : SinterFunc) (ss : List SinterSlot) {i : Nat} (hi : i < f.blocks.size) :
+    (slicesOf f ss)[i]! = cut ss f.blocks[i]! := by
+  simp [slicesOf,Array.getElem!_eq_getD,Array.getD_eq_getD_getElem?,hi]
+
+private theorem slices_eq (dec : f.decodeAllSlots = some ss)
+    (good : ∀ i : Nat, i < f.blocks.size → Valid f f.blocks[i]! (cut ss f.blocks[i]!)) :
+    f.blockSlices = some (slicesOf f ss) := by
+  rw [← SinterFunc.blockSlices_eq_windows]
+  simp only [SinterFunc.blockSlicesList,SinterFunc.slicesList,dec,slicesOf]
+  have aux (step : Slices → Nat → Option Slices) (is : List Nat)
+      (ok : ∀ a i, i ∈ is → step a i = some (a.push (cut ss f.blocks[i]!))) (a : Slices) :
+      is.foldlM step a = some (a ++ (is.map fun i => cut ss f.blocks[i]!).toArray) := by
+    induction is generalizing a with
+    | nil => simp
+    | cons i is ih =>
+      rw [List.foldlM_cons,ok a i (by simp)]
+      simp only [bind,Option.bind]
+      rw [ih (by intro a j hj; apply ok; simp [hj])]
+      simp
+  rw [aux]
+  · simp; rfl
+  · intro a i hi
+    obtain ⟨lt,le,len⟩ := good i (List.mem_range.mp hi)
+    unfold cut at len ⊢
+    simp [lt,le,len]
+
+private theorem window (dec : f.decodeAllSlots = some ss) (w : windows f ss = true)
+    (i : Nat) (hi : i < f.blocks.size) :
+    Valid f f.blocks[i]! (cut ss f.blocks[i]!) ∧
+    ∃ t, (cut ss f.blocks[i]!).getLast? = some t ∧ t.isTerminator = true := by
+  have info := List.all_eq_true.mp w i (List.mem_range.mpr hi)
+  simp only [Bool.and_eq_true,decide_eq_true_eq,List.getElem?_toArray,Option.any_eq_true] at info
+  obtain ⟨⟨lt,_⟩,s,hs,term⟩ := info
+  have lt' : f.blocks[i]!.startOp.toNat < f.blocks[i]!.endOp.toNat := lt
+  have bound := (List.getElem?_eq_some_iff.mp hs).choose
+  have le : f.blocks[i]!.endOp.toNat ≤ ss.length := by omega
+  have len : (cut ss f.blocks[i]!).length =
+      f.blocks[i]!.endOp.toNat - f.blocks[i]!.startOp.toNat := by
+    simp only [cut,List.length_take,List.length_drop]; omega
+  refine ⟨⟨lt',by rwa [← SinterFunc.length_of_decode dec],len⟩,s,?_,term⟩
+  rw [List.getLast?_eq_getElem?,len]
+  simp only [cut,List.getElem?_take,List.getElem?_drop]
+  split
+  · rw [show f.blocks[i]!.startOp.toNat +
+        (f.blocks[i]!.endOp.toNat - f.blocks[i]!.startOp.toNat - 1) =
+          f.blocks[i]!.endOp.toNat - 1 by omega,hs]
+  · omega
+
+private theorem offset_nat (l : Live) (ss : List SinterSlot) (p : UInt32) :
+    (offset l ss p.toNat).toUInt32.toNat = offset l ss p.toNat := by
+  have h := Nat.lt_of_le_of_lt (offset_le l ss _) p.toNat_lt
+  simp [Nat.toUInt32,Nat.mod_eq_of_lt h]
+
+private theorem cut_move (b : SinterBlock) (l : Live) (dec : f.decodeAllSlots = some ss)
+    (good : Valid f b (cut ss b)) (term : ∃ t, (cut ss b).getLast? = some t ∧ t.isTerminator = true) :
+    let g := pack f l ss
+    let v := moveBlock (offset l ss) b
+    let us := cut (ss.filter (retain l)) v
+    Valid g v us ∧ us = (cut ss b).filter (retain l) := by
+  obtain ⟨lt,le,_⟩ := good
+  obtain ⟨t,last,term⟩ := term
+  have kept := (body_filter last term l).2
+  have pos : 0 < ((cut ss b).filter (retain l)).length := by
+    apply Nat.pos_of_ne_zero
+    exact fun h => by simp [List.length_eq_zero_iff.mp h] at kept
+  have parts : ss.take b.endOp.toNat = ss.take b.startOp.toNat ++ cut ss b := by
+    unfold cut
+    rw [← List.take_add,Nat.add_sub_of_le (Nat.le_of_lt lt)]
+  have all : ss.filter (retain l) = (ss.take b.startOp.toNat).filter (retain l) ++
+      (cut ss b).filter (retain l) ++ (ss.drop b.endOp.toNat).filter (retain l) := by
+    conv => lhs; arg 2; rw [← List.take_append_drop b.endOp.toNat ss,parts]
+    rw [List.filter_append,List.filter_append]
+  have sum : offset l ss b.endOp.toNat = offset l ss b.startOp.toNat +
+      ((cut ss b).filter (retain l)).length := by
+    simp only [offset,parts,List.filter_append,List.length_append]
+  have diff := Nat.add_sub_cancel_left (offset l ss b.startOp.toNat)
+    ((cut ss b).filter (retain l)).length
+  have sub : offset l ss b.endOp.toNat - offset l ss b.startOp.toNat =
+      ((cut ss b).filter (retain l)).length := by rw [sum,diff]
+  dsimp only
+  have eq : cut (ss.filter (retain l)) (moveBlock (offset l ss) b) =
+      (cut ss b).filter (retain l) := by
+    simp only [cut,moveBlock,offset_nat,sub]
+    rw [all,List.append_assoc]
+    simp [offset,cut]
+  rw [eq]
+  refine ⟨?_,rfl⟩
+  simp only [Valid,moveBlock,offset_nat,sub,← SinterFunc.length_of_decode (decode_pack dec l)]
+  refine ⟨by omega,?_,trivial⟩
+  rw [all,List.length_append,List.length_append,sum]
+  exact Nat.le_add_right _ _
+
+private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some ss)
+    (w : windows f ss = true) (valid : liveRows (pack f l ss) = true) (reads : Closed f ss l) (ok : checkFuncWf mods f = true) :
+    checkFuncWf mods (pack f l ss) = true := by
+  let g := pack f l ss
+  let kept := ss.filter (retain l)
+  let xs := slicesOf f ss
+  let ys := slicesOf g kept
+  have sz : g.blocks.size = f.blocks.size := by simp [g,pack,relocate]
+  have moved (i : Nat) (hi : i < f.blocks.size) :
+      g.blocks[i]! = moveBlock (offset l ss) f.blocks[i]! := by
+    rw [getElem!_pos g.blocks i (sz.symm ▸ hi),getElem!_pos f.blocks i hi]
+    simp [g,pack,relocate]
+  have geo (i : Nat) (hi : i < f.blocks.size) :
+      Valid g g.blocks[i]! (cut kept g.blocks[i]!) ∧
+      cut kept g.blocks[i]! = (cut ss f.blocks[i]!).filter (retain l) := by
+    rw [moved i hi]
+    exact cut_move _ l dec (window dec w i hi).1 (window dec w i hi).2
+  have sliceF : f.blockSlices = some xs :=
+    slices_eq dec fun i hi => (window dec w i hi).1
+  have decode : g.decodeAllSlots = some kept := decode_pack dec l
+  have sliceG : g.blockSlices = some ys :=
+    slices_eq decode fun i hi => (geo i (sz ▸ hi)).1
+  have fr : Frame f g l xs ys := by
+    refine ⟨sz.symm,rfl,rfl,?_,?_,?_,?_⟩
+    · intro i hi
+      rw [moved i hi]
+      exact ⟨rfl,rfl,rfl⟩
+    · simp [xs,ys,slicesOf,sz]
+    · intro i hi
+      rw [slices_at g kept (sz.symm ▸ hi),slices_at f ss hi]
+      exact (geo i hi).2
+    · intro i hi
+      rw [slices_at f ss hi]
+      exact (window dec w i hi).2
+  have bytes : g.opsSlab.size = 16 * g.numOps.toNat := by
+    have len := SinterFunc.decoded_length _ _ _ (g.decode_spec.symm.trans decode)
+    rw [Array.length_toList] at len
+    exact len
+  have ext : (g.opExt.isEmpty || g.opExt.size == g.numOps.toNat) = true := by
+    rw [← SinterFunc.length_of_decode decode]
+    change ((SinterSlot.extensions kept.toArray).isEmpty ||
+      (SinterSlot.extensions kept.toArray).size == kept.length) = true
+    unfold SinterSlot.extensions
+    split <;> simp
+  change checkFuncWf mods g = true
+  simp only [checkFuncWf,sliceF,checkFuncSlices,Bool.and_eq_true] at ok
+  simp only [checkFuncWf,sliceG,checkFuncSlices,Bool.and_eq_true,sz]
+  refine ⟨⟨⟨⟨ok.1.1.1.1,ok.1.1.1.2⟩,ext⟩,beq_iff_eq.mpr bytes⟩,⟨fr.observe ok.2.1.1,?_⟩,?_⟩
+  · change liveRows g = true at valid
+    simpa only [liveRows,sliceG,Option.any] using valid
+  have pass := ok.2.2
+  split at pass <;> try contradiction
+  rename_i dom he
+  obtain ⟨dom',he',rel⟩ := fr.dom _ he
+  rw [he']
+  apply List.all_eq_true.mpr
+  intro i hi
+  have bound := List.mem_range.mp hi
+  have valid : Valid g g.blocks[i]! ys[i]! := by
+    rw [slices_at g kept (sz.symm ▸ bound)]
+    exact (geo i bound).1
+  refine block mods ss fr i bound valid ?_ (rel.atIdx i) (List.all_eq_true.mp pass i hi)
+  rw [slices_at f ss bound]
+  exact fun s hs => reads s (List.mem_of_mem_drop (List.mem_of_mem_take hs))
+
+end Typing
+
+/-- Compaction preserves the checker with the same callee table. Operand
+    indices, parameter types and the linear token chain are unchanged. -/
+theorem compact_wf {mods : Array SinterFunc} {f : SinterFunc}
+    (ok : checkFuncWf mods f = true) : checkFuncWf mods (compact f) = true := by
+  rw [← compact_eq]
+  unfold compactSpec
+  dsimp only
+  split
+  · exact ok
+  next pin =>
+    cases h : f.decodeAllSlots with
+    | none => exact ok
+    | some ss =>
+      dsimp only
+      split
+      next w => exact Typing.pack_wf h (Bool.and_eq_true_iff.mp w).1 (Bool.and_eq_true_iff.mp w).2 (live_spec h pin).2 ok
+      · exact ok
+
+/-- A change of callee table preserving its length, parameter counts
+    and return types is invisible to the procedure checker. -/
+theorem wf_signatures {m n : Array SinterFunc}
+    (size : m.size = n.size)
+    (sig : ∀ i (hi : i < m.size) (hj : i < n.size),
+      m[i].arity = n[i].arity ∧ m[i].retTy = n[i].retTy)
+    (f : SinterFunc) : checkFuncWf m f = checkFuncWf n f := by
+  have ops : checkBlockOps m f = checkBlockOps n f := by
+    funext ss
+    induction ss with
+    | nil => rfl
+    | cons s ss ih =>
+      funext tok ds gs
+      cases s <;> simp only [checkBlockOps,ih] <;> try rfl
+      rename_i ty dst out c off cnt k
+      by_cases h : c.toNat < m.size
+      · have h' : c.toNat < n.size := size ▸ h
+        simp only [h,h',↓reduceDIte,(sig _ h h').1,(sig _ h h').2]
+      · have h' : ¬ c.toNat < n.size := size ▸ h
+        simp only [h,h',↓reduceDIte]
+  have block : checkBlockWfSlice m f = checkBlockWfSlice n f := by
+    funext i b ss ds
+    simp only [checkBlockWfSlice,ops]
+    cases ss.getLast? with
+    | none => rfl
+    | some t =>
+      cases t <;> try rfl
+      rename_i c off cnt k
+      by_cases h : c.toNat < m.size
+      · have h' : c.toNat < n.size := size ▸ h
+        simp only [h,h',↓reduceDIte,(sig _ h h').1,(sig _ h h').2]
+      · have h' : ¬ c.toNat < n.size := size ▸ h
+        simp only [h,h',↓reduceDIte]
+  simp only [checkFuncWf,checkFuncSlices,block]
+
 end Dce
 
 def eliminateDeadPureSlots (m : SinterModule) : SinterModule :=
@@ -269,6 +1522,22 @@ def checkDceSound (m n : SinterModule) : Bool :=
     if hm : i < m.funcs.size then
       if hn : i < n.funcs.size then Dce.checkFn m.funcs[i] n.funcs[i] else false
     else false
+
+/-- The simulations use matching procedures at the same index, including
+    recursive calls. They never need a typing hypothesis on either module. -/
+structure ModulePairs (R : SinterFunc → SinterFunc → Bool) (m n : SinterModule) : Prop where
+  entry : m.entryFunc = n.entryFunc
+  size : m.funcs.size = n.funcs.size
+  atIdx : ∀ i (hm : i < m.funcs.size) (hn : i < n.funcs.size), R m.funcs[i] n.funcs[i] = true
+
+theorem ModulePairs.of_check {m n : SinterModule} {R : SinterFunc → SinterFunc → Bool}
+    (entry : m.entryFunc = n.entryFunc) (size : m.funcs.size = n.funcs.size)
+    (ok : (List.range m.funcs.size).all (fun i =>
+      if hm : i < m.funcs.size then
+        if hn : i < n.funcs.size then R m.funcs[i] n.funcs[i] else false
+      else false) = true) : ModulePairs R m n := by
+  refine ⟨entry, size, fun i hm hn => ?_⟩
+  simpa only [hm, hn, ↓reduceDIte] using List.all_eq_true.mp ok i (List.mem_range.mpr hm)
 
 namespace Dce
 open AeGraph.Strict
@@ -379,15 +1648,12 @@ structure Pair (m n : SinterModule) (i : UInt16) (f g : SinterFunc) : Prop where
   dst : n.funcs[i.toNat] = g
   ok : checkFn f g = true
 
-theorem lookup {m n : SinterModule} (h : checkDceSound m n = true) (i : UInt16) :
+theorem lookup {m n : SinterModule} (h : ModulePairs checkFn m n) (i : UInt16) :
     (i.toNat ≥ m.funcs.size ∧ i.toNat ≥ n.funcs.size) ∨ ∃ f g, Pair m n i f g := by
-  simp only [checkDceSound,Bool.and_eq_true,beq_iff_eq,List.all_eq_true] at h
   by_cases hm : i.toNat < m.funcs.size
-  · have hn := h.1.2 ▸ hm
-    have hf := h.2 _ (List.mem_range.mpr hm)
-    simp only [hm,hn,↓reduceDIte] at hf
-    exact .inr ⟨_,_,hm,hn,rfl,rfl,hf⟩
-  · exact .inl ⟨by omega, by rw [← h.1.2]; omega⟩
+  · have hn := h.size ▸ hm
+    exact .inr ⟨_,_,hm,hn,rfl,rfl,h.atIdx _ hm hn⟩
+  · exact .inl ⟨by omega, by rw [← h.size]; omega⟩
 
 variable {m n : SinterModule} {i b : UInt16} {f g : SinterFunc}
 
@@ -402,7 +1668,7 @@ theorem Pair.info (h : Pair m n i f g) :
     refine ⟨a.1.1.1.2, a.1.2, ?_⟩
     have e : f.argsSlab = g.argsSlab := byteArrayEq_eq a.1.1.2
     funext x y
-    simp only [SinterFunc.getArgs_eq_window, SinterFunc.getArgsWindow, e]
+    simp only [SinterFunc.getArgs, SinterFunc.getArgs_eq_window, SinterFunc.getArgsWindow, e]
 
 theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
   have a := h.ok
@@ -541,16 +1807,16 @@ theorem jumpMove (pair : Pair m n i f g)
     exact .stuck
 
 set_option maxHeartbeats 3000000 in
-theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
+theorem step (h : ModulePairs checkFn m n) {k : Nat} {x y : ExecState}
     (rel : Related m n (k+1) x y) :
     Move m n k y (stepState m x) (stepState n y) := by
   cases rel with
   | @mk i b f g _ fresh p q r s u v xs ys a sn pair hf hg valid lo hi eq stk =>
     unfold atPC
     rcases cursorStep valid with ⟨hs,ho⟩|⟨sl,hs,mv⟩
-    · simp only [stepState,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs,ho]
+    · simp only [stepState, stepWith,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs,ho]
       exact .stuck
-    simp only [stepState,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs]
+    simp only [stepState, stepWith,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,hs]
     rcases mv with ⟨dead,cont⟩|⟨ho,reads,spec,j,more⟩
     · have skip (d : VReg) (hd : (effectiveLive f g).has d = false) (x : UInt64) {w : Words}
           (hw : Upper (effectiveLive f g) r.size w v) :
@@ -742,7 +2008,7 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
           exact .stuck
 
 theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
-    (h : checkDceSound m n = true) (rel : Related m n k x y)
+    (h : ModulePairs checkFn m n) (rel : Related m n k x y)
     (fuel : Nat) (run : runSteps fuel m x = some o) :
     ∃ j ≤ fuel, runSteps j n y = some o := by
   induction fuel generalizing k x y with
@@ -766,7 +2032,7 @@ theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
         exact ⟨j+1,Nat.succ_le_succ hj,by rw [runSteps,hy]; exact eq⟩
 
 theorem backward {x y : ExecState} {k : Nat} {o : StepOutcome}
-    (h : checkDceSound m n = true) (rel : Related m n k x y)
+    (h : ModulePairs checkFn m n) (rel : Related m n k x y)
     (fuel : Nat) (run : runSteps fuel n y = some o) :
     ∃ j, runSteps j m x = some o := by
   induction fuel generalizing k x y with
@@ -795,12 +2061,10 @@ open Dce
 
 /-- Fuel counts individual slots, so exact outcomes (including traps,
     memory and snapshots) are compared up to a change in step count. -/
-theorem checkDceSound_evalModule {m n : SinterModule} (h : checkDceSound m n = true)
+theorem dcePairs_evalModule {m n : SinterModule} (h : ModulePairs Dce.checkFn m n)
     (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o) := by
-  have e := h
-  simp only [checkDceSound,Bool.and_eq_true,beq_iff_eq] at e
-  have idEq := e.1.1.2
+  have idEq := h.entry
   unfold evalModule
   rw [← idEq]
   rcases lookup h m.entryFunc with ⟨bad,bad'⟩ | ⟨f,g,pair⟩
@@ -826,6 +2090,12 @@ theorem checkDceSound_evalModule {m n : SinterModule} (h : checkDceSound m n = t
       · simp [len]
   · have hg := pair.info.2.1 ▸ hf
     simp [hf,hg]
+
+theorem checkDceSound_evalModule {m n : SinterModule} (h : checkDceSound m n = true)
+    (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o) := by
+  simp only [checkDceSound,Bool.and_eq_true,beq_iff_eq] at h
+  exact dcePairs_evalModule (ModulePairs.of_check h.1.1.2 h.1.2 h.2) args mem o
 
 def checkedDce (m : SinterModule) : SinterModule :=
   let n := eliminateDeadPureSlots m

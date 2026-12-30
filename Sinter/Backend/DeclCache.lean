@@ -1,0 +1,660 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Backend.RuntimeCache
+import Sinter.Frontend.ResidentMiddle
+import Sinter.Frontend.OleanGraph
+
+/-! Relocatable procedure cache. Select a closed import plan before erasure.
+    Validate the instantiated signature again before relocation. Neither a pathname nor a digest authorizes code.
+    The exact local signature is compared on lookup and native replay sees
+    the complete newly linked module. Fast jobs never load disk code. -/
+set_option autoImplicit false
+namespace Sinter.Backend.DeclCache
+open Sinter.Ir Sinter.Perceus Sinter.Frontend Sinter.Frontend.OleanPlugin
+
+private def version := "SINTCMX3"
+
+structure DeclUnitSummary where
+  params : List (AnfVar × BorrowMode)
+  layout : FieldLayout
+  unfolding : Option AnfExp
+
+abbrev Summary := DeclUnitSummary
+
+def summarize (d : AnfFunDecl) : Summary :=
+  let body := match d.body with
+    | .ret .. | .letVal _ (.prim ..) (.ret _) _ | .letVal _ (.projField ..) (.ret _) _ => some d.body
+    | _ => none
+  ⟨d.params,d.signature,body⟩
+
+private def word (b : CodeBuf) (n : Nat) := b.pushU32LE n.toUInt32
+private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
+
+-- The compiler tag partitions calling conventions independently of the
+-- file format. Change it whenever code generation or replay changes ABI.
+private def compilerTag := "sinter-4.37.1-abi3"
+
+deriving instance Hashable for KLevel
+deriving instance Hashable for KLit
+deriving instance Hashable for KExpr
+
+/-- The source-level route precedes optimization. Several concrete
+instantiations of a declaration can occupy different entry slots. -/
+private def sourceId (cone : DeclConeHash) (name : String) (pattern : UInt64)
+    (ordinal : Nat) (arm heap : Bool) : DeclConeHash :=
+  let mode := mixHash (hash compilerTag) (hash (arm,heap))
+  (mixHash cone.1 (mixHash mode (hash name)),mixHash cone.2 (mixHash pattern ordinal.toUInt64))
+
+private def putKey (b : CodeBuf) (id : DeclConeHash) :=
+  (b.pushU64LE id.1).pushU64LE id.2
+
+private def primOps : Array AnfPrimOp := #[
+  .add,.sub,.sub64,.mul,.div,.mod,.bitAnd,.bitOr,.bitXor,.shl,.lshr,.eq,.lt,.le,
+  .mask8,.mask16,.mask32,.fp .add,.fp .sub,.fp .mul,.fp .div,.fp .sqrt,.fp .neg,
+  .fp .eq,.fp .lt,.fp .le,.fp .fromUInt]
+
+private def atom (b : CodeBuf) : AnfAtom → CodeBuf
+  | .scalar v => (b.push8 1).pushU64LE v
+  | .var i => word (b.push8 0) i
+
+private def putRep (b : CodeBuf) : SlotRep → CodeBuf
+  | .tagged63 => b.push8 0
+  | .rawWord n => word (b.push8 1) n.toNat
+  | .f64 => b.push8 2
+  | .v128 => b.push8 3
+  | .scannedPtr n => b.push2 4 n
+  | .localScratchPtr => b.push8 5
+
+private def putResult (buf : CodeBuf) (l : FieldLayout) : CodeBuf := Id.run do
+  let mut b := putRep buf l.result
+  let some r := l.returns | return b.push8 0
+  b := word (b.push2 1 r.tagged.toUInt8) r.words
+  b := match r.boxedEntry with
+    | some i => word (b.push8 1) i
+    | none => b.push8 0
+  b := word b r.arms.length
+  for arm in r.arms do
+    b := word (word b arm.tag.toNat) arm.fields.length
+    for rep in arm.fields do b := putRep b rep
+  return b
+
+/-- Compact interface in original ANF binder coordinates. The supported
+    unfoldings are closed over parameters, with no module-local call IDs. -/
+def Summary.bytes (s : Summary) : ByteArray := Id.run do
+  let l := s.layout
+  let mut b := word (CodeBuf.empty 64) s.params.length
+  for (v,m) in s.params do b := (word b v).push8 (m == .owned).toUInt8
+  b := word (putResult (b.push8 0xf3) l) l.slots.length
+  for (v,r,read) in l.slots do b := (putRep (word b v) r).push8 read.toUInt8
+  match s.unfolding with
+  | some (.ret x) => b := atom (b.push8 1) x
+  | some (.letVal v (.projField a i) (.ret x) rep) =>
+    b := putRep (atom (word (word (word (b.push8 2) v) a) i) x) rep
+  | some (.letVal v (.prim op a c) (.ret x) rep) =>
+    b := putRep (atom (atom (atom ((word (b.push8 3) v).push8 (primOps.idxOf op).toUInt8) a) c) x) rep
+  | _ => b := b.push8 0
+  return b.bytes
+
+/-- Binders are local to the original lowering. Compare the exported
+    interface by argument position, so unrelated new binders cannot
+    invalidate machine code with the same exact SSA signature. -/
+private def Summary.abi (s : Summary) : ByteArray := Id.run do
+  let mut b := word (putResult (CodeBuf.empty 32) s.layout) s.params.length
+  for (v,mode) in s.params do
+    b := putRep (b.push8 (mode == .owned).toUInt8) (s.layout.rep v)
+  return b.bytes
+
+/-- Only call ordinals are abstracted. Closure tags, literals, spill
+    types, extension words and every non-call operand stay in the key. -/
+private structure UnitKey where
+  signature : ByteArray
+  callees : Array Nat
+  digest : UInt64 × UInt64
+  summary : Summary
+
+private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : List SinterSlot)
+    (heap arm : Bool) : Option UnitKey := do
+  let mut b := blob (CodeBuf.empty |>.put compilerTag.toUTF8 |>.push8 heap.toUInt8 |>.push8 arm.toUInt8)
+    f.name.toUTF8
+  b := ((b.push8 f.arity).push8 f.retTy.code).pushU16LE f.numRegs
+  let abi := s.abi
+  b := b.put abi
+  b := word b f.regTypes.size
+  for t in f.regTypes do b := b.push8 t.code
+  b := word b f.blocks.size
+  for t in f.blocks do
+    b := ((((b.pushU32LE t.startOp).pushU32LE t.endOp).pushU16LE t.paramsOff).push8 t.paramsCnt).pushU16LE t.tokParam
+  b := word (blob b f.argsSlab) f.opExt.size
+  for x in f.opExt do b := b.pushU64LE x
+  let mut calls := #[]
+  let mut ops : CodeBuf := {bytes := f.opsSlab}
+  for sl in slots, pc in [:slots.length] do
+    match sl with
+    | .call _ _ _ id .. | .tailCall id .. =>
+      let target ← m.funcs[id.toNat]?
+      let i := calls.idxOf id.toNat
+      if i == calls.size then
+        calls := calls.push id.toNat
+        b := ((blob b target.name.toUTF8).push8 target.arity).push8 (isRetain m id).toUInt8
+      let x := (Opt.RuntimeSlice.rename (fun _ => i.toUInt16) sl).encodeSlot.1
+      guard (16 * pc + 8 ≤ f.opsSlab.size)
+      ops := (ops.patchU32LE (16*pc) x.toUInt32).patchU32LE (16*pc+4) (x >>> 32).toUInt32
+    | _ => pure ()
+  let sig := (blob b ops.bytes).bytes
+  return ⟨sig,calls,(hash sig,hash (abi ++ sig)),s⟩
+
+/-- Hash the ordered reachable graph, giving recursive back-edges a
+    traversal-local index. A call into a mutable unit disqualifies the
+    whole caller, even if this happened through a recursive component. -/
+private def coneHash (keys : Array (Option UnitKey)) (rt root : Nat) : Option (UInt64 × UInt64) := do
+  let mut ids : Std.HashMap Nat Nat := {}
+  let mut todo := #[root]
+  ids := ids.insert root 0
+  let mut a : UInt64 := 0x4d45524b4c45
+  let mut b : UInt64 := 0xd1b54a32d192ed03
+  for i in [:keys.size] do
+    if i ≥ todo.size then break
+    let some k ← keys[todo[i]!]? | none
+    a := mixHash a k.digest.1
+    b := mixHash b k.digest.2
+    for callee in k.callees do
+      if callee < rt then continue
+      let j := callee-rt
+      unless ids.contains j do
+        ids := ids.insert j todo.size
+        todo := todo.push j
+      a := mixHash a (ids.getD j 0).toUInt64
+      b := mixHash (ids.getD j 0).toUInt64 b
+  return (a,b)
+
+private abbrev Stencil := RuntimeTemplate (AllocPlan × Array (Bool × Bool))
+
+private structure Entry where
+  signature : ByteArray
+  summary : Summary
+  stencil : Stencil
+  fromDisk : Bool
+
+/-- A compiled component exposes its interface plus symbolic links. CPR
+workers have their own slots. The public stub preserves the boxed result
+and the worker ABI is carried separately by its own FieldLayout. -/
+structure UnitInterfaceRel (d : AnfFunDecl) (s : DeclUnitSummary)
+    (code : CodeBuf) (deps : Array DeclConeHash) : Prop where
+  params : s.params = d.params
+  layout : s.layout = d.signature
+  unfolding : s.unfolding = (summarize d).unfolding
+  linked : ∀ fix ∈ code.fixups, ∃ i, fix.target = .func i ∧ i < deps.size
+
+def DeclUnitSummary.stub (s : DeclUnitSummary) : AnfFunDecl :=
+  {name := "", params := s.params, signature := s.layout, body := .ret (.scalar 0)}
+
+theorem UnitInterfaceRel.callABI {d s code deps} (h : UnitInterfaceRel d s code deps) :
+    LowerM.CallABI.ofDecl s.stub = LowerM.CallABI.ofDecl d := by
+  simp [LowerM.CallABI.ofDecl,DeclUnitSummary.stub,AnfFunDecl.paramReps,h.params,h.layout]
+
+def symbolicLinks (code : CodeBuf) (count : Nat) : Bool :=
+  code.fixups.all fun f => match f.target with
+    | .func i => i < count
+    | .block .. => false
+
+/-- A successful symbolic link check supplies the relocation part of the
+interface. The other fields come from the compiler's own ANF declaration. -/
+theorem summarize_rel (d : AnfFunDecl) {code : CodeBuf} {deps : Array DeclConeHash}
+    (h : symbolicLinks code deps.size) :
+    UnitInterfaceRel d (summarize d) code deps := by
+  refine ⟨rfl,rfl,rfl,?_⟩
+  intro f mem
+  obtain ⟨j,hj,rfl⟩ := Array.mem_iff_getElem.mp mem
+  have ok := Array.all_eq_true.mp h j hj
+  cases e : code.fixups[j].target <;> simp [e] at ok ⊢
+  exact ok
+
+private structure Resident where
+  witness : ClosedCone
+  plan : Dictionary.UnitPlan
+  patterns : Std.HashMap String UInt64
+
+/-- Ephemeral proposals for unchanged project siblings. No project code is
+published to the library directory. Check the exact function and every
+callee fact consulted by the native emitter. -/
+private structure LocalPiece where
+  input : SinterFunc
+  arm : Bool
+  heap : Bool
+  retains : List (UInt16 × Bool)
+  stencil : Stencil
+
+structure Store where
+  middle : Sinter.Frontend.ResidentMiddle.Store := {}
+  private plans : Std.HashMap DeclConeHash Resident := {}
+  private localPieces : Std.HashMap UInt64 LocalPiece := {}
+  private entries : Std.HashMap (UInt64 × UInt64) Entry := {}
+
+/-- A digest is just a route. Recheck the ordered immutable manifest
+and the entire selected ordinal vector, including aliases. -/
+def begin (session : Option (IO.Ref Store × LibraryUnits)) : IO Dictionary.UnitPlan := do
+  let some (ref,lib) := session | return {}
+  let some cone := lib.closed | return {}
+  if let some prev := (← ref.get).plans[cone.digest]? then
+    if prev.witness.manifest == cone.manifest && prev.witness.slots == cone.slots then
+      return {prev.plan with keep := lib.names.contains}
+  return {symbols := cone.symbols, keep := lib.names.contains}
+
+def commit (session : Option (IO.Ref Store × LibraryUnits)) (record : EraseUnits)
+    (lower : LowerStore) {symbols : InternTable} (origin : Dictionary.Recorded symbols record.produced)
+    (profile : Bool) : IO Unit := do
+  let some (ref,lib) := session | return ()
+  if profile then
+    IO.eprintln s!"UNITS closed={lib.closed.isSome} erasedHits={record.hits} filled={record.missed} borrowSteps={lower.borrowHits} rcHits={lower.rcHits} ssaHits={lower.ssaHits}"
+  let some cone := lib.closed | return ()
+  let plan : Dictionary.UnitPlan := {symbols, rows := record.produced, origin, lower}
+  let mut patterns : Std.HashMap String UInt64 := {}
+  for (_,unit) in record.produced do
+    for worker in unit.workers do
+      unless worker.staticArgs.isEmpty do
+        let name := worker.constName.toString
+        -- The full kernel arguments were compared before importing. This
+        -- second, order-independent hash only partitions stencil variants.
+        patterns := patterns.insert name (patterns.getD name 0 + hash worker.staticArgs)
+  ref.modify fun s =>
+    let ps := if s.plans.size ≥ 64 then {} else s.plans
+    {s with plans := ps.insert cone.digest ⟨cone,plan,patterns⟩}
+
+structure Job where
+  store : IO.Ref Store
+  units : LibraryUnits
+  summaries : Array AnfFunDecl
+  profile : Bool
+  fast : Bool
+
+private def putLoc (b : CodeBuf) : RegLoc → CodeBuf
+  | .erased => b.push8 0
+  | .physGpr i => b.push2 1 i
+  | .physSimd i => b.push2 2 i
+  | .spill i => (b.push8 3).pushU16LE i
+  | .spill128 i => (b.push8 4).pushU16LE i
+
+/-- The interface is stored with its original ANF binders. The loader
+    checks positional ABI compatibility and the full machine signature.
+    Raw disk data is never interpreted as an optimizer directive. -/
+private def encode (e : Entry) : Option ByteArray := do
+  let t := e.stencil
+  let (p,flags) := t.witness
+  let mut b := blob (CodeBuf.empty |>.put version.toUTF8) e.signature
+  b := blob b e.summary.bytes
+  b := word (blob b t.buf.bytes) t.target
+  b := word b t.blocks.size
+  for pc in t.blocks do b := word b pc
+  b := word b flags.size
+  for (x,y) in flags do b := b.push2 x.toUInt8 y.toUInt8
+  b := ((b.push2 p.numPhysUsed p.numSimdUsed).pushU16LE p.numSpills).pushU16LE p.numSpill128
+  b := word b p.locs.size
+  for loc in p.locs do b := putLoc b loc
+  guard (t.buf.obs.size == p.liveAtObs.length)
+  b := word b t.buf.obs.size
+  for row in t.buf.obs, (_,_,_,live) in p.liveAtObs do
+    b := word ((((b.pushU32LE row.obsId).pushU16LE row.blockId).pushU32LE row.opIdx).pushU32LE
+      row.nativeOff) live.length
+    for (r,_) in live do b := b.pushU16LE r
+  b := word b t.buf.fixups.size
+  for fix in t.buf.fixups do
+    let .func j := fix.target | none
+    b := word (word b fix.offset) j
+    match fix.kind with
+    | .rel32 => b := b.pushU32LE 0
+    | .imm26 op => b := b.pushU32LE op
+    | _ => none
+  return (b.pushU64LE (hash b.bytes)).bytes
+
+private abbrev Reader := StateT Nat Option
+
+private def take (bs : ByteArray) (n : Nat) : Reader ByteArray := do
+  let i ← get
+  guard (i+n ≤ bs.size)
+  set (i+n)
+  return bs.extract i (i+n)
+
+private def byte (bs : ByteArray) : Reader UInt8 := do
+  let i ← get
+  let some c := bs[i]? | failure
+  set (i+1)
+  return c
+
+private def readSummary (bs : ByteArray) : Reader Summary := do
+  let u32 : Reader Nat := do
+    let i ← get
+    guard (i+4 ≤ bs.size)
+    set (i+4)
+    return (CodeBuf.readU32LE bs i).toNat
+  let count : Reader Nat := do
+    let n ← u32
+    guard (n ≤ bs.size / 4)
+    return n
+  let bit : Reader Bool := do
+    let v ← byte bs
+    guard (v ≤ 1)
+    return v == 1
+  let read16 : Reader UInt16 := do
+    let n ← u32
+    guard (n < 65536)
+    return n.toUInt16
+  let readRep : Reader SlotRep := do
+    match ← byte bs with
+    | 0 => return .tagged63
+    | 1 => return .rawWord (← read16)
+    | 2 => return .f64
+    | 3 => return .v128
+    | 4 => return .scannedPtr (← byte bs)
+    | 5 => return .localScratchPtr
+    | _ => failure
+  let readShape : Reader (Option ResultShape) := do
+    if !(← bit) then return none
+    let tagged ← bit
+    let width ← u32
+    let boxed ← if ← bit then some <$> u32 else pure none
+    let mut arms := #[]
+    for _ in [:← count] do
+      let tag ← read16
+      let n ← u32
+      guard (n ≤ bs.size)
+      let mut fields := #[]
+      for _ in [:n] do fields := fields.push (← readRep)
+      arms := arms.push (ResultArm.mk tag fields.toList)
+    return some ⟨arms.toList,tagged,width,boxed⟩
+  let readAtom : Reader AnfAtom := do
+    if ← bit then
+      let lo ← u32
+      return .scalar (lo.toUInt64 ||| ((← u32).toUInt64 <<< 32))
+    return .var (← u32)
+  let mut params : Array (Nat × BorrowMode) := #[]
+  for _ in [:← count] do
+    let v ← u32
+    params := params.push (v, if ← bit then .owned else .borrowed)
+  guard ((← byte bs) == 0xf3)
+  let result ← readRep
+  let returns ← readShape
+  let mut slots := #[]
+  for _ in [:← count] do slots := slots.push (← u32,← readRep,← bit)
+  let layout := FieldLayout.mk slots.toList result returns
+  let unfolding : Option AnfExp ← match ← byte bs with
+    | 0 => pure none
+    | 1 => do pure (some (.ret (← readAtom)))
+    | 2 => do pure (some (.letVal (← u32) (.projField (← u32) (← u32)) (.ret (← readAtom)) (← readRep)))
+    | 3 => do
+      let v ← u32
+      let some op := primOps[(← byte bs).toNat]? | failure
+      pure (some (.letVal v (.prim op (← readAtom) (← readAtom)) (.ret (← readAtom)) (← readRep)))
+    | _ => failure
+  return ⟨params.toList,layout,unfolding⟩
+
+def Summary.decode (bs : ByteArray) : Option Summary := do
+  let (s,stop) ← readSummary bs 0
+  guard (stop == bs.size)
+  return s
+
+private def read (arm : Bool) (bs : ByteArray) : Reader (Summary × Stencil) := do
+  let u8 := byte bs
+  let u16 : Reader UInt16 := do return (← u8).toUInt16 ||| ((← u8).toUInt16 <<< 8)
+  let u32 : Reader UInt32 := do
+    let i ← get
+    guard (i+4 ≤ bs.size)
+    set (i+4)
+    return CodeBuf.readU32LE bs i
+  let count : Reader Nat := do
+    let n := (← u32).toNat
+    guard (n ≤ bs.size)
+    return n
+  let some summary := Summary.decode (← take bs (← count)) | failure
+  let bytes ← take bs (← count)
+  let target ← u32
+  guard (target.toNat < bytes.size)
+  let mut blocks := #[]
+  for _ in [:← count] do
+    let pc := (← u32).toNat
+    guard (pc < bytes.size)
+    blocks := blocks.push pc
+  let mut flags := #[]
+  for _ in [:← count] do flags := flags.push ((← u8) == 1,(← u8) == 1)
+  let g ← u8
+  let s ← u8
+  let lo ← u16
+  let hi ← u16
+  let mut locs : Array RegLoc := #[]
+  for _ in [:← count] do
+    let l : RegLoc ← match ← u8 with
+      | 0 => pure .erased
+      | 1 => do pure (.physGpr (← u8))
+      | 2 => do pure (.physSimd (← u8))
+      | 3 => do pure (.spill (← u16))
+      | 4 => do pure (.spill128 (← u16))
+      | _ => failure
+    locs := locs.push l
+  let plan : AllocPlan := ⟨g,s,lo,hi,locs,[]⟩
+  let mut live := []
+  let mut obs := #[]
+  let physical := if arm then Arm64.physical else X64.physical
+  for _ in [:← count] do
+    let id ← u32
+    let block ← u16
+    let op ← u32
+    let pc ← u32
+    guard (pc.toNat ≤ bytes.size)
+    let mut rs := #[]
+    for _ in [:← count] do
+      let r ← u16
+      guard (r.toNat < locs.size)
+      rs := rs.push (r,plan.locOf r)
+    live := (id,block,op,rs.toList) :: live
+    obs := obs.push (ObserveEntry.mk id block op pc (rs.map fun (r,l) => (r,physical plan l)))
+  let mut fixes := #[]
+  for _ in [:← count] do
+    let pos := (← u32).toNat
+    let idx := (← u32).toNat
+    let op ← u32
+    guard (pos+4 ≤ bytes.size)
+    fixes := fixes.push (Fixup.mk pos (.func idx) (if op == 0 then .rel32 else .imm26 op))
+  return (summary,⟨⟨bytes,fixes,obs⟩,({plan with liveAtObs := live.reverse},flags),target.toNat,blocks⟩)
+
+private def decode (arm : Bool) (k : UnitKey) (bs : ByteArray) : Option Entry := do
+  let pos := 12+k.signature.size
+  guard (pos+8 ≤ bs.size && bs.extract 0 8 == version.toUTF8)
+  guard ((CodeBuf.readU32LE bs 8).toNat == k.signature.size && bs.extract 12 pos == k.signature)
+  let endPos := bs.size-8
+  let h := (CodeBuf.readU32LE bs endPos).toUInt64 ||| ((CodeBuf.readU32LE bs (endPos+4)).toUInt64 <<< 32)
+  guard (hash (bs.extract 0 endPos) == h)
+  let ((summary,t),stop) ← (read arm bs).run pos
+  guard (stop == endPos)
+  guard (summary.abi == k.summary.abi && symbolicLinks t.buf k.callees.size)
+  return ⟨k.signature,summary,t,true⟩
+
+private def generate (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
+    (data : ReplayData) : Option Stencil := do
+  let d ← data.native
+  if arm then
+    let t ← Arm64.declTemplate heap m f d
+    return ⟨t.buf,(t.witness.alloc,#[]),t.target,t.blocks⟩
+  let t ← X64.declTemplate heap m f d
+  return ⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩
+
+private def symbolic (t : Stencil) (k : UnitKey) : Option Stencil := do
+  let fixes ← t.buf.fixups.mapM fun fix => do
+    let .func j := fix.target | none
+    let id := k.callees.idxOf j
+    guard (id < k.callees.size)
+    return {fix with target := .func id}
+  return {t with buf := {t.buf with fixups := fixes}}
+
+private def remember (job : Job) (id : UInt64 × UInt64) (e : Entry) : IO Unit :=
+  job.store.modify fun s =>
+    let entries := if s.entries.size ≥ 4096 then {} else s.entries
+    {s with entries := entries.insert id e}
+
+private def lookup (job : Job) (arm : Bool) (k : UnitKey) (id : UInt64 × UInt64)
+    (path : String) : IO (Option (Stencil × Bool)) := do
+  if let some e := (← job.store.get).entries[id]? then
+    if e.signature == k.signature && e.summary.abi == k.summary.abi && !(job.fast && e.fromDisk) then
+      return some (e.stencil,false)
+  if job.fast then return none
+  try
+    unless ← System.FilePath.pathExists path do return none
+    let some e := decode arm k (← IO.FS.readBinFile path) | return none
+    remember job id e
+    return some (e.stencil,true)
+  catch _ => return none
+
+private structure Piece where
+  stencil : Stencil
+  targets : Option (Array Nat)
+
+private def localPiece (job : Job) (arm heap : Bool) (m : SinterModule)
+    (f : SinterFunc) (data : ReplayData) : IO (Option (Stencil × Bool)) := do
+  let id := mixHash (hash (f.name,arm,heap)) (hash f.opsSlab)
+  if let some p := (← job.store.get).localPieces[id]? then
+    if p.arm == arm && p.heap == heap && Opt.Dce.exactFuncEq p.input f &&
+        p.retains.all (fun (j,v) => isRetain m j == v) then return some (p.stencil,true)
+  let some t := generate arm heap m f data | return none
+  let some slots := data.slots | return none
+  let retains := slots.filterMap fun
+    | .call _ _ _ j .. | .tailCall j .. => some (j,isRetain m j)
+    | _ => none
+  job.store.modify fun s =>
+    let old := if s.localPieces.size ≥ 8192 then {} else s.localPieces
+    {s with localPieces := old.insert id ⟨f,arm,heap,retains,t⟩}
+  return some (t,false)
+
+/-- The signature starts with a stable unit reference and the ordered
+unit references for the fixup vector. Back edges refer to the same key.
+The normalized SSA fingerprint remains a separate validation field. -/
+private def bindRefs (m : SinterModule) (rt : Nat) (ids : Array (Option DeclConeHash))
+    (i : Nat) (k : UnitKey) (validation : DeclConeHash) : Option UnitKey := do
+  let some root ← ids[i]? | none
+  let mut b := word (putKey (putKey (CodeBuf.empty 64) root) validation) k.callees.size
+  for j in k.callees do
+    if j < rt then
+      let runtime ← m.funcs[j]?
+      b := putKey (b.push8 0) (hash runtime.name,runtime.arity.toUInt64)
+    else
+      let some ref ← ids[j-rt]? | none
+      b := putKey (b.push8 1) ref
+  return {k with signature := (b.put k.signature).bytes}
+
+/-- Each miss is emitted as a single procedure with local branches
+    resolved. Flow and register allocation are lazy even for disk hits. -/
+private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) :
+    IO (Option (Array Piece)) := do
+  let mut keys := #[]
+  let mut rows := #[]
+  for i in [rt:m.funcs.size] do
+    let f := m.funcs[i]!
+    let data := replayData f
+    unless checkFuncSlices m.funcs f data.slices do return none
+    let some slots := data.slots | return none
+    unless slots.all slotSupportedNative do return none
+    rows := rows.push (f,data)
+    let k := do
+      guard (job.units.names.contains f.name)
+      let d ← job.summaries[i-rt]?
+      guard (d.name == f.name && d.params.length == f.arity.toNat)
+      unitKey m f (summarize d) slots heap arm
+    keys := keys.push k
+  let cone := job.units.closed.map (·.digest)
+  let plans := (← job.store.get).plans
+  let patterns : Std.HashMap String UInt64 := match cone with
+    | some h => plans[h]?.map Resident.patterns |>.getD {}
+    | none => {}
+  let mut seen : Std.HashMap String Nat := {}
+  let mut variants := #[]
+  let mut ids := #[]
+  for (f,_) in rows, i in [:rows.size] do
+    let valid := if keys[i]!.isSome then coneHash keys rt i else none
+    variants := variants.push valid
+    let ordinal := seen.getD f.name 0
+    seen := seen.insert f.name (ordinal+1)
+    let route := valid.map fun v => match cone with
+      | some h => sourceId h f.name (patterns.getD f.name 0) ordinal arm heap
+      | none => v
+    ids := ids.push route
+  let mut hits := 0
+  let mut localHits := 0
+  let mut disk := 0
+  let mut misses := 0
+  let mut pieces := #[]
+  let dir := job.units.directory
+  for (f,data) in rows, i in [:rows.size] do
+    if let some k := keys[i]! then
+      if let some id := ids[i]! then
+        let some v := variants[i]! | return none
+        let some k := bindRefs m rt ids i k v | return none
+        let path := s!"{dir}/{id.1}-{id.2}.cmx"
+        if let some (t,loaded) ← lookup job arm k id path then
+          hits := hits + 1
+          if loaded then disk := disk + 1
+          pieces := pieces.push (Piece.mk t (some k.callees))
+          continue
+        let some t := (generate arm heap m f data).bind (symbolic · k) | return none
+        let e := Entry.mk k.signature k.summary t false
+        remember job id e
+        if !job.fast then
+          try
+            if misses == 0 then IO.FS.createDirAll dir
+            if let some bs := encode e then OleanCatalog.publish path bs
+          catch err =>
+            if job.profile then IO.eprintln s!"CMX write failed {err}"
+        misses := misses + 1
+        pieces := pieces.push (Piece.mk t (some k.callees))
+        continue
+    let some (t,reused) ← localPiece job arm heap m f data | return none
+    if reused then localHits := localHits + 1
+    pieces := pieces.push (Piece.mk t none)
+  if job.profile then
+    IO.eprintln s!"CMX hits={hits} disk={disk} misses={misses} fresh={rows.size-hits-misses-localHits} local={localHits}"
+  return some pieces
+
+private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
+    (rebase : Stencil → Nat → Array Nat → W) : Option (ByteArray × Array W × Array ObserveEntry) := do
+  let capacity := pieces.foldl (fun n p => n + p.stencil.buf.bytes.size) seed.buf.size
+  let mut bytes := ByteArray.emptyWithCapacity capacity ++ seed.buf.bytes
+  let mut fixes := seed.buf.fixups
+  let mut observations := seed.buf.obs
+  let mut targets := seed.targets
+  let mut blocks := seed.blocks
+  let mut funcs := seed.funcs
+  for piece in pieces do
+    let t := piece.stencil
+    let start := bytes.size
+    let offsets := t.blocks.map (· + start)
+    blocks := blocks.push offsets
+    funcs := funcs.push (rebase t start offsets)
+    targets := targets.push (t.target + start)
+    bytes := bytes ++ t.buf.bytes
+    for fix in t.buf.fixups do
+      let .func i := fix.target | none
+      let id ← match piece.targets with
+        | none => some i
+        | some xs => xs[i]?
+      fixes := fixes.push {fix with offset := start+fix.offset, target := .func id}
+    for row in t.buf.obs do
+      let pc := start + row.nativeOff.toNat
+      guard (pc < 4294967296)
+      observations := observations.push {row with nativeOff := pc.toUInt32}
+  let out ← CodeBuf.resolve ⟨bytes,fixes,observations⟩ targets blocks
+  return (out.bytes,funcs,out.obs)
+
+def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness) :
+    IO (Option (ByteArray × X64.X64ModWitness)) := do
+  let some pieces ← prepare job false heap m seed.funcs.size | return none
+  let start ← IO.monoNanosNow
+  let some (bs,fs,obs) := splice seed pieces fun t pc blocks =>
+      ⟨t.witness.1,pc,blocks,t.witness.2⟩ | return none
+  if job.profile then IO.eprintln s!"PROFILE cmx.spliceX64 {(← IO.monoNanosNow)-start} ns"
+  return some (bs,⟨fs,obs⟩)
+
+def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness) :
+    IO (Option (ByteArray × Arm64.Arm64ModWitness)) := do
+  let some pieces ← prepare job true heap m seed.funcs.size | return none
+  let start ← IO.monoNanosNow
+  let some (bs,fs,obs) := splice seed pieces fun t pc blocks =>
+      ⟨t.witness.1,pc,blocks⟩ | return none
+  if job.profile then IO.eprintln s!"PROFILE cmx.spliceArm64 {(← IO.monoNanosNow)-start} ns"
+  return some (bs,⟨fs,obs⟩)
+
+end Sinter.Backend.DeclCache

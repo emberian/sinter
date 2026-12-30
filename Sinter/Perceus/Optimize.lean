@@ -1,13 +1,12 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.Scalar
+import Sinter.Perceus.DemandUnpack
 import Sinter.Perceus.Inline
+import Sinter.Perceus.PrivateSlots
 
-/-!
-Pre-RC call-pattern specialization. Symbolic execution records a strict trace of
-the remaining computations. Both versions must produce the same trace, including
-the operands of every recursive edge. No executable comparison of test results
-is used to accept a rewrite.
--/
+/-! Symbolic execution with a constructive ANF emitter. A trace contains
+the residual code, its unresolved call edges and an erased simulation.
+An open call graph retains every original ABI slot since an input can itself
+be a PAP containing any function index. -/
 
 set_option autoImplicit false
 namespace Sinter.Perceus.Specialize
@@ -83,25 +82,6 @@ structure Key where
   arity : Nat
   deriving DecidableEq, Repr, Inhabited
 
-mutual
-inductive Trace where
-  | ret (v : Sym)
-  | prim (op : AnfPrimOp) (a b : Sym) (next : Trace)
-  | call (key : Key) (args : List Sym) (next : Trace)
-  | branch (c : Sym) (yes no : Trace)
-  | casesRef (scrutSlot : Nat) (arms : TraceArms)
-  | numeric (op : NumOp) (args : List Sym) (next : Trace)
-  deriving DecidableEq, Repr, Inhabited
-
-/-- Ordered alternatives with an optional default at the end. Keep field
-    counts but abstract over the source and worker's choice of binder names. -/
-inductive TraceArms where
-  | miss
-  | otherwise (body : Trace)
-  | arm (tag : UInt16) (scalar : Bool) (arity : Nat) (body : Trace) (rest : TraceArms)
-  deriving DecidableEq, Repr, Inhabited
-end
-
 def inputs (arity : Nat) := (List.range arity).map Sym.ref
 def plain (fn arity : Nat) : Key := ⟨fn, inputs arity, arity⟩
 
@@ -121,57 +101,6 @@ def atoms (s : Env) : List AnfAtom → Option (List Sym)
   | [] => some []
   | a :: as => do return (← atom s a) :: (← atoms s as)
 
-inductive Action where
-  | pure (v : Sym)
-  | prim (op : AnfPrimOp) (a b : Sym)
-  | call (cost fn : Nat) (args : List Sym)
-  | numeric (op : NumOp) (args : List Sym)
-
-def Action.cost : Action → Nat
-  | .call cost _ _ => cost
-  | _ => 0
-
-/-- Avoid moving a high-bit literal through an ABI truncation point. -/
-def foldPrim (op : AnfPrimOp) : Sym → Sym → Action
-  | .lit a, .lit b =>
-    if a < 0x8000000000000000 && b < 0x8000000000000000 then
-      .pure (.lit (evalAnfPrim op a b))
-    else .prim op (.lit a) (.lit b)
-  | a, b => .prim op a b
-
-/-- A pair of literal operands can disappear only when the exact numeric
-    evaluator returns an immediate. A carry keeps the original runtime call. -/
-def foldNumeric (op : NumOp) (xs : List Sym) : Action :=
-  match xs with
-  | [.lit a, .lit b] =>
-    if a < 2^62 && b < 2^62 then
-      match (RuntimeOp.numeric op).evalPure (some [.scalar a, .scalar b]) with
-      | some (.scalar z) => if z < 2^62 then .pure (.lit z) else .numeric op xs
-      | _ => .numeric op xs
-    else .numeric op xs
-  | _ => .numeric op xs
-
-/-- Accept only exact saturation, including the declaration's actual arity. -/
-def action (ds : List AnfFunDecl) (s : Env) : AnfRhs → Option Action
-  | .runtimeCall kind xs => do
-    let .numeric op := kind | none
-    return foldNumeric op (← atoms s xs)
-  | .atom a => (atom s a).map .pure
-  | .prim op a b => do return foldPrim op (← atom s a) (← atom s b)
-  | .ctorBox t xs => do return .pure (.box t (← atoms s xs))
-  | .mkPap f ar xs => do return .pure (.pap f ar (← atoms s xs))
-  | .projField i j => do
-    let .box _ fields ← atom s (.var i) | none
-    return .pure (← fields[j]?)
-  | .directCall f xs => do return .call 1 f (← atoms s xs)
-  | .applyN a xs => do
-    let .pap f ar cs ← atom s a | none
-    let vs := cs ++ (← atoms s xs)
-    let d ← ds[f]?
-    if vs.length == ar && d.params.length == ar then return .call 2 f vs
-    else none
-  | _ => none
-
 /-- Statically known scrutinees visit only the first matching arm or the
     default. A dynamic scrutinee goes through `driveArms` instead. -/
 private def selectStatic (s : Env) (v : Sym) (d : Option AnfExp) : List AnfAlt → Option (Env × AnfExp)
@@ -185,69 +114,21 @@ private def selectStatic (s : Env) (v : Sym) (d : Option AnfExp) : List AnfAlt �
       else selectStatic s v d rest
     | _, _ => selectStatic s v d rest
 
-def knownArm (s : Env) (t : UInt16) (xs : List Sym) : List AnfAlt → Option (Env × AnfExp) :=
-  selectStatic s (.box t xs) none
-
-/-- Derive a bounded static spine and the actual arguments for its holes.
-    Flattening is untrusted. The replay checks the reconstruction equation. -/
-def splitArgs : Nat → Nat → List Sym → List Sym × List Sym
+def splitArgs (literals : Bool) : Nat → Nat → List Sym → List Sym × List Sym
   | 0, n, xs => ((List.range xs.length).map (fun i => .ref (n+i)), xs)
   | k+1, n, xs =>
     let (rev, args) := xs.foldl (init := (([] : List Sym), ([] : List Sym))) fun (ps, vs) x =>
       let i := n + vs.length
       match x with
       | .box t fs =>
-        let (p, v) := splitArgs k i fs
+        let (p, v) := splitArgs literals k i fs
         (.box t p :: ps, vs ++ v)
       | .pap f ar cs =>
-        let (p, v) := splitArgs k i cs
+        let (p, v) := splitArgs literals k i cs
         (.pap f ar p :: ps, vs ++ v)
+      | .lit z => if literals && z < 2^62 then (x :: ps, vs) else (.ref i :: ps, vs ++ [x])
       | _ => (.ref i :: ps, vs ++ [x])
     (rev.reverse, args)
-
-structure Config where
-  ds : List AnfFunDecl
-  /-- Source uses original indices. Target uses the worker table. -/
-  workers : Option (List Key) := none
-  allowed : Key → Bool := fun _ => true
-  depth : Nat := 3
-  inlineDepth : Nat := 4
-
-def Config.index (c : Config) (w : Key) : Nat :=
-  match c.workers with
-  | none => w.fn
-  | some ws => ws.idxOf w
-
-def Config.formals (c : Config) (w : Key) : List Sym :=
-  match c.workers with
-  | none => w.pattern
-  | some _ => inputs w.arity
-
-def propose (c : Config) (f : Nat) (xs : List Sym) : Option (Key × List Sym) :=
-  match c.workers with
-    | none =>
-      let (ps, vs) := splitArgs c.depth 0 xs
-      some (Key.mk f ps vs.length, vs)
-    | some ws => ws[f]?.map (·, xs)
-
-def edge (c : Config) (f : Nat) (xs : List Sym) : Option (Key × List Sym) := do
-  let (w, vs) ← propose c f xs
-  if c.allowed w && c.index w == f && vs.length == w.arity &&
-     (c.formals w).map (Sym.subst vs) == xs then return (w, vs)
-  else none
-
-private def short : Nat → AnfExp → Bool
-  -- CIC delta wrappers forward to a closed declaration. Expose the
-  -- returned PAP to the caller under the same depth and cycle checks.
-  | _, .ret _ | _, .tailCall _ [] => true
-  | k+1, .letVal _ _ b => short k b
-  | _, _ => false
-
-def inlineCall (c : Config) (path : List Nat) (f : Nat) (d : AnfFunDecl) (xs : List Sym) : Bool :=
-  d.layout.isEmpty && c.workers.isNone && path.length ≤ c.inlineDepth && !path.contains f &&
-    (short 6 d.body || (short 18 d.body && xs.any fun
-      | .box .. | .pap .. => true
-      | _ => false))
 
 mutual
 def inScope (n : Nat) : Sym → Bool
@@ -260,68 +141,9 @@ def inScopeArgs (n : Nat) : List Sym → Bool
   | x :: xs => inScope n x && inScopeArgs n xs
 end
 
-abbrev K := Nat → Sym → Option Trace
-
-def emitAction (c : Config) (recur : List Nat → Env → AnfExp → Nat → K → Option Trace)
-    (path : List Nat) (n : Nat) (k : K) : Action → Option Trace
-  | .numeric op xs => (k (n+1) (.ref n)).map (.numeric op xs)
-  | .pure v => k n v
-  | .prim op a b => (k (n+1) (.ref n)).map (.prim op a b)
-  | .call _ f xs => do
-    let d ← c.ds[f]?
-    if d.params.length != xs.length then none else
-    if inlineCall c path f d xs && inScopeArgs n xs then
-      recur (f :: path) (bind [] (d.params.map Prod.fst) xs) d.body n k
-    else
-      let (w, vs) ← edge c f xs
-      return .call w vs (← k (n+1) (.ref n))
-
 private def bindFields : Env → Nat → List Nat → Env
   | s, _, [] => s
   | s, n, x :: xs => bindFields ((x,.ref n)::s) (n+1) xs
-
-private def driveArms (visit : Env → AnfExp → Nat → Option Trace) (s : Env) (n : Nat)
-    (d : Option AnfExp) : List AnfAlt → Option TraceArms
-  | [] => match d with
-    | none => some .miss
-    | some e => (visit s e n).map .otherwise
-  | .mk tag sc ps e :: rest => do
-    let body ← visit (bindFields s n ps) e (n + ps.length)
-    return .arm tag sc ps.length body (← driveArms visit s n d rest)
-
-def drive (c : Config) : Nat → List Nat → Env → AnfExp → Nat → K → Option Trace
-  | 0, _, _, _, _, _ => none
-  | b+1, path, s, e, n, k =>
-    match e with
-    | .ret a => (atom s a).bind (k n)
-    | .letVal x rhs body => do
-      let r ← action c.ds s rhs
-      emitAction c (drive c b) path n (fun m v => drive c b path ((x,v)::s) body m k) r
-    | .tailCall f args => do
-      let xs ← atoms s args
-      emitAction c (drive c b) path n k (.call 0 f xs)
-    | .cases x alts d => do
-      match ← atom s (.var x) with
-      | .ref i =>
-        let arms ← driveArms (fun s e n => drive c b path s e n k) s n d alts
-        return .casesRef i arms
-      | v =>
-        let (s', body) ← selectStatic s v d alts
-        drive c b path s' body n k
-    | .ifScalar a yes no => do
-      let v ← atom s a
-      return .branch v (← drive c b path s yes n k) (← drive c b path s no n k)
-    | _ => none
-
-def summarize (c : Config) (budget : Nat) (w : Key) : Option Trace := do
-  let i := c.index w
-  let d ← c.ds[i]?
-  let args := c.formals w
-  if args.length != d.params.length || !inScopeArgs w.arity args then none else
-    drive c budget [i] (bind [] (d.params.map Prod.fst) args) d.body w.arity
-      (fun _ v => some (.ret v))
-
-/-! Replay invariants. -/
 
 private theorem bind_val (ρ : Store) (s : Env) (ps : List Nat) (xs : List Sym) :
     Env.val ρ (bind s ps xs) =
@@ -402,127 +224,6 @@ private theorem arm_val (ρ : Store) {s s' : Env} {v : Sym} {d : Option AnfExp}
       · exact ih h
     | pap => cases sc <;> exact ih h
 
-private def primVal (op : AnfPrimOp) : PureVal → PureVal → Option PureVal
-  | .scalar a, .scalar b => some (.scalar (evalAnfPrim op a b))
-  | _, _ => none
-
-private def invoke (ds : List AnfFunDecl) (f fuel : Nat) (vs : List PureVal) :=
-  evalPureModule fuel ⟨ds,f⟩ vs
-
-private def Action.run (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat) : Action → Option PureVal
-  | .numeric op xs => (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ)))
-  | .pure x => some (x.val ρ)
-  | .prim op x y => primVal op (x.val ρ) (y.val ρ)
-  | .call cost f xs => invoke ds f (fuel - cost) (xs.map (Sym.val ρ))
-
-private theorem foldPrim_val (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat)
-    (op : AnfPrimOp) (x y : Sym) :
-    Action.run ρ ds fuel (foldPrim op x y) = primVal op (x.val ρ) (y.val ρ) := by
-  cases x <;> cases y <;> try rfl
-  rw [foldPrim]; split <;> rfl
-
-private theorem foldNumeric_val (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat)
-    (op : NumOp) (xs : List Sym) :
-    (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))) =
-      (foldNumeric op xs).run ρ ds fuel ∧ (foldNumeric op xs).cost ≤ 2 := by
-  unfold foldNumeric Action.run
-  generalize hE : (RuntimeOp.numeric op).evalPure = E
-  cases xs with
-  | nil => simp [hE, Action.cost]
-  | cons x tl =>
-    cases tl with
-    | nil => simp [hE, Action.cost]
-    | cons y tl2 =>
-      cases tl2 with
-      | cons _ _ => simp [hE, Action.cost]
-      | nil =>
-        cases x <;> try (simp [hE, Action.cost]; done)
-        cases y <;> try (simp [hE, Action.cost]; done)
-        rename_i a b
-        by_cases hab : (a < 2^62 && b < 2^62) = true
-        · simp only [hab, ↓reduceIte, List.map, Sym.val]
-          cases hz : E (some [.scalar a, .scalar b]) with
-          | none => simp [hE, hz, Sym.val, Action.cost]
-          | some v =>
-            cases v with
-            | scalar z =>
-              by_cases hzb : z < 2^62
-              · simp [hzb, Sym.val, Action.cost]
-              · simp [hzb, hE, hz, Sym.val, Action.cost]
-            | ctor _ _ | pap _ _ _ | array _ =>
-              simp [hE, hz, Sym.val, Action.cost]
-        · simp [hab, hE, Action.cost]
-
-private theorem apply_exact (ds : List AnfFunDecl) (f ar : Nat)
-    (cs vs : List PureVal) (d : AnfFunDecl)
-    (hd : ds[f]? = some d) (hl : (cs ++ vs).length = ar) (hp : d.params.length = ar)
-    (fuel : Nat) :
-    evalPureApply fuel ds (.pap f ar cs) vs =
-      invoke ds f (fuel - 1) (cs ++ vs) := by
-  cases fuel with
-  | zero => simp [invoke, evalPureModule, hd, evalPureExp, evalPureApply]
-  | succ fuel =>
-    subst ar
-    simp only [evalPureApply, Nat.lt_irrefl, ite_false, hd, hp, bne_self_eq_false,
-      Bool.false_eq_true, List.take_length, List.drop_length, List.isEmpty_nil,
-      invoke, evalPureModule, beq_self_eq_true, ite_true, Nat.add_sub_cancel]
-    cases evalPureExp fuel ds (PureEnv.bindMany [] (d.params.map Prod.fst) (cs ++ vs)) [] d.body <;> rfl
-
-private theorem action_val (ρ : Store) (ds : List AnfFunDecl) (s : Env)
-    (rhs : AnfRhs) (r : Action) (fuel : Nat) (h : action ds s rhs = some r) :
-    evalPureRhs (fuel+1) ds (Env.val ρ s) rhs = r.run ρ ds (fuel+1) ∧
-    r.cost ≤ 2 := by
-  cases rhs <;> simp only [action, Bind.bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
-    pure, Option.some.injEq] at h
-  all_goals try contradiction
-  case runtimeCall kind args =>
-    cases kind <;> try contradiction
-    simp only [Option.bind_eq_some_iff, Option.some.injEq] at h
-    obtain ⟨xs,hx,rfl⟩ := h
-    simp only [evalPureRhs, atoms_val, hx, Option.map_some]
-    exact foldNumeric_val ρ ds (fuel+1) _ xs
-  case atom =>
-    obtain ⟨x,hx,rfl⟩ := h
-    simp [evalPureRhs, atom_val, hx, Action.run, Action.cost]
-  case prim op a b =>
-    obtain ⟨x,hx,y,hy,rfl⟩ := h
-    simp only [evalPureRhs, atom_val, hx, hy, Option.map_some, foldPrim_val]
-    constructor
-    · cases x.val ρ <;> cases y.val ρ <;> rfl
-    · cases x <;> cases y <;> try exact Nat.zero_le 2
-      rw [foldPrim]; split <;> exact Nat.zero_le 2
-  case ctorBox | mkPap =>
-    obtain ⟨xs,hx,rfl⟩ := h
-    simp [evalPureRhs, atoms_val, hx, Action.run, Action.cost, Sym.val, symVals_map]
-  case directCall f args =>
-    obtain ⟨xs,hx,rfl⟩ := h
-    simp only [evalPureRhs, atoms_val, hx, Option.map_some, Action.run, invoke,
-      evalPureModule, Action.cost, Nat.add_sub_cancel]
-    cases ds[f]? <;> exact ⟨rfl, by decide⟩
-  case projField i j =>
-    obtain ⟨x,hx,h⟩ := h
-    cases x <;> try contradiction
-    simp only [Option.bind_eq_some_iff, Option.some.injEq] at h
-    obtain ⟨y,hy,rfl⟩ := h
-    have eq := atom_val ρ s (.var i)
-    rw [evalPureAtom, hx] at eq
-    rw [evalPureRhs, eq]
-    simp [Sym.val, symVals_map, List.getElem?_map, hy, Action.run, Action.cost]
-  case applyN a args =>
-    obtain ⟨x,hx,h⟩ := h
-    cases x <;> try contradiction
-    rename_i f ar cs
-    simp only [Option.bind_eq_some_iff] at h
-    obtain ⟨vs,hv,d,hd,h⟩ := h
-    split at h <;> try contradiction
-    next ht =>
-      cases h
-      simp only [Bool.and_eq_true, beq_iff_eq] at ht
-      simp only [evalPureRhs, atom_val, atoms_val, hx, hv, Option.map_some, Sym.val,
-        symVals_map, Action.run, List.map_append]
-      exact ⟨apply_exact ds f ar _ _ d hd (by simpa only [List.length_append,
-        List.length_map] using ht.1) ht.2 fuel, by simp [Action.cost]⟩
-
 private def Ext (ρ : Store) (n : Nat) (σ : Store) := ∀ i, i < n → σ i = ρ i
 private def Stable (ρ : Store) (n : Nat) (s : Env) :=
   ∀ σ, Ext ρ n σ → Env.val σ s = Env.val ρ s
@@ -547,159 +248,9 @@ private theorem stable_params {ρ : Store} {n : Nat} (ps : List Nat) (xs : List 
   rw [bind_val, bind_val, stable_args he xs hs]
   rfl
 
-private theorem edge_ok {c : Config} {f : Nat} {xs vs : List Sym} {w : Key}
-    (h : edge c f xs = some (w,vs)) (ρ : Store) :
-    c.allowed w = true ∧ c.index w = f ∧ (vs.map (Sym.val ρ)).length = w.arity ∧
-    (c.formals w).map (Sym.val (store (vs.map (Sym.val ρ)))) = xs.map (Sym.val ρ) := by
-  simp only [edge, Bind.bind, Option.bind_eq_some_iff] at h
-  obtain ⟨⟨u,as⟩,_,h⟩ := h
-  dsimp only at h
-  split at h <;> try contradiction
-  next hv =>
-    cases h
-    simp only [Bool.and_eq_true, beq_iff_eq] at hv
-    refine ⟨hv.1.1.1, hv.1.1.2, by simpa using hv.1.2, ?_⟩
-    rw [← hv.2, List.map_map]
-    exact List.map_congr_left fun x _ => (subst_val ρ vs x).symm
-
-/-! A trace can be interpreted under an arbitrary relation for residual calls.
-The two directions have different fuel bounds. One source step suffices to
-descend a call edge. Three units per replay step cover even saturated applyN. -/
-
-abbrev Oracle := Key → List PureVal → PureVal → Prop
-private def thenVal (o : Option PureVal) (k : PureVal → Prop) : Prop :=
-  match o with | none => False | some v => k v
-
 private def putFields : Store → Nat → List PureVal → Store
   | ρ, _, [] => ρ
   | ρ, n, v :: vs => putFields (put ρ n v) (n+1) vs
-
-mutual
-private def Trace.run (calls : Oracle) (result : PureVal) :
-    Trace → Nat → Store → Prop
-  | .ret x, _, ρ => x.val ρ = result
-  | .numeric op xs t, n, ρ => thenVal ((RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))))
-      (fun v => t.run calls result (n+1) (put ρ n v))
-  | .prim op a b t, n, ρ => thenVal (primVal op (a.val ρ) (b.val ρ))
-      (fun v => t.run calls result (n+1) (put ρ n v))
-  | .call w xs t, n, ρ => ∃ v, calls w (xs.map (Sym.val ρ)) v ∧
-      t.run calls result (n+1) (put ρ n v)
-  | .branch x yes no, n, ρ =>
-    match x.val ρ with
-    | .scalar u => if u != 0 then yes.run calls result n ρ else no.run calls result n ρ
-    | _ => False
-  | .casesRef i arms, n, ρ => arms.run calls result (ρ i) n ρ
-
-private def TraceArms.run (calls : Oracle) (result : PureVal) (v : PureVal) (n : Nat)
-    (ρ : Store) : TraceArms → Prop
-  | .miss => False
-  | .otherwise t => t.run calls result n ρ
-  | .arm tag sc arity t rest =>
-    match sc, v with
-    | true, .scalar u =>
-      if u == tag.toUInt64 && arity == 0 then t.run calls result n ρ
-      else rest.run calls result v n ρ
-    | false, .ctor c vs =>
-      if c == tag && arity == vs.length then
-        t.run calls result (n + arity) (putFields ρ n vs)
-      else rest.run calls result v n ρ
-    | _, _ => rest.run calls result v n ρ
-end
-
-private def Dir (fw : Bool) (p q : Prop) : Prop := if fw then p → q else q → p
-private def Enough (fw : Bool) (base b fuel : Nat) : Prop :=
-  if fw then fuel ≤ base else base + 3*b ≤ fuel
-
-private def Config.exec (c : Config) (w : Key) (args : List PureVal) (fuel : Nat) :=
-  invoke c.ds (c.index w) fuel ((c.formals w).map (Sym.val (store args)))
-
-private def CallsOk (c : Config) (fw : Bool) (base : Nat) (calls : Oracle) : Prop :=
-  ∀ w xs f v, c.allowed w = true → xs.length = w.arity →
-    (if fw then f < base else base ≤ f) →
-    Dir fw (c.exec w xs f = some v) (calls w xs v)
-
-private def KontOk (fw : Bool) (calls : Oracle) (result : PureVal)
-    (n : Nat) (ρ : Store) (k : K) (p : PureVal → Prop) :=
-  ∀ m σ x t, n ≤ m → Ext ρ n σ →
-    (∀ τ, Ext σ m τ → Sym.val τ x = Sym.val σ x) →
-    k m x = some t → Dir fw (p (x.val σ)) (t.run calls result m σ)
-
-private def Sim (c : Config) (fw : Bool) (base : Nat) (calls : Oracle)
-    (result : PureVal) (b : Nat) :=
-  ∀ path s e n k t fuel ρ p, drive c b path s e n k = some t →
-    Enough fw base b fuel → Stable ρ n s → KontOk fw calls result n ρ k p →
-    Dir fw (thenVal (evalPureExp fuel c.ds (Env.val ρ s) [] e) p)
-      (t.run calls result n ρ)
-
-private theorem kont_push {fw : Bool} {calls : Oracle} {result : PureVal}
-    {n : Nat} {ρ : Store} {k : K} {p : PureVal → Prop} {t : Trace}
-    (hk : KontOk fw calls result n ρ k p)
-    (ht : k (n+1) (.ref n) = some t) (v : PureVal) :
-    Dir fw (p v) (t.run calls result (n+1) (put ρ n v)) := by
-  have e : Ext ρ n (put ρ n v) := fun i hi => by simp [put, Nat.ne_of_lt hi]
-  have h := hk _ _ (.ref n) _ (Nat.le_succ n) e (fun τ he => he n (Nat.lt_succ_self n)) ht
-  simpa [Sym.val, put] using h
-
-private theorem action_sim {c : Config} {fw : Bool} {base b : Nat} {calls : Oracle}
-    {result : PureVal} (hc : CallsOk c fw base calls) (ih : Sim c fw base calls result b)
-    (path : List Nat) (n : Nat) (k : K) (r : Action) (t : Trace)
-    (fuel : Nat) (ρ : Store) (p : PureVal → Prop)
-    (h : emitAction c (drive c b) path n k r = some t)
-    (hf : if fw then fuel < base else base + 3*b + r.cost ≤ fuel)
-    (hs : ∀ σ, Ext ρ n σ → r.run σ c.ds fuel = r.run ρ c.ds fuel)
-    (hk : KontOk fw calls result n ρ k p) :
-    Dir fw (thenVal (r.run ρ c.ds fuel) p) (t.run calls result n ρ) := by
-  cases r with
-  | pure v =>
-    exact hk n ρ v t (Nat.le_refl _) (fun _ _ => rfl)
-      (fun σ he => Option.some.inj (hs σ he)) h
-  | numeric op xs =>
-    obtain ⟨u,hu,rfl⟩ := Option.map_eq_some_iff.mp h
-    rw [Action.run, Trace.run]
-    cases (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))) with
-    | none => cases fw <;> simp [thenVal, Dir]
-    | some x => exact kont_push hk hu x
-  | prim op a v =>
-    obtain ⟨u,hu,rfl⟩ := Option.map_eq_some_iff.mp h
-    rw [Action.run, Trace.run]
-    cases primVal op (a.val ρ) (v.val ρ) with
-    | none => cases fw <;> simp [thenVal, Dir]
-    | some x => exact kont_push hk hu x
-  | call cost f xs =>
-    simp only [emitAction, Bind.bind, Option.bind_eq_some_iff] at h
-    obtain ⟨d,hd,h⟩ := h
-    split at h <;> try contradiction
-    next hl =>
-      have heq : d.params.length = xs.length := by simpa using hl
-      split at h
-      · next hin =>
-        simp only [Bool.and_eq_true] at hin
-        have hsc := hin.2
-        have hh := ih _ _ _ _ _ _ (fuel-cost) ρ p h
-          (by cases fw <;> simp [Enough, Action.cost] at hf ⊢ <;> omega)
-          (stable_params _ _ hsc) hk
-        rw [bind_val] at hh
-        simpa only [Action.run, invoke, evalPureModule, hd, List.length_map,
-          heq, beq_self_eq_true, ite_true, Env.val, List.map_nil] using hh
-      · simp only [Option.bind_eq_some_iff] at h
-        obtain ⟨⟨w,vs⟩, hw, u, hu, ht⟩ := h
-        cases ht
-        obtain ⟨ok,hi,ha,hx⟩ := edge_ok hw ρ
-        have step (v : PureVal) := hc w _ (fuel-cost) v ok ha
-          (by cases fw <;> simp [Action.cost] at hf ⊢ <;> omega)
-        simp only [Config.exec, hi, hx] at step
-        have cont := kont_push hk hu
-        rw [Action.run, Trace.run]
-        cases fw
-        · rintro ⟨v,hv,hk'⟩
-          rw [show invoke c.ds f (fuel-cost) (xs.map (Sym.val ρ)) = some v from step v hv]
-          exact cont v hk'
-        · intro hp
-          cases eq : invoke c.ds f (fuel-cost) (xs.map (Sym.val ρ)) with
-          | none => rw [eq] at hp; exact False.elim hp
-          | some v =>
-            rw [eq] at hp
-            exact ⟨v, step v eq, cont v hp⟩
 
 private theorem atom_stable {ρ : Store} {n : Nat} {s : Env} {a : AnfAtom} {v : Sym}
     (hs : Stable ρ n s) (ha : atom s a = some v) (σ : Store) (he : Ext ρ n σ) :
@@ -708,15 +259,6 @@ private theorem atom_stable {ρ : Store} {n : Nat} {s : Env} {a : AnfAtom} {v : 
   rw [hs σ he, atom_val, ha] at h
   exact Option.some.inj h.symm
 
-private theorem extend_k {n m : Nat} {ρ σ : Store} {fw : Bool} {calls : Oracle}
-    {result : PureVal} {k : K} {p : PureVal → Prop} (hm : n ≤ m) (he : Ext ρ n σ)
-    (hk : KontOk fw calls result n ρ k p) : KontOk fw calls result m σ k p := by
-  intro l τ v t hl ht
-  exact hk _ _ v t (Nat.le_trans hm hl)
-    (fun i hi => (ht i (Nat.lt_of_lt_of_le hi hm)).trans (he i hi))
-
-/-- Each field occupies the next trace slot. Older bindings and the
-    continuation remain valid even when an arm shadows a source variable. -/
 private theorem fields_ok {ρ : Store} {n : Nat} {s : Env} (hs : Stable ρ n s)
     (ps : List Nat) (vs : List PureVal) (hl : ps.length = vs.length) :
     Ext ρ n (putFields ρ n vs) ∧
@@ -746,416 +288,1867 @@ private theorem fields_ok {ρ : Store} {n : Nat} {s : Env} (hs : Stable ρ n s)
       rw [List.length_cons, show n + (ps.length + 1) = n + 1 + ps.length by omega]
       exact ⟨fun i hi => (he' i (by omega)).trans (he i hi), hst, hval⟩
 
-private def evalArms (fuel : Nat) (ds : List AnfFunDecl) (env : PureEnv) (v : PureVal)
-    (alts : List AnfAlt) (d : Option AnfExp) : Option PureVal :=
-  match findMatchingPureAlt v alts with
-  | some (ps,vs,e) => evalPureExp fuel ds (env.bindMany ps vs) [] e
-  | none => match d with
-    | some e => evalPureExp fuel ds env [] e
-    | none => none
-
-private theorem arms_sim {c : Config} {fw : Bool} {base b fuel : Nat} {calls : Oracle}
-    {result : PureVal} (ih : Sim c fw base calls result b) (hf : Enough fw base b fuel)
-    {ρ : Store} {n : Nat} {s : Env} (hs : Stable ρ n s)
-    {k : K} {p : PureVal → Prop} (hk : KontOk fw calls result n ρ k p)
-    (v : PureVal) {path : List Nat} {alts : List AnfAlt} {d : Option AnfExp} {ts : TraceArms}
-    (ha : driveArms (fun s e n => drive c b path s e n k) s n d alts = some ts) :
-    Dir fw (thenVal (evalArms fuel c.ds (Env.val ρ s) v alts d) p)
-      (ts.run calls result v n ρ) := by
-  induction alts generalizing ts with
-  | nil =>
-    cases d with
-    | none =>
-      cases ha
-      cases fw <;> simp [Dir, evalArms, findMatchingPureAlt, thenVal, TraceArms.run]
-    | some e =>
-      obtain ⟨t,ht,rfl⟩ := Option.map_eq_some_iff.mp ha
-      exact ih _ _ _ _ _ _ _ _ _ ht hf hs hk
-  | cons a alts tail =>
-    obtain ⟨tag,sc,ps,e⟩ := a
-    simp only [driveArms, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ha
-    obtain ⟨body,hb,rest,hr,rfl⟩ := ha
-    have ht := tail hr
-    unfold evalArms at ht ⊢
-    rw [TraceArms.run.eq_def]
-    cases sc <;> cases v <;> try exact ht
-    · rename_i t vs
-      by_cases h : (t == tag && ps.length == vs.length) = true
-      · simp only [findMatchingPureAlt, h, ite_true]
-        obtain ⟨he,hst,hval⟩ := fields_ok hs ps vs (beq_iff_eq.mp (Bool.and_eq_true _ _ |>.mp h).2)
-        have step := ih _ _ _ _ _ _ _ _ _ hb hf hst (extend_k (Nat.le_add_right ..) he hk)
-        rw [hval] at step
-        exact step
-      · simpa only [findMatchingPureAlt, h, Bool.false_eq_true, ite_false] using ht
-    · rename_i u
-      have hempty : (ps.length == 0) = ps.isEmpty := by cases ps <;> rfl
-      by_cases h : (u == tag.toUInt64 && ps.isEmpty) = true
-      · simp only [findMatchingPureAlt, hempty, h, ite_true]
-        have he := List.isEmpty_iff.mp (Bool.and_eq_true _ _ |>.mp h).2
-        subst ps
-        exact ih _ _ _ _ _ _ _ _ _ hb hf hs hk
-      · simpa only [findMatchingPureAlt, hempty, h, Bool.false_eq_true, ite_false] using ht
-
-private theorem drive_sim {c : Config} {fw : Bool} {base : Nat} {calls : Oracle}
-    (hc : CallsOk c fw base calls) (result : PureVal) (b : Nat) :
-    Sim c fw base calls result b := by
-  induction b with
-  | zero => intro _ _ _ _ _ _ _ _ _ h; cases h
-  | succ b ih =>
-    intro path s e n k t fuel ρ p h hf hs hk
-    cases fuel with
-    | zero =>
-      cases fw
-      · simp [Enough] at hf
-      · simp [Dir, evalPureExp, thenVal]
-    | succ fuel =>
-      have hf' : Enough fw base b fuel := by
-        cases fw <;> simp [Enough] at hf ⊢ <;> omega
-      cases e <;> rw [drive] at h <;> try contradiction
-      case ret a =>
-        obtain ⟨v,ha,ht⟩ := Option.bind_eq_some_iff.mp h
-        rw [evalPureExp, atom_val, ha]
-        exact hk n ρ v t (Nat.le_refl _) (fun _ _ => rfl) (atom_stable hs ha) ht
-      case letVal x rhs body =>
-        cases fuel with
-        | zero =>
-          cases fw
-          · simp [Enough] at hf; omega
-          · simp [Dir, evalPureExp, evalPureRhs, thenVal]
-        | succ fuel =>
-          simp only [Bind.bind, Option.bind_eq_some_iff] at h
-          obtain ⟨r,hr,ht⟩ := h
-          obtain ⟨ha,hcost⟩ := action_val ρ _ _ _ _ fuel hr
-          rw [evalPureExp, ha]
-          let q := fun v => thenVal (evalPureExp (fuel+1) c.ds
-            ((Env.val ρ s).bind x v) [] body) p
-          suffices Dir fw (thenVal (r.run ρ c.ds (fuel+1)) q) (t.run calls result n ρ) by
-            cases hrun : r.run ρ c.ds (fuel+1) <;> rw [hrun] at this <;> exact this
-          apply action_sim hc ih _ _ _ r _ _ _ q ht
-          · cases fw <;> simp [Enough] at hf ⊢ <;> omega
-          · intro σ he
-            rw [← (action_val σ _ _ _ _ fuel hr).1, hs σ he, ha]
-          · intro m σ v u hm he hv hu
-            have hs' : Stable σ m ((x,v)::s) := by
-              intro τ hτ
-              have hσ : Ext ρ n τ := fun i hi =>
-                (hτ i (Nat.lt_of_lt_of_le hi hm)).trans (he i hi)
-              change (x,Sym.val τ v) :: Env.val τ s = (x,Sym.val σ v) :: Env.val σ s
-              rw [hs τ hσ, hs σ he, hv τ hτ]
-            have hd := ih path _ body _ _ _ _ _ _ hu hf' hs' (extend_k hm he hk)
-            rw [show Env.val σ ((x,v)::s) = (Env.val ρ s).bind x (Sym.val σ v)
-              by rw [← hs σ he]; rfl] at hd
-            exact hd
-      case tailCall f args =>
-        simp only [Bind.bind, Option.bind_eq_some_iff] at h
-        obtain ⟨xs,hx,ht⟩ := h
-        have he (σ : Store) :
-            evalPureExp (fuel+1) c.ds (Env.val σ s) [] (.tailCall f args) =
-              Action.run σ c.ds fuel (.call 0 f xs) := by
-          simp only [evalPureExp, atoms_val, hx, Option.map_some, Action.run, Nat.sub_zero,
-            invoke, evalPureModule]
-          cases c.ds[f]? <;> rfl
-        rw [he]
-        apply action_sim hc ih _ _ _ _ _ _ _ _ ht _ _ hk
-        · cases fw <;> simp [Enough, Action.cost] at hf ⊢ <;> omega
-        · intro σ hσ
-          rw [← he, hs σ hσ, he]
-      case ifScalar a yes no =>
-        simp only [Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at h
-        obtain ⟨v,ha,y,hy,z,hz,rfl⟩ := h
-        rw [evalPureExp, atom_val, ha, Option.map_some, Trace.run]
-        cases v.val ρ <;> try (solve | cases fw <;> simp [thenVal, Dir])
-        dsimp only
-        split
-        · exact ih _ _ _ _ _ _ _ _ _ hy hf' hs hk
-        · exact ih _ _ _ _ _ _ _ _ _ hz hf' hs hk
-      case cases x alts d =>
-        simp only [Bind.bind, Option.bind_eq_some_iff] at h
-        obtain ⟨v,hv,h⟩ := h
-        have eq := atom_val ρ s (.var x)
-        rw [evalPureAtom, hv, Option.map_some] at eq
-        split at h
-        · next i =>
-          simp only [Option.bind_eq_some_iff, pure, Option.some.injEq] at h
-          obtain ⟨ts,ha,rfl⟩ := h
-          simp only [evalPureExp.eq_def (fuel+1), eq, Sym.val, Trace.run]
-          exact arms_sim ih hf' hs hk (ρ i) ha
-        · next hknown =>
-          obtain ⟨⟨s',body⟩,ha,ht⟩ := Option.bind_eq_some_iff.mp h
-          have he := arm_val ρ hknown ha
-          have hs' : Stable ρ n s' := by
-            intro σ hσ
-            have he' := arm_val σ hknown ha
-            rw [hs σ hσ, atom_stable hs hv σ hσ, he] at he'
-            exact (Prod.mk.inj (Option.some.inj he')).1.symm
-          have hev : evalPureExp (fuel+1) c.ds (Env.val ρ s) [] (.cases x alts d) =
-              (selectPure (Env.val ρ s) (v.val ρ) alts d).bind
-                (fun (env,e) => evalPureExp fuel c.ds env [] e) := by
-            simp only [evalPureExp.eq_def (fuel+1), eq, selectPure]
-            cases findMatchingPureAlt (v.val ρ) alts <;> cases d <;> rfl
-          rw [hev, he]
-          exact ih _ _ _ _ _ _ _ _ _ ht hf' hs' hk
-
-private theorem summary_sim {c : Config} {fw : Bool} {base b : Nat} {calls : Oracle}
-    {w : Key} {t : Trace} (hc : CallsOk c fw base calls) (ht : summarize c b w = some t)
-    (fuel : Nat) (args : List PureVal) (result : PureVal) (hf : Enough fw base b fuel) :
-    Dir fw (c.exec w args fuel = some result) (t.run calls result w.arity (store args)) := by
-  simp only [summarize, Bind.bind, Option.bind_eq_some_iff] at ht
-  obtain ⟨d,hd,h⟩ := ht
-  split at h <;> try contradiction
-  next ok =>
-    simp at ok
-    have hk : KontOk fw calls result w.arity (store args) (fun _ v => some (.ret v))
-        (· = result) := by
-      intro m σ x t _ _ _ he
-      cases he
-      cases fw <;> simp [Dir, Trace.run]
-    have hh := drive_sim hc result b _ _ _ _ _ _ _ _ _ h hf
-      (stable_params _ _ ok.2) hk
-    rw [bind_val] at hh
-    simp only [Config.exec, invoke, evalPureModule, hd, List.length_map, ok.1,
-      beq_self_eq_true, ite_true]
-    rw [show Env.val (store args) [] = [] from rfl] at hh
-    cases hv : evalPureExp fuel c.ds _ [] d.body <;>
-      rw [hv] at hh <;> simpa only [thenVal, Option.some.injEq, reduceCtorEq] using hh
-
-private def Paired (c d : Config) (b : Nat) : Prop :=
-  (∀ w, c.allowed w = d.allowed w) ∧
-  ∀ w, c.allowed w = true → ∃ t, summarize c b w = some t ∧ summarize d b w = some t
-
-private theorem transfer {c d : Config} {b : Nat} (hp : Paired c d b)
-    (fuel : Nat) (w : Key) (xs : List PureVal) (v : PureVal) (hw : c.allowed w = true)
-    (hr : c.exec w xs fuel = some v) :
-    ∀ f, 3*b*fuel ≤ f → d.exec w xs f = some v := by
-  induction fuel using Nat.strongRecOn generalizing w xs v with
-  | ind fuel ih =>
-    cases fuel with
-    | zero =>
-      simp only [Config.exec, invoke, evalPureModule] at hr
-      split at hr <;> try contradiction
-      split at hr <;> simp [evalPureExp] at hr
-    | succ fuel =>
-      let oracle : Oracle := fun key args val =>
-        ∀ f, 3*b*fuel ≤ f → d.exec key args f = some val
-      have left : CallsOk c true (fuel+1) oracle := by
-        intro k args g val ha _ hg h
-        exact fun f hf => ih g hg k args val ha h f
-          (Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_of_lt_succ hg)) hf)
-      have right : CallsOk d false (3*b*fuel) oracle := by
-        intro k args g val _ _ hg h
-        exact h g hg
-      obtain ⟨t,ht,hu⟩ := hp.2 w hw
-      have runs := summary_sim left ht _ xs v (Nat.le_refl _) hr
-      intro f hf
-      rw [Nat.mul_succ] at hf
-      exact summary_sim right hu f xs v hf runs
+private theorem inputs_val (xs : List PureVal) :
+    (inputs xs.length).map (Sym.val (store xs)) = xs := by
+  apply List.ext_getElem
+  · simp [inputs]
+  · intro i hi hj
+    simp [inputs, Sym.val, store, hj]
 
 structure Limits where
-  budget : Nat := 32
+  budget : Nat := 256
   depth : Nat := 3
   inlineDepth : Nat := 4
-  maxWorkers : Nat := 64
+  maxWorkers : Nat := 384
   deriving Inhabited
 
-def source (m : AnfModule) (l : Limits) (ws : List Key) : Config :=
-  { ds := m.funcs, allowed := ws.contains, depth := l.depth, inlineDepth := l.inlineDepth }
-/-- Slots also include untouched declarations in a partially optimized
-    module. Only workers in the replayed set may be called from its traces. -/
-private def targetAt (m : AnfModule) (slots ws : List Key) : Config :=
-  { ds := m.funcs, workers := some slots, allowed := ws.contains }
+open CallArity
+open Inline (World)
 
-def target (m : AnfModule) (ws : List Key) : Config := targetAt m ws ws
+variable {n m i : Nat} {ρ : Store} {σ τ : PureEnv} {ds os : Table} {js ks : Stack}
+  {s : Env} {slots : Vars}
 
-def matchesTrace (a b : Option Trace) : Bool :=
-  match a, b with
-  | some x, some y => x == y
-  | _, _ => false
+def Below (n : Nat) (σ τ : PureEnv) := ∀ i, i < n → τ.lookup? i = σ.lookup? i
+def Live (slots : Vars) (n : Nat) (ρ : Store) (σ : PureEnv) :=
+  ∀ i ∈ slots, i < n ∧ σ.lookup? i = some (ρ i)
 
-private def checkWorkers (m out : AnfModule) (slots ws : List Key) (l : Limits) : Bool :=
-  out.funcs.length == slots.length &&
-  ws.all fun w => matchesTrace (summarize (source m l ws) l.budget w)
-    (summarize (targetAt out slots ws) l.budget w)
+theorem Live.extend (h : Live slots n ρ σ) (le : n ≤ m) (he : Below n σ τ) :
+    Live slots m ρ τ := by
+  intro i hi
+  obtain ⟨lt,eq⟩ := h i hi
+  exact ⟨Nat.lt_of_lt_of_le lt le,(he i lt).trans eq⟩
 
-/-- Replay the closed set of workers at their actual positions, including
-    every outgoing call. Both the entry and its arity must be accounted for. -/
-def checkAnfSpecializeAt (m out : AnfModule) (slots ws : List Key) (l : Limits := {}) : Bool :=
-  match m.funcs[m.entryFunc]? with
-  | none => false
+theorem Live.add (h : Live slots n ρ σ) (v : PureVal) :
+    Live (n::slots) (n+1) (put ρ n v) (σ.bind n v) := by
+  intro i hi
+  by_cases he : i = n
+  · subst i; simp [lookup,put]
+  · obtain ⟨lt,eq⟩ := h i (by simpa [he] using hi)
+    simp [lookup,put,eq,he,Ne.symm he]; omega
+
+theorem Below.trans {υ : PureEnv} (h : Below n σ τ) (k : Below m τ υ) (le : n ≤ m) :
+    Below n σ υ := fun i hi => (k i (Nat.lt_of_lt_of_le hi le)).trans (h i hi)
+
+theorem Below.add (h : Below n σ τ) (le : n ≤ m) (v : PureVal) :
+    Below n σ (τ.bind m v) := by
+  intro i hi
+  rw [lookup,ite_eq_right (by omega),h i hi]
+
+abbrev Wrap := AnfExp → AnfExp
+
+def Wraps (w : Wrap) (σ τ : PureEnv) :=
+  ∀ (ds : Table) (ks : Stack) (e : AnfExp) (i : Nat) (a : Run),
+    Rel i a (E ds τ ks e) → Rel i a (E ds σ ks (w e))
+
+theorem wrapLet {w : Wrap} {r : AnfRhs} {v : PureVal}
+    (h : Wraps w σ τ) (x : Nat) (hv : ∀ ds i, evalPureRhs (i+1) ds τ r = some v) :
+    Wraps (fun e => w (.letVal x r e)) σ (τ.bind x v) := by
+  intro ds ks e i a run
+  apply h
+  rw [eLet,show R ds τ r = later (now (some v)) by funext k; cases k; rfl; exact hv _ _]
+  apply Rel.right
+  exact (Inline.gated (v := v) (p := fun z => E ds (τ.bind x z) ks e) run.symm rfl).symm
+
+/-- Reify only at a physical use. Intermediate symbolic objects need no
+    slot, including a PAP immediately followed by further arguments. -/
+structure Emit (slots : Vars) (n : Nat) (xs : List Sym) where
+  args : List AnfAtom
+  next : Nat
+  wrap : Wrap
+  le : n ≤ next
+  ok : ∀ {ρ σ}, Live slots n ρ σ → ∃ τ, Below n σ τ ∧ Wraps wrap σ τ ∧
+    ∀ υ, Below next τ υ → evalPureAtoms υ args = some (xs.map (Sym.val ρ))
+
+variable {xs ys : List Sym} {x : Sym}
+
+def emitOne (a : AnfAtom) (ha : ∀ {ρ σ}, Live slots n ρ σ → evalPureAtom σ a = some (x.val ρ)) :
+    Emit slots n [x] :=
+  ⟨[a],n,id,Nat.le_refl _,by
+    intro ρ σ h
+    refine ⟨σ,fun _ _ => rfl,fun _ _ _ _ _ r => r,?_⟩
+    intro υ he; rw [evalPureAtoms,ha (h.extend (Nat.le_refl _) he),evalPureAtoms]; rfl⟩
+
+def emitObj (a : Emit slots n xs) (r : AnfRhs)
+    (hr : ∀ {ρ τ}, evalPureAtoms τ a.args = some (xs.map (Sym.val ρ)) →
+      ∀ ds i, evalPureRhs (i+1) ds τ r = some (x.val ρ)) : Emit slots n [x] :=
+  ⟨[.var a.next],a.next+1,fun e => a.wrap (.letVal a.next r e),by have := a.le; omega,by
+    intro ρ σ h
+    obtain ⟨τ,ht,hw,ha⟩ := a.ok h
+    refine ⟨_,ht.add a.le _,wrapLet hw a.next (hr (ha _ (fun _ _ => rfl))),?_⟩
+    intro υ he
+    simp only [evalPureAtoms,evalPureAtom,he a.next (by omega),lookup,ite_true]; rfl⟩
+
+def emitCons (a : Emit slots n [x]) (b : Emit slots a.next xs) : Emit slots n (x::xs) :=
+  ⟨a.args ++ b.args,b.next,a.wrap ∘ b.wrap,Nat.le_trans a.le b.le,by
+    intro ρ σ h
+    obtain ⟨τ,ht,hw,ha⟩ := a.ok h
+    obtain ⟨υ,hu,hv,hb⟩ := b.ok (h.extend a.le ht)
+    refine ⟨υ,ht.trans hu a.le,fun ds ks e i u r => hw ds ks _ i u (hv ds ks e i u r),?_⟩
+    intro z hz
+    have h1 := ha z (hu.trans hz b.le)
+    have h2 := hb z hz
+    have app {as bs : List AnfAtom} {vs ws : List PureVal}
+        (h : evalPureAtoms z as = some vs) (g : evalPureAtoms z bs = some ws) :
+        evalPureAtoms z (as ++ bs) = some (vs ++ ws) := by
+      induction as generalizing vs with
+      | nil => cases h; exact g
+      | cons a as ih =>
+        rw [evalPureAtoms] at h
+        split at h <;> try contradiction
+        next hx hy => cases h; rw [List.cons_append,evalPureAtoms,hx,ih hy]; rfl
+    exact app h1 h2⟩
+
+mutual
+def materialize (openABI : Bool) (slots : Vars) (n : Nat) (x : Sym) :
+    Option (Emit slots n [x]) :=
+  match x with
+  | .ref i =>
+    if hi : i ∈ slots then some (emitOne (.var i) (fun h => (h i hi).2)) else none
+  | .lit v => some (emitOne (.scalar v) (fun _ => rfl))
+  | .box t fs => do
+    let a ← materializeArgs openABI slots n fs
+    return emitObj a (.ctorBox t a.args) (by
+      intro ρ τ h ds i; simp [evalPureRhs,h,Sym.val,symVals_map])
+  | .pap f ar cs => do
+    guard openABI
+    let a ← materializeArgs openABI slots n cs
+    return emitObj a (.mkPap f ar a.args) (by
+      intro ρ τ h ds i; simp [evalPureRhs,h,Sym.val,symVals_map])
+
+def materializeArgs (openABI : Bool) (slots : Vars) (n : Nat) (xs : List Sym) :
+    Option (Emit slots n xs) :=
+  match xs with
+  | [] => some ⟨[],n,id,Nat.le_refl _,fun {_ σ} _ =>
+      ⟨σ,fun _ _ => rfl,fun _ _ _ _ _ h => h,fun _ _ => rfl⟩⟩
+  | x::xs => do
+    let a ← materialize openABI slots n x
+    return emitCons a (← materializeArgs openABI slots a.next xs)
+end
+
+structure Names (s : Env) (slots : Vars) (n : Nat) (ps : Vars) where
+  name : Nat → Nat
+  next : Nat
+  wrap : Wrap
+  le : n ≤ next
+  ok : ∀ {ρ σ}, Live slots n ρ σ → ∃ τ, Below n σ τ ∧ Wraps wrap σ τ ∧
+    ∀ x ∈ ps, name x < next ∧ (Env.val ρ s).lookup? x = τ.lookup? (name x)
+
+def materializeVar (abi : Bool) (slots : Vars) (n : Nat) (v : Sym) :
+    Option (Emit slots n [v]) :=
+  match v with
+  | .lit z => some ⟨[.var n],n+1,.letVal n (.atom (.scalar z)),Nat.le_succ _,by
+      intro ρ σ _
+      refine ⟨σ.bind n (.scalar z),Below.add (fun _ _ => rfl) (Nat.le_refl _) _,
+        wrapLet (w := id) (r := .atom (.scalar z)) (fun _ _ _ _ _ h => h) n (fun _ _ => rfl),?_⟩
+      intro τ ht
+      simp only [evalPureAtoms,evalPureAtom,ht n (by omega),lookup,ite_true]; rfl⟩
+  | x => materialize abi slots n x
+
+def named (abi : Bool) (s : Env) (slots : Vars) (n : Nat) (ps : Vars) :
+    Option (Names s slots n ps) :=
+  match ps with
+  | [] => some ⟨id,n,id,Nat.le_refl _,by
+    intro ρ σ _
+    exact ⟨σ,fun _ _ => rfl,fun _ _ _ _ _ h => h,by simp⟩⟩
+  | x::ps => do
+    match hx : atom s (.var x) with
+    | none => none
+    | some v =>
+      let a ← materializeVar abi slots n v
+      let .var y :: _ := a.args | none
+      if hy : a.args = [.var y] ∧ y < a.next then
+        let b ← named abi s slots a.next ps
+        return ⟨fun z => if z = x then y else b.name z,b.next,a.wrap ∘ b.wrap,
+          Nat.le_trans a.le b.le,by
+          intro ρ σ h
+          obtain ⟨τ,ht,hw,ha⟩ := a.ok h
+          obtain ⟨υ,hu,hv,hb⟩ := b.ok (h.extend a.le ht)
+          refine ⟨υ,ht.trans hu a.le,fun ds ks e i u r => hw ds ks _ i u (hv ds ks e i u r),?_⟩
+          intro z hz
+          by_cases eq : z = x
+          · subst z
+            simp only [ite_true]
+            have he := atom_val ρ s (.var x)
+            rw [evalPureAtom,hx] at he
+            refine ⟨Nat.lt_of_lt_of_le hy.2 b.le,he.trans ?_⟩
+            have hi := ha υ hu
+            rw [hy.1,evalPureAtoms,evalPureAtom,evalPureAtoms] at hi
+            cases hlookup : υ.lookup? y <;> rw [hlookup] at hi <;> cases hi <;> rfl
+          · simp only [eq,ite_false]; exact hb z (by simpa [eq] using hz)⟩
+      else none
+
+structure Config where
+  ds : Table
+  abi : Bool
+  depth : Nat
+  layout : FieldLayout
+  choose : Key → Bool
+  recursive : Option Nat := none
+
+structure Frame where
+  id : Nat
+  ps : Vars
+  env : Env
+  body : AnfExp
+
+structure Cursor where
+  slots : Vars
+  next : Nat
+  labels : List Key := []
+  layout : FieldLayout := {}
+  frame : Option Frame := none
+
+def Cursor.bump (t : Cursor) (n : Nat) : Cursor := {t with next := n}
+
+def mark (out src : FieldLayout) (x y : Nat) : FieldLayout :=
+  match src.slots.lookup x with
+  | some (rep,read) => out.bind y rep read
+  | none => out
+
+def Cursor.add (t : Cursor) (l : FieldLayout) (x : Nat) : Cursor :=
+  ⟨t.next::t.slots,t.next+1,t.labels,mark t.layout l x t.next,t.frame⟩
+
+def Cursor.many (t : Cursor) (l : FieldLayout) : Vars → Cursor
+  | [] => t
+  | x::xs => (t.add l x).many l xs
+
+def Cursor.push (t : Cursor) (j : Key) := {t with labels := j::t.labels,frame := none}
+def Cursor.after (t u : Cursor) := {t with next := u.next,layout := u.layout}
+
+
+abbrev Index := Key → Nat
+def Key.actual (w : Key) (vs : List PureVal) := w.pattern.map (Sym.val (store vs))
+
+def Present (ds src : Table) :=
+  ∀ (f : Nat) (d : AnfFunDecl), ds[f]? = some d → src[f]? = some d
+
+def Oracle (c : Config) (src os : Table) (idx : Index) (i : Nat) (keys : List Key) :=
+  (c.abi = true → World src os i) ∧ Present c.ds src ∧
+  ∀ w ∈ keys, ∀ vs, w.arity = vs.length →
+    Rel i (later (C src w.fn (w.actual vs))) (later (C os (idx w) vs))
+
+variable {src : Table} {c : Config} {t : Cursor} {idx : Index} {keys more : List Key}
+theorem Oracle.down (h : Oracle c src os idx i keys) (le : m ≤ i) :
+    Oracle c src os idx m keys :=
+  ⟨fun a => (h.1 a).down le, h.2.1, fun w hw vs hv => (h.2.2 w hw vs hv).weaken le⟩
+theorem Oracle.left (h : Oracle c src os idx i (keys ++ more)) : Oracle c src os idx i keys :=
+  ⟨h.1,h.2.1,fun w hw => h.2.2 w (List.mem_append_left _ hw)⟩
+theorem Oracle.right (h : Oracle c src os idx i (keys ++ more)) : Oracle c src os idx i more :=
+  ⟨h.1,h.2.1,fun w hw => h.2.2 w (List.mem_append_right _ hw)⟩
+
+def Frames (t : Cursor) (ρ : Store) (js : Stack) :=
+  ∀ f, t.frame = some f → ∀ τ, Ext ρ t.next τ →
+    findJ js f.id = some ⟨f.id,f.ps,Env.val τ f.env,f.body⟩
+
+theorem Frames.extend {t' : Cursor} {τ : Store} (h : Frames t ρ js) (eq : t'.frame = t.frame)
+    (le : t.next ≤ t'.next) (he : Ext ρ t.next τ) : Frames t' τ js :=
+  fun f hf υ hv => h f (eq.symm.trans hf) _ (fun i hi => (hv i (by omega)).trans (he i hi))
+
+@[simp] theorem many_frame (t : Cursor) (l : FieldLayout) (ps : Vars) :
+    (t.many l ps).frame = t.frame := by
+  induction ps generalizing t with
+  | nil => rfl
+  | cons x ps ih => rw [Cursor.many,ih]; rfl
+
+def Jumps (_c : Config) (t : Cursor) (src os : Table) (i : Nat) (js ks : Stack) :=
+  ∀ us ws, Inline.Pin (t.labels.map Key.fn) js us → Inline.Pin (t.labels.map Key.fn) ks ws →
+    ∀ w ∈ t.labels, ∀ vs, w.arity = vs.length →
+      Rel i (later (J src us w.fn (w.actual vs))) (later (J os ws w.fn vs))
+
+structure Trace (c : Config) (t : Cursor) (s : Env) (e : AnfExp) where
+  out : Index → AnfExp
+  state : Cursor
+  keys : List Key
+  le : t.next ≤ state.next
+  ok : ∀ {src os idx i ρ σ js ks}, Oracle c src os idx i keys →
+    Live t.slots t.next ρ σ → Stable ρ t.next s → Frames t ρ js → Jumps c t src os i js ks →
+    Rel i (E src (Env.val ρ s) js e) (E os σ ks (out idx))
+
+def localRhs : AnfRhs → Bool
+  | .dispatch .. | .applyN .. | .directCall .. => false
+  | _ => true
+
+theorem sameRhs {r : AnfRhs} (h : localRhs r = true) :
+    Rel i (R ds σ r) (R os σ r) := by
+  cases r <;> try contradiction
+  all_goals
+    rw [peelR,peelR]
+    simp only [evalPureRhs.eq_def (_+1)]
+    exact (Rel.const _ _).both
+
+/-- A strict prefix can have several lets, e.g. the two parts of an
+    overapplication. Its continuation sees only the final result. -/
+structure Action (c : Config) (t : Cursor) (s : Env) (r : AnfRhs) where
+  next : Nat
+  keys : List Key
+  emit : Index → AnfExp → AnfExp
+  le : t.next ≤ next
+  ok : ∀ {src os idx i ρ σ ks} {p : Inline.Post} {body : AnfExp},
+    Oracle c src os idx i keys → Live t.slots t.next ρ σ →
+    (∀ v τ, Live (next::t.slots) (next+1) (put ρ next v) τ →
+      Rel i (p v) (E os τ ks body)) →
+    Rel i (seqR (R src (Env.val ρ s) r) p) (E os σ ks (emit idx body))
+
+def residual (c : Config) (t : Cursor) (s : Env) (r : AnfRhs) :
+    Option (Action c t s r) := do
+  let a ← named c.abi s t.slots t.next (reads r)
+  if h : localRhs r = true ∨ c.abi = true then
+    return ⟨a.next,[],fun _ e => a.wrap (.letVal a.next (Inline.renameRhs a.name r) e),
+      a.le,by
+      intro src os idx i ρ σ ks p body calls live k
+      obtain ⟨τ,ht,hw,ha⟩ := a.ok live
+      rw [Inline.renameEq a.name r (fun x hx => (ha x hx).2)]
+      apply hw
+      rw [eLet]
+      apply Rel.right
+      apply Rel.seq _ (fun v => k v _ ((live.extend a.le ht).add v))
+      rcases h with h | h
+      · exact sameRhs (by cases r <;> first | contradiction | rfl)
+      · exact (calls.1 h).1 _ _⟩
+  else none
+
+structure Edge (c : Config) (t : Cursor) (f : Nat) (xs : List Sym) where
+  next : Nat
+  wrap : Wrap
+  target : Index → Nat
+  args : List AnfAtom
+  keys : List Key
+  le : t.next ≤ next
+  ok : ∀ {src os idx i ρ σ}, Oracle c src os idx i keys → Live t.slots t.next ρ σ →
+    ∃ τ, Below t.next σ τ ∧ Wraps wrap σ τ ∧ ∀ υ, Below next τ υ →
+      Rel i (later (C src f (xs.map (Sym.val ρ))))
+        (R os υ (.directCall (target idx) args))
+
+/-- Give a flattened product argument the same scanned prefix and raw
+    suffix as a physical unpacked object. The call passes those words
+    separately. The pattern is the wrapper that recovers the logical order.
+    Raw constructor payloads stay opaque in 'known'. -/
+private def workerArgs (tail : Bool) (depth : Nat) (layout : FieldLayout) (xs : List Sym) :
+    List Sym × List Sym := Id.run do
+  -- Retain as many layers as fit the five user argument registers. A
+  -- growing tail edge beyond these registers would require a real call.
+  let (ps,vs) := ((List.range depth).reverse.findSome? fun k =>
+    let (ps,vs) := splitArgs false (k+1) 0 xs
+    if !tail || vs.length ≤ max 5 xs.length then some (ps,vs) else none).getD (inputs xs.length,xs)
+  let unchanged := (ps,vs)
+  if !ps.any (fun x => x matches .box ..) then return unchanged
+  let word := fun (i : Nat) =>
+    let k : Unpack.Kind := match vs[i]? with
+      | some (.lit _) => .tagged
+      | some (.ref x) => if layout.wide.contains x then .wide
+        else if layout.scalarParams.contains x then .tagged else .scanned
+      | _ => .scanned
+    (k, AnfAtom.var i)
+  let mut fields := []
+  for p in ps do
+    match p with
+    | .ref i =>
+      let (k,a) := word i
+      fields := Unpack.Field.leaf k a :: fields
+    | .box t fs =>
+      let mut words := []
+      for x in fs do
+        let .ref i := x | return unchanged
+        words := word i :: words
+      fields := Unpack.Field.product t words.reverse :: fields
+    | _ => return unchanged
+  let .ctorBox _ ord := unpackNestedProducts 0 fields.reverse | return unchanged
+  let ids := ord.filterMap fun a => match a with | .var i => some i | _ => none
+  let perm := (List.range vs.length).map fun i => Sym.ref (ids.idxOf i)
+  return (ps.map (Sym.subst perm),ids.filterMap fun i => vs[i]?)
+
+/-- A closure and its continuation often capture the same environment.
+Share identical dynamic words between them. The substitution equation at
+the call site checks that every repeated occurrence is reconstructed. -/
+private def openArgs (literals : Bool) (depth : Nat) (xs : List Sym) :=
+  let (ps,vs) := splitArgs literals depth 0 xs
+  if vs.length ≤ 1 || !(ps.any (fun x => x matches .pap .. | .box ..)) then (ps,vs) else
+  let words := vs.eraseDups
+  if words.length == vs.length then (ps,vs) else
+  let perm := vs.map fun x => Sym.ref (words.idxOf x)
+  (ps.map (Sym.subst perm),words)
+
+def edge (c : Config) (t : Cursor) (f : Nat) (xs : List Sym)
+    (tail : Bool := false) : Option (Edge c t f xs) := do
+  -- Generalize counters on a specialized back edge, keeping the
+  -- constructor shape without unrolling a fresh key for every literal.
+  let (ps,vs) := if c.abi then openArgs (c.recursive != some f) c.depth xs
+    else workerArgs tail c.depth t.layout xs
+  let w : Key := ⟨f,ps,vs.length⟩
+  if ha : c.abi = true ∧ (w = plain f xs.length ∨ c.choose w = false) then
+    let a ← materializeArgs true t.slots t.next xs
+    return ⟨a.next,a.wrap,fun _ => f,a.args,[],a.le,by
+      intro src os idx i ρ σ calls h
+      obtain ⟨τ,ht,hw,hv⟩ := a.ok h
+      refine ⟨τ,ht,hw,?_⟩
+      intro υ hu; rw [rDirect,eTail,hv υ hu]
+      exact (calls.1 ha.1).2 _ _⟩
+  if he : ps.map (Sym.subst vs) = xs then
+    let a ← materializeArgs c.abi t.slots t.next vs
+    return ⟨a.next,a.wrap,fun idx => idx w,a.args,[w],a.le,by
+      intro src os idx i ρ σ calls h
+      obtain ⟨τ,ht,hw,hv⟩ := a.ok h
+      refine ⟨τ,ht,hw,?_⟩
+      intro υ hu; rw [rDirect,eTail,hv υ hu]
+      have eq : w.actual (vs.map (Sym.val ρ)) = xs.map (Sym.val ρ) := by
+        rw [← he,List.map_map]
+        exact List.map_congr_left fun x _ => (subst_val ρ vs x).symm
+      rw [← eq]
+      exact calls.2.2 w (by simp) _ (by simp [w])⟩
+  else none
+
+def callAction {f : Nat} {r : AnfRhs} (a : Edge c t f xs)
+    (eq : ∀ src, Present c.ds src → ∀ ρ i z, Rel i (later (C src f (xs.map (Sym.val ρ)))) z →
+      Rel i (R src (Env.val ρ s) r) z) : Action c t s r :=
+  ⟨a.next,a.keys,fun idx e => a.wrap (.letVal a.next (.directCall (a.target idx) a.args) e),
+    a.le,by
+    intro src os idx i ρ σ ks p body calls live k
+    obtain ⟨τ,ht,hw,hv⟩ := a.ok calls live
+    apply hw
+    rw [eLet]
+    exact ((eq src calls.2.1 ρ i _ (hv τ (fun _ _ => rfl))).seq (fun v => k v _ ((live.extend a.le ht).add v))).right⟩
+
+theorem laterBoth (a : Run) (p : Inline.Post) :
+    later (seqR a p) = seqR (later a) (fun v => later (p v)) := by
+  funext i; cases i <;> rfl
+
+def overAction {f : Nat} {r : AnfRhs} (abi : c.abi = true)
+    (a : Edge c t f xs) (b : Emit t.slots a.next ys)
+    (eq : ∀ src ρ, R src (Env.val ρ s) r =
+      later (seqR (later (C src f (xs.map (Sym.val ρ))))
+        (fun v => later (A src v (ys.map (Sym.val ρ)))))) : Action c t s r :=
+  ⟨b.next+1,a.keys,fun idx e => a.wrap (b.wrap
+    (.letVal b.next (.directCall (a.target idx) a.args)
+      (.letVal (b.next+1) (.applyN (.var b.next) b.args) e))),
+    by have := a.le; have := b.le; omega,by
+    intro src os idx i ρ σ ks p body calls live k
+    obtain ⟨τ,ht,hw,ha⟩ := a.ok calls live
+    obtain ⟨υ,hu,hz,hb⟩ := b.ok (live.extend a.le ht)
+    rw [eq,laterBoth,Inline.assoc]
+    apply hw
+    apply hz
+    rw [eLet]
+    apply Rel.right
+    apply (ha υ hu).left.seq
+    intro v
+    rw [eLet]
+    apply Rel.right
+    have app := (calls.1 abi).1 (υ.bind b.next v) (.applyN (.var b.next) b.args)
+    have hev := hb _ (Below.add (fun _ _ => rfl) (Nat.le_refl _) v)
+    rw [rApply src,evalPureAtom,lookup,ite_eq_left rfl,hev] at app
+    apply app.left.seq
+    intro z
+    apply k z
+    exact ((live.extend a.le ht).extend (Nat.le_succ_of_le b.le) (hu.add b.le v)).add z⟩
+
+structure Known (s : Env) (r : AnfRhs) where
+  value : Sym
+  ok : ∀ ds ρ, let a := now (some (value.val ρ))
+               R ds (Env.val ρ s) r = later a ∨ R ds (Env.val ρ s) r = later (later a)
+
+def valueOf (s : Env) (r : AnfRhs) (x : Sym)
+    (h : ∀ ds ρ k, evalPureRhs (k+1) ds (Env.val ρ s) r = some (x.val ρ)) : Known s r :=
+  ⟨x,fun ds ρ => .inl (by funext k; cases k; rfl; exact h ds ρ _)⟩
+
+def known (c : Config) (s : Env) (x : Nat) (r : AnfRhs) : Option (Known s r) :=
+  -- A wide atom can be the explicit conversion at a representation
+  -- boundary. It must keep its named slot even when its input is literal.
+  if c.layout.wide.contains x || c.layout.rawReads.contains x then none else
+  match r with
+  | .atom a => match h : atom s a with
+    | none => none
+    | some v => some (valueOf _ _ v (by intro ds ρ k; rw [evalPureRhs,atom_val,h]; rfl))
+  | .mkPap f ar as => match h : atoms s as with
+    | none => none
+    | some xs => some (valueOf _ _ (.pap f ar xs) (by
+      intro ds ρ k; simp [evalPureRhs,atoms_val,h,Sym.val,symVals_map]))
+  | .ctorBox t as =>
+    if c.layout.rawCount x != 0 then none else
+    match h : atoms s as with
+    | none => none
+    | some xs => some (valueOf _ _ (.box t xs) (by
+      intro ds ρ k; simp [evalPureRhs,atoms_val,h,Sym.val,symVals_map]))
+  | .projField y j =>
+    match h : atom s (.var y) with
+    | some (.box _ fs) => match hj : fs[j]? with
+      | none => none
+      | some v => some (valueOf _ _ v (by
+        intro ds ρ k
+        have eq := atom_val ρ s (.var y)
+        rw [evalPureAtom,h] at eq
+        simp [evalPureRhs,eq,Sym.val,symVals_map,List.getElem?_map,hj]))
+    | _ => none
+  | .prim op a b =>
+    match ha : atom s a, hb : atom s b with
+    | some (.lit l),some (.lit m) =>
+      if l < 0x8000000000000000 && m < 0x8000000000000000 then
+        some (valueOf _ _ (.lit (evalAnfPrim op l m)) (by
+          intro ds ρ k; simp [evalPureRhs,atom_val,ha,hb,Sym.val]))
+      else none
+    | _,_ => none
+  | .runtimeCall (.numeric op) as =>
+    match h : atoms s as with
+    | some [.lit a,.lit b] =>
+      if a < 2^62 && b < 2^62 then
+        match hv : (RuntimeOp.numeric op).evalPure (some [.scalar a,.scalar b]) with
+        | some (.scalar z) =>
+          if z < 2^62 then some (valueOf _ _ (.lit z) (by
+            intro ds ρ k; simp only [evalPureRhs,atoms_val,h,Option.map_some,List.map_cons,
+              List.map_nil,Sym.val,hv]))
+          else none
+        | _ => none
+      else none
+    | _ => none
+  | .applyN a as =>
+    match ha : atom s a, hv : atoms s as with
+    | some (.pap f ar cs),some vs =>
+      if h : (cs ++ vs).length < ar then
+        some ⟨.pap f ar (cs ++ vs),by
+          intro ds ρ
+          right
+          rw [rApply,atom_val,atoms_val,ha,hv]
+          have lt : ((cs.map (Sym.val ρ)) ++ vs.map (Sym.val ρ)).length < ar := by simpa using h
+          funext i
+          cases i with
+          | zero => rfl
+          | succ i =>
+            cases i <;> simp only [later,A,now,Sym.val,symVals_map,evalPureApply,lt,ite_true,Option.map_some,List.map_append]⟩
+      else none
+    | _,_ => none
+  | _ => none
+
+/-- A PAP factory returns in two expression steps. Its captures can
+include earlier arguments, or discard them entirely. -/
+private theorem factory {rep : SlotRep} {d : AnfFunDecl} {f g ar x : Nat} {cs xs : List Sym} {as : List AnfAtom}
+    (hd : src[f]? = some d) (hl : d.params.length = xs.length)
+    (hb : d.body = .letVal x (.mkPap g ar as) (.ret (.var x)) rep)
+    (ha : atoms (bind [] (d.params.map Prod.fst) xs) as = some cs) (ρ : Store) :
+    C src f (xs.map (Sym.val ρ)) = later (later (now (some (.pap g ar (cs.map (Sym.val ρ)))))) := by
+  have eq := atoms_val ρ (bind [] (d.params.map Prod.fst) xs) as
+  rw [ha,Option.map_some,bind_val] at eq
+  change evalPureAtoms (PureEnv.bindMany [] _ _) _ = _ at eq
+  rw [Inline.callBody _ _ _ hd _ (by simpa using hl),hb,eLet]
+  funext i
+  rcases i with _|_|k
+  · rfl
+  · rfl
+  · simp [later,seqR,R,evalPureRhs,eq,eRet,evalPureAtom,lookup,now]
+
+private theorem gatedTwo {v : PureVal} {p : Inline.Post} {z : Run}
+    (h : Rel i (p v) z) : Rel i (seqR (later (later (now (some v)))) p) z := by
+  constructor
+  · rintro (_|_|j) hj y hy
+    · contradiction
+    · contradiction
+    · exact h.1 _ hj _ hy
+  · intro j hj y hy
+    obtain ⟨k,hk⟩ := h.2 j hj y hy
+    refine ⟨k+2,?_⟩
+    rintro (_|_|l) hl
+    · omega
+    · omega
+    · exact hk (l+1+1) (by omega)
+
+private structure Saturation (ds : Table) (f ar : Nat) (cs vs : List Sym) where
+  target : Nat
+  args : List Sym
+  ok : ∀ src, Present ds src → ∀ ρ i z, Rel i (later (C src target (args.map (Sym.val ρ)))) z →
+    Rel i (A src (.pap f ar (cs.map (Sym.val ρ))) (vs.map (Sym.val ρ))) z
+
+/-- Resolve curried dictionaries while the captures are still symbolic.
+Otherwise an overapplication would materialize the dictionary before
+the next discovery step and lose the recursive worker edge. -/
+private def saturate (ds : Table) : Nat → ∀ (f ar : Nat) (cs vs : List Sym),
+    Option (Saturation ds f ar cs vs)
+  | 0,_,_,_,_ => none
+  | k+1,f,ar,cs,vs => do
+    let xs := cs ++ vs
+    if h : ar = xs.length then
+      return ⟨f,xs,by
+        intro src _ ρ i z run
+        have len : ar = (cs.map (Sym.val ρ) ++ vs.map (Sym.val ρ)).length := by simpa [xs] using h
+        rw [aFull _ _ _ _ _ (Nat.le_of_eq len)]
+        simp only [len,List.take_length,List.drop_length,List.isEmpty_nil,ite_true]
+        simp only [xs,List.map_append] at run
+        rw [show (fun w => now (some w)) = Inline.done from rfl,Inline.seqDone]
+        exact run⟩
+    else if ho : ar < xs.length then
+      match hd : ds[f]? with
+      | none => none
+      | some d =>
+        match hb : d.body with
+        | .letVal x (.mkPap g br as) (.ret (.var y)) rep =>
+          if hl : d.params.length = (xs.take ar).length ∧ x = y then
+            match ha : atoms (bind [] (d.params.map Prod.fst) (xs.take ar)) as with
+            | none => none
+            | some us =>
+              let a ← saturate ds k g br us (xs.drop ar)
+              return ⟨a.target,a.args,by
+                intro src hp ρ i z run
+                have lt : ar < (cs.map (Sym.val ρ) ++ vs.map (Sym.val ρ)).length := by simpa [xs] using ho
+                have ne : ((cs.map (Sym.val ρ) ++ vs.map (Sym.val ρ)).drop ar).isEmpty = false := by
+                  rw [List.isEmpty_eq_false_iff]; intro he
+                  have := congrArg List.length he
+                  rw [List.length_drop,List.length_nil] at this; omega
+                have body := factory (hp _ _ hd) hl.1 (hl.2.symm ▸ hb) ha ρ
+                have step := a.ok src hp ρ _ _ run
+                simp only [xs,List.map_take,List.map_drop,List.map_append] at body step
+                rw [aFull _ _ _ _ _ (Nat.le_of_lt lt),body]
+                simp only [ne,Bool.false_eq_true,ite_false]
+                exact (gatedTwo (p := fun w => A src w _) step).left⟩
+          else none
+        | _ => none
+    else none
+
+/-- The generic PAP dispatcher boxes full-width arguments and unboxes
+its result. A typed direct call may bypass those conversions only when
+the scalar layouts agree. -/
+private def wideWord (l : FieldLayout) : Sym → Bool
+  | .ref x => l.wide.contains x
+  | .lit z => z ≥ 0x8000000000000000
+  | _ => false
+
+private def sameABI (ds : Table) (l : FieldLayout) (dstWide : Bool) (f : Nat)
+    (xs : List Sym) : Bool :=
+  ds[f]?.any fun d =>
+    d.layout.wideResult == dstWide && d.params.length == xs.length &&
+      (d.params.zip xs).all fun ((x,_),a) => d.layout.wide.contains x == wideWord l a
+
+def action (c : Config) (t : Cursor) (s : Env) (dst : Nat) (r : AnfRhs) : Option (Action c t s r) :=
+  match r with
+  | .directCall f as => match ha : atoms s as with
+    | none => none
+    | some xs => do
+      return callAction (← edge c t f xs) (by
+        intro src _ ρ i z h; rw [rDirect,eTail,atoms_val,ha]; exact h)
+  | .applyN a as =>
+    match ha : atom s a, hv : atoms s as with
+    | some (.pap f ar cs),some vs => do
+      let xs := cs ++ vs
+      let wide := c.layout.wide.contains dst
+      if let some chain := saturate c.ds (c.depth+1) f ar cs vs then
+        if !sameABI c.ds t.layout wide chain.target chain.args then
+          return ← residual c t s (.applyN a as)
+        return callAction (← edge c t chain.target chain.args) (by
+          intro src hp ρ i z run
+          rw [rApply,atom_val,atoms_val,ha,hv]
+          simp only [Option.map_some,Sym.val,symVals_map]
+          exact (chain.ok src hp ρ i z run).left)
+      else if ho : ar < xs.length ∧ c.abi = true then
+        if !sameABI c.ds t.layout false f (xs.take ar) then
+          return ← residual c t s (.applyN a as)
+        let u ← edge c t f (xs.take ar)
+        let v ← materializeArgs true t.slots u.next (xs.drop ar)
+        return overAction ho.2 u v (by
+          intro src ρ
+          have lt : ar < (cs.map (Sym.val ρ) ++ vs.map (Sym.val ρ)).length := by
+            simpa [xs] using ho.1
+          have ne : ((cs.map (Sym.val ρ) ++ vs.map (Sym.val ρ)).drop ar).isEmpty = false := by
+            rw [List.isEmpty_eq_false_iff]; intro he
+            have := congrArg List.length he
+            rw [List.length_drop,List.length_nil] at this; omega
+          rw [rApply,atom_val,atoms_val,ha,hv]
+          simp only [Option.map_some,Sym.val,symVals_map,aFull _ _ _ _ _ (Nat.le_of_lt lt),ne,
+            Bool.false_eq_true,ite_false,xs,List.map_take,List.map_drop,List.map_append,laterBoth])
+      else residual c t s (.applyN a as)
+    | _,_ => residual c t s (.applyN a as)
+  | r => residual c t s r
+
+variable {e u : AnfExp} {r : AnfRhs} {y : Nat}
+
+theorem liveStable (h : Stable ρ n s) (le : n ≤ m) (v : PureVal) :
+    Stable (put ρ m v) (m+1) ((y,.ref m)::s) ∧
+    Env.val (put ρ m v) ((y,.ref m)::s) = (Env.val ρ s).bind y v := by
+  have he : Ext ρ n (put ρ m v) := fun i hi => by simp [put,show i ≠ m by omega]
+  have eq : Env.val (put ρ m v) ((y,.ref m)::s) = (Env.val ρ s).bind y v := by
+    change (y,put ρ m v m) :: Env.val (put ρ m v) s = _
+    rw [h _ he]; simp [put,PureEnv.bind]
+  refine ⟨?_,eq⟩
+  intro τ ht
+  change (y,τ m) :: Env.val τ s = (y,put ρ m v m) :: Env.val (put ρ m v) s
+  rw [ht m (by omega),h _ he,h τ (fun i hi => (ht i (by omega)).trans (he i hi))]
+
+def emitAction {rep : SlotRep} (x : Nat) (a : Action c t s r)
+    (child : Trace c ((t.bump a.next).add c.layout x) ((x,.ref a.next)::s) e) :
+    Trace c t s (.letVal x r e rep) :=
+  ⟨fun idx => a.emit idx (child.out idx),child.state,a.keys ++ child.keys,
+    Nat.le_trans a.le (Nat.le_trans (Nat.le_succ _) child.le),by
+    intro src os idx i ρ σ js ks calls live hs frame hj
+    rw [eLet]
+    apply Rel.left
+    apply a.ok calls.left live
+    intro v τ ht
+    obtain ⟨hst,he⟩ := liveStable (y := x) hs a.le v
+    rw [← he]
+    exact child.ok calls.right ht hst (frame.extend rfl
+      (Nat.le_succ_of_le a.le) (fun z hz => by simp [put, Nat.ne_of_lt (Nat.lt_of_lt_of_le hz a.le)])) hj⟩
+
+def emitKnown {rep : SlotRep} (x : Nat) (a : Known s r) (h : inScope t.next a.value)
+    (child : Trace c t ((x,a.value)::s) e) : Trace c t s (.letVal x r e rep) :=
+  ⟨child.out,child.state,child.keys,child.le,by
+    intro src os idx i ρ σ js ks calls live hs frame hj
+    have st : Stable ρ t.next ((x,a.value)::s) := by
+      intro τ ht
+      have eq := stable_args ht [a.value] (by simp [inScopeArgs,h])
+      change (x,a.value.val τ) :: Env.val τ s = (x,a.value.val ρ) :: Env.val ρ s
+      rw [hs τ ht,(List.cons.inj eq).1]
+    have run := child.ok calls live st frame hj
+    rw [eLet]
+    apply Rel.left
+    rcases a.ok src ρ with he | he
+    · rw [he]; exact Inline.gated (v := a.value.val ρ) run rfl
+    · rw [he]; exact gatedTwo (v := a.value.val ρ) run⟩
+
+def freshVars : Nat → Vars → Vars
+  | _,[] => []
+  | n,_::ps => n :: freshVars (n+1) ps
+
+@[simp] theorem fresh_len (n : Nat) (ps : Vars) : (freshVars n ps).length = ps.length := by
+  induction ps generalizing n <;> simp_all [freshVars]
+
+@[simp] theorem many_next (t : Cursor) (l : FieldLayout) (ps : Vars) :
+    (t.many l ps).next = t.next + ps.length := by
+  induction ps generalizing t with
+  | nil => rfl
+  | cons x ps ih => rw [Cursor.many,ih,Cursor.add,List.length_cons]; dsimp only; omega
+
+@[simp] theorem many_labels (t : Cursor) (l : FieldLayout) (ps : Vars) :
+    (t.many l ps).labels = t.labels := by
+  induction ps generalizing t with
+  | nil => rfl
+  | cons x ps ih => rw [Cursor.many,ih]; rfl
+
+theorem many_live (h : Live t.slots t.next ρ σ) (l : FieldLayout) (ps : Vars)
+    (vs : List PureVal) (hl : ps.length = vs.length) :
+    Live (t.many l ps).slots (t.many l ps).next (putFields ρ t.next vs)
+      (σ.bindMany (freshVars t.next ps) vs) := by
+  induction ps generalizing t σ ρ vs with
+  | nil => cases vs <;> first | exact h | contradiction
+  | cons x ps ih =>
+    cases vs with
+    | nil => contradiction
+    | cons v vs => exact ih (t := t.add l x) (h.add v) vs (Nat.succ.inj hl)
+
+theorem enter {ps : Vars} (a : Trace c (t.many c.layout ps) (bindFields s t.next ps) e)
+    (calls : Oracle c src os idx i a.keys) (live : Live t.slots t.next ρ σ)
+    (hs : Stable ρ t.next s) (frame : Frames t ρ js) (hj : Jumps c t src os i js ks)
+    (vs : List PureVal) (hl : ps.length = vs.length) :
+    Rel i (E src ((Env.val ρ s).bindMany ps vs) js e)
+      (E os (σ.bindMany (freshVars t.next ps) vs) ks (a.out idx)) := by
+  obtain ⟨ext,hst,he⟩ := fields_ok hs ps vs hl
+  rw [← he]
+  apply a.ok calls (many_live live _ _ _ hl)
+  · rw [many_next]; exact hst
+  · exact frame.extend (many_frame ..) (by simp) ext
+  · simpa only [Jumps,many_labels] using hj
+
+theorem stableUp (h : Stable ρ n s) (hl : n ≤ m) : Stable ρ m s :=
+  fun τ he => h τ (fun i hi => he i (Nat.lt_of_lt_of_le hi hl))
+
+def branch {a : AnfAtom} (ha : atom s a = some (.ref n)) (hn : n ∈ t.slots)
+    (l : Trace c t s u) (r : Trace c (t.after l.state) s e) : Trace c t s (.ifScalar a u e) :=
+  ⟨fun idx => .ifScalar (.var n) (l.out idx) (r.out idx),r.state,l.keys ++ r.keys,
+    Nat.le_trans l.le r.le,by
+    intro src os idx i ρ σ js ks calls live hs frame hj
+    rw [eIf,eIf,atom_val,ha,evalPureAtom,(live _ hn).2]
+    apply Rel.both
+    simp only [Option.map_some,Sym.val]
+    cases ρ n <;> try exact Rel.const _ _
+    dsimp only
+    split
+    · exact l.ok calls.left live hs frame hj
+    · exact r.ok calls.right (live.extend l.le (fun _ _ => rfl)) (stableUp hs l.le) (frame.extend rfl l.le (fun _ _ => rfl)) hj⟩
+
+/-- The join binder is shared by all incoming edges. Only the holes get
+slots. A jump supplies those slots iff substituting them reconstructs the
+actual arguments, including every capture and every literal. -/
+def joinEnv (s : Env) (n : Nat) (ps qs : Vars) (w : Key) :=
+  bind s ps (w.pattern.map (Sym.subst ((freshVars n qs).map Sym.ref)))
+
+private theorem fresh_read (ρ τ : Store) (n : Nat) (ps : Vars) (vs : List PureVal)
+    (hl : ps.length = vs.length) (ht : Ext (putFields ρ n vs) (n+ps.length) τ) :
+    ((freshVars n ps).map Sym.ref).map (Sym.val τ) = vs := by
+  induction ps generalizing n ρ vs with
+  | nil => cases vs <;> first | rfl | contradiction
+  | cons x ps ih =>
+    cases vs with
+    | nil => contradiction
+    | cons v vs =>
+      have le := Nat.succ.inj hl
+      have ok := (fields_ok (ρ := put ρ n v) (n := n+1) (s := [])
+        (fun _ _ => rfl) ps vs le).1
+      have eq := (ht n (by simp)).trans (ok n (by omega))
+      simp only [freshVars,List.map_cons,Sym.val,eq,put,ite_true,List.cons.injEq,true_and]
+      exact ih (put ρ n v) (n+1) vs le (by simpa [putFields,Nat.add_assoc,Nat.add_comm,Nat.add_left_comm] using ht)
+
+private theorem enterJoin (w : Key) (ps qs : Vars) (vs : List PureVal)
+    (hl : qs.length = vs.length) (hs : Stable ρ n s) :
+    Stable (putFields ρ n vs) (n+qs.length) (joinEnv s n ps qs w) ∧
+    Env.val (putFields ρ n vs) (joinEnv s n ps qs w) =
+      (Env.val ρ s).bindMany ps (w.actual vs) := by
+  have ext := (fields_ok hs qs vs hl).1
+  have read (τ : Store) (he : Ext (putFields ρ n vs) (n+qs.length) τ) :
+      Env.val τ (joinEnv s n ps qs w) = (Env.val ρ s).bindMany ps (w.actual vs) := by
+    rw [joinEnv,bind_val,hs τ (fun i hi => (he i (by omega)).trans (ext i hi))]
+    simp only [Key.actual,List.map_map,Function.comp_def,subst_val]
+    have hv := fresh_read ρ τ n qs vs hl he
+    simp only [List.map_map,Function.comp_def] at hv
+    rw [hv]
+  have eq := read _ (fun _ _ => rfl)
+  exact ⟨fun τ he => (read τ he).trans eq.symm,eq⟩
+
+def joinCode (w : Key) (ps qs : Vars) (layout : FieldLayout)
+    (hj : w.fn ∉ t.labels.map Key.fn) (hl : w.pattern.length = ps.length)
+    (hq : qs.length = w.arity)
+    (l : Trace c ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u)
+    (r : Trace c ((t.push w).after l.state) s e) : Trace c t s (.jp w.fn ps u e) :=
+  have le : t.next ≤ l.state.next := by have := l.le; simp [Cursor.push] at this; omega
+  ⟨fun idx => .jp w.fn (freshVars t.next qs) (l.out idx) (r.out idx),r.state,l.keys ++ r.keys,
+    Nat.le_trans le r.le,by
+    intro src os idx i ρ σ js ks calls live hs _ jumps
+    rw [eJp,eJp]
+    apply Rel.both
+    apply r.ok calls.right (live.extend le (fun _ _ => rfl)) (stableUp hs le)
+    · simp [Frames,Cursor.after,Cursor.push]
+    let left : PureJp := ⟨w.fn,ps,Env.val ρ s,u⟩
+    let right : PureJp := ⟨w.fn,freshVars t.next qs,σ,l.out idx⟩
+    suffices aux : ∀ m, m ≤ i → ∀ us ws,
+        Inline.Pin (w.fn :: t.labels.map Key.fn) (left::js) us →
+        Inline.Pin (w.fn :: t.labels.map Key.fn) (right::ks) ws →
+        ∀ v ∈ w :: t.labels, ∀ vs, v.arity = vs.length →
+          Rel m (later (J src us v.fn (v.actual vs))) (later (J os ws v.fn vs)) from
+      aux i (Nat.le_refl _)
+    intro m
+    induction m with
+    | zero => exact fun _ _ _ _ _ _ _ _ _ => Rel.zero ..
+    | succ m ih =>
+      intro hi us ws hp hp' v hv vs len
+      rcases List.mem_cons.mp hv with rfl|hv
+      · have eu := hp v.fn (by simp)
+        have ew := hp' v.fn (by simp)
+        simp only [left,right,findJ,List.find?_cons,beq_self_eq_true] at eu ew
+        simp only [J,findJ,eu,ew,Key.actual,List.length_map,hl,fresh_len,hq,len,beq_self_eq_true,ite_true]
+        apply Rel.step
+        obtain ⟨hst,he⟩ := enterJoin v ps qs vs (hq.trans len) hs
+        unfold Key.actual at he
+        rw [← he]
+        apply l.ok (calls.left.down (by omega)) (many_live (t := t.push v) live layout _ _ (hq.trans len))
+        · rw [many_next]; exact hst
+        · simp [Frames,Cursor.push]
+        · simp only [Jumps,many_labels,Cursor.push,List.map_cons]
+          intro us' ws' h1 h2
+          exact ih (by omega) us' ws' (fun z hz => (h1 z hz).trans (hp z hz))
+            (fun z hz => (h2 z hz).trans (hp' z hz))
+      · exact (jumps us ws (Inline.unpin hp hj) (Inline.unpin hp' hj) v hv vs len).weaken hi⟩
+
+def jumpCode (w : Key) (as : List AnfAtom) (hj : w ∈ t.labels)
+    (ha : atoms s as = some xs) (he : w.pattern.map (Sym.subst ys) = xs)
+    (hl : w.arity = ys.length) (a : Emit t.slots t.next ys) : Trace c t s (.jmp w.fn as) :=
+  ⟨fun _ => a.wrap (.jmp w.fn a.args),t.bump a.next,[],a.le,by
+    intro src os idx i ρ σ js ks _ live _ _ jumps
+    obtain ⟨τ,_,hw,hv⟩ := a.ok live
+    apply hw
+    rw [eJmp,eJmp,atoms_val,ha,hv τ (fun _ _ => rfl)]
+    have eq : w.actual (ys.map (Sym.val ρ)) = xs.map (Sym.val ρ) := by
+      rw [← he,List.map_map]
+      exact List.map_congr_left fun x _ => (subst_val ρ ys x).symm
+    rw [Option.map_some,← eq]
+    exact jumps js ks Inline.pin Inline.pin w hj _ (by simpa using hl)⟩
+
+/-- For a non-recursive result join we may also resume directly in each
+arm. This allows different constructor tags (or different PAP targets)
+at different exits. Discharge the frame before visiting the continuation,
+so a back edge cannot accidentally use this rule. -/
+def deferJoin (j : Nat) (ps : Vars) (hj : j ∉ t.labels.map Key.fn)
+    (a : Trace c {t with frame := some ⟨j,ps,s,u⟩} s e) : Trace c t s (.jp j ps u e) :=
+  ⟨a.out,a.state,a.keys,a.le,by
+    intro src os idx i ρ σ js ks calls live hs _ jumps
+    rw [eJp]
+    apply Rel.left
+    apply a.ok calls live hs
+    · intro f hf τ ht
+      cases hf
+      simp [findJ,hs τ ht]
+    · intro us ws hu hw
+      apply jumps us ws _ hw
+      intro z hz
+      rw [hu _ hz]
+      have ne : j ≠ z := by grind
+      simp [findJ,ne]⟩
+
+def resumeJoin (f : Frame) (as : List AnfAtom) (hf : t.frame = some f)
+    (ha : atoms s as = some xs) (hl : f.ps.length = xs.length)
+    (a : Trace c {t with frame := none} (bind f.env f.ps xs) f.body) :
+    Trace c t s (.jmp f.id as) :=
+  ⟨a.out,a.state,a.keys,a.le,by
+    intro src os idx i ρ σ js ks calls live hs frame jumps
+    have eq := frame f hf ρ (fun _ _ => rfl)
+    have st : Stable ρ t.next (bind f.env f.ps xs) := by
+      intro τ ht
+      have cap := (frame f hf τ ht).symm.trans eq
+      have vs := atoms_val τ s as
+      rw [hs τ ht,atoms_val,ha,Option.map_some,Option.map_some] at vs
+      rw [bind_val,bind_val,Option.some.inj vs]
+      exact congrArg (fun p : PureJp => p.declEnv.bindMany f.ps (xs.map (Sym.val τ)))
+        (Option.some.inj cap)
+    have run := a.ok calls live st (by simp [Frames]) jumps
+    rw [bind_val] at run
+    rw [eJmp,atoms_val,ha]
+    simp only [Option.map_some,Option.elim,J,eq,List.length_map,hl,beq_self_eq_true,ite_true]
+    exact run.left⟩
+
+mutual
+private def hasJoin : AnfExp → Bool
+  | .jp .. => true
+  | .ifScalar _ a b => hasJoin a || hasJoin b
+  | .letVal _ _ e _ => hasJoin e
+  | .cases _ as d => hasJoinArms as || (match d with | none => false | some e => hasJoin e)
+  | _ => false
+private def hasJoinArms : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ e :: es => hasJoin e || hasJoinArms es
+end
+
+private def consumer (x : Nat) : AnfExp → Bool
+  | .cases y .. | .letVal _ (.applyN (.var y) _) _ _ | .letVal _ (.projField y _) _ _
+  | .ifScalar (.var y) .. | .ret (.var y) => x == y
+  | .letVal _ _ e _ | .jp _ _ _ e => consumer x e
+  | _ => false
+
+private def straight : AnfExp → Bool
+  | .letVal _ _ b _ => straight b
+  | .jmp .. => true
+  | _ => false
+
+/-- A cheap forward analysis proposes the common spine. It need not
+establish scope or liveness. The emitter checks the proposal at each
+edge, including jumps through nested lexical blocks. -/
+private def agree : Nat → Sym → Sym → Sym
+  | 0,_,_ => .ref 0
+  | k+1,x,y => match x,y with
+    | .box t us,.box t' vs =>
+      if t == t' && us.length == vs.length then .box t (us.zipWith (agree k) vs) else .ref 0
+    | .pap f ar us,.pap g br vs =>
+      if f == g && ar == br && us.length == vs.length then
+        .pap f ar (us.zipWith (agree k) vs) else .ref 0
+    | .lit a,.lit b => if a == b then x else .ref 0
+    | _,_ => .ref 0
+
+private def incoming (c : Config) (j : Nat) : Nat → Env → AnfExp → List (List Sym)
+  | 0,_,_ => []
+  | k+1,s,e =>
+    let go := incoming c j k
+    match e with
+    | .jmp id as => if id == j then (atoms s as).toList else []
+    | .letVal x r b _ => go ((x,((known c s x r).map Known.value).getD (.ref 0))::s) b
+    | .ifScalar _ l r => go s l ++ go s r
+    | .jp id ps u b => if id == j then [] else go (bindFields s 0 ps) u ++ go s b
+    | .cases _ as d => as.flatMap (fun (.mk _ _ ps e) => go (bindFields s 0 ps) e) ++
+        (d.toList.flatMap (go s))
+    | _ => []
+
+private def spine (c : Config) (j : Nat) (ps : Vars) (s : Env) (u e : AnfExp) (k : Nat) : Key :=
+  let generic := plain j ps.length
+  if ps.any c.layout.wide.contains then generic else
+  match incoming c j k s e with
+  | [] => generic
+  | xs::rest =>
+    let meet := fun (l r : List Sym) => l.zipWith (agree c.depth) r
+    let start := rest.foldl meet xs
+    let final := (List.range c.depth).foldl (init := start) fun p _ =>
+      (incoming c j k (bind s ps p) u).foldl meet p
+    let (pattern,vs) := splitArgs true c.depth 0 final
+    if pattern.length == ps.length && vs.length ≤ 255 then ⟨j,pattern,vs.length⟩ else generic
+
+private def holes : Nat → List Sym → List Sym → Option (List Sym)
+  | _,[],[] => some []
+  | k+1,p::ps,x::xs => do
+    let head ← match p,x with
+      | .ref _,_ => some [x]
+      | .lit _,_ => some []
+      | .box _ us,.box _ vs | .pap _ _ us,.pap _ _ vs => holes k us vs
+      | _,_ => none
+    return head ++ (← holes k ps xs)
+  | _,_,_ => none
+
+structure TraceArms (c : Config) (t : Cursor) (s : Env) (as : List AnfAlt) (d : Option AnfExp) where
+  out : Index → List AnfAlt
+  other : Index → Option AnfExp
+  state : Cursor
+  keys : List Key
+  le : t.next ≤ state.next
+  ok : ∀ {src os idx i ρ σ js ks}, Oracle c src os idx i keys →
+    Live t.slots t.next ρ σ → Stable ρ t.next s → Frames t ρ js → Jumps c t src os i js ks → ∀ v,
+    Rel i (branches src (Env.val ρ s) js v as d) (branches os σ ks v (out idx) (other idx))
+
+variable {as : List AnfAlt} {d : Option AnfExp}
+def armCode (tag : UInt16) (sc : Bool) (ps : Vars)
+    (l : Trace c (t.many c.layout ps) (bindFields s t.next ps) e)
+    (r : TraceArms c (t.after l.state) s as d) : TraceArms c t s (.mk tag sc ps e :: as) d :=
+  have le : t.next ≤ l.state.next := by have := l.le; rw [many_next] at this; omega
+  ⟨fun idx => .mk tag sc (freshVars t.next ps) (l.out idx) :: r.out idx,r.other,
+    r.state,l.keys ++ r.keys,Nat.le_trans le r.le,by
+    intro src os idx i ρ σ js ks calls live hs frame hj v
+    have rest := r.ok calls.right (live.extend le (fun _ _ => rfl)) (stableUp hs le) (frame.extend rfl le (fun _ _ => rfl)) hj v
+    have arm := enter l calls.left live hs frame hj
+    have he : (freshVars t.next ps).isEmpty = ps.isEmpty := by cases ps <;> rfl
+    unfold branches at rest ⊢
+    cases sc <;> cases v <;> simp only [findMatchingPureAlt,fresh_len,he] <;> try exact rest
+    · rename_i u fields
+      by_cases hb : (u == tag && ps.length == fields.length) = true <;> simp only [hb,↓reduceIte]
+      · exact arm _ (eq_of_beq (Bool.and_eq_true_iff.mp hb).2)
+      · exact rest
+    · rename_i z
+      by_cases hb : (z == tag.toUInt64 && ps.isEmpty) = true <;> simp only [hb,↓reduceIte]
+      · have hn := List.isEmpty_iff.mp (Bool.and_eq_true_iff.mp hb).2
+        subst ps
+        exact arm [] rfl
+      · exact rest⟩
+
+def staticCase {x : Nat} {v : Sym} {s' : Env} (hx : atom s (.var x) = some v)
+    (hn : ∀ i, v ≠ .ref i) (h : selectStatic s v d as = some (s',e))
+    (a : Trace c t s' e) : Trace c t s (.cases x as d) :=
+  ⟨a.out,a.state,a.keys,a.le,by
+    intro src os idx i ρ σ js ks calls live hs frame hj
+    have he := arm_val ρ hn h
+    have st : Stable ρ t.next s' := by
+      intro τ ht
+      have ht' := arm_val τ hn h
+      rw [hs τ ht,atom_stable hs hx τ ht,he] at ht'
+      exact (Prod.mk.inj (Option.some.inj ht')).1.symm
+    have eq := atom_val ρ s (.var x)
+    rw [evalPureAtom,hx] at eq
+    rw [eCases,eq]
+    apply Rel.left
+    simp only [Option.map_some,Option.elim,branches]
+    unfold selectPure at he
+    cases hf : findMatchingPureAlt (v.val ρ) as with
+    | none =>
+      rw [hf] at he
+      cases d <;> simp only [Option.map_none,Option.map_some,reduceCtorEq,
+        Option.some.injEq,Prod.mk.injEq] at he
+      obtain ⟨hv,rfl⟩ := he
+      simp only [hv]
+      exact a.ok calls live st frame hj
+    | some hit =>
+      obtain ⟨ps,vs,b⟩ := hit
+      rw [hf] at he
+      obtain ⟨hv,rfl⟩ := Prod.mk.inj (Option.some.inj he)
+      simp only [hv]
+      exact a.ok calls live st frame hj⟩
+
+abbrev Visit (c : Config) := ∀ (t : Cursor) (s : Env) (e : AnfExp), Option (Trace c t s e)
+
+def driveArms (go : Visit c) (t : Cursor) (s : Env) (as : List AnfAlt) (d : Option AnfExp) :
+    Option (TraceArms c t s as d) :=
+  match as with
+  | [] => match d with
+    | none => some ⟨fun _ => [],fun _ => none,t,[],Nat.le_refl _,by
+        intro _ _ _ _ _ _ _ _ _ _ _ _ _ _; exact Rel.const _ _⟩
+    | some e => do
+      let a ← go t s e
+      return ⟨fun _ => [],fun i => some (a.out i),a.state,a.keys,a.le,by
+        intro _ _ _ _ _ _ _ _ calls h hs frame hj _; exact a.ok calls h hs frame hj⟩
+  | .mk tag sc ps e :: rest => do
+    let a ← go (t.many c.layout ps) (bindFields s t.next ps) e
+    return armCode tag sc ps a (← driveArms go (t.after a.state) s rest d)
+
+def driveCase (go : Visit c) (t : Cursor) (s : Env) (x : Nat) (as : List AnfAlt)
+    (d : Option AnfExp) : Option (Trace c t s (.cases x as d)) := do
+  match hx : atom s (.var x) with
+  | none => none
+  | some v =>
+    if hn : (match v with | .ref _ => false | _ => true) = true then
+      match he : selectStatic s v d as with
+      | none => none
+      | some (s',e) => return staticCase hx (by intro i eq; subst v; contradiction) he (← go t s' e)
+    else
+      match hv : v with
+      | .ref i =>
+        if hi : i ∈ t.slots then
+          let a ← driveArms go t s as d
+          return ⟨fun idx => .cases i (a.out idx) (a.other idx),a.state,a.keys,a.le,by
+            intro src os idx n ρ σ js ks calls live hs frame hj
+            have eq := atom_val ρ s (.var x)
+            rw [evalPureAtom,hx,hv] at eq
+            rw [eCases,eCases,eq,(live i hi).2]
+            exact (a.ok calls live hs frame hj (ρ i)).both⟩
+        else none
+      | _ => none
+
+def redirect (w : Key) (j : Nat) (as : List AnfAtom) (t : Cursor) (s : Env) (c : Config) :
+    Option (Trace c t s (.jmp j as)) := do
+  if hj : w ∈ t.labels ∧ w.fn = j then
+    match ha : atoms s as with
+    | none => none
+    | some xs =>
+      let ys ← holes 512 w.pattern xs
+      if he : w.pattern.map (Sym.subst ys) = xs ∧ w.arity = ys.length then
+        let a ← materializeArgs c.abi t.slots t.next ys
+        return hj.2 ▸ jumpCode w as hj.1 ha he.1 he.2 a
+      else none
+  else none
+
+def drive (c : Config) : Nat → Visit c
+  | 0,_,_,_ => none
+  | k+1,t,s,e =>
+    let go := drive c k
+    match e with
+    | .ret x => do
+      match hx : atom s x with
+      | none => none
+      | some v =>
+        let a ← materialize c.abi t.slots t.next v
+        let [y] := a.args | none
+        if he : a.args = [y] then
+          return ⟨fun _ => a.wrap (.ret y),t.bump a.next,[],a.le,by
+            intro src os idx n ρ σ js ks _ live _ _ _
+            obtain ⟨τ,_,hw,ha⟩ := a.ok live
+            apply hw
+            have hh := ha τ (fun _ _ => rfl)
+            rw [he,evalPureAtoms,evalPureAtoms] at hh
+            rw [eRet,eRet,atom_val,hx]
+            cases hy : evalPureAtom τ y <;> rw [hy] at hh <;> cases hh
+            exact (Rel.const _ _).both⟩
+        else none
+    | .letVal x r e rep => do
+      match known c s x r with
+      | some v =>
+        if h : inScope t.next v.value then
+          return emitKnown x v h (← go t ((x,v.value)::s) e)
+        else none
+      | none =>
+        let a ← action c t s x r
+        return emitAction x a (← go ((t.bump a.next).add c.layout x) ((x,.ref a.next)::s) e)
+    | .tailCall f args => do
+      match ha : atoms s args with
+      | none => none
+      | some xs =>
+        let a ← edge c t f xs true
+        return ⟨fun idx => a.wrap (.tailCall (a.target idx) a.args),t.bump a.next,a.keys,a.le,by
+          intro src os idx n ρ σ js ks calls live _ _ _
+          obtain ⟨τ,ht,hw,hv⟩ := a.ok calls live
+          apply hw
+          have run := hv τ (fun _ _ => rfl)
+          rw [rDirect,eTail] at run
+          rw [eTail,eTail,atoms_val,ha]
+          exact run⟩
+    | .jmp j as => do
+      match hf : t.frame with
+      | some f =>
+        if hj : f.id = j then
+          match ha : atoms s as with
+          | none => none
+          | some xs =>
+            if hl : f.ps.length = xs.length then
+              let a ← go {t with frame := none} (bind f.env f.ps xs) f.body
+              return hj ▸ resumeJoin f as hf ha hl a
+            else none
+        else
+          let some w := t.labels.find? (·.fn == j) | none
+          redirect w j as t s c
+      | none =>
+        let some w := t.labels.find? (·.fn == j) | none
+        redirect w j as t s c
+    | .jp j ps u e =>
+      let attempt : Key → Vars → FieldLayout → Option (Trace c t s (.jp j ps u e)) := fun (w : Key) (qs : Vars) (layout : FieldLayout) => do
+        if hj : w.fn ∉ t.labels.map Key.fn ∧ w.fn = j ∧ w.pattern.length = ps.length ∧
+            qs.length = w.arity then
+          let a ← go ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u
+          let b ← go ((t.push w).after a.state) s e
+          return (hj.2.1 ▸ joinCode w ps qs layout hj.1 hj.2.2.1 hj.2.2.2 a b : Trace c t s (.jp j ps u e))
+        else none
+      let w := spine c j ps s u e k
+      let normal := plain j ps.length
+      let shared := fun _ : Unit =>
+        if w == normal then attempt normal ps c.layout else
+        attempt w (List.range w.arity) {} <|> attempt normal ps c.layout
+      if hj : j ∉ t.labels.map Key.fn then
+        if t.frame.isNone && !(ps.any c.layout.wide.contains) && !hasJoin e &&
+            (straight e || (ps.any (consumer · u) && Inline.size u ≤ (if hasJoin u then 52 else 28))) &&
+            (incoming c j k (bindFields s 0 ps) u).isEmpty then
+          (do return deferJoin j ps hj (← go {t with frame := some ⟨j,ps,s,u⟩} s e)) <|> shared ()
+        else shared ()
+      else none
+    | .cases x as d => driveCase go t s x as d
+    | .ifScalar a u e => do
+      match ha : atom s a with
+      | some (.ref i) =>
+        if hn : i ∈ t.slots then
+          let l ← go t s u
+          return branch ha hn l (← go (t.after l.state) s e)
+        else none
+      | some (.lit z) =>
+        let l ← go t s (if z != 0 then u else e)
+        return ⟨l.out,l.state,l.keys,l.le,by
+          intro src os idx n ρ σ js ks calls live hs frame hj
+          rw [eIf,atom_val,ha]
+          exact (l.ok calls live hs frame hj).left⟩
+      | _ => none
+    | _ => none
+
+theorem initLive (vs : List PureVal) (len : n = vs.length) :
+    Live (List.range n) n (store vs) (PureEnv.bindMany [] (List.range n) vs) := by
+  intro j hj
+  have lt := List.mem_range.mp hj
+  refine ⟨lt,?_⟩
+  have h := readParams [] (List.nodup_range (n := n)) (vs := vs) (by simp [len])
+  have atIdx {as : List AnfAtom} {ws : List PureVal} {τ : PureEnv}
+      (h : evalPureAtoms τ as = some ws) (i : Nat) (hi : i < as.length) :
+      evalPureAtom τ as[i] = ws[i]? := by
+    induction as generalizing ws i with
+    | nil => contradiction
+    | cons a as ih =>
+      rw [evalPureAtoms] at h
+      split at h <;> try contradiction
+      next ha hb =>
+        cases h
+        cases i with
+        | zero => exact ha
+        | succ i => exact ih hb i (by simpa using hi)
+  have he := atIdx h j (by simpa using lt)
+  have hv : j < vs.length := by omega
+  simpa [evalPureAtom,store,hv] using he
+
+-- Preserve the complete representation of each residual argument.
+-- A PAP capture uses its callee's formal, not its parent's ABI.
+mutual
+private def captureSlots (ds : Table) : Sym → List (AnfVar × SlotRep × Bool)
+  | .pap f _ cs =>
+    match ds[f]? with
+    | none => []
+    | some d => remapSlots ds (d.params.map Prod.fst) d.signature cs
+  | .box _ xs => remapSlots ds [] {} xs
+  | _ => []
+
+private def remapSlots (ds : Table) (ps : Vars) (l : FieldLayout) :
+    List Sym → List (AnfVar × SlotRep × Bool)
+  | [] => []
+  | x::xs =>
+    let rest := remapSlots ds ps.tail l xs
+    match x with
+    | .ref y =>
+      match ps.head?.bind (fun i => l.slots.lookup i) with
+      | some slot => (y,slot)::rest
+      | none => rest
+    | other => captureSlots ds other ++ rest
+end
+
+def initLayout (ds : Table) (d : AnfFunDecl) (w : Key) : FieldLayout :=
+  {d.signature with slots := remapSlots ds (d.params.map Prod.fst) d.signature w.pattern}
+
+def initial (ds : Table) (d : AnfFunDecl) (w : Key) : Cursor :=
+  ⟨List.range w.arity,w.arity,[],initLayout ds d w,none⟩
+
+def formals (w : Key) := (List.range w.arity).map (fun i => (i,BorrowMode.owned))
+
+structure Worker (ds : Table) (abi : Bool) (d : AnfFunDecl) (w : Key) where
+  out : Index → AnfFunDecl
+  keys : List Key
+  arity : ∀ idx, (out idx).params.length = w.arity
+  ok : ∀ {src os idx i}, Oracle ⟨ds,abi,0,{},fun _ => false,none⟩ src os idx i keys → ∀ vs, w.arity = vs.length →
+    Rel i (E src (PureEnv.bindMany [] (d.params.map Prod.fst) (w.actual vs)) [] d.body)
+      (E os (PureEnv.bindMany [] ((out idx).params.map Prod.fst) vs) [] (out idx).body)
+
+def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
+    (choose : Key → Bool := fun _ => false) : Option (Worker ds abi d w) := do
+  guard (d.signature.returns.isNone && w.arity ≤ 255)
+  -- A returned allocation with no consumer is already in residual form.
+  if abi && w = plain w.fn w.arity then
+    match d.body with
+    | .letVal _ (.mkPap ..) (.ret _) _ | .letVal _ (.ctorBox ..) (.ret _) _ => none
+    | _ => pure ()
+  if hs : inScopeArgs w.arity w.pattern then
+    let c : Config := ⟨ds,abi,l.depth,d.layout,choose,
+      if w = plain w.fn w.arity then none else some w.fn⟩
+    let a ← drive c l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
+    let out := fun idx => {d with
+      name := if w = plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (idx w)
+      body := a.out idx
+      params := formals w
+      nextFreshId := a.state.next
+      signature := a.state.layout}
+    return ⟨out,a.keys,by simp [out,formals],by
+      intro src os idx i calls vs hl
+      have run := a.ok (src := src) (os := os) (idx := idx) (i := i) (js := []) (ks := []) calls
+        (initLive vs hl) (stable_params _ _ hs) (by simp [Frames,initial]) (by simp [Jumps,initial])
+      rw [bind_val] at run
+      have eq : (formals w).map Prod.fst = List.range w.arity := by simp [formals,Function.comp_def]
+      simp only [out,eq]
+      exact run⟩
+  else none
+
+/-- ABI-preserving emission is also the post-inline simplifier. It works
+    independently on each body, including functions supplied by input PAPs. -/
+def simplifyDecl (ds : Table) (l : Limits) (d : AnfFunDecl) : AnfFunDecl :=
+  match worker ds true l d (plain 0 d.params.length) with
+  | some a => if a.keys.isEmpty then a.out Key.fn else d
+  | none => d
+
+def simplify (m : AnfModule) (l : Limits := {}) : AnfModule :=
+  {m with funcs := m.funcs.map (simplifyDecl m.funcs l)}
+
+theorem simplifyCorrect (ds : Table) (l : Limits) :
+    Inline.Correct ds (ds.map (simplifyDecl ds l)) := by
+  intro n h b f vs
+  unfold C evalPureModule
+  rw [List.getElem?_map]
+  cases ds[f]? with
+  | none => exact Rel.const _ _
+  | some d =>
+    simp only [Option.map_some,simplifyDecl]
+    cases worker ds true l d (plain 0 d.params.length) with
+    | none =>
+      by_cases hl : d.params.length = vs.length
+      · simp [hl]; exact b _ _ _
+      · simp [hl]; exact Rel.const _ _
+    | some a =>
+      by_cases hk : a.keys.isEmpty = true
+      · have ar : (a.out Key.fn).params.length = d.params.length := a.arity _
+        by_cases hl : d.params.length = vs.length
+        · simp only [hk,ite_true,ar,hl,beq_self_eq_true]
+          have run := a.ok (src := ds) (idx := Key.fn) (os := ds.map (simplifyDecl ds l)) (i := n)
+            ⟨fun _ => h,fun _ _ h => h,by rw [List.isEmpty_iff.mp hk]; simp⟩ vs hl
+          have he : (plain 0 d.params.length).actual vs = vs := by
+            change (inputs d.params.length).map _ = _
+            rw [hl,inputs_val]
+          rw [he] at run
+          exact run
+        · simp [hk,ar,hl]; exact Rel.const _ _
+      · by_cases hl : d.params.length = vs.length
+        · simp [hk,hl]; exact b _ _ _
+        · simp [hk,hl]; exact Rel.const _ _
+
+theorem simplify_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+      (∃ j, evalPureModule j (simplify m l) args = some v) :=
+  Inline.equivalent (fun n => (Inline.simulation (simplifyCorrect m.funcs l) n).2.1 m.entryFunc args) v
+
+structure Item (ds : Table) where
+  key : Key
+  decl : AnfFunDecl
+  lookup : ds[key.fn]? = some decl
+  len : decl.params.length = key.pattern.length
+  code : Worker ds false decl key
+
+def position (ws : List (Item ds)) : Index := (ws.map Item.key).idxOf
+def table (ws : List (Item ds)) : Table := ws.map fun a => a.code.out (position ws)
+
+def Closed (ws : List (Item ds)) :=
+  ∀ a ∈ ws, ∀ w ∈ a.code.keys, w ∈ ws.map Item.key
+
+theorem placed (ws : List (Item ds)) {w : Key} (hw : w ∈ ws.map Item.key) :
+    ∃ a ∈ ws, a.key = w ∧ (table ws)[position ws w]? = some (a.code.out (position ws)) := by
+  have lt : position ws w < ws.length := by
+    have h := List.idxOf_lt_length_iff.mpr hw
+    simpa [position] using h
+  refine ⟨ws[position ws w],List.getElem_mem _,?_,?_⟩
+  · simpa only [position,List.getElem_map] using List.getElem_idxOf (List.idxOf_lt_length_iff.mpr hw)
+  · simp [table,lt]
+
+theorem linked {ws : List (Item ds)} (closed : Closed ws) (i : Nat) :
+    ∀ w ∈ ws.map Item.key, ∀ vs, w.arity = vs.length →
+      Rel i (C ds w.fn (w.actual vs)) (C (table ws) (position ws w) vs) := by
+  induction i with
+  | zero => exact fun _ _ _ _ => Rel.zero ..
+  | succ i ih =>
+    intro w hw vs len
+    obtain ⟨a,ha,rfl,ho⟩ := placed ws hw
+    rw [Inline.callBody ds _ _ a.lookup _ (by simp [Key.actual,a.len]),
+      Inline.callBody _ _ _ ho _ ((a.code.arity _).trans len)]
+    exact a.code.ok (src := ds) ⟨by simp,fun _ _ h => h,fun k hk xs h => (ih k (closed a ha k hk) xs h).step⟩ vs len
+
+theorem entry_sound {ws : List (Item ds)} (closed : Closed ws) (f : Nat) (d : AnfFunDecl)
+    (hd : ds[f]? = some d) (hw : plain f d.params.length ∈ ws.map Item.key)
+    (args : List PureVal) (v : PureVal) :
+    (∃ i, C ds f args i = some v) ↔
+    (∃ j, C (table ws) (position ws (plain f d.params.length)) args j = some v) := by
+  apply Inline.equivalent
+  intro i
+  by_cases len : d.params.length = args.length
+  · have t := linked closed i _ hw args len
+    have he : (plain f d.params.length).actual args = args := by
+      change (inputs d.params.length).map _ = _
+      rw [len,inputs_val]
+    rw [he] at t
+    exact t
+  · obtain ⟨a,_,hk,ho⟩ := placed ws hw
+    have ar : (a.code.out (position ws)).params.length = d.params.length :=
+      (a.code.arity _).trans (congrArg Key.arity hk)
+    unfold C evalPureModule
+    simp [hd,ho,ar,len]
+    exact Rel.const _ _
+
+/-- The pending queue and the reversed output partition the discovered
+    worker keys. Extending the queue establishes closure by construction. -/
+def pending (todo : List Key) (acc : List (Item ds)) (w : Key) :=
+  w ∈ todo ∨ w ∈ acc.map Item.key
+
+def extend (done : List Key) (todo : List Key) (w : Key) :=
+  if done.contains w || todo.contains w then todo else todo ++ [w]
+
+theorem extend_mem (todo done ks : List Key) (w : Key)
+    (h : w ∈ todo ∨ w ∈ done ∨ w ∈ ks) :
+    w ∈ ks.foldl (extend done) todo ∨ w ∈ done := by
+  induction ks generalizing todo with
+  | nil => simpa using h
+  | cons x ks ih =>
+    apply ih
+    simp only [List.mem_cons] at h
+    unfold extend
+    split
+    · next hx =>
+      simp only [Bool.or_eq_true,List.contains_iff_mem] at hx
+      grind
+    · simp only [List.mem_append,List.mem_singleton]; grind
+
+structure Collected (ds : Table) (todo : List Key) (acc : List (Item ds)) where
+  items : List (Item ds)
+  closed : Closed items
+  covers : ∀ w, pending todo acc w → w ∈ items.map Item.key
+
+def ready (todo : List Key) (acc : List (Item ds)) :=
+  ∀ a ∈ acc, ∀ w ∈ a.code.keys, pending todo acc w
+
+def collect (ds : Table) (l : Limits) : Nat → (todo : List Key) → (acc : List (Item ds)) →
+    ready todo acc → Option (Collected ds todo acc)
+  | _,[],acc,h => some ⟨acc.reverse,by
+      intro a ha w hw
+      simpa [pending] using h a (by simpa using ha) w hw,
+      by intro w hw; simpa [pending] using hw⟩
+  | 0,_::_,_,_ => none
+  | k+1,w::todo,acc,h =>
+    match hd : ds[w.fn]? with
+    | none => none
+    | some d => do
+      if hl : d.params.length = w.pattern.length then
+        let code ← worker ds false l d w
+        let a : Item ds := ⟨w,d,hd,hl,code⟩
+        let next := code.keys.foldl (extend (w :: acc.map Item.key)) todo
+        have keep : ∀ x, pending (w::todo) acc x ∨ x ∈ code.keys → pending next (a::acc) x := by
+          intro x hx
+          simp only [pending,List.map_cons,show a.key = w from rfl,next]
+          apply extend_mem
+          simp only [pending,List.mem_cons] at hx
+          simp only [List.mem_cons]
+          grind
+        let r ← collect ds l k next (a::acc) (by
+          intro b hb x hx
+          apply keep
+          rcases List.mem_cons.mp hb with rfl|hb
+          · exact .inr hx
+          · exact .inl (h _ hb _ hx))
+        return ⟨r.items,r.closed,fun x hx => r.covers _ (keep x (.inl hx))⟩
+      else none
+
+structure Bundle (m : AnfModule) where
+  out : AnfModule
+  keys : List Key
+  sound : ∀ args v, (∃ i, evalPureModule i m args = some v) ↔
+    (∃ j, evalPureModule j out args = some v)
+
+def build (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) := do
+  match hd : m.funcs[m.entryFunc]? with
+  | none => none
   | some d =>
     let root := plain m.entryFunc d.params.length
-    ws.contains root && out.entryFunc == slots.idxOf root && checkWorkers m out slots ws l
+    let seeds ← roots.mapM fun i => do
+      let a ← m.funcs[i]?
+      return plain i a.params.length
+    let todo := (root :: seeds).eraseDups
+    let r ← collect m.funcs l l.maxWorkers todo [] (by simp [ready])
+    have hw := r.covers root (.inl (by simp [todo]))
+    return ⟨⟨table r.items,position r.items root⟩,r.items.map Item.key,entry_sound r.closed _ _ hd hw⟩
 
-def checkAnfSpecialize (m out : AnfModule) (ws : List Key) (l : Limits := {}) : Bool :=
-  checkAnfSpecializeAt m out ws ws l
+/-! Hybrid linking. Discovery may stop at any depth or worker budget. Final
+emission only redirects edges to keys that were actually admitted. All
+unselected edges retain their public calling convention. -/
+namespace Hybrid
 
-/-! Worker discovery and ANF reconstruction. Even names are trace registers.
-Odd names are fresh heap temporaries. A PAP which escapes the specialization
-would require preserving its external function index, so decline that case. -/
+structure Slot (ds : Table) where
+  key : Key
+  decl : AnfFunDecl
+  lookup : ds[key.fn]? = some decl
+  len : decl.params.length = key.pattern.length
+  code : Worker ds true decl key
 
-private def enqueue (todo : List Key) (k : Key) :=
-  if todo.contains k then todo else todo ++ [k]
+def index (n : Nat) (ws : List Key) : Index := fun w => n + ws.idxOf w
 
+/- Stop specializing a continuation stack when the same closure
+recurs inside one of its own captures. Sibling methods may still share
+a target. -/
 mutual
-private def discover : Trace → List Key → List Key
-  | .ret _, ws => ws
-  | .prim _ _ _ t, ws | .numeric _ _ t, ws => discover t ws
-  | .call w _ t, ws => discover t (enqueue ws w)
-  | .branch _ y n, ws => discover n (discover y ws)
-  | .casesRef _ arms, ws => discoverArms arms ws
-
-private def discoverArms : TraceArms → List Key → List Key
-  | .miss, ws => ws
-  | .otherwise t, ws => discover t ws
-  | .arm _ _ _ t rest, ws => discoverArms rest (discover t ws)
+private def finitePattern (path : List Nat) : Sym → Bool
+  | .pap f _ cs => !path.contains f && finitePatterns (f::path) cs
+  | .box _ fs => finitePatterns path fs
+  | _ => true
+private def finitePatterns (path : List Nat) : List Sym → Bool
+  | [] => true
+  | x::xs => finitePattern path x && finitePatterns path xs
 end
 
-private def collect (c : Config) (b : Nat) :
-    Nat → List Key → List Trace → Option (List Key × List Trace)
-  | steps, ws, ts =>
-    match ws[ts.length]? with
-    | none => some (ws,ts.reverse)
-    | some w =>
-      match steps with
-      | 0 => none
-      | k+1 => do
-        -- Reification renumbers binders. Keep the original declaration when
-        -- a trace would discard a field layout or change the wide-word ABI.
-        guard (← c.ds[w.fn]?).layout.isEmpty
-        let t ← summarize c b w
-        collect c b k (discover t ws) (t :: ts)
+def allowed (ds : Table) (w : Key) : Bool :=
+  w.arity ≤ 5 && finitePatterns [] w.pattern && ds[w.fn]?.any fun d =>
+    d.params.length == w.pattern.length && d.signature.returns.isNone
 
-private structure Emit (α : Type) where
-  value : α
-  next : Nat
-  wrap : AnfExp → AnfExp := id
+def specialize (ds : Table) (l : Limits) (pick : Key → Bool) (w : Key) :
+    Option (Slot ds) := do
+  match hd : ds[w.fn]? with
+  | none => none
+  | some d =>
+    if hl : d.params.length = w.pattern.length then
+      return ⟨w,d,hd,hl,← worker ds true l d w pick⟩
+    else none
+
+def explore (ds : Table) (l : Limits) (pick : Key → Bool) : Nat → List Key → List Key → List Key
+  | 0,_,seen | _,[],seen => seen.reverse
+  | k+1,w::todo,seen =>
+    if seen.countP (·.fn == w.fn) ≥ 24 then explore ds l pick k todo seen else
+    match specialize ds l pick w with
+    | none => explore ds l pick k todo seen
+    | some a =>
+      let done := w::seen
+      explore ds l pick k (a.code.keys.foldl (extend done) todo) done
+
+def discover (ds : Table) (l : Limits) (select : Key → Bool) : List Key :=
+  let pick := fun w => allowed ds w && select w
+  let todo := ds.foldl (init := []) fun keys d =>
+    match worker ds true l d (plain 0 d.params.length) pick with
+    | some a => a.keys.foldl (extend []) keys
+    | none => keys
+  explore ds l pick l.maxWorkers todo []
+
+def original (ds : Table) (l : Limits) (ws : List Key) (d : AnfFunDecl) : AnfFunDecl :=
+  match worker ds true l d (plain 0 d.params.length) ws.contains with
+  | some code => if code.keys.all ws.contains then code.out (index ds.length ws) else d
+  | none => d
+
+def suffix (slots : List (Slot ds)) : Table :=
+  slots.map fun a => a.code.out (index ds.length (slots.map Slot.key))
+
+def emit (l : Limits) (slots : List (Slot ds)) : Table :=
+  ds.map (original ds l (slots.map Slot.key)) ++ suffix slots
+
+def Closed (slots : List (Slot ds)) :=
+  ∀ a ∈ slots, ∀ w ∈ a.code.keys, w ∈ slots.map Slot.key
+
+def Works (src os : Table) (n : Nat) (idx : Index) (ws : List Key) :=
+  ∀ w ∈ ws, ∀ vs, w.arity = vs.length →
+    Rel n (C src w.fn (w.actual vs)) (C os (idx w) vs)
+
+theorem original_ok (l : Limits) (ws : List Key) (h : World src os i)
+    (b : Bodies src os i) (hp : Present ds src) (calls : Works src os n (index ds.length ws) ws) (hi : i = n+1)
+    (d : AnfFunDecl) (vs : List PureVal) :
+    let run := fun (ts : Table) (a : AnfFunDecl) =>
+      if a.params.length == vs.length then E ts (PureEnv.bindMany [] (a.params.map Prod.fst) vs) [] a.body
+      else now none
+    Rel i (run src d) (run os (original ds l ws d)) := by
+  subst i
+  have unchanged : Rel (n+1)
+      (if d.params.length == vs.length then E src (PureEnv.bindMany [] (d.params.map Prod.fst) vs) [] d.body else now none)
+      (if d.params.length == vs.length then E os (PureEnv.bindMany [] (d.params.map Prod.fst) vs) [] d.body else now none) := by
+    split
+    · exact b _ _ _
+    · exact Rel.const _ _
+  unfold original
+  cases worker ds true l d (plain 0 d.params.length) ws.contains with
+  | none => exact unchanged
+  | some code =>
+    by_cases hc : code.keys.all ws.contains = true
+    · have ar : (code.out (index ds.length ws)).params.length = d.params.length := code.arity _
+      simp only [hc,ite_true,ar]
+      split
+      · next hl =>
+        have len := eq_of_beq hl
+        have run := code.ok (src := src) (os := os) (i := n+1) (idx := index ds.length ws)
+          ⟨fun _ => h,hp,fun k hk xs he =>
+            (calls _ (List.contains_iff_mem.mp (List.all_eq_true.mp hc _ hk)) xs he).step⟩ vs len
+        have eq : (plain 0 d.params.length).actual vs = vs := by
+          change (inputs d.params.length).map _ = _
+          rw [len,inputs_val]
+        rwa [eq] at run
+      · exact Rel.const _ _
+    · simp only [hc]; exact unchanged
+
+theorem placed (l : Limits) (slots : List (Slot ds)) {w : Key} (hw : w ∈ slots.map Slot.key) :
+    ∃ a ∈ slots, a.key = w ∧
+      (emit l slots)[index ds.length (slots.map Slot.key) w]? =
+        some (a.code.out (index ds.length (slots.map Slot.key))) := by
+  have lt : (slots.map Slot.key).idxOf w < slots.length := by
+    simpa using List.idxOf_lt_length_iff.mpr hw
+  refine ⟨slots[(slots.map Slot.key).idxOf w],List.getElem_mem _,?_,?_⟩
+  · simpa only [List.getElem_map] using List.getElem_idxOf (List.idxOf_lt_length_iff.mpr hw)
+  · unfold emit index
+    rw [List.getElem?_append_right (by simp),List.length_map,Nat.add_sub_cancel_left]
+    simp [suffix,lt]
+    rfl
+
+/-- Prove ordinary and split calls together. The intermediate source table
+has the same suffix as the target. This makes the world hypothesis valid
+for *all* PAP indices, including nested overapplications. -/
+theorem linked (l : Limits) {slots : List (Slot ds)} (closed : Closed slots) (n : Nat) :
+    let ts := ds ++ suffix slots
+    let out := emit l slots
+    let ws := slots.map Slot.key
+    Bodies ts out n ∧ Calls ts out n ∧ World ts out n ∧
+    (∀ v vs, Rel n (A ts v vs) (A out v vs)) ∧
+    Works ts out n (index ds.length ws) ws := by
+  let ts := ds ++ suffix slots
+  let out := emit l slots
+  let ws := slots.map Slot.key
+  induction n with
+  | zero =>
+    exact ⟨fun _ _ _ => Rel.zero ..,fun _ _ => Rel.zero ..,
+      ⟨fun _ _ => Rel.zero ..,fun _ _ => Rel.zero ..⟩,fun _ _ => Rel.zero ..,fun _ _ _ _ => Rel.zero ..⟩
+  | succ n ih =>
+    obtain ⟨exp,call,world,ap,splitCalls⟩ := ih
+    have h : World ts out (n+1) := ⟨rhsStep call ap,fun f vs => (call f vs).step⟩
+    have b := identical exp call world.1
+    refine ⟨b,?_,h,applyStep call ap,?_⟩
+    · intro f vs
+      by_cases hf : f < ds.length
+      · have hd := List.getElem?_eq_getElem hf
+        have ht := PrivateSlots.prefixLookup hd (suffix slots)
+        have ho : out[f]? = some (original ds l ws ds[f]) := by
+          unfold out emit ws
+          rw [List.getElem?_append_left (by simpa using hf),List.getElem?_map,hd]; rfl
+        change Rel _ (C ts f vs) (C out f vs)
+        unfold C evalPureModule
+        change ts[f]? = _ at ht
+        simp only [ht,ho]
+        have run := original_ok (ds := ds) l ws h b (fun _ _ hy => PrivateSlots.prefixLookup hy _) splitCalls rfl ds[f] vs
+        dsimp only at run
+        by_cases e : ds[f].params.length = vs.length <;>
+          by_cases g : (original ds l ws ds[f]).params.length = vs.length <;>
+          simp [e,g] at run ⊢ <;> exact run
+      · have eq : out[f]? = ts[f]? := by
+          unfold out emit ts
+          rw [List.getElem?_append_right (by simp; omega),List.getElem?_append_right (by omega),List.length_map]
+        change Rel _ (C ts _ _) (C out _ _)
+        unfold C evalPureModule
+        rw [eq]
+        cases ts[f]? with
+        | none => exact Rel.const _ _
+        | some d =>
+          by_cases len : d.params.length = vs.length
+          · simp [len]; exact b _ _ _
+          · simp [len]; exact Rel.const _ _
+    · intro w hw vs len
+      obtain ⟨a,ha,rfl,ho⟩ := placed l slots hw
+      rw [Inline.callBody _ _ _ (PrivateSlots.prefixLookup a.lookup (suffix slots)) _
+        (by simp [Key.actual,a.len]),Inline.callBody _ _ _ ho _ ((a.code.arity _).trans len)]
+      exact a.code.ok (src := ts)
+        ⟨fun _ => h,fun _ _ hy => PrivateSlots.prefixLookup hy _,fun k hk xs he => (splitCalls k (closed a ha k hk) xs he).step⟩ vs len
+
+def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true) :
+    Option (Bundle m) := do
+  let ds := m.funcs
+  let ⟨a,safe⟩ ← PrivateSlots.infer id ds m.entryFunc 32 (Array.replicate ds.length [])
+  let ws := discover ds l select
+  guard (!ws.isEmpty)
+  let slots ← ws.mapM (specialize ds l ws.contains)
+  let keys := slots.map Slot.key
+  if hc : slots.all (fun slot => slot.code.keys.all keys.contains) then
+    have closed : Closed slots := by
+      intro t ht w hw
+      exact List.contains_iff_mem.mp (List.all_eq_true.mp (List.all_eq_true.mp hc _ ht) _ hw)
+    let originals := ds.zipIdx.map fun (d,i) => plain i d.params.length
+    return ⟨⟨emit l slots,m.entryFunc⟩,originals ++ keys,by
+      intro xs v
+      have eq : C ds m.entryFunc xs = C (ds ++ suffix slots) m.entryFunc xs :=
+        funext (PrivateSlots.independent (a := a) (root := m.entryFunc) safe _ _)
+      change (∃ i, C ds m.entryFunc xs i = some v) ↔ _
+      rw [eq]
+      exact Inline.equivalent (fun n => (linked l closed n).2.1 m.entryFunc xs) v⟩
+  else none
+
+end Hybrid
+
+/-- Inline small adapters before discovering keys. A dictionary constructor
+is often a closed nullary procedure, larger than a primitive leaf. -/
+private def exposePlan (ds : Table) :=
+  let builders := (ds.map fun d => d.params.isEmpty && d.layout.isEmpty).toArray
+  (Inline.schedule ds).map fun (f,p) =>
+    (f,{p with cost := fun hot g =>
+      if p.cost hot g > 0 && builders[g]?.getD false then 40 else p.cost hot g})
+
+/-- PAP factories can form cycles through capture edges without calling
+one another. Expanding a constructor-only body is safe even in that SCC.
+Alternate substitution with expansion to see the next stage of a
+curried method, and expose the caller's case to returned products. -/
+private def wrapper : AnfExp → Bool
+  | .letVal _ (.mkPap ..) b _ | .letVal _ (.ctorBox ..) b _ | .letVal _ (.atom ..) b _ => wrapper b
+  | .ret _ => true
+  | _ => false
 
 mutual
-private def materialize (j : Nat) : Sym → Option (Emit AnfAtom)
-  | .ref i => some ⟨.var (2*i),j,id⟩
-  | .lit x => some ⟨.scalar x,j,id⟩
-  | .pap .. => none
-  | .box tag fs => do
-    let a ← materializeArgs j fs
-    return ⟨.var a.next, a.next + 2, fun e => a.wrap (.letVal a.next (.ctorBox tag a.value) e)⟩
-
-private def materializeArgs (j : Nat) : List Sym → Option (Emit (List AnfAtom))
-  | [] => some ⟨[],j,id⟩
-  | x :: xs => do
-    let a ← materialize j x
-    let b ← materializeArgs a.next xs
-    return ⟨a.value :: b.value,b.next,a.wrap ∘ b.wrap⟩
+private def returnsBox : AnfExp → Bool
+  | .letVal x (.ctorBox ..) (.ret (.var y)) _ => x == y
+  | .letVal _ _ b _ => returnsBox b
+  | .jp _ _ a b | .ifScalar _ a b => returnsBox a || returnsBox b
+  | .cases _ as d => returnsBoxes as || (match d with | none => false | some b => returnsBox b)
+  | _ => false
+private def returnsBoxes : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => returnsBox b || returnsBoxes as
 end
 
+/- For several large factories in a single caller the aggregate
+growth guard may reject the whole sweep. Fuse one immediately applied
+result at a time so each small expansion can stand on its own. -/
 mutual
-private def reify (ws : List Key) : Trace → Nat → Nat → Option (AnfExp × Nat)
-  | .ret x, n, j => do
-    let a ← materialize j x
-    return (a.wrap (.ret a.value), max (2*n) a.next)
-  | .numeric op xs t, n, j => do
-    let a ← materializeArgs j xs
-    let (body,limit) ← reify ws t (n+1) a.next
-    return (a.wrap (.letVal (2*n) (.runtimeCall (.numeric op) a.value) body),limit)
-  | .prim op x y t, n, j => do
-    let a ← materialize j x
-    let b ← materialize a.next y
-    let (body,limit) ← reify ws t (n+1) b.next
-    return (a.wrap (b.wrap (.letVal (2*n) (.prim op a.value b.value) body)),limit)
-  | .call w xs t, n, j => do
-    let a ← materializeArgs j xs
-    let f := ws.idxOf w
-    if let .ret (.ref i) := t then
-      if i == n then return (a.wrap (.tailCall f a.value), max (2*n) a.next)
-    let (body,limit) ← reify ws t (n+1) a.next
-    return (a.wrap (.letVal (2*n) (.directCall f a.value) body),limit)
-  | .casesRef i arms, n, j => do
-    let (alts,d,limit) ← reifyArms ws arms n j
-    return (.cases (2*i) alts d, limit)
-  | .branch x y z, n, j => do
-    let a ← materialize j x
-    let (yes,p) ← reify ws y n a.next
-    let (no,q) ← reify ws z n a.next
-    return (a.wrap (.ifScalar a.value yes no), max p q)
-
-private def reifyArms (ws : List Key) : TraceArms → Nat → Nat →
-    Option (List AnfAlt × Option AnfExp × Nat)
-  | .miss, n, j => some ([], none, max (2*n) j)
-  | .otherwise t, n, j => do
-    let (body,limit) ← reify ws t n j
-    return ([], some body, limit)
-  | .arm tag sc arity t rest, n, j => do
-    let (body,p) ← reify ws t (n+arity) j
-    let (alts,d,q) ← reifyArms ws rest n j
-    let ps := (List.range arity).map fun i => 2*(n+i)
-    return (.mk tag sc ps body :: alts, d, max p q)
+private def applied : AnfExp → List (Nat × Nat)
+  | .letVal x (.directCall f _) (.letVal _ (.applyN (.var y) as) b _) _ =>
+    if x == y then (f,as.length)::applied b else applied b
+  | .letVal _ _ b _ => applied b
+  | .jp _ _ a b | .ifScalar _ a b => applied a ++ applied b
+  | .cases _ as d => appliedArms as ++ (match d with | none => [] | some b => applied b)
+  | _ => []
+private def appliedArms : List AnfAlt → List (Nat × Nat)
+  | [] => []
+  | .mk _ _ _ b :: as => applied b ++ appliedArms as
 end
 
-private def worker (m : AnfModule) (ws : List Key) (w : Key) (t : Trace) :
-    Option AnfFunDecl := do
-  let d ← m.funcs[w.fn]?
-  let (body, fresh) ← reify ws t w.arity 1
-  let name := if w == plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (ws.idxOf w)
-  if w.arity > 255 then none else
-  -- Only a direct formal keeps its original parameter type. A reference
-  -- nested in a box or PAP is a field or a capture with its own type.
-  let scalarParams := (d.params.zip w.pattern).filterMap fun
-    | ((v,_), .ref i) => if d.layout.scalarParams.contains v then some (2*i) else none
-    | _ => none
-  return { name, params := (List.range w.arity).map (fun i => (2*i,.owned)), body,
-           layout := { scalarParams, scalarResult := d.layout.scalarResult }
-           nextFreshId := fresh + 1 }
+private def expandPlan (ds : Table) (products : Bool) :=
+  let g := (ds.map (Inline.edges ·.body)).toArray
+  let recs := (Inline.components g).flatMap fun
+    | [f] => if g[f]!.contains f then [f] else []
+    | xs => xs
+  let costs := (ds.zipIdx.map fun (d,f) =>
+    if wrapper d.body then 32
+    else if recs.contains f then 0
+    else if products && returnsBox d.body then 54
+    else if Inline.size d.body ≤ 14 then 18
+    else 0).toArray
+  let cost := fun (_ : Bool) (i : Nat) => costs[i]?.getD 0
+  ds.zipIdx.flatMap fun (d,f) =>
+    let fuse := (applied d.body).eraseDups.filterMap fun (i,arity) => do
+      guard (f != i)
+      let target ← ds[i]?
+      guard (Inline.returnsPap arity target.body && Inline.size target.body ≥ 12)
+      return (f,({cost := fun _ j => if i == j then 1 else 0, hot := false} : Inline.Plan))
+    if g[f]!.any (fun i => i != f && cost false i != 0) then
+      fuse ++ [(f, ({cost := fun hot i => if i == f then 0 else cost hot i, hot := false} : Inline.Plan))]
+    else fuse
+
+def reduceAdapters (products : Bool) (m : AnfModule) (l : Limits) : Nat → AnfModule
+  | 0 => m
+  | k+1 =>
+    let plan := expandPlan m.funcs products
+    if plan.isEmpty then m else
+    let next := simplify {m with funcs := Inline.sweep m.funcs plan} l
+    reduceAdapters products next l k
+
+theorem reduceAdapters_sound (products : Bool) (l : Limits) (xs : List PureVal) (v : PureVal) (k : Nat) (m : AnfModule) :
+    (∃ i, evalPureModule i m xs = some v) ↔
+    (∃ i, evalPureModule i (reduceAdapters products m l k) xs = some v) := by
+  induction k generalizing m with
+  | zero => rfl
+  | succ k ih =>
+    rw [reduceAdapters]
+    dsimp only
+    split
+    · rfl
+    · refine Iff.trans ?_ (ih _)
+      refine Iff.trans ?_ (simplify_sound _ _ _ _)
+      exact Inline.sweep_sound _ _ _ _ _
+
+/-- Inlining can turn a call returning a closure into a new direct
+edge, or expose the product carried on the next iteration. Use the
+remaining suffix budget for these original targets. Do not respecialize
+generated workers or register the same pattern twice. -/
+private def closeAdapters {m : AnfModule} (b : Bundle m) (l : Limits) : Bundle m :=
+  let rounds := 2 * l.inlineDepth
+  let out := reduceAdapters true b.out l rounds
+  have ok := fun xs v => (b.sound xs v).trans (reduceAdapters_sound true l xs v rounds b.out)
+  let available := l.maxWorkers - (b.keys.length - m.funcs.length)
+  let pick := fun (w : Key) => w.fn < m.funcs.length && !b.keys.contains w &&
+    (w.pattern.any (fun x => x matches .pap ..) ||
+      (w.pattern.any (fun x => x matches .box ..) &&
+       out.funcs[w.fn]?.any fun d => (Inline.edges d.body).contains w.fn))
+  if available == 0 || rounds == 0 then ⟨out,b.keys,ok⟩ else
+  match Hybrid.build? out {l with maxWorkers := available} pick with
+  | none => ⟨out,b.keys,ok⟩
+  | some next =>
+    ⟨next.out,b.keys ++ next.keys.drop out.funcs.length,
+      fun xs v => (ok xs v).trans (next.sound xs v)⟩
+
+def openBundle (m : AnfModule) (l : Limits) : Bundle m :=
+  let plan := if l.inlineDepth == 0 then [] else exposePlan m.funcs
+  let exposed : AnfModule := ⟨Inline.sweep m.funcs plan,m.entryFunc⟩
+  let ready := reduceAdapters false (simplify exposed l) l l.inlineDepth
+  have before : ∀ xs v, (∃ i, evalPureModule i m xs = some v) ↔
+      (∃ j, evalPureModule j ready xs = some v) := fun xs v =>
+    Iff.trans (b := ∃ i, evalPureModule i exposed xs = some v)
+      (by exact Inline.sweep_sound plan m.funcs m.entryFunc xs v)
+      ((simplify_sound exposed l xs v).trans (reduceAdapters_sound false l xs v l.inlineDepth _))
+  let deep := {l with depth := l.depth * 3}
+  match Hybrid.build? ready deep with
+  | some b =>
+    let final := closeAdapters b deep
+    ⟨final.out,final.keys,fun xs v => (before xs v).trans (final.sound xs v)⟩
+  | none => ⟨ready,m.funcs.zipIdx.map (fun (d,i) => plain i d.params.length),before⟩
+
+/-- Dynamic calls keep every original slot. A PAP supplied by an external
+    caller may refer to any one of them, even a previously unreachable one. -/
+def bundle? (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) :=
+  match build m roots l with
+  | some b => some b
+  | none => do
+    guard ((m.funcs.length ≤ l.maxWorkers || roots.length < l.maxWorkers) && m.entryFunc < m.funcs.length &&
+      roots.all (· < m.funcs.length))
+    return openBundle m l
 
 def specializeRoots? (m : AnfModule) (roots : List Nat) (l : Limits := {}) :
-    Option (AnfModule × List Key) := do
-  let ws ← roots.foldlM (init := []) fun ws i => do
-    let d ← m.funcs[i]?
-    return enqueue ws (plain i d.params.length)
-  let c : Config := { ds := m.funcs, depth := l.depth, inlineDepth := l.inlineDepth }
-  let (ws,ts) ← collect c l.budget l.maxWorkers ws []
-  let ds ← (ws.zip ts).mapM fun (w,t) => worker m ws w t
-  return (⟨ds,0⟩,ws)
+    Option (AnfModule × List Key) :=
+  (bundle? m roots l).map fun b => (b.out,b.keys)
 
-def specialize? (m : AnfModule) (l : Limits := {}) : Option (AnfModule × List Key) :=
-  specializeRoots? m [m.entryFunc] l
+def specialize? (m : AnfModule) (l : Limits := {}) := specializeRoots? m [m.entryFunc] l
 
-/-- Discover each root with its own limits. Reject a cone independently
-    if reconstruction or replay fails, even if discovery succeeded. -/
-private def cone (m : AnfModule) (l : Limits) (i : Nat) : List Key :=
-  let root := {m with entryFunc := i}
-  match specialize? root l with
-  | some (out,ws) => if checkAnfSpecialize root out ws l then ws else []
-  | none => []
+theorem specializeRoots_sound {m out : AnfModule} {roots : List Nat} {l : Limits} {ws : List Key}
+    (h : specializeRoots? m roots l = some (out,ws)) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+      (∃ j, evalPureModule j out args = some v) := by
+  obtain ⟨b,_,he⟩ := Option.map_eq_some_iff.mp h
+  cases he
+  exact b.sound args v
 
-private def originalSlots (m : AnfModule) :=
-  m.funcs.zipIdx.map fun (d,i) => plain i d.params.length
+def compact (m : AnfModule) (l : Limits) : AnfModule :=
+  match build m [m.entryFunc] l with
+  | some b => b.out
+  | none => (openBundle m l).out
 
-private def rebuild (m : AnfModule) (l : Limits) (slots ws : List Key) :
-    Option (List AnfFunDecl) :=
-  slots.mapM fun w => do
-    if ws.contains w then
-      let t ← summarize (source m l ws) l.budget w
-      worker m slots w t
-    else m.funcs[w.fn]?
+theorem compact_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+      (∃ j, evalPureModule j (compact m l) args = some v) := by
+  unfold compact
+  split
+  · next b _ => exact b.sound args v
+  · exact (openBundle m l).sound args v
 
-/-- Keep the original ABI slots for direct calls, tail calls and PAPs in
-    skipped code. Rebuild the accepted cones together to share workers and
-    resolve calls at their final indices, then replay the combined table. -/
-def specializeIndependently (m : AnfModule) (roots : List Nat) (l : Limits := {}) :
-    AnfModule :=
-  let ws := (roots.eraseDups.flatMap (cone m l)).eraseDups
-  if ws.isEmpty || !roots.all (· < m.funcs.length) then m else
-  let originals := originalSlots m
-  let slots := originals ++ ws.filter fun w => !originals.contains w
-  match rebuild m l slots ws with
-  | none => m
-  | some ds =>
-    let out := {m with funcs := ds}
-    if checkWorkers m out slots ws l then out else m
+/-- Expose small primitive methods after specializing dictionary slots.
+    A later sweep handles branching callers once their ABI is fixed. -/
+def methods (m : AnfModule) (l : Limits) : AnfModule :=
+  if l.inlineDepth == 0 then m else
+  let plan := (Inline.schedule m.funcs).map fun (f,p) =>
+    (f,{p with cost := fun hot g => min (p.cost hot g) 4})
+  {m with funcs := Inline.sweep m.funcs plan}
 
-/-- Unsupported operations and exhausted budgets leave the whole module intact. -/
+theorem methods_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+      (∃ j, evalPureModule j (methods m l) args = some v) := by
+  unfold methods
+  split
+  · rfl
+  · exact Inline.sweep_sound _ _ _ _ _
+
 def optimizeAnf (m : AnfModule) (l : Limits := {}) : AnfModule :=
-  match specialize? m l with
-  | some (out,ws) => if checkAnfSpecialize m out ws l then out else m
-  | none => m
+  compact (methods (compact m l) l) l
+
+theorem optimizeAnf_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
+    (∃ f, evalPureModule f m args = some v) ↔
+    (∃ g, evalPureModule g (optimizeAnf m l) args = some v) :=
+  (compact_sound m l args v).trans ((methods_sound _ l args v).trans (compact_sound _ l args v))
 
 /-! Measurements count syntax over the whole worker table, not a selected entry. -/
 
@@ -1168,7 +2161,7 @@ structure Count where
 
 mutual
 private def countExp : AnfExp → Count → Count
-  | .letVal _ r b, s => countExp b (match r with
+  | .letVal _ r b _, s => countExp b (match r with
     | .mkPap .. => { s with pap := s.pap+1 }
     | .applyN .. => { s with apply := s.apply+1 }
     | .ctorBox .. => { s with box := s.box+1 }
@@ -1218,12 +2211,15 @@ def rcMeasure (m : AnfModule) (x : UInt64) : Option (UInt64 × Nat) := do
   | .ok (.scalar n,h) => some (n,h.freshAllocs)
   | _ => none
 
-example : evalPureModule 32 dictBench [.scalar 15] = some (.scalar 42) := rfl
+local instance (x : Option PureVal) (z : UInt64) : Decidable (x = some (.scalar z)) := by
+  cases x with
+  | none => exact isFalse (by simp)
+  | some v =>
+    cases v with
+    | scalar y => exact decidable_of_iff (y = z) (by simp)
+    | _ => exact isFalse (by simp)
 
-set_option maxRecDepth 8192 in
-theorem dictionary_accepted : (match specialize? dictBench with
-    | some (out,ws) => checkAnfSpecialize dictBench out ws
-    | _ => false) = true := by decide +kernel
+example : evalPureModule 32 dictBench [.scalar 15] = some (.scalar 42) := by decide +kernel
 
 set_option maxRecDepth 8192 in
 theorem dictionary_allocations : evalPureModule 32 dictBench [.scalar 15] = some (.scalar 42) ∧
@@ -1231,7 +2227,7 @@ theorem dictionary_allocations : evalPureModule 32 dictBench [.scalar 15] = some
     count dictBench = ⟨1,2,1,1⟩ ∧ count (optimizeAnf dictBench) = ⟨0,0,0,1⟩ ∧
     rcMeasure dictBench 15 = some (42,2) ∧
     rcMeasure (optimizeAnf dictBench) 15 = some (42,0) :=
-  ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- #tooth. Change only the actual capture. The same worker and calling
 convention would now add 16 twice, returning 44 on the witness input. -/
@@ -1240,159 +2236,11 @@ def corruptCapture (m : AnfModule) : AnfModule :=
   | [] => m
   | d :: ds => { m with funcs := { d with body := .tailCall 1 [.scalar 16,.scalar 12] } :: ds }
 
-set_option maxRecDepth 8192 in
+set_option maxRecDepth 32768 in
 theorem tooth_capture_refused :
-    (match specialize? dictBench with
-    | some (out,ws) => checkAnfSpecialize dictBench (corruptCapture out) ws
-    | none => true) = false ∧
+    evalPureModule 32 (optimizeAnf dictBench) [.scalar 15] = some (.scalar 42) ∧
     evalPureModule 32 (corruptCapture (optimizeAnf dictBench)) [.scalar 15] =
-      some (.scalar 44) := ⟨rfl,rfl⟩
-
-private theorem inputs_val (xs : List PureVal) :
-    (inputs xs.length).map (Sym.val (store xs)) = xs := by
-  apply List.ext_getElem
-  · simp [inputs]
-  · intro i hi hj
-    simp [inputs, Sym.val, store, hj]
-
-private theorem checked_pair {m out : AnfModule} {slots ws : List Key} {l : Limits}
-    (h : ws.all (fun w => matchesTrace (summarize (source m l ws) l.budget w)
-      (summarize (targetAt out slots ws) l.budget w)) = true) :
-    Paired (source m l ws) (targetAt out slots ws) l.budget := by
-  refine ⟨fun _ => rfl, ?_⟩
-  intro w hw
-  have hp := List.all_eq_true.mp h w (List.contains_iff_mem.mp hw)
-  unfold matchesTrace at hp
-  split at hp <;> try contradiction
-  next x y hx hy =>
-    rw [← beq_iff_eq.mp hp] at hy
-    exact ⟨x,hx,hy⟩
-
-private theorem entry_arity {m : AnfModule} {xs : List PureVal} {v : PureVal} {f : Nat}
-    (hr : evalPureModule f m xs = some v) (d : AnfFunDecl)
-    (hd : m.funcs[m.entryFunc]? = some d) : d.params.length = xs.length := by
-  simp only [evalPureModule,hd] at hr
-  split at hr
-  · exact beq_iff_eq.mp (by assumption)
-  · contradiction
-
-/-- Both directions quantify over arbitrary PureVal inputs, including non-scalars.
-Fuel is an interpreter depth bound. The trace can charge different depths on the two sides. -/
-theorem checkAnfSpecializeAt_sound (m out : AnfModule) (slots ws : List Key) (l : Limits)
-    (h : checkAnfSpecializeAt m out slots ws l = true) (args : List PureVal) (v : PureVal) :
-    (∃ f, evalPureModule f m args = some v) ↔ (∃ g, evalPureModule g out args = some v) := by
-  unfold checkAnfSpecializeAt checkWorkers at h
-  cases hd : m.funcs[m.entryFunc]? with
-  | none => rw [hd] at h; contradiction
-  | some d =>
-    rw [hd] at h
-    simp only [Bool.and_eq_true, beq_iff_eq] at h
-    obtain ⟨⟨hw,ho⟩,_,hall⟩ := h
-    let w := plain m.entryFunc d.params.length
-    have hp := checked_pair hall
-    have hw' : (source m l ws).allowed w = true := hw
-    have hrev : Paired (targetAt out slots ws) (source m l ws) l.budget :=
-      ⟨fun _ => rfl, fun k hk => by
-        obtain ⟨t,a,b⟩ := hp.2 k hk
-        exact ⟨t,b,a⟩⟩
-    have left (ha : d.params.length = args.length) (f : Nat) :
-        (source m l ws).exec w args f = evalPureModule f m args := by
-      change invoke m.funcs m.entryFunc f ((inputs d.params.length).map _) = _
-      rw [ha, inputs_val]
-      rfl
-    have right (ha : d.params.length = args.length) (f : Nat) :
-        (targetAt out slots ws).exec w args f = evalPureModule f out args := by
-      change invoke out.funcs (slots.idxOf w) f ((inputs d.params.length).map _) = _
-      change out.entryFunc = slots.idxOf w at ho
-      rw [ha, inputs_val, ← ho]
-      rfl
-    constructor
-    · rintro ⟨f,hf⟩
-      have ha := entry_arity hf d hd
-      rw [← left ha] at hf
-      exact ⟨_, (right ha _).symm.trans (transfer hp f w args v hw' hf _ (Nat.le_refl _))⟩
-    · rintro ⟨g,hg⟩
-      obtain ⟨t,_,ht⟩ := hp.2 w hw'
-      simp only [summarize, Bind.bind, Option.bind_eq_some_iff] at ht
-      obtain ⟨d',hd',ht⟩ := ht
-      split at ht <;> try contradiction
-      next ok =>
-        change out.funcs[slots.idxOf w]? = some d' at hd'
-        change out.entryFunc = slots.idxOf w at ho
-        rw [← ho] at hd'
-        have ha : d.params.length = args.length := by
-          simp [Config.formals, targetAt, inputs, w, plain] at ok
-          exact ok.1.trans (entry_arity hg d' hd')
-        rw [← right ha] at hg
-        exact ⟨_, (left ha _).symm.trans (transfer hrev g w args v hw' hg _ (Nat.le_refl _))⟩
-
-theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits)
-    (h : checkAnfSpecialize m out ws l = true) (args : List PureVal) (v : PureVal) :
-    (∃ f, evalPureModule f m args = some v) ↔ (∃ g, evalPureModule g out args = some v) :=
-  checkAnfSpecializeAt_sound m out ws ws l h args v
-
-private theorem original_index {m : AnfModule} {i : Nat} {d : AnfFunDecl}
-    (hd : m.funcs[i]? = some d) (extra : List Key) :
-    (originalSlots m ++ extra).idxOf (plain i d.params.length) = i := by
-  have hi : (originalSlots m)[i]? = some (plain i d.params.length) := by
-    simp [originalSlots, List.getElem?_zipIdx, hd]
-  have hm := List.mem_of_getElem? hi
-  rw [List.idxOf_append, ite_eq_left hm]
-  have he := congrArg Key.fn (List.getElem_idxOf (List.idxOf_lt_length_iff.mpr hm))
-  simpa only [originalSlots, List.getElem_map, List.getElem_zipIdx, Nat.zero_add, plain] using he
-
-/-- Every independently accepted export retains its semantics in the
-    merged module at its original index, even when the main entry failed. -/
-theorem specializeIndependently_sound (m : AnfModule) (roots : List Nat) (l : Limits)
-    (i : Nat) (hi : i ∈ roots) (out : AnfModule) (keys : List Key)
-    (hs : specialize? {m with entryFunc := i} l = some (out,keys))
-    (hc : checkAnfSpecialize {m with entryFunc := i} out keys l = true)
-    (args : List PureVal) (v : PureVal) :
-    (∃ f, evalPureModule f {m with entryFunc := i} args = some v) ↔
-    (∃ g, evalPureModule g {specializeIndependently m roots l with entryFunc := i}
-      args = some v) := by
-  have hk : cone m l i = keys := by simp only [cone, hs, hc, ite_true]
-  unfold checkAnfSpecialize checkAnfSpecializeAt at hc
-  dsimp only at hc
-  cases hd : m.funcs[i]? with
-  | none => rw [hd] at hc; contradiction
-  | some d =>
-    rw [hd] at hc
-    simp only [Bool.and_eq_true] at hc
-    let ws := (roots.eraseDups.flatMap (cone m l)).eraseDups
-    have hm : plain i d.params.length ∈ ws := by
-      apply List.mem_eraseDups.mpr
-      apply List.mem_flatMap.mpr
-      exact ⟨i, List.mem_eraseDups.mpr hi, hk.symm ▸ List.contains_iff_mem.mp hc.1.1⟩
-    unfold specializeIndependently
-    dsimp only
-    split
-    · rfl
-    split
-    · rfl
-    split
-    · next h =>
-      let slots := originalSlots m ++ ws.filter fun w => !(originalSlots m).contains w
-      apply checkAnfSpecializeAt_sound _ _ slots ws l _ args v
-      unfold checkAnfSpecializeAt
-      dsimp only
-      rw [hd]
-      simp only [Bool.and_eq_true, beq_iff_eq]
-      exact ⟨⟨List.contains_iff_mem.mpr hm, (original_index hd _).symm⟩, h⟩
-    · rfl
-
-set_option maxRecDepth 8192 in
-example : evalPureModule 5 (optimizeAnf dictBench) [.scalar 7] = some (.scalar 26) := rfl
-
-theorem optimizeAnf_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
-    (∃ f, evalPureModule f m args = some v) ↔
-    (∃ g, evalPureModule g (optimizeAnf m l) args = some v) := by
-  unfold optimizeAnf
-  split
-  · split
-    · exact checkAnfSpecialize_sound _ _ _ _ (by assumption) _ _
-    · rfl
-  · rfl
+      some (.scalar 44) := by decide +kernel
 
 /-- Nat.fold with a captured step, a strict state pair and a genuine tail
 back-edge. Each iteration eliminates both the apply and the pair. -/
@@ -1412,7 +2260,7 @@ def foldBench : AnfModule :=
   ⟨[main,loop,dictBench.funcs[2]!],0⟩
 
 set_option maxRecDepth 16384 in
-example : evalPureModule 64 foldBench [.scalar 10] = some (.scalar 42) := rfl
+example : evalPureModule 64 foldBench [.scalar 10] = some (.scalar 42) := by decide +kernel
 
 set_option maxRecDepth 16384 in
 theorem fold_allocations :
@@ -1420,7 +2268,7 @@ theorem fold_allocations :
     count foldBench = ⟨1,1,1,2⟩ ∧ count (optimizeAnf foldBench) = ⟨0,0,0,2⟩ ∧
     rcMeasure foldBench 10 = some (42,5) ∧
     rcMeasure (optimizeAnf foldBench) 10 = some (42,0) :=
-  ⟨rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- Dynamic list input. Both paths are replayed, and the worker gets only
     the accumulator and list after specializing away the binary closure. -/
@@ -1439,7 +2287,7 @@ def listInput : List PureVal :=
   [.ctor 1 [.scalar 7,.ctor 1 [.scalar 15,.ctor 1 [.scalar 20,.scalar 0]]]]
 
 set_option maxRecDepth 8192 in
-example : evalPureModule 64 listBench listInput = some (.scalar 42) := rfl
+example : evalPureModule 64 listBench listInput = some (.scalar 42) := by decide +kernel
 
 set_option maxRecDepth 8192 in
 theorem list_worker :
@@ -1447,7 +2295,7 @@ theorem list_worker :
     evalPureModule 64 (optimizeAnf listBench) [.scalar 0] = some (.scalar 0) ∧
     ((optimizeAnf listBench).funcs.map (·.params.length)) = [1,2] ∧
     count (optimizeAnf listBench) = ⟨0,0,0,2⟩ :=
-  ⟨rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- A runtime search tree with empty, leaf and five-field colored node
     constructors. Pass the comparison method in a one-field dictionary. -/
@@ -1487,19 +2335,19 @@ theorem rbtree_dictionary_specialized :
     evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 8,tree] = some (.scalar 23) ∧
     evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,.scalar 0] = some (.scalar 0) ∧
     evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,.ctor 2 []] = some (.scalar 99) :=
-  ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- A direct call remains visible when inlining is disabled. Both captures
     and actual arguments still have to agree with the worker signature. -/
 def noInline : Limits := { inlineDepth := 0 }
 
 set_option maxRecDepth 8192 in
-example : evalPureModule 64 (optimizeAnf dictBench noInline) [.scalar 15] = some (.scalar 42) := rfl
+example : evalPureModule 64 (optimizeAnf dictBench noInline) [.scalar 15] = some (.scalar 42) := by decide +kernel
 
 set_option maxRecDepth 8192 in
 theorem direct_saturation :
     count (optimizeAnf dictBench noInline) = ⟨0,0,0,3⟩ ∧
-    rcMeasure (optimizeAnf dictBench noInline) 15 = some (42,0) := ⟨rfl,rfl⟩
+    rcMeasure (optimizeAnf dictBench noInline) 15 = some (42,0) := by decide +kernel
 
 /-- The only call lives in the default. Replaying a different default
     must fail even when every explicit alternative still agrees. -/
@@ -1511,15 +2359,12 @@ private def defaultBench (n : UInt64) : AnfModule :=
       (some (.tailCall 1 [.scalar 40,.scalar n])) }
   ⟨[d,dictBench.funcs[2]!],0⟩
 
-set_option maxRecDepth 16384 in
+set_option maxRecDepth 32768 in
 theorem tooth_default_refused :
-    (match specialize? (defaultBench 2) noInline with
-    | none => false
-    | some (out,ws) => checkAnfSpecialize (defaultBench 2) out ws noInline &&
-        !checkAnfSpecialize (defaultBench 3) out ws noInline) = true ∧
+    evalPureModule 16 (optimizeAnf (defaultBench 3) noInline) [.array []] = some (.scalar 43) ∧
     evalPureModule 16 (optimizeAnf (defaultBench 2) noInline) [.array []] = some (.scalar 42) ∧
     evalPureModule 16 (optimizeAnf (defaultBench 2) noInline) [.ctor 2 []] = some (.scalar 2) :=
-  ⟨rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- #tooth. A one-argument call to a binary PAP must not become a direct call.
 The pure program returns a function. A forged worker drops the capture. -/
@@ -1531,108 +2376,9 @@ def unsaturated : AnfModule :=
 
 example : evalPureModule 8 unsaturated [.scalar 7] = some (.pap 1 2 [.scalar 7]) := rfl
 
-theorem tooth_unsaturated_refused :
-    checkAnfSpecialize unsaturated
-      ⟨[{ name := "bad", params := [(0,.owned)], body := .ret (.var 0) }],0⟩
-      [plain 0 1] = false ∧ specialize? unsaturated = none := ⟨rfl,rfl⟩
+theorem under_applied :
+    (count (optimizeAnf unsaturated)).apply = 0 ∧
+    evalPureModule 8 (optimizeAnf unsaturated) [.scalar 7] = some (.pap 1 2 [.scalar 7]) :=
+  ⟨rfl,rfl⟩
 
 end Sinter.Perceus.Specialize
-
-namespace Sinter.Perceus.Inline
-open TailModMonoid
-
-mutual
-def edges : AnfExp → List Nat
-  | .letVal _ r e => match r with
-    | .directCall f _ | .mkPap f .. => f :: edges e
-    | _ => edges e
-  | .tailCall f _ => [f]
-  | .ifScalar _ l r | .jp _ _ l r => edges l ++ edges r
-  | .cases _ as d => altEdges as ++ (match d with | some e => edges e | none => [])
-  | .dup _ e | .drop _ e | .dropReuse _ e | .reset _ _ _ _ e => edges e
-  | _ => []
-def altEdges : List AnfAlt → List Nat
-  | [] => []
-  | .mk _ _ _ e :: es => edges e ++ altEdges es
-end
-
-abbrev Graph := Array (List Nat)
-structure Walk where
-  seen : Array Bool
-  order : List Nat := []
-
--- Kosaraju. A path has at most |V| first visits.
-def dfs (g : Graph) : Nat → Walk → Nat → Walk
-  | 0, s, _ => s
-  | k+1, s, x =>
-    if s.seen[x]?.getD true then s else
-    let z := (g[x]?.getD []).foldl (dfs g k) {s with seen := s.seen.set! x true}
-    {z with order := x :: z.order}
-
-def components (g : Graph) : List (List Nat) :=
-  let vs := List.range g.size
-  let init : Walk := ⟨Array.replicate g.size false,[]⟩
-  let order := (vs.foldl (dfs g g.size) init).order
-  let rev := vs.foldl (init := (Array.replicate g.size [] : Graph)) fun a x =>
-    g[x]!.foldl (init := a) fun b y =>
-      if y < g.size then b.set! y (x :: b[y]!) else b
-  (order.foldl (init := (init.seen, ([] : List (List Nat)))) fun (seen,cs) x =>
-    if seen[x]! then (seen,cs) else
-    let z := dfs rev g.size ⟨seen,[]⟩ x
-    (z.seen,z.order :: cs)).2
-
-def schedule (ds : Table) : List (Nat × Plan) :=
-  let g := (ds.map (edges ·.body)).toArray
-  let cs := components g
-  let recs := cs.flatMap fun
-    | [f] => if g[f]!.contains f then [f] else []
-    | xs => xs
-  let uses := g.toList.foldl (init := Array.replicate g.size 0) fun acc es =>
-    es.foldl (init := acc) fun a f => if f < a.size then a.set! f (a[f]!+1) else a
-  let cost := fun (hot : Bool) (f : Nat) =>
-    if recs.contains f then 0 else if hot then 96 else if uses[f]? == some 1 then 64 else 24
-  cs.flatten.filterMap fun f =>
-    if g[f]!.any (fun k => !recs.contains k) then some (f,⟨cost,recs.contains f⟩) else none
-
-def sweep (ds : Table) (todo : List (Nat × Plan)) :=
-  todo.foldl (fun fs p => one fs p.1 p.2) ds
-
-theorem sweep_sound (todo : List (Nat × Plan)) (ds : Table) (g : Nat) (vs : List PureVal) (v : PureVal) :
-    (∃ i, invoke ds i g vs = some v) ↔ (∃ j, invoke (sweep ds todo) j g vs = some v) := by
-  induction todo generalizing ds with
-  | nil => rfl
-  | cons a as ih => exact (one_sound ds a.1 a.2 g vs v).trans (ih _)
-
-def signature (d : AnfFunDecl) :=
-  (d.name,d.params,d.layout.scalarParams,d.layout.scalarResult,d.layout.wideResult)
-
-theorem sweep_signature (todo : List (Nat × Plan)) (ds : Table) (g : Nat) :
-    ((sweep ds todo)[g]?).map signature = ds[g]?.map signature := by
-  induction todo generalizing ds with
-  | nil => rfl
-  | cons p ps ih =>
-    change ((sweep (one ds p.1 p.2) ps)[g]?).map signature = _
-    rw [ih,one_at]
-    cases ds[g]? with
-    | none => rfl
-    | some d =>
-      simp only [Option.map_some]
-      split <;> rfl
-
-end Sinter.Perceus.Inline
-
-namespace Sinter.Perceus
-
-def inlineSmallFuncs (m : AnfModule) : AnfModule :=
-  {m with funcs := Inline.sweep m.funcs (Inline.schedule m.funcs)}
-
-theorem inlineSmallFuncs_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
-    (∃ i, evalPureModule i m args = some v) ↔
-    (∃ j, evalPureModule j (inlineSmallFuncs m) args = some v) :=
-  Inline.sweep_sound _ _ _ _ _
-
-theorem inlineSmallFuncs_signatures (m : AnfModule) (i : Nat) :
-    (inlineSmallFuncs m).funcs[i]?.map Inline.signature = m.funcs[i]?.map Inline.signature :=
-  Inline.sweep_signature _ _ _
-
-end Sinter.Perceus

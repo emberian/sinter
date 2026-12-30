@@ -30,13 +30,13 @@ def tight (direct : Bool) : Bool :=
   match m.funcs with
   | [entry,_,w] =>
     let seed := match entry.body with
-      | .letVal _ (.directCall 2 [.var 0,.scalar 2,.scalar 10]) _ => true
+      | .letVal _ (.directCall 2 [.var 0,.scalar 2,.scalar 10]) _ _ => true
       | _ => false
     let loop := match w.body with
-      | .ifScalar (.var 0) (.letVal _ (.prim .add ..) (.letVal _ (.prim .sub ..) next)) _ =>
+      | .ifScalar (.var 0) (.letVal _ (.prim .add ..) (.letVal _ (.prim .sub ..) next _) _) _ =>
         match next with
         | .tailCall 2 [.var 8,.var 6,.var _] => !direct
-        | .letVal _ (.directCall 2 [.var 8,.var 6,.var _]) _ => direct
+        | .letVal _ (.directCall 2 [.var 8,.var 6,.var _]) _ _ => direct
         | _ => false
       | _ => false
     seed && loop && w.name == "$sc_go" && w.params.length == 3 && (count m).box == 0
@@ -76,7 +76,7 @@ theorem join_worker :
     (match opt.funcs[0]!.body with
      | .jp 0 [1,_] (.ifScalar (.var 1) _ _) (.jmp 0 [.var 0,.scalar 2]) => true
      | _ => false) = true :=
-  ⟨rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 /-- #tooth. A differently tagged back edge cannot use the specialized join. -/
 theorem tooth_mixed_join :
@@ -96,7 +96,7 @@ theorem tooth_nested_growth :
     let m := specConstr nestedSome
     m.funcs.length = 2 ∧ m.funcs[1]!.params.length = 1 ∧
     (match m.funcs[1]!.body with
-     | .letVal 2 (.ctorBox 1 [_]) (.tailCall 1 [.var 2]) => true
+     | .letVal 2 (.ctorBox 1 [_]) (.tailCall 1 [.var 2]) _ => true
      | _ => false) = true :=
   ⟨rfl,rfl,rfl⟩
 
@@ -144,7 +144,7 @@ theorem tooth_keep_ordinary :
     m.funcs.length = 3 ∧ (count m).box = 1 ∧
     evalPureModule 32 m [] = some (.ctor 2 [.scalar 1]) ∧
     (match m.funcs[0]!.body with
-     | .letVal 0 (.ctorBox 2 _) (.letVal _ (.directCall 2 [.var 0,.scalar 42]) _) => true
+     | .letVal 0 (.ctorBox 2 _) (.letVal _ (.directCall 2 [.var 0,.scalar 42]) _ _) _ => true
      | _ => false) = true :=
   ⟨rfl,rfl,rfl,rfl⟩
 

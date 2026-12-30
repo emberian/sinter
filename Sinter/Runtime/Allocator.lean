@@ -138,7 +138,7 @@ def procReturnPoolIdx : UInt16 := 30
 def fullSummary : UInt64 := 0xffffffff
 def procTakeSpanIdx : UInt16 := 18
 def procPoolIdx : UInt16 := 19
-def procSatbLogIdx : UInt16 := 20
+def procSatbLogIdx : UInt16 := Perceus.runtimeSatbLogIdx
 def procBarrierIdx : UInt16 := 21
 def procShadeIdx : UInt16 := 22
 def procMarkIdx : UInt16 := 23
@@ -365,8 +365,8 @@ def returnPoolFunc : SinterFunc :=
 open AllocBuildM in
 /-- Allocate one header plus both field prefixes. Invalid counts trap before any
     write. On exhaustion, take at most one 64-node slice of deferred
-    work and retry the requested class before reporting OOM. The first six classes coincide
-    with IncineratorRuntime, the final three cover all split layouts. -/
+    work and retry the requested class before reporting OOM. The three
+    largest classes accommodate split layouts. -/
 private def buildAlloc (process : Bool) : SinterFunc :=
   buildProc "mach_alloc_obj" 2 do
     let entry ← reserveBlock [.i64,.i64]
@@ -734,7 +734,7 @@ def resetObjFunc : SinterFunc :=
 
 open AllocBuildM in
 /-- `proc 4` — `mach_reuse_or_alloc(reuseTok, tag, layout) -> ptr`:
-    If `reuseTok ≥ 128`, `(reuseTok &&& 1) == 0`, and `totalFields(Arena0[reuseTok] >>> 48) == totalFields(layout)`:
+    If `reuseTok ≥ 128`, `(reuseTok &&& 1) == 0`, and both payload counts have the same bit length:
     writes new header `1 ||| (tag <<< 32) ||| (layout <<< 48)` in place at `Arena0[reuseTok]`
     (`0` increment to `allocCount`!) and returns `reuseTok`.
     Otherwise recycles `reuseTok` (if boxed) via `proc 5` (`mach_free_shell`) and tail-calls
@@ -764,7 +764,10 @@ def reuseOrAllocFunc : SinterFunc :=
     enterBlock bCheckSize
     let shellHdr ← load64 heapViewId reuseTok 0
     let shellNf  ← totalFields (← aluI .lshr64 shellHdr 48)
-    let matchNf  ← alu .and64 (← cmp .eq shellNf nfields) (← cmp .ule layout (← constI64 0xFFFF))
+    -- CLZ distinguishes zero from all regular payload classes. Compact
+    -- heaps can only round up, so this credit works on either heap.
+    let same ← cmp .eq (← alu .clz64 shellNf shellNf) (← alu .clz64 nfields nfields)
+    let matchNf ← alu .and64 same (← cmp .ule layout (← constI64 0xFFFF))
     endBrCond matchNf bReuseHit [] bFreeMiss []
 
     enterBlock bReuseHit
@@ -1476,6 +1479,10 @@ def scanRootsFunc : SinterFunc :=
     let next ← reserveBlock
     let rows ← reserveBlock [.i64]
     let read ← reserveBlock
+    let frames ← reserveBlock
+    let slots ← reserveBlock [.i64]
+    let visitSlot ← reserveBlock
+    let advanceRow ← reserveBlock
     let done ← reserveBlock
     enterBlock entry
     let z ← constI64 0
@@ -1520,6 +1527,22 @@ def scanRootsFunc : SinterFunc :=
     endBrCond (← cmp .ult t (← acquire 0 z offParticipants)) read [] done []
     enterBlock read
     let _ ← callI64 procLogsIdx [t,← constI64 1]
+    -- Participants are parked. Scratch slots have no ownership bitmap,
+    -- but their scanned fields are roots just like ordinary owned edges.
+    endBrCond (← cmp .uge (← load64 0 z offHeapLimit) (← constI64 65536)) frames [] advanceRow []
+    enterBlock frames
+    let baseRow ← aluI .add64 (← aluI .shl64 t 7) Perceus.frameBase
+    endBr slots [← aluI .and64 (← load64 0 baseRow) 7]
+    enterBlock slots
+    obs 147
+    let used := slots.params[0]!
+    endBrCond used visitSlot [] advanceRow []
+    enterBlock visitSlot
+    let off ← alu .mul64 (← alu .ctz64 used used) (← constI64 Perceus.frameStride.toUInt64)
+    let p ← alu .add64 (← aluI .add64 baseRow 8) off
+    let _ ← callI64 procFieldsIdx [p]
+    endBr slots [← alu .and64 used (← aluI .sub64 used 1)]
+    enterBlock advanceRow
     endBr rows [← aluI .add64 t 1]
     enterBlock done
     endRet (← load64 0 z offGray)

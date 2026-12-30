@@ -28,9 +28,9 @@ case "$(uname -sm)" in
 
     "$cli" compile-olean "$prelude" "$program" \
       --entry real_scalar_bench --entry real_tree_bench --entry real_branch_bench \
-      --name real_lean_prog --out-dir "$out"
+      --target all --name real_lean_prog --out-dir "$out"
     "$cli" compile-olean "$prelude" "$program" \
-      --entry real_scalar_bench --plugin --out-dir "$out"
+      --entry real_scalar_bench --plugin --target all --out-dir "$out"
 
     for lib in "$stem" "$plugin"; do
       dyn="$(readelf -dW "$out/$lib.so")"

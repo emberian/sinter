@@ -75,7 +75,7 @@ def baseline (i : Input) : Except ScheduleError (Output i.raw × String) :=
 
 /-- Local to this command environment. Replay the selected schedule when the
 user asks to execute it, so edits and attribute changes cannot reuse old code. -/
-initialize schedules : EnvExtension (NameMap (List ScheduleStep)) ←
+initialize schedules : EnvExtension (Lean.NameMap (List ScheduleStep)) ←
   registerEnvExtension (pure {}) (asyncMode := .sync)
 
 private def currentSteps (i : Input) : CommandElabM (Option (List ScheduleStep)) := do
@@ -104,7 +104,7 @@ private def header (i : Input) : String :=
 -- Look through that prefix to identify the consumer of this particular copy.
 private def blame (ds : List AnfFunDecl) (x : Nat) : AnfExp → String
   | .dup _ b | .drop _ b | .dropReuse _ b => blame ds x b
-  | .letVal y rhs b =>
+  | .letVal y rhs b _ =>
     let count := rhsOwnedUses ds x rhs
     let consumer := match rhs with
       | .ctorBox .. | .reuseCtor .. => s!"fields of v{y}"

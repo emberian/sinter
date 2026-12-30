@@ -56,7 +56,6 @@ def checkedElf? (m : SinterModule) (exports : List (String × Nat)) : Option Byt
   guard (exports.all (fun e => e.2 < m.funcs.size))
   let .isTrue wf := (inferInstance : Decidable (checkModuleWf m = true)) | none
   let (code, wit) ← X64.emitModuleX64OfWf m wf
-  guard (checkNativeModuleX64OfWf m code wit wf)
   let syms : List ElfExport := exports.map fun (name, i) =>
     let start := wit.funcs[i]!.entryOff
     let stop := if i + 1 < m.funcs.size then wit.funcs[i+1]!.entryOff else code.size
@@ -120,6 +119,7 @@ private def bundle (b spec : ByteArray) : Nat → Nat → List KEnv → Operatio
     let some (m,stop) := module? b i | return .empty
     return bundle b spec fuel stop (m.kenv :: es)
       { bodies := ops.bodies ++ m.operational.bodies
+        directives := ops.directives ++ m.operational.directives
         implementedBy := ops.implementedBy ++ m.operational.implementedBy }
 
 def sinterCompileBundleToElf64 (bytes entryNameBytes : ByteArray) : ByteArray :=

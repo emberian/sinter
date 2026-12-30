@@ -190,7 +190,7 @@ theorem tagged_combine {op : AnfPrimOp} {z : UInt64} (ok : unit? op = some z)
 
 def wideAnd : AnfModule :=
   let f := listFold .bitAnd 0xFFFFFFFFFFFFFFFF
-  ⟨[{ f with layout := {wideResult := true, wide := [1,3,4]} }],0⟩
+  ⟨[AnfFunDecl.closeSlots { f with signature := .words [1,3,4] true }],0⟩
 
 set_option maxRecDepth 65536 in
 theorem bit63 :

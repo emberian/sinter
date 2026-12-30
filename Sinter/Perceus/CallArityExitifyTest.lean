@@ -82,7 +82,7 @@ def fixed := AnfRhs.mkPap 1 2 [.var 0]
 theorem once :
     (match edit (loop fixed) with
       | .letVal 3 (.mkPap ..) (.jp 6 [2] (.ret (.var 2))
-          (.jp 5 _ (.ifScalar _ _ (.jmp 6 [.var 2])) _)) => true
+          (.jp 5 _ (.ifScalar _ _ (.jmp 6 [.var 2])) _)) _ => true
       | _ => false) = true ∧
     rcMeasure (bench (loop fixed)) 4 = some (18,5) ∧
     rcMeasure (callArityExitify (bench (loop fixed))) 4 = some (18,1) :=
@@ -153,7 +153,7 @@ theorem positiveTrip :
     let raw := bench (counted (.var 0))
     let opt := callArityExitify raw
     (match opt.funcs[0]!.body with
-      | .ifScalar (.var 0) (.letVal 4 (.mkPap ..) (.jp ..)) (.ret (.scalar 3)) => true
+      | .ifScalar (.var 0) (.letVal 4 (.mkPap ..) (.jp ..) _) (.ret (.scalar 3)) => true
       | _ => false) = true ∧
     rcMeasure raw 0 = some (3,0) ∧ rcMeasure opt 0 = some (3,0) ∧
     rcMeasure raw 4 = some (19,4) ∧ rcMeasure opt 4 = some (19,1) :=

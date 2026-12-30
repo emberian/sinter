@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Backend.RegAlloc
+import Sinter.Backend.NativeLayout
 import Sinter.Backend.HeapCall
 import Sinter.Backend.RuntimeTemplate
 import Sinter.Perceus.HeapProgram
@@ -360,7 +360,7 @@ private def callerSaves (plan : AllocPlan) : List PReg :=
 /-- Per-call-site volatile GPR saves: only save volatile physical GPRs (`4..9`) that hold
     a value actually live across this `.call` (`tokOut`). Falls back to `callerSaves plan`
     if `fn` does not record `tokOut` (e.g. standalone slot tests). -/
-private def callerSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+private def callerSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
   match live[tokOut.toNat]? with
   | none => callerSaves plan
   | some liveAcross =>
@@ -368,7 +368,7 @@ private def callerSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (to
 
 /-- Per-call-site volatile SIMD saves: all allocatable `xmm0..xmm11` are caller-saved on
     SysV AMD64. Save every `physSimd` register holding a value live across `.call` (`tokOut`). -/
-def callerSimdSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+def callerSimdSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
   let bank := (List.range 12).map Nat.toUInt8
   let regs := match live[tokOut.toNat]? with
     | none => bank.filter fun p => plan.locs.contains (RegLoc.physSimd p)
@@ -946,7 +946,7 @@ private def fetchOp (p : AllocPlan) (op : AtomicRmwOp) (v dst : VReg) : Encoding
 /-- Emit machine bytes for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
     Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, unlowered
     `shape*` ops, or terminators — zero silent wrong-code or empty-byte wildcards. -/
-private def emitBodyWith? (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+private def emitBodyWith? (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
     (s : SinterSlot) : Option Encoding :=
   match s with
   | .const64 _ dst imm =>
@@ -1418,7 +1418,7 @@ def retainWord (plan : AllocPlan) (arg dst : VReg) : Encoding :=
   pre ++ Encoding.four (rex false false false (x ≥ 8)) 0xF6 (modrm 3 0 x) 1 ++
     encJcc 5 true check.length ++ check ++ storeFromIntoVReg plan x dst
 
-def heapBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+def heapBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   let masked := fun _ : Unit => emitBodyWith? true live fn plan offs pc sl
   match sl with
@@ -1438,7 +1438,7 @@ def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   heapBodySlotWith? (callLiveTable fn) fn plan offs pc sl
 
-def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
       let fallback := fun _ : Unit => heapBodySlotWith? live fn plan offs pc sl
@@ -1545,7 +1545,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : Array (Lis
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes
 
-def bodyTemplate (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
   bodyWithFrame heap none live fn plan offs info ((frame fn plan heap).1)
 
@@ -1650,6 +1650,22 @@ private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array Decode
     (port : Option (Nat × Encoding) := none) : Option (ByteArray × X64ModWitness) := do
   finishImage (← emitImage heap m decoded {} port)
 
+/-- Emit a locally resolved stencil using the actual linked image to
+    decide whether a retain call may be inlined. -/
+def declTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc) :
+    Option (RuntimeTemplate X64FuncWitness) := do
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (callees := m)).template
+
+/-- The process allocator and port differ from the library runtime.
+    Keep the module call table while emitting only this prefix. -/
+def processPrefix (m : SinterModule) (count port : Nat) (text : List UInt8) :
+    Option (NativeImage X64FuncWitness) := do
+  let fs := m.funcs.extract 0 count
+  let f ← fs[port]?
+  guard (f.name == "mach_process" && f.arity == 3 && !text.isEmpty)
+  emitImage false {m with funcs := fs} (← fs.mapM decodeNative) {}
+    (some (port,text.encode Encoding.one)) (callees := m)
+
 def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
     Option (RuntimeTemplate X64FuncWitness) := do
   -- A template contains one function, but its calls still use unpruned
@@ -1688,27 +1704,122 @@ def emitProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true) (port : Lis
   guard (f.name == "mach_process" && f.arity == 3 && !port.isEmpty)
   emitDecoded false m (← m.funcs.mapM decodeNative) (some (i, port.encode Encoding.one))
 
+end Sinter.Backend.X64
+
+namespace Sinter.Cert
+open Sinter.Ir Sinter.Backend Sinter.Backend.X64
+
+def shortValidX64 (fn : SinterFunc) (fw : X64FuncWitness)
+    (info : BranchInfo) (bi afterBodyOff : Nat) (s1 s2 : Bool) (term : SinterSlot) : Bool :=
+  let (_, first, second) :=
+    X64.branchBytes fn fw.alloc info bi fw.blkOffs afterBodyOff s1 s2 term
+  first && second
+
+def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat :=
+  let entries := (w.funcs.toList.map (·.entryOff)).toArray
+  if heap then X64.heapTargets ir entries else entries
+
+-- An explicit argument keeps table construction outside the specialized fold worker.
+@[noinline] def stepX64Cached (offsets : Array Nat) (fetch : Nat → SinterFunc → ReplayData)
+    (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
+  fun l fi => withReplay ir fetch fi fun fn data => do
+    let fw ← w.funcs[fi]?
+    let a := fw.alloc
+    let table := data.table
+    let calls := data.calls
+    let live := indexCallLive fn.numRegs.toNat data.points.calls
+    let info := if fn.blocks.size == 1 then ({} : BranchInfo) else
+      branchInfoWith fn (heap && (X64.incoming fn a).isEmpty) (data.slices.getD #[])
+    let frame := X64.replayFrame fn a heap table calls
+    guard (fw.shortFlags.size == fn.blocks.size)
+    let prologue := if heap then X64.heapEntry fn.arity ++
+        (if info.delayed.isSome then Encoding.nil else frame.1.1)
+      else frame.1.1
+    layoutFunc fn {
+      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
+      prologue
+      body := X64.bodyWithFrame heap (some ir) live fn a offsets info frame.1.1
+      term := fun bi off sl => do
+        let (s1, s2) ← fw.shortFlags[bi]?
+        guard (shortValidX64 fn fw info bi off s1 s2 sl)
+        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl bi info heap frame.1.2 frame.2
+      physical := fun
+        | .physGpr p => .gpr (X64.physGprOf p)
+        | .physSimd p => .simd (X64.physSimdOf p)
+        | .spill s => .stackSlot (Int32.ofInt (X64.spillDisp s))
+        | .spill128 s => .stackSlot (Int32.ofInt (X64.spill128Disp a.numSpills s))
+        | .erased => .constVal 0 } l data.slices
+
+@[inline] def stepX64With (heap : Bool) (ir : SinterModule) (w : X64ModWitness) :=
+  stepX64Cached (offsetsX64 heap ir w) (fun _ => replayData) heap ir w
+
+@[inline] def layoutX64Step (ir : SinterModule) (w : X64ModWitness) :=
+  stepX64With false ir w
+
+def layoutX64 (ir : SinterModule) (w : X64ModWitness) : Option NativeLayout :=
+  (List.range ir.funcs.size).foldlM (layoutX64Step ir w) {}
+
+@[inline] def layoutHeapX64Step (p : Perceus.HeapProgram) (w : X64ModWitness) :=
+  stepX64With true p.ir w
+
+def layoutHeapX64 (p : Perceus.HeapProgram) (w : X64ModWitness) : Option NativeLayout :=
+  (List.range p.ir.funcs.size).foldlM (layoutHeapX64Step p w) {}
+
+end Sinter.Cert
+
+namespace Sinter.Backend.X64
+open Sinter.Ir Sinter.Backend Sinter.Cert
+
+def plans (m : SinterModule) : Array AllocPlan :=
+  (m.funcs.toList.map (fun f => linearScanAlloc f 10 12)).toArray
+
+def sizing (fn : SinterFunc) (p : AllocPlan) (d : DecodedFunc) : Sizing :=
+  let info := branchInfoWith fn false d.flow.bodies
+  let frame := replayFrame fn p false d.usesTable d.hasCalls
+  { setup := frame.1.1.length
+    body := bodyWithFrame false none d.callLiveByTok fn p #[] info frame.1.1
+    term := fun bi offsets pc sl => do
+      match sl with
+      | .br .. | .brCond .. => return branch fn p info bi offsets pc sl 0 none
+      | _ =>
+        let bytes ← emitTermSlot? fn p #[] offsets pc false false sl bi info false
+          frame.1.2 frame.2 (some 0)
+        return (bytes,false,false) }
+
+def witnesses (m : SinterModule) (ps : Array AllocPlan) (rows : Array AddressRow) :
+    Array X64FuncWitness :=
+  ((List.range m.funcs.size).map fun i =>
+    let r := rows[i]!
+    (⟨ps[i]!,r.entry,r.offsets,r.widths⟩ : X64FuncWitness)).toArray
+
+def emitOrdinary (m : SinterModule) : Option (ByteArray × X64ModWitness) := do
+  let ps := plans m
+  let rows ← measure m ps sizing 2147483647
+  let fs := witnesses m ps rows
+  let l ← layoutX64 m ⟨fs,#[]⟩
+  return (ByteArray.mk ⟨l.bytes⟩, ⟨fs,l.obsRev.reverse.toArray⟩)
+
 /-- The executable support test includes representability of every displacement. -/
-def supportedModule (m : SinterModule) := (emitWith false m).isSome
+def supportedModule (m : SinterModule) := (emitOrdinary m).isSome
 
 def emitSupported (m : SinterModule) (_wf : checkModuleWf m = true)
     (supported : supportedModule m = true) :=
-  (emitWith false m).get supported
+  (emitOrdinary m).get supported
 
 def emitModuleX64OfWf (m : SinterModule) (_wf : checkModuleWf m = true) :=
-  emitWith false m
+  emitOrdinary m
 
 def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
-  if h : checkModuleWf m then emitModuleX64OfWf m h else none
+  if h : checkModuleWfFast m then emitModuleX64OfWf m ((congrFun checkModuleWf_eq_fast m).trans h) else none
 
 theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
     (supported : supportedModule m = true) :
     emitModuleX64 m = some (emitSupported m wf supported) := by
-  simp only [emitModuleX64, emitModuleX64OfWf, wf, ↓reduceDIte, emitSupported]
+  simp only [emitModuleX64, emitModuleX64OfWf, ← checkModuleWf_eq_fast, wf, ↓reduceDIte, emitSupported]
   exact (Option.some_get supported).symm
 
 def emitHeapX64 (p : Perceus.HeapProgram) : Option (ByteArray × X64ModWitness) :=
-  if checkModuleWf p.ir then emitWith true p.ir else none
+  if checkModuleWfFast p.ir then emitWith true p.ir else none
 
 /-- No stack traffic for register arguments. RSI feeds two destinations,
     including a swap with R8, and RDI is read before installation of R15. -/

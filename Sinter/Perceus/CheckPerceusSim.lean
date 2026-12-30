@@ -415,7 +415,7 @@ theorem reset {tag : UInt16} (b : Balanced h (ref v + R) T)
 
 theorem construct {t : ReuseTok} (tag : UInt16)
     (b : Balanced h (refs vs + R) (ticket t + T)) (hr : ValRelList h vs ps)
-    (fit : ∀ i k, t = .hole i k → k = vs.length) :
+    (fit : ∀ i k, t = .hole i k → reuseFits k vs.length) :
     ∃ a g, h.reuseOrAllocCtor t tag vs = .ok (a, g) ∧
       Balanced g (ref (.ptr a) + R) T ∧ ValRel g (.ptr a) (.ctor tag ps) ∧ Keeps h g := by
   cases t with
@@ -612,7 +612,7 @@ def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .prim _ a b => if c.peek a && c.peek b then some c else none
   | .ctorBox _ as => c.takeAll as
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
-    if k = as.length then d.takeAll as else none
+    if reuseFits k as.length then d.takeAll as else none
   | .directCall i as => c.callTo D i as
   | _ => none
 
@@ -630,7 +630,7 @@ abbrev Next := Joins → Ctx → AnfExp → AnfExp → Bool
 supplies the exact arity that a bare sequence of projections cannot guarantee. -/
 def projected (x i : Nat) : Nat → AnfExp → Option (Vars × AnfExp)
   | 0, e => some ([],e)
-  | n+1, .letVal y (.projField z j) b =>
+  | n+1, .letVal y (.projField z j) b _ =>
     if z = x ∧ i = j ∧ y ≠ x then
       (projected x (i+1) n b).map fun (ys,d) => (y::ys,d)
     else none
@@ -684,8 +684,8 @@ def checkStep (D : Decls) (go : Next) (js : Joins) (c : Ctx) (p : AnfExp) :
   | .ret a => match p with
     | .ret u => decide (u = a) && c.doneWith a
     | _ => false
-  | .letVal x rhs b => match p with
-    | .letVal y s d => decide (y = x ∧ s = eraseRhs rhs) && checkLet D go js c x rhs d b
+  | .letVal x rhs b _ => match p with
+    | .letVal y s d _ => decide (y = x ∧ s = eraseRhs rhs) && checkLet D go js c x rhs d b
     | .tailCall i as => decide (rhs = .directCall i as) &&
       checkLet D go js c x rhs (.ret (.var x)) b
     | _ => false
@@ -716,7 +716,7 @@ def checkAt (D : Decls) : Nat → Next
 
 mutual
 def height : AnfExp → Nat
-  | .letVal _ _ b | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => height b + 1
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => height b + 1
   | .ifScalar _ l r | .jp _ _ l r => max (height l) (height r) + 1
   | .cases _ as d => max (altHeight as) (match d with | some e => height e | none => 0) + 1
   | _ => 1
@@ -799,7 +799,7 @@ def finish (ts : OpenTokens) (b : AnfExp) : AnfExp :=
 def recycle (ts : OpenTokens) (rhs : AnfRhs) : AnfRhs × OpenTokens :=
   match rhs with
   | .ctorBox t as =>
-    match ts.find? (fun z => z.2 == as.length) with
+    match ts.find? (fun z => sameSlabClass z.2 as.length) with
     | some z => (.reuseCtor z.1 t as, ts.erase z)
     | none => (rhs, ts)
   | _ => (rhs, ts)
@@ -828,7 +828,7 @@ def elabAt (D : Decls) : Nat → Joins → Vars → OpenTokens → Nat → AnfEx
       let result := if hold.isEmpty then AnfExp.tailCall i as else
         .letVal fresh (.directCall i as) (prependDrops hold (.ret (.var fresh)))
       finish ts (balance o (move ++ hold) result)
-    | .letVal x s b =>
+    | .letVal x s b rep =>
       let (r, rest) := recycle ts s
       let (move, loans) := uses D r
       let keep := o.filter (liveIn js b)
@@ -838,7 +838,7 @@ def elabAt (D : Decls) : Nat → Joins → Vars → OpenTokens → Nat → AnfEx
       let promote := proj && expMentionsVar x b
       let o' := if proj && !promote then keep else x :: keep
       let body := prependDrops after (go js o' rest fresh b)
-      balance o (move ++ keep ++ after) (.letVal x r (if promote then .dup x body else body))
+      balance o (move ++ keep ++ after) (.letVal x r (if promote then .dup x body else body) rep)
     | .ifScalar a l r => .ifScalar a (go js o ts fresh l) (go js o ts fresh r)
     | .jp i xs d b =>
       let cap := capture o js xs d
@@ -859,7 +859,7 @@ def elabAt (D : Decls) : Nat → Joins → Vars → OpenTokens → Nat → AnfEx
 
 mutual
 def maxBinder : AnfExp → Nat
-  | .letVal x _ b => max x (maxBinder b)
+  | .letVal x _ b _ => max x (maxBinder b)
   | .ifScalar _ l r => max (maxBinder l) (maxBinder r)
   | .jp _ xs d b => xs.foldl max (max (maxBinder d) (maxBinder b))
   | .cases _ as d => max (altBinder as) (match d with | some e => maxBinder e | none => 0)
@@ -1566,7 +1566,9 @@ theorem rhsSound {rhs : AnfRhs} (calls : Calls D E n) (m : Match h R pe s c e)
     simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv
     rw [oe,w,assocC,eq,assocH,← q] at b
     obtain ⟨i,g,hg,bg,hv,kg⟩ := construct t b hrel (by
-      intro i j hj; exact (fit i j hj).trans (hlen.trans (len.trans hrel.length_eq.symm)))
+      intro i j hj
+      rw [fit i j hj, hrel.length_eq, ← len]
+      exact hlen)
     refine ⟨_,_,z,⟨1,?_⟩,hv,bg,fun _ _ hr _ => kg _ _ hr,mz.keep kg,l.trans lz⟩
     rintro (_|k) hk
     · omega
@@ -1788,21 +1790,21 @@ private theorem decomposeLet {go : Next} {rhs : AnfRhs}
     | exact .inr (anyTrue.mp ck.2)
     | exact .inl ⟨_,_,rfl,Bool.and_eq_true_iff.mp ck.2⟩
 
-private theorem evalLet {rhs : AnfRhs} {k : Nat}
+private theorem evalLet {rep : SlotRep} {rhs : AnfRhs} {k : Nat}
     (hc : checkRhs D c rhs = some d)
     (he : evalRcRhs k E h e rhs = .ok (v,g,z)) :
-    evalRcExp (k+1) E h e rj (.letVal x rhs r) = evalRcExp k E g (z.bindOwned x v) rj r := by
+    evalRcExp (k+1) E h e rj (.letVal x rhs r rep) = evalRcExp k E g (z.bindOwned x v) rj r := by
   cases rhs <;> first
     | contradiction
     | simp [evalRcExp,he,Bind.bind,Except.bind]
 
-private theorem letSound {k l : Nat} {rhs : AnfRhs} {w : PureVal}
+private theorem letSound {rep : SlotRep} {k l : Nat} {rhs : AnfRhs} {w : PureVal}
     (calls : Calls D E n) (ih : Sim D E l k) (m : Match h R pe s c e)
     (bank : Bank h R T e) (ok : JOk D c.borrowed pe pj rj js)
     (ck : checkLet D (checkAt D k) js c x rhs p r = true)
     (hr : evalPureRhs (n+1) D pe (eraseRhs rhs) = some w)
     (ev : evalPureExp l D (pe.bind x w) pj p = some pv) :
-    Result E rj (.letVal x rhs r) h e R T pv := by
+    Result E rj (.letVal x rhs r rep) h e R T pv := by
   obtain ⟨⟨ho,hb,hs⟩,casesLet⟩ := decomposeLet ck
   have oj := ok.bind hb hs w
   rcases casesLet with ⟨y,i,rfl,ha,ck⟩ | ⟨d,hd,ck⟩
@@ -1825,7 +1827,7 @@ private theorem letSound {k l : Nat} {rhs : AnfRhs} {w : PureVal}
       rw [Ctx.push]; dsimp only; rw [lz.bor]; exact oj
     obtain ⟨v',g',hg,hv',bg,fg⟩ := ih ck (mz.bind hx hv) bn oj' ev
     refine ⟨v',g',(hz.both hg).step ?_,hv',bg,fj.trans fg⟩
-    intro l' he; exact (evalLet hd he.1).trans he.2
+    intro l' he; exact (evalLet (rep := rep) hd he.1).trans he.2
 
 private theorem tailSound {i : Nat} (calls : Calls D E n)
     (m : Match h R pe s c e) (bank : Bank h R T e)
@@ -1951,7 +1953,7 @@ private theorem projected_sound {xs : Vars} {i : Nat} {tag : UInt16} {fs : List 
     exact ⟨_,Nat.le_refl _, ev⟩
   | cons w ws ih =>
     cases p <;> try contradiction
-    rename_i y rhs body
+    rename_i y rhs body rep
     cases rhs <;> try contradiction
     rename_i z j
     simp only [List.length_cons,projected] at hc

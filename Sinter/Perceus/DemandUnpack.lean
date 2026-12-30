@@ -53,12 +53,12 @@ def rhs (t : Table) : AnfRhs → Uses
   | .directCall f as => args (row t f) as
   | .atom a | .arrayReserve a => atom .usedOnce a
   | .prim _ a b => single [a,b]
-  | .ctorBox _ as | .reuseCtor _ _ as | .mkArray as => single as
-  | .projField v _ | .arrayLen v => atom .usedOnce (.var v)
+  | .returnFields _ as | .ctorBox _ as | .reuseCtor _ _ as | .mkArray as => single as
+  | .readResult v .. | .projField v _ | .arrayLen v => atom .usedOnce (.var v)
   | .arrayGet v i _ | .arrayPushCow v i => single [.var v,i]
   | .arraySetCow v i a | .arraySwapCow v i a => single [.var v,i,a]
-  | .applyN a as => args [] (a::as)
-  | .mkPap _ _ as | .runtimeCall _ as => args [] as
+  | .dispatch _ a as | .applyN a as => args [] (a::as)
+  | .papData _ _ _ as | .mkPap _ _ as | .runtimeCall _ as => args [] as
   | .arrayReplicate n a => args [.usedOnce,.usedMany] [n,a]
 
 def hide (vs : List Nat) (u : Uses) : Uses :=
@@ -72,7 +72,7 @@ mutual
 def uses (t : Table) : AnfExp → Uses
   | .ret a => atom .usedOnce a
   | .tailCall f as => args (row t f) as
-  | .letVal v r b => fun x => (rhs t r x).plus (hide [v] (uses t b) x)
+  | .letVal v r b _ => fun x => (rhs t r x).plus (hide [v] (uses t b) x)
   | .ifScalar a l r => fun x => (atom .usedOnce a x).plus ((uses t l x).join (uses t r x))
   | .cases v as d => fun x => (atom .usedOnce (.var v) x).plus ((arms t as x).join
       (match d with | none => .absent | some b => uses t b x))
@@ -171,7 +171,7 @@ mutual
 def erase (t : Table) (b : List Nat) : AnfExp → AnfExp
   | .ret a => .ret a
   | .tailCall f as => .tailCall f (eraseArgs b (row t f) as)
-  | .letVal v r e => .letVal v (eraseRhs t b r) (erase t (v::b) e)
+  | .letVal v r e rep => .letVal v (eraseRhs t b r) (erase t (v::b) e) rep
   | .ifScalar a l r => .ifScalar a (erase t b l) (erase t b r)
   | .cases v as d => .cases v (eraseArms t b as)
       (match d with | none => none | some e => some (erase t b e))
@@ -474,10 +474,14 @@ private theorem rhs_ok {ds : List AnfFunDecl} {n : Nat}
   cases r
   case directCall f as => exact direct_ok ih s f as h
   all_goals simp only [rhs] at h
+  case readResult =>
+    have e := read h
+    rw [evalPureAtom,evalPureAtom] at e
+    simp only [eraseRhs,evalPureRhs,e]
   all_goals rw [eraseRhs,evalPureRhs,evalPureRhs] <;> try (intros; contradiction)
-  case ctorBox | reuseCtor | mkArray => rw [reads h]
-  case mkPap | runtimeCall => rw [unknown h]
-  case applyN =>
+  case returnFields | ctorBox | reuseCtor | mkArray => rw [reads h]
+  case papData | mkPap | runtimeCall => rw [unknown h]
+  case dispatch | applyN =>
     rw [args] at h
     rw [read (seq h).1,unknown (seq h).2]
     split <;> first | rfl | exact ap _ _
@@ -576,7 +580,7 @@ private theorem exp_ok {ds : List AnfFunDecl} {n : Nat}
   case ret => exact read h
   case tailCall f as => exact direct_ok (n := n) (call_ok ih) s f as h
   case dup | drop | dropReuse => exact ih _ _ _ _ _ _ s j (seq h).2
-  case letVal x r body =>
+  case letVal x r body rep =>
     rw [rh _ _ _ _ s (seq h).1]
     split
     next v _ => exact ih _ _ _ _ _ _ (scope_bind s x v v) j (agree_bind (seq h).2 v)

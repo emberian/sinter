@@ -3,6 +3,8 @@ import Sinter.Perceus.SpecConstr
 import Sinter.Perceus.Uplift
 import Sinter.Perceus.DecisionTree
 import Sinter.Perceus.CallArityExitify
+import Sinter.Perceus.DemandUnpack
+import Sinter.Perceus.Prune
 
 /-!
 After erasure, specialize recursive calls and joins before the existing
@@ -18,65 +20,92 @@ open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
 
 abbrev Exports := List (String × Nat)
 
-/-- The replay checks the whole worker table once. For each export we
-    additionally require its plain key and use exactly that key's index. -/
+/-- Closed worker tables share plain keys across repeated exports. -/
 private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l : Limits) :
-    Option (AnfModule × Exports) := do
-  let (out,ws) ← specializeRoots? m roots l
-  guard (checkAnfSpecialize m out ws l)
+    Option (Bundle m × Exports) := do
+  let bundle ← bundle? m roots l
+  let ws := bundle.keys
   let remapped ← exports.mapM fun (name,i) => do
     let d ← m.funcs[i]?
     let key := plain i d.params.length
     guard (ws.contains key)
     return (name,ws.idxOf key)
-  return (out,remapped)
+  return (bundle,remapped)
 
-/-- Prefer a compact shared table. If any export is unsupported or the
-    bundle exceeds its budget, give each root a separate attempt and
-    retain original function indices for all exports and skipped code. -/
+private def selectBundle (m : AnfModule) (exports : Exports) (l : Limits) :
+    Bundle m × Exports :=
+  match together? m exports (m.entryFunc :: exports.map Prod.snd) l with
+  | some pair => pair
+  | none =>
+    if l.maxWorkers ≤ exports.length + 1 then
+      (⟨simplify m l,[],simplify_sound m l⟩,exports)
+    else (openBundle m l,exports)
+
+/-- Keep the external ABI if dynamic application remains. In either mode
+    simplify once more after exposing the callee's branches and closures. -/
 def specializeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
-  -- Match complete list producers before specialization changes their arities.
   let m := specConstr (upliftLists m)
-  let roots := m.entryFunc :: exports.map Prod.snd
-  match together? m exports roots l with
-  | some (out, names) => (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify out)), names)
-  | none => (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify (specializeIndependently m roots l))), exports)
+  let (bundle,names) := selectBundle m exports l
+  (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify bundle.out)),names)
 
-/-- Run after worker construction so local closures and lexical loops are
-    visible, before ownership inference. -/
+def finish (m : AnfModule) (l : Limits) : AnfModule :=
+  let m := simplify m l
+  let m := eliminateAbsentParams m
+  optimizeDecisionTrees (callArityExitify m)
+
 def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   let (workers, names) := specializeEntries m exports l
-  (optimizeDecisionTrees (callArityExitify workers), names)
+  (finish workers l, names)
 
 /-- The first component is precisely the pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let workers := callArityExitify (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l))))
-  let opt := optimizeDecisionTrees workers
+  let opt := (pruneUnreachableAnf (optimizeEntries m [] l).1 []).1
   (opt, perceusCompileModule opt)
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
   Scalar.lower (compileAnf m l).2 rt
 
+local instance (x : Option PureVal) (z : UInt64) : Decidable (x = some (.scalar z)) := by
+  cases x with
+  | none => exact isFalse (by simp)
+  | some v =>
+    cases v with
+    | scalar y => exact decidable_of_iff (y = z) (by simp)
+    | _ => exact isFalse (by simp)
+
 set_option maxRecDepth 16384 in
-example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scalar 42) := rfl
+example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scalar 42) := by decide +kernel
+
+/-- The entry observes the same result for every export set. The selected
+    bundle supplies the simulation of the actual worker table. -/
+theorem optimizeEntries_sound (m : AnfModule) (exports : Exports) (l : Limits)
+    (xs : List PureVal) (v : PureVal) :
+    (∃ f, evalPureModule f m xs = some v) ↔
+    (∃ g, evalPureModule g (optimizeEntries m exports l).1 xs = some v) := by
+  simp only [optimizeEntries, specializeEntries, finish, optimizeDecisionTrees_sound]
+  refine Iff.trans ?_ (callArityExitify_sound _ xs v)
+  simp only [eliminateAbsentParams_sound]
+  exact (upliftLists_sound m xs v).trans <|
+    (specConstr_sound _ xs v).trans <|
+    ((selectBundle (specConstr (upliftLists m)) exports l).1.sound xs v).trans <|
+    (UnboxContify.unboxContify_sound _ xs v).trans <|
+    (tailModMonoid_sound _ xs v).trans <|
+    (inlineSmallFuncs_sound _ xs v).trans (simplify_sound _ l xs v)
 
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
-    (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) := by
-  simp only [compileAnf, optimizeDecisionTrees_sound]
-  exact ((upliftLists_sound m xs v).trans <|
-    (specConstr_sound (upliftLists m) xs v).trans <|
-      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans <|
-        (tailModMonoid_sound _ xs v).trans (inlineSmallFuncs_sound _ xs v)).trans
-    (callArityExitify_sound _ xs v)
+    (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
+  by
+    simp only [compileAnf, ← pruneUnreachableAnf_sound]
+    exact optimizeEntries_sound m [] l xs v
 
 def twoExports := optimizeEntries dictBench [("twice",0),("add",2)]
 
 set_option maxRecDepth 16384 in
 example : evalPureModule 32 {dictBench with entryFunc := 2} [.scalar 10,.scalar 32] =
-    some (.scalar 42) := rfl
+    some (.scalar 42) := by decide +kernel
 
 set_option maxRecDepth 16384 in
 theorem public_method_retained :
@@ -84,10 +113,9 @@ theorem public_method_retained :
     evalPureModule 32 twoExports.1 [.scalar 15] = some (.scalar 42) ∧
     evalPureModule 32 {twoExports.1 with entryFunc := 1} [.scalar 10,.scalar 32] =
       some (.scalar 42) :=
-  ⟨rfl,rfl,rfl⟩
+  by decide +kernel
 
-/-- An unsupported entry calls the eligible export through its original
-    index. Repeated exports of that function share one private worker. -/
+/-- Arrays are ordinary residual operations, including in shared bundles. -/
 private def arrayBundle : AnfModule :=
   let d : AnfFunDecl := {
     name := "viaArray", params := [(0,.owned)]
@@ -99,25 +127,24 @@ private def mixedExports := [("array",3),("twice",0),("alias",0),("add",2)]
 private def mixed := optimizeEntries arrayBundle mixedExports
 
 set_option maxRecDepth 32768 in
-theorem independent_exports :
-    specializeRoots? arrayBundle [3,0,2] = none ∧
-    mixed.2 = mixedExports ∧ mixed.1.entryFunc = 3 ∧
-    mixed.1.funcs.length = 5 ∧ mixed.1.funcs[3]? = arrayBundle.funcs[3]? ∧
-    count ⟨[mixed.1.funcs[0]!,mixed.1.funcs[4]!],0⟩ = ⟨0,0,0,0⟩ ∧
+theorem shared_exports :
+    (specializeRoots? arrayBundle [3,0,2]).isSome = true ∧
+    mixed.2 = [("array",0),("twice",1),("alias",1),("add",2)] ∧ mixed.1.entryFunc = 0 ∧
+    (count mixed.1).pap = 0 ∧ (count mixed.1).apply = 0 ∧
     evalPureModule 32 mixed.1 [.scalar 15] = some (.scalar 42) ∧
-    evalPureModule 32 {mixed.1 with entryFunc := 0} [.scalar 15] = some (.scalar 42) ∧
+    evalPureModule 32 {mixed.1 with entryFunc := 1} [.scalar 15] = some (.scalar 42) ∧
     evalPureModule 32 {mixed.1 with entryFunc := 2} [.scalar 7,.scalar 35] = some (.scalar 42) :=
-  ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 private def smallBudget := optimizeEntries dictBench [("add",2)] { maxWorkers := 2 }
 
 set_option maxRecDepth 32768 in
 theorem per_root_budget :
-    specializeRoots? dictBench [0,2] { maxWorkers := 2 } = none ∧
-    smallBudget.2 = [("add",2)] ∧ smallBudget.1.funcs.length = 4 ∧
+    (specializeRoots? dictBench [0,2] { maxWorkers := 2 }).isNone = true ∧
+    smallBudget.2 = [("add",2)] ∧ smallBudget.1.funcs.length = 3 ∧
     (count smallBudget.1).pap = 0 ∧
     evalPureModule 32 smallBudget.1 [.scalar 15] = some (.scalar 42) :=
-  ⟨rfl,rfl,rfl,rfl,rfl⟩
+  by decide +kernel
 
 set_option maxRecDepth 16384 in
 example : Scalar.runWord (compileSsa dictBench) 15 = some (tagScalar 42) := by decide +kernel

@@ -1,6 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 namespace UpfrontFixture
 
+def mix (x y z w : UInt64) : UInt64 :=
+  UInt64.xor (UInt64.add x y) (UInt64.sub z w)
+
 def keep (x : UInt64) : UInt64 := x
 def double (x : UInt64) : UInt64 := UInt64.add x x
 def quadruple (x : UInt64) : UInt64 := double (double x)

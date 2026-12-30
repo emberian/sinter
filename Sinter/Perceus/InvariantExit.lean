@@ -8,7 +8,7 @@ namespace Sinter.Perceus.InvariantExit
 
 def back (j : Nat) : AnfExp → Bool
   | .jmp i _ => i == j
-  | .letVal _ _ b => back j b
+  | .letVal _ _ b _ => back j b
   | .ifScalar _ t f => back j t && back j f
   | _ => false
 

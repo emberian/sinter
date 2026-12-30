@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Opt.AeGraphReplay
 import Sinter.Opt.SsaDce
 
 /-! Variable-length simulation for slot rewrites with observable PCs. -/
@@ -544,7 +545,7 @@ theorem value_step (hm : id.toNat < m.funcs.size) (src : m.funcs[id.toNat] = f)
     | none => some (.trapped v.trap a sn)
     | some z => some (.next (atPC id b (p+1) (wrReg r d z)
         (match v with | .lit .. | .word .. => wrRegHi r.size u d 0 | _ => u) xs a sn)) := by
-  cases v <;> simp only [atPC,stepState,hm,↓reduceDIte,src,hb,get,Value.slot,Value.eval,Value.trap]
+  cases v <;> simp only [atPC,stepState, stepWith,hm,↓reduceDIte,src,hb,get,Value.slot,Value.eval,Value.trap]
   case bin => split <;> simp_all
   case imm => unfold AeGraph.signImm; split <;> simp_all
   case len vid | word vid _ _ =>
@@ -595,7 +596,7 @@ theorem rotate_move (pair : Pair m n id f g P) (hf : b.toNat < f.blocks.size)
   obtain ⟨rs,ds,ar,pr,eq,stable⟩ := rot.init
   rw [value_step pair.hn pair.dst hg d tok v a2]
   have br : stepState m (atPC id b p r u xs a sn) = branch f id r u xs a sn e := by
-    simp only [stepState,atPC,pair.hm,↓reduceDIte,pair.src,hf,a1,branch]
+    simp only [stepState, stepWith,atPC,pair.hm,↓reduceDIte,pair.src,hf,a1,branch]
     rfl
   rw [br]
   simp only [branch,rot.src,↓reduceDIte,ar,pr,rot.start]
@@ -607,7 +608,7 @@ theorem rotate_move (pair : Pair m n id f g P) (hf : b.toNat < f.blocks.size)
     apply Move.right
     obtain ⟨off,cnt⟩ := pair.params rot.src rot.dst
     obtain ⟨bind,ok⟩ := stable z ev
-    simp only [stepState,atPC,pair.hn,↓reduceDIte,pair.dst,hg,rot.jump,rot.dst,← off,← cnt,
+    simp only [stepState, stepWith,atPC,pair.hn,↓reduceDIte,pair.dst,hg,rot.jump,rot.dst,← off,← cnt,
       ← pair.args,ar,pr,rot.shifted,bind]
     have hsu0 : (bindParamsHi r.size u ds (rs.map (rdReg u))).size ≤ (bindParams r ds (rs.map (rdReg r))).size := by
       rw [Dce.size_bind]; exact size_bindParamsHi hu _ _
@@ -728,23 +729,23 @@ theorem transition (pairs : Pairs m n) {x y : ExecState} (rel : Rel m n x y) :
     generalize h2 : g.getSlot? p.toNat = s2 at rule
     cases rule with
     | bad =>
-      simp only [stepState,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2]
+      simp only [stepState, stepWith,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2]
       exact .stuck
     | rotate rot => exact rotate_move pair hf hg stk hu hw zu zw sn h1 h2 rot
     | known val ok =>
-      simp only [stepState,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2,val]
+      simp only [stepState, stepWith,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2,val]
       exact .next (.mk pair hf hg
         (by rw [Dce.size_wr]; exact hu) (by rw [Dce.size_wr]; exact size_wrRegHi hw _ 0)
         zu (zeroHi_wrRegHi hw zw _) ok stk)
     | @taken d t v e tok eq ok =>
       have h := branch_move pair stk hu hw zu zw sn ok
       rw [← eq] at h
-      simp only [stepState,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2,← eq]
+      simp only [stepState, stepWith,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2,← eq]
       unfold choose at h ⊢
       by_cases test : (rdReg r d != 0) = true <;> simp only [test,↓reduceIte,Bool.false_eq_true,← pair.src,← pair.dst] at h ⊢ <;> exact h
     | @keep sl postok =>
       have low : scalarSlot sl = true := atOp (test := fun _ s => scalarSlot s) pair.low h1
-      simp only [stepState,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2]
+      simp only [stepState, stepWith,atPC,pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst,hf,hg,h1,h2]
       have advance {r' a' sn' u' w'} (hu' : u'.size ≤ r'.size) (hw' : w'.size ≤ r'.size)
           (zu' : ZeroHi u') (zw' : ZeroHi w') (ok : P (p+1) r' a') :
           Move m n (some (.next (atPC id b (p+1) r' u' xs a' sn')))
@@ -888,7 +889,7 @@ theorem transition (pairs : Pairs m n) {x y : ExecState} (rel : Rel m n x y) :
                 first | exact stk | exact .push pair hf hg hu hw zu zw postok stk
           · simp only [he,↓reduceDIte,↓reduceIte]; exact .stuck
   | @exact id b p r u w xs ys a sn hm hn eq clean hc hu hw heq hmask stk =>
-    unfold stepState
+    unfold stepState stepWith
     dsimp only [atPC]
     simp only [hm,hn,↓reduceDIte]
     simp only [← eq]

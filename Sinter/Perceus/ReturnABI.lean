@@ -9,11 +9,46 @@ def width : Nat := 5
 def offset (i : Nat) : UInt32 := ((i+1)*8).toUInt32
 def dropBase : UInt32 := offset width
 
-/-- Private ANF call intrinsics. No function index in a linkable module
-    can collide with these. The ordinary unknown-callee ownership rule
-    transfers every operand. No intrinsic is encoded as an SSA call. -/
-def publish : Nat := 65536
-def takeField : Nat := 65537
-def takeRaw : Nat := 65538
-
 end Sinter.Perceus.ReturnABI
+
+namespace Sinter.Perceus
+
+/-- Physical representation of a binder. An unknown tagged value uses
+    the conservative scanned convention. -/
+inductive SlotRep where
+  | tagged63
+  | rawWord (bits : UInt16)
+  | f64
+  | v128
+  | scannedPtr (rawWords : UInt8 := 0)
+  | localScratchPtr
+  deriving Repr, DecidableEq, Inhabited
+
+def SlotRep.wide : SlotRep → Bool
+  | .rawWord _ | .f64 | .v128 => true
+  | _ => false
+
+def SlotRep.rawCount : SlotRep → Nat
+  | .scannedPtr n => n.toNat
+  | _ => 0
+
+structure ResultArm where
+  tag : UInt16
+  fields : List SlotRep
+  deriving Repr, DecidableEq, Inhabited
+
+def ResultArm.size (a : ResultArm) := a.fields.length
+def ResultArm.raw (a : ResultArm) := a.fields.countP SlotRep.wide
+
+structure ResultShape where
+  arms : List ResultArm
+  tagged : Bool
+  words : Nat
+  /-- When present, generate this public entry as a boxing adapter. -/
+  boxedEntry : Option Nat := none
+  deriving Repr, DecidableEq, Inhabited
+
+def ResultShape.primary (s : ResultShape) : SlotRep :=
+  if s.tagged then .tagged63 else s.arms.head!.fields.head!
+
+end Sinter.Perceus

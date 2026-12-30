@@ -1,25 +1,17 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Lean.Elab.Term
 import Sinter.Ir.Sem
 import Sinter.Ir.WfFast
 
 /-! Kernel replay through the indexed instruction reader. Keep the transition
-rules in one place. The elaborator only builds a candidate term, and the
-kernel checks the equality to the reference interpreter below. -/
+rules in one place and prove equality to the reference interpreter. -/
 set_option autoImplicit false
 namespace Sinter.Ir
 
-open Lean Elab Term in
-local elab "indexedStep%" : term => do
-  let some body := (← getConstInfo ``stepState).value? | throwError "missing stepState"
-  return body.replace fun e =>
-    if e.isConstOf ``SinterFunc.getSlot? then some (mkConst ``SinterFunc.slotReader) else none
-
-def indexedStep : SinterModule → ExecState → Option StepOutcome := indexedStep%
+def indexedStep := stepWith SinterFunc.indexedReader
 
 theorem indexedStep_eq : indexedStep = stepState := by
   unfold indexedStep stepState
-  rw [SinterFunc.slotReader_eq]
+  rw [SinterFunc.indexedReader_eq,SinterFunc.slotReader_eq]
 
 def indexedRun (fuel : Nat) (m : SinterModule) (st : ExecState) : Option StepOutcome :=
   match fuel with

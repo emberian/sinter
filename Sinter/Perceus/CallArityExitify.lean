@@ -82,9 +82,9 @@ def leafJump (p : Policy) (s : Vars) (k j : Nat) (as : List AnfAtom) : Piece p s
     | none => exact (Rel.const _ _).both
     | some vs => exact h.2.1 j (by simp) vs⟩
 
-def letNode {x : Nat} (r : AnfRhs) (hx : x ∉ p.protect) (child : Piece p (x::s) k e) :
-    Piece p s k (.letVal x r e) :=
-  ⟨.letVal x r child.out,{child.info with free := reads r ++ minus child.info.free [x]},by
+def letNode {x : Nat} (rep : SlotRep) (r : AnfRhs) (hx : x ∉ p.protect) (child : Piece p (x::s) k e) :
+    Piece p s k (.letVal x r e rep) :=
+  ⟨.letVal x r child.out rep,{child.info with free := reads r ++ minus child.info.free [x]},by
     intro ds n ρ σ js ks hp hb h
     have ha : Agree (reads r ++ minus child.info.free [x]) ρ σ := h.1
     rw [eLet,eLet,ha.l.rhs ds]
@@ -158,9 +158,9 @@ def walk (rules : Rules p) (s : Vars) (k : Nat) (e : AnfExp) : Option (Piece p s
     | .ret a => some (leafRet p s k a)
     | .jmp j as => some (leafJump p s k j as)
     | .tailCall f as => some (leafTail p s k f as)
-    | .letVal x r b =>
+    | .letVal x r b rep =>
       if hx : x ∉ p.protect then do
-        return letNode r hx (← walk rules (x::s) k b)
+        return letNode rep r hx (← walk rules (x::s) k b)
       else none
     | .ifScalar a t f => do
       let u := rules.branch (← walk rules s k t)
@@ -358,9 +358,9 @@ theorem etaCall {cap : List AnfAtom} {cs : List PureVal} {f ar j : Nat}
   simp only [J,findJ,List.find?,beq_self_eq_true,hv,ite_true,eta,eTail,he,Option.elim]
   rw [exactCall _ _ _ _ _ (by simp [hv,hl])]
 
-theorem constantLet {x : Nat} {r : AnfRhs} {v : PureVal}
+theorem constantLet {rep : SlotRep} {x : Nat} {r : AnfRhs} {v : PureVal}
     (hr : ∀ i, evalPureRhs (i+1) ds ρ r = some v) :
-    E ds ρ js (.letVal x r e) = later (E ds (ρ.bind x v) js e) := by
+    E ds ρ js (.letVal x r e rep) = later (E ds (ρ.bind x v) js e) := by
   funext i
   cases i with
   | zero => rfl

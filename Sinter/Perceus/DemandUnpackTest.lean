@@ -121,15 +121,17 @@ private def demandBorrows (m : AnfModule) : AnfModule :=
       if k == .usedOnce then (p.1, .owned) else p) ds }) table }
 
 set_option maxRecDepth 8192 in
-/-- #tooth. Only a linear case gains ownership. On that path the
+/-- #tooth. Demand distinguishes linear and repeated uses. For a linear case the
     borrowed-field duplicate becomes a unique shell transfer. -/
 theorem tooth_linear :
     (demandBorrows (consume false)).funcs[0]!.params = [(0,.owned)] ∧
-    (demandBorrows (consume true)).funcs[0]!.params = [(0,.borrowed)] ∧
-    (perceusCompileModule (inferBorrowsModule (consume false))).funcs[0]!.body =
+    (Demand.prepare (consume true)).2 = [[.usedMany]] ∧
+    (perceusCompileModule {consume false with funcs := (consume false).funcs.map fun d =>
+      {d with params := [(0,.borrowed)]}}).funcs[0]!.body =
       .cases 0 [.mk 0 false [1] (.dup 1 (.ret (.var 1)))] none ∧
+    inferBorrowsModule (consume false) = demandBorrows (consume false) ∧
     (perceusCompileModule (demandBorrows (consume false))).funcs[0]!.body =
       .cases 0 [.mk 0 false [1] (.reset 1000 0 1 [1] (.dropReuse 1000 (.ret (.var 1))))] none :=
-  ⟨rfl,rfl,rfl,rfl⟩
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 end Sinter.Perceus.DemandTest

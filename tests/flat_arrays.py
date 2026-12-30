@@ -18,7 +18,7 @@ with TemporaryDirectory(dir=root / ".lake") as tmp:
     command([tools / "lean", "-o", "Probe.olean", "Probe.lean"], work)
     libdir, deps = closure(tools, work, ("Init",))
     entries = [s.split()[1] for s in src.read_text().splitlines() if s.startswith("def raw")]
-    _, log = command([root / ".lake/build/bin/sinterc", "compile-olean",
+    _, log = command([root / ".lake/build/bin/sinterc", "compile-olean", "--target", "all",
                       *(libdir / p for p in deps), "Probe.olean", "--allow-partial",
                       *(arg for e in entries for arg in ("--entry", e + "=" + e)),
                       "--out-dir", ".", "--name", "probe", "--profile"], work)

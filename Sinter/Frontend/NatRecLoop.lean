@@ -32,7 +32,7 @@ def callFree (m : SinterModule) : Bool :=
     number of backedges. Only ordinary calls can push a frame. -/
 theorem frames {m : SinterModule} (free : callFree m = true) (s t : ExecState)
     (empty : s.frames = []) (h : stepState m s = some (.next t)) : t.frames = [] := by
-  unfold stepState at h
+  unfold stepState stepWith at h
   split at h <;> try contradiction
   rename_i hf
   split at h <;> try contradiction
@@ -63,7 +63,8 @@ theorem digits_loop :
       checkModuleWf m && m.funcs.size == 1 && callFree m &&
         m.funcs[0]!.blocks.size > 1 && run 0 && run 1 && run 4 && digits 4 == 10123
     | _, _ => false) = true := by
-  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast, callFree, ← SinterFunc.slotReader_eq]
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast, callFree,
+    ← SinterFunc.slotReader_eq, ← SinterFunc.indexedReader_eq]
   decide +kernel
 
 /-- Specialize the frame theorem to the very module checked above. -/

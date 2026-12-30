@@ -12,7 +12,7 @@ namespace Sinter.Perceus.RecordUpdate
 /-- Limit speculation to a straight line containing a COW operation on
     this projection. Never move an update, a call or a conditional. -/
 private def follows (aliases : List AnfVar) : AnfExp → Bool
-  | .letVal v rhs b =>
+  | .letVal v rhs b _ =>
     let rest := aliases.erase v
     match rhs with
     | .arraySetCow a .. | .arrayPushCow a .. | .arraySwapCow a .. =>
@@ -34,9 +34,9 @@ private def fieldRhs (obj slot saved : Nat) : AnfRhs → AnfRhs
 /-- Replace repeated reads of the same immutable field by the dominating
     projection. Stop at a rebinding of either name or a control split. -/
 private def reuseField (obj slot saved : Nat) : AnfExp → AnfExp
-  | .letVal v rhs b =>
+  | .letVal v rhs b rep =>
     .letVal v (fieldRhs obj slot saved rhs)
-      (if v == obj || v == saved then b else reuseField obj slot saved b)
+      (if v == obj || v == saved then b else reuseField obj slot saved b) rep
   | e => e
 
 /-- Both branches open the record, but a later read of a sibling field
@@ -44,8 +44,8 @@ private def reuseField (obj slot saved : Nat) : AnfExp → AnfExp
     previously read field instead, only if this removes the record from
     the continuation altogether. This runs before ownership inference. -/
 def shareJoinField (obj slot saved : Nat) : AnfExp → AnfExp
-  | .letVal v r b =>
-    .letVal v r (if v == obj || v == saved then b else shareJoinField obj slot saved b)
+  | .letVal v r b rep =>
+    .letVal v r (if v == obj || v == saved then b else shareJoinField obj slot saved b) rep
   | e@(.jp j ps jb b@(.ifScalar _ (.cases p _ _) (.cases q _ _))) =>
     if p != obj || q != obj || ps.contains obj || ps.contains saved then e else
     let rest := reuseField obj slot saved jb
@@ -78,7 +78,7 @@ theorem reuseField_eval (ds : List AnfFunDecl) (js : List PureJp)
   | zero => rfl
   | succ n ih =>
     cases e <;> try rfl
-    case letVal v rhs b =>
+    case letVal v rhs b rep =>
       simp only [reuseField, evalPureExp, field_rhs ds env obj slot saved rhs n tag xs ho hv]
       cases evalPureRhs n ds env rhs with
       | none => rfl
@@ -109,7 +109,7 @@ theorem tooth_shareJoinField :
     record, move its match to the first update, keeping its globally fresh
     binders and physical layout. Only a single exhaustive arm qualifies. -/
 def existing (obj : AnfVar) (tag : UInt16) (width : Nat) : AnfExp → Option (List AnfVar)
-  | .letVal v _ b => if v == obj then none else existing obj tag width b
+  | .letVal v _ b _ => if v == obj then none else existing obj tag width b
   | .cases p [.mk t false fs _] none =>
     if p == obj && t == tag && fs.length == width then some fs else none
   | _ => none
@@ -117,12 +117,12 @@ def existing (obj : AnfVar) (tag : UInt16) (width : Nat) : AnfExp → Option (Li
 /-- All aliases of a slot use one fresh binding. Perceus must retain it
     when a snapshot survives an update. Stop at control flow and shadowing. -/
 def redirect (obj : AnfVar) (tag : UInt16) (fields : List AnfVar) : AnfExp → AnfExp
-  | .letVal v rhs b =>
+  | .letVal v rhs b rep =>
     let r := match rhs with
       | .projField p i =>
         if p == obj then (fields[i]?.map fun f => AnfRhs.atom (.var f)).getD rhs else rhs
       | _ => rhs
-    .letVal v r (if v == obj then b else redirect obj tag fields b)
+    .letVal v r (if v == obj then b else redirect obj tag fields b) rep
   | e@(.cases p [.mk t false fs b] none) =>
     if p == obj && t == tag && fs == fields then b else e
   | b => b

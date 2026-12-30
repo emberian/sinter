@@ -71,7 +71,7 @@ def operand (left : Bool) : AnfRhs → AnfAtom
 
 /-- Normalize either recursive operand for both exact and word addition. -/
 def site (c : Plan) (r : Nat) (xs : List AnfAtom) : AnfExp → Option AnfAtom
-  | .letVal y rhs (.ret (.var z)) =>
+  | .letVal y rhs (.ret (.var z)) _ =>
     if y = z ∧ xs.all (small c) ∧ xs.length = c.arity ∧
        c.layout.wide.contains r = c.layout.wideResult ∧
        c.layout.wide.contains y = c.layout.wideResult then
@@ -88,11 +88,11 @@ def selfArgs (f : Nat) : AnfRhs → Option (List AnfAtom)
 
 mutual
 def choose (f : Nat) : AnfExp → Option (AnfPrimOp × Bool)
-  | .letVal _ r e =>
+  | .letVal _ r e _ =>
     if (selfArgs f r).isSome then
       match e with
-      | .letVal _ (.prim op ..) _ => some (op,false)
-      | .letVal _ (.runtimeCall (.numeric .add) _) _ => some (.add,true)
+      | .letVal _ (.prim op ..) _ _ => some (op,false)
+      | .letVal _ (.runtimeCall (.numeric .add) _) _ _ => some (.add,true)
       | _ => none
     else choose f e
   | .ifScalar _ a b => choose f a <|> choose f b
@@ -108,7 +108,7 @@ end
 mutual
 def valid (c : Plan) : AnfExp → Bool
   | .ret a => small c a
-  | .letVal x rhs body =>
+  | .letVal x rhs body rep =>
     match selfArgs c.self rhs with
     | some args => (site c x args body).isSome
     | none => x < c.acc && ordinary c rhs && valid c body
@@ -124,16 +124,16 @@ end
 def front (c : Plan) (w : Bool) := if w then AnfAtom.var c.acc else .scalar c.seed
 
 def backedge (c : Plan) (w : Bool) (a : AnfAtom) (xs : List AnfAtom) : AnfExp :=
-  .letVal c.temp (c.apply (front c w) a) (.tailCall c.worker (.var c.temp :: xs))
+  .letVal c.temp (c.apply (front c w) a) (.tailCall c.worker (.var c.temp :: xs)) c.layout.result
 
 mutual
 def rewrite (c : Plan) (w : Bool) : AnfExp → AnfExp
   | .ret a =>
-    if w then .letVal c.temp (c.apply (.var c.acc) a) (.ret (.var c.temp)) else .ret a
-  | .letVal x rhs body =>
+    if w then .letVal c.temp (c.apply (.var c.acc) a) (.ret (.var c.temp)) c.layout.result else .ret a
+  | .letVal x rhs body rep =>
     match selfArgs c.self rhs with
     | some args => backedge c w ((site c x args body).getD (.scalar 0)) args
-    | none => .letVal x rhs (rewrite c w body)
+    | none => .letVal x rhs (rewrite c w body) rep
   | .ifScalar a t e => .ifScalar a (rewrite c w t) (rewrite c w e)
   | .cases x as d => .cases x (rewriteAlts c w as)
       (match d with | some e => some (rewrite c w e) | none => none)
@@ -144,24 +144,21 @@ def rewriteAlts (c : Plan) (w : Bool) : List AnfAlt → List AnfAlt
 end
 
 def lowered (c : Plan) (d : AnfFunDecl) (w : Bool) : AnfFunDecl :=
-  let l := d.layout
-  let wide := if l.wideResult then c.temp :: (if w then c.acc :: l.wide else l.wide) else l.wide
+  let l := d.signature
   { name := if w then d.name ++ "_acc" else d.name
     params := if w then (c.acc,.owned) :: d.params else d.params
     body := rewrite c w d.body
     nextFreshId := c.temp+1
-    layout := { l with
-      wide
-      scalarParams := if w && l.scalarResult then c.acc :: l.scalarParams else l.scalarParams } }
+    signature := if w then l.bind c.acc l.result else l }
 
 def closedRhs (k : Nat) : AnfRhs → Bool
-  | .applyN .. => false
+  | .dispatch .. | .applyN .. => false
   | .directCall f _ => f < k
   | _ => true
 
 mutual
 def closed (k : Nat) : AnfExp → Bool
-  | .letVal _ r b => closedRhs k r && closed k b
+  | .letVal _ r b _ => closedRhs k r && closed k b
   | .ifScalar _ t e | .jp _ _ t e => closed k t && closed k e
   | .cases _ as d => closedAlts k as && match d with | some e => closed k e | none => true
   | .tailCall f _ => f < k
@@ -309,6 +306,8 @@ theorem rhsOk (h : Calls c ds os fw i j) : RhsOk c ds os fw (i+1) (j+1) := by
   · intro ρ r hr
     cases r
     case directCall => exact h.directCall (of_decide_eq_true hr) _ _
+    case readResult => exact same _ _
+    case dispatch => contradiction
     case applyN => contradiction
     all_goals rw [evalPureRhs,evalPureRhs]; exact same _ _
   · intro a ρ σ r fit ok
@@ -371,7 +370,7 @@ theorem unchanged (calls : Calls c ds os fw i j) (rhs : RhsOk c ds os fw i j)
   cases e <;> try simp only [closed,Bool.and_eq_true,decide_eq_true_eq] at ok
   case tailCall =>
     rw [tail,tail]; exact calls.directCall ok _ _
-  case letVal x r body =>
+  case letVal x r body rep =>
     have step := bind (rhs.1 ρ r ok.1) (fun v => evalPureExp i ds (ρ.bind x v) js body)
       (fun v => evalPureExp j os (ρ.bind x v) js body) (fun _ => ih _ js body ok.2 jp)
     rw [evalPureExp,evalPureExp]
@@ -553,9 +552,13 @@ theorem site_ok {r : Nat} {xs : List AnfAtom} {e : AnfExp}
   unfold site at he
   split at he <;> try (subst res; contradiction)
   split at he <;> try (subst res; contradiction)
-  rename_i y rhs z h
+  rename_i y rhs z rep h
   obtain ⟨eq,hxs,_⟩ := h
   subst z
+  have strip (ds : Table) (i : Nat) (ρ : PureEnv) :
+      evalPureExp i ds ρ [] (.letVal y rhs (.ret (.var y)) rep) =
+      evalPureExp i ds ρ [] (.letVal y rhs (.ret (.var y))) := by cases i <;> rfl
+  simp only [strip]
   dsimp only at he
   split at he
   · rename_i h
@@ -624,7 +627,7 @@ theorem edited {n : Nat} (law : unit? c.op = some c.unit)
         simp only [Option.isSome_some,ite_true,evalPureExp,apply_eval,readVar,fit.2 z rfl,combine,post]
         cases (evalPureAtom σ a).bind (act c z) <;>
           simp [evalPureExp,evalPureAtom,lookup_bind] <;> exact same _ _
-  case letVal x r e =>
+  case letVal x r e rep =>
     rw [valid] at ok
     rw [rewrite]
     cases hr : selfArgs c.self r with
@@ -636,6 +639,9 @@ theorem edited {n : Nat} (law : unit? c.op = some c.unit)
       subst r
       cases i <;> cases j
       case succ.succ =>
+        have strip (i : Nat) : evalPureExp (i+1) ds ρ [] (.letVal x (.directCall c.self xs) e rep) =
+            evalPureExp (i+1) ds ρ [] (.letVal x (.directCall c.self xs) e) := by rw [evalPureExp,evalPureExp]
+        rw [strip]
         apply recurse law (calls _ _ (by cases fw <;> simp [Enough] at limit ⊢ <;> omega)) fit ok
       all_goals
         cases fw <;> cases acc <;> simp [Enough,Dir,evalPureExp,evalPureRhs,backedge,post] at limit ⊢

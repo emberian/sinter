@@ -223,6 +223,7 @@ theorem singleHeaderLoad_fiveCtor_witness :
        | _ => false
      checkModuleWf m && hdrLoads == 1 && tables.length == 1 &&
        evalTag 0 100 && evalTag 1 200 && evalTag 2 300 && evalTag 3 400 && evalTag 4 500) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
   decide +kernel
 
 end Sinter.Frontend

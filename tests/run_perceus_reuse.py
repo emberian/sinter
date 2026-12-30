@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Exercise the linked lowerer on Linux x86-64 after building sinterc."""
+import ctypes as C
+from pathlib import Path
+import subprocess
+
+out = Path("build/reuse.so")
+out.parent.mkdir(exist_ok=True)
+subprocess.run(["lake", "env", "lean", "--run", "tests/PerceusReuse.lean", out], check=True)
+lib = C.CDLL(str(out))
+U = C.c_uint64
+
+
+def arena(size=1 << 20):
+    global arrays, views, heap, work
+    arrays = [(U * (n // 8))() for n in [size, size, 1024, 65536, 65536]]
+    views = (U * 20)(*(v for a in arrays for v in (C.addressof(a), C.sizeof(a)-1, C.sizeof(a), 0)))
+    heap, work = arrays[:2]
+    heap[0], heap[1] = 128, size
+
+
+def call(name, *args):
+    fn = getattr(lib, name)
+    fn.restype = U
+    fn.argtypes = [C.c_void_p] + [U] * len(args)
+    return fn(views, *args)
+
+
+def alloc(tag, layout, *fields):
+    p = call("mach_alloc_obj", tag, layout)
+    for i, x in enumerate(fields, 1):
+        heap[p//8+i] = x
+    return p
+
+
+def hdr(rc, tag, scan, raw=0):
+    return rc + (tag << 32) + (scan << 48) + (raw << 56)
+
+
+arena()
+work[1:7] = range(11, 17)
+for n in range(6, 17):
+    assert call(f"stack{n}") == (1 << 63) + n - 1
+    assert heap[3] == 0 and work[1:7] == list(range(11, 17))
+print("PASS native stack arguments 6..16, raw words and disjoint return/drop slots")
+
+for size in [4096, 1 << 20]:
+    arena(size)
+    p = alloc(2, 2, 11, 13)
+    i = p//8
+    for _ in range(100):
+        assert call("grow", p) == p
+        assert heap[i:i+4] == [hdr(1, 3, 2, 1), 11, 13, 19]
+        assert call("shrink", p) == p
+        assert heap[i:i+3] == [hdr(1, 2, 2), 11, 13]
+    assert heap[3:5] == [1, 200]
+    call("mach_dup_val", p)
+    q = call("grow", p)
+    assert q != p and heap[i:i+3] == [hdr(1, 2, 2), 11, 13]
+    assert heap[q//8:q//8+4] == [hdr(1, 3, 2, 1), 11, 13, 19] and heap[3] == 2
+print("PASS split header, grow/shrink, compact heap and shared snapshot")
+
+# All nine classes including layouts needing both count bytes.
+def layout(n):
+    return min(n, 255) + 256 * max(n-255, 0)
+
+
+for low in [1, 2, 4, 8, 16, 32, 64, 128, 256]:
+    arena()
+    high = min(510, 2*low-1)
+    p = alloc(2, layout(low), *([1]*low))
+    tok = call("mach_reset_obj", p)
+    assert call("mach_reuse_or_alloc", tok, 3, layout(high)) == p
+    assert heap[p//8] == hdr(1, 3, min(255, high), max(0, high-255))
+    assert heap[3] == 1
+    if low > 1:
+        heap[p//8+1:p//8+high+1] = [1]*high
+        tok = call("mach_reset_obj", p)
+        assert call("mach_reuse_or_alloc", tok, 4, layout(low-1)) != p and heap[3] == 2
+print("PASS nine regular slab classes and cross-class refusal")
+
+arena()
+a = alloc(1, 1, 1)
+b = alloc(1, 1, 3)
+p = alloc(3, 258, a, b, a)
+call("mach_dup_val", p)
+assert call("consume", p) == a
+assert [heap[x//8] & 0xffffffff for x in (p, a, b)] == [1, 2, 1]
+assert call("consume", p) == a
+assert [heap[x//8] & 0xffffffff for x in (a, b)] == [2, 0]
+assert heap[2] == 1 and work[6] == b
+assert alloc(2, 2) == p
+assert call("mach_drain_drops", 10) == 1
+print("PASS retained, dead and pointer-shaped raw fields, lease return and pop")
+
+# Fill a complete 32-byte class segment, then retire and re-open it
+# both with an empty list and behind an active head.
+for active in [False, True]:
+    arena()
+    p = alloc(3, 258, 11, 13, 17)
+    seg = p & ~32767
+    for _ in range(heap[(seg+800)//8]-1):
+        alloc(3, 258, 1, 1, 1)
+    assert heap[7] == 0
+    if active:
+        q = alloc(3, 258, 1, 1, 1)
+        head = q & ~32767
+        lease = heap[(head+816)//8]
+    assert call("consume", p) == 11
+    if active:
+        assert heap[7] == head and heap[(head+824)//8] == seg
+        assert heap[(head+816)//8] == lease
+    else:
+        assert heap[7] == seg and alloc(2, 2) == p
+
+# A different domain has the last reference. It must publish a remote
+# free, leaving the owner's live lease unchanged until the drain.
+arena()
+p = alloc(3, 258, 11, 13, 17)
+seg = p & ~32767
+lease = heap[(seg+816)//8]
+work[0] = 1
+assert call("consume", p) == 11 and heap[(seg+816)//8] == lease
+assert heap[208//8] == seg and heap[(seg+848)//8] == p
+work[0] = 0
+call("mach_incin_drain_remote", 0)
+assert heap[208//8] == heap[(seg+848)//8] == 0 and alloc(2, 2) == p
+print("PASS retired segment relink and cross-domain release")
+
+for domain in [0, 63]:
+    arena()
+    work[0] = domain
+    start = (24576 + domain*128)//8
+    for busy in [0, 1, 3]:
+        heap[start] = busy
+        i = start + 1 + 5 * busy.bit_count()
+        assert call("localCtor", 85) == 85 and heap[start] == busy
+        assert heap[i:i+3] == [hdr(0, 6, 2), 15, 85]
+        assert call("localPap", 87) == 87 and heap[start] == busy
+        assert heap[i] == hdr(0, 0xfffe, 2) and heap[i+2] == 87
+    assert heap[domain*32+3] == 0
+    heap[start] = 7
+    assert call("localCtor", 89) == 89 and heap[start] == 7 and heap[domain*32+3] == 1
+    heap[start] = 0
+    child = alloc(5, 1, 1)
+    assert call("localPap", child) == child and heap[child//8] == hdr(1, 5, 1)
+    assert heap[start] == 0
+arena(4096)
+assert call("localCtor", 89) == 89 and heap[3] == 1
+print("PASS bounded scratch slots, borrowed calls, PAP capture, domain isolation and heap fallbacks")
+
+# A parked row has a scanned pointer, a pointer-shaped raw word and an
+# unoccupied slot. Only the first pointer should reach the gray stack.
+arena()
+xs = [alloc(7, 1, 1) for _ in range(3)]
+for x in xs:
+    assert call("mach_promote_shared_rc0", x) == x
+heap[144//8] = 1
+base = 24576//8
+heap[base:base+4] = [1, hdr(0, 5, 1, 1), xs[0], xs[1]]
+heap[base+6:base+8] = [hdr(0, 5, 1), xs[2]]
+assert call("mach_incin_scan_roots") == 8 and arrays[4][0] == xs[0]
+print("PASS scratch root scan ignores raw and inactive slots")
+
+# Shrinking a 32-byte slot leaves the obsolete raw tail physically
+# intact. Only the two new scanned words may be traced.
+arena()
+keep = alloc(7, 1, 1)
+stale = alloc(7, 1, 1)
+for x in [keep, stale]:
+    assert call("mach_promote_shared_rc0", x) == x
+p = alloc(3, 258, keep, 1, stale)
+assert call("shrink", p) == p and heap[p//8+3] == stale
+assert heap[p//8] == hdr(1, 2, 2)
+assert alloc(3, 3, 1, 1, 1) == p+32
+heap[144//8] = 1
+assert call("mach_incin_scan_roots") == 8 and arrays[4][0] == keep
+print("PASS shrink scan ignores stale tail and preserves segment stride")
+
+arena(1 << 25)
+n = 100000
+p = call("spine", 2*n+1)
+assert heap[3] == 2*n
+for k in range(n, 0, -1):
+    h, inner, x = heap[p//8:p//8+3]
+    assert h == hdr(1, 9, 2) and x == 2*k+1
+    h, y, p = heap[inner//8:inner//8+3]
+    assert h == hdr(1, 8, 2) and y == x
+assert p == 1
+print("PASS two constructor contexts and helper exit, 100000 recursive steps")

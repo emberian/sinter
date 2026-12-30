@@ -116,7 +116,7 @@ theorem transfer (h : Edits ds os) (i : Nat) :
       apply later
       cases e
       case tailCall => simp only [tail]; exact directSim _ _ _
-      case letVal x r b =>
+      case letVal x r b rep =>
         have step := chain (rhs ρ r) (fun w => evalPureExp i ds (ρ.bind x w) js b)
           (fun w j => evalPureExp j os (ρ.bind x w) js b) (fun _ => body _ _ _)
         simp only [evalPureExp.eq_def (_+1)]
@@ -133,6 +133,11 @@ theorem transfer (h : Edits ds os) (i : Nat) :
       apply later
       cases r
       case directCall => exact directSim _ _ _
+      case dispatch =>
+        simp only [evalPureRhs.eq_def (_+1)]
+        split
+        · exact app _ _
+        · exact constant _
       case applyN =>
         simp only [evalPureRhs.eq_def (_+1)]
         split
@@ -289,7 +294,7 @@ end
 def fits : AnfExp → AnfExp → Bool
   | .ret x, .ret y => decide (x = y)
   | .tailCall f xs, .tailCall g ys => decide (f = g ∧ xs = ys)
-  | .letVal x r e, .letVal y s b => decide (x = y ∧ r = s) && fits e b
+  | .letVal x r e p, .letVal y s b q => decide (x = y ∧ r = s ∧ p = q) && fits e b
   | .ifScalar a e t, .ifScalar b u v => decide (a = b) && fits e u && fits t v
   | .cases x [.mk 0 true [] a, .mk 1 false ps b] none,
     .cases y [.mk 0 true [] u, .mk 1 false qs v] none =>

@@ -102,7 +102,7 @@ def build(name):
         for path in (obj, c, native, ref):
             path.unlink(missing_ok=True)
         a, _ = elapsed(lean, "-o", obj, unit)
-        b, log = elapsed(sinterc, "compile-olean", *imports, obj, "--allow-partial",
+        b, log = elapsed(sinterc, "compile-olean", *imports, obj, "--target", "all", "--allow-partial",
                          "--entry", "bench=bench", *extra, "--out-dir", out, "--name", name)
         if log.count("CERTIFIED ") != 2 or "NEEDED" in cmd("readelf", "-d", native):
             raise ValueError(log)

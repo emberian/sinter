@@ -25,7 +25,7 @@ private def stream (xs : List SinterSlot) (n : Nat) :
 def slices (f : SinterFunc) (decoded : Option (List SinterSlot)) :=
   decoded.bind fun xs => stream xs f.numOps.toNat f.blocks.toList 0 xs []
 
-private theorem slices_eq (f : SinterFunc) (decoded : Option (List SinterSlot)) :
+theorem slices_eq (f : SinterFunc) (decoded : Option (List SinterSlot)) :
     slices f decoded = f.slicesFrom decoded := by
   have old : f.slicesFrom decoded = f.slicesList decoded := by
     unfold SinterFunc.slicesFrom
@@ -71,7 +71,7 @@ private theorem slices_eq (f : SinterFunc) (decoded : Option (List SinterSlot)) 
     exact aux
 
 private def words : List UInt8 → List VReg
-  | a :: b :: bs => (a.toUInt16 ||| (b.toUInt16 <<< 8)) :: words bs
+  | a :: b :: bs => (a.toUInt16 + (b.toUInt16 <<< 8)) :: words bs
   | _ => []
 
 private theorem words_drop (i : Nat) (xs : List UInt8) :
@@ -94,30 +94,27 @@ private theorem words_take (n : Nat) (xs : List UInt8) (h : 2*n ≤ xs.length) :
     | [] | [_] => simp at h
     | a :: b :: bs =>
       simp only [List.length_cons] at h
-      simp only [words, List.take_succ_cons, SinterFunc.decodeArgsStream, ← ih bs (by omega)]
+      simp only [words, List.take_succ_cons, SinterFunc.decodeArgsStream, ← ih bs (by omega), Option.map_some]
 
 structure Tables where
-  types : TailIndex ValTy
-  args : TailIndex VReg
-  size : Nat
+  ty : VReg → Option ValTy
+  params : UInt16 → UInt8 → Option (List VReg)
 
 def tables (f : SinterFunc) : Tables :=
-  ⟨.ofList f.regTypes.toList, .ofList (words f.argsSlab.data.toList), f.argsSlab.size⟩
-
-def Tables.ty (t : Tables) (r : VReg) := t.types.get? r.toNat
-
-def Tables.params (t : Tables) (o : UInt16) (n : UInt8) :=
-  if 2 * (o.toNat + n.toNat) ≤ t.size then some ((t.args.suffix o.toNat).take n.toNat)
-  else none
+  let types := TailIndex.ofList f.regTypes.toList
+  let args := TailIndex.ofList (words f.argsSlab.data.toList)
+  ⟨fun r => types.get? r.toNat,
+   fun o n => if 2 * (o.toNat + n.toNat) ≤ f.argsSlab.size then
+      some ((args.suffix o.toNat).take n.toNat) else none⟩
 
 private theorem ty_eq (f : SinterFunc) : (tables f).ty = regTy? f := by
   funext r
-  simp [Tables.ty, tables, regTy?, getElem?_def]
+  simp [tables, regTy?, getElem?_def]
 
 private theorem params_eq (f : SinterFunc) : (tables f).params = f.getArgs := by
   funext o n
-  rw [SinterFunc.getArgs_eq_window, ← SinterFunc.getArgsList_eq_window]
-  simp only [Tables.params, tables, TailIndex.suffix_ofList, words_drop, SinterFunc.getArgsList]
+  rw [SinterFunc.getArgs, SinterFunc.getArgs_eq_window, ← SinterFunc.getArgsList_eq_window]
+  simp only [tables, TailIndex.suffix_ofList, words_drop, SinterFunc.getArgsList]
   split
   next h =>
     apply words_take
@@ -125,6 +122,17 @@ private theorem params_eq (f : SinterFunc) : (tables f).params = f.getArgs := by
     change 2 * n.toNat ≤ f.argsSlab.size - _
     omega
   · rfl
+
+private def nativeTables (f : SinterFunc) : Tables := ⟨regTy? f, f.getArgs⟩
+
+private theorem tables_eq : @tables = @nativeTables := by
+  funext f
+  unfold nativeTables
+  rw [← ty_eq, ← params_eq]
+
+private theorem slices_exec : @SinterFunc.slicesFrom = @slices := by
+  funext f decoded
+  exact (slices_eq f decoded).symm
 
 /-- Use the kernel's limb operations on arbitrary-precision naturals.
     The highest possible bit is 65535, even for malformed input. -/
@@ -774,7 +782,7 @@ private theorem pushPred_eq (xs : Array (List Nat)) (i b : Nat) :
     · simp [hi, Array.getElem?_eq_none (Nat.le_of_not_gt hi)]
   · simp [h]
 
-@[csimp] private theorem predecessors_eq : @predecessors = @blockPredsFromSlices := by
+private theorem predecessors_eq : @predecessors = @blockPredsFromSlices := by
   funext f n ss
   simp only [predecessors, blockPredsFromSlices, pushPred_eq, nth_eq]
   rfl
@@ -786,7 +794,7 @@ private def dom (f : SinterFunc) (ss : Array (List SinterSlot)) (t : Tables) :=
   | none => none
   | some (all, revs) =>
     let defs := revs.reverse
-    let ps := predecessors f n ss
+    let ps := blockPredsFromSlices f n ss
     match forward n ps defs with
     | some ins => some ins
     | none => some (solve n ps defs n (List.replicate n 0) (initial n defs all))
@@ -810,7 +818,6 @@ private def gathered (p : List VReg × List (List VReg)) := (bits p.1, p.2.map b
 private theorem dom_eq (f : SinterFunc) (ss : Array (List SinterSlot)) :
     dom f ss (tables f) = (computeDomDefsFromSlices f ss).map pack := by
   unfold dom computeDomDefsFromSlices
-  rw [predecessors_eq]
   dsimp only
   split
   · rfl
@@ -851,8 +858,8 @@ def checkSlices (mods : List SinterFunc) (f : SinterFunc) (sizeOk : Bool)
   match bodies with
   | none => false
   | some ss =>
-    let t := tables f
-    checkObserveBoundedSlices f ss &&
+    let t := nativeTables f
+    checkObserveBoundedSlices f ss && Liveness.valid f ss &&
     match dom f ss t with
     | none => false
     | some ins =>
@@ -865,7 +872,7 @@ theorem checkSlices_eq (mods : Array SinterFunc) (f : SinterFunc)
   cases bs with
   | none => rfl
   | some ss =>
-    simp only [checkSlices, checkFuncSlices, dom_eq]
+    simp only [checkSlices, checkFuncSlices, ← tables_eq, dom_eq]
     cases computeDomDefsFromSlices f ss <;> simp only [Option.map_some, Option.map_none, pack_get, block_eq]
 
 def check (mods : List SinterFunc) (f : SinterFunc) :=
@@ -887,7 +894,7 @@ theorem check_eq (mods : Array SinterFunc) : check mods.toList = checkFuncWf mod
 def replay (mods : Array SinterFunc) (f : SinterFunc) :=
   checkSlices mods.toList f (f.opsSlab.size == 16 * f.numOps.toNat)
 
-@[csimp] theorem checkFuncSlices_eq_replay : @checkFuncSlices = @replay := by
+theorem checkFuncSlices_eq_replay : @checkFuncSlices = @replay := by
   funext mods f bs
   exact (checkSlices_eq mods f bs).symm
 
@@ -896,7 +903,7 @@ end WfFast
 def checkModuleWfFast (m : SinterModule) : Bool :=
   m.entryFunc.toNat < m.funcs.size && m.funcs.toList.all (WfFast.check m.funcs.toList)
 
-@[csimp] theorem checkModuleWf_eq_fast : @checkModuleWf = @checkModuleWfFast := by
+theorem checkModuleWf_eq_fast : @checkModuleWf = @checkModuleWfFast := by
   funext m
   rw [checkModuleWfFast, WfFast.check_eq]
   rfl

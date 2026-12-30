@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.Sem
+import Sinter.Ir.WfFast
 import Sinter.Isa.FloatSimd
 
 /-!
@@ -837,7 +838,7 @@ theorem checkAeRewrite_sound (srcMod optMod : SinterModule) (trace : AeModTrace)
 
 /-! ## 4. Fast Single-Pass Acyclic E-Graph Optimizer (`optimizeAeGraph`) -/
 
-private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
+private def optBlockSlots (fn : SinterFunc) (scalarHi trace : Bool) :
     Nat → List SinterSlot →
     VReg → CanonMap → ConstMap → MaskMap → HiState →
     List (Nat × SinterSlot) → List (Nat × SinterSlot) →
@@ -883,9 +884,9 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     match fold with
     | some (newSl, step, consts') =>
       let hiNext := hiState.stepSlot scalarHi newSl
-      optBlockSlots fn scalarHi (pc + 1) rest nextTok canon consts' masks hiNext
+      optBlockSlots fn scalarHi trace (pc + 1) rest nextTok canon consts' masks hiNext
         (if isPureValueSlot newSl then (pc,newSl) :: pureSeen else pureSeen) loadSeen
-        (newSl :: slAcc) (step :: stAcc) true
+        (newSl :: slAcc) (if trace then step :: stAcc else stAcc) true
     | none =>
       -- 2. Try algebraic / bitmask / redundant power-of-two mask coalescing
       let tryAlg : Option (SinterSlot × AeSlotStep) :=
@@ -954,8 +955,8 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
           | .aluImm .and64 d b imm => (canon, consts, setMaskClean consts masks d b imm)
           | _ => (canon, consts, masks)
         let hiNext := hiState.stepSlot scalarHi newSl
-        optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts' masks' hiNext
-          pureSeen loadSeen (newSl :: slAcc) (step :: stAcc) true
+        optBlockSlots fn scalarHi trace (pc + 1) rest nextTok canon' consts' masks' hiNext
+          pureSeen loadSeen (newSl :: slAcc) (if trace then step :: stAcc else stAcc) true
       | none =>
         -- 3. Try Pure GVN or Token-Scoped Load GVN
         let gvnHit : Option (SinterSlot × AeSlotStep × VReg) :=
@@ -1007,8 +1008,8 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
             | .aluImm .., some (b, m) => setMaskClean consts masks dst b m
             | _, _ => masks
           let hiNext := hiState.stepSlot scalarHi newSl
-          optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts masks' hiNext
-            pureSeen loadSeen (newSl :: slAcc) (step :: stAcc) true
+          optBlockSlots fn scalarHi trace (pc + 1) rest nextTok canon' consts masks' hiNext
+            pureSeen loadSeen (newSl :: slAcc) (if trace then step :: stAcc else stAcc) true
         | none =>
           let (consts', masks') :=
             match norm with
@@ -1028,16 +1029,16 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
           let pureSeen' := if isPureValueSlot norm then (pc, norm) :: pureSeen else pureSeen
           let loadSeen' := if nextTok != curTok then [] else
             match norm with | .sliceLoad .. => (pc, norm) :: loadSeen | _ => loadSeen
-          optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts' masks' hiNext
-            pureSeen' loadSeen' (norm :: slAcc) (.id :: stAcc) chgNorm
+          optBlockSlots fn scalarHi trace (pc + 1) rest nextTok canon' consts' masks' hiNext
+            pureSeen' loadSeen' (norm :: slAcc) (if trace then .id :: stAcc else stAcc) chgNorm
 
 /-- Optimize one `SinterFunc` via single-pass linear-decoded dominator-scoped value numbering,
     constant folding, algebraic/bitmask simplification (guarding `regsHi` upper-lane zero invariants),
     redundant power-of-two mask coalescing, and linear-token-scoped load GVN.
     Preserves the original `SinterFunc` pointer untouched when no slot changes. -/
-def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
+private def runAe (scalarHi isEntry trace : Bool) (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
   match splitBlockSlices fn with
-  | none => (fn, { steps := Array.replicate fn.numOps.toNat .id })
+  | none => (fn, { steps := if trace then Array.replicate fn.numOps.toNat .id else #[] })
   | some bSlices =>
     let dom := computeDomInfoFromSlices fn fn.blocks.size bSlices
     let (_, _, outSlotsRev, outStepsRev, anyChanged) := (List.range fn.blocks.size).foldl
@@ -1049,7 +1050,7 @@ def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc 
         let (consts0, masks0, hi0) := initBlockFacts fn dom scalarHi isEntry exitStates bi
         let (canon, seen) := inherited dom bi available
         let (constsEnd, masksEnd, canonEnd, seenEnd, slBlk, stBlk, chg1) :=
-          optBlockSlots fn scalarHi start bSlices[bi]! blk.tokParam canon consts0 masks0 hi0 seen [] slAcc0 stAcc0 chg0
+          optBlockSlots fn scalarHi trace start bSlices[bi]! blk.tokParam canon consts0 masks0 hi0 seen [] slAcc0 stAcc0 chg0
         -- Loads belong to the current token. SIMD requires both lanes
         -- at the edge, so only scalar expressions cross this boundary.
         let pureEnd := seenEnd.filter fun (_, sl) =>
@@ -1059,6 +1060,25 @@ def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc 
       (fn, { steps := outStepsRev.reverse.toArray })
     else
       (replaceOps fn ⟨outSlotsRev.reverse⟩, { steps := ⟨outStepsRev.reverse⟩ })
+
+def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
+  runAe scalarHi isEntry true fn
+
+theorem optimizeFuncAeWith_regTypes (scalarHi isEntry : Bool) (f : SinterFunc) :
+    (optimizeFuncAeWith scalarHi isEntry f).1.regTypes = f.regTypes := by
+  unfold optimizeFuncAeWith runAe
+  split
+  · rfl
+  · dsimp only
+    split
+    · rfl
+    · have types (ss : Array SinterSlot) : (replaceOps f ss).regTypes = f.regTypes := by
+        by_cases h : ss.size.toUInt32 = f.numOps <;> simp [replaceOps, h]
+      exact types _
+
+/-- Strict replay consumes the rewritten slots directly. -/
+def optimizeSlots (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc :=
+  (runAe scalarHi isEntry false fn).1
 
 def optimizeFuncAe (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
   let noCallOrHi := match fn.decodeAllSlots with
@@ -1180,4 +1200,102 @@ theorem sampleDomPropMod_opt_verified :
      decide (trace.funcs[0]!.steps[7]! = .constFold64 0 5) &&
      decide (trace.funcs[0]!.steps[9]! = .alg .add64ZeroR)) = true := rfl
 
+/-- The representative lives above a diamond. A move in the entry
+    block also has to be canonicalized to recognize the expression. -/
+def diamond : SinterModule :=
+  { entryFunc := 0, funcs := #[SinterFunc.ofSlots "diamond" 1 .i64
+    #[.i64,.tok,.i64,.i64,.tok,.tok,.tok,.i64]
+    #[{ startOp := 0, endOp := 3, paramsOff := 0, paramsCnt := 1, tokParam := 1 },
+      { startOp := 3, endOp := 4, paramsOff := 1, paramsCnt := 0, tokParam := 4 },
+      { startOp := 4, endOp := 5, paramsOff := 1, paramsCnt := 0, tokParam := 5 },
+      { startOp := 5, endOp := 7, paramsOff := 1, paramsCnt := 0, tokParam := 6 }]
+    #[.mov .i64 2 0, .alu .mul64 3 0 0, .brCond 0 1 1 0 2 1 0 1,
+      .br 3 1 0 4, .br 3 1 0 5, .alu .mul64 7 2 0, .ret .i64 7 6] #[0]] }
+
+namespace Strict
+
+abbrev Words := Array UInt64
+abbrev Memory := Array ArenaView
+
+def rd (r : Words) (i : VReg) : UInt64 :=
+  if h : i.toNat < r.size then r[i.toNat] else 0
+
+def wr (r : Words) (i : VReg) (v : UInt64) : Words :=
+  if i.toNat < r.size then r.set! i.toNat v else r
+
+def pad (n : Nat) (r : Words) : Words :=
+  if r.size < n then r ++ Array.replicate (n - r.size) 0 else r
+
+@[simp] theorem wr_size (r : Words) (i : VReg) (v : UInt64) :
+    (wr r i v).size = r.size := by unfold wr; split <;> simp
+
+theorem rd_opt (r : Words) (i : VReg) : rd r i = r[i.toNat]?.getD 0 := by
+  by_cases h : i.toNat < r.size
+  · simp [rd,h]
+  · rw [Array.getElem?_eq_none (by omega)]; simp [rd,h]
+
+theorem rd_wr (r : Words) (d i : VReg) (v : UInt64) (hd : d.toNat < r.size) :
+    rd (wr r d v) i = if d = i then v else rd r i := by
+  simp only [rd_opt, wr, hd, ↓reduceIte, Array.set!_eq_setIfInBounds,
+    Array.getElem?_setIfInBounds, UInt16.toNat_inj]
+  split <;> rfl
+
+theorem rd_pad (n : Nat) (r : Words) (i : VReg) : rd (pad n r) i = rd r i := by
+  unfold pad
+  split
+  · simp only [rd_opt, Array.getElem?_append]
+    by_cases h : i.toNat < r.size
+    · simp [h]
+    · rw [Array.getElem?_eq_none (xs := r) (i := i.toNat) (by omega)]
+      simp [h, Array.getElem?_replicate]; split <;> rfl
+  · rfl
+
+theorem rd_high (n : Nat) (r : Words) (d i : VReg) (v : UInt64) (hd : d.toNat < n) :
+    rd (wr (pad n r) d v) i = if d = i then v else rd r i := by
+  rw [rd_wr, rd_pad]
+  unfold pad; split
+  · simp only [Array.size_append, Array.size_replicate]; omega
+  · omega
+
+theorem size_pad {n : Nat} {u : Words} (hu : u.size ≤ n) : (pad n u).size = n := by
+  unfold pad
+  split
+  · simp; omega
+  · omega
+
+theorem size_wr_pad {n : Nat} {u : Words} (hu : u.size ≤ n) (d : VReg) (v : UInt64) :
+    (wr (pad n u) d v).size ≤ n := by
+  rw [wr_size, size_pad hu]
+  exact Nat.le_refl _
+
+theorem rd_wr_pad {n : Nat} {u : Words} (hu : u.size ≤ n) (d : VReg) (v : UInt64) (i : VReg) :
+    rd (wr (pad n u) d v) i = if d.toNat < n ∧ d = i then v else rd u i := by
+  by_cases hd : d.toNat < n
+  · rw [rd_high n u d i v hd]; simp [hd]
+  · have hnot : ¬ d.toNat < (pad n u).size := by rw [size_pad hu]; exact hd
+    simp [wr, hnot, hd, rd_pad]
+
+def bind (r : Words) (ds : List VReg) (vs : List UInt64) :=
+  (ds.zip vs).foldl (fun rs (d,x) => wr rs d x) r
+
+def bindHi (n : Nat) (u : Words) (ds : List VReg) (vs : List UInt64) :=
+  (ds.zip vs).foldl (fun rs (d,x) => wr (pad n rs) d x) u
+
+theorem bind_size (r : Words) (ds : List VReg) (vs : List UInt64) :
+    (bind r ds vs).size = r.size := by
+  induction ds generalizing r vs with
+  | nil => rfl
+  | cons d ds ih =>
+    cases vs with
+    | nil => rfl
+    | cons x xs => exact (ih (wr r d x) xs).trans (wr_size ..)
+
+theorem decodeAllSlots_getSlot? {fn : SinterFunc} {sls : List SinterSlot}
+    (h : fn.decodeAllSlots = some sls) :
+    sls.length = fn.numOps.toNat ∧
+    ∀ (i : Nat) (s : SinterSlot), sls[i]? = some s → fn.getSlot? i = some s := by
+  exact ⟨SinterFunc.length_of_decode h,
+    fun i _ hi => (SinterFunc.getSlot?_eq_getElem? h i).trans hi⟩
+
+end Strict
 end Sinter.Opt.AeGraph

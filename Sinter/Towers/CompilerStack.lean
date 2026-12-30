@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.SkewSpan
+import Sinter.Runtime.RuntimeWf
 import Sinter.Perceus.Anf
 import Sinter.Runtime.AllocatorProofs
-import Sinter.Cert.NativeIsaSim
+import Sinter.Towers.ScalarTrace
 import Sinter.Vat.CompiledVatKernel
 import Sinter.Vat.Teleport
 
@@ -576,8 +577,8 @@ def readBank (a : ISA) (b : Bank) : ExecState :=
 theorem bank_exact (a : ISA) (n d : Nat) :
     readBank a (loadBank a (loopState n d)) = loopState n d := by
   cases a <;> cases d with
-  | zero => rfl
-  | succ d => cases d <;> rfl
+  | zero => witness_refl
+  | succ d => cases d <;> witness_refl
 
 /-- #tooth The low file loses a nonzero word when the scratch entry
 is omitted, even though the loop-carried input is intact. -/
@@ -586,7 +587,7 @@ theorem tooth_incomplete_bank :
     (readBank .arm b).regs[2]? = some 1 ∧
     (recoverObserveState 3 ((linearScanAlloc driverFn 16 16).liveAtObs.head!.2.2.2)
       b.gpr b.spill)[2]? = some 0 := by
-  exact ⟨rfl,rfl⟩
+  exact ⟨by witness_refl,by witness_refl⟩
 
 def nativeStage (a : ISA) : Stage where
   Config := Bank

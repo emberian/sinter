@@ -180,7 +180,7 @@ def compile_one(backend, work, modules, tools, sinterc, record):
         record["library_modules"] = [str(p) for p in deps]
         record["init_modules"] = [str(p.with_suffix("").relative_to("Init"))
                                   for p in deps if p.parts[0] == "Init"]
-        args = [sinterc, "compile-olean", *(libdir / p for p in deps),
+        args = [sinterc, "compile-olean", "--target", "all", *(libdir / p for p in deps),
                 *inputs, "--entry", "bench=bench",
                 "--allow-partial", "--name", "native", "--out-dir", "."]
     else:

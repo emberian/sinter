@@ -12,6 +12,7 @@ visits to one vertex. The graph is checked against the reconstructed image.
 The native partition theorem transfers the result to the supplied bytes.
 -/
 set_option autoImplicit false
+set_option Elab.async false
 set_option maxHeartbeats 4000000
 set_option maxRecDepth 32768
 
@@ -206,7 +207,7 @@ private theorem enter (k : Nat) (n : UInt64) :
   have args1 : swapFn.getArgs 1 3 = some [0,2,3] := by decide +kernel
   have args0 : swapFn.getArgs 0 1 = some [0] := by decide +kernel
   have sz : swapFn.numRegs = 10 := rfl
-  simp [evalModule,runSteps,stepState,swap,header,blocks,sz,h0,h1,h2,args1,args0,args4,
+  simp [evalModule,runSteps,stepState, stepWith,swap,header,blocks,sz,h0,h1,h2,args1,args0,args4,
     bindParams,rdReg,wrReg]
   exact ⟨_,rfl⟩
 
@@ -215,7 +216,7 @@ private theorem back (k : Nat) (orig n a b last : UInt64) (hi : Array UInt64) (s
     ∃ hi' snap, runSteps (k+3) swap (header orig n a b last hi sn) =
       runSteps k swap (header orig (n-1) b a (n-1) hi' (sn ++ [snap])) := by
   have one : ((Int32.ofBitVec (1 : UInt32).toBitVec).toBitVec.signExtend 64) = (1:UInt64).toBitVec := rfl
-  simp [runSteps,stepState,swap,header,blocks,obs,sub,br,args4,args7,bindParams,rdReg,wrReg,
+  simp [runSteps,stepState, stepWith,swap,header,blocks,obs,sub,br,args4,args7,bindParams,rdReg,wrReg,
     evalAlu,one,nz]
   exact ⟨_,_,rfl⟩
 
@@ -224,7 +225,7 @@ private theorem leave (orig a b last : UInt64) (hi : Array UInt64) (sn : List Ob
       some (.returned a #[] (sn ++ [snap])) := by
   have ret : swapFn.getSlot? 6 = some (.ret .i64 5 9) := by decide +kernel
   have empty : swapFn.getArgs 0 0 = some [] := by decide +kernel
-  simp [runSteps,stepState,swap,header,blocks,obs,sub,br,ret,empty,bindParams,rdReg,wrReg,evalAlu]
+  simp [runSteps,stepState, stepWith,swap,header,blocks,obs,sub,br,ret,empty,bindParams,rdReg,wrReg,evalAlu]
 
 private theorem iterations (i : Nat) (orig n a b last : UInt64) (hi : Array UInt64)
     (sn : List ObserveSnap) (len : n.toNat = i) :
@@ -404,7 +405,7 @@ private theorem first (x y : UInt64) :
     stepState gate (initial x y) = some (.next {initial x y with pc := 1, regs := #[x,y,0,if x == y then 1 else 0,0,0,0,0]}) := by
   have h0 : eqFn.getSlot? 0 = some (.cmp .eq false 3 0 1) := by decide +kernel
   have hb : 0 < eqFn.blocks.size := by decide +kernel
-  simp [stepState,gate,initial,h0,hb,evalCmp,rdReg,wrReg]
+  simp [stepState, stepWith,gate,initial,h0,hb,evalCmp,rdReg,wrReg]
 
 theorem source (x y : UInt64) :
     evalModule 4 gate [x,y] #[] = some (.returned (if x == y then 1 else 2) #[] []) := by
@@ -417,7 +418,7 @@ theorem source (x y : UInt64) :
   have h5 : eqFn.getSlot? 5 = some (.ret .i64 7 5) := by decide +kernel
   have blocks : eqFn.blocks = #[⟨0,2,0,2,2⟩,⟨2,4,0,0,4⟩,⟨4,6,0,0,5⟩] := rfl
   have empty : eqFn.getArgs 0 0 = some [] := by decide +kernel
-  cases h : x == y <;> simp [runSteps,stepState,gate,initial,h1,h2,h3,h4,h5,blocks,empty,
+  cases h : x == y <;> simp [runSteps,stepState, stepWith,gate,initial,h1,h2,h3,h4,h5,blocks,empty,
     rdReg,wrReg,bindParams,bindParamsHi]
 
 theorem machines (x y : UInt64) (o : Oracle) :
@@ -466,9 +467,10 @@ private def aRegOf? (plan : AllocPlan) (r : VReg) : Option Reg :=
   | .physGpr p => if p < 12 then some (regOf (Arm64.physGprOf p).toNat) else none
   | _ => none
 
-private def blockLiveBefore (fn : SinterFunc) (flow : TreeScan.Flow) (bi : Nat) : List (List VReg) :=
+private def blockLiveBefore (fn : SinterFunc) (flow : TreeScan.FlowFlat) (bi : Nat) : List (List VReg) :=
   let slots := flow.bodies[bi]!
-  (slots.foldr (init := (flow.outs[bi]!, ([] : List (List VReg)))) fun sl (after, acc) =>
+  let live := (flow.liveOut bi).foldSetBits (fun xs x => x :: xs) []
+  (slots.foldr (init := (live, ([] : List (List VReg)))) fun sl (after, acc) =>
     let before := (slotUses fn sl ++ after.filter (fun r => !(slotDefs sl).contains r)).eraseDups
     (before, before :: acc)).2
 

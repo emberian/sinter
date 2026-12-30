@@ -8,9 +8,11 @@ dir=build/bignat
 root=$(LEAN_NUM_THREADS=2 lean --print-prefix)
 lib=$root/lib/lean/Init
 compiler=${SINTERC:-.lake/build/bin/sinterc}
-for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactFused exactBits exactEq exactCompare exactOps exactSignedOrd; do
+for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactFused exactBits exactEq exactCompare exactOps exactSignedOrd exactFloat exactFloatLiteral; do
   "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry "$entry" --exe -o "$dir/$entry" || exit 1
 done
+"$compiler" compile-olean "$lib/Prelude.olean" "$lib/Data/SInt/Basic.olean" "$dir/Exact.olean" \
+  --entry exactSignedWord --exe -o "$dir/exactSignedWord"
 "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry exactFactorial \
   --full-runtime --out-dir "$dir" --name numbers
 python3 - <<'PY'
@@ -25,6 +27,27 @@ def check(fn,*args,want):
     expected=" ".join(map(str,want)) if type(want)==tuple else str(want)
     assert (p.returncode,actual)==(0,expected),(fn,args,p.returncode,actual,expected,p.stderr[:200])
     if fn in ['exactFactorial','fieldTest','fieldModulus']: print(fn,args,actual)
+# Compare raw bits, including the carry to infinity and halfway cases
+# whose sticky bit is separated from the guard by several zero limbs.
+float_rng = random.Random(31025)
+cases = {0,1,2**62-1,2**62,2**64-1,2**64,2**1024,2**1025}
+for e in [53,54,61,62,63,64,65,116,117,118,126,127,128,129,255,511,1023]:
+    ulp = 1 << (e-52)
+    for base in [1<<e,(1<<e)+ulp,(2<<e)-ulp]:
+        cases.update(base+ulp//2+delta for delta in (-1,0,1))
+cases.update(float_rng.getrandbits(float_rng.randrange(1026)) for _ in range(96))
+cases = sorted(cases)
+oracle = subprocess.run(['lean','--run','tests/bignat_float_oracle.lean'],
+    input=''.join(f'{n}\n' for n in cases),capture_output=True,text=True,check=True)
+bits = list(map(int,oracle.stdout.splitlines()))
+assert len(bits) == len(cases)
+for n,expected in zip(cases,bits):
+    check('exactFloat',n,want=expected)
+check('exactFloatLiteral',want=bits[cases.index(2**64+2049)])
+print('PASS',len(cases),'Float.ofNat cases and Float numeral vs native Lean')
+for n in [0,1,2**62,2**63-1,2**63,2**64-1,2**64,2**192+123]:
+    check('exactSignedWord',n,0,want=n%(2**64))
+    check('exactSignedWord',0,n,want=(-n)%(2**64))
 P=2**255-19
 check('exactFactorial',100,want=math.factorial(100))
 check('fieldModulus',want=P)
@@ -101,6 +124,15 @@ def read(p,signed=False):
         x=-x
     assert not small(x,signed)
     return x
+
+for n,expected in zip(cases,bits):
+    x=box(n,extra=1)
+    if not x&1:
+        call('mach_dup_val',x)
+    assert call('nat_to_float',x) == expected
+    assert read(x) == n
+    release(x)
+print('PASS shared Nat conversion and reference counts')
 
 # Require pointer identity for an exclusive allocation and distinct storage
 # after retaining the same value. A live, even pointer in a limb is just data.

@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Opt.AeGraphReplay
 import Sinter.Ir.Sem
 import Sinter.Isa.FloatSimd
 import Sinter.Opt.SsaDce
@@ -762,6 +763,8 @@ def parseLocalRun (r : List UInt8) : Option ((Nat × WasmTy) × List UInt8) :=
   | some (cnt, r1) => (parseValTy r1).map fun (ty, r2) => ((cnt, ty), r2)
   | none => none
 
+abbrev maxFunctionLocals : Nat := 4096
+
 def parseCodeBody (types : List WasmFuncType) (typeIdx : Nat) (bs : List UInt8) :
     Option (WasmFunc × List UInt8) :=
   match parseBytesVec bs with
@@ -771,7 +774,7 @@ def parseCodeBody (types : List WasmFuncType) (typeIdx : Nat) (bs : List UInt8) 
     | none => none
     | some (runs, instrBytes) =>
       let totalLocals := runs.foldl (fun s (c, _) => s + c) 0
-      if totalLocals > 1024 then none else
+      if totalLocals > maxFunctionLocals then none else
       let locals := runs.flatMap fun (c, ty) => List.replicate c ty
       match parseInstrSeq types (instrBytes.length + 1) [] instrBytes with
       | some (body, false, []) => some ({ typeIdx, locals, body }, restAfterFunc)
@@ -2581,7 +2584,7 @@ theorem compileWasm_simulates
       · dsimp only [evalWasmOne, evalWasmInstrs, evalWasmAtomic]
         rw [hEv]
       · refine ⟨{ st with pc := st.pc + 1, regs := if dst.toNat < st.regs.size then st.regs.set! dst.toNat res else st.regs }, ?_, ?_⟩
-        · unfold stepState
+        · unfold stepState stepWith
           simp only [hf, hb, ↓reduceDIte, hslot]
           change (match evalAlu op
               (if h : r1.toNat < st.regs.size then st.regs[r1.toNat] else 0)
@@ -2598,7 +2601,7 @@ theorem compileWasm_simulates
       refine ⟨rfl, ?_, ?_⟩
       · dsimp only [evalWasmOne, evalWasmInstrs, evalWasmAtomic]
         rw [hEv]
-      · unfold stepState
+      · unfold stepState stepWith
         simp only [hf, hb, ↓reduceDIte, hslot]
         change (match evalAlu op
             (if h : r1.toNat < st.regs.size then st.regs[r1.toNat] else 0)
@@ -2614,7 +2617,7 @@ theorem compileWasm_simulates
     refine ⟨?_, ?_⟩
     · dsimp only [evalWasmOne, evalWasmInstrs, evalWasmAtomic]
       rw [hFp]
-    · unfold stepState
+    · unfold stepState stepWith
       simp only [hf, hb, ↓reduceDIte, hslot]
       have hNoReg : ((noReg : VReg) == noReg) = true := rfl
       let padded := if st.regsHi.size < st.regs.size then st.regsHi ++ Array.replicate (st.regs.size - st.regsHi.size) 0 else st.regsHi

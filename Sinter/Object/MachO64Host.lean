@@ -46,7 +46,7 @@ open Sinter.Backend
   let rem := n % align
   if rem == 0 then n else n + (align - rem)
 
-private def fixed16 (b : CodeBuf) (name : String) :=
+def fixed16 (b : CodeBuf) (name : String) :=
   let data := name.toUTF8.extract 0 16
   (b.put data).zeros (16 - data.size)
 
@@ -58,7 +58,7 @@ private def leb (b : CodeBuf) (v : Nat) : Nat → CodeBuf
 
 /-- The edge strings and fixed-width child references determine the
 root size before the terminal records are appended. -/
-private def linkEdit (start : Nat) (exports : List MachOExport) :
+def linkEdit (start : Nat) (exports : List MachOExport) :
     ByteArray × Nat × Nat := Id.run do
   let n := exports.length
   let names := exports.foldl (fun sz e => sz + e.name.utf8ByteSize + 2) 0
@@ -83,11 +83,9 @@ private def linkEdit (start : Nat) (exports : List MachOExport) :
   let b := trie.padTo trieSize |>.put syms.bytes |>.put (strings.padTo strSize).bytes
   return (b.bytes, trieSize, strSize)
 
-private def commands (installName : String) (n codeStart codeSize textSize linkSize trieSize
-    strSize : Nat) : ByteArray :=
+/-- Both segments and the variable-length install name. -/
+def segmentCommands (installName : String) (codeStart codeSize textSize linkSize : Nat) : CodeBuf :=
   let vmSize := alignUp arm64PageSize (max 1 linkSize)
-  let symOff := textSize + trieSize
-  let strOff := symOff + 16*n
   let idSize := alignUp 8 (25 + installName.utf8ByteSize)
   let b := (CodeBuf.empty (392 + idSize)).pushU32LE LC_SEGMENT_64 |>.pushU32LE 152
   let b := fixed16 b "__TEXT" |>.pushU64LE 0 |>.pushU64LE textSize.toUInt64
@@ -103,6 +101,12 @@ private def commands (installName : String) (n codeStart codeSize textSize linkS
   let b := b.pushU32LE LC_ID_DYLIB |>.pushU32LE idSize.toUInt32
     |>.pushU32LE 24 |>.pushU32LE 2 |>.pushU32LE 0x10000 |>.pushU32LE 0x10000
     |>.put installName.toUTF8 |>.zeros (idSize - (24 + installName.utf8ByteSize))
+  b
+
+/-- Fixed-size commands after LC_ID_DYLIB. -/
+def linkCommands (b : CodeBuf) (n textSize trieSize strSize : Nat) : ByteArray :=
+  let symOff := textSize + trieSize
+  let strOff := symOff + 16*n
   let b := b.pushU32LE LC_UUID |>.pushU32LE 24
   let b := fixed16 b "MACH1KHZARM64DY0"
     |>.pushU32LE LC_DYLD_EXPORTS_TRIE |>.pushU32LE 16
@@ -115,7 +119,12 @@ private def commands (installName : String) (n codeStart codeSize textSize linkS
     |>.pushU32LE 0x000F0000 |>.pushU32LE 0x000F0000 |>.pushU32LE 0
   b.bytes
 
-private def header (capacity size : Nat) :=
+def commands (installName : String) (n codeStart codeSize textSize linkSize trieSize
+    strSize : Nat) : ByteArray :=
+  linkCommands (segmentCommands installName codeStart codeSize textSize linkSize)
+    n textSize trieSize strSize
+
+def dylibHeader (capacity size : Nat) :=
   (CodeBuf.empty capacity).pushU32LE MH_MAGIC_64 |>.pushU32LE CPU_TYPE_ARM64
     |>.pushU32LE 0 |>.pushU32LE MH_DYLIB |>.pushU32LE 8 |>.pushU32LE size.toUInt32
     |>.pushU32LE 0x00100085 |>.pushU32LE 0
@@ -127,7 +136,7 @@ def writeHostMachO64Dylib (installName : String) (exports : List MachOExport)
   let text := alignUp arm64PageSize (start + code.size)
   let link := linkEdit start exports
   let cmds := commands installName exports.length start code.size text link.1.size link.2.1 link.2.2
-  let b := (header (text + link.1.size) cmds.size).put cmds |>.zeros (start - (32 + cmds.size))
+  let b := (dylibHeader (text + link.1.size) cmds.size).put cmds |>.zeros (start - (32 + cmds.size))
   let b := (b.put code).zeros (text - (start + code.size))
   (b.put link.1).bytes
 
@@ -154,7 +163,7 @@ structure ParsedMachODylib where
   strSize         : Nat
   deriving DecidableEq, Repr
 
-private def scanLoadCmdsWith (rd32 : Nat → UInt32) (rd64 : Nat → UInt64) (totalLen : Nat) :
+def scanLoadCmdsWith (rd32 : Nat → UInt32) (rd64 : Nat → UInt64) (totalLen : Nat) :
     Nat → Nat → ParsedMachODylib → Option ParsedMachODylib
   | 0, _, acc => some acc
   | k + 1, off, acc =>
@@ -250,7 +259,7 @@ private theorem rdU32List_eq_readU32LE (img : ByteArray) (off : Nat) :
           | cons d l4 =>
             rw [hd] at hdLen; simp at hdLen; omega
 
-@[csimp] private theorem parseMachO64Dylib_direct : @parseMachO64Dylib = @parseMachO64DylibDirect := by
+private theorem parseMachO64Dylib_direct : @parseMachO64Dylib = @parseMachO64DylibDirect := by
   funext img
   have h32 : rdU32List img.data.toList = CodeBuf.readU32LE img := by
     funext off; exact rdU32List_eq_readU32LE img off
@@ -267,6 +276,17 @@ def checkStandaloneMachO64 (img : ByteArray) : Bool :=
   | none => false
   | some p =>
     p.hasUuid && p.hasExportsTrie && p.textAligned16K && p.numLoadedDylibs == 0 && p.numSyms > 0
+
+def checkStandaloneMachO64Direct (img : ByteArray) : Bool :=
+  match parseMachO64DylibDirect img with
+  | none => false
+  | some p =>
+    p.hasUuid && p.hasExportsTrie && p.textAligned16K && p.numLoadedDylibs == 0 && p.numSyms > 0
+
+theorem checkStandaloneMachO64Direct_eq : checkStandaloneMachO64Direct = checkStandaloneMachO64 := by
+  funext img
+  unfold checkStandaloneMachO64Direct checkStandaloneMachO64
+  rw [parseMachO64Dylib_direct]
 
 /-- Look up an exported C symbol `cName` (matching `"_" ++ cName` in `LC_SYMTAB`) and return its `n_value`. -/
 def lookupMachOSym (img : ByteArray) (cNameBytes : List UInt8) : Option UInt64 :=

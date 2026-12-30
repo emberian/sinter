@@ -63,3 +63,11 @@ theorem field_kernel :
 theorem tooth_numeric :
     fieldTest 7 ≠ 77 ∧ exactArithmetic (2^128) 0 = (0,2^128) ∧
     exactIntProd (2^80) (2^80) ≠ 1 ∧ exactSigned 6 3 = (3,2) := by decide +kernel
+
+def exactFloat (x : Nat) : Nat := (Float.ofNat x).toBits.toNat
+
+def exactFloatLiteral : Nat :=
+  (18446744073709553665 : Float).toBits.toNat
+
+def exactSignedWord (x y : Nat) : Nat :=
+  (Int64.ofInt (Int.ofNat x - Int.ofNat y)).toUInt64.toNat

@@ -37,7 +37,7 @@ structure Entry where
 
 def Entry.directive (e : Entry) : Directive := ⟨kernelName e.name,e.phase,e.inlineBody⟩
 
-private initialize registry : SimpleScopedEnvExtension Entry (List Entry) ←
+initialize sinterRuleExt : SimpleScopedEnvExtension Entry (List Entry) ←
   registerSimpleScopedEnvExtension {
     initial := []
     addEntry := fun es e => e :: es
@@ -60,7 +60,7 @@ private def toName : KName → Name
 
 private def register (e : Entry) (kind : AttributeKind) : CoreM Unit := do
   let env ← getEnv
-  if (registry.getState env).any (·.name == e.name) then
+  if (sinterRuleExt.getState env).any (·.name == e.name) then
     throwError "Sinter already has a phase for {e.name}"
   -- Imported axiom summaries cover dependencies hidden by module visibility.
   for ax in ← collectAxioms e.name do
@@ -71,7 +71,7 @@ private def register (e : Entry) (kind : AttributeKind) : CoreM Unit := do
     | .error msg => throwError "Sinter rejected {e.name} due to {msg}"
   match verifyExprRule kenv e.directive with
   | .error why => throwError "Sinter rejected {e.name} ({reprStr why})"
-  | .ok rule => registry.add {e with head := toName rule.templates.head} kind
+  | .ok rule => sinterRuleExt.add {e with head := toName rule.templates.head} kind
 
 initialize
   registerBuiltinAttribute {
@@ -97,7 +97,7 @@ structure Input where
   prg : Program env
 
 def reflect (env : Environment) (entry : Name) (preview := false) : Except String Input := do
-  let es := (registry.getState env).reverse
+  let es := (sinterRuleExt.getState env).reverse
   let roots := es.map fun e => (if preview then entry else e.head, e.name)
   let (k,count,seen) ← Cone.extractWith env entry roots
   let rules ← (es.filter fun e => preview || seen.contains e.head).mapM fun e =>

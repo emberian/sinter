@@ -1,25 +1,19 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.KernelAst
 import Sinter.Frontend.OperationalBodies
 import Std.Data.HashMap.Basic
+import Sinter.Refine.InternTable
 
 set_option autoImplicit false
 namespace Sinter.Frontend
 
-/-- The index uses structural equality to resolve collisions. Use the same
-    word operations for bucket selection in both compilers, with separate
-    markers for numeric and string components. No hash is serialized. -/
-private def mixName (h x : UInt64) : UInt64 := (h ^^^ x) * 1099511628211
-
-private def mixChars (h : UInt64) : List Char → UInt64
-  | [] => h
-  | c :: cs => mixChars (mixName h c.toNat.toUInt64) cs
-
-def KName.indexHash : KName → UInt64
-  | .anonymous => 14695981039346656037
-  | .num p n => mixName (mixName p.indexHash 0x110000) n.toUInt64
-  | .str p s => mixChars (mixName p.indexHash 0x110001) s.toList
-
-instance : Hashable KName := ⟨KName.indexHash⟩
+/-- Preserve the independent first hits of the kernel projections, even
+when a declaration shadows just one alias of an inductive block. -/
+structure SymbolInfo where
+  decl : Option KDecl := none
+  ctor : Option KCtorVal := none
+  ind : Option (KIndTypeVal × List KCtorVal) := none
+  recursor : Option KRecVal := none
 
 /-- Immutable lookup view. Building a fresh view after a merge or an
     executable overlay prevents stale entries in the kernel environment. -/
@@ -31,39 +25,66 @@ structure CompileEnv where
   findCtorListForInd : KName → List KCtorVal := fun _ => []
   prepareBody : KExpr → KExpr → KExpr := fun _ v => v
   reduceApp? : KName → List KExpr → Option KExpr := fun _ _ => none
+  symbols : Option (NameMap SymbolInfo) := none
 
 /-- Preserve structural reduction for small proof fixtures. -/
 instance : Coe KEnv CompileEnv where
-  coe e := ⟨e.findDecl?, e.findCtor?, e.findIndType?, e.findRec?, e.findCtorListForInd, fun _ v => v, fun _ _ => none⟩
+  coe e := ⟨e.findDecl?, e.findCtor?, e.findIndType?, e.findRec?, e.findCtorListForInd, fun _ v => v, fun _ _ => none, none⟩
 
-private structure Index where
-  decl : Std.HashMap KName KDecl := {}
-  ctor : Std.HashMap KName KCtorVal := {}
-  ind : Std.HashMap KName (KIndTypeVal × List KCtorVal) := {}
-  recs : Std.HashMap KName KRecVal := {}
+/-- One name probe for the ctor / recursor / definition decision tree. -/
+@[inline] def CompileEnv.symbol (e : CompileEnv) (n : KName) : SymbolInfo :=
+  match e.symbols with
+  | some m => (m.find? n).getD {}
+  | none =>
+    { decl := e.findDecl? n, ctor := e.findCtor? n, recursor := e.findRec? n
+      ind := (e.findIndType? n).map fun i => (i,e.findCtorListForInd n) }
 
-/-- Insert in reverse order to match first-hit lookup, including aliases
-    for every member of an inductive block. -/
-def CompileEnv.indexed (env : KEnv) : CompileEnv :=
-  let idx := env.decls.reverse.foldl (init := ({} : Index)) fun t d =>
-    match d with
-    | .defn n .. | .thm n .. | .quotDecl n .. | .axiomDecl n .. | .opaqueDecl n .. =>
-      { t with decl := t.decl.insert n d }
-    | .auxRec rv =>
-      { t with decl := t.decl.insert rv.name d, recs := t.recs.insert rv.name rv }
-    | .indBlock ts cs rs =>
-      let names := ts.map (·.name) ++ cs.map (·.name) ++ rs.map (·.name)
-      { decl := names.foldl (fun m n => m.insert n d) t.decl
-        ctor := cs.reverse.foldl (fun m c => m.insert c.name c) t.ctor
-        ind := ts.reverse.foldl (fun m i => m.insert i.name (i,cs)) t.ind
-        recs := rs.reverse.foldl (fun m r => m.insert r.name r) t.recs }
-  { findDecl? := fun n => idx.decl[n]?
-    findCtor? := fun n => idx.ctor[n]?
-    findIndType? := fun n => idx.ind[n]?.map Prod.fst
-    findRec? := fun n => idx.recs[n]?
-    findCtorListForInd := fun n => match idx.ind[n]? with
+private abbrev Index := NameMap SymbolInfo
+
+@[inline] private def update (t : Index) (n : KName) (f : SymbolInfo → SymbolInfo) : Index :=
+  let (i,ids) := t.ids.intern n
+  let values := if i.toNat == t.values.size then t.values.push (f {})
+    else t.values.modify i.toNat f
+  ⟨ids,values⟩
+
+private def addDecl (t : Index) (d : KDecl) : Index :=
+  match d with
+  | .defn n .. | .thm n .. | .quotDecl n .. | .axiomDecl n .. | .opaqueDecl n .. =>
+    update t n fun x => {x with decl := some d}
+  | .auxRec rv => update t rv.name fun x => {x with decl := some d, recursor := some rv}
+  | .indBlock ts cs rs =>
+    let t := ts.foldr (fun i m => update m i.name fun x =>
+      {x with decl := some d, ind := some (i,cs)}) t
+    let t := cs.foldr (fun c m => update m c.name fun x =>
+      {x with decl := some d, ctor := some c}) t
+    rs.foldr (fun r m => update m r.name fun x =>
+      {x with decl := some d, recursor := some r}) t
+
+private def view (t : Index) : CompileEnv :=
+  { symbols := some t
+    findDecl? := fun n => (t.find? n).bind (·.decl)
+    findCtor? := fun n => (t.find? n).bind (·.ctor)
+    findIndType? := fun n => ((t.find? n).bind (·.ind)).map Prod.fst
+    findRec? := fun n => (t.find? n).bind (·.recursor)
+    findCtorListForInd := fun n => match (t.find? n).bind (·.ind) with
       | some (_,cs) => cs.filter (·.induct == n)
       | none => [] }
+
+def CompileEnv.indexed (env : KEnv) : CompileEnv :=
+  view (env.decls.reverse.foldl addDecl (.reserve env.decls.length))
+
+/-- Kernel and executable views share all existing symbol numbers. -/
+def CompileEnv.overlay (kernel : CompileEnv) (decls : List KDecl) : CompileEnv :=
+  match kernel.symbols with
+  | some t => view (decls.reverse.foldl addDecl t)
+  | none =>
+    let top := view (decls.reverse.foldl addDecl {})
+    { findDecl? := fun n => top.findDecl? n <|> kernel.findDecl? n
+      findCtor? := fun n => top.findCtor? n <|> kernel.findCtor? n
+      findIndType? := fun n => top.findIndType? n <|> kernel.findIndType? n
+      findRec? := fun n => top.findRec? n <|> kernel.findRec? n
+      findCtorListForInd := fun n =>
+        if (top.findIndType? n).isSome then top.findCtorListForInd n else kernel.findCtorListForInd n }
 
 /-- Operational bodies remain separate from proof lookup. -/
 structure OpLookup where
@@ -75,12 +96,12 @@ instance : Coe OperationalBodies OpLookup where
     fun n => ops.bodies.any (fun | .defn d .. => d == n | _ => false)⟩
 
 def OpLookup.indexed (ops : OperationalBodies) : OpLookup :=
-  let impl := ops.implementedBy.reverse.foldl (init := ({} : Std.HashMap KName KName))
+  let impl := ops.implementedBy.reverse.foldl (init := ({} : NameMap KName))
     fun m p => m.insert p.1 p.2
-  let bodies := ops.bodies.foldl (init := ({} : Std.HashMap KName Unit)) fun m d =>
+  let bodies := ops.bodies.foldl (init := ({} : InternTable)) fun m d =>
     match d with
-    | .defn n .. => m.insert n ()
+    | .defn n .. => (m.intern n).2
     | _ => m
-  ⟨fun n => impl[n]?, bodies.contains⟩
+  ⟨impl.find?, bodies.contains⟩
 
 end Sinter.Frontend

@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Opt.SsaDce
+import Sinter.Opt.AeGraphReplay
 import Sinter.Ir.WfFast
 
 /-! If-conversion during SSA construction. An observation names the PC and

@@ -69,7 +69,7 @@ def dispatch (c : Context) (x : Nat) (as : List AnfAlt) (d : Option AnfExp) : An
 
 mutual
 def visit (c : Context) : AnfExp → AnfExp
-  | .letVal x r b => .letVal x r (visit (c.letVar x r) b)
+  | .letVal x r b rep => .letVal x r (visit (c.letVar x r) b) rep
   | .dup x b => .dup x (visit c b)
   | .drop x b => .drop x (visit c b)
   | .dropReuse x b => .dropReuse x (visit c b)
@@ -304,6 +304,9 @@ theorem rhs_step {ds : List AnfFunDecl} {f : Nat} (ih : ExpEq ds f) (ap : ApplyE
     rw [evalPureRhs.eq_def, evalPureRhs.eq_def (f+1) ds]
     cases hd : ds[i]? <;> cases ha : evalPureAtoms env args <;>
       simp [List.getElem?_map, hd, ha, decl, call_body ih]
+  case dispatch =>
+    rw [evalPureRhs.eq_def, evalPureRhs.eq_def (f+1) ds]
+    simp only [ap]
   case applyN =>
     rw [evalPureRhs.eq_def, evalPureRhs.eq_def (f+1) ds]
     simp only [ap]

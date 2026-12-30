@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Lean
-import Sinter.Frontend.LeanExport
+import Sinter.Frontend.KernelAst
 
 set_option autoImplicit false
 namespace Sinter.Elab

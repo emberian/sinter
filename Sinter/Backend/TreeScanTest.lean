@@ -2,6 +2,7 @@
 import Sinter.Ir.EvalFast
 import Sinter.Cert.CheckNative
 import Sinter.Opt.SsaSpillSplit
+import Sinter.Refine.Checks
 
 set_option autoImplicit false
 set_option Elab.async false
@@ -99,7 +100,7 @@ theorem preheaderReload :
     let w := (Min.plan f flow (dominators flow) 2 2).entry[0]!
     let m : SinterModule := { funcs := #[f], entryFunc := 0 }
     checkModuleWf m && checkAllocNonAliasing f p 2 &&
-      (w.lookup 0).isNone && w.lookup 1 == some 0 && w.lookup 2 == some 0 &&
+      (Min.entryUse w 0).isNone && Min.entryUse w 1 == some 0 && Min.entryUse w 2 == some 0 &&
       p.locOf 0 == .spill 0 && inGpr (p.locOf 5) && inGpr (p.locOf 6) &&
       scheduleParallelMoves p p [0,4] [5,6] false == [.copy 0 5] &&
       scheduleParallelMoves p p [7,8] [5,6] false == [] &&
@@ -129,8 +130,8 @@ theorem selfLoopLivenessAndAlloc :
     let pX := linearScanAlloc selfLoop 10
     let pA := linearScanAlloc selfLoop 16 16
     checkModuleWf m &&
-      flow.ins[1]!.contains 0 && flow.outs[1]!.contains 0 && flow.outs[1]!.contains 6 &&
-      !flow.ins[1]!.contains 3 && !flow.ins[1]!.contains 4 &&
+      flow.ins[1]!.mem 0 && flow.outs[1]!.mem 0 && flow.outs[1]!.mem 6 &&
+      !flow.ins[1]!.mem 3 && !flow.ins[1]!.mem 4 &&
       checkAllocNonAliasing selfLoop pX 10 && checkAllocNonAliasing selfLoop pA 16 16 &&
       savedGprs pX [0,1,2,3] == [] &&
       (match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
@@ -183,12 +184,15 @@ theorem leafUsesCallerSavedZeroPushes :
     (X64.emitPrologue sampleFinalizeFunc p10).view == [] &&
     (X64.emitPrologue sampleFinalizeFunc p9).view == [] := by decide +kernel
 
+private def graph (pred succ : Array (List Nat)) : FlowFlat :=
+  ⟨⟨buildTree pred succ,#[],#[],pred,succ,#[],#[],#[]⟩,0,by decide,#[],#[]⟩
+
 /-- Three nested loops. The innermost loop has two latches, which must
     not be counted as two independent levels of nesting. Block 8 is dead. -/
-private def nested : Flow :=
+private def nested : FlowFlat :=
   let succ := #[[1], [2,7], [3,6], [4,5], [3], [3,2], [1], [], [3]]
   let pred := #[[], [0,6], [1,5], [2,4,5,8], [3], [3], [2], [1], []]
-  ⟨#[],#[],pred,succ,#[],#[],#[],#[]⟩
+  graph pred succ
 
 theorem tooth_nested_weights :
     blockWeights (Min.loops nested (dominators nested)).depth =
@@ -197,9 +201,35 @@ theorem tooth_nested_weights :
 -- Both entries to the cycle bypass the other node. Neither is a natural
 -- header. Two predecessors outside the reachable subgraph stay unmarked.
 theorem tooth_irreducible :
-    let flow : Flow := ⟨#[],#[],#[[],[0,2,3],[0,1,4],[],[]],#[[1,2],[2],[1],[1],[2]],#[],#[],#[],#[]⟩
+    let flow := graph #[[],[0,2,3],[0,1,4],[],[]] #[[1,2],[2],[1],[1],[2]]
     let ls := Min.loops flow (dominators flow)
     ls.depth = #[0,0,0,0,0] ∧ ls.heads = #[false,false,false,false,false] := by decide +kernel
+
+-- The nested back edges carry the third word even though r128 is read
+-- only after the outer loop. Argument definitions stop at the entry.
+private def multiword (n : Nat) :=
+  SinterFunc.ofSlots "multiword" 3 .i64 (Array.replicate 130 .i64)
+    (#[⟨0,1,0,3,1⟩] ++ Array.replicate (n-1) ⟨0,1,0,0,1⟩) #[] #[0,64,128]
+
+set_option maxRecDepth 8192 in
+theorem multiword_nested :
+    let f := analyzeWithSlices (multiword 6) #[
+      [.br 1 0 0 1], [.brCond 64 2 0 0 5 0 0 1], [.brCond 0 3 0 0 4 0 0 1],
+      [.br 2 0 0 1], [.br 1 0 0 1], [.ret .i64 128 1]]
+    let a : List VReg := [128,64,0]
+    f.ins.map (·.foldSetBits (fun xs x => x :: xs) []) = #[[],a,a,a,a,[128]] ∧
+      f.outs.map (·.foldSetBits (fun xs x => x :: xs) []) = #[a,a,a,a,a,[]] := by decide +kernel
+
+-- The two entries to the SCC require general dataflow. A competing
+-- definition in the disconnected block must not leak onto either path.
+set_option maxRecDepth 8192 in
+theorem multiword_two_entries :
+    let f := analyzeWithSlices (multiword 4) #[
+      [.brCond 0 1 0 0 2 0 0 1], [.mov .i64 2 64,.br 2 0 0 1],
+      [.mov .i64 3 128,.br 1 0 0 1], [.const64 .i64 4 0,.ret .i64 4 1]]
+    let a : List VReg := [128,64]
+    f.ins.map (·.foldSetBits (fun xs x => x :: xs) []) = #[[],a,a,[]] ∧
+      f.outs.map (·.foldSetBits (fun xs x => x :: xs) []) = #[a,a,a,[]] := by decide +kernel
 
 -- The last read of r1 unlocks the earlier r0 → r1 before r4 → r5.
 -- Two independent spill cycles use the temporary in their own bank.

@@ -48,10 +48,10 @@ inductive HeapOrigin : SinterModule → Prop where
       (compiled : lowerExecutableEntries env specs Runtime.runtimeFuncs fuel allowPartial ops = .ok a)
       (linked : Opt.pruneUnreachableRuntime Runtime.runtimeFuncs.size roots a.ssa = some p) :
       HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
-  | indexed {env : KEnv} {specs : List (String × KName)} {fuel : Nat}
+  | indexed {plan : Dictionary.UnitPlan} {discover : Bool} {env : KEnv} {specs : List (String × KName)} {fuel : Nat}
       {allowPartial : Bool} {ops : OperationalBodies} {a : ExecutableArtifact}
       {roots : List Nat} {p : Opt.RuntimeSlice}
-      (compiled : Dictionary.lowerIndexed env specs Runtime.runtimeFuncs fuel allowPartial ops = .ok a)
+      (compiled : Dictionary.lowerIndexed env specs Runtime.runtimeFuncs fuel allowPartial ops discover plan = .ok a)
       (linked : Opt.pruneUnreachableRuntime Runtime.runtimeFuncs.size roots a.ssa = some p) :
       HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
   | kernel {bin : ByteArray} {specs : List (String × KName)} {fuel : Nat}

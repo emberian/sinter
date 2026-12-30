@@ -10,9 +10,9 @@ namespace Sinter.Perceus.RawProjection
     operation may intervene. Reject shadowing and scanned fields. -/
 def cancel (layout : FieldLayout) (e : AnfExp) : AnfExp :=
   match e with
-  | .dup a (.letVal x (.projField p i) (.dup y (.drop b k))) =>
+  | .dup a (.letVal x (.projField p i) (.dup y (.drop b k)) rep) =>
     if a == p && a == b && x == y && x != a && layout.rawReads.contains x then
-      .letVal x (.projField p i) k
+      .letVal x (.projField p i) k rep
     else e
   | _ => e
 
@@ -23,7 +23,7 @@ private def sweep (layout : FieldLayout) : Nat → AnfExp → AnfExp
   | fuel+1, e =>
     let go := sweep layout fuel
     match cancel layout e with
-    | .letVal x r b => .letVal x r (go b)
+    | .letVal x r b rep => .letVal x r (go b) rep
     | .dup x b => .dup x (go b)
     | .drop x b => .drop x (go b)
     | .dropReuse x b => .dropReuse x (go b)
@@ -62,7 +62,7 @@ theorem cancel_live (h : RcHeap) (a n fuel : Nat) (obj : ObjPayload) (w : UInt64
 theorem tooth_projection :
     let k := AnfExp.ret (.var 2)
     let e := AnfExp.dup 1 (.letVal 2 (.projField 1 0) (.dup 2 (.drop 1 k)))
-    sweep {rawReads := [2], wide := [2]} 10 e = .letVal 2 (.projField 1 0) k ∧
+    sweep {slots := [(2,.rawWord 64,true)]} 10 e = .letVal 2 (.projField 1 0) k ∧
     cancel {} e = e := by
   exact ⟨rfl,rfl⟩
 

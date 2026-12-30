@@ -872,7 +872,7 @@ theorem teleport_observePt_equiv
               pc    := stObs.pc + 1
               snaps := stObs.snaps ++ [{ obsId := oid, funcId := stObs.funcId, blkId := stObs.blkId,
                                          pc := stObs.pc, regs := stObs.regs }] }) := by
-          unfold stepState
+          unfold stepState stepWith
           rw [dite_eq_left hf]
           dsimp only
           rw [dite_eq_left hb, hSlot]
@@ -1284,7 +1284,7 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
     (ok : safeSlot m.funcs[s.funcId.toNat] sl d = true) :
     StepAgree (killDefs d (slotDefs sl)) (stepState m s) (stepState m {s with regs := ys}) := by
   by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size
-  · simp only [stepState, hf, hb, ↓reduceDIte, hs]
+  · simp only [stepState, stepWith, hf, hb, ↓reduceDIte, hs]
     have read (r : VReg) (hr : d.contains r = false) : rdReg s.regs r = rdReg ys r :=
       h.read r (by simpa using hr)
     have mapped (rs : List VReg) (ok : (rs.all fun r => !d.contains r) = true) :
@@ -1442,7 +1442,7 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
       rw [read v ok]
       exact .same _
     all_goals exact .same _
-  · simp only [stepState, hf, hb, ↓reduceDIte]
+  · simp only [stepState, stepWith, hf, hb, ↓reduceDIte]
     exact .same _
 
 /-- Multi-step simulation. No assumption on the contents of `ys` at any
@@ -1465,7 +1465,7 @@ private theorem run_covered (fuel : Nat) (m : SinterModule) (s : ExecState)
       cases hs : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
       | none =>
         by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size <;>
-          simp [stepState, hf, hb, hs]
+          simp [stepState, stepWith, hf, hb, hs]
       | some sl =>
         simp only [hs, Bool.and_eq_true] at ok
         have step := step_covered m s ys d h hf sl hs ok.1
@@ -1474,7 +1474,7 @@ private theorem run_covered (fuel : Nat) (m : SinterModule) (s : ExecState)
         cases step with
         | same => rfl
         | next s' ys' h' => exact ih _ _ _ h' ok.2
-    · simp [stepState, hf]
+    · simp [stepState, stepWith, hf]
 
 private theorem recovered_agrees (xs : Array UInt64) (map : List (VReg × RegLoc))
     (g : UInt8 → UInt64) (sp : UInt16 → UInt64) (small : xs.size < 65536)
@@ -1553,7 +1553,7 @@ theorem stepState_live_equiv (m : SinterModule) (s : ExecState) (ys : Array UInt
     | none =>
       left
       by_cases hb : s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size <;>
-        simp [stepState, hf, hb, hs]
+        simp [stepState, stepWith, hf, hb, hs]
     | some sl =>
       simp only [hs, Bool.and_eq_true] at cover
       have step := step_covered m s ys d h hf sl hs cover.1
@@ -1564,7 +1564,7 @@ theorem stepState_live_equiv (m : SinterModule) (s : ExecState) (ys : Array UInt
       | next s' ys' h' =>
         refine .inr ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
         exact fun r hr => ⟨h'.read r (fun mem => hdisjoint r hr (List.mem_filter.mp mem).1), rfl⟩
-  · left; simp [stepState, hf]
+  · left; simp [stepState, stepWith, hf]
 
 /-- Full outcome equality for arbitrary low scratch contents. When high words
     are restored verbatim, agreeing on the live low words suffices wherever
@@ -1610,7 +1610,7 @@ private theorem observe_step (m : SinterModule) (s : ExecState) (obs : UInt32)
       rw [hs] at atObs
       cases sl <;> simp at atObs
       subst obs
-      simp only [stepState, hf, block hf, ↓reduceDIte, hs, afterObserve]
+      simp only [stepState, stepWith, hf, block hf, ↓reduceDIte, hs, afterObserve]
   · contradiction
 
 /-- Liveness-scoped migration. Check the physical map and the downstream
@@ -1790,12 +1790,12 @@ theorem sampleDoubleTeleport_hop1_satisfies_live_cover :
       runSteps 32 sampleTailLoopModule dest = runSteps (4 + 1 + 32) sampleTailLoopModule mid := by
   have roll : rollForwardToObserve 16 sampleTailLoopModule mid = some (4, 7, obs) := rfl
   have cover : readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
-      (missingWords obs.regs (map.map Prod.fst)) = true := rfl
+      (missingWords obs.regs (map.map Prod.fst)) = true := by decide +kernel
   have physical : map.all (fun p => readRegLoc readers.1 readers.2 p.2 == obs.getReg p.1) = true := by decide +kernel
-  refine ⟨rfl, roll, by decide, rfl, rfl, cover, ?_⟩
+  refine ⟨rfl, roll, by decide +kernel, rfl, by decide +kernel, cover, ?_⟩
   exact (teleport_observePt_live_equiv 16 4 32 sampleTailLoopModule mid obs
     101 1 7 0xFF arena map readers.1 readers.2 roll rfl (fun _ => by change 1 < (4 : Nat); decide)
-    (by decide) (by decide) (by decide)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
     (fun r l mem => beq_iff_eq.mp (List.all_eq_true.mp physical (r, l) mem)) cover).2.2
 
 open SampleHopOne in
@@ -1803,7 +1803,7 @@ set_option maxRecDepth 32768 in
 /-- `#tooth` Losing the live loop index is observable at the very next compare. -/
 theorem tooth_hop1_missing_read_refused :
     readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
-      (missingWords obs.regs ((map.map Prod.fst).erase 4)) = false := rfl
+      (missingWords obs.regs ((map.map Prod.fst).erase 4)) = false := by decide +kernel
 
 /-- Check the same byte stream that is consumed by the receiver. -/
 private def packetHop (e : VatEssence) : Nat × Option ExecState :=

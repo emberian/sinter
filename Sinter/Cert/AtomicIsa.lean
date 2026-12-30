@@ -9,96 +9,56 @@ set_option autoImplicit false
 namespace Sinter.Backend.Arm64
 open Sinter.Ir
 
-/-- The pinned Arm.Exec release has no exclusive monitor. Extend its
-    decoder only for the forms used by the emitter. The execution
-    environment invalidates a reservation on interference and may
-    fail an exclusive store spuriously. -/
-inductive AtomicInst where
-  | load (exclusive ordered : Bool)
-  | store (exclusive ordered : Bool) (rt : BitVec 5)
-  | clear
-  | barrier
-  deriving DecidableEq
-
-open BitVec in
-def decodeAtomic (w : BitVec 32) : Option AtomicInst :=
-  match_bv w with
-  | [1100100001011111, a:1, 111110110100000] => some (.load true (a == 1#1))
-  | [1100100000010001, r:1, 1111101101, rt:5] => some (.store true (r == 1#1) rt)
-  | [11001000110111111111110110100000] => some (.load false true)
-  | [11001000100111111111110110100000] => some (.store false true 0#5)
-  | [11010101000000110011111101011111] => some .clear
-  | [11010101000000110011101110111111] => some .barrier
-  | _ => none
-
-def takesAcquire : MemOrder → Bool
-  | .acquire | .acqRel | .seqCst => true
-  | _ => false
-
-def givesRelease : MemOrder → Bool
-  | .release | .acqRel | .seqCst => true
-  | _ => false
-
-theorem decode_exclusives (o : MemOrder) :
-    decodeAtomic (exclusiveLoad o).toBitVec = some (.load true (takesAcquire o)) ∧
-    decodeAtomic (exclusiveStore o x14).toBitVec = some (.store true (givesRelease o) 14#5) ∧
-    decodeAtomic (exclusiveStore o x15).toBitVec = some (.store true (givesRelease o) 15#5) := by
+/-- The imported Arm decoder has no exclusive load/store forms. This
+covers every ordering and both scratch data registers used by the emitter. -/
+theorem exclusive_decode (o : MemOrder) :
+    decode_raw_inst (exclusiveLoad o).toBitVec = none ∧
+    decode_raw_inst (exclusiveStore o x14).toBitVec = none ∧
+    decode_raw_inst (exclusiveStore o x15).toBitVec = none := by
   cases o <;> decide +kernel
 
-theorem decode_ordered :
-    decodeAtomic 0xc8dffda0#32 = some (.load false true) ∧
-    decodeAtomic 0xc89ffda0#32 = some (.store false true 0#5) ∧
-    decodeAtomic 0xd5033f5f#32 = some .clear ∧
-    decodeAtomic 0xd5033bbf#32 = some .barrier := by decide +kernel
+/-- Once an unsupported word is fetched, the imported executor records an
+error and every remaining step leaves the faulting state unchanged. -/
+theorem unsupported_stuck (s : ArmState) (w : BitVec 32)
+    (ok : read_err s = .None) (fetch : fetch_inst (read_pc s) s = some w)
+    (missing : decode_raw_inst w = none) (n : Nat) :
+    let t := _root_.run (n+1) s
+    read_err t ≠ .None ∧ read_pc t = read_pc s ∧ t.mem = s.mem := by
+  have first : read_err (stepi s) ≠ .None ∧ read_pc (stepi s) = read_pc s ∧
+      (stepi s).mem = s.mem := by
+    simp only [stepi,ok,fetch,missing]
+    simp [state_simp_rules, minimal_theory]
+  have stuck (u : ArmState) (h : read_err u ≠ .None) : stepi u = u := by
+    unfold stepi
+    cases e : read_err u <;> first | rfl | contradiction
+  have fixed (k : Nat) : _root_.run k (stepi s) = stepi s := by
+    induction k with
+    | zero => rfl
+    | succ k ih => rw [run_opener_general,stuck _ first.1,ih]
+  rw [run_opener_general,fixed]
+  exact first
 
-abbrev Monitor := Option (BitVec 64)
+theorem exclusive_load_stuck (s : ArmState) (o : MemOrder)
+    (ok : read_err s = .None)
+    (fetch : fetch_inst (read_pc s) s = some (exclusiveLoad o).toBitVec) (n : Nat) :
+    let t := _root_.run (n+1) s
+    read_err t ≠ .None ∧ read_pc t = read_pc s ∧ t.mem = s.mem :=
+  unsupported_stuck s _ ok fetch (exclusive_decode o).1 n
 
-def stepAtomic (w : BitVec 32) (s : ArmState) (reservation : Monitor)
-    (grant : Bool) : Option (ArmState × Monitor) := do
-  let op ← decodeAtomic w
-  let a := read_gpr 64 13#5 s
-  let next := write_pc (read_pc s + 4#64) s
-  match op with
-  | .load ex _ =>
-    return (write_gpr 64 0#5 (read_mem_bytes 8 a s) next, if ex then some a else reservation)
-  | .store ex _ rt =>
-    let written := write_mem_bytes 8 a (read_gpr 64 rt s) next
-    if !ex then return (written, none)
-    if grant && reservation == some a then return (write_gpr 64 17#5 0#64 written, none)
-    return (write_gpr 64 17#5 1#64 next, none)
-  | .clear => return (next, none)
-  | .barrier => return (next, reservation)
-
-theorem step_exclusive_load (s : ArmState) (o : MemOrder) (m : Monitor) (g : Bool) :
-    let a := read_gpr 64 13#5 s
-    stepAtomic (exclusiveLoad o).toBitVec s m g =
-      some (write_gpr 64 0#5 (read_mem_bytes 8 a s) (write_pc (read_pc s + 4#64) s),some a) := by
-  unfold stepAtomic
-  rw [(decode_exclusives o).1]
-  rfl
-
-theorem step_exclusive_store (s : ArmState) (o : MemOrder) :
-    let a := read_gpr 64 13#5 s
-    let next := write_pc (read_pc s + 4#64) s
-    let w := (exclusiveStore o x15).toBitVec
-    stepAtomic w s (some a) true =
-      some (write_gpr 64 17#5 0#64 (write_mem_bytes 8 a (read_gpr 64 15#5 s) next),none) ∧
-    stepAtomic w s none true = some (write_gpr 64 17#5 1#64 next,none) ∧
-    stepAtomic w s (some a) false = some (write_gpr 64 17#5 1#64 next,none) ∧
-    read_gpr 64 16#5 (write_gpr 64 17#5 0#64 (write_mem_bytes 8 a (read_gpr 64 15#5 s) next)) =
-      read_gpr 64 16#5 s := by
-  simp [stepAtomic, (decode_exclusives o).2.2, state_simp_rules, minimal_theory]
-
-theorem step_ordered (s : ArmState) (m : Monitor) :
-    let a := read_gpr 64 13#5 s
-    let next := write_pc (read_pc s + 4#64) s
-    stepAtomic 0xc8dffda0#32 s m true =
-      some (write_gpr 64 0#5 (read_mem_bytes 8 a s) next,m) ∧
-    stepAtomic 0xc89ffda0#32 s m true =
-      some (write_mem_bytes 8 a (read_gpr 64 0#5 s) next,none) ∧
-    stepAtomic 0xd5033f5f#32 s m true = some (next,none) ∧
-    stepAtomic 0xd5033bbf#32 s m true = some (next,m) :=
-  ⟨rfl,rfl,rfl,rfl⟩
+/-- The status test is on W17, including when the high half of X17 is
+nonzero. Both paths preserve X16, memory, flags and all other registers. -/
+theorem retry_x17 (s : ArmState) (cas : Bool)
+    (ok : read_err s = .None)
+    (fetch : fetch_inst (read_pc s) s = some (if cas then 0x35ffff91#32 else 0x35ffffb1#32)) :
+    stepi s = write_pc (if read_gpr 32 17#5 s ≠ 0#32 then
+      read_pc s + (if cas then 0xfffffffffffffff0#64 else 0xfffffffffffffff4#64)
+      else read_pc s + 4#64) s := by
+  have dec : decode_raw_inst (if cas then 0x35ffff91#32 else 0x35ffffb1#32) =
+      some (.BR (.Compare_branch { sf := 0, op := 1, Rt := 17, imm19 := if cas then 0x7fffc else 0x7fffd })) := by cases cas <;> rfl
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s _ _ _ ok rfl fetch dec]
+  cases cas <;> by_cases z : read_gpr 32 17#5 s = 0#32 <;>
+    simp [exec_inst,BR.exec_compare_branch,BR.Compare_branch_inst.condition_holds,
+      BR.Compare_branch_inst.branch_taken_pc,read_gpr_zr,BitVec.zero,z] <;> rfl
 
 /-- The actual OR between the load and store is supported by upstream Arm.Exec. -/
 theorem step_rmw_or (s : ArmState) (herr : read_err s = StateError.None)
@@ -133,7 +93,7 @@ set_option maxHeartbeats 3000000
 /-- Decode and execute down to the model's single locked memory event.
     Faults, split locks and permissions are still handled by Prog.run. -/
 theorem step_cmpxchg (p : Profile) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ i, Decode.decode p.feat (fetchStream lockCmpxchg.view tail) = .ok i ∧
+    ∃ i, Decode.decode p.feat (fetchStream lockCmpxchg.view tail) = .ok i ∧ i.len = 5 ∧
     ZellicX86.exec p i = (do
       let a ← readOp 64 (accOf 64 0)
       let v ← readOp 64 (.reg ⟨64,1,false⟩)
@@ -145,19 +105,19 @@ theorem step_cmpxchg (p : Profile) (tail : Nat → Option ZellicX86.Byte) :
       Prog.writeFlags f'
       if old = a then done else do
         writeOp (accOf 64 0) old
-        done) := ⟨_,rfl,rfl⟩
+        done) := ⟨_,rfl,rfl,rfl⟩
 
 theorem step_xchg (p : Profile) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ i, Decode.decode p.feat (fetchStream swapMem.view tail) = .ok i ∧
+    ∃ i, Decode.decode p.feat (fetchStream swapMem.view tail) = .ok i ∧ i.len = 3 ∧
     ZellicX86.exec p i = (do
       let v ← readOp 64 (.reg ⟨64,1,false⟩)
       let m ← memRef { seg := none, base := some 2, index := none, scale := 1, disp := 0, ripRel := false, addr32 := false, width := 64 }
       let old ← Prog.lockedRmw m 64 (fun _ => v)
       writeOp (.reg ⟨64,1,false⟩) old
-      done) := ⟨_,rfl,rfl⟩
+      done) := ⟨_,rfl,rfl,rfl⟩
 
 theorem step_xadd (p : Profile) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ i, Decode.decode p.feat (fetchStream lockXadd.view tail) = .ok i ∧
+    ∃ i, Decode.decode p.feat (fetchStream lockXadd.view tail) = .ok i ∧ i.len = 5 ∧
     ZellicX86.exec p i = (do
       let y ← readOp 64 (.reg ⟨64,1,false⟩)
       let f ← Prog.readFlags
@@ -166,7 +126,7 @@ theorem step_xadd (p : Profile) (tail : Nat → Option ZellicX86.Byte) :
       let (_,f') ← addOp false old y f
       writeOp (.reg ⟨64,1,false⟩) old
       Prog.writeFlags f'
-      done) := ⟨_,rfl,rfl⟩
+      done) := ⟨_,rfl,rfl,rfl⟩
 
 theorem step_mfence (p : Profile) (s : State) (o : Oracle) (t : Nat)
     (tail : Nat → Option ZellicX86.Byte)

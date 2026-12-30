@@ -55,8 +55,11 @@ theorem tooth_array_ssa_refuses_destructive_update :
   dsimp only
   constructor
   · rw [checkModuleWf_eq_fast, checkModuleWfFast, Bool.and_eq_true]
-    refine ⟨by decide +kernel, checkParts _ _ 24 ?_ (checkParts _ _ 24 ?_ (checkParts _ _ 24 ?_ ?_))⟩ <;>
-      decide +kernel
+    refine ⟨by decide +kernel, ?_⟩
+    iterate 97
+      refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+    check_next_proc
+    decide +kernel
   · unfold inspectCow
     rw [eval_ready _ _ (by decide +kernel)]
     decide +kernel

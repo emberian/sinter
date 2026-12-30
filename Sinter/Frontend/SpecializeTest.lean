@@ -1,9 +1,11 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
+import Sinter.Ir.EvalFast
 
 /-! A KEnv dictionary whose method captures a run-time value. Exercise the
 same eraser, specialization, RC insertion and lowering as the public entry. -/
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Frontend.SpecializeTest
 
 open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
@@ -54,7 +56,9 @@ theorem kernel_dictionary :
       some (⟨0,0,0,0⟩, some (42,0)) ∧
     (compileKernelToMachSsa env entry #[] 64).toOption.map
       (fun m => (checkModuleWf m, Scalar.runWord m 15)) = some (true, some (tagScalar 42)) :=
-  by decide +kernel
+  by
+    simp only [checkModuleWf_eq_fast]
+    exact ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩
 
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 1200000 in
@@ -66,6 +70,8 @@ theorem tooth_dictionary_overflow :
        match evalModule 256 m [tagScalar 0x3fffffffffffffff] #[] with
        | some (.trapped 13 _ _) => true
        | _ => false
-     | _ => false) = true := by decide +kernel
+     | _ => false) = true := by
+  simp only [evalModule_eq_indexed]
+  decide +kernel
 
 end Sinter.Frontend.SpecializeTest

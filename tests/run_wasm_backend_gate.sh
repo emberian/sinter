@@ -31,6 +31,8 @@ compile_pair sum "$sysroot/lib/lean/Init/Prelude.olean" "$out/counted.olean" --e
 compile_pair tree "$sysroot/lib/lean/Init/Prelude.olean" "$out/tree.olean" --entry tree=real_tree_bench --entry branch=real_branch_bench
 compile_pair map "$out/map.olean" --entry map=bench --allow-partial
 compile_pair cow "$out/cow.olean" --entry cow=cow
+"$cli" compile-olean "$out/cow.olean" --entry cow=cow --wasm --wasm-large-memory -o "$out/large.wasm"
+if "$cli" compile-olean "$out/cow.olean" --entry cow=cow --wasm-large-memory; then exit 1; fi
 
 python3 - "$out" <<'PY'
 import ctypes as c
@@ -99,6 +101,9 @@ for (const [lib, name, n, value, expected, native] of JSON.parse(read('expected.
   assert.deepEqual(Array.from(ctrl,String), expected);
   console.log(`PASS ${name}(${n}) = ${got>>1n}, alloc=${ctrl[3]} reuse=${ctrl[4]}, ${read(lib+'.wasm').length} B, call V8=${ns} ns native=${native} ns`);
 }
+const large = await instantiate('large');
+assert.equal(new BigUint64Array(large.memory.buffer,0,2)[1], 256n << 20n);
+assert.equal(large.cow(83n), 905n);
 const indirect = await instantiate('indirect');
 assert.equal(indirect.π(), -(1n << 63n));
 assert.equal(indirect.table.get(0)(), indirect.π());
@@ -129,5 +134,15 @@ assert.equal(irr.run(4n,1n),0n);
 assert.equal(irr.run(3n,0n),0n);
 const chain = await instantiate('chain');
 assert.equal(chain.run(1234n),1234n);
-console.log('PASS out-of-bounds trap, cyclic edge copies, two-entry SCC and 48-block dispatcher');
+console.log('PASS out-of-bounds trap, cyclic edge copies, two-entry SCC and 48-block chain');
+const r = await instantiate('regions');
+for (const n of [0n,1n,3n,100n])
+  assert.equal(r.counted(n,5n),5n+n*25n+n*(n+1n)/2n);
+for (const c of [0n,1n,1n<<40n]) for (const d of [0n,2n]) {
+  assert.equal(r.diamond(c,d,3n,7n),31n);
+  assert.equal(r.choose(c,d,3n,7n),c ? (d ? 3n : 7n) : d);
+}
+for (const [index,expected] of [[0n,11n],[1n,22n],[2n,11n],[3n,33n],[1n<<32n,33n],[-1n,33n]])
+  assert.equal(r.table(index),expected);
+console.log('PASS nested selects, diamond numbering, multi-block motion across a call and full-width br_table');
 JS

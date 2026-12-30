@@ -788,6 +788,63 @@ private def fromWordFunc := buildProc "nat_from_word" 1 do
   store64 0 p x ArrayLayout.dataOff
   finish p (← constI64 1)
 
+/-- Convert an owned Nat to the unboxed binary64 bit pattern. Normalize
+    two adjacent digits into a 64-bit window with the implicit bit at
+    bit 63. The low eleven bits and the discarded tail decide rounding. -/
+private def toFloatFunc := buildProc "nat_to_float" 1 do
+  let x := (← entry 1)[0]!
+  let zero ← constI64 0
+  let inf ← constI64 0x7ff0000000000000
+  let search ← reserveBlock [.i64]
+  let read ← reserveBlock
+  let found ← reserveBlock
+  let align ← reserveBlock
+  let lower ← reserveBlock [.i64,.i64]
+  let more ← reserveBlock
+  let round ← reserveBlock
+  let done ← reserveBlock [.i64]
+  endBr search [← lengthOf x]
+  enterBlock search
+  obs 120
+  let n := search.params[0]!
+  endBrCond n read [] done [zero]
+  enterBlock read
+  let k ← aluI .sub64 n 1
+  let top ← digit x k
+  endBrCond top found [] search [k]
+  enterBlock found
+  endBrCond (← AllocBuildM.cmp .uge k (← constI64 16)) done [inf] align []
+  enterBlock align
+  let s ← alu .clz64 top top
+  -- nat_digit zero-extends out-of-range reads, including k-1 at k=0.
+  let prev ← aluI .sub64 k 1
+  let lo ← digit x prev
+  let carry ← sel s (← alu .lshr64 lo (← alu .sub64 zero s)) zero
+  let window ← alu .or64 (← alu .shl64 top s) carry
+  let tailBits ← alu .shl64 lo s
+  endBr lower [← sel k prev zero,tailBits]
+  enterBlock lower
+  obs 121
+  let left := lower.params[0]!
+  let sticky := lower.params[1]!
+  endBrCond left more [] round []
+  enterBlock more
+  let i ← aluI .sub64 left 1
+  endBr lower [i,← alu .or64 sticky (← getLimb x i)]
+  enterBlock round
+  let significand ← aluI .lshr64 window 11
+  let guardBit ← aluI .and64 (← aluI .lshr64 window 10) 1
+  let rest ← alu .or64 sticky (← aluI .and64 window 1023)
+  let up ← alu .and64 guardBit (← alu .or64 significand (← AllocBuildM.cmp .ne rest zero))
+  -- Include the hidden bit in the addition. Its carry raises the
+  -- exponent, including the correctly rounded transition to infinity.
+  let exponent ← alu .sub64 (← aluI .add64 (← aluI .shl64 k 6) (1022+63)) s
+  let bits ← alu .add64 (← aluI .shl64 exponent 52) (← alu .add64 significand up)
+  endBr done [bits]
+  enterBlock done
+  dropNat x
+  endRet done.params[0]!
+
 private def lowFunc := buildProc "nat_low_word" 1 do
   let x := (← entry 1)[0]!
   let d ← digit x (← constI64 0)
@@ -954,6 +1011,7 @@ def proc : NumOp → SinterFunc
   | .bxor => zipFunc .bxor "nat_xor_slow" .xor64
   | .fromWord => fromWordFunc
   | .low => lowFunc
+  | .toFloat => toFloatFunc
   | .intOfNat => unaryInt .intOfNat "int_of_nat"
   | .negSucc => unaryInt .negSucc "int_neg_succ"
   | .neg => unaryInt .neg "int_neg"

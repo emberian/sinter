@@ -43,12 +43,18 @@ def main(work):
             proc.stdin.flush()
             return proc.stdout.readline().split()
         assert send("compile-olean --bad-flag") == ["ERR", "2"]
+        for bad in ['["compile-olean",]', '["x" "y"]', r'["\uD800"]', r'["\uDC00"]',
+                    '["x"] []', '[123]', '["unclosed]', '["raw\ttab"]']:
+            assert send(bad) == ["ERR", "2"]
+        quoted = work / 'path with space " \\ λ 𐐷'
+        assert send(json.dumps(args[:-1] + [str(quoted)]))[0] == "OK"
+        assert quoted.read_bytes() == reference
         assert send(json.dumps(args))[0] == "OK"
         assert exe.read_bytes() == reference
         manifest = work / "inputs.list"
         manifest.write_text(str(prelude) + "\n")
         ordinary = ["compile-olean", "--lib-list", str(manifest), str(target), "--entry", "inc",
-                    "--allow-partial", "--name", "test", "--out-dir", str(work)]
+                    "--allow-partial", "--target", "all", "--name", "test", "--out-dir", str(work)]
         def incremental(flags):
             job = json.dumps(ordinary + flags + ["--incremental"])
             for _ in range(2):
@@ -73,7 +79,25 @@ def main(work):
     assert run(CLI, "batch", jobs).stdout.split()[0] == "OK"
     run(CLI, *args, "--no-catalog", "--fresh-runtime")
     assert run(exe, "41").stdout.strip() == "43"
-    print("PASS catalog recovery, batch replies, live project edit and executable")
+    (work / "Mixed.lean").write_text("""
+axiom unavailable : Nat → Nat
+def shared (n : Nat) := n + 1
+def first (n : Nat) := shared (shared n)
+noncomputable def rejected (n : Nat) := shared (unavailable n)
+def second (n : Nat) := shared n
+""")
+    run("lean", "-o", "Mixed.olean", "Mixed.lean", cwd=work)
+    auto = ["compile-olean", prelude, work / "Mixed.olean", "--name", "auto", "--out-dir", work]
+    response = run(CLI, *auto)
+    assert "l_first" in response.stdout and "l_second" in response.stdout
+    assert "l_rejected" not in response.stdout
+    assert (work / "libauto.so").exists() and not (work / "libauto.dylib").exists()
+    run(CLI, *auto, "--target", "arm64")
+    assert (work / "libauto.dylib").exists()
+    refused = subprocess.run([CLI, *auto, "--entry", "rejected"], capture_output=True)
+    assert refused.returncode != 0
+    assert run(CLI, "--help").stdout == run(CLI, "compile-olean", "--help").stdout
+    print("PASS catalog recovery, strict batch JSON, live edits, auto exports and host selection")
 
 
 if __name__ == "__main__":

@@ -45,20 +45,20 @@ namespace Tmc
    transformation leaving one growing recursive edge. -/
 mutual
 private def inspect (f arity : Nat) (l : FieldLayout) : AnfExp → Option Bool
-  | .letVal r (.directCall g args) body =>
+  | .letVal r (.directCall g args) body _ =>
     if g == f then
       if args.length == arity && (tmcSite? l r body).isSome then some true else none
     else inspect f arity l body
-  | .letVal _ (.mkPap g ..) body =>
+  | .letVal _ (.mkPap g ..) body _ =>
     if g == f then none else inspect f arity l body
-  | .letVal _ _ body | .dup _ body | .drop _ body | .reset _ _ _ _ body | .dropReuse _ body =>
+  | .letVal _ _ body _ | .dup _ body | .drop _ body | .reset _ _ _ _ body | .dropReuse _ body =>
     inspect f arity l body
   | .ifScalar _ a b | .jp _ _ a b =>
     (· || ·) <$> inspect f arity l a <*> inspect f arity l b
   | .cases _ alts d =>
     (· || ·) <$> inspectAlts f arity l alts <*> (match d with
       | none => some false | some b => inspect f arity l b)
-  | .tailCall g args => if g == f && args.length == arity then some false else none
+  | .tailCall g args => if g != f || args.length == arity then some false else none
   | .ret _ | .jmp .. => some false
 
 private def inspectAlts (f arity : Nat) (l : FieldLayout) : List AnfAlt → Option Bool

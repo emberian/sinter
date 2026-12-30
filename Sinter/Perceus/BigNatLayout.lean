@@ -15,7 +15,7 @@ inductive NumOp where
   | fromWord | low
   | intOfNat | negSucc | neg | abs | iadd | isub | imul | ieq | ilt | ile
   | tdiv | tmod | ediv | emod
-  | mulMod | addMod | testBit | setBit | maskBit | addOnce | subWrap | mulModBarrett
+  | mulMod | addMod | testBit | setBit | maskBit | addOnce | subWrap | mulModBarrett | toFloat
   deriving DecidableEq, Repr, Inhabited
 
 namespace NumOp
@@ -23,16 +23,16 @@ namespace NumOp
 def all : List NumOp :=
   [.add,.sub,.mul,.div,.mod,.eq,.lt,.le,.shl,.shr,.band,.bor,.bxor,.fromWord,.low,
    .intOfNat,.negSucc,.neg,.abs,.iadd,.isub,.imul,.ieq,.ilt,.ile,.tdiv,.tmod,.ediv,.emod,
-   .mulMod,.addMod,.testBit,.setBit,.maskBit,.addOnce,.subWrap,.mulModBarrett]
+   .mulMod,.addMod,.testBit,.setBit,.maskBit,.addOnce,.subWrap,.mulModBarrett,.toFloat]
 
 def arity : NumOp → Nat
-  | .intOfNat | .negSucc | .abs | .neg | .fromWord | .low => 1
+  | .intOfNat | .negSucc | .abs | .neg | .fromWord | .low | .toFloat => 1
   | .mulMod | .addMod | .addOnce | .subWrap => 3
   | .mulModBarrett => 5
   | _ => 2
 
 def rcFree : NumOp → Bool
-  | .eq | .lt | .le | .ieq | .ilt | .ile | .low | .testBit => true
+  | .eq | .lt | .le | .ieq | .ilt | .ile | .low | .toFloat | .testBit => true
   | _ => false
 
 /-- Projection into the scalar-only pure and RC interpreters. An out-of-domain
@@ -71,6 +71,7 @@ def evalSmall (op : NumOp) (xs : List UInt64) : Option UInt64 := do
   | .le => test (x ≤ y)
   | .fromWord => nat x
   | .low => some a
+  | .toFloat => some a.toFloat.toBits
   | .intOfNat => int x
   | .negSucc => int (Int.negSucc x)
   | .neg => int (-i)

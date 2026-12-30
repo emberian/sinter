@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.CheckNative
+import Sinter.Runtime.RuntimeWf
 import Sinter.Perceus.RcSound
 import Sinter.Vat.MicroVat
 
@@ -434,11 +435,13 @@ theorem sample_open_handler (f : UInt64 → UInt64) (x : UInt64) (vs : Array Are
   refine ⟨⟨rfl, ?_, ?_⟩, ?_⟩
   · intro d hd
     simp only [library, List.mem_cons, List.not_mem_nil, or_false] at hd
-    rcases hd with rfl | rfl <;> exact ⟨rfl, rfl⟩
+    rcases hd with rfl | rfl <;> exact ⟨by witness_refl, rfl⟩
   · intro s hs
     obtain rfl := List.mem_singleton.mp hs
     exact ⟨stub pluginSig, rfl, rfl⟩
-  · change (hostEnv f).run 2 ⟨2,0,0,#[x,0],#[],[],vs,[]⟩ = _
+  · have start : (hostEnv f).eval 2 2 [x] vs =
+        (hostEnv f).run 2 ⟨2,0,0,#[x,0],#[],[],vs,[]⟩ := by witness_refl
+    rw [start]
     have call : stepState (hostEnv f).code ⟨2,0,0,#[x,0],#[],[],vs,[]⟩ =
         some (.next ⟨1,0,0,#[x,0],#[0,0],[],vs,[]⟩) := by
       have h0 : (hostEnv f).code.funcs[(2 : UInt16).toNat]? = some dispatch := rfl
@@ -448,8 +451,8 @@ theorem sample_open_handler (f : UInt64 → UInt64) (x : UInt64) (vs : Array Are
       have hd : (0 : UInt16).toNat < dispatch.blocks.size := by decide
       have hs : 0 < (stub pluginSig).blocks.size := by decide
       have op : dispatch.getSlot? (0 : UInt32).toNat = some (.tailCall 1 0 1 1) := rfl
-      simp only [stepState, i0, i1, f0, f1, hd, hs, op, ↓reduceDIte]
-      rfl
+      simp only [stepState, stepWith, i0, i1, f0, f1, hd, hs, op, ↓reduceDIte]
+      witness_refl
     rw [Environment.run, Environment.tick]
     have noneAt : (hostEnv f).handlers 2 = none := rfl
     simp only [noneAt, call]
@@ -577,10 +580,10 @@ theorem library_refines : OpenRefines [dispatchContract, validateContract] libra
     change e.run (n+2) ⟨validateSig.slot, 0, 0, #[x,0,0], #[], [], vs, []⟩ = _
     obtain ⟨hi, he⟩ := getElem?_eq_some_iff.mp hf
     rw [Environment.run, Environment.tick]
-    simp only [hn, stepState, hi, ↓reduceDIte, he]
+    simp only [hn, stepState, stepWith, hi, ↓reduceDIte, he]
     change e.run (n+1) ⟨validateSig.slot, 0, 1, #[x,0,x &&& 127], #[], [], vs, []⟩ = _
     rw [Environment.run, Environment.tick]
-    simp only [hn, stepState, hi, ↓reduceDIte, he]
+    simp only [hn, stepState, stepWith, hi, ↓reduceDIte, he]
     rfl
 
 theorem plugin_refines : OpenRefines [packetContract] plugin := by
@@ -595,7 +598,7 @@ theorem plugin_refines : OpenRefines [packetContract] plugin := by
   change e.run (n+1) ⟨pluginSig.slot, 0, 0, #[x,0,0], #[], [], #[], []⟩ = _
   obtain ⟨hi, he⟩ := getElem?_eq_some_iff.mp hf
   rw [Environment.run, Environment.tick]
-  simp only [hn, stepState, hi, ↓reduceDIte, he]
+  simp only [hn, stepState, stepWith, hi, ↓reduceDIte, he]
   rfl
 
 def ClosedRefines (p : OpenSpec) (m : SinterModule) : Prop :=

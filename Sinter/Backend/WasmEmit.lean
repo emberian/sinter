@@ -1,6 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Object.WasmBinary
 import Sinter.Runtime.Allocator
+import Sinter.Core.RegionStats
+import Sinter.Backend.WasmLocals
 
 /-! Structured wasm32 output. Dominated regions use nested loops
 and forward join labels. A bounded-depth dispatcher tree handles other
@@ -37,6 +39,7 @@ structure Context where
   sig : WasmFuncType
   sigs : Array WasmFuncType
   source : Option WasmModule
+  largeMemory : Bool := false
 
 def Context.reg (c : Context) (r : VReg) := c.sig.params.length + r.toNat
 def Context.pc (c : Context) := c.sig.params.length + c.fn.regTypes.size
@@ -135,7 +138,17 @@ def fp (c : Context) (op : FpSimdOp) (dst a b d : VReg) (imm : UInt32) : Option 
     | .v128Extract32 | .v128Replace32 | .f32x4ExtractLane | .f32x4ReplaceLane => imm % 4
     | .v128Extract64 | .v128Replace64 | .f64x2ExtractLane | .f64x2ReplaceLane => imm % 2
     | _ => 0
-  let (ins, _) ← fpEncoding lane op
+  -- Lean scalar float primitives carry native IEEE bit patterns. Use
+  -- Wasm arithmetic directly, including bit-preserving negation.
+  let scalar := match op with
+    | .f64AddRaw => FpSimdOp.f64Add
+    | .f64SubRaw => .f64Sub
+    | .f64MulRaw => .f64Mul
+    | .f64DivRaw => .f64Div
+    | .f64SqrtRaw => .f64Sqrt
+    | .f64NegRaw => .f64Neg
+    | op => op
+  let (ins, _) ← fpEncoding lane scalar
   let arg (r : VReg) (t : WasmTy) : Option Code := do
     guard (r != noReg && regType c.fn r == ty t.toMachTy)
     return c.get r :: narrow t
@@ -153,23 +166,24 @@ def fp (c : Context) (op : FpSimdOp) (dst a b d : VReg) (imm : UInt32) : Option 
 
 /-- Each static view has a disjoint 16-byte guard tail. Heap offsets stay
     relative to zero, including the allocator's control words. -/
-def heapBytes : Nat := 16 * 1024 * 1024
-def workBytes : Nat := 1024 * 1024
+def heapBytes (large : Bool) : Nat := (if large then 256 else 16) * 1024 * 1024
+-- The deferred-drop stack can exceed 131072 words before a drain.
+def workBytes (large : Bool) : Nat := heapBytes large / 8
 def schedulerBytes : Nat := 65536
 
-def view : UInt16 → Option (Nat × Nat)
-  | 0 => some (0, heapBytes)
-  | 1 => some (heapBytes + 16, workBytes)
-  | 2 => some (heapBytes + 16 + workBytes + 16, schedulerBytes)
-  | 3 => some (heapBytes + workBytes + schedulerBytes + 48, workBytes)
-  | 4 => some (heapBytes + workBytes*2 + schedulerBytes + 64, workBytes)
+def view (large : Bool) : UInt16 → Option (Nat × Nat)
+  | 0 => some (0, heapBytes large)
+  | 1 => some (heapBytes large + 16, workBytes large)
+  | 2 => some (heapBytes large + 16 + workBytes large + 16, schedulerBytes)
+  | 3 => some (heapBytes large + workBytes large + schedulerBytes + 48, workBytes large)
+  | 4 => some (heapBytes large + workBytes large*2 + schedulerBytes + 64, workBytes large)
   | _ => none
 
 def address (c : Context) (vid idx : UInt16) (disp : UInt32) : Option (Code × UInt32) := do
   if c.source.isSome then
     guard (vid == 0)
     return ([c.get idx, .i32WrapI64], disp)
-  let (base, len) ← view vid
+  let (base, len) ← view c.largeMemory vid
   let delta : Code := if disp == 0 then [] else [.i32Const disp, .intBin false .add32]
   return ([c.get idx, .i32WrapI64] ++ delta ++ [.i32Const (len-1).toUInt32, .intBin false .and32],
     base.toUInt32)
@@ -270,7 +284,7 @@ def slot (c : Context) (p : Position) : SinterSlot → Option Code
     if c.source.isSome then
       guard (vid == 0)
       return [.memorySize,.i64ExtendI32 false,.i64Const 16,.intBin true .shl64,c.set r]
-    let (_, len) ← view vid
+    let (_, len) ← view c.largeMemory vid
     return [.i64Const len.toUInt64,c.set r]
   | .atomicLoad64 r _ _ v i _ d => do
     let (ptr,off) ← threadAddress c v i d
@@ -287,7 +301,7 @@ def slot (c : Context) (p : Position) : SinterSlot → Option Code
   | .atomicFence .. => some [.threadFence]
   | .atomicOr64 _ vid r _ => do
     guard c.source.isNone
-    let (base, _) ← view vid
+    let (base, _) ← view c.largeMemory vid
     return [.i32Const base.toUInt32,c.get r,.thread64 (.rmw .or64) 0,.drop]
   | .observePt .. => some []
   | .call _ r _ id off n _ => do
@@ -351,57 +365,157 @@ def dispatch (c : Context) (slices : Array (List SinterSlot)) :
     let n ← dispatch c slices k mid (count-left) (depth+1)
     return [.localGet c.pc, .i32Const mid.toUInt32, .intCmp false .ult, .ifElse none y n]
 
-/-- A header dominates its suffix when no predecessor can enter
-    the suffix below the header. Suffixes nest, so an edge to an earlier
-    header can always use that loop's label. This sufficient test avoids
-    computing the full dominator relation. -/
-def loopHeaders (fn : SinterFunc) (blocks : Array (List SinterSlot)) : Option (List Nat) := do
-  let n := blocks.size
-  guard (n ≤ 24)
-  guard (!blocks.any fun xs => xs.getLast?.any fun | .brTable .. => true | _ => false)
-  let pred := blockPredsFromSlices fn n blocks
-  let order := List.range n
-  let heads := order.filter fun i => pred[i]!.any (· ≥ i)
-  guard (heads.all fun h => order.all fun i => i ≤ h || pred[i]!.all (· ≥ h))
-  return heads
+namespace Direct
+open Sinter.Core
 
--- Consume exactly the current region and return its unvisited suffix.
-private def emitPart (c : Context) (start stop border : Nat) (active : List Nat) :
-    List (List SinterSlot) → Nat → Code → Option (Code × List (List SinterSlot))
-  | rest, i, part => do
-    if i == stop then return (part, rest)
-    match rest with
-    | [] => none
-    | xs :: tail =>
-      let body ← emitBlock c ⟨i,stop,stop-i-1+border,some active⟩ xs
-      emitPart c start stop border active tail (i+1)
-        (if i == start then body else .block none part :: body)
+/-- The only dynamic targets on this path are lexical labels. A missing
+label denotes a cross-entry SCC. Unsupported slots propagate as errors. -/
+inductive Error where
+  | cfg (reason : String)
+  | unsupported
+  deriving Inhabited
 
-/-- Headers from loopHeaders are in increasing order. Consume blocks once
-    in that order, sharing the active label stack. Nest the joins on return. -/
-def emitRegions (c : Context) (blocks : Array (List SinterSlot)) (heads : List Nat) :
-    Option Code :=
-  match heads with
-  | 0 :: hs => go hs blocks.toList 0 [0]
-  | hs => go hs blocks.toList 0 []
-where
-  go : List Nat → List (List SinterSlot) → Nat → List Nat → Option Code
-    | hs, rest, start, active => do
-      let stop := hs.head?.getD blocks.size
-      let border := if stop < blocks.size then 1 else 0
-      let (part, tail) ← emitPart c start stop border active rest start []
-      let region ← match hs with
-        | [] => pure part
-        | h :: more => do
-          let suffix ← go more tail h (h :: active)
-          pure (if stop < blocks.size then WasmInstr.block none part :: suffix else part)
-      return if active.isEmpty then region else [.loop none region]
+abbrev Emit := StateT (Array WasmTy) (Except Error)
+abbrev Labels := List (Option UInt16)
+abbrev Temps := List (Expr × VReg)
+
+def alloc (c : Context) (ty : WasmTy) : Emit VReg := do
+  let ts ← get
+  let next := c.fn.regTypes.size + ts.size
+  if next ≥ 65535 then throw (.cfg "temporaries")
+  set (ts.push ty)
+  return next.toUInt16
+
+def lookup (ls : Labels) (i : UInt16) : Emit Nat := do
+  let some k := ls.findIdx? (· == some i) | throw (.cfg "cross-entry")
+  return k
+
+def jump (ls : Labels) (i : UInt16) (fall : Bool) : Emit Code := do
+  if fall then return []
+  return [.br (← lookup ls i)]
+
+def simple (c : Context) (op : SinterSlot) : Emit Code := do
+  let some code := slot c ⟨0,0,0,none⟩ op | throw .unsupported
+  return code
+
+def assign (c : Context) (env : Temps) (a : Assign) (d : VReg) : Emit Code := do
+  match a.src with
+  | .compute => simple c (a.expr.slot d)
+  | .low r => return [c.get r,c.set d]
+  | .saved =>
+    let some (_,r) := env.find? (fun p => decide (p.1 = a.expr)) | throw .unsupported
+    return [c.get r,c.set d]
+
+/-- The Wasm operand stack stages *all* sources before the first
+destination write, including cycles and overlapping assignments. -/
+def copy (c : Context) (e : Edge) (pred? : Option VReg) : Code :=
+  let pairs := (e.args.toList.zip e.params.toList).filter fun (x,d) => x != d
+  let loads := pairs.flatMap fun (x,d) => match pred? with
+    | none => [c.get x]
+    | some p => [c.get x,c.get d] ++ truth c p ++ [.select]
+  loads ++ pairs.reverse.map (fun (_,d) => c.set d)
+
+def predicate (c : Context) (outer : Option VReg) (cond dst : VReg) (neg : Bool) : Code :=
+  let input := if neg then c.word cond ++ [.intEqz true] else truth c cond
+  let gated := match outer with
+    | none => input
+    | some p => input ++ truth c p ++ [.intBin false .and32]
+  gated ++ [.i64ExtendI32 false,c.set dst]
+
+/-- Lower a total predicated program to a straight stream. Keep the old
+value on a disabled write. Predicates are saved before any arm writes. -/
+def linear (c : Context) (env : Temps) (outer : Option VReg) : Linear → Emit Code
+  | .atom (.edge e) => pure (copy c e outer)
+  | .atom (.set a) => do
+    let some p := outer | assign c env a a.dst
+    let tmp ← alloc c (regType c.fn a.dst)
+    let value ← assign c env a tmp
+    let ty := c.fn.regTypes[a.dst.toNat]?.getD .i64
+    return value ++ (← simple c (.select ty a.dst p tmp a.dst))
+  | .append a b => do return (← linear c env outer a) ++ (← linear c env outer b)
+  | .select cond y z => do
+    if outer.isNone then
+      if let .atom (.edge a) := y then
+        if let .atom (.edge b) := z then
+          if a.params == b.params then
+            let pairs := a.args.toList.zip b.args.toList
+            let vals := pairs.flatMap fun (x,y) =>
+              if x == y then [c.get x] else [c.get x,c.get y] ++ truth c cond ++ [.select]
+            return vals ++ a.params.toList.reverse.map c.set
+    let yes ← alloc c .i64
+    let no ← alloc c .i64
+    let init := predicate c outer cond yes false ++ predicate c outer cond no true
+    return init ++ (← linear c env (some yes) y) ++ (← linear c env (some no) z)
+
+def resultType : Expr → WasmTy
+  | .lit t _ | .mov t _ | .mux t .. => ty t
+  | _ => .i64
+
+/-- Unsigned 64-bit selectors above the table range must reach the
+default, even when their low 32 bits name an existing case. -/
+def tableIndex (c : Context) (r : VReg) (size : Nat) : Code :=
+  c.word r ++ [.i32WrapI64,.i32Const size.toUInt32] ++ c.word r ++
+    [.i64Const size.toUInt64,.intCmp true .ult,.select]
+
+def tableLabel (ls : Labels) : SRegion → Option Nat
+  | .step (.edge e) =>
+    if e.params.isEmpty then ls.findIdx? (· == some e.target) else none
+  | _ => none
+
+def emit (c : Context) (ls : Labels) (env : Temps) (fall : Bool) : SRegion → Emit Code
+  | .cfg => throw (.cfg "layout")
+  | .step (.set a) => assign c env a a.dst
+  | .step (.edge e) => do return copy c e none ++ (← jump ls e.target fall)
+  | .effect op => simple c op
+  | .linear p => do
+    let body ← linear c env none p
+    match RegionIfConvert.plan.linearTarget p with
+    | none => return body
+    | some i => return body ++ (← jump ls i fall)
+  | .seq a b => do return (← emit c ls env true a) ++ (← emit c ls env fall b)
+  | .letVal e r => do
+    let d ← alloc c (resultType e)
+    let init ← simple c (e.slot d)
+    return init ++ (← emit c ls ((e,d)::env) fall r)
+  | .branch cond y z _ => do
+    if ls.length ≥ 60 then throw (.cfg "depth")
+    let yes ← emit c (none::ls) env fall y
+    let no ← emit c (none::ls) env fall z
+    return truth c cond ++ [.ifElse none yes no]
+  | .join h a b => do
+    if ls.length ≥ 60 then throw (.cfg "depth")
+    let body ← emit c (some h::ls) env false a
+    return .block none body :: (← emit c ls env fall b)
+  | .loop h _ _ b _ => do
+    if ls.length ≥ 60 then throw (.cfg "depth")
+    return [.loop none (← emit c (some h::ls) env false b)]
+  | .switch r arms d _ => do
+    let idx := tableIndex c r arms.size
+    -- Resolved table edges can target enclosing joins directly.
+    if let some deflt := tableLabel ls d then
+      if let some targets := arms.toList.mapM (tableLabel ls) then
+        return idx ++ [.brTable targets deflt]
+    if ls.length + arms.size + 2 ≥ 60 then throw (.cfg "depth")
+    let mut cases := idx ++ [.brTable (List.range arms.size) arms.size]
+    let mut left := arms.size
+    for arm in arms do
+      let body ← emit c (List.replicate (left+1) none ++ ls) env fall arm
+      cases := .block none cases :: (body ++ [.br left])
+      left := left - 1
+    let deflt ← emit c (none::ls) env fall d
+    return [.block none (.block none cases :: deflt)]
+termination_by r => sizeOf r
+
+def lower (c : Context) (r : SRegion) : Except Error (Code × Array WasmTy) :=
+  (emit c [] [] false r).run #[]
+
+end Direct
 
 def scratch (fn : SinterFunc) : List WasmTy :=
   let width := fn.blocks.toList.foldl (fun n b => max n b.paramsCnt.toNat) 0
   (List.replicate width [.i64, .f32, .f64, .v128]).flatten
 
-def lowerFunc (c : Context) (typeIdx : Nat) : Option WasmFunc := do
+def lowerFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc := do
   let blocks ← c.fn.blockSlices
   let entry ← params c.fn 0
   guard (c.sig.params.length == entry.length)
@@ -412,43 +526,60 @@ def lowerFunc (c : Context) (typeIdx : Nat) : Option WasmFunc := do
     if !(xs.any fun s => match s with | .br .. | .brCond .. | .brTable .. => true | _ => false) then
       let body ← emitBlock c ⟨0,1,0,none⟩ xs
       return ⟨typeIdx, locals, init ++ body⟩
-  let body ← match loopHeaders c.fn blocks with
-    | some heads => emitRegions c blocks heads
-    | none => (dispatch c blocks 17 0 blocks.size 0).map fun b => [WasmInstr.loop none b]
-  return ⟨typeIdx, locals ++ [.i32] ++ scratch c.fn, init ++ body ++ [.unreachable]⟩
+  let r := Sinter.Core.optimize c.fn.numRegs.toNat (Sinter.Core.layout c.fn blocks)
+  match Direct.lower c r with
+  | .ok (body,temps) =>
+    if profile then
+      dbg_trace "REGIONS direct=1 {(Sinter.Core.stats false false r).line} {c.fn.name}"
+    return ⟨typeIdx,locals ++ temps.toList,init ++ body ++ [.unreachable]⟩
+  | .error .unsupported =>
+    if profile then
+      dbg_trace "REGIONS unsupported=1 {c.fn.name}"
+    none
+  | .error (.cfg why) =>
+    if profile then
+      dbg_trace "REGIONS fallback=1 {why} {c.fn.name}"
+    let body ← dispatch c blocks 17 0 blocks.size 0
+    return ⟨typeIdx,locals ++ [.i32] ++ scratch c.fn,init ++ [.loop none body,.unreachable]⟩
 
 /-- Respect the resource bound of parseCodeBody for every emitted function. -/
-def emitFunc (c : Context) (typeIdx : Nat) : Option WasmFunc := do
-  let f ← lowerFunc c typeIdx
+def emitFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc := do
+  let f ← lowerFunc c typeIdx profile
+  let f ← if f.locals.length ≥ 128 then WasmLocals.compact c.sig.params.length f else some f
+  if profile && f.locals.length > 1024 then
+    dbg_trace "REGIONS locals={f.locals.length} {c.fn.name}"
   guard (f.locals.length ≤ 1024)
   return f
 
 def functions (m : SinterModule) (sigs : List WasmFuncType) (indices : List Nat)
-    (source : Option WasmModule) : Option (List WasmFunc) := do
+    (source : Option WasmModule) (profileFrom : Option Nat := none) (large := false) :
+    Option (List WasmFunc) := do
   guard (m.funcs.size == sigs.length && indices.length == sigs.length)
   let all := sigs.toArray
-  ((m.funcs.toList.zip sigs).zip indices).mapM fun ((fn,sig),i) => emitFunc ⟨fn,sig,all,source⟩ i
+  ((m.funcs.toList.zip sigs).zip indices).mapM fun ((fn,sig),i) =>
+    emitFunc ⟨fn,sig,all,source,large⟩ i (profileFrom.any (· ≤ i))
 
-def heapImage : WasmDataSeg :=
-  ⟨0, le64 Sinter.Runtime.heapDataStart ++ le64 heapBytes.toUInt64⟩
+def heapImage (large : Bool) : WasmDataSeg :=
+  ⟨0, le64 Sinter.Runtime.heapDataStart ++ le64 (heapBytes large).toUInt64⟩
 
-def memoryPages := (heapBytes + workBytes*3 + schedulerBytes + 80 + 65535) / 65536
+def memoryPages (large : Bool) := (heapBytes large + workBytes large * 3 + schedulerBytes + 80 + 65535) / 65536
 
 def assemble (types : List WasmFuncType) (funcs : List WasmFunc)
-    (exports : List (String × Nat)) : WasmModule :=
-  { types, funcTypes := List.range types.length, funcs, memories := [⟨memoryPages, some memoryPages, true⟩],
-    exports := ⟨"memory",2,0⟩ :: exports.map (fun (nm,i) => ⟨nm,0,i⟩), datas := [heapImage] }
+    (exports : List (String × Nat)) (large := false) : WasmModule :=
+  { types, funcTypes := List.range types.length, funcs, memories := [⟨memoryPages large, some (memoryPages large), true⟩],
+    exports := ⟨"memory",2,0⟩ :: exports.map (fun (nm,i) => ⟨nm,0,i⟩), datas := [heapImage large] }
 
 /-- The caller supplies well-formed SSA. The result has no import section,
     and exports the same tagged-word entry points as the native compiler. -/
-def emitWasmModule (m : SinterModule) (exports : List (String × Nat)) : Option WasmModule := do
+def emitWasmModule (m : SinterModule) (exports : List (String × Nat))
+    (profileFrom : Option Nat := none) (large := false) : Option WasmModule := do
   let types ← m.funcs.toList.mapM funcType
   let funcTypes := List.range types.length
-  let funcs ← functions m types funcTypes none
+  let funcs ← functions m types funcTypes none profileFrom large
   let names := exports.map Prod.fst
   guard (!names.contains "memory" && names.eraseDups.length == names.length &&
     exports.all (fun e => !e.1.isEmpty && e.2 < funcs.length))
-  return assemble types funcs exports
+  return assemble types funcs exports large
 
 /-- The frontend currently specializes indirect calls to a candidate.
     Refuse that input until lowering implements full table dispatch. -/
@@ -469,9 +600,9 @@ def noStart : Nat → List UInt8 → Bool
     | some (_, rest) => noStart k rest
     | none => false
 
-def reemit (src : WasmModule) (m : SinterModule) : Option WasmModule := do
+def reemit (src : WasmModule) (m : SinterModule) (profile := false) : Option WasmModule := do
   let sigs ← src.funcTypes.mapM fun i => src.types[i]?
-  let funcs ← functions m sigs src.funcTypes (some src)
+  let funcs ← functions m sigs src.funcTypes (some src) (if profile then some 0 else none)
   return { src with funcs }
 
 /-! ## Cyclic backedge regression -/
@@ -491,17 +622,11 @@ theorem swap_wf : checkModuleWf swapLoop = true := rfl
 
 theorem swap_valid : (swapOutput.map validateWasmModule) = some true := by decide +kernel
 
-/-- Region borders add a join, even when all three bodies emit no code.
-    Running out of blocks before the next header must fail. -/
-theorem tooth_region_borders :
-    let c : Context := ⟨swapLoop.funcs[0]!, ⟨[],none⟩, #[], none⟩
-    let bs : Array (List SinterSlot) := #[[],[],[]]
-    (match emitRegions c bs [0,1,2] with
-     | some [.loop none [.block none [], .loop none [.block none [], .loop none []]]] => true
-     | _ => false) &&
-    (emitRegions c bs [4]).isNone &&
-    (emitRegions c #[] []).any List.isEmpty &&
-    (emitRegions c (Array.replicate 24 []) (List.range 24)).isSome := by decide +kernel
+/-- The cyclic swap has one lexical loop and no dispatcher local. -/
+theorem tooth_direct_swap :
+    (swapOutput.bind fun wm => wm.funcs.head?).any (fun f =>
+      f.locals.length == 10 && f.body.any (fun | .loop .. => true | _ => false)) := by
+  decide +kernel
 
 /-- A sequential swap destroys the first input before reading it. -/
 theorem tooth_sequential_swap (wm : WasmModule) (s : WasmStore) :
@@ -549,7 +674,7 @@ def vectorModule : SinterModule :=
 
 def vectorOutput := emitWasmModule vectorModule [("run",0)]
 
-theorem vector_wf : checkModuleWf vectorModule = true := rfl
+theorem vector_wf : checkModuleWf vectorModule = true := by decide +kernel
 theorem vector_valid : vectorOutput.map validateWasmModule = some true := rfl
 
 def wordAndMemory : Option StepOutcome → Option (UInt64 × List UInt8)
@@ -610,10 +735,10 @@ private theorem sig_lookup (ts : List WasmFuncType) :
     exact congrArg (t :: ·) ih
 
 theorem assemble_valid (ts : List WasmFuncType) (fs : List WasmFunc) (ex : List (String × Nat))
-    (h : TypedFunctions ts fs) (hx : ∀ e ∈ ex, e.2 < fs.length) :
-    validateWasmModule (assemble ts fs ex) = true := by
+    (h : TypedFunctions ts fs) (hx : ∀ e ∈ ex, e.2 < fs.length) (large := false) :
+    validateWasmModule (assemble ts fs ex large) = true := by
   have hb : (List.range ts.length).all (· < ts.length) = true := by simp
-  have ht : (assemble ts fs ex).funcTypes.filterMap (fun i => (ts.drop i).head?) = ts :=
+  have ht : (assemble ts fs ex large).funcTypes.filterMap (fun i => (ts.drop i).head?) = ts :=
     sig_lookup ts
   unfold validateWasmModule
   simp only [assemble, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.length_range,
@@ -632,13 +757,13 @@ theorem assemble_valid (ts : List WasmFuncType) (fs : List WasmFunc) (ex : List 
 
 /-- Linking preserves a stack typing derivation for each emitted body. -/
 theorem emitWasmModule_valid (m : SinterModule) (ex : List (String × Nat)) (wm : WasmModule)
-    (emit : emitWasmModule m ex = some wm) (typed : TypedFunctions wm.types wm.funcs) :
+    {large : Bool} (emit : emitWasmModule m ex none large = some wm) (typed : TypedFunctions wm.types wm.funcs) :
     validateWasmModule wm = true := by
   unfold emitWasmModule at emit
   cases ht : m.funcs.toList.mapM funcType with
   | none => simp [ht] at emit
   | some ts =>
-    cases hf : functions m ts (List.range ts.length) none with
+    cases hf : functions m ts (List.range ts.length) none none large with
     | none => simp [ht,hf] at emit
     | some fs =>
       simp [ht,hf,guard] at emit
@@ -646,7 +771,7 @@ theorem emitWasmModule_valid (m : SinterModule) (ex : List (String × Nat)) (wm 
       · rename_i ok
         simp at emit
         subst wm
-        apply assemble_valid _ _ _ typed
+        apply assemble_valid _ _ _ typed _ large
         intro e he
         simp only [Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at ok
         exact (ok.2 e he).2
@@ -713,14 +838,17 @@ theorem binary_eval (op : AluOp) (x y : UInt64) (mem : Array ArenaView) :
     resultWord (evalModule 2 (binaryModule op) [x,y] mem) = evalAlu op x y := by
   let m := binaryModule op
   let st : ExecState := ⟨0,0,0,#[x,y,0,0],#[],[],mem,[]⟩
-  have init : evalModule 2 m [x,y] mem = runSteps 2 m st := by rfl
+  have init : evalModule 2 m [x,y] mem = runSteps 2 m st := by
+    unfold evalModule
+    simp only [SinterFunc.getArgs, SinterFunc.getArgs_eq_window, ← SinterFunc.getArgsList_eq_window]
+    rfl
   have hv : 0 < m.funcs.size := Nat.zero_lt_succ 0
   obtain ⟨hb,dec,ret⟩ := binary_slots op
   have done : stepState m st =
       match evalAlu op x y with
       | some z => some (.next { st with regs := #[x,y,0,z], pc := 1 })
       | none => some (.trapped 1 mem []) := by
-    unfold stepState
+    unfold stepState stepWith
     erw [dite_eq_left hv, dite_eq_left hb, dec]
     have h0 : rdReg st.regs 0 = x := rfl
     have h1 : rdReg st.regs 1 = y := rfl
@@ -730,7 +858,7 @@ theorem binary_eval (op : AluOp) (x y : UInt64) (mem : Array ArenaView) :
   | none => rfl
   | some z =>
     simp only [runSteps]
-    unfold stepState
+    unfold stepState stepWith
     erw [dite_eq_left hv, dite_eq_left hb, ret]
     rfl
 

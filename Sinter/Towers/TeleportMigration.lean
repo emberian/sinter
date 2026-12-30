@@ -82,7 +82,7 @@ theorem captured (a : ISA) (v : MicroVat) (n : Nat) :
         arena0Meta := (sampleArena0.basePtr,sampleArena0.maskPow2Minus1,sampleArena0.byteLen)
         arena0Bytes := sampleArena0.bytes } := by
   simp only [essence, bank_exact]
-  cases a <;> rfl
+  cases a <;> witness_refl
 
 theorem codec (a : ISA) (v : MicroVat) (n : Nat) (h : Fits n) :
     deserializeEssence (serializeVat a v n) = some (essence a v n) := by

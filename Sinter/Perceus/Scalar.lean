@@ -213,12 +213,12 @@ private def defineRaw (x : Nat) (v : Raw) : M Unit :=
 /-- Return the untouched suffix, including its first non-scalar operation.
 Known scalar dup/drop are no-ops. Heap and unknown RC operations end a region. -/
 private def consume : AnfExp → M AnfExp
-  | .letVal x (.prim op a b) body => do
+  | .letVal x (.prim op a b) body _ => do
     let va ← read a
     let vb ← if (maskWidth op).isSome then pure (Raw.lit 0) else read b
     defineRaw x (← primitive op va vb)
     consume body
-  | .letVal x (.atom (.scalar v)) body => do
+  | .letVal x (.atom (.scalar v)) body _ => do
     defineRaw x (.lit (payload v))
     consume body
   | .dup x body => do
@@ -253,7 +253,7 @@ private def collectLiteral (op : AnfPrimOp) (n : UInt64) (acc : List UInt64) :=
 
 mutual
 private def invariants (inJoin : Bool) : AnfExp → List UInt64 → List UInt64
-  | .letVal _ rhs b, acc =>
+  | .letVal _ rhs b _, acc =>
     let next := if !inJoin then acc else match rhs with
       | .prim op (.var _) (.scalar n) | .prim op (.scalar n) (.var _) => collectLiteral op n acc
       | _ => acc
@@ -282,7 +282,7 @@ private def seed (e : AnfExp) : LowerM (List (UInt64 × VReg)) := do
 /-- Leave mixed arithmetic in the raw region. A chain with only
     tag-preserving operations can consume the incoming words directly. -/
 private def taggedExit : AnfExp → Bool
-  | .letVal _ (.prim op _ _) rest =>
+  | .letVal _ (.prim op _ _) rest _ =>
     match op with
     | .add | .bitAnd | .bitXor | .bitOr | .sub => taggedExit rest
     | .eq | .lt | .le => true
@@ -294,7 +294,7 @@ def fuse : PrefixLowering := fun e => do
   let cs ← seed e
   let (rest, cond) ← comparePrefix false e
   if cond.isSome then return (rest,cond)
-  if let .letVal _ (.prim _ a b) _ := e then
+  if let .letVal _ (.prim _ a b) _ _ := e then
     if let (.var u, .var v) := (a,b) then
       if taggedExit e then
         -- Like `read` in a raw region, record that the primitive consumed

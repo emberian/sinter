@@ -294,7 +294,7 @@ theorem reader_verified (C : Language) : Verified C provider := by
       have hb : (0 : UInt16).toNat < reader.blocks.size := by decide
       have view : (0 : UInt16).toNat < W.views.size := hv
       have eq : W.views[(0 : UInt16).toNat] = W.heap := hv'
-      simp only [st, Environment.tick, hn, stepState, hf, hf', hb, op, view, eq, ↓reduceDIte]
+      simp only [st, Environment.tick, hn, stepState, stepWith, hf, hf', hb, op, view, eq, ↓reduceDIte]
       change some (StepOutcome.next ⟨0,0,1,#[p,0,W.heap.readMasked .w64 true p 8],
         wrRegHi 3 hi 2 0,[],W.views,[]⟩) = _
       rw [read]
@@ -310,7 +310,7 @@ theorem reader_verified (C : Language) : Verified C provider := by
         (.timeout rfl ok valid),trivial⟩
     | succ n =>
       have last : e.tick after = some (.returned y W.views []) := by
-        simp only [after, Environment.tick, hn, stepState, hf, hf', ↓reduceDIte]
+        simp only [after, Environment.tick, hn, stepState, stepWith, hf, hf', ↓reduceDIte]
         rfl
       refine ⟨st,W,_,init,.next rfl first allowed (.inl rfl) step
         (.ret rfl ok valid last), ?_⟩
@@ -355,7 +355,7 @@ private theorem tail_entry {e : Environment} {p : UInt64} {W : World} {st : Exec
         have blk : (0 : UInt16).toNat < forward.blocks.size := by decide
         have op : forward.getSlot? (0 : UInt32).toNat = some (.tailCall 0 0 1 1) := rfl
         have arg : forward.getArgs 0 1 = some [0] := rfl
-        simp only [headState, Environment.tick, hn, stepState, hf, hf', blk, op, hc, hc',
+        simp only [headState, Environment.tick, hn, stepState, stepWith, hf, hf', blk, op, hc, hc',
           hb, arg, rs, ↓reduceDIte]
         rfl
     · simp [hb] at ready
@@ -696,7 +696,7 @@ theorem tooth_missing_barrier :
     intro i h; cases h; exact ⟨rfl,rfl,rfl,rfl⟩)
   have a : (world (some 3) { heap := sampleHeap, participants := 1 }).At 128 (box (some 3)) := located.mpr ⟨rfl,rfl⟩
   have dead : broken.heap.seg.isAllocated 3 = false := by decide +kernel
-  refine ⟨tooth_missing_satb_barrier_reclaims_live.1,dead,?_⟩
+  refine ⟨.edge (.root (i := 1) (by simp)) (by decide +kernel),dead,?_⟩
   intro bad
   have live := satb_live (i := 3) old a rfl bad
   change broken.heap.seg.isAllocated 3 = true at live
@@ -780,7 +780,7 @@ private theorem pap_tick (x : UInt64) (vs : Array ArenaView) :
   have hb : (0 : UInt16).toNat < identityCode.blocks.size := by decide
   have hn : papLang.machine.handlers 0 = none := rfl
   have op : identityCode.getSlot? (0 : UInt32).toNat = some (.ret .i64 1 2) := rfl
-  simp only [Environment.tick, hn, stepState, hf, he, hb, op, ↓reduceDIte]
+  simp only [Environment.tick, hn, stepState, stepWith, hf, he, hb, op, ↓reduceDIte]
   rfl
 
 private theorem identity_apply {W : World} (a : W.At 128 papBlock)

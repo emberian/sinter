@@ -15,7 +15,7 @@ mutual
 def checkNonEscaping : AnfExp → AnfVar → Bool
   | .ret a, x => !atomTouchesVar x a
   | .jmp _ args, x | .tailCall _ args, x => !args.any (atomTouchesVar x)
-  | .letVal y r e, x =>
+  | .letVal y r e _, x =>
     (match r with | .projField .. => true | _ => !rhsTouchesVar x r) &&
     (x == y || checkNonEscaping e x)
   | .dup y e, x | .drop y e, x | .dropReuse y e, x => x != y && checkNonEscaping e x
@@ -297,7 +297,7 @@ def tupleWorker (ds : List AnfFunDecl) (f : Nat) (bs : List AnfAtom) : Option Re
   let d ← ds[f]?
   if d.params.length = bs.length ∧ d.layout.wide = [] ∧ d.layout.wideResult = false then
     match d.body with
-    | .letVal x (.ctorBox t fs) (.ret (.var y)) =>
+    | .letVal x (.ctorBox t fs) (.ret (.var y)) _ =>
       if x = y then
         return .box t (← args (alias [] (d.params.map Prod.fst) bs) fs)
       else none
@@ -349,12 +349,12 @@ def rewriteExp (ds : List AnfFunDecl) (loop : Option Nat) : Nat → Scope → An
     | .ret a => do return .ret (← arg s a)
     | .tailCall f as => do return exitTo loop f (← args s as)
     | .ifScalar c l r => do return .ifScalar (← arg s c) (← visit s l) (← visit s r)
-    | .letVal x r body => do
+    | .letVal x r body rep => do
       match ← plan ds s (checkNonEscaping body x) r with
       | .forward rep => visit ((x,rep)::s) body
       | .emit rhs =>
         if fresh s x then
-          return .letVal x rhs (← visit ((x,.atom (.var x))::s) body)
+          return .letVal x rhs (← visit ((x,.atom (.var x))::s) body) rep
         else none
     | .cases x as d => do
       match ← get s x with
@@ -438,7 +438,7 @@ private theorem tupleWorker_ok {ds : List AnfFunDecl} {f : Nat} {bs as : List An
   split at h <;> try contradiction
   next hl =>
     split at h <;> try contradiction
-    next x t fs y he =>
+    next x t fs y rep he =>
       split at h <;> try contradiction
       next eq =>
         subst y
@@ -625,18 +625,18 @@ private theorem exit_ok {c : Frame} (hc : Calls c)
     exact (hc i j f vs hf).1
 
 private theorem let_read (i : Nat) (ds : List AnfFunDecl) (ρ : PureEnv) (js : List PureJp)
-    (x : Nat) (r : AnfRhs) (body : AnfExp) :
-    evalPureExp (i+1) ds ρ js (.letVal x r body) =
+    (x : Nat) (r : AnfRhs) (body : AnfExp) (rep : SlotRep) :
+    evalPureExp (i+1) ds ρ js (.letVal x r body rep) =
       (evalPureRhs i ds ρ r).bind (fun v => evalPureExp i ds (ρ.bind x v) js body) := by
   rw [evalPureExp]
   cases evalPureRhs i ds ρ r <;> rfl
 
-private theorem let_ok {c : Frame} (hc : Calls c) {b : Nat} (ih : Sim c b)
+private theorem let_ok {rep : SlotRep} {c : Frame} (hc : Calls c) {b : Nat} (ih : Sim c b)
     {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {x : Nat} {r : AnfRhs} {e out : AnfExp}
-    (h : rewriteExp c.ds c.loop (b+1) s (.letVal x r e) = some out)
+    (h : rewriteExp c.ds c.loop (b+1) s (.letVal x r e rep) = some out)
     {i j : Nat} (hf : Enough c (b+1) (i+1) (j+1)) :
-    Dir c.fw (evalPureExp (i+1) c.ds ρ [] (.letVal x r e)) (evalPureExp (j+1) c.os σ c.js out) := by
+    Dir c.fw (evalPureExp (i+1) c.ds ρ [] (.letVal x r e rep)) (evalPureExp (j+1) c.os σ c.js out) := by
   rw [rewriteExp] at h
   obtain ⟨a,ha,h⟩ := Option.bind_eq_some_iff.mp h
   have hf' := enough_pred hf
@@ -756,7 +756,7 @@ private theorem rewrite_ok {c : Frame} (hc : Calls c) (b : Nat) : Sim c b := by
 
 mutual
 private def tailTarget : AnfExp → Option Nat
-  | .letVal _ _ e => tailTarget e
+  | .letVal _ _ e _ => tailTarget e
   | .ifScalar _ l r => tailTarget l <|> tailTarget r
   | .cases _ as d => tailInArms as <|> (match d with | none => none | some e => tailTarget e)
   | .tailCall f _ => some f
@@ -778,7 +778,7 @@ private def choose (ds : List AnfFunDecl) (d : AnfFunDecl) :
     Option (Nat × AnfFunDecl × AnfExp) := do
   let f ← tailTarget d.body
   let helper ← ds[f]?
-  if helper.params.length > 5 || !helper.params.all (·.2 == .owned) ||
+  if helper.params.length > 255 || !helper.params.all (·.2 == .owned) ||
       helper.layout.rawCounts != d.layout.rawCounts || helper.layout.rawReads != d.layout.rawReads ||
       !helper.layout.wide.isEmpty || helper.layout.wideResult then none else
     return (f,helper,← block ds (some f) helper)
@@ -820,7 +820,7 @@ theorem statePairLoopBench_allocations :
     Specialize.rcMeasure statePairLoopBench 2 = some (42,4) ∧
     Specialize.rcMeasure (unboxContify statePairLoopBench) 2 = some (42,0) ∧
     (match (unboxContify statePairLoopBench).funcs[0]!.body with
-      | .jp 0 [0,1] (.ifScalar _ (.letVal _ _ (.letVal _ _ (.jmp 0 _))) _) (.jmp 0 _) => true
+      | .jp 0 [0,1] (.ifScalar _ (.letVal _ _ (.letVal _ _ (.jmp 0 _) _) _) _) (.jmp 0 _) => true
       | _ => false) = true := ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 /-- The same wrapper is called in three contexts. A field consumer gets
@@ -923,7 +923,7 @@ private theorem unchanged_succ {ds os : List AnfFunDecl} {fw : Bool} {n : Nat}
   · intro ρ js e
     cases e <;> simp only [evalPureExp.eq_def (i+1),evalPureExp.eq_def (j+1)] <;>
       try exact exp _ _ _
-    case letVal x r e =>
+    case letVal x r e rep =>
       have h := bindDir (rhs ρ r) (fun v => evalPureExp i ds (ρ.bind x v) js e)
         (fun v => evalPureExp j os (ρ.bind x v) js e) (fun _ => exp _ _ _)
       cases hi : evalPureRhs i ds ρ r <;> cases hj : evalPureRhs j os ρ r <;>
@@ -931,7 +931,8 @@ private theorem unchanged_succ {ds os : List AnfFunDecl} {fw : Bool} {n : Nat}
     case tailCall f xs => exact direct ρ f xs
     all_goals (repeat' first | exact exp _ _ _ | exact reflDir _ _ | split)
   · intro ρ r
-    cases r <;> rw [evalPureRhs,evalPureRhs] <;> try exact reflDir _ _
+    cases r <;> simp only [evalPureRhs.eq_def (i+1),evalPureRhs.eq_def (j+1)] <;> try exact reflDir _ _
+    case dispatch => split <;> first | exact ap _ _ | exact reflDir _ _
     case directCall f xs => exact direct ρ f xs
     case applyN => split <;> first | exact ap _ _ | exact reflDir _ _
   · intro v vs
@@ -1110,7 +1111,7 @@ def eval (q : Virtual) (ds : List AnfFunDecl) : Nat → PureEnv → List PureJp 
   | k+1, inner, js, e =>
     match e with
     | .ret a => evalPureAtom (q.plain inner) a
-    | .letVal x r body =>
+    | .letVal x r body _ =>
       (q.readRhs inner ds k r).bind (fun v => q.eval ds k (inner.bind x v) js body)
     | .dup _ e | .drop _ e | .dropReuse _ e => q.eval ds k inner js e
     | .reset _ y n ps body =>
@@ -1279,7 +1280,7 @@ private theorem eval_ok (q : Virtual) (ds : List AnfFunDecl) (k : Nat) (p : Pure
     case ret a =>
       rw [evalPureExp]
       exact atom_safe (by simpa using h)
-    case letVal x r e =>
+    case letVal x r e rep =>
       have hr := rhs_safe (q := q) (p := p) ds k r (fun ha => (Bool.and_eq_true _ _ |>.mp (h ha)).1)
       rw [let_read,hr]
       cases q.readRhs p ds k r with

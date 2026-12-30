@@ -139,7 +139,7 @@ theorem commute (r : Words) (d : VReg) (z : UInt64) (ds xs : List VReg)
 
 theorem sameArgs (h : f.argsSlab = g.argsSlab) : f.getArgs = g.getArgs := by
   funext x y
-  simp only [SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,h]
+  simp only [SinterFunc.getArgs, SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,h]
 
 theorem info (c : Lift) (f : SinterFunc) : Info f (c.apply f) := by
   refine ⟨rfl,?_,by simp [Lift.apply],?_,?_⟩

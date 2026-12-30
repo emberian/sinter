@@ -372,7 +372,7 @@ theorem transfer_step {m : SinterModule} {p : PC} {s : SinterSlot} {rs rs' : Reg
     (f : Fetch m p s) (h : transfer rs s = some rs') (hi : Regs) (sn : List ObserveSnap) :
     ∃ hi' sn', stepState m (state p rs hi sn) = some (.next (state p.next rs' hi' sn')) := by
   obtain ⟨hf,hb,hs⟩ := f
-  simp only [stepState, state, hf, hb, ↓reduceDIte, hs]
+  simp only [stepState, stepWith, state, hf, hb, ↓reduceDIte, hs]
   cases s <;> simp only [transfer] at h
   all_goals try contradiction
   case fpSimd c d a b z i =>
@@ -585,7 +585,7 @@ def lowerRegion : Nat → AnfExp → LowerM (Option Port)
     match rest with
     | .ret a => return some (.ret (← LowerM.resolveAtom a))
     | .ifScalar _ y n => return cond.map (fun r => .cond r y n)
-    | .letVal v (.atom a) body =>
+    | .letVal v (.atom a) body _ =>
       LowerM.bindAnfVar v (← LowerM.resolveAtom a)
       lowerRegion k body
     | .dup _ body | .drop _ body => lowerRegion k body
@@ -652,7 +652,7 @@ theorem Edge.br {t off tok : UInt16} {cnt : UInt8}
   cases e with
   | mk hf ht ha hd =>
     dsimp only at hd
-    simp only [stepState, state, hf, f.blk, ↓reduceDIte, f.slot, ht, ha, hd]
+    simp only [stepState, stepWith, state, hf, f.blk, ↓reduceDIte, f.slot, ht, ha, hd]
     exact ⟨_,rfl⟩
 
 theorem Edge.cond {t u off off' tok r : UInt16} {cnt cnt' : UInt8}
@@ -661,7 +661,7 @@ theorem Edge.cond {t u off off' tok r : UInt16} {cnt cnt' : UInt8}
          else Edge m p rs u off' cnt' q rs')
     (hi : Regs) (sn : List ObserveSnap) :
     ∃ hi', stepState m (state p rs hi sn) = some (.next (state q rs' hi' sn)) := by
-  simp only [stepState, state, f.fn, f.blk, ↓reduceDIte, f.slot]
+  simp only [stepState, stepWith, state, f.fn, f.blk, ↓reduceDIte, f.slot]
   by_cases h : (rd rs r != 0) = true
   · rw [ite_eq_left h] at e
     erw [ite_eq_left h]
@@ -689,13 +689,13 @@ theorem Entry.tail {callee off tok : UInt16} {cnt : UInt8} {srcs : List VReg}
   cases e with
   | mk hf hb hd _ =>
     dsimp only at hd
-    simp only [stepState, state, f.fn, f.blk, ↓reduceDIte, f.slot, hf, hb, ha, hd]
+    simp only [stepState, stepWith, state, f.fn, f.blk, ↓reduceDIte, f.slot, hf, hb, ha, hd]
     exact ⟨_,rfl⟩
 
 theorem Fetch.ret {r tok : UInt16} (f : Fetch m p (.ret .i64 r tok))
     (lo hi : Regs) (sn : List ObserveSnap) :
     stepState m (state p lo hi sn) = some (.returned (rd lo r) #[] sn) := by
-  simp only [stepState, state, f.fn, f.blk, ↓reduceDIte, f.slot]
+  simp only [stepState, stepWith, state, f.fn, f.blk, ↓reduceDIte, f.slot]
   rfl
 
 /-! ## Inductive simulation across control flow
@@ -1689,8 +1689,8 @@ def bind (g : AnfVar → V) (x : AnfVar) (v : V) : AnfVar → V :=
 def fold (ops : Algebra V W) (env : AnfVar → V) : AnfExp → Option W
   | .ret a => some (ops.ret (atom ops env a))
   | .ifScalar a _ _ => some (ops.cond (atom ops env a))
-  | .letVal x (.atom a) e => fold ops (bind env x (atom ops env a)) e
-  | .letVal x (.prim op a b) e =>
+  | .letVal x (.atom a) e _ => fold ops (bind env x (atom ops env a)) e
+  | .letVal x (.prim op a b) e _ =>
     fold ops (bind env x (ops.binary op (atom ops env a) (atom ops env b))) e
   | .dup _ e | .drop _ e => fold ops env e
   | _ => none

@@ -89,8 +89,8 @@ def J (ds : Table) (js : Stack) (j : Nat) (vs : List PureVal) : Run :=
 
 variable {ds os : Table} {ρ σ : PureEnv} {js ks : Stack}
 
-theorem eLet (ds : Table) (ρ : PureEnv) (js : Stack) (x : Nat) (r : AnfRhs) (e : AnfExp) :
-    E ds ρ js (.letVal x r e) = later (seqR (R ds ρ r) (fun v => E ds (ρ.bind x v) js e)) := by
+theorem eLet (ds : Table) (ρ : PureEnv) (js : Stack) (x : Nat) (r : AnfRhs) (e : AnfExp) (rep : SlotRep) :
+    E ds ρ js (.letVal x r e rep) = later (seqR (R ds ρ r) (fun v => E ds (ρ.bind x v) js e)) := by
   funext i
   cases i with
   | zero => rfl
@@ -263,6 +263,11 @@ theorem rhsStep (hc : Calls ds os n) (ha : ∀ w vs, Rel n (A ds w vs) (A os w v
   cases r
   case directCall f xs =>
     rw [rDirect,rDirect,eTail,eTail]; exact (Rel.option _ (hc f)).step
+  case dispatch ts a xs =>
+    have eq (ts' : Table) : R ts' ρ (.dispatch ts a xs) = R ts' ρ (.applyN a xs) := by
+      funext i; cases i <;> rfl
+    rw [eq,eq,rApply,rApply]; apply Rel.step
+    split <;> first | exact ha _ _ | exact Rel.const _ _
   case applyN =>
     rw [rApply,rApply]; apply Rel.step
     split <;> first | exact ha _ _ | exact Rel.const _ _
@@ -297,17 +302,18 @@ def Local (edit : AnfFunDecl → AnfExp) :=
 
 /-- Reserve extra eta formals for wide functions. Disjoint lexical
     blocks may share their names. RC independently computes the maximum binder. -/
-def edited (ds : Table) (edit : AnfFunDecl → AnfExp) :=
-  let width := ds.foldl (fun n d => max n d.params.length) 0
+def edited (ds : Table) (edit : AnfFunDecl → AnfExp) (reserve : Bool := true) :=
+  let width := if reserve then ds.foldl (fun n d => max n d.params.length) 0 else 0
   ds.map fun d => {d with
     body := edit d
     nextFreshId := if width > 5 then d.nextFreshId + width else d.nextFreshId}
 
-theorem transfer {edit : AnfFunDecl → AnfExp} (ok : Local edit) (ds : Table) (n : Nat) :
-    let os := edited ds edit
+theorem transfer {edit : AnfFunDecl → AnfExp} (ok : Local edit) (ds : Table) (n : Nat)
+    (reserve : Bool := true) :
+    let os := edited ds edit reserve
     Bodies ds os n ∧ Calls ds os n ∧ (∀ ρ r, Rel n (R ds ρ r) (R os ρ r)) ∧
       (∀ v vs, Rel n (A ds v vs) (A os v vs)) := by
-  let os := edited ds edit
+  let os := edited ds edit reserve
   have liftCall {m : Nat} (h : Bodies ds os m) : Calls ds os m := by
     intro f vs
     have eq (ts : Table) : C ts f vs =
@@ -371,10 +377,10 @@ def fv (xs : List AnfAtom) := xs.flatMap av
 def reads : AnfRhs → Vars
   | .atom a | .arrayReserve a => av a
   | .prim _ a b | .arrayReplicate a b => av a ++ av b
-  | .ctorBox _ as | .directCall _ as | .mkPap _ _ as | .mkArray as | .runtimeCall _ as => fv as
+  | .papData _ _ _ as | .returnFields _ as | .ctorBox _ as | .directCall _ as | .mkPap _ _ as | .mkArray as | .runtimeCall _ as => fv as
   | .reuseCtor x _ as => x :: fv as
-  | .projField x _ | .arrayLen x => [x]
-  | .applyN a as => av a ++ fv as
+  | .readResult x .. | .projField x _ | .arrayLen x => [x]
+  | .dispatch _ a as | .applyN a as => av a ++ fv as
   | .arraySwapCow x i v | .arraySetCow x i v => x :: (av i ++ av v)
   | .arrayGet x i _ | .arrayPushCow x i => x :: av i
 

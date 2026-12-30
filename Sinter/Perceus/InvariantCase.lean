@@ -27,7 +27,7 @@ private def pureTree (ds : Array AnfFunDecl) : Nat → AnfExp → Scan Unit
     | .cases _ arms deflt =>
       for .mk _ _ _ b in arms do walk b
       if let some b := deflt then walk b
-    | .letVal _ r b =>
+    | .letVal _ r b _ =>
       match r with
       | .directCall f _ => call f
       | .runtimeCall (.numeric _) _ | .runtimeCall (.literal _) []
@@ -46,9 +46,9 @@ private def redirect (src dst : Nat) (extra : List Nat) : Nat → AnfExp → Opt
     | .tailCall f args =>
       if f != src then return e
       return .tailCall dst (args ++ extra.map AnfAtom.var)
-    | .letVal x r b =>
+    | .letVal x r b rep =>
       guard (!extra.contains x)
-      return .letVal x r (← go b)
+      return .letVal x r (← go b) rep
     | .ifScalar c l r => return .ifScalar c (← go l) (← go r)
     | .jp j ps l r =>
       guard (!ps.any extra.contains)

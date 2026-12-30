@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Splice.EulerNative
+import Sinter.Runtime.RuntimeWf
 import ZellicX86.Spec.MemoryEval
 
 /-! Loaded examples. Entry holds M(z^127), and the symbol is z. The
@@ -101,8 +102,11 @@ theorem xLoaded (host : State) (p : Profile) :
 
 theorem x86_example (host : State) (p : Profile) :
     ∃ t, X86.steps p 44 (xEntry host) = .pure (some t) ∧ matrix (allocated.readsX t).simd = expected := by
-  obtain ⟨t,ex,e⟩ := x64_advance allocated allocated_fits p (xEntry host) rfl rfl (by rfl) (xLoaded host p)
-  exact ⟨t,ex,e.trans reduced⟩
+  obtain ⟨t,ex,e⟩ := x64_advance allocated allocated_fits p (xEntry host) rfl rfl (by witness_refl) (xLoaded host p)
+  have start : matrix (allocated.readsX (xEntry host)).simd = M top := by witness_refl
+  have symbol : (allocated.readsX (xEntry host)).simd 4 = 2 := by witness_refl
+  rw [start,symbol,reduced] at e
+  exact ⟨t,ex,e⟩
 
 /-- #tooth The upstream machine cannot step over this opcode.
 A proof about stock instruction alone would be false even at a legal site. -/

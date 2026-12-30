@@ -145,25 +145,25 @@ private theorem redirect_src (a : VReg) (s : Storage α) (x : Pair) (h : x.1 ≠
 private theorem execute (s : Storage α) (l : Work) (fuel : Nat)
     (un : (l.map (dst q)).Nodup)
     (enough : 2*l.length ≤ fuel ∨ (2*l.length ≤ fuel+1 ∧ ∃ x ∈ l, x.1 = none)) :
-    Complete p q s ((scheduleParallelMoves.loop p q fuel l).foldl (step p q) s) l := by
+    Complete p q s ((scheduleParallelMovesSpec.loop p q fuel l).foldl (step p q) s) l := by
   induction fuel generalizing l s with
   | zero =>
     have len : l.length = 0 := by omega
     have nil := List.length_eq_zero_iff.mp len
     subst l
-    simp [scheduleParallelMoves.loop,Complete]
+    simp [scheduleParallelMovesSpec.loop,Complete]
   | succ n ih =>
     cases l with
-    | nil => simp [scheduleParallelMoves.loop,Complete]
+    | nil => simp [scheduleParallelMovesSpec.loop,Complete]
     | cons x xs =>
       obtain ⟨a,b⟩ := x
       let l : Work := (a,b)::xs
-      rw [scheduleParallelMoves.loop]
+      rw [scheduleParallelMovesSpec.loop]
       change Complete p q s ((match l.find? (ready p q l) with
-        | some (z,r) => action (z,r) :: scheduleParallelMoves.loop p q n (l.erase (z,r))
+        | some (z,r) => action (z,r) :: scheduleParallelMovesSpec.loop p q n (l.erase (z,r))
         | none =>
           let v := a.getD noReg
-          .save v :: scheduleParallelMoves.loop p q n (l.map (redirect p v))).foldl (step p q) s) l
+          .save v :: scheduleParallelMovesSpec.loop p q n (l.map (redirect p v))).foldl (step p q) s) l
       cases hx : l.find? (ready p q l) with
       | some x =>
         obtain ⟨u,w⟩ := x
@@ -258,6 +258,7 @@ theorem scheduleParallelMoves_correct (xs ys : List VReg) (bank : Bool)
     (∀ u ∈ xs.zip ys, (q.locOf u.2).isSimd = bank → q.locOf u.2 ≠ .erased →
       t.file (q.locOf u.2) = s.file (p.locOf u.1)) ∧
     (∀ r, r ∉ ys.map q.locOf → t.file r = s.file r) := by
+  rw [scheduleParallelMoves, ← MoveQueue.schedule_eq]
   let pairs := xs.zip ys
   let l := pairs.filterMap (prepare p q bank)
   have layout : pairs.map (targetLoc q) = ys.map q.locOf := by
@@ -289,5 +290,77 @@ theorem scheduleParallelMoves_correct (xs ys : List VReg) (bank : Bool)
       exact run.1 _ hm
   · intro r hr
     exact run.2 _ (fun h => hr (layout ▸ sub.subset h))
+
+/-- A scheduler action only reads actuals and only writes formals. The
+    cycle temporary is the sole exception and needs no virtual register. -/
+def FromEdge (xs ys : List VReg) : ParallelMove → Prop
+  | .copy x y => x ∈ xs ∧ y ∈ ys
+  | .save x => x ∈ xs
+  | .restore y => y ∈ ys
+
+private theorem operands (xs ys : List VReg) (l : Work) (n : Nat)
+    (un : (l.map (dst q)).Nodup)
+    (ok : ∀ z ∈ l, (∀ x, z.1 = some x → x ∈ xs) ∧ z.2 ∈ ys) :
+    ∀ m ∈ scheduleParallelMovesSpec.loop p q n l, FromEdge xs ys m := by
+  induction n generalizing l with
+  | zero => simp [scheduleParallelMovesSpec.loop]
+  | succ n ih =>
+    cases l with
+    | nil => simp [scheduleParallelMovesSpec.loop]
+    | cons z zs =>
+      obtain ⟨a,b⟩ := z
+      let l : Work := (a,b)::zs
+      rw [scheduleParallelMovesSpec.loop]
+      change ∀ m ∈ (match l.find? (ready p q l) with
+        | some (z,r) => action (z,r) :: scheduleParallelMovesSpec.loop p q n (l.erase (z,r))
+        | none =>
+          let v := a.getD noReg
+          .save v :: scheduleParallelMovesSpec.loop p q n (l.map (redirect p v))), _
+      cases hx : l.find? (ready p q l) with
+      | some z =>
+        obtain ⟨u,w⟩ := z
+        have mem : (u,w) ∈ l := List.mem_of_find?_eq_some hx
+        have sub : ((l.erase (u,w)).map (dst q)).Sublist (l.map (dst q)) :=
+          List.erase_sublist.map _
+        intro m hm
+        rcases List.mem_cons.mp hm with rfl|rest
+        · cases u with
+          | none => exact (ok _ mem).2
+          | some x => exact ⟨(ok _ mem).1 x rfl, (ok _ mem).2⟩
+        · exact ih _ (un.sublist sub) (fun _ h => ok _ (List.mem_of_mem_erase h)) _ rest
+      | none =>
+        intro m hm
+        rcases List.mem_cons.mp hm with rfl|rest
+        · have ne : a ≠ none := blocked p q un hx (a,b) (List.mem_cons_self ..)
+          cases a with
+          | none => contradiction
+          | some x => exact (ok _ (List.mem_cons_self ..)).1 x rfl
+        · refine ih _ (by rw [redirect_dst]; exact un) ?_ _ rest
+          intro z hz
+          obtain ⟨⟨x,y⟩,hm,rfl⟩ := List.mem_map.mp hz
+          obtain ⟨read,write⟩ := ok _ hm
+          simp only [redirect]
+          split
+          · exact ⟨by simp,write⟩
+          · exact ⟨read,write⟩
+
+theorem schedule_operands (xs ys : List VReg) (bank : Bool)
+    (arity : xs.length = ys.length) (distinct : (ys.map q.locOf).Nodup) :
+    ∀ m ∈ scheduleParallelMoves p q xs ys bank, FromEdge xs ys m := by
+  rw [scheduleParallelMoves, ← MoveQueue.schedule_eq]
+  let pairs := xs.zip ys
+  let l := pairs.filterMap (prepare p q bank)
+  have layout : pairs.map (targetLoc q) = ys.map q.locOf := by
+    change pairs.map (q.locOf ∘ Prod.snd) = _
+    rw [← List.map_map,List.map_snd_zip (Nat.le_of_eq arity.symm)]
+  have nd : (pairs.map (targetLoc q)).Nodup := layout.symm ▸ distinct
+  refine operands p q xs ys l (2*l.length) (nd.sublist (smaller p q bank pairs)) ?_
+  intro z hz
+  obtain ⟨⟨x,y⟩,mem,eq⟩ := List.mem_filterMap.mp hz
+  dsimp only [prepare] at eq
+  split at eq <;> try contradiction
+  cases eq
+  obtain ⟨l,r⟩ := List.of_mem_zip mem
+  exact ⟨by simpa using l,r⟩
 
 end Sinter.Cert.Cfg.Scheduler

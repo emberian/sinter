@@ -13,14 +13,14 @@ def results (m : AnfModule) (xs : List PureVal) (v : PureVal) : Prop :=
   ∃ fuel, evalPureModule fuel m xs = some v
 
 private def stage? : AnfExp → Option Stage
-  | .cases _ [_,.mk _ _ _ (.letVal _ (.prim op _ (.scalar k)) e)] _ =>
+  | .cases _ [_,.mk _ _ _ (.letVal _ (.prim op _ (.scalar k)) e _)] _ =>
     match e with
-    | .letVal _ (.prim .eq _ (.scalar c)) _ => some (.filter op k c)
+    | .letVal _ (.prim .eq _ (.scalar c)) _ _ => some (.filter op k c)
     | _ => some (.map op k)
   | _ => none
 
 private def sink? : AnfExp → Option Sink
-  | .cases _ [_,.mk _ _ _ (.letVal _ r _)] _ =>
+  | .cases _ [_,.mk _ _ _ (.letVal _ r _ _)] _ =>
     match r with
     | .prim .add _ (.scalar 1) => some .length
     | .prim op .. => some (.fold op)
@@ -29,12 +29,12 @@ private def sink? : AnfExp → Option Sink
   | _ => none
 
 private def stride? : AnfExp → Option UInt64
-  | .ifScalar _ (.letVal _ _ (.letVal _ (.prim .add _ (.scalar k)) _)) _ => some k
+  | .ifScalar _ (.letVal _ _ (.letVal _ (.prim .add _ (.scalar k)) _ _) _) _ => some k
   | _ => none
 
 private def chain? (ds : Table) : AnfExp → Option (Stages × Nat)
   | .tailCall sink _ => some ([],sink)
-  | .letVal _ (.directCall i _) e => do
+  | .letVal _ (.directCall i _) e _ => do
     let st ← stage? (← ds[i]?).body
     let (ss,sink) ← chain? ds e
     return ((i,st)::ss,sink)
@@ -47,7 +47,7 @@ def fuse? (ds : Table) (f : Nat) : Option (Change ds f) :=
   match hd0 : ds[f]? with
   | none => none
   | some d => do
-    let .letVal _ (.directCall src _) rest := d.body | none
+    let .letVal _ (.directCall src _) rest _ := d.body | none
     let k ← stride? (← ds[src]?).body
     let (ss,sink) ← chain? ds rest
     let s ← sink? (← ds[sink]?).body
@@ -70,7 +70,7 @@ def scan? (ds : Table) (f : Nat) : Option (Change ds f) :=
   match hd0 : ds[f]? with
   | none => none
   | some d => do
-    let .letVal _ (.directCall first _) rest := d.body | none
+    let .letVal _ (.directCall first _) rest _ := d.body | none
     let t ← stage? (← ds[first]?).body
     let (ss,sink) ← chain? ds rest
     let s ← sink? (← ds[sink]?).body
@@ -93,9 +93,9 @@ def append? (ds : Table) (f : Nat) : Option (Change ds f) :=
   | none => none
   | some d => do
     let a ← match d.body with
-      | .ifScalar _ (.letVal _ _ (.letVal _ _ (.letVal _ (.directCall a _) _))) _ => some a
-      | .ifScalar _ (.letVal _ _ (.letVal _ (.directCall a _) _)) _ => some a
-      | .letVal _ (.directCall a _) _ => some a
+      | .ifScalar _ (.letVal _ _ (.letVal _ _ (.letVal _ (.directCall a _) _ _) _) _) _ => some a
+      | .ifScalar _ (.letVal _ _ (.letVal _ (.directCall a _) _ _) _) _ => some a
+      | .letVal _ (.directCall a _) _ _ => some a
       | _ => none
     if hp : f ≠ a ∧ has ds a [0,1] (appendBody a) then
       if h : has ds f [0,1] (buildBody f a) then

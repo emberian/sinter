@@ -58,7 +58,7 @@ compile() {
   shift
   local entries=() spec
   while IFS= read -r spec || [[ -n $spec ]]; do entries+=(--entry "$spec"); done <"$out/$stem.spec"
-  timed "$stem" "$cli" compile-olean "$@" --full-runtime --target x86_64 --fuel 4096 --allow-partial "${entries[@]}" --name "$stem" --out-dir "$out"
+  timed "$stem" "$cli" compile-olean "$@" --sandbox-heap --full-runtime --target x86_64 --fuel 4096 --allow-partial "${entries[@]}" --name "$stem" --out-dir "$out"
   elf "$out/lib$stem.so"
 }
 
@@ -172,7 +172,7 @@ libraries=(
 lake env lean -o "$out/compiler_header.olean" tests/compiler_header.lean
 printf 'header=compilerHeader\nroundtrip=roundTripHeader\ncount=countConstants\naudit=checkImage\nmach_codebuf=editBuffer\nmultiplier=multiplier' >"$out/header.spec"
 compile header "$out/compiler_header.olean" "$r/Sinter/Object/Elf64Host.olean" \
-  "$r"/Sinter/Frontend/{OleanGraph,LeanExport,OperationalBodies,CompileEnv}.olean \
+  "$r"/Sinter/Frontend/{OleanGraph,KernelAst,KernelBinary,OperationalBodies,CompileEnv}.olean \
   "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf}.olean "${libraries[@]}"
 python3 tests/packed_runtime.py "$out/libheader.so" codebuf
 python3 - "$out" <<'PY'
@@ -215,12 +215,12 @@ done
 cone=(
   "${libraries[@]}"
   "$r"/Sinter/Bootstrap/SelfHostCompiler.olean
-  "$r"/Sinter/Frontend/{OleanGraph,OleanLower,LeanExpr,LeanExport,OleanPlugin,OperationalBodies,CompileEnv,Dictionary,Specialize}.olean
-  "$r"/Sinter/Runtime/{Allocator,IncineratorGc,IncineratorOps,DomainEffects}.olean
-  "$r"/Sinter/{Ir/{Sem,SinterSsa,Slab},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
+  "$r"/Sinter/Frontend/{OleanGraph,OleanLower,LeanExpr,KernelAst,KernelBinary,OleanPlugin,OperationalBodies,CompileEnv,Dictionary,Specialize}.olean
+  "$r"/Sinter/Runtime/{Allocator,IncineratorOps,DomainEffects}.olean
+  "$r"/Sinter/{Ir/{Sem,SinterSsa,SsaCore,SsaLiveness,Slab,WfFast},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
   "$r"/Sinter/Perceus/{Anf,ArrayLayout,ByteLayout,HeapProgram,TaggedWord,TailModMonoid,ObjectHeader,UnboxContify,Optimize,Scalar,TmcAndLayout}.olean
   "$r"/Sinter/Perceus/{AnfRegion,CallArityExitify,Inline,RecordUpdate,SpecConstr,Uplift,UpliftAppend,UpliftChunks,UpliftEval,UpliftSpine,UpliftStream}.olean
-  "$r"/Sinter/Opt/{AeGraph,AeGraphValSound,SsaDce,IfConvert,SsaMin,SsaSplitCheck,SsaSpillSplit,LoopSim,LoopBounds,LoopMotion,LoopOpt}.olean
+  "$r"/Sinter/Opt/{AeGraph,AeGraphReplay,SsaDce,IfConvert,SsaMin,SsaSplitCheck,SsaSpillSplit,LoopSim,LoopBounds,LoopMotion,LoopOpt}.olean
 )
 printf 'compile_bundle=Sinter.Bootstrap.sinterCompileBundleToElf64\ncompile_olean=Sinter.Bootstrap.sinterCompileOleanToElf64\ncompile_kenv=Sinter.Bootstrap.sinterCompileKEnvBinToElf64' >"$out/sinterc_stage1.spec"
 bundle "$out/compiler.bundle" "${cone[@]}"

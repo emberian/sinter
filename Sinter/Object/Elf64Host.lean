@@ -32,7 +32,7 @@ open Sinter.Backend
   let rem := n % align
   if rem == 0 then n else n + (align - rem)
 
-private def phdr (b : CodeBuf) (kind flags : UInt32) (off addr file mem align : UInt64) :=
+def phdr (b : CodeBuf) (kind flags : UInt32) (off addr file mem align : UInt64) :=
   b.pushU32LE kind |>.pushU32LE flags |>.pushU64LE off |>.pushU64LE addr |>.pushU64LE addr
     |>.pushU64LE file |>.pushU64LE mem |>.pushU64LE align
 
@@ -43,7 +43,7 @@ def u64Bytes (v : UInt64) := ((CodeBuf.empty 8).pushU64LE v).bytes.data.toList
 def phdrBytes (kind flags : UInt32) (off addr file mem align : UInt64) :=
   (phdr (CodeBuf.empty 56) kind flags off addr file mem align).bytes.data.toList
 
-private def header (capacity : Nat) (entry : UInt64) :=
+def soHeader (capacity : Nat) (entry : UInt64) :=
   -- e_ident, ET_DYN, EM_X86_64, EV_CURRENT
   let b := (CodeBuf.empty capacity).put ⟨#[0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0, 1, 0, 0, 0]⟩
@@ -51,7 +51,7 @@ private def header (capacity : Nat) (entry : UInt64) :=
   (b.pushU64LE entry).put ⟨#[64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 64, 0, 56, 0, 5, 0, 0, 0, 0, 0, 0, 0]⟩
 
-def buildEhdrList (entry : UInt64) := (header 64 entry).bytes.data.toList
+def buildEhdrList (entry : UInt64) := (soHeader 64 entry).bytes.data.toList
 
 -- Normalize the entry-dependent header once. Repeated field reads can
 -- then reduce on the explicit prefix without unfolding the buffer.
@@ -62,12 +62,12 @@ theorem header_bytes (e : UInt64) : buildEhdrList e =
      ((e >>> 32).toUInt32 >>> 16).toUInt8, ((e >>> 32).toUInt32 >>> 24).toUInt8,
      64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
      0, 0, 0, 0, 64, 0, 56, 0, 5, 0, 0, 0, 0, 0, 0, 0] := by
-  simp only [buildEhdrList, header, CodeBuf.pushU64LE, CodeBuf.pushU32LE,
+  simp only [buildEhdrList, soHeader, CodeBuf.pushU64LE, CodeBuf.pushU32LE,
     CodeBuf.push4, CodeBuf.put, CodeBuf.empty, ByteArray.toList_data_append,
     ByteArray.data_push, Array.toList_push]
   rfl
 
-private def dynamic (symOff strOff strSize : Nat) :=
+def dynamic (symOff strOff strSize : Nat) :=
   (CodeBuf.empty 96).pushU64LE 4 |>.pushU64LE 352
     |>.pushU64LE 5 |>.pushU64LE strOff.toUInt64
     |>.pushU64LE 6 |>.pushU64LE symOff.toUInt64
@@ -76,7 +76,7 @@ private def dynamic (symOff strOff strSize : Nat) :=
 
 /-- The hash table has one bucket and one link for each exported symbol.
 Each name is encoded once. Its byte offset is known when writing dynsym. -/
-private def tables (exports : List ElfExport) (n textOff symOff : Nat) : ByteArray := Id.run do
+def tables (exports : List ElfExport) (n textOff symOff : Nat) : ByteArray := Id.run do
   let mut b := (CodeBuf.empty (textOff - 352)).pushU32LE 1 |>.pushU32LE (n+1).toUInt32
     |>.pushU32LE (if n == 0 then 0 else 1) |>.pushU32LE 0
   for i in [:n] do
@@ -89,7 +89,7 @@ private def tables (exports : List ElfExport) (n textOff symOff : Nat) : ByteArr
     strings := (strings.put ex.name.toUTF8).push8 0
   return (b.put strings.bytes).bytes
 
-private def segments (roEnd textOff textSize dynOff : Nat) :=
+def segments (roEnd textOff textSize dynOff : Nat) :=
   let t := textOff.toUInt64
   let d := dynOff.toUInt64
   let sz := textSize.toUInt64
@@ -113,7 +113,7 @@ def writeHostElf64So (exports : List ElfExport) (codeBytes : ByteArray)
   let textOff := alignUp 4096 roEnd
   let dynOff := alignUp 4096 (textOff + code.size)
   let entry := textOff + (exports.head?.map (·.codeOff)).getD 0
-  let b := header (dynOff + 96) entry.toUInt64
+  let b := soHeader (dynOff + 96) entry.toUInt64
   let b := b.put (segments roEnd textOff code.size dynOff).bytes
   let b := (b.put (tables exports n textOff symOff)).zeros (roOff - (strOff + strSize))
   let b := (b.put rodata).zeros (textOff - roEnd)

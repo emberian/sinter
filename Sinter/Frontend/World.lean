@@ -12,16 +12,13 @@ open Sinter.Perceus
 /-- Saturated filesystem primitives. Standard streams use the same port
     as open handles, but borrow their descriptor for the process lifetime. -/
 def fileOp? (name : String) (arity : Nat) : Option ProcessOp := do
-  let name := if name.startsWith "IO.Prim.Handle." then
-      "IO.FS.Handle." ++ (name.drop "IO.Prim.Handle.".length).toString
-    else name
   match name, arity with
-  | "IO.FS.Handle.mk", 2 => some .openHandle
-  | "IO.FS.Handle.read", 2 | "IO.FS.Stream.read", 2 => some .readHandle
-  | "IO.FS.Handle.write", 2 | "IO.FS.Stream.write", 2 => some .writeBytes
-  | "IO.FS.Handle.putStr", 2 | "IO.FS.Stream.putStr", 2 => some .write
-  | "IO.FS.Handle.getLine", 1 | "IO.FS.Stream.getLine", 1 => some .getLine
-  | "IO.FS.Handle.isEof", 1 => some .isEof
+  | "IO.FS.Handle.mk", 2 | "IO.Prim.Handle.mk", 2 => some .openHandle
+  | "IO.FS.Handle.read", 2 | "IO.Prim.Handle.read", 2 | "IO.FS.Stream.read", 2 => some .readHandle
+  | "IO.FS.Handle.write", 2 | "IO.Prim.Handle.write", 2 | "IO.FS.Stream.write", 2 => some .writeBytes
+  | "IO.FS.Handle.putStr", 2 | "IO.Prim.Handle.putStr", 2 | "IO.FS.Stream.putStr", 2 => some .write
+  | "IO.FS.Handle.getLine", 1 | "IO.Prim.Handle.getLine", 1 | "IO.FS.Stream.getLine", 1 => some .getLine
+  | "IO.FS.Handle.isEof", 1 | "IO.Prim.Handle.isEof", 1 => some .isEof
   | "IO.FS.readFile", 1 => some .readFile
   | "IO.FS.writeFile", 2 => some .writeFile
   | "IO.FS.readBinFile", 1 => some .readBinFile

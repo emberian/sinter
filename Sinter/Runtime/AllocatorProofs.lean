@@ -1687,10 +1687,9 @@ def evalFrom (first fuel : Nat) (m : SinterModule) (args : List UInt64)
           (rv, ars.map fun ar => ar.bytes)
   else none
 
-/-- Invoke a nullary entry twice without flattening and reparsing
-    the heap between calls. Each invocation starts with fresh registers. -/
-def replayTwice (fuel : Nat) (m : SinterModule) (arenas : Array ArenaView) :
-    Option (UInt64 × UInt64 × List (List UInt8)) := do
+private def replayTwiceWith {α : Type} (observe : FastAllocArena → α)
+    (fuel : Nat) (m : SinterModule) (arenas : Array ArenaView) :
+    Option (UInt64 × UInt64 × List α) := do
   guard (ready m.funcs.toList)
   let fns := TailIndex.ofList (m.funcs.toList.map prepFastAllocFunc)
   let fn ← fns.get? m.entryFunc.toNat
@@ -1700,7 +1699,14 @@ def replayTwice (fuel : Nat) (m : SinterModule) (arenas : Array ArenaView) :
   let (p, a) ← run (arenas.toList.map fun v =>
     { mask := v.maskPow2Minus1, byteLen := v.byteLen, words := .ofList (chunkWords v.bytes.data.toList) })
   let (q, out) ← run a
-  return (p, q, out.map fun ar => ar.bytes)
+  return (p, q, out.map observe)
+
+/-- Invoke a nullary entry twice without flattening and reparsing
+    the heap between calls. Each invocation starts with fresh registers. -/
+def replayTwice := replayTwiceWith FastAllocArena.bytes
+
+/-- Inspect individual fields without materializing the entire byte list. -/
+def replayTwiceIndexed := replayTwiceWith FastAllocArena.read
 
 /-- Reject any undecodable function before execution, including dead
     procedures. Keep the original fuel, entry arity and byte result. -/
@@ -1722,12 +1728,6 @@ theorem eval_ready (fuel : Nat) (m : SinterModule)
   funext args ar
   unfold evalModulePredecoded evalFrom
   rw [List.drop_zero, h, show m.funcs.toList.drop m.funcs.size = [] by simp]
-  rfl
-
-theorem checkParts (xs : List SinterFunc) (p : SinterFunc → Bool) (k : Nat)
-    (a : (xs.take k).all p = true) (b : (xs.drop k).all p = true) : xs.all p = true := by
-  conv => lhs; arg 1; rw [← List.take_append_drop k xs]
-  rw [List.all_append, a, b]
   rfl
 
 theorem eval_runtime (fuel : Nat) (m : SinterModule)

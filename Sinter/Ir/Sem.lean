@@ -354,11 +354,12 @@ theorem tableTarget_out_of_bounds (ts : List UInt16) (d : UInt16) (i : UInt64)
     (h : ts.length ≤ i.toNat) : tableTarget ts d i = d := by
   simp [tableTarget, List.getElem?_eq_none h]
 
-/-- Single small-step transition of `SinterModule`. -/
-def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
+/-- The instruction semantics is shared by the interpreter, indexed
+    replay, and structured regions. Only the instruction source varies. -/
+def stepWith (fetch : SinterFunc → Nat → Option SinterSlot) (m : SinterModule) (st : ExecState) : Option StepOutcome :=
   if hf : st.funcId.toNat < m.funcs.size then
     if hb : st.blkId.toNat < (m.funcs[st.funcId.toNat]).blocks.size then
-      match (m.funcs[st.funcId.toNat]).getSlot? st.pc.toNat with
+      match fetch m.funcs[st.funcId.toNat] st.pc.toNat with
       | none => none
       | some slot =>
         match slot with
@@ -566,6 +567,9 @@ def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
     else none
   else none
 
+/-- Single small-step transition of `SinterModule`. -/
+def stepState := stepWith SinterFunc.getSlot?
+
 /-- **Must-Tail Constant-Stack Theorem:**
     Whenever `st` stands at a `tailCall` slot and `stepState m st = some (.next st')`,
     `st'.frames = st.frames` (strictly zero stack-frame growth). -/
@@ -576,7 +580,7 @@ theorem stepState_tailCall_frames_eq (m : SinterModule) (st st' : ExecState)
     (hslot : m.funcs[st.funcId.toNat].getSlot? st.pc.toNat = some (.tailCall calleeId aOff aCnt tokIn))
     (hstep : stepState m st = some (.next st')) :
     st'.frames = st.frames := by
-  unfold stepState at hstep
+  unfold stepState stepWith at hstep
   simp only [hf, hb, ↓reduceDIte, hslot] at hstep
   split at hstep
   · split at hstep
@@ -597,7 +601,7 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
   have heq : st'.arenas = st.arenas ∨
       (∃ (vid : UInt16) (hv : vid.toNat < st.arenas.size) (v' : ArenaView),
         v'.wf = true ∧ st'.arenas = st.arenas.set! vid.toNat v') := by
-    unfold stepState at hstep
+    unfold stepState stepWith at hstep
     by_cases hf : st.funcId.toNat < m.funcs.size
     · rw [dite_eq_left hf] at hstep
       by_cases hb : st.blkId.toNat < (m.funcs[st.funcId.toNat]).blocks.size

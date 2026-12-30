@@ -532,6 +532,8 @@ theorem parse_data (e : WasmDataSeg) (h : Fits e.offset ∧ Fits e.bytes.length)
 /-- The parser normalizes redundant width flags, immediates and type
     annotations. This grammar describes their canonical representatives. -/
 inductive Atomic : WasmInstr → Prop where
+  | threadFence : Atomic .threadFence
+  | thread64 (op : ThreadOp) (d : UInt32) : Atomic (.thread64 op d)
   | unreachable : Atomic .unreachable
   | nop : Atomic .nop
   | ret : Atomic .ret
@@ -663,6 +665,10 @@ theorem atomic_spec (i : WasmInstr) (h : Atomic i) : ParsesOne i := by
   all_goals
     refine ⟨?_, fun ts k acc r => ?_⟩
     · simp [instruction, loadCode, storeCode, fpBytes, fpEncoding, u32, unsigned]
+  case thread64 op d =>
+    cases op
+    case rmw op => cases op <;> simp [instruction, parseInstrSeq, ThreadOp.code, ThreadOp.ofCode?, parse_u32 _ _ d.toNat_lt]
+    all_goals simp [instruction, parseInstrSeq, ThreadOp.code, ThreadOp.ofCode?, parse_u32 _ _ d.toNat_lt]
   case table ds d hl hs hd =>
     have hv (s : Bytes) := parse_vec parseUleb32 u32 ds s hl (fun x hx r => parse_u32 x r (hs x hx))
     simp only [instruction,List.cons_append,List.append_assoc,parseInstrSeq,hv,parse_u32 _ _ hd]
@@ -736,19 +742,19 @@ theorem parse_sequence (ts : List WasmFuncType) (xs : List WasmInstr) (h : WireS
         parseInstrSeq,parse_bt,yes,neg]
       rw [ix k (by omega)]; simp
 
-theorem parse_locals (xs : List WasmTy) (h : xs.length ≤ 1024) (r : Bytes) :
+theorem parse_locals (xs : List WasmTy) (h : xs.length ≤ maxFunctionLocals) (r : Bytes) :
     parseVec parseLocalRun (vec localRun xs ++ r) = some (xs.map (fun x => (1,x)),r) := by
   let f (a : Nat × WasmTy) := localRun a.2
   have he : vec localRun xs = vec f (xs.map (fun x => (1,x))) := by
     simp [vec,List.flatMap_map,Function.comp_def,f]
   rw [he]
-  apply parse_vec _ _ _ _ (by simp; omega)
+  apply parse_vec _ _ _ _ (by unfold maxFunctionLocals at h; simp; omega)
   intro x hx rest
   obtain ⟨t,_,rfl⟩ := List.mem_map.mp hx
   cases t <;> rfl
 
 def BodyFits (fn : WasmFunc) :=
-  fn.locals.length ≤ 1024 ∧ WireSeq fn.body ∧
+  fn.locals.length ≤ maxFunctionLocals ∧ WireSeq fn.body ∧
   Fits (vec localRun fn.locals ++ instructions fn.body ++ [11]).length
 
 theorem parse_body (ts : List WasmFuncType) (fn : WasmFunc) (h : BodyFits fn) (r : Bytes) :
@@ -766,7 +772,7 @@ theorem parse_body (ts : List WasmFuncType) (fn : WasmFunc) (h : BodyFits fn) (r
       (instructions fn.body ++ [11]) = some (fn.body,false,[]) :=
     parse_sequence ts _ hb _ (by simp; omega) [] false []
   rw [codeBody,parseCodeBody,parse_frame _ _ hsize,List.append_assoc]
-  simp only [parse_locals _ hl, hc, Nat.zero_add, show ¬fn.locals.length > 1024 by omega,
+  simp only [parse_locals _ hl, hc, Nat.zero_add, show ¬fn.locals.length > maxFunctionLocals by omega,
     ↓reduceIte, he, hi]
 
 theorem parse_bodies (ts : List WasmFuncType) (fs : List WasmFunc) (acc : List WasmFunc)

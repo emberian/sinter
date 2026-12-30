@@ -68,7 +68,7 @@ theorem headerPriority :
     let next := Min.distances exitUse flow tree
     let w := (Min.plan exitUse flow tree 1 1).entry[1]!
     checkFuncWf #[exitUse] exitUse && next.loops.heads[1]! &&
-      next.outs[1]!.lookup 1 == some 100000 && w.lookup 3 == some 1 && (w.lookup 1).isNone :=
+      next.outs.get (exitUse.numRegs.toNat + 1) == some 100000 && Min.entryUse w 3 == some 1 && (Min.entryUse w 1).isNone :=
   by decide +kernel
 
 set_option maxRecDepth 65536 in
@@ -76,12 +76,17 @@ set_option maxRecDepth 65536 in
     at infinity, and a later read does not replace the first one. -/
 theorem tooth_distance_pages :
     let f := { idFn with numRegs := 257 }
-    let flow : TreeScan.Flow := {
-      bodies := #[[],[.mov .i64 1 256,.mov .i64 1 0,.mov .i64 1 256]]
-      params := #[[],[]], pred := #[[],[0]], succ := #[[1],[]]
-      ins := #[[],[0,2,256]], outs := #[[256,2,0],[]], used := #[], partners := #[] }
+    let pred := #[[],[0]]
+    let succ := #[[1],[]]
+    let rows := #[[],[SinterSlot.mov .i64 1 256,.mov .i64 1 0,.mov .i64 1 256]]
+    let empty := Sinter.Refine.BitSet.empty 5
+    let keys := ((empty.insert 256).insert 2).insert 0
+    let flow : TreeScan.FlowFlat :=
+      ⟨⟨TreeScan.buildTree pred succ,rows,#[#[],#[]],pred,succ,#[],#[],#[]⟩,5,by decide,
+        #[empty,keys],#[keys,empty]⟩
     let next := Min.distances f flow (TreeScan.dominators flow)
-    next.ins[1]! = [(0,1),(256,0)] ∧ next.outs[0]! = [(256,0),(0,1)] := by decide +kernel
+    next.ins.get 257 = some 1 ∧ next.ins.get 513 = some 0 ∧ next.ins.get 259 = none ∧
+      next.outs.get 256 = some 0 ∧ next.outs.get 0 = some 1 ∧ next.outs.get 2 = none := by decide +kernel
 
 /-- Low-pressure leaf function with spare `.i64` registers: pre-filter skips
     `TreeScan`/`Min` and `checkSsaSplit` hits the O(1) unchanged-function fast path. -/

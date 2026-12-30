@@ -227,9 +227,9 @@ def consumes (x : Nat) (t : UInt16) (width : Nat) (as : List AnfAtom) (p : Patte
 
 mutual
 def feeds (c : Config) (x : Nat) (t : UInt16) (width : Nat) : AnfExp → Bool
-  | .letVal y (.atom (.var z)) b =>
+  | .letVal y (.atom (.var z)) b _ =>
     if x == z then feeds c y t width b else x != y && feeds c x t width b
-  | .letVal y r b =>
+  | .letVal y r b _ =>
     let here := match r with
       | .directCall f as => c.keys.any fun (g,p) => g == f && consumes x t width as p
       | _ => false
@@ -287,11 +287,11 @@ def lower (c : Config) : Nat → Scope → AnfExp → Option AnfExp
       match ← arg s a with
       | .scalar n => if n < 0x8000000000000000 then visit s (if n != 0 then l else r) else none
       | .var x => return .ifScalar (.var x) (← visit s l) (← visit s r)
-    | .letVal x r body => do
+    | .letVal x r body rep => do
       match ← action c s (producer c x r body) r with
       | .forward rep => visit ((x,rep)::s) body
       | .emit rhs =>
-        if fresh s x then return .letVal x rhs (← visit ((x,.atom (.var x))::s) body)
+        if fresh s x then return .letVal x rhs (← visit ((x,.atom (.var x))::s) body) rep
         else none
     | .cases x as d => do
       match ← UnboxContify.get s x with
@@ -547,18 +547,18 @@ theorem arms_ok (ih : Blocks ds os fw n base c b) (hs : Valid s ρ σ)
         · simpa only [findMatchingPureAlt,h,Bool.false_eq_true,ite_false] using ht
 
 theorem let_read (i : Nat) (ds : Table) (ρ : PureEnv) (js : List PureJp)
-    (x : Nat) (r : AnfRhs) (body : AnfExp) :
-    evalPureExp (i+1) ds ρ js (.letVal x r body) =
+    (x : Nat) (r : AnfRhs) (body : AnfExp) (rep : SlotRep) :
+    evalPureExp (i+1) ds ρ js (.letVal x r body rep) =
       (evalPureRhs i ds ρ r).bind (fun v => evalPureExp i ds (ρ.bind x v) js body) := by
   rw [evalPureExp]
   cases evalPureRhs i ds ρ r <;> rfl
 
-theorem let_ok (calls : Edges ds os fw n base c)
+theorem let_ok {rep : SlotRep} (calls : Edges ds os fw n base c)
     (ih : Blocks ds os fw (n+1) (base+b+1) c b)
     (hs : Valid s ρ σ) (hj : Joins c js ks) {x r e out}
-    (h : lower c (b+1) s (.letVal x r e) = some out)
+    (h : lower c (b+1) s (.letVal x r e rep) = some out)
     (hf : Bound fw (n+1) (base+(b+1)+1) (i+1) (j+1)) :
-    Dir fw (evalPureExp (i+1) ds ρ js (.letVal x r e)) (evalPureExp (j+1) os σ ks out) := by
+    Dir fw (evalPureExp (i+1) ds ρ js (.letVal x r e rep)) (evalPureExp (j+1) os σ ks out) := by
   rw [lower] at h
   obtain ⟨a,ha,h⟩ := Option.bind_eq_some_iff.mp h
   have pred : Bound fw (n+1) (base+b+1) i j := by
@@ -743,13 +743,15 @@ theorem kept_succ (orig : Originals ds os fw n base) (prev : Kept ds os fw n bas
     intro ρ r hr
     cases r
     case directCall => exact call _ _ _ (of_decide_eq_true hr)
+    case dispatch => contradiction
+    case readResult => exact same _ _
     case applyN => contradiction
     all_goals rw [evalPureRhs,evalPureRhs]; exact same _ _
   intro ρ js e ok jp
   cases e <;> try simp only [closed,Bool.and_eq_true,decide_eq_true_eq] at ok
   case tailCall =>
     rw [TailModMonoid.tail,TailModMonoid.tail]; exact call _ _ _ ok
-  case letVal x r body =>
+  case letVal x r body rep =>
     rw [let_read,let_read]
     exact TailModMonoid.bind (rhs ρ r ok.1) _ _ (fun _ => ih _ js body ok.2 jp)
   case jp id ps jb body =>
@@ -849,7 +851,7 @@ def scrutinizes (x : Nat) : AnfExp → Bool
   | .cases y as d => x == y || tests x as ||
     match d with | some e => scrutinizes x e | none => false
   | .ifScalar a l r => atomTouchesVar x a || scrutinizes x l || scrutinizes x r
-  | .letVal y _ b => x != y && scrutinizes x b
+  | .letVal y _ b _ => x != y && scrutinizes x b
   | .jp _ ps e b => (!ps.contains x && scrutinizes x e) || scrutinizes x b
   | _ => false
 def tests (x : Nat) : List AnfAlt → Bool
@@ -858,7 +860,7 @@ def tests (x : Nat) : List AnfAlt → Bool
 end
 
 def forwarded (x : Nat) : AnfExp → Bool
-  | .letVal y _ b => x != y && forwarded x b
+  | .letVal y _ b _ => x != y && forwarded x b
   | .jmp _ as => as.any (atomTouchesVar x)
   | _ => false
 
@@ -886,7 +888,7 @@ mutual
 def scan (first : Nat) (env : Facts) : AnfExp → Scan
   | .tailCall f as => { calls := [(f,as.map (fact env))] }
   | .jmp k as => { jumps := [(k,as.map (fact env))] }
-  | .letVal x r e =>
+  | .letVal x r e _ =>
     let rest := scan first ((x,rhsHead env r)::env) e
     match r with
     | .directCall f as => { rest with calls := (f,as.map (fact env))::rest.calls }

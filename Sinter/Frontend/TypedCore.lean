@@ -204,9 +204,9 @@ namespace TypedCore
 /-- Only complete, unambiguous single-constructor layouts support kernel
 projection. Check both directions of the index even on a partial export. -/
 def structureCtor? (env : CompileEnv) (owner : KName) : Option KCtorVal := do
-  let iv ← env.findIndType? owner
+  let (iv,cs) ← (env.symbol owner).ind
   let [ctor] := iv.ctors | none
-  let [cv] := env.findCtorListForInd owner | none
+  let [cv] := cs.filter (·.induct == owner) | none
   guard (iv.name == owner && cv.induct == owner && cv.name == ctor &&
     cv.numParams == iv.numParams && cv.cidx == 0)
   return cv
@@ -450,13 +450,14 @@ def projectionSlot? (env : CompileEnv) (owner : KName) (i : Nat) (obj objTy : KE
   return slot env (← (fieldTypes cv)[i]?) t
 
 private def constType? (env : CompileEnv) (n : KName) (us : List KLevel) : Option KExpr := do
-  let (ps,t) ← match env.findDecl? n with
+  let info := env.symbol n
+  let (ps,t) ← match info.decl with
     | some (.defn _ ps t ..) | some (.opaqueDecl _ ps t ..) | some (.thm _ ps t ..)
     | some (.axiomDecl _ ps t) | some (.quotDecl _ ps t _) => some (ps,t)
     | _ =>
-      (env.findCtor? n).map (fun c => (c.levelParams,c.type)) <|>
-      (env.findRec? n).map (fun r => (r.levelParams,r.type)) <|>
-      (env.findIndType? n).map (fun i => (i.levelParams,i.type))
+      info.ctor.map (fun c => (c.levelParams,c.type)) <|>
+      info.recursor.map (fun r => (r.levelParams,r.type)) <|>
+      info.ind.map (fun (i,_) => (i.levelParams,i.type))
   return if us.isEmpty then t else t.instLevels (ps.zip us)
 
 /-- Synthesize source types on demand for a projection or indirect call.

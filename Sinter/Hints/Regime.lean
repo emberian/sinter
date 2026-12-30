@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.RcSound
 import Sinter.Backend.RegAlloc
-import Sinter.Runtime.IncineratorGc
+import Sinter.Cert.Satb
 
 /-! Executable performance contracts. A rejected request carries the
 offending binding, token, register or slot, and the source function. -/
@@ -256,19 +256,18 @@ def takeHole (fn : String) (s : Facts) (r : AnfVar) (n : Nat) :
   match s.holes.lookup r with
   | none => .error ⟨fn,.anf r,.missingToken⟩
   | some k =>
-    if k = n then .ok { s with holes := s.holes.filter (·.1 != r) }
+    if reuseFits k n then .ok { s with holes := s.holes.filter (·.1 != r) }
     else .error ⟨fn,.anf r,.badArity k n⟩
 
 theorem takeHole_size {fn : String} {s t : Facts} {r n : Nat}
-    (ok : takeHole fn s r n = .ok t) : s.holes.lookup r = some n ∧ t.holes.lookup r = none := by
+    (ok : takeHole fn s r n = .ok t) : (∃ k, s.holes.lookup r = some k ∧ reuseFits k n) ∧ t.holes.lookup r = none := by
   unfold takeHole at ok
   split at ok <;> try contradiction
   rename_i k found
   split at ok <;> try contradiction
   rename_i eq
-  subst k
   cases ok
-  refine ⟨found,?_⟩
+  refine ⟨⟨k,found,eq⟩,?_⟩
   suffices ∀ xs : List (Nat × Nat), (xs.filter (·.1 != r)).lookup r = none from this _
   intro xs
   induction xs with
@@ -288,10 +287,10 @@ theorem reuse_sound {fn : String} {s t : Facts} {r k : Nat}
     (bind : s.holes.lookup r = some k) (live : h.getCell a = .reuseHole k) :
     ∃ out, h.reuseOrAllocCtor (.hole a k) tag fields = .ok (a,out) ∧
       out.freshAllocs = h.freshAllocs ∧ out.reuseHits = h.reuseHits + 1 := by
-  have size := (takeHole_size ok).1
+  obtain ⟨_,size,fit⟩ := (takeHole_size ok).1
   rw [bind] at size
   cases size
-  simp [RcHeap.reuseOrAllocCtor, live, RcHeap.setCell]
+  simp [RcHeap.reuseOrAllocCtor, live, fit, RcHeap.setCell]
   split <;> simp
 
 def bindRhs (fn : String) (s : Facts) (dst : AnfVar) (rhs : AnfRhs) :
@@ -325,7 +324,7 @@ copy-on-write operations require separate summaries and fail closed here. -/
 mutual
 def walk (fn : String) (fbip : Bool) (s : Facts) : AnfExp → Except PerfViolation Unit
   | .ret _ => finish fn s
-  | .letVal dst rhs body => do
+  | .letVal dst rhs body _ => do
     let next ← bindRhs fn s dst rhs
     walk fn fbip next body
   | .dup x body =>
@@ -627,7 +626,10 @@ theorem tooth_spill :
       .error ⟨"guarded",.reg 0,.spill 0 (.spill 0)⟩ ∧
     allocate guarded [3] 10 = .error ⟨"guarded",.block 3,.invalidColdBlock 3⟩ :=
   by
-    refine ⟨rfl,?_,rfl⟩
+    refine ⟨?_,?_,rfl⟩
+    · have empty : (spills (linearScanAlloc guarded 10))[0]? = none := by decide +kernel
+      rw [checkMaxSpillsContract,empty]
+      exact ite_eq_left (by decide +kernel)
     have first : (spills (linearScanAlloc guarded 1))[0]? = some (0,.spill 0) := by decide +kernel
     rw [checkMaxSpillsContract,first]
     rfl
@@ -641,7 +643,17 @@ theorem tooth_spill128 :
     checkMaxSpillsContract v 1 plan = .ok () ∧
     checkMaxSpillsContract v 0 { plan with numSpill128 := 0 } =
       .error ⟨"vector",.reg 0,.spill 0 (.spill128 0)⟩ :=
-  ⟨rfl,rfl⟩
+  by
+    let v := SinterFunc.ofSlots "vector" 1 .v128 #[.v128,.tok] #[⟨0,1,0,1,1⟩]
+      #[.ret .v128 0 1] #[0]
+    let p := linearScanAlloc v 10 0
+    have empty : (spills p)[1]? = none := by unfold p v; decide +kernel
+    have first : (spills {p with numSpill128 := 0})[0]? = some (0,.spill128 0) := by
+      unfold p v; decide +kernel
+    constructor
+    · rw [checkMaxSpillsContract,empty]
+      exact ite_eq_left (by decide +kernel)
+    · rw [checkMaxSpillsContract,first]; rfl
 
 /-- #tooth A donor caller-save register already holding a value live across
     a hot call must not be swapped with a cold-crossing value. -/

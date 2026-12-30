@@ -281,7 +281,7 @@ theorem all_join_edges (ps : List AnfVar) (entries : List (List Bool))
   | some b => simpa [h] using both.2
 
 private def scalarFn : AnfFunDecl :=
-  {name := "zero", params := [], body := .ret (.scalar 0), layout := {scalarResult := true}}
+  {name := "zero", params := [], body := .ret (.scalar 0), signature := .scalars [] true}
 
 /-- #tooth Removing a fact on one back edge invalidates another
     parameter on the next round. No entry provides no evidence. -/
@@ -322,8 +322,8 @@ theorem counted_loop :
 private def divResult (op : AnfPrimOp) (x d : UInt64) : Option UInt64 := do
   let decl : AnfFunDecl := {
     name := "divide", params := [(0,.owned)]
-    layout := {wide := [0,1], wideResult := true}
-    body := .letVal 1 (.prim op (.var 0) (.scalar d)) (.ret (.var 1))}
+    signature := .words [0] true
+    body := .letVal 1 (.prim op (.var 0) (.scalar d)) (.ret (.var 1)) (.rawWord 64)}
   let f := lowerAnfDecl (Array.replicate 7 default) decl
   let m : SinterModule := {funcs := #[f], entryFunc := 0}
   guard (checkModuleWf m)
@@ -366,7 +366,7 @@ theorem bounds_witness :
     arrayResult 1 none = some 0 := by decide +kernel
 
 private def scalarCaller : AnfFunDecl := {
-  name := "caller", params := [(0,.owned)], layout := {scalarParams := [0], scalarResult := true}
+  name := "caller", params := [(0,.owned)], signature := .scalars [0] true
   body := .letVal 1 (.directCall 0 []) (.jp 3 [2] (.ret (.scalar 0)) (.jmp 3 [.var 1])) }
 
 private def calls (d : AnfFunDecl) (ds : List AnfFunDecl) : Option (List UInt16) := do
@@ -383,7 +383,7 @@ theorem signature_chain :
     let ds := [scalarFn,scalarCaller]
     let ordinary := perceusCompileDecl ds scalarCaller
     let native := perceusCompileDecl ds scalarCaller (eraseScalarRc := true)
-    let unknown := [{scalarFn with layout := {}},scalarCaller]
+    let unknown := [{scalarFn with signature := {}},scalarCaller]
     native.body = scalarCaller.body ∧
     calls ordinary ds = some [7] ∧ calls native ds = some [7] ∧
     (calls (perceusCompileDecl unknown scalarCaller (eraseScalarRc := true)) unknown).any
@@ -392,7 +392,7 @@ theorem signature_chain :
 
 private def comparison (op : AnfPrimOp) (keep : Bool) : Option Bool := do
   let f := lowerAnfDecl (Array.replicate 7 default) {
-    name := "branch", params := [(0,.owned)], layout := {wide := [0]}
+    name := "branch", params := [(0,.owned)], signature := .words [0]
     body := .letVal 1 (.prim op (.var 0) (.scalar 3))
       (.ifScalar (.var 1) (.ret (if keep then .var 1 else .scalar 1)) (.ret (.scalar 0))) }
   let slots ← f.decodeAllSlots
@@ -417,7 +417,7 @@ theorem canBorrowSlot_owner_live (ds : List AnfFunDecl) (arr x : AnfVar) (e : An
     (h : canBorrowSlot ds arr x e = true) :
     expMentionsVar arr e = true := by
   match e with
-  | .letVal v rhs body =>
+  | .letVal v rhs body _ =>
     unfold canBorrowSlot at h
     simp only [Bool.and_eq_true, bne_iff_ne] at h
     obtain ⟨⟨⟨⟨⟨hva, _⟩, _⟩, _⟩, _⟩, htail⟩ := h
@@ -467,11 +467,11 @@ theorem tooth_borrow_and_shadow_safety :
 theorem tooth_tailCall_linear_no_unmatched_dup :
     let callee : AnfFunDecl := { name := "g", params := [(0,.owned),(1,.borrowed)], body := .ret (.var 0) }
     let caller : AnfFunDecl :=
-      { name := "f", params := [(0,.owned)], layout := {scalarParams := [0]}
+      { name := "f", params := [(0,.owned)], signature := .scalars [0]
         body := .tailCall 0 [.var 0, .var 0] }
     let compiled := perceusCompileDecl [callee, caller] caller (eraseScalarRc := false)
     (match compiled.body with
-     | .dup 0 (.letVal _ (.directCall 0 [.var 0, .var 0]) (.drop 0 (.ret (.var _)))) => true
+     | .dup 0 (.letVal _ (.directCall 0 [.var 0, .var 0]) (.drop 0 (.ret (.var _))) _) => true
      | _ => false) = true := rfl
 
 end Sinter.Perceus.AnfLoopChecks

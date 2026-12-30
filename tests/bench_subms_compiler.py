@@ -86,6 +86,7 @@ def singles(binary, baseline, full, out, repeat):
 
 
 def verify(binary, out, jobs, names, flags, incremental):
+    flags = [*flags, "--target", "all"]
     expected = json.loads((corpus.SRC / "expected.json").read_text())
     def images():
         return {(name, ext): (out / name / ("libnative." + ext)).read_bytes()

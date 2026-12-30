@@ -92,12 +92,16 @@ expect 42 refs 17
 expect 8 refs 0
 expect 13 floatOps 20
 expect 103 floatOps 1
-"$cli" compile-olean "$out/Native.olean" --entry floatOps --out-dir "$out/both"
+"$cli" compile-olean "$out/Native.olean" --entry floatOps --target all --out-dir "$out/both"
 [[ -s $out/both/libsinter_out.so && -s $out/both/libsinter_out.dylib ]]
 for mode in --no-runtime --plugin; do
   if "$cli" compile-olean "$out/Native.olean" --entry floatOps "$mode" \
       --out-dir "$out/invalid" > "$out/narrow" 2>&1; then exit 1; fi
-  grep runtimeRequired "$out/narrow"
+  if [[ $mode == --plugin ]]; then
+    grep unsupportedABI "$out/narrow"
+  else
+    grep runtimeRequired "$out/narrow"
+  fi
 done
 expect 1 signBit 3
 expect 1 signBit 0
@@ -112,7 +116,13 @@ for entry in wideLists wideCapture; do
   "$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
     "$out/Native.olean" --entry "$entry" --allow-partial --exe -o "$out/$entry"
   expect 3 "$entry" 0
-  expect 1 "$entry" 3
+  # wideCapture adds k twice per step in its first fold. Only its
+  # second accumulator loses the top bit after an odd number of steps.
+  if [[ $entry == wideCapture ]]; then
+    expect 2 "$entry" 3
+  else
+    expect 1 "$entry" 3
+  fi
   expect 3 "$entry" 4
 done
 "$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
@@ -148,7 +158,7 @@ if [[ -n ${SINTER_EAGER:-} ]]; then
   { cat "$root/qsort.lean"; echo; cat "$root/entries/qsort.lean"; } > "$out/qsort.lean"
   LEAN_NUM_THREADS=2 lean -o "$out/qsort.olean" "$out/qsort.lean"
   prelude=$(LEAN_NUM_THREADS=2 lean --print-prefix)/lib/lean/Init/Prelude.olean
-  args=(compile-olean "$prelude" "$out/qsort.olean" --entry bench=bench --allow-partial --profile)
+  args=(compile-olean "$prelude" "$out/qsort.olean" --entry bench=bench --allow-partial --profile --target all)
   "$SINTER_EAGER" "${args[@]}" --out-dir "$out/eager"
   "$cli" "${args[@]}" --out-dir "$out/lazy"
   for ext in so dylib metadata; do

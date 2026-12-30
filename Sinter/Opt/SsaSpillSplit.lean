@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
 import Sinter.Opt.SsaSplitCheck
+import Sinter.Opt.AeGraphReplay
 
 /-! SSA renaming for MIN evictions. The register file is observable, so
 lowering reserves any extra names before the checked middle end. DCE
@@ -40,7 +41,7 @@ def reserve (f : SinterFunc) : SinterFunc := Id.run do
   let tys : Array ValTy := ⟨f.regTypes.toList ++ List.replicate room .i64⟩
   return { f with regTypes := tys, numRegs := tys.size.toUInt16 }
 
-private def spare (fn : SinterFunc) (flow : TreeScan.Flow) : List VReg := Id.run do
+private def spare (fn : SinterFunc) (flow : TreeScan.FlowFlat) : List VReg := Id.run do
   let mut taken := flow.used
   for b in List.range fn.blocks.size do
     for x in flow.params[b]! do taken := taken.set! x.toNat true
@@ -74,7 +75,7 @@ private def materialize (x : VReg) (pos weight : Nat) (state : Segment) (reload 
     else none
   | none => if reload then some fun d => .mov .i64 d src else none
 
-private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
+private def rewrite (fn : SinterFunc) (flow : TreeScan.FlowFlat) (plan : Min.Plan)
     (free : List VReg) : SinterFunc := Id.run do
   let weights := TreeScan.blockWeights plan.depth
   let mut available := free
@@ -91,7 +92,7 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
     for (s, i) in body.zipIdx do
       for r in fixed fn s do
         if r.toNat < locked.size then locked := locked.set! r.toNat (b,i)
-    for r in flow.outs[b]! do locked := locked.set! r.toNat (b,body.length)
+    locked := (flow.liveOut b).foldSetBits (fun a r => a.set! r.toNat (b,body.length)) locked
     let mut state : Segment := {}
     for (e, i) in (plan.steps[b]!).zip (List.range body.length) do
       let pinnedAt := fun (x : VReg) =>
@@ -140,20 +141,13 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
 /-- Split a literal at a call or a long gap, directly into the immediate
     field of its consumer. This works even at maximum SSA capacity. Entry
     literals are checked on every incoming edge by the split validator. -/
-private def rewriteObserved? (fn : SinterFunc) (bodies : Array (List SinterSlot)) : Option SinterFunc := Id.run do
+private def rewriteObserved? (fn : SinterFunc) (bodies : Array (List SinterSlot))
+    (ls : Min.Loops) : Option SinterFunc := Id.run do
   let mut rev : List SinterSlot := []
   let mut pos := 0
   -- Preserve all observation PCs. In loops even a one-instruction gap
   -- can justify replacing a register shift by a literal shift.
-  -- Only predecessor and successor edges contribute to loop weights.
-  -- Observed code never needs use propagation or interference sets.
-  let n := bodies.size
-  let succ := (bodies.toList.map (TreeScan.successors fn n)).toArray
-  let mut pred := Array.replicate n ([] : List Nat)
-  for (es,b) in succ.toList.zipIdx do
-    for t in es do pred := pred.modify t (b :: ·)
-  let flow : TreeScan.Flow := ⟨bodies, #[], pred, succ, #[], #[], #[], #[]⟩
-  let weights := TreeScan.blockWeights (Min.loops flow (TreeScan.dominators flow)).depth
+  let weights := TreeScan.blockWeights ls.depth
   let mut changed := false
   let mut entry : List (VReg × UInt64 × Nat) := []
   for (body, b) in bodies.toList.zipIdx do
@@ -179,21 +173,22 @@ private def rewriteObserved? (fn : SinterFunc) (bodies : Array (List SinterSlot)
   return some { g with argsSlab := fn.argsSlab }
 
 def rewriteObserved (fn : SinterFunc) (bodies : Array (List SinterSlot)) : SinterFunc :=
-  (rewriteObserved? fn bodies).getD fn
+  let flow := TreeScan.analyzeWithSlices fn bodies
+  (rewriteObserved? fn bodies (TreeScan.schedule flow).loops.get).getD fn
 
 end Split
 
-def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
+def ssaSpillSplitWith (fn : SinterFunc) (data : ReplayData) (k : Nat) : SinterFunc := Id.run do
   if fn.numOps < 3 then return fn
-  let some bodies := WfFast.slices fn fn.decodeAllSlots | return fn
+  let some bodies := data.slices | return fn
   let nr := fn.numRegs.toNat
   let nb := fn.blocks.size
   -- No observed rewrite can change a name. If there is no immediate
   -- candidate either, the answer is independent of register pressure.
   let observed := Split.observed fn bodies.toList.flatten
-  -- Immediate substitutions do not consume spare registers.
-  if observed then return Split.rewriteObserved fn bodies
-  let mut taken := ByteArray.mk (Array.replicate ((nr + 7) / 8) 0)
+  let candidate := if observed then Split.rewriteObserved? fn bodies data.points.schedule.get.loops.get else none
+  if observed && candidate.isNone then return fn
+  let mut taken := Dce.emptyBits nr
   let mut hasCall := false
   let mut hasConstBeforeCall := false
   let mut hasLongConst := false
@@ -224,16 +219,22 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
     else if fn.regTypes[i]? == some .i64 then
       freeRev := i.toUInt16 :: freeRev
   if freeRev.isEmpty then return fn
+  if let some g := candidate then return g
   let limit := if hasCall then min 4 k else k
   if !hasConstBeforeCall && !hasLongConst && gprUsed <= limit then return fn
-  let flow := TreeScan.analyzeWithSlices fn bodies
-  let tree := TreeScan.dominators flow
-  let plan := Min.plan fn flow tree k (min 4 k)
+  let flow := data.flow
+  let cfg := data.points.schedule.get
+  let plan := Min.planUsing cfg.loops.get fn flow cfg.tree k (min 4 k)
   return Split.rewrite fn flow plan freeRev.reverse
+
+def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc :=
+  ssaSpillSplitWith fn (replayData fn) k
 
 def checkedSplit (m : SinterModule) : SinterModule :=
   let n := { m with funcs := (m.funcs.toList.map fun f => ssaSpillSplit f).toArray }
-  if (m.funcs.toList.zip n.funcs.toList).any (fun (f,g) => !Dce.exactFuncEq f g) &&
+  -- The closed compiler witnesses normalize this guard in the kernel.
+  -- The strict checker compares both slabs in one linear list traversal.
+  if (m.funcs.toList.zip n.funcs.toList).any (fun (f,g) => !AeGraph.Strict.funcEq f g) &&
       checkSsaSplit m n then n else m
 
 theorem checkedSplit_eval (m : SinterModule) (args : List UInt64)

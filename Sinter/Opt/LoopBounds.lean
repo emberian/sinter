@@ -241,7 +241,7 @@ theorem fold_ok {s : SinterSlot} (h : post f (c.apply f) (c.holds f) p r a s)
 theorem same_info (h : f.argsSlab = g.argsSlab) (r : f.numRegs = g.numRegs)
     (b : f.blocks = g.blocks) : Info f g := by
   refine ⟨r,?_,by rw [b],?_,?_⟩
-  · funext x y; simp only [SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,h]
+  · funext x y; simp only [SinterFunc.getArgs, SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,h]
   · intro i x y; simp [b]
   · intro x y; simp [b]
 

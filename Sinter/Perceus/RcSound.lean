@@ -834,7 +834,7 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
       RcOwnershipInv h' ext (env.bindOwned dst (.ptr outAddr)) ∧
       ValRel h' (.ptr outAddr) (.ctor tag pfs) ∧
       (∀ w pw, ValRel h w pw → ValRel h' w pw) ∧
-      (∀ a, tok = .hole a fvals.length →
+      (∀ a k, tok = .hole a k → reuseFits k fvals.length →
         outAddr = a ∧ h'.freshAllocs = h.freshAllocs ∧ h'.reuseHits = h.reuseHits + 1) := by
   have henvMap : ∀ p, envRefs p (fvals.map (fun v => (0, v)) ++ env.owned) =
       listPtrRefs p fvals + envRefs p env.owned := by
@@ -865,7 +865,7 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
       .ctor (Nat.le_refl 1) (getCell_allocFresh_self h (.ctor tag fvals)) hfrel'
     exact ⟨res.1, res.2, rfl, hinv', houtRel,
       fun _ _ hr => hr.allocFresh_preserves h (.ctor tag fvals),
-      fun _ hno => nomatch hno⟩
+      fun _ _ hno => nomatch hno⟩
   | hole a k =>
     have hca : h.getCell a = .reuseHole k :=
       hinv.reuses_ok reuseVar a k (by simp)
@@ -874,9 +874,8 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
     unfold CellRcOk at haOk
     rw [hca] at haOk
     simp only [reuseRefs, beq_self_eq_true, ↓reduceIte, henvMap] at haOk
-    by_cases hkLen : k = fvals.length
-    · subst hkLen
-      let hSet := h.setCell a (.live 1 (.ctor tag fvals))
+    by_cases hkLen : reuseFits k fvals.length = true
+    · let hSet := h.setCell a (.live 1 (.ctor tag fvals))
       let h' : RcHeap := { hSet with reuseHits := hSet.reuseHits + 1 }
       have hgetEq : ∀ q, h'.getCell q = hSet.getCell q := fun _ => rfl
       have hszEq : h'.cells.size = h.cells.size := setCell_size h a _
@@ -892,7 +891,7 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
           (g := fun q => cellChildRefs p (h'.getCell q)) haLt
           (fun q _ hne => by rw [hgetEq, getCell_setCell_ne h hne.symm])
         rw [hca, hgetEq, getCell_setCell_self h haLt] at hupd
-        have hc0 : cellChildRefs p (.reuseHole fvals.length) = 0 := rfl
+        have hc0 : cellChildRefs p (.reuseHole k) = 0 := rfl
         have hc1 : cellChildRefs p (.live 1 (.ctor tag fvals)) = listPtrRefs p fvals := rfl
         rw [hc0, hc1] at hupd
         omega
@@ -930,14 +929,14 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
             rw [hgetEq]
             exact (getCell_setCell_ne h hneAq _).trans hprev
           borrowed_ok := hinv.borrowed_ok }
-      refine ⟨a, h', ?_, hinv', houtRel, hpresAll, fun a' hinj => ?_⟩
-      · simp [RcHeap.reuseOrAllocCtor, hca, h', hSet, hSetHits]
+      refine ⟨a, h', ?_, hinv', houtRel, hpresAll, fun a' _ hinj _ => ?_⟩
+      · simp [RcHeap.reuseOrAllocCtor, hca, h', hSet, hSetHits, hkLen]
       · injection hinj with haEq _
         subst haEq
         exact ⟨rfl, hSetAllocs, congrArg (· + 1) hSetHits⟩
-    · -- Size-class mismatch fallback (`k ≠ fvals.length`)
-      have hkNeF : (k == k && k == fvals.length) = false := by
-        simp [beq_eq_false_iff_ne.mpr hkLen]
+    · -- Size-class mismatch fallback
+      have hkNeF : (k == k && reuseFits k fvals.length) = false := by
+        simp [hkLen]
       let hFreed : RcHeap := { (h.setCell a .free) with freeCount := (h.setCell a .free).freeCount + 1 }
       have hfSz : hFreed.cells.size = h.cells.size := setCell_size h a .free
       have hfHeap : ∀ p, heapRefs hFreed p = heapRefs h p := by
@@ -983,7 +982,7 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
         .ctor (Nat.le_refl 1) (getCell_allocFresh_self hFreed (.ctor tag fvals)) hfrel'
       have hFreedFC : (h.setCell a .free).freeCount = h.freeCount := by
         unfold RcHeap.setCell; split <;> rfl
-      refine ⟨res.1, res.2, ?_, hinv', houtRel, hpresOut, fun _ hinj => ?_⟩
+      refine ⟨res.1, res.2, ?_, hinv', houtRel, hpresOut, fun _ _ hinj fit => ?_⟩
       · unfold RcHeap.reuseOrAllocCtor
         dsimp only
         rw [hca]
@@ -993,7 +992,8 @@ theorem reuseOrAllocCtor_sound {h : RcHeap} {ext : HeapAddr → Nat} {env : RcEn
         have heqFreed : { (h.setCell a .free) with freeCount := h.freeCount + 1 } = hFreed := by
           dsimp only [hFreed]; rw [hFreedFC]
         rw [heqFreed]
-      · injection hinj with _ hkEq; exact absurd hkEq hkLen
+      · injection hinj with _ hkEq
+        exact (hkLen (hkEq.symm ▸ fit)).elim
 
 /-! ## 5. Top Theorems (`reset_reuse_sound` & `perceus_rc_sound`) + Inhabited Multi-Step RBMap Witness -/
 
@@ -1104,7 +1104,7 @@ theorem rbMapInsert_perceus_zero_alloc_witness :
 
 /-- **Top Theorem 1 (`reset_reuse_sound`):**
     Composing Perceus `resetCtor` on an owned `k`-field boxed constructor `scrut ↦ .ptr a`
-    (denoting `PureVal.ctor tag pfs`) with `reuseOrAllocCtor` on any replacement `k`-field payload
+    (denoting `PureVal.ctor tag pfs`) with `reuseOrAllocCtor` on any fitting replacement payload
     `newVals` (denoting `newPfs`) under `RcOwnershipInv`:
     1. Never faults with `useAfterFree`, `zeroRefCount`, or `typeMismatch`,
     2. Produces `(.ptr outAddr, hOut)` denoting `PureVal.ctor tag' newPfs` (`ValRel`) while
@@ -1119,7 +1119,7 @@ theorem reset_reuse_sound {h : RcHeap} {ext : HeapAddr → Nat} {env1 : RcEnv}
     (hinv : RcOwnershipInv h ext { env1 with owned := (scrut, .ptr a) :: env1.owned })
     (hscrutRel : ValRel h (.ptr a) (.ctor tag pfs))
     (hlenDsts : fieldDsts.length = pfs.length)
-    (hlenNew : newPfs.length = pfs.length) :
+    (hlenNew : reuseFits pfs.length newPfs.length) :
     ∃ tok fvals h1,
       h.resetCtor (.ptr a) pfs.length = .ok (tok, fvals, h1) ∧
       RcOwnershipInv h1 ext ((env1.bindReuse reuseVar tok).bindOwnedMany fieldDsts fvals) ∧
@@ -1155,9 +1155,9 @@ theorem reset_reuse_sound {h : RcHeap} {ext : HeapAddr → Nat} {env1 : RcEnv}
   · obtain ⟨outAddr, hOut, hreuse, hinvOut, houtRel, hpresMid, huniqReuse⟩ :=
       reuseOrAllocCtor_sound (dst := outVar) hinvMid hnewRel
     refine ⟨outAddr, hOut, hreuse, hinvOut, houtRel, hpresMid, fun h1rc => ?_⟩
-    have htokEq : tok = .hole a newVals.length := by
-      rw [(huniq1 h1rc).1, ← hlenNew, hnewRel.length_eq]
-    exact huniqReuse a htokEq
+    apply huniqReuse a pfs.length (huniq1 h1rc).1
+    rw [hnewRel.length_eq]
+    exact hlenNew
 
 /-- Environment correspondence between a Perceus `RcEnv` (in heap `h`) and a pure functional
     `PureEnv`: every owned and borrowed variable in `env` denotes its pure counterpart in `penv`. -/

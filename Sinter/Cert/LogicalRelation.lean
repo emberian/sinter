@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.CompositionalLink
 import Sinter.Cert.HeapInjection
-import Sinter.Runtime.IncineratorGc
+import Sinter.Cert.Satb
 
 /-!
 # A logical interface to the Sinter heap
@@ -372,7 +372,7 @@ theorem sliceStore_isolated {m : SinterModule} {s t : ExecState}
       some (.sliceStore w dst vid idx val tok disp))
     (guest : 2 ≤ vid.toNat) (step : stepState m s = some (.next t)) :
     ∀ j, j < 2 → t.arenas[j]? = s.arenas[j]? := by
-  unfold stepState at step
+  unfold stepState stepWith at step
   simp only [hf, hb, ↓reduceDIte, slot] at step
   split at step
   · injection step with eq
@@ -388,7 +388,7 @@ theorem sliceLoad_isolated {m : SinterModule} {s t : ExecState}
     (slot : m.funcs[s.funcId.toNat].getSlot? s.pc.toNat =
       some (.sliceLoad w z dst vid idx tok disp))
     (step : stepState m s = some (.next t)) : t.arenas = s.arenas := by
-  unfold stepState at step
+  unfold stepState stepWith at step
   simp only [hf, hb, ↓reduceDIte, slot] at step
   split at step
   · split at step <;> (injection step with eq; injection eq with eq'; subst t; rfl)

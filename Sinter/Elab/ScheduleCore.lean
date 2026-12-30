@@ -68,13 +68,13 @@ theorem inferBorrows_preserves (m : AnfModule) (n : Nat) (xs : List PureVal) :
       · rfl
       · rw [ih]
         apply changeModes
-        · intro d; simp [List.map_map, Function.comp_def]
+        · intro d; simp [promoteOwned, List.map_map, Function.comp_def]
         · exact fun _ => rfl
   unfold inferBorrowsModule
   dsimp only
   rw [loop]
   apply changeModes
-  · intro d; simp [List.map_map, Function.comp_def]
+  · intro d; simp [promoteOwned, List.map_map, Function.comp_def]
   · exact fun _ => rfl
 
 inductive ScheduleStep where
@@ -122,7 +122,7 @@ inductive Site where
 
 mutual
 def sites : AnfExp → List Site
-  | .letVal x r b =>
+  | .letVal x r b _ =>
     let tail := sites b
     match r with
     | .ctorBox t fs => .box x t fs.length :: tail
@@ -232,13 +232,8 @@ def start (m : AnfModule) : Prepared m := ⟨m, fun _ _ => Iff.rfl⟩
 
 def prepare (s : Prepared src) : ScheduleStep → Except String (Prepared src)
   | .specialize l =>
-    match Perceus.Specialize.specialize? s.anf l with
-    | none => .ok s  -- no candidate within the given limits
-    | some (out,ws) =>
-      if h : Perceus.Specialize.checkAnfSpecialize s.anf out ws l then
-        .ok ⟨out, fun xs v => (s.same xs v).trans
-          (Perceus.Specialize.checkAnfSpecialize_sound _ _ _ _ h xs v)⟩
-      else .error "specialization trace rejected"
+    .ok ⟨Perceus.Specialize.optimizeAnf s.anf l, fun xs v =>
+      (s.same xs v).trans (Perceus.Specialize.optimizeAnf_sound _ _ _ _)⟩
   | .unboxContify =>
     .ok ⟨UnboxContify.unboxContify s.anf, fun xs v =>
       (s.same xs v).trans (UnboxContify.unboxContify_sound _ _ _)⟩
@@ -279,14 +274,10 @@ def rewrite (s : Lowered src) : Except String (Lowered src) :=
   else .error "strict AeGraph replay rejected (entry calls are outside the strict fragment)"
 
 def certify (s : Lowered src) : Except String (Image src) := do
-  let some (x,xw) := X64.emitModuleX64OfWf s.ir s.wf | throw "x86-64 emission failed"
-  let some (a,aw) := Arm64.emitModuleArm64OfWf s.ir s.wf | throw "ARM64 emission failed"
-  if hx : checkNativeModuleX64OfWf s.ir x xw s.wf then
-    if ha : checkNativeModuleArm64OfWf s.ir a aw s.wf then
-      return ⟨s,x,xw,a,aw,(checkNativeModuleX64OfWf_eq _ _ _ s.wf).symm.trans hx,
-        (checkNativeModuleArm64OfWf_eq _ _ _ s.wf).symm.trans ha⟩
-    else throw "ARM64 native replay rejected"
-  else throw "x86-64 native replay rejected"
+  let some ⟨(x,xw),hx⟩ := (X64.emitModuleX64OfWf s.ir s.wf).attach | throw "x86-64 emission failed"
+  let some ⟨(a,aw),ha⟩ := (Arm64.emitModuleArm64OfWf s.ir s.wf).attach | throw "ARM64 emission failed"
+  return ⟨s,x,xw,a,aw,X64.emitModuleX64_certified _ s.wf hx,
+    Arm64.emitModuleArm64_certified _ s.wf ha⟩
 
 inductive Stage (m : AnfModule) where
   | pureAnf (s : Prepared m)
