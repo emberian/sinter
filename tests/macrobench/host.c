@@ -26,6 +26,19 @@ static word stamp(clockid_t id) {
     return (word)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+// Linux process high water mark since exec, read outside the timed interval.
+static long peak_kib(void) {
+    FILE *status = fopen("/proc/self/status", "r");
+    if (!status) return 0;
+    char line[256];
+    long kib = 0;
+    while (fgets(line, sizeof line, status)) {
+        if (sscanf(line, "VmHWM: %ld", &kib) == 1) break;
+    }
+    fclose(status);
+    return kib;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     void *image = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -91,7 +104,9 @@ int main(int argc, char **argv) {
     cpu = stamp(CLOCK_THREAD_CPUTIME_ID) - cpu;
     t = stamp(CLOCK_MONOTONIC_RAW) - t;
     if (!(result & 1) || (heap && (heap[0] > heap[1] || heap[2]))) return 5;
-    printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
-           result >> 1, t, cpu, heap ? heap[0] : 0, heap ? heap[3] : 0);
+    long rss = peak_kib();
+    if (rss <= 0) return 8;
+    printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %ld\n",
+           result >> 1, t, cpu, heap ? heap[0] : 0, heap ? heap[3] : 0, heap ? heap[4] : 0, rss);
     return 0;
 }

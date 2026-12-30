@@ -15,7 +15,13 @@ CASES = {
     "iterators": (101, 100000), "treemap": (257, 50000),
     "rbtree_del": (1000, 100000), "nqueens": (8, 13),
     "knuth_bendix": (2, 150), "bdd_sat": (3, 6),
-    "selfhost_sinter_pass": (43, 10000)
+    "selfhost_sinter_pass": (43, 10000),
+    "ackermann_cps_mutual": (4, 8),
+    "rubik_ida_star": (12, 44),
+    "hamt_persistent_set": (2049, 100000),
+    "unification_hindley_milner": (5, 15),
+    "regexp_derivatives_brzozowski": (103, 100000),
+    "cellular_hashlife_quadtree": (2, 24),
 }
 # Unmeasured regression answers. Cross-compiler agreement on an error
 # sentinel (e.g. zero for an invalid witness) must never count as success.
@@ -28,7 +34,22 @@ EXPECTED = {
     "nqueens": (92, 73712),
     "knuth_bendix": (21, 79275),
     "bdd_sat": (531000528, 924000923),
-    "selfhost_sinter_pass": (625967421, 997015037)
+    "selfhost_sinter_pass": (625967421, 997015037),
+    "ackermann_cps_mutual": (125911213, 2045912525),
+    "rubik_ida_star": (12, 42),
+    "hamt_persistent_set": (565529709, 414731421),
+    "unification_hindley_milner": (669, 688125),
+    "regexp_derivatives_brzozowski": (43826273, 126010779),
+    "cellular_hashlife_quadtree": (3769009392, 2415050283),
+}
+# Preserve the original single-module build inputs for historical cases.
+# These new programs need executable Boolean or Option dictionary bodies.
+IMPORTS = {
+    "rubik_ida_star": ("Prelude",),
+    "hamt_persistent_set": ("Prelude",),
+    "unification_hindley_milner": ("Prelude", "GetElem", "Data/Option/Basic", "Control/Basic"),
+    "regexp_derivatives_brzozowski": ("Prelude",),
+    "cellular_hashlife_quadtree": ("Prelude",),
 }
 phase, dest, *names = sys.argv[1:]
 # The focused PAP regression is opt-in so historical suite totals stay comparable.
@@ -37,13 +58,14 @@ if "saturated_pap" in names:
     EXPECTED["saturated_pap"] = (5247, 5000350000)
 out = Path(dest).resolve()
 src = Path("tests/macrobench")
+sinterc = Path(os.getenv("SINTERC", ".lake/build/bin/sinterc"))
 runs = int(os.getenv("SAMPLES", "7"))
 if runs < 1:
     sys.exit("SAMPLES must be positive")
 
 
 def cmd(*args):
-    p = subprocess.run(args, capture_output=True, text=True)
+    p = subprocess.run(args, capture_output=True, text=True, timeout=180)
     if p.returncode or "PANIC" in p.stderr:
         raise RuntimeError(f"{args}: exit {p.returncode}\n{p.stdout[-2000:]}{p.stderr[-3000:]}")
     return p.stdout
@@ -69,7 +91,10 @@ def build(name):
     unit = src / (name + ".lean")
     obj, c = [out / (name + suffix) for suffix in (".olean", ".c")]
     native, ref = [library(name, k) for k in ("sinter", "leanc")]
-    record = dict(source=sha(unit), version=cmd(lean, "--version").strip())
+    init = prefix.parent / "lib/lean/Init"
+    imports = [init / (mod + ".olean") for mod in IMPORTS.get(name, ())]
+    record = dict(source=sha(unit), version=cmd(lean, "--version").strip(),
+                  sinterc=sha(sinterc), imports={str(p.relative_to(init)): sha(p) for p in imports})
     for label in ("olean", "sinter", "lean_c", "leanc", "reference", "native_total"):
         record[label] = []
     extra = ["--entry", "macro_input=newInput", "--entry", "macro_push=appendInput"] if name == "liasolver" else []
@@ -77,7 +102,7 @@ def build(name):
         for path in (obj, c, native, ref):
             path.unlink(missing_ok=True)
         a, _ = elapsed(lean, "-o", obj, unit)
-        b, log = elapsed(".lake/build/bin/sinterc", "compile-olean", obj, "--allow-partial",
+        b, log = elapsed(sinterc, "compile-olean", *imports, obj, "--allow-partial",
                          "--entry", "bench=bench", *extra, "--out-dir", out, "--name", name)
         if log.count("CERTIFIED ") != 2 or "NEEDED" in cmd("readelf", "-d", native):
             raise ValueError(log)
@@ -104,8 +129,9 @@ def invoke(name, which, n):
     init = "initialize_tests_macrobench_" + name.replace("_", "__")
     extra = [src / "ex-50-50-1.leq"] if name == "liasolver" else []
     raw = cmd(out / "host", library(name, which), "sinter" if which == "sinter" else init, str(n), *extra)
-    value, wall, cpu, arena, allocations = map(int, raw.split())
-    return dict(value=value, wall_ns=wall, cpu_ns=cpu, arena=arena, allocations=allocations)
+    value, wall, cpu, arena, allocations, reuses, rss = map(int, raw.split())
+    return dict(value=value, wall_ns=wall, cpu_ns=cpu, arena=arena,
+                allocations=allocations, reuses=reuses, peak_kib=rss)
 
 
 def execute(name):

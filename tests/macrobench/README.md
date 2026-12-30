@@ -17,6 +17,14 @@ runner, preserving their paths. The run phase uses the Lean shared runtime
 from the matching elan toolchain. Set `LEAN_SYSROOT` if it lives elsewhere.
 The runner runs no Lean compiler during that phase.
 
+With an existing compiler and host you can invoke the Python driver directly.
+Set `SINTERC` to override the default `.lake/build/bin/sinterc` and export
+`LEAN_SYSROOT` for the build. Rebuild the host after updating its output
+format. For direct runs set the Lean runtime search path as in the wrapper
+and use `ulimit -s unlimited` before invoking Python. The CPS stressor can
+use more than 200 MiB of stack. The build manifest identifies the compiler and extra Init modules
+by SHA-256. Historical workloads keep their original input lists.
+
 ## What the numbers mean
 
 Both compilers get the very same source, including the export declaration.
@@ -46,6 +54,11 @@ fixture, encoded as a sequence of signed integers using zigzag encoding.
   outside the interval. The driver records raw monotonic and thread CPU time,
   the arena bump offset and the allocation counter. The latter two are Sinter
   diagnostics, including fixture setup. Neither is a live heap measurement.
+  The host also reads the process VmHWM from procfs in KiB after timing
+  and the cumulative number of successful unique resets at heap offset
+  32. A reset provides a reusable shell. The counter includes shells that
+  are subsequently discarded. Allocation and reset fields apply only to
+  Sinter. The shared host reports zero placeholders for the reference.
 * An extra smaller input precedes the measured pairs. Backend order alternates.
   Every result must match the other compiler and a regression answer. The
   solver's answer is derived from the upstream expected assignment. The BDD
@@ -71,6 +84,12 @@ IO timing loops are replaced by local implementations and scalar digests.
 | 3 | knuth_bendix | Complete 150 presentations of a monoid with two involutions. Rename apart, unify with occurs check, generate overlaps, normalize and orient by lexicographic path order. Check a normal form and sum weighted rule counts. |
 | 3 | bdd_sat | Intern ROBDD nodes and memoize Apply on a seeded planted 13-variable 55-clause formula. Cross-check satisfiability with DPLL and refute 7 pigeons in 6 holes by unit propagation and branching. |
 | 4 | selfhost_sinter_pass | Compute dominators, check SSA uses and replay algebraic and congruence witnesses on 10,000 definitions. Check a separate DAG of 10,000 dependent declarations with conversion. Reject three deliberately invalid examples. |
+| 5 | ackermann_cps_mutual | Compute Ackermann (3,8), McCarthy 91 and mutually recursive Hofstadter values at 40 by passing continuations. |
+| 5 | rubik_ida_star | Solve a legal 44-move scramble of the 15-puzzle with Manhattan IDA*, incremental heuristic updates and inverse-move pruning. The optimum is 42. |
+| 5 | hamt_persistent_set | Build two 100,000-key compressed bitmap tries, materialize intersection and difference, check partitions and query roots retained every 1,024 inserts. |
+| 5 | unification_hindley_milner | Infer nested let-polymorphic terms with 15 type doublings, prune substitution paths, and reject self-application by occurs check. |
+| 5 | regexp_derivatives_brzozowski | Differentiate a Boolean regular expression on 100,000 symbols and fold nullable-prefix answers. The expression accepts words ending in 01 except those ending in 101. |
+| 5 | cellular_hashlife_quadtree | Advance 128×128 toroidal Life through 24 generations. Hash-cons four-way nodes and cache central-half transitions. The digest combines final population and pool size. |
 
 The solver uses a prime modulus to keep intermediates in signed 64-bit range.
 Failure to recover a verified integer assignment fails this fixture. The

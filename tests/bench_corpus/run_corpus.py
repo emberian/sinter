@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Build two native libraries per workload and compare fresh-process results."""
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -47,8 +48,27 @@ CASES = {
     "slop_non_tail_tree": ("naive", 7, 17),
 }
 
-# Keep the historical 24-case performance suite comparable. The frontend
-# regression uses exactly the same compiler, host and differential checks.
+REALWORLD = {
+    "std_hashmap_wordfreq": ("collections", 48, 3500),
+    "persistent_rope_undo": ("collections", 128, 6000),
+    "bplus_tree_mvcc": ("collections", 32, 600),
+    "utf8_json_dom_transform": ("language", 15, 1500),
+    "parsec_minilean_ast": ("language", 24, 650),
+    "regex_thompson_dfa": ("language", 8, 800),
+    "aho_corasick_multipattern": ("language", 32, 8000),
+    "bignat_millerrabin_crt": ("wide", 1, 8),
+    "bitvec256_keccak_merkle": ("wide", 4, 64),
+    "goldilocks_ntt_poly": ("wide", 1, 3),
+    "cdcl_vsids_lrat": ("engines", 4, 7),
+    "eqsat_egraph_rebuild": ("engines", 8, 150),
+    "dep_whnf_nbe_typecheck": ("engines", 5, 500),
+    "ssa_regalloc_liveness": ("engines", 3, 75),
+    "bvh_raytrace_f64": ("algorithms", 16, 128),
+    "myers_diff_patch": ("algorithms", 96, 3000),
+    "earley_ambiguous_cfg": ("algorithms", 6, 32),
+    "dag_bdd_memo_sharing": ("algorithms", 4, 40),
+}
+CASES.update(REALWORLD)
 DEFAULT_CASES = tuple(CASES)
 CASES["typed_frontend"] = ("frontend", 7, 131071)
 
@@ -92,13 +112,48 @@ def command(argv, cwd, timeout=120):
 
 def prepare(unit, work):
     parts = unit.read_text().split("\n-- Split module\n")
-    if len(parts) == 1:
-        (work / "Workload.lean").write_bytes(unit.read_bytes())
-        return ["Workload"]
-    kernel, driver = parts
-    (work / "Kernel.lean").write_text(kernel + "\n")
-    (work / "Workload.lean").write_text(kernel.splitlines()[0] + "\nimport Kernel\n" + driver)
-    return ["Kernel", "Workload"]
+    chains = {1: ["Workload"], 2: ["Kernel", "Workload"], 3: ["Core", "Engine", "Workload"]}
+    if len(parts) not in chains:
+        raise ValueError("expected one to three modules")
+    modules = chains[len(parts)]
+    for i, (mod, body) in enumerate(zip(modules, parts)):
+        if i:
+            body = parts[0].splitlines()[0] + "\nimport " + modules[i-1] + "\n" + body
+        (work / (mod + ".lean")).write_text(body if body.endswith("\n") else body + "\n")
+    return modules
+
+
+# Ask the pinned Lean for its actual dependency order, including implicit Init.
+# Resolve once per set of imports, outside both compilation timers.
+@lru_cache(maxsize=None)
+def closure(tools, out, roots):
+    helper = out / "CorpusImports.lean"
+    helper.write_text("""-- SPDX-License-Identifier: AGPL-3.0-only
+import Lean
+open Lean
+def main (args : List String) : IO Unit := do
+  initSearchPath (← findSysroot)
+  let env ← importModules (args.toArray.map fun s => { module := s.toName }) {}
+  for name in env.allImportedModuleNames do
+    IO.println (← findOLean name)
+""")
+    libdir = Path(command([tools / "lean", "--print-libdir"], out)[1]).resolve()
+    paths = command([tools / "lean", "--run", helper, *roots], out)[1].splitlines()
+    deps = [Path(p).resolve().relative_to(libdir) for p in paths]
+    if not deps or any(Path(*r.split(".")).with_suffix(".olean") not in deps for r in roots):
+        raise ValueError(f"incomplete import closure for {roots}")
+    return libdir, deps
+
+
+def dependencies(tools, work, modules):
+    roots = {"Init"}
+    for mod in modules:
+        source = (work / (mod + ".lean")).read_text()
+        roots.update(re.findall(r"(?m)^import +(Std(?:\.\w+)*)\b", source))
+    if work.name not in REALWORLD and roots == {"Init"}:
+        return tools.parent / "lib/lean", [
+            Path("Init", m + ".olean") for m in ("Prelude", *EXTRA_INIT.get(work.name, ()))]
+    return closure(tools, work.parent, tuple(sorted(roots)))
 
 
 def compile_one(backend, work, modules, tools, sinterc, record):
@@ -121,17 +176,23 @@ def compile_one(backend, work, modules, tools, sinterc, record):
         front += ms
         inputs.append(obj if native else output)
     if native:
-        init = tools.parent / "lib/lean/Init"
-        deps = ["Prelude", *EXTRA_INIT.get(work.name, ())]
-        record["init_modules"] = deps
-        args = [sinterc, "compile-olean", *(init / (m + ".olean") for m in deps),
+        libdir, deps = dependencies(tools, work, modules)
+        record["library_modules"] = [str(p) for p in deps]
+        record["init_modules"] = [str(p.with_suffix("").relative_to("Init"))
+                                  for p in deps if p.parts[0] == "Init"]
+        args = [sinterc, "compile-olean", *(libdir / p for p in deps),
                 *inputs, "--entry", "bench=bench",
                 "--allow-partial", "--name", "native", "--out-dir", "."]
     else:
         args = [tools / "leanc", "-O3", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC",
                 "-shared", *inputs, "-o", lib.name, "-Wl,--no-as-needed", "-lleanshared"]
     record["front_ms"].append(front)
-    post, log = command(args, work)
+    start = time.perf_counter_ns()
+    try:
+        post, log = command(args, work)
+    except (OSError, RuntimeError):
+        record["failed_post_ms"] = (time.perf_counter_ns() - start) / 1e6
+        raise
     record["post_ms"].append(post)
     record["total_ms"].append(front + post)
     record["log"] = log
@@ -192,6 +253,8 @@ def execute(name, work, row, samples, timeout):
         record.update(preflight=[], runs=[])
     _, small, full = CASES[name]
     expected = json.loads((SRC / "expected.json").read_text())[name]
+    if any(expected[str(n)] == "0000000000000000" for n in (small, full)):
+        raise ValueError("zero is reserved for failed workload checks")
     oracle = None
     for i, n in enumerate([small, full] + [full]*samples):
         preflight = i < 2
@@ -267,7 +330,7 @@ def markdown(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("names", nargs="*", help="workload stems (default all 24)")
+    parser.add_argument("names", nargs="*", help="workload stems (default all 42)")
     parser.add_argument("--phase", choices=("all", "build", "run"), default="all")
     parser.add_argument("--out", type=Path, default=ROOT / "build/bench_corpus")
     parser.add_argument("--sinterc", type=Path, help="use an existing compiler instead of building it")
