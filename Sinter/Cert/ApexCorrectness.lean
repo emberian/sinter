@@ -3,21 +3,19 @@ import Sinter.Cert.ApexBuild
 import Sinter.Cert.X64IsaProofs
 import Sinter.Cert.Arm64IsaProofs
 import Sinter.Object.Elf64IsaProofs
-import ZellicX86.Spec.MemoryEval
+import Sinter.Cert.QuietOracle
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.RcSound
 import Sinter.Cert.EmitCorrect
 import Sinter.Cert.IsaSimulation
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
-import Sinter.Opt.AeGraph
 import Sinter.Ui.ComputeRaster
 import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.WasmCfgSim
 import Sinter.Perceus.CheckPerceusSim
 import Sinter.Perceus.LowerSsaSim
 import Sinter.Perceus.TaggedWord
-import Sinter.Opt.AeGraphValSound
 
 /-!
 # End-to-end certificates
@@ -38,7 +36,7 @@ set_option autoImplicit false
 set_option Elab.async false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend Sinter.Frontend Sinter.Perceus Sinter.Object
-open Sinter.Vat Sinter.Ui Sinter.Opt.AeGraph
+open Sinter.Vat Sinter.Ui
 open CertifiedDualIsaArtifact
 
 private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
@@ -133,7 +131,9 @@ private theorem darwinAuditOfCheck (name : String) (exports : List MachOExport) 
 
 /-- All fields refer to the very same pair of emitted buffers and side tables. -/
 structure NativeCertificate (a : CertifiedDualIsaArtifact) : Prop where
-  lowered : lowerAnfToSinterModule a.rc = a.ir
+  lowered : checkedMiddleEnd (Tmc.lower a.rc #[]) = a.ir
+  outcomes : ∀ args mem o, (∃ k, evalModule k a.ir args mem = some o) ↔
+    ∃ k, evalModule k (Tmc.lower a.rc #[]) args mem = some o
   wf : checkModuleWf a.ir = true
   bounded : ∀ fn ∈ a.ir.funcs.toList, checkObserveBounded fn = true
   xEmit : X64.emitModuleX64 a.ir = some (a.x64Code, a.x64Witness)
@@ -202,7 +202,7 @@ theorem package_sound (bin : ByteArray) (entry : KName)
       have cy := Arm64.emitModuleArm64_sound hy
       obtain ⟨hw, sz, alloc, obs, keep⟩ := checkNativeModuleX64_sound _ _ _ cx
       obtain ⟨_, n, align, safe, table, _⟩ := checkNativeModuleArm64_sound _ _ _ cy
-      exact ⟨rfl, hw, slackOfWf hw, hx, hy, cx, cy, sz, alloc, obs, n, align, safe, table,
+      exact ⟨rfl, checkedMiddleEnd_eval _, hw, slackOfWf hw, hx, hy, cx, cy, sz, alloc, obs, n, align, safe, table,
         keep, rfl, ⟨elf, elfAuditOfCheck _ _ elf⟩, rfl, ⟨darwin, darwinAuditOfCheck _ _ _ darwin⟩⟩
     · cases ok
   · cases ok
@@ -287,7 +287,7 @@ structure AccessTrace where
 
 namespace AccessTrace
 
-def ir (t : AccessTrace) := (optimizeAeGraph t.src).1
+def ir (t : AccessTrace) := checkedMiddleEnd t.src
 def fn (t : AccessTrace) := t.ir.funcs[t.atLoad.funcId.toNat]!
 def view (t : AccessTrace) := t.atLoad.arenas[t.viewId.toNat]!
 def idx (t : AccessTrace) := t.atLoad.regs[t.indexReg.toNat]!
@@ -305,7 +305,7 @@ def shapeExec (t : AccessTrace) :=
 
 open ZellicX86 in
 structure Ready (t : AccessTrace) : Prop where
-  rewrite : checkAeRewrite t.src t.ir (optimizeAeGraph t.src).2 = true
+  source : checkModuleWf t.src = true
   arenas : ∀ i (h : i < t.before.arenas.size), t.before.arenas[i].wf = true
   step : stepState t.ir t.before = some (.next t.atLoad)
   viewBound : t.viewId.toNat < t.atLoad.arenas.size
@@ -431,45 +431,6 @@ def profile : ZellicX86.Profile :=
     }
   }
 
-def quiet : ZellicX86.Oracle := fun _ r =>
-  match r with
-  | .undefined w => BitVec.zero w
-  | .pick _ => ⟨0, Nat.zero_lt_succ _⟩
-  | .between _ => ⟨[], fun _ h => nomatch h⟩
-  | .read _ _ => .data [] (Nat.zero_le _)
-  | .readFail _ _ => none
-  | .write _ _ => .wrote 0 (Nat.zero_le _)
-  | .writeRefused _ => none
-  | .writeFault _ _ _ => .wrote 0 (Nat.zero_le _)
-  | .fileAttrs _ => { noexec := false, append := false, swap := false, writeSealed := false }
-  | .place _ => 0#64
-  | .memFail _ => none
-  | .growFail _ => false
-  | .hugeFail _ => false
-  | .dataLimitIgnored => false
-  | .tsc => 0#64
-  | .xinuse req => ⟨req, by simp⟩
-  | .randomCount _ => .ok ⟨0, Nat.zero_lt_succ _⟩
-  | .randomBytes k => ⟨List.replicate k 0, List.length_replicate⟩
-  | .readlink .. => .target []
-  | .stat _ => .error ⟨1, by omega⟩
-  | .openAt .. => .error ⟨1, by omega⟩
-  | .seekPast .. => false
-  | .seek .. => .ok ⟨0, by decide⟩
-  | .ioctlGet _ _ _ => .error ⟨1, by omega⟩
-  | .close _ => none
-  | .fdGrow _ => .error ⟨1, by omega⟩
-  | .fcntl .. => none
-  | .positional .. => false
-  | .resumeIds _ => ⟨(0#32, 0#32, 0#32), ⟨by simp; omega, by simp; omega⟩⟩
-  | .setRlimit .. => none
-  | .queued _ => false
-  | .initPkru => ⟨0#32, by decide⟩
-  | .clock _ => { sec := 0#64, nsec := ⟨0, by decide⟩ }
-  | .rtcAlarm => false
-  | .timezone => 0#64
-  | .cpuNode _ => ⟨(0#32, 0#32), by simp; omega⟩
-
 /-- Load the object index at (48 + 8) & 31 = 24. The second load is
     redundant. After the call a fresh guard is required for token 7. -/
 def main : SinterFunc :=
@@ -493,7 +454,7 @@ def trace : AccessTrace :=
     dag := sampleShapeDag, summaries := #[.mayMutateShapes]
     call := fun _ args h => some (args.head?.getD 0 + 1, h)
     heap := #[{ shapeId := 2, slots := #[40,60] }]
-    profile, x := state, oracle := quiet
+    profile, x := state, oracle := quietOracle
     arm := w (.GPR 13) 56 (w (.GPR 14) 31 arm) }
 
 set_option maxRecDepth 65536 in
@@ -530,21 +491,26 @@ theorem tooth_emitted_memory_mask :
 end MaskExample
 
 private theorem optimizeQuantities (m : SinterModule) :
-    AccessTrace.quantities (optimizeAeGraph m).1 = AccessTrace.quantities m := by
-  simp only [AccessTrace.quantities, optimizeAeGraph, List.toList_toArray, List.map_map]
-  apply List.map_congr_left
-  intro f _
-  simp only [Function.comp_apply, optimizeFuncAeWith_regTypes]
+    AccessTrace.quantities (checkedMiddleEnd m) = AccessTrace.quantities m := by
+  have types (f : SinterFunc) :
+      (Opt.Dce.published (Core.RegionLower.lower f)).regTypes = f.regTypes := by
+    have A := Core.RegionLower.header ((Core.RegionLower.cases_lower f).imp Eq.symm id)
+    exact (Opt.Dce.published_signature _).2.2.trans A.types.symm
+  simp only [AccessTrace.quantities,checkedMiddleEnd,checkedMiddleEndFrom,
+    Core.RegionLower.middle,Core.RegionLower.lowerFrom,Opt.mapFrom,
+    List.take_zero,List.drop_zero,List.nil_append,List.toList_toArray,List.map_map,
+    Function.comp_def,types]
 
 /-- Spatial safety of the concrete AND steps, preservation of all register
     quantities, and shape safety of the actual optimized instruction suffix. -/
 theorem apex_in_process_spatial_sfi_and_linear_shape_safety (t : AccessTrace) (h : t.Ready) :
     t.Safe := by
-  obtain ⟨src, opt, _, _, preserves⟩ := checkAeRewrite_sound _ _ _ h.rewrite
+  have src := h.source
+  have opt := checkedMiddleEndFrom_wf 0 src
   have viewWf : t.view.wf = true := by
     unfold AccessTrace.view
     rw [getElem!_pos t.atLoad.arenas _ h.viewBound]
-    exact preserves _ _ h.arenas h.step _ h.viewBound
+    exact stepState_preserves_arenas_wf _ _ _ h.arenas h.step _ h.viewBound
   have bound := ArenaView.maskedOff_in_bounds t.view viewWf t.idx t.displacement t.width
   obtain ⟨x', k, hx, pc, ax, _⟩ :=
     X64.step_x64_and64_rax_mem_r15 t.profile t.x t.oracle 0 h.tf h.ac
@@ -568,7 +534,7 @@ theorem apex_in_process_spatial_sfi_and_linear_shape_safety (t : AccessTrace) (h
 open MaskExample in
 set_option maxRecDepth 65536 in
 theorem apex_spatial_trace_inhabited :
-    trace.Ready ∧ trace.Safe ∧ trace.fn.getSlot? 2 = some (.mov .i64 3 2) ∧
+    trace.Ready ∧ trace.Safe ∧ trace.fn.getSlot? 2 = some (.sliceLoad .w64 true 3 0 0 1 8) ∧
     (match trace.shapeExec with
      | .ok regs _ heap => regs[10]! == 101 && heap[0]!.slots[1]! == 101
      | _ => false) = true :=
@@ -1060,6 +1026,56 @@ theorem apex_multivat_frame_inhabited :
   exact ⟨ready, proof, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide +kernel, rfl,
     (proof.chrome 0 (by decide) (by decide)).1⟩
 
+/-- The load path only needs a well-formed source. A successful run
+still finishes within its original fuel budget. The reverse implication
+allows dead operations to consume extra source fuel. -/
+theorem apex_native_middle_all_inputs {m : SinterModule} (start : Nat)
+    (wf : checkModuleWf m = true) :
+    let n := checkedMiddleEndFrom start m
+    checkModuleWf n = true ∧
+    ∀ args mem o, (∀ k, evalModule k m args mem = some o → evalModule k n args mem = some o) ∧
+      ((∃ k, evalModule k n args mem = some o) ↔ ∃ k, evalModule k m args mem = some o) :=
+  ⟨checkedMiddleEndFrom_wf start wf,fun args mem o =>
+    ⟨fun _ h => Core.RegionLower.middle_forward start h,checkedMiddleEndFrom_eval start m args mem o⟩⟩
+
+/-- The executable frontend compacts procedures with calls at construction
+time, then specializes and compacts leaves after linking. Starting at the
+scheduled graph, both compactions preserve the complete result for every
+input, even if an unreachable block is malformed. -/
+theorem apex_native_compaction_all_inputs (m : SinterModule) (start : Nat)
+    (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
+    let before := Opt.mapFrom start Core.buildNative m
+    let prepared := Opt.mapFrom start Core.prepareNative m
+    (∃ k, evalModule k (checkedMiddleEndFrom start prepared) args mem = some o) ↔
+      (∃ k, evalModule k before args mem = some o) := by
+  dsimp only
+  rw [checkedMiddleEndFrom_eval]
+  apply Iff.symm
+  apply Opt.dcePairs_evalModule
+  refine ⟨rfl, by rw [Opt.mapFrom_size,Opt.mapFrom_size], ?_⟩
+  intro i hi hj
+  have hm : i < m.funcs.size := by rwa [Opt.mapFrom_size] at hi
+  rw [Opt.mapFrom_get _ _ _ i hm hi,Opt.mapFrom_get _ _ _ i hm hj]
+  have same (f : SinterFunc) : Opt.Dce.checkFn f f = true :=
+    Bool.or_eq_true_iff.mpr (.inl (Opt.Dce.exactFuncEq_refl f))
+  split
+  · exact same _
+  · unfold Core.prepareNative Opt.Dce.beforePublish
+    split
+    · exact same _
+    · exact Opt.Dce.checkFn_compact _
+
+/-- The binary frontend is the CLI's parser and lowerer. The witness
+for Tier 2 is chosen once for the entire space of arguments and memories. -/
+theorem apex_wasm_binary_all_inputs {raw : ByteArray} {entry : String} {src : SinterModule}
+    (ok : Wasm.compileWasmBinary raw entry = some src) :
+    ∃ dst, Wasm.compileWasmBinaryTier2 raw entry = some dst ∧ checkModuleWf dst = true ∧
+      ∀ args mem o, (∀ k, evalModule k src args mem = some o → evalModule k dst args mem = some o) ∧
+        ((∃ k, evalModule k dst args mem = some o) ↔ ∃ k, evalModule k src args mem = some o) := by
+  obtain ⟨wm,_,lower⟩ := Option.bind_eq_some_iff.mp ok
+  exact ⟨checkedMiddleEnd src,by rw [Wasm.compileWasmBinaryTier2,ok]; rfl,
+    apex_native_middle_all_inputs 0 (Wasm.compileWasm_wf wm entry src lower).2⟩
+
 /-! ## Input-quantified certificates
 
 The CIC compiler and the general kernel frontend have different erasers.
@@ -1082,11 +1098,11 @@ structure Program where
 def Program.pureAnf (p : Program) := (Frontend.Specialize.compileAnf p.raw p.limits).1
 def Program.rc (p : Program) := (Frontend.Specialize.compileAnf p.raw p.limits).2
 def Program.ssa (p : Program) := Tmc.lower p.rc #[]
-def Program.tier2 (p : Program) := (optimizeAeGraph p.ssa).1
+def Program.tier2 (p : Program) := checkedMiddleEnd p.ssa
 
 def Program.check (p : Program) : Bool :=
   checkPerceusModule p.pureAnf p.rc &&
-  checkAeRewriteStrict p.ssa p.tier2 (optimizeAeGraph p.ssa).2
+  checkModuleWf p.ssa
 
 structure Ready (p : Program) (I : LowerSsaSim.Invariant) (budget : Nat) : Prop where
   erased : eraseCicToAnf p.env p.mask p.entry = .ok p.raw
@@ -1159,7 +1175,7 @@ theorem apex_functional_pipeline_forall_inputs_sound
   cases rel
   obtain ⟨k,pureRun⟩ := (Frontend.Specialize.compileAnf_pure_sound p.raw p.limits _ _).mp ⟨n,raw⟩
   change evalPureModule k p.pureAnf _ = _ at pureRun
-  obtain ⟨rcOk,aeOk⟩ := Bool.and_eq_true_iff.mp cert.checked
+  have rcOk := (Bool.and_eq_true_iff.mp cert.checked).1
   obtain ⟨_,heap,bound,stable,values,exactHeap⟩ := checkPerceusModule_sound rcOk pureRun
   cases values
   refine ⟨n,k,heap,bound,raw,pureRun,stable,exactHeap,exactHeap.ownership,
@@ -1167,7 +1183,7 @@ theorem apex_functional_pipeline_forall_inputs_sound
   intro steps enough
   obtain ⟨snaps,lowered⟩ :=
     LowerSsaSim.anf_to_machssa_cfg_simulates cert.cfg args small pureRun enough
-  exact ⟨snaps,lowered,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ aeOk).trans lowered⟩
+  exact ⟨snaps,lowered,Core.RegionLower.middle_forward 0 lowered⟩
 
 open CicErasureSim CheckPerceusSim in
 /-- Both byte partitions follow from successful emission for the same
@@ -1202,7 +1218,7 @@ theorem apex_zero_tcb_lean_to_native_pipeline_sound
   obtain ⟨_,after,_,_,_,_,_,_,_,_,ssa⟩ := result
   obtain ⟨_,_,optimized⟩ := ssa (after * budget) (Nat.le_refl _)
   exact IsaSimulation.arm64_of_emission arm frag frame optimized
-/-! The structured Wasm path uses the exact output of the strict rewrite as
+/-! The structured Wasm path uses the native middle-end output as
     input to both emitters. The native conclusion concerns byte partitions,
     host packaging and the standalone image checks. -/
 namespace WasmPipeline
@@ -1244,20 +1260,17 @@ theorem apex_wasm_aegraph_forall_inputs_sound {q : Code} {arity : Nat} {a : Wasm
   unfold WasmPipeline.compile at ok
   obtain ⟨f,hf,ok⟩ := Option.bind_eq_some_iff.mp ok
   dsimp only at ok
+  obtain ⟨⟨x,wx⟩,hx,ok⟩ := Option.bind_eq_some_iff.mp ok
+  obtain ⟨⟨y,wy⟩,hy,ok⟩ := Option.bind_eq_some_iff.mp ok
+  dsimp only at ok
   split at ok
   case isFalse => cases ok
-  next ae =>
-    obtain ⟨⟨x,wx⟩,hx,ok⟩ := Option.bind_eq_some_iff.mp ok
-    obtain ⟨⟨y,wy⟩,hy,ok⟩ := Option.bind_eq_some_iff.mp ok
-    dsimp only at ok
-    split at ok
-    case isFalse => cases ok
-    next valid =>
-      cases ok
-      refine ⟨WasmPipeline.link hx hy valid,?_⟩
-      intro args mem len
-      have sim := structuredWasm_to_machSsa_eval_sound q f args mem (len.symm ▸ hf)
-      exact ⟨sim.1,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ ae).trans sim.2⟩
+  next valid =>
+    cases ok
+    refine ⟨WasmPipeline.link hx hy valid,?_⟩
+    intro args mem len
+    have sim := structuredWasm_to_machSsa_eval_sound q f args mem (len.symm ▸ hf)
+    exact ⟨sim.1,Core.RegionLower.middle_forward 0 sim.2⟩
 
 namespace Functional.Twice
 open LowerSsaSim
@@ -1302,7 +1315,7 @@ theorem facts :
     checkSlice prog.ssa ⟨0,0,0⟩ (.observePt 100 1 :: code) ⟨0,0,3⟩ = true ∧
     checkSlice prog.ssa ⟨0,0,3⟩ [.ret .i64 3 1] ⟨0,0,4⟩ = true ∧
     validate 4 code (.ret 3) sum = true := by
-  unfold Program.check Program.tier2 Program.ssa
+  unfold Program.check Program.ssa
   rw [stages.1, stages.2]
   decide +kernel
 

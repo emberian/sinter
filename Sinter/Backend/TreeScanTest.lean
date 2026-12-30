@@ -1,7 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.EvalFast
 import Sinter.Cert.CheckNative
-import Sinter.Opt.SsaSpillSplit
 import Sinter.Refine.Checks
 
 set_option autoImplicit false
@@ -58,8 +57,7 @@ theorem stackDiamond :
     p.numSpills == 2 && checkAllocNonAliasing diamond p 0 &&
       (List.range 8).all fun i => p.locOf (8+i).toUInt16 == .spill 0 := by decide +kernel
 
--- The first add raises pressure to three. The weighted plan spills
--- the first sum and assigns its reload a fresh register.
+-- Pressure above two registers forces a spill in this straight line.
 private def peak := SinterFunc.ofSlots "peak" 2 .i64
   #[.i64,.i64,.tok,.i64,.i64,.i64,.i64,.i64] #[⟨0,4,0,2,2⟩]
   #[.aluImm .add64 3 0 1, .alu .add64 4 3 0, .alu .add64 5 4 1,
@@ -70,14 +68,11 @@ private def inGpr : RegLoc → Bool
   | _ => false
 
 set_option maxRecDepth 131072 in
-theorem splitAcrossPeak :
-    let f := ssaSpillSplit peak 2
-    let p := linearScanAlloc f 2
+theorem spillAcrossPeak :
+    let p := linearScanAlloc peak 2
     let m : SinterModule := { funcs := #[peak], entryFunc := 0 }
-    let n := { m with funcs := #[f] }
-    checkSsaSplit m n && checkAllocNonAliasing f p 2 &&
-      f.numOps == 6 && inGpr (p.locOf 1) && p.locOf 3 == .spill 0 && inGpr (p.locOf 6) && inGpr (p.locOf 7) &&
-      match evalModule 6 n [19,3] #[] with
+    checkAllocNonAliasing peak p 2 && p.numSpills > 0 &&
+      match evalModule 4 m [19,3] #[] with
       | some (.returned v _ _) => v == 42
       | _ => false := by
     rw [evalModule_eq_indexed]

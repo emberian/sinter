@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
--- Standalone extraction of the pure fragments of Sinter.Opt.AeGraph,
+-- Standalone workload with forward dominance, scalar value numbering,
 -- Sinter.Frontend.LeanExpr and Sinter.Frontend.CicErasureSim.
 -- Specialize registers and universe levels to Nat, omit binder names,
 -- and use topological declaration IDs for the closed input DAG.
 namespace Pass
 
--- Forward immediate dominators from AeGraph.domIntersect/reachesDom.
+-- Forward immediate dominators.
 -- The predecessor indices here are checked in topological order, so the
 -- first intersection is final and there is no back-edge refinement.
 partial def domIntersect (idom : Array Nat) (fuel a b : Nat) : Nat :=
@@ -99,7 +99,7 @@ def isConst (slots : Array Slot) (x n : Nat) : Bool :=
   | .const64 v => decide (v = n)
   | _ => false
 
--- AeGraph algebraic rule and pure-GVN replay for scalar values. No memory
+-- Algebraic rule and pure-GVN replay for scalar values. No memory
 -- or token effects are admitted. The witness cannot select a sibling.
 def replayAlg (slots : Array Slot) (src dst : Slot) (rule : Rule) : Bool :=
   match rule,src,dst with

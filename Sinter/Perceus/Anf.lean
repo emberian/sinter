@@ -4,7 +4,7 @@ import Sinter.Perceus.BigNatLayout
 import Sinter.Perceus.Ref
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
-import Sinter.Opt.IfConvert
+import Sinter.Ir.WfFast
 import Sinter.Perceus.ByteLayout
 import Sinter.Perceus.ReturnABI
 
@@ -1473,6 +1473,45 @@ def prependDrops (xs : List AnfVar) (e : AnfExp) : AnfExp :=
   xs.foldr AnfExp.drop e
 
 mutual
+/-- A lexical jump includes one inside a nested join, unless the nested
+    declaration binds the target itself. Ignore value arguments here. -/
+private def jumpsTo (j : Nat) : AnfExp → Bool
+  | .jmp k _ => k == j
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => jumpsTo j b
+  | .cases _ as d => armsJumpTo j as || (match d with | some b => jumpsTo j b | none => false)
+  | .ifScalar _ t f => jumpsTo j t || jumpsTo j f
+  | .jp k _ jb b => k != j && (jumpsTo j jb || jumpsTo j b)
+  | .ret _ | .tailCall .. => false
+
+private def armsJumpTo (j : Nat) : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => jumpsTo j b || armsJumpTo j as
+end
+
+mutual
+/-- A reuse token can wait for a join only if every returning path
+    enters it. Nested loop edges may stay inside the region, but no
+    return, tail call or jump to an unrelated outer target may escape. -/
+private def routesTo (targets : List Nat) : AnfExp → Bool
+  | .jmp j _ => targets.contains j
+  | .letVal _ _ b _ => routesTo targets b
+  | .ifScalar _ t f => routesTo targets t && routesTo targets f
+  | .cases _ as d => armsRouteTo targets as && (match d with
+      | some b => routesTo targets b | none => true)
+  | .jp j _ u b => routesTo (j :: targets) u && routesTo (j :: targets) b
+  | _ => false
+
+private def armsRouteTo (targets : List Nat) : List AnfAlt → Bool
+  | [] => true
+  | .mk _ _ _ b :: as => routesTo targets b && armsRouteTo targets as
+end
+
+/-- A single-entry continuation may spend a captured credit exactly
+    once. For a recursive target, restrict reuse to its initial path. -/
+def reuseInJoin (j : Nat) (u b : AnfExp) : Bool :=
+  !jumpsTo j u && routesTo [j] b
+
+mutual
 /-- Match-to-Constructor **`reset`/`reuse` Rewriter**:
     Searches `e` for the first `letVal dst (.ctorBox tag fields) rest` in the credited slab class
     and replaces it with `letVal dst (.reuseCtor reuseTokVar tag fields) rest`!
@@ -1508,6 +1547,13 @@ def tryInsertReuse (reuseTokVar : AnfVar) (nfields : Nat) : AnfExp → AnfExp ×
         (some (if used then b' else .dropReuse reuseTokVar b), used)
     if hit || other then (.cases x alts' fallback', true)
     else (.cases x alts fallback, false)
+  | .jp j ps u b =>
+    if reuseInJoin j u b then
+      let (u',hit) := tryInsertReuse reuseTokVar nfields u
+      (.jp j ps u' b,hit)
+    else
+      let (b',hit) := tryInsertReuse reuseTokVar nfields b
+      (.jp j ps u b',hit)
   | other => (other, false)
 
 /-- Every outgoing arm must consume the token exactly once. The caller
@@ -1531,6 +1577,22 @@ theorem tooth_nested_reuse :
         (some (.dropReuse 3 ret)), true) ∧
     tryInsertReuse 3 2 (arm box) = (arm box, false) := by
   exact ⟨rfl,rfl⟩
+
+/-- #tooth. A diamond and an intervening loop both reach a unique
+    exit. An early return or a reentrant exit cannot capture the token. -/
+theorem tooth_join_credit :
+    let exit := AnfExp.jmp 7 []
+    let choose := fun b => AnfExp.ifScalar (.var 1) exit b
+    let box := fun r => AnfExp.letVal 2 r (.ret (.var 2))
+    let alloc := box (.ctorBox 0 [.var 1])
+    let reused := box (.reuseCtor 5 0 [.var 1])
+    let loop := AnfExp.jp 8 [] (choose (.jmp 8 [])) (.jmp 8 [])
+    tryInsertReuse 5 1 (.jp 7 [] alloc (choose exit)) =
+      (.jp 7 [] reused (choose exit), true) ∧
+    tryInsertReuse 5 1 (.jp 7 [] alloc loop) = (.jp 7 [] reused loop, true) ∧
+    (tryInsertReuse 5 1 (.jp 7 [] alloc (choose (.ret (.var 1))))).2 = false ∧
+    (tryInsertReuse 5 1 (.jp 7 [] (choose alloc) exit)).2 = false := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
 
 private def atomVarOpt : AnfAtom → Option AnfVar
   | .var x    => some x
@@ -1588,22 +1650,6 @@ private def jumpAltFacts (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) :
   | [] => []
   | .mk _ _ xs b :: rest =>
     jumpFacts ds j (vs.filter fun x => !xs.contains x) b ++ jumpAltFacts ds j vs rest
-end
-
-mutual
-/-- A lexical jump includes one inside a nested join, unless the nested
-    declaration binds the target itself. Ignore value arguments here. -/
-private def jumpsTo (j : Nat) : AnfExp → Bool
-  | .jmp k _ => k == j
-  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => jumpsTo j b
-  | .cases _ as d => armsJumpTo j as || (match d with | some b => jumpsTo j b | none => false)
-  | .ifScalar _ t f => jumpsTo j t || jumpsTo j f
-  | .jp k _ jb b => k != j && (jumpsTo j jb || jumpsTo j b)
-  | .ret _ | .tailCall .. => false
-
-private def armsJumpTo (j : Nat) : List AnfAlt → Bool
-  | [] => false
-  | .mk _ _ _ b :: as => jumpsTo j b || armsJumpTo j as
 end
 
 private theorem anyJump_append (xs ys : List (List Bool)) :
@@ -5192,7 +5238,7 @@ def lowerOne (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
 def lowerModuleWith {σ : Type} (state : σ)
     (step : σ → CallTable → LowerContext → AnfFunDecl → σ × SinterFunc × ClosedTable)
     (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 512)
-    (fuse : PrefixLowering := noFusion) (structured := false)
+    (fuse : PrefixLowering := noFusion)
     : σ × SinterModule :=
   let hasRt := runtimeFuncs.size >= 7
   -- A drop expands to seven blocks, including the shallow drain. Share
@@ -5236,9 +5282,7 @@ def lowerModuleWith {σ : Type} (state : σ)
   if runtimeFuncs.size + userFuncs.size + extraFuncs.size > 65535 then
     (state,{ funcs := #[], entryFunc := noReg })
   else
-    let linked := runtimeFuncs ++ userFuncs ++ extraFuncs
-    let users := if structured then userFuncs else userFuncs.map (Opt.AeGraph.IfConvert.convert linked)
-    (state,{ funcs := runtimeFuncs ++ users ++ extraFuncs
+    (state,{ funcs := runtimeFuncs ++ userFuncs ++ extraFuncs
              entryFunc := (runtimeFuncs.size + m.entryFunc).toUInt16 })
 
 def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 512)

@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.AeGraphValSound
+import Sinter.Ir.RegisterFacts
 
 /-! A proof-carrying scalar extension of AE. Replay reads both instruction
 slabs independently. Slot counts may differ. Only total word operations in
@@ -11,7 +11,17 @@ set_option maxRecDepth 8192
 set_option maxHeartbeats 2000000
 
 namespace Sinter.Hints
-open Sinter.Ir Sinter.Opt.AeGraph.Strict
+open Sinter.Ir Sinter.Ir.RegisterFacts
+
+def state (fid b : UInt16) (pc : UInt32) (r u : Words) (frs : List CallFrame) (a : Memory)
+    (sn : List ObserveSnap) : ExecState :=
+  { funcId := fid, blkId := b, pc, regs := r, regsHi := u,
+    frames := frs, arenas := a, snaps := sn }
+
+def FuncAt (m : SinterModule) (fid : UInt16) (f : SinterFunc) : Prop :=
+  ∃ h : fid.toNat < m.funcs.size, m.funcs[fid.toNat] = f
+
+
 
 inductive AePat where
   | var (r : VReg)
@@ -206,7 +216,6 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : FuncAt m m.entryFu
       rw [agree]
       unfold stepState stepWith
       simp only [state, hi, he, hb', hs, ↓reduceDIte]
-      rfl
     · contradiction
 
 structure Summary where
@@ -234,7 +243,7 @@ theorem summary_sound {m : SinterModule} {s : Summary} (ok : summarize m = .ok s
     (args : List UInt64) (a : Array ArenaView) (extra : Nat) :
     evalModule (extra+s.slots) m args a =
       if s.formals.length == args.length then
-        let r := bind (Array.replicate s.regs.toNat 0) s.formals args
+        let r := bindParams (Array.replicate s.regs.toNat 0) s.formals args
         some (.returned (evalPat s.result (rd r)) a [])
       else none := by
   unfold summarize at ok
@@ -251,7 +260,7 @@ theorem summary_sound {m : SinterModule} {s : Summary} (ok : summarize m = .ok s
   simp only [evalModule, hf, hb, hp, ↓reduceDIte]
   split
   · let f := m.funcs[m.entryFunc.toNat]
-    let r := bind (Array.replicate f.numRegs.toNat 0) params args
+    let r := bindParams (Array.replicate f.numRegs.toNat 0) params args
     exact trace_sound ⟨hf,rfl⟩ hb a (rd r) p _ _ _ r #[] (by simp [r,bind_size,f])
       (fun _ => rfl) ht extra
   · rfl

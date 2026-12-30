@@ -8,9 +8,10 @@ cli=.lake/build/bin/sinterc
 input=/dev/null
 compile() {
   src=$1
+  shift
   bin="$out/${src##*/}"
   LEAN_NUM_THREADS=2 lean -o "$bin.olean" "$src.lean"
-  "$cli" compile-olean "$bin.olean" --entry main --exe -o "$bin"
+  "$cli" compile-olean "$@" "$bin.olean" --entry main --exe -o "$bin"
   test -x "$bin"
   readelf -lW "$bin" > "$bin.phdr"
   grep -q 'GNU_STACK.* RW ' "$bin.phdr"
@@ -61,12 +62,26 @@ compare 17 "$out/utf8 path" "$out/copied"
 : > "$out/empty"
 compare 17 "$out/empty" "$out/copied"
 head -c 8201 /dev/zero | tr '\000' 'q' > "$out/large"
+printf '\000λ🌲\n' >> "$out/large"
 compare 17 "$out/large" "$out/copied"
+# Exercise text growth without a size hint, including embedded NUL.
+status=0
+cat "$out/large" | timeout 30 "$bin" /dev/stdin "$out/text-pipe" > "$bin.pipe" 2> "$bin.pipe.err" || status=$?
+test "$status" = 17
+cmp "$bin.ref" "$bin.pipe"
+cmp "$bin.ref.err" "$bin.pipe.err"
+cmp "$out/large" "$out/text-pipe"
 compare 23 "$out/missing" "$out/copied"
 compare 23 "$out/empty" "$out"
 printf '\300\200' > "$out/malformed"
 compare 23 "$out/malformed" "$out/copied"
 compare 3
+lean --run tests/real_apps_bench/Imports.lean > "$out/init-paths"
+mapfile -t init < "$out/init-paths"
+compile tests/standalone/PackedStrings "${init[@]}"
+compare 0 '' '🌲λ🌲λ水🌲λ' 'aaabaaaab' 'a,β,,c,' ',,,' '🌲'
+compare 0 '  λ🌲 ' $'\t水\n\r' '    ' 'λ🌲水' 'a🌲β' '🌲λ'
+compare 0 0 -1 18446744073709551617 -123456789012345678901234567890
 compile tests/standalone/Cells
 compare 0
 compare 0 '' 'a b' '❄' d e f

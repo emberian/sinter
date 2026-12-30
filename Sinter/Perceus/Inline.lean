@@ -864,6 +864,7 @@ def FieldShift (l src : FieldLayout) (b : Nat) : FieldLayout :=
 structure Plan where
   cost : Bool → Nat → Nat
   hot : Bool
+  growth : Nat := 64
 
 mutual
 def size : AnfExp → Nat
@@ -1042,7 +1043,7 @@ def visit (ds : Table) (a : Plan) (d : AnfFunDecl) :
     Option (Code ds root (d.params.map Prod.fst) d.body) := do
   let st : Meta := ⟨ceilingDecl d,d.layout⟩
   let out ← copy ds a 256 true root (d.params.map Prod.fst) st a.hot d.body
-  guard (depth out.exp < 231 && size out.exp ≤ size d.body + 64)
+  guard (depth out.exp < 231 && size out.exp ≤ size d.body + a.growth)
   return out
 
 def change (ds : Table) (a : Plan) (d : AnfFunDecl) : AnfFunDecl :=
@@ -1197,7 +1198,7 @@ def schedule (ds : Table) : List (Nat × Plan) :=
     if recs.contains f then 0 else if !(g[f]?.getD []).isEmpty then 6
     else if hot || uses[f]? == some 1 then 12 else 10
   cs.flatten.filterMap fun f =>
-    if g[f]!.any (fun k => !recs.contains k) then some (f,⟨cost,recs.contains f⟩) else none
+    if g[f]!.any (fun k => !recs.contains k) then some (f,{cost,hot := recs.contains f}) else none
 
 def sweep (ds : Table) (todo : List (Nat × Plan)) :=
   todo.foldl (fun fs p => one fs p.1 p.2) ds

@@ -300,6 +300,7 @@ structure Limits where
   depth : Nat := 3
   inlineDepth : Nat := 4
   maxWorkers : Nat := 384
+  fuseCases : Bool := false
   deriving Inhabited
 
 open CallArity
@@ -497,6 +498,8 @@ structure Cursor where
   labels : List Key := []
   layout : FieldLayout := {}
   frame : Option Frame := none
+  -- Removed joins still determine the source stack at nested back edges.
+  pinned : Vars := []
 
 def Cursor.bump (t : Cursor) (n : Nat) : Cursor := {t with next := n}
 
@@ -506,13 +509,14 @@ def mark (out src : FieldLayout) (x y : Nat) : FieldLayout :=
   | none => out
 
 def Cursor.add (t : Cursor) (l : FieldLayout) (x : Nat) : Cursor :=
-  ⟨t.next::t.slots,t.next+1,t.labels,mark t.layout l x t.next,t.frame⟩
+  ⟨t.next::t.slots,t.next+1,t.labels,mark t.layout l x t.next,t.frame,t.pinned⟩
 
 def Cursor.many (t : Cursor) (l : FieldLayout) : Vars → Cursor
   | [] => t
   | x::xs => (t.add l x).many l xs
 
-def Cursor.push (t : Cursor) (j : Key) := {t with labels := j::t.labels,frame := none}
+def Cursor.push (t : Cursor) (j : Key) :=
+  {t with labels := j::t.labels,frame := t.frame.filter fun f => t.pinned.contains f.id}
 def Cursor.after (t u : Cursor) := {t with next := u.next,layout := u.layout}
 
 
@@ -550,8 +554,29 @@ theorem Frames.extend {t' : Cursor} {τ : Store} (h : Frames t ρ js) (eq : t'.f
   | nil => rfl
   | cons x ps ih => rw [Cursor.many,ih]; rfl
 
+@[simp] theorem many_pinned (t : Cursor) (l : FieldLayout) (ps : Vars) :
+    (t.many l ps).pinned = t.pinned := by
+  induction ps generalizing t with
+  | nil => rfl
+  | cons x ps ih => rw [Cursor.many,ih]; rfl
+
+theorem Frames.under {w : Key} {p : PureJp} {us : Stack}
+    (frame : Frames t ρ js) (hj : w.fn ∉ t.labels.map Key.fn ++ t.pinned)
+    (he : p.jpId = w.fn)
+    (hp : Inline.Pin (w.fn :: (t.labels.map Key.fn ++ t.pinned)) (p::js) us) :
+    Frames (t.push w) ρ us := by
+  intro f hf τ ht
+  obtain ⟨eq,mem⟩ := Option.filter_eq_some_iff.mp hf
+  have m : f.id ∈ t.pinned := by simpa using mem
+  have ne : w.fn ≠ f.id := by
+    intro h
+    exact hj (List.mem_append_right _ (h.symm ▸ m))
+  rw [hp f.id (by simp [m])]
+  simp only [findJ,List.find?_cons,he,beq_eq_false_iff_ne.mpr ne,Bool.false_eq_true,ite_false]
+  exact frame f eq τ ht
+
 def Jumps (_c : Config) (t : Cursor) (src os : Table) (i : Nat) (js ks : Stack) :=
-  ∀ us ws, Inline.Pin (t.labels.map Key.fn) js us → Inline.Pin (t.labels.map Key.fn) ks ws →
+  ∀ us ws, Inline.Pin (t.labels.map Key.fn ++ t.pinned) js us → Inline.Pin (t.labels.map Key.fn) ks ws →
     ∀ w ∈ t.labels, ∀ vs, w.arity = vs.length →
       Rel i (later (J src us w.fn (w.actual vs))) (later (J os ws w.fn vs))
 
@@ -751,9 +776,12 @@ def valueOf (s : Env) (r : AnfRhs) (x : Sym)
   ⟨x,fun ds ρ => .inl (by funext k; cases k; rfl; exact h ds ρ _)⟩
 
 def known (c : Config) (s : Env) (x : Nat) (r : AnfRhs) : Option (Known s r) :=
-  -- A wide atom can be the explicit conversion at a representation
-  -- boundary. It must keep its named slot even when its input is literal.
-  if c.layout.wide.contains x || c.layout.rawReads.contains x then none else
+  -- A wide atom can be an explicit conversion. Forward only aliases
+  -- of an existing slot with the same representation, never literals.
+  if c.layout.rawReads.contains x || (c.layout.wide.contains x && !(match r with
+      | .atom (.var y) => c.abi && c.layout.rep x == c.layout.rep y &&
+        (match atom s (.var y) with | some (.ref _) => true | _ => false)
+      | _ => false)) then none else
   match r with
   | .atom a => match h : atom s a with
     | none => none
@@ -1040,7 +1068,7 @@ theorem enter {ps : Vars} (a : Trace c (t.many c.layout ps) (bindFields s t.next
   apply a.ok calls (many_live live _ _ _ hl)
   · rw [many_next]; exact hst
   · exact frame.extend (many_frame ..) (by simp) ext
-  · simpa only [Jumps,many_labels] using hj
+  · simpa only [Jumps,many_labels,many_pinned] using hj
 
 theorem stableUp (h : Stable ρ n s) (hl : n ≤ m) : Stable ρ m s :=
   fun τ he => h τ (fun i hi => he i (Nat.lt_of_lt_of_le hi hl))
@@ -1098,22 +1126,22 @@ private theorem enterJoin (w : Key) (ps qs : Vars) (vs : List PureVal)
   exact ⟨fun τ he => (read τ he).trans eq.symm,eq⟩
 
 def joinCode (w : Key) (ps qs : Vars) (layout : FieldLayout)
-    (hj : w.fn ∉ t.labels.map Key.fn) (hl : w.pattern.length = ps.length)
+    (hj : w.fn ∉ t.labels.map Key.fn ++ t.pinned) (hl : w.pattern.length = ps.length)
     (hq : qs.length = w.arity)
     (l : Trace c ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u)
     (r : Trace c ((t.push w).after l.state) s e) : Trace c t s (.jp w.fn ps u e) :=
   have le : t.next ≤ l.state.next := by have := l.le; simp [Cursor.push] at this; omega
   ⟨fun idx => .jp w.fn (freshVars t.next qs) (l.out idx) (r.out idx),r.state,l.keys ++ r.keys,
     Nat.le_trans le r.le,by
-    intro src os idx i ρ σ js ks calls live hs _ jumps
+    intro src os idx i ρ σ js ks calls live hs frame jumps
     rw [eJp,eJp]
     apply Rel.both
     apply r.ok calls.right (live.extend le (fun _ _ => rfl)) (stableUp hs le)
-    · simp [Frames,Cursor.after,Cursor.push]
+    · exact (frame.under hj rfl Inline.pin).extend rfl le (fun _ _ => rfl)
     let left : PureJp := ⟨w.fn,ps,Env.val ρ s,u⟩
     let right : PureJp := ⟨w.fn,freshVars t.next qs,σ,l.out idx⟩
     suffices aux : ∀ m, m ≤ i → ∀ us ws,
-        Inline.Pin (w.fn :: t.labels.map Key.fn) (left::js) us →
+        Inline.Pin (w.fn :: (t.labels.map Key.fn ++ t.pinned)) (left::js) us →
         Inline.Pin (w.fn :: t.labels.map Key.fn) (right::ks) ws →
         ∀ v ∈ w :: t.labels, ∀ vs, v.arity = vs.length →
           Rel m (later (J src us v.fn (v.actual vs))) (later (J os ws v.fn vs)) from
@@ -1134,12 +1162,12 @@ def joinCode (w : Key) (ps qs : Vars) (layout : FieldLayout)
         rw [← he]
         apply l.ok (calls.left.down (by omega)) (many_live (t := t.push v) live layout _ _ (hq.trans len))
         · rw [many_next]; exact hst
-        · simp [Frames,Cursor.push]
-        · simp only [Jumps,many_labels,Cursor.push,List.map_cons]
+        · exact (frame.under hj rfl hp).extend (many_frame ..) (by simp) (fields_ok hs qs vs (hq.trans len)).1
+        · simp only [Jumps,many_labels,many_pinned,Cursor.push,List.map_cons,List.cons_append]
           intro us' ws' h1 h2
           exact ih (by omega) us' ws' (fun z hz => (h1 z hz).trans (hp z hz))
             (fun z hz => (h2 z hz).trans (hp' z hz))
-      · exact (jumps us ws (Inline.unpin hp hj) (Inline.unpin hp' hj) v hv vs len).weaken hi⟩
+      · exact (jumps us ws (Inline.unpin hp hj) (Inline.unpin hp' (fun h => hj (List.mem_append_left _ h))) v hv vs len).weaken hi⟩
 
 def jumpCode (w : Key) (as : List AnfAtom) (hj : w ∈ t.labels)
     (ha : atoms s as = some xs) (he : w.pattern.map (Sym.subst ys) = xs)
@@ -1159,8 +1187,8 @@ def jumpCode (w : Key) (as : List AnfAtom) (hj : w ∈ t.labels)
 arm. This allows different constructor tags (or different PAP targets)
 at different exits. Discharge the frame before visiting the continuation,
 so a back edge cannot accidentally use this rule. -/
-def deferJoin (j : Nat) (ps : Vars) (hj : j ∉ t.labels.map Key.fn)
-    (a : Trace c {t with frame := some ⟨j,ps,s,u⟩} s e) : Trace c t s (.jp j ps u e) :=
+def deferJoin (j : Nat) (ps : Vars) (hj : j ∉ t.labels.map Key.fn ++ t.pinned)
+    (a : Trace c {t with frame := some ⟨j,ps,s,u⟩, pinned := j::t.pinned} s e) : Trace c t s (.jp j ps u e) :=
   ⟨a.out,a.state,a.keys,a.le,by
     intro src os idx i ρ σ js ks calls live hs _ jumps
     rw [eJp]
@@ -1172,7 +1200,10 @@ def deferJoin (j : Nat) (ps : Vars) (hj : j ∉ t.labels.map Key.fn)
     · intro us ws hu hw
       apply jumps us ws _ hw
       intro z hz
-      rw [hu _ hz]
+      have mem : z ∈ t.labels.map Key.fn ++ j::t.pinned := by
+        simp only [List.mem_append,List.mem_cons] at *
+        exact hz.imp_right Or.inr
+      rw [hu _ mem]
       have ne : j ≠ z := by grind
       simp [findJ,ne]⟩
 
@@ -1217,6 +1248,9 @@ private def consumer (x : Nat) : AnfExp → Bool
 
 private def straight : AnfExp → Bool
   | .letVal _ _ b _ => straight b
+  -- Opening a record adds field binders but no second path to the
+  -- result join. Its continuation can still be resumed exactly once.
+  | .cases _ [.mk _ false _ b] none => straight b
   | .jmp .. => true
   | _ => false
 
@@ -1389,10 +1423,10 @@ def redirect (w : Key) (j : Nat) (as : List AnfAtom) (t : Cursor) (s : Env) (c :
       else none
   else none
 
-def drive (c : Config) : Nat → Visit c
+def drive (c : Config) (fuseCases : Bool) : Nat → Visit c
   | 0,_,_,_ => none
   | k+1,t,s,e =>
-    let go := drive c k
+    let go := drive c fuseCases k
     match e with
     | .ret x => do
       match hx : atom s x with
@@ -1452,7 +1486,7 @@ def drive (c : Config) : Nat → Visit c
         redirect w j as t s c
     | .jp j ps u e =>
       let attempt : Key → Vars → FieldLayout → Option (Trace c t s (.jp j ps u e)) := fun (w : Key) (qs : Vars) (layout : FieldLayout) => do
-        if hj : w.fn ∉ t.labels.map Key.fn ∧ w.fn = j ∧ w.pattern.length = ps.length ∧
+        if hj : w.fn ∉ t.labels.map Key.fn ++ t.pinned ∧ w.fn = j ∧ w.pattern.length = ps.length ∧
             qs.length = w.arity then
           let a ← go ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u
           let b ← go ((t.push w).after a.state) s e
@@ -1463,11 +1497,22 @@ def drive (c : Config) : Nat → Visit c
       let shared := fun _ : Unit =>
         if w == normal then attempt normal ps c.layout else
         attempt w (List.range w.arity) {} <|> attempt normal ps c.layout
-      if hj : j ∉ t.labels.map Key.fn then
-        if t.frame.isNone && !(ps.any c.layout.wide.contains) && !hasJoin e &&
-            (straight e || (ps.any (consumer · u) && Inline.size u ≤ (if hasJoin u then 52 else 28))) &&
+      if hj : j ∉ t.labels.map Key.fn ++ t.pinned then
+        -- A nested producer can feed a case directly. The frame proof
+        -- also covers jumps under other labels. Charge only residual
+        -- syntax after the known branches have disappeared.
+        let useCase := fuseCases && (match ps,u with
+          | [x],.cases y .. | [x],.letVal _ (.applyN (.var y) _) _ _ =>
+            x == y && Inline.size u ≤ 120
+          | _,_ => false)
+        if t.frame.isNone && !(ps.any c.layout.wide.contains) &&
+            (useCase || (!hasJoin e && (straight e ||
+              (ps.any (consumer · u) && Inline.size u ≤ (if hasJoin u then 52 else 28))))) &&
             (incoming c j k (bindFields s 0 ps) u).isEmpty then
-          (do return deferJoin j ps hj (← go {t with frame := some ⟨j,ps,s,u⟩} s e)) <|> shared ()
+          (do
+            let a ← go {t with frame := some ⟨j,ps,s,u⟩, pinned := j::t.pinned} s e
+            guard (!useCase || Inline.size (a.out Key.fn) ≤ Inline.size u + Inline.size e + 4)
+            return deferJoin j ps hj a) <|> shared ()
         else shared ()
       else none
     | .cases x as d => driveCase go t s x as d
@@ -1538,7 +1583,7 @@ def initLayout (ds : Table) (d : AnfFunDecl) (w : Key) : FieldLayout :=
   {d.signature with slots := remapSlots ds (d.params.map Prod.fst) d.signature w.pattern}
 
 def initial (ds : Table) (d : AnfFunDecl) (w : Key) : Cursor :=
-  ⟨List.range w.arity,w.arity,[],initLayout ds d w,none⟩
+  ⟨List.range w.arity,w.arity,[],initLayout ds d w,none,[]⟩
 
 def formals (w : Key) := (List.range w.arity).map (fun i => (i,BorrowMode.owned))
 
@@ -1561,7 +1606,7 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
   if hs : inScopeArgs w.arity w.pattern then
     let c : Config := ⟨ds,abi,l.depth,d.layout,choose,
       if w = plain w.fn w.arity then none else some w.fn⟩
-    let a ← drive c l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
+    let a ← drive c l.fuseCases l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
     let out := fun idx => {d with
       name := if w = plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (idx w)
       body := a.out idx

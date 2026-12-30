@@ -110,5 +110,5 @@ benchmark. The Koka `rbtree-del.kk` and `nqueens.kk` benchmarks are credited
 under MIT in `LICENSE.koka`. The deletion algorithm follows the active
 llrbtree-based version in the Koka benchmark. The symbolic and SAT workloads
 are original Lean implementations inspired by Sandmark. The checker adapts
-`Sinter/Opt/AeGraph.lean`, `Sinter/Frontend/LeanExpr.lean` and
+`Sinter/Core/RegionRewrite.lean`, `Sinter/Frontend/LeanExpr.lean` and
 `Sinter/Frontend/CicErasureSim.lean`, with local inference and conversion.

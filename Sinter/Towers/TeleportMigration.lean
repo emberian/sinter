@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Towers.CompilerStack
 import Sinter.Vat.Teleport
-import Trjitt.Backend.X64Machine
+import Sinter.Cert.QuietOracle
 
 /-!
 # Observation, live OSR and guard failure
@@ -326,7 +326,7 @@ theorem concrete_round_trip :
       Transfer .arm (.x64 o) sampleMicroVat (publish .arm 1 3 255) ∧
       ∃ g : SinterSSA.Run (ssaStage.cut 0) (ssaStage.cut 3),
         (ssaStage.io.of g).map Frame.word = [24,25,26] ∧ (ssaStage.frames 3).is g := by
-  let o := Trjitt.Backend.X64Machine.mkQuietOracle false
+  let o := Sinter.Cert.quietOracle
   obtain ⟨t,u,g,h,k⟩ := round_trip o
   refine ⟨o,?_,t,u,g,?_,k⟩
   · unfold o

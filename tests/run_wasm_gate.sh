@@ -21,7 +21,7 @@ lake env "$LEAN_BIN/leanexport" Sinter.Bootstrap.WasmCert -- \
   Sinter.Frontend.Wasm.compileWasm_wf \
   Sinter.Frontend.Wasm.compileWasmTier2_wf_and_safe \
   Sinter.Frontend.Wasm.compileWasm_simulates \
-  Sinter.Opt.AeGraph.checkAeRewrite_sound \
+  Sinter.Frontend.Wasm.compileWasmTier2_eval \
   Sinter.Cert.checkNativeModuleX64_sound \
   Sinter.Cert.checkNativeModuleArm64_sound \
   > wasm-artifacts/mach_step2_cert.ndjson

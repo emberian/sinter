@@ -18,7 +18,7 @@ FOCUS = ("mandelbrot", "sieve_prime", "heapsort_f64", "dijkstra_heap",
          "slop_option_chain", "monad_reader_state_except")
 PHASES = {"decode": ["decodeOlean", "conePrune+OleanLower"],
           "erase": ["index", "LeanExpr->ANF"], "opt": ["Specialize+Unbox"],
-          "perceus": ["Perceus+Lower"], "middle": ["linkRuntime", "AeGraph"],
+          "perceus": ["Perceus+Lower"], "middle": ["linkRuntime", "Regions"],
           "user-codegen": ["backend.prepare", "backend.emitX64"],
           "runtime-splice": ["backend.spliceX64"], "replay": ["backend.checkX64"],
           "elf": ["backend.elf"]}

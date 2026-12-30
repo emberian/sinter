@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.TmcAndLayout
+import Sinter.Perceus.RecordUpdate
 import Sinter.Runtime.Allocator
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
@@ -44,8 +45,22 @@ private def temporary (pap : Bool) : AnfFunDecl := {
 private def target : AnfFunDecl := {
   name := "target", params := [(0,.owned),(1,.owned)], body := .ret (.var 0) }
 
+-- The sibling is first read at the common exit. The recursive join must
+-- carry the array through the loop without retaining the original parent.
+private def pushRecord : AnfFunDecl :=
+  let finish := AnfExp.letVal 8 (.projField 0 1) <|
+    .letVal 9 (.ctorBox 2 [.var 7,.var 8]) (.ret (.var 9))
+  let step := AnfExp.letVal 5 (.arrayPushCow 3 (.var 4)) <|
+    .letVal 6 (.prim .sub (.var 4) (.scalar 1)) <|
+    .ifScalar (.var 6) (.jmp 1 [.var 5,.var 6]) (.jmp 0 [.var 5])
+  let body := AnfExp.letVal 2 (.projField 0 0) <|
+    .jp 0 [7] finish <| .ifScalar (.var 1)
+      (.jp 1 [3,4] step (.jmp 1 [.var 2,.var 1])) (.jmp 0 [.var 2])
+  { name := "pushRecord", params := [(0,.owned),(1,.owned)]
+    body := RecordUpdate.openRecord 0 2 [10,11] body }
+
 private def src : AnfModule :=
-  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target],0⟩
+  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target,pushRecord],0⟩
 
 private def rc := perceusCompileModule src true
 

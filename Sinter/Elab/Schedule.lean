@@ -18,7 +18,7 @@ syntax &"perceus_borrows" : sinterStep
 syntax &"lower_ssa" : sinterStep
 syntax &"lower_ssa" "(" &"tmc" ":=" &"true" ")" : sinterStep
 syntax &"lower_ssa" "(" &"tmc" ":=" &"false" ")" : sinterStep
-syntax &"aegraph" : sinterStep
+syntax &"regions" : sinterStep
 syntax &"assert_zero_alloc" : sinterStep
 syntax &"assert_min_reuses" num : sinterStep
 syntax &"assert_max_pap" num : sinterStep
@@ -41,7 +41,7 @@ private def parseStep (s : TSyntax `sinterStep) : CommandElabM (List ScheduleSte
   | `(sinterStep| perceus_borrows) => return [.inferBorrows,.elabPerceus]
   | `(sinterStep| lower_ssa) | `(sinterStep| lower_ssa (tmc := true)) => return [.lowerSsa true]
   | `(sinterStep| lower_ssa (tmc := false)) => return [.lowerSsa false]
-  | `(sinterStep| aegraph) => return [.aeGraph]
+  | `(sinterStep| regions) => return [.regions]
   | `(sinterStep| assert_zero_alloc) => return [.assertZeroFreshAlloc]
   | `(sinterStep| assert_min_reuses $k:num) => return [.assertMinReuses k.getNat]
   | `(sinterStep| assert_max_pap $k:num) => return [.assertMaxPap k.getNat]

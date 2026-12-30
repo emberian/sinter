@@ -34,10 +34,16 @@ def rawPairSelect (a : Array (Float × Float)) (i : Nat) :=
   selectBits a[i]!
 def rawOctets (x : UInt64) : Array Octet :=
   #[⟨x,2,3,4,5,6,7,8⟩]
+private def swapEnds (p : Octet) : Octet := {p with a := p.h, h := p.a}
+def rawOctetUpdate (a : Array Octet) := a.set! 0 (swapEnds a[0]!)
 def rawGrow (a : Array Octet) (x : UInt64) :=
   a.push ⟨x,10,11,12,13,14,15,16⟩
 def rawNested (x y : UInt64) : Array Particle :=
   (Array.mkEmpty 1).push ⟨(Float.ofBits x, Float.ofBits y),x⟩
+private def swapPosition (p : Particle) : Particle :=
+  let pos := p.pos
+  {p with pos := (pos.2, pos.1)}
+def rawNestedUpdate (a : Array Particle) := a.set! 0 (swapPosition a[0]!)
 def rawEscape (a : Array Particle) := a[0]!
 def rawNarrow (x : UInt32) := (Array.mkEmpty 1).push x
 def rawByte (x : UInt8) := (ByteArray.emptyWithCapacity 1).push x

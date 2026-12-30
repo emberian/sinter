@@ -5,7 +5,7 @@
  * Verifies:
  *   1. Self-hosted zero-C Tier-1 Wasm bytecode validator + 16-B SinterSSA lowerer
  *      (`mach_wasm_tier1_lower`: <= 150 host instructions per Wasm op, 0 malloc/mimalloc).
- *   2. Tier-1 vs Tier-2 (`optimizeAeGraph` + `checkAeRewrite`) cross-ISA execution parity on:
+ *   2. Tier-1 vs Tier-2 (region lowering and dead-code elimination) cross-ISA execution parity on:
  *      - `mach_wasm_simd_tail_demo` (Wasm 2.0 `simd128` `i8x16.swizzle` + `i32x4.add` + `return_call`)
  *      - `mach_wasm_blake3_tier1` / `mach_wasm_blake3_tier2` (BLAKE3 `v128` SIMD128 quarter-round)
  *      - `mach_wasm_flexbox_tier1` / `mach_wasm_flexbox_tier2` (Flexbox `f32x4` clamp/grow layout)

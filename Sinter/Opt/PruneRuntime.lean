@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.SsaDce
+import Sinter.Core.RegionLower
 
 /-! Strip a runtime prefix before optimization and native replay. The producer
     only needs direct call edges. The validator checks the actual resulting
@@ -530,7 +530,7 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
     -- Repack only a byte-exact canonical stream. Foreign layouts or
     -- ignored padding retain the original surgical call-site patch.
     if let some (ss, true) := f.decoded.read () then
-      let g := AeGraph.replaceOps f ⟨ss.map (rename (fun c => newIds[c.toNat]!))⟩
+      let g := Core.RegionLower.pack f (ss.map (rename (fun c => newIds[c.toNat]!)))
       if g.opExt.toList == f.opExt.toList then
         fs := fs.push g
         continue

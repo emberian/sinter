@@ -217,10 +217,11 @@ cone=(
   "$r"/Sinter/Bootstrap/SelfHostCompiler.olean
   "$r"/Sinter/Frontend/{OleanGraph,OleanLower,LeanExpr,KernelAst,KernelBinary,OleanPlugin,OperationalBodies,CompileEnv,Dictionary,Specialize}.olean
   "$r"/Sinter/Runtime/{Allocator,IncineratorOps,DomainEffects}.olean
-  "$r"/Sinter/{Ir/{Sem,SinterSsa,SsaCore,SsaLiveness,Slab,WfFast},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
+  "$r"/Sinter/{Ir/{Sem,RegisterFacts,SinterSsa,SsaCore,SsaLiveness,Slab,WfFast},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
   "$r"/Sinter/Perceus/{Anf,ArrayLayout,ByteLayout,HeapProgram,TaggedWord,TailModMonoid,ObjectHeader,UnboxContify,Optimize,Scalar,TmcAndLayout}.olean
   "$r"/Sinter/Perceus/{AnfRegion,CallArityExitify,Inline,RecordUpdate,SpecConstr,Uplift,UpliftAppend,UpliftChunks,UpliftEval,UpliftSpine,UpliftStream}.olean
-  "$r"/Sinter/Opt/{AeGraph,AeGraphReplay,SsaDce,IfConvert,SsaMin,SsaSplitCheck,SsaSpillSplit,LoopSim,LoopBounds,LoopMotion,LoopOpt}.olean
+  "$r"/Sinter/Opt/{SsaDce,SsaMin}.olean
+  "$r"/Sinter/Core/{RegionIR,RegionCall,RegionLift,RegionLayout,RegionPass,RegionFacts,RegionRewrite,StructuredRegion,RegionBuild,RegionLower,RegionLowerWf,RegionMiddle}.olean
 )
 printf 'compile_bundle=Sinter.Bootstrap.sinterCompileBundleToElf64\ncompile_olean=Sinter.Bootstrap.sinterCompileOleanToElf64\ncompile_kenv=Sinter.Bootstrap.sinterCompileKEnvBinToElf64' >"$out/sinterc_stage1.spec"
 bundle "$out/compiler.bundle" "${cone[@]}"

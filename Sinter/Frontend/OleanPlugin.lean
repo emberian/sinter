@@ -573,7 +573,7 @@ end LeanDynlibPlugin
 /-- Only the arena-free tagged plugin ABI promises that inputs and all
     intermediates fit in immediate words. Use the straight-line operations
     under that contract. Linked programs retain the promotion edges. -/
-private def pluginScalars (index : Nat → Nat) : AnfExp → AnfExp
+def pluginScalars (index : Nat → Nat) : AnfExp → AnfExp
   | .letVal i rhs b rep =>
     let rhs := match rhs with
       | .directCall f xs => .directCall (index f) xs

@@ -1,8 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.AeGraphReplay
+import Sinter.Core.RegionMiddle
 import Sinter.Ir.Sem
 import Sinter.Isa.FloatSimd
-import Sinter.Opt.SsaDce
 
 /-!
 # Verified WebAssembly 2.0 (`wasm32` + `simd128` + `tail-call`) Frontend (`Sinter.Frontend.Wasm`)
@@ -2413,8 +2412,9 @@ private def compileOneWasmFunc (wm : WasmModule) (fnIdx : Nat) (fn : WasmFunc) (
     match wm.exports.find? (fun ex => ex.kind == 0 && ex.idx == fnIdx) with
     | some ex => ex.name
     | none    => s!"wasm_fn_{fnIdx}"
-  SinterFunc.ofSlots exportName paramTys.length.toUInt8 retTy
+  let f := SinterFunc.ofSlots exportName paramTys.length.toUInt8 retTy
     stFinal.regTypes.toArray machBlocks.toArray machSlots.toArray finalArgs.toArray
+  Sinter.Core.prepareNative f
 
 private def resolveEntryExport (wm : WasmModule) (entryExport : String) : UInt16 :=
   match wm.exports.find? (fun ex => ex.kind == 0 && ex.name == entryExport) with
@@ -2442,18 +2442,10 @@ def compileWasmBinaryList (bytes : List UInt8) (entryExport : String := "run") :
 @[inline] def compileWasmBinary (raw : ByteArray) (entryExport : String := "run") : Option SinterModule :=
   compileWasmBinaryList raw.data.toList entryExport
 
-/-- Parse, validate, lower to `SinterModule`, and validate AE before compacting.
-    Trace PCs refer to the AE candidate, before DCE. -/
+/-- Native Tier 2 uses the same region and demand passes as the kernel frontend. -/
 def compileWasmBinaryTier2 (raw : ByteArray) (entryExport : String := "run") :
-    Option (SinterModule × Sinter.Opt.AeGraph.AeModTrace) :=
-  match compileWasmBinary raw entryExport with
-  | none => none
-  | some t1 =>
-    let (t2, tr) := Sinter.Opt.AeGraph.optimizeAeGraph t1
-    if Sinter.Opt.AeGraph.checkAeRewrite t1 t2 tr then
-      let chosen := if Sinter.Opt.AeGraph.checkAeRewriteStrict t1 t2 tr then t2 else t1
-      some (Sinter.Opt.checkedDce chosen, tr)
-    else none
+    Option SinterModule :=
+  (compileWasmBinary raw entryExport).map (Sinter.Core.RegionLower.middle 0)
 
 /-! ## 7. Well-Formedness & `WasmSem ↔ SinterSSA` Semantic Simulation Theorems -/
 
@@ -2479,43 +2471,25 @@ theorem compileWasm_wf (wm : WasmModule) (entryExport : String) (mm : SinterModu
         exact ⟨hVal, hwf⟩
       · nomatch hcomp
 
-/-- **Theorem 4 (`compileWasmTier2_wf_and_safe`)**:
-    The AE candidate passes the trace checker. The compacted output passes
-    `checkModuleWf`, preserving `ArenaView.wf` spatial SFI across every step. -/
 theorem compileWasmTier2_wf_and_safe (raw : ByteArray) (entryExport : String)
-    (t2 : SinterModule) (tr : Sinter.Opt.AeGraph.AeModTrace)
-    (hcomp : compileWasmBinaryTier2 raw entryExport = some (t2, tr)) :
+    (t2 : SinterModule) (hcomp : compileWasmBinaryTier2 raw entryExport = some t2) :
     checkModuleWf t2 = true ∧
     (∀ st st', (∀ i (hi : i < st.arenas.size), st.arenas[i].wf = true) →
       stepState t2 st = some (.next st') →
       ∀ i (hi : i < st'.arenas.size), st'.arenas[i].wf = true) := by
-  unfold compileWasmBinaryTier2 at hcomp
-  cases hT1 : compileWasmBinary raw entryExport with
-  | none => simp [hT1] at hcomp
-  | some t1 =>
-    simp only [hT1] at hcomp
-    split at hcomp <;> try contradiction
-    rename_i ok
-    have wf := Sinter.Opt.AeGraph.checkAeRewrite_sound _ _ _ ok
-    cases hcomp
-    refine ⟨Sinter.Opt.checkedDce_wf ?_,fun _ _ => stepState_preserves_arenas_wf _ _ _⟩
-    split <;> first | exact wf.1 | exact wf.2.1
+  obtain ⟨t1,h,rfl⟩ := Option.map_eq_some_iff.mp hcomp
+  obtain ⟨wm,_,src⟩ := Option.bind_eq_some_iff.mp h
+  exact ⟨Sinter.Core.RegionLower.middle_wf 0 (compileWasm_wf wm entryExport t1 src).2,
+    fun _ _ => stepState_preserves_arenas_wf _ _ _⟩
 
 theorem compileWasmTier2_eval (raw : ByteArray) (entryExport : String)
-    (t1 t2 : SinterModule) (tr : Sinter.Opt.AeGraph.AeModTrace)
-    (src : compileWasmBinary raw entryExport = some t1)
-    (out : compileWasmBinaryTier2 raw entryExport = some (t2,tr))
+    (t1 t2 : SinterModule) (src : compileWasmBinary raw entryExport = some t1)
+    (out : compileWasmBinaryTier2 raw entryExport = some t2)
     (args : List UInt64) (a : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k t2 args a = some o) ↔ (∃ k, evalModule k t1 args a = some o) := by
-  simp only [compileWasmBinaryTier2,src] at out
-  split at out <;> try contradiction
-  cases out
-  rw [Sinter.Opt.checkedDce_eval]
-  split
-  · rename_i strict
-    exact exists_congr fun k => by
-      rw [Sinter.Opt.AeGraph.checkAeRewrite_evalModule_sound _ _ _ k args a strict]
-  · rfl
+  simp only [compileWasmBinaryTier2,src,Option.map_some,Option.some.injEq] at out
+  subst t2
+  exact Sinter.Core.RegionLower.middle_eval 0 t1 args a o
 
 /-- State simulation relation between a `WasmSem` operand/memory state and a `SinterSSA` `ExecState`
     standing at an instruction slot `st.pc` inside `st.funcId`, `st.blkId`. -/

@@ -179,7 +179,7 @@ def testPrim (f : SinterFunc) (a : Prim) (k : Test) : Test := fun e p n =>
   | n+1, some sl =>
     let (d,t) := argsOf sl
     scalar a && pops a ≤ e.s.length && d.toNat < f.numRegs.toNat &&
-      decide (d ∉ e.flat) && Sinter.Opt.AeGraph.slotEq sl (inst a d t e.s) &&
+      decide (d ∉ e.flat) && RegisterFacts.slotEq sl (inst a d t e.s) &&
       k ⟨d :: e.s.drop (pops a), e.l⟩ p.next n
   | _, _ => false
 
@@ -230,7 +230,7 @@ theorem prim_sound {f : SinterFunc} (a : Prim) {k : Test} {s : Sem} (ih : Sound 
   split at h <;> try contradiction
   rename_i n sl hslot
   simp only [Bool.and_eq_true, decide_eq_true_eq,
-    Sinter.Opt.AeGraph.slotEq_iff] at h
+    RegisterFacts.slotEq_iff] at h
   obtain ⟨⟨⟨⟨⟨ha, hl⟩, hd⟩, fresh⟩, he⟩, hnext⟩ := h
   have hvalid := hd
   rw [← sz] at hvalid

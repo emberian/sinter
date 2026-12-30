@@ -69,7 +69,7 @@ def captured (x : Nat) : Dict := ⟨fun y => Nat.add x y⟩
   unbox_contify
   perceus_borrows
   lower_ssa (tmc := true)
-  aegraph
+  regions
   assert_zero_alloc
   assert_max_pap 0
   assert_spills_le 0
@@ -107,14 +107,11 @@ def captured (x : Nat) : Dict := ⟨fun y => Nat.add x y⟩
   lower_ssa
   emit_certified
 
--- An explicit failed rewrite must stop. The inspector's baseline for a
--- caller-containing entry is only available when no schedule was supplied.
-/-- error: Sinter aegraph failed: strict AeGraph replay rejected (entry calls are outside the strict fragment) -/
-#guard_msgs in
+-- Calls are supported by the region simulation.
 #sinter_schedule fork do
   perceus_borrows
   lower_ssa
-  aegraph
+  regions
   emit_certified
 
 /-- error: input exceeds the tagged Nat range -/

@@ -14,7 +14,7 @@ inductive Fact where
   | knownPap (fn arity : Nat) (args : Array AnfAtom)
   | nonZero
   | smallNatBound (bits : UInt8)
-  deriving Repr, Inhabited
+  deriving Repr, Inhabited, DecidableEq
 
 def Fact.deps : Fact → Vars
   | .knownCtor _ as | .knownPap _ _ as => fv as.toList
@@ -87,13 +87,48 @@ theorem Holds.recorded (h : Holds Γ ρ) (e : ρ.lookup? x = some v) (hf : f.Tru
     obtain ⟨a,b⟩ := h _ _ hg
     exact ⟨a,fun z hz => keep _ (b z hz) _⟩
 
-def fresh (Γ : FactCtx) (x : Nat) := if (Γ.lookup x).isSome then ({layout := Γ.layout} : FactCtx) else Γ
+/-- Re-entering the same header shadows its old formals. Forget exactly
+the facts whose witnesses read a changed operand, preserving the unrelated
+loop state and the boundness of every slot. -/
+def invalidate (x : Nat) (f : Fact) : Fact :=
+  if x ∈ f.deps then .bound else f
+
+def rebind (Γ : FactCtx) (x : Nat) : FactCtx :=
+  ⟨(Γ.store x .bound).slots.map (Option.map (invalidate x)),Γ.layout⟩
+
+theorem lookup_rebind (Γ : FactCtx) (x y : Nat) : (Γ.rebind x).lookup y =
+    if x = y then some .bound else (Γ.lookup y).map (invalidate x) := by
+  have e : (Γ.rebind x).lookup y = ((Γ.store x .bound).lookup y).map (invalidate x) := by
+    simp only [lookup,rebind,Array.getElem?_map]
+    cases (Γ.store x .bound).slots[y]? <;> rfl
+  rw [e,read_store]; split <;> rfl
+
+def fresh (Γ : FactCtx) (x : Nat) := if (Γ.lookup x).isSome then Γ.rebind x else Γ
 
 theorem Holds.fresh (h : Holds Γ ρ) (x : Nat) (v : PureVal) :
     Holds (Γ.fresh x) (ρ.bind x v) := by
   unfold FactCtx.fresh
   split
-  · exact empty _ Γ.layout
+  · intro y g hy
+    rw [lookup_rebind] at hy
+    split at hy
+    next he =>
+      cases hy
+      subst y
+      exact ⟨⟨v,by simp [CallArity.lookup],trivial⟩,by simp [Fact.deps]⟩
+    next ne =>
+      obtain ⟨a,ha,rfl⟩ := Option.map_eq_some_iff.mp hy
+      obtain ⟨⟨w,hw,hg⟩,hd⟩ := h _ _ ha
+      have hit : (ρ.bind x v).lookup? y = some w := by rw [CallArity.lookup,ite_eq_right ne,hw]
+      unfold invalidate
+      split
+      · exact ⟨⟨w,hit,trivial⟩,by simp [Fact.deps]⟩
+      next hn =>
+        refine ⟨⟨w,hit,Fact.move hg ?_⟩,?_⟩
+        · intro i hi; rw [CallArity.lookup,ite_eq_right (by rintro rfl; contradiction)]
+        · intro i hi
+          rw [lookup_rebind,ite_eq_right (by rintro rfl; contradiction),Option.isSome_map]
+          exact hd _ hi
   next hx =>
     intro y g hy
     obtain ⟨⟨w,hw,hg⟩,hd⟩ := h _ _ hy
@@ -381,8 +416,8 @@ theorem jpCongr {u' e' : AnfExp}
 
 theorem letCongr {rep : SlotRep} {e' : AnfExp} (he : R ds ρ r = R ds σ r)
     (p : ∀ i v, R ds ρ r i = some v →
-      Same (E ds (ρ.bind x v) js e) (E ds (σ.bind x v) js e')) :
-    Same (E ds ρ js (.letVal x r e rep)) (E ds σ js (.letVal x r e' rep)) := by
+      Same (E ds (ρ.bind x v) js e) (E ds (σ.bind x v) ks e')) :
+    Same (E ds ρ js (.letVal x r e rep)) (E ds σ ks (.letVal x r e' rep)) := by
   rw [eLet,eLet,← he]
   have go {a b : PureVal → Run}
       (h : ∀ i v, R ds ρ r i = some v → Same (a v) (b v)) (m) :
@@ -784,13 +819,17 @@ theorem project {as : List AnfAtom} {vs : List PureVal} {i : Nat} {a : AnfAtom}
 
 /-- Lower a parallel binding to a spine when none of its earlier writes
     can capture a later operand. A failed operand still fails strictly. -/
-def copies : Vars → List AnfAtom → AnfExp → AnfExp
-  | x::ps, a::as, b => .letVal x (.atom a) (copies ps as b)
+def copies (layout : FieldLayout) : Vars → List AnfAtom → AnfExp → AnfExp
+  | x::ps, a::as, b => .letVal x (.atom a) (copies layout ps as b) (layout.rep x)
   | _, _, b => b
 
-theorem copies_ok {ps : Vars} {as : List AnfAtom} {vs : List PureVal} {b : AnfExp}
-    (len : ps.length = as.length) (fresh : ∀ y ∈ ps, y ∉ fv as) (he : evalPureAtoms ρ as = some vs) :
-    Same (E ds (ρ.bindMany ps vs) js b) (E ds ρ js (copies ps as b)) := by
+def sequential : Vars → List AnfAtom → Bool
+  | x::ps,_::as => !(fv as).contains x && sequential ps as
+  | _,_ => true
+
+theorem sequential_ok (layout : FieldLayout) {ps : Vars} {as : List AnfAtom} {vs : List PureVal} {b : AnfExp}
+    (len : ps.length = as.length) (fresh : sequential ps as = true) (he : evalPureAtoms ρ as = some vs) :
+    Same (E ds (ρ.bindMany ps vs) js b) (E ds ρ js (copies layout ps as b)) := by
   induction ps generalizing as vs ρ with
   | nil => cases as <;> try contradiction
            cases he; exact refl _ _ _ _
@@ -802,14 +841,28 @@ theorem copies_ok {ps : Vars} {as : List AnfAtom} {vs : List PureVal} {b : AnfEx
       split at he <;> try contradiction
       next v vs ha hv =>
         cases he
-        have hf (z) (hz : z ∈ y::ps) : z ∉ fv as :=
-          fun e => fresh z hz (List.mem_append_right (av a) e)
+        simp [sequential] at fresh
         have eq : Agree (fv as) (ρ.bind y v) ρ := by
           intro z hz
-          rw [lookup,ite_eq_right (by rintro rfl; exact hf y (by simp) hz)]
+          rw [lookup,ite_eq_right (by rintro rfl; exact fresh.1 hz)]
         rw [copies,constantLet (ds := ds) (ρ := ρ) (r := .atom a) (v := v) (fun _ => ha)]
-        exact fun n => (ih (Nat.succ.inj len) (fun z hz => hf z (List.mem_cons_of_mem _ hz))
+        exact fun n => (ih (Nat.succ.inj len) fresh.2
           (eq.atoms.trans hv) n).right
+
+theorem copies_ok (layout : FieldLayout) {ps : Vars} {as : List AnfAtom} {vs : List PureVal} {b : AnfExp}
+    (len : ps.length = as.length) (fresh : ∀ y ∈ ps, y ∉ fv as) (he : evalPureAtoms ρ as = some vs) :
+    Same (E ds (ρ.bindMany ps vs) js b) (E ds ρ js (copies layout ps as b)) := by
+  apply sequential_ok layout len _ he
+  clear he len
+  induction ps generalizing as with
+  | nil => rfl
+  | cons x ps ih =>
+    cases as with
+    | nil => rfl
+    | cons a as =>
+      have small (z) (h : z ∈ x::ps) : z ∉ fv as :=
+        fun e => fresh z h (List.mem_append_right (av a) e)
+      simp [sequential,small x (by simp),ih (as := as) (fun z hz => small z (by simp [hz]))]
 
 theorem selected {t : UInt16} {as : List AnfAlt} {ps : Vars} {b : AnfExp}
     {vs : List PureVal} {d : Option AnfExp}

@@ -12,7 +12,7 @@ the invariant of `LowerSsaSim.Certified`. -/
 set_option autoImplicit false
 namespace Sinter.Elab
 open Sinter.Ir Sinter.Perceus Sinter.Frontend Sinter.Backend Sinter.Cert
-open Sinter.Opt.AeGraph Sinter.Perceus.CheckPerceusSim
+open Sinter.Perceus.CheckPerceusSim
 
 /-- Two-way, fuel-independent agreement, including functions returned as values. -/
 def Equivalent (a b : AnfModule) : Prop :=
@@ -83,7 +83,7 @@ inductive ScheduleStep where
   | inferBorrows
   | elabPerceus
   | lowerSsa (enableTmc : Bool := true)
-  | aeGraph
+  | regions
   | assertZeroFreshAlloc
   | assertMinReuses (k : Nat)
   | assertMaxPap (k : Nat)
@@ -97,7 +97,7 @@ def ScheduleStep.label : ScheduleStep → String
   | .inferBorrows => "infer_borrows"
   | .elabPerceus => "elab_perceus"
   | .lowerSsa t => s!"lower_ssa (tmc := {t})"
-  | .aeGraph => "aegraph"
+  | .regions => "regions"
   | .assertZeroFreshAlloc => "assert_zero_alloc"
   | .assertMinReuses k => s!"assert_min_reuses {k}"
   | .assertMaxPap k => s!"assert_max_pap {k}"
@@ -177,11 +177,11 @@ structure Row where
   usage : Option Usage := none
 
 /-- Lowering is fixed by the RC output and one flag. Never use the arena-free
-lowerer when an operation needs the runtime. The RC checker only accepts the
-constructor fragment, so the seven-function heap interface suffices. -/
+lowerer when an operation needs the runtime. The allocator calls the collector. Include
+its complete dependency closure when a constructor needs the heap. -/
 def lowerChecked (p rc : AnfModule) (tmc : Bool) : SinterModule :=
   let rt := if p.funcs.all (fun d => d.layout.isEmpty && OleanPlugin.scalarBody d.body) then #[]
-            else Runtime.coreRuntimeFuncs
+            else Runtime.allocatorRuntime
   if tmc then Tmc.lower rc rt else Scalar.lower rc rt
 
 structure Prepared (src : AnfModule) where
@@ -243,7 +243,7 @@ def prepare (s : Prepared src) : ScheduleStep → Except String (Prepared src)
   | _ => .error "expected an ANF step"
 
 def manage (s : Prepared src) : Except String (Managed src) :=
-  let rc := elabPerceusSafe s.anf
+  let rc := perceusCompileModule s.anf
   if h : checkPerceusModule s.anf rc then .ok ⟨s,rc,h⟩
   else .error "Perceus replay rejected (check for residual PAP, dynamic apply, array or projection)"
 
@@ -255,7 +255,7 @@ private def complete (fn : SinterFunc) : Bool :=
     | _ => true
 
 def lower (s : Managed src) (tmc : Bool) : Except String (Lowered src) := do
-  if s.rc.funcs.length + Runtime.coreRuntimeFuncs.size > 65536 ||
+  if s.rc.funcs.length + Runtime.allocatorRuntime.size > 65536 ||
       s.rc.funcs.any (fun d => d.params.length > 255) then
     throw "procedure table or arity exceeds the SSA representation"
   let ir := lowerChecked s.anf s.rc tmc
@@ -265,13 +265,9 @@ def lower (s : Managed src) (tmc : Bool) : Except String (Lowered src) := do
   else throw "lowered module failed checkModuleWf"
 
 def rewrite (s : Lowered src) : Except String (Lowered src) :=
-  let (ir,tr) := optimizeAeGraph s.ir
-  if h : checkAeRewriteStrict s.ir ir tr then
-    if hw : checkModuleWf ir then
-      .ok ⟨s.toManaged,s.tmc,ir,hw,fun n xs mem =>
-        (checkAeRewrite_evalModule_sound _ _ _ n xs mem h).trans (s.preserves n xs mem)⟩
-    else .error "rewritten module failed checkModuleWf"
-  else .error "strict AeGraph replay rejected (entry calls are outside the strict fragment)"
+  let l := Sinter.Core.RegionLower.link 0 s.ir
+  .ok ⟨s.toManaged,s.tmc,Sinter.Core.RegionLower.lowerFrom 0 s.ir,l.wf s.wf,
+    fun n xs mem => (l.eval n xs mem).trans (s.preserves n xs mem)⟩
 
 def certify (s : Lowered src) : Except String (Image src) := do
   let some ⟨(x,xw),hx⟩ := (X64.emitModuleX64OfWf s.ir s.wf).attach | throw "x86-64 emission failed"
@@ -316,7 +312,7 @@ def advance (s : Stage src) (step : ScheduleStep) : Except String (Stage src) :=
   | .lowerSsa t =>
     let .managed p := s | throw "requires elab_perceus immediately before SSA (apart from assertions)"
     return .lowered (← lower p t)
-  | .aeGraph =>
+  | .regions =>
     let .lowered p := s | throw "requires SSA before any native assertions"
     return .lowered (← rewrite p)
   | .assertZeroFreshAlloc | .assertMinReuses _ | .assertMaxPap _ =>
@@ -389,7 +385,7 @@ theorem runCertifiedSchedule_sound {ops : List ScheduleStep} {out : Output src}
   exact checkPerceusModule_sound out.image.checked ev
 
 /-- A CFG invariant for the actual lowering discharges the remaining
-ANF-to-SSA obligation, once for every scheduled AeGraph rewrite. -/
+ANF-to-SSA obligation, once for every scheduled region pass. -/
 theorem runCertifiedSchedule_scalar {ops : List ScheduleStep} {out : Output src}
     (ok : runCertifiedSchedule src ops = .ok out)
     {I : LowerSsaSim.Invariant} {budget fuel : Nat} {v : UInt64}
@@ -410,7 +406,7 @@ def scalarExample : AnfModule :=
      body := .letVal 1 (.prim .add (.var 0) (.var 0)) (.ret (.var 1))}],0⟩
 
 def scalarSchedule : List ScheduleStep :=
-  [.specialize {},.unboxContify,.inferBorrows,.elabPerceus,.lowerSsa true,.aeGraph,
+  [.specialize {},.unboxContify,.inferBorrows,.elabPerceus,.lowerSsa true,.regions,
    .assertZeroFreshAlloc,.assertMaxSpills 0,.assertMaxCodeBytes 256,.emitCertifiedDualIsa]
 
 set_option maxRecDepth 65536 in

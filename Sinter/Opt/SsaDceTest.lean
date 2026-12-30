@@ -3,7 +3,7 @@ import Sinter.Frontend.Wasm
 import Sinter.Backend.RegAlloc
 
 namespace Sinter.Opt.Dce
-open Sinter.Ir Sinter.Backend Sinter.Frontend.Wasm AeGraph
+open Sinter.Ir Sinter.Backend Sinter.Frontend.Wasm
 
 /- (module (func (result i64) i64.const 7 i64.const 5 i64.add)) -/
 def foldedWasm : ByteArray := ByteArray.mk #[
@@ -14,11 +14,11 @@ set_option maxRecDepth 65536 in
 set_option maxHeartbeats 1000000 in
 theorem wasm_reclaims_feeders :
     (match compileWasmBinary foldedWasm, compileWasmBinaryTier2 foldedWasm with
-    | some before, some (after,tr) =>
+    | some before, some after =>
       let f := after.funcs[0]!
       let plan := linearScanAlloc f 10
       before.funcs[0]!.numOps == f.numOps + 1 &&
-      tr.funcs[0]!.steps.size == before.funcs[0]!.numOps.toNat &&
+      checkModuleWf after &&
       ((List.range f.numRegs.toNat).filter fun i =>
         f.regTypes[i]! == .i64 && plan.locOf i.toUInt16 == .erased).length >= 2 &&
       match evalModule 16 after [] #[] with
@@ -45,12 +45,6 @@ theorem across_call :
        match evalModule 7 m [39] #[] with
        | some (.returned 42 _ [a,b]) => a.obsId == 10 && b.obsId == 11
        | _ => false) = true := by decide +kernel
-
-set_option maxRecDepth 65536 in
-theorem tooth_sibling :
-    let dom := computeDomInfo diamond.funcs[0]!
-    dom.dominates 0 3 = true ∧ dom.dominates 1 3 = false ∧ dom.dominates 2 3 = false ∧
-      dom.dominates 1 2 = false := by decide +kernel
 
 /-- At any accepted pair of instruction positions, a protected slot
     must be present verbatim at the compacted PC. The read check also

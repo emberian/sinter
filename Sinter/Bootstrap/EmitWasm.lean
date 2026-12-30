@@ -5,7 +5,7 @@ import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 
 /-!
-# Step 2 Wasm 2.0 + SIMD128 + Tier-2 AEGraph Native Binary Emitter & Diff-Fuzz CLI (`Sinter.Bootstrap.EmitWasm`)
+# Step 2 Wasm 2.0 + SIMD128 + Tier-2 regions Native Binary Emitter & Diff-Fuzz CLI (`Sinter.Bootstrap.EmitWasm`)
 
 Provides three verified Step 2 entrypoints:
 1. **`sinter-emit-wasm <out_dir>`**:
@@ -18,14 +18,14 @@ Provides three verified Step 2 entrypoints:
    - `mach_wasm_blake3_tier1` & `mach_wasm_blake3_tier2` (BLAKE3 `v128` SIMD128 compression).
    - `mach_wasm_flexbox_tier1` & `mach_wasm_flexbox_tier2` (Flexbox `f32x4` SIMD128 layout solver).
    - `mach_wasm_lz4_tier1` & `mach_wasm_lz4_tier2` (LZ4 `i8x16.eq` + `i8x16.bitmask` + `popcnt` scanner).
-   Every emitted module is gated by `checkAeRewrite`, `checkNativeModuleX64`,
+   Every emitted module is gated by `checkNativeModuleX64`,
    `checkStandaloneHostElf64`, `checkNativeModuleArm64`, and `checkStandaloneMachO64`.
 2. **`sinter-emit-wasm --eval-wasm <module.wasm>`**:
-   Parses, validates, lowers, Tier-2 optimizes (`checkAeRewrite`), and evaluates `<module.wasm>`
+   Parses, validates, lowers, Tier-2 optimizes, and evaluates `<module.wasm>`
    for `tests/wasm_difffuzz.py` (`10,000+` module differential fuzzing vs `wasmtime`).
 3. **`sinter-emit-wasm --compile-wasm <module.wasm> <out_dir>`**:
    Compiles any external `.wasm` binary (e.g. `#![no_std]` Rust `rustc --target wasm32-unknown-unknown
-   -C target-feature=+simd128,+tail-call`) through Tier-2 `AEGraph` + `checkNativeModule*` into
+   -C target-feature=+simd128,+tail-call`) through Tier-2 `regions` + `checkNativeModule*` into
    standalone `libwasm_out.so` and `libwasm_out.dylib`.
 -/
 
@@ -33,7 +33,7 @@ set_option autoImplicit false
 
 namespace Sinter.Bootstrap.Wasm
 
-open Sinter.Ir Sinter.Isa.FloatSimd Sinter.Opt.AeGraph
+open Sinter.Ir Sinter.Isa.FloatSimd
 open Sinter.Frontend.Wasm Sinter.Backend Sinter.Cert
 open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
 
@@ -283,9 +283,9 @@ def lz4BitmaskWasmBytes : ByteArray :=
 /-- Assemble the unified Step 2 `SinterModule` combining:
     - `0`: `mach_wasm_tier1_lower`
     - `1..2`: `mach_wasm_simd_tail_demo` + its tail-call target (`funcId` shifted by `+1`)
-    - `3`: `mach_wasm_blake3_tier1`, `4`: `mach_wasm_blake3_tier2` (`checkAeRewrite` verified!)
-    - `5`: `mach_wasm_flexbox_tier1`, `6`: `mach_wasm_flexbox_tier2` (`checkAeRewrite` verified!)
-    - `7`: `mach_wasm_lz4_tier1`,     `8`: `mach_wasm_lz4_tier2` (`checkAeRewrite` verified!) -/
+    - `3`: `mach_wasm_blake3_tier1`, `4`: `mach_wasm_blake3_tier2`
+    - `5`: `mach_wasm_flexbox_tier1`, `6`: `mach_wasm_flexbox_tier2`
+    - `7`: `mach_wasm_lz4_tier1`,     `8`: `mach_wasm_lz4_tier2` -/
 private def shiftCalleeIds (delta : UInt16) (fn : SinterFunc) : SinterFunc :=
   let slots : Array SinterSlot := ((List.range fn.numOps.toNat).map fun i =>
     match fn.getSlot? i with
@@ -303,11 +303,11 @@ def buildStep2Module : Option SinterModule := do
   let demo0 := { (shiftCalleeIds 1 demoMod.funcs[0]!) with name := "mach_wasm_simd_tail_demo" }
   let demo1 := { (shiftCalleeIds 1 demoMod.funcs[1]!) with name := "mach_wasm_simd_tail_finisher" }
   let b3T1Mod ← compileWasmBinary blake3SimdWasmBytes "mach_wasm_blake3"
-  let (b3T2Mod, _) ← compileWasmBinaryTier2 blake3SimdWasmBytes "mach_wasm_blake3"
+  let b3T2Mod ← compileWasmBinaryTier2 blake3SimdWasmBytes "mach_wasm_blake3"
   let fbT1Mod ← compileWasmBinary flexboxSimdWasmBytes "mach_wasm_flexbox"
-  let (fbT2Mod, _) ← compileWasmBinaryTier2 flexboxSimdWasmBytes "mach_wasm_flexbox"
+  let fbT2Mod ← compileWasmBinaryTier2 flexboxSimdWasmBytes "mach_wasm_flexbox"
   let lzT1Mod ← compileWasmBinary lz4BitmaskWasmBytes "mach_wasm_lz4"
-  let (lzT2Mod, _) ← compileWasmBinaryTier2 lz4BitmaskWasmBytes "mach_wasm_lz4"
+  let lzT2Mod ← compileWasmBinaryTier2 lz4BitmaskWasmBytes "mach_wasm_lz4"
   let funcs : Array SinterFunc := #[
     mkWasmTier1LowerFunc,
     demo0, demo1,
@@ -341,7 +341,7 @@ private def emitSharedLibraries (mod : SinterModule) (libStem : String) :
   some (x64Code, x64Wit, armCode, armWit, so, dylib)
 
 /-- Compact 2-block `f64 + v128` `SinterModule` (`sampleFpSimdNativeMod`) proved in-kernel to pass:
-    1. Tier-2 `optimizeAeGraph` + `checkAeRewrite = true`.
+    1. Well-formed Tier-2 region lowering.
     2. SysV AMD64 SSE2/SSSE3/SSE4.1 native emission + `checkNativeModuleX64 = true`.
     3. Apple/Linux AArch64 FP/NEON native emission + `checkNativeModuleArm64 = true`. -/
 def sampleFpSimdNativeMod : SinterModule :=
@@ -349,7 +349,7 @@ def sampleFpSimdNativeMod : SinterModule :=
     #[.i64, .tok, .v128, .v128, .v128, .f64, .f64, .i64, .tok]
     #[{ startOp := 0, endOp := 8, paramsOff := 0, paramsCnt := 1, tokParam := 1 }]
     #[.sliceLoad .w128 true 2 0 0 1 0,
-      .sliceLoad .w128 true 3 0 0 1 0, -- redundant w128 load under tok 1 -> Tier-2 AEGraph GVN'd!
+      .sliceLoad .w128 true 3 0 0 1 0,
       .fpSimd FpSimdOp.i8x16Swizzle.code 4 2 3 noReg 0,
       .fpSimd FpSimdOp.f64x2ExtractLane.code 5 4 noReg noReg 0,
       .fpSimd FpSimdOp.f64Min.code 6 5 5 noReg 0,
@@ -362,8 +362,8 @@ def sampleFpSimdNativeMod : SinterModule :=
 set_option maxHeartbeats 800000 in
 set_option maxRecDepth 65536 in
 theorem sampleFpSimdNativeMod_x64_arm64_certified :
-    (let (t2Mod, tr) := optimizeAeGraph sampleFpSimdNativeMod
-     checkAeRewrite sampleFpSimdNativeMod t2Mod tr &&
+    (let t2Mod := Sinter.Core.RegionLower.middle 0 sampleFpSimdNativeMod
+     checkModuleWf t2Mod &&
      match X64.emitModuleX64 t2Mod, Arm64.emitModuleArm64 t2Mod with
      | some (xCode, xWit), some (aCode, aWit) =>
        checkNativeModuleX64 t2Mod xCode xWit &&
@@ -509,7 +509,7 @@ def renderStep2CertLean (mod : SinterModule)
   "def step2Arm64Wit : Arm64.Arm64ModWitness :=\n  " ++ fmtCertArm64Witness armWit ++ "\n\n" ++
   "def step2MachOExports : List MachOExport :=\n  " ++ machoExStr ++ "\n\n" ++
   "def step2MacosDylib : ByteArray :=\n  writeHostMachO64Dylib \"@rpath/libsinter_wasm.dylib\" step2MachOExports step2Arm64Code\n\n" ++
-  "/-- Concrete Step 2 Wasm+SIMD128+AEGraph x86-64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
+  "/-- Concrete Step 2 Wasm+SIMD128+regions x86-64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep2_x64_binary_certified :\n" ++
   "    (checkNativeModuleX64 step2CertifiedModule step2X64Code step2X64Wit &&\n" ++
   "     decide (step2X64Code.size > 1000)) = true := rfl\n\n" ++
@@ -518,7 +518,7 @@ def renderStep2CertLean (mod : SinterModule)
   "    (ZellicX86.ElfHeader.read (rdByte step2LinuxSo)).type = ZellicX86.ET_DYN ∧\n" ++
   "    (ZellicX86.ElfHeader.read (rdByte step2LinuxSo)).machine = ZellicX86.EM_X86_64 :=\n" ++
   "  ⟨writeHostElf64So_elfMagic _ _ _, (writeHostElf64So_type_machine _ _ _).1, (writeHostElf64So_type_machine _ _ _).2.1⟩\n\n" ++
-  "/-- Concrete Step 2 Wasm+SIMD128+AEGraph AArch64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
+  "/-- Concrete Step 2 Wasm+SIMD128+regions AArch64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep2_arm64_binary_certified :\n" ++
   "    (checkNativeModuleArm64 step2CertifiedModule step2Arm64Code step2Arm64Wit &&\n" ++
   "     decide (step2Arm64Code.size > 1000)) = true := rfl\n\n" ++
@@ -537,7 +537,7 @@ def main (args : List String) : IO UInt32 := do
   | ["--eval-wasm", wasmPath] =>
     let raw ← IO.FS.readBinFile wasmPath
     let some wm := parseWasmBinary raw | return 2
-    let some (mm, _) := compileWasmBinaryTier2 raw "run" | return 2
+    let some mm := compileWasmBinaryTier2 raw "run" | return 2
     let arena0 := initWasmMemoryArena wm
     let arena1 : ArenaView := {
       basePtr := 0x200000, maskPow2Minus1 := 4095, byteLen := 4096,
@@ -554,7 +554,7 @@ def main (args : List String) : IO UInt32 := do
       let fname := (line.splitOn "\t").headD ""
       let raw ← IO.FS.readBinFile s!"{dirPath}/{fname}"
       match parseWasmBinary raw, compileWasmBinaryTier2 raw "run" with
-      | some wm, some (mm, _) =>
+      | some wm, some mm =>
         let arena0 := initWasmMemoryArena wm
         let arena1 : ArenaView := {
           basePtr := 0x200000, maskPow2Minus1 := 4095, byteLen := 4096,
@@ -569,7 +569,7 @@ def main (args : List String) : IO UInt32 := do
   | ["--compile-wasm", wasmPath, outDir] =>
     IO.FS.createDirAll outDir
     let raw ← IO.FS.readBinFile wasmPath
-    let some (mm, _) := compileWasmBinaryTier2 raw "run"
+    let some mm := compileWasmBinaryTier2 raw "run"
       | IO.eprintln s!"FAIL: malformed or unsupported Wasm module {wasmPath}"; return 1
     let some (x64Code, _, armCode, _, so, dylib) := emitSharedLibraries mm "libwasm_out"
       | IO.eprintln "FAIL: certificate check rejected emitted native module"; return 1

@@ -98,10 +98,20 @@ for n in (0, 2, 254, 255, 4096):
 
 a = call("rawOctets", x)
 check(a, 8, 1, [x, *range(2, 9)])
+allocs = at(24)
+assert call("rawOctetUpdate", a) == a
+check(a, 8, 1, [8, *range(2, 8), x])
+assert call("rawOctetUpdate", a) == a and at(24) == allocs
 b = call("rawGrow", a, y)
 check(b, 8, 2, [x, *range(2, 9), y, *range(10, 17)])
 release(b)
 a = call("rawNested", x, y)
+check(a, 3, 1, [x, y, x])
+# Opening the record for reuse must still let both products disappear.
+allocs = at(24)
+assert call("rawNestedUpdate", a) == a
+check(a, 3, 1, [y, x, x])
+assert call("rawNestedUpdate", a) == a and at(24) == allocs
 check(a, 3, 1, [x, y, x])
 p = call("rawEscape", a)
 pair = at(p+8)

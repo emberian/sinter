@@ -55,23 +55,23 @@ def reflectInput (id : Ident) : CommandElabM Input := do
     | .error n => throwErrorAt id "Sinter needs an evaluator law for {n.toString} before lowering"
   match eraseEntry input.env (kernelName name) (some checked) with
   | .error e => throwErrorAt id "Sinter erasure of {name} failed: {reprStr e}"
-  | .ok (i,s) => return ⟨name,input.env,input.count,micros,⟨s.outFuncs.toList,i⟩,s.fnTable⟩
+  | .ok (i,s) =>
+    -- The interactive Nat adapter has the same small-intermediate
+    -- contract as the tagged dynlib entry. Normalize its scalar operations
+    -- before recording the source of the schedule's equivalence proof.
+    let ds := s.outFuncs.toList
+    let tagged := ds[i]?.any fun d => OleanPlugin.taggedABI input.env (kernelName name) d.params.length
+    let ds := if tagged then ds.map fun d => {d with body := OleanPlugin.pluginScalars (fun f => f) d.body}
+      else ds
+    return ⟨name,input.env,input.count,micros,⟨ds,i⟩,s.fnTable⟩
 
 
 def defaultSteps : List ScheduleStep :=
   [.specialize {}, .unboxContify, .inferBorrows, .elabPerceus, .lowerSsa true,
-    .aeGraph, .emitCertifiedDualIsa]
+    .regions, .emitCertifiedDualIsa]
 
-/-- Inspection can show an unoptimized baseline when strict replay declines a
-candidate. Explicit schedules always fail at that instruction. -/
 def baseline (i : Input) : Except ScheduleError (Output i.raw × String) :=
-  match runCertifiedSchedule i.raw defaultSteps with
-  | .ok p => .ok (p,"strict AeGraph accepted")
-  | .error e =>
-    if e.step == "aegraph" then
-      let steps := defaultSteps.filter fun | .aeGraph => false | _ => true
-      (runCertifiedSchedule i.raw steps).map (·,s!"AeGraph skipped: {e.reason}")
-    else .error e
+  (runCertifiedSchedule i.raw defaultSteps).map (·,"region lowering")
 
 /-- Local to this command environment. Replay the selected schedule when the
 user asks to execute it, so edits and attribute changes cannot reuse old code. -/
@@ -266,8 +266,11 @@ private def armMnemonic (inst : ArmInst) : String :=
 private def decodeAt (code : ByteArray) (pc : Nat) (x86 : Bool) : Except String (Nat × String) := do
   if x86 then
     let getByte := fun k => code.data[pc+k]?.map UInt8.toBitVec
-    let .ok inst := ZellicX86.Decode.decode default getByte
-      | throw s!"x86-64 decode failed at +0x{hex pc 8}"
+    -- Match the decoder profile used by the allocator's TZCNT and
+    -- VEX-encoded BLSR execution witnesses.
+    let features := { (default : ZellicX86.Features) with bmi1 := true, avx := true }
+    let .ok inst := ZellicX86.Decode.decode features getByte
+      | throw s!"x86-64 decode failed at +0x{hex pc 8} near {(code.extract pc (pc+15)).data.toList.map fun b => hex b.toNat 2}"
     return (inst.len,mnemonic (reprStr inst.mn))
   else
     if pc + 4 > code.size then

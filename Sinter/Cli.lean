@@ -85,6 +85,7 @@ private structure CliOpts where
   launch : Option (Nat × Output) := none
   requireReplay : Bool := false
   profile : Bool := false
+  fipStats : Bool := false
   target : Option NativeTarget := none
   fast : Bool := false
   allowPartial : Bool := false
@@ -145,6 +146,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--target" :: t :: rest, opts => do
     if opts.target.isSome then throw "duplicate --target"
     parseArgs rest { opts with target := some (← nativeTarget t) }
+  | "--fip-stats" :: rest, opts => parseArgs rest { opts with fipStats := true }
   | "--profile" :: rest, opts => parseArgs rest { opts with profile := true }
   | "--plugin" :: rest, opts =>
     parseArgs rest { opts with pluginMode := true }
@@ -178,6 +180,26 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
       parseArgs rest { opts with mode := arg }
     else
       parseArgs rest { opts with inputs := arg :: opts.inputs }
+
+/-- Optional statistics on the optimized declarations with inferred borrowing.
+The analyzer assumes unique supply of owned arguments. -/
+private def fipStats (ds : List Sinter.Perceus.AnfFunDecl) : IO Unit := do
+  let mut funded := 0
+  let mut deficits := 0
+  let mut captures := 0
+  let mut unknown := 0
+  let mut oversized := 0
+  let mut overflow := 0
+  for d in ds do
+    let c := Sinter.Core.analyzeFip d
+    match c.blame with
+    | none => funded := funded + 1
+    | some (.creditDeficit ..) => deficits := deficits + 1
+    | some (.closureCapture ..) => captures := captures + 1
+    | some (.unknownCost ..) => unknown := unknown + 1
+    | some (.oversized ..) => oversized := oversized + 1
+    | some (.overflow ..) => overflow := overflow + 1
+  IO.println s!"FIP declarations={ds.length} funded={funded} deficits={deficits} captures={captures} unknown={unknown} oversized={oversized} overflow={overflow}"
 
 private def phaseTime (opts : CliOpts) (phase : String) (start : Nat) : IO Nat := do
   let tick ← IO.monoNanosNow
@@ -458,7 +480,7 @@ private def optimizeWasm (opts : CliOpts) (input : ByteArray) : IO UInt32 := do
   let some raw := compileWasmModule src | do
     IO.eprintln "sinterc: invalid Wasm input or unsupported SSA lowering"
     return 1
-  writeWasm opts (WasmEmit.reemit src (Sinter.Opt.checkedDce raw) opts.profile)
+  writeWasm opts (WasmEmit.reemit src (Sinter.Opt.eliminateDeadPureSlots raw) opts.profile)
 
 private def kNameToDotted : KName → String
   | .anonymous => ""
@@ -541,7 +563,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let some [port,arrayAlloc,arrayPrepare,alloc,drop,drain,add,mul] :=
       (extra ++ launchRoots).mapM (fun i => p.relocate? i.toNat) | return 1
   let mod := (← optimizeLinked opts p.rtCount p.ir).val
-  let _ ← phaseTime opts "AeGraph" lowered
+  let _ ← phaseTime opts "Regions" lowered
   let some entry := p.relocate? idx | return 1
   unless mod.funcs[entry]?.any (·.arity.toNat == arity) do
     IO.eprintln "sinterc: process entry arity changed during erasure"
@@ -623,7 +645,7 @@ private def emitLowered (opts : CliOpts) (artifact : ExecutableArtifact)
       pure (p.ir,p.rtCount,exports,some p)
   let linked ← phaseTime opts "linkRuntime" lowered
   if opts.wasm then
-    let mod := Sinter.Opt.checkedDce raw
+    let mod := Sinter.Opt.eliminateDeadPureSlots raw
     unless checkModuleWf mod do
       IO.eprintln "sinterc: ill-formed SSA after lowering"
       return 1
@@ -631,7 +653,7 @@ private def emitLowered (opts : CliOpts) (artifact : ExecutableArtifact)
     if rc == 0 then IO.println s!"containsPartialDefs={artifact.containsPartialDefs}"
     return rc
   let mod := (← optimizeLinked opts rtCount raw).val
-  let checked ← phaseTime opts "AeGraph" linked
+  let checked ← phaseTime opts "Regions" linked
   let rc ← emitLinked (.inl mod) exports (opts.withSummaries artifact) slice artifact.containsPartialDefs save
   let _ ← phaseTime opts "RegAlloc+Emit" checked
   return rc
@@ -689,6 +711,7 @@ private def compileIndexed (env : KEnv) (entrySpecs : List (String × KName)) (r
       let optAt ← phaseTime opts "Specialize+Unbox" erased
       let loweredUnits := lowerUnits plan.lower plan.keep optimized.1 optimized.2 used rt fuel process
       let artifact := loweredUnits.1
+      if opts.fipStats then fipStats artifact.summaries
       if opts.profile then
         IO.eprintln s!"PROFILE ANF slots {optimized.1.funcs.length} -> {loweredUnits.2.prunedSize} reachable -> {artifact.summaries.length} lowered"
       have provenance := indexedResult (plan := plan) (rt := rt) hi he
@@ -777,7 +800,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         let out ← optimizeLinked opts p.rtCount p.ir
         pure (PreparedMiddle.mk out.val (prepareReplay out.val) out.property)
       let cache := (runtimeRows linked.property result).getD result.cache
-      let _ ← phaseTime opts "AeGraph" linkedAt
+      let _ ← phaseTime opts "Regions" linkedAt
       let program : Sinter.Perceus.HeapProgram := ⟨result.ir, by
         rw [result.exact]
         exact Sinter.Perceus.HeapOrigin.indexed compiled linked.property⟩
@@ -848,6 +871,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let (opt, exports) := Specialize.optimizeEntries anf exports
       let optimized ← phaseTime opts "Specialize+Unbox" erased
       let artifact := lowerEntries opt exports used (if process then processRuntime else rt) opts.fuel process opts.wasm
+      if opts.fipStats then fipStats artifact.summaries
       let lowered ← phaseTime opts "Perceus+Lower" optimized
       if process then return ← emitProcess artifact opts lowered
       return ← emitLowered opts artifact rt lowered save
@@ -1067,7 +1091,7 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         | none =>
           IO.eprintln s!"sinterc: malformed or unsupported Wasm module {path} (entry={entryExport})"
           return 1
-        | some (mm, _) =>
+        | some mm =>
           let exports := (List.range mm.funcs.size).map fun fi => (mm.funcs[fi]!.name, fi)
           emitNativeModule (.inl mm) exports opts.outDir opts.libStem opts
       | _ =>

@@ -764,123 +764,9 @@ def checkPerceusModule (p r : AnfModule) : Bool :=
   p.funcs[p.entryFunc]?.any (checkEntry p) &&
   checkDecls p.funcs p.funcs r.funcs
 
-/-! ## Producer
-
-Reserve outer roots at join definitions and keep them through intervening lets
-and matches. Each incoming edge transfers exactly the declared multiset.
-Tokens follow control flow until a matching constructor or a terminal edge.
--/
-def atomVars (as : List AnfAtom) : Vars :=
-  as.filterMap fun a => match a with | .var x => some x | _ => none
-
-def callUses (D : Decls) (i : Nat) (as : List AnfAtom) : Vars × Vars :=
-  match D[i]? with
-  | none => (atomVars as, [])
-  | some d => (d.params.zip as).foldr (fun item acc =>
-    match item with
-    | ((_, .owned), .var x) => (x :: acc.1, acc.2)
-    | ((_, .borrowed), .var x) => (acc.1, x :: acc.2)
-    | _ => acc) ([], [])
-
-def uses (D : Decls) : AnfRhs → Vars × Vars
-  | .atom a => (atomVars [a], [])
-  | .ctorBox _ as | .reuseCtor _ _ as => (atomVars as, [])
-  | .directCall i as => callUses D i as
-  | _ => ([], [])
-
-def minus (o xs : Vars) := xs.foldl List.erase o
-def balance (o needs : Vars) (b : AnfExp) :=
-  (minus needs o).foldr AnfExp.dup (prependDrops (minus o needs) b)
-
-abbrev OpenTokens := List (Nat × Nat)
-def finish (ts : OpenTokens) (b : AnfExp) : AnfExp :=
-  ts.foldr (fun z => AnfExp.dropReuse z.1) b
-
-def recycle (ts : OpenTokens) (rhs : AnfRhs) : AnfRhs × OpenTokens :=
-  match rhs with
-  | .ctorBox t as =>
-    match ts.find? (fun z => sameSlabClass z.2 as.length) with
-    | some z => (.reuseCtor z.1 t as, ts.erase z)
-    | none => (rhs, ts)
-  | _ => (rhs, ts)
-
-def liveIn (js : Joins) (e : AnfExp) (x : Nat) :=
-  (reserved js).contains x || expMentionsVar x e
-
-def payload (js : Joins) (x : Nat) (xs : Vars) (b : AnfExp) : Vars × AnfExp :=
-  match projected x 0 xs.length b with
-  | some (ys,d) =>
-    if xs != ys && !(xs.any (liveIn js d)) then (ys,d) else (xs,b)
-  | none => (xs,b)
-
-def elabAt (D : Decls) : Nat → Joins → Vars → OpenTokens → Nat → AnfExp → AnfExp
-  | 0, _, _, _, _, e => e
-  | n+1, js, o, ts, fresh, e =>
-    let go := elabAt D n
-    match e with
-    | .ret a => finish ts (balance o (atomVars [a]) (.ret a))
-    | .jmp i as =>
-      let cap := ((js.find? (fun j => j.id == i)).map Join.cap).getD []
-      finish ts (balance o (atomVars as ++ cap) (.jmp i as))
-    | .tailCall i as =>
-      let (move, loans) := callUses D i as
-      let hold := o.filter loans.contains
-      let result := if hold.isEmpty then AnfExp.tailCall i as else
-        .letVal fresh (.directCall i as) (prependDrops hold (.ret (.var fresh)))
-      finish ts (balance o (move ++ hold) result)
-    | .letVal x s b rep =>
-      let (r, rest) := recycle ts s
-      let (move, loans) := uses D r
-      let keep := o.filter (liveIn js b)
-      let after := o.filter fun y => !keep.contains y &&
-        (loans.contains y || (!move.contains y && rhsTouchesVar y r))
-      let proj := match r with | .projField .. => true | _ => false
-      let promote := proj && expMentionsVar x b
-      let o' := if proj && !promote then keep else x :: keep
-      let body := prependDrops after (go js o' rest fresh b)
-      balance o (move ++ keep ++ after) (.letVal x r (if promote then .dup x body else body) rep)
-    | .ifScalar a l r => .ifScalar a (go js o ts fresh l) (go js o ts fresh r)
-    | .jp i xs d b =>
-      let cap := capture o js xs d
-      let next := (⟨i,xs,cap⟩ : Join) :: js
-      .jp i xs (go next (xs.reverse ++ cap) [] fresh d) (go next o ts fresh b)
-    | .cases x as d =>
-      .cases x (as.map fun
-        | .mk t sc xs b =>
-          let (ys,d) := payload js x xs b
-          if !sc && o.contains x && !liveIn js d x then
-            .mk t sc xs (.reset fresh x xs.length ys
-              (go js (ys.reverse ++ o.erase x) ((fresh,xs.length) :: ts) (fresh+1) d))
-          else
-            let promote := xs.filter (fun y => expMentionsVar y b)
-            .mk t sc xs (promote.foldr AnfExp.dup (go js (promote.reverse ++ o) ts fresh b)))
-        (d.map (go js o ts fresh))
-    | _ => e
-
-mutual
-def maxBinder : AnfExp → Nat
-  | .letVal x _ b _ => max x (maxBinder b)
-  | .ifScalar _ l r => max (maxBinder l) (maxBinder r)
-  | .jp _ xs d b => xs.foldl max (max (maxBinder d) (maxBinder b))
-  | .cases _ as d => max (altBinder as) (match d with | some e => maxBinder e | none => 0)
-  | _ => 0
-def altBinder : List AnfAlt → Nat
-  | [] => 0
-  | .mk _ _ xs b :: as => xs.foldl max (max (maxBinder b) (altBinder as))
-end
-
-/-- Produce a candidate for pure constructor ANF. The source may be malformed
-or use unsupported operations. Use `compile` to validate before execution. -/
-def elabPerceusSafe (m : AnfModule) : AnfModule :=
-  { m with funcs := m.funcs.map fun d =>
-    let fresh := max d.nextFreshId (((d.params.map Prod.fst).foldl max (maxBinder d.body)) + 1)
-    let n := height d.body
-    { d with body := elabAt m.funcs n [] (formal d.params).owned [] fresh d.body
-             nextFreshId := fresh + n } }
-
 /-- The producer is untrusted. This is the checked compilation entry point. -/
 def compile (p : AnfModule) : Option AnfModule :=
-  let r := elabPerceusSafe p
+  let r := perceusCompileModule p
   if checkPerceusModule p r then some r else none
 
 /-! ## Executable regression tests -/
@@ -909,10 +795,10 @@ def casesBorrowedFieldUafMod : AnfModule :=
   { funcs := [consume, main], entryFunc := 1 }
 
 def run (m : AnfModule) (h : RcHeap) (e : RcEnv) :=
-  let r := elabPerceusSafe m
+  let r := perceusCompileModule m
   evalRcExp 48 r.funcs h e [] r.funcs[r.entryFunc]!.body
 
-def accepted (p : AnfModule) := checkPerceusModule p (elabPerceusSafe p)
+def accepted (p : AnfModule) := checkPerceusModule p (perceusCompileModule p)
 
 theorem tailCallBorrow_ok :
     accepted tailCallBorrowMod = true ∧
@@ -933,10 +819,7 @@ theorem casesBorrowedField_ok :
       { cells := #[.live 1 (.ctor 1 [.scalar 42]), .free], freshAllocs := 2, freeCount := 1 }) :=
   ⟨rfl, rfl, rfl⟩
 
-/-- Verifies that the production `Anf.perceusCompileModule` pass ITSELF (not just `elabPerceusSafe`)
-    satisfies `checkPerceusModule` and exact leak-free `evalRcExp` on all three Round-1 Perceus fixes:
-    (5a) borrowed tail-call demotion, (5b) outer owned capture across `.jp`/`.jmp`, and
-    (5c) non-reset boxed `.cases` live-field `dup` before scrutinee consumption! -/
+/-- Production RC handles borrowed tail calls, join captures and case fields. -/
 theorem perceusCompileModule_passes_all_three_rc_fixes :
     let rA := perceusCompileModule tailCallBorrowMod
     let rB := perceusCompileModule jpFreeOwnedMod
@@ -959,8 +842,8 @@ def sharePair := triple (.letVal 3 (.ctorBox 7 [.var 0, .var 0, .var 1]) (.ret (
 
 theorem sharePair_ok :
     accepted sharePair = true ∧
-    (elabPerceusSafe sharePair).funcs[0]!.body =
-      .dup 0 (.drop 2 (.letVal 3 (.ctorBox 7 [.var 0, .var 0, .var 1]) (.ret (.var 3)))) ∧
+    (perceusCompileModule sharePair).funcs[0]!.body =
+      .drop 2 (.dup 0 (.letVal 3 (.ctorBox 7 [.var 0, .var 0, .var 1]) (.ret (.var 3)))) ∧
     evalPureModule 16 sharePair [.ctor 2 [], .scalar 4, .ctor 8 []] =
       some (.ctor 7 [.ctor 2 [], .ctor 2 [], .scalar 4]) ∧
     run sharePair { cells := #[.live 1 (.ctor 2 []), .live 1 (.ctor 8 [])] }
@@ -1022,7 +905,7 @@ def bindings (s : Store) (xs : Vars) := xs.map fun x => (x,s x)
 def put (s : Store) (x : Nat) (v : RcVal) : Store := fun y => if y = x then v else s y
 
 def Fits (t : ReuseTok) (n : Nat) := ∀ i k, t = .hole i k → k = n
-def Tokens : OpenTokens → List (Nat × ReuseTok) → Prop
+def Tokens : List (Nat × Nat) → List (Nat × ReuseTok) → Prop
   | [], [] => True
   | (x,k) :: ts, (y,t) :: us => x = y ∧ Fits t k ∧ Tokens ts us
   | _, _ => False
@@ -2493,7 +2376,7 @@ theorem rbInsert_ok :
     evalPureModule 32 pureRbModule
       [.ctor 1 [.scalar 1,.scalar 0,.scalar 10,.scalar 100,.scalar 0],.scalar 10,.scalar 999] =
       some (.ctor 1 [.scalar 1,.scalar 0,.scalar 10,.scalar 999,.scalar 0]) ∧
-    evalRcModule 48 (elabPerceusSafe pureRbModule)
+    evalRcModule 48 (perceusCompileModule pureRbModule)
       [.ctor 1 [.scalar 1,.scalar 0,.scalar 10,.scalar 100,.scalar 0],.scalar 10,.scalar 999] =
       .ok (.ptr 0, { cells := #[.live 1 (.ctor 1
         [.scalar 1,.scalar 0,.scalar 10,.scalar 999,.scalar 0])], freshAllocs := 1, reuseHits := 1 }) :=
@@ -2507,12 +2390,11 @@ def borrowedProject : AnfModule :=
 theorem borrowedProject_ok :
     accepted borrowedProject = true ∧
     evalPureModule 16 borrowedProject [.ctor 1 [.ctor 2 []]] = some (.ctor 2 []) ∧
-    evalRcModule 24 (elabPerceusSafe borrowedProject) [.ctor 1 [.ctor 2 []]] =
+    evalRcModule 24 (perceusCompileModule borrowedProject) [.ctor 1 [.ctor 2 []]] =
       .ok (.ptr 0, { cells := #[.live 1 (.ctor 2 []),.free], freshAllocs := 2, freeCount := 1 }) :=
   ⟨rfl,rfl,rfl⟩
 
-/-- A sequence of explicit projections may be folded only when the arity and
-order have been established. The second input cell stays at the same address. -/
+/-- Both projected values must survive the drop of the source object. -/
 def swapFields : AnfModule :=
   { funcs := [
     { name := "swap", params := [(0,.owned)], body := .cases 0 [
@@ -2523,14 +2405,15 @@ def swapFields : AnfModule :=
 
 theorem swapFields_ok :
     accepted swapFields = true ∧
-    (elabPerceusSafe swapFields).funcs[0]!.body =
-      .cases 0 [.mk 4 false [1,2] (.reset 1000 0 2 [3,4]
-        (.letVal 5 (.reuseCtor 1000 5 [.var 4,.var 3]) (.ret (.var 5))))] none ∧
+    (perceusCompileModule swapFields).funcs[0]!.body =
+      .cases 0 [.mk 4 false [1,2] (.letVal 3 (.projField 0 0) (.dup 3
+        (.letVal 4 (.projField 0 1) (.dup 4 (.drop 0
+          (.letVal 5 (.ctorBox 5 [.var 4,.var 3]) (.ret (.var 5))))))))] none ∧
     evalPureModule 12 swapFields [.ctor 4 [.ctor 0 [],.scalar 9]] =
       some (.ctor 5 [.scalar 9,.ctor 0 []]) ∧
-    evalRcModule 12 (elabPerceusSafe swapFields) [.ctor 4 [.ctor 0 [],.scalar 9]] =
-      .ok (.ptr 1, { cells := #[.live 1 (.ctor 0 []),.live 1 (.ctor 5 [.scalar 9,.ptr 0])],
-                     freshAllocs := 2, reuseHits := 1 }) := ⟨rfl,rfl,rfl,rfl⟩
+    evalRcModule 12 (perceusCompileModule swapFields) [.ctor 4 [.ctor 0 [],.scalar 9]] =
+      .ok (.ptr 2, { cells := #[.live 1 (.ctor 0 []),.free,.live 1 (.ctor 5 [.scalar 9,.ptr 0])],
+                     freshAllocs := 3, freeCount := 1 }) := ⟨rfl,rfl,rfl,rfl⟩
 
 /-- Pass one object to an owned and a borrowed parameter. The borrowed
 parameter pins the old object across a shared reset. Both versions survive. -/
@@ -2547,7 +2430,7 @@ theorem snapshots_ok :
     accepted snapshots = true ∧
     evalPureModule 16 snapshots [.ctor 0 [.ctor 3 []]] =
       some (.ctor 2 [.ctor 0 [.ctor 3 []],.ctor 1 [.ctor 3 []]]) ∧
-    evalRcModule 24 (elabPerceusSafe snapshots) [.ctor 0 [.ctor 3 []]] =
+    evalRcModule 24 (perceusCompileModule snapshots) [.ctor 0 [.ctor 3 []]] =
       .ok (.ptr 3,
         { cells := #[.live 2 (.ctor 3 []),.live 1 (.ctor 0 [.ptr 0]),
                      .live 1 (.ctor 1 [.ptr 0]),.live 1 (.ctor 2 [.ptr 1,.ptr 2])],
@@ -2561,10 +2444,10 @@ def twoEdges : AnfModule :=
 
 theorem twoEdges_ok :
     accepted twoEdges = true ∧
-    evalRcModule 16 (elabPerceusSafe twoEdges) [.ctor 9 [],.scalar 1,.scalar 8] =
+    evalRcModule 16 (perceusCompileModule twoEdges) [.ctor 9 [],.scalar 1,.scalar 8] =
       .ok (.ptr 1, { cells := #[.live 2 (.ctor 9 []),.live 1 (.ctor 1 [.ptr 0,.ptr 0])],
                      freshAllocs := 2 }) ∧
-    evalRcModule 16 (elabPerceusSafe twoEdges) [.ctor 9 [],.scalar 0,.scalar 8] =
+    evalRcModule 16 (perceusCompileModule twoEdges) [.ctor 9 [],.scalar 0,.scalar 8] =
       .ok (.ptr 1, { cells := #[.live 1 (.ctor 9 []),.live 1 (.ctor 1 [.ptr 0,.scalar 8])],
                      freshAllocs := 2 }) := ⟨rfl,rfl,rfl⟩
 
@@ -2576,7 +2459,7 @@ def tailLoop : AnfModule :=
 
 theorem tailLoop_ok :
     accepted tailLoop = true ∧ evalPureModule 16 tailLoop [.scalar 3] = some (.scalar 42) ∧
-    evalRcModule 24 (elabPerceusSafe tailLoop) [.scalar 3] = .ok (.scalar 42,{}) :=
+    evalRcModule 24 (perceusCompileModule tailLoop) [.scalar 3] = .ok (.scalar 42,{}) :=
   ⟨rfl,rfl,rfl⟩
 
 theorem tooth_wrong_order :
@@ -2597,11 +2480,11 @@ theorem tooth_open_hole :
       false := rfl
 
 theorem checked_example :
-    compile mapPairs = some (elabPerceusSafe mapPairs) ∧
-    checkPerceusModule mapPairs (elabPerceusSafe mapPairs) = true ∧
+    compile mapPairs = some (perceusCompileModule mapPairs) ∧
+    checkPerceusModule mapPairs (perceusCompileModule mapPairs) = true ∧
     evalPureModule 16 mapPairs [.ctor 1 [.scalar 5,.ctor 0 []]] =
       some (.ctor 1 [.scalar 6,.scalar 0]) ∧
-    evalRcModule 24 (elabPerceusSafe mapPairs) [.ctor 1 [.scalar 5,.ctor 0 []]] =
+    evalRcModule 24 (perceusCompileModule mapPairs) [.ctor 1 [.scalar 5,.ctor 0 []]] =
       .ok (.ptr 1,
         { cells := #[.free,.live 1 (.ctor 1 [.scalar 6,.scalar 0])], freshAllocs := 2, reuseHits := 1, freeCount := 1 }) := ⟨rfl,rfl,rfl,rfl⟩
 

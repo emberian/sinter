@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.AeGraph
+import Sinter.Ir.RegisterFacts
+import Sinter.Ir.WfFast
 import Sinter.Refine.BitSet
 
 /-! Backwards demand over SSA definitions. A two-PC simulation relates
@@ -8,7 +9,7 @@ import Sinter.Refine.BitSet
     Observation exposes both PC and the entire low register array. -/
 set_option autoImplicit false
 namespace Sinter.Opt
-open Sinter.Ir AeGraph Sinter.Refine
+open Sinter.Ir Sinter.Ir.RegisterFacts Sinter.Refine
 namespace Dce
 
 def totalAlu : AluOp → Bool
@@ -149,16 +150,19 @@ private def pack (f : SinterFunc) (l : Live) (ss : List SinterSlot) : SinterFunc
     blocks := relocate l ss f.blocks, numOps := slots.size.toUInt32,
     opsSlab := ops, opExt := ext, decoded := SinterFunc.fromSlots slots ops ext rfl rfl }
 
--- Removing dead values can shorten a live-through row. Check the new
--- call-token index against the independent backwards equations.
-private def liveRows (g : SinterFunc) :=
-  g.blockSlices.any (Liveness.valid g)
+/-- Once an SSA image is published we keep the exact call rows and CFG
+    liveness commitments. Compact the other cases at initial construction. -/
+def leaf (f : SinterFunc) : Bool :=
+  f.blocks.size == 1 && f.decodeAllSlots.any fun ss =>
+    ss.all fun
+      | .call .. | .br .. | .brCond .. | .brTable .. => false
+      | _ => true
 
 def compactSpec (f : SinterFunc) : SinterFunc :=
   let l := liveness f
   if l.pin then f else
   match f.decodeAllSlots with
-  | some ss => if windows f ss && liveRows (pack f l ss) then pack f l ss else f
+  | some ss => if windows f ss then pack f l ss else f
   | none => f
 
 @[inline] private def pushWord (out : ByteArray) (w : UInt64) : ByteArray :=
@@ -216,7 +220,7 @@ def compact (f : SinterFunc) : SinterFunc :=
   let l := liveness f
   if l.pin then f else
   match f.decodeAllSlots with
-  | some ss => if windows f ss && liveRows (assemble f l ss (emitKept l ss) (emitKept_eq ..)) then assemble f l ss (emitKept l ss) (emitKept_eq ..) else f
+  | some ss => if windows f ss then assemble f l ss (emitKept l ss) (emitKept_eq ..) else f
   | none => f
 
 theorem compact_eq : @compactSpec = @compact := by
@@ -569,7 +573,7 @@ theorem checkFn_compact (f : SinterFunc) : checkFn f (compact f) = true := by
     | some ss =>
       dsimp only
       split
-      next ok => exact check_pack h pin (Bool.and_eq_true_iff.mp ok).1
+      next ok => exact check_pack h pin ok
       · exact same
 
 theorem compact_signature (f : SinterFunc) :
@@ -591,6 +595,16 @@ we relate the two sets in both directions on live registers, and by
 inclusion on all registers. This also handles joins and cyclic CFGs.
 The same invariant then discharges the operand and freshness checks.
 -/
+open Liveness in
+theorem inputs_single (b : Flow) (h : b.succs = []) : ∃ ins, Liveness.inputs [b] = some ins := by
+  simp only [Liveness.inputs,List.length_cons,List.length_nil,List.replicate_succ,List.replicate_zero]
+  rw [solveLive]
+  simp only [List.map_cons,List.map_nil,h,List.foldl_nil,List.filter_nil,Cert.joinRegs]
+  split
+  · exact ⟨_,rfl⟩
+  rw [solveLive]
+  simp [h,Cert.joinRegs]
+
 namespace Typing
 
 private abbrev Ds := List VReg
@@ -1391,7 +1405,7 @@ private theorem cut_move (b : SinterBlock) (l : Live) (dec : f.decodeAllSlots = 
   exact Nat.le_add_right _ _
 
 private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some ss)
-    (w : windows f ss = true) (valid : liveRows (pack f l ss) = true) (reads : Closed f ss l) (ok : checkFuncWf mods f = true) :
+    (w : windows f ss = true) (localOnly : leaf f = true) (reads : Closed f ss l) (ok : checkFuncWf mods f = true) :
     checkFuncWf mods (pack f l ss) = true := by
   let g := pack f l ss
   let kept := ss.filter (retain l)
@@ -1438,8 +1452,48 @@ private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some
   simp only [checkFuncWf,sliceF,checkFuncSlices,Bool.and_eq_true] at ok
   simp only [checkFuncWf,sliceG,checkFuncSlices,Bool.and_eq_true,sz]
   refine ⟨⟨⟨⟨ok.1.1.1.1,ok.1.1.1.2⟩,ext⟩,beq_iff_eq.mpr bytes⟩,⟨fr.observe ok.2.1.1,?_⟩,?_⟩
-  · change liveRows g = true at valid
-    simpa only [liveRows,sliceG,Option.any] using valid
+  · have source := ok.2.1.2
+    rw [Liveness.valid,dec] at source
+    cases hs : Liveness.inputs (Liveness.flows f xs) <;> rw [hs] at source <;> try contradiction
+    have ranges := List.all_eq_true.mp (Bool.and_eq_true_iff.mp source).1
+    simp only [leaf,dec,Bool.and_eq_true,beq_iff_eq,Option.any_some,List.all_eq_true] at localOnly
+    have num : g.blocks.size = 1 := sz.trans localOnly.1
+    have blocks : g.blocks.toList = [g.blocks[0]!] := by
+      have eq : g.blocks = #[g.blocks[0]!] := by
+        apply Array.ext (by simp [num])
+        intro i hi _
+        have z : i = 0 := by omega
+        subst i
+        rw [getElem!_pos g.blocks 0 (by omega)]
+        rfl
+      exact congrArg Array.toList eq
+    let b := g.blocks[0]!
+    have slices : ys.toList = [cut kept b] := by simp [ys,slicesOf,num,List.range_succ,b]
+    have flows : Liveness.flows g ys = [Liveness.flowOf g b (cut kept b)] := by
+      rw [Liveness.flows,slices,blocks]; rfl
+    have mem (s) (h : s ∈ kept) : s ∈ ss := (List.mem_filter.mp h).1
+    have empty : (Liveness.flowOf g b (cut kept b)).succs = [] := by
+      simp only [Liveness.flowOf]
+      cases hl : (cut kept b).getLast? with
+      | none => rfl
+      | some sl =>
+        have allowed := localOnly.2 sl (mem sl (List.mem_of_mem_drop
+          (List.mem_of_mem_take (List.mem_of_getLast? hl))))
+        cases sl <;> first | rfl | contradiction
+    obtain ⟨ins,sol⟩ := inputs_single _ empty
+    rw [Liveness.valid,decode,flows,sol]
+    refine Bool.and_eq_true_iff.mpr ⟨List.all_eq_true.mpr ?_,?_⟩
+    · intro sl hm
+      have reads : Backend.slotUses g sl = Backend.slotUses f sl := by cases sl <;> rfl
+      rw [reads]
+      exact ranges _ (mem _ hm)
+    · simp only [Bool.not_eq_true']
+      refine Bool.and_eq_false_iff.mpr (.inl ?_)
+      apply Bool.eq_false_iff.mpr
+      intro hc
+      obtain ⟨sl,hsl,call⟩ := List.any_eq_true.mp hc
+      have allowed := localOnly.2 sl (mem sl hsl)
+      cases sl <;> contradiction
   have pass := ok.2.2
   split at pass <;> try contradiction
   rename_i dom he
@@ -1459,7 +1513,7 @@ end Typing
 
 /-- Compaction preserves the checker with the same callee table. Operand
     indices, parameter types and the linear token chain are unchanged. -/
-theorem compact_wf {mods : Array SinterFunc} {f : SinterFunc}
+theorem compact_wf {mods : Array SinterFunc} {f : SinterFunc} (localOnly : leaf f = true)
     (ok : checkFuncWf mods f = true) : checkFuncWf mods (compact f) = true := by
   rw [← compact_eq]
   unfold compactSpec
@@ -1472,8 +1526,36 @@ theorem compact_wf {mods : Array SinterFunc} {f : SinterFunc}
     | some ss =>
       dsimp only
       split
-      next w => exact Typing.pack_wf h (Bool.and_eq_true_iff.mp w).1 (Bool.and_eq_true_iff.mp w).2 (live_spec h pin).2 ok
+      next w => exact Typing.pack_wf h w localOnly (live_spec h pin).2 ok
       · exact ok
+
+/-- Compact a procedure once. A leaf can gain more dead inputs after
+    region selection. Finish the remaining procedures during construction. -/
+def beforePublish (f : SinterFunc) := if leaf f then f else compact f
+
+def published (f : SinterFunc) := if leaf f then compact f else f
+
+theorem published_wf {mods : Array SinterFunc} {f : SinterFunc}
+    (ok : checkFuncWf mods f = true) : checkFuncWf mods (published f) = true := by
+  unfold published
+  split
+  · exact compact_wf (by assumption) ok
+  · exact ok
+
+theorem published_signature (f : SinterFunc) :
+    (published f).arity = f.arity ∧ (published f).retTy = f.retTy ∧
+    (published f).regTypes = f.regTypes := by
+  unfold published
+  split
+  · have sig := compact_signature f
+    refine ⟨sig.1,sig.2.1,?_⟩
+    rw [← compact_eq]
+    unfold compactSpec
+    dsimp only
+    split <;> try rfl
+    split <;> try rfl
+    split <;> rfl
+  · exact ⟨rfl,rfl,rfl⟩
 
 /-- A change of callee table preserving its length, parameter counts
     and return types is invisible to the procedure checker. -/
@@ -1540,7 +1622,7 @@ theorem ModulePairs.of_check {m n : SinterModule} {R : SinterFunc → SinterFunc
   simpa only [hm, hn, ↓reduceDIte] using List.all_eq_true.mp ok i (List.mem_range.mpr hm)
 
 namespace Dce
-open AeGraph.Strict
+
 
 structure Same (l : Live) (a b : Words) : Prop where
   size : a.size = b.size
@@ -1557,7 +1639,7 @@ theorem Same.write {l : Live} {a b : Words} (h : Same l a b) (d : VReg) (v : UIn
     split
     · rfl
     · exact h.read i hi
-  · simpa [wr,hd,← h.size] using (show rd a i = rd b i from h.read i hi)
+  · simpa [wr,wrReg,hd,← h.size] using (show rd a i = rd b i from h.read i hi)
 
 theorem Same.skip {l : Live} {a b : Words} (h : Same l a b) {d : VReg}
     (dead : l.has d = false) (v : UInt64) : Same l (wrReg a d v) b := by
@@ -1567,7 +1649,7 @@ theorem Same.skip {l : Live} {a b : Words} (h : Same l a b) {d : VReg}
   by_cases hd : d.toNat < a.size
   · rw [rd_wr _ _ _ _ hd, ite_eq_right (by rintro rfl; simp [hi] at dead)]
     exact h.read i hi
-  · simpa [wr,hd] using (show rd a i = rd b i from h.read i hi)
+  · simpa [wr,wrReg,hd] using (show rd a i = rd b i from h.read i hi)
 
 structure Upper (l : Live) (n : Nat) (u v : Words) : Prop where
   left : u.size ≤ n
@@ -1593,7 +1675,7 @@ theorem Upper.update {l : Live} {u v : Words} {n : Nat} (h : Upper l n u v) (d :
     split
     · rfl
     · exact h.read i hi
-  · simpa [wr,padded h.left,padded h.right,hd,rd_pad] using
+  · simpa [wr,wrReg,padded h.left,padded h.right,hd,rd_pad] using
       (show rd u i = rd v i from h.read i hi)
 
 theorem Upper.skip {l : Live} {u v : Words} {n : Nat} (h : Upper l n u v) {d : VReg}
@@ -1605,7 +1687,7 @@ theorem Upper.skip {l : Live} {u v : Words} {n : Nat} (h : Upper l n u v) {d : V
   by_cases hd : d.toNat < n
   · rw [rd_high _ _ _ _ _ hd, ite_eq_right (by rintro rfl; simp [hi] at dead)]
     exact h.read i hi
-  · simpa [wr,padded h.left,hd,rd_pad] using (show rd u i = rd v i from h.read i hi)
+  · simpa [wr,wrReg,padded h.left,hd,rd_pad] using (show rd u i = rd v i from h.read i hi)
 
 theorem Same.bind {l : Live} {a b : Words} (h : Same l a b) (ds : List VReg) (xs : List UInt64) :
     Same l (bindParams a ds xs) (bindParams b ds xs) := by
@@ -1715,13 +1797,13 @@ inductive Stack (m n : SinterModule) : List CallFrame → List CallFrame → Pro
       Stack m n (⟨i,b,p,d,r,u⟩ :: xs) (⟨i,b,q,d,s,v⟩ :: ys)
 
 def atPC (i b : UInt16) (p : UInt32) (r u : Words) (xs : List CallFrame)
-    (a : Strict.Memory) (sn : List ObserveSnap) : ExecState :=
+    (a : RegisterFacts.Memory) (sn : List ObserveSnap) : ExecState :=
   { funcId := i, blkId := b, pc := p, regs := r, regsHi := u, frames := xs, arenas := a, snaps := sn }
 
 inductive Related (m n : SinterModule) : Nat → ExecState → ExecState → Prop
   | mk {i b : UInt16} {f g : SinterFunc} {k : Nat} {fresh : Bool}
       {p q : UInt32} {r s u v : Words} {xs ys : List CallFrame}
-      {a : Strict.Memory} {sn : List ObserveSnap}
+      {a : RegisterFacts.Memory} {sn : List ObserveSnap}
       (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
       (valid : cursor f g (effectiveLive f g) k fresh p q = true)
       (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v)
@@ -1739,7 +1821,7 @@ inductive Move (m n : SinterModule) (k : Nat) (t : ExecState) :
 theorem start (pair : Pair m n i f g)
     (hf : 0 < f.blocks.size) (hg : 0 < g.blocks.size)
     (r u : Words) (hu : u.size ≤ r.size) {xs ys : List CallFrame} (stk : Stack m n xs ys)
-    (a : Strict.Memory) (sn : List ObserveSnap) :
+    (a : RegisterFacts.Memory) (sn : List ObserveSnap) :
     ∃ j, Related m n j (atPC i 0 f.blocks[0].startOp r u xs a sn)
       (atPC i 0 g.blocks[0].startOp r u ys a sn) := by
   obtain ⟨k,hk⟩ := (pair.block hf hg).2.2
@@ -1757,7 +1839,7 @@ theorem map_eq (lo : Same l r s) (hi : Upper l r.size u v)
 theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
     (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v)
     (stk : Stack m n xs ys) (ok : ((effectiveLive f g).pin || b.toNat != 0) = true)
-    (ds : List VReg) (vs ws : List UInt64) (a : Strict.Memory) (sn : List ObserveSnap) :
+    (ds : List VReg) (vs ws : List UInt64) (a : RegisterFacts.Memory) (sn : List ObserveSnap) :
     ∃ j, Related m n j
       (atPC i b f.blocks[b.toNat].startOp (bindParams r ds vs) (bindParamsHi r.size u ds ws) xs a sn)
       (atPC i b g.blocks[b.toNat].startOp (bindParams s ds vs) (bindParamsHi r.size v ds ws) ys a sn) := by
@@ -1769,7 +1851,7 @@ theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.to
 
 theorem jumpMove (pair : Pair m n i f g)
     (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v) (stk : Stack m n xs ys)
-    (k : Nat) (t : ExecState) (a : Strict.Memory) (sn : List ObserveSnap)
+    (k : Nat) (t : ExecState) (a : RegisterFacts.Memory) (sn : List ObserveSnap)
     (b o : UInt16) (c : UInt8) (ok : ((effectiveLive f g).pin || b.toNat != 0) = true)
     (reads : ∀ x ∈ (f.getArgs o c).getD [], (effectiveLive f g).has x = true) :
     Move m n k t
@@ -1838,13 +1920,13 @@ theorem step (h : ModulePairs checkFn m n) {k : Nat} {x y : ExecState}
         · exact .skip (skip _ dead _ hi)
     · rw [ho]
       have advance (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
-          {r' s' u' v' : Words} {a' : Strict.Memory} {sn' : List ObserveSnap}
+          {r' s' u' v' : Words} {a' : RegisterFacts.Memory} {sn' : List ObserveSnap}
           (hl : Same (effectiveLive f g) r' s') (hh : Upper (effectiveLive f g) r'.size u' v') :
           Move m n k (atPC i b q s v ys a sn)
             (some (.next (atPC i b (p+1) r' u' xs a' sn')))
             (some (.next (atPC i b (q+1) s' v' ys a' sn'))) :=
         .next (.mk pair hf hg cont hl hh (by simp) stk)
-      have write {a' : Strict.Memory} (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
+      have write {a' : RegisterFacts.Memory} (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
           (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (effectiveLive f g) r.size u' v') :
           Move m n k (atPC i b q s v ys a sn)
             (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a' sn)))
@@ -2091,37 +2173,137 @@ theorem dcePairs_evalModule {m n : SinterModule} (h : ModulePairs Dce.checkFn m 
   · have hg := pair.info.2.1 ▸ hf
     simp [hf,hg]
 
+private theorem run_more {j k : Nat} {m : SinterModule} {s : ExecState} {o : StepOutcome}
+    (le : j ≤ k) (run : runSteps j m s = some o) : runSteps k m s = some o := by
+  induction j generalizing k s with
+  | zero => contradiction
+  | succ j ih =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      rw [runSteps] at run ⊢
+      cases e : stepState m s with
+      | none => rw [e] at run; contradiction
+      | some out =>
+        rw [e] at run
+        cases out with
+        | next => exact ih (by omega) run
+        | _ => exact run
+
+theorem dcePairs_forward {m n : SinterModule} (h : ModulePairs Dce.checkFn m n)
+    (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) (fuel : Nat) :
+    evalModule fuel m args mem = some o → evalModule fuel n args mem = some o := by
+  have idEq := h.entry
+  unfold evalModule
+  rw [← idEq]
+  rcases lookup h m.entryFunc with ⟨bad,bad'⟩ | ⟨f,g,pair⟩
+  · simp [Nat.not_lt.mpr bad,Nat.not_lt.mpr bad']
+  simp only [pair.hm,pair.hn,↓reduceDIte,pair.src,pair.dst]
+  by_cases hf : 0 < f.blocks.size
+  · have hg := pair.info.2.1 ▸ hf
+    obtain ⟨off,cnt,_⟩ := pair.block hf hg
+    simp only [hf,hg,↓reduceDIte,← pair.info.2.2,← off,← cnt,← pair.info.1]
+    cases f.getArgs f.blocks[0].paramsOff f.blocks[0].paramsCnt with
+    | none => exact id
+    | some ds =>
+      by_cases len : (ds.length == args.length) = true
+      · simp only [len,↓reduceIte]
+        obtain ⟨j,r⟩ := start pair hf hg (bindParams (Array.replicate f.numRegs.toNat 0) ds args)
+          #[] (by simp) .nil mem []
+        intro run
+        obtain ⟨j,hj,eq⟩ := forward h r fuel run
+        exact run_more hj eq
+      · simp [len]
+  · have hg := pair.info.2.1 ▸ hf
+    simp [hf,hg]
+
 theorem checkDceSound_evalModule {m n : SinterModule} (h : checkDceSound m n = true)
     (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o) := by
   simp only [checkDceSound,Bool.and_eq_true,beq_iff_eq] at h
   exact dcePairs_evalModule (ModulePairs.of_check h.1.1.2 h.1.2 h.2) args mem o
 
-def checkedDce (m : SinterModule) : SinterModule :=
-  let n := eliminateDeadPureSlots m
-  let changed := (m.funcs.toList.zip n.funcs.toList).any fun (a,b) => b.numOps < a.numOps
-  if changed && checkDceSound m n then n else m
+def mapFrom (start : Nat) (f : SinterFunc → SinterFunc) (m : SinterModule) :=
+  let fs := m.funcs.toList
+  {m with funcs := (fs.take start ++ (fs.drop start).map f).toArray}
+
+theorem mapFrom_size (start : Nat) (pass : SinterFunc → SinterFunc) (m : SinterModule) :
+    (mapFrom start pass m).funcs.size = m.funcs.size := by
+  simp only [mapFrom, List.size_toArray, List.length_append, List.length_map, List.length_take,
+    List.length_drop, Array.length_toList]
+  omega
+
+theorem mapFrom_get (start : Nat) (pass : SinterFunc → SinterFunc) (m : SinterModule)
+    (i : Nat) (hm : i < m.funcs.size) (hn : i < (mapFrom start pass m).funcs.size) :
+    (mapFrom start pass m).funcs[i] = if i < start then m.funcs[i] else pass m.funcs[i] := by
+  simp only [mapFrom, List.getElem_toArray]
+  split
+  next h =>
+    rw [List.getElem_append_left (by simp; omega), List.getElem_take, Array.getElem_toList]
+  next h =>
+    rw [List.getElem_append_right (by simp; omega), List.getElem_map,List.getElem_drop]
+    simp [Nat.min_eq_left (show start ≤ m.funcs.size by omega), Nat.add_sub_of_le (show start ≤ i by omega)]
+
+/-- Callee ordinals stay in range across suffix compaction, including
+    calls between compacted and untouched procedures. -/
+theorem compactFrom_wf (start : Nat) (m : SinterModule) (ok : checkModuleWf m = true) :
+    checkModuleWf (mapFrom start Dce.published m) = true := by
+  let n := mapFrom start Dce.published m
+  have size : m.funcs.size = n.funcs.size := (mapFrom_size ..).symm
+  have sig (i : Nat) (hi : i < m.funcs.size) (hj : i < n.funcs.size) :
+      m.funcs[i].arity = n.funcs[i].arity ∧ m.funcs[i].retTy = n.funcs[i].retTy := by
+    rw [mapFrom_get _ _ _ i hi hj]
+    split
+    · exact ⟨rfl,rfl⟩
+    · have h := Dce.published_signature m.funcs[i]
+      exact ⟨h.1.symm,h.2.1.symm⟩
+  change checkModuleWf n = true
+  simp only [checkModuleWf,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true] at ok ⊢
+  refine ⟨size ▸ ok.1,fun f hf => ?_⟩
+  obtain ⟨i,hi,he⟩ := List.getElem_of_mem hf
+  rw [Array.getElem_toList] at he
+  subst f
+  have hn : i < n.funcs.size := by simpa using hi
+  have hm : i < m.funcs.size := size.symm ▸ hn
+  have pass := ok.2 m.funcs[i] (by simp)
+  rw [← Dce.wf_signatures size sig,mapFrom_get _ _ _ i hm hn]
+  split
+  · exact pass
+  · exact Dce.published_wf pass
+
+theorem dce_pairs (start : Nat) (m : SinterModule) :
+    ModulePairs Dce.checkFn m (mapFrom start Dce.published m) := by
+  refine ⟨rfl, (mapFrom_size ..).symm, ?_⟩
+  intro i hm hn
+  rw [mapFrom_get _ _ _ i hm hn]
+  split
+  · exact Bool.or_eq_true_iff.mpr (.inl (Dce.exactFuncEq_refl _))
+  · unfold Dce.published
+    split
+    · exact Dce.checkFn_compact _
+    · exact Bool.or_eq_true_iff.mpr (.inl (Dce.exactFuncEq_refl _))
+
+
+/-- Compact each function once. The cursor relation is used only in proofs. -/
+def checkedDce (m : SinterModule) : SinterModule := mapFrom 0 Dce.published m
+
+theorem eliminateDeadPureSlots_eval (m : SinterModule) (args : List UInt64)
+    (a : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k (eliminateDeadPureSlots m) args a = some o) ↔
+    (∃ k, evalModule k m args a = some o) := by
+  apply Iff.symm
+  apply dcePairs_evalModule
+  refine ⟨rfl, by simp [eliminateDeadPureSlots], fun i hi hj => ?_⟩
+  simpa only [eliminateDeadPureSlots,Array.getElem_map] using Dce.checkFn_compact m.funcs[i]
 
 theorem checkedDce_eval (m : SinterModule) (args : List UInt64) (a : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k (checkedDce m) args a = some o) ↔ (∃ k, evalModule k m args a = some o) := by
-  unfold checkedDce
-  dsimp only
-  split
-  · rename_i ok
-    exact (checkDceSound_evalModule (Bool.and_eq_true_iff.mp ok).2 args a o).symm
-  · rfl
+  exact (dcePairs_evalModule (dce_pairs ..) args a o).symm
 
 theorem checkedDce_wf {m : SinterModule} (h : checkModuleWf m = true) :
     checkModuleWf (checkedDce m) = true := by
-  unfold checkedDce
-  dsimp only
-  split
-  · rename_i ok
-    simp only [checkDceSound,Bool.and_eq_true] at ok
-    exact ok.2.1.1.1.2
-  · exact h
+  exact compactFrom_wf _ _ h
 
-/-- The only deletion rule needs a dead destination and a total operation. -/
 theorem tooth_live_or_effect_refused (l : Live) (s : SinterSlot)
     (protect : ∀ d, removable s = some d → l.has d = true) :
     dropSlot l s = false := by
@@ -2165,12 +2347,5 @@ theorem chain_checked :
     (match evalModule 1 (checkedDce chain) [11] #[] with
      | some (.returned 11 _ []) => true | _ => false) = true := by
   refine ⟨?_,?_,?_,?_⟩ <;> decide +kernel
-
-set_option maxRecDepth 65536 in
-theorem diamond_compacted :
-    let m := (optimizeAeGraph diamond).1
-    checkDceSound m (eliminateDeadPureSlots m) = true ∧
-    (checkedDce m).funcs[0]!.numOps = 5 ∧
-    (checkedDce m).funcs[0]!.blocks[3]!.startOp = 4 := by decide +kernel
 
 end Sinter.Opt

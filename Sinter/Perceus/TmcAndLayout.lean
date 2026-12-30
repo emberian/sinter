@@ -72,7 +72,7 @@ def eligible (f : Nat) (d : AnfFunDecl) : Bool :=
     inspect f d.params.length d.layout d.body == some true
 
 /-- Keep the checked pure/RC pair intact. Fuse eligible sites while
-    lowering to SSA, before AEGraph and native register allocation. -/
+    lowering to SSA, before native region selection and register allocation. -/
 def lower (rc : AnfModule) (rt : Array SinterFunc) : SinterModule :=
   lowerAnfToSinterModule rc rt 512 Scalar.fuse eligible
 

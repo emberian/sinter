@@ -12,7 +12,6 @@ set_option autoImplicit false
 set_option Elab.async false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend Sinter.Frontend Sinter.Perceus Sinter.Object
-open Sinter.Opt.AeGraph
 
 /-! ## 1. Exported kernel declarations to two standalone libraries -/
 
@@ -109,7 +108,7 @@ def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
     | .error e => .error (refusal e)
     | .ok (opt, rc) =>
       if !(env.csimpRules.all (replayRewrite env)) then .error "unverified equality proof" else
-      let m := lowerAnfToSinterModule rc
+      let m := checkedMiddleEnd (Tmc.lower rc #[])
       match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
       | some (x, wx), some (a, wa) =>
         let art := package env opt rc m x wx a wa
@@ -242,7 +241,7 @@ structure Image where
   arm : ByteArray
   wa : Arm64.Arm64ModWitness
 
-def Image.ir (a : Image) := (optimizeAeGraph (single a.fn)).1
+def Image.ir (a : Image) := checkedMiddleEnd (single a.fn)
 def Image.elf (a : Image) := Elf64Host.writeHostElf64So (elfExports a.ir a.wx a.x.size) a.x
 def Image.dylib (a : Image) :=
   MachO64Host.writeHostMachO64Dylib "@rpath/libmach.dylib" (darwinExports a.ir a.wa) a.arm
@@ -252,13 +251,11 @@ def Image.check (a : Image) : Bool :=
 
 def compile (q : Code) (arity : Nat) : Option Image := do
   let f ← compileStructuredWasm q arity
-  let (ir,t) := optimizeAeGraph (single f)
-  if checkAeRewriteStrict (single f) ir t then
-    let (x,wx) ← X64.emitModuleX64 ir
-    let (arm,wa) ← Arm64.emitModuleArm64 ir
-    let a : Image := ⟨f,x,wx,arm,wa⟩
-    if a.check then some a else none
-  else none
+  let ir := checkedMiddleEnd (single f)
+  let (x,wx) ← X64.emitModuleX64 ir
+  let (arm,wa) ← Arm64.emitModuleArm64 ir
+  let a : Image := ⟨f,x,wx,arm,wa⟩
+  if a.check then some a else none
 
 /-- One i64 address, including addresses outside the supplied arena.
     The guard and both outcomes are part of the checked CFG. -/

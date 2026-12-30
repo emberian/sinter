@@ -49,7 +49,7 @@ theorem optimized_bytes_eval :
        match compileWasmModule src with
        | none => false
        | some ir =>
-         let opt := Sinter.Opt.checkedDce ir
+         let opt := Sinter.Opt.eliminateDeadPureSlots ir
          match reemit src opt with
          | none => false
          | some target =>

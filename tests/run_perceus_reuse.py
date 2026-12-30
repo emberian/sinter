@@ -61,6 +61,27 @@ for size in [4096, 1 << 20]:
     assert heap[q//8:q//8+4] == [hdr(1, 3, 2, 1), 11, 13, 19] and heap[3] == 2
 print("PASS split header, grow/shrink, compact heap and shared snapshot")
 
+for count in [0, 1, 64]:
+    for shared in [False, True]:
+        arena()
+        a = call("mach_array_alloc", 64)
+        sibling = alloc(3, 1, 17)
+        p = alloc(2, 2, a, sibling)
+        if shared:
+            call("mach_dup_val", p)
+        before = heap[3]
+        q = call("pushRecord", p, 2*count+1)
+        b, other = heap[q//8+1:q//8+3]
+        assert other == sibling and heap[sibling//8] == hdr(1+shared, 3, 1)
+        assert (q != p) == shared and (b != a) == (shared and count > 0)
+        assert heap[b//8+1] == count
+        assert heap[b//8+3:b//8+3+count] == [2*i+1 for i in range(count, 0, -1)]
+        if shared:
+            assert heap[p//8:p//8+3] == [hdr(1, 2, 2), a, sibling] and heap[a//8+1] == 0
+        else:
+            assert heap[3] == before
+print("PASS record exit through a loop, unique array and shell, shared snapshot")
+
 # All nine classes including layouts needing both count bytes.
 def layout(n):
     return min(n, 255) + 256 * max(n-255, 0)

@@ -665,7 +665,7 @@ theorem wasmShuffleByte_eq_swizzle_or (a b : V128) (lane : UInt8) (hl : lane.toN
     omega
 
 /-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..104`) shared across `Sem`, `Wasm`,
-    `AeGraph`, `X64`, `Arm64`, and `CheckNative`. -/
+    `RegionLower`, `X64`, `Arm64`, and `CheckNative`. -/
 inductive FpSimdOp where
   -- Scalar f32 (`0..19`)
   | f32FromBitsI32 | i32FromBitsF32
