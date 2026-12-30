@@ -1625,7 +1625,7 @@ def tryInsertReuse (reuseTokVar : AnfVar) (nfields : Nat) : AnfExp → AnfExp ×
 
 /-- Every outgoing arm must consume the token exactly once. The caller
     discards these edits when none of the arms can reuse the shell. -/
-private def reuseAlts (tok width : Nat) : List AnfAlt → List AnfAlt × Bool
+def reuseAlts (tok width : Nat) : List AnfAlt → List AnfAlt × Bool
   | [] => ([], false)
   | .mk tag sc vs b :: rest =>
     let (b', used) := tryInsertReuse tok width b
@@ -2247,7 +2247,25 @@ def perceusElabAlts (fuel : Nat) (decls : List AnfFunDecl) (scrut : AnfVar) (scr
     (otherOwned : List AnfVar) (freshId : Nat) (alts : List AnfAlt) : List AnfAlt × Nat :=
   elabArmsLive false fuel (fun i => decls[i]?) {} {} scrut scrutOwned otherOwned freshId (.buildArms alts) alts
 
-/-- Compile a pure `AnfFunDecl` with Perceus precise RC (`dup`/`drop` + `reset`/`reuse` + borrow elision). -/
+mutual
+/-- Sufficient fuel for the elaborator. Both entering a match and
+advancing to the next alternative consume fuel. An arm needs one spare
+step because a reuse rewrite can insert a dropReuse on a missing path. -/
+def elabDepth : AnfExp → Nat
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b =>
+    elabDepth b + 1
+  | .jp _ _ a b | .ifScalar _ a b => max (elabDepth a) (elabDepth b) + 1
+  | .cases _ as d =>
+    max (armsDepth as) (match d with | some b => elabDepth b | none => 0) + 1
+  | _ => 1
+
+def armsDepth : List AnfAlt → Nat
+  | [] => 0
+  | .mk _ _ _ b :: as => max (elabDepth b + 1) (armsDepth as) + 1
+end
+
+/-- Compile with precise RC. Treat the caller's fuel as a lower bound so
+the zero-fuel identity clause can never leave a pure suffix unelaborated. -/
 def compileDeclWith (decls : DeclLookup) (d : AnfFunDecl) (fuel : Nat := 256)
     (eraseScalarRc := false) : AnfFunDecl :=
   let initOwned := d.params.filterMap fun (v, bm) =>
@@ -2256,7 +2274,8 @@ def compileDeclWith (decls : DeclLookup) (d : AnfFunDecl) (fuel : Nat := 256)
   let layout := d.layout
   let facts := VarBits.ofList (layout.scalarParams ++ layout.wide)
   let free := VarBits.ofList ((d.params.map Prod.fst).filter facts.contains)
-  let (body', fresh') := elabLive eraseScalarRc fuel decls {} free initOwned startFresh (.build d.body) d.body
+  let budget := max fuel (elabDepth d.body)
+  let (body', fresh') := elabLive eraseScalarRc budget decls {} free initOwned startFresh (.build d.body) d.body
   { d with body := body', nextFreshId := fresh' }
 
 def perceusCompileDecl (ds : List AnfFunDecl) (d : AnfFunDecl) (fuel : Nat := 256)
@@ -4318,6 +4337,69 @@ def comparePrefix (rawInputs : Bool) : PrefixLowering := fun e => do
 private def altTag : AnfAlt → UInt16
   | .mk tag _ _ _ => tag
 
+/- Use structural recursion for small switches so the kernel can also
+reduce the generated dispatch tree. Large tables retain the tail-recursive
+library implementation. Both paths implement the same stable sort. -/
+private def tagLe (a b : AnfAlt) : Bool := altTag a ≤ altTag b
+
+private def mergeArms : Nat → List AnfAlt → List AnfAlt → List AnfAlt
+  | 0, xs, ys => xs ++ ys
+  | _+1, [], ys => ys
+  | _+1, xs, [] => xs
+  | n+1, x::xs, y::ys =>
+    if tagLe x y then x :: mergeArms n xs (y::ys)
+    else y :: mergeArms n (x::xs) ys
+
+private theorem mergeArms_eq (n : Nat) (xs ys : List AnfAlt)
+    (h : xs.length + ys.length ≤ n) : mergeArms n xs ys = xs.merge ys tagLe := by
+  induction n generalizing xs ys with
+  | zero =>
+    simp at h
+    simp [h,mergeArms]
+  | succ n ih =>
+    cases xs <;> cases ys <;> try solve | simp [mergeArms]
+    simp only [List.length_cons] at h
+    rw [mergeArms,List.merge]
+    split <;> rw [ih] <;> simp only [List.length_cons] <;> omega
+
+private def sortArms : Nat → List AnfAlt → List AnfAlt
+  | 0, xs => xs
+  | _+1, [] => []
+  | _+1, [x] => [x]
+  | n+1, x::y::ys =>
+    let lr := List.MergeSort.Internal.splitInTwo ⟨x::y::ys, rfl⟩
+    mergeArms (n+1) (sortArms n lr.1) (sortArms n lr.2)
+
+private theorem sortArms_eq (n : Nat) (xs : List AnfAlt) (h : xs.length ≤ n) :
+    sortArms n xs = xs.mergeSort tagLe := by
+  induction n generalizing xs with
+  | zero =>
+    simp at h
+    simp [h,sortArms]
+  | succ n ih =>
+    match xs with
+    | [] | [_] => simp [sortArms]
+    | x::y::ys =>
+      let lr := List.MergeSort.Internal.splitInTwo ⟨x::y::ys, rfl⟩
+      have hl := lr.1.property
+      have hr := lr.2.property
+      simp only [List.length_cons] at h hl hr
+      rw [sortArms,List.mergeSort]
+      change mergeArms (n+1) (sortArms n lr.1) (sortArms n lr.2) = _
+      rw [ih _ (by omega),ih _ (by omega),mergeArms_eq]
+      simp only [List.length_mergeSort]
+      omega
+
+private def orderArms (xs : List AnfAlt) : List AnfAlt :=
+  if xs.length ≤ 16 then sortArms xs.length xs
+  else List.MergeSort.Internal.mergeSortTR₂ xs tagLe
+
+private theorem orderArms_eq (xs : List AnfAlt) :
+    orderArms xs = List.MergeSort.Internal.mergeSortTR₂ xs tagLe := by
+  unfold orderArms
+  rw [← List.MergeSort.Internal.mergeSort_eq_mergeSortTR₂,sortArms_eq _ _ (Nat.le_refl _)]
+  simp
+
 -- The kernel uses the structural first-occurrence specification. Native
 -- lowering keeps the same reversed accumulator plus its tag index.
 private def dedupAltsByTag (alts : List AnfAlt) :=
@@ -4871,7 +4953,7 @@ private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         lowerExpAux fuel' hasRuntime body fuse
     | _ =>
       if alts.length >= 4 then
-        let ordered := if sorted then alts else List.MergeSort.Internal.mergeSortTR₂ alts (fun a b => altTag a ≤ altTag b)
+        let ordered := if sorted then alts else orderArms alts
         let (left, right) := ordered.splitAt (ordered.length / 2)
         let pivotTag := altTag right.head!
         let ltR ← cmp .ult sr (← emitConst (tagScalar pivotTag.toUInt64))
@@ -4930,7 +5012,7 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
         lowerExpAux fuel' hasRuntime body fuse
     | _ =>
       if alts.length >= 4 then
-        let ordered := if sorted then alts else List.MergeSort.Internal.mergeSortTR₂ alts (fun a b => altTag a ≤ altTag b)
+        let ordered := if sorted then alts else orderArms alts
         let (left, right) := ordered.splitAt (ordered.length / 2)
         let pivotTag := altTag right.head!
         let ltR ← cmp .ult tagR (← emitConst pivotTag.toUInt64)

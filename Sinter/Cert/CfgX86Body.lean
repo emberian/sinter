@@ -112,6 +112,12 @@ def describe (p : AllocPlan) (sl : SinterSlot) : Program :=
       writeBack (loc d) t [⟨t,.fetch j⟩]
   | .alu op d a b => aluProg op (loc d) (loc a) (loc b)
   | .aluImm op d a k => immProg op (loc d) (loc a) k
+  | .select _ d c y n =>
+    let (yes,rt) := input (loc y) rdx
+    let (no,rf) := input (loc n) rax
+    let (pre,rc) := input (loc c) rcx
+    let t := workReg (loc d)
+    writeBack (loc d) t (yes ++ no ++ pre ++ [⟨t,.select rc rt rf⟩])
   | .cmp c w d a b =>
     let (pre,x) := input (loc a) rax
     let (post,y) := input (loc b) rdx
@@ -198,7 +204,8 @@ def registers : AllocPlan :=
   { numPhysUsed := 10, numSpills := 0, locs := #[.physGpr 0,.physGpr 6,.erased,.physGpr 9], liveAtObs := [] }
 
 def wordCases : List SinterSlot :=
-  [.const64 .i64 3 0,.const64 .i64 3 77,.const64 .i64 3 0x8000000000000001,.mov .i64 3 0] ++
+  [.const64 .i64 3 0,.const64 .i64 3 77,.const64 .i64 3 0x8000000000000001,.mov .i64 3 0,
+    .select .i64 3 0 1 0,.select .i64 3 1 0 1] ++
   ([AluOp.add64,.sub64,.and64,.or64,.xor64,.shl64,.lshr64,.ashr64,.mul64,
     .add32,.sub32,.and32,.or32,.xor32,.shl32,.lshr32,.ashr32,.mul32].flatMap fun op =>
     [SinterSlot.alu op 3 0 1,.aluImm op 3 0 0xffffffff,.aluImm op 3 0 257]) ++

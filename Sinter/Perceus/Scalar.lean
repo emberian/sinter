@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.Anf
+import Sinter.Ir.EvalFast
 
 /-!
 Scalar-region lowering for the tagged ABI. Keep raw registers until a use
@@ -353,13 +354,17 @@ theorem chain_slots :
         .aluImm .or64 7 6 1, .ret .i64 7 1] := by decide +kernel
 
 set_option maxRecDepth 16384 in
-example : runWord (fused chain) 14 = some (tagScalar 42) := by decide +kernel
+example : runWord (fused chain) 14 = some (tagScalar 42) := by
+  simp only [runWord,evalModule_eq_indexed]
+  decide +kernel
 
 set_option maxRecDepth 32768 in
 theorem chain_execution :
     runWord (original chain) 14 = some (tagScalar 42) ∧
     runWord (fused chain) 14 = some (tagScalar 42) ∧
-    runWord (original overflow) 0x7FFFFFFFFFFFFFFF = some (tagScalar 42) := by decide +kernel
+    runWord (original overflow) 0x7FFFFFFFFFFFFFFF = some (tagScalar 42) := by
+  simp only [runWord,evalModule_eq_indexed]
+  decide +kernel
 
 set_option maxRecDepth 16384 in
 /-- #tooth. Retaining bit 63 during equality would take the wrong arm. -/
@@ -367,7 +372,9 @@ theorem tooth_high_bit :
     evalAnfPrim .eq (0x7FFFFFFFFFFFFFFF + 1) 0 = 0 ∧
     runWord (fused overflow) 0x7FFFFFFFFFFFFFFF = some (tagScalar 42) ∧
     runWord (fused overflow) 0x7FFFFFFFFFFFFFFE = some (tagScalar 0) ∧
-    checkModuleWf (fused overflow) = true := by decide +kernel
+    checkModuleWf (fused overflow) = true := by
+  simp only [runWord,evalModule_eq_indexed]
+  decide +kernel
 
 def loop : AnfModule :=
   let step : AnfExp :=
@@ -389,7 +396,9 @@ set_option maxRecDepth 32768 in
 theorem loop_hoist :
     checkModuleWf (fused loop) = true ∧
     literalCounts (fused loop) 0x100000000 = some [1,0,0,0] ∧
-    runWord (fused loop) 42 = some (tagScalar 0x20000002A) := by decide +kernel
+    runWord (fused loop) 42 = some (tagScalar 0x20000002A) := by
+  simp only [runWord,evalModule_eq_indexed]
+  decide +kernel
 
 
 /-! A lowering invariant relates ANF continuations directly to the

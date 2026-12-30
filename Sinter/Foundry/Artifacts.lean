@@ -6,6 +6,7 @@ import Sinter.Cert.EmitCorrect
 the very same function used in the interpreter simulation. This result
 does not assume an ISA execution theorem for SIMD. -/
 set_option autoImplicit false
+set_option Elab.async false
 set_option maxRecDepth 16384
 set_option maxHeartbeats 2400000
 namespace Sinter.Foundry
@@ -21,12 +22,21 @@ theorem Tensor.certified :
      match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
      | some (x,wx), some (a,wa) =>
        checkNativeModuleX64 m x wx && checkNativeModuleArm64 m a wa
-     | _, _ => false) = true := by decide +kernel
+     | _, _ => false) = true := by
+  -- Reduce only emission. Use the emitter proofs for the two replays.
+  have hx : (X64.emitModuleX64 (single Tensor.fn)).isSome = true := by decide +kernel
+  have ha : (Arm64.emitModuleArm64 (single Tensor.fn)).isSome = true := by decide +kernel
+  obtain ⟨⟨x,wx⟩,ex⟩ := Option.isSome_iff_exists.mp hx
+  obtain ⟨⟨a,wa⟩,ea⟩ := Option.isSome_iff_exists.mp ha
+  simp only [ex,ea,X64.emitModuleX64_sound ex,Arm64.emitModuleArm64_sound ea,Bool.and_true]
 
 theorem Crc.arm_certified :
     (let m := single Crc.fn
      (Arm64.emitModuleArm64 m).any fun p => checkNativeModuleArm64 m p.1 p.2) = true := by
-  decide +kernel
+  have h : (Arm64.emitModuleArm64 (single Crc.fn)).isSome = true := by decide +kernel
+  obtain ⟨⟨a,wa⟩,ea⟩ := Option.isSome_iff_exists.mp h
+  simp only [ea]
+  exact Arm64.emitModuleArm64_sound ea
 
 theorem LayoutProof.native {f : SinterFunc} {sem : Input → Core.Result}
     (h : LayoutProof f sem) {x a : ByteArray}

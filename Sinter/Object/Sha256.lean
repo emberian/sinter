@@ -136,6 +136,10 @@ def sha256Final (st : Sha256State) : ByteArray :=
   pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE
     out fin.h0) fin.h1) fin.h2) fin.h3) fin.h4) fin.h5) fin.h6) fin.h7
 
+theorem sha256Final_size (s : Sha256State) : (sha256Final s).size = 32 := by
+  simp only [sha256Final, pushU32BE, ByteArray.size_push]
+  rfl
+
 /-- One-shot pure FIPS 180-4 SHA-256 over `msg`. -/
 def sha256 (msg : ByteArray) : ByteArray :=
   sha256Final (sha256UpdateSlice sha256Init msg 0 msg.size)

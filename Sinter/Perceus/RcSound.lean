@@ -1823,7 +1823,7 @@ theorem duplicateMany (b : Balanced h R T) (hr : ValRelList h vs ps) :
       refine ⟨g, by rw [RcHeap.dupVals, hd]; exact ds, ?_, fun _ _ hr => kg _ _ (kj _ _ hr)⟩
       rwa [refsCons, assocC, flipC]
 
-private theorem decrement {n : Nat} (b : Balanced h (ref (.ptr a) + R) T)
+theorem decrement {n : Nat} (b : Balanced h (ref (.ptr a) + R) T)
     (he : h.getCell a = .live n pl) (hn : 1 < n) :
     let g := h.setCell a (.live (n-1) pl)
     Balanced g R T ∧ Keeps h g := by
@@ -2125,7 +2125,8 @@ def eraseRhs : AnfRhs → AnfRhs
 def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .atom a => c.take a
   | .prim _ a b => if c.peek a && c.peek b then some c else none
-  | .ctorBox _ as => c.takeAll as
+  | .ctorBox _ as | .mkPap _ _ as => c.takeAll as
+  | .applyN fn as => c.takeAll (fn :: as)
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
     if reuseFits k as.length then d.takeAll as else none
   | .directCall i as => c.callTo D i as
@@ -2411,7 +2412,10 @@ def Readable (c : Ctx) (x : Nat) := x ∈ c.owned ∨ x ∈ c.borrowed ∨ x ∈
 
 structure Match (h : RcHeap) (R : Counts) (pe : PureEnv) (s : Store) (c : Ctx) (e : RcEnv) :
     Prop where
-  own : e.owned = bindings s c.owned
+  /-- Direct calls push right-to-left. PAP saturation pushes left-to-right.
+  The stack order across *different* names is immaterial. All copies of
+  any given name must still denote the same value. -/
+  own : ∃ xs, xs.Perm c.owned ∧ e.owned = bindings s xs
   tok : Tokens c.reuse e.reuses
   loan : ∀ x, x ∈ c.borrowed ∨ x ∈ c.loans →
     e.borrowed.find? (fun z => z.1 == x) = some (x,s x)
@@ -2442,12 +2446,14 @@ private theorem removeBinding {xs : Vars} (s : Store) (hx : x ∈ xs) :
 theorem Match.peekVar (m : Match h R pe s c e) (hx : Readable c x) :
     e.peekVar? x = some (s x) := by
   unfold RcEnv.peekVar?
-  rw [m.own]
-  cases eq : (bindings s c.owned).find? (fun p => p.1 == x) with
+  obtain ⟨xs,perm,ow⟩ := m.own
+  rw [ow]
+  cases eq : (bindings s xs).find? (fun p => p.1 == x) with
   | none =>
     have hn : x ∉ c.owned := by
       intro hin
-      obtain ⟨w, hw, _⟩ := envOwned_find_of_mem_fst (ow := bindings s c.owned)
+      rw [← perm.mem_iff] at hin
+      obtain ⟨w, hw, _⟩ := envOwned_find_of_mem_fst (ow := bindings s xs)
         (x := x) (by simpa [bindings, Function.comp_def] using hin)
       rw [eq] at hw; contradiction
     rw [m.loan _ (hx.resolve_left hn)]
@@ -2461,8 +2467,9 @@ theorem Match.root (m : Match h R pe s c e) (hx : x ∈ c.owned ∨ x ∈ c.borr
     Pinned (owns e + R) (s x) := by
   intro i eq
   rcases hx with hx | hx
-  · have hm := bindings_mem s hx
-    rw [eq, ← m.own] at hm
+  · obtain ⟨xs,perm,ow⟩ := m.own
+    have hm := bindings_mem s (perm.mem_iff.mpr hx)
+    rw [eq, ← ow] at hm
     exact Nat.add_pos_left (envRefs_pos_of_mem_ptr hm) _
   · exact Nat.add_pos_right _ (m.pin x hx i eq)
 
@@ -2485,7 +2492,8 @@ theorem Match.keep (m : Match h R pe s c e) (f : Keeps h g) : Match g R pe s c e
 
 theorem Match.dup (m : Match h R pe s c e) (hx : Readable c x) :
     Match h R pe s (c.push x) (e.bindOwned x (s x)) := by
-  refine ⟨by simp [RcEnv.bindOwned, Ctx.push, m.own, bindings], m.tok, m.loan, m.pin, ?_⟩
+  obtain ⟨xs,perm,ow⟩ := m.own
+  refine ⟨⟨_,perm.cons x,by simp [RcEnv.bindOwned, ow, bindings]⟩, m.tok, m.loan, m.pin, ?_⟩
   intro y hy
   simp only [Readable, Ctx.push, List.mem_cons] at hy
   rcases hy with (rfl | hy) | hy
@@ -2519,13 +2527,14 @@ theorem Shrinks.trans {a : Ctx} (h : Shrinks c d) (k : Shrinks d a) : Shrinks c 
 theorem Match.consume (m : Match h R pe s c e) (hx : x ∈ c.owned) :
     ∃ z, e.consumeOwned x = .ok (s x,z) ∧ Match h R pe s (c.sub x) z ∧
       owns e = ref (s x) + owns z ∧ z.reuses = e.reuses := by
-  obtain ⟨rm, eq⟩ := removeBinding s hx
-  refine ⟨{ e with owned := bindings s (c.owned.erase x) }, by rw [RcEnv.consumeOwned, m.own, rm],
-    ⟨rfl, m.tok, m.loan, m.pin, fun y hy => m.den y (hy.imp_left List.mem_of_mem_erase)⟩,
+  obtain ⟨xs,perm,ow⟩ := m.own
+  obtain ⟨rm, eq⟩ := removeBinding s (perm.mem_iff.mpr hx)
+  refine ⟨{ e with owned := bindings s (xs.erase x) }, by rw [RcEnv.consumeOwned, ow, rm],
+    ⟨⟨_,perm.erase x,rfl⟩, m.tok, m.loan, m.pin, fun y hy => m.den y (hy.imp_left List.mem_of_mem_erase)⟩,
     ?_, rfl⟩
   funext p
   unfold owns
-  rw [m.own]
+  rw [ow]
   exact eq p
 
 theorem Match.take (m : Match h R pe s c e) (hc : c.take u = some d) :
@@ -2627,7 +2636,9 @@ private theorem Match.changeStore (m : Match h R pe s c e) (hn : ¬ Readable c x
     intro i hi
     exact ite_eq_right (by rintro rfl; contradiction)
   refine ⟨?_,m.tok,?_,?_,?_⟩
-  · rw [m.own]; exact List.map_congr_left (fun i hi => by rw [same i (.inl hi)])
+  · obtain ⟨xs,perm,ow⟩ := m.own
+    exact ⟨_,perm,ow.trans (List.map_congr_left (fun i hi => by
+      rw [same i (.inl (perm.mem_iff.mp hi))]))⟩
   · intro i hi; rw [same i (.inr hi)]; exact m.loan i hi
   · intro i hi; rw [same i (.inr (.inl hi))]; exact m.pin i hi
   · intro i hi; rw [same i hi]; exact m.den i hi
@@ -2636,7 +2647,8 @@ theorem Match.bind (m : Match h R pe s c e) (hn : ¬ Readable c x) (hv : ValRel 
     Match h R (pe.bind x pv) (put s x v) (c.push x) (e.bindOwned x v) := by
   have mm := (m.changeStore hn v).relabel (qe := pe.bind x pv) (by
     intro y hy; rw [lookupBind, ite_eq_right (by rintro rfl; contradiction)])
-  refine ⟨by simp [RcEnv.bindOwned, Ctx.push, mm.own, bindings, put],
+  obtain ⟨xs,perm,ow⟩ := mm.own
+  refine ⟨⟨_,perm.cons x,by simp [RcEnv.bindOwned, ow, bindings, put]⟩,
     mm.tok, mm.loan, mm.pin, ?_⟩
   intro y hy
   simp only [Readable, Ctx.push, List.mem_cons] at hy
@@ -2708,7 +2720,9 @@ theorem Match.empty (m : Match h R pe s c e) (he : c.empty = true) :
   have ht := m.tok
   rw [he.2] at ht
   constructor
-  · funext i; unfold owns; rw [m.own,he.1]; rfl
+  · obtain ⟨xs,perm,ow⟩ := m.own
+    rw [he.1] at perm
+    funext i; unfold owns; rw [ow, List.perm_nil.mp perm]; rfl
   · cases hr : e.reuses <;> rw [hr] at ht
     · rfl
     · contradiction
@@ -2787,7 +2801,7 @@ theorem extendBorrow (m : Match h R (initial params ps) s (formal params) e)
 
 private theorem matchNil (h : RcHeap) (R : Counts) :
     Match h R [] (fun _ => .scalar 0) {} {} :=
-  ⟨rfl, trivial, by simp, by simp, by simp [Readable]⟩
+  ⟨⟨[],.nil,rfl⟩, trivial, by simp, by simp, by simp [Readable]⟩
 
 theorem Match.prepare (m : Match h R pe s c e) (hc : c.call params as = some d)
     (nd : (params.map Prod.fst).Nodup) :
@@ -2869,6 +2883,269 @@ def RhsResult (E : Decls) (r : AnfRhs) (h : RcHeap) (e : RcEnv) (pe : PureEnv)
 
 variable {n : Nat} {pj : List PureJp} {rj : List RcJp} {p r : AnfExp}
 
+/-! ## Saturating closures
+
+PAP application consumes the closure and *all* actuals. A borrowed formal
+leaves a pin with the trampoline until after the call. The rest of an
+over-application is a second, independent frame. -/
+
+private theorem relAppend {ws qs} (l : ValRelList h vs ps) (r : ValRelList h ws qs) :
+    ValRelList h (vs ++ ws) (ps ++ qs) := by
+  induction vs generalizing ps with
+  | nil => cases l; exact r
+  | cons _ _ ih => cases l with | cons hv ht => exact .cons hv (ih ht)
+
+private theorem relSplit (n : Nat) (l : ValRelList h vs ps) :
+    ValRelList h (vs.take n) (ps.take n) ∧ ValRelList h (vs.drop n) (ps.drop n) := by
+  induction n generalizing vs ps with
+  | zero => exact ⟨.nil,l⟩
+  | succ n ih =>
+    cases l with
+    | nil => exact ⟨.nil,.nil⟩
+    | cons hv ht => exact ⟨.cons hv (ih ht).1,(ih ht).2⟩
+
+private theorem refsAppend (xs ys : List RcVal) : refs (xs ++ ys) = refs xs + refs ys := by
+  induction xs with
+  | nil => exact (zCount _).symm
+  | cons x xs ih => rw [List.cons_append,refsCons,ih,refsCons,assocC]
+
+private def bindPap (acc : RcEnv × List RcVal) (arg : (AnfVar × BorrowMode) × RcVal) :=
+  match arg.1.2 with
+  | .owned => (acc.1.bindOwned arg.1.1 arg.2, acc.2)
+  | .borrowed => (lend acc.1 arg.1.1 arg.2, arg.2 :: acc.2)
+
+private def extendFormals (c : Ctx) (params : Params) : Ctx :=
+  { c with owned := (formal params).owned ++ c.owned,
+           borrowed := (formal params).borrowed ++ c.borrowed }
+
+private def borrow (c : Ctx) (x : Nat) : Ctx := { c with borrowed := x :: c.borrowed }
+
+private theorem Match.borrowArg {ds : List RcVal}
+    (m : Match h (refs ds + R) pe s c e)
+    (fresh : ¬ Readable c x) (hv : ValRel h v pv) :
+    Match h (refs (v::ds) + R) (pe.bind x pv) (put s x v) (borrow c x) (RcSound.lend e x v) := by
+  have l := m.lend fresh hv
+  refine ⟨l.own,l.tok,fun i hi => l.loan i ?_,?_,fun i hi => l.den i ?_⟩
+  · simp only [borrow,List.mem_cons] at hi ⊢; grind
+  · intro i hi
+    rw [refsCons,assocC]
+    rcases List.mem_cons.mp hi with rfl | hi
+    · simp only [put,↓reduceIte]
+      exact fun a ha => Nat.add_pos_left (pinRef v a ha) _
+    · exact fun a ha => Nat.add_pos_right _ (l.pin i hi a ha)
+  · simp only [Readable,borrow,List.mem_cons] at hi ⊢; grind
+
+private theorem papArgs {ds : List RcVal} (m : Match h (refs ds + R) pe s c e)
+    (hr : ValRelList h vs ps) (len : params.length = ps.length)
+    (nd : (params.map Prod.fst).Nodup) (fr : ∀ x ∈ params.map Prod.fst, ¬ Readable c x)
+    (hd : ∃ qs, ValRelList h ds qs) :
+    let out := (params.zip vs).foldl bindPap (e,ds)
+    (∃ s', Match h (refs out.2 + R) (pe.bindMany (params.map Prod.fst) ps)
+      s' (extendFormals c params) out.1) ∧
+    (∃ qs, ValRelList h out.2 qs) ∧ out.1.reuses = e.reuses ∧
+    owns out.1 + refs out.2 = refs vs + (owns e + refs ds) := by
+  induction params generalizing c ds e pe s vs ps with
+  | nil =>
+    cases hr with
+    | nil => exact ⟨⟨_,m⟩,hd,rfl,(zCount _).symm⟩
+    | cons => contradiction
+  | cons p params ih =>
+    rcases p with ⟨x,mode⟩
+    cases hr with
+    | nil => contradiction
+    | @cons v pv vs ps hv ht =>
+      simp only [List.map_cons,List.nodup_cons] at nd
+      have hx := fr x (by simp)
+      have rest (i) (hi : i ∈ params.map Prod.fst) : i ≠ x ∧ ¬ Readable c i :=
+        ⟨by rintro rfl; exact nd.1 hi,fr i (List.mem_cons_of_mem _ hi)⟩
+      cases mode with
+      | owned =>
+        obtain ⟨⟨s',mm⟩,d',q,eq⟩ := ih (m.bind hx hv) ht (Nat.succ.inj len) nd.2
+          (fun i hi => by
+            simp [Readable,Ctx.push,(rest i hi).1]; simpa [Readable] using (rest i hi).2) hd
+        refine ⟨⟨s',?_⟩,d',q,eq.trans ?_⟩
+        · obtain ⟨xs,perm,ow⟩ := mm.own
+          exact ⟨⟨_,perm.trans List.perm_middle,ow⟩,mm.tok,mm.loan,mm.pin,fun i hi =>
+            mm.den i (hi.imp_left (fun hm => List.perm_middle.symm.mem_iff.mp hm))⟩
+        · rw [ownsBind,refsCons,assocC,assocC,flipC (refs vs)]
+      | borrowed =>
+        obtain ⟨qs,hqs⟩ := hd
+        obtain ⟨⟨s',mm⟩,d',q,eq⟩ := ih (m.borrowArg hx hv) ht (Nat.succ.inj len) nd.2
+          (fun i hi => by
+            simp [Readable,borrow,(rest i hi).1]; simpa [Readable] using (rest i hi).2)
+          ⟨_,.cons hv hqs⟩
+        refine ⟨⟨s',?_⟩,d',q,eq.trans ?_⟩
+        · have perm : (extendFormals (borrow c x) params).borrowed.Perm
+              (extendFormals c ((x,.borrowed)::params)).borrowed := List.perm_middle
+          exact ⟨mm.own,mm.tok,fun i hi => mm.loan i (hi.imp_left perm.mem_iff.mpr),
+            fun i hi => mm.pin i (perm.mem_iff.mpr hi),
+            fun i hi => mm.den i (hi.imp_right (fun hm => hm.imp_left perm.mem_iff.mpr))⟩
+        · change refs vs + (owns e + refs (v :: ds)) = _
+          rw [refsCons,refsCons,flipC (owns e),flipC (refs vs),assocC]
+
+private theorem papCall {i : Nat} {pd : AnfFunDecl}
+    (calls : Calls D E n) (hd : D[i]? = some pd)
+    (b : Balanced h (refs vs + R) T) (rel : ValRelList h vs ps)
+    (len : pd.params.length = ps.length)
+    (ev : evalPureExp n D (initial pd.params ps) [] pd.body = some pv) :
+    let out := (pd.params.zip vs).foldl bindPap ({},[])
+    ∃ rd v j g, E[i]? = some rd ∧ pd.params = rd.params ∧
+      Eventually (fun k => evalRcExp k E h out.1 [] rd.body = .ok (v,j) ∧
+        j.dropVals k out.2 = .ok g) ∧
+      ValRel g v pv ∧ Balanced g (ref v + R) T ∧ Frame h g R := by
+  obtain ⟨rd,hr,pa,nd,go⟩ := calls hd
+  obtain ⟨⟨s,m⟩,⟨qs,l⟩,q,eq⟩ := papArgs (ds := []) (R := R) (matchNil h _)
+    rel len nd (by simp [Readable]) ⟨_,.nil⟩
+  let out := (pd.params.zip vs).foldl bindPap (({} : RcEnv),([] : List RcVal))
+  have ec : extendFormals {} pd.params = formal pd.params := by
+    simp only [extendFormals, List.append_nil]
+    rw [← formalReuse pd.params,← formalLoans pd.params]
+  rw [ec] at m
+  have bc : Bank h (refs out.2 + R) T out.1 := by
+    change owns out.1 + refs out.2 = refs vs + (0 + 0) at eq
+    change out.1.reuses = [] at q
+    rw [zCount,cZero] at eq
+    rw [Bank,q,tickets,zHoles,← assocC,eq]
+    exact b
+  obtain ⟨v,j,run,hv,bj,fj⟩ := go m bc ev
+  rw [flipC] at bj
+  obtain ⟨g,clean,bg,fg⟩ := dropList bj (fj.left.list l) (fun p _ => dropSound p)
+  exact ⟨rd,v,j,g,hr,pa,run.both clean,fg.left _ _ hv (pinRef v),bg,
+    fj.right.trans fg.right⟩
+
+private def openPap (h : RcHeap) (a n i ar : Nat) (cap : List RcVal) : Except RcFault RcHeap :=
+  if n == 1 then .ok { (h.setCell a .free) with freeCount := h.freeCount + 1 }
+  else (h.setCell a (.live (n-1) (.pap i ar cap))).dupVals cap
+
+private theorem openPap_sound {i ar n} {cap : List RcVal} {qs : List PureVal}
+    (b : Balanced h (ref (.ptr a) + R) T) (he : h.getCell a = .live n (.pap i ar cap))
+    (hc : ValRelList h cap qs) :
+    ∃ j, openPap h a n i ar cap = .ok j ∧ Balanced j (refs cap + R) T ∧
+      ValRelList j cap qs ∧ Frame h j R := by
+  have hn := b.positive _ _ _ he
+  by_cases un : n = 1
+  · subst n
+    obtain ⟨bj,fj,rel⟩ := detach b he .free .none (by simp) (by simp [holeAt,ticket])
+    rw [ticket,zHoles] at bj
+    let j := { (h.setCell a .free) with freeCount := h.freeCount + 1 }
+    have copy := sameCells (h := h.setCell a .free) (g := j) rfl
+    exact ⟨j,rfl,bj.copy rfl,(rel _ hc).map_rel (fun w => copy _ _ w),
+      fun _ _ w pin => copy _ _ (fj _ _ w pin)⟩
+  · obtain ⟨bj,kj⟩ := decrement b he (by omega)
+    obtain ⟨g,dup,bg,kg⟩ := duplicateMany bj (hc.map_rel (fun w => kj _ _ w))
+    exact ⟨g,by simpa [openPap,un] using dup,bg,hc.map_rel (fun w => kg _ _ (kj _ _ w)),
+      fun _ _ w _ => kg _ _ (kj _ _ w)⟩
+
+def ApplyResult (E : Decls) (h : RcHeap) (v : RcVal) (vs : List RcVal)
+    (R : Counts) (T : Holes) (p : PureVal) :=
+  ∃ w g, Eventually (fun k => evalRcApply k E h v vs = .ok (w,g)) ∧
+    ValRel g w p ∧ Balanced g (ref w + R) T ∧ Frame h g R
+
+private theorem underStep {n i ar : Nat} {cap : List RcVal}
+    (he : h.getCell a = .live n (.pap i ar cap)) (hn : 0 < n)
+    (ho : openPap h a n i ar cap = .ok g) (lt : cap.length + vs.length < ar)
+    (k : Nat) :
+    evalRcApply (k+1) E h (.ptr a) vs =
+      .ok (.ptr g.cells.size, (g.allocFresh (.pap i ar (cap ++ vs))).2) := by
+  simp only [evalRcApply,he,beq_iff_eq,Nat.ne_of_gt hn,lt,↓reduceIte]
+  simp only [openPap,beq_iff_eq] at ho
+  split at ho
+  · rename_i eq; cases ho; simp [eq,RcHeap.allocFresh]
+  · rename_i ne; simp [ne,ho,Bind.bind,Except.bind,RcHeap.allocFresh]
+
+private theorem satStep {n i ar k : Nat} {cap : List RcVal} {rd : AnfFunDecl}
+    {j f : RcHeap} (he : h.getCell a = .live n (.pap i ar cap)) (hn : 0 < n)
+    (ho : openPap h a n i ar cap = .ok g) (ge : ¬ cap.length + vs.length < ar)
+    (hd : E[i]? = some rd) (len : rd.params.length = ar)
+    (run : let out := (rd.params.zip ((cap ++ vs).take ar)).foldl bindPap ({},[])
+           evalRcExp k E g out.1 [] rd.body = .ok (v,j) ∧ j.dropVals k out.2 = .ok f) :
+    evalRcApply (k+1) E h (.ptr a) vs =
+      if ((cap ++ vs).drop ar).isEmpty then .ok (v,f)
+      else evalRcApply k E f v ((cap ++ vs).drop ar) := by
+  let xs := cap ++ vs
+  let out := (rd.params.zip (xs.take ar)).foldl bindPap (({} : RcEnv),([] : List RcVal))
+  have finish : (do
+      let (w,t) ← evalRcExp k E g out.1 [] rd.body
+      let u ← t.dropVals k out.2
+      if (xs.drop ar).isEmpty then .ok (w,u) else evalRcApply k E u w (xs.drop ar)) =
+      if (xs.drop ar).isEmpty then .ok (v,f) else evalRcApply k E f v (xs.drop ar) := by
+    rw [run.1]
+    change (do
+      let u ← j.dropVals k out.2
+      if (xs.drop ar).isEmpty then .ok (v,u) else evalRcApply k E u v (xs.drop ar)) = _
+    rw [run.2]
+    rfl
+  simp only [evalRcApply,he,beq_iff_eq,Nat.ne_of_gt hn,ge,hd,len,bne_self_eq_false,
+    Bool.false_eq_true,↓reduceIte]
+  simp only [openPap,beq_iff_eq] at ho
+  split at ho
+  · rename_i eq; cases ho; rw [ite_eq_left eq]; exact finish
+  · rename_i ne; rw [ite_eq_right ne,ho]; exact finish
+
+/-- The full application recursion, including shared closures, arbitrary
+borrow modes, under-application and an arbitrary over-application spine. -/
+theorem applySound {fn : PureVal} (calls : ∀ m ≤ n, Calls D E m)
+    (b : Balanced h (ref v + (refs vs + R)) T) (hv : ValRel h v fn)
+    (hr : ValRelList h vs ps) (ev : evalPureApply n D fn ps = some pv) :
+    ApplyResult E h v vs R T pv := by
+  induction n generalizing fn h v vs ps with
+  | zero => contradiction
+  | succ n ih =>
+    cases fn with
+    | scalar | ctor | array => simp [evalPureApply] at ev
+    | pap i ar qs =>
+      cases hv with
+      | @pap a rc _ _ cap _ hn he hc =>
+        obtain ⟨g,ho,bg,lc,fg⟩ := openPap_sound b he hc
+        have rel := relAppend lc (fg.left.list hr)
+        rw [← assocC,← refsAppend] at bg
+        have len := rel.length_eq
+        have eq : cap.length + vs.length = (qs ++ ps).length := by
+          rw [← len,List.length_append]
+        simp only [evalPureApply] at ev
+        split at ev <;> rename_i test
+        · cases ev
+          obtain ⟨bj,kj⟩ := allocate (pl := .pap i ar (cap ++ vs)) (R := R) bg
+          refine ⟨_,_,⟨1,?_⟩,.pap (by decide) (getCell_allocFresh_self _ _)
+            (rel.map_rel (fun w => kj _ _ w)),bj,fun _ _ w hp => kj _ _ (fg.right _ _ w hp)⟩
+          rintro (_|k) hk
+          · omega
+          exact underStep he hn ho (by omega) k
+        · split at ev <;> try contradiction
+          rename_i pd hd
+          split at ev <;> try contradiction
+          rename_i arity
+          have ha : pd.params.length = ar := by simpa using arity
+          split at ev <;> try contradiction
+          rename_i res body
+          obtain ⟨front,back⟩ := relSplit ar rel
+          have roots : refs (cap ++ vs) =
+              refs ((cap ++ vs).take ar) + refs ((cap ++ vs).drop ar) := by
+            rw [← refsAppend,List.take_append_drop]
+          rw [roots,assocC] at bg
+          obtain ⟨rd,w,j,f,lookup,pa,run,hw,bf,ff⟩ := papCall
+            (calls n (by omega)) hd bg front (by rw [ha,List.length_take,Nat.min_eq_left (by omega)]) body
+          rw [pa] at run
+          have step := fun k hk => satStep (vs := vs) (k := k) (v := w) (f := f) (j := j)
+            he hn ho (by omega) lookup ((congrArg List.length pa.symm).trans ha) hk
+          have same : ((cap ++ vs).drop ar).isEmpty = ((qs ++ ps).drop ar).isEmpty := by
+            rw [Bool.eq_iff_iff,List.isEmpty_iff,List.isEmpty_iff,← List.length_eq_zero_iff,← List.length_eq_zero_iff,back.length_eq]
+          split at ev <;> rename_i empty
+          · cases ev
+            have no : (cap ++ vs).drop ar = [] := List.isEmpty_iff.mp (same.trans empty)
+            rw [no] at bf
+            change Balanced f (ref w + (0 + R)) T at bf
+            rw [zCount] at bf
+            refine ⟨w,f,run.step ?_,hw,bf,fg.right.trans ff.right⟩
+            intro k hk
+            rw [step k hk,same,ite_eq_left empty]
+          · obtain ⟨z,u,more,hz,bu,fu⟩ := ih (fun m hm => calls m (by omega)) bf hw
+              (ff.left.list back) ev
+            refine ⟨z,u,(run.both more).step ?_,hz,bu,fg.right.trans (ff.right.trans fu)⟩
+            intro k hk
+            rw [step k hk.1,same,ite_eq_right empty]
+            exact hk.2
+
 private theorem callSound {i : Nat} {pd : AnfFunDecl}
     (calls : Calls D E n) (m : Match h R pe s c e) (b : Bank h R T e)
     (lo : c.loans = []) (hc : c.callTo D i as = some d)
@@ -2889,7 +3166,7 @@ private theorem callSound {i : Nat} {pd : AnfFunDecl}
   obtain ⟨v,g,hg,rel,bg,fg⟩ := go mc bc ev
   exact ⟨rd,ce,z,hr,by rwa [← hp],lz,v,g,hg,rel,bg,fg.right,mz.move fg (lz.loans.trans lo)⟩
 
-theorem rhsSound {rhs : AnfRhs} (calls : Calls D E n) (m : Match h R pe s c e)
+theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h R pe s c e)
     (b : Bank h R T e) (lo : c.loans = []) (hc : checkRhs D c rhs = some d)
     (ev : evalPureRhs (n+1) D pe (eraseRhs rhs) = some pv) :
     RhsResult E rhs h e pe s c d R T pv := by
@@ -2956,10 +3233,31 @@ theorem rhsSound {rhs : AnfRhs} (calls : Calls D E n) (m : Match h R pe s c e)
     rename_i pd ps hd ha
     split at ev <;> try contradiction
     obtain ⟨rd,ce,z,hr,tc,l,v,g,hg,hv,bg,fg,mz⟩ :=
-      callSound calls m b lo (i := i) (as := as) (d := d) hc hd ha ev
+      callSound (calls n (Nat.le_refl _)) m b lo (i := i) (as := as) (d := d) hc hd ha ev
     refine ⟨_,_,_,hg.step ?_,hv,bg,fg,mz,l⟩
     intro k hk
     simp [evalRcRhs,hr,tc,hk,Bind.bind,Except.bind]
+  | mkPap i ar as =>
+    obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
+    simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv
+    rw [w,assocC,← q] at b
+    obtain ⟨bg,kg⟩ := allocate (pl := .pap i ar vs) (R := owns z + R) b
+    refine ⟨_,_,z,⟨1,?_⟩,.pap (by decide) (getCell_allocFresh_self _ _)
+      (hrel.map_rel (fun hv => kg _ _ hv)),bg,fun _ _ hr _ => kg _ _ hr,mz.keep kg,l⟩
+    rintro (_|k) hk
+    · omega
+    simp [evalRcRhs,tc,Bind.bind,Except.bind,RcHeap.allocFresh]
+  | applyN fn as =>
+    simp only [checkRhs,Ctx.takeAll,Option.bind_eq_some_iff] at hc
+    obtain ⟨u,hf,hs⟩ := hc
+    obtain ⟨y,f,tf,my,wf,qf,lf,ef,rf⟩ := m.take hf
+    obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := my.takeAll hs
+    simp only [eraseRhs,evalPureRhs,ef,hps] at ev
+    rw [wf,w,assocC,assocC,← qf,← q] at b
+    obtain ⟨v,g,run,rel,bg,fg⟩ := applySound calls b rf hrel ev
+    refine ⟨v,g,z,run.step ?_,rel,bg,fg.right,mz.move fg ((lf.trans l).loans.trans lo),lf.trans l⟩
+    intro k hk
+    simp [evalRcRhs,tf,tc,hk,Bind.bind,Except.bind]
   | _ => simp [checkRhs] at hc
 
 /-! ## Lexical join points
@@ -3176,7 +3474,7 @@ private theorem evalLet {rep : SlotRep} {rhs : AnfRhs} {k : Nat}
     | simp [evalRcExp,he,Bind.bind,Except.bind]
 
 private theorem letSound {rep : SlotRep} {k l : Nat} {rhs : AnfRhs} {w : PureVal}
-    (calls : Calls D E n) (ih : Sim D E l k) (m : Match h R pe s c e)
+    (calls : ∀ m ≤ n, Calls D E m) (ih : Sim D E l k) (m : Match h R pe s c e)
     (bank : Bank h R T e) (ok : JOk D c.borrowed pe pj rj js)
     (ck : checkLet D (checkAt D k) js c x rhs p r = true)
     (hr : evalPureRhs (n+1) D pe (eraseRhs rhs) = some w)
@@ -3585,10 +3883,10 @@ private theorem simStep (n k : Nat) (prior : ∀ m ≤ n, ∀ l, Sim D E m l) (a
       rename_i v hv
       cases n with
       | zero => simp [evalPureRhs] at hv
-      | succ n => exact letSound (calls n (by omega)) (prev k) m bank ok hd hv ev
+      | succ n => exact letSound (fun i hi => calls i (by omega)) (prev k) m bank ok hd hv ev
     case tailCall i as =>
       obtain ⟨rfl,hd⟩ := ck
-      apply letSound (calls n (by omega)) admin m bank ok hd (w := pv)
+      apply letSound calls admin m bank ok hd (w := pv)
       · rw [evalPureExp] at ev; simp only [eraseRhs,evalPureRhs]; exact ev
       · simp [evalPureExp,evalPureAtom,lookupBind]
 
@@ -3977,12 +4275,12 @@ theorem tooth_open_hole :
 /-- Every successful source execution of a checked pair has a stable, fault-free
 target execution at all sufficiently large fuel bounds. The heap represents
 exactly the source value, with neither forgotten shells nor unreachable cycles. -/
-theorem sound {pureMod rcMod : AnfModule} {fuel : Nat}
+theorem checkPerceusModule_balanced {pureMod rcMod : AnfModule} {fuel : Nat}
     {args : List PureVal} {v : PureVal}
     (ck : checkPerceusModule pureMod rcMod = true)
     (ev : evalPureModule fuel pureMod args = some v) :
     ∃ rv g bound, (∀ k ≥ bound, evalRcModule k rcMod args = .ok (rv,g)) ∧
-      ValRel g rv v ∧ Exact g rv := by
+      ValRel g rv v ∧ Balanced g (ref rv) 0 := by
   simp only [checkPerceusModule, Bool.and_eq_true, decide_eq_true_eq, anyTrue] at ck
   obtain ⟨⟨entry,pd,hd,hb⟩,cd⟩ := ck
   unfold evalPureModule at ev
@@ -4000,10 +4298,19 @@ theorem sound {pureMod rcMod : AnfModule} {fuel : Nat}
     obtain ⟨rv,g,⟨bound,hg⟩,hv,bg,_⟩ := entrySound (r := rcMod) cd hd hb pa nd body
       (beq_iff_eq.mp he) ev rel b
     rw [cZero] at bg
-    refine ⟨rv,g,bound,?_,hv,bg.exact⟩
+    refine ⟨rv,g,bound,?_,hv,bg⟩
     intro k hk
     simp only [evalRcModule,← entry,hr,← pa,he,↓reduceIte,eq]
     exact hg k hk
+
+theorem sound {pureMod rcMod : AnfModule} {fuel : Nat}
+    {args : List PureVal} {v : PureVal}
+    (ck : checkPerceusModule pureMod rcMod = true)
+    (ev : evalPureModule fuel pureMod args = some v) :
+    ∃ rv g bound, (∀ k ≥ bound, evalRcModule k rcMod args = .ok (rv,g)) ∧
+      ValRel g rv v ∧ Exact g rv := by
+  obtain ⟨rv,g,bound,run,rel,b⟩ := checkPerceusModule_balanced ck ev
+  exact ⟨rv,g,bound,run,rel,b.exact⟩
 
 
 /-- A scalar has no outgoing edges. The empty set witnesses the absence

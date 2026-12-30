@@ -654,7 +654,7 @@ theorem ArmBytesAt.of_armImage (s : ArmState) (code : ByteArray)
 
 /-! ### 2a. ARM64 8-Byte & 16-Byte Stack Memory Read/Write Lemmas -/
 
-private theorem mem_read8_write8_same (m : _root_.Memory) (base : BitVec 64) (v : BitVec 64)
+theorem mem_read8_write8_same (m : _root_.Memory) (base : BitVec 64) (v : BitVec 64)
     (hBound : base.toNat + 8 ≤ 2 ^ 64) :
     (m.write_bytes 8 base v).read_bytes 8 base = v := by
   apply BitVec.eq_of_getLsbD_eq
@@ -951,7 +951,7 @@ local macro "arm_project" : tactic =>
       Arm64.x21, Arm64.x22, *] <;> try (intros; rfl)))
 
 /-- Step `encMov64 rd rm` (`rd < 31, rm < 31`). -/
-private theorem step_arm_encMov64 (s : ArmState) (pc : Nat) (rd rm : Arm64.AReg)
+theorem step_arm_encMov64 (s : ArmState) (pc : Nat) (rd rm : Arm64.AReg)
     (hrd : rd.toNat < 31) (hrm : rm.toNat < 31)
     (herr : read_err s = .None)
     (hpc : read_pc s = BitVec.ofNat 64 pc)
@@ -1064,7 +1064,7 @@ private theorem step_arm_movk_opt (s : ArmState) (pc : Nat) (rd : Arm64.AReg) (h
     arm_project
 
 /-- Step `encMovImm64 rd imm` (`rd < 31`, ANY `imm : UInt64`). -/
-private theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg) (imm : UInt64)
+theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg) (imm : UInt64)
     (hrd : rd.toNat < 31)
     (herr : read_err s = .None)
     (hpc : read_pc s = BitVec.ofNat 64 pc)
@@ -1323,7 +1323,7 @@ private theorem decode_arm_cmp_zr (rn : Arm64.AReg) (hrn : rn.toNat < 31) :
   trjitt_lnsym_decode
 
 set_option maxRecDepth 32768 in
-private theorem step_arm_cmp_zr (s : ArmState) (pc : Nat) (rn : Arm64.AReg)
+theorem step_arm_cmp_zr (s : ArmState) (pc : Nat) (rn : Arm64.AReg)
     (hrn : rn.toNat < 31)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some (Arm64.encCmpReg true rn Arm64.xsp).toBitVec) :
@@ -1399,7 +1399,7 @@ private theorem decode_arm_csel_ne (rd rn rm : Arm64.AReg)
   generalize BitVec.ofNat 5 rm.toNat = rmv
   trjitt_lnsym_decode
 
-private theorem step_arm_csel_ne (s : ArmState) (pc : Nat) (rd rn rm : Arm64.AReg)
+theorem step_arm_csel_ne (s : ArmState) (pc : Nat) (rd rn rm : Arm64.AReg)
     (hrd : rd.toNat < 31) (hrn : rn.toNat < 31) (hrm : rm.toNat < 31)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some (Arm64.encCsel64 rd rn rm 0x1).toBitVec) :
@@ -1437,7 +1437,7 @@ private theorem step_arm_csel_ne (s : ArmState) (pc : Nat) (rd rn rm : Arm64.ARe
   by_cases hz : r (.FLAG .Z) s = 1#1 <;> simp [hz] <;> rfl
 
 /-- Step `LDR Xt, [Xn, #byteOff]` (`rt < 31`, `rn < 32`, `byteOff = 8 * k`, `k < 4096`). -/
-private theorem step_arm_ldr64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg) (byteOff : Nat)
+theorem step_arm_ldr64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg) (byteOff : Nat)
     (hrt : rt.toNat < 31) (hrn : rn.toNat < 32)
     (hdiv : byteOff % 8 = 0) (hk : byteOff / 8 < 4096)
     (hAlign : rn = Arm64.xsp → CheckSPAlignment s)
@@ -1481,7 +1481,7 @@ private theorem step_arm_ldr64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg
   arm_project
 
 /-- Step `STR Xt, [Xn, #byteOff]` (`rt < 31`, `rn < 32`, `byteOff = 8 * k`, `k < 4096`). -/
-private theorem step_arm_str64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg) (byteOff : Nat)
+theorem step_arm_str64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg) (byteOff : Nat)
     (hrt : rt.toNat < 31) (hrn : rn.toNat < 32)
     (hdiv : byteOff % 8 = 0) (hk : byteOff / 8 < 4096)
     (hAlign : rn = Arm64.xsp → CheckSPAlignment s)
@@ -1523,7 +1523,7 @@ private theorem step_arm_str64UOff (s : ArmState) (pc : Nat) (rt rn : Arm64.AReg
   arm_project
 
 /-- Step `ADD/SUB SP, SP, #fb` (`fb ≤ 4080`). -/
-private theorem step_arm_addSubImm_sp (s : ArmState) (pc : Nat) (isSub : Bool) (fb : Nat)
+theorem step_arm_addSubImm_sp (s : ArmState) (pc : Nat) (isSub : Bool) (fb : Nat)
     (hfb : fb ≤ 4080)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some (Arm64.encAddSubImm true isSub Arm64.xsp Arm64.xsp fb.toUInt32).toBitVec) :
@@ -1696,7 +1696,7 @@ private theorem step_arm_ldp64_post16 (s : ArmState) (pc : Nat)
   arm_project
 
 /-- Step `RET` (`0xD65F03C0`). -/
-private theorem step_arm_ret (s : ArmState) (pc : Nat)
+theorem step_arm_ret (s : ArmState) (pc : Nat)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hfetch : fetch_inst (BitVec.ofNat 64 pc) s = some Arm64.encRet.toBitVec) :
     let s' := stepi s
@@ -1763,7 +1763,7 @@ private theorem arm_frameBytes_props (numSpills numSpill128 : UInt16) :
       rw [h]
     · omega
 
-private theorem arm_encMovImm64_len4 (rd : Arm64.AReg) (imm : UInt64) :
+theorem arm_encMovImm64_len4 (rd : Arm64.AReg) (imm : UInt64) :
     ((Arm64.encMovImm64 rd imm).view).length % 4 = 0 := by
   unfold Arm64.encMovImm64
   simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, List.length_append, wordView, view_word]

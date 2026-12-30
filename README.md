@@ -325,6 +325,31 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 
 ---
 
+## Inspect the assurance ledger
+
+[WholeSystemSpec](Sinter/Assurance/WholeSystemSpec.lean) follows a sequence
+of calls through a single installation on x86-64 and ARM64. Its end-to-end
+theorem takes six explicit premises covering frontend erasure, reference
+counting, SSA lowering, allocation and both instruction sets.
+[AssuranceLedger](Sinter/Assurance/AssuranceLedger.lean) tracks which
+contracts have proofs and lists the results and boundary cases for each
+open stage.
+
+```lean
+import Sinter.Assurance.AssuranceLedger
+open Sinter.Assurance.AssuranceLedger
+
+#eval entries
+#eval remaining.map fun row => (row.contract, evidence row.contract)
+#eval dualSilicon
+```
+
+The ISA results cover particular recursive and looping programs.
+The counterexamples show where stronger claims fail, including x86-64
+entry and stack argument placement and ARM64 instruction coverage in
+the pinned execution model. The ledger keeps these program proofs
+separate from universal stage instances.
+
 ## Specialize a staged guest interpreter
 
 ```bash

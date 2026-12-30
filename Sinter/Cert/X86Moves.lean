@@ -48,6 +48,17 @@ theorem Trace.run {n : Nat} {s : State} {P : State → Prop} (trace : Trace n s 
     obtain ⟨v,r,steps,post⟩ := ih u h t
     exact ⟨v,r,by simp only [ZellicX86.run,eq,steps]; rfl,post⟩
 
+/-- Interpret a move trace directly as instruction steps. There is no
+    inter-instruction process transition in this semantics. -/
+theorem Trace.instructions {n : Nat} {s : State} {P : State → Prop} (trace : Trace n s P)
+    (o : Oracle) (k : Nat) : ∃ t j, runX64Steps prof o n s k = some (t,j) ∧ P t := by
+  induction trace generalizing k with
+  | stop h => exact ⟨_,_,rfl,h⟩
+  | @cons n s P Q step _ ih =>
+    obtain ⟨t,j,h,ht⟩ := step o k
+    obtain ⟨u,l,run,p⟩ := ih t ht j
+    exact ⟨u,l,by rw [Nat.add_comm,runX64Steps_add,h]; exact run,p⟩
+
 end Sinter.Cert.IsaSimulation.X86
 
 namespace Sinter.Cert.IsaSimulation.X86Moves
@@ -153,13 +164,16 @@ structure Next (n : UInt16) (s t : State) (len : Nat) (tail : Bytes) : Prop wher
   sp : t.cpu.gpr.rsp = s.cpu.gpr.rsp
   bp : t.cpu.gpr.rbp = s.cpu.gpr.rbp
   stream : Stream n t tail
+  other : ∀ a, (∀ i, i < n → Apart (address s.cpu.gpr.rbp i) a) →
+    word t.proc.mm.mem a = word s.proc.mm.mem a
 
 variable {n : UInt16} {s t u : State} {bs tail : Bytes}
 
 private theorem Next.trans {a b : Nat} {rest : Bytes}
     (h : Next n s t a rest) (g : Next n t u b tail) :
     Next n s u (a+b) tail :=
-  ⟨by rw [g.pc,h.pc,addr_add_add],g.sp.trans h.sp,g.bp.trans h.bp,g.stream⟩
+  ⟨by rw [g.pc,h.pc,addr_add_add],g.sp.trans h.sp,g.bp.trans h.bp,g.stream,
+    fun a ha => (g.other a (by rw [h.bp]; exact ha)).trans (h.other a ha)⟩
 
 private theorem suffix (h : Stream n s (bs ++ tail))
     (pc : t.cpu.rip = s.cpu.rip.add bs.length) (bp : t.cpu.gpr.rbp = s.cpu.gpr.rbp) :
@@ -174,7 +188,7 @@ private theorem regNext {d : Reg} {v : BitVec 64} (h : Stream n s (bs ++ tail))
     Next n s t bs.length tail ∧
     ∀ l, read t l = if (.inl d : Loc) = l then v else read s l := by
   have q := pureOf ok.1 ok.2 g rfl rfl
-  refine ⟨⟨g.rip_eq,q.sp,q.bp,h.frame.next q,?_,suffix h g.rip_eq q.bp⟩,?_⟩
+  refine ⟨⟨g.rip_eq,q.sp,q.bp,⟨h.frame.next q,?_,suffix h g.rip_eq q.bp⟩,fun _ _ => by rw [g.proc_eq]⟩,?_⟩
   · rw [g.rip_eq]
     exact g.bytesAt h.code.append_right
   · rintro (r|i)
@@ -191,7 +205,7 @@ private theorem spillNext {i : UInt16} {v : BitVec 64} (h : Stream n s (bs ++ ta
   have f := h.frame
   have bp : t.cpu.gpr.rbp = s.cpu.gpr.rbp := by rw [gr]
   have clear := suffix h pc bp
-  refine ⟨⟨pc,by rw [gr],bp,⟨tf,ac,?_,?_,?_,by rw [bp]; exact f.bound⟩,?_,clear⟩,?_⟩
+  refine ⟨⟨pc,by rw [gr],bp,⟨⟨tf,ac,?_,?_,?_,by rw [bp]; exact f.bound⟩,?_,clear⟩,?_⟩,?_⟩
   · rw [mw]; exact (stable f.privatePages _ _).priv
   · intro j hj a ha
     simp only [bp,mw,pk,writeCheck f.privatePages]
@@ -206,6 +220,7 @@ private theorem spillNext {i : UInt16} {v : BitVec 64} (h : Stream n s (bs ++ ta
       exact fun k hk => clear _ hj _ hi _ (by simpa [toBytesLE] using hk)
     rw [mw,pk,writeCheck f.privatePages,untouched f.privatePages _ _ _ outside,pc]
     exact h.code.append_right j hj
+  · intro a ha; rw [mw,readOther f.privatePages (ha i hi)]
   · rintro (r|j)
     · simp [read,gr]
     · simp only [read,bp,mw,Sum.inr.injEq]
@@ -235,7 +250,7 @@ private theorem copy (a d : Loc) (va : Valid n a) (vd : Valid n d)
     by_cases same : d = a
     · subst d
       simp only [enc,cost,↓reduceIte,List.nil_append,List.length_nil] at h ⊢
-      refine .stop ⟨⟨(addr_add_zero _).symm,rfl,rfl,h⟩,?_⟩
+      refine .stop ⟨⟨(addr_add_zero _).symm,rfl,rfl,h,fun _ _ => rfl⟩,?_⟩
       intro l _
       split <;> simp_all
     · simp only [enc,cost,same,↓reduceIte] at h ⊢
@@ -399,7 +414,7 @@ private theorem many (edge : Edge p xs ys) (ms : List ParallelMove)
       Inv p.numSpills (ms.foldl (Cfg.Scheduler.step p p) f) t := by
   induction ms generalizing f s with
   | nil =>
-    exact .stop ⟨⟨(addr_add_zero _).symm,rfl,rfl,h⟩,inv⟩
+    exact .stop ⟨⟨(addr_add_zero _).symm,rfl,rfl,h,fun _ _ => rfl⟩,inv⟩
   | cons m ms ih =>
     rw [List.flatMap_cons,List.append_assoc] at h
     rw [List.map_cons,List.sum_cons,List.flatMap_cons,List.length_append,List.foldl_cons]
@@ -478,6 +493,27 @@ private theorem scalarBytes (edge : Edge p xs ys) :
   intro m hm
   exact machine edge m (Cfg.Scheduler.schedule_operands p p xs ys false edge.arity edge.distinct m hm)
 
+private theorem parallelTrace (edge : Edge p xs ys)
+    (h : Stream p.numSpills s (view (X64.emitParallelMoves p p xs ys) ++ tail))
+    : ∃ steps, Trace steps s fun t =>
+      Next p.numSpills s t (view (X64.emitParallelMoves p p xs ys)).length tail ∧
+      (∀ z ∈ xs.zip ys, read t (loc (p.locOf z.2)) = read s (loc (p.locOf z.1))) ∧
+      (∀ l, fits p.numSpills l → l ∉ ys.map p.locOf → read t (loc l) = read s (loc l)) := by
+  rw [scalarBytes edge] at h ⊢
+  have inv : Inv p.numSpills (fileOf s) s := ⟨rfl,fun _ _ => rfl⟩
+  have trace := many edge _ (Cfg.Scheduler.schedule_operands p p xs ys false edge.arity edge.distinct) inv h
+  refine ⟨_,mono trace ?_⟩
+  rintro t ⟨next,out⟩
+  obtain ⟨writes,rest⟩ := Cfg.Scheduler.scheduleParallelMoves_correct p p xs ys false
+    edge.arity edge.distinct (fileOf s)
+  refine ⟨next,?_,fun l hl away => (out.live l hl).trans (rest l away)⟩
+  rintro ⟨a,d⟩ mem
+  have hd := edge.dst d (List.of_mem_zip mem).2
+  have bank : (p.locOf d).isSimd = false ∧ p.locOf d ≠ .erased := by
+    cases e : p.locOf d <;> rw [e] at hd <;> try contradiction
+    all_goals exact ⟨rfl,by simp⟩
+  exact (out.live _ hd).trans (writes (a,d) mem bank.1 bank.2)
+
 /-- One whole emitted edge, with a suffix that is still executable at the
     continuation. Every destination gets its *original* input, including
     cycles through stack cells, and all other allocated values survive. -/
@@ -488,18 +524,17 @@ theorem parallel (edge : Edge p xs ys)
       Next p.numSpills s t (view (X64.emitParallelMoves p p xs ys)).length tail ∧
       (∀ z ∈ xs.zip ys, read t (loc (p.locOf z.2)) = read s (loc (p.locOf z.1))) ∧
       (∀ l, fits p.numSpills l → l ∉ ys.map p.locOf → read t (loc l) = read s (loc l)) := by
-  rw [scalarBytes edge] at h ⊢
-  have inv : Inv p.numSpills (fileOf s) s := ⟨rfl,fun _ _ => rfl⟩
-  have trace := many edge _ (Cfg.Scheduler.schedule_operands p p xs ys false edge.arity edge.distinct) inv h
-  obtain ⟨t,j,run,next,out⟩ := trace.run quiet k
-  obtain ⟨writes,rest⟩ := Cfg.Scheduler.scheduleParallelMoves_correct p p xs ys false
-    edge.arity edge.distinct (fileOf s)
-  refine ⟨_,t,j,run,next,?_,fun l hl away => (out.live l hl).trans (rest l away)⟩
-  rintro ⟨a,d⟩ mem
-  have hd := edge.dst d (List.of_mem_zip mem).2
-  have bank : (p.locOf d).isSimd = false ∧ p.locOf d ≠ .erased := by
-    cases e : p.locOf d <;> rw [e] at hd <;> try contradiction
-    all_goals exact ⟨rfl,by simp⟩
-  exact (out.live _ hd).trans (writes (a,d) mem bank.1 bank.2)
+  obtain ⟨n,trace⟩ := parallelTrace edge h
+  exact ⟨n,trace.run quiet k⟩
+
+theorem parallelSteps (edge : Edge p xs ys)
+    (h : Stream p.numSpills s (view (X64.emitParallelMoves p p xs ys) ++ tail))
+    (o : Oracle) (k : Nat) :
+    ∃ steps t j, runX64Steps prof o steps s k = some (t,j) ∧
+      Next p.numSpills s t (view (X64.emitParallelMoves p p xs ys)).length tail ∧
+      (∀ z ∈ xs.zip ys, read t (loc (p.locOf z.2)) = read s (loc (p.locOf z.1))) ∧
+      (∀ l, fits p.numSpills l → l ∉ ys.map p.locOf → read t (loc l) = read s (loc l)) := by
+  obtain ⟨n,trace⟩ := parallelTrace edge h
+  exact ⟨n,trace.instructions o k⟩
 
 end Sinter.Cert.IsaSimulation.X86Moves

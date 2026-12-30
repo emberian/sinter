@@ -1,6 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Builtins
 import Sinter.Frontend.BuiltinTable
+import Sinter.Assurance.ScalarRules
+import Sinter.Assurance.Recursors
 import Sinter.Frontend.UnitLower
 import Sinter.Frontend.KernelBinary
 import Sinter.Frontend.TypedCore
@@ -130,6 +132,8 @@ def isBuiltinPreludeConst (c : KName) : Bool :=
   else
     let s := c.toString
     s == "Eq" || s == "Eq.refl" || s == "Eq.rec" || s == "Eq.ndrec" || s == "Eq.recOn" ||
+    s == "Int" || s == "Int.rec" || s == "Int.recOn" || s == "Int.casesOn" ||
+    s == "Nat.casesOn" || s == "Bool.casesOn" || s == "Bool.recOn" ||
     s == "Nat" || s == "Nat.zero" || s == "Nat.succ" || s == "Nat.rec" ||
     s == "Bool" || s == "Bool.false" || s == "Bool.true" || s == "Bool.rec" ||
     s == "String" || s == "UInt8" || s == "UInt16" || s == "UInt32" || s == "UInt64" ||
@@ -662,7 +666,7 @@ private def bindConstructor (cv : KCtorVal) (xs : List AnfAtom)
   if n != 0 then
     modify fun s => recordSlot s dst (.scannedPtr n.toUInt8)
   let body ← k (.var dst)
-  return .letVal dst (.ctorBox cv.cidx.toUInt16 (orderFields mask xs)) body
+  return (Assurance.packRule cv mask xs dst body).code
 
 /-- Constructors are immutable for this erasure transaction. Cache the
 physical indices of a record in source order, including erased fields.
@@ -703,7 +707,7 @@ private def bindProjection (name : KName) (obj idx : Nat)
     | none => if idx < cv.numFields then physicalField (ctorRawMask env cv) idx else idx
   let b ← k (.var dst)
   let b := if idx < cv.numFields then RecordUpdate.shareJoinField obj slot dst b else b
-  let e := AnfExp.letVal dst (.projField obj slot) b
+  let e := (Assurance.projRule cv obj idx slot dst b).code
   if idx >= cv.numFields || !RecordUpdate.candidate obj dst b then return e
   let tag := cv.cidx.toUInt16
   let fields ← match RecordUpdate.existing obj tag cv.numFields b with
@@ -721,6 +725,13 @@ def bindRhs (rhs : AnfRhs) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
         modify fun s => recordSlot s dst d.signature.result
   let body ← k (.var dst)
   return .letVal dst rhs body
+
+private def bindRule {P : AnfVar → AnfExp → Assurance.Site → Prop}
+    (rule : (d : AnfVar) → (body : AnfExp) → Assurance.VerifiedLoweringRule (P d body))
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let dst ← freshVar
+  let body ← k (.var dst)
+  return (rule dst body).code
 
 def atomToVar (a : AnfAtom) (k : AnfVar → EraseM AnfExp) : EraseM AnfExp := do
   match a with
@@ -761,6 +772,38 @@ private def fromWord (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfE
       return .letVal x rhs (.letVal y (.runtimeCall (.numeric .fromWord) [.var x]) rest)
   return .letVal x (.runtimeCall (.numeric .fromWord) [a]) body
 
+private def numericRhs (op : NumOp) (xs : List AnfAtom) : AnfRhs :=
+  match op,xs with
+  | .add, [a,b] => (Assurance.Rules.natAdd a b).rhs
+  | .sub, [a,b] => (Assurance.Rules.natSub a b).rhs
+  | .mul, [a,b] => (Assurance.Rules.natMul a b).rhs
+  | .div, [a,b] => (Assurance.Rules.natDiv a b).rhs
+  | .mod, [a,b] => (Assurance.Rules.natMod a b).rhs
+  | .band, [a,b] => (Assurance.Rules.natLand a b).rhs
+  | .bor, [a,b] => (Assurance.Rules.natLor a b).rhs
+  | .bxor, [a,b] => (Assurance.Rules.natXor a b).rhs
+  | .shl, [a,b] => (Assurance.Rules.natShiftLeft a b).rhs
+  | .shr, [a,b] => (Assurance.Rules.natShiftRight a b).rhs
+  | .eq, [a,b] => (Assurance.Rules.natBeq a b).rhs
+  | .lt, [a,b] => (Assurance.Rules.natDecLt a b).rhs
+  | .le, [a,b] => (Assurance.Rules.natDecLe a b).rhs
+  | .iadd, [a,b] => (Assurance.Rules.intAdd a b).rhs
+  | .isub, [a,b] => (Assurance.Rules.intSub a b).rhs
+  | .imul, [a,b] => (Assurance.Rules.intMul a b).rhs
+  | .tdiv, [a,b] => (Assurance.Rules.intTdiv a b).rhs
+  | .tmod, [a,b] => (Assurance.Rules.intTmod a b).rhs
+  | .ediv, [a,b] => (Assurance.Rules.intEdiv a b).rhs
+  | .emod, [a,b] => (Assurance.Rules.intEmod a b).rhs
+  | .ieq, [a,b] => (Assurance.Rules.intBeq a b).rhs
+  | .ilt, [a,b] => (Assurance.Rules.intDecLt a b).rhs
+  | .ile, [a,b] => (Assurance.Rules.intDecLe a b).rhs
+  | .intOfNat, [a] => (Assurance.Rules.intOfNat a).rhs
+  | .negSucc, [a] => (Assurance.Rules.intNegSucc a).rhs
+  | .neg, [a] => (Assurance.Rules.intNeg a).rhs
+  | .abs, [a] => (Assurance.Rules.intNatAbs a).rhs
+  | .low, [a] => (Assurance.Rules.wordOfNat a).rhs
+  | _, _ => .runtimeCall (.numeric op) xs
+
 private def number (op : NumOp) (xs : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   match op with
@@ -771,7 +814,7 @@ private def number (op : NumOp) (xs : List AnfAtom)
   if let (.intOfNat, [.scalar n]) := (op, xs) then
     if n < 2^61 then return ← k (.scalar n)
   if let (.fromWord, [a]) := (op, xs) then return ← fromWord a k
-  bindRhs (.runtimeCall (.numeric op) xs) k
+  bindRhs (numericRhs op xs) k
 
 /-- Narrow only at a machine-word boundary. A boxed Nat contributes its
     low digit, whereas an existing wide word already has the desired ABI. -/
@@ -782,7 +825,7 @@ private def lowWord (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfEx
     if wideName (← get) v then return ← k a
     let x ← freshVar
     markWide x
-    return .letVal x (.runtimeCall (.numeric .low) [a]) (← k (.var x))
+    return .letVal x (Assurance.Rules.wordOfNat a).rhs (← k (.var x))
 
 /-- Truncate toward zero with Lean's saturating UInt64 conversion. The
     unsigned interval [1,+inf] excludes negative values and all NaNs.
@@ -1128,14 +1171,30 @@ private def trig (cosine : Bool) (input : AnfAtom)
       pure (.ifScalar small fast large)
   return .jp j [quadrant,angle] eval body
 
+private def ringOp? : AnfPrimOp → Option Assurance.FixedOp
+  | .add => some .add
+  | .sub64 => some .sub
+  | .mul => some .mul
+  | _ => none
+
+private def maskedArithmetic (uint : Bool) (w : Nat) (op : Assurance.FixedOp) (a b : AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let intermediate ← freshVar
+  markWide intermediate
+  let dst ← freshVar
+  markWide dst
+  let tail ← k (.var dst)
+  return if uint then (Assurance.narrowRule w op a b intermediate dst tail).code
+    else (Assurance.fixedRule w op a b intermediate dst tail).code
+
 /-- Width-preserving operations need no second truncation. For shifts
     Lean masks the count by the operand width, including for literals. -/
 private def unsignedOp (bits : UInt64) (op : AnfPrimOp) (a b : AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
-  let trunc := if bits == 8 then AnfPrimOp.mask8 else if bits == 16 then .mask16 else .mask32
   let apply := fun y => widePrim op a y fun x =>
-    if [AnfPrimOp.add,.sub64,.mul,.shl].contains op then widePrim trunc x (.scalar 0) k else k x
-  if op == .shl || op == .lshr then
+    if op == .shl then widePrim (Assurance.narrowMask bits.toNat) x (.scalar 0) k else k x
+  if let some ring := ringOp? op then maskedArithmetic true bits.toNat ring a b k
+  else if op == .shl || op == .lshr then
     match b with
     | .scalar n => apply (.scalar (n &&& (bits - 1)))
     | _ => widePrim .bitAnd b (.scalar (bits - 1)) apply
@@ -1251,19 +1310,20 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .floatToUInt, [a] => floatToUInt64 a k
   | .runtime (.bytes .copy), [src,s,dst,d,n] =>
     bindRhs (.runtimeCall (.bytes .copy) [dst,src,s,d,n]) k
+  | .runtime (.bytes .append), [a,b] => bindRule (Assurance.appendRule a b) k
   | .runtime op, xs => bindRhs (.runtimeCall op xs) k
   | .num op, xs => number op xs k
   | .natLog2, [x] => scanNat false x k
   | .natTrailingZeros, [x] => scanNat true x k
   | .natAdd, xs => number .add xs k
-  | .u64Add, [a, b] => bindRhs (Core.Intrinsic.add64.rhs a b) k
+  | .u64Add, [a, b] => bindRhs (Assurance.Rules.wordAdd a b).rhs k
   | .natSub, xs => number .sub xs k
   | .fromUTF8, [a] =>
     bindRhs (.runtimeCall (.bytes .valid) [a]) fun ok => do
       let yes ← bindRhs (.ctorBox 1 [a]) k
       return .ifScalar ok yes (← k (.scalar 0))
   | .narrow bits op, [a,b] => unsignedOp bits op a b k
-  | .u64Sub, [a, b] => bindRhs (.prim .sub64 a b) k
+  | .u64Sub, [a, b] => bindRhs (Assurance.Rules.wordSub a b).rhs k
   | .intNegSucc, xs => number .negSucc xs k
   | .wordNot, [a] => widePrim .bitXor a (.scalar 0xffffffffffffffff) k
   | .intAbs, xs => number .abs xs k
@@ -1281,17 +1341,17 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
       if wideName (← get) v then return ← bindRhs (.prim .bitOr a (.scalar 0)) k
     k a
   | .natMul, xs => number .mul xs k
-  | .u64Mul, [a, b] => bindRhs (.prim .mul a b) k
+  | .u64Mul, [a, b] => bindRhs (Assurance.Rules.wordMul a b).rhs k
   | .natDiv, xs => number .div xs k
-  | .u64Div, [a, b] => bindRhs (.prim .div a b) k
+  | .u64Div, [a, b] => bindRhs (Assurance.Rules.wordDiv a b).rhs k
   | .natMod, xs => number .mod xs k
-  | .u64Mod, [a, b] => bindRhs (.prim .mod a b) k
+  | .u64Mod, [a, b] => bindRhs (Assurance.Rules.wordMod a b).rhs k
   | .natBeq, xs => number .eq xs k
-  | .u64Beq, [a, b] => bindRhs (.prim .eq a b) k
+  | .u64Beq, [a, b] => bindRhs (Assurance.Rules.wordBeq a b).rhs k
   | .natBle, xs => number .le xs k
-  | .u64Ule, [a, b] => bindRhs (.prim .le a b) k
+  | .u64Ule, [a, b] => bindRhs (Assurance.Rules.wordDecLe a b).rhs k
   | .natBlt, xs => number .lt xs k
-  | .u64Ult, [a, b] => bindRhs (.prim .lt a b) k
+  | .u64Ult, [a, b] => bindRhs (Assurance.Rules.wordDecLt a b).rhs k
   | .u8OfNat, [a] | .u16OfNat, [a] | .u32OfNat, [a] =>
     let bits := match prim with | .u8OfNat => 8 | .u16OfNat => 16 | _ => 32
     if let .scalar n := a then return ← k (.scalar (n &&& ((2^bits - 1 : Nat).toUInt64)))
@@ -1299,11 +1359,11 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     lowWord a fun x => widePrim mask x (.scalar 0) k
   | .u64OfNat, [a] => lowWord a fun x => widePrim .add x (.scalar 0) k
   | .floatBits, [a] => widePrim .add a (.scalar 0) k
-  | .u64And, [a, b]                   => bindRhs (.prim .bitAnd a b) k
-  | .u64Or,  [a, b]                   => bindRhs (.prim .bitOr a b) k
-  | .u64Xor, [a, b] => bindRhs (Core.Intrinsic.xor64.rhs a b) k
-  | .u64Shl, [a, b]                   => bindRhs (.prim .shl a b) k
-  | .u64Shr, [a, b]                   => bindRhs (.prim .lshr a b) k
+  | .u64And, [a, b]                   => bindRhs (Assurance.Rules.wordLand a b).rhs k
+  | .u64Or,  [a, b]                   => bindRhs (Assurance.Rules.wordLor a b).rhs k
+  | .u64Xor, [a, b]                   => bindRhs (Assurance.Rules.wordXor a b).rhs k
+  | .u64Shl, [a, b]                   => bindRhs (Assurance.Rules.wordShiftLeft a b).rhs k
+  | .u64Shr, [a, b]                   => bindRhs (Assurance.Rules.wordShiftRight a b).rhs k
   | .u32Add, [a,b] => unsignedOp 32 .add a b k
   | .u32Sub, [a,b] => unsignedOp 32 .sub64 a b k
   | .u32Mul, [a,b] => unsignedOp 32 .mul a b k
@@ -1330,13 +1390,13 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
       if let .var v := x then markWide v
       k x
   | .arraySize, [arr] | .byteArraySize, [arr] =>
-    atomToVar arr fun av => bindRhs (.arrayLen av) k
+    atomToVar arr fun av => bindRule (Assurance.sizeRule av) k
   | .arrayPush, [arr, v] =>
-    atomToVar arr fun av => bindRhs (.arrayPushCow av v) k
+    atomToVar arr fun av => bindRule (Assurance.pushRule av v) k
   | .arrayGet, [arr, idx] =>
-    atomToVar arr fun av => bindRhs (.arrayGet av idx) k
+    atomToVar arr fun av => bindRule (Assurance.getRule av idx none) k
   | .arraySet, [arr, idx, v] =>
-    atomToVar arr fun av => bindRhs (.arraySetCow av idx v) k
+    atomToVar arr fun av => bindRule (Assurance.setRule av idx v) k
   | _, _ => k (.scalar 0)
 
 /-- Follow closed, non-extern definitions only. In particular the default
@@ -1574,7 +1634,7 @@ def emitArrayBuiltin (elem : KExpr) (prim : BuiltinPrim) (xs : List AnfAtom)
   match prim, xs with
   | .arrayGet, [a,i] =>
     let t := scanned (← get).env elem
-    atomToVar a fun v => bindRhs (.arrayGet v i fallback) fun x => coerce t.load x k
+    atomToVar a fun v => bindRule (Assurance.getRule v i fallback) fun x => coerce t.load x k
   | .arrayPush, [_,v] | .arrayReplicate, [_,v] | .arraySet, [_,_,v] =>
     coerce (scanned (← get).env elem).store v fun a => emitBuiltinCall prim (xs.dropLast ++ [a]) k true
   | _, _ => emitBuiltinCall prim xs k true
@@ -3364,8 +3424,9 @@ def binary (w : Nat) (op : AnfPrimOp) (a b : AnfAtom) (k : Cont) : EraseM AnfExp
     match a,b with
     | .scalar x,.scalar y => k (.scalar (if x == y then 1 else 0))
     | _,_ => bindRhs (.prim .eq a b) k
-  else widePrim op a b fun x =>
-    if op == .add || op == .sub64 || op == .mul then mask w x k else k x
+  else if let some ring := ringOp? op then
+    if w == 64 then widePrim op a b k else maskedArithmetic false w ring a b k
+  else widePrim op a b k
 
 def complement (w : Nat) (a : AnfAtom) (k : Cont) : EraseM AnfExp :=
   if w > 64 then pointwise .bitXor a a true (List.range (limbs w)) fun xs => finish w xs k
@@ -3521,8 +3582,12 @@ def lower? (env : CompileEnv) (s : String) (args : List KExpr)
   | "BitVec.ofNat",[x] | "BitVec.ofNatLT",[x,_] =>
     if let some v := staticNat? 16 x then
       if n ≤ 64 then return k (.scalar (v % 2^n).toUInt64)
-      let ws := (List.range (limbs n)).map fun i => AnfAtom.scalar ((v % 2^n) >>> (64*i)).toUInt64
-      return pack ws k
+      return do
+        let dst ← freshVar
+        modify fun st => {st with
+          needsRuntime := true
+          layout := st.layout.bind dst (.scannedPtr (limbs n).toUInt8)}
+        return (Assurance.wideBitsRule n v dst (← k (.var dst))).code
     return lower x fun a => convert false size (.scalar 0) a k
   | "BitVec.not",[x] => return lower x fun a => complement n a k
   | "BitVec.rotateLeft",[x,y] | "BitVec.rotateRight",[x,y]
@@ -3586,10 +3651,10 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
     | .lit (.natVal n) =>
       if n < 2^62 then return ← k (.scalar n.toUInt64)
       modify fun st => { st with needsRuntime := true }
-      bindRhs (.runtimeCall (.natLiteral n) []) k
+      bindRule (Assurance.natLiteralRule n) k
     | .lit (.strVal s) =>
       modify fun st => { st with needsRuntime := true }
-      bindRhs (.runtimeCall (.literal s.toUTF8.toList) []) k
+      bindRule (Assurance.literalRule s) k
     | .letE _ valTy valExpr bodyExpr =>
       if (← get).world && (world? valTy).isSome then
         return ← lowerExprCps fuel locals fvars (substBVar0 0 valExpr bodyExpr) k
@@ -3736,6 +3801,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       if let some action := Bits.lower? env s args (lowerExprCps fuel' locals fvars)
           (lowerExprListCps fuel' locals fvars) k then
         return ← action
+    if s == "Nat.rec" && args.length >= 4 then
+      let major := args[3]!
+      return ← lowerNatRecFixpoint fuel' locals fvars (betaApps args[0]! [major])
+        args[1]! args[2]! major (args.drop 4) k
     match code with
     -- Match before dictionary reduction turns the lookup into Array.get!.
     | .getElemOptGetElemBang =>
@@ -4086,19 +4155,36 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- constructor field. Recover the Nat payload before entering a minor.
     | .intRec | .intCasesOn | .intRecOn =>
       if args.length >= 4 then
-        let majorLast := code == .intRec
-        let first := if majorLast then 1 else 2
-        return ← lowerExprCps fuel' locals fvars args[if majorLast then 3 else 1]! fun x =>
-          joinBranches (args.length == 4 && wordMotive env args[0]!) k fun next =>
-          number .ilt [x,.scalar 0] fun neg =>
-          number .abs [x] fun mag => do
-            let arm := fun (i : Nat) (a : AnfAtom) => atomToVar a fun v => do
-              let n := KName.mkSimple s!"_int_{v}"
-              let localNat := bindVar env v (.const (.mkSimple "Nat") [])
-              lowerExprCps fuel' locals ((n,localNat) :: fvars)
-                (betaApps args[first+i]! (.fvar n :: args.drop 4)) next
-            let negative ← number .sub [mag,.scalar 1] (arm 1)
-            return .ifScalar neg negative (← arm 0 mag)
+        let last := code == .intRec
+        let major := if last then args[3]! else args[1]!
+        let pos := if last then args[1]! else args[2]!
+        let neg := if last then args[2]! else args[3]!
+        modify fun st => {st with needsRuntime := true}
+        return ← lowerExprCps fuel' locals fvars major fun a =>
+          joinBranches (args.length == 4 && wordMotive env args[0]!) k fun next => do
+            let sign ← freshVar
+            let mag ← freshVar
+            let pred ← freshVar
+            let branch := fun (minor : KExpr) (v : Nat) => do
+              let name := KName.mkSimple s!"_int_field_{v}"
+              let field := bindVar env v (.const (.mkSimple "Nat") [])
+              lowerExprCps fuel' locals ((name,field) :: fvars)
+                (betaApps minor (.fvar name :: args.drop 4)) next
+            let left ← branch pos mag
+            let right ← branch neg pred
+            return (Assurance.intRule a sign mag pred left right).code
+    | .boolRec | .boolNdrec | .boolCasesOn | .boolRecOn =>
+      if args.length >= 4 then
+        let last := code == .boolRec || code == .boolNdrec
+        let major := if last then args[3]! else args[1]!
+        let no := if last then args[1]! else args[2]!
+        let yes := if last then args[2]! else args[3]!
+        let extra := args.drop 4
+        return ← lowerExprCps fuel' locals fvars major fun a =>
+          joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun next => do
+            let t ← lowerExprCps fuel' locals fvars (betaApps yes extra) next
+            let f ← lowerExprCps fuel' locals fvars (betaApps no extra) next
+            return (Assurance.boolRule a t f).code
     | .natCasesOn =>
       if args.length >= 4 then
         return ← lowerExprCps fuel' locals fvars args[1]! fun n => do
@@ -4108,7 +4194,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             let name := KName.mkSimple s!"_pred_{pred}"
             let body ← lowerExprCps fuel' locals ((name,bindVar env pred (.const (.mkSimple "Nat") [])) :: fvars)
               (betaApps args[3]! (.fvar name :: args.drop 4)) k
-            return .ifScalar n (.letVal pred (.runtimeCall (.numeric .sub) [n,.scalar 1]) body) zero
+            let test ← freshVar
+            return (Assurance.natRule n test pred body zero).code
     -- A saturated bind can enter its continuation with the actual
     -- payload. Keep opaque functions and custom dictionaries on their ABI.
     | .optionBind =>
@@ -4405,7 +4492,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       match args with
       | [nExpr] =>
         return ← lowerExprCps fuel' locals fvars nExpr fun na =>
-          number .add [na,.scalar 1] k
+          bindRule (Assurance.succRule na) k
       | [] =>
         return ← lowerExprCps fuel' locals fvars
           (.lam (.mkSimple "n") (.const (.mkSimple "Nat") [])
@@ -4415,28 +4502,6 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       if args.isEmpty then return ← k (.scalar 0)
     | .boolTrue =>
       if args.isEmpty then return ← k (.scalar 1)
-    | .boolRec | .boolNdrec =>
-      if args.length >= 4 then
-        let fMinor := args[1]!
-        let tMinor := args[2]!
-        let condE  := args[3]!
-        let extra  := args.drop 4
-        return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
-          joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
-            let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
-            let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
-            return .ifScalar condAtom tB fB
-    | .boolCasesOn | .boolRecOn =>
-      if args.length >= 4 then
-        let condE  := args[1]!
-        let fMinor := args[2]!
-        let tMinor := args[3]!
-        let extra  := args.drop 4
-        return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
-          joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
-            let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
-            let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
-            return .ifScalar condAtom tB fB
     | _ => pure ()
     let info := env.symbol nm
     if let some cv := info.ctor then
@@ -4460,7 +4525,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let fields := params.drop missingParams
           let saved ← swapLayout (signatureFor
             ((fields.zip slots).map fun (v,s) => ⟨v,s.ty,s.value⟩) (.adt cv.induct []))
-          let body ← if cv.numFields == 0 then pure (.ret (.scalar cv.cidx.toUInt64))
+          let body ← if cv.numFields == 0 then pure (Assurance.nullaryRule cv).code
             else storeArgs slots (fields.map AnfAtom.var) fun xs =>
               bindConstructor cv xs (fun a => pure (.ret a))
           let layout ← swapLayout saved
@@ -4472,7 +4537,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           bindRhs (.mkPap idx arity captured) k
       if fieldExprs.length == cv.numFields then
         if cv.numFields == 0 then
-          return ← k (.scalar cv.cidx.toUInt64)
+          return ← k (Assurance.nullaryAtom cv)
         else
           let slots := fieldSlots env cv args
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun atoms =>
@@ -4485,13 +4550,6 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           (.lam .anonymous (liftBVar 0 1 ty)
             (betaApps (liftBVar 0 2 f) [.bvar 1,.sort .zero,.bvar 0]))
         return ← lowerNatRecFixpoint fuel' locals fvars ty init step n [] k
-    if s == "Nat.rec" || s == "Nat.brecOn" then
-      if s == "Nat.rec" && args.length >= 4 then
-        let zMinor := args[1]!
-        let sMinor := args[2]!
-        let major  := args[3]!
-        let extra  := args.drop 4
-        return ← lowerNatRecFixpoint fuel' locals fvars (betaApps args[0]! [major]) zMinor sMinor major extra k
     if let some rv := info.recursor then
       return ← lowerGeneralRec fuel' locals fvars rv args k
     -- Kernel exports without an operational preparation hook use the same
@@ -4661,9 +4719,7 @@ def lowerNatRecFixpoint : Nat → List LocalBind → List (KName × Binding) →
         let done ← if extra.isEmpty then k (.var acc)
           else lowerExprListCps fuel' locals fvars extra fun args =>
             applyClosure (.var acc) (some accTy) extra args k
-        return .jp sid [i,acc]
-          (.letVal test (.runtimeCall (.numeric .lt) [.var i,n]) (.ifScalar (.var test) step done))
-          (.jmp sid [.scalar 0,z])
+        return (Assurance.foldRule ⟨sid,i,acc,test,n,z,step,done⟩).code
 
 def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRecVal → List KExpr →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
@@ -4767,7 +4823,7 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
                 let rhsApp := minor rule (fNms.map KExpr.fvar) (extraNms.map KExpr.fvar)
                 lowerExprCps fuel' locals armFVars rhsApp armCont
               return AnfAlt.mk cv.cidx.toUInt16 (rule.nfields == 0) fs armAnf
-            let casesExp : AnfExp := .cases majVar alts none
+            let casesExp := (Assurance.switchRule majVar alts).code
             let boundCases := (extraVars.zip extraAtoms).foldr
               (fun (v, a) body =>
                 match a with
@@ -4819,7 +4875,7 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
       outFuncs := s.outFuncs.set! recFnIdx {
-        placeholder with signature := layout, body := promoteSelfTailCall recFnIdx (.cases majVar alts none), nextFreshId := nextFresh } }
+        placeholder with signature := layout, body := promoteSelfTailCall recFnIdx (Assurance.switchRule majVar alts).code, nextFreshId := nextFresh } }
     lowerExprListCps fuel' locals fvars (majorArg :: extraArgs) fun callAtoms => do
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v.var) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v.var)
       bindRhs (.directCall recFnIdx (capAtoms ++ callAtoms)) k

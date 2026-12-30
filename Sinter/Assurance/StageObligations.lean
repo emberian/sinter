@@ -1,0 +1,522 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Object.DarwinPort
+import Sinter.Cert.ApexCorrectness
+import Sinter.Cert.HeapInjection
+import Sinter.Cert.LogicalRelation
+import Sinter.Frontend.OleanGraph
+import Sinter.Memory.X86Tso
+import Sinter.Memory.ArmV8Mca
+import Sinter.Runtime.RuntimeWf
+
+/-! Specifications at the production compiler boundaries. Open classes are explicit
+proof arguments. Only classes with actual proofs get global instances. -/
+set_option autoImplicit false
+namespace Sinter.Assurance
+open Sinter.Ir Sinter.Frontend Sinter.Perceus Sinter.Cert Sinter.Object Sinter.Backend
+open Sinter.Perceus.RcSound
+open Sinter.Frontend.CicErasureSim
+open Sinter.Cert.CertifiedDualIsaArtifact
+
+/-- A pure exported cone has a computational entry and no foreign or
+uninspectable declarations. Typing remains the exporting kernel's job. -/
+def Transparent : KDecl → Prop
+  | .axiomDecl .. | .opaqueDecl .. | .defn _ _ _ _ (some _) => False
+  | _ => True
+
+structure ConePure (env : KEnv) (entry : KName) : Prop where
+  defined : ∃ ps ty body, env.findDecl? entry = some (.defn entry ps ty body none)
+  declarations : ∀ d ∈ env.decls, Transparent d
+  names : (env.decls.flatMap declaredNames).Nodup
+  rewrites : VerifiedCsimpEnv env
+
+/-- A call carries exact CIC values or mathematical inputs from the extended
+semantics, including full UTF-8 payloads and nested arrays. -/
+inductive BoundaryValue where
+  | core (v : CicVal)
+  | nat (v : Nat)
+  | int (v : Int)
+  | string (v : String)
+  | array (xs : List BoundaryValue)
+
+def magnitude (tag : UInt16) (n : Nat) : PureVal :=
+  .ctor tag ((Runtime.BigNat.digits n).map PureVal.scalar)
+
+mutual
+inductive Represents (ds : List AnfFunDecl) : BoundaryValue → PureVal → Prop where
+  | core {a b} : Related ds a b → Represents ds (.core a) b
+  | nat (n) : Represents ds (.nat n)
+      (if n < 2^62 then .scalar n.toUInt64 else magnitude bigNatObjTag n)
+  | int (i : Int) : Represents ds (.int i)
+      (if -(2^61) ≤ i ∧ i < 2^61 then .scalar i.toInt64.toUInt64
+       else magnitude (if i < 0 then bigNegObjTag else bigNatObjTag) i.natAbs)
+  | string (s : String) : Represents ds (.string s)
+      (.array (s.toUTF8.data.toList.map fun b => .scalar b.toUInt64))
+  | array {xs vs} : Arguments ds xs vs → Represents ds (.array xs) (.array vs)
+inductive Arguments (ds : List AnfFunDecl) : List BoundaryValue → List PureVal → Prop where
+  | nil : Arguments ds [] []
+  | cons {x v xs vs} : Represents ds x v → Arguments ds xs vs →
+      Arguments ds (x :: xs) (v :: vs)
+end
+
+/-- Additional mathematical reduction rules for kernel bodies over large
+values. Variables range over arbitrary data, including functional values.
+The separate CIC rule below handles general higher-order applications. -/
+inductive MathEval (env : KEnv) : List BoundaryValue → KExpr → BoundaryValue → Prop where
+  | var {ρ i v} : ρ[i]? = some v → MathEval env ρ (.bvar i) v
+  | nat {ρ} (n) : MathEval env ρ (.lit (.natVal n)) (.nat n)
+  | str {ρ} (s) : MathEval env ρ (.lit (.strVal s)) (.string s)
+  | letE {ρ name ty x body a v} : MathEval env ρ x a → MathEval env (a::ρ) body v →
+      MathEval env ρ (.letE name ty x body) v
+  | beta {ρ name ty x body a v} : MathEval env ρ x a → MathEval env (a::ρ) body v →
+      MathEval env ρ (.app (.lam name ty body) x) v
+  | delta {ρ n ty body v} : env.findDecl? n = some (.defn n [] ty body none) →
+      MathEval env [] body v → MathEval env ρ (.const n []) v
+  | add {ρ l r a b} : MathEval env ρ l (.nat a) → MathEval env ρ r (.nat b) →
+      MathEval env ρ (.app (.app (.const (.mkStr2 "Nat" "add") []) l) r) (.nat (a+b))
+  | mul {ρ l r a b} : MathEval env ρ l (.nat a) → MathEval env ρ r (.nat b) →
+      MathEval env ρ (.app (.app (.const (.mkStr2 "Nat" "mul") []) l) r) (.nat (a*b))
+  | signed {ρ l r a b} : MathEval env ρ l (.int a) → MathEval env ρ r (.int b) →
+      MathEval env ρ (.app (.app (.const (.mkStr2 "Int" "add") []) l) r) (.int (a+b))
+
+inductive Invoke (env : KEnv) : List BoundaryValue → KExpr → List BoundaryValue → BoundaryValue → Prop where
+  | done {ρ e v} : MathEval env ρ e v → Invoke env ρ e [] v
+  | bind {ρ n ty body x xs v} : Invoke env (x::ρ) body xs v →
+      Invoke env ρ (.lam n ty body) (x::xs) v
+
+/-- The I/O of a pure exported entry is a sequence of calls and replies. -/
+structure Event where
+  args : List BoundaryValue
+  reply : BoundaryValue
+
+/-- Skip proof/type arguments according to the source telescope. -/
+def runtimeArgs (mask : Mask) (xs : List CicVal) :=
+  (mask.zip xs).filterMap fun (erased,v) => if erased then none else some (BoundaryValue.core v)
+
+inductive CicSemantics (env : KEnv) (entry : KName) : Event → Prop where
+  | kernel {fuel xs v us fn} :
+      CicErasureSim.decode env (.const entry us) = .ok fn → fn.mask.length = xs.length →
+      evalCicApp fuel env entry xs us = some v →
+      CicSemantics env entry ⟨runtimeArgs fn.mask xs, .core v⟩
+  | math {ps ty body xs v} : env.findDecl? entry = some (.defn entry ps ty body none) →
+      Invoke env [] body xs v → CicSemantics env entry ⟨xs,v⟩
+
+/- Source scoping is independent of RC insertion and all SSA validators. -/
+namespace Syntax
+abbrev Scope := List AnfVar
+abbrev Joins := List (Nat × Nat)
+
+def atom (Γ : Scope) : AnfAtom → Bool
+  | .var x => Γ.contains x
+  | .scalar _ => true
+
+def arity (p : AnfModule) (i n : Nat) :=
+  p.funcs[i]?.any fun d => d.params.length == n
+
+def rhs (p : AnfModule) (Γ : Scope) : AnfRhs → Bool
+  | .atom a | .arrayReserve a => atom Γ a
+  | .prim _ a b | .arrayReplicate a b => atom Γ a && atom Γ b
+  | .ctorBox _ xs | .returnFields _ xs | .mkArray xs | .runtimeCall _ xs => xs.all (atom Γ)
+  | .directCall i xs => arity p i xs.length && xs.all (atom Γ)
+  | .mkPap i n xs => arity p i n && xs.length < n && xs.all (atom Γ)
+  | .papData tag targets n xs => targets[tag.toNat]?.any (fun (i,k) => arity p i k && k == n) &&
+      xs.all (atom Γ)
+  | .applyN f xs => atom Γ f && xs.all (atom Γ)
+  | .dispatch targets f xs => targets.all (fun (i,n) => arity p i n) && atom Γ f && xs.all (atom Γ)
+  | .projField x _ | .readResult x .. | .arrayLen x => Γ.contains x
+  | .arrayGet x i _ | .arrayPushCow x i => Γ.contains x && atom Γ i
+  | .arraySwapCow x i j | .arraySetCow x i j => Γ.contains x && atom Γ i && atom Γ j
+  | .reuseCtor .. => false
+
+mutual
+def body (p : AnfModule) (Γ : Scope) (js : Joins) : AnfExp → Bool
+  | .ret a => atom Γ a
+  | .jmp i xs => js.lookup i == some xs.length && xs.all (atom Γ)
+  | .tailCall i xs => arity p i xs.length && xs.all (atom Γ)
+  | .letVal x r b _ => rhs p Γ r && body p (x::Γ) js b
+  | .ifScalar c a b => atom Γ c && body p Γ js a && body p Γ js b
+  | .jp j ps a b => decide ps.Nodup && body p (ps++Γ) js a &&
+      body p Γ ((j,ps.length)::js) b
+  | .cases x as d => Γ.contains x && arms p Γ js as && match d with
+      | none => true
+      | some b => body p Γ js b
+  | _ => false
+def arms (p : AnfModule) (Γ : Scope) (js : Joins) : List AnfAlt → Bool
+  | [] => true
+  | .mk _ _ ps b :: bs => decide ps.Nodup && body p (ps++Γ) js b && arms p Γ js bs
+end
+end Syntax
+
+def PureWf (p : AnfModule) : Prop :=
+  p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
+    (d.params.map Prod.fst).Nodup ∧ Syntax.body p (d.params.map Prod.fst) [] d.body = true
+
+structure FrontendCicErasureSound : Prop where
+  erase : ∀ {env entry p rc}, ConePure env entry →
+    compileKernelToAnf env entry = .ok (p,rc) →
+    PureWf p ∧ rc = perceusCompileModule p ∧
+      ∀ e xs, CicSemantics env entry e → Arguments p.funcs e.args xs →
+        ∃ v, Represents p.funcs e.reply v ∧ ∃ fuel, evalPureModule fuel p xs = some v
+
+structure Owned (rc : AnfModule) (xs : List PureVal) (v : PureVal)
+    (r : RcVal) (h : RcHeap) : Prop where
+  stable : ∃ bound, ∀ k ≥ bound, evalRcModule k rc xs = .ok (r,h)
+  safe : ∀ k a, evalRcModule k rc xs ≠ .error (.useAfterFree a) ∧
+    evalRcModule k rc xs ≠ .error (.zeroRefCount a)
+  value : ValRel h r v
+  exactCounts : Exact h r
+
+structure PerceusRcHeapSound : Prop where
+  insert : ∀ {p xs v k}, PureWf p → evalPureModule k p xs = some v →
+    ∃ r h, Owned (perceusCompileModule p) xs v r h
+
+abbrev Arenas := Array ArenaView
+abbrev AbiWords := List UInt64
+def linked (rc : AnfModule) := Tmc.lower rc Runtime.runtimeFuncs
+def optimized (rc : AnfModule) := checkedMiddleEndFrom Runtime.runtimeFuncs.size (linked rc)
+
+open LogicalRelation
+/-- A signed small value uses the same low 63 bits as the native
+integer ABI. Full-width words may instead occupy an unscanned box. -/
+def EncodedWord (w : World) (ρ : HeapInjection.Injection) : RcVal → UInt64 → Prop
+  | .ptr a, y => y = ρ a
+  | .scalar x, y =>
+    ((x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0) ∧ y = tagScalar x) ∨
+    ∃ b, w.At y b ∧ b.scan = [] ∧ b.raw = [x]
+
+def EncodedList (w : World) (ρ : HeapInjection.Injection) : List RcVal → AbiWords → Prop
+  | [], [] => True
+  | x::xs, y::ys => EncodedWord w ρ x y ∧ EncodedList w ρ xs ys
+  | _, _ => False
+
+/-- Dynamic objects use size, capacity and payload at +8, +16, +24.
+Their allocation must fit before the next live header. The two static
+count bytes on the header do not bound a limb or byte array. -/
+def Buffer (w : World) (p : UInt64) (b : LogicalRelation.Block) (len stride : Nat) :=
+  let cap := (Ir.Slab.baReadU64LE w.heap.bytes (p.toNat+16)).toNat
+  let stop := p.toNat + 24 + cap*stride
+  b.fields = [] ∧ (Ir.Slab.baReadU64LE w.heap.bytes (p.toNat+8)).toNat = len ∧
+    len ≤ cap ∧ stop ≤ w.heap.byteLen.toNat ∧
+    ∀ q c, w.At q c → p < q → stop ≤ q.toNat
+
+def Payload (w : World) (p : UInt64) (ρ : HeapInjection.Injection)
+    (b : LogicalRelation.Block) : ObjPayload → Prop
+  | .ctor t fs => b.tag = t ∧
+      if t = bigNatObjTag ∨ t = bigNegObjTag then
+        ∃ limbs : AbiWords, fs = limbs.map RcVal.scalar ∧ Buffer w p b limbs.length 8 ∧
+          Stored w.heap (p+24) limbs
+      else EncodedList w ρ fs b.fields
+  | .pap f n fs => b.tag = closureObjTag ∧ f < 2^16 ∧ n < 2^16 ∧ fs.length < 2^16 ∧
+      ∃ words, b.fields = packPapMeta f.toUInt64 n.toUInt64 fs.length.toUInt64 :: words ∧
+        EncodedList w ρ fs words
+  | .array vs =>
+      (b.tag = arrayObjTag ∧ Buffer w p b vs.length 8 ∧
+        ∃ words, EncodedList w ρ vs words ∧ Stored w.heap (p+24) words) ∨
+      (b.tag = byteArrayTag ∧ Buffer w p b vs.length 1 ∧
+        ∀ i v, vs[i]? = some v → ∃ x : UInt8, v = .scalar x.toUInt64 ∧
+          w.heap.bytes[p.toNat+24+i]? = some x)
+
+structure Physical (h : RcHeap) (ρ : HeapInjection.Injection) (w : World) : Prop where
+  valid : HeapOK w
+  distinct : ∀ i j, h.getCell i ≠ .free → h.getCell j ≠ .free → ρ i = ρ j → i = j
+  cells : ∀ a n pl, h.getCell a = .live n pl →
+    ∃ b, w.At (ρ a) b ∧ w.rc (ρ a) b = n ∧ Payload w (ρ a) ρ b pl
+
+def PackedArgs (xs : List PureVal) (args : AbiWords) (w : World) : Prop :=
+  let (vs,h) := encodeArgs {} xs
+  ∃ ρ, Physical h ρ w ∧ EncodedList w ρ vs args
+
+/-- The public heap and worklist retain their address extents. Guest
+memory is framed byte-for-byte on this pure path, including on failure. -/
+def Preserved (a b : Arenas) : Prop :=
+  Isolated b ∧ a.size = b.size ∧ ∀ i v, a[i]? = some v →
+    ∃ u, b[i]? = some u ∧ v.basePtr = u.basePtr ∧ v.byteLen = u.byteLen ∧
+      v.maskPow2Minus1 = u.maskPow2Minus1 ∧ (2 ≤ i → u.bytes = v.bytes)
+
+/-- Only allocator exhaustion is a resource trap in the SSA semantics.
+Stack limits are checked against native stack-pointer transitions below. -/
+inductive Result where
+  | answer (word : UInt64)
+  | outOfMemory
+
+def Result.outcome (mem : Arenas) (log : List ObserveSnap) : Result → StepOutcome
+  | .answer n => .returned n mem log
+  | .outOfMemory => .trapped 10 mem log
+
+/-- An observed trap code alone cannot establish a clean failure. Require
+an execution prefix entering an allocator's failure block. In buildAlloc
+the edge from block 7 is the failed retry after draining deferred drops.
+The other edge into that block is a bad layout, which is excluded. -/
+def OomEdge (s t : ExecState) :=
+  (s.funcId = Runtime.procAllocIdx ∧ s.blkId = 7 ∧ t.funcId = s.funcId ∧ t.blkId = 18) ∨
+  (s.funcId = ArrayLayout.alloc ∧ t.funcId = s.funcId) ∨
+  (s.funcId = ByteOp.idx .reserve ∧ t.funcId = s.funcId)
+
+/-- Reachability with heap boundaries checked at each step. The relation
+keeps the state just before a terminal instruction to distinguish failure
+paths which share a trap code. -/
+inductive SafeSteps (m : SinterModule) (baseViews : Arenas) :
+    Nat → ExecState → ExecState → Prop where
+  | zero (s) : Preserved baseViews s.arenas → SafeSteps m baseViews 0 s s
+  | step {k s t u} : stepState m s = some (.next t) → Preserved baseViews s.arenas →
+      SafeSteps m baseViews k t u → SafeSteps m baseViews (k+1) s u
+
+structure Run where
+  args : AbiWords
+  initial : World
+  fuel : Nat
+  final : Arenas
+  log : List ObserveSnap
+  result : Result
+
+def Run.exec (r : Run) (m : SinterModule) :=
+  evalModule r.fuel m r.args r.initial.views = some (r.result.outcome r.final r.log)
+
+def Run.safe (r : Run) (m : SinterModule) : Prop :=
+  ∃ start, LogicalRelation.start (CompositionalLink.closedEnv m) m.entryFunc r.args #[]
+    r.initial.views = some start ∧
+    match r.result with
+    | .answer n => ∃ k s, k < r.fuel ∧ SafeSteps m r.initial.views k start s ∧
+        stepState m s = some (.returned n r.final r.log)
+    | .outOfMemory => ∃ k s t, k+1 < r.fuel ∧ SafeSteps m r.initial.views k start s ∧
+        stepState m s = some (.next t) ∧ OomEdge s t ∧
+        stepState m t = some (.trapped 10 r.final r.log)
+
+def Run.decoded (r : Run) (v : RcVal) (h : RcHeap) : Prop :=
+  Preserved r.initial.views r.final ∧
+  ∃ w : World, w.views = r.final ∧ HeapOK w ∧
+    match r.result with
+    | .answer n => ∃ ρ, Physical h ρ w ∧ EncodedWord w ρ v n
+    | .outOfMemory => (Ir.Slab.baReadU64LE w.heap.bytes 8) = w.heap.byteLen
+
+structure AnfToSsaLoweringSound : Prop where
+  wf : ∀ p, PureWf p → checkModuleWf (linked (perceusCompileModule p)) = true
+  lower : ∀ {p xs v h k args w}, PureWf p →
+    evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
+    ∃ r : Run, r.args = args ∧ r.initial = w ∧ r.exec (linked (perceusCompileModule p))
+
+structure AllocatorRuntimeHeapSound : Prop where
+  heap : ∀ {p xs v h k} (r : Run), PureWf p →
+    evalRcModule k (perceusCompileModule p) xs = .ok (v,h) →
+    PackedArgs xs r.args r.initial → r.exec (linked (perceusCompileModule p)) →
+    r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h
+
+def Equivalence (m n : SinterModule) : Prop :=
+  ∀ args mem o, (∀ k, evalModule k m args mem = some o → evalModule k n args mem = some o) ∧
+    ((∃ k, evalModule k n args mem = some o) ↔ ∃ k, evalModule k m args mem = some o)
+
+class MiddleEndRegionSound : Prop where
+  region : ∀ m r cache k (s : ExecState), Core.evalRegion m cache (Core.elaborateRegion s.regs.size r) k s =
+    Core.evalRegion m cache r k s
+  preserve : ∀ {m} start, checkModuleWf m = true →
+    checkModuleWf (checkedMiddleEndFrom start m) = true ∧ Equivalence m (checkedMiddleEndFrom start m)
+  wasm : ∀ {raw entry m}, Wasm.compileWasmBinary raw entry = some m →
+    ∃ n, Wasm.compileWasmBinaryTier2 raw entry = some n ∧ checkModuleWf n = true ∧ Equivalence m n
+
+open DebugSym Elf64Exe
+
+open ZellicX86 in
+def ElfLayout (img code : ByteArray) (cfg : Launch) :=
+  let rd := Elf64Host.rdByte img
+  let h := ElfHeader.read rd
+  let p := Phdr.read rd h.phoff
+  elfMagic rd = true ∧ h.type = ET_EXEC ∧ h.machine = EM_X86_64 ∧
+  (readPhdrs rd h.phoff h.phnum).map Phdr.type = [PT_LOAD,stackType] ∧
+  p.flags = 5 ∧ p.offset = 0 ∧ p.filesz = img.size ∧ p.memsz = img.size ∧
+  p.vaddr + startOff = h.entry ∧ h.entry < p.vaddr + p.filesz ∧
+  img.extract codeOff img.size = code ∧
+  ∀ off ∈ cfg.targets, base + codeOff + off < base + img.size ∧ base + codeOff + off < 2^32
+
+def ElfSymbols (img : ByteArray) (count : Nat) :=
+  let sym := u64 img (u64 img 40 + 128 + 24)
+  let str := u64 img (u64 img 40 + 192 + 24)
+  u64 img 40 + 320 = img.size ∧ sym + 24*(count+1) = str ∧
+    ∀ i < count, sym + 24*(i+1) + 24 ≤ str ∧ str ≤ img.size
+
+open NativePorts.Darwin in
+def MachLayout (img : ByteArray) :=
+  u32 img 0 = 0xfeedfacf ∧ u32 img 4 = 0x0100000c ∧ u32 img 12 = 2 ∧
+  u32 img 16 = 13 ∧ u32 img 20 = 776 ∧ 32 + u32 img 20 < img.size ∧
+  u64 img 280 % page = 0 ∧ u64 img 296 % page = 0 ∧
+  u64 img 288 = page ∧ u64 img 296 + page ≤ img.size ∧
+  u32 img 720 = 0x80000028 ∧ u64 img 728 = NativePorts.Darwin.codeOff ∧
+  u32 img 792 = 29 ∧ u32 img 796 = 16 ∧
+  u32 img 536 + 16*u32 img 540 = u32 img 544 ∧ u32 img 544 + u32 img 548 ≤ u32 img 800 ∧
+  u32 img 800 % 16 = 0 ∧ u32 img 800 + u32 img 804 = img.size ∧
+  ∃ body : ByteArray, ∃ header : List UInt8, body.size = u32 img 800 ∧ header.length = 128 ∧
+    img.data.toList = body.data.toList ++ header ++ digestBytes body
+
+class ContainerLoaderSound : Prop where
+  elf : ∀ {cfg code img xs}, writeWithSymbols cfg code xs = some img →
+    ElfLayout (img.extract 0 (codeOff+code.size)) code cfg ∧ ElfSymbols img (xs.size+1)
+  static : ∀ {cfg code img}, writeStandaloneElf64Exe cfg code = some img →
+    ElfLayout img code cfg ∧ img.size = codeOff + code.size ∧
+      ∃ stub pad, startBytes cfg = some stub ∧ startOff + stub.length + pad = codeOff ∧
+        img.data.toList = exeHeader (codeOff + code.size) ++ stub ++ List.replicate pad 0 ++ code.data.toList
+  darwin : ∀ {cfg code names img}, NativePorts.Darwin.executable cfg code names = some img →
+    MachLayout img
+  mach : ∀ {code xs entry img}, NativePorts.writeStandaloneMachO64Exe code xs entry = some img →
+    MachLayout img
+  symbols : ∀ {xs start addr size m}, emitMachO64Symtab xs start addr size = some m →
+    u32 m.command 12 = xs.size ∧ ∀ i < xs.size,
+      start + 16*i + 16 ≤ u32 m.command 16 ∧ u32 m.command 16 ≤ start + m.payload.size
+  elfHost : ∀ exports code rodata,
+    let h := ZellicX86.ElfHeader.read (Elf64Host.rdByte (Elf64Host.writeHostElf64So exports code rodata))
+    h.type = ZellicX86.ET_DYN ∧ h.machine = ZellicX86.EM_X86_64 ∧
+      h.phoff = 64 ∧ h.phentsize = 56 ∧ h.phnum = 5
+  staticHost : ∀ exports code rodata,
+    let img := Elf64Host.writeHostElf64So exports code rodata
+    img.size < 2^64 → ElfAudit img
+  machHost : ∀ name exports code,
+    let img := MachO64Host.writeHostMachO64Dylib name exports code
+    0 < exports.length ∧ exports.length < 2^32 → img.size < 2^32 → DarwinAudit img
+
+/-- A machine history has to account for every changed byte at the step
+where the change occurs. Initial writes may precede the call. -/
+abbrev ReadByte := BitVec 64 → BitVec 8
+def Projection {E : Type} (g : Memory.ImmExec E) (n : Nat) (mem : Nat → ReadByte) :=
+  (∀ k < n, ∀ a, mem k a ≠ mem (k+1) a →
+    ∃ i, g.Write a.toNat i ∧ g.sn i = k+1 ∧ ((g.ev i).byte a.toNat).toBitVec = mem (k+1) a) ∧
+  (∀ c i, g.Write c i → g.sn i ≤ n ∧ c < 2^64 ∧
+    ((g.ev i).byte c).toBitVec = mem (g.sn i) (BitVec.ofNat 64 c)) ∧
+  (∀ c i, g.Read c i → 0 < g.sn i ∧ g.sn i ≤ n ∧ c < 2^64 ∧
+    ((g.ev i).byte c).toBitVec = mem (g.sn i-1) (BitVec.ofNat 64 c))
+
+def ImageAt (read : ReadByte) (baseAddr : Nat) (bs : ByteArray) :=
+  ∀ i b, bs[i]? = some b → read (BitVec.ofNat 64 (baseAddr+i)) = b.toBitVec
+
+def Contents (read : ReadByte) (vs : Arenas) :=
+  ∀ (i : Nat) (v : ArenaView), vs[i]? = some v → ImageAt read v.basePtr.toNat v.bytes
+
+def TableAt (read : BitVec 64 → BitVec 64) (table : BitVec 64) (vs : Arenas) :=
+  ∀ i v, vs[i]? = some v →
+    let a := table + BitVec.ofNat 64 (32*i)
+    read a = v.basePtr.toBitVec ∧ read (a+8) = v.maskPow2Minus1.toBitVec ∧ read (a+16) = v.byteLen.toBitVec
+
+def InArena (vs : Arenas) (a : BitVec 64) :=
+  ∃ v ∈ vs.toList, v.basePtr.toNat ≤ a.toNat ∧ a.toNat < v.basePtr.toNat + v.bytes.size
+
+/-- A protected red zone below the caller's stack. No intermediate step,
+including the last step before a trap, may modify unrelated memory. -/
+def Framed (before after : ReadByte) (low high : BitVec 64) (vs : Arenas) :=
+  ∀ a, ¬ InArena vs a → (a < low ∨ high ≤ a) → after a = before a
+
+def XRead (s : ZellicX86.State) : ReadByte := s.proc.mm.mem.readByte
+def ARead (s : ArmState) : ReadByte := fun a => read_mem_bytes 1 a s
+def xBase := base + codeOff
+def aBase := NativePorts.Darwin.base + NativePorts.Darwin.codeOff + NativePorts.Darwin.userOff
+
+def XEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords) (vs : Arenas)
+    (s : ZellicX86.State) :=
+  let r := s.cpu.gpr
+  let read := Cfg.X.word s.proc.mm.mem
+  ImageAt (XRead s) origin img ∧ ImageAt (XRead s) xBase code ∧
+    s.cpu.rip.toNat = xBase + entry ∧ Contents (XRead s) vs ∧ TableAt read r.rdi vs ∧
+    r.rsp.toNat % 16 = 8 ∧
+    ∀ i a, args[i]? = some a →
+      ([r.rsi,r.rdx,r.rcx,r.r8,r.r9][i]?.getD (read (r.rsp + BitVec.ofNat 64 (8*(i-4))))) = a.toBitVec
+
+def AEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords) (vs : Arenas) (s : ArmState) :=
+  let sp := read_gpr 64 31 s
+  ImageAt (ARead s) origin img ∧
+    (∀ i, 4*i < code.size → fetch_inst (BitVec.ofNat 64 (aBase+4*i)) s =
+      some (Ir.Slab.baReadU32LE code (4*i)).toBitVec) ∧
+    (read_pc s).toNat = aBase + entry ∧ read_pc s ≠ read_gpr 64 30 s ∧ Contents (ARead s) vs ∧
+    TableAt (fun a => read_mem_bytes 8 a s) (read_gpr 64 0 s) vs ∧ sp.toNat % 16 = 0 ∧
+    ∀ i a, args[i]? = some a →
+      (if i < 5 then read_gpr 64 (BitVec.ofNat 5 (i+1)) s
+       else read_mem_bytes 8 (sp + BitVec.ofNat 64 (8*(i-5))) s) = a.toBitVec
+
+def XExit (s t : ZellicX86.State) : StepOutcome → Prop
+  | .returned v mem _ =>
+    let a := s.cpu.gpr
+    let b := t.cpu.gpr
+    b.rax = v.toBitVec ∧ t.cpu.rip = Cfg.X.word s.proc.mm.mem a.rsp ∧ b.rsp = a.rsp + 8 ∧
+      b.rbx = a.rbx ∧ b.rbp = a.rbp ∧ b.r12 = a.r12 ∧ b.r13 = a.r13 ∧ b.r14 = a.r14 ∧
+      b.r15 = a.r15 ∧ Contents (XRead t) mem
+  | .trapped _ mem _ => XRead t t.cpu.rip = 0x0f ∧ XRead t (t.cpu.rip + 1) = 0x0b ∧ Contents (XRead t) mem
+  | .next _ => False
+
+def AExit (s t : ArmState) : StepOutcome → Prop
+  | .returned v mem _ => read_gpr 64 0 t = v.toBitVec ∧ read_pc t = read_gpr 64 30 s ∧
+      read_gpr 64 31 t = read_gpr 64 31 s ∧
+      (∀ i : Fin 11, read_gpr 64 (BitVec.ofNat 5 (19+i.val)) t =
+        read_gpr 64 (BitVec.ofNat 5 (19+i.val)) s) ∧
+      (∀ i : Fin 8, read_sfp 64 (BitVec.ofNat 5 (8+i.val)) t =
+        read_sfp 64 (BitVec.ofNat 5 (8+i.val)) s) ∧ Contents (ARead t) mem
+  | .trapped _ mem _ => fetch_inst (read_pc t) t = some Arm64.encBrk.toBitVec ∧ Contents (ARead t) mem
+  | .next _ => False
+
+/-- A stack monitor stops before committing a transition which would
+cross the caller's byte budget. No arbitrary timeout qualifies. Choosing
+a budget of 2^64 rules out this alternative altogether. -/
+def StackLimit (top next : BitVec 64) (budget : Nat) :=
+  next.toNat + budget < top.toNat
+
+def profile : ZellicX86.Profile :=
+  { Scalar.baseProfile with feat := { Scalar.baseProfile.feat with bmi1 := true, sse41 := true } }
+
+/-- Replay a closed call from the entry inside the executable mapping.
+The arbitrary cursor and quiet oracle still determine all choices inside
+instructions. Memory observations must admit a FIFO/locked replay. -/
+def XExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+    (vs : Arenas) (o : StepOutcome) :=
+  ∃ s, XEntry origin img code entry args vs s ∧
+  ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor budget,
+    ∃ n, ∃ states : Nat → ZellicX86.State, ∃ events, ∃ g : Memory.ImmExec (Fin events),
+      states 0 = s ∧
+      (∀ k ≤ n, ∃ j, ZellicX86.run profile oracle k s cursor = (.running (states k),[],j) ∧
+        ¬ StackLimit s.cpu.gpr.rsp (states k).cpu.gpr.rsp budget ∧
+        (∃ j ≤ k, Framed (XRead s) (XRead (states k)) (states j).cpu.gpr.rsp s.cpu.gpr.rsp vs)) ∧
+      (XExit s (states n) o ∨ ∃ t j,
+        ZellicX86.run profile oracle (n+1) s cursor = (.running t,[],j) ∧
+        StackLimit s.cpu.gpr.rsp t.cpu.gpr.rsp budget) ∧
+      Projection g n (fun k => XRead (states k)) ∧
+      Nonempty (Memory.TsoMachine.Replay g)
+
+def AExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+    (vs : Arenas) (o : StepOutcome) :=
+  ∃ s, AEntry origin img code entry args vs s ∧ ∀ budget,
+    ∃ n events, ∃ g : Memory.ImmExec (Fin events),
+      (∀ k ≤ n, let t := _root_.run k s
+        read_err t = .None ∧ ¬ StackLimit (read_gpr 64 31 s) (read_gpr 64 31 t) budget ∧
+        ∃ j ≤ k, Framed (ARead s) (ARead t) (read_gpr 64 31 (_root_.run j s)) (read_gpr 64 31 s) vs) ∧
+      (AExit s (_root_.run n s) o ∨
+        (read_err (_root_.run (n+1) s) = .None ∧
+         StackLimit (read_gpr 64 31 s) (read_gpr 64 31 (_root_.run (n+1) s)) budget)) ∧
+      Projection g n (fun k => ARead (_root_.run k s)) ∧
+      Memory.ArmV8Consistent g ∧ Memory.Arm.Compiled g
+
+/-- A raw mapping is available for every emission, including procedures
+whose signatures exceed the CLI argument limit. A file-backed mapping
+additionally relates the exact executable to that same emission. -/
+inductive XMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop where
+  | raw : XMapping code entry xBase code
+  | file {cfg : Launch} {names img} : cfg.entry = entry →
+      writeWithSymbols cfg code names = some img → XMapping code entry base img
+
+inductive AMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop where
+  | raw : AMapping code entry aBase code
+  | file {cfg : Launch} {names img} : cfg.entry = entry →
+      NativePorts.Darwin.executable cfg code names = some img →
+      AMapping code entry NativePorts.Darwin.base img
+
+structure X64UniversalIsaSound : Prop where
+  simulate : ∀ {m code w}, checkModuleWf m = true → X64.emitModuleX64 m = some (code,w) →
+    ∀ {origin img}, XMapping code w.funcs[m.entryFunc.toNat]!.entryOff origin img →
+      ∀ {args vs k o}, Isolated vs → evalModule k m args vs = some o →
+        XExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o
+
+structure Arm64UniversalIsaSound : Prop where
+  simulate : ∀ {m code w}, checkModuleWf m = true → Arm64.emitModuleArm64 m = some (code,w) →
+    ∀ {origin img}, AMapping code w.funcs[m.entryFunc.toNat]!.entryOff origin img →
+      ∀ {args vs k o}, Isolated vs → evalModule k m args vs = some o →
+        AExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o
+
+/- These are Lean classes. Register the open contracts after generating
+their projections so each projection takes an explicit proof argument.
+Ordinary class syntax inserts an instance binder on every projection,
+which would require a global instance before a discharge exists. -/
+attribute [class] FrontendCicErasureSound PerceusRcHeapSound AnfToSsaLoweringSound
+  AllocatorRuntimeHeapSound X64UniversalIsaSound Arm64UniversalIsaSound
+
+end Sinter.Assurance

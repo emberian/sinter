@@ -703,6 +703,65 @@ private def sign (input : ByteArray) (textSize : Nat) : ByteArray := Id.run do
     b := b.put (sha256Final (sha256UpdateSlice sha256Init input start (min 4096 (n-start))))
   return b.bytes
 
+/-- Hash the actual file page, including a short final page. -/
+def pageDigest (input : ByteArray) (i : Nat) :=
+  sha256Final (sha256UpdateSlice sha256Init input (4096*i) (min 4096 (input.size-4096*i)))
+
+def digestBytes (input : ByteArray) :=
+  (List.range (slots input.size)).flatMap fun i => (pageDigest input i).data.toList
+
+theorem digest_length (input : ByteArray) :
+    (digestBytes input).length = 32 * slots input.size := by
+  have aux (is' : List Nat) :
+      (is'.flatMap fun i => (pageDigest input i).data.toList).length = 32 * is'.length := by
+    induction is' with
+    | nil => rfl
+    | cons i is' ih =>
+      rw [List.flatMap_cons,List.length_append,ih,List.length_cons,Nat.mul_succ]
+      have h : (pageDigest input i).data.toList.length = 32  := by
+        rw [Array.length_toList]
+        change (pageDigest input i).size = 32
+        rw [pageDigest,sha256Final_size]
+      omega
+  rw [digestBytes,aux,List.length_range]
+
+theorem signed_bytes (input : ByteArray) (t : Nat) :
+    ∃ header : List UInt8, header.length = 128 ∧
+      (sign input t).data.toList = header ++ digestBytes input := by
+  have loop (is' : List Nat) (b : CodeBuf) :
+      (is'.foldl (fun acc i => acc.put (pageDigest input i)) b).bytes.data.toList =
+        b.bytes.data.toList ++ is'.flatMap (fun i => (pageDigest input i).data.toList) := by
+    induction is' generalizing b with
+    | nil => simp
+    | cons i is' ih =>
+      rw [List.foldl_cons,ih]
+      simp only [CodeBuf.put,ByteArray.data_append,Array.toList_append,List.append_assoc,
+        List.flatMap_cons]
+  have hdr (ws : List UInt32) (b : CodeBuf) :
+      (ws.foldl be b).size = b.size + 4*ws.length := by
+    induction ws generalizing b with
+    | nil => simp
+    | cons w ws ih =>
+      rw [List.foldl_cons,ih]
+      have h : (be b w).size = b.size + 4 := by
+        simp [be,CodeBuf.push4,CodeBuf.size,Nat.add_assoc]
+      rw [h,List.length_cons]
+      omega
+  unfold sign
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', List.forIn_pure_yield_eq_foldl,
+    Id.run_pure, pure_bind, Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one,
+    List.range_eq_range']
+  erw [loop]
+  rw [digestBytes,List.range_eq_range']
+  refine ⟨_,?_,rfl⟩
+  have sz (b : CodeBuf) : b.bytes.data.toList.length = b.size := Array.length_toList
+  rw [sz]
+  have h (b : CodeBuf) : (fixed16 b "sinter").size = b.size + 16 := by
+    simp only [fixed16,CodeBuf.size,CodeBuf.zeros,CodeBuf.put,ByteArray.size_append]
+    rfl
+  rw [h,hdr]
+  rfl
+
 private def commands (text : ByteArray) (textSize symCount sigOff : Nat)
     (sym : MachSymbols) : CodeBuf := Id.run do
   let link := textSize + page
@@ -845,5 +904,33 @@ theorem mach_signature_extent {code img : ByteArray} {xs : Symbols} {entry : Nat
   simp only [Darwin.signatureOK, Darwin.signatureSize, Bool.and_eq_true, beq_iff_eq] at w
   dsimp
   omega
+
+open Darwin in
+/-- The CodeDirectory covers the same prefix named by LC_CODE_SIGNATURE.
+The list equality includes every digest byte in increasing file order. -/
+theorem mach_signed {code img : ByteArray} {xs : Symbols} {entry : Nat}
+    (h : writeStandaloneMachO64Exe code xs entry = some img) :
+    ∃ body : ByteArray, ∃ header : List UInt8, body.size = u32 img 800 ∧
+      header.length = 128 ∧ img.data.toList = body.data.toList ++ header ++ digestBytes body := by
+  have extent := (mach_signature_extent h).2.1
+  have fmt := (mach_structure h).2.2.2
+  have size : u32 img 804 = signatureSize (u32 img 800) := by
+    simp only [signatureOK,Bool.and_eq_true,beq_iff_eq] at fmt
+    grind
+  have finish (body : ByteArray) (t : Nat) (eq : body ++ sign body t = img) :
+      ∃ b : ByteArray, ∃ header : List UInt8, b.size = u32 img 800 ∧
+        header.length = 128 ∧ img.data.toList = b.data.toList ++ header ++ digestBytes b := by
+    obtain ⟨header,len,rep⟩ := signed_bytes body t
+    have bytes : img.data.toList = body.data.toList ++ header ++ digestBytes body := by
+      rw [← eq,ByteArray.data_append,Array.toList_append,rep,List.append_assoc]
+    have n := congrArg List.length bytes
+    simp only [List.length_append,Array.length_toList,len,digest_length] at n
+    change img.size = body.size + 128 + _ at n
+    simp only [signatureSize,slots] at size n
+    exact ⟨body,header,by omega,len,bytes⟩
+  have raw := (Option.filter_eq_some_iff.mp h).1
+  simp only [build,Option.bind_eq_bind,Option.bind_eq_some_iff,pure,Option.some.injEq] at raw
+  obtain ⟨_,_,_,_,⟨_,_⟩,_,_,_,_,_,_,_,eq⟩ := raw
+  exact finish _ _ eq
 
 end Sinter.Object.NativePorts

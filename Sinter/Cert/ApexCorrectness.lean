@@ -87,10 +87,10 @@ def ElfAudit (img : ByteArray) : Prop :=
     1 ∉ tags.takeWhile (· != DT_NULL)
 
 open ZellicX86 in
-private theorem elfAuditOfCheck (exports : List Elf64Host.ElfExport) (code : ByteArray)
-    (ok : Elf64Host.checkStandaloneHostElf64 (Elf64Host.writeHostElf64So exports code) = true) :
-    ElfAudit (Elf64Host.writeHostElf64So exports code) := by
-  have hd := Elf64Host.writeHostElf64So_type_machine exports code ByteArray.empty
+theorem elfAuditOfCheck (exports : List Elf64Host.ElfExport) (code : ByteArray) {rodata : ByteArray}
+    (ok : Elf64Host.checkStandaloneHostElf64 (Elf64Host.writeHostElf64So exports code rodata) = true) :
+    ElfAudit (Elf64Host.writeHostElf64So exports code rodata) := by
+  have hd := Elf64Host.writeHostElf64So_type_machine exports code rodata
   refine ⟨hd.1, hd.2.1, ?_⟩
   rw [Elf64Host.checkStandaloneHostElf64_model] at ok
   rw [← Elf64Host.rdByte_direct] at ok
@@ -116,7 +116,7 @@ def DarwinAudit (img : ByteArray) : Prop :=
   ∃ p, parseMachO64Dylib img = some p ∧ p.numLoadedDylibs = 0
 
 open MachO64Host in
-private theorem darwinAuditOfCheck (name : String) (exports : List MachOExport) (code : ByteArray)
+theorem darwinAuditOfCheck (name : String) (exports : List MachOExport) (code : ByteArray)
     (ok : checkStandaloneMachO64 (writeHostMachO64Dylib name exports code) = true) :
     DarwinAudit (writeHostMachO64Dylib name exports code) := by
   obtain ⟨h1, h2, h3⟩ := writeHostMachO64Dylib_header name exports code

@@ -266,4 +266,12 @@ def executable (cfg : Launch) (code : ByteArray) (names : DebugSym.Symbols) :
   let xs := names.push ("_sinter_main",code.size.toUInt64,(image.size-code.size).toUInt64)
   writeStandaloneMachO64Exe image xs code.size
 
+theorem executable_image {cfg : Launch} {code img : ByteArray} {names : DebugSym.Symbols}
+    (ok : executable cfg code names = some img) :
+    ∃ linked xs, writeStandaloneMachO64Exe linked xs code.size = some img := by
+  simp only [executable, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+  obtain ⟨_,_,out⟩ := ok
+  split at out <;> obtain ⟨linked,_,done⟩ := Option.bind_eq_some_iff.mp out <;>
+    exact ⟨linked,_,done⟩
+
 end Sinter.Object.NativePorts.Darwin

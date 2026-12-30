@@ -38,6 +38,7 @@ structure Frame (p : AllocPlan) (fb : Nat) (init : ArmState) (pc : Nat) (s : Arm
   sp : r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 fb
   fp : Arm64.spills p = true → r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb
   lr : r (.GPR 30#5) s = r (.GPR 30#5) init
+  reserved : ∀ j, j = 16#5 ∨ j = 18#5 ∨ j = 19#5 → r (.GPR j) s = r (.GPR j) init
 
 structure Inv (p : AllocPlan) (fb : Nat) (init : ArmState) (pc : Nat) (f : File)
     (s : ArmState) : Prop extends Frame p fb init pc s where
@@ -63,6 +64,16 @@ private theorem phys (i : UInt8) :
       d ≠ 14#5 ∧ d ≠ 29#5 ∧ d ≠ 30#5 ∧ d ≠ 31#5 := by decide +kernel
   simpa using h ⟨i.toNat, i.toBitVec.isLt⟩
 
+theorem reserved_ne (i : UInt8) {j : BitVec 5} (h : j = 16 ∨ j = 18 ∨ j = 19) : j ≠ reg i := by
+  have all : ∀ k : Fin 256, let q := reg k.val.toUInt8
+      16#5 ≠ q ∧ 18#5 ≠ q ∧ 19#5 ≠ q := by decide +kernel
+  have ns : 16#5 ≠ reg i ∧ 18#5 ≠ reg i ∧ 19#5 ≠ reg i := by
+    simpa using all ⟨_,i.toBitVec.isLt⟩
+  rcases h with rfl|rfl|rfl
+  · exact ns.1
+  · exact ns.2.1
+  · exact ns.2.2
+
 private theorem unique {i j : UInt8} (a : i.toNat < 16) (b : j.toNat < 16)
     (eq : reg i = reg j) : i = j := by
   have h : ∀ i j : Fin 16, reg i.val.toUInt8 = reg j.val.toUInt8 →
@@ -87,7 +98,12 @@ private theorem store (bound : ScalarLocs p fb) (small : fb ≤ 4080)
     inv.ok inv.pos inv.sp inv.fp bytes).mono
   rintro t ⟨ok,pos,pr,sp,fp,lr,regs,written,kept⟩
   refine ⟨⟨ok,pos,pr.trans inv.prog,sp.trans inv.sp,fun h => fp.trans (inv.fp h),
-    lr.trans inv.lr⟩,?_,?_⟩
+    lr.trans inv.lr,?_⟩,?_,?_⟩
+  · intro j hj
+    rw [regs]
+    cases p.locOf d <;> try exact inv.reserved j hj
+    rename_i i
+    exact (ite_eq_right (reserved_ne i hj)).trans (inv.reserved j hj)
   · rw [regs]
     cases p.locOf d <;> try exact inv.tmp
     rename_i i
@@ -119,10 +135,13 @@ private theorem scratch (bound : ScalarLocs p fb) (small : fb ≤ 4080)
     (inv.locs a readable) (off bound small a) inv.ok inv.pos bytes).mono
   rintro t ⟨ok,pos,pr,mem,regs⟩
   have keep (j) (ne : j ≠ BitVec.ofNat 5 dst.toNat) := (regs j).trans (ite_eq_right ne)
-  refine ⟨⟨⟨ok,pos,pr.trans inv.prog,?_,?_,?_⟩,?_,?_⟩,(regs _).trans (ite_eq_left rfl)⟩
+  refine ⟨⟨⟨ok,pos,pr.trans inv.prog,?_,?_,?_,?_⟩,?_,?_⟩,(regs _).trans (ite_eq_left rfl)⟩
   · exact (keep _ (by rcases temp with rfl|rfl <;> decide)).trans inv.sp
   · exact fun h => (keep _ (by rcases temp with rfl|rfl <;> decide)).trans (inv.fp h)
   · exact (keep _ (by rcases temp with rfl|rfl <;> decide)).trans inv.lr
+  · intro j hj
+    apply Eq.trans _ (inv.reserved j hj)
+    exact keep j (by rcases temp with rfl|rfl <;> rcases hj with rfl|rfl|rfl <;> decide)
   · rw [regs,inv.tmp]
     rcases temp with rfl|rfl <;> rfl
   · intro v ne
@@ -144,7 +163,8 @@ private theorem toReg (bound : ScalarLocs p fb) (small : fb ≤ 4080)
   have keep (j) (ne : reg i ≠ j) := (regs j).trans (ite_eq_right (Ne.symm ne))
   obtain ⟨t14,t29,t30,t31⟩ := phys i
   refine ⟨⟨ok,pos,pr.trans inv.prog,(keep _ t31).trans inv.sp,
-    fun h => (keep _ t29).trans (inv.fp h),(keep _ t30).trans inv.lr⟩,
+    fun h => (keep _ t29).trans (inv.fp h),(keep _ t30).trans inv.lr,
+    fun j h => (keep _ (reserved_ne i h).symm).trans (inv.reserved j h)⟩,
     (keep _ t14).trans inv.tmp,?_⟩
   intro v ne
   have hv := inv.locs v ne
@@ -270,6 +290,14 @@ private theorem scalarBytes (bound : ScalarLocs p fb) (xs ys : List VReg) :
   congr 1
   funext m
   cases m <;> rfl
+
+theorem moves_aligned (bound : ScalarLocs p fb) (xs ys : List VReg) :
+    (Arm64.emitParallelMoves p p xs ys).view.length % 4 = 0 := by
+  rw [scalarBytes bound,Encoding.view_encode]
+  induction scheduleParallelMoves p p xs ys false with
+  | nil => rfl
+  | cons m ms ih =>
+    rw [List.flatMap_cons,List.length_append,Nat.add_mod,aligned bound,ih]
 
 /-- Execute an arbitrary scalar edge. X14 is initially unconstrained.
     All reads, including reads from overwritten spill slots, observe the

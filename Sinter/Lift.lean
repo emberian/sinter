@@ -144,7 +144,7 @@ private def window (b : ByteArray) (o : Options) : Option (ISA × List UInt8) :=
 
 /-- The scalar projection stops at the indexed address. Include the memory
     effect explicitly, with distinct data and token registers. -/
-private def region (d : ExprDAG) : Option SRegion := do
+def region (d : ExprDAG) : Option SRegion := do
   match d with
   | .heap w disp => return access w disp
   | .indexed w _ _ disp =>

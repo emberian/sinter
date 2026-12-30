@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.CfgX86Memory
 import Sinter.Cert.CfgX86Cmp
+import Sinter.Cert.CfgX86Select
 
 /-!
 # Universal execution of checked x86 body slots
@@ -68,6 +69,7 @@ theorem pureOf {g : Gprs} {d : Reg} {v : BitVec 64}
 inductive Src where
   | dataOp (i : Data)
   | fetch (i : UInt16)
+  | select (c y n : Reg)
   | cmp (c : CmpCond) (w : Bool) (a b : Reg)
 
 structure Op where
@@ -78,6 +80,7 @@ def Op.bytes (u : Op) : List Byte :=
   match u.src with
   | .dataOp i => i.bytes u.d
   | .fetch j => mov64rm u.d rbp (displacement j)
+  | .select c y n => selectSeq u.d c y n
   | .cmp c w a b => cmpSeq c w u.d a b
 
 def Op.ok (n : UInt16) (u : Op) : Bool :=
@@ -85,12 +88,13 @@ def Op.ok (n : UInt16) (u : Op) : Bool :=
     match u.src with
     | .dataOp i => i.valid
     | .fetch j => decide (j < n)
-    | .cmp .. => true
+    | .cmp .. | .select .. => true
 
 def Op.act (z : Cells) (x : Bank) (u : Op) : Bank :=
   match u.src with
   | .dataOp i => writes x u.d (i.term x u.d)
   | .fetch j => writes x u.d (z j)
+  | .select c y n => writes x u.d (do return .select (← x c) (← x y) (← x n))
   | .cmp c w a b =>
     writes (writes x rax none) u.d (do return .cmp c w (← x a) (← x b))
 
@@ -98,14 +102,15 @@ theorem runOp (o : Oracle) (k : Nat) (u : Op) (f : Frame n s)
     (hg : Holds ρ x (file s)) (ht : Tracks ρ z s)
     (ok : u.ok n = true) (bs : BytesAt prof.feat s s.cpu.rip u.bytes) :
     ∃ t, Reach o (s,k) t ∧ PureStep s t.1 u.bytes.length ∧
-      Holds ρ (u.act z x) (file t.1) := by
+      Holds ρ (u.act z x) (file t.1) ∧
+      ∀ r, r ≠ rax → u.d ≠ r → t.1.cpu.gpr.get r = s.cpu.gpr.get r := by
   obtain ⟨d,j⟩ := u
   obtain ⟨hd,valid⟩ := Bool.and_eq_true_iff.mp ok
   obtain ⟨hs,hb⟩ := of_decide_eq_true hd
   cases j with
   | dataOp i =>
     obtain ⟨q,rq,g⟩ := one (i.run d f.tf valid bs) o k
-    refine ⟨q,rq,pureOf hs hb g rfl rfl,hg.write ?_ ?_⟩
+    refine ⟨q,rq,pureOf hs hb g rfl rfl,hg.write ?_ ?_,?_⟩
     · intro e he
       unfold file
       rw [g.gprs_eq,gprs_get_set_self]
@@ -113,9 +118,11 @@ theorem runOp (o : Oracle) (k : Nat) (u : Op) (f : Frame n s)
     · intro r ne
       unfold file
       rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
+    · intro r _ ne
+      rw [g.gprs_eq,gprs_get_set_ne _ ne]
   | fetch j =>
     obtain ⟨q,rq,g⟩ := one (load f.tf f.ac d j (f.read j (of_decide_eq_true valid)) bs) o k
-    refine ⟨q,rq,pureOf hs hb g rfl rfl,hg.write ?_ ?_⟩
+    refine ⟨q,rq,pureOf hs hb g rfl rfl,hg.write ?_ ?_,?_⟩
     · intro e he
       unfold file
       rw [g.gprs_eq,gprs_get_set_self]
@@ -123,6 +130,24 @@ theorem runOp (o : Oracle) (k : Nat) (u : Op) (f : Frame n s)
     · intro r ne
       unfold file
       rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
+    · intro r _ ne
+      rw [g.gprs_eq,gprs_get_set_ne _ ne]
+  | select c y n =>
+    obtain ⟨q,rq,g⟩ := selectRun o k f.tf d c y n bs
+    refine ⟨q,rq,pureOf hs hb g rfl rfl,hg.write ?_ ?_,?_⟩
+    · intro e he
+      simp only [bind,Option.bind_eq_some_iff,pure] at he
+      obtain ⟨a,ha,b,hb',l,hl,eq⟩ := he
+      cases eq
+      rw [Term.val,← hg _ _ ha,← hg _ _ hb',← hg _ _ hl]
+      unfold file
+      rw [g.gprs_eq,gprs_get_set_self]
+      rw [apply_ite UInt64.ofBitVec]; rfl
+    · intro r ne
+      unfold file
+      rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
+    · intro r _ ne
+      rw [g.gprs_eq,gprs_get_set_ne _ ne]
   | cmp c w a b =>
     obtain ⟨q,lo,rq,g⟩ := cmpRun o k f.tf c w d a b bs
     have ht' : Holds ρ (writes x rax none) (fun r => UInt64.ofBitVec ((s.cpu.gpr.set rax lo).get r)) :=
@@ -130,7 +155,7 @@ theorem runOp (o : Oracle) (k : Nat) (u : Op) (f : Frame n s)
         intro r ne
         unfold file
         rw [gprs_get_set_ne _ ne.symm])
-    refine ⟨q,rq,pureOf hs hb g rfl rfl,ht'.write ?_ ?_⟩
+    refine ⟨q,rq,pureOf hs hb g rfl rfl,ht'.write ?_ ?_,?_⟩
     · intro e he
       simp only [bind,Option.bind_eq_some_iff,pure] at he
       obtain ⟨l,hl,r,hr,eq⟩ := he
@@ -142,27 +167,35 @@ theorem runOp (o : Oracle) (k : Nat) (u : Op) (f : Frame n s)
     · intro r ne
       unfold file
       rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
+    · intro r hr ne
+      rw [g.gprs_eq,gprs_get_set_ne _ ne,gprs_get_set_ne _ hr.symm]
+
+def Keeps (ops : List Op) (s t : State) : Prop :=
+  ∀ r, r ≠ rax → (∀ u ∈ ops, u.d ≠ r) → t.cpu.gpr.get r = s.cpu.gpr.get r
 
 theorem runOps (o : Oracle) (k : Nat) (us : List Op) (f : Frame n s)
     (hg : Holds ρ x (file s)) (ht : Tracks ρ z s)
     (ok : us.all (Op.ok n) = true) (bs : BytesAt prof.feat s s.cpu.rip (us.flatMap Op.bytes)) :
     ∃ t, Reach o (s,k) t ∧ PureStep s t.1 (us.flatMap Op.bytes).length ∧
-      Holds ρ (us.foldl (Op.act z) x) (file t.1) := by
+      Holds ρ (us.foldl (Op.act z) x) (file t.1) ∧ Keeps us s t.1 := by
   induction us generalizing s k x with
   | nil =>
-    refine ⟨(s,k),⟨0,rfl⟩,⟨?_,rfl,rfl⟩,hg⟩
+    refine ⟨(s,k),⟨0,rfl⟩,⟨?_,rfl,rfl⟩,hg,fun _ _ _ => rfl⟩
     simpa only [List.flatMap_nil,List.length_nil,addr_add_zero] using
       (show StateAt s s s.cpu.rip s.cpu.gpr from ⟨rfl,rfl,rfl,f.tf,rfl,rfl,rfl,rfl⟩)
   | cons u us ih =>
     rw [List.flatMap_cons] at bs ⊢
     obtain ⟨hu,hus⟩ := Bool.and_eq_true_iff.mp ok
-    obtain ⟨q,rq,hq,gq⟩ := runOp o k u f hg ht hu bs.append_left
+    obtain ⟨q,rq,hq,gq,kq⟩ := runOp o k u f hg ht hu bs.append_left
     have tail := hq.post.bytesAt bs.append_right
     rw [← hq.post.rip_eq] at tail
-    obtain ⟨t,rt,pt,gt⟩ := ih q.2 (f.next hq) gq (ht.next hq) hus tail
-    refine ⟨t,trans rq rt,⟨?_,pt.sp.trans hq.sp,pt.bp.trans hq.bp⟩,gt⟩
-    rw [List.length_append,← addr_add_add,← hq.post.rip_eq]
-    exact hq.post.trans pt.post
+    obtain ⟨t,rt,pt,gt,kt⟩ := ih q.2 (f.next hq) gq (ht.next hq) hus tail
+    refine ⟨t,trans rq rt,⟨?_,pt.sp.trans hq.sp,pt.bp.trans hq.bp⟩,gt,?_⟩
+    · rw [List.length_append,← addr_add_add,← hq.post.rip_eq]
+      exact hq.post.trans pt.post
+    intro r hr ne
+    exact (kt r hr (fun a ha => ne a (List.mem_cons_of_mem _ ha))).trans
+      (kq r hr (ne u (List.mem_cons_self ..)))
 
 structure Program where
   ops : List Op
@@ -195,19 +228,26 @@ structure Post (n : UInt16) (s t : State) (len : Nat) (dest : Option (UInt16 × 
   other : ∀ a, (∀ j r, dest = some (j,r) → Apart (address s.cpu.gpr.rbp j) a) →
     word t.proc.mm.mem a = word s.proc.mm.mem a
 
-theorem runProgram (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
+structure Effects (p : Program) (s t : State) : Prop where
+  regs : Keeps p.ops s t
+  pk : t.cpu.pkru = s.cpu.pkru
+  mem : t.proc.mm.mem = s.proc.mm.mem ∨ ∃ i r, ∃ v : Addr, p.dest = some (i,r) ∧
+    t.proc.mm.mem = writeBytes s.proc.mm.mem (address s.cpu.gpr.rbp i) (toBytesLE v 8)
+
+theorem runProgramEffects (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
     (hg : Holds ρ x (file s)) (ht : Tracks ρ z s) (ok : p.ok n = true)
     (bs : BytesAt prof.feat s s.cpu.rip p.bytes) :
     ∃ t, Reach o (s,k) t ∧ Post n s t.1 p.bytes.length p.dest ∧
-      Holds ρ (p.regs x z) (file t.1) ∧ Tracks ρ (p.cells x z) t.1 := by
+      Holds ρ (p.regs x z) (file t.1) ∧ Tracks ρ (p.cells x z) t.1 ∧ Effects p s t.1 := by
   obtain ⟨us,dest⟩ := p
   obtain ⟨oks,od⟩ := Bool.and_eq_true_iff.mp ok
-  obtain ⟨q,rq,g,m⟩ := runOps o k us f hg ht oks bs.append_left
+  obtain ⟨q,rq,g,m,keep⟩ := runOps o k us f hg ht oks bs.append_left
   have fq := f.next g
   have tq := ht.next g
   cases dest with
   | none =>
-    refine ⟨q,rq,⟨?_,g.sp,g.bp,fq,g.post.thread_eq,?_⟩,m,tq⟩
+    refine ⟨q,rq,⟨?_,g.sp,g.bp,fq,g.post.thread_eq,?_⟩,m,tq,
+      keep,g.post.pkru_eq,.inl (by rw [g.post.proc_eq])⟩
     · simpa only [Program.bytes,saveBytes,List.append_nil] using g.post.rip_eq
     · intro a _
       rw [g.post.proc_eq]
@@ -218,7 +258,7 @@ theorem runProgram (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
     rw [← g.post.rip_eq] at tail
     obtain ⟨t,rt,pc,gr,tf,ac,pk,thread,mem⟩ :=
       one (store fq.tf fq.ac r i (fq.write i hi) tail) o q.2
-    refine ⟨t,trans rq rt,⟨?_,?_,?_,?_,thread.trans g.post.thread_eq,?_⟩,?_,?_⟩
+    refine ⟨t,trans rq rt,⟨?_,?_,?_,?_,thread.trans g.post.thread_eq,?_⟩,?_,?_,?_⟩
     · rw [pc,g.post.rip_eq,addr_add_add,Program.bytes,List.length_append]
       rfl
     · rw [gr,g.sp]
@@ -248,6 +288,18 @@ theorem runProgram (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
       · rename_i ne
         rw [readOther fq.privatePages (spill_disjoint _ i j ne)]
         exact tq _ _ he
+
+    · refine ⟨?_,pk.trans g.post.pkru_eq,.inr ⟨i,r,q.1.cpu.gpr.get r,rfl,?_⟩⟩
+      · intro a ha ne; rw [gr]; exact keep a ha ne
+      · rw [mem,g.post.proc_eq,g.bp]
+
+theorem runProgram (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
+    (hg : Holds ρ x (file s)) (ht : Tracks ρ z s) (ok : p.ok n = true)
+    (bs : BytesAt prof.feat s s.cpu.rip p.bytes) :
+    ∃ t, Reach o (s,k) t ∧ Post n s t.1 p.bytes.length p.dest ∧
+      Holds ρ (p.regs x z) (file t.1) ∧ Tracks ρ (p.cells x z) t.1 := by
+  obtain ⟨t,run,post,regs,mem,_⟩ := runProgramEffects o k p f hg ht ok bs
+  exact ⟨t,run,post,regs,mem⟩
 
 abbrev Place := Reg ⊕ UInt16
 
