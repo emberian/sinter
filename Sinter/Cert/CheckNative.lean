@@ -266,24 +266,13 @@ def NativePartition (layout : Option NativeLayout) (code : ByteArray)
   ∃ l, layout = some l ∧ code.data.toList = l.bytes ∧
     l.cursor = code.size ∧ table.toList = l.obsRev.reverse
 
-/-- Kernel reduction walks the two logical byte sequences once. At runtime
-the proved replacement uses Lean's contiguous byte-array comparison. -/
-private def sameBytes (a b : ByteArray) : Bool := decide (a.data.toList = b.data.toList)
-
-private theorem sameBytes_eq : sameBytes = ByteArray.beq := by
-  funext a b
-  apply Bool.eq_iff_iff.mpr
-  change decide (a.data.toList = b.data.toList) = true ↔ (a == b) = true
-  rw [decide_eq_true_eq, beq_iff_eq]
-  exact ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩
-
 def checkLayout (layout : Option NativeLayout) (code : ByteArray)
     (table : Array ObserveEntry) : Bool :=
   match layout with
   | none => false
   | some l =>
     l.cursor == code.size && decide (table.toList = l.obsRev.reverse) &&
-      sameBytes code (ByteArray.mk ⟨l.bytes⟩)
+      code == l.text
 
 /-- Replay one procedure from the exact previous cursor, bytes and
     observation table. This lets the kernel release intermediate reductions. -/
@@ -302,8 +291,8 @@ private theorem checkLayout_sound {layout code table} (h : checkLayout layout co
   cases layout with
   | none => contradiction
   | some l =>
-    simp only [checkLayout, sameBytes, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    exact ⟨l, rfl, h.2, h.1.1, h.1.2⟩
+    simp only [checkLayout, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    exact ⟨l, rfl, congrArg (fun b : ByteArray => b.data.toList) h.2, h.1.1, h.1.2⟩
 
 private def checkFuncsX64 (ir : SinterModule) (w : X64ModWitness) (code : ByteArray) : Bool :=
   (List.range ir.funcs.size).all (fun i =>
@@ -888,7 +877,7 @@ def emitBodySlotsBytes (body : Nat → SinterSlot → Option (List UInt8)) (alig
 
 private theorem NativeLayout.bytes_push (l : NativeLayout) (bs : Encoding) :
     (l.push bs).bytes = l.bytes ++ bs.view := by
-  simp [NativeLayout.bytes, NativeLayout.push]
+  exact bs.writes {bytes := l.text}
 
 def bodyView (body : Nat → SinterSlot → Option Encoding) (pc : Nat) (sl : SinterSlot) :=
   (body pc sl).map Encoding.view

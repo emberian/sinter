@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Ir.Sem
+import Sinter.Core.Counted
 
 /-! Structured machine regions. Every edge carries a resolved parallel
 assignment. Loop parameters are bound by the incoming edge, including on
@@ -129,6 +129,7 @@ inductive SRegion where
   | linear (code : Linear)
   | effect (op : SinterSlot)
   | cfg
+  | counted (kernel : Counted.Loop)
   deriving Inhabited
 
 /-- Normal exits carry remaining source fuel. Final outcomes include
@@ -246,6 +247,7 @@ def evalRegion (m : SinterModule) (ρ : Cache) : SRegion → Run
   | .loop h _ _ b _ => fun n s => iterate h (evalRegion m ρ b) n n s
   | .letVal e b => fun n s => evalRegion m (ρ.push e s) b n s
   | .cfg => fun n s => (runSteps n m s).map (0,·)
+  | .counted l => Counted.run l
 termination_by r => sizeOf r
 
 end Sinter.Core

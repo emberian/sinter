@@ -1,0 +1,4 @@
+{
+  global: initialize_sinter_meta_jit;
+  local: *;
+};

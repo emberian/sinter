@@ -1,14 +1,18 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.IsleCodec
+import Sinter.MegaGhidra.Native
+import Sinter.MegaGhidra.SbpfDecode
+import Trjitt.ElfReloc
+import Sinter.MegaGhidra.Pretty
 
 /-! Lift an exact byte window. Container offsets are relative to the code
 section. Sinter's sectionless ELF images have a single executable PT_LOAD. -/
 set_option autoImplicit false
 namespace Sinter.Lift
-open Sinter.Core Sinter.Core.Isle Sinter.Ir Sinter.Ir.Slab
+open Sinter.Core Sinter.Core.Isle Sinter.Ir Sinter.Ir.Slab Sinter.MegaGhidra
 
 private structure Options where
-  arch : Option Arch := none
+  arch : Option ISA := none
   offset : Option Nat := none
   len : Option Nat := none
   roundtrip : Bool := false
@@ -18,8 +22,9 @@ private def options : List String → Options → Option Options
   | "--arch" :: a :: xs, o => do
     guard o.arch.isNone
     let arch ← match a with
-      | "arm64" => some Arch.arm64
-      | "x86_64" => some Arch.x64
+      | "arm64" => some ISA.arm64
+      | "sbpf" => some ISA.sbpf
+      | "x86_64" => some ISA.x64
       | _ => none
     options xs { o with arch := some arch }
   | "--offset" :: n :: xs, o => do
@@ -60,11 +65,16 @@ private def named (b : ByteArray) (pos : Nat) (s : String) :=
   let n := s.toUTF8.size
   pos + n < b.size && b.extract pos (pos + n) == s.toUTF8 && b[pos+n]! == 0
 
-private def elf (b : ByteArray) : Option (Arch × ByteArray) := do
+private def elf (b : ByteArray) (hasOffset : Bool) : Option (ISA × ByteArray) := do
   guard (b.size ≥ 64 && b[4]! == 2 && b[5]! == 1 && b[6]! == 1)
+  if u16 b 18 == 247 || u16 b 18 == 263 then
+    let .ok img := Trjitt.ElfReloc.loadRelocatedElf b | none
+    guard (img.eFlags == 3)
+    let start := if hasOffset then 0 else 8 * img.entryPc
+    return (.sbpf,← readSlice img.text start (img.text.size - start))
   let arch ← match u16 b 18 with
-    | 62 => some Arch.x64
-    | 183 => some Arch.arm64
+    | 62 => some ISA.x64
+    | 183 => some ISA.arm64
     | _ => none
   let sh := u64 b 40
   let stride := u16 b 58
@@ -93,11 +103,11 @@ private def elf (b : ByteArray) : Option (Arch × ByteArray) := do
         found := some (← readSlice b (u64 b (h+8)) (u64 b (h+32)))
     return (arch, ← found)
 
-private def macho (b : ByteArray) : Option (Arch × ByteArray) := do
+private def macho (b : ByteArray) : Option (ISA × ByteArray) := do
   guard (b.size ≥ 32)
   let arch ← match u32 b 4 with
-    | 0x0100000c => some Arch.arm64
-    | 0x01000007 => some Arch.x64
+    | 0x0100000c => some ISA.arm64
+    | 0x01000007 => some ISA.x64
     | _ => none
   let stop := 32 + u32 b 20
   let mut h := 32
@@ -120,16 +130,16 @@ private def macho (b : ByteArray) : Option (Arch × ByteArray) := do
   guard (h == stop)
   return (arch, ← found)
 
-private def window (b : ByteArray) (o : Options) : Option (Arch × List UInt8) := do
+private def window (b : ByteArray) (o : Options) : Option (ISA × List UInt8) := do
   let (arch,code) ← match u32 b 0 with
-    | 0x464c457f => elf b
+    | 0x464c457f => elf b o.offset.isSome
     | 0xfeedfacf => macho b
     | _ => some (o.arch.getD .x64,b)
   guard (o.arch.all (· == arch))
   let off := o.offset.getD 0
   let len := o.len.getD (code.size - off)
   guard (arch != .arm64 || (off % 4 == 0 && len % 4 == 0))
-  guard (len ≤ 32)
+  guard (arch != .sbpf || (off % 8 == 0 && len % 8 == 0))
   return (arch,(← readSlice code off len).data.toList)
 
 /-- The scalar projection stops at the indexed address. Include the memory
@@ -153,7 +163,14 @@ private def render : SRegion → String
   | .seq a b => s!"seq ({render a}) ({render b})"
   | .branch c y n outs => s!"branch {c} ({render y}) ({render n}) {reprStr outs}"
   | .effect sl => s!"effect ({reprStr sl})"
-  | _ => "unsupported region"
+  | .step (.edge e) => s!"edge {e.target}"
+  | .join h a b => s!"join {h} ({render a}) ({render b})"
+  | .loop h _ _ b _ => s!"loop {h} ({render b})"
+  | .counted l => s!"counted {reprStr l}"
+  | .letVal e b => s!"letVal {reprStr (e.slot 0)} ({render b})"
+  | .switch .. => "switch"
+  | .linear .. => "linear"
+  | .cfg => "cfg"
 
 private def assembly (a : Arch) (op : Op) : String :=
   let arm := a == .arm64
@@ -182,15 +199,40 @@ private def assembly (a : Arch) (op : Op) : String :=
     else (if rem then "mov rcx, rax\n" else "") ++ "mov rdx, 0xaaaaaaaaaaaaaaab\nmul rdx\nshr rdx, 1" ++
       (if rem then "\nlea rdx, [rdx+rdx*2]\nsub rcx, rdx" else "")
 
-def run (args : List String) : IO UInt32 := do
+private def whole (a : ISA) (bs : List UInt8) (source : Bool) : IO UInt32 := do
+  let b := ByteArray.mk bs.toArray
+  let g ← match (if a == .sbpf then Sbpf.liftBytes b else Native.lift a b) with
+    | .ok g => pure g
+    | .error msg => IO.eprintln s!"unrecognized function ({msg})"; return 1
+  if source then
+    let some code := prettyDecompileLean g | IO.eprintln "unsupported source form"; return 1
+    IO.print code
+  else
+    IO.println s!"{reprStr a} {bs.length} bytes {g.func.blocks.size} blocks"
+    IO.println s!"SRegion.{render g.region}"
+    if !(escapes (liftFunc g.func)).isEmpty then
+      IO.println "dispatch on blkId"
+      for i in [:g.func.blocks.size] do
+        IO.println s!"block {i} ({render (block g.func i.toUInt16)})"
+  return 0
+
+def run (args : List String) (source := false) : IO UInt32 := do
   let input :: rest := args | IO.eprintln "sinterc lift requires a file or hex bytes"; return 2
   let some o := options rest {} | IO.eprintln "invalid lift options"; return 2
+  if source && o.roundtrip then IO.eprintln "--roundtrip applies to Isle lift windows"; return 2
   let some bytes ← (try
       if ← System.FilePath.pathExists input then pure (some (← IO.FS.readBinFile input))
       else pure (hex input)
-    catch _ => pure none) | IO.eprintln "cannot read input or parse hex bytes"; return 2
+    catch _ => pure (hex input)) | IO.eprintln "cannot read input or parse hex bytes"; return 2
   let some (a,bs) := window bytes o | IO.eprintln "invalid code section, architecture or window"; return 2
-  let some dag := inverse a bs catalogue | IO.eprintln "unrecognized Isle window"; return 1
+  if source || a == .sbpf then
+    if o.roundtrip then IO.eprintln "unrecognized Isle window"; return 1
+    return ← whole a bs source
+  let arch := if a == .arm64 then Arch.arm64 else Arch.x64
+  let some dag := inverse arch bs catalogue |
+    if o.roundtrip then IO.eprintln "unrecognized Isle window"; return 1
+    return ← whole a bs false
+  let a := arch
   let some op := recognize dag | return 1
   let some ir := region dag | return 1
   IO.println s!"{if a == .x64 then "x86_64" else "arm64"} {bs.length} bytes\n{assembly a op}"

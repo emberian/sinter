@@ -1,0 +1,65 @@
+import Checker
+
+namespace Probe
+
+@[noinline] def cold (x : UInt64) := x + 1
+@[noinline] def five (a b c d e : UInt64) :=
+  ((a * b - c) ^^^ (d >>> e)) + (a <<< e)
+@[noinline] def atIndex (xs : Array UInt64) (i : USize) (h : i.toNat < xs.size) :=
+  xs.uget i h
+@[noinline] def size (xs : Array UInt64) := xs.usize
+@[noinline] def choose (i : UInt8) (a b : Array UInt64) :=
+  if i == 0 then a else b
+@[noinline] def narrow (x k : UInt16) : UInt16 := (x + 1) <<< k
+@[noinline] def mul32 (x : UInt32) := x * x
+@[noinline] def first (a : @& Array Nat) (h : 0 < a.size) : Nat :=
+  a.uget 0 (by simpa)
+@[noinline] def pair (a b : Nat) := (b, a)
+@[noinline] def larger (a b : Nat) := if a < b then a + b else a - b
+@[noinline] def unsupported (s : String) := s.utf8ByteSize
+@[noinline] def bump (n : IO.Ref Nat) : IO Unit := n.modify (· + 1)
+@[noinline] def rotate (x : UInt64) := (x <<< 9) ||| (x >>> 55)
+@[noinline] def viaClosure (f : UInt64 → UInt64) (x : UInt64) := f x
+
+partial def swapLoop (left right k : UInt64) : UInt64 :=
+  if k == 0 then left else swapLoop right left (k - 1)
+
+def checks : IO Unit := do
+  let counter ← IO.mkRef 0
+  let xs : Array UInt64 := #[0, 18446744073709551615, 1, 42, 12345678, 65536, 88, 11]
+  unless cold xs[1] == 0 do throw <| IO.userError "cold"
+  let mut acc := 0
+  for i in [:96] do
+    let j := (i % 8).toUSize
+    let tmp := if i % 2 == 0 then xs else xs.push i.toUInt64
+    unless size tmp == (if i%2 == 0 then 8 else 9) do throw <| IO.userError "size"
+    if h : j.toNat < xs.size then
+      let x := atIndex xs j h
+      unless x == xs[i%8]! do throw <| IO.userError "index"
+      unless narrow x.toUInt16 i.toUInt16 == ((x + 1) <<< (i%16).toUInt64).toUInt16 do
+        throw <| IO.userError "narrow"
+      unless mul32 x.toUInt32 == (x*x).toUInt32 do throw <| IO.userError "mul32"
+      let y := five x 31 42 (~~~x) i.toUInt64
+      let z := viaClosure rotate y
+      let b := (2^130 : Nat) + i
+      let a := if i%2 == 0 then b+2 else 7
+      unless first #[b, a] (by simp) == b do throw <| IO.userError "owned"
+      let as := choose (i%2).toUInt8 xs tmp
+      unless as == tmp do throw <| IO.userError "choose"
+      let (p, q) := pair a b
+      unless p == b && q == a do throw <| IO.userError "pair"
+      let n := larger q p
+      unless n == (if i%2 == 0 then 2 else b+7) do throw <| IO.userError "nat"
+      acc := acc + z.toNat + n + unsupported (toString b)
+    bump counter
+  unless (← counter.get) == 96 do throw <| IO.userError "state"
+  unless swapLoop 3 7 20001 == 7 do throw <| IO.userError "parallel copy"
+  unless acc == 65334214448820184985589890849889636760366 do throw <| IO.userError "checksum"
+  IO.println s!"probe {acc}"
+
+#eval checks
+end Probe
+
+#models emptyModels : 4 [] = 16
+#models unsatModels : 5 [(1,0), (0,1)] = 0
+#models smallModels : 8 [(3,0), (4,2)] = 128

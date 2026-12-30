@@ -192,7 +192,7 @@ def RepTy.tagged : RepTy → Bool
   | _ => false
 
 def RepTy.wide : RepTy → Bool
-  | .uint _ | .word64 | .f64 => true
+  | .uint _ | .word64 | .f64 | .f32 => true
   | _ => false
 
 def RepTy.raw : RepTy → Bool
@@ -503,8 +503,8 @@ inductive Coercion where
 
 def coerceRep (fromTy toTy : RepTy) : Coercion :=
   match fromTy, toTy with
-  | .uint _, .anyBoxed => .tagWord
-  | .anyBoxed, .uint _ => .untagWord
+  | .uint _, .anyBoxed | .f32, .anyBoxed => .tagWord
+  | .anyBoxed, .uint _ | .anyBoxed, .f32 => .untagWord
   | .word64, .anyBoxed | .f64, .anyBoxed => .boxWord
   | .anyBoxed, .word64 | .anyBoxed, .f64 => .unboxWord
   | _, _ => .identity

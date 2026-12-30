@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Perceus.Anf
+import Sinter.Core.IntrinsicTable
 
 /-! The effect token orders primitive calls in SSA. At the ANF boundary
     a successful action and a failed one each pass exactly one field.
@@ -9,52 +9,213 @@ namespace Sinter.Frontend.World
 
 open Sinter.Perceus
 
-/-- Saturated filesystem primitives. Standard streams use the same port
-    as open handles, but borrow their descriptor for the process lifetime. -/
+inductive BindOp where
+  | pureCall
+  | bindCall
+  | seqRight
+  | tryCatch
+  | tryCatchOf
+  | throwError
+  | throwErrorOf
+  | liftM
+  | liftT
+  | baseToIO
+  | baseToEIO
+  | earlyReturn
+  | earlyPure
+  | runEarly
+  | stepYield
+  | stepDone
+  | newIORef
+  | newPrimRef
+  | newRef
+  | makeOut
+  | outValue
+  | stateOk
+  | stateError
+  | estOk
+  | estError
+  | estCases
+  | stateCases
+  deriving DecidableEq
+
+inductive FileOp where
+  | erased
+  | voidMk
+  | userError
+  | pathMk
+  | pathString
+  | pid
+  | nanos
+  | ofHandle
+  | flush
+  | dirEntryPath
+  | joinPath
+  | hDiv
+  | fileTypeCases
+  | beq
+  | listHead
+  | optionGetD
+  | putStrLn
+  | process (arity : Nat) (op : ProcessOp)
+  | scalar (n : UInt64)
+  | field (slot : Nat) (raw : Option String)
+  deriving DecidableEq
+
+inductive ValueOp where
+  | stringEmpty
+  | print
+  | println
+  | eprint
+  | eprintln
+  | toStringCall
+  | splitOn
+  | toIntOpt
+  | toNatOpt
+  | toNatBang
+  | length
+  | natMax
+  | hPow
+  | ref (prim : Bool) (name : String)
+  deriving DecidableEq
+
+inductive Action where
+  | bind (op : BindOp)
+  | file (op : FileOp)
+  | value (op : ValueOp)
+
+private def actions : Core.IntrinsicTable.Static Action := ⟨#[
+  [("IO.FS.DirEntry.path",.file .dirEntryPath)],
+  [("IO.monoNanosNow",.file .nanos)],
+  [("EarlyReturnT.return",.bind .earlyReturn)],
+  [("ForInStep.yield",.bind .stepYield),
+   ("IO.FS.Stream.ofHandle",.file .ofHandle),
+   ("System.FilePath.metadata",.file (.process 1 .metadata))],
+  [("IO.FS.SystemTime.sec",.file (.field 0 none)),
+   ("ST.Internal.Void.mk",.file .voidMk),
+   ("String.length",.value .length)],
+  [("IO.FS.Stream.read",.file (.process 2 .readHandle))],
+  [("Pure.pure",.bind .pureCall)],
+  [("System.FilePath.isDir",.file (.process 1 .isDir))],
+  [("BEq.beq",.file .beq)],
+  [("IO.FS.Stream.write",.file (.process 2 .writeBytes)),
+   ("IO.Prim.Handle.write",.file (.process 2 .writeBytes)),
+   ("Lean.lcErased",.file .erased)],
+  [],
+  [("EarlyReturn.runK",.bind .runEarly)],
+  [("IO.getStdout",.file (.scalar 1))],
+  [("IO.FS.Stream.flush",.file .flush),
+   ("IO.Prim.Handle.flush",.file .flush)],
+  [("IO.FS.Handle.isEof",.file (.process 1 .isEof)),
+   ("System.FilePath.symlinkMetadata",.file (.process 1 .symlinkMetadata))],
+  [("IO.FS.removeFile",.file (.process 1 .removeFile)), ("ST.mkRef",.bind .newRef)],
+  [("IO.FS.Metadata.byteSize",.file (.field 2 (some "UInt64"))),
+   ("IO.eprintln",.value .eprintln),
+   ("ST.Prim.mkRef",.bind .newPrimRef)],
+  [("IO.FS.FileType.dir",.file (.scalar 0)),
+   ("IO.FS.Mode.readWrite",.file (.scalar 3)),
+   ("List.head?",.file .listHead)],
+  [("EarlyReturnT.pure",.bind .earlyPure),
+   ("IO.FS.Mode.write",.file (.scalar 1)),
+   ("IO.FS.Stream.getLine",.file (.process 1 .getLine)),
+   ("String.toNat?",.value .toNatOpt)],
+  [("IO.FS.readFile",.file (.process 1 .readFile)),
+   ("IO.Prim.Handle.read",.file (.process 2 .readHandle)),
+   ("MonadLiftT.monadLift",.bind .liftT)],
+  [],
+  [("EStateM.Result.ok",.bind .stateOk), ("IO.Process.getPID",.file .pid)],
+  [("IO.FS.FileType.casesOn",.file .fileTypeCases),
+   ("MonadExceptOf.tryCatch",.bind .tryCatchOf)],
+  [],
+  [("IO.FS.FileType.symlink",.file (.scalar 2)), ("IO.getStdin",.file (.scalar 0))],
+  [("IO.FS.SystemTime.nsec",.file (.field 1 (some "UInt32")))],
+  [("IO.FS.readBinFile",.file (.process 1 .readBinFile))],
+  [("IO.FS.createDir",.file (.process 1 .createDir)),
+   ("IO.FS.createDirAll",.file (.process 1 .createDirAll))],
+  [("BaseIO.toEIO",.bind .baseToEIO),
+   ("IO.FS.FileType.file",.file (.scalar 1)),
+   ("IO.FS.Stream.putStrLn",.file .putStrLn)],
+  [("Bind.bind",.bind .bindCall), ("System.FilePath.join",.file .joinPath)],
+  [("IO.Prim.Handle.getLine",.file (.process 1 .getLine)), ("ST.Out.mk",.bind .makeOut)],
+  [("EStateM.Result.error",.bind .stateError),
+   ("IO.Prim.Handle.isEof",.file (.process 1 .isEof))],
+  [("EST.Out.casesOn",.bind .estCases),
+   ("ForInStep.done",.bind .stepDone),
+   ("ToString.toString",.value .toStringCall)],
+  [("EST.Out.ok",.bind .estOk),
+   ("IO.userError",.file .userError),
+   ("MonadExceptOf.throw",.bind .throwErrorOf)],
+  [("IO.Error.userError",.file .userError),
+   ("IO.FS.Handle.getLine",.file (.process 1 .getLine)),
+   ("IO.FS.Mode.append",.file (.scalar 4))],
+  [("EST.Out.error",.bind .estError),
+   ("IO.FS.Handle.putStr",.file (.process 2 .write)),
+   ("String.isEmpty",.value .stringEmpty)],
+  [("Option.getD",.file .optionGetD), ("SeqRight.seqRight",.bind .seqRight)],
+  [("IO.FS.Mode.read",.file (.scalar 0)), ("IO.FS.Mode.writeNew",.file (.scalar 2))],
+  [("IO.Prim.setAccessRights",.file (.process 2 .chmod))],
+  [("IO.FS.DirEntry.fileName",.file (.field 1 none)), ("IO.getStderr",.file (.scalar 2))],
+  [("IO.Prim.Handle.putStrLn",.file .putStrLn)],
+  [("IO.mkRef",.bind .newIORef)],
+  [("HDiv.hDiv",.file .hDiv), ("String.splitOn",.value .splitOn)],
+  [("HPow.hPow",.value .hPow),
+   ("IO.FS.Metadata.modified",.file (.field 1 none)),
+   ("MonadExcept.throw",.bind .throwError)],
+  [("IO.FS.Handle.putStrLn",.file .putStrLn),
+   ("String.toInt?",.value .toIntOpt)],
+  [("IO.Prim.Handle.mk",.file (.process 2 .openHandle)),
+   ("String.toNat!",.value .toNatBang),
+   ("lcErased",.file .erased)],
+  [("IO.FS.Metadata.type",.file (.field 3 (some "UInt32"))),
+   ("System.FilePath.toString",.file .pathString)],
+  [("IO.print",.value .print)],
+  [("IO.FS.Metadata.numLinks",.file (.field 4 (some "UInt64"))),
+   ("IO.println",.value .println),
+   ("ST.Out.val",.bind .outValue)],
+  [("BaseIO.toIO",.bind .baseToIO), ("IO.FS.Handle.write",.file (.process 2 .writeBytes))],
+  [("IO.FS.FileType.other",.file (.scalar 3)),
+   ("MonadExcept.tryCatch",.bind .tryCatch)],
+  [("IO.FS.Handle.read",.file (.process 2 .readHandle)),
+   ("IO.FS.rename",.file (.process 2 .rename)),
+   ("IO.FS.writeBinFile",.file (.process 2 .writeBinFile))],
+  [("IO.FS.Stream.putStr",.file (.process 2 .write)),
+   ("IO.Prim.Handle.putStr",.file (.process 2 .write)),
+   ("Nat.max",.value .natMax),
+   ("System.FilePath.mk",.file .pathMk)],
+  [("IO.FS.Handle.flush",.file .flush),
+   ("IO.FS.Handle.mk",.file (.process 2 .openHandle)),
+   ("System.FilePath.pathExists",.file (.process 1 .pathExists)),
+   ("liftM",.bind .liftM)],
+  [("IO.FS.DirEntry.root",.file (.field 0 none)),
+   ("IO.FS.Metadata.accessed",.file (.field 0 none))],
+  [("EStateM.Result.casesOn",.bind .stateCases)],
+  [("IO.FS.writeFile",.file (.process 2 .writeFile)),
+   ("IO.eprint",.value .eprint),
+   ("System.FilePath.readDir",.file (.process 1 .readDir))]
+]⟩
+
+/-- Ref operations form an open family. Unknown methods reach the
+same explicit refusal in the eraser as before. -/
+def lookup? (s : String) : Option Action := do
+  if let some a := actions.find? s then return a
+  let prim := s.startsWith "ST.Prim.Ref."
+  guard (prim || s.startsWith "ST.Ref.")
+  return .value (.ref prim (← (s.splitOn ".").getLast?))
+
+def tableValid := actions.valid
+
 def fileOp? (name : String) (arity : Nat) : Option ProcessOp := do
-  match name, arity with
-  | "IO.FS.Handle.mk", 2 | "IO.Prim.Handle.mk", 2 => some .openHandle
-  | "IO.FS.Handle.read", 2 | "IO.Prim.Handle.read", 2 | "IO.FS.Stream.read", 2 => some .readHandle
-  | "IO.FS.Handle.write", 2 | "IO.Prim.Handle.write", 2 | "IO.FS.Stream.write", 2 => some .writeBytes
-  | "IO.FS.Handle.putStr", 2 | "IO.Prim.Handle.putStr", 2 | "IO.FS.Stream.putStr", 2 => some .write
-  | "IO.FS.Handle.getLine", 1 | "IO.Prim.Handle.getLine", 1 | "IO.FS.Stream.getLine", 1 => some .getLine
-  | "IO.FS.Handle.isEof", 1 | "IO.Prim.Handle.isEof", 1 => some .isEof
-  | "IO.FS.readFile", 1 => some .readFile
-  | "IO.FS.writeFile", 2 => some .writeFile
-  | "IO.FS.readBinFile", 1 => some .readBinFile
-  | "IO.FS.writeBinFile", 2 => some .writeBinFile
-  | "IO.FS.createDir", 1 => some .createDir
-  | "IO.FS.createDirAll", 1 => some .createDirAll
-  | "IO.FS.rename", 2 => some .rename
-  | "IO.Prim.setAccessRights", 2 => some .chmod
-  | "IO.FS.removeFile", 1 => some .removeFile
-  | "System.FilePath.metadata", 1 => some .metadata
-  | "System.FilePath.symlinkMetadata", 1 => some .symlinkMetadata
-  | "System.FilePath.pathExists", 1 => some .pathExists
-  | "System.FilePath.isDir", 1 => some .isDir
-  | "System.FilePath.readDir", 1 => some .readDir
-  | _, _ => none
+  let .file (.process n op) ← lookup? name | none
+  guard (n == arity)
+  return op
 
-/-- These constructors can occur without a library olean in a process
-    input. Use their declaration order, including exclusive creation. -/
-def fileScalar? : String → Option UInt64
-  | "IO.getStdin" | "IO.FS.Mode.read" | "IO.FS.FileType.dir" => some 0
-  | "IO.getStdout" | "IO.FS.Mode.write" | "IO.FS.FileType.file" => some 1
-  | "IO.getStderr" | "IO.FS.Mode.writeNew" | "IO.FS.FileType.symlink" => some 2
-  | "IO.FS.Mode.readWrite" | "IO.FS.FileType.other" => some 3
-  | "IO.FS.Mode.append" => some 4
-  | _ => none
+def fileScalar? (name : String) : Option UInt64 := do
+  let .file (.scalar n) ← lookup? name | none
+  return n
 
-/-- Physical slots in the port's constructors. Metadata has two scanned
-    SystemTimes followed by three raw fields. The type tag is narrow. -/
-def fileField? : String → Option (Nat × Option String)
-  | "IO.FS.DirEntry.root" | "IO.FS.Metadata.accessed" | "IO.FS.SystemTime.sec" => some (0,none)
-  | "IO.FS.DirEntry.fileName" | "IO.FS.Metadata.modified" => some (1,none)
-  | "IO.FS.SystemTime.nsec" => some (1,some "UInt32")
-  | "IO.FS.Metadata.byteSize" => some (2,some "UInt64")
-  | "IO.FS.Metadata.type" => some (3,some "UInt32")
-  | "IO.FS.Metadata.numLinks" => some (4,some "UInt64")
-  | _ => none
+def fileField? (name : String) : Option (Nat × Option String) := do
+  let .file (.field i ty) ← lookup? name | none
+  return (i,ty)
 
 theorem tooth_file_dispatch :
     fileOp? "IO.FS.Handle.read" 2 = some .readHandle ∧

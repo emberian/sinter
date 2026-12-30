@@ -608,8 +608,10 @@ theorem bodyStep (ht : TableOk σ ds extra a) (h : BodiesOk σ ds extra a k)
         | some e => exact h _ _ _ _ valid stack ok.2
   all_goals simp [Ok,accepts] at ok
 
-theorem transport {root : Nat} (link : Linked σ ds extra) (safe : Ok ds a (requests σ ds root a))
-    (args : List PureVal) (k : Nat) :
+private theorem transportValid {root : Nat} (link : Linked σ ds extra)
+    (safe : Ok ds a (collectRequests σ ds.length ds a))
+    (args : List PureVal) (k : Nat) (hd : ds[root]? = some d)
+    (valid : Valid (ds,a,σ) (a[root]?.getD []) (PureEnv.bindMany [] (params d) args)) :
     C ds root args k = C extra (σ root) args k := by
   have ht : TableOk σ ds extra a := by
     refine ⟨link,?_⟩
@@ -617,7 +619,6 @@ theorem transport {root : Nat} (link : Linked σ ds extra) (safe : Ok ds a (requ
     apply List.all_eq_true.mpr
     intro r hr
     apply List.all_eq_true.mp safe
-    apply List.mem_cons_of_mem
     apply List.mem_flatMap.mpr
     refine ⟨(d,f),?_,hr⟩
     exact List.mem_of_getElem? (i := f) (by simp [List.getElem?_zipIdx,hd])
@@ -626,6 +627,26 @@ theorem transport {root : Nat} (link : Linked σ ds extra) (safe : Ok ds a (requ
     | zero => exact ⟨fun _ _ _ _ _ _ _ => fail ..,fun _ _ _ _ _ => fail ..,fun _ _ _ _ => fail ..⟩
     | succ k ih =>
       exact ⟨bodyStep ht ih.1 ih.2.1,rhsStep ht ih.1 ih.2.2,applyStep ht ih.1 ih.2.2⟩
+  exact (invoke ht sim.1 hd valid).1
+
+/-- A closed executable takes data from the OS. With no external function
+    values, only the internal edges of the table need to be checked. -/
+def dataSafe (ds : Table) := (collectRequests id ds.length ds #[]).all (acceptsAt ds.toArray #[])
+
+theorem independentData {root : Nat} (safe : dataSafe ds = true) (hd : ds[root]? = some d)
+    (extra : Table) (args : List PureVal) (clean : All (ds,#[],id) args) (k : Nat) :
+    C ds root args k = C (ds ++ extra) root args k := by
+  unfold dataSafe at safe
+  rw [acceptsAt_eq] at safe
+  apply transportValid (σ := id) (root := root) (a := #[]) _ safe args k hd
+  · exact Valid.many (b := false) (s := []) (by intro _ _ _ h; contradiction) (params d) (fun _ => clean)
+  · intro f e he
+    rw [edit_id]
+    exact prefixLookup he extra
+
+theorem transport {root : Nat} (link : Linked σ ds extra) (safe : Ok ds a (requests σ ds root a))
+    (args : List PureVal) (k : Nat) :
+    C ds root args k = C extra (σ root) args k := by
   obtain ⟨d,hd,hs⟩ := on_call (f := root)
     (bs := List.replicate ((ds[root]?.map params).getD []).length true)
     (by simp only [requests,Ok,List.all_cons,Bool.and_eq_true] at safe; simpa [Ok] using safe.1 :
@@ -633,7 +654,10 @@ theorem transport {root : Nat} (link : Linked σ ds extra) (safe : Ok ds a (requ
   have all (ps : Vars) : flags ps (List.replicate ps.length true) = ps := by
     induction ps <;> simp [List.replicate_succ,flags,mark, *]
   simp only [hd,Option.map_some,Option.getD_some,all] at hs
-  refine (invoke ht sim.1 hd ?_).1
+  have inside : Ok ds a (collectRequests σ ds.length ds a) := by
+    simp only [requests,Ok,List.all_cons,Bool.and_eq_true] at safe
+    exact safe.2
+  refine transportValid link inside args k hd ?_
   intro x hx v hv
   rw [outside _ _ _ _ (fun m => hx (hs _ m))] at hv
   contradiction

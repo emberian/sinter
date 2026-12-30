@@ -72,8 +72,9 @@ theorem digits_constant_stack :
     ∃ m, compileKernelToMachSsa env entry = .ok m ∧
     ∀ (s t : ExecState), s.frames = [] → stepState m s = some (.next t) → t.frames = [] := by
   have h := digits_loop
-  split at h <;> try contradiction
-  simp only [Bool.and_eq_true] at h
-  exact ⟨_,by assumption,frames h.1.1.1.1.1.2⟩
+  split at h
+  · simp only [Bool.and_eq_true] at h
+    exact ⟨_,by assumption,frames h.1.1.1.1.1.2⟩
+  all_goals cases h
 
 end Sinter.Frontend.NatRecLoop

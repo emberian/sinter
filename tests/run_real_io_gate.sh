@@ -78,6 +78,23 @@ compare 23 "$out/malformed" "$out/copied"
 compare 3
 lean --run tests/real_apps_bench/Imports.lean > "$out/init-paths"
 mapfile -t init < "$out/init-paths"
+compile tests/standalone/IntCases "${init[@]}" --allow-partial --verify
+for x in 0 1 -1 1073741823 -1073741824 1073741824 -2305843009213693953 -2305843009213693952 2305843009213693951 2305843009213693952 -123456789012345678901234567890; do
+  compare 0 "$x"
+done
+compile tests/standalone/RecursiveState "${init[@]}" --allow-partial --verify
+compare 0
+compare 0 123456789012345678901234567890
+compile tests/standalone/Conversion "${init[@]}" --allow-partial --verify
+compare 0
+compare 0 ""
+compile tests/standalone/Display "${init[@]}" --allow-partial --verify
+compare 0
+compare 0 '🌲'
+compare 0 ''
+compare 0 -1
+compare 0 18446744073709551617
+compare 0 -123456789012345678901234567890
 compile tests/standalone/PackedStrings "${init[@]}"
 compare 0 '' '🌲λ🌲λ水🌲λ' 'aaabaaaab' 'a,β,,c,' ',,,' '🌲'
 compare 0 '  λ🌲 ' $'\t水\n\r' '    ' 'λ🌲水' 'a🌲β' '🌲λ'

@@ -1,9 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.TmcAndLayout
-import Sinter.Runtime.RuntimeWf
+import Sinter.Runtime.CallRowsCheck
 
 /-! Execution certificates for the destination loop used in the Perceus gate. -/
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Perceus
 open Sinter.Ir
 
@@ -22,13 +23,29 @@ def mapSucc : AnfModule :=
 
 def mapSsa := lower (perceusCompileModule mapSucc) Runtime.runtimeFuncs
 
+-- Quote only the generated suffix. Kernel conversion checks that the
+-- snapshot and the result of lowering are the very same module.
+local elab "map_image" : term =>
+  return Lean.toExpr ((mapSsa.funcs.toList.drop Runtime.runtimeFuncs.size).map Runtime.CallRows.snapshot)
+
+private def rows : List Runtime.CallRows.Snapshot := map_image
+private def image : SinterModule :=
+  ⟨⟨Runtime.runtimeFuncs.toList ++ rows.map Runtime.CallRows.restore⟩,Runtime.runtimeFuncs.size.toUInt16,.empty⟩
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 3200000 in
+private theorem image_eq : mapSsa = image := by witness_refl
+
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 3200000 in
 /-- Check static validity separately from the small-step frame and
     destination checks below. -/
 theorem mapSsa_wf : checkModuleWf mapSsa = true := by
-  rw [checkModuleWf_eq_fast, Runtime.checkSuffix_eq Runtime.runtimeFuncs Runtime.runtimeFuncs_wf]
-  · decide +kernel
+  rw [image_eq,checkModuleWf_eq_fast, Runtime.checkSuffix_eq Runtime.runtimeFuncs Runtime.runtimeFuncs_wf]
+  · rw [Runtime.checkSuffix,Bool.and_eq_true]
+    refine ⟨by decide +kernel,?_⟩
+    check_dispatch_proc
+    decide +kernel
   · witness_refl
 
 def mapInput (rc : UInt32 := 1) : Array ArenaView :=

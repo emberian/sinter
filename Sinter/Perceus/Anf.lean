@@ -2459,6 +2459,16 @@ def LayoutIndex.scalarParams (l : LayoutIndex) := l.source.scalarParams
 def LayoutIndex.wideResult (l : LayoutIndex) := l.source.wideResult
 def LayoutIndex.returns (l : LayoutIndex) := l.source.returns
 
+/-- Observation IDs survive block layout, pruning and register allocation.
+Keep this side table out of the executable slot encoding. -/
+inductive LoopOrigin where
+  | joinPoint (id : Nat)
+  | selfTail
+  | tmc
+  | flatFill
+
+abbrev LoopOrigins := List (UInt32 × LoopOrigin)
+
 /-- SSA basic-block & linear-token lowering state for `ANF-Perceus → SinterSSA`. -/
 structure LowerSt where
   regs       : Array ValTy := #[]
@@ -2475,6 +2485,7 @@ structure LowerSt where
   bindings   : Bindings := {}
   jpBlkMap   : List (Nat × UInt16 × List (Bool × Bool)) := []
   nextObsId  : UInt32 := 100
+  loopOrigins : LoopOrigins := []
   baseFuncs  : Nat := 0
   /-- Dominating literal registers seeded once by the optional scalar pass. -/
   scalarPool : Option (List (UInt64 × VReg)) := none
@@ -2517,16 +2528,16 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩)⟩
 
 namespace LowerM
 
@@ -2575,6 +2586,10 @@ def emitObs : LowerM Unit := do
   let id := s.nextObsId
   set { s with nextObsId := id + 1 }
   emitSlot (.observePt id s.liveTok)
+
+private def loopObs (origin : LoopOrigin) : LowerM Unit := do
+  modify fun s => {s with loopOrigins := (s.nextObsId,origin) :: s.loopOrigins}
+  emitObs
 
 /-- Reserve `n` basic-block IDs up front so forward/join-point/branch targets have exact indices. -/
 def allocBlockHeader (paramVars : List AnfVar) (floats : List AnfVar := []) : LowerM (UInt16 × List VReg × VReg × UInt16 × UInt8) := do
@@ -3385,7 +3400,7 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom)
     for v in retains do
       if !(← get).bindings.scalars.contains v then emitDup (← resolveAtom (.var v))
     emitCallSlot slow rs
-  let both ← aluImm .and64 (← alu .and64 a b) 1
+  let both ← aluImm .and64 (← if a == b then pure a else alu .and64 a b) 1
   let (val, ok) ← match op with
     | .add => do
       let sum ← emitTaggedPrim .add a b
@@ -3429,6 +3444,28 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom)
     | .fromWord => do pure (← emitTag a, ← cmp .ult a (← emitConst (2^62)))
     | .low => do pure (← aluImm .lshr64 a 1,both)
     | .intOfNat => do pure (a, ← alu .and64 both (← cmp .ult a (← emitConst (2^62))))
+    | .negSucc => do
+      -- -(2*n+1) is the tag of -(n+1), including the negative endpoint.
+      pure (← alu .sub64 (← emitConst 0) a,
+        ← alu .and64 both (← cmp .ult a (← emitConst (2^62))))
+    | .neg => do
+      pure (← alu .sub64 (← emitConst 2) a,
+        ← alu .and64 both (← cmp .ne a (← emitConst 0xc000000000000001)))
+    | .abs => do
+      -- The magnitude of the minimum SmallInt still fits SmallNat.
+      let out ← freshVReg
+      emitSlot (.select .i64 out (← cmp .slt a (← emitConst 0))
+        (← alu .sub64 (← emitConst 2) a) a)
+      pure (out,both)
+    | .imul => do
+      -- Bias the two odd words into [0,2^32). Each decoded operand is
+      -- then in [-2^30,2^30), so even their largest product fits.
+      let bias ← emitConst (2^31)
+      let x ← alu .add64 a bias
+      let y ← alu .add64 b bias
+      let fits ← cmp .ult (← alu .or64 x y) (← emitConst (2^32))
+      let prod ← alu .mul64 (← aluImm .ashr64 a 1) (← aluImm .sub64 b 1)
+      pure (← aluImm .add64 prod 1, ← alu .and64 both fits)
     | .iadd | .isub => do
       let w ← if op == .iadd then emitTaggedPrim .add a b else aluImm .add64 (← alu .sub64 a b) 1
       let off ← alu .add64 w (← emitConst (2^62))
@@ -3808,7 +3845,7 @@ private def lowerFlat (stride : Nat) (op : FlatOp) (args : List AnfAtom) (wide :
     let done ← reserve
     jump loop [← emitConst 0]
     enter loop
-    emitObs
+    loopObs .flatFill
     let i := loop.regs[0]!
     branch (← cmp .ult i n) fill done
     enter fill
@@ -4401,7 +4438,7 @@ private def startTmc (selfIdx : Nat) (vars : List AnfVar) (args : List VReg) : L
   sealAllocatedBlock (.br header a n (← get).liveTok)
   startAllocatedBlock header vars (rs.drop 3) tok off cnt (← get).layout.scalarParams
   modify fun s => { s with tmc := some ⟨selfIdx, header, rs[0]!, rs[1]!, rs[2]!⟩ }
-  emitObs
+  loopObs .tmc
 
 /-- Link the next value and keep the original root. No allocation or store
     is needed for the empty output. Refuse writes to aliased destinations. -/
@@ -4687,7 +4724,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       let st ← get
       let known := if hasRuntime then joinScalarsWith (indexDecls st.decls) st.bindings.scalars jpId params jpBody body else []
       startAllocatedBlock jpBlk params pRegs tokP pOff pCnt known
-      emitObs
+      loopObs (.joinPoint jpId)
       lowerExpAux fuel' hasRuntime jpBody fuse
     | .jmp jpId args =>
       let jps := (← get).jpBlkMap
@@ -5349,7 +5386,7 @@ private def startTailLoop (i : Nat) (vs : List AnfVar) (rs : List VReg) (body : 
   sealAllocatedBlock (.br header a n (← get).liveTok)
   startAllocatedBlock header vs params tok off cnt (← get).layout.scalarParams
   modify fun s => { s with tailLoop := some (i,header) }
-  emitObs
+  loopObs .selfTail
 
 /- A linear send consumes a unique packet. Until escape analysis can
    separate sendable results, keep their producers unique across calls. -/
@@ -5394,12 +5431,12 @@ private def altsNeedLocalRow : List AnfAlt → Bool
   | .mk _ _ _ b :: rest => expNeedsLocalRow b || altsNeedLocalRow rest
 end
 
-def lowerWithConstants (enabled : Bool) (table : ClosedTable)
+def lowerWithOrigins (enabled : Bool) (table : ClosedTable)
     (runtimeSize : Nat) (d : AnfFunDecl) (_fuel : Nat := 512)
     (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
     (self : Option Nat := none) (decls : Array AnfFunDecl := #[])
-    (applyTwo applyThree dropFn : Option UInt16 := none) : SinterFunc × ClosedTable :=
+    (applyTwo applyThree dropFn : Option UInt16 := none) : LoopOrigins × SinterFunc × ClosedTable :=
   let paramVars := d.params.map Prod.fst
   let hasRt := runtimeSize >= 7
   let layout := d.layout
@@ -5426,11 +5463,20 @@ def lowerWithConstants (enabled : Bool) (table : ClosedTable)
                             closed := { enabled, table },
                             layout := idx }
   if let some msg := st.failure? then
-    (SinterFunc.ofSlots (d.name ++ ": " ++ msg) 0 .i64 #[] #[] #[] #[], table)
+    ([], SinterFunc.ofSlots (d.name ++ ": " ++ msg) 0 .i64 #[] #[] #[] #[], table)
   else
   let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st
-  (SinterFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes cBlocks cSlots cArgs,
+  (st.loopOrigins, SinterFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes cBlocks cSlots cArgs,
     st.closed.table)
+
+def lowerWithConstants (enabled : Bool) (table : ClosedTable)
+    (runtimeSize : Nat) (d : AnfFunDecl) (_fuel : Nat := 512)
+    (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
+    (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
+    (self : Option Nat := none) (decls : Array AnfFunDecl := #[])
+    (applyTwo applyThree dropFn : Option UInt16 := none) : SinterFunc × ClosedTable :=
+  (lowerWithOrigins enabled table runtimeSize d _fuel fuse applyFnIdx tmcSelf wideArgs self decls
+    applyTwo applyThree dropFn).2
 
 /-- Lower a single `AnfFunDecl` into a `SinterFunc` (`ObservePt` emitted at procedure entry so mutual
     tail-calls and self-loops satisfy `checkObserveBounded`). -/
@@ -5495,11 +5541,15 @@ structure LowerContext where
   drop : Option UInt16
   deriving DecidableEq
 
+def lowerOneWithOrigins (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
+    (calls : CallTable) (c : LowerContext) (d : AnfFunDecl) : LoopOrigins × SinterFunc × ClosedTable :=
+  let loop := if tmc c.self d then some c.self else none
+  lowerWithOrigins c.enabled c.table c.runtimeSize d c.fuel fuse c.applyOne loop
+    calls.wide (some c.self) calls.stubs c.applyTwo c.applyThree c.drop
+
 def lowerOne (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
     (calls : CallTable) (c : LowerContext) (d : AnfFunDecl) : SinterFunc × ClosedTable :=
-  let loop := if tmc c.self d then some c.self else none
-  lowerWithConstants c.enabled c.table c.runtimeSize d c.fuel fuse c.applyOne loop
-    calls.wide (some c.self) calls.stubs c.applyTwo c.applyThree c.drop
+  (lowerOneWithOrigins fuse tmc calls c d).2
 
 /-- Lower a complete `ANF-Perceus` module (linking `runtimeFuncs` at `0..k-1` when provided, and
     appending `__sinter_apply_1` automatically whenever `hasRuntime && modHasApplyN m`) into a
@@ -5507,7 +5557,7 @@ def lowerOne (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
 def lowerModuleWith {σ : Type} (state : σ)
     (step : σ → CallTable → LowerContext → AnfFunDecl → σ × SinterFunc × ClosedTable)
     (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 512)
-    (fuse : PrefixLowering := noFusion)
+    (fuse : PrefixLowering := noFusion) (bare : σ → LoopOrigins → σ := fun s _ => s)
     : σ × SinterModule :=
   let hasRt := runtimeFuncs.size >= 7
   -- A drop expands to seven blocks, including the shallow drain. Share
@@ -5534,8 +5584,10 @@ def lowerModuleWith {σ : Type} (state : σ)
         let (st,fn,table') := step st abis c d
         (st, fn :: fs, table')
       (st,fs.reverse.toArray)
-    else (state,(m.funcs.zipIdx.map fun (d,i) =>
-      lowerAnfDecl runtimeFuncs d fuel fuse applyIdx? none wideArgs (some i) [] two three).toArray)
+    else m.funcs.zipIdx.foldl (init := (state,#[])) fun (st,fs) (d,i) =>
+      let (origins,fn,_) := lowerWithOrigins (!sendsPacket d.body) [] runtimeFuncs.size d fuel fuse
+        applyIdx? none wideArgs (some i) #[] two three
+      (bare st origins,fs.push fn)
   let userFuncs := if !share then userFuncs else
     userFuncs.push (lowerAnfDecl runtimeFuncs {
       name := "__sinter_release", params := [(0,.owned)], body := .drop 0 (.ret (.scalar 0)) })

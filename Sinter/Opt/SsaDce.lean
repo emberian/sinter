@@ -762,12 +762,12 @@ private def domStep (n : Nat) (ps : Array (List Nat)) (defs old : Rows) :=
 
 private theorem fix_step (n : Nat) (ps : Array (List Nat)) (defs : Rows) (k : Nat)
     (ins outs : Rows) :
-    domFixLoop n ps defs (k+1) ins outs =
-      domFixLoop n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
-  have eq : domFixLoop n ps defs (k+1) ins outs =
+    domFixLoopSpec n ps defs (k+1) ins outs =
+      domFixLoopSpec n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
+  have eq : domFixLoopSpec n ps defs (k+1) ins outs =
       if (domStep n ps defs outs).2 == outs then (domStep n ps defs outs).1
-      else domFixLoop n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
-    rw [domFixLoop]
+      else domFixLoopSpec n ps defs k (domStep n ps defs outs).1 (domStep n ps defs outs).2 := by
+    rw [domFixLoopSpec]
     rfl
   rw [eq]
   split
@@ -776,14 +776,14 @@ private theorem fix_step (n : Nat) (ps : Array (List Nat)) (defs : Rows) (k : Na
     cases k with
     | zero => rfl
     | succ k =>
-      rw [domFixLoop]
+      rw [domFixLoopSpec]
       change _ = if (domStep n ps defs outs).2 == outs then (domStep n ps defs outs).1 else _
       rw [ite_eq_left h]
   · rfl
 
 private theorem fix {u v : Rows} (defs : SubRows l u v) (n : Nat) (ps : Array (List Nat))
     (k : Nat) {a b c d : Rows} (ins : SubRows l a b) (outs : SubRows l c d) :
-    SubRows l (domFixLoop n ps u k a c) (domFixLoop n ps v k b d) := by
+    SubRows l (domFixLoopSpec n ps u k a c) (domFixLoopSpec n ps v k b d) := by
   induction k generalizing a b c d with
   | zero => exact ins
   | succ k ih =>
@@ -1064,7 +1064,8 @@ private theorem result_sub (n : Nat) (pred : Array (List Nat)) (u v : State) (h 
   cases he : domForward? n pred u.2.reverse.toArray <;>
     cases he' : domForward? n pred v.2.reverse.toArray <;> simp only [he,he',Both] at pass
   case some.some => exact pass
-  · apply fix h.2 _ _ _ (SubRows.refl _)
+  · rw [domFixLoop_eq,domFixLoop_eq]
+    apply fix h.2 _ _ _ (SubRows.refl _)
     apply foldRel (SubRows l)
     · intro a b i rel
       apply rel.push

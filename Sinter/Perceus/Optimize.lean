@@ -2020,10 +2020,19 @@ theorem linked (l : Limits) {slots : List (Slot ds)} (closed : Closed slots) (n 
       exact a.code.ok (src := ts)
         ⟨fun _ => h,fun _ _ hy => PrivateSlots.prefixLookup hy _,fun k hk xs he => (splitCalls k (closed a ha k hk) xs he).step⟩ vs len
 
-def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true) :
-    Option (Bundle m) := do
+/-- A process may admit just data, while a library needs the full open ABI.
+    Both use the same proof of all worker calls and their closure. -/
+structure ScopedBundle (m : AnfModule) (admit : List PureVal → Prop) where
+  out : AnfModule
+  keys : List Key
+  sound : ∀ args, admit args → ∀ v, (∃ i, evalPureModule i m args = some v) ↔
+    (∃ j, evalPureModule j out args = some v)
+
+def buildFor? (m : AnfModule) (l : Limits) (select : Key → Bool)
+    (admit : List PureVal → Prop)
+    (safe : ∀ extra xs, admit xs → ∀ k, C m.funcs m.entryFunc xs k =
+      C (m.funcs ++ extra) m.entryFunc xs k) : Option (ScopedBundle m admit) := do
   let ds := m.funcs
-  let ⟨a,safe⟩ ← PrivateSlots.infer id ds m.entryFunc 32 (Array.replicate ds.length [])
   let ws := discover ds l select
   guard (!ws.isEmpty)
   let slots ← ws.mapM (specialize ds l ws.contains)
@@ -2034,13 +2043,21 @@ def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true)
       exact List.contains_iff_mem.mp (List.all_eq_true.mp (List.all_eq_true.mp hc _ ht) _ hw)
     let originals := ds.zipIdx.map fun (d,i) => plain i d.params.length
     return ⟨⟨emit l slots,m.entryFunc⟩,originals ++ keys,by
-      intro xs v
+      intro xs hx v
       have eq : C ds m.entryFunc xs = C (ds ++ suffix slots) m.entryFunc xs :=
-        funext (PrivateSlots.independent (a := a) (root := m.entryFunc) safe _ _)
+        funext (safe _ xs hx)
       change (∃ i, C ds m.entryFunc xs i = some v) ↔ _
       rw [eq]
       exact Inline.equivalent (fun n => (linked l closed n).2.1 m.entryFunc xs) v⟩
   else none
+
+def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true) :
+    Option (Bundle m) := do
+  let ds := m.funcs
+  let ⟨a,safe⟩ ← PrivateSlots.infer id ds m.entryFunc 32 (Array.replicate ds.length [])
+  let b ← buildFor? m l select (fun _ => True) fun extra xs _ =>
+    PrivateSlots.independent (a := a) (root := m.entryFunc) safe extra xs
+  return ⟨b.out,b.keys,fun xs => b.sound xs trivial⟩
 
 end Hybrid
 

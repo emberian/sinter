@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.EvalFast
 import Sinter.Frontend.LeanExpr
+import Sinter.Runtime.RuntimeWf
 
 /-! Keep the executable kernel witnesses independent of the compiler build.
     Rebuilding the frontend should not require normalizing every sample. -/
@@ -9,6 +10,49 @@ set_option autoImplicit false
 set_option Elab.async false
 namespace Sinter.Frontend
 open Sinter.Ir Sinter.Perceus
+
+-- Keep the elaborator for the kernel conversion proof out of the standalone driver.
+open TypedCore in
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 1000000 in
+/-- **Top Theorem 1 (`computational_erasure_sound`):**
+    Under any `EraseSt` whose `@[csimp]` table does not remap primitive kernel formers (`Quot.mk`,
+    `Quot.lift`, `Eq.rec`), computational erasure lowers:
+    1. `@Quot.mk α r x` identically to `x` (`0` wrapper box, `.zero`-qty `α, r` erased),
+    2. `@Quot.lift α r β f h q` identically to `betaApps f [q]` (`Prop` invariance proof `h` erased
+       without inspection or allocation),
+    3. `@Eq.rec α a mot minor b eqPf` identically to `minor` (`Prop` equality proof `eqPf` erased
+       without runtime branch), and
+    4. Any `let _ : P := proofTerm in body` where `P` is a `Prop` (`codomainIsAlwaysSortZero P = true`)
+       or `Sort u` type family (`isTypeOrMotiveFormer P = true`) directly to `body` under `.erased :: locals`,
+       never evaluating or allocating `proofTerm`! -/
+theorem computational_erasure_sound
+    (fuel : Nat) (env : KEnv) (fnTable : List CompiledFnEntry) (outFuncs : Array AnfFunDecl)
+    (nextVar : AnfVar) (nextSynth : Nat)
+    (locals : List LocalBind) (fvars : List (KName × Binding))
+    (α r β f h x a mot minor b eqPf proofVal body : KExpr) (nm : KName) :
+    let st : EraseSt := { env, fnTable, outFuncs, nextVar, nextSynth }
+    (EraseM.lowerExprCps (fuel + 2) locals fvars
+      (KExpr.mkApps (.const (KName.mkStr2 "Quot" "mk") []) [α, r, x])
+      (fun atOut => pure (.ret atOut))).run st =
+    (EraseM.lowerExprCps fuel locals fvars x
+      (fun atOut => pure (.ret atOut))).run st ∧
+    (EraseM.lowerExprCps (fuel + 2) locals fvars
+      (KExpr.mkApps (.const (KName.mkStr2 "Quot" "lift") []) [α, r, β, f, h, x])
+      (fun atOut => pure (.ret atOut))).run st =
+    (EraseM.lowerExprCps fuel locals fvars (betaApps f [x])
+      (fun atOut => pure (.ret atOut))).run st ∧
+    (EraseM.lowerExprCps (fuel + 2) locals fvars
+      (KExpr.mkApps (.const (KName.mkStr2 "Eq" "rec") []) [α, a, mot, minor, b, eqPf])
+      (fun atOut => pure (.ret atOut))).run st =
+    (EraseM.lowerExprCps fuel locals fvars minor
+      (fun atOut => pure (.ret atOut))).run st ∧
+    (EraseM.lowerExprCps (fuel + 2) locals fvars
+      (.letE nm (.sort .zero) proofVal body)
+      (fun atOut => pure (.ret atOut))).run st =
+    (EraseM.lowerExprCps (fuel + 1) (.erased :: locals) fvars body
+      (fun atOut => pure (.ret atOut))).run st := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> witness_refl
 
 /-! ## Full Kernel Feature End-to-End Witnesses (`Acc.rec` `WellFounded.fix`, `Quot.lift`, Proof-Gated `@[csimp]`) & `#tooth` Refusals -/
 
@@ -34,7 +78,7 @@ theorem fullCalculusSampleEnv_end_to_end_eval_22 :
          | _ => false
        pureOk && rcOk && ssaWf && ssaOk
      | _, _ => false) = true := by
-  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  simp only [evalModule_eq_indexed, checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 namespace StateLoop
@@ -97,7 +141,7 @@ theorem kernel_state_loop_unboxed :
       | some (.returned x _ _) => x == tagScalar 47
       | _ => false)
     | _, _, _ => false) = true := by
-  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  simp only [evalModule_eq_indexed, checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 end StateLoop
@@ -181,7 +225,7 @@ theorem nonTailCasesInlineJp_witness :
          | _ => false
        singleProc && pureOk && rcOk && ssaOk
      | _, _ => false) = true := by
-  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  simp only [evalModule_eq_indexed, checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 /-- 5-constructor boxed inductive match exercising single-header-load binary-search tag dispatch
@@ -223,7 +267,7 @@ theorem singleHeaderLoad_fiveCtor_witness :
        | _ => false
      checkModuleWf m && hdrLoads == 1 && tables.length == 1 &&
        evalTag 0 100 && evalTag 1 200 && evalTag 2 300 && evalTag 3 400 && evalTag 4 500) = true := by
-  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  simp only [evalModule_eq_indexed, checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 end Sinter.Frontend

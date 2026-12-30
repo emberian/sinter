@@ -24,6 +24,19 @@ private def chain (blocks : Nat) (bad : Bool) : SinterFunc := Id.run do
   return SinterFunc.ofSlots "chain" 0 .i64 types rows body #[]
 
 def main (args : List String) : IO Unit := do
+  -- A self-edge can change order and multiplicity with an unchanged
+  -- set of bits. The public solver has to retain the exact fuel semantics.
+  let ps := #[[],[1,0]]
+  let ds : Dom.Rows := #[[0,63,64,65535],[64]]
+  let seed : Dom.Rows := #[ds[0]!,[64,63,65535,0]]
+  for fuel in [0,1,2,4] do
+    let ref := domFixLoopSpec 2 ps ds fuel #[[],[]] seed
+    unless domFixLoop 2 ps ds fuel #[[],[]] seed == ref do
+      throw (IO.userError "ordered cycle changed")
+    for w in [0,1,2,1024] do
+      let a := Dom.masks w
+      let packed := a.solve 2 ps (a.pack ds) fuel (a.pack #[[],[]]) (a.pack seed)
+      unless packed = a.pack ref do throw (IO.userError "cycle masks differ")
   for n in [20,40] do
     let f := chain n false
     let start ← IO.monoNanosNow

@@ -789,7 +789,7 @@ def emitFpSimdArm64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (i
 /-- X13 = (idx + zeroExtend(disp)) & view.mask, X15 = view.base.
     ADD reads the allocated source directly, including for the large
     displacement case where X14 holds the materialized constant. -/
-private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
+def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
     Encoding :=
   let vOff := 32 * vid.toNat
   let (pre, src) := gprInput plan idx x13
@@ -800,7 +800,7 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
   pre ++ sum ++ Encoding.word (encLdr64UOff x14 x19 (vOff + 8)) ++
   Encoding.word (encAndReg true x13 x13 x14) ++ Encoding.word (encLdr64UOff x15 x19 vOff)
 
-private def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding :=
+def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding :=
   emitSliceAddress p v i d ++ encMovImm64 x14 0xfffffffffffffff8 ++
     Encoding.word (encAndReg true x13 x13 x14) ++ Encoding.word (encAddReg true x13 x15 x13)
 
@@ -1446,9 +1446,10 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
   let nf := m.funcs.size
   let start := seed.funcs.size
   guard (decoded.size + start == nf)
-  let mut cursor := seed.buf.size
-  let mut revChunks : List (List UInt8) := []
-  let mut fixes : Array Fixup := #[]
+  -- Reserve one buffer including the prefix. Writers record fixup PCs
+  -- directly in module coordinates, including table displacements.
+  let capacity := decoded.foldl (fun n d => n + d.blocks.foldl (fun k b => k + 16 * b.size) 32) seed.buf.size
+  let mut buf := (CodeBuf.empty capacity).put seed.buf.bytes
   let mut obs := seed.buf.obs
   let mut funcs := seed.funcs
   let mut targets := seed.targets
@@ -1459,53 +1460,47 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
       | some ready => pure ready
       | none => do pure (prepare fn (← decoded[fi-start]?) heap)
     guard (entryValid p.plan (entryFormals fn))
-    let entry := cursor
+    let entry := buf.size
     if let some (i,bytes) := port then
       if i == fi then
         targets := targets.push entry
         funcs := funcs.push ⟨p.plan,entry,#[]⟩
         blocks := blocks.push #[]
-        let (c,rev,fs) := CodeBuf.appendChunk bytes cursor revChunks fixes
-        cursor := c; revChunks := rev; fixes := fs
+        buf := bytes.write buf
         continue
     if heap then
-      let (c', r', f') := CodeBuf.appendChunk (heapEntryFor fn.arity) cursor revChunks fixes
-      cursor := c'; revChunks := r'; fixes := f'
-    targets := targets.push cursor
+      buf := (heapEntryFor fn.arity).write buf
+    targets := targets.push buf.size
     if p.info.delayed.isNone then
-      let (c1, r1, f1) := CodeBuf.appendChunk p.setup cursor revChunks fixes
-      let (c2, r2, f2) := CodeBuf.appendChunk (incoming fn p.plan heap p.usesTable p.hasCalls) c1 r1 f1
-      cursor := c2; revChunks := r2; fixes := f2
+      buf := p.setup.write buf
+      buf := (incoming fn p.plan heap p.usesTable p.hasCalls).write buf
     let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
     let mut points := p.plan.liveAtObs
     let mut offsets := Array.emptyWithCapacity p.blocks.size
     for bi in List.range p.blocks.size do
       let slots ← p.blocks[bi]?
-      offsets := offsets.push cursor
+      offsets := offsets.push buf.size
       for k in List.range (slots.size - 1) do
         let sl ← slots[k]?
         if let .observePt id _ := sl then
-          guard (bi < 65536 && cursor < 4294967296)
+          guard (bi < 65536 && buf.size < 4294967296)
           let (_,_,pc,live) :: rest := points | none
-          let row : ObserveEntry := ⟨id, bi.toUInt16, pc, cursor.toUInt32,
+          let row : ObserveEntry := ⟨id, bi.toUInt16, pc, buf.size.toUInt32,
             (live.map fun (r,loc) => (r, physical p.plan loc)).toArray⟩
           obs := obs.push row
           points := rest
         else
-          let bytes ← body cursor sl
-          let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-          cursor := c'; revChunks := r'; fixes := f'
+          let bytes ← body buf.size sl
+          buf := bytes.write buf
       let term ← slots.back?
-      let bytes ← emitTermSlot? fn p.plan #[] offsets cursor term bi p.info heap p.teardown (some fi) p.usesTable p.hasCalls
-      let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-      cursor := c'; revChunks := r'; fixes := f'
+      let bytes ← emitTermSlot? fn p.plan #[] offsets buf.size term bi p.info heap p.teardown (some fi) p.usesTable p.hasCalls
+      buf := bytes.write buf
     -- Known backward destinations are within this function. Inter-function
     -- displacements and all forward fields are checked by resolve.
-    guard (cursor - entry ≤ 134217728)
+    guard (buf.size - entry ≤ 134217728)
     funcs := funcs.push ⟨p.plan, entry, offsets⟩
     blocks := blocks.push offsets
-  let suffix := ByteArray.mk ⟨revChunks.reverse.flatten⟩
-  return ⟨⟨seed.buf.bytes ++ suffix, fixes, obs⟩,funcs,targets,blocks⟩
+  return ⟨{buf with obs},funcs,targets,blocks⟩
 
 private def finishImage (m : SinterModule) (policy : Option FoldPolicy) (img : NativeImage Arm64FuncWitness) : Option (ByteArray × Arm64ModWitness) := do
   let img ← match policy with
@@ -1532,6 +1527,13 @@ def emitProcessArm64 (m : SinterModule) (_wf : checkModuleWf m = true)
 def declTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc) :
     Option (RuntimeTemplate Arm64FuncWitness) := do
   (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (callees := m)).template
+
+/-- One process-port stencil at its original ordinal. -/
+def portTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc)
+    (text : List UInt8) : Option (RuntimeTemplate Arm64FuncWitness) := do
+  guard (fn.name == "mach_process" && fn.arity == 3 && !text.isEmpty && text.length % 4 == 0)
+  let body := text.encode Encoding.one
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (some (0,body)) (callees := m)).template
 
 def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
     Option (RuntimeTemplate Arm64FuncWitness) := do
@@ -1653,7 +1655,7 @@ def emitOrdinary (m : SinterModule) : Option (ByteArray × Arm64ModWitness) := d
   let rows ← measure m ps sizing 134217727
   let fs := witnesses m ps rows
   let l ← layoutArm64 m ⟨fs,#[]⟩
-  return (ByteArray.mk ⟨l.bytes⟩, ⟨fs,l.obsRev.reverse.toArray⟩)
+  return (l.text, ⟨fs,l.obsRev.reverse.toArray⟩)
 
 /-- The executable support test includes representability of every displacement. -/
 def supportedModule (m : SinterModule) := (emitOrdinary m).isSome

@@ -20,7 +20,9 @@ structure Valid (a : Nat) (l : NativeLayout) : Prop where
 private theorem extend {a : Nat} {l : NativeLayout} (h : Valid a l)
     (b : Encoding) (aligned : b.length % a = 0) : Valid a (l.push b) := by
   refine ⟨?_,?_,?_⟩
-  · simp [push,bytes,Encoding.view_length,h.size]
+  · have eq : (l.push b).bytes = l.bytes ++ b.view := b.writes {bytes := l.text}
+    rw [eq,List.length_append,Encoding.view_length]
+    exact congrArg (· + b.length) h.size
   · simp only [push,Nat.add_mod l.cursor b.length,h.align,aligned,Nat.zero_add,Nat.zero_mod]
   · intro e he
     obtain ⟨lt,eq⟩ := h.obs e he
@@ -98,10 +100,10 @@ theorem arm64 {m : SinterModule} {w : Arm64.Arm64ModWitness} {l : NativeLayout}
 
 theorem check {a : Nat} {l : NativeLayout} {layout : Option NativeLayout}
     (h : Valid a l) (out : layout = some l) :
-    checkLayout layout (ByteArray.mk ⟨l.bytes⟩) l.obsRev.reverse.toArray = true := by
+    checkLayout layout l.text l.obsRev.reverse.toArray = true := by
   rw [out]
   simp only [checkLayout, Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,List.toList_toArray]
-  exact ⟨⟨h.size,trivial⟩,decide_eq_true rfl⟩
+  exact ⟨⟨h.size,trivial⟩,trivial⟩
 
 /-- A repeated private entry consumes no extra image bytes. Reconstructing
     the alias at the final PC must yield the complete earlier body. -/
@@ -110,9 +112,9 @@ theorem replay_alias {fn : SinterFunc} {t : Templates} {before after : NativeLay
     (alias : t.entry ≠ before.cursor)
     (ok : layoutPrivate fn t before windows = some after) :
     after.bytes = before.bytes ∧ after.cursor = before.cursor ∧ t.entry < before.cursor ∧
-      ∃ (body : NativeLayout) (chunks : List (List UInt8)),
+      ∃ (body : NativeLayout) (chunks : ByteArray),
         layoutFunc fn t { cursor := t.entry } windows = some body ∧
-        after.obsRev = body.obsRev ++ before.obsRev ∧ body.bytes = chunks.reverse.flatten ∧
+        after.obsRev = body.obsRev ++ before.obsRev ∧ body.text = chunks ∧
         before.bodies.find? (·.entry == t.entry) = some ⟨t.entry,fn.arity,t.offsets,body.obsRev,chunks⟩ := by
   unfold layoutPrivate at ok
   obtain ⟨part,replayed,h⟩ := Option.bind_eq_some_iff.mp ok

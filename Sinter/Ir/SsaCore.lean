@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.Slab
+import Sinter.Ir.RegMask
 
 /-!
 # `SinterSSA`: Flat 16-Byte Slab CFG + Block-Parameter SSA IR (`Sinter.Ir.SinterSsa`)
@@ -23,9 +24,6 @@ set_option autoImplicit false
 namespace Sinter.Ir
 
 open Sinter.Ir.Slab
-
-/-- Virtual SSA register identifier (`0xFFFF` denotes no register). -/
-abbrev VReg := UInt16
 
 def noReg : VReg := 0xFFFF
 
@@ -1548,7 +1546,7 @@ def domForward? (nb : Nat) (preds : Array (List Nat))
   return ins
 
 /-- Gauss-Seidel greatest-fixed-point dominance solver for cyclic CFGs (`~2` passes on natural loops). -/
-def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
+def domFixLoopSpec (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
     Nat → Array (List VReg) → Array (List VReg) → Array (List VReg)
   | 0, domIn, _ => domIn
   | fuel + 1, _, curOut =>
@@ -1564,7 +1562,174 @@ def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VR
               if p < bi then accOut[p]! else curOut[p]!
             let inter := ps.foldl (fun acc p => acc.filter (getOut p).contains) (getOut p0)
             (accIn.push inter, accOut.push (localDefs[bi]! ++ inter))
-    if nOut == curOut then nIn else domFixLoop nb preds localDefs fuel nIn nOut
+    if nOut == curOut then nIn else domFixLoopSpec nb preds localDefs fuel nIn nOut
+
+namespace Dom
+open WfFast
+abbrev Rows := Array (List VReg)
+
+-- The checker observes sets. Clients of computeDomDefsFromSlices also
+-- observe order and multiplicity. Share the traversal and its proof.
+structure Algebra (α : Type) [Inhabited α] where
+  encode : List VReg → α
+  join : α → α → α
+  meet : α → α → α
+  same : Array α → Array α → Bool
+  nil : encode [] = default
+  append : ∀ xs ys, encode (xs ++ ys) = join (encode xs) (encode ys)
+  filter : ∀ xs ys, encode (xs.filter ys.contains) = meet (encode xs) (encode ys)
+  sound : ∀ a b, same a b = true → a = b
+
+namespace Algebra
+variable {α : Type} [Inhabited α] (A : Algebra α)
+
+def pack (a : Rows) := (a.toList.map A.encode).toArray
+
+theorem get (a : Rows) (i : Nat) : (A.pack a)[i]! = A.encode a[i]! := by
+  by_cases h : i < a.size
+  · simp [pack,h]
+  · rw [getElem!_neg a i h,getElem!_neg (A.pack a) i (by simpa [pack] using h)]
+    exact A.nil.symm
+
+def sweep (n : Nat) (ps : Array (List Nat)) (ds old : Array α) :=
+  (List.range n).foldl (init := ((#[] : Array α),(#[] : Array α))) fun (ins,outs) i =>
+    if i == 0 then (ins.push default,outs.push ds[0]!)
+    else match ps[i]! with
+    | [] => (ins.push default,outs.push ds[i]!)
+    | p :: qs =>
+      let read (j : Nat) := if j < i then outs[j]! else old[j]!
+      let shared := qs.foldl (fun s q => A.meet s (read q)) (read p)
+      (ins.push shared,outs.push (A.join ds[i]! shared))
+
+def solve (n : Nat) (ps : Array (List Nat)) (ds : Array α) :
+    Nat → Array α → Array α → Array α
+  | 0, ins, _ => ins
+  | k+1, _, old =>
+    let (ins,outs) := A.sweep n ps ds old
+    if A.same outs old then ins else solve n ps ds k ins outs
+
+private theorem step (n : Nat) (ps : Array (List Nat)) (ds : Array α)
+    (k : Nat) (ins old a b : Array α) (e : A.sweep n ps ds old = (a,b)) :
+    A.solve n ps ds (k+1) ins old = A.solve n ps ds k a b := by
+  rw [solve,e]
+  by_cases h : A.same b old = true
+  · have eq := A.sound _ _ h
+    subst b
+    cases k <;> simp [solve,e,h]
+  · simp [h]
+
+private theorem fold_map {β γ δ : Type} (p : β → γ) (f : β → δ → β)
+    (g : γ → δ → γ) (step : ∀ a i, g (p a) i = p (f a i))
+    (is : List δ) (a : β) :
+    is.foldl g (p a) = p (is.foldl f a) := by
+  induction is generalizing a with
+  | nil => rfl
+  | cons x xs ih => rw [List.foldl_cons,List.foldl_cons,step,ih]
+
+theorem solve_eq (n : Nat) (ps : Array (List Nat)) (ds : Rows)
+    (fuel : Nat) (ins old : Rows) :
+    A.solve n ps (A.pack ds) fuel (A.pack ins) (A.pack old) =
+      A.pack (domFixLoopSpec n ps ds fuel ins old) := by
+  induction fuel generalizing ins old with
+  | zero => rfl
+  | succ k ih =>
+    rw [domFixLoopSpec]
+    generalize he : List.foldl (α := Rows × Rows) _ _ (List.range n) = z
+    obtain ⟨a,b⟩ := z
+    let pair := fun p : Rows × Rows => (A.pack p.1,A.pack p.2)
+    have push (xs : Rows) (rs : List VReg) :
+        A.pack (xs.push rs) = (A.pack xs).push (A.encode rs) := by simp [pack]
+    have e : A.sweep n ps (A.pack ds) (A.pack old) = (A.pack a,A.pack b) := by
+      unfold sweep
+      refine Eq.trans ?_ (congrArg pair he)
+      refine fold_map pair _ _ ?_ (List.range n) (#[],#[])
+      rintro ⟨xs,ys⟩ i
+      simp only [pair,get]
+      split
+      · simp only [push,A.nil]
+      · cases ps[i]! with
+        | nil => simp only [push,A.nil]
+        | cons p qs =>
+          let read := fun q => if q < i then ys[q]! else old[q]!
+          have meet (zs : List VReg) :
+              qs.foldl (fun s q => A.meet s (A.encode (read q))) (A.encode zs) =
+              A.encode (qs.foldl (fun s q => s.filter (read q).contains) zs) := by
+            apply fold_map
+            intro rs q
+            rw [A.filter]
+          simp only [push,A.append,← apply_ite A.encode]
+          exact Prod.ext
+            (congrArg ((A.pack xs).push ·) (meet (read p)))
+            (congrArg (fun t => (A.pack ys).push (A.join (A.encode ds[i]!) t)) (meet (read p)))
+    rw [A.step _ _ _ _ _ _ _ _ e,ih]
+    dsimp only
+    split
+    next h =>
+      have same := beq_iff_eq.mp h
+      subst b
+      cases k with
+      | zero => rfl
+      | succ k => rw [domFixLoopSpec,he]; simp
+    · rfl
+end Algebra
+
+def masks (w : Nat) : Algebra (RegMask w) where
+  encode := bits w
+  join := union
+  meet := inter
+  same a b := decide (a = b)
+  nil := rfl
+  append := bits_append w
+  filter := bits_filter w
+  sound _ _ h := of_decide_eq_true h
+
+-- Only the first predecessor supplies the order. Materialize its
+-- filtered subsequence on demand, preserving repeated occurrences.
+private structure Ordered (w : Nat) where
+  mask : RegMask w
+  order : Thunk (List VReg)
+  exactMask : mask = bits w order.get
+
+private def ordered (w : Nat) (xs : List VReg) : Ordered w := ⟨bits w xs,Thunk.mk fun _ => xs,rfl⟩
+private instance (w : Nat) : Inhabited (Ordered w) := ⟨ordered w []⟩
+
+private def lists (w : Nat) : Algebra (Ordered w) where
+  encode := ordered w
+  join a b := ⟨union a.mask b.mask,Thunk.mk fun _ => a.order.get ++ b.order.get, by
+    change _ = bits w (_ ++ _)
+    rw [bits_append,a.exactMask,b.exactMask]⟩
+  meet a b := ⟨inter a.mask b.mask,Thunk.mk fun _ => a.order.get.filter (has b.mask), by
+    change _ = bits w (a.order.get.filter (has b.mask))
+    rw [a.exactMask,b.exactMask,has_bits,bits_filter]⟩
+  -- A cycle can keep changing multiplicities after all masks stabilize.
+  -- The ordered projection must honor the remaining specification fuel.
+  same _ _ := false
+  nil := rfl
+  append _ _ := by simp only [ordered,bits_append]; rfl
+  filter _ _ := by simp only [ordered,bits_filter,has_bits]; rfl
+  sound _ _ h := Bool.false_ne_true h |>.elim
+
+def orderedSolve (w n : Nat) (ps : Array (List Nat)) (ds : Rows) (fuel : Nat) (ins outs : Rows) : Rows :=
+  let A := lists w
+  ((A.solve n ps (A.pack ds) fuel (A.pack ins) (A.pack outs)).toList.map (·.order.get)).toArray
+
+theorem orderedSolve_eq (w n : Nat) (ps : Array (List Nat)) (ds : Rows) (fuel : Nat) (ins outs : Rows) :
+    orderedSolve w n ps ds fuel ins outs = domFixLoopSpec n ps ds fuel ins outs := by
+  simp only [orderedSolve,Algebra.solve_eq]
+  simp [Algebra.pack,lists,ordered,Function.comp_def,Thunk.get]
+
+end Dom
+
+def domFixLoop (n : Nat) (ps : Array (List Nat)) (ds : Dom.Rows)
+    (fuel : Nat) (ins outs : Dom.Rows) : Dom.Rows :=
+  let width := fun (rows : Dom.Rows) => rows.toList.foldl
+    (fun a xs => xs.foldl (fun b r => max b (r.toNat / 64 + 1)) a) 0
+  Dom.orderedSolve (max (width ds) (width outs)) n ps ds fuel ins outs
+
+theorem domFixLoop_eq (n : Nat) (ps : Array (List Nat)) (ds : Dom.Rows)
+    (fuel : Nat) (ins outs : Dom.Rows) :
+    domFixLoop n ps ds fuel ins outs = domFixLoopSpec n ps ds fuel ins outs :=
+  Dom.orderedSolve_eq ..
 
 /-- Compute dominating non-token definitions `domIn[b]` available at entry of each block `b`
     using pre-decoded `bSlices` + 1-pass DAG fast-path / Gauss-Seidel loop convergence. -/

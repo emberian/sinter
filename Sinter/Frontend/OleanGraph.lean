@@ -1175,6 +1175,22 @@ private def readRuleTag (r : OleanRegion) (fuel : Nat) (p : UInt64) :
   if inlineFlag > 1 then throw (.unexpectedTag item.off inlineFlag "Sinter inline flag")
   return some ⟨name,head,phase,inlineFlag == 1⟩
 
+/-- Init's bootstrap string stubs are used by Format before the full
+    string library is available. Follow their Lean implementations as
+    operational edges so demand loading and the usual telescope check
+    apply. Never erase an opaque stub's Inhabited placeholder. -/
+private def stringImplementation? (n : KName) (sym : String) : Option KName := do
+  let .str (.str (.str .anonymous "String") "Internal") method := n | none
+  match method, sym with
+  | "pushn", "lean_string_pushn" | "posOf", "lean_string_posof"
+  | "offsetOfPos", "lean_string_offsetofpos" | "isEmpty", "lean_string_isempty"
+  | "intercalate", "lean_string_intercalate" | "foldl", "lean_string_foldl" =>
+    return .mkStr3 "String" "Internal" (method ++ "Impl")
+  | "next", "lean_string_utf8_next" | "extract", "lean_string_utf8_extract"
+  | "atEnd", "lean_string_utf8_at_end" | "get", "lean_string_utf8_get" =>
+    return .str (.mkStr3 "String" "Pos" "Raw") method
+  | _, _ => none
+
 private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
     OleanM (List (KName × String) × List KCsimpRule × List (KName × KName) × List RuleTag) := do
   let extPairs ← liftOlean (r.readArray entriesArrPtr)
@@ -1196,6 +1212,9 @@ private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr
       impl := impl ++ (← decodeOverrides r maxFuel (← items ()) [])
     else if ruleExtension nm then
       tags := tags ++ (← (← items ()).filterMapM (readRuleTag r maxFuel))
+  for (n,sym) in externs do
+    if let some target := stringImplementation? n sym then
+      unless impl.any (·.1 == n) do impl := (n,target) :: impl
   return (externs,rules,impl,tags)
 
 private def insertCtorByCidx (c : KCtorVal) : List KCtorVal → List KCtorVal
@@ -2067,7 +2086,11 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     let proofs := files.foldl (init := (.small [] : Names)) fun ps f =>
       let ps := f.csimps.foldl (fun ps r => ps.insert r.proofThm ()) ps
       f.tags.foldl (fun ps t => ps.insert t.name ()) ps
-    let (next,selected) ← checked "input cone" (visitCone idx (some proofs) idx.budget ready files)
+    -- Explicit private inputs expose rewrites whose witnesses can use
+    -- other theorems (e.g. Bool.and_eq_internalAnd uses funext).
+    -- A signature-only dependency looks like an axiom to the verifier.
+    let demand := if required.isEmpty then some proofs else none
+    let (next,selected) ← checked "input cone" (visitCone idx demand idx.budget ready files)
     files := selected
     q := next
     if round == 0 && files.size == sources.size && idx.imported.isEmpty && required.isEmpty then

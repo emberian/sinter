@@ -122,7 +122,15 @@ theorem dynamicPapDispatch_eval_sound :
      pure1 && pure0 && rcCheck 1 140 && rcCheck 0 210 && wfOk && arityOk && hasApply &&
        ssaCheck 1 140 && ssaCheck 0 210) = true := by
   dsimp only
-  rw [dynamicPapWf, Bool.and_eq_true]
+  have ready : Sinter.Runtime.ready dynamicPapSsaMod.funcs.toList = true := by
+    apply List.all_eq_true.mpr
+    intro f hf
+    have w := List.all_eq_true.mp (Bool.and_eq_true_iff.mp dynamicPapWf).2 f hf
+    change f.decodeAllSlots.isSome = true
+    cases h : f.decodeAllSlots with
+    | some => rfl
+    | none => simp [checkFuncWf,checkFuncSlices,← SinterFunc.blockSlices_eq_windows,SinterFunc.blockSlicesList,h,SinterFunc.slicesList] at w
+  rw [dynamicPapWf, Sinter.Runtime.eval_ready _ _ ready, Bool.and_eq_true]
   refine ⟨?_, by as_aux_lemma => decide +kernel⟩
   rw [Bool.and_eq_true]
   exact ⟨by as_aux_lemma => decide +kernel, by as_aux_lemma => decide +kernel⟩

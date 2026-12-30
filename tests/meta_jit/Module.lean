@@ -1,0 +1,13 @@
+import Checker
+
+-- A chain of implications x₀ → x₁ → ... → x₂₁.
+-- Exactly one model per possible length of the leading run of zeros.
+#models chainModels : 22 [
+  (2,1), (4,2), (8,4), (16,8), (32,16), (64,32), (128,64),
+  (256,128), (512,256), (1024,512), (2048,1024), (4096,2048),
+  (8192,4096), (16384,8192), (32768,16384), (65536,32768),
+  (131072,65536), (262144,131072), (524288,262144),
+  (1048576,524288), (2097152,1048576)
+] = 23
+
+theorem chainCount : chainModels = 23 := rfl

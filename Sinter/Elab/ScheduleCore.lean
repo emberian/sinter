@@ -1,18 +1,18 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.OleanPlugin
-import Sinter.Perceus.CheckPerceusSim
-import Sinter.Perceus.LowerSsaSim
+import Sinter.Perceus.RcSound
+import Sinter.Perceus.Scalar
 import Sinter.Runtime.Allocator
 
 /-! A closed instruction set for interactive compilation. All passes consume the actual
 output of the preceding pass. The witnesses here cover ANF behavior, RC simulation,
 SSA rewrite semantics and native layout. A general CFG simulation still requires
-the invariant of `LowerSsaSim.Certified`. -/
+the invariant of `Scalar.Certified`. -/
 
 set_option autoImplicit false
 namespace Sinter.Elab
 open Sinter.Ir Sinter.Perceus Sinter.Frontend Sinter.Backend Sinter.Cert
-open Sinter.Perceus.CheckPerceusSim
+open Sinter.Perceus.RcSound
 
 /-- Two-way, fuel-independent agreement, including functions returned as values. -/
 def Equivalent (a b : AnfModule) : Prop :=
@@ -382,14 +382,14 @@ theorem runCertifiedSchedule_sound {ops : List ScheduleStep} {out : Output src}
     (checkNativeModuleArm64_sound _ _ _ out.image.aok).2.2.2.2.2.2.1⟩
   intro n xs v run
   obtain ⟨_,ev⟩ := (out.image.same xs v).mp ⟨n,run⟩
-  exact checkPerceusModule_sound out.image.checked ev
+  exact RcSound.sound out.image.checked ev
 
 /-- A CFG invariant for the actual lowering discharges the remaining
 ANF-to-SSA obligation, once for every scheduled region pass. -/
 theorem runCertifiedSchedule_scalar {ops : List ScheduleStep} {out : Output src}
     (ok : runCertifiedSchedule src ops = .ok out)
-    {I : LowerSsaSim.Invariant} {budget fuel : Nat} {v : UInt64}
-    (cfg : LowerSsaSim.Certified out.image.anf
+    {I : Scalar.Invariant} {budget fuel : Nat} {v : UInt64}
+    (cfg : Scalar.Certified out.image.anf
       (lowerChecked out.image.anf out.image.rc out.image.tmc) I budget)
     (xs : List UInt64) (small : ∀ x ∈ xs, x.toNat < 2^63)
     (ev : evalPureModule fuel src (xs.map PureVal.scalar) = some (.scalar v)) :
@@ -399,7 +399,7 @@ theorem runCertifiedSchedule_scalar {ops : List ScheduleStep} {out : Output src}
   refine ⟨n * budget, ?_⟩
   intro k hk
   rw [(runCertifiedSchedule_sound ok).2.2.2.1]
-  exact LowerSsaSim.anf_to_machssa_cfg_simulates cfg xs small run hk
+  exact Scalar.Certified.run cfg xs small run hk
 
 def scalarExample : AnfModule :=
   ⟨[{name := "twice", params := [(0,.owned)],
@@ -415,7 +415,7 @@ theorem runCertifiedSchedule_inhabited :
      | .ok p =>
        p.image.x.size > 0 && p.image.a.size > 0 &&
        evalPureModule 16 scalarExample [.scalar 21] == some (.scalar 42) &&
-       LowerSsaSim.returnedWord (evalModule 32 p.image.ir [tagScalar 21] #[]) == some (tagScalar 42)
+       Scalar.Checks.returnedWord (evalModule 32 p.image.ir [tagScalar 21] #[]) == some (tagScalar 42)
      | .error _ => false) = true := by decide +kernel
 
 /-! #tooth. Same one-field update, with an extra live outer box in the mutant. -/

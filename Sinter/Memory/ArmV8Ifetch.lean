@@ -137,13 +137,14 @@ theorem Consistent.cacheOrder (h : a.Consistent) (u : a.cache i) (v : a.cache j)
     exact False.elim (h.external _ (.tail p (.inr e)))
 
 /-- An ObservePt patch on one line. The receiving core tests the published
-flag and passes through an ISB. Branch prediction alone is insufficient. -/
+flag and passes through an ISB. Branch prediction alone is insufficient.
+The second DSB orders publication directly. A writer-side ISB is optional
+when the writer is not itself resuming the modified code. -/
 structure HotSplice (a : FetchExec E) (patch target : E) where
   dc : E
   first : E
   ic : E
   second : E
-  writerSync : E
   pub : E
   load : E
   readerSync : E
@@ -153,7 +154,6 @@ structure HotSplice (a : FetchExec E) (patch target : E) where
   barrier1 : a.g.isK .dsb first
   invalidate : a.g.isK .ic ic
   barrier2 : a.g.isK .dsb second
-  sync1 : a.g.isK .isb writerSync
   release : a.g.L pub
   acquire : a.g.A load
   sync2 : a.g.isK .isb readerSync
@@ -163,8 +163,7 @@ structure HotSplice (a : FetchExec E) (patch target : E) where
   p2 : a.g.po dc first
   p3 : a.g.po first ic
   p4 : a.g.po ic second
-  p5 : a.g.po second writerSync
-  p6 : a.g.po writerSync pub
+  p5 : a.g.po second pub
   observed : a.g.rfe pub load
   testFlag : a.g.ctrl load readerSync
   resumed : a.fpo readerSync target
@@ -179,7 +178,7 @@ theorem HotSplice.sequence (h : a.Consistent) (s : a.HotSplice i j) : a.iseq i s
 
 theorem HotSplice.resumption (s : a.HotSplice i j) : a.ob (.exec s.ic) (.IFetch j) := by
   have p := dsbEdge (a := a) s.p4 (.inr s.barrier2)
-  have q := dsbEdge (a := a) (po_trans s.p5 s.p6) (.inl s.barrier2)
+  have q := dsbEdge (a := a) s.p5 (.inl s.barrier2)
   have r : a.execute s.pub s.load := .inl (.inl (.inl (.inl (.inl (.inl s.observed)))))
   have t : a.dob s.load s.readerSync := .inl (.inl (.inr ⟨_,.inl s.testFlag,rfl,s.sync2⟩))
   have u : a.execute s.load s.readerSync := .inl (.inl (.inl (.inr t)))

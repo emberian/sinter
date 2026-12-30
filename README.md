@@ -116,14 +116,49 @@ input, `.text` or `__TEXT,__text`. For sectionless ELF the single executable
 load segment supplies the bytes. Containers determine the architecture.
 Raw data defaults to x86-64. Arm64 windows require four-byte alignment.
 
-The window must match one complete Isle tile, including its register
-bindings and branch displacement. The catalogue covers 16 x86-64 and
+For `--roundtrip`, the window must match one complete Isle tile, including
+its register bindings and branch displacement. The catalogue covers 16 x86-64 and
 18 Arm64 forms. It includes heap and indexed transfers, Arm64 pairs,
 flag branches and selects, and division or remainder by three. Arm64
 reciprocal division requires an unsigned input below 2³². The command
 prints assembly and the recovered `SRegion`. With `--roundtrip` it also
 recompiles the recovered expression DAG, checks every byte and lifts
 the result again. Unknown instructions and trailing bytes fail the lift.
+
+### Decompile an integer leaf function
+
+```sh
+sinterc lift 4885ff7407b801000000eb05b802000000c3 --arch x86_64
+sinterc decompile 4000f8b6200080d2c0035fd6 --arch arm64
+sinterc decompile '2f10000000000000 3700000010270000 9500000000000000' --arch sbpf
+```
+
+Use `lift` to inspect the structured region and `decompile` to write
+a pure Lean definition named `recovered`. For a complete function, include
+the return and every branch destination. Without `--roundtrip`, lift tries
+the Isle catalogue first and then the function decoder. The latter
+accepts a subset of integer instructions. A native flag branch requires
+an adjacent supported producer. Indirect jumps, calls and jumps into
+a fused pair are rejected. Raw sBPF is v3 and uses eight-byte slots.
+For sBPF ELF files, the loader relocates the image and starts at its
+entry unless an explicit text offset is given.
+
+The signature lists live physical inputs in register number order.
+Memory operands use byte indices in a Sinter `ArenaView`. A read-only
+sBPF input using all four aligned 64-bit fields at r1 can instead take
+a `PoolState`. The field names describe that schema. Stores return the
+updated view together with the result. A failed division or exhausted
+loop budget returns `none`. A self loop consumes one fuel per iteration
+and a dispatcher consumes one per block. For VM faults and compute
+units, use `Sinter.MegaGhidra.Sbpf.execute` with the decoded program's
+configuration, slot count and `fragments` table.
+
+`Oracle.agrees_sound` checks a reified specification by comparing
+normalized regions. `Oracle.differential` and `Oracle.invariant` accept Lean
+functions. A successful finite run reports its sample count. See
+`tests/megaghidra.lean` for an example that prints a refuting byte vector
+and source PCs, and `tests/run_megaghidra_lift_gate.sh` for proofs over
+the emitted Lean.
 
 ### Compile a batch in one process
 
@@ -287,7 +322,7 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
    │    │  • Masked power-of-two spatial SFI (ArenaView) + capability-gated r11/x16 Perceus heap
    │    │  • Towers Skew composition, ObservePt bounded-slack side-tables & cross-ISA MVAT continuation
    │    ▼
-   ├── WebAssembly 2.0 + simd128 + return_call Frontend & Output Backend (Wasm, WasmCfgSim, WasmEmit)
+   ├── WebAssembly 2.0 + simd128 + return_call Frontend & Output Backend (Wasm, WasmEmit)
    ├── Proof-Carrying Splices: sBPFv3 BabyBear F_{p^5} & PCLMULQDQ/PMULL SL_2(GF(2^128)) (Sinter/Splice/*)
    └── Multi-Vat Capability Engine + SPIR-V 1.6 Scoped Atomics/Subgroups + Vulkan 1.3 DRF Memory Model
         │
@@ -299,8 +334,8 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 | Subsystem | Modules & Primary Mechanized Theorems |
 |---|---|
 | **Environment audit** | `Sinter/EnvAudit.lean` audits declarations, `@[csimp]`s and theorem premises. |
-| **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanCursor,OleanGraph,OleanLower,OleanPlugin,KernelAst,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
-| **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,CheckPerceusSim,RcSound,LowerSsaSim}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
+| **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanCursor,OleanGraph,OleanLower,OleanPlugin,KernelAst,BuiltinTable,World,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
+| **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Core/{BidirFlow,IntrinsicTable}.lean`, `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,RcSound,Scalar}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `RcSound.sound`, `Scalar.Certified.run`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
 | **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,AllocatorProofs,IncineratorOps,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` and `Sinter/Cert/Satb.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
 | **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{CodeBuf,SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,Elf64IsaProofs,MachO64Host,WasmBinary}.lean`, `Sinter/Isa/{FloatSimd,FloatSimdProofs}.lean`, `Sinter/Cert/{RegAlloc,EmitCorrect,IsaSimulation,ArmMoves,X86Moves,AtomicIsa,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
 | **Proof-Carrying Splices (`sBPFv3` & Dual-ISA `PMULL`)** | `Sinter/Splice/{Contract,SbpfBackend,BabyBearSplice}.lean` (`checkSpliceWeave_sound`, `ext5Mul_splice_refines_spec` & `ext5Mul_cert` for all canonical `a, b < 2013265921` in `F_{p}[X]/(X^5 - 3)`), `Sinter/Splice/{NativeContract,GF128,Field,EulerContinuant,EulerNative}.lean` (`weaveNativeSplice_sound`, `Field.nonzero_unit`, `dagAuth_eq`, `hot_splice`, 44-insn `PCLMULQDQ`/`PMULL` `SL_2(GF(2^128))` kernels) |
@@ -383,6 +418,62 @@ def twice (n : Nat) : Nat := n + n
 #sinter_asm twice
 #sinter_eval_native twice 21
 ```
+
+### Inspecting compiled declarations and enforcing contracts
+
+`inspect` takes the same input cone and entry names as `compile-olean`. With
+no entries it discovers definitions in the last input. It prints a single
+`sinter.inspect.v1` object after replaying both native certificates and
+leaves the output directory untouched.
+
+```sh
+lake build sinterc Sinter.Elab.Contracts
+mkdir -p build
+lake env lean -o build/probe.olean tests/GlassBoxFixture.lean
+.lake/build/bin/sinterc inspect "$(lake env lean --print-libdir)/Init/Prelude.olean" \
+  build/probe.olean --entry Probe.cold --entry Probe.mirror --json
+```
+
+* `functions` contains one row per lowered ANF declaration. `support`
+  covers linked runtime and generated helpers that have only SSA.
+  `sites` records residual managed ANF bindings and call boundaries, with
+  nested arms and joins. `allocations` includes conditional reuse and
+  copy-on-write sites. These are static opportunities for allocation.
+* `creditVec.paths` tracks the nine size classes from 16 through 4096
+  bytes before RC insertion. A deficit counts spends without prior
+  matching credit. A surplus counts unused credits. The summary takes
+  maximum deficits and minimum surpluses. Each join body starts at zero.
+  `complete: false` flags unknown costs or oversize objects.
+* `loops` groups dominator back edges by header. Observation IDs connect
+  native loops to their source when available. Each row includes peak
+  live SSA value count, vector slots (including 128-bit loads and stores),
+  and per-ISA code size, spilled values and distinct spill slots.
+  Folded functions share their physical range. Loop sizes cover the
+  blocks of the natural loop, including nested loops.
+* On standalone `compile-olean` or `inspect`, pass `--enforce-zero-alloc`,
+  `--enforce-fip` or `--enforce-no-pap` with comma-separated declaration
+  names. Missing names fail the job. To persist a contract in the input
+  file, import `Sinter.Elab.Contracts` and tag the definition with
+  `@[sinter_zero_alloc]`, `@[sinter_fip]` or `@[sinter_no_pap]`. The short
+  spellings `@[zero_alloc]`, `@[fip]` and `@[no_pap]` work too.
+  Zero allocation preserves the Perceus reference heap's fresh counter
+  with unrestricted arguments. Opaque calls and reuse with a possible
+  shared fallback fail this check. FIP assumes unique supply of owned
+  inputs and checks every slab prefix. The closure check rejects residual
+  PAP construction and indirect application in the selected declaration.
+
+### Scheduling a word map
+
+Import `Sinter.Foundry.ExoNative`. In `Sinter.Foundry.ExoSchedule`,
+`simd (scalarKernel .xor)` splits a counted source loop by two and packs
+pairs with `v128Xor`. `Morphism.thenDo` composes partial schedules and
+`schedule_sound` preserves the entire `evalRegion` result, including fuel.
+The counted form supports 64-bit XOR, AND and OR, private operand slices
+and independent views. The native adapter accepts a unary key, a word
+count and a valid nonwrapping arena. It emits a scalar tail for the
+remaining words. See [the source kernel and proofs](tests/GlassBoxExo.lean)
+and run `tests/run_glassbox_exo_gate.sh` on Linux x86-64 for differential
+tests and the native benchmark.
 
 ---
 

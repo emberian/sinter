@@ -18,39 +18,6 @@ elab "witness_refl" : tactic => Lean.Elab.Tactic.liftMetaTactic fun g => g.withC
   g.assign (← Lean.Meta.mkEqRefl rhs)
   return []
 
-set_option maxRecDepth 131072
-set_option maxHeartbeats 6400000
-
-theorem allocatorRuntime_wf (tail : List SinterFunc) :
-    allocatorRuntime.toList.all (WfFast.check (allocatorRuntime.toList ++ tail)) = true := by
-  iterate 30
-    refine checkParts _ _ 1 (by as_aux_lemma => witness_refl) ?_
-  witness_refl
-
-private theorem bigNat_wf (tail : List SinterFunc) :
-    BigNat.SSA.funcs.toList.all (WfFast.check (runtimeFuncs.toList ++ tail)) = true := by
-  iterate 45
-    refine checkParts _ _ 1 (by as_aux_lemma => witness_refl) ?_
-  witness_refl
-
-private theorem packed_wf (tail : List SinterFunc) :
-    Packed.funcs.toList.all (WfFast.check (runtimeFuncs.toList ++ tail)) = true := by
-  iterate 19
-    refine checkParts _ _ 1 (by as_aux_lemma => witness_refl) ?_
-  witness_refl
-
-theorem runtimeFuncs_wf (tail : List SinterFunc) :
-    runtimeFuncs.toList.all (WfFast.check (runtimeFuncs.toList ++ tail)) = true := by
-  have eq : runtimeFuncs.toList =
-      allocatorRuntime.toList ++ BigNat.SSA.funcs.toList ++ Packed.funcs.toList := by
-    simp only [runtimeFuncs, Array.toList_append]
-  have head : allocatorRuntime.toList.all (WfFast.check (runtimeFuncs.toList ++ tail)) = true := by
-    rw [eq, List.append_assoc, List.append_assoc]
-    exact allocatorRuntime_wf _
-  conv => lhs; arg 1; rw [eq]
-  rw [List.all_append, List.all_append, head, bigNat_wf, packed_wf]
-  rfl
-
 def checkSuffix (n : Nat) (m : SinterModule) : Bool :=
   m.entryFunc.toNat < m.funcs.size && (m.funcs.toList.drop n).all (WfFast.check m.funcs.toList)
 

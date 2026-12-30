@@ -234,10 +234,13 @@ cone=(
   --private-olean "$p"/Init/Data/List/FinRange.olean
   --private-olean "$p"/Init/Data/List/OfFn.olean
   --private-olean "$p"/Init/Data/Fin/Fold.olean
-  # Reference the executable sort directly. The specification expands
-  # through well-founded recursion during compiler erasure.
-  --private-olean "$p"/Init/Data/List/Sort/Basic.olean
-  --private-olean "$p"/Init/Data/List/Sort/Impl.olean
+  # Use the public sort modules and the executable mergeSortTR₂
+  # implementation directly. The private merge rewrite requires choice.
+  "$p"/Init/Data/List/Sort/Basic.olean
+  "$p"/Init/Data/List/Sort/Impl.olean
+  --private-olean "$p"/Init/Data/Fin/Basic.olean
+  --private-olean "$p"/Init/Data/Vector/Basic.olean
+  --private-olean "$p"/Init/Data/Array/QSort/Basic.olean
   --private-olean "$p"/Std/Data/HashSet/Basic.olean
   --private-olean "$p"/Std/Data/TreeSet/Basic.olean
   --private-olean "$p"/Std/Data/TreeMap/Basic.olean

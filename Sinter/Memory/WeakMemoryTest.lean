@@ -425,9 +425,9 @@ theorem splice_consistent (v : Variant) : IfetchConsistent (splice v) := by
     · exact splice_sync v
 
 def synchronized : (splice 0).HotSplice 1 10 :=
-  ⟨2,3,4,5,6,7,8,9,rfl,rfl,rfl,rfl,rfl,rfl,rfl,⟨rfl,.inl rfl⟩,
+  ⟨2,3,4,5,7,8,9,rfl,rfl,rfl,rfl,rfl,rfl,⟨rfl,.inl rfl⟩,
     ⟨rfl,.inl rfl⟩,rfl,rfl,rfl,⟨rfl,by decide⟩,⟨rfl,by decide⟩,⟨rfl,by decide⟩,
-    ⟨rfl,by decide⟩,⟨rfl,by decide⟩,⟨rfl,by decide⟩,
+    ⟨rfl,by decide⟩,⟨rfl,by decide⟩,
     ⟨⟨128,⟨rfl,by constructor <;> decide⟩,rfl⟩,by intro e; cases e⟩,rfl,⟨rfl,by decide⟩⟩
 
 theorem fresh_splice : IfetchConsistent (splice 0) ∧ (splice 0).irf 1 10 ∧

@@ -321,6 +321,52 @@ def gather (workers : Nat) (f : α → β) (xs : List α) :
   let join ← launch f (chunks workers xs)
   let r ← join
   return ⟨r.val,r.property.trans (chunkedGather_eq_map workers f xs)⟩
+
+/-- Launch every chunk before forcing any result. Task.spawn has a pure
+kernel body, so the standalone process runtime can use the same map even
+without a thread scheduler. The host runs dedicated Lean tasks. -/
+def taskMap (workers : Nat) (f : α → β) (xs : List α) : List β :=
+  if workers ≤ 1 then xs.map f else
+  let tasks := (chunks workers xs).map fun group =>
+    Task.spawn (fun _ => group.map f) (prio := .dedicated)
+  (tasks.map Task.get).flatten
+
+theorem taskMap_eq (workers : Nat) (f : α → β) (xs : List α) :
+    taskMap workers f xs = xs.map f := by
+  unfold taskMap
+  split
+  · rfl
+  · simp only [List.map_map]
+    exact chunkedGather_eq_map workers f xs
+
+/-- Condense the actual linked SSA graph. Calls to an already frozen
+prefix are resolved at stitch time. Keep the original ordinals for
+publication, including recursive peers and forward calls. -/
+def nativeOrder (start : Nat) (ds : Array DecodedFunc) : Option (List Nat) := do
+  let edges := ds.map fun d => d.blocks.foldl (fun row block =>
+    block.foldl (fun acc sl => match sl with
+      | .call _ _ _ i .. | .tailCall i .. =>
+        if i.toNat < start then acc else acc.push (i.toNat - start)
+      | _ => acc) row) (#[] : Array Nat)
+  let graph ← tarjan edges
+  guard (topoCheck edges graph)
+  return graph.members.toList.flatMap fun group => group.toList.map UInt32.toNat
+
+/-- The permutation is used only to schedule work. Reject a missing,
+duplicate or invalid ordinal before publishing even a single procedure. -/
+def orderedMap (workers : Nat) (jobs : List Nat) (n : Nat) (f : Nat → Option β) :
+    Option (Array β) := do
+  let pieces := taskMap workers (fun i => (i,f i)) jobs
+  let mut table := Array.replicate n (none : Option β)
+  for (i,p) in pieces do
+    let some none := table[i]? | none
+    let t ← p
+    table := table.set! i (some t)
+  table.mapM id
+
+theorem orderedMap_eq (workers : Nat) (jobs : List Nat) (n : Nat) (f : Nat → Option β) :
+    orderedMap workers jobs n f = orderedMap 1 jobs n f := by
+  simp only [orderedMap,taskMap_eq]
 end Gather
 
 inductive ISA where

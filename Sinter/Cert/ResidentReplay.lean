@@ -31,6 +31,7 @@ open Sinter.Ir Sinter.Backend
     This checks placement, not the semantics of Linux system calls. -/
 def checkNativeModuleProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) : Bool :=
+  let offsets := offsetsX64 false m w
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
   checkLayout ((List.range m.funcs.size).foldlM (init := {}) fun l i => do
@@ -38,14 +39,15 @@ def checkNativeModuleProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true
     let fw ← w.funcs[i]?
     if i == port then
       guard (fn.name == "mach_process" && fn.arity == 3 && fw.entryOff == l.cursor)
-      return { l with cursor := l.cursor + text.length, revChunks := text :: l.revChunks }
+      return { l with cursor := l.cursor + text.length, text := l.text ++ ⟨text.toArray⟩ }
     guard (checkAllocNonAliasing fn fw.alloc 10 12)
-    layoutX64Step m w l i) code w.observeTable
+    stepX64Cached offsets (fun _ => replayData) false m w l i) code w.observeTable
 
 /-- Replay each ARM procedure at its linked offset, including the precise
 extent of the aligned Darwin port. -/
 def checkNativeModuleProcessArm64 (m : SinterModule) (_wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : Arm64.Arm64ModWitness) : Bool :=
+  let offsets := offsetsArm64 false m w
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty && text.length % 4 == 0 &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
   checkLayout ((List.range m.funcs.size).foldlM (init := {}) fun l i => do
@@ -53,16 +55,17 @@ def checkNativeModuleProcessArm64 (m : SinterModule) (_wf : checkModuleWf m = tr
     let fw ← w.funcs[i]?
     if i == port then
       guard (fn.name == "mach_process" && fn.arity == 3 && fw.entryOff == l.cursor)
-      return {l with cursor := l.cursor + text.length, revChunks := text :: l.revChunks}
+      return {l with cursor := l.cursor + text.length, text := l.text ++ ⟨text.toArray⟩}
     guard (checkAllocNonAliasing fn fw.alloc 16 16)
-    layoutArm64Step m w l i) code w.observeTable
+    stepArm64Cached offsets (fun _ => replayData) false m w l i) code w.observeTable
 
 /-- The port has a fixed ABI bridge followed by the original port bytes.
     Its code is excluded from the set of shareable procedures. -/
 def checkHeapProcessX64 (p : Perceus.HeapProgram) (_wf : checkModuleWf p.ir = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) : Bool :=
   let m := p.ir
-  let step := layoutHeapX64Step p w
+  -- Compute the module call map once, before entering the row fold.
+  let offsets := offsetsX64 true m w
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   code.size < 2147483648 && w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
   checkLayout ((List.range m.funcs.size).foldlM (init := {}) fun l i => do
@@ -73,8 +76,8 @@ def checkHeapProcessX64 (p : Perceus.HeapProgram) (_wf : checkModuleWf p.ir = tr
       guard (fn.name == "mach_process" && fn.arity == 3 && fw.entryOff == l.cursor &&
         fw.blkOffs.isEmpty && fw.shortFlags.isEmpty)
       let bytes := X64.processBridge.view ++ text
-      return { l with cursor := l.cursor + bytes.length, revChunks := bytes :: l.revChunks }
+      return { l with cursor := l.cursor + bytes.length, text := l.text ++ ⟨bytes.toArray⟩ }
     guard (checkAllocNonAliasing fn fw.alloc 9 12)
-    step l i) code w.observeTable
+    stepX64Cached offsets (fun _ => replayData) true m w l i) code w.observeTable
 
 end Sinter.Cert

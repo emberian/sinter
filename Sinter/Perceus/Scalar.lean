@@ -391,4 +391,222 @@ theorem loop_hoist :
     literalCounts (fused loop) 0x100000000 = some [1,0,0,0] ∧
     runWord (fused loop) 42 = some (tagScalar 0x20000002A) := by decide +kernel
 
+
+/-! A lowering invariant relates ANF continuations directly to the
+machine state, including observation history, frames and high registers.
+Use the actual step relation on the published slab. No shadow instruction
+interpreter or symbolic circuit validator is involved. -/
+
+abbrev Invariant := PureEnv → List PureJp → AnfExp → ExecState → Prop
+
+/-- A segment can stop at another related continuation or return. Zero
+machine steps are useful for administrative source bindings. -/
+inductive Segment (m : SinterModule) (resume : ExecState → Prop) (v : UInt64) :
+    Nat → ExecState → Prop where
+  | yield {n st} (h : resume st) : Segment m resume v n st
+  | done {n st sn} (h : stepState m st = some (.returned (tagScalar v) #[] sn)) :
+      Segment m resume v (n+1) st
+  | step {n st next} (h : stepState m st = some (.next next))
+      (rest : Segment m resume v n next) : Segment m resume v (n+1) st
+
+theorem Segment.run {m : SinterModule} {resume : ExecState → Prop} {v n st}
+    (seg : Segment m resume v n st) (extra : Nat)
+    (ih : ∀ t, resume t → ∀ k ≥ extra, ∃ sn,
+      runSteps k m t = some (.returned (tagScalar v) #[] sn)) :
+    ∀ k ≥ extra + n, ∃ sn, runSteps k m st = some (.returned (tagScalar v) #[] sn) := by
+  induction seg with
+  | yield h => exact fun k hk => ih _ h k (by omega)
+  | done h =>
+    intro k hk
+    cases k with
+    | zero => omega
+    | succ k => rw [runSteps,h]; exact ⟨_,rfl⟩
+  | step h _ next =>
+    intro k hk
+    cases k with
+    | zero => omega
+    | succ k => rw [runSteps,h]; exact next k (by omega)
+
+def Resume (ds : List AnfFunDecl) (I : Invariant) (n : Nat) (v : UInt64) (st : ExecState) :=
+  ∃ ρ js e, I ρ js e st ∧ evalPureExp n ds ρ js e = some (.scalar v)
+
+/-- Entry is about the actual ABI. Each local proof uses at most one
+segment budget and must strictly decrease the source fuel at a cut. -/
+structure Certified (src : AnfModule) (m : SinterModule) (I : Invariant) (budget : Nat) : Prop where
+  entry : ∀ d, src.funcs[src.entryFunc]? = some d →
+    ∀ xs : List UInt64, (∀ x ∈ xs, x.toNat < 2^63) → d.params.length = xs.length →
+    ∃ st, (∀ k, evalModule k m (xs.map tagScalar) #[] = runSteps k m st) ∧
+      I (PureEnv.bindMany [] (d.params.map Prod.fst) (xs.map PureVal.scalar)) [] d.body st
+  step : ∀ ρ js e st, I ρ js e st → ∀ n v,
+    evalPureExp (n+1) src.funcs ρ js e = some (.scalar v) →
+    Segment m (Resume src.funcs I n v) v budget st
+
+theorem Certified.run {src : AnfModule} {m : SinterModule} {I : Invariant} {budget fuel k : Nat}
+    {v : UInt64} (cfg : Certified src m I budget) (xs : List UInt64)
+    (small : ∀ x ∈ xs, x.toNat < 2^63)
+    (ev : evalPureModule fuel src (xs.map PureVal.scalar) = some (.scalar v))
+    (enough : fuel * budget ≤ k) :
+    ∃ sn, evalModule k m (xs.map tagScalar) #[] = some (.returned (tagScalar v) #[] sn) := by
+  have run (n : Nat) : ∀ t, Resume src.funcs I n v t → ∀ l ≥ n * budget, ∃ sn,
+      runSteps l m t = some (.returned (tagScalar v) #[] sn) := by
+    induction n with
+    | zero =>
+      rintro t ⟨ρ,js,e,_,h⟩
+      simp [evalPureExp] at h
+    | succ n ih =>
+      rintro t ⟨ρ,js,e,live,h⟩
+      rw [Nat.succ_mul]
+      exact (cfg.step _ _ _ _ live n v h).run _ ih
+  unfold evalPureModule at ev
+  cases hd : src.funcs[src.entryFunc]? with
+  | none => rw [hd] at ev; contradiction
+  | some d =>
+    rw [hd] at ev
+    dsimp only at ev
+    split at ev
+    next len =>
+      obtain ⟨st,entry,live⟩ := cfg.entry d hd xs small (by simpa using len)
+      rw [entry]
+      exact run fuel st ⟨_,_,_,live,ev⟩ k enough
+    · contradiction
+
+namespace Checks
+/-- Project just the returned word, discarding observations. -/
+def returnedWord : Option StepOutcome → Option UInt64
+  | some (.returned w _ _) => some w
+  | _ => none
+
+/-- #tooth. With the ABI mask, equality changes from false to true. -/
+theorem tooth_add_eq :
+    evalAnfPrim .eq (evalAnfPrim .add 0x7FFFFFFFFFFFFFFF 1) 0 = 0 ∧
+    evalAnfPrim .eq (payload (evalAnfPrim .add 0x7FFFFFFFFFFFFFFF 1)) 0 = 1 := by
+  constructor <;> rfl
+
+/-- #tooth. A logical shift can move the discarded bit into the payload. -/
+theorem tooth_add_lshr :
+    evalAnfPrim .lshr (evalAnfPrim .add 0x7FFFFFFFFFFFFFFF 1) 1 = 0x4000000000000000 ∧
+    evalAnfPrim .lshr (payload (evalAnfPrim .add 0x7FFFFFFFFFFFFFFF 1)) 1 = 0 := by
+  constructor <;> rfl
+
+set_option maxRecDepth 32768 in
+theorem overflow_mismatch :
+    evalPureModule 16 overflow [.scalar 0x7FFFFFFFFFFFFFFF] = some (.scalar 0) ∧
+    returnedWord (evalModule 64 (Scalar.lower overflow)
+      [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 42) ∧
+    returnedWord (evalModule 64 (lowerAnfToSinterModule overflow)
+      [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 42) := by
+  refine ⟨rfl, ?_, ?_⟩ <;> decide +kernel
+
+
+variable {m : SinterModule}
+
+theorem run_stable {k : Nat} {st : ExecState} {x : UInt64}
+    (h : returnedWord (runSteps k m st) = some x) (more : Nat) :
+    returnedWord (runSteps (k+more) m st) = some x := by
+  induction k generalizing st with
+  | zero => contradiction
+  | succ k ih =>
+    rw [runSteps] at h
+    rw [Nat.succ_add,runSteps]
+    cases he : stepState m st <;> rw [he] at h
+    · contradiction
+    · rename_i o
+      cases o with
+      | next s => exact ih h
+      | returned => exact h
+      | trapped => contradiction
+
+theorem eval_stable {k l : Nat} {args : List UInt64} {x : UInt64}
+    (h : returnedWord (evalModule k m args #[]) = some x) (le : k ≤ l) :
+    returnedWord (evalModule l m args #[]) = some x := by
+  obtain ⟨more,rfl⟩ := Nat.exists_eq_add_of_le le
+  unfold evalModule at h ⊢
+  split at h <;> rename_i hf
+  · rw [dite_eq_left hf]
+    dsimp only at h ⊢
+    split at h <;> rename_i hb
+    · rw [dite_eq_left hb]
+      split at h
+      · split at h
+        · rename_i hn
+          rw [ite_eq_left hn]
+          exact run_stable h more
+        · contradiction
+      · contradiction
+    · contradiction
+  · contradiction
+
+theorem mismatch_all_fuel {args : List UInt64}
+    (h : returnedWord (evalModule 64 m args #[]) = some (tagScalar 42)) (k : Nat) :
+    returnedWord (evalModule k m args #[]) ≠ some (tagScalar 0) := by
+  intro bad
+  have a := eval_stable h (Nat.le_max_left 64 k)
+  have b := eval_stable bad (Nat.le_max_right 64 k)
+  exact (by decide : tagScalar 42 ≠ tagScalar 0) (Option.some.inj (a.symm.trans b))
+
+/-- #tooth. Even existential target fuel, well-sized inputs and a well-sized
+result cannot make the unrestricted implication true. -/
+theorem tooth_unrestricted_lowering :
+    (0x7FFFFFFFFFFFFFFF : UInt64).toNat < 2^63 ∧ (0 : UInt64).toNat < 2^63 ∧
+    evalPureModule 16 overflow [.scalar 0x7FFFFFFFFFFFFFFF] = some (.scalar 0) ∧
+    ∀ k, returnedWord (evalModule k (Scalar.lower overflow)
+            [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) ≠ some (tagScalar 0) ∧
+         returnedWord (evalModule k (lowerAnfToSinterModule overflow)
+            [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) ≠ some (tagScalar 0) :=
+  ⟨by decide, by decide, overflow_mismatch.1, fun k =>
+    ⟨mismatch_all_fuel overflow_mismatch.2.1 k,mismatch_all_fuel overflow_mismatch.2.2 k⟩⟩
+
+def shiftOverflow : AnfModule :=
+  let body : AnfExp := .letVal 1 (.prim .add (.var 0) (.scalar 1))
+    (.letVal 2 (.prim .lshr (.var 1) (.scalar 1)) (.ret (.var 2)))
+  ⟨[{ name := "shiftCarry", params := [(0,.owned)], body }],0⟩
+
+set_option maxRecDepth 16384 in
+/-- #tooth. Full ANF moves the carry into bit 62. Both lowerings drop it. -/
+theorem tooth_shift_module :
+    evalPureModule 8 shiftOverflow [.scalar 0x7FFFFFFFFFFFFFFF] =
+      some (.scalar 0x4000000000000000) ∧
+    returnedWord (evalModule 64 (Scalar.lower shiftOverflow)
+      [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 0) ∧
+    returnedWord (evalModule 64 (lowerAnfToSinterModule shiftOverflow)
+      [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 0) := by
+  refine ⟨rfl, ?_, ?_⟩ <;> decide +kernel
+
+
+/-- Run only the scalar prefix on the real input register layout. -/
+private def branchSlots : List SinterSlot :=
+  let s : LowerSt := {regs := #[.i64], bindings := {regs := {cells := #[0]}}}
+  ((fuse overflow.funcs[0]!.body).run s).2.slots.toList
+
+private def readsMask (ss : List SinterSlot) : Bool :=
+  ss.any fun
+    | .cmp .eq false _ x _ => ss.any fun
+      | .alu .and64 r 2 _ => r == x
+      | _ => false
+    | _ => false
+
+/-- #tooth. Redirect equality to the unmasked sum in the actual emitted stream. -/
+def removeMask (s : SinterSlot) : SinterSlot :=
+  match s with
+  | .cmp .eq false d _ b => .cmp .eq false d 2 b
+  | other => other
+
+set_option maxRecDepth 16384 in
+theorem tooth_mutated_stream :
+    readsMask branchSlots = true ∧ readsMask (branchSlots.map removeMask) = false ∧
+    evalCmp .eq false (payload (0x7fffffffffffffff + 1)) 0 = 1 ∧
+    evalCmp .eq false (0x7fffffffffffffff + 1) 0 = 0 := by decide +kernel
+
+/-- Both subtractions are exercised through the actual slot emitter. -/
+private def subtract (o : AnfPrimOp) : List SinterSlot :=
+  ((LowerM.emitRawPrim o 0 1).run {regs := #[.i64,.i64]}).2.slots.toList
+
+theorem tooth_subtraction_underflow :
+    subtract .sub64 = [.alu .sub64 2 0 1] ∧ subtract .sub ≠ subtract .sub64 ∧
+    evalAlu .sub64 0 1 = some 0xffffffffffffffff ∧
+    evalAnfPrim .mask32 (evalAnfPrim .sub64 0 1) 0 = 0xffffffff ∧
+    evalAnfPrim .sub 0 1 = 0 := by decide +kernel
+
+end Checks
+
 end Sinter.Perceus.Scalar

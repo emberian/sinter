@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.BidirFlow
-import Sinter.Core.IntrinsicTable
+import Sinter.Frontend.BuiltinTable
+import Sinter.Frontend.World
 
 set_option autoImplicit false
 namespace Sinter.Core.ArenaBidirTest
@@ -65,6 +66,13 @@ def tree (e : AnfExp) : Option AnfExp := do
   unpackExp a i
 
 def checks : Bool := Id.run do
+  -- Exercise the declaration adapter with sparse global worker IDs.
+  let body := AnfExp.letVal 1000000 (.ctorBox 7 [.scalar 4,.scalar 42])
+    (.letVal 1000001 (.projField 1000000 1) (.ret (.var 1000001)))
+  let d : AnfFunDecl := {name := "sparse", params := [], body}
+  let .ret (.scalar 42) := bidirPass.edit d | return false
+  let huge := AnfExp.ret (.var 4294967296)
+  let .ret (.var 4294967296) := bidirPass.edit {d with body := huge} | return false
   for i in [:3] do
     let some (.ret (.scalar 42)) := tree (program i) | return false
   let some (.jp 8 [1,2] (.ret (.var 2)) (.jmp 8 [.scalar 4,.scalar 42])) := tree (product 4)
@@ -131,6 +139,28 @@ def utf8Checks : Bool := Id.run do
   return true
 
 def registryChecks : Bool := Id.run do
+  if !builtinTablesValid || !World.tableValid then return false
+  let some .u64Add := lookupBuiltinByName? (.mkStr2 "USize" "add") | return false
+  let some (.narrow 8 .add) := lookupBuiltinByName? (.mkStr2 "UInt8" "add") | return false
+  if (lookupBuiltinByName? (.mkSimple "UInt8.add")).isSome then return false
+  let some .natAdd := lookupBuiltinExternSym? "lean_nat_add" | return false
+  let some .prevChar := lookupBuiltinByName? (.str (.mkStr3 "String" "Pos" "Raw") "prev") | return false
+  let some .prevChar := lookupBuiltinExternSym? "lean_string_utf8_prev" | return false
+  let some .floatToF32 := lookupBuiltinByName? (.mkStr2 "Float" "toFloat32") | return false
+  let some .f32ToFloat := lookupBuiltinExternSym? "lean_float32_to_float" | return false
+  if constOp "Int.rec" != .intRec || constOp "Int.recOn" != .intRecOn ||
+      constOp "Int.casesOn" != .intCasesOn then return false
+  for n in ["8","16","32","64"] do
+    if !useLeanBody (.mkStr2 ("Int" ++ n) "ofNat") ("lean_int" ++ n ++ "_of_nat") then return false
+  for (op,sym) in [("spawn","lean_task_spawn"),("pure","lean_task_pure"),("get","lean_task_get_own")] do
+    if !useLeanBody (.mkStr2 "Task" op) sym then return false
+  if useLeanBody (.mkStr2 "Task" "get") "lean_task_spawn" then return false
+  let some (.file (.process 2 .readHandle)) := World.lookup? "IO.FS.Handle.read" | return false
+  if (World.lookup? "IO.FS.Handle.reader").isSome then return false
+  if useLeanBody (.mkStr2 "Thunk" "get") "unrelated_symbol" then return false
+  -- Equal hash slots alone must never select an intrinsic.
+  let collisions : IntrinsicTable.Static Nat := ⟨#[[("a",1),("b",2)]]⟩
+  if collisions.find? "b" != some 2 || (collisions.find? "c").isSome then return false
   let t := IntrinsicTable.foundation ({} : InternTable)
   let app := KExpr.mkApps (.const (.mkStr2 "BitVec" "xor") [])
     [.lit (.natVal 64),.bvar 1,.bvar 0]

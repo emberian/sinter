@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.BatchArgs
+import Sinter.Foundry.NativeReport
 import Sinter.Lift
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
@@ -48,7 +49,7 @@ set_option autoImplicit false
 namespace Sinter.Cli
 
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Frontend Sinter.Frontend.OleanPlugin
-open Sinter.Frontend.Wasm Sinter.Runtime
+open Sinter.Frontend.Wasm Sinter.Runtime Sinter.Foundry
 open Sinter.Object
 open Sinter.Object.Elf64Host Sinter.Object.MachO64Host Sinter.Object.Elf64Exe
 
@@ -91,6 +92,7 @@ private def nativeTarget : String → Except String NativeTarget
 
 private structure CliOpts where
   quiet : Bool := false
+  workers : Option Nat := none
   catalog : CatalogOptions := {}
   units : Option (IO.Ref DeclCache.Store × LibraryUnits) := none
   cache : Option DeclCache.Job := none
@@ -110,6 +112,11 @@ private structure CliOpts where
   requireReplay : Bool := false
   profile : Bool := false
   fipStats : Bool := false
+  inspectCode : Bool := false
+  json : Bool := false
+  requests : List (String × GlassBox.Contract) := []
+  tags : List (String × GlassBox.Contract) := []
+  inspected : Option ExecutableArtifact := none
   target : Option NativeTarget := none
   fast : Bool := false
   allowPartial : Bool := false
@@ -122,8 +129,10 @@ private structure CliOpts where
   fuel       : Nat := 512
 
 private def CliOpts.withSummaries (opts : CliOpts) (a : ExecutableArtifact) : CliOpts :=
-  { opts with cache := opts.units.map fun (store,units) =>
-      ⟨store, units, a.summaries.toArray, opts.profile, opts.fast⟩ }
+  { opts with
+    inspected := if opts.inspectCode then some a else none
+    cache := opts.units.map fun (store,units) =>
+      ⟨store, units, a.summaries.toArray, opts.profile, opts.fast, opts.workers.getD 1⟩ }
 
 private def optimizeLinked (opts : CliOpts) (rt : Nat) (m : SinterModule) :
     IO {n // n = checkedMiddleEndFrom rt m} := do
@@ -134,8 +143,24 @@ private def optimizeLinked (opts : CliOpts) (rt : Nat) (m : SinterModule) :
   store.modify fun s => {s with middle}
   return out
 
+private def contractList (c : GlassBox.Contract) (text : String) :
+    Except String (List (String × GlassBox.Contract)) := do
+  let names := (text.splitOn ",").map (·.trimAscii.toString)
+  if names.any (fun s => s.isEmpty || s.startsWith "-") then throw "expected comma-separated declarations"
+  return names.map (·,c)
+
 private def parseArgs : List String → CliOpts → Except String CliOpts
   | [], opts => .ok { opts with inputs := opts.inputs.reverse }
+  | "inspect" :: rest, opts =>
+    if !opts.mode.isEmpty then .error "unexpected inspect"
+    else parseArgs rest {opts with mode := "compile-olean", inspectCode := true, quiet := true}
+  | "--json" :: rest, opts => parseArgs rest {opts with json := true}
+  | "--enforce-fip" :: xs :: rest, opts => do
+    parseArgs rest {opts with requests := opts.requests ++ (← contractList .fip xs)}
+  | "--enforce-zero-alloc" :: xs :: rest, opts => do
+    parseArgs rest {opts with requests := opts.requests ++ (← contractList .zero_alloc xs)}
+  | "--enforce-no-pap" :: xs :: rest, opts => do
+    parseArgs rest {opts with requests := opts.requests ++ (← contractList .no_pap xs)}
   | "--catalog" :: path :: rest, opts =>
     parseArgs rest { opts with catalog := { opts.catalog with path := some path, enabled := some true } }
   | "--cache-catalog" :: rest, opts =>
@@ -182,6 +207,12 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest { opts with fullRuntime := true }
   | "--no-runtime" :: rest, opts =>
     parseArgs rest { opts with noRuntime := true }
+  | ["--jobs"], _ => .error "missing --jobs count"
+  | "--jobs" :: value :: rest, opts =>
+    if opts.workers.isSome then .error "duplicate --jobs" else
+    match value.toNat? with
+    | some (n+1) => parseArgs rest {opts with workers := some (min 64 (n+1))}
+    | _ => .error "--jobs requires a positive integer"
   | "--fuel" :: fStr :: rest, opts =>
     match fStr.toNat? with
     | some n => parseArgs rest { opts with fuel := n }
@@ -312,7 +343,7 @@ private def replayPrepared {W : Type} {spec : ByteArray → W → Bool} (check :
 
 private def prepareEmission (src : NativeSource) (slice : Option Sinter.Opt.RuntimeSlice)
     (fast : Bool) (cache : ModuleReplay (src.elim id (·.ir)))
-    (policy : FoldPolicy) (decls : Option DeclCache.Job := none) : Option (CheckedEmission src) := do
+    (policy : FoldPolicy) (workers : Nat) (decls : Option DeclCache.Job := none) : Option (CheckedEmission src) := do
   let mod := src.elim id (·.ir)
   let finish (emit : Emission) : Option (CheckedEmission src) := do
     if fast then return ⟨emit,⟨acceptX64 src,rfl⟩,⟨acceptArm src,rfl⟩⟩
@@ -323,7 +354,8 @@ private def prepareEmission (src : NativeSource) (slice : Option Sinter.Opt.Runt
       guard (mod.entryFunc.toNat < mod.funcs.size && sameRuntime mod p)
       return ← finish ⟨(DeclCache.x64 job mod src.isRight · policy), (DeclCache.arm64 job mod src.isRight · policy)⟩
     let splice (users : Array DecodedFunc) : Emission :=
-      ⟨fun seed => pure (X64.prepareSpliced src users policy seed), fun seed => pure (Arm64.prepareSpliced src users policy seed)⟩
+      ⟨fun seed => pure (DeclCache.emitX64 workers mod src.isRight seed {policy with fixed := seed.funcs.size} users),
+       fun seed => pure (DeclCache.emitArm64 workers mod src.isRight seed {policy with fixed := seed.funcs.size} users)⟩
     if fast then return ← finish (splice (← prepareSuffix mod p cache))
     guard (sameRuntime mod p)
     let users ← (cache.rows.extract p.rtCount cache.rows.size).mapM fun row => row.2.native
@@ -334,16 +366,16 @@ private def prepareEmission (src : NativeSource) (slice : Option Sinter.Opt.Runt
   let decoded : { d // mod.funcs.mapM decodeNative = some d } :=
     ⟨raw.val, cache.native_eq.symm.trans raw.property⟩
   return withChecks src
-    ⟨fun _ => pure (X64.emitPrepared src wf decoded policy), fun _ => pure (Arm64.emitPrepared src wf decoded policy)⟩ cache wf
+    ⟨fun _ => pure (DeclCache.emitX64 workers mod src.isRight {} policy decoded.val),
+     fun _ => pure (DeclCache.emitArm64 workers mod src.isRight {} policy decoded.val)⟩ cache wf
 
 /-- On a rejected large cone, identify the first bad procedures and
     distinguish malformed records, missing observations and SSA failures. -/
 private def reportRejected (m : SinterModule) : IO Unit := do
   let mut count := 0
-  let mods := m.funcs.toList
   for i in [:m.funcs.size] do
     let f := m.funcs[i]!
-    if WfFast.check mods f then continue
+    if WfFast.checkArray m.funcs f then continue
     count := count + 1
     if count > 10 then break
     IO.eprintln s!"PROFILE rejected {i} {f.name} arity={f.arity} regs={f.numRegs} ops={f.numOps} blocks={f.blocks.size}"
@@ -401,11 +433,24 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
   let slice := if opts.freshRuntime then none else linked
   let some emit := (prepared.map (·.emit) <|> prepareEmission src slice opts.fast
       (match rows with | some c => c | none => prepareReplay mod)
-      ⟨(linked.map (·.rtCount)).getD 0,exports.map Prod.snd⟩ opts.cache) | do
+      ⟨(linked.map (·.rtCount)).getD 0,exports.map Prod.snd⟩ (opts.workers.getD 1) opts.cache) | do
     IO.eprintln "sinterc: FAIL invalid SSA or unsupported native slot"
     if opts.profile then reportRejected mod
     return 1
   let ready ← phaseTime opts "backend.prepare" t0
+  if let some artifact := opts.inspected then
+    let some xseed := (match slice with | some p => runtimeCache.x64 p src.isRight | none => some {})
+      | IO.eprintln "sinterc: x86-64 runtime relocation failed"; return 1
+    let some aseed := (match slice with | some p => runtimeCache.arm p src.isRight | none => some {})
+      | IO.eprintln "sinterc: ARM64 runtime relocation failed"; return 1
+    let some (x,xw) ← emit.x64 xseed | IO.eprintln "sinterc: x86-64 emission failed"; return 1
+    let some (a,aw) ← emit.arm aseed | IO.eprintln "sinterc: ARM64 emission failed"; return 1
+    unless emit.replayX.val x xw && emit.replayA.val a aw do
+      IO.eprintln "sinterc: inspection failed native certificate replay"
+      return 1
+    IO.println (GlassBox.report mod ((linked.map (·.rtCount)).getD 0)
+      artifact.summaries artifact.managed x.size xw a.size aw artifact.origins)
+    return 0
   let target := opts.target.getD .all
   let label := if opts.fast then "FAST" else "CERTIFIED"
   let mut pending : Array (String × ByteArray × String × Nat × Nat) := #[]
@@ -649,7 +694,8 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     Launch.mk arity output (pc entry) (pc drop) (pc drain) (pc add) (pc mul) (some process)
   if opts.target == some .arm64 then
     let some bytes := NativePorts.Darwin.processPort | return 1
-    let some (code,layout) := Arm64.emitProcessArm64 mod wf bytes port | do
+    let some ds := mod.funcs.mapM decodeNative | return 1
+    let some (code,layout) := DeclCache.emitArm64 (opts.workers.getD 1) mod false {} {} ds (some (port,bytes)) | do
       IO.eprintln "sinterc: ARM64 process emission failed"
       return 1
     let emitted ← phaseTime opts "backend.emitArm64" ready
@@ -668,9 +714,9 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     | some job => do
       let some seed := X64.processPrefix mod p.rtCount port text pin | return 1
       DeclCache.x64 job mod pin.isSome seed policy
-    | none => pure (match pin with
-      | none => X64.emitProcessX64 mod wf text port
-      | some h => X64.emitHeapProcess ⟨mod,h.down⟩ wf port text policy)
+    | none => do
+      let some ds := mod.funcs.mapM decodeNative | return 1
+      pure (DeclCache.emitX64 (opts.workers.getD 1) mod pin.isSome {} policy ds (some (port,text)))
   let some (code,layout) := image | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
@@ -704,11 +750,11 @@ private def emitLinked (src : NativeSource) (exports : List (String × Nat)) (op
     | some _ => do
       let some emit := prepareEmission src slice opts.fast
         (match rows with | some c => c | none => prepareReplay (src.elim id (·.ir)))
-        ⟨(slice.map (·.rtCount)).getD 0,exports.map Prod.snd⟩ | return 1
+        ⟨(slice.map (·.rtCount)).getD 0,exports.map Prod.snd⟩ (opts.workers.getD 1) | return 1
       pure (some (PreparedJob.mk (src := src) emit (← replayPrepared emit.replayX) (← replayPrepared emit.replayA)))
   let run : IO UInt32 := do
     let rc ← emitNativeModule src exports opts.outDir opts.libStem opts slice prepared rows
-    if rc == 0 then
+    if rc == 0 && !opts.inspectCode then
       let tagLine := s!"containsPartialDefs={used}" ++
         (if opts.fast then "\nnativeReplay=false" else "")
       unless opts.exe do IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
@@ -719,7 +765,19 @@ private def emitLinked (src : NativeSource) (exports : List (String × Nat)) (op
     if let some store := save then store run
   return rc
 
+private def enforce (opts : CliOpts) (artifact : ExecutableArtifact) : IO Bool := do
+  if opts.requests.isEmpty && opts.tags.isEmpty then return true
+  let tags := opts.tags.filter fun (name,_) =>
+    artifact.summaries.any (·.name == name) || opts.entries.any (fun e => (parseEntrySpec e).2.toString == name)
+  match GlassBox.enforce (opts.requests ++ tags) artifact.summaries artifact.managed with
+  | .ok () => return true
+  | .error why => IO.eprintln s!"sinterc: {why}"; return false
+
 private def emitEmpty (opts : CliOpts) : IO UInt32 := do
+  unless ← enforce opts ⟨Sinter.Runtime.allocatorModule,[],false,[],[],#[]⟩ do return 1
+  if opts.inspectCode then
+    IO.println "{\"schema\":\"sinter.inspect.v1\",\"functions\":[],\"support\":[],\"x86_64Bytes\":0,\"arm64Bytes\":0}"
+    return 0
   let rtExports := if opts.noRuntime then [] else Sinter.Runtime.runtimeExports
   if opts.wasm then
     return ← writeWasm opts (WasmEmit.emitWasmModule Sinter.Runtime.allocatorModule rtExports none opts.wasmLargeMemory)
@@ -805,6 +863,7 @@ private def compileIndexed (env : KEnv) (entrySpecs : List (String × KName)) (r
       let optAt ← phaseTime opts "Specialize+Unbox" erased
       let loweredUnits := lowerUnits plan.lower plan.keep optimized.1 optimized.2 used rt fuel process
       let artifact := loweredUnits.1
+      unless ← enforce opts artifact do return .error 1
       if opts.fipStats then fipStats artifact.summaries
       if opts.profile then
         IO.eprintln s!"PROFILE ANF slots {optimized.1.funcs.length} -> {loweredUnits.2.prunedSize} reachable -> {artifact.summaries.length} lowered"
@@ -905,6 +964,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         IO.eprintln s!"sinterc: compilation failed: {describeFailure err}"
         return 1
       | .ok artifact =>
+        unless ← enforce opts artifact do return 1
         let some linked := (Sinter.Opt.pruneUnreachableRuntime runtimeFuncs.size (runtimeRoots opts)
             artifact.ssa).attach | IO.eprintln "sinterc: failed to link trusted runtime"; return 1
         let p := linked.val
@@ -967,6 +1027,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let (opt, exports) := Specialize.optimizeEntries anf exports
       let optimized ← phaseTime opts "Specialize+Unbox" erased
       let artifact := lowerEntries opt exports used (if process then processRuntime else rt) opts.fuel process opts.wasm
+      unless ← enforce opts artifact do return 1
       if opts.fipStats then fipStats artifact.summaries
       let lowered ← phaseTime opts "Perceus+Lower" optimized
       if process then return ← emitProcess artifact opts lowered
@@ -1027,6 +1088,18 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         { rawOpts with autoEntries := true }
       else
         rawOpts
+    if opts.workers.isSome && (opts.mode != "compile-olean" || opts.wasm) then
+      IO.eprintln "sinterc: --jobs requires native compile-olean"
+      return 2
+    if opts.profile && opts.mode == "compile-olean" && !opts.wasm then
+      IO.eprintln s!"PROFILE backend.jobs {opts.workers.getD 1}"
+    if opts.inspectCode != opts.json || (opts.inspectCode && (opts.fast || opts.exe || opts.wasm ||
+        opts.pluginMode || opts.fipStats || opts.incremental || opts.target.isSome || opts.trustedHeap || jobs.isSome)) then
+      IO.eprintln "sinterc: expected standalone inspect <inputs...> --json with dual native replay"
+      return 2
+    if !opts.requests.isEmpty && (opts.mode != "compile-olean" || opts.pluginMode) then
+      IO.eprintln "sinterc: contracts require standalone compile-olean or inspect"
+      return 2
     if opts.wasmLargeMemory && !opts.wasm then
       IO.eprintln "sinterc: --wasm-large-memory requires --wasm output"
       return 2
@@ -1142,6 +1215,20 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
           pure (ref,u)
       opts := {opts with units}
       let merged := cone.kenv
+      for path in opts.inputs do
+        if isToolchain path then continue
+        let input ← cursorInput path (opts.privateInputs.contains path)
+        match Cursor.contracts input with
+        | .error e => IO.eprintln s!"sinterc: failed to read contracts: {e.describe}"; return 1
+        | .ok tags =>
+          for (decl,kind) in tags do
+            let some c := GlassBox.Contract.parse kind.toString
+              | IO.eprintln s!"sinterc: unknown contract {kind}"; return 1
+            let target := ((merged.csimpRules.find? (·.srcConst == decl)).map (·.targetConst)).getD decl
+            opts := {opts with tags := (target.toString,c) :: opts.tags}
+      if opts.pluginMode && !opts.tags.isEmpty then
+        IO.eprintln "sinterc: cannot check attributes in the plugin adapter"
+        return 1
       let ops := cone.operational
       unless opts.quiet do IO.println s!"DECODED {cone.inputCount} .olean file(s): {cone.indexed} constants -> {merged.decls.length} KDecls, {merged.csimpRules.length} csimps ({cone.decoded} demanded)"
       if opts.profile && !ops.directives.isEmpty then
@@ -1222,6 +1309,7 @@ private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
 def runCli (args : List String) : IO UInt32 := do
   match args with
   | "lift" :: rest => Sinter.Lift.run rest
+  | "decompile" :: rest => Sinter.Lift.run rest true
   | ["batch", "--stdin"] => runBatch (← IO.getStdin)
   | ["batch", path] =>
     IO.FS.withFile path .read fun h => runBatch (IO.FS.Stream.ofHandle h)

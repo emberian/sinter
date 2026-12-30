@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Runtime.AllocatorProofs
-import Sinter.Cert.CheckNative
+import Sinter.Cert.EmitCorrect
 
 set_option autoImplicit false
+set_option Elab.async false
 set_option maxRecDepth 131072
 set_option maxHeartbeats 8000000
 namespace Sinter.Cert.StackArgs
@@ -43,8 +44,26 @@ private def certificates : Bool :=
     !checkNativeModuleArm64 sample (a.extract 0 (a.size - 4)) aw
   | _, _ => false
 
+-- Check each mutation in its own reduction cache. Successful emission
+-- already implies acceptance of the original bytes on each ISA.
+private theorem rejectX :
+    (X64.emitModuleX64 sample).any (fun (x,w) => !checkNativeModuleX64 sample (x.set! 0 0) w) = true :=
+  by decide +kernel
+
+private theorem rejectA :
+    (Arm64.emitModuleArm64 sample).any (fun (a,w) =>
+      !checkNativeModuleArm64 sample (a.extract 0 (a.size - 4)) w) = true :=
+  by decide +kernel
+
 /-- #tooth Both accepted witnesses must reject damaged images. -/
-theorem stack_certificates : certificates = true := by decide +kernel
+theorem stack_certificates : certificates = true := by
+  have hx := rejectX
+  have ha := rejectA
+  simp only [Option.any_eq_true] at hx ha
+  obtain ⟨⟨x,xw⟩,ex,badX⟩ := hx
+  obtain ⟨⟨a,aw⟩,ea,badA⟩ := ha
+  simp only [certificates,ex,ea,X64.emitModuleX64_sound ex,Arm64.emitModuleArm64_sound ea,
+    badX,badA,Bool.and_self]
 
 theorem tooth_growing_jump :
     let fn := sample.funcs[0]!
@@ -59,8 +78,10 @@ private def widePap : AnfModule :=
       .letVal 0 (.mkPap 0 8 ((List.range 7).map fun i => .scalar i.toUInt64))
         (.letVal 1 (.applyN (.var 0) [.scalar 79]) (.ret (.var 1))) }], 1⟩
 
+private def papModule := lowerAnfToSinterModule (perceusCompileModule widePap) Runtime.allocatorRuntime
+
 private def papTrial : Option Bool := do
-  let m := lowerAnfToSinterModule (perceusCompileModule widePap) Runtime.allocatorRuntime
+  let m := papModule
   let app ← m.funcs.back?
   let slots ← app.decodeAllSlots
   let (v, heap :: _) ← Runtime.evalModulePredecoded 3000 m [] (Runtime.mkFreshHeapArenas 2048 64)
@@ -70,6 +91,9 @@ private def papTrial : Option Bool := do
     slots.any (fun | .call _ _ _ _ _ 8 _ => true | _ => false) &&
     !slots.any (fun | .tailCall _ _ 8 _ => true | _ => false)
 
-theorem saturated_eight : papTrial = some true := by decide +kernel
+theorem saturated_eight : papTrial = some true := by
+  have ready : Runtime.ready papModule.funcs.toList = true := by as_aux_lemma => decide +kernel
+  simp only [papTrial,Runtime.eval_ready 3000 papModule ready]
+  decide +kernel
 
 end Sinter.Cert.StackArgs

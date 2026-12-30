@@ -55,13 +55,27 @@ targets() {
 }
 rebuild() {
   local compiler=$1 image=$2
+  shift 2
   /usr/bin/time -f 'wall=%e rss_kib=%M' "$compiler" compile-olean --lib-list "$out/libs" \
-    "${cone[@]}" "${opts[@]}" --entry main -o "$image" 2>&1 | tee "$image.log"
+    "${cone[@]}" "${opts[@]}" "$@" --entry main -o "$image" 2>&1 | tee "$image.log" || return $?
   static_exe "$image"
 }
 
 targets "$host" host
-rebuild "$host" "$out/compiler"
+if [[ ${SINTER_COMPARE_JOBS:-0} == 1 ]]; then
+  rebuild "$host" "$out/serial" --jobs 1 >"$out/serial.stdout" &
+  serial=$!
+  rebuild "$host" "$out/compiler" --jobs 16 &
+  parallel=$!
+  status=0
+  wait "$parallel" || status=$?
+  wait "$serial" || status=$?
+  cat "$out/serial.stdout"
+  if ((status)); then exit "$status"; fi
+  cmp "$out/compiler" "$out/serial"
+else
+  rebuild "$host" "$out/compiler"
+fi
 targets "$out/compiler" first
 rebuild "$out/compiler" "$out/rebuilt"
 cmp "$out/compiler" "$out/rebuilt"

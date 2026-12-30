@@ -228,14 +228,14 @@ def visible (g : ImmExec E) (time : E → Nat) (w r : E) : Prop :=
 time is dequeue (issue itself for nonstores). A locked operation occupies
 two adjacent slots. Silent drains are represented by their dequeue time.
 An unfinished finite prefix can be recorded with final silent drains. -/
-structure Timeline (g : ImmExec E) where
+structure Timeline (g : ImmExec E) (barrier : ESet E := g.full) where
   time : E → Nat
   issue : ∀ i, g.sn i ≤ time i
   immediate : ∀ i, ¬g.W i → time i = g.sn i
   distinct : ∀ i j, time i = time j → i = j
   fifo : ∀ ⦃i j⦄, g.W i → g.po i j → g.W j → time i < time j
-  emptyBefore : ∀ ⦃i f⦄, g.W i → g.po i f → g.full f → time i < time f
-  emptyAfter : ∀ ⦃f j⦄, g.full f → g.po f j → time f < g.sn j
+  emptyBefore : ∀ ⦃i f⦄, g.W i → g.po i f → barrier f → time i < time f
+  emptyAfter : ∀ ⦃f j⦄, barrier f → g.po f j → time f < g.sn j
   lockStep : ∀ ⦃r w⦄, g.rmw r w → time w = time r + 1
   propagate : ∀ c i, g.Write c i → g.mo c i = time i
 
@@ -386,7 +386,7 @@ theorem snapshot_read (pack : E → Packet) (shared pending : List E) (init : UI
       replay pack (pending ++ shared) init := by
   simp [readMem,snapshot,replay,List.foldl_append]
 
-structure Replay (g : ImmExec E) extends Timeline g where
+structure Replay (g : ImmExec E) (barrier : ESet E := g.full) extends Timeline g barrier where
   shape : g.Shape
   pack : E → Packet
   init : UInt64 → UInt8
@@ -404,6 +404,26 @@ structure Replay (g : ImmExec E) extends Timeline g where
       (g.ev r).tid c.toUInt64 = (g.ev r).byte c
 
 namespace Replay
+
+/-- Recover the label-based timeline from a hardware log. Only the two
+drain rules depend on the placement of physical barriers. -/
+def project {g : ImmExec E} {barrier : ESet E} (s : Replay g barrier)
+    (covers : ∀ i, g.full i → barrier i) : Replay g where
+  toTimeline := ⟨s.time,s.issue,s.immediate,s.distinct,s.fifo,
+    fun _ _ w p f => s.emptyBefore w p (covers _ f),
+    fun _ _ f p => s.emptyAfter (covers _ f) p,s.lockStep,s.propagate⟩
+  shape := s.shape
+  pack := s.pack
+  init := s.init
+  shared := s.shared
+  pending := s.pending
+  bytes := s.bytes
+  drained := s.drained
+  queued := s.queued
+  chronological := s.chronological
+  tag := s.tag
+  result := s.result
+
 variable {g : ImmExec E} (s : Replay g)
 include s
 

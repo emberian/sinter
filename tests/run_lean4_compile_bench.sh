@@ -9,7 +9,7 @@ case "$(uname -sm):$phase" in
   "Linux x86_64:compile"|"Linux x86_64:reference"|"Linux x86_64:sinter")
     mkdir -p "$out"
     if [[ $phase != reference ]]; then
-      lake build sinterc Sinter.Frontend.ExecutableChecks Sinter.Runtime.AllocatorChecks Sinter.Runtime.ArrayChecks Sinter.Runtime.DrainChecks Sinter.Perceus.CheckPerceusSim Sinter.Perceus.LowerSsaSim
+      lake build sinterc Sinter.Frontend.ExecutableChecks Sinter.Runtime.AllocatorChecks Sinter.Runtime.ArrayChecks Sinter.Runtime.DrainChecks Sinter.Perceus.RcSound Sinter.Perceus.Scalar
     fi
     export LEAN_SYSROOT="$(lake env lean --print-prefix)"
     ;;

@@ -69,17 +69,27 @@ theorem IntrinsicRule.emit_sound (r : IntrinsicRule) {a b : AnfArena} {i : NodeI
 
 namespace Intrinsic
 
-def word (op : AnfPrimOp) (arity : UInt8) (mask : UInt64)
-    (f : UInt64 → UInt64 → UInt64) (eq : ∀ x y, evalAnfPrim op x y = f x y) :
-    IntrinsicRule where
+/-- The standalone worker and the eraser use the same operation. The
+    function and its proof are parameters, so emitting a RHS needs only
+    the opcode and the two arguments. -/
+structure Word (f : UInt64 → UInt64 → UInt64) where
+  op : AnfPrimOp
+  eq : ∀ x y, evalAnfPrim op x y = f x y
+
+def add64 : Word (· + ·) := ⟨.add, fun _ _ => rfl⟩
+def xor64 : Word (· ^^^ ·) := ⟨.bitXor, fun _ _ => rfl⟩
+
+@[inline] def Word.rhs {f} (w : Word f) (a b : AnfAtom) : AnfRhs := .prim w.op a b
+
+def Word.rule {f} (w : Word f) (arity : UInt8) (mask : UInt64) : IntrinsicRule where
   arity := arity
   eraseMask := mask
   result := .rawWord 64
-  template := .letVal 2 (.prim op (.var 0) (.var 1)) (.ret (.var 2)) (.rawWord 64)
+  template := .letVal 2 (w.rhs (.var 0) (.var 1)) (.ret (.var 2)) (.rawWord 64)
   spec ρ v := ∃ x y, ρ = [(0,.scalar x),(1,.scalar y)] ∧ v = .scalar (f x y)
   sound := by
     rintro _ _ ⟨x,y,rfl,rfl⟩
-    rw [← eq]
+    rw [← w.eq]
     exact .blockDone rfl
 
 def byteSize : IntrinsicRule where
@@ -515,6 +525,40 @@ structure IntrinsicTable where
 namespace IntrinsicTable
 open Intrinsic
 
+/-- A closed registry can store its buckets literally. This avoids interning
+every spelling when the compiler itself is compiled, and permits reduction
+in the kernel. The bucket ID only selects candidates. The full key, including
+the namespace, must compare equal before any rule fires. -/
+structure Static (α : Type) where
+  buckets : Array (List (String × α))
+
+namespace Static
+variable {α : Type}
+
+def slot (key : String) (size : Nat) : SymId :=
+  let bytes := key.toUTF8
+  let n := bytes.size
+  let atByte := fun (i : Nat) => (bytes[i]?.getD 0).toNat
+  ((n * 101 + atByte 0 * 43 + atByte 4 * 29 + atByte (n-4) * 13 + atByte (n / 2) * 17 +
+    atByte (n-3) * 7 + atByte (n-2) * 5 + atByte (n-1)) % size).toUInt32
+
+def find? (t : Static α) (key : String) : Option α := do
+  let id := slot key t.buckets.size
+  let bucket ← t.buckets[id.toNat]?
+  bucket.lookup key
+
+/-- Registration check for the regression suite. No lookup runs it. -/
+def valid (t : Static α) : Bool := Id.run do
+  for i in [:t.buckets.size] do
+    let some rows := t.buckets[i]? | return false
+    if rows.length > 6 then return false
+    let mut seen := []
+    for (key,_) in rows do
+      if seen.contains key || (slot key t.buckets.size).toNat != i then return false
+      seen := key :: seen
+  return true
+end Static
+
 def insert (t : IntrinsicTable) (name : KName) (rule : Family) : IntrinsicTable :=
   let (id,syms) := t.syms.intern name
   ⟨syms,t.rules.insert id rule⟩
@@ -536,10 +580,10 @@ def foundation (syms : InternTable := {}) : IntrinsicTable :=
   let t : IntrinsicTable := { syms }
   let t := t.insert (.mkStr2 "ByteArray" "size") (plain byteSize)
   let t := t.insert (.mkStr2 "ByteArray" "get") (plain byteGet)
-  let t := t.insert (.mkStr2 "UInt64" "add") (plain (word .add 2 0 (· + ·) (by intros; rfl)))
-  let t := t.insert (.mkStr2 "UInt64" "xor") (plain (word .bitXor 2 0 (· ^^^ ·) (by intros; rfl)))
-  let t := t.insert (.mkStr2 "BitVec" "add") (bv64 (word .add 3 1 (· + ·) (by intros; rfl)))
-  let t := t.insert (.mkStr2 "BitVec" "xor") (bv64 (word .bitXor 3 1 (· ^^^ ·) (by intros; rfl)))
+  let t := t.insert (.mkStr2 "UInt64" "add") (plain (add64.rule 2 0))
+  let t := t.insert (.mkStr2 "UInt64" "xor") (plain (xor64.rule 2 0))
+  let t := t.insert (.mkStr2 "BitVec" "add") (bv64 (add64.rule 3 1))
+  let t := t.insert (.mkStr2 "BitVec" "xor") (bv64 (xor64.rule 3 1))
   let t := t.insert (.mkStr2 "Option" "getD") (plain getD)
   let t := t.insert (.mkStr2 "Option" "isSome") (plain isSome)
   t.insert (.mkStr2 "ForIn" "forIn") fun

@@ -1318,6 +1318,13 @@ theorem dec_region (m : SinterModule) (ρ : Cache) (r : SRegion) :
     intro s t n k run
     obtain ⟨_,_,he⟩ := Option.map_eq_some_iff.mp run; cases he; omega
 
+  case case11 =>
+    refine ⟨by simp [Counted.run, Counted.cost],?_⟩
+    intro s t n k run
+    unfold Counted.run at run
+    split at run <;> cases run
+    exact Nat.sub_le ..
+
 def neutral : Assign := ⟨0,.imm .add64 0 0,.low 0⟩
 
 theorem self_write (r : Array UInt64) (x : VReg) : wrReg r x (rdReg r x) = r := by
@@ -1551,8 +1558,12 @@ def walk (g : Scope) (sea : PureSea) (allow : Permit) : SRegion → Output
       frag := switchFrag c (xs.map Output.frag) y.frag os
       requests := (xs.toList.flatMap Output.requests) ++ y.requests}
   | .loop l ps is b os =>
-    let x := walk (g.clobber (footprint b)) sea (loopPermit b) b
-    let es := (x.requests.filter (loopPermit b)).eraseDups
+    -- Keep both traversals outside the predicate. Arity expansion of
+    -- loopPermit otherwise rebuilds the entire loop footprint per request.
+    let writes := footprint b
+    let permit : Permit := if RegionLICM.independent b then writes.keeps else off
+    let x := walk (g.clobber writes) sea permit b
+    let es := (x.requests.filter permit).eraseDups
     {pack g x.graph (.loop l ps is b os) with
       frag := opaqueFrag (RegionLICM.preheader (locals allow es) (bindLoop l ps is os es x.frag.code))
       requests := es.filter allow}
@@ -1819,7 +1830,7 @@ theorem walk_ok (g : Scope) (sea : PureSea) (p : Permit) (r : SRegion) :
       apply rd e _ ok
       apply List.mem_append_left
       exact List.mem_flatMap.mpr ⟨_,Array.mem_toList_iff.mpr (Array.mem_map.mpr ⟨a,mem,rfl⟩),he⟩
-  case case7 g sea p l ps is b os ih =>
+  case case7 g sea p l ps is b os _ _ ih =>
     intro m ρ s n h _ rd
     exact ⟨loop_ok ih m ρ n s h l ps is os p rd,fun run => clobber_ok h (stable run)⟩
   case case8 g sea p e b ih =>

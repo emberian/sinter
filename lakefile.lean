@@ -27,6 +27,27 @@ lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 lean_lib «Sinter» where
 
+/-- In-process Lean IR compiler. Resolve Lean symbols from the running executable
+    so a statically relinked Lean does not load a second runtime. -/
+target libsinter_meta_jit pkg : Dynlib := do
+  unless System.Platform.isLinux && System.Platform.target.startsWith "x86_64" do
+    error "libsinter_meta_jit requires Linux x86-64"
+  let some mod := pkg.findModule? `Sinter.Jit.MetaAbiBridge
+    | error "missing Sinter.Jit.MetaAbiBridge"
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_meta_jit.c")
+  let exports := pkg.dir / "host" / "sinter_meta_jit.map"
+  let symbols ← inputTextFile exports
+  let host ← buildO (pkg.buildDir / "c" / "sinter_meta_jit.o") src
+    #["-I", (← getLeanIncludeDir).toString]
+    #["-std=c11", "-fPIC", "-O2", "-Wall", "-Wextra", "-DNDEBUG"] "cc" getLeanTrace
+  let deps ← mod.transImports.fetch
+  symbols.bindM fun _ =>
+    deps.bindM fun trans => do
+      let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
+      let objs ← localMods.mapM (fun m => m.oExport.fetch)
+      buildSharedLib "sinter_meta_jit" (pkg.sharedLibDir / "libsinter_meta_jit.so")
+        (objs.push host) #[] #["-Wl,--version-script=" ++ exports.toString] #[] "cc" (plugin := true)
+
 /-- The Linux host driver can serve static usage before starting the Lean runtime.
     This object is linked only into the host compiler. -/
 target sinter_usage.o pkg : FilePath := do

@@ -60,27 +60,6 @@ def joinRegs (xs ys : RegSet) : RegSet :=
 
 end Sinter.Cert
 
-namespace Sinter.Ir.WfFast
-
-/-- Use the kernel's limb operations on arbitrary-precision naturals.
-    The highest possible bit is 65535, even for malformed input. -/
-def insert (set : Nat) (r : VReg) := set ||| (1 <<< r.toNat)
-def has (set : Nat) (r : VReg) := set.testBit r.toNat
-def bits : List VReg → Nat
-  | [] => 0
-  | x :: xs => insert (bits xs) x
-
-theorem has_bits (xs : List VReg) : has (bits xs) = xs.contains := by
-  funext r
-  induction xs with
-  | nil => simp [has, bits]
-  | cons x xs ih =>
-    unfold has at *
-    simp [bits, insert, Nat.shiftLeft_eq, Nat.testBit_two_pow, ih, UInt16.toNat_inj,
-          Bool.or_comm, eq_comm]
-
-end Sinter.Ir.WfFast
-
 namespace Sinter.Ir.Liveness
 open Sinter.Backend Sinter.Cert
 
@@ -93,21 +72,23 @@ structure Flow where
 
 /-- Keep replay order alongside the membership index. A register number
 is a UInt16, so even invalid input cannot request an unbounded shift. -/
-private structure Indexed where
+private structure Indexed (w : Nat) where
   regs : RegSet
-  mask : Nat
-  exactMask : mask = WfFast.bits regs
+  mask : WfFast.RegMask w
+  exactMask : mask = WfFast.bits w regs
 
-private def indexRegs (xs : RegSet) : Indexed := ⟨xs,WfFast.bits xs,rfl⟩
+private def indexRegs (w : Nat) (xs : RegSet) : Indexed w := ⟨xs,WfFast.bits w xs,rfl⟩
 
-private def Indexed.add (s : Indexed) (r : VReg) : Indexed :=
+variable {w : Nat}
+
+private def Indexed.add (s : Indexed w) (r : VReg) : Indexed w :=
   if WfFast.has s.mask r then s else
     ⟨r :: s.regs, WfFast.insert s.mask r, by rw [s.exactMask,WfFast.bits]⟩
 
-private def Indexed.join (s : Indexed) (xs : RegSet) := xs.foldl Indexed.add s
+private def Indexed.join (s : Indexed w) (xs : RegSet) := xs.foldl Indexed.add s
 
-private theorem Indexed.join_eq (s : Indexed) (xs : RegSet) :
-    s.join xs = indexRegs (joinRegs s.regs xs) := by
+private theorem Indexed.join_eq (s : Indexed w) (xs : RegSet) :
+    s.join xs = indexRegs w (joinRegs s.regs xs) := by
   induction xs generalizing s with
   | nil => cases s with | mk rs m h => subst m; rfl
   | cons x xs ih =>
@@ -115,8 +96,10 @@ private theorem Indexed.join_eq (s : Indexed) (xs : RegSet) :
     simp only [Indexed.add,joinRegs,List.foldl_cons,s.exactMask,WfFast.has_bits]
     split <;> rfl
 
+private def width (fn : SinterFunc) := (fn.numRegs.toNat + 63) / 64
+
 private def scan (fn : SinterFunc) (params : RegSet) (slots : List SinterSlot) :=
-  let (uses,defs) := slots.foldl (init := (indexRegs [],indexRegs params)) fun (u,d) sl =>
+  let (uses,defs) := slots.foldl (init := (indexRegs (width fn) [],indexRegs (width fn) params)) fun (u,d) sl =>
     (u.join ((slotUses fn sl).filter fun r => !WfFast.has d.mask r), d.join (slotDefs sl))
   (uses.regs,defs.regs)
 
@@ -127,11 +110,11 @@ private def scanList (fn : SinterFunc) (params : RegSet) (slots : List SinterSlo
 private theorem scan_eq (fn : SinterFunc) (params : RegSet) (slots : List SinterSlot) :
     scan fn params slots = scanList fn params slots := by
   suffices h : ∀ us ds : RegSet,
-      slots.foldl (init := (indexRegs us,indexRegs ds)) (fun (u,d) sl =>
+      slots.foldl (init := (indexRegs (width fn) us,indexRegs (width fn) ds)) (fun (u,d) sl =>
         (u.join ((slotUses fn sl).filter fun r => !WfFast.has d.mask r), d.join (slotDefs sl))) =
       (let p := slots.foldl (init := (us,ds)) (fun (u,d) sl =>
         (joinRegs u ((slotUses fn sl).filter fun r => !d.contains r), joinRegs d (slotDefs sl)))
-       (indexRegs p.1,indexRegs p.2)) by
+       (indexRegs (width fn) p.1,indexRegs (width fn) p.2)) by
     unfold scan scanList
     rw [h]; rfl
   induction slots with
@@ -162,7 +145,7 @@ private def lowRegs (xs : RegSet) := xs.all fun r => r < 1024
     cannot move the construction inside a filter or an all predicate. -/
 private inductive Membership where
   | short (xs : RegSet)
-  | dense (mask : Nat)
+  | dense (mask : WfFast.RegMask 16)
   | sparse (set : Std.HashSet VReg)
 
 private def Membership.has (s : Membership) (r : VReg) : Bool :=
@@ -173,7 +156,7 @@ private def Membership.has (s : Membership) (r : VReg) : Bool :=
 
 private def membership (xs : RegSet) : Membership :=
   if (xs.drop 16).isEmpty then .short xs
-  else if lowRegs xs then .dense (WfFast.bits xs)
+  else if lowRegs xs then .dense (WfFast.bits 16 xs)
   else .sparse (Std.HashSet.ofList xs)
 
 private theorem membership_eq (xs : RegSet) : (membership xs).has = xs.contains := by
@@ -204,7 +187,7 @@ private theorem extend_eq (xs ys : RegSet) (s : Std.HashSet VReg)
 
 private def merge (xs ys : RegSet) :=
   if (xs.drop 16).isEmpty && (ys.drop 16).isEmpty then joinRegs xs ys
-  else if lowRegs xs && lowRegs ys then ((indexRegs xs).join ys).regs
+  else if lowRegs xs && lowRegs ys then ((indexRegs 16 xs).join ys).regs
   else extend xs (Std.HashSet.ofList xs) ys
 
 private theorem merge_eq : merge = joinRegs := by

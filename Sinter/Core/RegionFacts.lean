@@ -138,6 +138,7 @@ def footprint : SRegion → Foot
   | .switch _ xs d _ => (xs.map fun x => footprint x).toList.foldr Foot.union (footprint d)
   | .loop _ _ _ b _ | .letVal _ b => footprint b
   | .cfg => {}
+  | .counted _ => {memory := true}
 termination_by r => sizeOf r
 
 variable {m : SinterModule} {ρ : Cache} {n k : Nat}
@@ -283,6 +284,10 @@ theorem stable {r : SRegion} (run : evalRegion m ρ r n s = some (k,.next t)) :
     obtain ⟨o,ho,h⟩ := run
     cases h
     exact (noNext _ _ _ _ ho).elim
+  case case11 =>
+    unfold Counted.run at run
+    split at run <;> cases run
+    exact ⟨rfl,fun _ _ => rfl,fun _ _ => rfl,by simp⟩
 
 structure Binding where
   e : Expr

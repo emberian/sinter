@@ -675,6 +675,28 @@ def openFile (src : Input) (extensions : Bool) : Result File := do
   let ((exts,rules,impl,tags),_) ← (decodeModuleEntries v v.fuel p).run {}
   return ⟨v,names,infos,isMod,exts,src.publicRules.getD rules,impl,tags⟩
 
+/-- Read persistent contracts independently of rewrite rules. Honor public
+entries even when the last companion has a different extension table. -/
+def contracts (src : Input) : Result (List (KName × KName)) := do
+  let v ← view src.bin src.siblings
+  let mut out := []
+  let name := KName.mkStr3 "Sinter" "Elab" "sinterContractExt"
+  for region in v.pub :: v.more do
+    let root ← v.readCtor region.hdr.rootObjectPtr "ModuleData"
+    for ep in ← v.readArray (← v.ctorObjPtr root 4) do
+      let pair ← v.readCtor ep "ModuleData.entry"
+      let np ← v.ctorObjPtr pair 0
+      let (ext,_) ← (decodeName v v.fuel {} np).run {}
+      if ext != name then continue
+      for p in ← v.readArray (← v.ctorObjPtr pair 1) do
+        let wrap ← v.readCtor p "ScopedEntry"
+        if wrap.hdr.tag != 0 then throw (.unexpectedTag wrap.off wrap.hdr.tag "Sinter contract")
+        let item ← v.readCtor (← v.ctorObjPtr wrap 0) "Sinter contract"
+        let (decl,_) ← (decodeName v v.fuel {} (← v.ctorObjPtr item 0)).run {}
+        let (kind,_) ← (decodeName v v.fuel {} (← v.ctorObjPtr item 1)).run {}
+        out := (decl,kind) :: out
+  return out.eraseDups
+
 /-- Entry discovery only needs the types and names of safe definitions.
 Theorem and opaque bodies stay behind their original pointers. -/
 def discover (src : Input) : Result (List DecodedConstVal) := do

@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RuntimeCache
+import Sinter.Core.ParallelScc
 import Sinter.Frontend.ResidentMiddle
 import Sinter.Frontend.OleanGraph
 
@@ -265,6 +266,7 @@ structure Job where
   summaries : Array AnfFunDecl
   profile : Bool
   fast : Bool
+  workers : Nat
 
 private def putLoc (b : CodeBuf) : RegLoc → CodeBuf
   | .erased => b.push8 0
@@ -466,14 +468,21 @@ private def decode (arm : Bool) (k : UnitKey) (bs : ByteArray) : Option Entry :=
   guard (summary.abi == k.summary.abi && symbolicLinks t.buf k.callees.size)
   return ⟨k.signature,summary,t,true⟩
 
+private def stencil (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
+    (d : DecodedFunc) (port : Option (List UInt8)) : Option Stencil := do
+  if arm then
+    let t ← match port with
+      | some text => Arm64.portTemplate heap m f d text
+      | none => Arm64.declTemplate heap m f d
+    return ⟨t.buf,(t.witness.alloc,#[]),t.target,t.blocks⟩
+  let t ← match port with
+    | some text => X64.portTemplate heap m f d text
+    | none => X64.declTemplate heap m f d
+  return ⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩
+
 private def generate (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
     (data : ReplayData) : Option Stencil := do
-  let d ← data.native
-  if arm then
-    let t ← Arm64.declTemplate heap m f d
-    return ⟨t.buf,(t.witness.alloc,#[]),t.target,t.blocks⟩
-  let t ← X64.declTemplate heap m f d
-  return ⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩
+  stencil arm heap m f (← data.native) none
 
 private def symbolic (t : Stencil) (k : UnitKey) : Option Stencil := do
   let fixes ← t.buf.fixups.mapM fun fix => do
@@ -505,21 +514,26 @@ private structure Piece where
   stencil : Stencil
   targets : Option (Array Nat)
 
-private def localPiece (job : Job) (arm heap : Bool) (m : SinterModule)
-    (f : SinterFunc) (data : ReplayData) : IO (Option (Stencil × Bool)) := do
-  let id := mixHash (hash (f.name,arm,heap)) (hash f.opsSlab)
+private def localId (arm heap : Bool) (f : SinterFunc) :=
+  mixHash (hash (f.name,arm,heap)) (hash f.opsSlab)
+
+private def lookupLocal (job : Job) (arm heap : Bool) (m : SinterModule)
+    (f : SinterFunc) : IO (Option Stencil) := do
+  let id := localId arm heap f
   if let some p := (← job.store.get).localPieces[id]? then
     if p.arm == arm && p.heap == heap && Opt.Dce.exactFuncEq p.input f &&
-        p.retains.all (fun (j,v) => isRetain m j == v) then return some (p.stencil,true)
-  let some t := generate arm heap m f data | return none
-  let some slots := data.slots | return none
+        p.retains.all (fun (j,v) => isRetain m j == v) then return some p.stencil
+  return none
+
+private def rememberLocal (job : Job) (arm heap : Bool) (m : SinterModule)
+    (f : SinterFunc) (slots : List SinterSlot) (t : Stencil) : IO Unit := do
+  let id := localId arm heap f
   let retains := slots.filterMap fun
     | .call _ _ _ j .. | .tailCall j .. => some (j,isRetain m j)
     | _ => none
   job.store.modify fun s =>
     let old := if s.localPieces.size ≥ 8192 then {} else s.localPieces
     {s with localPieces := old.insert id ⟨f,arm,heap,retains,t⟩}
-  return some (t,false)
 
 /-- The signature starts with a stable unit reference and the ordered
 unit references for the fixup vector. Back edges refer to the same key.
@@ -536,6 +550,18 @@ private def bindRefs (m : SinterModule) (rt : Nat) (ids : Array (Option DeclCone
       let some ref ← ids[j-rt]? | none
       b := putKey (b.push8 1) ref
   return {k with signature := (b.put k.signature).bytes}
+
+private inductive Request where
+  | hit (piece : Piece)
+  | localMiss (f : SinterFunc) (data : ReplayData)
+  | unitMiss (f : SinterFunc) (data : ReplayData) (key : UnitKey) (id : DeclConeHash) (path : String)
+
+private def Request.run (arm heap : Bool) (m : SinterModule) : Request → Option Piece
+  | .hit p => some p
+  | .localMiss f d => do return ⟨← generate arm heap m f d,none⟩
+  | .unitMiss f d k .. => do
+    let t ← generate arm heap m f d
+    return ⟨← symbolic t k,some k.callees⟩
 
 /-- Each miss is emitted as a single procedure with local branches
     resolved. Flow and register allocation are lazy even for disk hits. -/
@@ -576,8 +602,9 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
   let mut hits := 0
   let mut localHits := 0
   let mut disk := 0
-  let mut misses := 0
-  let mut pieces := #[]
+  -- Look up entries before launching tasks. Workers only see immutable
+  -- inputs and never race to publish a disk unit or update an IO.Ref.
+  let mut requests : Array Request := #[]
   let dir := job.units.directory
   for (f,data) in rows, i in [:rows.size] do
     if let some k := keys[i]! then
@@ -588,23 +615,36 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
         if let some (t,loaded) ← lookup job arm k id path then
           hits := hits + 1
           if loaded then disk := disk + 1
-          pieces := pieces.push (Piece.mk t (some k.callees))
-          continue
-        let some t := (generate arm heap m f data).bind (symbolic · k) | return none
-        let e := Entry.mk k.signature k.summary t false
-        remember job id e
-        if !job.fast then
-          try
-            if misses == 0 then IO.FS.createDirAll dir
-            if let some bs := encode e then OleanCatalog.publish path bs
-          catch err =>
-            if job.profile then IO.eprintln s!"CMX write failed {err}"
-        misses := misses + 1
-        pieces := pieces.push (Piece.mk t (some k.callees))
+          requests := requests.push (.hit ⟨t,some k.callees⟩)
+        else
+          requests := requests.push (.unitMiss f data k id path)
         continue
-    let some (t,reused) ← localPiece job arm heap m f data | return none
-    if reused then localHits := localHits + 1
-    pieces := pieces.push (Piece.mk t none)
+    if let some t ← lookupLocal job arm heap m f then
+      localHits := localHits + 1
+      requests := requests.push (.hit ⟨t,none⟩)
+    else
+      requests := requests.push (.localMiss f data)
+  let results := Sinter.Core.ParallelScc.taskMap job.workers (Request.run arm heap m) requests.toList
+  let mut pieces := Array.emptyWithCapacity requests.size
+  let mut misses := 0
+  for req in requests, result in results do
+    let some piece := result | return none
+    pieces := pieces.push piece
+    match req with
+    | .hit _ => pure ()
+    | .localMiss f data =>
+      let some slots := data.slots | return none
+      rememberLocal job arm heap m f slots piece.stencil
+    | .unitMiss _ _ k id path =>
+      let e := Entry.mk k.signature k.summary piece.stencil false
+      remember job id e
+      if !job.fast then
+        try
+          if misses == 0 then IO.FS.createDirAll dir
+          if let some bs := encode e then OleanCatalog.publish path bs
+        catch err =>
+          if job.profile then IO.eprintln s!"CMX write failed {err}"
+      misses := misses + 1
   if job.profile then
     IO.eprintln s!"CMX hits={hits} disk={disk} misses={misses} fresh={rows.size-hits-misses-localHits} local={localHits}"
   return some pieces
@@ -645,26 +685,78 @@ private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
   let out ← img.buf.resolve img.targets img.blocks
   return (out.bytes,img.funcs,out.obs)
 
+private def linkX64 (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy) (pieces : Array Piece) : Option (ByteArray × X64.X64ModWitness) := do
+  let (bs,fs,obs) ← splice seed pieces m (if heap then some policy else none)
+      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
+      ⟨t.witness.1,pc,blocks,t.witness.2⟩
+  return (bs,⟨fs,obs⟩)
+
+private def linkArm64 (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy) (pieces : Array Piece) : Option (ByteArray × Arm64.Arm64ModWitness) := do
+  let (bs,fs,obs) ← splice seed pieces m (if heap then some policy else none)
+      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
+      ⟨t.witness.1,pc,blocks⟩
+  return (bs,⟨fs,obs⟩)
+
+
+/-- Fresh and spliced modules share the resident cache's linker. The
+runtime, call indices, heap bridges, folding policy and observation
+tables are fixed before scheduling the procedure templates. -/
+private def compilePieces (workers : Nat) (arm heap : Bool) (m : SinterModule)
+    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
+    Option (Array Piece) := do
+  guard (start + ds.size == m.funcs.size)
+  let order ← Sinter.Core.ParallelScc.nativeOrder start ds
+  Sinter.Core.ParallelScc.orderedMap workers order ds.size fun i => do
+    let f ← m.funcs[start+i]?
+    let d ← ds[i]?
+    let replacement := port.bind fun (k,text) => if k == start+i then some text else none
+    return ⟨← stencil arm heap m f d replacement,none⟩
+
+private theorem compilePieces_eq (workers : Nat) (arm heap : Bool) (m : SinterModule)
+    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
+    compilePieces workers arm heap m start ds port = compilePieces 1 arm heap m start ds port := by
+  simp only [compilePieces,Sinter.Core.ParallelScc.orderedMap_eq workers]
+
+def emitX64 (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none) :
+    Option (ByteArray × X64.X64ModWitness) := do
+  let pieces ← compilePieces workers false heap m seed.funcs.size ds port
+  linkX64 m heap seed policy pieces
+
+def emitArm64 (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none) :
+    Option (ByteArray × Arm64.Arm64ModWitness) := do
+  let pieces ← compilePieces workers true heap m seed.funcs.size ds port
+  linkArm64 m heap seed policy pieces
+
+theorem emitX64_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
+    emitX64 workers m heap seed policy ds port = emitX64 1 m heap seed policy ds port := by
+  simp only [emitX64,compilePieces_eq workers]
+
+theorem emitArm64_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
+    emitArm64 workers m heap seed policy ds port = emitArm64 1 m heap seed policy ds port := by
+  simp only [emitArm64,compilePieces_eq workers]
+
 def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
     (policy : FoldPolicy := {}) :
     IO (Option (ByteArray × X64.X64ModWitness)) := do
   let some pieces ← prepare job false heap m seed.funcs.size | return none
   let start ← IO.monoNanosNow
-  let some (bs,fs,obs) := splice seed pieces m (if heap then some policy else none)
-      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
-      ⟨t.witness.1,pc,blocks,t.witness.2⟩ | return none
+  let out := linkX64 m heap seed policy pieces
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceX64 {(← IO.monoNanosNow)-start} ns"
-  return some (bs,⟨fs,obs⟩)
+  return out
 
 def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
     (policy : FoldPolicy := {}) :
     IO (Option (ByteArray × Arm64.Arm64ModWitness)) := do
   let some pieces ← prepare job true heap m seed.funcs.size | return none
   let start ← IO.monoNanosNow
-  let some (bs,fs,obs) := splice seed pieces m (if heap then some policy else none)
-      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
-      ⟨t.witness.1,pc,blocks⟩ | return none
+  let out := linkArm64 m heap seed policy pieces
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceArm64 {(← IO.monoNanosNow)-start} ns"
-  return some (bs,⟨fs,obs⟩)
+  return out
 
 end Sinter.Backend.DeclCache

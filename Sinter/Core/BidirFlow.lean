@@ -147,22 +147,28 @@ theorem Cell.monotone {a b : Cell} (h : a.le b) (d : BwdDemand) (u : Bool) (f : 
   · simp only [accumulate,Bool.or_eq_true]
     exact Or.imp_left h3
 
-/-- A declaration has its own dense register file. Sparse outliers above
-the linear allocation budget are treated conservatively. -/
+/-- Fresh worker IDs are module-global. Bound dense storage by the size
+of this body, and retain facts for sparse binders in a separate map. -/
 structure Flow where
   vars : Array Cell
-  joins : Array (Option NodeId)
+  distant : Std.TreeMap Nat Cell := {}
+  joins : Std.TreeMap Nat NodeId := {}
   changed : Bool := false
   rounds : Nat := 0
   deriving Inhabited
 
-def unknown : Cell := ⟨some Top,EscapesWhole,true⟩
-@[inline] def Flow.atVar (s : Flow) (x : Nat) := s.vars[x]?.getD unknown
+@[inline] def Flow.atVar (s : Flow) (x : Nat) : Cell :=
+  if h : x < s.vars.size then s.vars[x] else s.distant.getD x {}
+
+@[inline] def Flow.write (s : Flow) (x : Nat) (c : Cell) : Flow :=
+  if h : x < s.vars.size then {s with vars := s.vars.set x c}
+  else {s with distant := s.distant.insert x c}
+
 @[inline] def Flow.note (s : Flow) (x : Nat) (d : BwdDemand) (consumes := false)
     (f : Reach := none) : Flow :=
   let c := s.atVar x
   let b := c.accumulate d consumes f
-  if b = c then s else {s with vars := s.vars.setIfInBounds x b, changed := true}
+  if b = c then s else {s.write x b with changed := true}
 
 @[inline] def Flow.use (s : Flow) (a : AnfAtom) (d : BwdDemand := EscapesWhole)
     (consumes := true) :=
@@ -208,21 +214,21 @@ def infer (a : AnfArena) (s : Flow) (i : Nat) (n : Row) : Reach :=
 /-- Rebinding barriers include arm and loop parameters, even when the
 incoming path is as yet unreachable. Duplicate join IDs are ambiguous. -/
 def index (a : AnfArena) : Flow := Id.run do
-  let cap := 64 + a.size * 2 + a.pool.size / 3
-  let mut s : Flow := ⟨Array.replicate cap {},Array.replicate cap none,false,0⟩
+  let cap := a.size * 2 + a.pool.size / 3
+  let mut s : Flow := {vars := Array.replicate cap {}}
   for i in [:a.size] do
     let n := a.row i
     if n.op == .jp then
-      let dest := if s.joins[n.x]?.join.isSome then 0xffffffff else i.toUInt32
-      s := {s with joins := s.joins.setIfInBounds n.x (some dest)}
+      let dest := if s.joins.contains n.x then 0xffffffff else i.toUInt32
+      s := {s with joins := s.joins.insert n.x dest}
     if n.op == .jp || n.op == .arm || n.op == .reset then
       for k in [(if n.op == .reset then 1 else 0):n.count] do
         if let .var x := n.arg k then
-          s := {s with vars := s.vars.setIfInBounds x {fact := some Top}}
+          s := s.write x {fact := some Top}
   return s
 
 @[inline] def edge (a : AnfArena) (s : Flow) (n : Row) : Flow := Id.run do
-  let some j := s.joins[n.x]?.join | return s.useAll n
+  let some j := s.joins.get? n.x | return s.useAll n
   if j == 0xffffffff then return s.useAll n
   if n.count != a.countAt j then return s.useAll n
   let mut s := s
@@ -1241,5 +1247,39 @@ theorem bidirOptimize_sound {a b : AnfArena} {i j : NodeId} {e : AnfExp}
   unfold DenotesExp
   simp only [AnfArena.view_withDecls]
   exact ⟨_,ok.shape rfl,ok.exp⟩
+
+
+/-- Each declaration has its own lexical join namespace. The arena is
+discarded after decoding the relocated root. A representation overflow
+leaves the original declaration intact. -/
+def bidirBody? (e : AnfExp) : Option AnfExp := do
+  let (i,a) ← (packExp e).run {}
+  let (j,b) ← bidirOptimize a i
+  unpackExp b j
+
+theorem bidirBody_sound (e : AnfExp) : Sim e ((bidirBody? e).getD e) := by
+  cases h : bidirBody? e with
+  | none => exact fun _ _ _ => Pass.refl _ _ _ _
+  | some f =>
+    obtain ⟨⟨i,a⟩,ha,h⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨⟨j,b⟩,hb,h⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨g,hg,ok⟩ := bidirOptimize_sound (pack_denotes ha) hb
+    change unpackExp b j = some f at h
+    simp only [unpackExp,show b.view j = .exp g from hg,Option.some.injEq] at h
+    subst f
+    exact ok
+
+/-- The worker and PAP rewrites use the ordinary tagged calling
+convention. Keep raw field and result layouts intact. -/
+def bidirPass : VerifiedAnfPass where
+  edit d :=
+    let l := d.layout
+    if l.wide.isEmpty && !l.wideResult then (bidirBody? d.body).getD d.body else d.body
+  ok := by
+    intro d vs _ ds
+    dsimp only
+    split
+    · exact bidirBody_sound _ _ _ _
+    · exact Pass.refl _ _ _ _
 
 end Sinter.Core

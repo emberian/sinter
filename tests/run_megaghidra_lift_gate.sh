@@ -111,3 +111,143 @@ reject a801750
 reject a8017504 --offset -1
 reject a8017504 --arch x86_64 --arch arm64
 echo 'PASS Isle lift, byte-exact roundtrip, container sections and refusals'
+
+# Exercise the actual slab, structured interpreter, guest VM and oracle.
+lake env lean --run tests/megaghidra.lean "$out" | tee "$out/oracle"
+grep -Fq 'divergence = some 5' "$out/oracle"
+
+whole() {
+  local name=$1 arch=$2
+  "$cli" decompile "$out/$name" --arch "$arch" > "$out/$name.lean"
+  cmp "$out/$name.lean" "$out/$name.expected"
+  "$cli" lift "$out/$name" --arch "$arch" > "$out/$name.ir"
+  grep -Fq 'SRegion.' "$out/$name.ir"
+}
+for stem in fnv quarter search; do
+  whole "x$stem" x86_64
+  whole "a$stem" arm64
+done
+whole crossed x86_64
+whole swap sbpf
+whole round sbpf
+grep -q 'loop ' "$out/xfnv.ir"
+grep -q 'loop ' "$out/afnv.ir"
+grep -q 'branch ' "$out/swap.ir"
+grep -q 'let rec dispatch' "$out/crossed.lean"
+for field in reserveX reserveY feeBps amountIn; do
+  grep -Fq "pool.$field" "$out/swap.lean"
+done
+
+# A complete diamond, short/near Jcc, both test-bit senses and a stack
+# spill. The offset of the test branch is relative to its own PC on ARM.
+decompile() {
+  "$cli" decompile "$3" --arch "$2" > "$out/$1.lean"
+}
+decompile diamond x86_64 4885ff7407b801000000eb05b802000000c3
+decompile nearcc x86_64 4885ff0f840a000000b801000000e905000000b802000000c3
+decompile bitzero arm64 4000f8b6200080d2c0035fd6
+decompile bitone arm64 4000f8b7200080d2c0035fd6
+decompile spill sbpf '7b2af8ff00000000 79a0f8ff00000000 9500000000000000'
+decompile choose sbpf 'a501020005000000 b700000001000000 0500010000000000 b700000002000000 9500000000000000'
+
+# Combine the unmodified bodies under distinct names to check every
+# recovered definition and concrete calls with one Lean startup.
+python3 - "$out" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+with (p / "Recovered.lean").open("w") as f:
+    print("import Sinter.MegaGhidra.AlgebraicCleanAndRepIso", file=f)
+    print("open Sinter.MegaGhidra Sinter.Ir\nnamespace Output", file=f)
+    for path in sorted(p.glob("*.lean")):
+        if path.name == "Recovered.lean":
+            continue
+        source = path.read_text()
+        assert source.count("def recovered") == 1
+        print("def " + path.stem + source.split("def recovered")[1], file=f)
+PY
+cat >> "$out/Recovered.lean" <<'LEAN'
+private def helloView : ArenaView := ⟨0,7,5,"hello".toUTF8 ++ ⟨Array.replicate 24 0⟩⟩
+private def sortedView := (PoolState.mk 2 5 5 9).view
+#guard swap ⟨1000,2000,30,100⟩ == some 180
+#guard swap ⟨1000,2000,30,0x100000000⟩ == some 0
+#guard swap ⟨0,4,5,0⟩ == some 0
+#guard xfnv 10 helloView 5 0 == some 0xa430d84680aabd0b
+#guard afnv 10 helloView 0 5 == some 0xa430d84680aabd0b
+#guard xfnv 2 helloView 5 0 == none
+#guard xquarter 0x11111111 0x01020304 0x9b8d6f43 0x01234567 == some 0xcb1cf8ce
+#guard aquarter 0x11111111 0x01020304 0x9b8d6f43 0x01234567 == some 0xcb1cf8ce
+#guard xsearch 50 sortedView 5 4 0 == some 1
+#guard asearch 50 sortedView 0 4 6 == some 3
+#guard crossed 50 7 1 == some 0
+#guard crossed 50 7 0 == some 0
+#guard diamond 0 == some 2 && diamond 1 == some 1
+#guard nearcc 0 == some 2 && nearcc 1 == some 1
+#guard bitzero 2 == some 2 && bitzero 0x8000000000000000 == some 1
+#guard bitone 2 == some 1 && bitone 0x8000000000000000 == some 0x8000000000000000
+#guard choose 4 == some 2 && choose 5 == some 1
+#guard ((spill sortedView 123 32).map Prod.fst) == some 123
+
+-- The specifications quantify over words, memory and fuel. Reducing
+-- the examples alone would miss a disagreement on a different path.
+theorem swap_exact (p : PoolState) :
+    swap p = some (
+      let net := p.amountIn * (10000 - p.feeBps) / 10000
+      if p.reserveX ≥ 2^32 ∨ p.reserveY ≥ 2^32 ∨ p.amountIn ≥ 2^32 ∨
+          p.feeBps > 10000 ∨ p.reserveX + net = 0 then 0
+      else net * p.reserveY / (p.reserveX + net)) := by
+  have lim : (2^32 : UInt64) = 4294967296 := by decide
+  simp only [swap,lim,beq_iff_eq]
+  grind
+
+theorem quarter_agrees (a b c d : UInt64) :
+    xquarter a b c d = aquarter a b c d := by rfl
+
+private theorem fnv_step (m : ArenaView) (k : Nat) (h n i prime : UInt64) :
+    xfnv.block1 m some k h n i prime = afnv.block1 m some k h n prime i := by
+  induction k generalizing h n i with
+  | zero => rfl
+  | succ k ih =>
+    simp only [xfnv.block1,afnv.block1,ih]
+    cases (n - 1 != 0) <;> rfl
+
+theorem fnv_agrees (m : ArenaView) (k : Nat) (n i : UInt64) :
+    xfnv k m n i = afnv k m i n := by
+  simp only [xfnv,afnv,fnv_step,bne]
+  cases (n == 0) <;> rfl
+
+private theorem search_step (m : ArenaView) (k pc : Nat) (lo mid key hi base : UInt64) :
+    xsearch.dispatch m k pc lo mid key hi base =
+      asearch.dispatch m k pc base hi key lo mid := by
+  induction k generalizing pc lo mid hi base key with
+  | zero => rfl
+  | succ k ih =>
+    rw [xsearch.dispatch.eq_def,asearch.dispatch.eq_def]
+    dsimp only
+    split <;> simp only [ih]
+
+theorem search_agrees (m : ArenaView) (k : Nat) (key hi base : UInt64) :
+    xsearch k m key hi base = asearch k m base hi key := search_step m k 0 0 0 key hi base
+end Output
+LEAN
+lake env lean "$out/Recovered.lean"
+
+# A backward edge before PC zero, entry into an instruction, missing
+# terminators, LDDW continuation targets and unsupported instructions.
+refuse() {
+  if "$cli" decompile "$1" --arch "$2" >"$out/reject" 2>&1; then
+    echo "unexpected decompile success for $1 ($2)" >&2
+    exit 1
+  fi
+  grep -Eqi 'unrecognized|invalid|cannot read' "$out/reject"
+}
+refuse ebfdc3 x86_64
+refuse eb014889c8c3 x86_64
+refuse 4889c8 x86_64
+refuse 7400c3 x86_64
+refuse 20000054c0035fd6 arm64
+refuse 00000094 arm64
+refuse 9500 sbpf
+refuse '0500010000000000 1800000000000000 0000000000000000 9500000000000000' sbpf
+refuse '8500000000000000 9500000000000000' sbpf
+echo 'PASS multi-block lift and recovered Lean execution on all three targets'

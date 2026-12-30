@@ -1,8 +1,11 @@
 sinterc — Sinter zero-C certified native compiler
 
 Usage:
-  sinterc lift <file_or_hex> [--arch x86_64|arm64] [--offset N] [--len M] [--roundtrip]
-    Lift one exact Isle window. Offsets are in raw bytes or relative to the text section.
+  sinterc lift <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M] [--roundtrip]
+    Lift an Isle window or a complete leaf function. --roundtrip requires an Isle window.
+  sinterc decompile <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M]
+    Print pure Lean for an integer leaf function. Offsets are relative to the code section.
+    The sbpf target uses v3. Memory arguments are arena offsets. Loops take explicit fuel.
     Raw inputs default to x86_64. ELF64 and Mach-O64 supply the architecture.
   sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl> ...] --out-dir <dir> [--name <stem>]
                         [--plugin] [--allow-partial] [--profile] [--fip-stats] [--no-runtime] [--fuel <N>]
@@ -22,7 +25,14 @@ Usage:
   --catalog <path> | --cache-catalog | --no-catalog selects the toolchain index.
   --lib-list <path> prepends an immutable toolchain path list, one file per line.
   --incremental reuses unchanged batch library inputs supplied with --lib-list.
+  --jobs N selects up to 64 native workers for compile-olean. The Linux host
+  defaults to LEAN_NUM_THREADS when set. Use --jobs 1 for serial compilation.
   --fresh-runtime bypasses native templates for comparison.
+  sinterc inspect <in1.olean> [in2.olean ...] [--entry <Decl> ...] --json
+    Report managed ANF sites, slab balances and checked x86-64 and ARM64 layouts.
+  --enforce-fip <fn,...>  --enforce-zero-alloc <fn,...>  --enforce-no-pap <fn,...>
+    Apply to inspect or standalone compile-olean. Import Sinter.Elab.Contracts
+    to persist @[sinter_fip], @[sinter_zero_alloc] and @[sinter_no_pap].
   sinterc inspect-olean <in.olean>
 
   --target host|x86_64|arm64|all selects native outputs (compile-olean defaults to host).

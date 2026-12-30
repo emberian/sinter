@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Backend.X64Encoding
 import Sinter.Backend.NativeLayout
 import Sinter.Backend.HeapCall
 import Sinter.Backend.RuntimeTemplate
@@ -31,198 +32,6 @@ set_option autoImplicit false
 namespace Sinter.Backend.X64
 
 open Sinter.Ir Sinter.Backend
-
-/-! ## 1. Architectural x86-64 Register Encoding (`0..15`) -/
-
-abbrev PReg := UInt8
-
-def rax : PReg := 0
-def rcx : PReg := 1
-def rdx : PReg := 2
-def rbx : PReg := 3
-def rsp : PReg := 4
-def rbp : PReg := 5
-def rsi : PReg := 6
-def rdi : PReg := 7
-def r8  : PReg := 8
-def r9  : PReg := 9
-def r10 : PReg := 10
-def r11 : PReg := 11
-def r12 : PReg := 12
-def r13 : PReg := 13
-def r14 : PReg := 14
-def r15 : PReg := 15 -- Pinned `arenas` table base pointer
-
-/-- Map allocatable register index `0..9` to physical x86-64 GPR (disjoint from `rax, rcx, rdx, rsp, rbp, r15`). -/
-def physGprOf : UInt8 → PReg
-  | 0 => rbx
-  | 1 => r12
-  | 2 => r13
-  | 3 => r14
-  | 4 => rsi
-  | 5 => rdi
-  | 6 => r8
-  | 7 => r9
-  | 8 => r10
-  | _ => r11
-
-/-- SysV AMD64 incoming scalar argument registers `a0..a4` (`rdi` is `arenas`). -/
-def abiArgReg : Nat → PReg
-  | 0 => rsi
-  | 1 => rdx
-  | 2 => rcx
-  | 3 => r8
-  | _ => r9
-
-/-- Map allocatable XMM index `0..11` to physical `xmm0..xmm11` (`xmm12..xmm15` reserved as scratch!). -/
-@[inline] def physSimdOf (idx : UInt8) : PReg := idx &&& 15
-
-def xmm12 : PReg := 12
-def xmm13 : PReg := 13
-def xmm14 : PReg := 14
-def xmm15 : PReg := 15
-
-/-! ## 2. Compact Intel SDM x86-64 Byte Encoders -/
-
-@[inline] def u16LE (v : UInt16) := Encoding.two v.toUInt8 (v >>> 8).toUInt8
-@[inline] def u32LE := Encoding.word
-@[inline] def u64LE (v : UInt64) := u32LE v.toUInt32 ++ u32LE (v >>> 32).toUInt32
-
-@[inline] def rex (w r x b : Bool) : UInt8 :=
-  0x40 + (if w then 8 else 0) + (if r then 4 else 0) + (if x then 2 else 0) + (if b then 1 else 0)
-
-@[inline] def rexOpt32 (r x b : Bool) : Encoding :=
-  if r || x || b then (Encoding.one (rex false r x b)) else Encoding.nil
-
-@[inline] def modrm (mod reg rm : UInt8) : UInt8 :=
-  ((mod &&& 3) <<< 6) ||| ((reg &&& 7) <<< 3) ||| (rm &&& 7)
-
-@[inline] def sib (scale idx base : UInt8) : UInt8 :=
-  ((scale &&& 3) <<< 6) ||| ((idx &&& 7) <<< 3) ||| (base &&& 7)
-
-@[inline] def fitsDisp8 (d : Int) : Bool :=
-  decide (-128 ≤ d ∧ d ≤ 127)
-
-@[inline] def disp8Byte (d : Int) : UInt8 :=
-  (Int8.ofInt d).toUInt8
-
-@[inline] def disp32Bytes (d : Int) : Encoding :=
-  u32LE (Int32.ofInt d).toUInt32
-
-/-- Encode `[base + disp]` ModRM + optional SIB + displacement bytes. -/
-def memBaseDisp (regField base : PReg) (disp : Int) : Encoding :=
-  let bLo := base &&& 7
-  let needSib := bLo == 4 -- rsp / r12
-  if disp == 0 && bLo != 5 then
-    if needSib then (Encoding.two (modrm 0 regField 4) (sib 0 4 bLo))
-    else (Encoding.one (modrm 0 regField bLo))
-  else if fitsDisp8 disp then
-    if needSib then (Encoding.three (modrm 1 regField 4) (sib 0 4 bLo) (disp8Byte disp))
-    else (Encoding.two (modrm 1 regField bLo) (disp8Byte disp))
-  else
-    if needSib then (Encoding.two (modrm 2 regField 4) (sib 0 4 bLo)) ++ disp32Bytes disp
-    else (Encoding.one (modrm 2 regField bLo)) ++ disp32Bytes disp
-
-/-- Encode `[base + idx]` (`idx ≠ rsp`) ModRM + SIB (`disp = 0`, or `disp8 = 0` when `base ∈ {rbp, r13}`). -/
-def memBaseIdx (regField base idx : PReg) : Encoding :=
-  let bLo := base &&& 7
-  let iLo := idx &&& 7
-  if bLo == 5 then
-    (Encoding.three (modrm 1 regField 4) (sib 0 iLo bLo) 0)
-  else
-    (Encoding.two (modrm 0 regField 4) (sib 0 iLo bLo))
-
-/-- `PUSH r64` / `POP r64`. -/
-def encPush (r : PReg) : Encoding :=
-  (if r ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0x50 + (r &&& 7)))
-
-def encPop (r : PReg) : Encoding :=
-  (if r ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0x58 + (r &&& 7)))
-
-/-- `MOV dst64, src64` (`REX.W 89 /r`). -/
-def encMov64rr (dst src : PReg) : Encoding :=
-  if dst == src then Encoding.nil
-  else (Encoding.three (rex true (src ≥ 8) false (dst ≥ 8)) 0x89 (modrm 3 src dst))
-
-/-- `MOV dst32, src32` (`[REX] 89 /r`, zero-extends to 64-bit). -/
-def encMov32rr (dst src : PReg) : Encoding :=
-  rexOpt32 (src ≥ 8) false (dst ≥ 8) ++ (Encoding.two 0x89 (modrm 3 src dst))
-
-/-- `MOV dst64, imm64` (compact `xor r32, r32` for `0`, `mov r32, imm32` for `< 2^32`, `movabs` otherwise). -/
-def encMov64ri (dst : PReg) (imm : UInt64) : Encoding :=
-  if imm == 0 then
-    rexOpt32 (dst ≥ 8) false (dst ≥ 8) ++ (Encoding.two 0x31 (modrm 3 dst dst))
-  else if imm < 0x100000000 then
-    (if dst ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0xB8 + (dst &&& 7))) ++ u32LE imm.toUInt32
-  else
-    (Encoding.two (rex true false false (dst ≥ 8)) (0xB8 + (dst &&& 7))) ++ u64LE imm
-
-/-- `MOV dst64, [base + disp]` (`REX.W 8B /r`). -/
-def encLoad64Disp (dst base : PReg) (disp : Int) : Encoding :=
-  (Encoding.two (rex true (dst ≥ 8) false (base ≥ 8)) 0x8B) ++ memBaseDisp dst base disp
-
-/-- `MOV [base + disp], src64` (`REX.W 89 /r`). -/
-def encStore64Disp (base src : PReg) (disp : Int) : Encoding :=
-  (Encoding.two (rex true (src ≥ 8) false (base ≥ 8)) 0x89) ++ memBaseDisp src base disp
-
-/-- Indexed load `dst := [base + idx]` for `MemWidth` (`w8..w64`) with zero/sign extension. -/
-def encLoadIndexed (w : MemWidth) (zext : Bool) (dst base idx : PReg) : Encoding :=
-  let r := dst ≥ 8
-  let x := idx ≥ 8
-  let b := base ≥ 8
-  match w, zext with
-  | .w8, true   => rexOpt32 r x b ++ (Encoding.two 0x0F 0xB6) ++ memBaseIdx dst base idx
-  | .w8, false  => (Encoding.three (rex true r x b) 0x0F 0xBE) ++ memBaseIdx dst base idx
-  | .w16, true  => rexOpt32 r x b ++ (Encoding.two 0x0F 0xB7) ++ memBaseIdx dst base idx
-  | .w16, false => (Encoding.three (rex true r x b) 0x0F 0xBF) ++ memBaseIdx dst base idx
-  | .w32, true  => rexOpt32 r x b ++ (Encoding.one 0x8B) ++ memBaseIdx dst base idx
-  | .w32, false => (Encoding.two (rex true r x b) 0x63) ++ memBaseIdx dst base idx
-  | _, _        => (Encoding.two (rex true r x b) 0x8B) ++ memBaseIdx dst base idx
-
-/-- Indexed store `[base + idx] := src` for `MemWidth` (`w8..w64`). -/
-def encStoreIndexed (w : MemWidth) (base idx src : PReg) : Encoding :=
-  let r := src ≥ 8
-  let x := idx ≥ 8
-  let b := base ≥ 8
-  match w with
-  | .w8  => (Encoding.two (rex false r x b) 0x88) ++ memBaseIdx src base idx
-  | .w16 => (Encoding.one 0x66) ++ rexOpt32 r x b ++ (Encoding.one 0x89) ++ memBaseIdx src base idx
-  | .w32 => rexOpt32 r x b ++ (Encoding.one 0x89) ++ memBaseIdx src base idx
-  | _    => (Encoding.two (rex true r x b) 0x89) ++ memBaseIdx src base idx
-
-/-- `ADD/OR/AND/SUB/XOR/CMP dst, src` (64-bit or 32-bit). -/
-def encBinRr (is64 : Bool) (opc : UInt8) (dst src : PReg) : Encoding :=
-  let pref := if is64 then (Encoding.one (rex true (src ≥ 8) false (dst ≥ 8))) else rexOpt32 (src ≥ 8) false (dst ≥ 8)
-  pref ++ (Encoding.two opc (modrm 3 src dst))
-
-/-- Group-1 immediate `op dst, sign-ext imm32` (`83 /ext ib` when `fitsDisp8`, `81 /ext id` otherwise). -/
-def encGrp1Imm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm : Int) : Encoding :=
-  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
-  if fitsDisp8 imm then
-    pref ++ (Encoding.three 0x83 (modrm 3 ext dst) (disp8Byte imm))
-  else
-    pref ++ (Encoding.two 0x81 (modrm 3 ext dst)) ++ disp32Bytes imm
-
-/-- `SHL/SHR/SAR dst, CL` (`D3 /ext`). -/
-def encShiftCl (is64 : Bool) (ext : UInt8) (dst : PReg) : Encoding :=
-  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
-  pref ++ (Encoding.two 0xD3 (modrm 3 ext dst))
-
-/-- `SHL/SHR/SAR dst, imm8` (`C1 /ext ib`). -/
-def encShiftImm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm8 : UInt8) : Encoding :=
-  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
-  pref ++ (Encoding.three 0xC1 (modrm 3 ext dst) imm8)
-
-/-- `IMUL dst, src` (`0F AF /r`). -/
-def encImulRr (is64 : Bool) (dst src : PReg) : Encoding :=
-  let pref := if is64 then (Encoding.one (rex true (dst ≥ 8) false (src ≥ 8))) else rexOpt32 (dst ≥ 8) false (src ≥ 8)
-  pref ++ (Encoding.three 0x0F 0xAF (modrm 3 dst src))
-
-/-- SETcc writes AL, then MOVZX writes the entire result register. -/
-private def encSetccInto (dst : PReg) (ccCode : UInt8) : Encoding :=
-  (Encoding.four 0x0F (0x90 + (ccCode &&& 15)) 0xC0 (rex true (dst ≥ 8) false false) ++ Encoding.three 0x0F 0xB6 (modrm 3 dst rax))
-
-def encSetccRax (ccCode : UInt8) : Encoding := encSetccInto rax ccCode
 
 private def encCmov (ccCode : UInt8) (dst src : PReg) : Encoding :=
   (Encoding.four (rex true (dst ≥ 8) false (src ≥ 8)) 0x0F (0x40 + ccCode) (modrm 3 dst src))
@@ -895,7 +704,7 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .f64x2Min => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true false ++ storeSimdFrom plan xmm12 dst
     | .f64x2Max => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true true ++ storeSimdFrom plan xmm12 dst
 
-private def gprInput (plan : AllocPlan) (r : VReg) (scratch : PReg) : Encoding × PReg :=
+def gprInput (plan : AllocPlan) (r : VReg) (scratch : PReg) : Encoding × PReg :=
   match plan.locOf r with
   | .physGpr p => (Encoding.nil, physGprOf p)
   | _ => (loadVRegInto plan r scratch, scratch)
@@ -907,7 +716,7 @@ private def gprOutput (plan : AllocPlan) (r : VReg) : PReg × Encoding :=
 
 /-- Return RAX = (idx + zeroExtend(disp)) & view.mask and RDX = view.base.
     LEA sign-extends its disp32, so large unsigned displacements need a register. -/
-private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
+def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
     Encoding :=
   let vOff : Int := 32 * (vid.toNat : Int)
   let sum :=
@@ -920,7 +729,7 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
   sum ++ (Encoding.two (rex true false false true) 0x23) ++ memBaseDisp rax r15 (vOff + 8) ++
   encLoad64Disp rdx r15 vOff
 
-private def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding :=
+def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding :=
   emitSliceAddress p v i d ++ encGrp1Imm true 4 rax (-8) ++ encBinRr true 0x01 rdx rax
 
 -- All operands use reserved scratch registers. CMPXCHG updates RAX on
@@ -1640,9 +1449,10 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
   let nf := m.funcs.size
   let start := seed.funcs.size
   guard (decoded.size + start == nf)
-  let mut cursor := seed.buf.size
-  let mut revChunks : List (List UInt8) := []
-  let mut fixes : Array Fixup := #[]
+  -- Reserve one buffer including the prefix. Writers record fixup PCs
+  -- directly in module coordinates, including table displacements.
+  let capacity := decoded.foldl (fun n d => n + d.blocks.foldl (fun k b => k + 16 * b.size) 32) seed.buf.size
+  let mut buf := (CodeBuf.empty capacity).put seed.buf.bytes
   let mut obs := seed.buf.obs
   let mut funcs := seed.funcs
   let mut targets := seed.targets
@@ -1652,7 +1462,7 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
     let p ← match plans[fi-start]? with
       | some ready => pure ready
       | none => do pure (prepare fn (← decoded[fi-start]?) heap)
-    let entry := cursor
+    let entry := buf.size
     -- The port occupies its declared call index. CodeBuf resolves callers
     -- to this entry alongside every other forward or backward target.
     if let some (i, bytes) := port then
@@ -1660,18 +1470,15 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
         targets := targets.push (if heap then entry + (heapEntry fn.arity).length else entry)
         funcs := funcs.push ⟨p.plan, entry, #[], #[]⟩
         blocks := blocks.push #[]
-        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-        cursor := c'; revChunks := r'; fixes := f'
+        buf := bytes.write buf
         continue
     if heap then
-      let (c', r', f') := CodeBuf.appendChunk (heapEntry fn.arity) cursor revChunks fixes
-      cursor := c'; revChunks := r'; fixes := f'
-    targets := targets.push cursor
+      buf := (heapEntry fn.arity).write buf
+    targets := targets.push buf.size
     if p.info.delayed.isNone then
-      let (c', r', f') := CodeBuf.appendChunk p.setup cursor revChunks fixes
-      cursor := c'; revChunks := r'; fixes := f'
+      buf := p.setup.write buf
     let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
-    let (destinations,widths) ← if heap && p.blocks.size > 1 then relax fn p cursor body
+    let (destinations,widths) ← if heap && p.blocks.size > 1 then relax fn p buf.size body
       else some (#[],#[])
     let mut points := p.plan.liveAtObs
     let mut offsets := Array.emptyWithCapacity p.blocks.size
@@ -1679,46 +1486,42 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
     let mut flags := Array.emptyWithCapacity p.blocks.size
     for bi in List.range p.blocks.size do
       let slots ← p.blocks[bi]?
-      if !destinations.isEmpty then guard (destinations[bi]? == some cursor)
-      offsets := offsets.push cursor
+      if !destinations.isEmpty then guard (destinations[bi]? == some buf.size)
+      offsets := offsets.push buf.size
       for k in List.range (slots.size - 1) do
         let sl ← slots[k]?
         if let .observePt id _ := sl then
-          guard (bi < 65536 && cursor < 4294967296)
+          guard (bi < 65536 && buf.size < 4294967296)
           let (_,_,pc,live) :: rest := points | none
-          let row : ObserveEntry := ⟨id, bi.toUInt16, pc, cursor.toUInt32,
+          let row : ObserveEntry := ⟨id, bi.toUInt16, pc, buf.size.toUInt32,
             (live.map fun (r,loc) => (r, physical p.plan loc)).toArray⟩
           obs := obs.push row
           points := rest
         else
-          let bytes ← body cursor sl
-          let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-          cursor := c'; revChunks := r'; fixes := f'
+          let bytes ← body buf.size sl
+          buf := bytes.write buf
       let term ← slots.back?
       match term with
       | .br .. | .brCond .. =>
         let (bytes,s1,s2) ← match widths[bi]? with
-          | none => some (branch fn p.plan p.info bi offsets cursor term fi none)
+          | none => some (branch fn p.plan p.info bi offsets buf.size term fi none)
           | some (a,b) => do
-            let (bytes,ok1,ok2) := branchBytes fn p.plan p.info bi destinations cursor a b term
+            let (bytes,ok1,ok2) := branchBytes fn p.plan p.info bi destinations buf.size a b term
             guard (ok1 && ok2)
             pure (bytes,a,b)
-        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-        cursor := c'; revChunks := r'; fixes := f'
+        buf := bytes.write buf
         flags := flags.push (s1,s2)
       | _ =>
-        let bytes ← emitTermSlot? fn p.plan #[] offsets cursor false false term bi p.info heap
+        let bytes ← emitTermSlot? fn p.plan #[] offsets buf.size false false term bi p.info heap
           p.teardown layout (some fi)
-        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
-        cursor := c'; revChunks := r'; fixes := f'
+        buf := bytes.write buf
         flags := flags.push (false,false)
     -- Known backward destinations are within this function. Inter-function
     -- displacements and all forward fields are checked by resolve.
-    guard (cursor - entry ≤ 2147483648)
+    guard (buf.size - entry ≤ 2147483648)
     funcs := funcs.push ⟨p.plan, entry, offsets, flags⟩
     blocks := blocks.push offsets
-  let suffix := ByteArray.mk ⟨revChunks.reverse.flatten⟩
-  return ⟨⟨seed.buf.bytes ++ suffix, fixes, obs⟩,funcs,targets,blocks⟩
+  return ⟨{buf with obs},funcs,targets,blocks⟩
 
 private def finishImage (m : SinterModule) (policy : Option FoldPolicy) (img : NativeImage X64FuncWitness) : Option (ByteArray × X64ModWitness) := do
   let img ← match policy with
@@ -1755,6 +1558,13 @@ def processPrefix (m : SinterModule) (count port : Nat) (text : List UInt8)
   let bridge := if origin.isSome then processBridge else Encoding.nil
   emitImage origin.isSome {m with funcs := fs} (← fs.mapM decodeNative) {}
     (some (port,bridge ++ text.encode Encoding.one)) (callees := m)
+
+/-- One process-port stencil at its original ordinal. -/
+def portTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc)
+    (text : List UInt8) : Option (RuntimeTemplate X64FuncWitness) := do
+  guard (fn.name == "mach_process" && fn.arity == 3 && !text.isEmpty)
+  let body := (if heap then processBridge else Encoding.nil) ++ text.encode Encoding.one
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (some (0,body)) (callees := m)).template
 
 def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
     Option (RuntimeTemplate X64FuncWitness) := do
@@ -1902,7 +1712,7 @@ def emitOrdinary (m : SinterModule) : Option (ByteArray × X64ModWitness) := do
   let rows ← measure m ps sizing 2147483647
   let fs := witnesses m ps rows
   let l ← layoutX64 m ⟨fs,#[]⟩
-  return (ByteArray.mk ⟨l.bytes⟩, ⟨fs,l.obsRev.reverse.toArray⟩)
+  return (l.text, ⟨fs,l.obsRev.reverse.toArray⟩)
 
 /-- The executable support test includes representability of every displacement. -/
 def supportedModule (m : SinterModule) := (emitOrdinary m).isSome

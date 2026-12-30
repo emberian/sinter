@@ -280,8 +280,8 @@ theorem tooth_multi_pap_mixed_over_under :
     refine ⟨by decide +kernel, ?_⟩
     iterate 3
       refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
-    check_next_proc
-    check_next_proc
+    check_dispatch_proc
+    check_dispatch_proc
     decide +kernel
   · rw [eval_runtime]
     · decide +kernel

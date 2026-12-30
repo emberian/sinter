@@ -422,7 +422,7 @@ def vatModule : SinterModule := moduleWith tickFunc 0
 set_option maxRecDepth 131072 in
 theorem vatModule_wf :
     (checkModuleWf vatModule && checkObserveBounded tickFunc 64) = true := by
-  rw [checkModuleWf_eq_fast]
+  rw [checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 open Sinter.Ir.Slab in

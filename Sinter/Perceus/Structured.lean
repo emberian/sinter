@@ -329,6 +329,72 @@ theorem prepare_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
   (LoopInvariant.sound m args v).trans
     ((Specialize.simplify_sound _ limits args v).trans (expose_sound _ _ _ _))
 
+private def makesRecord := anyRhs fun
+  | .ctorBox 0 (_::_::_) => true
+  | _ => false
+
+/-- Expose small producers and consumers together. A producer on one
+    edge can supply a known product to any member of a recursive SCC. -/
+private def statePlan (ds : Table) : List (Nat × Inline.Plan) := Id.run do
+  let graph := (ds.map (Inline.edges ·.body)).toArray
+  let table := ds.toArray
+  let mut todo : List (Nat × Inline.Plan) := []
+  for group in Inline.components graph do
+    if group.length == 1 && !graph[group.head!]!.contains group.head! then continue
+    let mut component := []
+    let mut candidate := false
+    for f in group do
+      let d := table[f]!
+      if !SpecConstr.eligible d then continue
+      let helpers := graph[f]!.eraseDups.filter fun g =>
+        !group.contains g && table[g]?.any fun callee =>
+          SpecConstr.eligible callee && Inline.size callee.body ≤ 64 &&
+          (makesRecord callee.body || projectsRecord (callee.params.map Prod.fst) 12 callee.body)
+      if makesRecord d.body || helpers.any (fun g => makesRecord table[g]!.body) then
+        candidate := true
+      let plan : Inline.Plan := {cost := fun _ i => if helpers.contains i then 72 else 0,
+                                 hot := true, growth := 240}
+      component := (f,plan) :: component
+    if candidate then todo := component ++ todo
+  return todo
+
+/-- Arguments supplied by the process ABI are data independent of the
+    procedure table. In particular argv cannot refer to a worker slot. -/
+def processArgs (xs : List PureVal) := ∀ ds, PrivateSlots.All (ds,#[],id) xs
+
+private def stateWorkers? (ready : AnfModule) (targets : List Nat) :
+    Option (Specialize.Hybrid.ScopedBundle ready processArgs) :=
+  let table := ready.funcs.toArray
+  let pick := fun (key : Specialize.Key) => targets.contains key.fn && table[key.fn]?.any fun d =>
+    (d.params.zip key.pattern).any fun
+      | ((x,_),.box 0 (_::_::_)) => SpecConstr.scrutinizes x d.body
+      | _ => false
+  if safe : PrivateSlots.dataSafe ready.funcs then
+    match hd : ready.funcs[ready.entryFunc]? with
+    | none => none
+    | some _ => Specialize.Hybrid.buildFor? ready limits pick processArgs
+        (fun extra xs hx => PrivateSlots.independentData safe hd extra xs (hx _))
+  else none
+
+/-- Specialize only demanded record formals. The hybrid worker proof checks
+    both the existing ABI and recursive worker calls. Escaping values are
+    materialized by the specializer. Keep the original on any failed check. -/
+def unpackState (m : AnfModule) : Specialize.Hybrid.ScopedBundle m processArgs :=
+  let original : Specialize.Hybrid.ScopedBundle m processArgs := ⟨m,[],fun _ _ _ => Iff.rfl⟩
+  let todo := statePlan m.funcs
+  if todo.isEmpty then original else
+  let exposed : AnfModule := ⟨Inline.sweep m.funcs todo, m.entryFunc⟩
+  let ready := Specialize.simplify (Specialize.simplify exposed limits) limits
+  let targets := todo.map Prod.fst
+  match stateWorkers? ready targets with
+  | none => original
+  | some b =>
+    ⟨b.out,b.keys,fun xs hx v =>
+      Iff.trans (b := ∃ i, evalPureModule i exposed xs = some v)
+        (by simpa only [C,exposed] using (Inline.sweep_sound todo m.funcs m.entryFunc xs v))
+        ((Specialize.simplify_sound exposed limits xs v).trans
+          ((Specialize.simplify_sound _ limits xs v).trans (b.sound xs hx v)))⟩
+
 def pipeline (share : Bool) : VerifiedAnfPass :=
   basic >>> supercompileJoins >>> virtualizePartialEscape >>> SlottedEgglog.pipeline share >>> basic
 

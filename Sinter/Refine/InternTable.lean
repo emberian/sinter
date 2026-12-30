@@ -18,7 +18,21 @@ instance : Hashable KName := ⟨KName.indexHash⟩
 
 namespace LinearProbe
 
-@[inline] def home (h : UInt64) (size : Nat) := h.toNat % size
+/-- Reduce the hash before converting it. A high hash bit must not
+allocate a bignum for every probe of a small table. No probe reads
+the starting position when the bucket array is empty. -/
+@[inline] def home (h : UInt64) (size : Nat) :=
+  if size == 0 then 0
+  else if size < 2^64 then (h % size.toUInt64).toNat else h.toNat
+
+theorem home_eq (h : UInt64) {size : Nat} (positive : 0 < size) :
+    home h size = h.toNat % size := by
+  simp only [home,beq_eq_false_iff_ne.mpr (Nat.ne_of_gt positive),Bool.false_eq_true,↓reduceIte]
+  split
+  next small =>
+    rw [UInt64.toNat_mod,show size.toUInt64.toNat = size from Nat.mod_eq_of_lt small]
+  next large =>
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le h.toNat_lt (Nat.le_of_not_gt large))]
 
 @[inline] def next (i size : Nat) := if i+1 < size then i+1 else 0
 

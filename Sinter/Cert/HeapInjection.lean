@@ -1,9 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.CheckPerceusSim
+import Sinter.Perceus.RcSound
 
 set_option autoImplicit false
 namespace Sinter.Cert.HeapInjection
-open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
+open Sinter.Perceus Sinter.Ir Sinter.Ir.Slab
 
 /-! A byte-level constructor heap. A detached shell reserves space just
 like a live cell. Free cells have no footprint. The bump word is at zero.

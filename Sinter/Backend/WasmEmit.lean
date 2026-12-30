@@ -464,6 +464,7 @@ def tableLabel (ls : Labels) : SRegion → Option Nat
 
 def emit (c : Context) (ls : Labels) (env : Temps) (fall : Bool) : SRegion → Emit Code
   | .cfg => throw (.cfg "layout")
+  | .counted _ => throw (.cfg "native counted loop")
   | .step (.set a) => assign c env a a.dst
   | .step (.edge e) => do return copy c e none ++ (← jump ls e.target fall)
   | .effect op => simple c op

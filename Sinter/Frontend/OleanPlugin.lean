@@ -32,7 +32,9 @@ def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
   -- Preserve automatic catalog reuse for large toolchain prefixes. Its
   -- slot walker and the forest share Cursor.pullCursorConstant.
   let auto := inputs.length > 16 && inputs.head?.any isToolchain
-  if opts.enabled.getD auto || opts.libList.isSome then
+  -- Private rewrite witnesses require transitive theorem bodies. The
+  -- signature-only cursor path is sufficient for ordinary public inputs.
+  if !required.isEmpty || opts.enabled.getD auto || opts.libList.isSome then
     return ← decodeOleanConeLazy ref opts inputs required roots snapshots
   let mut bins := #[]
   for path in inputs do

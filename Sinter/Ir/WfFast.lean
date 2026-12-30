@@ -1,9 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.SinterSsa
 
-/-! Kernel reduction sees arrays as lists. Build a balanced index of shared
-    tails for random reads, and keep register sets in the kernel's native
-    multiword bitset (Nat). The list checker remains the specification. -/
+/-! A shared packed register checker for kernel reduction and native
+    execution. The list checker remains the specification. -/
 set_option autoImplicit false
 namespace Sinter.Ir
 
@@ -134,52 +133,33 @@ private theorem slices_exec : @SinterFunc.slicesFrom = @slices := by
   funext f decoded
   exact (slices_eq f decoded).symm
 
-private theorem bits_append (xs ys : List VReg) : bits (xs ++ ys) = bits xs ||| bits ys := by
-  induction xs with
-  | nil => simp [bits]
-  | cons x xs ih => simp only [List.cons_append, bits, insert, ih]; ac_rfl
+variable {w : Nat}
 
-private theorem bits_filter (xs ys : List VReg) :
-    bits (xs.filter ys.contains) = bits xs &&& bits ys := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  induction xs with
-  | nil => simp [bits]
-  | cons x xs ih =>
-    have e := congrFun (has_bits ys) x
-    unfold has at e
-    simp only [List.filter_cons, bits, insert, Nat.testBit_or, Nat.shiftLeft_eq, Nat.one_mul,
-      Nat.testBit_two_pow, Nat.testBit_and] at *
-    by_cases hx : x.toNat = i
-    · subst i
-      cases h : ys.contains x <;> simp [bits, insert, Nat.shiftLeft_eq, Nat.testBit_two_pow, ih, e, show (bits ys).testBit x.toNat = _ from e.trans h] <;> simp_all
-    · cases h : ys.contains x <;> simp [bits, insert, Nat.shiftLeft_eq, Nat.testBit_two_pow, hx, ih]
-
-def nonTok (t : Tables) (defined : Nat) (r : VReg) : Bool :=
+def nonTok (t : Tables) (defined : RegMask w) (r : VReg) : Bool :=
   has defined r &&
   match t.ty r with
   | some ty => ty != .tok && ty != .shapeGuard
   | none    => false
 
-def typed (t : Tables) (defined : Nat) (r : VReg) (expected : ValTy) : Bool :=
+def typed (t : Tables) (defined : RegMask w) (r : VReg) (expected : ValTy) : Bool :=
   has defined r && (t.ty r == some expected)
 
-def define (t : Tables) (defined : Nat) (dst : VReg) (expected : ValTy) :
-    Option Nat :=
+def define (t : Tables) (defined : RegMask w) (dst : VReg) (expected : ValTy) :
+    Option (RegMask w) :=
   if expected != .tok && !has defined dst && (t.ty dst == some expected) then
     some (insert defined dst)
   else
     none
 
-def fresh (t : Tables) (defined : Nat) (tokOut : VReg) :
-    Option Nat :=
+def fresh (t : Tables) (defined : RegMask w) (tokOut : VReg) :
+    Option (RegMask w) :=
   if !has defined tokOut && (t.ty tokOut == some .tok) then
     some (insert defined tokOut)
   else
     none
 
 def ops (mods : Nat → Option SinterFunc) (t : Tables) :
-    List SinterSlot → VReg → Nat → List GuardFact → Option (VReg × Nat × List GuardFact)
+    List SinterSlot → VReg → RegMask w → List GuardFact → Option (VReg × RegMask w × List GuardFact)
   | [], curTok, defined, guards => some (curTok, defined, guards)
   | s :: rest, curTok, defined, guards =>
     if s.isTerminator then none else
@@ -344,7 +324,7 @@ def ops (mods : Nat → Option SinterFunc) (t : Tables) :
       else none
     | _ => none
 
-def edge (fn : SinterFunc) (t : Tables) (defined : Nat) (tgtBlk : UInt16)
+def edge (fn : SinterFunc) (t : Tables) (defined : RegMask w) (tgtBlk : UInt16)
     (argsOff : UInt16) (argsCnt : UInt8) : Bool :=
   if h : tgtBlk.toNat < fn.blocks.size then
     let b := fn.blocks[tgtBlk.toNat]
@@ -358,7 +338,7 @@ def edge (fn : SinterFunc) (t : Tables) (defined : Nat) (tgtBlk : UInt16)
   else false
 
 def block (mods : Nat → Option SinterFunc) (fn : SinterFunc) (t : Tables) (blkIdx : Nat) (blk : SinterBlock)
-    (slots : List SinterSlot) (domIn : Nat) : Bool :=
+    (slots : List SinterSlot) (domIn : RegMask w) : Bool :=
   let start := blk.startOp.toNat
   let stop  := blk.endOp.toNat
   if !(start < stop && stop ≤ fn.numOps.toNat && slots.length == stop - start) then false else
@@ -375,7 +355,7 @@ def block (mods : Nat → Option SinterFunc) (fn : SinterFunc) (t : Tables) (blk
     | none => false
     | some term =>
       if !term.isTerminator then false else
-      match ops mods t bodySlots blk.tokParam (insert (bits params ||| domIn) blk.tokParam) [] with
+      match ops mods t bodySlots blk.tokParam (insert (union (bits w params) domIn) blk.tokParam) [] with
       | none => false
       | some (liveTok, defined, _) =>
         match term with
@@ -400,21 +380,23 @@ def block (mods : Nat → Option SinterFunc) (fn : SinterFunc) (t : Tables) (blk
         | .trap _ => true
         | _ => false
 
+variable (w)
+
 private theorem nonTok_eq (f : SinterFunc) (xs : List VReg) :
-    nonTok (tables f) (bits xs) = isDefinedNonTok f xs := by
+    nonTok (tables f) (bits w xs) = isDefinedNonTok f xs := by
   funext r
   simp only [nonTok, isDefinedNonTok, has_bits, ty_eq]
   rfl
 
 private theorem typed_eq (f : SinterFunc) (xs : List VReg) :
-    typed (tables f) (bits xs) = isDefinedTy f xs := by
+    typed (tables f) (bits w xs) = isDefinedTy f xs := by
   funext r ty
   simp only [typed, isDefinedTy, has_bits, ty_eq]
 
 private theorem insert_bits (xs : List VReg) (r : VReg) :
-    insert (bits xs) r = bits (r :: xs) := rfl
+    insert (bits w xs) r = bits w (r :: xs) := rfl
 
-private def project (p : VReg × List VReg × List GuardFact) := (p.1, bits p.2.1, p.2.2)
+private def project (p : VReg × List VReg × List GuardFact) := (p.1, bits w p.2.1, p.2.2)
 
 private def lookupList (mods : List SinterFunc) (i : Nat) := mods[i]?
 
@@ -424,8 +406,8 @@ private theorem lookupList_at (mods : Array SinterFunc) (i : Nat) :
 set_option maxHeartbeats 2400000 in
 private theorem ops_eq (mods : Array SinterFunc) (f : SinterFunc) (ss : List SinterSlot)
     (k : VReg) (xs : List VReg) (gs : List GuardFact) :
-    ops (lookupList mods.toList) (tables f) ss k (bits xs) gs =
-      (checkBlockOps mods f ss k xs gs).map project := by
+    ops (lookupList mods.toList) (tables f) ss k (bits w xs) gs =
+      (checkBlockOps mods f ss k xs gs).map (project w) := by
   induction ss generalizing k xs gs with
   | nil => rfl
   | cons s ss ih =>
@@ -444,7 +426,7 @@ private theorem ops_eq (mods : Array SinterFunc) (f : SinterFunc) (ss : List Sin
     apply_assumption <;> rfl
 
 private theorem edge_eq (f : SinterFunc) (xs : List VReg) :
-    edge f (tables f) (bits xs) = checkJumpEdge f xs := by
+    edge f (tables f) (bits w xs) = checkJumpEdge f xs := by
   funext b i n
   simp only [edge, checkJumpEdge, params_eq, nonTok_eq, ty_eq]
   rfl
@@ -452,7 +434,7 @@ private theorem edge_eq (f : SinterFunc) (xs : List VReg) :
 set_option maxHeartbeats 800000 in
 private theorem block_eq (mods : Array SinterFunc) (f : SinterFunc) (i : Nat) (b : SinterBlock)
     (ss : List SinterSlot) (xs : List VReg) :
-    block (lookupList mods.toList) f (tables f) i b ss (bits xs) = checkBlockWfSlice mods f i b ss xs := by
+    block (lookupList mods.toList) f (tables f) i b ss (bits w xs) = checkBlockWfSlice mods f i b ss xs := by
   simp only [block, checkBlockWfSlice, params_eq, ty_eq, has_bits, ← bits_append, insert_bits, ops_eq]
   cases hp : f.getArgs b.paramsOff b.paramsCnt with
   | none => rfl
@@ -484,21 +466,13 @@ private theorem foldM_map {α β γ : Type} (p : α → β) (f : α → γ → O
     | none => rfl
     | some b => exact ih b
 
-private theorem fold_map {α β γ : Type} (p : α → β) (f : α → γ → α)
-    (g : β → γ → β) (step : ∀ a i, g (p a) i = p (f a i))
-    (is : List γ) (a : α) :
-    is.foldl g (p a) = p (is.foldl f a) := by
-  induction is generalizing a with
-  | nil => rfl
-  | cons x xs ih => rw [List.foldl_cons, List.foldl_cons, step, ih]
-
 /-- Keep the actual destinations too, to enumerate them once for the
     cross-block check. In particular duplicate parameters must still fail. -/
-def locals (t : Tables) (b : SinterBlock) (ss : List SinterSlot) : Option (Nat × List VReg) :=
+def locals (t : Tables) (b : SinterBlock) (ss : List SinterSlot) : Option (RegMask w × List VReg) :=
   match t.params b.paramsOff b.paramsCnt with
   | none => none
   | some ps =>
-    (ss.take (ss.length - 1)).foldlM (init := (bits ps, ps)) fun (s, xs) op =>
+    (ss.take (ss.length - 1)).foldlM (init := (bits w ps, ps)) fun (s, xs) op =>
       match op with
       | .const64 _ d _ | .mov _ d _ | .alu _ d _ _ | .aluImm _ d _ _
       | .cmp _ _ d _ _ | .select _ d _ _ _ | .sliceLoad _ _ d _ _ _ _
@@ -514,22 +488,24 @@ def locals (t : Tables) (b : SinterBlock) (ss : List SinterSlot) : Option (Nat �
       | _ => none
 
 private theorem locals_eq (f : SinterFunc) (b : SinterBlock) (ss : List SinterSlot) :
-    locals (tables f) b ss = (blockLocalNonTokDefsSlice f b ss).map fun xs => (bits xs,xs) := by
+    locals w (tables f) b ss = (blockLocalNonTokDefsSlice f b ss).map fun xs => (bits w xs,xs) := by
   unfold locals blockLocalNonTokDefsSlice
   rw [params_eq]
   cases f.getArgs b.paramsOff b.paramsCnt with
   | none => rfl
   | some ps =>
-    apply foldM_map (fun xs => (bits xs,xs))
+    apply foldM_map (fun xs => (bits w xs,xs))
     intro xs op
     cases op <;> simp only [has_bits] <;> first | rfl | split <;> rfl
 
-def unique : List VReg → Nat → Option Nat
+variable {w}
+
+def unique : List VReg → RegMask w → Option (RegMask w)
   | [], seen => some seen
   | x :: xs, seen => if has seen x then none else unique xs (insert seen x)
 
 private theorem unique_eq (xs seen : List VReg) :
-    unique xs (bits seen) = (addUniqueRegs xs seen).map bits := by
+    unique xs (bits w seen) = (addUniqueRegs xs seen).map (bits w) := by
   induction xs generalizing seen with
   | nil => rfl
   | cons x xs ih =>
@@ -538,7 +514,7 @@ private theorem unique_eq (xs seen : List VReg) :
     · rfl
     · exact ih (x :: seen)
 
-def tokens (ss : List SinterSlot) (seen : Nat) : Option Nat :=
+def tokens (ss : List SinterSlot) (seen : RegMask w) : Option (RegMask w) :=
   (ss.take (ss.length - 1)).foldlM (init := seen) fun acc sl =>
     match sl with
     | .atomicLoad64 _ r .. | .atomicStore64 r .. | .atomicCas64 _ r ..
@@ -548,67 +524,52 @@ def tokens (ss : List SinterSlot) (seen : Nat) : Option Nat :=
     | _ => some acc
 
 private theorem tokens_eq (ss : List SinterSlot) (seen : List VReg) :
-    tokens ss (bits seen) = (addBlockTokAndGuardDefsSlice ss seen).map bits := by
+    tokens ss (bits w seen) = (addBlockTokAndGuardDefsSlice ss seen).map (bits w) := by
   unfold tokens addBlockTokAndGuardDefsSlice
   apply foldM_map
   intro xs op
   cases op <;> simp only [has_bits] <;> first | rfl | split <;> rfl
 
 private abbrev Rows := Array (List VReg)
-private def pack (a : Rows) := a.toList.map bits
-private def rev (a : Rows) := (pack a).reverse
-private def pair (p : Rows × Rows) := (rev p.1, rev p.2)
+private abbrev Masks (w : Nat) := Array (RegMask w)
+private abbrev pack (w : Nat) := (Dom.masks w).pack
+private def pair (w : Nat) (p : Rows × Rows) := (pack w p.1, pack w p.2)
 
-private def prev (xs : List Nat) (i : Nat) :=
-  if i < xs.length then xs[xs.length-1-i]? else none
+private theorem pack_get (w : Nat) (a : Rows) (i : Nat) : (pack w a)[i]! = bits w a[i]! :=
+  (Dom.masks w).get _ _
 
-private theorem prev_eq (a : Rows) (i : Nat) : prev (rev a) i = a[i]?.map bits := by
-  by_cases h : i < a.size
-  · have e : a.size - 1 - (a.size - 1 - i) = i := by omega
-    simp [prev, rev, pack, h, List.getElem?_eq_getElem, List.getElem_reverse, e,
-      show a.size-1-i < a.size by omega]
-  · simp [prev, rev, pack, h, Array.getElem?_eq_none (Nat.le_of_not_gt h)]
+private theorem pack_opt (w : Nat) (a : Rows) (i : Nat) :
+    (pack w a)[i]? = a[i]?.map (bits w) := by simp [pack,Dom.Algebra.pack,Dom.masks]
 
-private theorem pack_get (a : Rows) (i : Nat) : (pack a)[i]! = bits a[i]! := by
-  by_cases h : i < a.size
-  · simp [pack, h]
-  · rw [getElem!_neg a i h, getElem!_neg (pack a) i (by simpa [pack] using h)]
-    rfl
+private theorem pack_push (w : Nat) (a : Rows) (xs : List VReg) :
+    pack w (a.push xs) = (pack w a).push (bits w xs) := by simp [pack,Dom.Algebra.pack,Dom.masks]
 
-private theorem prev_get (a : Rows) (i : Nat) : (prev (rev a) i).getD 0 = bits a[i]! := by
-  rw [prev_eq]
-  by_cases h : i < a.size
-  · simp [h]
-  · rw [getElem!_neg a i h, Array.getElem?_eq_none (Nat.le_of_not_gt h)]
-    rfl
-
-private theorem rev_push (a : Rows) (xs : List VReg) :
-    rev (a.push xs) = bits xs :: rev a := by simp [rev, pack]
-
-def forward (nb : Nat) (preds : Array (List Nat)) (defs : List Nat) : Option (List Nat) := do
+def forward (nb : Nat) (preds : Array (List Nat)) (defs : Masks w) : Option (Masks w) := do
   let (ins, _) ← (List.range nb).foldlM
-    (init := (([] : List Nat), ([] : List Nat))) fun (ins, outs) i => do
+    (init := ((#[] : Masks w), (#[] : Masks w))) fun (ins, outs) i => do
       let incoming ← match preds[i]! with
-        | [] => some 0
+        | [] => some (empty w)
         | p :: ps => do
-          let first ← prev outs p
+          let first ← outs[p]?
           ps.foldlM (init := first) fun shared q => do
-            let other ← prev outs q
-            return shared &&& other
-      return (incoming :: ins, (defs[i]! ||| incoming) :: outs)
-  return ins.reverse
+            let other ← outs[q]?
+            return inter shared other
+      return (ins.push incoming, outs.push (union defs[i]! incoming))
+  return ins
+
+variable (w)
 
 private theorem forward_eq (nb : Nat) (preds : Array (List Nat)) (defs : Rows) :
-    forward nb preds (pack defs) = (domForward? nb preds defs).map pack := by
+    forward nb preds (pack w defs) = (domForward? nb preds defs).map (pack w) := by
   have aux (outs : Rows) (ps : List Nat) (first : List VReg) :
-      ps.foldlM (fun s q => do let o ← prev (rev outs) q; return s &&& o) (bits first) =
-      (ps.foldlM (fun (s : List VReg) q => do let o ← outs[q]?; return List.filter (List.contains o) s) first).map bits := by
+      ps.foldlM (fun s q => do let o ← (pack w outs)[q]?; return inter s o) (bits w first) =
+      (ps.foldlM (fun (s : List VReg) q => do let o ← outs[q]?; return List.filter (List.contains o) s) first).map (bits w) := by
     apply foldM_map
     intro xs q
-    rw [prev_eq]
+    rw [pack_opt]
     cases outs[q]? with
     | none => rfl
-    | some ys => exact congrArg some (bits_filter xs ys).symm
+    | some ys => exact congrArg some (bits_filter w xs ys).symm
   unfold forward domForward?
   let run := (List.range nb).foldlM (m := Option)
     (init := ((#[] : Rows), (#[] : Rows))) fun (ins, outs) i => do
@@ -620,16 +581,19 @@ private theorem forward_eq (nb : Nat) (preds : Array (List Nat)) (defs : Rows) :
             let other ← outs[q]?
             return shared.filter other.contains
       return (ins.push incoming, outs.push (defs[i]! ++ incoming))
-  refine Eq.trans (b := (do let (ins, _) ← run.map pair; return ins.reverse)) ?_ ?_
+  refine Eq.trans (b := (do let (ins, _) ← run.map (pair w); return ins)) ?_ ?_
   · congr 1
     unfold run
-    refine foldM_map pair _ _ ?_ (List.range nb) (#[], #[])
+    refine foldM_map (pair w) _ _ ?_ (List.range nb) (#[], #[])
     rintro ⟨ins,outs⟩ i
     simp only [pair, pack_get]
     cases preds[i]! with
-    | nil => simp [pair, rev_push, bits_append, bits]
+    | nil =>
+      have z := bits_append w defs[i]! []
+      rw [List.append_nil,bits] at z
+      simp [pair,pack_push,bits,← z]
     | cons p ps =>
-      simp only [prev_eq (a := outs) (i := p)]
+      simp only [pack_opt w outs p]
       cases outs[p]? with
       | none => rfl
       | some first =>
@@ -637,95 +601,21 @@ private theorem forward_eq (nb : Nat) (preds : Array (List Nat)) (defs : Rows) :
         simp at aux ⊢
         rw [aux]
         generalize List.foldlM (m := Option) _ first ps = res
-        cases res <;> simp [pair, rev_push, bits_append]
-  · change ((run.map pair).bind _) = (run.bind _).map pack
-    cases run <;> simp [pair, rev]
-
-private def sweep (nb : Nat) (preds : Array (List Nat)) (defs old : List Nat) :=
-  let (ins, outs) := (List.range nb).foldl (init := (([] : List Nat), ([] : List Nat)))
-    fun (ins, outs) i =>
-      if i == 0 then (0 :: ins, defs[0]! :: outs)
-      else match preds[i]! with
-      | [] => (0 :: ins, defs[i]! :: outs)
-      | p :: ps =>
-        let read (q : Nat) := if q < i then (prev outs q).getD 0 else old[q]!
-        let shared := ps.foldl (fun acc q => acc &&& read q) (read p)
-        (shared :: ins, (defs[i]! ||| shared) :: outs)
-  (ins.reverse, outs.reverse)
-
-private def solve (nb : Nat) (preds : Array (List Nat)) (defs : List Nat) :
-    Nat → List Nat → List Nat → List Nat
-  | 0, ins, _ => ins
-  | k+1, _, old =>
-    let (ins, outs) := sweep nb preds defs old
-    if outs == old then ins else solve nb preds defs k ins outs
-
-/-- The reference compares lists, including order and multiplicity. Earlier
-    set convergence is safe because one more sweep from the same output
-    sets reproduces both input and output sets. -/
-private theorem solve_step (n : Nat) (ps : Array (List Nat)) (ds : List Nat)
-    (fuel : Nat) (ins old a b : List Nat) (e : sweep n ps ds old = (a,b)) :
-    solve n ps ds (fuel+1) ins old = solve n ps ds fuel a b := by
-  rw [solve, e]
-  by_cases h : b = old
-  · subst b
-    cases fuel <;> simp [solve, e]
-  · simp [h]
-
-private theorem solve_eq (n : Nat) (ps : Array (List Nat)) (ds : Rows)
-    (fuel : Nat) (ins old : Rows) :
-    solve n ps (pack ds) fuel (pack ins) (pack old) =
-      pack (domFixLoop n ps ds fuel ins old) := by
-  induction fuel generalizing ins old with
-  | zero => rfl
-  | succ k ih =>
-    rw [domFixLoop]
-    generalize he : List.foldl (α := Rows × Rows) _ _ (List.range n) = z
-    obtain ⟨a,b⟩ := z
-    have e : sweep n ps (pack ds) (pack old) = (pack a, pack b) := by
-      unfold sweep
-      have tr := congrArg pair he
-      generalize hw : List.foldl _ (([] : List Nat), ([] : List Nat)) (List.range n) = w
-      have eq : w = pair (a,b) := by
-        rw [← hw, ← tr]
-        refine fold_map pair _ _ ?_ (List.range n) (#[], #[])
-        rintro ⟨xs,ys⟩ i
-        simp only [pair, pack_get, prev_get]
-        split
-        · simp [rev_push, bits]
-        · cases ps[i]! with
-          | nil => simp [rev_push, bits]
-          | cons p qs =>
-            let read := fun q => if q < i then ys[q]! else old[q]!
-            have meet (zs : List VReg) :
-                qs.foldl (fun s q => s &&& bits (read q)) (bits zs) =
-                bits (qs.foldl (fun s q => s.filter (read q).contains) zs) := by
-              apply fold_map
-              intro rs q
-              simp only [bits_filter, read, apply_ite bits]
-            simp only [rev_push, bits_append, ← apply_ite bits]
-            exact Prod.ext
-              (congrArg (· :: rev xs) (meet (read p)))
-              (congrArg (fun t => (bits ds[i]! ||| t) :: rev ys) (meet (read p)))
-      rw [eq]
-      simp [pair, rev]
-    by_cases same : b = old
-    · subst b
-      simp only [solve, e, beq_self_eq_true, ↓reduceIte]
-    · rw [solve_step _ _ _ _ _ _ _ _ e, ih]
-      simp [same]
+        cases res <;> simp [pair, pack_push, bits_append]
+  · change ((run.map (pair w)).bind _) = (run.bind _).map (pack w)
+    cases run <;> simp [pair]
 
 private def gather (f : SinterFunc) (ss : Array (List SinterSlot)) (t : Tables) :=
-  (List.range f.blocks.size).foldlM (init := (0, ([] : List Nat))) fun (seen, revs) i => do
+  (List.range f.blocks.size).foldlM (init := (empty w, ([] : List (RegMask w)))) fun (seen, revs) i => do
     let b := f.blocks[i]!
-    let (here, dests) ← locals t b ss[i]!
+    let (here, dests) ← locals w t b ss[i]!
     if has seen b.tokParam || has here b.tokParam then none else
     let next ← unique dests (insert seen b.tokParam)
     let out ← tokens ss[i]! next
     return (out, here :: revs)
 
-private def initial (n : Nat) (defs : List Nat) (all : Nat) :=
-  (List.range n).map fun i => if i == 0 then defs[0]! else all
+private def initial (n : Nat) (defs : Masks w) (all : RegMask w) :=
+  (List.range n).foldl (init := #[]) fun a i => a.push (if i == 0 then defs[0]! else all)
 
 /-- A single list edit in kernel reduction, without asking for the size
     or looking up a row before editing it. Native code uses the original
@@ -778,42 +668,42 @@ private theorem predecessors_eq : @predecessors = @blockPredsFromSlices := by
 private def dom (f : SinterFunc) (ss : Array (List SinterSlot)) (t : Tables) :=
   let n := f.blocks.size
   if n == 0 || ss.size != n then none else
-  match gather f ss t with
+  match gather w f ss t with
   | none => none
   | some (all, revs) =>
-    let defs := revs.reverse
+    let defs := revs.reverse.toArray
     let ps := blockPredsFromSlices f n ss
     match forward n ps defs with
     | some ins => some ins
-    | none => some (solve n ps defs n (List.replicate n 0) (initial n defs all))
+    | none => some ((Dom.masks w).solve n ps defs n (Array.replicate n (empty w)) (initial w n defs all))
 
 private theorem initial_eq (n : Nat) (ds : Rows) (xs : List VReg) :
-    initial n (pack ds) (bits xs) = pack ((List.range n).foldl (init := Array.empty) fun a i =>
+    initial w n (pack w ds) (bits w xs) = pack w ((List.range n).foldl (init := Array.empty) fun a i =>
       a.push (if i == 0 then ds[0]! else xs)) := by
   have aux (is : List Nat) (a : Rows) :
-      pack (is.foldl (fun acc i => acc.push (if i == 0 then ds[0]! else xs)) a) =
-        pack a ++ is.map (fun i => if i == 0 then bits ds[0]! else bits xs) := by
+      is.foldl (fun acc i => acc.push (if i == 0 then bits w ds[0]! else bits w xs)) (pack w a) =
+      pack w (is.foldl (fun acc i => acc.push (if i == 0 then ds[0]! else xs)) a) := by
     induction is generalizing a with
-    | nil => simp
+    | nil => rfl
     | cons i is ih =>
-      rw [List.foldl_cons, ih]
-      simp [pack, apply_ite bits]
-  rw [aux, show pack Array.empty = [] from rfl, List.nil_append]
-  simp only [initial, pack_get]
+      rw [List.foldl_cons,List.foldl_cons,← ih,pack_push,apply_ite (bits w)]
+  unfold initial
+  rw [pack_get]
+  exact aux _ #[]
 
-private def gathered (p : List VReg × List (List VReg)) := (bits p.1, p.2.map bits)
+private def gathered (p : List VReg × List (List VReg)) := (bits w p.1, p.2.map (bits w))
 
 private theorem dom_eq (f : SinterFunc) (ss : Array (List SinterSlot)) :
-    dom f ss (tables f) = (computeDomDefsFromSlices f ss).map pack := by
+    dom w f ss (tables f) = (computeDomDefsFromSlices f ss).map (pack w) := by
   unfold dom computeDomDefsFromSlices
   dsimp only
   split
   · rfl
   generalize h : List.foldlM (m := Option) (s := List VReg × List (List VReg)) _ _ (List.range f.blocks.size) = z
-  have eq : gather f ss (tables f) = z.map gathered := by
+  have eq : gather w f ss (tables f) = z.map (gathered w) := by
     unfold gather
     rw [← h]
-    refine foldM_map gathered _ _ ?_ _ ([],[])
+    refine foldM_map (gathered w) _ _ ?_ _ ([],[])
     rintro ⟨xs,rs⟩ i
     simp only [gathered, locals_eq]
     cases blockLocalNonTokDefsSlice f f.blocks[i]! ss[i]! with
@@ -832,10 +722,14 @@ private theorem dom_eq (f : SinterFunc) (ss : Array (List SinterSlot)) :
   | none => rfl
   | some p =>
     obtain ⟨xs,rs⟩ := p
-    have e : (rs.map bits).reverse = pack rs.reverse.toArray := by simp [pack]
-    have empty (n : Nat) : List.replicate n 0 = pack (Array.replicate n []) := by simp [pack, bits]
-    simp only [Option.map_some, gathered, e, forward_eq, initial_eq, empty, solve_eq]
-    cases domForward? f.blocks.size (blockPredsFromSlices f f.blocks.size ss) rs.reverse.toArray <;> rfl
+    have e : (rs.map (bits w)).reverse.toArray = pack w rs.reverse.toArray := by
+      simp [pack,Dom.Algebra.pack,Dom.masks]
+    have zero (n : Nat) : Array.replicate n (empty w) = pack w (Array.replicate n []) := by
+      simp [pack,Dom.Algebra.pack,Dom.masks,bits]
+    simp only [Option.map_some,gathered,e,forward_eq,initial_eq,zero,domFixLoop_eq]
+    cases domForward? f.blocks.size (blockPredsFromSlices f f.blocks.size ss) rs.reverse.toArray with
+    | some _ => rfl
+    | none => exact congrArg some ((Dom.masks w).solve_eq ..)
 
 def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : Bool)
     (bodies : Option (Array (List SinterSlot))) : Bool :=
@@ -848,14 +742,40 @@ def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : 
   | some ss =>
     let t := nativeTables f
     checkObserveBoundedSlices f ss && Liveness.valid f ss &&
-    match dom f ss t with
+    match dom ((f.numRegs.toNat + 63) / 64) f ss t with
     | none => false
     | some ins =>
       (List.range f.blocks.size).all fun i =>
         block mods f t i f.blocks[i]! ss[i]! ins[i]!
 
-/-- The list view keeps the concrete runtime-prefix reductions small. -/
-def checkSlices (mods : List SinterFunc) := checkSlicesAt (lookupList mods)
+/-- Kernel proofs have a concrete list prefix and may have an opaque
+suffix. Use ordered dominance and balanced table lookups there. The
+array entry point and replay use the packed solver directly. -/
+def checkSlices (mods : List SinterFunc) (f : SinterFunc) (sizeOk : Bool)
+    (bodies : Option (Array (List SinterSlot))) : Bool :=
+  f.blocks.size > 0 &&
+  f.regTypes.size == f.numRegs.toNat &&
+  (f.opExt.isEmpty || f.opExt.size == f.numOps.toNat) &&
+  sizeOk &&
+  match bodies with
+  | none => false
+  | some ss =>
+    checkObserveBoundedSlices f ss && Liveness.valid f ss &&
+    match computeDomDefsFromSlices f ss with
+    | none => false
+    | some ins =>
+      (List.range f.blocks.size).all fun i =>
+        block (lookupList mods) f (tables f) i f.blocks[i]! ss[i]!
+          (bits ((f.numRegs.toNat + 63) / 64) ins[i]!)
+
+private theorem checkSlicesAt_eq (mods : List SinterFunc) (f : SinterFunc)
+    (ok : Bool) (bs : Option (Array (List SinterSlot))) :
+    checkSlicesAt (lookupList mods) f ok bs = checkSlices mods f ok bs := by
+  cases bs with
+  | none => rfl
+  | some ss =>
+    simp only [checkSlicesAt, checkSlices, ← tables_eq, dom_eq]
+    cases computeDomDefsFromSlices f ss <;> simp only [Option.map_some, Option.map_none, pack_get]
 
 theorem checkSlices_eq (mods : Array SinterFunc) (f : SinterFunc)
     (bs : Option (Array (List SinterSlot))) :
@@ -863,8 +783,8 @@ theorem checkSlices_eq (mods : Array SinterFunc) (f : SinterFunc)
   cases bs with
   | none => rfl
   | some ss =>
-    simp only [checkSlices, checkSlicesAt, checkFuncSlices, ← tables_eq, dom_eq]
-    cases computeDomDefsFromSlices f ss <;> simp only [Option.map_some, Option.map_none, pack_get, block_eq]
+    simp only [checkSlices,checkFuncSlices,block_eq]
+    cases computeDomDefsFromSlices f ss <;> rfl
 
 def check (mods : List SinterFunc) (f : SinterFunc) :=
   checkSlices mods f true (slices f f.decodeAllSlots)
@@ -896,12 +816,12 @@ def checkArray (mods : Array SinterFunc) (f : SinterFunc) :=
 theorem checkArray_eq (mods : Array SinterFunc) : checkArray mods = checkFuncWf mods := by
   rw [← check_eq]
   funext f
-  rw [checkArray,lookup_eq]
+  rw [checkArray,lookup_eq,checkSlicesAt_eq]
   rfl
 
 theorem checkFuncSlices_eq_replay : @checkFuncSlices = @replay := by
   funext mods f bs
-  rw [replay,lookup_eq]
+  rw [replay,lookup_eq,checkSlicesAt_eq]
   exact (checkSlices_eq mods f bs).symm
 
 end WfFast

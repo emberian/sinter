@@ -1,28 +1,28 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
-import Sinter.Ir.WfFast
+import Sinter.Runtime.Prefix.Allocator
+import Sinter.Runtime.Prefix.BigNat
+import Sinter.Runtime.Prefix.Packed
 
+/-! Check each component once. A successful lookup remains valid under
+extension, so the same proofs apply to any user suffix. -/
 set_option autoImplicit false
-set_option Elab.async false
 namespace Sinter.Runtime
 open Sinter.Ir
 
-/-- Check disjoint ranges against one call table. Splitting the proof
-    bounds kernel conversion without changing the executable check. -/
-theorem checkParts (xs : List SinterFunc) (p : SinterFunc → Bool) (k : Nat)
-    (a : (xs.take k).all p = true) (b : (xs.drop k).all p = true) : xs.all p = true := by
-  conv => lhs; arg 1; rw [← List.take_append_drop k xs]
-  rw [List.all_append, a, b]
-  rfl
-
-/- Close over the concrete prefix at kernel checking time. No tactic
-    elaborator or runtime verifier is needed in the host compiler. -/
-set_option maxHeartbeats 8000000 in
-set_option maxRecDepth 131072 in
 theorem fixedPrefix :
     runtimeFuncs.toList.all (WfFast.check runtimeFuncs.toList) = true := by
-  iterate 96
-    refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
-  decide +kernel
+  have eq : runtimeFuncs.toList =
+      allocatorRuntime.toList ++ BigNat.SSA.funcs.toList ++ Packed.funcs.toList := by
+    simp only [runtimeFuncs, Array.toList_append]
+  have head : allocatorRuntime.toList.all (WfFast.check runtimeFuncs.toList) = true := by
+    rw [eq, List.append_assoc]
+    exact allocatorRuntime_wf _
+  conv => lhs; arg 1; rw [eq]
+  rw [List.all_append, List.all_append, head, bigNat_wf, packed_wf]
+  rfl
+
+theorem runtimeFuncs_wf (tail : List SinterFunc) :
+    runtimeFuncs.toList.all (WfFast.check (runtimeFuncs.toList ++ tail)) = true :=
+  extendPrefix _ _ fixedPrefix
 
 end Sinter.Runtime

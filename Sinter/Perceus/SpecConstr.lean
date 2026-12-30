@@ -851,6 +851,7 @@ def scrutinizes (x : Nat) : AnfExp → Bool
   | .cases y as d => x == y || tests x as ||
     match d with | some e => scrutinizes x e | none => false
   | .ifScalar a l r => atomTouchesVar x a || scrutinizes x l || scrutinizes x r
+  | .letVal y (.projField z _) b _ => x == z || (x != y && scrutinizes x b)
   | .letVal y _ b _ => x != y && scrutinizes x b
   | .jp _ ps e b => (!ps.contains x && scrutinizes x e) || scrutinizes x b
   | _ => false

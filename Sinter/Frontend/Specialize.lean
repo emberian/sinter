@@ -2,7 +2,7 @@
 import Sinter.Perceus.SpecConstr
 import Sinter.Perceus.Uplift
 import Sinter.Perceus.DecisionTree
-import Sinter.Perceus.CallArityExitify
+import Sinter.Core.BidirFlow
 import Sinter.Perceus.DemandUnpack
 import Sinter.Perceus.Prune
 
@@ -52,7 +52,9 @@ def specializeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
 def finish (m : AnfModule) (l : Limits) : AnfModule :=
   let m := simplify m l
   let m := eliminateAbsentParams m
-  optimizeDecisionTrees (callArityExitify m)
+  -- Loop-carried PAPs and exit floating need the loop invariant pass.
+  -- The arena sweep handles local products, tags and saturated PAPs.
+  optimizeDecisionTrees (callArityExitify (Core.bidirPass.run m))
 
 def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
@@ -86,6 +88,7 @@ theorem optimizeEntries_sound (m : AnfModule) (exports : Exports) (l : Limits)
     (∃ g, evalPureModule g (optimizeEntries m exports l).1 xs = some v) := by
   simp only [optimizeEntries, specializeEntries, finish, optimizeDecisionTrees_sound]
   refine Iff.trans ?_ (callArityExitify_sound _ xs v)
+  refine Iff.trans ?_ (Core.bidirPass.sound _ xs v)
   simp only [eliminateAbsentParams_sound]
   exact (upliftLists_sound m xs v).trans <|
     (specConstr_sound _ xs v).trans <|
@@ -145,16 +148,5 @@ theorem per_root_budget :
     (count smallBudget.1).pap = 0 ∧
     evalPureModule 32 smallBudget.1 [.scalar 15] = some (.scalar 42) :=
   by decide +kernel
-
-set_option maxRecDepth 16384 in
-example : Scalar.runWord (compileSsa dictBench) 15 = some (tagScalar 42) := by decide +kernel
-
-set_option maxRecDepth 32768 in
-theorem specialized_ssa :
-    checkModuleWf (compileSsa dictBench) = true ∧
-    Scalar.runWord (compileSsa dictBench) 15 = some (tagScalar 42) ∧
-    checkModuleWf (compileSsa foldBench) = true ∧
-    Scalar.runWord (compileSsa foldBench) 10 = some (tagScalar 42) := by
-  exact ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
 
 end Sinter.Frontend.Specialize

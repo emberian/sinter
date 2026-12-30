@@ -1,0 +1,5 @@
+name = "MetaJitBench"
+precompileModules = false
+
+[[lean_lib]]
+name = "Checker"

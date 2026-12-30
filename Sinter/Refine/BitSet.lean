@@ -1,17 +1,18 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Refine.Relators
 import Sinter.Refine.WordNative
-import Sinter.Ir.SsaCore
+import Sinter.Ir.VReg
 
 set_option autoImplicit false
 namespace Sinter.Refine
 open Sinter.Ir
 
-/-- Width in words. The only data field is the backing array. Padding bits
+/-- Width in words. Equality compares the backing arrays. Padding bits
 are ordinary bits. Clients initialize them to zero and insert valid names. -/
 structure BitSet (numWords : Nat) where
   words : Array UInt64
   hSize : words.size = numWords
+  deriving DecidableEq
 
 namespace BitSet
 open Word Word.Ops

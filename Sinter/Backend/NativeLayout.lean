@@ -11,21 +11,21 @@ structure ReplayedBody where
   arity : UInt8
   offsets : Array Nat
   points : List ObserveEntry
-  chunks : List (List UInt8)
+  text : ByteArray
   deriving DecidableEq
 
 structure NativeLayout where
   cursor : Nat := 0
-  revChunks : List (List UInt8) := []
+  text : ByteArray := ByteArray.empty
   obsRev : List ObserveEntry := []
   -- Complete, independently replayed heap bodies and their live maps.
   bodies : List ReplayedBody := []
   deriving DecidableEq
 
-def NativeLayout.bytes (l : NativeLayout) : List UInt8 := l.revChunks.reverse.flatten
+def NativeLayout.bytes (l : NativeLayout) : List UInt8 := l.text.data.toList
 
 def NativeLayout.push (l : NativeLayout) (e : Encoding) : NativeLayout :=
-  { l with cursor := l.cursor + e.length, revChunks := e.view :: l.revChunks }
+  { l with cursor := l.cursor + e.length, text := (e.write {bytes := l.text}).bytes }
 
 structure Templates where
   plan : AllocPlan
@@ -81,13 +81,13 @@ def layoutPrivate (fn : SinterFunc) (t : Templates) (start : NativeLayout)
     (windows : Option (Array (List SinterSlot))) : Option NativeLayout := do
   let part ← layoutFunc fn t { cursor := t.entry } windows
   if t.entry == start.cursor then
-    let bodies := ReplayedBody.mk t.entry fn.arity t.offsets part.obsRev part.revChunks :: start.bodies
-    return { cursor := part.cursor, revChunks := part.revChunks ++ start.revChunks,
+    let bodies := ReplayedBody.mk t.entry fn.arity t.offsets part.obsRev part.text :: start.bodies
+    return { cursor := part.cursor, text := start.text ++ part.text,
              obsRev := part.obsRev ++ start.obsRev, bodies }
   guard (decide (t.entry < start.cursor))
-  let ⟨_,arity,labels,points,chunks⟩ ← start.bodies.find? (·.entry == t.entry)
+  let ⟨_,arity,labels,points,text⟩ ← start.bodies.find? (·.entry == t.entry)
   guard (arity == fn.arity && labels == t.offsets && points == part.obsRev &&
-    chunks.reverse.flatten == part.bytes)
+    text == part.text)
   return {start with obsRev := part.obsRev ++ start.obsRev}
 
 def withReplay (ir : SinterModule) (fetch : Nat → SinterFunc → ReplayData)

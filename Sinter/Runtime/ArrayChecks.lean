@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Runtime.AllocatorProofs
 import Sinter.Perceus.ArrayCow
+import Sinter.Opt.SsaDce
 
 set_option Elab.async false
 namespace Sinter.Runtime
@@ -55,9 +56,35 @@ set_option maxRecDepth 131072 in
 set_option maxHeartbeats 8000000 in
 private theorem altered_wf (tail : List SinterFunc) :
     altered.toList.all (WfFast.check (altered.toList ++ tail)) = true := by
-  iterate 96
-    refine checkParts _ _ 1 (by as_aux_lemma => witness_refl) ?_
-  witness_refl
+  -- Reuse the runtime proof for the unmodified procedures. Their
+  -- checker observes only the callee arities and result types.
+  let sig := fun f : SinterFunc => (f.arity,f.retTy)
+  let a := (altered.toList ++ tail).toArray
+  let b := (runtimeFuncs.toList ++ tail).toArray
+  have same : a.map sig = b.map sig := by
+    have prefixEq : altered.toList.map sig = runtimeFuncs.toList.map sig := by witness_refl
+    apply Array.ext'
+    simp [a,b,prefixEq]
+  have size : a.size = b.size := by simpa using congrArg Array.size same
+  have check : WfFast.check (altered.toList ++ tail) =
+      WfFast.check (runtimeFuncs.toList ++ tail) := by
+    have eq : checkFuncWf a = checkFuncWf b := by
+      funext f
+      apply Sinter.Opt.Dce.wf_signatures size
+      intro i hi hj
+      have entry := congrArg (fun t => t[i]?) same
+      simpa [sig,hi,hj] using entry
+    rw [← WfFast.check_eq,← WfFast.check_eq] at eq
+    simpa only [a,b,List.toList_toArray] using eq
+  have replace (p : SinterFunc → Bool) (x : SinterFunc) (hx : p x = true)
+      (xs : List SinterFunc) (i : Nat) (ok : xs.all p = true) : (xs.set i x).all p = true := by
+    induction xs generalizing i with
+    | nil => rfl
+    | cons f fs ih =>
+      simp only [List.all_cons,Bool.and_eq_true] at ok
+      cases i <;> simp [hx,ok.1,ok.2,ih _ ok.2]
+  rw [check,altered,Array.toList_set!]
+  exact replace _ _ (by witness_refl) _ _ (runtimeFuncs_wf tail)
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 5000000 in

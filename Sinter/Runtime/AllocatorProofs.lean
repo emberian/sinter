@@ -1854,7 +1854,7 @@ set_option maxRecDepth 131072 in
     is statically rejected by `checkModuleWf`. -/
 theorem tooth_stale_tok_allocator_refused :
     checkModuleWf mutatedAllocatorModule = false := by
-  rw [checkModuleWf_eq_fast]
+  rw [checkModuleWf, ← WfFast.check_eq]
   decide +kernel
 
 /-! ## Packed positive and mutation witnesses -/

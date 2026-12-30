@@ -70,6 +70,7 @@ def stats (inside := false) (pre := false) : SRegion → Stats
   | .step a => atomStats a
   | .linear c => linearStats inside c
   | .effect _ | .cfg => {}
+  | .counted l => {loops := 1, hoists := l.hoisted.toNat}
   | .letVal _ b =>
     let s := stats inside true b
     {s with hoists := s.hoists+1}

@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
-import Sinter.Frontend.WasmCfgSim
+import Sinter.Frontend.Wasm
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
@@ -232,16 +232,16 @@ theorem buildAccepted :
   | ok a => rw [he] at h; exact ⟨a, rfl, h⟩
 
 namespace WasmPipeline
-open Wasm.Cfg
+open Wasm
 
 structure Image where
-  fn : SinterFunc
+  src : SinterModule
   x : ByteArray
   wx : X64.X64ModWitness
   arm : ByteArray
   wa : Arm64.Arm64ModWitness
 
-def Image.ir (a : Image) := checkedMiddleEnd (single a.fn)
+def Image.ir (a : Image) := checkedMiddleEnd a.src
 def Image.elf (a : Image) := Elf64Host.writeHostElf64So (elfExports a.ir a.wx a.x.size) a.x
 def Image.dylib (a : Image) :=
   MachO64Host.writeHostMachO64Dylib "@rpath/libmach.dylib" (darwinExports a.ir a.wa) a.arm
@@ -249,21 +249,166 @@ def Image.dylib (a : Image) :=
 def Image.check (a : Image) : Bool :=
   Elf64Host.checkStandaloneHostElf64 a.elf && MachO64Host.checkStandaloneMachO64 a.dylib
 
-def compile (q : Code) (arity : Nat) : Option Image := do
-  let f ← compileStructuredWasm q arity
-  let ir := checkedMiddleEnd (single f)
+def compile (q : WasmModule) (entry : String) : Option Image := do
+  let f ← compileWasmModule q entry
+  let ir := checkedMiddleEnd f
   let (x,wx) ← X64.emitModuleX64 ir
   let (arm,wa) ← Arm64.emitModuleArm64 ir
   let a : Image := ⟨f,x,wx,arm,wa⟩
   if a.check then some a else none
 
-/-- One i64 address, including addresses outside the supplied arena.
-    The guard and both outcomes are part of the checked CFG. -/
-def load64 : Code := .instr (.localGet 0) (.instr (.memLoad false .w64 true 0) .done)
+/-- Follow the original Wasm instruction semantics on the caller's actual
+memory, including traps. The memory in the answer comes from the returned
+store. This is the scalar ABI with one linear memory. -/
+private def project (r : Option (Option WasmVal × WasmStore ⊕ UInt32 × WasmStore)) :
+    Option StepOutcome := do
+  let result ← r
+  match result with
+  | .inl (some v,st) => return .returned v.lo #[st.mem] []
+  | .inl (none,st) => return .returned 0 #[st.mem] []
+  | .inr (code,st) => return .trapped code #[st.mem] []
+
+def outcome (wm : WasmModule) (fuel fn : Nat) (args : List UInt64) (mem : ArenaView) :=
+  project (evalWasmCall wm fuel fn (args.map fun x => ⟨x,0⟩) ⟨[],[],mem⟩)
+
+def moduleOf (params : List WasmTy) (body : List WasmInstr) : WasmModule :=
+  { types := [⟨params,some .i64⟩], funcTypes := [0], memories := [⟨1,none,false⟩]
+    funcs := [⟨0,[],body⟩], exports := [⟨"run",0,0⟩] }
+
+def loadBody : List WasmInstr := [.localGet 0, .memLoad .i64 .w64 true 0]
+def load64 := moduleOf [.i32] loadBody
+
+/-- The exact binary consumed by the CLI, including the memory section. -/
+def loadBinary : ByteArray := ⟨#[
+  0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,126, 3,2,1,0, 5,3,1,0,1,
+  7,7,1,3,114,117,110,0,0, 10,9,1,7,0,32,0,41,3,0,11]⟩
+
+set_option maxRecDepth 65536 in
+theorem load_parsed : parseWasmBinary loadBinary = some load64 := by witness_refl
+
+def loadSource := (compileWasmModule load64 "run").getD default
+
+set_option maxRecDepth 65536 in
+theorem load_compiled : compileWasmModule load64 "run" = some loadSource := by witness_refl
+
+private def low (x : UInt64) := x &&& 0xffffffff
+
+theorem end_offset (x : UInt64) (off : UInt32) (w : MemWidth) :
+    (low x + (off.toNat + w.bytes).toUInt64).toNat = (low x).toNat + off.toNat + w.bytes := by
+  have hx : (low x).toNat ≤ 4294967295 := by
+    unfold low
+    rw [UInt64.toNat_and]
+    exact Nat.and_le_right
+  have hw := w.bytes_le_16
+  have ho := off.toNat_lt
+  rw [UInt64.toNat_add, Nat.toUInt64, UInt64.toNat_ofNat_of_lt' (by change _ < 2^64; omega),
+    Nat.mod_eq_of_lt (by omega)]
+  omega
+
+theorem cmp_oob (m : ArenaView) (i : UInt64) (w : MemWidth) (off : UInt32) :
+    (evalCmp .ugt false (low i + (off.toNat + w.bytes).toUInt64) m.byteLen != 0) = true ↔
+      (low i).toNat + off.toNat + w.bytes > m.byteLen.toNat := by
+  simp only [evalCmp, Bool.false_eq_true, ↓reduceIte, ne_eq, bne_iff_ne, UInt64.lt_iff_toNat_lt, end_offset, gt_iff_lt]
+  split <;> simp_all
+
+
+theorem outcome_load (addr : UInt64) (mem : ArenaView) :
+    let i := low addr
+    outcome load64 2 0 [addr] mem =
+      if i.toNat + 8 > mem.byteLen.toNat then some (.trapped 16 #[mem] [])
+      else some (.returned (mem.readMasked .w64 true i 0) #[mem] []) := by
+    let i := low addr
+    have access : evalWasmAtomic load64 (some .i64) [⟨addr,0⟩] [⟨addr,0⟩]
+        ⟨[],[],mem⟩ (.memLoad .i64 .w64 true 0) =
+        if i.toNat + 8 > mem.byteLen.toNat then some (.trapped 16 ⟨[],[],mem⟩)
+        else some (.normal [⟨mem.readMasked .w64 true i 0,0⟩] [⟨addr,0⟩] ⟨[],[],mem⟩) := rfl
+    let finish := fun (r : Option WasmFlow) =>
+      let executed := match r with
+        | some (.normal stk locs st) => some (WasmFlow.normal stk locs st)
+        | other => other
+      let answer : Option (Option WasmVal × WasmStore ⊕ UInt32 × WasmStore) :=
+        match executed with
+        | none => none
+        | some (.normal stk _ st) => some (.inl (stk.head?,st))
+        | some (.brOut 0 v _ st) => some (.inl (v,st))
+        | some (.brOut (_+1) _ _ _) => none
+        | some (.retOut v st) => some (.inl (v,st))
+        | some (.tailTo f args st) => evalWasmCallAux load64 2 1 f args st
+        | some (.trapped c st) => some (.inr (c,st))
+      project answer
+    change finish (evalWasmAtomic load64 (some .i64) [⟨addr,0⟩] [⟨addr,0⟩]
+        ⟨[],[],mem⟩ (.memLoad .i64 .w64 true 0)) = _
+    rw [access]
+    split <;> witness_refl
+
+private def beforeBranch (addr : UInt64) (mem : ArenaView) (flag : UInt64) : ExecState :=
+  ⟨0,0,4,#[addr,0,mem.byteLen,low addr,low addr + 8,flag,0,0,0],#[],[],#[mem],[]⟩
+
+/- The comparison is the first control transfer. Factor it out before
+reducing either interpreter, to keep the address and memory symbolic. -/
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+theorem load_steps (addr : UInt64) (mem : ArenaView) :
+    evalModule 8 loadSource [addr] #[mem] = outcome load64 2 0 [addr] mem := by
+  let i := low addr
+  let flag := evalCmp .ugt false (i + 8) mem.byteLen
+  have prefixSteps : evalModule 8 loadSource [addr] #[mem] =
+      runSteps 4 loadSource (beforeBranch addr mem flag) := by witness_refl
+  rw [prefixSteps, outcome_load]
+  have cmp : flag = if i.toNat + 8 > mem.byteLen.toNat then 1 else 0 := by
+    have safe : (i+8).toNat = i.toNat+8 := end_offset addr 0 .w64
+    simp [flag,evalCmp,UInt64.lt_iff_toNat_lt,safe]
+  rw [cmp]
+  split <;> witness_refl
+
+/-- #tooth. Crossing the end by one byte traps with the original memory. -/
+theorem tooth_oob (mem : ArenaView) (h : mem.byteLen = 8) :
+    evalModule 8 loadSource [1] #[mem] = some (.trapped 16 #[mem] []) := by
+  rw [load_steps]
+  rcases mem with ⟨_,_,len,_⟩
+  change len = 8 at h
+  subst len
+  rfl
+
+/-- #tooth. Missing result on fallthrough and a branch reaching below
+the current frame's stack floor are both rejected by production validation. -/
+theorem tooth_stack_arity :
+    compileWasmModule (moduleOf [] [.block (some .i64) [],.i64Const 5]) "run" = none ∧
+    compileWasmModule (moduleOf [] [.i64Const 5,.block none [.br 1]]) "run" = none :=
+  ⟨rfl,rfl⟩
+
+/-- This branch skips both the load and the store. The other arm uses a
+    nested conditional to choose the increment. The addresses and branch
+    conditions are Wasm i32s, while the locals and return value are i64s. -/
+def diamond := moduleOf [.i64,.i64] [
+  .block (some .i64) [
+    .localGet 0, .localGet 1, .i32WrapI64, .brIf 0, .drop,
+    .localGet 0, .i32WrapI64, .localGet 0, .i32WrapI64, .memLoad .i64 .w64 true 0,
+    .localGet 0, .i32WrapI64, .ifElse (some .i64) [.i64Const 1] [.i64Const 2],
+    .intBin true .add64, .localTee 1, .memStore .i64 .w64 0, .localGet 1]]
+
+/-- Exercise both arms through the production lowerer. Keep replay of
+    the branching store out of the kernel's reduction of the native images. -/
+private def checkDiamond : Bool := Id.run do
+  let some m := compileWasmModule diamond "run" | return false
+  let mem : ArenaView := ⟨0,7,8,⟨#[7,0,0,0,0,0,0,0]⟩⟩
+  for (x,y) in [(0,0),(1,0),(11,1)] do
+    for result in [outcome diamond 32 0 [x,y] mem, evalModule 64 m [x,y] #[mem]] do
+      match result with
+      | some (.returned v #[a] []) =>
+        if y == 1 then
+          if v != x || a.bytes.data != mem.bytes.data then return false
+        else if x != 0 || v != 9 || a.bytes.data != #[9,0,0,0,0,0,0,0] then return false
+      | some (.trapped 16 #[a] []) =>
+        if x != 1 || a.bytes.data != mem.bytes.data then return false
+      | _ => return false
+  return true
+
+#guard checkDiamond
 
 set_option maxRecDepth 200000 in
 set_option maxHeartbeats 4000000 in
-private theorem loadChecked (q : Code) (eq : q = load64) : (compile q 1).isSome = true := by
+private theorem loadChecked (q : WasmModule) (eq : q = load64) : (compile q "run").isSome = true := by
   simp only [compile, Image.check, Image.elf, Image.dylib,
     Elf64Host.checkStandaloneHostElf64, ← Elf64Host.rdByte_direct, readList,
     Elf64Host.writeHostElf64So,
@@ -272,7 +417,7 @@ private theorem loadChecked (q : Code) (eq : q = load64) : (compile q 1).isSome 
   subst q
   witness_refl
 
-theorem load64_accepted : (compile load64 1).isSome = true := loadChecked _ rfl
+theorem load64_accepted : (compile load64 "run").isSome = true := loadChecked _ rfl
 
 end WasmPipeline
 end Sinter.Cert

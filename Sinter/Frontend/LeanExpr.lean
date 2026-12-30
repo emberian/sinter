@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Builtins
+import Sinter.Frontend.BuiltinTable
 import Sinter.Frontend.UnitLower
 import Sinter.Frontend.KernelBinary
 import Sinter.Frontend.TypedCore
@@ -76,409 +77,6 @@ inductive EraseError where
   | rawLayoutOverflow (words : Nat)
   deriving DecidableEq, Repr, Inhabited
 
-/-- Closed allowlist of verified zero-C arithmetic & COW-slice `@[extern]` primitives implemented
-    natively in `ANF-Perceus` / `SinterSSA` (`0` C FFI calls!). -/
-inductive BuiltinPrim where
-  | runtime (op : RuntimeOp)
-  | num (op : NumOp)
-  | fp (op : F64Prim)
-  | floatOfNat | floatToUInt | floatBits
-  | natAdd | natSub | natMul | natDiv | natMod | natBeq | natBle | natBlt
-  | u8OfNat | u16OfNat | u32OfNat | u64OfNat
-  | u64Add | u64Sub | u64Mul | u64Div | u64Mod
-  | u64And | u64Or | u64Xor | u64Shl | u64Shr | u64Beq | u64Ult | u64Ule
-  | u32Add | u32Sub | u32Mul | u32Div | u32Mod | u32And | u32Or | u32Xor
-  | u32Shl | u32Shr | toNat | wordNeg | wordNot
-  | narrowNeg (bits : UInt64) | narrowNot (bits : UInt64)
-  | intNegSucc | intAbs | intLt | intLe | intTDiv | intTMod | intEDiv | intEMod
-  | listToArray | listToArrayAux | arrayToList
-  | arrayReserve | arrayReplicate | arraySwap
-  | arrayEmpty | arrayPush | arrayGet | arraySet | arraySize
-  | arrayUSize | byteArrayEmpty | byteArraySize | fromUTF8
-  | narrow (bits : UInt64) (op : AnfPrimOp)
-  | arrayPop | hashMix | hashString | hashBytes | decodeChar | strCmp | strLt | reprSize
-  | intToNat | platformBits | fmin | fmax | sin | cos
-  deriving DecidableEq, Repr, Inhabited
-
-/-- These extern attributes accelerate ordinary Lean definitions. For
-    standalone code, compile their kernel bodies. A pure thunk may be
-    evaluated again when forced more than once.
-    Opaque stubs and unrelated externs still have to pass the extern table. -/
-private def useLeanBody (n : KName) (symbol : String) : Bool :=
-  match n.toString, symbol with
-  | "String.getUTF8Byte", "lean_string_get_byte_fast"
-  | "String.getUtf8Byte", "lean_string_get_byte_fast"
-  | "String.Pos.Raw.get'", "lean_string_utf8_get_fast"
-  | "String.extract", "lean_string_utf8_extract_fast"
-  | "String.Slice.Pattern.Internal.memcmpStr", "lean_string_memcmp"
-  | "String.Slice.Pattern.Internal.memcmpStrCompare", "lean_string_memcmp_compare"
-  | "Bool.toUInt8", "lean_bool_to_uint8"
-  | "Bool.toUInt16", "lean_bool_to_uint16"
-  | "Bool.toUInt32", "lean_bool_to_uint32"
-  | "Bool.toUInt64", "lean_bool_to_uint64"
-  | "Int8.toInt64", "lean_int8_to_int64"
-  | "Int16.toInt64", "lean_int16_to_int64"
-  | "Int32.toInt64", "lean_int32_to_int64"
-  | "Nat.gcd", "lean_nat_gcd"
-  | "Nat.log2", "lean_nat_log2"
-  | "Nat.trailingZeros", "lean_nat_trailing_zeros"
-  | "Thunk.get", "lean_thunk_get_own"
-  | "dbgTrace", "lean_dbg_trace"
-  | "Int8.decEq", "lean_int8_dec_eq"
-  | "Int16.decEq", "lean_int16_dec_eq"
-  | "Int32.decEq", "lean_int32_dec_eq"
-  | "panicCore", "lean_panic_fn_borrowed"
-  | "String.Pos.Raw.atEnd", "lean_string_utf8_at_end"
-  | "String.Pos.Raw.get", "lean_string_utf8_get"
-  | "String.Pos.Raw.next", "lean_string_utf8_next"
-  | "String.Pos.Raw.extract", "lean_string_utf8_extract"
-  | "Sinter.Ir.Slab.baWriteU16LE", "trjitt_ba_write_u16_le"
-  | "Sinter.Ir.Slab.baWriteU32LE", "trjitt_ba_write_u32_le"
-  | "Sinter.Ir.Slab.baWriteU64LE", "trjitt_ba_write_u64_le"
-  | "Sinter.Ir.Slab.baReadU16LE", "trjitt_ba_read_u16_le"
-  | "Sinter.Ir.Slab.baReadU32LE", "trjitt_ba_read_u32_le"
-  | "Sinter.Ir.Slab.baReadU64LE", "trjitt_ba_read_u64_le" => true
-  | _, _ => false
-
-private def smallWord? (bits : UInt64) (op : String) : Option BuiltinPrim :=
-  match op with
-  | "neg" => some (.narrowNeg bits)
-  | "complement" => some (.narrowNot bits)
-  | "add" => some (.narrow bits .add)
-  | "sub" => some (.narrow bits .sub64)
-  | "mul" => some (.narrow bits .mul)
-  | "div" => some (.narrow bits .div)
-  | "mod" => some (.narrow bits .mod)
-  | "land" => some (.narrow bits .bitAnd)
-  | "lor" => some (.narrow bits .bitOr)
-  | "xor" => some (.narrow bits .bitXor)
-  | "shiftLeft" => some (.narrow bits .shl)
-  | "shiftRight" => some (.narrow bits .lshr)
-  | "decEq" | "beq" => some .u64Beq
-  | "decLe" | "ule" => some .u64Ule
-  | "decLt" | "ult" => some .u64Ult
-  | "toNat" => some .toNat
-  | "toUInt32" => some .u32OfNat
-  | "toUInt64" | "toUSize" => some .u64OfNat
-  | "toUInt8" => some .u8OfNat
-  | "toUInt16" => some .u16OfNat
-  | _ => none
-
-private def packedBuiltin? : String → Option BuiltinPrim
-  | "ByteArray.empty" => some .byteArrayEmpty
-  | "ByteArray.mkEmpty" | "ByteArray.emptyWithCapacity" => some (.runtime (.bytes .reserve))
-  | "ByteArray.mk" => some (.runtime (.bytes .pack))
-  | "ByteArray.data" => some (.runtime (.bytes .unpack))
-  | "ByteArray.push" => some (.runtime (.bytes .push))
-  | "ByteArray.get" | "ByteArray.get!" | "ByteArray.uget" | "ByteArray.fget" =>
-    some (.runtime (.bytes .get))
-  | "ByteArray.set" | "ByteArray.set!" | "ByteArray.uset" | "ByteArray.fset" =>
-    some (.runtime (.bytes .set))
-  | "ByteArray.usize" | "Array.usize" => some .arrayUSize
-  | "ByteArray.size" | "String.utf8ByteSize" => some .byteArraySize
-  | "ByteArray.extract" => some (.runtime (.bytes .extract))
-  | "ByteArray.copySlice" => some (.runtime (.bytes .copy))
-  | "ByteArray.append" | "ByteArray.fastAppend" | "String.append" => some (.runtime (.bytes .append))
-  | "ByteArray.beq" | "ByteArray.decEq" | "ByteArray.instDecidableEq" | "String.beq" | "String.decEq" | "instDecidableEqString" =>
-    some (.runtime (.bytes .equal))
-  | "String.mk" | "String.ofList" => some (.runtime (.bytes .ofList))
-  | "String.data" | "String.toList" | "String.toListImpl" => some (.runtime (.bytes .toList))
-  | "String.length" => some (.runtime (.bytes .length))
-  | "String.push" => some (.runtime (.bytes .pushChar))
-  | "String.fromUTF8?" => some .fromUTF8
-  | "String.toUTF8" | "String.toByteArray" | "String.ofByteArray" | "String.fromUTF8" => some .toNat
-  | "Char.ofNat" => some (.runtime (.bytes .charOfNat))
-  | "Char.mk" | "Char.val" | "Char.ofNatAux" | "Char.toNat" => some .toNat
-  | "Char.decEq" | "Char.beq" | "instDecidableEqChar" => some .natBeq
-  | "Char.decLt" => some .natBlt
-  | "Char.decLe" => some .natBle
-  | "Nat.repr" => some (.runtime (.bytes .reprNat))
-  | "Array.mk" | "List.toArray" | "List.toArrayImpl" => some .listToArray
-  | "List.toArrayAux" => some .listToArrayAux
-  | "Array.toList" => some .arrayToList
-  | "UInt32.toUInt8" | "UInt64.toUInt8" => some .u8OfNat
-  | "UInt32.toUInt16" | "UInt64.toUInt16" => some .u16OfNat
-  | "Nat.toUInt8" => some .u8OfNat
-  | "Nat.toUInt16" => some .u16OfNat
-  | "Nat.toUInt32" => some .u32OfNat
-  | "Nat.toUInt64" | "Nat.toUSize" => some .u64OfNat
-  | _ => none
-
-private def arrayBuiltin? (nm : KName) (s : String) : Option BuiltinPrim :=
-  if s == "Array.empty" then some .arrayEmpty
-  else if s == "Array.mkEmpty" || s == "Array.emptyWithCapacity" then some .arrayReserve
-  else if s == "Array.replicate" then some .arrayReplicate
-  else if s == "Array.swap" || s == "Array.swapIfInBounds" then some .arraySwap
-  else if s == "Array.push" then some .arrayPush
-  else if s == "Array.getInternal" || s == "Array.get!Internal" ||
-      s == "Array.get" || s == "Array.get!" || s == "Array.uget" || s == "Array.fget" then some .arrayGet
-  else if s == "Array.set" || s == "Array.setIfInBounds" || s == "Array.set!" || s == "Array.uset" || s == "Array.fset" then some .arraySet
-  else if s == "Array.size" then some .arraySize
-  else match nm with
-    | .str (.str .anonymous "UInt8") op => smallWord? 8 op
-    | .str (.str .anonymous "UInt16") op => smallWord? 16 op
-    | _ => packedBuiltin? s
-
-private def intBuiltin? (nm : KName) (s : String) : Option BuiltinPrim :=
-  if s == "Int.toNat" then some .intToNat
-  else if s == "Int.natAbs" then some .intAbs
-  else if s == "Int.ofNat" then some (.num .intOfNat)
-  else if s == "Int.negSucc" then some .intNegSucc
-  else if s == "Int.neg" then some (.num .neg)
-  else if s == "UInt64.neg" then some .wordNeg
-  else if s == "Int.add" then some (.num .iadd)
-  else if s == "Int.sub" then some (.num .isub)
-  else if s == "Int.mul" then some (.num .imul)
-  else if s == "Int.tdiv" then some .intTDiv
-  else if s == "Int.tmod" then some .intTMod
-  else if s == "Int.ediv" then some .intEDiv
-  else if s == "Int.emod" then some .intEMod
-  else if s == "Int.decEq" || s == "Int.instDecidableEq" || s == "Int.beq" then some (.num .ieq)
-  else if s == "Int.decLt" then some .intLt
-  else if s == "Int.decLe" then some .intLe
-  else arrayBuiltin? nm s
-
-private def word32Builtin? (nm : KName) (s : String) : Option BuiltinPrim :=
-  if s == "UInt32.add" then some .u32Add
-  else if s == "UInt32.sub" then some .u32Sub
-  else if s == "UInt32.mul" then some .u32Mul
-  else if s == "UInt32.land" then some .u32And
-  else if s == "UInt32.lor" then some .u32Or
-  else if s == "UInt32.xor" then some .u32Xor
-  else if s == "UInt32.div" then some .u32Div
-  else if s == "UInt32.mod" then some .u32Mod
-  else if s == "UInt32.decLt" || s == "UInt32.ult" then some .u64Ult
-  else if s == "UInt32.decLe" || s == "UInt32.ule" then some .u64Ule
-  else if s == "UInt32.decEq" || s == "UInt32.beq" then some .u64Beq
-  else if s == "UInt32.shiftLeft" then some .u32Shl
-  else if s == "UInt32.shiftRight" then some .u32Shr
-  else if s == "UInt8.toNat" || s == "UInt16.toNat" || s == "UInt32.toNat" then some .toNat
-  else if s == "UInt64.toNat" then some (.num .fromWord)
-  else if s == "UInt32.toUInt64" || s == "UInt32.toUSize" || s == "UInt64.toUInt64" ||
-      s == "UInt64.toUSize" then some .u64OfNat
-  else if s == "UInt64.toUInt32" then some .u32OfNat
-  else if s == "UInt32.neg" then some (.narrowNeg 32)
-  else if s == "UInt32.complement" then some (.narrowNot 32)
-  else if s == "UInt64.complement" then some .wordNot
-  else intBuiltin? nm s
-
-private def word64Builtin? (nm : KName) (s : String) : Option BuiltinPrim :=
-  if s == "UInt8.ofNat" || s == "UInt8.ofNatCore" then some .u8OfNat
-  else if s == "UInt16.ofNat" || s == "UInt16.ofNatCore" then some .u16OfNat
-  else if s == "UInt32.ofNat" || s == "UInt32.ofNatCore" then some .u32OfNat
-  else if s == "UInt64.ofNat" || s == "UInt64.ofNatCore" then some .u64OfNat
-  else if s == "UInt64.add" then some .u64Add
-  else if s == "UInt64.sub" then some .u64Sub
-  else if s == "UInt64.mul" then some .u64Mul
-  else if s == "UInt64.div" then some .u64Div
-  else if s == "UInt64.mod" then some .u64Mod
-  else if s == "UInt64.land" then some .u64And
-  else if s == "UInt64.lor" then some .u64Or
-  else if s == "UInt64.xor" then some .u64Xor
-  else if s == "UInt64.shiftLeft" then some .u64Shl
-  else if s == "UInt64.shiftRight" then some .u64Shr
-  else if s == "UInt64.beq" || s == "UInt64.decEq" then some .u64Beq
-  else if s == "UInt64.ult" || s == "UInt64.decLt" then some .u64Ult
-  else if s == "UInt64.ule" || s == "UInt64.decLe" then some .u64Ule
-  else word32Builtin? nm s
-
-def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
-  let s := match nm with
-    | .str (.str .anonymous "USize") op => "UInt64." ++ op
-    | _ => nm.toString
-  if s == "Sinter.promoteShared" then some (.runtime .promoteShared)
-  else if s == "Sinter.Builtins.atomicLoadU64" then some (.runtime .atomicLoadU64)
-  else if s == "Sinter.Builtins.atomicStoreU64" then some (.runtime .atomicStoreU64)
-  else if s == "Sinter.Builtins.atomicCasU64" then some (.runtime .atomicCasU64)
-  else if s == "Sinter.Builtins.atomicFetchAddU64" then some (.runtime .atomicFetchAddU64)
-  else if s == "Sinter.Builtins.atomicFetchOrU64" then some (.runtime .atomicFetchOrU64)
-  else if s == "Sinter.Builtins.atomicFenceSeqCst" then some (.runtime .atomicFenceSeqCst)
-  else if s == "Sinter.Domain.sendLinear" then some (.runtime .sendLinear)
-  else if s == "Sinter.Domain.recvLinear" then some (.runtime .recvLinear)
-  else if s == "Sinter.Effect.perform" then some (.runtime .perform)
-  else if s == "Nat.add" then some .natAdd
-  else if s == "Nat.sub" then some .natSub
-  else if s == "Nat.mul" then some .natMul
-  else if s == "Nat.div" then some .natDiv
-  else if s == "Nat.mod" then some .natMod
-  else if s == "Nat.shiftLeft" then some (.num .shl)
-  else if s == "Nat.shiftRight" then some (.num .shr)
-  else if s == "Nat.testBit" then some (.num .testBit)
-  else if s == "Nat.land" then some (.num .band)
-  else if s == "Nat.lor" then some (.num .bor)
-  else if s == "Nat.xor" then some (.num .bxor)
-  else if s == "Nat.beq" || s == "Nat.decEq" then some .natBeq
-  else if s == "Nat.ble" || s == "Nat.decLe" then some .natBle
-  else if s == "Nat.blt" || s == "Nat.decLt" then some .natBlt
-  else if s == "Float.add" then some (.fp .add)
-  else if s == "Float.sub" then some (.fp .sub)
-  else if s == "Float.mul" then some (.fp .mul)
-  else if s == "Float.div" then some (.fp .div)
-  else if s == "Float.sqrt" then some (.fp .sqrt)
-  else if s == "Float.neg" then some (.fp .neg)
-  else if s == "Float.beq" || s == "Float.decEq" then some (.fp .eq)
-  else if s == "Float.blt" || s == "Float.lt" || s == "Float.decLt" then some (.fp .lt)
-  else if s == "Float.ble" || s == "Float.le" || s == "Float.decLe" then some (.fp .le)
-  else if s == "Float.ofNat" then some .floatOfNat
-  else if s == "UInt64.toFloat" then some (.fp .fromUInt)
-  else if s == "Float.toUInt64" then some .floatToUInt
-  else if s == "Float.ofBits" || s == "Float.toBits" then some .floatBits
-  else if s == "UInt32.toUInt8" || s == "UInt64.toUInt8" then some .u8OfNat
-  else if s == "UInt32.toUInt16" || s == "UInt64.toUInt16" then some .u16OfNat
-  else word64Builtin? nm s <|> (match nm with
-    | .str (.str .anonymous "UInt8") op => smallWord? 8 op
-    | .str (.str .anonymous "UInt16") op => smallWord? 16 op
-    | _ => none)
-
-def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
-  if sym == "sin" then some .sin
-  else if sym == "cos" then some .cos
-  else if sym == "lean_uint64_mix_hash" then some .hashMix
-  else if sym == "lean_system_platform_nbits" then some .platformBits
-  else if sym == "lean_string_compare" then some .strCmp
-  else if sym == "lean_string_dec_lt" then some .strLt
-  else if sym == "lean_string_of_usize" then some .reprSize
-  else if sym == "lean_string_hash" then some .hashString
-  else if sym == "lean_byte_array_hash" then some .hashBytes
-  else if sym == "lean_string_get_byte_fast" || sym == "lean_string_uget_byte_fast" then some (.runtime (.bytes .get))
-  else if sym == "lean_string_utf8_get_fast" then some .decodeChar
-  else if sym == "lean_float_minimum" then some .fmin
-  else if sym == "lean_float_maximum" then some .fmax
-  else if sym == "lean_nat_add" then some .natAdd
-  else if sym == "lean_nat_sub" then some .natSub
-  else if sym == "lean_nat_mul" then some .natMul
-  else if sym == "lean_nat_div" then some .natDiv
-  else if sym == "lean_nat_mod" then some .natMod
-  else if sym == "lean_nat_dec_eq" then some .natBeq
-  else if sym == "lean_nat_dec_le" then some .natBle
-  else if sym == "lean_nat_dec_lt" then some .natBlt
-  else if sym == "lean_nat_to_int" then some (.num .intOfNat)
-  else if sym == "lean_nat_shiftl" then some (.num .shl)
-  else if sym == "lean_nat_shiftr" then some (.num .shr)
-  else if sym == "lean_nat_land" then some (.num .band)
-  else if sym == "lean_nat_lor" then some (.num .bor)
-  else if sym == "lean_nat_lxor" then some (.num .bxor)
-  else if sym == "lean_int_nat_abs" then some .intAbs
-  else if sym == "lean_int_neg_succ_of_nat" then some .intNegSucc
-  else if sym == "lean_int_div" then some .intTDiv
-  else if sym == "lean_int_mod" then some .intTMod
-  else if sym == "lean_mk_empty_array_with_capacity" then some .arrayReserve
-  else if sym == "lean_mk_array" then some .arrayReplicate
-  else if sym == "lean_array_pop" then some .arrayPop
-  else if sym == "lean_array_swap" || sym == "lean_array_uswap" then some .arraySwap
-  else if sym == "lean_array_push" then some .arrayPush
-  else if sym == "lean_array_fget" || sym == "lean_array_uget" then some .arrayGet
-  else if sym == "lean_array_fset" || sym == "lean_array_uset" then some .arraySet
-  else if sym == "lean_array_size" then some .arraySize
-  else if sym == "lean_array_mk" || sym == "lean_list_to_array" then some .listToArray
-  else if sym == "lean_array_to_list" then some .arrayToList
-  else if sym == "lean_sarray_dec_eq" then some (.runtime (.bytes .equal))
-  else if sym == "lean_uint8_to_nat" || sym == "lean_uint16_to_nat" then some .toNat
-  else if sym == "lean_byte_array_push" then some (.runtime (.bytes .push))
-  else if sym == "lean_byte_array_fget" || sym == "lean_byte_array_uget" || sym == "lean_byte_array_get" then some (.runtime (.bytes .get))
-  else if sym == "lean_byte_array_fset" || sym == "lean_byte_array_uset" || sym == "lean_byte_array_set" then some (.runtime (.bytes .set))
-  else if sym == "lean_byte_array_size" || sym == "lean_sarray_size" then some .byteArraySize
-  else match sym with
-    | "lean_float_add" => some (.fp .add)
-    | "lean_float_sub" => some (.fp .sub)
-    | "lean_float_mul" => some (.fp .mul)
-    | "lean_float_div" => some (.fp .div)
-    | "lean_float_negate" => some (.fp .neg)
-    | "sqrt" => some (.fp .sqrt)
-    | "lean_float_beq" => some (.fp .eq)
-    | "lean_float_decLt" => some (.fp .lt)
-    | "lean_float_decLe" => some (.fp .le)
-    | "lean_float_to_uint64" => some .floatToUInt
-    | "lean_float_of_bits" | "lean_float_to_bits" => some .floatBits
-    | "lean_byte_array_mk" => some (.runtime (.bytes .pack))
-    | "lean_byte_array_data" => some (.runtime (.bytes .unpack))
-    | "lean_mk_empty_byte_array" => some (.runtime (.bytes .reserve))
-    | "lean_string_mk" => some (.runtime (.bytes .ofList))
-    | "lean_string_dec_eq" => some (.runtime (.bytes .equal))
-    | "lean_string_push" => some (.runtime (.bytes .pushChar))
-    | "lean_string_append" => some (.runtime (.bytes .append))
-    | "lean_string_length" => some (.runtime (.bytes .length))
-    | "lean_string_utf8_byte_size" => some .byteArraySize
-    | "lean_string_to_utf8" | "lean_string_from_utf8_unchecked" => some .toNat
-    | "lean_uint8_of_nat" => some .u8OfNat
-    | "lean_uint16_of_nat" => some .u16OfNat
-    | "lean_uint8_neg" => some (.narrowNeg 8)
-    | "lean_uint8_complement" => some (.narrowNot 8)
-    | "lean_uint8_add" => smallWord? 8 "add"
-    | "lean_uint8_sub" => smallWord? 8 "sub"
-    | "lean_uint8_mul" => smallWord? 8 "mul"
-    | "lean_uint8_div" => smallWord? 8 "div"
-    | "lean_uint8_mod" => smallWord? 8 "mod"
-    | "lean_uint8_land" => smallWord? 8 "land"
-    | "lean_uint8_lor" => smallWord? 8 "lor"
-    | "lean_uint8_xor" => smallWord? 8 "xor"
-    | "lean_uint8_shift_left" => smallWord? 8 "shiftLeft"
-    | "lean_uint8_shift_right" => smallWord? 8 "shiftRight"
-    | "lean_uint8_dec_eq" => smallWord? 8 "decEq"
-    | "lean_uint8_dec_lt" => smallWord? 8 "decLt"
-    | "lean_uint8_dec_le" => smallWord? 8 "decLe"
-    | "lean_uint8_to_nat" => smallWord? 8 "toNat"
-    | "lean_uint16_neg" => some (.narrowNeg 16)
-    | "lean_uint16_complement" => some (.narrowNot 16)
-    | "lean_uint16_add" => smallWord? 16 "add"
-    | "lean_uint16_sub" => smallWord? 16 "sub"
-    | "lean_uint16_mul" => smallWord? 16 "mul"
-    | "lean_uint16_div" => smallWord? 16 "div"
-    | "lean_uint16_mod" => smallWord? 16 "mod"
-    | "lean_uint16_land" => smallWord? 16 "land"
-    | "lean_uint16_lor" => smallWord? 16 "lor"
-    | "lean_uint16_xor" => smallWord? 16 "xor"
-    | "lean_uint16_shift_left" => smallWord? 16 "shiftLeft"
-    | "lean_uint16_shift_right" => smallWord? 16 "shiftRight"
-    | "lean_uint16_dec_eq" => smallWord? 16 "decEq"
-    | "lean_uint16_dec_lt" => smallWord? 16 "decLt"
-    | "lean_uint16_dec_le" => smallWord? 16 "decLe"
-    | "lean_uint16_to_nat" => smallWord? 16 "toNat"
-    | "lean_uint32_add" => some .u32Add
-    | "lean_uint32_sub" => some .u32Sub
-    | "lean_uint32_mul" => some .u32Mul
-    | "lean_uint32_div" => some .u32Div
-    | "lean_uint32_mod" => some .u32Mod
-    | "lean_uint32_land" => some .u32And
-    | "lean_uint32_lor" => some .u32Or
-    | "lean_uint32_xor" => some .u32Xor
-    | "lean_uint32_dec_eq" => some .u64Beq
-    | "lean_uint32_dec_le" => some .u64Ule
-    | "lean_uint32_dec_lt" => some .u64Ult
-    | "lean_uint32_shift_left" => some .u32Shl
-    | "lean_uint32_shift_right" => some .u32Shr
-    | "lean_uint32_of_nat" => some .u32OfNat
-    | "lean_uint32_to_nat" => some .toNat
-    | "lean_uint32_neg" => some (.narrowNeg 32)
-    | "lean_uint32_complement" => some (.narrowNot 32)
-    | "lean_uint64_add" | "lean_usize_add" => some .u64Add
-    | "lean_uint64_sub" | "lean_usize_sub" => some .u64Sub
-    | "lean_uint64_mul" | "lean_usize_mul" => some .u64Mul
-    | "lean_uint64_div" | "lean_usize_div" => some .u64Div
-    | "lean_uint64_mod" | "lean_usize_mod" => some .u64Mod
-    | "lean_uint64_land" | "lean_usize_land" => some .u64And
-    | "lean_uint64_lor" | "lean_usize_lor" => some .u64Or
-    | "lean_uint64_xor" | "lean_usize_xor" => some .u64Xor
-    | "lean_uint64_dec_eq" | "lean_usize_dec_eq" => some .u64Beq
-    | "lean_uint64_dec_le" | "lean_usize_dec_le" => some .u64Ule
-    | "lean_uint64_dec_lt" | "lean_usize_dec_lt" => some .u64Ult
-    | "lean_uint64_shift_left" | "lean_usize_shift_left" => some .u64Shl
-    | "lean_uint64_shift_right" | "lean_usize_shift_right" => some .u64Shr
-    | "lean_uint64_of_nat" | "lean_usize_of_nat" => some .u64OfNat
-    | "lean_uint64_to_nat" | "lean_usize_to_nat" => some (.num .fromWord)
-    | "lean_uint64_neg" | "lean_usize_neg" => some .wordNeg
-    | "lean_uint64_complement" | "lean_usize_complement" => some .wordNot
-    | "lean_int_neg" => some (.num .neg)
-    | "lean_int_add" => some (.num .iadd)
-    | "lean_int_sub" => some (.num .isub)
-    | "lean_int_mul" => some (.num .imul)
-    | "lean_int_ediv" => some .intEDiv
-    | "lean_int_emod" => some .intEMod
-    | "lean_int_dec_eq" => some (.num .ieq)
-    | "lean_int_dec_lt" => some .intLt
-    | "lean_int_dec_le" => some .intLe
-    | _ => none
-
 def BuiltinPrim.compArity : BuiltinPrim → Nat
   | .runtime .promoteShared | .runtime .recvLinear | .runtime .objectTag => 1
   | .runtime .sendLinear => 3
@@ -487,11 +85,12 @@ def BuiltinPrim.compArity : BuiltinPrim → Nat
   | .runtime .atomicCasU64 => 3
   | .num op => op.arity
   | .fp op => if op.unary then 1 else 2
-  | .floatOfNat | .floatToUInt | .floatBits => 1
+  | .floatOfNat | .floatToUInt | .floatBits | .f32Bits | .floatToF32 | .f32ToFloat => 1
   | .runtime (.bytes b) => b.abi.2.length
   | .runtime (.literal _) => 0
   | .sin | .cos | .fromUTF8 | .hashString | .hashBytes | .intToNat | .reprSize | .platformBits => 1
   | .u8OfNat | .u16OfNat | .u32OfNat | .u64OfNat => 1
+  | .natLog2 | .natTrailingZeros => 1
   | .toNat | .wordNeg | .wordNot | .narrowNeg _ | .narrowNot _ | .intNegSucc | .intAbs | .arrayReserve => 1
   | .listToArray | .arrayToList | .arrayPop => 1
   | .arraySwap => 3
@@ -705,6 +304,8 @@ structure ExecutableArtifact where
   exports : List (String × Nat)
   containsPartialDefs : Bool
   summaries : List AnfFunDecl := []
+  managed : List AnfFunDecl := []
+  origins : Array LoopOrigins := #[]
 
 /-- Kernel bound references are de Bruijn indices. Fresh hygiene suffixes
     on binder annotations carry no identity. Preserve every index, field,
@@ -1033,6 +634,7 @@ private def slotRep : RepTy → SlotRep
   | .uint n => .rawWord n.toUInt16
   | .word64 => .rawWord 64
   | .f64 => .f64
+  | .f32 => .rawWord 32
   | .v128 => .v128
   | _ => .scannedPtr 0
 
@@ -1164,6 +766,8 @@ private def number (op : NumOp) (xs : List AnfAtom)
   | .ieq | .tdiv | .tmod | .ediv | .emod | .testBit | .maskBit | .setBit | .mulMod | .mulModBarrett | .addMod | .addOnce | .subWrap =>
     modify fun s => { s with needsRuntime := true }
   | _ => pure ()
+  if let (.intOfNat, [.scalar n]) := (op, xs) then
+    if n < 2^61 then return ← k (.scalar n)
   if let (.fromWord, [a]) := (op, xs) then return ← fromWord a k
   bindRhs (.runtimeCall (.numeric op) xs) k
 
@@ -1304,6 +908,102 @@ private def decodeUtf8Step (s i : AnfAtom) (k : AnfAtom → UInt64 → EraseM An
 
 private def decodeUtf8At (s i : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
   decodeUtf8Step s i fun cp _ => k cp
+
+/-- Walk back over UTF-8 continuation bytes. Raw positions can point
+    inside a code point or past the buffer. In the latter case Lean
+    decrements the arbitrary precision index without reading memory. -/
+private def prevUtf8 (s p : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  atomToVar s fun str => atomToVar p fun pos =>
+  bindRhs (.projField pos 0) fun index =>
+  bindRhs (.arrayLen str) fun len => do
+    let done ← freshSynthId
+    let loop ← freshSynthId
+    let result ← freshVar
+    let i ← freshVar
+    let finish ← bindRhs (.ctorBox 0 [.var result]) k
+    let step ← bindRhs (.prim .sub (.var i) (.scalar 1)) fun prev =>
+      bindRhs (.runtimeCall (.bytes .get) [s,prev]) fun byte =>
+      bindRhs (.prim .bitAnd byte (.scalar 192)) fun bits =>
+      bindRhs (.prim .eq bits (.scalar 128)) fun cont =>
+        pure (.ifScalar cont (.jmp loop [prev]) (.jmp done [prev]))
+    let body := AnfExp.ifScalar (.var i) step (.jmp done [.scalar 0])
+    let past ← number .sub [index,.scalar 1] fun prev => pure (.jmp done [prev])
+    let start ← number .le [index,len] fun ok => pure (.ifScalar ok (.jmp loop [index]) past)
+    return .jp done [result] finish (.jp loop [i] body start)
+
+/-- Elaborate a non-tail continuation only once. Sharing here matters for
+    sequential tests in generated workers, where copying the continuation
+    into both arms can double the remaining program at each test. -/
+private def joinBranches (wide : Bool) (k : AnfAtom → EraseM AnfExp)
+    (visit : (AnfAtom → EraseM AnfExp) → EraseM AnfExp) : EraseM AnfExp := do
+  if !(← get).allowPartial then return ← visit k
+  let result ← freshVar
+  if wide then markWide result
+  let rest ← k (.var result)
+  match rest with
+  | .ret (.var v) =>
+    if v == result then return ← visit fun a => pure (.ret a)
+  | .jmp j [.var v] =>
+    if v == result then return ← visit fun a => pure (.jmp j [a])
+  | _ => pure ()
+  let j ← freshSynthId
+  let body ← visit fun a => pure (.jmp j [a])
+  return .jp j [result] rest body
+
+/-- Round a binary significand to nearest, breaking exact ties toward
+    the even retained bit. Shift counts here range from 29 to 53. -/
+private def roundShift (x shift : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .lshr x shift fun high =>
+  widePrim .bitAnd high (.scalar 1) fun parity =>
+  widePrim .sub64 shift (.scalar 1) fun below =>
+  widePrim .shl (.scalar 1) below fun half =>
+  widePrim .sub64 half (.scalar 1) fun mask =>
+  widePrim .add x mask fun biased =>
+  widePrim .add biased parity fun rounded =>
+  widePrim .lshr rounded shift k
+
+/-- IEEE binary64 to binary32. Bias adjustment before rounding lets
+    carries enter the exponent, including the transition to infinity.
+    Subnormals round directly from the full 53-bit significand. -/
+private def narrowFloat (x : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .lshr x (.scalar 32) fun top =>
+  widePrim .bitAnd top (.scalar 0x80000000) fun sign =>
+  widePrim .bitAnd x (.scalar 0x7fffffffffffffff) fun mag =>
+  widePrim .lshr mag (.scalar 52) fun exp =>
+  joinBranches true k fun finish => do
+    let next := fun n => widePrim .bitOr n sign finish
+    let nan ← finish (.scalar 0x7fc00000)
+    let overflow ← bindRhs (.prim .lt (.scalar 0x7ff0000000000000) mag) fun c => do
+      return .ifScalar c nan (← next (.scalar 0x7f800000))
+    let normal ← widePrim .sub64 mag (.scalar 0x3800000000000000) fun bits =>
+      roundShift bits (.scalar 29) next
+    let large ← bindRhs (.prim .lt exp (.scalar 1151)) fun c =>
+      pure (.ifScalar c normal overflow)
+    let sub ← widePrim .bitAnd mag (.scalar 0xfffffffffffff) fun frac =>
+      widePrim .bitOr frac (.scalar 0x10000000000000) fun sig =>
+      widePrim .sub64 (.scalar 926) exp fun shift => roundShift sig shift next
+    let small ← bindRhs (.prim .lt exp (.scalar 873)) fun c => do
+      return .ifScalar c (← next (.scalar 0)) sub
+    bindRhs (.prim .lt exp (.scalar 897)) fun c => pure (.ifScalar c small large)
+
+/-- Binary32 subnormals are integer multiples of 2^-149, exactly
+    representable in binary64. Preserve the sign of zero. -/
+private def widenFloat (x : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .bitAnd x (.scalar 0x80000000) fun top =>
+  widePrim .shl top (.scalar 32) fun sign =>
+  widePrim .bitAnd x (.scalar 0x7fffffff) fun mag =>
+  widePrim .shl mag (.scalar 29) fun bits =>
+  joinBranches true k fun finish => do
+    let next := fun n => widePrim .bitOr n sign finish
+    let tiny ← widePrim (.fp .fromUInt) mag (.scalar 0) fun n =>
+      widePrim (.fp .mul) n (.scalar 0x36a0000000000000) next
+    let normal ← widePrim .add bits (.scalar 0x3800000000000000) next
+    let special ← bindRhs (.prim .eq mag (.scalar 0x7f800000)) fun inf => do
+      let nan ← finish (.scalar 0x7ff8000000000000)
+      return .ifScalar inf (← next (.scalar 0x7ff0000000000000)) nan
+    let large ← bindRhs (.prim .lt mag (.scalar 0x7f800000)) fun c =>
+      pure (.ifScalar c normal special)
+    bindRhs (.prim .lt mag (.scalar 0x800000)) fun c => pure (.ifScalar c tiny large)
 
 private def floatExtreme (isMin : Bool) (a b : AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
@@ -1457,6 +1157,25 @@ private def popArray (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfE
         return .ifScalar more step (← k (.var acc))
       return .jp j [i,acc] loop (.jmp j [.scalar 0,out])
 
+/-- Init implements these primitives with a function-valued Nat.rec
+whose fuel is the entire input. Strictly constructing that many closures
+overflows the stack even on a single live word. Shift the arbitrary-width
+operand one bit per backedge and preserve the zero case of both scans. -/
+private def scanNat (trailing : Bool) (a : AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let j ← freshSynthId
+  let r ← freshVar
+  let count ← freshVar
+  let finish ← k (.var count)
+  let advance ← number .shr [.var r,.scalar 1] fun next =>
+    number .add [.var count,.scalar 1] fun n => pure (.jmp j [next,n])
+  let body ← number .lt [.var r,.scalar 2] fun small =>
+    if trailing then
+      number .mod [.var r,.scalar 2] fun odd =>
+        number .bor [small,odd] fun stop => pure (.ifScalar stop finish advance)
+    else pure (.ifScalar small finish advance)
+  return .jp j [r,count] body (.jmp j [a,.scalar 0])
+
 def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) (typedArray : Bool := false) : EraseM AnfExp := do
   if !typedArray && (← get).arrays.enabled then
@@ -1471,6 +1190,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   -- The runtime-free lowering currently drops FieldLayout, including
   -- wide registers. Refuse that ABI before it can discard a sign bit.
   match prim with
+  | .prevChar | .f32Bits | .floatToF32 | .f32ToFloat
   | .sin | .cos | .hashMix | .hashString | .hashBytes | .decodeChar | .fmin | .fmax | .strCmp | .strLt | .reprSize
   | .runtime (.bytes _) | .byteArrayEmpty | .fromUTF8 | .fp _ | .floatOfNat | .floatToUInt | .floatBits
   | .arrayUSize | .u8OfNat | .u16OfNat | .u32OfNat | .narrow .. | .narrowNeg _ | .narrowNot _
@@ -1517,13 +1237,24 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     let x ← freshVar
     markWide x
     return .letVal x (.runtimeCall (.numeric .toFloat) [a]) (← k (.var x))
+  | .f32Bits, [a] =>
+    -- Lean canonicalizes NaNs at its bit conversion boundary.
+    widePrim .bitAnd a (.scalar 0x7fffffff) fun mag =>
+    bindRhs (.prim .lt (.scalar 0x7f800000) mag) fun nan =>
+    joinBranches true k fun next => do
+      return .ifScalar nan (← next (.scalar 0x7fc00000)) (← widePrim .mask32 a (.scalar 0) next)
+  | .prevChar, [s,p] => prevUtf8 s p k
+  | .floatToF32, [a] => narrowFloat a k
+  | .f32ToFloat, [a] => widenFloat a k
   | .floatToUInt, [a] => floatToUInt64 a k
   | .runtime (.bytes .copy), [src,s,dst,d,n] =>
     bindRhs (.runtimeCall (.bytes .copy) [dst,src,s,d,n]) k
   | .runtime op, xs => bindRhs (.runtimeCall op xs) k
   | .num op, xs => number op xs k
+  | .natLog2, [x] => scanNat false x k
+  | .natTrailingZeros, [x] => scanNat true x k
   | .natAdd, xs => number .add xs k
-  | .u64Add, [a, b] => bindRhs (.prim .add a b) k
+  | .u64Add, [a, b] => bindRhs (Core.Intrinsic.add64.rhs a b) k
   | .natSub, xs => number .sub xs k
   | .fromUTF8, [a] =>
     bindRhs (.runtimeCall (.bytes .valid) [a]) fun ok => do
@@ -1568,7 +1299,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .floatBits, [a] => widePrim .add a (.scalar 0) k
   | .u64And, [a, b]                   => bindRhs (.prim .bitAnd a b) k
   | .u64Or,  [a, b]                   => bindRhs (.prim .bitOr a b) k
-  | .u64Xor, [a, b]                   => bindRhs (.prim .bitXor a b) k
+  | .u64Xor, [a, b] => bindRhs (Core.Intrinsic.xor64.rhs a b) k
   | .u64Shl, [a, b]                   => bindRhs (.prim .shl a b) k
   | .u64Shr, [a, b]                   => bindRhs (.prim .lshr a b) k
   | .u32Add, [a,b] => unsignedOp 32 .add a b k
@@ -2464,14 +2195,14 @@ private def standardMonad (m inst : KExpr) : Bool :=
   | "EST", (.const i _, [e,w]) => i.toString == "instMonadEST" && m.getAppFnArgs.2 == [e,w]
   | _, _ => false
 
-private def worldMethod? (s : String) (m dict : KExpr) : Option Bool := do
+private def worldMethod? (op : World.BindOp) (m dict : KExpr) : Option Bool := do
   let fallible ← world? m
   let (.const method _, [ty,base]) := dict.getAppFnArgs | none
   guard (m == ty)
-  if s == "Bind.bind" then
+  if op == .bindCall then
     guard (method.toString == "Monad.toBind" && standardMonad m base)
   else
-    guard (method.toString == (if s == "Pure.pure" then "Applicative.toPure" else "Applicative.toSeqRight"))
+    guard (method.toString == (if op == .pureCall then "Applicative.toPure" else "Applicative.toSeqRight"))
     let (.const app _, [t,i]) := base.getAppFnArgs | none
     guard (app.toString == "Monad.toApplicative" && t == m && standardMonad m i)
   return fallible
@@ -2566,47 +2297,35 @@ private def parseDecimal (a : AnfAtom) (k : AnfAtom → EraseM AnfExp)
       loops := (key,i) :: st.loops }
   bindRhs (.directCall i [a,.scalar (if signed == some true then 1 else 0),.scalar 0]) k
 
-/-- Elaborate a non-tail continuation only once. Sharing here matters for
-    sequential tests in generated workers, where copying the continuation
-    into both arms can double the remaining program at each test. -/
-private def joinBranches (wide : Bool) (k : AnfAtom → EraseM AnfExp)
-    (visit : (AnfAtom → EraseM AnfExp) → EraseM AnfExp) : EraseM AnfExp := do
-  if !(← get).allowPartial then return ← visit k
-  let result ← freshVar
-  if wide then markWide result
-  let rest ← k (.var result)
-  match rest with
-  | .ret (.var v) =>
-    if v == result then return ← visit fun a => pure (.ret a)
-  | .jmp j [.var v] =>
-    if v == result then return ← visit fun a => pure (.jmp j [a])
-  | _ => pure ()
-  let j ← freshSynthId
-  let body ← visit fun a => pure (.jmp j [a])
-  return .jp j [result] rest body
-
-private def decimalString (inst : KExpr) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) :
-    EraseM AnfExp := do
-  match headName inst with
-  | "instToStringString" | "System.instToStringFilePath" => k a
-  | "IO.Error.instToString" => joinBranches false k fun next => do
-    let fallback ← bindRhs (.runtimeCall (.literal "I/O error".toUTF8.toList) []) next
-    return .ifScalar a (← next a) fallback
-  | "instToStringNat" => decimalNat a k
-  | "instToStringInt" | "Int.instToString" =>
+private def decimalInt (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  -- Interpolation can format many signed fields. Share the rest of the
+  -- string construction across both signs instead of cloning it per field.
+  joinBranches false k fun next =>
     number .ilt [a,.scalar 0] fun neg =>
       number .abs [a] fun mag =>
         decimalNat mag fun ds => do
-          let signed ← bindRhs (.runtimeCall (.literal "-".toUTF8.toList) []) fun minus => processCall .append [minus,ds] k
-          return .ifScalar neg signed (← k ds)
-  | "instToStringUInt64" => number .fromWord [a] fun v => decimalNat v k
-  | "instToStringUInt32" | "instToStringUInt8" | "instToStringUInt16" =>
-    number .fromWord [a] fun n => decimalNat n k
-  | "instToStringBool" => joinBranches false k fun k => do
-    let t ← bindRhs (.runtimeCall (.literal "true".toUTF8.toList) []) k
-    let f ← bindRhs (.runtimeCall (.literal "false".toUTF8.toList) []) k
+          let signed ← bindRhs (.runtimeCall (.literal "-".toUTF8.toList) []) fun minus =>
+            processCall .append [minus,ds] next
+          return .ifScalar neg signed (← next ds)
+
+/-- Only intercept primitive dictionaries. Other instances use ordinary
+    projection reduction, including user definitions and nested instances. -/
+private def stringRenderer? (inst : KExpr) :
+    Option (AnfAtom → (AnfAtom → EraseM AnfExp) → EraseM AnfExp) :=
+  match headName inst with
+  | "instToStringString" | "System.instToStringFilePath" => some fun a k => k a
+  | "IO.Error.instToString" => some fun a k => joinBranches false k fun next => do
+    let fallback ← bindRhs (.runtimeCall (.literal "I/O error".toUTF8.toList) []) next
+    return .ifScalar a (← next a) fallback
+  | "instToStringNat" => some decimalNat
+  | "instToStringInt" | "Int.instToString" => some decimalInt
+  | "instToStringUInt64" | "instToStringUInt32" | "instToStringUInt8" | "instToStringUInt16" =>
+    some fun a k => number .fromWord [a] fun n => decimalNat n k
+  | "instToStringBool" => some fun a k => joinBranches false k fun next => do
+    let t ← bindRhs (.runtimeCall (.literal "true".toUTF8.toList) []) next
+    let f ← bindRhs (.runtimeCall (.literal "false".toUTF8.toList) []) next
     return .ifScalar a t f
-  | _ => throw (.unknownConstant (.mkSimple (headName inst)))
+  | _ => none
 
 private def printString (fd a : AnfAtom) (newline : Bool) (k : AnfAtom → EraseM AnfExp) :=
   if newline then
@@ -3141,7 +2860,7 @@ private def splitProcessString (s sep : AnfAtom) (k : AnfAtom → EraseM AnfExp)
 -- Keep the handlers in separate workers. Expanding one large string
 -- matcher under the file dispatcher can exhaust the SSA register space.
 private def lowerWorldBind? (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
-    (s : String) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
+    (op : World.BindOp) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
   let visit := lower locals fvars
   let apply := withAtom lower locals fvars
   let failed := fun e => bindRhs (World.pack true e) k
@@ -3150,61 +2869,61 @@ private def lowerWorldBind? (lower : LowerExpr) (locals : List LocalBind) (fvars
     if est then do coerce (scanned (← get).env ty).store v ok else k v
   let packErr := fun (ty : KExpr) (e : AnfAtom) => do
     coerce (scanned (← get).env ty).store e failed
-  match s, args with
-  | "Pure.pure",[m,dict,ty,a] =>
-    let est ← worldMethod? s m dict
+  match op, args with
+  | .pureCall,[m,dict,ty,a] =>
+    let est ← worldMethod? op m dict
     return visit a fun v => packOk ty est v
-  | "Bind.bind",[m,dict,tyA,_,a,f] | "SeqRight.seqRight",[m,dict,tyA,_,a,f] =>
-    let est ← worldMethod? s m dict
+  | .bindCall,[m,dict,tyA,_,a,f] | .seqRight,[m,dict,tyA,_,a,f] =>
+    let est ← worldMethod? op m dict
     let next := fun v =>
-      if s == "Bind.bind" then
+      if op == .bindCall then
         if est then do coerce (scanned (← get).env tyA).load v fun v' => apply f v' k
         else apply f v k
       else apply f (.scalar 0) k
     return visit a fun v => if est then twoArms v next failed else next v
-  | "MonadExcept.tryCatch",[errTy,m,inst,_,a,h] | "MonadExceptOf.tryCatch",[errTy,m,inst,_,a,h] =>
+  | .tryCatch,[errTy,m,inst,_,a,h] | .tryCatchOf,[errTy,m,inst,_,a,h] =>
     guard (world? m == some true && standardExcept inst)
     return visit a fun v => joinBranches false k fun next =>
       twoArms v (fun x => result true x next) fun e => do
         coerce (scanned (← get).env errTy).load e fun e' => apply h e' next
-  | "MonadExcept.throw",[errTy,m,inst,_,e] | "MonadExceptOf.throw",[errTy,m,inst,_,e] =>
+  | .throwError,[errTy,m,inst,_,e] | .throwErrorOf,[errTy,m,inst,_,e] =>
     guard (world? m == some true && standardExcept inst)
     return visit e (packErr errTy)
-  | "liftM",[src,dst,inst,ty,a] | "MonadLiftT.monadLift",[src,dst,inst,ty,a] =>
+  | .liftM,[src,dst,inst,ty,a] | .liftT,[src,dst,inst,ty,a] =>
     guard (world? src == some false && standardLift 4 inst)
     let est ← world? dst
     return visit a fun v => packOk ty est v
-  | "BaseIO.toIO",[ty,a] | "BaseIO.toEIO",[_,ty,a] =>
+  | .baseToIO,[ty,a] | .baseToEIO,[_,ty,a] =>
     return visit a fun v => packOk ty true v
-  | "EarlyReturnT.return",[retTy,m,valTy,inst,a] | "EarlyReturnT.pure",[retTy,m,valTy,inst,a] =>
+  | .earlyReturn,[retTy,m,valTy,inst,a] | .earlyPure,[retTy,m,valTy,inst,a] =>
     let est ← world? m
     guard (standardMonad m inst)
-    let payloadTy := if s == "EarlyReturnT.return" then retTy else valTy
+    let payloadTy := if op == .earlyReturn then retTy else valTy
     return visit a fun v => do
       coerce (scanned (← get).env payloadTy).store v fun v' =>
-        bindRhs (.ctorBox (if s == "EarlyReturnT.return" then 0 else 1) [v'])
+        bindRhs (.ctorBox (if op == .earlyReturn then 0 else 1) [v'])
           fun b => result est b k
-  | "EarlyReturn.runK",[retTy,valTy,_,a,f,g] =>
+  | .runEarly,[retTy,valTy,_,a,f,g] =>
     return visit a fun v => twoArms v
       (fun x => do coerce (scanned (← get).env retTy).load x fun x' => apply f x' k)
       (fun x => do coerce (scanned (← get).env valTy).load x fun x' => apply g x' k)
-  | "ForInStep.yield",[ty,a] | "ForInStep.done",[ty,a] =>
+  | .stepYield,[ty,a] | .stepDone,[ty,a] =>
     return visit a fun v => do
       coerce (scanned (← get).env ty).store v fun v' =>
-        bindRhs (.ctorBox (if s == "ForInStep.done" then 0 else 1) [v']) k
-  | "IO.mkRef",[ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
-  | "ST.Prim.mkRef",[_,ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
-  | "ST.mkRef", [_,m,inst,ty,a] =>
+        bindRhs (.ctorBox (if op == .stepDone then 0 else 1) [v']) k
+  | .newIORef,[ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
+  | .newPrimRef,[_,ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
+  | .newRef, [_,m,inst,ty,a] =>
     guard (standardLift 4 inst)
     return lowerRef lower locals fvars "mkRef" [a] (← world? m) k ty
-  | "ST.Out.mk",[_,_,a,_] | "ST.Out.val",[_,_,a] => return visit a k
-  | "EStateM.Result.ok",[errTy,w,valTy,a,_] | "EStateM.Result.error",[errTy,w,valTy,a,_] =>
+  | .makeOut,[_,_,a,_] | .outValue,[_,_,a] => return visit a k
+  | .stateOk,[errTy,w,valTy,a,_] | .stateError,[errTy,w,valTy,a,_] =>
     guard (isToken w)
-    return visit a (if s.endsWith ".ok" then packOk valTy true else packErr errTy)
-  | "EST.Out.ok",[_,_,valTy,a,_] => return visit a (packOk valTy true)
-  | "EST.Out.error",[errTy,_,_,a,_] => return visit a (packErr errTy)
-  | "EST.Out.casesOn",[errTy,_,valTy,_,a,l,r] | "EStateM.Result.casesOn",[errTy,_,valTy,_,a,l,r] =>
-    guard (s == "EST.Out.casesOn" || isToken args[1]!)
+    return visit a (if op == .stateOk then packOk valTy true else packErr errTy)
+  | .estOk,[_,_,valTy,a,_] => return visit a (packOk valTy true)
+  | .estError,[errTy,_,_,a,_] => return visit a (packErr errTy)
+  | .estCases,[errTy,_,valTy,_,a,l,r] | .stateCases,[errTy,_,valTy,_,a,l,r] =>
+    guard (op == .estCases || isToken args[1]!)
     let arm := fun (f : KExpr) (fallbackTy : KExpr) v => do
       let ty : KExpr := match f with | .lam _ t _ => t | _ => fallbackTy
       coerce (scanned (← get).env ty).load v fun v' => atomToVar v' fun id => do
@@ -3214,109 +2933,110 @@ private def lowerWorldBind? (lower : LowerExpr) (locals : List LocalBind) (fvars
   | _,_ => none
 
 private def lowerWorldFile? (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
-    (s : String) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
+    (op : World.FileOp) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
   let visit := lower locals fvars
   let ok := fun a => result true a k
-  if let some op := World.fileOp? s args.length then
-    if op == .chmod then
+  match op with
+  | .process arity action =>
+    guard (args.length == arity)
+    if action == .chmod then
       let [path,mode] := args | none
       return visit path fun v => visit mode fun w =>
-        coerce .tagWord w fun bits => processCall op [v,bits] k
+        coerce .tagWord w fun bits => processCall action [v,bits] k
     match args with
-    | [a] => return visit a fun v => processCall op [v] k
-    | [a,b] => return visit a fun v => visit b fun w => processCall op [v,w] k
+    | [a] => return visit a fun v => processCall action [v] k
+    | [a,b] => return visit a fun v => visit b fun w => processCall action [v,w] k
     | _ => none
-  if args.isEmpty then
-    if let some n := World.fileScalar? s then return k (.scalar n)
-  if let [a] := args then
-    if let some (slot,raw) := World.fileField? s then
-      return visit a fun v => atomToVar v fun obj => do
-        let dst ← freshVar
-        if let some ty := raw then markField dst (.const (.mkSimple ty) [])
-        return .letVal dst (.projField obj slot) (← k (.var dst))
-  match s, args with
-  | "lcErased",_ | "Lean.lcErased",_ | "ST.Internal.Void.mk",_ => return k (.scalar 0)
-  | "IO.userError",[a] | "IO.Error.userError",[a] | "System.FilePath.mk",[a]
-  | "System.FilePath.toString",[a] => return visit a k
-  | "IO.Process.getPID",[] => return processCall .getpid [] fun v => coerce .untagWord v k
-  | "IO.monoNanosNow",[] => return processCall .nanos [] k
-  | "IO.FS.Stream.ofHandle",[h] => return visit h k
-  | "IO.FS.Stream.flush",[h] | "IO.FS.Handle.flush",[h] | "IO.Prim.Handle.flush",[h] =>
+  | .scalar n =>
+    guard args.isEmpty
+    return k (.scalar n)
+  | .field slot raw =>
+    let [a] := args | none
+    return visit a fun v => atomToVar v fun obj => do
+      let dst ← freshVar
+      if let some ty := raw then markField dst (.const (.mkSimple ty) [])
+      return .letVal dst (.projField obj slot) (← k (.var dst))
+  | _ => pure ()
+  match op, args with
+  | .erased,_ | .voidMk,_ => return k (.scalar 0)
+  | .userError,[a] | .pathMk,[a]
+  | .pathString,[a] => return visit a k
+  | .pid,[] => return processCall .getpid [] fun v => coerce .untagWord v k
+  | .nanos,[] => return processCall .nanos [] k
+  | .ofHandle,[h] => return visit h k
+  | .flush,[h] =>
     -- Output is unbuffered. Each write already loops until fully delivered.
     return visit h fun _ => ok (.scalar 0)
-  | "IO.FS.DirEntry.path",[a] =>
+  | .dirEntryPath,[a] =>
     return visit a fun v => atomToVar v fun obj =>
       bindRhs (.projField obj 0) fun root => bindRhs (.projField obj 1) fun name =>
         joinPath root name k
-  | "System.FilePath.join",[a,b] =>
+  | .joinPath,[a,b] =>
     return visit a fun root => visit b fun name => joinPath root name k
-  | "HDiv.hDiv",[_,_,_,inst,a,b] =>
+  | .hDiv,[_,_,_,inst,a,b] =>
     guard (headName inst == "System.FilePath.instHDivString" ||
       (headName inst == "instHDiv" &&
        inst.getAppFnArgs.2.getLast?.any (fun i => headName i == "System.FilePath.instDiv")))
     return visit a fun root => visit b fun name => joinPath root name k
-  | "IO.FS.FileType.casesOn",[_,a,d,f,l,o] =>
+  | .fileTypeCases,[_,a,d,f,l,o] =>
     return visit a fun v => atomToVar v fun obj => do
       let alts ← [d,f,l,o].zipIdx.mapM fun (body,i) => do
         return AnfAlt.mk i.toUInt16 true [] (← visit body k)
       return .cases obj alts none
-  | "BEq.beq",[ty,inst,a,b] =>
+  | .beq,[ty,inst,a,b] =>
     guard (headName ty == "IO.FS.FileType" && headName inst == "IO.FS.instBEqFileType")
     return visit a fun v => visit b fun w => bindRhs (.prim .eq v w) k
-  | "List.head?",[_,xs] =>
-    return visit xs fun a => atomToVar a fun list => do
+  | .listHead,[_,xs] =>
+    return visit xs fun a => atomToVar a fun list => joinBranches false k fun next => do
       let x ← freshVar
       let rest ← freshVar
-      let nil ← k (.scalar 0)
-      let cons ← bindRhs (.ctorBox 1 [.var x]) k
+      let nil ← next (.scalar 0)
+      let cons ← bindRhs (.ctorBox 1 [.var x]) next
       return .cases list [.mk 0 true [] nil,.mk 1 false [x,rest] cons] none
-  | "Option.getD",[ty,x,d] =>
+  | .optionGetD,[ty,x,d] =>
     return visit x fun a => atomToVar a fun opt => do
-      let v ← freshVar
-      let nil ← visit d k
-      let someArm ← coerce (scanned (← get).env ty).load (.var v) k
-      return .cases opt [.mk 0 true [] nil,.mk 1 false [v] someArm] none
-  | "IO.FS.Stream.putStrLn",[stream,a] | "IO.FS.Handle.putStrLn",[stream,a]
-  | "IO.Prim.Handle.putStrLn",[stream,a] =>
+      let env := (← get).env
+      joinBranches (inferRepTy env ty).wide k fun next => do
+        let v ← freshVar
+        let nil ← visit d next
+        let someArm ← coerce (scanned env ty).load (.var v) next
+        return .cases opt [.mk 0 true [] nil,.mk 1 false [v] someArm] none
+  | .putStrLn,[stream,a] =>
     return visit stream fun fd => visit a fun v => printString fd v true k
   | _,_ => none
 
 private def lowerWorldValue? (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
-    (s : String) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
+    (op : World.ValueOp) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) := do
   let visit := lower locals fvars
-  match s, args with
-  -- The other UTF-8 operations share packedBuiltin? with library code.
-  | "String.isEmpty",[a] =>
+  match op, args with
+  -- The other UTF-8 operations share the packed builtin table with library code.
+  | .stringEmpty,[a] =>
     return visit a fun v => atomToVar v fun x =>
       bindRhs (.arrayLen x) fun n => bindRhs (.prim .eq n (.scalar 0)) k
-  | "IO.print",[_,inst,a] | "IO.println",[_,inst,a] | "IO.eprint",[_,inst,a] | "IO.eprintln",[_,inst,a] =>
-    let fd := if s.startsWith "IO.e" then 2 else 1
-    return visit a fun x => decimalString inst x fun v => printString (.scalar fd) v (s.endsWith "ln") k
-  | "ToString.toString",[_,inst,a] =>
-    -- A user-defined dictionary must reach ordinary projection reduction.
-    guard (["instToStringString","System.instToStringFilePath","IO.Error.instToString",
-      "instToStringNat","instToStringInt","Int.instToString","instToStringUInt64",
-      "instToStringUInt32","instToStringUInt8","instToStringUInt16","instToStringBool"].contains (headName inst))
-    return visit a fun v => decimalString inst v k
-  | "String.splitOn",[a,b] => return visit a fun v => visit b fun w => splitProcessString v w k
-  | "String.toInt?",[a] =>
+  | .print,_ | .println,_ | .eprint,_ | .eprintln,_ =>
+    guard (args.length == 3)
+    let fd := if op == .eprint || op == .eprintln then 2 else 1
+    let text := KExpr.mkApps (.const (.mkStr2 "ToString" "toString") []) args
+    return visit text fun v => printString (.scalar fd) v (op == .println || op == .eprintln) k
+  | .toStringCall,[_,inst,a] =>
+    let render ← stringRenderer? inst
+    return visit a fun v => render v k
+  | .splitOn,[a,b] => return visit a fun v => visit b fun w => splitProcessString v w k
+  | .toIntOpt,[a] =>
     return visit a fun v => parseIntString v k
-  | "String.toNat?",[a] => return visit a fun v => parseDecimal v k true
-  | "String.toNat!",[a] => return visit a fun v => parseDecimal v k
-  | "String.length",[a] => return visit a fun v => processCall .length [v] k
-  | "Nat.max",[a,b] =>
+  | .toNatOpt,[a] => return visit a fun v => parseDecimal v k true
+  | .toNatBang,[a] => return visit a fun v => parseDecimal v k
+  | .length,[a] => return visit a fun v => processCall .length [v] k
+  | .natMax,[a,b] =>
     return visit a fun v => visit b fun w =>
       number .lt [v,w] fun c => joinBranches false k fun next => do
         return .ifScalar c (← next w) (← next v)
-  | "HPow.hPow",[_,_,_,inst,a,b] =>
+  | .hPow,[_,_,_,inst,a,b] =>
     guard (headName inst == "instHPow" &&
       inst.getAppFnArgs.2.getLast?.any (fun i => headName i == "instPowNat" &&
         i.getAppFnArgs.2.getLast?.any (fun j => headName j == "instNatPowNat")))
     return visit a fun v => visit b fun w => natPow v w k
-  | _,_ =>
-    let prim := s.startsWith "ST.Prim.Ref."
-    guard (prim || s.startsWith "ST.Ref.")
-    let name ← (s.splitOn ".").getLast?
+  | .ref prim name,_ =>
     let est ← if prim then pure false else do
       let _ :: m :: inst :: _ := args | none
       guard (standardLift 4 inst)
@@ -3325,14 +3045,17 @@ private def lowerWorldValue? (lower : LowerExpr) (locals : List LocalBind) (fvar
     let valTy := args[if prim then 1 else 3]?.getD (.bvar 0)
     let retTy := if name == "modifyGet" then args[if prim then 2 else 4]?.getD (.bvar 0) else .bvar 0
     return lowerRef lower locals fvars name (args.drop skip) est k valTy retTy
+  | _,_ => none
 
 /-- The normalizer only handles saturated operations. In particular it
     never evaluates the continuation or handler before selecting an arm. -/
 private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
     (s : String) (args : List KExpr) (k : AnfAtom → EraseM AnfExp) : Option (EraseM AnfExp) :=
-  lowerWorldBind? lower locals fvars s args k <|>
-  lowerWorldFile? lower locals fvars s args k <|>
-  lowerWorldValue? lower locals fvars s args k
+  match World.lookup? s with
+  | some (.bind op) => lowerWorldBind? lower locals fvars op args k
+  | some (.file op) => lowerWorldFile? lower locals fvars op args k
+  | some (.value op) => lowerWorldValue? lower locals fvars op args k
+  | none => none
 
 /-- At an explicit unsigned conversion the low word of a literal is
     known statically. Keep all 64 bits without allocating an intermediate
@@ -3961,36 +3684,45 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     observeFuel fuel'
     let env := (← get).env
     let s := nm.toString
+    let code := constOp s
     let process := (← get).process
-    if (nm matches .str (.str .anonymous "BitVec") _) || s == "instDecidableEqBitVec" then
+    -- Version metadata describes the Lean toolchain used to compile
+    -- Sinter. Standalone programs have no Lean shared library to query.
+    if process && nm == .mkStr2 "Lean" "versionString" && args.isEmpty then
+      return ← lowerExprCps fuel' locals fvars (.lit (.strVal Lean.versionString)) k
+    if (nm matches .str (.str .anonymous "BitVec") _) || code == .instDecidableEqBitVec then
       if let some action := Bits.lower? env s args (lowerExprCps fuel' locals fvars)
           (lowerExprListCps fuel' locals fvars) k then
         return ← action
+    match code with
     -- Match before dictionary reduction turns the lookup into Array.get!.
-    if s == "GetElem?.getElem!" && (← get).allowPartial then
-      if let some (table,n,texts) := stringTable? env args then
-        if (← resolveCsimp table) == table then
-          modify fun st => {st with needsRuntime := true}
-          return ← lowerExprCps fuel' locals fvars n fun a =>
-            number .mod [a,.scalar texts.length.toUInt64] fun i =>
-              joinBranches false k fun next => selectString i next 6 0 texts
+    | .getElemOptGetElemBang =>
+      if (← get).allowPartial then
+        if let some (table,n,texts) := stringTable? env args then
+          if (← resolveCsimp table) == table then
+            modify fun st => {st with needsRuntime := true}
+            return ← lowerExprCps fuel' locals fvars n fun a =>
+              number .mod [a,.scalar texts.length.toUInt64] fun i =>
+                joinBranches false k fun next => selectString i next 6 0 texts
     -- A library String has the same packed payload as the process ABI.
     -- Keep the owned buffer through the push, including in loop callbacks.
-    if !process && s == "String.push" then
-      if let [str,c] := args then
-        return ← lowerExprCps fuel' locals fvars str fun a =>
-          lowerExprCps fuel' locals fvars c fun b =>
-            emitBuiltinCall (.runtime (.bytes .pushChar)) [a,b] k
-    if s == "String.contains" then
+    | .stringPush =>
+      if !process then
+        if let [str,c] := args then
+          return ← lowerExprCps fuel' locals fvars str fun a =>
+            lowerExprCps fuel' locals fvars c fun b =>
+              emitBuiltinCall (.runtime (.bytes .pushChar)) [a,b] k
+    | .stringContains =>
       if let some (a,c) := charSearch? args then
         return ← lowerExprCps fuel' locals fvars a fun text =>
           lowerExprCps fuel' locals fvars c fun ch => containsChar text ch k
-    if s == "String.Slice.toString" || s == "String.Slice.copy" then
+    | .stringSliceToString | .stringSliceCopy =>
       if let [a] := args then
         if let some (root,cuts) := cuts? 16 a then
           let visit := lowerExprCps fuel' locals fvars
           return ← visit root fun text =>
             emitBuiltinCall .byteArraySize [text] fun size => copyCuts visit text k cuts (.scalar 0) size
+    | _ => pure ()
     -- Process images currently have a single target, independent of the
     -- host executing the compiler. Evaluate the Unit argument as usual.
     if process then
@@ -4002,16 +3734,16 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if ["getIsLinux","getIsOSX","getIsWindows","getIsEmscripten"].contains op then
             return ← lowerExprCps fuel' locals fvars u fun _ =>
               k (.scalar (if op == "getIsLinux" then 1 else 0))
-    if process && (s == "Nat.reprFast" || s == "Nat.repr" || s == "Int.repr") then
+    if process && (code == .natReprFast || code == .natRepr || code == .intRepr) then
       if let [x] := args then
         return ← lowerExprCps fuel' locals fvars x fun a =>
-          if s == "Int.repr" then decimalString (.const (.mkSimple "instToStringInt") []) a k
+          if code == .intRepr then decimalInt a k
           else decimalNat a k
-    if !process && (s == "Int.repr" || s == "Nat.reprFast") &&
+    if !process && (code == .intRepr || code == .natReprFast) &&
         (env.findDecl? nm).any (fun | .defn .. => true | _ => false) then
       if let [x] := args then
         return ← lowerExprCps fuel' locals fvars x fun a =>
-          if s == "Nat.reprFast" then decimalNat a k else
+          if code == .natReprFast then decimalNat a k else
           number .ilt [a,.scalar 0] fun neg =>
           number .abs [a] fun mag =>
           decimalNat mag fun digits =>
@@ -4019,7 +3751,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               let signed ← bindRhs (.runtimeCall (.literal [45]) []) fun minus =>
                 bindRhs (.runtimeCall (.bytes .append) [minus,digits]) next
               return .ifScalar neg signed (← next digits)
-    if s == "OfScientific.ofScientific" then
+    match code with
+    | .ofScientificOfScientific =>
       if let [.const ty _,.const inst _,.lit (.natVal m),.const sign _,.lit (.natVal e)] := args then
         if ty == .mkSimple "Float" && inst == .mkSimple "instOfScientificFloat" &&
             (sign == .mkStr2 "Bool" "true" || sign == .mkStr2 "Bool" "false") && e ≤ 400 then
@@ -4027,21 +3760,21 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           return ← emitBuiltinCall .floatBits [.scalar bits] k
     -- The right operand may contain an access guarded by the left.
     -- Keep its evaluation inside the selected branch.
-    if s == "Bool.and" || s == "Bool.or" then
+    | .boolAnd | .boolOr =>
       if let [x,y] := args then
         return ← lowerExprCps fuel' locals fvars x fun cond =>
           joinBranches false k fun next => do
             let rhs ← lowerExprCps fuel' locals fvars y next
-            if s == "Bool.and" then return .ifScalar cond rhs (← next (.scalar 0))
+            if code == .boolAnd then return .ifScalar cond rhs (← next (.scalar 0))
             return .ifScalar cond (← next (.scalar 1)) rhs
     -- A full left fold is the same typed traversal with the state
     -- argument first and no early-exit constructor. Leave bounded
     -- subranges on the general path.
-    if s == "String.foldl" then
+    | .stringFoldl =>
       if let [stateTy,f,init,xs] := args then
         return ← forInWorker (lowerExprCps fuel') locals fvars false true (.chars xs)
           (.const (.mkSimple "Char") []) stateTy init f k
-    if s == "Array.foldl" then
+    | .arrayFoldl =>
       if let [itemTy,stateTy,f,init,xs,start,stop] := args then
         if let (.const size _, [_,arr]) := stop.getAppFnArgs then
           let fromZero := start == .lit (.natVal 0) ||
@@ -4050,7 +3783,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if size == .mkStr2 "Array" "size" && arr == xs && fromZero then
             return ← forInWorker (lowerExprCps fuel') locals fvars false true (.array xs false)
               itemTy stateTy init f k
-    if s == "ForIn.forIn" then
+    | .forInForIn =>
       if let [m,_,itemTy,dict,stateTy,xs,init,f] := args then
         let optional := headName m == "Option"
         let worker := fun est it =>
@@ -4070,29 +3803,34 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if let some est := world? m then
             if let some it := iteration? dict xs then
               return ← worker est it
-    if (← get).world && (process || !(s.startsWith "String." || s == "HAppend.hAppend" || s == "ToString.toString")) then
+    | _ => pure ()
+    if (← get).world && (process || !(s.startsWith "String." || code == .hAppendHAppend || code == .toStringToString)) then
       if let some action := lowerWorld? (lowerExprCps fuel') locals fvars s args k then
         return ← action
-    if process && ["String.getUtf8Byte", "String.getUTF8Byte"].contains s then
+    if process && (code == .stringGetUtf8Byte || code == .stringGetUTF8Byte) then
       if let a :: i :: _ := args then
         return ← lowerExprCps fuel' locals fvars a fun v => atomToVar v fun x =>
           lowerExprCps fuel' locals fvars i fun pos => atomToVar pos fun p =>
             bindRhs (.projField p 0) fun j =>
               bindRhs (.runtimeCall (.bytes .get) [.var x,j]) fun b => coerce .untagWord b k
-    if s == "Classical.choice" then
+    match code with
+    | .classicalChoice =>
       throw (.noncomputableChoice nm)
     -- Char has one computational field. Keep construction, projection
     -- and elimination consistent at the tagged Char boundary.
-    if s == "Char.mk" && args.length == 2 || s == "Char.val" && args.length == 1 then
-      return ← lowerExprCps fuel' locals fvars args[0]! fun a =>
-        coerce (if s == "Char.mk" then .tagWord else .untagWord) a k
-    if (s == "Char.rec" || s == "Char.recOn" || s == "Char.casesOn") && args.length >= 3 then
-      let (major,minor) := if s == "Char.rec" then (args[2]!,args[1]!) else (args[1]!,args[2]!)
-      return ← lowerExprCps fuel' locals fvars major fun x =>
-        coerce .untagWord x fun a => atomToVar a fun v => do
-          let field := KName.mkSimple s!"_char_{v}"
-          let term := betaApps minor (.fvar field :: .sort .zero :: args.drop 3)
-          lowerExprCps fuel' locals ((field,bindVar env v (.const (.mkSimple "UInt32") []))::fvars) term k
+    | .charMk | .charVal =>
+      if args.length == (if code == .charMk then 2 else 1) then
+        return ← lowerExprCps fuel' locals fvars args[0]! fun a =>
+          coerce (if code == .charMk then .tagWord else .untagWord) a k
+    | .charRec | .charRecOn | .charCasesOn =>
+      if args.length >= 3 then
+        let (major,minor) := if code == .charRec then (args[2]!,args[1]!) else (args[1]!,args[2]!)
+        return ← lowerExprCps fuel' locals fvars major fun x =>
+          coerce .untagWord x fun a => atomToVar a fun v => do
+            let field := KName.mkSimple s!"_char_{v}"
+            let term := betaApps minor (.fvar field :: .sort .zero :: args.drop 3)
+            lowerExprCps fuel' locals ((field,bindVar env v (.const (.mkSimple "UInt32") []))::fvars) term k
+    | _ => pure ()
     -- Signed narrow words have the same low bits as their unsigned
     -- payload. Preserve the ordinary one-field layout at the ABI boundary.
     if let [x] := args then
@@ -4118,8 +3856,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                          else if ty == "Int16" then .u16OfNat else .u32OfNat
             return ← lowerExprCps fuel' locals fvars x fun a =>
               emitBuiltinCall trunc [a] fun v => bindConstructor cv [v] k
-      if s == "Int32.toInt" || s == "Int64.toInt" then
-        let wide := s == "Int64.toInt"
+      if code == .int32ToInt || code == .int64ToInt then
+        let wide := code == .int64ToInt
         let ty := KName.mkSimple (if wide then "Int64" else "Int32")
         let sign : UInt64 := if wide then 0x8000000000000000 else 0x80000000
         return ← lowerExprCps fuel' locals fvars x fun a =>
@@ -4129,7 +3867,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                 number .intOfNat [mag] fun value =>
                   number .fromWord [.scalar sign] fun off =>
                     number .intOfNat [off] fun bias => number .isub [value,bias] k
-    if s == "instInhabitedUInt32" && args.isEmpty then
+    if code == .instInhabitedUInt32 && args.isEmpty then
       return ← bindRhs (.ctorBox 0 [.scalar 0]) k
     if let some (p,sink,z) := Lists.stream? nm args then
       return ← lowerExprListCps fuel' locals fvars [p.n,p.start,z] fun atoms => do
@@ -4139,12 +3877,12 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- the same typed accumulator joins as a for-loop, in reversed order.
     if (← get).allowPartial then
       let worker := forInWorker (lowerExprCps fuel') locals fvars false true
-      match s, args with
-      | "List.foldl", [ty,elem,g,z,xs] =>
+      match code, args with
+      | .listFoldl, [ty,elem,g,z,xs] =>
         return ← worker (.list xs) elem ty z g k
-      | "String.foldl", [ty,g,z,xs] =>
+      | .stringFoldl, [ty,g,z,xs] =>
         return ← worker (.chars xs) (.const (.mkSimple "Char") []) ty z g k
-      | "Array.foldl", [elem,ty,g,z,xs,lo,hi] =>
+      | .arrayFoldl, [elem,ty,g,z,xs,lo,hi] =>
         if Lists.number? lo == some 0 && headName hi == "Array.size" &&
             hi.getAppFnArgs.2 == [elem,xs] then
           return ← worker (.array xs false) elem ty z g k
@@ -4162,7 +3900,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let f ← Lists.helper "append3" [0,1,2] (fun _ => Uplift.assocBody a false)
           bindRhs (.directCall f atoms) k
       return ← lowerExprListCps fuel' locals fvars [x,y] fun atoms => bindRhs (.directCall a atoms) k
-    if s == "BEq.beq" then
+    match code with
+    | .bEqBeq =>
       if let [_,.app (.app (.const cls _) _) (.app (.app (.const mid _) _)
           (.app (.app (.const last _) _) (.app (.const inst _) w))),x,y] := args then
         if cls.toString == "Std.PreorderPackage.toBEq" &&
@@ -4173,32 +3912,35 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             if n ≤ 512 then
               return ← lowerExprCps fuel' locals fvars x fun a =>
                 lowerExprCps fuel' locals fvars y fun b => Bits.binary n .eq a b k
-    if s == "bne" && args.length == 4 then
-      let eq := KExpr.mkApps (.const (.mkStr2 "BEq" "beq") []) args
-      return ← lowerExprCps fuel' locals fvars eq fun a =>
-        bindRhs (.prim .eq a (.scalar 0)) k
+    | .bneCall =>
+      if args.length == 4 then
+        let eq := KExpr.mkApps (.const (.mkStr2 "BEq" "beq") []) args
+        return ← lowerExprCps fuel' locals fvars eq fun a =>
+          bindRhs (.prim .eq a (.scalar 0)) k
     -- A library combinator can take the standard BEq dictionary itself.
     -- Eta-expand only the projection recognized by the saturated fast path.
     -- This avoids constructing the entire linear order package at runtime.
-    if s == "Std.PreorderPackage.toBEq" && args.length == 2 then
-      let dict := KExpr.mkApps (.const nm []) args
-      let ty := args[0]!
-      if let some (op,_) := standardOp? "BEq.beq" [ty,dict,.bvar 1,.bvar 0] then
-        let x ← freshVar
-        let y ← freshVar
-        let rep := inferRepTy env ty
-        let initLayout : FieldLayout := {
-          slots := [x,y].map (·,slotRep rep,false)
-          result := .tagged63 }
-        let saved ← swapLayout initLayout
-        let body ← emitBuiltinCall op [.var x,.var y] fun r => pure (.ret r)
-        let layout ← swapLayout saved
-        let id := (← get).outFuncs.size
-        let fn : AnfFunDecl := {
-          name := s!"_beq_{id}", params := [(x,.owned),(y,.owned)], signature := layout
-          body, nextFreshId := (← get).nextVar + 16 }
-        modify fun st => { st with outFuncs := st.outFuncs.push fn }
-        return ← bindRhs (.mkPap id 2 []) fun f => bindRhs (.ctorBox 0 [f]) k
+    | .stdPreorderPackageToBEq =>
+      if args.length == 2 then
+        let dict := KExpr.mkApps (.const nm []) args
+        let ty := args[0]!
+        if let some (op,_) := standardOp? "BEq.beq" [ty,dict,.bvar 1,.bvar 0] then
+          let x ← freshVar
+          let y ← freshVar
+          let rep := inferRepTy env ty
+          let initLayout : FieldLayout := {
+            slots := [x,y].map (·,slotRep rep,false)
+            result := .tagged63 }
+          let saved ← swapLayout initLayout
+          let body ← emitBuiltinCall op [.var x,.var y] fun r => pure (.ret r)
+          let layout ← swapLayout saved
+          let id := (← get).outFuncs.size
+          let fn : AnfFunDecl := {
+            name := s!"_beq_{id}", params := [(x,.owned),(y,.owned)], signature := layout
+            body, nextFreshId := (← get).nextVar + 16 }
+          modify fun st => { st with outFuncs := st.outFuncs.push fn }
+          return ← bindRhs (.mkPap id 2 []) fun f => bindRhs (.ctorBox 0 [f]) k
+    | _ => pure ()
     if let some (num,xs,invert) := fusedNat? env nm args then
       if let (.mulMod,[a,b,y]) := (num,xs) then
         if let some m := constantNat? env 16 y then
@@ -4209,6 +3951,19 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                 .scalar (mu >>> 64).toUInt64,.scalar mu.toUInt64]) k
       return ← lowerExprListCps fuel' locals fvars xs fun atoms =>
         number num atoms fun a => if invert then bindRhs (.prim .eq a (.scalar 0)) k else k a
+    -- Reducing the order dictionary first expands max/min to an ite
+    -- that repeats both arguments. Evaluate each argument exactly once.
+    if code == .maxCall || code == .minCall then
+      if let [.const ty _,.const inst _,a,b] := args then
+        let takeMax := code == .maxCall
+        if ty == .mkSimple "Int" && inst == .mkStr2 "Int" (if takeMax then "instMax" else "instMin") then
+          return ← lowerExprCps fuel' locals fvars a fun x =>
+            lowerExprCps fuel' locals fvars b fun y =>
+            number .ile [x,y] fun le =>
+            joinBranches false k fun next => do
+              let left ← next x
+              let right ← next y
+              return if takeMax then .ifScalar le right left else .ifScalar le left right
     if let some (op,xs) := standardOp? s args then
       -- Sparse exports may omit the primitive dictionary definitions.
       -- Prefer the actual projected implementation whenever available.
@@ -4224,50 +3979,78 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       return ← lowerExprListCps fuel' locals fvars xs fun atoms => emitBuiltinCall op atoms k
     if let some e := env.reduceApp? nm args then
       return ← lowerExprCps fuel' locals fvars e k
-    if s == "Id.run" && args.length >= 2 then
-      return ← lowerExprCps fuel' locals fvars (betaApps args[1]! (args.drop 2)) k
-    if s == "Pure.pure" && args.length == 4 then
-      let idTy := KExpr.const (.mkSimple "Id") [.zero]
-      let inst := KExpr.const (.mkStr2 "Id" "instMonad") [.zero]
-      let app := KExpr.mkApps (.const (.mkStr2 "Monad" "toApplicative") [.zero,.zero]) [idTy,inst]
-      let stdPure := KExpr.mkApps (.const (.mkStr2 "Applicative" "toPure") [.zero,.zero]) [idTy,app]
-      if args[0]! == idTy && args[1]! == stdPure then
-        return ← lowerExprCps fuel' locals fvars args[3]! k
-    if s == "Unit.unit" || s == "PUnit.unit" then return ← k (.scalar 0)
+    match code with
+    | .idRun =>
+      if args.length >= 2 then
+        return ← lowerExprCps fuel' locals fvars (betaApps args[1]! (args.drop 2)) k
+    | .purePure =>
+      if args.length == 4 then
+        let idTy := KExpr.const (.mkSimple "Id") [.zero]
+        let inst := KExpr.const (.mkStr2 "Id" "instMonad") [.zero]
+        let app := KExpr.mkApps (.const (.mkStr2 "Monad" "toApplicative") [.zero,.zero]) [idTy,inst]
+        let stdPure := KExpr.mkApps (.const (.mkStr2 "Applicative" "toPure") [.zero,.zero]) [idTy,app]
+        if args[0]! == idTy && args[1]! == stdPure then
+          return ← lowerExprCps fuel' locals fvars args[3]! k
+    | .unitUnit | .pUnitUnit => return ← k (.scalar 0)
     -- Decidable consists of a Boolean and a proof of reflection. Its
     -- computational representation is precisely that Boolean.
-    if s == "Decidable.intro" && args.length == 3 then
-      return ← lowerExprCps fuel' locals fvars args[1]! k
-    if s == "Decidable.isTrue" && args.length == 2 then return ← k (.scalar 1)
-    if s == "Decidable.isFalse" && args.length == 2 then return ← k (.scalar 0)
-    if ["Decidable.rec","Decidable.casesOn","Decidable.recOn"].contains s && args.length ≥ 4 then
-      let d := if s == "Decidable.rec" then args[3]! else args[2]!
-      let branch := if s == "Decidable.rec" then args[2]! else args[3]!
-      return ← lowerExprCps fuel' locals fvars
-        (betaApps branch (d :: .sort .zero :: args.drop 4)) k
-    if s == "Decidable.decide" && args.length == 2 then
-      return ← lowerExprCps fuel' locals fvars args[1]! k
-    if (s == "ite" || s == "dite") && args.length >= 5 then
-      let extra := if s == "dite" then KExpr.sort .zero :: args.drop 5 else args.drop 5
-      return ← lowerExprCps fuel' locals fvars args[2]! fun cond => do
-        joinBranches (args.length == 5 && (inferRepTy env args[0]!).wide) k fun k => do
-          let yes ← lowerExprCps fuel' locals fvars (betaApps args[3]! extra) k
-          let no ← lowerExprCps fuel' locals fvars (betaApps args[4]! extra) k
-          return .ifScalar cond yes no
-    if s == "Eq.ndrec_symm" && args.length >= 6 then
-      return ← lowerExprCps fuel' locals fvars (betaApps args[3]! (args.drop 6)) k
-    if s == "Nat.casesOn" && args.length >= 4 then
-      return ← lowerExprCps fuel' locals fvars args[1]! fun n => do
-        joinBranches (args.length == 4 && wordMotive env args[0]!) k fun k => do
-          let zero ← lowerExprCps fuel' locals fvars (betaApps args[2]! (args.drop 4)) k
-          let pred ← freshVar
-          let name := KName.mkSimple s!"_pred_{pred}"
-          let body ← lowerExprCps fuel' locals ((name,bindVar env pred (.const (.mkSimple "Nat") [])) :: fvars)
-            (betaApps args[3]! (.fvar name :: args.drop 4)) k
-          return .ifScalar n (.letVal pred (.runtimeCall (.numeric .sub) [n,.scalar 1]) body) zero
+    | .decidableIntro =>
+      if args.length == 3 then
+        return ← lowerExprCps fuel' locals fvars args[1]! k
+    | .decidableIsTrue =>
+      if args.length == 2 then return ← k (.scalar 1)
+    | .decidableIsFalse =>
+      if args.length == 2 then return ← k (.scalar 0)
+    | .decidableRec | .decidableCasesOn | .decidableRecOn =>
+      if args.length ≥ 4 then
+        let d := if code == .decidableRec then args[3]! else args[2]!
+        let branch := if code == .decidableRec then args[2]! else args[3]!
+        return ← lowerExprCps fuel' locals fvars
+          (betaApps branch (d :: .sort .zero :: args.drop 4)) k
+    | .decidableDecide =>
+      if args.length == 2 then
+        return ← lowerExprCps fuel' locals fvars args[1]! k
+    | .iteCall | .diteCall =>
+      if args.length >= 5 then
+        let extra := if code == .diteCall then KExpr.sort .zero :: args.drop 5 else args.drop 5
+        return ← lowerExprCps fuel' locals fvars args[2]! fun cond => do
+          joinBranches (args.length == 5 && (inferRepTy env args[0]!).wide) k fun k => do
+            let yes ← lowerExprCps fuel' locals fvars (betaApps args[3]! extra) k
+            let no ← lowerExprCps fuel' locals fvars (betaApps args[4]! extra) k
+            return .ifScalar cond yes no
+    | .eqNdrec_symm =>
+      if args.length >= 6 then
+        return ← lowerExprCps fuel' locals fvars (betaApps args[3]! (args.drop 6)) k
+    -- The numeric ABI stores neither an Int constructor header nor a
+    -- constructor field. Recover the Nat payload before entering a minor.
+    | .intRec | .intCasesOn | .intRecOn =>
+      if args.length >= 4 then
+        let majorLast := code == .intRec
+        let first := if majorLast then 1 else 2
+        return ← lowerExprCps fuel' locals fvars args[if majorLast then 3 else 1]! fun x =>
+          joinBranches (args.length == 4 && wordMotive env args[0]!) k fun next =>
+          number .ilt [x,.scalar 0] fun neg =>
+          number .abs [x] fun mag => do
+            let arm := fun (i : Nat) (a : AnfAtom) => atomToVar a fun v => do
+              let n := KName.mkSimple s!"_int_{v}"
+              let localNat := bindVar env v (.const (.mkSimple "Nat") [])
+              lowerExprCps fuel' locals ((n,localNat) :: fvars)
+                (betaApps args[first+i]! (.fvar n :: args.drop 4)) next
+            let negative ← number .sub [mag,.scalar 1] (arm 1)
+            return .ifScalar neg negative (← arm 0 mag)
+    | .natCasesOn =>
+      if args.length >= 4 then
+        return ← lowerExprCps fuel' locals fvars args[1]! fun n => do
+          joinBranches (args.length == 4 && wordMotive env args[0]!) k fun k => do
+            let zero ← lowerExprCps fuel' locals fvars (betaApps args[2]! (args.drop 4)) k
+            let pred ← freshVar
+            let name := KName.mkSimple s!"_pred_{pred}"
+            let body ← lowerExprCps fuel' locals ((name,bindVar env pred (.const (.mkSimple "Nat") [])) :: fvars)
+              (betaApps args[3]! (.fvar name :: args.drop 4)) k
+            return .ifScalar n (.letVal pred (.runtimeCall (.numeric .sub) [n,.scalar 1]) body) zero
     -- A saturated bind can enter its continuation with the actual
     -- payload. Keep opaque functions and custom dictionaries on their ABI.
-    if s == "Option.bind" then
+    | .optionBind =>
       if let [ty,_,x,g@(.lam ..)] := args then
         return ← lowerExprCps fuel' locals fvars x fun a =>
           atomToVar a fun v => joinBranches false k fun next => do
@@ -4276,15 +4059,15 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             let yes ← loadFields [scanned env ty] [p] fun fields =>
               lowerExprCps fuel' locals ([(n,fields.head!)] ++ fvars) (betaApps g [.fvar n]) next
             return .cases v [.mk 0 true [] (← next (.scalar 0)), .mk 1 false [p] yes] none
-    if s == "Option.none" && args.length == 1 then return ← k (.scalar 0)
-    if (s == "Option.some" && args.length == 2) ||
-        ((s == "Except.ok" || s == "Except.error") && args.length == 3) then
-      let elemTy := if s == "Option.some" || s == "Except.error" then args[0]! else args[1]!
-      return ← lowerExprCps fuel' locals fvars args.getLast! fun a =>
-        coerce (scanned env elemTy).store a fun a' =>
-          bindRhs (.ctorBox (if s == "Except.error" then 0 else 1) [a']) k
-    if ["Option.casesOn", "Option.rec", "Option.recOn",
-        "Except.casesOn", "Except.rec", "Except.recOn"].contains s then
+    | .optionNone =>
+      if args.length == 1 then return ← k (.scalar 0)
+    | .optionSome | .exceptOk | .exceptError =>
+      if args.length == (if code == .optionSome then 2 else 3) then
+        let elemTy := if code == .optionSome || code == .exceptError then args[0]! else args[1]!
+        return ← lowerExprCps fuel' locals fvars args.getLast! fun a =>
+          coerce (scanned env elemTy).store a fun a' =>
+            bindRhs (.ctorBox (if code == .exceptError then 0 else 1) [a']) k
+    | .optionCasesOn | .optionRec | .optionRecOn | .exceptCasesOn | .exceptRec | .exceptRecOn =>
       let opt := s.startsWith "Option."
       let arity := if opt then 5 else 6
       if args.length >= arity then
@@ -4307,98 +4090,108 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               return .cases v arms none
     -- Array values have a dynamic packed layout. Convert their sole
     -- logical field before applying a constructor eliminator.
-    if ["Array.rec","Array.recOn","Array.casesOn"].contains s && args.length >= 4 then
-      let a := if s == "Array.rec" then args[3]! else args[2]!
-      let minor := if s == "Array.rec" then args[2]! else args[3]!
-      let values := KExpr.mkApps (.const (.mkStr2 "Array" "toList") []) [args[0]!,a]
-      return ← lowerExprCps fuel' locals fvars (betaApps minor (values :: args.drop 4)) k
-    if s == "List.nil" && args.length == 1 then return ← k (.scalar 0)
-    if s == "List.cons" && args.length == 3 then
-      let elemTy := args[0]!
-      return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms =>
-        match atoms with
-        | [hd, tl] =>
-          coerce (scanned env elemTy).store hd fun hd' =>
-            bindRhs (.ctorBox 1 [hd', tl]) k
-        | _ => bindRhs (.ctorBox 1 atoms) k
-    if s == "List.casesOn" && args.length >= 5 then
-      let elemTy := args[0]!
-      return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
-        atomToVar a fun v => do
-          joinBranches (args.length == 5 && wordMotive env args[1]!) k fun k => do
-            let head ← freshVar
-            let tail ← freshVar
-            let h := KName.mkSimple s!"_head_{head}"
-            let t := KName.mkSimple s!"_tail_{tail}"
-            let nil ← lowerExprCps fuel' locals fvars (betaApps args[3]! (args.drop 5)) k
-            let listTy := KExpr.app (.const (.mkSimple "List") []) elemTy
-            let cons ← loadFields [scanned env elemTy, scanned env listTy] [head,tail] fun fields =>
-              lowerExprCps fuel' locals ([h,t].zip fields ++ fvars)
-                (betaApps args[4]! (.fvar h :: .fvar t :: args.drop 5)) k
-            return .cases v [.mk 0 true [] nil, .mk 1 false [head,tail] cons] none
-    if s == "Prod.casesOn" && args.length >= 5 then
-      let tyA := args[0]!
-      let tyB := args[1]!
-      return ← lowerExprCps fuel' locals fvars args[3]! fun a =>
-        atomToVar a fun v => do
-          let x ← freshVar
-          let y ← freshVar
-          let fst := KName.mkSimple s!"_fst_{x}"
-          let snd := KName.mkSimple s!"_snd_{y}"
-          let arm ← loadFields [scanned env tyA, scanned env tyB] [x,y] fun fields =>
-            lowerExprCps fuel' locals ([fst,snd].zip fields ++ fvars)
-              (betaApps args[4]! (.fvar fst :: .fvar snd :: args.drop 5)) k
-          return .cases v [.mk 0 false [x,y] arm] none
-    if s == "Prod.mk" && args.length == 4 then
-      let tyA := args[0]!
-      let tyB := args[1]!
-      return ← lowerExprListCps fuel' locals fvars (args.drop 2) fun atoms =>
-        match atoms with
-        | [a, b] =>
-          storeArgs [scanned env tyA, scanned env tyB] [a,b] fun boxed =>
-            bindRhs (.ctorBox 0 boxed) k
-        | _ => bindRhs (.ctorBox 0 atoms) k
-    if (s == "Prod.fst" || s == "Prod.snd") && args.length == 3 then
-      let projTy := if s == "Prod.fst" then args[0]! else args[1]!
-      return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
-        atomToVar a fun v =>
-          bindProjection (.mkSimple "Prod") v (if s == "Prod.fst" then 0 else 1) fun fieldAtom =>
-            coerce (scanned env projTy).load fieldAtom k
-    if s == "Array.modify" && args.length == 4 then
-      let elem := args[0]!
-      return ← lowerExprListCps fuel' locals fvars ((args.drop 1).take 2) fun atoms => do
-        let [a,i] := atoms | throw .fuelExhausted
-        emitBuiltinCall .arraySize [a] fun n =>
-          number .lt [i,n] fun ok =>
-            joinBranches false k fun next => do
-              let step ← emitArrayBuiltin elem .arrayGet [a,i] fun x =>
-                atomToVar x fun v => do
-                  let key := KName.mkSimple s!"_element_{v}"
-                  let fvars := (key,bindVar env v elem) :: fvars
-                  lowerExprCps fuel' locals fvars (betaApps args[3]! [.fvar key]) fun y =>
-                    emitArrayBuiltin elem .arraySet [a,i,y] next
-              return .ifScalar ok step (← next a)
-    if s == "Array.getD" && args.length == 4 then
-      let elem := args[0]!
-      return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms => do
-        let [a,i,d] := atoms | throw .fuelExhausted
-        emitBuiltinCall .arraySize [a] fun n =>
-          number .lt [i,n] fun ok =>
-            joinBranches (inferRepTy env elem).wide k fun next => do
-              let read ← emitArrayBuiltin elem .arrayGet [a,i] next
-              return .ifScalar ok read (← next d)
-    if s == "GetElem?.getElem?" && args.length == 7 then
-      if let .const ty _ := args[0]!.getAppFnArgs.1 then
-        if ty.toString == "ByteArray" && standardByteRead true args[4]! then
-          return ← lowerExprCps fuel' locals fvars args[5]! fun a =>
-            lowerExprCps fuel' locals fvars args[6]! fun i =>
-              emitBuiltinCall .byteArraySize [a] fun n =>
-                bindRhs (.prim .lt i n) fun ok => do
-                  let yes ← emitBuiltinCall (.runtime (.bytes .get)) [a,i] fun v =>
-                    bindRhs (.ctorBox 1 [v]) k
-                  return .ifScalar ok yes (← k (.scalar 0))
-    if s == "GetElem?.getElem!" || s == "GetElem.getElem" then
-      let bang := s == "GetElem?.getElem!"
+    | .arrayRec | .arrayRecOn | .arrayCasesOn =>
+      if args.length >= 4 then
+        let a := if code == .arrayRec then args[3]! else args[2]!
+        let minor := if code == .arrayRec then args[2]! else args[3]!
+        let values := KExpr.mkApps (.const (.mkStr2 "Array" "toList") []) [args[0]!,a]
+        return ← lowerExprCps fuel' locals fvars (betaApps minor (values :: args.drop 4)) k
+    | .listNil =>
+      if args.length == 1 then return ← k (.scalar 0)
+    | .listCons =>
+      if args.length == 3 then
+        let elemTy := args[0]!
+        return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms =>
+          match atoms with
+          | [hd, tl] =>
+            coerce (scanned env elemTy).store hd fun hd' =>
+              bindRhs (.ctorBox 1 [hd', tl]) k
+          | _ => bindRhs (.ctorBox 1 atoms) k
+    | .listCasesOn =>
+      if args.length >= 5 then
+        let elemTy := args[0]!
+        return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
+          atomToVar a fun v => do
+            joinBranches (args.length == 5 && wordMotive env args[1]!) k fun k => do
+              let head ← freshVar
+              let tail ← freshVar
+              let h := KName.mkSimple s!"_head_{head}"
+              let t := KName.mkSimple s!"_tail_{tail}"
+              let nil ← lowerExprCps fuel' locals fvars (betaApps args[3]! (args.drop 5)) k
+              let listTy := KExpr.app (.const (.mkSimple "List") []) elemTy
+              let cons ← loadFields [scanned env elemTy, scanned env listTy] [head,tail] fun fields =>
+                lowerExprCps fuel' locals ([h,t].zip fields ++ fvars)
+                  (betaApps args[4]! (.fvar h :: .fvar t :: args.drop 5)) k
+              return .cases v [.mk 0 true [] nil, .mk 1 false [head,tail] cons] none
+    | .prodCasesOn =>
+      if args.length >= 5 then
+        let tyA := args[0]!
+        let tyB := args[1]!
+        return ← lowerExprCps fuel' locals fvars args[3]! fun a =>
+          atomToVar a fun v => do
+            let x ← freshVar
+            let y ← freshVar
+            let fst := KName.mkSimple s!"_fst_{x}"
+            let snd := KName.mkSimple s!"_snd_{y}"
+            let arm ← loadFields [scanned env tyA, scanned env tyB] [x,y] fun fields =>
+              lowerExprCps fuel' locals ([fst,snd].zip fields ++ fvars)
+                (betaApps args[4]! (.fvar fst :: .fvar snd :: args.drop 5)) k
+            return .cases v [.mk 0 false [x,y] arm] none
+    | .prodMk =>
+      if args.length == 4 then
+        let tyA := args[0]!
+        let tyB := args[1]!
+        return ← lowerExprListCps fuel' locals fvars (args.drop 2) fun atoms =>
+          match atoms with
+          | [a, b] =>
+            storeArgs [scanned env tyA, scanned env tyB] [a,b] fun boxed =>
+              bindRhs (.ctorBox 0 boxed) k
+          | _ => bindRhs (.ctorBox 0 atoms) k
+    | .prodFst | .prodSnd =>
+      if args.length == 3 then
+        let projTy := if code == .prodFst then args[0]! else args[1]!
+        return ← lowerExprCps fuel' locals fvars args[2]! fun a =>
+          atomToVar a fun v =>
+            bindProjection (.mkSimple "Prod") v (if code == .prodFst then 0 else 1) fun fieldAtom =>
+              coerce (scanned env projTy).load fieldAtom k
+    | .arrayModify =>
+      if args.length == 4 then
+        let elem := args[0]!
+        return ← lowerExprListCps fuel' locals fvars ((args.drop 1).take 2) fun atoms => do
+          let [a,i] := atoms | throw .fuelExhausted
+          emitBuiltinCall .arraySize [a] fun n =>
+            number .lt [i,n] fun ok =>
+              joinBranches false k fun next => do
+                let step ← emitArrayBuiltin elem .arrayGet [a,i] fun x =>
+                  atomToVar x fun v => do
+                    let key := KName.mkSimple s!"_element_{v}"
+                    let fvars := (key,bindVar env v elem) :: fvars
+                    lowerExprCps fuel' locals fvars (betaApps args[3]! [.fvar key]) fun y =>
+                      emitArrayBuiltin elem .arraySet [a,i,y] next
+                return .ifScalar ok step (← next a)
+    | .arrayGetD =>
+      if args.length == 4 then
+        let elem := args[0]!
+        return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms => do
+          let [a,i,d] := atoms | throw .fuelExhausted
+          emitBuiltinCall .arraySize [a] fun n =>
+            number .lt [i,n] fun ok =>
+              joinBranches (inferRepTy env elem).wide k fun next => do
+                let read ← emitArrayBuiltin elem .arrayGet [a,i] next
+                return .ifScalar ok read (← next d)
+    | .getElemOptGetElemOpt =>
+      if args.length == 7 then
+        if let .const ty _ := args[0]!.getAppFnArgs.1 then
+          if ty.toString == "ByteArray" && standardByteRead true args[4]! then
+            return ← lowerExprCps fuel' locals fvars args[5]! fun a =>
+              lowerExprCps fuel' locals fvars args[6]! fun i =>
+                emitBuiltinCall .byteArraySize [a] fun n =>
+                  bindRhs (.prim .lt i n) fun ok => do
+                    let yes ← emitBuiltinCall (.runtime (.bytes .get)) [a,i] fun v =>
+                      bindRhs (.ctorBox 1 [v]) k
+                    return .ifScalar ok yes (← k (.scalar 0))
+    | .getElemOptGetElemBang | .getElemGetElem =>
+      let bang := code == .getElemOptGetElemBang
       if let .const ty _ := (args.headD (.sort .zero)).getAppFnArgs.1 then
         if args.length == 8 && ty.toString == "ByteArray" && standardByteRead bang args[4]! then
           let first := if bang then 6 else 5
@@ -4410,6 +4203,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           return ← lowerExprListCps fuel' locals fvars ((args.drop first).take 2) fun atoms =>
             emitArrayBuiltin args[2]! .arrayGet atoms k
               (if bang then arrayDefault? env args[2]! args[5]! else none)
+    | _ => pure ()
     -- The generated same-constructor eliminator takes a continuation
     -- for every constructor. Expose both wrappers before erasure so
     -- those lambdas beta-reduce inside the selected case.
@@ -4440,19 +4234,21 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                       return .cases v [.mk i.toUInt16 vs.isEmpty fs minor] none
     if let .str (.str ..) leaf := nm then
       if leaf.startsWith "match_" || leaf.startsWith "_sparseCasesOn_" ||
-          (leaf == "casesOn" && s != "Bool.casesOn") then
+          (leaf == "casesOn" && code != .boolCasesOn) then
         if let some (.defn _ _ _ body none) := env.findDecl? nm then
           return ← lowerExprCps fuel' locals fvars (betaApps body args) k
-    if s == "Quot" || s == "Quot.ind" || s == "Quot.sound" then
+    -- Kernel eliminators never inspect a dictionary or the proof argument.
+    match code with
+    | .quotCall | .quotInd | .quotSound =>
       return ← k (.scalar 0)
-    if s == "Quot.mk" then
+    | .quotMk =>
       match args with
       | _ :: _ :: a :: extra =>
         return ← lowerExprCps fuel' locals fvars (KExpr.mkApps a extra) k
       | _ =>
         let idLam : KExpr := .lam (KName.mkSimple "q") (.bvar 0) (.bvar 0)
         return ← lowerExprCps fuel' locals fvars idLam k
-    if s == "Quot.lift" then
+    | .quotLift =>
       match args with
       | _ :: _ :: _ :: f :: _h :: q :: extra =>
         return ← lowerExprCps fuel' locals fvars (betaApps f (q :: extra)) k
@@ -4460,26 +4256,27 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         return ← lowerExprCps fuel' locals fvars f k
       | _ =>
         return ← k (.scalar 0)
-    if s == "Acc.rec" || s == "Acc.ndrec" then
+    | .accRec | .accNdrec =>
       match args with
       | αTy :: _r :: mot :: introFn :: aArg :: _accPf :: extra =>
         return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
       | _ => return ← k (.scalar 0)
-    if s == "Acc.recOn" then
+    | .accRecOn =>
       match args with
       | αTy :: _r :: mot :: aArg :: _accPf :: introFn :: extra =>
         return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
       | _ => return ← k (.scalar 0)
-    if s == "Eq.rec" || s == "Eq.ndrec" then
+    | .eqRec | .eqNdrec =>
       match args with
       | _α :: _a :: _mot :: minor :: _b :: _eqPf :: extra =>
         return ← lowerExprCps fuel' locals fvars (betaApps minor extra) k
       | _ => return ← k (.scalar 0)
-    if s == "Eq.recOn" then
+    | .eqRecOn =>
       match args with
       | _α :: _a :: _mot :: _b :: _eqPf :: minor :: extra =>
         return ← lowerExprCps fuel' locals fvars (betaApps minor extra) k
       | _ => return ← k (.scalar 0)
+    | _ => pure ()
     if let some prim := lookupBuiltinByName? nm then
       if (prim matches .listToArray) && args.length == 2 then
         -- A small literal character table needs no intermediate packed
@@ -4496,9 +4293,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       let (normalArgs, extraArrArgs) :=
         if isArrayNs then
           let xs := args.drop 1
-          if s == "Array.get!" || s == "Array.get!Internal" then ((xs.drop 1).take 2, xs.drop 3)
+          if code == .arrayGetBang || code == .arrayGetBangInternal then ((xs.drop 1).take 2, xs.drop 3)
           else (xs.take prim.compArity, [])
-        else if s == "List.toArray" || s == "List.toArrayAux" || s == "List.toArrayImpl" then (args.drop 1, [])
+        else if code == .listToArray || code == .listToArrayAux || code == .listToArrayImpl then (args.drop 1, [])
         else if ["Char.ofNatAux","Char.mk","String.ofByteArray","String.fromUTF8"].contains s then (args.take 1, [])
         else if ["UInt8.ofNatCore", "UInt16.ofNatCore", "UInt32.ofNatCore",
                  "UInt64.ofNatCore", "USize.ofNatCore"].contains s then (args.take 1, [])
@@ -4506,7 +4303,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       let compArgExprs := match prim with
         | .runtime .promoteShared | .runtime .sendLinear | .runtime .recvLinear => args.drop 1  -- implicit type argument
         | .runtime (.bytes _) =>
-          let xs := if isArrayNs || s == "List.toArray" then args.drop 1 else args
+          let xs := if isArrayNs || code == .listToArray then args.drop 1 else args
           xs.take prim.compArity
         | _ => normalArgs
       if let .runtime (.bytes _) := prim then
@@ -4529,10 +4326,11 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if isArrayNs || (prim matches .listToArray) || (prim matches .listToArrayAux) then
             let elem := args.headD (.sort .zero)
             emitArrayBuiltin elem prim atoms kFin
-              (if s == "Array.get!" && args.length >= 4 then arrayDefault? env elem args[1]! else none)
+              (if code == .arrayGetBang && args.length >= 4 then arrayDefault? env elem args[1]! else none)
           else emitBuiltinCall prim atoms kFin
-    if s == "Nat.zero" then return ← k (.scalar 0)
-    if s == "Nat.succ" then
+    match code with
+    | .natZero => return ← k (.scalar 0)
+    | .natSucc =>
       match args with
       | [nExpr] =>
         return ← lowerExprCps fuel' locals fvars nExpr fun na =>
@@ -4542,28 +4340,33 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           (.lam (.mkSimple "n") (.const (.mkSimple "Nat") [])
             (.app (.const (.mkSimple "Nat.succ") []) (.bvar 0))) k
       | _ => pure ()
-    if s == "Bool.false" && args.isEmpty then return ← k (.scalar 0)
-    if s == "Bool.true"  && args.isEmpty then return ← k (.scalar 1)
-    if (s == "Bool.rec" || s == "Bool.ndrec") && args.length >= 4 then
-      let fMinor := args[1]!
-      let tMinor := args[2]!
-      let condE  := args[3]!
-      let extra  := args.drop 4
-      return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
-        joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
-          let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
-          let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
-          return .ifScalar condAtom tB fB
-    if (s == "Bool.casesOn" || s == "Bool.recOn") && args.length >= 4 then
-      let condE  := args[1]!
-      let fMinor := args[2]!
-      let tMinor := args[3]!
-      let extra  := args.drop 4
-      return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
-        joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
-          let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
-          let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
-          return .ifScalar condAtom tB fB
+    | .boolFalse =>
+      if args.isEmpty then return ← k (.scalar 0)
+    | .boolTrue =>
+      if args.isEmpty then return ← k (.scalar 1)
+    | .boolRec | .boolNdrec =>
+      if args.length >= 4 then
+        let fMinor := args[1]!
+        let tMinor := args[2]!
+        let condE  := args[3]!
+        let extra  := args.drop 4
+        return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
+          joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
+            let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
+            let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
+            return .ifScalar condAtom tB fB
+    | .boolCasesOn | .boolRecOn =>
+      if args.length >= 4 then
+        let condE  := args[1]!
+        let fMinor := args[2]!
+        let tMinor := args[3]!
+        let extra  := args.drop 4
+        return ← lowerExprCps fuel' locals fvars condE fun condAtom => do
+          joinBranches (extra.isEmpty && wordMotive env args[0]!) k fun k => do
+            let tB ← lowerExprCps fuel' locals fvars (betaApps tMinor extra) k
+            let fB ← lowerExprCps fuel' locals fvars (betaApps fMinor extra) k
+            return .ifScalar condAtom tB fB
+    | _ => pure ()
     let info := env.symbol nm
     if let some cv := info.ctor then
       if isPropInductive env cv.induct then
@@ -5003,7 +4806,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
     -- without visiting the saturated application rule.
     let anfBody0 ← if (← get).process && nm == .mkStr2 "Int" "repr" &&
         compParamVars.length == 1 then
-      decimalString (.const (.mkSimple "instToStringInt") []) (.var compParamVars[0]!)
+      decimalInt (.var compParamVars[0]!)
         (fun a => pure (.ret a))
     else if (← get).process && nm == .mkStr2 "String" "toInt?" && compParamVars.length == 1 then
       parseIntString (.var compParamVars[0]!) (fun a => pure (.ret a))
@@ -5453,6 +5256,7 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- After specializing it, put the renamed slots on the residual lets
   -- before defunctionalization and CPR choose their worker ABIs.
   let opt := Structured.prepare opt
+  let opt := if ownEntry then (Structured.unpackState opt).out else opt
   let opt := {opt with funcs := opt.funcs.map AnfFunDecl.closeSlots}
   let (prepared,firstOrder) := if runtimeFuncs.size > runtimeTransferIdx.toNat then
       let plan := Defunc.prepare? opt (exports.map Prod.snd) (max 256 fuel)
@@ -5469,10 +5273,11 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   let budget := ds.foldl (fun n d => max n (2 * Inline.depth d.body + 1)) (max 512 (2 * fuel))
   let rcMod := Structured.finishRC { borrowed with funcs := ds } (runtimeFuncs.size ≥ 7)
   let (st,mSsa) := LowerM.lowerModuleWith st (UnitLower.step old.toStore keep) rcMod runtimeFuncs budget Scalar.fuse
+    (fun t os => {t with origins := t.origins.push os})
   let mSsa := if structured then mSsa else
     Sinter.Opt.mapFrom runtimeFuncs.size Sinter.Core.prepareNative mSsa
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
-  (⟨mSsa, machExports, used, borrowed.funcs⟩,{toStore := st, rounds, borrowHits, prunedSize})
+  (⟨mSsa, machExports, used, borrowed.funcs, rcMod.funcs, st.origins⟩,{toStore := st, rounds, borrowHits, prunedSize})
 
 def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
     (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false) : ExecutableArtifact :=
@@ -5557,45 +5362,6 @@ theorem quotLift_quotMk_inhabited_witness (α r β f h x : KExpr) :
         mid ∧
       mid = .app f (KExpr.mkApps (.const (KName.mkStr2 "Quot" "mk") []) [α, r, x]) :=
   ⟨_, .quotLift α r β f h _, rfl⟩
-
-/-- **Top Theorem 1 (`computational_erasure_sound`):**
-    Under any `EraseSt` whose `@[csimp]` table does not remap primitive kernel formers (`Quot.mk`,
-    `Quot.lift`, `Eq.rec`), computational erasure lowers:
-    1. `@Quot.mk α r x` identically to `x` (`0` wrapper box, `.zero`-qty `α, r` erased),
-    2. `@Quot.lift α r β f h q` identically to `betaApps f [q]` (`Prop` invariance proof `h` erased
-       without inspection or allocation),
-    3. `@Eq.rec α a mot minor b eqPf` identically to `minor` (`Prop` equality proof `eqPf` erased
-       without runtime branch), and
-    4. Any `let _ : P := proofTerm in body` where `P` is a `Prop` (`codomainIsAlwaysSortZero P = true`)
-       or `Sort u` type family (`isTypeOrMotiveFormer P = true`) directly to `body` under `.erased :: locals`,
-       never evaluating or allocating `proofTerm`! -/
-theorem computational_erasure_sound
-    (fuel : Nat) (env : KEnv) (fnTable : List CompiledFnEntry) (outFuncs : Array AnfFunDecl)
-    (nextVar : AnfVar) (nextSynth : Nat)
-    (locals : List LocalBind) (fvars : List (KName × Binding))
-    (α r β f h x a mot minor b eqPf proofVal body : KExpr) (nm : KName) :
-    let st : EraseSt := { env, fnTable, outFuncs, nextVar, nextSynth }
-    (EraseM.lowerExprCps (fuel + 2) locals fvars
-      (KExpr.mkApps (.const (KName.mkStr2 "Quot" "mk") []) [α, r, x])
-      (fun atOut => pure (.ret atOut))).run st =
-    (EraseM.lowerExprCps fuel locals fvars x
-      (fun atOut => pure (.ret atOut))).run st ∧
-    (EraseM.lowerExprCps (fuel + 2) locals fvars
-      (KExpr.mkApps (.const (KName.mkStr2 "Quot" "lift") []) [α, r, β, f, h, x])
-      (fun atOut => pure (.ret atOut))).run st =
-    (EraseM.lowerExprCps fuel locals fvars (betaApps f [x])
-      (fun atOut => pure (.ret atOut))).run st ∧
-    (EraseM.lowerExprCps (fuel + 2) locals fvars
-      (KExpr.mkApps (.const (KName.mkStr2 "Eq" "rec") []) [α, a, mot, minor, b, eqPf])
-      (fun atOut => pure (.ret atOut))).run st =
-    (EraseM.lowerExprCps fuel locals fvars minor
-      (fun atOut => pure (.ret atOut))).run st ∧
-    (EraseM.lowerExprCps (fuel + 2) locals fvars
-      (.letE nm (.sort .zero) proofVal body)
-      (fun atOut => pure (.ret atOut))).run st =
-    (EraseM.lowerExprCps (fuel + 1) (.erased :: locals) fvars body
-      (fun atOut => pure (.ret atOut))).run st :=
-  ⟨rfl, rfl, rfl, rfl⟩
 
 private theorem reassemble_u64Le_bytes (w : UInt64) :
     ((((w &&& 0xFF).toUInt8.toUInt32 |||

@@ -57,11 +57,11 @@ def checkedElf? (m : SinterModule) (exports : List (String × Nat)) : Option Byt
   let .isTrue checked := (inferInstance : Decidable (checkModuleWfFast m = true)) | none
   have wf := (congrFun checkModuleWf_eq_fast m).trans checked
   let (code, wit) ← X64.emitModuleX64OfWf m wf
+  let xs := Sinter.Object.DebugSym.procedures m (wit.funcs.map (·.entryOff)) code.size
   let syms : List ElfExport := exports.map fun (name, i) =>
     let start := wit.funcs[i]!.entryOff
-    let stop := if i + 1 < m.funcs.size then wit.funcs[i+1]!.entryOff else code.size
-    { name, codeOff := start, size := stop - start }
-  let elf := writeHostElf64So syms code
+    { name, codeOff := start, size := xs[i]!.2.2.toNat }
+  let elf ← Sinter.Object.DebugSym.hostElf syms code xs
   guard (checkStandaloneHostElf64 elf)
   return elf
 

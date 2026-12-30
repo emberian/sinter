@@ -215,7 +215,7 @@ private def inspectDecl (id : Ident) (explain : Bool) : CommandElabM Unit := do
     let scope := if rt == 0 then "" else s!"\nModule totals include {rt} runtime functions."
     logInfo m!"{header i}\n{showMemory p.rc explain}\n{note}{scope}\n{showBackend p explain}"
   | .error e =>
-    -- Still explain escaping closures outside CheckPerceusSim's domain.
+    -- Still explain escaping closures outside RcSound's domain.
     let mut st : Stage i.raw := .pureAnf (start i.raw)
     for step in ((← currentSteps i).getD defaultSteps).take e.index do
       match advance st step with
