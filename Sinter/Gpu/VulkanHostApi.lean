@@ -499,6 +499,48 @@ namespace Sinter
 def storage (binding : Nat) (mode : AccessMode) (fixed stride : Nat) : BindingRequirement :=
   ⟨0, binding, .storageBuffer, mode, fixed, stride, 0, 0, none⟩
 
+/-- Two words per tile (base, count), then two words per actual hit
+(draw ID, clip ID). The allocator counts entries, never bytes. -/
+def compactBinBytes (tiles hits : Nat) := 8 * (tiles + hits)
+
+/-- Specialize both contracts to the validated geometry and clipped hit
+budget of the uploaded tape. A pipeline switch needs a fresh push.
+Binding 1 is private to each tile owner during count and scatter.
+Binding 2 in the first dispatch is a separate zeroed atomic word. -/
+structure RasterLayout where
+  pixels : Nat
+  width : UInt32
+  chrome : UInt32
+  commands : Nat
+  tiles : Nat
+  hits : Nat
+
+def RasterLayout.limits (r : RasterLayout) : List WordLimit :=
+  [⟨0, r.pixels, r.pixels⟩, ⟨1, max 1 r.width.toNat, r.width.toNat⟩,
+   ⟨2, r.chrome.toNat, r.chrome.toNat⟩, ⟨5, r.commands, min r.commands (2^29 - 1)⟩]
+
+def sinter_tile_bin_count_alloc (r : RasterLayout) : ShaderInterfaceContract :=
+  { bindings := [storage 0 .read (32 * r.commands) 0,
+                 storage 1 .readWrite (compactBinBytes r.tiles r.hits) 0,
+                 storage 2 .atomicIAdd 4 0]
+    pushConstantBytes := 24
+    gridLimit := ⟨1, 1, 1⟩
+    wordLimits := r.limits }
+
+def sinter_tile_fine_raster (r : RasterLayout) : ShaderInterfaceContract :=
+  { bindings := [storage 0 .read (32 * r.commands) 0,
+                 storage 1 .read (compactBinBytes r.tiles r.hits) 0,
+                 { storage 2 .write 0 256 with extent := some ⟨0, 4⟩ }]
+    pushConstantBytes := 24
+    gridLimit := ⟨65535, 1, 1⟩
+    wordLimits := r.limits }
+
+def rasterSet (tape bins third : View) : List Descriptor :=
+  [⟨0,0,.storageBuffer,tape⟩, ⟨0,1,.storageBuffer,bins⟩, ⟨0,2,.storageBuffer,third⟩]
+
+/-! The following standalone scan and full-tape reference contracts
+exercise the generic host validator independently of the compositor. -/
+
 /-- One group scans a two-word header and 128 counts into 128 offsets. -/
 def sinter_tile_bin_scan : ShaderInterfaceContract :=
   { bindings := [storage 0 .read 520 0, storage 1 .write 0 512]
@@ -516,7 +558,7 @@ def fineRasterFor (maxCmds : Nat) : ShaderInterfaceContract :=
     gridLimit := ⟨65535, 1, 1⟩
     wordLimits := [⟨1, 1, 0xFFFFFFFF⟩, ⟨5, 0, min maxCmds (2^29 - 1)⟩] }
 
-def sinter_tile_fine_raster := fineRasterFor 1
+def sinter_tile_reference := fineRasterFor 1
 
 def slot (n : Nat) : View := ⟨⟨0, 0, 96, [.storage, .mappedCoherent]⟩, (n % 3) * 32, 32⟩
 def counts : View := ⟨⟨1, 0, 520, [.storage, .mappedCoherent]⟩, 0, 520⟩
@@ -535,7 +577,7 @@ def scan : List Command :=
    .vkCmdBindDescriptorSet 0 (pair counts offsets), .vkCmdDispatch ⟨1,1,1⟩]
 
 def raster (input : View) (push : List Command) (gx : Nat) : List Command :=
-  [.vkCmdBindPipeline sinter_tile_fine_raster, .vkCmdBindDescriptorSet 0 (pair input pixels)] ++
+  [.vkCmdBindPipeline sinter_tile_reference, .vkCmdBindDescriptorSet 0 (pair input pixels)] ++
   push ++ [.vkCmdDispatch ⟨gx,1,1⟩, .vkEndCommandBuffer]
 
 def commands (cmds : List Command) : List Action := cmds.map (.command 0 ·)
@@ -560,7 +602,7 @@ def dependent (b : VkBufferMemoryBarrier2) : List Action :=
 
 def indirect (stage : VkPipelineStageFlags2) : List Action :=
   let b := { publishOffsets with dstStageMask := [stage], dstAccessMask := [.indirectCommandRead] }
-  commands (scan ++ [.vkCmdPipelineBarrier2 b, .vkCmdBindPipeline sinter_tile_fine_raster,
+  commands (scan ++ [.vkCmdPipelineBarrier2 b, .vkCmdBindPipeline sinter_tile_reference,
     .vkCmdBindDescriptorSet 0 (pair (slot 0) pixels), .vkCmdPushConstants constants,
     .vkCmdDispatchIndirect { offsets with range := 12 } ⟨2,1,1⟩, .vkEndCommandBuffer])
 
@@ -587,7 +629,7 @@ theorem tooth_intra_dispatch_alias_refused :
       checkDispatchContract
         { bindings := [storage 0 mode 32 0, storage 1 .read 512 0], pushConstantBytes := 0 }
         (pair tape pixels) [] ⟨1,1,1⟩
-    checkDispatchContract sinter_tile_fine_raster (pair pixels pixels) [constants] ⟨2,1,1⟩ = false ∧
+    checkDispatchContract sinter_tile_reference (pair pixels pixels) [constants] ⟨2,1,1⟩ = false ∧
     accepted (commands ([.vkBeginCommandBuffer false] ++
       raster pixels [.vkCmdPushConstants constants] 2) ++ [.vkQueueSubmit2 0 0 1]) = false ∧
     check .atomicIAdd = false ∧ check .readWrite = false ∧ check .read = true := by decide
@@ -614,7 +656,7 @@ the aligned value of a push word from the standalone checker. -/
 theorem tooth_misaligned_pushwrite_refused :
     let push : List PushWrite := [⟨1, [0,16,2,0,0,1]⟩, ⟨0, [96,0,0,0,0,9999]⟩]
     let check := fun ps =>
-      checkDispatchContract sinter_tile_fine_raster (pair (slot 0) pixels) ps ⟨2,1,1⟩
+      checkDispatchContract sinter_tile_reference (pair (slot 0) pixels) ps ⟨2,1,1⟩
     readWord push 5 = some 9999 ∧ check push = false ∧
     check [⟨1, [96]⟩, constants] = false := by decide
 
@@ -777,7 +819,7 @@ theorem checkDispatchContract_spatial_bounds_sound
     simp only [View.inBounds, Span.contains, Span.hi, View.span]
     omega
 
-/-- Instantiate the envelope with the word arithmetic in sinter_tile_fine_raster.
+/-- Instantiate the envelope with the word arithmetic in sinter_tile_reference.
 The tape and framebuffer are disjoint. The strict command index, declared pixel
 count and launch bounds hold even for a grid with no active workgroups. -/
 theorem fineRaster_addresses {maxCmds : Nat} {ds : List Descriptor}

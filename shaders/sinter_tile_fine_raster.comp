@@ -34,7 +34,10 @@ layout(std430, set = 0, binding = 0) readonly buffer CmdTapeIn {
     uint cmdTape[];
 };
 
-layout(std430, set = 0, binding = 1) writeonly buffer FrameOut {
+layout(std430, set = 0, binding = 1) readonly buffer Bins {
+    uint bins[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer FrameOut {
     uint outRgba[];
 };
 
@@ -52,9 +55,20 @@ void main() {
     }
     uint px = i - py * pc.fbWidth;
     uint acc = pc.bgRgba;
-    uint clipOk = 1u;
-    uint c = 0u;
-    while (c < pc.numCmds) {
+    uint cols = (pc.fbWidth + 15u) / 16u;
+    uint tiles = cols * ((pc.numPixels / pc.fbWidth + 15u) / 16u);
+    uint t = (py / 16u) * cols + px / 16u;
+    uint start = bins[2u*t];
+    uint count = bins[2u*t+1u];
+    for (uint j = 0u; j < count; ++j) {
+        uint pos = 2u*(tiles + start + j);
+        uint c = bins[pos], clip = bins[pos+1u];
+        uint clipOk = 1u;
+        if (clip < pc.numCmds) {
+            uint b = 8u*clip;
+            clipOk = (cmdTape[b+1u] <= px && px < cmdTape[b+3u] &&
+                      cmdTape[b+2u] <= py && py < cmdTape[b+4u]) ? 1u : 0u;
+        }
         uint base   = c * 8u;
         uint kind   = cmdTape[base];
         uint x0     = cmdTape[base + 1u];
@@ -106,11 +120,7 @@ void main() {
         uint drawn = (kind == 1u) ? cSolid : d2;
 
         uint isHit = clipOk & inside;
-        uint hitAcc = (isHit != 0u) ? drawn : acc;
-        acc = (kind == 3u) ? acc : hitAcc;
-        clipOk = (kind == 3u) ? inside : clipOk;
-
-        c = c + 1u;
+        acc = (isHit != 0u) ? drawn : acc;
     }
     outRgba[i] = acc;
 }

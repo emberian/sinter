@@ -42,9 +42,17 @@ def check(ok, msg):
     if not ok:
         raise SystemExit("FAIL " + msg)
 
+# Bytes below segment 1 hold domain rows, GC state, interned objects
+# and scratch space. Never put synthetic cons cells in that reserved area.
+first = 32768
+
+def reset(start):
+    ct.memset(ct.addressof(heap), 0, first)
+    heap[0], heap[1] = start, size
+
 def measure(name, arg, start=128):
     fn = getattr(lib, name)
-    heap[:16] = [start,size] + [0]*14
+    reset(start)
     t = time.perf_counter_ns()
     result = fn(arenas, arg)
     elapsed = time.perf_counter_ns()-t
@@ -82,14 +90,14 @@ for n in (0,1,5,100000):
 tail = 1
 for n in range(1000001):
     if n in (0,1,5,1000000):
-        v,alloc,reuse,dt = measure("deep",tail,128+24*n)
+        v,alloc,reuse,dt = measure("deep",tail,first+24*n)
         check(v == n*(n+1)+1, f"sum({n}) raw={v}")
-        check(alloc == reuse == 0 and heap[0] == 128+24*n, f"sum({n}) allocated")
+        check(alloc == reuse == 0 and heap[0] == first+24*n, f"sum({n}) allocated")
         print(f"deep n={n} result={v//2} stack_KiB=256 allocs=0 ms={dt/1e6:.4f}")
-        v,alloc,reuse,dt = measure("evens",tail,128+24*n)
+        v,alloc,reuse,dt = measure("evens",tail,first+24*n)
         check(v == 2*((n+1)//2)+1 and alloc == reuse == 0, f"evens({n}) raw={v}")
         print(f"evens n={n} result={v//2} allocs=0 ms={dt/1e6:.4f}")
-    off = 128+24*n
+    off = first+24*n
     heap[off//8:off//8+3] = [(2<<48)|(1<<32),2*(n+1)+1,tail]
     tail = off
 
@@ -112,10 +120,11 @@ for n in (0,1,5,10000):
 
 lib.joined.restype = word
 lib.joined.argtypes = [ct.c_void_p,word,word,word]
-heap[:16] = [200,size]+[0]*14
+reset(first + 72)
 for i,x in enumerate([7,8,9]):
-    heap[16+3*i:19+3*i] = [(2<<48)|(1<<32),2*x+1,1]
-check_list("joined",lib.joined(arenas,128,152,176),[7,8,9])
+    base = first//8 + 3*i
+    heap[base:base+3] = [(2<<48)|(1<<32),2*x+1,1]
+check_list("joined",lib.joined(arenas,first,first+24,first+48),[7,8,9])
 check(heap[3] == 2, f"reassociation copied {heap[3]} cells")
 print("joined allocs=2")
 optimized = {}

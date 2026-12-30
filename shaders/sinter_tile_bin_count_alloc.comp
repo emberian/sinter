@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 460
+// One workgroup. Tile t belongs to lane t % 64 for the entire dispatch.
+// Only the allocator is shared. No grid barrier or subgroup-size assumption.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    uint numPixels, fbWidth, chromeHeight, chromeBannerRgba, bgRgba, numCmds;
+} pc;
+layout(std430, binding = 0) readonly buffer Tape { uint cmd[]; };
+layout(std430, binding = 1) buffer Bins { uint bins[]; };
+layout(std430, binding = 2) buffer Allocator { uint nextEntry; };
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint height = pc.numPixels / pc.fbWidth;
+    uint cols = (pc.fbWidth + 15u) / 16u;
+    uint tiles = cols * ((height + 15u) / 16u);
+    for (uint t = lane; t < tiles; t += 64u)
+        bins[2u*t+1u] = 0u;
+
+    // The same ordered traversal counts, then scatters. Clip state replaces
+    // the previous clip even if the new clip misses this tile completely.
+    for (uint phase = 0u; phase < 2u; ++phase) {
+        uint clip = pc.numCmds;
+        uint left = 0u, top = pc.chromeHeight, right = pc.fbWidth, bottom = height;
+        for (uint c = 0u; c < pc.numCmds; ++c) {
+            uint b = 8u*c;
+            uint x0 = cmd[b+1u], y0 = cmd[b+2u], x1 = cmd[b+3u], y1 = cmd[b+4u];
+            if (cmd[b] == 3u) {
+                clip = c;
+                left = x0;
+                top = max(pc.chromeHeight, y0);
+                right = min(pc.fbWidth, x1);
+                bottom = min(height, y1);
+            } else {
+                uint l = max(left, x0), r = min(right, x1);
+                uint u = max(top, y0), d = min(bottom, y1);
+                if (l < r && u < d) {
+                    for (uint y = u/16u; y <= (d-1u)/16u; ++y) {
+                        uint first = y*cols + l/16u;
+                        uint last = y*cols + (r-1u)/16u;
+                        for (uint t = first + ((lane-first) & 63u); t <= last; t += 64u) {
+                            uint rank = bins[2u*t+1u]++;
+                            if (phase == 1u) {
+                                uint pos = 2u*(tiles + bins[2u*t] + rank);
+                                bins[pos] = c;
+                                bins[pos+1u] = clip;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (phase == 0u) {
+            for (uint t = lane; t < tiles; t += 64u) {
+                bins[2u*t] = atomicAdd(nextEntry, bins[2u*t+1u]);
+                bins[2u*t+1u] = 0u;
+            }
+        }
+    }
+}

@@ -242,6 +242,8 @@ inductive RuntimeOp where
   | atomicLoadU64 | atomicStoreU64 | atomicCasU64 | atomicFetchAddU64 | atomicFetchOrU64 | atomicFenceSeqCst
   | numeric (op : NumOp)
   | natLiteral (n : Nat)
+  | exactNat (op : NatArith)
+  | natLow | natEq
   | ref (op : RefOp)
   | process (op : ProcessOp)
   | objectTag
@@ -494,9 +496,45 @@ def evalPureAtoms (env : PureEnv) : List AnfAtom → Option (List PureVal)
     | some v, some vs => some (v :: vs)
     | _, _            => none
 
+def PureVal.ofPayload : NatPayload → PureVal
+  | .small w => .scalar w
+  | .boxed ds => .ctor bigNatObjTag (ds.map PureVal.scalar)
+
+def PureVal.nat (n : Nat) := ofPayload (NatPayload.encode n)
+
+def PureVal.limbs? : List PureVal → Option Runtime.BigNat.Limbs
+  | [] => some []
+  | .scalar w :: xs => (limbs? xs).map (w :: ·)
+  | _ => none
+
+def PureVal.nat? : PureVal → Option Nat
+  | .scalar w => some w.toNat
+  | .ctor tag xs =>
+    if tag == bigNatObjTag then (limbs? xs).map Runtime.BigNat.toNat else none
+  | _ => none
+
+theorem PureVal.nat_roundtrip (n : Nat) : (nat n).nat? = some n := by
+  have h (ds : Runtime.BigNat.Limbs) : limbs? (ds.map PureVal.scalar) = some ds := by
+    induction ds <;> simp_all [limbs?]
+  unfold nat
+  generalize he : NatPayload.encode n = a
+  have e := NatPayload.roundtrip n
+  rw [he] at e
+  cases a <;> simp [ofPayload,nat?,h,← e,NatPayload.decode]
+
+def RuntimeOp.evalExact (op : NatArith) (x y : PureVal) : Option PureVal := do
+  return .nat (Runtime.BigNat.toNat (op.limbs (← x.nat?) (← y.nat?)))
+
+def RuntimeOp.evalNatEq (x y : PureVal) : Option PureVal := do
+  return .scalar (if (← x.nat?) = (← y.nat?) then 1 else 0)
+
 def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option PureVal := do
   let vs ← args
   match op, vs with
+  | .natLiteral n, [] => some (.nat n)
+  | .exactNat op, [x,y] => evalExact op x y
+  | .natEq, [x,y] => evalNatEq x y
+  | .natLow, [x] => return .scalar (← x.nat?).toUInt64
   | .numeric num, xs =>
     let words ← xs.mapM fun | .scalar x => some x | _ => none
     return .scalar (← num.evalSmall words)
@@ -1793,6 +1831,7 @@ private def liveWithJps (jps : JoinEnv) (live : LiveInfo) (v : AnfVar) : Bool :=
 /-- Both tagged scalars and raw machine words are RC-free. Only the
     wide layout controls ABI conversions. Never infer tagging from this. -/
 private def rcFreeRhs (decls : DeclLookup) (vars : VarBits) : AnfRhs → Bool
+  | .runtimeCall .natLow _ | .runtimeCall .natEq _ => true
   | .runtimeCall (.numeric op) _ => op.rcFree
   | .runtimeCall .objectTag _ => true
   | .runtimeCall (.flat _ (.read ..)) _ => true
@@ -2510,6 +2549,9 @@ structure LowerSt where
   frameBoxes : List (VReg × List UInt32) := []
   results : List (VReg × List VReg) := []
   failure? : Option String := none
+  /-- Result register to (owner, untagged length). SSA identities are
+      unique across sibling scopes even when ANF names are shadowed. -/
+  arrayLengths : List (VReg × VReg × VReg) := []
 
 def LowerSt.slots (s : LowerSt) := s.ops.finish
 def LowerSt.regTypes (s : LowerSt) := s.regs
@@ -2528,16 +2570,16 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩)⟩
 
 namespace LowerM
 
@@ -2759,7 +2801,7 @@ def emitRawPrim (op : AnfPrimOp) (ua ub : VReg) : LowerM VReg := do
     unless op.isComparison do emitSlot (.fpSimd toBits raw dst noReg noReg 0)
   return raw
 
-private def aluImm (op : AluOp) (x : VReg) (n : UInt32) : LowerM VReg := do
+def aluImm (op : AluOp) (x : VReg) (n : UInt32) : LowerM VReg := do
   let r ← freshVReg
   emitSlot (.aluImm op r x n)
   return r
@@ -3622,6 +3664,9 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
     modify fun s => { s with liveTok := t }
     return out
   | _ => pure ()
+  if let .exactNat num := op then return ← emitNumeric num.numOp args
+  if op == .natLow then return ← emitNumeric .low args
+  if op == .natEq then return ← emitNumeric .eq args
   if let .numeric num := op then return ← emitNumeric num args
   if let .natLiteral n := op then return ← emitLiteral n
   if (← get).baseFuncs <= runtimeTransferIdx.toNat then return ← emitCallSlot noReg []
@@ -3725,16 +3770,18 @@ private def readArray (a i : VReg) (fallback : Option UInt64) : LowerM VReg := d
 
 /-- The slow path handles aliasing, invalid indices and consumption of a
     rejected value. A valid unique swap transfers the two references. -/
-private def updateArray (swap : Bool) (a i x : VReg) : LowerM VReg := do
+private def updateArray (swap : Bool) (a i x : VReg) (bounded := false) : LowerM VReg := do
   let op := if swap then ArrayLayout.swap else ArrayLayout.set
   let fast ← reserve
   let slow ← reserve
   let done ← reserve true
-  let n ← emitHeapLoad a ArrayLayout.sizeOff
-  let valid ← cmp .ult i n
-  let valid ← if swap then do alu .and64 valid (← cmp .ult x n) else pure valid
-  let unique ← cmp .eq (← emitHeapLoad a 0) (← emitConst 1) true
-  branch (← alu .and64 valid unique) fast slow
+  let unique := do cmp .eq (← emitHeapLoad a 0) (← emitConst 1) true
+  if bounded && !swap then branch (← unique) fast slow
+  else
+    let n ← emitHeapLoad a ArrayLayout.sizeOff
+    let valid ← cmp .ult i n
+    let valid ← if swap then do alu .and64 valid (← cmp .ult x n) else pure valid
+    branch (← alu .and64 valid (← unique)) fast slow
   enter fast
   let pi ← arraySlot a i
   let old ← emitHeapLoad pi ArrayLayout.dataOff
@@ -3752,7 +3799,11 @@ private def updateArray (swap : Bool) (a i x : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
-private def flatSlot (a i : VReg) (stride : Nat) : LowerM VReg := do
+/-- The caller supplies an index dominated by a strict length guard.
+    Exclusivity still decides between the store and the COW runtime. -/
+def setInBounds (a i x : VReg) := updateArray false a i x true
+
+def flatSlot (a i : VReg) (stride : Nat) : LowerM VReg := do
   let offset ← match stride with
     | 1 => aluImm .shl64 i 3
     | 2 => aluImm .shl64 i 4
@@ -4221,8 +4272,11 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
   | .arrayReplicate count val =>
     arrayCall ArrayLayout.replicate [← resolveIndex count, ← resolveAtom val]
   | .arrayLen arr =>
-    let n ← emitHeapLoad (← resolveAtom (.var arr)) ArrayLayout.sizeOff
-    if wide then pure n else emitTag n
+    let owner ← resolveAtom (.var arr)
+    let n ← emitHeapLoad owner ArrayLayout.sizeOff
+    let r ← if wide then pure n else emitTag n
+    modify fun s => {s with arrayLengths := (r,owner,n) :: s.arrayLengths}
+    return r
   | .arrayGet arr idx fallback =>
     readArray (← resolveAtom (.var arr)) (← resolveIndex idx) fallback
   | .arraySetCow arr idx val =>
@@ -4566,6 +4620,31 @@ private def altDepth : List AnfAlt → Nat
   | .mk _ _ _ b :: as => max (expDepth b) (altDepth as)
 end
 
+/-- A handled join seals the current block and emits all its continuations.
+    The normal path leaves the lowering state untouched. -/
+abbrev JoinLowering := Nat → List AnfVar → AnfExp → AnfExp → LowerM Bool
+
+def ordinaryJoin : JoinLowering := fun _ _ _ _ => pure false
+
+private structure BlockLowering where
+  scalar : PrefixLowering := noFusion
+  join : JoinLowering := ordinaryJoin
+
+/-- Fork the current lexical scope. The hot arm may choose different
+    physical representations for its join parameters. -/
+def versions (ok : VReg) (hot cold : LowerM Unit) : LowerM Unit := do
+  let yes ← reserve
+  let no ← reserve
+  branch ok yes no
+  let saved ← saveScope
+  let layout := (← get).layout
+  enter yes
+  hot
+  restoreScope saved
+  modify fun s => {s with layout}
+  enter no
+  cold
+
 -- PrefixLowering is extensible. A hook that expands the tree beyond
 -- its measured bound must fail compilation, even on an untaken arm.
 private def rejectLowering (msg : String) : LowerM Unit :=
@@ -4575,11 +4654,11 @@ mutual
 /-- Lower an `AnfExp` terminating the current basic block, turning `jp`/`jmp`, `ifScalar`,
     and `cases` into `SinterSSA` CFG blocks with block parameters, and `tailCall` into `SinterSlot.tailCall`! -/
 private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
-    (fuse : PrefixLowering := noFusion) : LowerM Unit := do
+    (fuse : BlockLowering) : LowerM Unit := do
   match fuel with
   | 0 => rejectLowering "ANF prefix expansion exceeded the structural lowering bound"
   | fuel' + 1 =>
-    let (rest, rawCond) ← fuse e
+    let (rest, rawCond) ← fuse.scalar e
     let st ← get
     -- A saturated call in return position needs no continuation frame.
     -- Keep conversions and destinations with outstanding TMC holes intact.
@@ -4706,6 +4785,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       bindAnfVar reuseDst tokR
       lowerExpAux fuel' hasRuntime body fuse
     | .jp jpId params jpBody body =>
+      if ← fuse.join jpId params jpBody body then return
       -- Allocate join-point target `SinterBlock` with block parameters `params`!
       -- As on a self-tail edge, a wide parameter read as a floating
       -- operand can travel in the FP bank, including on the initial jump.
@@ -4765,7 +4845,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
     with balanced binary-search splitting when `≥ 4` scalar arms. -/
 private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (saved : Scope)
-    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
+    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : BlockLowering)
     (sorted : Bool := false) : LowerM Unit := do
   match fuel with
   | 0 => rejectLowering "ANF prefix expansion exceeded the structural lowering bound"
@@ -4825,7 +4905,7 @@ private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (`0` additional header loads!), using balanced binary search when `≥ 4` boxed arms. -/
 private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
     (saved : Scope)
-    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
+    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : BlockLowering)
     (sorted : Bool := false) : LowerM Unit := do
   match fuel with
   | 0 => rejectLowering "ANF prefix expansion exceeded the structural lowering bound"
@@ -4886,7 +4966,7 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
       using a bounds-checked table for dense switches with at least four arms. -/
 private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (alts : List AnfAlt) (def? : Option AnfExp)
-    (fuse : PrefixLowering := noFusion) : LowerM Unit := do
+    (fuse : BlockLowering) : LowerM Unit := do
   match fuel with
   | 0 => rejectLowering "ANF prefix expansion exceeded the structural lowering bound"
   | fuel' + 1 =>
@@ -5004,8 +5084,8 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
 end
 
 def lowerExpInBlock (hasRuntime : Bool) (e : AnfExp)
-    (fuse : PrefixLowering := noFusion) : LowerM Unit :=
-  lowerExpAux (expDepth e + 1) hasRuntime e fuse
+    (fuse : PrefixLowering := noFusion) (join : JoinLowering := ordinaryJoin) : LowerM Unit :=
+  lowerExpAux (expDepth e + 1) hasRuntime e ⟨fuse,join⟩
 
 /-! ### Module-Level Dynamic Higher-Order PAP Dispatcher (`__sinter_apply_1`) -/
 
@@ -5436,7 +5516,8 @@ def lowerWithOrigins (enabled : Bool) (table : ClosedTable)
     (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
     (self : Option Nat := none) (decls : Array AnfFunDecl := #[])
-    (applyTwo applyThree dropFn : Option UInt16 := none) : LoopOrigins × SinterFunc × ClosedTable :=
+    (applyTwo applyThree dropFn : Option UInt16 := none)
+    (join : JoinLowering := ordinaryJoin) : LoopOrigins × SinterFunc × ClosedTable :=
   let paramVars := d.params.map Prod.fst
   let hasRt := runtimeSize >= 7
   let layout := d.layout
@@ -5458,7 +5539,7 @@ def lowerWithOrigins (enabled : Bool) (table : ClosedTable)
     | none, some f => if hasSelfTail f d.body then startTailLoop f paramVars pRegs d.body
     | _, _ => pure ()
     let fusion := if hasRt && !idx.wide.isEmpty then comparePrefix true else fuse
-    lowerExpInBlock hasRt d.body fusion
+    lowerExpInBlock hasRt d.body fusion join
   let (_, st) := act.run { baseFuncs := runtimeSize, applyFnIdx, applyTwo, applyThree, wideArgs, decls, dropFn,
                             closed := { enabled, table },
                             layout := idx }
@@ -5542,10 +5623,10 @@ structure LowerContext where
   deriving DecidableEq
 
 def lowerOneWithOrigins (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
-    (calls : CallTable) (c : LowerContext) (d : AnfFunDecl) : LoopOrigins × SinterFunc × ClosedTable :=
+    (calls : CallTable) (c : LowerContext) (d : AnfFunDecl) (join : JoinLowering := ordinaryJoin) : LoopOrigins × SinterFunc × ClosedTable :=
   let loop := if tmc c.self d then some c.self else none
   lowerWithOrigins c.enabled c.table c.runtimeSize d c.fuel fuse c.applyOne loop
-    calls.wide (some c.self) calls.stubs c.applyTwo c.applyThree c.drop
+    calls.wide (some c.self) calls.stubs c.applyTwo c.applyThree c.drop join
 
 def lowerOne (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool)
     (calls : CallTable) (c : LowerContext) (d : AnfFunDecl) : SinterFunc × ClosedTable :=

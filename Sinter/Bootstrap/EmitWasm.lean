@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.Wasm
-import Sinter.Cert.CheckNative
+import Sinter.Bootstrap.WitnessText
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 
@@ -371,117 +371,10 @@ theorem sampleFpSimdNativeMod_x64_arm64_certified :
        xCode.size > 60 && aCode.size > 60
      | _, _ => false) = true := by decide +kernel
 
-/-- Render concrete `Step2Cert.lean` certifying `buildStep2Module`'s exact x86-64 ELF64 `.so`
-    and AArch64 Mach-O64 `.dylib` machine-code bytes in Lean + `con-ron --verified` + `nanoda_bin`! -/
-private partial def chunkCertBytes (bs : List UInt8) : List (List UInt8) :=
-  if bs.isEmpty then []
-  else (bs.take 64) :: chunkCertBytes (bs.drop 64)
+open Sinter.Bootstrap.WitnessText
 
-private def fmtCertByteList (bs : List UInt8) : String :=
-  match chunkCertBytes bs with
-  | [] => "[]"
-  | chunks =>
-    let strs := chunks.map fun c =>
-      "([" ++ String.intercalate ", " (c.map fun b => toString b.toNat) ++ "] : List UInt8)"
-    "(" ++ String.intercalate " ++ " strs ++ ")"
-
-private def fmtCertByteArray (ba : ByteArray) : String :=
-  "ByteArray.mk { toList := " ++ fmtCertByteList ba.data.toList ++ " }"
-
-private def fmtCertValTy : ValTy → String
-  | .i8         => "ValTy.i8"
-  | .i16        => "ValTy.i16"
-  | .i32        => "ValTy.i32"
-  | .i64        => "ValTy.i64"
-  | .f32        => "ValTy.f32"
-  | .f64        => "ValTy.f64"
-  | .v128       => "ValTy.v128"
-  | .tok        => "ValTy.tok"
-  | .shapeGuard => "ValTy.shapeGuard"
-
-private def fmtCertSinterBlock (b : SinterBlock) : String :=
-  "{ startOp := " ++ toString b.startOp.toNat ++
-  ", endOp := " ++ toString b.endOp.toNat ++
-  ", paramsOff := " ++ toString b.paramsOff.toNat ++
-  ", paramsCnt := " ++ toString b.paramsCnt.toNat ++
-  ", tokParam := " ++ toString b.tokParam.toNat ++ " }"
-
-private def fmtCertSinterFunc (fn : SinterFunc) : String :=
-  let blks := "([" ++ String.intercalate ", " (fn.blocks.toList.map fmtCertSinterBlock) ++ "] : List SinterBlock).toArray"
-  let rtys := "([" ++ String.intercalate ", " (fn.regTypes.toList.map fmtCertValTy) ++ "] : List ValTy).toArray"
-  "{ name := \"" ++ fn.name ++ "\"" ++
-  ", numRegs := " ++ toString fn.numRegs.toNat ++
-  ", arity := " ++ toString fn.arity.toNat ++
-  ", retTy := " ++ fmtCertValTy fn.retTy ++
-  ", numOps := " ++ toString fn.numOps.toNat ++
-  ", opExt := " ++ reprStr fn.opExt ++
-  ", opsSlab := " ++ fmtCertByteArray fn.opsSlab ++
-  ", argsSlab := " ++ fmtCertByteArray fn.argsSlab ++
-  ", blocks := " ++ blks ++
-  ", regTypes := " ++ rtys ++ " }"
-
-private def fmtCertSinterModule (m : SinterModule) : String :=
-  let fns := "([" ++ String.intercalate ", " (m.funcs.toList.map fmtCertSinterFunc) ++ "] : List SinterFunc).toArray"
-  "{ funcs := " ++ fns ++ ", entryFunc := " ++ toString m.entryFunc.toNat ++
-  ", rodata := " ++ fmtCertByteArray m.rodata ++ " }"
-
-private def fmtCertRegLoc : RegLoc → String
-  | .physGpr p  => "RegLoc.physGpr " ++ toString p.toNat
-  | .physSimd p => "RegLoc.physSimd " ++ toString p.toNat
-  | .spill s    => "RegLoc.spill " ++ toString s.toNat
-  | .spill128 s => "RegLoc.spill128 " ++ toString s.toNat
-  | .erased     => "RegLoc.erased"
-
-private def fmtCertPhysLoc : PhysLoc → String
-  | .gpr r       => "PhysLoc.gpr " ++ toString r.toNat
-  | .simd r      => "PhysLoc.simd " ++ toString r.toNat
-  | .stackSlot d => "PhysLoc.stackSlot (" ++ toString d ++ ")"
-  | .constVal v  => "PhysLoc.constVal " ++ toString v.toNat
-
-private def fmtCertAllocPlan (ap : AllocPlan) : String :=
-  let locsStr := "([" ++ String.intercalate ", " (ap.locs.toList.map fmtCertRegLoc) ++ "] : List RegLoc).toArray"
-  let obsStr := "[" ++ String.intercalate ", " (ap.liveAtObs.map fun (oid, bid, pc, lr) =>
-    let lrStr := "[" ++ String.intercalate ", " (lr.map fun (vr, rl) =>
-      "(" ++ toString vr.toNat ++ ", " ++ fmtCertRegLoc rl ++ ")") ++ "]"
-    "(" ++ toString oid.toNat ++ ", " ++ toString bid.toNat ++ ", " ++ toString pc.toNat ++ ", " ++ lrStr ++ ")") ++ "]"
-  "{ numPhysUsed := " ++ toString ap.numPhysUsed.toNat ++
-  ", numSimdUsed := " ++ toString ap.numSimdUsed.toNat ++
-  ", numSpills := " ++ toString ap.numSpills.toNat ++
-  ", numSpill128 := " ++ toString ap.numSpill128.toNat ++
-  ", locs := " ++ locsStr ++
-  ", liveAtObs := " ++ obsStr ++ " }"
-
-private def fmtCertObsEntry (oe : ObserveEntry) : String :=
-  let lmStr := "([" ++ String.intercalate ", " (oe.liveMap.toList.map fun (vr, pl) =>
-    "(" ++ toString vr.toNat ++ ", " ++ fmtCertPhysLoc pl ++ ")") ++ "] : List (VReg × PhysLoc)).toArray"
-  "{ obsId := " ++ toString oe.obsId.toNat ++
-  ", blockId := " ++ toString oe.blockId.toNat ++
-  ", opIdx := " ++ toString oe.opIdx.toNat ++
-  ", nativeOff := " ++ toString oe.nativeOff.toNat ++
-  ", liveMap := " ++ lmStr ++ " }"
-
-private def fmtCertX64Witness (w : X64.X64ModWitness) : String :=
-  let fsStr := "([" ++ String.intercalate ", " (w.funcs.toList.map fun fw =>
-    let boStr := "([" ++ String.intercalate ", " (fw.blkOffs.toList.map toString) ++ "] : List Nat).toArray"
-    let sfStr := "([" ++ String.intercalate ", " (fw.shortFlags.toList.map fun (a, b) =>
-      "(" ++ toString a ++ ", " ++ toString b ++ ")") ++ "] : List (Bool × Bool)).toArray"
-    "{ alloc := " ++ fmtCertAllocPlan fw.alloc ++
-    ", entryOff := " ++ toString fw.entryOff ++
-    ", blkOffs := " ++ boStr ++
-    ", shortFlags := " ++ sfStr ++ " }") ++ "] : List X64.X64FuncWitness).toArray"
-  let obStr := "([" ++ String.intercalate ", " (w.observeTable.toList.map fmtCertObsEntry) ++ "] : List ObserveEntry).toArray"
-  "{ funcs := " ++ fsStr ++ ", observeTable := " ++ obStr ++ " }"
-
-private def fmtCertArm64Witness (w : Arm64.Arm64ModWitness) : String :=
-  let fsStr := "([" ++ String.intercalate ", " (w.funcs.toList.map fun fw =>
-    let boStr := "([" ++ String.intercalate ", " (fw.blkOffs.toList.map toString) ++ "] : List Nat).toArray"
-    "{ alloc := " ++ fmtCertAllocPlan fw.alloc ++
-    ", entryOff := " ++ toString fw.entryOff ++
-    ", blkOffs := " ++ boStr ++ " }") ++ "] : List Arm64.Arm64FuncWitness).toArray"
-  let obStr := "([" ++ String.intercalate ", " (w.observeTable.toList.map fmtCertObsEntry) ++ "] : List ObserveEntry).toArray"
-  "{ funcs := " ++ fsStr ++ ", observeTable := " ++ obStr ++ " }"
-
-def renderStep2CertLean (mod : SinterModule)
+/-- Check the program once, then replay both allocation and byte witnesses. -/
+def renderStep2CertLean (mod : SinterModule) (source : String)
     (x64Code : ByteArray) (x64Wit : X64.X64ModWitness)
     (armCode : ByteArray) (armWit : Arm64.Arm64ModWitness) : String :=
   let nf := mod.funcs.size
@@ -494,25 +387,28 @@ def renderStep2CertLean (mod : SinterModule)
     "{ name := \"" ++ mod.funcs[fi]!.name ++ "\", codeOff := " ++ toString armWit.funcs[fi]!.entryOff ++ " }") ++ "]"
   "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
   "import Sinter.Bootstrap.EmitWasm\nimport Sinter.Object.Elf64IsaProofs\n\n" ++
-  "set_option autoImplicit false\n" ++
+  "set_option autoImplicit false\nset_option Elab.async false\n" ++
   "set_option maxRecDepth 131072\n" ++
   "set_option maxHeartbeats 16000000\n\n" ++
   "namespace Sinter.Bootstrap.Wasm\n\n" ++
   "open Sinter.Ir Sinter.Backend Sinter.Cert\n" ++
   "open Sinter.Object.Elf64Host Sinter.Object.MachO64Host\n\n" ++
-  "def step2CertifiedModule : SinterModule :=\n  " ++ fmtCertSinterModule mod ++ "\n\n" ++
-  "def step2X64Code : ByteArray :=\n  " ++ fmtCertByteArray x64Code ++ "\n\n" ++
-  "def step2X64Wit : X64.X64ModWitness :=\n  " ++ fmtCertX64Witness x64Wit ++ "\n\n" ++
+  "def step2CertifiedModule : SinterModule :=\n  " ++ source ++ "\n\n" ++
+  "private theorem step2Wf : checkModuleWf step2CertifiedModule = true := by\n" ++
+  "  rw [checkModuleWf_eq_fast]\n  decide +kernel\n\n" ++
+  "def step2X64Code : ByteArray :=\n  " ++ fmtByteArray x64Code ++ "\n\n" ++
+  "def step2X64Wit : X64.X64ModWitness :=\n  " ++ fmtX64Witness x64Wit ++ "\n\n" ++
   "def step2ElfExports : List ElfExport :=\n  " ++ elfExStr ++ "\n\n" ++
   "def step2LinuxSo : ByteArray :=\n  writeHostElf64So step2ElfExports step2X64Code\n\n" ++
-  "def step2Arm64Code : ByteArray :=\n  " ++ fmtCertByteArray armCode ++ "\n\n" ++
-  "def step2Arm64Wit : Arm64.Arm64ModWitness :=\n  " ++ fmtCertArm64Witness armWit ++ "\n\n" ++
+  "def step2Arm64Code : ByteArray :=\n  " ++ fmtByteArray armCode ++ "\n\n" ++
+  "def step2Arm64Wit : Arm64.Arm64ModWitness :=\n  " ++ fmtArm64Witness armWit ++ "\n\n" ++
   "def step2MachOExports : List MachOExport :=\n  " ++ machoExStr ++ "\n\n" ++
   "def step2MacosDylib : ByteArray :=\n  writeHostMachO64Dylib \"@rpath/libsinter_wasm.dylib\" step2MachOExports step2Arm64Code\n\n" ++
   "/-- Concrete Step 2 Wasm+SIMD128+regions x86-64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep2_x64_binary_certified :\n" ++
   "    (checkNativeModuleX64 step2CertifiedModule step2X64Code step2X64Wit &&\n" ++
-  "     decide (step2X64Code.size > 1000)) = true := rfl\n\n" ++
+  "     decide (step2X64Code.size > 1000)) = true := by\n" ++
+  "  rw [← checkNativeModuleX64OfWf_eq _ _ _ step2Wf]\n  decide +kernel\n\n" ++
   "theorem machStep2_x64_so_header_certified :\n" ++
   "    ZellicX86.elfMagic (rdByte step2LinuxSo) = true ∧\n" ++
   "    (ZellicX86.ElfHeader.read (rdByte step2LinuxSo)).type = ZellicX86.ET_DYN ∧\n" ++
@@ -521,7 +417,8 @@ def renderStep2CertLean (mod : SinterModule)
   "/-- Concrete Step 2 Wasm+SIMD128+regions AArch64 machine-code binary certificate verified by `Lean`, `con-ron`, & `nanoda_bin`! -/\n" ++
   "theorem machStep2_arm64_binary_certified :\n" ++
   "    (checkNativeModuleArm64 step2CertifiedModule step2Arm64Code step2Arm64Wit &&\n" ++
-  "     decide (step2Arm64Code.size > 1000)) = true := rfl\n\n" ++
+  "     decide (step2Arm64Code.size > 1000)) = true := by\n" ++
+  "  rw [← checkNativeModuleArm64OfWf_eq _ _ _ step2Wf]\n  decide +kernel\n\n" ++
   "theorem machStep2_arm64_dylib_header_certified :\n" ++
   "    let bs := step2MacosDylib.data.toList\n" ++
   "    rdU32List bs 0 = MH_MAGIC_64 ∧ rdU32List bs 4 = CPU_TYPE_ARM64 ∧ rdU32List bs 12 = MH_DYLIB :=\n" ++
@@ -598,7 +495,9 @@ def main (args : List String) : IO UInt32 := do
     IO.FS.writeBinFile s!"{outDir}/libsinter_wasm.dylib" dylib
     match args with
     | [_, "--emit-cert-lean", certPath] =>
-      IO.FS.writeFile certPath (renderStep2CertLean mod x64Code x64Wit armCode armWit)
+      let some source := Sinter.Bootstrap.WitnessText.fmtModule mod
+        | IO.eprintln "FAIL: certificate IR round trip"; return 1
+      IO.FS.writeFile certPath (renderStep2CertLean mod source x64Code x64Wit armCode armWit)
       IO.println s!"EMITTED concrete Step 2 binary certificate module {certPath}"
     | _ => pure ()
     IO.println s!"EMITTED libsinter_wasm.so ({so.size} B, x64 code {x64Code.size} B, {x64Wit.observeTable.size} ObservePts)"

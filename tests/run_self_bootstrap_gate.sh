@@ -228,6 +228,7 @@ done
 mapfile -t compiler_modules < <(python3 tests/compiler_cone.py Sinter.Bootstrap.SelfHostCompiler)
 cone=(
   "${libraries[@]}"
+  "$p"/Init/{SizeOf,Tactics}.olean
   --private-olean "$p"/Init/Data/Zero.olean
   "$p"/Init/Data/{Array,Nat}/Lemmas.olean
   --private-olean "$p"/Init/Data/List/Scan/Basic.olean
@@ -269,7 +270,7 @@ printf 'compile_bundle=Sinter.Bootstrap.sinterCompileBundleToElf64\ncompile_olea
 bundle "$out/compiler.bundle" "${cone[@]}"
 sha256sum "$out/compiler.bundle"
 # Match the pure compiler, which emits a fresh runtime with the user code.
-compile sinterc_stage1 --fresh-runtime --profile "${cone[@]}"
+compile sinterc_stage1 --fresh-runtime --no-catalog --profile "${cone[@]}"
 stage1=$out/libsinterc_stage1.so
 python3 tests/packed_runtime.py "$stage1"
 for entry in compile_bundle compile_olean compile_kenv; do

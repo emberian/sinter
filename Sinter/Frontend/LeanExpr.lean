@@ -9,7 +9,7 @@ import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.RecordUpdate
 import Sinter.Perceus.Structured
 import Sinter.Perceus.Prune
-import Sinter.Perceus.CprUnbox
+import Sinter.Core.MonadUnbox
 import Sinter.Perceus.Defunc
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
@@ -459,6 +459,8 @@ structure EraseSt where
   /-- Dynamic range operands proved small in this lexical context.
       In a cold version generate only exact nested ranges. -/
   smallBounds : Option (List AnfVar) := some []
+  /-- Lexical (index, ByteArray) pairs for strict range callbacks. -/
+  byteRanges : List (AnfVar × AnfVar) := []
   units : EraseUnits := {}
 
 private def indexWorker (entry : CompiledFnEntry) (t : WorkerIndex) : WorkerIndex :=
@@ -488,8 +490,8 @@ instance : Monad EraseM where
   pure a := ⟨fun s => .ok (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, units⟩) =>
-      (f a).run ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, units⟩
+    | .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
+      (f a).run ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩
     | .error err => .error err⟩
 
 instance : MonadStateOf EraseSt EraseM where
@@ -497,8 +499,8 @@ instance : MonadStateOf EraseSt EraseM where
   set s' := ⟨fun _ => .ok ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, units⟩) =>
-      .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, units⟩)⟩
+    | (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
+      .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩)⟩
 
 instance : MonadExceptOf EraseError EraseM where
   throw err := ⟨fun _ => .error err⟩
@@ -2550,6 +2552,14 @@ private def smallRange : List AnfAtom → AnfAtom → (AnfAtom → EraseM AnfExp
       if acc == .scalar 1 then smallRange xs c k
       else bindRhs (.prim .bitAnd acc c) fun both => smallRange xs both k
 
+private def boundVar? (locals : List LocalBind) (fvars : List (KName × Binding)) :
+    KExpr → Option AnfVar
+  | .bvar i => do
+    let .runtime x ← locals[i]? | none
+    return x.var
+  | .fvar x => (lookupFVarBind fvars x).map (·.var)
+  | _ => none
+
 private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
     (fallible fold : Bool) (it : Iteration) (itemTy stateTy initial f : KExpr) (k : AnfAtom → EraseM AnfExp)
     (optional := false) : EraseM AnfExp := do
@@ -2624,6 +2634,15 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
       | .list _ =>
         loadFields [scanned env itemTy] [element] fun uxs =>
           stepWith (uxs.headD (bindVar env element itemTy))
+      | .range _ hi _ false => do
+        let saved := (← get).byteRanges
+        if let (.const c _,[a]) := hi.getAppFnArgs then
+          if c == .mkStr2 "ByteArray" "size" then
+            if let some v := boundVar? locals fvars a then
+              modify fun s => {s with byteRanges := (index,v) :: saved}
+        let code ← stepWith (bindVar env element itemTy)
+        modify fun s => {s with byteRanges := saved}
+        pure code
       | _ => stepWith (bindVar env element itemTy)
     let body ← match it with
       | .loop => pure step
@@ -2637,6 +2656,23 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
   let invoke := fun start stop stride source => visit initial fun b =>
     unpackState shape false b fun init => do
       let version := build start stop stride source init
+      -- A unit-stride strict traversal of an actual slab cannot outgrow
+      -- its length. Leave one exact loop for join lowering, avoiding the
+      -- older range guard and a duplicate cold copy on this common path.
+      if let .range _ hi _ false := it then
+        if start == .scalar 0 && stride == .scalar 1 &&
+            (headName hi == "Array.size" || headName hi == "ByteArray.size") then
+          return ← version true
+        -- Let the SSA pass choose the representation once for [:n].
+        if start == .scalar 0 && stride == .scalar 1 && (boundVar? locals fvars hi).isSome then
+          let saved ← get
+          let exactLoop ← version false
+          if let .jp j ps body entry := exactLoop then
+            if (Sinter.Core.NatLoopUnswitch.analyze? (← get).layout.index j ps body entry).isSome then
+              return exactLoop
+          -- The old range lowering can still exploit a small bound
+          -- across a nest that the single-header transform declined.
+          set saved
       if let .range .. := it then
         -- Under an outer fallback there is no need to duplicate the
         -- entire nest. Repeated bounds on the hot path are already known.
@@ -3657,7 +3693,13 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       | .const rawNm _ =>
         let nm ← resolveCsimp rawNm
         lowerConstApp fuel locals fvars nm args k
-      | .lam .. =>
+      | .lam name ty body =>
+        -- Substituting a nested application into several uses of a raw
+        -- word makes a chain of bit steps grow exponentially. Share its
+        -- value before lowering the branches of the next step.
+        if let [a@(.app ..)] := args then
+          if (inferRepTy env ty).wide && binderUses 0 body > 1 then
+            return ← lowerExprCps fuel locals fvars (.letE name ty a body) k
         lowerExprCps fuel locals fvars (betaApps head args) k
       | _ =>
         if let .proj .. := head then
@@ -3704,6 +3746,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             return ← lowerExprCps fuel' locals fvars n fun a =>
               number .mod [a,.scalar texts.length.toUInt64] fun i =>
                 joinBranches false k fun next => selectString i next 6 0 texts
+      -- Only bypass dictionary expansion for the standard byte instance
+      -- in its own strict size range. Keep the original panic continuation
+      -- everywhere else, including a read from a different ByteArray.
+      if args.length == 8 && standardByteRead true args[4]! then
+        if let (some a,some i) := (boundVar? locals fvars args[6]!,boundVar? locals fvars args[7]!) then
+          if (← get).byteRanges.contains (i,a) then
+            return ← emitBuiltinCall (.runtime (.bytes .get)) [.var a,.var i] k
     -- A library String has the same packed payload as the process ABI.
     -- Keep the owned buffer through the push, including in loop callbacks.
     | .stringPush =>
@@ -3783,6 +3832,16 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if size == .mkStr2 "Array" "size" && arr == xs && fromZero then
             return ← forInWorker (lowerExprCps fuel') locals fvars false true (.array xs false)
               itemTy stateTy init f k
+    -- The proof-carrying range iterator has one extra erased argument
+    -- between the item and the state. Reuse the same dictionary check.
+    | .forInProof =>
+      if let [m,ty,itemTy,mem,inst,stateTy,xs,init,f@(.lam _ _ (.lam _ _ (.lam ..)))] := args then
+        let dict := KExpr.mkApps (.const (.mkSimple "instForInOfForIn'") []) [m,ty,itemTy,mem,inst]
+        if headName m == "Id" then
+          if let some it@(.range ..) := standardIteration? m dict xs then
+            let step := KExpr.lam .anonymous itemTy (.lam .anonymous (liftBVar 0 1 stateTy)
+              (betaApps (liftBVar 0 2 f) [.bvar 1,.sort .zero,.bvar 0]))
+            return ← forInWorker (lowerExprCps fuel') locals fvars false false it itemTy stateTy init step k
     | .forInForIn =>
       if let [m,_,itemTy,dict,stateTy,xs,init,f] := args then
         let optional := headName m == "Option"
@@ -3856,10 +3915,12 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                          else if ty == "Int16" then .u16OfNat else .u32OfNat
             return ← lowerExprCps fuel' locals fvars x fun a =>
               emitBuiltinCall trunc [a] fun v => bindConstructor cv [v] k
-      if code == .int32ToInt || code == .int64ToInt then
-        let wide := code == .int64ToInt
-        let ty := KName.mkSimple (if wide then "Int64" else "Int32")
-        let sign : UInt64 := if wide then 0x8000000000000000 else 0x80000000
+      if code == .int8ToInt || code == .int16ToInt || code == .int32ToInt || code == .int64ToInt then
+        let (ty,sign) : KName × UInt64 := match code with
+          | .int8ToInt => (.mkSimple "Int8",0x80)
+          | .int16ToInt => (.mkSimple "Int16",0x8000)
+          | .int32ToInt => (.mkSimple "Int32",0x80000000)
+          | _ => (.mkSimple "Int64",0x8000000000000000)
         return ← lowerExprCps fuel' locals fvars x fun a =>
           atomToVar a fun v => bindProjection ty v 0 fun u =>
             widePrim .bitXor u (.scalar sign) fun biased =>
@@ -4329,6 +4390,16 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               (if code == .arrayGetBang && args.length >= 4 then arrayDefault? env elem args[1]! else none)
           else emitBuiltinCall prim atoms kFin
     match code with
+    | .natPred =>
+      if let [a] := args then
+        return ← lowerExprCps fuel' locals fvars a fun x => number .sub [x,.scalar 1] k
+    | .intDecNonneg =>
+      if let [a] := args then
+        return ← lowerExprCps fuel' locals fvars a fun x => number .ile [.scalar 0,x] k
+    | .natPow =>
+      if let [a,b] := args then
+        let visit := lowerExprCps fuel' locals fvars
+        return ← visit a fun x => visit b fun y => natPow x y k
     | .natZero => return ← k (.scalar 0)
     | .natSucc =>
       match args with
@@ -4406,6 +4477,14 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let slots := fieldSlots env cv args
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun atoms =>
             storeArgs slots atoms fun fields => bindConstructor cv fields k
+    -- Both Nat.fold and its tail-recursive replacement visit [0,n)
+    -- in ascending order. The middle argument of the callback is Prop.
+    if s == "Nat.fold" || s == "Nat.foldTR" then
+      if let [ty,n,f@(.lam _ _ (.lam _ _ (.lam ..))),init] := args then
+        let step := KExpr.lam .anonymous (.const (.mkSimple "Nat") [])
+          (.lam .anonymous (liftBVar 0 1 ty)
+            (betaApps (liftBVar 0 2 f) [.bvar 1,.sort .zero,.bvar 0]))
+        return ← lowerNatRecFixpoint fuel' locals fvars ty init step n [] k
     if s == "Nat.rec" || s == "Nat.brecOn" then
       if s == "Nat.rec" && args.length >= 4 then
         let zMinor := args[1]!
@@ -5261,8 +5340,7 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   let (prepared,firstOrder) := if runtimeFuncs.size > runtimeTransferIdx.toNat then
       let plan := Defunc.prepare? opt (exports.map Prod.snd) (max 256 fuel)
       let base := (plan.map Defunc.lower).getD opt
-      let workers := CprUnbox.run base (max 256 fuel)
-      ((CprUnbox.lower? workers).getD base,plan.isSome)
+      (Sinter.Core.MonadUnbox.run base (max 256 fuel),plan.isSome)
     else (opt,false)
   -- Optimize the actual worker ABIs, including the legalized CPR adapters.
   let optimized := Structured.run prepared

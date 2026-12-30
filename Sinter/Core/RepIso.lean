@@ -281,3 +281,45 @@ theorem dispatch {ds : Table} {x y : Nat} (ne : x ≠ y) (ρ : PureEnv) (js : St
   simp [eIf,evalPureAtom,lookup,Ne.symm ne]
 
 end Sinter.Core.RepIso
+
+namespace Sinter.Core.RepIso
+open Perceus
+
+/-- EStateM stores the state on *both* arms. Its tag order is the
+    opposite of Except's. No intermediate product is present on the heap. -/
+def estate {ε σ α : Type} (err : RepIso ε) (state : RepIso σ) (val : RepIso α) :
+    RepIso (EStateM.Result ε σ α) :=
+  (tagged (val.prod state) (err.prod state)
+    (fun p => .ctor 0 [val.box p.1,state.box p.2])
+    (fun p => .ctor 1 [err.box p.1,state.box p.2])).map
+    (Sum.elim (fun p => .ok p.1 p.2) (fun p => .error p.1 p.2))
+    (fun | .ok a s => .inl (a,s) | .error e s => .inr (e,s))
+    (by intro r; cases r <;> rfl)
+
+abbrev stateExcept := except slot (prod slot slot)
+abbrev stateOption := option (prod slot slot)
+abbrev stateResult := estate slot slot slot
+
+theorem state_arms (x s : PureVal) :
+    stateResult.pack (.ok x s) = [.scalar 0,x,s] ∧
+    stateResult.pack (.error x s) = [.scalar 1,x,s] ∧
+    stateExcept.pack (.ok (x,s)) = [.scalar 1,x,s] ∧
+    stateExcept.pack (.error x) = [.scalar 0,x,.scalar 0] ∧
+    stateOption.pack (some (x,s)) = [.scalar 1,x,s] ∧
+    stateOption.pack none = [.scalar 0,.scalar 0,.scalar 0] :=
+  ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+/-- Expand a proved constructor representation inside a payload.
+    The suffix starts after exactly the inserted fields. -/
+def splice {δ : Type} (r : RepIso δ) {β : Type} (before : List β)
+    (fields : List β) (after : List β) : Option (List β) :=
+  if fields.length == r.width then some (before ++ fields ++ after) else none
+
+theorem splice_cancel {δ : Type} (r : RepIso δ) (xs ys : List PureVal) (a : δ) :
+    (r.splice xs (r.pack a) ys).bind (fun vs =>
+      r.unpack ((vs.drop xs.length).take r.width)) = some a := by
+  simp only [splice,r.size,beq_self_eq_true,ite_true,Option.bind_some,List.append_assoc,
+    List.drop_left]
+  rw [← r.size a,List.take_left,r.cancel]
+
+end Sinter.Core.RepIso

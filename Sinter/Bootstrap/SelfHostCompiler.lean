@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
+import Sinter.Object.DebugSym
 import Sinter.Runtime.Allocator
 
 /-! Pure compiler ABI. A successful call returns the complete checked ELF file.

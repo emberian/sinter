@@ -25,6 +25,25 @@ private def fmtByteList (bs : List UInt8) : String :=
 def fmtByteArray (ba : ByteArray) : String :=
   "ByteArray.mk { toList := " ++ fmtByteList ba.data.toList ++ " }"
 
+/-- Quote the structured slots of an already checked module. The kernel
+uses the decode witness carried by ofSlots instead of repeatedly walking
+a nested append of byte literals. Check the complete reconstructed slabs
+before publishing the certificate source. -/
+private def fmtFunc (f : SinterFunc) : Option String := do
+  let slots := (← f.decodeAllSlots).toArray
+  let args := ((List.range (f.argsSlab.size / 2)).map fun i =>
+    Sinter.Ir.Slab.baReadU16LE f.argsSlab (2*i)).toArray
+  let rebuilt := SinterFunc.ofSlots f.name f.arity f.retTy f.regTypes f.blocks slots args
+  guard (Opt.Dce.exactFuncEq f rebuilt)
+  return "SinterFunc.ofSlots " ++ reprStr f.name ++ " " ++ toString f.arity ++
+    " " ++ reprStr f.retTy ++ " " ++ reprStr f.regTypes ++ " " ++ reprStr f.blocks ++
+    " " ++ reprStr slots ++ " " ++ reprStr args
+
+def fmtModule (m : SinterModule) : Option String := do
+  let fs ← m.funcs.toList.mapM fmtFunc
+  return "{ funcs := #[" ++ String.intercalate ", " fs ++ "], entryFunc := " ++
+    toString m.entryFunc.toNat ++ ", rodata := " ++ fmtByteArray m.rodata ++ " }"
+
 private def fmtRegLoc (rl : RegLoc) : String :=
   match rl with
   | .physGpr p  => "RegLoc.physGpr " ++ toString p.toNat

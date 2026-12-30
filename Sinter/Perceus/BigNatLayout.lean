@@ -103,3 +103,65 @@ def index (op : NumOp) : UInt16 := base + (NumOp.all.idxOf op).toUInt16
 def count : Nat := base.toNat + NumOp.all.length
 end NumLayout
 end Sinter.Perceus
+
+namespace Sinter.Perceus
+open Sinter.Runtime.BigNat
+
+/-- The pure interpreter stores an untagged payload. The runtime reserves bit
+    63 for signed arithmetic and bit 0 for the tag. Boxed digits are raw. -/
+inductive NatPayload where
+  | small (x : UInt64)
+  | boxed (ds : Limbs)
+  deriving DecidableEq, Repr
+
+def NatPayload.encode (n : Nat) : NatPayload :=
+  if n < limit then .small n.toUInt64 else .boxed (digits n)
+
+def NatPayload.decode : NatPayload → Nat
+  | .small x => x.toNat
+  | .boxed ds => toNat ds
+
+theorem NatPayload.roundtrip (n : Nat) : (encode n).decode = n := by
+  unfold encode
+  split
+  · rw [decode, Nat.toUInt64_eq, UInt64.toNat_ofNat']
+    unfold limit at *
+    omega
+  · exact toNat_digits n
+
+/-- Exact operations share the numeric ABI. The pure model uses the proved
+    carry, borrow and product chains, independently of machine word primops. -/
+inductive NatArith where
+  | add | sub | mul
+  deriving DecidableEq, Repr, Inhabited
+
+def NatArith.numOp : NatArith → NumOp
+  | .add => .add
+  | .sub => .sub
+  | .mul => .mul
+
+def NatArith.compute (op : NatArith) (a b : Nat) : Nat :=
+  match op with
+  | .add => a + b
+  | .sub => a - b
+  | .mul => a * b
+
+def NatArith.limbs (op : NatArith) (a b : Nat) : Limbs :=
+  match op with
+  | .add => Runtime.BigNat.add (digits a) (digits b)
+  | .sub => Runtime.BigNat.sub (digits a) (digits b)
+  | .mul => Runtime.BigNat.mul (digits a) (digits b)
+
+theorem NatArith.correct (op : NatArith) (a b : Nat) :
+    toNat (op.limbs a b) = op.compute a b := by
+  cases op <;> simp [limbs, compute, toNat_add, toNat_sub, toNat_mul, toNat_digits]
+
+/-- #tooth. Killing the carry or truncating to a word changes the answer. -/
+theorem tooth_nat_carry :
+    NatArith.add.limbs (2^63) (2^63) = [0,1] ∧
+    NatPayload.encode (2^63 + 2^63) = .boxed [0,1] ∧
+    toNat [0] ≠ 2^63 + 2^63 ∧
+    NatArith.mul.limbs (2^64+1) (2^64+1) = [1,2,1] ∧
+    toNat [1,2] ≠ (2^64+1)*(2^64+1) := by decide +kernel
+
+end Sinter.Perceus

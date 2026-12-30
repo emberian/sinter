@@ -57,10 +57,21 @@ target sinter_usage.o pkg : FilePath := do
   buildO (pkg.buildDir / "c" / "sinter_usage.o") deps #[] #["-std=c23", "-O2", "-fPIC"]
     ((← getLeanSysroot) / "bin" / "leanc") getLeanTrace
 
+target sinter_leaf.o pkg : FilePath := do
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_leaf.c")
+  buildO (pkg.buildDir / "c" / "sinter_leaf.o") src #[] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
+
+target sinter_worker.o pkg : FilePath := do
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_worker.c")
+  let graph ← inputTextFile (pkg.dir / "host" / "sinter_graph.h")
+  let deps := src.zipWith (fun path _ => path) graph
+  let inc := (← getLeanSysroot) / "include"
+  buildO (pkg.buildDir / "c" / "sinter_worker.o") deps #["-I", inc.toString] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
+
 @[default_target]
 lean_exe «sinterc» where
   root := `Sinter.Cli
-  moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o] else #[]
+  moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o] else #[]
   moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
 
 lean_exe «sinter-emit-tables» where

@@ -9,9 +9,13 @@ static const char usage[] = {
     0
 };
 
+extern int sinter_worker(int, char **);
+extern int sinter_run_leaf(const char *hex);
 extern int __real_main(int argc, char **argv);
 
 int __wrap_main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "decide-worker")) return sinter_worker(argc, argv);
+    if (argc == 3 && !strcmp(argv[1], "--sinter-bool-leaf")) return sinter_run_leaf(argv[2]);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
         return puts(usage) < 0;
     }

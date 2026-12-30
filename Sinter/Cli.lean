@@ -1,7 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.BatchArgs
 import Sinter.Foundry.NativeReport
+import Sinter.Daemon.LiveDeltaServer
 import Sinter.Lift
+import Sinter.Foundry.CrcCode
+import Sinter.Foundry.Wasm
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
 import Sinter.Frontend.OleanLower
@@ -10,6 +13,8 @@ import Sinter.Backend.WasmEmit
 import Sinter.Backend.DeclCache
 import Sinter.Runtime.Allocator
 import Sinter.Cert.ResidentReplay
+import Sinter.Cert.SinterDecide
+import Sinter.Frontend.DecisionGraph
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.DarwinPort
@@ -97,6 +102,7 @@ private structure CliOpts where
   units : Option (IO.Ref DeclCache.Store × LibraryUnits) := none
   cache : Option DeclCache.Job := none
   freshRuntime : Bool := false
+  noCsimp : Bool := false
   incremental : Bool := false
   mode       : String := ""
   inputs     : List String := []
@@ -170,6 +176,9 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--lib-list" :: path :: rest, opts =>
     parseArgs rest { opts with catalog := { opts.catalog with libList := some path } }
   | "--incremental" :: rest, opts => parseArgs rest { opts with incremental := true }
+  | "--no-csimp" :: rest, opts =>
+    if opts.mode == "compile-olean" then parseArgs rest {opts with noCsimp := true}
+    else .error "--no-csimp requires compile-olean"
   | "--fresh-runtime" :: rest, opts => parseArgs rest { opts with freshRuntime := true }
   | "--help" :: _, _ | "-h" :: _, _ => .error "HELP"
   | "--private-olean" :: path :: rest, opts =>
@@ -220,7 +229,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--machkenv" :: path :: rest, opts =>
     parseArgs rest { opts with mode := "compile-machkenv", inputs := path :: opts.inputs }
   | "--wasm" :: rest, opts =>
-    if opts.mode == "compile-olean" then parseArgs rest { opts with wasm := true }
+    if opts.mode == "compile-olean" || opts.mode == "specialize-dsl" then parseArgs rest { opts with wasm := true }
     else if opts.mode.isEmpty then
       match rest with
       | path :: tail => parseArgs tail { opts with mode := "compile-wasm", inputs := path :: opts.inputs }
@@ -573,6 +582,44 @@ private def writeWasm (opts : CliOpts) (wm : Option WasmModule) : IO UInt32 := d
   IO.FS.writeBinFile path bytes
   unless opts.quiet do IO.println s!"WASM {path} ({bytes.size} B, {m.funcs.length} functions, zero imports)"
   return 0
+
+private def dslOptions : List String → Bool
+  | [] => true
+  | ["--wasm", "-o", _] | ["-o", _, "--wasm"] => true
+  | key :: v :: rest =>
+    ["--out-dir","--target","--name"].contains key && !v.isEmpty && !v.startsWith "--" &&
+      !rest.contains key && !rest.contains "--wasm" && dslOptions rest
+  | _ => false
+
+/-- Closed foundry guests use the untagged scalar ABI. No runtime
+slice or Wasm memory is needed by either one. -/
+private def specializeDsl (guest : String) (args : List String) : IO UInt32 := do
+  let some fn := (match guest with
+    | "crc64" => some Foundry.Crc.fn
+    | "horner4" => some Foundry.Tensor.fn
+    | _ => none) | IO.eprintln s!"sinterc: unknown foundry guest {guest}"; return 2
+  let .ok opts := parseArgs args {mode := "specialize-dsl",libStem := guest}
+    | IO.eprintln "sinterc: invalid specialize-dsl arguments"; return 2
+  unless dslOptions args do
+    IO.eprintln "sinterc: expected specialize-dsl <crc64|horner4> [--out-dir DIR] [--target TARGET] or --wasm -o FILE"
+    return 2
+  let m := Foundry.single fn
+  let exports := [(guest,0)]
+  if opts.wasm then return ← writeWasm opts (Foundry.wasm fn)
+  let target := opts.target.getD .all
+  if guest == "crc64" && target != .arm64 then
+    let code := Foundry.Crc.text
+    let some image := DebugSym.hostElf [⟨guest,0,code.size⟩] code #[(guest,0,code.size.toUInt64)]
+      | IO.eprintln "sinterc: invalid foundry text layout"; return 1
+    unless checkStandaloneHostElf64 image do
+      IO.eprintln "sinterc: invalid foundry ELF"; return 1
+    IO.FS.createDirAll opts.outDir
+    let path := s!"{opts.outDir}/lib{opts.libStem}.so"
+    IO.FS.writeBinFile path image
+    IO.println s!"CERTIFIED {path} (x86-64 code {code.size} B, Crc.native_refines)"
+    if target == .x86_64 then return 0
+    return ← emitNativeModule (.inl m) exports opts.outDir opts.libStem {opts with target := some .arm64}
+  emitNativeModule (.inl m) exports opts.outDir opts.libStem opts
 
 private def optimizeWasm (opts : CliOpts) (input : ByteArray) : IO UInt32 := do
   let some src := parseWasmBinary input | do
@@ -1206,7 +1253,7 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         if let .error err := result then IO.eprintln s!"sinterc: failed to decode input cone: {err}"
         return 1
       let decoded ← phaseTime opts "decodeOlean" start
-      let units ← if opts.freshRuntime || opts.incremental || opts.pluginMode || opts.wasm ||
+      let units ← if opts.noCsimp || opts.freshRuntime || opts.incremental || opts.pluginMode || opts.wasm ||
           opts.noRuntime || opts.catalog.enabled == some false then pure none else
         cone.units.mapM fun u => do
           let ref ← match store with
@@ -1214,7 +1261,9 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
             | none => IO.mkRef {}
           pure (ref,u)
       opts := {opts with units}
-      let merged := cone.kenv
+      -- Compile original bodies. Never install a rule whose witness was
+      -- not verified, and keep the ordinary CLI strict by default.
+      let merged := if opts.noCsimp then {cone.kenv with csimpRules := []} else cone.kenv
       for path in opts.inputs do
         if isToolchain path then continue
         let input ← cursorInput path (opts.privateInputs.contains path)
@@ -1306,10 +1355,173 @@ private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
     stdout.flush
   return if failed then 1 else 0
 
+private def hexLeaf (xs : List UInt8) : String :=
+  let digit := fun n : Nat => Char.ofNat (if n < 10 then 48+n else 87+n)
+  String.ofList (xs.flatMap fun x => [digit (x.toNat/16),digit (x.toNat%16)])
+
+/-- Keep the host ABI out of the logical environment. The child has no
+    authority to choose an answer different from the replayed bytes. -/
+private def runDecision (env : KEnv) (goal : KName) : IO Bool := do
+  let c ← match checkConePure env goal with
+    | .ok c => pure c
+    | .error err => throw (IO.userError (describeFailure err))
+  let some art := sinterCompileDecide c | throw (IO.userError "unsupported reduction or invalid leaf")
+  let some tag := BoolLeaf.execute art.code [] | throw (IO.userError "leaf replay failed")
+  unless System.Platform.isLinux do throw (IO.userError "requires Linux x86-64")
+  let r ← IO.Process.output {
+    cmd := (← IO.appPath).toString
+    args := #["--sinter-bool-leaf",hexLeaf art.code]}
+  unless r.exitCode == 0 && r.stdout == s!"{tag}\n" && (tag == 1 || tag == 3) do
+    throw (IO.userError "isolated result disagrees with the certificate")
+  return tag == 3
+
+private def decideCli (args : List String) : IO UInt32 := do
+  let inputs := args.takeWhile (!·.startsWith "--")
+  let ("--entry" :: name :: tail) := args.drop inputs.length | return 2
+  if inputs.isEmpty || name.isEmpty || name.startsWith "--" then return 2
+  let expected ← match tail with
+    | [] => pure none
+    | ["--expected","true"] => pure (some true)
+    | ["--expected","false"] => pure (some false)
+    | _ => return 2
+  try
+    let goal := (parseEntrySpec name).2
+    let cone ← compileCone (← IO.mkRef {}) {enabled := some false} inputs [] [goal] #[]
+    -- Operational.implementedBy and partial implementations never enter this path.
+    let b ← runDecision cone.kenv goal
+    IO.println s!"{name} = {b} (tag {tagBool b})"
+    if expected.any (· != b) then
+      IO.eprintln "sinterc decide: unexpected result"
+      return 1
+    return 0
+  catch e =>
+    IO.eprintln s!"sinterc decide: {e}"
+    return 1
+
+/-- Only immutable, admitted dependencies persist. The synthetic entry is
+    replaced on every request. The host never deserializes executable code. -/
+private structure DecisionSession where
+  decls : List KDecl
+  store : IO.Ref DeclCache.Store
+  plan : Dictionary.UnitPlan := {}
+  unary : Option (KName × ByteArray × Nat) := none
+  graph : Option InternTable := none
+
+private inductive DecisionImage where
+  | ssa (bytes : ByteArray) (pc arg : Nat)
+  | graph (rows : Array DecisionGraph.Row) (root : DecisionGraph.Term)
+
+/-- Compile an application of a monomorphic Nat predicate as a call to
+    its actual entry. Only raw Nat literals fitting Sinter's tagged ABI
+    qualify. No dictionary, type index or Decidable instance is discarded. -/
+private def unaryDecision? (env : KEnv) (e : KExpr) : Option (KName × Nat) := do
+  let .app (.const f []) (.lit (.natVal n)) := e | none
+  let some (.defn _ [] (.forallE _ a b) (.lam ..) none) := env.findDecl? f | none
+  guard (a == .const (.mkSimple "Nat") [] && b == ConePure.boolTy && n < 2^62)
+  return (f,2*n+1)
+
+/-- Use the same indexed LeanExpr pipeline as compile-olean. With no
+    operational metadata and partial compilation disabled, the view
+    contains only kernel bodies. Keep erasure and RC rows in memory. -/
+private def lowerDecision (env : KEnv) (entry : KName) (plan : Dictionary.UnitPlan)
+    (trace : Bool) : IO (ExecutableArtifact × Dictionary.UnitPlan) := do
+  match hi : Dictionary.compilerInputs env false true {} with
+  | .error e => throw (IO.userError (describeFailure e))
+  | .ok (view,ops,rules) =>
+    match he : eraseRecording plan.begin view [("decision",entry)] 4096
+        (runtimeFuncs.size > Sinter.Perceus.runtimeTransferIdx.toNat) false ops rules false false with
+    | .error e => throw (IO.userError (describeFailure e))
+    | .ok (anf,names,used,record) =>
+      if used then throw (IO.userError "partial worker")
+      let optimized := Specialize.optimizeEntries anf names
+      let (artifact,lower) := lowerUnits plan.lower plan.keep optimized.1 optimized.2 used runtimeFuncs 4096
+      have origin := (indexedResult (plan := plan) (rt := runtimeFuncs) hi he).1
+      if trace then IO.eprintln s!"sinter: erased_hits={record.hits} rc_hits={lower.rcHits} ssa_hits={lower.ssaHits}"
+      return (artifact,{plan with rows := record.produced, origin, lower})
+
+private def decisionImage (session : DecisionSession) (env : KEnv) (goal : KName)
+    (body : KExpr) (trace : Bool) : IO (DecisionSession × ByteArray × Nat × Nat) := do
+  let start ← IO.monoNanosNow
+  let cone ← IO.ofExcept ((checkConePure env goal).mapError describeFailure)
+  -- These intrinsics have scheduler or mutable-memory semantics in
+  -- standalone programs. They are not kernel arithmetic primitives.
+  for n in cone.visited do
+    if DecisionGraph.forbidden n then throw (IO.userError s!"non-kernel operation {n}")
+  let (entryName,arg) := (unaryDecision? env body).getD (goal,0)
+  if arg != 0 then
+    if let some (f,code,pc) := session.unary then
+      if f == entryName then
+        if trace then IO.eprintln s!"sinter: cached entry={f}"
+        return (session,code,pc,arg)
+  let checked ← IO.monoNanosNow
+  let (artifact,plan) ← lowerDecision env entryName session.plan trace
+  let lowered ← IO.monoNanosNow
+  let [(_,idx)] := artifact.exports | throw (IO.userError "missing decision")
+  let some slice := linkFastRuntime [] artifact.ssa | throw (IO.userError "runtime link")
+  let some entry := slice.relocate? idx | throw (IO.userError "missing entry")
+  let (middle,result) ← ResidentMiddle.run (← session.store.get).middle slice.rtCount slice.ir plan.keep
+  session.store.modify fun s => {s with middle}
+  let mod := result.val
+  unless mod.funcs[entry]?.any (·.arity == (if arg == 0 then 0 else 1)) && sameRuntime mod slice do
+    throw (IO.userError "invalid decision ABI")
+  -- Empty library manifest selects DeclCache's exact SSA lookup. No disk
+  -- reads or writes. Every relocation is checked against this call table.
+  let job : DeclCache.Job := ⟨session.store,⟨"",{},none⟩,artifact.summaries.toArray,trace,true,1⟩
+  let some seed := runtimeCache.x64 slice false | throw (IO.userError "runtime templates")
+  let some (code,w) ← DeclCache.x64 job mod false seed | do
+    if trace then reportRejected mod
+    throw (IO.userError "native emission")
+  unless checkNativeModuleX64 mod code w do throw (IO.userError "native replay")
+  let some fn := w.funcs[entry]? | throw (IO.userError "entry layout")
+  let unary := if arg == 0 then session.unary else some (entryName,code,fn.entryOff)
+  if trace then IO.eprintln s!"sinter: check_us={(checked-start)/1000} lower_us={(lowered-checked)/1000} emit_us={((← IO.monoNanosNow)-lowered)/1000} bytes={code.size}"
+  return ({session with plan,unary},code,fn.entryOff,arg)
+
+/-- Linux host entry. The host owns the socket and executable mapping.
+    A refusal invalidates the connection on both sides. -/
+@[export sinter_compile_decision]
+private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (trace : Bool) :
+    IO (Option (DecisionSession × DecisionImage)) := do
+  try
+    let start ← IO.monoNanosNow
+    let delta ← IO.ofExcept (decodeKEnvBin bytes)
+    let root@(.defn goal [] _ body none) :: more := delta.decls | return none
+    let compact := goal == .mkSimple "_sinterKernelGraph"
+    unless (compact || goal == .mkSimple "_sinterKernelGoal") && delta.csimpRules.isEmpty do return none
+    let prev ← match old with
+      | some s => pure s
+      | none => pure ({decls := [], store := ← IO.mkRef {}} : DecisionSession)
+    unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
+    if compact || prev.graph.isSome || DecisionGraph.useGraph more body then
+      let decoded ← IO.monoNanosNow
+      let (symbols,rows,entry) ← IO.ofExcept (DecisionGraph.prepare (prev.graph.getD {})
+        (if prev.graph.isSome then more else more ++ prev.decls) body)
+      if trace then IO.eprintln s!"sinter: graph rows={rows.size} decode_us={(decoded-start)/1000} prepare_us={((← IO.monoNanosNow)-decoded)/1000}"
+      return some ({prev with decls := [], graph := some symbols}, .graph rows entry)
+    let decls := more ++ prev.decls
+    let mut session := prev
+    unless more.isEmpty do
+      -- New names may affect optional lookups. Invalidate source caches,
+      -- retaining only stencils checked by full SSA equality.
+      let symbols := (decls.flatMap CicErasureSim.declaredNames).foldl
+        (fun (st : InternTable) n => (st.intern n).2) {}
+      session := {decls, store := prev.store, plan := {symbols,keep := fun _ => true}}
+    let env : KEnv := ⟨root :: decls,[]⟩
+    let (next,code,pc,arg) ← decisionImage session env goal body trace
+    return some (next,.ssa code pc arg)
+  catch e =>
+    if trace then IO.eprintln s!"sinter: declined {e}"
+    return none
+
 def runCli (args : List String) : IO UInt32 := do
   match args with
+  | "decide" :: rest => decideCli rest
+  | ["decide-worker"] => return 2 -- Linux host entry is in host/sinter_worker.c
   | "lift" :: rest => Sinter.Lift.run rest
   | "decompile" :: rest => Sinter.Lift.run rest true
+  | ["specialize-dsl", "--help"] => do IO.println usageText; return 0
+  | "specialize-dsl" :: guest :: rest => specializeDsl guest rest
+  | "daemon" :: rest => Sinter.Daemon.run rest
   | ["batch", "--stdin"] => runBatch (← IO.getStdin)
   | ["batch", path] =>
     IO.FS.withFile path .read fun h => runBatch (IO.FS.Stream.ofHandle h)

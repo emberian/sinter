@@ -99,6 +99,8 @@ compile tests/standalone/PackedStrings "${init[@]}"
 compare 0 '' '🌲λ🌲λ水🌲λ' 'aaabaaaab' 'a,β,,c,' ',,,' '🌲'
 compare 0 '  λ🌲 ' $'\t水\n\r' '    ' 'λ🌲水' 'a🌲β' '🌲λ'
 compare 0 0 -1 18446744073709551617 -123456789012345678901234567890
+compile tests/standalone/IntExact "${init[@]}"
+compare 0 0 1 -1 137 -137 1267650600228229401496703205376 -1267650600228229401496703205376
 compile tests/standalone/Cells
 compare 0
 compare 0 '' 'a b' '❄' d e f

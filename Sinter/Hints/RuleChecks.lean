@@ -105,16 +105,16 @@ theorem tooth_repeat :
     let e := KExpr.app (.app (.const (.mkStr2 "Nat" "add") []) x) (.bvar 1)
     inferBindings {} p e = .error (.repeatedSlot 0) := rfl
 
-/-- #tooth. Prop-level multiplication by zero can drop a failing strict
-argument. The schema must not be accepted on the strength of Eq alone. -/
+/-- #tooth. The old overflow counterexample now computes exactly. The syntactic
+rule checker still requires an admissible schema. -/
 theorem tooth_overflow :
     let mul := KName.mkStr2 "Nat" "mul"
     let overflow := KExpr.app (.const (.mkStr2 "Nat" "succ") []) (.lit (.natVal (2^64-1)))
     let zero := KExpr.lit (.natVal 0)
     let lhs := Pat.app (.app (.atom (.const mul [])) (.slot 0)) (.atom zero)
     (law? {} ⟨mul, lhs, .atom zero⟩).isNone = true ∧
-    evalCic 16 {} [] (lhs.inst [] (fun _ => overflow)) = none ∧
-    evalCic 16 {} [] zero = some (.scalar 0) := ⟨rfl,rfl,rfl⟩
+    evalCic 16 {} [] (lhs.inst [] (fun _ => overflow)) = some (.nat 0) ∧
+    evalCic 16 {} [] zero = some (.nat 0) := ⟨rfl,rfl,rfl⟩
 
 /-- #tooth. The forbidden dependency is hidden in the type of a
 record named by a projection, outside the ordinary constant spine. -/

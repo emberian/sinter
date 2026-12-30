@@ -29,15 +29,14 @@ inductive EraseError where
   | deltaDepth
   deriving Repr, DecidableEq
 
-/-- Nat operations fail outside the representable range. Word operations wrap. -/
+/-- Word operations wrap. Natural arithmetic has its own sort. -/
 inductive Op where
-  | add | sub | mul | bitAnd | bitOr | bitXor | shl | lshr | natAdd | natSub | natMul
+  | add | sub | mul | bitAnd | bitOr | bitXor | shl | lshr
   deriving Repr, DecidableEq
 
-def bounded (n : Nat) : Option UInt64 :=
-  if n < 2^64 then some n.toUInt64 else none
+def compute := NatArith.compute
 
-def compute (op : Op) (x y : UInt64) : Option UInt64 :=
+def computeWord (op : Op) (x y : UInt64) : Option UInt64 :=
   match op with
   | .add => some (x + y)
   | .sub => some (x - y)
@@ -47,9 +46,6 @@ def compute (op : Op) (x y : UInt64) : Option UInt64 :=
   | .bitXor => some (x ^^^ y)
   | .shl => some (x <<< y)
   | .lshr => some (x >>> y)
-  | .natAdd => bounded (x.toNat + y.toNat)
-  | .natSub => some (if x < y then 0 else x - y)
-  | .natMul => bounded (x.toNat * y.toNat)
 
 /-- Source syntax after resolving names, annotating binder relevance and exposing
 the reduction rules of constants. A delta step enters a closed definition.
@@ -57,12 +53,16 @@ The indices on pack and split refer to the local de Bruijn substitution. -/
 inductive Term where
   | var (i : Nat)
   | word (n : UInt64)
+  | nat (n : Nat)
   | erased
   | delta (body : Term)
   | lam (zero : Bool) (body : Term)
   | app (zero : Bool) (fn arg : Term)
   | prim (op : Op)
-  | natLoop (index : UInt64)
+  | natPrim (op : NatArith)
+  | natBeq
+  | natLow
+  | natLoop (index : Nat)
   | natCases
   | pack (tag : UInt16) (params : Nat) (fields : List Nat)
   | proj (i : Nat) (obj : Term)
@@ -74,6 +74,7 @@ inductive Term where
 
 inductive CicVal where
   | scalar (n : UInt64)
+  | nat (n : Nat)
   | erasedTypeOrProp
   | indCtor (tag : UInt16) (erasedParams : Nat) (fields : List CicVal)
   | quotMk (a : CicVal)
@@ -93,6 +94,7 @@ def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
     match t with
     | .var i => ρ[i]?
     | .word n => some (.scalar n)
+    | .nat n => some (.nat n)
     | .erased => some .erasedTypeOrProp
     | .delta b => reduce k [] b
     | .lam z b => some (.closure z b ρ)
@@ -101,24 +103,35 @@ def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
       if w != z then none else
         let v ← if z then some CicVal.erasedTypeOrProp else reduce k ρ a
         reduce k (v :: σ) b
+    | .natPrim op => do
+      let .nat x ← ρ[1]? | none
+      let .nat y ← ρ[0]? | none
+      return .nat (compute op x y)
+    | .natBeq => do
+      let .nat x ← ρ[1]? | none
+      let .nat y ← ρ[0]? | none
+      return .indCtor (if x = y then 1 else 0) 0 []
+    | .natLow => do
+      let .nat x ← ρ[0]? | none
+      return .scalar x.toUInt64
     | .natLoop i =>
       match ρ[0]?, ρ[1]?, ρ[2]? with
-      | some (CicVal.scalar n), some f, some z =>
+      | some (CicVal.nat n), some f, some z =>
         if n = 0 then some z else
         do
-          let acc ← reduce k [f,.scalar i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2))
-          reduce k [.scalar (n-1), f, acc] (.natLoop (i+1))
+          let acc ← reduce k [f,.nat i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2))
+          reduce k [.nat (n-1), f, acc] (.natLoop (i+1))
       | _, _, _ => none
     | .natCases =>
       match ρ[2]?, ρ[1]?, ρ[0]? with
-      | some (CicVal.scalar n), some z, some s =>
+      | some (CicVal.nat n), some z, some s =>
         if n = 0 then some z else
-        reduce k [s] (.app false (.var 0) (.word (n-1)))
+        reduce k [s] (.app false (.var 0) (.nat (n-1)))
       | _, _, _ => none
     | .prim op => do
       let .scalar x ← ρ[1]? | none
       let .scalar y ← ρ[0]? | none
-      return .scalar (← compute op x y)
+      return .scalar (← computeWord op x y)
     | .pack tag np fs => (gather ρ fs).map (.indCtor tag np)
     | .proj i obj => do
       let .indCtor _ _ vs ← reduce k ρ obj | none
@@ -160,14 +173,13 @@ def finish (rhs : AnfRhs) : AnfExp := .letVal 3 rhs (.ret (.var 3))
 
 def arith (op : Op) (x y : AnfAtom) : AnfExp :=
   match op with
-  | .add | .natAdd => finish (.prim .add x y)
-  | .mul | .natMul => finish (.prim .mul x y)
+  | .add => finish (.prim .add x y)
+  | .mul => finish (.prim .mul x y)
   | .bitAnd => finish (.prim .bitAnd x y)
   | .bitOr => finish (.prim .bitOr x y)
   | .bitXor => finish (.prim .bitXor x y)
   | .shl => finish (.prim .shl x y)
   | .lshr => finish (.prim .lshr x y)
-  | .natSub => finish (.prim .sub x y)
   | .sub =>
     .letVal 0 (.prim .bitXor y (.scalar (-1)))
       (.letVal 1 (.prim .add (.var 0) (.scalar 1)) (finish (.prim .add x (.var 1))))
@@ -195,6 +207,10 @@ def branchBody (Γ : Mask) (i : Nat) (tag : UInt16) (ar left right : Nat) : AnfE
 def emit (Γ : Mask) (k : Nat) : Term → Table
   | .var i => [worker k Γ (.ret (slot Γ i))]
   | .word n => [worker k Γ (.ret (.scalar n))]
+  | .nat n => [worker k Γ (finish (.runtimeCall (.natLiteral n) []))]
+  | .natPrim op => [worker k Γ (finish (.runtimeCall (.exactNat op) [slot Γ 1,slot Γ 0]))]
+  | .natBeq => [worker k Γ (finish (.runtimeCall .natEq [slot Γ 1,slot Γ 0]))]
+  | .natLow => [worker k Γ (finish (.runtimeCall .natLow [slot Γ 0]))]
   | .erased => [worker k Γ (.ret (.scalar erasedScalarWord))]
   | .delta b => worker k Γ (.tailCall (k+1) []) :: emit [] (k+1) b
   | .lam z b =>
@@ -205,12 +221,13 @@ def emit (Γ : Mask) (k : Nat) : Term → Table
     let r := k+1+l.length
     worker k Γ (callBody Γ z (k+1) r) :: (l ++ if z then [] else emit Γ r a)
   | .natLoop i =>
-    [worker k Γ (ScalarIter.start (slot Γ 0) (slot Γ 1) (slot Γ 2) (.scalar i)) 4]
+    [worker k Γ (.letVal 3 (.runtimeCall (.natLiteral i) [])
+      (NatIter.start (slot Γ 0) (slot Γ 1) (slot Γ 2) (.var 3))) 5]
   | .natCases =>
-    [worker k Γ (.ifScalar (slot Γ 2)
-      (.letVal 0 (.prim .sub64 (slot Γ 2) (.scalar 1))
-        (finish (.applyN (slot Γ 0) [.var 0])))
-      (.ret (slot Γ 1)))]
+    [worker k Γ (.letVal 1 (.runtimeCall .natEq [slot Γ 2,.scalar 0])
+      (.ifScalar (.var 1) (.ret (slot Γ 1))
+        (.letVal 0 (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1])
+          (finish (.applyN (slot Γ 0) [.var 0])))))]
   | .prim op => [worker k Γ (arith op (slot Γ 1) (slot Γ 0))]
   | .pack tag _ fs => [worker k Γ (makeCtor tag (fs.map (slot Γ)))]
   | .proj i obj =>
@@ -232,6 +249,7 @@ mutual
 /-- Closures are tied to their actual code address and captured substitution.
 The quotient case forgets exactly one wrapper. -/
 inductive Related (ds : Table) : CicVal → PureVal → Prop where
+  | nat (n) : Related ds (.nat n) (.nat n)
   | scalar (n) : Related ds (.scalar n) (.scalar n)
   | erased : Related ds .erasedTypeOrProp (.scalar erasedScalarWord)
   | enum (tag np) : Related ds (.indCtor tag np []) (.scalar tag.toUInt64)
@@ -457,7 +475,7 @@ private theorem u64_lshr_and63 (x y : UInt64) : x >>> (y &&& 63) = x >>> y := by
 theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
     (hx : evalPureAtom e (slot Γ 1) = some (.scalar x))
     (hy : evalPureAtom e (slot Γ 0) = some (.scalar y))
-    (hc : compute op x y = some w) :
+    (hc : computeWord op x y = some w) :
     evalPureExp (n+4) ds e [] (arith op (slot Γ 1) (slot Γ 0)) = some (.scalar w) := by
   cases op with
   | sub =>
@@ -475,14 +493,7 @@ theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
     simp only [evalPureRhs, e', slot_bind (by decide : 1 < 4),
       slot_bind (by decide : 0 < 4), hx]
     rw [← wrap_sub]; rfl
-  | natAdd | natMul =>
-    simp only [compute, bounded] at hc
-    split at hc <;> try contradiction
-    cases hc
-    apply finish_eval
-    simp [evalPureRhs, hx, hy, evalAnfPrim, Nat.toUInt64, UInt64.ofNat_add,
-      UInt64.ofNat_mul]
-  | add | mul | bitAnd | bitOr | bitXor | shl | lshr | natSub =>
+  | add | mul | bitAnd | bitOr | bitXor | shl | lshr =>
     cases hc
     apply finish_eval
     simp [evalPureRhs, hx, hy, evalAnfPrim, u64_shl_and63, u64_lshr_and63]
@@ -600,7 +611,7 @@ theorem app_inv {z : Bool} {f a : Term}
 
 theorem prim_inv {op : Op} (ev : reduce (k+1) ρ (.prim op) = some v) :
     ∃ x y w, ρ[1]? = some (.scalar x) ∧ ρ[0]? = some (.scalar y) ∧
-      compute op x y = some w ∧ v = .scalar w := by
+      computeWord op x y = some w ∧ v = .scalar w := by
   rw [reduce] at ev
   cases h : ρ[1]? with
   | none => simp [h] at ev
@@ -612,7 +623,7 @@ theorem prim_inv {op : Op} (ev : reduce (k+1) ρ (.prim op) = some v) :
       | some b =>
         cases b with
         | scalar y =>
-          cases hw : compute op x y with
+          cases hw : computeWord op x y with
           | none => simp [h, h', hw] at ev
           | some w => exact ⟨x, y, w, rfl, rfl, hw, by simpa [h, h', hw] using ev.symm⟩
         | _ => simp [h, h'] at ev
@@ -651,11 +662,11 @@ theorem rep_inv {q : Term} (ev : reduce (k+1) ρ (.rep q) = some v) :
 
 /-- The motive is erased. The other slots are the trip count, the curried
     step closure and the running accumulator, in that order. -/
-theorem loop_inv {i : UInt64} (h : reduce (k+1) ρ (.natLoop i) = some v) :
-    ∃ n f z, ρ[0]? = some (.scalar n) ∧ ρ[1]? = some f ∧ ρ[2]? = some z ∧
+theorem loop_inv {i : Nat} (h : reduce (k+1) ρ (.natLoop i) = some v) :
+    ∃ n f z, ρ[0]? = some (.nat n) ∧ ρ[1]? = some f ∧ ρ[2]? = some z ∧
       ((n = 0 ∧ z = v) ∨ (n ≠ 0 ∧ ∃ acc,
-        reduce k [f,.scalar i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2)) = some acc ∧
-        reduce k [.scalar (n-1),f,acc] (.natLoop (i+1)) = some v)) := by
+        reduce k [f,.nat i,z] (.app false (.app false (.var 0) (.var 1)) (.var 2)) = some acc ∧
+        reduce k [.nat (n-1),f,acc] (.natLoop (i+1)) = some v)) := by
   rw [reduce] at h
   split at h <;> try contradiction
   rename_i n f z hn hf hz
@@ -669,16 +680,16 @@ theorem loop_inv {i : UInt64} (h : reduce (k+1) ρ (.natLoop i) = some v) :
 private def Simulates (ds : Table) (fuel : Nat) :=
   ∀ {n k : Nat} {t : Term} {v : CicVal} {Γ : Mask} {ρ : List CicVal} {vs : List PureVal},
     reduce fuel ρ t = some v → Frame ds Γ ρ vs → Located ds k (emit Γ k t) →
-    6 * fuel ≤ n → ∃ p, Related ds v p ∧ enter n ds k vs = some p
+    8 * fuel ≤ n → ∃ p, Related ds v p ∧ enter n ds k vs = some p
 
-private theorem loop_sim {fuel steps : Nat} {i : UInt64} (e : PureEnv)
+private theorem loop_sim {fuel steps i : Nat} (e : PureEnv)
     (outer : ∀ j < fuel, Simulates ds j)
     (ev : reduce fuel ρ (.natLoop i) = some v) (fr : Frame ds Γ ρ vs)
-    (enough : 6 * fuel ≤ steps+2) :
-    ∃ n f z p, evalPureAtom (locals Γ vs) (slot Γ 0) = some (.scalar n) ∧
+    (enough : 8 * fuel ≤ steps+3) :
+    ∃ n f z p, evalPureAtom (locals Γ vs) (slot Γ 0) = some (.nat n) ∧
       evalPureAtom (locals Γ vs) (slot Γ 1) = some f ∧
       evalPureAtom (locals Γ vs) (slot Γ 2) = some z ∧
-      Related ds v p ∧ ScalarIter.run ds e [] steps n f z i = some p := by
+      Related ds v p ∧ NatIter.run ds e steps n f z i = some p := by
   induction fuel generalizing steps i v Γ ρ vs with
   | zero => contradiction
   | succ k ih =>
@@ -688,12 +699,12 @@ private theorem loop_sim {fuel steps : Nat} {i : UInt64} (e : PureEnv)
     cases rn
     obtain ⟨pf,rf,ef⟩ := read _ _ hf
     obtain ⟨pz,rz,ez⟩ := read _ _ hz
-    suffices out : ∃ p, Related ds v p ∧ ScalarIter.run ds e [] steps n pf pz i = some p by
+    suffices out : ∃ p, Related ds v p ∧ NatIter.run ds e steps n pf pz i = some p by
       obtain ⟨p,rp,ep⟩ := out
       exact ⟨n,pf,pz,p,en,ef,ez,rp,ep⟩
     rcases branch with ⟨rfl,rfl⟩ | ⟨nz,acc,happ,hr⟩
-    · obtain ⟨s,rfl⟩ : ∃ s, steps = s+2 := ⟨steps-2,by omega⟩
-      exact ⟨pz,rz,ScalarIter.done i⟩
+    · obtain ⟨s,rfl⟩ : ∃ s, steps = s+3 := ⟨steps-3,by omega⟩
+      exact ⟨pz,rz,NatIter.done i⟩
     · obtain _|k := k
       · contradiction
       obtain ⟨c,τ,x,hg,hx,ha⟩ := app_inv happ
@@ -703,28 +714,31 @@ private theorem loop_sim {fuel steps : Nat} {i : UInt64} (e : PureEnv)
       obtain _|k := k
       · contradiction
       change some f = some _ at hf'
-      change some (CicVal.scalar i) = some _ at hu
+      change some (CicVal.nat i) = some _ at hu
       change some z = some _ at hx
       cases hf'
       cases hu
       cases hx
-      obtain ⟨s,rfl⟩ : ∃ s, steps = s+6 := ⟨steps-6,by omega⟩
+      obtain ⟨s,rfl⟩ : ∃ s, steps = s+7 := ⟨steps-7,by omega⟩
       cases rf with
       | clos cap code =>
-        have ff := cap.push (.scalar i)
+        have ff := cap.push (.nat i)
         obtain ⟨g,rg,eg⟩ := outer (k+1) (by omega) (n := s+2) hc ff code (by omega)
         cases rg with
         | clos cap' code' =>
           have zz := cap'.push rz
           obtain ⟨a,ra,ea⟩ := outer (k+2) (by omega) (n := s+1) ha zz code' (by omega)
-          have next := ((Frame.nil.push ra).push (.clos cap code)).push (.scalar (n-1))
-          obtain ⟨_,_,_,p,eq1,eq2,eq3,rp,run⟩ := ih (steps := s)
+          have next := ((Frame.nil.push ra).push (.clos cap code)).push (.nat (n-1))
+          obtain ⟨n',_,_,p,eq1,eq2,eq3,rp,run⟩ := ih (steps := s)
             (fun j hj => outer j (by omega)) hr next (by omega)
-          cases eq1
+          have e1 : PureVal.nat (n-1) = PureVal.nat n' := Option.some.inj eq1
+          have ee := congrArg PureVal.nat? e1
+          rw [PureVal.nat_roundtrip, PureVal.nat_roundtrip] at ee
+          cases ee
           cases eq2
           cases eq3
           refine ⟨p,rp,?_⟩
-          rw [ScalarIter.step nz,applyPap ff.lengths eg]
+          rw [NatIter.step nz,applyPap ff.lengths eg]
           simp only [Option.bind_some,applyPap zz.lengths ea]
           exact run
 
@@ -733,7 +747,7 @@ set_option maxHeartbeats 1200000 in
 entry into an arbitrary closure recovered from data or from the caller.
 No termination, first-order restriction or target evaluation premise is needed. -/
 theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
-    (fr : Frame ds Γ ρ vs) (loc : Located ds k (emit Γ k t)) (hn : 6 * fuel ≤ n) :
+    (fr : Frame ds Γ ρ vs) (loc : Located ds k (emit Γ k t)) (hn : 8 * fuel ≤ n) :
     ∃ p, Related ds v p ∧ enter n ds k vs = some p := by
   induction fuel using Nat.strongRecOn generalizing n t v Γ ρ vs k with
   | ind j outer =>
@@ -752,6 +766,51 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases ev
       rw [emit] at loc
       exact ⟨_, .scalar w, fr.enter loc rfl⟩
+    | nat a =>
+      cases ev
+      rw [emit] at loc
+      exact ⟨_, .nat a, fr.enter loc rfl⟩
+    | natPrim op =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      simp only [Bind.bind, Option.bind_eq_some_iff] at ev
+      obtain ⟨x,hx,h⟩ := ev
+      split at h <;> try contradiction
+      obtain ⟨y,hy,h⟩ := Option.bind_eq_some_iff.mp h
+      split at h <;> try contradiction
+      cases h
+      obtain ⟨_,rx,ex⟩ := read.2 _ _ hx
+      obtain ⟨_,ry,ey⟩ := read.2 _ _ hy
+      cases rx; cases ry
+      refine ⟨_,.nat _,fr.enter loc (finish_eval ?_)⟩
+      rw [evalPureRhs,evalPureAtoms,ex,evalPureAtoms,ey,evalPureAtoms]
+      exact NatIter.arithmetic _ _ _
+    | natBeq =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      simp only [Bind.bind, Option.bind_eq_some_iff] at ev
+      obtain ⟨x,hx,h⟩ := ev
+      split at h <;> try contradiction
+      obtain ⟨y,hy,h⟩ := Option.bind_eq_some_iff.mp h
+      split at h <;> try contradiction
+      cases h
+      obtain ⟨_,rx,ex⟩ := read.2 _ _ hx
+      obtain ⟨_,ry,ey⟩ := read.2 _ _ hy
+      cases rx; cases ry
+      refine ⟨_,.enum _ _,fr.enter loc (finish_eval ?_)⟩
+      simp [evalPureRhs, evalPureAtoms, ex, ey, RuntimeOp.evalPure, RuntimeOp.evalNatEq,
+        PureVal.nat_roundtrip]
+      split <;> rfl
+    | natLow =>
+      rw [emit] at loc
+      rw [reduce] at ev
+      obtain ⟨x,hx,h⟩ := Option.bind_eq_some_iff.mp ev
+      split at h <;> try contradiction
+      cases h
+      obtain ⟨_,rx,ex⟩ := read.2 _ _ hx
+      cases rx
+      refine ⟨_,.scalar _,fr.enter loc (finish_eval ?_)⟩
+      simp [evalPureRhs,evalPureAtoms,ex,RuntimeOp.evalPure,PureVal.nat_roundtrip]
     | erased =>
       cases ev
       rw [emit] at loc
@@ -787,10 +846,16 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
     | natLoop i =>
       rw [emit] at loc
       obtain ⟨n,f,z,p,en,ef,ez,rp,run⟩ :=
-        loop_sim (steps := m+4) (locals Γ vs) prev ev fr hn
+        loop_sim (steps := m+3) ((locals Γ vs).bind 3 (.nat i)) prev ev fr hn
       refine ⟨p,rp,fr.enter loc ?_⟩
-      rw [ScalarIter.start_eq en ef ez (show evalPureAtom (locals Γ vs) (.scalar i) = _ from rfl)]
-      exact run
+      have hi : evalPureRhs (m+5) ds (locals Γ vs) (.runtimeCall (.natLiteral i) []) =
+          some (.nat i) := rfl
+      rw [evalPureExp,hi]
+      let e := (locals Γ vs).bind 3 (.nat i)
+      have aux (a : Nat) : evalPureAtom e (slot Γ a) = evalPureAtom (locals Γ vs) (slot Γ a) :=
+        slot_bind (by decide : 3 < 4) _
+      exact (NatIter.start_eq (k := m+3) ((aux 0).trans en) ((aux 1).trans ef) ((aux 2).trans ez)
+        (show evalPureAtom e (.var 3) = some (.nat i) from rfl)).trans run
     | natCases =>
       rw [emit] at loc
       rw [reduce] at ev
@@ -800,13 +865,17 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases ru
       obtain ⟨pz, rz, ez⟩ := read.2 _ _ hz
       obtain ⟨ps, rs, es⟩ := read.2 _ _ hs
+      have htest : evalPureRhs (m+5) ds (locals Γ vs) (.runtimeCall .natEq [slot Γ 2,.scalar 0]) =
+          some (.scalar (if u = 0 then 1 else 0)) := by
+        rw [evalPureRhs,evalPureAtoms,eu]
+        exact NatIter.zero u
       split at ev
       · rename_i huz
         subst u
         cases ev
         refine ⟨pz, rz, fr.enter loc ?_⟩
-        rw [evalPureExp, eu]
-        exact ez
+        rw [evalPureExp, htest]
+        exact (slot_bind (by decide : 1 < 4) (.scalar 1)).trans ez
       · rename_i hunz
         obtain _|fuel' := fuel
         · contradiction
@@ -814,28 +883,32 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
         obtain _|fuel'' := fuel'
         · contradiction
         change some sVal = some _ at hf'
-        change some (CicVal.scalar (u - 1)) = some _ at hx
+        change some (CicVal.nat (u - 1)) = some _ at hx
         cases hf'; cases hx
         cases rs with
         | @clos _ _ _ Γc vsc kc cap code =>
-          have pushed := cap.push (.scalar (u - 1))
-          obtain ⟨p, hp, ep⟩ := outer (fuel'' + 1) (by omega) (n := m + 1) hb pushed code (by omega)
+          have pushed := cap.push (.nat (u - 1))
+          obtain ⟨p, hp, ep⟩ := outer (fuel'' + 1) (by omega) (n := m) hb pushed code (by omega)
           refine ⟨p, hp, fr.enter loc ?_⟩
-          rw [evalPureExp, eu]
-          change evalPureExp (m + 5) ds (locals Γ vs) []
-            (if u != 0 then .letVal 0 (.prim .sub64 (slot Γ 2) (.scalar 1))
-              (finish (.applyN (slot Γ 0) [.var 0])) else .ret (slot Γ 1)) = some p
-          rw [ite_eq_left (by simpa using hunz)]
-          have hsub : evalPureRhs (m + 4) ds (locals Γ vs) (.prim .sub64 (slot Γ 2) (.scalar 1)) =
-              some (.scalar (u - 1)) := by
-            simp only [evalPureRhs, eu]; rfl
-          rw [evalPureExp, hsub]
+          rw [ite_eq_right hunz] at htest
+          rw [evalPureExp, htest]
+          let e := (locals Γ vs).bind 1 (.scalar 0)
+          change evalPureExp (m + 4) ds e []
+            (.letVal 0 (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1])
+              (finish (.applyN (slot Γ 0) [.var 0]))) = some p
+          have hsub : evalPureRhs (m+3) ds e (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1]) =
+              some (.nat (u-1)) := by
+            rw [evalPureRhs,evalPureAtoms,show evalPureAtom e (slot Γ 2) = _ from
+              (slot_bind (by decide : 1 < 4) _).trans eu]
+            exact NatIter.arithmetic .sub u 1
+          rw [evalPureExp,hsub]
           apply finish_eval
-          have hes : evalPureAtom ((locals Γ vs).bind 0 (.scalar (u - 1))) (slot Γ 0) =
+          have hes : evalPureAtom (e.bind 0 (.nat (u-1))) (slot Γ 0) =
               some (.pap kc (ports (false :: Γc)).length vsc) := by
-            rw [slot_bind (by decide : 0 < 4), es]
+            rw [slot_bind (by decide : 0 < 4)]
+            exact (slot_bind (by decide : 1 < 4) _).trans es
           rw [evalPureRhs, hes]
-          change evalPureApply (m + 2) ds (.pap kc (ports (false :: Γc)).length vsc) [PureVal.scalar (u - 1)] = some p
+          change evalPureApply (m + 1) ds (.pap kc (ports (false :: Γc)).length vsc) [PureVal.nat (u - 1)] = some p
           exact applyPap pushed.lengths ep
     | prim op =>
       rw [emit] at loc
@@ -1046,10 +1119,7 @@ def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
     (ctx : List Binder) : KExpr → Except EraseError Source
   | .bvar i => .ok ⟨.var i, (ctx[i]?.map Binder.domains).getD []⟩
   | .fvar _ | .lit (.strVal _) => .error .unsupported
-  | .lit (.natVal n) =>
-    match bounded n with
-    | some w => .ok ⟨.word w, []⟩
-    | none => .error .unsupported
+  | .lit (.natVal n) => .ok ⟨.nat n, []⟩
   | .forallE .. | .sort _ => .ok ⟨.erased, []⟩
   | .const n us =>
     match self with
@@ -1085,9 +1155,12 @@ def prim? (n : KName) : Option Op :=
   if n == .mkStr2 "UInt64" "xor" then some .bitXor else
   if n == .mkStr2 "UInt64" "shiftLeft" then some .shl else
   if n == .mkStr2 "UInt64" "shiftRight" then some .lshr else
-  if n == .mkStr2 "Nat" "add" then some .natAdd else
-  if n == .mkStr2 "Nat" "sub" then some .natSub else
-  if n == .mkStr2 "Nat" "mul" then some .natMul else none
+  none
+
+def natPrim? (n : KName) : Option NatArith :=
+  if n == .mkStr2 "Nat" "add" then some .add else
+  if n == .mkStr2 "Nat" "sub" then some .sub else
+  if n == .mkStr2 "Nat" "mul" then some .mul else none
 
 def ctorSource (env : KEnv) (c : KCtorVal) (us : List KLevel) : Except EraseError Source := do
   unless us.length == c.levelParams.length do throw (.badLevels c.name)
@@ -1150,6 +1223,27 @@ def recSource (env : KEnv) (resolve : Resolve) (rv : KRecVal)
 
 def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
     Except EraseError Source := do
+  if let some op := natPrim? n then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false, false] (.natPrim op)
+  if n == .mkStr2 "Nat" "beq" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false, false] .natBeq
+  if n == .mkStr2 "Bool" "true" || n == .mkStr2 "Bool" "false" then
+    unless us.isEmpty do throw (.badLevels n)
+    return ⟨.pack (if n == .mkStr2 "Bool" "true" then 1 else 0) 0 [], []⟩
+  if n == .mkStr2 "Bool" "not" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false] (.split 0 0 0 (.pack 1 0 []) (.split 0 1 0 (.pack 0 0 []) .stuck))
+  if n == .mkStr2 "Bool" "and" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false,false] (.split 1 0 0 (.pack 0 0 []) (.split 1 1 0 (.var 0) .stuck))
+  if n == .mkStr2 "Bool" "or" then
+    unless us.isEmpty do throw (.badLevels n)
+    return eta [false,false] (.split 1 0 0 (.var 0) (.split 1 1 0 (.pack 1 0 []) .stuck))
+  if n == .mkStr2 "Bool" "rec" then
+    unless us.length == 1 do throw (.badLevels n)
+    return eta [true,false,false,false] (.split 0 0 0 (.var 2) (.split 0 1 0 (.var 1) .stuck))
   if let some op := prim? n then
     unless us.isEmpty do throw (.badLevels n)
     return eta [false, false] (.prim op)
@@ -1161,10 +1255,10 @@ def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
     return eta [true,false,false,false] .natCases
   if n == .mkStr2 "Nat" "succ" then
     unless us.isEmpty do throw (.badLevels n)
-    return eta [false] (.app false (.lam false (.prim .natAdd)) (.word 1))
+    return eta [false] (.app false (.lam false (.natPrim .add)) (.nat 1))
   if n == .mkStr2 "UInt64" "ofNat" then
     unless us.isEmpty do throw (.badLevels n)
-    return eta [false] (.var 0)
+    return eta [false] .natLow
   let quotKind ← match env.findDecl? n with
     | some (.quotDecl _ params _ kind) => do
       unless params.length == us.length do throw (.badLevels n)
@@ -1179,7 +1273,7 @@ def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
   if let some c := env.findCtor? n then return ← ctorSource env c us
   if let some rv := env.findRec? n then return ← recSource env resolve rv us
   if let .str ind "casesOn" := n then return ← casesSource env ind us
-  if (env.findIndType? n).isSome || [KName.mkSimple "Nat", .mkSimple "UInt64",
+  if (env.findIndType? n).isSome || [KName.mkSimple "Nat", .mkSimple "UInt64", .mkSimple "Bool",
       .mkSimple "Quot", .mkSimple "Eq", .mkSimple "True", .mkSimple "False"].contains n then
     return ⟨.erased, []⟩
   throw (.unknown n)
@@ -1408,7 +1502,7 @@ theorem reduce_mono {t : Term} {n : Nat} (h : reduce k ρ t = some v) (le : k �
     | succ n =>
       have hn : k ≤ n := by omega
       cases t with
-      | var | word | lam | erased | prim | pack | stuck => exact h
+      | var | word | nat | natPrim | natLow | natBeq | lam | erased | prim | pack | stuck => exact h
       | natLoop i =>
         obtain ⟨u,f,z,hu,hf,hz,branch⟩ := loop_inv h
         rw [reduce,hu,hf,hz]
@@ -1458,17 +1552,20 @@ theorem reduce_unique {t : Term} {w : CicVal} {n : Nat}
 /-- Ground data carry neither a target address nor a target execution proof. -/
 inductive Datum where
   | word (n : UInt64)
+  | nat (n : Nat)
   | data (tag : UInt16) (params : Nat) (fields : List Datum)
   | quot (rep : Datum)
   deriving Repr
 
 def Datum.source : Datum → CicVal
   | .word x => .scalar x
+  | .nat x => .nat x
   | .quot a => .quotMk a.source
   | .data c np fs => .indCtor c np (fs.map Datum.source)
 
 def Datum.target : Datum → PureVal
   | .word x => .scalar x
+  | .nat x => .nat x
   | .quot a => a.target
   | .data c _ fs => if fs.isEmpty then .scalar c.toUInt64 else .ctor c (fs.map Datum.target)
 
@@ -1476,6 +1573,7 @@ mutual
 theorem Datum.related (d : Datum) : Related ds d.source d.target := by
   cases d with
   | word x => rw [source, target]; exact .scalar x
+  | nat x => rw [source, target]; exact .nat x
   | quot a => rw [source, target]; exact .quot (Datum.related a)
   | data c np fs =>
     rw [source, target]
@@ -1684,22 +1782,42 @@ def runCompiled (fuel : Nat) (env : KEnv) (mask : Mask) (entry : KName)
   let m ← (eraseCicToAnf env mask entry).toOption
   evalPureModule fuel m args
 
+private def scalar? : Option PureVal → Option UInt64
+  | some (.scalar w) => some w
+  | _ => none
+
+private theorem scalar_result {v : Option PureVal} {w : UInt64}
+    (h : scalar? v = some w) : v = some (.scalar w) := by
+  unfold scalar? at h
+  split at h <;> cases h
+  rfl
+
+private def carry? : Option PureVal → Bool
+  | some (.ctor tag [.scalar 0, .scalar 1]) => tag == bigNatObjTag
+  | _ => false
+
+private theorem carry_result {v : Option PureVal} (h : carry? v = true) :
+    v = some (.ctor bigNatObjTag [.scalar 0,.scalar 1]) := by
+  unfold carry? at h
+  split at h <;> try contradiction
+  rw [eq_of_beq h]
+
 theorem multi_wf : CicEnvWf multi :=
   ⟨by decide, checkRules_sound rfl⟩
 
 theorem multi_inputs : Inputs multi actuals erasedMask
-    [.scalar 42, .erasedTypeOrProp, .erasedTypeOrProp] [.scalar 42] := by
-  simpa [Datum.source, Datum.target, actuals, erasedMask] using
-    Inputs.live (env := multi) (num 42) (.word 42) 2
+    [.nat 42, .erasedTypeOrProp, .erasedTypeOrProp] [.scalar 42] := by
+  simpa [Datum.source, Datum.target, actuals, erasedMask,show PureVal.nat 42 = .scalar 42 from rfl] using
+    Inputs.live (env := multi) (num 42) (.nat 42) 2
       (.skip trivialProof (.skip truth .nil)) (by rw [Datum.source]; rfl)
 
 theorem multi_redirect : redirect multi original = optimized := rfl
 
-theorem multi_source : evalCic 48 multi [] application = some (.scalar 52) := rfl
+theorem multi_source : evalCic 48 multi [] application = some (.nat 52) := rfl
 
 theorem partial_ctor_source :
     evalCic 20 partialPair [] (constE pairEntry) =
-      some (.indCtor 0 0 [.scalar 42, .scalar 10]) := rfl
+      some (.indCtor 0 0 [.nat 42, .nat 10]) := rfl
 
 theorem wrapping_source :
     evalCic 16 wrapping [] (constE wordEntry) = some (.scalar 0xFFFFFFFFFFFFFFFF) := rfl
@@ -1715,7 +1833,7 @@ theorem wrapping_target :
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 2000000 in
 theorem multi_target : runCompiled 192 multi erasedMask mainName [.scalar 42] =
-    some (.scalar 52) := rfl
+    some (.scalar 52) := by apply scalar_result; decide +kernel
 
 /-! ### Dense projection, a captured closure and a recursive exported recursor -/
 
@@ -1739,8 +1857,8 @@ def stampEnv : KEnv :=
     .defn stampEntry [] nat (.letE .anonymous nat (num 41) get)], []⟩
 
 theorem stamp_projection :
-    evalCic 32 stampEnv [] (constE stampEntry) = some (.scalar 42) ∧
-    runCompiled 96 stampEnv [] stampEntry [] = some (.scalar 42) := ⟨rfl, rfl⟩
+    evalCic 32 stampEnv [] (constE stampEntry) = some (.nat 42) ∧
+    runCompiled 96 stampEnv [] stampEntry [] = some (.scalar 42) := ⟨rfl, by apply scalar_result; decide +kernel⟩
 
 def chain : KName := .mkSimple "Chain"
 def stop : KName := .mkStr2 "Chain" "stop"
@@ -1779,29 +1897,43 @@ theorem chain_input : Inputs chainEnv [two] [false] [twoData.source] [twoData.ta
 
 set_option maxRecDepth 16384 in
 theorem chain_source :
-    evalCic 80 chainEnv [] (.app (constE countName) two) = some (.scalar 7) := rfl
+    evalCic 80 chainEnv [] (.app (constE countName) two) = some (.nat 7) := rfl
 
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 2000000 in
 theorem chain_target :
     runCompiled 240 chainEnv [false] countName [.ctor 1 [.ctor 1 [.scalar 0]]] =
-      some (.scalar 7) := rfl
+      some (.scalar 7) := by apply scalar_result; decide +kernel
 
 /-- Inspect the unsaturated value before any subsequent indirect call. -/
 theorem partial_ctor_is_pap :
     let e := KExpr.app (constE pairMk) (num 42)
     let ctx : KEnv := ⟨[pairBlock, .defn pairEntry [] (piE nat pair) e], []⟩
     (match evalCic 12 ctx [] (constE pairEntry), runCompiled 48 ctx [] pairEntry [] with
-    | some (.closure false _ [.scalar 42]), some (.pap _ 2 [.scalar 42]) => true
+    | some (.closure false _ [.nat 42]), some (.pap _ 2 [.scalar 42]) => true
     | _, _ => false) = true := rfl
 
 /-- The same input words have different subtraction semantics at different
-types. A bounded Nat overflow is outside the source domain. -/
+types. A carry produces an additional limb. -/
 theorem nat_bounds :
     evalCic 12 {} [] (KExpr.mkApps (constE (.mkStr2 "Nat" "sub")) [num 0, num 1]) =
-      some (.scalar 0) ∧
+      some (.nat 0) ∧
     evalCic 12 {} [] (.app (constE (.mkStr2 "Nat" "succ")) (num 0xFFFFFFFFFFFFFFFF)) =
-      none := ⟨rfl, rfl⟩
+      some (.nat (2^64)) := ⟨rfl, rfl⟩
+
+def carryEnv : KEnv :=
+  ⟨[.defn mainName [] nat (KExpr.mkApps (constE (.mkStr2 "Nat" "add"))
+    [num (2^63), num (2^63)])], []⟩
+
+set_option maxRecDepth 8192 in
+theorem tooth_cic_nat_carry :
+    evalCic 16 carryEnv [] (constE mainName) = some (.nat (2^64)) ∧
+    runCompiled 96 carryEnv [] mainName [] =
+      some (.ctor bigNatObjTag [.scalar 0,.scalar 1]) ∧
+    evalCic 16 carryEnv [] (constE mainName) ≠ some (.nat 0) := by
+  refine ⟨rfl,by apply carry_result; decide +kernel,?_⟩
+  rw [show evalCic 16 carryEnv [] (constE mainName) = some (.nat (2^64)) from rfl]
+  simp
 
 /-- The returned function accepts the second operand after the first
 application has completed. The multiplication wraps before the addition. -/
@@ -1815,7 +1947,7 @@ def overEnv : KEnv :=
 
 theorem over_application :
     evalCic 24 overEnv [] (constE overEntry) = some (.scalar 5) ∧
-    runCompiled 96 overEnv [] overEntry [] = some (.scalar 5) := ⟨rfl, rfl⟩
+    runCompiled 96 overEnv [] overEntry [] = some (.scalar 5) := ⟨rfl, by apply scalar_result; decide +kernel⟩
 
 def badRule : KCsimpRule := ⟨.mkSimple "f", .mkSimple "g", .mkSimple "bad"⟩
 def f : KExpr := constE badRule.srcConst
@@ -1839,8 +1971,8 @@ def guarded : KEnv :=
 
 /-- #tooth. The true equation at zero says nothing about the value at 99. -/
 theorem tooth_pointwise :
-    evalCic 16 pointwise [] (.app f (num 99)) = some (.scalar 100) ∧
-    evalCic 16 pointwise [] (.app g (num 99)) = some (.scalar 1) ∧
+    evalCic 16 pointwise [] (.app f (num 99)) = some (.nat 100) ∧
+    evalCic 16 pointwise [] (.app g (num 99)) = some (.nat 1) ∧
     bareWitness pointwise badRule = false ∧
     eraseCicToAnf pointwise [false] badRule.srcConst = .error .unverifiedCsimp :=
   ⟨rfl, rfl, rfl, rfl⟩
@@ -1892,7 +2024,7 @@ theorem cic_erasure_simulation_at_levels {entry : KName} {us : List KLevel}
     (args : Inputs env es ms ρ vs)
     (compiled : eraseAtLevels env ms entry us = .ok m)
     (ev : evalCic fuel env [] (KExpr.mkApps (.const entry us) es) = some v)
-    (enough : 6 * (fuel + 1) ≤ n) :
+    (enough : 8 * (fuel + 1) ≤ n) :
     VerifiedCsimpEnv env ∧ ∃ p, evalPureModule n m vs = some p ∧ Related m.funcs v p := by
   obtain ⟨valid, fn, rest, hd, hm, rfl⟩ := erase_spec compiled
   refine ⟨valid, ?_⟩
@@ -1922,7 +2054,7 @@ namespace Examples
 /-- All premises of the universal statement realized simultaneously. -/
 theorem multi_simulation :
     CicEnvWf multi ∧ ∃ m, eraseCicToAnf multi erasedMask mainName = .ok m ∧
-      ∃ n p, evalPureModule n m [.scalar 42] = some p ∧ ErasureRel (.scalar 52) p := by
+      ∃ n p, evalPureModule n m [.scalar 42] = some p ∧ ErasureRel (.nat 52) p := by
   refine ⟨multi_wf, ?_⟩
   cases h : eraseCicToAnf multi erasedMask mainName with
   | error why =>

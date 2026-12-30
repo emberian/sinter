@@ -211,3 +211,22 @@ theorem tooth_dispatch :
 
 
 end Sinter.Runtime.BigNat
+
+namespace Sinter.Runtime.BigNat
+open Sinter.Perceus
+
+def realize : NatPayload → Value
+  | .small w => .small (tagScalar w)
+  | .boxed ds => .boxed ds
+
+theorem realize_payload (n : Nat) : realize (NatPayload.encode n) = encode n := by
+  unfold NatPayload.encode encode limit
+  split <;> rfl
+
+theorem exact_arithmetic (op : NatArith) (a b : Nat) :
+    let v := realize (NatPayload.encode (toNat (op.limbs a b)))
+    v.valid ∧ v.decode = op.compute a b := by
+  simp only [realize_payload, NatArith.correct]
+  exact ⟨encode_valid _, decode_encode _⟩
+
+end Sinter.Runtime.BigNat

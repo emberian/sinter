@@ -50,6 +50,35 @@ Linux syscall behavior. The linked numeric runtime promotes large `Nat`
 and `Int` values to reference-counted, copy-on-write limb buffers. Rebuild
 libraries and their callers together after the numeric ABI change.
 
+### Edit a running scalar library
+
+On Linux x86-64, [`sinterc daemon`](Sinter/Daemon/README.md) keeps an
+olean forest and native slots resident. Send declaration or optimization
+rule edits over stdin and optionally run a Nat export in the same request.
+
+### Check a closed Boolean
+
+On Linux x86-64, compile the fixture and check its exact natural-number
+multiplication, including the carry beyond 64 bits.
+
+```bash
+mkdir -p build
+lean -o build/Inputs.olean tests/decide/Inputs.lean
+.lake/build/bin/sinterc decide build/Inputs.olean --entry Reflection.wide --expected true
+```
+
+`decide` follows logical definitions, checks their dependencies and
+compares the result of a small x86-64 program with the CIC evaluator.
+Unsupported terms and mismatches exit with an error. Omit `--expected`
+to print either result.
+
+The separate `decide-worker` protocol is for an opt-in Lean kernel
+extension. It accepts trusted kernel exports and executes native code.
+Enabling it adds the compiler and worker to the kernel's trust boundary.
+The ordinary `decide` command works with stock Lean. To run
+`tests/run_sinter_decide_gate.sh`, set `LEAN_SINTER` to the absolute path
+of a Lean 4.37.1 build with support for the decision graph protocol.
+
 ### Runtime exports
 
 For Lean input, `sinterc` keeps every user procedure and follows direct calls
@@ -293,6 +322,37 @@ Sinter compiles Lean 4 `.olean` v4 object graphs (and live `Lean.Environment` / 
 - **Arena-free Lean 4 `--load-dynlib` native plugins** (`sinterc ... --plugin`)—linking **zero `libc`**, **zero `libleanshared`**, **zero `mimalloc`**, and **zero C compiler or system linker output** into emitted target images.
 
 Every module and executable root in `Sinter/` is audited end-to-end by `sinter-check-env` (`Sinter.EnvAudit`), scanning **100% of public, private, and compiler-generated kernel declarations** (`48,500+` declarations, `23,400+` theorems across `140+` modules) for **`0 sorry` / `0 sorryAx`**, **`0` custom axioms** (strictly standard `{propext, Classical.choice, Quot.sound}`), **`0 @[extern]`**, **`0` user `@[implemented_by]`**, **`0 bv_decide`**, and **`0 native_decide`**, with concrete binary certificates checked independently by external Lean 4 kernels (`con-ron --verified` and `nanoda_bin`).
+
+---
+
+## Specialize a staged guest interpreter
+
+```bash
+.lake/build/bin/sinterc specialize-dsl crc64 --target all --out-dir build
+.lake/build/bin/sinterc specialize-dsl horner4 --wasm -o build/horner4.wasm
+bash tests/run_foundry_gate.sh
+```
+
+The two built-in guests use untagged 64-bit words. Native functions take an
+extra leading arena pointer, which may be null. Wasm functions have no imports
+and need no linear memory.
+
+* `crc64(bits, state)` advances a reflected CRC-64/XZ state by the indicated
+  number of zero bits, without initial or final complementation.
+* `horner4(lo, hi, scale)` treats each input word as two packed 32-bit lanes.
+  It evaluates `scale * (5 + 8*x + 21*x² + 4*x³)` modulo 2³² on each lane and
+  returns the XOR of the two packed output words.
+
+To add a guest, write an `Interpreter P` returning a `Staged Op` term.
+Use `metaLet` for static operands, `branch` for runtime tests, and
+`loop` with explicit edges for recursion. The optional `Rules` argument
+pairs an expression edit with its semantic proof. For an intermediate
+language, pass the high interpreter and its instruction interpreter to
+`towerCollapse`. See [FoundryBench.lean](Sinter/Foundry/FoundryBench.lean)
+for the two examples. The projection theorem covers every initial state
+and fuel. Native export additionally needs a register layout and a
+`LayoutProof` for the packed function. [CrcNative.lean](Sinter/Foundry/CrcNative.lean)
+also proves x86 execution through return for the CRC loop.
 
 ---
 

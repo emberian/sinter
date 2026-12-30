@@ -380,7 +380,7 @@ theorem inst_eval (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → KExp
   | app _ _ ihf iha => rw [Pat.inst, denote_app, ihf, iha, Pat.eval]
 
 /-- The operator law needed in this particular computational model.
-A kernel theorem alone does not imply it: bounded Nat arithmetic may
+A kernel theorem alone does not imply it. Unsupported arguments may
 fail and this evaluator is strict. Like a library implementation law,
 this is a proof obligation once per schema, never a test on pass output. -/
 def Models (E : KEnv) (t : Templates) : Prop :=

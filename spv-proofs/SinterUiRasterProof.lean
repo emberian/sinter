@@ -17,7 +17,7 @@ compositor:
    `VulkanRaceFree ex ∧ ¬ HasDataRace ex` in the Vulkan memory model, `inhabited`, and functionally equal
    to `umin (startOffset + tileHitsBefore tileHits i) maxWriteCap`.
 
-2. **`SinterTileFineRaster` (`shaders/sinter_tile_fine_raster.spv`)**:
+2. **`SinterTileFineRaster` (`shaders/sinter_tile_reference.spv`)**:
    64-lane `GLCompute` 2D UI fine tile rasterizer evaluating flat 32-byte (8 × `u32`) command tapes
    (`solidRect`, `roundedRect` with 4-corner Manhattan bevel, `clipRect`, Porter-Duff `>> 8` `alphaBlend`,
    and 8×4 `glyphRun`) with a reserved top trusted system-chrome / origin / consent band (`py < chromeHeight`).
@@ -171,12 +171,12 @@ end SinterTileBinScan
 
 /-! ============================================================================
     ## Part 2: `GLCompute` 2D UI Fine Tile Rasterizer & Trusted Chrome Theorem
-       (`shaders/sinter_tile_fine_raster.spv`)
+       (`shaders/sinter_tile_reference.spv`)
     ============================================================================ -/
 
 namespace SinterTileFineRaster
 
-/-- `glslc -O --target-env=vulkan1.3 -fshader-stage=compute sinter_tile_fine_raster.comp`. -/
+/-- `glslc -O --target-env=vulkan1.3 -fshader-stage=compute sinter_tile_reference.comp`. -/
 def words : Array UInt32 := ofLines 1007 [
   0x0723020300010600000d000b0000015b0000000000020011000000010006000b000000014c534c476474732e3035342e000000000003000e,
   0x00000000000000010009000f00000005000000046e69616d000000000000000b000000130000002e00000058000600100000000400000011,
@@ -324,7 +324,7 @@ theorem checked : Checked view where
   typed := by decide +kernel
   interface := by decide +kernel
 
-/-- `sinter_tile_fine_raster.spv` decodes, passes `validateVulkanComplete`, and lifts to `entry`. -/
+/-- `sinter_tile_reference.spv` decodes, passes `validateVulkanComplete`, and lifts to `entry`. -/
 theorem binary : CompilesTo words entry := compilesTo_view view_eq checked (by decide +kernel)
 
 /-! ### Functional Specification of the 2D Command Tape & Trusted System Chrome -/
@@ -387,7 +387,7 @@ def evalCmdTapeLoop (cmds : List (BitVec 32)) (px py bgRgba : BitVec 32) : Nat �
 def evalCmdTape (cmds : List (BitVec 32)) (px py bgRgba : BitVec 32) (numCmds : Nat) : BitVec 32 :=
   (evalCmdTapeLoop cmds px py bgRgba numCmds).1
 
-/-- Exact per-pixel specification of `sinter_tile_fine_raster.spv`. -/
+/-- Exact per-pixel specification of `sinter_tile_reference.spv`. -/
 def evalTileRasterPixel (cmds : List (BitVec 32))
     (numPixels fbWidth chromeHeight chromeBannerRgba bgRgba numCmds : BitVec 32)
     (i : Nat) : Option (BitVec 32) :=
@@ -771,7 +771,7 @@ theorem lane_wp {i : Nat} (hi32 : i < 2 ^ 32)
 
 end LaneProof
 
-/-- `WordMap` certificate for `sinter_tile_fine_raster.spv`. -/
+/-- `WordMap` certificate for `sinter_tile_reference.spv`. -/
 theorem wordMap {numWg : Nat}
     {numPixels fbWidth chromeHeight chromeBannerRgba bgRgba numCmds : BitVec 32}
     {p cmds : List (BitVec 32)} {y : List (Option (BitVec 32))}
@@ -795,7 +795,7 @@ theorem wordMap {numWg : Nat}
     have hi32 : i < 2 ^ 32 := by have := h.numbers; omega
     exact ⟨_, lane_wp hi32 h.fbPos h.cmdWords h.cmdIndex h.output⟩
 
-/-- **Inhabitedness**: every ready dispatch of `sinter_tile_fine_raster.spv` has a consistent Vulkan execution. -/
+/-- **Inhabitedness**: every ready dispatch of `sinter_tile_reference.spv` has a consistent Vulkan execution. -/
 theorem inhabited {numWg : Nat}
     {numPixels fbWidth chromeHeight chromeBannerRgba bgRgba numCmds : BitVec 32}
     {p cmds : List (BitVec 32)} {y : List (Option (BitVec 32))}
@@ -804,7 +804,7 @@ theorem inhabited {numWg : Nat}
     ∃ R ex, VulkanDispatchExec pol (entry.dispatch numWg n (mapMem p cmds y)) R ex :=
   (wordMap h).inhabited n pol
 
-/-- **Full Verification**: `sinter_tile_fine_raster.spv` compiles to `entry`, is UB-free under all `SIMT-Step`
+/-- **Full Verification**: `sinter_tile_reference.spv` compiles to `entry`, is UB-free under all `SIMT-Step`
     policies, data-race-free in the Vulkan memory model, and computes `evalTileRasterPixel`. -/
 theorem verified {numWg : Nat}
     {numPixels fbWidth chromeHeight chromeBannerRgba bgRgba numCmds : BitVec 32}

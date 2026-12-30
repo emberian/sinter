@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.TmcAndLayout
+import Sinter.Core.NatLoopUnswitch
 import Sinter.Core.RegionLower
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
@@ -574,7 +574,7 @@ def Program.lower (p : Program) (i : Nat) : Option SinterFunc := do
   let d ← p.decls[i]?
   let rc := compileDeclWith (indexDecls p.abi.stubs) d 512 true
   let c : LowerContext := ⟨false,[],p.runtime.ir.funcs.size,512,none,i,none,none,none⟩
-  let fn := (lowerOne Scalar.fuse Tmc.eligible p.abi c rc).1
+  let fn := (Sinter.Core.NatLoopUnswitch.lower p.abi c rc).1
   guard (!fn.blocks.isEmpty)
   return RegionLower.lower (prepareNative fn)
 

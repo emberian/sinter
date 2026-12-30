@@ -368,8 +368,82 @@ theorem cpu_gpu_queueSubmit_timeline_hb (ok : WeakExec g) (arenas : Nat → Aren
       rw [← src.2.2.1,binding,acquireThrough]
       simp only [due,UInt64.le_refl,ite_true]
 
-/-- ComputeRaster ends at signal submission. Its pixel view is storage-only.
-For readback the caller needs a coherent output mapping and completion. -/
+open Sinter.Ui.Compositor
+open Sinter.Gpu.VulkanHostApi.Sinter (rasterSet)
+
+/-- Recover the concrete submission from the recorder. No independent
+assumption about descriptor layouts, successful recording, or completion. -/
+theorem compositor_submission {f : Frame} (v : Valid f) :
+    ∃ ready final, Submission f.nodes f.upload f.cmds 1 ready final ∧
+      (ready.buffers 0).ops = f.ops := by
+  obtain ⟨ready,pending,final,recOk,ops,send,done⟩ := recorded v
+  exact ⟨ready,final,⟨⟨_,uploaded v,recOk⟩,⟨pending,send,done⟩⟩,ops⟩
+
+def tapeRead (f : Frame) : Touch := ⟨f.input.span,.computeShader,.shaderStorageRead⟩
+def pixelWrite (f : Frame) : Touch := ⟨f.output.span,.computeShader,.shaderStorageWrite⟩
+
+theorem pixel_host_scope {f : Frame} (v : Valid f) {p : Address} (hit : Hits f.output.span p) :
+    HostScope f.ops (pixelWrite f) p := by
+  refine ⟨[.use (dispatchTouches f.alloc (rasterSet f.input f.bins f.counter)),
+    .barrier f.publish], dispatchTouches f.fine (rasterSet f.input f.bins f.output),
+    [], [], f.readback, rfl, ?_, hit, rfl, (barrier_valid v).2, ?_, hit, ?_, ?_⟩
+  · exact .tail _ (.tail _ (.head _))
+  · simp [Frame.readback, pixelWrite, VkBufferMemoryBarrier2.releases, stageCovers, accessCovers]
+  · exact Or.inl (.head _)
+  · exact Or.inl (.head _)
+
+/-- The actual compact two-dispatch recording, from a byte in the
+uploaded tape to a byte in the coherent pixel output. The first 256
+bytes contain the zero allocator and padding. The CPU source binding
+is the same read-from obligation as in cpu_gpu_queueSubmit_timeline_hb. -/
+theorem computeRaster_timeline_hb (ok : WeakExec g) (arenas : Nat → ArenaView)
+    (k : Kernel) {f : Frame} (valid : Valid f) {j : Nat} (inside : j < 32 * f.tape.size)
+    (init : g.atOp x .plainW (.word f.input.span.memory (f.input.span.lo+j))
+      (byteOf (f.upload[(256+j)/4]?.getD 0) j).toNat) (pre : g.po x a)
+    (p : Address) (hit : Hits f.output.span p)
+    (read : g.atOp y .plainR (.word p.1 p.2) (g.ev y).val)
+    (submitCall : g.atOp a .api .control 1) (waitCall : g.atOp b .api .control 1)
+    (calls : g.po a b) (post : g.po b y) :
+    let loaded := hostWrite (initial arenas) f.nodes.span f.upload
+    let sent := submit .scoped k loaded 1 f.ops
+    DRF k {} (initial arenas) f.submit ∧ HazardFree f.ops ∧
+    (loaded.mapped (SpanIndex f.input.span j)).toNat = (g.ev x).val ∧
+    execute .scoped k 1 loaded.mapped {} f.ops = execute .serial k 1 loaded.current {} f.ops ∧
+    ∃ final,
+      timeline .scoped k {} (initial arenas) f.submit =
+        some (final, acquireThrough sent 1) ∧
+      Path (Edge g a b f.ops p final.sem 1) (.cpu x) (.shader (tapeRead f)) ∧
+      Path (Edge g a b f.ops p final.sem 1) (.shader (pixelWrite f)) (.cpu y) ∧
+      (vkWaitSemaphores final.sem sent 1).map (fun out => out.mapped p) = some (sent.current p) ∧
+      ((g.ev (g.src y)).val = ((acquireThrough sent 1).mapped p).toNat →
+        (g.ev y).val = (sent.current p).toNat) := by
+  obtain ⟨ready,final,submission,ops⟩ := compositor_submission valid
+  have bounds : 256+j < f.nodes.span.size := by
+    change 256+j < 256 + max 4 (32 * f.tape.size)
+    omega
+  have present : (256+j)/4 < f.upload.length := by
+    change 256+j < f.nodes.range at bounds
+    rw [upload_size] at bounds
+    omega
+  have uploadedByte : g.atOp x .plainW
+      (.word f.nodes.span.memory (f.nodes.span.lo+(256+j)))
+      (byteOf f.upload[(256+j)/4] (256+j)).toNat := by
+    have same : (256+j)%4 = j%4 := by omega
+    simp only [List.getElem?_eq_getElem present, Option.getD_some, byteOf, Frame.nodes,
+      View.span, Frame.input, Frame.scene, Nat.zero_add, same] at init ⊢
+    exact init
+  have h := cpu_gpu_queueSubmit_timeline_hb ok arenas k submission bounds present
+    uploadedByte pre p f.output (output_mapped valid) hit read submitCall waitCall calls post
+  dsimp only at h
+  rw [ops] at h
+  obtain ⟨drf,snapshot,exec,forward,backward,runOk,waitOk⟩ := h
+  have scope := pixel_host_scope valid hit
+  have lease : tapeRead f ∈ f.ops.flatMap Op.leases := .head _
+  refine ⟨drf,checkSync2_sound (synchronized valid),?_,exec,final,runOk,
+    forward _ lease,backward _ scope,waitOk _ scope⟩
+  simpa only [SpanIndex, Frame.input, Frame.nodes, Frame.scene, View.span, Nat.zero_add] using snapshot
+
+/-- Includes the output release and timeline completion. -/
 theorem computeRaster_tape_drf (arenas : Nat → ArenaView) (k : Kernel)
     {f : Sinter.Ui.Compositor.Frame} (valid : Sinter.Ui.Compositor.Valid f) :
     DRF k {} (initial arenas) f.submit ∧
@@ -380,5 +454,5 @@ theorem computeRaster_tape_drf (arenas : Nat → ArenaView) (k : Kernel)
   exact ⟨drf,final,out,left,right⟩
 
 end DeviceBridge
-export DeviceBridge (cpu_gpu_queueSubmit_timeline_hb)
+export DeviceBridge (cpu_gpu_queueSubmit_timeline_hb computeRaster_timeline_hb)
 end Sinter.Memory.Protocol

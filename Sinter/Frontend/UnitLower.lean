@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.TmcAndLayout
+import Sinter.Core.NatLoopUnswitch
 
 /-! Resident, proof-carrying procedure compilation. The RC and SSA
 transitions consume call stubs. Their results cannot be constructed by
@@ -126,7 +126,7 @@ def rc (a : CallTable) (budget : Nat) (d : AnfFunDecl) :=
   compileDeclWith (indexDecls a.stubs) d budget (eraseScalarRc := true)
 
 abbrev RC := Saved rc
-abbrev SSA := Saved (lowerOneWithOrigins Scalar.fuse Tmc.eligible)
+abbrev SSA := Saved Sinter.Core.NatLoopUnswitch.lowerWithOrigins
 
 structure Store where
   rcRows : Array (Option RC) := #[]
@@ -162,13 +162,13 @@ def step (old : Store) (keep : String → Bool) (next : Store) (a : CallTable)
     let hit := old.ssaRows[c.self]?.join.bind (·.get? a c d)
     let result := match hit with
       | some saved => saved
-      | none => ⟨lowerOneWithOrigins Scalar.fuse Tmc.eligible a c d,rfl⟩
+      | none => ⟨Sinter.Core.NatLoopUnswitch.lowerWithOrigins a c d,rfl⟩
     let row : SSA := ⟨d,c,a,result.val,result.property⟩
     ({next with ssaRows := next.ssaRows.push (some row)
                 origins := next.origins.push result.val.1
                 ssaHits := if hit.isSome then next.ssaHits+1 else next.ssaHits},result.val.2)
   else
-    let (os,out) := lowerOneWithOrigins Scalar.fuse Tmc.eligible a c d
+    let (os,out) := Sinter.Core.NatLoopUnswitch.lowerWithOrigins a c d
     ({next with ssaRows := next.ssaRows.push none, origins := next.origins.push os},out)
 
 end Sinter.Frontend.UnitLower

@@ -297,11 +297,29 @@ theorem fail (n b) : Result n b none none := ⟨rfl,by simp⟩
 theorem scalar (n b z) : Result n b (some (.scalar z)) (some (.scalar z)) :=
   ⟨rfl,by intro v h _; cases h; constructor⟩
 
+theorem clean_nat (x : Nat) : Clean n (.nat x) := by
+  unfold PureVal.nat
+  cases NatPayload.encode x with
+  | small => constructor
+  | boxed ds =>
+    apply Clean.ctor
+    simp only [List.mem_map]
+    rintro _ ⟨_,_,rfl⟩; constructor
+
 theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure arg = some v) :
     Clean n v := by
   simp only [RuntimeOp.evalPure,Bind.bind,Option.bind_eq_some_iff] at hv
   obtain ⟨vs,_,hv⟩ := hv
   split at hv <;> try contradiction
+  · cases hv; exact clean_nat _
+  · simp only [RuntimeOp.evalExact, Bind.bind, Option.bind_eq_some_iff] at hv
+    obtain ⟨_,_,_,_,hv⟩ := hv
+    cases hv; exact clean_nat _
+  · simp only [RuntimeOp.evalNatEq, Bind.bind, Option.bind_eq_some_iff] at hv
+    obtain ⟨_,_,_,_,hv⟩ := hv
+    cases hv; constructor
+  · obtain ⟨_,_,hv⟩ := Option.bind_eq_some_iff.mp hv
+    cases hv; constructor
   · simp only [Option.bind_eq_some_iff] at hv
     obtain ⟨_,_,_,_,hv⟩ := hv
     cases hv; constructor

@@ -484,6 +484,15 @@ private def generate (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
     (data : ReplayData) : Option Stencil := do
   stencil arm heap m f (← data.native) none
 
+/-- The resident linker owns the slot table. Keep call IDs symbolic until
+publication, resolving local branches exactly as for a cached unit. -/
+def residentX64 (m : SinterModule) (f : SinterFunc) : Option CodeBuf := do
+  let d := replayData f
+  guard (WfFast.replay m.funcs f d.slices)
+  let t ← generate false false m f d
+  guard (t.target == 0)
+  return t.buf
+
 private def symbolic (t : Stencil) (k : UnitKey) : Option Stencil := do
   let fixes ← t.buf.fixups.mapM fun fix => do
     let .func j := fix.target | none

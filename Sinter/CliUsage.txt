@@ -1,6 +1,15 @@
 sinterc — Sinter zero-C certified native compiler
 
 Usage:
+  sinterc specialize-dsl <crc64|horner4> [--out-dir DIR] [--name STEM] [--target host|x86_64|arm64|all]
+  sinterc specialize-dsl <crc64|horner4> --wasm -o FILE
+    Native defaults to both targets. Inputs and result are untagged 64-bit words.
+    crc64(bits, state) advances the reflected CRC by bits zero bits.
+    horner4(lo, hi, scale) evaluates a scaled derivative on four packed i32 lanes.
+  sinterc decide <in.olean> [in2.olean ...] --entry <closedBool> [--expected true|false]
+    Verify the logical cone and replay the checked x86-64 leaf in a Linux seccomp child.
+  sinterc decide-worker
+    Trusted Linux x86-64 kernel worker. Read length-framed MACHKENV deltas on stdin.
   sinterc lift <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M] [--roundtrip]
     Lift an Isle window or a complete leaf function. --roundtrip requires an Isle window.
   sinterc decompile <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M]
@@ -22,11 +31,14 @@ Usage:
     Ports in order are a b c d symbol 0x86 scratch0 scratch1 scratch2 scratch3.
     Matrix entries update in place. Both bodies fall through.
   sinterc batch <jobs-file>|--stdin  (one compile-olean command or JSON argv array per line)
+  sinterc daemon <project.olean> ... [--entry <name> ...]  (Linux x86-64, trusted inputs)
+    stdin: PING | INSPECT name | PATCH_DECL name delta | ADD_RULE mask | RUN name [args] | CHECK | QUIT
   --catalog <path> | --cache-catalog | --no-catalog selects the toolchain index.
   --lib-list <path> prepends an immutable toolchain path list, one file per line.
   --incremental reuses unchanged batch library inputs supplied with --lib-list.
   --jobs N selects up to 64 native workers for compile-olean. The Linux host
   defaults to LEAN_NUM_THREADS when set. Use --jobs 1 for serial compilation.
+  --no-csimp uses original definitions without installing any @[csimp] rewrites.
   --fresh-runtime bypasses native templates for comparison.
   sinterc inspect <in1.olean> [in2.olean ...] [--entry <Decl> ...] --json
     Report managed ANF sites, slab balances and checked x86-64 and ARM64 layouts.

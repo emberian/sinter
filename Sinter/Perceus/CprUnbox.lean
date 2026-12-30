@@ -81,9 +81,25 @@ private def fresh : Edit Nat := do
   set {st with next := st.next+1}
   return st.next
 
+/-- A logical field replaced by consecutive scanned product lanes.
+    Offsets are relative to the arm after preceding expansions. -/
+structure Expansion where
+  tag : UInt16
+  index : Nat
+  width : Nat
+  deriving DecidableEq, Inhabited, Repr
+
+structure Decoder where
+  logical : ResultShape
+  splitSum : Bool
+  steps : List Expansion := []
+  deriving Inhabited
+
 private structure Saved where
   primary : Nat
   shape : Shape
+  splitSum : Bool
+  steps : List Expansion
 
 private def payload (a : Arm) : Edit (List Nat) :=
   a.fields.mapM fun _ => fresh
@@ -92,10 +108,40 @@ private def payload (a : Arm) : Edit (List Nat) :=
     The source identifies the call, so another call cannot invalidate it. -/
 private def unpack (r : Saved) (a : Arm) (xs : List Nat) (b : AnfExp) : Edit AnfExp := do
   guard (xs.length == a.size && xs.eraseDups.length == xs.length)
-  let st ← get
+  let mut ids := xs
+  let mut fields := a.fields
   let mut out := b
-  for (x,i) in xs.zipIdx.reverse do
-    let lane := a.fields[i]!
+  for step in r.steps do
+    if step.tag == a.tag then
+      let i := step.index
+      let some x := ids[i]? | failure
+      guard (i < fields.length - a.raw && step.width > 0)
+      let vs ← (List.range step.width).mapM fun _ => fresh
+      ids := ids.take i ++ vs ++ ids.drop (i+1)
+      fields := fields.take i ++ List.replicate step.width (.scannedPtr 0) ++ fields.drop (i+1)
+      out := .letVal x (.ctorBox 0 (vs.map AnfAtom.var)) out
+  if r.splitSum then
+    -- A StateRefT worker returns (action result, final state). Distribute
+    -- the state across the two result arms, including the exception arm.
+    let x::rest := ids | failure
+    let v ← fresh
+    let tag ← fresh
+    ids := v::rest
+    -- Preserve sharing for a long bind chain. Duplicating the entire
+    -- continuation at each call would grow the code exponentially.
+    let branch := fun (y : Nat) (body : AnfExp) =>
+      let alt := fun t => AnfAlt.mk t true [] (.letVal y (.ctorBox t [.var v]) body)
+      AnfExp.letVal tag (.readResult r.primary none false)
+        (.cases tag [alt 0,alt 1] none) .tagged63
+    if Inline.size out ≤ 32 then
+      out := branch x out
+    else
+      let j ← fresh
+      let y ← fresh
+      out := .jp j [x] out (branch y (.jmp j [.var y]))
+  let st ← get
+  for (x,i) in ids.zipIdx.reverse do
+    let lane := fields[i]!
     let rep := if x >= st.base then lane else st.layout.rep x
     guard (!rep.wide || lane.wide)
     out := .letVal x (.readResult r.primary (some i) lane.wide) out rep
@@ -161,7 +207,7 @@ private def consume (r : Saved) (x : Nat) : Nat → AnfExp → Edit AnfExp
 private def accepts (l : FieldLayout) (fuel : Nat) (s : Shape) (x : Nat) (b : AnfExp) : Bool :=
   s.arms.any (fun a => a.size != 0) &&
     let base := max (Inline.ceiling b) x + 1
-    ((consume ⟨x,s⟩ x fuel b).run ⟨base,base,l⟩).isSome
+    ((consume ⟨x,s,false,[]⟩ x fuel b).run ⟨base,base,l⟩).isSome
 
 private def uses (test : Nat → Nat → AnfExp → Bool) : Nat → AnfExp → List Nat
   | 0, _ => []
@@ -222,19 +268,24 @@ private def forward (dst : Shape) (g : Nat) (args : List AnfAtom) (src : Shape) 
   let ps ← payload a
   let x ← fresh
   let out := AnfExp.letVal x (.returnFields a.tag (ps.map AnfAtom.var)) (.ret (.var x)) dst.primary
-  return .letVal primary (.directCall g args) (← unpack ⟨primary,src⟩ a ps out) src.primary
+  return .letVal primary (.directCall g args) (← unpack ⟨primary,src,false,[]⟩ a ps out) src.primary
 
-private def lowerExp (ds : Array AnfFunDecl) (worker : Option Shape) : Nat → AnfExp → Edit AnfExp
+private def savedAt (decoders : Array (Option Decoder)) (g x : Nat) (s : Shape) : Saved :=
+  match decoders[g]?.join with
+  | some d => ⟨x,d.logical,d.splitSum,d.steps⟩
+  | none => ⟨x,s,false,[]⟩
+
+private def lowerExp (ds : Array AnfFunDecl) (decoders : Array (Option Decoder)) (worker : Option Shape) : Nat → AnfExp → Edit AnfExp
   | 0, _ => failure
   | fuel+1, e => do
-    let go := lowerExp ds worker fuel
+    let go := lowerExp ds decoders worker fuel
     let shape := fun (g : Nat) => ds[g]?.bind (·.signature.returns)
     match e with
     | .letVal x (.directCall g args) b rep =>
       if let some src := shape g then
         if let some dst := worker then
           if SlotRewrite.returns x b then return ← forward dst g args src
-        let rest ← consume ⟨x,src⟩ x fuel (← go b)
+        let rest ← consume (savedAt decoders g x src) x fuel (← go b)
         return .letVal x (.directCall g args) rest src.primary
       return .letVal x (.directCall g args) (← go b) rep
     | .tailCall g args =>
@@ -256,9 +307,9 @@ private def lowerExp (ds : Array AnfFunDecl) (worker : Option Shape) : Nat → A
 /-- At the ABI boundary the public declaration becomes a small adapter.
     The worker is the only emitted copy of the original computation.
     A nullary arm already has its final immediate representation. -/
-private def wrap (d : AnfFunDecl) (g : Nat) (s : Shape) : Edit AnfExp := do
+private def wrap (decoders : Array (Option Decoder)) (d : AnfFunDecl) (g : Nat) (s : Shape) : Edit AnfExp := do
   let primary ← fresh
-  let saved := Saved.mk primary s
+  let saved := savedAt decoders g primary s
   let body ← dispatch saved fun a => do
     if a.size == 0 then return .ret (.scalar a.tag.toUInt64)
     let ps ← payload a
@@ -268,7 +319,7 @@ private def wrap (d : AnfFunDecl) (g : Nat) (s : Shape) : Edit AnfExp := do
   let args := d.params.map fun p => AnfAtom.var p.1
   return .letVal primary (.directCall g args) body s.primary
 
-def lower? (m : AnfModule) : Option AnfModule := do
+def lowerWith? (m : AnfModule) (decoders : Array (Option Decoder)) : Option AnfModule := do
   if !m.funcs.any (·.signature.returns.isSome) then return m
   let ds := m.funcs.toArray
   let adapters := m.funcs.zipIdx.filterMap fun (d,g) => do
@@ -279,10 +330,12 @@ def lower? (m : AnfModule) : Option AnfModule := do
     let base := Inline.ceilingDecl d
     let fuel := 8 * Inline.depth d.body + 1
     let edit := match adapters.lookup i with
-      | some (g,s) => wrap d g s
-      | none => lowerExp ds d.signature.returns fuel d.body
+      | some (g,s) => wrap decoders d g s
+      | none => lowerExp ds decoders d.signature.returns fuel d.body
     let (body,st) ← edit.run ⟨base,base,d.layout⟩
     return {d with body, nextFreshId := st.next}
   return {m with funcs}
+
+def lower? (m : AnfModule) := lowerWith? m #[]
 
 end Sinter.Perceus.CprUnbox

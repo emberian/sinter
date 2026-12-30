@@ -109,3 +109,92 @@ theorem sum {v : PureVal} {x : UInt64}
       rw [ih k (by omega) h, UInt64.add_assoc, UInt64.add_comm 1, UInt64.sub_add_cancel]
 
 end Sinter.Perceus.ScalarIter
+
+namespace Sinter.Perceus.NatIter
+set_option autoImplicit false
+
+/-- Unlike the scalar loop, a nonzero count or an index can be boxed. -/
+def more : AnfExp :=
+  .letVal 4 (.applyN (.var 1) [.var 3])
+    (.letVal 5 (.applyN (.var 4) [.var 2])
+      (.letVal 6 (.runtimeCall (.exactNat .sub) [.var 0,.scalar 1])
+        (.letVal 7 (.runtimeCall (.exactNat .add) [.var 3,.scalar 1])
+          (.jmp 0 [.var 6,.var 1,.var 5,.var 7]))))
+
+def header : AnfExp :=
+  .letVal 8 (.runtimeCall .natEq [.var 0,.scalar 0])
+    (.ifScalar (.var 8) (.ret (.var 2)) more)
+
+def start (n f z i : AnfAtom) : AnfExp :=
+  .jp 0 [0,1,2,3] header (.jmp 0 [n,f,z,i])
+
+def run (d : List AnfFunDecl) (e : PureEnv) (k n : Nat) (f z : PureVal) (i : Nat) :=
+  evalPureExp k d (e.bindMany [0,1,2,3] [.nat n,f,z,.nat i])
+    [⟨0,[0,1,2,3],e,header⟩] header
+
+variable {d : List AnfFunDecl} {e : PureEnv} {k n i : Nat}
+  {f z : PureVal} {a b c j : AnfAtom}
+
+theorem start_eq
+    (ha : evalPureAtom e a = some (.nat n)) (hb : evalPureAtom e b = some f)
+    (hc : evalPureAtom e c = some z) (hj : evalPureAtom e j = some (.nat i)) :
+    evalPureExp (k+2) d e [] (start a b c j) = run d e k n f z i := by
+  rw [start,evalPureExp,evalPureExp]
+  simp only [evalPureAtoms,ha,hb,hc,hj]
+  rfl
+
+theorem done (i : Nat) :
+    run d e (k+3) 0 f z i = some z := by rfl
+
+theorem arithmetic (op : NatArith) (a b : Nat) :
+    (RuntimeOp.exactNat op).evalPure (some [.nat a,.nat b]) =
+      some (.nat (op.compute a b)) := by
+  change RuntimeOp.evalExact op _ _ = _
+  simp [RuntimeOp.evalExact,PureVal.nat_roundtrip,NatArith.correct]
+
+theorem zero (n : Nat) :
+    RuntimeOp.natEq.evalPure (some [.nat n,.scalar 0]) =
+      some (.scalar (if n = 0 then 1 else 0)) := by
+  change RuntimeOp.evalNatEq (.nat n) (.nat 0) = _
+  simp [RuntimeOp.evalNatEq,PureVal.nat_roundtrip]
+
+theorem step (hn : n ≠ 0) :
+    run d e (k+7) n f z i =
+      (evalPureApply (k+3) d f [.nat i]).bind fun g =>
+        (evalPureApply (k+2) d g [z]).bind fun z' =>
+          run d e k (n-1) f z' (i+1) := by
+  let ρ := e.bindMany [0,1,2,3] [.nat n,f,z,.nat i]
+  let js := [PureJp.mk 0 [0,1,2,3] e header]
+  have hz : evalPureRhs (k+6) d ρ (.runtimeCall .natEq [.var 0,.scalar 0]) = some (.scalar 0) :=
+    (zero n).trans (by rw [ite_eq_right hn])
+  unfold run
+  rw [header,evalPureExp,hz]
+  change evalPureExp (k+5) d (ρ.bind 8 (.scalar 0)) js more = _
+  rw [more,evalPureExp]
+  change (match evalPureApply (k+3) d f [.nat i] with
+          | some v => evalPureExp (k+4) d _ _ _
+          | none => none) = _
+  cases evalPureApply (k+3) d f [.nat i] with
+  | none => rfl
+  | some g =>
+    dsimp only [Option.bind_some]
+    rw [evalPureExp]
+    change (match evalPureApply (k+2) d g [z] with
+            | some v => evalPureExp (k+3) d _ _ _
+            | none => none) = _
+    cases evalPureApply (k+2) d g [z] with
+    | none => rfl
+    | some w =>
+      let σ := (((ρ.bind 8 (.scalar 0)).bind 4 g).bind 5 w)
+      have hs : evalPureRhs (k+2) d σ (.runtimeCall (.exactNat .sub) [.var 0,.scalar 1]) =
+          some (.nat (n-1)) := arithmetic .sub n 1
+      have ha : evalPureRhs (k+1) d (σ.bind 6 (.nat (n-1)))
+          (.runtimeCall (.exactNat .add) [.var 3,.scalar 1]) = some (.nat (i+1)) :=
+        arithmetic .add i 1
+      dsimp only [Option.bind_some]
+      rw [evalPureExp,hs]
+      change evalPureExp (k+2) d (σ.bind 6 (.nat (n-1))) js _ = _
+      rw [evalPureExp,ha]
+      rfl
+
+end Sinter.Perceus.NatIter

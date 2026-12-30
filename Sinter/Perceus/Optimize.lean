@@ -301,6 +301,8 @@ structure Limits where
   inlineDepth : Nat := 4
   maxWorkers : Nat := 384
   fuseCases : Bool := false
+  /-- Late specialization should not resimplify unrelated procedures. -/
+  onlyRedirects : Bool := false
   deriving Inhabited
 
 open CallArity
@@ -1863,13 +1865,15 @@ private def finitePatterns (path : List Nat) : List Sym → Bool
   | x::xs => finitePattern path x && finitePatterns path xs
 end
 
-def allowed (ds : Table) (w : Key) : Bool :=
-  w.arity ≤ 5 && finitePatterns [] w.pattern && ds[w.fn]?.any fun d =>
+def fits (limit : Nat) (ds : Table) (w : Key) : Bool :=
+  w.arity ≤ limit && finitePatterns [] w.pattern && ds[w.fn]?.any fun d =>
     d.params.length == w.pattern.length && d.signature.returns.isNone &&
     -- A narrower worker can jump back to the original ABI only if its
     -- arguments fit in registers. Otherwise each trip through a specialized
     -- self edge would add a stack frame even for a source tail loop.
-    (w.pattern.length ≤ 5 || !LowerM.hasSelfTail w.fn d.body)
+    (w.pattern.length ≤ max 5 w.arity || !LowerM.hasSelfTail w.fn d.body)
+
+def allowed := fits 5
 
 def specialize (ds : Table) (l : Limits) (pick : Key → Bool) (w : Key) :
     Option (Slot ds) := do
@@ -1890,8 +1894,8 @@ def explore (ds : Table) (l : Limits) (pick : Key → Bool) : Nat → List Key �
       let done := w::seen
       explore ds l pick k (a.code.keys.foldl (extend done) todo) done
 
-def discover (ds : Table) (l : Limits) (select : Key → Bool) : List Key :=
-  let pick := fun w => allowed ds w && select w
+def discover (ds : Table) (l : Limits) (select : Key → Bool) (limit := 5) : List Key :=
+  let pick := fun w => fits limit ds w && select w
   let todo := ds.foldl (init := []) fun keys d =>
     match worker ds true l d (plain 0 d.params.length) pick with
     | some a => a.keys.foldl (extend []) keys
@@ -1900,7 +1904,10 @@ def discover (ds : Table) (l : Limits) (select : Key → Bool) : List Key :=
 
 def original (ds : Table) (l : Limits) (ws : List Key) (d : AnfFunDecl) : AnfFunDecl :=
   match worker ds true l d (plain 0 d.params.length) ws.contains with
-  | some code => if code.keys.all ws.contains then code.out (index ds.length ws) else d
+  | some code =>
+    if code.keys.all ws.contains && !(l.onlyRedirects && code.keys.isEmpty) then
+      code.out (index ds.length ws)
+    else d
   | none => d
 
 def suffix (slots : List (Slot ds)) : Table :=
@@ -1934,15 +1941,16 @@ theorem original_ok (l : Limits) (ws : List Key) (h : World src os i)
   cases worker ds true l d (plain 0 d.params.length) ws.contains with
   | none => exact unchanged
   | some code =>
-    by_cases hc : code.keys.all ws.contains = true
+    by_cases hc : (code.keys.all ws.contains && !(l.onlyRedirects && code.keys.isEmpty)) = true
     · have ar : (code.out (index ds.length ws)).params.length = d.params.length := code.arity _
+      have selected := ((Bool.and_eq_true _ _).mp hc).1
       simp only [hc,ite_true,ar]
       split
       · next hl =>
         have len := eq_of_beq hl
         have run := code.ok (src := src) (os := os) (i := n+1) (idx := index ds.length ws)
           ⟨fun _ => h,hp,fun k hk xs he =>
-            (calls _ (List.contains_iff_mem.mp (List.all_eq_true.mp hc _ hk)) xs he).step⟩ vs len
+            (calls _ (List.contains_iff_mem.mp (List.all_eq_true.mp selected _ hk)) xs he).step⟩ vs len
         have eq : (plain 0 d.params.length).actual vs = vs := by
           change (inputs d.params.length).map _ = _
           rw [len,inputs_val]
@@ -2031,9 +2039,9 @@ structure ScopedBundle (m : AnfModule) (admit : List PureVal → Prop) where
 def buildFor? (m : AnfModule) (l : Limits) (select : Key → Bool)
     (admit : List PureVal → Prop)
     (safe : ∀ extra xs, admit xs → ∀ k, C m.funcs m.entryFunc xs k =
-      C (m.funcs ++ extra) m.entryFunc xs k) : Option (ScopedBundle m admit) := do
+      C (m.funcs ++ extra) m.entryFunc xs k) (limit := 5) : Option (ScopedBundle m admit) := do
   let ds := m.funcs
-  let ws := discover ds l select
+  let ws := discover ds l select limit
   guard (!ws.isEmpty)
   let slots ← ws.mapM (specialize ds l ws.contains)
   let keys := slots.map Slot.key
@@ -2051,13 +2059,21 @@ def buildFor? (m : AnfModule) (l : Limits) (select : Key → Bool)
       exact Inline.equivalent (fun n => (linked l closed n).2.1 m.entryFunc xs) v⟩
   else none
 
-def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true) :
+def Independent (m : AnfModule) : Prop := ∀ extra xs,
+  C m.funcs m.entryFunc xs = C (m.funcs ++ extra) m.entryFunc xs
+
+def buildUsing? (m : AnfModule) (l : Limits) (select : Key → Bool) (limit : Nat)
+    (safe : Independent m) : Option (Bundle m) := do
+  let b ← buildFor? m l select (fun _ => True)
+    (fun extra xs _ => congrFun (safe extra xs)) limit
+  return ⟨b.out,b.keys,fun xs => b.sound xs trivial⟩
+
+def build? (m : AnfModule) (l : Limits) (select : Key → Bool := fun _ => true) (limit := 5) :
     Option (Bundle m) := do
   let ds := m.funcs
   let ⟨a,safe⟩ ← PrivateSlots.infer id ds m.entryFunc 32 (Array.replicate ds.length [])
-  let b ← buildFor? m l select (fun _ => True) fun extra xs _ =>
-    PrivateSlots.independent (a := a) (root := m.entryFunc) safe extra xs
-  return ⟨b.out,b.keys,fun xs => b.sound xs trivial⟩
+  buildUsing? m l select limit (fun _ _ =>
+    funext (PrivateSlots.independent (a := a) (root := m.entryFunc) safe _ _))
 
 end Hybrid
 

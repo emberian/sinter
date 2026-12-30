@@ -30,7 +30,7 @@ theorem local_read (E : KEnv) (r s : Resolve) (ctx : List Binder) (v : KExpr)
 def confined (n : Nat) : Term → Bool
   | .var i => i < n
   | .app _ f a => confined n f && confined n a
-  | .word _ | .erased | .delta _ => true
+  | .word _ | .nat _ | .erased | .delta _ => true
   | _ => false
 
 theorem frame (vs extra : List CicVal) (t : Term) (h : confined vs.length t = true) :
@@ -44,7 +44,7 @@ theorem frame (vs extra : List CicVal) (t : Term) (h : confined vs.length t = tr
     simp only [confined, Bool.and_eq_true] at h
     funext v
     simp only [succeeds_app, ihf h.1, iha h.2]
-  | word | erased | delta =>
+  | word | nat | erased | delta =>
     funext v
     apply propext
     apply exists_congr

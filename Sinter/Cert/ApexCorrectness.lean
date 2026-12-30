@@ -1351,8 +1351,7 @@ def word (x : UInt64) := KExpr.app (.const (.mkStr2 "UInt64" "ofNat") []) (.lit 
 
 open CicErasureSim in
 private theorem literal (x : UInt64) :
-    readExpr env (resolveBase env) none [] (.lit (.natVal x.toNat)) = .ok ⟨.word x,[]⟩ := by
-  simp [readExpr,bounded,x.toNat_lt]
+    readExpr env (resolveBase env) none [] (.lit (.natVal x.toNat)) = .ok ⟨.nat x.toNat,[]⟩ := rfl
 
 open CicErasureSim in
 theorem all_inputs (x : UInt64) (small : x.toNat < 2^63) :
@@ -1360,14 +1359,16 @@ theorem all_inputs (x : UInt64) (small : x.toNat < 2^63) :
   have val : evalCic 8 env [] (word x) = some (.scalar x) := by
     unfold evalCic decode word
     rw [readExpr,literal]
-    rfl
+    change some (CicVal.scalar x.toNat.toUInt64) = _
+    simp
   have args : Inputs env [word x] [false] [.scalar x] [.scalar x] := by
     simpa [Datum.source,Datum.target] using
       Inputs.live (env := env) (word x) (.word x) 8 .nil (by rw [Datum.source]; exact val)
   have call : evalCic 32 env [] (KExpr.app (.const name []) (word x)) = some (.scalar (x+x)) := by
     unfold evalCic decode word
     rw [readExpr,readExpr,readExpr,literal]
-    rfl
+    change some (CicVal.scalar (x.toNat.toUInt64+x.toNat.toUInt64)) = _
+    simp
   exact apex_functional_pipeline_forall_inputs_sound ready [x] [word x] [.scalar x] 32 (x+x)
     (by simpa using small) args call
 

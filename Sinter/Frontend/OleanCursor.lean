@@ -872,6 +872,23 @@ private def promote (q : Work) (names : List KName) : Work :=
     if q.proofs.contains n then q else
       { q with proofs := q.proofs.insert n (), todo := n :: q.todo.filter (· != n) }
 
+/-- The validator walks a rewrite's transitive proof cone. A theorem
+used by the witness (for example funext) must not be left as a signature
+and subsequently mistaken for a custom axiom. Shared expressions can be
+cache hits, so the decoder's *new* references alone are insufficient. -/
+private def proofDependencies (forest : OleanForest) (q : Work) (dc : Constant) : Result Work := do
+  let some (cv,v) := (match dc with
+    | .thmInfo cv v | .defnInfo cv v _ | .opaqueInfo cv v => some (cv,v)
+    | _ => none) | return q
+  let mut q := q
+  for n in exprUsedConsts cv.type ++ exprUsedConsts v do
+    if q.proofs.contains n then continue
+    let ids ← forest.lookup n
+    if ids.any (fun id => (forest.constDir.atId id).any fun slot =>
+        1 ≤ slot.ctorTag && slot.ctorTag ≤ 3) then
+      q := promote (enqueue q [n]) [n]
+  return q
+
 -- Prevent the optimizer from sinking the removal past the decoder call.
 @[noinline] private def detach (a : Array Selected) (i : Nat) : Option (Selected × Array Selected) := do
   let x ← a[i]?
@@ -898,10 +915,11 @@ private def walk (forest : OleanForest) (compileRules : Bool) : Nat → Work →
         let some f := forest.files[i]? | throw (.invalidArray i)
         let some (s,rest) := detach selected i | throw (.invalidArray i)
         let p := row.partBase + row.constObjOff.toUInt64
-        let (dc,refs,s) ← demand f p s id.toNat (row.ctorTag == 2 && q.proofs.contains n)
+        let (dc,refs,s) ← demand f p s id.toNat (q.proofs.contains n)
         let name := DecodedConstant.name dc
         if name != n then throw (.wrongConstantName n name)
         q := enqueue q refs
+        if q.proofs.contains n then q ← proofDependencies forest q dc
         q := enqueue q (blockMembers f.names.count dc)
         if row.ctorTag == 1 || row.ctorTag == 3 then q := enqueue q [.str n "_unsafe_rec"]
         if let some impl := n.loweringDependency? then q := enqueue q [impl]
