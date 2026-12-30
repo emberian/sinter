@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Backend.CodeBuf
 import Trjitt.AxiomGate
 import Trjitt.ByteBounds
 
@@ -12,8 +13,7 @@ directly by Apple `dyld4` (`dlopen` / `dlsym` after `codesign -s -`) with:
 - `16 KB` (`0x4000`) page-aligned `LC_SEGMENT_64` segments (`__TEXT` mapped `R|X` at `0x0`,
   `__LINKEDIT` mapped `R` at `alignUp 0x4000`), `LC_ID_DYLIB`, `LC_UUID`, `LC_DYLD_EXPORTS_TRIE`,
   `LC_SYMTAB`, `LC_DYSYMTAB`, and `LC_BUILD_VERSION`.
-- Linear-time `List UInt8` construction (Tomar `2611.00373` kernel-WHNF discipline) with universal
-  header proof (`writeHostMachO64Dylib_header`), symbol round-trip proof, and `#tooth` refusal proof.
+- Headers, symbol records and strings are written into contiguous buffers.
 -/
 
 set_option autoImplicit false
@@ -41,151 +41,96 @@ def LC_DYLD_EXPORTS_TRIE : UInt32 := 0x80000033
 def arm64PageSize    : Nat := 0x4000 -- 16 KiB on Apple Silicon
 def defaultCodeStart : Nat := 0x400
 
-@[inline] def u16Bytes (v : UInt16) : List UInt8 :=
-  [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8]
-
-@[inline] def u32Bytes (v : UInt32) : List UInt8 :=
-  [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8,
-   ((v >>> 16) &&& 0xFF).toUInt8, ((v >>> 24) &&& 0xFF).toUInt8]
-
-@[inline] def u64Bytes (v : UInt64) : List UInt8 :=
-  u32Bytes v.toUInt32 ++ u32Bytes (v >>> 32).toUInt32
+open Sinter.Backend
 
 @[inline] def alignUp (align n : Nat) : Nat :=
   let rem := n % align
   if rem == 0 then n else n + (align - rem)
 
-def padListTo (target : Nat) (bs : List UInt8) : List UInt8 :=
-  if bs.length < target then bs ++ List.replicate (target - bs.length) 0 else bs
+private def fixed16 (b : CodeBuf) (name : String) :=
+  let data := name.toUTF8.extract 0 16
+  (b.put data).zeros (16 - data.size)
 
-/-- Exact 16-byte ASCII segment/section name padded with NULs. -/
-def fixed16Bytes (s : String) : List UInt8 :=
-  let bs := s.toUTF8.data.toList.take 16
-  bs ++ List.replicate (16 - bs.length) 0
+private def leb (b : CodeBuf) (v : Nat) : Nat → CodeBuf
+  | 0 => b.push8 (v.toUInt8 &&& 127)
+  | k+1 =>
+    let low := v.toUInt8 &&& 127
+    if v < 128 then b.push8 low else leb (b.push8 (low ||| 128)) (v / 128) k
 
-/-- Encode a `Nat` as unsigned LEB128 (`fuel`-bounded structural recursion). -/
-def encodeUleb128Aux : Nat → Nat → List UInt8
-  | 0, v => [v.toUInt8 &&& 0x7F]
-  | fuel + 1, v =>
-    let low := (v % 128).toUInt8
-    let rest := v / 128
-    if rest == 0 then [low]
-    else (low ||| 0x80) :: encodeUleb128Aux fuel rest
+/-- The edge strings and fixed-width child references determine the
+root size before the terminal records are appended. -/
+private def linkEdit (start : Nat) (exports : List MachOExport) :
+    ByteArray × Nat × Nat := Id.run do
+  let n := exports.length
+  let names := exports.foldl (fun sz e => sz + e.name.utf8ByteSize + 2) 0
+  let root := 2 + names + 2 * n
+  let mut trie := (CodeBuf.empty (root + 24*n + names + 16)).push2 0 n.toUInt8
+  let mut terms := CodeBuf.empty (6 * n)
+  let mut syms := CodeBuf.empty (16 * n)
+  let mut strings := (CodeBuf.empty (names + 8)).push8 0
+  for e in exports do
+    let name := e.name.toUTF8
+    let child := root + terms.size
+    trie := trie.push8 95 |>.put name |>.push8 0
+      |>.push2 (child.toUInt8 ||| 128) ((child / 128).toUInt8 &&& 127)
+    let addr := start + e.codeOff
+    let width := min 11 (addr.log2 / 7 + 1)
+    terms := (leb (terms.push2 (width + 1).toUInt8 0) addr 10).push8 0
+    syms := syms.pushU32LE strings.size.toUInt32 |>.push4 0x0f 1 0 0 |>.pushU64LE addr.toUInt64
+    strings := strings.push8 95 |>.put name |>.push8 0
+  trie := trie.put terms.bytes
+  let trieSize := alignUp 8 trie.size
+  let strSize := alignUp 8 strings.size
+  let b := trie.padTo trieSize |>.put syms.bytes |>.put (strings.padTo strSize).bytes
+  return (b.bytes, trieSize, strSize)
 
-def encodeUleb128 (v : Nat) : List UInt8 :=
-  encodeUleb128Aux 10 v
+private def commands (installName : String) (n codeStart codeSize textSize linkSize trieSize
+    strSize : Nat) : ByteArray :=
+  let vmSize := alignUp arm64PageSize (max 1 linkSize)
+  let symOff := textSize + trieSize
+  let strOff := symOff + 16*n
+  let idSize := alignUp 8 (25 + installName.utf8ByteSize)
+  let b := (CodeBuf.empty (392 + idSize)).pushU32LE LC_SEGMENT_64 |>.pushU32LE 152
+  let b := fixed16 b "__TEXT" |>.pushU64LE 0 |>.pushU64LE textSize.toUInt64
+    |>.pushU64LE 0 |>.pushU64LE textSize.toUInt64
+    |>.pushU32LE 5 |>.pushU32LE 5 |>.pushU32LE 1 |>.pushU32LE 0
+  let b := fixed16 (fixed16 b "__text") "__TEXT"
+    |>.pushU64LE codeStart.toUInt64 |>.pushU64LE codeSize.toUInt64
+    |>.pushU32LE codeStart.toUInt32 |>.pushU32LE 2 |>.pushU64LE 0 |>.pushU32LE 0x80000400
+    |>.zeros 12 |>.pushU32LE LC_SEGMENT_64 |>.pushU32LE 72
+  let b := fixed16 b "__LINKEDIT" |>.pushU64LE textSize.toUInt64 |>.pushU64LE vmSize.toUInt64
+    |>.pushU64LE textSize.toUInt64 |>.pushU64LE linkSize.toUInt64
+    |>.pushU32LE 1 |>.pushU32LE 1 |>.pushU64LE 0
+  let b := b.pushU32LE LC_ID_DYLIB |>.pushU32LE idSize.toUInt32
+    |>.pushU32LE 24 |>.pushU32LE 2 |>.pushU32LE 0x10000 |>.pushU32LE 0x10000
+    |>.put installName.toUTF8 |>.zeros (idSize - (24 + installName.utf8ByteSize))
+  let b := b.pushU32LE LC_UUID |>.pushU32LE 24
+  let b := fixed16 b "MACH1KHZARM64DY0"
+    |>.pushU32LE LC_DYLD_EXPORTS_TRIE |>.pushU32LE 16
+    |>.pushU32LE textSize.toUInt32 |>.pushU32LE trieSize.toUInt32
+    |>.pushU32LE LC_SYMTAB |>.pushU32LE 24 |>.pushU32LE symOff.toUInt32 |>.pushU32LE n.toUInt32
+    |>.pushU32LE strOff.toUInt32 |>.pushU32LE strSize.toUInt32
+    |>.pushU32LE LC_DYSYMTAB |>.pushU32LE 80 |>.zeros 12
+    |>.pushU32LE n.toUInt32 |>.pushU32LE n.toUInt32 |>.zeros 52
+  let b := b.pushU32LE LC_BUILD_VERSION |>.pushU32LE 24 |>.pushU32LE 1
+    |>.pushU32LE 0x000F0000 |>.pushU32LE 0x000F0000 |>.pushU32LE 0
+  b.bytes
 
-/-- Build a flat-root `LC_DYLD_EXPORTS_TRIE` for distinct non-prefix exported symbol names. -/
-def buildExportsTrieList (codeStart : Nat) (exports : List MachOExport) : List UInt8 :=
-  if exports.isEmpty then
-    padListTo 8 [0, 0]
-  else
-    let terms : List (List UInt8) := exports.map fun ex =>
-      let addrBytes := encodeUleb128 (codeStart + ex.codeOff)
-      let payload := (0x00 : UInt8) :: addrBytes
-      [payload.length.toUInt8] ++ payload ++ [0x00]
-    let edgeStrings : List (List UInt8) := exports.map fun ex =>
-      ("_" ++ ex.name).toUTF8.data.toList ++ [0]
-    let rootSize := 2 + edgeStrings.foldl (fun acc s => acc + s.length + 2) 0
-    let (_, edgesAcc) := (edgeStrings.zip terms).foldl (init := (rootSize, ([] : List UInt8)))
-      fun (curChildOff, acc) (s, t) =>
-        let uleb2 : List UInt8 := [((curChildOff % 128).toUInt8 ||| 0x80), ((curChildOff / 128) % 128).toUInt8]
-        (curChildOff + t.length, acc ++ s ++ uleb2)
-    let raw := [0x00, exports.length.toUInt8] ++ edgesAcc ++ terms.foldl (· ++ ·) []
-    padListTo (alignUp 8 raw.length) raw
+private def header (capacity size : Nat) :=
+  (CodeBuf.empty capacity).pushU32LE MH_MAGIC_64 |>.pushU32LE CPU_TYPE_ARM64
+    |>.pushU32LE 0 |>.pushU32LE MH_DYLIB |>.pushU32LE 8 |>.pushU32LE size.toUInt32
+    |>.pushU32LE 0x00100085 |>.pushU32LE 0
 
-/-- Build Mach-O `nlist_64` symbol table (`16 B` per symbol) + 8-byte-aligned string table. -/
-def buildSymtabList (codeStart : Nat) (exports : List MachOExport) : List UInt8 × List UInt8 :=
-  let (strTab, nlists) := exports.foldl
-    (init := ([(0 : UInt8)], ([] : List UInt8)))
-    fun (strs, syms) ex =>
-      let strIdx := strs.length.toUInt32
-      let symBytes := ("_" ++ ex.name).toUTF8.data.toList
-      let strs' := strs ++ symBytes ++ [0]
-      let syms' := syms ++ u32Bytes strIdx ++ [0x0F, 1] ++ u16Bytes 0 ++
-                   u64Bytes (codeStart + ex.codeOff).toUInt64
-      (strs', syms')
-  (nlists, padListTo (alignUp 8 strTab.length) strTab)
-
-/-- Build the exact `List UInt8` of a standalone ARM64 `MH_DYLIB` (`.dylib`) with ZERO `LC_LOAD_DYLIB`s. -/
-def buildHostMachO64DylibList (installName : String) (exports : List MachOExport)
-    (codeList : List UInt8) : List UInt8 :=
-  let code := if codeList.isEmpty then u32Bytes 0xD65F03C0 else codeList
-  let codeStart := defaultCodeStart
-  let textSegSize := alignUp arm64PageSize (codeStart + code.length)
-  let trie := buildExportsTrieList codeStart exports
-  let (nlists, strTab) := buildSymtabList codeStart exports
-  let trieOff := textSegSize
-  let symOff  := trieOff + trie.length
-  let strOff  := symOff + nlists.length
-  let linkeditData := trie ++ nlists ++ strTab
-  let linkeditVmSize := alignUp arm64PageSize (max 1 linkeditData.length)
-
-  -- 1. LC_SEGMENT_64 (__TEXT + __text) = 152 B
-  let lcText :=
-    u32Bytes LC_SEGMENT_64 ++ u32Bytes 152 ++ fixed16Bytes "__TEXT" ++
-    u64Bytes 0 ++ u64Bytes textSegSize.toUInt64 ++
-    u64Bytes 0 ++ u64Bytes textSegSize.toUInt64 ++
-    u32Bytes 5 ++ u32Bytes 5 ++ u32Bytes 1 ++ u32Bytes 0 ++
-    fixed16Bytes "__text" ++ fixed16Bytes "__TEXT" ++
-    u64Bytes codeStart.toUInt64 ++ u64Bytes code.length.toUInt64 ++
-    u32Bytes codeStart.toUInt32 ++ u32Bytes 2 ++
-    u32Bytes 0 ++ u32Bytes 0 ++ u32Bytes 0x80000400 ++
-    u32Bytes 0 ++ u32Bytes 0 ++ u32Bytes 0
-
-  -- 2. LC_SEGMENT_64 (__LINKEDIT) = 72 B
-  let lcLinkedit :=
-    u32Bytes LC_SEGMENT_64 ++ u32Bytes 72 ++ fixed16Bytes "__LINKEDIT" ++
-    u64Bytes textSegSize.toUInt64 ++ u64Bytes linkeditVmSize.toUInt64 ++
-    u64Bytes textSegSize.toUInt64 ++ u64Bytes linkeditData.length.toUInt64 ++
-    u32Bytes 1 ++ u32Bytes 1 ++ u32Bytes 0 ++ u32Bytes 0
-
-  -- 3. LC_ID_DYLIB
-  let idUtf8 := installName.toUTF8.data.toList ++ [0]
-  let idCmdSize := alignUp 8 (24 + idUtf8.length)
-  let lcId := padListTo idCmdSize (
-    u32Bytes LC_ID_DYLIB ++ u32Bytes idCmdSize.toUInt32 ++
-    u32Bytes 24 ++ u32Bytes 2 ++ u32Bytes 0x10000 ++ u32Bytes 0x10000 ++ idUtf8)
-
-  -- 4. LC_UUID (24 B)
-  let lcUuid := u32Bytes LC_UUID ++ u32Bytes 24 ++ fixed16Bytes "MACH1KHZARM64DY0"
-
-  -- 5. LC_DYLD_EXPORTS_TRIE (16 B)
-  let lcTrie := u32Bytes LC_DYLD_EXPORTS_TRIE ++ u32Bytes 16 ++
-                u32Bytes trieOff.toUInt32 ++ u32Bytes trie.length.toUInt32
-
-  -- 6. LC_SYMTAB (24 B)
-  let lcSym := u32Bytes LC_SYMTAB ++ u32Bytes 24 ++
-               u32Bytes symOff.toUInt32 ++ u32Bytes exports.length.toUInt32 ++
-               u32Bytes strOff.toUInt32 ++ u32Bytes strTab.length.toUInt32
-
-  -- 7. LC_DYSYMTAB (80 B: iundefsym = iextdefsym + nextdefsym = exports.length)
-  let lcDysym := u32Bytes LC_DYSYMTAB ++ u32Bytes 80 ++
-                 u32Bytes 0 ++ u32Bytes 0 ++
-                 u32Bytes 0 ++ u32Bytes exports.length.toUInt32 ++
-                 u32Bytes exports.length.toUInt32 ++ u32Bytes 0 ++
-                 List.replicate (12 * 4) 0
-
-  -- 8. LC_BUILD_VERSION (24 B)
-  let lcBuild := u32Bytes LC_BUILD_VERSION ++ u32Bytes 24 ++
-                 u32Bytes 1 ++ u32Bytes 0x000F0000 ++ u32Bytes 0x000F0000 ++ u32Bytes 0
-
-  let lcs := lcText ++ lcLinkedit ++ lcId ++ lcUuid ++ lcTrie ++ lcSym ++ lcDysym ++ lcBuild
-  let hdr := u32Bytes MH_MAGIC_64 ++ u32Bytes CPU_TYPE_ARM64 ++
-             u32Bytes 0 ++ u32Bytes MH_DYLIB ++
-             u32Bytes 8 ++ u32Bytes lcs.length.toUInt32 ++
-             u32Bytes 0x00100085 ++ u32Bytes 0
-
-  let preCode := hdr ++ lcs
-  let padCode := List.replicate (codeStart - preCode.length) 0
-  let curText := codeStart + code.length
-  let padText := List.replicate (textSegSize - curText) 0
-  preCode ++ padCode ++ code ++ padText ++ linkeditData
-
-/-- Emit a standalone Apple Silicon ARM64 `MH_DYLIB` (`.dylib`) with ZERO `LC_LOAD_DYLIB` imports. -/
 def writeHostMachO64Dylib (installName : String) (exports : List MachOExport)
     (codeBytes : ByteArray) : ByteArray :=
-  ByteArray.mk { toList := buildHostMachO64DylibList installName exports codeBytes.data.toList }
+  let code := if codeBytes.size == 0 then ((CodeBuf.empty 4).pushU32LE 0xD65F03C0).bytes else codeBytes
+  let start := max defaultCodeStart (32 + 392 + alignUp 8 (25 + installName.utf8ByteSize))
+  let text := alignUp arm64PageSize (start + code.size)
+  let link := linkEdit start exports
+  let cmds := commands installName exports.length start code.size text link.1.size link.2.1 link.2.2
+  let b := (header (text + link.1.size) cmds.size).put cmds |>.zeros (start - (32 + cmds.size))
+  let b := (b.put code).zeros (text - (start + code.size))
+  (b.put link.1).bytes
 
 /-! ## Pure-Lean Mach-O64 Validator & Symbol-Table Loader Model (`List.drop` WHNF Friendly) -/
 
@@ -210,13 +155,13 @@ structure ParsedMachODylib where
   strSize         : Nat
   deriving DecidableEq, Repr
 
-private def scanLoadCmdsList (bs : List UInt8) (totalLen : Nat) :
+private def scanLoadCmdsWith (rd32 : Nat → UInt32) (rd64 : Nat → UInt64) (totalLen : Nat) :
     Nat → Nat → ParsedMachODylib → Option ParsedMachODylib
   | 0, _, acc => some acc
   | k + 1, off, acc =>
     if off + 8 > totalLen then none else
-    let cmd     := rdU32List bs off
-    let cmdSize := (rdU32List bs (off + 4)).toNat
+    let cmd     := rd32 off
+    let cmdSize := (rd32 (off + 4)).toNat
     if cmdSize < 8 || off + cmdSize > totalLen then none else
     let acc' :=
       if cmd == LC_LOAD_DYLIB then
@@ -226,19 +171,19 @@ private def scanLoadCmdsList (bs : List UInt8) (totalLen : Nat) :
       else if cmd == LC_DYLD_EXPORTS_TRIE then
         { acc with hasExportsTrie := true }
       else if cmd == LC_SEGMENT_64 && cmdSize ≥ 72 then
-        let vmsize := (rdU64List bs (off + 32)).toNat
+        let vmsize := (rd64 (off + 32)).toNat
         let aligned := (vmsize > 0 && vmsize % arm64PageSize == 0)
         { acc with textAligned16K := acc.textAligned16K && aligned }
       else if cmd == LC_SYMTAB && cmdSize == 24 then
         { acc with
-          symOff  := (rdU32List bs (off + 8)).toNat
-          numSyms := (rdU32List bs (off + 12)).toNat
-          strOff  := (rdU32List bs (off + 16)).toNat
-          strSize := (rdU32List bs (off + 20)).toNat }
+          symOff  := (rd32 (off + 8)).toNat
+          numSyms := (rd32 (off + 12)).toNat
+          strOff  := (rd32 (off + 16)).toNat
+          strSize := (rd32 (off + 20)).toNat }
       else acc
-    scanLoadCmdsList bs totalLen k (off + cmdSize) acc'
+    scanLoadCmdsWith rd32 rd64 totalLen k (off + cmdSize) acc'
 
-/-- Parse and validate an ARM64 `MH_DYLIB` image. -/
+/-- Parse and validate an ARM64 `MH_DYLIB` image (list spec for kernel proofs). -/
 def parseMachO64Dylib (img : ByteArray) : Option ParsedMachODylib :=
   let bs := img.data.toList
   let total := bs.length
@@ -250,10 +195,74 @@ def parseMachO64Dylib (img : ByteArray) : Option ParsedMachODylib :=
   let szcmds   := (rdU32List bs 20).toNat
   if !(magic == MH_MAGIC_64 && cputype == CPU_TYPE_ARM64 && filetype == MH_DYLIB) then none else
   if 32 + szcmds > total then none else
-  scanLoadCmdsList bs total ncmds 32 {
+  scanLoadCmdsWith (rdU32List bs) (rdU64List bs) total ncmds 32 {
     numCmds := ncmds, hasUuid := false, hasExportsTrie := false,
     numLoadedDylibs := 0, textAligned16K := true,
     symOff := 0, numSyms := 0, strOff := 0, strSize := 0 }
+
+private def rdU64Direct (img : ByteArray) (off : Nat) : UInt64 :=
+  (CodeBuf.readU32LE img off).toUInt64 ||| ((CodeBuf.readU32LE img (off + 4)).toUInt64 <<< 32)
+
+/-- Direct `ByteArray` header & load-command validator (zero `img.data.toList` copy). -/
+private def parseMachO64DylibDirect (img : ByteArray) : Option ParsedMachODylib :=
+  let total := img.size
+  if total < 32 then none else
+  let magic    := CodeBuf.readU32LE img 0
+  let cputype  := CodeBuf.readU32LE img 4
+  let filetype := CodeBuf.readU32LE img 12
+  let ncmds    := (CodeBuf.readU32LE img 16).toNat
+  let szcmds   := (CodeBuf.readU32LE img 20).toNat
+  if !(magic == MH_MAGIC_64 && cputype == CPU_TYPE_ARM64 && filetype == MH_DYLIB) then none else
+  if 32 + szcmds > total then none else
+  scanLoadCmdsWith (CodeBuf.readU32LE img) (rdU64Direct img) total ncmds 32 {
+    numCmds := ncmds, hasUuid := false, hasExportsTrie := false,
+    numLoadedDylibs := 0, textAligned16K := true,
+    symOff := 0, numSyms := 0, strOff := 0, strSize := 0 }
+
+private theorem list_drop_eq_cons4 {α : Type} (xs : List α) (off : Nat) (h : off + 4 ≤ xs.length) :
+    xs.drop off = xs[off] :: xs[off + 1] :: xs[off + 2] :: xs[off + 3] :: xs.drop (off + 4) := by
+  have h0 : xs.drop off = xs[off] :: xs.drop (off + 1) := List.drop_eq_getElem_cons (by omega)
+  have h1 : xs.drop (off + 1) = xs[off + 1] :: xs.drop (off + 2) := List.drop_eq_getElem_cons (by omega)
+  have h2 : xs.drop (off + 2) = xs[off + 2] :: xs.drop (off + 3) := List.drop_eq_getElem_cons (by omega)
+  have h3 : xs.drop (off + 3) = xs[off + 3] :: xs.drop (off + 4) := List.drop_eq_getElem_cons (by omega)
+  rw [h0, h1, h2, h3]
+
+private theorem rdU32List_eq_readU32LE (img : ByteArray) (off : Nat) :
+    rdU32List img.data.toList off = CodeBuf.readU32LE img off := by
+  unfold rdU32List CodeBuf.readU32LE
+  have hlen : img.data.toList.length = img.size := Array.length_toList
+  by_cases h : off + 4 ≤ img.size
+  · rw [dite_eq_left h, list_drop_eq_cons4 img.data.toList off (by omega)]
+    rfl
+  · rw [dite_eq_right h]
+    have hdLen : (img.data.toList.drop off).length < 4 := by
+      rw [List.length_drop, hlen]; omega
+    cases hd : img.data.toList.drop off with
+    | nil => rfl
+    | cons a l1 =>
+      cases l1 with
+      | nil => rfl
+      | cons b l2 =>
+        cases l2 with
+        | nil => rfl
+        | cons c l3 =>
+          cases l3 with
+          | nil => rfl
+          | cons d l4 =>
+            rw [hd] at hdLen; simp at hdLen; omega
+
+@[csimp] private theorem parseMachO64Dylib_direct : @parseMachO64Dylib = @parseMachO64DylibDirect := by
+  funext img
+  have h32 : rdU32List img.data.toList = CodeBuf.readU32LE img := by
+    funext off; exact rdU32List_eq_readU32LE img off
+  have h64 : rdU64List img.data.toList = rdU64Direct img := by
+    funext off; unfold rdU64List rdU64Direct; rw [h32]
+  unfold parseMachO64Dylib parseMachO64DylibDirect
+  dsimp only
+  have hlen : img.data.toList.length = img.size := Array.length_toList
+  rw [h32, h64, hlen]
+
+#trjitt_verify_axioms parseMachO64Dylib_direct
 
 /-- Check that a `.dylib` is a standalone, 16 KB-aligned ARM64 `MH_DYLIB` with ZERO `LC_LOAD_DYLIB` deps. -/
 def checkStandaloneMachO64 (img : ByteArray) : Bool :=
@@ -269,7 +278,7 @@ def lookupMachOSym (img : ByteArray) (cNameBytes : List UInt8) : Option UInt64 :
   match parseMachO64Dylib img with
   | none => none
   | some p =>
-    let target := (0x5F : UInt8) :: cNameBytes ++ [0] -- '_' :: name ++ '\0'
+    let target := (0x5F : UInt8) :: cNameBytes.concat 0
     let symRegion := bs.drop p.symOff
     let strRegion := bs.drop p.strOff
     (List.range p.numSyms).findSome? fun i =>
@@ -289,17 +298,16 @@ def lookupMachOSym (img : ByteArray) (cNameBytes : List UInt8) : Option UInt64 :
 theorem writeHostMachO64Dylib_header (installName : String) (exports : List MachOExport) (code : ByteArray) :
     let bs := (writeHostMachO64Dylib installName exports code).data.toList
     rdU32List bs 0 = MH_MAGIC_64 ∧ rdU32List bs 4 = CPU_TYPE_ARM64 ∧ rdU32List bs 12 = MH_DYLIB := by
-  unfold writeHostMachO64Dylib buildHostMachO64DylibList u32Bytes MH_MAGIC_64 CPU_TYPE_ARM64 MH_DYLIB
-  dsimp only
-  simp only [List.cons_append, List.nil_append]
+  simp only [writeHostMachO64Dylib, CodeBuf.put, CodeBuf.zeros, ByteArray.toList_data_append,
+    List.append_assoc]
   exact ⟨rfl, rfl, rfl⟩
 
 #trjitt_verify_axioms writeHostMachO64Dylib_header
 
 /-- Two-symbol ARM64 `.dylib` (`mach_add42` at `+0`, `mach_sub1` at `+8`). -/
 def sampleHostDylib : ByteArray :=
-  let code := ByteArray.mk { toList := u32Bytes 0x9100A800 ++ u32Bytes 0xD65F03C0 ++
-                                       u32Bytes 0xD1000400 ++ u32Bytes 0xD65F03C0 }
+  let code := ((CodeBuf.empty 16).pushU32LE 0x9100A800 |>.pushU32LE 0xD65F03C0
+    |>.pushU32LE 0xD1000400 |>.pushU32LE 0xD65F03C0).bytes
   writeHostMachO64Dylib "@rpath/libsinter_sbpf.dylib"
     [{ name := "mach_add42", codeOff := 0 },
      { name := "mach_sub1",  codeOff := 8 }]

@@ -17,6 +17,8 @@ namespace Sinter.Cert
 
 open Sinter.Ir Sinter.Backend Sinter.Backend.X64 Sinter.Backend.Arm64
 
+attribute [local simp] Encoding.view_length
+
 /-! ## 1. Head-Consuming Linear `List UInt8` Byte Stream Matcher -/
 
 /-- Consume `expected` from the head of `rem` in $O(|expected|)$ structural `List` steps. -/
@@ -150,6 +152,7 @@ private def flowOf (fn : SinterFunc) (blk : SinterBlock) (slots : List SinterSlo
     (joinRegs u ((slotUses fn sl).filter fun r => !d.contains r), joinRegs d (slotDefs sl))
   let succs := match slots.getLast? with
     | some (.br b ..) => [b.toNat]
+    | some (.brTable _ off n d _) => fn.tableEdges off n d
     | some (.brCond _ t _ _ f ..) => [t.toNat, f.toNat]
     | _ => []
   ⟨params, slots, uses, defs, succs⟩
@@ -174,7 +177,7 @@ private def solveLive (blocks : List Flow) : Nat → List RegSet → Option (Lis
 private def regRead {α : Type} (a : Array α) (i : Nat) := a.toList[i]?
 private def regReadFast {α : Type} (a : Array α) (i : Nat) := a[i]?
 
-@[csimp] private theorem regRead_eq : @regRead = @regReadFast := by
+private theorem regRead_eq : @regRead = @regReadFast := by
   funext α a i
   simp [regRead, regReadFast]
 
@@ -182,12 +185,12 @@ private def regReadFast {α : Type} (a : Array α) (i : Nat) := a[i]?
 
 /-- The read and write phases are distinct. A result may reuse a dying input,
     but even an unused result with storage must not overwrite a live value. -/
-def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
-    (maxSimd : Nat := 12) : Bool := Id.run do
+def checkStorage (fn : SinterFunc) (plan : AllocPlan) (maxPhys maxSimd : Nat)
+    (data : ReplayData) : Bool := Id.run do
   if plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
       plan.numSimdUsed.toNat > maxSimd then return false
   let locs := plan.locs.toList
-  let loc (r : VReg) := (regRead plan.locs r.toNat).getD .erased
+  let loc (r : VReg) := (regReadFast plan.locs r.toNat).getD .erased
   let boundsOk := locs.all fun
     | .physGpr p => p < plan.numPhysUsed && p.toNat < maxPhys
     | .physSimd p => p < plan.numSimdUsed && p.toNat < maxSimd
@@ -195,15 +198,15 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
     | .spill128 s => s < plan.numSpill128
     | .erased => true
   if !boundsOk then return false
-  let some slices := fn.blockSlices | return false
+  let some slices := data.slices | return false
   let blocks := (fn.blocks.toList.zip slices.toList).map fun (b, sls) => flowOf fn b sls
   let some ins := solveLive blocks (blocks.length + 1) (List.replicate blocks.length [])
     | return false
-  let readable (r : VReg) := match regRead fn.regTypes r.toNat with
+  let readable (r : VReg) := match regReadFast fn.regTypes r.toNat with
     | none => false
     | some ty => ty == .tok || ty == .shapeGuard ||
         (loc r != .erased && (loc r).isSimd == (ty == .f32 || ty == .f64 || ty == .v128))
-  let writable (r : VReg) := match regRead fn.regTypes r.toNat with
+  let writable (r : VReg) := match regReadFast fn.regTypes r.toNat with
     | none => false
     | some ty =>
       let l := loc r
@@ -211,10 +214,10 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
       else ty != .tok && ty != .shapeGuard &&
         l.isSimd == (ty == .f32 || ty == .f64 || ty == .v128)
   let distinct (rs : RegSet) := noDupLocs (rs.map loc)
-  let some slots := fn.decodeAllSlots | return false
+  let some slots := data.slots | return false
   if !(List.range fn.numRegs.toNat).all (fun i => writable i.toUInt16) then return false
   if !slots.all (fun sl => (slotUses fn sl).all readable && (slotDefs sl).all writable) then return false
-  let obs := (computeObserveLiveSets fn).map fun (id, bi, pc, rs) =>
+  let obs := data.points.obs.map fun (id, bi, pc, rs) =>
     (id, bi, pc, rs.map fun r => (r, loc r))
   if plan.liveAtObs != obs then return false
   return blocks.all fun b =>
@@ -223,6 +226,10 @@ def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
       let before := joinRegs (after.filter fun r => !defs.contains r) (slotUses fn sl)
       (before, ok && distinct (joinRegs after defs) && distinct before)
     ok && distinct (joinRegs entry b.params)
+
+def checkAllocNonAliasing (fn : SinterFunc) (plan : AllocPlan) (maxPhys : Nat)
+    (maxSimd : Nat := 12) : Bool :=
+  checkStorage fn plan maxPhys maxSimd (replayData fn)
 
 /-! ## 3. Total x86-64 Binary Certificate Verifier (`checkNativeModuleX64`) -/
 
@@ -234,34 +241,35 @@ private def shortValidX64 (fn : SinterFunc) (fw : X64FuncWitness)
 
 /-! ## Reconstruct the complete byte and observation partition -/
 
-/-- One piece per prologue and per slot, in reverse order while building.
-    The cursor is absolute, so identical local observation IDs in different
-    functions cannot be exchanged. -/
+/-- Independent replay writes directly into a contiguous image. The list
+projection is used only for statement and proof of the slice lemmas. -/
 structure NativeLayout where
   cursor : Nat := 0
-  piecesRev : List (List UInt8) := []
+  revChunks : List (List UInt8) := []
   obsRev : List ObserveEntry := []
+  deriving DecidableEq
 
-def NativeLayout.bytes (l : NativeLayout) := l.piecesRev.reverse.flatten
+def NativeLayout.bytes (l : NativeLayout) : List UInt8 := l.revChunks.reverse.flatten
 
-private def NativeLayout.push (l : NativeLayout) (bytes : List UInt8) : NativeLayout :=
-  { l with cursor := l.cursor + bytes.length, piecesRev := bytes :: l.piecesRev }
+private def NativeLayout.push (l : NativeLayout) (e : Encoding) : NativeLayout :=
+  { l with cursor := l.cursor + e.length, revChunks := e.view :: l.revChunks }
 
 private structure Templates where
   plan : AllocPlan
   entry : Nat
   offsets : Array Nat
   alignment : Nat
-  prologue : List UInt8
-  body : Nat → SinterSlot → Option (List UInt8)
-  term : Nat → Nat → SinterSlot → Option (List UInt8)
+  prologue : Encoding
+  body : Nat → SinterSlot → Option Encoding
+  term : Nat → Nat → SinterSlot → Option Encoding
   physical : RegLoc → PhysLoc
 
-private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout) :
+private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout)
+    (windows := fn.blockSlices) :
     Option NativeLayout := do
   guard (start.cursor == t.entry && t.entry % t.alignment == 0 &&
     t.prologue.length % t.alignment == 0 && t.offsets.size == fn.blocks.size)
-  let slices ← fn.blockSlices
+  let slices ← windows
   let (out, stop) ← (List.range fn.blocks.size).foldlM
       (init := (start.push t.prologue, 0)) fun (cur, first) bi => do
     let blk ← fn.blocks[bi]?
@@ -293,32 +301,54 @@ private def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout) 
   guard (stop == fn.numOps.toNat)
   pure out
 
-private def stepX64With (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
+private def withReplay (ir : SinterModule) (fetch : Nat → SinterFunc → ReplayData)
+    (i : Nat) (k : SinterFunc → ReplayData → Option NativeLayout) : Option NativeLayout := do
+  let f ← ir.funcs[i]?
+  k f (fetch i f)
+
+private theorem withReplay_eq (ir : SinterModule) (cache : ModuleReplay ir) :
+    withReplay ir cache.fetch = withReplay ir (fun _ => replayData) := by
+  funext i k
+  unfold withReplay
+  cases h : ir.funcs[i]? with
+  | none => rfl
+  | some f => simp only [Option.bind_eq_bind, Option.bind_some, cache.fetch_eq h]
+
+#trjitt_verify_axioms withReplay_eq
+
+private def stepX64Cached (fetch : Nat → SinterFunc → ReplayData) (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
   let entries := (w.funcs.toList.map (·.entryOff)).toArray
   let offsets := if heap then X64.heapTargets ir entries else entries
-  fun l fi => do
-    let fn ← ir.funcs[fi]?
+  fun l fi => withReplay ir fetch fi fun fn data => do
     let fw ← w.funcs[fi]?
     let a := fw.alloc
-    let info := X64.flow fn a heap
+    let table := data.table
+    let calls := data.calls
+    let live := indexCallLive fn.numRegs.toNat data.points.calls
+    let info := if fn.blocks.size == 1 then ({} : BranchInfo) else
+      branchInfoWith fn (heap && (X64.incoming fn a).isEmpty) (data.slices.getD #[])
+    let frame := X64.replayFrame fn a heap table calls
     guard (fw.shortFlags.size == fn.blocks.size)
-    -- Capture liveness before choosing the ABI. Computing it inside
-    -- either branch of the callback repeats the analysis for every slot.
-    let live := computeCallLiveSets fn
+    let prologue := if heap then X64.heapEntry fn.arity ++
+        (if info.delayed.isSome then Encoding.nil else frame.1.1)
+      else frame.1.1
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
-      prologue := if heap then X64.heapPrologue fn a else X64.emitPrologue fn a
-      body := X64.bodyTemplate heap live fn a offsets info
+      prologue
+      body := X64.bodyWithFrame heap live fn a offsets info frame.1.1
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
         guard (shortValidX64 fn fw info bi off s1 s2 sl)
-        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl bi info heap
+        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl bi info heap frame.1.2 frame.2
       physical := fun
         | .physGpr p => .gpr (X64.physGprOf p)
         | .physSimd p => .simd (X64.physSimdOf p)
         | .spill s => .stackSlot (Int32.ofInt (X64.spillDisp s))
         | .spill128 s => .stackSlot (Int32.ofInt (X64.spill128Disp a.numSpills s))
-        | .erased => .constVal 0 } l
+        | .erased => .constVal 0 } l data.slices
+
+private def stepX64With (heap : Bool) (ir : SinterModule) (w : X64ModWitness) :=
+  stepX64Cached (fun _ => replayData) heap ir w
 
 def layoutX64Step (ir : SinterModule) (w : X64ModWitness) :=
   stepX64With false ir w
@@ -332,27 +362,37 @@ def layoutHeapX64Step (p : Perceus.HeapProgram) (w : X64ModWitness) :=
 def layoutHeapX64 (p : Perceus.HeapProgram) (w : X64ModWitness) : Option NativeLayout :=
   (List.range p.ir.funcs.size).foldlM (layoutHeapX64Step p w) {}
 
-private def stepArm64With (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
+private def stepArm64Cached (fetch : Nat → SinterFunc → ReplayData) (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : NativeLayout → Nat → Option NativeLayout :=
   let entries := (w.funcs.toList.map (·.entryOff)).toArray
-  let offsets := if heap then entries.map (· + Arm64.heapEntry.length) else entries
-  fun l fi => do
-    let fn ← ir.funcs[fi]?
+  let offsets := if heap then Arm64.heapTargets ir entries else entries
+  fun l fi => withReplay ir fetch fi fun fn data => do
     let fw ← w.funcs[fi]?
     let a := fw.alloc
-    let info := Arm64.flow fn a heap
-    guard (fn.arity ≤ 7 && Arm64.entryValid a (entryFormals fn))
-    let live := computeCallLiveSets fn
+    let table := data.table
+    let calls := data.calls
+    let live := indexCallLive fn.numRegs.toNat data.points.calls
+    let info := if fn.blocks.size == 1 then ({} : BranchInfo) else
+      branchInfoWith fn (heap && (Arm64.incoming fn a false table calls).isEmpty) (data.slices.getD #[])
+    let setup := Arm64.frameSetup fn a heap table calls
+    let teardown := Arm64.emitFrameTeardown fn a heap table calls
+    guard (Arm64.entryValid a (entryFormals fn))
+    let prologue := if heap then Arm64.heapEntryFor fn.arity ++
+        (if info.delayed.isSome then Encoding.nil else setup ++ Arm64.incoming fn a true table calls)
+      else setup ++ Arm64.incoming fn a false table calls
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
-      prologue := if heap then Arm64.heapPrologue fn a else Arm64.emitPrologue fn a
-      body := Arm64.bodyTemplate heap live fn a offsets info
-      term := fun bi off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl bi info heap
+      prologue
+      body := Arm64.bodyWithFrame heap live fn a offsets info setup
+      term := fun bi off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl bi info heap teardown none table calls
       physical := fun
         | .physGpr p => .gpr (Arm64.physGprOf p)
         | .physSimd p => .simd (Arm64.physSimdOf p)
         | .spill s => .stackSlot (Int32.ofInt (Arm64.spillByteOff s : Int))
         | .spill128 s => .stackSlot (Int32.ofInt (Arm64.spill128ByteOff a.numSpills s : Int))
-        | .erased => .constVal 0 } l
+        | .erased => .constVal 0 } l data.slices
+
+private def stepArm64With (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) :=
+  stepArm64Cached (fun _ => replayData) heap ir w
 
 def layoutArm64Step (ir : SinterModule) (w : Arm64ModWitness) :=
   stepArm64With false ir w
@@ -373,13 +413,26 @@ def NativePartition (layout : Option NativeLayout) (code : ByteArray)
   ∃ l, layout = some l ∧ code.data.toList = l.bytes ∧
     l.cursor = code.size ∧ table.toList = l.obsRev.reverse
 
+/-- Kernel reduction walks the two logical byte sequences once. At runtime
+the proved replacement uses Lean's contiguous byte-array comparison. -/
+private def sameBytes (a b : ByteArray) : Bool := decide (a.data.toList = b.data.toList)
+
+@[csimp] private theorem sameBytes_eq : sameBytes = ByteArray.beq := by
+  funext a b
+  apply Bool.eq_iff_iff.mpr
+  change decide (a.data.toList = b.data.toList) = true ↔ (a == b) = true
+  rw [decide_eq_true_eq, beq_iff_eq]
+  exact ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩
+
+#trjitt_verify_axioms sameBytes_eq
+
 def checkLayout (layout : Option NativeLayout) (code : ByteArray)
     (table : Array ObserveEntry) : Bool :=
   match layout with
   | none => false
   | some l =>
     l.cursor == code.size && decide (table.toList = l.obsRev.reverse) &&
-      stripPrefix l.bytes code.data.toList == some []
+      sameBytes code (ByteArray.mk ⟨l.bytes⟩)
 
 /-- Replay one procedure from the exact previous cursor, bytes and
     observation table. This lets the kernel release intermediate reductions. -/
@@ -400,8 +453,8 @@ private theorem checkLayout_sound {layout code table} (h : checkLayout layout co
   cases layout with
   | none => contradiction
   | some l =>
-    simp only [checkLayout, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    exact ⟨l, rfl, by simpa using stripPrefix_eq_some h.2, h.1.1, h.1.2⟩
+    simp only [checkLayout, sameBytes, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    exact ⟨l, rfl, h.2, h.1.1, h.1.2⟩
 
 private def checkFuncsX64 (ir : SinterModule) (w : X64ModWitness) (code : ByteArray) : Bool :=
   (List.range ir.funcs.size).all (fun i =>
@@ -497,6 +550,175 @@ theorem checkHeapArm64_sound {p code w} (h : checkHeapArm64 p code w = true) :
 
 #trjitt_verify_axioms checkHeapX64_sound
 #trjitt_verify_axioms checkHeapArm64_sound
+
+/-! ## Shared native replay -/
+
+private def checkPlans (ir : SinterModule) (cache : ModuleReplay ir)
+    (plan : Nat → AllocPlan) (ng nv : Nat) : Bool :=
+  (List.range ir.funcs.size).all fun i =>
+    let fn := ir.funcs[i]!
+    checkStorage fn (plan i) ng nv (cache.fetch i fn)
+
+private theorem checkPlans_eq (ir : SinterModule) (cache : ModuleReplay ir)
+    (plan : Nat → AllocPlan) (ng nv : Nat) :
+    checkPlans ir cache plan ng nv = (List.range ir.funcs.size).all fun i =>
+      checkAllocNonAliasing ir.funcs[i]! (plan i) ng nv := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [checkPlans, List.all_eq_true, List.mem_range, checkAllocNonAliasing]
+  have h (i : Nat) (hi : i < ir.funcs.size) :
+      cache.fetch i ir.funcs[i]! = replayData ir.funcs[i]! :=
+    cache.fetch_eq (by rw [getElem?_pos ir.funcs i hi, getElem!_pos ir.funcs i hi])
+  constructor <;> intro ok i hi <;> simpa only [h i hi] using ok i hi
+
+#trjitt_verify_axioms checkPlans_eq
+
+private theorem cachedX64_eq (ir : SinterModule) (cache : ModuleReplay ir)
+    (heap : Bool) (w : X64ModWitness) :
+    stepX64Cached cache.fetch heap ir w = stepX64With heap ir w := by
+  unfold stepX64With stepX64Cached
+  simp only [withReplay_eq]
+
+#trjitt_verify_axioms cachedX64_eq
+
+def checkNativeModuleX64Prepared (ir : SinterModule) (c : ModuleReplay ir) (_wf : checkModuleWf ir = true)
+    (code : ByteArray) (w : X64ModWitness) : Bool :=
+  w.funcs.size == ir.funcs.size &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+    (checkPlans ir c (fun i => w.funcs[i]!.alloc) 10 12 &&
+      checkLayout ((List.range ir.funcs.size).foldlM
+        (stepX64Cached c.fetch false ir w) {}) code w.observeTable)
+
+theorem checkNativeModuleX64Prepared_eq (ir : SinterModule) (c : ModuleReplay ir) (wf : checkModuleWf ir = true)
+    (code : ByteArray) (w : X64ModWitness) :
+    checkNativeModuleX64Prepared ir c wf code w = checkNativeModuleX64 ir code w := by
+  unfold checkNativeModuleX64Prepared checkNativeModuleX64
+  rw [checkPlans_eq, cachedX64_eq, wf, Bool.true_and]
+  rfl
+
+private def checkNativeModuleX64Fast (ir : SinterModule) (code : ByteArray) (w : X64ModWitness) : Bool :=
+  let c := prepareReplay ir
+  if h : c.wf then checkNativeModuleX64Prepared ir c (c.wf_eq.symm.trans h) code w else false
+
+@[csimp] private theorem checkNativeModuleX64_fast : @checkNativeModuleX64 = @checkNativeModuleX64Fast := by
+  funext ir code w
+  unfold checkNativeModuleX64Fast
+  dsimp only
+  split
+  · exact (checkNativeModuleX64Prepared_eq ..).symm
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf ir = false := by simpa using h
+    simp [checkNativeModuleX64, hw]
+
+#trjitt_verify_axioms checkNativeModuleX64Prepared_eq
+#trjitt_verify_axioms checkNativeModuleX64_fast
+
+def checkHeapX64Prepared (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (_wf : checkModuleWf p.ir = true)
+    (code : ByteArray) (w : X64ModWitness) : Bool :=
+  w.funcs.size == p.ir.funcs.size && code.size < 2147483648 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+    (checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 9 12 &&
+      checkLayout ((List.range p.ir.funcs.size).foldlM
+        (stepX64Cached c.fetch true p.ir w) {}) code w.observeTable)
+
+theorem checkHeapX64Prepared_eq (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (wf : checkModuleWf p.ir = true)
+    (code : ByteArray) (w : X64ModWitness) :
+    checkHeapX64Prepared p c wf code w = checkHeapX64 p code w := by
+  unfold checkHeapX64Prepared checkHeapX64
+  rw [checkPlans_eq, cachedX64_eq, wf, Bool.true_and]
+  rfl
+
+private def checkHeapX64Fast (p : Perceus.HeapProgram) (code : ByteArray) (w : X64ModWitness) : Bool :=
+  let c := prepareReplay p.ir
+  if h : c.wf then checkHeapX64Prepared p c (c.wf_eq.symm.trans h) code w else false
+
+@[csimp] private theorem checkHeapX64_fast : @checkHeapX64 = @checkHeapX64Fast := by
+  funext p code w
+  unfold checkHeapX64Fast
+  dsimp only
+  split
+  · exact (checkHeapX64Prepared_eq ..).symm
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf p.ir = false := by simpa using h
+    simp [checkHeapX64, hw]
+
+#trjitt_verify_axioms checkHeapX64Prepared_eq
+#trjitt_verify_axioms checkHeapX64_fast
+
+private theorem cachedArm64_eq (ir : SinterModule) (cache : ModuleReplay ir)
+    (heap : Bool) (w : Arm64ModWitness) :
+    stepArm64Cached cache.fetch heap ir w = stepArm64With heap ir w := by
+  unfold stepArm64With stepArm64Cached
+  simp only [withReplay_eq]
+
+#trjitt_verify_axioms cachedArm64_eq
+
+def checkNativeModuleArm64Prepared (ir : SinterModule) (c : ModuleReplay ir) (_wf : checkModuleWf ir = true)
+    (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  w.funcs.size == ir.funcs.size && code.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
+    (checkPlans ir c (fun i => w.funcs[i]!.alloc) 16 16 &&
+      checkLayout ((List.range ir.funcs.size).foldlM
+        (stepArm64Cached c.fetch false ir w) {}) code w.observeTable)
+
+theorem checkNativeModuleArm64Prepared_eq (ir : SinterModule) (c : ModuleReplay ir) (wf : checkModuleWf ir = true)
+    (code : ByteArray) (w : Arm64ModWitness) :
+    checkNativeModuleArm64Prepared ir c wf code w = checkNativeModuleArm64 ir code w := by
+  unfold checkNativeModuleArm64Prepared checkNativeModuleArm64
+  rw [checkPlans_eq, cachedArm64_eq, wf, Bool.true_and]
+  rfl
+
+private def checkNativeModuleArm64Fast (ir : SinterModule) (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  let c := prepareReplay ir
+  if h : c.wf then checkNativeModuleArm64Prepared ir c (c.wf_eq.symm.trans h) code w else false
+
+@[csimp] private theorem checkNativeModuleArm64_fast : @checkNativeModuleArm64 = @checkNativeModuleArm64Fast := by
+  funext ir code w
+  unfold checkNativeModuleArm64Fast
+  dsimp only
+  split
+  · exact (checkNativeModuleArm64Prepared_eq ..).symm
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf ir = false := by simpa using h
+    simp [checkNativeModuleArm64, hw]
+
+#trjitt_verify_axioms checkNativeModuleArm64Prepared_eq
+#trjitt_verify_axioms checkNativeModuleArm64_fast
+
+def checkHeapArm64Prepared (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (_wf : checkModuleWf p.ir = true)
+    (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  w.funcs.size == p.ir.funcs.size && code.size < 134217728 && code.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
+    (checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 16 16 &&
+      checkLayout ((List.range p.ir.funcs.size).foldlM
+        (stepArm64Cached c.fetch true p.ir w) {}) code w.observeTable)
+
+theorem checkHeapArm64Prepared_eq (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (wf : checkModuleWf p.ir = true)
+    (code : ByteArray) (w : Arm64ModWitness) :
+    checkHeapArm64Prepared p c wf code w = checkHeapArm64 p code w := by
+  unfold checkHeapArm64Prepared checkHeapArm64
+  rw [checkPlans_eq, cachedArm64_eq, wf, Bool.true_and]
+  rfl
+
+private def checkHeapArm64Fast (p : Perceus.HeapProgram) (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  let c := prepareReplay p.ir
+  if h : c.wf then checkHeapArm64Prepared p c (c.wf_eq.symm.trans h) code w else false
+
+@[csimp] private theorem checkHeapArm64_fast : @checkHeapArm64 = @checkHeapArm64Fast := by
+  funext p code w
+  unfold checkHeapArm64Fast
+  dsimp only
+  split
+  · exact (checkHeapArm64Prepared_eq ..).symm
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf p.ir = false := by simpa using h
+    simp [checkHeapArm64, hw]
+
+#trjitt_verify_axioms checkHeapArm64Prepared_eq
+#trjitt_verify_axioms checkHeapArm64_fast
 
 /-! ## Structural soundness -/
 
@@ -615,7 +837,8 @@ theorem checkAllocNonAliasing_singleBlock {fn : SinterFunc} {plan : AllocPlan}
     noDupLocs ((joinRegs (singleBlockLiveCheck fn plan slots).1
       ((fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD [])).map plan.locOf) = true := by
   have hSlices : fn.blockSlices = some #[slots] := by
-    unfold SinterFunc.blockSlices
+    rw [← SinterFunc.blockSlices_eq_windows]
+    unfold SinterFunc.blockSlicesList SinterFunc.slicesList
     rw [hDec]
     simp only [hBlks, List.range_succ, List.range_zero, List.nil_append,
                List.foldlM_cons, List.foldlM_nil]
@@ -638,7 +861,11 @@ theorem checkAllocNonAliasing_singleBlock {fn : SinterFunc} {plan : AllocPlan}
           rw [getElem!_pos fn.blocks 0 hlt, ← Array.getElem_toList]
           simp [hl]
         rw [hb0]
-  unfold checkAllocNonAliasing regRead at hAlloc
+  unfold checkAllocNonAliasing checkStorage at hAlloc
+  simp only [← regRead_eq, regRead] at hAlloc
+  have slices : (replayData fn).slices = fn.blockSlices := rfl
+  have slotsEq : (replayData fn).slots = fn.decodeAllSlots := rfl
+  simp only [slices, slotsEq] at hAlloc
   simp only [Id.run, pure, Pure.pure] at hAlloc
   by_cases hHeader : (plan.locs.size != fn.numRegs.toNat || plan.numPhysUsed.toNat > maxPhys ||
       plan.numSimdUsed.toNat > maxSimd) = true
@@ -829,9 +1056,12 @@ def emitBodySlotsBytes (body : Nat → SinterSlot → Option (List UInt8)) (alig
     let tail ← emitBodySlotsBytes body align (cur + bs.length) rest
     pure (bs ++ tail)
 
-private theorem NativeLayout.bytes_push (l : NativeLayout) (bs : List UInt8) :
-    (l.push bs).bytes = l.bytes ++ bs := by
+private theorem NativeLayout.bytes_push (l : NativeLayout) (bs : Encoding) :
+    (l.push bs).bytes = l.bytes ++ bs.view := by
   simp [NativeLayout.bytes, NativeLayout.push]
+
+def bodyView (body : Nat → SinterSlot → Option Encoding) (pc : Nat) (sl : SinterSlot) :=
+  (body pc sl).map Encoding.view
 
 private theorem opt_guard_eq_some {p : Bool} {u : Unit}
     (h : (guard (p = true) : Option Unit) = some u) : p = true := by
@@ -861,7 +1091,7 @@ private theorem layoutFunc_body_step (t : Templates) (bi : Nat) :
           pure ({ next with obsRev := row :: l.obsRev }, pc + 1)
         | _ => pure (next, pc + 1)) = some (out, pcEnd) →
       ∃ bodyBytes,
-        emitBodySlotsBytes t.body t.alignment cur.cursor sls = some bodyBytes ∧
+        emitBodySlotsBytes (bodyView t.body) t.alignment cur.cursor sls = some bodyBytes ∧
         out.bytes = cur.bytes ++ bodyBytes ∧
         out.cursor = cur.cursor + bodyBytes.length
   | [], cur, pc0, out, pcEnd, h => by
@@ -874,7 +1104,7 @@ private theorem layoutFunc_body_step (t : Templates) (bi : Nat) :
     obtain ⟨⟨mid, pcMid⟩, ⟨_, hSupG, bs, hB, _, hAlG, hMid⟩, hRest⟩ := h
     have hSup := opt_guard_eq_some hSupG
     have hAl := opt_guard_eq_some hAlG
-    have hMidEq : mid.bytes = cur.bytes ++ bs ∧ mid.cursor = cur.cursor + bs.length := by
+    have hMidEq : mid.bytes = cur.bytes ++ bs.view ∧ mid.cursor = cur.cursor + bs.length := by
       cases sl with
       | observePt id tok =>
         simp only [Option.bind_eq_some_iff, Option.pure_def,
@@ -887,12 +1117,12 @@ private theorem layoutFunc_body_step (t : Templates) (bi : Nat) :
         exact ⟨NativeLayout.bytes_push cur bs, rfl⟩
     obtain ⟨tailBytes, hTailEmit, hOutBytes, hOutCur⟩ :=
       layoutFunc_body_step t bi rest mid pcMid out pcEnd hRest
-    refine ⟨bs ++ tailBytes, ?_, ?_, ?_⟩
+    refine ⟨bs.view ++ tailBytes, ?_, ?_, ?_⟩
     · unfold emitBodySlotsBytes
       simp only [Option.bind_eq_bind, Option.pure_def, opt_guard_true _ hSup, opt_guard_true _ hAl,
-                 hB, ← hMidEq.2, hTailEmit, Option.bind_some]
+                 bodyView, hB, Option.map_some, Encoding.view_length, ← hMidEq.2, hTailEmit, Option.bind_some]
     · rw [hOutBytes, hMidEq.1, List.append_assoc]
-    · rw [hOutCur, hMidEq.2, List.length_append, Nat.add_assoc]
+    · rw [hOutCur, hMidEq.2, List.length_append, Encoding.view_length, Nat.add_assoc]
 
 private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
     (slices : Array (List SinterSlot)) :
@@ -938,7 +1168,7 @@ private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
       layoutFunc_blocks_append fn t slices rest (bodyLay.push endBytes) nextFirst out stop hRest
     obtain ⟨bodyBytes, _, hBodyBytes, hBodyCur⟩ :=
       layoutFunc_body_step t bi (sls.take (sls.length - 1)) cur first bodyLay pcEnd hBody
-    refine ⟨bodyBytes ++ endBytes ++ bsRest, ?_, ?_⟩
+    refine ⟨bodyBytes ++ endBytes.view ++ bsRest, ?_, ?_⟩
     · rw [hOutBytes, NativeLayout.bytes_push, hBodyBytes]
       simp [List.append_assoc]
     · rw [hOutCur]; dsimp [NativeLayout.push]; rw [hBodyCur]
@@ -957,9 +1187,9 @@ private theorem layoutFunc_append (fn : SinterFunc) (t : Templates) (start out :
   simp only [Bool.and_eq_true, beq_iff_eq] at hG'
   obtain ⟨bsBlk, hMidBytes, hMidCur⟩ :=
     layoutFunc_blocks_append fn t slices (List.range fn.blocks.size) (start.push t.prologue) 0 mid stop hFold
-  refine ⟨hG'.1.1.1, t.prologue ++ bsBlk, ?_, ?_⟩
+  refine ⟨hG'.1.1.1, t.prologue.view ++ bsBlk, ?_, ?_⟩
   · rw [hMidBytes, NativeLayout.bytes_push, List.append_assoc]
-  · rw [hMidCur]; dsimp [NativeLayout.push]; rw [List.length_append, Nat.add_assoc]
+  · rw [hMidCur]; dsimp [NativeLayout.push]; rw [List.length_append, Encoding.view_length, Nat.add_assoc]
 
 private theorem layoutFunc_singleBlock (fn : SinterFunc) (t : Templates) (start out : NativeLayout)
     (bodySlots : List SinterSlot) (term : SinterSlot)
@@ -973,14 +1203,15 @@ private theorem layoutFunc_singleBlock (fn : SinterFunc) (t : Templates) (start 
     t.entry % t.alignment = 0 ∧
     t.prologue.length % t.alignment = 0 ∧
     ∃ bodyBytes termBytes,
-      emitBodySlotsBytes t.body t.alignment (t.entry + t.prologue.length) bodySlots = some bodyBytes ∧
+      emitBodySlotsBytes (bodyView t.body) t.alignment (t.entry + t.prologue.length) bodySlots = some bodyBytes ∧
       slotSupportedNative term = true ∧
       t.term 0 (t.entry + t.prologue.length + bodyBytes.length) term = some termBytes ∧
       termBytes.length % t.alignment = 0 ∧
-      out.bytes = start.bytes ++ t.prologue ++ bodyBytes ++ termBytes ∧
+      out.bytes = start.bytes ++ t.prologue.view ++ bodyBytes ++ termBytes.view ∧
       out.cursor = start.cursor + t.prologue.length + bodyBytes.length + termBytes.length := by
   have hSlices : fn.blockSlices = some #[bodySlots ++ [term]] := by
-    unfold SinterFunc.blockSlices
+    rw [← SinterFunc.blockSlices_eq_windows]
+    unfold SinterFunc.blockSlicesList SinterFunc.slicesList
     rw [hDec]
     simp only [hBlks, List.range_succ, List.range_zero, List.nil_append,
                List.foldlM_cons, List.foldlM_nil]
@@ -1075,15 +1306,15 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
     let offsets := (w.funcs.toList.map (·.entryOff)).toArray
     ∃ pre bodyBytes termBytes post s1 s2,
       pre.length = fw.entryOff ∧
-      emitBodySlotsBytes (X64.emitBodySlot? fn fw.alloc offsets) 1
+      emitBodySlotsBytes (bodyView (X64.emitBodySlot? fn fw.alloc offsets)) 1
         (fw.entryOff + (X64.emitPrologue fn fw.alloc).length) bodySlots = some bodyBytes ∧
       slotSupportedNative term = true ∧
-      X64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
-        (fw.entryOff + (X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term = some termBytes ∧
-      code.data.toList = pre ++ X64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
+      (X64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
+        (fw.entryOff + (X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term).map Encoding.view = some termBytes ∧
+      code.data.toList = pre ++ (X64.emitPrologue fn fw.alloc).view ++ bodyBytes ++ termBytes ++ post := by
   obtain ⟨_, hSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
   obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
-  unfold layoutX64 layoutX64Step stepX64With at hLay
+  unfold layoutX64 layoutX64Step stepX64With stepX64Cached withReplay at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   let offsets := (w.funcs.toList.map (·.entryOff)).toArray
   let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
@@ -1094,7 +1325,7 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
     guard (fw.shortFlags.size == fn.blocks.size)
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
-      prologue := X64.emitPrologue fn a, body := X64.bodyTemplate false (computeCallLiveSets fn) fn a offsets info
+      prologue := X64.emitPrologue fn a, body := X64.bodyTemplate false (callLiveTable fn) fn a offsets info
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
         guard (shortValidX64 fn fw info bi off s1 s2 sl)
@@ -1125,15 +1356,15 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
   obtain ⟨hCurEq, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hPostBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCurEq hEmitBody hTermOpt hPostBytes
-  simp only [X64.bodyTemplate, X64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [X64.bodyTemplate, X64.bodyWithFrame, X64.flow, branchInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   simp only [Option.bind_eq_some_iff] at hTermOpt
   obtain ⟨⟨s1, s2⟩, _, _, _, hTermSome⟩ := hTermOpt
-  refine ⟨lPre.bytes, bodyBytes, termBytes, post, s1, s2, ?_, hEmitBody, hSupTerm, hTermSome, ?_⟩
+  refine ⟨lPre.bytes, bodyBytes, termBytes.view, post, s1, s2, ?_, hEmitBody, hSupTerm, congrArg (Option.map Encoding.view) hTermSome, ?_⟩
   · rw [hPreLen0, hCurEq]
   · rw [hCodeBytes, hOutBytes, hPostBytes]
-    have hDrop : (lPre.bytes ++ X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes).drop lPre.bytes.length =
-        X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes := by
+    have hDrop : (lPre.bytes ++ (X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc).view ++ bodyBytes ++ termBytes.view).drop lPre.bytes.length =
+        (X64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc).view ++ bodyBytes ++ termBytes.view := by
       simp only [List.append_assoc, List.drop_left]
     rw [hDrop]
     simp [List.append_assoc]
@@ -1155,16 +1386,16 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
       pre.length = fw.entryOff ∧
       fw.entryOff % 4 = 0 ∧
       (Arm64.emitPrologue fn fw.alloc).length % 4 = 0 ∧
-      emitBodySlotsBytes (Arm64.emitBodySlot? fn fw.alloc offsets) 4
+      emitBodySlotsBytes (bodyView (Arm64.emitBodySlot? fn fw.alloc offsets)) 4
         (fw.entryOff + (Arm64.emitPrologue fn fw.alloc).length) bodySlots = some bodyBytes ∧
       slotSupportedNative term = true ∧
-      Arm64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
-        (fw.entryOff + (Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term = some termBytes ∧
+      (Arm64.emitTermSlot? fn fw.alloc offsets fw.blkOffs
+        (fw.entryOff + (Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term).map Encoding.view = some termBytes ∧
       termBytes.length % 4 = 0 ∧
-      code.data.toList = pre ++ Arm64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes ++ post := by
+      code.data.toList = pre ++ (Arm64.emitPrologue fn fw.alloc).view ++ bodyBytes ++ termBytes ++ post := by
   obtain ⟨_, hSz, _, _, _, _, ⟨l, hLay, hCodeBytes, _, _⟩, _⟩ :=
     checkNativeModuleArm64_sound ir code w hcert
-  unfold layoutArm64 layoutArm64Step stepArm64With at hLay
+  unfold layoutArm64 layoutArm64Step stepArm64With stepArm64Cached withReplay at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   let offsets := (w.funcs.toList.map (·.entryOff)).toArray
   let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
@@ -1172,10 +1403,10 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
     let fw ← w.funcs[i]?
     let a := fw.alloc
     let info := Arm64.flow fn a false
-    guard (fn.arity ≤ 7 && Arm64.entryValid a (entryFormals fn))
+    guard (Arm64.entryValid a (entryFormals fn))
     layoutFunc fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
-      prologue := Arm64.emitPrologue fn a, body := Arm64.bodyTemplate false (computeCallLiveSets fn) fn a offsets info
+      prologue := Arm64.emitPrologue fn a, body := Arm64.bodyTemplate false (callLiveTable fn) fn a offsets info
       term := fun bi off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl bi info false
       physical := fun
         | .physGpr p => .gpr (Arm64.physGprOf p)
@@ -1203,13 +1434,13 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
   obtain ⟨hCurEq, hEntAl, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hPostBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCurEq hEntAl hProAl hEmitBody hTermOpt hTermAl hPostBytes
-  simp only [Arm64.bodyTemplate, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [Arm64.bodyTemplate, Arm64.bodyWithFrame, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
-  refine ⟨lPre.bytes, bodyBytes, termBytes, post, ?_, hEntAl, hProAl, hEmitBody, hSupTerm, hTermOpt, hTermAl, ?_⟩
+  refine ⟨lPre.bytes, bodyBytes, termBytes.view, post, ?_, hEntAl, hProAl, hEmitBody, hSupTerm, congrArg (Option.map Encoding.view) hTermOpt, by simpa using hTermAl, ?_⟩
   · rw [hPreLen0, hCurEq]
   · rw [hCodeBytes, hOutBytes, hPostBytes]
-    have hDrop : (lPre.bytes ++ Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes).drop lPre.bytes.length =
-        Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc ++ bodyBytes ++ termBytes := by
+    have hDrop : (lPre.bytes ++ (Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc).view ++ bodyBytes ++ termBytes.view).drop lPre.bytes.length =
+        (Arm64.emitPrologue ir.funcs[fi] w.funcs[fi]!.alloc).view ++ bodyBytes ++ termBytes.view := by
       simp only [List.append_assoc, List.drop_left]
     rw [hDrop]
     simp [List.append_assoc]
@@ -1231,17 +1462,17 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
     let fw := w.funcs[0]!
     ∃ bodyBytes termBytes s1 s2,
       fw.entryOff = 0 ∧
-      emitBodySlotsBytes (X64.emitBodySlot? fn fw.alloc #[0]) 1
+      emitBodySlotsBytes (bodyView (X64.emitBodySlot? fn fw.alloc #[0])) 1
         (X64.emitPrologue fn fw.alloc).length bodySlots = some bodyBytes ∧
       slotSupportedNative term = true ∧
-      X64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
-        ((X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term = some termBytes ∧
-      code.data.toList = X64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes := by
+      (X64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
+        ((X64.emitPrologue fn fw.alloc).length + bodyBytes.length) s1 s2 term).map Encoding.view = some termBytes ∧
+      code.data.toList = (X64.emitPrologue fn fw.alloc).view ++ bodyBytes ++ termBytes := by
   obtain ⟨_, hWSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
   obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
   have h0Lt : 0 < ir.funcs.size := by omega
   have hW0Lt : 0 < w.funcs.size := by omega
-  unfold layoutX64 layoutX64Step stepX64With at hLay
+  unfold layoutX64 layoutX64Step stepX64With stepX64Cached withReplay at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   rw [hSz1] at hLay
   simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
@@ -1256,7 +1487,7 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
   obtain ⟨hCur0, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hOutBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCur0 hEmitBody hTermOpt hOutBytes
-  simp only [X64.bodyTemplate, X64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [X64.bodyWithFrame, X64.flow, branchInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
   have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
@@ -1272,9 +1503,10 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
   rw [hOffsEq, hEnt0, Nat.zero_add] at hEmitBody hTermOpt
   simp only [Option.bind_eq_some_iff] at hTermOpt
   obtain ⟨⟨s1, s2⟩, _, _, _, hTermSome⟩ := hTermOpt
-  refine ⟨bodyBytes, termBytes, s1, s2, hEnt0, hEmitBody, hSupTerm, hTermSome, ?_⟩
+  refine ⟨bodyBytes, termBytes.view, s1, s2, hEnt0, hEmitBody, hSupTerm, congrArg (Option.map Encoding.view) hTermSome, ?_⟩
   rw [hCodeBytes, hOutBytes]
-  simp [NativeLayout.bytes]
+  simp [NativeLayout.bytes, CodeBuf.empty]
+  rfl
 
 /-- Single-function exact 4-byte-aligned byte decomposition for `checkNativeModuleArm64` (`entryOff = 0`, no pre/post padding). -/
 theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : Arm64ModWitness}
@@ -1292,18 +1524,18 @@ theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w :
       Arm64.entryValid fw.alloc (entryFormals fn) = true ∧
       fw.entryOff = 0 ∧
       (Arm64.emitPrologue fn fw.alloc).length % 4 = 0 ∧
-      emitBodySlotsBytes (Arm64.emitBodySlot? fn fw.alloc #[0]) 4
+      emitBodySlotsBytes (bodyView (Arm64.emitBodySlot? fn fw.alloc #[0])) 4
         (Arm64.emitPrologue fn fw.alloc).length bodySlots = some bodyBytes ∧
       slotSupportedNative term = true ∧
-      Arm64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
-        ((Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term = some termBytes ∧
+      (Arm64.emitTermSlot? fn fw.alloc #[0] fw.blkOffs
+        ((Arm64.emitPrologue fn fw.alloc).length + bodyBytes.length) term).map Encoding.view = some termBytes ∧
       termBytes.length % 4 = 0 ∧
-      code.data.toList = Arm64.emitPrologue fn fw.alloc ++ bodyBytes ++ termBytes := by
+      code.data.toList = (Arm64.emitPrologue fn fw.alloc).view ++ bodyBytes ++ termBytes := by
   obtain ⟨_, hWSz, _, _, _, _, ⟨l, hLay, hCodeBytes, _, _⟩, _⟩ :=
     checkNativeModuleArm64_sound ir code w hcert
   have h0Lt : 0 < ir.funcs.size := by omega
   have hW0Lt : 0 < w.funcs.size := by omega
-  unfold layoutArm64 layoutArm64Step stepArm64With at hLay
+  unfold layoutArm64 layoutArm64Step stepArm64With stepArm64Cached withReplay at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   rw [hSz1] at hLay
   simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,
@@ -1318,7 +1550,7 @@ theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w :
   obtain ⟨hCur0, _, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hOutBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCur0 hProAl hEmitBody hTermOpt hTermAl hOutBytes
-  simp only [Arm64.bodyTemplate, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [Arm64.bodyWithFrame, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
   have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
@@ -1332,9 +1564,9 @@ theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w :
         have hx : x = w.funcs[0]! := by rw [getElem!_pos w.funcs 0 hW0Lt, ← Array.getElem_toList]; simp [hwL]
         simp [hx, hEnt0]
   rw [hOffsEq, hEnt0, Nat.zero_add] at hEmitBody hTermOpt
-  refine ⟨bodyBytes, termBytes, (Bool.and_eq_true_iff.mp (opt_guard_eq_some hValid)).2, hEnt0, hProAl, hEmitBody, hSupTerm, hTermOpt, hTermAl, ?_⟩
+  refine ⟨bodyBytes, termBytes.view, opt_guard_eq_some hValid, hEnt0, hProAl, hEmitBody, hSupTerm, congrArg (Option.map Encoding.view) hTermOpt, by simpa using hTermAl, ?_⟩
   rw [hCodeBytes, hOutBytes]
-  simp [NativeLayout.bytes]
+  simp [NativeLayout.bytes, CodeBuf.empty, Arm64.emitPrologue] <;> rfl
 
 #trjitt_verify_axioms layoutX64_singleFunc_exact
 #trjitt_verify_axioms layoutArm64_singleFunc_exact
@@ -1379,6 +1611,32 @@ theorem tooth_arm64_mutated_code_refused :
 #trjitt_verify_axioms tooth_arm64_mutated_code_refused
 
 
+private def tableModule (t d : UInt16) : SinterModule :=
+  { funcs := #[tableExample t d 1], entryFunc := 0 }
+
+/-- Overwrite the low byte of the last table word immediately before block one. -/
+private def corruptTable (bytes : ByteArray) (offsets : Array Nat) : ByteArray :=
+  let i := offsets[1]! - 4
+  ByteArray.mk { toList := bytes.data.toList.set i (bytes.get! i ^^^ 1) }
+
+set_option maxRecDepth 65536 in
+/-- #tooth. Reconstruct both inline tables, then reject a corrupted displacement,
+    a swapped valid default and a target just past the function. -/
+theorem tooth_native_table :
+    (let m := tableModule 1 2
+     match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
+     | some (x,wx), some (a,wa) =>
+       checkNativeModuleX64 m x wx && checkNativeModuleArm64 m a wa &&
+       !checkNativeModuleX64 m (corruptTable x wx.funcs[0]!.blkOffs) wx &&
+       !checkNativeModuleArm64 m (corruptTable a wa.funcs[0]!.blkOffs) wa &&
+       !checkNativeModuleX64 (tableModule 2 1) x wx &&
+       !checkNativeModuleArm64 (tableModule 2 1) a wa &&
+       !checkNativeModuleX64 (tableModule 3 2) x wx &&
+       !checkNativeModuleArm64 (tableModule 3 2) a wa
+     | _, _ => false) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_native_table
+
 /-! ## Allocation and observation refusal tests -/
 namespace NativeTests
 
@@ -1393,7 +1651,7 @@ def forgedErasedBytes : ByteArray :=
   let pro := X64.emitPrologue fn forgedErasedPlan
   let s0  := X64.emitBodySlot fn forgedErasedPlan #[0] pro.length (.aluImm .add64 2 0 1000)
   let s1  := X64.emitTermSlot fn forgedErasedPlan #[0] #[pro.length] (pro.length + s0.length) false false (.ret .i64 2 1)
-  ByteArray.mk { toList := pro ++ s0 ++ s1 }
+  ByteArray.mk { toList := (pro ++ s0 ++ s1).view }
 
 def forgedErasedWit : X64.X64ModWitness :=
   let proLen := (X64.emitPrologue sampleFinalizeFunc forgedErasedPlan).length
@@ -1479,8 +1737,8 @@ theorem tooth_aluImm_udiv64_refused :
     checkModuleWf mod = true ∧
     X64.emitModuleX64 mod = none ∧
     Arm64.emitModuleArm64 mod = none ∧
-    checkNativeModuleX64 mod (ByteArray.mk { toList := proX ++ retX }) witX = false ∧
-    checkNativeModuleArm64 mod (ByteArray.mk { toList := proA ++ retA }) witA = false ∧
+    checkNativeModuleX64 mod (ByteArray.mk { toList := (proX ++ retX).view }) witX = false ∧
+    checkNativeModuleArm64 mod (ByteArray.mk { toList := (proA ++ retA).view }) witA = false ∧
     X64.emitModuleX64 { funcs := #[unsupportedAluImmFunc .zext8], entryFunc := 0 } = none ∧
     Arm64.emitModuleArm64 { funcs := #[unsupportedAluImmFunc .ctz64], entryFunc := 0 } = none := by
   decide +kernel
@@ -1511,8 +1769,8 @@ theorem tooth_unlowered_shape_slots_refused :
     checkModuleWf mod = true ∧
     X64.emitModuleX64 mod = none ∧
     Arm64.emitModuleArm64 mod = none ∧
-    checkNativeModuleX64 mod (ByteArray.mk { toList := proX ++ retX }) witX = false ∧
-    checkNativeModuleArm64 mod (ByteArray.mk { toList := proA ++ retA }) witA = false := by
+    checkNativeModuleX64 mod (ByteArray.mk { toList := (proX ++ retX).view }) witX = false ∧
+    checkNativeModuleArm64 mod (ByteArray.mk { toList := (proA ++ retA).view }) witA = false := by
   decide +kernel
 
 /-- `#tooth` (Round 3 B.3): a dead `i64` `slotDefs` register assigned to a SIMD register bank
@@ -1610,7 +1868,7 @@ private def simdCallMod : SinterModule :=
 
 set_option maxRecDepth 131072 in
 theorem simd_live_across_call_certified :
-    let live := computeCallLiveSets simdCallFunc
+    let live := callLiveTable simdCallFunc
     let pX := linearScanAlloc simdCallFunc 10 12
     let pA := linearScanAlloc simdCallFunc 16 16
     checkModuleWf simdCallMod &&
@@ -1626,6 +1884,29 @@ theorem simd_live_across_call_certified :
 
 #trjitt_verify_axioms tooth_view_id_1024_refused
 #trjitt_verify_axioms simd_live_across_call_certified
+
+private def atomicMod (v : UInt16) (disp : UInt32) : SinterModule :=
+  { funcs := #[SinterFunc.ofSlots "cas" 3 .i64
+      #[.i64,.i64,.i64,.tok,.i64,.tok,.tok] #[⟨0,3,0,3,3⟩]
+      #[.atomicCas64 4 5 .acqRel v 0 1 2 3 disp,.atomicFence 6 .seqCst 5,.ret .i64 4 6]
+      #[0,1,2]], entryFunc := 0 }
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 3000000 in
+/-- #tooth Changing a masked CAS displacement must invalidate both certificates. -/
+theorem tooth_atomic_replay :
+    let m := atomicMod 0 24
+    let bad := atomicMod 0 32
+    let oob := atomicMod 1024 24
+    checkModuleWf bad && checkModuleWf oob &&
+    (X64.emitModuleX64 oob).isNone && (Arm64.emitModuleArm64 oob).isNone &&
+    match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
+    | some (x,wx), some (a,wa) =>
+      checkNativeModuleX64 m x wx && checkNativeModuleArm64 m a wa &&
+      !checkNativeModuleX64 bad x wx && !checkNativeModuleArm64 bad a wa
+    | _, _ => false := by decide +kernel
+
+#trjitt_verify_axioms tooth_atomic_replay
 
 end NativeTests
 end Sinter.Cert

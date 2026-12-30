@@ -42,32 +42,58 @@ def literalOp (v : UInt64) : Data :=
   if v = 0 then .zero else if v < 0x100000000 then .li32 v.toUInt32 else .li v
 
 def opcode : AluOp → X64AluOp
-  | .add64 => .add | .sub64 => .sub | .and64 => .and | .or64 => .or | _ => .xor
+  | .add64 | .add32 => .add
+  | .sub64 | .sub32 => .sub
+  | .and64 | .and32 => .and
+  | .or64 | .or32 => .or
+  | _ => .xor
+
+def narrow : AluOp → Bool
+  | .add32 | .sub32 | .and32 | .or32 | .xor32 | .mul32 | .shl32 | .lshr32 | .ashr32 => true
+  | _ => false
+
+def regOp (op : AluOp) (r : Reg) : Data :=
+  if narrow op then .rr32 (opcode op) r else .rr (opcode op) r
+
+def shiftCode : AluOp → X64ShiftOp
+  | .shl32 => .shl
+  | .lshr32 => .shr
+  | _ => .sar
 
 def aluProg (op : AluOp) (d a b : Place) : Program :=
   let both := into a rax ++ into b rdx
-  if op == .shl64 || op == .lshr64 then
-    writeBack d rax (both ++ [setReg rcx (.mov rdx),setReg rax (.cl (op == .shl64))])
+  if op == .mul64 || op == .mul32 then
+    writeBack d rax (both ++ [setReg rax (.mul (narrow op) rdx)])
+  else if [.shl64,.lshr64,.ashr64,.shl32,.lshr32,.ashr32].contains op then
+    let shift := if narrow op then Data.cl32 (shiftCode op)
+      else if op == .ashr64 then Data.sar else Data.cl (op == .shl64)
+    writeBack d rax (both ++ [setReg rcx (.mov rdx),setReg rax shift])
   else
     match d,b with
     | .inl r, .inl y =>
-      if r ≠ y then ⟨into a r ++ [setReg r (.rr (opcode op) y)],none⟩
-      else if op == .sub64 then
-        writeBack d rax (into a rax ++ [setReg rax (.rr .sub y)])
+      if r ≠ y then ⟨into a r ++ [setReg r (regOp op y)],none⟩
+      else if op == .sub64 || op == .sub32 then
+        writeBack d rax (into a rax ++ [setReg rax (regOp op y)])
       else
         let (pre,x) := input a rax
-        ⟨pre ++ [setReg r (.rr (opcode op) x)],none⟩
-    | _,_ => writeBack d rax (both ++ [setReg rax (.rr (opcode op) rdx)])
+        ⟨pre ++ [setReg r (regOp op x)],none⟩
+    | _,_ => writeBack d rax (both ++ [setReg rax (regOp op rdx)])
 
 def immProg (op : AluOp) (d a : Place) (k : UInt32) : Program :=
   let t := workReg d
   let imm := Int32.ofBitVec k.toBitVec
-  if op == .add64 then
+  if op == .mul64 || op == .mul32 then
+    writeBack d t (into a t ++ [setReg rdx (literalOp (sext k)), setReg t (.mul (narrow op) rdx)])
+  else if op == .add64 then
     let (pre,r) := input a t
     writeBack d t (pre ++ [setReg t (.addOffset r imm)])
   else
     let action := if op == .shl64 || op == .lshr64 then
         Data.si (op == .shl64) (sext k) (k &&& 63).toUInt8
+      else if op == .ashr64 then Data.sari (sext k) (k &&& 63).toUInt8
+      else if [.shl32,.lshr32,.ashr32].contains op then
+        Data.si32 (shiftCode op) (sext k) (k &&& 31).toUInt8
+      else if narrow op then Data.ri32 (opcode op) imm
       else Data.ri (opcode op) imm
     writeBack d t (into a t ++ [setReg t action])
 
@@ -104,7 +130,7 @@ theorem bounds {fn : SinterFunc} {p : AllocPlan}
     | .physGpr i => i.toNat < 10
     | .spill j => j < p.numSpills
     | _ => True := by
-  unfold checkAllocNonAliasing at alloc
+  unfold checkAllocNonAliasing checkStorage at alloc
   simp only [Id.run, pure, Pure.pure] at alloc
   split at alloc <;> try contradiction
   split at alloc <;> try contradiction
@@ -139,7 +165,7 @@ theorem simulates_emitBodySlot_x64 {m : SinterModule} {fn : SinterFunc} {p : All
     {st : ExecState} {bs : List UInt8} {s : State}
     (alloc : checkAllocNonAliasing fn p 10 = true)
     (cert : supports fn p offs cur pos sl live = true)
-    (emit : X64.emitBodySlot? fn p offs cur sl = some bs)
+    (emit : bodyView (X64.emitBodySlot? fn p offs) cur sl = some bs)
     (hm : m.funcs[0]? = some fn) (hs : Here fn pos st)
     (hb : pos.block.toNat < fn.blocks.size) (hi : fn.getSlot? pos.pc.toNat = some sl)
     (f : Frame p.numSpills s)
@@ -173,9 +199,10 @@ def spilled : AllocPlan :=
 def registers : AllocPlan :=
   { numPhysUsed := 10, numSpills := 0, locs := #[.physGpr 0,.physGpr 6,.erased,.physGpr 9], liveAtObs := [] }
 
-def cases64 : List SinterSlot :=
+def wordCases : List SinterSlot :=
   [.const64 .i64 3 0,.const64 .i64 3 77,.const64 .i64 3 0x8000000000000001,.mov .i64 3 0] ++
-  ([AluOp.add64,.sub64,.and64,.or64,.xor64,.shl64,.lshr64].flatMap fun op =>
+  ([AluOp.add64,.sub64,.and64,.or64,.xor64,.shl64,.lshr64,.ashr64,.mul64,
+    .add32,.sub32,.and32,.or32,.xor32,.shl32,.lshr32,.ashr32,.mul32].flatMap fun op =>
     [SinterSlot.alu op 3 0 1,.aluImm op 3 0 0xffffffff,.aluImm op 3 0 257]) ++
   ([CmpCond.eq,.ne,.ult,.ule,.ugt,.uge,.slt,.sle,.sgt,.sge].flatMap fun cc =>
     [SinterSlot.cmp cc false 3 0 1,.cmp cc true 3 0 1])
@@ -185,10 +212,10 @@ def passesSlot (p : AllocPlan) (sl : SinterSlot) :=
   checkAllocNonAliasing (fn sl) p 10 && supports (fn sl) p #[] 0 ⟨0,0⟩ sl [0,1]
 
 set_option maxRecDepth 32768 in
-theorem spilled_slots : cases64.all (passesSlot spilled) = true := by decide +kernel
+theorem spilled_slots : wordCases.all (passesSlot spilled) = true := by decide +kernel
 
 set_option maxRecDepth 32768 in
-theorem register_slots : cases64.all (passesSlot registers) = true := by decide +kernel
+theorem register_slots : wordCases.all (passesSlot registers) = true := by decide +kernel
 
 theorem last_use :
     let p := { registers with locs := #[.physGpr 0,.physGpr 6,.erased,.physGpr 6] }

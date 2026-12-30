@@ -71,6 +71,116 @@ theorem reciprocal_correct (x d m : UInt64) (k : Nat)
 
 #trjitt_verify_axioms reciprocal_correct
 
+/-- Each step doubles the numerator, moving the quotient bit into q.
+    The upper bound guarantees room for the final upward rounding. -/
+private theorem bits_bound (d : UInt64) (n : Nat) (r q : UInt64)
+    (hr : r.toNat < d.toNat)
+    (room : (q.toNat * d.toNat + r.toNat) * 2^n ≤ (2^64-1) * d.toNat) :
+    let a := (q.toNat * d.toNat + r.toNat) * 2^n
+    let product := (reciprocalBits d n r q).toNat * d.toNat
+    a ≤ product ∧ product < a + d.toNat := by
+  dsimp only
+  induction n generalizing r q with
+  | zero =>
+    simp only [Nat.pow_zero, Nat.mul_one, reciprocalBits] at room ⊢
+    split
+    · next h =>
+        have : r.toNat = 0 := by rw [beq_iff_eq.mp h]; rfl
+        omega
+    · next h =>
+        have hn : r.toNat ≠ 0 := fun e => h (beq_iff_eq.mpr (UInt64.toNat_inj.mp e))
+        have lt : q.toNat * d.toNat < (2^64-1) * d.toNat := by omega
+        have hq := Nat.lt_of_mul_lt_mul_right lt
+        rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl,
+          Nat.mod_eq_of_lt (by omega), Nat.add_mul, Nat.one_mul]
+        omega
+  | succ n ih =>
+    rw [Nat.pow_succ', ← Nat.mul_assoc] at room ⊢
+    have fits := Nat.le_trans (Nat.le_mul_of_pos_right _ (Nat.two_pow_pos n)) room
+    have down : (d-r).toNat = d.toNat - r.toNat :=
+      UInt64.toNat_sub_of_le _ _ (by change r.toNat ≤ d.toNat; omega)
+    rw [reciprocalBits]
+    dsimp only
+    split
+    · next h =>
+        have sub := UInt64.toNat_sub_of_le _ _ h
+        change (d-r).toNat ≤ r.toNat at h
+        have bound : (q.toNat + q.toNat + 1) * d.toNat ≤ (2^64-1) * d.toNat := by
+          rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+          omega
+        have hq := Nat.le_of_mul_le_mul_right bound (by omega)
+        have eq : (q+q+1).toNat * d.toNat + (r-(d-r)).toNat =
+            (q.toNat * d.toNat + r.toNat) * 2 := by
+          rw [UInt64.toNat_add, UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl,
+            Nat.mod_eq_of_lt (show q.toNat + q.toNat < 2^64 by omega),
+            Nat.mod_eq_of_lt (by omega), Nat.add_mul, Nat.add_mul, Nat.one_mul]
+          omega
+        rw [← eq] at room ⊢
+        exact ih _ _ (by omega) room
+    · next h =>
+        change ¬(d-r).toNat ≤ r.toNat at h
+        have bound : (q.toNat + q.toNat) * d.toNat ≤ (2^64-1) * d.toNat := by
+          rw [Nat.add_mul]
+          omega
+        have hq := Nat.le_of_mul_le_mul_right bound (by omega)
+        have small : (r+r).toNat = r.toNat + r.toNat := by
+          rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by have := d.toNat_lt; omega)]
+        have eq : (q+q).toNat * d.toNat + (r+r).toNat =
+            (q.toNat * d.toNat + r.toNat) * 2 := by
+          rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), Nat.add_mul]
+          omega
+        rw [← eq] at room ⊢
+        exact ih _ _ (by omega) room
+
+/-- The multiplier computed using only machine words satisfies the same
+    integer inequalities as the original unbounded specification. -/
+theorem wordReciprocal_valid (d m : UInt64) (k : Nat)
+    (hit : wordReciprocal d k = some m) : validReciprocal d.toNat m k = true := by
+  let high := (1 : UInt64) <<< k.toUInt64
+  by_cases hk : k < 64
+  case neg =>
+    simp [wordReciprocal, hk, guard] at hit
+    cases hit
+  by_cases bounds : high < d ∧ d - high < high
+  case neg =>
+    unfold high at bounds
+    simp [wordReciprocal, hk, guard, bounds] at hit
+    cases hit
+  have he : reciprocalBits d 64 (high - (d - high)) 0 = m := by
+    unfold high at bounds ⊢
+    simpa [wordReciprocal, hk, guard, bounds.1, bounds.2] using hit
+  have hn : high.toNat = 2^k := by
+    rw [show high = (1 : UInt64) <<< k.toUInt64 from rfl, UInt64.toNat_shiftLeft,
+        Nat.shiftLeft_eq, show (1 : UInt64).toNat = 1 from rfl, Nat.one_mul,
+        show k.toUInt64.toNat % 64 = k by simp [Nat.toUInt64, UInt64.toNat_ofNat',
+          Nat.mod_eq_of_lt hk, Nat.mod_eq_of_lt (show k < 2^64 by omega)],
+        Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hk)]
+  have hh := UInt64.toNat_sub_of_le d high (UInt64.le_of_lt bounds.1)
+  have hr := UInt64.toNat_sub_of_le high (d-high) (UInt64.le_of_lt bounds.2)
+  have h1 := UInt64.lt_iff_toNat_lt.mp bounds.1
+  have h2 := UInt64.lt_iff_toNat_lt.mp bounds.2
+  let r := high - (d-high)
+  have lt : r.toNat < d.toNat := by unfold r; omega
+  have room : r.toNat * 2^64 ≤ (2^64-1)*d.toNat := by
+    have := d.toNat_lt
+    rw [Nat.sub_mul, Nat.one_mul]
+    omega
+  have cert := bits_bound d 64 r 0 lt (by simpa using room)
+  simp only [r, he, UInt64.toNat_zero, Nat.zero_mul, Nat.zero_add] at cert
+  unfold validReciprocal
+  apply decide_eq_true
+  rw [Nat.mul_add, Nat.mul_comm d.toNat m.toNat, Nat.mul_comm d.toNat (2^64)]
+  omega
+
+#trjitt_verify_axioms wordReciprocal_valid
+
+theorem wordReciprocal_correct (x d m : UInt64) (k : Nat)
+    (hit : wordReciprocal d k = some m) :
+    magicQuot x m k = x / d ∧ x - magicQuot x m k * d = x % d :=
+  reciprocal_correct x d m k (wordReciprocal_valid d m k hit)
+
+#trjitt_verify_axioms wordReciprocal_correct
+
 /-- #tooth The neighbouring low multiplier rounds an exact multiple down. -/
 theorem reciprocal_65521 :
     let m := reciprocal 65521 15

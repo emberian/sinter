@@ -74,6 +74,7 @@ def swapBytes (n : Nat) (a : Code) : Code :=
 
 def alu (op : AluOp) (a b : Code) : Code :=
   match op with
+  | .blsr64 => a ++ a ++ [.i64Const 1, .intBin true .sub64, .intBin true .and64]
   | .bswap16 => swapBytes 2 a
   | .bswap32 => swapBytes 4 a
   | .bswap64 => swapBytes 8 a
@@ -160,6 +161,8 @@ def view : UInt16 → Option (Nat × Nat)
   | 0 => some (0, heapBytes)
   | 1 => some (heapBytes + 16, workBytes)
   | 2 => some (heapBytes + 16 + workBytes + 16, schedulerBytes)
+  | 3 => some (heapBytes + workBytes + schedulerBytes + 48, workBytes)
+  | 4 => some (heapBytes + workBytes*2 + schedulerBytes + 64, workBytes)
   | _ => none
 
 def address (c : Context) (vid idx : UInt16) (disp : UInt32) : Option (Code × UInt32) := do
@@ -233,6 +236,11 @@ def edge (c : Context) (p : Position) (extra : Nat) (dst off : UInt16) (n : UInt
       | none => [.i32Const dst.toUInt32, .localSet c.pc, .br (extra + p.depth)]
   return parallel c xs ys ++ jump
 
+def threadAddress (c : Context) (v i : UInt16) (d : UInt32) : Option (Code × UInt32) := do
+  let (ptr,off) ← address c v i d
+  if c.source.isSome then return (ptr,off)
+  return (ptr ++ [.i32Const 0xfffffff8,.intBin false .and32],off)
+
 def slot (c : Context) (p : Position) : SinterSlot → Option Code
   | .const64 t r x =>
     let i := match ty t with
@@ -264,12 +272,23 @@ def slot (c : Context) (p : Position) : SinterSlot → Option Code
       return [.memorySize,.i64ExtendI32 false,.i64Const 16,.intBin true .shl64,c.set r]
     let (_, len) ← view vid
     return [.i64Const len.toUInt64,c.set r]
+  | .atomicLoad64 r _ _ v i _ d => do
+    let (ptr,off) ← threadAddress c v i d
+    return ptr ++ [.thread64 .load off,c.set r]
+  | .atomicStore64 _ _ v i x _ d => do
+    let (ptr,off) ← threadAddress c v i d
+    return ptr ++ c.word x ++ [.thread64 .store off]
+  | .atomicCas64 r _ _ v i x y _ d => do
+    let (ptr,off) ← threadAddress c v i d
+    return ptr ++ c.word x ++ c.word y ++ [.thread64 .cas off,c.set r]
+  | .atomicRmw64 op r _ _ v i x _ d => do
+    let (ptr,off) ← threadAddress c v i d
+    return ptr ++ c.word x ++ [.thread64 (.rmw op) off,c.set r]
+  | .atomicFence .. => some [.threadFence]
   | .atomicOr64 _ vid r _ => do
-    -- A private, unshared memory has no intervening writer.
     guard c.source.isNone
     let (base, _) ← view vid
-    return [.i32Const base.toUInt32,.i32Const base.toUInt32,.memLoad .i64 .w64 true 0,
-            c.get r,.intBin true .or64,.memStore .i64 .w64 0]
+    return [.i32Const base.toUInt32,c.get r,.thread64 (.rmw .or64) 0,.drop]
   | .observePt .. => some []
   | .call _ r _ id off n _ => do
     let (args,s) ← arguments c id off n
@@ -281,6 +300,13 @@ def slot (c : Context) (p : Position) : SinterSlot → Option Code
     let op ← FpSimdOp.ofCode? op
     return (← fp c op r a b d imm) ++ [c.set r]
   | .br dst off n _ => edge c p 0 dst off n
+  | .brTable r off n d _ => do
+    let ts ← c.fn.getTable off n
+    -- The program counter dispatcher accepts an i32 block ID. Compare
+    -- against full i64 keys before narrowing so high indices miss.
+    let select := ts.zipIdx.foldl (init := [WasmInstr.i32Const d.toUInt32]) fun code (t,i) =>
+      code ++ [.i32Const t.toUInt32, c.get r, .i64Const i.toUInt64, .intCmp true .ne, .select]
+    return select ++ [.localSet c.pc, .br p.depth]
   | .brCond cond y yo yn n no nn _ => do
     let yes ← edge c p 1 y yo yn
     let neg ← edge c p 1 n no nn
@@ -329,10 +355,11 @@ def dispatch (c : Context) (slices : Array (List SinterSlot)) :
     the suffix below the header. Suffixes nest, so an edge to an earlier
     header can always use that loop's label. This sufficient test avoids
     computing the full dominator relation. -/
-def loopHeaders (blocks : Array (List SinterSlot)) : Option (List Nat) := do
+def loopHeaders (fn : SinterFunc) (blocks : Array (List SinterSlot)) : Option (List Nat) := do
   let n := blocks.size
   guard (n ≤ 24)
-  let pred := blockPredsFromSlices n blocks
+  guard (!blocks.any fun xs => xs.getLast?.any fun | .brTable .. => true | _ => false)
+  let pred := blockPredsFromSlices fn n blocks
   let order := List.range n
   let heads := order.filter fun i => pred[i]!.any (· ≥ i)
   guard (heads.all fun h => order.all fun i => i ≤ h || pred[i]!.all (· ≥ h))
@@ -369,10 +396,10 @@ def lowerFunc (c : Context) (typeIdx : Nat) : Option WasmFunc := do
     WasmInstr.localGet i :: (widen t ++ [c.set r])
   let locals := c.fn.regTypes.toList.map ty
   if let [xs] := blocks.toList then
-    if !(xs.any fun s => match s with | .br .. | .brCond .. => true | _ => false) then
+    if !(xs.any fun s => match s with | .br .. | .brCond .. | .brTable .. => true | _ => false) then
       let body ← emitBlock c ⟨0,1,0,none⟩ xs
       return ⟨typeIdx, locals, init ++ body⟩
-  let body ← match loopHeaders blocks with
+  let body ← match loopHeaders c.fn blocks with
     | some heads => emitRegions c blocks heads
     | none => (dispatch c blocks 17 0 blocks.size 0).map fun b => [WasmInstr.loop none b]
   return ⟨typeIdx, locals ++ [.i32] ++ scratch c.fn, init ++ body ++ [.unreachable]⟩
@@ -392,11 +419,11 @@ def functions (m : SinterModule) (sigs : List WasmFuncType) (indices : List Nat)
 def heapImage : WasmDataSeg :=
   ⟨0, le64 Sinter.Runtime.heapDataStart ++ le64 heapBytes.toUInt64⟩
 
-def memoryPages := (heapBytes + workBytes + schedulerBytes + 48 + 65535) / 65536
+def memoryPages := (heapBytes + workBytes*3 + schedulerBytes + 80 + 65535) / 65536
 
 def assemble (types : List WasmFuncType) (funcs : List WasmFunc)
     (exports : List (String × Nat)) : WasmModule :=
-  { types, funcTypes := List.range types.length, funcs, memories := [⟨memoryPages, some memoryPages⟩],
+  { types, funcTypes := List.range types.length, funcs, memories := [⟨memoryPages, some memoryPages, true⟩],
     exports := ⟨"memory",2,0⟩ :: exports.map (fun (nm,i) => ⟨nm,0,i⟩), datas := [heapImage] }
 
 /-- The caller supplies well-formed SSA. The result has no import section,

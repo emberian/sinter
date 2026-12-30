@@ -6,7 +6,7 @@ set_option autoImplicit false
 namespace Sinter.Perceus
 open Sinter.Ir LowerM
 
-private theorem odd_word (v : UInt64) :
+theorem tagged_nat (v : UInt64) :
     (tagScalar v).toNat = (v.toNat * 2) % 2^64 + 1 := by
   unfold tagScalar
   rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, show (1 : UInt64).toNat = 1 from rfl]
@@ -21,13 +21,13 @@ theorem tagged_order (x y : UInt64) (hx : x.toNat < 2^63) (hy : y.toNat < 2^63) 
     (tagScalar x = tagScalar y ↔ x = y) ∧
     (tagScalar x < tagScalar y ↔ x < y) ∧
     (tagScalar x ≤ tagScalar y ↔ x ≤ y) := by
-  simp only [← UInt64.toNat_inj, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, odd_word]
+  simp only [← UInt64.toNat_inj, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, tagged_nat]
   omega
 
 theorem tagged_add (x y : UInt64) :
     tagScalar x - 1 + tagScalar y = tagScalar (x + y) := by
   apply UInt64.toNat_inj.mp
-  rw [UInt64.toNat_add, UInt64.toNat_sub, odd_word, odd_word, odd_word, UInt64.toNat_add,
+  rw [UInt64.toNat_add, UInt64.toNat_sub, tagged_nat, tagged_nat, tagged_nat, UInt64.toNat_add,
     show (1 : UInt64).toNat = 1 from rfl]
   omega
 
@@ -45,7 +45,7 @@ theorem tagged_sub (x y : UInt64) (hx : x.toNat < 2^63) (hy : y.toNat < 2^63) :
     · simp only [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] at *; omega
     · have he : tagScalar x - tagScalar y = (x - y) <<< 1 := by
         apply UInt64.toNat_inj.mp
-        rw [UInt64.toNat_sub, odd_word, odd_word, UInt64.toNat_shiftLeft,
+        rw [UInt64.toNat_sub, tagged_nat, tagged_nat, UInt64.toNat_shiftLeft,
           show (1 : UInt64).toNat % 64 = 1 from rfl, Nat.shiftLeft_eq, UInt64.toNat_sub]
         omega
       rw [he]

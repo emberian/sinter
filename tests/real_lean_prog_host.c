@@ -130,16 +130,18 @@ int main(int argc, char **argv) {
         uint64_t exp = expected_tree(d);
         uint64_t allocs = rd_ctrl(heap_buf, OFF_ALLOC_COUNT);
         uint64_t reuses = rd_ctrl(heap_buf, OFF_REUSE_COUNT);
+        /* Shared resets can pay down pending drops during fn_tree itself. */
+        uint64_t prior = rd_ctrl(heap_buf, OFF_DROP_STEPS);
         uint64_t drained = fn_drain(arenas, 100000);
         check_scalar("real_tree_bench", d, got, exp);
-        if (rd_ctrl(heap_buf, OFF_WORK_HEAD) != 0 || rd_ctrl(heap_buf, OFF_DROP_STEPS) != drained) {
+        if (rd_ctrl(heap_buf, OFF_WORK_HEAD) != 0 || rd_ctrl(heap_buf, OFF_DROP_STEPS) != prior + drained) {
             fprintf(stderr, "FAIL incomplete drop drain at depth %" PRIu64 "\n", d);
             return 1;
         }
         if (d == 8) {
             printf("[PASS] real_tree_bench(depth=%" PRIu64 "): got=%" PRIu64 " == expected=%" PRIu64
                    " | allocs=%" PRIu64 " reuses=%" PRIu64 " drained=%" PRIu64 "\n",
-                   d, got >> 1, exp, allocs, reuses, drained);
+                   d, got >> 1, exp, allocs, reuses, prior + drained);
         }
     }
 

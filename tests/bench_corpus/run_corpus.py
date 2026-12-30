@@ -47,6 +47,11 @@ CASES = {
     "slop_non_tail_tree": ("naive", 7, 17),
 }
 
+# Keep the historical 24-case performance suite comparable. The frontend
+# regression uses exactly the same compiler, host and differential checks.
+DEFAULT_CASES = tuple(CASES)
+CASES["typed_frontend"] = ("frontend", 7, 131071)
+
 # compile-olean reads a closed set of inputs. Supply the defining Init
 # modules for called library functions in addition to the implicit prelude.
 EXTRA_INIT = {
@@ -270,7 +275,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="seconds per execution")
     parser.add_argument("--quiet-pin", type=int, metavar="CPU", help="pin runner and children, suppress progress")
     args = parser.parse_args()
-    names = args.names or list(CASES)
+    names = args.names or list(DEFAULT_CASES)
     if set(names) - CASES.keys() or len(set(names)) != len(names):
         parser.error("unknown or duplicate workload")
     if min(args.samples, args.build_samples, args.timeout) < 1:

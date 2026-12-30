@@ -5,7 +5,23 @@ import Std.Data.HashMap.Basic
 set_option autoImplicit false
 namespace Sinter.Frontend
 
-deriving instance Hashable for KName
+/-- The index uses structural equality to resolve collisions. Use the same
+    word operations for bucket selection in both compilers, with separate
+    markers for numeric and string components. No hash is serialized. -/
+private def mixName (h x : UInt64) : UInt64 := (h ^^^ x) * 1099511628211
+
+private def mixChars (h : UInt64) : List Char → UInt64
+  | [] => h
+  | c :: cs => mixChars (mixName h c.toNat.toUInt64) cs
+
+def KName.indexHash : KName → UInt64
+  | .anonymous => 14695981039346656037
+  | .num p n => mixName (mixName p.indexHash 0x110000) n.toUInt64
+  | .str p s => mixChars (mixName p.indexHash 0x110001) s.toList
+
+instance : Hashable KName := ⟨KName.indexHash⟩
+
+#trjitt_verify_axioms KName.indexHash
 
 /-- Immutable lookup view. Building a fresh view after a merge or an
     executable overlay prevents stale entries in the kernel environment. -/

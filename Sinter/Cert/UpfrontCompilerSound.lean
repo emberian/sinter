@@ -70,8 +70,8 @@ theorem optimize_sound (m : AnfModule) (a : List PureVal) (v : PureVal) :
 
 def assemble (n : Nat) (erased optimized : AnfModule) (p : Upfront.Kernel) : VerifiedNativeBundle :=
   let ssa := p.ssa
-  let (x,wx) := X64.emitSupported ssa p.wf p.supportsX64
-  let (a,wa) := Arm64.emitSupported ssa p.wf p.supportsArm64
+  let (x,wx) := p.emitVerifiedX64
+  let (a,wa) := p.emitVerifiedArm64
   let pureAnf := p.anf
   { arity := n, erased, optimized, pureAnf, rcAnf := elabPerceusSafe pureAnf, ssa
     x64 := x, arm64 := a, xWitness := wx, aWitness := wa
@@ -124,7 +124,8 @@ structure Static (b : VerifiedNativeBundle) : Prop where
   aEntry : b.aWitness.funcs[0]!.entryOff = 0
   frame : Arm64.frameBytes b.aWitness.funcs[0]!.alloc.numSpills
     b.aWitness.funcs[0]!.alloc.numSpill128 ≤ 4080
-  fragment : checkIsaSimFragment b.ssa = true
+  xGraph : ∃ g, checkGraph xIsa g b.ssa (layoutX64 b.ssa b.xWitness) = true
+  aGraph : ∃ g, checkGraph aIsa g b.ssa (layoutArm64 b.ssa b.aWitness) = true
   elfBytes : b.elf64So = UpfrontObjects.elf b.x64
   machoBytes : b.machO64Dylib = UpfrontObjects.macho b.arm64
   elfText : (b.elf64So.data.toList.drop 4096).take b.x64.size = b.x64.data.toList
@@ -132,6 +133,7 @@ structure Static (b : VerifiedNativeBundle) : Prop where
   elf : Object.Elf64Host.checkStandaloneHostElf64 b.elf64So = true
   macho : Object.MachO64Host.checkStandaloneMachO64 b.machO64Dylib = true
 
+set_option maxRecDepth 65536 in
 theorem assemble_sound (n : Nat) (erased optimized : AnfModule) (p : Upfront.Kernel)
     (lo : lower optimized = .ok p) : Static (assemble n erased optimized p) := by
   obtain ⟨x,xe,xp,xs⟩ := p.emitVerifiedX64_sound
@@ -142,9 +144,9 @@ theorem assemble_sound (n : Nat) (erased optimized : AnfModule) (p : Upfront.Ker
     rfl
   exact ⟨lowered, rfl, p.elabPerceusSafe_checks, p.wf,
     X64.emitSupported_eq _ p.wf p.supportsX64, Arm64.emitSupported_eq _ p.wf p.supportsArm64,
-    x,a,xe,ae,frame,p.fragment,rfl,rfl,
-    UpfrontObjects.elf_text _ xp, UpfrontObjects.macho_text _ ap,
-    UpfrontObjects.elf_ok _ xp xs, UpfrontObjects.macho_ok _ ap asize⟩
+    x,a,xe,ae,frame,⟨p.xGraph,p.xFragment⟩,⟨p.aGraph,p.aFragment⟩,rfl,rfl,
+    UpfrontObjects.elf_text p.emitVerifiedX64.1 xp, UpfrontObjects.macho_text p.emitVerifiedArm64.1 ap,
+    UpfrontObjects.elf_ok p.emitVerifiedX64.1 xp xs, UpfrontObjects.macho_ok p.emitVerifiedArm64.1 ap asize⟩
 
 theorem entry_exp {m : AnfModule} {args : List PureVal} {heap : RcHeap}
     {v : UInt64} {bound : Nat}
@@ -171,7 +173,11 @@ def Runs (b : VerifiedNativeBundle) (a : Args) (v : UInt64) : Prop :=
       ∀ k ≥ bound, let encoded := encodeArgs {} (a.map PureVal.scalar)
         evalRcExp k b.rcAnf.funcs encoded.2 (entryEnv d.params encoded.1) []
           (entryBody b.rcAnf.entryFunc d) = .ok (.scalar v,heap)) ∧
-  (∃ k, evalModule k b.ssa (a.map tagScalar) #[] = some (.returned (tagScalar v) #[] [])) ∧
+  (∃ k sn, evalModule k b.ssa (a.map tagScalar) #[] = some (.returned (tagScalar v) #[] sn)) ∧
+  (∀ o : ZellicX86.Oracle, ∃ steps s k,
+    runX64Steps Scalar.baseProfile o steps (Compositional.x64CallEntry b.x64 (a.map tagScalar)) 0 =
+      some (s,k) ∧ s.cpu.gpr.rax = (tagScalar v).toBitVec ∧
+      s.cpu.gpr.rsp = 0x12000 ∧ s.cpu.rip = 0x100) ∧
   ∃ steps, let s := runArm64Steps steps (armCallEntry b.arm64 0 (a.map tagScalar))
     read_err s = .None ∧ read_gpr 64 0 s = (tagScalar v).toBitVec ∧
     read_pc s = 0x100#64 ∧ read_gpr 64 31 s = armStackTop
@@ -193,12 +199,13 @@ theorem run_sound {env : KEnv} {entry : KName} {n : Nat} {m : AnfModule} {p : Up
   rw [eq] at pureRun
   obtain ⟨_,heap,bound,stable,related,exactHeap⟩ := checkPerceusModule_sound cert.rc pureRun
   cases related
-  obtain ⟨steps,ssa⟩ := (lowerVerifiedAnfToSsa_sound cert.lowered).2 a j v small opt
-  refine ⟨⟨k,raw⟩,⟨j,opt⟩,pureRun,⟨heap,bound,stable,exactHeap,all_free exactHeap,entry_exp stable⟩,⟨steps,ssa⟩,?_⟩
-  have arm := Compositional.simulates_straightline_func_arm64 _ _ _ _ _ _ _ _ _
-    cert.aValid cert.fragment cert.frame ssa
-  rw [cert.aEntry] at arm
-  exact arm
+  obtain ⟨steps,sn,ssa⟩ := (lowerVerifiedAnfToSsa_sound cert.lowered).2 a j v small opt
+  refine ⟨⟨k,raw⟩,⟨j,opt⟩,pureRun,⟨heap,bound,stable,exactHeap,all_free exactHeap,entry_exp stable⟩,⟨steps,sn,ssa⟩,?_,?_⟩
+  · obtain ⟨_,checked⟩ := cert.xGraph
+    exact fun o => simulates_multiblock_cfg_x64 cert.xValid checked o ssa
+  · obtain ⟨_,checked⟩ := cert.aGraph
+    obtain ⟨n,s,rfl,err,val,sp,pc⟩ := simulates_multiblock_cfg_arm64 cert.aValid checked ssa
+    exact ⟨n,err,val,pc,sp⟩
 
 #trjitt_verify_axioms assemble_sound
 #trjitt_verify_axioms run_sound
@@ -207,7 +214,7 @@ end UpfrontCompiler
 open UpfrontCompiler
 
 /-- Compile one scalar entry with the Sinter view-table ABI, including
-    multiplication, bitwise word ops, and conditional select (`mux`). -/
+    multiplication, bitwise operations, two-way branches and counted successor loops. -/
 def compileVerified (env : KEnv) (entry : KName) : Except String VerifiedNativeBundle :=
   match eraseEntry env entry with
   | .error e => .error e

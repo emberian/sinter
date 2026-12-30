@@ -4,12 +4,6 @@ import Sinter.Frontend.OleanLower
 set_option autoImplicit false
 namespace Sinter.Frontend.Dictionary
 
-/-- Only unfold ordinary definitions, never an opaque declaration,
-    external primitive or operational replacement. -/
-private def body? (env : CompileEnv) (n : KName) : Option KExpr := do
-  let some (.defn _ _ _ v none) := env.findDecl? n | none
-  return v
-
 private def args? (e : KExpr) (name : KName) : Option (List KExpr) := do
   let (.const n _, args) := e.getAppFnArgs | none
   guard (n == name)
@@ -26,167 +20,135 @@ private def monad? (method : KName) (m dict : KExpr) : Option KExpr := do
   guard (ty == m && mt == m)
   return inst
 
-/-- Follow the actual projection path through Monad.mk and Applicative.mk.
-    In particular, an overridden seqRight is not interchangeable with bind. -/
-private def project? (env : CompileEnv) (method : KName) (inst : KExpr) : Option KExpr := do
-  let (.const nm _, xs) := inst.getAppFnArgs | none
-  let val := betaApps (← body? env nm) xs
-  let [_,app,bind] ← args? val (.mkStr2 "Monad" "mk") | none
-  if method == .mkStr2 "Bind" "bind" then
-    let [_,f] ← args? bind (.mkStr2 "Bind" "mk") | none
-    return f
-  let [_,_,pureField,_,_,seqRight] ← args? app (.mkStr2 "Applicative" "mk") | none
-  if method == .mkStr2 "Pure" "pure" then
-    let [_,f] ← args? pureField (.mkStr2 "Pure" "mk") | none
-    return f
-  let [_,f] ← args? seqRight (.mkStr2 "SeqRight" "mk") | none
-  return f
+/-- The standard Id instance binds a non-linear continuation argument
+once. Keep this operational sharing rule ahead of structural reduction. -/
+private def sharedId? (nm : KName) (args : List KExpr) : Option KExpr := do
+  guard (nm == .mkStr2 "Pure" "pure" || nm == .mkStr2 "Bind" "bind" ||
+    nm == .mkStr2 "SeqRight" "seqRight")
+  let m :: dict :: rest := args | none
+  let .const (.mkSimple "Id") _ := m | none
+  let .const (.mkStr2 "Id" "instMonad") _ ← monad? nm m dict | none
+  if nm == .mkStr2 "Pure" "pure" then
+    let _ :: x :: extra := rest | none
+    return betaApps x extra
+  let a :: _ :: x :: f :: extra := rest | none
+  if nm == .mkStr2 "Bind" "bind" then
+    return .letE .anonymous a x (betaApps (liftBVar 0 1 f) (.bvar 0 :: extra.map (liftBVar 0 1)))
+  let cont := betaApps f (.const (.mkStr2 "Unit" "unit") [] :: extra)
+  return .letE .anonymous a x (liftBVar 0 1 cont)
 
-/-! Local ST references. A cell is identified by its allocation binder,
-    independently of the current payload binder. Aliases share an identity,
-    reads retain their old value, and each store binds its RHS exactly once.
-    Only straight-line blocks with the standard ST dictionaries are eligible. -/
-private abbrev Cells := List (Nat × Nat)
+/-- Transformer helpers can quantify over several types before the
+effect constructor. Look at the first live argument after that prefix.
+A concrete inherited instance can itself be a chain of projections. -/
+private def effectDictionary (env : CompileEnv) (formers : List Bool) :
+    KExpr → List KExpr → Bool
+  | .forallE _ dom t, a :: args =>
+    if isErasedParamType env dom then
+      let former := isTypeOrMotiveFormer dom && !(binderTypes dom).isEmpty
+      effectDictionary env (former :: formers) t args
+    else
+      let (head,params) := dom.getAppFnArgs
+      let effect := params.any fun | .bvar i => formers[i]?.getD false | _ => false
+      effect && (extractHeadConst? head).any fun owner =>
+        (TypedCore.concrete? env owner a).isSome
+  | _, _ => false
 
-private def shiftCells (xs : Cells) : Cells :=
-  xs.map fun (cell,v) => (cell+1, v+1)
+/-- These attributes instrument Lean's debug runtime. In the kernel they
+    return the last argument. Inspect the actual definition before using
+    this reduction, including the arity and all implicit parameters. -/
+private def lastArgument : Nat → KExpr → Bool
+  | 0, .bvar 0 => true
+  | n+1, .lam _ _ body => lastArgument n body
+  | _, _ => false
 
-private def noEscape (xs : Cells) (depth : Nat) : KExpr → Bool
-  | .bvar k => k < depth || (xs.lookup (k-depth)).isNone
-  | .app f a => noEscape xs depth f && noEscape xs depth a
-  | .lam _ t e | .forallE _ t e => noEscape xs depth t && noEscape xs (depth+1) e
-  | .letE _ t v b => noEscape xs depth t && noEscape xs depth v && noEscape xs (depth+1) b
-  | .proj _ _ e => noEscape xs depth e
-  | _ => true
+private def arrayMarker? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr := do
+  let arity ← match nm.toString with
+    | "Array.markLinear" => some 2
+    | "Array.propagateMark" => some 4
+    | "ByteArray.markLinear" => some 1
+    | "ByteArray.propagateMark" => some 2
+    | _ => none
+  guard (args.length == arity)
+  let some (.defn _ _ _ val _) := env.findDecl? nm | none
+  guard (lastArgument arity val)
+  args.getLast?
 
-private def stMonad (method : KName) (m dict : KExpr) : Option Unit := do
-  let [world] ← args? m (.mkSimple "ST") | none
-  let inst ← monad? method m dict
-  let [w] ← args? inst (.mkSimple "instMonadST") | none
-  guard (world == w)
-
-private def refArgs (e : KExpr) : Option (KName × KExpr × List KExpr) := do
-  let (.const op _, w :: m :: lift :: t :: rest) := e.getAppFnArgs | none
-  let [world] ← args? m (.mkSimple "ST") | none
-  let [target] ← args? lift (.mkSimple "instMonadLiftT") | none
-  guard (w == world && target == m)
-  return (op,t,rest)
-
-private def readRef (xs : Cells) (e : KExpr) : Option KExpr := do
-  let (op,_,[.bvar id]) ← refArgs e | none
-  guard (op == .mkStr3 "ST" "Ref" "get")
-  return .bvar (← xs.lookup id)
-
-private def localST : Nat → Cells → KExpr → Option KExpr
-  | 0, _, _ => none
-  | fuel+1, xs, e => do
-    if let .letE n t v body := e then
-      if let .bvar i := v then
-        if (xs.lookup i).isSome then
-          return ← localST fuel xs (substBVar0 0 v body)
-      guard (noEscape xs 0 v)
-      return .letE n t v (← localST fuel (shiftCells xs) body)
-    if let some v := readRef xs e then return v
-    let (.const method _, m :: dict :: args) := e.getAppFnArgs | none
-    if method == .mkStr2 "Pure" "pure" then
-      stMonad method m dict
-      let [_,v] := args | none
-      guard (noEscape xs 0 v)
-      return v
-    guard (method == .mkStr2 "Bind" "bind")
-    stMonad method m dict
-    let [_,_,action,.lam name ty body] := args | none
-    if let some value := readRef xs action then
-      return .letE name ty value (← localST fuel (shiftCells xs) body)
-    let (op,t,params) ← refArgs action
-    if op == .mkStr2 "ST" "mkRef" then
-      let [v] := params | none
-      guard (noEscape xs 0 v)
-      return .letE name t v (← localST fuel ((0,0)::shiftCells xs) body)
-    let [.bvar id,arg] := params | none
-    let prev ← xs.lookup id
-    guard (noEscape xs 0 arg)
-    let swap := op == .mkStr3 "ST" "Ref" "swap"
-    let modify := op == .mkStr3 "ST" "Ref" "modify"
-    guard (swap || modify || op == .mkStr3 "ST" "Ref" "set")
-    let v := if modify then betaApps arg [.bvar prev] else arg
-    if swap then
-      -- Bind the old payload under its own fresh binder so it never collides
-      -- with cell `id` when `prev == id` (e.g. swapping immediately after `mkRef`).
-      let updated := xs.map fun (k,i) => (k+2, if k == id then 1 else i+2)
-      return .letE .anonymous t v
-        (.letE name (liftBVar 0 1 ty) (.bvar (prev + 1)) (← localST fuel updated (liftBVar 1 1 body)))
-    let next := liftBVar 0 1 (substBVar0 0 (.const (.mkStr2 "Unit" "unit") []) body)
-    let updated := xs.map fun (k,i) => (k+1, if k == id then 0 else i+1)
-    return .letE .anonymous t v (← localST fuel updated next)
-
--- #tooth. Reading a captured cell outside a recognized reference operation
--- is an escape, even under a lambda. A different local binder is harmless.
-theorem tooth_cell_escape :
-    let t := KExpr.const (.mkSimple "Nat") []
-    noEscape [(0,2)] 0 (.lam .anonymous t (.bvar 1)) = false ∧
-    noEscape [(0,2)] 0 (.lam .anonymous t (.bvar 0)) = true ∧
-    noEscape [(0,2)] 0 (.bvar 2) = true := ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_cell_escape
+/-- A literal string pattern is a UTF-8 byte prefix or suffix. Require
+    the corresponding standard pattern instance at this exact literal.
+    Bind the haystack once so both the size and extraction share it. -/
+private def literalEdge? (back : Bool) (args : List KExpr) : Option KExpr := do
+  let [.const ty _, text, .lit (.strVal pat), .app (.const inst _) (.lit (.strVal same))] := args
+    | none
+  guard (ty == .mkSimple "String" && pat == same)
+  let expected := if back then "String.Slice.Pattern.BackwardSliceSearcher.instBackwardPattern_1"
+                  else "String.Slice.Pattern.ForwardSliceSearcher.instForwardPattern_1"
+  guard (inst.toString == expected)
+  let bytes := fun e => KExpr.app (.const (.mkStr2 "String" "toUTF8") []) e
+  let size := KExpr.app (.const (.mkStr2 "ByteArray" "size") []) (.bvar 0)
+  let len := KExpr.lit (.natVal pat.utf8ByteSize)
+  let start := if back then KExpr.mkApps (.const (.mkStr2 "Nat" "sub") []) [size,len] else .lit (.natVal 0)
+  let slice := KExpr.mkApps (.const (.mkStr2 "ByteArray" "extract") []) [.bvar 0,start,if back then size else len]
+  return .letE .anonymous (.const (.mkSimple "ByteArray") []) (bytes text)
+    (KExpr.mkApps (.const (.mkStr2 "ByteArray" "beq") []) [slice,bytes (.lit (.strVal pat))])
 
 /-- Specialize concrete dictionaries at the application, before erasure
     of the type and monad parameters. Unknown dictionaries fall through. -/
 def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr := do
+  if let some v := sharedId? nm args then return v
+  if let some v := TypedCore.reduceProjection? env (KExpr.mkApps (.const nm []) args) then
+    return v
+  if nm == .mkStr2 "HAppend" "hAppend" then
+    let [a,b,c,inst,x,y] := args | none
+    let [ty,dict] ← args? inst (.mkSimple "instHAppendOfAppend") | none
+    let [elem] ← args? dict (.mkStr2 "List" "instAppend") | none
+    guard (a == ty && b == ty && c == ty && (← args? ty (.mkSimple "List")) == [elem])
+    return KExpr.mkApps (.const (.mkStr2 "List" "append") []) [elem,x,y]
+  if nm == .mkStr2 "List" "rec" then return ← OleanLower.listCases? args
   if nm == .mkSimple "runST" then
     let [_,.lam _ _ body] := args | none
-    return ← localST 512 [] (substBVar0 0 (.const (.mkSimple "Unit") []) body)
+    return substBVar0 0 (.const (.mkSimple "Unit") []) body
+  -- Resolve a lift alias before erasure. The structural projection
+  -- reducer follows the concrete dictionary, including custom lifts.
+  if nm == .mkSimple "liftM" then
+    let some (.defn _ _ _ (.const target us) none) := env.findDecl? nm | none
+    guard (target == .mkStr2 "MonadLiftT" "monadLift")
+    return KExpr.mkApps (.const target us) args
+  if nm == .mkStr2 "String" "startsWith" then return ← literalEdge? false args
+  if nm == .mkStr2 "String" "endsWith" then return ← literalEdge? true args
+  if nm == .mkStr2 "Nat" "pred" then
+    let [n] := args | none
+    return KExpr.mkApps (.const (.mkStr2 "Nat" "sub") []) [n,.lit (.natVal 1)]
+  if let .str (.str .anonymous owner) method := nm then
+    if (owner == "Array" || owner == "ByteArray") &&
+        (method == "markLinear" || method == "propagateMark") then
+      return ← arrayMarker? env nm args
   if nm == .mkStr2 "EmptyCollection" "emptyCollection" then
     let [_,inst] := args | none
     let [_] ← args? inst (.mkStr2 "Array" "instEmptyCollection") | none
     return .app (.const (.mkStr2 "Array" "empty") []) (.sort .zero)
-  if nm == .mkStr2 "Pure" "pure" || nm == .mkStr2 "Bind" "bind" ||
-      nm == .mkStr2 "SeqRight" "seqRight" then
-    let m :: dict :: rest := args | none
-    let inst ← monad? nm m dict
-    if let .const name _ := inst then
-      let isExactId := match m with | .const (.mkSimple "Id") _ => true | _ => false
-      if name == .mkStr2 "Id" "instMonad" && isExactId then
-        if nm == .mkStr2 "Pure" "pure" then
-          let _ :: x :: extra := rest | none
-          return betaApps x extra
-        let a :: _ :: x :: f :: extra := rest | none
-        if nm == .mkStr2 "Bind" "bind" then
-          -- Preserve evaluation and sharing even for non-linear continuations.
-          return .letE .anonymous a x (betaApps (liftBVar 0 1 f) (.bvar 0 :: extra.map (liftBVar 0 1)))
-        let cont := betaApps f (.const (.mkStr2 "Unit" "unit") [] :: extra)
-        return .letE .anonymous a x (liftBVar 0 1 cont)
-    return betaApps (← project? env nm inst) rest
-  let _ :: inst :: _ := args | none
-  let some (.defn _ _ (.forallE _ _ (.forallE _ dom _)) v none) := env.findDecl? nm | none
-  guard (extractHeadConst? dom == some (.mkSimple "Monad"))
+  -- A small, non-recursive combinator abstracted over a type constructor
+  -- and a concrete dictionary can expose more method calls. Avoid unfolding
+  -- ordinary data arguments and recursive workers here.
+  let some (.defn _ _ ty v none) := env.findDecl? nm | none
+  guard (effectDictionary env [] ty args)
   guard (!(exprUsedConsts v).contains nm)
-  let (.const name _, _) := inst.getAppFnArgs | none
-  guard (name == .mkStr2 "Id" "instMonad" || (body? env name).isSome)
   return betaApps v args
 
-/-- Expose a state argument hidden under a stack of reducible type aliases.
-    Only a function type reached through aliases is eta-expanded. -/
-private def stateDomain? (env : CompileEnv) : Nat → KExpr → Option KExpr
-  | 0, _ => none
-  | k+1, ty => do
-    let (.const n _, args) := ty.getAppFnArgs | none
-    let v := betaApps (← body? env n) args
-    if let .forallE _ dom _ := v then
-      guard (!isErasedParamType env dom && !isPropProofType env v)
-      return dom
-    stateDomain? env k v
-
-private def exposeState (env : CompileEnv) : KExpr → KExpr → KExpr
-  | .forallE _ _ t, .lam n a b => .lam n a (exposeState env t b)
-  | _, v@(.lam ..) => v
-  | t, v =>
-    match stateDomain? env 8 t with
-    | some dom => .lam .anonymous dom (.app (liftBVar 0 1 v) (.bvar 0))
-    | none => v
+/-- Expose each state argument hidden by aliases using the same type
+normalization as the calling convention. Leave explicit PAPs alone. -/
+private def exposeState (env : CompileEnv) : Nat → KExpr → KExpr → KExpr
+  | 0, _, v => v
+  | k+1, ty, v =>
+    if (extractHeadConst? ty).any (fun n => ["IO","BaseIO","ST","EST","EIO"].contains n.toString) then v else
+    match TypedCore.typeHead env 12 ty, v with
+    | .forallE _ _ t, .lam n a b => .lam n a (exposeState env k t b)
+    | .forallE n dom t, _ =>
+      if (match ty with | .forallE .. => true | _ => false) || isErasedParamType env dom || isPropProofType env t then v
+      else .lam n dom (exposeState env k t (.app (liftBVar 0 1 v) (.bvar 0)))
+    | _, _ => v
 
 def prepare (env : CompileEnv) (ty v : KExpr) : KExpr :=
-  exposeState env ty (OleanLower.prepareBody env v)
+  exposeState env 64 ty (OleanLower.prepareBody env v)
 
 /-- #tooth. An arbitrary instance for Id must not be treated as identity. -/
 theorem tooth_pure_instance :
@@ -201,46 +163,25 @@ theorem tooth_pure_instance :
 
 #trjitt_verify_axioms tooth_pure_instance
 
-set_option maxRecDepth 65536 in
-set_option maxHeartbeats 2000000 in
-/-- #tooth. Swapping a freshly allocated `ST.Ref` (where `prev == id`) must keep the
-    returned old value distinct from the cell binder and pass `noEscape`, evaluating to `10 + 20 = 30`. -/
+open Sinter.Perceus in
+/-- #tooth. The dictionary pass erases only the state token. On the
+    resulting heap operations Perceus must preserve both values and
+    release the last reference after the get. -/
 theorem tooth_swap_fresh_ref :
     let nat := KExpr.const (.mkSimple "Nat") []
-    let stW := KExpr.app (.const (.mkSimple "ST") []) (.bvar 0)
-    let stW1 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 1)
-    let stW2 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 2)
-    let stW3 := KExpr.app (.const (.mkSimple "ST") []) (.bvar 3)
-    let mkBind (w m a b act cont : KExpr) :=
-      let inst := KExpr.app (.const (.mkSimple "instMonadST") []) w
-      let bindInst := KExpr.mkApps (.const (.mkStr2 "Monad" "toBind") []) [m, inst]
-      KExpr.mkApps (.const (.mkStr2 "Bind" "bind") []) [m, bindInst, a, b, act, cont]
-    let mkPure (w m a v : KExpr) :=
-      let inst := KExpr.app (.const (.mkSimple "instMonadST") []) w
-      let appInst := KExpr.mkApps (.const (.mkStr2 "Monad" "toApplicative") []) [m, inst]
-      let pureInst := KExpr.mkApps (.const (.mkStr2 "Applicative" "toPure") []) [m, appInst]
-      KExpr.mkApps (.const (.mkStr2 "Pure" "pure") []) [m, pureInst, a, v]
-    let mkOp (op : KName) (w m : KExpr) (extra : List KExpr) :=
-      let lift := KExpr.app (.const (.mkSimple "instMonadLiftT") []) m
-      KExpr.mkApps (.const op []) (w :: m :: lift :: nat :: extra)
-    -- `runST fun σ => do let r ← ST.mkRef 10; let old ← r.swap 20; let cur ← r.get; pure (old + cur)`
-    let retAdd := mkPure (.bvar 3) stW3 nat
-      (KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [.bvar 1, .bvar 0])
-    let stepGet := mkBind (.bvar 2) stW2 nat nat
-      (mkOp (.mkStr3 "ST" "Ref" "get") (.bvar 2) stW2 [.bvar 1])
-      (.lam (.mkSimple "cur") nat retAdd)
-    let stepSwap := mkBind (.bvar 1) stW1 nat nat
-      (mkOp (.mkStr3 "ST" "Ref" "swap") (.bvar 1) stW1 [.bvar 0, .lit (.natVal 20)])
-      (.lam (.mkSimple "old") nat stepGet)
-    let body := mkBind (.bvar 0) stW nat nat
-      (mkOp (.mkStr2 "ST" "mkRef") (.bvar 0) stW [.lit (.natVal 10)])
-      (.lam (.mkSimple "r") nat stepSwap)
-    (match reduce? {} (.mkSimple "runST") [nat, .lam (.mkSimple "σ") (.sort (.succ .zero)) body] with
-     | some lowered =>
-       match (EraseM.lowerExprCps 64 [] [] lowered (fun a => pure (.ret a))).run { env := {} } with
-       | .ok (anf, st) => Sinter.Perceus.evalPureExp 64 st.outFuncs.toList [] [] anf == some (.scalar 30)
-       | .error _ => false
-     | none => false) = true := by decide +kernel
+    let mk := fun w => KExpr.mkApps (.const (.mkStr3 "ST" "Prim" "mkRef") [])
+      [w, nat, .lit (.natVal 10)]
+    let action := KExpr.lam (.mkSimple "σ") (.sort (.succ .zero)) (mk (.bvar 0))
+    let anf : AnfExp :=
+      .letVal 0 (.runtimeCall (.ref .new) [.scalar 10]) <|
+      .letVal 1 (.runtimeCall (.ref .swap) [.var 0, .scalar 20]) <|
+      .letVal 2 (.runtimeCall (.ref .get) [.var 0]) <|
+      .letVal 3 (.runtimeCall (.numeric .add) [.var 1, .var 2]) (.ret (.var 3))
+    let rc := perceusCompileDecl [] { name := "swap", params := [], body := anf } 12
+    reduce? {} (.mkSimple "runST") [nat, action] = some (mk (.const (.mkSimple "Unit") [])) ∧
+      evalRcExp 16 [] {} {} [] rc.body =
+        .ok (.scalar 30, { cells := #[.free], freshAllocs := 1, freeCount := 1 }) := by
+  exact ⟨rfl, rfl⟩
 
 /-- #tooth. A self-recursive `[Monad m]` function must NOT be unfolded unconditionally by `reduce?`. -/
 theorem tooth_recursive_monad_no_unroll :
@@ -259,5 +200,70 @@ theorem tooth_recursive_monad_no_unroll :
 
 #trjitt_verify_axioms tooth_swap_fresh_ref
 #trjitt_verify_axioms tooth_recursive_monad_no_unroll
+
+open TypedCore Sinter.Perceus
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2500000 in
+/-- #tooth. An unrelated user class has a nonstandard constructor name
+and the selected method is its second field. Reject the wrong owner, an
+out-of-range projection and a truncated dictionary. Read both fields of
+a polymorphic record through the actual eraser, retaining both high bits. -/
+theorem tooth_custom_dictionary_wide_fields :
+    let type1 := KExpr.sort (.succ .zero)
+    let word := KExpr.const (.mkSimple "UInt64") []
+    let float := KExpr.const (.mkSimple "Float") []
+    let pi := KExpr.forallE .anonymous
+    let lam := KExpr.lam .anonymous
+    let ref := fun n => KExpr.const n []
+    let cls := KName.mkSimple "InspectWord"
+    let make := KName.mkSimple "supplyMethods"
+    let meth := KName.mkSimple "inspectSecond"
+    let inst := KName.mkSimple "floatInspector"
+    let wrapper := KName.mkSimple "Envelope"
+    let pack := KName.mkSimple "seal"
+    let classTy := fun a => KExpr.app (ref cls) a
+    let record := fun a b => KExpr.mkApps (ref wrapper) [a,b]
+    let asBits := ref (.mkStr2 "Float" "toBits")
+    let methods := KExpr.mkApps (ref make) [float, lam float (.lit (.natVal 0)), asBits]
+    let kernel : KEnv := { decls := [
+      .indBlock [⟨cls, [], pi type1 type1, [cls], [make], 1, 0, false, 0⟩]
+        [⟨make, [], pi type1 (pi (pi (.bvar 0) word) (pi (pi (.bvar 1) word)
+          (classTy (.bvar 2)))), cls, 0, 1, 2⟩] [],
+      .defn meth [] (pi type1 (pi (classTy (.bvar 0)) (pi (.bvar 1) word)))
+        (lam type1 (lam (classTy (.bvar 0)) (.proj cls 1 (.bvar 0)))) none,
+      .defn inst [] (classTy float) methods none,
+      .indBlock [⟨wrapper, [], pi type1 (pi type1 type1), [wrapper], [pack], 2, 0, false, 0⟩]
+        [⟨pack, [], pi type1 (pi type1 (pi (.bvar 1) (pi (.bvar 1)
+          (record (.bvar 3) (.bvar 2))))), wrapper, 0, 2, 2⟩] [] ] }
+    let env : CompileEnv := kernel
+    let lit := fun w => KExpr.app (ref (.mkStr2 "UInt64" "ofNat")) (.lit (.natVal w))
+    let raw := lit 0x8000000000000005
+    let neg := KExpr.app (ref (.mkStr2 "Float" "ofBits")) (lit 0xbff0000000000000)
+    let value := KExpr.mkApps (ref pack) [float,word,neg,raw]
+    let test := fun i w =>
+      let term := KExpr.letE .anonymous (record float word) value (.proj wrapper i (.bvar 0))
+      match (EraseM.lowerExprCps 64 [] [] term (fun a => pure (.ret a))).run {env} with
+      | .ok (anf,st) =>
+        evalPureExp 64 st.outFuncs.toList [] [] anf == some (.scalar w) &&
+        st.layout.rawCounts.length == 2 && st.layout.rawReads.length == 1
+      | .error _ => false
+    (reduce? env meth [float,ref inst,neg] == some (.app asBits neg) &&
+     (normalizeProj? env wrapper 1 methods).isNone &&
+     (normalizeProj? env cls 2 methods).isNone &&
+     (normalizeProj? env cls 0 (KExpr.mkApps (ref make) [float,asBits])).isNone &&
+     test 0 0xbff0000000000000 && test 1 0x8000000000000005 &&
+     !(test 0 0x3ff0000000000000) && !(test 1 5)) = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_custom_dictionary_wide_fields
+
+/-- #tooth. A declaration which returns the first buffer is not a marker. -/
+theorem tooth_markers :
+    let lam := KExpr.lam .anonymous (.sort .zero)
+    lastArgument 2 (lam (lam (.bvar 0))) = true ∧
+    lastArgument 2 (lam (lam (.bvar 1))) = false ∧
+    lastArgument 1 (lam (lam (.bvar 0))) = false := by decide +kernel
+
+#trjitt_verify_axioms tooth_markers
 
 end Sinter.Frontend.Dictionary

@@ -22,6 +22,8 @@ cases = {
     "bor": lambda x, y: x | y,
     "bxor": lambda x, y: x ^ y,
     "choose": lambda c, x, y: x if c != 0 else y,
+    "branch": lambda c, x, y: x if c != 0 else y,
+    "counted": lambda seed, n: seed + n,
     "sum3": lambda x, y, z: x + y + z,
     "addTwice": lambda x, y: x + 2 * y,
     "countFrom": lambda seed, n: seed + n,
@@ -55,6 +57,11 @@ def exercise(out, name, fn):
     f.restype = ctypes.c_uint64
     samples = [[0] * n, [1] * n, [(1 << 61) - 1] * n]
     samples.extend([[random_words.randrange(1 << 60) for _ in range(n)] for _ in range(1000)])
+    # The recursor now executes one backedge per successor. Keep the
+    # random seeds full width and the iteration budgets executable.
+    if name in ("countFrom", "countInline", "counted"):
+        for args in samples:
+            args[1] %= 4096
     for args in samples:
         if name == "diff":
             args.sort(reverse=True)

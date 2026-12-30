@@ -58,4 +58,16 @@ theorem kernel_dictionary :
 
 #trjitt_verify_axioms kernel_dictionary
 
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 1200000 in
+/-- #tooth. The specialized dictionary must keep both checked additions.
+    With no linked heap the first promotion is an explicit trap. -/
+theorem tooth_dictionary_overflow :
+    (match compileKernelToMachSsa env entry #[] 64 with
+     | .ok m =>
+       match evalModule 256 m [tagScalar 0x3fffffffffffffff] #[] with
+       | some (.trapped 13 _ _) => true
+       | _ => false
+     | _ => false) = true := by decide +kernel
+
 end Sinter.Frontend.SpecializeTest

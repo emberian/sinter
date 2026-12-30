@@ -51,3 +51,38 @@ def digits (a b c d e : Nat) : Nat :=
 def octets (n : Nat) : Array UInt8 := Array.replicate n (UInt8.ofNat 65)
 def wrongArg (p : Nat × Nat) : Nat := p.1
 def wrongResult (n : Nat) : Float := Float.ofNat n
+
+-- Canonicalizing either operation would discard the low payload bits.
+def floatPayload (n : Nat) : Nat :=
+  let x := Float.ofBits (UInt64.add 0x7ff8000000000000 (UInt64.ofNat n))
+  (UInt64.land (Float.sqrt (x + 1)).toBits 65535).toNat
+
+-- Exercise both wide instantiations in one module, including the empty
+-- fold, a scanned list of full words, and a negative Float accumulator.
+def wideLists (n : Nat) : Nat :=
+  let xs := List.range n
+  let ws := xs.map fun i => UInt64.add 0x8000000000000000 (UInt64.ofNat i)
+  let fs := xs.map fun i => -(Float.ofNat (i+1))
+  let a := ws.foldl (fun h w => h + w) (0x8000000000000000 : UInt64)
+  let b := fs.foldl (fun h f => h + f) (-1 : Float)
+  (UInt64.shiftRight a 63).toNat * 2 + (UInt64.shiftRight b.toBits 63).toNat
+
+-- Keep a callback open over a raw capture. The second fold uses a
+-- named function and the same list, including its boxed elements.
+def wideCapture (n : Nat) : Nat :=
+  let k := UInt64.add 0x8000000000000000 (UInt64.ofNat n)
+  let xs := (List.range n).map fun i => k + UInt64.ofNat i
+  let a := xs.foldl (fun h x => h + x + k) k
+  let b := xs.foldl UInt64.add k
+  (UInt64.shiftRight a 63).toNat * 2 + (UInt64.shiftRight b 63).toNat
+
+-- A single append still uses the List recursor. The depth is well
+-- beyond the point where two calls per tail can complete.
+def appendFold (n : Nat) : Nat :=
+  (List.range n ++ [n]).foldl (fun h x => h + x) 0
+
+def wideSigned (n : Nat) : Nat :=
+  let xs := List.range n
+  let a := xs.foldl (fun h i => USize.add h (USize.ofNat i)) (0x8000000000000000 : USize)
+  let b := xs.foldl (fun h i => Int.sub h (Int.ofNat i)) (Int.negSucc 0)
+  (UInt64.shiftRight a.toUInt64 63).toNat * 100 + b.natAbs

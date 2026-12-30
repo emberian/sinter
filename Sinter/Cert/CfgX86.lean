@@ -68,7 +68,49 @@ theorem shift_sound (left : Bool) (x y : UInt64) :
     rw [UInt64.toBitVec_shiftLeft,← mask]
     rfl
 
+def shift32IR : X64ShiftOp → AluOp
+  | .shl => .shl32
+  | .shr => .lshr32
+  | .sar => .ashr32
+
+theorem shift32_sound (op : X64ShiftOp) (x y : UInt64) :
+    UInt64.ofBitVec ((evalX64Shift op x.toUInt32.toBitVec (y.toNat % 32)).setWidth 64) =
+      (evalAlu (shift32IR op) x y).getD 0 := by
+  have mask : (y.toUInt32 &&& 31).toNat = y.toNat % 32 := by
+    rw [UInt32.toNat_and,show (31:UInt32).toNat = 2^5-1 from rfl,Nat.and_two_pow_sub_one_eq_mod,
+      UInt64.toNat_toUInt32]
+    omega
+  have mod : ((y.toUInt32 &&& 31).toBitVec % 32#32).toNat = y.toNat % 32 := by
+    rw [BitVec.toNat_umod]
+    change (y.toUInt32 &&& 31).toNat % 32 = _
+    rw [mask,Nat.mod_mod]
+  cases op
+  · change _ = (x.toUInt32 <<< (y.toUInt32 &&& 31)).toUInt64
+    rw [← mod]
+    rfl
+  · change _ = (x.toUInt32 >>> (y.toUInt32 &&& 31)).toUInt64
+    rw [← mod]
+    rfl
+  · change _ = (UInt32.ofBitVec (x.toUInt32.toBitVec.sshiftRight (y.toUInt32 &&& 31).toNat)).toUInt64
+    rw [mask]
+    rfl
+
+theorem sar_sound (x y : UInt64) :
+    UInt64.ofBitVec (evalX64Shift .sar x.toBitVec (y.toNat % 64)) =
+      (evalAlu .ashr64 x y).getD 0 := by
+  have mask : (y &&& 63).toNat = y.toNat % 64 := by
+    rw [UInt64.toNat_and,show (63:UInt64).toNat = 2^6-1 from rfl,Nat.and_two_pow_sub_one_eq_mod]
+  rw [← mask]
+  rfl
+
 inductive Data where
+  | mul (narrow : Bool) (r : Reg)
+  | rr32 (op : X64AluOp) (r : Reg)
+  | ri32 (op : X64AluOp) (k : Int32)
+  | sar
+  | sari (n : UInt64) (byte : UInt8)
+  | cl32 (op : X64ShiftOp)
+  | si32 (op : X64ShiftOp) (n : UInt64) (byte : UInt8)
   | cl (left : Bool)
   | si (left : Bool) (n : UInt64) (byte : UInt8)
   | mov (r : Reg)
@@ -81,6 +123,13 @@ inductive Data where
   | ri (op : X64AluOp) (k : Int32)
 
 def Data.bytes (d : Reg) : Data → List Byte
+  | .mul w r => if w then imul32rr d r else imul64rr d r
+  | .rr32 op r => alu32rr op d r
+  | .ri32 op k => alu32ri32 op d k
+  | .sar => shift64cl .sar d
+  | .sari _ b => shift64imm .sar d b
+  | .cl32 op => shift32cl op d
+  | .si32 op _ b => shift32imm op d b
   | .cl l => shift64cl (shiftOp l) d
   | .si l _ b => shift64imm (shiftOp l) d b
   | .mov r => mov64rr d r
@@ -93,8 +142,9 @@ def Data.bytes (d : Reg) : Data → List Byte
   | .ri op k => alu64ri32 op d k
 
 def Data.valid : Data → Bool
-  | .si _ n b => decide (b.toNat % 64 = n.toNat % 64)
-  | .rr op _ | .ri op _ => decide (op ≠ .cmp)
+  | .si32 _ n b => decide (b.toNat % 32 = n.toNat % 32)
+  | .sari n b | .si _ n b => decide (b.toNat % 64 = n.toNat % 64)
+  | .rr32 op _ | .ri32 op _ | .rr op _ | .ri op _ => decide (op ≠ .cmp)
   | _ => true
 
 def bin : X64AluOp → AluOp
@@ -105,9 +155,23 @@ def bin : X64AluOp → AluOp
   | .xor => .xor64
   | .cmp => .sub64
 
+def bin32 : X64AluOp → AluOp
+  | .add => .add32
+  | .sub | .cmp => .sub32
+  | .and => .and32
+  | .or => .or32
+  | .xor => .xor32
+
 def ext (k : Int32) := UInt64.ofBitVec (k.toBitVec.signExtend 64)
 
 def Data.term (x : Bank) (d : Reg) : Data → Option Term
+  | .mul w r => do return .bin (if w then .mul32 else .mul64) (← x d) (← x r)
+  | .rr32 op r => do return .bin (bin32 op) (← x d) (← x r)
+  | .ri32 op k => (x d).map fun e => .bin (bin32 op) e (.lit (ext k))
+  | .sar => do return .bin .ashr64 (← x d) (← x rcx)
+  | .sari n _ => (x d).map fun e => .bin .ashr64 e (.lit n)
+  | .cl32 op => do return .bin (shift32IR op) (← x d) (← x rcx)
+  | .si32 op n _ => (x d).map fun e => .bin (shift32IR op) e (.lit n)
   | .cl l => do return .bin (shiftIR l) (← x d) (← x rcx)
   | .si l n _ => (x d).map fun e => .bin (shiftIR l) e (.lit n)
   | .mov r => x r
@@ -120,6 +184,14 @@ def Data.term (x : Bank) (d : Reg) : Data → Option Term
   | .ri op k => (x d).map fun e => .bin (bin op) e (.lit (ext k))
 
 def Data.value (g : Gprs) (d : Reg) : Data → BitVec 64
+  | .mul w r => if w then (((g.get d).setWidth 32 * (g.get r).setWidth 32).setWidth 64)
+                  else g.get d * g.get r
+  | .rr32 op r => (evalX64Alu op ((g.get d).setWidth 32) ((g.get r).setWidth 32)).setWidth 64
+  | .ri32 op k => (evalX64Alu op ((g.get d).setWidth 32) k.toBitVec).setWidth 64
+  | .sar => evalX64Shift .sar (g.get d) ((g.get rcx).toNat % 64)
+  | .sari n _ => evalX64Shift .sar (g.get d) (n.toNat % 64)
+  | .cl32 op => (evalX64Shift op ((g.get d).setWidth 32) ((g.get rcx).toNat % 32)).setWidth 64
+  | .si32 op n _ => (evalX64Shift op ((g.get d).setWidth 32) (n.toNat % 32)).setWidth 64
   | .cl l => evalX64Shift (shiftOp l) (g.get d) ((g.get rcx).toNat % 64)
   | .si l n _ => evalX64Shift (shiftOp l) (g.get d) (n.toNat % 64)
   | .mov r => g.get r
@@ -135,6 +207,32 @@ theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {d : Reg} {i : Data}
     (h : Holds ρ x (file s)) (ok : i.valid = true) (eq : i.term x d = some e) :
     UInt64.ofBitVec (i.value s.cpu.gpr d) = e.val ρ := by
   cases i with
+  | mul w r =>
+    simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
+    obtain ⟨z,hz,y,hy,he⟩ := eq
+    cases he
+    rw [Term.val,← h _ _ hz,← h _ _ hy]
+    cases w <;> rfl
+  | sar =>
+    simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
+    obtain ⟨z,hz,y,hy,he⟩ := eq
+    cases he
+    rw [Term.val,← h _ _ hz,← h _ _ hy]
+    exact sar_sound (file s d) (file s rcx)
+  | sari n b =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    rw [Term.val,← h _ _ hz]
+    exact sar_sound (file s d) n
+  | cl32 op =>
+    simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
+    obtain ⟨z,hz,y,hy,he⟩ := eq
+    cases he
+    rw [Term.val,← h _ _ hz,← h _ _ hy]
+    exact shift32_sound op (file s d) (file s rcx)
+  | si32 op n b =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    rw [Term.val,← h _ _ hz]
+    exact shift32_sound op (file s d) n
   | cl l =>
     simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
     obtain ⟨z,hz,y,hy,he⟩ := eq
@@ -160,12 +258,22 @@ theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {d : Reg} {i : Data}
     change UInt64.ofBitVec _ = z.val ρ + ext k
     rw [← h _ _ hz]
     rfl
-  | rr op r =>
+  | rr op r | rr32 op r =>
     simp only [Data.term,bind,Option.bind_eq_some_iff,pure] at eq
     obtain ⟨z,hz,y,hy,he⟩ := eq
     cases he
     rw [Term.val,← h _ _ hz,← h _ _ hy]
     cases op <;> first | rfl | contradiction
+  | ri32 op k =>
+    obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
+    rw [Term.val,← h _ _ hz]
+    have low : (ext k).toUInt32 = UInt32.ofBitVec k.toBitVec := by
+      apply UInt32.eq_of_toBitVec_eq
+      change (k.toBitVec.signExtend 64).setWidth 32 = k.toBitVec
+      apply BitVec.eq_of_getElem_eq
+      intro i hi
+      simp [BitVec.getLsbD_signExtend,BitVec.getElem_signExtend,hi,show i < 64 by omega]
+    cases op <;> first | contradiction | (simp only [bin32,evalAlu,Term.val,low]; rfl)
   | ri op k =>
     obtain ⟨z,hz,rfl⟩ := Option.map_eq_some_iff.mp eq
     rw [Term.val,← h _ _ hz]
@@ -175,6 +283,32 @@ theorem Data.run (d : Reg) (i : Data) (tf : s.cpu.rflags.tf = false) (ok : i.val
     (bs : BytesAt prof.feat s s.cpu.rip (i.bytes d)) :
     Update s (i.bytes d) d (i.value s.cpu.gpr d) := by
   cases i with
+  | mul w r =>
+    cases w
+    · exact multiply tf d r bs
+    · exact multiply32 tf d r bs
+  | rr32 op r => exact binary32 tf op (of_decide_eq_true ok) d r bs
+  | ri32 op k => exact immediate32 tf op (of_decide_eq_true ok) d k bs
+  | cl32 op =>
+    have eq : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 = (s.cpu.gpr.get rcx).toNat % 32 := by
+      rw [BitVec.toNat_setWidth]; omega
+    dsimp only [Data.value]
+    rw [← eq]
+    exact byCL32 tf op d bs
+  | si32 op n b =>
+    dsimp only [Data.value]
+    rw [← (of_decide_eq_true ok : b.toNat % 32 = n.toNat % 32)]
+    exact byImm32 tf op d b bs
+  | sar =>
+    have eq : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 = (s.cpu.gpr.get rcx).toNat % 64 := by
+      rw [BitVec.toNat_setWidth]; omega
+    dsimp only [Data.value]
+    rw [← eq]
+    exact byCL tf .sar d bs
+  | sari n b =>
+    dsimp only [Data.value]
+    rw [← (of_decide_eq_true ok : b.toNat % 64 = n.toNat % 64)]
+    exact byImm tf .sar d b bs
   | cl l =>
     have eq : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 = (s.cpu.gpr.get rcx).toNat % 64 := by
       rw [BitVec.toNat_setWidth]

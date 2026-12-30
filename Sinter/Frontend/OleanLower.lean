@@ -17,6 +17,10 @@ private def body? (env : CompileEnv) (n : KName) : Option KExpr := do
 private def reduceMatch (env : CompileEnv) : Nat → KExpr → KExpr
   | 0, e => e
   | fuel+1, e => Id.run do
+    -- A function-valued motive can leave trailing arguments under a
+    -- lambda (e.g. the second list in append). Expose its matcher before
+    -- deciding whether the result actually needs any history.
+    if let .lam n t b := e then return .lam n t (reduceMatch env fuel b)
     let (head, args) := e.getAppFnArgs
     if let .lam .. := head then
       if !args.isEmpty then return reduceMatch env fuel (betaApps head args)
@@ -123,6 +127,32 @@ private def literals : KExpr → KExpr
   | .letE n t v b => .letE n t (literals v) (literals b)
   | .proj n i e => .proj n i (literals e)
   | e => e
+
+private def uses (i : Nat) : KExpr → Bool
+  | .bvar j => i == j
+  | .lam _ t b | .forallE _ t b => uses i t || uses (i+1) b
+  | .letE _ t v b => uses i t || uses i v || uses (i+1) b
+  | .app f a => uses i f || uses i a
+  | .proj _ _ a => uses i a
+  | _ => false
+
+/-- A sparse list matcher is a recursor with an unused induction
+    hypothesis. Remove just that binder, including under the fallback
+    continuation. Recursive users still need the full recursor. -/
+def listCases? (args : List KExpr) : Option KExpr := do
+  let ty :: mot :: nil :: .lam h th (.lam t tt (.lam _ _ body)) :: xs :: extra := args | none
+  guard (!uses 0 body)
+  let cons := KExpr.lam h th (.lam t tt (substBVar0 0 (.sort .zero) body))
+  return KExpr.mkApps (.const (.mkStr2 "List" "casesOn") []) (ty :: mot :: xs :: nil :: cons :: extra)
+
+/-- #tooth. Do not erase a recursive call under another lambda. -/
+theorem tooth_list_ih :
+    let t := KExpr.sort .zero
+    let mk := fun i => KExpr.lam .anonymous t (.lam .anonymous t
+      (.lam .anonymous t (.lam .anonymous t (.bvar i))))
+    (listCases? [t,t,t,mk 2,t]).isSome = true ∧ listCases? [t,t,t,mk 1,t] = none :=
+  ⟨rfl,rfl⟩
+
 
 def prepareBody (env : CompileEnv) : KExpr → KExpr
   | .lam n t b => .lam n t (prepareBody env b)

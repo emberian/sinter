@@ -1786,5 +1786,35 @@ theorem tooth_stale_sweep_token_refused :
 #trjitt_verify_axioms incineratorRuntimeModule_wf
 #trjitt_verify_axioms tooth_stale_sweep_token_refused
 
+
+/-- Events identify dynamic instructions, including the generation of a
+    reused inbox or acknowledgement word. Reads-from relates a particular
+    write to the read of its value. Equality of two payloads is insufficient. -/
+structure AtomicEvent where
+  serial : Nat
+  order : MemOrder
+
+def AtomicEvent.hasRelease (e : AtomicEvent) : Prop :=
+  e.order = .release ∨ e.order = .acqRel ∨ e.order = .seqCst
+
+def AtomicEvent.hasAcquire (e : AtomicEvent) : Prop :=
+  e.order = .acquire ∨ e.order = .acqRel ∨ e.order = .seqCst
+
+abbrev EventRelation := AtomicEvent → AtomicEvent → Prop
+
+inductive HappensBefore (po rf : EventRelation) : EventRelation where
+  | program {a b} : po a b → HappensBefore po rf a b
+  | synchronize {a b} : a.hasRelease → b.hasAcquire → rf a b → HappensBefore po rf a b
+  | trans {a b c} : HappensBefore po rf a b → HappensBefore po rf b c → HappensBefore po rf a c
+
+/-- Reverse modification order of the votes for one epoch. Each RMW
+    reads its immediate predecessor, even when two domains race. -/
+inductive Votes (rf : EventRelation) : AtomicEvent → List AtomicEvent → Prop where
+  | first (e : AtomicEvent) : e.order = .acqRel → Votes rf e [e]
+  | next {a b rest} : Votes rf a rest → rf a b → b.order = .acqRel →
+      Votes rf b (b :: rest)
+
+def Segment.nonFullSummary (s : Segment) := s.fullSummary ^^^ 0xffffffff
+
 end Sinter.Runtime.IncineratorGc
 

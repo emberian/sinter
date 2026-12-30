@@ -33,6 +33,10 @@ def bor (x y : UInt64) : UInt64 := UInt64.lor x y
 def bxor (x y : UInt64) : UInt64 := UInt64.xor x y
 def choose (c : Nat) (x y : UInt64) : UInt64 :=
   Nat.casesOn (motive := fun _ => UInt64) c y (fun _ => x)
+def branch (c : Nat) (x y : UInt64) : UInt64 := choose c x y
+
+noncomputable def counted (seed n : Nat) : Nat := countInline seed n
+
 def quotient (x y : UInt64) : UInt64 := UInt64.div x y
 
 partial def forever (x : UInt64) : UInt64 := forever x

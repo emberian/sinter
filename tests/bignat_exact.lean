@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Trjitt.AxiomGate
+
+noncomputable def exactFactorial (n : Nat) : Nat :=
+  Nat.rec (motive := fun _ => Nat) 1 (fun i acc => Nat.mul acc (Nat.succ i)) n
+
+def fieldModulus : Nat := Nat.sub (Nat.shiftLeft 1 255) 19
+
+def fieldTest (x : Nat) : Nat :=
+  let p := fieldModulus
+  Nat.mod (Nat.add (Nat.mul (Nat.sub p x) (Nat.sub p 11))
+    340282366920938463463374607431768211456) p
+
+def exactArithmetic (x y : Nat) : Nat × Nat :=
+  (Nat.div x y, Nat.mod x y)
+
+def exactShift (x y : Nat) : Nat × Nat :=
+  (Nat.shiftLeft x y, Nat.shiftRight x y)
+
+def exactAlias (x : Nat) : Nat × Nat := (Nat.add x x, x)
+
+def exactSigned (x y : Nat) : Nat × Nat :=
+  let a := Int.negSucc x
+  let b := Int.ofNat y
+  (Int.natAbs (Int.ediv a b), Int.natAbs (Int.emod a b))
+
+def exactIntProd (x y : Nat) : Nat :=
+  let a := Int.negSucc x
+  let b := Int.ofNat y
+  Int.natAbs (Int.sub (Int.mul a b) (Int.add b a))
+
+def exactEq (x y : Nat) : Nat := if Nat.beq x y then 1 else 0
+
+def exactCompare (x y : Nat) : Nat × Nat :=
+  (if Nat.blt x y then 1 else 0, if Nat.ble x y then 1 else 0)
+
+def exactOps (x y : Nat) : Nat × Nat :=
+  (Nat.add x y, Nat.sub x y)
+
+def exactSignedOrd (x y : Nat) : Nat :=
+  let a := Int.sub (Int.ofNat x) (Int.ofNat y)
+  if @decide _ (Int.decLt a (Int.ofNat 0)) then 1 else 0
+
+def exactWord (x : Nat) : Nat := UInt64.toNat (UInt64.ofNat x)
+
+set_option maxRecDepth 8192 in
+theorem factorial_kernel :
+    exactFactorial 100 =
+      93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000 :=
+  by decide +kernel
+
+theorem field_kernel :
+    fieldModulus = 57896044618658097711785492504343953926634992332820282019728792003956564819949 ∧
+    fieldTest 7 = 340282366920938463463374607431768211533 := by decide +kernel
+
+/-- #tooth. Both high products and division by zero must survive. -/
+theorem tooth_numeric :
+    fieldTest 7 ≠ 77 ∧ exactArithmetic (2^128) 0 = (0,2^128) ∧
+    exactIntProd (2^80) (2^80) ≠ 1 ∧ exactSigned 6 3 = (3,2) := by decide +kernel

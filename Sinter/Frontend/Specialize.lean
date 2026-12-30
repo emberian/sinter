@@ -1,12 +1,13 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.SpecConstr
 import Sinter.Perceus.Uplift
+import Sinter.Perceus.DecisionTree
 import Sinter.Perceus.CallArityExitify
 
 /-!
 After erasure, specialize recursive calls and joins before the existing
 dictionary and closure specializer. Forward unboxed constructor
-fields before overflow packing. Contification preserves procedure indices
+fields before ownership inference. Contification preserves procedure indices
 so the same remapped exports work after either bundle strategy.
 -/
 set_option autoImplicit false
@@ -38,20 +39,21 @@ def specializeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
   let m := specConstr (upliftLists m)
   let roots := m.entryFunc :: exports.map Prod.snd
   match together? m exports roots l with
-  | some (out, names) => (tailModMonoid (UnboxContify.unboxContify out), names)
-  | none => (tailModMonoid (UnboxContify.unboxContify (specializeIndependently m roots l)), exports)
+  | some (out, names) => (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify out)), names)
+  | none => (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify (specializeIndependently m roots l))), exports)
 
 /-- Run after worker construction so local closures and lexical loops are
-    visible, before ownership inference or overflow packing. -/
+    visible, before ownership inference. -/
 def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   let (workers, names) := specializeEntries m exports l
-  (callArityExitify workers, names)
+  (optimizeDecisionTrees (callArityExitify workers), names)
 
-/-- The first component is precisely the pre-packing pure program used for RC. -/
+/-- The first component is precisely the pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := callArityExitify (tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l)))
-  (opt, perceusCompileModule (packOverflowArityModule opt))
+  let workers := callArityExitify (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify (optimizeAnf (specConstr (upliftLists m)) l))))
+  let opt := optimizeDecisionTrees workers
+  (opt, perceusCompileModule opt)
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
   Scalar.lower (compileAnf m l).2 rt
@@ -61,10 +63,12 @@ example : evalPureModule 32 (compileAnf dictBench).1 [.scalar 15] = some (.scala
 
 theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m xs = some v) ↔
-    (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
-  ((upliftLists_sound m xs v).trans <|
+    (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) := by
+  simp only [compileAnf, optimizeDecisionTrees_sound]
+  exact ((upliftLists_sound m xs v).trans <|
     (specConstr_sound (upliftLists m) xs v).trans <|
-      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans (tailModMonoid_sound _ xs v)).trans
+      (UnboxContify.optimize_unboxContify_sound _ l xs v).trans <|
+        (tailModMonoid_sound _ xs v).trans (inlineSmallFuncs_sound _ xs v)).trans
     (callArityExitify_sound _ xs v)
 
 #trjitt_verify_axioms compileAnf_pure_sound

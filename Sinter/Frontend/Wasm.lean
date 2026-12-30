@@ -81,6 +81,7 @@ structure WasmFuncType where
 structure WasmLimits where
   min : Nat
   max : Option Nat := none
+  shared : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 structure WasmGlobal where
@@ -104,6 +105,38 @@ structure WasmDataSeg where
   offset : Nat
   bytes  : List UInt8
   deriving DecidableEq, Repr, Inhabited
+
+inductive ThreadOp where
+  | load | store | cas | rmw (op : AtomicRmwOp)
+  deriving DecidableEq, Repr, Inhabited
+
+def ThreadOp.code : ThreadOp → UInt8
+  | .load => 0x11
+  | .store => 0x18
+  | .cas => 0x49
+  | .rmw .add64 => 0x1f
+  | .rmw .sub64 => 0x26
+  | .rmw .and64 => 0x2d
+  | .rmw .or64 => 0x34
+  | .rmw .xor64 => 0x3b
+  | .rmw .xchg64 => 0x42
+
+def ThreadOp.ofCode? : UInt8 → Option ThreadOp
+  | 0x11 => some .load
+  | 0x18 => some .store
+  | 0x49 => some .cas
+  | 0x1f => some (.rmw .add64)
+  | 0x26 => some (.rmw .sub64)
+  | 0x2d => some (.rmw .and64)
+  | 0x34 => some (.rmw .or64)
+  | 0x3b => some (.rmw .xor64)
+  | 0x42 => some (.rmw .xchg64)
+  | _ => none
+
+theorem ThreadOp.roundTrip (op : ThreadOp) : ofCode? op.code = some op := by
+  cases op <;> try rfl
+  rename_i o
+  cases o <;> rfl
 
 /-- Structured WebAssembly 2.0 + `simd128` + `tail-call` instruction AST. -/
 inductive WasmInstr where
@@ -129,6 +162,8 @@ inductive WasmInstr where
   | globalSet          (idx : Nat)
   | memLoad            (ty : WasmTy) (w : MemWidth) (zext : Bool) (offset : UInt32)
   | memStore           (ty : WasmTy) (w : MemWidth) (offset : UInt32)
+  | thread64 (op : ThreadOp) (disp : UInt32)
+  | threadFence
   | memorySize
   | i32Const           (val : UInt32)
   | i64Const           (val : UInt64)
@@ -293,6 +328,13 @@ def parseLimits (bs : List UInt8) : Option (WasmLimits × List UInt8) :=
     | some (mn, r1) =>
       match parseUleb32 r1 with
       | some (mx, r2) => if mn ≤ mx then some ({ min := mn, max := some mx }, r2) else none
+      | none => none
+    | none => none
+  | 0x03 :: r0 =>
+    match parseUleb32 r0 with
+    | some (mn, r1) =>
+      match parseUleb32 r1 with
+      | some (mx, r2) => if mn ≤ mx then some ({ min := mn, max := some mx, shared := true }, r2) else none
       | none => none
     | none => none
   | _ => none
@@ -657,6 +699,14 @@ def parseInstrSeq (types : List WasmFuncType) :
     | 0x42 => (parseSleb64 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.i64Const v]) r1
     | 0x43 => (parseFixed32 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.f32Const v]) r1
     | 0x44 => (parseFixed64 r0).bind fun (v, r1) => parseInstrSeq types fuel (acc ++ [.f64Const v]) r1
+    | 0xfe =>
+      match r0 with
+      | 3 :: 0 :: r => parseInstrSeq types fuel (acc ++ [.threadFence]) r
+      | sub :: 3 :: r => do
+        let op ← ThreadOp.ofCode? sub
+        let (off, rest) ← parseUleb32 r
+        parseInstrSeq types fuel (acc ++ [.thread64 op off.toUInt32]) rest
+      | _ => none
     | 0xFD =>
       match parseSimdInstr r0 with
       | some (ins, r1) => parseInstrSeq types fuel (acc ++ [ins]) r1
@@ -969,6 +1019,13 @@ def validateBlockFuel (ctx : WasmTypeCtx) :
       | .memStore ty _ _ =>
         if !ctx.hasMemory then none else
         (popTy ty st).bind (popTy .i32)
+      | .threadFence => some st
+      | .thread64 op _ => do
+        guard ctx.hasMemory
+        let s ← if op == .cas then popTy .i64 st else some st
+        let s ← if op == .load then some s else popTy .i64 s
+        let s ← popTy .i32 s
+        return if op == .store then s else (.i64 :: s.1, s.2)
       | .memorySize =>
         if !ctx.hasMemory then none else some (.i32 :: st.1, st.2)
       | .i32Const _ => some (.i32 :: st.1, st.2)
@@ -1152,6 +1209,22 @@ def evalWasmAtomic (wm : WasmModule) (fnRet : Option WasmTy)
           else store.mem.writeMasked w idx32 disp valV.lo
         some (.normal rest locs { store with mem := mem' })
     | _ => none
+  | .threadFence => some (.normal stk locs store)
+  | .thread64 op disp => do
+    let y :: s ← (if op == .cas then some stk else some ({lo := 0} :: stk)) | none
+    let x :: s ← (if op == .load then some ({lo := 0} :: s) else some s) | none
+    let i :: rest := s | none
+    let idx := i.lo &&& 0xffffffff
+    if idx.toNat + disp.toNat + 8 > store.mem.byteLen.toNat || (idx + disp.toUInt64) % 8 != 0 then
+      return .trapped 0x10 store
+    let old := store.mem.readMasked .w64 true idx disp
+    let write (v : UInt64) := store.mem.writeMasked .w64 idx disp v
+    let mem := match op with
+      | .load => store.mem
+      | .store => write x.lo
+      | .cas => if old == x.lo then write y.lo else store.mem
+      | .rmw o => write (o.apply old x.lo)
+    return .normal (if op == .store then rest else { lo := old } :: rest) locs { store with mem }
   | .memorySize =>
     let pages := (store.mem.byteLen.toNat / 65536).toUInt32.toUInt64
     some (.normal ({ lo := pages } :: stk) locs store)
@@ -1924,6 +1997,32 @@ private def lowerAtomicInstr (wm : WasmModule) (fnRet : Option WasmTy)
     let (tokOut, sOk1) := allocReg .tok sOk0
     let sOk2 := pushSlot (.sliceStore w tokOut 0 idx32 storeVal sOk1.curTok disp) sOk1
     { sOk2 with curTok := tokOut }
+  | .threadFence =>
+    let (t,s) := allocReg .tok st0
+    { pushSlot (.atomicFence t .seqCst s.curTok) s with curTok := t }
+  | .thread64 op disp =>
+    let ((y,_),s) := if op == .cas then popV st0 else ((noReg,.i64),st0)
+    let ((x,_),s) := if op != .load then popV s else ((noReg,.i64),s)
+    let ((raw,_),s) := popV s
+    let (i,s) := emitBoundsTrapAndContinue raw (disp.toNat + 8) 0x10 s
+    -- Threads traps on unaligned effective addresses before SSA masking.
+    let (sum,s) := allocReg .i64 s
+    let s := pushSlot (.aluImm .add64 sum i (disp &&& 7)) s
+    let (bad,s) := allocReg .i64 s
+    let s := pushSlot (.aluImm .and64 bad sum 7) s
+    let (trap,s) := allocSym s
+    let (ok,s) := allocSym s
+    let s := sealBlock (.brCond bad trap [] ok [] s.curTok) s
+    let s := beginDomBlock ok (sealBlock (.trap 0x10) (beginDomBlock trap s))
+    let (t,s) := allocReg .tok s
+    let (r,s) := if op == .store then (noReg,s) else allocReg .i64 s
+    let slot := match op with
+      | .load => SinterSlot.atomicLoad64 r t .seqCst 0 i s.curTok disp
+      | .store => .atomicStore64 t .seqCst 0 i x s.curTok disp
+      | .cas => .atomicCas64 r t .seqCst 0 i x y s.curTok disp
+      | .rmw a => .atomicRmw64 a r t .seqCst 0 i x s.curTok disp
+    let s := { pushSlot slot s with curTok := t }
+    if op == .store then s else pushV r .i64 s
   | .memorySize =>
     let (lenR, s2) :=
       if st0.hasMemLen then (st0.memLenReg, st0)
@@ -2808,6 +2907,15 @@ private def fastRunSteps (fns : List FastExecFunc) :
             let vals := actuals.map (rd regs)
             let valsHi := actuals.map (rd regsHi)
             fastRunSteps fns fuel fid tgt.toNat tb.startOp.toNat (fastBind regs formals vals) (fastBind regsHi formals valsHi) frames arenas obsCnt
+        | .brTable r off count d _ =>
+          if off.toNat + count.toNat > fn.argsWords.length then none else
+          let ts := (fn.argsWords.drop off.toNat).take count.toNat
+          let tgt := tableTarget ts d (rd regs r)
+          match listNth? fn.blocks tgt.toNat with
+          | some tb =>
+            if tb.paramsCnt != 0 then none else
+            fastRunSteps fns fuel fid tgt.toNat tb.startOp.toNat regs regsHi frames arenas obsCnt
+          | none => none
         | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
           let (tgt, aOff, aCnt) := if rd regs cond != 0 then (tb, tOff, tCnt) else (fb, fOff, fCnt)
           match listNth? fn.blocks tgt.toNat with

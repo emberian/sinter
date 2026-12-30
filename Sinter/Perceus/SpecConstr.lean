@@ -413,7 +413,7 @@ theorem action_ok (hs : Valid s ρ σ) (calls : Edges ds os fw n base c)
       change σ.lookup? y = some v at hv'
       rw [Step,evalPureRhs,evalPureRhs,hv,hv']
       exact same _ _
-  case mkPap | mkArray =>
+  case mkPap | mkArray | runtimeCall =>
     obtain ⟨bs,hb,h⟩ := Option.bind_eq_some_iff.mp ha
     cases h
     obtain ⟨vs,hv,hv'⟩ := args_ok hs hb
@@ -912,8 +912,7 @@ end
 def eligible (d : AnfFunDecl) :=
   d.layout.wide.isEmpty && !d.layout.wideResult
 
-/-- Avoid introducing an overflow tuple on a formerly allocation-free edge.
-The native call ABI has five argument registers before packing. -/
+/-- Limit new specialized workers to the five x86-64 argument registers. -/
 def addPattern (ds : Table) (keys : List Key) (site : Nat × List Head) : List Key :=
   let (f,hs) := site
   match ds[f]? with

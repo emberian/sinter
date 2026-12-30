@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.Scalar
+import Sinter.Perceus.Inline
 
 /-!
 Pre-RC call-pattern specialization. Symbolic execution records a strict trace of
@@ -89,6 +90,7 @@ inductive Trace where
   | call (key : Key) (args : List Sym) (next : Trace)
   | branch (c : Sym) (yes no : Trace)
   | casesRef (scrutSlot : Nat) (arms : TraceArms)
+  | numeric (op : NumOp) (args : List Sym) (next : Trace)
   deriving DecidableEq, Repr, Inhabited
 
 /-- Ordered alternatives with an optional default at the end. Keep field
@@ -123,6 +125,7 @@ inductive Action where
   | pure (v : Sym)
   | prim (op : AnfPrimOp) (a b : Sym)
   | call (cost fn : Nat) (args : List Sym)
+  | numeric (op : NumOp) (args : List Sym)
 
 def Action.cost : Action → Nat
   | .call cost _ _ => cost
@@ -136,8 +139,23 @@ def foldPrim (op : AnfPrimOp) : Sym → Sym → Action
     else .prim op (.lit a) (.lit b)
   | a, b => .prim op a b
 
+/-- A pair of literal operands can disappear only when the exact numeric
+    evaluator returns an immediate. A carry keeps the original runtime call. -/
+def foldNumeric (op : NumOp) (xs : List Sym) : Action :=
+  match xs with
+  | [.lit a, .lit b] =>
+    if a < 2^62 && b < 2^62 then
+      match (RuntimeOp.numeric op).evalPure (some [.scalar a, .scalar b]) with
+      | some (.scalar z) => if z < 2^62 then .pure (.lit z) else .numeric op xs
+      | _ => .numeric op xs
+    else .numeric op xs
+  | _ => .numeric op xs
+
 /-- Accept only exact saturation, including the declaration's actual arity. -/
 def action (ds : List AnfFunDecl) (s : Env) : AnfRhs → Option Action
+  | .runtimeCall kind xs => do
+    let .numeric op := kind | none
+    return foldNumeric op (← atoms s xs)
   | .atom a => (atom s a).map .pure
   | .prim op a b => do return foldPrim op (← atom s a) (← atom s b)
   | .ctorBox t xs => do return .pure (.box t (← atoms s xs))
@@ -246,6 +264,7 @@ abbrev K := Nat → Sym → Option Trace
 
 def emitAction (c : Config) (recur : List Nat → Env → AnfExp → Nat → K → Option Trace)
     (path : List Nat) (n : Nat) (k : K) : Action → Option Trace
+  | .numeric op xs => (k (n+1) (.ref n)).map (.numeric op xs)
   | .pure v => k n v
   | .prim op a b => (k (n+1) (.ref n)).map (.prim op a b)
   | .call _ f xs => do
@@ -391,6 +410,7 @@ private def invoke (ds : List AnfFunDecl) (f fuel : Nat) (vs : List PureVal) :=
   evalPureModule fuel ⟨ds,f⟩ vs
 
 private def Action.run (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat) : Action → Option PureVal
+  | .numeric op xs => (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ)))
   | .pure x => some (x.val ρ)
   | .prim op x y => primVal op (x.val ρ) (y.val ρ)
   | .call cost f xs => invoke ds f (fuel - cost) (xs.map (Sym.val ρ))
@@ -400,6 +420,38 @@ private theorem foldPrim_val (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat)
     Action.run ρ ds fuel (foldPrim op x y) = primVal op (x.val ρ) (y.val ρ) := by
   cases x <;> cases y <;> try rfl
   rw [foldPrim]; split <;> rfl
+
+private theorem foldNumeric_val (ρ : Store) (ds : List AnfFunDecl) (fuel : Nat)
+    (op : NumOp) (xs : List Sym) :
+    (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))) =
+      (foldNumeric op xs).run ρ ds fuel ∧ (foldNumeric op xs).cost ≤ 2 := by
+  unfold foldNumeric Action.run
+  generalize hE : (RuntimeOp.numeric op).evalPure = E
+  cases xs with
+  | nil => simp [hE, Action.cost]
+  | cons x tl =>
+    cases tl with
+    | nil => simp [hE, Action.cost]
+    | cons y tl2 =>
+      cases tl2 with
+      | cons _ _ => simp [hE, Action.cost]
+      | nil =>
+        cases x <;> try (simp [hE, Action.cost]; done)
+        cases y <;> try (simp [hE, Action.cost]; done)
+        rename_i a b
+        by_cases hab : (a < 2^62 && b < 2^62) = true
+        · simp only [hab, ↓reduceIte, List.map, Sym.val]
+          cases hz : E (some [.scalar a, .scalar b]) with
+          | none => simp [hE, hz, Sym.val, Action.cost]
+          | some v =>
+            cases v with
+            | scalar z =>
+              by_cases hzb : z < 2^62
+              · simp [hzb, Sym.val, Action.cost]
+              · simp [hzb, hE, hz, Sym.val, Action.cost]
+            | ctor _ _ | pap _ _ _ | array _ =>
+              simp [hE, hz, Sym.val, Action.cost]
+        · simp [hab, hE, Action.cost]
 
 private theorem apply_exact (ds : List AnfFunDecl) (f ar : Nat)
     (cs vs : List PureVal) (d : AnfFunDecl)
@@ -423,6 +475,12 @@ private theorem action_val (ρ : Store) (ds : List AnfFunDecl) (s : Env)
   cases rhs <;> simp only [action, Bind.bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
     pure, Option.some.injEq] at h
   all_goals try contradiction
+  case runtimeCall kind args =>
+    cases kind <;> try contradiction
+    simp only [Option.bind_eq_some_iff, Option.some.injEq] at h
+    obtain ⟨xs,hx,rfl⟩ := h
+    simp only [evalPureRhs, atoms_val, hx, Option.map_some]
+    exact foldNumeric_val ρ ds (fuel+1) _ xs
   case atom =>
     obtain ⟨x,hx,rfl⟩ := h
     simp [evalPureRhs, atom_val, hx, Action.run, Action.cost]
@@ -520,6 +578,8 @@ mutual
 private def Trace.run (calls : Oracle) (result : PureVal) :
     Trace → Nat → Store → Prop
   | .ret x, _, ρ => x.val ρ = result
+  | .numeric op xs t, n, ρ => thenVal ((RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))))
+      (fun v => t.run calls result (n+1) (put ρ n v))
   | .prim op a b t, n, ρ => thenVal (primVal op (a.val ρ) (b.val ρ))
       (fun v => t.run calls result (n+1) (put ρ n v))
   | .call w xs t, n, ρ => ∃ v, calls w (xs.map (Sym.val ρ)) v ∧
@@ -593,6 +653,12 @@ private theorem action_sim {c : Config} {fw : Bool} {base b : Nat} {calls : Orac
   | pure v =>
     exact hk n ρ v t (Nat.le_refl _) (fun _ _ => rfl)
       (fun σ he => Option.some.inj (hs σ he)) h
+  | numeric op xs =>
+    obtain ⟨u,hu,rfl⟩ := Option.map_eq_some_iff.mp h
+    rw [Action.run, Trace.run]
+    cases (RuntimeOp.numeric op).evalPure (some (xs.map (Sym.val ρ))) with
+    | none => cases fw <;> simp [thenVal, Dir]
+    | some x => exact kont_push hk hu x
   | prim op a v =>
     obtain ⟨u,hu,rfl⟩ := Option.map_eq_some_iff.mp h
     rw [Action.run, Trace.run]
@@ -932,7 +998,7 @@ private def enqueue (todo : List Key) (k : Key) :=
 mutual
 private def discover : Trace → List Key → List Key
   | .ret _, ws => ws
-  | .prim _ _ _ t, ws => discover t ws
+  | .prim _ _ _ t, ws | .numeric _ _ t, ws => discover t ws
   | .call w _ t, ws => discover t (enqueue ws w)
   | .branch _ y n, ws => discover n (discover y ws)
   | .casesRef _ arms, ws => discoverArms arms ws
@@ -985,6 +1051,10 @@ private def reify (ws : List Key) : Trace → Nat → Nat → Option (AnfExp × 
   | .ret x, n, j => do
     let a ← materialize j x
     return (a.wrap (.ret a.value), max (2*n) a.next)
+  | .numeric op xs t, n, j => do
+    let a ← materializeArgs j xs
+    let (body,limit) ← reify ws t (n+1) a.next
+    return (a.wrap (.letVal (2*n) (.runtimeCall (.numeric op) a.value) body),limit)
   | .prim op x y t, n, j => do
     let a ← materialize j x
     let b ← materialize a.next y
@@ -1494,3 +1564,108 @@ theorem tooth_unsaturated_refused :
 
 end Sinter.Perceus.Specialize
 
+
+namespace Sinter.Perceus.Inline
+open TailModMonoid
+
+mutual
+def edges : AnfExp → List Nat
+  | .letVal _ r e => match r with
+    | .directCall f _ | .mkPap f .. => f :: edges e
+    | _ => edges e
+  | .tailCall f _ => [f]
+  | .ifScalar _ l r | .jp _ _ l r => edges l ++ edges r
+  | .cases _ as d => altEdges as ++ (match d with | some e => edges e | none => [])
+  | .dup _ e | .drop _ e | .dropReuse _ e | .reset _ _ _ _ e => edges e
+  | _ => []
+def altEdges : List AnfAlt → List Nat
+  | [] => []
+  | .mk _ _ _ e :: es => edges e ++ altEdges es
+end
+
+abbrev Graph := Array (List Nat)
+structure Walk where
+  seen : Array Bool
+  order : List Nat := []
+
+-- Kosaraju. A path has at most |V| first visits.
+def dfs (g : Graph) : Nat → Walk → Nat → Walk
+  | 0, s, _ => s
+  | k+1, s, x =>
+    if s.seen[x]?.getD true then s else
+    let z := (g[x]?.getD []).foldl (dfs g k) {s with seen := s.seen.set! x true}
+    {z with order := x :: z.order}
+
+def components (g : Graph) : List (List Nat) :=
+  let vs := List.range g.size
+  let init : Walk := ⟨Array.replicate g.size false,[]⟩
+  let order := (vs.foldl (dfs g g.size) init).order
+  let rev := vs.foldl (init := (Array.replicate g.size [] : Graph)) fun a x =>
+    g[x]!.foldl (init := a) fun b y =>
+      if y < g.size then b.set! y (x :: b[y]!) else b
+  (order.foldl (init := (init.seen, ([] : List (List Nat)))) fun (seen,cs) x =>
+    if seen[x]! then (seen,cs) else
+    let z := dfs rev g.size ⟨seen,[]⟩ x
+    (z.seen,z.order :: cs)).2
+
+def schedule (ds : Table) : List (Nat × Plan) :=
+  let g := (ds.map (edges ·.body)).toArray
+  let cs := components g
+  let recs := cs.flatMap fun
+    | [f] => if g[f]!.contains f then [f] else []
+    | xs => xs
+  let uses := g.toList.foldl (init := Array.replicate g.size 0) fun acc es =>
+    es.foldl (init := acc) fun a f => if f < a.size then a.set! f (a[f]!+1) else a
+  let cost := fun (hot : Bool) (f : Nat) =>
+    if recs.contains f then 0 else if hot then 96 else if uses[f]? == some 1 then 64 else 24
+  cs.flatten.filterMap fun f =>
+    if g[f]!.any (fun k => !recs.contains k) then some (f,⟨cost,recs.contains f⟩) else none
+
+def sweep (ds : Table) (todo : List (Nat × Plan)) :=
+  todo.foldl (fun fs p => one fs p.1 p.2) ds
+
+theorem sweep_sound (todo : List (Nat × Plan)) (ds : Table) (g : Nat) (vs : List PureVal) (v : PureVal) :
+    (∃ i, invoke ds i g vs = some v) ↔ (∃ j, invoke (sweep ds todo) j g vs = some v) := by
+  induction todo generalizing ds with
+  | nil => rfl
+  | cons a as ih => exact (one_sound ds a.1 a.2 g vs v).trans (ih _)
+
+#trjitt_verify_axioms sweep_sound
+def signature (d : AnfFunDecl) :=
+  (d.name,d.params,d.layout.scalarParams,d.layout.scalarResult,d.layout.wideResult)
+
+theorem sweep_signature (todo : List (Nat × Plan)) (ds : Table) (g : Nat) :
+    ((sweep ds todo)[g]?).map signature = ds[g]?.map signature := by
+  induction todo generalizing ds with
+  | nil => rfl
+  | cons p ps ih =>
+    change ((sweep (one ds p.1 p.2) ps)[g]?).map signature = _
+    rw [ih,one_at]
+    cases ds[g]? with
+    | none => rfl
+    | some d =>
+      simp only [Option.map_some]
+      split <;> rfl
+
+#trjitt_verify_axioms sweep_signature
+end Sinter.Perceus.Inline
+
+namespace Sinter.Perceus
+
+def inlineSmallFuncs (m : AnfModule) : AnfModule :=
+  {m with funcs := Inline.sweep m.funcs (Inline.schedule m.funcs)}
+
+theorem inlineSmallFuncs_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+    (∃ j, evalPureModule j (inlineSmallFuncs m) args = some v) :=
+  Inline.sweep_sound _ _ _ _ _
+
+#trjitt_verify_axioms inlineSmallFuncs_sound
+
+theorem inlineSmallFuncs_signatures (m : AnfModule) (i : Nat) :
+    (inlineSmallFuncs m).funcs[i]?.map Inline.signature = m.funcs[i]?.map Inline.signature :=
+  Inline.sweep_signature _ _ _
+
+#trjitt_verify_axioms inlineSmallFuncs_signatures
+
+end Sinter.Perceus

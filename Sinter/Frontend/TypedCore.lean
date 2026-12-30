@@ -1,0 +1,507 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.CompileEnv
+import Sinter.Perceus.Anf
+
+/-!
+# Representation types for exported kernel terms
+
+Keep the source telescope until the call or field boundary. Its declared
+type determines storage. Substitution determines the type of a use. These
+can differ even inside a single constructor.
+-/
+
+set_option autoImplicit false
+namespace Sinter.Frontend
+open Sinter.Perceus
+
+/-- Strip leading `forallE` quantifiers from a theorem statement. -/
+def stripForalls : KExpr → KExpr
+  | .forallE _ _ body => stripForalls body
+  | e                 => e
+
+/-- Extract the head constant name of `f x_0 ... x_{k-1}` (also looking through η-expanded `.lam`). -/
+def extractHeadConst? : KExpr → Option KName
+  | .lam _ _ body => extractHeadConst? body
+  | e =>
+    match e.getAppFnArgs.1 with
+    | .const nm _ => some nm
+    | _           => none
+
+/-! ## Binder erasure and capture-avoiding substitution -/
+
+/-- True iff the codomain after stripping `forallE` telescopes is `.sort u` where `u.isAlwaysZero`
+    (i.e. `ty` is a `Prop`-valued type family such as `Eq`, `Acc`, `And`, `True`, `False`, `Or`). -/
+def codomainIsAlwaysSortZero : KExpr → Bool
+  | .sort u          => u.isAlwaysZero
+  | .forallE _ _ b   => codomainIsAlwaysSortZero b
+  | _                => false
+
+/-- True iff `ty`'s codomain after stripping `forallE` telescopes is ANY `.sort u`
+    (meaning values of type `ty` are types, propositions, or type families — `.zero`-quantity!). -/
+def isTypeOrMotiveFormer : KExpr → Bool
+  | .sort _          => true
+  | .forallE _ _ b   => isTypeOrMotiveFormer b
+  | _                => false
+
+/-- True iff inductive type `indNm` in `env` lives in `Prop` (`Sort 0`). -/
+def isPropInductive (env : CompileEnv) (indNm : KName) : Bool :=
+  let s := indNm.toString
+  if s == "Eq" || s == "Acc" || s == "True" || s == "False" || s == "And" || s == "Or" ||
+     s == "Iff" || s == "Exists" || s == "HEq" then true
+  else
+    match env.findIndType? indNm with
+    | some iv => codomainIsAlwaysSortZero iv.type
+    | none    => false
+
+/-- A field such as `h : p x` has a bound predicate head. Its declaration
+    in the constructor telescope tells us whether it produces proofs. Require
+    full application, since a partial application is still a function. -/
+private def appliedPredicate : KExpr → List KExpr → Bool
+  | .sort u, [] => u.isAlwaysZero
+  | .forallE _ _ body, _ :: rest => appliedPredicate body rest
+  | _, _ => false
+
+/-- True iff a value of type `ty` is a `Prop` proof (`Sort 0` inhabitant → erases to `.scalar 0`). -/
+def isPropProofType (env : CompileEnv) : KExpr → Bool
+  | .forallE _ _ body => isPropProofType env body -- `imax u 0 = 0`: Π into Prop is Prop!
+  | e =>
+    match e.getAppFnArgs with
+    | (.const nm _, args) =>
+      if isPropInductive env nm then true else
+      match env.findDecl? nm with
+      | some (.defn _ _ ty ..) | some (.opaqueDecl _ _ ty ..) =>
+        appliedPredicate ty args
+      | _ => false
+    | _ => false
+
+/-- True iff a parameter of declared type `paramTy` has `.zero` runtime quantity
+    (either a `Sort u` type/type-family parameter OR a `Sort 0` `Prop` proof parameter!). -/
+def isErasedParamType (env : CompileEnv) (paramTy : KExpr) : Bool :=
+  isTypeOrMotiveFormer paramTy || isPropProofType env paramTy ||
+  extractHeadConst? paramTy == some (.mkStr2 "IO" "RealWorld") ||
+  extractHeadConst? paramTy == some (.mkStr3 "ST" "Internal" "Void")
+
+/-- Extract the parameter-by-parameter `.zero`-erasure mask `[b_0, b_1, ...]` from a `forallE`
+    declaration type (`true` = erase argument at compile time, `false` = runtime computational argument). -/
+def paramErasureMask (env : CompileEnv) : KExpr → List Bool
+  | .forallE _ dom body => isErasedParamType env dom :: paramErasureMask env body
+  | _                   => []
+
+def ctorErasureMask (env : CompileEnv) (ctx : List KExpr) : KExpr → List Bool
+  | .forallE _ dom body =>
+    let (head, args) := dom.getAppFnArgs
+    let proof := match head with
+      | .bvar i => ctx[i]?.any fun ty => appliedPredicate ty args
+      | _ => false
+    (proof || isErasedParamType env dom) :: ctorErasureMask env (dom :: ctx) body
+  | _ => []
+
+private theorem appliedPredicate_sort_check (x : KExpr) :
+    appliedPredicate (.forallE .anonymous x (.sort .zero)) [x] = true ∧
+    appliedPredicate (.forallE .anonymous x (.sort .zero)) [] = false ∧
+    appliedPredicate (.forallE .anonymous x (.sort (.succ .zero))) [x] = false :=
+  ⟨rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms appliedPredicate_sort_check
+
+def binderTypes : KExpr → List KExpr
+  | .forallE _ t b => t :: binderTypes b
+  | _ => []
+
+def liftBVar (cutoff delta : Nat) : KExpr → KExpr
+  | .bvar i => if i >= cutoff then .bvar (i + delta) else .bvar i
+  | .fvar n => .fvar n
+  | .sort u => .sort u
+  | .const c us => .const c us
+  | .app f a => .app (liftBVar cutoff delta f) (liftBVar cutoff delta a)
+  | .lam n t b => .lam n (liftBVar cutoff delta t) (liftBVar (cutoff + 1) delta b)
+  | .forallE n t b => .forallE n (liftBVar cutoff delta t) (liftBVar (cutoff + 1) delta b)
+  | .letE n t v b => .letE n (liftBVar cutoff delta t) (liftBVar cutoff delta v) (liftBVar (cutoff + 1) delta b)
+  | .lit l => .lit l
+  | .proj s i e => .proj s i (liftBVar cutoff delta e)
+
+def substBVar0 (depth : Nat) (arg : KExpr) : KExpr → KExpr
+  | .bvar i =>
+    if i == depth then (if depth == 0 then arg else liftBVar 0 depth arg)
+    else if i > depth then .bvar (i - 1)
+    else .bvar i
+  | .fvar n => .fvar n
+  | .sort u => .sort u
+  | .const c us => .const c us
+  | .app f a => .app (substBVar0 depth arg f) (substBVar0 depth arg a)
+  | .lam n t b => .lam n (substBVar0 depth arg t) (substBVar0 (depth + 1) arg b)
+  | .forallE n t b => .forallE n (substBVar0 depth arg t) (substBVar0 (depth + 1) arg b)
+  | .letE n t v b => .letE n (substBVar0 depth arg t) (substBVar0 depth arg v) (substBVar0 (depth + 1) arg b)
+  | .lit l => .lit l
+  | .proj s i e => .proj s i (substBVar0 depth arg e)
+
+/-- Substitute an entire lambda prefix at once. Arguments are indexed
+    from the innermost binder. A reference outside the prefix moves down
+    by the number of consumed lambdas. -/
+private def substPrefix (args : Array KExpr) (depth : Nat) : KExpr → KExpr
+  | .bvar i =>
+    if i < depth then .bvar i
+    else match args[i-depth]? with
+      | some arg => if depth == 0 then arg else liftBVar 0 depth arg
+      | none => .bvar (i - args.size)
+  | .app f a => .app (substPrefix args depth f) (substPrefix args depth a)
+  | .lam n t b => .lam n (substPrefix args depth t) (substPrefix args (depth+1) b)
+  | .forallE n t b => .forallE n (substPrefix args depth t) (substPrefix args (depth+1) b)
+  | .letE n t v b =>
+    .letE n (substPrefix args depth t) (substPrefix args depth v) (substPrefix args (depth+1) b)
+  | .proj s i e => .proj s i (substPrefix args depth e)
+  | e => e
+
+private def applyPrefix (xs : List KExpr) (body : KExpr) : KExpr :=
+  match xs with
+  | [] => body
+  | [x] => substBVar0 0 x body
+  | _ => substPrefix xs.toArray 0 body
+
+/-- Consume a maximal consecutive lambda prefix. Substituting the head
+    may expose another lambda, so check again before over-application. -/
+private def betaAux : List KExpr → KExpr → List KExpr → KExpr
+  | [], f, xs => applyPrefix xs f
+  | a :: rest, .lam _ _ b, xs => betaAux rest b (a :: xs)
+  | a :: rest, f, xs =>
+    match applyPrefix xs f with
+    | .lam _ _ b => betaAux rest b [a]
+    | g => KExpr.mkApps g (a :: rest)
+
+def betaApps (fn : KExpr) (args : List KExpr) : KExpr := betaAux args fn []
+
+theorem tooth_beta_prefix :
+    let l := KExpr.lam .anonymous (.sort .zero)
+    let e := l (l (l (.app (.app (.bvar 2) (.bvar 1)) (.bvar 3))))
+    betaApps e [.bvar 0,.bvar 1] = l (.app (.app (.bvar 1) (.bvar 2)) (.bvar 1)) ∧
+    betaApps (l (l (.bvar 1))) [l (.bvar 0),.bvar 2,.bvar 3] = .bvar 3 := by decide +kernel
+
+#trjitt_verify_axioms tooth_beta_prefix
+
+inductive RepTy where
+  | erased
+  | tagged63
+  | word64
+  | f64
+  | f32
+  | v128
+  | anyBoxed
+  | adt (indName : KName) (args : List RepTy)
+  | arrow (dom cod : RepTy)
+  deriving Repr, Inhabited
+
+def RepTy.tagged : RepTy → Bool
+  | .tagged63 => true
+  | _ => false
+
+def RepTy.wide : RepTy → Bool
+  | .word64 | .f64 => true
+  | _ => false
+
+def RepTy.raw : RepTy → Bool
+  | .tagged63 | .word64 | .f64 | .f32 => true
+  | _ => false
+
+namespace TypedCore
+
+/-- Only complete, unambiguous single-constructor layouts support kernel
+projection. Check both directions of the index even on a partial export. -/
+def structureCtor? (env : CompileEnv) (owner : KName) : Option KCtorVal := do
+  let iv ← env.findIndType? owner
+  let [ctor] := iv.ctors | none
+  let [cv] := env.findCtorListForInd owner | none
+  guard (iv.name == owner && cv.induct == owner && cv.name == ctor &&
+    cv.numParams == iv.numParams && cv.cidx == 0)
+  return cv
+
+/-- The source index counts proofs and ignores constructor parameters.
+Physical reordering and erasure are later, independent operations. -/
+def normalizeProj? (env : CompileEnv) (owner : KName) (i : Nat) (obj : KExpr) :
+    Option KExpr :=
+  match structureCtor? env owner, obj.getAppFnArgs with
+  | some cv, (.const c _, args) =>
+    if c = cv.name ∧ args.length = cv.numParams + cv.numFields ∧ i < cv.numFields then
+      (args.drop cv.numParams)[i]?
+    else none
+  | _, _ => none
+
+/-- Successful normalization witnesses the constructor and the exact
+logical field at the source offset, independently of the runtime layout. -/
+theorem normalizeProj_sound {env : CompileEnv} {n : KName} {i : Nat} {obj field : KExpr}
+    (h : normalizeProj? env n i obj = some field) :
+    ∃ cv us args, structureCtor? env n = some cv ∧
+      obj.getAppFnArgs = (.const cv.name us, args) ∧
+      args.length = cv.numParams + cv.numFields ∧ i < cv.numFields ∧
+      args[cv.numParams + i]? = some field := by
+  unfold normalizeProj? at h
+  split at h
+  · rename_i cv c us args hc ho
+    split at h
+    · rename_i ok
+      obtain ⟨rfl, ha, hi⟩ := ok
+      exact ⟨cv, us, args, hc, ho, ha, hi, by simpa only [List.getElem?_drop] using h⟩
+    · contradiction
+  · contradiction
+
+#trjitt_verify_axioms normalizeProj_sound
+
+private def transparent? (env : CompileEnv) (n : KName) (us : List KLevel) :
+    Option (KExpr × KExpr) := do
+  let some (.defn _ ps ty body none) := env.findDecl? n | none
+  if us.isEmpty then return (ty,body)
+  let σ := ps.zip us
+  return (ty.instLevels σ, body.instLevels σ)
+
+/-- Weak head reduction in type position. Never delta-reduce computational
+functions while looking for a representation. -/
+def typeHead (env : CompileEnv) : Nat → KExpr → KExpr
+  | 0, t => t
+  | k+1, t => Id.run do
+    let (f, xs) := t.getAppFnArgs
+    match f with
+    | .lam .. => if !xs.isEmpty then return typeHead env k (betaApps f xs)
+    | .letE _ _ v b => return typeHead env k (betaApps (substBVar0 0 v b) xs)
+    | .const n us =>
+      if let some (.defn _ ps ty v none) := env.findDecl? n then
+        if isTypeOrMotiveFormer ty then
+          return typeHead env k (betaApps (v.instLevels (ps.zip us)) xs)
+    | _ => pure ()
+    return t
+
+/-- Apply just the arguments provided, retaining any remaining telescope. -/
+def resultType (env : CompileEnv) : KExpr → List KExpr → KExpr
+  | ty, [] => typeHead env 12 ty
+  | ty, a :: rest =>
+    match typeHead env 12 ty with
+    | .forallE _ _ b => resultType env (substBVar0 0 a b) rest
+    | t => t
+
+/-- Expose only the object demanded by a projection. A method can itself
+be a dictionary projection. Do not visit discarded fields or unfold the
+selected implementation once the projection is discharged. -/
+private def expose? (env : CompileEnv) : Nat → KExpr → Option KExpr
+  | 0, _ => none
+  | k+1, e => do
+    let (f,xs) := e.getAppFnArgs
+    match f with
+    | .lam .. =>
+      guard (!xs.isEmpty)
+      expose? env k (betaApps f xs)
+    | .letE _ _ v b => expose? env k (betaApps (substBVar0 0 v b) xs)
+    | .proj n i obj =>
+      let field ← normalizeProj? env n i (← expose? env k obj)
+      expose? env k (betaApps field xs)
+    | .const n us =>
+      if (env.findCtor? n).isSome then return e
+      let (ty,v) ← transparent? env n us
+      let .const owner _ := (resultType env ty xs).getAppFnArgs.1 | none
+      guard (structureCtor? env owner).isSome
+      expose? env k (betaApps v xs)
+    | _ => none
+
+def concrete? (env : CompileEnv) (owner : KName) (obj : KExpr) : Option KExpr := do
+  let cv ← structureCtor? env owner
+  let e ← expose? env 32 obj
+  let (.const c _, xs) := e.getAppFnArgs | none
+  guard (c == cv.name && xs.length == cv.numParams + cv.numFields)
+  return e
+
+/-- Recognize projection definitions by their body, independent of the
+class name, number of parameters or naming convention for the method. -/
+private def accessor : KExpr → Bool
+  | .lam _ _ b => accessor b
+  | .proj .. => true
+  | _ => false
+
+def reduceProjection? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  let (head,args) := e.getAppFnArgs
+  let (p,extra) ← match head with
+    | .proj .. => some (head,args)
+    | .const n us => do
+      let some (.defn _ ps _ v none) := env.findDecl? n | none
+      guard (accessor v)
+      let b := if us.isEmpty then v else v.instLevels (ps.zip us)
+      pure (betaApps b args).getAppFnArgs
+    | _ => none
+  let .proj owner i obj := p | none
+  let field ← normalizeProj? env owner i (← expose? env 32 obj)
+  return betaApps field extra
+
+/-- Head normalization is demand driven. Lowering re-enters this function
+at each use, preserving let sharing in the untouched subexpressions. -/
+def normalizeCore (env : CompileEnv) : Nat → KExpr → KExpr
+  | 0, e => e
+  | k+1, e =>
+    match e.getAppFnArgs with
+    | (lam@(.lam ..), x::xs) => normalizeCore env k (betaApps lam (x::xs))
+    | _ =>
+      match reduceProjection? env e with
+      | some r => normalizeCore env k r
+      | none => e
+
+def enumType (env : CompileEnv) (n : KName) : Bool :=
+  (env.findIndType? n).any fun ind =>
+    !ind.ctors.isEmpty && ind.ctors.all fun c =>
+      (env.findCtor? c).any fun cv => cv.induct == n && cv.numFields == 0
+
+def taggedPrimitives : List String := ["Bool", "UInt8", "UInt16", "UInt32", "Char"]
+
+/-- Classify a normalized head. An incomplete enum table must remain
+boxed. A type alias gets its representation from the target head. -/
+def namedRep (env : CompileEnv) (n : KName) (args : List RepTy) : RepTy :=
+  let s := n.toString
+  if taggedPrimitives.contains s then .tagged63
+  else if ["UInt64", "USize"].contains s then .word64
+  else if s == "Float" then .f64
+  else if s == "Float32" then .f32
+  else if s == "V128" then .v128
+  else if enumType env n then .tagged63
+  else .adt n args
+
+private def infer (env : CompileEnv) : Nat → KExpr → RepTy
+  | 0, _ => .anyBoxed
+  | k+1, ty =>
+    let t := typeHead env 12 ty
+    if isErasedParamType env ty || isErasedParamType env t then .erased else
+    match t with
+    | .forallE _ dom cod => .arrow (infer env k dom) (infer env k cod)
+    | _ =>
+      match t.getAppFnArgs with
+      | (.const n _, args) => namedRep env n (args.map (infer env k))
+      | _ => .anyBoxed
+
+def inferRepTy (env : CompileEnv) (ty : KExpr) : RepTy := infer env 64 ty
+
+/-- A typed binder travels with its variable through lifting and renaming. -/
+structure Binding where
+  var : AnfVar
+  ty : KExpr
+  rep : RepTy
+  deriving Inhabited, Repr
+
+def bindVar (env : CompileEnv) (v : AnfVar) (ty : KExpr) : Binding :=
+  ⟨v, ty, inferRepTy env ty⟩
+
+/-- Storage is fixed by the original declaration, even when substitution
+exposes a raw type at the use site. -/
+structure Slot where
+  storage : RepTy
+  ty : KExpr
+  value : RepTy
+  deriving Inhabited, Repr
+
+def slot (env : CompileEnv) (decl actual : KExpr) : Slot :=
+  ⟨inferRepTy env decl, actual, inferRepTy env actual⟩
+
+def scanned (env : CompileEnv) (ty : KExpr) : Slot :=
+  ⟨.anyBoxed, ty, inferRepTy env ty⟩
+
+/-- Instantiate both telescopes in lockstep. Substituting only into the
+second one keeps a generic ABI stable across all its instantiations. -/
+def callSlots (env : CompileEnv) : KExpr → KExpr → List KExpr → List Slot × Slot
+  | d, t, [] => ([], slot env d t)
+  | d, t, a :: rest =>
+    match typeHead env 12 d, typeHead env 12 t with
+    | .forallE _ dd db, .forallE _ td tb =>
+      let (ps, r) := callSlots env db (substBVar0 0 a tb) rest
+      (slot env dd td :: ps, r)
+    | _, _ => ([], slot env d t)
+
+def fieldTypes (cv : KCtorVal) : List KExpr :=
+  (binderTypes cv.type).drop cv.numParams |>.take cv.numFields
+
+def fieldSlots (env : CompileEnv) (cv : KCtorVal) (params : List KExpr) : List Slot :=
+  let ty := resultType env cv.type (params.take cv.numParams)
+  ((fieldTypes cv).zip (binderTypes ty)).map fun (d,t) => slot env d t
+
+/-- Project the type telescope too. Later fields may depend on earlier
+ones, so substitute projections for those binders before inspecting it. -/
+def projectionSlot? (env : CompileEnv) (owner : KName) (i : Nat) (obj objTy : KExpr) :
+    Option Slot := do
+  let (.const n _, params) := (typeHead env 12 objTy).getAppFnArgs | none
+  guard (n == owner)
+  let some cv := structureCtor? env owner
+    | do
+      -- Small kernel fixtures can omit the prelude block.
+      guard (n == .mkSimple "Prod" && params.length == 2)
+      return scanned env (← params[i]?)
+  guard (i < cv.numFields)
+  let args := params.take cv.numParams ++ (List.range i).map (KExpr.proj owner · obj)
+  let .forallE _ t _ := resultType env cv.type args | none
+  return slot env (← (fieldTypes cv)[i]?) t
+
+private def constType? (env : CompileEnv) (n : KName) (us : List KLevel) : Option KExpr := do
+  let (ps,t) ← match env.findDecl? n with
+    | some (.defn _ ps t ..) | some (.opaqueDecl _ ps t ..) | some (.thm _ ps t ..)
+    | some (.axiomDecl _ ps t) | some (.quotDecl _ ps t _) => some (ps,t)
+    | _ =>
+      (env.findCtor? n).map (fun c => (c.levelParams,c.type)) <|>
+      (env.findRec? n).map (fun r => (r.levelParams,r.type)) <|>
+      (env.findIndType? n).map (fun i => (i.levelParams,i.type))
+  return if us.isEmpty then t else t.instLevels (ps.zip us)
+
+/-- Synthesize source types on demand for a projection or indirect call.
+Bound types are stored relative to the scope just outside their binder. -/
+def inferType? (env : CompileEnv) (named : List (KName × Binding)) (localTy : Nat → Option KExpr) :
+    KExpr → Option KExpr
+  | .bvar i => (localTy i).map (liftBVar 0 (i+1))
+  | .fvar n => (named.lookup n).map (·.ty)
+  | .lit (.natVal _) => some (.const (.mkSimple "Nat") [])
+  | .lit (.strVal _) => some (.const (.mkSimple "String") [])
+  | .sort u => some (.sort (.succ u))
+  | .forallE .. => some (.sort (.succ .zero))
+  | .const n us => constType? env n us
+  | .app f a => do
+    let .forallE _ _ b := typeHead env 12 (← inferType? env named localTy f) | none
+    return substBVar0 0 a b
+  | .proj n i obj => do
+    return (← projectionSlot? env n i obj (← inferType? env named localTy obj)).ty
+  | .lam n t b => do
+    return .forallE n t (← inferType? env named (fun | 0 => some t | i+1 => localTy i) b)
+  | .letE _ t a b => do
+    return substBVar0 0 a (← inferType? env named (fun | 0 => some t | i+1 => localTy i) b)
+
+inductive Coercion where
+  | identity | boxWord | unboxWord
+  deriving DecidableEq, Repr
+
+def coerceRep (fromTy toTy : RepTy) : Coercion :=
+  match fromTy, toTy with
+  | .word64, .anyBoxed | .f64, .anyBoxed => .boxWord
+  | .anyBoxed, .word64 | .anyBoxed, .f64 => .unboxWord
+  | _, _ => .identity
+
+def Slot.store (s : Slot) := coerceRep s.value s.storage
+def Slot.load (s : Slot) := coerceRep s.storage s.value
+
+/-- These are the RHSs emitted by erasure. The layout records the single
+raw field and the wide read alongside the corresponding destinations. -/
+def boxRhs (a : AnfAtom) : AnfRhs := .ctorBox 0 [a]
+def unboxRhs (b : AnfVar) : AnfRhs := .projField b 0
+
+def Coercion.rhs (op : Coercion) (v : AnfVar) : AnfRhs :=
+  match op with
+  | .identity => .atom (.var v)
+  | .boxWord => boxRhs (.var v)
+  | .unboxWord => unboxRhs v
+
+theorem coerce_unbox_box_id (t : RepTy) (w : UInt64) (h : t.wide = true) :
+    evalPureExp 6 [] [(0,.scalar w)] []
+      (.letVal 1 ((coerceRep t .anyBoxed).rhs 0)
+        (.letVal 2 ((coerceRep .anyBoxed t).rhs 1) (.ret (.var 2)))) = some (.scalar w) := by
+  cases t <;> first | rfl | contradiction
+
+#trjitt_verify_axioms coerce_unbox_box_id
+
+end TypedCore
+open TypedCore
+
+def rawFieldType (env : CompileEnv) (t : KExpr) : Bool := (inferRepTy env t).raw
+
+def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
+  let ts := fieldTypes cv
+  (List.range cv.numFields).map fun i => ts[i]?.any (rawFieldType env)
+
+def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool := (inferRepTy env ty).tagged
+
+end Sinter.Frontend

@@ -736,36 +736,34 @@ theorem native_x64_masked_load_simulates (o : Oracle) (x y v : UInt64)
 #trjitt_verify_axioms certified
 #trjitt_verify_axioms native_x64_masked_load_simulates
 
-/-- The view and mask are read successfully, but the next word is a
-    register-offset LDR. The imported model has no decoder for this form. -/
-theorem arm64_masked_prefix (x y : UInt64) :
-    let s := execA x y 11
-    read_err s = .None ∧ read_gpr 64 13 s = 3 ∧ read_gpr 64 15 s = 0x12020 ∧
-    fetch_inst (read_pc s) s = some (Arm64.encLdrReg .w64 true 3 15 13).toBitVec ∧
-    decode_raw_inst (Arm64.encLdrReg .w64 true 3 15 13).toBitVec = none ∧
-    ∃ msg, read_err (execA x y 12) = .Unimplemented msg := by
+/-- The address calculation and unaligned load now both execute on
+    Arm.Exec. The final arithmetic uses the word read at masked offset 3. -/
+theorem arm64_masked_load (x y : UInt64) :
+    let s := execA x y 13
+    read_err s = .None ∧ read_gpr 64 13 s = 3 ∧ read_gpr 64 15 s = 0x12023 ∧
+    read_gpr 64 3 s = 27 := by
   dsimp only
-  refine ⟨by machine_rfl, by machine_rfl, by machine_rfl, by machine_rfl, by machine_rfl, ?_⟩
-  let i := (Arm64.encLdrReg .w64 true 3 15 13).toBitVec
-  let pc := read_pc (execA x y 11)
-  exact ⟨s!"Could not decode instruction {i} at PC {pc}!", by machine_rfl⟩
+  refine ⟨?_,?_,?_,?_⟩ <;> machine_rfl
 
-/-- Extra fuel cannot make this masked-load image return successfully. -/
-theorem arm64_masked_stuck (x y : UInt64) (n : Nat) :
-    ∃ msg, read_err (execA x y (12+n)) = .Unimplemented msg := by
-  induction n with
-  | zero => exact (arm64_masked_prefix x y).2.2.2.2.2
-  | succ n ih =>
-    obtain ⟨msg,h⟩ := ih
-    have stuck : stepi (execA x y (12+n)) = execA x y (12+n) := by
-      unfold stepi
-      simp only [h]
-    refine ⟨msg, ?_⟩
-    change read_err (stepi (execA x y (12+n))) = _
-    rw [stuck, h]
+theorem native_arm64_masked_load_simulates (x y v : UInt64)
+    (ev : evalModule 5 ir [x,y] #[view] = some (.returned v #[view] [])) :
+    let s := execA x y (codeA.size / 4)
+    read_err s = .None ∧ read_gpr 64 0 s = v.toBitVec ∧ read_pc s = 0x100 ∧
+      read_gpr 64 31 s = 0x12000 := by
+  rw [eval_masked] at ev
+  cases ev
+  dsimp only
+  refine ⟨by machine_rfl,?_,by machine_rfl,by machine_rfl⟩
+  have raw : read_gpr 64 0 (execA x y (codeA.size / 4)) =
+      let a := amov (amov (amov x.toBitVec))
+      let b := amov (amov y.toBitVec)
+      let add := (AddWithCarry a (amov 27 <<< 0) 0#1).1
+      amov (amov (amov (amov add) &&& (b <<< 0))) := by machine_rfl
+  rw [raw]
+  simp [amov, minimal_theory, bitvec_rules]
 
-#trjitt_verify_axioms arm64_masked_prefix
-#trjitt_verify_axioms arm64_masked_stuck
+#trjitt_verify_axioms arm64_masked_load
+#trjitt_verify_axioms native_arm64_masked_load_simulates
 
 end Masked
 
@@ -866,8 +864,8 @@ private theorem baGetBang_eq_list (b : ByteArray) (i : Nat) (hi : i < b.size) :
   rw [dite_eq_left hi]; rfl
 
 private theorem decodeSlotsStream_getSlot :
-    ∀ (n : Nat) (bs : List UInt8) (slots : List SinterSlot),
-      SinterFunc.decodeSlotsStream n bs = some slots →
+    ∀ (ext : Array UInt64) (n : Nat) (bs : List UInt8) (pc : Nat) (slots : List SinterSlot),
+      SinterFunc.decodeSlotsStream ext n bs pc = some slots →
       slots.length = n ∧ bs.length = 16 * n ∧
       ∀ (i : Nat) (hi : i < slots.length),
         let b (k : Nat) := bs[16 * i + k]?.getD 0
@@ -877,27 +875,27 @@ private theorem decodeSlotsStream_getSlot :
         let w1 : UInt64 :=
           (b 8).toUInt64 ||| ((b 9).toUInt64 <<< 8) ||| ((b 10).toUInt64 <<< 16) ||| ((b 11).toUInt64 <<< 24) |||
           ((b 12).toUInt64 <<< 32) ||| ((b 13).toUInt64 <<< 40) ||| ((b 14).toUInt64 <<< 48) ||| ((b 15).toUInt64 <<< 56)
-        SinterSlot.decodeSlot w0 w1 = some slots[i]
-  | 0, [], slots, h => by
+        SinterSlot.decodeSlot w0 w1 (ext[pc+i]?.getD 0) = some slots[i]
+  | _, 0, [], _, slots, h => by
     simp only [SinterFunc.decodeSlotsStream, Option.some.injEq] at h
     subst h
     exact ⟨rfl, rfl, fun _ hi => nomatch hi⟩
-  | 0, _ :: _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
-           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, slots, h => by
+  | _, 0, _ :: _, _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | ext, n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, pc, slots, h => by
     unfold SinterFunc.decodeSlotsStream at h
     dsimp only at h
-    cases hsl : SinterSlot.decodeSlot _ _ with
+    cases hsl : SinterSlot.decodeSlot _ _ _ with
     | none => rw [hsl] at h; cases h
     | some sl =>
       rw [hsl] at h
-      cases htl : SinterFunc.decodeSlotsStream n rest with
+      cases htl : SinterFunc.decodeSlotsStream ext n rest (pc+1) with
       | none => rw [htl] at h; cases h
       | some tl =>
         rw [htl] at h
         simp only [Option.some.injEq] at h
         subst h
-        obtain ⟨hLen, hBsLen, hRest⟩ := decodeSlotsStream_getSlot n rest tl htl
+        obtain ⟨hLen, hBsLen, hRest⟩ := decodeSlotsStream_getSlot ext n rest (pc+1) tl htl
         refine ⟨by simp [hLen], by simp [hBsLen]; omega, ?_⟩
         intro i hi
         cases i with
@@ -906,29 +904,30 @@ private theorem decodeSlotsStream_getSlot :
           have hi' : i' < tl.length := by simpa using hi
           have hr := hRest i' hi'
           rw [show 16 * (i' + 1) = 16 * i' + 16 by omega]
+          rw [show pc + (i' + 1) = pc + 1 + i' by omega]
           exact hr
-  | _ + 1, [], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
 
 /-- Connecting `decodeAllSlots` (used by `CheckNative`) to `getSlot?` (used by `Sem.stepState`). -/
 theorem getSlot?_eq_of_decodeAllSlots {fn : SinterFunc} {slots : List SinterSlot}
     (hDec : fn.decodeAllSlots = some slots) (i : Nat) (hi : i < slots.length) :
     fn.getSlot? i = some slots[i] := by
-  obtain ⟨hLen, hBsLen, hAt⟩ := decodeSlotsStream_getSlot fn.numOps.toNat fn.opsSlab.data.toList slots hDec
+  obtain ⟨hLen, hBsLen, hAt⟩ := decodeSlotsStream_getSlot fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 slots hDec
   have hSz : fn.opsSlab.size = 16 * fn.numOps.toNat := by
     change fn.opsSlab.data.size = _; rw [← Array.length_toList, hBsLen]
   have hiOp : i < fn.numOps.toNat := by omega
@@ -966,7 +965,7 @@ theorem getSlot?_eq_of_decodeAllSlots {fn : SinterFunc} {slots : List SinterSlot
                hGet 12 (by omega), hGet 13 (by omega), hGet 14 (by omega), hGet 15 (by omega)]
     exact u64_from_u32_le _ _ _ _ _ _ _ _
   rw [hW0, hW1]
-  exact hAt i hi
+  simpa only [Nat.zero_add] using hAt i hi
 
 #trjitt_verify_axioms getSlot?_eq_of_decodeAllSlots
 
@@ -1261,39 +1260,41 @@ theorem ArmBytesAt.append_right {s : ArmState} {base : Nat} {bs1 bs2 : List UInt
   simp only [Nat.add_zero] at h0
   simpa only [haddr, h0, hget 1 (by omega), hget 2 (by omega), hget 3 (by omega)] using hAt
 
+-- This list projection exists only on the proof side of the instruction fetch relation.
+private abbrev wordView (w : UInt32) := (Encoding.word w).view
+
+private theorem view_word (w : UInt32) :
+    (Encoding.word w).view = [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8,
+      (w >>> 24).toUInt8] := rfl
+
+private theorem view_if (p : Prop) [Decidable p] (a b : Encoding) :
+    (if p then a else b).view = if p then a.view else b.view := by split <;> rfl
+
 private theorem u32_of_wBytes (w : UInt32) :
-    let bs := Arm64.wBytes w
+    let bs := wordView w
     let b (i : Nat) := bs[i]?.getD 0
     ((b 0).toUInt32 ||| ((b 1).toUInt32 <<< 8) ||| ((b 2).toUInt32 <<< 16) ||| ((b 3).toUInt32 <<< 24)) = w := by
   apply UInt32.eq_of_toBitVec_eq
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
-  have hff : ∀ k : Nat, k < 8 → (0xFF#32).getLsbD k = true := by
-    intro k hk
-    change (BitVec.allOnes 8 |>.setWidth 32).getLsbD k = true
-    simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_allOnes, hk, show k < 32 by omega,
-      decide_true, Bool.true_and]
-  simp only [Arm64.wBytes, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some,
+  simp only [wordView, view_word, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some,
              UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
              UInt32.toBitVec_toUInt8, UInt32.toBitVec_and, UInt32.toBitVec_shiftRight,
              BitVec.getLsbD_or, BitVec.getLsbD_setWidth,
              BitVec.getLsbD_and]
   by_cases h : i < 8
-  · simp [h, hi, show i < 16 by omega, show i < 24 by omega, hff i h]
+  · simp [h, hi, show i < 16 by omega, show i < 24 by omega]
   by_cases h' : i < 16
   · simp (disch := omega) [h, hi, h', show i < 24 by omega]
-    intro _; exact hff (i - 8) (by omega)
   by_cases h'' : i < 24
   · simp (disch := omega) [h, hi, h', h'']
-    intro _; exact hff (i - 16) (by omega)
   · simp (disch := omega) [h, hi, h', h'']
-    intro _; exact hff (i - 24) (by omega)
 
 theorem ArmBytesAt.head_wBytes {s : ArmState} {base : Nat} {w : UInt32} {rest : List UInt8}
-    (h : ArmBytesAt s base (Arm64.wBytes w ++ rest)) :
+    (h : ArmBytesAt s base (wordView w ++ rest)) :
     fetch_inst (BitVec.ofNat 64 base) s = some w.toBitVec ∧
     ArmBytesAt s (base + 4) rest := by
-  have hlen4 : (Arm64.wBytes w).length = 4 := rfl
+  have hlen4 : (wordView w).length = 4 := rfl
   have hL := h.append_left (by rw [hlen4])
   have hR := h.append_right (by rw [hlen4])
   rw [hlen4] at hR
@@ -1304,9 +1305,9 @@ theorem ArmBytesAt.head_wBytes {s : ArmState} {base : Nat} {w : UInt32} {rest : 
   exact h0
 
 theorem ArmBytesAt.single_wBytes {s : ArmState} {base : Nat} {w : UInt32}
-    (h : ArmBytesAt s base (Arm64.wBytes w)) :
+    (h : ArmBytesAt s base (wordView w)) :
     fetch_inst (BitVec.ofNat 64 base) s = some w.toBitVec := by
-  have h0 := h.2.2 0 (by simp [Arm64.wBytes])
+  have h0 := h.2.2 0 (by simp [wordView, view_word])
   simp only [Nat.mul_zero, Nat.add_zero] at h0
   rw [u32_of_wBytes] at h0
   exact h0
@@ -1391,7 +1392,7 @@ private theorem mem_read8_write8_same (m : _root_.Memory) (base : BitVec 64) (v 
       BitVec.add_comm base, BitVec.add_sub_cancel, hSmall]
   simp [hi, BitVec.getLsbD_extractLsByte, show i % 8 ≤ 7 by omega, show i / 8 * 8 + i % 8 = i by omega]
 
-private theorem mem_read_write_disjoint (m : _root_.Memory) (n1 n2 : Nat)
+theorem mem_read_write_disjoint (m : _root_.Memory) (n1 n2 : Nat)
     (a1 a2 : BitVec 64) (v : BitVec (n1 * 8))
     (_hn1 : n1 ≤ 2 ^ 64) (hn2 : n2 ≤ 2 ^ 64)
     (hb1 : a1.toNat + n1 ≤ 2 ^ 64) (hb2 : a2.toNat + n2 ≤ 2 ^ 64)
@@ -1670,7 +1671,7 @@ local macro "arm_project" : tactic =>
   `(tactic| (simp [exec_inst, state_simp_rules, minimal_theory, bitvec_rules,
       gpr_write, Memory.State.read_mem_bytes_eq_mem_read_bytes,
       mem_write_bytes, BitVec.ofNat_add,
-      Arm64.wBytes, Arm64.xsp, Arm64.x29, Arm64.x30, Arm64.x19, Arm64.x20,
+      wordView, Arm64.xsp, Arm64.x29, Arm64.x30, Arm64.x19, Arm64.x20,
       Arm64.x21, Arm64.x22, *] <;> try (intros; rfl)))
 
 /-- Step `encMov64 rd rm` (`rd < 31, rm < 31`). -/
@@ -1678,10 +1679,10 @@ private theorem step_arm_encMov64 (s : ArmState) (pc : Nat) (rd rm : Arm64.AReg)
     (hrd : rd.toNat < 31) (hrm : rm.toNat < 31)
     (herr : read_err s = .None)
     (hpc : read_pc s = BitVec.ofNat 64 pc)
-    (hbytes : ArmBytesAt s pc (Arm64.encMov64 rd rm)) :
+    (hbytes : ArmBytesAt s pc ((Arm64.encMov64 rd rm).view)) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
-      read_pc s' = BitVec.ofNat 64 (pc + (Arm64.encMov64 rd rm).length) ∧
+      read_pc s' = BitVec.ofNat 64 (pc + ((Arm64.encMov64 rd rm).view).length) ∧
       s'.program = s.program ∧
       s'.mem = s.mem ∧
       (∀ reg : BitVec 5,
@@ -1758,10 +1759,10 @@ private theorem step_arm_movk_opt (s : ArmState) (pc : Nat) (rd : Arm64.AReg) (h
     (hrd : rd.toNat < 31) (hhw : hw.toNat < 4) (hhk : hk.toNat < 65536)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (hbytes : ArmBytesAt s pc
-      (if hk == 0 then [] else Arm64.wBytes ((0xF2800000 : UInt32) ||| (hw <<< 21) ||| (hk <<< 5) ||| (rd &&& 31).toUInt32))) :
+      (if hk == 0 then [] else wordView ((0xF2800000 : UInt32) ||| (hw <<< 21) ||| (hk <<< 5) ||| (rd &&& 31).toUInt32))) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
-      read_pc s' = BitVec.ofNat 64 (pc + (if hk == 0 then [] else Arm64.wBytes ((0xF2800000 : UInt32) ||| (hw <<< 21) ||| (hk <<< 5) ||| (rd &&& 31).toUInt32)).length) ∧
+      read_pc s' = BitVec.ofNat 64 (pc + (if hk == 0 then [] else wordView ((0xF2800000 : UInt32) ||| (hw <<< 21) ||| (hk <<< 5) ||| (rd &&& 31).toUInt32)).length) ∧
       s'.program = s.program ∧
       s'.mem = s.mem ∧
       (∀ reg : BitVec 5,
@@ -1791,10 +1792,10 @@ private theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg)
     (hrd : rd.toNat < 31)
     (herr : read_err s = .None)
     (hpc : read_pc s = BitVec.ofNat 64 pc)
-    (hbytes : ArmBytesAt s pc (Arm64.encMovImm64 rd imm)) :
+    (hbytes : ArmBytesAt s pc ((Arm64.encMovImm64 rd imm).view)) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
-      read_pc s' = BitVec.ofNat 64 (pc + (Arm64.encMovImm64 rd imm).length) ∧
+      read_pc s' = BitVec.ofNat 64 (pc + ((Arm64.encMovImm64 rd imm).view).length) ∧
       s'.program = s.program ∧
       s'.mem = s.mem ∧
       (∀ reg : BitVec 5,
@@ -1850,15 +1851,16 @@ private theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg)
         simp
       · rfl
     · exact hPut
-  let b0 := Arm64.wBytes ((0xD2800000 : UInt32) ||| (h0 <<< 5) ||| (rd &&& 31).toUInt32)
-  let b1 := if h1 == 0 then [] else Arm64.wBytes ((0xF2800000 : UInt32) ||| ((1 : UInt32) <<< 21) ||| (h1 <<< 5) ||| (rd &&& 31).toUInt32)
-  let b2 := if h2 == 0 then [] else Arm64.wBytes ((0xF2800000 : UInt32) ||| ((2 : UInt32) <<< 21) ||| (h2 <<< 5) ||| (rd &&& 31).toUInt32)
-  let b3 := if h3 == 0 then [] else Arm64.wBytes ((0xF2800000 : UInt32) ||| ((3 : UInt32) <<< 21) ||| (h3 <<< 5) ||| (rd &&& 31).toUInt32)
-  have hEqEnc : Arm64.encMovImm64 rd imm = b0 ++ (b1 ++ (b2 ++ b3)) := by
+  let b0 := wordView ((0xD2800000 : UInt32) ||| (h0 <<< 5) ||| (rd &&& 31).toUInt32)
+  let b1 := if h1 == 0 then [] else wordView ((0xF2800000 : UInt32) ||| ((1 : UInt32) <<< 21) ||| (h1 <<< 5) ||| (rd &&& 31).toUInt32)
+  let b2 := if h2 == 0 then [] else wordView ((0xF2800000 : UInt32) ||| ((2 : UInt32) <<< 21) ||| (h2 <<< 5) ||| (rd &&& 31).toUInt32)
+  let b3 := if h3 == 0 then [] else wordView ((0xF2800000 : UInt32) ||| ((3 : UInt32) <<< 21) ||| (h3 <<< 5) ||| (rd &&& 31).toUInt32)
+  have hEqEnc : (Arm64.encMovImm64 rd imm).view = b0 ++ (b1 ++ (b2 ++ b3)) := by
+    simp only [Arm64.encMovImm64, Encoding.view_append, view_if, Encoding.view_nil]
     change b0 ++ b1 ++ b2 ++ b3 = _
     simp only [List.append_assoc]
-  have h4b1 : b1.length % 4 = 0 := by unfold b1; split <;> simp [Arm64.wBytes]
-  have h4b2 : b2.length % 4 = 0 := by unfold b2; split <;> simp [Arm64.wBytes]
+  have h4b1 : b1.length % 4 = 0 := by unfold b1; split <;> simp [wordView, view_word]
+  have h4b2 : b2.length % 4 = 0 := by unfold b2; split <;> simp [wordView, view_word]
   rw [hEqEnc] at hbytes ⊢
   obtain ⟨hFetch0, hRest1⟩ := hbytes.head_wBytes
   have h1s := step_arm_movz0 s pc rd h0 hrd (hChunkLt imm) herr hpc hFetch0
@@ -1895,7 +1897,7 @@ private theorem step_arm_encMovImm64 (s : ArmState) (pc : Nat) (rd : Arm64.AReg)
   apply hStep3.mono
   rintro s3 ⟨he3, hp3, hpr3, hm3, hrg3⟩
   have hLenSum : pc + 4 + b1.length + b2.length + b3.length = pc + (b0 ++ (b1 ++ (b2 ++ b3))).length := by
-    simp [b0, Arm64.wBytes]; omega
+    simp [b0, wordView, view_word]; omega
   refine ⟨he3, hp3.trans (congrArg _ hLenSum), hpr3.trans (hpr2.trans (hpr1.trans hprog1)),
     hm3.trans (hm2.trans (hm1.trans hmem1)), fun reg => ?_⟩
   by_cases hreg : reg = BitVec.ofNat 5 rd.toNat
@@ -2486,23 +2488,23 @@ private theorem arm_frameBytes_props (numSpills numSpill128 : UInt16) :
     · omega
 
 private theorem arm_encMovImm64_len4 (rd : Arm64.AReg) (imm : UInt64) :
-    (Arm64.encMovImm64 rd imm).length % 4 = 0 := by
+    ((Arm64.encMovImm64 rd imm).view).length % 4 = 0 := by
   unfold Arm64.encMovImm64
-  simp only [List.length_append, Arm64.wBytes]
+  simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, List.length_append, wordView, view_word]
   split <;> split <;> split <;> simp
 
 private theorem arm_loadVRegInto_len4 (plan : AllocPlan) (r : VReg) (dst : Arm64.AReg)
     (_hScalar : match plan.locOf r with | .physGpr _ | .spill _ | .erased => True | _ => False) :
-    (Arm64.loadVRegInto plan r dst).length % 4 = 0 := by
+    ((Arm64.loadVRegInto plan r dst).view).length % 4 = 0 := by
   unfold Arm64.loadVRegInto
-  cases h : plan.locOf r <;> simp only [Arm64.encMov64, Arm64.wBytes, arm_encMovImm64_len4, List.length_cons, List.length_nil]
+  cases h : plan.locOf r <;> simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.encMov64, wordView, view_word, arm_encMovImm64_len4, List.length_cons, List.length_nil]
   all_goals repeat' first | rfl | split | simp
 
 private theorem arm_storeFromIntoVReg_len4 (plan : AllocPlan) (src : Arm64.AReg) (r : VReg)
     (_hScalar : match plan.locOf r with | .physGpr _ | .spill _ | .erased => True | _ => False) :
-    (Arm64.storeFromIntoVReg plan src r).length % 4 = 0 := by
+    ((Arm64.storeFromIntoVReg plan src r).view).length % 4 = 0 := by
   unfold Arm64.storeFromIntoVReg
-  cases h : plan.locOf r <;> simp only [Arm64.encMov64, Arm64.wBytes, List.length_append, List.length_cons, List.length_nil]
+  cases h : plan.locOf r <;> simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.encMov64, wordView, view_word, List.length_append, List.length_cons, List.length_nil]
   all_goals repeat' first | rfl | split | simp
 
 /-- Step `Arm64.loadVRegInto plan r dst` for any scalar-allocated `r` (`physGpr` or `spill`). -/
@@ -2512,10 +2514,10 @@ private theorem step_arm_loadVRegInto (plan : AllocPlan) (s : ArmState) (pc : Na
     (hloc : locValArm64 plan s r = some v)
     (hSpillK : match plan.locOf r with | .spill sl => Arm64.spillByteOff sl / 8 < 4096 | _ => True)
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
-    (hbytes : ArmBytesAt s pc (Arm64.loadVRegInto plan r dst)) :
+    (hbytes : ArmBytesAt s pc ((Arm64.loadVRegInto plan r dst).view)) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
-      read_pc s' = BitVec.ofNat 64 (pc + (Arm64.loadVRegInto plan r dst).length) ∧
+      read_pc s' = BitVec.ofNat 64 (pc + ((Arm64.loadVRegInto plan r dst).view).length) ∧
       s'.program = s.program ∧
       s'.mem = s.mem ∧
       (∀ reg : BitVec 5,
@@ -2540,7 +2542,7 @@ private theorem step_arm_loadVRegInto (plan : AllocPlan) (s : ArmState) (pc : Na
       have hSt := step_arm_ldr64UOff s pc dst Arm64.x29 (Arm64.spillByteOff sl) hdst (by decide)
         hDiv hSpillK (fun hc => by cases hc) herr hpc hFetch
       apply Arm64Reach.one
-      simpa [Arm64.wBytes, Arm64.x29] using hSt
+      simpa [wordView, view_word, Arm64.x29] using hSt
     · simp [hsl] at hloc
   | physSimd _ => rw [hl] at hloc; cases hloc
   | spill128 _ => rw [hl] at hloc; cases hloc
@@ -2569,10 +2571,10 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
     (herr : read_err s = .None) (hpc : read_pc s = BitVec.ofNat 64 pc)
     (_hsp : _root_.r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 fb)
     (hfp : Arm64.spills plan = true → _root_.r (.GPR 29#5) s = armStackTop - BitVec.ofNat 64 fb)
-    (hbytes : ArmBytesAt s pc (Arm64.storeFromIntoVReg plan src d)) :
+    (hbytes : ArmBytesAt s pc ((Arm64.storeFromIntoVReg plan src d).view)) :
     Arm64Reach s fun s' =>
       read_err s' = .None ∧
-      read_pc s' = BitVec.ofNat 64 (pc + (Arm64.storeFromIntoVReg plan src d).length) ∧
+      read_pc s' = BitVec.ofNat 64 (pc + ((Arm64.storeFromIntoVReg plan src d).view).length) ∧
       s'.program = s.program ∧
       _root_.r (.GPR 31#5) s' = _root_.r (.GPR 31#5) s ∧
       _root_.r (.GPR 29#5) s' = _root_.r (.GPR 29#5) s ∧
@@ -2648,7 +2650,7 @@ private theorem step_arm_storeFromIntoVReg (plan : AllocPlan) (fb : Nat) (s : Ar
           Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega : Arm64.spillByteOff sl < 2 ^ 64),
           Nat.mod_eq_of_lt (by unfold Arm64.spillByteOff; omega)]
     simp [Arm64.x29, hfp] at hm'
-    refine ⟨he', by simpa [Arm64.wBytes] using hp', hpr', hrg' 31#5, hrg' 29#5, hrg' 30#5, hrg', ?_, ?_⟩
+    refine ⟨he', by simpa [wordView, view_word] using hp', hpr', hrg' 31#5, hrg' 29#5, hrg' 30#5, hrg', ?_, ?_⟩
     · intro _
       unfold locValArm64
       simp only [hd, hslLt, ↓reduceIte, hrg' 29#5, hfp, hm']
@@ -2833,7 +2835,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     (hfbLe : fb ≤ 4080)
     (hRegsSz : ssaRegs.size = fn.numRegs.toNat)
     (hSlotOk : isIsaSimBodySlot sl = true)
-    (hEmit : Arm64.emitBodySlot? fn plan funcOffs pc sl = some bs)
+    (hEmit : bodyView (Arm64.emitBodySlot? fn plan funcOffs) pc sl = some bs)
     (hScalar : ∀ r : VReg, match plan.locOf r with
       | .physGpr p => p.toNat < 16
       | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ fb
@@ -2880,15 +2882,15 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     rw [← hvEq]; exact ⟨hSsa, hLoc⟩
   cases sl with
   | observePt obsId tok =>
-    simp only [Arm64.emitBodySlot?, Arm64.emitBodySlotWith?, Option.some.injEq] at hEmit
+    simp only [bodyView, Option.map_some, Encoding.view_nil, Arm64.emitBodySlot?, Arm64.emitBodySlotWith?, Option.some.injEq] at hEmit
     subst hEmit
     refine Arm64Reach.refl ⟨rfl, hInv.err, by simp [hInv.pcEq], hInv.spEq, hInv.fpEq, hInv.savedLr, ?_⟩
     intro r hr
     exact hKeepBefore r hr (by simp [slotDefs])
   | const64 ty dst imm =>
     cases ty <;> simp [isIsaSimBodySlot] at hSlotOk
-    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
-    simp only [Option.some.injEq] at hEmit
+    unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
+    simp only [Option.map_some, Encoding.view_append, Option.some.injEq] at hEmit
     subst hEmit
     have hD := hScalar dst
     cases hd : plan.locOf dst with
@@ -2936,26 +2938,27 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         | _ => rfl
     | spill sl =>
       rw [hd] at hD hBytes
+      simp only [Encoding.view_append] at hBytes ⊢
       have hLen4 := arm_encMovImm64_len4 Arm64.x0 imm
       have hStep1 := step_arm_encMovImm64 s pc Arm64.x0 imm (by decide) hInv.err hInv.pcEq
         (hBytes.append_left hLen4)
       apply hStep1.trans
       rintro s1 ⟨he1, hp1, hpr1, hm1, hrg1⟩
-      have hBy2 : ArmBytesAt s1 (pc + (Arm64.encMovImm64 Arm64.x0 imm).length) (Arm64.storeFromIntoVReg plan Arm64.x0 dst) := by
+      have hBy2 : ArmBytesAt s1 (pc + ((Arm64.encMovImm64 Arm64.x0 imm).view).length) ((Arm64.storeFromIntoVReg plan Arm64.x0 dst).view) := by
         unfold Arm64.storeFromIntoVReg; rw [hd]; exact (hBytes.append_right hLen4).of_program_eq hpr1
       have hSp1 : _root_.r (.GPR 31#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
         rw [hrg1 31#5, ite_eq_right (by decide), hInv.spEq]
       have hFp1 : Arm64.spills plan = true → _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
         intro h
         rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
-      have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + (Arm64.encMovImm64 Arm64.x0 imm).length)
+      have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + ((Arm64.encMovImm64 Arm64.x0 imm).view).length)
         Arm64.x0 dst (by decide) hfbLe (hScalar dst) he1 hp1 hSp1 hFp1 hBy2
       apply hStep2.mono
       rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, _, hdst2, hoth2⟩
-      have hStoreEq : Arm64.storeFromIntoVReg plan Arm64.x0 dst = Arm64.wBytes (Arm64.encStr64UOff Arm64.x0 Arm64.x29 (Arm64.spillByteOff sl)) := by
+      have hStoreEq : (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view = wordView (Arm64.encStr64UOff Arm64.x0 Arm64.x29 (Arm64.spillByteOff sl)) := by
         unfold Arm64.storeFromIntoVReg; rw [hd]
       rw [hStoreEq] at hp2
-      refine ⟨hpr2.trans hpr1, he2, by simpa [List.length_append, Nat.add_assoc] using hp2,
+      refine ⟨hpr2.trans hpr1, he2, by simpa [wordView, List.length_append, Nat.add_assoc] using hp2,
               hsp2.trans hSp1, fun h => hfp2.trans (hFp1 h), by rw [hlr2, hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
       apply arm_liveAgree_after_write hAfterSz hNoAlias
         (fun r hr hne => hKeepBefore r hr (by simpa [slotDefs] using hne))
@@ -2971,12 +2974,12 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     | spill128 _ => rw [hd] at hD; cases hD
   | mov ty dst src =>
     cases ty <;> simp [isIsaSimBodySlot] at hSlotOk
-    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
+    unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
     let copy := match plan.locOf src, plan.locOf dst with
       | .physGpr p, _ => Arm64.storeFromIntoVReg plan (Arm64.physGprOf p) dst
       | _, .physGpr p => Arm64.loadVRegInto plan src (Arm64.physGprOf p)
       | _, _ => Arm64.loadVRegInto plan src Arm64.x13 ++ Arm64.storeFromIntoVReg plan Arm64.x13 dst
-    change some copy = some bs at hEmit
+    change some copy.view = some bs at hEmit
     obtain rfl := Option.some.inj hEmit
     unfold copy at hBytes ⊢
     have ⟨_, hSrcLoc⟩ := hReadUse src (by simp [slotUses])
@@ -2985,7 +2988,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     -- Match on `Arm64.copyGpr plan plan src dst` (unfolding via `locOf src`, `locOf dst`)
     cases hs : plan.locOf src with
     | physGpr pS =>
-      have hBytes' : ArmBytesAt s pc (Arm64.storeFromIntoVReg plan (Arm64.physGprOf pS) dst) := by
+      have hBytes' : ArmBytesAt s pc ((Arm64.storeFromIntoVReg plan (Arm64.physGprOf pS) dst).view) := by
         simpa only [hs] using hBytes
       have hStep := step_arm_storeFromIntoVReg plan fb s pc (Arm64.physGprOf pS) dst
         (arm_physGprOf_lt_31 pS) hfbLe hDstB hInv.err hInv.pcEq hInv.spEq hInv.fpEq hBytes'
@@ -3006,7 +3009,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     | spill slS =>
       cases hd : plan.locOf dst with
       | physGpr pD =>
-        have hBytes' : ArmBytesAt s pc (Arm64.loadVRegInto plan src (Arm64.physGprOf pD)) := by
+        have hBytes' : ArmBytesAt s pc ((Arm64.loadVRegInto plan src (Arm64.physGprOf pD)).view) := by
           simpa [hs, hd] using hBytes
         have hStep := step_arm_loadVRegInto plan s pc src (Arm64.physGprOf pD) (rdRegAt ssaRegs src).toBitVec
           (arm_physGprOf_lt_31 pD) hSrcLoc (hSpillK src) hInv.err hInv.pcEq hBytes'
@@ -3046,7 +3049,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
           | spill sl' => simp [hm', hrg' 29#5, hNe29]
           | _ => rfl
       | spill _ | erased =>
-        have hBytes' : ArmBytesAt s pc (Arm64.loadVRegInto plan src Arm64.x13 ++ Arm64.storeFromIntoVReg plan Arm64.x13 dst) := by
+        have hBytes' : ArmBytesAt s pc ((Arm64.loadVRegInto plan src Arm64.x13).view ++ (Arm64.storeFromIntoVReg plan Arm64.x13 dst).view) := by
           simpa [hs, hd] using hBytes
         have hLen1 := arm_loadVRegInto_len4 plan src Arm64.x13 (hScalarSimple src)
         have hStep1 := step_arm_loadVRegInto plan s pc src Arm64.x13 (rdRegAt ssaRegs src).toBitVec
@@ -3058,7 +3061,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         have hFp1 : Arm64.spills plan = true → _root_.r (.GPR 29#5) s1 = armStackTop - BitVec.ofNat 64 fb := by
           intro h
           rw [hrg1 29#5, ite_eq_right (by decide), hInv.fpEq h]
-        have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + (Arm64.loadVRegInto plan src Arm64.x13).length)
+        have hStep2 := step_arm_storeFromIntoVReg plan fb s1 (pc + ((Arm64.loadVRegInto plan src Arm64.x13).view).length)
           Arm64.x13 dst (by decide) hfbLe hDstB he1 hp1 hSp1 hFp1 ((hBytes'.append_right hLen1).of_program_eq hpr1)
         apply hStep2.mono
         rintro s2 ⟨he2, hp2, hpr2, hsp2, hfp2, hlr2, _, hdst2, hoth2⟩
@@ -3088,13 +3091,13 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
       | .mul64  => Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14
       | .shl64  => Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14
       | _       => Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14
-    have hBsEq : bs = Arm64.loadVRegInto plan s1 Arm64.x13 ++
-        Arm64.loadVRegInto plan s2 Arm64.x14 ++
-        Arm64.wBytes opWord ++
-        Arm64.storeFromIntoVReg plan Arm64.x0 dst := by
+    have hBsEq : bs = (Arm64.loadVRegInto plan s1 Arm64.x13).view ++
+        (Arm64.loadVRegInto plan s2 Arm64.x14).view ++
+        wordView opWord ++
+        (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view := by
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [Option.some.injEq] at hEmit;
-         rw [← hEmit] <;> simp [opWord, List.append_assoc])
+        (unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [Option.map_some, Encoding.view_append, Option.some.injEq] at hEmit;
+         rw [← hEmit] <;> simp [wordView, opWord, List.append_assoc])
     rw [hBsEq] at hBytes ⊢
     have hL1 := arm_loadVRegInto_len4 plan s1 Arm64.x13 (hScalarSimple s1)
     have hL2 := arm_loadVRegInto_len4 plan s2 Arm64.x14 (hScalarSimple s2)
@@ -3107,7 +3110,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     have hLoc2' : locValArm64 plan s1st s2 = some (rdRegAt ssaRegs s2).toBitVec := by
       rw [locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) (fun reg hne => by change reg ≠ 13#5 at hne; simp [hrg1, Arm64.x13, hne])]
       exact hLoc2
-    have hStep2 := step_arm_loadVRegInto plan s1st (pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length)
+    have hStep2 := step_arm_loadVRegInto plan s1st (pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view).length)
       s2 Arm64.x14 (rdRegAt ssaRegs s2).toBitVec (by decide) hLoc2' (hSpillK s2) he1 hp1 (hBy1.append_left hL2)
     apply hStep2.trans
     rintro s2st ⟨he2, hp2, hpr2, hm2, hrg2⟩
@@ -3126,12 +3129,12 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
       (by decide) hfbLe (hScalar dst) he3 hp3 hSp3 hFp3 (hBy3.of_program_eq hpr3)
     apply hStep4.mono
     rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, _, hdst4, hoth4⟩
-    have hPcFinal : pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length +
-        (Arm64.loadVRegInto plan s2 Arm64.x14).length + 4 +
-        (Arm64.storeFromIntoVReg plan Arm64.x0 dst).length =
-        pc + (Arm64.loadVRegInto plan s1 Arm64.x13 ++ Arm64.loadVRegInto plan s2 Arm64.x14 ++
-              Arm64.wBytes opWord ++ Arm64.storeFromIntoVReg plan Arm64.x0 dst).length := by
-      simp [Arm64.wBytes]; omega
+    have hPcFinal : pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view).length +
+        ((Arm64.loadVRegInto plan s2 Arm64.x14).view).length + 4 +
+        ((Arm64.storeFromIntoVReg plan Arm64.x0 dst).view).length =
+        pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view ++ (Arm64.loadVRegInto plan s2 Arm64.x14).view ++
+              wordView opWord ++ (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view).length := by
+      simp [wordView, view_word]; omega
     refine ⟨hpr4.trans (hpr3.trans (hpr2.trans hpr1)), he4, by rw [hp4, hPcFinal],
             hsp4.trans hSp3, fun h => hfp4.trans (hFp3 h), by rw [hlr4, hrg3 30#5, ite_eq_right (by decide), hrg2 30#5, ite_eq_right (by decide), hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
     apply arm_liveAgree_after_write hAfterSz hNoAlias
@@ -3159,14 +3162,14 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
       | .mul64  => Arm64.encMulReg true Arm64.x0 Arm64.x13 Arm64.x14
       | .shl64  => Arm64.encShiftVar true 0x2000 Arm64.x0 Arm64.x13 Arm64.x14
       | _       => Arm64.encShiftVar true 0x2400 Arm64.x0 Arm64.x13 Arm64.x14
-    have hBsEq : bs = Arm64.loadVRegInto plan s1 Arm64.x13 ++
-        Arm64.encMovImm64 Arm64.x14 imm64 ++
-        Arm64.wBytes opWord ++
-        Arm64.storeFromIntoVReg plan Arm64.x0 dst := by
+    have hBsEq : bs = (Arm64.loadVRegInto plan s1 Arm64.x13).view ++
+        (Arm64.encMovImm64 Arm64.x14 imm64).view ++
+        wordView opWord ++
+        (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view := by
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [aluOpSupportsImm, Bool.not_true,
+        (unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit; simp only [aluOpSupportsImm, Bool.not_true,
            Bool.false_eq_true, ↓reduceIte, Option.map_some, Option.some.injEq] at hEmit;
-         rw [← hEmit] <;> simp [opWord, imm64, List.append_assoc])
+         rw [← hEmit] <;> simp [wordView, opWord, imm64, List.append_assoc])
     rw [hBsEq] at hBytes ⊢
     have hL1 := arm_loadVRegInto_len4 plan s1 Arm64.x13 (hScalarSimple s1)
     have hL2 := arm_encMovImm64_len4 Arm64.x14 imm64
@@ -3176,7 +3179,7 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     apply hStep1.trans
     rintro s1st ⟨he1, hp1, hpr1, hm1, hrg1⟩
     have hBy1 := (hBytes.append_right hL1).of_program_eq hpr1
-    have hStep2 := step_arm_encMovImm64 s1st (pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length)
+    have hStep2 := step_arm_encMovImm64 s1st (pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view).length)
       Arm64.x14 imm64 (by decide) he1 hp1 (hBy1.append_left hL2)
     apply hStep2.trans
     rintro s2st ⟨he2, hp2, hpr2, hm2, hrg2⟩
@@ -3195,12 +3198,12 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
       (by decide) hfbLe (hScalar dst) he3 hp3 hSp3 hFp3 (hBy3.of_program_eq hpr3)
     apply hStep4.mono
     rintro s4 ⟨he4, hp4, hpr4, hsp4, hfp4, hlr4, _, hdst4, hoth4⟩
-    have hPcFinal : pc + (Arm64.loadVRegInto plan s1 Arm64.x13).length +
-        (Arm64.encMovImm64 Arm64.x14 imm64).length + 4 +
-        (Arm64.storeFromIntoVReg plan Arm64.x0 dst).length =
-        pc + (Arm64.loadVRegInto plan s1 Arm64.x13 ++ Arm64.encMovImm64 Arm64.x14 imm64 ++
-              Arm64.wBytes opWord ++ Arm64.storeFromIntoVReg plan Arm64.x0 dst).length := by
-      simp [Arm64.wBytes]; omega
+    have hPcFinal : pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view).length +
+        ((Arm64.encMovImm64 Arm64.x14 imm64).view).length + 4 +
+        ((Arm64.storeFromIntoVReg plan Arm64.x0 dst).view).length =
+        pc + ((Arm64.loadVRegInto plan s1 Arm64.x13).view ++ (Arm64.encMovImm64 Arm64.x14 imm64).view ++
+              wordView opWord ++ (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view).length := by
+      simp [wordView, view_word]; omega
     refine ⟨hpr4.trans (hpr3.trans (hpr2.trans hpr1)), he4, by rw [hp4, hPcFinal],
             hsp4.trans hSp3, fun h => hfp4.trans (hFp3 h), by rw [hlr4, hrg3 30#5, ite_eq_right (by decide), hrg2 30#5, ite_eq_right (by decide), hrg1 30#5, ite_eq_right (by decide), hInv.savedLr], ?_⟩
     apply arm_liveAgree_after_write hAfterSz hNoAlias
@@ -3220,28 +3223,28 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     have ⟨_, hLocC⟩ := hReadUse cond (by simp [slotUses])
     have ⟨_, hLocT⟩ := hReadUse vt (by simp [slotUses])
     have ⟨_, hLocF⟩ := hReadUse vf (by simp [slotUses])
-    let yes := (Arm64.gprInput plan vt Arm64.x13).1
+    let yes := (Arm64.gprInput plan vt Arm64.x13).1.view
     let rn  := (Arm64.gprInput plan vt Arm64.x13).2
-    let no  := (Arm64.gprInput plan vf Arm64.x14).1
+    let no  := (Arm64.gprInput plan vf Arm64.x14).1.view
     let rm  := (Arm64.gprInput plan vf Arm64.x14).2
-    let test := (Arm64.gprInput plan cond Arm64.x15).1
+    let test := (Arm64.gprInput plan cond Arm64.x15).1.view
     let rc  := (Arm64.gprInput plan cond Arm64.x15).2
     let rd  := (Arm64.gprOutput plan dst).1
-    let wb  := (Arm64.gprOutput plan dst).2
-    unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
+    let wb  := (Arm64.gprOutput plan dst).2.view
+    unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
     dsimp only at hEmit
     rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at hEmit
-    simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hEmit
+    simp only [Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append, Option.some.injEq] at hEmit
     subst hEmit
     have stepGIn (st0 : ArmState) (pc0 : Nat) (r : VReg) (sc : Arm64.AReg) (v : BitVec 64)
         (hSc : sc = 13 ∨ sc = 14 ∨ sc = 15) (hL : locValArm64 plan st0 r = some v)
         (he : read_err st0 = .None) (hp : read_pc st0 = BitVec.ofNat 64 pc0)
-        (hb : ArmBytesAt st0 pc0 (Arm64.gprInput plan r sc).1) :
+        (hb : ArmBytesAt st0 pc0 (Arm64.gprInput plan r sc).1.view) :
         (Arm64.gprInput plan r sc).2.toNat < 31 ∧
         ((Arm64.gprInput plan r sc).2 = sc ∨ ∃ p, (Arm64.gprInput plan r sc).2 = Arm64.physGprOf p) ∧
         Arm64Reach st0 fun st1 =>
           read_err st1 = .None ∧
-          read_pc st1 = BitVec.ofNat 64 (pc0 + (Arm64.gprInput plan r sc).1.length) ∧
+          read_pc st1 = BitVec.ofNat 64 (pc0 + (Arm64.gprInput plan r sc).1.view.length) ∧
           st1.program = st0.program ∧
           st1.mem = st0.mem ∧
           _root_.r (.GPR (BitVec.ofNat 5 (Arm64.gprInput plan r sc).2.toNat)) st1 = v ∧
@@ -3257,13 +3260,13 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
         exact ⟨arm_physGprOf_lt_31 p, Or.inr ⟨p, rfl⟩,
           Arm64Reach.refl ⟨he, by simpa using hp, rfl, rfl, hv, fun _ _ => rfl⟩⟩
       | _ =>
-        have hb' : ArmBytesAt st0 pc0 (Arm64.loadVRegInto plan r sc) := by simpa only [hr] using hb
+        have hb' : ArmBytesAt st0 pc0 ((Arm64.loadVRegInto plan r sc).view) := by simpa only [hr] using hb
         refine ⟨hScLt, Or.inl rfl, ?_⟩
         apply (step_arm_loadVRegInto plan st0 pc0 r sc v hScLt hL (hSpillK r) he hp hb').mono
         rintro st1 ⟨he1, hp1, hpr1, hm1, hrg1⟩
         refine ⟨he1, hp1, hpr1, hm1, by simpa using hrg1 (BitVec.ofNat 5 sc.toNat),
           fun reg hne => by rw [hrg1 reg, ite_eq_right hne]⟩
-    have lenGIn (r : VReg) (sc : Arm64.AReg) : (Arm64.gprInput plan r sc).1.length % 4 = 0 := by
+    have lenGIn (r : VReg) (sc : Arm64.AReg) : (Arm64.gprInput plan r sc).1.view.length % 4 = 0 := by
       unfold Arm64.gprInput
       cases plan.locOf r
       · rfl
@@ -3352,9 +3355,9 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     have hLr3 : _root_.r (.GPR 30#5) s3 = 0x100#64 := by
       rw [hrg3 30#5 (by decide), hrg2 30#5 (by decide), hrg1 30#5 (by decide), hInv.savedLr]
     have hPc5 : pc + yes.length + no.length + test.length + 4 + 4 + wb.length =
-        pc + (yes ++ no ++ test ++ Arm64.wBytes (Arm64.encCmpReg true rc Arm64.xsp) ++
-              Arm64.wBytes (Arm64.encCsel64 rd rn rm 0x1) ++ wb).length := by
-      simp [Arm64.wBytes]; omega
+        pc + (yes ++ no ++ test ++ (Encoding.word (Arm64.encCmpReg true rc Arm64.xsp)).view ++
+              (Encoding.word (Arm64.encCsel64 rd rn rm 0x1)).view ++ wb).length := by
+      simp [wordView, view_word]; omega
     cases hDst : plan.locOf dst with
     | physGpr p =>
       have hP := hScalar dst; rw [hDst] at hP
@@ -3405,14 +3408,14 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
             locValArm64_pres_of_scratch hm1 (Or.inr (Or.inl rfl)) hrg1]
     | _ =>
       have hRdEq : rd = Arm64.x0 := by simp [rd, Arm64.gprOutput, hDst]
-      have hWbEq : wb = Arm64.storeFromIntoVReg plan Arm64.x0 dst := by simp [wb, Arm64.gprOutput, hDst]
+      have hWbEq : wb = (Arm64.storeFromIntoVReg plan Arm64.x0 dst).view := by simp [wb, Arm64.gprOutput, hDst]
       have hSp5 : _root_.r (.GPR 31#5) (stepi (stepi s3)) = armStackTop - BitVec.ofNat 64 fb := by
         rw [hrg5 31#5, hRdEq, ite_eq_right (by decide), hrg4, hSp3]
       have hFp5 : Arm64.spills plan = true → _root_.r (.GPR 29#5) (stepi (stepi s3)) = armStackTop - BitVec.ofNat 64 fb := by
         intro h; rw [hrg5 29#5, hRdEq, ite_eq_right (by decide), hrg4, hFp3 h]
       have hBy5'' : ArmBytesAt (stepi (stepi s3))
           (pc + yes.length + no.length + test.length + 4 + 4)
-          (Arm64.storeFromIntoVReg plan Arm64.x0 dst) := by
+          ((Arm64.storeFromIntoVReg plan Arm64.x0 dst).view) := by
         simpa only [Arm64.gprOutput, hDst] using hBy5'
       have hStep6 := step_arm_storeFromIntoVReg plan fb (stepi (stepi s3)) _ Arm64.x0 dst
         (by decide) hfbLe (hScalar dst) he5 hp5 hSp5 hFp5 hBy5''
@@ -3471,7 +3474,7 @@ theorem simulates_body_slots_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOff
       bodySlots.all isIsaSimBodySlot = true →
       (∀ sl ∈ bodySlots ++ [.ret .i64 valReg tok], ∀ r ∈ slotUses fn sl,
         plan.locOf r ≠ .erased ∧ r.toNat < fn.numRegs.toNat) →
-      emitBodySlotsBytes (Arm64.emitBodySlot? fn plan funcOffs) 4 pc bodySlots = some bodyBytes →
+      emitBodySlotsBytes (bodyView (Arm64.emitBodySlot? fn plan funcOffs)) 4 pc bodySlots = some bodyBytes →
       (singleBlockLiveCheck fn plan (bodySlots ++ [.ret .i64 valReg tok])).2 = true →
       ArmBodyInv plan fb ssaRegs (singleBlockLiveCheck fn plan (bodySlots ++ [.ret .i64 valReg tok])).1 pc s →
       ArmBytesAt s pc bodyBytes →
@@ -3563,9 +3566,9 @@ private theorem read_if (init : ArmState) (c : Prop) [Decidable c] (a b : BitVec
 private theorem entry_step {p : AllocPlan} {fb pc : Nat} {init s : ArmState} {o : Arm64.Origins}
     (small : fb ≤ 4080) (bound : ScalarLocs p fb) (m : Arm64.EntryMove)
     (ok : m.1.toNat < 31) (inv : EntryInv p fb init o pc s)
-    (bytes : ArmBytesAt s pc (Arm64.entryBytes p m)) :
+    (bytes : ArmBytesAt s pc ((Arm64.entryBytes p m).view)) :
     Arm64Reach s fun t => EntryInv p fb init (Arm64.transfer p o m)
-      (pc + (Arm64.entryBytes p m).length) t := by
+      (pc + ((Arm64.entryBytes p m).view).length) t := by
   rcases m with ⟨src, _|dst⟩
   · apply (step_arm_encMov64 s pc Arm64.x13 src (by decide) ok inv.err inv.pcEq bytes).mono
     rintro t ⟨he,hp,hpr,hm,hr⟩
@@ -3605,9 +3608,9 @@ private theorem entry_step {p : AllocPlan} {fb pc : Nat} {init s : ArmState} {o 
           cases e : p.locOf v <;> rw [e] at h <;> first | assumption | trivial
 
 private theorem entry_aligned {p : AllocPlan} {fb : Nat} (bound : ScalarLocs p fb)
-    (m : Arm64.EntryMove) : (Arm64.entryBytes p m).length % 4 = 0 := by
+    (m : Arm64.EntryMove) : ((Arm64.entryBytes p m).view).length % 4 = 0 := by
   rcases m with ⟨src, _|dst⟩
-  · simp only [Arm64.entryBytes, Arm64.encMov64]; split <;> simp [Arm64.wBytes] <;> split <;> simp
+  · simp only [Arm64.entryBytes, Arm64.encMov64]; split <;> simp [wordView, view_word, view_if] <;> split <;> simp [view_word]
   · exact arm_storeFromIntoVReg_len4 p src dst (scalarLoc bound dst)
 
 private theorem entry_steps {p : AllocPlan} {fb : Nat} {init : ArmState}
@@ -3615,9 +3618,9 @@ private theorem entry_steps {p : AllocPlan} {fb : Nat} {init : ArmState}
     {o : Arm64.Origins} {pc : Nat} {s : ArmState}
     (ok : moves.all (fun m => m.1.toNat < 31) = true)
     (inv : EntryInv p fb init o pc s)
-    (bytes : ArmBytesAt s pc (moves.flatMap (Arm64.entryBytes p))) :
+    (bytes : ArmBytesAt s pc (moves.flatMap (fun m => (Arm64.entryBytes p m).view))) :
     Arm64Reach s fun t => EntryInv p fb init (moves.foldl (Arm64.transfer p) o)
-      (pc + (moves.flatMap (Arm64.entryBytes p)).length) t := by
+      (pc + (moves.flatMap (fun m => (Arm64.entryBytes p m).view)).length) t := by
   induction moves generalizing o pc s with
   | nil => exact Arm64Reach.refl (by simpa using inv)
   | cons m ms ih =>
@@ -3663,9 +3666,9 @@ private theorem saved_range {p : AllocPlan} {q : Arm64.AReg} (mem : q ∈ leafRe
 
 private theorem save_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ q ∈ rs, q ∈ leafRegs p)
     {pc : Nat} {s : ArmState} (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
-    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap Arm64.saveReg)) :
+    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap (fun r => (Arm64.saveReg r).view))) :
     Arm64Reach s fun t => read_err t = .None ∧
-      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap Arm64.saveReg).length) ∧
+      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap (fun r => (Arm64.saveReg r).view)).length) ∧
       t.program = s.program ∧ (∀ j, r (.GPR j) t = r (.GPR j) s) := by
   induction rs generalizing pc s with
   | nil => exact Arm64Reach.refl ⟨he,by simpa using hp,rfl,fun _ => rfl⟩
@@ -3688,9 +3691,9 @@ private theorem save_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ q �
 
 private theorem restore_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ q ∈ rs, q ∈ leafRegs p)
     {pc : Nat} {s : ArmState} (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
-    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap Arm64.restoreReg)) :
+    (al : CheckSPAlignment s) (bs : ArmBytesAt s pc (rs.flatMap (fun r => (Arm64.restoreReg r).view))) :
     Arm64Reach s fun t => read_err t = .None ∧
-      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap Arm64.restoreReg).length) ∧
+      read_pc t = BitVec.ofNat 64 (pc + (rs.flatMap (fun r => (Arm64.restoreReg r).view)).length) ∧
       t.program = s.program ∧ r (.GPR 0#5) t = r (.GPR 0#5) s ∧
       r (.GPR 30#5) t = r (.GPR 30#5) s ∧ r (.GPR 31#5) t = r (.GPR 31#5) s := by
   induction rs generalizing pc s with
@@ -3714,13 +3717,13 @@ private theorem restore_steps {p : AllocPlan} (rs : List Arm64.AReg) (sub : ∀ 
       prog.trans pr, by rw [h0,hr,ite_eq_right n0], by rw [h30,hr,ite_eq_right n30], h31.trans hs⟩
 
 private theorem save_lengths (rs : List Arm64.AReg) :
-    (rs.flatMap Arm64.saveReg).length = rs.length * 4 ∧
-    (rs.flatMap Arm64.restoreReg).length = rs.length * 4 := by
+    (rs.flatMap (fun r => (Arm64.saveReg r).view)).length = rs.length * 4 ∧
+    (rs.flatMap (fun r => (Arm64.restoreReg r).view)).length = rs.length * 4 := by
   induction rs with
   | nil => exact ⟨rfl,rfl⟩
   | cons a as ih =>
     simp only [List.flatMap_cons, List.length_append, ih.1, ih.2, List.length_cons,
-      show (Arm64.saveReg a).length = 4 from rfl, show (Arm64.restoreReg a).length = 4 from rfl]
+      show ((Arm64.saveReg a).view).length = 4 from rfl, show ((Arm64.restoreReg a).view).length = 4 from rfl]
     omega
 
 private theorem leaf_frame {p : AllocPlan} {fn : SinterFunc}
@@ -3733,14 +3736,15 @@ private theorem setup_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState}
     (small : Arm64.frameBytes p.numSpills p.numSpill128 ≤ 4080)
     (he : read_err s = .None) (hp : read_pc s = 0#64)
     (sp : r (.GPR 31#5) s = armStackTop)
-    (bs : ArmBytesAt s 0 (Arm64.frameSetup fn p false)) :
+    (bs : ArmBytesAt s 0 ((Arm64.frameSetup fn p false).view)) :
     Arm64Reach s fun t => read_err t = .None ∧
-      read_pc t = BitVec.ofNat 64 (Arm64.frameSetup fn p false).length ∧
+      read_pc t = BitVec.ofNat 64 ((Arm64.frameSetup fn p false).view).length ∧
       t.program = s.program ∧ r (.GPR 31#5) t = armStackTop - BitVec.ofNat 64 (leafBytes p) ∧
       (Arm64.spills p = true → r (.GPR 29#5) t = armStackTop - BitVec.ofNat 64 (leafBytes p)) ∧
       ∀ j, j ≠ 31#5 → j ≠ 29#5 → r (.GPR j) t = r (.GPR j) s := by
   have eq := leaf_frame (p := p) hc ht
-  simp only [Arm64.frameSetup, eq, ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+  simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.frameSetup, eq] at bs ⊢
+  simp only [ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
     List.append_nil] at bs ⊢
   cases empty : (leafRegs p).isEmpty with
   | true =>
@@ -3761,7 +3765,7 @@ private theorem setup_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState}
         BitVec.ofNat 64 (Arm64.frameBytes p.numSpills p.numSpill128) := by
       rw [hr1, ite_eq_left rfl, sp]; rfl
     have ha := arm_sp_aligned_of_fb al small _ hs
-    have div : ((leafRegs p).flatMap Arm64.saveReg).length % 4 = 0 := by
+    have div : ((leafRegs p).flatMap (fun r => (Arm64.saveReg r).view)).length % 4 = 0 := by
       rw [(save_lengths _).1]; omega
     apply Arm64Reach.trans (Arm64Reach.one (P := fun x => x = stepi s) rfl)
     rintro _ rfl
@@ -3779,7 +3783,7 @@ private theorem setup_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState}
         fun j hj _ => keep j hj⟩
     | true =>
       rw [spill, ite_eq_left rfl] at tail
-      change ArmBytesAt u _ (Arm64.wBytes (Arm64.encAddSubImm true false Arm64.x29 Arm64.xsp 0)) at tail
+      change ArmBytesAt u _ (wordView (Arm64.encAddSubImm true false Arm64.x29 Arm64.xsp 0)) at tail
       obtain ⟨he2,hp2,pr2,_,hr2⟩ := step_arm_mov_x29_sp u _ heu hpu tail.single_wBytes
       apply Arm64Reach.one
       refine ⟨he2,?_,pr2.trans (pru.trans pr1),by rw [hr2, ite_eq_right (by decide), spu],
@@ -3793,11 +3797,11 @@ private theorem finish_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState} {p
     (he : read_err s = .None) (hp : read_pc s = BitVec.ofNat 64 pc)
     (sp : r (.GPR 31#5) s = armStackTop - BitVec.ofNat 64 (leafBytes p))
     (lr : r (.GPR 30#5) s = 0x100#64)
-    (bs : ArmBytesAt s pc (Arm64.emitFrameTeardown fn p false ++ Arm64.wBytes Arm64.encRet)) :
+    (bs : ArmBytesAt s pc ((Arm64.emitFrameTeardown fn p false).view ++ wordView Arm64.encRet)) :
     Arm64Reach s fun t => read_err t = .None ∧ read_gpr 64 0 t = r (.GPR 0#5) s ∧
       read_pc t = 0x100#64 ∧ read_gpr 64 31 t = armStackTop := by
-  rw [Arm64.emitFrameTeardown, leaf_frame hc ht, List.append_assoc] at bs
-  have div : ((leafRegs p).flatMap Arm64.restoreReg).length % 4 = 0 := by
+  simp only [Arm64.emitFrameTeardown, leaf_frame hc ht, Encoding.view_append, Encoding.view_encode, view_if, Encoding.view_nil, List.append_assoc] at bs
+  have div : ((leafRegs p).flatMap (fun r => (Arm64.restoreReg r).view)).length % 4 = 0 := by
     rw [(save_lengths _).2]; omega
   obtain ⟨le,al,_⟩ := leaf_props p small
   apply (restore_steps (leafRegs p) (fun _ h => h) he hp
@@ -3806,7 +3810,7 @@ private theorem finish_steps {p : AllocPlan} {fn : SinterFunc} {s : ArmState} {p
   have tail := (bs.append_right div).of_program_eq pru
   have retStep : ∀ (t : ArmState) (i : Nat), read_err t = .None → read_pc t = BitVec.ofNat 64 i →
       r (.GPR 0#5) t = r (.GPR 0#5) s → r (.GPR 30#5) t = 0x100#64 →
-      r (.GPR 31#5) t = armStackTop → ArmBytesAt t i (Arm64.wBytes Arm64.encRet) →
+      r (.GPR 31#5) t = armStackTop → ArmBytesAt t i (wordView Arm64.encRet) →
       Arm64Reach t fun z => read_err z = .None ∧ read_gpr 64 0 z = r (.GPR 0#5) s ∧
         read_pc z = 0x100#64 ∧ read_gpr 64 31 z = armStackTop := by
     intro t i err pcEq x0 x30 x31 bytes
@@ -3839,7 +3843,7 @@ private theorem simulates_ret_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOf
       | .spill sl => sl < plan.numSpills ∧ 64 + 8 * sl.toNat + 8 ≤ leafBytes plan
       | .erased => True
       | _ => False)
-    (hEmit : Arm64.emitTermSlot? fn plan funcOffs blkOffs pc (.ret .i64 valReg tok) = some termBytes)
+    (hEmit : (Arm64.emitTermSlot? fn plan funcOffs blkOffs pc (.ret .i64 valReg tok)).map Encoding.view = some termBytes)
     (hInv : ArmBodyInv plan (leafBytes plan) ssaRegs [valReg] pc s)
     (hBytes : ArmBytesAt s pc termBytes) :
     Arm64Reach s fun s' =>
@@ -3865,8 +3869,12 @@ private theorem simulates_ret_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOf
     · rw [getElem?_pos ssaRegs valReg.toNat hlt] at hSsa; rw [dite_eq_left hlt]; exact (Option.some.inj hSsa).symm
     · rw [getElem?_neg ssaRegs valReg.toNat hlt] at hSsa; cases hSsa
   rw [hvEq] at hLoc
-  change some (Arm64.loadVRegInto plan valReg Arm64.x0 ++ Arm64.emitFrameTeardown fn plan false ++
-    Arm64.wBytes Arm64.encRet) = some termBytes at hEmit
+  simp only [Arm64.emitTermSlot?,
+      show (0 == (1 : Nat) && (none : Option VReg).isSome) = false by rfl,
+      show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false by rfl,
+      Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append] at hEmit
+  change some ((Arm64.loadVRegInto plan valReg Arm64.x0).view ++ (Arm64.emitFrameTeardown fn plan false).view ++
+    wordView Arm64.encRet) = some termBytes at hEmit
   cases hEmit
   have hL0 := arm_loadVRegInto_len4 plan valReg Arm64.x0 hScalarSimple
   rw [List.append_assoc] at hBytes
@@ -3900,12 +3908,12 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
       | _ => False)
     (hEntrySub : ∀ r ∈ entryLive, r ∈ formals ∧ plan.locOf r ≠ .erased ∧ r.toNat < fn.numRegs.toNat)
     (hValid : Arm64.entryValid plan formals = true)
-    (hBytes : ArmBytesAt (armCallEntry code 0 args) 0 (Arm64.emitPrologue fn plan)) :
+    (hBytes : ArmBytesAt (armCallEntry code 0 args) 0 ((Arm64.emitPrologue fn plan).view)) :
     Arm64Reach (armCallEntry code 0 args) fun s' =>
       s'.program = (armCallEntry code 0 args).program ∧
       ArmBodyInv plan (leafBytes plan)
         ((formals.zip args).foldl (fun acc (f, v) => wrRegAt acc f v) (Array.replicate fn.numRegs.toNat 0))
-        entryLive (Arm64.emitPrologue fn plan).length s' := by
+        entryLive ((Arm64.emitPrologue fn plan).view).length s' := by
   let fb := leafBytes plan
   obtain ⟨small, _, _⟩ := leaf_props plan hfbLe
   let s0 := armCallEntry code 0 args
@@ -4000,16 +4008,20 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
     fun k hk hk5 => hArgRegAt args _ k hk hk5
   have hF : entryFormals fn = formals := by
     simp only [entryFormals, show fn.blocks.size > 0 by omega, ↓reduceIte, hParams, Option.getD_some]
-  have ha : (Arm64.frameSetup fn plan false).length % 4 = 0 := by
-    simp only [Arm64.frameSetup, leaf_frame hc ht, ht, Bool.and_false, Bool.false_eq_true,
+  have ha : ((Arm64.frameSetup fn plan false).view).length % 4 = 0 := by
+    simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.frameSetup, leaf_frame hc ht]
+    simp only [ht, Bool.and_false, Bool.false_eq_true,
       ↓reduceIte, List.append_nil, List.length_append, (save_lengths _).1]
     split <;> split <;> simp only [Arm64.emitSubSp, hfbLe, ↓reduceIte, List.length_nil,
-      show (Arm64.encMov64 Arm64.x29 Arm64.xsp).length = 4 from rfl,
-      Arm64.wBytes, List.length_cons] <;> omega
-  rw [Arm64.emitPrologue, Arm64.incoming, hF] at hBytes ⊢
+      show ((Arm64.encMov64 Arm64.x29 Arm64.xsp).view).length = 4 from rfl,
+      wordView, view_word, List.length_cons] <;> omega
+  have ht7 := List.take_of_length_le (show formals.length ≤ 7 by omega)
+  have hd7 := List.drop_eq_nil_of_le (show formals.length ≤ 7 by omega)
+  simp only [Arm64.emitPrologue, Arm64.incoming, hF, ht7, hd7, List.zipIdx_nil,
+    Encoding.view_append, Encoding.view_encode, List.flatMap_nil, List.append_nil] at hBytes ⊢
   apply (setup_steps hc ht hfbLe hS0Err hS0Pc hS0Sp (hBytes.append_left ha)).trans
   rintro t ⟨err,pc,prog,sp,fp,keep⟩
-  have inv : EntryInv plan fb t (Arm64.initialOrigins plan) (Arm64.frameSetup fn plan false).length t := by
+  have inv : EntryInv plan fb t (Arm64.initialOrigins plan) ((Arm64.frameSetup fn plan false).view).length t := by
     refine ⟨err,pc,rfl,sp,fp,(keep _ (by decide) (by decide)).trans hS0Lr, fun _ => rfl, ?_⟩
     intro v j _ orig
     have b := hScalar v
@@ -4017,7 +4029,7 @@ private theorem simulates_prologue_arm64 {fn : SinterFunc} {plan : AllocPlan}
     rw [orig]; exact ⟨by simpa [UInt8.lt_iff_toNat_lt] using b, rfl⟩
   have tail := (hBytes.append_right ha).of_program_eq prog
   rw [Nat.zero_add] at tail
-  simp only [Arm64.entryValid, Bool.and_eq_true] at hValid
+  simp only [Arm64.entryValid, ht7, Bool.and_eq_true] at hValid
   apply (entry_steps small hScalar _ hValid.1.2 inv tail).mono
   intro t' hout
   have hBindAt : ∀ (pairs : List (VReg × UInt64)) (init : Array UInt64),
@@ -4093,7 +4105,8 @@ private theorem checkFuncWf_singleBlock_facts {mods : Array SinterFunc} {fn : Si
       regTy? fn r ≠ some .tok ∧ regTy? fn r ≠ some .shapeGuard) ∧
     (∀ plan, ∀ r ∈ (singleBlockLiveCheck fn plan (bodySlots ++ [.ret .i64 valReg tok])).1, r ∈ formals) := by
   have hSlices : fn.blockSlices = some #[bodySlots ++ [.ret .i64 valReg tok]] := by
-    unfold SinterFunc.blockSlices; rw [hDec]
+    rw [← SinterFunc.blockSlices_eq_windows]
+    unfold SinterFunc.blockSlicesList SinterFunc.slicesList; rw [hDec]
     simp only [hBlks, List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil]
     have h0 : fn.blocks[0]!.startOp.toNat = 0 := by rw [hStart]; rfl
     have h1 : fn.blocks[0]!.endOp.toNat = bodySlots.length + 1 := by rw [hEnd, hLen]
@@ -4101,17 +4114,17 @@ private theorem checkFuncWf_singleBlock_facts {mods : Array SinterFunc} {fn : Si
     have hLenAll : (bodySlots ++ [SinterSlot.ret .i64 valReg tok]).length = bodySlots.length + 1 := by simp
     simp [h0, h1, hPos, show bodySlots.length + 1 ≤ fn.numOps.toNat by omega,
           List.take_of_length_le (Nat.le_of_eq hLenAll)]; rfl
-  unfold checkFuncWf at hWf
+  unfold checkFuncWf checkFuncSlices at hWf
   rw [hSlices] at hWf
   simp only [Bool.and_eq_true, beq_iff_eq] at hWf
-  obtain ⟨⟨⟨_, hRTySz⟩, _⟩, _, hDomBlk⟩ := hWf
+  obtain ⟨⟨⟨⟨_, hRTySz⟩, _⟩, _⟩, _, hDomBlk⟩ := hWf
   cases hDom : computeDomDefsFromSlices fn #[bodySlots ++ [.ret .i64 valReg tok]] with
   | none => rw [hDom] at hDomBlk; cases hDomBlk
   | some domIn =>
     rw [hDom] at hDomBlk
     have hDom0 : domIn[0]! = [] := by
       unfold computeDomDefsFromSlices at hDom
-      have hp : blockPredsFromSlices 1 #[bodySlots ++ [.ret .i64 valReg tok]] = #[[]] := by
+      have hp : blockPredsFromSlices fn 1 #[bodySlots ++ [.ret .i64 valReg tok]] = #[[]] := by
         simp [blockPredsFromSlices, List.range_succ]
       simp only [hBlks, hp] at hDom
       split at hDom
@@ -4407,58 +4420,59 @@ private theorem emitBodySlotsBytes_align {body : Nat → SinterSlot → Option (
 private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : SinterFunc} {plan : AllocPlan} {code : ByteArray}
     {bodySlots : List SinterSlot} {valReg tok : VReg} {bodyBytes termBytes : List UInt8}
     (hc : hasCalls fn = false) (ht : usesTable fn = false)
+    (hSmall : (entryFormals fn).length ≤ 7)
     (hValid : Arm64.entryValid plan (entryFormals fn) = true)
     (hLen : bodySlots.length + 1 = fn.numOps.toNat)
     (hfbLe : Arm64.frameBytes plan.numSpills plan.numSpill128 ≤ 4080)
     (hAllOk : bodySlots.all isIsaSimBodySlot = true)
     (hScalar : ∀ r : VReg, match plan.locOf r with
       | .physGpr _ | .spill _ | .erased => True | _ => False)
-    (hEmitBody : emitBodySlotsBytes (Arm64.emitBodySlot? fn plan #[0]) 4
-      (Arm64.emitPrologue fn plan).length bodySlots = some bodyBytes)
-    (hEmitTerm : Arm64.emitTermSlot? fn plan #[0] blkOffs
-      ((Arm64.emitPrologue fn plan).length + bodyBytes.length) (.ret .i64 valReg tok) = some termBytes)
-    (hCodeEq : code.data.toList = Arm64.emitPrologue fn plan ++ bodyBytes ++ termBytes) :
+    (hEmitBody : emitBodySlotsBytes (bodyView (Arm64.emitBodySlot? fn plan #[0])) 4
+      ((Arm64.emitPrologue fn plan).view).length bodySlots = some bodyBytes)
+    (hEmitTerm : (Arm64.emitTermSlot? fn plan #[0] blkOffs
+      (((Arm64.emitPrologue fn plan).view).length + bodyBytes.length) (.ret .i64 valReg tok)).map Encoding.view = some termBytes)
+    (hCodeEq : code.data.toList = (Arm64.emitPrologue fn plan).view ++ bodyBytes ++ termBytes) :
     code.size < 2 ^ 64 := by
-  have hMovImmLe : ∀ (d : Arm64.AReg) (imm : UInt64), (Arm64.encMovImm64 d imm).length ≤ 16 := by
+  have hMovImmLe : ∀ (d : Arm64.AReg) (imm : UInt64), ((Arm64.encMovImm64 d imm).view).length ≤ 16 := by
     intro d imm; unfold Arm64.encMovImm64
-    simp only [List.length_append, Arm64.wBytes]
+    simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, List.length_append, wordView, view_word]
     split <;> split <;> split <;> simp
-  have hLoadLe : ∀ (r : VReg) (d : Arm64.AReg), (Arm64.loadVRegInto plan r d).length ≤ 16 := by
+  have hLoadLe : ∀ (r : VReg) (d : Arm64.AReg), ((Arm64.loadVRegInto plan r d).view).length ≤ 16 := by
     intro r d
     have hs := hScalar r
     unfold Arm64.loadVRegInto
     cases hl : plan.locOf r with
-    | physGpr p => simp only [Arm64.encMov64]; split <;> simp [Arm64.wBytes] <;> split <;> simp
-    | spill sl => simp [Arm64.wBytes]
+    | physGpr p => simp only [Arm64.encMov64]; split <;> simp [wordView, view_word, view_if] <;> split <;> simp [view_word]
+    | spill sl => simp [wordView, view_word]
     | erased => exact hMovImmLe d 0
     | physSimd _ => rw [hl] at hs; cases hs
     | spill128 _ => rw [hl] at hs; cases hs
-  have hStoreLe : ∀ (s : Arm64.AReg) (r : VReg), (Arm64.storeFromIntoVReg plan s r).length ≤ 4 := by
+  have hStoreLe : ∀ (s : Arm64.AReg) (r : VReg), ((Arm64.storeFromIntoVReg plan s r).view).length ≤ 4 := by
     intro s r
     have hs := hScalar r
     unfold Arm64.storeFromIntoVReg
     cases hl : plan.locOf r with
-    | physGpr p => simp only [Arm64.encMov64]; split <;> simp [Arm64.wBytes] <;> split <;> simp
-    | spill sl => simp [Arm64.wBytes]
+    | physGpr p => simp only [Arm64.encMov64]; split <;> simp [wordView, view_word, view_if] <;> split <;> simp [view_word]
+    | spill sl => simp [wordView, view_word]
     | erased => simp
     | physSimd _ => rw [hl] at hs; cases hs
     | spill128 _ => rw [hl] at hs; cases hs
   have hSlotLe : ∀ (sl : SinterSlot) (cur : Nat) (bs : List UInt8),
       isIsaSimBodySlot sl = true →
-      Arm64.emitBodySlot? fn plan #[0] cur sl = some bs → bs.length ≤ 64 := by
+      bodyView (Arm64.emitBodySlot? fn plan #[0]) cur sl = some bs → bs.length ≤ 64 := by
     intro sl cur bs hok he
     cases sl with
-    | observePt _ _ => simp [Arm64.emitBodySlot?, Arm64.emitBodySlotWith?] at he; subst he; decide
+    | observePt _ _ => simp [bodyView, Option.map_some, Encoding.view_nil, Arm64.emitBodySlot?, Arm64.emitBodySlotWith?] at he; subst he; decide
     | const64 ty dst imm =>
       cases ty <;> simp [isIsaSimBodySlot] at hok
       have hs := hScalar dst
-      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.some.injEq] at he; subst he
+      unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.map_some, Encoding.view_append, Option.some.injEq] at he; subst he
       cases hd : plan.locOf dst with
       | physGpr p => exact Nat.le_trans (hMovImmLe _ _) (by decide)
       | spill sl =>
         have h := hMovImmLe Arm64.x0 imm
-        rw [List.length_append]
-        simp [Arm64.wBytes]; omega
+        simp only [Encoding.view_append, List.length_append]
+        simp [wordView, view_word]; omega
       | erased => exact Nat.zero_le _
       | physSimd _ => rw [hd] at hs; cases hs
       | spill128 _ => rw [hd] at hs; cases hs
@@ -4468,48 +4482,48 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
         | .physGpr p, _ => Arm64.storeFromIntoVReg plan (Arm64.physGprOf p) dst
         | _, .physGpr p => Arm64.loadVRegInto plan src (Arm64.physGprOf p)
         | _, _ => Arm64.loadVRegInto plan src Arm64.x13 ++ Arm64.storeFromIntoVReg plan Arm64.x13 dst
-      change some copy = some bs at he
+      change some copy.view = some bs at he
       obtain rfl := Option.some.inj he
       unfold copy
       split
       · exact Nat.le_trans (hStoreLe _ _) (by decide)
       · exact Nat.le_trans (hLoadLe _ _) (by decide)
-      · rw [List.length_append]
+      · simp only [Encoding.view_append, List.length_append]
         have := hLoadLe src Arm64.x13
         have := hStoreLe Arm64.x13 dst
         omega
     | alu op dst s1 s2 =>
-      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.some.injEq] at he; subst he
+      unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [Option.map_some, Encoding.view_append, Option.some.injEq] at he; subst he
       have h1 := hLoadLe s1 Arm64.x13; have h2 := hLoadLe s2 Arm64.x14; have h3 := hStoreLe Arm64.x0 dst
-      cases op <;> simp [isIsaSimBodySlot, isStraightlineAluOp] at hok <;> (simp [Arm64.wBytes]; omega)
+      cases op <;> simp [isIsaSimBodySlot, isStraightlineAluOp] at hok <;> (simp [wordView, view_word]; omega)
     | aluImm op dst s1 imm32 =>
       have hop : isStraightlineAluOp op = true := hok
       cases op <;> simp [isStraightlineAluOp] at hop <;>
-        (unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [aluOpSupportsImm, Bool.not_true,
-           Bool.false_eq_true, ↓reduceIte, Option.map_some, Option.some.injEq] at he; subst he;
+        (unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he; simp only [aluOpSupportsImm, Bool.not_true,
+           Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append, Option.some.injEq] at he; subst he;
          have h1 := hLoadLe s1 Arm64.x13; have h2 := hMovImmLe Arm64.x14 (UInt64.ofBitVec (imm32.toBitVec.signExtend 64)); have h3 := hStoreLe Arm64.x0 dst;
-         simp [Arm64.wBytes]; omega)
+         simp [wordView, view_word]; omega)
     | select ty dst cond vt vf =>
       cases ty <;> simp [isIsaSimBodySlot] at hok
-      unfold Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he
+      unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he
       dsimp only at he
       rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at he
-      simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at he
+      simp only [Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append, Option.some.injEq] at he
       subst he
-      have hy : (Arm64.gprInput plan vt Arm64.x13).1.length ≤ 16 := by
+      have hy : (Arm64.gprInput plan vt Arm64.x13).1.view.length ≤ 16 := by
         unfold Arm64.gprInput; cases plan.locOf vt <;> first | exact Nat.zero_le _ | exact hLoadLe vt Arm64.x13
-      have hn : (Arm64.gprInput plan vf Arm64.x14).1.length ≤ 16 := by
+      have hn : (Arm64.gprInput plan vf Arm64.x14).1.view.length ≤ 16 := by
         unfold Arm64.gprInput; cases plan.locOf vf <;> first | exact Nat.zero_le _ | exact hLoadLe vf Arm64.x14
-      have ht : (Arm64.gprInput plan cond Arm64.x15).1.length ≤ 16 := by
+      have ht : (Arm64.gprInput plan cond Arm64.x15).1.view.length ≤ 16 := by
         unfold Arm64.gprInput; cases plan.locOf cond <;> first | exact Nat.zero_le _ | exact hLoadLe cond Arm64.x15
-      have hw : (Arm64.gprOutput plan dst).2.length ≤ 4 := by
+      have hw : (Arm64.gprOutput plan dst).2.view.length ≤ 4 := by
         unfold Arm64.gprOutput; cases plan.locOf dst <;> first | exact Nat.zero_le _ | exact hStoreLe Arm64.x0 dst
-      simp only [List.length_append, Arm64.wBytes, List.length_cons, List.length_nil]
+      simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, List.length_append, wordView, view_word, List.length_cons, List.length_nil]
       omega
     | _ => simp [isIsaSimBodySlot] at hok
   have hBodyLe : ∀ (sls : List SinterSlot) (cur : Nat) (bs : List UInt8),
       sls.all isIsaSimBodySlot = true →
-      emitBodySlotsBytes (Arm64.emitBodySlot? fn plan #[0]) 4 cur sls = some bs →
+      emitBodySlotsBytes (bodyView (Arm64.emitBodySlot? fn plan #[0])) 4 cur sls = some bs →
       bs.length ≤ 64 * sls.length := by
     intro sls
     induction sls with
@@ -4529,35 +4543,41 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
       exact List.length_filter_le _ _
     rw [leafRegs, List.length_append]
     split <;> simp only [List.length_cons, List.length_nil] <;> omega
-  have hProLe : (Arm64.emitPrologue fn plan).length ≤ 200 := by
+  have hProLe : ((Arm64.emitPrologue fn plan).view).length ≤ 200 := by
     have bound : ∀ moves : List Arm64.EntryMove,
-        (moves.flatMap (Arm64.entryBytes plan)).length ≤ 4 * moves.length := by
+        (moves.flatMap (fun m => (Arm64.entryBytes plan m).view)).length ≤ 4 * moves.length := by
       intro moves
       induction moves with
       | nil => simp
       | cons m ms ih =>
-        have hm : (Arm64.entryBytes plan m).length ≤ 4 := by
+        have hm : ((Arm64.entryBytes plan m).view).length ≤ 4 := by
           rcases m with ⟨src, _|d⟩
           · simp only [Arm64.entryBytes, Arm64.encMov64]
-            split <;> simp [Arm64.wBytes] <;> split <;> simp
+            split <;> simp [wordView, view_word, view_if] <;> split <;> simp [view_word]
           · exact hStoreLe src d
         rw [List.flatMap_cons, List.length_append, List.length_cons]
         omega
-    simp only [Arm64.entryValid, Bool.and_eq_true, decide_eq_true_eq] at hValid
+    have ht7 := List.take_of_length_le hSmall
+    have hd7 := List.drop_eq_nil_of_le hSmall
+    simp only [Arm64.entryValid, ht7, Bool.and_eq_true, decide_eq_true_eq] at hValid
     have hInc := bound (Arm64.entryMoves plan (entryFormals fn))
-    simp only [Arm64.emitPrologue, Arm64.incoming, Arm64.frameSetup, leaf_frame hc ht,
-      ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.length_append,
+    simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.emitPrologue, Arm64.incoming, ht7, hd7, List.zipIdx_nil, List.flatMap_nil, Arm64.frameSetup, leaf_frame hc ht]
+    simp only [ht, Bool.and_false, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.length_append,
       (save_lengths _).1]
     split <;> split <;> simp only [Arm64.emitSubSp, hfbLe, ↓reduceIte, List.length_nil,
-      show (Arm64.encMov64 Arm64.x29 Arm64.xsp).length = 4 from rfl,
-      Arm64.wBytes, List.length_cons] <;> omega
+      show ((Arm64.encMov64 Arm64.x29 Arm64.xsp).view).length = 4 from rfl,
+      wordView, view_word, List.length_cons] <;> omega
   have hTermLe : termBytes.length ≤ 44 := by
-    change some (Arm64.loadVRegInto plan valReg Arm64.x0 ++ Arm64.emitFrameTeardown fn plan false ++
-      Arm64.wBytes Arm64.encRet) = some termBytes at hEmitTerm
+    simp only [Arm64.emitTermSlot?,
+      show (0 == (1 : Nat) && (none : Option VReg).isSome) = false by rfl,
+      show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false by rfl,
+      Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append] at hEmitTerm
+    change some ((Arm64.loadVRegInto plan valReg Arm64.x0).view ++ (Arm64.emitFrameTeardown fn plan false).view ++
+      wordView Arm64.encRet) = some termBytes at hEmitTerm
     cases hEmitTerm
     have h1 := hLoadLe valReg Arm64.x0
-    simp only [Arm64.emitFrameTeardown, leaf_frame hc ht, List.length_append, (save_lengths _).2]
-    split <;> simp only [Arm64.emitAddSp, hfbLe, ↓reduceIte, Arm64.wBytes, List.length_cons,
+    simp only [Encoding.view_append, view_if, Encoding.view_nil, Encoding.view_encode, Arm64.emitFrameTeardown, leaf_frame hc ht, List.length_append, (save_lengths _).2]
+    split <;> simp only [Arm64.emitAddSp, hfbLe, ↓reduceIte, wordView, view_word, List.length_cons,
       List.length_nil] <;> omega
   have hBL := hBodyLe bodySlots _ bodyBytes hAllOk hEmitBody
   have hOpsLt : fn.numOps.toNat < 2 ^ 32 := fn.numOps.toBitVec.isLt
@@ -4594,7 +4614,7 @@ private theorem getArgs_length {fn : SinterFunc} {off : UInt16} {cnt : UInt8} {r
           simp only [ht, Option.some.injEq] at ok
           subst rs
           exact congrArg Nat.succ (ih (bs := tl) (rs := tail) ht)
-  simp only [SinterFunc.getArgs] at h
+  simp only [SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow] at h
   split at h
   · exact aux _ _ h (by intros; rfl) (by intros; rfl) (by intros; rfl) (by intros; rfl)
   · cases h
@@ -4747,7 +4767,7 @@ private theorem straightline_inputs {m : SinterModule} {plan : AllocPlan} {maxPh
 private theorem straight_leaf {fn : SinterFunc} {xs : List SinterSlot} {v tok : VReg}
     (hd : fn.decodeAllSlots = some (xs ++ [.ret .i64 v tok]))
     (h : xs.all isIsaSimBodySlot = true) : hasCalls fn = false ∧ usesTable fn = false := by
-  simp only [hasCalls, usesTable, hd, Option.getD_some, List.any_append, List.any_cons, List.any_nil,
+  simp only [hasCalls, usesTable, slotUsesTable, hd, Option.getD_some, List.any_append, List.any_cons, List.any_nil,
     Bool.or_false]
   clear hd
   induction xs with
@@ -4756,7 +4776,7 @@ private theorem straight_leaf {fn : SinterFunc} {xs : List SinterSlot} {v tok : 
     simp only [List.all_cons, Bool.and_eq_true] at h
     obtain ⟨a,b⟩ := ih h.2
     have hx := h.1
-    cases x <;> simp only [List.any_cons, a, b, Bool.or_false] <;>
+    cases x <;> simp only [List.any_cons, a, b, Bool.or_false, slotUsesTable] <;>
       first | exact ⟨trivial,trivial⟩ | contradiction
 
 /-- **End-to-End Universal ARM64 (`Arm.Exec`) Straight-Line Simulation Theorem (`#trjitt_verify_axioms`)**:
@@ -4795,6 +4815,7 @@ theorem simulates_straightline_func_arm64
       (hAllocAll 0 (by omega)) hBlks hDecSplit hStart hEnd (by simpa using hBodyLen) (by simp) (by simp)
   obtain ⟨bodyBytes, termBytes, hValid, hEntOff0, hProAl, hEmitBody, _, hEmitTerm, _, hCodeEq⟩ :=
     layoutArm64_singleFunc_exact hcert hSz1 hBlks hDecSplit hStart hEnd hBodyLen
+  rw [← Encoding.view_length (Arm64.emitPrologue fn plan)] at hEmitBody hEmitTerm hProAl
   obtain ⟨hc,ht⟩ := straight_leaf hDecSplit hAllBody
   obtain ⟨small,_,hfb64⟩ := leaf_props plan hframe
   have hScalar := arm_loc_scalar_bound hTyAll hPlanSz hfb64 hPlanBounds hPlanWr
@@ -4806,11 +4827,14 @@ theorem simulates_straightline_func_arm64
     obtain ⟨sl', hMem, hU⟩ := live_has_use hr
     obtain ⟨hne, hlt⟩ := hUsesNonErased sl' hMem r hU
     exact ⟨hEntryInFormals r hr, hne, hlt⟩
+  have hF : entryFormals fn = formals := by
+    unfold fn
+    simp only [entryFormals, show m.funcs[0]!.blocks.size > 0 by omega, ↓reduceIte, hParams, Option.getD_some]
   have hCodeSz : code.size < 2 ^ 64 :=
-    arm_straightline_code_lt_2_64 hc ht hValid
+    arm_straightline_code_lt_2_64 hc ht (by rw [hF]; omega) hValid
       hBodyLen hframe hAllBody hScalarSimple hEmitBody hEmitTerm hCodeEq
   have hFullBytes : ArmBytesAt (armCallEntry code 0 args) 0
-      (Arm64.emitPrologue fn plan ++ bodyBytes ++ termBytes) := by
+      ((Arm64.emitPrologue fn plan).view ++ bodyBytes ++ termBytes) := by
     have hBase := ArmBytesAt.of_armImage ArmState.default code hCodeAl hCodeSz
     have hInitProg : (armCallEntry code 0 args).program = (set_program ArmState.default (Scalar.armImage code)).program := by
       unfold armCallEntry
@@ -4830,9 +4854,6 @@ theorem simulates_straightline_func_arm64
   have hBodyAl4 := emitBodySlotsBytes_align bodySlots _ bodyBytes hEmitBody
   -- Compose Prologue → Body → Epilogue/RET!
   rw [hEntOff0]
-  have hF : entryFormals fn = formals := by
-    unfold fn
-    simp only [entryFormals, show m.funcs[0]!.blocks.size > 0 by omega, ↓reduceIte, hParams, Option.getD_some]
   rw [show entryFormals m.funcs[0]! = formals from hF] at hValid
   rw [List.append_assoc] at hFullBytes
   have hStepPro := simulates_prologue_arm64 hBlks hParams hFormalsLe5 hArgsLen hNodup
@@ -4845,7 +4866,7 @@ theorem simulates_straightline_func_arm64
     have hByBodyTerm := (hFullBytes.append_right hProAl).of_program_eq hpr1
     rw [Nat.zero_add] at hByBodyTerm
     have hStepBody := simulates_body_slots_arm64 small hScalar (fun _ _ _ _ => trivial)
-      bodySlots bodyBytes regs0 (Arm64.emitPrologue fn plan).length s1 hRegs0Sz hAllBody
+      bodySlots bodyBytes regs0 ((Arm64.emitPrologue fn plan).view).length s1 hRegs0Sz hAllBody
       hUsesNonErased hEmitBody hLiveOk hInv1 (hByBodyTerm.append_left hBodyAl4)
     apply hStepBody.trans
     rintro s2 ⟨hpr2, hInv2⟩
@@ -5015,7 +5036,7 @@ def replayX64Body (o : Oracle) (fn : SinterFunc) (plan : AllocPlan) (ret tok : V
     List SinterSlot → Nat → State → Nat → Option (State × Nat)
   | [], _, s, t => some (s,t)
   | sl :: tail, pc, s, t => do
-    let bytes ← X64.emitBodySlot? fn plan #[0] pc sl
+    let bytes ← bodyView (X64.emitBodySlot? fn plan #[0]) pc sl
     let stop := pc + bytes.length
     let p ← x64Until o (BitVec.ofNat 64 (0x20000 + stop)) bytes.length s t
     let live := (singleBlockLiveCheck fn plan (tail ++ [.ret .i64 ret tok])).1
@@ -5028,7 +5049,7 @@ theorem simulates_body_slots_x64 {o : Oracle} {fn : SinterFunc} {plan : AllocPla
     {regs : Array UInt64} {bytes : List UInt8}
     (hUses : ∀ sl ∈ body ++ [.ret .i64 ret tok], ∀ r ∈ slotUses fn sl,
       plan.locOf r ≠ .erased ∧ r.toNat < regs.size)
-    (hEmit : emitBodySlotsBytes (X64.emitBodySlot? fn plan #[0]) 1 pc body = some bytes)
+    (hEmit : emitBodySlotsBytes (bodyView (X64.emitBodySlot? fn plan #[0])) 1 pc body = some bytes)
     (hOk : (singleBlockLiveCheck fn plan (body ++ [.ret .i64 ret tok])).2 = true)
     (hIn : X64Live plan s regs (singleBlockLiveCheck fn plan (body ++ [.ret .i64 ret tok])).1)
     (hPc : s.cpu.rip = BitVec.ofNat 64 (0x20000 + pc))

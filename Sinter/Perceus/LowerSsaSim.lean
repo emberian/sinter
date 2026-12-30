@@ -275,7 +275,8 @@ def extend (k : UInt32) : UInt64 :=
 -- low-word replay. Include the two register-bank moves used by emitRawPrim.
 private def scalarFp (c : UInt8) : Bool :=
   c == 20 || c == 21 || c == 22 || c == 23 || c == 24 || c == 25 ||
-  c == 30 || c == 31 || c == 32 || c == 34 || c == 35 || c == 41
+  c == 30 || c == 31 || c == 32 || c == 34 || c == 35 || c == 41 ||
+  (c == 99 || c == 100 || c == 101 || c == 102 || c == 103 || c == 104)
 
 def transfer (rs : Regs) : SinterSlot → Option Regs
   | .const64 _ d k => some (wr rs d k)
@@ -406,7 +407,8 @@ theorem transfer_step {m : SinterModule} {p : PC} {s : SinterSlot} {rs rs' : Reg
     split at h <;> try contradiction
     rename_i ok
     simp only [scalarFp, Bool.or_eq_true, beq_iff_eq] at ok
-    rcases ok with (((((((((((rfl|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)
+    rcases ok with (((((((((((rfl|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl)|rfl) |
+      (((((rfl|rfl)|rfl)|rfl)|rfl)|rfl)
     all_goals
       cases h
       exact ⟨_, _, rfl⟩

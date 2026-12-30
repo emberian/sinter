@@ -112,6 +112,85 @@ theorem immediate (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
       simp [Rflags.arith,tf,setWidth_64_self,bitvec_add_zero_bool,bitvec_sub_zero_bool,
         decode_sext32_64_toNat,show k.toUInt32.toBitVec = k.toBitVec from rfl]
 
+theorem multiply (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (imul64rr d r)) :
+    Update s (imul64rr d r) d (s.cpu.gpr.get d * s.cpu.gpr.get r) := by
+  refine decodeStep tf h (fun f => decode_imul64rr _ f d r) ?_
+  trjitt_x86_req
+  refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
+  simpa [setWidth_64_self] using
+    congrArg (s.cpu.gpr.set d) (bitvec_signExtend_mul_setWidth (w := 64) (s.cpu.gpr.get d) (s.cpu.gpr.get r))
+
+theorem multiply32 (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (imul32rr d r)) :
+    Update s (imul32rr d r) d
+      (((s.cpu.gpr.get d).setWidth 32 * (s.cpu.gpr.get r).setWidth 32).setWidth 64) := by
+  refine decodeStep tf h (fun f => decode_imul32rr _ f d r) ?_
+  trjitt_x86_req
+  refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
+  simpa using congrArg (fun v => s.cpu.gpr.set d (v.setWidth 64))
+    (bitvec_signExtend_mul_setWidth (w := 32) ((s.cpu.gpr.get d).setWidth 32) ((s.cpu.gpr.get r).setWidth 32))
+
+theorem binary32 (op : X64AluOp) (ne : op ≠ .cmp) (d r : Reg)
+    (h : BytesAt prof.feat s s.cpu.rip (alu32rr op d r)) :
+    Update s (alu32rr op d r) d
+      ((evalX64Alu op ((s.cpu.gpr.get d).setWidth 32) ((s.cpu.gpr.get r).setWidth 32)).setWidth 64) := by
+  refine decodeStep tf h (fun f => decode_alu32rr _ f op d r) ?_
+  cases op <;> try contradiction
+  all_goals
+    simp only [X64AluOp.toMn,evalX64Alu]
+    trjitt_x86_req
+    refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;>
+      simp [Rflags.arith,tf,bitvec_add_zero_bool,bitvec_sub_zero_bool]
+
+theorem immediate32 (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
+    (h : BytesAt prof.feat s s.cpu.rip (alu32ri32 op d k)) :
+    Update s (alu32ri32 op d k) d
+      ((evalX64Alu op ((s.cpu.gpr.get d).setWidth 32) k.toBitVec).setWidth 64) := by
+  refine decodeStep tf h (fun f => decode_alu32ri32 _ f op d k) ?_
+  cases op <;> try contradiction
+  all_goals
+    simp only [X64AluOp.toMn,evalX64Alu]
+    trjitt_x86_req
+    refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;>
+      simp [Rflags.arith,tf,bitvec_add_zero_bool,bitvec_sub_zero_bool,
+        show BitVec.ofNat 32 k.toUInt32.toNat = k.toBitVec by
+          apply BitVec.eq_of_toNat_eq
+          exact Nat.mod_eq_of_lt k.toBitVec.isLt]
+
+theorem byCL32 (op : X64ShiftOp) (d : Reg)
+    (h : BytesAt prof.feat s s.cpu.rip (shift32cl op d)) :
+    Update s (shift32cl op d) d
+      ((evalX64Shift op ((s.cpu.gpr.get d).setWidth 32) (((s.cpu.gpr.get rcx).setWidth 8).toNat % 32)).setWidth 64) := by
+  refine decodeStep tf h (fun f => decode_shift32cl _ f op d) ?_
+  have norm : (⟨1, by omega⟩ : Reg) = rcx := rfl
+  have lt : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 < 32 := Nat.mod_lt _ (by omega)
+  cases op <;> simp only [X64ShiftOp.toMn,evalX64Shift] <;> trjitt_x86_req
+  all_goals
+    by_cases z : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 = 0 <;>
+      by_cases u : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 = 1
+    all_goals
+      simp only [norm,z,u,lt,↓reduceIte,setWidth_64_self]
+      trjitt_x86_req
+      refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;>
+        simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
+
+theorem byImm32 (op : X64ShiftOp) (d : Reg) (k : UInt8)
+    (h : BytesAt prof.feat s s.cpu.rip (shift32imm op d k)) :
+    Update s (shift32imm op d k) d
+      ((evalX64Shift op ((s.cpu.gpr.get d).setWidth 32) (k.toNat % 32)).setWidth 64) := by
+  refine decodeStep tf h (fun f => decode_shift32imm _ f op d k) ?_
+  have norm : (BitVec.ofNat 8 k.toNat).toNat = k.toNat := by
+    simp [BitVec.toNat_ofNat,Nat.mod_eq_of_lt k.toBitVec.isLt]
+  have lt : k.toNat % 32 < 32 := Nat.mod_lt _ (by omega)
+  cases op <;> simp only [X64ShiftOp.toMn,evalX64Shift] <;> trjitt_x86_req
+  all_goals
+    by_cases z : k.toNat % 32 = 0 <;>
+      by_cases u : k.toNat % 32 = 1
+    all_goals
+      simp only [norm,z,u,lt,↓reduceIte,setWidth_64_self]
+      trjitt_x86_req
+      refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;>
+        simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
+
 theorem byCL (op : X64ShiftOp) (d : Reg)
     (h : BytesAt prof.feat s s.cpu.rip (shift64cl op d)) :
     Update s (shift64cl op d) d

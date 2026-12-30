@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.Scalar
 
-/-! Tail recursion modulo a scalar monoid, before RC and arity packing.
+/-! Tail recursion modulo a scalar monoid, before RC insertion.
 The original index keeps its arity and base cases. Its first recursive
 edge seeds a private worker. Later edges combine on the left, in order.
 The worker is appended, so indirect calls from arbitrary input PAPs and
@@ -44,6 +44,17 @@ structure Plan where
   op : AnfPrimOp
   unit : UInt64
   layout : FieldLayout
+  natAdd : Bool
+
+def Plan.seed (c : Plan) : UInt64 := if c.natAdd then 0 else c.unit
+
+def Plan.apply (c : Plan) (a b : AnfAtom) : AnfRhs :=
+  if c.natAdd then .runtimeCall (.numeric .add) [a,b] else .prim c.op a b
+
+def Plan.calc (c : Plan) (a b : UInt64) : Option UInt64 :=
+  if c.natAdd then
+    if a.toNat + b.toNat < 2^62 then some (a.toNat + b.toNat).toUInt64 else none
+  else some (evalAnfPrim c.op a b)
 
 def Plan.temp (c : Plan) := c.acc + 1
 
@@ -58,15 +69,20 @@ def ordinary (c : Plan) : AnfRhs → Bool
   | .directCall f args => f != c.self && f < c.worker && args.all (small c)
   | _ => false
 
-/-- Normalize the recursive operand on either side. Reject a second
-    occurrence of the recursive result in the other operand. -/
+def operand (left : Bool) : AnfRhs → AnfAtom
+  | .prim _ x y | .runtimeCall _ [x,y] => if left then x else y
+  | _ => .scalar 0
+
+/-- Normalize either recursive operand for both exact and word addition. -/
 def site (c : Plan) (r : Nat) (xs : List AnfAtom) : AnfExp → Option AnfAtom
-  | .letVal y (.prim op a b) (.ret (.var z)) =>
-    if y = z ∧ op = c.op ∧ xs.all (small c) ∧ xs.length = c.arity ∧
+  | .letVal y rhs (.ret (.var z)) =>
+    if y = z ∧ xs.all (small c) ∧ xs.length = c.arity ∧
        c.layout.wide.contains r = c.layout.wideResult ∧
        c.layout.wide.contains y = c.layout.wideResult then
-      if b = .var r ∧ small c a ∧ ¬atomTouchesVar r a then some a
-      else if a = .var r ∧ small c b ∧ ¬atomTouchesVar r b then some b else none
+      let a := operand true rhs
+      let b := operand false rhs
+      if rhs = c.apply a (.var r) ∧ small c a ∧ ¬atomTouchesVar r a then some a
+      else if rhs = c.apply (.var r) b ∧ small c b ∧ ¬atomTouchesVar r b then some b else none
     else none
   | _ => none
 
@@ -75,17 +91,20 @@ def selfArgs (f : Nat) : AnfRhs → Option (List AnfAtom)
   | _ => none
 
 mutual
-def choose (f : Nat) : AnfExp → Option AnfPrimOp
+def choose (f : Nat) : AnfExp → Option (AnfPrimOp × Bool)
   | .letVal _ r e =>
     if (selfArgs f r).isSome then
-      match e with | .letVal _ (.prim op ..) _ => some op | _ => none
+      match e with
+      | .letVal _ (.prim op ..) _ => some (op,false)
+      | .letVal _ (.runtimeCall (.numeric .add) _) _ => some (.add,true)
+      | _ => none
     else choose f e
   | .ifScalar _ a b => choose f a <|> choose f b
   | .cases _ as d => chooseAlts f as <|> match d with
     | some e => choose f e
     | none => none
   | _ => none
-def chooseAlts (f : Nat) : List AnfAlt → Option AnfPrimOp
+def chooseAlts (f : Nat) : List AnfAlt → Option (AnfPrimOp × Bool)
   | [] => none
   | .mk _ _ _ e :: rest => choose f e <|> chooseAlts f rest
 end
@@ -106,15 +125,15 @@ def validAlts (c : Plan) : List AnfAlt → Bool
   | .mk _ _ ps e :: rest => ps.all (· < c.acc) && valid c e && validAlts c rest
 end
 
-def front (c : Plan) (w : Bool) := if w then AnfAtom.var c.acc else .scalar c.unit
+def front (c : Plan) (w : Bool) := if w then AnfAtom.var c.acc else .scalar c.seed
 
 def backedge (c : Plan) (w : Bool) (a : AnfAtom) (xs : List AnfAtom) : AnfExp :=
-  .letVal c.temp (.prim c.op (front c w) a) (.tailCall c.worker (.var c.temp :: xs))
+  .letVal c.temp (c.apply (front c w) a) (.tailCall c.worker (.var c.temp :: xs))
 
 mutual
 def rewrite (c : Plan) (w : Bool) : AnfExp → AnfExp
   | .ret a =>
-    if w then .letVal c.temp (.prim c.op (.var c.acc) a) (.ret (.var c.temp)) else .ret a
+    if w then .letVal c.temp (c.apply (.var c.acc) a) (.ret (.var c.temp)) else .ret a
   | .letVal x rhs body =>
     match selfArgs c.self rhs with
     | some args => backedge c w ((site c x args body).getD (.scalar 0)) args
@@ -166,8 +185,8 @@ def tryOne (ds : Table) (f : Nat) : Table := Id.run do
   let some d := ds[f]? | return ds
   if d.params.length > 4 then return ds
   let some op := choose f d.body | return ds
-  let some z := unit? op | return ds
-  let c : Plan := ⟨f,ds.length,d.params.length,d.nextFreshId,op,z,d.layout⟩
+  let some z := unit? op.1 | return ds
+  let c : Plan := ⟨f,ds.length,d.params.length,d.nextFreshId,op.1,z,d.layout,op.2⟩
   if d.params.all (fun p => p.1 < c.acc) && valid c d.body &&
       ds.all (fun a => closed ds.length a.body) then
     return install ds d c
@@ -194,7 +213,7 @@ theorem bind {fw : Bool} {x y : Option PureVal} (h : Dir fw x y)
     | some v => rw [show y = some v from h v rfl]; exact k v
 
 def act (c : Plan) (a : UInt64) : PureVal → Option PureVal
-  | .scalar b => some (.scalar (evalAnfPrim c.op a b))
+  | .scalar b => (c.calc a b).map PureVal.scalar
   | _ => none
 
 def post (c : Plan) (acc : Option UInt64) (x : Option PureVal) :=
@@ -245,7 +264,7 @@ theorem Fits.temp (h : Fits c acc ρ σ) (v : PureVal) : Fits c acc ρ (σ.bind 
   · intro a ha; rw [lookup_bind,ite_eq_right (by unfold Plan.temp; omega),h.2 a ha]
 
 theorem Fits.front (h : Fits c acc ρ σ) :
-    evalPureAtom σ (TailModMonoid.front c acc.isSome) = some (.scalar (acc.getD c.unit)) := by
+    evalPureAtom σ (TailModMonoid.front c acc.isSome) = some (.scalar (acc.getD c.seed)) := by
   cases acc with
   | none => rfl
   | some a => exact h.2 a rfl
@@ -403,23 +422,65 @@ theorem unchanged (calls : Calls c ds os fw i j) (rhs : RhsOk c ds os fw i j)
 def combine (c : Plan) (a : Option PureVal) (x : Option PureVal) :=
   match a with | some (.scalar y) => x.bind (act c y) | _ => none
 
+/-- Associating the checked small interpreter must preserve failure.
+    A failed partial sum cannot become smaller after another addition. -/
+theorem calc_assoc (law : unit? c.op = some c.unit) (acc : Option UInt64) (b x : UInt64) :
+    ((c.calc b x).bind fun v => match acc with | none => some v | some a => c.calc a v) =
+    ((c.calc (acc.getD c.seed) b).bind fun v => c.calc v x) := by
+  cases hn : c.natAdd
+  · cases acc <;> simp [Plan.calc,Plan.seed,hn,(laws law b 0 0).1,(laws law _ _ _).2]
+  · cases acc with
+    | none =>
+      have hb := b.toNat_lt
+      by_cases h : b.toNat < 2^62
+      · simp [Plan.calc,Plan.seed,hn,h]
+      · simp [Plan.calc,Plan.seed,hn,h,show ¬ b.toNat + x.toNat < 2^62 by omega]
+    | some a =>
+      simp only [Plan.calc,hn,ite_true,Option.getD_some]
+      by_cases h : b.toNat + x.toNat < 2^62 <;>
+        by_cases k : a.toNat + b.toNat < 2^62 <;>
+        simp only [h,k,↓reduceIte,Option.bind_some,Option.bind_none, Nat.toUInt64_eq,
+          UInt64.toNat_ofNat']
+      all_goals
+        try rw [Nat.mod_eq_of_lt (show b.toNat + x.toNat < 2^64 by omega)]
+        try rw [Nat.mod_eq_of_lt (show a.toNat + b.toNat < 2^64 by omega)]
+        first | rw [ite_eq_right (by omega)] | rw [Nat.add_assoc] | rfl
+
 theorem combine_assoc (law : unit? c.op = some c.unit) (acc : Option UInt64)
     (b : UInt64) (x : Option PureVal) :
     post c acc (combine c (some (.scalar b)) x) =
-    post c (some (evalAnfPrim c.op (acc.getD c.unit) b)) x := by
+    ((c.calc (acc.getD c.seed) b).bind fun v => post c (some v) x) := by
   cases x with
-  | none => cases acc <;> rfl
+  | none => cases acc <;> simp [combine,post]
   | some v =>
-    cases v <;> cases acc <;> simp only [combine,post,Option.bind_some,Option.bind_none,
-      act,Option.getD_some,Option.getD_none] <;>
-      simp [(fun x => (laws law x 0 0).1),(laws law _ _ _).2]
+    cases v with
+    | scalar x =>
+      have eq := congrArg (Option.map PureVal.scalar) (calc_assoc law acc b x)
+      cases h : c.calc b x <;> cases k : c.calc (acc.getD c.seed) b <;>
+        rw [h,k] at eq <;> cases acc <;> simp only [combine,post,act,h,Option.bind_some,Option.bind_none,Option.map_some,Option.map_none] at eq ⊢ <;> exact eq
+    | _ => cases acc <;> simp [combine,post,act]
+
+theorem apply_eval (c : Plan) (ds : Table) (i : Nat) (ρ : PureEnv) (a b : AnfAtom) :
+    evalPureRhs (i+1) ds ρ (c.apply a b) = combine c (evalPureAtom ρ a) (evalPureAtom ρ b) := by
+  cases hn : c.natAdd <;> simp only [Plan.apply,hn,Bool.false_eq_true,↓reduceIte,
+    evalPureRhs,evalPureAtoms]
+  all_goals
+    cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
+    all_goals
+      first | (rename_i x y; cases x <;> cases y) | (rename_i x; cases x)
+      all_goals first | rfl | (simp only [combine,Option.bind_some,act,Plan.calc,hn,↓reduceIte]; try rfl)
+  all_goals
+    rename_i x y
+    change ((if x.toNat+y.toNat < 2^62 then some (x.toNat+y.toNat).toUInt64 else none).bind
+      fun v => some (PureVal.scalar v)) = _
+    split <;> rfl
 
 theorem readVar (ρ : PureEnv) (x : Nat) : evalPureAtom ρ (.var x) = ρ.lookup? x := rfl
 
 theorem srcStep (c : Plan) (ds : Table) (i r y : Nat) (xs : List AnfAtom) (a : AnfAtom)
     (indep : ¬atomTouchesVar r a = true) (ρ : PureEnv) :
     evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs)
-      (.letVal y (.prim c.op a (.var r)) (.ret (.var y)))) =
+      (.letVal y (c.apply a (.var r)) (.ret (.var y)))) =
     combine c (evalPureAtom ρ a) ((evalPureAtoms ρ xs).bind (invoke ds i c.self)) := by
   rw [evalPureExp,direct]
   cases i with
@@ -436,35 +497,38 @@ theorem srcStep (c : Plan) (ds : Table) (i r y : Nat) (xs : List AnfAtom) (a : A
           simp [evalPureAtom,lookup_bind,indep]
         · rfl
       dsimp only
-      rw [evalPureExp,evalPureRhs,read]
+      rw [evalPureExp,apply_eval,read]
       simp only [readVar,lookup_bind,ite_true]
-      cases evalPureAtom ρ a with
-      | none => rfl
-      | some x =>
-        cases x <;> cases v <;> first | rfl | simp [evalPureExp,evalPureAtom,lookup_bind,combine,act]
+      cases h : combine c (evalPureAtom ρ a) (some v) <;>
+        simp [evalPureExp,evalPureAtom,lookup_bind]
 
 theorem dstStep (h : Fits c acc ρ σ) (os : Table) (j : Nat) {a : AnfAtom} {xs : List AnfAtom}
     (ha : small c a = true) (hs : xs.all (small c) = true) :
     evalPureExp (j+2) os σ [] (backedge c acc.isSome a xs) =
       match evalPureAtom ρ a with
       | some (.scalar b) =>
-        (evalPureAtoms ρ xs).bind (fun vs => invoke os j c.worker
-          (.scalar (evalAnfPrim c.op (acc.getD c.unit) b) :: vs))
+        (c.calc (acc.getD c.seed) b).bind fun v =>
+          (evalPureAtoms ρ xs).bind fun vs => invoke os j c.worker (.scalar v :: vs)
       | _ => none := by
-  rw [backedge,evalPureExp,evalPureRhs,h.front,← h.atom ha]
+  rw [backedge,evalPureExp,apply_eval,h.front,← h.atom ha]
   cases evalPureAtom ρ a with
   | none => rfl
   | some x =>
     cases x <;> try rfl
-    dsimp only
-    rw [tail,direct,evalPureAtoms,← (h.temp _).args hs]
-    simp only [evalPureAtom,lookup_bind,ite_true]
-    cases evalPureAtoms ρ xs <;> rfl
+    rename_i b
+    simp only [combine,Option.bind_some,act]
+    cases hv : c.calc (acc.getD c.seed) b with
+    | none => rfl
+    | some v =>
+      simp only [Option.map_some]
+      rw [tail,direct,evalPureAtoms,← (h.temp _).args hs]
+      simp only [evalPureAtom,lookup_bind,ite_true]
+      cases evalPureAtoms ρ xs <;> rfl
 
 theorem swap_step (law : unit? c.op = some c.unit) (i y : Nat) (ρ : PureEnv)
     (a b : AnfAtom) :
-    evalPureExp i ds ρ [] (.letVal y (.prim c.op b a) (.ret (.var y))) =
-    evalPureExp i ds ρ [] (.letVal y (.prim c.op a b) (.ret (.var y))) := by
+    evalPureExp i ds ρ [] (.letVal y (c.apply b a) (.ret (.var y))) =
+    evalPureExp i ds ρ [] (.letVal y (c.apply a b) (.ret (.var y))) := by
   cases i with
   | zero => rfl
   | succ i =>
@@ -472,34 +536,47 @@ theorem swap_step (law : unit? c.op = some c.unit) (i y : Nat) (ρ : PureEnv)
     cases i with
     | zero => rfl
     | succ i =>
-      rw [evalPureRhs,evalPureRhs]
-      cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
-      case some.some v w =>
-        cases v <;> cases w <;> first | rfl | simp [commutative law]
-      all_goals rename_i v; cases v <;> rfl
+      rw [apply_eval,apply_eval]
+      have symm (x y : Option PureVal) : combine c x y = combine c y x := by
+        cases x with
+        | none => cases y with
+          | none => rfl
+          | some v => cases v <;> rfl
+        | some v =>
+          cases y with
+          | none => cases v <;> rfl
+          | some w =>
+            cases v <;> cases w <;> first | rfl | simp [combine, act, Plan.calc, Nat.add_comm, commutative law]
+      rw [symm (evalPureAtom ρ b)]
 
 theorem site_ok {r : Nat} {xs : List AnfAtom} {e : AnfExp}
     (law : unit? c.op = some c.unit) (hs : (site c r xs e).isSome = true) :
     ∃ y a, (∀ ds i ρ, evalPureExp i ds ρ [] e =
-      evalPureExp i ds ρ [] (.letVal y (.prim c.op a (.var r)) (.ret (.var y)))) ∧
+      evalPureExp i ds ρ [] (.letVal y (c.apply a (.var r)) (.ret (.var y)))) ∧
       (site c r xs e).getD (.scalar 0) = a ∧ small c a = true ∧
       ¬atomTouchesVar r a = true ∧ xs.all (small c) = true := by
   generalize he : site c r xs e = res at hs ⊢
   unfold site at he
   split at he <;> try (subst res; contradiction)
   split at he <;> try (subst res; contradiction)
-  rename_i h
-  obtain ⟨rfl,rfl,hxs,_⟩ := h
+  rename_i y rhs z h
+  obtain ⟨eq,hxs,_⟩ := h
+  subst z
+  dsimp only at he
   split at he
   · rename_i h
-    obtain ⟨rfl,ha,hr⟩ := h
+    obtain ⟨heq,ha,hr⟩ := h
     subst res
-    exact ⟨_,_,fun _ _ _ => rfl,rfl,ha,hr,hxs⟩
+    exact ⟨y,operand true rhs,fun ds i ρ =>
+      congrArg (fun t => evalPureExp i ds ρ [] (.letVal y t (.ret (.var y)))) heq,
+      rfl,ha,hr,hxs⟩
   split at he <;> try (subst res; contradiction)
   rename_i h
-  obtain ⟨rfl,ha,hr⟩ := h
+  obtain ⟨heq,ha,hr⟩ := h
   subst res
-  exact ⟨_,_,fun _ _ _ => swap_step law _ _ _ _ _,rfl,ha,hr,hxs⟩
+  exact ⟨y,operand false rhs,fun ds i ρ =>
+    (congrArg (fun t => evalPureExp i ds ρ [] (.letVal y t (.ret (.var y)))) heq).trans
+      (swap_step law i y ρ _ _),rfl,ha,hr,hxs⟩
 
 #trjitt_verify_axioms swap_step
 #trjitt_verify_axioms site_ok
@@ -512,7 +589,7 @@ theorem recurse (law : unit? c.op = some c.unit) (calls : Calls c ds os fw i j)
   obtain ⟨y,a,he,hget,ha,hr,hxs⟩ := site_ok law hs
   have orig : evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs) e) =
       evalPureExp (i+2) ds ρ [] (.letVal r (.directCall c.self xs)
-        (.letVal y (.prim c.op a (.var r)) (.ret (.var y)))) := by
+        (.letVal y (c.apply a (.var r)) (.ret (.var y)))) := by
     rw [evalPureExp,evalPureExp]
     split
     · exact he _ _ _
@@ -524,6 +601,9 @@ theorem recurse (law : unit? c.op = some c.unit) (calls : Calls c ds os fw i j)
   | some x =>
     cases x <;> try (cases acc <;> exact same _ _)
     rw [combine_assoc law]
+    rename_i b
+    dsimp only
+    cases c.calc (acc.getD c.seed) b <;> try exact same _ _
     cases evalPureAtoms ρ xs with
     | none => exact same _ _
     | some vs => exact calls.worker _ vs
@@ -550,12 +630,9 @@ theorem edited {n : Nat} (law : unit? c.op = some c.unit)
       cases j with
       | zero => cases fw <;> simp [Enough,Dir,evalPureExp,evalPureRhs] at limit ⊢
       | succ j =>
-        simp only [Option.isSome_some,ite_true,evalPureExp,evalPureRhs,readVar,fit.2 z rfl]
-        cases evalPureAtom σ a with
-        | none => exact same _ _
-        | some v =>
-          cases v <;> simp only [post,Option.bind_some,act,lookup_bind,ite_true] <;>
-            exact same _ _
+        simp only [Option.isSome_some,ite_true,evalPureExp,apply_eval,readVar,fit.2 z rfl,combine,post]
+        cases (evalPureAtom σ a).bind (act c z) <;>
+          simp [evalPureExp,evalPureAtom,lookup_bind] <;> exact same _ _
   case letVal x r e =>
     rw [valid] at ok
     rw [rewrite]
@@ -743,7 +820,7 @@ theorem one (ds : Table) (f k : Nat) (hf : f < ds.length) : EquivAt ds (tryOne d
   split <;> try exact unchanged
   rename_i ok
   simp only [Bool.and_eq_true] at ok
-  let c : Plan := ⟨k,ds.length,d.params.length,d.nextFreshId,op,z,d.layout⟩
+  let c : Plan := ⟨k,ds.length,d.params.length,d.nextFreshId,op.1,z,d.layout,op.2⟩
   exact Extension.equiv (c := c) (d := d) ⟨hd,rfl,rfl,ok.1.1,ok.1.2,ok.2,hz⟩ hf
 
 theorem sweep (ks : List Nat) (ds : Table) (f : Nat) (hf : f < ds.length) :

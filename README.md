@@ -4,33 +4,65 @@
 
 ---
 
-## Drop-In Setup: Use Sinter by Default in Any Lean 4 Project
+## Build an ordinary Lean executable with Sinter
 
-Sinter exports `module_facet sinter`, `library_facet sinter`, and `package_facet sinter` directly into Lake, with automatic computable-definition discovery (zero source annotations or `--entry` flags required).
-
-### Option A: `lakefile.toml` (Lean 4 Default)
-
-Add `sinter` to `lakefile.toml` and attach `"sinter"` to `defaultFacets`:
+On Linux x86-64 with Lean 4.37.1, add the `[[require]]` block to your
+`lakefile.toml`. Keep your existing `[[lean_exe]]` and `Main.lean`.
+For example, this complete project prints 40 factorial.
 
 ```toml
+name = "my-app"
+
 [[require]]
 name = "sinter"
 git = "https://github.com/emberian/sinter"
 rev = "main"
-
-[[lean_lib]]
-name = "MyApp"
-defaultFacets = ["leanArts", "sinter"]
 
 [[lean_exe]]
 name = "my-app"
 root = "Main"
 ```
 
-- **`lake build`** now compiles `MyApp` through Sinter **by default**, automatically discovering every computable definition and emitting certified zero-C `libMyApp*.so` / `libMyApp*.dylib` libraries into `.lake/build/lib/`.
-- **`lake build :sinter`** compiles every `lean_lib` **and** every `lean_exe` in the workspace (`0 libc`, `0 libleanshared`, `0` C compiler/linker; standalone static Linux `x86-64` executables emit directly to `.lake/build/bin/<exe>`).
+```lean
+-- Main.lean
+def fact : Nat → Nat
+  | 0 => 1
+  | n + 1 => (n + 1) * fact n
 
-### Option B: `lakefile.lean` (Default on Bare `lake build` for Both Libraries & Executables)
+def main : IO Unit := IO.println (fact 40)
+```
+
+```sh
+lake build :sinter
+.lake/build/bin/my-app
+# 815915283247897734345611269596115894272000000000
+```
+
+Sinter discovers `main` in the executable root. It accepts `IO Unit` or
+`IO UInt32`, with an optional `List String` parameter for command-line
+arguments. The executable is a static ELF with no libc or Lean runtime
+dependency. No extra import, helper definition or entry flag is required.
+
+The supported IO operations include printing, UTF-8 file reads and writes,
+`IO.Ref`, `ST.Ref`, and monotonic time. The process backend supports a
+subset of Lean IO. It checks SSA and image layout and does not certify
+Linux syscall behavior. The linked numeric runtime promotes large `Nat`
+and `Int` values to reference-counted, copy-on-write limb buffers. Rebuild
+libraries and their callers together after the numeric ABI change.
+
+### Build libraries by default
+
+The `:sinter` package facet also builds the project's Lean libraries.
+To include Sinter libraries in plain `lake build`, set the library's
+default facets in `lakefile.toml`.
+
+```toml
+[[lean_lib]]
+name = "MyApp"
+defaultFacets = ["leanArts", "sinter"]
+```
+
+### Use `lakefile.lean` to build both libraries and executables by default
 
 ```lean
 import Lake
@@ -54,7 +86,7 @@ target sinterAll pkg : Array FilePath :=
 
 Running plain **`lake build`** now emits both `.olean`s and certified zero-C Sinter libraries + `.lake/build/bin/my-app` executables automatically.
 
-### Option C: Drop Into Any `.lean` File (Live InfoView Native Execution, Disassembly & Schedules)
+### Use the interactive workbench in a Lean file
 
 ```lean
 import Sinter.Elab.LiveBench
@@ -121,7 +153,7 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 | **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanGraph,OleanLower,OleanPlugin,LeanExport,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
 | **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,CheckPerceusSim,RcSound,LowerSsaSim}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
 | **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,IncineratorOps,IncineratorGc,IncineratorLaws,IncineratorFastInline,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
-| **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,MachO64Host,WasmBinary}.lean`, `Sinter/Cert/{MultiBlockIsaRefinement,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
+| **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{CodeBuf,SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,MachO64Host,WasmBinary}.lean`, `Sinter/Cert/{MultiBlockIsaRefinement,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
 | **Proof-Carrying Splices (`sBPFv3` & Dual-ISA `PMULL`)** | `Sinter/Splice/{Contract,SbpfBackend,BabyBearSplice}.lean` (`checkSpliceWeave_sound`, `ext5Mul_splice_refines_spec` & `ext5Mul_cert` for all canonical `a, b < 2013265921` in `F_{p}[X]/(X^5 - 3)`), `Sinter/Splice/{NativeContract,GF128,Field,EulerContinuant,EulerNative}.lean` (`weaveNativeSplice_sound`, `Field.nonzero_unit`, `dagAuth_eq`, `hot_splice`, 44-insn `PCLMULQDQ`/`PMULL` `SL_2(GF(2^128))` kernels) |
 | **`Towers` Skew Composition, Vats & Vulkan 1.3 DRF Model** | `Sinter/Towers/{Core,CompCertSkew,SlackAndLinearity,CompilerStack,TeleportMigration}.lean` (Rideau *Towers* `Journey`/`ReturnCosts`, `HaltedSoundness`, `CompCert` mid-reply Skew completion, `SpendingSlack` on 64-bit word leases, 3-leg `x86-64 → ARM64 → x86-64` `MVAT` effect conservation), `Sinter/Gpu/{SpirvAtomics,VulkanHostApi,VulkanModel}.lean` (SPIR-V 1.6 scoped atomics/barriers/wave-32 subgroups & timeline-semaphore DRF visibility), `Sinter/Vat/{MicroVat,Fork,Teleport,CompiledVatKernel}.lean` |
 
@@ -258,8 +290,10 @@ Sinter separates what is proved upfront in Lean's kernel from what is checked by
 
 1. **Upfront Proved Passes (`0` Runtime Replay Overhead):**
    - `CicErasureSim` (`cic_erasure_simulation_sound`), `VerifiedRules` (`runPhasedRules_sound`), `Uplift` (`upliftLists_sound`), `SpecConstr` (`specConstr_sound`), `UnboxContify` (`unboxContify_sound`), `TailModMonoid` (`tailModMonoid_sound`), `CallArityExitify` (`callArityExitify_sound`), `CheckPerceusSim` (`checkPerceusModule_sound`), `UpfrontCompilerSound` (`compileVerified_correct` via `sinterc --verified`), `Sinter.Splice` (`checkSpliceWeave_sound`, `ext5Mul_cert`, `weaveNativeSplice_sound`), `Sinter.Towers` (`Skew.compose`, `CompCert.Diagram.lift`, `TeleportMigration`), and `Sinter.Gpu.VulkanModel` (timeline-semaphore DRF & deterministic visibility) are proved **directly upfront** for all valid inputs.
+   - For a successful `--verified` compilation, `UpfrontCompiler.Runs` gives both machine executions for every admitted source evaluation with the declared arity and scalar arguments below `2^63`. The x86 result holds for every oracle. The verified family includes a two-way `Nat.casesOn` branch and a successor `Nat.rec` loop. The latter visits the SSA observation point exactly `n + 1` times before optimization. The tagged result, return PC and restored stack pointer are checked on each ISA.
 2. **Machine-Code Refinement vs. Structural Native Certificates:**
    - `MultiBlockIsaRefinement` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64` + `AutoGraph.buildGraphX64`/`Arm64`) and `NativeIsaSim` prove actual `ZellicX86` and LNSym `Arm` instruction-execution refinement across straight-line ALU/multiply/shift/select/masked-load procedures and frameless multi-block scalar loops, parallel moves (`scheduleParallelMoves_correct`), and flag-fused conditional branches.
+   - For graphs with calls, tail transfers, spills or arena effects, `AutoGraph.checkPathX64` and `checkPathArm64` replay one input and a fuel bound against the native image. The path theorems cover live machine locations, isolation of each eight-byte spill from arena bytes, and final memory agreement including guard tails. Both models install descriptors and payloads in the 4 KiB page at `0x12000`. This input-specific check is separate from the input-independent graph proofs used by `--verified`.
    - General operational `.olean` builds (`--allow-partial`, heap-calling multi-block CFGs, `Float` hardware NaN payloads, and Linux `_start` syscalls) are outside the universal end-to-end CIC-to-ISA execution theorem; they are gated by `checkModuleWf`, `checkNativeModuleX64` / `checkNativeModuleArm64` (per-instruction backward liveness non-aliasing, bank/spill bounds, template byte partitions, `observeTable` coverage), and `checkStandaloneElf64Exe` / `checkStandaloneHostElf64` / `checkStandaloneMachO64`, plus bit-exact differential execution across the 9-program `compile_bench`, 10-program `macrobench`, and 24-program `bench_corpus` suites.
 
 ---

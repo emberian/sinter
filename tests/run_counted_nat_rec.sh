@@ -56,12 +56,12 @@ arenas = (word * 8)(ctypes.addressof(heap), size-1, size, 0,
                     ctypes.addressof(work), size-1, size, 0)
 resource.setrlimit(resource.RLIMIT_STACK, (256 * 1024, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
-# Immutable shared list. The scanned tail precedes the raw Nat field.
+# Immutable shared list. Both the tagged Nat and the tail are scanned, in source order.
 for n in [0, 1, 5, 100_000]:
     tail = 1
     for i in range(n):
         off = 128 + 24*i
-        heap[off//8:off//8+3] = [(1 << 56) | (1 << 48) | (1 << 32), tail, i+1]
+        heap[off//8:off//8+3] = [(2 << 48) | (1 << 32), 2*(i+1)+1, tail]
         tail = off
     start = 128 + 24*n
     heap[0], heap[1] = start, size

@@ -80,14 +80,14 @@ private def arrayRoundTrip (name : String) : Option (UInt64 × Nat × Nat) := do
 set_option maxRecDepth 16384 in
 theorem wide_array_witness :
     arrayRoundTrip "UInt64" = some (0xffffffffffffffff,1,1) ∧
-    arrayRoundTrip "Int" = some (0xffffffffffffffff,1,1) ∧
+    arrayRoundTrip "Int" = some (0xffffffffffffffff,0,0) ∧
     arrayRoundTrip "USize" = some (0xffffffffffffffff,1,1) := by decide +kernel
 
 /-- #tooth. Neither a truncated word nor a full-width word in a
     scanned slot without a raw box is acceptable. -/
 theorem tooth_wide_array_layout :
     arrayRoundTrip "UInt64" ≠ some (0x7fffffffffffffff,1,1) ∧
-    arrayRoundTrip "Int" ≠ some (0xffffffffffffffff,0,0) := by decide +kernel
+    arrayRoundTrip "Int" ≠ some (0xffffffffffffffff,1,1) := by decide +kernel
 
 #trjitt_verify_axioms wide_array_witness
 #trjitt_verify_axioms tooth_wide_array_layout
@@ -142,6 +142,39 @@ private def runTerm (e : KExpr) : Option UInt64 := do
   let (body,st) ← (action.run {env := {}}).toOption
   let .scalar n ← evalPureExp 128 st.outFuncs.toList [] [] body | none
   return n
+
+namespace Conversion
+
+private def call (ns op : String) (xs : List KExpr) :=
+  KExpr.mkApps (.const (.mkStr2 ns op) []) (nat :: xs)
+
+private def literal (xs : List Nat) :=
+  call "List" "toArray" [xs.foldr
+    (fun n tl => call "List" "cons" [.lit (.natVal n),tl]) (call "List" "nil" [])]
+
+/-- Run the frontend, generated tail loops and RC elaboration together.
+    Check the concrete dynamic array payload, independent of its address. -/
+private def run (xs : List Nat) : Option ObjPayload := do
+  let fromArray := call "Array" "mk" [call "Array" "toList" [literal xs]]
+  let term := call "List" "toArrayAux" [call "Array" "toList" [fromArray],literal [9]]
+  let action := EraseM.lowerExprCps 96 [] [] term fun a => pure (.ret a)
+  let (body,st) ← (action.run {env := {}}).toOption
+  let entry : AnfFunDecl := { name := "convert", params := [], body }
+  let m := perceusCompileModule ⟨st.outFuncs.toList ++ [entry],st.outFuncs.size⟩
+  let d ← m.funcs[m.entryFunc]?
+  let (.ptr a,h) ← (evalRcExp 128 m.funcs {} {} [] d.body).toOption | none
+  let .live 1 payload := h.getCell a | none
+  return payload
+
+set_option maxRecDepth 32768 in
+/-- #tooth. A boxed list, a reversed traversal, a lost accumulator or
+    a dangling shared result all fail these equalities. -/
+theorem tooth_conversion :
+    run [] = some (.array [.scalar 9]) ∧
+    run [1,2] = some (.array [.scalar 9,.scalar 1,.scalar 2]) := by decide +kernel
+
+#trjitt_verify_axioms tooth_conversion
+end Conversion
 
 private def same (a b : String) := runTerm <|
   KExpr.mkApps (.const (.mkStr2 "String" "decEq") []) [.lit (.strVal a),.lit (.strVal b)]
@@ -214,23 +247,20 @@ namespace ScalarSignature
 
 /-- Every constructor that qualifies through the enum path is present,
     belongs to this inductive, and is emitted as a tagged immediate. -/
-theorem enum_no_payload (env : CompileEnv) (n : KName) (us : List KLevel)
-    (ordinary : ["Nat","UInt8","UInt16","UInt32","UInt64","USize","Int","Float","Bool","Char"].contains
-      n.toString = false)
-    (accept : taggedScalarType env (.const n us) = true) :
+theorem enum_no_payload (env : CompileEnv) (n : KName) (args : List RepTy)
+    (ordinary : TypedCore.taggedPrimitives.contains n.toString = false)
+    (accept : TypedCore.namedRep env n args = .tagged63) :
     ∃ ind, env.findIndType? n = some ind ∧ ind.ctors ≠ [] ∧
       ∀ c ∈ ind.ctors, ∃ cv, env.findCtor? c = some cv ∧ cv.induct = n ∧ cv.numFields = 0 ∧
         isTaggedScalar (tagScalar cv.cidx.toUInt64) = true := by
-  have raw := (Bool.and_eq_true _ _).mp accept |>.2
-  change (_ || (env.findIndType? n).any _) = true at raw
-  have narrow : (!["UInt64","USize","Int","Float"].contains n.toString) = true :=
-    ((Bool.and_eq_true _ _).mp accept).1
-  have primitive : ["Nat","UInt8","UInt16","UInt32","UInt64","USize","Int","Float","Bool","Char"].contains
-      n.toString = false := by
-    simp only [Bool.not_eq_true', Bool.eq_false_iff, List.contains_iff_mem, List.mem_cons,
-      List.not_mem_nil] at narrow ordinary ⊢
-    grind
-  rw [primitive, Bool.false_or] at raw
+  have raw : TypedCore.enumType env n = true := by
+    simp only [TypedCore.namedRep, ordinary, Bool.false_eq_true, ↓reduceIte] at accept
+    split at accept <;> try contradiction
+    split at accept <;> try contradiction
+    split at accept <;> try contradiction
+    split at accept <;> try contradiction
+    split at accept <;> first | assumption | contradiction
+  unfold TypedCore.enumType at raw
   cases hi : env.findIndType? n with
   | none => simp [hi] at raw
   | some ind =>
@@ -266,7 +296,7 @@ private def facts (env : KEnv) (t : KExpr) : Option (Bool × Bool) := do
 
 set_option maxRecDepth 32768 in
 theorem tagged_signatures :
-    ["Nat","UInt8","UInt16","UInt32","Bool","Char"].all
+    ["UInt8","UInt16","UInt32","Bool","Char"].all
       (fun n => facts {} (ty n) == some (true,true)) = true ∧
     facts (colors false 0) (ty "Color") = some (true,true) := by decide +kernel
 
@@ -274,6 +304,8 @@ set_option maxRecDepth 32768 in
 /-- #tooth Neither one nullary constructor nor an incomplete table is
     enough. Reject generic containers, open formals and raw ABI words. -/
 theorem tooth_boxed_signatures :
+    facts {} nat = some (false,false) ∧
+    facts {} (ty "Int") = some (false,false) ∧
     facts {} (.app (ty "List") nat) = some (false,false) ∧
     facts {} (.app (ty "Option") (ty "Boxed")) = some (false,false) ∧
     facts (colors true 0) (ty "Color") = some (false,false) ∧

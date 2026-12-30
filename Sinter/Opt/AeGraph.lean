@@ -143,12 +143,12 @@ theorem uint64_and_assoc (x m1 m2 : UInt64) :
 
 /-! ## 3. Proved Linear-Token-Respecting Kernel Rewrite Validator (`checkAeRewrite`) -/
 
-/-- O(1) kernel-WHNF `SinterSlot` equality test via proved injective 16-byte `(w0, w1)` encoding
+/-- O(1) kernel-WHNF `SinterSlot` equality test via proved injective slab and extension encoding
     (avoids unfolding the 441-branch auto-derived `DecidableEq SinterSlot` proof tree in kernel `whnf`!). -/
 @[inline] def slotEq (a b : SinterSlot) : Bool :=
   let (a0, a1) := SinterSlot.encodeSlot a
   let (b0, b1) := SinterSlot.encodeSlot b
-  a0 == b0 && a1 == b1
+  a0 == b0 && a1 == b1 && a.encodeExt == b.encodeExt
 
 theorem slotEq_iff (a b : SinterSlot) : slotEq a b = true ↔ a = b := by
   constructor
@@ -157,7 +157,7 @@ theorem slotEq_iff (a b : SinterSlot) : slotEq a b = true ↔ a = b := by
     simp only [Bool.and_eq_true, beq_iff_eq] at h
     have ha := SinterSlot.decodeSlot_encodeSlot a
     have hb := SinterSlot.decodeSlot_encodeSlot b
-    rw [h.1, h.2, hb] at ha
+    rw [h.1.1, h.1.2, h.2, hb] at ha
     injection ha with hba
     exact hba.symm
   · rintro rfl
@@ -270,6 +270,11 @@ def substCanonOperands (c : CanonMap) : SinterSlot → SinterSlot
   | .sliceLoad w z d vid idx tok disp => .sliceLoad w z d vid (canonReg c idx) tok disp
   | .sliceStore w tOut vid idx val tIn disp =>
     .sliceStore w tOut vid (canonReg c idx) (canonReg c val) tIn disp
+  | .atomicLoad64 d t o v i k b => .atomicLoad64 d t o v (canonReg c i) k b
+  | .atomicStore64 t o v i x k b => .atomicStore64 t o v (canonReg c i) (canonReg c x) k b
+  | .atomicCas64 d t o v i x y k b => .atomicCas64 d t o v (canonReg c i) (canonReg c x) (canonReg c y) k b
+  | .atomicRmw64 op d t o v i x k b => .atomicRmw64 op d t o v (canonReg c i) (canonReg c x) k b
+  | .atomicFence t o k => .atomicFence t o k
   | .atomicOr64 out vid val t => .atomicOr64 out vid (canonReg c val) t
   | .viewLen d vid tok => .viewLen d vid tok
   | .observePt id tok => .observePt id tok
@@ -282,6 +287,7 @@ def substCanonOperands (c : CanonMap) : SinterSlot → SinterSlot
   | .shapeLoad d obj gr tok sidx => .shapeLoad d (canonReg c obj) gr tok sidx
   | .shapeStore tOut obj val gr tIn sidx => .shapeStore tOut (canonReg c obj) (canonReg c val) gr tIn sidx
   | .br tgt aOff aCnt tIn => .br tgt aOff aCnt tIn
+  | .brTable r o n d t => .brTable (canonReg c r) o n d t
   | .brCond cond tb tO tC fb fO fC tIn => .brCond (canonReg c cond) tb tO tC fb fO fC tIn
   | .tailCall cid aOff aCnt tIn => .tailCall cid aOff aCnt tIn
   | .ret ty v tIn => .ret ty (canonReg c v) tIn
@@ -419,7 +425,7 @@ private def encodeOpsSlab (slots : List SinterSlot) : ByteArray :=
 /-- Compute verified strict forward dominator parents (`domParent[bi] = some d` implies `d < bi` and
     every CFG path from block `0` to `bi` passes through `d`) plus unique single-predecessor forward
     edges from pre-decoded `bSlices` (`0` `getSlot?` calls!). -/
-def computeDomInfoFromSlices (nb : Nat) (bSlices : Array (List SinterSlot)) : DomInfo :=
+def computeDomInfoFromSlices (fn : SinterFunc) (nb : Nat) (bSlices : Array (List SinterSlot)) : DomInfo :=
   let inEdges : Array (List (Nat × UInt16 × UInt8)) :=
     (List.range nb).foldl (init := Array.replicate nb []) fun acc bi =>
       match bSlices[bi]!.getLast? with
@@ -427,6 +433,9 @@ def computeDomInfoFromSlices (nb : Nat) (bSlices : Array (List SinterSlot)) : Do
         if tgt.toNat < nb then
           acc.set! tgt.toNat ((bi, aOff, aCnt) :: acc[tgt.toNat]!)
         else acc
+      | some (.brTable _ off n d _) =>
+        (fn.tableEdges off n d).foldl (init := acc) fun a i =>
+          if i < nb then a.set! i ((bi, 0, 0) :: a[i]!) else a
       | some (.brCond _ tb tOff tCnt fb fOff fCnt _) =>
         let acc1 := if tb.toNat < nb then
           acc.set! tb.toNat ((bi, tOff, tCnt) :: acc[tb.toNat]!)
@@ -464,7 +473,7 @@ def computeDomInfoFromSlices (nb : Nat) (bSlices : Array (List SinterSlot)) : Do
 
 def computeDomInfo (fn : SinterFunc) : DomInfo :=
   match splitBlockSlices fn with
-  | some bSlices => computeDomInfoFromSlices fn.blocks.size bSlices
+  | some bSlices => computeDomInfoFromSlices fn fn.blocks.size bSlices
   | none =>
     let nb := fn.blocks.size
     { allPreds := Array.replicate nb [], domParent := Array.replicate nb none,
@@ -528,6 +537,11 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
   -- Hard token invariant: any stateful / token-bearing op MUST have identical token wires!
   let nextTok? : Option VReg :=
     match srcS, optS with
+    | .atomicLoad64 _ tOut1 _ _ _ tIn1 _, .atomicLoad64 _ tOut2 _ _ _ tIn2 _
+    | .atomicStore64 tOut1 _ _ _ _ tIn1 _, .atomicStore64 tOut2 _ _ _ _ tIn2 _
+    | .atomicCas64 _ tOut1 _ _ _ _ _ tIn1 _, .atomicCas64 _ tOut2 _ _ _ _ _ tIn2 _
+    | .atomicRmw64 _ _ tOut1 _ _ _ _ tIn1 _, .atomicRmw64 _ _ tOut2 _ _ _ _ tIn2 _
+    | .atomicFence tOut1 _ tIn1, .atomicFence tOut2 _ tIn2
     | .atomicOr64 tOut1 _ _ tIn1, .atomicOr64 tOut2 _ _ tIn2
     | .sliceStore _ tOut1 _ _ _ tIn1 _, .sliceStore _ tOut2 _ _ _ tIn2 _ =>
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
@@ -535,6 +549,11 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
     | .shapeStore tOut1 _ _ _ tIn1 _, .shapeStore tOut2 _ _ _ tIn2 _ =>
       if tIn1 == curTok && tIn2 == curTok && tOut1 == tOut2 then some tOut1 else none
+    | .atomicLoad64 .., _ | _, .atomicLoad64 ..
+    | .atomicStore64 .., _ | _, .atomicStore64 ..
+    | .atomicCas64 .., _ | _, .atomicCas64 ..
+    | .atomicRmw64 .., _ | _, .atomicRmw64 ..
+    | .atomicFence .., _ | _, .atomicFence ..
     | .atomicOr64 .., _ | _, .atomicOr64 ..
     | .sliceStore .., _ | _, .sliceStore ..
     | .call .., _ | _, .call ..
@@ -754,7 +773,7 @@ private def checkAeFuncWith (scalarHi isEntry : Bool) (srcFn optFn : SinterFunc)
   else
     match splitBlockSlices srcFn, splitBlockSlices optFn with
     | some srcSlices, some optSlices =>
-      let dom := computeDomInfoFromSlices srcFn.blocks.size srcSlices
+      let dom := computeDomInfoFromSlices srcFn srcFn.blocks.size srcSlices
       let allSteps := ft.steps.toList
       checkAeBlocksAux srcFn optFn optSlices dom scalarHi isEntry allSteps
         0 srcFn.blocks.toList srcSlices.toList optSlices.toList 0 allSteps Array.empty Array.empty
@@ -805,6 +824,11 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     let norm := substCanonOperands canon raw
     let nextTok : VReg :=
       match raw with
+      | .atomicLoad64 _ tOut ..
+      | .atomicStore64 tOut ..
+      | .atomicCas64 _ tOut ..
+      | .atomicRmw64 _ _ tOut ..
+      | .atomicFence tOut ..
       | .sliceStore _ tOut .. | .atomicOr64 tOut .. | .call _ _ tOut .. | .shapeStore tOut .. => tOut
       | _ => curTok
     -- 1. Try constant folding on pure binary ALU / aluImm (requires `regsHi[d] == 0`)
@@ -973,7 +997,8 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
             | _ => canon
           let hiNext := hiState.stepSlot scalarHi norm
           let pureSeen' := if isPureValueSlot norm then (pc, norm) :: pureSeen else pureSeen
-          let loadSeen' := match norm with | .sliceLoad .. => (pc, norm) :: loadSeen | _ => loadSeen
+          let loadSeen' := if nextTok != curTok then [] else
+            match norm with | .sliceLoad .. => (pc, norm) :: loadSeen | _ => loadSeen
           optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts' masks' hiNext
             pureSeen' loadSeen' (norm :: slAcc) (.id :: stAcc)
 
@@ -981,11 +1006,11 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     constant folding, algebraic/bitmask simplification (guarding `regsHi` upper-lane zero invariants),
     redundant power-of-two mask coalescing, and linear-token-scoped load GVN. -/
 def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
-  let (newSlab, newSteps) :=
+  let (newSlab, opExt, newSteps) :=
     match splitBlockSlices fn with
-    | none => (fn.opsSlab, Array.replicate fn.numOps.toNat .id)
+    | none => (fn.opsSlab, fn.opExt, Array.replicate fn.numOps.toNat .id)
     | some bSlices =>
-      let dom := computeDomInfoFromSlices fn.blocks.size bSlices
+      let dom := computeDomInfoFromSlices fn fn.blocks.size bSlices
       let (_, _, outSlotsRev, outStepsRev) := (List.range fn.blocks.size).foldl
         (init := ((Array.empty : Array (ConstMap × MaskMap)), (Array.empty : Array (CanonMap × PureSeen)),
                   ([] : List SinterSlot), ([] : List AeSlotStep)))
@@ -1001,8 +1026,8 @@ def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc 
           let pureEnd := seenEnd.filter fun (_, sl) =>
             match sl with | .alu .. | .aluImm .. => true | _ => false
           (exitStates.push (constsEnd, masksEnd), available.push (canonEnd, pureEnd), slBlk, stBlk)
-      (encodeOpsSlab outSlotsRev.reverse, outStepsRev.reverse.toArray)
-  ({ fn with opsSlab := newSlab }, { steps := newSteps })
+      (encodeOpsSlab outSlotsRev.reverse, SinterSlot.extensions outSlotsRev.reverse.toArray, outStepsRev.reverse.toArray)
+  ({ fn with opsSlab := newSlab, opExt }, { steps := newSteps })
 
 def optimizeFuncAe (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
   let noCallOrHi := match fn.decodeAllSlots with

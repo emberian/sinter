@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Cert.CfgCore
+import Sinter.Cert.CfgX86
 
 /-! # Validation against Arm's fetch, decode and instruction semantics -/
 set_option autoImplicit false
@@ -7,6 +7,24 @@ set_option maxHeartbeats 4000000
 set_option maxRecDepth 8192
 namespace Sinter.Cert.Cfg.A
 open Sinter.Ir Sinter.Backend Compositional ZellicX86
+
+/-- The prologue copies the adjusted SP to X29. This is precisely the
+    address used by the backend for a scalar spill, also during calls. -/
+def spillAddress (fp : Addr) (slot : UInt16) :=
+  fp + BitVec.ofNat 64 (Arm64.spillByteOff slot)
+
+theorem spill_arena_isolation {fp : Addr} {slot : UInt16} {v : ArenaView}
+    (h : Isolated (spillAddress fp slot) v) (mem : _root_.Memory)
+    (x : UInt64) (disp : UInt32) (val : BitVec 64) :
+    let a := maskedAddress v x disp
+    let b := spillAddress fp slot
+    (mem.write_bytes 8 b val).read_bytes 8 a = mem.read_bytes 8 a ∧
+      (mem.write_bytes 8 a val).read_bytes 8 b = mem.read_bytes 8 b := by
+  obtain ⟨bound,sep⟩ := h.masked x disp .w64
+  exact ⟨mem_read_write_disjoint mem 8 8 _ _ _ (by decide) (by decide) h.stack bound sep,
+    mem_read_write_disjoint mem 8 8 _ _ _ (by decide) (by decide) bound h.stack sep.symm⟩
+
+#trjitt_verify_axioms spill_arena_isolation
 
 def name (i : Reg) := BitVec.ofNat 5 i.val
 
@@ -46,7 +64,8 @@ def get (s : ArmState) (j : Reg) := r (.GPR (name j)) s
 def file (s : ArmState) : File := fun j => UInt64.ofBitVec (get s j)
 
 inductive Bin where
-  | add | sub | and | or | xor
+  | add | sub | and | or | xor | mul | shl | lshr | ashr
+  | add32 | sub32 | and32 | or32 | xor32 | mul32 | shl32 | lshr32 | ashr32
 
 def Bin.op : Bin → AluOp
   | .add => .add64
@@ -54,6 +73,19 @@ def Bin.op : Bin → AluOp
   | .and => .and64
   | .or => .or64
   | .xor => .xor64
+  | .mul => .mul64
+  | .shl => .shl64
+  | .lshr => .lshr64
+  | .ashr => .ashr64
+  | .add32 => .add32
+  | .sub32 => .sub32
+  | .and32 => .and32
+  | .or32 => .or32
+  | .xor32 => .xor32
+  | .mul32 => .mul32
+  | .shl32 => .shl32
+  | .lshr32 => .lshr32
+  | .ashr32 => .ashr32
 
 inductive Data where
   | mov (a : Reg)
@@ -61,15 +93,21 @@ inductive Data where
   | imm (sub : Bool) (a : Reg) (k : BitVec 12)
   | bin (op : Bin) (a b : Reg)
 
-def logic (k : BitVec 2) (d : Reg) (a : BitVec 5) (b : Reg) : ArmInst :=
+def logic (k : BitVec 2) (d : Reg) (a : BitVec 5) (b : Reg) (sf : BitVec 1 := 1) : ArmInst :=
   .DPR (.Logical_shifted_reg {
-    sf := 1, opc := k, shift := 0, N := 0,
+    sf, opc := k, shift := 0, N := 0,
     Rm := name b, imm6 := 0, Rn := a, Rd := name d})
 
-def arith (sub : Bool) (d a b : Reg) : ArmInst :=
+def arith (sub : Bool) (d a b : Reg) (sf : BitVec 1 := 1) : ArmInst :=
   .DPR (.Add_sub_shifted_reg {
-    sf := 1, op := if sub then 1 else 0, S := 0,
+    sf, op := if sub then 1 else 0, S := 0,
     shift := 0, Rm := name b, imm6 := 0, Rn := name a, Rd := name d})
+
+def product (sf : BitVec 1) (d a b : Reg) : ArmInst :=
+  .DPR (.Data_processing_three_source {sf, op54 := 0, op31 := 0, Rm := name b, o0 := 0, Ra := 31, Rn := name a, Rd := name d})
+
+def shift (sf : BitVec 1) (opcode : BitVec 6) (d a b : Reg) : ArmInst :=
+  .DPR (.Data_processing_two_source {sf, S := 0, Rm := name b, opcode, Rn := name a, Rd := name d})
 
 def Data.inst (d : Reg) : Data → ArmInst
   | .mov a => logic 1 d 31 a
@@ -83,6 +121,19 @@ def Data.inst (d : Reg) : Data → ArmInst
     | .and => logic 0 d (name a) b
     | .or => logic 1 d (name a) b
     | .xor => logic 2 d (name a) b
+    | .mul => product 1 d a b
+    | .shl => shift 1 8 d a b
+    | .lshr => shift 1 9 d a b
+    | .ashr => shift 1 10 d a b
+    | .add32 => arith false d a b 0
+    | .sub32 => arith true d a b 0
+    | .and32 => logic 0 d (name a) b 0
+    | .or32 => logic 1 d (name a) b 0
+    | .xor32 => logic 2 d (name a) b 0
+    | .mul32 => product 0 d a b
+    | .shl32 => shift 0 8 d a b
+    | .lshr32 => shift 0 9 d a b
+    | .ashr32 => shift 0 10 d a b
 
 def lit16 (x : BitVec 16) : UInt64 := UInt64.ofBitVec (BitVec.partInstall 0 16 x (BitVec.zero 64))
 def lit12 (x : BitVec 12) : UInt64 := UInt64.ofBitVec (0#52 ++ x)
@@ -104,6 +155,19 @@ def Data.value (s : ArmState) : Data → BitVec 64
     | .and => get s a &&& get s b
     | .or => get s a ||| get s b
     | .xor => get s a ^^^ get s b
+    | .mul => get s a * get s b
+    | .shl => get s a <<< ((get s b).toNat % 64)
+    | .lshr => get s a >>> ((get s b).toNat % 64)
+    | .ashr => (get s a).sshiftRight ((get s b).toNat % 64)
+    | .add32 => (((get s a).setWidth 32 + (get s b).setWidth 32).setWidth 64)
+    | .sub32 => (((get s a).setWidth 32 - (get s b).setWidth 32).setWidth 64)
+    | .and32 => (((get s a).setWidth 32 &&& (get s b).setWidth 32).setWidth 64)
+    | .or32 => (((get s a).setWidth 32 ||| (get s b).setWidth 32).setWidth 64)
+    | .xor32 => (((get s a).setWidth 32 ^^^ (get s b).setWidth 32).setWidth 64)
+    | .mul32 => (((get s a).setWidth 32 * (get s b).setWidth 32).setWidth 64)
+    | .shl32 => (((get s a).setWidth 32 <<< ((get s b).toNat % 32)).setWidth 64)
+    | .lshr32 => (((get s a).setWidth 32 >>> ((get s b).toNat % 32)).setWidth 64)
+    | .ashr32 => (((get s a).setWidth 32).sshiftRight ((get s b).toNat % 32)).setWidth 64
 
 theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {i : Data}
     (h : Holds ρ x (file s)) (eq : i.term x = some e) :
@@ -120,13 +184,29 @@ theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {i : Data}
     obtain ⟨z,hz,y,hy,he⟩ := eq
     cases he
     rw [Term.val,← h _ _ hz,← h _ _ hy]
-    cases op <;> rfl
+    cases op <;> first
+      | rfl
+      | exact X.shift_sound true (file s a) (file s b)
+      | exact X.shift_sound false (file s a) (file s b)
+      | exact X.sar_sound (file s a) (file s b)
+      | exact X.shift32_sound .shl (file s a) (file s b)
+      | exact X.shift32_sound .shr (file s a) (file s b)
+      | exact X.shift32_sound .sar (file s a) (file s b)
 
 private theorem gpr_write (s : ArmState) (i j : BitVec 5) (v : BitVec 64) :
     r (.GPR i) (w (.GPR j) v s) = if i = j then v else r (.GPR i) s := by
   split
   · subst i; exact r_of_w_same
   · exact r_of_w_different (by simp [*])
+
+private theorem count64 (b : BitVec 64) : (b.toInt % 64).toNat = b.toNat % 64 := by
+  rw [BitVec.toInt]
+  split <;> omega
+
+private theorem count32 (n : Nat) :
+    (((n : Int).bmod 4294967296 % 32) % 64).toNat = n % 32 := by
+  simp only [Int.bmod]
+  split <;> omega
 
 theorem Data.run (s : ArmState) (d : Reg) (i : Data) :
     let t := exec_inst (i.inst d) s
@@ -136,11 +216,11 @@ theorem Data.run (s : ArmState) (d : Reg) (i : Data) :
   case' imm sub a k => cases sub
   case' bin op a b => cases op
   all_goals
-    simp [Data.inst, Data.value, get, arith, logic, lit16, lit12, exec_inst, state_simp_rules,
-      minimal_theory, bitvec_rules, gpr_write, name_ne] <;> try (intros; rfl)
-
-  intro j
-  split <;> simp [BitVec.partInstall,BitVec.zero] <;> try rfl
+    simp [Data.inst, Data.value, get, arith, logic, product, shift, count64, count32, lit16, lit12, exec_inst, state_simp_rules,
+      minimal_theory, bitvec_rules, gpr_write, name_ne]
+  case li =>
+    intro j
+    split <;> simp [BitVec.partInstall,BitVec.zero] <;> try rfl
 
 inductive Ins where
   | set (d : Reg) (i : Data)

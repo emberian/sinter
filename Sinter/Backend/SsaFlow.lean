@@ -18,6 +18,10 @@ def slotUses (fn : SinterFunc) (s : SinterSlot) : List VReg :=
   | .sliceLoad _ _ _ _ idx _ _ => [idx]
   | .sliceStore _ _ _ idx valReg _ _ => [idx, valReg]
   | .atomicOr64 _ _ val _ => [val]
+  | .atomicLoad64 _ _ _ _ i .. => [i]
+  | .atomicStore64 _ _ _ i x .. | .atomicRmw64 _ _ _ _ _ i x .. => [i,x]
+  | .atomicCas64 _ _ _ _ i x y .. => [i,x,y]
+  | .atomicFence .. => []
   | .call _ _ _ _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
   | .fpSimd _ _ s1 s2 s3 _ =>
     [s1] ++ (if s2 == noReg then [] else [s2]) ++ (if s3 == noReg then [] else [s3])
@@ -25,6 +29,7 @@ def slotUses (fn : SinterFunc) (s : SinterSlot) : List VReg :=
   | .shapeLoad _ obj _ _ _ => [obj]
   | .shapeStore _ obj valReg _ _ _ => [obj, valReg]
   | .br _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
+  | .brTable r .. => [r]
   | .brCond cond _ tOff tCnt _ fOff fCnt _ =>
     [cond] ++ (fn.getArgs tOff tCnt).getD [] ++ (fn.getArgs fOff fCnt).getD []
   | .tailCall _ aOff aCnt _ => (fn.getArgs aOff aCnt).getD []
@@ -36,10 +41,12 @@ def slotDefs (s : SinterSlot) : List VReg :=
   | .const64 _ d _ | .mov _ d _ | .alu _ d _ _ | .aluImm _ d _ _
   | .cmp _ _ d _ _ | .select _ d _ _ _ | .sliceLoad _ _ d _ _ _ _
   | .viewLen d _ _ | .call _ d _ _ _ _ _ | .fpSimd _ d _ _ _ _
+  | .atomicLoad64 d .. | .atomicCas64 d .. | .atomicRmw64 _ d ..
   | .shapeLoad d _ _ _ _ => [d]
   | .wide _ dLo dHi _ _ _ => [dLo, dHi]
+  | .atomicStore64 .. | .atomicFence ..
   | .sliceStore .. | .atomicOr64 .. | .observePt .. | .shapeGuard .. | .shapeStore ..
-  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => []
+  | .br .. | .brCond .. | .brTable .. | .tailCall .. | .ret .. | .trap .. => []
 
 namespace TreeScan
 
@@ -56,9 +63,10 @@ structure Flow where
   used : Array Bool
   partners : LiveSets
 
-def successors (nb : Nat) (body : List SinterSlot) : List Nat :=
+def successors (fn : SinterFunc) (nb : Nat) (body : List SinterSlot) : List Nat :=
   let edges := match body.getLast? with
     | some (.br t ..) => [t.toNat]
+    | some (.brTable _ o n d _) => fn.tableEdges o n d
     | some (.brCond _ t _ _ f ..) => if t == f then [t.toNat] else [t.toNat,f.toNat]
     | _ => []
   edges.filter (· < nb)
@@ -101,7 +109,7 @@ def analyzeWithSlices (fn : SinterFunc) (bodies : Array (List SinterSlot)) : Flo
   let mut pred : Array (List Nat) := Array.replicate nb []
   let mut succ := #[]
   for b in List.range nb do
-    let es := successors nb bodies[b]!
+    let es := successors fn nb bodies[b]!
     succ := succ.push es
     for t in es do pred := pred.set! t (b :: pred[t]!)
     for r in params[b]! do

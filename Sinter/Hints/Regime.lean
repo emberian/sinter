@@ -638,6 +638,7 @@ theorem cold_changes_placement :
     inspect 1 [2] == some (.physGpr 0,[(5,[0])]) &&
     inspect 10 [2] == some (.physGpr 4,[(5,[4])]) := by decide +kernel
 
+set_option maxRecDepth 32768 in
 /-- #tooth A one-register pool forces the first spill. An out-of-range
 cold hint names the missing block. -/
 theorem tooth_spill :
@@ -645,7 +646,11 @@ theorem tooth_spill :
     checkMaxSpillsContract guarded 0 (linearScanAlloc guarded 1) =
       .error ⟨"guarded",.reg 0,.spill 0 (.spill 0)⟩ ∧
     allocate guarded [3] 10 = .error ⟨"guarded",.block 3,.invalidColdBlock 3⟩ :=
-  ⟨rfl,rfl,rfl⟩
+  by
+    refine ⟨rfl,?_,rfl⟩
+    have first : (spills (linearScanAlloc guarded 1))[0]? = some (0,.spill 0) := by decide +kernel
+    rw [checkMaxSpillsContract,first]
+    rfl
 
 /-- #tooth Scalar and SIMD slots have independent number spaces.
 A forged smaller frame count cannot hide a named SIMD spill. -/

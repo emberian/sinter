@@ -135,6 +135,27 @@ theorem readOther {a b : Addr} {mem : ZellicX86.Memory} (ha : Private mem) (hne 
   exact untouched ha _ _ _ fun j hj =>
     hne i (List.mem_range.mp hi) j (by simpa [ZellicX86.toBytesLE] using hj)
 
+/-- A write to RBP minus the backend displacement preserves every masked
+    arena word. Conversely, an arena write preserves the saved spill. -/
+theorem spill_arena_isolation {bp : Addr} {slot : UInt16} {v : Sinter.Ir.ArenaView}
+    (h : Isolated (address bp slot) v) {mem : ZellicX86.Memory} (priv : Private mem)
+    (x : UInt64) (disp : UInt32) (val : BitVec 64) :
+    let a := maskedAddress v x disp
+    let b := address bp slot
+    word (writeBytes mem b (toBytesLE val 8)) a = word mem a ∧
+      word (writeBytes mem a (toBytesLE val 8)) b = word mem b := by
+  obtain ⟨bound,sep⟩ := h.masked x disp .w64
+  change (maskedAddress v x disp).toNat + 8 ≤ 2^64 at bound
+  change _ ∨ (maskedAddress v x disp).toNat + 8 ≤ _ at sep
+  have stack := h.stack
+  have disj : Apart (address bp slot) (maskedAddress v x disp) := by
+    intro i hi j hj eq
+    have num := congrArg BitVec.toNat eq
+    simp only [Addr.add,BitVec.toNat_add,BitVec.toNat_ofNat] at num
+    omega
+  exact ⟨readOther priv disj _,readOther priv (fun i hi j hj => (disj j hj i hi).symm) _⟩
+
+#trjitt_verify_axioms spill_arena_isolation
 #trjitt_verify_axioms load
 #trjitt_verify_axioms store
 #trjitt_verify_axioms spill_disjoint

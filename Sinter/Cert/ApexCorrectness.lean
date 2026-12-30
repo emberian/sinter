@@ -138,8 +138,8 @@ private theorem replaySound {env : KEnv} (ok : env.csimpRules.all (replayRewrite
     exact ⟨ty, body, eq, hd, ht⟩
   · cases good
 
-/-- `compileKernelToAnf` specializes, unboxes and lifts monoid workers, packs overflow
-    arguments and runs `perceusCompileModule`. Use its actual pair once. -/
+/-- `compileKernelToAnf` specializes, unboxes and lifts monoid workers,
+    then runs `perceusCompileModule`. Use its actual pair once. -/
 def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
     Except String CertifiedDualIsaArtifact :=
   match decodeKEnvBin kenvSlab with
@@ -226,7 +226,9 @@ def dictionaryEliminated (a : CertifiedDualIsaArtifact) : Bool :=
     match eraseCone a.kenv apexEntry rules with
     | .error _ => false
     | .ok p =>
-      decide (Perceus.Specialize.count (erasedAnf p) = ⟨1,1,1,0⟩) &&
+      -- Projection normalization exposes the saturated method during
+      -- erasure. Only its direct call remains for specialization to fold.
+      decide (Perceus.Specialize.count (erasedAnf p) = ⟨0,0,0,1⟩) &&
       decide (Perceus.Specialize.count a.optimized = ⟨0,0,0,0⟩)
 
 private def foldedReturn (rc : AnfModule) : Bool :=
@@ -288,7 +290,7 @@ private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
     (he : compileKernelToAnf env entry = .ok (opt, rc)) :
     ∃ rules p, verifyAllCsimps env = .ok rules ∧ eraseCone env entry rules = .ok p ∧
       opt = (Frontend.Specialize.compileAnf (erasedAnf p)).1 ∧
-      rc = perceusCompileModule (packOverflowArityModule opt) := by
+      rc = perceusCompileModule opt := by
   change (do
     let rules ← verifyAllCsimps env
     let (i, st) ← eraseCone env entry rules
@@ -357,7 +359,7 @@ private theorem slackOfWf {m : SinterModule} (hw : checkModuleWf m = true) :
     ∀ f ∈ m.funcs.toList, checkObserveBounded f = true := by
   intro f hf
   have ok := List.all_eq_true.mp (Bool.and_eq_true _ _ |>.mp hw).2 f hf
-  unfold checkFuncWf at ok
+  unfold checkFuncWf checkFuncSlices at ok
   unfold checkObserveBounded
   cases hb : f.blockSlices with
   | none => simp [hb] at ok
@@ -382,6 +384,7 @@ private theorem elfAuditOfCheck (exports : List Elf64Host.ElfExport) (code : Byt
   have hd := Elf64Host.writeHostElf64So_type_machine exports code ByteArray.empty
   refine ⟨hd.1, hd.2.1, ?_⟩
   unfold Elf64Host.checkStandaloneHostElf64 at ok
+  rw [← Elf64Host.rdByte_direct] at ok
   dsimp only at ok ⊢
   split at ok
   · cases ok
@@ -449,7 +452,7 @@ def PipelineSound (bin : ByteArray) (entry : KName) (a : CertifiedDualIsaArtifac
   RewritesVerified a.kenv ∧
   (∃ rules p, verifyAllCsimps a.kenv = .ok rules ∧ eraseCone a.kenv entry rules = .ok p ∧
     a.optimized = (Frontend.Specialize.compileAnf (erasedAnf p)).1 ∧
-    a.rc = perceusCompileModule (packOverflowArityModule a.optimized) ∧
+    a.rc = perceusCompileModule a.optimized ∧
     (∀ xs v, (∃ f, evalPureModule f (erasedAnf p) xs = some v) ↔
              (∃ g, evalPureModule g a.optimized xs = some v)) ∧
     ScalarRun (erasedAnf p) a.optimized a.rc a.ir) ∧
@@ -854,7 +857,7 @@ set_option maxRecDepth 65536 in
 theorem tooth_emitted_memory_mask :
     (match trace.ops.head? with
      | some slot =>
-       let code := X64.emitBodySlot trace.fn (linearScanAlloc trace.fn 10) #[0, 0] 0 slot
+       let code := (X64.emitBodySlot trace.fn (linearScanAlloc trace.fn 10) #[0, 0] 0 slot).view
        (List.range code.length).any fun i =>
          (code.drop i).take 4 == [0x49, 0x23, 0x47, 0x08] &&
          (List.range 4).all fun j =>
@@ -1111,8 +1114,8 @@ theorem ready : RoundTrip program start key x arm := by
   refine ⟨?_, ?_, rfl, rfl, ?_, ?_⟩
   · unfold Hop.atTable; decide +kernel
   · unfold Hop.atTable; decide +kernel
-  · exact ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, rfl, rfl⟩
-  · exact ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, rfl, rfl⟩
+  · exact ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide +kernel, rfl⟩
+  · exact ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide +kernel, rfl⟩
 
 end MigrationExample
 
@@ -1140,7 +1143,7 @@ theorem apex_roundtrip_inhabited :
     (match runSteps 8 program (arm.dest key) with
      | some (.returned v _ snaps) => v == 91 && snaps.map (·.obsId) == [7,8]
      | _ => false) = true :=
-  ⟨apex_dual_isa_observe_roundtrip _ _ _ _ _ _ ready, rfl, rfl, by decide, rfl, rfl⟩
+  ⟨apex_dual_isa_observe_roundtrip _ _ _ _ _ _ ready, rfl, rfl, by decide +kernel, rfl, by decide +kernel⟩
 
 #trjitt_verify_axioms apex_roundtrip_inhabited
 
@@ -1420,7 +1423,7 @@ theorem apex_multivat_frame_inhabited :
       | _ => false) = true ∧
     (frame.tape frame.result).size = 2 ∧ frame.pixel frame.result 0 = some 0xff112233 := by
   have proof := apex_multivat_1khz_capability_fork_teleport_and_chrome_integrity _ ready
-  exact ⟨ready, proof, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+  exact ⟨ready, proof, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide +kernel, rfl,
     (proof.chrome 0 (by decide) (by decide)).1⟩
 
 #trjitt_verify_axioms apex_multivat_frame_inhabited

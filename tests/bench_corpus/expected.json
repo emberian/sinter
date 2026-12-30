@@ -22,5 +22,6 @@
   "slop_list_concat": {"41": "0a6054dcd78225ef", "1500": "694ca2b1d848c2e7"},
   "slop_multi_pass_list": {"113": "65db6a73019e2a01", "200000": "a6833be3017126d8"},
   "slop_option_chain": {"127": "c4225231ca7433a5", "250000": "535eab274a3ee7c2"},
-  "slop_non_tail_tree": {"7": "027888390837129a", "17": "68fe13640fdef997"}
+  "slop_non_tail_tree": {"7": "027888390837129a", "17": "68fe13640fdef997"},
+  "typed_frontend": {"7": "bff0000000000037", "131071": "bff000000006001f"}
 }

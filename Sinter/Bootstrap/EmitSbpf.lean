@@ -48,6 +48,7 @@ private def fmtSinterFunc (fn : SinterFunc) : String :=
   ", arity := " ++ toString fn.arity.toNat ++
   ", retTy := " ++ fmtValTy fn.retTy ++
   ", numOps := " ++ toString fn.numOps.toNat ++
+  ", opExt := " ++ reprStr fn.opExt ++
   ", opsSlab := " ++ fmtByteArray fn.opsSlab ++
   ", argsSlab := " ++ fmtByteArray fn.argsSlab ++
   ", blocks := " ++ blks ++

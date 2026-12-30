@@ -16,6 +16,7 @@ inductive Expr where
   | lit (w : UInt64)
   | prim (op : AnfPrimOp) (x y : Expr)
   | cond (c t f : Expr)
+  | count (seed n : Expr)
   deriving Repr, DecidableEq
 
 abbrev Args := List UInt64
@@ -24,6 +25,7 @@ def Expr.eval (a : Args) : Expr → UInt64
   | .arg i => a[i]?.getD 0
   | .lit n => n
   | .prim op x y => evalAnfPrim op (x.eval a) (y.eval a)
+  | .count seed n => seed.eval a + n.eval a
   | .cond c t f => if c.eval a != 0 then t.eval a else f.eval a
 
 def binary (op : AnfPrimOp) (x y : Expr) : Expr :=
@@ -329,6 +331,7 @@ def Expr.lift : Expr → Expr
   | .arg i => .arg (i+2)
   | .lit n => .lit n
   | .prim op u v => .prim op u.lift v.lift
+  | .count seed n => .count seed.lift n.lift
   | .cond c t f => .cond c.lift t.lift f.lift
 
 theorem Expr.lift_eval (e : Expr) (i z : UInt64) (a : Args) :
@@ -412,7 +415,7 @@ def summarize (ds : Table) (go : Visit) (s : Env) (args : LoopArgs) : Option Val
   let .scalar seed ← atom s args.seed | none
   let .scalar _ ← atom s args.index | none
   match ← stepExpr ds go f with
-  | .prim .add (.arg 1) (.lit 1) => return .scalar (binary .add seed n)
+  | .prim .add (.arg 1) (.lit 1) => return .scalar (.count seed n)
   | _ => none
 
 theorem summarize_ok {ds : Table} {go : Visit} (ih : Correct ds go)
@@ -443,7 +446,7 @@ theorem summarize_ok {ds : Table} {go : Visit} (ih : Correct ds go)
   have h3 := atom_val a s r.index
   simp only [hn,hf,hz,hi,Option.map_some,Value.val,List.map_nil] at h0 h1 h2 h3
   rw [ScalarIter.start_eq h0 h1 h2 h3] at ev
-  rw [Value.val,eval_binary]
+  rw [Value.val,Expr.eval]
   exact (ScalarIter.sum (stepExpr_ok ih a he) ev).symm
 
 def visit (ds : Table) : Nat → Visit

@@ -113,3 +113,12 @@ The JSON and expression parsers target their generated input grammars.
 The expression simplifier uses canonical IDs and local rewrites without
 global saturation. Inputs and digests are deterministic. Review changed
 reference results before updating the corresponding regression answers.
+
+## Typed frontend regression
+
+Run `python3 tests/bench_corpus/run_corpus.py typed_frontend` separately
+from the 24 timed workloads. A user-defined class and monad pass a negative
+Float bit pattern and a high-bit UInt64 through polymorphic fields and a
+capturing callback. The digest is `0xbff0000000000000 + 3*n + 34`. The
+class contributes 17, the shifted high bit contributes 1, the salt adds 5,
+and three pure calls and two binds contribute 11 ticks.

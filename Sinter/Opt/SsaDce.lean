@@ -27,49 +27,70 @@ def removable : SinterSlot → Option VReg
 def inputs (f : SinterFunc) : SinterSlot → List VReg
   | .const64 .. | .viewLen .. | .observePt .. | .trap .. => []
   | .mov _ _ x | .aluImm _ _ x _ | .sliceLoad _ _ _ _ x .. | .ret _ x _
-  | .atomicOr64 _ _ x _ => [x]
+  | .atomicOr64 _ _ x _ | .atomicLoad64 _ _ _ _ x .. => [x]
+  | .atomicStore64 _ _ _ x y .. | .atomicRmw64 _ _ _ _ _ x y .. => [x,y]
+  | .atomicCas64 _ _ _ _ i x y .. => [i,x,y]
+  | .atomicFence .. => []
   | .alu _ _ x y | .cmp _ _ _ x y | .sliceStore _ _ _ x y .. => [x,y]
   | .wide _ _ _ x y z | .fpSimd _ _ x y z _ | .select _ _ x y z => [x,y,z]
   | .br _ o n _ | .tailCall _ o n _ | .call _ _ _ _ o n _ => (f.getArgs o n).getD []
   | .brCond x _ o n _ p k _ => x :: ((f.getArgs o n).getD [] ++ (f.getArgs p k).getD [])
+  | .brTable x .. => [x]
   | .shapeGuard _ x .. => [x]
   | .shapeLoad _ x g .. => [x,g]
   | .shapeStore _ x y g .. => [x,y,g]
 
 structure Live where
   pin : Bool
-  bits : Nat
+  bits : ByteArray
 
-def Live.has (l : Live) (i : VReg) := l.pin || i == noReg || l.bits.testBit i.toNat
+/-- Register numbers are 16-bit. A single machine word cannot hold the
+    live set of a large procedure. Address the appropriate byte explicitly. -/
+def mark (bits : ByteArray) (i : VReg) : ByteArray :=
+  let pos := i.toNat / 8
+  if i == noReg || pos ≥ bits.size then bits
+  else bits.set! pos (bits[pos]! ||| (1 <<< (i.toNat % 8).toUInt8))
+
+def Live.has (l : Live) (i : VReg) : Bool :=
+  let pos := i.toNat / 8
+  l.pin || i == noReg || (pos < l.bits.size &&
+    l.bits[pos]! &&& (1 <<< (i.toNat % 8).toUInt8) != 0)
+
+theorem tooth_high_registers :
+    let l := Live.mk false (mark (mark (ByteArray.mk (Array.replicate 16 0)) 64) 127)
+    l.has 64 && l.has 127 && !l.has 0 && !l.has 63 && !l.has 128 := by decide +kernel
+
+#trjitt_verify_axioms tooth_high_registers
 
 def dropSlot (l : Live) (s : SinterSlot) : Bool :=
   (removable s).any fun d => !l.has d
 
 -- A dense demand set makes one reverse sweep cheap both in the kernel
 -- and in compiled code. Never allocate bit 65535 for an absent operand.
-private def close (f : SinterFunc) (rev : List SinterSlot) : Nat → Nat → Nat
+private def close (f : SinterFunc) (rev : List SinterSlot) : Nat → ByteArray → ByteArray
   | 0, live => live
   | k+1, live =>
     let next := rev.foldl (init := live) fun a s =>
       if dropSlot ⟨false,a⟩ s then a else
-        (inputs f s).foldl (init := a) fun b i =>
-          if i == noReg then b else b ||| (1 <<< i.toNat)
-    if next == live then live else close f rev k next
+        (inputs f s).foldl mark a
+    if next.data.toList == live.data.toList then live else close f rev k next
 
 def liveness (f : SinterFunc) : Live :=
   match f.decodeAllSlots with
-  | none => ⟨true,0⟩
+  | none => ⟨true,.empty⟩
   | some ss =>
     -- An entry observation runs on identical freshly bound arguments.
     -- Other observations can see values on a subsequent iteration.
     if ss.tail.any (fun s => match s with | .observePt .. => true | _ => false) ||
        ss.any (fun s => match s with
+          | .brTable _ o n d _ => (f.tableEdges o n d).contains 0
           | .br b .. => b == 0
           | .brCond _ t _ _ b .. => t == 0 || b == 0
-          | _ => false) then ⟨true,0⟩
+          | _ => false) then ⟨true,.empty⟩
     else
-      let l : Live := ⟨false, close f ss.reverse (f.numRegs.toNat+1) 0⟩
-      if ss.any (dropSlot l) then l else ⟨true,0⟩
+      let bits := ByteArray.mk (Array.replicate ((f.numRegs.toNat + 7) / 8) 0)
+      let l : Live := ⟨false, close f ss.reverse (f.numRegs.toNat+1) bits⟩
+      if ss.any (dropSlot l) then l else ⟨true,.empty⟩
 
 def compact (f : SinterFunc) : SinterFunc := Id.run do
   let l := liveness f
@@ -86,8 +107,9 @@ def compact (f : SinterFunc) : SinterFunc := Id.run do
   let g := SinterFunc.ofSlots f.name f.arity f.retTy f.regTypes blocks slots #[]
   return { g with argsSlab := f.argsSlab }
 
-def special (l : Live) (fresh : Bool) (p q : UInt32) : SinterSlot → Bool
+def special (f : SinterFunc) (l : Live) (fresh : Bool) (p q : UInt32) : SinterSlot → Bool
   | .observePt .. => (fresh || l.pin) && p == q
+  | .brTable _ o n d _ => (f.tableEdges o n d).all fun b => l.pin || b != 0
   | .br b .. => l.pin || b.toNat != 0
   | .brCond _ t _ _ b .. => (l.pin || t.toNat != 0) && (l.pin || b.toNat != 0)
   | _ => true
@@ -101,61 +123,41 @@ def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 →
       if dropSlot l s then check f g l k false (p+1) q
       else
         (g.getSlot? q.toNat).any (slotEq s) &&
-        (inputs f s).all l.has && special l fresh p q s &&
+        (inputs f s).all l.has && special f l fresh p q s &&
         (s.isTerminator || check f g l k false (p+1) (q+1))
 
-def bytesEqAt (a b : ByteArray) : (n : Nat) → n ≤ a.size → n ≤ b.size → Bool
-  | 0, _, _ => true
-  | i + 1, ha, hb =>
-    a[i]'(Nat.lt_of_succ_le ha) == b[i]'(Nat.lt_of_succ_le hb) &&
-    bytesEqAt a b i (Nat.le_of_succ_le ha) (Nat.le_of_succ_le hb)
-
-private theorem bytesEqAt_refl (a : ByteArray) :
-    ∀ (n : Nat) (h : n ≤ a.size), bytesEqAt a a n h h = true
-  | 0, _ => rfl
-  | i + 1, h => by simp [bytesEqAt, bytesEqAt_refl a i (Nat.le_of_succ_le h)]
-
-private theorem bytesEqAt_get {a b : ByteArray} :
-    ∀ {n : Nat} {ha : n ≤ a.size} {hb : n ≤ b.size},
-      bytesEqAt a b n ha hb = true → ∀ (i : Nat) (hi : i < n),
-        a[i]'(Nat.lt_of_lt_of_le hi ha) = b[i]'(Nat.lt_of_lt_of_le hi hb)
-  | 0, _, _, _, _, hi => absurd hi (Nat.not_lt_zero _)
-  | n + 1, ha, hb, h, i, hi => by
-    simp only [bytesEqAt, Bool.and_eq_true, beq_iff_eq] at h
-    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hi) with hlt | rfl
-    · exact bytesEqAt_get h.2 i hlt
-    · exact h.1
-
-/-- Zero-allocation byte-array equality with O(1) pointer-identity fast path. -/
+/-- Zero-allocation byte-array equality: linear `List` comparison in the kernel,
+    `O(1)` pointer identity + `ByteArray.beq` (`memcmp`) at runtime via `@[csimp]`. -/
 def byteArrayEq (a b : ByteArray) : Bool :=
-  withPtrEq a b (fun _ =>
-    if h : a.size = b.size then bytesEqAt a b a.size (Nat.le_refl _) (h ▸ Nat.le_refl _) else false) (by
+  decide (a.data.toList = b.data.toList)
+
+private def byteArrayEqExec (a b : ByteArray) : Bool :=
+  withPtrEq a b (fun _ => ByteArray.beq a b) (by
     rintro rfl
-    simp [bytesEqAt_refl])
+    exact beq_self_eq_true _)
+
+@[csimp] private theorem byteArrayEq_csimp : @byteArrayEq = @byteArrayEqExec := by
+  funext a b
+  unfold byteArrayEq byteArrayEqExec withPtrEq
+  apply Bool.eq_iff_iff.mpr
+  change decide (a.data.toList = b.data.toList) = true ↔ (a == b) = true
+  rw [decide_eq_true_eq, beq_iff_eq]
+  exact ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩
 
 theorem byteArrayEq_refl (a : ByteArray) : byteArrayEq a a = true := by
-  unfold byteArrayEq withPtrEq
-  simp [bytesEqAt_refl]
+  simp [byteArrayEq]
 
-theorem byteArrayEq_eq {a b : ByteArray} (h : byteArrayEq a b = true) : a = b := by
-  unfold byteArrayEq withPtrEq at h
-  split at h
-  · rename_i hsz
-    cases a with | mk da =>
-    cases b with | mk db =>
-    congr 1
-    apply Array.ext hsz
-    intro i ha hb
-    exact bytesEqAt_get h i ha
-  · contradiction
+theorem byteArrayEq_eq {a b : ByteArray} (h : byteArrayEq a b = true) : a = b :=
+  ByteArray.ext (Array.ext' (of_decide_eq_true h))
 
-/-- Exact procedure equality with O(1) pointer-identity fast path for unchanged functions. -/
+/-- Exact procedure equality with O(1) pointer-identity fast path at runtime
+    and zero `Array.beq` `WellFounded.fix` loops in the kernel. -/
 def exactFuncEq (f g : SinterFunc) : Bool :=
   withPtrEq f g (fun _ =>
-    f.name == g.name && f.numRegs == g.numRegs && f.arity == g.arity &&
+    decide (f.opExt.toList = g.opExt.toList) && f.name == g.name && f.numRegs == g.numRegs && f.arity == g.arity &&
     f.retTy == g.retTy && f.numOps == g.numOps &&
     byteArrayEq f.opsSlab g.opsSlab && byteArrayEq f.argsSlab g.argsSlab &&
-    f.blocks == g.blocks && f.regTypes == g.regTypes) (by
+    decide (f.blocks.toList = g.blocks.toList) && decide (f.regTypes.toList = g.regTypes.toList)) (by
     rintro rfl
     simp [byteArrayEq_refl])
 
@@ -165,23 +167,26 @@ theorem exactFuncEq_refl (f : SinterFunc) : exactFuncEq f f = true := by
 
 theorem exactFuncEq_eq {f g : SinterFunc} (h : exactFuncEq f g = true) : f = g := by
   unfold exactFuncEq withPtrEq at h
-  simp only [Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hn, hr⟩, ha⟩, hrt⟩, ho⟩, hops⟩, hargs⟩, hb⟩, ht⟩ := h
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hext, hn⟩, hr⟩, ha⟩, hrt⟩, ho⟩, hops⟩, hargs⟩, hb⟩, ht⟩ := h
+  have eext := Array.ext' hext
   have eops := byteArrayEq_eq hops
   have eargs := byteArrayEq_eq hargs
+  have eb := Array.ext' hb
+  have et := Array.ext' ht
   cases f; cases g
-  simp only at hn hr ha hrt ho eops eargs hb ht
-  subst hn hr ha hrt ho eops eargs hb ht
+  simp only at eext hn hr ha hrt ho eops eargs eb et
+  subst eext hn hr ha hrt ho eops eargs eb et
   rfl
 
 /-- An identical slab with every register live needs no per-PC decode.
     Check the actual bytes, not a hash, and keep the ordinary replay for
     any function which may have removed an instruction. -/
 def identityCode (f g : SinterFunc) : Bool :=
-  f.numOps == g.numOps && byteArrayEq f.opsSlab g.opsSlab
+  decide (f.opExt.toList = g.opExt.toList) && f.numOps == g.numOps && byteArrayEq f.opsSlab g.opsSlab
 
 def effectiveLive (f g : SinterFunc) : Live :=
-  if exactFuncEq f g then ⟨true,0⟩ else liveness f
+  if exactFuncEq f g then ⟨true,.empty⟩ else liveness f
 
 def cursor (f g : SinterFunc) (l : Live) (k : Nat) (fresh : Bool) (p q : UInt32) : Bool :=
   ((l.pin && identityCode f g) && k != 0 && p == q) || check f g l k fresh p q
@@ -195,10 +200,11 @@ theorem fromCheck {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q : 
 
 theorem sameSlab {f g : SinterFunc} (h : identityCode f g = true) :
     f.getSlot? = g.getSlot? := by
-  simp only [identityCode,Bool.and_eq_true,beq_iff_eq] at h
+  simp only [identityCode, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  have eext : f.opExt = g.opExt := Array.ext' h.1.1
   have e : f.opsSlab = g.opsSlab := byteArrayEq_eq h.2
   funext x
-  simp only [SinterFunc.getSlot?,e,h.1]
+  simp only [SinterFunc.getSlot?, e, eext, h.1.2]
 
 theorem cursorStep {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q : UInt32}
     (h : cursor f g l (k+1) fresh p q = true) :
@@ -206,7 +212,7 @@ theorem cursorStep {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q :
     ∃ s, f.getSlot? p.toNat = some s ∧
       ((dropSlot l s = true ∧ cursor f g l k false (p+1) q = true) ∨
         (g.getSlot? q.toNat = some s ∧ (∀ x ∈ inputs f s, l.has x = true) ∧
-         special l fresh p q s = true ∧
+         special f l fresh p q s = true ∧
          ∃ j, (s.isTerminator || cursor f g l j false (p+1) (q+1)) = true)) := by
   rcases Bool.or_eq_true_iff.mp h with fast|slow
   · simp only [Bool.and_eq_true,beq_iff_eq] at fast
@@ -397,7 +403,20 @@ theorem Pair.info (h : Pair m n i f g) :
     refine ⟨a.1.1.1.2, a.1.2, ?_⟩
     have e : f.argsSlab = g.argsSlab := byteArrayEq_eq a.1.1.2
     funext x y
-    simp only [SinterFunc.getArgs, e]
+    simp only [SinterFunc.getArgs_eq_window, SinterFunc.getArgsWindow, e]
+
+theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
+  have a := h.ok
+  unfold checkFn at a
+  rcases Bool.or_eq_true_iff.mp a with heq | a
+  · cases exactFuncEq_eq heq
+    rfl
+  · simp only [Bool.and_eq_true, beq_iff_eq] at a
+    have e : f.argsSlab = g.argsSlab := byteArrayEq_eq a.1.1.2
+    funext x y
+    simp only [SinterFunc.getTable, e]
+
+#trjitt_verify_axioms Pair.table
 
 theorem Pair.block (h : Pair m n i f g) {j : Nat}
     (hf : j < f.blocks.size) (hg : j < g.blocks.size) :
@@ -563,11 +582,11 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
             (some (.next (atPC i b (p+1) r' u' xs a' sn')))
             (some (.next (atPC i b (q+1) s' v' ys a' sn'))) :=
         .next (.mk pair hf hg cont hl hh (by simp) stk)
-      have write (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
+      have write {a' : Strict.Memory} (cont : cursor f g (effectiveLive f g) j false (p+1) (q+1) = true)
           (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (effectiveLive f g) r.size u' v') :
           Move m n k (atPC i b q s v ys a sn)
-            (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a sn)))
-            (some (.next (atPC i b (q+1) (wrReg s d z) v' ys a sn))) :=
+            (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a' sn)))
+            (some (.next (atPC i b (q+1) (wrReg s d z) v' ys a' sn))) :=
         advance cont (lo.write d z) (by rw [size_wr]; exact hh)
       cases sl <;>
         simp only [SinterSlot.isTerminator,Bool.false_or,inputs,special,List.mem_cons,
@@ -615,6 +634,28 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
         by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
         · exact advance more lo hi
         · exact .trap ..
+      case atomicLoad64 _ _ _ id _ _ _ =>
+        rw [← lo.read _ reads]
+        by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+        · exact write more _ _ hi
+        · exact .trap ..
+      case atomicStore64 _ _ id _ _ _ _ =>
+        rw [← lo.read _ reads.1, ← lo.read _ reads.2]
+        by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+        · exact advance more lo hi
+        · exact .trap ..
+      case atomicCas64 _ _ _ id _ _ _ _ _ =>
+        rw [← lo.read _ reads.1, ← lo.read _ reads.2.1, ← lo.read _ reads.2.2]
+        by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+        · exact write more _ _ hi
+        · exact .trap ..
+      case atomicRmw64 _ _ _ _ id _ _ _ _ =>
+        rw [← lo.read _ reads.1, ← lo.read _ reads.2]
+        by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+        · exact write more _ _ hi
+        · exact .trap ..
+      case atomicFence =>
+        exact advance more lo hi
       case atomicOr64 _ id _ _ =>
         rw [← lo.read _ reads]
         by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
@@ -627,6 +668,34 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
         subst s q
         exact advance more lo hi
       case br => exact jumpMove pair lo hi stk _ _ _ _ _ _ _ spec reads
+      case brTable idx off count d _ =>
+        rw [← lo.read _ reads, ← pair.table]
+        cases ht : f.getTable off count with
+        | none => exact .stuck
+        | some ts =>
+          let tgt := tableTarget ts d (rdReg r idx)
+          have mem : tgt.toNat ∈ f.tableEdges off count d := by
+            unfold SinterFunc.tableEdges
+            rw [ht]
+            apply List.mem_map.mpr
+            refine ⟨tgt, ?_, rfl⟩
+            simp only [tgt, tableTarget, Option.getD_some]
+            cases he : ts[(rdReg r idx).toNat]? with
+            | none => exact List.mem_cons_self
+            | some x => exact List.mem_cons_of_mem _ (List.mem_of_getElem? he)
+          have ok := List.all_eq_true.mp spec _ mem
+          dsimp only
+          by_cases ht : tgt.toNat < f.blocks.size
+          · have hu := pair.info.2.1 ▸ ht
+            have hc := (pair.block ht hu).2.1
+            simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, hu, ↓reduceDIte, hc]
+            split
+            · obtain ⟨_,rel⟩ := branch pair ht hu lo hi stk ok [] [] [] a sn
+              exact .next rel
+            · exact .stuck
+          · have hu := pair.info.2.1 ▸ ht
+            simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, hu, ↓reduceDIte]
+            exact .stuck
       case brCond =>
         simp only [← lo.read _ reads.1]
         obtain ⟨yes,no⟩ := Bool.and_eq_true_iff.mp spec

@@ -10,7 +10,7 @@ set_option maxHeartbeats 8000000
 set_option maxRecDepth 65536
 
 namespace Sinter.Cert.UpfrontObjects
-open Sinter.Object
+open Sinter.Object Sinter.Backend
 
 def symbol := "sinter_entry"
 def installName := "@rpath/libsinter_verified.dylib"
@@ -54,6 +54,15 @@ private theorem bytes_nonempty (code : ByteArray) (pos : 0 < code.size) :
   | nil => rw [he, List.length_nil] at hl; omega
   | cons => rfl
 
+private theorem size_nonzero (code : ByteArray) (pos : 0 < code.size) : (code.size == 0) = false := by
+  apply Bool.eq_false_iff.mpr
+  intro he
+  have h := bytes_nonempty code pos
+  have empty : code.data.toList.isEmpty := List.isEmpty_iff_length_eq_zero.mpr
+    (Array.length_toList.trans (beq_iff_eq.mp he))
+  rw [h] at empty
+  contradiction
+
 private theorem code_region (pre body pad after : List UInt8) (n : Nat)
     (len : pre.length = n) :
     ((((pre ++ body) ++ pad) ++ after).drop n).take body.length = body := by
@@ -64,18 +73,20 @@ private theorem code_region (pre body pad after : List UInt8) (n : Nat)
     supplied to the writer, including the prologue and return. -/
 theorem elf_text (code : ByteArray) (pos : 0 < code.size) :
     ((elf code).data.toList.drop 4096).take code.size = code.data.toList := by
+  have hn := size_nonzero code pos
   rw [show code.size = code.data.toList.length from Array.length_toList.symm]
-  simp only [elf,writeHostElf64So,buildHostElf64SoList,bytes_nonempty code pos,
-    Bool.false_eq_true,↓reduceIte,← List.append_assoc]
+  simp only [elf,writeHostElf64So, hn, Bool.false_eq_true, ↓reduceIte,
+    CodeBuf.zeros, CodeBuf.put, ByteArray.toList_data_append, Array.toList_replicate]
   apply code_region
   simp only [List.length_append, List.length_replicate]
   header_rfl
 
 theorem macho_text (code : ByteArray) (pos : 0 < code.size) :
     ((macho code).data.toList.drop 1024).take code.size = code.data.toList := by
+  have hn := size_nonzero code pos
   rw [show code.size = code.data.toList.length from Array.length_toList.symm]
-  simp only [macho,MachO64Host.writeHostMachO64Dylib,MachO64Host.buildHostMachO64DylibList,
-    bytes_nonempty code pos, Bool.false_eq_true,↓reduceIte]
+  simp only [macho,MachO64Host.writeHostMachO64Dylib, hn, Bool.false_eq_true, ↓reduceIte,
+    CodeBuf.zeros, CodeBuf.put, ByteArray.toList_data_append, Array.toList_replicate]
   apply code_region
   simp only [List.length_append, List.length_replicate]
   header_rfl
@@ -85,24 +96,23 @@ theorem macho_text (code : ByteArray) (pos : 0 < code.size) :
 
 theorem elf_ok (code : ByteArray) (pos : 0 < code.size) (lim : code.size ≤ 4096) :
     checkStandaloneHostElf64 (elf code) = true := by
-  have hn := bytes_nonempty code pos
-  have off : alignUp 4096 (4096 + code.data.toList.length) = 8192 := by
-    have h : code.data.toList.length = code.size := Array.length_toList
-    rw [h,alignUp]
+  have hn := size_nonzero code pos
+  have off : alignUp 4096 (4096 + code.size) = 8192 := by
+    rw [alignUp]
     simp only [beq_iff_eq]
     split <;> omega
   unfold checkStandaloneHostElf64
-  rw [show rdByte (elf code) = rdByteList (elf code).data.toList from rfl]
-  simp only [elf,writeHostElf64So,buildHostElf64SoList, hn, Bool.false_eq_true, ↓reduceIte]
+  rw [← rdByte_direct, show rdByte (elf code) = rdByteList (elf code).data.toList from rfl]
+  simp only [elf,writeHostElf64So, hn, Bool.false_eq_true, ↓reduceIte,
+    CodeBuf.zeros, CodeBuf.put, ByteArray.toList_data_append, Array.toList_replicate]
   let xs : List ElfExport := [⟨symbol,0,code.size⟩]
-  have page : alignUp 4096 (alignUp 16 (alignUp 8 (352 + (buildSysvHash xs.length).length) +
-        24 * (xs.length+1) + (buildDynstr xs).1.length) + ByteArray.empty.data.toList.length) = 4096 := by
-    header_rfl
+  have page : alignUp 4096 (alignUp 16 (alignUp 8 (352 + 16 + 4 * xs.length) +
+        24 * (xs.length+1) + xs.foldl (fun k e => k + e.name.utf8ByteSize + 1) 1) +
+        ByteArray.empty.size) = 4096 := by header_rfl
   rw [page,off]
-  simp only [← List.append_assoc]
   rw [dyn_read _ _ (by
     simp only [List.length_append, List.length_replicate]
-    refine Eq.trans (b := 4096 + code.data.toList.length + (8192 - (4096 + code.data.toList.length))) ?_ ?_
+    refine Eq.trans (b := 4096 + code.data.toList.length + (8192 - (4096 + code.size))) ?_ ?_
     · header_rfl
     have h : code.data.toList.length = code.size := Array.length_toList
     omega)]
@@ -110,21 +120,26 @@ theorem elf_ok (code : ByteArray) (pos : 0 < code.size) (lim : code.size ≤ 409
 
 theorem macho_ok (code : ByteArray) (pos : 0 < code.size) (lim : code.size ≤ 4096) :
     MachO64Host.checkStandaloneMachO64 (macho code) = true := by
-  have hn := bytes_nonempty code pos
+  have hn := size_nonzero code pos
+  have start : max MachO64Host.defaultCodeStart
+      (32 + 392 + MachO64Host.alignUp 8 (25 + installName.utf8ByteSize)) =
+      MachO64Host.defaultCodeStart := by header_rfl
   have off : MachO64Host.alignUp MachO64Host.arm64PageSize
-      (MachO64Host.defaultCodeStart + code.data.toList.length) = 16384 := by
-    have h : code.data.toList.length = code.size := Array.length_toList
-    rw [h,MachO64Host.alignUp,MachO64Host.arm64PageSize,MachO64Host.defaultCodeStart]
+      (MachO64Host.defaultCodeStart + code.size) = 16384 := by
+    rw [MachO64Host.alignUp,MachO64Host.arm64PageSize,MachO64Host.defaultCodeStart]
     simp only [beq_iff_eq]
     split <;> omega
   unfold MachO64Host.checkStandaloneMachO64 MachO64Host.parseMachO64Dylib
-  simp only [macho,MachO64Host.writeHostMachO64Dylib,MachO64Host.buildHostMachO64DylibList,
-    hn, Bool.false_eq_true, ↓reduceIte, off]
-  have pad : 1024 + code.data.toList.length + (16384 - (1024 + code.data.toList.length)) = 16384 := by
+  simp only [macho,MachO64Host.writeHostMachO64Dylib,
+    hn, Bool.false_eq_true, ↓reduceIte, start, off, CodeBuf.zeros, CodeBuf.put,
+    ByteArray.toList_data_append, Array.toList_replicate]
+  have pad (pre : Nat) (hpre : pre = 1024) :
+      pre + code.data.toList.length + (16384 - (MachO64Host.defaultCodeStart + code.size)) = 16384 := by
+    unfold MachO64Host.defaultCodeStart
     have h : code.data.toList.length = code.size := Array.length_toList
     omega
   simp only [List.length_append,List.length_replicate]
-  erw [pad]
+  rw [pad _ (by header_rfl)]
   header_rfl
 
 #trjitt_verify_axioms elf_ok

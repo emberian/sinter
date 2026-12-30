@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.LeanExport
+import Sinter.Frontend.TypedCore
 import Sinter.Perceus.Anf
 import Sinter.Perceus.ScalarIter
 
@@ -1019,7 +1019,7 @@ def telescope (env : KEnv) (ctx : List Binder) : KExpr → List Binder
 /-- Project by the index in the *source* telescope, counting only earlier
 computational fields for the dense record representation. -/
 def project (env : KEnv) (n : KName) (i : Nat) (obj : Term) : Except EraseError Source := do
-  let [c] := env.findCtorListForInd n | throw (.badLayout n)
+  let some c := TypedCore.structureCtor? env n | throw (.badLayout n)
   let fs := ((telescope env [] c.type).drop c.numParams).take c.numFields
   let some x := fs[i]? | throw (.badLayout n)
   -- A projection carries no universe arguments. Reject layouts whose
@@ -1028,6 +1028,53 @@ def project (env : KEnv) (n : KName) (i : Nat) (obj : Term) : Except EraseError 
   unless fs.map Binder.zero == fieldMask env c zeros do throw (.badLayout n)
   if x.zero then return ⟨.erased, []⟩
   return ⟨.proj (((fs.take i).map Binder.zero).count false) obj, x.domains⟩
+
+/-- The simulation packs only live fields. This is the environment of a
+constructor after parameters have been removed, in source order. -/
+def denseFields (denote : KExpr → CicVal) : List Binder → List KExpr → List CicVal
+  | b :: bs, x :: xs =>
+    let tail := denseFields denote bs xs
+    if b.zero then tail else denote x :: tail
+  | _, _ => []
+
+private theorem denseFields_get {bs : List Binder} {xs : List KExpr} {i : Nat}
+    {b : Binder} {x : KExpr} (denote : KExpr → CicVal)
+    (hb : bs[i]? = some b) (live : b.zero = false) (hx : xs[i]? = some x) :
+    (denseFields denote bs xs)[((bs.take i).map Binder.zero).count false]? = some (denote x) := by
+  induction i generalizing bs xs with
+  | zero =>
+    cases bs <;> cases xs <;> simp at hb hx
+    subst_vars
+    simp [denseFields, live]
+  | succ i ih =>
+    cases bs with
+    | nil => simp at hb
+    | cons y bs =>
+      cases xs with
+      | nil => simp at hx
+      | cons z xs =>
+        simp only [List.getElem?_cons_succ] at hb hx
+        cases hy : y.zero <;> simpa [denseFields, hy] using ih hb hx
+
+/-- Connect the executable reducer to projection simulation. Given the
+denotations of the arguments, skipping constructor parameters and erased
+fields yields the same live value in the dense CIC semantics. -/
+theorem normalized_projection_eval {env : KEnv} {n : KName} {i : Nat}
+    {obj field : KExpr} (denote : KExpr → CicVal)
+    (h : TypedCore.normalizeProj? env n i obj = some field) :
+    ∃ cv us args, TypedCore.structureCtor? env n = some cv ∧
+      obj.getAppFnArgs = (.const cv.name us, args) ∧
+      let fs := ((telescope env [] cv.type).drop cv.numParams).take cv.numFields
+      ∀ b, fs[i]? = some b → b.zero = false →
+      reduce 2 [.indCtor cv.cidx.toUInt16 cv.numParams
+        (denseFields denote fs (args.drop cv.numParams))]
+        (.proj (((fs.take i).map Binder.zero).count false) (.var 0)) = some (denote field) := by
+  obtain ⟨cv, us, args, hc, ho, _, _, hx⟩ := TypedCore.normalizeProj_sound h
+  refine ⟨cv, us, args, hc, ho, ?_⟩
+  intro fs b hb live
+  exact denseFields_get denote hb live (by simpa only [List.getElem?_drop] using hx)
+
+#trjitt_verify_axioms normalized_projection_eval
 
 /-- Decode expression structure independently of the depth of delta unfolding.
 Recursive occurrences in recursor equations denote the recursor itself.

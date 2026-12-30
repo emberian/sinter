@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Opt.SsaMin
+import Sinter.Backend.CodeBuf
 
 /-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
 Tokens and shape guards erase. Copy preferences never merge interfering
@@ -90,7 +91,7 @@ def aluOpSupportsImm : AluOp → Bool
   | .add32 | .sub32 | .and32 | .or32 | .xor32 | .mul32 | .shl32 | .lshr32 | .ashr32 => true
   | .udiv64 | .urem64 | .sdiv64 | .srem64
   | .udiv32 | .urem32 | .sdiv32 | .srem32
-  | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
+  | .blsr64 | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
   | .bswap64 | .bswap32 | .bswap16
   | .zext8 | .zext16 | .zext32 | .sext8 | .sext16 | .sext32 => false
 
@@ -100,9 +101,11 @@ def aluOpSupportsImm : AluOp → Bool
     or native certificate checking). -/
 def slotSupportedNative : SinterSlot → Bool
   | .const64 .. | .mov .. | .alu .. | .wide .. | .cmp .. | .select ..
-  | .observePt .. | .call ..
-  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => true
+  | .atomicFence .. | .observePt .. | .call ..
+  | .br .. | .brCond .. | .brTable .. | .tailCall .. | .ret .. | .trap .. => true
   | .sliceLoad _ _ _ vid .. | .sliceStore _ _ vid ..
+  | .atomicLoad64 _ _ _ vid .. | .atomicStore64 _ _ vid .. | .atomicCas64 _ _ _ vid ..
+  | .atomicRmw64 _ _ _ _ vid ..
   | .viewLen _ vid .. | .atomicOr64 _ vid .. => vid < 1024  -- A64 scaled LDR of the view table
   | .aluImm op .. => aluOpSupportsImm op
   | .fpSimd opCode .. => (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isSome
@@ -129,10 +132,13 @@ def entryFormals (fn : SinterFunc) : List VReg :=
     (fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt).getD []
   else []
 
-def usesTable (fn : SinterFunc) : Bool :=
-  (fn.decodeAllSlots.getD []).any fun
+def slotUsesTable : SinterSlot → Bool
+    | .atomicLoad64 .. | .atomicStore64 .. | .atomicRmw64 .. | .atomicCas64 ..
     | .sliceLoad .. | .sliceStore .. | .viewLen .. | .atomicOr64 .. | .call .. | .tailCall .. => true
     | _ => false
+
+def usesTable (fn : SinterFunc) : Bool :=
+  (fn.decodeAllSlots.getD []).any slotUsesTable
 
 def hasCalls (fn : SinterFunc) : Bool :=
   (fn.decodeAllSlots.getD []).any fun | .call .. => true | _ => false
@@ -158,6 +164,7 @@ private def earlyReturn? (fn : SinterFunc) (blocks : Array (List SinterSlot))
   guard ((blocks.toList.drop 1).all fun b =>
     match b.getLast? with
     | some (.br t ..) => t > 2
+    | some (.brTable _ off n d _) => (fn.tableEdges off n d).all (· > 2)
     | some (.brCond _ t _ _ f ..) => t > 2 && f > 2
     | _ => true)
   return (v, start)
@@ -165,17 +172,16 @@ private def earlyReturn? (fn : SinterFunc) (blocks : Array (List SinterSlot))
 /-- A fused definition must immediately precede its sole consumer in the
     same block. Count *all* uses, including edge arguments and dominated
     blocks. An adjacent one-use constant can become a compare immediate. -/
-def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo := Id.run do
+def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List SinterSlot)) : BranchInfo := Id.run do
   if fn.blocks.size == 1 then return {}
-  let some blocks := fn.blockSlices | return {}
   let mut uses := Array.replicate fn.numRegs.toNat (0 : Nat)
-  for block in blocks do
+  for block in blocks.toList do
     for sl in block do
       for r in slotUses fn sl do
         uses := uses.modify r.toNat (· + 1)
   let once := fun (r : VReg) => uses[r.toNat]? == some 1
   let mut vs := Array.replicate fn.numRegs.toNat BranchValue.ordinary
-  for block in blocks do
+  for block in blocks.toList do
     let .brCond c .. :: sl :: rest := block.reverse | continue
     if !once c then continue
     match sl with
@@ -205,6 +211,10 @@ def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo := Id.run do
     if let some (r, start) := earlyReturn? fn blocks info then
       return { values := vs.set! r.toNat .result, delayed := some start }
   return info
+
+def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo :=
+  if fn.blocks.size == 1 then {} else
+  branchInfoWith fn canDelay (fn.blockSlices.getD #[])
 
 namespace TreeScan
 
@@ -385,17 +395,20 @@ private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.
 -- A MIN miss in one arm can be expensive if the same unsplit
 -- name is read often in another arm. Compare the two legal colorings
 -- by counting actual frame accesses, without building a conflict graph.
-private def frameCost (fn : SinterFunc) (flow : Flow) (c : Colors) : Nat := Id.run do
+def blockWeights (depth : Array Nat) : Array Nat := (depth.toList.map (fun d => 8 ^ d)).toArray
+
+private def frameCost (fn : SinterFunc) (flow : Flow) (weights : Array Nat) (c : Colors) : Nat := Id.run do
   let mut cost := 0
-  for body in flow.bodies do
+  for (body, weight) in flow.bodies.toList.zip weights.toList do
     for s in body do
       for r in slotUses fn s ++ slotDefs s do
-        if let some (.spill _) := c.locs[r.toNat]? then cost := cost + 1
+        match c.locs[r.toNat]? with
+        | some (.spill _) | some (.spill128 _) => cost := cost + weight
+        | _ => pure ()
   return cost
 
-def allocate (fn : SinterFunc) (ng nv : Nat) (saved : List UInt8) : AllocPlan := Id.run do
-  let flow := analyze fn
-  let pts := points fn flow
+def allocateWith (fn : SinterFunc) (flow : Flow) (pts : Points) (ng nv : Nat)
+    (saved : List UInt8) : AllocPlan := Id.run do
   let mut cross := Array.replicate fn.numRegs.toNat false
   for (_,rs) in pts.calls do
     for r in rs do
@@ -408,14 +421,121 @@ def allocate (fn : SinterFunc) (ng nv : Nat) (saved : List UInt8) : AllocPlan :=
   -- homes before coloring, so a replacement cannot retroactively
   -- invalidate a color in a previously visited sibling subtree.
   let c := if first.spills == 0 || ng == 0 then first else
-    let homes := (Sinter.Opt.Min.plan fn flow tree ng ng true).cold
-    let second := color fn tree { cfg with cold := homes }
-    if frameCost fn flow second <= frameCost fn flow first then second else first
+    let minPlan := Sinter.Opt.Min.plan fn flow tree ng ng true
+    let weights := blockWeights minPlan.depth
+    let second := color fn tree { cfg with cold := minPlan.cold }
+    if frameCost fn flow weights second <= frameCost fn flow weights first then second else first
   let obs := pts.obs.map fun (id,b,pc,rs) =>
     (id,b,pc,rs.map fun r => (r,c.locs[r.toNat]?.getD .erased))
   return ⟨c.gprs.toUInt8,c.simds.toUInt8,c.spills.toUInt16,c.wide.toUInt16,c.locs,obs⟩
 
+def allocate (fn : SinterFunc) (ng nv : Nat) (saved : List UInt8) : AllocPlan :=
+  let flow := analyze fn
+  allocateWith fn flow (points fn flow) ng nv saved
+
 end TreeScan
+
+/-- Shared by both targets. Block arrays borrow slots from the same decode
+used to compute the dominance tree, fusion candidates and live sets. -/
+structure DecodedFunc where
+  blocks : Array (Array SinterSlot)
+  flow : TreeScan.Flow
+  points : TreeScan.Points
+  callLiveByTok : Array (List VReg)
+  usesTable : Bool
+  hasCalls : Bool
+
+def indexCallLive (n : Nat) (calls : List (VReg × List VReg)) : Array (List VReg) :=
+  if calls.isEmpty then #[] else
+  calls.foldr (fun (tok,rs) a => a.modify tok.toNat (fun _ => rs)) (Array.replicate n [])
+
+def callLiveTable (fn : SinterFunc) := indexCallLive fn.numRegs.toNat (computeCallLiveSets fn)
+
+/-- Untrusted data is decoded once. Both validation and replay read the
+    original unsliced stream as well as individual block windows. -/
+structure ReplayData where
+  slots : Option (List SinterSlot)
+  slices : Option (Array (List SinterSlot))
+  analysis : Thunk (TreeScan.Flow × TreeScan.Points)
+  table : Bool
+  calls : Bool
+
+def ReplayData.flow (d : ReplayData) := d.analysis.get.1
+def ReplayData.points (d : ReplayData) := d.analysis.get.2
+
+def replayData (fn : SinterFunc) : ReplayData :=
+  let slots := fn.decodeAllSlots
+  let slices := fn.slicesFrom slots
+  -- Defer the live-set walk until after the structural checks have passed.
+  let analysis := Thunk.mk fun _ =>
+    let flow := TreeScan.analyzeWithSlices fn (slices.getD (Array.replicate fn.blocks.size []))
+    (flow, TreeScan.points fn flow)
+  ⟨slots, slices, analysis, (slots.getD []).any slotUsesTable,
+    (slots.getD []).any fun | .call .. => true | _ => false⟩
+
+def ReplayData.native (d : ReplayData) : Option DecodedFunc := do
+  let slots ← d.slots
+  guard (slots.all slotSupportedNative)
+  let blocks ← d.slices
+  return ⟨(blocks.toList.map List.toArray).toArray, d.flow, d.points,
+    indexCallLive d.flow.used.size d.points.calls, d.table, d.calls⟩
+
+def decodeNative (fn : SinterFunc) : Option DecodedFunc := (replayData fn).native
+
+/-- The proof ties every cached row to its input function, independently
+    of the native witness. It is erased from the executable. -/
+structure ModuleReplay (m : SinterModule) where
+  rows : Array (SinterFunc × ReplayData)
+  valid : rows = m.funcs.map (fun f => (f, replayData f))
+
+def prepareReplay (m : SinterModule) : ModuleReplay m :=
+  ⟨m.funcs.map (fun f => (f, replayData f)), rfl⟩
+
+namespace ModuleReplay
+variable {m : SinterModule}
+
+def wf (c : ModuleReplay m) : Bool :=
+  m.entryFunc.toNat < m.funcs.size &&
+    c.rows.toList.all fun (f,d) => checkFuncSlices m.funcs f d.slices
+
+theorem wf_eq (c : ModuleReplay m) : c.wf = checkModuleWf m := by
+  simp only [wf, c.valid, Array.toList_map, List.all_map, Function.comp_def]
+  rfl
+
+def native (c : ModuleReplay m) : Option (Array DecodedFunc) :=
+  c.rows.mapM fun row => row.2.native
+
+theorem native_eq (c : ModuleReplay m) : c.native = m.funcs.mapM decodeNative := by
+  simp only [native, c.valid, Array.mapM_map, Function.comp_def]
+  rfl
+
+def fetch (c : ModuleReplay m) (i : Nat) (f : SinterFunc) : ReplayData :=
+  match c.rows[i]? with
+  | some row => row.2
+  | none => replayData f
+
+theorem fetch_eq (c : ModuleReplay m) {i : Nat} {f : SinterFunc}
+    (h : m.funcs[i]? = some f) : c.fetch i f = replayData f := by
+  simp only [fetch, c.valid, Array.getElem?_map, h, Option.map_some]
+
+#trjitt_verify_axioms wf_eq
+#trjitt_verify_axioms native_eq
+#trjitt_verify_axioms fetch_eq
+
+end ModuleReplay
+
+structure PreparedFunc extends DecodedFunc where
+  plan : AllocPlan
+  info : BranchInfo
+  setup : Encoding
+  teardown : Encoding
+
+/-- Live points are already in program order. Consume one row per point. -/
+def recordObservation (buf : CodeBuf) (id : UInt32) (bi pc : Nat)
+    (live : List (VReg × RegLoc)) (physical : RegLoc → PhysLoc) : CodeBuf :=
+  let row : ObserveEntry := ⟨id, bi.toUInt16, pc.toUInt32, buf.size.toUInt32,
+    (live.map fun (r,loc) => (r,physical loc)).toArray⟩
+  { buf with obs := buf.obs.push row }
 
 /-- Compatibility entry point for native emitters and existing certificates. -/
 def linearScanAlloc (fn : SinterFunc) (numPhysGprs : Nat) (numPhysSimds : Nat := 12)

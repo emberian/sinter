@@ -64,6 +64,7 @@ private def fmtSinterFunc (fn : SinterFunc) : String :=
   ", arity := " ++ toString fn.arity.toNat ++
   ", retTy := " ++ fmtValTy fn.retTy ++
   ", numOps := " ++ toString fn.numOps.toNat ++
+  ", opExt := " ++ reprStr fn.opExt ++
   ", opsSlab := " ++ fmtByteArray fn.opsSlab ++
   ", argsSlab := " ++ fmtByteArray fn.argsSlab ++
   ", blocks := " ++ blks ++
@@ -162,8 +163,8 @@ private def renderChecks (n : Nat) (isa regs : String) : String :=
   String.join checks ++ "\nprivate theorem all" ++ isa ++ " : (List.range step3CertifiedModule.funcs.size).all " ++
   pred ++ " = true :=\n  " ++ proof ++ "\n\n"
 
-/-- Each subproof reconstructs one function and appends its *actual* byte
-    pieces and observations to the preceding layout. The final check still
+/-- Each subproof reconstructs one function and appends its actual bytes
+    and observations to the preceding layout. The final check still
     consumes the complete code and observation table. -/
 private def renderLayout (stem isa ir wit : String) (m : SinterModule)
     (step : NativeLayout → Nat → Option NativeLayout) : String := Id.run do
@@ -177,11 +178,11 @@ private def renderLayout (stem isa ir wit : String) (m : SinterModule)
     let some out := step {cursor} i | return "invalid_layout_step"
     let prev := name ++ toString i
     let next := name ++ toString (i+1)
-    let pieces := String.intercalate ", " (out.piecesRev.map fmtByteList)
+    let bytes := fmtByteArray out.buf.bytes
     let obs := String.intercalate ", " (out.obsRev.map fmtObsEntry)
     text := text ++ "private def " ++ next ++ " : NativeLayout :=\n" ++
       "  { cursor := " ++ toString out.cursor ++ ",\n" ++
-      "    piecesRev := [" ++ pieces ++ "] ++ " ++ prev ++ ".piecesRev,\n" ++
+      "    buf := " ++ prev ++ ".buf.put (" ++ bytes ++ "),\n" ++
       "    obsRev := [" ++ obs ++ "] ++ " ++ prev ++ ".obsRev }\n" ++
       "private theorem " ++ next ++ "Step : " ++ stepFn ++ " " ++ prev ++ " " ++ toString i ++
       " = some " ++ next ++ " := by decide +kernel\n" ++
@@ -254,6 +255,13 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   "private def certBytes : Nat → Nat → List UInt8\n" ++
   "  | 0, _ => []\n" ++
   "  | n + 1, w => w.toUInt8 :: certBytes n (w / 256)\n\n" ++
+  "local instance : DecidableEq ByteArray := fun a b =>\n" ++
+  "  decidable_of_iff (a.data.toList = b.data.toList)\n" ++
+  "    ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩\n" ++
+  "deriving instance DecidableEq for Sinter.Backend.Target\n" ++
+  "deriving instance DecidableEq for Sinter.Backend.Reloc\n" ++
+  "deriving instance DecidableEq for Sinter.Backend.Fixup\n" ++
+  "deriving instance DecidableEq for Sinter.Backend.CodeBuf\n" ++
   "deriving instance DecidableEq for NativeLayout\n" ++
   "deriving instance DecidableEq for SinterFunc\n" ++
   "deriving instance DecidableEq for SinterModule\n" ++

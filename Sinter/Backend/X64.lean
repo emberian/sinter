@@ -5,7 +5,7 @@ import Sinter.Isa.FloatSimd
 import ZellicX86.Spec.Step
 
 /-!
-# 2-Pass Flat x86-64 Native Emitter & `ZellicX86` Step Proofs (`Sinter.Backend.X64`)
+# Single-pass x86-64 Native Emitter & `ZellicX86` Step Proofs (`Sinter.Backend.X64`)
 
 Compiles `SinterModule` directly to standalone SysV AMD64 machine code (`ByteArray`) with:
 1. **SysV AMD64 Zero-C ABI**:
@@ -19,9 +19,7 @@ Compiles `SinterModule` directly to standalone SysV AMD64 machine code (`ByteArr
 2. **Branchless Power-of-Two Masked Memory (`sliceLoad` / `sliceStore`)**:
    Emits `add idx, disp; and idx, [r15 + view*32 + 8]; mov ..., [base + idx]` — zero conditional
    bounds branches for Spectre-v1 PHT misprediction to bypass.
-3. **2-Pass Branch Relaxation**:
-   Short `EB rel8` / `7x rel8` jumps when displacement fits `[-128, 127]`, `E9 rel32` / `0F 8x rel32`
-   otherwise, emitting exact `(codeBytes, X64ModWitness)` for `Sinter.Cert.CheckNative`.
+3. Backward jumps use rel8 when possible. Forward jumps reserve rel32 fields.
 4. **Pure-Kernel `ZellicX86` Decode & Step Theorems**:
    Proved directly against `ZellicX86.Decode.decode` and `ZellicX86.instruction`.
    Each public proof is audited by `#trjitt_verify_axioms`.
@@ -84,23 +82,17 @@ def xmm13 : PReg := 13
 def xmm14 : PReg := 14
 def xmm15 : PReg := 15
 
-/-! ## 2. Compact Intel SDM x86-64 Byte Encoders (`List UInt8`) -/
+/-! ## 2. Compact Intel SDM x86-64 Byte Encoders -/
 
-@[inline] def u16LE (v : UInt16) : List UInt8 :=
-  [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8]
-
-@[inline] def u32LE (v : UInt32) : List UInt8 :=
-  [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8,
-   ((v >>> 16) &&& 0xFF).toUInt8, ((v >>> 24) &&& 0xFF).toUInt8]
-
-@[inline] def u64LE (v : UInt64) : List UInt8 :=
-  u32LE v.toUInt32 ++ u32LE (v >>> 32).toUInt32
+@[inline] def u16LE (v : UInt16) := Encoding.two v.toUInt8 (v >>> 8).toUInt8
+@[inline] def u32LE := Encoding.word
+@[inline] def u64LE (v : UInt64) := u32LE v.toUInt32 ++ u32LE (v >>> 32).toUInt32
 
 @[inline] def rex (w r x b : Bool) : UInt8 :=
   0x40 + (if w then 8 else 0) + (if r then 4 else 0) + (if x then 2 else 0) + (if b then 1 else 0)
 
-@[inline] def rexOpt32 (r x b : Bool) : List UInt8 :=
-  if r || x || b then [rex false r x b] else []
+@[inline] def rexOpt32 (r x b : Bool) : Encoding :=
+  if r || x || b then (Encoding.one (rex false r x b)) else Encoding.nil
 
 @[inline] def modrm (mod reg rm : UInt8) : UInt8 :=
   ((mod &&& 3) <<< 6) ||| ((reg &&& 7) <<< 3) ||| (rm &&& 7)
@@ -114,130 +106,129 @@ def xmm15 : PReg := 15
 @[inline] def disp8Byte (d : Int) : UInt8 :=
   (Int8.ofInt d).toUInt8
 
-@[inline] def disp32Bytes (d : Int) : List UInt8 :=
+@[inline] def disp32Bytes (d : Int) : Encoding :=
   u32LE (Int32.ofInt d).toUInt32
 
 /-- Encode `[base + disp]` ModRM + optional SIB + displacement bytes. -/
-def memBaseDisp (regField base : PReg) (disp : Int) : List UInt8 :=
+def memBaseDisp (regField base : PReg) (disp : Int) : Encoding :=
   let bLo := base &&& 7
   let needSib := bLo == 4 -- rsp / r12
   if disp == 0 && bLo != 5 then
-    if needSib then [modrm 0 regField 4, sib 0 4 bLo]
-    else [modrm 0 regField bLo]
+    if needSib then (Encoding.two (modrm 0 regField 4) (sib 0 4 bLo))
+    else (Encoding.one (modrm 0 regField bLo))
   else if fitsDisp8 disp then
-    if needSib then [modrm 1 regField 4, sib 0 4 bLo, disp8Byte disp]
-    else [modrm 1 regField bLo, disp8Byte disp]
+    if needSib then (Encoding.three (modrm 1 regField 4) (sib 0 4 bLo) (disp8Byte disp))
+    else (Encoding.two (modrm 1 regField bLo) (disp8Byte disp))
   else
-    if needSib then [modrm 2 regField 4, sib 0 4 bLo] ++ disp32Bytes disp
-    else [modrm 2 regField bLo] ++ disp32Bytes disp
+    if needSib then (Encoding.two (modrm 2 regField 4) (sib 0 4 bLo)) ++ disp32Bytes disp
+    else (Encoding.one (modrm 2 regField bLo)) ++ disp32Bytes disp
 
 /-- Encode `[base + idx]` (`idx ≠ rsp`) ModRM + SIB (`disp = 0`, or `disp8 = 0` when `base ∈ {rbp, r13}`). -/
-def memBaseIdx (regField base idx : PReg) : List UInt8 :=
+def memBaseIdx (regField base idx : PReg) : Encoding :=
   let bLo := base &&& 7
   let iLo := idx &&& 7
   if bLo == 5 then
-    [modrm 1 regField 4, sib 0 iLo bLo, 0]
+    (Encoding.three (modrm 1 regField 4) (sib 0 iLo bLo) 0)
   else
-    [modrm 0 regField 4, sib 0 iLo bLo]
+    (Encoding.two (modrm 0 regField 4) (sib 0 iLo bLo))
 
 /-- `PUSH r64` / `POP r64`. -/
-def encPush (r : PReg) : List UInt8 :=
-  (if r ≥ 8 then [rex false false false true] else []) ++ [0x50 + (r &&& 7)]
+def encPush (r : PReg) : Encoding :=
+  (if r ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0x50 + (r &&& 7)))
 
-def encPop (r : PReg) : List UInt8 :=
-  (if r ≥ 8 then [rex false false false true] else []) ++ [0x58 + (r &&& 7)]
+def encPop (r : PReg) : Encoding :=
+  (if r ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0x58 + (r &&& 7)))
 
 /-- `MOV dst64, src64` (`REX.W 89 /r`). -/
-def encMov64rr (dst src : PReg) : List UInt8 :=
-  if dst == src then []
-  else [rex true (src ≥ 8) false (dst ≥ 8), 0x89, modrm 3 src dst]
+def encMov64rr (dst src : PReg) : Encoding :=
+  if dst == src then Encoding.nil
+  else (Encoding.three (rex true (src ≥ 8) false (dst ≥ 8)) 0x89 (modrm 3 src dst))
 
 /-- `MOV dst32, src32` (`[REX] 89 /r`, zero-extends to 64-bit). -/
-def encMov32rr (dst src : PReg) : List UInt8 :=
-  rexOpt32 (src ≥ 8) false (dst ≥ 8) ++ [0x89, modrm 3 src dst]
+def encMov32rr (dst src : PReg) : Encoding :=
+  rexOpt32 (src ≥ 8) false (dst ≥ 8) ++ (Encoding.two 0x89 (modrm 3 src dst))
 
 /-- `MOV dst64, imm64` (compact `xor r32, r32` for `0`, `mov r32, imm32` for `< 2^32`, `movabs` otherwise). -/
-def encMov64ri (dst : PReg) (imm : UInt64) : List UInt8 :=
+def encMov64ri (dst : PReg) (imm : UInt64) : Encoding :=
   if imm == 0 then
-    rexOpt32 (dst ≥ 8) false (dst ≥ 8) ++ [0x31, modrm 3 dst dst]
+    rexOpt32 (dst ≥ 8) false (dst ≥ 8) ++ (Encoding.two 0x31 (modrm 3 dst dst))
   else if imm < 0x100000000 then
-    (if dst ≥ 8 then [rex false false false true] else []) ++ [0xB8 + (dst &&& 7)] ++ u32LE imm.toUInt32
+    (if dst ≥ 8 then (Encoding.one (rex false false false true)) else Encoding.nil) ++ (Encoding.one (0xB8 + (dst &&& 7))) ++ u32LE imm.toUInt32
   else
-    [rex true false false (dst ≥ 8), 0xB8 + (dst &&& 7)] ++ u64LE imm
+    (Encoding.two (rex true false false (dst ≥ 8)) (0xB8 + (dst &&& 7))) ++ u64LE imm
 
 /-- `MOV dst64, [base + disp]` (`REX.W 8B /r`). -/
-def encLoad64Disp (dst base : PReg) (disp : Int) : List UInt8 :=
-  [rex true (dst ≥ 8) false (base ≥ 8), 0x8B] ++ memBaseDisp dst base disp
+def encLoad64Disp (dst base : PReg) (disp : Int) : Encoding :=
+  (Encoding.two (rex true (dst ≥ 8) false (base ≥ 8)) 0x8B) ++ memBaseDisp dst base disp
 
 /-- `MOV [base + disp], src64` (`REX.W 89 /r`). -/
-def encStore64Disp (base src : PReg) (disp : Int) : List UInt8 :=
-  [rex true (src ≥ 8) false (base ≥ 8), 0x89] ++ memBaseDisp src base disp
+def encStore64Disp (base src : PReg) (disp : Int) : Encoding :=
+  (Encoding.two (rex true (src ≥ 8) false (base ≥ 8)) 0x89) ++ memBaseDisp src base disp
 
 /-- Indexed load `dst := [base + idx]` for `MemWidth` (`w8..w64`) with zero/sign extension. -/
-def encLoadIndexed (w : MemWidth) (zext : Bool) (dst base idx : PReg) : List UInt8 :=
+def encLoadIndexed (w : MemWidth) (zext : Bool) (dst base idx : PReg) : Encoding :=
   let r := dst ≥ 8
   let x := idx ≥ 8
   let b := base ≥ 8
   match w, zext with
-  | .w8, true   => rexOpt32 r x b ++ [0x0F, 0xB6] ++ memBaseIdx dst base idx
-  | .w8, false  => [rex true r x b, 0x0F, 0xBE] ++ memBaseIdx dst base idx
-  | .w16, true  => rexOpt32 r x b ++ [0x0F, 0xB7] ++ memBaseIdx dst base idx
-  | .w16, false => [rex true r x b, 0x0F, 0xBF] ++ memBaseIdx dst base idx
-  | .w32, true  => rexOpt32 r x b ++ [0x8B] ++ memBaseIdx dst base idx
-  | .w32, false => [rex true r x b, 0x63] ++ memBaseIdx dst base idx
-  | _, _        => [rex true r x b, 0x8B] ++ memBaseIdx dst base idx
+  | .w8, true   => rexOpt32 r x b ++ (Encoding.two 0x0F 0xB6) ++ memBaseIdx dst base idx
+  | .w8, false  => (Encoding.three (rex true r x b) 0x0F 0xBE) ++ memBaseIdx dst base idx
+  | .w16, true  => rexOpt32 r x b ++ (Encoding.two 0x0F 0xB7) ++ memBaseIdx dst base idx
+  | .w16, false => (Encoding.three (rex true r x b) 0x0F 0xBF) ++ memBaseIdx dst base idx
+  | .w32, true  => rexOpt32 r x b ++ (Encoding.one 0x8B) ++ memBaseIdx dst base idx
+  | .w32, false => (Encoding.two (rex true r x b) 0x63) ++ memBaseIdx dst base idx
+  | _, _        => (Encoding.two (rex true r x b) 0x8B) ++ memBaseIdx dst base idx
 
 /-- Indexed store `[base + idx] := src` for `MemWidth` (`w8..w64`). -/
-def encStoreIndexed (w : MemWidth) (base idx src : PReg) : List UInt8 :=
+def encStoreIndexed (w : MemWidth) (base idx src : PReg) : Encoding :=
   let r := src ≥ 8
   let x := idx ≥ 8
   let b := base ≥ 8
   match w with
-  | .w8  => [rex false r x b, 0x88] ++ memBaseIdx src base idx
-  | .w16 => [0x66] ++ rexOpt32 r x b ++ [0x89] ++ memBaseIdx src base idx
-  | .w32 => rexOpt32 r x b ++ [0x89] ++ memBaseIdx src base idx
-  | _    => [rex true r x b, 0x89] ++ memBaseIdx src base idx
+  | .w8  => (Encoding.two (rex false r x b) 0x88) ++ memBaseIdx src base idx
+  | .w16 => (Encoding.one 0x66) ++ rexOpt32 r x b ++ (Encoding.one 0x89) ++ memBaseIdx src base idx
+  | .w32 => rexOpt32 r x b ++ (Encoding.one 0x89) ++ memBaseIdx src base idx
+  | _    => (Encoding.two (rex true r x b) 0x89) ++ memBaseIdx src base idx
 
 /-- `ADD/OR/AND/SUB/XOR/CMP dst, src` (64-bit or 32-bit). -/
-def encBinRr (is64 : Bool) (opc : UInt8) (dst src : PReg) : List UInt8 :=
-  let pref := if is64 then [rex true (src ≥ 8) false (dst ≥ 8)] else rexOpt32 (src ≥ 8) false (dst ≥ 8)
-  pref ++ [opc, modrm 3 src dst]
+def encBinRr (is64 : Bool) (opc : UInt8) (dst src : PReg) : Encoding :=
+  let pref := if is64 then (Encoding.one (rex true (src ≥ 8) false (dst ≥ 8))) else rexOpt32 (src ≥ 8) false (dst ≥ 8)
+  pref ++ (Encoding.two opc (modrm 3 src dst))
 
 /-- Group-1 immediate `op dst, sign-ext imm32` (`83 /ext ib` when `fitsDisp8`, `81 /ext id` otherwise). -/
-def encGrp1Imm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm : Int) : List UInt8 :=
-  let pref := if is64 then [rex true false false (dst ≥ 8)] else rexOpt32 false false (dst ≥ 8)
+def encGrp1Imm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm : Int) : Encoding :=
+  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
   if fitsDisp8 imm then
-    pref ++ [0x83, modrm 3 ext dst, disp8Byte imm]
+    pref ++ (Encoding.three 0x83 (modrm 3 ext dst) (disp8Byte imm))
   else
-    pref ++ [0x81, modrm 3 ext dst] ++ disp32Bytes imm
+    pref ++ (Encoding.two 0x81 (modrm 3 ext dst)) ++ disp32Bytes imm
 
 /-- `SHL/SHR/SAR dst, CL` (`D3 /ext`). -/
-def encShiftCl (is64 : Bool) (ext : UInt8) (dst : PReg) : List UInt8 :=
-  let pref := if is64 then [rex true false false (dst ≥ 8)] else rexOpt32 false false (dst ≥ 8)
-  pref ++ [0xD3, modrm 3 ext dst]
+def encShiftCl (is64 : Bool) (ext : UInt8) (dst : PReg) : Encoding :=
+  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
+  pref ++ (Encoding.two 0xD3 (modrm 3 ext dst))
 
 /-- `SHL/SHR/SAR dst, imm8` (`C1 /ext ib`). -/
-def encShiftImm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm8 : UInt8) : List UInt8 :=
-  let pref := if is64 then [rex true false false (dst ≥ 8)] else rexOpt32 false false (dst ≥ 8)
-  pref ++ [0xC1, modrm 3 ext dst, imm8]
+def encShiftImm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm8 : UInt8) : Encoding :=
+  let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
+  pref ++ (Encoding.three 0xC1 (modrm 3 ext dst) imm8)
 
 /-- `IMUL dst, src` (`0F AF /r`). -/
-def encImulRr (is64 : Bool) (dst src : PReg) : List UInt8 :=
-  let pref := if is64 then [rex true (dst ≥ 8) false (src ≥ 8)] else rexOpt32 (dst ≥ 8) false (src ≥ 8)
-  pref ++ [0x0F, 0xAF, modrm 3 dst src]
+def encImulRr (is64 : Bool) (dst src : PReg) : Encoding :=
+  let pref := if is64 then (Encoding.one (rex true (dst ≥ 8) false (src ≥ 8))) else rexOpt32 (dst ≥ 8) false (src ≥ 8)
+  pref ++ (Encoding.three 0x0F 0xAF (modrm 3 dst src))
 
 /-- SETcc writes AL, then MOVZX writes the entire result register. -/
-private def encSetccInto (dst : PReg) (ccCode : UInt8) : List UInt8 :=
-  [0x0F, 0x90 + (ccCode &&& 15), 0xC0, rex true (dst ≥ 8) false false,
-   0x0F, 0xB6, modrm 3 dst rax]
+private def encSetccInto (dst : PReg) (ccCode : UInt8) : Encoding :=
+  (Encoding.four 0x0F (0x90 + (ccCode &&& 15)) 0xC0 (rex true (dst ≥ 8) false false) ++ Encoding.three 0x0F 0xB6 (modrm 3 dst rax))
 
-def encSetccRax (ccCode : UInt8) : List UInt8 := encSetccInto rax ccCode
+def encSetccRax (ccCode : UInt8) : Encoding := encSetccInto rax ccCode
 
-private def encCmov (ccCode : UInt8) (dst src : PReg) : List UInt8 :=
-  [rex true (dst ≥ 8) false (src ≥ 8), 0x0F, 0x40 + ccCode, modrm 3 dst src]
+private def encCmov (ccCode : UInt8) (dst src : PReg) : Encoding :=
+  (Encoding.four (rex true (dst ≥ 8) false (src ≥ 8)) 0x0F (0x40 + ccCode) (modrm 3 dst src))
 
-private def encLeaDisp (dst base : PReg) (disp : Int) : List UInt8 :=
-  [rex true (dst ≥ 8) false (base ≥ 8), 0x8D] ++ memBaseDisp dst base disp
+private def encLeaDisp (dst base : PReg) (disp : Int) : Encoding :=
+  (Encoding.two (rex true (dst ≥ 8) false (base ≥ 8)) 0x8D) ++ memBaseDisp dst base disp
 
 def x64CondCode : CmpCond → UInt8
   | .eq  => 0x4 -- E
@@ -252,39 +243,39 @@ def x64CondCode : CmpCond → UInt8
   | .sge => 0xD -- GE
 
 /-- Branch instructions: short (`2 B`) or near (`5 B` / `6 B`). -/
-def encJmp (short : Bool) (disp : Int) : List UInt8 :=
-  if short then [0xEB, disp8Byte disp]
-  else [0xE9] ++ disp32Bytes disp
+def encJmp (short : Bool) (disp : Int) : Encoding :=
+  if short then (Encoding.two 0xEB (disp8Byte disp))
+  else (Encoding.one 0xE9) ++ disp32Bytes disp
 
-def encJcc (ccCode : UInt8) (short : Bool) (disp : Int) : List UInt8 :=
-  if short then [0x70 + (ccCode &&& 15), disp8Byte disp]
-  else [0x0F, 0x80 + (ccCode &&& 15)] ++ disp32Bytes disp
+def encJcc (ccCode : UInt8) (short : Bool) (disp : Int) : Encoding :=
+  if short then (Encoding.two (0x70 + (ccCode &&& 15)) (disp8Byte disp))
+  else (Encoding.two 0x0F (0x80 + (ccCode &&& 15))) ++ disp32Bytes disp
 
-def encCallRel32 (disp : Int) : List UInt8 :=
-  [0xE8] ++ disp32Bytes disp
+def encCallRel32 (disp : Int) : Encoding :=
+  (Encoding.one 0xE8) ++ disp32Bytes disp
 
-def encRet : List UInt8 := [0xC3]
-def encUd2 : List UInt8 := [0x0F, 0x0B]
+def encRet : Encoding := (Encoding.one 0xC3)
+def encUd2 : Encoding := (Encoding.two 0x0F 0x0B)
 
 /-- SSE/SSE2/SSSE3/SSE4.1 register-register encoder (`[pref] [REX] [opc...] ModRM(3, reg, rm)`). -/
-def encSseRR (pref opc : List UInt8) (reg rm : PReg) (rexW : Bool := false) : List UInt8 :=
+def encSseRR (pref opc : Encoding) (reg rm : PReg) (rexW : Bool := false) : Encoding :=
   let needRex := rexW || reg ≥ 8 || rm ≥ 8
-  pref ++ (if needRex then [rex rexW (reg ≥ 8) false (rm ≥ 8)] else []) ++ opc ++ [modrm 3 reg rm]
+  pref ++ (if needRex then (Encoding.one (rex rexW (reg ≥ 8) false (rm ≥ 8))) else Encoding.nil) ++ opc ++ (Encoding.one (modrm 3 reg rm))
 
-def encSseRRI (pref opc : List UInt8) (reg rm : PReg) (imm8 : UInt8) (rexW : Bool := false) : List UInt8 :=
-  encSseRR pref opc reg rm rexW ++ [imm8]
+def encSseRRI (pref opc : Encoding) (reg rm : PReg) (imm8 : UInt8) (rexW : Bool := false) : Encoding :=
+  encSseRR pref opc reg rm rexW ++ (Encoding.one imm8)
 
-def encMovdquLdDisp (dst base : PReg) (disp : Int) : List UInt8 :=
-  [0xF3] ++ rexOpt32 (dst ≥ 8) false (base ≥ 8) ++ [0x0F, 0x6F] ++ memBaseDisp dst base disp
+def encMovdquLdDisp (dst base : PReg) (disp : Int) : Encoding :=
+  (Encoding.one 0xF3) ++ rexOpt32 (dst ≥ 8) false (base ≥ 8) ++ (Encoding.two 0x0F 0x6F) ++ memBaseDisp dst base disp
 
-def encMovdquStDisp (base src : PReg) (disp : Int) : List UInt8 :=
-  [0xF3] ++ rexOpt32 (src ≥ 8) false (base ≥ 8) ++ [0x0F, 0x7F] ++ memBaseDisp src base disp
+def encMovdquStDisp (base src : PReg) (disp : Int) : Encoding :=
+  (Encoding.one 0xF3) ++ rexOpt32 (src ≥ 8) false (base ≥ 8) ++ (Encoding.two 0x0F 0x7F) ++ memBaseDisp src base disp
 
-def encLoad128Indexed (dst base idx : PReg) : List UInt8 :=
-  [0xF3] ++ rexOpt32 (dst ≥ 8) (idx ≥ 8) (base ≥ 8) ++ [0x0F, 0x6F] ++ memBaseIdx dst base idx
+def encLoad128Indexed (dst base idx : PReg) : Encoding :=
+  (Encoding.one 0xF3) ++ rexOpt32 (dst ≥ 8) (idx ≥ 8) (base ≥ 8) ++ (Encoding.two 0x0F 0x6F) ++ memBaseIdx dst base idx
 
-def encStore128Indexed (base idx src : PReg) : List UInt8 :=
-  [0xF3] ++ rexOpt32 (src ≥ 8) (idx ≥ 8) (base ≥ 8) ++ [0x0F, 0x7F] ++ memBaseIdx src base idx
+def encStore128Indexed (base idx src : PReg) : Encoding :=
+  (Encoding.one 0xF3) ++ rexOpt32 (src ≥ 8) (idx ≥ 8) (base ≥ 8) ++ (Encoding.two 0x0F 0x7F) ++ memBaseIdx src base idx
 
 /-! ## 3. Stack Frame & `RegLoc` Materialization Helpers -/
 
@@ -296,48 +287,48 @@ def encStore128Indexed (base idx src : PReg) : List UInt8 :=
   -(48 + 8 * (numSpills.toNat : Int) + 16 * ((s128.toNat : Int) + 1))
 
 /-- Read an SSA `VReg` into target physical GPR `dst`. -/
-def loadVRegInto (plan : AllocPlan) (r : VReg) (dst : PReg) : List UInt8 :=
+def loadVRegInto (plan : AllocPlan) (r : VReg) (dst : PReg) : Encoding :=
   match plan.locOf r with
   | .physGpr p  => encMov64rr dst (physGprOf p)
   | .spill s    => encLoad64Disp dst rbp (spillDisp s)
-  | .physSimd p => encSseRR [0x66] [0x0F, 0x7E] (physSimdOf p) dst true
+  | .physSimd p => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) (physSimdOf p) dst true
   | .spill128 s => encLoad64Disp dst rbp (spill128Disp plan.numSpills s)
   | .erased     => encMov64ri dst 0
 
 /-- Store value currently in GPR `src` into SSA `VReg` `r`'s assigned `RegLoc`. -/
-def storeFromIntoVReg (plan : AllocPlan) (src : PReg) (r : VReg) : List UInt8 :=
+def storeFromIntoVReg (plan : AllocPlan) (src : PReg) (r : VReg) : Encoding :=
   match plan.locOf r with
   | .physGpr p  => encMov64rr (physGprOf p) src
   | .spill s    => encStore64Disp rbp src (spillDisp s)
-  | .physSimd p => encSseRR [0x66] [0x0F, 0x6E] (physSimdOf p) src true
-  | .spill128 s => encSseRR [0x66] [0x0F, 0x6E] xmm15 src true ++ encMovdquStDisp rbp xmm15 (spill128Disp plan.numSpills s)
-  | .erased     => []
+  | .physSimd p => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) (physSimdOf p) src true
+  | .spill128 s => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 src true ++ encMovdquStDisp rbp xmm15 (spill128Disp plan.numSpills s)
+  | .erased     => Encoding.nil
 
 /-- Read an SSA `VReg` (`f32`/`f64`/`v128` or GPR) into target 128-bit XMM register `dstX`. -/
-def loadSimdInto (plan : AllocPlan) (r : VReg) (dstX : PReg) : List UInt8 :=
+def loadSimdInto (plan : AllocPlan) (r : VReg) (dstX : PReg) : Encoding :=
   match plan.locOf r with
-  | .physSimd p => if dstX == physSimdOf p then [] else encSseRR [0xF3] [0x0F, 0x6F] dstX (physSimdOf p)
+  | .physSimd p => if dstX == physSimdOf p then Encoding.nil else encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) dstX (physSimdOf p)
   | .spill128 s => encMovdquLdDisp dstX rbp (spill128Disp plan.numSpills s)
-  | .physGpr p  => encSseRR [0x66] [0x0F, 0x6E] dstX (physGprOf p) true
-  | .spill s    => encLoad64Disp rax rbp (spillDisp s) ++ encSseRR [0x66] [0x0F, 0x6E] dstX rax true
-  | .erased     => encSseRR [0x66] [0x0F, 0xEF] dstX dstX
+  | .physGpr p  => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) dstX (physGprOf p) true
+  | .spill s    => encLoad64Disp rax rbp (spillDisp s) ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) dstX rax true
+  | .erased     => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) dstX dstX
 
 /-- Store 128-bit XMM value `srcX` into SSA `VReg` `r`'s assigned `RegLoc`. -/
-def storeSimdFrom (plan : AllocPlan) (srcX : PReg) (r : VReg) : List UInt8 :=
+def storeSimdFrom (plan : AllocPlan) (srcX : PReg) (r : VReg) : Encoding :=
   match plan.locOf r with
-  | .physSimd p => if physSimdOf p == srcX then [] else encSseRR [0xF3] [0x0F, 0x6F] (physSimdOf p) srcX
+  | .physSimd p => if physSimdOf p == srcX then Encoding.nil else encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) (physSimdOf p) srcX
   | .spill128 s => encMovdquStDisp rbp srcX (spill128Disp plan.numSpills s)
-  | .physGpr p  => encSseRR [0x66] [0x0F, 0x7E] srcX (physGprOf p) true
-  | .spill s    => encSseRR [0x66] [0x0F, 0x7E] srcX rax true ++ encStore64Disp rbp rax (spillDisp s)
-  | .erased     => []
+  | .physGpr p  => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) srcX (physGprOf p) true
+  | .spill s    => encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) srcX rax true ++ encStore64Disp rbp rax (spillDisp s)
+  | .erased     => Encoding.nil
 
-private def copyGpr (srcPlan dstPlan : AllocPlan) (a f : VReg) : List UInt8 :=
+private def copyGpr (srcPlan dstPlan : AllocPlan) (a f : VReg) : Encoding :=
   match srcPlan.locOf a, dstPlan.locOf f with
   | .physGpr p, _ => storeFromIntoVReg dstPlan (physGprOf p) f
   | _, .physGpr p => loadVRegInto srcPlan a (physGprOf p)
   | _, _ => loadVRegInto srcPlan a rax ++ storeFromIntoVReg dstPlan rax f
 
-private def copySimd (srcPlan dstPlan : AllocPlan) (a f : VReg) : List UInt8 :=
+private def copySimd (srcPlan dstPlan : AllocPlan) (a f : VReg) : Encoding :=
   match srcPlan.locOf a, dstPlan.locOf f with
   | .physSimd p, _ => storeSimdFrom dstPlan (physSimdOf p) f
   | _, .physSimd p => loadSimdInto srcPlan a (physSimdOf p)
@@ -345,12 +336,12 @@ private def copySimd (srcPlan dstPlan : AllocPlan) (a f : VReg) : List UInt8 :=
 
 /-- Rotate block arguments through `rdx` and `xmm14`. Spill-to-spill copies
     use `rax` and `xmm15`, so a saved cycle value survives intervening moves. -/
-def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg) : List UInt8 :=
-  let gprBytes := (scheduleParallelMoves srcPlan dstPlan actuals formals false).flatMap fun
+def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg) : Encoding :=
+  let gprBytes := (scheduleParallelMoves srcPlan dstPlan actuals formals false).encode fun
     | .copy a f => copyGpr srcPlan dstPlan a f
     | .save a => loadVRegInto srcPlan a rdx
     | .restore f => storeFromIntoVReg dstPlan rdx f
-  let simdBytes := (scheduleParallelMoves srcPlan dstPlan actuals formals true).flatMap fun
+  let simdBytes := (scheduleParallelMoves srcPlan dstPlan actuals formals true).encode fun
     | .copy a f => copySimd srcPlan dstPlan a f
     | .save a => loadSimdInto srcPlan a xmm14
     | .restore f => storeSimdFrom dstPlan xmm14 f
@@ -358,52 +349,42 @@ def emitParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List VReg
 
 /-- Save only the given volatile allocation indices (`4..9`), padding an odd count with
     the one-byte PUSH/POP of scratch RCX to keep RSP 16-byte aligned. -/
-private def callerSavesList (regs : List UInt8) : List PReg :=
+private def callerSavesList (regs : List PReg) : List PReg :=
   (regs.map physGprOf) ++ (if regs.length % 2 == 0 then [] else [rcx])
 
 /-- The allocator uses a prefix of the register file. Save just its volatile
     suffix, padding an odd count with the one-byte PUSH/POP of scratch RCX. -/
 private def callerSaves (plan : AllocPlan) : List PReg :=
-  callerSavesList (([4, 5, 6, 7, 8, 9] : List UInt8).filter (· < plan.numPhysUsed))
+  callerSavesList (([4, 5, 6, 7, 8, 9] : List PReg).filter (· < plan.numPhysUsed))
 
 /-- Per-call-site volatile GPR saves: only save volatile physical GPRs (`4..9`) that hold
     a value actually live across this `.call` (`tokOut`). Falls back to `callerSaves plan`
     if `fn` does not record `tokOut` (e.g. standalone slot tests). -/
-private def callerSavesForCall (live : List (VReg × List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
-  let usedVolatile := ([4, 5, 6, 7, 8, 9] : List UInt8).filter fun p =>
-    plan.locs.contains (.physGpr p)
-  if usedVolatile.isEmpty then []
-  else
-    match live.find? (fun p => p.1 == tokOut) with
-    | none => callerSaves plan
-    | some (_, liveAcross) =>
-      let liveVol := usedVolatile.filter fun p =>
-        liveAcross.any fun r => plan.locOf r == .physGpr p
-      callerSavesList liveVol
+private def callerSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+  match live[tokOut.toNat]? with
+  | none => callerSaves plan
+  | some liveAcross =>
+    callerSavesList (([4, 5, 6, 7, 8, 9] : List PReg).filter fun p =>
+      liveAcross.any fun r => plan.locOf r == .physGpr p)
 
 /-- Per-call-site volatile SIMD saves: all allocatable `xmm0..xmm11` are caller-saved on
     SysV AMD64. Save every `physSimd` register holding a value live across `.call` (`tokOut`). -/
-def callerSimdSavesForCall (live : List (VReg × List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
-  let usedSimd := ((List.range 12).map Nat.toUInt8).filter fun p =>
-    plan.locs.contains (RegLoc.physSimd p)
-  if usedSimd.isEmpty then []
-  else
-    let liveSimd :=
-      match live.find? (fun p => p.1 == tokOut) with
-      | none => usedSimd
-      | some (_, liveAcross) =>
-        usedSimd.filter fun p =>
-          liveAcross.any fun r => plan.locOf r == RegLoc.physSimd p
-    liveSimd.map physSimdOf
+def callerSimdSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+  let bank := (List.range 12).map Nat.toUInt8
+  let regs := match live[tokOut.toNat]? with
+    | none => bank.filter fun p => plan.locs.contains (RegLoc.physSimd p)
+    | some liveAcross => bank.filter fun p =>
+      liveAcross.any fun r => plan.locOf r == RegLoc.physSimd p
+  regs.map physSimdOf
 
 /-- Save and restore 128-bit XMM registers on the stack in 16-byte-aligned chunks (`0` bytes when empty). -/
-private def emitSimdCallerSaves (regs : List PReg) : List UInt8 × List UInt8 :=
-  if regs.isEmpty then ([], []) else
+private def emitSimdCallerSaves (regs : List PReg) : Encoding × Encoding :=
+  if regs.isEmpty then (Encoding.nil, Encoding.nil) else
   let bytes : Nat := 16 * regs.length
   let save := encGrp1Imm true 5 rsp bytes ++
-    (regs.zipIdx.flatMap fun (x, i) => encMovdquStDisp rsp x (16 * i : Int))
+    (regs.zipIdx.encode fun (x, i) => encMovdquStDisp rsp x (16 * i : Int))
   let restore :=
-    (regs.zipIdx.flatMap fun (x, i) => encMovdquLdDisp x rsp (16 * i : Int)) ++
+    (regs.zipIdx.encode fun (x, i) => encMovdquLdDisp x rsp (16 * i : Int)) ++
     encGrp1Imm true 0 rsp bytes
   (save, restore)
 
@@ -411,7 +392,7 @@ private def emitSimdCallerSaves (regs : List PReg) : List UInt8 × List UInt8 :=
     no allocation index, participate just like RSI, R8 and R9. Delay all
     non-GPR sources until the old argument registers have no readers.
     RDI may itself hold an actual, so install the arena pointer last. -/
-private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : List UInt8 :=
+private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : Encoding :=
   let args := (actuals.take 5).zipIdx
   let regs := args.filterMap fun (a, i) =>
     match plan.locOf a with
@@ -419,38 +400,38 @@ private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false
     | _ => none
   let bank := { plan with locs := ((List.range 16).map fun i => RegLoc.physGpr i.toUInt8).toArray }
   let moves := scheduleParallelMoves bank bank (regs.map Prod.fst) (regs.map Prod.snd) false
-  let copies := moves.flatMap fun
+  let copies := moves.encode fun
     | .copy src dst => encMov64rr dst.toUInt8 src.toUInt8
     | .save src => encMov64rr rax src.toUInt8
     | .restore dst => encMov64rr dst.toUInt8 rax
-  let loads := args.flatMap fun (a, i) =>
+  let loads := args.encode fun (a, i) =>
     match plan.locOf a with
-    | .physGpr _ => []
+    | .physGpr _ => Encoding.nil
     | _ => loadVRegInto plan a (abiArgReg i)
-  copies ++ loads ++ if heap then [] else encMov64rr rdi r15
+  copies ++ loads ++ if heap then Encoding.nil else encMov64rr rdi r15
 
 /-- Only arguments beyond R9 occupy outgoing stack slots. Push right to
     left before overwriting any sources, with padding above the last word.
     Spill loads remain relative to RBP throughout. -/
-private def emitStackArgs (plan : AllocPlan) (args : List VReg) : List UInt8 × List UInt8 :=
-  if args.isEmpty then ([], []) else
+private def emitStackArgs (plan : AllocPlan) (args : List VReg) : Encoding × Encoding :=
+  if args.isEmpty then (Encoding.nil, Encoding.nil) else
   let pad := args.length % 2
-  let stores := args.reverse.flatMap fun a =>
+  let stores := args.reverse.encode fun a =>
     match plan.locOf a with
     | .physGpr p => encPush (physGprOf p)
     | _ => loadVRegInto plan a rax ++ encPush rax
-  ((if pad == 0 then [] else encPush rax) ++ stores,
+  ((if pad == 0 then Encoding.nil else encPush rax) ++ stores,
     encGrp1Imm true 0 rsp (8 * (args.length + pad) : Nat))
 
 /-- Store incoming spill/SIMD words before any register is overwritten.
     Schedule the remaining copies by architectural register number, using
     RAX to rotate cycles. Stack words are loaded after the last copy. -/
-def incoming (fn : SinterFunc) (plan : AllocPlan) (stackBase := rbp) (first : Nat := 16) : List UInt8 :=
+def incoming (fn : SinterFunc) (plan : AllocPlan) (stackBase := rbp) (first : Nat := 16) : Encoding :=
   let args := entryFormals fn
   let ins := (args.take 5).zipIdx
-  let stores := ins.flatMap fun (f,i) =>
+  let stores := ins.encode fun (f,i) =>
     match plan.locOf f with
-    | .physGpr _ => []
+    | .physGpr _ => Encoding.nil
     | _ => storeFromIntoVReg plan (abiArgReg i) f
   let regs := ins.filterMap fun (f,i) =>
     match plan.locOf f with
@@ -458,30 +439,31 @@ def incoming (fn : SinterFunc) (plan : AllocPlan) (stackBase := rbp) (first : Na
     | _ => none
   let bank := { plan with locs := ((List.range 16).map fun i => RegLoc.physGpr i.toUInt8).toArray }
   let moves := scheduleParallelMoves bank bank (regs.map Prod.fst) (regs.map Prod.snd) false
-  let copies := moves.flatMap fun
+  let copies := moves.encode fun
     | .copy a f => encMov64rr f.toUInt8 a.toUInt8
     | .save a => encMov64rr rax a.toUInt8
     | .restore f => encMov64rr f.toUInt8 rax
-  let stack := (args.drop 5).zipIdx.flatMap fun (f,i) =>
+  let stack := (args.drop 5).zipIdx.encode fun (f,i) =>
     let disp : Int := (first + 8 * i : Nat)
     match plan.locOf f with
     | .physGpr p => encLoad64Disp (physGprOf p) stackBase disp
-    | .erased => []
+    | .erased => Encoding.nil
     | _ => encLoad64Disp rax stackBase disp ++ storeFromIntoVReg plan rax f
   stores ++ copies ++ stack
 
 /-- Reserve the fixed observation spill offsets only for spilling functions.
     With no spills the alignment pad depends just on the pushed words. -/
-private def frameLayout (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :
+private def frameLayout (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
+    (table := usesTable fn) (calls := hasCalls fn) :
     Bool × List PReg × Bool × Nat :=
-  let pin := !heap && usesTable fn
+  let pin := !heap && table
   let saves := (savedGprs plan [0,1,2,3]).map physGprOf ++ if pin then [r15] else []
   let spills := plan.numSpills != 0 || plan.numSpill128 != 0
   let bytes := if spills then
       let raw := 40 + 8 * plan.numSpills.toNat + 16 * plan.numSpill128.toNat +
         (if plan.numSpill128 == 0 then 0 else 8)
       (raw + 15) / 16 * 16 - 8 * saves.length
-    else if hasCalls fn && saves.length % 2 == 0 then 8 else 0
+    else if calls && saves.length % 2 == 0 then 8 else 0
   (pin, saves, spills, bytes)
 
 /-- Incoming stack words are addressed through RSP in a frameless
@@ -489,19 +471,20 @@ private def frameLayout (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :
 private def stackWords (fp : Bool) (saved bytes : Nat) : PReg × Nat :=
   if fp then (rbp,16) else (rsp,8 * (saved + 1) + bytes)
 
-private def frame (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :
-    List UInt8 × List UInt8 :=
-  let (pin, saves, fp, bytes) := frameLayout fn plan heap
+private def frame (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
+    (table := usesTable fn) (calls := hasCalls fn) :
+    Encoding × Encoding :=
+  let (pin, saves, fp, bytes) := frameLayout fn plan heap table calls
   let (base, first) := stackWords fp saves.length bytes
-  let setup := (if fp then encPush rbp ++ encMov64rr rbp rsp else []) ++
-    saves.flatMap encPush ++ (if bytes == 0 then [] else encGrp1Imm true 5 rsp bytes) ++
-    (if pin then encMov64rr r15 rdi else []) ++
+  let setup := (if fp then encPush rbp ++ encMov64rr rbp rsp else Encoding.nil) ++
+    saves.encode encPush ++ (if bytes == 0 then Encoding.nil else encGrp1Imm true 5 rsp bytes) ++
+    (if pin then encMov64rr r15 rdi else Encoding.nil) ++
     incoming fn plan base first
-  let teardown := (if bytes == 0 then [] else encGrp1Imm true 0 rsp bytes) ++
-    saves.reverse.flatMap encPop ++ (if fp then encPop rbp else [])
+  let teardown := (if bytes == 0 then Encoding.nil else encGrp1Imm true 0 rsp bytes) ++
+    saves.reverse.encode encPop ++ (if fp then encPop rbp else Encoding.nil)
   (setup, teardown)
 
-def emitPrologue (fn : SinterFunc) (plan : AllocPlan) : List UInt8 :=
+def emitPrologue (fn : SinterFunc) (plan : AllocPlan) : Encoding :=
   (frame fn plan false).1
 
 def flow (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :=
@@ -514,67 +497,67 @@ def flow (fn : SinterFunc) (plan : AllocPlan) (heap : Bool) :=
     In the 99.9999% ordered non-NaN hot path, executes just 3 macro-fused SSE instructions
     (`movdqu xmm14, xReg; cmpunordp{s,d} xmm14, xmm14; ptest xmm14, xmm14; jz +skip`)!
     Whenever ANY lane is NaN, falls into the exact Wasm canonical-NaN blend. -/
-def emitCanonNanRegX64 (xReg : PReg) (is64 : Bool) : List UInt8 :=
+def emitCanonNanRegX64 (xReg : PReg) (is64 : Bool) : Encoding :=
   let splatCanon :=
     if is64 then
       encMov64ri rax 0x7FF8000000000000 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm15 rax true ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm15 xmm15 0x44 -- PSHUFD xmm15, xmm15, 0x44 (broadcast qword)
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm15 xmm15 0x44 -- PSHUFD xmm15, xmm15, 0x44 (broadcast qword)
     else
       encMov64ri rax 0x7FC00000 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm15 rax false ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm15 xmm15 0x00 -- PSHUFD xmm15, xmm15, 0x00 (broadcast dword)
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax false ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm15 xmm15 0x00 -- PSHUFD xmm15, xmm15, 0x00 (broadcast dword)
   let cmpUnord :=
-    if is64 then encSseRRI [0x66] [0x0F, 0xC2] xmm14 xmm14 3 -- CMPUNORDPD xmm14, xmm14
-    else encSseRRI [] [0x0F, 0xC2] xmm14 xmm14 3             -- CMPUNORDPS xmm14, xmm14
+    if is64 then encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0xC2) xmm14 xmm14 3 -- CMPUNORDPD xmm14, xmm14
+    else encSseRRI Encoding.nil (Encoding.two 0x0F 0xC2) xmm14 xmm14 3             -- CMPUNORDPS xmm14, xmm14
   let coldFix :=
     splatCanon ++
-    encSseRR [0x66] [0x0F, 0xDB] xmm15 xmm14 ++ -- PAND xmm15, xmm14
-    encSseRR [0x66] [0x0F, 0xDF] xmm14 xReg ++  -- PANDN xmm14, xReg
-    encSseRR [0xF3] [0x0F, 0x6F] xReg xmm14 ++
-    encSseRR [0x66] [0x0F, 0xEB] xReg xmm15     -- POR xReg, xmm15
-  encSseRR [0xF3] [0x0F, 0x6F] xmm14 xReg ++
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm15 xmm14 ++ -- PAND xmm15, xmm14
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDF) xmm14 xReg ++  -- PANDN xmm14, xReg
+    encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xReg xmm14 ++
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) xReg xmm15     -- POR xReg, xmm15
+  encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm14 xReg ++
   cmpUnord ++
-  encSseRR [0x66] [0x0F, 0x38, 0x17] xmm14 xmm14 ++ -- PTEST xmm14, xmm14 (ZF=1 iff 0 NaN lanes!)
+  encSseRR (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x17) xmm14 xmm14 ++ -- PTEST xmm14, xmm14 (ZF=1 iff 0 NaN lanes!)
   encJcc 0x4 true (coldFix.length : Int) ++         -- JZ +coldFix.length
   coldFix
 
-@[inline] def emitCanonNanX64 (is64 : Bool) : List UInt8 :=
+@[inline] def emitCanonNanX64 (is64 : Bool) : Encoding :=
   emitCanonNanRegX64 xmm12 is64
 
 /-- Wasm signed-zero + canonical-NaN `min`/`max` on `xmm12` (a) and `xmm13` (b) -> `xmm12`:
     Fast-paths the ordered case via `PTEST + JZ` over the cold canonical-NaN splat! -/
-def emitWasmMinMaxX64 (is64 isMax : Bool) : List UInt8 :=
-  let pref := if is64 then [0x66] else []
+def emitWasmMinMaxX64 (is64 isMax : Bool) : Encoding :=
+  let pref := if is64 then (Encoding.one 0x66) else Encoding.nil
   let minMaxOpc : UInt8 := if isMax then 0x5F else 0x5D
   let combOpc   : UInt8 := if isMax then 0xDB else 0xEB -- PAND for max (+0.0), POR for min (-0.0)
   let coldNan :=
     (if is64 then
-       encMov64ri rax 0x7FF8000000000000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax true ++
-       encSseRRI [0x66] [0x0F, 0x70] xmm15 xmm15 0x44
+       encMov64ri rax 0x7FF8000000000000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax true ++
+       encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm15 xmm15 0x44
      else
-       encMov64ri rax 0x7FC00000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax false ++
-       encSseRRI [0x66] [0x0F, 0x70] xmm15 xmm15 0x00) ++
-    encSseRR [0x66] [0x0F, 0xDB] xmm15 xmm12 ++ -- xmm15 := mask & canonNan
-    encSseRR [0x66] [0x0F, 0xDF] xmm12 xmm14 ++ -- xmm12 := ~mask & combRes
-    encSseRR [0x66] [0x0F, 0xEB] xmm12 xmm15 ++ -- xmm12 := (~mask & combRes) | (mask & canonNan)
-    encSseRR [0xF3] [0x0F, 0x6F] xmm14 xmm12    -- xmm14 := blended result
+       encMov64ri rax 0x7FC00000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax false ++
+       encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm15 xmm15 0x00) ++
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm15 xmm12 ++ -- xmm15 := mask & canonNan
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDF) xmm12 xmm14 ++ -- xmm12 := ~mask & combRes
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) xmm12 xmm15 ++ -- xmm12 := (~mask & combRes) | (mask & canonNan)
+    encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm14 xmm12    -- xmm14 := blended result
   -- xmm14 := MIN/MAX(a, b); xmm15 := MIN/MAX(b, a); xmm14 := COMB(xmm14, xmm15)
   -- xmm12 := CMPUNORD(a, b); if no NaNs (`PTEST xmm12, xmm12; JZ`), skip `coldNan`!
-  encSseRR [0xF3] [0x0F, 0x6F] xmm14 xmm12 ++
-  encSseRR pref [0x0F, minMaxOpc] xmm14 xmm13 ++
-  encSseRR [0xF3] [0x0F, 0x6F] xmm15 xmm13 ++
-  encSseRR pref [0x0F, minMaxOpc] xmm15 xmm12 ++
-  encSseRR [0x66] [0x0F, combOpc] xmm14 xmm15 ++
-  encSseRRI pref [0x0F, 0xC2] xmm12 xmm13 3 ++
-  encSseRR [0x66] [0x0F, 0x38, 0x17] xmm12 xmm12 ++
+  encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm14 xmm12 ++
+  encSseRR pref (Encoding.two 0x0F minMaxOpc) xmm14 xmm13 ++
+  encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm15 xmm13 ++
+  encSseRR pref (Encoding.two 0x0F minMaxOpc) xmm15 xmm12 ++
+  encSseRR (Encoding.one 0x66) (Encoding.two 0x0F combOpc) xmm14 xmm15 ++
+  encSseRRI pref (Encoding.two 0x0F 0xC2) xmm12 xmm13 3 ++
+  encSseRR (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x17) xmm12 xmm12 ++
   encJcc 0x4 true (coldNan.length : Int) ++
   coldNan ++
-  encSseRR [0xF3] [0x0F, 0x6F] xmm12 xmm14
+  encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm12 xmm14
 
 /-- Direct destination-XMM binary SSE helper (`0` scratch `MOVDQU`s when operands live in `xmm0..11`). -/
-private def emitSimdBinDirect (plan : AllocPlan) (comm : Bool) (pref opc : List UInt8)
-    (dst s1 s2 : VReg) : List UInt8 :=
+private def emitSimdBinDirect (plan : AllocPlan) (comm : Bool) (pref opc : Encoding)
+    (dst s1 s2 : VReg) : Encoding :=
   match plan.locOf dst, plan.locOf s2 with
   | .physSimd pD, .physSimd p2 =>
     let xD := physSimdOf pD
@@ -586,13 +569,13 @@ private def emitSimdBinDirect (plan : AllocPlan) (comm : Bool) (pref opc : List 
       | .physSimd p1 => encSseRR pref opc xD (physSimdOf p1)
       | _            => loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xD xmm12
     else
-      loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xmm12 x2 ++ encSseRR [0xF3] [0x0F, 0x6F] xD xmm12
+      loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xmm12 x2 ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xD xmm12
   | _, _ =>
     loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ encSseRR pref opc xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
 
 /-- Direct destination-XMM binary FP helper with cold-branch Wasm canonical-NaN guard. -/
-private def emitFpBinCanonDirect (plan : AllocPlan) (comm is64 : Bool) (pref opc : List UInt8)
-    (dst s1 s2 : VReg) : List UInt8 :=
+private def emitFpBinCanonDirect (plan : AllocPlan) (comm is64 : Bool) (pref opc : Encoding)
+    (dst s1 s2 : VReg) : Encoding :=
   match plan.locOf dst, plan.locOf s2 with
   | .physSimd pD, .physSimd p2 =>
     let xD := physSimdOf pD
@@ -604,293 +587,320 @@ private def emitFpBinCanonDirect (plan : AllocPlan) (comm is64 : Bool) (pref opc
       | .physSimd p1 => encSseRR pref opc xD (physSimdOf p1) ++ emitCanonNanRegX64 xD is64
       | _            => loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xD xmm12 ++ emitCanonNanRegX64 xD is64
     else
-      loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xmm12 x2 ++ emitCanonNanRegX64 xmm12 is64 ++ encSseRR [0xF3] [0x0F, 0x6F] xD xmm12
+      loadSimdInto plan s1 xmm12 ++ encSseRR pref opc xmm12 x2 ++ emitCanonNanRegX64 xmm12 is64 ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xD xmm12
   | _, _ =>
     loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ encSseRR pref opc xmm12 xmm13 ++ emitCanonNanX64 is64 ++ storeSimdFrom plan xmm12 dst
 
 /-- Emit x86-64 SSE2/SSSE3/SSE4.1 machine bytes for `SinterSlot.fpSimd`. -/
-def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm32 : UInt32) : List UInt8 :=
+def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm32 : UInt32) : Encoding :=
   match Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode with
   | none => encUd2
   | some op =>
-    let ucomiCmp (is64 : Bool) (fpCc : Sinter.Isa.FloatSimd.FpCmpOp) : List UInt8 :=
-      let ucomi := if is64 then encSseRR [0x66] [0x0F, 0x2E] xmm12 xmm13
-                   else encSseRR [] [0x0F, 0x2E] xmm12 xmm13
+    let ucomiCmp (is64 : Bool) (fpCc : Sinter.Isa.FloatSimd.FpCmpOp) : Encoding :=
+      let input (r : VReg) (scratch : PReg) : Encoding × PReg := match plan.locOf r with
+        | .physSimd p => (Encoding.nil, physSimdOf p)
+        | _ => (loadSimdInto plan r scratch, scratch)
+      let (lhs, x) := input s1 xmm12
+      let (rhs, y) := input s2 xmm13
+      let ucomi := if is64 then encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x2E) x y
+                   else encSseRR Encoding.nil (Encoding.two 0x0F 0x2E) x y
       -- UCOMISS/UCOMISD sets ZF=1,PF=1,CF=1 on unordered (NaN)!
-      let setLogic : List UInt8 :=
+      let setLogic : Encoding :=
         match fpCc with
-        | .eq => [0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC2, 0x21, 0xD0] -- sete al; setnp dl; and eax, edx
-        | .ne => [0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC2, 0x09, 0xD0] -- setne al; setp dl; or eax, edx
-        | .lt => encSseRR (if is64 then [0x66] else []) [0x0F, 0x2E] xmm13 xmm12 ++ [0x0F, 0x97, 0xC0] -- UCOMI b, a; seta al!
-        | .le => encSseRR (if is64 then [0x66] else []) [0x0F, 0x2E] xmm13 xmm12 ++ [0x0F, 0x93, 0xC0] -- UCOMI b, a; setae al!
-        | .gt => [0x0F, 0x97, 0xC0]                               -- seta al (CF=0 & ZF=0 -> false on NaN!)
-        | .ge => [0x0F, 0x93, 0xC0]                               -- setae al (CF=0 -> false on NaN!)
-      loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
+        | .eq => (Encoding.four 0x0F 0x94 0xC0 0x0F ++ Encoding.four 0x9B 0xC2 0x21 0xD0) -- sete al; setnp dl; and eax, edx
+        | .ne => (Encoding.four 0x0F 0x95 0xC0 0x0F ++ Encoding.four 0x9A 0xC2 0x09 0xD0) -- setne al; setp dl; or eax, edx
+        | .lt => encSseRR (if is64 then (Encoding.one 0x66) else Encoding.nil) (Encoding.two 0x0F 0x2E) y x ++ (Encoding.three 0x0F 0x97 0xC0) -- UCOMI b, a; seta al!
+        | .le => encSseRR (if is64 then (Encoding.one 0x66) else Encoding.nil) (Encoding.two 0x0F 0x2E) y x ++ (Encoding.three 0x0F 0x93 0xC0) -- UCOMI b, a; setae al!
+        | .gt => (Encoding.three 0x0F 0x97 0xC0)                               -- seta al (CF=0 & ZF=0 -> false on NaN!)
+        | .ge => (Encoding.three 0x0F 0x93 0xC0)                               -- setae al (CF=0 -> false on NaN!)
+      lhs ++ rhs ++
       (if fpCc == .lt || fpCc == .le then setLogic else ucomi ++ setLogic) ++
-      [0x0F, 0xB6, 0xC0] ++ storeFromIntoVReg plan rax dst
+      (Encoding.three 0x0F 0xB6 0xC0) ++ storeFromIntoVReg plan rax dst
     match op with
     | .f32FromBitsI32 =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax false ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax false ++ storeSimdFrom plan xmm12 dst
     | .i32FromBitsF32 =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0x66] [0x0F, 0x7E] xmm12 rax false ++ storeFromIntoVReg plan rax dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm12 rax false ++ storeFromIntoVReg plan rax dst
     | .f64FromBitsI64 =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
     | .i64FromBitsF64 =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0x66] [0x0F, 0x7E] xmm12 rax true ++ storeFromIntoVReg plan rax dst
-    | .f32Add => emitFpBinCanonDirect plan true  false [0xF3] [0x0F, 0x58] dst s1 s2
-    | .f32Sub => emitFpBinCanonDirect plan false false [0xF3] [0x0F, 0x5C] dst s1 s2
-    | .f32Mul => emitFpBinCanonDirect plan true  false [0xF3] [0x0F, 0x59] dst s1 s2
-    | .f32Div => emitFpBinCanonDirect plan false false [0xF3] [0x0F, 0x5E] dst s1 s2
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm12 rax true ++ storeFromIntoVReg plan rax dst
+    | .f32Add => emitFpBinCanonDirect plan true  false (Encoding.one 0xF3) (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f32Sub => emitFpBinCanonDirect plan false false (Encoding.one 0xF3) (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f32Mul => emitFpBinCanonDirect plan true  false (Encoding.one 0xF3) (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f32Div => emitFpBinCanonDirect plan false false (Encoding.one 0xF3) (Encoding.two 0x0F 0x5E) dst s1 s2
     | .f32Min => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 false false ++ storeSimdFrom plan xmm12 dst
     | .f32Max => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 false true ++ storeSimdFrom plan xmm12 dst
     | .f32Copysign =>
       loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
-      encMov64ri rax 0x7FFFFFFF ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax false ++
-      encMov64ri rax 0x80000000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax false ++
-      encSseRR [0x66] [0x0F, 0xDB] xmm12 xmm14 ++ encSseRR [0x66] [0x0F, 0xDB] xmm13 xmm15 ++
-      encSseRR [0x66] [0x0F, 0xEB] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      encMov64ri rax 0x7FFFFFFF ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax false ++
+      encMov64ri rax 0x80000000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax false ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm12 xmm14 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm13 xmm15 ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
     | .f32Abs =>
-      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x7FFFFFFF ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax false ++
-      encSseRR [0x66] [0x0F, 0xDB] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x7FFFFFFF ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax false ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .f32Neg =>
-      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x80000000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax false ++
-      encSseRR [0x66] [0x0F, 0xEF] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x80000000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax false ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .f32Sqrt =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0xF3] [0x0F, 0x51] xmm12 xmm12 ++ emitCanonNanX64 false ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x51) xmm12 xmm12 ++ emitCanonNanX64 false ++ storeSimdFrom plan xmm12 dst
     | .f32Eq => ucomiCmp false .eq | .f32Ne => ucomiCmp false .ne | .f32Lt => ucomiCmp false .lt
     | .f32Le => ucomiCmp false .le | .f32Gt => ucomiCmp false .gt | .f32Ge => ucomiCmp false .ge
     | .f32ConvertSI32 =>
-      loadVRegInto plan s1 rax ++ encSseRR [0xF3] [0x0F, 0x2A] xmm12 rax false ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x2A) xmm12 rax false ++ storeSimdFrom plan xmm12 dst
     | .f32ConvertUI32 =>
-      loadVRegInto plan s1 rax ++ [0x89, 0xC0] ++ encSseRR [0xF3] [0x0F, 0x2A] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
-    | .f64Add => emitFpBinCanonDirect plan true  true [0xF2] [0x0F, 0x58] dst s1 s2
-    | .f64Sub => emitFpBinCanonDirect plan false true [0xF2] [0x0F, 0x5C] dst s1 s2
-    | .f64Mul => emitFpBinCanonDirect plan true  true [0xF2] [0x0F, 0x59] dst s1 s2
-    | .f64Div => emitFpBinCanonDirect plan false true [0xF2] [0x0F, 0x5E] dst s1 s2
+      loadVRegInto plan s1 rax ++ (Encoding.two 0x89 0xC0) ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x2A) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+    -- Keep operand order even for add/mul. Swapping two NaNs can change
+    -- which payload survives. SSE needs a copy only for a destructive tie.
+    | .f64AddRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f64SubRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f64MulRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f64DivRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x5E) dst s1 s2
+    | .f64SqrtRaw =>
+      let (load, x) : Encoding × PReg := match plan.locOf s1 with
+        | .physSimd p => (Encoding.nil, physSimdOf p)
+        | _ => (loadSimdInto plan s1 xmm12, xmm12)
+      let d := match plan.locOf dst with
+        | .physSimd p => physSimdOf p
+        | _ => xmm12
+      load ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x51) d x ++ storeSimdFrom plan d dst
+    | .f64NegRaw =>
+      let d := match plan.locOf dst with
+        | .physSimd p => physSimdOf p
+        | _ => xmm12
+      -- PCMPEQD and PSLLQ synthesize the sign mask without a GPR.
+      loadSimdInto plan s1 d ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x76) xmm13 xmm13 ++
+        (Encoding.four 0x66 0x41 0x0F 0x73 ++ Encoding.two 0xF5 63) ++
+        encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x57) d xmm13 ++ storeSimdFrom plan d dst
+    | .f64Add => emitFpBinCanonDirect plan true  true (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f64Sub => emitFpBinCanonDirect plan false true (Encoding.one 0xF2) (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f64Mul => emitFpBinCanonDirect plan true  true (Encoding.one 0xF2) (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f64Div => emitFpBinCanonDirect plan false true (Encoding.one 0xF2) (Encoding.two 0x0F 0x5E) dst s1 s2
     | .f64Min => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true false ++ storeSimdFrom plan xmm12 dst
     | .f64Max => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true true ++ storeSimdFrom plan xmm12 dst
     | .f64Copysign =>
       loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
-      encMov64ri rax 0x7FFFFFFFFFFFFFFF ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax true ++
-      encMov64ri rax 0x8000000000000000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax true ++
-      encSseRR [0x66] [0x0F, 0xDB] xmm12 xmm14 ++ encSseRR [0x66] [0x0F, 0xDB] xmm13 xmm15 ++
-      encSseRR [0x66] [0x0F, 0xEB] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      encMov64ri rax 0x7FFFFFFFFFFFFFFF ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax true ++
+      encMov64ri rax 0x8000000000000000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax true ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm12 xmm14 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm13 xmm15 ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
     | .f64Abs =>
-      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x7FFFFFFFFFFFFFFF ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax true ++
-      encSseRR [0x66] [0x0F, 0xDB] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x7FFFFFFFFFFFFFFF ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax true ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .f64Neg =>
-      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x8000000000000000 ++ encSseRR [0x66] [0x0F, 0x6E] xmm14 rax true ++
-      encSseRR [0x66] [0x0F, 0xEF] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encMov64ri rax 0x8000000000000000 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax true ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .f64Sqrt =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0xF2] [0x0F, 0x51] xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x51) xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
     | .f64Eq => ucomiCmp true .eq | .f64Ne => ucomiCmp true .ne | .f64Lt => ucomiCmp true .lt
     | .f64Le => ucomiCmp true .le | .f64Gt => ucomiCmp true .gt | .f64Ge => ucomiCmp true .ge
     | .f64ConvertSI32 =>
-      loadVRegInto plan s1 rax ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax false ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) xmm12 rax false ++ storeSimdFrom plan xmm12 dst
     | .f64ConvertUI32 =>
-      loadVRegInto plan s1 rax ++ [0x89, 0xC0] ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ (Encoding.two 0x89 0xC0) ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
     | .f64ConvertSI64 =>
-      loadVRegInto plan s1 rax ++ encSseRR [0xF2] [0x0F, 0x2A] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
     | .f64ConvertUI64 =>
       -- CVTSI2SD is signed. In the upper half halve with a sticky low bit
       -- before rounding, then double the result exactly.
-      let cvt := encSseRR [0xF2] [0x0F,0x2A] xmm12 rax true
-      let high := [0x48,0x89,0xc2, 0x83,0xe2,1, 0x48,0xd1,0xe8, 0x48,0x09,0xd0] ++
-        cvt ++ encSseRR [0xF2] [0x0F,0x58] xmm12 xmm12
-      loadVRegInto plan s1 rax ++ [0x48,0x85,0xc0, 0x78,(cvt.length+2).toUInt8] ++
-        cvt ++ [0xeb,high.length.toUInt8] ++ high ++ storeSimdFrom plan xmm12 dst
+      let cvt := encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) xmm12 rax true
+      let high := (Encoding.four 0x48 0x89 0xc2 0x83 ++ Encoding.four 0xe2 1 0x48 0xd1 ++ Encoding.four 0xe8 0x48 0x09 0xd0) ++
+        cvt ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) xmm12 xmm12
+      loadVRegInto plan s1 rax ++ (Encoding.four 0x48 0x85 0xc0 0x78 ++ Encoding.one ((cvt.length+2).toUInt8)) ++
+        cvt ++ (Encoding.two 0xeb high.length.toUInt8) ++ high ++ storeSimdFrom plan xmm12 dst
     | .f64PromoteF32 =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0xF3] [0x0F, 0x5A] xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x5A) xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
     | .f32DemoteF64 =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0xF2] [0x0F, 0x5A] xmm12 xmm12 ++ emitCanonNanX64 false ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x5A) xmm12 xmm12 ++ emitCanonNanX64 false ++ storeSimdFrom plan xmm12 dst
     | .v128FromPair64 =>
       match plan.locOf dst with
       | .physSimd pD =>
         let xD := physSimdOf pD
-        let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
-        let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rdx, rdx)
-        pre1 ++ pre2 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 true ++ encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 1 true
-      | .erased => []
+        let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => (Encoding.nil, physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+        let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => (Encoding.nil, physGprOf p2) | _ => (loadVRegInto plan s2 rdx, rdx)
+        pre1 ++ pre2 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xD r1 true ++ encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xD r2 1 true
+      | .erased => Encoding.nil
       | _ =>
         loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rdx ++
-        encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++
-        encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rdx 1 true ++
+        encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++
+        encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xmm12 rdx 1 true ++
         storeSimdFrom plan xmm12 dst
     | .v128Extract64 =>
       let lane := (imm32 &&& 1).toUInt8
       loadSimdInto plan s1 xmm12 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rax lane true ++ -- PEXTRQ rax, xmm12, lane
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rax lane true ++ -- PEXTRQ rax, xmm12, lane
       storeFromIntoVReg plan rax dst
     | .f64x2ExtractLane =>
       let lane := (imm32 &&& 1).toUInt8
       loadSimdInto plan s1 xmm12 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rax lane true ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rax lane true ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
     | .v128Extract32 =>
       let lane := (imm32 &&& 3).toUInt8
       loadSimdInto plan s1 xmm12 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rax lane false ++ -- PEXTRD eax, xmm12, lane
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rax lane false ++ -- PEXTRD eax, xmm12, lane
       storeFromIntoVReg plan rax dst
     | .f32x4ExtractLane =>
       let lane := (imm32 &&& 3).toUInt8
       loadSimdInto plan s1 xmm12 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rax lane false ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm12 rax false ++ storeSimdFrom plan xmm12 dst
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rax lane false ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax false ++ storeSimdFrom plan xmm12 dst
     | .v128Extract8U =>
       let lane := (imm32 &&& 15).toUInt8
       loadSimdInto plan s1 xmm12 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x14] xmm12 rax lane false ++ -- PEXTRB eax, xmm12, lane
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x14) xmm12 rax lane false ++ -- PEXTRB eax, xmm12, lane
       storeFromIntoVReg plan rax dst
     | .v128Replace64 =>
       let lane := (imm32 &&& 1).toUInt8
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
-      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => (Encoding.nil, physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
       loadSimdInto plan s1 xD ++ pre2 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 lane true ++ post
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xD r2 lane true ++ post
     | .f64x2ReplaceLane =>
       let lane := (imm32 &&& 1).toUInt8
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s1 xD ++
-      encSseRR [0x66] [0x0F, 0x7E] xmm13 rax true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD rax lane true ++ post
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm13 rax true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xD rax lane true ++ post
     | .v128Replace32 =>
       let lane := (imm32 &&& 3).toUInt8
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
-      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => ([], physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre2, r2) := match plan.locOf s2 with | .physGpr p2 => (Encoding.nil, physGprOf p2) | _ => (loadVRegInto plan s2 rax, rax)
       loadSimdInto plan s1 xD ++ pre2 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD r2 lane false ++ post
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xD r2 lane false ++ post
     | .f32x4ReplaceLane =>
       let lane := (imm32 &&& 3).toUInt8
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s1 xD ++
-      encSseRR [0x66] [0x0F, 0x7E] xmm13 rax false ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xD rax lane false ++ post
-    | .v128And => emitSimdBinDirect plan true  [0x66] [0x0F, 0xDB] dst s1 s2
-    | .v128Or  => emitSimdBinDirect plan true  [0x66] [0x0F, 0xEB] dst s1 s2
-    | .v128Xor => emitSimdBinDirect plan true  [0x66] [0x0F, 0xEF] dst s1 s2
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm13 rax false ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xD rax lane false ++ post
+    | .v128And => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) dst s1 s2
+    | .v128Or  => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) dst s1 s2
+    | .v128Xor => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) dst s1 s2
     | .v128AndNot =>
-      loadSimdInto plan s1 xmm13 ++ loadSimdInto plan s2 xmm12 ++ encSseRR [0x66] [0x0F, 0xDF] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm13 ++ loadSimdInto plan s2 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDF) xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
     | .v128Not =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR [0x66] [0x0F, 0x76] xmm14 xmm14 ++ -- PCMPEQD xmm14, xmm14 (all 1s)
-      encSseRR [0x66] [0x0F, 0xEF] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x76) xmm14 xmm14 ++ -- PCMPEQD xmm14, xmm14 (all 1s)
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .v128Bitselect =>
       loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s3 xmm14 ++
-      encSseRR [0x66] [0x0F, 0xDB] xmm12 xmm14 ++ -- xmm12 := a & c
-      encSseRR [0x66] [0x0F, 0xDF] xmm14 xmm13 ++ -- xmm14 := ~c & b
-      encSseRR [0x66] [0x0F, 0xEB] xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDB) xmm12 xmm14 ++ -- xmm12 := a & c
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDF) xmm14 xmm13 ++ -- xmm14 := ~c & b
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEB) xmm12 xmm14 ++ storeSimdFrom plan xmm12 dst
     | .v128AnyTrue =>
-      let (pre, xS) := match plan.locOf s1 with | .physSimd p => ([], physSimdOf p) | _ => (loadSimdInto plan s1 xmm12, xmm12)
-      pre ++ encSseRR [0x66] [0x0F, 0x38, 0x17] xS xS ++
-      [0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0] ++ storeFromIntoVReg plan rax dst
-    | .i8x16Add => emitSimdBinDirect plan true  [0x66] [0x0F, 0xFC] dst s1 s2
-    | .i8x16Sub => emitSimdBinDirect plan false [0x66] [0x0F, 0xF8] dst s1 s2
-    | .i8x16Eq  => emitSimdBinDirect plan true  [0x66] [0x0F, 0x74] dst s1 s2
+      let (pre, xS) := match plan.locOf s1 with | .physSimd p => (Encoding.nil, physSimdOf p) | _ => (loadSimdInto plan s1 xmm12, xmm12)
+      pre ++ encSseRR (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x17) xS xS ++
+      (Encoding.four 0x0F 0x95 0xC0 0x0F ++ Encoding.two 0xB6 0xC0) ++ storeFromIntoVReg plan rax dst
+    | .i8x16Add => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xFC) dst s1 s2
+    | .i8x16Sub => emitSimdBinDirect plan false (Encoding.one 0x66) (Encoding.two 0x0F 0xF8) dst s1 s2
+    | .i8x16Eq  => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0x74) dst s1 s2
     | .i8x16Swizzle =>
       -- Proved `x86_paddusb70_pshufb_eq_wasmSwizzle` lowering: `PADDUSB(idx, splat(0x70)); PSHUFB`!
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s2 xmm13 ++
-      (if xD == xmm13 then encSseRR [0xF3] [0x0F, 0x6F] xmm13 xD else []) ++
+      (if xD == xmm13 then encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm13 xD else Encoding.nil) ++
       loadSimdInto plan s1 xD ++
       encMov64ri rax 0x7070707070707070 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm14 rax true ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm14 xmm14 0x44 ++
-      encSseRR [0x66] [0x0F, 0xDC] xmm13 xmm14 ++      -- PADDUSB xmm13, xmm14
-      encSseRR [0x66] [0x0F, 0x38, 0x00] xD xmm13 ++   -- PSHUFB xD, xmm13
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm14 rax true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm14 xmm14 0x44 ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xDC) xmm13 xmm14 ++      -- PADDUSB xmm13, xmm14
+      encSseRR (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x00) xD xmm13 ++   -- PSHUFB xD, xmm13
       post
     | .i8x16Splat =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
-      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
-      pre1 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 false ++
-      encSseRR [0x66] [0x0F, 0xEF] xmm14 xmm14 ++
-      encSseRR [0x66] [0x0F, 0x38, 0x00] xD xmm14 ++
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => (Encoding.nil, physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+      pre1 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xD r1 false ++
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xEF) xmm14 xmm14 ++
+      encSseRR (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x00) xD xmm14 ++
       post
     | .i8x16Bitmask =>
-      let (pre, xS) := match plan.locOf s1 with | .physSimd p => ([], physSimdOf p) | _ => (loadSimdInto plan s1 xmm12, xmm12)
+      let (pre, xS) := match plan.locOf s1 with | .physSimd p => (Encoding.nil, physSimdOf p) | _ => (loadSimdInto plan s1 xmm12, xmm12)
       match plan.locOf dst with
-      | .physGpr pD => pre ++ encSseRR [0x66] [0x0F, 0xD7] (physGprOf pD) xS
-      | _           => pre ++ encSseRR [0x66] [0x0F, 0xD7] rax xS ++ storeFromIntoVReg plan rax dst
-    | .i16x8Add => emitSimdBinDirect plan true  [0x66] [0x0F, 0xFD] dst s1 s2
-    | .i16x8Sub => emitSimdBinDirect plan false [0x66] [0x0F, 0xF9] dst s1 s2
-    | .i16x8Mul => emitSimdBinDirect plan true  [0x66] [0x0F, 0xD5] dst s1 s2
+      | .physGpr pD => pre ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xD7) (physGprOf pD) xS
+      | _           => pre ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xD7) rax xS ++ storeFromIntoVReg plan rax dst
+    | .i16x8Add => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xFD) dst s1 s2
+    | .i16x8Sub => emitSimdBinDirect plan false (Encoding.one 0x66) (Encoding.two 0x0F 0xF9) dst s1 s2
+    | .i16x8Mul => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xD5) dst s1 s2
     | .i16x8Splat =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax false ++
-      encSseRRI [0xF2] [0x0F, 0x70] xmm12 xmm12 0x00 ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm12 xmm12 0x00 ++ storeSimdFrom plan xmm12 dst
-    | .i32x4Add => emitSimdBinDirect plan true  [0x66] [0x0F, 0xFE] dst s1 s2
-    | .i32x4Sub => emitSimdBinDirect plan false [0x66] [0x0F, 0xFA] dst s1 s2
-    | .i32x4Mul => emitSimdBinDirect plan true  [0x66] [0x0F, 0x38, 0x40] dst s1 s2
-    | .i32x4Eq  => emitSimdBinDirect plan true  [0x66] [0x0F, 0x76] dst s1 s2
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax false ++
+      encSseRRI (Encoding.one 0xF2) (Encoding.two 0x0F 0x70) xmm12 xmm12 0x00 ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm12 xmm12 0x00 ++ storeSimdFrom plan xmm12 dst
+    | .i32x4Add => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xFE) dst s1 s2
+    | .i32x4Sub => emitSimdBinDirect plan false (Encoding.one 0x66) (Encoding.two 0x0F 0xFA) dst s1 s2
+    | .i32x4Mul => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.three 0x0F 0x38 0x40) dst s1 s2
+    | .i32x4Eq  => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0x76) dst s1 s2
     | .i32x4Shl =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xF2] xD xmm13 ++ post
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm13 rax false ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xF2) xD xmm13 ++ post
     | .i32x4ShrU =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xD2] xD xmm13 ++ post
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm13 rax false ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xD2) xD xmm13 ++ post
     | .i32x4ShrS =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
       loadSimdInto plan s1 xD ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 31 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xE2] xD xmm13 ++ post
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm13 rax false ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xE2) xD xmm13 ++ post
     | .i32x4Splat =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
-      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => ([], physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
-      pre1 ++ encSseRR [0x66] [0x0F, 0x6E] xD r1 false ++
-      encSseRRI [0x66] [0x0F, 0x70] xD xD 0x00 ++ post
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      let (pre1, r1) := match plan.locOf s1 with | .physGpr p1 => (Encoding.nil, physGprOf p1) | _ => (loadVRegInto plan s1 rax, rax)
+      pre1 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xD r1 false ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xD xD 0x00 ++ post
     | .f32x4Splat =>
-      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, []) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
-      loadSimdInto plan s1 xD ++ encSseRRI [0x66] [0x0F, 0x70] xD xD 0x00 ++ post
-    | .i64x2Add => emitSimdBinDirect plan true  [0x66] [0x0F, 0xD4] dst s1 s2
-    | .i64x2Sub => emitSimdBinDirect plan false [0x66] [0x0F, 0xFB] dst s1 s2
+      let (xD, post) := match plan.locOf dst with | .physSimd pD => (physSimdOf pD, Encoding.nil) | _ => (xmm12, storeSimdFrom plan xmm12 dst)
+      loadSimdInto plan s1 xD ++ encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xD xD 0x00 ++ post
+    | .i64x2Add => emitSimdBinDirect plan true  (Encoding.one 0x66) (Encoding.two 0x0F 0xD4) dst s1 s2
+    | .i64x2Sub => emitSimdBinDirect plan false (Encoding.one 0x66) (Encoding.two 0x0F 0xFB) dst s1 s2
     | .i64x2Mul =>
       -- 2-lane 64-bit mul via scalar extract/imul/repack
       loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rax 0 true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm13 rdx 0 true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rax 0 true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm13 rdx 0 true ++
       encImulRr true rax rdx ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm12 rcx 1 true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x16] xmm13 rdx 1 true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm12 rcx 1 true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x16) xmm13 rdx 1 true ++
       encImulRr true rcx rdx ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++
-      encSseRRI [0x66] [0x0F, 0x3A, 0x22] xmm12 rcx 1 true ++ storeSimdFrom plan xmm12 dst
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.three 0x0F 0x3A 0x22) xmm12 rcx 1 true ++ storeSimdFrom plan xmm12 dst
     | .i64x2Shl =>
       loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 63 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xF3] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm13 rax false ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xF3) xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
     | .i64x2ShrU =>
       loadSimdInto plan s1 xmm12 ++ loadVRegInto plan s2 rax ++ encGrp1Imm false 4 rax 63 ++
-      encSseRR [0x66] [0x0F, 0x6E] xmm13 rax false ++ encSseRR [0x66] [0x0F, 0xD3] xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
+      encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm13 rax false ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0xD3) xmm12 xmm13 ++ storeSimdFrom plan xmm12 dst
     | .i64x2Splat =>
-      loadVRegInto plan s1 rax ++ encSseRR [0x66] [0x0F, 0x6E] xmm12 rax true ++
-      encSseRRI [0x66] [0x0F, 0x70] xmm12 xmm12 0x44 ++ storeSimdFrom plan xmm12 dst
+      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++
+      encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm12 xmm12 0x44 ++ storeSimdFrom plan xmm12 dst
     | .f64x2Splat =>
-      loadSimdInto plan s1 xmm12 ++ encSseRRI [0x66] [0x0F, 0x70] xmm12 xmm12 0x44 ++ storeSimdFrom plan xmm12 dst
-    | .f32x4Add => emitFpBinCanonDirect plan true  false [] [0x0F, 0x58] dst s1 s2
-    | .f32x4Sub => emitFpBinCanonDirect plan false false [] [0x0F, 0x5C] dst s1 s2
-    | .f32x4Mul => emitFpBinCanonDirect plan true  false [] [0x0F, 0x59] dst s1 s2
-    | .f32x4Div => emitFpBinCanonDirect plan false false [] [0x0F, 0x5E] dst s1 s2
+      loadSimdInto plan s1 xmm12 ++ encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x70) xmm12 xmm12 0x44 ++ storeSimdFrom plan xmm12 dst
+    | .f32x4Add => emitFpBinCanonDirect plan true  false Encoding.nil (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f32x4Sub => emitFpBinCanonDirect plan false false Encoding.nil (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f32x4Mul => emitFpBinCanonDirect plan true  false Encoding.nil (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f32x4Div => emitFpBinCanonDirect plan false false Encoding.nil (Encoding.two 0x0F 0x5E) dst s1 s2
     | .f32x4Min => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 false false ++ storeSimdFrom plan xmm12 dst
     | .f32x4Max => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 false true ++ storeSimdFrom plan xmm12 dst
-    | .f64x2Add => emitFpBinCanonDirect plan true  true [0x66] [0x0F, 0x58] dst s1 s2
-    | .f64x2Sub => emitFpBinCanonDirect plan false true [0x66] [0x0F, 0x5C] dst s1 s2
-    | .f64x2Mul => emitFpBinCanonDirect plan true  true [0x66] [0x0F, 0x59] dst s1 s2
-    | .f64x2Div => emitFpBinCanonDirect plan false true [0x66] [0x0F, 0x5E] dst s1 s2
+    | .f64x2Add => emitFpBinCanonDirect plan true  true (Encoding.one 0x66) (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f64x2Sub => emitFpBinCanonDirect plan false true (Encoding.one 0x66) (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f64x2Mul => emitFpBinCanonDirect plan true  true (Encoding.one 0x66) (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f64x2Div => emitFpBinCanonDirect plan false true (Encoding.one 0x66) (Encoding.two 0x0F 0x5E) dst s1 s2
     | .f64x2Min => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true false ++ storeSimdFrom plan xmm12 dst
     | .f64x2Max => loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ emitWasmMinMaxX64 true true ++ storeSimdFrom plan xmm12 dst
 
-private def gprInput (plan : AllocPlan) (r : VReg) (scratch : PReg) : List UInt8 × PReg :=
+private def gprInput (plan : AllocPlan) (r : VReg) (scratch : PReg) : Encoding × PReg :=
   match plan.locOf r with
-  | .physGpr p => ([], physGprOf p)
+  | .physGpr p => (Encoding.nil, physGprOf p)
   | _ => (loadVRegInto plan r scratch, scratch)
 
-private def gprOutput (plan : AllocPlan) (r : VReg) : PReg × List UInt8 :=
+private def gprOutput (plan : AllocPlan) (r : VReg) : PReg × Encoding :=
   match plan.locOf r with
-  | .physGpr p => (physGprOf p, [])
+  | .physGpr p => (physGprOf p, Encoding.nil)
   | _ => (rax, storeFromIntoVReg plan rax r)
 
 /-- Return RAX = (idx + zeroExtend(disp)) & view.mask and RDX = view.base.
     LEA sign-extends its disp32, so large unsigned displacements need a register. -/
 private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (disp : UInt32) :
-    List UInt8 :=
+    Encoding :=
   let vOff : Int := 32 * (vid.toNat : Int)
   let sum :=
     if disp == 0 then loadVRegInto plan idx rax
@@ -899,23 +909,46 @@ private def emitSliceAddress (plan : AllocPlan) (vid : UInt16) (idx : VReg) (dis
       pre ++ encLeaDisp rax base (disp.toNat : Int)
     else
       loadVRegInto plan idx rax ++ encMov64ri rdx disp.toUInt64 ++ encBinRr true 0x01 rax rdx
-  sum ++ [rex true false false true, 0x23] ++ memBaseDisp rax r15 (vOff + 8) ++
+  sum ++ (Encoding.two (rex true false false true) 0x23) ++ memBaseDisp rax r15 (vOff + 8) ++
   encLoad64Disp rdx r15 vOff
+
+private def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding :=
+  emitSliceAddress p v i d ++ encGrp1Imm true 4 rax (-8) ++ encBinRr true 0x01 rdx rax
+
+-- All operands use reserved scratch registers. CMPXCHG updates RAX on
+-- failure. Rebuild the proposed word from that new observation on retry.
+def lockCmpxchg := Encoding.four 0xf0 0x48 0x0f 0xb1 ++ Encoding.one 0x0a
+def lockXadd := Encoding.four 0xf0 0x48 0x0f 0xc1 ++ Encoding.one 0x0a
+def swapMem := Encoding.three 0x48 0x87 0x0a
+def mfence := Encoding.three 0x0f 0xae 0xf0
+
+private def fetchOp (p : AllocPlan) (op : AtomicRmwOp) (v dst : VReg) : Encoding :=
+  let operand := loadVRegInto p v rcx
+  let save := storeFromIntoVReg p rcx dst
+  match op with
+  | .add64 => operand ++ lockXadd ++ save
+  | .sub64 => operand ++ Encoding.three 0x48 0xf7 0xd9 ++ lockXadd ++ save
+  | .xchg64 => operand ++ swapMem ++ save
+  | .and64 | .or64 | .xor64 =>
+    let opcode := match op with | .and64 => 0x21 | .or64 => 0x09 | _ => 0x31
+    let body := operand ++ encBinRr true opcode rcx rax ++ lockCmpxchg
+    encLoad64Disp rax rdx 0 ++ body ++ encJcc 5 true (-(body.length + 2 : Int)) ++
+      storeFromIntoVReg p rax dst
 
 /-- Emit machine bytes for a non-terminator `SinterSlot` (`0` bytes for `observePt`!).
     Returns `none` on unsupported `aluImm` opcodes, unknown `fpSimd` opcodes, unlowered
     `shape*` ops, or terminators — zero silent wrong-code or empty-byte wildcards. -/
-private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
-    (s : SinterSlot) : Option (List UInt8) :=
+private def emitBodyWith? (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
+    (s : SinterSlot) : Option Encoding :=
   match s with
   | .const64 _ dst imm =>
     some <|
     match plan.locOf dst with
     | .physGpr p  => encMov64ri (physGprOf p) imm
     | .spill sl   => encMov64ri rax imm ++ encStore64Disp rbp rax (spillDisp sl)
-    | .physSimd p => encMov64ri rax imm ++ encSseRR [0x66] [0x0F, 0x6E] (physSimdOf p) rax true
-    | .spill128 sl => encMov64ri rax imm ++ encSseRR [0x66] [0x0F, 0x6E] xmm15 rax true ++ encMovdquStDisp rbp xmm15 (spill128Disp plan.numSpills sl)
-    | .erased     => []
+    | .physSimd p => encMov64ri rax imm ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) (physSimdOf p) rax true
+    | .spill128 sl => encMov64ri rax imm ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm15 rax true ++ encMovdquStDisp rbp xmm15 (spill128Disp plan.numSpills sl)
+    | .erased     => Encoding.nil
   | .mov ty dst src =>
     some <|
     if ty == .f32 || ty == .f64 || ty == .v128 then
@@ -925,7 +958,7 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
   | .alu op dst s1 s2 =>
     some <|
     if plan.locOf dst == .erased && op != .udiv64 && op != .urem64 && op != .sdiv64 && op != .srem64 &&
-       op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then []
+       op != .udiv32 && op != .urem32 && op != .sdiv32 && op != .srem32 then Encoding.nil
     else
     let directBin? : Option (Bool × UInt8) :=
       match op with
@@ -943,10 +976,20 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
     match op, plan.locOf dst, plan.locOf s1 with
     | .zext32, .physGpr pD, .physGpr p1 =>
       encMov32rr (physGprOf pD) (physGprOf p1)
+    | .ctz64, .physGpr pD, .physGpr p1 =>
+      let d := physGprOf pD
+      let r := physGprOf p1
+      Encoding.four 0xF3 (rex true (d ≥ 8) false (r ≥ 8)) 0x0F 0xBC ++ Encoding.one (modrm 3 d r)
+    | .blsr64, .physGpr pD, .physGpr p1 =>
+      -- VEX.NDD.LZ.0F38.W1 F3 /1 encodes the destination in inverted vvvv.
+      let d := physGprOf pD
+      let r := physGprOf p1
+      Encoding.four 0xC4 (if r ≥ 8 then 0xC2 else 0xE2)
+        ((0x80 : UInt8) ||| ((15 ^^^ d) <<< 3)) 0xF3 ++ Encoding.one (modrm 3 1 r)
     | .popcnt32, .physGpr pD, .physGpr p1 =>
-      [0xF3] ++ rexOpt32 (physGprOf pD ≥ 8) false (physGprOf p1 ≥ 8) ++ [0x0F, 0xB8, modrm 3 (physGprOf pD) (physGprOf p1)]
+      (Encoding.one 0xF3) ++ rexOpt32 (physGprOf pD ≥ 8) false (physGprOf p1 ≥ 8) ++ (Encoding.three 0x0F 0xB8 (modrm 3 (physGprOf pD) (physGprOf p1)))
     | .popcnt64, .physGpr pD, .physGpr p1 =>
-      [0xF3, rex true (physGprOf pD ≥ 8) false (physGprOf p1 ≥ 8), 0x0F, 0xB8, modrm 3 (physGprOf pD) (physGprOf p1)]
+      (Encoding.four 0xF3 (rex true (physGprOf pD ≥ 8) false (physGprOf p1 ≥ 8)) 0x0F 0xB8 ++ Encoding.one (modrm 3 (physGprOf pD) (physGprOf p1)))
     | _, _, _ =>
     match directBin?, plan.locOf dst, plan.locOf s2 with
     | some (is64, opc), .physGpr pD, .physGpr p2 =>
@@ -962,7 +1005,7 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
         loadVRegInto plan s1 rax ++ encBinRr is64 opc rax r2 ++ encMov64rr rD rax
     | _, _, _ =>
       let loadInputs := loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rdx
-      let body : List UInt8 :=
+      let body : Encoding :=
         match op with
         | .add64  => encBinRr true  0x01 rax rdx
         | .sub64  => encBinRr true  0x29 rax rdx
@@ -982,33 +1025,34 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
         | .shl32  => encMov64rr rcx rdx ++ encShiftCl false 4 rax
         | .lshr32 => encMov64rr rcx rdx ++ encShiftCl false 5 rax
         | .ashr32 => encMov64rr rcx rdx ++ encShiftCl false 7 rax
-        | .udiv64 => encMov64rr rcx rdx ++ encMov64ri rdx 0 ++ [0x48, 0xF7, 0xF1] -- div rcx
-        | .urem64 => encMov64rr rcx rdx ++ encMov64ri rdx 0 ++ [0x48, 0xF7, 0xF1] ++ encMov64rr rax rdx
-        | .sdiv64 => encMov64rr rcx rdx ++ [0x48, 0x99, 0x48, 0xF7, 0xF9]         -- cqo; idiv rcx
-        | .srem64 => encMov64rr rcx rdx ++ [0x48, 0x99, 0x48, 0xF7, 0xF9] ++ encMov64rr rax rdx
-        | .udiv32 => encMov32rr rcx rdx ++ encMov64ri rdx 0 ++ [0xF7, 0xF1]       -- div ecx
-        | .urem32 => encMov32rr rcx rdx ++ encMov64ri rdx 0 ++ [0xF7, 0xF1] ++ encMov32rr rax rdx
-        | .sdiv32 => encMov32rr rcx rdx ++ [0x99, 0xF7, 0xF9] ++ encMov32rr rax rax
-        | .srem32 => encMov32rr rcx rdx ++ [0x99, 0xF7, 0xF9] ++ encMov32rr rax rdx
-        | .clz64    => [0xF3, 0x48, 0x0F, 0xBD, 0xC0] -- lzcnt rax, rax
-        | .ctz64    => [0xF3, 0x48, 0x0F, 0xBC, 0xC0] -- tzcnt rax, rax
-        | .popcnt64 => [0xF3, 0x48, 0x0F, 0xB8, 0xC0] -- popcnt rax, rax
-        | .clz32    => [0xF3, 0x0F, 0xBD, 0xC0]
-        | .ctz32    => [0xF3, 0x0F, 0xBC, 0xC0]
-        | .popcnt32 => [0xF3, 0x0F, 0xB8, 0xC0]
-        | .bswap64  => [0x48, 0x0F, 0xC8]             -- bswap rax
-        | .bswap32  => [0x0F, 0xC8]                   -- bswap eax
-        | .bswap16  => [0x66, 0xC1, 0xC8, 0x08, 0x0F, 0xB7, 0xC0] -- ror ax, 8; movzx eax, ax
-        | .zext8    => [0x0F, 0xB6, 0xC0]             -- movzx eax, al
-        | .zext16   => [0x0F, 0xB7, 0xC0]             -- movzx eax, ax
-        | .zext32   => [0x89, 0xC0]                   -- mov eax, eax
-        | .sext8    => [0x48, 0x0F, 0xBE, 0xC0]       -- movsx rax, al
-        | .sext16   => [0x48, 0x0F, 0xBF, 0xC0]       -- movsx rax, ax
-        | .sext32   => [0x48, 0x63, 0xC0]             -- movsxd rax, eax
+        | .udiv64 => encMov64rr rcx rdx ++ encMov64ri rdx 0 ++ (Encoding.three 0x48 0xF7 0xF1) -- div rcx
+        | .urem64 => encMov64rr rcx rdx ++ encMov64ri rdx 0 ++ (Encoding.three 0x48 0xF7 0xF1) ++ encMov64rr rax rdx
+        | .sdiv64 => encMov64rr rcx rdx ++ (Encoding.four 0x48 0x99 0x48 0xF7 ++ Encoding.one 0xF9)         -- cqo; idiv rcx
+        | .srem64 => encMov64rr rcx rdx ++ (Encoding.four 0x48 0x99 0x48 0xF7 ++ Encoding.one 0xF9) ++ encMov64rr rax rdx
+        | .udiv32 => encMov32rr rcx rdx ++ encMov64ri rdx 0 ++ (Encoding.two 0xF7 0xF1)       -- div ecx
+        | .urem32 => encMov32rr rcx rdx ++ encMov64ri rdx 0 ++ (Encoding.two 0xF7 0xF1) ++ encMov32rr rax rdx
+        | .sdiv32 => encMov32rr rcx rdx ++ (Encoding.three 0x99 0xF7 0xF9) ++ encMov32rr rax rax
+        | .srem32 => encMov32rr rcx rdx ++ (Encoding.three 0x99 0xF7 0xF9) ++ encMov32rr rax rdx
+        | .clz64    => (Encoding.four 0xF3 0x48 0x0F 0xBD ++ Encoding.one 0xC0) -- lzcnt rax, rax
+        | .blsr64   => Encoding.four 0xC4 0xE2 0xF8 0xF3 ++ Encoding.one 0xC8
+        | .ctz64    => (Encoding.four 0xF3 0x48 0x0F 0xBC ++ Encoding.one 0xC0) -- tzcnt rax, rax
+        | .popcnt64 => (Encoding.four 0xF3 0x48 0x0F 0xB8 ++ Encoding.one 0xC0) -- popcnt rax, rax
+        | .clz32    => (Encoding.four 0xF3 0x0F 0xBD 0xC0)
+        | .ctz32    => (Encoding.four 0xF3 0x0F 0xBC 0xC0)
+        | .popcnt32 => (Encoding.four 0xF3 0x0F 0xB8 0xC0)
+        | .bswap64  => (Encoding.three 0x48 0x0F 0xC8)             -- bswap rax
+        | .bswap32  => (Encoding.two 0x0F 0xC8)                   -- bswap eax
+        | .bswap16  => (Encoding.four 0x66 0xC1 0xC8 0x08 ++ Encoding.three 0x0F 0xB7 0xC0) -- ror ax, 8; movzx eax, ax
+        | .zext8    => (Encoding.three 0x0F 0xB6 0xC0)             -- movzx eax, al
+        | .zext16   => (Encoding.three 0x0F 0xB7 0xC0)             -- movzx eax, ax
+        | .zext32   => (Encoding.two 0x89 0xC0)                   -- mov eax, eax
+        | .sext8    => (Encoding.four 0x48 0x0F 0xBE 0xC0)       -- movsx rax, al
+        | .sext16   => (Encoding.four 0x48 0x0F 0xBF 0xC0)       -- movsx rax, ax
+        | .sext32   => (Encoding.three 0x48 0x63 0xC0)             -- movsxd rax, eax
       loadInputs ++ body ++ storeFromIntoVReg plan rax dst
   | .aluImm op dst s1 imm32 =>
     if !aluOpSupportsImm op then none
-    else if plan.locOf dst == .erased then some []
+    else if plan.locOf dst == .erased then some Encoding.nil
     else
     let simm : Int := (Int32.ofBitVec imm32.toBitVec).toInt
     let (tReg, wb) := gprOutput plan dst
@@ -1039,28 +1083,28 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
       some (loadVRegInto plan s1 tReg ++ encMov64ri rdx imm64 ++ encImulRr false tReg rdx ++ wb)
     | .udiv64 | .urem64 | .sdiv64 | .srem64
     | .udiv32 | .urem32 | .sdiv32 | .srem32
-    | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
+    | .blsr64 | .clz64 | .ctz64 | .popcnt64 | .clz32 | .ctz32 | .popcnt32
     | .bswap64 | .bswap32 | .bswap16
     | .zext8 | .zext16 | .zext32 | .sext8 | .sext16 | .sext32 => none
   | .wide op dLo dHi s1 s2 s3 =>
     let loadAB := loadVRegInto plan s1 rax ++ loadVRegInto plan s2 rcx
     let loadC  := if s3 == noReg then encMov64ri rdx 0 else loadVRegInto plan s3 rdx
-    let body : List UInt8 :=
+    let body : Encoding :=
       match op with
       | .addCarry64 =>
         -- rdx = s3 & 1; bt rdx, 0 (sets CF = bit 0 of rdx); adc rax, rcx; mov edx, 0; adc rdx, 0
-        [0x48, 0x0F, 0xBA, 0xE2, 0x00, 0x48, 0x11, 0xC8, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xD2, 0x00]
+        (Encoding.four 0x48 0x0F 0xBA 0xE2 ++ Encoding.four 0x00 0x48 0x11 0xC8 ++ Encoding.four 0xBA 0x00 0x00 0x00 ++ Encoding.four 0x00 0x48 0x83 0xD2 ++ Encoding.one 0x00)
       | .subBorrow64 =>
         -- bt rdx, 0 (sets CF); sbb rax, rcx; mov edx, 0; adc rdx, 0
-        [0x48, 0x0F, 0xBA, 0xE2, 0x00, 0x48, 0x19, 0xC8, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xD2, 0x00]
+        (Encoding.four 0x48 0x0F 0xBA 0xE2 ++ Encoding.four 0x00 0x48 0x19 0xC8 ++ Encoding.four 0xBA 0x00 0x00 0x00 ++ Encoding.four 0x00 0x48 0x83 0xD2 ++ Encoding.one 0x00)
       | .umulWide64 =>
-        [0x48, 0xF7, 0xE1] -- mul rcx -> rdx:rax
+        (Encoding.three 0x48 0xF7 0xE1) -- mul rcx -> rdx:rax
       | .smulWide64 =>
-        [0x48, 0xF7, 0xE9] -- imul rcx -> rdx:rax
+        (Encoding.three 0x48 0xF7 0xE9) -- imul rcx -> rdx:rax
     some (loadAB ++ loadC ++ body ++ storeFromIntoVReg plan rax dLo ++ storeFromIntoVReg plan rdx dHi)
   | .cmp cc is32 dst s1 s2 =>
     some <|
-    if plan.locOf dst == .erased then []
+    if plan.locOf dst == .erased then Encoding.nil
     else
     let (lhs, r1) := gprInput plan s1 rax
     let (rhs, r2) := gprInput plan s2 rdx
@@ -1072,7 +1116,7 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
     let test := pre ++ encBinRr true 0x85 rc rc
     if ty == .f32 || ty == .f64 || ty == .v128 then
       loadSimdInto plan vf xmm12 ++ loadSimdInto plan vt xmm13 ++ test ++
-      [0x74, 0x05, 0xF3, 0x45, 0x0F, 0x6F, 0xE5] ++ -- je +5; movdqu xmm12, xmm13
+      (Encoding.four 0x74 0x05 0xF3 0x45 ++ Encoding.three 0x0F 0x6F 0xE5) ++ -- je +5; movdqu xmm12, xmm13
       storeSimdFrom plan xmm12 dst
     else
       let (yes, rt) := gprInput plan vt rdx
@@ -1104,9 +1148,20 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
     else
       let (pre, src) := gprInput plan valReg rcx
       addrMask ++ pre ++ encStoreIndexed w rdx rax src
+  | .atomicLoad64 dst _ _ vid i _ d =>
+    some (atomicAddress plan vid i d ++ encLoad64Disp rax rdx 0 ++ storeFromIntoVReg plan rax dst)
+  | .atomicStore64 _ o vid i x _ d =>
+    some (atomicAddress plan vid i d ++ loadVRegInto plan x rcx ++
+      (if o == .seqCst then swapMem else encStore64Disp rdx rcx 0))
+  | .atomicCas64 dst _ _ vid i x y _ d =>
+    some (atomicAddress plan vid i d ++ loadVRegInto plan x rax ++ loadVRegInto plan y rcx ++
+      lockCmpxchg ++ storeFromIntoVReg plan rax dst)
+  | .atomicRmw64 op dst _ _ vid i x _ d =>
+    some (atomicAddress plan vid i d ++ fetchOp plan op x dst)
+  | .atomicFence _ o _ => some (if o == .seqCst then mfence else Encoding.nil)
   | .atomicOr64 _ vid val _ =>
     some (loadVRegInto plan val rax ++ encLoad64Disp rdx r15 (32 * (vid.toNat : Int)) ++
-      [0xF0, 0x48, 0x09, 0x02])  -- lock orq %rax, (%rdx)
+      (Encoding.four 0xF0 0x48 0x09 0x02))  -- lock orq %rax, (%rdx)
   | .viewLen dst vid _ =>
     some <|
     let vOff : Int := 32 * (vid.toNat : Int)
@@ -1115,7 +1170,7 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
     | _           => encLoad64Disp rax r15 (vOff + 16) ++ storeFromIntoVReg plan rax dst
   | .observePt _ _ =>
     -- Coarse ObservePt has ZERO runtime instructions! Recorded purely in the side-table!
-    some []
+    some Encoding.nil
   | .call retTy dst tokOut calleeId aOff aCnt _ =>
     some <|
     let actuals := (fn.getArgs aOff aCnt).getD []
@@ -1123,119 +1178,167 @@ private def emitBodyWith? (heap : Bool) (live : List (VReg × List VReg)) (fn : 
     let simdRegs := callerSimdSavesForCall live plan tokOut
     let (saveSimd, restoreSimd) := emitSimdCallerSaves simdRegs
     let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
-    let prep := saves.flatMap encPush ++ saveSimd ++ stackArgs ++ emitCallRegs plan actuals heap
-    let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
-    let callEnd : Int := (curOff + prep.length + 5 : Nat)
+    let prep := saves.encode encPush ++ saveSimd ++ stackArgs ++ emitCallRegs plan actuals heap
+    let call := match funcOffs[calleeId.toNat]? with
+      | some dest => encCallRel32 ((dest : Int) - (curOff + prep.length + 5 : Nat))
+      | none => Encoding.one 0xE8 ++ Encoding.fix (.func calleeId.toNat) .rel32
     let isSimdRet := retTy == .f32 || retTy == .f64 || retTy == .v128
-    let retSave := if isSimdRet && !simdRegs.isEmpty then encSseRR [0xF3] [0x0F, 0x6F] xmm12 0 else []
+    let retSave := if isSimdRet && !simdRegs.isEmpty then encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x6F) xmm12 0 else Encoding.nil
     let storeRet :=
       if isSimdRet then
         storeSimdFrom plan (if simdRegs.isEmpty then 0 else xmm12) dst
       else
         storeFromIntoVReg plan rax dst
-    prep ++ encCallRel32 (calleeEntry - callEnd) ++ cleanup ++ retSave ++ restoreSimd ++
-    saves.reverse.flatMap encPop ++ storeRet
+    prep ++ call ++ cleanup ++ retSave ++ restoreSimd ++
+    saves.reverse.encode encPop ++ storeRet
   | .fpSimd opCode dst s1 s2 s3 imm32 =>
     if (Sinter.Isa.FloatSimd.FpSimdOp.ofCode? opCode).isNone then none
-    else if plan.locOf dst == .erased then some []
+    else if plan.locOf dst == .erased then some Encoding.nil
     else some (emitFpSimdX64 plan opCode dst s1 s2 s3 imm32)
   | .shapeGuard .. | .shapeLoad .. | .shapeStore ..
-  | .br .. | .brCond .. | .tailCall .. | .ret .. | .trap .. => none
+  | .br .. | .brCond .. | .brTable .. | .tailCall .. | .ret .. | .trap .. => none
 
 def emitBodySlotWith? := emitBodyWith? false
 
 def emitBodySlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
-    (s : SinterSlot) : Option (List UInt8) :=
-  emitBodySlotWith? (computeCallLiveSets fn) fn plan funcOffs curOff s
+    (s : SinterSlot) : Option Encoding :=
+  emitBodySlotWith? (callLiveTable fn) fn plan funcOffs curOff s
 
 def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (curOff : Nat)
-    (s : SinterSlot) : List UInt8 :=
-  (emitBodySlot? fn plan funcOffs curOff s).getD []
+    (s : SinterSlot) : Encoding :=
+  (emitBodySlot? fn plan funcOffs curOff s).getD Encoding.nil
 
 private def tailArgsFit (fn : SinterFunc) (count : UInt8) : Bool :=
   count ≤ 5 || count ≤ fn.arity
 
-/-- Return bytes and displacement checks together. The verifier checks
-    the final addresses independently of the relaxation pass. -/
-def branchBytes (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
-    (offs : Array Nat) (pc : Nat) (s1 s2 : Bool) (term : SinterSlot) :
-    List UInt8 × Bool × Bool :=
+/-- When emitting, only the prefix through the current block is known.
+Replay instead supplies the complete offsets and the two witnessed widths.
+The skip over a move sequence is local and its size is known immediately. -/
+private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (term : SinterSlot) (fi : Nat)
+    (widths : Option (Bool × Bool)) : Encoding × Bool × Bool :=
   let moves := fun (t o : UInt16) (n : UInt8) =>
     let formals := if h : t.toNat < fn.blocks.size then
       (fn.getArgs fn.blocks[t.toNat].paramsOff fn.blocks[t.toNat].paramsCnt).getD [] else []
     emitParallelMoves plan plan ((fn.getArgs o n).getD []) formals
-  let jump := fun (t : UInt16) (atPc : Nat) (short fall : Bool) =>
-    if fall && t.toNat == bi + 1 then ([], true) else
-    let d : Int := ((offs[t.toNat]?.getD 0 : Nat) : Int) - (atPc + if short then 2 else 5 : Nat)
-    (encJmp short d, !short || fitsDisp8 d)
+  let jump := fun (t : UInt16) (start : Nat) (cc : Option UInt8) (second fall : Bool)
+      (moveSize : Nat) =>
+    if fall && t.toNat == bi + 1 then (Encoding.nil, widths.isSome) else
+    let dest := offs[t.toNat]?
+    let guardSize := fun (n : Nat) =>
+      if moveSize == 0 then 0 else if fitsDisp8 (moveSize + n : Nat) then 2 else 6
+    let shortDisp : Int := (dest.getD 0 : Nat) - (Int.ofNat (start + guardSize 2 + moveSize + 2))
+    let fits := dest.isSome && fitsDisp8 shortDisp
+    let short := match widths with
+      | some (a,b) => if second then b else a
+      | none => fits
+    let bytes := if short then
+        match cc with
+        | some c => encJcc c true shortDisp
+        | none => encJmp true shortDisp
+      else
+        let op := match cc with
+          | some c => Encoding.two 0x0F (0x80 + (c &&& 15))
+          | none => Encoding.one 0xE9
+        let field := match dest with
+          | some target =>
+            disp32Bytes ((target : Int) - (start + guardSize 5 + moveSize + op.length + 4 : Nat))
+          | none => Encoding.fix (.block fi t.toNat) .rel32
+        op ++ field
+    (bytes, if widths.isSome then !short || fits else short)
+  let unused := fun (second : Bool) => widths.any fun (a,b) => !(if second then b else a)
   match term with
   | .br t o n _ =>
     let m := moves t o n
-    let (j, ok) := jump t (pc + m.length) s1 true
-    (m ++ j, ok, !s2)
+    let (j, s) := jump t (pc + m.length) none false true 0
+    (m ++ j, s, unused true)
   | .brCond c t toff tn f foff fnn _ =>
     let tm := moves t toff tn
     let fm := moves f foff fnn
     let (head, cc) := match info.atReg c with
-      | .flags cond _ => ([], x64CondCode cond)
+      | .flags cond _ => (Encoding.nil, x64CondCode cond)
       | _ =>
         let (pre, r) := gprInput plan c rcx
         (pre ++ encBinRr true 0x85 r r, x64CondCode .ne)
     let base := pc + head.length
-    -- Put the next block last. When only one edge has moves, branch
-    -- directly to the empty edge if that avoids a local skip.
     let flip := t.toNat == bi + 1 || (!tm.isEmpty && fm.isEmpty && f.toNat != bi + 1)
     let (a, am, b, bm, code) := if flip then (f,fm,t,tm,cc ^^^ 1) else (t,tm,f,fm,cc)
-    let (first, ok) := if am.isEmpty then
-        let d : Int := ((offs[a.toNat]?.getD 0 : Nat) : Int) - (base + if s1 then 2 else 6 : Nat)
-        (encJcc code s1 d, !s1 || fitsDisp8 d)
-      else
-        let skip : Int := (am.length + if s1 then 2 else 5 : Nat)
-        let guardBytes := encJcc (code ^^^ 1) (fitsDisp8 skip) skip
-        let (j, good) := jump a (base + guardBytes.length + am.length) s1 false
-        (guardBytes ++ am ++ j, good)
-    let (last, ok2) := jump b (base + first.length + bm.length) s2 true
-    (head ++ first ++ bm ++ last, ok, ok2)
-  | _ => ([], !s1, !s2)
+    let (first,s1) := if am.isEmpty then jump a base (some code) false false 0 else
+      let (j,s) := jump a base none false false am.length
+      let skip : Int := (am.length + j.length : Nat)
+      (encJcc (code ^^^ 1) (fitsDisp8 skip) skip ++ am ++ j, s)
+    let (last,s2) := jump b (base + first.length + bm.length) none true true 0
+    (head ++ first ++ bm ++ last, s1, s2)
+  | _ => (Encoding.nil, unused false, unused true)
+
+def branchBytes (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (s1 s2 : Bool) (term : SinterSlot) :=
+  branch fn plan info bi offs pc term 0 (some (s1,s2))
+
+/-- The unsigned bounds check also handles a wrapped bias. RIP after
+    LEA is nine bytes before the first signed displacement. -/
+private def emitTable (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+    (pc : Nat) (r off n d : UInt16) (emitFor : Option Nat) : Option Encoding := do
+  let pre := loadVRegInto plan r rax ++ encGrp1Imm true 7 rax n.toNat
+  let after := pc + pre.length + 6
+  let miss ← match emitFor with
+    | some fi => some (Encoding.two 0x0F 0x83 ++ Encoding.fix (.block fi d.toNat) .rel32)
+    | none => do pure (encJcc 3 false (← relative32 after (← offs[d.toNat]?)))
+  let dispatch := Encoding.four 0x48 0x63 0x04 0x81 ++ Encoding.three 0x48 0x01 0xC8 ++
+    Encoding.two 0xFF 0xE0
+  let lea := Encoding.three 0x48 0x8D 0x0D ++ disp32Bytes dispatch.length
+  let words ← Encoding.table fn offs (after + lea.length + dispatch.length) off n emitFor
+  return pre ++ miss ++ lea ++ dispatch ++ words
 
 def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
     (short1 short2 : Bool) (s : SinterSlot) (bi : Nat := 0)
-    (info : BranchInfo := {}) (heap := false) : Option (List UInt8) :=
+    (info : BranchInfo := {}) (heap := false)
+    (teardown := (frame fn plan heap).2)
+    (layout := frameLayout fn plan heap) (emitFor : Option Nat := none) : Option Encoding :=
   match s with
+  | .brTable r off n d _ => emitTable fn plan blkOffs curOff r off n d emitFor
   | .br .. | .brCond .. =>
     some (branchBytes fn plan info bi blkOffs curOff short1 short2 s).1
   | .tailCall calleeId aOff aCnt _ =>
     -- Reuse the incoming words before tearing down any local frame.
     if !tailArgsFit fn aCnt then none else
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let (_, saves, fp, bytes) := frameLayout fn plan heap
+    let (_, saves, fp, bytes) := layout
     let (base, first) := stackWords fp saves.length bytes
-    let stackArgs := (actuals.drop 5).zipIdx.flatMap fun (a, i) =>
+    let stackArgs := (actuals.drop 5).zipIdx.encode fun (a, i) =>
       let (pre, src) := gprInput plan a rax
       pre ++ encStore64Disp base src (first + 8 * i : Nat)
-    let prep := stackArgs ++ emitCallRegs plan actuals heap ++ (frame fn plan heap).2
-    let calleeEntry : Int := if h : calleeId.toNat < funcOffs.size then (funcOffs[calleeId.toNat] : Int) else 0
-    let disp := calleeEntry - ((curOff + prep.length + 5 : Nat) : Int)
-    some (prep ++ encJmp false disp)
+    let prep := stackArgs ++ emitCallRegs plan actuals heap ++ teardown
+    let jump := match funcOffs[calleeId.toNat]? with
+      | some dest => encJmp false ((dest : Int) - (curOff + prep.length + 5 : Nat))
+      | none => Encoding.one 0xE9 ++ Encoding.fix (.func calleeId.toNat) .rel32
+    some (prep ++ jump)
   | .ret retTy valReg _ =>
     let loadRet :=
       if retTy == .f32 || retTy == .f64 || retTy == .v128 then
-        loadSimdInto plan valReg 0 ++ encSseRR [0x66] [0x0F, 0x7E] 0 rax true
+        loadSimdInto plan valReg 0 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) 0 rax true
       else
         loadVRegInto plan valReg rax
     if bi == 1 && info.delayed.isSome then some encRet
-    else some (loadRet ++ (frame fn plan heap).2 ++ encRet)
+    else some (loadRet ++ teardown ++ encRet)
   | .trap _ =>
     some encUd2
   | .const64 .. | .mov .. | .alu .. | .aluImm .. | .wide .. | .cmp .. | .select ..
+  | .atomicLoad64 .. | .atomicStore64 .. | .atomicCas64 .. | .atomicRmw64 .. | .atomicFence ..
   | .sliceLoad .. | .sliceStore .. | .atomicOr64 .. | .viewLen .. | .observePt .. | .call ..
   | .fpSimd .. | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => none
 
+/-- Pass frame data to replay as values. A partially applied function
+can otherwise recompute both encodings at each slot. -/
+def replayFrame (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
+    (table := usesTable fn) (calls := hasCalls fn) :=
+  (frame fn plan heap table calls, frameLayout fn plan heap table calls)
+
 def emitTermSlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array Nat) (curOff : Nat)
-    (short1 short2 : Bool) (s : SinterSlot) : List UInt8 :=
+    (short1 short2 : Bool) (s : SinterSlot) : Encoding :=
   (emitTermSlot? fn plan funcOffs blkOffs curOff short1 short2 s).getD encUd2
 
-/-! ## 5. 2-Pass Flat Module Emitter + Relaxation Witness (`X64ModWitness`) -/
+/-! ## 5. Single-pass Module Emitter + Branch Witness (`X64ModWitness`) -/
 
 structure X64FuncWitness where
   alloc      : AllocPlan
@@ -1252,13 +1355,13 @@ structure X64ModWitness where
 /-- Pin the view table and heap base once at public entry. The public
     caller owns the saved R15. Internal calls and tail jumps enter after
     this bridge. Copy any stack words above the internal return address. -/
-def heapEntry (arity : UInt8) : List UInt8 :=
+def heapEntry (arity : UInt8) : Encoding :=
   let n := arity.toNat - 5
   let pad := n % 2
-  let stack := (if pad == 0 then [] else encPush rax) ++
-    (List.range n).flatMap fun _ =>
+  let stack := (if pad == 0 then Encoding.nil else encPush rax) ++
+    (List.range n).encode fun _ =>
       encLoad64Disp rax rsp (8 * (n + pad + 1) : Nat) ++ encPush rax
-  let done := (if n == 0 then [] else encGrp1Imm true 0 rsp (8 * (n + pad) : Nat)) ++
+  let done := (if n == 0 then Encoding.nil else encGrp1Imm true 0 rsp (8 * (n + pad) : Nat)) ++
     encPop r15 ++ encRet
   encPush r15 ++ encMov64rr r15 rdi ++ encLoad64Disp r11 rdi 0 ++ stack ++
     encCallRel32 done.length ++ done
@@ -1266,19 +1369,18 @@ def heapEntry (arity : UInt8) : List UInt8 :=
 def heapTargets (m : SinterModule) (entries : Array Nat) :=
   (entries.toList.zip m.funcs.toList).map (fun (pc,fn) => pc + (heapEntry fn.arity).length) |>.toArray
 
-def heapPrologue (fn : SinterFunc) (plan : AllocPlan) : List UInt8 :=
-  heapEntry fn.arity ++ if (flow fn plan true).delayed.isSome then [] else (frame fn plan true).1
+def heapPrologue (fn : SinterFunc) (plan : AllocPlan) : Encoding :=
+  heapEntry fn.arity ++ if (flow fn plan true).delayed.isSome then Encoding.nil else (frame fn plan true).1
 
-private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : List UInt8 :=
+private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : Encoding :=
   let modBits := if disp == 0 then 0 else if disp ≤ 127 then 1 else 2
-  [rex true (reg ≥ 8) (index ≥ 8) true, if store then 0x89 else 0x8B,
-    modrm modBits reg 4, sib 0 index r11] ++
-    if disp == 0 then [] else if disp ≤ 127 then [disp.toUInt8] else u32LE disp
+  (Encoding.four (rex true (reg ≥ 8) (index ≥ 8) true) (if store then 0x89 else 0x8B) (modrm modBits reg 4) (sib 0 index r11)) ++
+    if disp == 0 then Encoding.nil else if disp ≤ 127 then (Encoding.one disp.toUInt8) else u32LE disp
 
 /-- Direct word templates preserve both spill temporaries. A dying index
     can share its register with the load destination. -/
-def heapBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
-    (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
+def heapBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
+    (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   let masked := fun _ : Unit => emitBodyWith? true live fn plan offs pc sl
   match sl with
   | .sliceLoad .w64 true dst vid idx _ disp =>
@@ -1294,20 +1396,20 @@ def heapBodySlotWith? (live : List (VReg × List VReg)) (fn : SinterFunc) (plan 
   | _ => masked ()
 
 def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
-    (pc : Nat) (sl : SinterSlot) : Option (List UInt8) :=
-  heapBodySlotWith? (computeCallLiveSets fn) fn plan offs pc sl
+    (pc : Nat) (sl : SinterSlot) : Option Encoding :=
+  heapBodySlotWith? (callLiveTable fn) fn plan offs pc sl
 
-def bodyTemplate (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFunc) (plan : AllocPlan)
-    (offs : Array Nat) (info : BranchInfo) : Nat → SinterSlot → Option (List UInt8) :=
+def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+    (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then heapBodySlotWith? live fn plan offs else emitBodySlotWith? live fn plan offs
   if fn.blocks.size == 1 then normal else
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
-    let setup := if delayed then (frame fn plan heap).1 else []
+    let setup := if delayed then delayedSetup else Encoding.nil
     let bytes ← match sl with
     | .const64 _ d n =>
       match info.atReg d with
-      | .omit => some []
+      | .omit => some Encoding.nil
       | .result => some (encMov64ri rax n)
       | _ => normal (pc + setup.length) sl
     | .cmp _ is32 d a b =>
@@ -1323,11 +1425,11 @@ def bodyTemplate (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFun
     | .aluImm .and64 d a 1 =>
       if info.atReg d == .flags .ne none then
         let (pre,r) := gprInput plan a rax
-        some (pre ++ [rex false false false (r ≥ 8), 0xF6, modrm 3 0 r, 1])
+        some (pre ++ (Encoding.four (rex false false false (r ≥ 8)) 0xF6 (modrm 3 0 r) 1))
       else normal (pc + setup.length) sl
     | .aluImm op d a n =>
       match info.atReg d with
-      | .omit | .flags .. => some []
+      | .omit | .flags .. => some Encoding.nil
       | _ => match op, n, plan.locOf a, plan.locOf d with
         | .sub64, 1, .physGpr s, .physGpr dst =>
           some (encLeaDisp (physGprOf dst) (physGprOf s) (-1))
@@ -1340,178 +1442,135 @@ def bodyTemplate (heap : Bool) (live : List (VReg × List VReg)) (fn : SinterFun
         let idx := physGprOf rb
         let dst := physGprOf rd
         let disp := base &&& 7 == 5
-        some ([rex true (dst ≥ 8) (idx ≥ 8) (base ≥ 8), 0x8D,
-          modrm (if disp then 1 else 0) dst 4, sib 0 idx base] ++ if disp then [0] else [])
+        some ((Encoding.four (rex true (dst ≥ 8) (idx ≥ 8) (base ≥ 8)) 0x8D (modrm (if disp then 1 else 0) dst 4) (sib 0 idx base)) ++ if disp then (Encoding.one 0) else Encoding.nil)
       | _, _, _ => normal (pc + setup.length) sl
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes
 
-/-- Compute exact after-body offsets for every block in `m` under `shorts`. -/
-private def layoutOffsetsAndBodyEnds (heap : Bool) (m : SinterModule) (plans : Array AllocPlan)
-    (shorts : Array (Array (Bool × Bool))) : Array Nat × Array (Array Nat) × Array (Array Nat) :=
+
+
+def bodyTemplate (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+    (offs : Array Nat) (info : BranchInfo) :=
+  bodyWithFrame heap live fn plan offs info ((frame fn plan heap).1)
+
+private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : PreparedFunc :=
+  let plan := TreeScan.allocateWith fn d.flow d.points (if heap then 9 else 10) 12 [0,1,2,3]
+  let (setup, teardown) := frame fn plan heap d.usesTable d.hasCalls
+  let info := branchInfoWith fn (heap && (incoming fn plan).isEmpty) d.flow.bodies
+  { toDecodedFunc := d, plan, info, setup, teardown }
+
+def physical (a : AllocPlan) : RegLoc → PhysLoc
+  | .physGpr p => .gpr (physGprOf p)
+  | .physSimd p => .simd (physSimdOf p)
+  | .spill s => .stackSlot (Int32.ofInt (spillDisp s))
+  | .spill128 s => .stackSlot (Int32.ofInt (spill128Disp a.numSpills s))
+  | .erased => .constVal 0
+
+/-- Emit each block once, then resolve the fixed-width fields. Internal
+heap calls enter after the public bridge. Observations use absolute PCs. -/
+private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
+    (port : Option (Nat × Encoding) := none) : Option (ByteArray × X64ModWitness) := do
   let nf := m.funcs.size
-  let dummyFuncOffs := Array.replicate nf 0
-  let (_, fOffs, bOffsAll, bodyEndsAll) := (List.range nf).foldl
-    (init := (0, Array.empty, Array.empty, Array.empty))
-    fun (cur, fAcc, bAcc, eAcc) fi =>
-      let fn := m.funcs[fi]!
-      let plan := plans[fi]!
-      let live := computeCallLiveSets fn
-      let shF := shorts[fi]!
-      let fEntry := cur
-      let info := flow fn plan heap
-      let body := bodyTemplate heap live fn plan dummyFuncOffs info
-      let afterPro := cur + (if heap then heapPrologue fn plan else emitPrologue fn plan).length
-      let nb := fn.blocks.size
-      let dummyBlkOffs := Array.replicate nb 0
-      let (endFunc, blkOffs, bodyEnds) := (List.range nb).foldl
-        (init := (afterPro, Array.empty, Array.empty))
-        fun (bCur, blksAcc, endsAcc) bi =>
-          let blk := fn.blocks[bi]!
-          let start := blk.startOp.toNat
-          let stop  := blk.endOp.toNat
-          let bodyLen := (stop - start) - 1
-          let afterBody := (List.range bodyLen).foldl (init := bCur) fun oCur k =>
-            match fn.getSlot? (start + k) with
-            | some sl => oCur + ((body oCur sl).getD []).length
-            | none    => oCur
-          let (s1, s2) := shF[bi]!
-          let termLen :=
-            match fn.getSlot? (stop - 1) with
-            | some term => ((emitTermSlot? fn plan dummyFuncOffs dummyBlkOffs afterBody s1 s2 term bi info heap).getD encUd2).length
-            | none      => 0
-          (afterBody + termLen, blksAcc.push bCur, endsAcc.push afterBody)
-      (endFunc, fAcc.push fEntry, bAcc.push blkOffs, eAcc.push bodyEnds)
-  (fOffs, bOffsAll, bodyEndsAll)
+  let mut cursor : Nat := 0
+  let mut revChunks : List (List UInt8) := []
+  let mut fixes : Array Fixup := #[]
+  let mut obs : Array ObserveEntry := #[]
+  let mut funcs : Array X64FuncWitness := Array.emptyWithCapacity nf
+  let mut targets := Array.emptyWithCapacity nf
+  let mut blocks := Array.emptyWithCapacity nf
+  for fi in List.range nf do
+    let fn ← m.funcs[fi]?
+    let p := prepare fn (← decoded[fi]?) heap
+    let entry := cursor
+    -- The port occupies its declared call index. CodeBuf resolves callers
+    -- to this entry alongside every other forward or backward target.
+    if let some (i, bytes) := port then
+      if i == fi then
+        targets := targets.push entry
+        funcs := funcs.push ⟨p.plan, entry, #[], #[]⟩
+        blocks := blocks.push #[]
+        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
+        cursor := c'; revChunks := r'; fixes := f'
+        continue
+    if heap then
+      let (c', r', f') := CodeBuf.appendChunk (heapEntry fn.arity) cursor revChunks fixes
+      cursor := c'; revChunks := r'; fixes := f'
+    targets := targets.push cursor
+    if p.info.delayed.isNone then
+      let (c', r', f') := CodeBuf.appendChunk p.setup cursor revChunks fixes
+      cursor := c'; revChunks := r'; fixes := f'
+    let body := bodyWithFrame heap p.callLiveByTok fn p.plan #[] p.info p.setup
+    let mut points := p.plan.liveAtObs
+    let mut offsets := Array.emptyWithCapacity p.blocks.size
+    let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
+    let mut flags := Array.emptyWithCapacity p.blocks.size
+    for bi in List.range p.blocks.size do
+      let slots ← p.blocks[bi]?
+      offsets := offsets.push cursor
+      for k in List.range (slots.size - 1) do
+        let sl ← slots[k]?
+        if let .observePt id _ := sl then
+          guard (bi < 65536 && cursor < 4294967296)
+          let (_,_,pc,live) :: rest := points | none
+          let row : ObserveEntry := ⟨id, bi.toUInt16, pc, cursor.toUInt32,
+            (live.map fun (r,loc) => (r, physical p.plan loc)).toArray⟩
+          obs := obs.push row
+          points := rest
+        else
+          let bytes ← body cursor sl
+          let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
+          cursor := c'; revChunks := r'; fixes := f'
+      let term ← slots.back?
+      match term with
+      | .br .. | .brCond .. =>
+        let (bytes, s1, s2) := branch fn p.plan p.info bi offsets cursor term fi none
+        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
+        cursor := c'; revChunks := r'; fixes := f'
+        flags := flags.push (s1,s2)
+      | _ =>
+        let bytes ← emitTermSlot? fn p.plan #[] offsets cursor false false term bi p.info heap
+          p.teardown layout (some fi)
+        let (c', r', f') := CodeBuf.appendChunk bytes cursor revChunks fixes
+        cursor := c'; revChunks := r'; fixes := f'
+        flags := flags.push (false,false)
+    -- Known backward destinations are within this function. Inter-function
+    -- displacements and all forward fields are checked by resolve.
+    guard (cursor - entry ≤ 2147483648)
+    funcs := funcs.push ⟨p.plan, entry, offsets, flags⟩
+    blocks := blocks.push offsets
+  let buf : CodeBuf := { bytes := ByteArray.mk ⟨revChunks.reverse.flatten⟩, fixups := fixes, obs := obs }
+  let out ← buf.resolve targets blocks
+  return (out.bytes, ⟨funcs, out.obs⟩)
 
-/-- Compute exact function & block offsets for a given set of `(short1, short2)` per-block flags. -/
-def layoutOffsets (m : SinterModule) (plans : Array AllocPlan)
-    (shorts : Array (Array (Bool × Bool))) : Array Nat × Array (Array Nat) :=
-  let (fOffs, bOffsAll, _) := layoutOffsetsAndBodyEnds false m plans shorts
-  (fOffs, bOffsAll)
+/-- A shared decode must come from this exact input. Heap addressing is
+available only through the lowering pipeline's provenance witness. -/
+def emitPrepared (src : SinterModule ⊕ Perceus.HeapProgram)
+    (_wf : checkModuleWf (src.elim id (·.ir)) = true)
+    (d : { d : Array DecodedFunc // (src.elim id (·.ir)).funcs.mapM decodeNative = some d }) :=
+  emitDecoded src.isRight (src.elim id (·.ir)) d.val
 
-private def relax (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
-    (bi : Nat) (offs : Array Nat) (pc : Nat) (term : SinterSlot) : Bool × Bool :=
-  let (a,b) := (branchBytes fn plan info bi offs pc true true term).2
-  let (_,ok) := (branchBytes fn plan info bi offs pc a b term).2
-  (a,b && ok)
+private def emitWith (heap : Bool) (m : SinterModule) := do
+  let d := (← m.funcs.toList.mapM decodeNative).toArray
+  emitDecoded heap m d
 
-/-- Source restrictions for this backend. A producer targeting a known
-    instruction set can discharge these once for its entire output family. -/
-def supportedModule (m : SinterModule) : Bool :=
-  if !m.funcs.toList.all (fun fn => fn.decodeAllSlots.any (·.all slotSupportedNative)) then false else
-  -- A must-tail jump cannot grow its caller's stack argument area. Only
-  -- modules with a stack-parameter callee need the extra terminator check.
-  if m.funcs.toList.any (·.arity > 5) && m.funcs.toList.any (fun fn =>
-    fn.blocks.toList.any fun b =>
-      match fn.getSlot? (b.endOp.toNat - 1) with
-      | some (.tailCall _ _ cnt _) => !tailArgsFit fn cnt
-      | _ => false) then false else
-  true
+/-- Replace only the freestanding process stub. Ordinary and heap emission
+    never install a native binding. -/
+def emitProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true) (port : List UInt8) :
+    Option (ByteArray × X64ModWitness) := do
+  let i := Perceus.runtimeProcessIdx.toNat
+  let f ← m.funcs[i]?
+  guard (f.name == "mach_process" && f.arity == 3 && !port.isEmpty)
+  emitDecoded false m (← m.funcs.mapM decodeNative) (some (i, port.encode Encoding.one))
 
-private def emitSupportedWith (heap : Bool) (m : SinterModule) (_wf : checkModuleWf m = true)
-    (_supported : supportedModule m = true) : ByteArray × X64ModWitness :=
-  let nf := m.funcs.size
-  let plans : Array AllocPlan := (List.range nf).foldl (init := Array.empty) fun acc fi =>
-    acc.push (linearScanAlloc m.funcs[fi]! (if heap then 9 else 10) 12 [0, 1, 2, 3])
-  -- Pass 1: pessimistic near-branch layout (`short = false`), then relax only jumps whose exact
-  -- post-body displacement fits `disp8` (since shrinking jumps monotonically decreases distances,
-  -- every jump that fits under `initShorts` stays within `disp8` after relaxation!).
-  let initShorts : Array (Array (Bool × Bool)) := (List.range nf).foldl (init := Array.empty) fun acc fi =>
-    acc.push (Array.replicate m.funcs[fi]!.blocks.size (false, false))
-  let (_, bOffs0, bodyEnds0) := layoutOffsetsAndBodyEnds heap m plans initShorts
-  let relaxedShorts : Array (Array (Bool × Bool)) := (List.range nf).foldl (init := Array.empty) fun acc fi =>
-    let fn := m.funcs[fi]!
-    let plan := plans[fi]!
-    let bOffs := bOffs0[fi]!
-    let bEnds := bodyEnds0[fi]!
-    let nb := fn.blocks.size
-    let info := flow fn plan heap
-    let sh := (List.range nb).foldl (init := Array.empty) fun bAcc bi =>
-      let blk := fn.blocks[bi]!
-      match fn.getSlot? (blk.endOp.toNat - 1) with
-      | some term =>
-        bAcc.push (relax fn plan info bi bOffs bEnds[bi]! term)
-      | none => bAcc.push (false, false)
-    acc.push sh
-  -- Pass 2: exact offset layout under `relaxedShorts` + forward byte emission
-  let (funcOffs, blkOffsAll, _) := layoutOffsetsAndBodyEnds heap m plans relaxedShorts
-  let targets := if heap then heapTargets m funcOffs else funcOffs
-  -- Track the absolute cursor and flatten reversed slot fragments once.
-  let (pieces, fWits, obsAll) := (List.range nf).foldl
-    (init := (([] : List (List UInt8)), Array.empty, Array.empty))
-    fun (bytesAcc, fwAcc, oAcc) fi =>
-      let fn := m.funcs[fi]!
-      let plan := plans[fi]!
-      let live := computeCallLiveSets fn
-      let blkOffs := blkOffsAll[fi]!
-      let shF := relaxedShorts[fi]!
-      let info := flow fn plan heap
-      let body := bodyTemplate heap live fn plan targets info
-      let pro := if heap then heapPrologue fn plan else emitPrologue fn plan
-      let nb := fn.blocks.size
-      let ((fnBytes, _), fnObs) := (List.range nb).foldl
-        (init := ((pro :: bytesAcc, funcOffs[fi]! + pro.length), oAcc))
-        fun (bBytes, oCur) bi =>
-          let blk := fn.blocks[bi]!
-          let start := blk.startOp.toNat
-          let stop  := blk.endOp.toNat
-          let bodyLen := (stop - start) - 1
-          let (afterBodyBytes, oBody) := (List.range bodyLen).foldl
-            (init := (bBytes, oCur))
-            fun (sBytes, oS) k =>
-              let pc := start + k
-              let curAbsOff := sBytes.2
-              match fn.getSlot? pc with
-              | none => (sBytes, oS)
-              | some sl =>
-                let oS' :=
-                  match sl with
-                  | .observePt obsId _ =>
-                    let liveRegs :=
-                      match plan.liveAtObs.find? (fun (oid, bId, pIdx, _) =>
-                        oid == obsId && bId == bi.toUInt16 && pIdx == pc.toUInt32) with
-                      | some (_, _, _, lr) => lr
-                      | none => []
-                    let physMap := (liveRegs.map fun (vr, rl) =>
-                      let pl : PhysLoc :=
-                        match rl with
-                        | .physGpr p  => .gpr (physGprOf p)
-                        | .physSimd p => .simd (physSimdOf p)
-                        | .spill s    => .stackSlot (Int32.ofInt (spillDisp s))
-                        | .spill128 s => .stackSlot (Int32.ofInt (spill128Disp plan.numSpills s))
-                        | .erased     => .constVal 0
-                      (vr, pl)).toArray
-                    oS.push {
-                      obsId, blockId := bi.toUInt16, opIdx := pc.toUInt32,
-                      nativeOff := curAbsOff.toUInt32, liveMap := physMap }
-                  | _ => oS
-                let bs := (body curAbsOff sl).getD []
-                ((bs :: sBytes.1, curAbsOff + bs.length), oS')
-          let (s1, s2) := shF[bi]!
-          let termAbsOff := afterBodyBytes.2
-          let termBytes :=
-            match fn.getSlot? (stop - 1) with
-            | some term => (emitTermSlot? fn plan targets blkOffs termAbsOff s1 s2 term bi info heap).getD encUd2
-            | none      => []
-          ((termBytes :: afterBodyBytes.1, termAbsOff + termBytes.length), oBody)
-      let fw : X64FuncWitness := {
-        alloc := plan, entryOff := funcOffs[fi]!, blkOffs, shortFlags := shF }
-      (fnBytes, fwAcc.push fw, fnObs)
-  (ByteArray.mk { toList := pieces.reverse.flatten }, { funcs := fWits, observeTable := obsAll })
+/-- The executable support test includes representability of every displacement. -/
+def supportedModule (m : SinterModule) := (emitWith false m).isSome
 
-/-- All proof arguments erase. This is the same allocation, layout and
-    byte emission as the checked entry point. -/
-def emitSupported (m : SinterModule) (wf : checkModuleWf m = true)
+def emitSupported (m : SinterModule) (_wf : checkModuleWf m = true)
     (supported : supportedModule m = true) :=
-  emitSupportedWith false m wf supported
+  (emitWith false m).get supported
 
-private def emitWith (heap : Bool) (m : SinterModule) (wf : checkModuleWf m = true) :=
-  if h : supportedModule m then some (emitSupportedWith heap m wf h) else none
-
-
-def emitModuleX64OfWf (m : SinterModule) (wf : checkModuleWf m = true) :=
-  emitWith false m wf
+def emitModuleX64OfWf (m : SinterModule) (_wf : checkModuleWf m = true) :=
+  emitWith false m
 
 def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
   if h : checkModuleWf m then emitModuleX64OfWf m h else none
@@ -1519,13 +1578,13 @@ def emitModuleX64 (m : SinterModule) : Option (ByteArray × X64ModWitness) :=
 theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
     (supported : supportedModule m = true) :
     emitModuleX64 m = some (emitSupported m wf supported) := by
-  simp only [emitModuleX64, emitModuleX64OfWf, emitWith, wf, supported, ↓reduceDIte]
-  rfl
+  simp only [emitModuleX64, emitModuleX64OfWf, wf, ↓reduceDIte, emitSupported]
+  exact (Option.some_get supported).symm
 
 #trjitt_verify_axioms emitSupported_eq
 
 def emitHeapX64 (p : Perceus.HeapProgram) : Option (ByteArray × X64ModWitness) :=
-  if h : checkModuleWf p.ir then emitWith true p.ir h else none
+  if checkModuleWf p.ir then emitWith true p.ir else none
 
 /-- No stack traffic for register arguments. RSI feeds two destinations,
     including a swap with R8, and RDI is read before installation of R15. -/
@@ -1533,9 +1592,9 @@ theorem call_register_shuffle :
     let plan : AllocPlan :=
       { numPhysUsed := 8, numSpills := 1, liveAtObs := [],
         locs := #[.physGpr 4, .physGpr 5, .physGpr 6, .physGpr 7, .spill 0] }
-    emitCallRegs plan [2, 0, 1, 0, 4] =
+    (emitCallRegs plan [2, 0, 1, 0, 4]).view = (
       encMov64rr rdx rsi ++ encMov64rr rcx rdi ++ encMov64rr rax r8 ++
-      encMov64rr r8 rsi ++ encMov64rr rsi rax ++ encLoad64Disp r9 rbp (-48) ++ encMov64rr rdi r15 ∧
+      encMov64rr r8 rsi ++ encMov64rr rsi rax ++ encLoad64Disp r9 rbp (-48) ++ encMov64rr rdi r15).view ∧
     (List.range 11).map (fun n => (callerSaves { plan with numPhysUsed := n.toUInt8 }).length) =
       [0, 0, 0, 0, 0, 2, 2, 4, 4, 6, 6] := by decide +kernel
 
@@ -1545,7 +1604,7 @@ theorem call_register_shuffle :
     caller-saved GPRs (`4..9`), per-call-site volatile saves shrink to `0` PUSH/POPs. -/
 theorem call_crossing_zero_caller_saves_x64 :
     let plan := linearScanAlloc sampleCallAndMovFunc 10
-    callerSavesForCall (computeCallLiveSets sampleCallAndMovFunc) plan 6 = [] := by decide +kernel
+    callerSavesForCall (callLiveTable sampleCallAndMovFunc) plan 6 = [] := by decide +kernel
 
 /-- Universal SysV AMD64 16-byte stack-alignment theorem: whenever a procedure can execute
     `CALL` (`hasCalls fn = true`, or spilling with a frame pointer), the prologue pushes/subtracts
@@ -1601,32 +1660,43 @@ def fetchStream (prefixBytes : List UInt8) (tail : Nat → Option ZellicX86.Byte
   | b :: _ => some b.toBitVec
   | []     => tail (i - prefixBytes.length)
 
+theorem decode_x64_atomics (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
+    (∃ i, Decode.decode feat (fetchStream lockCmpxchg.view tail) = .ok i ∧
+      i.mn = .cmpxchg ∧ i.lock = true ∧ i.len = 5) ∧
+    (∃ i, Decode.decode feat (fetchStream lockXadd.view tail) = .ok i ∧
+      i.mn = .xadd ∧ i.lock = true ∧ i.len = 5) ∧
+    (∃ i, Decode.decode feat (fetchStream swapMem.view tail) = .ok i ∧ i.mn = .xchg ∧ i.len = 3) ∧
+    (∃ i, Decode.decode feat (fetchStream mfence.view tail) = .ok i ∧ i.mn = .mfence ∧ i.len = 3) :=
+  ⟨⟨_,rfl,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl⟩⟩
+
+#trjitt_verify_axioms decode_x64_atomics
+
 /-- Universal `ZellicX86.Decode.decode` certification for `REX.W MOV r64, r64` (`encMov64rr` when `dst ≠ src`),
     `XOR eax, eax` (`encMov64ri rax 0`), `ADD rax, rdx` (`48 01 D0`), `SUB rax, rdx` (`48 29 D0`),
     `AND rax, rdx` (`48 21 D0` — the branchless power-of-two spatial SFI mask instruction!),
     `JMP rel32`, and `RET` (`C3`) across **all** trailing instruction bytes `tail`! -/
 theorem decode_x64_and64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x21 rax rdx) tail) = .ok inst ∧
+    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x21 rax rdx).view tail) = .ok inst ∧
       inst.mn = .and ∧ inst.len = 3 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
 theorem decode_x64_add64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x01 rax rdx) tail) = .ok inst ∧
+    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x01 rax rdx).view tail) = .ok inst ∧
       inst.mn = .add ∧ inst.len = 3 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
 theorem decode_x64_sub64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x29 rax rdx) tail) = .ok inst ∧
+    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x29 rax rdx).view tail) = .ok inst ∧
       inst.mn = .sub ∧ inst.len = 3 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
 theorem decode_x64_ret (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream encRet tail) = .ok inst ∧
+    ∃ inst, Decode.decode feat (fetchStream encRet.view tail) = .ok inst ∧
       inst.mn = .ret ∧ inst.len = 1 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
 theorem decode_x64_ud2 (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream encUd2 tail) = .ok inst ∧
+    ∃ inst, Decode.decode feat (fetchStream encUd2.view tail) = .ok inst ∧
       inst.mn = .ud2 ∧ inst.len = 2 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
@@ -1656,14 +1726,15 @@ theorem step_x64_and64_rax_rdx (prof : Profile) (s : State) (o : Oracle) (t : Na
       s'.cpu.gpr.r15 = s.cpu.gpr.r15 ∧
       s'.proc = s.proc := by
   have hfun : fetchByte prof.feat s =
-      fetchStream (encBinRr true 0x21 rax rdx) (fun k => fetchByte prof.feat s (k + 3)) := by
+      fetchStream (encBinRr true 0x21 rax rdx).view (fun k => fetchByte prof.feat s (k + 3)) := by
     funext i
     match i with
     | 0 => exact hf0
     | 1 => exact hf1
     | 2 => exact hf2
     | k + 3 =>
-      simp [fetchStream, encBinRr, Nat.add_sub_cancel]
+      rw [show (encBinRr true 0x21 rax rdx).view = [0x48,0x21,0xd0] from rfl]
+      simp [fetchStream]
   have hdec : Decode.decode prof.feat (fetchByte prof.feat s) =
       .ok { mn := .and, opsz := 64, ops := [.reg ⟨64, 0, false⟩, .reg ⟨64, 2, false⟩],
             len := 3, rep := none, lock := false, mask := none, zero := false, fop := 0 } := by
@@ -1688,7 +1759,7 @@ theorem step_x64_and64_rax_rdx (prof : Profile) (s : State) (o : Oracle) (t : Na
     = `[0x49, 0x23, 0x47, 0x08]`) emitted by `emitSliceAddress` across all trailing bytes `tail`. -/
 theorem decode_x64_and64_rax_mem_r15 (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
     ∃ inst, Decode.decode feat
-        (fetchStream ([rex true false false true, 0x23] ++ memBaseDisp rax r15 8) tail) = .ok inst ∧
+        (fetchStream (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view tail) = .ok inst ∧
       inst.mn = .and ∧ inst.len = 4 := by
   exact ⟨_, rfl, rfl, rfl⟩
 
@@ -1718,7 +1789,7 @@ theorem step_x64_and64_rax_mem_r15 (prof : Profile) (s : State) (o : Oracle) (t 
       s'.cpu.gpr.r15 = s.cpu.gpr.r15 ∧
       s'.proc = s.proc := by
   have hfun : fetchByte prof.feat s =
-      fetchStream ([rex true false false true, 0x23] ++ memBaseDisp rax r15 8)
+      fetchStream (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view
         (fun k => fetchByte prof.feat s (k + 4)) := by
     funext i
     match i with
@@ -1727,7 +1798,9 @@ theorem step_x64_and64_rax_mem_r15 (prof : Profile) (s : State) (o : Oracle) (t 
     | 2 => exact hf2
     | 3 => exact hf3
     | k + 4 =>
-      simp [fetchStream, rex, memBaseDisp, fitsDisp8, disp8Byte, modrm, rax, r15, Nat.add_sub_cancel]
+      rw [show (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view =
+        [0x49,0x23,0x47,0x08] from rfl]
+      simp [fetchStream]
   have hdec : Decode.decode prof.feat (fetchByte prof.feat s) =
       .ok { mn := .and, opsz := 64,
             ops := [.reg ⟨64, 0, false⟩,

@@ -24,7 +24,7 @@ def xIsa := Flags.isa Flags.xOps
 def aIsa := Flags.isa Flags.aOps
 
 def ordinary {I D : Type} (g : Graph I) : Graph (Flags.Ins I D) :=
-  { prologue := g.prologue.map .ordinary
+  { prologue := g.prologue.map .ordinary, sites := g.sites
     nodes := g.nodes.map fun n => ⟨n.pos,n.addr,n.live,n.no.map .ordinary,n.yes.map .ordinary⟩ }
 
 /-- The native checker accepts a supplied allocation and layout. Validate
@@ -305,8 +305,8 @@ theorem rotation :
     let a := aResult.2.funcs[0]!.alloc
     scheduleParallelMoves x x [8,6,5] [4,5,6] false = moves ∧
     scheduleParallelMoves a a [8,6,5] [4,5,6] false = moves ∧
-    (xResult.1.data.toList.drop 20).take 12 = X64.emitParallelMoves x x [8,6,5] [4,5,6] ∧
-    (aResult.1.data.toList.drop 16).take 16 = Arm64.emitParallelMoves a a [8,6,5] [4,5,6] := by
+    (xResult.1.data.toList.drop 20).take 12 = (X64.emitParallelMoves x x [8,6,5] [4,5,6]).view ∧
+    (aResult.1.data.toList.drop 16).take 16 = (Arm64.emitParallelMoves a a [8,6,5] [4,5,6]).view := by
   decide +kernel
 
 private def overwrite (code : ByteArray) (atByte : Nat) (bytes : List UInt8) : ByteArray :=
@@ -328,7 +328,7 @@ theorem tooth_branch_displacement :
     NOPs. The copies, displacements, offsets and image lengths are unchanged. -/
 theorem tooth_missing_temporary :
     let nopX : List UInt8 := [0x90,0x90,0x90]
-    let nopA := Arm64.wBytes 0xD503201F
+    let nopA := (Encoding.word 0xD503201F).view
     let x := overwrite (overwrite xResult.1 23 nopX) 29 nopX
     let a := overwrite (overwrite aResult.1 20 nopA) 28 nopA
     x.size = xResult.1.size ∧ a.size = aResult.1.size ∧
@@ -342,8 +342,8 @@ theorem tooth_missing_temporary :
     back-edges. Both paths decode, execute their jumps and hit the correct
     header. The value of a is still the old a, so the SSA transfer fails. -/
 theorem tooth_wrong_symbols :
-    let badX := X64.encMov64rr X64.rdx X64.rsi
-    let badA := Arm64.encMov64 14 1
+    let badX := (X64.encMov64rr X64.rdx X64.rsi).view
+    let badA := (Arm64.encMov64 14 1).view
     let x := overwrite (overwrite xResult.1 23 badX) 29 badX
     let a := overwrite (overwrite aResult.1 20 badA) 28 badA
     let xs : List X.Ins := [.set 6 (.mov 9),.set 2 (.mov 6),.set 8 (.mov 7),.set 2 (.mov 6)]
@@ -394,11 +394,11 @@ def xGraph : Graph XInstruction :=
   { prologue := [.ordinary (.set 7 (.mov 6)),.ordinary (.set 6 (.mov 2))]
     nodes := [
       xNode 0 0 6 [(7,0),(6,1)] [.cmp 7 6],
-      { xNode 0 1 9 [(15,3)] [.jump false true (.inl 9)] with yes := [.jump false false (.inl 9)] },
-      xNode 1 2 11 [] [.ordinary (.set 6 (.li32 1))],
-      xNode 1 3 16 [(6,6)] [.ordinary (.set 0 (.mov 6))],
-      xNode 2 4 20 [] [.ordinary (.set 6 (.li32 2))],
-      xNode 2 5 25 [(6,7)] [.ordinary (.set 0 (.mov 6))]] }
+      { xNode 0 1 9 [(15,3)] [.jump false true (.inr 9)] with yes := [.jump false false (.inr 9)] },
+      xNode 1 2 15 [] [.ordinary (.set 6 (.li32 1))],
+      xNode 1 3 20 [(6,6)] [.ordinary (.set 0 (.mov 6))],
+      xNode 2 4 24 [] [.ordinary (.set 6 (.li32 2))],
+      xNode 2 5 29 [(6,7)] [.ordinary (.set 0 (.mov 6))]] }
 
 def aGraph : Graph AInstruction :=
   { prologue := [.ordinary (.set 13 (.mov 1)),.ordinary (.set 1 (.mov 2)),.ordinary (.set 2 (.mov 13))]
@@ -460,7 +460,7 @@ private def overwriteFused (code : ByteArray) (atByte : Nat) (bytes : List UInt8
   ByteArray.mk (code.data.toList.take atByte ++ bytes ++ code.data.toList.drop (atByte + bytes.length)).toArray
 
 theorem tooth_fused_condition_flip :
-    let badX := overwriteFused xOut.1 9 [0x74]  -- JNE (0x75) -> JE (0x74)
+    let badX := overwriteFused xOut.1 10 [0x84] -- JNE (0F 85) to JE (0F 84)
     let badA := overwriteFused aOut.1 16 [0x80] -- B.NE (cond=1 -> 0x81) -> B.EQ (cond=0 -> 0x80)
     badX.size = xOut.1.size ∧ badA.size = aOut.1.size ∧
     checkNativeModuleX64 gate badX xOut.2 = false ∧
@@ -508,6 +508,53 @@ private def livePairs (regOf? : VReg → Option Reg) (info : BranchInfo) (sl : S
       | some reg => some ((reg, r) :: acc)
       | none => none
 
+/-- Generate the instruction boundaries for effects that need a machine
+    memory image. In particular the PC following CALL is computed from the
+    *whole* call template (including restores), not the BL/rel32 instruction. -/
+private def buildSites (base : Addr) (m : SinterModule)
+    (get : Nat → Option (AllocPlan × Array Nat))
+    (flowInfo : SinterFunc → AllocPlan → BranchInfo)
+    (body : SinterFunc → AllocPlan → BranchInfo → Nat → SinterSlot → Option Encoding) :
+    Option (List Site) := do
+  let mut sites := []
+  for fi in List.range m.funcs.size do
+    let fn ← m.funcs[fi]?
+    let (plan,offs) ← get fi
+    let info := flowInfo fn plan
+    let flow := TreeScan.analyze fn
+    let emit := body fn plan info
+    for bi in List.range fn.blocks.size do
+      let blk ← fn.blocks[bi]?
+      let mut off ← offs[bi]?
+      let mut pc := blk.startOp.toNat
+      for sl in flow.bodies[bi]!, live in blockLiveBefore fn flow bi do
+        -- Branch fusion can replace a temporary with flags or an immediate.
+        let live := live.filter fun r => info.atReg r == .ordinary
+        sites := (⟨fi,bi,pc,Addr.add base off,plan,live⟩ : Site) :: sites
+        if !sl.isTerminator then
+          let bs ← emit off sl
+          off := off + bs.length
+        pc := pc + 1
+  return sites.reverse
+
+private def xSites (m : SinterModule) (w : X64.X64ModWitness) :=
+  let entries := w.funcs.map (·.entryOff)
+  buildSites 0x20000 m (fun i => w.funcs[i]?.map fun fw => (fw.alloc,fw.blkOffs))
+    (fun f p => X64.flow f p false)
+    (fun f p => X64.bodyTemplate false (callLiveTable f) f p entries)
+
+private def aSites (m : SinterModule) (w : Arm64.Arm64ModWitness) :=
+  let entries := w.funcs.map (·.entryOff)
+  buildSites 0 m (fun i => w.funcs[i]?.map fun fw => (fw.alloc,fw.blkOffs))
+    (fun f p => Arm64.flow f p false)
+    (fun f p => Arm64.bodyTemplate false (callLiveTable f) f p entries)
+
+private def needsSites (m : SinterModule) (p : AllocPlan) : Bool :=
+  m.funcs.size != 1 || p.numSpills != 0 ||
+    (m.funcs[0]!.decodeAllSlots.getD []).any fun
+      | .select .. => true
+      | s => slotUsesTable s
+
 private def xRel (short : Bool) (d : Int) : X.Rel :=
   if short then .inl (Int8.ofInt d) else .inr (Int32.ofInt d)
 
@@ -519,7 +566,8 @@ private def xPrologue? (fn : SinterFunc) (plan : AllocPlan) : Option (List XInst
     (savedGprs plan [0, 1, 2, 3]).isEmpty)
   let args := entryFormals fn
   guard (args.length ≤ 5)
-  let regs ← args.zipIdx.mapM fun (f, i) => do
+  let incoming := args.zipIdx.filter fun (f,_) => plan.locOf f != .erased
+  let regs ← incoming.mapM fun (f, i) => do
     match plan.locOf f with
     | .physGpr p =>
       guard (p < 10)
@@ -549,44 +597,19 @@ private def xBodySlot? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
       let rD ← reg d
       let rA ← reg a
       some (xMov rD rA)
-  | .alu op d a b =>
+  | .aluImm .sub64 d a 1 =>
     if plan.locOf d == .erased then some []
-    else do
-      let rD ← reg d
-      let rA ← reg a
-      let rB ← reg b
-      match op with
-      | .shl64 | .lshr64 =>
-        some (xMov 0 rA ++ xMov 2 rB ++ xMov 1 2 ++
-              [.ordinary (.set 0 (.cl (op == .shl64)))] ++ xMov rD 0)
-      | .add64 | .sub64 | .and64 | .or64 | .xor64 =>
-        if op == .add64 && fn.blocks.size > 1 && rD ≠ rA && rD ≠ rB then none
-        else if rD ≠ rB then
-          some (xMov rD rA ++ [.ordinary (.set rD (.rr (X.opcode op) rB))])
-        else if op == .sub64 then
-          some (xMov 0 rA ++ [.ordinary (.set 0 (.rr .sub rB))] ++ xMov rD 0)
-        else
-          some [.ordinary (.set rD (.rr (X.opcode op) rA))]
+    else if fn.blocks.size > 1 then
+      return [.ordinary (.set (← reg d) (.dec (← reg a)))]
+    else
+      return xMov (← reg d) (← reg a) ++ [.ordinary (.set (← reg d) (.ri .sub 1))]
+  | .alu op d .. | .aluImm op d .. =>
+    guard (allowed op)
+    let prog := X.describe plan sl
+    guard prog.dest.isNone
+    prog.ops.mapM fun u => match u.src with
+      | .dataOp i => some (.ordinary (.set u.d i))
       | _ => none
-  | .aluImm op d a k =>
-    match info.atReg d with
-    | .omit | .flags .. => some []
-    | _ =>
-      if plan.locOf d == .erased then some []
-      else do
-        let rD ← reg d
-        let rA ← reg a
-        let imm := Int32.ofBitVec k.toBitVec
-        match op with
-        | .sub64 =>
-          if fn.blocks.size > 1 && k == 1 then some [.ordinary (.set rD (.dec rA))]
-          else some (xMov rD rA ++ [.ordinary (.set rD (.ri .sub imm))])
-        | .add64 => some [.ordinary (.set rD (.addOffset rA imm))]
-        | .and64 | .or64 | .xor64 =>
-          some (xMov rD rA ++ [.ordinary (.set rD (.ri (X.opcode op) imm))])
-        | .shl64 | .lshr64 =>
-          some (xMov rD rA ++ [.ordinary (.set rD (.si (op == .shl64) (sext k) (k &&& 63).toUInt8))])
-        | _ => none
   | .cmp .eq false d a b =>
     if info.atReg d == .flags .eq none then do
       let rA ← reg a
@@ -667,17 +690,19 @@ private def xTerm? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi 
     return if flip then (armA, armB) else (armB, armA)
   | _ => none
 
-/-- Automatically synthesize a `Graph XInstruction` certificate for a single-function scalar
-    multi-block module from its `X64ModWitness`. -/
+/-- Synthesize a symbolic graph for register code, or a graph of
+    allocation-aware machine sites for the path checker. -/
 def buildGraphX64 (m : SinterModule) (w : X64.X64ModWitness) : Option (Graph XInstruction) := do
-  guard (m.funcs.size == 1 && m.entryFunc == 0 && w.funcs.size == 1)
+  guard (m.funcs.size == w.funcs.size && m.entryFunc == 0)
   let fn ← m.funcs[0]?
   let fw ← w.funcs[0]?
   let plan := fw.alloc
+  if needsSites m plan then
+    return { prologue := [], nodes := [], sites := ← xSites m w }
   let info := X64.flow fn plan false
   let pro ← xPrologue? fn plan
   let flow := TreeScan.analyze fn
-  let live := computeCallLiveSets fn
+  let live := callLiveTable fn
   let bodyFn := X64.bodyTemplate false live fn plan #[fw.entryOff] info
   let mut nodes : List (Node XInstruction) := []
   for bi in List.range fn.blocks.size do
@@ -721,6 +746,27 @@ private def aPrologue? (fn : SinterFunc) (plan : AllocPlan) : Option (List AInst
       out := out ++ aMov rD rS
   return out
 
+private def aBin? : AluOp → Option A.Bin
+  | .add64 => some .add
+  | .sub64 => some .sub
+  | .and64 => some .and
+  | .or64 => some .or
+  | .xor64 => some .xor
+  | .mul64 => some .mul
+  | .shl64 => some .shl
+  | .lshr64 => some .lshr
+  | .ashr64 => some .ashr
+  | .add32 => some .add32
+  | .sub32 => some .sub32
+  | .and32 => some .and32
+  | .or32 => some .or32
+  | .xor32 => some .xor32
+  | .mul32 => some .mul32
+  | .shl32 => some .shl32
+  | .lshr32 => some .lshr32
+  | .ashr32 => some .ashr32
+  | _ => none
+
 private def aBodySlot? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
     (sl : SinterSlot) : Option (List AInstruction) := do
   let reg := aRegOf? plan
@@ -740,33 +786,22 @@ private def aBodySlot? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
       let rA ← reg a
       some (aMov rD rA)
   | .alu op d a b =>
-    if plan.locOf d == .erased then some []
-    else do
-      guard (fn.blocks.size > 1)
-      let rD ← reg d
-      let rA ← reg a
-      let rB ← reg b
-      let aOp ← match op with
-        | .add64 => some A.Bin.add
-        | .sub64 => some A.Bin.sub
-        | .and64 => some A.Bin.and
-        | .or64  => some A.Bin.or
-        | .xor64 => some A.Bin.xor
-        | _ => none
-      some [.ordinary (.set rD (.bin aOp rA rB))]
+    let rD ← reg d
+    let rA ← reg a
+    let rB ← reg b
+    let bin ← aBin? op
+    if fn.blocks.size > 1 && [.add64,.sub64,.and64,.or64,.xor64].contains op then
+      return [.ordinary (.set rD (.bin bin rA rB))]
+    return aMov 13 rA ++ aMov 14 rB ++ [.ordinary (.set 0 (.bin bin 13 14))] ++ aMov rD 0
   | .aluImm op d a k =>
-    match info.atReg d with
-    | .omit | .flags .. => some []
-    | _ =>
-      if plan.locOf d == .erased then some []
-      else do
-        guard (fn.blocks.size > 1 && k < 4096)
-        let rD ← reg d
-        let rA ← reg a
-        match op with
-        | .add64 => some [.ordinary (.set rD (.imm false rA (BitVec.ofNat 12 k.toNat)))]
-        | .sub64 => some [.ordinary (.set rD (.imm true rA (BitVec.ofNat 12 k.toNat)))]
-        | _ => none
+    let rD ← reg d
+    let rA ← reg a
+    if fn.blocks.size > 1 && k < 4096 && (op == .add64 || op == .sub64) then
+      return [.ordinary (.set rD (.imm (op == .sub64) rA (BitVec.ofNat 12 k.toNat)))]
+    guard (k < 65536)
+    let bin ← aBin? op
+    return aMov 13 rA ++ [.ordinary (.set 14 (.li (BitVec.ofNat 16 k.toNat))),
+      .ordinary (.set 0 (.bin bin 13 14))] ++ aMov rD 0
   | .cmp .eq false d a b =>
     if info.atReg d == .flags .eq none then do
       let rA ← reg a
@@ -844,17 +879,19 @@ private def aTerm? (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi 
     return if flip then (armA, armB) else (armB, armA)
   | _ => none
 
-/-- Automatically synthesize a `Graph AInstruction` certificate for a single-function scalar
-    multi-block module from its `Arm64ModWitness`. -/
+/-- Synthesize a symbolic graph for register code, or a graph of
+    allocation-aware machine sites for the path checker. -/
 def buildGraphArm64 (m : SinterModule) (w : Arm64.Arm64ModWitness) : Option (Graph AInstruction) := do
-  guard (m.funcs.size == 1 && m.entryFunc == 0 && w.funcs.size == 1)
+  guard (m.funcs.size == w.funcs.size && m.entryFunc == 0)
   let fn ← m.funcs[0]?
   let fw ← w.funcs[0]?
   let plan := fw.alloc
+  if needsSites m plan then
+    return { prologue := [], nodes := [], sites := ← aSites m w }
   let info := Arm64.flow fn plan false
   let pro ← aPrologue? fn plan
   let flow := TreeScan.analyze fn
-  let live := computeCallLiveSets fn
+  let live := callLiveTable fn
   let bodyFn := Arm64.bodyTemplate false live fn plan #[fw.entryOff] info
   let mut nodes : List (Node AInstruction) := []
   for bi in List.range fn.blocks.size do
@@ -878,6 +915,103 @@ def buildGraphArm64 (m : SinterModule) (w : Arm64.Arm64ModWitness) : Option (Gra
     nodes := nodes ++ [{ pos := ⟨bi.toUInt16, pc.toUInt32⟩, addr := BitVec.ofNat 64 off,
                          live := lp, no := noIns, yes := yesIns }]
   return { prologue := pro, nodes }
+
+def xPath (o : Oracle) : Path.Machine X.Stream where
+  step := fun p => runX64Steps Scalar.baseProfile o 1 p.1 p.2
+  pc := fun p => p.1.cpu.rip
+  read := fun p plan => locValX64 plan p.1
+  slot := fun p => X.address p.1.cpu.gpr.rbp
+  byte := fun p a => UInt8.ofBitVec (p.1.proc.mm.mem.readByte a)
+  endOK := fun p v => p.1.cpu.gpr.rax == v.toBitVec && p.1.cpu.gpr.rsp == 0x12000
+
+def aPath : Path.Machine ArmState where
+  step := fun s => some (stepi s)
+  pc := read_pc
+  read := fun s plan r => (locValArm64 plan s r).map UInt64.ofBitVec
+  slot := fun s => A.spillAddress (read_gpr 64 29 s)
+  byte := fun s a => UInt8.ofBitVec (s.mem a)
+  endOK := fun s v => read_err s == .None && read_gpr 64 0 s == v.toBitVec &&
+    read_gpr 64 31 s == armStackTop
+
+/-- Both entry states install the ABI view table and the supplied payload
+    bytes in the writable page at 0x12000. Byte agreement is checked before
+    the first instruction, after each transfer and again after return. -/
+def viewPage (ar : Array ArenaView) (off : Nat) : BitVec 8 := Id.run do
+  if let some v := ar[off / 32]? then
+    let q := match off % 32 / 8 with
+      | 0 => v.basePtr
+      | 1 => v.maskPow2Minus1
+      | 2 => v.byteLen
+      | _ => 0
+    return (q >>> (8 * (off % 8)).toUInt64).toUInt8.toBitVec
+  let a := 0x12000 + off
+  for v in ar do
+    if v.basePtr.toNat ≤ a then
+      if let some x := v.bytes.data[a - v.basePtr.toNat]? then return x.toBitVec
+  return 0
+
+def xViewEntry (code : ByteArray) (args : List UInt64) (ar : Array ArenaView) : State :=
+  let s := x64CallEntry code args
+  let mem := s.proc.mm.mem
+  let updated : ZellicX86.Memory := { mem with
+    backings := fun p =>
+      if p == 18 then .priv (fun off => viewPage ar off.toNat) else mem.backings p }
+  {s with proc := {s.proc with mm := {s.proc.mm with mem := updated}}}
+
+def armViewEntry (code : ByteArray) (args : List UInt64) (ar : Array ArenaView) :=
+  let s := armCallEntry code 0 args
+  write_gpr 64 0 0x12000 {s with mem := fun a =>
+    if 0x12000 ≤ a.toNat && a.toNat < 0x13000 then viewPage ar (a.toNat - 0x12000) else 0}
+
+def pageFits (ar : Array ArenaView) : Bool :=
+  ar.size ≤ 128 && ar.all fun v => 0x12000 + 32 * ar.size ≤ v.basePtr.toNat &&
+    v.basePtr.toNat + v.bytes.size ≤ 0x13000
+
+def checkPathX64 (m : SinterModule) (code : ByteArray) (w : X64.X64ModWitness)
+    (o : Oracle) (fuel : Nat) (args : List UInt64) (ar : Array ArenaView) : Bool :=
+  pageFits ar && checkNativeModuleX64 m code w &&
+    (buildGraphX64 m w).any fun g =>
+      Path.checkEntry (xPath o) g m code.size fuel args ar (xViewEntry code args ar,0)
+
+def checkPathArm64 (m : SinterModule) (code : ByteArray) (w : Arm64.Arm64ModWitness)
+    (fuel : Nat) (args : List UInt64) (ar : Array ArenaView) : Bool :=
+  pageFits ar && checkNativeModuleArm64 m code w &&
+    (buildGraphArm64 m w).any fun g =>
+      Path.checkEntry aPath g m code.size fuel args ar (armViewEntry code args ar)
+
+theorem path_x64 {m : SinterModule} {code : ByteArray} {w : X64.X64ModWitness}
+    {o : Oracle} {fuel : Nat} {args : List UInt64} {ar out : Array ArenaView}
+    {v : UInt64} {sn : List ObserveSnap}
+    (ok : checkPathX64 m code w o fuel args ar = true)
+    (ev : evalModule fuel m args ar = some (.returned v out sn)) :
+    ∃ steps s k, runX64Steps Scalar.baseProfile o steps (xViewEntry code args ar) 0 = some (s,k) ∧
+      s.cpu.gpr.rax = v.toBitVec ∧ s.cpu.gpr.rsp = 0x12000 ∧ s.cpu.rip = 0x100 ∧
+      Path.memoryOK (xPath o) (s,k) out = true := by
+  have model : Path.Steps (xPath o) (X.Reach o) := ⟨fun _ => ⟨0,rfl⟩,X.trans,fun eq => ⟨1,eq⟩⟩
+  simp only [checkPathX64,Bool.and_eq_true,Option.any_eq_true] at ok
+  obtain ⟨_,g,_,checked⟩ := ok
+  obtain ⟨⟨s,k⟩,⟨n,run⟩,pc,done,mem⟩ := model.entry_sound checked ev
+  simp only [xPath,Bool.and_eq_true,beq_iff_eq] at done
+  exact ⟨n,s,k,run,done.1,done.2,pc,mem⟩
+
+theorem path_arm64 {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64ModWitness}
+    {fuel : Nat} {args : List UInt64} {ar out : Array ArenaView}
+    {v : UInt64} {sn : List ObserveSnap}
+    (ok : checkPathArm64 m code w fuel args ar = true)
+    (ev : evalModule fuel m args ar = some (.returned v out sn)) :
+    ∃ steps s, runArm64Steps steps (armViewEntry code args ar) = s ∧
+      read_err s = .None ∧ read_gpr 64 0 s = v.toBitVec ∧ read_gpr 64 31 s = armStackTop ∧
+      read_pc s = 0x100 ∧ Path.memoryOK aPath s out = true := by
+  have model : Path.Steps aPath A.Reach :=
+    ⟨fun _ => ⟨0,rfl⟩,(A.machine code).trans,fun eq => ⟨1,Option.some.inj eq⟩⟩
+  simp only [checkPathArm64,Bool.and_eq_true,Option.any_eq_true] at ok
+  obtain ⟨_,g,_,checked⟩ := ok
+  obtain ⟨s,⟨n,run⟩,pc,done,mem⟩ := model.entry_sound checked ev
+  simp only [aPath,Bool.and_eq_true,beq_iff_eq] at done
+  exact ⟨n,s,run,done.1.1,done.1.2,done.2,pc,mem⟩
+
+#trjitt_verify_axioms path_x64
+#trjitt_verify_axioms path_arm64
 
 /-- Zero hand-written graphs: `buildGraphX64` and `buildGraphArm64` automatically synthesize
     passing CFG refinement certificates for both `Swap.swap` and `Fused.gate`. -/
@@ -906,8 +1040,8 @@ def loopFusedFn : SinterFunc :=
 def loopFusedMod : SinterModule := { funcs := #[loopFusedFn], entryFunc := 0 }
 def loopFusedX := (X64.emitModuleX64 loopFusedMod).getD (ByteArray.empty, default)
 def loopFusedA := (Arm64.emitModuleArm64 loopFusedMod).getD (ByteArray.empty, default)
-def loopFusedXGraph := (buildGraphX64 loopFusedMod loopFusedX.2).getD ⟨[], []⟩
-def loopFusedAGraph := (buildGraphArm64 loopFusedMod loopFusedA.2).getD ⟨[], []⟩
+def loopFusedXGraph := (buildGraphX64 loopFusedMod loopFusedX.2).getD ⟨[], [], []⟩
+def loopFusedAGraph := (buildGraphArm64 loopFusedMod loopFusedA.2).getD ⟨[], [], []⟩
 
 private theorem emit_eq_getD {α : Type} [Inhabited α] (o : Option α) (h : o.isSome = true) :
     o = some (o.getD default) := by

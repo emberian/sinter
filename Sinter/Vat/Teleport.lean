@@ -1342,6 +1342,27 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
       split
       · split <;> exact .next _ _ (h.write dst _)
       · exact .same _
+    case atomicFence => exact .next _ _ keep
+    case atomicLoad64 dst _ _ _ i _ _ =>
+      rw [read i ok]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case atomicRmw64 _ dst _ _ _ i x _ _ =>
+      rw [read i ok.1, read x ok.2]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case atomicCas64 dst _ _ _ i x y _ _ =>
+      rw [read i ok.1, read x ok.2.1, read y ok.2.2]
+      split
+      · exact .next _ _ (h.write dst _)
+      · exact .same _
+    case atomicStore64 _ _ _ i x _ _ =>
+      rw [read i ok.1, read x ok.2]
+      split
+      · exact .next _ _ keep
+      · exact .same _
     case atomicOr64 _ vid v _ =>
       rw [read v ok]
       split
@@ -1378,6 +1399,19 @@ private theorem step_covered (m : SinterModule) (s : ExecState) (ys : Array UInt
           exact .next _ _ (keep.bind (formals.zip (actuals.map (rdReg ys))))
         · exact .same _
       · exact .same _
+    case brTable r off n fallback _ =>
+      rw [read r ok]
+      cases m.funcs[s.funcId.toNat].getTable off n with
+      | none => exact .same _
+      | some ts =>
+        let b := tableTarget ts fallback (rdReg ys r)
+        by_cases ht : b.toNat < m.funcs[s.funcId.toNat].blocks.size
+        · simp only [show tableTarget ts fallback (rdReg ys r) = b from rfl, ht, ↓reduceDIte]
+          split
+          · exact .next { s with blkId := b, pc := m.funcs[s.funcId.toNat].blocks[b.toNat].startOp } ys keep
+          · exact .same _
+        · simp only [show tableTarget ts fallback (rdReg ys r) = b from rfl, ht, ↓reduceDIte]
+          exact .same _
     case brCond c t ot ct f of' cf _ =>
       simp only [List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
         Bool.not_eq_true'] at ok
@@ -1775,7 +1809,7 @@ theorem sampleDoubleTeleport_hop1_satisfies_live_cover :
   have roll : rollForwardToObserve 16 sampleTailLoopModule mid = some (4, 7, obs) := rfl
   have cover : readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
       (missingWords obs.regs (map.map Prod.fst)) = true := rfl
-  have physical : map.all (fun p => readRegLoc readers.1 readers.2 p.2 == obs.getReg p.1) = true := rfl
+  have physical : map.all (fun p => readRegLoc readers.1 readers.2 p.2 == obs.getReg p.1) = true := by decide +kernel
   refine ⟨rfl, roll, by decide, rfl, rfl, cover, ?_⟩
   exact (teleport_observePt_live_equiv 16 4 32 sampleTailLoopModule mid obs
     101 1 7 0xFF arena map readers.1 readers.2 roll rfl (fun _ => by change 1 < (4 : Nat); decide)

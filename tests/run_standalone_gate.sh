@@ -37,7 +37,7 @@ for name in rbmap const_fold nat_lit deriv; do
 done
 
 LEAN_NUM_THREADS=2 lean -o "$out/Native.olean" tests/standalone/Native.lean
-for entry in zero digits identity octets refs floatOps signBit saturated unsigned unordered; do
+for entry in zero digits identity octets refs floatOps signBit saturated unsigned unordered floatPayload; do
   emit Native "$entry"
 done
 
@@ -71,7 +71,9 @@ expect 42 zero
 expect 12345 digits 1 2 3 4 5
 expect 0 identity 000
 expect 9223372036854775807 identity 9223372036854775807
-for arg in '' -1 +1 1x 9223372036854775808 999999999999999999999; do
+expect 9223372036854775808 identity 9223372036854775808
+expect 999999999999999999999 identity 999999999999999999999
+for arg in '' -1 +1 1x; do
   refuse "$out/identity" "$arg"
 done
 refuse "$out/identity"
@@ -104,7 +106,42 @@ expect 0 saturated "$((0x7ff8000000000001))"
 expect "$((0x43e00000))" unsigned 0
 expect 14 unordered "$((0x7ff8000000000001))"
 expect 11 unordered 0
+expect 37 floatPayload 37
+init=$(lean --print-prefix)/lib/lean/Init
+for entry in wideLists wideCapture; do
+  "$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
+    "$out/Native.olean" --entry "$entry" --allow-partial --exe -o "$out/$entry"
+  expect 3 "$entry" 0
+  expect 1 "$entry" 3
+  expect 3 "$entry" 4
+done
+"$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
+  "$out/Native.olean" --entry appendFold --allow-partial --exe -o "$out/appendFold"
+expect 0 appendFold 0
+expect 8390656 appendFold 4096
+"$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
+  "$out/Native.olean" --entry wideSigned --allow-partial --exe -o "$out/wideSigned"
+expect 101 wideSigned 0
+expect 107 wideSigned 4
 echo 'PASS entry ABI, decimal parsing, buffer, local references and Float'
+
+# Exercise all three application arities and the final short leaf.
+{
+  echo '/- SPDX-License-Identifier: AGPL-3.0-only -/'
+  for i in {0..64}; do echo "def f$i (a b c : Nat) := a + b + c + $i"; done
+  echo 'def pick (i : Nat) : Nat → Nat → Nat → Nat :='
+  for i in {0..63}; do echo "  if i = $i then f$i else"; done
+  echo '  f64'
+  echo 'def dispatch (i : Nat) : Nat :='
+  echo '  let f := pick i'
+  echo '  let g := f 2'
+  echo '  let h := f 2 3'
+  echo '  f 2 3 4 + g 3 4 + h 4'
+} > "$out/Dispatch.lean"
+LEAN_NUM_THREADS=2 lean -o "$out/Dispatch.olean" "$out/Dispatch.lean"
+emit Dispatch dispatch
+for i in {0..64}; do expect "$((3*(9+i)))" dispatch "$i"; done
+echo 'PASS chunked closure dispatch'
 
 # Optionally compare a separate eager build, including both containers.
 if [[ -n ${SINTER_EAGER:-} ]]; then

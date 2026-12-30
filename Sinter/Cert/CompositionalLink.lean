@@ -81,7 +81,8 @@ private def legalOp (c : OpenComponent) (s : ExternSig) (f : SinterFunc) (op : S
     (!t.mayReenter || s.mayReenter) && (!s.preservesPrivateHeap || t.preservesPrivateHeap)
   match op with
   | .call _ _ _ id off n _ | .tailCall id off n _ => callOK id off n
-  | .sliceLoad _ _ _ i .. | .viewLen _ i _ => allowed i
+  | .atomicLoad64 _ _ _ i .. | .sliceLoad _ _ _ i .. | .viewLen _ i _ => allowed i
+  | .atomicStore64 _ _ i .. | .atomicCas64 _ _ _ i .. | .atomicRmw64 _ _ _ _ i ..
   | .atomicOr64 _ i .. | .sliceStore _ _ i .. => allowed i && (!s.preservesPrivateHeap || s.borrow == some i)
   | .shapeGuard .. | .shapeLoad .. | .shapeStore .. => false
   | _ => true
@@ -100,7 +101,7 @@ private def validDecls (c : OpenComponent) : Bool :=
 /-- Check the actual bytes, block headers and type tables at the assigned slot. -/
 private def sameFn (f g : SinterFunc) : Bool :=
   decide (f.name = g.name ∧ f.arity = g.arity ∧ f.numRegs = g.numRegs ∧
-    f.numOps = g.numOps ∧ f.retTy = g.retTy ∧ f.opsSlab.data = g.opsSlab.data ∧
+    f.numOps = g.numOps ∧ f.retTy = g.retTy ∧ f.opsSlab.data = g.opsSlab.data ∧ f.opExt = g.opExt ∧
     f.argsSlab.data = g.argsSlab.data ∧ f.blocks = g.blocks ∧ f.regTypes = g.regTypes)
 
 private def installed (m : SinterModule) (d : ExternSig × SinterFunc) : Bool :=
@@ -208,7 +209,7 @@ private def projX : ByteArray × X64.X64ModWitness :=
   let next := X64.emitPrologue forward erasedPlan
   let pc := start + next.length
   let jump := X64.emitTermSlot forward erasedPlan #[0,start] #[pc] pc false false (.tailCall 0 0 2 2)
-  (ByteArray.mk (pro ++ body ++ next ++ jump).toArray,
+  (((pro ++ body ++ next ++ jump).write (CodeBuf.empty 64)).bytes,
     ⟨#[⟨erasedPlan, 0, #[pro.length], #[(false,false)]⟩,
        ⟨erasedPlan, start, #[pc], #[(false,false)]⟩], #[]⟩)
 
@@ -220,7 +221,7 @@ private def projA : ByteArray × Arm64.Arm64ModWitness :=
   let next := Arm64.emitPrologue forward erasedPlan
   let pc := start + next.length
   let jump := Arm64.emitTermSlot forward erasedPlan #[0,start] #[pc] pc (.tailCall 0 0 2 2)
-  (ByteArray.mk (pro ++ body ++ next ++ jump).toArray,
+  (((pro ++ body ++ next ++ jump).write (CodeBuf.empty 64)).bytes,
     ⟨#[⟨erasedPlan, 0, #[pro.length]⟩, ⟨erasedPlan, start, #[pc]⟩], #[]⟩)
 
 set_option maxRecDepth 32768 in
@@ -259,11 +260,11 @@ theorem no_checker_only_execution (observe : ByteArray → UInt64) :
   have ha : (match bothA with
       | some (code, w) => checkNativeModuleArm64 (projections 0) code w &&
           checkNativeModuleArm64 (projections 1) code w
-      | none => false) = true := rfl
+      | none => false) = true := by decide +kernel
   have r : evalModule 2 (projections 0) [8,9] #[] = some (.returned 8 #[] []) := rfl
   have r' : evalModule 2 (projections 1) [8,9] #[] = some (.returned 9 #[] []) := rfl
-  obtain ⟨⟨cx, wx⟩, ex⟩ := Option.isSome_iff_exists.mp (show bothX.isSome = true from rfl)
-  obtain ⟨⟨ca, wa⟩, ea⟩ := Option.isSome_iff_exists.mp (show bothA.isSome = true from rfl)
+  obtain ⟨⟨cx, wx⟩, ex⟩ := Option.isSome_iff_exists.mp (show bothX.isSome = true by decide +kernel)
+  obtain ⟨⟨ca, wa⟩, ea⟩ := Option.isSome_iff_exists.mp (show bothA.isSome = true by decide +kernel)
   rw [ex] at hx
   rw [ea] at ha
   simp only [Bool.and_eq_true] at hx ha
@@ -561,8 +562,8 @@ private theorem body_at {c : OpenComponent} {e : Environment} (h : Admissible c 
   | some g =>
     simp [hg, sameFn] at hi
     have heq : g = f := by
-      rcases g with ⟨_, _, _, _, _, ⟨_⟩, ⟨_⟩, _, _⟩
-      rcases f with ⟨_, _, _, _, _, ⟨_⟩, ⟨_⟩, _, _⟩
+      rcases g with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
+      rcases f with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
       simp only at hi
       simp [hi.1]
     rw [heq]

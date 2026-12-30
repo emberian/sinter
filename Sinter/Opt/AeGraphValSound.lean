@@ -288,6 +288,7 @@ inductive Action where
   | store (w : MemWidth) (v : UInt16) (idx lo hi : Expr) (off : UInt32)
   | observe (id : UInt32)
   | branch (c : Expr) (yes no : Edge)
+  | table (index : Expr) (off count fallback : UInt16)
   | ret (x : Expr)
   | trap (code : UInt32)
   deriving DecidableEq
@@ -313,6 +314,7 @@ def describe (t : Table) : SinterSlot → Option Action
   | .sliceStore w _ v i x _ off => some (.store w v (t.lo i) (t.lo x) (t.hi x) off)
   | .observePt id _ => some (.observe id)
   | .br b o c _ => some (.branch (.num 1) (b,o,c) (b,o,c))
+  | .brTable i off n d _ => some (.table (t.lo i) off n d)
   | .brCond i b o c b' o' c' _ => some (.branch (t.lo i) (b,o,c) (b',o',c'))
   | .ret _ x _ => some (.ret (t.lo x))
   | .trap c => some (.trap c)
@@ -370,6 +372,16 @@ def perform (m : SinterModule) (f : SinterFunc) (b : UInt16) (pc : UInt32)
     else some (.trapped 2 ρ.mem sn)
   | .observe id =>
     some (.next (state m b (pc+1) r u ρ.mem (sn ++ [⟨id,m.entryFunc,b,pc,r⟩])))
+  | .table i off count d =>
+    match f.getTable off count with
+    | none => none
+    | some ts =>
+      let tgt := tableTarget ts d (val (eval ρ i))
+      if ht : tgt.toNat < f.blocks.size then
+        let blk := f.blocks[tgt.toNat]
+        if blk.paramsCnt == 0 then some (.next (state m tgt blk.startOp r u ρ.mem sn))
+        else none
+      else none
   | .branch c yes no =>
     jump m f r u ρ.mem sn (if val (eval ρ c) != 0 then yes else no)
   | .ret x => some (.returned (val (eval ρ x)) ρ.mem sn)
@@ -657,6 +669,19 @@ def moveOk (t : Table) (s : SinterSlot) : SinterSlot → Bool
   | .mov .i64 d x => slotEq s (.mov .i64 d x) || decide (t.hi x = .num 0)
   | _ => true
 
+def tableEdgeOk (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
+    (t : Table) (b : UInt16) : Bool :=
+  if hf : b.toNat < f.blocks.size then
+    if hg : b.toNat < g.blocks.size then
+      if hh : b.toNat < hints.size then
+        let p := f.blocks[b.toNat]
+        let q := g.blocks[b.toNat]
+        (scalar || b != 0) && p.startOp == q.startOp && p.paramsCnt == 0 &&
+          q.paramsCnt == 0 && factsCheck t.lo hints[b.toNat]
+      else false
+    else false
+  else false
+
 def checkBlock (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
     (fs : BlockFacts) : Nat → UInt32 → Table → Bool
   | 0, _, _ => false
@@ -674,6 +699,11 @@ def checkBlock (f g : SinterFunc) (scalar : Bool) (hints : Array BlockFacts)
             let fs' := filterFacts t.lo fs
             checkBlock f g scalar hints fs' k (pc+1) (startTable scalar fs')
           | .observe .. => checkBlock f g scalar hints fs k (pc+1) t
+          | .table _ off n d =>
+            match f.getTable off n with
+            | none => false
+            | some ts => g.getTable off n == some ts &&
+                (d :: ts).all (tableEdgeOk f g scalar hints t)
           | .branch _ yes no =>
             edgeOk f g scalar hints t yes && edgeOk f g scalar hints t no
           | .ret .. | .trap .. => true
@@ -819,6 +849,44 @@ theorem lockstep {m n : SinterModule} {f g : SinterFunc} {scalar : Bool}
           exact ih b (pc+1) r u u' _ _ _ sn k hf hg sz
             (by intro sc j; simp [startTable,sc]) hr hr' next
         · rfl
+      | table idx off count d =>
+        dsimp only at next
+        cases he : f.getTable off count with
+        | none => rw [he] at next; contradiction
+        | some ts =>
+          rw [he] at next
+          obtain ⟨ht,edges⟩ := Bool.and_eq_true_iff.mp next
+          let tgt := tableTarget ts d (val (eval ρ idx))
+          have mem : tgt ∈ d :: ts := by
+            unfold tgt tableTarget
+            cases hx : ts[(val (eval ρ idx)).toNat]? with
+            | none => exact List.mem_cons_self
+            | some _ => exact List.mem_cons_of_mem _ (List.mem_of_getElem? hx)
+          have he' := List.all_eq_true.mp edges _ mem
+          unfold tableEdgeOk at he'
+          split at he' <;> try contradiction
+          rename_i hf'
+          split at he' <;> try contradiction
+          rename_i hg'
+          split at he' <;> try contradiction
+          rename_i hh
+          simp only [Bool.and_eq_true, beq_iff_eq] at he'
+          obtain ⟨⟨⟨⟨hb,pc'⟩,hp⟩,hq⟩,hc⟩ := he'
+          simp only [perform, he, beq_iff_eq.mp ht,
+            show tableTarget ts d (val (eval ρ idx)) = tgt from rfl,
+            hf', hg', ↓reduceDIte, hp, hq, beq_self_eq_true, ↓reduceIte, ← pc', resume]
+          obtain ⟨j,hj⟩ := at_block all tgt.toNat hf' hh
+          have start : (scalar || tgt.toNat == 0) = scalar := by
+            cases scalar
+            · simp at hb
+              simp
+              exact fun eq => hb (UInt16.toNat_inj.mp eq)
+            · rfl
+          rw [start] at hj
+          obtain ⟨h1,h2⟩ := restartFacts r ρ.mem (high_of_holds clean h h')
+            (factsCheck_sound (fun j => (h j).1) hc)
+          exact ih tgt _ r u u' ⟨r,u,ρ.mem⟩ _ _ sn j hf' hg' sz
+            (by intro hs i; simp [startTable,hs]) h1 h2 hj
       | branch c yes no =>
         obtain ⟨ht,hf'⟩ := Bool.and_eq_true_iff.mp next
         simp only [perform]
@@ -843,7 +911,7 @@ def inferBlockFacts (fn : SinterFunc) : Array BlockFacts :=
   match splitBlockSlices fn with
   | none => Array.replicate fn.blocks.size []
   | some bSlices =>
-    let dom := computeDomInfoFromSlices fn.blocks.size bSlices
+    let dom := computeDomInfoFromSlices fn fn.blocks.size bSlices
     let (entryHints, _) := (List.range fn.blocks.size).foldl
       (init := ((Array.empty : Array BlockFacts), (Array.empty : Array BlockFacts)))
       fun (hintsAcc, exits) bi =>

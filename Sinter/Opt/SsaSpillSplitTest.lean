@@ -99,4 +99,59 @@ theorem tooth_unchanged_fast_skip_and_prefilter :
 
 #trjitt_verify_axioms tooth_unchanged_fast_skip_and_prefilter
 
+/-- The literal is an actual argument and is needed after the call.
+    The countdown remains live through the call. -/
+private def observedCall : SinterFunc := Split.reserve <|
+  SinterFunc.ofSlots "observedCall" 1 .i64
+    #[.i64,.tok,.i64,.i64,.tok,.i64,.i64,.tok,.i64,.i64,.tok]
+    #[⟨0,2,0,1,1⟩,⟨2,8,2,1,4⟩,⟨8,9,0,0,10⟩]
+    #[.const64 .i64 2 0, .br 1 0 1 1, .observePt 3 4,
+      .const64 .i64 5 21, .call .i64 6 7 1 3 1 4, .alu .add64 8 6 5,
+      .aluImm .sub64 9 3 1, .brCond 9 1 4 1 2 0 0 7, .ret .i64 8 10]
+    #[0,2,3,5,9]
+
+/- #tooth. The actual call-live set shrinks, including on re-entry. -/
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+theorem tooth_observed_call :
+    let m : SinterModule := { funcs := #[observedCall,idFn], entryFunc := 0 }
+    let n := checkedSplit m
+    let f := n.funcs[0]!
+    checkModuleWf m && checkModuleWf n && checkSsaSplit m n &&
+      computeCallLiveSets observedCall == [(7,[5,3])] &&
+      computeCallLiveSets f == [(7,[3])] &&
+      (f.getSlot? 5).any (fun | .aluImm .add64 8 6 21 => true | _ => false) &&
+      match evalModule 32 n [3] #[] with
+      | some (.returned 42 _ [a,b,c]) => a.pc == 2 && b.pc == 2 && c.pc == 2 &&
+          [a,b,c].map (fun s => rdReg s.regs 3) == [3,2,1]
+      | _ => false := by decide +kernel
+
+#trjitt_verify_axioms tooth_observed_call
+/-- The source literal is defined only once, before the first observation.
+    Both the forward edge and the backedge must justify its rematerialization. -/
+private def invariantCall : SinterFunc := Split.reserve <|
+  SinterFunc.ofSlots "invariantCall" 1 .i64
+    #[.i64,.tok,.i64,.i64,.tok,.i64,.i64,.tok,.i64,.i64,.tok]
+    #[⟨0,2,0,1,1⟩,⟨2,7,2,1,4⟩,⟨7,8,0,0,10⟩]
+    #[.const64 .i64 5 21, .br 1 0 1 1, .observePt 3 4,
+      .call .i64 6 7 1 2 1 4, .alu .add64 8 6 5,
+      .aluImm .sub64 9 3 1, .brCond 9 1 3 1 2 0 0 7, .ret .i64 8 10]
+    #[0,5,3,9]
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 2000000 in
+theorem tooth_preheader_literal :
+    let m : SinterModule := {funcs := #[invariantCall,idFn], entryFunc := 0}
+    let n := checkedSplit m
+    let f := n.funcs[0]!
+    checkModuleWf m && checkModuleWf n && checkSsaSplit m n &&
+      ((computeCallLiveSets invariantCall).lookup 7).any (fun rs => rs.contains 5 && rs.length == 2) &&
+      computeCallLiveSets f == [(7,[3])] &&
+      (f.getSlot? 4).any (fun | .aluImm .add64 8 6 21 => true | _ => false) &&
+      match evalModule 32 n [3] #[] with
+      | some (.returned 22 _ [a,b,c]) =>
+        [a,b,c].all fun z => z.pc == 2 && rdReg z.regs 5 == 21
+      | _ => false := by decide +kernel
+
+#trjitt_verify_axioms tooth_preheader_literal
 end Sinter.Opt.Split.Tests

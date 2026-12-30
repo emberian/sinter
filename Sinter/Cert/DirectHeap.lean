@@ -83,15 +83,15 @@ theorem tooth_untrusted_heap_refused :
       let px := wx.funcs[0]!.alloc
       let pa := wa.funcs[0]!.alloc
       let body := (fn.decodeAllSlots.getD []).take 3
-      let bx := body.flatMap fun sl => (X64.heapBodySlot? fn px #[0] 0 sl).getD []
-      let ba := body.flatMap fun sl => (Arm64.heapBodySlot? fn pa #[0] 0 sl).getD []
-      let rx := X64.emitTermSlot fn px #[0] #[] 0 false false (.ret .i64 4 3)
-      let ra := Arm64.emitTermSlot fn pa #[0] #[] 0 (.ret .i64 4 3)
-      let hx := X64.emitPrologue fn px ++ bx
-      let ha := Arm64.emitPrologue fn pa ++ ba
+      let bx := body.flatMap fun sl => ((X64.heapBodySlot? fn px #[0] 0 sl).map Encoding.view).getD []
+      let ba := body.flatMap fun sl => ((Arm64.heapBodySlot? fn pa #[0] 0 sl).map Encoding.view).getD []
+      let rx := (X64.emitTermSlot fn px #[0] #[] 0 false false (.ret .i64 4 3)).view
+      let ra := (Arm64.emitTermSlot fn pa #[0] #[] 0 (.ret .i64 4 3)).view
+      let hx := (X64.emitPrologue fn px).view ++ bx
+      let ha := (Arm64.emitPrologue fn pa).view ++ ba
       let nx := List.replicate (x.size - hx.length - rx.length) (0x90 : UInt8)
       let na := (List.replicate ((a.size - ha.length - ra.length) / 4)
-        (Arm64.wBytes 0xd503201f)).flatten
+        ((Encoding.word 0xd503201f).view)).flatten
       let fx := ByteArray.mk (hx ++ nx ++ rx).toArray
       let fa := ByteArray.mk (ha ++ na ++ ra).toArray
       fx.size == x.size && fa.size == a.size && bx.length == 14 && ba.length == 20 &&
@@ -105,15 +105,15 @@ theorem tooth_untrusted_heap_refused :
     a header load, a field store and an offset beyond disp8. -/
 theorem direct_word_encodings :
     let plan : AllocPlan := ⟨3, 0, 0, 0, #[.physGpr 1, .erased, .physGpr 2], []⟩
-    let x := X64.heapBodySlot? sampleValidFunc plan #[] 0
-    let a := Arm64.heapBodySlot? sampleValidFunc plan #[] 0
+    let x := fun sl => (X64.heapBodySlot? sampleValidFunc plan #[] 0 sl).map Encoding.view
+    let a := fun sl => (Arm64.heapBodySlot? sampleValidFunc plan #[] 0 sl).map Encoding.view
     let load := SinterSlot.sliceLoad .w64 true 2 0 0 1 0
     let store := SinterSlot.sliceStore .w64 3 0 0 2 1 40
     x load = some [0x4f, 0x8b, 0x2c, 0x23] ∧
     x store = some [0x4f, 0x89, 0x6c, 0x23, 40] ∧
     x (.sliceLoad .w64 true 2 0 0 1 128) = some [0x4f, 0x8b, 0xac, 0x23, 128, 0, 0, 0] ∧
-    a load = some (Arm64.wBytes 0xf8626a03) ∧
-    a store = some (Arm64.wBytes 0x8b02020d ++ Arm64.wBytes 0xf90015a3) := by decide +kernel
+    a load = some ((Encoding.word 0xf8626a03).view) ∧
+    a store = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0xf90015a3).view) := by decide +kernel
 
 #trjitt_verify_axioms direct_word_encodings
 

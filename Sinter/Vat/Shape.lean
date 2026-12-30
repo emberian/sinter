@@ -744,7 +744,7 @@ theorem checkBlockOps_fresh_tok_never_returns {mods : Array SinterFunc} {fn : Si
               · simp [hr] at h1
             · rw [hc] at h1; simp at h1
           cases hd <;> dsimp only at hChk
-          case br | brCond | tailCall | ret | trap =>
+          case br | brCond | brTable | tailCall | ret | trap =>
             simp [SinterSlot.isTerminator] at hTerm
           case observePt _ tok =>
             split at hChk
@@ -806,6 +806,31 @@ theorem checkBlockOps_fresh_tok_never_returns {mods : Array SinterFunc} {fn : Si
                 obtain ⟨hFr, rfl⟩ := hDefFreshTok hF
                 rw [stepFreshTok tokOut defined (fun _ h => h) hFr] at hChk
                 nomatch hChk
+          case atomicLoad64 dst tokOut _ _ _ _ _ | atomicCas64 dst tokOut _ _ _ _ _ _ _
+             | atomicRmw64 _ dst tokOut _ _ _ _ _ _ =>
+            split at hChk
+            · cases hd : checkDefineNonTok fn defined dst .i64 with
+              | none => simp [hd] at hChk
+              | some ds =>
+                cases ht : checkDefineFreshTok fn ds tokOut with
+                | none => simp [hd,ht] at hChk
+                | some ts =>
+                  simp only [hd,ht,Option.bind,Bind.bind] at hChk
+                  obtain ⟨hf,rfl⟩ := hDefFreshTok ht
+                  have sub : ∀ r ∈ defined, r ∈ ds := fun _ h => hDefNonTok hd ▸ List.mem_cons_of_mem _ h
+                  rw [stepFreshTok tokOut ds sub hf] at hChk
+                  nomatch hChk
+            · nomatch hChk
+          case atomicStore64 tokOut _ _ _ _ _ _ | atomicFence tokOut _ _ =>
+            split at hChk
+            · cases ht : checkDefineFreshTok fn defined tokOut with
+              | none => simp [ht] at hChk
+              | some ts =>
+                simp only [ht,Option.bind,Bind.bind] at hChk
+                obtain ⟨hf,rfl⟩ := hDefFreshTok ht
+                rw [stepFreshTok tokOut defined (fun _ h => h) hf] at hChk
+                nomatch hChk
+            · nomatch hChk
           case atomicOr64 tokOut _ _ _ | shapeStore tokOut _ _ _ _ _ =>
             split at hChk
             · cases hF : checkDefineFreshTok fn defined tokOut with
@@ -903,6 +928,7 @@ def verifyFuncPreservesShapes (summaries : Array CalleeShapeSummary) (fn : Sinte
   (List.range fn.numOps.toNat).all fun i =>
     match fn.getSlot? i with
     | none => false
+    | some (.atomicStore64 ..) | some (.atomicRmw64 ..) | some (.atomicCas64 ..)
     | some (.sliceStore ..) | some (.atomicOr64 ..) => false
     | some (.call _ _ _ cid ..) | some (.tailCall cid ..) =>
       if h : cid.toNat < summaries.size then summaries[cid.toNat] == .preservesAllShapes else false
@@ -1354,6 +1380,7 @@ theorem shapeGuard_linear_tok_sound
               exact stepValReg dst (arenas[vid.toNat].readMasked w zext (rdR regs idx) disp) hNotIn hChk
             · simp [hv]
         · nomatch hChk
+      case atomicLoad64 | atomicStore64 | atomicCas64 | atomicRmw64 | atomicFence => nomatch hChk
       case atomicOr64 tokOut vid val tokIn =>
         split at hChk
         · cases hB : shapeBindTok fn defined tokOut with
@@ -1676,7 +1703,7 @@ theorem shapeGuard_linear_tok_sound
       case wide => nomatch hChk
       case fpSimd => nomatch hChk
       case br => nomatch hChk
-      case brCond => nomatch hChk
+      case brCond | brTable => nomatch hChk
       case tailCall => nomatch hChk
       case ret => nomatch hChk
       case trap => nomatch hChk

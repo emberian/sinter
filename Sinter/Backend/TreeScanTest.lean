@@ -178,11 +178,23 @@ theorem leafUsesCallerSavedZeroPushes :
     let p9  := linearScanAlloc sampleFinalizeFunc 9
     savedGprs p10 [0,1,2,3] == [] &&
     savedGprs p9  [0,1,2,3] == [] &&
-    X64.emitPrologue sampleFinalizeFunc p10 == [] &&
-    X64.emitPrologue sampleFinalizeFunc p9  == [] := by decide +kernel
+    (X64.emitPrologue sampleFinalizeFunc p10).view == [] &&
+    (X64.emitPrologue sampleFinalizeFunc p9).view == [] := by decide +kernel
 
 #trjitt_verify_axioms selfLoopLivenessAndAlloc
 #trjitt_verify_axioms unreachableOutOfOrderNonAliasing
 #trjitt_verify_axioms leafUsesCallerSavedZeroPushes
 
+/-- Three nested loops. The innermost loop has two latches, which must
+    not be counted as two independent levels of nesting. Block 8 is dead. -/
+private def nested : Flow :=
+  let succ := #[[1], [2,7], [3,6], [4,5], [3], [3,2], [1], [], [3]]
+  let pred := #[[], [0,6], [1,5], [2,4,5,8], [3], [3], [2], [1], []]
+  ⟨#[],#[],pred,succ,#[],#[],#[],#[]⟩
+
+theorem tooth_nested_weights :
+    blockWeights (Min.loops nested (dominators nested)).depth =
+      #[1,8,64,512,512,512,8,1,1] := by decide +kernel
+
+#trjitt_verify_axioms tooth_nested_weights
 end Sinter.Backend.TreeScan.Tests

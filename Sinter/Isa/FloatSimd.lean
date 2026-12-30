@@ -651,7 +651,7 @@ theorem wasmShuffleByte_eq_swizzle_or (a b : V128) (lane : UInt8) (hl : lane.toN
 
 #trjitt_verify_axioms wasmShuffleByte_eq_swizzle_or
 
-/-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..83`) shared across `Sem`, `Wasm`,
+/-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..104`) shared across `Sem`, `Wasm`,
     `AeGraph`, `X64`, `Arm64`, and `CheckNative`. -/
 inductive FpSimdOp where
   -- Scalar f32 (`0..19`)
@@ -660,14 +660,14 @@ inductive FpSimdOp where
   | f32Abs | f32Neg | f32Sqrt
   | f32Eq | f32Ne | f32Lt | f32Le | f32Gt | f32Ge
   | f32ConvertSI32 | f32ConvertUI32
-  -- Scalar f64 & cross-width conversions (`20..41`)
+  -- Scalar f64 & cross-width conversions (`20..43`)
   | f64FromBitsI64 | i64FromBitsF64
   | f64Add | f64Sub | f64Mul | f64Div | f64Min | f64Max | f64Copysign
   | f64Abs | f64Neg | f64Sqrt
   | f64Eq | f64Ne | f64Lt | f64Le | f64Gt | f64Ge
   | f64ConvertSI32 | f64ConvertUI32 | f64ConvertSI64 | f64ConvertUI64
   | f64PromoteF32 | f32DemoteF64
-  -- 128-bit `v128` SIMD128 (`44..87`)
+  -- 128-bit `v128` SIMD128 (`44..98`)
   | v128FromPair64 | v128Extract64 | v128Extract32 | v128Extract8U
   | v128Replace64 | v128Replace32
   | v128And | v128Or | v128Xor | v128AndNot | v128Not | v128Bitselect | v128AnyTrue
@@ -679,6 +679,8 @@ inductive FpSimdOp where
   | f32x4Add | f32x4Sub | f32x4Mul | f32x4Div | f32x4Min | f32x4Max
   | f64x2Splat | f64x2ExtractLane | f64x2ReplaceLane
   | f64x2Add | f64x2Sub | f64x2Mul | f64x2Div | f64x2Min | f64x2Max
+  -- Native Lean Float operations. The Wasm codes retain canonical NaNs.
+  | f64AddRaw | f64SubRaw | f64MulRaw | f64DivRaw | f64SqrtRaw | f64NegRaw
   deriving DecidableEq, Repr, Inhabited
 
 namespace FpSimdOp
@@ -716,6 +718,8 @@ def code : FpSimdOp → UInt8
   | .f64x2Splat => 90     | .f64x2ExtractLane => 91 | .f64x2ReplaceLane => 92
   | .f64x2Add => 93       | .f64x2Sub => 94       | .f64x2Mul => 95       | .f64x2Div => 96
   | .f64x2Min => 97       | .f64x2Max => 98
+  | .f64AddRaw => 99      | .f64SubRaw => 100     | .f64MulRaw => 101
+  | .f64DivRaw => 102     | .f64SqrtRaw => 103    | .f64NegRaw => 104
 
 def ofCode? : UInt8 → Option FpSimdOp
   | 0 => some .f32FromBitsI32 | 1 => some .i32FromBitsF32
@@ -750,6 +754,8 @@ def ofCode? : UInt8 → Option FpSimdOp
   | 90 => some .f64x2Splat    | 91 => some .f64x2ExtractLane | 92 => some .f64x2ReplaceLane
   | 93 => some .f64x2Add      | 94 => some .f64x2Sub      | 95 => some .f64x2Mul      | 96 => some .f64x2Div
   | 97 => some .f64x2Min      | 98 => some .f64x2Max
+  | 99 => some .f64AddRaw | 100 => some .f64SubRaw | 101 => some .f64MulRaw
+  | 102 => some .f64DivRaw | 103 => some .f64SqrtRaw | 104 => some .f64NegRaw
   | _ => none
 
 theorem ofCode_code (op : FpSimdOp) : ofCode? op.code = some op := by
@@ -794,6 +800,14 @@ def evalFpSimdCode (opCode : UInt8)
     | .f32ConvertUI32 => scalar (evalF32ConvertI32 false aLo.toUInt32).toUInt64
     | .f64FromBitsI64 => scalar aLo
     | .i64FromBitsF64 => scalar aLo
+    -- Follow the host Float implementation, including target-dependent
+    -- NaN payload selection. Negation flips only the sign, even for sNaN.
+    | .f64AddRaw      => scalar (Float.ofBits aLo + Float.ofBits bLo).toBits
+    | .f64SubRaw      => scalar (Float.ofBits aLo - Float.ofBits bLo).toBits
+    | .f64MulRaw      => scalar (Float.ofBits aLo * Float.ofBits bLo).toBits
+    | .f64DivRaw      => scalar (Float.ofBits aLo / Float.ofBits bLo).toBits
+    | .f64SqrtRaw     => scalar (Float.ofBits aLo).sqrt.toBits
+    | .f64NegRaw      => scalar (aLo ^^^ 0x8000000000000000)
     | .f64Add         => scalar (evalF64Bin .add aLo bLo)
     | .f64Sub         => scalar (evalF64Bin .sub aLo bLo)
     | .f64Mul         => scalar (evalF64Bin .mul aLo bLo)

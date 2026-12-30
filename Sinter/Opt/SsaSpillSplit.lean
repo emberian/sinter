@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Opt.SsaMin
+import Sinter.Backend.RegAlloc
 import Sinter.Opt.SsaSplitCheck
 
 /-! SSA renaming for MIN evictions. The register file is observable, so
@@ -13,15 +13,8 @@ open Sinter.Ir Sinter.Backend
 
 namespace Split
 
-private def pinned (ss : List SinterSlot) : Bool :=
-  ss.tail.any (fun s => match s with | .observePt .. => true | _ => false) ||
-  ss.any (fun s => match s with
-    | .br b .. => b == 0
-    | .brCond _ t _ _ f .. => t == 0 || f == 0
-    | _ => false)
-
 /-- Space for fresh SSA names is fixed at lowering time. Only procedures
-with a regular entry, no observable re-entry, and enough pressure, calls,
+with enough pressure, calls,
 or block length to benefit from splitting or rematerialization need this allowance.
 The arrays at both ends of the checked rewrite have identical lengths. -/
 def reserve (f : SinterFunc) : SinterFunc := Id.run do
@@ -29,21 +22,15 @@ def reserve (f : SinterFunc) : SinterFunc := Id.run do
   let some bodies := f.blockSlices | return f
   let mut hasCall := false
   let mut hasLong := false
-  let mut sawFirst := false
   for b in List.range f.blocks.size do
     let body := bodies[b]!
     if body.length > 13 then hasLong := true
     for s in body do
-      if sawFirst then
-        if let .observePt .. := s then return f
-      sawFirst := true
       match s with
-      | .br tgt .. => if tgt == 0 then return f
-      | .brCond _ t _ _ g .. => if t == 0 || g == 0 then return f
       | .call .. => hasCall := true
       | _ => pure ()
   let mut gprs := 0
-  for ty in f.regTypes do
+  for ty in f.regTypes.toList do
     match ty with
     | .i64 | .i32 | .i16 | .i8 => gprs := gprs + 1
     | _ => pure ()
@@ -98,12 +85,12 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
     -- A call reads its original arguments. Their local uses after the
     -- final fixed read are free to use a new name, even for a constant
     -- which was itself passed into the call.
-    for s in body, i in [:body.length] do
+    for (s, i) in body.zipIdx do
       for r in fixed fn s do
         if r.toNat < locked.size then locked := locked.set! r.toNat (b,i)
     for r in flow.outs[b]! do locked := locked.set! r.toNat (b,body.length)
     let mut state : Segment := {}
-    for e in plan.steps[b]!, i in [:body.length] do
+    for (e, i) in (plan.steps[b]!).zip (List.range body.length) do
       let pinnedAt := fun (x : VReg) =>
         let (block,last) := locked[x.toNat]!
         block == b && i <= last
@@ -132,7 +119,7 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
               | some (w,_) => (x,w,pos) :: state.literals
               | none => state.literals
             state := { state with facts := state.facts.add x d, sleeping := state.sleeping.erase x, literals := lits }
-      code := code.push (rename state.facts.reg e.slot)
+      code := code.push (rename state.facts.reg (fun _ => none) e.slot)
       state := { state with facts := state.facts.record e.slot }
       match e.slot with
       | .const64 .i64 x w => state := { state with literals := (x,w,pos) :: state.literals }
@@ -142,6 +129,35 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
     blocks := blocks.push { fn.blocks[b]! with startOp := start.toUInt32, endOp := code.size.toUInt32 }
   if code.size == fn.numOps.toNat then return fn
   let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes blocks code #[]
+  return { g with argsSlab := fn.argsSlab }
+
+/-- Split a literal at a call or a long gap, directly into the immediate
+    field of its consumer. This works even at maximum SSA capacity. Entry
+    literals are checked on every incoming edge by the split validator. -/
+def rewriteObserved (fn : SinterFunc) (bodies : Array (List SinterSlot)) : SinterFunc := Id.run do
+  let mut code := #[]
+  let mut changed := false
+  let mut entry : List (VReg × UInt64 × Nat) := []
+  for (body, b) in bodies.toList.zipIdx do
+    let mut literals := entry
+    let mut callPos := 0
+    for sl in body do
+      let pos := code.size + 1
+      match sl with
+      | .const64 .i64 d w =>
+        literals := (d,w,pos) :: literals
+        if b == 0 then entry := (d,w,0) :: entry
+      | .call .. => callPos := pos
+      | .alu op d x y =>
+        if let some (w,start) := literals.lookup y then
+          if aluOpSupportsImm op && (start == 0 || start < callPos || start + 12 < pos) && extend w.toUInt32 == w then
+            code := code.push (.aluImm op d x w.toUInt32)
+            changed := true
+            continue
+      | _ => pure ()
+      code := code.push sl
+  if !changed then return fn
+  let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes fn.blocks code #[]
   return { g with argsSlab := fn.argsSlab }
 
 end Split
@@ -155,7 +171,6 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
   let mut hasCall := false
   let mut hasConstBeforeCall := false
   let mut hasLongConst := false
-  let mut sawFirst := false
   for b in List.range nb do
     let blk := fn.blocks[b]!
     for x in (fn.getArgs blk.paramsOff blk.paramsCnt).getD [] do
@@ -163,12 +178,7 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
     let body := bodies[b]!
     let mut sawConstInBlk := false
     for s in body do
-      if sawFirst then
-        if let .observePt .. := s then return fn
-      sawFirst := true
       match s with
-      | .br tgt .. => if tgt == 0 then return fn
-      | .brCond _ t _ _ g .. => if t == 0 || g == 0 then return fn
       | .const64 .i64 .. =>
         sawConstInBlk := true
         if body.length > 13 then hasLongConst := true
@@ -188,6 +198,7 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
     else if fn.regTypes[i]? == some .i64 then
       freeRev := i.toUInt16 :: freeRev
   if freeRev.isEmpty then return fn
+  if Split.observed fn bodies.toList.flatten then return Split.rewriteObserved fn bodies
   let limit := if hasCall then min 4 k else k
   if !hasConstBeforeCall && !hasLongConst && gprUsed <= limit then return fn
   let flow := TreeScan.analyzeWithSlices fn bodies
@@ -196,8 +207,8 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
   return Split.rewrite fn flow plan freeRev.reverse
 
 def checkedSplit (m : SinterModule) : SinterModule :=
-  let n := { m with funcs := m.funcs.map fun f => ssaSpillSplit f }
-  if (m.funcs.toList.zip n.funcs.toList).any (fun (f,g) => f.numOps != g.numOps) &&
+  let n := { m with funcs := (m.funcs.toList.map fun f => ssaSpillSplit f).toArray }
+  if (m.funcs.toList.zip n.funcs.toList).any (fun (f,g) => !Dce.exactFuncEq f g) &&
       checkSsaSplit m n then n else m
 
 theorem checkedSplit_eval (m : SinterModule) (args : List UInt64)

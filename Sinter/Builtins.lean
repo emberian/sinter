@@ -26,4 +26,16 @@ end Domain
     already consumed ticket returns zero. -/
 @[noinline] def Effect.perform (_id _fiber _generation _arg : Nat) : Nat := 0
 
+namespace Builtins
+
+/- Byte offsets in arena zero. The scalar argument to the fence allows
+   sequencing in direct style. The disconnected Lean model has zero memory. -/
+@[noinline] def atomicLoadU64 (_offset : UInt64) : UInt64 := 0
+@[noinline] def atomicStoreU64 (_offset value : UInt64) : UInt64 := value
+@[noinline] def atomicCasU64 (_offset _expected _desired : UInt64) : UInt64 := 0
+@[noinline] def atomicFetchAddU64 (_offset _value : UInt64) : UInt64 := 0
+@[noinline] def atomicFetchOrU64 (_offset _value : UInt64) : UInt64 := 0
+@[noinline] def atomicFenceSeqCst (value : UInt64) : UInt64 := value
+
+end Builtins
 end Sinter

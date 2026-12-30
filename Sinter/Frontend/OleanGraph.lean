@@ -29,11 +29,31 @@ private def readWord (bs : List UInt8) : Option (UInt64 × List UInt8) := do
   let (hi,bs) ← rdU32Le bs
   return ((lo.toNat + hi.toNat * 2^32).toUInt64,bs)
 
+/-- Check the upper bound without constructing 2^64 as a runtime Nat.
+    First guard the unsigned subtraction against wrapping. -/
+private def fitsRegion (base payload : UInt64) : Bool :=
+  let limit : UInt64 := 0xffffffffffffffa0
+  base ≤ limit && payload ≤ limit - base
+
+private theorem fitsRegion_iff (base payload : UInt64) :
+    fitsRegion base payload = true ↔ base.toNat + 96 + payload.toNat ≤ 2^64 := by
+  simp only [fitsRegion,Bool.and_eq_true,decide_eq_true_eq]
+  have hn : (0xffffffffffffffa0 : UInt64).toNat = 18446744073709551520 := rfl
+  by_cases h : base ≤ 0xffffffffffffffa0
+  · rw [and_iff_right h, UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ h]
+    rw [UInt64.le_iff_toNat_le] at h
+    omega
+  · rw [UInt64.le_iff_toNat_le] at h
+    rw [UInt64.le_iff_toNat_le]
+    omega
+
+#trjitt_verify_axioms fitsRegion_iff
+
 def checkCompactPtr (h : OleanV4Header) (p : UInt64) : Bool :=
   p.toNat % 8 == 0 &&
   h.baseAddr.toNat + 104 ≤ p.toNat &&
   p.toNat + 8 ≤ h.baseAddr.toNat + 96 + h.payloadBytes.toNat &&
-  h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64
+  fitsRegion h.baseAddr h.payloadBytes
 
 private def paddedVersion (bs : List UInt8) :=
   let s := bs.takeWhile (· != 0)
@@ -63,16 +83,16 @@ private def decodeHeader : List UInt8 → Option OleanV4Header
     return ⟨ver,flags,version,commit,baseAddr,payloadBytes,rootObjectPtr⟩
   | _ => none
 
-def parseOleanV4Header (bin : ByteArray) : Option OleanV4Header :=
+private def parseArrayHeader (bin : ByteArray) : Option OleanV4Header :=
   (decodeHeader (bin.data.extract 0 104).toList).filter OleanV4Header.valid
 
 -- Bound the native ByteArray → Array conversion to the 104-byte prefix.
-private def parsePrefix (bin : ByteArray) : Option OleanV4Header :=
+def parseOleanV4Header (bin : ByteArray) : Option OleanV4Header :=
   (decodeHeader (bin.extract 0 104).data.toList).filter OleanV4Header.valid
 
-@[csimp] private theorem parsePrefix_eq : parseOleanV4Header = parsePrefix := by
+private theorem parsePrefix_eq : parseOleanV4Header = parseArrayHeader := by
   funext bin
-  simp only [parseOleanV4Header, parsePrefix, ByteArray.data_extract]
+  simp only [parseOleanV4Header, parseArrayHeader, ByteArray.data_extract]
 
 #trjitt_verify_axioms parsePrefix_eq
 
@@ -106,11 +126,20 @@ inductive OleanDecodeError where
   | constCountMismatch (namesCount constsCount : Nat)
   deriving DecidableEq, Repr, Inhabited
 
+abbrev ByteReader := ByteArray → Nat → UInt8
+
+@[inline] def directByte : ByteReader := fun b i =>
+  if h : i < b.size then b[i]'h else 0
+
 /-- Raw data only. The decoder establishes `wf` on entry. Even when called
     separately, the readers clip the declared window to the available bytes. -/
 structure OleanRegion where
   bin : ByteArray
   hdr : OleanV4Header
+  reader : ByteReader := directByte
+  /-- For module-system inputs, the address windows of all three files
+      paired with their starting offsets in the concatenated buffer. -/
+  parts : List (OleanV4Header × Nat) := []
 
 namespace OleanRegion
 
@@ -118,22 +147,46 @@ def wf (r : OleanRegion) : Bool :=
   r.hdr.valid && 96 + r.hdr.payloadBytes.toNat ≤ r.bin.size
 
 @[inline] def regionEnd (r : OleanRegion) : Nat :=
-  min (96 + r.hdr.payloadBytes.toNat) r.bin.size
+  min (if r.parts.isEmpty then 96 + r.hdr.payloadBytes.toNat else r.bin.size) r.bin.size
 
 theorem regionEnd_le_size (r : OleanRegion) : r.regionEnd ≤ r.bin.size := Nat.min_le_right _ _
 
 #trjitt_verify_axioms regionEnd_le_size
 
-/-- Relocate a 64-bit compacted interior pointer to its file byte offset with proved bounds. -/
+/-- A payload may not run into a neighbouring file's header. -/
+def objectEnd (r : OleanRegion) (off : Nat) : Nat :=
+  if r.parts.isEmpty then r.regionEnd else
+    min r.bin.size ((r.parts.findSome? fun (h, start) =>
+      let stop := start + 96 + h.payloadBytes.toNat
+      if start + 104 ≤ off && off < stop then some stop else none).getD 0)
+
+theorem objectEnd_le_size (r : OleanRegion) (off : Nat) : r.objectEnd off ≤ r.bin.size := by
+  unfold objectEnd
+  split
+  · exact regionEnd_le_size r
+  · exact Nat.min_le_left _ _
+
+#trjitt_verify_axioms objectEnd_le_size
+
+private def resolveOffset (r : OleanRegion) (p : UInt64) : Option Nat :=
+  let parts := if r.parts.isEmpty then [(r.hdr,0)] else r.parts
+  parts.findSome? fun (h, start) =>
+    if checkCompactPtr h p then some (start + (p.toNat - h.baseAddr.toNat)) else none
+
+/-- Translate a persistent object pointer to a unique offset across the
+    public, server and private regions. Cache keys use the translated offset. -/
 def relocatePtr (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat :=
   if p == 0 then .error .nullPointer
   else if (p &&& 1) == 1 then .error (.unexpectedScalar (p >>> 1).toNat "object pointer")
-  else if checkCompactPtr r.hdr p then .ok (p.toNat - r.hdr.baseAddr.toNat)
-  else .error (.invalidPointer p)
+  else
+    match r.resolveOffset p with
+    | none => .error (.invalidPointer p)
+    | some off =>
+      if off % 8 = 0 ∧ 104 ≤ off ∧ off + 8 ≤ r.regionEnd then .ok off
+      else .error (.invalidPointer p)
 
-/- In the kernel, `Array.get` walks a list from its head on every access.
-   Share one little-endian integer across reads in a reduction. Compiled
-   readers use a direct byte load by the checked equality below. -/
+/- Keep the word-based specification and its equality proof independent
+   of compilation. Both compilers can use the direct packed byte reader. -/
 private def pack : List UInt8 → Nat
   | [] => 0
   | b :: bs => b.toNat + 256 * pack bs
@@ -154,15 +207,19 @@ private theorem packed_byte (bs : List UInt8) (i : Nat) (h : i < bs.length) :
         Nat.add_mul_div_left _ _ (by decide),Nat.div_eq_of_lt b.toNat_lt, Nat.zero_add]
       exact ih i (Nat.lt_of_succ_lt_succ h)
 
-def rdU8Safe (r : OleanRegion) (off : Nat) (_ : off < r.bin.size) : UInt8 :=
-  (pack r.bin.data.toList / 256 ^ off).toUInt8
+private def packedRead : ByteReader := fun b off =>
+  if off < b.size then (pack b.data.toList / 256 ^ off).toUInt8 else 0
 
-@[inline] private def rdU8Direct (r : OleanRegion) (off : Nat) (h : off < r.bin.size) : UInt8 :=
-  r.bin[off]'h
+@[inline] def rdU8Safe (r : OleanRegion) (off : Nat) (_h : off < r.bin.size) : UInt8 :=
+  r.reader r.bin off
 
-@[csimp] private theorem rdU8Safe_eq : rdU8Safe = rdU8Direct := by
-  funext r off h
-  exact packed_byte r.bin.data.toList off h
+private theorem rdU8Safe_eq : directByte = packedRead := by
+  funext b off
+  unfold directByte packedRead
+  split
+  next h =>
+    exact (packed_byte b.data.toList off h).symm
+  next => rfl
 
 #trjitt_verify_axioms packed_byte
 #trjitt_verify_axioms rdU8Safe_eq
@@ -192,7 +249,7 @@ def readObjHdr (r : OleanRegion) (p : UInt64) :
     have hSz := r.regionEnd_le_size
     let rcU32 := r.rdU32LeSafe off (by omega)
     let rc := rcU32.toInt32
-    if rc != 0 then
+    if rcU32 != 0 then
       throw (.nonPersistentRc off rc)
     let csSize := r.rdU16LeSafe (off + 4) (by omega)
     let other  := r.rdU8Safe (off + 6) (by omega)
@@ -206,7 +263,7 @@ end OleanRegion
 /-- The validator and the graph decoder use the very same persistent header read. -/
 def readCompactObject (bin : ByteArray) (h : OleanV4Header) (p : UInt64) :
     Option CompactObjectHeader :=
-  ((OleanRegion.mk bin h).readObjHdr p).toOption.map Prod.snd
+  ((OleanRegion.mk bin h directByte []).readObjHdr p).toOption.map Prod.snd
 
 def validateOleanV4 (bin : ByteArray) : Option (OleanV4Header × CompactObjectHeader) := do
   let h ← parseOleanV4Header bin
@@ -231,7 +288,7 @@ theorem checkCompactPtr_in_bounds (h : OleanV4Header) (p : UInt64)
     p.toNat < h.baseAddr.toNat + 96 + h.payloadBytes.toNat ∧
     p.toNat - h.baseAddr.toNat + 8 ≤ 96 + h.payloadBytes.toNat ∧
     h.baseAddr.toNat + 96 + h.payloadBytes.toNat ≤ 2^64 := by
-  simp [checkCompactPtr] at hp
+  simp [checkCompactPtr,fitsRegion_iff] at hp
   omega
 
 set_option maxHeartbeats 15000 in
@@ -267,8 +324,7 @@ theorem parseOleanV4Header_encodeOleanV4Header (h : OleanV4Header) (hv : h.valid
   have hclen : h.commit.length = 40 := ha.1.1.1.1.2
   have len : (encodeOleanV4Header h).data.size = 104 := by
     simp [encodeOleanV4Header,hw,hvlen,hclen]
-  unfold parseOleanV4Header
-  rw [← len,Array.extract_size]
+  rw [parsePrefix_eq, parseArrayHeader, ← len, Array.extract_size]
   let words := word h.baseAddr ++ (word h.payloadBytes ++ word h.rootObjectPtr)
   change (decodeHeader (0x6f::0x6c::0x65::0x61::0x6e::h.formatVersion::h.flags::
     (h.toolchain ++ (h.commit ++ words)))).filter OleanV4Header.valid = some h
@@ -415,22 +471,16 @@ theorem relocatePtr_bounds (r : OleanRegion) (hw : r.wf = true) (p : UInt64) (of
   unfold relocatePtr at h
   split at h
   · nomatch h
-  · split at h
-    · nomatch h
-    · split at h
-      next hcp =>
-        injection h with hoff
-        subst hoff
-        have hb := checkCompactPtr_in_bounds r.hdr p hcp
-        have hba : r.hdr.baseAddr.toNat % 4096 = 0 := by
-          have hv := (Bool.and_eq_true _ _ |>.mp hw).1
-          simp only [OleanV4Header.valid, Bool.and_eq_true, beq_iff_eq] at hv
-          exact hv.1.1.2
-        have hba8 : r.hdr.baseAddr.toNat % 8 = 0 := by omega
-        have hsz : 96 + r.hdr.payloadBytes.toNat ≤ r.bin.size := of_decide_eq_true (Bool.and_eq_true _ _ |>.mp hw).2
-        unfold regionEnd
-        omega
-      · nomatch h
+  split at h
+  · nomatch h
+  split at h
+  · nomatch h
+  split at h
+  next bound =>
+    injection h with eq
+    subst off
+    exact ⟨bound.1,bound.2.1,bound.2.2,Nat.le_trans bound.2.2 r.regionEnd_le_size⟩
+  · nomatch h
 
 /-- Validated compacted constructor object metadata (non-dependent for fast kernel WHNF). -/
 structure CompactCtor where
@@ -446,10 +496,10 @@ def readCtor (r : OleanRegion) (p : UInt64) (expected : String) :
     throw (.unexpectedTag off hdr.tag expected)
   let fieldEnd := 8 + 8 * hdr.other.toNat
   if fieldEnd ≤ hdr.csSize.toNat then
-    if off + hdr.csSize.toNat ≤ r.regionEnd then
+    if off + hdr.csSize.toNat ≤ r.objectEnd off then
       return ⟨off, hdr, hdr.csSize.toNat - fieldEnd⟩
     else
-      throw (.truncatedObject off (off + hdr.csSize.toNat) r.regionEnd)
+      throw (.truncatedObject off (off + hdr.csSize.toNat) (r.objectEnd off))
   else
     throw (.truncatedObject off fieldEnd hdr.csSize.toNat)
 
@@ -483,13 +533,13 @@ def readArray (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (List UIn
   let (off, hdr) ← r.readObjHdr p
   if hdr.tag != 246 then
     throw (.unexpectedTag off hdr.tag "LeanArray")
-  if h24 : off + 24 ≤ r.regionEnd then
-    have hSz := r.regionEnd_le_size
+  if h24 : off + 24 ≤ r.objectEnd off then
+    have hSz := r.objectEnd_le_size off
     let sz  := r.rdU64LeSafe (off + 8) (by omega)
     let cap := r.rdU64LeSafe (off + 16) (by omega)
     if sz.toNat > cap.toNat then
       throw (.invalidArray off)
-    if hPay : off + 24 + 8 * sz.toNat ≤ r.regionEnd then
+    if hPay : off + 24 + 8 * sz.toNat ≤ r.objectEnd off then
       return readU64ListAux r (off + 24) sz.toNat (by omega) []
     else
       throw (.invalidArray off)
@@ -548,14 +598,14 @@ def readString (r : OleanRegion) (p : UInt64) : Except OleanDecodeError String :
   let (off, hdr) ← r.readObjHdr p
   if hdr.tag != 249 then
     throw (.unexpectedTag off hdr.tag "LeanString")
-  if h32 : off + 32 ≤ r.regionEnd then
-    have hSz := r.regionEnd_le_size
+  if h32 : off + 32 ≤ r.objectEnd off then
+    have hSz := r.objectEnd_le_size off
     let sz  := r.rdU64LeSafe (off + 8) (by omega)
     let cap := r.rdU64LeSafe (off + 16) (by omega)
     if hMin : 1 ≤ sz.toNat then
       if sz.toNat > cap.toNat then
         throw (.invalidString off)
-      if hPay : off + 32 + sz.toNat ≤ r.regionEnd then
+      if hPay : off + 32 + sz.toNat ≤ r.objectEnd off then
         let nul := r.rdU8Safe (off + 32 + (sz.toNat - 1)) (by omega)
         if nul != 0 then
           throw (.invalidString off)
@@ -588,8 +638,8 @@ def readNat (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat := do
   let (off, hdr) ← r.readObjHdr p
   if hdr.tag != 250 then
     throw (.unexpectedTag off hdr.tag "Nat/LeanMPZ")
-  if h24 : off + 24 ≤ r.regionEnd then
-    have hSz := r.regionEnd_le_size
+  if h24 : off + 24 ≤ r.objectEnd off then
+    have hSz := r.objectEnd_le_size off
     let mpAlloc := r.rdU32LeSafe (off + 8) (by omega)
     let mpSize  := r.rdU32LeSafe (off + 12) (by omega)
     let mpDPtr  := r.rdU64LeSafe (off + 16) (by omega)
@@ -600,7 +650,8 @@ def readNat (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat := do
       return 0
     let limbCount := mpSize.toNat
     let limbOff ← r.relocatePtr mpDPtr
-    if hLimbs : limbOff + 8 * limbCount ≤ r.regionEnd then
+    have hLimbEnd := r.objectEnd_le_size limbOff
+    if hLimbs : limbOff + 8 * limbCount ≤ r.objectEnd limbOff then
       return foldLimbsAux r limbOff limbCount (by omega) 0
     else
       throw (.invalidMpz off)
@@ -689,22 +740,16 @@ private def modifyCache (f : DecodeCache → DecodeCache) : OleanM Unit := ⟨fu
 -- Testing alignment before division prevents forged low bits from
 -- aliasing a memoized pointer.
 @[inline] private def cached? {α} (m : Memo α) (r : OleanRegion) (p : UInt64) : Option α :=
-  if checkCompactPtr r.hdr p then m.lookup ((p.toNat - r.hdr.baseAddr.toNat) / 8) else none
+  if p &&& 7 != 0 then none
+  else (r.resolveOffset p).bind fun off => m.lookup (off / 8)
 
 private theorem cached_invalid_ptr {α} (m : Memo α) (r : OleanRegion) (p : UInt64)
-    (bad : checkCompactPtr r.hdr p = false) : cached? m r p = none := by
+    (bad : r.resolveOffset p = none) : cached? m r p = none := by
   simp [cached?, bad]
 
 private theorem cached_unaligned {α} (m : Memo α) (r : OleanRegion) (p : UInt64)
     (bad : p &&& 7 ≠ 0) : cached? m r p = none := by
-  have hmod : p.toNat % 8 ≠ 0 := by
-    intro h0
-    apply bad
-    apply UInt64.toNat_inj.mp
-    rw [UInt64.toNat_and, show (7 : UInt64).toNat = 2 ^ 3 - 1 from rfl,
-      Nat.and_two_pow_sub_one_eq_mod]
-    exact h0
-  exact cached_invalid_ptr m r p (by simp [checkCompactPtr, hmod])
+  simp [cached?, bad]
 
 #trjitt_verify_axioms cached_invalid_ptr
 #trjitt_verify_axioms cached_unaligned
@@ -713,7 +758,8 @@ private def decodeStringCached (r : OleanRegion) (p : UInt64) : OleanM String :=
   if let some s := cached? (← getCache).strs r p then
     return s
   let s ← liftOlean (r.readString p)
-  modifyCache fun c => { c with strs := c.strs.insert ((p.toNat - r.hdr.baseAddr.toNat) / 8) s }
+  let off ← liftOlean (r.relocatePtr p)
+  modifyCache fun c => { c with strs := c.strs.insert (off / 8) s }
   return s
 
 private def decodeName (r : OleanRegion) : Nat → Path → UInt64 → OleanM KName
@@ -1298,12 +1344,12 @@ private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
 
 /-- Decode a complete `.olean` v4 binary into `DecodedOleanModule` with proved bounds safety,
     linear-time DAG memoization, and immediate cycle refusal. -/
-def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOleanModule := do
-  match parseOleanV4Header bin with
+private def decodeWith (header : ByteArray → Option OleanV4Header) (reader : ByteReader) (bin : ByteArray) : Except OleanDecodeError DecodedOleanModule := do
+  match header bin with
   | none => .error .invalidHeader
   | some hdr =>
     if 96 + hdr.payloadBytes.toNat ≤ bin.size then
-      let region : OleanRegion := ⟨bin, hdr⟩
+      let region : OleanRegion := ⟨bin, hdr, reader, []⟩
       -- At most one distinct pointer per aligned word on a recursion path.
       let maxFuel := bin.size / 8
       let root ← region.readCtor hdr.rootObjectPtr "ModuleData"
@@ -1313,9 +1359,47 @@ def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOle
     else
       .error (.truncatedPayload (96 + hdr.payloadBytes.toNat) bin.size)
 
+/-- Use direct byte loads in executable code, including self-compilation. -/
+def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOleanModule :=
+  decodeWith parseOleanV4Header directByte bin
+
+/-- Decode the private ModuleData using the exact companion regions.
+    The files remain unmodified and address gaps allocate no memory. -/
+def decodeOleanParts (pub server priv : ByteArray) : Except OleanDecodeError DecodedOleanModule := do
+  let some a := parseOleanV4Header pub | throw .invalidHeader
+  let some b := parseOleanV4Header server | throw .invalidHeader
+  let some c := parseOleanV4Header priv | throw .invalidHeader
+  unless a.commit == b.commit && b.commit == c.commit &&
+         a.toolchain == b.toolchain && b.toolchain == c.toolchain &&
+         pub.size == 104 + a.payloadBytes.toNat &&
+         server.size == 104 + b.payloadBytes.toNat &&
+         priv.size == 104 + c.payloadBytes.toNat &&
+         a.baseAddr.toNat + pub.size ≤ b.baseAddr.toNat &&
+         b.baseAddr.toNat + server.size ≤ c.baseAddr.toNat do throw .invalidHeader
+  let bytes := pub ++ server ++ priv
+  let region : OleanRegion := ⟨bytes, c, directByte, [(a,0),(b,pub.size),(c,pub.size + server.size)]⟩
+  let root ← region.readCtor c.rootObjectPtr "ModuleData"
+  match (decodeModuleAfterRoot region (bytes.size / 8) root).run {} with
+  | .error err => throw err
+  | .ok (m,_) => return m
+
+#trjitt_verify_axioms decodeOleanParts
+
 /-- Primary total, proved-bounds-safe `.olean` v4 compacted object-graph decoder into `KEnv`. -/
 def decodeOleanToKEnv (bin : ByteArray) : Except OleanDecodeError KEnv :=
   (decodeOleanModuleData bin).map (·.kenv)
+
+/-- Kernel normalization of large concrete samples can share one packed
+    numeral instead of reducing many independent traversals of a list. -/
+def decodePacked (bin : ByteArray) : Except OleanDecodeError KEnv :=
+  (decodeWith parseArrayHeader OleanRegion.packedRead bin).map (·.kenv)
+
+theorem decodePacked_eq : decodeOleanToKEnv = decodePacked := by
+  funext b
+  unfold decodeOleanToKEnv decodeOleanModuleData decodePacked
+  rw [OleanRegion.rdU8Safe_eq, parsePrefix_eq]
+
+#trjitt_verify_axioms decodePacked_eq
 
 private def insertNonAxiomNames (m : Names) : KDecl → Names
   | .axiomDecl ..     => m
@@ -1458,7 +1542,7 @@ def decodeOleanCone (oleans : List ByteArray) (roots : List KName) :
       throw (.truncatedPayload (96 + hdr.payloadBytes.toNat) bin.size)
     let initial : DecodeCache := if bin.size < 8192 then {} else
       ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
-    let ((f, next), cache) ← (indexModule ⟨bin, hdr⟩ files.size idx).run initial
+    let ((f, next), cache) ← (indexModule ⟨bin, hdr, directByte, []⟩ files.size idx).run initial
     files := files.push { f with cache }
     idx := next
   let (seen, selected) ← visitCone idx idx.budget (enqueue idx {} roots) files
@@ -1491,14 +1575,14 @@ def decodeOleanConeToKEnv (oleans : List ByteArray) (roots : List KName) :
 theorem decodeOleanToKEnv_implies_validateOleanV4 {bin : ByteArray} {env : KEnv}
     (hOk : decodeOleanToKEnv bin = .ok env) :
     ∃ hdr ch, validateOleanV4 bin = some (hdr, ch) := by
-  unfold decodeOleanToKEnv decodeOleanModuleData at hOk
+  unfold decodeOleanToKEnv decodeOleanModuleData decodeWith at hOk
   cases hp : parseOleanV4Header bin with
   | none => rw [hp] at hOk; contradiction
   | some hdr =>
     rw [hp] at hOk
     by_cases hs : 96 + hdr.payloadBytes.toNat ≤ bin.size
     · simp only [hs, ite_true, OleanRegion.readCtor, Bind.bind, Except.bind] at hOk
-      cases hr : (OleanRegion.mk bin hdr).readObjHdr hdr.rootObjectPtr with
+      cases hr : (OleanRegion.mk bin hdr directByte []).readObjHdr hdr.rootObjectPtr with
       | error e => rw [hr] at hOk; contradiction
       | ok pair =>
         refine ⟨hdr, pair.2, ?_⟩
@@ -1509,7 +1593,7 @@ theorem decodeOleanToKEnv_implies_validateOleanV4 {bin : ByteArray} {env : KEnv}
 theorem decodeOleanToKEnv_rejects_bad_header {bin : ByteArray}
     (hBad : parseOleanV4Header bin = none) :
     decodeOleanToKEnv bin = .error .invalidHeader := by
-  unfold decodeOleanToKEnv decodeOleanModuleData
+  unfold decodeOleanToKEnv decodeOleanModuleData decodeWith
   rw [hBad]
   rfl
 
@@ -1819,14 +1903,8 @@ def negativeMpzOlean : ByteArray :=
 
 end OleanTestBuilder
 
-set_option maxHeartbeats 1600000 in
-set_option maxRecDepth 131072 in
-/-- **Full-Construct `.olean` v4 Decoder Round-Trip Witness:**
-    Decodes `sampleFullOleanV4` (128-bit `LeanMPZ` = `123456789012345678901234567890`,
-    `LeanString` = `"hi"`, `inductive Token | mk` + `Token.rec` + `RecursorRule`, `thm`,
-    `Quot.mk`, `opaque` + `Lean.externAttr` `"lean_nat_add"`, and `Lean.Compiler.CSimp.ext`). -/
-theorem sampleFullOleanV4_decodes_all_constructs :
-    (match decodeOleanToKEnv OleanTestBuilder.sampleFullOleanV4 with
+private def sampleChecks (decode : ByteArray → Except OleanDecodeError KEnv) : Prop :=
+    (match decode OleanTestBuilder.sampleFullOleanV4 with
      | .ok env =>
        let hasBigNat := match env.findDecl? (KName.mkSimple "bigNat") with
          | some (.defn _ [] _ (.lit (.natVal 123456789012345678901234567890)) none) => true
@@ -1848,9 +1926,44 @@ theorem sampleFullOleanV4_decodes_all_constructs :
          targetConst := KName.mkSimple "fastBump",
          proofThm := KName.mkSimple "slowBump_eq_fastBump" }]
        hasBigNat && hasGreeting && hasExtern && hasInd && hasQuot && hasCsimp
-     | .error _ => false) = true := by decide +kernel
+     | .error _ => false) = true
+
+set_option maxHeartbeats 1600000 in
+set_option maxRecDepth 131072 in
+/-- **Full-Construct `.olean` v4 Decoder Round-Trip Witness:**
+    Decodes `sampleFullOleanV4` (128-bit `LeanMPZ` = `123456789012345678901234567890`,
+    `LeanString` = `"hi"`, `inductive Token | mk` + `Token.rec` + `RecursorRule`, `thm`,
+    `Quot.mk`, `opaque` + `Lean.externAttr` `"lean_nat_add"`, and `Lean.Compiler.CSimp.ext`). -/
+theorem sampleFullOleanV4_decodes_all_constructs : sampleChecks decodeOleanToKEnv := by
+  refine Eq.mpr (congrArg sampleChecks decodePacked_eq) ?_
+  unfold sampleChecks
+  decide +kernel
 
 #trjitt_verify_axioms sampleFullOleanV4_decodes_all_constructs
+
+private def refusals (decode : ByteArray → Except OleanDecodeError KEnv) : Prop :=
+    (match decode OleanTestBuilder.selfCyclicNameOlean with
+     | .error (.cyclicPointer _) => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.twoCycleExprOlean with
+     | .error (.cyclicPointer _) => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.outOfWindowPtrOlean with
+     | .error (.invalidPointer _) => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.unalignedPtrOlean with
+     | .error (.invalidPointer _) => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.nullPtrOlean with
+     | .error .nullPointer => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.nonPersistentRcOlean with
+     | .error (.nonPersistentRc _ 1) => true | _ => false) = true ∧
+    (match decode (OleanTestBuilder.truncatedArrayOlean 999) with
+     | .error (.invalidArray _) => true | _ => false) = true ∧
+    (match decode (OleanTestBuilder.truncatedArrayOlean 0x2000000000000000) with
+     | .error (.invalidArray _) => true | _ => false) = true ∧
+    (match decode (OleanTestBuilder.badStringOlean 500 0) with
+     | .error (.invalidString _) => true | _ => false) = true ∧
+    (match decode (OleanTestBuilder.badStringOlean 2 0x42) with
+     | .error (.invalidString _) => true | _ => false) = true ∧
+    (match decode OleanTestBuilder.negativeMpzOlean with
+     | .error (.invalidMpz _) => true | _ => false) = true
 
 set_option maxHeartbeats 800000 in
 set_option maxRecDepth 65536 in
@@ -1858,31 +1971,10 @@ set_option maxRecDepth 65536 in
     2-node `Expr` cycles, out-of-window pointers, unaligned pointers, null pointers, non-persistent
     `rc != 0` objects, truncated and multiplication-overflow `LeanArray` headers, truncated and
     non-NUL `LeanString` payloads, and negative `LeanMPZ` integers without any out-of-bounds read! -/
-theorem tooth_olean_graph_adversarial_refusals :
-    (match decodeOleanToKEnv OleanTestBuilder.selfCyclicNameOlean with
-     | .error (.cyclicPointer _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.twoCycleExprOlean with
-     | .error (.cyclicPointer _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.outOfWindowPtrOlean with
-     | .error (.invalidPointer _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.unalignedPtrOlean with
-     | .error (.invalidPointer _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.nullPtrOlean with
-     | .error .nullPointer => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.nonPersistentRcOlean with
-     | .error (.nonPersistentRc _ 1) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv (OleanTestBuilder.truncatedArrayOlean 999) with
-     | .error (.invalidArray _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv (OleanTestBuilder.truncatedArrayOlean 0x2000000000000000) with
-     | .error (.invalidArray _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv (OleanTestBuilder.badStringOlean 500 0) with
-     | .error (.invalidString _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv (OleanTestBuilder.badStringOlean 2 0x42) with
-     | .error (.invalidString _) => true | _ => false) = true ∧
-    (match decodeOleanToKEnv OleanTestBuilder.negativeMpzOlean with
-     | .error (.invalidMpz _) => true | _ => false) = true :=
-  by
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+theorem tooth_olean_graph_adversarial_refusals : refusals decodeOleanToKEnv := by
+  refine Eq.mpr (congrArg refusals decodePacked_eq) ?_
+  unfold refusals
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
 #trjitt_verify_axioms tooth_olean_graph_adversarial_refusals
 
@@ -1904,7 +1996,7 @@ theorem tooth_demanded_bodies :
 /-- #tooth. Out-of-bounds, null, and unaligned pointers must never hit the memo cache,
     even if an earlier valid entry is present at an aliasing modular offset. -/
 theorem tooth_cached_rejects_invalid_ptrs :
-    let r : OleanRegion := ⟨smallOlean, smallHeader⟩
+    let r : OleanRegion := ⟨smallOlean, smallHeader, directByte, []⟩
     let m : Memo KName := .tree (NatTrie.empty.insert 14 (.mkSimple "valid"))
     cached? m r 0x31fc9d500070 = some (.mkSimple "valid") ∧
     cached? m r 0 = none ∧

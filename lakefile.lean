@@ -31,6 +31,12 @@ lean_lib «Sinter» where
 lean_exe «sinterc» where
   root := `Sinter.Cli
 
+lean_exe «sinter-emit-tables» where
+  root := `tests.decision_tree
+
+lean_exe «sinter-self-check» where
+  root := `tests.SelfCompilerCheck
+
 /-- Compile a Lean `Module` (and its transitive `.olean` cone) directly through `sinterc`
     into certified zero-C native code (either a standalone executable when `exePath?` is set,
     or `lib<Mod>.so` + `lib<Mod>.dylib` in the package's shared library directory). -/
@@ -47,7 +53,7 @@ def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : F
   oleanJob.mapM fun modOlean => do
     addPlatformTrace
     let leanLibDir ← getLeanLibDir
-    let prelude := leanLibDir / "lean" / "Init" / "Prelude.olean"
+    let prelude := leanLibDir / "Init" / "Prelude.olean"
     let mut oleans : Array String := #[]
     if ← prelude.pathExists then
       oleans := oleans.push prelude.toString
@@ -58,26 +64,15 @@ def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : F
       oleans := oleans.push modOlean.toString
     match exePath? with
     | some outExe =>
-      let stem := mod.name.toStringWithSep "_" (escape := false)
-      let outDir := mod.pkg.sharedLibDir
-      let outLib := outDir / nameToSharedLib stem
-      if let some dir := outExe.parent then IO.FS.createDirAll dir
-      let res ← IO.Process.output {
-        cmd := sintercBin.toString
-        args := #["compile-olean"] ++ oleans ++ #["--allow-partial", "--exe", "-o", outExe.toString]
-      }
-      if res.exitCode == 0 then
-        unless res.stdout.isEmpty do logInfo res.stdout.trimAscii.toString
-        return outExe
-      else
-        buildFileUnlessUpToDate' outLib do
-          IO.FS.createDirAll outDir
-          proc {
-            cmd := sintercBin.toString
-            args := #["compile-olean"] ++ oleans ++
-              #["--allow-partial", "--out-dir", outDir.toString, "--name", stem]
-          }
-        return outLib
+      -- Executable discovery is handled by sinterc in the final module.
+      -- Propagate a failed compilation so Lake never reports a stale binary.
+      buildFileUnlessUpToDate' outExe do
+        if let some dir := outExe.parent then IO.FS.createDirAll dir
+        proc {
+          cmd := sintercBin.toString
+          args := #["compile-olean"] ++ oleans ++ #["--exe", "-o", outExe.toString]
+        }
+      return outExe
     | none =>
       let stem := mod.name.toStringWithSep "_" (escape := false)
       let outDir := mod.pkg.sharedLibDir
@@ -125,6 +120,9 @@ lean_exe «sinter-check-env» where
   root := `Sinter.EnvAudit
   supportInterpreter := true
 
+lean_lib «Inputs» where
+  srcDir := "tests/upfront"
+
 lean_exe «sinter-upfront-test» where
   srcDir := "tests/upfront"
   root := `UpfrontTest
@@ -140,6 +138,12 @@ lean_exe «sinter-emit-perceus» where
 
 lean_exe «sinter-emit-vat» where
   root := `Sinter.Bootstrap.EmitVat
+
+lean_exe «sinter-atomic-native» where
+  root := `tests.AtomicNative
+
+lean_exe «sinter-atomic-frontend» where
+  root := `tests.AtomicFrontend
 
 lean_exe «sinter-emit-incin» where
   root := `Sinter.Runtime.IncineratorRuntime

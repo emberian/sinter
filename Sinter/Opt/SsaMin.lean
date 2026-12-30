@@ -15,6 +15,7 @@ def penalty : Nat := 100000
 structure Loops where
   heads : Array Bool
   exits : Array (List Nat)
+  depth : Array Nat
 
 private def ancestor (parent : Array Nat) (h : Nat) : Nat → Nat → Bool
   | 0, _ => false
@@ -34,19 +35,24 @@ private def collect (pred : Array (List Nat)) :
 
 def loops (flow : TreeScan.Flow) (tree : TreeScan.Tree) : Loops := Id.run do
   let nb := flow.succ.size
+  let mut depth := Array.replicate nb 0
   let mut heads := Array.replicate nb false
   let mut exits := Array.replicate nb ([] : List Nat)
   let ranks := tree.rpo.zipIdx.foldl (fun a (b,i) => a.set! b i) (Array.replicate nb nb)
+  -- Do not pull unreachable predecessors into a reachable natural loop.
+  let pred := (flow.pred.toList.map fun ps => ps.filter fun b => tree.parent[b]! < nb).toArray
   for h in tree.rpo do
-    let latches := flow.pred[h]!.filter fun b =>
+    if tree.parent[h]! >= nb then continue
+    let latches := pred[h]!.filter fun b =>
       ranks[b]! >= ranks[h]! && ancestor tree.parent h (nb+1) b
     if !latches.isEmpty then
       heads := heads.set! h true
-      let (inside,body) := collect flow.pred (4*nb) latches ((Array.replicate nb false).set! h true) [h]
+      let (inside,body) := collect pred (4*nb) latches ((Array.replicate nb false).set! h true) [h]
       for b in body do
+        depth := depth.modify b (· + 1)
         for q in flow.succ[b]! do
           if !inside[q]! then exits := exits.set! b (q :: exits[b]!)
-  return ⟨heads,exits⟩
+  return ⟨heads,exits,depth⟩
 
 structure Next where
   ins : Array Distances
@@ -146,6 +152,7 @@ structure Plan where
   steps : Array (List Step)
   cold : Array Bool
   entry : Array Distances
+  depth : Array Nat
 
 def plan (fn : SinterFunc) (flow : TreeScan.Flow) (tree : TreeScan.Tree)
     (k : Nat) (callLimit : Nat) (fixedHomes : Bool := false) : Plan := Id.run do
@@ -224,6 +231,6 @@ def plan (fn : SinterFunc) (flow : TreeScan.Flow) (tree : TreeScan.Tree)
       pc := pc + 1
     steps := steps.set! b ops.reverse
     ends := ends.set! b w
-  return ⟨steps,cold,entries⟩
+  return ⟨steps,cold,entries,next.loops.depth⟩
 
 end Sinter.Opt.Min

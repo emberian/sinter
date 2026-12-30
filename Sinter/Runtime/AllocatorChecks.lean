@@ -5,6 +5,19 @@ set_option autoImplicit false
 namespace Sinter.Runtime
 open Sinter.Ir Trjitt.FastByteSlab
 
+/-- The collector, arbitrary-precision helpers and process port occupy
+    distinct call indices. Neither kind of magnitude is a scanned cell. -/
+theorem extended_runtime_layout :
+    procReturnPoolIdx + 1 = Perceus.NumLayout.len ∧
+    Perceus.ByteOp.first.toNat = Perceus.NumLayout.count ∧
+    runtimeFuncs.size = Perceus.runtimeProcessIdx.toNat ∧
+    (runtimeFuncs[Perceus.ByteOp.first.toNat]?).map (·.name) = some "mach_bytes_alloc" ∧
+    (runtimeFuncs[Perceus.NumLayout.len.toNat]?).map (·.name) = some "nat_len" ∧
+    (processRuntime[Perceus.runtimeProcessIdx.toNat]?).map (·.name) = some "mach_process" ∧
+    Perceus.refObjTag ≠ Perceus.bigNatObjTag ∧
+    Perceus.refObjTag ≠ Perceus.bigNegObjTag ∧
+    Perceus.bigNatObjTag ≠ Perceus.bigNegObjTag := by decide +kernel
+
 private def wordBytes (w : UInt64) : List UInt8 :=
   (List.range 8).map fun i => (w >>> (8*i).toUInt64).toUInt8
 
@@ -87,7 +100,7 @@ private def leasedFixture : Array ArenaView :=
   let ws : List UInt64 := [1408,1408] ++ List.replicate 6 0 ++ [256] ++ List.replicate 23 0 ++
     List.replicate 64 ones ++ List.replicate 32 0 ++ [fullSummary,0,6,0,2,1024,3,0,1152] ++
     List.replicate 121 0
-  #[{ h with bytes := ByteArray.mk ⟨ws.flatMap wordBytes⟩ }]
+  #[{ h with bytes := ByteArray.mk ⟨ws.flatMap wordBytes⟩ }, (mkFreshHeapArenas 64 64)[1]!]
 
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 65536 in
@@ -179,10 +192,14 @@ private def blockOps (fn : SinterFunc) (i : Nat) : List SinterSlot :=
 set_option maxRecDepth 65536 in
 theorem packed_lease_pop :
     let fn := runtimeFuncs[procAllocIdx.toNat]!
-    fn.getArgs fn.blocks[12]!.paramsOff fn.blocks[12]!.paramsCnt = some [18,19] ∧
-    (blockOps fn 12).take 5 = [.alu .ctz64 143 18 18,
-       .aluImm .sub64 144 18 1, .alu .and64 145 18 144,
-       .sliceStore .w64 146 heapViewId 14 145 20 offLease, .alu .or64 147 19 143] :=
+    let inputs := fun (i : Nat) => fn.getArgs fn.blocks[i]!.paramsOff fn.blocks[i]!.paramsCnt
+    (match inputs 12, inputs 15, (blockOps fn 15).take 5 with
+     | some [seg], some [m,base], [.alu .ctz64 bit x y, .aluImm .sub64 prev z 1,
+          .alu .and64 rest w u, .sliceStore .w64 _ v ptr val t off, .alu .or64 _ k b] =>
+       x == m && y == m && z == m && w == m && u == prev &&
+       v == heapViewId && ptr == seg && val == rest && t == fn.blocks[15]!.tokParam &&
+       off == offLease && k == base && b == bit
+     | _,_,_ => false) = true :=
   by decide +kernel
 
 set_option maxRecDepth 65536 in
@@ -196,34 +213,35 @@ theorem packed_scan_loops :
     let r := runtimeFuncs[procResetIdx.toNat]!
     let d := runtimeFuncs[procDrainDropsIdx.toNat]!
     blockOps r 1 = [.sliceLoad .w64 true 25 0 0 2 0, .cmp .ugt true 26 25 19,
-      .sliceLoad .w64 true 27 0 18 2 offWorkHead, .cmp .ne false 28 27 18,
-      .alu .and64 29 26 28, .brCond 29 2 7 0 3 7 0 2] ∧
-    blockOps r 2 = [.const64 .i64 30 64, .call .i64 31 32 procDrainDropsIdx 7 1 3,
-      .br 3 8 0 32] ∧
-    blockOps r 3 = [.sliceLoad .w64 true 33 0 0 4 0, .const64 .i64 34 0xffffffff,
-      .alu .and64 35 33 34, .cmp .ugt false 36 35 19, .brCond 36 4 8 1 5 9 2 4] ∧
-    r.getArgs 7 5 = some [30,33,33,35,7] ∧
-    (blockOps r 6).take 2 = [.aluImm .lshr64 40 10 48, .aluImm .and64 41 40 255] ∧
-    (blockOps r 6).getLast? = some (.br 7 12 2 44) ∧
-    r.getArgs 12 6 = some [18,41,48,48,53,13] ∧
+      .sliceLoad .w64 true 27 1 18 2 0, .aluImm .and64 28 27 63,
+      .aluImm .shl64 29 28 8, .sliceLoad .w64 true 30 0 29 2 offWorkHead, .cmp .ne false 31 30 18,
+      .alu .and64 32 26 31, .brCond 32 2 7 0 3 7 0 2] ∧
+    blockOps r 2 = [.const64 .i64 33 64, .call .i64 34 35 procDrainDropsIdx 7 1 3,
+      .br 3 8 0 35] ∧
+    blockOps r 3 = [.sliceLoad .w64 true 36 0 0 4 0, .const64 .i64 37 0xffffffff,
+      .alu .and64 38 36 37, .cmp .ugt false 39 38 19, .brCond 39 4 8 1 5 9 2 4] ∧
+    r.getArgs 7 5 = some [33,36,36,38,7] ∧
+    (blockOps r 6).take 2 = [.aluImm .lshr64 43 10 48, .aluImm .and64 44 43 255] ∧
+    (blockOps r 6).getLast? = some (.br 7 12 2 47) ∧
+    r.getArgs 12 6 = some [18,44,51,51,56,13] ∧
     r.getArgs r.blocks[7]!.paramsOff r.blocks[7]!.paramsCnt = some [12,13] ∧
-    blockOps r 7 = [.observePt 30 14, .cmp .ult false 45 12 13, .brCond 45 8 14 0 9 14 0 14] ∧
-    blockOps r 8 = [.aluImm .shl64 46 12 3,.alu .add64 47 0 46,
-      .sliceLoad .w64 true 48 0 47 15 8,.call .i64 49 50 procSatbLogIdx 14 1 15,
-      .call .i64 51 52 procDropLazyIdx 15 1 50,
-      .aluImm .add64 53 12 1,.br 7 16 2 52] ∧
-    (blockOps d 2).drop 4 = [.sliceLoad .w64 true 22 0 21 19 0,
-      .aluImm .lshr64 23 22 48,.aluImm .and64 24 23 255,
-      .aluImm .lshr64 25 22 32,.const64 .i64 26 65533,.cmp .eq false 27 25 26,
-      .brCond 27 3 6 0 4 6 3 19] ∧
-    blockOps d 3 = [.sliceLoad .w64 true 28 0 21 5 8, .aluImm .add64 29 21 16, .br 4 9 3 5] ∧
-    d.getArgs 6 11 = some [13,24,21,13,28,29,33,33,38,7,8] ∧
+    blockOps r 7 = [.observePt 30 14, .cmp .ult false 48 12 13, .brCond 48 8 14 0 9 14 0 14] ∧
+    blockOps r 8 = [.aluImm .shl64 49 12 3,.alu .add64 50 0 49,
+      .sliceLoad .w64 true 51 0 50 15 8,.call .i64 52 53 procSatbLogIdx 14 1 15,
+      .call .i64 54 55 procDropLazyIdx 15 1 53,
+      .aluImm .add64 56 12 1,.br 7 16 2 55] ∧
+    (blockOps d 2).drop 4 = [.sliceLoad .w64 true 25 0 24 22 0,
+      .aluImm .lshr64 26 25 48,.aluImm .and64 27 26 255,
+      .aluImm .lshr64 28 25 32,.const64 .i64 29 65533,.cmp .eq false 30 28 29,
+      .brCond 30 3 6 0 4 6 3 22] ∧
+    blockOps d 3 = [.sliceLoad .w64 true 31 0 24 5 8, .aluImm .add64 32 24 16, .br 4 9 3 5] ∧
+    d.getArgs 6 11 = some [13,27,24,13,31,32,36,36,41,7,8] ∧
     d.getArgs d.blocks[4]!.paramsOff d.blocks[4]!.paramsCnt = some [6,7,8] ∧
-    blockOps d 4 = [.observePt 61 9,.cmp .ult false 30 6 7,.brCond 30 5 12 0 6 12 0 9] ∧
-    blockOps d 5 = [.aluImm .shl64 31 6 3,.alu .add64 32 8 31,
-      .sliceLoad .w64 true 33 0 32 10 8,.call .i64 34 35 procSatbLogIdx 12 1 10,
-      .call .i64 36 37 procDropLazyIdx 13 1 35,
-      .aluImm .add64 38 6 1,.br 4 14 3 37] := by decide +kernel
+    blockOps d 4 = [.observePt 61 9,.cmp .ult false 33 6 7,.brCond 33 5 12 0 6 12 0 9] ∧
+    blockOps d 5 = [.aluImm .shl64 34 6 3,.alu .add64 35 8 34,
+      .sliceLoad .w64 true 36 0 35 10 8,.call .i64 37 38 procSatbLogIdx 12 1 10,
+      .call .i64 39 40 procDropLazyIdx 13 1 38,
+      .aluImm .add64 41 6 1,.br 4 14 3 40] := by decide +kernel
 
 #trjitt_verify_axioms packed_lease_pop
 #trjitt_verify_axioms packed_scan_loops
@@ -313,13 +331,13 @@ set_option maxRecDepth 65536 in
     There is only one phase load on the inactive path. -/
 theorem packed_barrier :
     let f := runtimeFuncs[procBarrierIdx.toNat]!
-    blockOps f 0 = [.const64 .i64 5 0, .sliceLoad .w64 true 6 0 5 2 offGcPhase,
-      .aluImm .sub64 7 6 1, .const64 .i64 8 3, .cmp .ult false 9 7 8,
-      .brCond 9 1 2 0 2 2 0 2] ∧
-    blockOps f 1 = [.sliceLoad .w64 true 10 0 0 3 0,
-      .call .i64 11 12 procSatbLogIdx 2 1 3, .call .i64 13 14 procSatbLogIdx 3 1 12,
-      .br 2 4 0 14] ∧ f.getArgs 2 2 = some [10,1] ∧
-    blockOps f 2 = [.sliceStore .w64 15 0 0 1 4 0, .ret .i64 1 15] := by decide +kernel
+    blockOps f 0 = [.const64 .i64 5 0, .atomicLoad64 6 7 .acquire 0 5 2 offGcPhase,
+      .aluImm .sub64 8 6 1, .const64 .i64 9 3, .cmp .ult false 10 8 9,
+      .brCond 10 1 2 0 2 2 0 7] ∧
+    blockOps f 1 = [.atomicLoad64 11 12 .acquire 0 0 3 0,
+      .call .i64 13 14 procSatbLogIdx 2 1 12, .call .i64 15 16 procSatbLogIdx 3 1 14,
+      .br 2 4 0 16] ∧ f.getArgs 2 2 = some [11,1] ∧
+    blockOps f 2 = [.atomicStore64 17 .release 0 0 1 4 0, .ret .i64 1 17] := by decide +kernel
 
 #trjitt_verify_axioms packed_barrier
 

@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.UpfrontLower
-import Sinter.Cert.NativeIsaSim
+import Sinter.Cert.MultiBlockIsaRefinement
 
 set_option autoImplicit false
 set_option maxRecDepth 65536
@@ -31,10 +31,24 @@ theorem emitVerifiedArm64_sound (p : Kernel) :
     Arm64.frameBytes w.funcs[0]!.alloc.numSpills w.funcs[0]!.alloc.numSpill128 ≤ 4080 := by
   cases p <;> decide +kernel
 
-theorem fragment (p : Kernel) : checkIsaSimFragment p.ssa = true := by
+def xGraph (p : Kernel) :=
+  (AutoGraph.buildGraphX64 p.ssa p.emitVerifiedX64.2).getD ⟨[],[],[]⟩
+
+def aGraph (p : Kernel) :=
+  (AutoGraph.buildGraphArm64 p.ssa p.emitVerifiedArm64.2).getD ⟨[],[],[]⟩
+
+/-- The checked finite graph covers both arms of every conditional.
+    Graph construction and checking are paid once at proof time. -/
+theorem xFragment (p : Kernel) :
+    checkGraph xIsa p.xGraph p.ssa (layoutX64 p.ssa p.emitVerifiedX64.2) = true := by
+  cases p <;> decide +kernel
+
+theorem aFragment (p : Kernel) :
+    checkGraph aIsa p.aGraph p.ssa (layoutArm64 p.ssa p.emitVerifiedArm64.2) = true := by
   cases p <;> decide +kernel
 
 #trjitt_verify_axioms emitVerifiedX64_sound
 #trjitt_verify_axioms emitVerifiedArm64_sound
-#trjitt_verify_axioms fragment
+#trjitt_verify_axioms xFragment
+#trjitt_verify_axioms aFragment
 end Sinter.Perceus.Upfront.Kernel

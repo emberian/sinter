@@ -338,6 +338,7 @@ def plan (ds : List AnfFunDecl) (s : Scope) (elim : Bool) : AnfRhs → Option Ac
     | some p => return .forward p
     | none => return .emit (.directCall f bs)
   | .mkPap f n as => do return .emit (.mkPap f n (← args s as))
+  | .runtimeCall op as => do return .emit (.runtimeCall op (← args s as))
   | .mkArray as => do return .emit (.mkArray (← args s as))
   | _ => none
 
@@ -540,6 +541,13 @@ private theorem plan_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
       dsimp only at this
       cases hd : c.ds[f]? <;> cases ho : c.os[f]? <;> rw [hd,ho] at this <;> exact this
   case mkPap =>
+    left
+    obtain ⟨bs,hb,h⟩ := Option.bind_eq_some_iff.mp ha
+    cases h
+    obtain ⟨vs,hv,hv'⟩ := args_ok hs hb
+    rw [Step,evalPureRhs,evalPureRhs,hv,hv']
+    exact reflDir _ _
+  case runtimeCall =>
     left
     obtain ⟨bs,hb,h⟩ := Option.bind_eq_some_iff.mp ha
     cases h

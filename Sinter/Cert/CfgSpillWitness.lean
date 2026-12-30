@@ -19,8 +19,8 @@ def fn := SinterFunc.ofSlots "roundtrip" 1 .i64 #[.i64,.tok,.i64,.i64]
 def plan : AllocPlan :=
   { numPhysUsed := 10, numSpills := 1, locs := #[.physGpr 4,.erased,.spill 0,.physGpr 9], liveAtObs := [] }
 
-def putBytes := X64.emitBodySlot fn plan #[] 0 (.mov .i64 2 0)
-def getBytes := X64.emitBodySlot fn plan #[] putBytes.length (.mov .i64 3 2)
+def putBytes := (X64.emitBodySlot fn plan #[] 0 (.mov .i64 2 0)).view
+def getBytes := (X64.emitBodySlot fn plan #[] putBytes.length (.mov .i64 3 2)).view
 def code := ByteArray.mk (putBytes ++ getBytes).toArray
 
 theorem checked :

@@ -512,16 +512,16 @@ theorem tooth_malformed_symbol : unmangleLeanSymbol "l_A_00foo" = none := by dec
     zero in its own coordinate system. Internal PC-relative offsets stay
     unchanged. No frame or return address is added. -/
 
-def x64Adapter (arity : Nat) : List UInt8 :=
-  (List.range arity).reverse.flatMap fun i =>
+def x64Adapter (arity : Nat) : Encoding :=
+  (List.range arity).reverse.encode fun i =>
     X64.encMov64rr (X64.abiArgReg i) (if i == 0 then X64.rdi else X64.abiArgReg (i-1))
 
-def arm64Adapter (arity : Nat) : List UInt8 :=
-  (List.range arity).reverse.flatMap fun i =>
+def arm64Adapter (arity : Nat) : Encoding :=
+  (List.range arity).reverse.encode fun i =>
     Arm64.encMov64 (Arm64.abiArgReg i) i.toUInt8
 
-private theorem x64Adapter_unary : x64Adapter 1 = [0x48,0x89,0xfe] := by decide +kernel
-private theorem arm64Adapter_unary : arm64Adapter 1 = [0xe1,0x03,0x00,0xaa] := by decide +kernel
+private theorem x64Adapter_unary : (x64Adapter 1).view = [0x48,0x89,0xfe] := by decide +kernel
+private theorem arm64Adapter_unary : (arm64Adapter 1).view = [0xe1,0x03,0x00,0xaa] := by decide +kernel
 
 #trjitt_verify_axioms x64Adapter_unary
 #trjitt_verify_axioms arm64Adapter_unary
@@ -568,7 +568,11 @@ def taggedABI (env : KEnv) (entry : KName) (arity : Nat) : Bool :=
 def scalarBody : AnfExp → Bool
   | .ret _ | .jmp .. | .tailCall .. => true
   | .letVal _ r body =>
-    (match r with | .prim .. | .atom .. | .directCall .. => true | _ => false) && scalarBody body
+    (match r with
+     | .prim .. | .atom .. | .directCall .. => true
+     | .runtimeCall (.numeric op) _ =>
+       [.add,.sub,.mul,.div,.mod,.eq,.lt,.le,.shl,.shr,.band,.bor,.bxor].contains op
+     | _ => false) && scalarBody body
   | .jp _ _ b e | .ifScalar _ b e => scalarBody b && scalarBody e
   | _ => false
 
@@ -596,15 +600,43 @@ structure LeanDynlibPlugin where
 namespace LeanDynlibPlugin
 
 def so (p : LeanDynlibPlugin) : ByteArray :=
-  let code := x64Adapter p.arity ++ p.xcode.data.toList
-  Sinter.Object.Elf64Host.writeHostElf64So [⟨p.symbol,0,code.length⟩] ⟨⟨code⟩⟩
+  let stub := x64Adapter p.arity
+  let code := (stub.write (CodeBuf.empty (stub.length + p.xcode.size))).put p.xcode
+  Sinter.Object.Elf64Host.writeHostElf64So [⟨p.symbol,0,code.size⟩] code.bytes
 
 def dylib (p : LeanDynlibPlugin) : ByteArray :=
-  let code := arm64Adapter p.arity ++ p.acode.data.toList
+  let stub := arm64Adapter p.arity
+  let code := (stub.write (CodeBuf.empty (stub.length + p.acode.size))).put p.acode
   Sinter.Object.MachO64Host.writeHostMachO64Dylib ("@rpath/lib" ++ p.symbol ++ ".dylib")
-    [⟨p.symbol,0⟩] ⟨⟨code⟩⟩
+    [⟨p.symbol,0⟩] code.bytes
 
 end LeanDynlibPlugin
+
+/-- Only the arena-free tagged plugin ABI promises that inputs and all
+    intermediates fit in immediate words. Use the straight-line operations
+    under that contract. Linked programs retain the promotion edges. -/
+private def pluginScalars : AnfExp → AnfExp
+  | .letVal i rhs b =>
+    let rhs := match rhs with
+      | .runtimeCall (.numeric op) [x,y] =>
+        match op with
+        | .add => .prim .add x y
+        | .sub => .prim .sub x y
+        | .mul => .prim .mul x y
+        | .div => .prim .div x y
+        | .mod => .prim .mod x y
+        | .eq => .prim .eq x y
+        | .lt => .prim .lt x y
+        | .le => .prim .le x y
+        | .band => .prim .bitAnd x y
+        | .bor => .prim .bitOr x y
+        | .bxor => .prim .bitXor x y
+        | _ => rhs
+      | _ => rhs
+    .letVal i rhs (pluginScalars b)
+  | .jp j ps t e => .jp j ps (pluginScalars t) (pluginScalars e)
+  | .ifScalar c t e => .ifScalar c (pluginScalars t) (pluginScalars e)
+  | e => e
 
 /-- Compile an arena-free entry with at most five tagged scalar arguments.
     Callers must use the small-value representation and stay within its
@@ -621,9 +653,12 @@ def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
   if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length ||
       !opt.funcs.all (fun d => d.params.length ≤ 5 && d.layout.isEmpty && scalarBody d.body) then
     throw .unsupportedABI
-  let ir := lowerAnfToSinterModule (perceusCompileModule opt)
-  let some (xc,xw) := X64.emitModuleX64 ir | throw .emissionFailed
-  let some (ac,aw) := Arm64.emitModuleArm64 ir | throw .emissionFailed
+  let small := { opt with funcs := opt.funcs.map fun f => { f with body := pluginScalars f.body } }
+  let ir := lowerAnfToSinterModule (perceusCompileModule small)
+  let .isTrue wf := (inferInstance : Decidable (checkModuleWf ir = true)) | throw .emissionFailed
+  let some d := (ir.funcs.mapM decodeNative).attach | throw .emissionFailed
+  let some (xc,xw) := X64.emitPrepared (.inl ir) wf d | throw .emissionFailed
+  let some (ac,aw) := Arm64.emitPrepared (.inl ir) wf d | throw .emissionFailed
   if hx : checkNativeModuleX64 ir xc xw then
     if ha : checkNativeModuleArm64 ir ac aw then
       return ⟨sym,top.params.length,ir,xc,xw,ac,aw,hx,ha⟩
@@ -711,6 +746,7 @@ theorem sample_nullary_singleton_abi :
 
 #trjitt_verify_axioms sample_nullary_singleton_abi
 
+set_option maxHeartbeats 1600000 in
 set_option maxRecDepth 100000 in
 /-- Exercise both helper calls using the tagged Lean input and result. -/
 theorem sample_nat_plugin_round_trip :
@@ -777,10 +813,11 @@ def verifyResult (r : Except PluginError LeanDynlibPlugin) : Bool :=
   | .ok p => verifySample p
   | .error _ => false
 
+set_option maxHeartbeats 1600000 in
 set_option maxRecDepth 100000 in
 theorem sampleLeanPlugin_x64_and_arm64_certified :
     verifyResult samplePlugin = true := by
-  simp only [verifyResult, verifySample, checkStandaloneHostElf64, rdFast]
+  simp only [verifyResult, verifySample, checkStandaloneHostElf64, ← rdByte_direct, rdFast]
   decide +kernel
 
 #trjitt_verify_axioms sampleLeanPlugin_x64_and_arm64_certified
@@ -813,6 +850,7 @@ set_option maxRecDepth 65536 in
     (including `Expr.mdata` unwrapping and shared compacted DAG nodes). -/
 theorem samplePluginOleanV4_decodes_eq_sampleLeanPlugin :
     decodeOleanToKEnv OleanTestBuilder.samplePluginOleanV4 = .ok sampleLeanPlugin := by
+  refine (congrFun decodePacked_eq OleanTestBuilder.samplePluginOleanV4).trans ?_
   apply ok_of_toOption
   decide +kernel
 

@@ -6,7 +6,9 @@ import Sinter.Backend.SsaFlow
 the left. Both PCs and both halves of every live value are tracked.
 A suspended frame retains its own copy facts. A jump discards local facts.
 The source register file includes unused names available for splitting.
-This preserves the exact register array at an entry observation. -/
+At interior observations we pin every register. A literal may still be
+rematerialized in the instruction itself, without changing a PC or a word
+of any snapshot. -/
 
 set_option autoImplicit false
 namespace Sinter.Opt
@@ -20,15 +22,32 @@ structure Facts where
 
 def Facts.reg (t : Facts) (x : VReg) := (t.copies.lookup x).getD x
 
-def rename (a : VReg → VReg) : SinterSlot → SinterSlot
+def extend (k : UInt32) := UInt64.ofBitVec ((Int32.ofBitVec k.toBitVec).toBitVec.signExtend 64)
+
+/-- A proposed immediate is accepted only with an exact signed-width
+    literal fact established by the preceding instructions or incoming edges. -/
+def remat (t : Facts) (candidate : SinterSlot) (y : VReg) : Option UInt32 :=
+  match candidate with
+  | .aluImm _ _ _ k => if (extend k,y) ∈ t.lits then some k else none
+  | _ => none
+
+def rename (a : VReg → VReg) (imm : VReg → Option UInt32) : SinterSlot → SinterSlot
   | .mov ty d x => .mov ty d (a x)
-  | .alu op d x y => .alu op d (a x) (a y)
+  | .alu op d x y =>
+    match imm y with
+    | some k => .aluImm op d (a x) k
+    | none => .alu op d (a x) (a y)
   | .aluImm op d x i => .aluImm op d (a x) i
   | .cmp op w d x y => .cmp op w d (a x) (a y)
   | .select ty d x y z => .select ty d (a x) (a y) (a z)
   | .sliceLoad w z d vid x tok off => .sliceLoad w z d vid (a x) tok off
   | .sliceStore w t vid x y tok off => .sliceStore w t vid (a x) (a y) tok off
+  | .atomicLoad64 d t o v i k b => .atomicLoad64 d t o v (a i) k b
+  | .atomicStore64 t o v i x k b => .atomicStore64 t o v (a i) (a x) k b
+  | .atomicCas64 d t o v i x y k b => .atomicCas64 d t o v (a i) (a x) (a y) k b
+  | .atomicRmw64 op d t o v i x k b => .atomicRmw64 op d t o v (a i) (a x) k b
   | .atomicOr64 t vid x tok => .atomicOr64 t vid (a x) tok
+  | .brTable r o n d tok => .brTable (a r) o n d tok
   | .brCond x b o c f p k tok => .brCond (a x) b o c f p k tok
   | .ret ty x t => .ret ty (a x) t
   | s => s
@@ -45,11 +64,44 @@ def Facts.add (t : Facts) (x d : VReg) : Facts := { t with copies := (x,d) :: t.
 def Facts.origin (t : Facts) (x : VReg) :=
   ((t.copies.find? (fun p => p.2 == x)).map Prod.fst).getD x
 
+def observed (fn : SinterFunc) (ss : List SinterSlot) : Bool :=
+  ss.tail.any (fun s => match s with | .observePt .. => true | _ => false) ||
+  ss.any (fun s => match s with
+    | .brTable _ o n d _ => (fn.tableEdges o n d).contains 0
+    | .br b .. => b == 0
+    | .brCond _ t _ _ f .. => t == 0 || f == 0
+    | _ => false)
+
+/-- Non-entry blocks may assume entry literals only when all incoming
+    edges prove the same values, including the backedges. Entry itself
+    always starts with no assumptions. -/
+def incoming (f g : SinterFunc) (j : Nat) : Facts :=
+  if j == 0 || Dce.exactFuncEq f g || !observed g (g.decodeAllSlots.getD []) then {}
+  else
+    let body := ((g.blockSlices.getD #[])[0]?).getD []
+    { lits := body.filterMap fun
+        | .const64 .i64 x w => some (w,x)
+        | _ => none }
+
+def edgeOK (f g : SinterFunc) (t : Facts) (b : UInt16) : Bool :=
+  (incoming f g b.toNat).lits.all fun (w,x) =>
+    decide ((w,x) ∈ t.lits) &&
+      ((f.blocks[b.toNat]?.bind fun z => f.getArgs z.paramsOff z.paramsCnt).getD []).all
+        fun d => d != x && d.toNat < f.numRegs.toNat
+
+def transfers (f g : SinterFunc) (t : Facts) : SinterSlot → Bool
+  | .brTable _ o n d _ => (d :: (f.getTable o n).getD []).all (edgeOK f g t)
+  | .br b .. => edgeOK f g t b
+  | .brCond _ a _ _ b .. => edgeOK f g t a && edgeOK f g t b
+  | _ => true
+
 def base (f g : SinterFunc) : Live :=
-  if Dce.exactFuncEq f g || Dce.identityCode f g then ⟨true,0⟩ else
-  let bits := (g.decodeAllSlots.getD []).foldl (init := 0) fun a s =>
-    (inputs g s ++ slotDefs s).foldl (init := a) fun b i =>
-      if i == noReg then b else b ||| (1 <<< i.toNat)
+  if Dce.exactFuncEq f g || Dce.identityCode f g then ⟨true,.empty⟩ else
+  let slots := g.decodeAllSlots.getD []
+  if observed g slots then ⟨true,.empty⟩ else
+  let initial := ByteArray.mk (Array.replicate ((g.numRegs.toNat + 7) / 8) 0)
+  let bits := slots.foldl (init := initial) fun a s =>
+    (inputs g s ++ slotDefs s).foldl Dce.mark a
   ⟨false,bits⟩
 
 def permitted (n : Nat) (t : Facts) (s : SinterSlot) :=
@@ -76,7 +128,7 @@ def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 →
         match g.getSlot? q.toNat with
         | none => false
         | some s =>
-          slotEq sl (rename t.reg s) && (inputs f s).all l.has && special l fresh p q s &&
+          slotEq sl (rename t.reg (remat t sl) s) && (inputs f s).all l.has && special f l fresh p q s && transfers f g t s &&
           (s.isTerminator || check f g l k false (p+1) (q+1) (t.record s))
 
 def cursor (f g : SinterFunc) (l : Live) (k : Nat) (fresh : Bool) (p q : UInt32) (t : Facts) : Bool :=
@@ -100,7 +152,7 @@ def checkFnSlow (f g : SinterFunc) : Bool :=
         let x := f.blocks[b]
         let y := g.blocks[b]
         x.paramsOff == y.paramsOff && x.paramsCnt == y.paramsCnt &&
-          check f g l (x.endOp.toNat - x.startOp.toNat) (b == 0) x.startOp y.startOp {}
+          check f g l (x.endOp.toNat - x.startOp.toNat) (b == 0) x.startOp y.startOp (incoming f g b)
       else false
     else false
 
@@ -139,6 +191,14 @@ private theorem lookup_mem {α : Type} [BEq α] [LawfulBEq α] {xs : List (α ×
     split at h
     · simp_all
     · exact .tail _ (ih h)
+
+theorem Holds.remat_eq (h : Holds t r u s v) {sl : SinterSlot} {y : VReg} {k : UInt32}
+    (ok : remat t sl y = some k) : rdReg s y = extend k := by
+  unfold remat at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  cases ok
+  exact (h.lits _ _ (by assumption)).1
 
 theorem Holds.read (h : Holds t r u s v) (lo : Same l r s) (hi : Upper l r.size u v)
     (x : VReg) (hx : l.has x = true) :
@@ -252,20 +312,33 @@ theorem Pair.info (h : Pair m n i f g) :
     refine ⟨a.1.1.1.2,a.1.2,?_⟩
     have e : f.argsSlab = g.argsSlab := Dce.byteArrayEq_eq a.1.1.2
     funext x y
-    simp only [SinterFunc.getArgs,e]
+    simp only [SinterFunc.getArgs_eq_window,SinterFunc.getArgsWindow,e]
+
+theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
+  have a := h.ok
+  unfold checkFn at a
+  rcases Bool.or_eq_true_iff.mp a with heq | a
+  · cases Dce.exactFuncEq_eq heq
+    rfl
+  · simp only [checkFnSlow,Bool.and_eq_true, beq_iff_eq] at a
+    have e : f.argsSlab = g.argsSlab := Dce.byteArrayEq_eq a.1.1.2
+    funext x y
+    simp only [SinterFunc.getTable, e]
+
+#trjitt_verify_axioms Pair.table
 
 theorem Pair.block (h : Pair m n i f g) {j : Nat}
     (hf : j < f.blocks.size) (hg : j < g.blocks.size) :
     f.blocks[j].paramsOff = g.blocks[j].paramsOff ∧
     f.blocks[j].paramsCnt = g.blocks[j].paramsCnt ∧
-    ∃ k, cursor f g (base f g) k (j == 0) f.blocks[j].startOp g.blocks[j].startOp {} = true := by
+    ∃ k, cursor f g (base f g) k (j == 0) f.blocks[j].startOp g.blocks[j].startOp (incoming f g j) = true := by
   have a := h.ok
   unfold checkFn at a
   rcases Bool.or_eq_true_iff.mp a with heq | a
   · have hfg := Dce.exactFuncEq_eq heq
     subst hfg
     refine ⟨rfl,rfl,1,?_⟩
-    simp [cursor,base,heq]
+    simp [cursor,base,heq,incoming]
   · simp only [checkFnSlow,Bool.and_eq_true,List.all_eq_true] at a
     have hb := a.2 j (List.mem_range.mpr hf)
     simp only [hf,hg,↓reduceDIte,Bool.and_eq_true,beq_iff_eq] at hb
@@ -309,29 +382,73 @@ theorem start (pair : Pair m n i f g)
     ∃ j, Related m n j (atPC i 0 f.blocks[0].startOp r u xs a sn)
       (atPC i 0 g.blocks[0].startOp r u ys a sn) := by
   obtain ⟨k,hk⟩ := (pair.block hf hg).2.2
+  simp only [show incoming f g 0 = {} by simp [incoming]] at hk
   exact ⟨k,.mk pair hf hg hk sz empty ⟨rfl,fun _ _ => rfl,fun _ => rfl⟩
     ⟨hu,hu,fun _ _ => rfl⟩ (fun _ => rfl) stk⟩
 
 variable {xs ys : List CallFrame}
 
+private theorem bind_other (x : VReg) (ds : List VReg) (vs : List UInt64)
+    (ok : ∀ d ∈ ds, d ≠ x ∧ d.toNat < s.size) :
+    rdReg (bindParams s ds vs) x = rdReg s x := by
+  induction ds generalizing s vs with
+  | nil => rfl
+  | cons d ds ih =>
+    cases vs with
+    | nil => rfl
+    | cons a vs =>
+      have hd := ok d (by simp)
+      exact (ih (s := wrReg s d a) vs (by
+        rw [size_wr]; exact fun e he => ok e (.tail _ he))).trans
+          ((low s d x a hd.2).trans (ite_eq_right hd.1))
+
+private theorem bindHi_other (x : VReg) (n : Nat) (ds : List VReg) (ws : List UInt64)
+    (ok : ∀ d ∈ ds, d ≠ x ∧ d.toNat < n) :
+    rdReg (bindParamsHi n v ds ws) x = rdReg v x := by
+  induction ds generalizing v ws with
+  | nil => rfl
+  | cons d ds ih =>
+    cases ws with
+    | nil => rfl
+    | cons a ws =>
+      have hd := ok d (by simp)
+      exact (ih (v := wrRegHi n v d a) ws (fun e he => ok e (.tail _ he))).trans
+        ((high n v d x a hd.2).trans (ite_eq_right hd.1))
+
 theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.toNat < g.blocks.size)
     (sz : r.size = f.numRegs.toNat) (lo : Same (base f g) r s) (hi : Upper (base f g) r.size u v)
     (stk : Stack m n xs ys) (ok : ((base f g).pin || b.toNat != 0) = true)
-    (ds : List VReg) (vs ws : List UInt64) (a : Strict.Memory) (sn : List ObserveSnap) :
+    (facts : Holds t r u s v) (edge : edgeOK f g t b = true)
+    (ds : List VReg) (hd : ds = [] ∨ f.getArgs f.blocks[b.toNat].paramsOff f.blocks[b.toNat].paramsCnt = some ds)
+    (vs ws : List UInt64) (a : Strict.Memory) (sn : List ObserveSnap) :
     ∃ j, Related m n j
       (atPC i b f.blocks[b.toNat].startOp (bindParams r ds vs) (bindParamsHi r.size u ds ws) xs a sn)
       (atPC i b g.blocks[b.toNat].startOp (bindParams s ds vs) (bindParamsHi r.size v ds ws) ys a sn) := by
   obtain ⟨k,hk⟩ := (pair.block hf hg).2.2
-  refine ⟨k,.mk pair hf hg hk (by rw [size_bind,sz]) empty (lo.bind ..) ?_ ?_ stk⟩
+  refine ⟨k,.mk pair hf hg hk (by rw [size_bind,sz]) ?_ (lo.bind ..) ?_ ?_ stk⟩
+  · constructor
+    · simp [incoming]; split <;> simp
+    · intro w x mem
+      simp only [edgeOK,List.all_eq_true,Bool.and_eq_true,decide_eq_true_eq,
+        Array.getElem?_eq_getElem hf,Option.bind_some,bne_iff_ne] at edge
+      obtain ⟨hx,params⟩ := edge (w,x) mem
+      have dis : ∀ d ∈ ds, d ≠ x ∧ d.toNat < f.numRegs.toNat := by
+        rcases hd with rfl | hd
+        · simp
+        · simpa only [hd,Option.getD_some] using params
+      rw [bind_other x ds vs (by rw [← lo.size,sz]; exact dis),
+        bindHi_other x r.size ds ws (by rw [sz]; exact dis)]
+      exact facts.lits w x hx
   · rw [size_bind]; exact hi.bind ds ws
   · intro hz
     rw [lo.pin (by simpa [beq_iff_eq.mp hz] using ok)]
 
 
-theorem jumpMove (pair : Pair m n i f g)
+theorem jumpMove {facts : Facts} (pair : Pair m n i f g)
     (sz : r.size = f.numRegs.toNat) (lo : Same (base f g) r s) (hi : Upper (base f g) r.size u v) (stk : Stack m n xs ys)
     (k : Nat) (t : ExecState) (a : Strict.Memory) (sn : List ObserveSnap)
     (b o : UInt16) (c : UInt8) (ok : ((base f g).pin || b.toNat != 0) = true)
+    (known : Holds facts r u s v) (edge : edgeOK f g facts b = true)
     (reads : ∀ x ∈ (f.getArgs o c).getD [], (base f g).has x = true) :
     Move m n k t
       (if h : b.toNat < f.blocks.size then
@@ -357,11 +474,11 @@ theorem jumpMove (pair : Pair m n i f g)
     | some as =>
       rw [he] at reads
       obtain ⟨e,e'⟩ := Dce.map_eq lo hi (ds := as) reads
-      cases f.getArgs f.blocks[b.toNat].paramsOff f.blocks[b.toNat].paramsCnt with
+      cases hd : f.getArgs f.blocks[b.toNat].paramsOff f.blocks[b.toNat].paramsCnt with
       | none => exact .stuck
       | some ds =>
         simp only [e,e']
-        obtain ⟨_,h⟩ := branch pair hf hg sz lo hi stk ok ds (as.map (rdReg s)) (as.map (rdReg v)) a sn
+        obtain ⟨_,h⟩ := branch pair hf hg sz lo hi stk ok known edge ds (.inr hd) (as.map (rdReg s)) (as.map (rdReg v)) a sn
         exact .next h
   · have hg := pair.info.2.1 ▸ hf
     simp only [hf,hg,↓reduceDIte]
@@ -395,10 +512,10 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
               (some (.next (atPC i b (p+1) r' u' xs a' sn')))
               (some (.next (atPC i b (p+1) s' v' ys a' sn'))) :=
           .next (.mk pair hf hg hnext (size.trans sz) hfacts hl hh (by simp) stk)
-        have write (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (base f f) r.size u' v') :
+        have write {a' : Strict.Memory} (d : VReg) (z : UInt64) {u' v' : Words} (hh : Upper (base f f) r.size u' v') :
             Move m n k (atPC i b p r v ys a sn)
-              (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a sn)))
-              (some (.next (atPC i b (p+1) (wrReg r d z) v' ys a sn))) :=
+              (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a' sn)))
+              (some (.next (atPC i b (p+1) (wrReg r d z) v' ys a' sn))) :=
           advance (size_wr ..) (lo.write d z) (by rw [size_wr]; exact hh)
         cases op <;> dsimp only
         case const64 => exact write _ _ (hi.update ..)
@@ -431,6 +548,24 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           by_cases hv : id.toNat < a.size <;> simp only [hv, ↓reduceDIte]
           · exact advance rfl lo hi
           · exact .trap ..
+        case atomicLoad64 _ _ _ id _ _ _ =>
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write _ _ hi
+          · exact .trap ..
+        case atomicStore64 _ _ id _ _ _ _ =>
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact advance rfl lo hi
+          · exact .trap ..
+        case atomicCas64 _ _ _ id _ _ _ _ _ =>
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write _ _ hi
+          · exact .trap ..
+        case atomicRmw64 _ _ _ _ id _ _ _ _ =>
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write _ _ hi
+          · exact .trap ..
+        case atomicFence =>
+          exact advance rfl lo hi
         case atomicOr64 _ id _ _ =>
           by_cases hv : id.toNat < a.size <;> simp only [hv, ↓reduceDIte]
           · exact advance rfl lo hi
@@ -439,13 +574,29 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           exact advance rfl lo hi
         case br =>
           exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-            (by simp [hpin]) (fun _ _ => by simp [Live.has, hpin])
+            (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
+        case brTable idx off count d _ =>
+          cases ht : f.getTable off count with
+          | none => exact .stuck
+          | some ts =>
+            let tgt := tableTarget ts d (rdReg r idx)
+            have ok : ((base f f).pin || tgt.toNat != 0) = true := by simp [hpin]
+            dsimp only
+            by_cases ht : tgt.toNat < f.blocks.size
+            · have hu := ht
+              simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, ↓reduceDIte]
+              split
+              · obtain ⟨_,rel⟩ := branch pair ht hu sz lo hi stk ok facts (by simp [edgeOK,incoming,heq]) [] (.inl rfl) [] [] a sn
+                exact .next rel
+              · exact .stuck
+            · simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, ↓reduceDIte]
+              exact .stuck
         case brCond =>
           split
           · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-              (by simp [hpin]) (fun _ _ => by simp [Live.has, hpin])
+              (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
           · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-              (by simp [hpin]) (fun _ _ => by simp [Live.has, hpin])
+              (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
         case trap => exact .trap ..
         case shapeGuard | shapeLoad | shapeStore => exact .stuck
         case ret =>
@@ -526,7 +677,10 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
         | none => simp [ho] at replay
         | some op =>
         simp only [ho,Bool.and_eq_true,slotEq_iff,List.all_eq_true] at replay
-        obtain ⟨⟨⟨rfl',reads⟩,spec⟩,more⟩ := replay
+        obtain ⟨⟨⟨⟨rfl',reads⟩,spec⟩,edges⟩,more⟩ := replay
+        obtain ⟨candidate,e⟩ : ∃ candidate, sl = rename t.reg (remat t candidate) op :=
+          ⟨sl,rfl'⟩
+        clear rfl'
         subst sl
         have advance {t' : Facts} (cont : check f g (base f g) k false (p+1) (q+1) t' = true)
             {r' s' u' v' : Words} {a' : Strict.Memory} {sn' : List ObserveSnap}
@@ -536,12 +690,12 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
               (some (.next (atPC i b (p+1) r' u' xs a' sn')))
               (some (.next (atPC i b (q+1) s' v' ys a' sn'))) :=
           .next (.mk pair hf hg (fromCheck cont) (size.trans sz) ht hl hh (by simp) stk)
-        have write {t' : Facts} (cont : check f g (base f g) k false (p+1) (q+1) t' = true)
+        have write {a' : Strict.Memory} {t' : Facts} (cont : check f g (base f g) k false (p+1) (q+1) t' = true)
             (d : VReg) (z : UInt64) {u' v' : Words}
             (ht : Holds t' (wrReg r d z) u' (wrReg s d z) v') (hh : Upper (base f g) r.size u' v') :
             Move m n k (atPC i b q s v ys a sn)
-              (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a sn)))
-              (some (.next (atPC i b (q+1) (wrReg s d z) v' ys a sn))) :=
+              (some (.next (atPC i b (p+1) (wrReg r d z) u' xs a' sn)))
+              (some (.next (atPC i b (q+1) (wrReg s d z) v' ys a' sn))) :=
           advance cont (size_wr ..) ht (lo.write d z) (by rw [size_wr]; exact hh)
         have rdL (x : VReg) (hx : (base f g).has x = true) := (facts.read lo hi _ hx).1
         have rdH (x : VReg) (hx : (base f g).has x = true) := (facts.read lo hi _ hx).2
@@ -555,11 +709,23 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           rw [rdL _ reads,rdH _ reads,← lo.size]; exact write more _ _ (facts.both lo.size safe ..) (hi.update ..)
         case cmp =>
           rw [rdL _ reads.1,rdL _ reads.2]; exact write more _ _ (facts.write lo.size safe _) hi
-        case alu =>
-          rw [rdL _ reads.1,rdL _ reads.2]
-          split
-          · exact write more _ _ (facts.write lo.size safe _) hi
-          · exact .trap ..
+        case alu op d x y =>
+          cases hm : remat t candidate y with
+          | none =>
+            simp only [hm,slotDefs,List.all_cons,List.all_nil,Bool.and_true,
+              Bool.and_eq_true,decide_eq_true_eq] at safe ⊢
+            rw [rdL _ reads.1,rdL _ reads.2]
+            split
+            · exact write more _ _ (facts.write lo.size safe _) hi
+            · exact .trap ..
+          | some imm =>
+            simp only [hm,slotDefs,List.all_cons,List.all_nil,Bool.and_true,
+              Bool.and_eq_true,decide_eq_true_eq] at safe ⊢
+            rw [rdL _ reads.1,facts.remat_eq hm]
+            unfold extend
+            split
+            · exact write more _ _ (facts.write lo.size safe _) hi
+            · exact .trap ..
         case aluImm =>
           rw [rdL _ reads]
           split
@@ -594,6 +760,28 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
           · exact advance more rfl facts lo hi
           · exact .trap ..
+        case atomicLoad64 _ _ _ id _ _ _ =>
+          rw [rdL _ reads]
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write more _ _ (facts.write lo.size safe _) hi
+          · exact .trap ..
+        case atomicStore64 _ _ id _ _ _ _ =>
+          rw [rdL _ reads.1, rdL _ reads.2]
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact advance more rfl facts lo hi
+          · exact .trap ..
+        case atomicCas64 _ _ _ id _ _ _ _ _ =>
+          rw [rdL _ reads.1, rdL _ reads.2.1, rdL _ reads.2.2]
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write more _ _ (facts.write lo.size safe _) hi
+          · exact .trap ..
+        case atomicRmw64 _ _ _ _ id _ _ _ _ =>
+          rw [rdL _ reads.1, rdL _ reads.2]
+          by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
+          · exact write more _ _ (facts.write lo.size safe _) hi
+          · exact .trap ..
+        case atomicFence =>
+          exact advance more rfl facts lo hi
         case atomicOr64 _ id _ _ =>
           rw [rdL _ reads]
           by_cases hv : id.toNat < a.size <;> simp only [hv,↓reduceDIte]
@@ -605,13 +793,43 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           have ep := beq_iff_eq.mp hp
           subst s q
           exact advance more rfl facts lo hi
-        case br => exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ spec reads
+        case br => exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ spec facts edges reads
+        case brTable idx off count d _ =>
+          rw [rdL _ reads, ← pair.table]
+          cases ht : f.getTable off count with
+          | none => exact .stuck
+          | some ts =>
+            let tgt := tableTarget ts d (rdReg s idx)
+            have member : tgt ∈ d :: ts := by
+              simp only [tgt, tableTarget]
+              cases he : ts[(rdReg s idx).toNat]? with
+              | none => exact List.mem_cons_self
+              | some x => exact List.mem_cons_of_mem _ (List.mem_of_getElem? he)
+            have mem : tgt.toNat ∈ f.tableEdges off count d := by
+              unfold SinterFunc.tableEdges
+              rw [ht]
+              exact List.mem_map.mpr ⟨tgt, member, rfl⟩
+            have ok := List.all_eq_true.mp spec _ mem
+            simp only [transfers,ht,Option.getD_some] at edges
+            have edge := List.all_eq_true.mp edges tgt member
+            dsimp only
+            by_cases ht : tgt.toNat < f.blocks.size
+            · have hu := pair.info.2.1 ▸ ht
+              have hc := (pair.block ht hu).2.1
+              simp only [show tableTarget ts d (rdReg s idx) = tgt from rfl, ht, hu, ↓reduceDIte, hc]
+              split
+              · obtain ⟨_,rel⟩ := branch pair ht hu sz lo hi stk ok facts edge [] (.inl rfl) [] [] a sn
+                exact .next rel
+              · exact .stuck
+            · have hu := pair.info.2.1 ▸ ht
+              simp only [show tableTarget ts d (rdReg s idx) = tgt from rfl, ht, hu, ↓reduceDIte]
+              exact .stuck
         case brCond =>
           simp only [rdL _ reads.1]
           obtain ⟨yes,no⟩ := spec
           split
-          · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ yes (fun x hx => reads.2 x (.inl hx))
-          · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ no (fun x hx => reads.2 x (.inr hx))
+          · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ yes facts (Bool.and_eq_true_iff.mp edges).1 (fun x hx => reads.2 x (.inl hx))
+          · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _ no facts (Bool.and_eq_true_iff.mp edges).2 (fun x hx => reads.2 x (.inr hx))
         case trap => exact .trap ..
         case shapeGuard | shapeLoad | shapeStore => exact .stuck
         case ret =>

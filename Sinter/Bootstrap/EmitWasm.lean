@@ -336,9 +336,9 @@ private def emitSharedLibraries (mod : SinterModule) (libStem : String) :
     { name := mod.funcs[fi]!.name, codeOff := off, size := nextOff - off }
   let machoExports : List MachOExport := (List.range nf).map fun fi =>
     { name := mod.funcs[fi]!.name, codeOff := armWit.funcs[fi]!.entryOff }
-  let so := ByteArray.mk { toList := buildHostElf64SoList elfExports x64Code.data.toList [] }
+  let so := writeHostElf64So elfExports x64Code
   unless checkStandaloneHostElf64 so do none
-  let dylib := ByteArray.mk { toList := buildHostMachO64DylibList s!"@rpath/{libStem}.dylib" machoExports armCode.data.toList }
+  let dylib := writeHostMachO64Dylib s!"@rpath/{libStem}.dylib" machoExports armCode
   unless checkStandaloneMachO64 dylib do none
   some (x64Code, x64Wit, armCode, armWit, so, dylib)
 
@@ -371,7 +371,7 @@ theorem sampleFpSimdNativeMod_x64_arm64_certified :
        checkNativeModuleX64 t2Mod xCode xWit &&
        checkNativeModuleArm64 t2Mod aCode aWit &&
        xCode.size > 60 && aCode.size > 60
-     | _, _ => false) = true := rfl
+     | _, _ => false) = true := by decide +kernel
 
 #trjitt_verify_axioms sampleFpSimdNativeMod_x64_arm64_certified
 
@@ -418,6 +418,7 @@ private def fmtCertSinterFunc (fn : SinterFunc) : String :=
   ", arity := " ++ toString fn.arity.toNat ++
   ", retTy := " ++ fmtCertValTy fn.retTy ++
   ", numOps := " ++ toString fn.numOps.toNat ++
+  ", opExt := " ++ reprStr fn.opExt ++
   ", opsSlab := " ++ fmtCertByteArray fn.opsSlab ++
   ", argsSlab := " ++ fmtCertByteArray fn.argsSlab ++
   ", blocks := " ++ blks ++

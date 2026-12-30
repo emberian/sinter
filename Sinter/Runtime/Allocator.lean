@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Runtime.IncineratorOps
+import Sinter.Runtime.BigNat
 import Sinter.Runtime.DomainEffects
 import Trjitt.ByteBounds
 
@@ -88,187 +89,6 @@ abbrev procSweepSegmentIdx := Perceus.runtimeSweepIdx
 abbrev procPerformIdx := Perceus.runtimePerformIdx
 abbrev procTransferIdx := Perceus.runtimeTransferIdx
 
-structure BlkHandle where
-  id     : UInt16
-  params : List VReg
-  tokP   : VReg
-  pOff   : UInt16
-  pCnt   : UInt8
-
-/-- Iota-strict builder state (`O(1)` list-cons accumulators + explicit `Nat` counters so kernel
-    WHNF reduces procedure assembly in `O(N)` steps with zero `StateT` `2^N` beta-duplication). -/
-structure FnBuildSt where
-  nRegs    : Nat := 0
-  nBlks    : Nat := 0
-  nSlots   : Nat := 0
-  nArgs    : Nat := 0
-  regsRev  : List ValTy := []
-  blksRev  : List (Nat × SinterBlock) := []
-  slotsRev : List SinterSlot := []
-  argsRev  : List VReg := []
-  curBlk   : UInt16 := 0
-  curStart : Nat := 0
-  curParO  : UInt16 := 0
-  curParC  : UInt8 := 0
-  curTokP  : VReg := 0
-  liveTok  : VReg := 0
-
-structure AllocBuildM (α : Type) where
-  run : FnBuildSt → α × FnBuildSt
-
-instance : Monad AllocBuildM where
-  pure a := ⟨fun s => (a, s)⟩
-  bind m f := ⟨fun s =>
-    match m.run s with
-    | (a, ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩) =>
-      (f a).run ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩⟩
-
-namespace AllocBuildM
-
-def freshReg (ty : ValTy) : AllocBuildM VReg :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    (nr.toUInt16, ⟨nr + 1, nb, ns, na, ty :: rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩)⟩
-
-def mapFreshRegs : List ValTy → AllocBuildM (List VReg)
-  | [] => pure []
-  | ty :: tys => do
-    let r ← freshReg ty
-    let rs ← mapFreshRegs tys
-    return (r :: rs)
-
-def pushArgs (rs : List VReg) : AllocBuildM (UInt16 × UInt8) :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    let cnt := rs.length
-    ((na.toUInt16, cnt.toUInt8),
-     ⟨nr, nb, ns, na + cnt, rr, br, sr, rs.reverse ++ ar, cb, cs, po, pc, tp, lt⟩)⟩
-
-def peekLiveTok : AllocBuildM VReg :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    (lt, ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩)⟩
-
-def setLiveTok (tokOut : VReg) : AllocBuildM Unit :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, _⟩ =>
-    ((), ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, tokOut⟩)⟩
-
-def reserveBlock (paramTys : List ValTy := []) : AllocBuildM BlkHandle := do
-  let params ← mapFreshRegs paramTys
-  let tokP ← freshReg .tok
-  let (pOff, pCnt) ← pushArgs params
-  let id ← (⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    (nb.toUInt16, ⟨nr, nb + 1, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩)⟩ : AllocBuildM UInt16)
-  return { id, params, tokP, pOff, pCnt }
-
-def enterBlock (b : BlkHandle) : AllocBuildM Unit :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, _, _, _, _, _, _⟩ =>
-    ((), ⟨nr, nb, ns, na, rr, br, sr, ar, b.id, ns, b.pOff, b.pCnt, b.tokP, b.tokP⟩)⟩
-
-def emit (sl : SinterSlot) : AllocBuildM Unit :=
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    ((), ⟨nr, nb, ns + 1, na, rr, br, sl :: sr, ar, cb, cs, po, pc, tp, lt⟩)⟩
-
-def sealBlock (term : SinterSlot) : AllocBuildM Unit := do
-  emit term
-  ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
-    let blk : SinterBlock := {
-      startOp   := cs.toUInt32
-      endOp     := ns.toUInt32
-      paramsOff := po
-      paramsCnt := pc
-      tokParam  := tp }
-    ((), ⟨nr, nb, ns, na, rr, (cb.toNat, blk) :: br, sr, ar, cb, cs, po, pc, tp, lt⟩)⟩
-
-def constI64 (imm : UInt64) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  emit (.const64 .i64 d imm)
-  return d
-
-def alu (op : AluOp) (a b : VReg) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  emit (.alu op d a b)
-  return d
-
-/-- Emit `aluImm` strictly for positive 31-bit immediates (`imm < 0x80000000`) so `Int32` sign-extension is exact. -/
-def aluI (op : AluOp) (a : VReg) (imm : UInt32) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  emit (.aluImm op d a imm)
-  return d
-
-/-- The scan bound is just the low byte. Slab classes count both bytes.
-    Keep high bits of oversized requests until the allocation trap checks them. -/
-private def totalFields (layout : VReg) : AllocBuildM VReg := do
-  alu .add64 (← aluI .and64 layout 255) (← aluI .lshr64 layout 8)
-
-def cmp (cc : CmpCond) (a b : VReg) (is32 : Bool := false) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  emit (.cmp cc is32 d a b)
-  return d
-
-def sel (cond vt vf : VReg) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  emit (.select .i64 d cond vt vf)
-  return d
-
-def load64 (vid : UInt16) (idx : VReg) (disp : UInt32 := 0) : AllocBuildM VReg := do
-  let d ← freshReg .i64
-  let tok ← peekLiveTok
-  emit (.sliceLoad .w64 true d vid idx tok disp)
-  return d
-
-def store64 (vid : UInt16) (idx valReg : VReg) (disp : UInt32 := 0) : AllocBuildM Unit := do
-  let tokIn ← peekLiveTok
-  let tokOut ← freshReg .tok
-  emit (.sliceStore .w64 tokOut vid idx valReg tokIn disp)
-  setLiveTok tokOut
-
-def obs (obsId : UInt32) : AllocBuildM Unit := do
-  let tok ← peekLiveTok
-  emit (.observePt obsId tok)
-
-def callI64 (calleeId : UInt16) (actuals : List VReg) : AllocBuildM VReg := do
-  let (aOff, aCnt) ← pushArgs actuals
-  let dst ← freshReg .i64
-  let tokOut ← freshReg .tok
-  let tokIn ← peekLiveTok
-  emit (.call .i64 dst tokOut calleeId aOff aCnt tokIn)
-  setLiveTok tokOut
-  return dst
-
-def endBr (tgt : BlkHandle) (actuals : List VReg := []) : AllocBuildM Unit := do
-  let (aOff, aCnt) ← pushArgs actuals
-  let tok ← peekLiveTok
-  sealBlock (.br tgt.id aOff aCnt tok)
-
-def endBrCond (cond : VReg) (tb : BlkHandle) (tArgs : List VReg)
-    (fb : BlkHandle) (fArgs : List VReg) : AllocBuildM Unit := do
-  let (tOff, tCnt) ← pushArgs tArgs
-  let (fOff, fCnt) ← pushArgs fArgs
-  let tok ← peekLiveTok
-  sealBlock (.brCond cond tb.id tOff tCnt fb.id fOff fCnt tok)
-
-def endTailCall (calleeId : UInt16) (actuals : List VReg) : AllocBuildM Unit := do
-  let (aOff, aCnt) ← pushArgs actuals
-  let tok ← peekLiveTok
-  sealBlock (.tailCall calleeId aOff aCnt tok)
-
-def endRet (valReg : VReg) : AllocBuildM Unit := do
-  let tok ← peekLiveTok
-  sealBlock (.ret .i64 valReg tok)
-
-def endTrap (trapCode : UInt32) : AllocBuildM Unit :=
-  sealBlock (.trap trapCode)
-
-def lookupSealedBlock (idx : Nat) : List (Nat × SinterBlock) → SinterBlock
-  | [] => default
-  | (k, b) :: rest => if k == idx then b else lookupSealedBlock idx rest
-
-def buildProc (name : String) (arity : UInt8) (act : AllocBuildM Unit) : SinterFunc :=
-  match act.run {} with
-  | (_, ⟨_, nb, _, _, rr, br, sr, ar, _, _, _, _, _, _⟩) =>
-    let blks := (List.range nb).map fun i => lookupSealedBlock i br
-    SinterFunc.ofSlots name arity .i64 ⟨rr.reverse⟩ ⟨blks⟩ ⟨sr.reverse⟩ ⟨ar.reverse⟩
-
-end AllocBuildM
-
 /-! ## 3. Leased segment allocator
 
 Offsets are relative to view 0. The nine class heads at 48..112 point to
@@ -306,6 +126,16 @@ def offPayload : UInt32 := 808
 def offLease : UInt32 := 816
 def offNext : UInt32 := 824
 def offSpan : UInt32 := 832
+def offOwnerDomain : UInt32 := 840
+def offXthreadFree : UInt32 := 848
+def offNotifyNext : UInt32 := 856
+def offNonFullSummary : UInt32 := 864
+def offRemote : UInt32 := 208
+def offSeenEpoch : UInt32 := 216
+def offDetached : UInt32 := 224
+def procLocalFreeIdx : UInt16 := 28
+def procDrainRemoteIdx : UInt16 := 29
+def procReturnPoolIdx : UInt16 := 30
 
 def fullSummary : UInt64 := 0xffffffff
 def procTakeSpanIdx : UInt16 := 18
@@ -321,9 +151,18 @@ def procLogsIdx : UInt16 := 27
 
 namespace AllocBuildM
 
-private def classHead (shift : VReg) : AllocBuildM VReg :=
-  -- 48 + 8 * (shift - 4)
-  do aluI .add64 (← aluI .shl64 shift 3) 16
+-- View 1 is private. Its first word carries the domain number, then
+-- the drop stack. The first segment reserves 64 cache-separated rows
+-- for class heads and counters. Compact heaps use row zero only.
+private def domain (z : VReg) : AllocBuildM VReg := do
+  aluI .and64 (← load64 worklistViewId z) 63
+
+private def row (id : VReg) : AllocBuildM VReg := aluI .shl64 id 8
+
+private def localRow (z : VReg) : AllocBuildM VReg := do row (← domain z)
+
+private def classHead (shift base : VReg) : AllocBuildM VReg := do
+  alu .add64 base (← aluI .add64 (← aluI .shl64 shift 3) 16)
 
 private def segmentOf (ptr : VReg) : AllocBuildM VReg := do
   let base ← alu .and64 ptr (← constI64 IncineratorGc.segBaseMask)
@@ -339,6 +178,15 @@ private def slotOf (seg ptr : VReg) : AllocBuildM VReg := do
 private def clearBits (addr mask : VReg) (disp : UInt32) : AllocBuildM Unit := do
   store64 heapViewId addr (← alu .and64 (← load64 heapViewId addr disp) mask) disp
 
+-- The original summary remains observable at offset 768. Its low
+-- 32-bit inverse lets refill select a candidate with a single CTZ.
+private def setSummary (seg full : VReg) : AllocBuildM Unit := do
+  store64 0 seg full offSummary
+  store64 0 seg (← alu .xor64 full (← constI64 fullSummary)) offNonFullSummary
+
+private def reopenWord (seg mask : VReg) : AllocBuildM Unit := do
+  setSummary seg (← alu .and64 (← load64 0 seg offSummary) mask)
+
 private def viewSize (id : UInt16) : AllocBuildM VReg := do
   let r ← freshReg .i64
   emit (.viewLen r id (← peekLiveTok))
@@ -349,7 +197,7 @@ private def negateBits (bits : VReg) : AllocBuildM VReg := do
 
 /-- Relink a retired segment immediately behind the active lease. -/
 private def relink (seg : VReg) : AllocBuildM Unit := do
-  let head ← classHead (← load64 heapViewId seg offShift)
+  let head ← classHead (← load64 heapViewId seg offShift) (← row (← load64 0 seg offOwnerDomain))
   let first ← load64 heapViewId head
   let link ← sel first (← aluI .add64 first offNext) head
   store64 heapViewId seg (← load64 heapViewId link) offNext
@@ -367,13 +215,16 @@ open AllocBuildM in
 def takeSpanFunc : SinterFunc :=
   buildProc "mach_incin_take_span" 1 do
     let entry ← reserveBlock [.i64]
+    let detach ← reserveBlock
     let search ← reserveBlock [.i64]
     let check ← reserveBlock
     let take ← reserveBlock
     let exactFit ← reserveBlock
     let splitRun ← reserveBlock
+    let miss ← reserveBlock
     let bump ← reserveBlock
     let grow ← reserveBlock
+    let acquired ← reserveBlock
     let fail ← reserveBlock
     enterBlock entry
     let bytes := entry.params[0]!
@@ -381,12 +232,19 @@ def takeSpanFunc : SinterFunc :=
     let limit ← load64 0 z offHeapLimit
     let valid ← alu .and64 (← cmp .ule limit (← viewSize 0)) (← cmp .ule bytes limit)
     let invalid ← alu .or64 (← aluI .and64 bytes 32767) (← cmp .eq bytes z)
-    endBrCond (← alu .and64 valid (← cmp .eq invalid z)) search [← constI64 offFreeSegPool.toUInt64] fail []
+    let tmp ← aluI .add64 (← localRow z) offDetached
+    endBrCond (← alu .and64 valid (← cmp .eq invalid z)) detach [] fail []
+    enterBlock detach
+    obs 157
+    let head ← acquire 0 z offFreeSegPool
+    let won ← cas 0 z head z offFreeSegPool
+    store64 0 tmp head
+    endBrCond (← cmp .eq head won) search [tmp] detach []
     enterBlock search
     obs 130
     let link := search.params[0]!
     let s ← load64 0 link
-    endBrCond s check [] bump []
+    endBrCond s check [] miss []
     enterBlock check
     let span ← load64 0 s offSpan
     endBrCond (← cmp .uge span bytes) take [] search [← aluI .add64 s offNext]
@@ -395,6 +253,7 @@ def takeSpanFunc : SinterFunc :=
     endBrCond (← cmp .eq span bytes) exactFit [] splitRun []
     enterBlock exactFit
     store64 0 link next
+    let _ ← callI64 procReturnPoolIdx [tmp]
     endRet s
     enterBlock splitRun
     let rest ← alu .add64 s bytes
@@ -402,18 +261,24 @@ def takeSpanFunc : SinterFunc :=
     store64 0 rest z offShift
     store64 0 rest next offNext
     store64 0 link rest
+    let _ ← callI64 procReturnPoolIdx [tmp]
     endRet s
+    enterBlock miss
+    let _ ← callI64 procReturnPoolIdx [tmp]
+    endBr bump []
     enterBlock bump
-    let old ← load64 0 z offBumpPtr
+    obs 158
+    let old ← acquire 0 z offBumpPtr
     let base ← alu .and64 (← aluI .add64 old 32767) (← constI64 IncineratorGc.segBaseMask)
     let stop ← alu .add64 base bytes
     let room ← alu .and64 (← cmp .ult old stop) (← cmp .ule stop limit)
     let sane ← alu .and64 (← cmp .uge old (← constI64 heapDataStart)) (← cmp .uge base old)
     endBrCond (← alu .and64 sane room) grow [] fail []
     enterBlock grow
-    let first ← load64 0 z offFirst
-    store64 0 z (← sel first first base) offFirst
-    store64 0 z stop offBumpPtr
+    let observed ← cas 0 z old stop offBumpPtr
+    endBrCond (← cmp .eq observed old) acquired [] bump []
+    enterBlock acquired
+    let _ ← cas 0 z z (← constI64 32768) offFirst
     endRet base
     enterBlock fail
     endRet z
@@ -435,7 +300,9 @@ def poolSpanFunc : SinterFunc :=
     let z ← constI64 0
     store64 0 s z offShift
     store64 0 s z offSummary
-    endBr search [← constI64 offFreeSegPool.toUInt64,z]
+    let tmp ← aluI .add64 (← localRow z) offDetached
+    store64 0 tmp (← fetch .xchg64 0 z z offFreeSegPool)
+    endBr search [tmp,z]
     enterBlock search
     obs 131
     let link := search.params[0]!
@@ -463,6 +330,36 @@ def poolSpanFunc : SinterFunc :=
     store64 0 base (← load64 0 next offNext) offNext
     endBr done []
     enterBlock done
+    endRet (← callI64 procReturnPoolIdx [tmp])
+
+open AllocBuildM in
+/-- Return a detached extent chain with one release CAS. A concurrent
+    push can concatenate sorted runs. First-fit scans the entire chain.
+    No thread dereferences the observed shared head before detaching. -/
+def returnPoolFunc : SinterFunc :=
+  buildProc "mach_incin_return_pool" 1 do
+    let entry ← reserveBlock [.i64]
+    let loop ← reserveBlock [.i64]
+    let push ← reserveBlock
+    let done ← reserveBlock
+    enterBlock entry
+    let tmp := entry.params[0]!
+    let z ← constI64 0
+    let first ← load64 0 tmp
+    store64 0 tmp z
+    endBrCond first loop [first] done []
+    enterBlock loop
+    obs 159
+    let tail := loop.params[0]!
+    let next ← load64 0 tail offNext
+    endBrCond next loop [next] push []
+    enterBlock push
+    obs 160
+    let head ← acquire 0 z offFreeSegPool
+    store64 0 tail head offNext
+    let old ← cas 0 z head first offFreeSegPool
+    endBrCond (← cmp .eq old head) done [] push []
+    enterBlock done
     endRet z
 
 open AllocBuildM in
@@ -474,6 +371,7 @@ def allocObjFunc : SinterFunc :=
   buildProc "mach_alloc_obj" 2 do
     let entry ← reserveBlock [.i64,.i64]
     let route ← reserveBlock
+    let collect ← reserveBlock
     let grow ← reserveBlock
     let compact ← reserveBlock
     let normalHeap ← reserveBlock
@@ -481,6 +379,8 @@ def allocObjFunc : SinterFunc :=
     let pressure ← reserveBlock
     let init ← reserveBlock [.i64]
     let publish ← reserveBlock
+    let compactPublish ← reserveBlock
+    let linkFresh ← reserveBlock
     let active ← reserveBlock [.i64]
     let refill ← reserveBlock
     let claim ← reserveBlock
@@ -505,15 +405,22 @@ def allocObjFunc : SinterFunc :=
     let normal ← alu .sub64 (← constI64 67) (← alu .clz64 positive positive)
     let six ← constI64 6
     let shift ← sel (← alu .and64 small (← cmp .ult normal six)) six normal
-    let head ← classHead shift
+    let owner ← domain z
+    let localBase ← row owner
+    let head ← classHead shift localBase
     let first ← load64 heapViewId head
-    endBrCond first active [first] grow []
+    endBrCond first active [first] collect []
+
+    enterBlock collect
+    let _ ← callI64 procDrainRemoteIdx [owner]
+    let found ← load64 0 head
+    endBrCond found active [found] grow []
 
     enterBlock grow
     endBrCond small compact [] normalHeap []
 
     enterBlock compact
-    let bump ← load64 0 z offBumpPtr
+    let bump ← acquire 0 z offBumpPtr
     let stopSmall ← sel (← cmp .ult len (← constI64 32768)) len (← constI64 32768)
     let smallBase ← constI64 256
     let recycledSmall ← load64 0 z offFreeSegPool
@@ -558,7 +465,7 @@ def allocObjFunc : SinterFunc :=
 
     enterBlock publish
     let words ← aluI .lshr64 (← aluI .add64 cap 63) 6
-    store64 heapViewId fresh (← alu .and64 (← alu .shl64 ones words) (← constI64 fullSummary)) offSummary
+    setSummary fresh (← alu .and64 (← alu .shl64 ones words) (← constI64 fullSummary))
     store64 heapViewId fresh z offCursor
     store64 heapViewId fresh shift offShift
     store64 heapViewId fresh z offPhase
@@ -567,9 +474,15 @@ def allocObjFunc : SinterFunc :=
     store64 heapViewId fresh z offNext
     store64 0 fresh cap offCapacity
     store64 0 fresh (← alu .sub64 stop fresh) offSpan
-    store64 0 z (← sel small stop (← load64 0 z offBumpPtr)) offBumpPtr
-    store64 0 z (← sel small fresh (← load64 0 z offFirst)) offFirst
-    store64 0 z (← sel small z (← load64 0 z offFreeSegPool)) offFreeSegPool
+    store64 0 fresh owner offOwnerDomain
+    store64 0 fresh z offXthreadFree
+    endBrCond small compactPublish [] linkFresh []
+    enterBlock compactPublish
+    store64 0 z stop offBumpPtr
+    store64 0 z fresh offFirst
+    store64 0 z z offFreeSegPool
+    endBr linkFresh []
+    enterBlock linkFresh
     store64 heapViewId head fresh
     endBr active [fresh]
 
@@ -577,11 +490,12 @@ def allocObjFunc : SinterFunc :=
     let seg := active.params[0]!
     let remaining ← load64 heapViewId seg offLease
     let cursor ← load64 heapViewId seg offCursor
-    let summary ← load64 heapViewId seg offSummary
     endBrCond remaining pop [remaining,cursor] refill []
 
     enterBlock refill
-    let available ← alu .xor64 summary (← constI64 fullSummary)
+    let _ ← callI64 procDrainRemoteIdx [owner]
+    let summary ← load64 heapViewId seg offSummary
+    let available ← load64 heapViewId seg offNonFullSummary
     let word ← alu .ctz64 available available
     let wordPtr ← alu .add64 seg (← aluI .shl64 word 3)
     let free ← alu .xor64 (← load64 heapViewId wordPtr) ones
@@ -594,7 +508,7 @@ def allocObjFunc : SinterFunc :=
     -- Ownership pins new slots. Promotion must enqueue their edges even
     -- when the lease predates this cycle. Never blacken unscanned slots.
     let newSummary ← alu .or64 summary (← alu .shl64 one word)
-    store64 heapViewId seg newSummary offSummary
+    setSummary seg newSummary
     let baseSlot ← aluI .shl64 word 6
     store64 heapViewId seg baseSlot offCursor
     endBr pop [free,baseSlot]
@@ -616,8 +530,8 @@ def allocObjFunc : SinterFunc :=
 
     enterBlock install
     let out := install.params[0]!
-    let oldCnt ← load64 heapViewId z offAllocCount
-    store64 heapViewId z (← aluI .add64 oldCnt 1) offAllocCount
+    let oldCnt ← load64 heapViewId localBase offAllocCount
+    store64 heapViewId localBase (← aluI .add64 oldCnt 1) offAllocCount
     let tagSh ← aluI .shl64 (← aluI .and64 tag 65535) 32
     store64 heapViewId out (← alu .or64 (← alu .or64 one tagSh) (← aluI .shl64 layout 48))
     endRet out
@@ -683,13 +597,14 @@ def dropLazyFunc : SinterFunc :=
     store64 heapViewId val (← aluI .sub64 hdr 1)
     endRet z
     enterBlock last
-    let head ← load64 heapViewId z offWorkHead
+    let base ← localRow z
+    let head ← load64 heapViewId base offWorkHead
     let cap ← aluI .lshr64 (← viewSize worklistViewId) 3
-    endBrCond (← cmp .ult head cap) push [] fail []
+    endBrCond (← cmp .ult (← aluI .add64 head 1) cap) push [] fail []
     enterBlock push
     store64 heapViewId val (← aluI .sub64 hdr 1)
-    store64 worklistViewId (← aluI .shl64 head 3) val
-    store64 heapViewId z (← aluI .add64 head 1) offWorkHead
+    store64 worklistViewId (← aluI .shl64 head 3) val 8
+    store64 heapViewId base (← aluI .add64 head 1) offWorkHead
     endRet one
     enterBlock fail
     endTrap 12
@@ -700,7 +615,7 @@ open AllocBuildM in
     header again after the call, including for the shared decrement. -/
 private def refreshedHeader (ptr zero one : VReg) (drain ready : BlkHandle) : AllocBuildM VReg := do
   let shared ← cmp .ugt (← load64 heapViewId ptr) one true
-  let work ← cmp .ne (← load64 heapViewId zero offWorkHead) zero
+  let work ← cmp .ne (← load64 heapViewId (← localRow zero) offWorkHead) zero
   endBrCond (← alu .and64 shared work) drain [] ready []
   enterBlock drain
   let _ ← callI64 procDrainDropsIdx [← constI64 64]
@@ -784,9 +699,10 @@ def resetObjFunc : SinterFunc :=
     endBr bLoopHdr [nextIdx, nf]
 
     enterBlock bFinish
-    let oldReuse ← load64 heapViewId cZero offReuseCount
+    let base ← localRow cZero
+    let oldReuse ← load64 heapViewId base offReuseCount
     let newReuse ← aluI .add64 oldReuse 1
-    store64 heapViewId cZero newReuse offReuseCount
+    store64 heapViewId base newReuse offReuseCount
     endRet scrut
 
     enterBlock bRetZero
@@ -846,8 +762,8 @@ open AllocBuildM in
 /-- Release a detached shell or a uniquely consumed closure. Clearing an
     active word flushes its unused reservations in the same three stores.
     Traced cells have no ownership bit and cannot enter the free path. -/
-def freeShellFunc : SinterFunc :=
-  buildProc "mach_free_shell" 1 do
+def localFreeShellFunc : SinterFunc :=
+  buildProc "mach_incin_local_free" 1 do
     let entry ← reserveBlock [.i64]
     let inspect ← reserveBlock
     let release ← reserveBlock
@@ -887,14 +803,89 @@ def freeShellFunc : SinterFunc :=
     let keep ← negateBits remove
     clearBits addr keep 0
     clearBits addr keep offOwned
-    clearBits addr keep offMarks
+    let _ ← fetch .and64 0 addr keep offMarks
     store64 heapViewId seg (← sel same z remaining) offLease
-    clearBits seg (← negateBits (← alu .shl64 one word)) offSummary
+    reopenWord seg (← negateBits (← alu .shl64 one word))
     endBrCond (← retired summary remaining) link [] done []
 
     enterBlock link
     relink seg
     endBr done []
+    enterBlock done
+    endRet z
+
+open AllocBuildM in
+/-- Only the owner edits its allocation map. The last remote reference
+    has already dropped the children, so its first payload word is free
+    for the link. Only an empty-to-nonempty push schedules the segment. -/
+def freeShellFunc : SinterFunc :=
+  buildProc "mach_free_shell" 1 do
+    let entry ← reserveBlock [.i64]
+    let inspect ← reserveBlock
+    let localFree ← reserveBlock
+    let retry ← reserveBlock
+    let next ← reserveBlock
+    let notify ← reserveBlock
+    let done ← reserveBlock
+    enterBlock entry
+    let ptr := entry.params[0]!
+    let z ← constI64 0
+    let skip ← alu .or64 (← cmp .ult ptr (← constI64 heapDataStart)) (← aluI .and64 ptr 1)
+    endBrCond skip done [] inspect []
+    enterBlock inspect
+    let seg ← segmentOf ptr
+    let owner ← load64 0 seg offOwnerDomain
+    let target ← row owner
+    endBrCond (← cmp .eq owner (← domain z)) localFree [] retry []
+    enterBlock localFree
+    endRet (← callI64 procLocalFreeIdx [ptr])
+    enterBlock retry
+    obs 153
+    let head ← acquire 0 seg offXthreadFree
+    store64 0 ptr head 8
+    let old ← cas 0 seg head ptr offXthreadFree
+    endBrCond (← cmp .eq old head) next [] retry []
+    enterBlock next
+    endBrCond head done [] notify []
+    enterBlock notify
+    obs 154
+    let ready ← acquire 0 target offRemote
+    store64 0 seg ready offNotifyNext
+    let seen ← cas 0 target ready seg offRemote
+    endBrCond (← cmp .eq ready seen) done [] notify []
+    enterBlock done
+    endRet z
+
+open AllocBuildM in
+/-- Batch detach avoids reading a potentially recycled next pointer in
+    a Treiber pop. Read the notification link before opening a new batch. -/
+def drainRemoteFunc : SinterFunc :=
+  buildProc "mach_incin_drain_remote" 1 do
+    let entry ← reserveBlock [.i64]
+    let loop ← reserveBlock [.i64]
+    let take ← reserveBlock
+    let batch ← reserveBlock [.i64]
+    let release ← reserveBlock
+    let done ← reserveBlock
+    enterBlock entry
+    let z ← constI64 0
+    let base ← row entry.params[0]!
+    endBr loop [← fetch .xchg64 0 base z offRemote]
+    enterBlock loop
+    obs 155
+    let seg := loop.params[0]!
+    endBrCond seg take [] done []
+    enterBlock take
+    let next ← load64 0 seg offNotifyNext
+    endBr batch [← fetch .xchg64 0 seg z offXthreadFree]
+    enterBlock batch
+    obs 156
+    let ptr := batch.params[0]!
+    endBrCond ptr release [] loop [next]
+    enterBlock release
+    let more ← load64 0 ptr 8
+    let _ ← callI64 procLocalFreeIdx [ptr]
+    endBr batch [more]
     enterBlock done
     endRet z
 
@@ -926,16 +917,17 @@ private def buildDrain (bound : VReg → AllocBuildM VReg) : SinterFunc :=
     let steps := bOuterHdr.params[0]!
     obs 60
     let underCap ← cmp .ult steps maxSteps
-    let workHead ← load64 heapViewId cZero offWorkHead
+    let baseRow ← localRow cZero
+    let workHead ← load64 heapViewId baseRow offWorkHead
     let hasWork  ← cmp .ugt workHead cZero
     let cont     ← alu .and64 underCap hasWork
     endBrCond cont bPopNode [] bDone []
 
     enterBlock bPopNode
     let newHead ← aluI .sub64 workHead 1
-    store64 heapViewId cZero newHead offWorkHead
+    store64 heapViewId baseRow newHead offWorkHead
     let wOff    ← aluI .shl64 newHead 3
-    let ptr     ← load64 worklistViewId wOff 0
+    let ptr     ← load64 worklistViewId wOff 8
     let hdr     ← load64 heapViewId ptr 0
     let fixed ← bound hdr
     -- Only the reserved dynamic header can read a length from the payload.
@@ -965,9 +957,9 @@ private def buildDrain (bound : VReg → AllocBuildM VReg) : SinterFunc :=
 
     enterBlock bRecycle
     let _       ← callI64 procFreeShellIdx [ptr]
-    let oldDrp  ← load64 heapViewId cZero offDropSteps
+    let oldDrp  ← load64 heapViewId baseRow offDropSteps
     let newDrp  ← aluI .add64 oldDrp 1
-    store64 heapViewId cZero newDrp offDropSteps
+    store64 heapViewId baseRow newDrp offDropSteps
     let steps1  ← aluI .add64 steps 1
     endBr bOuterHdr [steps1]
 
@@ -986,6 +978,7 @@ def promoteSharedRc0Func : SinterFunc :=
   buildProc "mach_promote_shared_rc0" 1 do
     let entry ← reserveBlock [.i64]
     let inspect ← reserveBlock
+    let ownerCheck ← reserveBlock
     let owned ← reserveBlock
     let goScan ← reserveBlock
     let dynArr ← reserveBlock
@@ -1004,10 +997,11 @@ def promoteSharedRc0Func : SinterFunc :=
 
     enterBlock inspect
     let hdr ← load64 heapViewId ptr
-    endBrCond (← cmp .eq hdr z true) done [] owned []
-
-    enterBlock owned
+    endBrCond (← cmp .eq hdr z true) done [] ownerCheck []
+    enterBlock ownerCheck
     let seg ← segmentOf ptr
+    endBrCond (← cmp .eq (← load64 0 seg offOwnerDomain) (← domain z)) owned [] done []
+    enterBlock owned
     let slot ← slotOf seg ptr
     let addr ← wordAddr seg slot
     let bit ← alu .shl64 (← constI64 1) slot
@@ -1062,9 +1056,9 @@ private def flushLease (seg z : VReg) : AllocBuildM Unit := do
   let keep ← negateBits remaining
   clearBits addr keep 0
   clearBits addr keep offOwned
-  clearBits addr keep offMarks
+  let _ ← fetch .and64 0 addr keep offMarks
   let changed ← cmp .ne remaining z
-  clearBits seg (← negateBits (← alu .shl64 changed (← aluI .lshr64 slot 6))) offSummary
+  reopenWord seg (← negateBits (← alu .shl64 changed (← aluI .lshr64 slot 6)))
   store64 0 seg z offLease
 
 /-- Mask the last partial word as well as wholly reserved words. -/
@@ -1098,7 +1092,7 @@ def sweepSegmentFunc : SinterFunc :=
     let seg ← segmentOf entry.params[0]!
     let z ← constI64 0
     let shift ← load64 0 seg offShift
-    let phase ← load64 0 z offGcPhase
+    let phase ← acquire 0 z offGcPhase
     let allowed ← alu .or64 (← cmp .eq phase z) (← cmp .eq phase (← constI64 4))
     endBrCond (← alu .and64 allowed (← cmp .ne shift z)) sweep [] invalid []
     enterBlock sweep
@@ -1123,7 +1117,7 @@ def sweepSegmentFunc : SinterFunc :=
     let next ← aluI .add64 w 1
     endBrCond (← cmp .ult next (← constI64 32)) fold [next,summary,occupied] finish []
     enterBlock finish
-    store64 0 seg summary offSummary
+    setSummary seg summary
     store64 0 seg z offPhase
     endBrCond occupied live [] empty []
     enterBlock live
@@ -1133,7 +1127,7 @@ def sweepSegmentFunc : SinterFunc :=
     relink seg
     endBr done []
     enterBlock empty
-    endBrCond wasFull pool [] search [← classHead shift]
+    endBrCond wasFull pool [] search [← classHead shift (← row (← load64 0 seg offOwnerDomain))]
     enterBlock search
     obs 133
     let atLink := search.params[0]!
@@ -1152,9 +1146,11 @@ def sweepSegmentFunc : SinterFunc :=
 
 /-! ## Incremental collection
 
-The scheduler is the sole writer of heap metadata. It calls tick at
-ObservePt handoffs. Concurrent pointer writers use a private scheduler
-view (current domain at +48) and one row each of shared view 3. The 64
+Each participant calls tick at safepoints, then parks after acknowledging.
+Domain zero starts cycles, drives the gray cursor and sweeps. The final
+acknowledger owns snapshot and log merging until it releases the epoch.
+View 1 is private, views 0, 2, 3 and 4 are shared. View 2 offset 48
+remains zero with multiple domains. View 3 has one row per participant. The 64
 equal rows hold log bytes, root bytes, precise root words, then log words.
 Freeze a row's root prefix while its log is nonempty. View 4 is the
 collector's own gray stack. All lengths and cursors here are in bytes.
@@ -1167,26 +1163,32 @@ def grayView : UInt16 := 4
 namespace AllocBuildM
 
 private def logging (z : VReg) : AllocBuildM VReg := do
-  let phase ← load64 0 z offGcPhase
+  let phase ← acquire 0 z offGcPhase
   cmp .ult (← aluI .sub64 phase 1) (← constI64 3)
 
 private def isCandidate (ptr z : VReg) : AllocBuildM VReg := do
   let aligned ← cmp .eq (← aluI .and64 ptr 7) z
-  let lo ← cmp .uge ptr (← constI64 1280)
-  let hi ← cmp .ult ptr (← load64 0 z offBumpPtr)
+  -- The aligned gap on a normal heap can contain untracked immortal
+  -- constructors. Do not interpret those as compact-segment slots.
+  let compact ← cmp .ult (← load64 0 z offHeapLimit) (← constI64 65536)
+  let lo ← cmp .uge ptr (← sel compact (← constI64 1280) (← constI64 32768))
+  let hi ← cmp .ult ptr (← acquire 0 z offBumpPtr)
   alu .and64 aligned (← alu .and64 lo hi)
 
-/-- Valid pointer fields contain tagged scalars or object starts.
-    Suspended local counts are distinguished by the side map. -/
-private def sharedBit (ptr z : VReg) : AllocBuildM (VReg × VReg × VReg) := do
+-- Only live edges and roots reach the barrier. A zero RC in such a
+-- field denotes a promoted object. Deferred shells and suspended inbox
+-- packets are never valid edges. Do not sample a mutator's private maps.
+private def markOnce (ptr z : VReg) : AllocBuildM VReg := do
   let seg ← segmentOf ptr
   let i ← slotOf seg ptr
   let addr ← wordAddr seg i
-  let mask ← alu .shl64 (← constI64 1) i
-  let allocated ← alu .and64 (← load64 0 addr) mask
-  let unowned ← alu .and64 allocated (← negateBits (← load64 0 addr offOwned))
-  let shared ← sel (← cmp .eq (← load64 0 ptr) z true) unowned z
-  return (addr,mask,shared)
+  let bit ← alu .shl64 (← constI64 1) i
+  let mask ← sel (← cmp .eq (← acquire 0 ptr) z true) bit z
+  let old ← fetch .or64 0 addr mask offMarks
+  alu .and64 mask (← negateBits old)
+
+private def currentDomain (z : VReg) : AllocBuildM VReg := do
+  alu .or64 (← domain z) (← load64 schedulerViewId z 48)
 
 private def rowFor (id : VReg) : AllocBuildM (VReg × VReg) := do
   let stride ← aluI .lshr64 (← viewSize logView) 6
@@ -1211,15 +1213,15 @@ def satbLogFunc : SinterFunc :=
     enterBlock check
     endBrCond (← isCandidate p z) inspect [] done []
     enterBlock inspect
-    let (_,_,shared) ← sharedBit p z
-    endBrCond shared append [] done []
+    let white ← markOnce p z
+    endBrCond white append [] done []
     enterBlock append
-    let id ← load64 schedulerViewId z 48
+    let id ← currentDomain z
     let (row,stride) ← rowFor id
     let logBytes ← load64 logView row
     let rootBytes ← load64 logView row 8
     let space ← aluI .add64 (← alu .add64 rootBytes logBytes) 24
-    let ok ← cmp .ult id (← load64 0 z offParticipants)
+    let ok ← cmp .ult id (← acquire 0 z offParticipants)
     endBrCond (← alu .and64 ok (← cmp .ule space stride)) write [] overflow []
     enterBlock write
     let addr ← alu .add64 row (← alu .add64 rootBytes logBytes)
@@ -1245,11 +1247,11 @@ def satbWriteBarrierFunc : SinterFunc :=
     let z ← constI64 0
     endBrCond (← logging z) remember [] write []
     enterBlock remember
-    let _ ← callI64 procSatbLogIdx [← load64 0 slot]
+    let _ ← callI64 procSatbLogIdx [← acquire 0 slot]
     let _ ← callI64 procSatbLogIdx [value]
     endBr write []
     enterBlock write
-    store64 0 slot value
+    publishWord 0 slot value
     endRet value
 
 open AllocBuildM in
@@ -1266,8 +1268,7 @@ def shadeFunc : SinterFunc :=
     let z ← constI64 0
     endBrCond (← isCandidate p z) inspect [] done []
     enterBlock inspect
-    let (addr,_,shared) ← sharedBit p z
-    let white ← alu .and64 shared (← negateBits (← load64 0 addr offMarks))
+    let white ← markOnce p z
     endBrCond white push [] done []
     enterBlock push
     let top ← load64 0 z offGray
@@ -1312,7 +1313,7 @@ def markStepFunc : SinterFunc :=
     enterBlock entry
     let z ← constI64 0
     let budget := entry.params[0]!
-    let active ← cmp .eq (← load64 0 z offGcPhase) (← constI64 3)
+    let active ← cmp .eq (← acquire 0 z offGcPhase) (← constI64 3)
     endBr loop [← sel active budget z]
     enterBlock loop
     obs 140
@@ -1324,7 +1325,7 @@ def markStepFunc : SinterFunc :=
     let stop ← load64 0 z offScanEnd
     endBrCond (← cmp .ult cursor stop) field [] stack []
     enterBlock field
-    let _ ← callI64 procShadeIdx [← load64 0 cursor]
+    let _ ← callI64 procShadeIdx [← acquire 0 cursor]
     store64 0 z (← aluI .add64 cursor 8) offScan
     endBr loop [rest]
     enterBlock stack
@@ -1334,11 +1335,8 @@ def markStepFunc : SinterFunc :=
     let dec ← aluI .sub64 top 8
     store64 0 z dec offGray
     let p ← load64 grayView dec
-    let (addr,mask,shared) ← sharedBit p z
-    let marked ← load64 0 addr offMarks
-    endBrCond (← alu .and64 shared (← negateBits marked)) mark [] loop [rest]
+    endBr mark []
     enterBlock mark
-    store64 0 addr (← alu .or64 marked mask) offMarks
     scanRange p array rangeBlock
     enterBlock rangeBlock
     let base := rangeBlock.params[0]!
@@ -1364,7 +1362,7 @@ def scanOwnedFieldsFunc : SinterFunc :=
     let left := loop.params[1]!
     endBrCond left field [] done []
     enterBlock field
-    let _ ← callI64 procShadeIdx [← load64 0 cursor]
+    let _ ← callI64 procShadeIdx [← acquire 0 cursor]
     endBr loop [← aluI .add64 cursor 8,← aluI .sub64 left 1]
     enterBlock done
     endRet left
@@ -1377,6 +1375,9 @@ def scanLogFunc : SinterFunc :=
     let entry ← reserveBlock [.i64,.i64]
     let loop ← reserveBlock [.i64]
     let field ← reserveBlock
+    let root ← reserveBlock
+    let logged ← reserveBlock
+    let advance ← reserveBlock
     let done ← reserveBlock
     let invalid ← reserveBlock
     enterBlock entry
@@ -1394,7 +1395,17 @@ def scanLogFunc : SinterFunc :=
     let i := loop.params[0]!
     endBrCond (← cmp .ult i stop) field [] done []
     enterBlock field
-    let _ ← callI64 procShadeIdx [← load64 logView (← alu .add64 row i) 16]
+    let p ← load64 logView (← alu .add64 row i) 16
+    endBrCond (← cmp .ult i roots) root [] logged []
+    enterBlock root
+    let _ ← callI64 procShadeIdx [p]
+    endBr advance []
+    enterBlock logged
+    -- The SATB winner has already claimed the mark. Scan its children
+    -- even if a root has subsequently observed the same mark.
+    let _ ← callI64 procFieldsIdx [p]
+    endBr advance []
+    enterBlock advance
     endBr loop [← aluI .add64 i 8]
     enterBlock done
     store64 logView row z
@@ -1422,7 +1433,7 @@ def scanRootsFunc : SinterFunc :=
     let done ← reserveBlock
     enterBlock entry
     let z ← constI64 0
-    let stop ← load64 0 z offBumpPtr
+    let stop ← acquire 0 z offBumpPtr
     let first ← load64 0 z offFirst
     endBrCond first loop [first] rows [z]
     enterBlock loop
@@ -1460,7 +1471,7 @@ def scanRootsFunc : SinterFunc :=
     enterBlock rows
     obs 146
     let t := rows.params[0]!
-    endBrCond (← cmp .ult t (← load64 0 z offParticipants)) read [] done []
+    endBrCond (← cmp .ult t (← acquire 0 z offParticipants)) read [] done []
     enterBlock read
     let _ ← callI64 procLogsIdx [t,← constI64 1]
     endBr rows [← aluI .add64 t 1]
@@ -1481,16 +1492,21 @@ def handshakeTickFunc : SinterFunc :=
     let start ← reserveBlock
     let active ← reserveBlock
     let check ← reserveBlock
+    let vote ← reserveBlock
     let mark ← reserveBlock
+    let trace ← reserveBlock
+    let prepare ← reserveBlock
     let flush ← reserveBlock [.i64]
     let release ← reserveBlock
     let advance ← reserveBlock
     let ack ← reserveBlock
     let barrier ← reserveBlock
+    let settle ← reserveBlock [.i64]
     let snapshot ← reserveBlock
     let close ← reserveBlock
     let finalLogs ← reserveBlock [.i64]
     let cut ← reserveBlock
+    let coordinator ← reserveBlock
     let sweep ← reserveBlock
     let segment ← reserveBlock
     let reclaim ← reserveBlock
@@ -1506,8 +1522,10 @@ def handshakeTickFunc : SinterFunc :=
     let two ← constI64 2
     let three ← constI64 3
     let four ← constI64 4
-    let phase ← load64 0 z offGcPhase
-    let epoch ← load64 0 z offEpoch
+    let epoch ← acquire 0 z offEpoch
+    let phase ← acquire 0 z offGcPhase
+    let base ← row id
+    let leader ← cmp .eq id z
     let valid ← alu .and64 (← cmp .ult id count) (← cmp .ule count (← constI64 64))
     let current ← cmp .eq epoch entry.params[2]!
     endBrCond (← alu .and64 valid current) dispatch [] done []
@@ -1515,18 +1533,25 @@ def handshakeTickFunc : SinterFunc :=
     endBrCond phase active [] start []
     enterBlock start
     let fits ← cmp .uge (← viewSize logView) (← constI64 2048)
-    endBrCond fits transition [one] done []
+    endBrCond (← alu .and64 fits leader) transition [one] done []
     enterBlock active
-    endBrCond (← cmp .eq count (← load64 0 z offParticipants)) check [] done []
+    endBrCond (← cmp .eq count (← acquire 0 z offParticipants)) check [] done []
     enterBlock check
     let bit ← alu .shl64 one id
-    let acks ← load64 0 z offAck
-    endBrCond (← cmp .eq phase four) sweep [] mark []
+    endBrCond (← cmp .eq phase four) coordinator [] vote []
+    enterBlock vote
+    let seen ← load64 0 base offSeenEpoch
+    let fresh ← cmp .ne seen epoch
+    endBrCond fresh mark [] done []
     enterBlock mark
+    endBrCond (← alu .and64 leader (← cmp .eq phase three)) trace [] prepare []
+    enterBlock trace
     let _ ← callI64 procMarkIdx [entry.params[3]!]
     let pending ← alu .or64 (← load64 0 z offGray) (← cmp .ne (← load64 0 z offScan) (← load64 0 z offScanEnd))
-    let busy ← sel (← cmp .eq phase three) pending z
-    endBrCond (← alu .or64 busy (← alu .and64 acks bit)) done [] flush [← constI64 48]
+    endBrCond pending done [] prepare []
+    enterBlock prepare
+    let _ ← callI64 procDrainRemoteIdx [id]
+    endBr flush [← aluI .add64 base 48]
     enterBlock flush
     obs 151
     let head := flush.params[0]!
@@ -1537,14 +1562,23 @@ def handshakeTickFunc : SinterFunc :=
     endBr advance []
     enterBlock advance
     let h ← aluI .add64 head 8
-    endBrCond (← cmp .ult h (← constI64 120)) flush [h] ack []
+    endBrCond (← cmp .ult h (← aluI .add64 base 120)) flush [h] ack []
     enterBlock ack
+    store64 0 base epoch offSeenEpoch
+    let acks ← fetch .or64 0 z bit offAck
     let new ← alu .or64 acks bit
-    store64 0 z new offAck
     let all ← alu .lshr64 (← constI64 IncineratorGc.allOnes) (← alu .sub64 (← constI64 64) count)
     endBrCond (← cmp .eq new all) barrier [] done []
     enterBlock barrier
-    endBrCond (← cmp .eq phase one) transition [two] snapshot []
+    endBrCond (← cmp .eq phase one) transition [two] settle [z]
+    -- A remote drop may arrive after its owner parks. The closing voter
+    -- has acquired every publication and can now drain every row.
+    enterBlock settle
+    obs 157
+    let owner := settle.params[0]!
+    let _ ← callI64 procDrainRemoteIdx [owner]
+    let nextOwner ← aluI .add64 owner 1
+    endBrCond (← cmp .ult nextOwner count) settle [nextOwner] snapshot []
     enterBlock snapshot
     endBrCond (← cmp .eq phase two) close [] finalLogs [z]
     enterBlock close
@@ -1559,9 +1593,11 @@ def handshakeTickFunc : SinterFunc :=
     enterBlock cut
     store64 0 z (← load64 0 z offFirst) offSweep
     endBrCond (← load64 0 z offGray) transition [three] transition [four]
+    enterBlock coordinator
+    endBrCond leader sweep [] done []
     enterBlock sweep
     let s ← load64 0 z offSweep
-    let more ← alu .and64 (← cmp .ne s z) (← cmp .ult s (← load64 0 z offBumpPtr))
+    let more ← alu .and64 (← cmp .ne s z) (← cmp .ult s (← acquire 0 z offBumpPtr))
     endBrCond more segment [] finish []
     enterBlock segment
     store64 0 z (← alu .add64 s (← load64 0 s offSpan)) offSweep
@@ -1573,17 +1609,16 @@ def handshakeTickFunc : SinterFunc :=
     endBr transition [z]
     enterBlock transition
     let next := transition.params[0]!
-    store64 0 z count offParticipants
-    store64 0 z z offAck
-    store64 0 z (← aluI .add64 epoch 1) offEpoch
-    store64 0 z next offGcPhase
+    publishWord 0 z count offParticipants
+    publishWord 0 z z offAck
+    publishWord 0 z next offGcPhase
+    publishWord 0 z (← aluI .add64 epoch 1) offEpoch
     endRet next
     enterBlock done
     endRet phase
 
 open AllocBuildM in
-/-- A serialized scheduler owns view 2. Offset 48 identifies the current
-    domain. Each 8-byte inbox at 64 + 8*dst has capacity one. Exactly one
+/-- View 2 holds the shared scheduler mailboxes. Each 8-byte inbox at 64 + 8*dst has capacity one. Exactly one
     unique packet can move into it. Its ownership bit pins it in transit,
     with RC suspended until receipt. Empty is the nullary tagged value 1.
     On refusal a sender retains its packet. -/
@@ -1594,8 +1629,11 @@ def domainChannelTransferFunc : SinterFunc :=
     let send ← reserveBlock
     let checkUnique ← reserveBlock
     let commit ← reserveBlock
+    let rollback ← reserveBlock
+    let sent ← reserveBlock
     let recv ← reserveBlock
     let take ← reserveBlock
+    let restore ← reserveBlock
     let fail ← reserveBlock
     enterBlock entry
     let op := entry.params[0]!
@@ -1610,9 +1648,9 @@ def domainChannelTransferFunc : SinterFunc :=
     endBrCond valid inspect [] fail []
 
     enterBlock inspect
-    let current ← load64 schedulerViewId z 48
+    let current ← currentDomain z
     let idx ← aluI .shl64 dst 3
-    let pending ← load64 schedulerViewId idx 64
+    let pending ← acquire schedulerViewId idx 64
     endBrCond op recv [] send []
 
     enterBlock send
@@ -1620,7 +1658,7 @@ def domainChannelTransferFunc : SinterFunc :=
     let route ← alu .and64 (← cmp .ne src dst) (← cmp .eq pending z)
     let boxed ← alu .and64 (← cmp .uge packet (← constI64 heapDataStart))
       (← cmp .eq (← aluI .and64 packet 7) z)
-    let inHeap ← cmp .ult packet (← load64 heapViewId z offBumpPtr)
+    let inHeap ← cmp .ult packet (← acquire heapViewId z offBumpPtr)
     let allowed ← alu .and64 (← alu .and64 owner route) (← alu .and64 boxed inHeap)
     endBrCond allowed checkUnique [] fail []
 
@@ -1630,7 +1668,12 @@ def domainChannelTransferFunc : SinterFunc :=
 
     enterBlock commit
     store64 heapViewId packet (← aluI .sub64 hdr 1)
-    store64 schedulerViewId idx packet 64
+    let seen ← cas schedulerViewId idx z packet 64
+    endBrCond seen rollback [] sent []
+    enterBlock rollback
+    store64 heapViewId packet hdr
+    endBr fail []
+    enterBlock sent
     obs (EffectOp.index .chanSend).toUInt32
     endRet empty
 
@@ -1639,7 +1682,9 @@ def domainChannelTransferFunc : SinterFunc :=
     endBrCond (← alu .and64 validOp (← cmp .ne pending z)) take [] fail []
 
     enterBlock take
-    store64 schedulerViewId idx z 64
+    let pending ← fetch .xchg64 schedulerViewId idx z 64
+    endBrCond pending restore [] fail []
+    enterBlock restore
     store64 heapViewId pending (← aluI .add64 (← load64 heapViewId pending) 1)
     obs (EffectOp.index .chanRecv).toUInt32
     endRet pending
@@ -1700,7 +1745,7 @@ def arrayAllocFunc : SinterFunc :=
     let next ← aluI .add64 i 8
     endBrCond (← cmp .ult next (← constI64 256)) loop [next] publish []
     enterBlock publish
-    store64 0 s (← constI64 fullSummary) offSummary
+    setSummary s (← constI64 fullSummary)
     store64 0 s z offCursor
     store64 0 s (← constI64 13) offShift
     store64 0 s z offPhase
@@ -1709,7 +1754,11 @@ def arrayAllocFunc : SinterFunc :=
     store64 0 s (← constI64 1024) offPayload
     store64 0 s z offLease
     store64 0 s z offNext
-    store64 0 z (← aluI .add64 (← load64 0 z offAllocCount) 1) offAllocCount
+    let owner ← domain z
+    store64 0 s owner offOwnerDomain
+    store64 0 s z offXthreadFree
+    let localBase ← row owner
+    store64 0 localBase (← aluI .add64 (← load64 0 localBase offAllocCount) 1) offAllocCount
     endBr init [← aluI .add64 s 1024]
 
     enterBlock init
@@ -1787,10 +1836,16 @@ open AllocBuildM Perceus in
 def arrayPushFunc : SinterFunc :=
   buildProc "mach_array_push" 2 do
     let entry ← reserveBlock [.i64,.i64]
+    let log ← reserveBlock
+    let write ← reserveBlock
     enterBlock entry
     let dst ← callI64 ArrayLayout.prepare [entry.params[0]!, ← constI64 1]
     let n ← load64 0 dst ArrayLayout.sizeOff
+    endBrCond (← acquire 0 (← constI64 0) offGcPhase) log [] write []
+    enterBlock log
     let _ ← callI64 procSatbLogIdx [entry.params[1]!]
+    endBr write []
+    enterBlock write
     store64 0 (← alu .add64 dst (← aluI .shl64 n 3)) entry.params[1]! ArrayLayout.dataOff
     store64 0 dst (← aluI .add64 n 1) ArrayLayout.sizeOff
     endRet dst
@@ -1802,6 +1857,9 @@ def arrayUpdateFunc (swap : Bool) : SinterFunc :=
   buildProc (if swap then "mach_array_swap" else "mach_array_set") 3 do
     let entry ← reserveBlock [.i64,.i64,.i64]
     let update ← reserveBlock []
+    let slow ← reserveBlock
+    let fast ← reserveBlock
+    let finish ← reserveBlock
     let skip ← reserveBlock []
     enterBlock entry
     let a := entry.params[0]!
@@ -1815,14 +1873,21 @@ def arrayUpdateFunc (swap : Bool) : SinterFunc :=
     let dst ← callI64 ArrayLayout.prepare [a, ← constI64 0]
     let pi ← alu .add64 dst (← aluI .shl64 i 3)
     let old ← load64 0 pi ArrayLayout.dataOff
+    let pj ← if swap then do alu .add64 dst (← aluI .shl64 x 3) else pure pi
+    let other ← if swap then load64 0 pj ArrayLayout.dataOff else pure x
+    endBrCond (← acquire 0 (← constI64 0) offGcPhase) slow [] fast []
+    enterBlock slow
     if swap then
-      let pj ← alu .add64 dst (← aluI .shl64 x 3)
-      let other ← load64 0 pj ArrayLayout.dataOff
       let _ ← callI64 procBarrierIdx [← aluI .add64 pj ArrayLayout.dataOff,old]
-      let _ ← callI64 procBarrierIdx [← aluI .add64 pi ArrayLayout.dataOff,other]
       pure ()
-    else
-      let _ ← callI64 procBarrierIdx [← aluI .add64 pi ArrayLayout.dataOff,x]
+    let _ ← callI64 procBarrierIdx [← aluI .add64 pi ArrayLayout.dataOff,other]
+    endBr finish []
+    enterBlock fast
+    if swap then store64 0 pj old ArrayLayout.dataOff
+    store64 0 pi other ArrayLayout.dataOff
+    endBr finish []
+    enterBlock finish
+    if !swap then
       let _ ← callI64 procDropLazyIdx [old]
       pure ()
     endRet dst
@@ -1872,17 +1937,356 @@ def arrayGetFunc : SinterFunc :=
     enterBlock invalid
     endTrap 11
 
+namespace Packed
+open AllocBuildM Perceus
+
+private def byteAt (p i : VReg) : AllocBuildM VReg := do
+  let a ← alu .add64 p i
+  let d ← freshReg .i64
+  emit (.sliceLoad .w8 true d 0 a (← peekLiveTok) ArrayLayout.dataOff)
+  return d
+
+private def put (p i v : VReg) : AllocBuildM Unit := do
+  let a ← alu .add64 p i
+  let out ← freshReg .tok
+  emit (.sliceStore .w8 out 0 a v (← peekLiveTok) ArrayLayout.dataOff)
+  setLiveTok out
+
+private def size (a : VReg) := load64 0 a ArrayLayout.sizeOff
+private def resize (a n : VReg) := store64 0 a n ArrayLayout.sizeOff
+private def smaller (x y : VReg) : AllocBuildM VReg := do sel (← cmp .ult x y) x y
+private def larger (x y : VReg) : AllocBuildM VReg := do sel (← cmp .ugt x y) x y
+private def invoke (op : ByteOp) := callI64 op.idx
+private def tagged (v : VReg) : AllocBuildM VReg := do aluI .or64 (← aluI .shl64 v 1) 1
+
+private def proc (name : String) (op : ByteOp) (body : List VReg → AllocBuildM Unit) : SinterFunc :=
+  let arity := op.abi.2.length
+  buildProc ("mach_" ++ name) arity.toUInt8 do
+    let entry ← reserveBlock (List.replicate arity .i64)
+    enterBlock entry
+    body entry.params
+
+/-- Physical storage is rounded once, in words. Segment metadata continues
+    to use words for recycling. The object itself always counts bytes. -/
+def allocFunc := proc "bytes_alloc" .reserve fun xs => do
+  let cap := xs[0]!
+  let fail ← reserveBlock
+  let ok ← reserveBlock
+  endBrCond (← cmp .ule cap (← constI64 0x7fffffffffffffff)) ok [] fail []
+  enterBlock fail
+  endTrap 10
+  enterBlock ok
+  let words ← aluI .lshr64 (← aluI .add64 cap 7) 3
+  let out ← callI64 ArrayLayout.alloc [words]
+  store64 0 out (← constI64 (packObjHdr 1 byteArrayTag 0))
+  store64 0 out cap ArrayLayout.capOff
+  endRet out
+
+private def each (n : VReg) (body : VReg → AllocBuildM Unit) : AllocBuildM Unit := do
+  let loop ← reserveBlock [.i64]
+  let step ← reserveBlock
+  let done ← reserveBlock
+  endBr loop [← constI64 0]
+  enterBlock loop
+  obs 90
+  let i := loop.params[0]!
+  endBrCond (← cmp .ult i n) step [] done []
+  enterBlock step
+  body i
+  endBr loop [← aluI .add64 i 1]
+  enterBlock done
+
+/-- Consume one reference. Zero-count tracing roots must also be cloned.
+    Read only the initialized prefix. Its contents never own references. -/
+def prepareFunc := buildProc "mach_bytes_prepare" 2 do
+  let entry ← reserveBlock [.i64,.i64]
+  let fast ← reserveBlock
+  let clone ← reserveBlock
+  enterBlock entry
+  let a := entry.params[0]!
+  let need := entry.params[1]!
+  let cap ← load64 0 a ArrayLayout.capOff
+  let unique ← cmp .eq (← load64 0 a) (← constI64 1) true
+  let fits ← cmp .ule need cap
+  endBrCond (← alu .and64 unique fits) fast [] clone []
+  enterBlock fast
+  endRet a
+  enterBlock clone
+  let n ← size a
+  let grown ← larger need (← larger (← aluI .shl64 cap 1) (← constI64 8))
+  let out ← invoke .reserve [← sel fits cap grown]
+  resize out n
+  each n fun i => do put out i (← byteAt a i)
+  let free ← reserveBlock
+  let drop ← reserveBlock
+  endBrCond unique free [] drop []
+  enterBlock free
+  let _ ← callI64 procFreeShellIdx [a]
+  endRet out
+  enterBlock drop
+  let _ ← callI64 procDropLazyIdx [a]
+  endRet out
+
+def pushFunc := proc "bytes_push" .push fun xs => do
+  let n ← size xs[0]!
+  let stop ← aluI .add64 n 1
+  let out ← callI64 ByteOp.prepare [xs[0]!,stop]
+  put out n xs[1]!
+  resize out stop
+  endRet out
+
+def indexFunc (write : Bool) := proc (if write then "bytes_set" else "bytes_get")
+    (if write then .set else .get) fun xs => do
+  let a := xs[0]!
+  let i := xs[1]!
+  let n ← size a
+  let fail ← reserveBlock
+  let ok ← reserveBlock
+  endBrCond (← cmp .ult i n) ok [] fail []
+  enterBlock fail
+  endTrap 11
+  enterBlock ok
+  if write then
+    let out ← callI64 ByteOp.prepare [a,n]
+    put out i xs[2]!
+    endRet out
+  else endRet (← byteAt a i)
+
+def convertFunc (pack : Bool) := proc (if pack then "bytes_pack" else "bytes_unpack")
+    (if pack then .pack else .unpack) fun xs => do
+  let a := xs[0]!
+  let n ← size a
+  let out ← callI64 (if pack then ByteOp.reserve.idx else ArrayLayout.alloc) [n]
+  each n fun i => do
+    let off ← aluI .shl64 i 3
+    if pack then
+      let v ← load64 0 (← alu .add64 a off) ArrayLayout.dataOff
+      put out i (← aluI .lshr64 v 1)
+    else
+      store64 0 (← alu .add64 out off) (← tagged (← byteAt a i)) ArrayLayout.dataOff
+  resize out n
+  endRet out
+
+/-- Clamp each offset independently, as in Array.extract. For a self-copy
+    the source borrow holds another reference throughout preparation. -/
+def copyFunc := proc "bytes_copy" .copy fun xs => do
+  let dst := xs[0]!
+  let src := xs[1]!
+  let ns ← size src
+  let nd ← size dst
+  let s ← smaller ns xs[2]!
+  let d ← smaller nd xs[3]!
+  let count ← smaller xs[4]! (← alu .sub64 ns s)
+  let stop ← larger nd (← alu .add64 d count)
+  let out ← callI64 ByteOp.prepare [dst,stop]
+  each count fun i => do
+    put out (← alu .add64 d i) (← byteAt src (← alu .add64 s i))
+  resize out stop
+  endRet out
+
+def extractFunc := proc "bytes_extract" .extract fun xs => do
+  let s ← smaller xs[1]! (← size xs[0]!)
+  let stop ← smaller xs[2]! (← size xs[0]!)
+  let n ← alu .sub64 (← larger s stop) s
+  let out ← invoke .reserve [n]
+  each n fun i => do put out i (← byteAt xs[0]! (← alu .add64 s i))
+  resize out n
+  endRet out
+
+def appendFunc := proc "bytes_append" .append fun xs => do
+  endRet (← invoke .copy [xs[0]!,xs[1]!,← constI64 0,← size xs[0]!,← size xs[1]!])
+
+def equalFunc := proc "bytes_equal" .equal fun xs => do
+  let n ← size xs[0]!
+  let loop ← reserveBlock [.i64]
+  let step ← reserveBlock
+  let no ← reserveBlock
+  let yes ← reserveBlock
+  endBrCond (← cmp .eq n (← size xs[1]!)) loop [← constI64 0] no []
+  enterBlock loop
+  obs 95
+  let i := loop.params[0]!
+  endBrCond (← cmp .ult i n) step [] yes []
+  enterBlock step
+  let eq ← cmp .eq (← byteAt xs[0]! i) (← byteAt xs[1]! i)
+  endBrCond eq loop [← aluI .add64 i 1] no []
+  enterBlock no
+  endRet (← constI64 0)
+  enterBlock yes
+  endRet (← constI64 1)
+
+private def scalarValid (v : VReg) : AllocBuildM VReg := do
+  let lo ← cmp .ult v (← constI64 0xd800)
+  let hi ← cmp .uge v (← constI64 0xe000)
+  alu .and64 (← alu .or64 lo hi) (← cmp .ule v (← constI64 0x10ffff))
+
+def charFunc := proc "char_of_nat" .charOfNat fun xs => do
+  endRet (← sel (← scalarValid xs[0]!) xs[0]! (← constI64 0))
+
+def pushCharFunc := proc "string_push" .pushChar fun xs => do
+  let c := xs[1]!
+  let n ← size xs[0]!
+  let a ← cmp .ult c (← constI64 128)
+  let b ← cmp .ult c (← constI64 2048)
+  let d ← cmp .ult c (← constI64 65536)
+  let width ← sel a (← constI64 1) (← sel b (← constI64 2) (← sel d (← constI64 3) (← constI64 4)))
+  let stop ← alu .add64 n width
+  let out ← callI64 ByteOp.prepare [xs[0]!,stop]
+  let lead ← sel b (← constI64 192) (← sel d (← constI64 224) (← constI64 240))
+  let shift ← alu .mul64 (← aluI .sub64 width 1) (← constI64 6)
+  put out n (← sel a c (← alu .or64 lead (← alu .lshr64 c shift)))
+  each (← aluI .sub64 width 1) fun i => do
+    let v ← alu .lshr64 c (← alu .mul64 i (← constI64 6))
+    put out (← alu .sub64 (← aluI .sub64 stop 1) i) (← aluI .or64 (← aluI .and64 v 63) 128)
+  resize out stop
+  endRet out
+
+/-- A cons cell stores two tagged generic fields. The head in an Array
+    element slot remains live after the source list is released. -/
+def fromListFunc (chars : Bool) := proc (if chars then "string_mk" else "list_array")
+    (if chars then .ofList else .listArray) fun xs => do
+  let loop ← reserveBlock [.i64,.i64]
+  let step ← reserveBlock
+  let done ← reserveBlock
+  let start ← callI64 (if chars then ByteOp.reserve.idx else ArrayLayout.alloc) [← constI64 0]
+  endBr loop [xs[0]!,start]
+  enterBlock loop
+  obs 91
+  let node := loop.params[0]!
+  let acc := loop.params[1]!
+  endBrCond (← aluI .and64 node 1) done [] step []
+  enterBlock step
+  let hd ← load64 0 node 8
+  let next ← if chars then do invoke .pushChar [acc,← aluI .lshr64 hd 1]
+    else do callI64 ArrayLayout.push [acc,← callI64 procDupIdx [hd]]
+  endBr loop [← load64 0 node 16,next]
+  enterBlock done
+  endRet acc
+
+private def cons (hd tl : VReg) : AllocBuildM VReg := do
+  let cell ← callI64 procAllocIdx [← constI64 1,← constI64 2]
+  store64 0 cell hd 8
+  store64 0 cell tl 16
+  return cell
+
+def arrayListFunc := proc "array_list" .arrayList fun xs => do
+  let loop ← reserveBlock [.i64,.i64]
+  let step ← reserveBlock
+  let done ← reserveBlock
+  endBr loop [← size xs[0]!,← constI64 1]
+  enterBlock loop
+  obs 92
+  let i := loop.params[0]!
+  let acc := loop.params[1]!
+  endBrCond i step [] done []
+  enterBlock step
+  let prev ← aluI .sub64 i 1
+  let hd ← callI64 ArrayLayout.get [xs[0]!,prev]
+  endBr loop [prev,← cons (← callI64 procDupIdx [hd]) acc]
+  enterBlock done
+  endRet acc
+
+/-- Walk UTF-8 backwards so that constructing a list needs no reversal.
+    Reject lone or excess continuations, overlong encodings, surrogates
+    and code points outside the Unicode range. -/
+def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list"
+    else if op == .length then "string_length" else "utf8_valid") op fun xs => do
+  let loop ← reserveBlock [.i64,.i64,.i64,.i64]
+  let read ← reserveBlock
+  let cont ← reserveBlock
+  let lead ← reserveBlock
+  let accept ← reserveBlock
+  let finish ← reserveBlock
+  let fail ← reserveBlock
+  let done ← reserveBlock
+  let z ← constI64 0
+  let one ← constI64 1
+  endBr loop [← size xs[0]!,if op == .toList then one else z,z,z]
+  enterBlock loop
+  obs 93
+  let i := loop.params[0]!
+  let acc := loop.params[1]!
+  let bits := loop.params[2]!
+  let shift := loop.params[3]!
+  endBrCond i read [] finish []
+  enterBlock read
+  let prev ← aluI .sub64 i 1
+  let b ← byteAt xs[0]! prev
+  endBrCond (← cmp .eq (← aluI .and64 b 192) (← constI64 128)) cont [] lead []
+  enterBlock cont
+  let more ← alu .or64 bits (← alu .shl64 (← aluI .and64 b 63) shift)
+  endBrCond (← cmp .ult shift (← constI64 18)) loop [prev,acc,more,← aluI .add64 shift 6] fail []
+  enterBlock lead
+  let ascii ← cmp .ult b (← constI64 128)
+  let two ← cmp .ult b (← constI64 224)
+  let three ← cmp .ult b (← constI64 240)
+  let expected ← sel ascii z (← sel two (← constI64 6) (← sel three (← constI64 12) (← constI64 18)))
+  let minVal ← sel ascii z (← sel two (← constI64 128) (← sel three (← constI64 2048) (← constI64 65536)))
+  let mask ← sel ascii (← constI64 127) (← sel two (← constI64 31) (← sel three (← constI64 15) (← constI64 7)))
+  let c ← alu .or64 bits (← alu .shl64 (← alu .and64 b mask) shift)
+  let ok ← alu .and64 (← cmp .eq expected shift) (← cmp .ule b (← constI64 244))
+  let valid ← alu .and64 (← cmp .uge c minVal) (← scalarValid c)
+  endBrCond (← alu .and64 ok valid) accept [] fail []
+  enterBlock accept
+  let next ← if op == .toList then do cons (← tagged c) acc else aluI .add64 acc 1
+  endBr loop [prev,next,z,z]
+  enterBlock finish
+  endBrCond shift fail [] done []
+  enterBlock fail
+  if op == .valid then endRet z else endTrap 11
+  enterBlock done
+  endRet (if op == .valid then one else acc)
+
+def reprFunc := proc "nat_repr" .reprNat fun xs => do
+  let loop ← reserveBlock [.i64,.i64]
+  let done ← reserveBlock
+  let ten ← constI64 10
+  let tmp ← invoke .reserve [← constI64 20]
+  endBr loop [xs[0]!,← constI64 20]
+  enterBlock loop
+  obs 94
+  let n := loop.params[0]!
+  let pos ← aluI .sub64 loop.params[1]! 1
+  let q ← alu .udiv64 n ten
+  put tmp pos (← aluI .add64 (← alu .sub64 n (← alu .mul64 q ten)) 48)
+  endBrCond q loop [q,pos] done []
+  enterBlock done
+  let len ← alu .sub64 (← constI64 20) pos
+  each len fun i => do put tmp i (← byteAt tmp (← alu .add64 pos i))
+  resize tmp len
+  endRet tmp
+
+def funcs : Array SinterFunc :=
+  #[allocFunc, pushFunc, indexFunc false, indexFunc true, convertFunc true,
+    convertFunc false, copyFunc, extractFunc, appendFunc, equalFunc, charFunc,
+    pushCharFunc, fromListFunc true, decodeFunc .toList, decodeFunc .length,
+    reprFunc, decodeFunc .valid, fromListFunc false, arrayListFunc, prepareFunc]
+
+end Packed
+
 /-- Preserve both the seven core indices and the array ABI. -/
 def coreRuntimeFuncs : Array SinterFunc :=
   #[allocObjFunc, dupValFunc, dropLazyFunc, resetObjFunc, reuseOrAllocFunc,
     freeShellFunc, drainDropsFunc]
 
-def runtimeFuncs : Array SinterFunc := coreRuntimeFuncs ++
+/-- Closed allocator and collector prefix for small kernel execution witnesses. -/
+def allocatorRuntime : Array SinterFunc := coreRuntimeFuncs ++
   #[arrayAllocFunc, arrayPrepareFunc, arrayPushFunc, arrayUpdateFunc false,
     arrayUpdateFunc true, arrayReplicateFunc, arrayGetFunc, promoteSharedRc0Func,
     sweepSegmentFunc, effectPerform1ShotFunc, domainChannelTransferFunc,
     takeSpanFunc, poolSpanFunc, satbLogFunc, satbWriteBarrierFunc, shadeFunc, markStepFunc,
-    scanRootsFunc, handshakeTickFunc, scanOwnedFieldsFunc, scanLogFunc]
+    scanRootsFunc, handshakeTickFunc, scanOwnedFieldsFunc, scanLogFunc, localFreeShellFunc, drainRemoteFunc, returnPoolFunc]
+
+def runtimeFuncs : Array SinterFunc := allocatorRuntime ++ BigNat.SSA.funcs ++ Packed.funcs
+
+open AllocBuildM in
+/-- The process port is only linked in a Linux executable. Its unlinked
+    semantics reject calls, including accidental use from an interpreter. -/
+def processRuntime : Array SinterFunc := runtimeFuncs.push <|
+  buildProc "mach_process" 3 do
+    let entry ← reserveBlock [.i64,.i64,.i64]
+    enterBlock entry
+    endTrap 13
 
 def runtimeExports : List (String × Nat) :=
   runtimeFuncs.toList.zipIdx.map fun (f,i) => (f.name,i)
@@ -3414,6 +3818,40 @@ private def fastEvalSteps (fns : List FastAllocFunc) :
         | .select _ dst cond vt vf =>
           let v := if rd cond != 0 then rd vt else rd vf
           fastEvalSteps fns fuel fid bid (pc + 1) (regs.set dst.toNat v) frames arenas
+        | .atomicFence .. =>
+          fastEvalSteps fns fuel fid bid (pc+1) regs frames arenas
+        | .atomicLoad64 dst _ _ vid i _ d => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (ArenaView.atomicIndex (rd i) d &&& ar.mask).toNat
+          fastEvalSteps fns fuel fid bid (pc+1) (regs.set dst.toNat (ar.read off)) frames arenas
+        | .atomicStore64 _ _ vid i x _ d => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (ArenaView.atomicIndex (rd i) d &&& ar.mask).toNat
+          fastEvalSteps fns fuel fid bid (pc+1) regs frames (arenas.set vid.toNat (ar.write off (rd x)))
+        | .atomicRmw64 op dst _ _ vid i x _ d => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (ArenaView.atomicIndex (rd i) d &&& ar.mask).toNat
+          let old := ar.read off
+          let mem := ar.write off (op.apply old (rd x))
+          fastEvalSteps fns fuel fid bid (pc+1) (regs.set dst.toNat old) frames (arenas.set vid.toNat mem)
+        | .atomicCas64 dst _ _ vid i x y _ d => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (ArenaView.atomicIndex (rd i) d &&& ar.mask).toNat
+          let old := ar.read off
+          let mem := if old == rd x then arenas.set vid.toNat (ar.write off (rd y)) else arenas
+          fastEvalSteps fns fuel fid bid (pc+1) (regs.set dst.toNat old) frames mem
+        | .sliceLoad .w8 true dst vid idx _ disp => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (((rd idx) + disp.toUInt64) &&& ar.mask).toNat
+          let word ← listGetAt? ar.words (off / 8)
+          let b ← listGetAt? word (off % 8)
+          fastEvalSteps fns fuel fid bid (pc + 1) (regs.set dst.toNat b.toUInt64) frames arenas
+        | .sliceStore .w8 _ vid idx valR _ disp => do
+          let ar ← listGetAt? arenas vid.toNat
+          let off := (((rd idx) + disp.toUInt64) &&& ar.mask).toNat
+          let word ← listGetAt? ar.words (off / 8)
+          let ar' := { ar with words := ar.words.set (off / 8) (word.set (off % 8) (rd valR).toUInt8) }
+          fastEvalSteps fns fuel fid bid (pc + 1) regs frames (arenas.set vid.toNat ar')
         | .sliceLoad .w64 _ dst vid idx _ disp =>
           match listGetAt? arenas vid.toNat with
           | none => none
@@ -3442,6 +3880,15 @@ private def fastEvalSteps (fns : List FastAllocFunc) :
             let vals := (getA aOff aCnt).map rd
             let formals := getA tb.paramsOff tb.paramsCnt
             fastEvalSteps fns fuel fid tgt.toNat tb.startOp.toNat (fastBindRegs regs formals vals) frames arenas
+        | .brTable r off count d _ =>
+          if off.toNat + count.toNat > fn.argsWords.length then none else
+          let ts := (fn.argsWords.drop off.toNat).take count.toNat
+          let tgt := tableTarget ts d (rd r)
+          match listGetAt? fn.blocks tgt.toNat with
+          | some tb =>
+            if tb.paramsCnt != 0 then none else
+            fastEvalSteps fns fuel fid tgt.toNat tb.startOp.toNat regs frames arenas
+          | none => none
         | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
           let (tgt, aOff, aCnt) := if rd cond != 0 then (tb, tOff, tCnt) else (fb, fOff, fCnt)
           match listGetAt? fn.blocks tgt.toNat with

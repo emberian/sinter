@@ -103,6 +103,10 @@ def writeMasked (v : ArenaView) (w : MemWidth) (idx : UInt64) (disp : UInt32) (v
     | .w64 | .w128 => baWriteU64LE v.bytes off val
   { v with bytes := b' }
 
+/-- Add the displacement before masking. Arena bases must be word aligned. -/
+def atomicIndex (i : UInt64) (disp : UInt32) : UInt64 :=
+  (i + disp.toUInt64) &&& 0xfffffffffffffff8
+
 /-- One linearization point, with no intermediate state visible to another vat. -/
 def atomicOr64 (v : ArenaView) (bits : UInt64) : ArenaView :=
   v.writeMasked .w64 0 0 (v.readMasked .w64 true 0 0 ||| bits)
@@ -220,6 +224,7 @@ def evalAlu (op : AluOp) (a b : UInt64) : Option UInt64 :=
     if b32 == 0 || (a32 == 0x80000000 && b32 == 0xFFFFFFFF) then none
     else some (UInt32.ofBitVec (a32.toBitVec.srem b32.toBitVec)).toUInt64
   | .clz64    => some (evalBitClz64 a)
+  | .blsr64   => some (a &&& (a - 1))
   | .ctz64    => some (evalBitCtz64 a)
   | .popcnt64 => some (evalBitPopcnt64 a)
   | .clz32    =>
@@ -340,6 +345,20 @@ def bindParams (regs : Array UInt64) (formals : List VReg) (vals : List UInt64) 
 def bindParamsHi (numRegs : Nat) (regsHi : Array UInt64) (formals : List VReg) (valsHi : List UInt64) : Array UInt64 :=
   (formals.zip valsHi).foldl (fun acc (f, v) => wrRegHi numRegs acc f v) regsHi
 
+def tableTarget (targets : List UInt16) (fallback : UInt16) (index : UInt64) : UInt16 :=
+  targets[index.toNat]?.getD fallback
+
+theorem tableTarget_in_bounds (ts : List UInt16) (d : UInt16) (i : UInt64)
+    (h : i.toNat < ts.length) : tableTarget ts d i = ts[i.toNat] := by
+  simp [tableTarget, h]
+
+theorem tableTarget_out_of_bounds (ts : List UInt16) (d : UInt16) (i : UInt64)
+    (h : ts.length ≤ i.toNat) : tableTarget ts d i = d := by
+  simp [tableTarget, List.getElem?_eq_none h]
+
+#trjitt_verify_axioms tableTarget_in_bounds
+#trjitt_verify_axioms tableTarget_out_of_bounds
+
 /-- Single small-step transition of `SinterModule`. -/
 def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
   if hf : st.funcId.toNat < m.funcs.size then
@@ -401,6 +420,38 @@ def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
                 st.arenas[vid.toNat].writeMasked w (rdReg st.regs idx) disp (rdReg st.regs valReg)
             some (.next { st with pc := st.pc + 1, arenas := st.arenas.set! vid.toNat view' })
           else some (.trapped 2 st.arenas st.snaps)
+        | .atomicLoad64 d _ _ vid i _ off =>
+          if hv : vid.toNat < st.arenas.size then
+            let idx := ArenaView.atomicIndex (rdReg st.regs i) off
+            let old := st.arenas[vid.toNat].readMasked .w64 true idx 0
+            some (.next { st with pc := st.pc + 1, regs := wrReg st.regs d old })
+          else some (.trapped 2 st.arenas st.snaps)
+        | .atomicStore64 _ _ vid i x _ off =>
+          if hv : vid.toNat < st.arenas.size then
+            let idx := ArenaView.atomicIndex (rdReg st.regs i) off
+            let v := st.arenas[vid.toNat].writeMasked .w64 idx 0 (rdReg st.regs x)
+            some (.next { st with pc := st.pc + 1, arenas := st.arenas.set! vid.toNat v })
+          else some (.trapped 2 st.arenas st.snaps)
+        | .atomicCas64 d _ _ vid i x y _ off =>
+          if hv : vid.toNat < st.arenas.size then
+            let idx := ArenaView.atomicIndex (rdReg st.regs i) off
+            let v := st.arenas[vid.toNat]
+            let old := v.readMasked .w64 true idx 0
+            let a := if old == rdReg st.regs x then
+                st.arenas.set! vid.toNat (v.writeMasked .w64 idx 0 (rdReg st.regs y))
+              else st.arenas
+            some (.next { st with pc := st.pc + 1, regs := wrReg st.regs d old, arenas := a })
+          else some (.trapped 2 st.arenas st.snaps)
+        | .atomicRmw64 op d _ _ vid i x _ off =>
+          if hv : vid.toNat < st.arenas.size then
+            let idx := ArenaView.atomicIndex (rdReg st.regs i) off
+            let v := st.arenas[vid.toNat]
+            let old := v.readMasked .w64 true idx 0
+            let next := v.writeMasked .w64 idx 0 (op.apply old (rdReg st.regs x))
+            some (.next { st with pc := st.pc + 1, regs := wrReg st.regs d old,
+                                  arenas := st.arenas.set! vid.toNat next })
+          else some (.trapped 2 st.arenas st.snaps)
+        | .atomicFence .. => some (.next { st with pc := st.pc + 1 })
         | .atomicOr64 _ vid val _ =>
           if hv : vid.toNat < st.arenas.size then
             let v := st.arenas[vid.toNat].atomicOr64 (rdReg st.regs val)
@@ -459,6 +510,16 @@ def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
                                     regsHi := bindParamsHi st.regs.size st.regsHi formals valsHi })
             | _, _ => none
           else none
+        | .brTable r off count fallback _ =>
+          match (m.funcs[st.funcId.toNat]).getTable off count with
+          | none => none
+          | some ts =>
+            let tgt := tableTarget ts fallback (rdReg st.regs r)
+            if ht : tgt.toNat < (m.funcs[st.funcId.toNat]).blocks.size then
+              let b := (m.funcs[st.funcId.toNat]).blocks[tgt.toNat]
+              if b.paramsCnt == 0 then some (.next { st with blkId := tgt, pc := b.startOp })
+              else none
+            else none
         | .brCond cond tb tOff tCnt fb fOff fCnt _ =>
           let takeTrue := rdReg st.regs cond != 0
           let (tgt, aOff, aCnt) := if takeTrue then (tb, tOff, tCnt) else (fb, fOff, fCnt)
@@ -552,7 +613,7 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
           rw [hslot] at hstep
           dsimp only at hstep
           cases slot <;> dsimp only at hstep
-          case const64 | mov | wide | cmp | select | observePt =>
+          case const64 | mov | wide | cmp | select | observePt | atomicFence =>
             injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
           case alu | aluImm =>
             cases hEv : evalAlu _ _ _ <;> rw [hEv] at hstep
@@ -570,13 +631,22 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
               · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
               · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
             · rw [dite_eq_right hv] at hstep; nomatch hstep
-          case atomicOr64 _ vid val _ =>
+          case atomicCas64 _ _ _ vid _ _ _ _ _ =>
+            by_cases hv : vid.toNat < st.arenas.size
+            · rw [dite_eq_left hv] at hstep
+              injection hstep with h1; injection h1 with h2; subst h2
+              dsimp only
+              split
+              · exact Or.inr ⟨vid, hv, _, ArenaView.writeMasked_preserves_wf _ (hwf vid.toNat hv) _ _ _ _, rfl⟩
+              · exact Or.inl rfl
+            · rw [dite_eq_right hv] at hstep; nomatch hstep
+          case atomicOr64 _ vid val _ | atomicStore64 _ _ vid _ _ _ _ | atomicRmw64 _ _ _ _ vid _ _ _ _ =>
             by_cases hv : vid.toNat < st.arenas.size
             · rw [dite_eq_left hv] at hstep
               injection hstep with h1; injection h1 with h2; subst h2
               exact Or.inr ⟨vid, hv, _, ArenaView.writeMasked_preserves_wf _ (hwf vid.toNat hv) _ _ _ _, rfl⟩
             · rw [dite_eq_right hv] at hstep; nomatch hstep
-          case viewLen _ vid _ =>
+          case viewLen _ vid _ | atomicLoad64 _ _ _ vid _ _ _ =>
             by_cases hv : vid.toNat < st.arenas.size
             · rw [dite_eq_left hv] at hstep
               injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
@@ -615,6 +685,14 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
               · nomatch hstep
               · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
             · rw [dite_eq_right ht] at hstep; nomatch hstep
+          case brTable =>
+            split at hstep
+            · contradiction
+            · split at hstep
+              · split at hstep
+                · injection hstep with h1; injection h1 with h2; subst h2; exact Or.inl rfl
+                · contradiction
+              · contradiction
           case brCond cond tb tOff tCnt fb fOff fCnt _ =>
             cases hC : (rdReg st.regs cond != 0) <;> simp only [hC, Bool.false_eq_true, ↓reduceIte] at hstep
             · by_cases ht : fb.toNat < (m.funcs[st.funcId.toNat]).blocks.size

@@ -40,6 +40,28 @@ theorem tooth_sub_refused :
     (evalPureModule 64 sub xs == some (.scalar 7)) = true ∧
     evalAnfPrim .sub (evalAnfPrim .sub 10 4) 1 = 5 ∧ (7 : UInt64) ≠ 5 := by decide +kernel
 
+private def natFold (op : NumOp) (flip := false) : AnfModule :=
+  let args := if flip then [AnfAtom.var 3,.var 1] else [.var 1,.var 3]
+  ⟨[{ name := "sumNat", params := [(0,.owned)]
+      body := .cases 0 [.mk 0 true [] (.ret (.scalar 0)), .mk 1 false [1,2]
+        (.letVal 3 (.directCall 0 [.var 2])
+          (.letVal 4 (.runtimeCall (.numeric op) args) (.ret (.var 4))))] none }],0⟩
+
+set_option maxRecDepth 32768 in
+/-- #tooth. Do not select saturating subtraction or turn a sum that
+    exceeds the scalar interpreter's domain into a wrapped result. -/
+theorem tooth_exact_worker :
+    let m := tailModMonoid (natFold .add)
+    let rev := tailModMonoid (natFold .add true)
+    let overflow := triple 0x3fffffffffffffff 1 0
+    rev.funcs.length = 2 ∧
+    (evalPureModule 64 rev (triple 7 15 20) == some (.scalar 42)) = true ∧
+    m.funcs.length = 2 ∧
+    (evalPureModule 64 m (triple 7 15 20) == some (.scalar 42)) = true ∧
+    (evalPureModule 64 m overflow).isNone = true ∧
+    (evalPureModule 64 (natFold .add) overflow).isNone = true ∧
+    (tailModMonoid (natFold .sub)).funcs.length = 1 := by decide +kernel
+
 def countdown : AnfModule :=
   ⟨[{ name := "sumTo", params := [(0,.owned)]
       body := .ifScalar (.var 0)

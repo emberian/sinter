@@ -17,10 +17,41 @@ set_option maxHeartbeats 4000000
 namespace Sinter.Cert.Cfg
 open Sinter.Ir Sinter.Backend Compositional ZellicX86
 
+/-- Nonwrapping interval for an eight-byte machine stack slot. The arena
+    interval includes the guard tail used by unaligned masked operations. -/
+structure Isolated (slot : Addr) (v : ArenaView) : Prop where
+  wf : v.wf = true
+  stack : slot.toNat + 8 ≤ 2^64
+  arena : v.basePtr.toNat + v.bytes.size ≤ 2^64
+  apart : slot.toNat + 8 ≤ v.basePtr.toNat ∨ v.basePtr.toNat + v.bytes.size ≤ slot.toNat
+
+def maskedAddress (v : ArenaView) (x : UInt64) (disp : UInt32) : Addr :=
+  Addr.add v.basePtr.toBitVec (v.maskedOff x disp)
+
+theorem Isolated.masked {slot : Addr} {v : ArenaView} (h : Isolated slot v)
+    (x : UInt64) (disp : UInt32) (w : MemWidth) :
+    let a := maskedAddress v x disp
+    a.toNat + w.bytes ≤ 2^64 ∧
+      (slot.toNat + 8 ≤ a.toNat ∨ a.toNat + w.bytes ≤ slot.toNat) := by
+  have hv := v.maskedOff_in_bounds h.wf x disp w
+  have pos : 0 < w.bytes := by cases w <;> decide
+  have bound := h.arena
+  have sep := h.apart
+  have addr : (maskedAddress v x disp).toNat = v.basePtr.toNat + v.maskedOff x disp := by
+    simp only [maskedAddress,Addr.add,BitVec.toNat_add,BitVec.toNat_ofNat,UInt64.toNat_toBitVec]
+    omega
+  dsimp only
+  rw [addr]
+  omega
+
+#trjitt_verify_axioms Isolated.masked
+
 inductive Term where
   | var (r : VReg)
   | lit (v : UInt64)
   | bin (op : AluOp) (x y : Term)
+  | select (c t f : Term)
+  | load (mask : UInt64) (bytes : Array UInt8) (w : MemWidth) (z : Bool) (idx : Term) (disp : UInt32)
   | cmp (cc : CmpCond) (w : Bool) (x y : Term)
   deriving DecidableEq
 
@@ -30,6 +61,9 @@ def Term.val (ρ : Values) : Term → UInt64
   | .var r => ρ r
   | .lit x => x
   | .bin op x y => (evalAlu op (x.val ρ) (y.val ρ)).getD 0
+  | .load mask data w z i disp =>
+    ArenaView.readMasked ⟨0,mask,0,⟨data⟩⟩ w z (i.val ρ) disp
+  | .select c t f => if c.val ρ != 0 then t.val ρ else f.val ρ
   | .cmp cc w x y => evalCmp cc w (x.val ρ) (y.val ρ)
 
 /-- Parallel substitution. All right hand sides read the old register file. -/
@@ -53,6 +87,24 @@ theorem Models.write {ρ : Values} {σ : Subst} {regs : Array UInt64}
     exact rdRegAt_wrRegAt_self _ _ _ hd
   · rename_i hn
     exact (rdRegAt_wrRegAt_ne regs hn _).trans (h r)
+
+/-- A load freezes the bytes in the term. A subsequent store to the same
+    view therefore cannot change the meaning of a register already loaded. -/
+theorem Models.load {ρ : Values} {σ : Subst} {regs : Array UInt64}
+    (h : Models ρ σ regs) (v : ArenaView) (w : MemWidth) (z : Bool)
+    (d i : VReg) (off : UInt32) (hd : d.toNat < regs.size) :
+    Models ρ (put σ d (.load v.maskPow2Minus1 v.bytes.data w z (σ i) off))
+      (wrReg regs d (v.readMasked w z (rdReg regs i) off)) := by
+  rw [h i]
+  exact h.write d (.load v.maskPow2Minus1 v.bytes.data w z (σ i) off) hd
+
+theorem Models.store {ρ : Values} {σ : Subst} {regs : Array UInt64}
+    (h : Models ρ σ regs) (v : ArenaView) (w : MemWidth) (i r : VReg) (off : UInt32) :
+    v.writeMasked w (rdReg regs i) off (rdReg regs r) =
+      v.writeMasked w ((σ i).val ρ) off ((σ r).val ρ) := by rw [h i,h r]
+
+#trjitt_verify_axioms Models.load
+#trjitt_verify_axioms Models.store
 
 theorem Models.bind {ρ : Values} {σ : Subst} {regs : Array UInt64}
     (h : Models ρ σ regs) (fs : List VReg) (es : List Term)
@@ -100,7 +152,8 @@ def assign (fn : SinterFunc) (p : Point) (d : VReg) (e : Term) : Option Dest :=
 def sext (v : UInt32) := UInt64.ofBitVec (v.toBitVec.signExtend 64)
 
 def allowed : AluOp → Bool
-  | .add64 | .sub64 | .and64 | .or64 | .xor64 | .shl64 | .lshr64 => true
+  | .add64 | .sub64 | .and64 | .or64 | .xor64 | .shl64 | .lshr64 | .ashr64 | .mul64
+  | .add32 | .sub32 | .and32 | .or32 | .xor32 | .shl32 | .lshr32 | .ashr32 | .mul32 => true
   | _ => false
 
 def target (fn : SinterFunc) (p : Point) (taken : Bool) : SinterSlot → Option Dest
@@ -110,6 +163,7 @@ def target (fn : SinterFunc) (p : Point) (taken : Bool) : SinterSlot → Option 
     if allowed op then assign fn p d (.bin op (.var a) (.var b)) else none
   | .aluImm op d a v =>
     if allowed op then assign fn p d (.bin op (.var a) (.lit (sext v))) else none
+  | .select _ d c t f => assign fn p d (.select (.var c) (.var t) (.var f))
   | .cmp cc w d a b => assign fn p d (.cmp cc w (.var a) (.var b))
   | .observePt .. => some (.toPoint ⟨p.block,p.pc+1⟩ .var)
   | .br t o n _ => jump fn t o n
@@ -207,6 +261,10 @@ theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : Sint
   | aluImm op dst a v =>
     cases op <;> simp only [target, allowed, Bool.false_eq_true, ↓reduceIte,
       reduceCtorEq] at ht <;> first | contradiction | exact assign_sound hs _ _ st.regsHi ht
+  | select _ dst c t f =>
+    exact assign_sound hs dst (.select (.var c) (.var t) (.var f))
+      (wrRegHi st.regs.size st.regsHi dst
+        (if rdReg st.regs c != 0 then rdReg st.regsHi t else rdReg st.regsHi f)) ht
   | cmp cc w dst a b => exact assign_sound hs dst (.cmp cc w (.var a) (.var b)) st.regsHi ht
   | observePt =>
     simp only [target, Option.some.injEq] at ht
@@ -322,16 +380,67 @@ structure Node (I : Type) where
   no : List I
   yes : List I := no
 
+/-- A native instruction boundary with its actual allocation. The function
+    index disambiguates a PC in a callee from a PC in its caller. -/
+structure Site where
+  func : Nat
+  block : Nat
+  pc : Nat
+  addr : Addr
+  plan : AllocPlan
+  live : List VReg
+
 structure Graph (I : Type) where
   prologue : List I
   nodes : List (Node I)
+  sites : List Site := []
 
 def inputs (live : List (Reg × VReg)) : Bank :=
   fun r => (live.lookup r).map Term.var
 
+namespace X
+/-- Two-address x86 instructions may reuse the right operand of a
+    commutative SSA operation. Keep subtraction and shifts ordered. -/
+def swapped : Term → Option Term
+  | .bin op a b =>
+    match op with
+    | .add64 | .and64 | .or64 | .xor64 | .mul64
+    | .add32 | .and32 | .or32 | .xor32 | .mul32 => some (.bin op b a)
+    | _ => none
+  | _ => none
+
+def denotes (o : Option Term) (e : Term) : Bool :=
+  decide (o = some e) || (swapped e).any (fun e' => decide (o = some e'))
+
+theorem denotes_sound {o : Option Term} {e : Term} (ρ : Values) (h : denotes o e = true) :
+    ∃ e', o = some e' ∧ e'.val ρ = e.val ρ := by
+  simp only [denotes,Bool.or_eq_true,decide_eq_true_eq] at h
+  rcases h with rfl | h
+  · exact ⟨_,rfl,rfl⟩
+  cases he : swapped e <;> rw [he] at h <;> try contradiction
+  rename_i u
+  refine ⟨u,of_decide_eq_true h,?_⟩
+  cases e <;> try contradiction
+  rename_i op a b
+  cases op <;> try contradiction
+  all_goals
+    cases he
+    simp only [Term.val,evalAlu,Option.getD_some]
+    first | exact UInt64.add_comm .. | exact UInt64.and_comm .. | exact UInt64.or_comm .. |
+      exact UInt64.xor_comm .. | exact UInt64.mul_comm .. |
+      (apply congrArg UInt32.toUInt64
+       first
+       | exact UInt32.add_comm ..
+       | exact UInt32.and_comm ..
+       | exact UInt32.or_comm ..
+       | exact UInt32.xor_comm ..
+       | exact UInt32.mul_comm ..)
+
+end X
+
 def matchesNode (p : Point) (σ : Subst) (v : Cursor) (n : Node I) : Bool :=
   decide (p = n.pos) && v.addr == n.addr &&
-    n.live.all fun (r,x) => decide (v.bank r = some (σ x))
+    n.live.all fun (r,x) => X.denotes (v.bank r) (σ x)
 
 def passes (a : ISA I) (code : ByteArray) (g : Graph I) (v : Cursor) : Dest → Bool
   | .toPoint p σ => g.nodes.any (matchesNode p σ v)
@@ -389,7 +498,8 @@ theorem match_sound {p : Point} {σ : Subst} {v : Cursor} {n : Node I}
   unfold inputs at he
   obtain ⟨x,hx,rfl⟩ := Option.map_eq_some_iff.mp he
   have hm := h.2 (r,x) (lookup_mem hx)
-  exact (hg _ _ hm).trans (hρ x).symm
+  obtain ⟨_,heq,hval⟩ := X.denotes_sound ρ hm
+  exact (hg _ _ heq).trans (hval.trans (hρ x).symm)
 
 private theorem checkArc_sound (M : Semantics a code S) {g : Graph I} {fn : SinterFunc}
     {n : Node I} {s : S} {sl : SinterSlot} {ρ : Values}
@@ -513,4 +623,207 @@ theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
 #trjitt_verify_axioms simulate_steps
 #trjitt_verify_axioms simulate
 
+/-! ## Execution certificates for graphs with stack and arena effects
+
+A site describes a boundary before an SSA operation. At each visited site,
+check all live registers (including spill words) and every byte of each
+arena including guard tails. The SSA interpreter supplies the next site,
+including calls, returns, tail transfers and backedges. Machine steps are
+obtained exclusively by execution of the image. The path check is indexed
+by the initial state, unlike the symbolic graph check above. -/
+namespace Path
+
+structure Machine (S : Type) where
+  step : S → Option S
+  pc : S → Addr
+  read : S → AllocPlan → VReg → Option UInt64
+  slot : S → UInt16 → Addr
+  byte : S → Addr → UInt8
+  endOK : S → UInt64 → Bool
+
+def memoryOK (M : Machine S) (s : S) (ar : Array ArenaView) :=
+  ar.toList.all fun v => v.wf && v.basePtr.toNat + v.bytes.size ≤ 2^64 &&
+    (List.range v.bytes.size).all fun i =>
+      v.bytes.data[i]? == some (M.byte s (Addr.add v.basePtr.toBitVec i))
+
+theorem memoryOK_read {M : Machine S} {s : S} {ar : Array ArenaView}
+    (ok : memoryOK M s ar = true) {v : ArenaView} (hv : v ∈ ar.toList)
+    (x : UInt64) (disp : UInt32) (w : MemWidth) (i : Nat) (hi : i < w.bytes) :
+    let j := v.maskedOff x disp + i
+    v.bytes.data[j]? = some (M.byte s (Addr.add v.basePtr.toBitVec j)) := by
+  simp only [memoryOK,List.all_eq_true,Bool.and_eq_true,beq_iff_eq] at ok
+  have bound := v.maskedOff_in_bounds (ok v hv).1.1 x disp w
+  exact (ok v hv).2 _ (List.mem_range.mpr (by omega))
+
+def frameOK (M : Machine S) (s : S) (p : AllocPlan) (ar : Array ArenaView) :=
+  (List.range p.numSpills.toNat).all fun n =>
+    let a := M.slot s n.toUInt16
+    decide (a.toNat + 8 ≤ 2^64) && ar.toList.all fun v =>
+      decide (a.toNat + 8 ≤ v.basePtr.toNat ∨ v.basePtr.toNat + v.bytes.size ≤ a.toNat)
+
+theorem frameOK_isolated {M : Machine S} {s : S} {ar : Array ArenaView} {p : AllocPlan}
+    (bytes : memoryOK M s ar = true) (stack : frameOK M s p ar = true)
+    {v : ArenaView} (hv : v ∈ ar.toList) {n : Nat} (hn : n < p.numSpills.toNat) :
+    Isolated (M.slot s n.toUInt16) v := by
+  simp only [memoryOK,frameOK,List.all_eq_true,Bool.and_eq_true,decide_eq_true_eq] at bytes stack
+  have h := stack n (List.mem_range.mpr hn)
+  exact ⟨(bytes v hv).1.1,h.1,(bytes v hv).1.2,h.2 v hv⟩
+
+#trjitt_verify_axioms frameOK_isolated
+
+def seek (M : Machine S) (addr : Addr) : Nat → S → Option S
+  | 0, s => if M.pc s == addr then some s else none
+  | k+1, s => if M.pc s == addr then some s else
+      (M.step s).bind (seek M addr k)
+
+def check (M : Machine S) (g : Graph I) (m : SinterModule) (limit : Nat) :
+    Nat → ExecState → S → Bool
+  | 0, _, _ => false
+  | k+1, st, s =>
+    match g.sites.find? (fun p => p.func == st.funcId.toNat && p.block == st.blkId.toNat &&
+        p.pc == st.pc.toNat) with
+    | none => false
+    | some site =>
+      match seek M site.addr limit s with
+      | none => false
+      | some t =>
+        (site.live.all fun r => M.read t site.plan r == some (rdReg st.regs r)) &&
+        memoryOK M t st.arenas && frameOK M t site.plan st.arenas &&
+        match stepState m st with
+        | some (.next st') => check M g m limit k st' t
+        | some (.returned v ar _) =>
+          (seek M 0x100 limit t).any fun u => M.endOK u v && memoryOK M u ar
+        | _ => false
+
+def checkEntry (M : Machine S) (g : Graph I) (m : SinterModule) (limit fuel : Nat)
+    (args : List UInt64) (ar : Array ArenaView) (s : S) : Bool :=
+  if hf : m.entryFunc.toNat < m.funcs.size then
+    let fn := m.funcs[m.entryFunc.toNat]
+    if hb : 0 < fn.blocks.size then
+      let b := fn.blocks[0]
+      match fn.getArgs b.paramsOff b.paramsCnt with
+      | some fs =>
+        if fs.length == args.length then
+          memoryOK M s ar && check M g m limit fuel
+            {funcId := m.entryFunc, blkId := 0, pc := b.startOp, frames := [], snaps := [],
+             arenas := ar, regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args} s
+        else false
+      | none => false
+    else false
+  else false
+
+variable {M : Machine S} {R : S → S → Prop}
+
+/-- The same path proof works for deterministic ARM execution and for an
+    x86 state paired with its stream index. -/
+structure Steps (M : Machine S) (R : S → S → Prop) : Prop where
+  refl : ∀ s, R s s
+  trans : ∀ {s t u}, R s t → R t u → R s u
+  step : ∀ {s t}, M.step s = some t → R s t
+
+theorem Steps.seek_sound (h : Steps M R) {s t : S} {pc : Addr} {n : Nat}
+    (ok : seek M pc n s = some t) : R s t ∧ M.pc t = pc := by
+  induction n generalizing s with
+  | zero =>
+    rw [seek] at ok
+    split at ok <;> try contradiction
+    cases ok
+    exact ⟨h.refl _,beq_iff_eq.mp (by assumption)⟩
+  | succ n ih =>
+    rw [seek] at ok
+    split at ok
+    · cases ok
+      exact ⟨h.refl _,beq_iff_eq.mp (by assumption)⟩
+    obtain ⟨u,hu,hop⟩ := Option.bind_eq_some_iff.mp ok
+    obtain ⟨rt,eq⟩ := ih hop
+    exact ⟨h.trans (h.step hu) rt,eq⟩
+
+/-- One checked transfer exposes the live register relation and an isolation
+    proof for every scalar spill, even for slots currently holding dead values.
+    The remaining certificate starts at the callee or successor selected by SSA. -/
+theorem Steps.next_site (h : Steps M R) {g : Graph I} {m : SinterModule}
+    {limit k : Nat} {s : S} {st next : ExecState}
+    (ok : check M g m limit (k+1) st s = true)
+    (ev : stepState m st = some (.next next)) :
+    ∃ site ∈ g.sites, site.func = st.funcId.toNat ∧ site.block = st.blkId.toNat ∧
+      site.pc = st.pc.toNat ∧ ∃ t, R s t ∧ M.pc t = site.addr ∧
+      (∀ r ∈ site.live, M.read t site.plan r = some (rdReg st.regs r)) ∧
+      memoryOK M t st.arenas = true ∧
+      (∀ v ∈ st.arenas.toList, ∀ n < site.plan.numSpills.toNat,
+        Isolated (M.slot t n.toUInt16) v) ∧ check M g m limit k next t = true := by
+  rw [check] at ok
+  split at ok <;> try contradiction
+  rename_i site locate
+  split at ok <;> try contradiction
+  rename_i t found
+  have pos := List.find?_some locate
+  simp only [Bool.and_eq_true,beq_iff_eq] at pos
+  rw [ev] at ok
+  simp only [Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨live,mem⟩,frame⟩,tail⟩ := ok
+  obtain ⟨reach,pc⟩ := h.seek_sound found
+  refine ⟨site,List.mem_of_find?_eq_some locate,pos.1.1,pos.1.2,pos.2,t,reach,pc,?_,mem,?_,tail⟩
+  · simpa only [List.all_eq_true,beq_iff_eq] using live
+  · exact fun _ hv _ hn => frameOK_isolated mem frame hv hn
+
+#trjitt_verify_axioms Steps.next_site
+
+theorem Steps.check_sound (h : Steps M R) {g : Graph I} {m : SinterModule}
+    {limit fuel : Nat} {s : S} {st : ExecState} {v : UInt64}
+    {ar : Array ArenaView} {sn : List ObserveSnap}
+    (ok : check M g m limit fuel st s = true)
+    (ev : runSteps fuel m st = some (.returned v ar sn)) :
+    ∃ u, R s u ∧ M.pc u = 0x100 ∧ M.endOK u v = true ∧ memoryOK M u ar = true := by
+  induction fuel generalizing s st with
+  | zero => contradiction
+  | succ k ih =>
+    rw [check] at ok
+    split at ok <;> try contradiction
+    split at ok <;> try contradiction
+    rename_i t found
+    have path := (h.seek_sound found).1
+    have tail := (Bool.and_eq_true_iff.mp ok).2
+    rw [runSteps] at ev
+    cases e : stepState m st with
+    | none => rw [e] at ev; contradiction
+    | some res =>
+      rw [e] at tail ev
+      cases res with
+      | trapped => contradiction
+      | next st' =>
+        obtain ⟨u,ru,hu⟩ := ih tail ev
+        exact ⟨u,h.trans path ru,hu⟩
+      | returned =>
+        cases ev
+        simp only [Option.any_eq_true,Bool.and_eq_true] at tail
+        obtain ⟨u,hu,done⟩ := tail
+        obtain ⟨ru,pc⟩ := h.seek_sound hu
+        exact ⟨u,h.trans path ru,pc,done⟩
+
+theorem Steps.entry_sound (h : Steps M R) {g : Graph I} {m : SinterModule}
+    {limit fuel : Nat} {s : S} {args : List UInt64} {v : UInt64}
+    {initial ar : Array ArenaView} {sn : List ObserveSnap}
+    (ok : checkEntry M g m limit fuel args initial s = true)
+    (ev : evalModule fuel m args initial = some (.returned v ar sn)) :
+    ∃ u, R s u ∧ M.pc u = 0x100 ∧ M.endOK u v = true ∧ memoryOK M u ar = true := by
+  unfold checkEntry at ok
+  unfold evalModule at ev
+  split at ok <;> try contradiction
+  rename_i hf
+  rw [dite_eq_left hf] at ev
+  dsimp only at ok ev
+  split at ok <;> try contradiction
+  rename_i hb
+  rw [dite_eq_left hb] at ev
+  split at ok <;> try contradiction
+  rename_i fs argsEq
+  rw [argsEq] at ev
+  split at ok <;> try contradiction
+  rename_i len
+  simp only [len,↓reduceIte] at ev
+  exact h.check_sound (Bool.and_eq_true_iff.mp ok).2 ev
+
+#trjitt_verify_axioms Steps.entry_sound
+#trjitt_verify_axioms memoryOK_read
+end Path
 end Sinter.Cert.Cfg

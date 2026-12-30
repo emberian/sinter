@@ -278,35 +278,6 @@ theorem Agree.initial {plan : AllocPlan} {live : List VReg}
 
 def outputs (sl : SinterSlot) (live : List VReg) := slotDefs sl ++ live
 
-/-- Two-address x86 instructions may reuse the right operand of a
-    commutative SSA operation. Keep subtraction and shifts ordered. -/
-def swapped : Term → Option Term
-  | .bin op a b =>
-    match op with
-    | .add64 | .and64 | .or64 | .xor64 => some (.bin op b a)
-    | _ => none
-  | _ => none
-
-def denotes (o : Option Term) (e : Term) : Bool :=
-  decide (o = some e) || (swapped e).any (fun e' => decide (o = some e'))
-
-theorem denotes_sound {o : Option Term} {e : Term} (ρ : Values) (h : denotes o e = true) :
-    ∃ e', o = some e' ∧ e'.val ρ = e.val ρ := by
-  simp only [denotes,Bool.or_eq_true,decide_eq_true_eq] at h
-  rcases h with rfl | h
-  · exact ⟨_,rfl,rfl⟩
-  cases he : swapped e <;> rw [he] at h <;> try contradiction
-  rename_i u
-  refine ⟨u,of_decide_eq_true h,?_⟩
-  cases e <;> try contradiction
-  rename_i op a b
-  cases op <;> try contradiction
-  all_goals
-    cases he
-    simp only [Term.val,evalAlu,Option.getD_some]
-    first | exact UInt64.add_comm .. | exact UInt64.and_comm .. | exact UInt64.or_comm .. |
-      exact UInt64.xor_comm ..
-
 def validates (fn : SinterFunc) (plan : AllocPlan) (sl : SinterSlot)
     (live : List VReg) (p : Program) (σ : Subst) : Bool :=
   let ini := initial plan (slotUses fn sl ++ live)
@@ -321,7 +292,7 @@ def validates (fn : SinterFunc) (plan : AllocPlan) (sl : SinterSlot)
 def checkBodySlot (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat) (cur : Nat)
     (pos : Point) (sl : SinterSlot) (live : List VReg) (p : Program) : Bool :=
   !sl.isTerminator && (test sl).isNone && p.ok plan.numSpills &&
-  decide ((X64.emitBodySlot? fn plan offs cur sl).map (List.map UInt8.toBitVec) = some p.bytes) &&
+  decide ((bodyView (X64.emitBodySlot? fn plan offs) cur sl).map (List.map UInt8.toBitVec) = some p.bytes) &&
     match target fn pos false sl with
     | some (.toPoint _ σ) => validates fn plan sl live p σ
     | _ => false
@@ -333,7 +304,7 @@ theorem simulates_x64_body_slot {m : SinterModule} {fn : SinterFunc} {plan : All
     {offs : Array Nat} {cur : Nat} {pos : Point} {sl : SinterSlot} {live : List VReg}
     {p : Program} {st : ExecState} {bs : List UInt8}
     (cert : checkBodySlot fn plan offs cur pos sl live p = true)
-    (emit : X64.emitBodySlot? fn plan offs cur sl = some bs)
+    (emit : bodyView (X64.emitBodySlot? fn plan offs) cur sl = some bs)
     (hm : m.funcs[0]? = some fn) (hs : Here fn pos st)
     (hb : pos.block.toNat < fn.blocks.size) (hi : fn.getSlot? pos.pc.toNat = some sl)
     (f : Frame plan.numSpills s)

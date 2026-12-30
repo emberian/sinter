@@ -267,4 +267,78 @@ theorem reformat_conserves_pool (b left n right : Nat) :
 #trjitt_verify_axioms coalesce_exact
 #trjitt_verify_axioms reformat_conserves_pool
 
+
+open Sinter.Ir
+
+theorem Votes.order {rf : EventRelation} {v vs} (h : Votes rf v vs) :
+    v.order = .acqRel := by cases h <;> assumption
+
+/-- All stores sequenced before a vote reach the final voter. -/
+theorem Votes.visible {rf po : EventRelation} {last vs w v}
+    (h : Votes rf last vs) (member : v ∈ vs) (write : po w v) :
+    HappensBefore po rf w last := by
+  induction h with
+  | first e _ =>
+    obtain rfl := List.mem_singleton.mp member
+    exact .program write
+  | next prior rfEdge ord ih =>
+    rcases List.mem_cons.mp member with rfl | earlier
+    · exact .program write
+    · exact .trans (ih earlier) (.synchronize (.inr (.inl prior.order))
+        (.inr (.inl ord)) rfEdge)
+
+/-- The acquire must observe this epoch's publication, after the last
+    vote. This covers writes to private roots and logs by *any* voter. -/
+theorem epoch_happens_before {rf po : EventRelation} {last vs w v pub load use}
+    (h : Votes rf last vs) (member : v ∈ vs) (write : po w v)
+    (publish : po last pub) (rel : pub.order = .release)
+    (observed : rf pub load) (acq : load.order = .acquire) (read : po load use) :
+    HappensBefore po rf w use :=
+  .trans (h.visible member write) (.trans (.program publish)
+    (.trans (.synchronize (.inl rel) (.inl acq) observed) (.program read)))
+
+theorem channel_happens_before {rf po : EventRelation} {write send recv read}
+    (init : po write send) (publish : send.order = .acqRel)
+    (delivered : rf send recv) (consume : recv.order = .acqRel) (use : po recv read) :
+    HappensBefore po rf write read :=
+  .trans (.program init) (.trans (.synchronize (.inr (.inl publish))
+      (.inr (.inl consume)) delivered) (.program use))
+
+/-- Every permutation of racing fetch-or operations preserves all
+    previously marked bits and includes every contributed bit. -/
+theorem fetch_or_union (i : Nat) (ms : List UInt64) (x : UInt64) :
+    bit (ms.foldl (AtomicRmwOp.apply .or64) x) i = true ↔
+      bit x i = true ∨ ∃ m ∈ ms, bit m i = true := by
+  induction ms generalizing x with
+  | nil => simp
+  | cons m ms ih =>
+    have step : bit (AtomicRmwOp.apply .or64 x m) i = (bit x i || bit m i) :=
+      BitVec.getLsbD_or
+    simp only [List.foldl_cons, ih, step, Bool.or_eq_true, List.mem_cons]
+    constructor
+    · rintro ((hx | hm) | ⟨k,hk,hit⟩)
+      · exact .inl hx
+      · exact .inr ⟨m,.inl rfl,hm⟩
+      · exact .inr ⟨k,.inr hk,hit⟩
+    · rintro (hx | ⟨k,rfl | hk,hit⟩)
+      · exact .inl (.inl hx)
+      · exact .inl (.inr hit)
+      · exact .inr ⟨k,hk,hit⟩
+
+theorem mark_nonclobber (s : Segment) {i j : Nat} (hi : i < 2048) (hj : j < 2048) :
+    let t := (s.setMark i true).setMark j true
+    t.allocWords = s.allocWords ∧ t.perceusOwnedWords = s.perceusOwnedWords ∧
+    t.nonFullSummary = s.nonFullSummary ∧ t.isMarked i = true ∧ t.isMarked j = true := by
+  refine ⟨rfl,rfl,rfl,?_,?_⟩
+  · apply (test_putSlot (s.setMark i true).markSize hj true i).trans
+    split
+    · rfl
+    · exact (test_putSlot s.markSize hi true i).trans (ite_eq_left rfl)
+  · exact (test_putSlot (s.setMark i true).markSize hj true j).trans (ite_eq_left rfl)
+
+#trjitt_verify_axioms epoch_happens_before
+#trjitt_verify_axioms channel_happens_before
+#trjitt_verify_axioms fetch_or_union
+#trjitt_verify_axioms mark_nonclobber
+
 end Sinter.Runtime.IncineratorGc

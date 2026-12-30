@@ -140,7 +140,7 @@ def signature (s : WasmFuncType) : Bytes :=
 def limits (l : WasmLimits) : Bytes :=
   match l.max with
   | none => 0 :: u32 l.min
-  | some n => 1 :: (u32 l.min ++ u32 n)
+  | some n => (if l.shared then 3 else 1) :: (u32 l.min ++ u32 n)
 
 def global (g : WasmGlobal) : Bytes :=
   let v := g.init
@@ -184,6 +184,7 @@ def aluCode : AluOp → UInt8
   | .lshr32 => 0x76
   | .clz64 => 0x79
   | .ctz64 => 0x7A
+  | .blsr64 => 0xff  -- Composite operation expanded before encoding.
   | .popcnt64 => 0x7B
   | .add64 => 0x7C
   | .sub64 => 0x7D
@@ -301,7 +302,7 @@ def fpEncoding (imm : UInt32) : FpSimdOp → Option (WasmInstr × Bytes)
   | .i64FromBitsF64 => some (.fpSimdUn .i64FromBitsF64 .f64 .i64 0, [0xBD])
   | .f32FromBitsI32 => some (.fpSimdUn .f32FromBitsI32 .i32 .f32 0, [0xBE])
   | .f64FromBitsI64 => some (.fpSimdUn .f64FromBitsI64 .i64 .f64 0, [0xBF])
-  | .v128FromPair64 => none
+  | .v128FromPair64 | .f64AddRaw | .f64SubRaw | .f64MulRaw | .f64DivRaw | .f64SqrtRaw | .f64NegRaw => none
 
 def loadCode : WasmTy → MemWidth → Bool → Bytes
   | .i32, .w32, _ => [0x28] | .i64, .w64, _ => [0x29]
@@ -351,6 +352,8 @@ def instruction : WasmInstr → Bytes
   | .globalSet i => 36 :: u32 i
   | .memLoad t w z d => loadCode t w z ++ memArg d
   | .memStore t w d => storeCode t w ++ memArg d
+  | .threadFence => [0xfe,3,0]
+  | .thread64 op d => 0xfe :: op.code :: 3 :: u32 d.toNat
   | .memorySize => [63,0]
   | .i32Const v => 65 :: s32 v
   | .i64Const v => 66 :: s64 v
@@ -481,17 +484,17 @@ theorem parse_signature (s : WasmFuncType) (h : Fits s.params.length) (r : Bytes
   cases s with
   | mk ps t => cases t <;> rfl
 
-def LimitsFit (l : WasmLimits) := Fits l.min ∧ ∀ n ∈ l.max, Fits n ∧ l.min ≤ n
+def LimitsFit (l : WasmLimits) := Fits l.min ∧ (∀ n ∈ l.max, Fits n ∧ l.min ≤ n) ∧ (l.shared → l.max.isSome)
 
 theorem parse_limits (l : WasmLimits) (h : LimitsFit l) (r : Bytes) :
     parseLimits (limits l ++ r) = some (l,r) := by
   cases l with
-  | mk m mx =>
+  | mk m mx sh =>
     cases mx with
-    | none => simp [limits, parseLimits, parse_u32 _ _ h.1]
+    | none => cases sh <;> simp [limits, parseLimits, parse_u32 _ _ h.1, LimitsFit] at *
     | some n =>
-      obtain ⟨hn,hm⟩ := h.2 n rfl
-      simp only [limits, List.cons_append, List.append_assoc, parseLimits, parse_u32 _ _ h.1,
+      obtain ⟨hn,hm⟩ := h.2.1 n rfl
+      cases sh <;> simp [limits, List.cons_append, List.append_assoc, parseLimits, parse_u32 _ _ h.1,
         parse_u32 _ _ hn, hm, ↓reduceIte]
 
 def GlobalFits (g : WasmGlobal) : Prop :=

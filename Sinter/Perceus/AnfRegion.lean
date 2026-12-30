@@ -295,9 +295,8 @@ def Local (edit : AnfFunDecl → AnfExp) :=
     ∀ ts, let env := PureEnv.bindMany [] (d.params.map Prod.fst) vs
           Same (E ts env [] d.body) (E ts env [] (edit d))
 
-/-- The overflow packer uses the declaration watermark directly. When the
-    table needs packing, reserve a bank of eta formals shared by disjoint
-    lexical blocks. RC independently computes the maximum binder. -/
+/-- Reserve extra eta formals for wide functions. Disjoint lexical
+    blocks may share their names. RC independently computes the maximum binder. -/
 def edited (ds : Table) (edit : AnfFunDecl → AnfExp) :=
   let width := ds.foldl (fun n d => max n d.params.length) 0
   ds.map fun d => {d with
