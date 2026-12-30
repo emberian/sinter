@@ -18,7 +18,7 @@ private def emptyCache : Cache :=
   DecodeCache.mk (Memo.hashed {}) (Memo.hashed {})
     (Memo.hashed {}) (Memo.hashed {}) []
 
-private def takeRefs (m : Cache) : List KName × Cache :=
+private def takeRefs (m : Cache) : List ConePrune.Plan × Cache :=
   (DecodeCache.refs m, DecodeCache.mk (DecodeCache.names m)
     (DecodeCache.levels m) (DecodeCache.exprs m) (DecodeCache.strs m) [])
 
@@ -200,9 +200,9 @@ actual backing region. Use the full aligned address as a per-view memo key. -/
 private structure SplitCache where
   names : Std.HashMap UInt64 KName := {}
   levels : Std.HashMap UInt64 KLevel := {}
-  exprs : Std.HashMap UInt64 KExpr := {}
+  exprs : Std.HashMap UInt64 ConePrune.Expr := {}
   strs : Std.HashMap UInt64 String := {}
-  refs : List KName := []
+  refs : List ConePrune.Plan := []
 
 private abbrev Read := StateT SplitCache Result
 private abbrev Path := Std.HashMap UInt64 Unit
@@ -323,7 +323,7 @@ private def decodeLiteral (r : View) (p : UInt64) : Read KLit := do
   else
     throw (.unexpectedTag c.off c.hdr.tag "Literal")
 
-private def decodeExpr (r : View) (maxFuel : Nat) : Nat → Path → UInt64 → Read KExpr
+private def decodeNode (r : View) (maxFuel : Nat) : Nat → Path → UInt64 → Read ConePrune.Expr
   | 0, _, p => throw (.fuelExhausted p.toNat)
   | fuel + 1, visiting, p => do
     if let some result := (← get).exprs[p]? then return result
@@ -336,63 +336,64 @@ private def decodeExpr (r : View) (maxFuel : Nat) : Nat → Path → UInt64 → 
       match c.hdr.tag with
       | 0 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.bvar")
-        pure (.bvar (← r.readNat (← r.ctorObjPtr c 0)))
+        pure (ConePrune.atom (.bvar (← r.readNat (← r.ctorObjPtr c 0))))
       | 1 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.fvar")
-        pure (.fvar (← decodeName r maxFuel {} (← r.ctorObjPtr c 0)))
+        pure (ConePrune.atom (.fvar (← decodeName r maxFuel {} (← r.ctorObjPtr c 0))))
       | 2 =>
         throw (.unsupportedMVar c.off)
       | 3 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.sort")
-        pure (.sort (← decodeLevel r maxFuel {} (← r.ctorObjPtr c 0)))
+        pure (ConePrune.atom (.sort (← decodeLevel r maxFuel {} (← r.ctorObjPtr c 0))))
       | 4 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.const")
         let nm ← decodeName r maxFuel {} (← r.ctorObjPtr c 0)
         let us ← decodeList r (decodeLevel r maxFuel {}) maxFuel {} (← r.ctorObjPtr c 1) []
-        pure (.const nm us)
+        pure (ConePrune.atom (.const nm us))
       | 5 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.app")
-        let fn  ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 0)
-        let arg ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 1)
-        pure (.app fn arg)
+        let fn  ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 0)
+        let arg ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 1)
+        pure (ConePrune.app p fn arg)
       | 6 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.lam")
         let nm ← decodeName r maxFuel {} (← r.ctorObjPtr c 0)
-        let ty ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 1)
-        let bd ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 2)
-        pure (.lam nm ty bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 1)
+        let bd ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 2)
+        pure (ConePrune.binder p (.lam nm) ty bd)
       | 7 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.forallE")
         let nm ← decodeName r maxFuel {} (← r.ctorObjPtr c 0)
-        let ty ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 1)
-        let bd ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 2)
-        pure (.forallE nm ty bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 1)
+        let bd ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 2)
+        pure (ConePrune.binder p (.forallE nm) ty bd)
       | 8 =>
         if c.hdr.other != 4 then throw (.badCtorArity c.off c.hdr.other.toNat 4 "Expr.letE")
         let nm ← decodeName r maxFuel {} (← r.ctorObjPtr c 0)
-        let ty ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 1)
-        let vl ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 2)
-        let bd ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 3)
-        pure (.letE nm ty vl bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 1)
+        let vl ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 2)
+        let bd ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 3)
+        pure (ConePrune.binding p nm ty vl bd)
       | 9 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.lit")
-        pure (.lit (← decodeLiteral r (← r.ctorObjPtr c 0)))
+        pure (ConePrune.atom (.lit (← decodeLiteral r (← r.ctorObjPtr c 0))))
       | 10 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.mdata")
-        decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 1)
+        decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 1)
       | 11 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.proj")
         let snm ← decodeName r maxFuel {} (← r.ctorObjPtr c 0)
         let idx ← r.readNat (← r.ctorObjPtr c 1)
-        let se  ← decodeExpr r maxFuel fuel vis' (← r.ctorObjPtr c 2)
-        pure (.proj snm idx se)
+        let se  ← decodeNode r maxFuel fuel vis' (← r.ctorObjPtr c 2)
+        pure (ConePrune.projection p snm idx se)
       | otherTag => throw (.unexpectedTag c.off otherTag "Expr")
-    modify fun cache =>
-      let refs := match expr with
-        | .const n _ | .proj n .. => n :: cache.refs
-        | _ => cache.refs
-      { cache with exprs := cache.exprs.insert key expr, refs }
+    modify fun cache => { cache with exprs := cache.exprs.insert key expr }
     return expr
+
+private def decodeExpr (r : View) (maxFuel fuel : Nat) (path : Path) (p : UInt64) : Read KExpr := do
+  let e ← decodeNode r maxFuel fuel path p
+  modify fun cache => {cache with refs := e.deps :: cache.refs}
+  return e.term
 
 private def decodeConstantVal (r : View) (maxFuel : Nat) (p : UInt64) : Read Val := do
   let c ← r.readCtor p "ConstantVal"
@@ -843,7 +844,7 @@ private structure Selected where
   decls : List (Nat × Constant) := []
 
 private def demand (f : File) (p : UInt64) (s : Selected) (id : Nat) (proofBody : Bool) :
-    Result (Constant × List KName × Selected) := do
+    Result (Constant × List ConePrune.Plan × Selected) := do
   -- Drop the old structure before entering the decoder. Retaining it
   -- for a record update would keep a second reference to every memo.
   let ⟨cache, splitCache, decls⟩ := s
@@ -860,6 +861,8 @@ private structure Work where
   seen : Std.HashMap KName Unit := {}
   todo : List KName := []
   proofs : Std.HashMap KName Unit := {}
+  walk : ConePrune.Walk := {}
+  audit : ConePrune.Walk := {}
 
 private def enqueue (q : Work) (names : List KName) : Work :=
   names.foldl (init := q) fun q n =>
@@ -871,23 +874,6 @@ private def promote (q : Work) (names : List KName) : Work :=
   names.foldl (init := q) fun q n =>
     if q.proofs.contains n then q else
       { q with proofs := q.proofs.insert n (), todo := n :: q.todo.filter (· != n) }
-
-/-- The validator walks a rewrite's transitive proof cone. A theorem
-used by the witness (for example funext) must not be left as a signature
-and subsequently mistaken for a custom axiom. Shared expressions can be
-cache hits, so the decoder's *new* references alone are insufficient. -/
-private def proofDependencies (forest : OleanForest) (q : Work) (dc : Constant) : Result Work := do
-  let some (cv,v) := (match dc with
-    | .thmInfo cv v | .defnInfo cv v _ | .opaqueInfo cv v => some (cv,v)
-    | _ => none) | return q
-  let mut q := q
-  for n in exprUsedConsts cv.type ++ exprUsedConsts v do
-    if q.proofs.contains n then continue
-    let ids ← forest.lookup n
-    if ids.any (fun id => (forest.constDir.atId id).any fun slot =>
-        1 ≤ slot.ctorTag && slot.ctorTag ≤ 3) then
-      q := promote (enqueue q [n]) [n]
-  return q
 
 -- Prevent the optimizer from sinking the removal past the decoder call.
 @[noinline] private def detach (a : Array Selected) (i : Nat) : Option (Selected × Array Selected) := do
@@ -915,11 +901,17 @@ private def walk (forest : OleanForest) (compileRules : Bool) : Nat → Work →
         let some f := forest.files[i]? | throw (.invalidArray i)
         let some (s,rest) := detach selected i | throw (.invalidArray i)
         let p := row.partBase + row.constObjOff.toUInt64
-        let (dc,refs,s) ← demand f p s id.toNat (q.proofs.contains n)
+        let (dc,plans,s) ← demand f p s id.toNat (q.proofs.contains n)
         let name := DecodedConstant.name dc
         if name != n then throw (.wrongConstantName n name)
-        q := enqueue q refs
-        if q.proofs.contains n then q ← proofDependencies forest q dc
+        let mayLoad := fun n => match forest.lookup n with
+          | .ok [] => false
+          | _ => true
+        let (refs,w) := dc.references plans i (ids.length == 1) mayLoad q.walk f.externs (!extra.isEmpty)
+        q := enqueue {q with walk := w} refs
+        if q.proofs.contains n then
+          let (deps,audit) := dc.auditRefs plans i q.audit
+          q := promote (enqueue {q with audit} deps) deps
         q := enqueue q (blockMembers f.names.count dc)
         if row.ctorTag == 1 || row.ctorTag == 3 then q := enqueue q [.str n "_unsafe_rec"]
         if let some impl := n.loweringDependency? then q := enqueue q [impl]
@@ -933,9 +925,9 @@ end Cursor
 /-- Signature queries never load witnesses. The compiler requests the
 proof of a reachable rewrite and passes it to the ordinary rule verifier. -/
 def pullReachableCone (forest : OleanForest) (roots : List KName)
-    (compileRules := false) : Result DecodedCone := do
+    (compileRules := false) (fastPanic := false) : Result DecodedCone := do
   let budget := 2 * (forest.constDir.rows.size + forest.edges.size) + 1
-  let (q,selected) ← walk forest compileRules budget (enqueue {} roots) (Array.replicate forest.files.size {})
+  let (q,selected) ← walk forest compileRules budget (enqueue {walk := {fastPanic}} roots) (Array.replicate forest.files.size {})
   let mut proven : Std.HashMap KName Unit := {}
   for s in selected do
     for (_,dc) in s.decls do
@@ -957,7 +949,7 @@ def pullReachableCone (forest : OleanForest) (roots : List KName)
   return {
     kenv := {env with csimpRules := rules}, decoded := count,
     indexed := forest.constDir.rows.size, inputCount := forest.files.size,
-    operational := {erasedTheorems := ms.flatMap (·.operational.erasedTheorems)
+    operational := {fastPanic, erasedTheorems := ms.flatMap (·.operational.erasedTheorems)
                     bodies := ms.flatMap (·.operational.bodies)
                     implementedBy := ms.flatMap (·.operational.implementedBy)
                     directives := ms.flatMap (·.operational.directives)}}

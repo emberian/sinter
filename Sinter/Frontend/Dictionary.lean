@@ -297,7 +297,8 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
   let rules ← verifyAllCsimps env
   let kernel := CompileEnv.indexed env
   let index := if partialOK then kernel.overlay ops.bodies else kernel
-  let opIndex := OpLookup.indexed (if partialOK then ops else {erasedTheorems := ops.erasedTheorems})
+  let opIndex := OpLookup.indexed (if partialOK then ops else
+    {erasedTheorems := ops.erasedTheorems, fastPanic := ops.fastPanic})
   let mut view := index
   if olean then
     let prepare := Dictionary.prepare kernel

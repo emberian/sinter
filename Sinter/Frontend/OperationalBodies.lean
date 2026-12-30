@@ -18,6 +18,8 @@ structure OperationalBodies where
   directives : List RuleTag := []
   /-- Provenance of erased TheoremVal signatures. Never a rewrite witness. -/
   erasedTheorems : List KName := []
+  /-- Explicit runtime policy. Never inferred from partiality or missing bodies. -/
+  fastPanic : Bool := false
   deriving Repr
 
 end Sinter.Frontend

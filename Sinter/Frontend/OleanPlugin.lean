@@ -42,7 +42,7 @@ def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
   let forest ← match OleanForest.build bins true with
     | .ok f => pure f
     | .error e => throw (IO.userError e.describe)
-  match pullReachableCone forest roots true with
+  match pullReachableCone forest roots true opts.fastPanic with
   | .ok cone =>
     if opts.profile then
       let proofs := cone.kenv.decls.countP fun | .thm .. => true | _ => false

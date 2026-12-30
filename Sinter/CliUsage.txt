@@ -53,6 +53,7 @@ Usage:
   --full-runtime retains all runtime exports for Lean libraries and executables.
   By default libraries retain allocation, dup, drop, drain and reachable helpers.
   --verify requires the default native certificate replay for --exe (incompatible with --fast).
+  --fast-panic traps on Init panic calls and skips direct-call messages (native compile-olean).
   --fast skips independent native certificate replay for native output.
   --wasm-large-memory reserves a 256 MiB heap and three 32 MiB work views with --wasm. Unsupported forms are refused.
   --sandbox-heap keeps masked addressing for untrusted inputs.

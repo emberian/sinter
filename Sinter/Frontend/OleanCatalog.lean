@@ -12,6 +12,7 @@ structure CatalogOptions where
   enabled : Option Bool := none
   libList : Option String := none
   profile : Bool := false
+  fastPanic : Bool := false
 
 namespace OleanCatalog
 

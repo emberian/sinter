@@ -140,6 +140,8 @@ import Sinter.Foundry.ZeroAlloc
 import Sinter.Frontend.BuiltinTable
 import Sinter.Frontend.CicErasureSim
 import Sinter.Frontend.CompileEnv
+import Sinter.Frontend.ConePrune
+import Sinter.Frontend.ConePruneTest
 import Sinter.Frontend.DecisionGraph
 import Sinter.Frontend.Dictionary
 import Sinter.Frontend.ErasureChecks

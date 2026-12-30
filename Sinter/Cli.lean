@@ -199,6 +199,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest { opts with libStem := nm }
   | "--allow-partial" :: rest, opts => parseArgs rest { opts with allowPartial := true }
   | "--verify" :: rest, opts => parseArgs rest { opts with requireReplay := true }
+  | "--fast-panic" :: rest, opts =>
+    parseArgs rest {opts with catalog := {opts.catalog with fastPanic := true}}
   | "--fast" :: rest, opts => parseArgs rest { opts with fast := true }
   | ["--target"], _ => .error "missing --target value"
   | "--target" :: t :: rest, opts => do
@@ -1135,6 +1137,9 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         { rawOpts with autoEntries := true }
       else
         rawOpts
+    if opts.catalog.fastPanic && (opts.mode != "compile-olean" || opts.pluginMode || opts.wasm) then
+      IO.eprintln "sinterc: --fast-panic requires standalone native compile-olean"
+      return 2
     if opts.workers.isSome && (opts.mode != "compile-olean" || opts.wasm) then
       IO.eprintln "sinterc: --jobs requires native compile-olean"
       return 2
@@ -1253,7 +1258,7 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         if let .error err := result then IO.eprintln s!"sinterc: failed to decode input cone: {err}"
         return 1
       let decoded ← phaseTime opts "decodeOlean" start
-      let units ← if opts.noCsimp || opts.freshRuntime || opts.incremental || opts.pluginMode || opts.wasm ||
+      let units ← if opts.catalog.fastPanic || opts.noCsimp || opts.freshRuntime || opts.incremental || opts.pluginMode || opts.wasm ||
           opts.noRuntime || opts.catalog.enabled == some false then pure none else
         cone.units.mapM fun u => do
           let ref ← match store with
@@ -1289,7 +1294,7 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
                 if ev.miss.isNone then IO.eprintln s!"RULE {ev.rule.name} fired phase={ev.phase.number} in {root}"
       let prepared := if opts.pluginMode then OleanLower.prepare merged else merged
       let _ ← phaseTime opts "conePrune+OleanLower" decoded
-      runCompileKEnv prepared opts ops cone.views save
+      runCompileKEnv prepared opts ops (if opts.catalog.fastPanic then none else cone.views) save
     | "compile-machkenv" =>
       match opts.inputs with
       | [path] =>

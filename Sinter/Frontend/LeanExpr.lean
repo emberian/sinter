@@ -5,7 +5,7 @@ import Sinter.Assurance.ScalarRules
 import Sinter.Assurance.Recursors
 import Sinter.Frontend.UnitLower
 import Sinter.Frontend.KernelBinary
-import Sinter.Frontend.TypedCore
+import Sinter.Frontend.ConePrune
 import Sinter.Frontend.World
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.RecordUpdate
@@ -535,7 +535,7 @@ private def immutableValue (ids : InternTable) : KExpr → Bool
 private def specKey? (s : EraseSt) (nm : KName) (args : List (Nat × KExpr)) (fuel : Nat) :
     Option SpecKey := do
   let ids := s.units.symbols
-  guard (!ids.names.isEmpty && ids.contains nm && !s.active.any ids.contains)
+  guard (!s.operational.fastPanic && !ids.names.isEmpty && ids.contains nm && !s.active.any ids.contains)
   guard (args.all fun p => immutableValue ids p.2)
   return ⟨nm,args,fuel,s.outFuncs.size,s.nextSynth,s.arrays,s.loops,s.smallBounds,
     s.allowPartial,s.process,s.needsRuntime,s.containsPartialDefs,s.prior⟩
@@ -599,6 +599,10 @@ def resolveCsimp (nm : KName) : EraseM KName := do
     if s.operational.hasBody n then
       set { s with containsPartialDefs := true }
     return n
+
+private def coldPanic (s : EraseSt) (n : KName) : Bool :=
+  ColdPanic.available s.env n fun k =>
+    (s.csimpMap.find? k).isSome || (s.allowPartial && (s.operational.implementedBy k).isSome)
 
 def lookupCompiledFn? (nm : KName) (key : List (Nat × KExpr) := []) :
     EraseM (Option CompiledFnEntry) := do
@@ -3793,6 +3797,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let s := nm.toString
     let code := constOp s
     let process := (← get).process
+    -- A saturated cold call is terminal, including an over-application.
+    -- A partial application must still allocate an ordinary closure.
+    let fastPanic := (← get).operational.fastPanic
+    if fastPanic then
+      if let some ar := ColdPanic.arity? nm then
+        if ar ≤ args.length && coldPanic (← get) nm then
+          return ColdPanic.trap (← freshVar)
     -- Version metadata describes the Lean toolchain used to compile
     -- Sinter. Standalone programs have no Lean shared library to query.
     if process && nm == .mkStr2 "Lean" "versionString" && args.isEmpty then
@@ -4350,7 +4361,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let first := if bang then 6 else 5
           return ← lowerExprListCps fuel' locals fvars ((args.drop first).take 2) fun atoms =>
             emitArrayBuiltin args[2]! .arrayGet atoms k
-              (if bang then arrayDefault? env args[2]! args[5]! else none)
+              (if bang && !fastPanic then arrayDefault? env args[2]! args[5]! else none)
     | _ => pure ()
     -- The generated same-constructor eliminator takes a continuation
     -- for every constructor. Expose both wrappers before erasure so
@@ -4474,7 +4485,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           if isArrayNs || (prim matches .listToArray) || (prim matches .listToArrayAux) then
             let elem := args.headD (.sort .zero)
             emitArrayBuiltin elem prim atoms kFin
-              (if code == .arrayGetBang && args.length >= 4 then arrayDefault? env elem args[1]! else none)
+              (if !fastPanic && code == .arrayGetBang && args.length >= 4 then arrayDefault? env elem args[1]! else none)
           else emitBuiltinCall prim atoms kFin
     match code with
     | .natPred =>
@@ -4568,7 +4579,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- Resolve the operational target before forming the key. A worker
     -- is shared only by calls with the same closed values in the same slots.
     let mut key : List (Nat × KExpr) := []
-    if (← get).allowPartial && !args.isEmpty then
+    if (← get).allowPartial && !args.isEmpty && (ColdPanic.arity? nm).isNone then
       if let some (.defn _ us ty v none) := info.decl then
         let (fixed,t,b) := specializeValues env (← get).arrays.enabled 0 args ty v
         -- Recursive CPS code can create a different closed continuation
@@ -4939,7 +4950,13 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
     let saved ← swapLayout placeholder.layout
     -- A partially applied formatter reaches the worker via a closure,
     -- without visiting the saturated application rule.
-    let anfBody0 ← if (← get).process && nm == .mkStr2 "Int" "repr" &&
+    let panic := coldPanic (← get) nm
+    let bodyCore := if panic then
+        (ColdPanic.unformatted? nm _lps ty val).getD bodyCore
+      else bodyCore
+    let anfBody0 ← if panic && (← get).operational.fastPanic then
+      pure (ColdPanic.trap (← freshVar))
+    else if (← get).process && nm == .mkStr2 "Int" "repr" &&
         compParamVars.length == 1 then
       decimalInt (.var compParamVars[0]!)
         (fun a => pure (.ret a))

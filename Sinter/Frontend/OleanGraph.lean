@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.CompileEnv
+import Sinter.Frontend.ConePrune
 import Sinter.Frontend.KernelBinary
 import Sinter.Frontend.OleanCatalog
 
@@ -697,11 +697,10 @@ private def Path.push (p : Path) (k : Nat) : Path :=
 structure DecodeCache where
   names  : Memo KName := .tree .empty
   levels : Memo KLevel := .tree .empty
-  exprs  : Memo KExpr := .tree .empty
+  exprs  : Memo ConePrune.Expr := .tree .empty
   strs   : Memo String := .tree .empty
-  -- Collect dependencies when a DAG node is first decoded. Never walk
-  -- a shared KExpr as a tree to discover its constant references.
-  refs : List KName := []
+  -- One dependency DAG per expression root, including memo hits.
+  refs : List ConePrune.Plan := []
   deriving Inhabited
 
 /-- Iota-strict state+error monad for `.olean` DAG decoding (`0` `StateT` WHNF blowup). -/
@@ -862,7 +861,7 @@ private def decodeLiteral (r : OleanRegion) (p : UInt64) : OleanM KLit := do
   else
     throw (.unexpectedTag c.off c.hdr.tag "Literal")
 
-private def decodeExpr (r : OleanRegion) (maxFuel : Nat) : Nat → Path → UInt64 → OleanM KExpr
+private def decodeNode (r : OleanRegion) (maxFuel : Nat) : Nat → Path → UInt64 → OleanM ConePrune.Expr
   | 0, _, p => throw (.fuelExhausted p.toNat)
   | fuel + 1, visiting, p => do
     if let some result := cached? (← getCache).exprs r p then return result
@@ -875,63 +874,64 @@ private def decodeExpr (r : OleanRegion) (maxFuel : Nat) : Nat → Path → UInt
       match c.hdr.tag with
       | 0 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.bvar")
-        pure (.bvar (← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 0)))))
+        pure (ConePrune.atom (.bvar (← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 0))))))
       | 1 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.fvar")
-        pure (.fvar (← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))))
+        pure (ConePrune.atom (.fvar (← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0)))))
       | 2 =>
         throw (.unsupportedMVar c.off)
       | 3 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.sort")
-        pure (.sort (← decodeLevel r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))))
+        pure (ConePrune.atom (.sort (← decodeLevel r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0)))))
       | 4 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.const")
         let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
         let us ← decodeList r (decodeLevel r maxFuel .empty) maxFuel .empty (← liftOlean (r.ctorObjPtr c 1)) []
-        pure (.const nm us)
+        pure (ConePrune.atom (.const nm us))
       | 5 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.app")
-        let fn  ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 0))
-        let arg ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
-        pure (.app fn arg)
+        let fn  ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 0))
+        let arg ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        pure (ConePrune.app p fn arg)
       | 6 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.lam")
         let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
-        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
-        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
-        pure (.lam nm ty bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let bd ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (ConePrune.binder p (.lam nm) ty bd)
       | 7 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.forallE")
         let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
-        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
-        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
-        pure (.forallE nm ty bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let bd ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (ConePrune.binder p (.forallE nm) ty bd)
       | 8 =>
         if c.hdr.other != 4 then throw (.badCtorArity c.off c.hdr.other.toNat 4 "Expr.letE")
         let nm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
-        let ty ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
-        let vl ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
-        let bd ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 3))
-        pure (.letE nm ty vl bd)
+        let ty ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        let vl ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        let bd ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 3))
+        pure (ConePrune.binding p nm ty vl bd)
       | 9 =>
         if c.hdr.other != 1 then throw (.badCtorArity c.off c.hdr.other.toNat 1 "Expr.lit")
-        pure (.lit (← decodeLiteral r (← liftOlean (r.ctorObjPtr c 0))))
+        pure (ConePrune.atom (.lit (← decodeLiteral r (← liftOlean (r.ctorObjPtr c 0)))))
       | 10 =>
         if c.hdr.other != 2 then throw (.badCtorArity c.off c.hdr.other.toNat 2 "Expr.mdata")
-        decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
+        decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 1))
       | 11 =>
         if c.hdr.other != 3 then throw (.badCtorArity c.off c.hdr.other.toNat 3 "Expr.proj")
         let snm ← decodeName r maxFuel .empty (← liftOlean (r.ctorObjPtr c 0))
         let idx ← liftOlean (r.readNat (← liftOlean (r.ctorObjPtr c 1)))
-        let se  ← decodeExpr r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
-        pure (.proj snm idx se)
+        let se  ← decodeNode r maxFuel fuel vis' (← liftOlean (r.ctorObjPtr c 2))
+        pure (ConePrune.projection p snm idx se)
       | otherTag => throw (.unexpectedTag c.off otherTag "Expr")
-    modifyCache fun cache =>
-      let refs := match expr with
-        | .const n _ | .proj n .. => n :: cache.refs
-        | _ => cache.refs
-      { cache with exprs := cache.exprs.insert key expr, refs }
+    modifyCache fun cache => { cache with exprs := cache.exprs.insert key expr }
     return expr
+
+private def decodeExpr (r : OleanRegion) (maxFuel fuel : Nat) (path : Path) (p : UInt64) : OleanM KExpr := do
+  let e ← decodeNode r maxFuel fuel path p
+  modifyCache fun cache => {cache with refs := e.deps :: cache.refs}
+  return e.term
 
 structure DecodedConstVal where
   name        : KName
@@ -1585,6 +1585,57 @@ def blockMembers (budget : Nat) : DecodedConstant → List KName
   | .recInfo d => d.all ++ d.rules.map (·.ctor)
   | _ => []
 
+def DecodedConstant.relevance : DecodedConstant → ConePrune.Header
+  | .thmSignature .. | .thmInfo .. => {proof := true}
+  | .defnInfo d .. | .opaqueInfo d .. => ConePrune.header d.type false true
+  | .inductInfo d => ConePrune.header d.type false true
+  | .ctorInfo d => ConePrune.header d.type true
+  | .recInfo d => ConePrune.header d.type
+  | .axiomInfo d | .quotInfo d .. => ConePrune.header d.type
+
+/-- A signature is sufficient to erase a theorem application. In audit
+mode follow the complete type and value of every checked definition. -/
+def DecodedConstant.references (dc : DecodedConstant) (plans : List ConePrune.Plan)
+    (file : Nat) (unique : Bool) (mayLoad : KName → Bool) (w : ConePrune.Walk)
+    (externs : List (KName × String)) (redirected : Bool) :
+    List KName × ConePrune.Walk :=
+  let h := if unique then dc.relevance else {}
+  let cold := match dc with
+    | .defnInfo d v 1 =>
+      unique && !redirected && ColdPanic.recognized d.name d.levelParams d.type v &&
+        (externs.lookup d.name == if d.name == .mkSimple "panicCore" then
+          some "lean_panic_fn_borrowed" else none)
+    | _ => false
+  -- Only the last argument guarantees saturation. A forwarding wrapper
+  -- also needs a verified downstream implementation before closing a gate.
+  let h := if !cold then h else
+    let g := if dc.name == .mkSimple "panicCore" then ConePrune.Gate.erased
+      else if dc.name == .mkSimple "panic" then .cold (.mkSimple "panicCore")
+      else .cold (.mkSimple "panic")
+    {h with cold, mask := if w.fastPanic then h.mask.setIfInBounds (h.mask.size-1) g else h.mask}
+  let w := ConePrune.register mayLoad w dc.name h
+  -- Keep type references, and make the formatter body conditional on
+  -- the exact panic → panicCore chain. Audits always see the original.
+  let (plans,w) := match plans with
+    | v::ts =>
+      if cold && h.mask.size > 3 then
+        let panic := KName.mkSimple "panic"
+        (ts,ConePrune.visit mayLoad file v (.cold panic) {w with refs := panic :: w.refs})
+      else (plans,w)
+    | _ => (plans,w)
+  let w := match dc with
+    | .thmSignature .. | .thmInfo .. => w
+    | _ => plans.foldl (fun w p => ConePrune.visit mayLoad file p .live w) w
+  (w.refs,{w with refs := []})
+
+def DecodedConstant.auditRefs (dc : DecodedConstant) (plans : List ConePrune.Plan)
+    (file : Nat) (w : ConePrune.Walk) : List KName × ConePrune.Walk :=
+  match dc with
+  | .thmInfo .. | .defnInfo .. | .opaqueInfo .. =>
+    let w := plans.foldl (fun w p => ConePrune.audit file p w) w
+    (w.refs,{w with refs := []})
+  | _ => ([],w)
+
 private structure Demand where
   seen : Names := .small []
   todo : List KName := []
@@ -1592,6 +1643,9 @@ private structure Demand where
   -- Even a resolved, already visited project slot is a dependency if
   -- imported code names it. Such closures require an exact boundary.
   touchesProject : Bool := false
+  walk : ConePrune.Walk := {}
+  proofs : Names := .small []
+  audit : ConePrune.Walk := {}
 
 -- Charge one unit per distinct source in the index, including sources
 -- of rewrites whose declaration lives outside this set of files.
@@ -1604,35 +1658,64 @@ private def enqueue (idx : ConeIndex) (q : Demand) (names : List KName) : Demand
       { q with seen := q.seen.insert n (), todo := n :: q.todo }
     else { q with pending := n :: q.pending }
 
-private def visitCone (idx : ConeIndex) (proofs : Option Names) : Nat → Demand → Array ConeFile →
+private def promote (idx : ConeIndex) (q : Demand) (names : List KName) : Demand :=
+  names.foldl (init := q) fun q n =>
+    if q.proofs.contains n then q else
+    let q := if q.seen.contains n then {q with todo := n :: q.todo.filter (· != n)}
+      else enqueue idx q [n]
+    {q with proofs := q.proofs.insert n ()}
+
+private def visitCone (idx : ConeIndex) (witnesses : KName → List KName)
+    (mayLoad : KName → Bool) : Nat → Demand → Array ConeFile →
     Except OleanDecodeError (Demand × Array ConeFile)
-  | _, q@⟨_, [], _, _⟩, files => return (q, files)
+  | _, q@⟨_, [], _, _, _, _, _⟩, files => return (q, files)
   | 0, _, _ => throw (.fuelExhausted 0)
-  | fuel+1, ⟨seen, n :: ns, pending, backEdge⟩, files => do
-    let mut q := enqueue idx ⟨seen, ns, pending, backEdge⟩ (idx.findEdges n)
+  | fuel+1, ⟨seen, n :: ns, pending, backEdge, walk, proofs, audit⟩, files => do
+    let edges := idx.findEdges n
+    let mut q := enqueue idx ⟨seen, ns, pending, backEdge, walk, proofs, audit⟩ edges
+    q := promote idx q (witnesses n)
     let mut files := files
-    for slot in idx.findSlots n do
+    let slots := idx.findSlots n
+    for slot in slots do
       let some f := files[slot.file]? | throw (.invalidArray slot.file)
       -- Release the array's reference before updating the memo tables.
       let cache := f.cache
       let f := { f with cache := {} }
       files := files.setIfInBounds slot.file f
       let budget := f.region.bin.size / 8
-      let (dc, cache) ← if proofs.any (fun ps => !ps.contains n) then
-          Cursor.pullCursorConstant f.region budget slot.ptr cache
-        else (decodeConstantInfo f.region budget slot.ptr).run cache
+      let proof := q.proofs.contains n
+      let (dc, cache) ← if proof then (decodeConstantInfo f.region budget slot.ptr).run cache
+        else Cursor.pullCursorConstant f.region budget slot.ptr cache
       if dc.name != n then throw (.wrongConstantName n dc.name)
-      let mut refs := cache.refs
+      let owner := if idx.imported.isEmpty then none else some slot.file
+      let (refs,walk) := dc.references cache.refs slot.file (slots.length == 1) mayLoad
+        {q.walk with owner} f.externs (!edges.isEmpty)
+      q := {q with walk := {walk with resumed := [], owner := none}}
+      for (src,dep) in walk.resumed do
+        files := files.modify src fun origin => {origin with dependencies := dep :: origin.dependencies}
+        q := enqueue idx q [dep]
+      let mut refs := refs
+      if proof then
+        let (deps,audit) := dc.auditRefs cache.refs slot.file q.audit
+        q := promote idx {q with audit} deps
+        refs := deps ++ refs
       if let some impl := n.loweringDependency? then refs := refs ++ [impl]
       let extra : List KName := match dc with
         | .opaqueInfo .. | .defnInfo .. => [.str n "_unsafe_rec"]
         | _ => []
       refs := refs ++ blockMembers f.count dc ++ extra
       q := enqueue idx q refs
+      let old := if proof then f.selected.filter (·.1 != slot.ordinal) else f.selected
       files := files.setIfInBounds slot.file { f with
-        cache := {cache with refs := []}, selected := (slot.ordinal,dc) :: f.selected
+        cache := {cache with refs := []}, selected := (slot.ordinal,dc) :: old
         dependencies := refs ++ f.dependencies }
-    visitCone idx proofs fuel q files
+    visitCone idx witnesses mayLoad fuel q files
+
+private def witnessesFor (files : Array ConeFile) : KName → List KName :=
+  let t := files.foldl (init := (.small [] : Table (List KName))) fun t f =>
+    let t := f.csimps.foldl (fun t r => t.prepend r.srcConst r.proofThm) t
+    f.tags.foldl (fun t r => if r.unfoldDef then t else t.prepend r.head r.name) t
+  fun n => (t.lookup n).getD []
 
 structure ConeViews where
   kernel : CompileEnv
@@ -1709,7 +1792,8 @@ def decodeOleanCone (oleans : List ByteArray) (roots : List KName) :
     let ((f, next), cache) ← (indexModule ⟨bin, hdr, directByte, []⟩ files.size idx).run initial
     files := files.push { f with cache }
     idx := next
-  let (q, selected) ← visitCone idx none idx.budget (enqueue idx {} roots) files
+  let (q, selected) ← visitCone idx (witnessesFor files) idx.slots.contains
+    (2*idx.budget+1) (enqueue idx {} roots) files
   return finishCone q.seen selected
 
 /-- The stored Lean name hash is only a routing hint. A collision can load
@@ -1873,7 +1957,7 @@ private def combineViews (a b : ConeViews) : ConeViews :=
   ⟨union a.kernel b.kernel, union a.executable b.executable,
     ⟨fun n => a.operations.implementedBy n <|> b.operations.implementedBy n,
      fun n => a.operations.hasBody n || b.operations.hasBody n,
-     fun n => a.operations.erasedTheorem n || b.operations.erasedTheorem n⟩⟩
+     (fun n => a.operations.erasedTheorem n || b.operations.erasedTheorem n), false⟩⟩
 
 private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexed : Nat) : DecodedCone :=
   let fresh := finishCone imports.seen project imports.theorems
@@ -1900,6 +1984,9 @@ private structure Library where
   -- window. Explicit private inputs use a different rewrite policy.
   loaded : IO.Ref (Array (Option (ConeFile × ConeIndex)))
   closures : IO.Ref (List Imports)
+  -- Immutable masks let subsequent project walks finish their deferred
+  -- arguments before probing the existing closure cache. No project data.
+  masks : IO.Ref (Std.HashMap KName ConePrune.Header)
 
 structure ToolchainOleanCatalog where
   libraries : List Library := []
@@ -1927,7 +2014,7 @@ private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptio
       return (some lib,rest)
   let (index,path,header) ← getIndex paths opts
   let eager := (List.range paths.size).filter fun i => index.flags[i]! == 0
-  let lib : Library := ⟨opts.path,manifest,path ++ ".units",header,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef []⟩
+  let lib : Library := ⟨opts.path,manifest,path ++ ".units",header,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef [], ← IO.mkRef {}⟩
   ref.modify fun s => { libraries := lib :: s.libraries.take 3 }
   return (some lib,rest)
 
@@ -2035,9 +2122,10 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   let mut files : Array ConeFile := #[]
   let mut idx : ConeIndex := {}
   let mut loaded : Std.HashMap Nat Unit := {}
-  let mut q : Demand := { pending := roots }
+  let mut q : Demand := { pending := roots, walk := {fastPanic := opts.fastPanic} }
   let count := paths.size + sources.size
   let mut boundary : Option (Boundary × Nat) := none
+  let mut deferred := false
   for round in [:count+1] do
     for n in q.pending do
       let owner := match n with | .str p "_unsafe_rec" => p | _ => n
@@ -2080,21 +2168,40 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
         idx := next
       loaded := loaded.insert i ()
     load := []
-    let ready := enqueue idx {q with pending := []} q.pending
-    -- The catalog already routes by name. Only rule witnesses may
-    -- request a theorem body, including witnesses supplied by siblings.
-    let proofs := files.foldl (init := (.small [] : Names)) fun ps f =>
-      let ps := f.csimps.foldl (fun ps r => ps.insert r.proofThm ()) ps
-      f.tags.foldl (fun ps t => ps.insert t.name ()) ps
-    -- Explicit private inputs expose rewrites whose witnesses can use
-    -- other theorems (e.g. Bool.and_eq_internalAnd uses funext).
-    -- A signature-only dependency looks like an axiom to the verifier.
-    let demand := if required.isEmpty then some proofs else none
-    let (next,selected) ← checked "input cone" (visitCone idx demand idx.budget ready files)
+    -- Do not open a proof argument while the callee's module is still
+    -- on disk. A failed route or a hash collision must eventually fall
+    -- back to ordinary demand, including for missing builtin signatures.
+    let mayLoad := fun n =>
+      if idx.slots.contains n || idx.imported.any (fun (_,slots,_) => slots.contains n) then true
+      else
+        let key := routeHash n
+        (routes.getD key [] ++ (lib.map (·.index.lookup key)).getD []).any (fun i => !loaded.contains i) ||
+        (privateModule? n).any (fun suffix => (List.range count).any fun i =>
+          if loaded.contains i then false else
+          let path := if i < paths.size then paths[i]! else (sources[i-paths.size]?).map (·.path) |>.getD ""
+          path == suffix || path.endsWith ("/" ++ suffix))
+    let mut walk := q.walk
+    if round == 0 && !opts.fastPanic && files.size == sources.size &&
+        idx.imported.isEmpty && required.isEmpty then
+      if let some lib := lib then
+        let mut masks ← lib.masks.get
+        if !masks.isEmpty then
+          for n in idx.slots.keys ++ idx.edges.keys do masks := masks.erase n
+          walk := {walk with headers := masks}
+    for n in walk.waiting.keys do
+      unless mayLoad n do walk := ConePrune.register mayLoad walk n {}
+    let ready := enqueue idx {q with pending := [], walk := {walk with refs := []}} (walk.refs ++ q.pending)
+    let (next,selected) ← checked "input cone"
+      (visitCone idx (witnessesFor files) mayLoad (2*idx.budget+1) ready files)
     files := selected
     q := next
-    if round == 0 && files.size == sources.size && idx.imported.isEmpty && required.isEmpty then
+    -- A deferred argument may change without changing the head names.
+    if round == 0 && !opts.fastPanic && files.size == sources.size &&
+        idx.imported.isEmpty && required.isEmpty then
       if let some lib := lib then
+        if !q.walk.waiting.isEmpty then
+          deferred := true
+          continue
         let key : Boundary := ⟨q.pending,q.seen.keys,idx.slots.keys,idx.edges.keys,(selectedTheorems files).keys⟩
         if let some hit := (← lib.closures.get).find? (fun c =>
             c.boundary == key || c.independent.any (· key)) then
@@ -2105,6 +2212,32 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
         boundary := some (key,files.foldl (fun k f => k + f.selected.length) 0)
   if opts.profile then IO.eprintln s!"CONE inputs={count} modules={files.size} reads={reads}"
   let selected := (List.MergeSort.Internal.mergeSortTR₂ files.toList (fun a b => a.order ≤ b.order)).toArray
+  if let some lib := lib then
+    if deferred then
+      let mut masks : Std.HashMap KName ConePrune.Header := {}
+      for f in selected do
+        if f.order ≥ paths.size then continue
+        for (_,dc) in f.selected do
+          if idx.slots.contains dc.name || idx.edges.contains dc.name then continue
+          if let some h := q.walk.headers[dc.name]? then masks := masks.insert dc.name h
+      lib.masks.set masks
+      -- Replay only the project with the immutable headers. This produces
+      -- the same request boundary as the next job, without retaining any
+      -- project expression or declaring a hit on unresolved arguments.
+      let project := (files.extract 0 sources.size).map fun f =>
+        {f with selected := [], dependencies := []}
+      let localIdx := {idx with imported := []}
+      let ready := enqueue localIdx {walk := {headers := masks}} roots
+      let mayLoad := fun n => localIdx.slots.contains n ||
+        !(lib.index.lookup (routeHash n)).isEmpty || (privateModule? n).isSome
+      if let .ok (replay,localFiles) := visitCone localIdx (witnessesFor project) mayLoad
+          (2*idx.budget+1) ready project then
+        let localRows := localFiles.foldl (fun k f => k + f.selected.length) 0
+        if replay.walk.waiting.isEmpty && replay.seen.keys.all q.seen.contains &&
+            (selectedTheorems localFiles).keys == (selectedTheorems (files.extract 0 sources.size)).keys then
+          let key : Boundary := ⟨replay.pending,replay.seen.keys,idx.slots.keys,idx.edges.keys,
+            (selectedTheorems localFiles).keys⟩
+          boundary := some (key,localRows)
   if let some (key,initial) := boundary then
     if let some lib := lib then
       let (imports,project) := selected.partition (·.order < paths.size)
@@ -2126,7 +2259,9 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   let units := lib.map fun l =>
     let (imports,project) := selected.partition (·.order < paths.size)
     immutableUnits l imports idx (required.isEmpty && independentFiles imports project idx)
-  return { finishCone q.seen selected with indexed, inputCount := count, units }
+  let cone := finishCone q.seen selected
+  return { cone with indexed, inputCount := count, units
+                     operational := {cone.operational with fastPanic := opts.fastPanic} }
 
 def decodeOleanFiles (inputs required : List String) (roots : List KName) : IO DecodedCone := do
   decodeOleanConeLazy (← IO.mkRef {}) { enabled := some false } inputs required roots
