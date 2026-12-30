@@ -2972,7 +2972,7 @@ theorem sampleWasmSimdTail_e2e_verified :
          fastReadU64 wStore.mem.bytes.data.toList 8 == fastReadU64 mBytes 8 &&
          obsCnt == 2
        | _, _ => false
-     | _, _ => false) = true := rfl
+     | _, _ => false) = true := by decide +kernel
 
 /-- **Out-of-Bounds Linear Memory Trap Parity Witness (`sampleWasmOobTrap_verified`)**:
     A 16-byte `v128.store` at `idx = 60` (`60 + 16 = 76 > byteLen = 64`) deterministically traps
@@ -3004,7 +3004,7 @@ theorem sampleWasmOobTrap_verified :
          fastReadU64 wSt.mem.bytes.data.toList 60 == 0 &&
          fastReadU64 mBytes 60 == 0
        | _, _ => false
-     | _, _ => false) = true := rfl
+     | _, _ => false) = true := by decide +kernel
 
 /-! ## 9. Five `#tooth` Malformed `.wasm` Binary Refusal Theorems -/
 

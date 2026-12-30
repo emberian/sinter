@@ -1,14 +1,52 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.UnboxContify
-import Sinter.Frontend.OleanGraph
+import Sinter.Frontend.OleanCursor
 import Sinter.Frontend.OleanLower
 import Sinter.Cert.EmitCorrect
-import Sinter.Object.Elf64Host
+import Sinter.Object.DebugSym
 import Sinter.Object.MachO64Host
 
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
 open Sinter.Perceus Sinter.Ir Sinter.Backend Sinter.Cert
+
+def cursorInput (path : String) (explicit : Bool) (snapshot : Option ByteArray := none) :
+    IO Cursor.Input := do
+  let bin ← match snapshot with
+    | some b => pure b
+    | none => IO.FS.readBinFile path
+  if explicit || (← hasCompanions path) then
+    let siblings := #[← IO.FS.readBinFile (path ++ ".server"), ← IO.FS.readBinFile (path ++ ".private")]
+    let publicRules ← if explicit then pure none else
+      match visibleRules bin with
+      | .ok rules => pure (some rules)
+      | .error e => throw (IO.userError e.describe)
+    return {bin,siblings,publicRules}
+  return {bin}
+
+/-- The persistent toolchain catalog owns disk and resident unit identity.
+Ordinary jobs can index the supplied buffers directly. -/
+def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
+    (inputs required : List String) (roots : List KName) (snapshots : Array ByteArray) :
+    IO DecodedCone := do
+  -- Preserve automatic catalog reuse for large toolchain prefixes. Its
+  -- slot walker and the forest share Cursor.pullCursorConstant.
+  let auto := inputs.length > 16 && inputs.head?.any isToolchain
+  if opts.enabled.getD auto || opts.libList.isSome then
+    return ← decodeOleanConeLazy ref opts inputs required roots snapshots
+  let mut bins := #[]
+  for path in inputs do
+    bins := bins.push (← cursorInput path (required.contains path) snapshots[bins.size]?)
+  let forest ← match OleanForest.build bins true with
+    | .ok f => pure f
+    | .error e => throw (IO.userError e.describe)
+  match pullReachableCone forest roots true with
+  | .ok cone =>
+    if opts.profile then
+      let proofs := cone.kenv.decls.countP fun | .thm .. => true | _ => false
+      IO.eprintln s!"CONE cursor inputs={cone.inputCount} demanded={cone.decoded} signatures={cone.operational.erasedTheorems.length} proofs={proofs}"
+    return cone
+  | .error err => throw (IO.userError err.describe)
 
 /-! Lean's C symbol spelling. String components use fixed-width hexadecimal
     escapes of Unicode scalar values. A leading 00 distinguishes a string
@@ -568,6 +606,21 @@ def dylib (p : LeanDynlibPlugin) : ByteArray :=
   Sinter.Object.MachO64Host.writeHostMachO64Dylib ("@rpath/lib" ++ p.symbol ++ ".dylib")
     [⟨p.symbol,0⟩] code.bytes
 
+/-- Add the C adapter as its own procedure in the file symbol table. -/
+def symbolSo (p : LeanDynlibPlugin) : ByteArray :=
+  let stub := x64Adapter p.arity
+  let code := (stub.write (CodeBuf.empty (stub.length + p.xcode.size))).put p.xcode
+  let names := Sinter.Object.DebugSym.procedures p.ir (p.xwit.funcs.map (·.entryOff)) p.xcode.size stub.length
+  (Sinter.Object.DebugSym.hostElf [⟨p.symbol,0,stub.length⟩] code.bytes
+    (#[ (p.symbol,0,stub.length.toUInt64) ] ++ names)).getD ByteArray.empty
+
+def symbolDylib (p : LeanDynlibPlugin) : ByteArray :=
+  let stub := arm64Adapter p.arity
+  let code := (stub.write (CodeBuf.empty (stub.length + p.acode.size))).put p.acode
+  let names := Sinter.Object.DebugSym.procedures p.ir (p.awit.funcs.map (·.entryOff)) p.acode.size stub.length true
+  (Sinter.Object.DebugSym.hostMach ("@rpath/lib" ++ p.symbol ++ ".dylib")
+    [⟨p.symbol,0⟩] code.bytes names).getD ByteArray.empty
+
 end LeanDynlibPlugin
 
 /-- Only the arena-free tagged plugin ABI promises that inputs and all
@@ -637,8 +690,9 @@ def buildLeanDynlibPlugin (env : KEnv) (entry : KName) (fuel : Nat := 256) :
   if opt.entryFunc != 0 || sym.utf8ByteSize > 400 || !taggedABI env entry top.params.length then
     throw .unsupportedABI
   let some small := scalarPlugin opt | throw .unsupportedABI
-  let ir := lowerAnfToSinterModule (perceusCompileModule small)
-  let .isTrue wf := (inferInstance : Decidable (checkModuleWf ir = true)) | throw .emissionFailed
+  let ir := Sinter.Opt.mapFrom 0 Sinter.Core.prepareNative (lowerAnfToSinterModule (perceusCompileModule small))
+  let .isTrue checked := (inferInstance : Decidable (checkModuleWfFast ir = true)) | throw .emissionFailed
+  have wf := (congrFun checkModuleWf_eq_fast ir).trans checked
   let some ⟨(xc,xw),hx⟩ := (X64.emitModuleX64OfWf ir wf).attach | throw .emissionFailed
   let some ⟨(ac,aw),ha⟩ := (Arm64.emitModuleArm64OfWf ir wf).attach | throw .emissionFailed
   return ⟨sym,top.params.length,ir,xc,xw,ac,aw,
@@ -745,7 +799,7 @@ theorem tooth_unsupported_declaration :
 /-- Build a certified arena-free `--load-dynlib` plugin directly from raw `.olean` v4 bytes! -/
 def buildLeanDynlibFromOlean (bin : ByteArray) (entry : KName) : Except PluginError LeanDynlibPlugin :=
   match decodeOleanToKEnv bin with
-  | .error err => .error (.invalidBundle (reprStr err))
+  | .error err => .error (.invalidBundle err.describe)
   | .ok env    => buildLeanDynlibPlugin (OleanLower.prepare env) entry
 
 private theorem ok_of_toOption {ε α : Type} {x : Except ε α} {a : α}

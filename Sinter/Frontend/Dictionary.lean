@@ -260,6 +260,18 @@ theorem tooth_markers :
 
 open Sinter.Hints Sinter.Hints.VerifiedRules
 
+-- Keep the compiler ABI independent of the pretty printer and its IO
+-- primitives. Preserve the diagnostic identifiers used by CLI clients.
+private def explainRefusal : Refusal → String
+  | .theoremRequired => "theoremRequired"
+  | .unsafeCone => "unsafeCone"
+  | .badEquation => "badEquation"
+  | .unboundSlot => "unboundSlot"
+  | .unboundUniverse => "unboundUniverse"
+  | .unsupportedPattern => "unsupportedPattern"
+  | .transparentDefRequired => "transparentDefRequired"
+  | .prematureInline n => s!"prematureInline {n}"
+
 /-- Validate against the kernel view, including the proof cone and
     evaluator laws. The serialized head cannot supply a rewrite. -/
 def certifiedRules (env : KEnv) (tags : List RuleTag) : Except EraseError (Certified env) := do
@@ -270,10 +282,10 @@ def certifiedRules (env : KEnv) (tags : List RuleTag) : Except EraseError (Certi
       | 2 => pure .final
       | _ => throw (.invalidDirective t.name "invalid phase")
     let r ← (verifyExprRule env ⟨t.name,phase,t.unfoldDef⟩).mapError fun e =>
-      EraseError.invalidDirective t.name (reprStr e)
+      EraseError.invalidDirective t.name (explainRefusal e)
     unless r.templates.head == t.head do throw (.invalidDirective t.name "wrong rule head")
     return r
-  let prg ← (program rs).mapError fun e => EraseError.invalidDirective .anonymous (reprStr e)
+  let prg ← (program rs).mapError fun e => EraseError.invalidDirective .anonymous (explainRefusal e)
   (certify prg).mapError fun n => EraseError.invalidDirective n "missing evaluator law"
 
 def rewriteBody {env : KEnv} (rules : Certified env) : KExpr → KExpr
@@ -285,7 +297,7 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
   let rules ← verifyAllCsimps env
   let kernel := CompileEnv.indexed env
   let index := if partialOK then kernel.overlay ops.bodies else kernel
-  let opIndex := if partialOK then OpLookup.indexed ops else {}
+  let opIndex := OpLookup.indexed (if partialOK then ops else {erasedTheorems := ops.erasedTheorems})
   let mut view := index
   if olean then
     let prepare := Dictionary.prepare kernel

@@ -478,11 +478,29 @@ def named (abi : Bool) (s : Env) (slots : Vars) (n : Nat) (ps : Vars) :
           · simp only [eq,ite_false]; exact hb z (by simpa [eq] using hz)⟩
       else none
 
+/-- Source slots never change while a worker is specialized. Preserve the
+first binding and the independent existential wide and read flags. -/
+structure SourceLayout where
+  slots : VarCells (Option (SlotRep × Bool)) := {}
+  wide : VarBits := {}
+  rawReads : VarBits := {}
+
+def SourceLayout.ofLayout (l : FieldLayout) : SourceLayout :=
+  let table := l.slots.reverse.foldl (init := ({} : VarCells (Option (SlotRep × Bool))))
+    fun s (x,info) => s.put x (some info) none
+  ⟨table,.ofList l.wide,.ofList l.rawReads⟩
+
+def SourceLayout.rep (l : SourceLayout) (x : AnfVar) : SlotRep :=
+  ((l.slots.get x none).map Prod.fst).getD (.scannedPtr 0)
+
+def SourceLayout.rawCount (l : SourceLayout) (x : AnfVar) :=
+  ((l.slots.get x none).map fun p => p.1.rawCount).getD 0
+
 structure Config where
   ds : Table
   abi : Bool
   depth : Nat
-  layout : FieldLayout
+  layout : SourceLayout
   choose : Key → Bool
   recursive : Option Nat := none
 
@@ -503,15 +521,15 @@ structure Cursor where
 
 def Cursor.bump (t : Cursor) (n : Nat) : Cursor := {t with next := n}
 
-def mark (out src : FieldLayout) (x y : Nat) : FieldLayout :=
-  match src.slots.lookup x with
+def mark (out : FieldLayout) (src : SourceLayout) (x y : Nat) : FieldLayout :=
+  match src.slots.get x none with
   | some (rep,read) => out.bind y rep read
   | none => out
 
-def Cursor.add (t : Cursor) (l : FieldLayout) (x : Nat) : Cursor :=
+def Cursor.add (t : Cursor) (l : SourceLayout) (x : Nat) : Cursor :=
   ⟨t.next::t.slots,t.next+1,t.labels,mark t.layout l x t.next,t.frame,t.pinned⟩
 
-def Cursor.many (t : Cursor) (l : FieldLayout) : Vars → Cursor
+def Cursor.many (t : Cursor) (l : SourceLayout) : Vars → Cursor
   | [] => t
   | x::xs => (t.add l x).many l xs
 
@@ -548,13 +566,13 @@ theorem Frames.extend {t' : Cursor} {τ : Store} (h : Frames t ρ js) (eq : t'.f
     (le : t.next ≤ t'.next) (he : Ext ρ t.next τ) : Frames t' τ js :=
   fun f hf υ hv => h f (eq.symm.trans hf) _ (fun i hi => (hv i (by omega)).trans (he i hi))
 
-@[simp] theorem many_frame (t : Cursor) (l : FieldLayout) (ps : Vars) :
+@[simp] theorem many_frame (t : Cursor) (l : SourceLayout) (ps : Vars) :
     (t.many l ps).frame = t.frame := by
   induction ps generalizing t with
   | nil => rfl
   | cons x ps ih => rw [Cursor.many,ih]; rfl
 
-@[simp] theorem many_pinned (t : Cursor) (l : FieldLayout) (ps : Vars) :
+@[simp] theorem many_pinned (t : Cursor) (l : SourceLayout) (ps : Vars) :
     (t.many l ps).pinned = t.pinned := by
   induction ps generalizing t with
   | nil => rfl
@@ -1034,19 +1052,19 @@ def freshVars : Nat → Vars → Vars
 @[simp] theorem fresh_len (n : Nat) (ps : Vars) : (freshVars n ps).length = ps.length := by
   induction ps generalizing n <;> simp_all [freshVars]
 
-@[simp] theorem many_next (t : Cursor) (l : FieldLayout) (ps : Vars) :
+@[simp] theorem many_next (t : Cursor) (l : SourceLayout) (ps : Vars) :
     (t.many l ps).next = t.next + ps.length := by
   induction ps generalizing t with
   | nil => rfl
   | cons x ps ih => rw [Cursor.many,ih,Cursor.add,List.length_cons]; dsimp only; omega
 
-@[simp] theorem many_labels (t : Cursor) (l : FieldLayout) (ps : Vars) :
+@[simp] theorem many_labels (t : Cursor) (l : SourceLayout) (ps : Vars) :
     (t.many l ps).labels = t.labels := by
   induction ps generalizing t with
   | nil => rfl
   | cons x ps ih => rw [Cursor.many,ih]; rfl
 
-theorem many_live (h : Live t.slots t.next ρ σ) (l : FieldLayout) (ps : Vars)
+theorem many_live (h : Live t.slots t.next ρ σ) (l : SourceLayout) (ps : Vars)
     (vs : List PureVal) (hl : ps.length = vs.length) :
     Live (t.many l ps).slots (t.many l ps).next (putFields ρ t.next vs)
       (σ.bindMany (freshVars t.next ps) vs) := by
@@ -1125,7 +1143,7 @@ private theorem enterJoin (w : Key) (ps qs : Vars) (vs : List PureVal)
   have eq := read _ (fun _ _ => rfl)
   exact ⟨fun τ he => (read τ he).trans eq.symm,eq⟩
 
-def joinCode (w : Key) (ps qs : Vars) (layout : FieldLayout)
+def joinCode (w : Key) (ps qs : Vars) (layout : SourceLayout)
     (hj : w.fn ∉ t.labels.map Key.fn ++ t.pinned) (hl : w.pattern.length = ps.length)
     (hq : qs.length = w.arity)
     (l : Trace c ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u)
@@ -1289,8 +1307,14 @@ private def spine (c : Config) (j : Nat) (ps : Vars) (s : Env) (u e : AnfExp) (k
   | xs::rest =>
     let meet := fun (l r : List Sym) => l.zipWith (agree c.depth) r
     let start := rest.foldl meet xs
-    let final := (List.range c.depth).foldl (init := start) fun p _ =>
-      (incoming c j k (bind s ps p) u).foldl meet p
+    -- Most lexical joins have no back edge. Stop as soon as a round
+    -- produces the same arguments that were used to compute its edges.
+    let rec refineArgs : Nat → List Sym → List Sym
+      | 0,p => p
+      | n+1,p =>
+        let next := (incoming c j k (bind s ps p) u).foldl meet p
+        if next == p then p else refineArgs n next
+    let final := refineArgs c.depth start
     let (pattern,vs) := splitArgs true c.depth 0 final
     if pattern.length == ps.length && vs.length ≤ 255 then ⟨j,pattern,vs.length⟩ else generic
 
@@ -1423,10 +1447,13 @@ def redirect (w : Key) (j : Nat) (as : List AnfAtom) (t : Cursor) (s : Env) (c :
       else none
   else none
 
-def drive (c : Config) (fuseCases : Bool) : Nat → Visit c
+/-- A speculative join can retry its entire continuation in the ordinary
+ABI. Limit nesting of those choices independently of expression depth.
+Each path still needs its own successful Trace. -/
+def drive (c : Config) (fuseCases : Bool) (tries : Nat) : Nat → Visit c
   | 0,_,_,_ => none
   | k+1,t,s,e =>
-    let go := drive c fuseCases k
+    let go := drive c fuseCases tries k
     match e with
     | .ret x => do
       match hx : atom s x with
@@ -1485,14 +1512,15 @@ def drive (c : Config) (fuseCases : Bool) : Nat → Visit c
         let some w := t.labels.find? (·.fn == j) | none
         redirect w j as t s c
     | .jp j ps u e =>
-      let attempt : Key → Vars → FieldLayout → Option (Trace c t s (.jp j ps u e)) := fun (w : Key) (qs : Vars) (layout : FieldLayout) => do
+      let go := drive c fuseCases (tries - 1) k
+      let attempt : Key → Vars → SourceLayout → Option (Trace c t s (.jp j ps u e)) := fun (w : Key) (qs : Vars) (layout : SourceLayout) => do
         if hj : w.fn ∉ t.labels.map Key.fn ++ t.pinned ∧ w.fn = j ∧ w.pattern.length = ps.length ∧
             qs.length = w.arity then
           let a ← go ((t.push w).many layout qs) (joinEnv s t.next ps qs w) u
           let b ← go ((t.push w).after a.state) s e
           return (hj.2.1 ▸ joinCode w ps qs layout hj.1 hj.2.2.1 hj.2.2.2 a b : Trace c t s (.jp j ps u e))
         else none
-      let w := spine c j ps s u e k
+      let w := if tries == 0 then plain j ps.length else spine c j ps s u e k
       let normal := plain j ps.length
       let shared := fun _ : Unit =>
         if w == normal then attempt normal ps c.layout else
@@ -1505,7 +1533,7 @@ def drive (c : Config) (fuseCases : Bool) : Nat → Visit c
           | [x],.cases y .. | [x],.letVal _ (.applyN (.var y) _) _ _ =>
             x == y && Inline.size u ≤ 120
           | _,_ => false)
-        if t.frame.isNone && !(ps.any c.layout.wide.contains) &&
+        if tries > 0 && t.frame.isNone && !(ps.any c.layout.wide.contains) &&
             (useCase || (!hasJoin e && (straight e ||
               (ps.any (consumer · u) && Inline.size u ≤ (if hasJoin u then 52 else 28))))) &&
             (incoming c j k (bindFields s 0 ps) u).isEmpty then
@@ -1604,9 +1632,12 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
     | .letVal _ (.mkPap ..) (.ret _) _ | .letVal _ (.ctorBox ..) (.ret _) _ => none
     | _ => pure ()
   if hs : inScopeArgs w.arity w.pattern then
-    let c : Config := ⟨ds,abi,l.depth,d.layout,choose,
+    let c : Config := ⟨ds,abi,l.depth,.ofLayout d.layout,choose,
       if w = plain w.fn w.arity then none else some w.fn⟩
-    let a ← drive c l.fuseCases l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
+    -- Explore deeper joins when the input fits the worker budget. On
+    -- large modules a failed guess can duplicate its entire continuation.
+    let tries := if (ds.drop l.maxWorkers).isEmpty then 8 else 3
+    let a ← drive c l.fuseCases tries l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
     let out := fun idx => {d with
       name := if w = plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (idx w)
       body := a.out idx
@@ -1834,7 +1865,11 @@ end
 
 def allowed (ds : Table) (w : Key) : Bool :=
   w.arity ≤ 5 && finitePatterns [] w.pattern && ds[w.fn]?.any fun d =>
-    d.params.length == w.pattern.length && d.signature.returns.isNone
+    d.params.length == w.pattern.length && d.signature.returns.isNone &&
+    -- A narrower worker can jump back to the original ABI only if its
+    -- arguments fit in registers. Otherwise each trip through a specialized
+    -- self edge would add a stack frame even for a source tail loop.
+    (w.pattern.length ≤ 5 || !LowerM.hasSelfTail w.fn d.body)
 
 def specialize (ds : Table) (l : Limits) (pick : Key → Bool) (w : Key) :
     Option (Slot ds) := do
@@ -2056,7 +2091,7 @@ end
 
 private def expandPlan (ds : Table) (products : Bool) :=
   let g := (ds.map (Inline.edges ·.body)).toArray
-  let recs := (Inline.components g).flatMap fun
+  let recs := VarBits.ofList <| (Inline.components g).flatMap fun
     | [f] => if g[f]!.contains f then [f] else []
     | xs => xs
   let costs := (ds.zipIdx.map fun (d,f) =>

@@ -93,7 +93,7 @@ theorem tooth_tagged_boundaries :
     (if tagScalar 2 ≤ tagScalar 5 then 1 else (tagScalar 2 - tagScalar 5) ||| 1) = 1 ∧
     pow2Shift? 0 = none ∧ pow2Shift? 3 = none ∧
     pow2Shift? 0x8000000000000000 = some 63 ∧
-    ((emitTaggedPrim .add 0 1).run {regs := LowerBuf.ofArray #[.i64,.i64]}).2.slots.toList =
+    ((emitTaggedPrim .add 0 1).run {regs := #[.i64,.i64]}).2.slots.toList =
       [.aluImm .sub64 2 0 1, .alu .add64 3 2 1] := by decide +kernel
 
 end Sinter.Perceus

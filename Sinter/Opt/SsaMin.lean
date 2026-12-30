@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.SsaFlow
+import Std.Data.TreeMap.Basic
 
 /-! CFG next-use analysis and MIN residency decisions. Missing keys
 denote infinity. Block arguments are reads on the outgoing edge and
@@ -61,13 +62,19 @@ def loops (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree) : Loops := Id.run do
           if marks[q]! != stamp then exits := exits.set! b (q :: exits[b]!)
   return ⟨heads,exits,depth⟩
 
-/-- Row-major storage. Infinity is always 0xffffffff. Preserve exact costs
-above the largest inline distance in a normally empty overflow array. -/
+/-- The key is the row-major offset. In the dense representation 0xffffffff
+denotes infinity, with an escape for exact costs above the inline range.
+Large graphs can have billions of cells but very few live registers per
+block. Store only their finite costs, retaining the same linear index. -/
 structure Table where
   data : U32Table
   large : Array (Nat × Nat) := #[]
+  sparse : Std.TreeMap Nat Nat := {}
+  sparseSize : Nat := 0
 
-def Table.empty (n : Nat) : Table := ⟨U32Table.empty n,#[]⟩
+def Table.empty (n : Nat) : Table :=
+  if n ≤ 8388608 then { data := U32Table.empty n }
+  else { data := #[], sparseSize := n }
 
 @[inline] def Table.get (t : Table) (i : Nat) : Option Nat :=
   if h : i < t.data.size then
@@ -75,11 +82,12 @@ def Table.empty (n : Nat) : Table := ⟨U32Table.empty n,#[]⟩
     if d == U32Table.infinity then none else
     if d == 0xfffffffe then t.large.findSomeRev? (fun p => if p.1 == i then some p.2 else none)
     else some d.toNat
-  else none
+  else t.sparse[i]?
 
 @[inline] def Table.put (t : Table) (i : Nat) (d : Nat) : Table :=
-  if d < 0xfffffffe then { t with data := t.data.set! i d.toUInt32 }
-  else ⟨t.data.set! i 0xfffffffe, t.large.push (i,d)⟩
+  if i < t.sparseSize then { t with sparse := t.sparse.insert i d }
+  else if d < 0xfffffffe then { t with data := t.data.set! i d.toUInt32 }
+  else { t with data := t.data.set! i 0xfffffffe, large := t.large.push (i,d) }
 
 structure MinFlat where
   ins : Table

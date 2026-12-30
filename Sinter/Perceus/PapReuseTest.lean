@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Runtime.CallRowsCheck
 import Sinter.Perceus.Anf
 import Sinter.Runtime.AllocatorProofs
 
@@ -205,7 +206,7 @@ private def crossSplitReuse : Bool :=
 /-- #tooth. Saturated `__sinter_apply_2` with mixed `.owned`/`.borrowed` params,
     shared (`rc == 2`) vs unique (`rc == 1`) closure with boxed capture, plus
     over-application (`ncap + 2 > arity`) and under-application (`ncap + 2 < arity`). -/
-private def multiPapMixedAndOverUnder : Bool :=
+private def multiPapModule : SinterModule :=
   let mix3 : AnfFunDecl := {
     name := "mix3", params := [(0, .owned), (1, .borrowed), (2, .owned)]
     body := .cases 0 [.mk 0 false [10]
@@ -237,8 +238,22 @@ private def multiPapMixedAndOverUnder : Bool :=
       (.letVal 10 (.applyN (.var 9) [.var 7, .var 8])
       (.letVal 11 (.applyN (.var 10) [.scalar 1])
       (.letVal 12 (.prim .add (.var 6) (.var 11)) (.ret (.var 12)))))))))))))) }
-  let m := lowerAnfToSinterModule (perceusCompileModule ⟨[mix3, mkAdd, add2, entry], 3⟩) runtimeFuncs
-  checked m 5000 128 fun result =>
+  lowerAnfToSinterModule (perceusCompileModule ⟨[mix3, mkAdd, add2, entry], 3⟩) runtimeFuncs
+
+local elab "multi_image" : term =>
+  return Lean.toExpr ((multiPapModule.funcs.toList.drop runtimeFuncs.size).map CallRows.snapshot)
+
+private def userRows : List CallRows.Snapshot := multi_image
+
+private def image : SinterModule :=
+  ⟨⟨runtimeFuncs.toList ++ userRows.map CallRows.restore⟩,(runtimeFuncs.size+3).toUInt16,.empty⟩
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 12000000 in
+private theorem image_eq : multiPapModule = image := by witness_refl
+
+private def multiPapMixedAndOverUnder : Bool :=
+  checked multiPapModule 5000 128 fun result =>
     match result with
     | some (rv, _) => rv == tagScalar ((10 + 20 + 5) + (10 + 20 + 7) + (3 + 4 + 1))
     | _ => false
@@ -258,6 +273,7 @@ set_option maxHeartbeats 12000000 in
 theorem tooth_multi_pap_mixed_over_under :
     multiPapMixedAndOverUnder = true := by
   dsimp only [multiPapMixedAndOverUnder]
+  rw [image_eq]
   apply (checked_iff _ _ _ _ (by witness_refl)).mpr
   constructor
   · rw [checkSuffix, Bool.and_eq_true]

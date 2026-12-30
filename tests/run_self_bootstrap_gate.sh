@@ -62,6 +62,19 @@ compile() {
   elf "$out/lib$stem.so"
 }
 
+# Forcing the same captured thunk twice must terminate even when Init.Core
+# supplies the native getter projection rewrite.
+cat >"$out/Force.lean" <<'LEAN'
+def twiceForced (n : Nat) : Nat :=
+  let t := Thunk.mk (fun _ => n + 1)
+  t.get + t.get
+LEAN
+lake env lean -R "$out" -o "$out/Force.olean" "$out/Force.lean"
+"$cli" compile-olean --private-olean "$p/Init/Prelude.olean" --private-olean "$p/Init/Core.olean" \
+  "$out/Force.olean" --entry twiceForced --allow-partial --exe -o "$out/twiceForced"
+[[ $(timeout 5 "$out/twiceForced" 6) == 14 ]]
+[[ $(timeout 5 "$out/twiceForced" 18446744073709551616) == 36893488147419103234 ]]
+
 # This fixture passes bytes through the same file ABI used for both compiler stages.
 lean -o "$out/packed.olean" tests/packed_bytes.lean
 printf 'packed=packedTest\nlarge=packedRoundTrip\ntext=packedText\nindices=packedIndices\ntags=packedTags\nequality=packedEquality\ndisplacement=packedDisplacement\ncapture=packedCapture' >"$out/packed.spec"
@@ -124,7 +137,7 @@ targets() {
 targets ''
 .lake/build/bin/sinter-self-check "$out" "$p/Init/Prelude.olean"
 [[ $("$out/bench" "$out/libdispatch.so" dispatch 7) == 70 ]]
-"$cli" compile-machkenv "$out/scalar.sinterkv" --full-runtime --fuel 4096 --entry bench=bench --name slab --out-dir "$out"
+"$cli" compile-machkenv "$out/scalar.sinterkv" --sandbox-heap --full-runtime --fuel 4096 --entry bench=bench --name slab --out-dir "$out"
 cmp "$out/libscalar.so" "$out/libslab.so"
 
 core=(
@@ -173,7 +186,7 @@ lake env lean -o "$out/compiler_header.olean" tests/compiler_header.lean
 printf 'header=compilerHeader\nroundtrip=roundTripHeader\ncount=countConstants\naudit=checkImage\nmach_codebuf=editBuffer\nmultiplier=multiplier' >"$out/header.spec"
 compile header "$out/compiler_header.olean" "$r/Sinter/Object/Elf64Host.olean" \
   "$r"/Sinter/Frontend/{OleanGraph,KernelAst,KernelBinary,OperationalBodies,CompileEnv}.olean \
-  "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf}.olean "${libraries[@]}"
+  "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf,Refine/InternTable}.olean "${libraries[@]}"
 python3 tests/packed_runtime.py "$out/libheader.so" codebuf
 python3 - "$out" <<'PY'
 import pathlib, subprocess, sys
@@ -212,21 +225,48 @@ if pathlib.Path(sys.argv[2]).read_bytes() != header:
 PYEND
 done
 
+mapfile -t compiler_modules < <(python3 tests/compiler_cone.py Sinter.Bootstrap.SelfHostCompiler)
 cone=(
   "${libraries[@]}"
-  "$r"/Sinter/Bootstrap/SelfHostCompiler.olean
-  "$r"/Sinter/Frontend/{OleanGraph,OleanLower,LeanExpr,KernelAst,KernelBinary,OleanPlugin,OperationalBodies,CompileEnv,Dictionary,Specialize}.olean
-  "$r"/Sinter/Runtime/{Allocator,IncineratorOps,DomainEffects}.olean
-  "$r"/Sinter/{Ir/{Sem,RegisterFacts,SinterSsa,SsaCore,SsaLiveness,Slab,WfFast},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
-  "$r"/Sinter/Perceus/{Anf,ArrayLayout,ByteLayout,HeapProgram,TaggedWord,TailModMonoid,ObjectHeader,UnboxContify,Optimize,Scalar,TmcAndLayout}.olean
-  "$r"/Sinter/Perceus/{AnfRegion,CallArityExitify,Inline,RecordUpdate,SpecConstr,Uplift,UpliftAppend,UpliftChunks,UpliftEval,UpliftSpine,UpliftStream}.olean
-  "$r"/Sinter/Opt/{SsaDce,SsaMin}.olean
-  "$r"/Sinter/Core/{RegionIR,RegionCall,RegionLift,RegionLayout,RegionPass,RegionFacts,RegionRewrite,StructuredRegion,RegionBuild,RegionLower,RegionLowerWf,RegionMiddle}.olean
+  --private-olean "$p"/Init/Data/Zero.olean
+  "$p"/Init/Data/{Array,Nat}/Lemmas.olean
+  --private-olean "$p"/Init/Data/List/Scan/Basic.olean
+  --private-olean "$p"/Init/Data/List/FinRange.olean
+  --private-olean "$p"/Init/Data/List/OfFn.olean
+  --private-olean "$p"/Init/Data/Fin/Fold.olean
+  # Reference the executable sort directly. The specification expands
+  # through well-founded recursion during compiler erasure.
+  --private-olean "$p"/Init/Data/List/Sort/Basic.olean
+  --private-olean "$p"/Init/Data/List/Sort/Impl.olean
+  --private-olean "$p"/Std/Data/HashSet/Basic.olean
+  --private-olean "$p"/Std/Data/TreeSet/Basic.olean
+  --private-olean "$p"/Std/Data/TreeMap/Basic.olean
+  --private-olean "$p"/Std/Data/TreeMap/AdditionalOperations.olean
+  --private-olean "$p"/Std/Data/DTreeMap/Basic.olean
+  --private-olean "$p"/Std/Data/DTreeMap/AdditionalOperations.olean
+  --private-olean "$p"/Std/Data/DTreeMap/Internal/Def.olean
+  --private-olean "$p"/Std/Data/DTreeMap/Internal/Balancing.olean
+  --private-olean "$p"/Std/Data/DTreeMap/Internal/Operations.olean
+  --private-olean "$p"/Std/Data/DTreeMap/Internal/Queries.olean
+  --private-olean "$p"/Init/WF.olean
+  --private-olean "$p"/Init/Data/OfScientific.olean
+  --private-olean "$p"/Init/Data/Float/Float.olean
+  --private-olean "$p"/Init/Data/Float/Model/Float.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Pack/Basic.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Basic.olean
+  --private-olean "$p"/Init/Data/Float/Model/Format/Basic.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Sign.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Operations/OfScientific.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Operations/Mul.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Operations/Div.olean
+  --private-olean "$p"/Init/Data/Float/Model/Unpacked/Round.olean
+  "${compiler_modules[@]}"
 )
 printf 'compile_bundle=Sinter.Bootstrap.sinterCompileBundleToElf64\ncompile_olean=Sinter.Bootstrap.sinterCompileOleanToElf64\ncompile_kenv=Sinter.Bootstrap.sinterCompileKEnvBinToElf64' >"$out/sinterc_stage1.spec"
 bundle "$out/compiler.bundle" "${cone[@]}"
 sha256sum "$out/compiler.bundle"
-compile sinterc_stage1 --profile "${cone[@]}"
+# Match the pure compiler, which emits a fresh runtime with the user code.
+compile sinterc_stage1 --fresh-runtime --profile "${cone[@]}"
 stage1=$out/libsinterc_stage1.so
 python3 tests/packed_runtime.py "$stage1"
 for entry in compile_bundle compile_olean compile_kenv; do

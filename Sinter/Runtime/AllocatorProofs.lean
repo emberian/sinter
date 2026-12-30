@@ -1720,7 +1720,7 @@ private theorem runtime_ready : ready runtimeFuncs.toList = true := by
   unfold WfFast.check at h
   cases e : f.decodeAllSlots with
   | some => rfl
-  | none => simp [e, WfFast.slices, WfFast.checkSlices] at h
+  | none => simp [e, WfFast.slices, WfFast.checkSlices, WfFast.checkSlicesAt] at h
 
 theorem eval_ready (fuel : Nat) (m : SinterModule)
     (h : ready m.funcs.toList = true) :

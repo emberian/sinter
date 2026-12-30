@@ -2,10 +2,49 @@
 import Sinter.Object.Elf64IsaProofs
 import Sinter.Object.Elf64Exe
 import Sinter.Perceus.Anf
+import ZellicX86.Spec.Decode.Decode
 
 /-! Derive the process entry and its bytes from the writer alone. This
     module is a proof client, outside the compiler's execution path. -/
 set_option autoImplicit false
+namespace Sinter.Object.NativePorts
+open Sinter.Backend
+namespace X64Asm
+open ZellicX86
+
+private def features : Features := {
+  ssse3 := false, sse41 := false, sha := false, bmi1 := false, lzcnt := false,
+  avx := false, avx512f := false, apx := false, pku := false, nx := true,
+  la57 := false, sse42 := false, bmi2 := false, avx2 := false, avx512bw := false,
+  avx512dq := false, avx512vl := false, movbe := false, rdtscp := false, sse3 := false,
+  fma := false, cetSs := false, rtm := false, hle := false, xsavec := false
+}
+
+private def decode (e : Encoding) :=
+  Decode.decode features fun i => e.view[i]?.map UInt8.toBitVec
+
+def dispatchPair (i : Nat) (l : Label) : Bool :=
+  match decode (cmpI32 X64.rsi i), decode (je l) with
+  | .ok a, .ok b =>
+    match a.mn,b.mn with
+    | .cmp,.jcc cc => cc == 4 && a.len == 3 && b.len == 6
+    | _,_ => false
+  | _,_ => false
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 1600000 in
+theorem dispatch_decode :
+    selectors.length = 28 ∧ selectors[8]? = some .argv ∧
+    selectors.zipIdx.all (fun (l,i) => dispatchPair i l) = true := by decide +kernel
+
+theorem syscall_decode :
+    (match decode syscall with
+     | .ok i => match i.mn with | .syscall => i.len == 2 | _ => false
+     | _ => false) = true := by decide +kernel
+
+end X64Asm
+end Sinter.Object.NativePorts
+
 namespace Sinter.Object.Elf64Exe
 open ZellicX86 Sinter.Object.Elf64Host
 
@@ -20,14 +59,17 @@ set_option maxRecDepth 16384 in
 set_option maxHeartbeats 2000000 in
 /-- Check the actual cmp esi,imm8 / je rel32 chain from the end of
     the prologue to ud2. Slot 8 belongs to argv alone. -/
-theorem port_selectors :
+theorem port_selectors {text : List UInt8} (h : NativePorts.X64Asm.linuxPort = some text) :
     let before : List ProcessOp := [.write,.readFile,.writeFile,.nanos,.append,.decimal,.parseNat,.length]
     let after : List ProcessOp := [.openHandle,.readHandle,.writeBytes,.getLine,.isEof,
       .readBinFile,.writeBinFile,.createDir,.createDirAll,.removeFile,.metadata,
-      .symlinkMetadata,.pathExists,.isDir,.readDir,.closeHandle]
+      .symlinkMetadata,.pathExists,.isDir,.readDir,.closeHandle,.getpid,.rename,.chmod]
     let codes := before.map ProcessOp.code ++ [8] ++ after.map ProcessOp.code
-    codes = (List.range 25).map Nat.toUInt8 ∧
-      selectors codes (Sinter.Object.LinuxPort.text.drop 38) = true := by decide +kernel
+    codes = (List.range 28).map Nat.toUInt8 ∧
+      selectors codes (text.drop NativePorts.X64Asm.introBytes.length) = true := by
+  obtain ⟨p,_,rfl⟩ := Option.map_eq_some_iff.mp h
+  simp only [NativePorts.X64Asm.portText, List.append_assoc, List.drop_left]
+  exact ⟨by decide +kernel, by rfl⟩
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 16384 in

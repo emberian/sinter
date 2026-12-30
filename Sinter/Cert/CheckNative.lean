@@ -14,6 +14,23 @@ execution for the scalar fragment is proved in `Sinter.Cert.NativeIsaSim`.
 
 set_option autoImplicit false
 
+namespace Sinter.Core
+open Sinter.Backend
+
+def preservesPin (arm : Bool) (plan : AllocPlan) : Bool :=
+  plan.locs.toList.all fun loc => match loc with
+    | .physGpr i => if arm then i < 16 && Arm64.physGprOf i != Arm64.heapBase
+                      else i < 9 && X64.physGprOf i != X64.r11
+    | _ => true
+
+theorem pin_not_allocated {arm : Bool} {plan : AllocPlan} {i : UInt8}
+    (safe : preservesPin arm plan = true) (mem : RegLoc.physGpr i ∈ plan.locs.toList) :
+    if arm then Arm64.physGprOf i ≠ Arm64.heapBase else X64.physGprOf i ≠ X64.r11 := by
+  have h := List.all_eq_true.mp safe _ mem
+  cases arm <;> simp at h ⊢ <;> exact h.2
+
+end Sinter.Core
+
 namespace Sinter.Cert
 
 open Sinter.Ir Sinter.Backend Sinter.Backend.X64 Sinter.Backend.Arm64
@@ -344,7 +361,8 @@ target without a linker veneer. -/
 def checkHeapX64 (p : Perceus.HeapProgram) (code : ByteArray) (w : X64ModWitness) : Bool :=
   checkModuleWf p.ir && w.funcs.size == p.ir.funcs.size && code.size < 2147483648 &&
     w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-    ((List.range p.ir.funcs.size).all (fun i =>
+    (w.funcs.toList.all (fun fw => Core.preservesPin false fw.alloc) &&
+     (List.range p.ir.funcs.size).all (fun i =>
       checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 9 12) &&
       checkLayout (layoutHeapX64 p w) code w.observeTable)
 
@@ -352,7 +370,8 @@ def checkHeapArm64 (p : Perceus.HeapProgram) (code : ByteArray) (w : Arm64ModWit
   checkModuleWf p.ir && w.funcs.size == p.ir.funcs.size && code.size < 134217728 &&
     code.size % 4 == 0 && w.observeTable.toList.all (fun oe =>
       oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
-    ((List.range p.ir.funcs.size).all (fun i =>
+    (w.funcs.toList.all (fun fw => Core.preservesPin true fw.alloc) &&
+     (List.range p.ir.funcs.size).all (fun i =>
       checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 16 16) &&
       checkLayout (layoutHeapArm64 p w) code w.observeTable)
 
@@ -362,7 +381,7 @@ theorem checkHeapX64_sound {p code w} (h : checkHeapX64 p code w = true) :
       checkAllocNonAliasing p.ir.funcs[i]! w.funcs[i]!.alloc 9 12 = true) ∧
     NativePartition (layoutHeapX64 p w) code w.observeTable := by
   simp only [checkHeapX64, Bool.and_eq_true, beq_iff_eq] at h
-  exact ⟨h.1.1.1.1, h.1.1.1.2, fun i hi => List.all_eq_true.mp h.2.1 i (List.mem_range.mpr hi),
+  exact ⟨h.1.1.1.1, h.1.1.1.2, fun i hi => List.all_eq_true.mp h.2.1.2 i (List.mem_range.mpr hi),
     checkLayout_sound h.2.2⟩
 
 theorem checkHeapArm64_sound {p code w} (h : checkHeapArm64 p code w = true) :
@@ -373,7 +392,17 @@ theorem checkHeapArm64_sound {p code w} (h : checkHeapArm64 p code w = true) :
     NativePartition (layoutHeapArm64 p w) code w.observeTable := by
   simp only [checkHeapArm64, Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.2,
-    fun i hi => List.all_eq_true.mp h.2.1 i (List.mem_range.mpr hi), checkLayout_sound h.2.2⟩
+    fun i hi => List.all_eq_true.mp h.2.1.2 i (List.mem_range.mpr hi), checkLayout_sound h.2.2⟩
+
+theorem checked_pins_x64 {p code w} (h : checkHeapX64 p code w = true) :
+    ∀ fw ∈ w.funcs.toList, Core.preservesPin false fw.alloc = true := by
+  simp only [checkHeapX64, Bool.and_eq_true] at h
+  exact List.all_eq_true.mp h.2.1.1
+
+theorem checked_pins_arm64 {p code w} (h : checkHeapArm64 p code w = true) :
+    ∀ fw ∈ w.funcs.toList, Core.preservesPin true fw.alloc = true := by
+  simp only [checkHeapArm64, Bool.and_eq_true] at h
+  exact List.all_eq_true.mp h.2.1.1
 
 /-! ## Shared native replay -/
 
@@ -434,7 +463,8 @@ def checkHeapX64Prepared (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (_wf 
     (code : ByteArray) (w : X64ModWitness) : Bool :=
   w.funcs.size == p.ir.funcs.size && code.size < 2147483648 &&
     w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-    (checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 9 12 &&
+    (w.funcs.toList.all (fun fw => Core.preservesPin false fw.alloc) &&
+     checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 9 12 &&
       checkLayout ((List.range p.ir.funcs.size).foldlM
         (stepX64Cached (offsetsX64 true p.ir w) c.fetch true p.ir w) {}) code w.observeTable)
 
@@ -500,7 +530,8 @@ def checkHeapArm64Prepared (p : Perceus.HeapProgram) (c : ModuleReplay p.ir) (_w
     (code : ByteArray) (w : Arm64ModWitness) : Bool :=
   w.funcs.size == p.ir.funcs.size && code.size < 134217728 && code.size % 4 == 0 &&
     w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
-    (checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 16 16 &&
+    (w.funcs.toList.all (fun fw => Core.preservesPin true fw.alloc) &&
+     checkPlans p.ir c (fun i => w.funcs[i]!.alloc) 16 16 &&
       checkLayout ((List.range p.ir.funcs.size).foldlM
         (stepArm64Cached (offsetsArm64 true p.ir w) c.fetch true p.ir w) {}) code w.observeTable)
 

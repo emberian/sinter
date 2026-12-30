@@ -1086,7 +1086,9 @@ def promoteSharedRc0Func : SinterFunc :=
 
     enterBlock publish
     clearBits addr (← negateBits bit) offOwned
-    store64 heapViewId ptr (← alu .and64 hdr (← constI64 0xffffffff00000000))
+    -- A marker observing this RC-zero transition also acquires the
+    -- initialized object and segment layout. Ownership stays private.
+    publishWord heapViewId ptr (← alu .and64 hdr (← constI64 0xffffffff00000000))
     let _ ← callI64 procSatbLogIdx [ptr]
     endBr done []
 
@@ -1228,11 +1230,13 @@ private def isCandidate (ptr z : VReg) : AllocBuildM VReg := do
 -- field denotes a promoted object. Deferred shells and suspended inbox
 -- packets are never valid edges. Do not sample a mutator's private maps.
 private def markOnce (ptr z : VReg) : AllocBuildM VReg := do
+  -- Acquire before slotOf reads the segment payload offset and shift.
+  let hdr ← acquire 0 ptr
   let seg ← segmentOf ptr
   let i ← slotOf seg ptr
   let addr ← wordAddr seg i
   let bit ← alu .shl64 (← constI64 1) i
-  let mask ← sel (← cmp .eq (← acquire 0 ptr) z true) bit z
+  let mask ← sel (← cmp .eq hdr z true) bit z
   let old ← fetch .or64 0 addr mask offMarks
   alu .and64 mask (← negateBits old)
 

@@ -460,17 +460,18 @@ def hoist (table : Array AnfFunDecl) : VerifiedAnfPass :=
     · exact (Pass.build {pre := rule}).ok d vs len ds
     · exact fun n => Pass.refl _ _ _ _ n⟩
 
-def pick (ds : Table) : Nat → AnfFunDecl → Bool :=
-  let table := ds.toArray
+def pick (table : Array AnfFunDecl) : Nat → AnfFunDecl → Bool :=
   fun f d => eligible table d && (Inline.edges d.body).contains f
 
 def run (m : AnfModule) :=
-  (hoist m.funcs.toArray).run {m with funcs := headers m.funcs (pick m.funcs)}
+  -- Materialize the declaration index before partially applying the predicate.
+  let table := m.funcs.toArray
+  (hoist table).run {m with funcs := headers m.funcs (pick table)}
 
 theorem sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
     (∃ i, evalPureModule i (run m) args = some v) :=
-  (Inline.equivalent (fun n => (Inline.simulation (headers_ok m.funcs (pick m.funcs)) n).2.1
+  (Inline.equivalent (fun n => (Inline.simulation (headers_ok m.funcs (pick m.funcs.toArray)) n).2.1
     m.entryFunc args) v).trans ((hoist _).sound _ args v)
 
 end Sinter.Core.LoopInvariant

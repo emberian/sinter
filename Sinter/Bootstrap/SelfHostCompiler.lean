@@ -54,7 +54,8 @@ def checkedElf? (m : SinterModule) (exports : List (String × Nat)) : Option Byt
   let names := exports.map Prod.fst
   guard (!names.any String.isEmpty && names.eraseDups.length == names.length)
   guard (exports.all (fun e => e.2 < m.funcs.size))
-  let .isTrue wf := (inferInstance : Decidable (checkModuleWf m = true)) | none
+  let .isTrue checked := (inferInstance : Decidable (checkModuleWfFast m = true)) | none
+  have wf := (congrFun checkModuleWf_eq_fast m).trans checked
   let (code, wit) ← X64.emitModuleX64OfWf m wf
   let syms : List ElfExport := exports.map fun (name, i) =>
     let start := wit.funcs[i]!.entryOff

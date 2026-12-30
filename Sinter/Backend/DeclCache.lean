@@ -31,7 +31,7 @@ private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 
 -- The compiler tag partitions calling conventions independently of the
 -- file format. Change it whenever code generation or replay changes ABI.
-private def compilerTag := "sinter-4.37.1-abi3"
+private def compilerTag := "sinter-4.37.1-abi4"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -546,7 +546,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
   for i in [rt:m.funcs.size] do
     let f := m.funcs[i]!
     let data := replayData f
-    unless checkFuncSlices m.funcs f data.slices do return none
+    unless WfFast.replay m.funcs f data.slices do return none
     let some slots := data.slots | return none
     unless slots.all slotSupportedNative do return none
     rows := rows.push (f,data)
@@ -610,6 +610,8 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
   return some pieces
 
 private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
+    (m : SinterModule) (policy : Option FoldPolicy) (entry : W → Nat)
+    (move : W → Nat → Array Nat → W)
     (rebase : Stencil → Nat → Array Nat → W) : Option (ByteArray × Array W × Array ObserveEntry) := do
   let capacity := pieces.foldl (fun n p => n + p.stencil.buf.bytes.size) seed.buf.size
   let mut bytes := ByteArray.emptyWithCapacity capacity ++ seed.buf.bytes
@@ -636,23 +638,31 @@ private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
       let pc := start + row.nativeOff.toNat
       guard (pc < 4294967296)
       observations := observations.push {row with nativeOff := pc.toUInt32}
-  let out ← CodeBuf.resolve ⟨bytes,fixes,observations⟩ targets blocks
-  return (out.bytes,funcs,out.obs)
+  let img : NativeImage W := ⟨⟨bytes,fixes,observations⟩,funcs,targets,blocks⟩
+  let img ← match policy with
+    | some p => img.foldIdenticalProcs m p entry move
+    | none => some img
+  let out ← img.buf.resolve img.targets img.blocks
+  return (out.bytes,img.funcs,out.obs)
 
-def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness) :
+def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy := {}) :
     IO (Option (ByteArray × X64.X64ModWitness)) := do
   let some pieces ← prepare job false heap m seed.funcs.size | return none
   let start ← IO.monoNanosNow
-  let some (bs,fs,obs) := splice seed pieces fun t pc blocks =>
+  let some (bs,fs,obs) := splice seed pieces m (if heap then some policy else none)
+      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
       ⟨t.witness.1,pc,blocks,t.witness.2⟩ | return none
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceX64 {(← IO.monoNanosNow)-start} ns"
   return some (bs,⟨fs,obs⟩)
 
-def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness) :
+def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy := {}) :
     IO (Option (ByteArray × Arm64.Arm64ModWitness)) := do
   let some pieces ← prepare job true heap m seed.funcs.size | return none
   let start ← IO.monoNanosNow
-  let some (bs,fs,obs) := splice seed pieces fun t pc blocks =>
+  let some (bs,fs,obs) := splice seed pieces m (if heap then some policy else none)
+      (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
       ⟨t.witness.1,pc,blocks⟩ | return none
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceArm64 {(← IO.monoNanosNow)-start} ns"
   return some (bs,⟨fs,obs⟩)

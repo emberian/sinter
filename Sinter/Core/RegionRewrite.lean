@@ -33,6 +33,61 @@ def pass : RegionPass analysis where
     cases n <;> simp only [reuse,evalRegion,atomRun,Assign.value]
     cases h : b.reg <;> simp only [h] at valid ⊢ <;> simp only [valid]
 
+/-- Fuse the numbering pass with its forward analysis. A long left spine
+of joins otherwise runs `post` once per enclosing sibling. The facts
+always describe the original region. Skip the final meet when no sibling
+will consume it, including for the root. -/
+def sweep (p : RegionPass analysis) (g : RegionFacts) (need : Bool) : SRegion → SRegion × RegionFacts
+  | .seq a b =>
+    let l := sweep p g true a
+    let r := sweep p l.2 need b
+    (p.applyAt g (.seq l.1 r.1),if need then r.2 else g)
+  | .join i a b =>
+    let l := sweep p g true a
+    let r := sweep p l.2 need b
+    (p.applyAt g (.join i l.1 r.1),if need then meet l.2 r.2 else g)
+  | .branch c y z os =>
+    let l := sweep p g need y
+    let r := sweep p g need z
+    (p.applyAt g (.branch c l.1 r.1 os),if need then meet l.2 r.2 else g)
+  | .switch i xs d os =>
+    (p.applyAt g (.switch i (xs.map fun x => (sweep p g false x).1) (sweep p g false d).1 os),
+      if need then post g (.switch i xs d os) else g)
+  | .loop h ps xs b os =>
+    (p.applyAt g (.loop h ps xs (sweep p (analysis.invariant g b) false b).1 os),
+      if need then post g (.loop h ps xs b os) else g)
+  | .letVal e b =>
+    (p.applyAt g (.letVal e (sweep p (analysis.enter g e) false b).1),
+      if need then post g (.letVal e b) else g)
+  | .step a => (p.applyAt g (.step a),if need then post g (.step a) else g)
+  | .linear c => (p.applyAt g (.linear c),if need then post g (.linear c) else g)
+  | .effect op => (p.applyAt g (.effect op),if need then post g (.effect op) else g)
+  | .cfg => (p.applyAt g .cfg,if need then post g .cfg else g)
+termination_by r => sizeOf r
+
+theorem sweep_eq (p : RegionPass analysis) (g : RegionFacts) (need : Bool) (r : SRegion) :
+    sweep p g need r = (p.visit g r, if need then post g r else g) := by
+  have post_eq : analysis.post = post := rfl
+  induction g,need,r using sweep.induct p with
+  | case1 g n a b left l r | case2 g n _ a b left l r =>
+    dsimp only [left] at r
+    rw [sweep,RegionPass.visit]
+    dsimp only
+    rw [r,l]
+    cases n <;> simp only [post_eq,post,↓reduceIte,Bool.false_eq_true]
+  | case3 g n _ a b _ l r =>
+    rw [sweep,RegionPass.visit]
+    dsimp only
+    rw [r,l]
+    cases n <;> simp only [post,↓reduceIte,Bool.false_eq_true]
+  | case4 g n i xs d os arms deflt =>
+    have h : (xs.map fun x => (sweep p g false x).1) = xs.map (p.visit g) :=
+      Array.map_congr_left (fun x hx => congrArg Prod.fst (arms x hx))
+    rw [sweep,RegionPass.visit,h,deflt]
+  | case5 _ _ _ _ _ _ _ ih | case6 _ _ _ _ ih =>
+    rw [sweep,RegionPass.visit,ih]
+  | case7 | case8 | case9 | case10 => rw [sweep,RegionPass.visit]
+
 end RegionCSE
 
 namespace RegionLICM

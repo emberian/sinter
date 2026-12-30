@@ -908,10 +908,21 @@ def room (d : AnfFunDecl) (st : Meta) (b : Nat) : Meta :=
   ⟨b + max (ceiling d.body) (d.params.map Prod.fst |>.foldr max 0) + 1,
    FieldShift st.layout d.layout b⟩
 
-def expandTail (plan : Plan) (go : Visit ds) (c : Site) (s : Vars) (st : Meta)
+/-- Read the current sweep table, including changes made by earlier
+callers. The equality argument is erased along with the simulation. -/
+structure Rows (ds : Table) where
+  data : Array AnfFunDecl
+  exact : data.toList = ds
+
+theorem Rows.hit (rows : Rows ds) {f : Nat} {d : AnfFunDecl} (h : rows.data[f]? = some d) :
+    ds[f]? = some d := by
+  rw [← rows.exact]
+  simpa using h
+
+def expandTail (rows : Rows ds) (plan : Plan) (go : Visit ds) (c : Site) (s : Vars) (st : Meta)
     (hot : Bool) (f : Nat) (as : List AnfAtom) (ha : ∀ x ∈ fv as, x ∈ s) :
     Option (Code ds c s (.tailCall f as)) := do
-  match hd : ds[f]? with
+  match hd : rows.data[f]? with
   | none => none
   | some d =>
     guard (eligible plan hot f d st && d.layout.wideResult == st.layout.wideResult)
@@ -919,10 +930,10 @@ def expandTail (plan : Plan) (go : Visit ds) (c : Site) (s : Vars) (st : Meta)
         ∀ x ∈ fv (as.map (atom c.base)), x < st.next then
       let a ← go ⟨st.next,c.dest,[],c.pins,[]⟩ (d.params.map Prod.fst)
         (room d st st.next) hot d.body
-      return inlineTail ht.1 hd ht.2.1 ha ht.2.2 a
+      return inlineTail ht.1 (rows.hit hd) ht.2.1 ha ht.2.2 a
     else none
 
-def expand {rep : SlotRep} (plan : Plan) (go : Visit ds) (hot : Bool) (x : Nat) (r : AnfRhs)
+def expand {rep : SlotRep} (rows : Rows ds) (plan : Plan) (go : Visit ds) (hot : Bool) (x : Nat) (r : AnfRhs)
     (h : ∀ y ∈ reads r, y ∈ s) (rest : Code ds c (x::s) e) :
     Option (Code ds c s (.letVal x r e rep)) :=
   match r with
@@ -930,7 +941,7 @@ def expand {rep : SlotRep} (plan : Plan) (go : Visit ds) (hot : Bool) (x : Nat) 
     let st := rest.state
     let j := st.next
     let b := j+1
-    match hd : ds[f]? with
+    match hd : rows.data[f]? with
     | none => none
     | some d =>
       guard (eligible plan hot f d st && d.layout.wideResult == st.layout.wide.contains (c.base+x))
@@ -938,18 +949,18 @@ def expand {rep : SlotRep} (plan : Plan) (go : Visit ds) (hot : Bool) (x : Nat) 
           (∀ x ∈ fv (as.map (atom c.base)), x < b) ∧ j ∉ c.pins then
         if low : as ≠ [] ∧ ∀ z ∈ s, c.base+z < b then
           if let some linear := spine ds b (d.params.map Prod.fst) d.body then
-            return inlineSpine ht.1 hd ht.2.1 h ht.2.2.1 low.1 low.2 (room d st b) linear rest
+            return inlineSpine ht.1 (rows.hit hd) ht.2.1 h ht.2.2.1 low.1 low.2 (room d st b) linear rest
         let a ← go ⟨b,some j,[],j::c.pins,[]⟩ (d.params.map Prod.fst) (room d st b) hot d.body
-        return inlineLet ht.1 hd ht.2.1 h ht.2.2.1 j ht.2.2.2 a rest
+        return inlineLet ht.1 (rows.hit hd) ht.2.1 h ht.2.2.1 j ht.2.2.2 a rest
       else none
   | _ => none
 
-def tryTail (plan : Plan) (go : Visit ds) (c : Site) (s : Vars) (st : Meta)
+def tryTail (rows : Rows ds) (plan : Plan) (go : Visit ds) (c : Site) (s : Vars) (st : Meta)
     (hot : Bool) (e : AnfExp) : Option (Code ds c s e) :=
   match e with
   | .letVal x (.directCall f as) (.ret (.var y)) rep =>
     if h : x = y ∧ c.dest = none ∧ ∀ z ∈ fv as, z ∈ s then do
-      let a ← expandTail plan go c s st hot f as h.2.2
+      let a ← expandTail rows plan go c s st hot f as h.2.2
       return by obtain ⟨rfl,hr,_⟩ := h; exact tailResult hr x f as a
     else none
   | _ => none
@@ -970,11 +981,11 @@ def returnsPaps (missing : Nat) : List AnfAlt → Bool
   | .mk _ _ _ b :: as => returnsPap missing b && returnsPaps missing as
 end
 
-def tryEta (plan : Plan) (go sub : Visit ds) (c : Site) (s : Vars) (st : Meta)
+def tryEta (rows : Rows ds) (plan : Plan) (go sub : Visit ds) (c : Site) (s : Vars) (st : Meta)
     (hot : Bool) (e : AnfExp) : Option (Code ds c s e) :=
   match e with
   | .letVal x (.directCall f as) (.letVal y (.applyN (.var z) more) k rep2) rep => do
-    match hd : ds[f]? with
+    match hd : rows.data[f]? with
     | none => none
     | some d =>
       guard (plan.cost hot f > 0 && returnsPap more.length d.body &&
@@ -993,17 +1004,17 @@ def tryEta (plan : Plan) (go sub : Visit ds) (c : Site) (s : Vars) (st : Meta)
             (d.params.map Prod.fst) (room d rest.state base) hot d.body
           return by
             obtain ⟨rfl,root,hl,ha,hm,hx,ne⟩ := h
-            exact inlineEta root hd hl ha hm hs.1 hs.2.1 hx ne j hs.2.2 a rest
+            exact inlineEta root (rows.hit hd) hl ha hm hs.1 hs.2.1 hx ne j hs.2.2 a rest
         else none
       else none
   | _ => none
 
-def copy (ds : Table) (plan : Plan) : Nat → Bool → Visit ds
+def copy (rows : Rows ds) (plan : Plan) : Nat → Bool → Visit ds
   | 0, _, _, _, _, _, _ => none
   | k+1, top, c, s, st, hot, e =>
-    let go := copy ds plan k top
-    let sub := copy ds plan k false
-    match (if top then tryEta plan go sub c s st hot e <|> tryTail plan sub c s st hot e else none) with
+    let go := copy rows plan k top
+    let sub := copy rows plan k false
+    match (if top then tryEta rows plan go sub c s st hot e <|> tryTail rows plan sub c s st hot e else none) with
     | some a => some a
     | none =>
       match e with
@@ -1012,7 +1023,7 @@ def copy (ds : Table) (plan : Plan) : Nat → Bool → Visit ds
       | .letVal x r e rep =>
         if h : ∀ y ∈ reads r, y ∈ s then do
           let t ← go c (x::s) st hot e
-          return (if top then expand plan sub hot x r h t else none).getD (letCode x r h t)
+          return (if top then expand rows plan sub hot x r h t else none).getD (letCode x r h t)
         else none
       | .ifScalar a u e =>
         if h : ∀ x ∈ av a, x ∈ s then do
@@ -1032,27 +1043,30 @@ def copy (ds : Table) (plan : Plan) : Nat → Bool → Visit ds
         else none
       | .tailCall f as =>
         if h : (∀ x ∈ fv as, x ∈ s) ∧ c.extra = [] then
-          some ((if top then expandTail plan sub c s st hot f as h.1 else none).getD
-            (tailCode ds c s st f as h.1 ((ds[f]?.map (·.layout.wideResult)).getD false) h.2))
+          some ((if top then expandTail rows plan sub c s st hot f as h.1 else none).getD
+            (tailCode ds c s st f as h.1 ((rows.data[f]?.map (·.layout.wideResult)).getD false) h.2))
         else none
       | _ => none
 
 def root : Site := ⟨0,none,[],[],[]⟩
 
-def visit (ds : Table) (a : Plan) (d : AnfFunDecl) :
+def visitFrom (rows : Rows ds) (a : Plan) (d : AnfFunDecl) :
     Option (Code ds root (d.params.map Prod.fst) d.body) := do
   let st : Meta := ⟨ceilingDecl d,d.layout⟩
-  let out ← copy ds a 256 true root (d.params.map Prod.fst) st a.hot d.body
+  let out ← copy rows a 256 true root (d.params.map Prod.fst) st a.hot d.body
   guard (depth out.exp < 231 && size out.exp ≤ size d.body + a.growth)
   return out
 
-def change (ds : Table) (a : Plan) (d : AnfFunDecl) : AnfFunDecl :=
-  match visit ds a d with
+def changeFrom (rows : Rows ds) (a : Plan) (d : AnfFunDecl) : AnfFunDecl :=
+  match visitFrom rows a d with
   | none => d
   | some t =>
     let bound := ({d with body := t.exp, signature := {}} : AnfFunDecl).layout.slots
     let slots := t.state.layout.slots.filter fun s => (bound.lookup s.1).isNone
     {d with body := t.exp, nextFreshId := t.state.next, signature := {d.signature with slots}}
+
+def visit (ds : Table) := visitFrom (ds := ds) ⟨ds.toArray,by simp⟩
+def change (ds : Table) := changeFrom (ds := ds) ⟨ds.toArray,by simp⟩
 
 def one (ds : Table) (f : Nat) (a : Plan) : Table :=
   match ds[f]? with
@@ -1123,8 +1137,8 @@ theorem one_sound (ds : Table) (f : Nat) (a : Plan) (g : Nat) (vs : List PureVal
   | some d =>
     simp only [Option.map_some]
     by_cases ek : f = k
-    · simp only [ite_eq_left ek,change]
-      cases visit ds a d with
+    · simp only [ite_eq_left ek,change,changeFrom]
+      cases visitFrom (ds := ds) ⟨ds.toArray,by simp⟩ a d with
       | none =>
         by_cases len : d.params.length = xs.length
         · simp [len]; exact b _ _ _
@@ -1187,7 +1201,7 @@ def components (g : Graph) : List (List Nat) :=
 def schedule (ds : Table) : List (Nat × Plan) :=
   let g := (ds.map (edges ·.body)).toArray
   let cs := components g
-  let recs := cs.flatMap fun
+  let recs := VarBits.ofList <| cs.flatMap fun
     | [f] => if g[f]!.contains f then [f] else []
     | xs => xs
   let uses := g.toList.foldl (init := Array.replicate g.size 0) fun acc es =>
@@ -1200,11 +1214,37 @@ def schedule (ds : Table) : List (Nat × Plan) :=
   cs.flatten.filterMap fun f =>
     if g[f]!.any (fun k => !recs.contains k) then some (f,{cost,hot := recs.contains f}) else none
 
-def sweep (ds : Table) (todo : List (Nat × Plan)) :=
+def sweepList (ds : Table) (todo : List (Nat × Plan)) :=
   todo.foldl (fun fs p => one fs p.1 p.2) ds
+
+private def updateRow (a : Array AnfFunDecl) (p : Nat × Plan) : Array AnfFunDecl :=
+  match a[p.1]? with
+  | none => a
+  | some d => a.set! p.1 (changeFrom (ds := a.toList) ⟨a,rfl⟩ p.2 d)
+
+private theorem updateRow_exact (a : Array AnfFunDecl) (p : Nat × Plan) :
+    (updateRow a p).toList = one a.toList p.1 p.2 := by
+  unfold updateRow one change
+  simp only [Array.getElem?_toList, Array.toArray_toList]
+  cases a[p.1]? <;> simp [Array.toList_set!]
+
+def sweep (ds : Table) (todo : List (Nat × Plan)) :=
+  (todo.foldl updateRow ds.toArray).toList
+
+theorem sweep_exact (ds : Table) (todo : List (Nat × Plan)) :
+    sweep ds todo = sweepList ds todo := by
+  suffices h : ∀ a : Array AnfFunDecl, (todo.foldl updateRow a).toList = sweepList a.toList todo by
+    simpa only [sweep, List.toList_toArray] using h ds.toArray
+  induction todo with
+  | nil => intro a; rfl
+  | cons p ps ih =>
+    intro a
+    rw [List.foldl_cons, ih, updateRow_exact]
+    rfl
 
 theorem sweep_sound (todo : List (Nat × Plan)) (ds : Table) (g : Nat) (vs : List PureVal) (v : PureVal) :
     (∃ i, C ds g vs i = some v) ↔ (∃ j, C (sweep ds todo) g vs j = some v) := by
+  rw [sweep_exact]
   induction todo generalizing ds with
   | nil => rfl
   | cons a as ih => exact (one_sound ds a.1 a.2 g vs v).trans (ih _)
@@ -1214,17 +1254,18 @@ def signature (d : AnfFunDecl) :=
 
 theorem sweep_signature (todo : List (Nat × Plan)) (ds : Table) (g : Nat) :
     ((sweep ds todo)[g]?).map signature = ds[g]?.map signature := by
+  rw [sweep_exact]
   induction todo generalizing ds with
   | nil => rfl
   | cons p ps ih =>
-    change ((sweep (one ds p.1 p.2) ps)[g]?).map signature = _
+    change ((sweepList (one ds p.1 p.2) ps)[g]?).map signature = _
     rw [ih,one_at]
     cases ds[g]? with
     | none => rfl
     | some d =>
       simp only [Option.map_some]
       split
-      · unfold change; split <;> rfl
+      · unfold change changeFrom; split <;> rfl
       · rfl
 
 end Sinter.Perceus.Inline

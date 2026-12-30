@@ -47,6 +47,18 @@ private def destructive : SinterFunc :=
     #[{ startOp := 0, endOp := 1, paramsOff := 0, paramsCnt := 2, tokParam := 2 }]
     #[.ret .i64 0 2] #[0,1]
 
+-- Check the altered prefix independently of the generated user procedure.
+-- This keeps the kernel from unfolding its lowering once per runtime row.
+private def altered := runtimeFuncs.set! ArrayLayout.prepare.toNat destructive
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 8000000 in
+private theorem altered_wf (tail : List SinterFunc) :
+    altered.toList.all (WfFast.check (altered.toList ++ tail)) = true := by
+  iterate 96
+    refine checkParts _ _ 1 (by as_aux_lemma => witness_refl) ?_
+  witness_refl
+
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 5000000 in
 theorem tooth_array_ssa_refuses_destructive_update :
@@ -54,10 +66,9 @@ theorem tooth_array_ssa_refuses_destructive_update :
     checkModuleWf m = true ∧ inspectCow m = false := by
   dsimp only
   constructor
-  · rw [checkModuleWf_eq_fast, checkModuleWfFast, Bool.and_eq_true]
+  · rw [checkModuleWf_eq_fast, checkSuffix_eq altered altered_wf _ (by witness_refl),
+        checkSuffix, Bool.and_eq_true]
     refine ⟨by decide +kernel, ?_⟩
-    iterate 97
-      refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
     check_next_proc
     decide +kernel
   · unfold inspectCow

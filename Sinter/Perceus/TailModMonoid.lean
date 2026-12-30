@@ -832,11 +832,20 @@ end TailModMonoid
 
 open TailModMonoid
 
+/-- A dynamic apply prevents installing even the first worker. Check
+closure once and keep the original order of potential recursive sites. -/
+private def candidates (ds : Table) : List Nat :=
+  let n := ds.length
+  if ds.all (fun d => closed n d.body) then
+    ds.zipIdx.filterMap fun (d,i) =>
+      if d.params.length ≤ 4 && (choose i d.body).isSome then some i else none
+  else []
+
 /-- Use only the original indices as candidates. A refused declaration
     stays in place, including its layout and calling convention. -/
 def tailModMonoid (m : AnfModule) : AnfModule :=
   if m.entryFunc < m.funcs.length then
-    { m with funcs := (List.range m.funcs.length).foldl tryOne m.funcs }
+    { m with funcs := (candidates m.funcs).foldl tryOne m.funcs }
   else m
 
 theorem tailModMonoid_sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :

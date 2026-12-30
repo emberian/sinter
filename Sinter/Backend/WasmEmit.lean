@@ -515,6 +515,11 @@ def scratch (fn : SinterFunc) : List WasmTy :=
   let width := fn.blocks.toList.foldl (fun n b => max n b.paramsCnt.toNat) 0
   (List.replicate width [.i64, .f32, .f64, .v128]).flatten
 
+private def straight : List SinterSlot → Sinter.Core.SRegion
+  | [] => .cfg
+  | [last] => .effect last
+  | op :: xs => .seq (Sinter.Core.instruction op) (straight xs)
+
 def lowerFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc := do
   let blocks ← c.fn.blockSlices
   let entry ← params c.fn 0
@@ -524,7 +529,9 @@ def lowerFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc
   let locals := c.fn.regTypes.toList.map ty
   if let [xs] := blocks.toList then
     if !(xs.any fun s => match s with | .br .. | .brCond .. | .brTable .. => true | _ => false) then
-      let body ← emitBlock c ⟨0,1,0,none⟩ xs
+      let r := Sinter.Core.elaborateRegion c.fn.numRegs.toNat (straight xs)
+      let ops ← Sinter.Core.RegionLower.flatten r
+      let body ← emitBlock c ⟨0,1,0,none⟩ ops
       return ⟨typeIdx, locals, init ++ body⟩
   let r := Sinter.Core.optimize c.fn.numRegs.toNat (Sinter.Core.layout c.fn blocks)
   match Direct.lower c r with
@@ -675,7 +682,7 @@ def vectorModule : SinterModule :=
 def vectorOutput := emitWasmModule vectorModule [("run",0)]
 
 theorem vector_wf : checkModuleWf vectorModule = true := by decide +kernel
-theorem vector_valid : vectorOutput.map validateWasmModule = some true := rfl
+theorem vector_valid : vectorOutput.map validateWasmModule = some true := by decide +kernel
 
 def wordAndMemory : Option StepOutcome → Option (UInt64 × List UInt8)
   | some (.returned v arenas _) => some (v,arenas[0]!.bytes.data.toList)

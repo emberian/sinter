@@ -38,6 +38,15 @@ theorem checkedRuntimeSlice_eval {src : SinterModule} {roots : List Nat} {count 
   · rintro ⟨out,eq,k,run⟩
     exact ⟨k,out,run,eq⟩
 
+/-- IO programs use the process allocator and a port stub. Keep the same
+    closed-source requirement as library compilation. -/
+inductive ProcessInput : ExecutableArtifact → Prop where
+  | indexed {plan : Dictionary.UnitPlan} {discover : Bool} {env : KEnv}
+      {specs : List (String × KName)} {fuel : Nat} {allowPartial : Bool}
+      {ops : OperationalBodies} {a : ExecutableArtifact}
+      (compiled : Dictionary.lowerIndexed env specs Runtime.processRuntime fuel allowPartial ops discover plan true =
+        .ok a) : ProcessInput a
+
 inductive HeapOrigin : SinterModule → Prop where
   | runtime : HeapOrigin Runtime.allocatorModule
   | anf (m : AnfModule) :
@@ -53,6 +62,10 @@ inductive HeapOrigin : SinterModule → Prop where
       {roots : List Nat} {p : Opt.RuntimeSlice}
       (compiled : Dictionary.lowerIndexed env specs Runtime.runtimeFuncs fuel allowPartial ops discover plan = .ok a)
       (linked : Opt.pruneUnreachableRuntime Runtime.runtimeFuncs.size roots a.ssa = some p) :
+      HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
+  | process {a : ExecutableArtifact} {roots : List Nat} {p : Opt.RuntimeSlice}
+      (compiled : ProcessInput a)
+      (linked : Opt.pruneUnreachableRuntime Runtime.processRuntime.size roots a.ssa = some p) :
       HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
   | kernel {bin : ByteArray} {specs : List (String × KName)} {fuel : Nat}
       {ir : SinterModule} {exports : List (String × Nat)}

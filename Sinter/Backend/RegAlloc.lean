@@ -5,6 +5,7 @@ import Sinter.Opt.SsaMin
 import Sinter.Backend.CodeBuf
 import Sinter.Ir.WfFast
 import Sinter.Ir.Sem
+import Sinter.Core.IsleRules
 
 /-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
 Tokens and shape guards erase. Copy preferences never merge interfering
@@ -557,6 +558,10 @@ def slotSupportedNative : SinterSlot → Bool
 /-- How the emitter represents a definition near a conditional branch. -/
 inductive BranchValue where
   | ordinary
+  | zeroBranch (input : VReg) (small equal : Bool)
+  | scaled (base index : VReg)
+  | paired (other : VReg)
+  | consumed
   | tag
   | copy
   | selectFlags (cc : CmpCond)
@@ -572,10 +577,42 @@ inductive BranchValue where
 structure BranchInfo where
   values : Array BranchValue := #[]
   delayed : Option VReg := none
+  -- Removed singleton trap blocks map to the last bounds failure.
+  pads : Array (Option UInt16) := #[]
   deriving Inhabited
 
 def BranchInfo.atReg (b : BranchInfo) (r : VReg) :=
   b.values[r.toNat]?.getD .ordinary
+
+def BranchInfo.redirect (b : BranchInfo) (t : UInt16) : UInt16 :=
+  ((b.pads[t.toNat]?).join).getD t
+
+def BranchInfo.falls (b : BranchInfo) (bi : Nat) (t : UInt16) : Bool :=
+  t.toNat == bi + 1 || (t.toNat == bi + 2 && (b.pads[bi+1]?).join.isSome)
+
+/-- Only unconditional trap blocks with no arguments, effects or observations
+    can become aliases. Keep any target reached by a table or an unconditional
+    fall-through. A conditional edge may fall through the removed pad to the
+    hot successor. Never discard the function entry. -/
+def outlineTrap11Blocks (fn : SinterFunc) (blocks : Array (List SinterSlot)) :
+    Array (Option UInt16) := Id.run do
+  let mut candidates := #[]
+  for i in [:blocks.size] do
+    if let some [.trap 11] := blocks[i]? then
+      if i != 0 && fn.blocks[i]!.paramsCnt == 0 then candidates := candidates.push i
+    if let some (.brTable ..) := blocks[i]!.getLast? then return #[]
+  if candidates.size < 2 then return #[]
+  let pad := candidates.back!
+  let mut pads := Array.replicate blocks.size none
+  for i in candidates do
+    if i == pad then break
+    match blocks[i-1]!.getLast? with
+    | some (.br t ..) => if t.toNat == i then continue
+    | some (.brCond _ t _ _ f ..) =>
+      if (t.toNat == i || f.toNat == i) && !(t.toNat == i+1 || f.toNat == i+1) then continue
+    | _ => pure ()
+    pads := pads.set! i (some pad.toUInt16)
+  return pads
 
 def entryFormals (fn : SinterFunc) : List VReg :=
   if fn.blocks.size > 0 then
@@ -631,11 +668,47 @@ private def earlyReturn? (fn : SinterFunc) (blocks : Array (List SinterSlot))
     | _ => true)
   return (v, start)
 
+/-- A scale and its only consuming ADD form one address expression.
+    Both temporaries die inside the window. The base and index are still
+    in their input locations because neither intermediate writes a register. -/
+private def scaledWord? (shift add mem : SinterSlot) (once : VReg → Bool) :
+    Option (VReg × VReg × VReg × VReg) := do
+  let .aluImm .shl64 sh index 3 := shift | none
+  let .alu .add64 addr x y := add | none
+  let base ← if x == sh then some y else if y == sh then some x else none
+  let (store,ptr,disp) ← match mem with
+    | .sliceLoad .w64 _ _ 0 p _ d => some (false,p,d)
+    | .sliceStore .w64 _ 0 p _ _ d => some (true,p,d)
+    | _ => none
+  guard (once sh && once addr && addr == ptr && disp < 32768)
+  -- Rebind the virtual inputs to the canonical operand positions.
+  let some (.xmem _ (.sib _ _ 3 _)) := (Core.Isle.selectForm .x64).apply?
+    (.indexed store (.imm .shl64 1 3) (.bin .add64 0 4) disp) | none
+  return (sh,addr,base,index)
+
+/-- Use the token result to identify a store. It is unique in the SSA
+    even though it has no physical location. -/
+private def pairWord? (p : AllocPlan) (a b : SinterSlot) : Option (VReg × VReg × VReg) := do
+  let (first,second,other,i,x,y,d,e) ← match a,b with
+    | .sliceLoad .w64 _ x 0 i t d, .sliceLoad .w64 _ y 0 j u e => do
+      guard (i == j && t == u && i != x && p.locOf x != p.locOf y)
+      pure (x,y,y,i,x,y,d,e)
+    | .sliceStore .w64 t 0 i x _ d, .sliceStore .w64 u 0 j y v e => do
+      guard (i == j && t == v)
+      pure (t,u,y,i,x,y,d,e)
+    | _,_ => none
+  guard ((Core.Isle.pairMode 13 d.toNat).isSome && e == d + 8)
+  let .physGpr _ := p.locOf i | none
+  let .physGpr _ := p.locOf x | none
+  let .physGpr _ := p.locOf y | none
+  return (first,second,other)
+
 /-- A fused definition must immediately precede its sole consumer in the
     same block. Count *all* uses, including edge arguments and dominated
     blocks. An adjacent one-use constant can become a compare immediate. -/
-def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List SinterSlot)) : BranchInfo := Id.run do
-  if fn.blocks.size == 1 then return {}
+def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List SinterSlot))
+    (privatePlan : Option (Bool × AllocPlan) := none) : BranchInfo := Id.run do
+  if fn.blocks.size == 1 && privatePlan.isNone then return {}
   let mut uses := Array.replicate fn.numRegs.toNat (0 : Nat)
   for block in blocks.toList do
     for sl in block do
@@ -660,6 +733,11 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
         if b == r && once r && n < 4096 then
           vs := vs.set! d.toNat (.immediate n)
           vs := vs.set! r.toNat .omit
+      | some (.aluImm .and64 d _ 1), .select .i64 r c _ _
+      | some (.alu .and64 d _ _), .select .i64 r c _ _ =>
+        if d == c && once d then
+          vs := vs.set! d.toNat (.flags .ne none)
+          vs := vs.set! r.toNat (.selectFlags .ne)
       | some (.cmp cc _ d _ _), .select .i64 r c _ _ =>
         if d == c && once d then
           let imm := match vs[d.toNat]! with
@@ -673,12 +751,14 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
     let .brCond c t _ tn f _ fnn _ :: sl :: rest := block.reverse | continue
     if !once c then continue
     match sl with
-    | .cmp cc _ d .. =>
+    | .cmp cc small d lhs _ =>
       if d == c then
         let imm := match vs[d.toNat]! with
           | .immediate n => some n
           | _ => none
-        vs := vs.set! c.toNat (.flags cc imm)
+        if privatePlan.any Prod.fst && imm == some 0 && (cc == .eq || cc == .ne) then
+          vs := vs.set! c.toNat (.zeroBranch lhs small (cc == .eq))
+        else vs := vs.set! c.toNat (.flags cc imm)
     | .alu .or64 d a b =>
       -- Encode the common immediate-or-small guard in carry. The first
       -- instruction still reads x at its original PC, even if it dies here.
@@ -713,10 +793,33 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
         else
           for r in [u,w,c] do vs := vs.set! r.toNat .copy
     | _ => pure ()
-  let info : BranchInfo := { values := vs }
+  let mut pads := #[]
+  if let some (arm,plan) := privatePlan then
+    pads := outlineTrap11Blocks fn blocks
+    for block in blocks do
+      let mut prev := none
+      let mut before := none
+      for sl in block do
+        if let some last := prev then
+          if arm then
+            if let some (a,b,data) := pairWord? plan last sl then
+              if vs[a.toNat]? == some .ordinary && vs[b.toNat]? == some .ordinary then
+                vs := vs.set! a.toNat (.paired data)
+                vs := vs.set! b.toNat .consumed
+          else if let some first := before then
+            if let some (sh,addr,x,y) := scaledWord? first last sl once then
+              let ordinary := match sl with
+                | .sliceLoad _ _ d .. => vs[d.toNat]? == some .ordinary
+                | _ => true
+              if ordinary && vs[sh.toNat]? == some .ordinary && vs[addr.toNat]? == some .ordinary then
+                vs := vs.set! sh.toNat .consumed
+                vs := vs.set! addr.toNat (.scaled x y)
+        before := prev
+        prev := some sl
+  let info : BranchInfo := { values := vs, pads }
   if canDelay then
     if let some (r, start) := earlyReturn? fn blocks info then
-      return { values := vs.set! r.toNat .result, delayed := some start }
+      return { info with values := vs.set! r.toNat .result, delayed := some start }
   return info
 
 def branchInfo (fn : SinterFunc) (canDelay : Bool) : BranchInfo :=
@@ -1158,14 +1261,13 @@ variable {m : SinterModule}
 
 -- Share the module table across all checks of the uncached suffix.
 def wf (c : ModuleReplay m) : Bool :=
-  let mods := m.funcs.toList
   m.entryFunc.toNat < m.funcs.size &&
     (c.rows.toList.drop c.certified).all fun (f,d) =>
-      WfFast.checkSlices mods f (f.opsSlab.size == 16 * f.numOps.toNat) d.slices
+      WfFast.replay m.funcs f d.slices
 
 theorem wf_eq (c : ModuleReplay m) : c.wf = checkModuleWf m := by
   have e := c.prefixWf
-  simp only [wf, WfFast.checkSlices_eq, checkModuleWf]
+  simp only [wf, ← WfFast.checkFuncSlices_eq_replay, checkModuleWf]
   conv => rhs; arg 2; arg 1; rw [← List.take_append_drop c.certified m.funcs.toList]
   rw [List.all_append,e,Bool.true_and]
   simp only [c.valid,Array.toList_map,← List.map_drop,List.all_map,Function.comp_def,

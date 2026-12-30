@@ -40,15 +40,16 @@ theorem Fact.move {ρ σ : PureEnv} {v : PureVal} {f : Fact} (h : f.TrueOf ρ v)
   all_goals simp only [TrueOf]; rw [← Agree.atoms a]; exact h
 
 /-- A recorded operand must also have a slot. This lets the common fresh
-    binder path avoid walking the array to kill stale constructor facts. -/
+    binder path avoid scanning for stale constructor facts. The persistent
+    map shares outer facts across branches even for sparse global IDs. -/
 structure FactCtx where
-  slots : Array (Option Fact) := #[]
+  slots : Std.TreeMap Nat Fact := {}
   layout : FieldLayout := {}
 
 namespace FactCtx
 variable {Γ : FactCtx} {ρ : PureEnv} {x : Nat} {v : PureVal} {f : Fact}
 
-def lookup (Γ : FactCtx) (x : Nat) := Γ.slots[x]?.getD none
+def lookup (Γ : FactCtx) (x : Nat) := Γ.slots[x]?
 def Holds (Γ : FactCtx) (ρ : PureEnv) : Prop :=
   ∀ x f, Γ.lookup x = some f →
     (∃ v, ρ.lookup? x = some v ∧ f.TrueOf ρ v) ∧ ∀ y ∈ f.deps, (Γ.lookup y).isSome
@@ -56,12 +57,11 @@ def Holds (Γ : FactCtx) (ρ : PureEnv) : Prop :=
 theorem empty (ρ : PureEnv) (layout : FieldLayout := {}) : Holds {layout} ρ := by simp [Holds,lookup]
 
 def store (Γ : FactCtx) (x : Nat) (f : Fact) : FactCtx :=
-  ⟨(Demand.grow Γ.slots x none).set x (some f) (Demand.size_grow ..),Γ.layout⟩
+  ⟨Γ.slots.insert x f,Γ.layout⟩
 
 theorem read_store (Γ : FactCtx) (x y : Nat) (f : Fact) :
     (Γ.store x f).lookup y = if x = y then some f else Γ.lookup y := by
-  simp only [lookup,store,Array.getElem?_set]
-  split <;> simp [Demand.get_grow]
+  simp only [lookup,store,Std.TreeMap.getElem?_insert,Std.LawfulEqCmp.compare_eq_iff_eq]
 
 def record (Γ : FactCtx) (x : Nat) (f : Fact) :=
   Γ.store x (if f.deps.all (fun y => (Γ.lookup y).isSome) then f else .bound)
@@ -94,13 +94,12 @@ def invalidate (x : Nat) (f : Fact) : Fact :=
   if x ∈ f.deps then .bound else f
 
 def rebind (Γ : FactCtx) (x : Nat) : FactCtx :=
-  ⟨(Γ.store x .bound).slots.map (Option.map (invalidate x)),Γ.layout⟩
+  ⟨(Γ.store x .bound).slots.map (fun _ => invalidate x),Γ.layout⟩
 
 theorem lookup_rebind (Γ : FactCtx) (x y : Nat) : (Γ.rebind x).lookup y =
     if x = y then some .bound else (Γ.lookup y).map (invalidate x) := by
   have e : (Γ.rebind x).lookup y = ((Γ.store x .bound).lookup y).map (invalidate x) := by
-    simp only [lookup,rebind,Array.getElem?_map]
-    cases (Γ.store x .bound).slots[y]? <;> rfl
+    simp only [lookup,rebind,Std.TreeMap.getElem?_map]
   rw [e,read_store]; split <;> rfl
 
 def fresh (Γ : FactCtx) (x : Nat) := if (Γ.lookup x).isSome then Γ.rebind x else Γ
@@ -632,12 +631,12 @@ def mapArms (go : ∀ Γ e, Tree Γ e) (seed : Support) (Γ : FactCtx) (x : Nat)
 /-- One descent. Rules never have to reason about jumps, the evaluation
     stack, or the tables of recursive procedures to use this interface. -/
 def descend (p : Plan) (go : ∀ Γ e, Tree Γ e) (Γ : FactCtx) (e : AnfExp) : Tree Γ e :=
-  let seed := if p.demand then some (#[],[]) else none
+  let seed : Support := if p.demand then some ({},[]) else none
   match e with
   | .ret a => ⟨.ret a,read seed (av a),by
       intro ds ρ σ js _ h n
       rw [eRet,eRet,h.reads.1.atom]; exact (Rel.const _ _).both⟩
-  | .jmp i as => ⟨.jmp i as,read (if p.demand then some (#[],[i]) else none) (fv as),by
+  | .jmp i as => ⟨.jmp i as,read (if p.demand then some ({},[i]) else none) (fv as),by
       intro ds ρ σ js _ h n
       rw [eJmp,eJmp,h.reads.1.atoms]; exact (Rel.option _ (stableJ ds n js i)).both⟩
   | .tailCall i as => ⟨.tailCall i as,read seed (fv as),by

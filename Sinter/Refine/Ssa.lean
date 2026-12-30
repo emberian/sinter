@@ -78,6 +78,7 @@ theorem flow_refines (fn : SinterFunc) :
 -- The escape code denotes an exact finite value. The ordinary projection
 -- observes only UInt32 cells, including the distinct infinity sentinel.
 private def readCost (t : Min.Table) (i : Nat) : Option Nat :=
+  if i ≥ t.data.size then t.sparse[i]? else
   match U32Table.lookup t.data i with
   | some 0xfffffffe => t.large.findSomeRev? (fun p => if p.1 == i then some p.2 else none)
   | v => v
@@ -86,7 +87,8 @@ private theorem cost_eq (t : Min.Table) : readCost t = t.get := by
   funext i
   unfold readCost U32Table.lookup Min.Table.get
   by_cases hi : i < t.data.size
-  · simp only [dite_eq_left hi, beq_iff_eq]
+  · rw [ite_eq_right (Nat.not_le_of_gt hi)]
+    simp only [dite_eq_left hi, beq_iff_eq]
     by_cases missing : t.data[i] = U32Table.infinity
     · rw [ite_eq_left missing,ite_eq_left missing]
     · rw [ite_eq_right missing,ite_eq_right missing]
@@ -97,7 +99,7 @@ private theorem cost_eq (t : Min.Table) : readCost t = t.get := by
         split
         · rename_i he; exact (ne (Option.some.inj he)).elim
         · rfl
-  · rw [dite_eq_right hi,dite_eq_right hi]
+  · rw [ite_eq_left (Nat.le_of_not_gt hi), dite_eq_right hi]
 
 structure DistView where
   ins : Nat → Option Nat

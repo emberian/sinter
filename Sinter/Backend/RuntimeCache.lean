@@ -95,12 +95,11 @@ def certifyRuntime {src dst : SinterModule} {roots : List Nat} {p : Opt.RuntimeS
 
 def prepareSuffix (m : SinterModule) (p : Opt.RuntimeSlice) (cache : ModuleReplay m) : Option (Array DecodedFunc) := do
   guard (m.entryFunc.toNat < m.funcs.size && sameRuntime m p)
-  let mods := m.funcs.toList
   let mut ds := #[]
   for i in [p.rtCount:m.funcs.size] do
     let f ← m.funcs[i]?
     let data := cache.fetch i f
-    guard (WfFast.checkSlices mods f (f.opsSlab.size == 16 * f.numOps.toNat) data.slices)
+    guard (WfFast.replay m.funcs f data.slices)
     ds := ds.push (← data.native)
   return ds
 

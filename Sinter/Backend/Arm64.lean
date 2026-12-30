@@ -1119,7 +1119,8 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
     let formals := if h : tgt.toNat < fn.blocks.size then
       (fn.getArgs fn.blocks[tgt.toNat].paramsOff fn.blocks[tgt.toNat].paramsCnt).getD [] else []
     let moves := emitParallelMoves plan plan actuals formals
-    if tgt.toNat == bi + 1 then some moves else
+    let tgt := info.redirect tgt
+    if info.falls bi tgt then some moves else
     let pc : Int := (curOff + moves.length : Nat)
     some (moves ++ jump tgt pc)
   | .brCond c t toff tn f foff fnn _ =>
@@ -1129,7 +1130,14 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
       emitParallelMoves plan plan ((fn.getArgs o n).getD []) formals
     let tm := moves t toff tn
     let fm := moves f foff fnn
+    let t := info.redirect t
+    let f := info.redirect f
     let (head, test) := match info.atReg c with
+      | .zeroBranch input small equal =>
+        let (pre,r) := gprInput plan input x13
+        (pre, fun (inv : Bool) (d : Int) =>
+          (encCbz64 r d ^^^ (if small then 0x80000000 else 0)) |||
+            (if inv == equal then 0x01000000 else 0))
       | .flags cc _ => (Encoding.nil, fun (inv : Bool) (d : Int) =>
         let cond := armCondCode cc ^^^ (if inv then 1 else 0)
         ((0x54000000 : UInt32) ||| (((Int32.ofInt (d / 4)).toUInt32 &&& 0x7ffff) <<< 5) ||| cond))
@@ -1137,7 +1145,7 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
         let (pre,r) := gprInput plan c x13
         (pre, fun inv d => (encCbz64 r d ||| if inv then 0 else 0x01000000))
     let base := curOff + head.length
-    let flip := t.toNat == bi + 1 || (!tm.isEmpty && fm.isEmpty && f.toNat != bi + 1)
+    let flip := info.falls bi t || (!tm.isEmpty && fm.isEmpty && !info.falls bi f)
     let (a, am, b, bm) := if flip then (f,fm,t,tm) else (t,tm,f,fm)
     let target := fun (r : UInt16) => ((blkOffs[r.toNat]?.getD 0 : Nat) : Int)
     let d := target a - base
@@ -1147,7 +1155,7 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
         else Encoding.fix (.block fi a.toNat) (.imm19 (test flip 0))
       else
         Encoding.word (test (!flip) (8 + am.length : Nat)) ++ am ++ jump a (base + 4 + am.length : Nat)
-    let last := if b.toNat == bi + 1 then Encoding.nil else
+    let last := if info.falls bi b then Encoding.nil else
       jump b (base + first.length + bm.length : Nat)
     if direct && a.toNat < blkOffs.size && (d < -1048576 || d ≥ 1048576) then none
     else some (head ++ first ++ bm ++ last)
@@ -1170,8 +1178,9 @@ def emitTermSlot? (fn : SinterFunc) (plan : AllocPlan) (funcOffs blkOffs : Array
         loadVRegInto plan valReg x0
     if bi == 1 && info.delayed.isSome then some (Encoding.word encRet)
     else some (loadRet ++ teardown ++ Encoding.word encRet)
-  | .trap _ =>
-    some (Encoding.word encBrk)
+  | .trap n =>
+    if n == 11 && (info.pads[bi]?).join.isSome then some Encoding.nil
+    else some (Encoding.word encBrk)
   | .const64 .. | .mov .. | .alu .. | .aluImm .. | .wide .. | .cmp .. | .select ..
   | .atomicLoad64 .. | .atomicStore64 .. | .atomicCas64 .. | .atomicRmw64 .. | .atomicFence ..
   | .sliceLoad .. | .sliceStore .. | .atomicOr64 .. | .viewLen .. | .observePt .. | .call ..
@@ -1274,6 +1283,17 @@ def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   heapBodySlotWith? (callLiveTable fn) fn plan offs pc sl
 
+/-- Both transfers use the same captured arena-relative base. Offset
+    mode has no writeback, including when the second result aliases it. -/
+private def heapPair (plan : AllocPlan) (store : Bool) (i a b : VReg) (d : UInt32) :
+    Option Encoding := do
+  let .physGpr base := plan.locOf i | none
+  let .physGpr x := plan.locOf a | none
+  let .physGpr y := plan.locOf b | none
+  let op := if store then encStp64 else encLdp64
+  return Encoding.word (encAddReg true x13 heapBase (physGprOf base)) ++
+    Encoding.word (op 2 (physGprOf x) (physGprOf y) x13 d.toNat)
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1287,11 +1307,21 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         else fallback ()
       | _ => fallback ()
     else emitBodySlotWith? live fn plan offs
-  if fn.blocks.size == 1 then normal else
+  if !heap && fn.blocks.size == 1 then normal else
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
     let setup := if delayed then delayedSetup else Encoding.nil
     let bytes ← match sl with
+    | .sliceLoad .w64 _ d 0 i _ off =>
+      match info.atReg d with
+      | .paired b => heapPair plan false i d b off
+      | .consumed => some Encoding.nil
+      | _ => normal (pc + setup.length) sl
+    | .sliceStore .w64 t 0 i a _ off =>
+      match info.atReg t with
+      | .paired b => heapPair plan true i a b off
+      | .consumed => some Encoding.nil
+      | _ => normal (pc + setup.length) sl
     | .const64 _ d n =>
       match info.atReg d with
       | .omit => some Encoding.nil
@@ -1299,7 +1329,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
       | _ => normal (pc + setup.length) sl
     | .cmp cc is32 d a b =>
       match info.atReg d with
-      | .omit => some Encoding.nil
+      | .zeroBranch .. | .omit => some Encoding.nil
       | .immediate n =>
         let (pre,x) := gprInput plan a x13
         let (dst,wb) := gprOutput plan d
@@ -1397,6 +1427,7 @@ private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : Prepared
   let setup := frameSetup fn plan heap d.usesTable d.hasCalls
   let teardown := emitFrameTeardown fn plan heap d.usesTable d.hasCalls
   let info := branchInfoWith fn (heap && (incoming fn plan heap d.usesTable d.hasCalls).isEmpty) d.flow.bodies
+    (if heap then some (true,plan) else none)
   { toDecodedFunc := d, plan, info, setup, teardown }
 
 def physical (a : AllocPlan) : RegLoc → PhysLoc
@@ -1410,6 +1441,7 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
 heap calls enter after the public bridge. Observations use absolute PCs. -/
 private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
     (seed : NativeImage Arm64FuncWitness)
+    (port : Option (Nat × Encoding) := none)
     (plans : Array PreparedFunc := #[]) (callees : SinterModule := m) : Option (NativeImage Arm64FuncWitness) := do
   let nf := m.funcs.size
   let start := seed.funcs.size
@@ -1428,6 +1460,14 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
       | none => do pure (prepare fn (← decoded[fi-start]?) heap)
     guard (entryValid p.plan (entryFormals fn))
     let entry := cursor
+    if let some (i,bytes) := port then
+      if i == fi then
+        targets := targets.push entry
+        funcs := funcs.push ⟨p.plan,entry,#[]⟩
+        blocks := blocks.push #[]
+        let (c,rev,fs) := CodeBuf.appendChunk bytes cursor revChunks fixes
+        cursor := c; revChunks := rev; fixes := fs
+        continue
     if heap then
       let (c', r', f') := CodeBuf.appendChunk (heapEntryFor fn.arity) cursor revChunks fixes
       cursor := c'; revChunks := r'; fixes := f'
@@ -1467,13 +1507,25 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
   let suffix := ByteArray.mk ⟨revChunks.reverse.flatten⟩
   return ⟨⟨seed.buf.bytes ++ suffix, fixes, obs⟩,funcs,targets,blocks⟩
 
-private def finishImage (img : NativeImage Arm64FuncWitness) : Option (ByteArray × Arm64ModWitness) := do
+private def finishImage (m : SinterModule) (policy : Option FoldPolicy) (img : NativeImage Arm64FuncWitness) : Option (ByteArray × Arm64ModWitness) := do
+  let img ← match policy with
+    | some p => img.foldIdenticalProcs m p (·.entryOff) fun w pc bs =>
+        { w with entryOff := pc, blkOffs := bs }
+    | none => some img
   let out ← img.buf.resolve img.targets img.blocks
   return (out.bytes, ⟨img.funcs,out.obs⟩)
 
 private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc) :
     Option (ByteArray × Arm64ModWitness) := do
-  finishImage (← emitImage heap m decoded {})
+  finishImage m none (← emitImage heap m decoded {})
+
+/-- Give the Darwin process procedure a real slot in the call table. -/
+def emitProcessArm64 (m : SinterModule) (_wf : checkModuleWf m = true)
+    (port : List UInt8) (i : Nat) : Option (ByteArray × Arm64ModWitness) := do
+  let f ← m.funcs[i]?
+  guard (f.name == "mach_process" && f.arity == 3 && !port.isEmpty && port.length % 4 == 0)
+  finishImage m none (← emitImage false m (← m.funcs.mapM decodeNative) {}
+    (some (i,port.encode Encoding.one)))
 
 /-- Emit a locally resolved stencil using the actual linked image to
     decide whether a retain call may be inlined. -/
@@ -1491,21 +1543,25 @@ def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
 
 /-- Prepare user functions lazily for this ISA. Even an unchanged job
     lays out every user block and resolves the complete call graph. -/
-def prepareSpliced (src : SinterModule ⊕ Perceus.HeapProgram) (users : Array DecodedFunc) :
+def prepareSpliced (src : SinterModule ⊕ Perceus.HeapProgram) (users : Array DecodedFunc)
+    (policy : FoldPolicy := {}) :
     NativeImage Arm64FuncWitness → Option (ByteArray × Arm64ModWitness) :=
   let m := src.elim id (·.ir)
   let plans := Thunk.mk fun _ =>
     users.mapIdx fun i d => prepare m.funcs[m.funcs.size - users.size + i]! d src.isRight
   fun seed => do
     guard (users.size + seed.funcs.size == m.funcs.size)
-    finishImage (← emitImage src.isRight m users seed (plans := plans.get))
+    finishImage m (if src.isRight then some {policy with fixed := seed.funcs.size} else none)
+      (← emitImage src.isRight m users seed (plans := plans.get))
 
 /-- A shared decode must come from this exact input. Heap addressing is
 available only through the lowering pipeline's provenance witness. -/
 def emitPrepared (src : SinterModule ⊕ Perceus.HeapProgram)
     (_wf : checkModuleWf (src.elim id (·.ir)) = true)
-    (d : { d : Array DecodedFunc // (src.elim id (·.ir)).funcs.mapM decodeNative = some d }) :=
-  emitDecoded src.isRight (src.elim id (·.ir)) d.val
+    (d : { d : Array DecodedFunc // (src.elim id (·.ir)).funcs.mapM decodeNative = some d })
+    (policy : FoldPolicy := {}) : Option (ByteArray × Arm64ModWitness) := do
+  let m : SinterModule := src.elim id Perceus.HeapProgram.ir
+  finishImage m (if src.isRight then some policy else none) (← emitImage src.isRight m d.val {})
 
 private def emitWith (heap : Bool) (m : SinterModule) := do
   let d := (← m.funcs.toList.mapM decodeNative).toArray
@@ -1529,7 +1585,10 @@ def offsetsArm64 (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : Array
     let table := data.table
     let calls := data.calls
     let live := indexCallLive fn.numRegs.toNat data.points.calls
-    let info := if fn.blocks.size == 1 then ({} : BranchInfo) else
+    let info := if heap then
+        branchInfoWith fn (Arm64.incoming fn a true table calls).isEmpty
+          (data.slices.getD #[]) (some (true,a))
+      else if fn.blocks.size == 1 then ({} : BranchInfo) else
       branchInfoWith fn (heap && (Arm64.incoming fn a false table calls).isEmpty) (data.slices.getD #[])
     let setup := Arm64.frameSetup fn a heap table calls
     let teardown := Arm64.emitFrameTeardown fn a heap table calls
@@ -1537,7 +1596,7 @@ def offsetsArm64 (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : Array
     let prologue := if heap then Arm64.heapEntryFor fn.arity ++
         (if info.delayed.isSome then Encoding.nil else setup ++ Arm64.incoming fn a true table calls)
       else setup ++ Arm64.incoming fn a false table calls
-    layoutFunc fn {
+    (if heap then layoutPrivate else @layoutFunc) fn {
       plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
       prologue
       body := Arm64.bodyWithFrame heap (some ir) live fn a offsets info setup

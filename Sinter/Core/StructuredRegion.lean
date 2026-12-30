@@ -1,6 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Core.RegionLayout
-import Sinter.Core.RegionRewrite
+import Sinter.Core.ScopedAeGraph
 
 /-! Structured machine middle end. RegionIR defines the constructors and
 their interpreter. RegionLift and RegionLayout compose certified open
@@ -10,21 +9,32 @@ set_option autoImplicit false
 namespace Sinter.Core
 open Sinter.Ir
 
-/-- Install invariant bindings before numbering. The numbering traversal
-can reuse either a preheader value or a local available on every path. -/
-def optimize (numRegs : Nat) (r : SRegion) : SRegion :=
-  let moved := RegionLICM.pass.visit () r
-  let numbered := RegionCSE.pass.visit ⟨numRegs,[]⟩ moved
+/-- Recover equal values carried in the same parameter by disjoint
+predecessors. Leave cheap immediates to the call-aware elaborator. -/
+private def mergeValues : RegionPass analysis where
+  rule g r := if (match r with
+    | .step (.set a) => ScopedAeGraph.cheap a.expr
+    | _ => true) then none else RegionCSE.pass.rule g r
+  sound := by
+    intro g ρ s r r' hit hg
+    split at hit <;> split at hit <;> first | contradiction | exact RegionCSE.pass.sound hit hg
+
+/-- Number, fold and move pure operations while branches are still visible.
+Convert the resulting diamonds into linear plans last. -/
+def optimize (numRegs : Nat) (r : SRegion) (joinCopies := true) : SRegion :=
+  let elaborated := elaborateRegion numRegs r
+  let numbered := if joinCopies then (RegionCSE.sweep mergeValues ⟨numRegs,[]⟩ false elaborated).1 else elaborated
   RegionIfConvert.pass.visit () numbered
 
-theorem optimize_ok (m : SinterModule) (r : SRegion) (ρ : Cache) (n : Nat) (s : ExecState) :
-    evalRegion m ρ (optimize s.regs.size r) n s = evalRegion m ρ r n s := by
-  have h : analysis.Holds ⟨s.regs.size,[]⟩ ρ s :=
-    ⟨Nat.le_refl _,by simp⟩
+theorem optimize_ok (m : SinterModule) (r : SRegion) (ρ : Cache) (n : Nat) (s : ExecState)
+    (joinCopies := true) :
+    evalRegion m ρ (optimize s.regs.size r joinCopies) n s = evalRegion m ρ r n s := by
   unfold optimize
-  rw [RegionIfConvert.pass.visit_sound _ _ _ _ _ _ trivial,
-      RegionCSE.pass.visit_sound _ _ _ _ _ _ h,
-      RegionLICM.pass.visit_sound _ _ _ _ _ _ trivial]
+  have h : analysis.Holds ⟨s.regs.size,[]⟩ ρ s := ⟨Nat.le_refl _,by simp⟩
+  rw [RegionIfConvert.pass.visit_sound _ _ _ _ _ _ trivial]
+  split
+  · rw [RegionCSE.sweep_eq, mergeValues.visit_sound _ _ _ _ _ _ h, elaborateRegion_ok]
+  · exact elaborateRegion_ok ..
 
 def compile (f : SinterFunc) := optimize f.numRegs.toNat (liftFunc f)
 

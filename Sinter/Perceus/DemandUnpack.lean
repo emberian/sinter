@@ -49,8 +49,8 @@ def single : List AnfAtom → Uses
 
 /-- Unknown code, escaping captures and replicated elements can use an
     argument arbitrarily often. Ordinary stores transfer one reference. -/
-def rhs (t : Table) : AnfRhs → Uses
-  | .directCall f as => args (row t f) as
+def rhs (t : Nat → Row) : AnfRhs → Uses
+  | .directCall f as => args (t f) as
   | .atom a | .arrayReserve a => atom .usedOnce a
   | .prim _ a b => single [a,b]
   | .returnFields _ as | .ctorBox _ as | .reuseCtor _ _ as | .mkArray as => single as
@@ -69,9 +69,9 @@ def many : ParamDemand → ParamDemand
   | _ => .usedMany
 
 mutual
-def uses (t : Table) : AnfExp → Uses
+def uses (t : Nat → Row) : AnfExp → Uses
   | .ret a => atom .usedOnce a
-  | .tailCall f as => args (row t f) as
+  | .tailCall f as => args (t f) as
   | .letVal v r b _ => fun x => (rhs t r x).plus (hide [v] (uses t b) x)
   | .ifScalar a l r => fun x => (atom .usedOnce a x).plus ((uses t l x).join (uses t r x))
   | .cases v as d => fun x => (atom .usedOnce (.var v) x).plus ((arms t as x).join
@@ -82,13 +82,211 @@ def uses (t : Table) : AnfExp → Uses
   | .jmp _ as => args [] as
   | .jp _ ps j b => fun x => (many (hide ps (uses t j) x)).plus (uses t b x)
 
-def arms (t : Table) : List AnfAlt → Uses
+def arms (t : Nat → Row) : List AnfAlt → Uses
   | [] => fun _ => .absent
   | .mk _ _ vs b :: rest => fun x => (hide vs (uses t b) x).join (arms t rest x)
 end
 
+def indexed (rows : Array Row) (f : Nat) : Row := rows[f]?.getD []
+
+theorem indexed_eq (t : Table) : indexed t.toArray = row t := by
+  funext f
+  simp [indexed, row]
+
+/- The two masks record nonzero and repeated demand. Bound the shift
+independently of the global fresh-name counter. A sparse formal outside
+the window gets its own window, preserving arbitrary ANF variable IDs. -/
+namespace Masks
+
+structure Facts where
+  seen : Nat := 0
+  repeated : Nat := 0
+
+def get (a : Facts) (i : Nat) : ParamDemand :=
+  if a.repeated.testBit i then .usedMany else if a.seen.testBit i then .usedOnce else .absent
+
+def seq (a b : Facts) : Facts :=
+  ⟨a.seen ||| b.seen, a.repeated ||| b.repeated ||| (a.seen &&& b.seen)⟩
+
+def choice (a b : Facts) : Facts :=
+  ⟨a.seen ||| b.seen, a.repeated ||| b.repeated⟩
+
+def repeatUse (a : Facts) : Facts := ⟨a.seen, a.seen ||| a.repeated⟩
+
+def inside (base x : Nat) := base ≤ x ∧ x < base + 256
+
+instance (base x : Nat) : Decidable (inside base x) := by unfold inside; infer_instance
+
+def bit (base x : Nat) := if inside base x then 1 <<< (x-base) else 0
+
+def clear (base : Nat) (vs : List Nat) (a : Facts) : Facts :=
+  let mask := vs.foldl (fun m v => m ||| bit base v) 0
+  ⟨a.seen ^^^ (a.seen &&& mask), a.repeated ^^^ (a.repeated &&& mask)⟩
+
+def one (base : Nat) (k : ParamDemand) : AnfAtom → Facts
+  | .scalar _ => {}
+  | .var x =>
+    let b := bit base x
+    match k with
+    | .absent => {}
+    | .usedOnce => ⟨b,0⟩
+    | .usedMany => ⟨b,b⟩
+
+def actuals (base : Nat) : Row → List AnfAtom → Facts
+  | _, [] => {}
+  | ds, a::as => seq (one base (head ds) a) (actuals base ds.tail as)
+
+def singles (base : Nat) : List AnfAtom → Facts
+  | [] => {}
+  | a::as => seq (one base .usedOnce a) (singles base as)
+
+def readRhs (base : Nat) (t : Nat → Row) : AnfRhs → Facts
+  | .directCall f as => actuals base (t f) as
+  | .atom a | .arrayReserve a => one base .usedOnce a
+  | .prim _ a b => singles base [a,b]
+  | .returnFields _ as | .ctorBox _ as | .reuseCtor _ _ as | .mkArray as => singles base as
+  | .readResult v .. | .projField v _ | .arrayLen v => one base .usedOnce (.var v)
+  | .arrayGet v i _ | .arrayPushCow v i => singles base [.var v,i]
+  | .arraySetCow v i a | .arraySwapCow v i a => singles base [.var v,i,a]
+  | .dispatch _ a as | .applyN a as => actuals base [] (a::as)
+  | .papData _ _ _ as | .mkPap _ _ as | .runtimeCall _ as => actuals base [] as
+  | .arrayReplicate n a => actuals base [.usedOnce,.usedMany] [n,a]
+
+mutual
+def scan (base : Nat) (t : Nat → Row) : AnfExp → Facts
+  | .ret a => one base .usedOnce a
+  | .tailCall f as => actuals base (t f) as
+  | .letVal v r b _ => seq (readRhs base t r) (clear base [v] (scan base t b))
+  | .ifScalar a l r => seq (one base .usedOnce a) (choice (scan base t l) (scan base t r))
+  | .cases v as d => seq (one base .usedOnce (.var v)) (choice (scanArms base t as)
+      (match d with | none => {} | some b => scan base t b))
+  | .reset _ v _ vs b => seq (one base .usedOnce (.var v)) (clear base vs (scan base t b))
+  | .dup v b | .drop v b | .dropReuse v b => seq (one base .usedOnce (.var v)) (scan base t b)
+  | .jmp _ as => actuals base [] as
+  | .jp _ ps j b => seq (repeatUse (clear base ps (scan base t j))) (scan base t b)
+
+def scanArms (base : Nat) (t : Nat → Row) : List AnfAlt → Facts
+  | [] => {}
+  | .mk _ _ vs b :: rest => choice (clear base vs (scan base t b)) (scanArms base t rest)
+end
+
+private theorem seq_eq (a b : Facts) (i : Nat) :
+    get (seq a b) i = (get a i).plus (get b i) := by
+  simp only [get,seq,Nat.testBit_or,Nat.testBit_and]
+  cases a.repeated.testBit i <;> cases b.repeated.testBit i <;>
+    cases a.seen.testBit i <;> cases b.seen.testBit i <;> rfl
+
+private theorem choice_eq (a b : Facts) (i : Nat) :
+    get (choice a b) i = (get a i).join (get b i) := by
+  simp only [get,choice,Nat.testBit_or]
+  cases a.repeated.testBit i <;> cases b.repeated.testBit i <;>
+    cases a.seen.testBit i <;> cases b.seen.testBit i <;> rfl
+
+private theorem repeat_eq (a : Facts) (i : Nat) :
+    get (repeatUse a) i = many (get a i) := by
+  simp only [get,repeatUse,Nat.testBit_or]
+  by_cases h : a.repeated.testBit i <;> by_cases g : a.seen.testBit i <;> simp_all [many]
+
+variable {base x : Nat}
+
+private theorem bit_eq (h : inside base x) (y : Nat) :
+    (bit base y).testBit (x-base) = (x == y) := by
+  unfold bit
+  split
+  next hy =>
+    have eq : y - base = x - base ↔ x = y := by unfold inside at *; omega
+    apply Bool.eq_iff_iff.mpr
+    simp [Nat.shiftLeft_eq,Nat.testBit_two_pow,eq]
+  next hy =>
+    have ne : x ≠ y := by rintro rfl; contradiction
+    simp [ne]
+
+private theorem clear_eq (h : inside base x) (vs : List Nat) (a : Facts) :
+    get (clear base vs a) (x-base) = if vs.contains x then .absent else get a (x-base) := by
+  have aux (m : Nat) : (vs.foldl (fun m v => m ||| bit base v) m).testBit (x-base) =
+      (m.testBit (x-base) || vs.contains x) := by
+    induction vs generalizing m with
+    | nil => simp
+    | cons y ys ih =>
+      rw [List.foldl_cons,ih,Nat.testBit_or,bit_eq h,List.contains_cons,Bool.or_assoc] <;>
+        simp [show (x == y) = (y == x) by apply Bool.eq_iff_iff.mpr; simp [eq_comm]]
+  simp only [clear,get,Nat.testBit_xor,Nat.testBit_and,aux]
+  cases vs.contains x <;> simp
+
+private theorem one_eq (h : inside base x) (k : ParamDemand) (a : AnfAtom) :
+    get (one base k a) (x-base) = atom k a x := by
+  cases a <;> cases k <;> simp [one,get,bit_eq h,atom,atomTouchesVar] <;> split <;> simp_all
+
+private theorem singles_eq (h : inside base x) (as : List AnfAtom) :
+    get (singles base as) (x-base) = single as x := by
+  induction as with
+  | nil => simp [get,singles,single,actuals,args,scanArms,arms]
+  | cons a as ih => rw [singles,seq_eq,one_eq h,ih,single]
+
+private theorem actuals_eq (h : inside base x) (ds : Row) (as : List AnfAtom) :
+    get (actuals base ds as) (x-base) = args ds as x := by
+  induction as generalizing ds with
+  | nil => simp [get,singles,single,actuals,args,scanArms,arms]
+  | cons a as ih => rw [actuals,seq_eq,one_eq h,ih,args]
+
+private theorem readRhs_eq (h : inside base x) (t : Nat → Row) (r : AnfRhs) :
+    get (readRhs base t r) (x-base) = rhs t r x := by
+  cases r <;> simp only [readRhs,rhs,one_eq h,actuals_eq h,singles_eq h]
+
+mutual
+theorem scan_eq (h : inside base x) (t : Nat → Row) (e : AnfExp) :
+    get (scan base t e) (x-base) = uses t e x := by
+  cases e with
+  | ret a => exact one_eq h _ _
+  | tailCall | jmp => exact actuals_eq h _ _
+  | letVal v r b =>
+    rw [scan,seq_eq,readRhs_eq h,clear_eq h,scan_eq h t b,uses] <;> simp only [hide]
+  | ifScalar a l r =>
+    rw [scan,seq_eq,one_eq h,choice_eq,scan_eq h t l,scan_eq h t r,uses]
+  | cases v as d =>
+    cases d with
+    | none =>
+      rw [scan,seq_eq,one_eq h,choice_eq,scanArms_eq h t as,uses]
+      simp [get]
+    | some b => rw [scan,seq_eq,one_eq h,choice_eq,scanArms_eq h t as,scan_eq h t b,uses]
+  | reset _ v _ vs b =>
+    rw [scan,seq_eq,one_eq h,clear_eq h,scan_eq h t b,uses] <;> simp only [hide]
+  | dup _ b | drop _ b | dropReuse _ b => rw [scan,seq_eq,one_eq h,scan_eq h t b,uses]
+  | jp _ ps j b => rw [scan,seq_eq,repeat_eq,clear_eq h,scan_eq h t j,scan_eq h t b,uses] <;> simp only [hide]
+
+theorem scanArms_eq (h : inside base x) (t : Nat → Row) (as : List AnfAlt) :
+    get (scanArms base t as) (x-base) = arms t as x := by
+  cases as with
+  | nil => simp [get,singles,single,actuals,args,scanArms,arms]
+  | cons a as =>
+    cases a with
+    | mk _ _ vs b => rw [scanArms,choice_eq,clear_eq h,scan_eq h t b,scanArms_eq h t as,arms] <;> simp only [hide]
+end
+
+def summarize (t : Nat → Row) (d : AnfFunDecl) : Row :=
+  let base := d.params.foldl (fun m p => min m p.1) (d.params.headD (0,.owned)).1
+  let facts := scan base t d.body
+  d.params.map fun (x,_) =>
+    if inside base x then get facts (x-base) else get (scan x t d.body) 0
+
+theorem summarize_eq (t : Nat → Row) (d : AnfFunDecl) :
+    summarize t d = d.params.map (fun p => uses t d.body p.1) := by
+  unfold summarize
+  apply List.map_congr_left
+  rintro ⟨x,m⟩ _
+  dsimp only
+  split
+  next h => exact scan_eq h t _
+  · simpa only [Nat.sub_self] using scan_eq (base := x) (x := x) (by unfold inside; omega) t d.body
+
+end Masks
+
 def equations (ds : List AnfFunDecl) (t : Table) : Table :=
-  ds.map fun d => d.params.map fun p => uses t d.body p.1
+  ds.map (Masks.summarize (indexed t.toArray))
+
+theorem equations_eq (ds : List AnfFunDecl) (t : Table) :
+    equations ds t = ds.map (fun d => d.params.map fun p => uses (row t) d.body p.1) := by
+  simp only [equations,indexed_eq,show Masks.summarize (row t) = _ from funext (Masks.summarize_eq (row t))]
 
 /-- Pointwise inflation on the fixed set of formal slots. -/
 def raiseWith {α : Type} (f : α → α → α) : List α → List α → List α
@@ -111,9 +309,136 @@ def solve (ds : List AnfFunDecl) : Nat → Table → Table
     let u := round ds t
     if t = u then t else solve ds n u
 
+/- A round only reads demand at direct and tail calls. Save those indices
+once, then reuse the bitset result whenever the indexed inputs agree.
+Every read in one round observes the same immutable table. -/
+namespace Cache
+
+private def refs : AnfRhs → List Nat
+  | .directCall f _ => [f]
+  | _ => []
+
+mutual
+private def deps : AnfExp → List Nat
+  | .ret .. | .jmp .. => []
+  | .tailCall f _ => [f]
+  | .letVal _ r b _ => refs r ++ deps b
+  | .ifScalar _ l r | .jp _ _ l r => deps l ++ deps r
+  | .cases _ as d => altDeps as ++ (match d with | none => [] | some b => deps b)
+  | .reset _ _ _ _ b | .dup _ b | .drop _ b | .dropReuse _ b => deps b
+
+private def altDeps : List AnfAlt → List Nat
+  | [] => []
+  | .mk _ _ _ b :: tl => deps b ++ altDeps tl
+end
+
+private def AgreeOn (t u : Nat → Row) (fs : List Nat) := ∀ f ∈ fs, t f = u f
+
+private theorem left {t u : Nat → Row} {fs gs : List Nat} (h : AgreeOn t u (fs ++ gs)) :
+    AgreeOn t u fs := fun f hf => h f (List.mem_append_left _ hf)
+
+private theorem right {t u : Nat → Row} {fs gs : List Nat} (h : AgreeOn t u (fs ++ gs)) :
+    AgreeOn t u gs := fun f hf => h f (List.mem_append_right _ hf)
+
+private theorem rhs_eq {t u : Nat → Row} (r : AnfRhs) (h : AgreeOn t u (refs r)) :
+    rhs t r = rhs u r := by
+  cases r <;> try rfl
+  rename_i f as
+  rw [rhs,rhs,h f (by simp [refs])]
+
+mutual
+private theorem uses_eq {t u : Nat → Row} (e : AnfExp) (h : AgreeOn t u (deps e)) :
+    uses t e = uses u e := by
+  cases e <;> try simp only [deps] at h
+  case ret | jmp => rfl
+  case tailCall f as => rw [uses,uses,h f (by simp)]
+  case letVal v r b rep => simp only [uses,rhs_eq r (left h),uses_eq b (right h)]
+  case ifScalar a l r => simp only [uses,uses_eq l (left h),uses_eq r (right h)]
+  case jp j ps l r => simp only [uses,uses_eq l (left h),uses_eq r (right h)]
+  case cases v as d =>
+    cases d with
+    | none => simp only [uses,arms_eq as (left h)]
+    | some b => simp only [uses,arms_eq as (left h),uses_eq b (right h)]
+  case reset _ _ _ _ b | dup _ b | drop _ b | dropReuse _ b =>
+    simp only [uses,uses_eq b h]
+
+private theorem arms_eq {t u : Nat → Row} (as : List AnfAlt) (h : AgreeOn t u (altDeps as)) :
+    arms t as = arms u as := by
+  cases as with
+  | nil => rfl
+  | cons a tl =>
+    cases a with
+    | mk _ _ _ b =>
+      simp only [altDeps] at h
+      simp only [arms,uses_eq b (left h),arms_eq tl (right h)]
+end
+
+structure Entry where
+  decl : AnfFunDecl
+  ids : List Nat
+  exactIds : ids = deps decl.body
+
+def prepare (d : AnfFunDecl) : Entry := ⟨d,deps d.body,rfl⟩
+
+structure Memo (read : Nat → Row) where
+  entry : Entry
+  value : Row
+  valid : value = Masks.summarize read entry.decl
+
+def start (read : Nat → Row) (d : AnfFunDecl) : Memo read :=
+  ⟨prepare d, Masks.summarize read d, rfl⟩
+
+def refresh (prev read : Nat → Row) (m : Memo prev) : Memo read :=
+  if h : m.entry.ids.all (fun f => decide (prev f = read f)) then
+    ⟨m.entry, m.value, by
+      have ok : AgreeOn prev read (deps m.entry.decl.body) := by
+        rw [← m.entry.exactIds]
+        exact fun f hf => of_decide_eq_true (List.all_eq_true.mp h f hf)
+      rw [m.valid,Masks.summarize_eq,Masks.summarize_eq,uses_eq _ ok]⟩
+  else ⟨m.entry, Masks.summarize read m.entry.decl, rfl⟩
+
+def step : Nat → (t : Table) → List (Memo (indexed t.toArray)) → Table
+  | 0,t,_ => t
+  | n+1,t,ms =>
+    let u := raiseWith (raiseWith join) t (ms.map Memo.value)
+    if t = u then t else
+      step n u (ms.map (refresh (indexed t.toArray) (indexed u.toArray)))
+
+theorem step_eq (n : Nat) (t : Table) (ms : List (Memo (indexed t.toArray))) :
+    step n t ms = solve (ms.map (·.entry.decl)) n t := by
+  induction n generalizing t with
+  | zero => rfl
+  | succ n ih =>
+    have eq : ms.map Memo.value = equations (ms.map (·.entry.decl)) t := by
+      simp only [equations,List.map_map]
+      exact List.map_congr_left (fun m _ => m.valid)
+    rw [step,solve,eq]
+    unfold round
+    dsimp only
+    split
+    · rfl
+    · rw [ih]
+      have e (u : Table) : (ms.map (refresh (indexed t.toArray) (indexed u.toArray))).map
+          (·.entry.decl) = ms.map (·.entry.decl) := by
+        rw [List.map_map]
+        apply List.map_congr_left
+        intro m _
+        simp only [Function.comp_apply,refresh]
+        split <;> rfl
+      rw [e]
+
+end Cache
+
 def analyze (ds : List AnfFunDecl) : Table :=
   let t := ds.map fun d => d.params.map fun _ => ParamDemand.absent
-  solve ds (total (total credit) t) t
+  let n := total (total credit) t
+  if ds.length ≤ 64 then solve ds n t
+  else Cache.step n t (ds.map (Cache.start (indexed t.toArray)))
+
+theorem analyze_eq (ds : List AnfFunDecl) :
+    analyze ds = (let t := ds.map fun d => d.params.map fun _ => ParamDemand.absent
+                  solve ds (total (total credit) t) t) := by
+  simp [analyze,Cache.step_eq,List.map_map,Function.comp_def,Cache.start,Cache.prepare]
 
 private theorem progress {α : Type} (c : α → Nat) (f : α → α → α)
     (h : ∀ x y, x = f x y ∨ c (f x y) < c x) (xs ys : List α) :
@@ -150,7 +475,7 @@ private theorem solve_fixed (ds : List AnfFunDecl) (n : Nat) (t : Table)
         (progress credit join (by intro a b; cases a <;> cases b <;> decide)) _ _
 
 theorem analyze_fixed (ds : List AnfFunDecl) : analyze ds = round ds (analyze ds) :=
-  solve_fixed ds _ _ (Nat.le_refl _)
+  by rw [analyze_eq]; exact solve_fixed ds _ _ (Nat.le_refl _)
 
 /-- The syntactic scope guard preserves failed lookups even on open ANF.
     The tagged ABI encodes this ANF literal as erasedScalarWord. -/
@@ -163,14 +488,14 @@ def eraseArgs (bound : List Nat) : Row → List AnfAtom → List AnfAtom
   | ds, a::as =>
     eraseOne bound ds a :: eraseArgs bound ds.tail as
 
-def eraseRhs (t : Table) (b : List Nat) : AnfRhs → AnfRhs
-  | .directCall f as => .directCall f (eraseArgs b (row t f) as)
+def eraseRhs (t : Nat → Row) (b : List Nat) : AnfRhs → AnfRhs
+  | .directCall f as => .directCall f (eraseArgs b (t f) as)
   | r => r
 
 mutual
-def erase (t : Table) (b : List Nat) : AnfExp → AnfExp
+def erase (t : Nat → Row) (b : List Nat) : AnfExp → AnfExp
   | .ret a => .ret a
-  | .tailCall f as => .tailCall f (eraseArgs b (row t f) as)
+  | .tailCall f as => .tailCall f (eraseArgs b (t f) as)
   | .letVal v r e rep => .letVal v (eraseRhs t b r) (erase t (v::b) e) rep
   | .ifScalar a l r => .ifScalar a (erase t b l) (erase t b r)
   | .cases v as d => .cases v (eraseArms t b as)
@@ -182,19 +507,29 @@ def erase (t : Table) (b : List Nat) : AnfExp → AnfExp
   | .jmp j as => .jmp j as
   | .jp j ps l r => .jp j ps (erase t (ps ++ b) l) (erase t b r)
 
-def eraseArms (t : Table) (b : List Nat) : List AnfAlt → List AnfAlt
+def eraseArms (t : Nat → Row) (b : List Nat) : List AnfAlt → List AnfAlt
   | [] => []
   | .mk tag sc vs e :: rest => .mk tag sc vs (erase t (vs ++ b) e) :: eraseArms t b rest
 end
 
-def worker (t : Table) (d : AnfFunDecl) : AnfFunDecl :=
+def workerAt (t : Nat → Row) (d : AnfFunDecl) : AnfFunDecl :=
   { d with body := erase t (d.params.map Prod.fst) d.body }
+
+def worker (t : Table) := workerAt (row t)
+
+def workers (ds : List AnfFunDecl) (t : Table) :=
+  ds.map (workerAt (indexed t.toArray))
+
+theorem workers_eq (ds : List AnfFunDecl) (t : Table) :
+    workers ds t = ds.map (worker t) := by
+  rw [workers, indexed_eq]
+  rfl
 
 end Demand
 
 def eliminateAbsentParams (m : AnfModule) : AnfModule :=
   let t := Demand.analyze m.funcs
-  { m with funcs := m.funcs.map (Demand.worker t) }
+  { m with funcs := Demand.workers m.funcs t }
 
 namespace Demand
 open ParamDemand
@@ -374,14 +709,14 @@ private theorem fixed_row {α : Type} (f : α → α → α) (k : Nat) {a : α}
 private theorem row_ok (ds : List AnfFunDecl) (f : Nat) (d : AnfFunDecl)
     (hd : ds[f]? = some d) :
     let t := analyze ds
-    row t f = raiseWith join (row t f) (d.params.map fun p => uses t d.body p.1) := by
+    row t f = raiseWith join (row t f) (d.params.map fun p => uses (row t) d.body p.1) := by
   dsimp only [row]
   cases hl : (analyze ds)[f]? with
   | none => rfl
   | some l =>
     exact fixed_row (raiseWith join) f (analyze_fixed ds)
-      (a := d.params.map fun p => uses (analyze ds) d.body p.1)
-      (by simp [equations,hd]) l hl
+      (a := d.params.map fun p => uses (row (analyze ds)) d.body p.1)
+      (by simp [equations_eq,hd]) l hl
 
 private theorem params_ok {u : Uses} {l : Row} {ps : List (AnfVar × BorrowMode)}
     {vs ws : List PureVal} {ρ σ : PureEnv} (h : Agree ρ σ u)
@@ -465,8 +800,8 @@ private theorem apply_ok {ds : List AnfFunDecl} {n : Nat}
   simp only [ap _ _]
 
 private def Rhs (ds : List AnfFunDecl) (n : Nat) :=
-  ∀ b ρ σ r, Scoped b ρ σ → Agree ρ σ (rhs (analyze ds) r) →
-    evalPureRhs n ds ρ r = evalPureRhs n (out ds) σ (eraseRhs (analyze ds) b r)
+  ∀ b ρ σ r, Scoped b ρ σ → Agree ρ σ (rhs (row (analyze ds)) r) →
+    evalPureRhs n ds ρ r = evalPureRhs n (out ds) σ (eraseRhs (row (analyze ds)) b r)
 
 private theorem rhs_ok {ds : List AnfFunDecl} {n : Nat}
     (ih : Call ds n) (ap : Apply ds n) : Rhs ds (n+1) := by
@@ -506,13 +841,13 @@ private theorem rhs_ok {ds : List AnfFunDecl} {n : Nat}
 private def Joins (t : Table) (js ks : List PureJp) :=
   ∀ i, Option.Rel (fun j k =>
     j.params = k.params ∧ ∃ b, Scoped b j.declEnv k.declEnv ∧
-      Agree j.declEnv k.declEnv (hide j.params (uses t j.jpBody)) ∧
-      k.jpBody = erase t (j.params ++ b) j.jpBody)
+      Agree j.declEnv k.declEnv (hide j.params (uses (row t) j.jpBody)) ∧
+      k.jpBody = erase (row t) (j.params ++ b) j.jpBody)
     (js.find? (fun j => j.jpId == i)) (ks.find? (fun k => k.jpId == i))
 
 private def Exp (ds : List AnfFunDecl) (n : Nat) :=
-  ∀ b ρ σ js ks e, Scoped b ρ σ → Joins (analyze ds) js ks → Agree ρ σ (uses (analyze ds) e) →
-    evalPureExp n ds ρ js e = evalPureExp n (out ds) σ ks (erase (analyze ds) b e)
+  ∀ b ρ σ js ks e, Scoped b ρ σ → Joins (analyze ds) js ks → Agree ρ σ (uses (row (analyze ds)) e) →
+    evalPureExp n ds ρ js e = evalPureExp n (out ds) σ ks (erase (row (analyze ds)) b e)
 
 private theorem call_ok {ds : List AnfFunDecl} {n : Nat} (ih : Exp ds n) : Call ds n := by
   intro f vs ws h
@@ -520,7 +855,7 @@ private theorem call_ok {ds : List AnfFunDecl} {n : Nat} (ih : Exp ds n) : Call 
   cases hd : ds[f]? with
   | none => rfl
   | some d =>
-    simp only [Option.map_some,worker,← related_length h]
+    simp only [Option.map_some,worker,workerAt,← related_length h]
     split
     next e =>
       have l : (d.params.map Prod.fst).length = vs.length := by simpa using e
@@ -540,9 +875,9 @@ private theorem arms_ok {ds : List AnfFunDecl} {n : Nat} (ih : Exp ds n)
     {b : List Nat} {ρ σ : PureEnv} {js ks : List PureJp}
     (s : Scoped b ρ σ) (j : Joins (analyze ds) js ks)
     (v : PureVal) (as : List AnfAlt) (d : Option PureVal)
-    (h : Agree ρ σ (arms (analyze ds) as)) :
+    (h : Agree ρ σ (arms (row (analyze ds)) as)) :
     dispatch ds n ρ js v as d =
-      dispatch (out ds) n σ ks v (eraseArms (analyze ds) b as) d := by
+      dispatch (out ds) n σ ks v (eraseArms (row (analyze ds)) b as) d := by
   induction as with
   | nil => rfl
   | cons a as rest =>
@@ -568,8 +903,8 @@ private theorem arms_ok {ds : List AnfFunDecl} {n : Nat} (ih : Exp ds n)
         · rw [ite_eq_right eq,ite_eq_right eq]; exact restOk
 
 private theorem erase_cases (t : Table) (b : List Nat) (x : Nat) (as : List AnfAlt)
-    (d : Option AnfExp) : erase t b (.cases x as d) =
-      .cases x (eraseArms t b as) (d.map (erase t b)) := by cases d <;> rfl
+    (d : Option AnfExp) : erase (row t) b (.cases x as d) =
+      .cases x (eraseArms (row t) b as) (d.map (erase (row t) b)) := by cases d <;> rfl
 
 private theorem exp_ok {ds : List AnfFunDecl} {n : Nat}
     (ih : Exp ds n) (rh : Rhs ds n) : Exp ds (n+1) := by
@@ -660,8 +995,9 @@ end Demand
 /-- Same observation at every fuel, including failures, unbound operands,
     higher-order callers, and calls through recursive groups. -/
 theorem eliminateAbsentParams_sound (m : AnfModule) (fuel : Nat) (vs : List PureVal) :
-    evalPureModule fuel (eliminateAbsentParams m) vs = evalPureModule fuel m vs :=
-  (Demand.call_ok (Demand.simulation m.funcs fuel).1 m.entryFunc vs vs
+    evalPureModule fuel (eliminateAbsentParams m) vs = evalPureModule fuel m vs := by
+  simp only [eliminateAbsentParams, Demand.workers_eq]
+  exact (Demand.call_ok (Demand.simulation m.funcs fuel).1 m.entryFunc vs vs
     (Demand.related_refl _ _)).symm
 
 namespace Demand
@@ -670,7 +1006,7 @@ namespace Demand
     Packing changes arities, so the summary must be consumed before packing. -/
 def prepare (m : AnfModule) : AnfModule × Table :=
   let t := analyze m.funcs
-  (⟨m.funcs.map (worker t),m.entryFunc⟩,t)
+  (⟨workers m.funcs t,m.entryFunc⟩,t)
 
 private def relay : AnfModule :=
   ⟨[{name := "left", params := [(0,.owned),(1,.owned),(2,.owned)]
@@ -698,7 +1034,7 @@ theorem tooth_rare :
     let twice := f (.letVal 2 (.directCall 0 [.var 0]) (.tailCall 0 [.var 0]))
     let loop := f (.ifScalar (.var 0) (.tailCall 2 [.var 0]) (.ret (.scalar 5)))
     analyze [cold,twice,loop] = [[.usedOnce],[.usedMany],[.usedMany]] ∧
-    uses [] (.ifScalar (.scalar 0) (.ret (.var 1)) (.ret (.var 1))) 1 = .usedOnce ∧
+    uses (row []) (.ifScalar (.scalar 0) (.ret (.var 1)) (.ret (.var 1))) 1 = .usedOnce ∧
     eraseArgs [] [.absent] [.var 17] = [.var 17] ∧
     eraseArgs [0] [.usedOnce] [.var 0] = [.var 0] ∧
     tagScalar 0 = erasedScalarWord :=

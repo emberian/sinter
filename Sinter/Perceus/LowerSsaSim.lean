@@ -287,7 +287,7 @@ theorem runSlots_append (rs : Regs) (as bs : List SinterSlot) :
 quotient and remainder sequences. Two reserved inputs and six free registers
 suffice for every primitive. -/
 def emitted (o : AnfPrimOp) : List SinterSlot :=
-  ((LowerM.emitRawPrim o 0 1).run { regs := LowerBuf.ofArray #[.i64, .i64] }).2.slots.toList
+  ((LowerM.emitRawPrim o 0 1).run { regs := #[.i64, .i64] }).2.slots.toList
 
 def rawResult (o : AnfPrimOp) (a b : UInt64) : Option UInt64 :=
   (runSlots #[a,b,0,0,0,0,0,0] (emitted o)).map (fun r => rd r 2)
@@ -1537,7 +1537,7 @@ theorem scalar_region_eval_simulates {g : Symbols rs} {e : AnfExp} {port : Port}
 
 namespace Examples
 
-def two : LowerSt := { regs := LowerBuf.ofArray #[.i64,.i64], varMap := [(0,0),(1,1)] }
+def two : LowerSt := { regs := #[.i64,.i64], bindings := {regs := {cells := #[0,1]}} }
 def untag (r : VReg) : Wire := .alu .lshr64 (.reg r) (.lit 1)
 def sum : Wire := .alu .add64 (untag 0) (untag 1)
 def product : Wire := .alu .mul64 sum (untag 0)
@@ -1587,7 +1587,7 @@ theorem arithmetic_all (x y : UInt64) :
   obtain ⟨_,_,r,_,hr,_,_,_,out⟩ := scalar_region_eval_simulates src ends arithmetic_check ev
   exact ⟨r,hr,out⟩
 
-def one : LowerSt := { regs := LowerBuf.ofArray #[.i64], varMap := [(0,0)] }
+def one : LowerSt := { regs := #[.i64], bindings := {regs := {cells := #[0]}} }
 def yes : AnfExp := .ret (.scalar 42)
 def no : AnfExp := .ret (.scalar 0)
 def branch : AnfExp :=

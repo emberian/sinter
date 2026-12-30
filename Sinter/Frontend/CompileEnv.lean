@@ -90,18 +90,40 @@ def CompileEnv.overlay (kernel : CompileEnv) (decls : List KDecl) : CompileEnv :
 structure OpLookup where
   implementedBy : KName → Option KName := fun _ => none
   hasBody : KName → Bool := fun _ => false
+  erasedTheorem : KName → Bool := fun _ => false
 
 instance : Coe OperationalBodies OpLookup where
   coe ops := ⟨fun n => ops.implementedBy.lookup n,
-    fun n => ops.bodies.any (fun | .defn d .. => d == n | _ => false)⟩
+    fun n => ops.bodies.any (fun | .defn d .. => d == n | _ => false), ops.erasedTheorems.contains⟩
+
+/-- Return concrete data so eta expansion cannot move the index build
+inside each lookup. The singleton form also reduces without hashing. -/
+inductive AliasIndex where
+  | empty
+  | single (src dst : KName)
+  | many (table : NameMap KName)
+
+def AliasIndex.find? (idx : AliasIndex) (n : KName) : Option KName :=
+  match idx with
+  | .empty => none
+  | .single src dst => if src == n then some dst else none
+  | .many table => table.find? n
+
+/-- Reverse insertion preserves the first hit of ordered rewrite tables. -/
+def indexAliases (rules : List (KName × KName)) : AliasIndex :=
+  match rules with
+  | [] => .empty
+  | [(src,dst)] => .single src dst
+  | _ => .many (rules.reverse.foldl (init := NameMap.reserve rules.length)
+      fun m p => m.insert p.1 p.2)
 
 def OpLookup.indexed (ops : OperationalBodies) : OpLookup :=
-  let impl := ops.implementedBy.reverse.foldl (init := ({} : NameMap KName))
-    fun m p => m.insert p.1 p.2
+  let impl := indexAliases ops.implementedBy
   let bodies := ops.bodies.foldl (init := ({} : InternTable)) fun m d =>
     match d with
     | .defn n .. => (m.intern n).2
     | _ => m
-  ⟨impl.find?, bodies.contains⟩
+  let erased := ops.erasedTheorems.foldl (fun (m : InternTable) n => (m.intern n).2) {}
+  ⟨impl.find?, bodies.contains, erased.contains⟩
 
 end Sinter.Frontend

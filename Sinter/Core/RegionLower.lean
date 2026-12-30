@@ -264,12 +264,65 @@ def lowerRegion (f : SinterFunc) (r : SRegion) : SinterFunc :=
   unfold lowerRegion
   split <;> rfl
 
-/-- Before freezing the observation layout the native frontends may
-allocate new registers and label positions. Use the original layout
-for SIMD procedures and for the structured Wasm output backend. -/
+/-- An opaque continuation makes all outgoing registers live. In particular
+the elaborator cannot introduce a fuel-only self copy into SSA. -/
+private def openBlock (f : SinterFunc) (xs : RegionLower.Slots) : SRegion :=
+  let lift := fun op =>
+    match instruction op with
+    | .step (.set a) =>
+      if regTy? f a.dst == some .i64 then scalar a.dst a.expr else .effect op
+    | _ => .effect op
+  xs.foldr (fun op r => SRegion.seq (lift op) r) .cfg
+
+private def slotsOf : SRegion → Option RegionLower.Slots
+  | .seq (.step (.set a)) r => (slotsOf r).map (RegionLower.emit a :: ·)
+  | .seq (.effect op) r => (slotsOf r).map (op :: ·)
+  | .cfg => some []
+  | _ => none
+
+/-- Across a unique forward edge the predecessor's postcondition holds
+after killing the incoming parallel copies. Start a fresh scope at merges,
+back edges and the function entry. Share the immutable expression graph
+but never publish one sibling's bindings to another. -/
+private def scheduleBlocks (f : SinterFunc) (bs : Array RegionLower.Slots) : RegionLower.Slots := Id.run do
+  -- SIMD high words can cross edges in scalar-typed registers. Keep
+  -- such functions block-local, with the same full-bank support boundary.
+  if bs.size ≤ 1 || f.regTypes.toList.contains .v128 then
+    return bs.toList.flatMap fun xs =>
+      (slotsOf (elaborateRegion f.numRegs.toNat (openBlock f xs))).getD xs
+  let preds := blockPredsFromSlices f bs.size bs
+  let fresh := ScopedAeGraph.initial f.numRegs.toNat
+  let root := (fresh,ScopedAeGraph.emptySea)
+  let mut scopes : Array (ScopedAeGraph.Scope × ScopedAeGraph.PureSea) := #[]
+  let mut out := #[]
+  for xs in bs, i in [:bs.size] do
+    let some term := xs.getLast? | return bs.toList.flatten
+    let some block := f.blocks[i]? | return bs.toList.flatten
+    let enter := match preds[i]? with
+      | some [p] =>
+        if i == 0 then root else
+        match scopes[p]?, f.getArgs block.paramsOff block.paramsCnt with
+        | some (scope,graph), some ps => (scope.clobber {regs := ps},graph)
+        | _, _ => root
+      | _ => root
+    let r := ScopedAeGraph.walk enter.1 enter.2 ScopedAeGraph.off (openBlock f xs.dropLast)
+    let some body := slotsOf r.frag.code | return bs.toList.flatten
+    out := out.push (body ++ [term])
+    scopes := scopes.push (r.next,r.graph)
+  return out.toList.flatten
+
+/-- Before publishing observation PCs, materialize the structured control
+edits and then emit the scheduled scalar slots of every resulting block.
+No slot count changes until the existing pre-publication DCE pass. -/
 def buildNative (f : SinterFunc) : SinterFunc :=
-  if f.blocks.size < 2 || f.blocks.size > 4096 || f.regTypes.toList.contains .v128 then f
-  else lowerRegion f (compile f)
+  let g := if f.blocks.size < 2 || f.blocks.size > 4096 || f.regTypes.toList.contains .v128
+    then f else
+      -- RegionBuild consumes preheader expressions and linear plans,
+      -- never the copy source of a scalar assignment at a join.
+      lowerRegion f (optimize f.numRegs.toNat (liftFunc f) false)
+  match g.blockSlices with
+  | none => g
+  | some bs => RegionLower.pack g (scheduleBlocks g bs)
 
 def prepareNative (f : SinterFunc) := Opt.Dce.beforePublish (buildNative f)
 

@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Runtime.CallRowsCheck
 import Sinter.Frontend.LeanExpr
 import Sinter.Runtime.Allocator
 import Sinter.Cert.DirectHeap
@@ -73,6 +74,12 @@ def dynamicPapProgram : HeapProgram := ⟨dynamicPapFullMod, .anf dynamicPapDisp
 
 set_option Elab.async false
 
+local elab "dispatch_rows" : term =>
+  return Lean.toExpr (Sinter.Runtime.CallRows.snapshot
+    dynamicPapSsaMod.funcs[Sinter.Runtime.allocatorRuntime.size + 6]!)
+
+private def rows : Sinter.Runtime.CallRows.Snapshot := dispatch_rows
+
 set_option maxHeartbeats 12000000 in
 set_option maxRecDepth 131072 in
 private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by
@@ -82,7 +89,7 @@ private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by
     refine ⟨by decide +kernel, ?_⟩
     iterate 6
       refine Sinter.Runtime.checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
-    check_next_proc
+    check_proc_rows rows
     decide +kernel
   · witness_refl
 
@@ -115,8 +122,10 @@ theorem dynamicPapDispatch_eval_sound :
      pure1 && pure0 && rcCheck 1 140 && rcCheck 0 210 && wfOk && arityOk && hasApply &&
        ssaCheck 1 140 && ssaCheck 0 210) = true := by
   dsimp only
-  rw [dynamicPapWf]
-  decide +kernel
+  rw [dynamicPapWf, Bool.and_eq_true]
+  refine ⟨?_, by as_aux_lemma => decide +kernel⟩
+  rw [Bool.and_eq_true]
+  exact ⟨by as_aux_lemma => decide +kernel, by as_aux_lemma => decide +kernel⟩
 
 /-- Emit and dual-ISA certify (`checkHeapX64` + `checkHeapArm64` + standalone ELF/Mach-O)
     the unspecialized dynamic higher-order PAP module (`__sinter_apply_1`), also checking exact

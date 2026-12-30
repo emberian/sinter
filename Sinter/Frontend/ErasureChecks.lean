@@ -77,7 +77,7 @@ def measure (rc : AnfModule) (n s : UInt64) : Option (UInt64 × Nat) := do
 def before : Option AnfModule := do
   let .defn _ us ty b ext ← env.findDecl? entry | none
   let (i,st) ← ((EraseM.ensureDefCompiled 256 entry us ty b ext).run
-    {env, csimpMap := []}).toOption
+    {env}).toOption
   return ⟨st.outFuncs.toList,i⟩
 
 set_option maxRecDepth 65536 in

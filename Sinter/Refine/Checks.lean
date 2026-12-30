@@ -43,4 +43,13 @@ theorem finiteEscape :
       c.get 1 = some 0x100000000 ∧ c.get 0 = some 0 ∧ c.get 2 = none ∧ c.get 3 = none :=
   by decide +kernel
 
+theorem sparseCosts :
+    let a := (Min.Table.empty 1000000000).put 0 0xfffffffd
+    let b := (a.put 999999999 0xffffffff).put 12345 0x100000000
+    let c := b.put 0 0
+    a.get 0 = some 0xfffffffd ∧ b.get 0 = a.get 0 ∧ c.get 0 = some 0 ∧
+      c.get 12345 = some 0x100000000 ∧ c.get 999999999 = some 0xffffffff ∧
+      c.get 12346 = none ∧ c.get 1000000000 = none :=
+  by decide +kernel
+
 end Sinter.Refine.Tests

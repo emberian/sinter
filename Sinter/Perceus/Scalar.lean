@@ -299,7 +299,7 @@ def fuse : PrefixLowering := fun e => do
       if taggedExit e then
         -- Like `read` in a raw region, record that the primitive consumed
         -- scalar operands. Their elaborated dup/drop operations are inert.
-        modify fun s => { s with scalarVars := u :: v :: s.scalarVars }
+        modify fun s => { s with bindings := (s.bindings.noteScalar u).noteScalar v }
         return (e,none)
   let (r,_) ← (consume e >>= finish).run { constants := cs }
   return r

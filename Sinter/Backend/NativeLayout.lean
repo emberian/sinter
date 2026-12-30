@@ -6,10 +6,20 @@ set_option autoImplicit false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend
 
+structure ReplayedBody where
+  entry : Nat
+  arity : UInt8
+  offsets : Array Nat
+  points : List ObserveEntry
+  chunks : List (List UInt8)
+  deriving DecidableEq
+
 structure NativeLayout where
   cursor : Nat := 0
   revChunks : List (List UInt8) := []
   obsRev : List ObserveEntry := []
+  -- Complete, independently replayed heap bodies and their live maps.
+  bodies : List ReplayedBody := []
   deriving DecidableEq
 
 def NativeLayout.bytes (l : NativeLayout) : List UInt8 := l.revChunks.reverse.flatten
@@ -63,6 +73,22 @@ def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout)
     pure (body.push endBytes, blk.endOp.toNat)
   guard (stop == fn.numOps.toNat)
   pure out
+
+/-- Replay duplicates from their claimed entry with the final call map.
+    An alias must match a complete earlier procedure, including its block
+    boundaries and arity. The canonical bytes occur exactly once in text. -/
+def layoutPrivate (fn : SinterFunc) (t : Templates) (start : NativeLayout)
+    (windows : Option (Array (List SinterSlot))) : Option NativeLayout := do
+  let part ← layoutFunc fn t { cursor := t.entry } windows
+  if t.entry == start.cursor then
+    let bodies := ReplayedBody.mk t.entry fn.arity t.offsets part.obsRev part.revChunks :: start.bodies
+    return { cursor := part.cursor, revChunks := part.revChunks ++ start.revChunks,
+             obsRev := part.obsRev ++ start.obsRev, bodies }
+  guard (decide (t.entry < start.cursor))
+  let ⟨_,arity,labels,points,chunks⟩ ← start.bodies.find? (·.entry == t.entry)
+  guard (arity == fn.arity && labels == t.offsets && points == part.obsRev &&
+    chunks.reverse.flatten == part.bytes)
+  return {start with obsRev := part.obsRev ++ start.obsRev}
 
 def withReplay (ir : SinterModule) (fetch : Nat → SinterFunc → ReplayData)
     (i : Nat) (k : SinterFunc → ReplayData → Option NativeLayout) : Option NativeLayout := do

@@ -29,6 +29,26 @@ def toString : KName → String
 
 instance : ToString KName := ⟨KName.toString⟩
 
+/-- Pure implementations exported by Init for early string primitives.
+These are also dependencies of the lazy loader. The operational eraser
+checks the source and implementation telescopes before choosing a body. -/
+def stringImplementation? : KName → Option KName
+  | .str (.str (.str .anonymous "String") "Internal") op =>
+    if ["isPrefixOf","posOf","offsetOfPos","foldl","any","isEmpty","pushn"].contains op then
+      some (.mkStr3 "String" "Internal" (op ++ "Impl"))
+    else if ["get","atEnd","next","extract"].contains op then
+      some (.str (.mkStr3 "String" "Pos" "Raw") op)
+    else none
+  | _ => none
+
+/-- Extra dependencies of the eraser shared by the two lazy decoders. -/
+def loweringDependency? (n : KName) : Option KName :=
+  if n == .mkStr3 "Std" "HashMap" "instForInProdOfMonad" then
+    some (.mkStr3 "Std" "HashMap" "toArray")
+  else if n == .mkStr2 "List" "mergeSort" then
+    some (.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂")
+  else n.stringImplementation?
+
 end KName
 
 /-- Lean 4 kernel universe levels (`0 / S / M / IM / P`). -/

@@ -2369,6 +2369,7 @@ theorem Exact.ownership (out : Exact h v) : ClosedRcInv h { owned := [(0,v)] } :
     obtain ⟨hh,hr⟩ := Nat.add_eq_zero_iff.mp hc.symm
     exact ⟨hh,by simp [envRefs,hr],rfl,rfl⟩
 
+set_option maxRecDepth 16384 in
 /-- The existing recursive map insertion uses two borrowed parameters.
 Exercise the external caller and its pinned arguments on a boxed update. -/
 theorem rbInsert_ok :

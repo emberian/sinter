@@ -16,6 +16,8 @@ structure OperationalBodies where
   implementedBy : List (KName × KName) := []
   bodies : List KDecl := []
   directives : List RuleTag := []
+  /-- Provenance of erased TheoremVal signatures. Never a rewrite witness. -/
+  erasedTheorems : List KName := []
   deriving Repr
 
 end Sinter.Frontend

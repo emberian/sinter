@@ -240,9 +240,21 @@ theorem normalizeProj_sound {env : CompileEnv} {n : KName} {i : Nat} {obj field 
     · contradiction
   · contradiction
 
+/-- Bound work *before* instantiating a definition being inspected for
+projection reduction. Otherwise a projection of a computed record can
+inline a whole interpreter into each use of a monadic accessor. -/
+def projectionBudget : KExpr → Nat → Nat
+  | _, 0 => 0
+  | .app f a, n+1 | .lam _ f a, n+1 | .forallE _ f a, n+1 =>
+    projectionBudget a (projectionBudget f n)
+  | .letE _ t v b, n+1 => projectionBudget b (projectionBudget v (projectionBudget t n))
+  | .proj _ _ e, n+1 => projectionBudget e n
+  | _, n+1 => n
+
 private def transparent? (env : CompileEnv) (n : KName) (us : List KLevel) :
     Option (KExpr × KExpr) := do
   let some (.defn _ ps ty body none) := env.findDecl? n | none
+  guard (projectionBudget body 2048 != 0)
   if us.isEmpty then return (ty,body)
   let σ := ps.zip us
   return (ty.instLevels σ, body.instLevels σ)
@@ -390,6 +402,10 @@ private def infer (env : CompileEnv) : Nat → KExpr → RepTy
 
 def inferRepTy (env : CompileEnv) (ty : KExpr) : RepTy := infer env 64 ty
 
+/-- Storage and coercion depend only on the outer representation. Avoid
+descending into every parameter of a nested type at every projection. -/
+def storageRep (env : CompileEnv) (ty : KExpr) : RepTy := infer env 1 ty
+
 /-- A typed binder travels with its variable through lifting and renaming. -/
 structure Binding where
   var : AnfVar
@@ -518,11 +534,11 @@ theorem coerce_unbox_box_id (t : RepTy) (w : UInt64) (h : t.wide = true) :
 end TypedCore
 open TypedCore
 
-def rawFieldType (env : CompileEnv) (t : KExpr) : Bool := (inferRepTy env t).raw
+def rawFieldType (env : CompileEnv) (t : KExpr) : Bool := (storageRep env t).raw
 
 def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
   let ts := fieldTypes cv
-  (List.range cv.numFields).map fun i => ts[i]?.any (rawFieldType env)
+  ts.map (rawFieldType env) ++ List.replicate (cv.numFields - ts.length) false
 
 def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool := (inferRepTy env ty).tagged
 

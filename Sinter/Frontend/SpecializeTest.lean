@@ -10,6 +10,18 @@ namespace Sinter.Frontend.SpecializeTest
 
 open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
 
+/-- Specializing a six-word loop at a constant argument must leave room
+    for the original back edge when that argument changes. A nonrecursive
+    function with the same signature can safely drop the argument. -/
+theorem wide_tail_loop :
+    let args := (List.range 6).map AnfAtom.var
+    let loop : AnfFunDecl := {name := "loop", params := (List.range 6).map (·, .owned),
+                               body := .tailCall 0 args}
+    let key : Key := ⟨0, inputs 5 ++ [.lit 0], 5⟩
+    Hybrid.allowed [loop] key = false ∧
+      Hybrid.allowed [{loop with body := .ret (.var 0)}] key = true := by
+  decide +kernel
+
 def entry := KName.mkSimple "driver"
 
 def env : KEnv :=

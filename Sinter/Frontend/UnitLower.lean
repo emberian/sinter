@@ -123,7 +123,7 @@ def Saved.get? {C V} [DecidableEq C] {run : CallTable → C → AnfFunDecl → V
   return ⟨row.output, by rw [← ha, ← hc, ← hd]; exact row.valid⟩
 
 def rc (a : CallTable) (budget : Nat) (d : AnfFunDecl) :=
-  perceusCompileDecl a.stubs d budget (eraseScalarRc := true)
+  compileDeclWith (indexDecls a.stubs) d budget (eraseScalarRc := true)
 
 abbrev RC := Saved rc
 abbrev SSA := Saved (lowerOne Scalar.fuse Tmc.eligible)

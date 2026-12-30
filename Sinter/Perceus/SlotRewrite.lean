@@ -72,8 +72,9 @@ def decl (p : Plan) (base f : Nat) (copy : Bool) (d : AnfFunDecl) : AnfFunDecl :
             | some s => {d.signature with returns := some s, result := s.primary}}
 
 def table (p : Plan) (ds : Table) : Table :=
-  ds.zipIdx.map (fun (d,i) => decl p ds.length i false d) ++
-    p.workers.map fun i => decl p ds.length i true ds[i]!
+  let base := ds.length
+  ds.zipIdx.map (fun (d,i) => decl p base i false d) ++
+    p.workers.map fun i => decl p base i true ds[i]!
 
 def run (p : Plan) (m : AnfModule) : AnfModule := {m with funcs := table p m.funcs}
 

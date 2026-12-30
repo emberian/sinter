@@ -76,7 +76,18 @@ def upper : SinterFunc :=
       .fpSimd Sinter.Isa.FloatSimd.FpSimdOp.v128Extract64.code 4 3 noReg noReg 1,
       .ret .i64 4 1] #[0]
 
+/-- The add in block zero must survive as an available expression on
+the unique edge. Inspect the actual packed slots consumed by the backend. -/
+def adjacent (op : AluOp) (j k : UInt32) : SinterFunc :=
+  SinterFunc.ofSlots "chain" 1 .i64 #[.i64,.tok,.i64,.tok,.i64]
+    #[⟨0,2,0,1,1⟩,⟨2,4,0,0,3⟩]
+    #[.aluImm op 2 0 j,.br 1 0 0 1,.aluImm op 4 2 k,.ret .i64 4 3] #[0]
+
 def inspect : IO Unit := do
+  for (op,j,k,combined) in ([(.add64,16,24,40),(.and64,255,15,15),(.shl64,7,12,19)] : List (AluOp × UInt32 × UInt32 × UInt32)) do
+    let g := buildNative (adjacent op j k)
+    unless checkModuleWf (single g) && g.getSlot? 2 == some (.aluImm op 4 0 combined) do
+      throw (IO.userError s!"missing cross-block fold {repr op}")
   let mux := buildNative diamond
   let cached := buildNative loop
   let guarded := buildNative latent

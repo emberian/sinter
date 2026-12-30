@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Std.Data.HashSet.Lemmas
+import Std.Data.TreeMap.Basic
 import Sinter.Perceus.BigNatLayout
 import Sinter.Perceus.Ref
 import Sinter.Ir.SinterSsa
@@ -194,7 +195,7 @@ inductive ProcessOp where
   | write | readFile | writeFile | nanos | append | decimal | parseNat | length
   | openHandle | readHandle | writeBytes | getLine | isEof | readBinFile | writeBinFile
   | createDir | createDirAll | removeFile | metadata | symlinkMetadata | pathExists | isDir | readDir
-  | closeHandle
+  | closeHandle | getpid | rename | chmod
   deriving DecidableEq, Repr, Inhabited
 
 def ProcessOp.code : ProcessOp → UInt8
@@ -223,9 +224,12 @@ def ProcessOp.code : ProcessOp → UInt8
   | .isDir => 22
   | .readDir => 23
   | .closeHandle => 24
+  | .getpid => 25
+  | .rename => 26
+  | .chmod => 27
 
 def ProcessOp.fallible : ProcessOp → Bool
-  | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle => false
+  | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle | .getpid => false
   | _ => true
 
 /-- Process-only object with one scanned read buffer and two raw words (fd, cursor). -/
@@ -245,6 +249,20 @@ inductive RuntimeOp where
   | flat (stride : Nat) (op : FlatOp)
   | literal (bytes : List UInt8)
   deriving DecidableEq, Repr, Inhabited
+
+/-- Common UTF-8 decision tree for the intrinsic proof and the frontend.
+The first argument to a builder is a temporary number within the step.
+Only the selected arm reads the indicated number of continuation bytes. -/
+def utf8Lead {α : Type} (test : Nat → UInt64 → α → α → α) (ascii : α)
+    (multi : UInt64 → Nat → α) : α :=
+  test 0 128 ascii (test 1 224 (multi 31 1) (test 2 240 (multi 15 2) (multi 7 3)))
+
+def utf8Continue {α : Type}
+    (emit : Nat → AnfPrimOp → AnfAtom → AnfAtom → (AnfAtom → α) → α)
+    (acc byte : AnfAtom) (k : AnfAtom → α) : α :=
+  emit 0 .shl acc (.scalar 6) fun hi =>
+  emit 1 .bitAnd byte (.scalar 63) fun lo =>
+  emit 2 .bitOr hi lo k
 
 /-- Right-hand side of an `ANF-Perceus` `letVal` binding. -/
 inductive AnfRhs where
@@ -1382,8 +1400,16 @@ def atomConsumesVar (x : AnfVar) : AnfAtom → Nat
 def atomsConsumeList (x : AnfVar) (as : List AnfAtom) : Nat :=
   as.foldl (fun acc a => acc + atomConsumesVar x a) 0
 
-def callArgsConsumeVar (decls : List AnfFunDecl) (x : AnfVar) (fIdx : Nat) (args : List AnfAtom) : Nat :=
-  match decls[fIdx]? with
+abbrev DeclLookup := Nat → Option AnfFunDecl
+
+def indexDecls (table : Array AnfFunDecl) : DeclLookup := fun i => table[i]?
+
+theorem indexDecls_eq (ds : List AnfFunDecl) : indexDecls ds.toArray = fun i => ds[i]? := by
+  funext i
+  simp [indexDecls]
+
+def callArgsUsing (decls : DeclLookup) (x : AnfVar) (fIdx : Nat) (args : List AnfAtom) : Nat :=
+  match decls fIdx with
   | none => atomsConsumeList x args
   | some decl =>
     (decl.params.zip args).foldl (fun acc ((_, bm), a) =>
@@ -1391,14 +1417,14 @@ def callArgsConsumeVar (decls : List AnfFunDecl) (x : AnfVar) (fIdx : Nat) (args
       | .owned    => acc + atomConsumesVar x a
       | .borrowed => acc) 0
 
-def rhsOwnedUses (decls : List AnfFunDecl) (x : AnfVar) : AnfRhs → Nat
+def rhsUsesWith (decls : DeclLookup) (x : AnfVar) : AnfRhs → Nat
   | .atom a              => atomConsumesVar x a
   | .prim _ _ _          => 0 -- scalar peek
   | .readResult .. => 0
   | .returnFields _ fs | .papData _ _ _ fs | .ctorBox _ fs => atomsConsumeList x fs
   | .reuseCtor _ _ fs    => atomsConsumeList x fs
   | .projField _ _       => 0 -- borrow projection
-  | .directCall fIdx as  => callArgsConsumeVar decls x fIdx as
+  | .directCall fIdx as  => callArgsUsing decls x fIdx as
   | .mkPap _ _ cap       => atomsConsumeList x cap
   | .dispatch _ fn as | .applyN fn as => atomConsumesVar x fn + atomsConsumeList x as
   | .runtimeCall .objectTag _ => 0
@@ -1412,6 +1438,9 @@ def rhsOwnedUses (decls : List AnfFunDecl) (x : AnfVar) : AnfRhs → Nat
   | .arrayGet ..         => 0
   | .arraySetCow arr _ v => (if x == arr then 1 else 0) + atomConsumesVar x v
   | .arrayPushCow arr v  => (if x == arr then 1 else 0) + atomConsumesVar x v
+
+def callArgsConsumeVar (ds : List AnfFunDecl) := callArgsUsing (fun i => ds[i]?)
+def rhsOwnedUses (ds : List AnfFunDecl) := rhsUsesWith (fun i => ds[i]?)
 
 def atomTouchesVar (x : AnfVar) : AnfAtom → Bool
   | .var y    => x == y
@@ -1598,19 +1627,172 @@ private def atomVarOpt : AnfAtom → Option AnfVar
   | .var x    => some x
   | .scalar _ => none
 
+/-- Erasure allocates names across the entire module. Keep a dense window at
+the first binding and index distant names separately. In particular, neither
+a large first ID nor a gap around a nested worker is an allocation size. -/
+structure VarCells (α : Type) where
+  base : Nat := 0
+  cells : Array α := #[]
+  far : Std.TreeMap Nat α := {}
+
+namespace VarCells
+variable {α : Type}
+
+@[inline] def get (t : VarCells α) (x : Nat) (fallback : α) : α :=
+  if x >= t.base && x - t.base < t.cells.size then t.cells[x-t.base]?.getD fallback
+  else if t.far.isEmpty then fallback else t.far[x]?.getD fallback
+
+private def extend (fill : α) : Nat → Array α → Array α
+  | 0, a => a
+  | n+1, a => extend fill n (a.push fill)
+
+def put (t : VarCells α) (x : Nat) (value fallback : α) : VarCells α :=
+  let base := if t.cells.isEmpty then x - x % 16 else t.base
+  let i := x - base
+  if x < base || i >= 4096 then { t with far := t.far.insert x value }
+  else if i < t.cells.size then { t with cells := t.cells.set! i value }
+  else { t with base, cells := (extend fallback (i - t.cells.size) t.cells).push value }
+end VarCells
+
+/-- Word-indexed variable sets shared by liveness, scalar facts and layout. -/
+structure VarBits where
+  /-- Keep the first few flags directly reducible for symbolic ANF witnesses. -/
+  low : Array Bool := #[]
+  words : VarCells UInt64 := {}
+
+namespace VarBits
+
+@[inline] def contains (s : VarBits) (x : AnfVar) : Bool :=
+  if x < 16 then s.low[x]?.getD false else
+  (s.words.get (x / 64) 0 &&& (1 <<< (x % 64).toUInt64)) != 0
+
+def bind (s : VarBits) (x : AnfVar) (yes : Bool) : VarBits :=
+  if x < 16 then
+    if s.low[x]?.getD false == yes then s else
+    let a := if s.low.isEmpty then Array.replicate 16 false else s.low
+    { s with low := a.set! x yes }
+  else
+  let i := x / 64
+  let old := s.words.get i 0
+  let bit := (1 : UInt64) <<< (x % 64).toUInt64
+  let w := if yes then old ||| bit else old &&& (~~~bit)
+  if w == old then s else {s with words := s.words.put i w 0}
+
+def insert (s : VarBits) (x : AnfVar) := s.bind x true
+def erase (s : VarBits) (x : AnfVar) := s.bind x false
+def add (s : VarBits) (xs : List AnfVar) := xs.foldl insert s
+def remove (s : VarBits) (xs : List AnfVar) := xs.foldl erase s
+def ofList (xs : List AnfVar) := add {} xs
+def isEmpty (s : VarBits) := s.low.isEmpty && s.words.cells.isEmpty && s.words.far.isEmpty
+
+private def combine (a : VarBits) (i : Nat) (w : UInt64) : VarBits :=
+  let old := a.words.get i 0
+  let new := old ||| w
+  if old == new then a else {a with words := a.words.put i new 0}
+
+private def mergeWords (b : VarCells UInt64) : Nat → VarBits → VarBits
+  | 0, a => a
+  | n+1, a => mergeWords b n (a.combine (b.base + n) b.cells[n]!)
+
+private def mergeLow (b : Array Bool) : Nat → Array Bool → Array Bool
+  | 0, a => a
+  | n+1, a => mergeLow b n (if b[n]?.getD false then a.set! n true else a)
+
+def union (a b : VarBits) : VarBits :=
+  if a.isEmpty then b else
+  let a := if b.low.isEmpty then a else if a.low.isEmpty then {a with low := b.low}
+    else {a with low := mergeLow b.low b.low.size a.low}
+  let r := mergeWords b.words b.words.cells.size a
+  if b.words.far.isEmpty then r else
+  b.words.far.toList.foldl (fun s (i,w) => s.combine i w) r
+end VarBits
+
+/-- Children in lexical order. Only let bodies, join bodies and arms need
+a lookup during elaboration. Kill binders *after* recording child facts. -/
+structure LiveInfo where
+  free : VarBits := {}
+  children : List LiveInfo := []
+  deriving Inhabited
+
+namespace LiveInfo
+def first (a : LiveInfo) := a.children.head?.getD {}
+def rest (a : LiveInfo) : LiveInfo := {children := a.children.drop 1}
+def second (a : LiveInfo) := a.rest.first
+
+private def atom (s : VarBits) : AnfAtom → VarBits
+  | .var v => s.insert v
+  | _ => s
+
+private def rhsVars (s : VarBits) : AnfRhs → VarBits
+  | .atom a | .arrayReserve a => atom s a
+  | .prim _ a b | .arrayReplicate a b => atom (atom s a) b
+  | .readResult x .. | .projField x _ | .arrayLen x => s.insert x
+  | .returnFields _ xs | .papData _ _ _ xs | .ctorBox _ xs | .directCall _ xs
+  | .mkPap _ _ xs | .runtimeCall _ xs | .mkArray xs => xs.foldl atom s
+  | .reuseCtor x _ xs => xs.foldl atom (s.insert x)
+  | .dispatch _ f xs | .applyN f xs => xs.foldl atom (atom s f)
+  | .arrayGet x a _ | .arrayPushCow x a => atom (s.insert x) a
+  | .arraySetCow x a b | .arraySwapCow x a b => atom (atom (s.insert x) a) b
+
+mutual
+def build : AnfExp → LiveInfo
+  | .ret a => ⟨atom {} a, []⟩
+  | .jmp _ xs | .tailCall _ xs => ⟨xs.foldl atom {}, []⟩
+  | .letVal x r b _ =>
+    let k := build b
+    ⟨rhsVars (k.free.erase x) r, [k]⟩
+  | .dup x b | .drop x b | .dropReuse x b =>
+    let k := build b
+    ⟨k.free.insert x, [k]⟩
+  | .reset r x _ xs b =>
+    let k := build b
+    ⟨((k.free.erase r).remove xs).insert x, [k]⟩
+  | .ifScalar c a b =>
+    let l := build a
+    let r := build b
+    ⟨atom (l.free.union r.free) c, [l,r]⟩
+  | .jp _ ps a b =>
+    let l := build a
+    let r := build b
+    ⟨(l.free.remove ps).union r.free, [l,r]⟩
+  | .cases x as d =>
+    let arms := buildArms as
+    let fallback := match d with | some b => build b | none => {}
+    ⟨(arms.free.union fallback.free).insert x, [arms,fallback]⟩
+
+def buildArms : List AnfAlt → LiveInfo
+  | [] => {}
+  | .mk _ _ xs b :: bs =>
+    let arm := build b
+    let tail := buildArms bs
+    ⟨(arm.free.remove xs).union tail.free, arm :: tail.children⟩
+end
+end LiveInfo
+
 private def dedupVars (xs : List AnfVar) : List AnfVar :=
-  xs.foldl (init := ([] : List AnfVar)) fun acc x =>
-    if acc.contains x then acc else acc ++ [x]
+  match xs with
+  | [] | [_] => xs
+  | _ =>
+    let (_, rev) := xs.foldl (init := (({} : VarBits), ([] : List AnfVar))) fun (seen,acc) x =>
+      if seen.contains x then (seen,acc) else (seen.insert x, x :: acc)
+    rev.reverse
 
 private def countVarOcc (x : AnfVar) (xs : List AnfVar) : Nat :=
   xs.foldl (fun c y => if y == x then c + 1 else c) 0
 
-private def liveWithJps (jps : List (Nat × List AnfVar)) (e : AnfExp) (v : AnfVar) : Bool :=
-  jps.any (fun j => j.2.contains v) || expMentionsVar v e
+structure JoinEnv where
+  targets : List (Nat × List AnfVar) := []
+  captured : VarBits := {}
+
+def JoinEnv.push (jps : JoinEnv) (j : Nat) (xs : List AnfVar) : JoinEnv :=
+  ⟨(j,xs) :: jps.targets, jps.captured.add xs⟩
+
+private def liveWithJps (jps : JoinEnv) (live : LiveInfo) (v : AnfVar) : Bool :=
+  jps.captured.contains v || live.free.contains v
 
 /-- Both tagged scalars and raw machine words are RC-free. Only the
     wide layout controls ABI conversions. Never infer tagging from this. -/
-private def rcFreeRhs (decls : List AnfFunDecl) (vars : List AnfVar) : AnfRhs → Bool
+private def rcFreeRhs (decls : DeclLookup) (vars : VarBits) : AnfRhs → Bool
   | .runtimeCall (.numeric op) _ => op.rcFree
   | .runtimeCall .objectTag _ => true
   | .runtimeCall (.flat _ (.read ..)) _ => true
@@ -1618,38 +1800,35 @@ private def rcFreeRhs (decls : List AnfFunDecl) (vars : List AnfVar) : AnfRhs �
   | .atom (.scalar _) | .prim .. | .arrayLen _ => true
   | .atom (.var y) => vars.contains y
   | .readResult _ i raw => raw || i.isNone
-  | .directCall f as => decls[f]?.any fun d =>
+  | .directCall f as => (decls f).any fun d =>
       as.length == d.params.length && (d.signature.scalarResult || d.signature.wideResult || d.signature.returns.isSome)
   | _ => false
-
-private def bindFact (vars : List AnfVar) (x : AnfVar) (fact : Bool) :=
-  if fact then x :: vars.erase x else vars.erase x
 
 mutual
 /-- Collect facts at jumps to this lexical target. An unknown nested
     formal shadows the outer fact. Each branch starts with its own scope. -/
-private def jumpFacts (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) :
+private def jumpFacts (ds : DeclLookup) (j : Nat) (vs : VarBits) :
     AnfExp → List (List Bool)
   | .jmp k args =>
     if k != j then [] else [args.map fun
       | .scalar _ => true
       | .var x => vs.contains x]
-  | .letVal x rhs b _ => jumpFacts ds j (bindFact vs x (rcFreeRhs ds vs rhs)) b
+  | .letVal x rhs b _ => jumpFacts ds j (vs.bind x (rcFreeRhs ds vs rhs)) b
   | .dup _ b | .drop _ b | .dropReuse _ b => jumpFacts ds j vs b
-  | .reset r _ _ xs b => jumpFacts ds j (vs.filter fun x => x != r && !xs.contains x) b
+  | .reset r _ _ xs b => jumpFacts ds j ((vs.erase r).remove xs) b
   | .cases _ alts d => jumpAltFacts ds j vs alts ++ (match d with
       | some b => jumpFacts ds j vs b | none => [])
   | .ifScalar _ t f => jumpFacts ds j vs t ++ jumpFacts ds j vs f
   | .jp k ps jb b =>
     if k == j then [] else
-    jumpFacts ds j (vs.filter fun x => !ps.contains x) jb ++ jumpFacts ds j vs b
+    jumpFacts ds j (vs.remove ps) jb ++ jumpFacts ds j vs b
   | _ => []
 
-private def jumpAltFacts (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) :
+private def jumpAltFacts (ds : DeclLookup) (j : Nat) (vs : VarBits) :
     List AnfAlt → List (List Bool)
   | [] => []
   | .mk _ _ xs b :: rest =>
-    jumpFacts ds j (vs.filter fun x => !xs.contains x) b ++ jumpAltFacts ds j vs rest
+    jumpFacts ds j (vs.remove xs) b ++ jumpAltFacts ds j vs rest
 end
 
 private theorem anyJump_append (xs ys : List (List Bool)) :
@@ -1659,14 +1838,14 @@ private theorem anyJump_append (xs ys : List (List Bool)) :
 mutual
 /-- The cheap test sees exactly the edges collected for the scalar fixed
     point, independently of all representation facts and argument counts. -/
-private theorem jumpsTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (e : AnfExp) :
+private theorem jumpsTo_eq (ds : DeclLookup) (j : Nat) (vs : VarBits) (e : AnfExp) :
     jumpsTo j e = !(jumpFacts ds j vs e).isEmpty := by
   cases e with
   | ret | tailCall => rfl
   | jmp k args => by_cases h : k = j <;> simp [jumpsTo, jumpFacts, bne_iff_ne, h]
-  | letVal x r b _ => exact jumpsTo_eq ds j (bindFact vs x (rcFreeRhs ds vs r)) b
+  | letVal x r b _ => exact jumpsTo_eq ds j (vs.bind x (rcFreeRhs ds vs r)) b
   | dup _ b | drop _ b | dropReuse _ b => exact jumpsTo_eq ds j vs b
-  | reset r _ _ xs b => exact jumpsTo_eq ds j (vs.filter fun x => x != r && !xs.contains x) b
+  | reset r _ _ xs b => exact jumpsTo_eq ds j ((vs.erase r).remove xs) b
   | ifScalar _ t f =>
     simp [jumpsTo, jumpFacts, anyJump_append, jumpsTo_eq ds j vs t, jumpsTo_eq ds j vs f]
   | cases _ as d =>
@@ -1676,17 +1855,17 @@ private theorem jumpsTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (
   | jp k ps jb b =>
     by_cases h : k = j
     · simp [jumpsTo, jumpFacts, h]
-    · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h, jumpsTo_eq ds j (vs.filter fun x => !ps.contains x) jb,
+    · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h, jumpsTo_eq ds j (vs.remove ps) jb,
         jumpsTo_eq ds j vs b]
 
-private theorem armsJumpTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (as : List AnfAlt) :
+private theorem armsJumpTo_eq (ds : DeclLookup) (j : Nat) (vs : VarBits) (as : List AnfAlt) :
     armsJumpTo j as = !(jumpAltFacts ds j vs as).isEmpty := by
   cases as with
   | nil => rfl
   | cons a rest =>
     cases a with
     | mk _ _ xs b =>
-      simp [armsJumpTo, jumpAltFacts, anyJump_append, jumpsTo_eq ds j (vs.filter fun x => !xs.contains x) b,
+      simp [armsJumpTo, jumpAltFacts, anyJump_append, jumpsTo_eq ds j (vs.remove xs) b,
         armsJumpTo_eq ds j vs rest]
 end
 
@@ -1704,43 +1883,49 @@ def stabilizeScalars (ps : List AnfVar) (back : List AnfVar → List (List Bool)
 
 /-- Intersect all entry edges, then remove any fact a recursive edge
     invalidates. At most one strict decrease per parameter is needed. -/
-def joinScalars (ds : List AnfFunDecl) (vs : List AnfVar) (j : Nat) (ps : List AnfVar)
+def joinScalarsWith (ds : DeclLookup) (vs : VarBits) (j : Nat) (ps : List AnfVar)
     (jb body : AnfExp) : List AnfVar :=
-  let outer := vs.filter fun x => !ps.contains x
+  let outer := vs.remove ps
   let entries := jumpFacts ds j vs body
   if entries.isEmpty || !decide ps.Nodup then [] else
-  stabilizeScalars ps (fun xs => jumpFacts ds j (xs ++ outer) jb)
+  stabilizeScalars ps (fun xs => jumpFacts ds j (outer.add xs) jb)
     (ps.length + 1) (ps.filter (scalarEdges ps entries))
+
+def joinScalars (ds : List AnfFunDecl) (vs : List AnfVar) :=
+  joinScalarsWith (fun i => ds[i]?) (.ofList vs)
 
 /-- An owned array can lend a slot up to a non-consuming use if the
     owner is still needed afterwards. Stop at escapes, nested projections,
     control flow and any transfer (including a COW update) of the owner. -/
-def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) : AnfExp → Bool
-  | .letVal v rhs body _ =>
-    v != arr && v != x && rhsOwnedUses ds arr rhs == 0 && rhsOwnedUses ds x rhs == 0 &&
+def canBorrowWith (ds : DeclLookup) (arr x : AnfVar) : LiveInfo → AnfExp → Bool
+  | info, .letVal v rhs body _ =>
+    v != arr && v != x && rhsUsesWith ds arr rhs == 0 && rhsUsesWith ds x rhs == 0 &&
     (match rhs with
      | .projField y _ | .arrayGet y .. => y != x
      | .reuseCtor tok _ _ => tok != arr && tok != x
-     | .directCall f args => ds[f]?.any fun d => d.params.length == args.length
+     | .directCall f args => (ds f).any fun d => d.params.length == args.length
      | _ => true) &&
-    (if expMentionsVar x body then canBorrowSlot ds arr x body
+    (if info.first.free.contains x then canBorrowWith ds arr x info.first body
      else rhsTouchesVar x rhs && expMentionsVar arr body)
-  | _ => false
+  | _, _ => false
 
-private def borrowRead (jps : List (Nat × List AnfVar)) (dst : Nat)
-    (rhs : AnfRhs) (body : AnfExp) (ds : List AnfFunDecl := []) : Bool :=
+def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp) :=
+  canBorrowWith (fun i => ds[i]?) arr x (.build e) e
+
+private def borrowRead (jps : JoinEnv) (dst : Nat)
+    (rhs : AnfRhs) (body : AnfExp) (ds : DeclLookup) (info : LiveInfo) : Bool :=
   match rhs with
-  | .arrayGet a .. => a != dst && !jps.any (fun p => p.2.contains dst) && canBorrowSlot ds a dst body
+  | .arrayGet a .. => a != dst && !jps.captured.contains dst && canBorrowWith ds a dst info body
   | _ => false
 
 /-- #tooth. Both a dead array and a captured element require a retain. -/
 theorem tooth_borrowRead :
     let op := fun v => AnfExp.letVal 3 (.prim .sub (.var 2) (.scalar 1)) (.ret (.var v))
     let getElem := AnfRhs.arrayGet 1 (.scalar 0)
-    borrowRead [] 2 getElem (op 1) = true ∧
-    borrowRead [] 2 getElem (op 3) = false ∧
-    borrowRead [(4,[2])] 2 getElem (op 1) = false := by
-  exact ⟨rfl,rfl,rfl⟩
+    let check := fun j v => borrowRead j 2 getElem (op v) (fun _ => none) (.build (op v))
+    check {} 1 = true ∧
+    check {} 3 = false ∧
+    check (JoinEnv.push {} 4 [2]) 1 = false := by decide +kernel
 
 mutual
 private def maxVarExp : AnfExp → Nat
@@ -1805,10 +1990,10 @@ mutual
       and intervening `letVal`/`cases` expressions;
     - (5c) In non-`reset` boxed `.cases` arms where `scrut` is owned, `dup`s live `fvars` at the
       head of the arm before `armBody` can consume `scrut`. -/
-def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List (Nat × List AnfVar) → List AnfVar →
-    List AnfVar → Nat → AnfExp → AnfExp × Nat
-  | 0, _, _, _, _, freshId, e => (e, freshId)
-  | fuel + 1, decls, jps, knownScalars, ownedVars, freshId, e =>
+def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits →
+    List AnfVar → Nat → LiveInfo → AnfExp → AnfExp × Nat
+  | 0, _, _, _, _, freshId, _, e => (e, freshId)
+  | fuel + 1, decls, jps, knownScalars, ownedVars, freshId, info, e =>
     -- The reference evaluator consumes a linear binding even for a
     -- scalar. The native ABI needs no such bookkeeping.
     let needsRc := fun x => !(eraseScalarRc && knownScalars.contains x)
@@ -1822,7 +2007,7 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       let e1 := needDup.foldr AnfExp.dup e0
       (e1, freshId)
     | .tailCall fIdx args =>
-      let (consumedVars, borrowedVars) : List AnfVar × List AnfVar := match decls[fIdx]? with
+      let (consumedVars, borrowedVars) : List AnfVar × List AnfVar := match (decls fIdx) with
         | none => (args.filterMap atomVarOpt, [])
         | some d =>
           (d.params.zip args).foldr (fun ((_, bm), a) (own, bor) =>
@@ -1833,7 +2018,7 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       -- A caller-backed borrow is absent from ownedVars. Keep a local
       -- owner across the call even on a recursive edge, including when
       -- the same variable is also transferred in another argument.
-      let hold := dedupVars (tailHolds ownedVars borrowedVars (if eraseScalarRc then knownScalars else []))
+      let hold := dedupVars (ownedVars.filter borrowedVars.contains)
       let toDrop := ownedVars.filter fun v => !consumedVars.contains v && !borrowedVars.contains v
       let extra := if hold.isEmpty then
           ownedVars.filter fun v => consumedVars.contains v && borrowedVars.contains v
@@ -1841,13 +2026,13 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       let needed := (consumedVars ++ extra).filter needsRc
       let core := if hold.isEmpty then AnfExp.tailCall fIdx args else
         .letVal freshId (.directCall fIdx args) (prependDrops hold (.ret (.var freshId)))
-          ((decls[fIdx]?.map (·.signature.result)).getD (.scannedPtr 0))
+          (((decls fIdx).map (·.signature.result)).getD (.scannedPtr 0))
       let out := (dedupVars needed).foldl (fun acc x =>
         let k := countVarOcc x needed
         prependDups x (k - if ownedVars.contains x then 1 else 0) acc) (prependDrops toDrop core)
       (out, if hold.isEmpty then freshId else freshId + 1)
     | .jmp jpId args =>
-      let jpCap := ((jps.find? (fun j => j.1 == jpId)).map Prod.snd).getD []
+      let jpCap := ((jps.targets.find? (fun j => j.1 == jpId)).map Prod.snd).getD []
       let needed := (args.filterMap atomVarOpt ++ jpCap).filter needsRc
       let toDrop := ownedVars.filter (fun v => !needed.contains v)
       let e0 := prependDrops toDrop (.jmp jpId args)
@@ -1860,17 +2045,17 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       let parent := match rhs with
         | .projField obj _ | .arrayGet obj .. => some obj
         | _ => none
-      let retain := parent.any (fun obj => ownedVars.contains obj && liveWithJps jps body dst) &&
-        !borrowRead jps dst rhs body decls
-      let kept := ownedVars.filter (fun v => liveWithJps jps body v && v != dst)
+      let retain := parent.any (fun obj => ownedVars.contains obj && liveWithJps jps info.first dst) &&
+        !borrowRead jps dst rhs body decls info.first
+      let (kept,deadAfterBody) := ownedVars.partition (fun v => liveWithJps jps info.first v && v != dst)
       -- A worker call binds a snapshot. Only its individual field reads
       -- acquire ownership. There is no aggregate shell to drop.
       let snapshot := match rhs with
-        | .directCall f _ => decls[f]?.any (·.signature.returns.isSome)
+        | .directCall f _ => (decls f).any (·.signature.returns.isSome)
         | _ => false
       let bodyOwnedBase := if snapshot || (parent.isSome && !retain) then kept else dst :: kept
-      let bodyScalars := bindFact knownScalars dst (rcFreeRhs decls knownScalars rhs)
-      let (body', fresh1) := perceusElabExpWith eraseScalarRc fuel decls jps bodyScalars bodyOwnedBase freshId body
+      let bodyScalars := knownScalars.bind dst (rcFreeRhs decls knownScalars rhs)
+      let (body', fresh1) := elabLive eraseScalarRc fuel decls jps bodyScalars bodyOwnedBase freshId info.first body
       let (rhsOwnedVars, rhsBorrowedVars) : List AnfVar × List AnfVar :=
         match rhs with
         | .atom (.var x) => ([x], [])
@@ -1885,7 +2070,7 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
         | .ctorBox _ fs | .reuseCtor _ _ fs | .mkPap _ _ fs | .mkArray fs | .runtimeCall _ fs =>
           (fs.filterMap atomVarOpt, [])
         | .directCall fIdx as =>
-          match decls[fIdx]? with
+          match (decls fIdx) with
           | none => (as.filterMap atomVarOpt, [])
           | some d =>
             (d.params.zip as).foldr (fun ((_, bm), a) (own, bor) =>
@@ -1900,7 +2085,6 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
         | .arraySetCow arr _ v | .arrayPushCow arr v =>
           (arr :: ([v].filterMap atomVarOpt), [])
         | _ => ([], [])
-      let deadAfterBody := ownedVars.filter (fun v => !(liveWithJps jps body v && v != dst))
       let dropAfterRhs := deadAfterBody.filter (fun v =>
         rhsBorrowedVars.contains v || (!rhsOwnedVars.contains v && rhsTouchesVar v rhs))
       let dropBeforeRhs := deadAfterBody.filter (fun v =>
@@ -1937,109 +2121,123 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
           prependDups x (totalNeeded - haveOwned) acc) coreLet
         (prependDrops dropBeforeRhs withDups, fresh1)
     | .ifScalar cond tB fB =>
-      let (tB', fresh1) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars freshId tB
-      let (fB', fresh2) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars fresh1 fB
+      let (tB', fresh1) := elabLive eraseScalarRc fuel decls jps knownScalars ownedVars freshId info.first tB
+      let (fB', fresh2) := elabLive eraseScalarRc fuel decls jps knownScalars ownedVars fresh1 info.second fB
       (.ifScalar cond tB' fB', fresh2)
     | .cases scrut alts def? =>
       let scrutOwned := ownedVars.contains scrut
       let otherOwned := ownedVars.filter (fun v => v != scrut)
-      let (alts', fresh1) := perceusElabAltsWith eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned freshId alts
+      let (alts', fresh1) := elabArmsLive eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned freshId info.first alts
       let (def', fresh2) := match def? with
         | none => (none, fresh1)
         | some d =>
-          let (d', fd) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars fresh1 d
+          let (d', fd) := elabLive eraseScalarRc fuel decls jps knownScalars ownedVars fresh1 info.second d
           (some d', fd)
       (.cases scrut alts' def', fresh2)
     | .jp jpId params jpBody body =>
-      let reservedVars := jps.flatMap Prod.snd
       let jpCap := ownedVars.filter fun v =>
-        !params.contains v && (expMentionsVar v jpBody || reservedVars.contains v)
-      let jps' := (jpId, jpCap) :: jps
+        !params.contains v && liveWithJps jps info.first v
+      let jps' := jps.push jpId jpCap
       let jpOwned := params ++ jpCap
-      let jpScalars := joinScalars decls knownScalars jpId params jpBody body ++
-        knownScalars.filter (fun v => !params.contains v)
+      let jpScalars := (knownScalars.remove params).add (joinScalarsWith decls knownScalars jpId params jpBody body)
       -- The jump site transfers the captures into jpOwned. Once inside
       -- the join, keep them reserved for this target only if it can be
       -- re-entered. Otherwise the last use can consume an array or reset
       -- a record without a spurious retain. Outer targets stay live.
       let back := if jpCap.isEmpty || jumpsTo jpId jpBody then jps' else jps
-      let (jpBody', fresh1) := perceusElabExpWith eraseScalarRc fuel decls back jpScalars jpOwned freshId jpBody
-      let (body', fresh2) := perceusElabExpWith eraseScalarRc fuel decls jps' knownScalars ownedVars fresh1 body
+      let (jpBody', fresh1) := elabLive eraseScalarRc fuel decls back jpScalars jpOwned freshId info.first jpBody
+      let (body', fresh2) := elabLive eraseScalarRc fuel decls jps' knownScalars ownedVars fresh1 info.second body
       (.jp jpId params jpBody' body', fresh2)
     | .dup v body =>
-      let (body', f1) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars (v :: ownedVars) freshId body
+      let (body', f1) := elabLive eraseScalarRc fuel decls jps knownScalars (v :: ownedVars) freshId info.first body
       (if needsRc v then .dup v body' else body', f1)
     | .drop v body =>
-      let (body', f1) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars (ownedVars.filter (· != v)) freshId body
+      let (body', f1) := elabLive eraseScalarRc fuel decls jps knownScalars (ownedVars.filter (· != v)) freshId info.first body
       (if needsRc v then .drop v body' else body', f1)
     | .dropReuse r body =>
-      let (body', f1) := perceusElabExpWith eraseScalarRc fuel decls jps knownScalars ownedVars freshId body
+      let (body', f1) := elabLive eraseScalarRc fuel decls jps knownScalars ownedVars freshId info.first body
       (.dropReuse r body', f1)
     | .reset rDst scrut nf fDsts body =>
       let nextOwned := fDsts ++ ownedVars.filter (· != scrut)
-      let nextScalars := knownScalars.filter (fun v => !fDsts.contains v && v != rDst)
-      let (body', f1) := perceusElabExpWith eraseScalarRc fuel decls jps nextScalars nextOwned freshId body
+      let nextScalars := (knownScalars.erase rDst).remove fDsts
+      let (body', f1) := elabLive eraseScalarRc fuel decls jps nextScalars nextOwned freshId info.first body
       (.reset rDst scrut nf fDsts body', f1)
 
-def perceusElabAltsWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List (Nat × List AnfVar) → List AnfVar →
-    AnfVar → Bool → List AnfVar → Nat → List AnfAlt → List AnfAlt × Nat
-  | 0, _, _, _, _, _, _, freshId, alts => (alts, freshId)
-  | _, _, _, _, _, _, _, freshId, [] => ([], freshId)
-  | fuel + 1, decls, jps, knownScalars, scrut, scrutOwned, otherOwned, freshId,
+def elabArmsLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits →
+    AnfVar → Bool → List AnfVar → Nat → LiveInfo → List AnfAlt → List AnfAlt × Nat
+  | 0, _, _, _, _, _, _, freshId, _, alts => (alts, freshId)
+  | _, _, _, _, _, _, _, freshId, _, [] => ([], freshId)
+  | fuel + 1, decls, jps, knownScalars, scrut, scrutOwned, otherOwned, freshId, info,
       .mk tag isSc fvars armBody :: rest =>
-    let armScalars := knownScalars.filter (fun v => !fvars.contains v)
-    if scrutOwned && !isSc && !fvars.isEmpty && !liveWithJps jps armBody scrut then
+    let armScalars := knownScalars.remove fvars
+    if scrutOwned && !isSc && !fvars.isEmpty && !liveWithJps jps info.first scrut then
       let reuseVar := freshId
       let (rewritten, hit) := tryInsertReuse reuseVar fvars.length armBody
       if hit then
         let armOwned := fvars ++ otherOwned.filter (fun v => !fvars.contains v)
-        let (elabBody, f1) := perceusElabExpWith eraseScalarRc fuel decls jps armScalars armOwned (freshId + 1) rewritten
+        let (elabBody, f1) := elabLive eraseScalarRc fuel decls jps armScalars armOwned (freshId + 1) (LiveInfo.build rewritten) rewritten
         let resetArm := AnfAlt.mk tag false fvars (.reset reuseVar scrut fvars.length fvars elabBody)
-        let (rest', f2) := perceusElabAltsWith eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 rest
+        let (rest', f2) := elabArmsLive eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 info.rest rest
         (resetArm :: rest', f2)
       else
         -- Keep dead edges explicit for the linear evaluator, adjacent
         -- to dropReuse so lowering can cancel their shared-path retains.
-        let (live,dead) := fvars.partition (liveWithJps jps armBody)
+        let (live,dead) := fvars.partition (liveWithJps jps info.first)
         let armOwned := live ++ otherOwned.filter (fun v => !fvars.contains v)
-        let (body, f1) := perceusElabExpWith eraseScalarRc fuel decls jps armScalars armOwned (freshId + 1) armBody
+        let (body, f1) := elabLive eraseScalarRc fuel decls jps armScalars armOwned (freshId + 1) info.first armBody
         let elabBody := prependDrops dead body
         let resetDropArm := AnfAlt.mk tag false fvars
           (.reset reuseVar scrut fvars.length fvars (.dropReuse reuseVar elabBody))
-        let (rest', f2) := perceusElabAltsWith eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 rest
+        let (rest', f2) := elabArmsLive eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 info.rest rest
         (resetDropArm :: rest', f2)
     else
-      let retainedFVars := if scrutOwned && !isSc then fvars.filter (fun fv => expMentionsVar fv armBody) else []
+      let retainedFVars := if scrutOwned && !isSc then fvars.filter info.first.free.contains else []
       let baseOwned := if scrutOwned then scrut :: otherOwned else otherOwned
       let fullOwned := retainedFVars ++ baseOwned.filter (fun v => !retainedFVars.contains v)
-      let (elabBody0, f1) := perceusElabExpWith eraseScalarRc fuel decls jps armScalars fullOwned freshId armBody
+      let (elabBody0, f1) := elabLive eraseScalarRc fuel decls jps armScalars fullOwned freshId info.first armBody
       let elabBody := retainedFVars.foldr AnfExp.dup elabBody0
-      let (rest', f2) := perceusElabAltsWith eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 rest
+      let (rest', f2) := elabArmsLive eraseScalarRc fuel decls jps knownScalars scrut scrutOwned otherOwned f1 info.rest rest
       (.mk tag isSc fvars elabBody :: rest', f2)
 end
 
 def perceusElabExp (fuel : Nat) (decls : List AnfFunDecl) (ownedVars : List AnfVar)
     (freshId : Nat) (e : AnfExp) (eraseScalarRc := false) : AnfExp × Nat :=
-  perceusElabExpWith eraseScalarRc fuel decls [] [] ownedVars freshId e
+  elabLive eraseScalarRc fuel (fun i => decls[i]?) {} {} ownedVars freshId (.build e) e
 
 def perceusElabAlts (fuel : Nat) (decls : List AnfFunDecl) (scrut : AnfVar) (scrutOwned : Bool)
     (otherOwned : List AnfVar) (freshId : Nat) (alts : List AnfAlt) : List AnfAlt × Nat :=
-  perceusElabAltsWith false fuel decls [] [] scrut scrutOwned otherOwned freshId alts
+  elabArmsLive false fuel (fun i => decls[i]?) {} {} scrut scrutOwned otherOwned freshId (.buildArms alts) alts
 
 /-- Compile a pure `AnfFunDecl` with Perceus precise RC (`dup`/`drop` + `reset`/`reuse` + borrow elision). -/
-def perceusCompileDecl (decls : List AnfFunDecl) (d : AnfFunDecl) (fuel : Nat := 256)
+def compileDeclWith (decls : DeclLookup) (d : AnfFunDecl) (fuel : Nat := 256)
     (eraseScalarRc := false) : AnfFunDecl :=
   let initOwned := d.params.filterMap fun (v, bm) =>
     match bm with | .owned => some v | .borrowed => none
   let startFresh := max d.nextFreshId (maxVarDecl d + 1)
-  let free := (d.params.map Prod.fst).filter fun x =>
-    d.layout.scalarParams.contains x || d.layout.wide.contains x
-  let (body', fresh') := perceusElabExpWith eraseScalarRc fuel decls [] free initOwned startFresh d.body
+  let layout := d.layout
+  let facts := VarBits.ofList (layout.scalarParams ++ layout.wide)
+  let free := VarBits.ofList ((d.params.map Prod.fst).filter facts.contains)
+  let (body', fresh') := elabLive eraseScalarRc fuel decls {} free initOwned startFresh (.build d.body) d.body
   { d with body := body', nextFreshId := fresh' }
+
+def perceusCompileDecl (ds : List AnfFunDecl) (d : AnfFunDecl) (fuel : Nat := 256)
+    (eraseScalarRc := false) :=
+  compileDeclWith (fun i => ds[i]?) d fuel eraseScalarRc
+
+def compileDeclsIndexed (ds : List AnfFunDecl) (budget : AnfFunDecl → Nat) (erase : Bool) :=
+  let lookup := indexDecls ds.toArray
+  ds.map fun d => compileDeclWith lookup d (budget d) erase
+
+theorem compileDeclsIndexed_eq (ds : List AnfFunDecl) (budget : AnfFunDecl → Nat) (erase : Bool) :
+    compileDeclsIndexed ds budget erase =
+      ds.map (fun d => perceusCompileDecl ds d (budget d) erase) := by
+  unfold compileDeclsIndexed
+  rw [indexDecls_eq]
+  rfl
 
 /-- Compile an entire `AnfModule` with Perceus precise RC. -/
 def perceusCompileModule (m : AnfModule) (eraseScalarRc := false) : AnfModule :=
-  { m with funcs := m.funcs.map fun d => perceusCompileDecl m.funcs d (eraseScalarRc := eraseScalarRc) }
+  { m with funcs := compileDeclsIndexed m.funcs (fun _ => 256) eraseScalarRc }
 
 /-! ## 5b. Physical field layout -/
 
@@ -2212,9 +2410,58 @@ theorem finish_size (b : LowerBuf α) : b.finish.size = b.size := by
 
 end LowerBuf
 
+/-- A scope saves only the trail length. Keep the register array unique
+even for nested alternatives. Unbound variables use the reserved noReg. -/
+structure Bindings where
+  regs : VarCells VReg := {}
+  scalars : VarBits := {}
+  trail : Array (AnfVar × VReg × Bool) := #[]
+
+namespace Bindings
+
+def lookup (b : Bindings) (x : AnfVar) : Option VReg :=
+  let r := b.regs.get x noReg
+  if r == noReg then none else some r
+
+def bind (b : Bindings) (x : AnfVar) (r : VReg) (scalar : Bool) : Bindings :=
+  let prev := (x, b.regs.get x noReg, b.scalars.contains x)
+  ⟨b.regs.put x r noReg, b.scalars.bind x scalar, b.trail.push prev⟩
+
+def undo : Nat → Bindings → Bindings
+  | 0, b => b
+  | n+1, b =>
+    match b.trail.back? with
+    | none => b
+    | some (x,r,sc) => undo n ⟨b.regs.put x r noReg, b.scalars.bind x sc, b.trail.pop⟩
+
+def restore (b : Bindings) (mark : Nat) := undo (b.trail.size - mark) b
+
+def noteScalar (b : Bindings) (v : AnfVar) :=
+  if b.scalars.contains v then b else b.bind v (b.regs.get v noReg) true
+end Bindings
+
+structure LayoutIndex where
+  source : FieldLayout := {}
+  wide : VarBits := {}
+  rawReads : VarBits := {}
+  reps : VarCells SlotRep := {}
+  hasFloat : Bool := false
+
+def FieldLayout.index (l : FieldLayout) : LayoutIndex :=
+  let reps := l.slots.reverse.foldl (init := ({} : VarCells SlotRep)) fun a (x,r,_) =>
+    a.put x r (.scannedPtr 0)
+  ⟨l,.ofList l.wide,.ofList l.rawReads,reps,l.hasFloat⟩
+
+def LayoutIndex.rep (l : LayoutIndex) (x : AnfVar) := l.reps.get x (.scannedPtr 0)
+def LayoutIndex.rawCount (l : LayoutIndex) (x : AnfVar) := (l.rep x).rawCount
+
+def LayoutIndex.scalarParams (l : LayoutIndex) := l.source.scalarParams
+def LayoutIndex.wideResult (l : LayoutIndex) := l.source.wideResult
+def LayoutIndex.returns (l : LayoutIndex) := l.source.returns
+
 /-- SSA basic-block & linear-token lowering state for `ANF-Perceus → SinterSSA`. -/
 structure LowerSt where
-  regs       : LowerBuf ValTy := ⟨[], 0, rfl⟩
+  regs       : Array ValTy := #[]
   blocks     : Array SinterBlock := #[]
   ops        : LowerBuf SinterSlot := ⟨[], 0, rfl⟩
   /-- Tag branch-table entries so we can relocate them during the single final traversal. -/
@@ -2225,8 +2472,7 @@ structure LowerSt where
   curParC    : UInt8 := 0
   curTokP    : VReg := 0
   liveTok    : VReg := 0
-  varMap     : List (AnfVar × VReg) := []
-  scalarVars : List AnfVar := []
+  bindings   : Bindings := {}
   jpBlkMap   : List (Nat × UInt16 × List (Bool × Bool)) := []
   nextObsId  : UInt32 := 100
   baseFuncs  : Nat := 0
@@ -2238,10 +2484,10 @@ structure LowerSt where
   applyThree : Option UInt16 := none
   /-- Fresh token register identifies the reset, even across shadowing and nested cases. -/
   resetFields : List (VReg × List (AnfVar × VReg)) := []
-  layout     : FieldLayout := {}
+  layout     : LayoutIndex := {}
   wideArgs   : Array (List Bool) := #[]
   tmc        : Option TmcLoop := none
-  decls      : List AnfFunDecl := []
+  decls      : Array AnfFunDecl := #[]
   tailLoop   : Option (Nat × UInt16) := none
   floatArgs  : List Nat := []
   floatConstants : List (UInt64 × VReg) := []
@@ -2255,7 +2501,7 @@ structure LowerSt where
   failure? : Option String := none
 
 def LowerSt.slots (s : LowerSt) := s.ops.finish
-def LowerSt.regTypes (s : LowerSt) := s.regs.finish
+def LowerSt.regTypes (s : LowerSt) := s.regs
 
 def LowerSt.pushWords (s : LowerSt) (rs : List VReg) (table := false) : LowerSt :=
   {s with argWords := rs.foldl (fun b r => b.push (r, table)) s.argWords}
@@ -2271,16 +2517,16 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err⟩)⟩
 
 namespace LowerM
 
@@ -2297,9 +2543,18 @@ def bindAnfVar (v : AnfVar) (r : VReg) (scalar : Bool := false) : LowerM Unit :=
       | some (.const64 .i64 dst w) => dst == r && isTaggedScalar w
       | some (.aluImm .or64 dst _ 1) => dst == r
       | _ => false
-    let vars := s.scalarVars.erase v
-    { s with varMap := (v, r) :: s.varMap
-             scalarVars := if s.baseFuncs < 7 then [] else if scalar || tagged || s.layout.wide.contains v || s.layout.rawReads.contains v then v :: vars else vars }
+    let fact := s.baseFuncs >= 7 && (scalar || tagged || s.layout.wide.contains v || s.layout.rawReads.contains v)
+    {s with bindings := s.bindings.bind v r fact}
+
+private structure Scope where
+  mark : Nat
+  joins : List (Nat × UInt16 × List (Bool × Bool))
+
+private def saveScope : LowerM Scope :=
+  ⟨fun s => (⟨s.bindings.trail.size,s.jpBlkMap⟩, s)⟩
+
+private def restoreScope (scope : Scope) : LowerM Unit :=
+  modify fun s => {s with bindings := s.bindings.restore scope.mark, jpBlkMap := scope.joins}
 
 def pushArgRegs (rs : List VReg) : LowerM (UInt16 × UInt8) := do
   let s ← get
@@ -2368,9 +2623,9 @@ def resolveWord (raw : Bool) (a : AnfAtom) : LowerM VReg := do
   | .scalar n => emitConst (if raw then n else tagScalar n)
   | .var x =>
     let s ← get
-    match s.varMap.lookup x with
+    match s.bindings.lookup x with
     | some r =>
-      if (if r.toNat < s.regs.size then s.regs.rev[s.regs.size - 1 - r.toNat]? else none) == some .f64 then
+      if s.regs[r.toNat]? == some .f64 then
         let w ← freshVReg
         emitSlot (.fpSimd Sinter.Isa.FloatSimd.FpSimdOp.i64FromBitsF64.code w r noReg noReg 0)
         if raw then return w else return ← emitTag w
@@ -2386,8 +2641,8 @@ def resolveAtom := resolveWord false
 private def resolveFloat (a : AnfAtom) : LowerM VReg := do
   if let .var x := a then
     let s ← get
-    if let some r := s.varMap.lookup x then
-      if (if r.toNat < s.regs.size then s.regs.rev[s.regs.size - 1 - r.toNat]? else none) == some .f64 then return r
+    if let some r := s.bindings.lookup x then
+      if s.regs[r.toNat]? == some .f64 then return r
   let w ← resolveWord true a
   let r ← freshVReg .f64
   emitSlot (.fpSimd Sinter.Isa.FloatSimd.FpSimdOp.f64FromBitsI64.code r w noReg noReg 0)
@@ -2617,7 +2872,7 @@ private def literal? (s : LowerSt) (a : AnfAtom) : Option UInt64 := do
   match a with
   | .scalar n => return if s.layout.wide.isEmpty then untagScalar (tagScalar n) else n
   | .var v =>
-    let r ← s.varMap.lookup v
+    let r ← s.bindings.lookup v
     let .const64 .i64 _ n ← s.ops.rev.find? (fun
       | .const64 .i64 dst _ => dst == r
       | _ => false) | none
@@ -3128,7 +3383,7 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom)
   -- operand. Preserve order and multiplicity on every runtime edge.
   let fallback : Unit → LowerM VReg := fun _ => do
     for v in retains do
-      if !(← get).scalarVars.contains v then emitDup (← resolveAtom (.var v))
+      if !(← get).bindings.scalars.contains v then emitDup (← resolveAtom (.var v))
     emitCallSlot slow rs
   let both ← aluImm .and64 (← alu .and64 a b) 1
   let (val, ok) ← match op with
@@ -3263,7 +3518,7 @@ private def resolveIndex (a : AnfAtom) : LowerM VReg := do
   let raw ← resolveWord true a
   if let .var v := a then
     let s ← get
-    if !s.layout.wide.contains v && !s.scalarVars.contains v then
+    if !s.layout.wide.contains v && !s.bindings.scalars.contains v then
       let i ← freshVReg
       let odd ← aluImm .and64 (← resolveAtom a) 1
       emitSlot (.select .i64 i odd raw (← emitConst 0xffffffffffffffff))
@@ -3615,7 +3870,7 @@ private def lowerRow (stride : Nat) (arr idx : AnfAtom) (fields : List (AnfVar �
     let r ← if (← get).layout.wide.contains v then pure x else emitTag x
     bindAnfVar v r true
 
-private def needsWord (layout : FieldLayout) : AnfAtom → Bool
+private def needsWord (layout : LayoutIndex) : AnfAtom → Bool
   | .var v => layout.wide.contains v
   | .scalar n => n >= 0x8000000000000000
 
@@ -3735,7 +3990,7 @@ end
 /-- Borrow mode by itself permits a callee to duplicate and return its
     argument. Inspect every actual/formal pair and the reader body too.
     Unknown calls and transitive forwarding fail closed. -/
-def frameEligible (ds : List AnfFunDecl) (x : AnfVar) (rhs : AnfRhs) (body : AnfExp) : Bool :=
+def frameEligible (ds : Array AnfFunDecl) (x : AnfVar) (rhs : AnfRhs) (body : AnfExp) : Bool :=
   let size := match rhs with
     | .ctorBox tag fs => if tag < handleObjTag then fs.length else 0
     | .mkPap _ _ fs => fs.length + 1
@@ -3787,7 +4042,7 @@ private def frameBox (tag : UInt16) (raw : Nat) (xs : List AnfAtom) (regs : List
     -- papWord also boxes wide *literals*, which own an ordinary edge.
     let boxed := tag == closureObjTag && needsWord st.layout a
     let counted := match a with
-      | .var v => !st.scalarVars.contains v
+      | .var v => !st.bindings.scalars.contains v
       | _ => false
     if counted || boxed then some (8 * (j+1)).toUInt32 else none
   modify fun s => { s with frameBoxes := (p,edges) :: s.frameBoxes }
@@ -3874,7 +4129,7 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
     publishResults (if shape.tagged then .scalar t.toUInt64 :: xs else xs) arm.raw
   | .readResult obj i raw =>
     let st ← get
-    let some p := st.varMap.lookup obj | return ← invalidResult "invalid multi-result signature or read"
+    let some p := st.bindings.lookup obj | return ← invalidResult "invalid multi-result signature or read"
     let some idx := i | return p
     let some vs := st.results.lookup p | return ← invalidResult "invalid multi-result signature or read"
     let some r := vs[idx]? | return ← invalidResult "invalid multi-result signature or read"
@@ -3950,8 +4205,8 @@ private def bindArmFields (hasRuntime : Bool) (sr : VReg) (isSc : Bool)
   if isSc then return
   if hasRuntime then
     if let .reset _ scrut n dsts _ := body then
-      let src := (← get).varMap.find? (fun p => p.1 == scrut)
-      if dsts == vars && n == vars.length && src == some (scrut, sr) then return
+      let src := (← get).bindings.lookup scrut
+      if dsts == vars && n == vars.length && src == some sr then return
   let _ ← loadFields sr vars body
 
 /-- An immediate comparison in a mixed-width function must see all
@@ -4178,7 +4433,7 @@ private def continueTmc (loop : TmcLoop) (root cell off : VReg) (args : List VRe
     Both arms of lowerRhs create a new private object with rc = 1. -/
 private def emitTmcFrame (site : TmcSite) : LowerM VReg := do
   site.dups.forM fun x => do
-    if !(← get).scalarVars.contains x then emitDup (← resolveAtom (.var x))
+    if !(← get).bindings.scalars.contains x then emitDup (← resolveAtom (.var x))
   let cell ← lowerRhs true site.shell site.dst (privateShell := true)
   bindAnfVar site.dst cell
   return cell
@@ -4320,7 +4575,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       if let some (p,x,y,b) := pairRead? rest then
         let layout := (← get).layout
         let st ← get
-        let framed := (st.varMap.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
+        let framed := (st.bindings.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
         if !framed && !layout.rawReads.contains x && !layout.rawReads.contains y then
           let ptr ← resolveAtom (.var p)
           let l ← readField ptr x 0
@@ -4363,7 +4618,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       if let some loop := (← get).tmc then
         if let .directCall f args := rhs then
           if f == loop.selfIdx then
-            if let some site := tmcSite? (← get).layout dst body then
+            if let some site := tmcSite? (← get).layout.source dst body then
               return ← emitTmcSite loop site args
       let before ← get
       let localBox := before.baseFuncs > runtimeSatbLogIdx.toNat && frameEligible before.decls dst rhs body
@@ -4373,14 +4628,14 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
                      else if rep == .localScratchPtr then .scannedPtr 0 else rep
       let r ← lowerRhs hasRuntime rhs dst (storage := if hasRuntime then some storage else none)
       let st ← get
-      bindAnfVar dst r (rcFreeRhs st.decls st.scalarVars rhs)
+      bindAnfVar dst r (rcFreeRhs (indexDecls st.decls) st.bindings.scalars rhs)
       lowerExpAux fuel' hasRuntime body fuse
     | .dup v body =>
-      if hasRuntime && !(← get).scalarVars.contains v then
+      if hasRuntime && !(← get).bindings.scalars.contains v then
         emitDup (← resolveAtom (.var v))
       lowerExpAux fuel' hasRuntime body fuse
     | .drop v body =>
-      if hasRuntime && !(← get).scalarVars.contains v then
+      if hasRuntime && !(← get).bindings.scalars.contains v then
         let p ← resolveAtom (.var v)
         match (← get).frameBoxes.lookup p with
         | some edges => releaseFrame p edges
@@ -4423,13 +4678,14 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
           params.filter fun v => wide.contains v && uses.inputs.contains v
         else []
       let (jpBlk, pRegs, tokP, pOff, pCnt) ← allocBlockHeader params floats
-      let saved ← get
       let target := (jpId, jpBlk, params.map fun v => (wide.contains v, floats.contains v))
       modify fun s => { s with jpBlkMap := target :: s.jpBlkMap }
+      let saved ← saveScope
       lowerExpAux fuel' hasRuntime body fuse
       -- Now emit `jpBlk` (with `ObservePt` so backward jumps to `jpBlk` satisfy `checkObserveBounded`!)
-      modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars, jpBlkMap := target :: saved.jpBlkMap }
-      let known := if hasRuntime then joinScalars saved.decls saved.scalarVars jpId params jpBody body else []
+      restoreScope saved
+      let st ← get
+      let known := if hasRuntime then joinScalarsWith (indexDecls st.decls) st.bindings.scalars jpId params jpBody body else []
       startAllocatedBlock jpBlk params pRegs tokP pOff pCnt known
       emitObs
       lowerExpAux fuel' hasRuntime jpBody fuse
@@ -4458,10 +4714,10 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       let (eOff, eCnt) ← pushArgRegs []
       let tok := (← get).liveTok
       sealAllocatedBlock (.brCond uCond tBlk eOff eCnt fBlk eOff eCnt tok)
-      let saved ← get
+      let saved ← saveScope
       startAllocatedBlock tBlk [] [] tTok tPOff tPCnt
       lowerExpAux fuel' hasRuntime tB fuse
-      modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+      restoreScope saved
       startAllocatedBlock fBlk [] [] fTok fPOff fPCnt
       lowerExpAux fuel' hasRuntime fB fuse
     | .cases scrut alts def? =>
@@ -4471,7 +4727,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
 /-- Dispatch across scalar alternatives using tagged comparisons (`0` memory loads!),
     with balanced binary-search splitting when `≥ 4` scalar arms. -/
 private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
-    (savedVarMap : List (AnfVar × VReg)) (savedScalarVars : List AnfVar)
+    (saved : Scope)
     (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
     (sorted : Bool := false) : LowerM Unit := do
   match fuel with
@@ -4492,7 +4748,7 @@ private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         let eqR ← cmp .eq sr expR
         let armBlk ← reserve
         branch eqR armBlk defBlk
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        restoreScope saved
         enter armBlk
         bindArmFields hasRuntime sr isSc fvars body
         lowerExpAux fuel' hasRuntime body fuse
@@ -4505,12 +4761,12 @@ private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         let leftBlk ← reserve
         let rightBlk ← reserve
         branch ltR leftBlk rightBlk
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        restoreScope saved
         enter leftBlk
-        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars left defBlk? fuse true
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        lowerScalarAlts fuel' hasRuntime sr saved left defBlk? fuse true
+        restoreScope saved
         enter rightBlk
-        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars right defBlk? fuse true
+        lowerScalarAlts fuel' hasRuntime sr saved right defBlk? fuse true
       else
         match alts with
         | AnfAlt.mk tag isSc fvars body :: rest =>
@@ -4519,19 +4775,19 @@ private def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
           let armBlk ← reserve
           let nxtBlk ← reserve
           branch eqR armBlk nxtBlk
-          modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+          restoreScope saved
           enter armBlk
           bindArmFields hasRuntime sr isSc fvars body
           lowerExpAux fuel' hasRuntime body fuse
-          modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+          restoreScope saved
           enter nxtBlk
-          lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars rest defBlk? fuse
+          lowerScalarAlts fuel' hasRuntime sr saved rest defBlk? fuse
         | [] => sealAllocatedBlock (.trap 96)
 
 /-- Dispatch across boxed alternatives using the ALREADY-LOADED single header tag `tagR`
     (`0` additional header loads!), using balanced binary search when `≥ 4` boxed arms. -/
 private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
-    (savedVarMap : List (AnfVar × VReg)) (savedScalarVars : List AnfVar)
+    (saved : Scope)
     (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
     (sorted : Bool := false) : LowerM Unit := do
   match fuel with
@@ -4551,7 +4807,7 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
         let eqR ← cmp .eq tagR (← emitConst tag.toUInt64)
         let armBlk ← reserve
         branch eqR armBlk defBlk
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        restoreScope saved
         enter armBlk
         bindArmFields hasRuntime sr isSc fvars body
         lowerExpAux fuel' hasRuntime body fuse
@@ -4564,12 +4820,12 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
         let leftBlk ← reserve
         let rightBlk ← reserve
         branch ltR leftBlk rightBlk
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        restoreScope saved
         enter leftBlk
-        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars left defBlk? fuse true
-        modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+        lowerBoxedByTag fuel' hasRuntime sr tagR saved left defBlk? fuse true
+        restoreScope saved
         enter rightBlk
-        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars right defBlk? fuse true
+        lowerBoxedByTag fuel' hasRuntime sr tagR saved right defBlk? fuse true
       else
         match alts with
         | AnfAlt.mk tag isSc fvars body :: rest =>
@@ -4577,13 +4833,13 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
           let armBlk ← reserve
           let nxtBlk ← reserve
           branch eqR armBlk nxtBlk
-          modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+          restoreScope saved
           enter armBlk
           bindArmFields hasRuntime sr isSc fvars body
           lowerExpAux fuel' hasRuntime body fuse
-          modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
+          restoreScope saved
           enter nxtBlk
-          lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars rest defBlk? fuse
+          lowerBoxedByTag fuel' hasRuntime sr tagR saved rest defBlk? fuse
         | [] => sealAllocatedBlock (.trap 96)
 
 /-- Single-bit-test + single-header-load tag dispatch:
@@ -4607,27 +4863,27 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         bindArmFields hasRuntime sr isSc fvars body
         lowerExpAux fuel' hasRuntime body fuse
       else
-        let saved ← get
+        let saved ← saveScope
         let defBlk ← reserve
         if isSc then
-          lowerScalarAlts fuel' hasRuntime sr saved.varMap saved.scalarVars alts (some defBlk) fuse
+          lowerScalarAlts fuel' hasRuntime sr saved alts (some defBlk) fuse
         else
           let isScR ← aluImm .and64 sr 1
           let bxBlk ← reserve
           branch isScR defBlk bxBlk
-          modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+          restoreScope saved
           enter bxBlk
           let hdrR ← emitHeapLoad sr 0
           let tagR ← aluImm .and64 (← aluImm .lshr64 hdrR 32) 0xFFFF
-          lowerBoxedByTag fuel' hasRuntime sr tagR saved.varMap saved.scalarVars alts (some defBlk) fuse
-        modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+          lowerBoxedByTag fuel' hasRuntime sr tagR saved alts (some defBlk) fuse
+        restoreScope saved
         enter defBlk
         match def? with
         | some d => lowerExpAux fuel' hasRuntime d fuse
         | none   => sealAllocatedBlock (.trap 96)
     | _ =>
       if let some (sc,bx,lo,width,keys) := denseKeys alts then
-        let saved ← get
+        let saved ← saveScope
         let miss ← reserve
         let key ← dispatchKey sr sc bx def?.isSome miss
         let index ← if lo == 0 then pure key else aluImm .sub64 key lo.toUInt32
@@ -4640,18 +4896,18 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         set (st.pushWords targets true)
         sealAllocatedBlock (.brTable index st.argWords.size.toUInt16 width.toUInt16 miss.id st.liveTok)
         (arms.zip alts).forM fun (edge,.mk _ isSc vars body) => do
-          modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars, jpBlkMap := saved.jpBlkMap }
+          restoreScope saved
           enter edge
           bindArmFields hasRuntime sr isSc vars body
           lowerExpAux fuel' hasRuntime body fuse
-        modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars, jpBlkMap := saved.jpBlkMap }
+        restoreScope saved
         enter miss
         match def? with
         | some d => return ← lowerExpAux fuel' hasRuntime d fuse
         | none => return ← sealAllocatedBlock (.trap 96)
       let scAlts := dedup (alts.filter fun | .mk _ isSc _ _ => isSc)
       let bxAlts := dedup (alts.filter fun | .mk _ isSc _ _ => !isSc)
-      let saved ← get
+      let saved ← saveScope
       let defBlk? : Option Edge ← match def? with
         | some _ => do let b ← reserve; pure (some b)
         | none   => pure none
@@ -4659,38 +4915,38 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
       | _, [] =>
         match defBlk? with
         | none =>
-          lowerScalarAlts fuel' hasRuntime sr saved.varMap saved.scalarVars scAlts none fuse
+          lowerScalarAlts fuel' hasRuntime sr saved scAlts none fuse
         | some defBlk =>
           let isScR ← aluImm .and64 sr 1
           let scBlk ← reserve
           branch isScR scBlk defBlk
-          modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+          restoreScope saved
           enter scBlk
-          lowerScalarAlts fuel' hasRuntime sr saved.varMap saved.scalarVars scAlts (some defBlk) fuse
+          lowerScalarAlts fuel' hasRuntime sr saved scAlts (some defBlk) fuse
       | [], _ =>
         match defBlk? with
         | none =>
           let hdrR ← emitHeapLoad sr 0
           let tagR ← aluImm .and64 (← aluImm .lshr64 hdrR 32) 0xFFFF
-          lowerBoxedByTag fuel' hasRuntime sr tagR saved.varMap saved.scalarVars bxAlts none fuse
+          lowerBoxedByTag fuel' hasRuntime sr tagR saved bxAlts none fuse
         | some defBlk =>
           let isScR ← aluImm .and64 sr 1
           let bxBlk ← reserve
           branch isScR defBlk bxBlk
-          modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+          restoreScope saved
           enter bxBlk
           let hdrR ← emitHeapLoad sr 0
           let tagR ← aluImm .and64 (← aluImm .lshr64 hdrR 32) 0xFFFF
-          lowerBoxedByTag fuel' hasRuntime sr tagR saved.varMap saved.scalarVars bxAlts (some defBlk) fuse
+          lowerBoxedByTag fuel' hasRuntime sr tagR saved bxAlts (some defBlk) fuse
       | _, _ =>
         let isScR ← aluImm .and64 sr 1
         let scBlk ← reserve
         let bxBlk ← reserve
         branch isScR scBlk bxBlk
-        modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+        restoreScope saved
         enter scBlk
-        lowerScalarAlts fuel' hasRuntime sr saved.varMap saved.scalarVars scAlts defBlk? fuse
-        modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+        lowerScalarAlts fuel' hasRuntime sr saved scAlts defBlk? fuse
+        restoreScope saved
         enter bxBlk
         if bxAlts.length == 1 && defBlk?.isNone then
           match bxAlts with
@@ -4701,10 +4957,10 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         else
           let hdrR ← emitHeapLoad sr 0
           let tagR ← aluImm .and64 (← aluImm .lshr64 hdrR 32) 0xFFFF
-          lowerBoxedByTag fuel' hasRuntime sr tagR saved.varMap saved.scalarVars bxAlts defBlk? fuse
+          lowerBoxedByTag fuel' hasRuntime sr tagR saved bxAlts defBlk? fuse
       match def?, defBlk? with
       | some d, some defBlk =>
-        modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars }
+        restoreScope saved
         enter defBlk
         lowerExpAux fuel' hasRuntime d fuse
       | _, _ => pure ()
@@ -4745,17 +5001,27 @@ private def canonicalizeFuncBlocks (st : LowerSt) :
   let rec insertByStart (x : Nat × SinterBlock) : List (Nat × SinterBlock) → List (Nat × SinterBlock)
     | [] => [x]
     | y :: ys => if x.2.startOp.toNat < y.2.startOp.toNat then x :: y :: ys else y :: insertByStart x ys
-  let sorted := indexed.foldr insertByStart []
-  -- Pair each sealed block with its new ID once. Repeated drop from
-  -- the beginning of the sorted list used to cost two quadratic scans.
+  -- The right fold placed ties in reverse input order. Preserve this
+  -- even for unfinished blocks with identical starting positions.
+  -- Keep the list path for small functions used in kernel reduction.
+  let small := decide (blocks.size ≤ 256)
+  let sorted := if small then indexed.foldr insertByStart []
+    else List.MergeSort.Internal.mergeSortTR₂ indexed.reverse
+      (fun x y => x.2.startOp.toNat ≤ y.2.startOp.toNat)
   let numbered := sorted.zipIdx
   if numbered.all (fun ((i,_),j) => i == j) then (blocks, slots, st.args id)
   else
-    let remapList := numbered.map fun ((i,_),j) => (i,j.toUInt16)
+    -- Each source index occurs once. Share the same inverse permutation
+    -- between direct edges and all relocated jump-table words.
+    -- Build concrete data outside the function value. Eta expansion of
+    -- an if returning closures would rebuild the permutation per edge.
+    let remapList := if small then numbered.map fun ((i,_),j) => (i,j.toUInt16) else []
+    let inverse := if small then #[] else
+      numbered.foldl (init := Array.replicate blocks.size (0 : UInt16))
+        fun ids ((i,_),j) => ids.set! i j.toUInt16
     let mapBlk (b : UInt16) : UInt16 :=
-      match remapList.find? (fun p => p.1 == b.toNat) with
-      | some (_, nb) => nb
-      | none         => b
+      if small then (remapList.lookup b.toNat).getD b
+      else inverse[b.toNat]?.getD b
     let newBlocks := (sorted.map Prod.snd).toArray
     let newSlots := (slots.toList.map fun sl =>
       match sl with
@@ -4791,19 +5057,20 @@ private def callTarget (baseFuncs : Nat) (args : List VReg) (decl : AnfFunDecl)
     (fIdx : Nat) : LowerM Unit := do
   -- The dispatcher and its captures use the generic tagged ABI. Adapt the
   -- typed direct call on both sides, including the borrowed cleanup.
+  let layout := decl.layout.index
   let pairs := decl.params.zip args
   let allArgs ← pairs.mapM fun ((v,_),r) =>
-    if decl.layout.wide.contains v then takeWord r else pure r
+    if layout.wide.contains v then takeWord r else pure r
   let borrowedToDrop := pairs.filterMap fun ((v,bm),r) =>
-    if decl.layout.wide.contains v || decl.layout.scalarParams.contains v then none else
+    if layout.wide.contains v || layout.scalarParams.contains v then none else
       match bm with | .borrowed => some r | .owned => none
-  if allArgs.length ≤ 5 && borrowedToDrop.isEmpty && !decl.layout.wideResult then
+  if allArgs.length ≤ 5 && borrowedToDrop.isEmpty && !layout.wideResult then
     let (aOff, aCnt) ← pushArgRegs allArgs
     sealAllocatedBlock (.tailCall (baseFuncs + fIdx).toUInt16 aOff aCnt (← get).liveTok)
   else
     let res ← emitCallSlot (baseFuncs + fIdx).toUInt16 allArgs
     borrowedToDrop.forM emitDrop
-    let res ← if decl.layout.wideResult then boxWord res else pure res
+    let res ← if layout.wideResult then boxWord res else pure res
     sealAllocatedBlock (.ret .i64 res (← get).liveTok)
 
 /-- Sorted, sparse target numbers. A pivot chooses a subtree, never a
@@ -5053,7 +5320,7 @@ def buildApply1Func (base : Nat) (ds : List AnfFunDecl) : SinterFunc :=
   buildUnary base (papTargets ds (ds.foldl (fun u d => collectPap u d.body) {targets := ⟨Array.replicate ds.length 0⟩}))
 
 mutual
-private def hasSelfTail (i : Nat) : AnfExp → Bool
+def hasSelfTail (i : Nat) : AnfExp → Bool
   | .tailCall f _ => f == i
   | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => hasSelfTail i b
   | .jp _ _ a b | .ifScalar _ a b => hasSelfTail i a || hasSelfTail i b
@@ -5131,17 +5398,19 @@ def lowerWithConstants (enabled : Bool) (table : ClosedTable)
     (runtimeSize : Nat) (d : AnfFunDecl) (_fuel : Nat := 512)
     (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
-    (self : Option Nat := none) (decls : List AnfFunDecl := [])
+    (self : Option Nat := none) (decls : Array AnfFunDecl := #[])
     (applyTwo applyThree dropFn : Option UInt16 := none) : SinterFunc × ClosedTable :=
   let paramVars := d.params.map Prod.fst
   let hasRt := runtimeSize >= 7
+  let layout := d.layout
+  let idx := if hasRt then layout.index else {}
   let act : LowerM Unit := do
     if paramVars.length > 255 then
       return ← rejectLowering "function arity exceeds the SSA calling convention"
-    if d.signature.result == .v128 || d.layout.slots.any (fun (_,r,_) => r == .v128) then
+    if d.signature.result == .v128 || layout.slots.any (fun (_,r,_) => r == .v128) then
       return ← rejectLowering "v128 requires a vector calling convention"
     let (b0, pRegs, tokP, pOff, pCnt) ← allocBlockHeader paramVars
-    startAllocatedBlock b0 paramVars pRegs tokP pOff pCnt d.layout.scalarParams
+    startAllocatedBlock b0 paramVars pRegs tokP pOff pCnt layout.scalarParams
     emitObs
     if tmcSelf.isNone && runtimeSize > runtimeTransferIdx.toNat && expNeedsLocalRow d.body then
       let zero ← emitConst 0
@@ -5151,11 +5420,11 @@ def lowerWithConstants (enabled : Bool) (table : ClosedTable)
     | some f, _ => if hasRt then startTmc f paramVars pRegs
     | none, some f => if hasSelfTail f d.body then startTailLoop f paramVars pRegs d.body
     | _, _ => pure ()
-    let fusion := if hasRt && !d.layout.wide.isEmpty then comparePrefix true else fuse
+    let fusion := if hasRt && !idx.wide.isEmpty then comparePrefix true else fuse
     lowerExpInBlock hasRt d.body fusion
   let (_, st) := act.run { baseFuncs := runtimeSize, applyFnIdx, applyTwo, applyThree, wideArgs, decls, dropFn,
                             closed := { enabled, table },
-                            layout := if hasRt then d.layout else {} }
+                            layout := idx }
   if let some msg := st.failure? then
     (SinterFunc.ofSlots (d.name ++ ": " ++ msg) 0 .i64 #[] #[] #[] #[], table)
   else
@@ -5171,7 +5440,7 @@ def lowerAnfDecl (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat 
     (self : Option Nat := none) (decls : List AnfFunDecl := [])
     (applyTwo applyThree : Option UInt16 := none) : SinterFunc :=
   (lowerWithConstants (!sendsPacket d.body) [] runtimeFuncs.size d fuel fuse applyFnIdx tmcSelf
-    wideArgs self decls applyTwo applyThree).1
+    wideArgs self decls.toArray applyTwo applyThree).1
 
 /-- The information read across an ANF call by ownership and SSA lowering.
 A stub has no executable body. The table retains the caller's slot numbering. -/
@@ -5196,13 +5465,13 @@ theorem stub_modes (a : CallABI) : a.stub.params.map Prod.snd = a.modes := by
 
 structure CallTable where
   abis : List CallABI
-  stubs : List AnfFunDecl
+  stubs : Array AnfFunDecl
   wide : Array (List Bool)
-  spec : stubs = abis.map CallABI.stub ∧ wide = (abis.map (·.wide)).toArray
+  spec : stubs = (abis.map CallABI.stub).toArray ∧ wide = (abis.map (·.wide)).toArray
 
 def CallTable.make (ds : List AnfFunDecl) : CallTable :=
   let abis := ds.map CallABI.ofDecl
-  ⟨abis,abis.map CallABI.stub,(abis.map (·.wide)).toArray,rfl,rfl⟩
+  ⟨abis,(abis.map CallABI.stub).toArray,(abis.map (·.wide)).toArray,rfl,rfl⟩
 
 theorem CallTable.ext {a b : CallTable} (h : a.abis = b.abis) : a = b := by
   cases a with | mk _ _ _ sa =>

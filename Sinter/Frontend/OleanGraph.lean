@@ -126,6 +126,28 @@ inductive OleanDecodeError where
   | constCountMismatch (namesCount constsCount : Nat)
   deriving DecidableEq, Repr, Inhabited
 
+/-- Avoid pulling pretty-printing and formatting into the file decoder. -/
+def OleanDecodeError.describe : OleanDecodeError → String
+  | .invalidHeader => "invalidHeader"
+  | .truncatedPayload need got => s!"truncatedPayload expected {need} bytes, got {got}"
+  | .nullPointer => "nullPointer"
+  | .invalidPointer p => s!"invalidPointer {p}"
+  | .nonPersistentRc off rc => s!"nonPersistentRc at {off}, count {rc.toInt}"
+  | .truncatedObject off need lim => s!"truncatedObject at {off}, need {need}, limit {lim}"
+  | .cyclicPointer p => s!"cyclicPointer {p}"
+  | .fuelExhausted off => s!"fuelExhausted at {off}"
+  | .unexpectedScalar v ty => s!"unexpectedScalar {v}, expected {ty}"
+  | .unexpectedTag off v ty => s!"unexpectedTag {v} at {off}, expected {ty}"
+  | .badCtorArity off got need ty => s!"badCtorArity at {off}, {ty} needs {need}, got {got}"
+  | .badScalarSize off got need ty => s!"badScalarSize at {off}, {ty} needs {need}, got {got}"
+  | .invalidString off => s!"invalidString at {off}"
+  | .invalidArray off => s!"invalidArray at {off}"
+  | .invalidMpz off => s!"invalidMpz at {off}"
+  | .unsupportedMVar off => s!"unsupportedMVar at {off}"
+  | .invalidUtf8 off => s!"invalidUtf8 at {off}"
+  | .wrongConstantName expected actual => s!"wrongConstantName expected {expected}, got {actual}"
+  | .constCountMismatch n c => s!"constCountMismatch {n} names, {c} constants"
+
 abbrev ByteReader := ByteArray → Nat → UInt8
 
 @[inline] def directByte : ByteReader := fun b i =>
@@ -635,7 +657,7 @@ end OleanRegion
 
 -- Large files use mutable-when-unique offset maps. Kernel fixtures stay
 -- on the structurally reducible trie. Both use checked file offsets.
-private inductive Memo (α : Type) where
+inductive Memo (α : Type) where
   | tree (m : NatTrie α)
   | hashed (m : Std.HashMap Nat α)
   deriving Inhabited
@@ -672,7 +694,7 @@ private def Path.push (p : Path) (k : Nat) : Path :=
   | .long t => .long (t.insert k ())
 
 /-- Memoization tables for linear-time decoding of shared compacted DAGs. -/
-private structure DecodeCache where
+structure DecodeCache where
   names  : Memo KName := .tree .empty
   levels : Memo KLevel := .tree .empty
   exprs  : Memo KExpr := .tree .empty
@@ -683,7 +705,7 @@ private structure DecodeCache where
   deriving Inhabited
 
 /-- Iota-strict state+error monad for `.olean` DAG decoding (`0` `StateT` WHNF blowup). -/
-private structure OleanM (α : Type) where
+structure OleanM (α : Type) where
   run : DecodeCache → Except OleanDecodeError (α × DecodeCache)
 
 private instance : Monad OleanM where
@@ -911,7 +933,7 @@ private def decodeExpr (r : OleanRegion) (maxFuel : Nat) : Nat → Path → UInt
       { cache with exprs := cache.exprs.insert key expr, refs }
     return expr
 
-private structure DecodedConstVal where
+structure DecodedConstVal where
   name        : KName
   levelParams : List KName
   type        : KExpr
@@ -934,18 +956,18 @@ private def decodeRecRule (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : Olean
   let rhs    ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr c 2))
   return { ctor := ctorNm, nfields := nf, rhs }
 
-private inductive DecodedConstant where
+inductive DecodedConstant where
   | axiomInfo  (cv : DecodedConstVal)
   | defnInfo   (cv : DecodedConstVal) (val : KExpr) (safety : UInt8)
   | thmInfo    (cv : DecodedConstVal) (val : KExpr)
+  | thmSignature (cv : DecodedConstVal)
   | opaqueInfo (cv : DecodedConstVal) (val : KExpr)
   | quotInfo   (cv : DecodedConstVal) (kind : KQuotKind)
   | inductInfo (iv : KIndTypeVal)
   | ctorInfo   (cv : KCtorVal)
   | recInfo    (rv : KRecVal)
 
-private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64)
-    (runtimeProof : Bool := false) : OleanM DecodedConstant := do
+def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : OleanM DecodedConstant := do
   let ci ← liftOlean (r.readCtor p "ConstantInfo")
   if ci.hdr.other != 1 then throw (.badCtorArity ci.off ci.hdr.other.toNat 1 "ConstantInfo")
   let valPtr ← liftOlean (r.ctorObjPtr ci 0)
@@ -970,14 +992,7 @@ private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64)
     if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "TheoremVal")
     if v.hdr.other != 3 then throw (.badCtorArity v.off v.hdr.other.toNat 3 "TheoremVal")
     let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
-    let body ← liftOlean (r.ctorObjPtr v 1)
-    -- Keep the real proof for validation, but a reference to an erased
-    -- theorem does not demand its proof's computational dependencies.
-    -- Isolate the memo so this visit cannot swallow later code edges.
-    let read := decodeExpr r maxFuel maxFuel .empty body
-    let val ← if runtimeProof then
-        liftOlean ((read.run ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩).map Prod.fst)
-      else read
+    let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
     return .thmInfo cv val
   | 3 =>
     let v ← liftOlean (r.readCtor valPtr "OpaqueVal")
@@ -1046,6 +1061,19 @@ private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64)
       all := allNms, numParams := nPar, numIndices := nIdx,
       numMotives := nMot, numMinors := nMin, rules := rules, k := isK }
   | otherTag => throw (.unexpectedTag ci.off otherTag "ConstantInfo")
+
+/-- Shared by the packed directory and the persistent catalog. Stop at
+the ConstantVal pointer, before touching the TheoremVal proof field. -/
+def Cursor.pullCursorConstant (r : OleanRegion) (fuel : Nat) (p : UInt64) (m : DecodeCache) :
+    Except OleanDecodeError (DecodedConstant × DecodeCache) := do
+  let c ← r.readCtor p "ConstantInfo"
+  if c.hdr.tag == 2 then
+    if c.hdr.other != 1 then throw (.invalidPointer p)
+    let t ← r.readCtor (← r.ctorObjPtr c 0) "TheoremVal"
+    if t.hdr.tag != 0 || t.hdr.other != 3 then throw (.invalidPointer t.off.toUInt64)
+    let (cv,m) ← (decodeConstantVal r fuel (← r.ctorObjPtr t 0)).run m
+    return (.thmSignature cv,m)
+  (decodeConstantInfo r fuel p).run m
 
 private def decodeConstListAux (r : OleanRegion) (maxFuel : Nat) :
     List UInt64 → List DecodedConstant → OleanM (List DecodedConstant)
@@ -1267,7 +1295,7 @@ private def assembleKEnv (isModule : Bool) (consts : List DecodedConstant)
   let auxRecDecls : List KDecl :=
     (allRecs.filter fun rv => !usedRecs.contains rv.name).map KDecl.auxRec
   let otherDecls : List KDecl := consts.filterMap fun
-    | .axiomInfo cv => some (.axiomDecl cv.name cv.levelParams cv.type)
+    | .axiomInfo cv | .thmSignature cv => some (.axiomDecl cv.name cv.levelParams cv.type)
     | .defnInfo cv val safety =>
       if safety == 1 then some (.defn cv.name cv.levelParams cv.type val (lookupExtern externs cv.name))
       else some (.opaqueDecl cv.name cv.levelParams cv.type none)
@@ -1316,7 +1344,7 @@ private def moduleArrays (region : OleanRegion)
     throw (.constCountMismatch cnPtrs.length ciPtrs.length)
   return (isMod, cnPtrs, ciPtrs)
 
-private def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
+def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     (consts : List DecodedConstant) (externs : List (KName × String))
     (csimps : List KCsimpRule) (implementedBy : List (KName × KName))
     (extraThms : Names := .small []) (directives : List RuleTag := []) : DecodedOleanModule :=
@@ -1334,7 +1362,10 @@ private def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     constCount := count
     externCount := externCount
     csimpCount := csimps.length
-    operational := { implementedBy, bodies, directives }
+    operational := { implementedBy, bodies, directives
+                     erasedTheorems := consts.filterMap fun
+                       | .thmSignature d => some d.name
+                       | _ => none }
     kenv := kenv }
 
 private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
@@ -1368,7 +1399,7 @@ def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOle
 /-- Compaction may intern the entire root in an earlier part. Check each
     pointer against only its own and already validated address windows.
     Standalone headers still require a local root. -/
-private def companionHeader (bin : ByteArray) (prev : List OleanV4Header) :
+def companionHeader (bin : ByteArray) (prev : List OleanV4Header) :
     Except OleanDecodeError OleanV4Header := do
   let some h := decodeHeader (bin.extract 0 104).data.toList | throw .invalidHeader
   unless h.validFields && fitsRegion h.baseAddr h.payloadBytes && bin.size == 104 + h.payloadBytes.toNat &&
@@ -1488,7 +1519,6 @@ private structure ConeFile where
   cache : DecodeCache := {}
   selected : List (Nat × DecodedConstant) := []
   order : Nat := 0
-  runtimeProof : Bool := false
   dependencies : List KName := []
   content : UInt64 := 0
 
@@ -1517,16 +1547,16 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     edges := edges.insert n (rule.targetConst :: rule.proofThm :: (edges.lookup n).getD [])
   for (n, target) in impl do
     edges := edges.insert n (target :: (edges.lookup n).getD [])
-  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, publicRules.isSome && rules.isEmpty && tags.isEmpty, [], 0⟩,
+  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, [], 0⟩,
     ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length + tags.length, idx.imported⟩)
 
-private def DecodedConstant.name : DecodedConstant → KName
-  | .axiomInfo d | .defnInfo d .. | .thmInfo d .. | .opaqueInfo d .. | .quotInfo d .. => d.name
+def DecodedConstant.name : DecodedConstant → KName
+  | .axiomInfo d | .thmSignature d | .defnInfo d .. | .thmInfo d .. | .opaqueInfo d .. | .quotInfo d .. => d.name
   | .inductInfo d => d.name
   | .ctorInfo d => d.name
   | .recInfo d => d.name
 
-private def blockMembers (budget : Nat) : DecodedConstant → List KName
+def blockMembers (budget : Nat) : DecodedConstant → List KName
   | .inductInfo d =>
     let recName := KName.str d.name "rec"
     let extraRecs := min budget (d.numNested + d.all.length)
@@ -1555,7 +1585,7 @@ private def enqueue (idx : ConeIndex) (q : Demand) (names : List KName) : Demand
       { q with seen := q.seen.insert n (), todo := n :: q.todo }
     else { q with pending := n :: q.pending }
 
-private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
+private def visitCone (idx : ConeIndex) (proofs : Option Names) : Nat → Demand → Array ConeFile →
     Except OleanDecodeError (Demand × Array ConeFile)
   | _, q@⟨_, [], _, _⟩, files => return (q, files)
   | 0, _, _ => throw (.fuelExhausted 0)
@@ -1568,13 +1598,13 @@ private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
       let cache := f.cache
       let f := { f with cache := {} }
       files := files.setIfInBounds slot.file f
-      let (dc, cache) ← (decodeConstantInfo f.region (f.region.bin.size / 8) slot.ptr f.runtimeProof).run cache
+      let budget := f.region.bin.size / 8
+      let (dc, cache) ← if proofs.any (fun ps => !ps.contains n) then
+          Cursor.pullCursorConstant f.region budget slot.ptr cache
+        else (decodeConstantInfo f.region budget slot.ptr).run cache
       if dc.name != n then throw (.wrongConstantName n dc.name)
       let mut refs := cache.refs
-      if n == .mkStr3 "Std" "HashMap" "instForInProdOfMonad" then
-        refs := refs ++ [.mkStr3 "Std" "HashMap" "toArray"]
-      if n == .mkStr2 "List" "mergeSort" then
-        refs := refs ++ [.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂"]
+      if let some impl := n.loweringDependency? then refs := refs ++ [impl]
       let extra : List KName := match dc with
         | .opaqueInfo .. | .defnInfo .. => [.str n "_unsafe_rec"]
         | _ => []
@@ -1583,7 +1613,7 @@ private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
       files := files.setIfInBounds slot.file { f with
         cache := {cache with refs := []}, selected := (slot.ordinal,dc) :: f.selected
         dependencies := refs ++ f.dependencies }
-    visitCone idx fuel q files
+    visitCone idx proofs fuel q files
 
 structure ConeViews where
   kernel : CompileEnv
@@ -1637,7 +1667,8 @@ private def finishCone (seen : Names) (selected : Array ConeFile)
       allThms (f.tags.filter fun t => seen.contains t.head)
   return {
     kenv := mergeKEnvs (mods.map (·.kenv))
-    operational := { bodies := mods.flatMap (·.operational.bodies)
+    operational := { erasedTheorems := mods.flatMap (·.operational.erasedTheorems)
+                     bodies := mods.flatMap (·.operational.bodies)
                      directives := mods.flatMap (·.operational.directives)
                      implementedBy := mods.flatMap (·.operational.implementedBy) }
     indexed := selected.foldl (fun i f => i + f.count) 0
@@ -1659,13 +1690,13 @@ def decodeOleanCone (oleans : List ByteArray) (roots : List KName) :
     let ((f, next), cache) ← (indexModule ⟨bin, hdr, directByte, []⟩ files.size idx).run initial
     files := files.push { f with cache }
     idx := next
-  let (q, selected) ← visitCone idx idx.budget (enqueue idx {} roots) files
+  let (q, selected) ← visitCone idx none idx.budget (enqueue idx {} roots) files
   return finishCone q.seen selected
 
 /-- The stored Lean name hash is only a routing hint. A collision can load
     another module but cannot select a declaration: indexModule decodes full
     names and visitCone checks ConstantInfo.name before use. -/
-private def routeHash : KName → UInt64
+def routeHash : KName → UInt64
   | .anonymous => 1723
   | .str n s => mixHash (routeHash n) s.hash
   | .num n i => mixHash (routeHash n) (if i < 2^64 then i.toUInt64 else 17)
@@ -1728,7 +1759,7 @@ def hasCompanions (path : String) : IO Bool := do
 private def checked {α : Type} (path : String) (x : Except OleanDecodeError α) : IO α :=
   match x with
   | .ok a => pure a
-  | .error err => throw (IO.userError s!"{path}: {reprStr err}")
+  | .error err => throw (IO.userError s!"{path}: {err.describe}")
 
 private def readPublic (path : String) (snapshot : Option ByteArray := none) : IO OleanRegion := do
   let bin ← match snapshot with
@@ -1777,7 +1808,7 @@ private def getIndex (paths : Array String) (opts : CatalogOptions) : IO (OleanC
 
 /-- Only pinned toolchain paths may survive requests. In particular a
     package's .lake/build/lib/lean is a mutable project directory. -/
-private def isToolchain (path : String) : Bool :=
+def isToolchain (path : String) : Bool :=
   path.startsWith "/" && !path.contains "/.lake/" && !path.contains "/../" &&
     ["Init", "Std", "Lean", "Lake"].any fun root =>
       path.contains ("/lib/lean/" ++ root ++ "/") || path.endsWith ("/lib/lean/" ++ root ++ ".olean")
@@ -1822,7 +1853,8 @@ private def combineViews (a b : ConeViews) : ConeViews :=
         if (x.findIndType? n).isSome then x.findCtorListForInd n else y.findCtorListForInd n }
   ⟨union a.kernel b.kernel, union a.executable b.executable,
     ⟨fun n => a.operations.implementedBy n <|> b.operations.implementedBy n,
-     fun n => a.operations.hasBody n || b.operations.hasBody n⟩⟩
+     fun n => a.operations.hasBody n || b.operations.hasBody n,
+     fun n => a.operations.erasedTheorem n || b.operations.erasedTheorem n⟩⟩
 
 private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexed : Nat) : DecodedCone :=
   let fresh := finishCone imports.seen project imports.theorems
@@ -1833,7 +1865,8 @@ private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexe
       { decls := shared.kenv.decls ++ fresh.kenv.decls
         csimpRules := shared.kenv.csimpRules ++ fresh.kenv.csimpRules }
       else mergeKEnvs [shared.kenv,fresh.kenv]
-    operational := { bodies := shared.operational.bodies ++ fresh.operational.bodies
+    operational := { erasedTheorems := shared.operational.erasedTheorems ++ fresh.operational.erasedTheorems
+                     bodies := shared.operational.bodies ++ fresh.operational.bodies
                      directives := shared.operational.directives ++ fresh.operational.directives
                      implementedBy := shared.operational.implementedBy ++ fresh.operational.implementedBy } }
 
@@ -2029,7 +2062,12 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
       loaded := loaded.insert i ()
     load := []
     let ready := enqueue idx {q with pending := []} q.pending
-    let (next,selected) ← checked "input cone" (visitCone idx idx.budget ready files)
+    -- The catalog already routes by name. Only rule witnesses may
+    -- request a theorem body, including witnesses supplied by siblings.
+    let proofs := files.foldl (init := (.small [] : Names)) fun ps f =>
+      let ps := f.csimps.foldl (fun ps r => ps.insert r.proofThm ()) ps
+      f.tags.foldl (fun ps t => ps.insert t.name ()) ps
+    let (next,selected) ← checked "input cone" (visitCone idx (some proofs) idx.budget ready files)
     files := selected
     q := next
     if round == 0 && files.size == sources.size && idx.imported.isEmpty && required.isEmpty then

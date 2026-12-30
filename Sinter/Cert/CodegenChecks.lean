@@ -63,8 +63,8 @@ theorem tooth_branch :
 
 private def resetReads (body : AnfExp) :=
   let init : LowerSt := {
-    regs := LowerBuf.ofArray #[.i64,.tok], blocks := #[default],
-    varMap := [(0,0)], liveTok := 1, layout := .reads [2,3] }
+    regs := #[.i64,.tok], blocks := #[default],
+    bindings := {regs := {cells := #[0]}}, liveTok := 1, layout := (FieldLayout.reads [2,3]).index }
   let e := AnfExp.reset 4 0 3 [1,2,3] body
   ((lowerExpInBlock false e).run init).2.slots.toList.filterMap fun
     | .sliceLoad _ _ _ _ _ _ off => some off
@@ -78,7 +78,7 @@ theorem tooth_field_reads :
     resetReads (.ret (.scalar 0)) = [] := by decide +kernel
 
 private def reduce (op : AnfPrimOp) (d : UInt64) :=
-  let init : LowerSt := { regs := LowerBuf.ofArray #[.i64], varMap := [(0,0)], layout := .words [0,1] }
+  let init : LowerSt := { regs := #[.i64], bindings := {regs := {cells := #[0]}}, layout := (FieldLayout.words [0,1]).index }
   ((lowerRhs false (.prim op (.var 0) (.scalar d)) 1).run init).2.slots.toList
 
 /-- #tooth. Sign extension prevents encoding a 32-bit low mask as -1.
@@ -90,7 +90,7 @@ theorem tooth_power_two :
     reduce .mod 4294967296 = [.const64 .i64 1 4294967295, .alu .and64 2 0 1] ∧
     ((reduce .div 3).any fun | .wide .umulWide64 .. => true | _ => false) = true ∧
     ((reduce .div 3).any fun | .alu .udiv64 .. | .select .. => true | _ => false) = false ∧
-    (let init : LowerSt := {regs := LowerBuf.ofArray #[.i64,.i64], varMap := [(0,0),(1,1)], layout := .words [0,1,2]}
+    (let init : LowerSt := {regs := #[.i64,.i64], bindings := {regs := {cells := #[0,1]}}, layout := (FieldLayout.words [0,1,2]).index}
      let ops := ((lowerRhs false (.prim .div (.var 0) (.var 1)) 2).run init).2.slots.toList
      ops.countP (fun | .select .. => true | _ => false) = 2 ∧
      ops.any (fun | .alu .udiv64 .. => true | _ => false) = true) := by decide +kernel

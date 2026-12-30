@@ -598,11 +598,11 @@ The same invariant then discharges the operand and freshness checks.
 open Liveness in
 theorem inputs_single (b : Flow) (h : b.succs = []) : ∃ ins, Liveness.inputs [b] = some ins := by
   simp only [Liveness.inputs,List.length_cons,List.length_nil,List.replicate_succ,List.replicate_zero]
-  rw [solveLive]
+  rw [solveLive_eq,solveList]
   simp only [List.map_cons,List.map_nil,h,List.foldl_nil,List.filter_nil,Cert.joinRegs]
   split
   · exact ⟨_,rfl⟩
-  rw [solveLive]
+  rw [solveList]
   simp [h,Cert.joinRegs]
 
 namespace Typing
@@ -1404,6 +1404,7 @@ private theorem cut_move (b : SinterBlock) (l : Live) (dec : f.decodeAllSlots = 
   rw [all,List.length_append,List.length_append,sum]
   exact Nat.le_add_right _ _
 
+set_option maxHeartbeats 600000 in
 private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some ss)
     (w : windows f ss = true) (localOnly : leaf f = true) (reads : Closed f ss l) (ok : checkFuncWf mods f = true) :
     checkFuncWf mods (pack f l ss) = true := by
@@ -1453,7 +1454,7 @@ private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some
   simp only [checkFuncWf,sliceG,checkFuncSlices,Bool.and_eq_true,sz]
   refine ⟨⟨⟨⟨ok.1.1.1.1,ok.1.1.1.2⟩,ext⟩,beq_iff_eq.mpr bytes⟩,⟨fr.observe ok.2.1.1,?_⟩,?_⟩
   · have source := ok.2.1.2
-    rw [Liveness.valid,dec] at source
+    simp only [Liveness.valid,dec] at source
     cases hs : Liveness.inputs (Liveness.flows f xs) <;> rw [hs] at source <;> try contradiction
     have ranges := List.all_eq_true.mp (Bool.and_eq_true_iff.mp source).1
     simp only [leaf,dec,Bool.and_eq_true,beq_iff_eq,Option.any_some,List.all_eq_true] at localOnly
@@ -1481,7 +1482,7 @@ private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some
           (List.mem_of_mem_take (List.mem_of_getLast? hl))))
         cases sl <;> first | rfl | contradiction
     obtain ⟨ins,sol⟩ := inputs_single _ empty
-    rw [Liveness.valid,decode,flows,sol]
+    simp only [Liveness.valid,decode,flows,sol]
     refine Bool.and_eq_true_iff.mpr ⟨List.all_eq_true.mpr ?_,?_⟩
     · intro sl hm
       have reads : Backend.slotUses g sl = Backend.slotUses f sl := by cases sl <;> rfl
@@ -1493,7 +1494,7 @@ private theorem pack_wf {mods : Array SinterFunc} (dec : f.decodeAllSlots = some
       intro hc
       obtain ⟨sl,hsl,call⟩ := List.any_eq_true.mp hc
       have allowed := localOnly.2 sl (mem sl hsl)
-      cases sl <;> contradiction
+      cases sl <;> first | exact Bool.false_ne_true call | exact Bool.false_ne_true allowed
   have pass := ok.2.2
   split at pass <;> try contradiction
   rename_i dom he

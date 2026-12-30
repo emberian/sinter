@@ -293,8 +293,8 @@ inductive Action where
 wrapper stays callable at its original slot, including through PAPs. Its
 worker is just the field vector substituted at this call. Reject wide
 arguments and results until their separate ABI can be reproduced here. -/
-def tupleWorker (ds : List AnfFunDecl) (f : Nat) (bs : List AnfAtom) : Option Rep := do
-  let d ← ds[f]?
+def tupleWorker (ds : DeclLookup) (f : Nat) (bs : List AnfAtom) : Option Rep := do
+  let d ← ds f
   if d.params.length = bs.length ∧ d.layout.wide = [] ∧ d.layout.wideResult = false then
     match d.body with
     | .letVal x (.ctorBox t fs) (.ret (.var y)) _ =>
@@ -304,7 +304,7 @@ def tupleWorker (ds : List AnfFunDecl) (f : Nat) (bs : List AnfAtom) : Option Re
     | _ => none
   else none
 
-def plan (ds : List AnfFunDecl) (s : Scope) (elim : Bool) : AnfRhs → Option Action
+def plan (ds : DeclLookup) (s : Scope) (elim : Bool) : AnfRhs → Option Action
   | .ctorBox t fs => do
     let bs ← args s fs
     if elim then return .forward (.box t bs) else return .emit (.ctorBox t bs)
@@ -341,7 +341,7 @@ def lowerDefault (visit : Scope → AnfExp → Option AnfExp) (s : Scope) :
 
 /-- A failed scope check, unsupported operation or exhausted depth budget
     leaves the enclosing declaration unchanged. -/
-def rewriteExp (ds : List AnfFunDecl) (loop : Option Nat) : Nat → Scope → AnfExp → Option AnfExp
+def rewriteExp (ds : DeclLookup) (loop : Option Nat) : Nat → Scope → AnfExp → Option AnfExp
   | 0, _, _ => none
   | b+1, s, e =>
     let visit := rewriteExp ds loop b
@@ -430,7 +430,7 @@ private def Step (c : Frame) (ρ σ : PureEnv) (i j : Nat) (r : AnfRhs) : Action
 
 private theorem tupleWorker_ok {ds : List AnfFunDecl} {f : Nat} {bs as : List AnfAtom}
     {ρ σ : PureEnv} {vs : List PureVal} {p : Rep}
-    (h : tupleWorker ds f bs = some p) (hv : evalPureAtoms ρ as = some vs)
+    (h : tupleWorker (fun i => ds[i]?) f bs = some p) (hv : evalPureAtoms ρ as = some vs)
     (hb : evalPureAtoms σ bs = some vs) (i : Nat) :
     ∃ v, p.read σ = some v ∧
       evalPureRhs (i+1) ds ρ (.directCall f as) = (if i < 2 then none else some v) := by
@@ -447,6 +447,7 @@ private theorem tupleWorker_ok {ds : List AnfFunDecl} {f : Nat} {bs as : List An
         obtain ⟨ws,hw,hw'⟩ := args_ok (alias_ok (valid_nil [] σ) _ hb) ha
         have len := hl.1.trans (vals_len hb)
         refine ⟨.ctor t ws,by rw [Rep.read,hw']; rfl,?_⟩
+        change ds[f]? = some d at hd
         rw [evalPureRhs,hd,hv]
         simp only [len,beq_self_eq_true,ite_true,he]
         match i with
@@ -457,7 +458,7 @@ private theorem tupleWorker_ok {ds : List AnfFunDecl} {f : Nat} {bs as : List An
 
 private theorem plan_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {c : Frame} (hc : Calls c) {i j : Nat} (hf : Enough c 1 (i+1) (j+1))
-    {elim : Bool} {r : AnfRhs} {a : Action} (ha : plan c.ds s elim r = some a) :
+    {elim : Bool} {r : AnfRhs} {a : Action} (ha : plan (fun i => c.ds[i]?) s elim r = some a) :
     Step c ρ σ i j r a ∨ (c.fw = true ∧ evalPureRhs (i+1) c.ds ρ r = none) := by
   cases r <;> rw [plan] at ha <;> try contradiction
   case atom a =>
@@ -545,7 +546,7 @@ private theorem plan_ok {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     exact reflDir _ _
 
 private def Sim (c : Frame) (b : Nat) :=
-  ∀ s ρ σ e e' i j, Valid s ρ σ → rewriteExp c.ds c.loop b s e = some e' → Enough c b i j →
+  ∀ s ρ σ e e' i j, Valid s ρ σ → rewriteExp (fun i => c.ds[i]?) c.loop b s e = some e' → Enough c b i j →
     Dir c.fw (evalPureExp i c.ds ρ [] e) (evalPureExp j c.os σ c.js e')
 
 private def arms (i : Nat) (ds : List AnfFunDecl) (ρ : PureEnv) (js : List PureJp)
@@ -565,8 +566,8 @@ private theorem arms_ok {c : Frame} {b : Nat} (ih : Sim c b)
     {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {x : Nat} {v : PureVal} (hx : ρ.lookup? x = some v)
     {i j : Nat} (hf : Enough c b i j) {as bs : List AnfAlt} {d d' : Option AnfExp}
-    (ha : as.mapM (lowerArm (rewriteExp c.ds c.loop b) s x) = some bs)
-    (hd : lowerDefault (rewriteExp c.ds c.loop b) s d = some d') :
+    (ha : as.mapM (lowerArm (rewriteExp (fun i => c.ds[i]?) c.loop b) s x) = some bs)
+    (hd : lowerDefault (rewriteExp (fun i => c.ds[i]?) c.loop b) s d = some d') :
     Dir c.fw (arms i c.ds ρ [] v as d) (arms j c.os σ c.js v bs d') := by
   induction as generalizing bs with
   | nil =>
@@ -634,7 +635,7 @@ private theorem let_read (i : Nat) (ds : List AnfFunDecl) (ρ : PureEnv) (js : L
 private theorem let_ok {rep : SlotRep} {c : Frame} (hc : Calls c) {b : Nat} (ih : Sim c b)
     {s : Scope} {ρ σ : PureEnv} (hs : Valid s ρ σ)
     {x : Nat} {r : AnfRhs} {e out : AnfExp}
-    (h : rewriteExp c.ds c.loop (b+1) s (.letVal x r e rep) = some out)
+    (h : rewriteExp (fun i => c.ds[i]?) c.loop (b+1) s (.letVal x r e rep) = some out)
     {i j : Nat} (hf : Enough c (b+1) (i+1) (j+1)) :
     Dir c.fw (evalPureExp (i+1) c.ds ρ [] (.letVal x r e rep)) (evalPureExp (j+1) c.os σ c.js out) := by
   rw [rewriteExp] at h
@@ -669,7 +670,7 @@ private theorem let_ok {rep : SlotRep} {c : Frame} (hc : Calls c) {b : Nat} (ih 
             · exact h
             · simp [Dir,hw,hn]
   | forward rep =>
-    change rewriteExp c.ds c.loop b ((x,rep)::s) e = some out at h
+    change rewriteExp (fun i => c.ds[i]?) c.loop b ((x,rep)::s) e = some out at h
     cases b with
     | zero => cases h
     | succ b =>
@@ -768,22 +769,22 @@ end
 
 private def budget := 256
 
-private def block (ds : List AnfFunDecl) (loop : Option Nat) (d : AnfFunDecl) : Option AnfExp := do
+private def block (ds : DeclLookup) (loop : Option Nat) (d : AnfFunDecl) : Option AnfExp := do
   let s ← extend [] (d.params.map Prod.fst)
   rewriteExp ds loop budget s d.body
 
 /-- Loop parameters are owned block parameters. Keep other procedure indices
     stable for ordinary calls and for references stored in closures. -/
-private def choose (ds : List AnfFunDecl) (d : AnfFunDecl) :
+private def choose (ds : DeclLookup) (d : AnfFunDecl) :
     Option (Nat × AnfFunDecl × AnfExp) := do
   let f ← tailTarget d.body
-  let helper ← ds[f]?
+  let helper ← ds f
   if helper.params.length > 255 || !helper.params.all (·.2 == .owned) ||
       helper.layout.rawCounts != d.layout.rawCounts || helper.layout.rawReads != d.layout.rawReads ||
       !helper.layout.wide.isEmpty || helper.layout.wideResult then none else
     return (f,helper,← block ds (some f) helper)
 
-private def transformDecl (contify : Bool) (ds : List AnfFunDecl) (d : AnfFunDecl) :
+private def transformDecl (contify : Bool) (ds : DeclLookup) (d : AnfFunDecl) :
     Option AnfFunDecl := do
   if !d.layout.wide.isEmpty || d.layout.wideResult then none else
   match if contify then choose ds d else none with
@@ -793,7 +794,8 @@ private def transformDecl (contify : Bool) (ds : List AnfFunDecl) (d : AnfFunDec
                    nextFreshId := max d.nextFreshId helper.nextFreshId }
 
 private def transform (contify : Bool) (m : AnfModule) : AnfModule :=
-  {m with funcs := m.funcs.map fun d => (transformDecl contify m.funcs d).getD d}
+  let rows := indexDecls m.funcs.toArray
+  {m with funcs := m.funcs.map fun d => (transformDecl contify rows d).getD d}
 
 def unboxKnownCtors (m : AnfModule) : AnfModule := transform false m
 
@@ -853,11 +855,11 @@ theorem tooth_tuple_family_fallback :
   ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 private def Joined (ds : List AnfFunDecl) (f : Nat) (js : List PureJp) :=
-  ∃ d body ρ, ds[f]? = some d ∧ block ds (some f) d = some body ∧
+  ∃ d body ρ, ds[f]? = some d ∧ block (fun i => ds[i]?) (some f) d = some body ∧
     js = [⟨0,d.params.map Prod.fst,ρ,body⟩]
 
 private theorem choose_ok {ds : List AnfFunDecl} {d hd : AnfFunDecl} {f : Nat} {e : AnfExp}
-    (h : choose ds d = some (f,hd,e)) (ρ : PureEnv) :
+    (h : choose (fun i => ds[i]?) d = some (f,hd,e)) (ρ : PureEnv) :
     Joined ds f [⟨0,hd.params.map Prod.fst,ρ,e⟩] := by
   simp only [choose,Bind.bind,Option.bind_eq_some_iff] at h
   obtain ⟨_,_,_,h₁,h⟩ := h
@@ -868,7 +870,7 @@ private theorem choose_ok {ds : List AnfFunDecl} {d hd : AnfFunDecl} {f : Nat} {
     exact ⟨_,_,_,h₁,h₂,rfl⟩
 
 private theorem block_ok {c : Frame} (hc : Calls c) {d : AnfFunDecl} {e : AnfExp}
-    (h : block c.ds c.loop d = some e) (σ : PureEnv) {vs : List PureVal} (hl : d.params.length = vs.length)
+    (h : block (fun i => c.ds[i]?) c.loop d = some e) (σ : PureEnv) {vs : List PureVal} (hl : d.params.length = vs.length)
     {i j : Nat} (hf : Enough c budget i j) :
     Dir c.fw (evalPureExp i c.ds (PureEnv.bindMany [] (d.params.map Prod.fst) vs) [] d.body)
       (evalPureExp j c.os (σ.bindMany (d.params.map Prod.fst) vs) c.js e) := by
@@ -960,7 +962,7 @@ private theorem unchanged_succ {ds os : List AnfFunDecl} {fw : Bool} {n : Nat}
     split <;> first | exact ap _ _ | exact reflDir _ _
 
 private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
-    (h : os = ds.map fun d => (transformDecl flag ds d).getD d) (n : Nat) :
+    (h : os = ds.map fun d => (transformDecl flag (fun i => ds[i]?) d).getD d) (n : Nat) :
     Runs ds os fw n ∧ Unchanged ds os fw n := by
   induction n with
   | zero =>
@@ -1002,7 +1004,7 @@ private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
       · exact reflDir _ _
       rename_i d
       simp only [Option.map_some]
-      cases ht : transformDecl flag ds d
+      cases ht : transformDecl flag (fun i => ds[i]?) d
       · simp only [Option.getD_none]
         split <;> first | exact keep _ _ _ | exact reflDir _ _
       simp only [Option.getD_some]
@@ -1019,7 +1021,7 @@ private theorem transfer {ds os : List AnfFunDecl} {flag fw : Bool}
             (by cases fw <;> simp [Enough] at hf ⊢ <;> omega)
         next => exact reflDir _ _
       next k helper body hk =>
-        have hc : choose ds d = some (k,helper,body) := by
+        have hc : choose (fun i => ds[i]?) d = some (k,helper,body) := by
           split at hk <;> first | exact hk | contradiction
         obtain ⟨e,he,ht⟩ := Option.bind_eq_some_iff.mp ht
         cases ht
@@ -1051,7 +1053,7 @@ private theorem transform_sound (flag : Bool) (m : AnfModule) (xs : List PureVal
     (∃ j, evalPureModule j (transform flag m) xs = some v) := by
   let os := (transform flag m).funcs
   have runs (fw : Bool) (n : Nat) :=
-    (transfer (ds := m.funcs) (os := os) (flag := flag) (fw := fw) rfl n).1
+    (transfer (ds := m.funcs) (os := os) (flag := flag) (fw := fw) (by simp only [os,transform,indexDecls_eq]) n).1
   constructor
   · rintro ⟨i,hi⟩
     exact ⟨(budget+3)*i,(runs true i i ((budget+3)*i) m.entryFunc xs

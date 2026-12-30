@@ -258,7 +258,7 @@ def action (c : Config) (s : Scope) (elim : Bool) : AnfRhs → Option Action
     let bs ← args s fs
     if elim then return .forward (.box t bs) else return .emit (.ctorBox t bs)
   | .atom a => do return .forward (← read s a)
-  | r => plan [] s false r
+  | r => plan (fun _ => none) s false r
 
 def arm (visit : Scope → AnfExp → Option AnfExp) (s : Scope) : AnfAlt → Option AnfAlt
   | .mk tag sc xs b => do

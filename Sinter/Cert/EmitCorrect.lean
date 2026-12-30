@@ -103,6 +103,29 @@ theorem check {a : Nat} {l : NativeLayout} {layout : Option NativeLayout}
   simp only [checkLayout, Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,List.toList_toArray]
   exact ⟨⟨h.size,trivial⟩,decide_eq_true rfl⟩
 
+/-- A repeated private entry consumes no extra image bytes. Reconstructing
+    the alias at the final PC must yield the complete earlier body. -/
+theorem replay_alias {fn : SinterFunc} {t : Templates} {before after : NativeLayout}
+    {windows : Option (Array (List SinterSlot))}
+    (alias : t.entry ≠ before.cursor)
+    (ok : layoutPrivate fn t before windows = some after) :
+    after.bytes = before.bytes ∧ after.cursor = before.cursor ∧ t.entry < before.cursor ∧
+      ∃ (body : NativeLayout) (chunks : List (List UInt8)),
+        layoutFunc fn t { cursor := t.entry } windows = some body ∧
+        after.obsRev = body.obsRev ++ before.obsRev ∧ body.bytes = chunks.reverse.flatten ∧
+        before.bodies.find? (·.entry == t.entry) = some ⟨t.entry,fn.arity,t.offsets,body.obsRev,chunks⟩ := by
+  unfold layoutPrivate at ok
+  obtain ⟨part,replayed,h⟩ := Option.bind_eq_some_iff.mp ok
+  simp only [beq_eq_false_iff_ne.mpr alias, Bool.false_eq_true, ↓reduceIte,
+    Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at h
+  obtain ⟨_,earlier,⟨pc,arity,labels,points,chunks⟩,found,_,sameBody,rfl⟩ := h
+  have hit := List.find?_some found
+  have range := guarded earlier
+  have same := guarded sameBody
+  simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at hit range same
+  obtain ⟨⟨⟨rfl,rfl⟩,rfl⟩,eq⟩ := same
+  exact ⟨rfl,rfl,range,part,chunks,replayed,rfl,eq.symm,by rw [hit] at found; exact found⟩
+
 end Sinter.Cert.NativeLayout
 
 namespace Sinter.Backend.X64

@@ -137,7 +137,7 @@ def eraseCone (env : KEnv) (entry : KName) (csimpMap : List (KName × KName)) :
       modify fun s => { s with outFuncs := s.outFuncs.push { name := targetEntry.toString, params := [], body := .ret (.scalar 0) } }
       return i
     | _ => throw (.unknownConstant targetEntry)
-  act.run { env, csimpMap }
+  act.run { env, csimpMap := indexAliases csimpMap }
 
 def erasedAnf (p : Nat × EraseSt) : AnfModule := ⟨p.2.outFuncs.toList.map AnfFunDecl.closeSlots, p.1⟩
 

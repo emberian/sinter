@@ -40,7 +40,7 @@ def eraseEntry (env : KEnv) (entry : KName)
     | none => Dictionary.prepare index
     | some c => fun ty v => Dictionary.prepare index ty (Rules.rewrite c v)
   let view := { index with prepareBody := prepare, reduceApp? := Dictionary.reduce? index }
-  act.run { env := view, csimpMap }
+  act.run { env := view, csimpMap := indexAliases csimpMap }
 
 def reflectInput (id : Ident) : CommandElabM Input := do
   let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id

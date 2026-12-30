@@ -61,6 +61,12 @@ to construct packed bytes or call numeric primitives directly. Executables
 automatically keep the helpers needed by the launcher. Procedure indices in
 profile maps and observation tables refer to the linked module.
 
+The compiler writes procedure names into ELF `.symtab` or Mach-O
+`LC_SYMTAB`. Use `nm -S` on ELF to see each function’s address and byte
+length. Mach-O stores addresses in local nlist records. These include
+private helpers while the dynamic export list stays unchanged. Folded
+procedures retain each name at the same address and share one code range.
+
 ### Compile native modules
 
 `compile-olean` defaults to the host ISA. Use `--target all` to write
@@ -71,8 +77,23 @@ their partial workers. Explicit entries still report compilation errors.
 
 IO executables share specialization, ownership inference, Perceus lowering
 and the checked SSA passes with libraries. The process entry retains
-ownership of the argument list. Linux syscall support and ELF launch
-validation remain specific to the process backend.
+ownership of the argument list. For an executable, choose exactly one
+target. The Linux executable is static. The macOS arm64 executable
+declares libSystem and carries an ad-hoc SHA-256 code signature. Its
+process port supports packed UTF-8 arguments, printing and whole-file IO.
+Handle and directory operations currently require Linux.
+
+The demand reader indexes names before loading values. It retains
+theorem signatures for erasure and reads proof bodies for reachable
+compiler rewrites. A signature alone cannot authorize a rewrite.
+
+Native `compile-olean` libraries and executables with the built-in runtime
+assume trusted Lean input and a private, valid arena 0. The public entry
+pins the base in R11 on x86-64 or X16 on Arm64. Internal calls preserve it.
+Use `--sandbox-heap` for masked addressing. The default and `--fast` use the
+same instruction selection. Only the default independently replays native
+certificates. Profile maps can show several internal workers at the same
+address when their code, relocations, block boundaries and live maps agree.
 
 The standalone compiler reads global `@[sinter_rule]` and
 `@[sinter_inline_phase]` entries from imported module data. Supply the
@@ -80,6 +101,29 @@ modules containing the declarations and their proof dependencies. The
 compiler validates the rule head, proof, phase schedule and evaluator law
 before rewriting demanded definitions. Local and namespace-scoped rules
 are not activated by the standalone CLI.
+
+### Lift an instruction window
+
+```sh
+sinterc lift 4839c87204 --roundtrip
+sinterc lift 228c40a9 --arch arm64 --roundtrip
+sinterc lift code.bin --arch x86_64 --offset 1 --len 5
+```
+
+Supply hex or a raw file, a little-endian ELF64 image or a thin Mach-O64
+image. Offsets and lengths are decimal byte counts relative to the raw
+input, `.text` or `__TEXT,__text`. For sectionless ELF the single executable
+load segment supplies the bytes. Containers determine the architecture.
+Raw data defaults to x86-64. Arm64 windows require four-byte alignment.
+
+The window must match one complete Isle tile, including its register
+bindings and branch displacement. The catalogue covers 16 x86-64 and
+18 Arm64 forms. It includes heap and indexed transfers, Arm64 pairs,
+flag branches and selects, and division or remainder by three. Arm64
+reciprocal division requires an unsigned input below 2³². The command
+prints assembly and the recovered `SRegion`. With `--roundtrip` it also
+recompiles the recovered expression DAG, checks every byte and lifts
+the result again. Unknown instructions and trailing bytes fail the lift.
 
 ### Compile a batch in one process
 
@@ -208,6 +252,7 @@ def twice (n : Nat) : Nat := n + n
 
 Sinter compiles Lean 4 `.olean` v4 object graphs (and live `Lean.Environment` / binary `KEnv` DAGs), WebAssembly 2.0 (`wasm32` + `simd128` + `return_call`), `sBPFv3` contracts, and dynamic hidden-class `Shape` programs directly into:
 - **Freestanding Linux x86-64 static ELF64 executables** (`sinterc ... --exe -o prog`, `ET_EXEC`, `0` dynamic loader/relocations),
+- **Apple Silicon macOS executables** (`--target arm64 --exe`, `MH_EXECUTE`, ad-hoc signed),
 - **Standalone Linux x86-64 ELF64 shared libraries** (`.so`, `0 DT_NEEDED`) and **Apple Silicon ARM64 Mach-O64 dynamic libraries** (`.dylib`, `0` external `LC_LOAD_DYLIB`),
 - **Freestanding WebAssembly 2.0 + `simd128` + `return_call` binaries** (`sinterc ... --wasm -o out.wasm` and `sinterc optimize-wasm`), and
 - **Arena-free Lean 4 `--load-dynlib` native plugins** (`sinterc ... --plugin`)—linking **zero `libc`**, **zero `libleanshared`**, **zero `mimalloc`**, and **zero C compiler or system linker output** into emitted target images.
@@ -220,7 +265,7 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 
 ```
   Lean 4 (.olean v4 / Live Lean.Environment / Binary KEnv DAG)
-        │  • Demand-driven .olean v4 cone indexer & decoder (OleanGraph: 3.29 ms on Init/Prelude.olean)
+        │  • Demand-driven .olean v4 reader (OleanCursor and the toolchain catalog)
         │  • Phase-controlled kernel-verified @[sinter_rule] & @[csimp] rewrites (VerifiedRules, LeanExpr)
         │  • Sort 0 / type erasure, 64-bit wide polymorphic boxing, Float (f64) & ST.Ref (LeanExpr, CicErasureSim)
         ▼
@@ -254,7 +299,7 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 | Subsystem | Modules & Primary Mechanized Theorems |
 |---|---|
 | **Environment audit** | `Sinter/EnvAudit.lean` audits declarations, `@[csimp]`s and theorem premises. |
-| **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanGraph,OleanLower,OleanPlugin,KernelAst,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
+| **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanCursor,OleanGraph,OleanLower,OleanPlugin,KernelAst,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
 | **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,CheckPerceusSim,RcSound,LowerSsaSim}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
 | **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,AllocatorProofs,IncineratorOps,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` and `Sinter/Cert/Satb.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
 | **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{CodeBuf,SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,Elf64IsaProofs,MachO64Host,WasmBinary}.lean`, `Sinter/Isa/{FloatSimd,FloatSimdProofs}.lean`, `Sinter/Cert/{RegAlloc,EmitCorrect,IsaSimulation,ArmMoves,X86Moves,AtomicIsa,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
@@ -283,6 +328,12 @@ lake env lean -o build/entry.olean tests/lean4_compile_bench/entries/rbmap.lean
 .lake/build/bin/sinterc compile-olean build/rbmap.olean build/entry.olean \
   --entry bench --allow-partial --exe -o build/rbmap.bin
 ./build/rbmap.bin 100000
+
+# Cross-compile the file-copy example for Apple Silicon.
+lake env lean -o build/Files.olean tests/standalone/Files.lean
+.lake/build/bin/sinterc compile-olean build/Files.olean --entry main \
+  --target arm64 --exe -o build/copy
+llvm-readobj --file-headers --symbols build/copy
 
 # B. Standalone zero-C .so (x86-64) + .dylib (ARM64) libraries:
 .lake/build/bin/sinterc compile-olean \

@@ -86,11 +86,16 @@ theorem fusion_alone :
   ⟨rfl,rfl⟩
 
 theorem lanes :
-    let w := add #[] [0,31,31,32,63,64]
+    let w := add {} [0,31,31,32,63,64]
     w.size = 3 ∧ get w 0 = .once ∧ get w 31 = .many ∧ get w 32 = .once ∧
     get (erase w 63) 63 = .absent ∧ get (erase w 63) 64 = .once ∧
     get (union false w w) 32 = .once ∧ get (union true w w) 32 = .many ∧
     get (backEdge w) 64 = .many := by decide +kernel
+
+theorem distant_lanes :
+    let w := add {} [0,2^70,2^70+1]
+    w.size = 2 ∧ get (union true w w) (2^70) = .many ∧
+    get (erase w (2^70)) (2^70+1) = .once := by decide +kernel
 
 private def loop : AnfExp := .jp 7 [2]
   (.ifScalar (.var 2) (.jmp 7 [.scalar 0]) (.ret (.var 0))) (.jmp 7 [.scalar 1])

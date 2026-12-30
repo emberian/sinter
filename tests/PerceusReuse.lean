@@ -74,11 +74,11 @@ example : Tmc.eligible 3 rc.funcs[3]! &&
 example :
     let box := AnfRhs.ctorBox 6 [.scalar 7,.var 0]
     let call := AnfExp.letVal 2 (.directCall 0 [.var 1]) (.drop 1 (.ret (.var 2)))
-    LowerM.frameEligible [reader] 1 box call &&
-    !LowerM.frameEligible [{reader with body := .dup 0 (.ret (.var 0))}] 1 box call &&
-    !LowerM.frameEligible [target] 1 box call &&
-    !LowerM.frameEligible [] 1 box (.ret (.var 1)) &&
-    !LowerM.frameEligible [] 1 box (.letVal 2 (.mkArray [.var 1]) (.drop 1 (.ret (.var 2)))) := by
+    LowerM.frameEligible #[reader] 1 box call &&
+    !LowerM.frameEligible #[{reader with body := .dup 0 (.ret (.var 0))}] 1 box call &&
+    !LowerM.frameEligible #[target] 1 box call &&
+    !LowerM.frameEligible #[] 1 box (.ret (.var 1)) &&
+    !LowerM.frameEligible #[] 1 box (.letVal 2 (.mkArray [.var 1]) (.drop 1 (.ret (.var 2)))) := by
   decide +kernel
 
 -- Exercise actual machine argument moves, including reversals which

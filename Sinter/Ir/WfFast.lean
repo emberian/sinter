@@ -134,23 +134,6 @@ private theorem slices_exec : @SinterFunc.slicesFrom = @slices := by
   funext f decoded
   exact (slices_eq f decoded).symm
 
-/-- Use the kernel's limb operations on arbitrary-precision naturals.
-    The highest possible bit is 65535, even for malformed input. -/
-def insert (set : Nat) (r : VReg) := set ||| (1 <<< r.toNat)
-def has (set : Nat) (r : VReg) := set.testBit r.toNat
-def bits : List VReg → Nat
-  | [] => 0
-  | x :: xs => insert (bits xs) x
-
-private theorem has_bits (xs : List VReg) : has (bits xs) = xs.contains := by
-  funext r
-  induction xs with
-  | nil => simp [has, bits]
-  | cons x xs ih =>
-    unfold has at *
-    simp [bits, insert, Nat.shiftLeft_eq, Nat.testBit_two_pow, ih, UInt16.toNat_inj,
-          List.contains_cons, Bool.or_comm, eq_comm]
-
 private theorem bits_append (xs ys : List VReg) : bits (xs ++ ys) = bits xs ||| bits ys := by
   induction xs with
   | nil => simp [bits]
@@ -195,7 +178,7 @@ def fresh (t : Tables) (defined : Nat) (tokOut : VReg) :
   else
     none
 
-def ops (mods : List SinterFunc) (t : Tables) :
+def ops (mods : Nat → Option SinterFunc) (t : Tables) :
     List SinterSlot → VReg → Nat → List GuardFact → Option (VReg × Nat × List GuardFact)
   | [], curTok, defined, guards => some (curTok, defined, guards)
   | s :: rest, curTok, defined, guards =>
@@ -310,7 +293,7 @@ def ops (mods : List SinterFunc) (t : Tables) :
         ops mods t rest curTok defined guards
       else none
     | .call retTy dst tokOut calleeId argsOff argsCnt tokIn =>
-      if let some callee := mods[calleeId.toNat]? then
+      if let some callee := mods calleeId.toNat then
         match t.params argsOff argsCnt with
         | some argRegs =>
           if tokIn == curTok && callee.arity == argsCnt && callee.retTy == retTy &&
@@ -374,7 +357,7 @@ def edge (fn : SinterFunc) (t : Tables) (defined : Nat) (tgtBlk : UInt16)
     | _, _ => false
   else false
 
-def block (mods : List SinterFunc) (fn : SinterFunc) (t : Tables) (blkIdx : Nat) (blk : SinterBlock)
+def block (mods : Nat → Option SinterFunc) (fn : SinterFunc) (t : Tables) (blkIdx : Nat) (blk : SinterBlock)
     (slots : List SinterSlot) (domIn : Nat) : Bool :=
   let start := blk.startOp.toNat
   let stop  := blk.endOp.toNat
@@ -405,7 +388,7 @@ def block (mods : List SinterFunc) (fn : SinterFunc) (t : Tables) (blkIdx : Nat)
         | .brTable r off n d tokIn =>
           tokIn == liveTok && typed t defined r .i64 && fn.validTable off n d
         | .tailCall calleeId aOff aCnt tokIn =>
-          if let some callee := mods[calleeId.toNat]? then
+          if let some callee := mods calleeId.toNat then
             match t.params aOff aCnt with
             | some argRegs =>
               tokIn == liveTok && callee.arity == aCnt && callee.retTy == fn.retTy &&
@@ -433,17 +416,22 @@ private theorem insert_bits (xs : List VReg) (r : VReg) :
 
 private def project (p : VReg × List VReg × List GuardFact) := (p.1, bits p.2.1, p.2.2)
 
+private def lookupList (mods : List SinterFunc) (i : Nat) := mods[i]?
+
+private theorem lookupList_at (mods : Array SinterFunc) (i : Nat) :
+    lookupList mods.toList i = mods[i]? := by simp [lookupList]
+
 set_option maxHeartbeats 2400000 in
 private theorem ops_eq (mods : Array SinterFunc) (f : SinterFunc) (ss : List SinterSlot)
     (k : VReg) (xs : List VReg) (gs : List GuardFact) :
-    ops mods.toList (tables f) ss k (bits xs) gs =
+    ops (lookupList mods.toList) (tables f) ss k (bits xs) gs =
       (checkBlockOps mods f ss k xs gs).map project := by
   induction ss generalizing k xs gs with
   | nil => rfl
   | cons s ss ih =>
     cases s <;> simp only [ops, checkBlockOps, SinterSlot.isTerminator, Bool.false_eq_true,
       ↓reduceIte, nonTok_eq, typed_eq, define, fresh, checkDefineNonTok, checkDefineFreshTok,
-      has_bits, ty_eq, params_eq, Array.getElem?_toList, getElem?_def, insert_bits]
+      has_bits, ty_eq, params_eq, lookupList_at, Array.getElem?_toList, getElem?_def, insert_bits]
     all_goals
       repeat' first
         | rfl
@@ -464,7 +452,7 @@ private theorem edge_eq (f : SinterFunc) (xs : List VReg) :
 set_option maxHeartbeats 800000 in
 private theorem block_eq (mods : Array SinterFunc) (f : SinterFunc) (i : Nat) (b : SinterBlock)
     (ss : List SinterSlot) (xs : List VReg) :
-    block mods.toList f (tables f) i b ss (bits xs) = checkBlockWfSlice mods f i b ss xs := by
+    block (lookupList mods.toList) f (tables f) i b ss (bits xs) = checkBlockWfSlice mods f i b ss xs := by
   simp only [block, checkBlockWfSlice, params_eq, ty_eq, has_bits, ← bits_append, insert_bits, ops_eq]
   cases hp : f.getArgs b.paramsOff b.paramsCnt with
   | none => rfl
@@ -479,7 +467,7 @@ private theorem block_eq (mods : Array SinterFunc) (f : SinterFunc) (i : Nat) (b
       | some p =>
         obtain ⟨k, ys, gs⟩ := p
         cases term <;> simp only [Option.map_some, project, edge_eq, nonTok_eq, typed_eq,
-          Array.getElem?_toList, getElem?_def, params_eq]
+          lookupList_at, Array.getElem?_toList, getElem?_def, params_eq]
         all_goals try rfl
         case tailCall c _ _ _ =>
           by_cases h : c.toNat < mods.size <;> simp only [Array.length_toList, Array.getElem_toList, h, ↓reduceDIte] <;> rfl
@@ -849,7 +837,7 @@ private theorem dom_eq (f : SinterFunc) (ss : Array (List SinterSlot)) :
     simp only [Option.map_some, gathered, e, forward_eq, initial_eq, empty, solve_eq]
     cases domForward? f.blocks.size (blockPredsFromSlices f f.blocks.size ss) rs.reverse.toArray <;> rfl
 
-def checkSlices (mods : List SinterFunc) (f : SinterFunc) (sizeOk : Bool)
+def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : Bool)
     (bodies : Option (Array (List SinterSlot))) : Bool :=
   f.blocks.size > 0 &&
   f.regTypes.size == f.numRegs.toNat &&
@@ -866,13 +854,16 @@ def checkSlices (mods : List SinterFunc) (f : SinterFunc) (sizeOk : Bool)
       (List.range f.blocks.size).all fun i =>
         block mods f t i f.blocks[i]! ss[i]! ins[i]!
 
+/-- The list view keeps the concrete runtime-prefix reductions small. -/
+def checkSlices (mods : List SinterFunc) := checkSlicesAt (lookupList mods)
+
 theorem checkSlices_eq (mods : Array SinterFunc) (f : SinterFunc)
     (bs : Option (Array (List SinterSlot))) :
     checkSlices mods.toList f (f.opsSlab.size == 16 * f.numOps.toNat) bs = checkFuncSlices mods f bs := by
   cases bs with
   | none => rfl
   | some ss =>
-    simp only [checkSlices, checkFuncSlices, ← tables_eq, dom_eq]
+    simp only [checkSlices, checkSlicesAt, checkFuncSlices, ← tables_eq, dom_eq]
     cases computeDomDefsFromSlices f ss <;> simp only [Option.map_some, Option.map_none, pack_get, block_eq]
 
 def check (mods : List SinterFunc) (f : SinterFunc) :=
@@ -884,7 +875,7 @@ theorem check_eq (mods : Array SinterFunc) : check mods.toList = checkFuncWf mod
   cases h : f.decodeAllSlots with
   | none =>
     have e : f.slicesFrom none = none := by unfold SinterFunc.slicesFrom; split <;> rfl
-    simp [e, checkSlices]
+    simp [e, checkSlices, checkSlicesAt]
   | some xs =>
     have size : f.opsSlab.size = 16 * f.numOps.toNat :=
       SinterFunc.decoded_length _ _ _ (f.decode_spec.symm.trans h)
@@ -892,20 +883,35 @@ theorem check_eq (mods : Array SinterFunc) : check mods.toList = checkFuncWf mod
 
 /-- The backend replay path already supplies decoded slices. -/
 def replay (mods : Array SinterFunc) (f : SinterFunc) :=
-  checkSlices mods.toList f (f.opsSlab.size == 16 * f.numOps.toNat)
+  checkSlicesAt (fun i => mods[i]?) f (f.opsSlab.size == 16 * f.numOps.toNat)
+
+private theorem lookup_eq (mods : Array SinterFunc) :
+    (fun i : Nat => mods[i]?) = (lookupList mods.toList) := by
+  funext i
+  simp [lookupList]
+
+def checkArray (mods : Array SinterFunc) (f : SinterFunc) :=
+  checkSlicesAt (fun i => mods[i]?) f true (slices f f.decodeAllSlots)
+
+theorem checkArray_eq (mods : Array SinterFunc) : checkArray mods = checkFuncWf mods := by
+  rw [← check_eq]
+  funext f
+  rw [checkArray,lookup_eq]
+  rfl
 
 theorem checkFuncSlices_eq_replay : @checkFuncSlices = @replay := by
   funext mods f bs
+  rw [replay,lookup_eq]
   exact (checkSlices_eq mods f bs).symm
 
 end WfFast
 
 def checkModuleWfFast (m : SinterModule) : Bool :=
-  m.entryFunc.toNat < m.funcs.size && m.funcs.toList.all (WfFast.check m.funcs.toList)
+  m.entryFunc.toNat < m.funcs.size && m.funcs.toList.all (WfFast.checkArray m.funcs)
 
 theorem checkModuleWf_eq_fast : @checkModuleWf = @checkModuleWfFast := by
   funext m
-  rw [checkModuleWfFast, WfFast.check_eq]
+  rw [checkModuleWfFast, WfFast.checkArray_eq]
   rfl
 
 end Sinter.Ir

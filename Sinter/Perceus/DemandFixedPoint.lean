@@ -57,7 +57,7 @@ private theorem args_mono (xs : List AnfAtom) (x : Nat) {a b : Row} (h : Pointwi
     · exact Nat.le_refl _
 
 private theorem rhs_mono {s t : Table} (h : Grows s t) (r : AnfRhs) (x : Nat) :
-    Below (rhs s r x) (rhs t r x) := by
+    Below (rhs (row s) r x) (rhs (row t) r x) := by
   cases r <;> try exact Nat.le_refl _
   exact args_mono _ _ (row_mono h _)
 
@@ -70,7 +70,7 @@ private theorem hide_mono {u v : Uses} {x : Nat} (xs : List Nat) (h : Below (u x
 
 mutual
 theorem uses_mono {s t : Table} (h : Grows s t) (x : Nat) (e : AnfExp) :
-    Below (uses s e x) (uses t e x) := by
+    Below (uses (row s) e x) (uses (row t) e x) := by
   cases e with
   | ret | jmp => exact Nat.le_refl _
   | tailCall f as => exact args_mono as x (row_mono h f)
@@ -85,7 +85,7 @@ theorem uses_mono {s t : Table} (h : Grows s t) (x : Nat) (e : AnfExp) :
     | some b => exact plus_mono (Nat.le_refl _) (join_mono (arms_mono h x as) (uses_mono h x b))
 
 theorem arms_mono {s t : Table} (h : Grows s t) (x : Nat) (as : List AnfAlt) :
-    Below (arms s as x) (arms t as x) := by
+    Below (arms (row s) as x) (arms (row t) as x) := by
   cases as with
   | nil => exact Nat.le_refl _
   | cons a as =>
@@ -101,8 +101,9 @@ private theorem mapped {α β : Type} {r : β → β → Prop} (xs : List α)
   | cons x xs ih => exact ⟨h x,ih⟩
 
 theorem equations_mono (ds : List AnfFunDecl) {s t : Table} (h : Grows s t) :
-    Grows (equations ds s) (equations ds t) :=
-  mapped ds fun d => mapped d.params fun p => uses_mono h p.1 d.body
+    Grows (equations ds s) (equations ds t) := by
+  simp only [equations_eq]
+  exact mapped ds fun d => mapped d.params fun p => uses_mono h p.1 d.body
 
 private theorem raise_mono {α : Type} {r : α → α → Prop} (f : α → α → α)
     (h : ∀ {a b c d}, r a c → r b d → r (f a b) (f c d))
@@ -157,6 +158,7 @@ theorem analyze_least (ds : List AnfFunDecl) (t : Table)
       split
       · exact le
       · exact ih _ (by simpa only [← stable] using round_mono ds le)
+  rw [analyze_eq]
   exact loop _ _ (bottom ds t shape)
 
 private theorem row_width (xs ys : Row) :
@@ -184,7 +186,7 @@ theorem analyze_arities (ds : List AnfFunDecl) :
       split
       · rfl
       · rw [ih]; exact round_widths _ _
-  simp [analyze,same,List.map_map,Function.comp_def]
+  simp [analyze_eq,same,List.map_map,Function.comp_def]
 
 private theorem raise_right {α : Type} {r : α → α → Prop} (f : α → α → α)
     (h : ∀ {a b}, r a b → f a b = b) {xs ys : List α}
@@ -218,7 +220,9 @@ theorem analyze_equations (ds : List AnfFunDecl) :
       · apply ih
         rw [joined h]
         exact equations_mono ds h
-  exact (analyze_fixed ds).trans (joined (go _ _ (bottom ds _ (by
-    simp [equations,List.map_map,Function.comp_def]))))
+  refine (analyze_fixed ds).trans (joined ?_)
+  rw [analyze_eq]
+  exact go _ _ (bottom ds _ (by
+    simp [equations_eq,List.map_map,Function.comp_def]))
 
 end Sinter.Perceus.Demand

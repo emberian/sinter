@@ -123,26 +123,48 @@ def arms (σ : Nat → Nat) (n : Nat) (s : Vars) (b : Bool) : List AnfAlt → Re
   | .mk _ _ ps e :: as => flow σ n (if b then ps ++ s else s) e ++ arms σ n s b as
 end
 
+@[noinline] private def collectRequests (σ : Nat → Nat) (n : Nat) (ds : Table) (a : Mask) :=
+  ds.zipIdx.flatMap fun (d,f) => flow σ n (a[f]?.getD []) d.body
+
 def requests (σ : Nat → Nat) (ds : Table) (root : Nat) (a : Mask) : Requests :=
   (root, List.replicate ((ds[root]?.map params).getD []).length true) ::
-  ds.zipIdx.flatMap fun (d,f) => flow σ ds.length (a[f]?.getD []) d.body
+  collectRequests σ ds.length ds a
 
 def accepts (ds : Table) (a : Mask) (r : Nat × List Bool) : Bool :=
   match ds[r.1]? with
   | none => false
   | some d => (flags (params d) r.2).all (a[r.1]?.getD []).contains
 
-def infer (σ : Nat → Nat) (ds : Table) (entry : Nat) :
+private def acceptsAt (rows : Array AnfFunDecl) (a : Mask) (r : Nat × List Bool) : Bool :=
+  match rows[r.1]? with
+  | none => false
+  | some d => (flags (params d) r.2).all (a[r.1]?.getD []).contains
+
+private theorem acceptsAt_eq (ds : Table) (a : Mask) :
+    acceptsAt ds.toArray a = accepts ds a := by
+  funext r
+  simp only [acceptsAt, accepts, List.getElem?_toArray]
+
+/-- Keep one lookup array for all rounds. A request for the out-of-range
+sentinel forbids the plan. Adding more tainted arguments cannot repair it. -/
+private def inferRows (σ : Nat → Nat) (ds : Table) (entry : Nat)
+    (rows : Array AnfFunDecl) (eq : rows = ds.toArray) :
     Nat → Mask → Option { a : Mask // (requests σ ds entry a).all (accepts ds a) = true }
   | 0,_ => none
   | k+1,a =>
     let rs := requests σ ds entry a
-    if h : rs.all (accepts ds a) then some ⟨a,h⟩ else
+    if h : rs.all (acceptsAt rows a) then
+      some ⟨a,by rw [eq, acceptsAt_eq] at h; exact h⟩
+    else if rs.any (fun r => r.1 >= rows.size) then none else
     let next := rs.foldl (init := a) fun acc (f,bs) =>
-      match ds[f]? with
+      if !bs.any id then acc else
+      match rows[f]? with
       | none => acc
       | some d => acc.modify f fun old => (flags (params d) bs ++ old).eraseDups
-    if next == a then none else infer σ ds entry k next
+    if next == a then none else inferRows σ ds entry rows eq k next
+
+def infer (σ : Nat → Nat) (ds : Table) (entry : Nat) :=
+  inferRows σ ds entry ds.toArray rfl
 
 abbrev Domain := Table × Mask × (Nat → Nat)
 

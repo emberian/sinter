@@ -413,22 +413,26 @@ theorem comparison_slots :
 /-- Whenever `canBorrowSlot` approves borrowing an array element `x` from `arr`,
     the owner `arr` is guaranteed free/live at entry of `e` (preventing early drop
     before the borrowed use). -/
-theorem canBorrowSlot_owner_live (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp)
-    (h : canBorrowSlot ds arr x e = true) :
+private theorem canBorrowWith_owner_live (ds : DeclLookup) (arr x : AnfVar) (info : LiveInfo) (e : AnfExp)
+    (h : canBorrowWith ds arr x info e = true) :
     expMentionsVar arr e = true := by
   match e with
   | .letVal v rhs body _ =>
-    unfold canBorrowSlot at h
+    unfold canBorrowWith at h
     simp only [Bool.and_eq_true, bne_iff_ne] at h
     obtain ⟨⟨⟨⟨⟨hva, _⟩, _⟩, _⟩, _⟩, htail⟩ := h
     have hneq : (v == arr) = false := beq_eq_false_iff_ne.mpr hva
     simp only [expMentionsVar, hneq, Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true]
     split at htail
-    · exact Or.inr (canBorrowSlot_owner_live ds arr x body htail)
+    · exact Or.inr (canBorrowWith_owner_live ds arr x info.first body htail)
     · exact Or.inr (Bool.and_eq_true_iff.mp htail).2
   | .ret _ | .dup _ _ | .drop _ _ | .dropReuse _ _ | .reset _ _ _ _ _
   | .cases _ _ _ | .ifScalar _ _ _ | .jp _ _ _ _ | .jmp _ _ | .tailCall _ _ =>
-    simp [canBorrowSlot] at h
+    simp [canBorrowWith] at h
+
+theorem canBorrowSlot_owner_live (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp)
+    (h : canBorrowSlot ds arr x e = true) : expMentionsVar arr e = true :=
+  canBorrowWith_owner_live (fun i => ds[i]?) arr x (.build e) e h
 
 private def consumer : AnfFunDecl :=
   { name := "consumeArr", params := [(0,.owned)]
@@ -473,5 +477,32 @@ theorem tooth_tailCall_linear_no_unmatched_dup :
     (match compiled.body with
      | .dup 0 (.letVal _ (.directCall 0 [.var 0, .var 0]) (.drop 0 (.ret (.var _))) _) => true
      | _ => false) = true := rfl
+
+/-- The alternative, reset and join binders hide different sets of names.
+The free variable in the default arm lies outside the dense word window. -/
+theorem live_shadowing :
+    let arm := AnfExp.reset 4 64 1 [5]
+      (.dropReuse 4 (.tailCall 0 [.var 5, .var 63, .var 65]))
+    let body := AnfExp.cases 0 [.mk 1 false [63] arm] (some (.ret (.var 1000000)))
+    let e := AnfExp.jp 0 [65] body (.letVal 64 (.atom (.var 1)) (.jmp 0 [.var 64]))
+    let info := LiveInfo.build e
+    let names := [0,1,4,5,63,64,65,1000000]
+    names.filter info.free.contains = names.filter (fun x => expMentionsVar x e) ∧
+    names.filter info.first.free.contains = [0,64,65,1000000] ∧
+    names.filter info.second.free.contains = [1] := by decide +kernel
+
+/-- A local inference and a rebinding of the same parameter both unwind.
+Restoring an inner mark must leave the outer scope intact. -/
+theorem restore_bindings :
+    let b := Bindings.bind {} 1000000 1 true
+    let outer := b.trail.size
+    let c := (b.bind 1000000 2 false).bind 3 4 false
+    let inner := c.trail.size
+    let d := ((c.noteScalar 3).bind 1000000 5 true).restore inner
+    let e := d.restore outer
+    d.lookup 1000000 = some 2 ∧ d.lookup 3 = some 4 ∧
+    d.scalars.contains 3 = false ∧ d.scalars.contains 1000000 = false ∧
+    e.lookup 3 = none ∧ e.lookup 1000000 = some 1 ∧
+    e.scalars.contains 1000000 = true := by decide +kernel
 
 end Sinter.Perceus.AnfLoopChecks

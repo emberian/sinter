@@ -64,6 +64,7 @@ theorem checkSuffix_eq (rt : Array SinterFunc)
   have e := ok (m.funcs.toList.drop rt.size)
   rw [decomp] at e
   unfold checkModuleWfFast checkSuffix
+  rw [WfFast.checkArray_eq, ← WfFast.check_eq]
   conv => lhs; arg 2; arg 1; rw [← decomp]
   rw [List.all_append, e, Bool.true_and]
 
@@ -88,7 +89,7 @@ theorem checkNext (fs mods : List SinterFunc)
 macro "check_next_proc" : tactic =>
   `(tactic| (
     refine Sinter.Runtime.checkNext _ _ (by as_aux_lemma => decide +kernel) ?_ ?_
-    · simp only [Sinter.Ir.WfFast.checkSlices, Bool.and_eq_true]
+    · simp only [WfFast.checkSlices, WfFast.checkSlicesAt, Bool.and_eq_true]
       refine ⟨?_, ⟨⟨?_, ?_⟩, ?_⟩⟩ <;> as_aux_lemma => decide +kernel))
 
 end Sinter.Runtime

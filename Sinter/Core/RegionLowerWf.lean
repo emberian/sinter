@@ -207,7 +207,7 @@ private theorem valid (h : Line (initial f) xs ys) (dec : f.decodeAllSlots = som
     (b : SinterBlock) (header : f.blocks.toList = [b])
     (ok : Liveness.valid f #[xs]) : Liveness.valid (pack f ys) #[ys] = true := by
   have rg : xs.all (InRange f) = true := by
-    rw [Liveness.valid,dec] at ok
+    simp only [Liveness.valid,dec] at ok
     cases hsol : inputs (flows f #[xs]) <;> rw [hsol] at ok <;> try contradiction
     exact (Bool.and_eq_true_iff.mp ok).1
   let t := pack f ys
@@ -216,7 +216,7 @@ private theorem valid (h : Line (initial f) xs ys) (dec : f.decodeAllSlots = som
   obtain ⟨ty,r,tok,_,last⟩ := h.last
   obtain ⟨ins,sol⟩ := Sinter.Opt.Dce.inputs_single (flowOf t b ys) (by simp [flowOf,last])
   change Liveness.valid t #[ys] = true
-  rw [Liveness.valid,flow,sol,show t.decodeAllSlots = some ys from decode_pack dec h.length]
+  simp only [Liveness.valid,flow,sol,show t.decodeAllSlots = some ys from decode_pack dec h.length]
   exact Bool.and_eq_true_iff.mpr ⟨bounds h (by simp [Bounded,initial]) ys rg,by
     simp only [Bool.not_eq_true']
     exact Bool.and_eq_false_iff.mpr (.inl (no_calls h))⟩

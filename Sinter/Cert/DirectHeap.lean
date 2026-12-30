@@ -19,7 +19,7 @@ theorem anf_heap_slots (st : LowerSt) (ptr src : VReg) (disp : UInt32) :
     wr.liveTok = st.regTypes.size.toUInt16 ∧ wr.regTypes = st.regTypes.push .tok := by
   cases st
   exact ⟨LowerBuf.finish_push _ _, rfl, LowerBuf.finish_push _ _,
-    congrArg Nat.toUInt16 (LowerBuf.finish_size _).symm, LowerBuf.finish_push _ _⟩
+    rfl, rfl⟩
 
 /-- The full word must fit in the logical extent, excluding the guard.
     This covers control words as well as object words and computed offsets. -/

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Perceus.AnfRegion
+import Std.Data.TreeMap.Lemmas
 
 set_option autoImplicit false
 namespace Sinter.Core.GaloisFixpoint
@@ -95,7 +96,9 @@ def lattice : Domain Use Nat where
   γ x n := min n 2 ≤ x.rank
   sound h g := Nat.le_trans g h
 
-abbrev Words := Array UInt64
+/-- Slots are module-wide identifiers. Store only touched 32-variable
+    words so a declaration with a high first ID has no zero prefix. -/
+abbrev Words := Std.TreeMap Nat UInt64
 def low : UInt64 := 0x5555555555555555
 def high : UInt64 := 0xaaaaaaaaaaaaaaaa
 def lane (i : Fin 32) (w : UInt64) : Use :=
@@ -158,25 +161,6 @@ def index (x : Nat) : Fin 32 := ⟨x % 32,Nat.mod_lt _ (by decide)⟩
 def get (a : Words) (x : Nat) := lane (index x) (word a (x / 32))
 def Live (a : Words) (x : Nat) := get a x ≠ .absent
 
-@[inline] def grow {α : Type} (a : Array α) (k : Nat) (defaultValue : α) :=
-  if k < a.size then a else a ++ Array.replicate (k+1-a.size) defaultValue
-
-theorem size_grow {α} (a : Array α) (k : Nat) (d : α) : k < (grow a k d).size := by
-  unfold grow; split
-  · assumption
-  · simp; omega
-
-theorem get_grow {α} (a : Array α) (k j : Nat) (d : α) :
-    ((grow a k d)[j]?).getD d = a[j]?.getD d := by
-  unfold grow; split
-  · rfl
-  rw [Array.getElem?_append]
-  split
-  · rfl
-  next h =>
-    rw [Array.getElem?_eq_none (by omega : a.size ≤ j)]
-    simp [Array.getElem?_replicate]; split <;> rfl
-
 def one (i : Fin 32) : UInt64 := 1 <<< (2*i.val).toUInt64
 theorem lane_one (i j : Fin 32) :
     lane j (one i) = if j = i then .once else .absent := by
@@ -191,18 +175,18 @@ theorem lane_one (i j : Fin 32) :
       show 2*j.val+1 ≠ 2*i.val by omega,show 2*j.val ≠ 2*i.val by omega]
 
 def touch (a : Words) (x : Nat) : Words :=
-  (grow a (x/32) 0).set (x/32) (merge true (word a (x/32)) (one (index x))) (size_grow ..)
+  a.insert (x/32) (merge true (word a (x/32)) (one (index x)))
 
 theorem get_touch (a : Words) (x y : Nat) :
     get (touch a x) y = combine true (get a y) (if y = x then .once else .absent) := by
   unfold get touch word
-  rw [Array.getElem?_set]
+  simp only [Std.TreeMap.getElem?_insert,Std.LawfulEqCmp.compare_eq_iff_eq]
   by_cases e : x/32 = y/32
   · simp only [e,↓reduceIte,Option.getD_some,lane_merge,lane_one]
     have hi : index y = index x ↔ y = x := by simp [index,Fin.ext_iff]; omega
     simp [hi]
   · have ne : y ≠ x := by omega
-    simp only [e,ne,↓reduceIte,get_grow]
+    simp only [e,ne,↓reduceIte]
     cases lane (index y) (a[y/32]?.getD 0) <;> rfl
 
 def add (a : Words) (xs : List Nat) := xs.foldl touch a
@@ -217,18 +201,15 @@ theorem live_add (a : Words) (xs : List Nat) (x : Nat) :
     by_cases e : x = y <;> cases get a x <;> simp [e,combine]
 
 def union (seq : Bool) (a b : Words) : Words :=
-  Array.ofFn fun i : Fin (max a.size b.size) => merge seq (word a i) (word b i)
+  (a ∪ b).map fun i _ => merge seq (word a i) (word b i)
 
 theorem get_union (seq : Bool) (a b : Words) (x : Nat) :
     get (union seq a b) x = combine seq (get a x) (get b x) := by
   unfold get union word
-  rw [Array.getElem?_ofFn]
-  split
-  · exact lane_merge ..
-  next h =>
-    rw [Array.getElem?_eq_none (by omega : a.size ≤ x/32),
-      Array.getElem?_eq_none (by omega : b.size ≤ x/32)]
-    simp [lane,show (0 : UInt64).toNat = 0 by rfl,combine]
+  rw [Std.TreeMap.getElem?_map,Std.TreeMap.getElem?_union]
+  cases a[x/32]? <;> cases b[x/32]? <;> first
+    | exact lane_merge ..
+    | simp [Option.or,lane,show (0 : UInt64).toNat = 0 by rfl,combine]
 
 theorem live_union (seq : Bool) (a b : Words) (x : Nat) :
     Live (union seq a b) x ↔ Live a x ∨ Live b x := by
@@ -257,26 +238,24 @@ theorem eraseLane_ok (i j : Fin 32) (w : UInt64) :
       show 2*i.val+1 ≠ 2*j.val by omega,show 2*j.val ≠ 2*i.val+1 by omega]
 
 def erase (a : Words) (x : Nat) : Words :=
-  if h : x/32 < a.size then a.set (x/32) (eraseLane (index x) a[x/32]) h else a
+  match a[x/32]? with
+  | none => a
+  | some w => a.insert (x/32) (eraseLane (index x) w)
 
 theorem get_erase (a : Words) (x y : Nat) :
     get (erase a x) y = if y = x then .absent else get a y := by
-  unfold erase
-  split
-  next h =>
-    unfold get word
-    rw [Array.getElem?_set]
+  unfold erase get word
+  cases h : a[x/32]? with
+  | none =>
+    by_cases e : y = x
+    · simp [e,h,lane,show (0 : UInt64).toNat = 0 by rfl]
+    · simp [e]
+  | some w =>
+    simp only [Std.TreeMap.getElem?_insert,Std.LawfulEqCmp.compare_eq_iff_eq]
     by_cases e : x/32 = y/32
     · have hi : index y = index x ↔ y = x := by simp [index,Fin.ext_iff]; omega
-      simp only [← e,↓reduceIte,Option.getD_some,eraseLane_ok,hi,Array.getElem?_eq_getElem h]
+      simp only [← e,h,↓reduceIte,Option.getD_some,eraseLane_ok,hi]
     · simp [e,show y ≠ x by omega]
-  next h =>
-    split
-    next e =>
-      subst y
-      simp [get,word,Array.getElem?_eq_none (Nat.le_of_not_lt h),lane,
-        show (0 : UInt64).toNat = 0 by rfl]
-    · rfl
 
 theorem get_hide (a : Words) (xs : List Nat) (x : Nat) (hx : x ∉ xs) :
     get (xs.foldl erase a) x = get a x := by
@@ -286,10 +265,10 @@ theorem get_hide (a : Words) (xs : List Nat) (x : Nat) (hx : x ∉ xs) :
     simp at hx
     rw [List.foldl_cons,ih _ hx.2,get_erase,ite_eq_right hx.1]
 
-def backEdge (a : Words) := a.map loop
+def backEdge (a : Words) := a.map fun _ w => loop w
 theorem live_backEdge (a : Words) (x : Nat) : Live (backEdge a) x ↔ Live a x := by
   unfold Live get word backEdge
-  rw [Array.getElem?_map]
+  rw [Std.TreeMap.getElem?_map]
   cases a[x/32]? with
   | none => rfl
   | some w =>
