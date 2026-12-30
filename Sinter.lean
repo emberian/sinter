@@ -189,6 +189,7 @@ import Sinter.Ir.VReg
 import Sinter.Ir.WfFast
 import Sinter.Isa.FloatSimd
 import Sinter.Isa.FloatSimdProofs
+import Sinter.Jit.LazyStubJit
 import Sinter.Jit.MetaAbiBridge
 import Sinter.Jit.OpenNbe
 import Sinter.MegaGhidra.AlgebraicCleanAndRepIso
