@@ -58,7 +58,7 @@ compile() {
   shift
   local entries=() spec
   while IFS= read -r spec || [[ -n $spec ]]; do entries+=(--entry "$spec"); done <"$out/$stem.spec"
-  timed "$stem" "$cli" compile-olean "$@" --target x86_64 --fuel 4096 --allow-partial "${entries[@]}" --name "$stem" --out-dir "$out"
+  timed "$stem" "$cli" compile-olean "$@" --full-runtime --target x86_64 --fuel 4096 --allow-partial "${entries[@]}" --name "$stem" --out-dir "$out"
   elf "$out/lib$stem.so"
 }
 
@@ -124,7 +124,7 @@ targets() {
 targets ''
 .lake/build/bin/sinter-self-check "$out" "$p/Init/Prelude.olean"
 [[ $("$out/bench" "$out/libdispatch.so" dispatch 7) == 70 ]]
-"$cli" compile-machkenv "$out/scalar.sinterkv" --fuel 4096 --entry bench=bench --name slab --out-dir "$out"
+"$cli" compile-machkenv "$out/scalar.sinterkv" --full-runtime --fuel 4096 --entry bench=bench --name slab --out-dir "$out"
 cmp "$out/libscalar.so" "$out/libslab.so"
 
 core=(

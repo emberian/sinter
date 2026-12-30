@@ -76,7 +76,7 @@ inductive BuiltinPrim where
   | runtime (op : RuntimeOp)
   | num (op : NumOp)
   | fp (op : F64Prim)
-  | floatToUInt | floatBits
+  | floatOfNat | floatToUInt | floatBits
   | natAdd | natSub | natMul | natDiv | natMod | natBeq | natBle | natBlt
   | u8OfNat | u16OfNat | u32OfNat | u64OfNat
   | u64Add | u64Sub | u64Mul | u64Div | u64Mod
@@ -286,7 +286,8 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   else if s == "Float.beq" || s == "Float.decEq" then some (.fp .eq)
   else if s == "Float.blt" || s == "Float.lt" || s == "Float.decLt" then some (.fp .lt)
   else if s == "Float.ble" || s == "Float.le" || s == "Float.decLe" then some (.fp .le)
-  else if s == "Float.ofNat" || s == "UInt64.toFloat" then some (.fp .fromUInt)
+  else if s == "Float.ofNat" then some .floatOfNat
+  else if s == "UInt64.toFloat" then some (.fp .fromUInt)
   else if s == "Float.toUInt64" then some .floatToUInt
   else if s == "Float.ofBits" || s == "Float.toBits" then some .floatBits
   else word64Builtin? nm s
@@ -430,7 +431,7 @@ def BuiltinPrim.compArity : BuiltinPrim → Nat
   | .runtime .atomicCasU64 => 3
   | .num op => op.arity
   | .fp op => if op.unary then 1 else 2
-  | .floatToUInt | .floatBits => 1
+  | .floatOfNat | .floatToUInt | .floatBits => 1
   | .runtime (.bytes b) => b.abi.2.length
   | .runtime (.literal _) => 0
   | .fromUTF8 => 1
@@ -839,6 +840,7 @@ private def bindProjection (name : KName) (obj idx : Nat)
   if let some ty := (fieldTypes cv)[idx]? then markField dst ty
   let slot := if idx < cv.numFields then physicalField (ctorRawMask env cv) idx else idx
   let b ← k (.var dst)
+  let b := if idx < cv.numFields then RecordUpdate.shareJoinField obj slot dst b else b
   let e := AnfExp.letVal dst (.projField obj slot) b
   if idx >= cv.numFields || !RecordUpdate.mutates dst b then return e
   let tag := cv.cidx.toUInt16
@@ -949,7 +951,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   -- The runtime-free lowering currently drops FieldLayout, including
   -- wide registers. Refuse that ABI before it can discard a sign bit.
   match prim with
-  | .runtime (.bytes _) | .byteArrayEmpty | .fromUTF8 | .fp _ | .floatToUInt | .floatBits => modify fun st => { st with needsRuntime := true }
+  | .runtime (.bytes _) | .byteArrayEmpty | .fromUTF8 | .fp _ | .floatOfNat | .floatToUInt | .floatBits => modify fun st => { st with needsRuntime := true }
   | _ => pure ()
   let k := match prim with
     | .runtime .atomicLoadU64 | .runtime .atomicStoreU64 | .runtime .atomicCasU64 | .runtime .atomicFetchAddU64 | .runtime .atomicFetchOrU64 | .runtime .atomicFenceSeqCst
@@ -963,6 +965,7 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .fp op, [a,b] =>
     if op.isComparison then bindRhs (.prim (.fp op) a b) k
     else widePrim (.fp op) a b k
+  | .floatOfNat, [a] => lowWord a fun w => widePrim (.fp .fromUInt) w (.scalar 0) k
   | .floatToUInt, [a] => floatToUInt64 a k
   | .runtime (.bytes .copy), [src,s,dst,d,n] =>
     bindRhs (.runtimeCall (.bytes .copy) [dst,src,s,d,n]) k
@@ -1300,7 +1303,7 @@ private def standardOp? (s : String) (args : List KExpr) :
     let (.const head _, [m]) := inst.getAppFnArgs | none
     guard (n == m)
     match head.toString with
-    | "instOfNatFloat" | "Float.instOfNat" => return (.fp .fromUInt,[n])
+    | "instOfNatFloat" | "Float.instOfNat" => return (.floatOfNat,[n])
     | "instOfNatNat" => return (.toNat,[n])
     | "UInt8.instOfNat" => return (.u8OfNat,[n])
     | "UInt16.instOfNat" => return (.u16OfNat,[n])
@@ -1975,8 +1978,11 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
     (fallible : Bool) (it : Iteration) (initial f : KExpr) (k : AnfAtom → EraseM AnfExp) :
     EraseM AnfExp := do
   let visit := lower locals fvars
-  let caps := ((collectCapturedLocals 0 locals fvars f).map (·.2.var) ++
-    (collectCapturedFVars fvars f).map (·.2.var)).eraseDups
+  let rawCapBinds := (collectCapturedLocals 0 locals fvars f).map Prod.snd ++
+    (collectCapturedFVars fvars f).map Prod.snd
+  let capBinds := rawCapBinds.foldl (init := []) fun acc b =>
+    if acc.any (fun q => q.var == b.var) then acc else acc ++ [b]
+  let caps := capBinds.map (·.var)
   let index ← freshVar
   let state ← freshVar
   let stop ← freshVar
@@ -1985,25 +1991,38 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
   let extra := if ranged then [stop,stride] else []
   let params := [index,state] ++ extra ++ caps
   let i := (← get).outFuncs.size
-  let decl : AnfFunDecl := { name := s!"_forIn_{i}", params := params.map (·,.owned), body := .ret (.scalar 0) }
-  modify fun st => { st with outFuncs := st.outFuncs.push decl }
-  let saved ← swapLayout
-  let element ← if ranged then pure index else freshVar
-  let next ← freshVar
-  let x := KName.mkSimple s!"_item_{element}"
-  let z := KName.mkSimple s!"_state_{state}"
-  let finish := fun a => result fallible a (fun v => pure (.ret v))
-  let advance := fun a => twoArms a finish fun st => do
-    let call := AnfExp.tailCall i (.var next :: st :: (extra ++ caps).map AnfAtom.var)
-    return if ranged then .letVal next (.runtimeCall (.numeric .add) [.var index,.var stride]) call else call
   let env := (← get).env
   let (itemTy,stateTy) := match f with
     | .lam _ t (.lam _ u _) => (t,u)
     | _ => (KExpr.bvar 0,KExpr.bvar 0)
-  let step ← lower locals ((x,bindVar env element itemTy)::(z,bindVar env state stateTy)::fvars) (betaApps f [.fvar x,.fvar z]) fun a =>
-    if fallible then twoArms a advance (fun err => bindRhs (World.pack true err) fun b => pure (.ret b))
-    else advance a
-  let done ← finish (.var state)
+  let stateBind := bindVar env state stateTy
+  let initLayout := signatureFor (stateBind :: capBinds)
+    (if fallible then .anyBoxed else stateBind.rep)
+  let decl : AnfFunDecl := { name := s!"_forIn_{i}", params := params.map (·,.owned),
+                             layout := initLayout, body := .ret (.scalar 0) }
+  modify fun st => { st with outFuncs := st.outFuncs.push decl }
+  let saved ← swapLayout initLayout
+  let element ← if ranged then pure index else freshVar
+  let next ← freshVar
+  let x := KName.mkSimple s!"_item_{element}"
+  let z := KName.mkSimple s!"_state_{state}"
+  let stateSlot := scanned env stateTy
+  let finishRaw := fun a =>
+    if fallible then coerce stateSlot.store a fun a' => result true a' (fun v => pure (.ret v))
+    else pure (.ret a)
+  let finishStep := fun a => coerce stateSlot.load a finishRaw
+  let advance := fun a => twoArms a finishStep fun stBox =>
+    coerce stateSlot.load stBox fun st => do
+      let call := AnfExp.tailCall i (.var next :: st :: (extra ++ caps).map AnfAtom.var)
+      return if ranged then .letVal next (.runtimeCall (.numeric .add) [.var index,.var stride]) call else call
+  let stepWith := fun (elemBind : Binding) =>
+    lower locals ((x,elemBind)::(z,stateBind)::fvars) (betaApps f [.fvar x,.fvar z]) fun a =>
+      if fallible then twoArms a advance (fun err => bindRhs (World.pack true err) fun b => pure (.ret b))
+      else advance a
+  let step ← if ranged then stepWith (bindVar env element itemTy)
+    else loadFields [scanned env itemTy] [element] fun uxs =>
+      stepWith (uxs.headD (bindVar env element itemTy))
+  let done ← finishRaw (.var state)
   let body ← match it with
     | .list _ => pure (AnfExp.cases index [.mk 0 true [] done,.mk 1 false [element,next] step] none)
     | .range _ _ _ inclusive => do
@@ -2068,8 +2087,10 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
     let est ← world? m
     let it ← iteration? dict xs
     return forInWorker lower locals fvars est it init f k
-  | "ForInStep.yield",[_,a] | "ForInStep.done",[_,a] =>
-    return visit a fun v => bindRhs (.ctorBox (if s == "ForInStep.done" then 0 else 1) [v]) k
+  | "ForInStep.yield",[ty,a] | "ForInStep.done",[ty,a] =>
+    return visit a fun v => do
+      coerce (scanned (← get).env ty).store v fun v' =>
+        bindRhs (.ctorBox (if s == "ForInStep.done" then 0 else 1) [v']) k
   | "IO.mkRef",[_,a] => return lowerRef lower locals fvars "mkRef" [a] false k
   | "ST.Prim.mkRef",[_,_,a] => return lowerRef lower locals fvars "mkRef" [a] false k
   | "ST.mkRef", [_,m,inst,_,a] =>
@@ -2101,11 +2122,11 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
       let nil ← k (.scalar 0)
       let cons ← bindRhs (.ctorBox 1 [.var x]) k
       return .cases list [.mk 0 true [] nil,.mk 1 false [x,rest] cons] none
-  | "Option.getD",[_,x,d] =>
+  | "Option.getD",[ty,x,d] =>
     return visit x fun a => atomToVar a fun opt => do
       let v ← freshVar
       let nil ← visit d k
-      let someArm ← k (.var v)
+      let someArm ← coerce (scanned (← get).env ty).load (.var v) k
       return .cases opt [.mk 0 true [] nil,.mk 1 false [v] someArm] none
   | "IO.FS.Stream.putStr",[stream,a] | "IO.FS.Stream.putStrLn",[stream,a] =>
     return visit stream fun fd => visit a fun v => printString fd v (s.endsWith "Ln") k
@@ -2422,10 +2443,17 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       if let some (op,_) := standardOp? "BEq.beq" [ty,dict,.bvar 1,.bvar 0] then
         let x ← freshVar
         let y ← freshVar
+        let rep := inferRepTy env ty
+        let initLayout : FieldLayout := {
+          wide := if rep.wide then [x, y] else []
+          scalarParams := if rep.tagged then [x, y] else []
+          scalarResult := true }
+        let saved ← swapLayout initLayout
         let body ← emitBuiltinCall op [.var x,.var y] fun r => pure (.ret r)
+        let layout ← swapLayout saved
         let id := (← get).outFuncs.size
         let fn : AnfFunDecl := {
-          name := s!"_beq_{id}", params := [(x,.owned),(y,.owned)]
+          name := s!"_beq_{id}", params := [(x,.owned),(y,.owned)], layout
           body, nextFreshId := (← get).nextVar + 16 }
         modify fun st => { st with outFuncs := st.outFuncs.push fn }
         return ← bindRhs (.mkPap id 2 []) fun f => bindRhs (.ctorBox 0 [f]) k
@@ -3328,6 +3356,102 @@ theorem checkedMiddleEnd_eval (src : SinterModule) (args : List UInt64)
 
 #trjitt_verify_axioms checkedMiddleEnd_eval
 
+/- The linked runtime is already written in SSA. Keep its objects shared
+   through every candidate. The validators still see the complete module
+   and its cross-boundary calls. -/
+section
+open Sinter.Opt
+
+private def mapFrom (start : Nat) (f : SinterFunc → SinterFunc) (m : SinterModule) :=
+  let fs := m.funcs.toList
+  {m with funcs := (fs.take start ++ (fs.drop start).map f).toArray}
+
+private def loopFrom (start : Nat) (m : SinterModule) :=
+  if m.funcs.toList.all LoopOpt.scalar then mapFrom start LoopOpt.optimize m else m
+
+private theorem loopFrom_eval (start : Nat) (m : SinterModule) (args : List UInt64)
+    (mem : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k (loopFrom start m) args mem = some o) ↔
+    (∃ k, evalModule k m args mem = some o) := by
+  unfold loopFrom
+  split
+  next h =>
+    have low : LoopOpt.scalarList (m.funcs.toList.take start ++ m.funcs.toList.drop start) := by
+      rw [List.take_append_drop]
+      exact List.all_eq_true.mp h
+    simpa only [LoopOpt.completes,mapFrom,List.take_append_drop,Array.toArray_toList] using
+      (LoopOpt.visit_table m args mem o _ _ low).symm
+  · rfl
+
+private def aeFrom (start : Nat) (src : SinterModule) : SinterModule :=
+  if src.entryFunc.toNat < start || !supportsEntry src then src else
+  let scalar := AeGraph.modHasNoHiWrite src
+  let single := src.funcs.size == 1
+  let fs := src.funcs.toList
+  let users := fs.drop start
+  let pairs := users.map (AeGraph.optimizeFuncAeWith scalar single)
+  let rewritten := pairs.map Prod.fst
+  if (users.zip rewritten).all (fun (f,g) => Dce.exactFuncEq f g) then src else
+  -- Only materialize identity traces if there is a rewrite to replay.
+  let runtime := fs.take start
+  let identity := runtime.map fun f =>
+    ({steps := Array.replicate f.numOps.toNat .id} : AeGraph.AeFuncTrace)
+  let dst := {src with funcs := (runtime ++ rewritten).toArray}
+  let trace : AeGraph.AeModTrace := {funcs := (identity ++ pairs.map Prod.snd).toArray}
+  if AeGraph.checkAeRewriteStrict src dst trace then dst else src
+
+private theorem aeFrom_eval (start : Nat) (src : SinterModule) (fuel : Nat)
+    (args : List UInt64) (mem : Array ArenaView) :
+    evalModule fuel (aeFrom start src) args mem = evalModule fuel src args mem := by
+  unfold aeFrom
+  split
+  · rfl
+  dsimp only
+  split
+  · rfl
+  split
+  · exact AeGraph.checkAeRewrite_evalModule_sound _ _ _ _ _ _ (by assumption)
+  · rfl
+
+private def checkedMapFrom (start : Nat) (pass : SinterFunc → SinterFunc)
+    (changed : SinterFunc → SinterFunc → Bool) (check : SinterModule → SinterModule → Bool)
+    (m : SinterModule) : SinterModule :=
+  let n := mapFrom start pass m
+  if (m.funcs.toList.zip n.funcs.toList).any (fun (a,b) => changed a b) && check m n then n else m
+
+private theorem checkedMapFrom_eval (start : Nat) (pass : SinterFunc → SinterFunc)
+    (changed : SinterFunc → SinterFunc → Bool) (check : SinterModule → SinterModule → Bool)
+    (m : SinterModule) (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome)
+    (sound : ∀ {n}, check m n = true →
+      ((∃ k, evalModule k m args mem = some o) ↔ (∃ k, evalModule k n args mem = some o))) :
+    (∃ k, evalModule k (checkedMapFrom start pass changed check m) args mem = some o) ↔
+    (∃ k, evalModule k m args mem = some o) := by
+  unfold checkedMapFrom
+  dsimp only
+  split
+  next h => exact (sound (Bool.and_eq_true_iff.mp h).2).symm
+  · rfl
+
+/-- Optimize the user suffix without renumbering or rebuilding the runtime. -/
+def checkedMiddleEndFrom (rtCount : Nat) (src : SinterModule) : SinterModule :=
+  let m := aeFrom rtCount (loopFrom rtCount src)
+  let n := checkedMapFrom rtCount Dce.compact (fun a b => b.numOps < a.numOps) checkDceSound m
+  checkedMapFrom rtCount (fun f => ssaSpillSplit f) (fun a b => !Dce.exactFuncEq a b) checkSsaSplit n
+
+theorem checkedMiddleEndFrom_eval (rtCount : Nat) (src : SinterModule) (args : List UInt64)
+    (mem : Array ArenaView) (o : StepOutcome) :
+    (∃ k, evalModule k (checkedMiddleEndFrom rtCount src) args mem = some o) ↔
+    (∃ k, evalModule k src args mem = some o) := by
+  unfold checkedMiddleEndFrom
+  dsimp only
+  rw [checkedMapFrom_eval _ _ _ _ _ args mem o (fun h => checkSsaSplit_evalModule_sound h args mem o),
+      checkedMapFrom_eval _ _ _ _ _ args mem o (fun h => checkDceSound_evalModule h args mem o)]
+  simp only [aeFrom_eval]
+  exact loopFrom_eval rtCount src args mem o
+
+#trjitt_verify_axioms checkedMiddleEndFrom_eval
+end
+
 /-- Full pipeline: validate all `@[csimp]` theorems in `env`, compile `entryConst` (and its
     reachable computational cone) to pure ANF, replay specialization, unbox, contify and lift monoid workers, then
     insert RC. Return the specialized pure ANF and its RC version. -/
@@ -3428,8 +3552,7 @@ def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool
   let mSsa := lowerAnfToSinterModule rcMod runtimeFuncs (max 512 (2 * fuel)) Scalar.fuse Tmc.eligible
   -- Reserve split names before the first observable execution state.
   let mSsa := if runtimeFuncs.isEmpty then mSsa else
-    { mSsa with funcs := (mSsa.funcs.toList.zipIdx.map fun (f,i) =>
-        if i < runtimeFuncs.size then f else Sinter.Opt.Split.reserve f).toArray }
+    mapFrom runtimeFuncs.size Sinter.Opt.Split.reserve mSsa
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
   ⟨mSsa, machExports, used⟩
 

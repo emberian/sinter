@@ -11,7 +11,7 @@ def abi : WasmModule :=
     funcs := [⟨0,[],[.globalGet 0,.localGet 0,.intBin false .add32,.globalSet 0,.globalGet 0]⟩] }
 
 def oob : WasmModule :=
-  { types := [⟨[],none⟩], funcTypes := [0], memories := [⟨1,none⟩],
+  { types := [⟨[],none⟩], funcTypes := [0], memories := [{min := 1}],
     exports := [⟨"run",0,0⟩,⟨"memory",2,0⟩],
     funcs := [⟨0,[],[.i32Const 65530,.v128Const 1 2,.memStore .v128 .w128 0]⟩] }
 
@@ -25,7 +25,7 @@ def longChain : SinterModule :=
 
 def indirect : WasmModule :=
   { types := [⟨[],some .i64⟩], funcTypes := [0,0],
-    tables := [⟨1,some 1⟩], elems := [⟨0,[1]⟩],
+    tables := [{min := 1, max := some 1}], elems := [⟨0,[1]⟩],
     exports := [⟨"π",0,0⟩,⟨"table",1,0⟩],
     funcs := [⟨0,[],[.i32Const 0,.callIndirect 0]⟩,
               ⟨0,[],[.i64Const 0x8000000000000000]⟩] }

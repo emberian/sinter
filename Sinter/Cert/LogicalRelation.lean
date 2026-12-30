@@ -418,10 +418,22 @@ def Access (W U : World) (s : ExecState) (w : MemWidth) (vid idx : UInt16)
     else if vid = 1 then True
     else ∀ j, j < 2 → U.views[j]? = W.views[j]?
 
+def AtomicAccess (W U : World) (s : ExecState) (vid idx : UInt16)
+    (disp : UInt32) (write : Bool) :=
+  ∃ v, W.views[vid.toNat]? = some v ∧
+    let off := v.maskedOff (ArenaView.atomicIndex (rdReg s.regs idx) disp) 0
+    if vid = 0 then Covers W off 8 ∨ (write = true ∧ Covers U off 8)
+    else if vid = 1 then True
+    else ∀ j, j < 2 → U.views[j]? = W.views[j]?
+
 def Allowed (W U : World) (e : Environment) (s : ExecState) : Prop :=
   match current e s with
   | some (.sliceLoad w _ _ vid idx _ d) => Access W U s w vid idx d false
   | some (.sliceStore w _ vid idx _ _ d) => Access W U s w vid idx d true
+  | some (.atomicLoad64 _ _ _ vid idx _ d) => AtomicAccess W U s vid idx d false
+  | some (.atomicStore64 _ _ vid idx _ _ d) => AtomicAccess W U s vid idx d true
+  | some (.atomicCas64 _ _ _ vid idx _ _ _ d) => AtomicAccess W U s vid idx d true
+  | some (.atomicRmw64 _ _ _ _ vid idx _ _ d) => AtomicAccess W U s vid idx d true
   | some (.atomicOr64 _ vid ..) =>
     (vid = 0 → Covers W 0 8) ∧ (2 ≤ vid.toNat → ∀ j, j < 2 → U.views[j]? = W.views[j]?)
   | _ => True

@@ -114,6 +114,8 @@ def offScan : UInt32 := 168
 def offScanEnd : UInt32 := 176
 def offSweep : UInt32 := 184
 def offFirst : UInt32 := 192
+def offGcSeq : UInt32 := 200
+def offSweepEnd : UInt32 := 232
 
 def offOwned : UInt32 := 256
 def offMarks : UInt32 := 512
@@ -216,6 +218,8 @@ def takeSpanFunc : SinterFunc :=
   buildProc "mach_incin_take_span" 1 do
     let entry ← reserveBlock [.i64]
     let detach ← reserveBlock
+    let tryLock ← reserveBlock
+    let acquireLock ← reserveBlock
     let search ← reserveBlock [.i64]
     let check ← reserveBlock
     let take ← reserveBlock
@@ -229,6 +233,7 @@ def takeSpanFunc : SinterFunc :=
     enterBlock entry
     let bytes := entry.params[0]!
     let z ← constI64 0
+    let busy ← constI64 1
     let limit ← load64 0 z offHeapLimit
     let valid ← alu .and64 (← cmp .ule limit (← viewSize 0)) (← cmp .ule bytes limit)
     let invalid ← alu .or64 (← aluI .and64 bytes 32767) (← cmp .eq bytes z)
@@ -237,7 +242,12 @@ def takeSpanFunc : SinterFunc :=
     enterBlock detach
     obs 157
     let head ← acquire 0 z offFreeSegPool
-    let won ← cas 0 z head z offFreeSegPool
+    -- Wait for concurrent pool holders (`head == 1`); skip straight to bump only when truly empty (`0`).
+    endBrCond (← cmp .eq head z) bump [] tryLock []
+    enterBlock tryLock
+    endBrCond (← cmp .eq head busy) detach [] acquireLock []
+    enterBlock acquireLock
+    let won ← cas 0 z head busy offFreeSegPool
     store64 0 tmp head
     endBrCond (← cmp .eq head won) search [tmp] detach []
     enterBlock search
@@ -289,6 +299,8 @@ open AllocBuildM in
 def poolSpanFunc : SinterFunc :=
   buildProc "mach_incin_pool_span" 1 do
     let entry ← reserveBlock [.i64]
+    let lockPool ← reserveBlock
+    let tryLock ← reserveBlock
     let search ← reserveBlock [.i64,.i64]
     let insert ← reserveBlock
     let left ← reserveBlock
@@ -298,11 +310,19 @@ def poolSpanFunc : SinterFunc :=
     enterBlock entry
     let s := entry.params[0]!
     let z ← constI64 0
+    let busy ← constI64 1
     store64 0 s z offShift
     store64 0 s z offSummary
     let tmp ← aluI .add64 (← localRow z) offDetached
-    store64 0 tmp (← fetch .xchg64 0 z z offFreeSegPool)
-    endBr search [tmp,z]
+    endBr lockPool []
+    enterBlock lockPool
+    obs 159
+    let head ← acquire 0 z offFreeSegPool
+    endBrCond (← cmp .eq head busy) lockPool [] tryLock []
+    enterBlock tryLock
+    let won ← cas 0 z head busy offFreeSegPool
+    store64 0 tmp head
+    endBrCond (← cmp .eq head won) search [tmp,z] lockPool []
     enterBlock search
     obs 131
     let link := search.params[0]!
@@ -333,33 +353,17 @@ def poolSpanFunc : SinterFunc :=
     endRet (← callI64 procReturnPoolIdx [tmp])
 
 open AllocBuildM in
-/-- Return a detached extent chain with one release CAS. A concurrent
-    push can concatenate sorted runs. First-fit scans the entire chain.
-    No thread dereferences the observed shared head before detaching. -/
+/-- Release the exclusive extent-pool lock by publishing the address-sorted
+    head back to `offFreeSegPool` in $O(1)$ with release semantics. -/
 def returnPoolFunc : SinterFunc :=
   buildProc "mach_incin_return_pool" 1 do
     let entry ← reserveBlock [.i64]
-    let loop ← reserveBlock [.i64]
-    let push ← reserveBlock
-    let done ← reserveBlock
     enterBlock entry
     let tmp := entry.params[0]!
     let z ← constI64 0
     let first ← load64 0 tmp
     store64 0 tmp z
-    endBrCond first loop [first] done []
-    enterBlock loop
-    obs 159
-    let tail := loop.params[0]!
-    let next ← load64 0 tail offNext
-    endBrCond next loop [next] push []
-    enterBlock push
-    obs 160
-    let head ← acquire 0 z offFreeSegPool
-    store64 0 tail head offNext
-    let old ← cas 0 z head first offFreeSegPool
-    endBrCond (← cmp .eq old head) done [] push []
-    enterBlock done
+    publishWord 0 z first offFreeSegPool
     endRet z
 
 open AllocBuildM in
@@ -1084,6 +1088,7 @@ def sweepSegmentFunc : SinterFunc :=
     let link ← reserveBlock
     let empty ← reserveBlock
     let search ← reserveBlock [.i64]
+    let checkNext ← reserveBlock
     let unlink ← reserveBlock
     let pool ← reserveBlock
     let done ← reserveBlock
@@ -1132,7 +1137,9 @@ def sweepSegmentFunc : SinterFunc :=
     obs 133
     let atLink := search.params[0]!
     let cur ← load64 0 atLink
-    endBrCond (← cmp .eq cur seg) unlink [] search [← aluI .add64 cur offNext]
+    endBrCond (← cmp .eq cur seg) unlink [] checkNext []
+    enterBlock checkNext
+    endBrCond cur search [← aluI .add64 cur offNext] pool []
     enterBlock unlink
     store64 0 atLink (← load64 0 seg offNext)
     endBr pool []
@@ -1522,13 +1529,16 @@ def handshakeTickFunc : SinterFunc :=
     let two ← constI64 2
     let three ← constI64 3
     let four ← constI64 4
+    let s1 ← acquire 0 z offGcSeq
     let epoch ← acquire 0 z offEpoch
     let phase ← acquire 0 z offGcPhase
+    let s2 ← acquire 0 z offGcSeq
+    let stable ← alu .and64 (← cmp .eq (← aluI .and64 s1 1) z) (← cmp .eq s1 s2)
     let base ← row id
     let leader ← cmp .eq id z
     let valid ← alu .and64 (← cmp .ult id count) (← cmp .ule count (← constI64 64))
     let current ← cmp .eq epoch entry.params[2]!
-    endBrCond (← alu .and64 valid current) dispatch [] done []
+    endBrCond (← alu .and64 stable (← alu .and64 valid current)) dispatch [] done []
     enterBlock dispatch
     endBrCond phase active [] start []
     enterBlock start
@@ -1592,16 +1602,20 @@ def handshakeTickFunc : SinterFunc :=
     endBrCond (← cmp .ult n count) finalLogs [n] cut []
     enterBlock cut
     store64 0 z (← load64 0 z offFirst) offSweep
+    store64 0 z (← acquire 0 z offBumpPtr) offSweepEnd
     endBrCond (← load64 0 z offGray) transition [three] transition [four]
     enterBlock coordinator
     endBrCond leader sweep [] done []
     enterBlock sweep
     let s ← load64 0 z offSweep
-    let more ← alu .and64 (← cmp .ne s z) (← cmp .ult s (← acquire 0 z offBumpPtr))
+    let savedEnd ← load64 0 z offSweepEnd
+    let sweepEnd ← sel savedEnd savedEnd (← acquire 0 z offBumpPtr)
+    let more ← alu .and64 (← cmp .ne s z) (← cmp .ult s sweepEnd)
     endBrCond more segment [] finish []
     enterBlock segment
-    store64 0 z (← alu .add64 s (← load64 0 s offSpan)) offSweep
-    endBrCond (← load64 0 s offShift) reclaim [] done []
+    let span ← load64 0 s offSpan
+    store64 0 z (← alu .add64 s span) offSweep
+    endBrCond (← alu .and64 (← cmp .ne span z) (← cmp .ne (← load64 0 s offShift) z)) reclaim [] done []
     enterBlock reclaim
     let _ ← callI64 procSweepSegmentIdx [s]
     endBr done []
@@ -1609,10 +1623,13 @@ def handshakeTickFunc : SinterFunc :=
     endBr transition [z]
     enterBlock transition
     let next := transition.params[0]!
+    let seq ← acquire 0 z offGcSeq
+    publishWord 0 z (← aluI .add64 seq 1) offGcSeq
     publishWord 0 z count offParticipants
     publishWord 0 z z offAck
     publishWord 0 z next offGcPhase
     publishWord 0 z (← aluI .add64 epoch 1) offEpoch
+    publishWord 0 z (← aluI .add64 seq 2) offGcSeq
     endRet next
     enterBlock done
     endRet phase

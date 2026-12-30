@@ -63,6 +63,7 @@ EXTRA_INIT = {
     "slop_list_concat": ("Core", "Data/List/Basic"),
     "slop_multi_pass_list": ("Core", "Data/List/Basic"),
     "slop_option_chain": ("Data/Option/Basic",),
+    "typed_frontend": ("Data/Ord/Basic",),
 }
 
 

@@ -50,6 +50,17 @@ Linux syscall behavior. The linked numeric runtime promotes large `Nat`
 and `Int` values to reference-counted, copy-on-write limb buffers. Rebuild
 libraries and their callers together after the numeric ABI change.
 
+### Runtime exports
+
+For Lean input, `sinterc` keeps every user procedure and follows direct calls
+and tail calls into the runtime. Libraries also export `mach_alloc_obj`,
+`mach_dup_val`, `mach_drop_lazy` and `mach_drain_drops` for host ownership
+operations. Other runtime symbols are exported only if linked. Pass
+`--full-runtime` if your host looks up additional helpers by name, for example
+to construct packed bytes or call numeric primitives directly. Executables
+automatically keep the helpers needed by the launcher. Procedure indices in
+profile maps and observation tables refer to the linked module.
+
 ### Build libraries by default
 
 The `:sinter` package facet also builds the project's Lean libraries.

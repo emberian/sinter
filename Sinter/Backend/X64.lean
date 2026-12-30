@@ -1555,9 +1555,8 @@ private def emitWith (heap : Bool) (m : SinterModule) := do
 
 /-- Replace only the freestanding process stub. Ordinary and heap emission
     never install a native binding. -/
-def emitProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true) (port : List UInt8) :
-    Option (ByteArray × X64ModWitness) := do
-  let i := Perceus.runtimeProcessIdx.toNat
+def emitProcessX64 (m : SinterModule) (_wf : checkModuleWf m = true) (port : List UInt8)
+    (i : Nat := Perceus.runtimeProcessIdx.toNat) : Option (ByteArray × X64ModWitness) := do
   let f ← m.funcs[i]?
   guard (f.name == "mach_process" && f.arity == 3 && !port.isEmpty)
   emitDecoded false m (← m.funcs.mapM decodeNative) (some (i, port.encode Encoding.one))

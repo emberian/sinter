@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
+import Sinter.Opt.PruneRuntime
 
 namespace Sinter.Frontend
 open Sinter.Perceus
@@ -450,5 +451,50 @@ theorem tooth_u32_div_mod_keeps_tagged_layout :
 #trjitt_verify_axioms tooth_wide_containers_and_closures_preserve_bit63
 #trjitt_verify_axioms tooth_u32_div_mod_keeps_tagged_layout
 end ScalarSignature
+
+namespace PruneChecks
+open Sinter.Ir Sinter.Opt
+
+private def call (id : UInt16) :=
+  SinterFunc.ofSlots "caller" 1 .i64 #[.i64,.tok,.i64,.tok]
+    #[⟨0,3,0,1,1⟩] #[.call .i64 2 3 id 0 1 1, .observePt 12 3, .ret .i64 2 3] #[0]
+
+private def tail (id : UInt16) :=
+  SinterFunc.ofSlots "tail" 1 .i64 #[.i64,.tok]
+    #[⟨0,1,0,1,1⟩] #[.tailCall id 0 1 1] #[0]
+
+-- Dead rows 0 and 2 surround the transitive target. A second export
+-- reaches a recursive SCC outside the primary entry's call graph.
+private def source : SinterModule :=
+  { funcs := #[tail 0, sampleFinalizeFunc, tail 2, tail 1, tail 4, call 3, tail 4], entryFunc := 5 }
+
+private def exercise : Bool := Id.run do
+  let some p := pruneUnreachableRuntime 5 [] source | return false
+  let some (.returned v _ [snap]) := (evalModule 10 p.ir [7] #[]).map p.restore | return false
+  let wrong := {p with ir := {p.ir with funcs := p.ir.funcs.set! 3 (call 2)}}
+  return p.oldIds == #[1,3,4,5,6] && p.rtCount == 3 && p.ir.entryFunc == 3 &&
+    p.relocate? 6 == some 4 && (p.relocate? 2).isNone && v == 1007 && snap.funcId == 5 &&
+    !RuntimeSlice.check source wrong && !RuntimeSlice.check source {p with oldIds := #[2,3,4,5,6]} &&
+    (pruneUnreachableRuntime 5 [2] source).any (fun q => q.relocate? 2 == some 1) &&
+    (pruneUnreachableRuntime 5 [7] source).isNone &&
+    (pruneUnreachableRuntime 0 [] {funcs := #[tail 1], entryFunc := 0}).isNone
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 1200000 in
+theorem tooth_prune_calls : exercise = true := by decide +kernel
+
+#trjitt_verify_axioms tooth_prune_calls
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 1200000 in
+/-- Both copies have the same dead chain. Only the user copy may shrink. -/
+theorem tooth_runtime_prefix :
+    let f := SinterFunc.ofSlots "dead" 1 .i64 #[.i64,.tok,.i64,.i64]
+      #[⟨0,3,0,1,1⟩] #[.const64 .i64 2 7, .alu .mul64 3 0 2, .ret .i64 0 1] #[0]
+    let m := checkedMiddleEndFrom 1 {funcs := #[f,f], entryFunc := 1}
+    Dce.exactFuncEq f m.funcs[0]! && m.funcs[1]!.numOps == 1 := by decide +kernel
+
+#trjitt_verify_axioms tooth_runtime_prefix
+end PruneChecks
 
 end Sinter.Frontend

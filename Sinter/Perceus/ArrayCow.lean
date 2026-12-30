@@ -146,4 +146,62 @@ theorem tooth_array_replicate_and_bounds :
 
 #trjitt_verify_axioms array_replicate_drop_witness
 #trjitt_verify_axioms tooth_array_replicate_and_bounds
+
+namespace JoinCow
+
+/-- The array is a capture, not a parameter. It must reach the jump,
+    and it can be consumed once the continuation starts. -/
+private def joinUpdate (rhs : AnfRhs) : AnfExp :=
+  .jp 7 [] (.letVal 2 rhs (.ret (.var 2))) (.jmp 7 [])
+
+private def compiled (e : AnfExp) : AnfExp :=
+  (perceusElabExp 32 [] [0] 8 e true).1
+
+private def run (rc : Nat) (xs : List RcVal) (e : AnfExp) :=
+  evalRcExp 32 [] {cells := #[.live rc (.array xs)]} {owned := [(0,.ptr 0)]} [] (compiled e)
+
+set_option maxRecDepth 8192 in
+/-- All element lists, including pointer slots. On a unique input the
+    compiled join changes neither the address nor any existing slot. -/
+theorem push_unique (xs : List RcVal) (x : UInt64) :
+    run 1 xs (joinUpdate (.arrayPushCow 0 (.scalar x))) =
+      .ok (.ptr 0, {cells := #[.live 1 (.array (xs ++ [.scalar x]))], reuseHits := 1}) := by
+  rfl
+
+set_option maxRecDepth 8192 in
+/-- A real second owner still forces a fresh cell with the old value
+    preserved, for both the push and the swap used by the heap loops. -/
+theorem preserve_snapshot (a b x : UInt64) :
+    let xs := [RcVal.scalar a, .scalar b]
+    run 2 xs (joinUpdate (.arrayPushCow 0 (.scalar x))) =
+      .ok (.ptr 1, {cells := #[.live 1 (.array xs), .live 1 (.array (xs ++ [.scalar x]))],
+                    freshAllocs := 1}) ∧
+    run 2 xs (joinUpdate testSwap) =
+      .ok (.ptr 1, {cells := #[.live 1 (.array xs), .live 1 (.array [.scalar b,.scalar a])],
+                    freshAllocs := 1}) := by
+  exact ⟨rfl, rfl⟩
+
+/-- #tooth. The update's result is discarded. A jump via an inner join
+    must still see the original capture. Removing the back-edge retain
+    would either mutate the return value or lose the owner. -/
+private def loop (jump : AnfExp) : AnfExp :=
+  .jp 7 [1] (.ifScalar (.var 1)
+    (.letVal 2 testPush jump) (.ret (.var 0))) (.jmp 7 [.scalar 1])
+
+private def original (jump : AnfExp) : Bool :=
+  match run 1 [.scalar 4] (loop jump) with
+  | .ok (.ptr 0,h) => h.cells.toList == [cell [4],.free]
+  | _ => false
+
+set_option maxRecDepth 8192 in
+theorem tooth_reenter :
+    let j := AnfExp.jmp 7 [.scalar 0]
+    original j = true ∧ original (.jp 8 [] j (.jmp 8 [])) = true := by
+  decide +kernel
+
+#trjitt_verify_axioms push_unique
+#trjitt_verify_axioms preserve_snapshot
+#trjitt_verify_axioms tooth_reenter
+
+end JoinCow
 end Sinter.Perceus

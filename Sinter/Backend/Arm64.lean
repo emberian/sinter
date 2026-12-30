@@ -803,8 +803,9 @@ private def atomicAddress (p : AllocPlan) (v i : UInt16) (d : UInt32) : Encoding
   emitSliceAddress p v i d ++ encMovImm64 x14 0xfffffffffffffff8 ++
     Encoding.word (encAndReg true x13 x13 x14) ++ Encoding.word (encAddReg true x13 x15 x13)
 
--- x13 address, x0 old, x14 operand, x15 expected/new. IP0 is free
--- between calls and must be distinct from both data and address.
+-- x13 address, x0 old, x14 operand, x15 expected/new. IP1 (x17) is free
+-- between calls (x16 = heapBase in heap mode, x18 reserved on Darwin)
+-- and must be distinct from both data and address.
 def exclusiveLoad (o : MemOrder) : UInt32 :=
   match o with
   | .acquire | .acqRel | .seqCst => 0xc85ffda0
@@ -812,8 +813,8 @@ def exclusiveLoad (o : MemOrder) : UInt32 :=
 
 def exclusiveStore (o : MemOrder) (rt : AReg) : UInt32 :=
   let base : UInt32 := match o with
-    | .release | .acqRel | .seqCst => 0xc810fda0
-    | _ => 0xc8107da0
+    | .release | .acqRel | .seqCst => 0xc811fda0
+    | _ => 0xc8117da0
   base ||| rField rt
 
 def rmwWord : AtomicRmwOp → UInt32
@@ -1040,13 +1041,13 @@ def emitBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : Alloc
     some (atomicAddress plan vid i d ++ loadVRegInto plan x x15 ++ loadVRegInto plan y x14 ++
       Encoding.word (exclusiveLoad o) ++ Encoding.word (encCmpReg true x0 x15) ++
       Encoding.word 0x54000061 ++ -- b.ne +12, clear reservation on mismatch
-      Encoding.word (exclusiveStore o x14) ++ Encoding.word 0x35ffff90 ++ -- cbnz w16, -16
+      Encoding.word (exclusiveStore o x14) ++ Encoding.word 0x35ffff91 ++ -- cbnz w17, -16
       Encoding.word 0xd5033f5f ++ storeFromIntoVReg plan x0 dst)
   | .atomicRmw64 op dst _ o vid i x _ d =>
     if vid >= 1024 then none else
     some (atomicAddress plan vid i d ++ loadVRegInto plan x x14 ++
       Encoding.word (exclusiveLoad o) ++ Encoding.word (rmwWord op) ++
-      Encoding.word (exclusiveStore o x15) ++ Encoding.word 0x35ffffb0 ++ -- cbnz w16, -12
+      Encoding.word (exclusiveStore o x15) ++ Encoding.word 0x35ffffb1 ++ -- cbnz w17, -12
       storeFromIntoVReg plan x0 dst)
   | .atomicFence .. => some (Encoding.word 0xd5033bbf)
   | .atomicOr64 _ vid val _ =>

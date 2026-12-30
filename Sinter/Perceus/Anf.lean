@@ -1419,6 +1419,62 @@ private def jumpAltFacts (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) :
     jumpFacts ds j (vs.filter fun x => !xs.contains x) b ++ jumpAltFacts ds j vs rest
 end
 
+mutual
+/-- A lexical jump includes one inside a nested join, unless the nested
+    declaration binds the target itself. Ignore value arguments here. -/
+private def jumpsTo (j : Nat) : AnfExp → Bool
+  | .jmp k _ => k == j
+  | .letVal _ _ b | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => jumpsTo j b
+  | .cases _ as d => armsJumpTo j as || (match d with | some b => jumpsTo j b | none => false)
+  | .ifScalar _ t f => jumpsTo j t || jumpsTo j f
+  | .jp k _ jb b => k != j && (jumpsTo j jb || jumpsTo j b)
+  | .ret _ | .tailCall .. => false
+
+private def armsJumpTo (j : Nat) : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => jumpsTo j b || armsJumpTo j as
+end
+
+private theorem anyJump_append (xs ys : List (List Bool)) :
+    (!(xs ++ ys).isEmpty) = (!xs.isEmpty || !ys.isEmpty) := by
+  cases xs <;> rfl
+
+mutual
+/-- The cheap test sees exactly the edges collected for the scalar fixed
+    point, independently of all representation facts and argument counts. -/
+private theorem jumpsTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (e : AnfExp) :
+    jumpsTo j e = !(jumpFacts ds j vs e).isEmpty := by
+  cases e with
+  | ret | tailCall => rfl
+  | jmp k args => by_cases h : k = j <;> simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h]
+  | letVal x r b => exact jumpsTo_eq ds j (bindFact vs x (rcFreeRhs ds vs r)) b
+  | dup _ b | drop _ b | dropReuse _ b => exact jumpsTo_eq ds j vs b
+  | reset r _ _ xs b => exact jumpsTo_eq ds j (vs.filter fun x => x != r && !xs.contains x) b
+  | ifScalar _ t f =>
+    simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, jumpsTo_eq ds j vs t, jumpsTo_eq ds j vs f]
+  | cases _ as d =>
+    cases d with
+    | none => simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, armsJumpTo_eq ds j vs as]
+    | some b => simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, armsJumpTo_eq ds j vs as, jumpsTo_eq ds j vs b]
+  | jp k ps jb b =>
+    by_cases h : k = j
+    · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h]
+    · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h, jumpsTo_eq ds j (vs.filter fun x => !ps.contains x) jb,
+        jumpsTo_eq ds j vs b]
+
+private theorem armsJumpTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (as : List AnfAlt) :
+    armsJumpTo j as = !(jumpAltFacts ds j vs as).isEmpty := by
+  cases as with
+  | nil => rfl
+  | cons a rest =>
+    cases a with
+    | mk _ _ xs b =>
+      simp [armsJumpTo, jumpAltFacts, anyJump_append, jumpsTo_eq ds j (vs.filter fun x => !xs.contains x) b,
+        armsJumpTo_eq ds j vs rest]
+end
+
+#trjitt_verify_axioms jumpsTo_eq
+
 def scalarEdges (ps : List AnfVar) (edges : List (List Bool)) (x : AnfVar) : Bool :=
   edges.all fun edge => edge.length == ps.length && edge[ps.idxOf x]?.getD false
 
@@ -1675,7 +1731,12 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
       let jpOwned := params ++ jpCap
       let jpScalars := joinScalars decls knownScalars jpId params jpBody body ++
         knownScalars.filter (fun v => !params.contains v)
-      let (jpBody', fresh1) := perceusElabExpWith eraseScalarRc fuel decls jps' jpScalars jpOwned freshId jpBody
+      -- The jump site transfers the captures into jpOwned. Once inside
+      -- the join, keep them reserved for this target only if it can be
+      -- re-entered. Otherwise the last use can consume an array or reset
+      -- a record without a spurious retain. Outer targets stay live.
+      let back := if jpCap.isEmpty || jumpsTo jpId jpBody then jps' else jps
+      let (jpBody', fresh1) := perceusElabExpWith eraseScalarRc fuel decls back jpScalars jpOwned freshId jpBody
       let (body', fresh2) := perceusElabExpWith eraseScalarRc fuel decls jps' knownScalars ownedVars fresh1 body
       (.jp jpId params jpBody' body', fresh2)
     | .dup v body =>
@@ -2364,11 +2425,17 @@ private def loadFieldsWithOrig (sr : VReg) (vars : List AnfVar) (body : AnfExp) 
 private def loadFields (sr : VReg) (vars : List AnfVar) (body : AnfExp) : LowerM (List VReg) := do
   return (← loadFieldsWithOrig sr vars body).1
 
+private def emitLocalRow (zero : VReg) : LowerM VReg := do
+  let domWord ← freshVReg .i64
+  emitSlot (.sliceLoad .w64 true domWord 1 zero (← get).liveTok 0)
+  aluImm .shl64 (← aluImm .and64 domWord 63) 8
+
 /-- A unique parent gives the extracted fields its own references. Only a
     shared parent needs new references for the fields. -/
 private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   let hdr ← emitHeapLoad sr 0
   let zero ← emitConst 0
+  let localRow ← if (← get).baseFuncs ≤ runtimeTransferIdx.toNat then pure zero else emitLocalRow zero
   let one ← emitConst 1
   let unique ← reserve
   let pending ← reserve
@@ -2377,7 +2444,7 @@ private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   let done ← reserve true
   branch (← cmp .eq hdr one true) unique pending
   enter pending
-  let work ← emitHeapLoad zero 16
+  let work ← emitHeapLoad localRow 16
   branch (← alu .and64 (← cmp .ugt hdr one true) (← cmp .ne work zero)) drain shared
   enter drain
   let _ ← emitCallSlot runtimeDrainDropsIdx [← emitConst 64]
@@ -2386,7 +2453,7 @@ private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   -- The linear token owns the detached shell. As for a consumed
   -- unique closure, freeShell accepts RC=1. Keep the header intact so
   -- a same-layout reuse needs no RC round trip.
-  incrementCounter zero 32
+  incrementCounter localRow 32
   jump done [sr]
   enter shared
   fields.forM emitDup
@@ -2464,14 +2531,16 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   if n == 0 || n > 8 || raw > n || (← get).baseFuncs ≤ runtimeTransferIdx.toNat then
     return ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
   let z ← emitConst 0
-  let head ← emitConst (48 + 8 * n.log2).toUInt64
-  let head ← if n < 4 then do
+  let localRow ← emitLocalRow z
+  let headOff ← emitConst (48 + 8 * n.log2).toUInt64
+  let headOff ← if n < 4 then do
       let small ← cmp .ult (← emitHeapLoad z 8) (← emitConst 65536)
       let pooled ← emitConst 64
       let r ← freshVReg
-      emitSlot (.select .i64 r small pooled head)
+      emitSlot (.select .i64 r small pooled headOff)
       pure r
-    else pure head
+    else pure headOff
+  let head ← alu .add64 localRow headOff
   let seg ← emitHeapLoad head 0
   let inspect ← reserve
   let pop ← reserve
@@ -2499,7 +2568,7 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   emitHeapStore head (← emitHeapLoad seg 824) 0
   jump install
   enter install
-  incrementCounter z 24
+  incrementCounter localRow 24
   emitHeapStore ptr (← emitConst (packSplitObjHdr 1 tag (n - raw).toUInt8 raw.toUInt8)) 0
   jump done [ptr]
   enter slow

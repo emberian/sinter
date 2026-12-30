@@ -26,7 +26,8 @@ def mapInput (rc : UInt32 := 1) : Array ArenaView :=
   let bs : List UInt8 :=
     [152,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0] ++ List.replicate 112 0 ++
     [rc.toUInt8,0,0,0,1,0,1,1, 1,0,0,0,0,0,0,0, 128,0,0,0,0,0,0,0] ++ List.replicate 120 0
-  #[{ basePtr := 0x100000, maskPow2Minus1 := 255, byteLen := 256, bytes := ByteArray.mk { toList := bs } }]
+  #[{ basePtr := 0x100000, maskPow2Minus1 := 255, byteLen := 256, bytes := ByteArray.mk { toList := bs } },
+    { basePtr := 0x200000, maskPow2Minus1 := 31, byteLen := 64, bytes := ByteArray.mk { toList := List.replicate 64 0 } }]
 
 /-- Check every small step, including steps between observation points.
     An exhausted run, trap, or transient call frame fails the check. -/

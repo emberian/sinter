@@ -72,6 +72,8 @@ private def usageText : String :=
   "    Matrix entries update in place. Both bodies fall through.\n" ++
   "  sinterc inspect-olean <in.olean>\n\n" ++
   "  --target host|x86_64|arm64|all selects native outputs (default all).\n" ++
+  "  --full-runtime retains all runtime exports for Lean libraries and executables.\n" ++
+  "  By default libraries retain allocation, dup, drop, drain and reachable helpers.\n" ++
   "  --fast skips independent native certificate replay for ordinary SSA.\n" ++
   "  --verified takes one scalar entry and exports sinter_entry(views, tagged_args...).\n" ++
   "  It emits standalone libraries without a runtime. Unsupported forms are refused.\n" ++
@@ -114,6 +116,7 @@ private structure CliOpts where
   allowPartial : Bool := false
   pluginMode : Bool := false
   noRuntime  : Bool := false
+  fullRuntime : Bool := false
   trustedHeap : Bool := false
   autoEntries : Bool := false
   fuel       : Nat := 512
@@ -148,6 +151,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest { opts with pluginMode := true }
   | "--trusted-heap" :: rest, opts =>
     parseArgs rest { opts with trustedHeap := true }
+  | "--full-runtime" :: rest, opts =>
+    parseArgs rest { opts with fullRuntime := true }
   | "--no-runtime" :: rest, opts =>
     parseArgs rest { opts with noRuntime := true }
   | "--fuel" :: fStr :: rest, opts =>
@@ -454,6 +459,24 @@ private def discoverModuleEntries (m : DecodedOleanModule) (forExe : Bool) : Lis
         if isAutoExportableName nm && !returnsSort ty then some nm else none
       | _ => none
 
+/-- Calls made by the host or the handwritten launch stub have no SSA edges. -/
+private def launchRoots : List UInt16 :=
+  [procDropLazyIdx, procDrainDropsIdx, Sinter.Perceus.NumLayout.index .add,
+    Sinter.Perceus.NumLayout.index .mul]
+
+private def runtimeRoots (opts : CliOpts) : List Nat :=
+  if opts.fullRuntime then List.range runtimeFuncs.size
+  else if opts.exe then launchRoots.map UInt16.toNat
+  else [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
+
+/-- Keep the existing symbols for all retained runtime procedures. User
+    exports must survive, in order, including aliases of the same function. -/
+private def linkedExports (p : Sinter.Opt.RuntimeSlice) (users : List (String × Nat)) :
+    Option (List (String × Nat)) := do
+  let relocate := fun (sym,i) => (p.relocate? i).map (sym,·)
+  let exports ← users.mapM relocate
+  return runtimeExports.filterMap relocate ++ exports
+
 /-- Compile the process entry with owned formals. In particular, argv
     transfers to main even if it only inspects the first element. Do not
     apply pure-only transforms or replay a native or ELF translation. -/
@@ -463,27 +486,32 @@ private def emitProcess (anf : Sinter.Perceus.AnfModule) (exports : List (String
   let some path := opts.output | return 2
   let [(_,idx)] := exports | return 2
   let rc := Sinter.Perceus.perceusCompileModule anf (eraseScalarRc := true)
-  let mod := Sinter.Perceus.Tmc.lower rc processRuntime
-  let entry := idx + processRuntime.size
+  let raw := Sinter.Perceus.Tmc.lower rc processRuntime
+  let extra := [Sinter.Perceus.runtimeProcessIdx, Sinter.Perceus.ArrayLayout.alloc,
+    Sinter.Perceus.ArrayLayout.prepare, procAllocIdx]
+  let roots := extra.map UInt16.toNat ++ runtimeRoots opts
+  let some p := Sinter.Opt.pruneUnreachableRuntime processRuntime.size roots raw | do
+    IO.eprintln "sinterc: failed to link process runtime"
+    return 1
+  let some [port,arrayAlloc,arrayPrepare,alloc,drop,drain,add,mul] :=
+      (extra ++ launchRoots).mapM (fun i => p.relocate? i.toNat) | return 1
+  let mod := p.ir
+  let some entry := p.relocate? (idx + processRuntime.size) | return 1
   unless mod.funcs[entry]?.any (·.arity.toNat == arity) do
     IO.eprintln "sinterc: process entry arity changed during erasure"
     return 1
   let .isTrue wf := (inferInstance : Decidable (checkModuleWf mod = true)) | do
     IO.eprintln "sinterc: ill-formed process SSA"
     return 1
-  let some (code,layout) := X64.emitProcessX64 mod wf Sinter.Object.LinuxPort.text | do
+  let some (code,layout) := X64.emitProcessX64 mod wf Sinter.Object.LinuxPort.text port | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
-  let pc := fun (i : UInt16) => layout.funcs[i.toNat]!.entryOff
+  let pc := fun (i : Nat) => layout.funcs[i]!.entryOff
   let process : ProcessLayout := {
-    port := pc Sinter.Perceus.runtimeProcessIdx
-    arrayAlloc := pc Sinter.Perceus.ArrayLayout.alloc
-    arrayPrepare := pc Sinter.Perceus.ArrayLayout.prepare
-    alloc := pc Sinter.Perceus.runtimeAllocIdx }
+    port := pc port, arrayAlloc := pc arrayAlloc, arrayPrepare := pc arrayPrepare, alloc := pc alloc }
   let cfg : Launch := {
-    arity, output, process := some process, entry := layout.funcs[entry]!.entryOff
-    drop := pc Sinter.Perceus.runtimeDropIdx, drain := pc Sinter.Perceus.runtimeDrainDropsIdx
-    add := pc (Sinter.Perceus.NumLayout.index .add), mul := pc (Sinter.Perceus.NumLayout.index .mul) }
+    arity, output, process := some process, entry := pc entry
+    drop := pc drop, drain := pc drain, add := pc add, mul := pc mul }
   let some img := writeStandaloneElf64Exe cfg code | do
     IO.eprintln "sinterc: invalid process layout"
     return 1
@@ -587,16 +615,18 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         IO.eprintln s!"sinterc: compilation failed: {reprStr err}"
         return 1
       | .ok artifact =>
-        let mod := checkedMiddleEnd artifact.ssa
-        let kernelExports := artifact.exports
-        let rtExports : List (String × Nat) :=
-          if opts.noRuntime then []
-          else Sinter.Runtime.runtimeExports
+        let some linked := (Sinter.Opt.pruneUnreachableRuntime runtimeFuncs.size (runtimeRoots opts)
+            artifact.ssa).attach | IO.eprintln "sinterc: failed to link trusted runtime"; return 1
+        let p := linked.val
+        let some exports := linkedExports p artifact.exports
+            | IO.eprintln "sinterc: missing user export after linking"; return 1
+        let mod := checkedMiddleEndFrom p.rtCount p.ir
         let origin : Sinter.Perceus.HeapProgram := ⟨mod, .executable
           (env := env) (specs := entrySpecs) (fuel := opts.fuel)
           (allowPartial := opts.allowPartial) (ops := ops) (a := artifact)
-          (by simpa only [rt, hr, Bool.false_eq_true, ↓reduceIte] using compiled)⟩
-        let rc ← emitNativeModule (.inr origin) (rtExports ++ kernelExports) opts.outDir opts.libStem opts
+          (by simpa only [rt, hr, Bool.false_eq_true, ↓reduceIte] using compiled)
+          linked.property⟩
+        let rc ← emitNativeModule (.inr origin) exports opts.outDir opts.libStem opts
         if rc == 0 then
           let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}"
           unless opts.exe do IO.FS.writeFile s!"{opts.outDir}/lib{opts.libStem}.metadata" (tagLine ++ "\n")
@@ -628,20 +658,25 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let optimized ← phaseTime opts "Specialize+Unbox" erased
       let artifact := lowerEntries opt exports used rt opts.fuel
       let lowered ← phaseTime opts "Perceus+Lower" optimized
-      let mod := checkedMiddleEnd artifact.ssa
-      let checked ← phaseTime opts "AeGraph" lowered
-      let kernelExports := artifact.exports
-      let rtExports : List (String × Nat) :=
-        if opts.noRuntime then []
-        else Sinter.Runtime.runtimeExports
+      let (raw,rtCount,exports) ← if opts.noRuntime then
+          pure (artifact.ssa,0,artifact.exports)
+        else do
+          let some p := Sinter.Opt.pruneUnreachableRuntime rt.size (runtimeRoots opts) artifact.ssa
+            | IO.eprintln "sinterc: failed to link runtime"; return 1
+          let some exports := linkedExports p artifact.exports
+            | IO.eprintln "sinterc: missing user export after linking"; return 1
+          pure (p.ir,p.rtCount,exports)
+      let linked ← phaseTime opts "linkRuntime" lowered
+      let mod := checkedMiddleEndFrom rtCount raw
+      let checked ← phaseTime opts "AeGraph" linked
       if opts.wasm then
         unless checkModuleWf mod do
           IO.eprintln "sinterc: ill-formed SSA after lowering"
           return 1
-        let rc ← writeWasm opts (WasmEmit.emitWasmModule mod (rtExports ++ kernelExports))
+        let rc ← writeWasm opts (WasmEmit.emitWasmModule mod exports)
         if rc == 0 then IO.println s!"containsPartialDefs={artifact.containsPartialDefs}"
         return rc
-      let rc ← emitNativeModule (.inl mod) (rtExports ++ kernelExports) opts.outDir opts.libStem opts
+      let rc ← emitNativeModule (.inl mod) exports opts.outDir opts.libStem opts
       let _ ← phaseTime opts "RegAlloc+Emit" checked
       if rc == 0 then
         let tagLine := s!"containsPartialDefs={artifact.containsPartialDefs}" ++
@@ -702,6 +737,10 @@ def runCli (args : List String) : IO UInt32 := do
       return 2
     if opts.fast && (opts.verified || opts.pluginMode || opts.trustedHeap) then
       IO.eprintln "sinterc: --fast is incompatible with --verified, --plugin and --trusted-heap"
+      return 2
+    if opts.fullRuntime && (opts.noRuntime || opts.pluginMode || opts.verified ||
+        (opts.mode != "compile-olean" && opts.mode != "compile-machkenv")) then
+      IO.eprintln "sinterc: --full-runtime requires Lean compilation with the runtime"
       return 2
     if opts.exe && opts.target == some .arm64 then
       IO.eprintln "sinterc: --exe requires the x86_64 target"

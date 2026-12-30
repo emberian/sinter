@@ -26,6 +26,88 @@ private def follows (aliases : List AnfVar) : AnfExp → Bool
 
 def mutates (dst : AnfVar) (e : AnfExp) : Bool := follows [dst] e
 
+private def fieldRhs (obj slot saved : Nat) : AnfRhs → AnfRhs
+  | r@(.projField p i) => if p == obj && i == slot then .atom (.var saved) else r
+  | r => r
+
+/-- Replace repeated reads of the same immutable field by the dominating
+    projection. Stop at a rebinding of either name or a control split. -/
+private def reuseField (obj slot saved : Nat) : AnfExp → AnfExp
+  | .letVal v rhs b =>
+    .letVal v (fieldRhs obj slot saved rhs)
+      (if v == obj || v == saved then b else reuseField obj slot saved b)
+  | e => e
+
+/-- Both branches open the record, but a later read of a sibling field
+    can keep the entire parent shared across the update. Capture the
+    previously read field instead, only if this removes the record from
+    the continuation altogether. This runs before ownership inference. -/
+def shareJoinField (obj slot saved : Nat) : AnfExp → AnfExp
+  | .letVal v r b =>
+    .letVal v r (if v == obj || v == saved then b else shareJoinField obj slot saved b)
+  | e@(.jp j ps jb b@(.ifScalar _ (.cases p _ _) (.cases q _ _))) =>
+    if p != obj || q != obj || ps.contains obj || ps.contains saved then e else
+    let rest := reuseField obj slot saved jb
+    if expMentionsVar obj rest then e else .jp j ps rest b
+  | e => e
+
+private theorem field_rhs (ds : List AnfFunDecl) (env : PureEnv) (obj slot saved : Nat)
+    (rhs : AnfRhs) (fuel : Nat) (tag : UInt16) (xs : List PureVal)
+    (ho : env.lookup? obj = some (.ctor tag xs)) (hv : env.lookup? saved = xs[slot]?) :
+    evalPureRhs fuel ds env (fieldRhs obj slot saved rhs) = evalPureRhs fuel ds env rhs := by
+  cases rhs <;> try rfl
+  case projField p i =>
+    rw [fieldRhs]
+    split
+    · next h =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨rfl,rfl⟩ := h
+      cases fuel <;> simp [evalPureRhs, evalPureAtom, ho, hv]
+    · rfl
+
+/-- Reusing a dominating projection preserves the entire continuation
+    for arbitrary fields, fuel, callees and outer join environments.
+    The same-name binder may read the old value on its right-hand side. -/
+theorem reuseField_eval (ds : List AnfFunDecl) (js : List PureJp)
+    (obj slot saved : Nat) (tag : UInt16) (xs : List PureVal)
+    (fuel : Nat) (env : PureEnv) (e : AnfExp)
+    (ho : env.lookup? obj = some (.ctor tag xs)) (hv : env.lookup? saved = xs[slot]?) :
+    evalPureExp fuel ds env js (reuseField obj slot saved e) = evalPureExp fuel ds env js e := by
+  induction fuel generalizing e env with
+  | zero => rfl
+  | succ n ih =>
+    cases e <;> try rfl
+    case letVal v rhs b =>
+      simp only [reuseField, evalPureExp, field_rhs ds env obj slot saved rhs n tag xs ho hv]
+      cases evalPureRhs n ds env rhs with
+      | none => rfl
+      | some a =>
+        by_cases h : (v == obj || v == saved) = true
+        · rw [ite_eq_left h]
+        · rw [ite_eq_right h]
+          simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at h
+          apply ih
+          · simpa [PureEnv.bind, PureEnv.lookup?, List.find?, h.1] using ho
+          · simpa [PureEnv.bind, PureEnv.lookup?, List.find?, h.2] using hv
+
+#trjitt_verify_axioms reuseField_eval
+
+/-- #tooth. A dominating sibling can replace both reads in the join.
+    A shadowing formal, a different field or a whole-record use must
+    keep the old capture. -/
+theorem tooth_shareJoinField :
+    let arm := AnfExp.cases 0 [.mk 0 false [4,5] (.jmp 7 [.var 4])] none
+    let join := fun ps b => AnfExp.jp 7 ps b (.ifScalar (.var 1) arm arm)
+    let twice := fun rhs => AnfExp.letVal 6 rhs (.letVal 7 rhs (.ret (.var 7)))
+    let read := twice (.projField 0 1)
+    shareJoinField 0 1 1 (join [2] read) = join [2] (twice (.atom (.var 1))) ∧
+    shareJoinField 0 1 1 (join [1] read) = join [1] read ∧
+    shareJoinField 0 0 1 (join [2] read) = join [2] read ∧
+    shareJoinField 0 1 1 (join [2] (.ret (.var 0))) = join [2] (.ret (.var 0)) := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
+
+#trjitt_verify_axioms tooth_shareJoinField
+
 /-- CPS builds the inner update first. If it already opened this same
     record, move its match to the first update, keeping its globally fresh
     binders and physical layout. Only a single exhaustive arm qualifies. -/

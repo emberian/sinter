@@ -22,7 +22,7 @@ open BitVec in
 def decodeAtomic (w : BitVec 32) : Option AtomicInst :=
   match_bv w with
   | [1100100001011111, a:1, 111110110100000] => some (.load true (a == 1#1))
-  | [1100100000010000, r:1, 1111101101, rt:5] => some (.store true (r == 1#1) rt)
+  | [1100100000010001, r:1, 1111101101, rt:5] => some (.store true (r == 1#1) rt)
   | [11001000110111111111110110100000] => some (.load false true)
   | [11001000100111111111110110100000] => some (.store false true 0#5)
   | [11010101000000110011111101011111] => some .clear
@@ -62,8 +62,8 @@ def stepAtomic (w : BitVec 32) (s : ArmState) (reservation : Monitor)
   | .store ex _ rt =>
     let written := write_mem_bytes 8 a (read_gpr 64 rt s) next
     if !ex then return (written, none)
-    if grant && reservation == some a then return (write_gpr 64 16#5 0#64 written, none)
-    return (write_gpr 64 16#5 1#64 next, none)
+    if grant && reservation == some a then return (write_gpr 64 17#5 0#64 written, none)
+    return (write_gpr 64 17#5 1#64 next, none)
   | .clear => return (next, none)
   | .barrier => return (next, reservation)
 
@@ -80,10 +80,12 @@ theorem step_exclusive_store (s : ArmState) (o : MemOrder) :
     let next := write_pc (read_pc s + 4#64) s
     let w := (exclusiveStore o x15).toBitVec
     stepAtomic w s (some a) true =
-      some (write_gpr 64 16#5 0#64 (write_mem_bytes 8 a (read_gpr 64 15#5 s) next),none) ∧
-    stepAtomic w s none true = some (write_gpr 64 16#5 1#64 next,none) ∧
-    stepAtomic w s (some a) false = some (write_gpr 64 16#5 1#64 next,none) := by
-  simp [stepAtomic, (decode_exclusives o).2.2]
+      some (write_gpr 64 17#5 0#64 (write_mem_bytes 8 a (read_gpr 64 15#5 s) next),none) ∧
+    stepAtomic w s none true = some (write_gpr 64 17#5 1#64 next,none) ∧
+    stepAtomic w s (some a) false = some (write_gpr 64 17#5 1#64 next,none) ∧
+    read_gpr 64 16#5 (write_gpr 64 17#5 0#64 (write_mem_bytes 8 a (read_gpr 64 15#5 s) next)) =
+      read_gpr 64 16#5 s := by
+  simp [stepAtomic, (decode_exclusives o).2.2, state_simp_rules, minimal_theory]
 
 theorem step_ordered (s : ArmState) (m : Monitor) :
     let a := read_gpr 64 13#5 s

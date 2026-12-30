@@ -412,7 +412,8 @@ def fieldTypes (cv : KCtorVal) : List KExpr :=
 
 def fieldSlots (env : CompileEnv) (cv : KCtorVal) (params : List KExpr) : List Slot :=
   let ty := resultType env cv.type (params.take cv.numParams)
-  ((fieldTypes cv).zip (binderTypes ty)).map fun (d,t) => slot env d t
+  let skipped := cv.numParams - params.length
+  ((fieldTypes cv).zip ((binderTypes ty).drop skipped)).map fun (d,t) => slot env d t
 
 /-- Project the type telescope too. Later fields may depend on earlier
 ones, so substitute projections for those binders before inspecting it. -/

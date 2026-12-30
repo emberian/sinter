@@ -12,7 +12,7 @@ for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias ex
   "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry "$entry" --exe -o "$dir/$entry" || exit 1
 done
 "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry exactFactorial \
-  --out-dir "$dir" --name numbers
+  --full-runtime --out-dir "$dir" --name numbers
 python3 - <<'PY'
 import math,subprocess,random
 d='build/bignat/'

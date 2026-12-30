@@ -92,7 +92,9 @@ private def compile (env : KEnv) (spec : ByteArray) (partialOK : Bool)
     | return .empty
   let (opt, exports) := Specialize.optimizeEntries anf names
   let artifact := lowerEntries opt exports used runtimeFuncs compilerFuel
-  return (checkedElf? (checkedMiddleEnd artifact.ssa) (runtimeExports ++ artifact.exports)).getD .empty
+  -- The self-hosting ABI exports the entire runtime, including host-only byte operations.
+  let mod := checkedMiddleEndFrom runtimeFuncs.size artifact.ssa
+  return (checkedElf? mod (runtimeExports ++ artifact.exports)).getD .empty
 
 def sinterCompileKEnvBinToElf64 (kenvSlab entryNameBytes : ByteArray) : ByteArray :=
   match decodeKEnvBin kenvSlab with
