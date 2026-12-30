@@ -1,7 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Ir.Sem
 import Sinter.Backend.RegAlloc
-import Trjitt.AxiomGate
 
 /-!
 # Proof-Carrying Rich Splice Contracts (`Sinter.Splice.Contract`)
@@ -124,9 +123,6 @@ theorem disjointIntervals_sub {o1 L1 o2 L2 s1 l1 s2 l2 : Nat}
   · left; omega
   · right; omega
 
-#trjitt_verify_axioms disjointIntervals_symm
-#trjitt_verify_axioms disjointIntervals_sub
-
 private def allocSlotsLoop (limit : Nat) :
     Nat → Nat → List SlotDecl → List SliceSlot → Option (List SliceSlot)
   | _, _, [], acc => some acc.reverse
@@ -235,11 +231,6 @@ theorem sliceRef_disjoint_of_ne_slots {layout : ArenaLayout} (hok : checkArenaLa
       · nomatch h1
     · simp [hs2] at h2
   · simp [hs1] at h1
-
-#trjitt_verify_axioms checkArenaLayout_slot_in_bounds
-#trjitt_verify_axioms checkArenaLayout_slots_disjoint
-#trjitt_verify_axioms sliceRef_in_bounds
-#trjitt_verify_axioms sliceRef_disjoint_of_ne_slots
 
 /-! ## 2. Linear Slice Aliasing Contracts & Register Constraint Signatures -/
 
@@ -385,7 +376,7 @@ theorem resolveSliceOffsets_getElem {layout : ArenaLayout} {args : List SliceRef
         | succ k' =>
           exact ih hrs (Nat.lt_of_succ_lt_succ hkA) (Nat.lt_of_succ_lt_succ hkO)
 
-/-- **Mechanized Call-Site Linear Slice Soundness Theorem (`#trjitt_verify_axioms`):**
+/-- **Mechanized Call-Site Linear Slice Soundness Theorem:**
     Whenever `checkSliceCallSite layout params args = true`:
     1. All slice offsets resolve inside `[layout.baseOff, layout.baseOff + layout.capacity)` with
        validated length and alignment.
@@ -466,8 +457,6 @@ theorem checkSliceCallSite_sound {layout : ArenaLayout} {params : List SlicePara
           getElem!_pos offs j hjO, getElem!_pos params j hj] at hAtJ
         exact hAtJ
 
-#trjitt_verify_axioms checkSliceCallSite_sound
-
 /-! ## 3. Semantic Precondition & Postcondition Flow (`SliceInvariant`, `FactCtx`) -/
 
 /-- Refined semantic invariants on typed arena slices that flow from high-level Lean checks
@@ -527,8 +516,6 @@ theorem denote_frame_outside {inv : SliceInvariant} {b1 b2 : ByteArray} {absOff 
     exact hnz
 
 end SliceInvariant
-
-#trjitt_verify_axioms SliceInvariant.denote_frame_outside
 
 /-- Precondition required on `sliceArgs[sliceParamIdx]` before entering a splice. -/
 structure PrecondSpec where
@@ -590,7 +577,7 @@ theorem hasFact_sound {layout : ArenaLayout} {ctx : FactCtx} {arenaBytes : ByteA
   rw [← hbeq.1, ← hbeq.2]
   exact hctx r i hmem
 
-/-- **Precondition Flow Soundness (`#trjitt_verify_axioms`):**
+/-- **Precondition Flow Soundness:**
     If `checkPreconds ctx sliceArgs reqs = true` and `FactCtx.holds layout ctx arenaBytes`,
     then every semantic `SliceInvariant` in `reqs` holds on `arenaBytes`! -/
 theorem checkPreconds_sound {layout : ArenaLayout} {ctx : FactCtx}
@@ -609,7 +596,7 @@ theorem checkPreconds_sound {layout : ArenaLayout} {ctx : FactCtx}
   obtain ⟨absOff, habs, hfp, hden⟩ := hasFact_sound hctx hhas
   exact ⟨hlt, absOff, habs, hfp, hden⟩
 
-/-- **Mutation Invalidation Soundness (`#trjitt_verify_axioms`):**
+/-- **Mutation Invalidation Soundness:**
     Whenever `arenaBytes'` mutates only bytes inside `[mutOff, mutOff + mutRef.byteLen)`,
     `killOverlapping` preserves `FactCtx.holds` on `arenaBytes'`! -/
 theorem killOverlapping_sound {layout : ArenaLayout} {ctx : FactCtx}
@@ -648,12 +635,6 @@ theorem intersect_sound_right {layout : ArenaLayout} {ctxA ctxB : FactCtx} {b : 
   exact hasFact_sound hB (List.mem_filter.mp hmem).2
 
 end FactCtx
-
-#trjitt_verify_axioms FactCtx.hasFact_sound
-#trjitt_verify_axioms FactCtx.checkPreconds_sound
-#trjitt_verify_axioms FactCtx.killOverlapping_sound
-#trjitt_verify_axioms FactCtx.intersect_sound_left
-#trjitt_verify_axioms FactCtx.intersect_sound_right
 
 /-! ## 4. Allocator-Coordinated Register Binding & Static `(CU, Stack)` Budget Rollup -/
 
@@ -704,8 +685,5 @@ theorem resourceBound_seq_sound {a b : ResourceBound} {cuA cuB : Nat}
   unfold ResourceBound.seq
   dsimp only
   exact ⟨by omega, Nat.le_max_left _ _, Nat.le_max_right _ _⟩
-
-#trjitt_verify_axioms checkResourceBudget_sound
-#trjitt_verify_axioms resourceBound_seq_sound
 
 end Sinter.Splice

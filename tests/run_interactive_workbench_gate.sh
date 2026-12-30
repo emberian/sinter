@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# The byte reader is part of the *compiler*. The emitted library stands alone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
@@ -9,7 +8,7 @@ if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
 fi
 out=build/interactive-workbench
 mkdir -p "$out"
-LEAN_NUM_THREADS=2 lake build +Trjitt.ByteBounds:dynlib Sinter.Elab.LiveBench >"$out/build.log" 2>&1 || {
+LEAN_NUM_THREADS=2 lake build Sinter.Elab.LiveBench >"$out/build.log" 2>&1 || {
   tail -80 "$out/build.log" >&2
   exit 1
 }

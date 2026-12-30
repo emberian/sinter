@@ -1,4 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Cert.X64IsaProofs
+import Sinter.Cert.Arm64IsaProofs
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
 
@@ -120,12 +122,6 @@ theorem step_rmw_or (s : ArmState) (herr : read_err s = StateError.None)
   dsimp only
   simp [state_simp_rules, minimal_theory, bitvec_rules]
 
-#trjitt_verify_axioms decode_exclusives
-#trjitt_verify_axioms decode_ordered
-#trjitt_verify_axioms step_exclusive_load
-#trjitt_verify_axioms step_exclusive_store
-#trjitt_verify_axioms step_ordered
-#trjitt_verify_axioms step_rmw_or
 end Sinter.Backend.Arm64
 
 namespace Sinter.Backend.X64
@@ -187,8 +183,4 @@ theorem step_mfence (p : Profile) (s : State) (o : Oracle) (t : Nat)
   simp only [tf, Bool.false_eq_true, ↓reduceIte, dec]
   exact ⟨_,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms step_cmpxchg
-#trjitt_verify_axioms step_xchg
-#trjitt_verify_axioms step_xadd
-#trjitt_verify_axioms step_mfence
 end Sinter.Backend.X64

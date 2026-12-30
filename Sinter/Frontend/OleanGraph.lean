@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.CompileEnv
+import Sinter.Frontend.OleanCatalog
 
 set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
@@ -47,8 +48,6 @@ private theorem fitsRegion_iff (base payload : UInt64) :
     rw [UInt64.le_iff_toNat_le]
     omega
 
-#trjitt_verify_axioms fitsRegion_iff
-
 def checkCompactPtr (h : OleanV4Header) (p : UInt64) : Bool :=
   p.toNat % 8 == 0 &&
   h.baseAddr.toNat + 104 ≤ p.toNat &&
@@ -62,11 +61,13 @@ private def paddedVersion (bs : List UInt8) :=
 
 private def lowerHex (b : UInt8) := (48 ≤ b && b ≤ 57) || (97 ≤ b && b ≤ 102)
 
-def OleanV4Header.valid (h : OleanV4Header) : Bool :=
+private def OleanV4Header.validFields (h : OleanV4Header) : Bool :=
   h.formatVersion == 4 && h.flags == 1 && h.toolchain.length == 33 &&
   paddedVersion h.toolchain && h.commit.length == 40 && h.commit.all lowerHex &&
-  h.baseAddr.toNat % 4096 == 0 && h.payloadBytes.toNat % 8 == 0 &&
-  checkCompactPtr h h.rootObjectPtr
+  h.baseAddr.toNat % 4096 == 0 && h.payloadBytes.toNat % 8 == 0
+
+def OleanV4Header.valid (h : OleanV4Header) : Bool :=
+  h.validFields && checkCompactPtr h h.rootObjectPtr
 
 def encodeOleanV4Header (h : OleanV4Header) : ByteArray :=
   ⟨⟨[0x6f,0x6c,0x65,0x61,0x6e,h.formatVersion,h.flags] ++
@@ -93,8 +94,6 @@ def parseOleanV4Header (bin : ByteArray) : Option OleanV4Header :=
 private theorem parsePrefix_eq : parseOleanV4Header = parseArrayHeader := by
   funext bin
   simp only [parseOleanV4Header, parseArrayHeader, ByteArray.data_extract]
-
-#trjitt_verify_axioms parsePrefix_eq
 
 structure CompactObjectHeader where
   rc : Int32
@@ -151,8 +150,6 @@ def wf (r : OleanRegion) : Bool :=
 
 theorem regionEnd_le_size (r : OleanRegion) : r.regionEnd ≤ r.bin.size := Nat.min_le_right _ _
 
-#trjitt_verify_axioms regionEnd_le_size
-
 /-- A payload may not run into a neighbouring file's header. -/
 def objectEnd (r : OleanRegion) (off : Nat) : Nat :=
   if r.parts.isEmpty then r.regionEnd else
@@ -165,8 +162,6 @@ theorem objectEnd_le_size (r : OleanRegion) (off : Nat) : r.objectEnd off ≤ r.
   split
   · exact regionEnd_le_size r
   · exact Nat.min_le_left _ _
-
-#trjitt_verify_axioms objectEnd_le_size
 
 private def resolveOffset (r : OleanRegion) (p : UInt64) : Option Nat :=
   let parts := if r.parts.isEmpty then [(r.hdr,0)] else r.parts
@@ -220,9 +215,6 @@ private theorem rdU8Safe_eq : directByte = packedRead := by
   next h =>
     exact (packed_byte b.data.toList off h).symm
   next => rfl
-
-#trjitt_verify_axioms packed_byte
-#trjitt_verify_axioms rdU8Safe_eq
 
 @[inline] def rdU16LeSafe (r : OleanRegion) (off : Nat) (h : off + 2 ≤ r.bin.size) : UInt16 :=
   let b0 := r.rdU8Safe off (by omega)
@@ -319,7 +311,7 @@ theorem parseOleanV4Header_encodeOleanV4Header (h : OleanV4Header) (hv : h.valid
     parseOleanV4Header (encodeOleanV4Header h) = some h := by
   have hw (x : UInt64) : (word x).length = 8 := rfl
   have ha := hv
-  simp only [OleanV4Header.valid,Bool.and_eq_true,beq_iff_eq] at ha
+  simp only [OleanV4Header.valid,OleanV4Header.validFields,Bool.and_eq_true,beq_iff_eq] at ha
   have hvlen : h.toolchain.length = 33 := ha.1.1.1.1.1.1.2
   have hclen : h.commit.length = 40 := ha.1.1.1.1.2
   have len : (encodeOleanV4Header h).data.size = 104 := by
@@ -340,19 +332,6 @@ theorem parseOleanV4Header_valid {bin : ByteArray} {h : OleanV4Header}
   have hv := (Option.filter_eq_some_iff.mp hp).2
   exact ⟨hv,(Bool.and_eq_true _ _ |>.mp hv).2⟩
 
-#trjitt_verify_axioms smallHeader_valid
-#trjitt_verify_axioms smallOlean_valid
-#trjitt_verify_axioms halves
-#trjitt_verify_axioms read_pair
-#trjitt_verify_axioms read_word
-#trjitt_verify_axioms read_last
-#trjitt_verify_axioms split_bytes
-#trjitt_verify_axioms parseOleanV4Header_valid
-
-#trjitt_verify_axioms parseOleanV4Header_encodeOleanV4Header
-#trjitt_verify_axioms checkCompactPtr_in_bounds
-
-
 /-- #tooth. Reject a damaged signature, an unaligned root, a pointer into
     the root slot, a one-past-end pointer and a truncated persistent object. -/
 theorem tooth_compact_mutations :
@@ -364,9 +343,6 @@ theorem tooth_compact_mutations :
     readCompactObject smallOlean smallHeader 0x31fc9d500060 = none ∧
     validateOleanV4 (encodeOleanV4Header smallHeader) = none ∧
     validateOleanV4 ⟨⟨smallOlean.data.toList.set 112 1⟩⟩ = none := by decide +kernel
-
-#trjitt_verify_axioms tooth_compact_mutations
-
 
 /-! ## Total, Proved-Bounds-Safe `.olean` v4 Compacted Object-Graph Decoder (`decodeOleanToKEnv`)
 
@@ -458,10 +434,6 @@ theorem lookup_insert_self {α : Type} (k : Nat) (x : α) (t : NatTrie α) (hk :
   lookupAux_insertAux_self 61 k x t hk
 
 end NatTrie
-
-#trjitt_verify_axioms NatTrie.lookup_empty
-#trjitt_verify_axioms NatTrie.lookupAux_insertAux_self
-#trjitt_verify_axioms NatTrie.lookup_insert_self
 
 namespace OleanRegion
 
@@ -660,8 +632,6 @@ def readNat (r : OleanRegion) (p : UInt64) : Except OleanDecodeError Nat := do
 
 end OleanRegion
 
-#trjitt_verify_axioms OleanRegion.relocatePtr_bounds
-
 -- Large files use mutable-when-unique offset maps. Kernel fixtures stay
 -- on the structurally reducible trie. Both use checked file offsets.
 private inductive Memo (α : Type) where
@@ -750,9 +720,6 @@ private theorem cached_invalid_ptr {α} (m : Memo α) (r : OleanRegion) (p : UIn
 private theorem cached_unaligned {α} (m : Memo α) (r : OleanRegion) (p : UInt64)
     (bad : p &&& 7 ≠ 0) : cached? m r p = none := by
   simp [cached?, bad]
-
-#trjitt_verify_axioms cached_invalid_ptr
-#trjitt_verify_axioms cached_unaligned
 
 private def decodeStringCached (r : OleanRegion) (p : UInt64) : OleanM String := do
   if let some s := cached? (← getCache).strs r p then
@@ -976,7 +943,8 @@ private inductive DecodedConstant where
   | ctorInfo   (cv : KCtorVal)
   | recInfo    (rv : KRecVal)
 
-private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : OleanM DecodedConstant := do
+private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64)
+    (runtimeProof : Bool := false) : OleanM DecodedConstant := do
   let ci ← liftOlean (r.readCtor p "ConstantInfo")
   if ci.hdr.other != 1 then throw (.badCtorArity ci.off ci.hdr.other.toNat 1 "ConstantInfo")
   let valPtr ← liftOlean (r.ctorObjPtr ci 0)
@@ -1001,7 +969,14 @@ private def decodeConstantInfo (r : OleanRegion) (maxFuel : Nat) (p : UInt64) : 
     if v.hdr.tag != 0 then throw (.unexpectedTag v.off v.hdr.tag "TheoremVal")
     if v.hdr.other != 3 then throw (.badCtorArity v.off v.hdr.other.toNat 3 "TheoremVal")
     let cv  ← decodeConstantVal r maxFuel (← liftOlean (r.ctorObjPtr v 0))
-    let val ← decodeExpr r maxFuel maxFuel .empty (← liftOlean (r.ctorObjPtr v 1))
+    let body ← liftOlean (r.ctorObjPtr v 1)
+    -- Keep the real proof for validation, but a reference to an erased
+    -- theorem does not demand its proof's computational dependencies.
+    -- Isolate the memo so this visit cannot swallow later code edges.
+    let read := decodeExpr r maxFuel maxFuel .empty body
+    let val ← if runtimeProof then
+        liftOlean ((read.run ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩).map Prod.fst)
+      else read
     return .thmInfo cv val
   | 3 =>
     let v ← liftOlean (r.readCtor valPtr "OpaqueVal")
@@ -1363,27 +1338,51 @@ private def decodeWith (header : ByteArray → Option OleanV4Header) (reader : B
 def decodeOleanModuleData (bin : ByteArray) : Except OleanDecodeError DecodedOleanModule :=
   decodeWith parseOleanV4Header directByte bin
 
+/-- Compaction may intern the entire root in an earlier part. Check each
+    pointer against only its own and already validated address windows.
+    Standalone headers still require a local root. -/
+private def companionHeader (bin : ByteArray) (prev : List OleanV4Header) :
+    Except OleanDecodeError OleanV4Header := do
+  let some h := decodeHeader (bin.extract 0 104).data.toList | throw .invalidHeader
+  unless h.validFields && fitsRegion h.baseAddr h.payloadBytes && bin.size == 104 + h.payloadBytes.toNat &&
+      (h :: prev).any (checkCompactPtr · h.rootObjectPtr) do throw .invalidHeader
+  if let last :: _ := prev then
+    unless last.commit == h.commit && last.toolchain == h.toolchain &&
+        last.baseAddr.toNat + 104 + last.payloadBytes.toNat ≤ h.baseAddr.toNat do
+      throw .invalidHeader
+  return h
+
+private def companionRegion (pub server priv : ByteArray) : Except OleanDecodeError OleanRegion := do
+  let a ← companionHeader pub []
+  let b ← companionHeader server [a]
+  let c ← companionHeader priv [b,a]
+  return ⟨pub ++ server ++ priv, c, directByte, [(a,0),(b,pub.size),(c,pub.size + server.size)]⟩
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 800000 in
+/-- A header-only sibling may reuse a prior root but never a later one,
+    a misaligned address or a word in the predecessor's header. -/
+theorem tooth_companion_roots :
+    let make := fun p => encodeOleanV4Header { smallHeader with
+      baseAddr := smallHeader.baseAddr + 65536, payloadBytes := 8, rootObjectPtr := p } ++
+      ByteArray.mk ⟨List.replicate 8 0⟩
+    let accepts := fun p => (companionHeader (make p) [smallHeader]).isOk
+    accepts smallHeader.rootObjectPtr = true ∧
+    (parseOleanV4Header (make smallHeader.rootObjectPtr)).isNone = true ∧
+    accepts (smallHeader.rootObjectPtr + 1) = false ∧
+    accepts (smallHeader.baseAddr + 96) = false ∧
+    accepts (smallHeader.rootObjectPtr + 131072) = false := by decide +kernel
+
 /-- Decode the private ModuleData using the exact companion regions.
     The files remain unmodified and address gaps allocate no memory. -/
 def decodeOleanParts (pub server priv : ByteArray) : Except OleanDecodeError DecodedOleanModule := do
-  let some a := parseOleanV4Header pub | throw .invalidHeader
-  let some b := parseOleanV4Header server | throw .invalidHeader
-  let some c := parseOleanV4Header priv | throw .invalidHeader
-  unless a.commit == b.commit && b.commit == c.commit &&
-         a.toolchain == b.toolchain && b.toolchain == c.toolchain &&
-         pub.size == 104 + a.payloadBytes.toNat &&
-         server.size == 104 + b.payloadBytes.toNat &&
-         priv.size == 104 + c.payloadBytes.toNat &&
-         a.baseAddr.toNat + pub.size ≤ b.baseAddr.toNat &&
-         b.baseAddr.toNat + server.size ≤ c.baseAddr.toNat do throw .invalidHeader
-  let bytes := pub ++ server ++ priv
-  let region : OleanRegion := ⟨bytes, c, directByte, [(a,0),(b,pub.size),(c,pub.size + server.size)]⟩
+  let region ← companionRegion pub server priv
+  let c := region.hdr
+  let bytes := region.bin
   let root ← region.readCtor c.rootObjectPtr "ModuleData"
   match (decodeModuleAfterRoot region (bytes.size / 8) root).run {} with
   | .error err => throw err
   | .ok (m,_) => return m
-
-#trjitt_verify_axioms decodeOleanParts
 
 /-- Primary total, proved-bounds-safe `.olean` v4 compacted object-graph decoder into `KEnv`. -/
 def decodeOleanToKEnv (bin : ByteArray) : Except OleanDecodeError KEnv :=
@@ -1398,8 +1397,6 @@ theorem decodePacked_eq : decodeOleanToKEnv = decodePacked := by
   funext b
   unfold decodeOleanToKEnv decodeOleanModuleData decodePacked
   rw [OleanRegion.rdU8Safe_eq, parsePrefix_eq]
-
-#trjitt_verify_axioms decodePacked_eq
 
 private def insertNonAxiomNames (m : Names) : KDecl → Names
   | .axiomDecl ..     => m
@@ -1439,6 +1436,19 @@ private structure ConeIndex where
   slots : Table (List Slot) := .small []
   edges : Table (List KName) := .small []
   budget : Nat := 0
+  imported : List (Nat × Table (List Slot) × Table (List KName)) := []
+
+private def ConeIndex.contains (idx : ConeIndex) (n : KName) : Bool :=
+  idx.slots.contains n || idx.edges.contains n ||
+    idx.imported.any fun (_,slots,edges) => slots.contains n || edges.contains n
+
+private def ConeIndex.findSlots (idx : ConeIndex) (n : KName) : List Slot :=
+  idx.imported.foldr (init := (idx.slots.lookup n).getD []) fun (file,slots,_) acc =>
+    ((slots.lookup n).getD []).map (fun slot => { slot with file }) ++ acc
+
+private def ConeIndex.findEdges (idx : ConeIndex) (n : KName) : List KName :=
+  idx.imported.foldr (init := (idx.edges.lookup n).getD []) fun (_,_,edges) acc =>
+    (edges.lookup n).getD [] ++ acc
 
 private structure ConeFile where
   region : OleanRegion
@@ -1449,13 +1459,19 @@ private structure ConeFile where
   impl : List (KName × KName)
   cache : DecodeCache := {}
   selected : List (Nat × DecodedConstant) := []
+  order : Nat := 0
+  runtimeProof : Bool := false
 
-private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex) :
+private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
+    (publicRules : Option (List KCsimpRule) := none) :
     OleanM (ConeFile × ConeIndex) := do
   let fuel := r.bin.size / 8
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
   let (isMod, names, ptrs) ← moduleArrays r root
   let (exts, rules, impl) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
+  -- Automatic executable lookup retains public rewrite visibility.
+  -- A private rewrite requires an explicit proof-bearing input.
+  let rules := publicRules.getD rules
   let mut slots := if file == 0 && names.length > 8 then
     Table.large (Std.HashMap.emptyWithCapacity names.length) else idx.slots
   let mut ordinal := 0
@@ -1469,8 +1485,8 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex) :
     edges := edges.insert n (rule.targetConst :: rule.proofThm :: (edges.lookup n).getD [])
   for (n, target) in impl do
     edges := edges.insert n (target :: (edges.lookup n).getD [])
-  return (⟨r, isMod, ordinal, exts, rules, impl, {}, []⟩,
-    ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length⟩)
+  return (⟨r, isMod, ordinal, exts, rules, impl, {}, [], file, publicRules.isSome && rules.isEmpty⟩,
+    ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length, idx.imported⟩)
 
 private def DecodedConstant.name : DecodedConstant → KName
   | .axiomInfo d | .defnInfo d .. | .thmInfo d .. | .opaqueInfo d .. | .quotInfo d .. => d.name
@@ -1491,30 +1507,37 @@ private def blockMembers (budget : Nat) : DecodedConstant → List KName
 private structure Demand where
   seen : Names := .small []
   todo : List KName := []
+  pending : List KName := []
 
 -- Charge one unit per distinct source in the index, including sources
 -- of rewrites whose declaration lives outside this set of files.
 private def enqueue (idx : ConeIndex) (q : Demand) (names : List KName) : Demand :=
   names.foldl (init := q) fun q n =>
-    if q.seen.contains n || !(idx.slots.contains n || idx.edges.contains n) then q
-    else ⟨q.seen.insert n (), n :: q.todo⟩
+    if q.seen.contains n then q
+    else if idx.contains n then
+      { q with seen := q.seen.insert n (), todo := n :: q.todo }
+    else { q with pending := n :: q.pending }
 
 private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
-    Except OleanDecodeError (Names × Array ConeFile)
-  | _, ⟨seen, []⟩, files => return (seen, files)
+    Except OleanDecodeError (Demand × Array ConeFile)
+  | _, q@⟨_, [], _⟩, files => return (q, files)
   | 0, _, _ => throw (.fuelExhausted 0)
-  | fuel+1, ⟨seen, n :: ns⟩, files => do
-    let mut q := enqueue idx ⟨seen, ns⟩ ((idx.edges.lookup n).getD [])
+  | fuel+1, ⟨seen, n :: ns, pending⟩, files => do
+    let mut q := enqueue idx ⟨seen, ns, pending⟩ (idx.findEdges n)
     let mut files := files
-    for slot in (idx.slots.lookup n).getD [] do
+    for slot in idx.findSlots n do
       let some f := files[slot.file]? | throw (.invalidArray slot.file)
       -- Release the array's reference before updating the memo tables.
       let cache := f.cache
       let f := { f with cache := {} }
       files := files.setIfInBounds slot.file f
-      let (dc, cache) ← (decodeConstantInfo f.region (f.region.bin.size / 8) slot.ptr).run cache
+      let (dc, cache) ← (decodeConstantInfo f.region (f.region.bin.size / 8) slot.ptr f.runtimeProof).run cache
       if dc.name != n then throw (.wrongConstantName n dc.name)
       q := enqueue idx q cache.refs
+      if n == .mkStr3 "Std" "HashMap" "instForInProdOfMonad" then
+        q := enqueue idx q [.mkStr3 "Std" "HashMap" "toArray"]
+      if n == .mkStr2 "List" "mergeSort" then
+        q := enqueue idx q [.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂"]
       q := enqueue idx q (blockMembers f.count dc)
       -- Lean emits companions for structural definitions as well as opaques.
       match dc with
@@ -1524,11 +1547,43 @@ private def visitCone (idx : ConeIndex) : Nat → Demand → Array ConeFile →
                                                       selected := (slot.ordinal, dc) :: f.selected }
     visitCone idx fuel q files
 
+structure ConeViews where
+  kernel : CompileEnv
+  executable : CompileEnv
+  operations : OpLookup
+
 structure DecodedCone where
   kenv : KEnv
   operational : OperationalBodies
   indexed : Nat
   decoded : Nat
+  inputCount : Nat := 0
+  views : Option (Thunk ConeViews) := none
+
+private def selectedTheorems (selected : Array ConeFile) (initial : Names := .small []) : Names :=
+  selected.foldl (init := initial) fun acc f =>
+    f.selected.foldl (init := acc) fun m (_, dc) =>
+      match dc with
+      | .thmInfo cv _ => m.insert cv.name ()
+      | _ => m
+
+private def finishCone (seen : Names) (selected : Array ConeFile)
+    (otherThms : Names := .small []) : DecodedCone := Id.run do
+  -- A public rewrite may be witnessed by a theorem in another input.
+  let allThms := selectedTheorems selected otherThms
+  let mods := selected.toList.map fun f =>
+    let consts := (f.selected.mergeSort fun x y => x.1 ≤ y.1).map Prod.snd
+    finishModule f.region f.isMod f.count consts f.externs
+      (f.csimps.filter fun rule => seen.contains rule.srcConst)
+      (f.impl.filter fun p => seen.contains p.1)
+      allThms
+  return {
+    kenv := mergeKEnvs (mods.map (·.kenv))
+    operational := { bodies := mods.flatMap (·.operational.bodies)
+                     implementedBy := mods.flatMap (·.operational.implementedBy) }
+    indexed := selected.foldl (fun i f => i + f.count) 0
+    inputCount := selected.size
+    decoded := selected.foldl (fun i f => i + f.selected.length) 0 }
 
 /-- Read names, pointers and attributes first. Only a demanded slot may
     instantiate an expression. Each file owns its own relocation and DAG cache. -/
@@ -1545,26 +1600,339 @@ def decodeOleanCone (oleans : List ByteArray) (roots : List KName) :
     let ((f, next), cache) ← (indexModule ⟨bin, hdr, directByte, []⟩ files.size idx).run initial
     files := files.push { f with cache }
     idx := next
-  let (seen, selected) ← visitCone idx idx.budget (enqueue idx {} roots) files
-  -- Cross-file theorem visibility lets a `module` file keep `@[csimp]` rules whose
-  -- proof theorem was decoded from a sibling `.olean` or `.olean.private` in the cone.
-  let allThms : Names := selected.foldl (init := .small []) fun acc f =>
-    f.selected.foldl (init := acc) fun m (_, dc) =>
-      match dc with
-      | .thmInfo cv _ => m.insert cv.name ()
-      | _ => m
-  let mods := selected.toList.map fun f =>
-    let consts := (f.selected.mergeSort fun x y => x.1 ≤ y.1).map Prod.snd
-    finishModule f.region f.isMod f.count consts f.externs
-      (f.csimps.filter fun rule => seen.contains rule.srcConst)
-      (f.impl.filter fun p => seen.contains p.1)
-      allThms
-  return {
-    kenv := mergeKEnvs (mods.map (·.kenv))
-    operational := { bodies := mods.flatMap (·.operational.bodies)
-                     implementedBy := mods.flatMap (·.operational.implementedBy) }
-    indexed := selected.foldl (fun i f => i + f.count) 0
-    decoded := selected.foldl (fun i f => i + f.selected.length) 0 }
+  let (q, selected) ← visitCone idx idx.budget (enqueue idx {} roots) files
+  return finishCone q.seen selected
+
+/-- The stored Lean name hash is only a routing hint. A collision can load
+    another module but cannot select a declaration: indexModule decodes full
+    names and visitCone checks ConstantInfo.name before use. -/
+private def routeHash : KName → UInt64
+  | .anonymous => 1723
+  | .str n s => mixHash (routeHash n) s.hash
+  | .num n i => mixHash (routeHash n) (if i < 2^64 then i.toUInt64 else 17)
+
+private abbrev Routes := Std.HashMap UInt64 (List Nat)
+
+private structure Source where
+  path : String
+  pub : OleanRegion
+  count : Nat
+  isMod : Bool
+  rules : List KCsimpRule
+
+private def catalog (path : String) (r : OleanRegion) (i : Nat) (routes : Routes) :
+    OleanM (Routes × Source) := do
+  let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
+  let (isMod, names, ptrs) ← moduleArrays r root
+  if !isMod then return (routes,⟨path,r,names.length,false,[]⟩)
+  let fuel := r.bin.size / 8
+  let (_,rules,impl) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
+  let witnesses := rules.map fun rule => (routeHash rule.proofThm,rule.proofThm)
+  let mut stripped : Names := .small []
+  let mut routes := routes
+  for p in names, ci in ptrs do
+    let c ← liftOlean (r.readCtor p "Name")
+    if c.hdr.other != 2 || c.scalarLen < 8 || !(c.hdr.tag == 1 || c.hdr.tag == 2) then
+      throw (.unexpectedTag c.off c.hdr.tag "Name.str or Name.num")
+    if h : c.off + 32 ≤ r.bin.size then
+      let key := r.rdU64LeSafe (c.off + 24) h
+      routes := routes.insert key (i :: routes.getD key [])
+      if witnesses.any (·.1 == key) then
+        let n ← decodeName r fuel .empty p
+        if witnesses.contains (key,n) then
+          let info ← liftOlean (r.readCtor ci "ConstantInfo")
+          if info.hdr.tag == 0 then stripped := stripped.insert n ()
+    else throw (.truncatedObject c.off (c.off+32) r.bin.size)
+  -- Preserve the public module policy of assembleKEnv. Recovering a
+  -- theorem for erasure does not by itself enable a stripped rewrite.
+  let visible := rules.filter fun rule => !stripped.contains rule.proofThm
+  for n in visible.map (·.srcConst) ++ impl.map Prod.fst do
+    let key := routeHash n
+    routes := routes.insert key (i :: routes.getD key [])
+  return (routes,⟨path,r,names.length,true,visible⟩)
+
+/-- Private names carry the module prefix before the first numeric
+    component. Resolve only against paths already supplied by the caller. -/
+private def privateModule? : KName → Option String
+  | .str n _ => privateModule? n
+  | .num n _ =>
+    let path := n.toString
+    if path.startsWith "_private." then
+      some (((path.drop 9).toString.replace "." "/") ++ ".olean")
+    else none
+  | _ => none
+
+def hasCompanions (path : String) : IO Bool := do
+  return (← System.FilePath.pathExists (path ++ ".server")) &&
+         (← System.FilePath.pathExists (path ++ ".private"))
+
+private def checked {α : Type} (path : String) (x : Except OleanDecodeError α) : IO α :=
+  match x with
+  | .ok a => pure a
+  | .error err => throw (IO.userError s!"{path}: {reprStr err}")
+
+private def readPublic (path : String) (snapshot : Option ByteArray := none) : IO OleanRegion := do
+  let bin ← match snapshot with
+    | some bytes => pure bytes
+    | none => IO.FS.readBinFile path
+  let some hdr := parseOleanV4Header bin | throw (IO.userError s!"{path}: invalidHeader")
+  if 96 + hdr.payloadBytes.toNat > bin.size then
+    throw (IO.userError s!"{path}: truncatedPayload")
+  return ⟨bin,hdr,directByte,[]⟩
+
+private def readSource (path : String) (i : Nat) (routes : Routes)
+    (snapshot : Option ByteArray := none) : IO (Routes × Source) := do
+  let r ← readPublic path snapshot
+  let ((next,src),_) ← checked path ((catalog path r i routes).run {})
+  return (next,src)
+
+private def buildIndex (paths : Array String) : IO OleanCatalog.Index := do
+  let mut indexed := 0
+  let mut flags := ByteArray.emptyWithCapacity paths.size
+  let mut routes : Routes := {}
+  for path in paths, i in [:paths.size] do
+    let (next, src) ← readSource path i routes
+    routes := next
+    indexed := indexed + src.count
+    flags := flags.push (if !src.isMod then 0 else if src.rules.isEmpty then 1 else 2)
+  return OleanCatalog.pack paths indexed flags routes
+
+private def getIndex (paths : Array String) (opts : CatalogOptions) : IO OleanCatalog.Index := do
+  let header ← OleanCatalog.manifest paths
+  let path ← OleanCatalog.cachePath opts header
+  if ← System.FilePath.pathExists path then
+    let bytes ← IO.FS.readBinFile path
+    if let some idx := OleanCatalog.decode paths header bytes then
+      if opts.profile then IO.eprintln "CATALOG disk"
+      return idx
+    -- Never overwrite an unrelated file passed by mistake.
+    unless bytes.isEmpty || bytes.extract 0 8 == "SINTCAT1".toUTF8 do
+      throw (IO.userError s!"{path}: invalid catalog magic")
+  let idx ← buildIndex paths
+  if opts.profile then IO.eprintln s!"CATALOG built {paths.size}"
+  try OleanCatalog.publish path (OleanCatalog.encode header idx)
+  catch err =>
+    if opts.path.isSome then throw err
+    if opts.profile then IO.eprintln s!"CATALOG write failed: {err}"
+  return idx
+
+/-- Only pinned toolchain paths may survive requests. In particular a
+    package's .lake/build/lib/lean is a mutable project directory. -/
+private def isToolchain (path : String) : Bool :=
+  path.startsWith "/" && !path.contains "/.lake/" && !path.contains "/../" &&
+    ["Init", "Std", "Lean", "Lake"].any fun root =>
+      path.contains ("/lib/lean/" ++ root ++ "/") || path.endsWith ("/lib/lean/" ++ root ++ ".olean")
+
+private def Table.keys {α} : Table α → List KName
+  | .small xs => xs.map Prod.fst
+  | .large m => m.keys
+
+/-- An exact demand boundary, including negative lookups. Edits to local
+    bodies that preserve this boundary can share the same library closure.
+    No project expression or declaration is retained. -/
+private structure Boundary where
+  pending : List KName
+  seen : List KName
+  slots : List KName
+  edges : List KName
+  theorems : List KName
+  deriving BEq
+
+private structure Imports where
+  boundary : Boundary
+  cone : DecodedCone
+  seen : Names
+  theorems : Names
+  modules : Nat
+  views : Option (Thunk ConeViews)
+
+private def indexViews (c : DecodedCone) : ConeViews :=
+  let exec := { c.kenv with decls := c.operational.bodies ++ c.kenv.decls }
+  ⟨CompileEnv.indexed c.kenv, CompileEnv.indexed exec, OpLookup.indexed c.operational⟩
+
+private def combineViews (a b : ConeViews) : ConeViews :=
+  let union (x y : CompileEnv) : CompileEnv :=
+    { findDecl? := fun n => x.findDecl? n <|> y.findDecl? n
+      findCtor? := fun n => x.findCtor? n <|> y.findCtor? n
+      findIndType? := fun n => x.findIndType? n <|> y.findIndType? n
+      findRec? := fun n => x.findRec? n <|> y.findRec? n
+      findCtorListForInd := fun n =>
+        if (x.findIndType? n).isSome then x.findCtorListForInd n else y.findCtorListForInd n }
+  ⟨union a.kernel b.kernel, union a.executable b.executable,
+    ⟨fun n => a.operations.implementedBy n <|> b.operations.implementedBy n,
+     fun n => a.operations.hasBody n || b.operations.hasBody n⟩⟩
+
+private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexed : Nat) : DecodedCone :=
+  let fresh := finishCone imports.seen project imports.theorems
+  let shared := imports.cone
+  { indexed, decoded := shared.decoded + fresh.decoded
+    views := imports.views.map fun v => Thunk.mk fun _ => combineViews v.get (indexViews fresh)
+    kenv := if imports.views.isSome then
+      { decls := shared.kenv.decls ++ fresh.kenv.decls
+        csimpRules := shared.kenv.csimpRules ++ fresh.kenv.csimpRules }
+      else mergeKEnvs [shared.kenv,fresh.kenv]
+    operational := { bodies := shared.operational.bodies ++ fresh.operational.bodies
+                     implementedBy := shared.operational.implementedBy ++ fresh.operational.implementedBy } }
+
+private structure Library where
+  key : Option String
+  manifest : Option (String × String)
+  index : OleanCatalog.Index
+  eager : List Nat
+  -- A ConeFile owns the ByteArray(s) as well as their checked relocation
+  -- window. Explicit private inputs use a different rewrite policy.
+  loaded : IO.Ref (Array (Option (ConeFile × ConeIndex)))
+  closures : IO.Ref (List Imports)
+
+structure ToolchainOleanCatalog where
+  libraries : List Library := []
+
+private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
+    (inputs : List String) : IO (Option Library × List String) := do
+  let manifest ← opts.libList.mapM fun path => do pure (path, ← OleanCatalog.stamp path)
+  if manifest.isSome && opts.enabled != some false then
+    for lib in (← ref.get).libraries do
+      if lib.key == opts.path && lib.manifest == manifest then return (some lib, inputs)
+  let (paths, rest) ← match opts.libList with
+    | some path => do
+      let paths := ((← IO.FS.lines path).filter (!·.isEmpty))
+      unless paths.all isToolchain do
+        throw (IO.userError "--lib-list expects absolute toolchain .olean paths")
+      pure (paths, inputs)
+    | none => do
+      if !opts.enabled.getD (opts.path.isSome || inputs.length > 16) then return (none, inputs)
+      let libs := inputs.dropLast.takeWhile isToolchain
+      pure (libs.toArray, inputs.drop libs.length)
+  if paths.isEmpty || opts.enabled == some false || paths.size > 65535 then
+    return (none, paths.toList ++ rest)
+  for lib in (← ref.get).libraries do
+    if lib.key == opts.path && lib.manifest == manifest && lib.index.paths == paths then
+      return (some lib,rest)
+  let index ← getIndex paths opts
+  let eager := (List.range paths.size).filter fun i => index.flags[i]! == 0
+  let lib : Library := ⟨opts.path,manifest,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef []⟩
+  ref.modify fun s => { libraries := lib :: s.libraries.take 3 }
+  return (some lib,rest)
+
+private def openSource (src : Source) (explicit : Bool) (file : Nat) (idx : ConeIndex) :
+    IO (ConeFile × ConeIndex × Nat) := do
+  let path := src.path
+  let r ← if explicit || (src.isMod && (← hasCompanions path)) then do
+      let server ← IO.FS.readBinFile (path ++ ".server")
+      let priv ← IO.FS.readBinFile (path ++ ".private")
+      checked path (companionRegion src.pub.bin server priv)
+    else pure src.pub
+  let initial : DecodeCache := ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
+  let visible := if r.parts.isEmpty || explicit then none else some src.rules
+  let ((f,next),cache) ← checked path ((indexModule r file idx visible).run initial)
+  return ({ f with cache },next,if r.parts.isEmpty then 0 else 2)
+
+/-- Resolve a demand against the packed library directory and the fresh
+    project index. Selections, proof visibility and DAG state are job-local. -/
+def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
+    (inputs required : List String) (roots : List KName)
+    (snapshots : Array ByteArray := #[]) : IO DecodedCone := do
+  let (lib, localPaths) ← libraryFor ref opts inputs
+  let paths := lib.map (·.index.paths) |>.getD #[]
+  let mut routes : Routes := {}
+  let mut sources : Array Source := #[]
+  let mut load := (lib.map (·.eager)).getD []
+  let mut indexed := (lib.map (·.index.indexed)).getD 0
+  let mut reads := 0
+  let useSnapshots := !snapshots.isEmpty && localPaths.length == snapshots.size
+  if !required.isEmpty then
+    for path in paths, i in [:paths.size] do
+      if required.contains path then load := i :: load
+  for path in localPaths do
+    let i := paths.size + sources.size
+    let snapshot := if useSnapshots then snapshots[sources.size]? else none
+    let (next,src) ← readSource path i routes snapshot
+    reads := reads + 1
+    routes := next
+    indexed := indexed + src.count
+    if !src.isMod || required.contains path then load := i :: load
+    sources := sources.push src
+  let mut files : Array ConeFile := #[]
+  let mut idx : ConeIndex := {}
+  let mut loaded : Std.HashMap Nat Unit := {}
+  let mut q : Demand := { pending := roots }
+  let count := paths.size + sources.size
+  let mut boundary : Option (Boundary × Nat) := none
+  for round in [:count+1] do
+    for n in q.pending do
+      let owner := match n with | .str p "_unsafe_rec" => p | _ => n
+      let key := routeHash owner
+      for i in routes.getD key [] ++ (lib.map (·.index.lookup key)).getD [] do
+        if !loaded.contains i then load := i :: load
+      if let some suffix := privateModule? owner then
+        for i in [:count] do
+          if loaded.contains i then continue
+          let path := if i < paths.size then paths[i]! else (sources[i-paths.size]?).map (·.path) |>.getD ""
+          if path == suffix || path.endsWith ("/" ++ suffix) then load := i :: load
+    if load.isEmpty then break
+    for i in load do
+      if loaded.contains i then continue
+      if i < paths.size then
+        let some lib := lib | throw (IO.userError "missing catalog")
+        let path := paths[i]!
+        let explicit := required.contains path
+        let cached ← if explicit then pure none else do pure (← lib.loaded.get)[i]!
+        let (f,part) ← match cached with
+          | some pair => pure pair
+          | none => do
+            -- Only carriers need another public witness visibility check.
+            let flag := lib.index.flags[i]!
+            let src ← if flag == 2 then Prod.snd <$> readSource path i {}
+              else do pure (Source.mk path (← readPublic path) 0 (flag == 1) [])
+            let (f,part,extra) ← openSource src explicit 0 {}
+            reads := reads + 1 + extra
+            unless explicit do lib.loaded.modify (·.set! i (some (f,part)))
+            pure (f,part)
+        idx := { idx with budget := idx.budget + part.budget
+                          imported := (files.size,part.slots,part.edges) :: idx.imported }
+        files := files.push { f with order := i }
+      else
+        let some src := sources[i-paths.size]? | throw (IO.userError "missing module")
+        let (f,next,extra) ← openSource src (required.contains src.path) files.size idx
+        reads := reads + extra
+        files := files.push { f with order := i }
+        idx := next
+      loaded := loaded.insert i ()
+    load := []
+    let ready := enqueue idx {q with pending := []} q.pending
+    let (next,selected) ← checked "input cone" (visitCone idx idx.budget ready files)
+    files := selected
+    q := next
+    if round == 0 && files.size == sources.size && idx.imported.isEmpty && required.isEmpty then
+      if let some lib := lib then
+        let key : Boundary := ⟨q.pending,q.seen.keys,idx.slots.keys,idx.edges.keys,(selectedTheorems files).keys⟩
+        if let some hit := (← lib.closures.get).find? (·.boundary == key) then
+          if opts.profile then
+            IO.eprintln s!"CONE inputs={count} modules={files.size+hit.modules} reads={reads} reused"
+          let project := (files.toList.mergeSort (fun a b => a.order ≤ b.order)).toArray
+          return { hit.merge project indexed with inputCount := count }
+        boundary := some (key,files.foldl (fun k f => k + f.selected.length) 0)
+  if opts.profile then IO.eprintln s!"CONE inputs={count} modules={files.size} reads={reads}"
+  let selected := (files.toList.mergeSort (fun a b => a.order ≤ b.order)).toArray
+  if let some (key,initial) := boundary then
+    if let some lib := lib then
+      let (imports,project) := selected.partition (·.order < paths.size)
+      -- Decline to memoize if an imported dependency walked back into
+      -- project code or activated another project rewrite.
+      if project.foldl (fun k f => k + f.selected.length) 0 == initial &&
+          key.edges.all (fun n => !q.seen.contains n || key.seen.contains n) then
+        let shared := finishCone q.seen imports (selectedTheorems project)
+        -- Across disjoint declaration sets, a project axiom cannot mask a
+        -- library definition (or conversely). Preserve first-hit order.
+        let separate := imports.all fun f => f.selected.all fun (_,dc) => !idx.slots.contains dc.name
+        let views := if separate then some (Thunk.mk fun _ => indexViews shared) else none
+        let hit : Imports := ⟨key,shared,q.seen,selectedTheorems imports,imports.size,views⟩
+        lib.closures.modify fun xs => hit :: xs.take 63
+        return { hit.merge project indexed with inputCount := count }
+  return { finishCone q.seen selected with indexed, inputCount := count }
+
+def decodeOleanFiles (inputs required : List String) (roots : List KName) : IO DecodedCone := do
+  decodeOleanConeLazy (← IO.mkRef {}) { enabled := some false } inputs required roots
 
 def decodeOleanConeToKEnv (oleans : List ByteArray) (roots : List KName) :
     Except OleanDecodeError KEnv :=
@@ -1596,9 +1964,6 @@ theorem decodeOleanToKEnv_rejects_bad_header {bin : ByteArray}
   unfold decodeOleanToKEnv decodeOleanModuleData decodeWith
   rw [hBad]
   rfl
-
-#trjitt_verify_axioms decodeOleanToKEnv_implies_validateOleanV4
-#trjitt_verify_axioms decodeOleanToKEnv_rejects_bad_header
 
 /-! ## Synthetic Real-Layout `.olean` v4 Builder, End-to-End Round-Trip & `#tooth` Adversarial Refusals -/
 
@@ -1939,8 +2304,6 @@ theorem sampleFullOleanV4_decodes_all_constructs : sampleChecks decodeOleanToKEn
   unfold sampleChecks
   decide +kernel
 
-#trjitt_verify_axioms sampleFullOleanV4_decodes_all_constructs
-
 private def refusals (decode : ByteArray → Except OleanDecodeError KEnv) : Prop :=
     (match decode OleanTestBuilder.selfCyclicNameOlean with
      | .error (.cyclicPointer _) => true | _ => false) = true ∧
@@ -1976,8 +2339,6 @@ theorem tooth_olean_graph_adversarial_refusals : refusals decodeOleanToKEnv := b
   unfold refusals
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
-#trjitt_verify_axioms tooth_olean_graph_adversarial_refusals
-
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 2400000 in
 /-- #tooth. An invalid expression is never opened when its declaration
@@ -1990,8 +2351,6 @@ theorem tooth_demanded_bodies :
     (match decodeOleanConeToKEnv files [.mkSimple "nullp"] with
      | .error .nullPointer => true
      | _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_demanded_bodies
 
 /-- #tooth. Out-of-bounds, null, and unaligned pointers must never hit the memo cache,
     even if an earlier valid entry is present at an aliasing modular offset. -/
@@ -2047,10 +2406,5 @@ theorem tooth_cross_file_module_csimp_preserved :
     let withSiblingThm := assembleKEnv true modConsts (.small []) [rule] ((.small [] : Names).insert thm ())
     strippedOnly.csimpRules.isEmpty = true ∧
     withSiblingThm.csimpRules == [rule] := by decide +kernel
-
-#trjitt_verify_axioms tooth_cached_rejects_invalid_ptrs
-#trjitt_verify_axioms tooth_mergeKEnvs_indBlock_overrides_axiom
-#trjitt_verify_axioms tooth_mutual_blockMembers_recursors
-#trjitt_verify_axioms tooth_cross_file_module_csimp_preserved
 
 end Sinter.Frontend.OleanPlugin

@@ -22,8 +22,6 @@ theorem chunk_example :
     evalPureModule 128 m args = some (encode [3,1,2,1,2,1,2]) ∧
     evalPureModule 128 (upliftModule m) args = some (encode [3,1,2,1,2,1,2]) := ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms chunk_example
-
 theorem append_examples :
     let x := encode [8,9]
     let y := encode [3,4]
@@ -60,8 +58,6 @@ theorem scan_example :
     evalPureModule 128 (upliftModule raw) args = some (.scalar 3) ∧
     evalPureModule 64 (upliftModule raw) [consV (.scalar 1) (.scalar 42),nilV,nilV] = none :=
   ⟨rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms scan_example
 
 theorem stream_example :
     let m := streamM (.fold .add)
@@ -128,11 +124,4 @@ theorem tooth_same_fuel :
     evalPureModule 5 (upliftModule m) args = none ∧
     evalPureModule 6 (upliftModule m) args = some (.scalar 3) := ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms append_examples
-#trjitt_verify_axioms tooth_append
-#trjitt_verify_axioms stream_example
-#trjitt_verify_axioms tooth_shared
-#trjitt_verify_axioms promoted
-#trjitt_verify_axioms tooth_subtraction
-#trjitt_verify_axioms tooth_same_fuel
 end Sinter.Perceus.Uplift.Test

@@ -1,8 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Cert.CheckNative
 import Sinter.Opt.SsaSpillSplit
 
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Backend.TreeScan.Tests
 open Sinter.Ir Sinter.Cert Sinter.Opt
 
@@ -45,7 +47,9 @@ theorem optimalDiamond :
       (List.range 8).all fun i =>
         match evalModule 20 testModule [i.toUInt64] #[] with
         | some (.returned v _ _) => i.toUInt64 == v
-        | _ => false := by decide +kernel
+        | _ => false := by
+    rw [evalModule_eq_indexed]
+    decide +kernel
 
 set_option maxRecDepth 131072 in
 theorem stackDiamond :
@@ -53,12 +57,8 @@ theorem stackDiamond :
     p.numSpills == 2 && checkAllocNonAliasing diamond p 0 &&
       (List.range 8).all fun i => p.locOf (8+i).toUInt16 == .spill 0 := by decide +kernel
 
-#trjitt_verify_axioms hullPressure
-#trjitt_verify_axioms optimalDiamond
-#trjitt_verify_axioms stackDiamond
-
--- The first add raises pressure to three. MIN evicts the second
--- parameter, whose next use comes after both other operands die.
+-- The first add raises pressure to three. The weighted plan spills
+-- the first sum and assigns its reload a fresh register.
 private def peak := SinterFunc.ofSlots "peak" 2 .i64
   #[.i64,.i64,.tok,.i64,.i64,.i64,.i64,.i64] #[⟨0,4,0,2,2⟩]
   #[.aluImm .add64 3 0 1, .alu .add64 4 3 0, .alu .add64 5 4 1,
@@ -75,12 +75,12 @@ theorem splitAcrossPeak :
     let m : SinterModule := { funcs := #[peak], entryFunc := 0 }
     let n := { m with funcs := #[f] }
     checkSsaSplit m n && checkAllocNonAliasing f p 2 &&
-      f.numOps == 6 && inGpr (p.locOf 1) && p.locOf 6 == .spill 0 && inGpr (p.locOf 7) &&
+      f.numOps == 6 && inGpr (p.locOf 1) && p.locOf 3 == .spill 0 && inGpr (p.locOf 6) && inGpr (p.locOf 7) &&
       match evalModule 6 n [19,3] #[] with
       | some (.returned v _ _) => v == 42
-      | _ => false := by decide +kernel
-
-#trjitt_verify_axioms splitAcrossPeak
+      | _ => false := by
+    rw [evalModule_eq_indexed]
+    decide +kernel
 
 -- The countdown is the farthest of three entry arguments. It
 -- reloads on the edge to the header and stays resident on the latch.
@@ -105,9 +105,9 @@ theorem preheaderReload :
       scheduleParallelMoves p p [7,8] [5,6] false == [] &&
       match evalModule 40 m [3,17,19] #[] with
       | some (.returned v _ snaps) => v == 42 && snaps.length == 4
-      | _ => false := by decide +kernel
-
-#trjitt_verify_axioms preheaderReload
+      | _ => false := by
+    rw [evalModule_eq_indexed]
+    decide +kernel
 
 /-- Self-loop (`1 -> 1`) carrying both a block parameter (`r3`) and an outer loop-invariant
     value (`r0`, defined in block 0) across the back-edge, plus an exit reading `r3`. -/
@@ -138,7 +138,9 @@ theorem selfLoopLivenessAndAlloc :
        | _, _ => false) &&
       match evalModule 40 m [5, 10] #[] with
       | some (.returned v _ _) => v == 35
-      | _ => false := by decide +kernel
+      | _ => false := by
+    rw [evalModule_eq_indexed]
+    decide +kernel
 
 /-- Out-of-order unreachable component (`blk 2 -> blk 1`, with `blk 1` numerically before `blk 2`):
     `blk 2` defines `r2`, `blk 1` uses `r2` alongside a simultaneously live `r3`.
@@ -181,10 +183,6 @@ theorem leafUsesCallerSavedZeroPushes :
     (X64.emitPrologue sampleFinalizeFunc p10).view == [] &&
     (X64.emitPrologue sampleFinalizeFunc p9).view == [] := by decide +kernel
 
-#trjitt_verify_axioms selfLoopLivenessAndAlloc
-#trjitt_verify_axioms unreachableOutOfOrderNonAliasing
-#trjitt_verify_axioms leafUsesCallerSavedZeroPushes
-
 /-- Three nested loops. The innermost loop has two latches, which must
     not be counted as two independent levels of nesting. Block 8 is dead. -/
 private def nested : Flow :=
@@ -196,5 +194,24 @@ theorem tooth_nested_weights :
     blockWeights (Min.loops nested (dominators nested)).depth =
       #[1,8,64,512,512,512,8,1,1] := by decide +kernel
 
-#trjitt_verify_axioms tooth_nested_weights
+-- Both entries to the cycle bypass the other node. Neither is a natural
+-- header. Two predecessors outside the reachable subgraph stay unmarked.
+theorem tooth_irreducible :
+    let flow : Flow := ⟨#[],#[],#[[],[0,2,3],[0,1,4],[],[]],#[[1,2],[2],[1],[1],[2]],#[],#[],#[],#[]⟩
+    let ls := Min.loops flow (dominators flow)
+    ls.depth = #[0,0,0,0,0] ∧ ls.heads = #[false,false,false,false,false] := by decide +kernel
+
+-- The last read of r1 unlocks the earlier r0 → r1 before r4 → r5.
+-- Two independent spill cycles use the temporary in their own bank.
+theorem tooth_copy_priority :
+    let p : AllocPlan := {
+      numPhysUsed := 6, numSimdUsed := 1, numSpills := 2, numSpill128 := 1,
+      locs := #[.physGpr 0,.physGpr 1,.physGpr 2,.physGpr 3,.physGpr 4,.physGpr 5,
+                .spill 0,.spill 1,.physSimd 0,.spill128 0,.erased], liveAtObs := [] }
+    let xs : List VReg := [0,1,1,4,6,7,8,9,0,1]
+    let ys : List VReg := [1,2,3,5,7,6,9,8,0,10]
+    scheduleParallelMoves p p xs ys false =
+      [.copy 1 2,.copy 1 3,.copy 0 1,.copy 4 5,.save 6,.copy 7 6,.restore 7] ∧
+    scheduleParallelMoves p p xs ys true = [.save 8,.copy 9 8,.restore 9] := by decide +kernel
+
 end Sinter.Backend.TreeScan.Tests

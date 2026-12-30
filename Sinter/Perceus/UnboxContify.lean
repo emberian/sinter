@@ -57,8 +57,6 @@ theorem tooth_escape :
     checkNonEscaping (.ifScalar (.scalar 1) (.ret (.scalar 0)) (.jmp 3 [.var 1])) 1 = false :=
   ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_escape
-
 inductive Rep where
   | atom (a : AnfAtom)
   | box (tag : UInt16) (fields : List AnfAtom)
@@ -219,7 +217,6 @@ theorem projection {σ : PureEnv} {fs : List AnfAtom} {vs : List PureVal}
       | zero => cases ha; exact hb.symm
       | succ i => exact ih ht ha
 
-
 private theorem outside (ys : List Nat) (ws : List PureVal) (τ : PureEnv) (x : Nat) (h : x ∉ ys) :
     (τ.bindMany ys ws).lookup? x = τ.lookup? x := by
   induction ys generalizing τ ws with
@@ -287,20 +284,6 @@ theorem select_ok (t : UInt16) (vs : List PureVal) (as : List AnfAlt) :
     cases a with
     | mk tag sc ps e =>
       cases sc <;> simp [findMatchingPureAlt,selectArm,ih] <;> split <;> rfl
-
-#trjitt_verify_axioms valid_nil
-#trjitt_verify_axioms arg_ok
-#trjitt_verify_axioms args_ok
-#trjitt_verify_axioms atom_bind
-#trjitt_verify_axioms atoms_bind
-#trjitt_verify_axioms same_bind
-#trjitt_verify_axioms shadow
-#trjitt_verify_axioms extend_ok
-#trjitt_verify_axioms vals_len
-#trjitt_verify_axioms alias_ok
-#trjitt_verify_axioms projection
-#trjitt_verify_axioms fields_read
-#trjitt_verify_axioms select_ok
 
 inductive Action where
   | emit (r : AnfRhs)
@@ -383,7 +366,6 @@ def rewriteExp (ds : List AnfFunDecl) (loop : Option Nat) : Nat → Scope → An
         return .cases y (← as.mapM (lowerArm visit s x)) (← lowerDefault visit s d)
       | _ => none
     | _ => none
-
 
 /-! Each successful rewrite simulates a block in both directions. The caller
     supplies smaller calls as hypotheses, including any tail edge redirected
@@ -566,7 +548,6 @@ private def Sim (c : Frame) (b : Nat) :=
   ∀ s ρ σ e e' i j, Valid s ρ σ → rewriteExp c.ds c.loop b s e = some e' → Enough c b i j →
     Dir c.fw (evalPureExp i c.ds ρ [] e) (evalPureExp j c.os σ c.js e')
 
-
 private def arms (i : Nat) (ds : List AnfFunDecl) (ρ : PureEnv) (js : List PureJp)
     (v : PureVal) (as : List AnfAlt) (d : Option AnfExp) :=
   match findMatchingPureAlt v as with
@@ -642,7 +623,6 @@ private theorem exit_ok {c : Frame} (hc : Calls c)
   next =>
     rw [tail _ _ _ _ _ hb]
     exact (hc i j f vs hf).1
-
 
 private theorem let_read (i : Nat) (ds : List AnfFunDecl) (ρ : PureEnv) (js : List PureJp)
     (x : Nat) (r : AnfRhs) (body : AnfExp) :
@@ -774,7 +754,6 @@ private theorem rewrite_ok {c : Frame} (hc : Calls c) (b : Nat) : Sim c b := by
             rw [case_read hv']
             exact arms_ok ih hs hv hf' hb hd
 
-
 mutual
 private def tailTarget : AnfExp → Option Nat
   | .letVal _ _ e => tailTarget e
@@ -844,9 +823,6 @@ theorem statePairLoopBench_allocations :
       | .jp 0 [0,1] (.ifScalar _ (.letVal _ _ (.letVal _ _ (.jmp 0 _))) _) (.jmp 0 _) => true
       | _ => false) = true := ⟨rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms nested_case_pruned
-#trjitt_verify_axioms statePairLoopBench_allocations
-
 /-- The same wrapper is called in three contexts. A field consumer gets
     the unboxed worker, a returning caller keeps the boxed ABI, and an
     unsupported array operation causes only its own declaration to fall back. -/
@@ -875,8 +851,6 @@ theorem tooth_tuple_family_fallback :
     evalPureModule 16 {out with entryFunc := 3} [.array [.scalar 15]] =
       some (.ctor 0 [.scalar 15,.scalar 9]) :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_tuple_family_fallback
 
 private def Joined (ds : List AnfFunDecl) (f : Nat) (js : List PureJp) :=
   ∃ d body ρ, ds[f]? = some d ∧ block ds (some f) d = some body ∧
@@ -1099,11 +1073,6 @@ theorem optimize_unboxContify_sound (m : AnfModule) (l : Specialize.Limits)
     (∃ j, evalPureModule j (unboxContify (Specialize.optimizeAnf m l)) xs = some v) :=
   (Specialize.optimizeAnf_sound m l xs v).trans (unboxContify_sound _ xs v)
 
-#trjitt_verify_axioms unboxKnownCtors_sound
-#trjitt_verify_axioms unboxContify_sound
-#trjitt_verify_axioms optimize_unboxContify_sound
-
-
 /-! Independent semantics of the escape test. The operand environment is
     split at the allocation site. Only field reads and case dispatch can
     consult the separate tag and fields. A binding in the inner segment
@@ -1250,7 +1219,6 @@ private theorem active_bind {q : Virtual} {p : PureEnv} {ps : List Nat} {vs : Li
       obtain ⟨ha,hb⟩ := ih (p := p.bind x v) (vs := vs) (Nat.succ.inj hl) h
       simp [active,PureEnv.bind] at ha hb ⊢
       exact ⟨ha.2,ha.1,hb⟩
-
 
 private theorem match_safe (v : PureVal) (as : List AnfAlt) {ps : List Nat} {vs : List PureVal}
     {e : AnfExp} (h : findMatchingPureAlt v as = some (ps,vs,e)) (x : Nat) :
@@ -1415,9 +1383,6 @@ theorem checkNonEscaping_sound (body : AnfExp) (x : Nat) (h : checkNonEscaping b
       Virtual.eval ⟨x,t,vs,ρ⟩ ds k [] [] body :=
   Virtual.eval_ok ⟨x,t,vs,ρ⟩ ds k [] [] body (by simp) (fun _ => h)
 
-#trjitt_verify_axioms checkNonEscaping_sound
-
-
 def statePairSSA :=
   lowerAnfToSinterModule (perceusCompileModule (unboxContify statePairLoopBench))
 
@@ -1425,7 +1390,5 @@ set_option maxRecDepth 65536 in
 theorem statePairLoopBench_lowered :
     Sinter.Ir.checkModuleWf statePairSSA = true ∧
     Scalar.runWord statePairSSA 2 = some (tagScalar 42) := by decide +kernel
-
-#trjitt_verify_axioms statePairLoopBench_lowered
 
 end Sinter.Perceus.UnboxContify

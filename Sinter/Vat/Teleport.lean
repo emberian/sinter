@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Backend.RegAlloc
 import Sinter.Vat.Fork
 
@@ -21,9 +22,10 @@ interface for callers certified against the old budget.
 
 set_option autoImplicit false
 
+set_option Elab.async false
 namespace Sinter.Vat
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 open Sinter.Ir Sinter.Backend
 
 /-! ## 1. Canonical Portable Vat Essence Wire Format (`MVAT` v1 and v2, `< 200 KB`) -/
@@ -336,7 +338,7 @@ private theorem flatMap_u64Bytes_split : ∀ (ws : List UInt64) (i : Nat) (hi : 
       rw [h8]; omega
 
 set_option maxHeartbeats 1200000 in
-/-- **Portable Canonical Vat Essence Binary Codec Round-Trip Theorem (`#trjitt_verify_axioms`)**:
+/-- **Portable Canonical Vat Essence Binary Codec Round-Trip Theorem**:
     Every well-formed `VatEssence` (`< 200 KB`) round-trips through `serializeEssence` and
     `deserializeEssence` to the exact same `VatEssence` structure! -/
 theorem body_roundtrip (e : VatEssence) (hwf : e.wf = true) :
@@ -594,8 +596,6 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
     deserializeEssence (serializeEssence e) = some e :=
   (body_roundtrip e hwf).1
 
-#trjitt_verify_axioms deserializeEssence_serializeEssence
-
 end MVATv1
 
 /-! ## 2. `< 15 µs` Bounded-Slack `ObservePt` Roll-Forward & Cross-ISA Teleportation Theorem -/
@@ -796,7 +796,7 @@ private theorem recoverObserveState_eq_regs (regs : Array UInt64)
 
 namespace MVATv1
 
-/-- **Bounded-Slack Cross-ISA Live Vat Teleportation Equivalence Theorem (`#trjitt_verify_axioms`)**:
+/-- **Bounded-Slack Cross-ISA Live Vat Teleportation Equivalence Theorem**:
     Suppose an active execution `st` on the source ISA (`x86-64` or `ARM64`) is interrupted at ANY
     instruction and rolled forward `slackUsed ≤ maxSlack` steps (`< 15 µs`) to `ObservePt obsId` (`stObs`
     with `stObs.blkId < fn.blocks.size`, `stObs.pc < UInt32.max`, single arena `#[a0]`, and `< 200 KB`
@@ -892,8 +892,6 @@ theorem teleport_observePt_equiv
           rw [hPcSub, hA0, ← hArenas]
         · rw [hRunSplit, hStepObs]
   · simp [hf] at hAtObs
-
-#trjitt_verify_axioms teleport_observePt_equiv
 
 end MVATv1
 
@@ -1014,8 +1012,6 @@ theorem deserializeEssence_serializeEssence (e : VatEssence) (hwf : e.wf = true)
   rw [serializeEssence, ite_eq_left hwf, deserializeEssence, ite_eq_right bound, ite_eq_left tagged, restored,
       decode, Option.bind_some, hu]
 
-#trjitt_verify_axioms deserializeEssence_serializeEssence
-
 /-! #### Portable caller stack and observation history
 
 The suffix starts with the exact low words seen by the diagnostic observation.
@@ -1106,8 +1102,6 @@ theorem continuation_roundtrip (s : ExecState) (small : (continuationWords s).si
   simp only [readContinuation, continuationWords, List.toList_toArray, getFile_putFile s.regs _ (by omega)]
   simp [getHistory_frames s.frames s.snaps _ (Nat.le_refl _) (by omega)]
 
-#trjitt_verify_axioms continuation_roundtrip
-
 /-- Capture portable `< 200 KB` `VatEssence` bytes at an `ObservePt` from source ISA physical registers
     and stack spill slots `(readGprSrc, readSpillSrc)` using `RegAlloc.recoverObserveState`! -/
 def captureEssence (vatId schemaEpoch : UInt32) (livePinsMask : UInt64)
@@ -1176,8 +1170,6 @@ theorem teleport_v128_regsHi_preserved :
     let pkt := captureTeleportPacket 1 1 0xFF 7 stObs [(0, .physSimd 0)] (fun _ => 0x1111) (fun _ => 0)
     (resumeTeleportPacket pkt).map (fun s => (s.regs, s.regsHi)) =
       some (#[0x1111], #[0x2222]) := rfl
-
-#trjitt_verify_axioms teleport_v128_regsHi_preserved
 
 /-! ### Liveness after an observation -/
 
@@ -1574,8 +1566,6 @@ theorem stepState_live_equiv (m : SinterModule) (s : ExecState) (ys : Array UInt
         exact fun r hr => ⟨h'.read r (fun mem => hdisjoint r hr (List.mem_filter.mp mem).1), rfl⟩
   · left; simp [stepState, hf]
 
-#trjitt_verify_axioms stepState_live_equiv
-
 /-- Full outcome equality for arbitrary low scratch contents. When high words
     are restored verbatim, agreeing on the live low words suffices wherever
     the source trace covers every read before the next definition. -/
@@ -1600,8 +1590,6 @@ theorem runSteps_live_equiv (fuel : Nat) (m : SinterModule) (s t : ExecState)
     · have lt' : ¬r.toNat < t.regs.size := by rwa [← size]
       simp [rdReg, lt, lt']
   exact (congrArg (runSteps fuel m) dst).trans (run_covered fuel m s t.regs _ agree cover)
-
-#trjitt_verify_axioms runSteps_live_equiv
 
 /-- The actual observation appends the original low file to the history. -/
 def afterObserve (s : ExecState) (obs : UInt32) : ExecState :=
@@ -1680,8 +1668,6 @@ theorem teleport_observePt_live_equiv
   · rw [splitRun, step]
     exact run_covered remFuel m (afterObserve stObs obsId) ys _ agree hcover
 
-#trjitt_verify_axioms teleport_observePt_live_equiv
-
 /-- The original sufficient condition is the special case with no
     outstanding scratch differences. The v2 bound includes all three files. -/
 theorem teleport_observePt_equiv
@@ -1726,8 +1712,6 @@ theorem teleport_observePt_equiv
       (by rw [empty]; cases remFuel <;> rfl)
   exact ⟨slack, dst, resume, run⟩
 
-#trjitt_verify_axioms teleport_observePt_equiv
-
 /-! ## 3. Concrete Multi-Hop `x86-64 → ARM64 → x86-64` Mid-Loop Live Teleportation Witness (`Rule 14`) -/
 
 /-- Populate physical host registers and spill slots from a non-overlapping `ObservePt` side-table
@@ -1765,8 +1749,6 @@ theorem teleport_simd_spill_and_frame :
       some (#[11, 22], #[33, 44], #[66]) ∧
     (resumeTeleportPacket pkt (priorRegsHi := some #[])).map (·.regsHi) = some #[] :=
   ⟨rfl, rfl⟩
-
-#trjitt_verify_axioms teleport_simd_spill_and_frame
 
 namespace SampleHopOne
 
@@ -1816,16 +1798,12 @@ theorem sampleDoubleTeleport_hop1_satisfies_live_cover :
     (by decide) (by decide) (by decide)
     (fun r l mem => beq_iff_eq.mp (List.all_eq_true.mp physical (r, l) mem)) cover).2.2
 
-#trjitt_verify_axioms sampleDoubleTeleport_hop1_satisfies_live_cover
-
 open SampleHopOne in
 set_option maxRecDepth 32768 in
 /-- `#tooth` Losing the live loop index is observable at the very next compare. -/
 theorem tooth_hop1_missing_read_refused :
     readsCovered 32 sampleTailLoopModule (afterObserve obs 7)
       (missingWords obs.regs ((map.map Prod.fst).erase 4)) = false := rfl
-
-#trjitt_verify_axioms tooth_hop1_missing_read_refused
 
 /-- Check the same byte stream that is consumed by the receiver. -/
 private def packetHop (e : VatEssence) : Nat × Option ExecState :=
@@ -1866,7 +1844,7 @@ private def runDoubleHopWith (transfer : VatEssence → Nat × Option ExecState)
   let (_, _, _, arm64ObsMap) := arm64Plan.liveAtObs.head!
   let stepN (n : Nat) (s : ExecState) : Option ExecState :=
     (List.range n).foldlM (init := s) fun cur _ =>
-      match stepState sampleTailLoopModule cur with
+      match indexedStep sampleTailLoopModule cur with
       | some (.next nxt) => some nxt
       | _                => none
   match SampleHopOne.interrupt with
@@ -1895,7 +1873,7 @@ private def runDoubleHopWith (transfer : VatEssence → Nat × Option ExecState)
             match hop2 with
             | none => false
             | some stBackOnX64 =>
-              match runSteps 32 sampleTailLoopModule stBackOnX64 with
+              match indexedRun 32 sampleTailLoopModule stBackOnX64 with
               | some (.returned rv arenas snaps) =>
                 x64Plan.numSpills > 0 && arm64Plan.numSpills == 0 &&
                 slack1 ≤ 8 && slack2 ≤ 8 &&
@@ -1920,6 +1898,26 @@ theorem tooth_corrupted_essence_magic_refused :
      let bad := pkt.set! 0 0x00
      pkt.size > 64 && (deserializeEssence bad).isNone) = true := rfl
 
+private theorem oversize_refused (payload : ByteArray) (hSz : payload.size = essenceMaxBytes) :
+    (let huge : VatEssence := {
+       vatId := 1, obsId := 7, funcId := 0, blkId := 1, resumePc := 4,
+       schemaEpoch := 1, livePinsMask := 0,
+       regs := #[],
+       arena0Meta := (0, 0, 0),
+       arena0Bytes := payload }
+     !huge.wf && (serializeEssence huge).size == 0 && (deserializeEssence huge.arena0Bytes).isNone) = true := by
+  have hWfFalse : ({ vatId := 1, obsId := 7, funcId := 0, blkId := 1, resumePc := 4,
+                     schemaEpoch := 1, livePinsMask := 0, regs := #[], arena0Meta := (0, 0, 0),
+                     arena0Bytes := payload } : VatEssence).wf = false := by
+    simp [VatEssence.wf, VatEssence.wireBytesLen, hSz]
+  have hDesNone : deserializeEssence payload = none := by
+    unfold deserializeEssence
+    rw [ite_eq_left (Nat.le_of_eq hSz.symm)]
+  dsimp only
+  unfold serializeEssence
+  rw [hWfFalse, hDesNone]
+  rfl
+
 /-- `#tooth` #2: An essence snapshot exceeding `< 200 KB` (`204,800 B`) is refused by both
     `VatEssence.wf` and `serializeEssence`, and an incoming `≥ 200 KB` packet is refused by `deserializeEssence`! -/
 theorem tooth_oversize_200kb_essence_refused :
@@ -1930,26 +1928,8 @@ theorem tooth_oversize_200kb_essence_refused :
        arena0Meta := (0, 0, 0),
        arena0Bytes := { data := ⟨List.replicate essenceMaxBytes 0⟩ } }
      !huge.wf && (serializeEssence huge).size == 0 && (deserializeEssence huge.arena0Bytes).isNone) = true := by
-  have hSz : ({ data := ⟨List.replicate essenceMaxBytes (0 : UInt8)⟩ } : ByteArray).size = essenceMaxBytes := by
-    show (List.replicate essenceMaxBytes (0 : UInt8)).length = essenceMaxBytes
-    exact List.length_replicate
-  have hWfFalse : ({ vatId := 1, obsId := 7, funcId := 0, blkId := 1, resumePc := 4,
-                     schemaEpoch := 1, livePinsMask := 0, regs := #[], arena0Meta := (0, 0, 0),
-                     arena0Bytes := { data := ⟨List.replicate essenceMaxBytes 0⟩ } } : VatEssence).wf = false := by
-    unfold VatEssence.wf VatEssence.wireBytesLen
-    rw [hSz]
-    decide
-  have hDesNone : deserializeEssence { data := ⟨List.replicate essenceMaxBytes 0⟩ } = none := by
-    unfold deserializeEssence
-    rw [ite_eq_left (Nat.le_of_eq hSz.symm)]
-  dsimp only
-  unfold serializeEssence
-  rw [hWfFalse, hDesNone]
-  rfl
-
-#trjitt_verify_axioms sampleDoubleTeleport_x64_arm64_x64_bit_exact
-#trjitt_verify_axioms tooth_corrupted_essence_magic_refused
-#trjitt_verify_axioms tooth_oversize_200kb_essence_refused
+  apply oversize_refused
+  exact List.length_replicate
 
 end Sinter.Vat
 

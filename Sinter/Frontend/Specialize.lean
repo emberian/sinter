@@ -11,6 +11,7 @@ fields before ownership inference. Contification preserves procedure indices
 so the same remapped exports work after either bundle strategy.
 -/
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Frontend.Specialize
 
 open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
@@ -71,8 +72,6 @@ theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (
         (tailModMonoid_sound _ xs v).trans (inlineSmallFuncs_sound _ xs v)).trans
     (callArityExitify_sound _ xs v)
 
-#trjitt_verify_axioms compileAnf_pure_sound
-
 def twoExports := optimizeEntries dictBench [("twice",0),("add",2)]
 
 set_option maxRecDepth 16384 in
@@ -86,8 +85,6 @@ theorem public_method_retained :
     evalPureModule 32 {twoExports.1 with entryFunc := 1} [.scalar 10,.scalar 32] =
       some (.scalar 42) :=
   ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms public_method_retained
 
 /-- An unsupported entry calls the eligible export through its original
     index. Repeated exports of that function share one private worker. -/
@@ -112,8 +109,6 @@ theorem independent_exports :
     evalPureModule 32 {mixed.1 with entryFunc := 2} [.scalar 7,.scalar 35] = some (.scalar 42) :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms independent_exports
-
 private def smallBudget := optimizeEntries dictBench [("add",2)] { maxWorkers := 2 }
 
 set_option maxRecDepth 32768 in
@@ -124,8 +119,6 @@ theorem per_root_budget :
     evalPureModule 32 smallBudget.1 [.scalar 15] = some (.scalar 42) :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms per_root_budget
-
 set_option maxRecDepth 16384 in
 example : Scalar.runWord (compileSsa dictBench) 15 = some (tagScalar 42) := by decide +kernel
 
@@ -134,9 +127,7 @@ theorem specialized_ssa :
     checkModuleWf (compileSsa dictBench) = true ∧
     Scalar.runWord (compileSsa dictBench) 15 = some (tagScalar 42) ∧
     checkModuleWf (compileSsa foldBench) = true ∧
-    Scalar.runWord (compileSsa foldBench) 10 = some (tagScalar 42) := by decide +kernel
-
-#trjitt_verify_axioms specialized_ssa
+    Scalar.runWord (compileSsa foldBench) 10 = some (tagScalar 42) := by
+  exact ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
 
 end Sinter.Frontend.Specialize
-

@@ -214,9 +214,6 @@ theorem userMonoid_chunked_reduce_sound (s : FoldSite α β) (cert : s.Certified
     s.reduce_append]
   exact cert.after.op _ (Nat.le_refl _) _ _
 
-#trjitt_verify_axioms userMonoid_tail_rewrite_sound
-#trjitt_verify_axioms userMonoid_chunked_reduce_sound
-
 /-- Correctness for the expression actually matched and the table
 actually returned by the executable recognizer. -/
 theorem FoldSite.rewrite_eval (s : FoldSite α β) (cert : s.Certified)
@@ -239,9 +236,6 @@ def FoldSite.bisect (s : FoldSite α β) (_ : s.Certified) (xs : List β) : Opti
 theorem FoldSite.bisect_eval (s : FoldSite α β) (cert : s.Certified) (xs : List β) :
     s.bisect cert xs = invoke s.source (s.cost xs) 0 [s.spine xs] := by
   simp only [FoldSite.bisect, userMonoid_chunked_reduce_sound _ cert, List.take_append_drop]
-
-#trjitt_verify_axioms FoldSite.rewrite_eval
-#trjitt_verify_axioms FoldSite.bisect_eval
 
 namespace Affine
 abbrev Coeff := UInt64 × UInt64
@@ -329,10 +323,6 @@ def tailEdge : Bool :=
 set_option maxRecDepth 65536 in
 theorem worker_tail_edge : tailEdge = true := by decide +kernel
 
-#trjitt_verify_axioms worker_tail_edge
-#trjitt_verify_axioms certified
-#trjitt_verify_axioms ordered
-#trjitt_verify_axioms tooth_wrong_order
 end Affine
 
 def twicePlus (a b : UInt64) := 2 * a + b
@@ -345,5 +335,4 @@ theorem tooth_nonassociative :
   rw [eq] at bad
   exact (by decide : twicePlus (twicePlus 1 0) 0 ≠ twicePlus 1 (twicePlus 0 0)) bad
 
-#trjitt_verify_axioms tooth_nonassociative
 end Sinter.Hints

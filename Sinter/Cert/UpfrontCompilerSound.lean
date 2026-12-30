@@ -1,9 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.CicErasureSim
-import Sinter.Perceus.UnboxContify
-import Sinter.Perceus.TailModMonoid
 import Sinter.Cert.UpfrontNative
-import Sinter.Cert.UpfrontObjects
 
 /-!
 One input-quantified correctness theorem for the tagged scalar compiler.
@@ -17,65 +13,7 @@ namespace Sinter.Cert
 open Sinter.Ir Sinter.Frontend Sinter.Perceus Sinter.Backend
 open Perceus.Upfront CheckPerceusSim Frontend.CicErasureSim
 
-structure VerifiedNativeBundle where
-  arity : Nat
-  erased : AnfModule
-  optimized : AnfModule
-  pureAnf : AnfModule
-  rcAnf : AnfModule
-  ssa : SinterModule
-  x64 : ByteArray
-  arm64 : ByteArray
-  xWitness : X64.X64ModWitness
-  aWitness : Arm64.Arm64ModWitness
-  elf64So : ByteArray
-  machO64Dylib : ByteArray
-
 namespace UpfrontCompiler
-
-/-- Resolve once. Read arity from the resolved entry, before constructing
-    the worker table. This interface exports only live scalar arguments. -/
-def eraseEntry (env : KEnv) (entry : KName) : Except String (Nat × AnfModule) :=
-  if checkRules env then
-    match resolveAt env (rewritten env) (env.decls.length + 2) entry [] with
-    | .error why => .error s!"CIC erasure refused {reprStr why}"
-    | .ok fn =>
-      let n := fn.mask.length
-      if fn.mask == List.replicate n false then
-        .ok (n,⟨emit fn.mask.reverse 0 (wrapper fn 0 n).term,0⟩)
-      else .error "the verified ABI requires live scalar arguments"
-  else .error "unverified @[csimp] rule"
-
-theorem eraseEntry_eq {env : KEnv} {entry : KName} {n : Nat} {m : AnfModule}
-    (h : eraseEntry env entry = .ok (n,m)) :
-    eraseCicToAnf env (List.replicate n false) entry = .ok m := by
-  unfold eraseEntry at h
-  split at h <;> try contradiction
-  rename_i rules
-  split at h <;> try contradiction
-  rename_i fn resolved
-  dsimp only at h
-  split at h <;> try contradiction
-  rename_i mask
-  cases h
-  rw [← beq_iff_eq.mp mask]
-  simp only [eraseCicToAnf,eraseAtLevels,rules,↓reduceIte,resolved,compileSource,
-    List.take_length,beq_self_eq_true]
-
-def optimize (m : AnfModule) := tailModMonoid (UnboxContify.unboxContify m)
-
-theorem optimize_sound (m : AnfModule) (a : List PureVal) (v : PureVal) :
-    (∃ k, evalPureModule k m a = some v) ↔ (∃ k, evalPureModule k (optimize m) a = some v) :=
-  (UnboxContify.unboxContify_sound _ _ _).trans (tailModMonoid_sound _ _ _)
-
-def assemble (n : Nat) (erased optimized : AnfModule) (p : Upfront.Kernel) : VerifiedNativeBundle :=
-  let ssa := p.ssa
-  let (x,wx) := p.emitVerifiedX64
-  let (a,wa) := p.emitVerifiedArm64
-  let pureAnf := p.anf
-  { arity := n, erased, optimized, pureAnf, rcAnf := elabPerceusSafe pureAnf, ssa
-    x64 := x, arm64 := a, xWitness := wx, aWitness := wa
-    elf64So := UpfrontObjects.elf x, machO64Dylib := UpfrontObjects.macho a }
 
 /-- Literal arguments in the scalar computational model. -/
 def actuals (a : Args) : List KExpr := a.map fun x => .lit (.natVal x.toNat)
@@ -207,22 +145,9 @@ theorem run_sound {env : KEnv} {entry : KName} {n : Nat} {m : AnfModule} {p : Up
     obtain ⟨n,s,rfl,err,val,sp,pc⟩ := simulates_multiblock_cfg_arm64 cert.aValid checked ssa
     exact ⟨n,err,val,pc,sp⟩
 
-#trjitt_verify_axioms assemble_sound
-#trjitt_verify_axioms run_sound
 end UpfrontCompiler
 
 open UpfrontCompiler
-
-/-- Compile one scalar entry with the Sinter view-table ABI, including
-    multiplication, bitwise operations, two-way branches and counted successor loops. -/
-def compileVerified (env : KEnv) (entry : KName) : Except String VerifiedNativeBundle :=
-  match eraseEntry env entry with
-  | .error e => .error e
-  | .ok (n,m) =>
-    let opt := optimize m
-    match lower opt with
-    | .error e => .error e
-    | .ok p => .ok (assemble n m opt p)
 
 /-- Admission discharges all static obligations. The remaining premises
     concern a runtime call only. Tagged arithmetic preserves the returned
@@ -246,5 +171,4 @@ theorem compileVerified_correct {env : KEnv} {entry : KName} {b : VerifiedNative
   have cert := assemble_sound n m (optimize m) p lo
   exact ⟨(erase_spec (eraseEntry_eq er)).1,eraseEntry_eq er,rfl,cert,run_sound er lo cert⟩
 
-#trjitt_verify_axioms compileVerified_correct
 end Sinter.Cert

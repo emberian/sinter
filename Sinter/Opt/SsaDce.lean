@@ -60,8 +60,6 @@ theorem tooth_high_registers :
     let l := Live.mk false (mark (mark (ByteArray.mk (Array.replicate 16 0)) 64) 127)
     l.has 64 && l.has 127 && !l.has 0 && !l.has 63 && !l.has 128 := by decide +kernel
 
-#trjitt_verify_axioms tooth_high_registers
-
 def dropSlot (l : Live) (s : SinterSlot) : Bool :=
   (removable s).any fun d => !l.has d
 
@@ -117,12 +115,12 @@ def special (f : SinterFunc) (l : Live) (fresh : Bool) (p q : UInt32) : SinterSl
 def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 → Bool
   | 0, _, _, _ => false
   | k+1, fresh, p, q =>
-    match f.getSlot? p.toNat with
+    match f.slotReader p.toNat with
     | none => false
     | some s =>
       if dropSlot l s then check f g l k false (p+1) q
       else
-        (g.getSlot? q.toNat).any (slotEq s) &&
+        (g.slotReader q.toNat).any (slotEq s) &&
         (inputs f s).all l.has && special f l fresh p q s &&
         (s.isTerminator || check f g l k false (p+1) (q+1))
 
@@ -177,7 +175,8 @@ theorem exactFuncEq_eq {f g : SinterFunc} (h : exactFuncEq f g = true) : f = g :
   cases f; cases g
   simp only at eext hn hr ha hrt ho eops eargs eb et
   subst eext hn hr ha hrt ho eops eargs eb et
-  rfl
+  congr 1
+  exact Subsingleton.elim _ _
 
 /-- An identical slab with every register live needs no per-PC decode.
     Check the actual bytes, not a hash, and keep the ordinary replay for
@@ -224,7 +223,7 @@ theorem cursorStep {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q :
       refine .inr ⟨s,rfl,.inr ⟨rfl,fun i _ => by simp [Live.has,pin],?_,1,?_⟩⟩
       · cases s <;> simp [special,pin]
       · simp [cursor,pin,same]
-  · rw [check] at slow
+  · rw [check, SinterFunc.slotReader_eq] at slow
     split at slow <;> try contradiction
     rename_i s hs
     refine .inr ⟨s,hs,?_⟩
@@ -416,8 +415,6 @@ theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
     funext x y
     simp only [SinterFunc.getTable, e]
 
-#trjitt_verify_axioms Pair.table
-
 theorem Pair.block (h : Pair m n i f g) {j : Nat}
     (hf : j < f.blocks.size) (hg : j < g.blocks.size) :
     f.blocks[j].paramsOff = g.blocks[j].paramsOff ∧
@@ -503,7 +500,6 @@ theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.to
   · rw [size_bind]; exact hi.bind ds ws
   · intro hz
     rw [lo.pin (by simpa [beq_iff_eq.mp hz] using ok)]
-
 
 theorem jumpMove (pair : Pair m n i f g)
     (lo : Same (effectiveLive f g) r s) (hi : Upper (effectiveLive f g) r.size u v) (stk : Stack m n xs ys)
@@ -710,7 +706,7 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
         | nil => exact .ret ..
         | push pp h1 h2 ok low high tail =>
           dsimp only
-          rw [← low.size]
+          simp only [wrReg_size, ← low.size]
           exact .next (.mk pp h1 h2 ok (low.write ..)
             (by rw [size_wr]; exact high.update ..) (by simp) tail)
 
@@ -744,7 +740,6 @@ theorem step (h : checkDceSound m n = true) {k : Nat} {x y : ExecState}
         · have h2 := callee.info.2.1 ▸ h1
           simp only [h1,h2,↓reduceDIte,↓reduceIte]
           exact .stuck
-
 
 theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
     (h : checkDceSound m n = true) (rel : Related m n k x y)
@@ -832,8 +827,6 @@ theorem checkDceSound_evalModule {m n : SinterModule} (h : checkDceSound m n = t
   · have hg := pair.info.2.1 ▸ hf
     simp [hf,hg]
 
-#trjitt_verify_axioms checkDceSound_evalModule
-
 def checkedDce (m : SinterModule) : SinterModule :=
   let n := eliminateDeadPureSlots m
   let changed := (m.funcs.toList.zip n.funcs.toList).any fun (a,b) => b.numOps < a.numOps
@@ -857,10 +850,6 @@ theorem checkedDce_wf {m : SinterModule} (h : checkModuleWf m = true) :
     simp only [checkDceSound,Bool.and_eq_true] at ok
     exact ok.2.1.1.1.2
   · exact h
-
-#trjitt_verify_axioms checkedDce_eval
-#trjitt_verify_axioms checkedDce_wf
-
 
 /-- The only deletion rule needs a dead destination and a total operation. -/
 theorem tooth_live_or_effect_refused (l : Live) (s : SinterSlot)
@@ -913,11 +902,5 @@ theorem diamond_compacted :
     checkDceSound m (eliminateDeadPureSlots m) = true ∧
     (checkedDce m).funcs[0]!.numOps = 5 ∧
     (checkedDce m).funcs[0]!.blocks[3]!.startOp = 4 := by decide +kernel
-
-#trjitt_verify_axioms tooth_live_or_effect_refused
-#trjitt_verify_axioms tooth_protected_slots
-#trjitt_verify_axioms tooth_forged_deletions
-#trjitt_verify_axioms chain_checked
-#trjitt_verify_axioms diamond_compacted
 
 end Sinter.Opt

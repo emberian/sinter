@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 
 set_option autoImplicit false
 namespace Sinter.Runtime
@@ -120,8 +120,6 @@ theorem drain_preserves_aliases (a budget aliases n : Nat) (s : SlabModel)
             exact drop_fields a (aliases + m) tag payload xs aligned _ live
         | _ => simp [releasedRefs, hw, view, hp, hk, h] at refs
 
-#trjitt_verify_axioms drain_preserves_aliases
-
 private def sample (aliases : Nat) : SlabModel :=
   { bumpPtr := 184, worklist := [152], blocks :=
       [⟨152, 3, .queuedDrop 0 [128, 3, 128]⟩, ⟨128, 2, .live (aliases+3) 4 [9, 11]⟩] }
@@ -142,6 +140,4 @@ theorem tooth_drain_reset :
     view after.1 128 = some (.live 1 4 [9,11]) ∧
     releasedRefs 128 1 {s with worklist := [128]} = none := by decide +kernel
 
-#trjitt_verify_axioms drain_reset_witness
-#trjitt_verify_axioms tooth_drain_reset
 end Sinter.Runtime

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Splice.VectorOps
+import Sinter.Splice.VectorEncoding
 import Trjitt.Tactics.ZellicX86Sim
 
 /-! PCLMULQDQ-capable x86. The upstream 0F 3A 44 cell returns .nm.
@@ -12,19 +12,7 @@ namespace Sinter.Splice.X86
 open ZellicX86 hiding Op
 open ZellicX86.Decode Trjitt.Tactics.ZellicX86Sim
 
-abbrev V := Fin 16
 abbrev Fetch := Nat → Option Byte
-
-def rex (d s : V) : Byte := .ofNat 8 (64 + 4*(d.val / 8) + s.val / 8)
-def modrm (d s : V) : Byte := .ofNat 8 (192 + 8*(d.val % 8) + s.val % 8)
-def encode (op : Op) (d s : V) : List Byte :=
-  let r := rex d s
-  let m := modrm d s
-  match op with
-  | .copy => [0x66, r, 0x0f, 0x6f, m]
-  | .swap => [0x66, r, 0x0f, 0x70, m, 0x4e]
-  | .xor => [0x66, r, 0x0f, 0xef, m]
-  | .pmul => [0x66, r, 0x0f, 0x3a, 0x44, m, 0]
 
 def regular (mn : SseMn) (d s len : Nat) (extra : List Opd := []) : Inst :=
   ⟨.sse mn,16,[.xmm d,.xmm s] ++ extra,len,none,false,none,false,0⟩
@@ -65,7 +53,6 @@ def finishResult (r : Except Stop (Inst × Nat)) : Decoded :=
   | .error (.nm m o) => .nm m o
 
 def validRex (r : Byte) : Prop := r = 0x40 ∨ r = 0x41 ∨ r = 0x44 ∨ r = 0x45
-
 
 theorem dec_copy (f : Fetch) (feat : Features) (r m : Byte)
     (hr : validRex r) (hm : m.toNat / 64 = 3) :
@@ -187,13 +174,4 @@ theorem step (op : Op) (d m : V) (p : Profile) (s : State)
     simp only [State.modCpu, hf]
     rfl
 
-#trjitt_verify_axioms feed_eq
-#trjitt_verify_axioms fields
-#trjitt_verify_axioms dec_copy
-#trjitt_verify_axioms dec_swap
-#trjitt_verify_axioms dec_xor
-#trjitt_verify_axioms decode
-#trjitt_verify_axioms pclmul_decode
-#trjitt_verify_axioms shuffle
-#trjitt_verify_axioms step
 end Sinter.Splice.X86

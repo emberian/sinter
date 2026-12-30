@@ -1,9 +1,11 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
+import Sinter.Ir.EvalFast
+import Sinter.Runtime.AllocatorProofs
 
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Runtime
-open Sinter.Ir Trjitt.FastByteSlab
+open Sinter.Ir Sinter.Ir.Slab
 
 /-- The collector, arbitrary-precision helpers and process port occupy
     distinct call indices. Neither kind of magnitude is a scanned cell. -/
@@ -79,18 +81,12 @@ theorem shared_no_write (dup : Bool) (p : UInt64) (mem : UInt64 → UInt64)
   rw [packed]
   cases dup <;> simp [expected, readOnly, skip, zero]
 
-#trjitt_verify_axioms packed
-#trjitt_verify_axioms shared_no_write
-
 /-- #tooth A store that merely rewrites the same value is still a write. -/
 theorem tooth_idempotent_write :
     readOnly [] (fun _ => 0) 2 [.sliceStore .w64 2 0 0 1 1 0, .ret .i64 0 2]
       (fun _ => 0) [] = none := rfl
 
-#trjitt_verify_axioms tooth_idempotent_write
-
 end RcGuard
-
 
 /-- A ready lease for the last two slots of a compact heap. Use a warm
     word so the byte-array and list interpreters compare the pop directly. -/
@@ -112,9 +108,9 @@ theorem evalModulePredecoded_agrees_with_evalModule_on_alloc :
      match evalModule 96 m [10, 2] ars, evalModulePredecoded 96 m [10, 2] ars with
      | some (.returned rv1 ars1 _), some (rv2, bs2 :: _) =>
        rv1 == 1280 && rv1 == rv2 && ars1[0]!.bytes.data.toList == bs2
-     | _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms evalModulePredecoded_agrees_with_evalModule_on_alloc
+     | _, _ => false) = true := by
+  rw [evalModule_eq_indexed]
+  decide +kernel
 
 private def schedulerTrial : Option (List UInt64) := do
   let h := (mkFreshHeapArenas 256 64)[0]!
@@ -145,8 +141,6 @@ set_option maxHeartbeats 8000000 in
 theorem tooth_scheduler_replay :
     schedulerTrial = some [0,42,0,7,1,128,1,128,1,0,1] := by decide +kernel
 
-#trjitt_verify_axioms tooth_scheduler_replay
-
 /-- Use an actual prompt and handler from DomainEffects. The packed
     procedure publishes its argument at 42 and the resumed fiber
     receives the reply returned by the linked slot. -/
@@ -166,8 +160,6 @@ private def linkedTicket : Option (UInt64 × UInt64 × List UInt32) := do
 set_option maxRecDepth 65536 in
 theorem effect_observed : linkedTicket = some (42,40,[42]) := by decide +kernel
 
-#trjitt_verify_axioms effect_observed
-
 /-! The packed loop bodies and lease operation are part of the gate.
     Check the actual register and edge bindings as well as the arithmetic. -/
 
@@ -183,8 +175,6 @@ theorem lease_pop_eval (m : UInt64) (nz : m ≠ 0) :
   refine ⟨?_,hit,clear⟩
   rw [IncineratorGc.evalAlu_ctz64]
   rfl
-
-#trjitt_verify_axioms lease_pop_eval
 
 private def blockOps (fn : SinterFunc) (i : Nat) : List SinterSlot :=
   ((fn.blockSlices.getD #[])[i]?).getD []
@@ -208,7 +198,7 @@ set_option maxRecDepth 65536 in
     In both scans, the low count byte bounds the branch to the only
     child load. The argument slab passes the loaded word to lazy drop.
     Only the reserved zero-layout array tag selects the dynamic count.
-    Both back edges carry the count unchanged. -/
+    Both back edges preserve the count. Tagged children bypass both calls. -/
 theorem packed_scan_loops :
     let r := runtimeFuncs[procResetIdx.toNat]!
     let d := runtimeFuncs[procDrainDropsIdx.toNat]!
@@ -230,21 +220,19 @@ theorem packed_scan_loops :
       .sliceLoad .w64 true 51 0 50 15 8,.call .i64 52 53 procSatbLogIdx 14 1 15,
       .call .i64 54 55 procDropLazyIdx 15 1 53,
       .aluImm .add64 56 12 1,.br 7 16 2 55] ∧
-    (blockOps d 2).drop 4 = [.sliceLoad .w64 true 25 0 24 22 0,
-      .aluImm .lshr64 26 25 48,.aluImm .and64 27 26 255,
-      .aluImm .lshr64 28 25 32,.const64 .i64 29 65533,.cmp .eq false 30 28 29,
-      .brCond 30 3 6 0 4 6 3 22] ∧
-    blockOps d 3 = [.sliceLoad .w64 true 31 0 24 5 8, .aluImm .add64 32 24 16, .br 4 9 3 5] ∧
-    d.getArgs 6 11 = some [13,27,24,13,31,32,36,36,41,7,8] ∧
+    (blockOps d 2).drop 3 = [.sliceLoad .w64 true 25 1 24 23 Perceus.ReturnABI.dropBase,
+      .sliceLoad .w64 true 26 0 25 23 0, .aluImm .lshr64 27 26 48,.aluImm .and64 28 27 255,
+      .aluImm .lshr64 29 26 32,.const64 .i64 30 65533,.cmp .eq false 31 29 30,
+      .brCond 31 3 6 0 4 6 3 23] ∧
+    blockOps d 3 = [.sliceLoad .w64 true 32 0 25 5 8, .aluImm .add64 33 25 16, .br 4 9 3 5] ∧
+    d.getArgs 6 14 = some [14,28,25,14,32,33,38,7,8,37,37,38,7,8] ∧
     d.getArgs d.blocks[4]!.paramsOff d.blocks[4]!.paramsCnt = some [6,7,8] ∧
-    blockOps d 4 = [.observePt 61 9,.cmp .ult false 33 6 7,.brCond 33 5 12 0 6 12 0 9] ∧
-    blockOps d 5 = [.aluImm .shl64 34 6 3,.alu .add64 35 8 34,
-      .sliceLoad .w64 true 36 0 35 10 8,.call .i64 37 38 procSatbLogIdx 12 1 10,
-      .call .i64 39 40 procDropLazyIdx 13 1 38,
-      .aluImm .add64 41 6 1,.br 4 14 3 40] := by decide +kernel
-
-#trjitt_verify_axioms packed_lease_pop
-#trjitt_verify_axioms packed_scan_loops
+    blockOps d 4 = [.observePt 61 9,.cmp .ult false 34 6 7,.brCond 34 5 12 0 7 12 0 9] ∧
+    blockOps d 5 = [.aluImm .shl64 35 6 3,.alu .add64 36 8 35,
+      .sliceLoad .w64 true 37 0 36 10 8, .aluImm .add64 38 6 1, .aluImm .and64 39 37 1,
+      .brCond 39 4 12 3 6 15 0 10] ∧
+    blockOps d 6 = [.call .i64 40 41 procSatbLogIdx 15 1 11,
+      .call .i64 42 43 procDropLazyIdx 16 1 41, .br 4 17 3 43] := by decide +kernel
 
 /-- #tooth A blocked third allocation can only succeed if a pending last
     drop is available. Neither the two-slot capacity nor the worklist
@@ -263,9 +251,8 @@ private def pressureTrial (release : Bool) : Option (UInt64 × UInt64) := do
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 9000000 in
 theorem tooth_pressure :
-    pressureTrial true = some (1280,1) ∧ pressureTrial false = none := by decide +kernel
-
-#trjitt_verify_axioms tooth_pressure
+    pressureTrial true = some (1280,1) ∧ pressureTrial false = none := by
+  constructor <;> decide +kernel
 
 /-- Compare the reference interpreter on the two linked entrypoints,
     including the untouched worklist and scheduler bytes. -/
@@ -274,7 +261,7 @@ private def sharedSample (idx : UInt16) : Option (UInt64 × Bool) := do
   let bs := (List.replicate 16 0 ++ [x,128,128] ++ List.replicate 15 0).flatMap wordBytes
   let heap := { (mkFreshHeapArenas 256 64)[0]! with bytes := ByteArray.mk ⟨bs⟩ }
   let views := #[heap,heap,heap]
-  let some (.returned r v []) := evalModule 10 {allocatorModule with entryFunc := idx} [128] views
+  let some (.returned r v []) := evalIndexed 10 {allocatorModule with entryFunc := idx} [128] views
     | none
   return (r,v.toList.map (fun a => a.bytes.data.toList) == [bs,bs,bs])
 
@@ -282,8 +269,6 @@ set_option maxRecDepth 65536 in
 theorem shared_interpreter :
     sharedSample procDupIdx = some (128,true) ∧
     sharedSample procDropLazyIdx = some (0,true) := by decide +kernel
-
-#trjitt_verify_axioms shared_interpreter
 
 /-- #tooth. Promoting an object whose scanned child still has a local RC (`rc > 0`)
     must be refused (leaving parent owned with `rc = 1`). Once the child is promoted
@@ -314,7 +299,7 @@ theorem tooth_promote_refuses_local_child :
     (code 10) without wrapping `bytes` or `stop` and without mutating `offBumpPtr`. -/
 private def overflowArrayTrap (cap : UInt64) : Bool :=
   let vs := mkFreshHeapArenas 2048 64
-  match evalModule 160 { allocatorModule with entryFunc := Perceus.ArrayLayout.alloc } [cap] vs with
+  match evalIndexed 160 { allocatorModule with entryFunc := Perceus.ArrayLayout.alloc } [cap] vs with
   | some (.trapped 10 vs' _) => vs'[0]!.readMasked .w64 true 0 offBumpPtr == heapDataStart
   | _ => false
 
@@ -322,9 +307,6 @@ set_option maxRecDepth 65536 in
 theorem tooth_array_alloc_overflow_traps :
     overflowArrayTrap 0x2000000000000001 = true ∧
     overflowArrayTrap 0xffffffffffffffff = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_promote_refuses_local_child
-#trjitt_verify_axioms tooth_array_alloc_overflow_traps
 
 set_option maxRecDepth 65536 in
 /-- Inspect the linked procedure, including both argument bindings.
@@ -339,8 +321,6 @@ theorem packed_barrier :
       .br 2 4 0 16] ∧ f.getArgs 2 2 = some [11,1] ∧
     blockOps f 2 = [.atomicStore64 17 .release 0 0 1 4 0, .ret .i64 1 17] := by decide +kernel
 
-#trjitt_verify_axioms packed_barrier
-
 /-- The native partition checker consumes the operation slab in block
     order. SSA dominance alone also admits scrambled block descriptors. -/
 private def coversSlab (f : SinterFunc) : Bool :=
@@ -351,7 +331,5 @@ private def coversSlab (f : SinterFunc) : Bool :=
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 2000000 in
 theorem native_block_order : runtimeFuncs.toList.all coversSlab = true := by decide +kernel
-
-#trjitt_verify_axioms native_block_order
 
 end Sinter.Runtime

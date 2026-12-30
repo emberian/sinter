@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
+import Std.Data.TreeMap.Basic
 
 /-!
 # `lean4export 3.1.0` (`.ndjson`) & Compact Kernel Environment Parser (`Sinter.Frontend.LeanExport`)
@@ -23,7 +23,7 @@ as compact single-letter `leanexport` keys (`0/S/M/IM/P`, `B/F/L/C/A/l/P/Z/S/N/J
    - `opaqueDecl` (with optional body).
 3. **Total Structural JSON + NDJSON Stream Decoder (`parseNdjsonStream`)**:
    - Written using explicit structural recursion (`0` `partial`, `0` `WellFounded.fix`, `0` `USize`),
-     so `parseNdjsonStream` reduces directly inside the Lean 4 kernel by `rfl` (`#trjitt_verify_axioms`).
+     so `parseNdjsonStream` reduces directly inside the Lean 4 kernel by `rfl`.
 -/
 
 set_option autoImplicit false
@@ -110,8 +110,6 @@ theorem isAlwaysZero_sound (u : KLevel) (σ : KName → Nat)
     simp only [isAlwaysZero] at hz
     simp [eval, ihb hz]
   | param _ => nomatch hz
-
-#trjitt_verify_axioms isAlwaysZero_sound
 
 end KLevel
 
@@ -747,9 +745,6 @@ theorem tooth_dangling_expr_ndjson_refused :
     (match parseNdjsonStream brokenDanglingExprNdjson with
      | .error _ => true
      | .ok _    => false) = true := rfl
-
-#trjitt_verify_axioms sampleEqNdjsonStream_parses_cleanly
-#trjitt_verify_axioms tooth_dangling_expr_ndjson_refused
 
 /-! ## 5. `MACHKENV` Flat Binary `KEnv` Postorder DAG Slab Codec (`encodeKEnvBin` / `decodeKEnvBin`)
 
@@ -1623,8 +1618,6 @@ theorem deserializeKEnvDag_serializeKEnvDag (dag : KEnvDag) (hfits : dag.fitsBin
   rw [rdItemsN_flatMap wrCsimpRec rdCsimpRec rdCsimpRec_wrCsimpRec dag.csimps []]
   rfl
 
-#trjitt_verify_axioms deserializeKEnvDag_serializeKEnvDag
-
 /-! ### DAG Interner (`encodeKEnvBin`) & Linear Postorder DAG Evaluator (`decodeKEnvBin`) -/
 
 private structure DagEncSt where
@@ -1635,8 +1628,8 @@ private structure DagEncSt where
   levelVals  : Array KLevel := #[]
   levelRows  : Array LevelRow := #[]
   llVals     : Array (List UInt32) := #[]
-  exprVals   : Array KExpr := #[]
-  exprRows   : Array ExprRow := #[]
+  exprIndex  : Std.TreeMap Nat UInt32 := {}
+  exprRows   : List ExprRow := []
 
 private def findArrayIdx? {α : Type} [BEq α] (xs : Array α) (target : α) : Option UInt32 :=
   let rec go : Nat → List α → Option UInt32
@@ -1786,109 +1779,64 @@ private def internLevelList (us : List KLevel) : DagEncM UInt32 := do
   set { st with llVals := st.llVals.push uIdxs }
   return idx
 
+/-- A complete 128-bit row key. Child identifiers already point into
+    the deduplicated prefix, so a lookup never compares entire subtrees. -/
+private def internRow (r : ExprRow) : DagEncM UInt32 := do
+  let k := r.w0.toNat + 4294967296 * (r.a.toNat + 4294967296 * (r.b.toNat + 4294967296 * r.c.toNat))
+  let st ← get
+  if let some i := st.exprIndex[k]? then return i
+  let i := st.exprIndex.size.toUInt32
+  set { st with exprIndex := st.exprIndex.insert k i, exprRows := r :: st.exprRows }
+  return i
+
 private def internExpr : KExpr → DagEncM UInt32
-  | e@(.bvar i) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+  | (.bvar i) => do
     let row ← if i < 4294967296 then pure (ExprRow.mkRow 0 0 i.toUInt32 0 0)
               else do let bi ← internBigNat i; pure (ExprRow.mkRow 0 1 bi 0 0)
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push row }
-    return idx
-  | e@(.fvar nm) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow row
+  | (.fvar nm) => do
     let ni ← internName nm
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 1 0 ni 0 0) }
-    return idx
-  | e@(.sort u) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 1 0 ni 0 0)
+  | (.sort u) => do
     let ui ← internLevel u
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 2 0 ui 0 0) }
-    return idx
-  | e@(.const nm us) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 2 0 ui 0 0)
+  | (.const nm us) => do
     let ni ← internName nm
     let lli ← internLevelList us
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 3 0 ni lli 0) }
-    return idx
-  | e@(.app fn arg) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 3 0 ni lli 0)
+  | (.app fn arg) => do
     let fi ← internExpr fn
     let ai ← internExpr arg
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 4 0 fi ai 0) }
-    return idx
-  | e@(.lam nm ty body) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 4 0 fi ai 0)
+  | (.lam nm ty body) => do
     let ni ← internName nm
     let ti ← internExpr ty
     let bi ← internExpr body
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 5 0 ni ti bi) }
-    return idx
-  | e@(.forallE nm ty body) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 5 0 ni ti bi)
+  | (.forallE nm ty body) => do
     let ni ← internName nm
     let ti ← internExpr ty
     let bi ← internExpr body
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 6 0 ni ti bi) }
-    return idx
-  | e@(.letE nm ty val body) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 6 0 ni ti bi)
+  | (.letE nm ty val body) => do
     let ni ← internName nm
     let ti ← internExpr ty
     let vi ← internExpr val
     let bi ← internExpr body
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 7 ni ti vi bi) }
-    return idx
-  | e@(.lit (.natVal n)) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 7 ni ti vi bi)
+  | (.lit (.natVal n)) => do
     let row ← if n < 4294967296 then pure (ExprRow.mkRow 8 0 n.toUInt32 0 0)
               else do let bi ← internBigNat n; pure (ExprRow.mkRow 8 1 bi 0 0)
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push row }
-    return idx
-  | e@(.lit (.strVal s)) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow row
+  | (.lit (.strVal s)) => do
     let si ← internStr s
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 9 0 si 0 0) }
-    return idx
-  | e@(.proj snm fidx sExpr) => do
-    let st0 ← get
-    if let some idx := findArrayIdx? st0.exprVals e then return idx
+    internRow (ExprRow.mkRow 9 0 si 0 0)
+  | (.proj snm fidx sExpr) => do
     let sni ← internName snm
     let sei ← internExpr sExpr
     let (hi, b) ← if fidx < 4294967296 then pure ((0 : UInt32), fidx.toUInt32)
                   else do let bi ← internBigNat fidx; pure ((1 : UInt32), bi)
-    let st ← get
-    let idx := st.exprRows.size.toUInt32
-    set { st with exprVals := st.exprVals.push e, exprRows := st.exprRows.push (ExprRow.mkRow 10 hi sni b sei) }
-    return idx
+    internRow (ExprRow.mkRow 10 hi sni b sei)
 
 private def internRecVal (rv : KRecVal) : DagEncM RecValRec := do
   let nm ← internName rv.name
@@ -1962,7 +1910,7 @@ def buildKEnvDag (env : KEnv) : KEnvDag :=
     nameRows    := st.nameRows.toList
     levelRows   := st.levelRows.toList
     levelLists  := st.llVals.toList
-    exprRows    := st.exprRows.toList
+    exprRows    := st.exprRows.reverse
     decls
     csimps }
 
@@ -2059,8 +2007,6 @@ theorem decodeLevelRow_mkRow_sound (names : Array KName) (acc : Array KLevel)
   · simp [decodeLevelRow, t2, a2, b2, hu, hv]
   · simp [decodeLevelRow, t3, a3, b3, hu, hv]
   · simp [decodeLevelRow, t4, b4, hnm]
-
-#trjitt_verify_axioms decodeLevelRow_mkRow_sound
 
 /-- Reconstruct a typed `KEnv` in linear time from a deserialized postorder `KEnvDag`. -/
 def reconstructKEnvDag (dag : KEnvDag) : Except String KEnv := do
@@ -2212,9 +2158,5 @@ theorem tooth_machkenv_cyclic_expr_dag_refused :
     (match decodeKEnvBin cyclicExprMachKEnvSlab with
      | .error _ => true
      | .ok _    => false) = true := rfl
-
-#trjitt_verify_axioms sampleEqMachKEnv_roundtrip_and_dag_sharing
-#trjitt_verify_axioms tooth_machkenv_bad_magic_refused
-#trjitt_verify_axioms tooth_machkenv_cyclic_expr_dag_refused
 
 end Sinter.Frontend

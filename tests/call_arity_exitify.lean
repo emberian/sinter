@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Trjitt.AxiomGate
 import CallArityReference
 
 /-- Fuse range construction on both legs of the measurement. The accumulator
@@ -19,9 +18,6 @@ theorem rangeActions (n seed : Nat) :
 theorem foldlState_counted : foldlState = countedState := by
   funext n seed
   exact congrFun (rangeActions n seed) 7
-
-#trjitt_verify_axioms rangeActions
-#trjitt_verify_axioms foldlState_counted
 
 def applyStep (f : Nat → Nat) (s : Nat) : Nat := f s
 

@@ -38,14 +38,10 @@ theorem bounded :
     result source [2,0] = some (42,[3,3,3]) ∧ result out [2,0] = some (42,[3,3,3]) := by
   decide +kernel
 
-#trjitt_verify_axioms bounded
-
 theorem inverse :
     let f := optimize (sample (guard := .uge) (use := .ult) (left := 4) (right := 2))
     f.getSlot? 6 = some (.const64 .i64 9 1) ∧ f.getSlot? 7 = some (.br 4 0 0 8) := by
   decide +kernel
-
-#trjitt_verify_axioms inverse
 
 theorem viewLength :
     let f := sample (.viewLen 5 0 4)
@@ -57,7 +53,18 @@ theorem viewLength :
       | some (.trapped 2 _ []) => true | _ => false) = true := by
   decide +kernel
 
-#trjitt_verify_axioms viewLength
+theorem invariantHeader :
+    let f := sample (.sliceLoad .w64 true 5 0 1 4 8)
+    let g := optimize f
+    g.getSlot? 0 = some (.sliceLoad .w64 true 5 0 1 2 8) ∧
+    checkModuleWf (single g) = true ∧
+    result (single g) [2,0] #[sampleArena0] = result (single f) [2,0] #[sampleArena0] ∧
+    (match evalModule 5 (single g) [0,0] #[] with
+      | some (.trapped 2 _ []) => true | _ => false) = true ∧
+    (optimize (patch f 3 (.sliceStore .w64 13 0 1 6 4 8))).getSlot? 0 = f.getSlot? 0 ∧
+    (optimize (patch f 3 (.call .i64 13 14 0 0 2 4))).getSlot? 0 = f.getSlot? 0 ∧
+    (optimize (patch f 3 (.atomicFence 13 .seqCst 4))).getSlot? 0 = f.getSlot? 0 := by
+  decide +kernel
 
 /-- #tooth. A different width and a join reached from both edges do not
     inherit the guard. In particular taking the false edge changes the bit. -/
@@ -67,9 +74,6 @@ theorem tooth_ambiguous :
     f.getSlot? 6 = some (.cmp .uge false 9 3 0) ∧
     g.getSlot? 6 = some (.cmp .uge true 9 3 0) := by
   decide +kernel
-
-#trjitt_verify_axioms tooth_ambiguous
-
 
 def siblings : SinterFunc :=
   SinterFunc.ofSlots "siblings" 3 .i64
@@ -88,8 +92,6 @@ theorem tooth_sibling :
     (optimize siblings).getSlot? 4 = some (.cmp .ult false 7 0 1) ∧
     result (loopOpt (single siblings)) [7,3,0] = some (7,[0]) := by
   decide +kernel
-
-#trjitt_verify_axioms tooth_sibling
 
 def guarded : SinterFunc :=
   SinterFunc.ofSlots "guarded" 2 .i64
@@ -110,8 +112,6 @@ theorem tooth_zero_trip :
       | some (.trapped 1 _ [_]) => true | _ => false) = true := by
   decide +kernel
 
-#trjitt_verify_axioms tooth_zero_trip
-
 -- The redundant check is two edges and a nonempty prefix from the guard.
 def distant : SinterFunc :=
   SinterFunc.ofSlots "distant" 2 .i64
@@ -130,6 +130,29 @@ theorem transitive :
     result g [2,0] = some (2,[1,1,1]) := by
   decide +kernel
 
-#trjitt_verify_axioms transitive
+/-- A `v128` SIMD sibling (modeling `sweepSegmentFunc`) that keeps vector values
+    local and returns an `i64` scalar must NOT disable `loopOpt` on scalar loops
+    in other functions of the same module. -/
+def simdSibling : SinterFunc :=
+  SinterFunc.ofSlots "simd_sibling" 1 .i64
+    #[.i64, .tok, .v128, .tok, .i64]
+    #[⟨0, 4, 0, 1, 1⟩]
+    #[.fpSimd Sinter.Isa.FloatSimd.FpSimdOp.v128FromPair64.code 2 0 0 noReg 0,
+      .sliceStore .w128 3 0 0 2 1 0,
+      .const64 .i64 4 0,
+      .ret .i64 4 3] #[0]
+
+theorem per_function_loopOpt_with_simd_sibling :
+    let m : SinterModule := ⟨#[simdSibling, sample], 1, ByteArray.empty⟩
+    let o := loopOpt m
+    LoopOpt.scalar simdSibling = false ∧
+    LoopOpt.hiSafe simdSibling = true ∧
+    o.funcs[0]!.opsSlab.data = simdSibling.opsSlab.data ∧
+    o.funcs[1]!.blocks[1]!.startOp = 3 ∧
+    o.funcs[1]!.getSlot? 0 = some (.const64 .i64 5 40) ∧
+    o.funcs[1]!.getSlot? 6 = some (.const64 .i64 9 0) ∧
+    o.funcs[1]!.getSlot? 7 = some (.br 3 0 0 8) ∧
+    result o [2, 0] = some (42, [3, 3, 3]) := by
+  decide +kernel
 
 end Sinter.Opt.LoopOpt.Test

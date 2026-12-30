@@ -33,9 +33,6 @@ theorem tooth_add_lshr :
     evalAnfPrim .lshr (payload (evalAnfPrim .add 0x7FFFFFFFFFFFFFFF 1)) 1 = 0 := by
   constructor <;> rfl
 
-#trjitt_verify_axioms tooth_add_eq
-#trjitt_verify_axioms tooth_add_lshr
-
 set_option maxRecDepth 32768 in
 theorem overflow_mismatch :
     evalPureModule 16 overflow [.scalar 0x7FFFFFFFFFFFFFFF] = some (.scalar 0) ∧
@@ -44,9 +41,6 @@ theorem overflow_mismatch :
     returnedWord (evalModule 64 (lowerAnfToSinterModule overflow)
       [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 42) := by
   refine ⟨rfl, ?_, ?_⟩ <;> decide +kernel
-
-#trjitt_verify_axioms overflow_mismatch
-
 
 /-! ## Payload representation and width transfer -/
 
@@ -234,22 +228,7 @@ def prim (op : AnfPrimOp) (a b : Cell) (h : Safe op a b) : Cell :=
   ⟨evalAnfPrim op a.src b.src, compute op a b, widthOf op a.width b.width,
    cap_of op a b, compute_fits op a b, compute_low op a b h⟩
 
-#trjitt_verify_axioms cap_of
-#trjitt_verify_axioms capped
-#trjitt_verify_axioms mask_low
-#trjitt_verify_axioms alu_low
-
 end Cell
-
-#trjitt_verify_axioms payload_nat
-#trjitt_verify_axioms payload_lt
-#trjitt_verify_axioms payload_id
-#trjitt_verify_axioms tag_payload
-#trjitt_verify_axioms Cell.exactWord_eq
-#trjitt_verify_axioms Cell.tagged
-#trjitt_verify_axioms Cell.compute_fits
-#trjitt_verify_axioms Cell.compute_low
-
 
 /-! ## Scalar instructions
 
@@ -308,7 +287,7 @@ theorem runSlots_append (rs : Regs) (as bs : List SinterSlot) :
 quotient and remainder sequences. Two reserved inputs and six free registers
 suffice for every primitive. -/
 def emitted (o : AnfPrimOp) : List SinterSlot :=
-  ((LowerM.emitRawPrim o 0 1).run { regTypes := #[.i64, .i64] }).2.slots.toList
+  ((LowerM.emitRawPrim o 0 1).run { regs := LowerBuf.ofArray #[.i64, .i64] }).2.slots.toList
 
 def rawResult (o : AnfPrimOp) (a b : UInt64) : Option UInt64 :=
   (runSlots #[a,b,0,0,0,0,0,0] (emitted o)).map (fun r => rd r 2)
@@ -348,10 +327,6 @@ theorem emitRawPrim_correct (o : AnfPrimOp) (a b : UInt64) :
   case le => simp only [evalAnfPrim]; change some (if decide (a ≤ b) then 1 else 0) = _; simp
   all_goals rfl
 
-#trjitt_verify_axioms runSlots_cons
-#trjitt_verify_axioms runSlots_append
-#trjitt_verify_axioms emitRawPrim_correct
-
 theorem modular_subtraction (a b : UInt64) :
     emitted .sub64 = [.alu .sub64 2 0 1] ∧
     rawResult .sub64 a b = some (a - b) ∧
@@ -369,9 +344,6 @@ theorem tooth_subtraction_underflow :
     rawResult .mask32 (evalAnfPrim .sub64 0 1) 0 = some 0xffffffff ∧
     rawResult .sub 0 1 = some 0 ∧ rawResult .sub 0 1 ≠ rawResult .sub64 0 1 := by
   decide +kernel
-
-#trjitt_verify_axioms modular_subtraction
-#trjitt_verify_axioms tooth_subtraction_underflow
 
 structure PC where
   fn : UInt16
@@ -445,9 +417,6 @@ theorem transfer_step {m : SinterModule} {p : PC} {s : SinterSlot} {rs rs' : Reg
     subst rs'
     exact ⟨_, _, rfl⟩
 
-#trjitt_verify_axioms transfer_step
-
-
 theorem Layout.run {m : SinterModule} {p q : PC} {ss : List SinterSlot} {rs rs' : Regs}
     (layout : Layout m p ss q) (h : runSlots rs ss = some rs')
     (hi : Regs) (sn : List ObserveSnap) :
@@ -468,8 +437,6 @@ theorem Layout.run {m : SinterModule} {p q : PC} {ss : List SinterSlot} {rs rs' 
       refine ⟨hi₂,sn₂,fun k => ?_⟩
       rw [List.length_cons, ← Nat.add_assoc, runSteps, hstep]
       exact hr k
-
-#trjitt_verify_axioms Layout.run
 
 /-! ## Structural certificates for arbitrary straight-line regions
 
@@ -568,10 +535,6 @@ theorem Region.sound {K : Post} {g : Bindings} {e : AnfExp} {rs : Regs} {ss : Li
       obtain ⟨g',e',rs',i,hr,hk,hn,he⟩ := ih (fuel := n) ev
       exact ⟨g',e',rs',i,hr,hk,Nat.lt_succ_of_lt hn,he⟩
 
-#trjitt_verify_axioms readAtom_sound
-#trjitt_verify_axioms Region.sound
-
-
 /-- A tagged return or an untagged condition. -/
 inductive Port where
   | ret (r : VReg)
@@ -645,10 +608,6 @@ theorem region_of_certificate {g : Bindings} {e : AnfExp} {rs : Regs}
       ((lowerRegion k e).run s).1 = some port ∧ Observes ds js res g' e' rs' n port := by
   obtain ⟨g',e',rs',n,run,b,lt,src⟩ := cert.sound ev
   exact ⟨g',e',rs',n,run,lt,src,ends,boundary_sound b src⟩
-
-#trjitt_verify_axioms boundary_sound
-#trjitt_verify_axioms region_of_certificate
-
 
 /-! ## Control transfers and parameter passing
 
@@ -738,13 +697,6 @@ theorem Fetch.ret {r tok : UInt16} (f : Fetch m p (.ret .i64 r tok))
     stepState m (state p lo hi sn) = some (.returned (rd lo r) #[] sn) := by
   simp only [stepState, state, f.fn, f.blk, ↓reduceDIte, f.slot]
   rfl
-
-#trjitt_verify_axioms Entry.start
-#trjitt_verify_axioms Edge.br
-#trjitt_verify_axioms Edge.cond
-#trjitt_verify_axioms Entry.tail
-#trjitt_verify_axioms Fetch.ret
-
 
 /-! ## Inductive simulation across control flow
 
@@ -879,12 +831,6 @@ theorem anf_to_machssa_cfg_simulates {src : AnfModule} {I : Invariant} {budget :
       exact cert.closed.sound inv ev enough #[] []
     · contradiction
 
-#trjitt_verify_axioms Returns.next
-#trjitt_verify_axioms Exit.sound
-#trjitt_verify_axioms Closed.sound
-#trjitt_verify_axioms anf_to_machssa_cfg_simulates
-
-
 /-- Decode from the bytes used by the interpreter. -/
 def checkSlice (m : SinterModule) (p : PC) : List SinterSlot → PC → Bool
   | [], q => p == q
@@ -907,7 +853,6 @@ theorem checkSlice_sound {ss : List SinterSlot} (h : checkSlice m p ss q = true)
     · simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at h
       exact .cons ⟨by assumption,h.1.1,h.1.2⟩ (ih h.2)
     · contradiction
-
 
 def readEdge (m : SinterModule) (p : PC) (t off : UInt16) (cnt : UInt8) :
     Option (UInt32 × List VReg × List VReg) :=
@@ -967,12 +912,6 @@ theorem Layout.init {ss : List SinterSlot} {s : SinterSlot}
       obtain ⟨r,a,b⟩ := ih l
       exact ⟨r,.cons f a,b⟩
 
-#trjitt_verify_axioms checkSlice_sound
-#trjitt_verify_axioms readEdge_sound
-#trjitt_verify_axioms readEntry_sound
-#trjitt_verify_axioms Layout.first
-#trjitt_verify_axioms Layout.init
-
 @[simp] theorem size_wr (r : VReg) (v : UInt64) : (wr rs r v).size = rs.size := by
   unfold wr
   split <;> simp
@@ -993,9 +932,6 @@ theorem rd_wr (a b : VReg) (v : UInt64) :
       · exact Array.getElem_setIfInBounds_ne hb eq
       · rfl
     · rfl
-
-#trjitt_verify_axioms size_wr
-#trjitt_verify_axioms rd_wr
 
 /-! ## A loop with a lexical capture and a must-tail exit
 
@@ -1031,8 +967,6 @@ theorem image :
             shiftOps ++ [.br 1 4 1 6, .tailCall 1 5 1 7]) ∧
     (target.funcs[1]?.bind (·.decodeAllSlots)) =
       some [.observePt 100 1, .ret .i64 0 1] := by decide +kernel
-
-#trjitt_verify_axioms image
 
 def base (n x : UInt64) : Bindings := [(1,.input x),(0,.input n)]
 def loopEnv (n x v : UInt64) : Bindings := (2,.input v)::base n x
@@ -1080,9 +1014,6 @@ theorem facts :
     target.entryFunc = 0 ∧
     readEntry target 0 = some (0,13,[0,1]) ∧
     readEntry target 1 = some (0,2,[0]) := by decide +kernel
-
-#trjitt_verify_axioms facts
-
 
 theorem untag_shift (x : UInt64) (h : x.toNat < 2^63) :
     tagScalar x >>> (extend 1 &&& 63) = x := untagScalar_tagScalar _ h
@@ -1151,12 +1082,6 @@ theorem shift_region {n x v : UInt64} (hv : v.toNat < 2^63) (live : Live rs x v)
     exact .jmp (j := ⟨9,[2],project (base n x),header⟩) (vs := [.scalar (half v)])
       rfl rfl f (edge z) (.test n x (half v) small live')
 
-#trjitt_verify_axioms untag_shift
-#trjitt_verify_axioms half_nat
-#trjitt_verify_axioms test_region
-#trjitt_verify_axioms shift_region
-
-
 set_option maxHeartbeats 800000 in
 theorem certified : Certified src target Inv 6 := by
   have F := facts
@@ -1207,9 +1132,6 @@ theorem certified : Certified src target Inv 6 := by
       exact ⟨_,_,readEntry_sound en rfl,.start n x (small n (by simp))⟩
     | [] | [_] | _::_::_::_ => simp at len
 
-#trjitt_verify_axioms certified
-
-
 theorem iterate (n x v : UInt64) (fuel : Nat) (enough : 3*v.toNat+3 ≤ fuel) :
     evalPureExp fuel src.funcs (project (loopEnv n x v)) (joins n x) header = some (.scalar x) := by
   induction fuel using Nat.strongRecOn generalizing v with
@@ -1247,12 +1169,7 @@ theorem loop_all_inputs (n x : UInt64) (hn : n.toNat < 2^63) (hx : x.toNat < 2^6
   exact anf_to_machssa_cfg_simulates certified [n,x] small (fuel := 3*n.toNat+5)
     (res := x) (pure_result n x) (Nat.le_refl _)
 
-#trjitt_verify_axioms iterate
-#trjitt_verify_axioms pure_result
-#trjitt_verify_axioms loop_all_inputs
-
 end ShiftLoop
-
 
 /-! ## More target fuel cannot repair an observation mismatch -/
 
@@ -1311,12 +1228,6 @@ theorem tooth_unrestricted_lowering :
             [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) ≠ some (tagScalar 0) :=
   ⟨by decide, by decide, overflow_mismatch.1, fun k =>
     ⟨mismatch_all_fuel overflow_mismatch.2.1 k,mismatch_all_fuel overflow_mismatch.2.2 k⟩⟩
-
-#trjitt_verify_axioms run_stable
-#trjitt_verify_axioms eval_stable
-#trjitt_verify_axioms mismatch_all_fuel
-#trjitt_verify_axioms tooth_unrestricted_lowering
-
 
 /-! ## Input-independent validation of fused instructions
 
@@ -1457,13 +1368,6 @@ theorem validate_sound {ss : List SinterSlot} {out : Port} {expected : Wire}
   obtain ⟨r,hr,agr⟩ := Wire.build_ok (init := rs) (rs := rs) (fun _ => rfl) ht
   rw [beq_iff_eq] at h
   exact ⟨r,hr,by rw [agr,h]⟩
-
-#trjitt_verify_axioms Wire.guarded_ne
-#trjitt_verify_axioms Wire.total_ok
-#trjitt_verify_axioms Wire.decode_ok
-#trjitt_verify_axioms Wire.build_ok
-#trjitt_verify_axioms validate_sound
-
 
 namespace Wire
 
@@ -1609,21 +1513,12 @@ theorem Region.prepend {K : Post} {g : Bindings} {e : AnfExp} {ss : List SinterS
     · contradiction
     · exact .emit hx (ih h)
 
-#trjitt_verify_axioms Wire.prim_val
-#trjitt_verify_axioms Symbol.exact_val
-#trjitt_verify_axioms symbolAt_sound
-#trjitt_verify_axioms Source.sound
-#trjitt_verify_axioms Region.prepend
-
-
 theorem Source.checked {g : Symbols rs} {e : AnfExp} {port : Port} {w : Wire}
     (source : Source g e port w) {ss : List SinterSlot} (check : validate rs.size ss port w = true) :
     ∃ r, runSlots rs ss = some r ∧ rd r port.reg = w.val rs ∧
       Region (Boundary port) (forget g) e rs ss := by
   obtain ⟨r,run,out⟩ := validate_sound check
   exact ⟨r,run,out,Region.prepend run (source.sound out)⟩
-
-#trjitt_verify_axioms Source.checked
 
 /-- Universal simulation for validated fusion. The source derivation
 specifies the raw expression and justifies its strict uses. The executable
@@ -1640,11 +1535,9 @@ theorem scalar_region_eval_simulates {g : Symbols rs} {e : AnfExp} {port : Port}
   obtain ⟨_,_,_,cert⟩ := source.checked check
   exact region_of_certificate port ends cert ev
 
-#trjitt_verify_axioms scalar_region_eval_simulates
-
 namespace Examples
 
-def two : LowerSt := { regTypes := #[.i64,.i64], varMap := [(0,0),(1,1)] }
+def two : LowerSt := { regs := LowerBuf.ofArray #[.i64,.i64], varMap := [(0,0),(1,1)] }
 def untag (r : VReg) : Wire := .alu .lshr64 (.reg r) (.lit 1)
 def sum : Wire := .alu .add64 (untag 0) (untag 1)
 def product : Wire := .alu .mul64 sum (untag 0)
@@ -1670,9 +1563,6 @@ set_option maxRecDepth 8192 in
 theorem arithmetic_ends : retReg ((lowerRegion 2 arithmetic).run two).1 = some 7 := by
   decide +kernel
 
-#trjitt_verify_axioms retReg_eq
-#trjitt_verify_axioms arithmetic_ends
-
 set_option maxRecDepth 8192 in
 theorem arithmetic_check :
     validate 8 (stream two 2 arithmetic) (.ret 7) product.tag = true := by decide +kernel
@@ -1697,7 +1587,7 @@ theorem arithmetic_all (x y : UInt64) :
   obtain ⟨_,_,r,_,hr,_,_,_,out⟩ := scalar_region_eval_simulates src ends arithmetic_check ev
   exact ⟨r,hr,out⟩
 
-def one : LowerSt := { regTypes := #[.i64], varMap := [(0,0)] }
+def one : LowerSt := { regs := LowerBuf.ofArray #[.i64], varMap := [(0,0)] }
 def yes : AnfExp := .ret (.scalar 42)
 def no : AnfExp := .ret (.scalar 0)
 def branch : AnfExp :=
@@ -1754,15 +1644,7 @@ theorem branch_all (x : UInt64) (hx : x.toNat < 2^63-1) :
     rfl
   exact ⟨r,run,he,by rw [he]; rfl⟩
 
-#trjitt_verify_axioms arithmetic_check
-#trjitt_verify_axioms arithmetic_all
-#trjitt_verify_axioms branch_check
-#trjitt_verify_axioms tooth_mutated_stream
-#trjitt_verify_axioms branch_all
-
 end Examples
-
-
 
 /-! ## The ABI semantics without any source range restriction
 
@@ -1879,17 +1761,7 @@ theorem fused_eq_tagged {e : AnfExp} {s : LowerSt} {k : Nat} {w : Wire} {port : 
   obtain ⟨r,run,out⟩ := validate_sound ok
   exact ⟨r,run,by rw [ends,raw_eq_tagged,src,Option.map_some,Option.map_some,out]⟩
 
-#trjitt_verify_axioms atom_eq
-#trjitt_verify_axioms bind_eq
-#trjitt_verify_axioms binary_eq
-#trjitt_verify_axioms ret_eq
-#trjitt_verify_axioms cond_eq
-#trjitt_verify_axioms raw_eq_tagged
-#trjitt_verify_axioms fused_eq_tagged
-
 end Abi
-
-#trjitt_verify_axioms Cell.compute_payload
 
 def shiftOverflow : AnfModule :=
   let body : AnfExp := .letVal 1 (.prim .add (.var 0) (.scalar 1))
@@ -1907,7 +1779,4 @@ theorem tooth_shift_module :
       [tagScalar 0x7FFFFFFFFFFFFFFF] #[]) = some (tagScalar 0) := by
   refine ⟨rfl, ?_, ?_⟩ <;> decide +kernel
 
-#trjitt_verify_axioms tooth_shift_module
-
 end Sinter.Perceus.LowerSsaSim
-

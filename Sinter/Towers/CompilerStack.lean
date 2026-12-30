@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Trjitt.SkewSpan
 import Sinter.Perceus.Anf
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Cert.NativeIsaSim
 import Sinter.Vat.CompiledVatKernel
 import Sinter.Vat.Teleport
@@ -83,10 +83,6 @@ theorem Path.map {A : Stage} (h : ∀ n e, D.Emits n e → A.Emits n e)
   induction a with
   | nil => exact .nil _
   | cons e _ ih => exact .cons (h _ _ e) ih
-
-#trjitt_verify_axioms Path.append
-#trjitt_verify_axioms Path.count
-#trjitt_verify_axioms Path.map
 
 /-- A trace can only spend outstanding silent work on a frame already
 published. Each new event first finishes the previous frame, then opens
@@ -189,13 +185,6 @@ def work (budget : Nat) : Skew.Progress D.comp where
     rw [cost_seq]
     exact Nat.le_trans hg (Nat.le_add_left _ _)
 
-#trjitt_verify_axioms clock_mono
-#trjitt_verify_axioms cost_seq
-#trjitt_verify_axioms flush_cost
-#trjitt_verify_axioms flush_ok
-#trjitt_verify_axioms flush_steps
-#trjitt_verify_axioms cost_forces_frames
-
 end Stage
 
 /-- The two stages must accept exactly the same I/O on each dispatch.
@@ -279,12 +268,6 @@ theorem live (k : Nat) : P.span.BoundedLive (A.frames k) (C.frames k) := by
   intro r z f hf
   exact ⟨z, f, C.comp.stay z, (C.comp.seq_stay f).symm, hf⟩
 
-#trjitt_verify_axioms split
-#trjitt_verify_axioms observes
-#trjitt_verify_axioms observesWithin
-#trjitt_verify_axioms realizes_cut
-#trjitt_verify_axioms realizes
-#trjitt_verify_axioms live
 end Pass
 
 /-! ## The reactive driver and its four implementations -/
@@ -316,8 +299,6 @@ theorem tooth_block_bound :
     (rollForwardToObserve 8 sampleTailLoopModule (afterObserve SampleHopOne.obs 7)).map
       Prod.fst = some 8 := by
   exact ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_block_bound
 
 def seed : Nat → UInt64 × List ObserveSnap
   | 0 => (0, [])
@@ -362,12 +343,6 @@ theorem driver_roll (n d : Nat) (h : d ≤ 2) :
   have : d = 0 ∨ d = 1 ∨ d = 2 := by omega
   rcases this with rfl | rfl | rfl <;> slot_rfl
 
-#trjitt_verify_axioms driver_checked
-#trjitt_verify_axioms tooth_missing_cut
-#trjitt_verify_axioms driver_step
-#trjitt_verify_axioms driver_cut
-#trjitt_verify_axioms driver_roll
-
 /-- Erasing the calls to the environment leaves a single, uninterrupted
 small-step driver run. Each iteration consumes the marker exactly once. -/
 def nextSlot (s : ExecState) : Option ExecState :=
@@ -394,8 +369,6 @@ theorem driver_iterations (n k : Nat) :
     change iter nextSlot 3 (loopState m 0) = some (loopState (m+1) 0)
     simp only [iter, e₀, e₁, e₂, Option.bind]
 
-#trjitt_verify_axioms driver_iterations
-
 /-- The renderer is an external service. A call executes the actual
 CompiledVatKernel tape writer on a fresh frame buffer. -/
 def views : Views :=
@@ -419,8 +392,6 @@ theorem paint_backedge (tape : ArenaView) :
     checkObserveBounded tickFunc 64 = true ∧ paintCut tape = some (1,101,4) := by
   refine ⟨((Bool.and_eq_true _ _).mp vatModule_wf).2, ?_⟩
   slot_rfl
-
-#trjitt_verify_axioms paint_backedge
 
 def Draw (e : Frame) : Prop :=
   evalModule 4 (moduleWith tickFunc 2) [0,e.word.toUInt32.toUInt64,24] views.table =
@@ -502,9 +473,6 @@ theorem eager_vs_lazy (x y : UInt64) :
     (slab 3).freeEntries = [] ∧ (slab 0).freeEntries.length = 3 := by
   exact ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms allocate_chain
-#trjitt_verify_axioms eager_vs_lazy
-
 def rcStage : Stage where
   Config := SlabModel
   width := 3
@@ -584,12 +552,6 @@ theorem native_slots (a : ISA) (e : Frame) : slotValues a e := by
     exact ⟨st,h,s,t,v,r⟩
   | arm => exact arm64_slots e.x e.mask p hp
 
-#trjitt_verify_axioms native_slots
-#trjitt_verify_axioms frame_draw
-#trjitt_verify_axioms drain_step
-#trjitt_verify_axioms tooth_short_drain
-#trjitt_verify_axioms machine_iff
-
 open Sinter.Backend
 
 /-- Retain the scratch word as well as the allocator's live input to
@@ -626,8 +588,6 @@ theorem tooth_incomplete_bank :
       b.gpr b.spill)[2]? = some 0 := by
   exact ⟨rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_incomplete_bank
-
 def nativeStage (a : ISA) : Stage where
   Config := Bank
   width := 2
@@ -647,8 +607,6 @@ theorem ssa_execution {i j : Nat} (g : SinterSSA.Run (ssaStage.cut i) (ssaStage.
   rw [driver_iterations]
   have h : i + (ssaStage.io.of g).length = j := g.property.1.count
   exact congrArg (fun m => some (loopState m 0)) h
-
-#trjitt_verify_axioms ssa_execution
 
 theorem pure_word (e : Frame) :
     evalPureExp 16 [] [] [] (source e.x e.mask) = some (.scalar (result e.x e.mask)) := rfl
@@ -690,15 +648,6 @@ def ssaToNative (a : ISA) : Skew SinterSSA (NativeMachine a) := (nativePass a).s
 
 theorem ssa_frame (n : Nat) (x y : UInt64) : ssaStage.Emits n (frame n x y) :=
   (ssa_emits _ _).mpr ⟨rfl,rfl,frame_draw _ _ _⟩
-
-#trjitt_verify_axioms bank_exact
-#trjitt_verify_axioms pure_word
-#trjitt_verify_axioms rc_word
-#trjitt_verify_axioms pure_emits
-#trjitt_verify_axioms rc_emits
-#trjitt_verify_axioms ssa_emits
-#trjitt_verify_axioms native_emits
-#trjitt_verify_axioms ssa_frame
 
 /-! ## The two common futures -/
 
@@ -754,8 +703,6 @@ theorem stack_work_live (a : ISA) (k : Nat) :
     (stack a).BoundedLive (pureStage.frames k) ((nativeStage a).work (k*3)) :=
   fun r _ f h => stack_live a k r f ((nativeStage a).cost_forces_frames k f h)
 
-#trjitt_verify_axioms stack_work_live
-
 def origin (a : ISA) : (stack a).RealizePt :=
   ⟨(0 : Nat), ⟨(0 : Nat), (0 : Nat), RcANF.stay (rcStage.cut 0), Nat.zero_le _, Nat.zero_le _⟩,
     SinterSSA.stay (ssaStage.cut 0), Nat.zero_le _, Nat.zero_le _⟩
@@ -786,16 +733,6 @@ theorem stack_io (a : ISA) (o : (stack a).ObservePt)
     pureStage.io.of ((stack a).up.run g) = (nativeStage a).io.of ((stack a).down.run g) :=
   stack_accounting a (origin a) o g
 
-#trjitt_verify_axioms stack_accounting
-#trjitt_verify_axioms stackSplit
-#trjitt_verify_axioms stack_agreement
-#trjitt_verify_axioms stack_observes
-#trjitt_verify_axioms stack_observesWithin
-#trjitt_verify_axioms stack_additive_slack
-#trjitt_verify_axioms stack_realizes
-#trjitt_verify_axioms stack_live
-#trjitt_verify_axioms stack_io
-
 /-- #tooth An interruption just after publication actually needs all
 seven units across the three continuations. No synchronous middle
 state can make the outstanding drain disappear. -/
@@ -825,8 +762,6 @@ theorem tooth_tight_slack (a : ISA) :
   have eu : u = m := hu.symm
   subst u m l
   rfl
-
-#trjitt_verify_axioms tooth_tight_slack
 
 /-- Requests may vary from frame to frame. All finite prefixes exist for
 one and the same input stream, with the next dispatch always enabled. -/
@@ -875,10 +810,6 @@ theorem tooth_endpoint_only (a : ISA) :
   intro h
   have : (1 : UInt64) = 2 := congrArg (fun l : List Frame => (l.map Frame.x).headD 0) h
   contradiction
-
-#trjitt_verify_axioms stream_path
-#trjitt_verify_axioms reactive_loop
-#trjitt_verify_axioms tooth_endpoint_only
 
 /-! ## Odd and even cuts, after the parity example in *Towers* -/
 namespace Parity
@@ -941,11 +872,6 @@ theorem skew_one_live :
     Skew.compose_observes (phase_observes 1 (by decide)) (phase_observes 0 (by decide))
   exact ⟨h,⟨1,h.mono (fun _ hx => ⟨hx,hx⟩)⟩,
     Skew.compose_boundedLive (phase_live 1) (phase_live 0),⟨start⟩⟩
-
-#trjitt_verify_axioms phase_observes
-#trjitt_verify_axioms phase_live
-#trjitt_verify_axioms tooth_straight_deadlock
-#trjitt_verify_axioms skew_one_live
 
 end Parity
 end Sinter.Towers

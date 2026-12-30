@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
@@ -26,6 +27,7 @@ certified in-kernel by `checkNativeModuleX64` / `checkNativeModuleArm64` + `con-
 
 set_option autoImplicit false
 
+set_option Elab.async false
 namespace Sinter.Bootstrap
 
 open Sinter.Ir Sinter.Backend Sinter.Cert
@@ -607,7 +609,7 @@ private def backedgeLeaders (raw : UInt64) : Option UInt64 :=
     endRet (← load .w64 true 2 entry)
   let view : ArenaView := { basePtr := 0, maskPow2Minus1 := 7, byteLen := 8,
                             bytes := ByteArray.mk (#[1] ++ Array.replicate 23 0) }
-  match evalModule 40 { funcs := #[fn], entryFunc := 0 } [] #[view, view, view] with
+  match evalIndexed 40 { funcs := #[fn], entryFunc := 0 } [] #[view, view, view] with
   | some (.returned word _ _) => some word
   | _ => none
 
@@ -616,8 +618,6 @@ set_option maxRecDepth 16384 in
 theorem tooth_entry_backedge_marks_fallthrough :
     backedgeLeaders 0xffff0115 = some 0b0011 ∧ backedgeLeaders 0xffff0005 = some 0b0001 :=
   ⟨rfl, rfl⟩
-
-#trjitt_verify_axioms tooth_entry_backedge_marks_fallthrough
 
 /-! ## 4. Procedure 1: `SinterSSA`'s Own Flat x86-64 Machine-Code Emitter Kernel in `SinterSSA` -/
 

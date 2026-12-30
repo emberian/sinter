@@ -1,6 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.RcSound
-import Trjitt.AxiomGate
 
 /-!
 Turn a sequence of projections into a single boxed match. The frontend
@@ -18,6 +17,8 @@ private def follows (aliases : List AnfVar) : AnfExp → Bool
     match rhs with
     | .arraySetCow a .. | .arrayPushCow a .. | .arraySwapCow a .. =>
       aliases.contains a || follows rest b
+    | .runtimeCall (.flat _ op) (.var a :: _) =>
+      (op.consumes && aliases.contains a) || follows rest b
     | .runtimeCall (.bytes op) (.var a :: _) =>
       (op.consumes && aliases.contains a) || follows rest b
     | .atom (.var x) => follows (if aliases.contains x then v :: rest else rest) b
@@ -90,8 +91,6 @@ theorem reuseField_eval (ds : List AnfFunDecl) (js : List PureJp)
           · simpa [PureEnv.bind, PureEnv.lookup?, List.find?, h.1] using ho
           · simpa [PureEnv.bind, PureEnv.lookup?, List.find?, h.2] using hv
 
-#trjitt_verify_axioms reuseField_eval
-
 /-- #tooth. A dominating sibling can replace both reads in the join.
     A shadowing formal, a different field or a whole-record use must
     keep the old capture. -/
@@ -105,8 +104,6 @@ theorem tooth_shareJoinField :
     shareJoinField 0 0 1 (join [2] read) = join [2] read ∧
     shareJoinField 0 1 1 (join [2] (.ret (.var 0))) = join [2] (.ret (.var 0)) := by
   exact ⟨rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_shareJoinField
 
 /-- CPS builds the inner update first. If it already opened this same
     record, move its match to the first update, keeping its globally fresh
@@ -142,8 +139,6 @@ def openRecord (obj : AnfVar) (tag : UInt16) (fields : List AnfVar) (e : AnfExp)
 theorem live_record_unchanged (x : AnfVar) (tag : UInt16) (fs : List AnfVar) (e : AnfExp)
     (h : expMentionsVar x (redirect x tag fs e) = true) : openRecord x tag fs e = e :=
   ite_eq_left h
-
-#trjitt_verify_axioms live_record_unchanged
 
 /-- Exact buffer count at the reset boundary, for any live siblings,
     array length and multiplicity. A unique parent transfers its edges.
@@ -183,8 +178,6 @@ theorem reset_array_count {h : RcHeap} {p a r n : Nat} {tag : UInt16}
       specialize counts a
       rw [before] at counts
       exact counts
-
-#trjitt_verify_axioms reset_array_count
 
 private def update (n : UInt64) : AnfExp :=
   .letVal 1 (.projField 0 0) <|
@@ -226,9 +219,5 @@ theorem tooth_persistent_snapshot (a b : UInt64) :
     run 1 2 a b = .ok (.ptr 1, { cells := #[.live 1 (.array [.scalar a]),
       .live 1 (.ctor 0 [.ptr 2,.scalar 9]), .live 1 (.array [.scalar b])], freshAllocs := 1, reuseHits := 1 }) := by
   exact ⟨rfl,rfl⟩
-
-#trjitt_verify_axioms update_pure
-#trjitt_verify_axioms unique_update
-#trjitt_verify_axioms tooth_persistent_snapshot
 
 end Sinter.Perceus.RecordUpdate

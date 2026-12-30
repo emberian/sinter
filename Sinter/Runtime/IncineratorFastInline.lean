@@ -1,4 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Lean.Elab.Deriving.ToExpr
+import Sinter.Runtime.RuntimeWf
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Runtime.IncineratorOps
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
@@ -8,6 +11,7 @@ set_option autoImplicit false
 set_option maxRecDepth 131072
 set_option maxHeartbeats 16000000
 
+set_option Elab.async false
 namespace Sinter.Runtime.IncineratorFastInline
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Runtime.IncineratorGc Sinter.Isa.FloatSimd
 
@@ -44,8 +48,6 @@ private theorem pop_count {m : UInt64} (hm : m ≠ 0) :
   rw [BitVec.toNat_cpop, BitVec.toNat_cpop]
   simpa only [popFreeBitBlsr, ite_eq_left (ctz_bound hm)] using step 64 (by decide)
 
-#trjitt_verify_axioms pop_count
-
 /-- Reduce the actual cursor-first branch of the collector. No property
     of the fallback scan is needed while this word still has free bits. -/
 private theorem atCursor (s : Segment) (w b : Nat) (hw : w < 32)
@@ -73,8 +75,6 @@ private theorem atCursor (s : Segment) (w b : Nat) (hw : w < 32)
         Option {i : Nat // i < 2048 ∧ s.isAllocated i = false}) = _ at hscan
       rw [dite_eq_left lt] at hscan
       cases hscan <;> cases hslot <;> simp only [y, x, hc, hb]
-
-#trjitt_verify_axioms atCursor
 
 structure WordMaps where
   alloc : UInt64
@@ -229,14 +229,6 @@ private theorem next_ctz {l : WordLease} (nz : l.remaining ≠ 0)
   have bad := (rest j ne pos).symm.trans hit
   exact Bool.noConfusion (bad.symm.trans ((tzcnt_first _ (ctz_bound nz)).2 j before))
 
-#trjitt_verify_axioms claim_matches
-#trjitt_verify_axioms matches_remaining
-#trjitt_verify_axioms flush_matches
-#trjitt_verify_axioms suffix_eq
-#trjitt_verify_axioms update_bit
-#trjitt_verify_axioms pop_matches
-#trjitt_verify_axioms next_ctz
-
 /-- The precondition on the number of pops ensures the mask never runs out. -/
 def popMany (w : Nat) (l : WordLease) : Nat → List Nat × WordLease
   | 0 => ([], l)
@@ -335,18 +327,12 @@ theorem wordLease_commit_and_flush_exact (h : Heap) (w : Nat) (hw : w < 32)
   obtain ⟨len, sorted, _, res⟩ := pop_many hw (claim_matches clean black) ok k enough
   exact ⟨len, sorted, res⟩
 
-#trjitt_verify_axioms pop_one
-#trjitt_verify_axioms pop_many
-#trjitt_verify_axioms wordLease_commit_and_flush_exact
-
 /-- #tooth A stale black reservation must not survive the handoff. -/
 theorem tooth_unflushed_black :
     let l := afterPop (claimFreeWord ⟨0,0,0⟩ true)
     l.committed ≠ flushUnusedLease l ∧
     flushUnusedLease l = ⟨1,1,1⟩ ∧ flushUnusedLease { l with remaining := 0 } ≠ ⟨1,1,1⟩ :=
   by decide +kernel
-
-#trjitt_verify_axioms tooth_unflushed_black
 
 /-! ## Sweep on pairs of 64-bit words -/
 
@@ -361,10 +347,10 @@ private def sweepPair (j : Nat) : List SinterSlot :=
 
 private def kernel (last : VReg) : SinterFunc :=
   let ops : Array SinterSlot :=
-    #[.const64 .i64 1 0, .fpSimd FpSimdOp.i64x2Splat.code 2 1 noReg noReg 0] ++
-    ((List.range 16).flatMap sweepPair).toArray ++ #[.ret .i64 1 last]
-  let tys : Array ValTy := #[.tok, .i64, .v128] ++
-    (List.replicate 16 [ValTy.v128,.v128,.v128,.v128,.v128,.tok,.tok]).flatten.toArray
+    ⟨[.const64 .i64 1 0, .fpSimd FpSimdOp.i64x2Splat.code 2 1 noReg noReg 0] ++
+     (List.range 16).flatMap sweepPair ++ [.ret .i64 1 last]⟩
+  let tys : Array ValTy := ⟨[.tok, .i64, .v128] ++
+    (List.replicate 16 [ValTy.v128,.v128,.v128,.v128,.v128,.tok,.tok]).flatten⟩
   SinterFunc.ofSlots "sinter_incin_sweep_v128" 0 .i64 tys
     #[{ startOp := 0, endOp := ops.size.toUInt32, paramsOff := 0, paramsCnt := 0, tokParam := 0 }]
     ops #[]
@@ -372,35 +358,65 @@ private def kernel (last : VReg) : SinterFunc :=
 def sinter_incin_sweep_v128 : SinterFunc := kernel 114
 def runtime : SinterModule := { funcs := #[sinter_incin_sweep_v128], entryFunc := 0 }
 
-theorem module_wf : checkModuleWf runtime = true := by decide +kernel
+theorem module_wf : checkModuleWf runtime = true := by
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
 
 /-- #tooth Returning the token preceding the final mark clear is invalid. -/
 theorem tooth_stale_mark_store :
-    checkModuleWf { funcs := #[kernel 113], entryFunc := 0 } = false := by decide +kernel
+    checkModuleWf { funcs := #[kernel 113], entryFunc := 0 } = false := by
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
 
 private def flip (code : ByteArray) : ByteArray :=
   ByteArray.mk { toList := code.data.toList.set 0 (code.get! 0 ^^^ 1) }
+
+-- Quote the emitted image and the complete allocation witness. The
+-- kernel checks the emission and certificate in separate conversions.
+deriving instance Lean.ToExpr for RegLoc
+deriving instance Lean.ToExpr for AllocPlan
+deriving instance Lean.ToExpr for X64.X64FuncWitness
+deriving instance Lean.ToExpr for Arm64.Arm64FuncWitness
+
+local elab "sweep_x64" : term => do
+  let some (code,w) := X64.emitModuleX64 runtime | throwError "sweep emission failed"
+  return Lean.toExpr (code.data, w.funcs)
+
+local elab "sweep_arm64" : term => do
+  let some (code,w) := Arm64.emitModuleArm64 runtime | throwError "sweep emission failed"
+  return Lean.toExpr (code.data, w.funcs)
+
+private def sweepX : Array UInt8 × Array X64.X64FuncWitness := sweep_x64
+private def sweepA : Array UInt8 × Array Arm64.Arm64FuncWitness := sweep_arm64
+
+private theorem emittedX :
+    X64.emitModuleX64 runtime = some (⟨sweepX.1⟩, ⟨sweepX.2, #[]⟩) := by
+  simp only [X64.emitModuleX64, module_wf, ↓reduceDIte]
+  witness_refl
+
+private theorem emittedA :
+    Arm64.emitModuleArm64 runtime = some (⟨sweepA.1⟩, ⟨sweepA.2, #[]⟩) := by
+  simp only [Arm64.emitModuleArm64, module_wf, ↓reduceDIte]
+  witness_refl
 
 /-- #tooth Both checkers must reject a changed instruction with its old witness. -/
 theorem x64_certified :
     (match X64.emitModuleX64 runtime with
      | some (code, w) => checkNativeModuleX64 runtime code w &&
         !checkNativeModuleX64 runtime (flip code) w
-     | none => false) = true := by decide +kernel
+     | none => false) = true := by
+  simp only [emittedX, checkNativeModuleX64, module_wf]
+  decide +kernel
 
 theorem arm64_certified :
     (match Arm64.emitModuleArm64 runtime with
      | some (code, w) => checkNativeModuleArm64 runtime code w &&
         !checkNativeModuleArm64 runtime (flip code) w
-     | none => false) = true := by decide +kernel
+     | none => false) = true := by
+  simp only [emittedA, checkNativeModuleArm64, module_wf]
+  decide +kernel
 
-#trjitt_verify_axioms module_wf
-#trjitt_verify_axioms tooth_stale_mark_store
-#trjitt_verify_axioms x64_certified
-#trjitt_verify_axioms arm64_certified
-
-
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-- Exercise all sixteen address triples in the packed interpreter. The final
     high half has both a live top bit and a dead bit, and the word after
@@ -409,41 +425,15 @@ private def sweepExample : Option (List UInt64) :=
   let input : List UInt64 :=
     [15,15,15,15,15,15,15] ++ List.replicate 24 0 ++ [allOnes,1,2,4,8] ++
     List.replicate 27 0 ++ [1,2,4,8,1,1,2,4] ++ List.replicate 24 0 ++ [0x8000000000000000,77]
-  let bytes := ByteArray.mk { toList := List.replicate 1040 0 }
-  let bytes := input.zipIdx.foldl (fun a (x,i) => baWriteU64LE a (8*i) x) bytes
+  let bytes := ByteArray.mk ⟨input.foldr SinterFunc.prependWord (List.replicate (1040 - 8*input.length) 0)⟩
   let v : ArenaView := { basePtr := 0x18000, maskPow2Minus1 := 1023, byteLen := 1024, bytes }
-  match evalModule 120 runtime [] #[v] with
-  | some (.returned r vs _) =>
-    some (r :: ([0,1,2,3,4,5,6,31,32,33,34,35,36,37,38,63,64,65,66,67,68,69,70,95,96] : List Nat).map fun i => baReadU64LE vs[0]!.bytes (8*i))
+  match evalModulePredecoded 120 runtime [] #[v] with
+  | some (r, [heap]) =>
+    some (r :: ([0,1,2,3,4,5,6,31,32,33,34,35,36,37,38,63,64,65,66,67,68,69,70,95,96] : List Nat).map fun i => baReadU64LE ⟨⟨(heap.drop (8*i)).take 8⟩⟩ 0)
   | _ => none
 
 theorem packed_sweep :
     sweepExample = some [0, 3,6,12,9,1,2,4,0x8000000000000001,
       1,2,4,8,0,0,0,1, 0,0,0,0,0,0,0,0, 77] := by decide +kernel
 
-#trjitt_verify_axioms packed_sweep
-
 end Sinter.Runtime.IncineratorFastInline
-
-open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Runtime.IncineratorFastInline
-open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
-
-def main (args : List String) : IO UInt32 := do
-  let dir := args.headD "."
-  IO.FS.createDirAll dir
-  unless checkModuleWf runtime do throw (IO.userError "invalid SSA")
-  let some (x, xw) := X64.emitModuleX64 runtime | throw (IO.userError "x86 emission")
-  let some (a, aw) := Arm64.emitModuleArm64 runtime | throw (IO.userError "ARM emission")
-  unless checkNativeModuleX64 runtime x xw && checkNativeModuleArm64 runtime a aw do
-    throw (IO.userError "native certificate")
-  let name := sinter_incin_sweep_v128.name
-  let off := xw.funcs[0]!.entryOff
-  let elf := writeHostElf64So [{ name, codeOff := off, size := x.size - off }] x
-  let dylib := writeHostMachO64Dylib "@rpath/libsinter_incinerator_fast.dylib"
-    [{ name, codeOff := aw.funcs[0]!.entryOff }] a
-  unless checkStandaloneHostElf64 elf && checkStandaloneMachO64 dylib do
-    throw (IO.userError "invalid standalone image")
-  IO.FS.writeBinFile s!"{dir}/libsinter_incinerator_fast.so" elf
-  IO.FS.writeBinFile s!"{dir}/libsinter_incinerator_fast.dylib" dylib
-  IO.println s!"{name} certified x86={x.size} arm={a.size} bytes"
-  return 0

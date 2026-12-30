@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Bootstrap.PerceusBench
+import Sinter.Bootstrap.DynamicPapBench
 
 /-!
 # Step 3 Standalone Native Binary, `MACHKENV` Slab & Concrete Certificate Emitter (`Sinter.Bootstrap.EmitPerceus`)
@@ -138,7 +139,7 @@ private def fmtArm64Witness (w : Arm64.Arm64ModWitness) : String :=
 private def renderWf (n : Nat) : String :=
   let checks := (List.range n).map fun i =>
     "private theorem wf" ++ toString i ++ " : checkFuncWf step3CertifiedModule.funcs " ++
-    "step3CertifiedModule.funcs[" ++ toString i ++ "]! = true := by decide +kernel\n"
+    "step3CertifiedModule.funcs[" ++ toString i ++ "]! = true := by\n  rw [← WfFast.check_eq]\n  decide +kernel\n"
   let proof := (List.range n).foldr (fun i tail =>
     "(wfCons wf" ++ toString i ++ " " ++ tail ++ ")") "(show [].all (checkFuncWf step3CertifiedModule.funcs) = true from rfl)"
   "private theorem wfCons {f : SinterFunc} {fs : List SinterFunc}\n" ++
@@ -178,11 +179,11 @@ private def renderLayout (stem isa ir wit : String) (m : SinterModule)
     let some out := step {cursor} i | return "invalid_layout_step"
     let prev := name ++ toString i
     let next := name ++ toString (i+1)
-    let bytes := fmtByteArray out.buf.bytes
+    let chunks := String.intercalate ", " (out.revChunks.map fmtByteList)
     let obs := String.intercalate ", " (out.obsRev.map fmtObsEntry)
     text := text ++ "private def " ++ next ++ " : NativeLayout :=\n" ++
       "  { cursor := " ++ toString out.cursor ++ ",\n" ++
-      "    buf := " ++ prev ++ ".buf.put (" ++ bytes ++ "),\n" ++
+      "    revChunks := [" ++ chunks ++ "] ++ " ++ prev ++ ".revChunks,\n" ++
       "    obsRev := [" ++ obs ++ "] ++ " ++ prev ++ ".obsRev }\n" ++
       "private theorem " ++ next ++ "Step : " ++ stepFn ++ " " ++ prev ++ " " ++ toString i ++
       " = some " ++ next ++ " := by decide +kernel\n" ++
@@ -214,14 +215,14 @@ private def renderPapChecks (n : Nat) (isa regs : String) : String :=
     "(allCons " ++ pred ++ "_" ++ toString i ++ " " ++ tail ++ ")")
     ("(show [].all " ++ pred ++ " = true from rfl)")
   "private def " ++ pred ++ " (i : Nat) : Bool :=\n" ++
-  "  checkAllocNonAliasing dynamicPapSsaMod.funcs[i]! dynamicPap" ++ isa ++ "Wit.funcs[i]!.alloc " ++ regs ++ "\n" ++
-  String.join checks ++ "\nprivate theorem papAll" ++ isa ++ " : (List.range dynamicPapSsaMod.funcs.size).all " ++
+  "  checkAllocNonAliasing dynamicPapFullMod.funcs[i]! dynamicPap" ++ isa ++ "Wit.funcs[i]!.alloc " ++ regs ++ "\n" ++
+  String.join checks ++ "\nprivate theorem papAll" ++ isa ++ " : (List.range dynamicPapFullMod.funcs.size).all " ++
   pred ++ " = true :=\n  " ++ proof ++ "\n\n"
 
 private def renderPapWf (n : Nat) : String :=
   let checks := (List.range n).map fun i =>
     "private theorem papWf" ++ toString i ++ " : checkFuncWf dynamicPapSsaMod.funcs " ++
-    "dynamicPapSsaMod.funcs[" ++ toString i ++ "]! = true := by decide +kernel\n"
+    "dynamicPapSsaMod.funcs[" ++ toString i ++ "]! = true := by\n  rw [← WfFast.check_eq]\n  decide +kernel\n"
   let proof := (List.range n).foldr (fun i tail =>
     "(papWfCons papWf" ++ toString i ++ " " ++ tail ++ ")") "(show [].all (checkFuncWf dynamicPapSsaMod.funcs) = true from rfl)"
   "private theorem papWfCons {f : SinterFunc} {fs : List SinterFunc}\n" ++
@@ -233,7 +234,7 @@ private def renderPapWf (n : Nat) : String :=
   "  unfold checkModuleWf\n  rw [Bool.and_eq_true]\n  exact ⟨by decide +kernel, " ++ proof ++ "⟩\n\n"
 
 private def renderPapBinaryProof (isa : String) : String :=
-  "  rw [checkHeap" ++ isa ++ ", show dynamicPapProgram.ir = dynamicPapSsaMod from rfl, dynamicPap_module_wf_certified]\n" ++
+  "  rw [checkHeap" ++ isa ++ ", show dynamicPapProgram.ir = dynamicPapFullMod from rfl, dynamicPap_full_module_wf_certified]\n" ++
   "  apply combineAnd\n  · apply combineAnd\n    · decide +kernel\n    · apply combineAnd\n" ++
   "      · exact papAll" ++ isa ++ "\n" ++ useLayout "dynamicPap" isa "dynamicPapProgram"
 
@@ -245,6 +246,7 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   let mod := p.ir
   "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
   "import Sinter.Bootstrap.PerceusBench\n" ++
+  "import Sinter.Bootstrap.DynamicPapBench\n" ++
   "import Sinter.Perceus.RcSound\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 262144\n" ++
@@ -258,12 +260,9 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   "local instance : DecidableEq ByteArray := fun a b =>\n" ++
   "  decidable_of_iff (a.data.toList = b.data.toList)\n" ++
   "    ⟨fun h => ByteArray.ext (Array.ext' h), congrArg (fun x : ByteArray => x.data.toList)⟩\n" ++
-  "deriving instance DecidableEq for Sinter.Backend.Target\n" ++
-  "deriving instance DecidableEq for Sinter.Backend.Reloc\n" ++
-  "deriving instance DecidableEq for Sinter.Backend.Fixup\n" ++
-  "deriving instance DecidableEq for Sinter.Backend.CodeBuf\n" ++
-  "deriving instance DecidableEq for NativeLayout\n" ++
-  "deriving instance DecidableEq for SinterFunc\n" ++
+  "local instance : DecidableEq SinterFunc := fun f g =>\n" ++
+  "  decidable_of_iff (Sinter.Opt.Dce.exactFuncEq f g = true)\n" ++
+  "    ⟨Sinter.Opt.Dce.exactFuncEq_eq, by rintro rfl; exact Sinter.Opt.Dce.exactFuncEq_refl _⟩\n" ++
   "deriving instance DecidableEq for SinterModule\n" ++
   "private theorem kernel_origin {bin : ByteArray} {specs : List (String × KName)} {ir : SinterModule}\n" ++
   "    (h : (compileKernelBinEntriesToMachSsa bin specs Sinter.Runtime.runtimeFuncs 512).toOption.map Prod.fst = some ir) :\n" ++
@@ -276,13 +275,11 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   "    have hm : m = ir := Option.some.inj h\n" ++
   "    subst ir\n" ++
   "    exact .kernel hc\n" ++
-  "#trjitt_verify_axioms kernel_origin\n\n" ++
   "def step3CertifiedModule : SinterModule :=\n  " ++ fmtSinterModule mod ++ "\n\n" ++
   "def step3CertifiedInput : ByteArray :=\n  " ++ fmtByteArray step3BenchMachKEnvBin ++ "\n\n" ++
   "theorem step3_kernel_origin : HeapOrigin step3CertifiedModule := by\n" ++
   "  apply kernel_origin (bin := step3CertifiedInput) (specs := step3KernelEntrySpecs)\n" ++
   "  decide +kernel\n\n" ++
-  "#trjitt_verify_axioms step3_kernel_origin\n\n" ++
   "def step3CertifiedProgram : HeapProgram := ⟨step3CertifiedModule, step3_kernel_origin⟩\n\n" ++
   "def step3X64Code : ByteArray :=\n  " ++ fmtByteArray x64Code ++ "\n\n" ++
   "def step3X64Wit : X64.X64ModWitness :=\n  " ++ fmtX64Witness x64Wit ++ "\n\n" ++
@@ -312,10 +309,13 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   "     decide (step3Arm64Code.size > 1000)) = true := by\n" ++
   renderBinaryProof "Arm64" ++
   renderPapWf dynamicPapSsaMod.funcs.size ++
+  "theorem dynamicPap_full_module_wf_certified : checkModuleWf dynamicPapFullMod = true := by\n" ++
+  "  rw [checkModuleWf_eq_fast, Sinter.Runtime.checkSuffix_eq Sinter.Runtime.runtimeFuncs Sinter.Runtime.runtimeFuncs_wf]\n" ++
+  "  · decide +kernel\n  · witness_refl\n\n" ++
   renderLayout "dynamicPap" "X64" "dynamicPapProgram" "dynamicPapX64Wit" dynamicPapProgram.ir (layoutHeapX64Step dynamicPapProgram papX64Wit) ++
   renderLayout "dynamicPap" "Arm64" "dynamicPapProgram" "dynamicPapArm64Wit" dynamicPapProgram.ir (layoutHeapArm64Step dynamicPapProgram papArmWit) ++
-  renderPapChecks dynamicPapSsaMod.funcs.size "X64" "9 12" ++
-  renderPapChecks dynamicPapSsaMod.funcs.size "Arm64" "16 16" ++
+  renderPapChecks dynamicPapFullMod.funcs.size "X64" "9 12" ++
+  renderPapChecks dynamicPapFullMod.funcs.size "Arm64" "16 16" ++
   "/-- Concrete x86-64 binary certificate for unspecialized dynamic higher-order PAP dispatch (`__sinter_apply_1`)! -/\n" ++
   "theorem dynamicPap_x64_binary_certified :\n" ++
   "    (checkHeapX64 dynamicPapProgram dynamicPapX64Code dynamicPapX64Wit &&\n" ++
@@ -326,11 +326,6 @@ private def renderStep3CertLean (p : Sinter.Perceus.HeapProgram)
   "    (checkHeapArm64 dynamicPapProgram dynamicPapArm64Code dynamicPapArm64Wit &&\n" ++
   "     decide (dynamicPapArm64Code.size > 500)) = true := by\n" ++
   renderPapBinaryProof "Arm64" ++
-  "#trjitt_verify_axioms machStep3_module_wf_certified\n" ++
-  "#trjitt_verify_axioms machStep3_x64_binary_certified\n" ++
-  "#trjitt_verify_axioms machStep3_arm64_binary_certified\n" ++
-  "#trjitt_verify_axioms dynamicPap_x64_binary_certified\n" ++
-  "#trjitt_verify_axioms dynamicPap_arm64_binary_certified\n\n" ++
   "end Sinter.Bootstrap.Perceus\n"
 
 def timeCompileX64So (bin : ByteArray) : Option ByteArray := do
@@ -396,7 +391,7 @@ def main (args : List String) : IO UInt32 := do
     IO.FS.writeBinFile s!"{outDir}/perceus_bench.sinterkv" step3BenchMachKEnvBin
     IO.println s!"EMITTED libsinter_perceus.so ({so.size} B, x64 code {x64Code.size} B across {mod.funcs.size} procs, {x64Wit.observeTable.size} ObservePts)"
     IO.println s!"EMITTED libsinter_perceus.dylib ({dylib.size} B, arm64 code {armCode.size} B across {mod.funcs.size} procs, {armWit.observeTable.size} ObservePts)"
-    IO.println s!"EMITTED libsinter_pap_test.so ({papSo.size} B, x64 {papX64Code.size} B, arm64 {papArmCode.size} B across {dynamicPapSsaMod.funcs.size} procs incl. __sinter_apply_1)"
+    IO.println s!"EMITTED libsinter_pap_test.so ({papSo.size} B, x64 {papX64Code.size} B, arm64 {papArmCode.size} B across {dynamicPapFullMod.funcs.size} procs incl. __sinter_apply_1)"
     IO.println s!"EMITTED perceus_bench.sinterkv ({step3BenchMachKEnvBin.size} B MACHKENV binary KEnv DAG slab)"
     -- Measure cold/runtime-loaded end-to-end compile+link latency from disk `MACHKENV` bytes -> native `.so`/`.dylib`
     let diskBin ← IO.FS.readBinFile s!"{outDir}/perceus_bench.sinterkv"

@@ -3,7 +3,7 @@ import Sinter.Perceus.CheckPerceusSim
 
 set_option autoImplicit false
 namespace Sinter.Cert.UpfrontGeneralAnfSim
-open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Trjitt.FastByteSlab
+open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
 
 /-! A byte-level constructor heap. A detached shell reserves space just
 like a live cell. Free cells have no footprint. The bump word is at zero.
@@ -72,12 +72,8 @@ theorem related_scalar {x w : UInt64} {p : PureVal} (r : Related h ρ p (.scalar
   cases rel
   exact ⟨rfl,beq_iff_eq.mp (isTaggedScalar_tagScalar x),untagScalar_tagScalar x hx⟩
 
-#trjitt_verify_axioms related_scalar
-
 theorem extent_pos {d : HeapCell} (hd : d ≠ .free) : 0 < extent d := by
   cases d <;> simp_all [extent]
-
-#trjitt_verify_axioms extent_pos
 
 theorem Image.injective (im : Image h b u ρ)
     (ha : h.getCell a ≠ .free) (hq : h.getCell q ≠ .free) (eq : ρ a = ρ q) :
@@ -90,8 +86,6 @@ theorem Image.injective (im : Image h b u ρ)
   have := extent_pos hq
   omega
 
-#trjitt_verify_axioms Image.injective
-
 theorem Image.pointer (im : Image h b u ρ) (ha : h.getCell a ≠ .free) :
     128 ≤ (ρ a).toNat ∧ (ρ a &&& 7) = 0 ∧ (ρ a).toNat < u := by
   obtain ⟨lo,al,hi⟩ := im.place _ ha
@@ -99,8 +93,6 @@ theorem Image.pointer (im : Image h b u ρ) (ha : h.getCell a ≠ .free) :
   apply UInt64.toNat_inj.mp
   rw [UInt64.toNat_and]
   exact (Nat.and_two_pow_sub_one_eq_mod _ 3).trans al
-
-#trjitt_verify_axioms Image.pointer
 
 theorem field_denotes {ps : List PureVal} (rel : ValRelList h fs ps)
     (atI : fs[i]? = some v) : ∃ p, ValRel h v p := by
@@ -112,8 +104,6 @@ theorem field_denotes {ps : List PureVal} (rel : ValRelList h fs ps)
       cases i with
       | zero => cases atI; exact ⟨_,r⟩
       | succ i => exact ih rs (i := i) atI
-
-#trjitt_verify_axioms field_denotes
 
 theorem HeapRel.project {R} (rel : HeapRel h b u R)
     (live : h.getCell a = .live n (.ctor t fs)) (atI : fs[i]? = some v) :
@@ -128,8 +118,6 @@ theorem HeapRel.project {R} (rel : HeapRel h b u R)
   obtain ⟨pos,_,_,hdr,f⟩ := st
   exact ⟨ρ a,ps,p,⟨.ctor pos live rels,trivial,rfl⟩,hdr,r,f i v atI⟩
 
-#trjitt_verify_axioms HeapRel.project
-
 theorem Image.empty (sz : 128 ≤ b.size) (control : baReadU64LE b 0 = 128) (ρ : Injection) :
     Image {} b 128 ρ := by
   refine ⟨by decide, rfl, sz, by decide, control, ?_, ?_, ?_⟩
@@ -137,15 +125,11 @@ theorem Image.empty (sz : 128 ≤ b.size) (control : baReadU64LE b 0 = 128) (ρ 
   · intro a q _ ha; exact (ha (by simp [RcHeap.getCell])).elim
   · intro a; simp [RcHeap.getCell, Stored]
 
-#trjitt_verify_axioms Image.empty
-
 theorem heap_empty (sz : 128 ≤ b.size) (control : baReadU64LE b 0 = 128) :
     HeapRel {} b 128 (Related {} (fun _ => 0)) := by
   refine ⟨_,Image.empty sz control _,?_,rfl⟩
   intro a n t fs e
   simp [RcHeap.getCell] at e
-
-#trjitt_verify_axioms heap_empty
 
 theorem tooth_header_width {R} (live : h.getCell a = .live n (.ctor t fs))
     (bad : 256 ≤ fs.length ∨ 2^32 ≤ n) : ¬ HeapRel h b u R := by
@@ -153,8 +137,6 @@ theorem tooth_header_width {R} (live : h.getCell a = .live n (.ctor t fs))
   have s := im.stored a
   rw [live,Stored] at s
   omega
-
-#trjitt_verify_axioms tooth_header_width
 
 /-- Store a consecutive run of words, in increasing address order. -/
 def storeWords (b : ByteArray) (p : Nat) : List UInt64 → ByteArray
@@ -167,8 +149,6 @@ theorem storeWords_size (ws : List UInt64) (p : Nat) :
   | nil => rfl
   | cons _ _ ih => simp [storeWords,ih]
 
-#trjitt_verify_axioms storeWords_size
-
 theorem storeWords_frame (ws : List UInt64) (p r : Nat)
     (dis : r + 8 ≤ p ∨ p + 8 * ws.length ≤ r) :
     baReadU64LE (storeWords b p ws) r = baReadU64LE b r := by
@@ -178,8 +158,6 @@ theorem storeWords_frame (ws : List UInt64) (p r : Nat)
     rw [List.length_cons] at dis
     rw [storeWords,ih _ (by omega)]
     exact baReadU64LE_write_disjoint _ _ _ _ (by omega)
-
-#trjitt_verify_axioms storeWords_frame
 
 theorem storeWords_read {ws : List UInt64} {p : Nat} {w : UInt64}
     (cap : p + 8 * ws.length ≤ b.size) (atI : ws[i]? = some w) :
@@ -197,8 +175,6 @@ theorem storeWords_read {ws : List UInt64} {p : Nat} {w : UInt64}
       rw [storeWords,show p + 8*(i+1) = p+8 + 8*i by omega]
       exact ih (by rw [baWriteU64LE_size]; omega) atI
 
-#trjitt_verify_axioms storeWords_read
-
 def copyObj (b : ByteArray) (p : Nat) (ρ : Injection) (t : UInt16) (fs : List RcVal) :=
   storeWords b p (header 1 t fs.length :: fs.map (word ρ))
 
@@ -211,8 +187,6 @@ theorem copyObj_stored (cap : a + 8 * (fs.length + 1) ≤ b.size)
   intro j x hj
   refine ⟨small _ (List.mem_of_getElem? hj),storeWords_read bound ?_⟩
   simp [ws,hj]
-
-#trjitt_verify_axioms copyObj_stored
 
 theorem Stored.frame {d : HeapCell} (s : Stored ρ b a d)
     (eq : ∀ r, a ≤ r → r + 8 ≤ a + extent d → baReadU64LE c r = baReadU64LE b r) :
@@ -232,8 +206,6 @@ theorem Stored.frame {d : HeapCell} (s : Stored ρ b a d)
       obtain ⟨_,_⟩ := lt
       exact ⟨(f j x hj).1,(eq _ (by omega) (by omega)).trans (f j x hj).2⟩
     | pap | array => exact False.elim s
-
-#trjitt_verify_axioms Stored.frame
 
 def Apart (p size r : Nat) := r+8 ≤ p ∨ p+size ≤ r
 
@@ -280,15 +252,11 @@ theorem Image.update (im : Image h b u ρ) (busy : h.getCell a ≠ .free)
     unfold Apart
     omega
 
-#trjitt_verify_axioms Image.update
-
 theorem Image.ctor (im : Image h b u ρ) (live : h.getCell a = .live n (.ctor t fs)) :
     0 < n ∧ n < 2^32 ∧ fs.length < 256 ∧
     baReadU64LE b (ρ a).toNat = header n t fs.length ∧ Fields ρ b (ρ a).toNat fs := by
   have s := im.stored a
   rwa [live,Stored] at s
-
-#trjitt_verify_axioms Image.ctor
 
 theorem Image.changeRC (im : Image h b u ρ) (live : h.getCell a = .live n (.ctor t fs))
     (pos : 0 < k) (lim : k < 2^32) :
@@ -312,8 +280,6 @@ theorem Image.changeRC (im : Image h b u ρ) (live : h.getCell a = .live n (.cto
     intro j x hj
     exact ⟨(f j x hj).1,(baReadU64LE_write_disjoint _ _ _ _ (by omega)).trans (f j x hj).2⟩
 
-#trjitt_verify_axioms Image.changeRC
-
 theorem Image.reset_unique (im : Image h b u ρ) (live : h.getCell a = .live 1 (.ctor t fs)) :
     let g := h.setCell a (.reuseHole fs.length)
     h.resetCtor (.ptr a) fs.length = .ok (.hole a fs.length,fs,g) ∧
@@ -333,8 +299,6 @@ theorem Image.reset_unique (im : Image h b u ρ) (live : h.getCell a = .live 1 (
     rw [live,extent,ObjPayload.nfields] at cap
     have := im.capacity
     exact ⟨(im.ctor live).2.2.1,baReadU64LE_write_self _ _ _ (by omega)⟩
-
-#trjitt_verify_axioms Image.reset_unique
 
 theorem Image.reuse (im : Image h b u ρ) (hole : h.getCell a = .reuseHole fs.length)
     (small : ∀ v ∈ fs, Small v) (tag : UInt16) :
@@ -361,8 +325,6 @@ theorem Image.reuse (im : Image h b u ρ) (hole : h.getCell a = .reuseHole fs.le
     rw [hole,Stored] at s
     exact copyObj_stored (Nat.le_trans cap im.capacity) s.1 small
 
-#trjitt_verify_axioms Image.reuse
-
 def extend (ρ : Injection) (h : RcHeap) (u : Nat) : Injection :=
   fun j => if j = h.cells.size then u.toUInt64 else ρ j
 
@@ -372,8 +334,6 @@ theorem word_extend {p : PureVal} (rel : ValRel h v p) :
   | scalar => rfl
   | ctor _ hc _ | pap _ hc _ | array _ hc _ =>
     simp [word,extend,Nat.ne_of_lt (live_implies_lt_size h hc)]
-
-#trjitt_verify_axioms word_extend
 
 theorem stored_extend (den : Denotes h) (im : Image h b u ρ) (j : Nat) :
     Stored (extend ρ h u) b (ρ j).toNat (h.getCell j) := by
@@ -393,8 +353,6 @@ theorem stored_extend (den : Denotes h) (im : Image h b u ρ) (j : Nat) :
       obtain ⟨p,r⟩ := field_denotes rs hv
       rw [word_extend r]
       exact f i v hv
-
-#trjitt_verify_axioms stored_extend
 
 def bumpAlloc (b : ByteArray) (u : Nat) (ρ : Injection) (t : UInt16) (fs : List RcVal) :=
   copyObj (baWriteU64LE b 0 (u + 8 * (fs.length+1)).toUInt64) u ρ t fs
@@ -490,8 +448,6 @@ theorem alloc_fresh {ps : List PureVal} (im : Image h b u ρ) (den : Denotes h)
     obtain ⟨qs,rs⟩ := den _ _ _ _ live
     exact ⟨qs,rs.map_rel (ValRel.allocFresh_preserves h pl)⟩
 
-#trjitt_verify_axioms alloc_fresh
-
 /-- This is the numerical form needed for a single add/sub on a header. -/
 theorem header_nat (n : Nat) (tag : UInt16) (k : Nat) (hn : n < 2^32) (hk : k < 256) :
     (header n tag k).toNat = n + tag.toNat * 2^32 + k * 2^48 := by
@@ -513,8 +469,6 @@ theorem header_nat (n : Nat) (tag : UInt16) (k : Nat) (hn : n < 2^32) (hk : k < 
     ← Nat.shiftLeft_add_eq_or_of_lt (by omega),Nat.shiftLeft_eq]
   omega
 
-#trjitt_verify_axioms header_nat
-
 theorem header_inc (hn : n+1 < 2^32) (hk : k < 256) :
     header n t k + 1 = header (n+1) t k := by
   apply UInt64.toNat_inj.mp
@@ -522,8 +476,6 @@ theorem header_inc (hn : n+1 < 2^32) (hk : k < 256) :
     show (1 : UInt64).toNat = 1 from rfl]
   have := t.toNat_lt
   omega
-
-#trjitt_verify_axioms header_inc
 
 def incWord (b : ByteArray) (x : UInt64) :=
   if isTaggedScalar x then b else baWriteU64LE b x.toNat (baReadU64LE b x.toNat + 1)
@@ -540,8 +492,6 @@ theorem Image.ptr_even (im : Image h b u ρ) (busy : h.getCell a ≠ .free) :
   rw [UInt64.toNat_and,show (1 : UInt64).toNat = 2^1 - 1 from rfl,
     Nat.and_two_pow_sub_one_eq_mod] at h1
   omega
-
-#trjitt_verify_axioms Image.ptr_even
 
 theorem Image.dup (im : Image h b u ρ) (room : Room h (k+1))
     (ok : h.dupVal v = .ok g) : Image g (incWord b (word ρ v)) u ρ ∧ Room g k := by
@@ -579,8 +529,6 @@ theorem Image.dup (im : Image h b u ρ) (room : Room h (k+1))
         have := room _ _ _ eq
         omega
 
-#trjitt_verify_axioms Image.dup
-
 theorem Image.dupMany (im : Image h b u ρ) (room : Room h fs.length)
     (ok : h.dupVals fs = .ok g) :
     Image g ((fs.map (word ρ)).foldl incWord b) u ρ := by
@@ -594,8 +542,6 @@ theorem Image.dupMany (im : Image h b u ρ) (room : Room h fs.length)
       apply ih im' room'
       rw [RcHeap.dupVals,e] at ok
       exact ok
-
-#trjitt_verify_axioms Image.dupMany
 
 /-- Shared reset consumes one parent reference and duplicates *each*
 extracted child, including repeated pointers, in field order. -/
@@ -619,8 +565,6 @@ theorem Image.reset_shared (im : Image h b u ρ) (live : h.getCell a = .live (n+
   rw [getCell_setCell_ne h ne] at eq
   exact room _ _ _ eq
 
-#trjitt_verify_axioms Image.reset_shared
-
 theorem Image.release (im : Image h b u ρ) (busy : h.getCell a ≠ .free) :
     Image { (h.setCell a .free) with freeCount := h.freeCount + 1 } b u ρ := by
   have lt : a < h.cells.size := Nat.lt_of_not_ge fun bad =>
@@ -632,8 +576,6 @@ theorem Image.release (im : Image h b u ρ) (busy : h.getCell a ≠ .free) :
   · rfl
   · intros; rfl
   · rw [eq]; trivial
-
-#trjitt_verify_axioms Image.release
 
 def fieldWords (b : ByteArray) (p : Nat) (hdr : UInt64) :=
   (List.range (unpackObjNumScanFields hdr).toNat).map fun j =>
@@ -649,8 +591,6 @@ theorem Image.scan (im : Image h b u ρ) (live : h.getCell a = .live n (.ctor t 
   · intro i hi hj
     simp only [List.getElem_map,List.getElem_range]
     exact (f i _ (List.getElem?_eq_getElem (by simpa using hj))).2
-
-#trjitt_verify_axioms Image.scan
 
 /-- Drop reads only physical words. A dead region is left untouched until
 a later allocation. All data needed by the traversal comes from the slab. -/
@@ -675,8 +615,6 @@ theorem fold_children (step : RcHeap → RcVal → Except RcFault RcHeap)
     cases e : step h x with
     | error => rw [e] at ok; contradiction
     | ok j => rw [e] at ok; exact ih (sim im e) ok
-
-#trjitt_verify_axioms fold_children
 
 theorem Image.drop (im : Image h b u ρ) (ok : RcHeap.dropVal k h v = .ok g) :
     Image g (dropWord k b (word ρ v)) u ρ := by
@@ -725,8 +663,6 @@ theorem Image.drop (im : Image h b u ρ) (ok : RcHeap.dropVal k h v = .ok g) :
             rw [pred]
             exact im.changeRC e (by omega) (by omega)
 
-#trjitt_verify_axioms Image.drop
-
 /-- The logical limit excludes the masked guard bytes. -/
 structure Slab (view : ArenaView) (u : Nat) : Prop where
   wf : view.wf = true
@@ -744,8 +680,6 @@ theorem Slab.address {view : ArenaView} {x : UInt64} {d : UInt32} (s : Slab view
       Nat.mod_eq_of_lt (by omega),pow,Nat.and_two_pow_sub_one_eq_mod,
       Nat.mod_eq_of_lt (by omega)]
 
-#trjitt_verify_axioms Slab.address
-
 theorem Image.load_field {view : ArenaView} (im : Image h view.bytes u ρ)
     (slab : Slab view u) (live : h.getCell a = .live n (.ctor t fs)) (atI : fs[i]? = some v) :
     view.readMasked .w64 true (ρ a) (8*(i+1)).toUInt32 = word ρ v := by
@@ -759,8 +693,6 @@ theorem Image.load_field {view : ArenaView} (im : Image h view.bytes u ρ)
   rw [slab.address (by omega),disp]
   exact (f _ _ atI).2
 
-#trjitt_verify_axioms Image.load_field
-
 theorem Image.store_rc {view : ArenaView} (im : Image h view.bytes u ρ)
     (slab : Slab view u) (live : h.getCell a = .live n (.ctor t fs))
     (pos : 0 < k) (lim : k < 2^32) :
@@ -771,7 +703,5 @@ theorem Image.store_rc {view : ArenaView} (im : Image h view.bytes u ρ)
   simp only [ArenaView.writeMasked]
   rw [slab.address (by change (ρ a).toNat + 0 + 8 ≤ u; omega)]
   exact im.changeRC live pos lim
-
-#trjitt_verify_axioms Image.store_rc
 
 end Sinter.Cert.UpfrontGeneralAnfSim

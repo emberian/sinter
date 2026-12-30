@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Backend.X64
-import Sinter.Backend.Arm64
+import Sinter.Splice.EulerEmit
 import Sinter.Splice.NativeRun
 
 /-! The allocation boundary checks only resource availability. No decoder,
@@ -11,14 +10,6 @@ namespace Sinter.Splice
 open Sinter.Ir Sinter.Backend
 open ZellicX86 hiding Op
 open Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.LnsymSim
-
-structure Site (g v : Nat) where
-  xp : AllocPlan
-  ap : AllocPlan
-  gpr : Fin g → VReg
-  simd : Fin v → VReg
-  liveThrough : List VReg := []
-  flagsLive : Bool := false
 
 structure Effects (g v : Nat) where
   clobbersGpr : List (Fin g) := []
@@ -35,23 +26,7 @@ variable {g v : Nat}
 
 namespace Site
 
-/-- The sentinel fails the bounds check before a register can be emitted. -/
-def gp (p : AllocPlan) (r : VReg) : UInt8 :=
-  match p.locOf r with
-  | .physGpr i => i
-  | _ => 255
-
-def vec (p : AllocPlan) (r : VReg) : UInt8 :=
-  match p.locOf r with
-  | .physSimd i => i
-  | _ => 255
-
 variable (b : Site g v)
-
-def xg (i : Fin g) : Reg := Fin.ofNat 16 (X64.physGprOf (gp b.xp (b.gpr i))).toNat
-def ag (i : Fin g) : A64.V := .ofNat 5 (Arm64.physGprOf (gp b.ap (b.gpr i))).toNat
-def xv (i : Fin v) : X86.V := Fin.ofNat 16 (X64.physSimdOf (vec b.xp (b.simd i))).toNat
-def av (i : Fin v) : A64.V := .ofNat 5 (Arm64.physSimdOf (vec b.ap (b.simd i))).toNat
 
 def readsX (s : State) : Values g v :=
   ⟨fun i => s.cpu.gpr.get (b.xg i), X86.view b.xv s⟩
@@ -168,15 +143,6 @@ def vectorSplice (p : List (Instr (Fin v))) (writes outs : List (Fin v))
       exact (congrFun val i).trans (implements _ i hi)
     · exact fun j h => frame j (fun i hi => h i.dst (declared i hi))
 
-structure Image where
-  x64 : List Byte
-  arm64 : List Byte
-  deriving DecidableEq, Repr
-
-def Image.append (a b : Image) : Image := ⟨a.x64 ++ b.x64, a.arm64 ++ b.arm64⟩
-
-def Image.binary (bs : List Byte) : ByteArray := ⟨(bs.map UInt8.ofBitVec).toArray⟩
-
 /-- Static path. The resource proof is erased. -/
 def weaveNativeSplice (k : NativeSpliceSpec g v) (b : Site g v) (_ : b.Fits k.toEffects)
     (tail : Image) : Image := (Image.mk (k.emitX64 b) (k.emitArm64 b)).append tail
@@ -227,8 +193,4 @@ theorem weaveAllocated_eq (k : NativeSpliceSpec g v) (b : Site g v) (tail : Imag
   · rename_i h
     exact ⟨(fun e => nomatch e), fun ⟨fit,_⟩ => False.elim (h fit)⟩
 
-#trjitt_verify_axioms arm_aligned
-#trjitt_verify_axioms arm_width
-#trjitt_verify_axioms weaveNativeSplice_sound
-#trjitt_verify_axioms weaveAllocated_eq
 end Sinter.Splice

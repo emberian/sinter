@@ -579,6 +579,4 @@ theorem specialize_sound {m : AnfModule} {depth n : Nat} {e : Expr}
   rw [inputs_eq] at hh
   exact ⟨len.symm, by simpa only [Value.val, PureVal.scalar.injEq] using hh ev⟩
 
-#trjitt_verify_axioms visit_sound
-#trjitt_verify_axioms specialize_sound
 end Sinter.Perceus.Upfront

@@ -1,6 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Std.Data.TreeMap.Lemmas
+import Std.Data.TreeSet.Lemmas
 import Sinter.Opt.SsaMin
 import Sinter.Backend.CodeBuf
+import Sinter.Ir.WfFast
 
 /-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
 Tokens and shape guards erase. Copy preferences never merge interfering
@@ -22,6 +25,19 @@ inductive RegLoc where
   deriving DecidableEq, Repr, Inhabited
 
 namespace RegLoc
+
+-- Compare the indices directly. Reducing a dependent equality proof on
+-- two coalesced colors otherwise expands the entire coloring twice.
+instance : BEq RegLoc where
+  beq
+    | .physGpr a, .physGpr b | .physSimd a, .physSimd b => a == b
+    | .spill a, .spill b | .spill128 a, .spill128 b => a == b
+    | .erased, .erased => true
+    | _, _ => false
+
+instance : LawfulBEq RegLoc where
+  rfl := by intro l; cases l <;> simp [BEq.beq, instBEq]
+  eq_of_beq := by intro a b h; cases a <;> cases b <;> simp [BEq.beq, instBEq] at * <;> assumption
 
 @[inline] def isSimd : RegLoc → Bool
   | .physSimd _ | .spill128 _ => true
@@ -85,6 +101,418 @@ def scheduleParallelMoves (srcPlan dstPlan : AllocPlan) (actuals formals : List 
         .save saved :: loop fuel rest
   loop (2 * pairs.length) pairs
 
+-- The list loop above is the reduction model used by CfgScheduler. The
+-- compiler uses the indexed refinement below, including for malformed
+-- worklists (duplicate destinations or unequal argument counts).
+namespace MoveQueue
+open Std
+attribute [local instance] lexOrd
+
+private def key : RegLoc → Nat
+  | .physGpr i => 4 * i.toNat + 1
+  | .physSimd i => 4 * i.toNat + 2
+  | .spill i => 4 * i.toNat + 3
+  | .spill128 i => 4 * i.toNat + 4
+  | .erased => 0
+
+private theorem key_eq {a b : RegLoc} : key a = key b ↔ a = b := by
+  cases a <;> cases b <;> simp [key, UInt8.toNat_inj, UInt16.toNat_inj, Nat.mul_right_inj (by decide : 4 ≠ 0)] <;> try omega
+
+private structure Copy where
+  src : VReg
+  dst : VReg
+  input : Nat
+  output : Nat
+
+private abbrev Job := Copy × Nat
+private abbrev Priority := Nat × Nat × Nat
+
+-- All writes to one location have the same readiness. Only the earliest
+-- one participates in the priority queue. Both trees therefore have at most
+-- 131585 keys, independent of the length of the argument lists.
+private structure Cell where
+  readers : Nat := 0
+  saved : Bool := false
+  writes : List Job := []
+
+private def Cell.ready (c : Cell) := c.saved || c.readers == 0
+private def Cell.priority (c : Cell) (k : Nat) : Option Priority :=
+  c.writes.head?.map fun j => (if c.ready then 0 else 1, j.2, k)
+
+private structure Index where
+  cells : TreeMap Nat Cell := ∅
+  order : TreeSet Priority := ∅
+
+private def Index.atKey (s : Index) (k : Nat) := s.cells[k]?.getD {}
+private def Index.update (s : Index) (k : Nat) (f : Cell → Cell) : Index :=
+  let old := s.atKey k
+  let new := f old
+  let order := match old.priority k with
+    | none => s.order
+    | some p => s.order.erase p
+  let order := match new.priority k with
+    | none => order
+    | some p => order.insert p
+  ⟨s.cells.insert k new, order⟩
+
+private def add (j : Job) (s : Index) :=
+  let s := s.update j.1.input fun c => { c with readers := c.readers + 1 }
+  s.update j.1.output fun c => { c with writes := j :: c.writes }
+
+private def Index.remove (s : Index) (j : Job) :=
+  let s := s.update j.1.input fun c => { c with readers := c.readers - 1 }
+  s.update j.1.output fun c => { c with writes := c.writes.tail }
+
+-- A save redirects every remaining reader of the location at once. No
+-- new readers enter this worklist, so the flag never needs to be reset.
+private def Index.save (s : Index) (k : Nat) :=
+  s.update k fun c => { c with saved := true }
+
+private def Index.pick (s : Index) : Option Job := do
+  let (_,_,k) ← s.order.min?
+  (s.atKey k).writes.head?
+
+private def Index.view (s : Index) (j : Job) : Option VReg × VReg :=
+  (if (s.atKey j.1.input).saved then none else some j.1.src, j.1.dst)
+
+private def run (p : AllocPlan) : Nat → Index → List ParallelMove → List ParallelMove
+  | 0, _, acc => acc.reverse
+  | fuel+1, s, acc =>
+    match s.pick with
+    | none => acc.reverse
+    | some j =>
+      let (src,dst) := s.view j
+      if (s.atKey j.1.output).ready then
+        let move := match src with
+          | some a => ParallelMove.copy a dst
+          | none => ParallelMove.restore dst
+        run p fuel (s.remove j) (move :: acc)
+      else
+        let k := if src.isSome then j.1.input else key (p.locOf noReg)
+        run p fuel (s.save k) (.save (src.getD noReg) :: acc)
+
+private def copies (p q : AllocPlan) (xs ys : List VReg) (bank : Bool) :=
+  (xs.zip ys).filterMap fun (a,b) =>
+    let dst := q.locOf b
+    let src := p.locOf a
+    if dst.isSimd == bank && dst != .erased && src != dst then
+      some (⟨a,b,key src,key dst⟩ : Copy)
+    else none
+
+private def schedule (p q : AllocPlan) (xs ys : List VReg) (bank : Bool) :=
+  let jobs := (copies p q xs ys bank).zipIdx
+  if jobs.isEmpty then [] else run p (2*jobs.length) (jobs.foldr add {}) []
+
+-- Updating a location replaces just its own queue entry.
+private def Index.Valid (s : Index) :=
+  ∀ b i k, (b,i,k) ∈ s.order ↔ (s.atKey k).priority k = some (b,i,k)
+
+private theorem at_update (s : Index) (k : Nat) (f : Cell → Cell) (r : Nat) :
+    (s.update k f).atKey r = if k = r then f (s.atKey k) else s.atKey r := by
+  simp only [Index.atKey, Index.update, TreeMap.getElem?_insert, Nat.compare_eq_eq]
+  split <;> rfl
+
+private theorem valid_update {s : Index} (h : s.Valid) (k : Nat) (f : Cell → Cell) :
+    (s.update k f).Valid := by
+  intro b i r
+  rw [at_update]
+  have last (c : Cell) {p : Priority} (hp : c.priority k = some p) : p.2.2 = k := by
+    unfold Cell.priority at hp
+    obtain ⟨_,_,rfl⟩ := Option.map_eq_some_iff.mp hp
+    rfl
+  have old := h b i r
+  unfold Index.update
+  dsimp only
+  split <;> split <;>
+    simp only [TreeSet.mem_insert, TreeSet.mem_erase, ne_eq,
+      LawfulEqCmp.compare_eq_iff_eq, old] <;> grind
+
+private structure Tracks (s : Index) (l : List Job) : Prop where
+  valid : s.Valid
+  readers : ∀ k, (s.atKey k).readers = (l.filter fun j => j.1.input == k).length
+  writes : ∀ k, (s.atKey k).writes = l.filter fun j => j.1.output == k
+
+private theorem init (l : List Job) :
+    Tracks (l.foldr add {}) l ∧ ∀ k, ((l.foldr add {}).atKey k).saved = false := by
+  induction l with
+  | nil =>
+    exact ⟨by constructor <;> simp [Index.Valid, Index.atKey, Cell.priority], by simp [Index.atKey]⟩
+  | cons j l ih =>
+    obtain ⟨h, clear⟩ := ih
+    rw [List.foldr_cons, add]
+    refine ⟨⟨valid_update (valid_update h.valid _ _) _ _, ?_, ?_⟩, ?_⟩ <;>
+      intro k <;> simp only [at_update, List.filter_cons, beq_iff_eq] <;>
+      by_cases hi : j.1.input = k <;> by_cases ho : j.1.output = k <;>
+      simp [hi,ho,h.readers,h.writes,clear]
+
+private theorem Tracks.save {s : Index} {l : List Job} (h : Tracks s l) (k : Nat) :
+    Tracks (s.save k) l := by
+  refine ⟨valid_update h.valid _ _, ?_, ?_⟩ <;> intro r <;>
+    rw [Index.save, at_update] <;> split <;> simp_all [h.readers, h.writes]
+
+private theorem Tracks.remove {s : Index} {a b : List Job} {j : Job}
+    (h : Tracks s (a ++ j :: b)) (first : ∀ x ∈ a, x.1.output ≠ j.1.output) :
+    Tracks (s.remove j) (a ++ b) := by
+  refine ⟨valid_update (valid_update h.valid _ _) _ _, ?_, ?_⟩
+  · intro k
+    simp only [Index.remove, at_update]
+    by_cases hi : j.1.input = k <;> by_cases ho : j.1.output = k <;>
+      simp [hi,ho,h.readers,List.filter_cons] <;> omega
+  · intro k
+    have pre : (a.filter fun x => x.1.output == j.1.output) = [] := by
+      simpa using first
+    simp only [Index.remove, at_update]
+    by_cases ho : j.1.output = k
+    · subst k
+      by_cases hi : j.1.input = j.1.output <;> simp [hi,h.writes,List.filter_cons,pre]
+    · by_cases hi : j.1.input = k <;> simp [hi,ho,h.writes,List.filter_cons]
+
+private theorem view_remove (s : Index) (j x : Job) :
+    (s.remove j).view x = s.view x := by
+  simp only [Index.view, Index.remove, at_update]
+  grind
+
+private def Ordered (l : List Job) := l.Pairwise (fun x y => x.2 < y.2)
+private def Index.ready (s : Index) (j : Job) := (s.atKey j.1.output).ready
+
+private theorem pick_empty {s : Index} (h : Tracks s []) : s.pick = none := by
+  have e : s.order.min? = none := by
+    rw [TreeSet.min?_eq_none_iff, TreeSet.isEmpty_iff_forall_not_mem]
+    rintro ⟨b,i,k⟩
+    rw [h.valid]
+    simp [Cell.priority, h.writes]
+  simp [Index.pick,e]
+
+-- The winner is the first ready job. If all destinations are blocked
+-- the first job in original order supplies the cycle-breaking source.
+private theorem pick_eq {s : Index} {a b : List Job} {j : Job}
+    (h : Tracks s (a ++ j :: b)) (ord : Ordered (a ++ j :: b))
+    (pre : ∀ x ∈ a, s.ready x = false)
+    (choice : s.ready j = true ∨ (a = [] ∧ ∀ x ∈ b, s.ready x = false)) :
+    s.pick = some j := by
+  have absent : (a.filter fun x => x.1.output == j.1.output) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro x hx eq
+    rcases choice with ok | ⟨rfl,_⟩
+    · have bad := pre x hx
+      rw [Index.ready, beq_iff_eq.mp eq] at bad
+      exact Bool.noConfusion (ok.symm.trans bad)
+    · contradiction
+  have hd : (s.atKey j.1.output).writes.head? = some j := by
+    rw [h.writes,List.filter_append,absent]
+    simp
+  let flag (x : Job) : Nat := if s.ready x then 0 else 1
+  let pr (x : Job) : Priority := (flag x,x.2,x.1.output)
+  have best : s.order.min? = some (pr j) := by
+    apply TreeSet.min?_eq_some_iff_mem_and_forall.mpr
+    constructor
+    · rw [h.valid]
+      simp [Cell.priority,hd,flag,Index.ready]
+      rfl
+    · rintro ⟨f,i,k⟩ mem
+      rw [h.valid, Cell.priority] at mem
+      cases hx : (s.atKey k).writes.head? with
+      | none => simp [hx] at mem
+      | some x =>
+        simp only [hx, Option.map_some, Option.some.injEq] at mem
+        have xm := List.mem_of_mem_head? hx
+        rw [h.writes, List.mem_filter, beq_iff_eq] at xm
+        obtain ⟨xm,rfl⟩ := xm
+        rw [← mem]
+        change ((compare (flag j) (flag x)).then
+          ((compare j.2 x.2).then (compare j.1.output x.1.output))).isLE
+        rw [Ordering.isLE_then_iff_or, Ordering.isLE_then_iff_or,
+          Nat.compare_eq_lt, Nat.compare_eq_eq, Nat.compare_eq_lt, Nat.compare_eq_eq]
+        rcases List.mem_append.mp xm with xa | xb
+        · rcases choice with ok | ⟨rfl,_⟩
+          · exact .inl (by simp [flag,ok,pre x xa])
+          · contradiction
+        · rcases List.mem_cons.mp xb with rfl | xb
+          · simp
+          have lt := (List.pairwise_cons.mp (List.pairwise_append.mp ord).2.1).1 x xb
+          rcases choice with ok | ⟨_,all⟩
+          · cases hx : s.ready x <;> simp [flag,ok,hx,lt]
+          · cases hj : s.ready j <;> simp [flag,hj,all x xb,lt]
+  simp [Index.pick,best,pr,hd]
+
+private abbrev Pair := Option VReg × VReg
+private def waiting (p q : AllocPlan) (xs : List Pair) : Pair → Bool
+  | (_,f) => !xs.any fun (src,_) => src.any fun a => p.locOf a == q.locOf f
+
+private def Located (p q : AllocPlan) (l : List Job) :=
+  ∀ x ∈ l, x.1.input = key (p.locOf x.1.src) ∧ x.1.output = key (q.locOf x.1.dst)
+
+private theorem find_congr {f g : Job → Bool} {l : List Job}
+    (ok : ∀ j ∈ l, f j = g j) : l.find? f = l.find? g := by
+  induction l with
+  | nil => rfl
+  | cons j l ih =>
+    rw [List.find?_cons,List.find?_cons,ok j (by simp),ih (fun x h => ok x (by simp [h]))]
+
+private theorem find_eq {s : Index} {l : List Job} {p q : AllocPlan}
+    (h : Tracks s l) (loc : Located p q l) :
+    (l.map s.view).find? (waiting p q (l.map s.view)) = (l.find? s.ready).map s.view := by
+  rw [List.find?_map]
+  congr 1
+  apply find_congr
+  intro j hj
+  rw [Bool.eq_iff_iff]
+  simp only [Function.comp_apply, Index.view, waiting, Bool.not_eq_true',
+    List.any_eq_false, List.forall_mem_map, Index.ready, Cell.ready, h.readers,
+    Bool.or_eq_true, beq_iff_eq, List.length_eq_zero_iff, List.filter_eq_nil_iff]
+  have eq (x : Job) (hx : x ∈ l) :
+      p.locOf x.1.src = q.locOf j.1.dst ↔ x.1.input = j.1.output := by
+    rw [(loc x hx).1, (loc j hj).2, key_eq]
+  constructor
+  · intro no
+    by_cases saved : (s.atKey j.1.output).saved = true
+    · exact .inl saved
+    refine .inr fun x hx hk => ?_
+    have a := no x hx
+    simp [hk,saved,(eq x hx).mpr hk] at a
+  · intro ready x hx
+    by_cases same : x.1.input = j.1.output
+    · have saved := ready.resolve_right fun clean => clean x hx same
+      simp [same,saved]
+    · have ne := mt (eq x hx).mp same
+      split <;> simp [ne]
+
+private def redirect (p : AllocPlan) (v : VReg) : Pair → Pair
+  | (src,f) => if src.any (fun a => p.locOf a == p.locOf v) then (none,f) else (src,f)
+
+private theorem view_save {l : List Job} {p q : AllocPlan} (s : Index) (loc : Located p q l)
+    (v : VReg) :
+    (l.map s.view).map (redirect p v) = l.map (s.save (key (p.locOf v))).view := by
+  rw [List.map_map]
+  apply List.map_congr_left
+  intro x hx
+  simp only [Function.comp_apply, redirect, Index.view, Index.save, at_update, (loc x hx).1, key_eq]
+  by_cases he : p.locOf v = p.locOf x.1.src <;>
+    cases hs : (s.atKey (key (p.locOf x.1.src))).saved <;> simp [he, hs] <;> grind
+
+private def action (x : Pair) : ParallelMove :=
+  match x.1 with
+  | some a => .copy a x.2
+  | none => .restore x.2
+
+private theorem loop_cons (p q : AllocPlan) (n : Nat) (x : Pair) (xs : List Pair) :
+    let l := x :: xs
+    scheduleParallelMoves.loop p q (n+1) l =
+      match l.find? (waiting p q l) with
+      | some (z,r) => action (z,r) :: scheduleParallelMoves.loop p q n (l.erase (z,r))
+      | none =>
+        let v := x.1.getD noReg
+        .save v :: scheduleParallelMoves.loop p q n (l.map (redirect p v)) := by
+  obtain ⟨a,b⟩ := x
+  dsimp only
+  rw [scheduleParallelMoves.loop]
+  rfl
+
+private theorem run_eq {p q : AllocPlan} (n : Nat) (l : List Job) (s : Index)
+    (acc : List ParallelMove) (h : Tracks s l) (ord : Ordered l) (loc : Located p q l) :
+    run p n s acc = acc.reverse ++ scheduleParallelMoves.loop p q n (l.map s.view) := by
+  induction n generalizing s l acc with
+  | zero => simp [run,scheduleParallelMoves.loop]
+  | succ n ih =>
+    cases l with
+    | nil => simp [run,pick_empty h,scheduleParallelMoves.loop]
+    | cons x xs =>
+      rw [run,List.map_cons,loop_cons]
+      dsimp only
+      have found := find_eq h loc
+      rw [List.map_cons] at found
+      rw [found]
+      cases hf : (x :: xs).find? s.ready with
+      | none =>
+        have all := List.find?_eq_none.mp hf
+        have blocked : s.ready x = false := by simpa using all x (by simp)
+        have pick := pick_eq (a := []) (j := x) (b := xs) h ord (by simp)
+          (.inr ⟨rfl, fun y hy => by simpa using all y (by simp [hy])⟩)
+        let v := (s.view x).1.getD noReg
+        have source : (if (s.view x).1.isSome then x.1.input else key (p.locOf noReg)) =
+            key (p.locOf v) := by
+          simp only [v, Index.view, (loc x (by simp)).1]
+          split <;> rfl
+        have red := view_save s loc v
+        rw [List.map_cons] at red
+        unfold Index.ready at blocked
+        simp only [pick,blocked,Bool.false_eq_true,↓reduceIte,source,Option.map_none]
+        rw [red,ih _ _ _ (h.save _) ord loc]
+        simp [v]
+      | some j =>
+        obtain ⟨ok,a,b,splitAt,early⟩ := List.find?_eq_some_iff_append.mp hf
+        have pre : ∀ y ∈ a, s.ready y = false := fun y hy => by simpa using early y hy
+        have track : Tracks s (a ++ j :: b) := splitAt ▸ h
+        have order : Ordered (a ++ j :: b) := splitAt ▸ ord
+        have physical : Located p q (a ++ j :: b) := splitAt ▸ loc
+        have pick := pick_eq track order pre (.inl ok)
+        have first : ∀ y ∈ a, y.1.output ≠ j.1.output := by
+          intro y hy same
+          have bad := pre y hy
+          rw [Index.ready,same] at bad
+          exact Bool.noConfusion (ok.symm.trans bad)
+        have skip : s.view j ∉ a.map s.view := by
+          intro mem
+          obtain ⟨y,hy,eq⟩ := List.mem_map.mp mem
+          have dst : y.1.dst = j.1.dst := congrArg Prod.snd eq
+          exact first y hy (by rw [(physical y (by simp [hy])).2,dst,(physical j (by simp)).2])
+        have erase : (s.view x :: xs.map s.view).erase (s.view j) =
+            (a ++ b).map (s.remove j).view := by
+          rw [← List.map_cons,splitAt,List.map_append,List.map_cons,List.erase_append_right _ skip,
+            List.erase_cons_head,List.map_append]
+          simp only [show (s.remove j).view = s.view from funext (view_remove s j)]
+        have sub : (a ++ b).Sublist (a ++ j :: b) :=
+          (List.sublist_cons_self j b).append_left a
+        unfold Index.ready at ok
+        simp only [pick,ok,↓reduceIte,Option.map_some,erase]
+        rw [ih _ _ _ (track.remove first) (List.Pairwise.sublist sub order)
+          (fun y hy => physical y (sub.subset hy))]
+        simp [action]
+
+@[csimp] private theorem schedule_eq : scheduleParallelMoves = schedule := by
+  funext p q xs ys bank
+  let jobs := (copies p q xs ys bank).zipIdx
+  let s := jobs.foldr add ({} : Index)
+  obtain ⟨h,clear⟩ := init jobs
+  have ord : Ordered jobs := by
+    change jobs.Pairwise (fun x y => x.2 < y.2)
+    rw [← List.pairwise_map (f := Prod.snd) (R := fun a b : Nat => a < b), List.zipIdx_map_snd]
+    exact List.pairwise_lt_range' 1
+  have loc : Located p q jobs := by
+    intro x hx
+    have hx' : x.1 ∈ copies p q xs ys bank := by
+      simpa only [jobs,List.zipIdx_map_fst] using List.mem_map_of_mem (f := Prod.fst) hx
+    obtain ⟨⟨a,b⟩,_,eq⟩ := List.mem_filterMap.mp hx'
+    dsimp only at eq
+    split at eq
+    · rw [← Option.some.inj eq]
+      exact ⟨rfl,rfl⟩
+    · contradiction
+  have views : jobs.map s.view = (xs.zip ys).filterMap (fun (a,b) =>
+      let d := q.locOf b
+      if d.isSimd == bank && d != .erased && p.locOf a != d then some (some a,b) else none) := by
+    have raw : s.view = (fun c : Copy => (some c.src,c.dst)) ∘ Prod.fst := by
+      funext j
+      simp [s, Index.view,clear]
+    rw [raw,← List.map_map,List.zipIdx_map_fst,copies,List.map_filterMap]
+    congr 1
+    funext ⟨a,b⟩
+    dsimp only
+    split <;> rfl
+  unfold scheduleParallelMoves schedule
+  rw [← views]
+  dsimp only
+  rw [List.length_map]
+  change scheduleParallelMoves.loop p q (2*jobs.length) (jobs.map s.view) =
+    if jobs.isEmpty then [] else run p (2*jobs.length) s []
+  split
+  · rename_i e
+    rw [List.isEmpty_iff.mp e]
+    rfl
+  · exact (run_eq _ _ _ [] h ord loc).symm
+
+end MoveQueue
+
 /-- Decidable predicate: `AluOp`s lowered by native `aluImm` emitters (zero wildcards). -/
 def aluOpSupportsImm : AluOp → Bool
   | .add64 | .sub64 | .and64 | .or64 | .xor64 | .mul64 | .shl64 | .lshr64 | .ashr64
@@ -114,6 +542,13 @@ def slotSupportedNative : SinterSlot → Bool
 /-- How the emitter represents a definition near a conditional branch. -/
 inductive BranchValue where
   | ordinary
+  | tag
+  | copy
+  | selectFlags (cc : CmpCond)
+  | oddOrBelow (limit : UInt64)
+  | immediate (n : UInt64)
+  | fpLoad (dest : VReg)
+  | fpLoaded
   | flags (cc : CmpCond) (imm : Option UInt64)
   | omit
   | result
@@ -142,6 +577,17 @@ def usesTable (fn : SinterFunc) : Bool :=
 
 def hasCalls (fn : SinterFunc) : Bool :=
   (fn.decodeAllSlots.getD []).any fun | .call .. => true | _ => false
+
+/-- Project a single call's live-through set onto a volatile bank.
+    Enumerating the bank fixes the order and prevents duplicate saves. -/
+def liveColors (plan : AllocPlan) (rs : List VReg) (loc : UInt8 → RegLoc)
+    (bank : List UInt8) : List UInt8 :=
+  bank.filter fun p => rs.any fun r => plan.locOf r == loc p
+
+theorem liveColors_mem (plan : AllocPlan) (rs : List VReg) (loc : UInt8 → RegLoc)
+    (bank : List UInt8) (p : UInt8) :
+    p ∈ liveColors plan rs loc bank ↔ p ∈ bank ∧ ∃ r ∈ rs, plan.locOf r = loc p := by
+  simp [liveColors]
 
 def savedGprs (plan : AllocPlan) (bank : List UInt8) : List UInt8 :=
   bank.filter fun i => i < plan.numPhysUsed && plan.locs.contains (.physGpr i)
@@ -182,29 +628,74 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
   let once := fun (r : VReg) => uses[r.toNat]? == some 1
   let mut vs := Array.replicate fn.numRegs.toNat BranchValue.ordinary
   for block in blocks.toList do
-    let .brCond c .. :: sl :: rest := block.reverse | continue
+    let mut last : Option SinterSlot := none
+    for sl in block do
+      match last, sl with
+      | some (.aluImm .shl64 d _ 1), .aluImm .or64 r y 1 =>
+        if d == y && once d then
+          vs := vs.set! d.toNat .tag
+          vs := vs.set! r.toNat .copy
+      | some (.sliceLoad .w64 _ d 0 _ _ off), .fpSimd op out src b c _ =>
+        if op == Isa.FloatSimd.FpSimdOp.f64FromBitsI64.code && off < 32768 &&
+            d == src && once d && b == noReg && c == noReg then
+          vs := vs.set! d.toNat (.fpLoad out)
+          vs := vs.set! out.toNat .fpLoaded
+      | some (.const64 _ r n), .cmp _ _ d _ b =>
+        if b == r && once r && n < 4096 then
+          vs := vs.set! d.toNat (.immediate n)
+          vs := vs.set! r.toNat .omit
+      | some (.cmp cc _ d _ _), .select .i64 r c _ _ =>
+        if d == c && once d then
+          let imm := match vs[d.toNat]! with
+            | .immediate n => some n
+            | _ => none
+          vs := vs.set! d.toNat (.flags cc imm)
+          vs := vs.set! r.toNat (.selectFlags cc)
+      | _, _ => pure ()
+      last := some sl
+  for block in blocks.toList do
+    let .brCond c t _ tn f _ fnn _ :: sl :: rest := block.reverse | continue
     if !once c then continue
     match sl with
-    | .cmp cc _ d _ b =>
+    | .cmp cc _ d .. =>
       if d == c then
-        let mut imm := none
-        if let .const64 _ r n :: _ := rest then
-          if b == r && once r && n < 4096 then
-            imm := some n
-            vs := vs.set! r.toNat .omit
+        let imm := match vs[d.toNat]! with
+          | .immediate n => some n
+          | _ => none
         vs := vs.set! c.toNat (.flags cc imm)
-    | .aluImm .and64 d _ 1 =>
+    | .alu .or64 d a b =>
+      -- Encode the common immediate-or-small guard in carry. The first
+      -- instruction still reads x at its original PC, even if it dies here.
+      let .cmp .ult false small x k :: .const64 .i64 limit n ::
+          .aluImm .and64 odd y 1 :: _ := rest | continue
+      if d == c && x == y && a == odd && b == small && k == limit && n < 4096 &&
+          once odd && once k && once small then
+        vs := vs.set! odd.toNat (.oddOrBelow n)
+        vs := vs.set! k.toNat .omit
+        vs := vs.set! small.toNat .omit
+        vs := vs.set! c.toNat (.flags .ult none)
+    | .alu .and64 d .. | .aluImm .and64 d _ 1 =>
       if d == c then vs := vs.set! c.toNat (.flags .ne none)
     | .aluImm .lshr64 d word 1 =>
-      -- A scalar comparison can cross a lowering region as a tagged Bool.
-      -- Only elide a complete, contiguous, single-use encode/decode pair.
-      let .aluImm .or64 w sh 1 :: .aluImm .shl64 u raw 1 :: .cmp cc _ v _ _ :: _ := rest
+      -- A second tag may intervene. Carry the raw comparison through
+      -- the same locations so coalescing can erase all three copies.
+      let more := match rest with
+        | .aluImm .or64 _ x 1 :: .aluImm .shl64 y _ 1 :: tail =>
+          if x == y then tail else rest
+        | _ => rest
+      let .aluImm .or64 w sh 1 :: .aluImm .shl64 u raw 1 :: .cmp cc _ v _ _ :: _ := more
         | continue
       if c == d && word == w && sh == u && raw == v && once w && once u && once v then
-        vs := vs.set! v.toNat (.flags cc none)
-        vs := vs.set! u.toNat .omit
-        vs := vs.set! w.toNat .omit
-        vs := vs.set! c.toNat (.flags cc none)
+        if more.length == rest.length then
+          let imm := match vs[v.toNat]! with
+            | .immediate n => some n
+            | _ => none
+          vs := vs.set! v.toNat (.flags cc imm)
+          vs := vs.set! u.toNat .omit
+          vs := vs.set! w.toNat .omit
+          vs := vs.set! c.toNat (.flags cc none)
+        else
+          for r in [u,w,c] do vs := vs.set! r.toNat .copy
     | _ => pure ()
   let info : BranchInfo := { values := vs }
   if canDelay then
@@ -366,7 +857,12 @@ private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.
         if r.toNat < seen.size && seen[r.toNat]! != b then
           seen := seen.set! r.toNat b
           kills := r :: kills
-      body := (kills,slotDefs sl) :: body
+      -- SSE scalar arithmetic is destructive in its left operand. Reuse
+      -- that operand on last use without exchanging the two NaN payloads.
+      let preferred := match sl with
+        | .fpSimd _ _ a .. => if kills.contains a then [a] else []
+        | _ => []
+      body := (kills,preferred,slotDefs sl) :: body
     -- Take available incoming colors before unhinted parameters can
     -- occupy them. Parameters are simultaneous, including dead ones.
     let mut later := []
@@ -379,7 +875,7 @@ private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.
     for r in later do s := paint cfg s r .erased
     for r in flow.params[b]! do
       if r.toNat < seen.size && seen[r.toNat]! != b then s := s.mark s.locs[r.toNat]! false
-    for (kills,defs) in body do
+    for (kills,preferred,defs) in body do
       let mut dying := RegLoc.erased
       let mut latest := 0
       for r in kills do
@@ -388,6 +884,7 @@ private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.
         if r.toNat >= latest then
           dying := l
           latest := r.toNat
+      for a in preferred do dying := s.locs[a.toNat]!
       for d in defs do
         if cfg.flow.used[d.toNat]?.getD false then s := paint cfg s d dying
   return s
@@ -407,24 +904,98 @@ private def frameCost (fn : SinterFunc) (flow : Flow) (weights : Array Nat) (c :
         | _ => pure ()
   return cost
 
+-- A permutation of whole colors preserves interference and coalescing. Rank
+-- colors by the weighted number of calls they cross, not their first use in
+-- dominator order. Equal costs leave the original ABI preferences intact.
+private def preferSaved (c : Colors) (saved : List UInt8) (freq : Array Nat) : Colors := Id.run do
+  let mut costs := Array.replicate c.gprs 0
+  for (l,i) in c.locs.toList.zipIdx do
+    if let .physGpr p := l then costs := costs.modify p.toNat (· + freq[i]!)
+  let pool := (List.range c.gprs).map Nat.toUInt8
+  let safe := (pool.filter saved.contains).mergeSort fun x y => costs[x.toNat]! <= costs[y.toNat]!
+  let temp := (pool.filter fun p => !saved.contains p).mergeSort fun x y => costs[x.toNat]! >= costs[y.toNat]!
+  let mut perm := pool.toArray
+  let mut changed := false
+  for (x,y) in safe.zip temp do
+    if costs[x.toNat]! >= costs[y.toNat]! then break
+    changed := true
+    perm := (perm.set! x.toNat y).set! y.toNat x
+  if !changed then return c
+  return { c with locs := c.locs.map fun
+    | .physGpr p => .physGpr perm[p.toNat]!
+    | l => l }
+
+-- Under sustained pressure, keeping a long-lived value resident can
+-- displace many short-lived operands. Try spilling the least frequently
+-- accessed value per occupied instruction at each pressure peak. Recolor
+-- from scratch so changing an earlier decision cannot invalidate a sibling.
+private def pressureHomes (fn : SinterFunc) (flow : Flow) (ng : Nat)
+    (weights : Array Nat) : Array Bool := Id.run do
+  let nr := fn.numRegs.toNat
+  let mut refs := Array.replicate nr 0
+  let mut spans := Array.replicate nr 0
+  let mut peaks := []
+  for (body,b) in flow.bodies.toList.zipIdx do
+    let mut live := flow.outs[b]!.filter (Sinter.Opt.Min.gpr fn)
+    for s in body.reverse do
+      let defs := slotDefs s
+      let uses := slotUses fn s
+      for r in uses ++ defs do refs := refs.modify r.toNat (· + weights[b]!)
+      for r in defs do live := live.erase r
+      for r in uses do
+        if Sinter.Opt.Min.gpr fn r && !live.contains r then live := r :: live
+      if live.length > ng then
+        for r in live do spans := spans.modify r.toNat (· + 1)
+        peaks := live :: peaks
+  let mut cold := Array.replicate nr false
+  for peak in peaks do
+    let mut active := peak.filter fun r => !cold[r.toNat]!
+    for _ in List.range (active.length - ng) do
+      let victim := active.foldl (init := active.headD noReg) fun x y =>
+        if refs[x.toNat]! * spans[y.toNat]! <= refs[y.toNat]! * spans[x.toNat]! then x else y
+      cold := cold.set! victim.toNat true
+      active := active.erase victim
+  return cold
+
+private def traffic (fn : SinterFunc) (flow : Flow) (weights freq : Array Nat)
+    (saved : List UInt8) (c : Colors) : Nat := Id.run do
+  let mut cost := frameCost fn flow weights c
+  for (l,i) in c.locs.toList.zipIdx do
+    if let .physGpr p := l then
+      if !saved.contains p then cost := cost + 2 * freq[i]!
+  return cost
+
 def allocateWith (fn : SinterFunc) (flow : Flow) (pts : Points) (ng nv : Nat)
     (saved : List UInt8) : AllocPlan := Id.run do
+  let tree := dominators flow
   let mut cross := Array.replicate fn.numRegs.toNat false
   for (_,rs) in pts.calls do
     for r in rs do
       if r.toNat < cross.size then cross := cross.set! r.toNat true
   let mask := saved.foldl (fun a p => if p < 32 then a ||| bit p else a) 0
-  let tree := dominators flow
   let cfg : Config := ⟨flow,fn.regTypes,cross,full ng,full nv,mask,#[]⟩
-  let first := color fn tree cfg
-  -- A perfect coloring never pays for MIN. Under pressure reserve
-  -- homes before coloring, so a replacement cannot retroactively
-  -- invalidate a color in a previously visited sibling subtree.
-  let c := if first.spills == 0 || ng == 0 then first else
-    let minPlan := Sinter.Opt.Min.plan fn flow tree ng ng true
-    let weights := blockWeights minPlan.depth
-    let second := color fn tree { cfg with cold := minPlan.cold }
-    if frameCost fn flow weights second <= frameCost fn flow weights first then second else first
+  let mut c := color fn tree cfg
+  -- One call with no spills already has an optimal saved-bank assignment.
+  if ng > 0 && (c.spills != 0 || pts.calls.length > 1) then
+    let weights := blockWeights (Sinter.Opt.Min.loops flow tree).depth
+    let mut freq := Array.replicate fn.numRegs.toNat 0
+    if !pts.calls.isEmpty then
+      let mut sites := Array.replicate fn.numRegs.toNat 0
+      for (body,b) in flow.bodies.toList.zipIdx do
+        for sl in body do
+          if let .call _ _ tok .. := sl then sites := sites.setIfInBounds tok.toNat weights[b]!
+      for (tok,rs) in pts.calls do
+        for r in rs do freq := freq.modify r.toNat (· + sites[tok.toNat]?.getD 0)
+      c := preferSaved c saved freq
+    if c.spills != 0 then
+      let minPlan := Sinter.Opt.Min.plan fn flow tree ng ng true
+      let mut best := traffic fn flow weights freq saved c
+      for homes in [minPlan.cold, pressureHomes fn flow ng weights] do
+        let trial := preferSaved (color fn tree {cfg with cold := homes}) saved freq
+        let cost := traffic fn flow weights freq saved trial
+        if cost < best then
+          c := trial
+          best := cost
   let obs := pts.obs.map fun (id,b,pc,rs) =>
     (id,b,pc,rs.map fun r => (r,c.locs[r.toNat]?.getD .erased))
   return ⟨c.gprs.toUInt8,c.simds.toUInt8,c.spills.toUInt16,c.wide.toUInt16,c.locs,obs⟩
@@ -518,10 +1089,6 @@ theorem fetch_eq (c : ModuleReplay m) {i : Nat} {f : SinterFunc}
     (h : m.funcs[i]? = some f) : c.fetch i f = replayData f := by
   simp only [fetch, c.valid, Array.getElem?_map, h, Option.map_some]
 
-#trjitt_verify_axioms wf_eq
-#trjitt_verify_axioms native_eq
-#trjitt_verify_axioms fetch_eq
-
 end ModuleReplay
 
 structure PreparedFunc extends DecodedFunc where
@@ -565,7 +1132,7 @@ def recoverObserveState (numRegs : Nat) (liveMap : List (VReg × RegLoc))
   (List.range numRegs).foldl (init := Array.empty) fun acc ri =>
     acc.push ((recoverObserveReg? liveMap readGpr readSpill ri.toUInt16).getD 0)
 
-/-- **Observation Side-Table Recovery Theorem (`#trjitt_verify_axioms`)**:
+/-- **Observation Side-Table Recovery Theorem**:
     Whenever `(r, loc) ∈ liveMap` (with distinct register keys in `liveMap`) and the physical host
     state `(readGpr, readSpill)` holds `canonVal r` at `loc`, `recoverObserveReg?` recovers the
     exact canonical value `some (canonVal r)` for every live SSA variable `r`! -/
@@ -603,8 +1170,6 @@ theorem recoverObserveReg?_eq (liveMap : List (VReg × RegLoc))
         subst hr
         simp at heq
       · exact ih hndTl (fun r' l' hm' => hmatch r' l' (.tail _ hm')) r loc htl
-
-#trjitt_verify_axioms recoverObserveReg?_eq
 
 /-! ## Coalescing & Call-Crossing Allocation Witnesses -/
 
@@ -674,8 +1239,5 @@ theorem regalloc_prefers_callee_saved_across_call :
     (match pA.locOf 1, pA.locOf 0 with
      | .physGpr c, .physGpr l => 12 ≤ c && l < 12
      | _, _ => false) := by decide +kernel
-
-#trjitt_verify_axioms regalloc_coalesces_mov_and_loop_backedge
-#trjitt_verify_axioms regalloc_prefers_callee_saved_across_call
 
 end Sinter.Backend

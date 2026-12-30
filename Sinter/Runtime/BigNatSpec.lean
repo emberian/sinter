@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Ir.Sem
-import Trjitt.AxiomGate
 
 /-! Little-endian radix 2^64 arithmetic. Each digit operation uses the
     semantics of the corresponding SinterSSA wide instructions. -/
@@ -134,7 +133,6 @@ theorem sbb (a b c : UInt64) (hc : c.toNat ≤ 1) :
     rw [Nat.and_two_pow_sub_one_eq_mod]; omega
   simp only [evalWide, UInt64.toNat_sub, he]
   split <;> simp <;> omega
-
 
 def zipWide (op : WideOp) : Nat → Limbs → Limbs → UInt64 → Limbs × UInt64
   | 0, _, _, c => ([],c)
@@ -282,6 +280,5 @@ theorem toNat_mul (a b : Limbs) : toNat (mul a b) = toNat a * toNat b := by
   | cons d ds ih =>
     simp only [List.foldr_cons, row_correct, toNat, ih, Nat.add_mul, Nat.mul_assoc]
     simp
-
 
 end Sinter.Runtime.BigNat

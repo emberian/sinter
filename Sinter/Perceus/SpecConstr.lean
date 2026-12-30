@@ -1183,41 +1183,6 @@ theorem specialize_sim (safe : ClosedTable ds) (fw : Bool) (n : Nat) :
     rfl
   rwa [eq]
 
-#trjitt_verify_axioms read_ok
-#trjitt_verify_axioms eval_append
-#trjitt_verify_axioms flatten_ok
-#trjitt_verify_axioms Matches.lengths
-#trjitt_verify_axioms Matches.enter
-#trjitt_verify_axioms weaken
-#trjitt_verify_axioms enter_ok
-#trjitt_verify_axioms route_ok
-#trjitt_verify_axioms edge_ok
-#trjitt_verify_axioms action_ok
-#trjitt_verify_axioms Joins.push
-#trjitt_verify_axioms jump_ok
-#trjitt_verify_axioms case_read
-#trjitt_verify_axioms scalar_ok
-#trjitt_verify_axioms arms_ok
-#trjitt_verify_axioms let_read
-#trjitt_verify_axioms let_ok
-#trjitt_verify_axioms block_step
-#trjitt_verify_axioms blocks_zero
-#trjitt_verify_axioms blocks_succ
-#trjitt_verify_axioms kept_zero
-#trjitt_verify_axioms kept_succ
-#trjitt_verify_axioms original_zero
-#trjitt_verify_axioms mono
-#trjitt_verify_axioms seed_sim
-#trjitt_verify_axioms discover_bound
-#trjitt_verify_axioms smaller
-#trjitt_verify_axioms rewrite_body
-#trjitt_verify_axioms original_run
-#trjitt_verify_axioms compose
-#trjitt_verify_axioms seed_run
-#trjitt_verify_axioms cost_le
-#trjitt_verify_axioms simulation
-#trjitt_verify_axioms specialize_sim
-
 end Sinter.Perceus.SpecConstr
 
 namespace Sinter.Perceus
@@ -1245,7 +1210,5 @@ theorem specConstr_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
       exact ⟨SpecConstr.cost j,SpecConstr.specialize_sim h.2 false j (SpecConstr.cost j) j
         ⟨Nat.le_refl _,Nat.le_refl _⟩ _ h.1 args v hj⟩
   next => rfl
-
-#trjitt_verify_axioms specConstr_sound
 
 end Sinter.Perceus

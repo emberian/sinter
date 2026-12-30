@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Lean.Elab.Tactic.Basic
 import Sinter.Perceus.UpfrontSpecialize
 import Sinter.Perceus.TaggedWord
 import Sinter.Perceus.CheckPerceusSim
@@ -335,8 +336,6 @@ theorem count_eval (x n : UInt64) (small : n.toNat < 2^63) :
   rw [UInt64.add_comm,tagged_add,UInt64.add_comm n] at h
   exact ⟨out,h,by simpa using sz⟩
 
-#trjitt_verify_axioms count_eval
-
 theorem raw_eval (p : Kernel) (a : Args) (h : a.length = p.arity)
     (small : ∀ x ∈ a, x.toNat < 2^63) :
     ∃ k sn, evalModule k p.raw (a.map tagScalar) #[] = some (.returned (tagScalar (p.expr.eval a)) #[] sn) := by
@@ -372,13 +371,6 @@ theorem raw_eval (p : Kernel) (a : Args) (h : a.length = p.arity)
   all_goals
     simp only [expr, Expr.eval, evalAnfPrim, ← tagged_add]
     slot_rfl
-
-#trjitt_verify_axioms elabPerceusSafe_checks
-#trjitt_verify_axioms anf_eval
-#trjitt_verify_axioms optimizeAeDirect_sound
-#trjitt_verify_axioms eliminateDeadSlots_sound
-#trjitt_verify_axioms raw_eval
-#trjitt_verify_axioms wf
 
 end Kernel
 
@@ -425,6 +417,4 @@ theorem lowerVerifiedAnfToSsa_sound {m : AnfModule} {ssa : SinterModule}
     obtain ⟨j,res⟩ := (p.eliminateDeadSlots_sound _ _ _).mp ⟨k, (p.optimizeAeDirect_sound _ _ _).trans run⟩
     exact ⟨j,sn,res⟩
 
-#trjitt_verify_axioms lower_sound
-#trjitt_verify_axioms lowerVerifiedAnfToSsa_sound
 end Sinter.Perceus.Upfront

@@ -9,7 +9,7 @@ set_option autoImplicit false
 
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Vat Sinter.Vat.Compiled Sinter.Ui
 open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 open Sinter.Bootstrap.WitnessText
 
 /-- Recheck the byte literals against the imported program, independently
@@ -29,9 +29,7 @@ private def certificate (x : ByteArray) (xw : X64.X64ModWitness)
     "def aCode : ByteArray := " ++ fmtByteArray a,
     "def aWitness : Arm64.Arm64ModWitness := " ++ fmtArm64Witness aw,
     "theorem vat_x64_cert : checkNativeModuleX64 vatModule xCode xWitness = true := by decide +kernel",
-    "#trjitt_verify_axioms vat_x64_cert",
     "theorem vat_arm64_cert : checkNativeModuleArm64 vatModule aCode aWitness = true := by decide +kernel",
-    "#trjitt_verify_axioms vat_arm64_cert",
     "end Sinter.Vat.Compiled", ""]
 
 private def zeros (n : Nat) : ByteArray := ByteArray.mk (Array.replicate n 0)

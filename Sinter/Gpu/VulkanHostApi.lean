@@ -1,5 +1,4 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
 
 /-!
 # Vulkan 1.3/1.4 compute submissions
@@ -580,8 +579,6 @@ theorem sampleSinterVulkan2PassFrame_ok :
     accepted (dependent publishOffsets) = true ∧ accepted (indirect .drawIndirect) = true := by
   decide
 
-#trjitt_verify_axioms sampleSinterVulkan2PassFrame_ok
-
 /-- #tooth An identical tape and framebuffer fail before submission. Even one
 shared byte across different buffer windows conflicts with an atomic write. -/
 theorem tooth_intra_dispatch_alias_refused :
@@ -631,11 +628,6 @@ theorem tooth_fine_raster_boundary_refused :
     check (2^29 - 1) 128 = true ∧ check (2^29) 128 = false ∧
     check 1 129 = false ∧ check 1 0xFFFFFFFF = false := by decide
 
-#trjitt_verify_axioms tooth_intra_dispatch_alias_refused
-#trjitt_verify_axioms tooth_invalid_stage_access_refused
-#trjitt_verify_axioms tooth_misaligned_pushwrite_refused
-#trjitt_verify_axioms tooth_fine_raster_boundary_refused
-
 /-- #tooth A release alone leaves byte zero available to memory but invisible to the read. -/
 theorem availability_without_visibility_refused :
     let b := { publishOffsets with dstAccessMask := [] }
@@ -673,14 +665,6 @@ theorem missing_push_constants_refused :
     accepted (commands ([.vkBeginCommandBuffer false] ++
       raster (slot 0) [.vkCmdPushConstants ⟨0, constants.words.take 5⟩] 2)) = false := by decide
 
-#trjitt_verify_axioms availability_without_visibility_refused
-#trjitt_verify_axioms wrong_dst_stage_indirect_dispatch_refused
-#trjitt_verify_axioms undersized_descriptor_for_dispatch_gx_refused
-#trjitt_verify_axioms cpu_write_in_flight_timeline_buffer_refused
-#trjitt_verify_axioms reset_pending_cmdbuf_before_timeline_refused
-#trjitt_verify_axioms non_monotonic_timeline_signal_refused
-#trjitt_verify_axioms missing_push_constants_refused
-
 /-- Overwriting the last push word can turn a previously safe tape into an overrun. -/
 theorem stale_command_limit_refused :
     accepted (commands ([.vkBeginCommandBuffer false] ++ raster (slot 0)
@@ -688,8 +672,6 @@ theorem stale_command_limit_refused :
     accepted (commands ([.vkBeginCommandBuffer false] ++ raster (slot 0)
       [.vkCmdPushConstants constants, .vkCmdPushConstants ⟨20, [2]⟩,
        .vkCmdPushConstants ⟨20, [1]⟩] 2)) = true := by decide
-
-#trjitt_verify_axioms stale_command_limit_refused
 
 /-- Copying into a just-read range needs execution order only. A second write
 to the same range requires both access scopes over every overlapping byte. -/
@@ -708,8 +690,6 @@ theorem transfer_ordering_examples :
     copy waw dst = true ∧ copy { waw with srcAccessMask := [] } dst = false ∧
     copy { waw with span := { dst.span with size := 511 } } dst = false ∧
     copy { waw with dstAccessMask := [] } dst = false := by decide
-
-#trjitt_verify_axioms transfer_ordering_examples
 
 end Examples
 
@@ -797,8 +777,6 @@ theorem checkDispatchContract_spatial_bounds_sound
     simp only [View.inBounds, Span.contains, Span.hi, View.span]
     omega
 
-#trjitt_verify_axioms checkDispatchContract_spatial_bounds_sound
-
 /-- Instantiate the envelope with the word arithmetic in sinter_tile_fine_raster.
 The tape and framebuffer are disjoint. The strict command index, declared pixel
 count and launch bounds hold even for a grid with no active workgroups. -/
@@ -844,8 +822,6 @@ theorem fineRaster_addresses {maxCmds : Nat} {ds : List Descriptor}
     simp only [BindingRequirement.footprint, rasterOutput, storage, Nat.mul_zero]
     omega
 
-#trjitt_verify_axioms fineRaster_addresses
-
 /-- Neither direct nor indirect recording can omit an ABI check, omit the
 argument fetch, or lease a different set of descriptors from the one checked. -/
 theorem record_dispatch_checked {cb out : CommandBuffer} (g : Grid) (args : Option View)
@@ -866,8 +842,6 @@ theorem record_dispatch_checked {cb out : CommandBuffer} (g : Grid) (args : Opti
     cases ok
     repeat' first | assumption | rfl | constructor
 
-#trjitt_verify_axioms record_dispatch_checked
-
 /-! ## Trace soundness -/
 
 def cacheThrough (x : Touch) (cache : Cache) : List Op → Cache
@@ -883,8 +857,6 @@ private theorem conflicts_of_byte (x y : Touch) (mem : x.span.memory = y.span.me
   unfold Span.contains Span.hi at ix iy
   unfold Span.hi
   omega
-
-#trjitt_verify_axioms conflicts_of_byte
 
 private theorem cache_origin (x : Touch) (b : VkBufferMemoryBarrier2) (mid : List Op)
     (cache : Cache) (h : b ∈ cacheThrough x cache mid) :
@@ -908,8 +880,6 @@ private theorem cache_origin (x : Touch) (b : VkBufferMemoryBarrier2) (mid : Lis
         · exact .inl old
       · exact .inr ⟨.tail _ mem, rel⟩
 
-#trjitt_verify_axioms cache_origin
-
 private theorem after_acquire (x y : Touch) (mid tail : List Op) (ys : List Touch)
     (hy : y ∈ ys) (conf : x.conflicts y = true) (cache : Cache)
     (ok : checkAfter x cache (mid ++ .use ys :: tail) = true) :
@@ -923,8 +893,6 @@ private theorem after_acquire (x y : Touch) (mid tail : List Op) (ys : List Touc
     | barrier a => exact ih (release x cache a) ok
     | use xs => exact ih cache (Bool.and_eq_true_iff.mp ok).2
 
-#trjitt_verify_axioms after_acquire
-
 private theorem sync_suffix (pre rest : List Op) (h : checkSync2 (pre ++ rest) = true) :
     checkSync2 rest = true := by
   induction pre with
@@ -933,8 +901,6 @@ private theorem sync_suffix (pre rest : List Op) (h : checkSync2 (pre ++ rest) =
     cases op with
     | barrier _ => exact ih (Bool.and_eq_true_iff.mp h).2
     | use _ => exact ih (Bool.and_eq_true_iff.mp h).2
-
-#trjitt_verify_axioms sync_suffix
 
 /-- For every pair of distinct operations and every shared physical byte, any write
 forces an intervening execution dependency. RAW and WAW additionally require both
@@ -970,8 +936,6 @@ theorem checkSync2_sound {ops : List Op} (ok : checkSync2 ops = true) : HazardFr
   exact List.any_eq_true.mpr ⟨b, List.mem_filter.mpr ⟨hb, decide_eq_true ⟨rel.2.1.trans mem, inside⟩⟩,
     decide_eq_true ⟨acq.1, acq.2.1 write⟩⟩
 
-#trjitt_verify_axioms checkSync2_sound
-
 theorem vkPipeline_sync2_hazard_free_sound {s t : Host} {id : Nat} {w v : UInt64}
     (ok : vkQueueSubmit2 s id w v = some t) :
     HazardFree (s.buffers id).ops ∧
@@ -985,8 +949,6 @@ theorem vkPipeline_sync2_hazard_free_sound {s t : Host} {id : Nat} {w v : UInt64
     unfold Host.canSubmit at valid
     exact ⟨checkSync2_sound (Bool.and_eq_true_iff.mp valid).2, by simp [Host.put], .head _⟩
   · contradiction
-
-#trjitt_verify_axioms vkPipeline_sync2_hazard_free_sound
 
 /-! ## Timeline ownership -/
 
@@ -1003,8 +965,6 @@ theorem twoCopies_partial_retirement :
       some (.invalid, .pending 0 2) ∧
     accepted (twoCopies ++ [.vkResetCommandBuffer 1]) = false ∧
     accepted (twoCopies ++ [.retire 2, .vkResetCommandBuffer 1]) = true := by decide
-
-#trjitt_verify_axioms twoCopies_partial_retirement
 
 def Host.protects (s : Host) (q : QueueSubmission) : Prop :=
   (s.buffers q.id).state = .pending s.sem.id q.signalVal ∧
@@ -1049,8 +1009,6 @@ private theorem idle_sound {s : Host} {id : Nat} (h : s.idle id = true) : s.Reti
   have ok := List.all_eq_true.mp h q mem
   simpa [TimelineSemaphore.wait, eq] using ok
 
-#trjitt_verify_axioms idle_sound
-
 private theorem free_sound {s : Host} {xs : List Touch} (h : s.free xs = true)
     (q : QueueSubmission) (hq : q ∈ s.history) (x : Touch) (hx : x ∈ xs)
     (y : Touch) (hy : y ∈ q.leases) (mem : x.span.memory = y.span.memory)
@@ -1061,16 +1019,12 @@ private theorem free_sound {s : Host} {xs : List Touch} (h : s.free xs = true)
   have clear := List.all_eq_true.mp (List.all_eq_true.mp free x hx) y hy
   simp [conflicts_of_byte x y mem i ix iy wr] at clear
 
-#trjitt_verify_axioms free_sound
-
 private theorem Retains.carry {s t : Host} (keep : Retains s t) (hs : s.Protected)
     (q : QueueSubmission) (mem : q ∈ s.history) (live : t.sem.counter < q.signalVal) :
     t.protects q := by
   unfold Host.protects
   rw [(keep.keep q mem).2 live, keep.sameSemaphore]
   exact hs q mem (UInt64.lt_of_le_of_lt keep.monotone live)
-
-#trjitt_verify_axioms Retains.carry
 
 private theorem put_retains {s : Host} {id : Nat} (idle : s.Retired id) (cb : CommandBuffer) :
     Retains s (s.put id cb) := by
@@ -1080,8 +1034,6 @@ private theorem put_retains {s : Host} {id : Nat} (idle : s.Retired id) (cb : Co
     intro eq
     exact (UInt64.not_lt.mpr (idle q hq eq)) live
   simp [Host.put, ne]
-
-#trjitt_verify_axioms put_retains
 
 private theorem submit_safe {s t : Host} {id : Nat} {w v : UInt64}
     (hs : s.Protected) (ok : vkQueueSubmit2 s id w v = some t) :
@@ -1105,8 +1057,6 @@ private theorem submit_safe {s t : Host} {id : Nat} {w v : UInt64}
     · exact ⟨sound.2.1, by simp [Host.put], by simpa [Host.put] using sound.1⟩
     · exact keep.carry hs q mem live
   · contradiction
-
-#trjitt_verify_axioms submit_safe
 
 private theorem step_safe {s t : Host} {a : Action} (hs : s.Protected) (ok : step s a = some t) :
     Retains s t ∧ a.Safe s t ∧ t.Protected := by
@@ -1161,8 +1111,6 @@ private theorem step_safe {s t : Host} {a : Action} (hs : s.Protected) (ok : ste
       simpa only [List.any_eq_true, decide_eq_true_eq] using valid.2
     · contradiction
 
-#trjitt_verify_axioms step_safe
-
 /-- Induction over accepted actions. Each intermediate host state and the final
 state carry the lease invariant. Every step additionally preserves pending contents
 and checks physical bytes against all previously submitted work. -/
@@ -1188,8 +1136,6 @@ theorem timeline_cpu_gpu_frame_aliasing_free {actions : List Action} {final : Ho
     obtain ⟨keep, allowed, post⟩ := step_safe safe done
     exact .cons safe done keep allowed (ih t post next)
 
-#trjitt_verify_axioms timeline_cpu_gpu_frame_aliasing_free
-
 theorem SafeFrames.retains {s t : Host} {actions : List Action} (frames : SafeFrames s actions t) :
     Retains s t := by
   induction frames with
@@ -1200,8 +1146,6 @@ theorem SafeFrames.retains {s t : Host} {actions : List Action} (frames : SafeFr
     obtain ⟨mid, eq⟩ := k.keep q hq
     obtain ⟨last, stable⟩ := ih.keep q mid
     exact ⟨last, fun live => (stable live).trans (eq (UInt64.lt_of_le_of_lt ih.monotone live))⟩
-
-#trjitt_verify_axioms SafeFrames.retains
 
 /-- Eliminate the trace invariant over an arbitrary number of intervening calls.
 An outstanding submission keeps the exact same command buffer and its byte leases,
@@ -1222,8 +1166,6 @@ theorem SafeFrames.unretired {s t : Host} {actions : List Action} (frames : Safe
   intro v data u ok y hy same i ix iy
   have allowed := (step_safe (a := .hostWriteMappedBuffer v data) safe ok).2.1
   exact (UInt64.not_le.mpr live) (allowed q last y hy same i ix iy)
-
-#trjitt_verify_axioms SafeFrames.unretired
 
 /-! ## OpAtomicIAdd worklists
 
@@ -1280,9 +1222,6 @@ theorem wrapped_counter_refused :
   simp only [writes]
   decide
 
-#trjitt_verify_axioms sampleAllocation
-#trjitt_verify_axioms wrapped_counter_refused
-
 private theorem execute_chain (count : Fin n → UInt32) (start : UInt32) (co : List (Fin n))
     (distinct : co.Nodup) (old : Fin n → UInt32)
     (agrees : ∀ i ∈ co, old i = (execute count start co).1 i) :
@@ -1298,15 +1237,11 @@ private theorem execute_chain (count : Fin n → UInt32) (start : UInt32) (co : 
       have ne : j ≠ i := fun eq => fresh (eq ▸ hj)
       simpa [execute, ne] using agrees j (.tail _ hj)
 
-#trjitt_verify_axioms execute_chain
-
 /-- Every permutation has a concrete read-from chain, even before checking overflow. -/
 theorem every_order_realized (count : Fin n → UInt32) (start : UInt32) {co : List (Fin n)}
     (perm : co.Perm (List.finRange n)) :
     RmwChain count (execute count start co).1 start co (execute count start co).2 :=
   execute_chain count start co (perm.symm.nodup (List.nodup_finRange _)) _ (fun _ _ => rfl)
-
-#trjitt_verify_axioms every_order_realized
 
 end Worklist
 open Worklist
@@ -1355,8 +1290,6 @@ theorem atomicIAdd_chain_pairwise_disjoint {n : Nat} {count old : Fin n → UInt
       · obtain ⟨i, mem, owns⟩ := cover k (by omega) hi
         exact ⟨i, .tail _ mem, owns⟩
 
-#trjitt_verify_axioms atomicIAdd_chain_pairwise_disjoint
-
 /-- For any modification order, every pair of distinct invocations receives
 disjoint raw half-open intervals. The clamped writes cover exactly the usable
 prefix, with a unique owner for every written slot and an order-independent sum. -/
@@ -1393,8 +1326,6 @@ theorem atomicIAdd_rmw_intervals_pairwise_disjoint_and_exact_sum
     obtain ⟨i, _, h⟩ := cover k lo (by omega)
     exact ⟨i, h.1, by omega⟩
 
-#trjitt_verify_axioms atomicIAdd_rmw_intervals_pairwise_disjoint_and_exact_sum
-
 /-! ## From worklist slots to leased device bytes -/
 
 namespace Worklist
@@ -1425,8 +1356,6 @@ theorem worklist_views :
         dstAccessMask := [.transferRead] },
       .vkCmdCopyBuffer counter { pixels with range := 4 }, .vkEndCommandBuffer]) = true := by
   decide
-
-#trjitt_verify_axioms worklist_views
 
 /-- Lift RMW ownership to the physical bytes of a checked dispatch. Every legal
 tile store is in bounds, separate from the atomic word, and exclusive across IDs. -/
@@ -1477,8 +1406,6 @@ theorem allocation_bytes_sound {n : Nat} {count old : Fin n → UInt32} {co : Li
     have : l = k := by omega
     subst l
     exact unique i j k wi wj
-
-#trjitt_verify_axioms allocation_bytes_sound
 
 end Worklist
 end Sinter.Gpu.VulkanHostApi

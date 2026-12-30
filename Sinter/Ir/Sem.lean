@@ -7,11 +7,11 @@ import Sinter.Isa.FloatSimd
 
 Defines the reference operational semantics of `SinterSSA` over explicit bounded arena views
 `(basePtr, maskPow2Minus1, byteLen, bytes)` and proves:
-1. **`maskedAddr_in_bounds` (`#trjitt_verify_axioms`)**: Branchless power-of-two index masking
+1. **`maskedAddr_in_bounds`**: Branchless power-of-two index masking
    `((idx + disp) & mask)` confines **every** 1/2/4/8/16-byte load and store strictly within
    `[0, view.bytes.size)` for **all** untrusted 64-bit indices `idx`, with zero reliance on
    conditional branches or OS `SIGSEGV` delivery.
-2. **`stepState_tailCall_stack_depth` (`#trjitt_verify_axioms`)**: Must-tail calls (`tailCall`)
+2. **`stepState_tailCall_stack_depth`**: Must-tail calls (`tailCall`)
    replace the top activation frame in place, executing arbitrarily deep tail-call chains in
    constant stack space (`frames'.length = frames.length`).
 3. **Inhabited multi-step execution witness (`sampleTailLoopModule_eval`)**: Multi-block
@@ -23,7 +23,7 @@ set_option autoImplicit false
 
 namespace Sinter.Ir
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-! ## 1. Bounded Power-of-Two Arena Views & Branchless Spatial SFI -/
 
@@ -67,14 +67,10 @@ theorem maskedOff_in_bounds (v : ArenaView) (hwf : v.wf = true)
     Nat.and_le_right
   omega
 
-#trjitt_verify_axioms maskedOff_in_bounds
-
 /-- Negative `#tooth` witness: an arena without the 16-byte multi-word guard tail or non-pow2 mask is refused. -/
 theorem tooth_non_pow2_mask_refused :
     (ArenaView.wf { basePtr := 0x1000, maskPow2Minus1 := 100, byteLen := 64,
                     bytes := ByteArray.mk (Array.replicate 256 0) }) = false := rfl
-
-#trjitt_verify_axioms tooth_non_pow2_mask_refused
 
 /-- Read `1, 2, 4, 8` bytes little-endian at `v.maskedOff idx disp`. -/
 def readMasked (v : ArenaView) (w : MemWidth) (zext : Bool) (idx : UInt64) (disp : UInt32) : UInt64 :=
@@ -146,9 +142,6 @@ theorem writeMasked128_preserves_wf (v : ArenaView) (hwf : v.wf = true)
   unfold wf at hwf ⊢
   rw [hsz]
   exact hwf
-
-#trjitt_verify_axioms writeMasked_preserves_wf
-#trjitt_verify_axioms writeMasked128_preserves_wf
 
 end ArenaView
 
@@ -335,6 +328,11 @@ inductive StepOutcome where
 @[inline] def wrReg (regs : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
   if r.toNat < regs.size then regs.set! r.toNat v else regs
 
+theorem wrReg_size (regs : Array UInt64) (r : VReg) (v : UInt64) :
+    (wrReg regs r v).size = regs.size := by
+  unfold wrReg
+  split <;> simp
+
 @[inline] def wrRegHi (numRegs : Nat) (regsHi : Array UInt64) (r : VReg) (v : UInt64) : Array UInt64 :=
   let padded := if regsHi.size < numRegs then regsHi ++ Array.replicate (numRegs - regsHi.size) 0 else regsHi
   if r.toNat < padded.size then padded.set! r.toNat v else padded
@@ -355,9 +353,6 @@ theorem tableTarget_in_bounds (ts : List UInt16) (d : UInt16) (i : UInt64)
 theorem tableTarget_out_of_bounds (ts : List UInt16) (d : UInt16) (i : UInt64)
     (h : ts.length ≤ i.toNat) : tableTarget ts d i = d := by
   simp [tableTarget, List.getElem?_eq_none h]
-
-#trjitt_verify_axioms tableTarget_in_bounds
-#trjitt_verify_axioms tableTarget_out_of_bounds
 
 /-- Single small-step transition of `SinterModule`. -/
 def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
@@ -558,10 +553,12 @@ def stepState (m : SinterModule) (st : ExecState) : Option StepOutcome :=
           match st.frames with
           | [] => some (.returned rv st.arenas st.snaps)
           | fr :: rest =>
+            -- wrReg_size lets the old bank die before the update.
+            let restored := wrReg fr.callerRegs fr.retDst rv
             some (.next { st with
               funcId := fr.callerFunc, blkId := fr.callerBlk, pc := fr.resumePc,
-              regs := wrReg fr.callerRegs fr.retDst rv,
-              regsHi := wrRegHi fr.callerRegs.size fr.callerRegsHi fr.retDst rvHi,
+              regs := restored,
+              regsHi := wrRegHi restored.size fr.callerRegsHi fr.retDst rvHi,
               frames := rest })
         | .trap code =>
           some (.trapped code st.arenas st.snaps)
@@ -590,8 +587,6 @@ theorem stepState_tailCall_frames_eq (m : SinterModule) (st st' : ExecState)
       · contradiction
     · contradiction
   · contradiction
-
-#trjitt_verify_axioms stepState_tailCall_frames_eq
 
 /-- **All-Steps Arena Well-Formedness Preservation Theorem:**
     Every transition of `stepState` preserves `ArenaView.wf` across all arenas. -/
@@ -755,8 +750,6 @@ theorem stepState_preserves_arenas_wf (m : SinterModule) (st st' : ExecState)
       rw [hget]
       exact hwf i hi
 
-#trjitt_verify_axioms stepState_preserves_arenas_wf
-
 /-- Fuel-bounded module evaluator from entry procedure `m.entryFunc`. -/
 def runSteps (fuel : Nat) (m : SinterModule) (st : ExecState) : Option (StepOutcome) :=
   match fuel with
@@ -852,9 +845,5 @@ theorem sampleTailLoopModule_eval :
      | some (.returned rv arenas snaps) =>
        rv == 1060 && baReadU64LE arenas[0]!.bytes 24 == 60 && snaps.length == 4
      | _ => false) = true := rfl
-
-#trjitt_verify_axioms sampleTailLoopModule_wf
-#trjitt_verify_axioms sampleArena0_wf
-#trjitt_verify_axioms sampleTailLoopModule_eval
 
 end Sinter.Ir

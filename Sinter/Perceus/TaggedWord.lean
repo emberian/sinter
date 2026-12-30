@@ -86,12 +86,6 @@ theorem pow2_div_mod (x d : UInt64) (k : Nat) (h : pow2Shift? d = some k) :
       exact (Nat.and_two_pow_sub_one_eq_mod _ _).symm
   · contradiction
 
-#trjitt_verify_axioms tagged_order
-#trjitt_verify_axioms tagged_add
-#trjitt_verify_axioms tagged_sub
-#trjitt_verify_axioms tagged_bits
-#trjitt_verify_axioms pow2_div_mod
-
 /-- #tooth. A carry through the tag, saturation, and the highest legal
     shift exercise the boundary cases. Reject zero and a near power. -/
 theorem tooth_tagged_boundaries :
@@ -99,8 +93,7 @@ theorem tooth_tagged_boundaries :
     (if tagScalar 2 ≤ tagScalar 5 then 1 else (tagScalar 2 - tagScalar 5) ||| 1) = 1 ∧
     pow2Shift? 0 = none ∧ pow2Shift? 3 = none ∧
     pow2Shift? 0x8000000000000000 = some 63 ∧
-    ((emitTaggedPrim .add 0 1).run {regTypes := #[.i64,.i64]}).2.slots.toList =
+    ((emitTaggedPrim .add 0 1).run {regs := LowerBuf.ofArray #[.i64,.i64]}).2.slots.toList =
       [.aluImm .sub64 2 0 1, .alu .add64 3 2 1] := by decide +kernel
 
-#trjitt_verify_axioms tooth_tagged_boundaries
 end Sinter.Perceus

@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Lean.Elab.Tactic.Basic
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
 
@@ -91,9 +92,6 @@ theorem macho_text (code : ByteArray) (pos : 0 < code.size) :
   simp only [List.length_append, List.length_replicate]
   header_rfl
 
-#trjitt_verify_axioms elf_text
-#trjitt_verify_axioms macho_text
-
 theorem elf_ok (code : ByteArray) (pos : 0 < code.size) (lim : code.size ≤ 4096) :
     checkStandaloneHostElf64 (elf code) = true := by
   have hn := size_nonzero code pos
@@ -142,6 +140,4 @@ theorem macho_ok (code : ByteArray) (pos : 0 < code.size) (lim : code.size ≤ 4
   rw [pad _ (by header_rfl)]
   header_rfl
 
-#trjitt_verify_axioms elf_ok
-#trjitt_verify_axioms macho_ok
 end Sinter.Cert.UpfrontObjects

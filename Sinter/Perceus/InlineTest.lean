@@ -30,8 +30,6 @@ theorem bottom_up :
     evalPureModule 32 out [.scalar 41,.scalar 1] = some (.scalar 0) :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms bottom_up
-
 /-- #tooth. A local mutual cycle, an open variable and an arity mismatch. -/
 theorem tooth_no_capture :
     let bad := {inc with body := AnfExp.ret (.var 1)}
@@ -42,5 +40,4 @@ theorem tooth_no_capture :
     evalPureModule 32 (inlineSmallFuncs ⟨[caller,bad],0⟩) [.scalar 42,.scalar 1] = none :=
   ⟨rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_no_capture
 end Sinter.Perceus.InlineTest

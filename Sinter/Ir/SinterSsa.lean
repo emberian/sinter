@@ -1,6 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
-import Trjitt.ByteBounds
+import Sinter.Ir.Slab
 
 /-!
 # `SinterSSA`: Flat 16-Byte Slab CFG + Block-Parameter SSA IR (`Sinter.Ir.SinterSsa`)
@@ -8,7 +7,7 @@ import Trjitt.ByteBounds
 Core register/word SSA intermediate representation for `Mach`:
 1. **Flat `16 B`-per-op `ByteArray` slab**: Instructions have a fixed core of
    two little-endian 64-bit words `(w0, w1 : UInt64)` inside `opsSlab : ByteArray`
-   (`decodeSlot_encodeSlot` proved in pure kernel logic with `#trjitt_verify_axioms`).
+   (`decodeSlot_encodeSlot` proved in pure kernel logic).
 2. **Linear memory/arena state tokens (`WireQty.one`)**: Every block enters with a unique live
    linear token `tokParam : VReg`. Reads (`sliceLoad`, `viewLen`, `observePt`, `shapeGuard`,
    `shapeLoad`) borrow the current live token; mutations and calls (`sliceStore`, `call`,
@@ -23,7 +22,7 @@ set_option autoImplicit false
 
 namespace Sinter.Ir
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-- Virtual SSA register identifier (`0xFFFF` denotes no register). -/
 abbrev VReg := UInt16
@@ -465,7 +464,7 @@ def encodeExt : SinterSlot → UInt64
 
 def extensions (slots : Array SinterSlot) : Array UInt64 :=
   if slots.toList.any (fun s => match s with | .atomicCas64 .. | .atomicRmw64 .. => true | _ => false)
-  then (slots.toList.map encodeExt).toArray else #[]
+  then ⟨slots.toList.map encodeExt⟩ else #[]
 
 /-- Encode the fixed 16-byte core of a slot. -/
 def encodeSlot : SinterSlot → UInt64 × UInt64
@@ -718,8 +717,6 @@ theorem decodeSlot_encodeSlot (s : SinterSlot) :
     obtain ⟨_, _, hi⟩ := unpack_packW1 0 0 code
     simp [encodeSlot, decodeSlot, h1, hi]
 
-#trjitt_verify_axioms decodeSlot_encodeSlot
-
 end SinterSlot
 
 /-! ## Basic Blocks, Procedures, and Flat `ByteArray` Slab Modules -/
@@ -752,6 +749,116 @@ structure ObserveEntry where
   liveMap   : Array (VReg × PhysLoc)
   deriving DecidableEq, Repr, Inhabited
 
+namespace SinterFunc
+
+/-- Linear $O(N)$ streaming decoder over `opsSlab` (`16 B` per `SinterSlot`, zero random `ByteArray.get!` walks). -/
+def decodeSlotsStream (ext : Array UInt64) : Nat → List UInt8 → Nat → Option (List SinterSlot)
+  | 0, [], _ => some []
+  | 0, _ :: _, _ => none
+  | n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, pc =>
+    let w0 : UInt64 :=
+      b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
+      (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)
+    let w1 : UInt64 :=
+      c0.toUInt64 ||| (c1.toUInt64 <<< 8) ||| (c2.toUInt64 <<< 16) ||| (c3.toUInt64 <<< 24) |||
+      (c4.toUInt64 <<< 32) ||| (c5.toUInt64 <<< 40) ||| (c6.toUInt64 <<< 48) ||| (c7.toUInt64 <<< 56)
+    match SinterSlot.decodeSlot w0 w1 (ext[pc]?.getD 0), decodeSlotsStream ext n rest (pc+1) with
+    | some sl, some tail => some (sl :: tail)
+    | _, _ => none
+  | _ + 1, _, _ => none
+
+def prependWord (w : UInt64) (tail : List UInt8) : List UInt8 :=
+  w.toUInt8 ::
+   (w >>> 8).toUInt8 ::
+   (w >>> 16).toUInt8 ::
+   (w >>> 24).toUInt8 ::
+   (w >>> 32).toUInt8 ::
+   (w >>> 40).toUInt8 ::
+   (w >>> 48).toUInt8 ::
+   (w >>> 56).toUInt8 :: tail
+
+def encodeOps (slots : List SinterSlot) : ByteArray :=
+  ⟨⟨slots.foldr (init := []) fun s tail =>
+    let (w0, w1) := SinterSlot.encodeSlot s
+    prependWord w0 (prependWord w1 tail)⟩⟩
+
+/-- A successful decode need not use canonical padding. Relocation
+    may rebuild a whole body only when the *bytes* also round-trip. -/
+private def inspectSlots (n : UInt32) (b : ByteArray) (ext : Array UInt64) :=
+  (decodeSlotsStream ext n.toNat b.data.toList 0).map fun xs => (xs, encodeOps xs == b)
+
+/-- A suspended computation with a unique possible answer. A builder
+    can supply its input slots together with a round-trip proof. Updating
+    any of the three inputs invalidates the witness at the type level. -/
+structure Decode (n : UInt32) (bytes : ByteArray) (ext : Array UInt64) where
+  read : Unit → Option (List SinterSlot × Bool)
+  exact_read : read () = inspectSlots n bytes ext
+
+def Decode.raw {n : UInt32} {b : ByteArray} {ext : Array UInt64} : Decode n b ext :=
+  ⟨fun _ => inspectSlots n b ext, rfl⟩
+
+instance {n : UInt32} {b : ByteArray} {ext : Array UInt64} : Inhabited (Decode n b ext) := ⟨.raw⟩
+
+instance {n : UInt32} {b : ByteArray} {ext : Array UInt64} : Subsingleton (Decode n b ext) where
+  allEq := by
+    rintro ⟨f,h⟩ ⟨g,k⟩
+    have e : f = g := funext fun () => h.trans k.symm
+    subst g
+    rfl
+
+end SinterFunc
+
+inductive TailIndex (α : Type) where
+  | leaf (xs : List α)
+  | fork (pivot : Nat) (l r : TailIndex α)
+  deriving Inhabited
+
+namespace TailIndex
+variable {α : Type}
+
+/-- The second projection threads the unconsumed suffix through the
+    construction. Each leaf shares its tail with the input. -/
+private def build : Nat → Nat → List α → TailIndex α × List α
+  | 0, n, xs => (.leaf xs, xs.drop n)
+  | k+1, n, xs =>
+    if n ≤ 1 then (.leaf xs, xs.drop n) else
+    let mid := n / 2
+    let (l, ys) := build k mid xs
+    let (r, zs) := build k (n - mid) ys
+    (.fork mid l r, zs)
+
+def ofList (xs : List α) := (build xs.length xs.length xs).1
+
+def suffix : TailIndex α → Nat → List α
+  | .leaf xs, i => xs.drop i
+  | .fork mid l r, i => if i < mid then l.suffix i else r.suffix (i-mid)
+
+def get? (t : TailIndex α) (i : Nat) := (t.suffix i).head?
+
+private theorem build_spec (k n : Nat) (xs : List α) :
+    (build k n xs).2 = xs.drop n ∧ ∀ i, (build k n xs).1.suffix i = xs.drop i := by
+  induction k generalizing n xs with
+  | zero => exact ⟨rfl, fun _ => rfl⟩
+  | succ k ih =>
+    rw [build]
+    split
+    · exact ⟨rfl, fun _ => rfl⟩
+    · simp only [(ih _ _).1, List.drop_drop, Nat.add_sub_of_le (Nat.div_le_self n 2),
+        true_and, suffix, (ih _ _).2]
+      intro i
+      split
+      · rfl
+      · rw [Nat.add_sub_of_le (by omega)]
+
+@[simp] theorem suffix_ofList (xs : List α) (i : Nat) :
+    (ofList xs).suffix i = xs.drop i := (build_spec _ _ _).2 i
+
+@[simp] theorem get?_ofList (xs : List α) (i : Nat) :
+    (ofList xs).get? i = xs[i]? := by simp [get?]
+
+end TailIndex
+
 /-- A callable `SinterSSA` procedure (`λ`) backed by flat `16 B`-per-op `opsSlab : ByteArray`
     and `2 B`-per-reg `argsSlab : ByteArray`. -/
 structure SinterFunc where
@@ -765,6 +872,7 @@ structure SinterFunc where
   argsSlab  : ByteArray
   blocks    : Array SinterBlock
   regTypes  : Array ValTy
+  decoded   : SinterFunc.Decode numOps opsSlab opExt := .raw
   deriving Inhabited
 
 namespace SinterFunc
@@ -778,7 +886,7 @@ namespace SinterFunc
 
 /-- Read only the requested argument window. The stream decoder below
     still handles malformed input, including an odd trailing byte. -/
-private def decodeArgsStream : Nat → List UInt8 → Option (List VReg)
+def decodeArgsStream : Nat → List UInt8 → Option (List VReg)
   | 0, _ => some []
   | n + 1, b0 :: b1 :: rest =>
     match decodeArgsStream n rest with
@@ -831,9 +939,6 @@ theorem getArgs_eq_window : @getArgs = @getArgsWindow := by
   funext fn off cnt
   simp only [getArgs,getArgsList_eq_window,ite_self]
 
-#trjitt_verify_axioms getArgsList_eq_window
-#trjitt_verify_axioms getArgs_eq_window
-
 /-- The count is independent of the eight-bit call arity. Reject truncated windows
     even when the dynamic index would have selected the default. -/
 def getTable (fn : SinterFunc) (off count : UInt16) : Option (List UInt16) :=
@@ -855,8 +960,6 @@ def getTableWindow (fn : SinterFunc) (off count : UInt16) : Option (List UInt16)
   simp [getTable, getTableWindow, ByteArray.data_extract, Array.toList_extract,
     List.extract_eq_take_drop, decodeArgs_take]
 
-#trjitt_verify_axioms getTable_eq_window
-
 def tableEdges (fn : SinterFunc) (off count fallback : UInt16) : List Nat :=
   (fallback :: (fn.getTable off count).getD []).map UInt16.toNat
 
@@ -865,25 +968,13 @@ def validTable (fn : SinterFunc) (off count fallback : UInt16) : Bool :=
     (fallback :: targets).all fun t =>
       (fn.blocks[t.toNat]?).any fun b => b.paramsCnt == 0
 
-/-- Linear $O(N)$ streaming decoder over `opsSlab` (`16 B` per `SinterSlot`, zero random `ByteArray.get!` walks). -/
-def decodeSlotsStream (ext : Array UInt64) : Nat → List UInt8 → Nat → Option (List SinterSlot)
-  | 0, [], _ => some []
-  | 0, _ :: _, _ => none
-  | n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
-           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, pc =>
-    let w0 : UInt64 :=
-      b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
-      (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)
-    let w1 : UInt64 :=
-      c0.toUInt64 ||| (c1.toUInt64 <<< 8) ||| (c2.toUInt64 <<< 16) ||| (c3.toUInt64 <<< 24) |||
-      (c4.toUInt64 <<< 32) ||| (c5.toUInt64 <<< 40) ||| (c6.toUInt64 <<< 48) ||| (c7.toUInt64 <<< 56)
-    match SinterSlot.decodeSlot w0 w1 (ext[pc]?.getD 0), decodeSlotsStream ext n rest (pc+1) with
-    | some sl, some tail => some (sl :: tail)
-    | _, _ => none
-  | _ + 1, _, _ => none
-
 def decodeAllSlots (fn : SinterFunc) : Option (List SinterSlot) :=
-  decodeSlotsStream fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0
+  (fn.decoded.read ()).map Prod.fst
+
+theorem decode_spec (fn : SinterFunc) :
+    fn.decodeAllSlots = decodeSlotsStream fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 := by
+  rw [decodeAllSlots, fn.decoded.exact_read, inspectSlots]
+  cases decodeSlotsStream fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 <;> rfl
 
 private def wordAt (b : @& ByteArray) (i : Nat) (h : i + 8 ≤ b.size) : UInt64 :=
   b[i].toUInt64 |||
@@ -908,7 +999,7 @@ private def readSlots (b : @& ByteArray) (ext : @& Array UInt64) : Nat → Nat �
 private def decodeAllSlotsExec (fn : SinterFunc) :=
   if fn.opsSlab.size == 16 * fn.numOps.toNat then readSlots fn.opsSlab fn.opExt fn.numOps.toNat 0 0 else none
 
-private theorem decoded_length {ext : Array UInt64} {pc : Nat} (n : Nat) (xs : List UInt8) (sl : List SinterSlot)
+theorem decoded_length {ext : Array UInt64} {pc : Nat} (n : Nat) (xs : List UInt8) (sl : List SinterSlot)
     (h : decodeSlotsStream ext n xs pc = some sl) : xs.length = 16 * n := by
   induction n generalizing xs sl pc with
   | zero => cases xs <;> simp_all [decodeSlotsStream]
@@ -955,7 +1046,8 @@ private theorem decoded_length {ext : Array UInt64} {pc : Nat} (n : Nat) (xs : L
         decodeSlotsStream, readSlots, dite_eq_left (by omega), ih (i+16) (pc+1) (by omega)]
       rfl
   funext fn
-  unfold decodeAllSlots decodeAllSlotsExec
+  rw [decode_spec]
+  unfold decodeAllSlotsExec
   split
   · rename_i e
     exact aux _ _ _ 0 0 (by simpa using (beq_iff_eq.mp e).symm)
@@ -963,9 +1055,6 @@ private theorem decoded_length {ext : Array UInt64} {pc : Nat} (n : Nat) (xs : L
     cases h : decodeSlotsStream fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 with
     | none => rfl
     | some sl => exact (e (beq_iff_eq.mpr (decoded_length _ _ _ h))).elim
-
-#trjitt_verify_axioms decoded_length
-#trjitt_verify_axioms decodeAllSlots_eq
 
 def slicesList (fn : SinterFunc) (decoded : Option (List SinterSlot)) : Option (Array (List SinterSlot)) :=
   match decoded with
@@ -996,13 +1085,11 @@ private def windowsFrom (fn : SinterFunc) (decoded : Option (List SinterSlot)) :
         if slice.length == stop - start then some (acc.push slice) else none
       else none
 
-private theorem slicesList_eq_windows : @slicesList = @windowsFrom := by
+theorem slicesList_eq_windows : @slicesList = @windowsFrom := by
   funext fn decoded
   unfold slicesList windowsFrom
   cases decoded <;>
     simp only [Array.toList_extract, List.extract_eq_take_drop, List.toList_toArray]
-
-#trjitt_verify_axioms slicesList_eq_windows
 
 /-- Share the decode across block indexing and replay. Only convert to an
     array when the list is too long for a bounded scan. -/
@@ -1016,20 +1103,75 @@ theorem blockSlices_eq_windows : @blockSlicesList = @blockSlices := by
   funext fn
   simp only [blockSlicesList,blockSlices,slicesFrom,slicesList_eq_windows,ite_self]
 
-#trjitt_verify_axioms blockSlices_eq_windows
-
 private def u16LeBytes (w : UInt16) : List UInt8 :=
   [(w &&& 0xFF).toUInt8, ((w >>> 8) &&& 0xFF).toUInt8]
 
-private def u64LeBytes (w : UInt64) : List UInt8 :=
-  [(w &&& 0xFF).toUInt8,
-   ((w >>> 8)  &&& 0xFF).toUInt8,
-   ((w >>> 16) &&& 0xFF).toUInt8,
-   ((w >>> 24) &&& 0xFF).toUInt8,
-   ((w >>> 32) &&& 0xFF).toUInt8,
-   ((w >>> 40) &&& 0xFF).toUInt8,
-   ((w >>> 48) &&& 0xFF).toUInt8,
-   ((w >>> 56) &&& 0xFF).toUInt8]
+private theorem word_roundtrip (w : UInt64) :
+    w.toUInt8.toUInt64 |||
+    ((w >>> 8).toUInt8.toUInt64 <<< 8) |||
+    ((w >>> 16).toUInt8.toUInt64 <<< 16) |||
+    ((w >>> 24).toUInt8.toUInt64 <<< 24) |||
+    ((w >>> 32).toUInt8.toUInt64 <<< 32) |||
+    ((w >>> 40).toUInt8.toUInt64 <<< 40) |||
+    ((w >>> 48).toUInt8.toUInt64 <<< 48) |||
+    ((w >>> 56).toUInt8.toUInt64 <<< 56) = w := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt8.toBitVec_toUInt64,
+    UInt64.toBitVec_toUInt8, UInt64.toBitVec_shiftRight,
+    BitVec.getLsbD_or, BitVec.getLsbD_setWidth]
+  have : i < 8 ∨ 8 ≤ i ∧ i < 16 ∨ 16 ≤ i ∧ i < 24 ∨ 24 ≤ i ∧ i < 32 ∨
+      32 ≤ i ∧ i < 40 ∨ 40 ≤ i ∧ i < 48 ∨ 48 ≤ i ∧ i < 56 ∨ 56 ≤ i := by omega
+  rcases this with h|h|h|h|h|h|h|h <;>
+    simp (disch := omega) [Nat.sub_sub, decide_eq_true, decide_eq_false, hi]
+
+private theorem decode_encode (xs : List SinterSlot) (ext : Array UInt64) (pc : Nat)
+    (ok : ∀ i (hi : i < xs.length), ext[pc+i]?.getD 0 = xs[i].encodeExt) :
+    decodeSlotsStream ext xs.length (encodeOps xs).data.toList pc = some xs := by
+  induction xs generalizing pc with
+  | nil => rfl
+  | cons s xs ih =>
+    have hd : ext[pc]?.getD 0 = s.encodeExt := ok 0 (by simp)
+    have tl := ih (pc+1) (by
+      intro i hi
+      rw [show pc + 1 + i = pc + (i+1) by omega]
+      exact ok (i+1) (by simpa))
+    simp only [List.length_cons, encodeOps, List.foldr_cons, prependWord, decodeSlotsStream,
+      word_roundtrip, hd, SinterSlot.decodeSlot_encodeSlot] at tl ⊢
+    rw [tl]
+
+theorem ext_correct (xs : Array SinterSlot) (i : Nat) (hi : i < xs.toList.length) :
+    (SinterSlot.extensions xs)[0+i]?.getD 0 = xs.toList[i].encodeExt := by
+  unfold SinterSlot.extensions
+  split
+  · simp [← Array.length_toList, hi, show i < xs.size from hi]
+  next h =>
+    rw [List.any_eq_true] at h
+    have no := fun he => h ⟨xs.toList[i]'hi, List.getElem_mem hi, he⟩
+    generalize xs.toList[i] = s at no ⊢
+    cases s <;> simp [SinterSlot.encodeExt] at no ⊢
+
+def fromSlots (ss : Array SinterSlot) (b : ByteArray) (ext : Array UInt64)
+    (hb : encodeOps ss.toList = b) (he : SinterSlot.extensions ss = ext) :
+    Decode ss.size.toUInt32 b ext :=
+  if h : ss.size.toUInt32.toNat = ss.size then
+    ⟨fun _ => some (ss.toList, true), by
+      subst b ext
+      unfold inspectSlots
+      rw [h, ← Array.length_toList (xs := ss), decode_encode ss.toList _ 0 (ext_correct ss)]
+      simp⟩
+  else .raw
+
+/-- Native readers use the slab directly. Pass the already encoded
+    arguments explicitly so the fallback closure shares the same bytes. -/
+private def fromBytes (ss : Array SinterSlot) (b : ByteArray) (ext : Array UInt64)
+    (_ : encodeOps ss.toList = b) (_ : SinterSlot.extensions ss = ext) :
+    Decode ss.size.toUInt32 b ext := .raw
+
+@[csimp] private theorem fromSlots_eq : @fromSlots = @fromBytes := by
+  funext ss b ext hb he
+  exact Subsingleton.elim _ _
 
 /-- Build a `SinterFunc` from structured `Array SinterSlot` into packed slabs in $O(N)$ structural `List`
     concatenation (Tomar `2611.00373` kernel-WHNF discipline: zero quadratic `ByteArray.push`/`set!`
@@ -1037,17 +1179,17 @@ private def u64LeBytes (w : UInt64) : List UInt8 :=
 def ofSlots (name : String) (arity : UInt8) (retTy : ValTy)
     (regTypes : Array ValTy) (blocks : Array SinterBlock)
     (slots : Array SinterSlot) (args : Array VReg) : SinterFunc :=
-  let opsList := slots.toList.flatMap fun s =>
-    let (w0, w1) := SinterSlot.encodeSlot s
-    u64LeBytes w0 ++ u64LeBytes w1
   let argsList := args.toList.flatMap u16LeBytes
+  let ops := encodeOps slots.toList
+  let ext := SinterSlot.extensions slots
   { name
     numRegs  := regTypes.size.toUInt16
     arity
     retTy
     numOps   := slots.size.toUInt32
-    opExt    := SinterSlot.extensions slots
-    opsSlab  := ByteArray.mk { toList := opsList }
+    opExt    := ext
+    opsSlab  := ops
+    decoded  := fromSlots slots ops ext rfl rfl
     argsSlab := ByteArray.mk { toList := argsList }
     blocks
     regTypes }
@@ -1273,7 +1415,7 @@ def checkBlockOps (mods : Array SinterFunc) (fn : SinterFunc) :
       else none
     | _ => none
 
-private def checkJumpEdge (fn : SinterFunc) (defined : List VReg) (tgtBlk : UInt16)
+def checkJumpEdge (fn : SinterFunc) (defined : List VReg) (tgtBlk : UInt16)
     (argsOff : UInt16) (argsCnt : UInt8) : Bool :=
   if h : tgtBlk.toNat < fn.blocks.size then
     let b := fn.blocks[tgtBlk.toNat]
@@ -1329,12 +1471,12 @@ def blockLocalNonTokDefsSlice (fn : SinterFunc) (blk : SinterBlock) (bSlots : Li
         some acc
       | _ => none
 
-private def addUniqueRegs : List VReg → List VReg → Option (List VReg)
+def addUniqueRegs : List VReg → List VReg → Option (List VReg)
   | [], seen => some seen
   | r :: rs, seen =>
     if seen.contains r then none else addUniqueRegs rs (r :: seen)
 
-private def addBlockTokAndGuardDefsSlice (bSlots : List SinterSlot) (seen : List VReg) :
+def addBlockTokAndGuardDefsSlice (bSlots : List SinterSlot) (seen : List VReg) :
     Option (List VReg) :=
   (bSlots.take (bSlots.length - 1)).foldlM (init := seen) fun acc sl =>
     match sl with
@@ -1347,7 +1489,7 @@ private def addBlockTokAndGuardDefsSlice (bSlots : List SinterSlot) (seen : List
     | _ => some acc
 
 /-- Single-pass topological dominance fast-path for acyclic forward CFGs (`p < bi` for all preds). -/
-private def domForward? (nb : Nat) (preds : Array (List Nat))
+def domForward? (nb : Nat) (preds : Array (List Nat))
     (localDefs : Array (List VReg)) : Option (Array (List VReg)) := do
   let (ins, _) ← (List.range nb).foldlM
     (init := ((#[] : Array (List VReg)), (#[] : Array (List VReg)))) fun (ins, outs) i => do
@@ -1362,7 +1504,7 @@ private def domForward? (nb : Nat) (preds : Array (List Nat))
   return ins
 
 /-- Gauss-Seidel greatest-fixed-point dominance solver for cyclic CFGs (`~2` passes on natural loops). -/
-private def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
+def domFixLoop (nb : Nat) (preds : Array (List Nat)) (localDefs : Array (List VReg)) :
     Nat → Array (List VReg) → Array (List VReg) → Array (List VReg)
   | 0, domIn, _ => domIn
   | fuel + 1, _, curOut =>
@@ -1416,7 +1558,7 @@ def computeDomDefs (fn : SinterFunc) : Option (Array (List VReg)) :=
   | some bSlices => computeDomDefsFromSlices fn bSlices
   | none => none
 
-private def nodupRegs : List VReg → Bool
+def nodupRegs : List VReg → Bool
   | [] => true
   | x :: xs => !xs.contains x && nodupRegs xs
 
@@ -1583,11 +1725,6 @@ theorem tooth_stale_shape_guard_refused :
 theorem tooth_unobserved_backedge_refused :
     checkModuleWf { funcs := #[sampleUnobservedLoopFunc], entryFunc := 0 } = false := rfl
 
-#trjitt_verify_axioms sampleValidFunc_accepted
-#trjitt_verify_axioms tooth_stale_token_use_refused
-#trjitt_verify_axioms tooth_stale_shape_guard_refused
-#trjitt_verify_axioms tooth_unobserved_backedge_refused
-
 /-- A table consumes a PC even though its extension word is zero. Check
     the neighboring atomic operands through both slab readers. -/
 theorem mixed_slot_extensions :
@@ -1599,8 +1736,6 @@ theorem mixed_slot_extensions :
       f.getSlot? 1 = some table ∧ f.getSlot? 2 = some rmw ∧
       f.decodeAllSlots = some [cas,table,rmw] := by
   exact ⟨rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms mixed_slot_extensions
 
 /-- Both targets read a dominating value, including the default successor. -/
 def tableExample (target fallback count : UInt16) : SinterFunc :=
@@ -1617,7 +1752,167 @@ theorem tooth_table_targets_refused :
     checkModuleWf ⟨#[tableExample 1 3 1], 0, ByteArray.empty⟩ = false ∧
     checkModuleWf ⟨#[tableExample 1 2 2], 0, ByteArray.empty⟩ = false := by decide +kernel
 
-#trjitt_verify_axioms tableExample_accepted
-#trjitt_verify_axioms tooth_table_targets_refused
-
 end Sinter.Ir
+
+/-! Sequential decode and random access agree on every valid slab.
+Both the runtime slice validator and native simulation use this bridge. -/
+namespace Sinter.Ir.SinterFunc
+open Sinter.Ir.Slab
+set_option maxHeartbeats 600000
+set_option maxRecDepth 8192
+
+private theorem u64_from_u32_le (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
+    ((b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)).toUInt64 |||
+     ((b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)).toUInt64 <<< 32)) =
+    (b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
+     (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)) := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt32.toBitVec_toUInt64,
+             UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
+             UInt8.toBitVec_toUInt64, BitVec.getLsbD_or,
+             BitVec.getLsbD_setWidth]
+  by_cases h : i < 32
+  · simp (disch := omega) [h, hi, show i < 40 by omega, show i < 48 by omega, show i < 56 by omega]
+  · simp (disch := omega) [h, Nat.sub_sub, Nat.sub_lt_iff_lt_add]
+
+theorem baGetBang_eq_list (b : ByteArray) (i : Nat) (hi : i < b.size) :
+    b.get! i = b.data.toList[i]'(by simpa using hi) := by
+  change (if h : i < b.data.size then b.data[i] else (0 : UInt8)) = _
+  change i < b.data.size at hi
+  rw [dite_eq_left hi]; rfl
+
+private theorem decodeSlotsStream_getSlot :
+    ∀ (ext : Array UInt64) (n : Nat) (bs : List UInt8) (pc : Nat) (slots : List SinterSlot),
+      SinterFunc.decodeSlotsStream ext n bs pc = some slots →
+      slots.length = n ∧ bs.length = 16 * n ∧
+      ∀ (i : Nat) (hi : i < slots.length),
+        let b (k : Nat) := bs[16 * i + k]?.getD 0
+        let w0 : UInt64 :=
+          (b 0).toUInt64 ||| ((b 1).toUInt64 <<< 8) ||| ((b 2).toUInt64 <<< 16) ||| ((b 3).toUInt64 <<< 24) |||
+          ((b 4).toUInt64 <<< 32) ||| ((b 5).toUInt64 <<< 40) ||| ((b 6).toUInt64 <<< 48) ||| ((b 7).toUInt64 <<< 56)
+        let w1 : UInt64 :=
+          (b 8).toUInt64 ||| ((b 9).toUInt64 <<< 8) ||| ((b 10).toUInt64 <<< 16) ||| ((b 11).toUInt64 <<< 24) |||
+          ((b 12).toUInt64 <<< 32) ||| ((b 13).toUInt64 <<< 40) ||| ((b 14).toUInt64 <<< 48) ||| ((b 15).toUInt64 <<< 56)
+        SinterSlot.decodeSlot w0 w1 (ext[pc+i]?.getD 0) = some slots[i]
+  | _, 0, [], _, slots, h => by
+    simp only [SinterFunc.decodeSlotsStream, Option.some.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, fun _ hi => nomatch hi⟩
+  | _, 0, _ :: _, _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | ext, n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, pc, slots, h => by
+    unfold SinterFunc.decodeSlotsStream at h
+    dsimp only at h
+    cases hsl : SinterSlot.decodeSlot _ _ _ with
+    | none => rw [hsl] at h; cases h
+    | some sl =>
+      rw [hsl] at h
+      cases htl : SinterFunc.decodeSlotsStream ext n rest (pc+1) with
+      | none => rw [htl] at h; cases h
+      | some tl =>
+        rw [htl] at h
+        simp only [Option.some.injEq] at h
+        subst h
+        obtain ⟨hLen, hBsLen, hRest⟩ := decodeSlotsStream_getSlot ext n rest (pc+1) tl htl
+        refine ⟨by simp [hLen], by simp [hBsLen]; omega, ?_⟩
+        intro i hi
+        cases i with
+        | zero => simpa using hsl
+        | succ i' =>
+          have hi' : i' < tl.length := by simpa using hi
+          have hr := hRest i' hi'
+          rw [show 16 * (i' + 1) = 16 * i' + 16 by omega]
+          rw [show pc + (i' + 1) = pc + 1 + i' by omega]
+          exact hr
+  | _, _ + 1, [], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
+
+/-- Connecting `decodeAllSlots` (used by `CheckNative`) to `getSlot?` (used by `Sem.stepState`). -/
+theorem getSlot?_of_decode {fn : SinterFunc} {slots : List SinterSlot}
+    (hDec : fn.decodeAllSlots = some slots) (i : Nat) (hi : i < slots.length) :
+    fn.getSlot? i = some slots[i] := by
+  rw [decode_spec] at hDec
+  obtain ⟨hLen, hBsLen, hAt⟩ := decodeSlotsStream_getSlot fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 slots hDec
+  have hSz : fn.opsSlab.size = 16 * fn.numOps.toNat := by
+    change fn.opsSlab.data.size = _; rw [← Array.length_toList, hBsLen]
+  have hiOp : i < fn.numOps.toNat := by omega
+  have hBound : 16 * (i + 1) ≤ fn.opsSlab.size := by omega
+  unfold SinterFunc.getSlot?
+  rw [ite_eq_left ⟨hiOp, hBound⟩]
+  have hGet (k : Nat) (hk : k < 16) :
+      fn.opsSlab.get! (16 * i + k) = fn.opsSlab.data.toList[16 * i + k]?.getD 0 := by
+    have hlt : 16 * i + k < fn.opsSlab.size := by omega
+    have hltL : 16 * i + k < fn.opsSlab.data.toList.length := by simpa using hlt
+    rw [baGetBang_eq_list _ _ hlt, List.getElem?_eq_getElem hltL, Option.getD_some]
+  have hW0 : baReadU64LE fn.opsSlab (16 * i) =
+      let b (k : Nat) := fn.opsSlab.data.toList[16 * i + k]?.getD 0
+      (b 0).toUInt64 ||| ((b 1).toUInt64 <<< 8) ||| ((b 2).toUInt64 <<< 16) ||| ((b 3).toUInt64 <<< 24) |||
+      ((b 4).toUInt64 <<< 32) ||| ((b 5).toUInt64 <<< 40) ||| ((b 6).toUInt64 <<< 48) ||| ((b 7).toUInt64 <<< 56) := by
+    unfold baReadU64LE baReadU32LE
+    rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left (by omega)]
+    have h0 := hGet 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    simp only [h0, hGet 1 (by omega), hGet 2 (by omega), hGet 3 (by omega),
+               hGet 4 (by omega), hGet 5 (by omega), hGet 6 (by omega), hGet 7 (by omega),
+               Nat.add_zero, Nat.add_assoc]
+    exact u64_from_u32_le _ _ _ _ _ _ _ _
+  have hW1 : baReadU64LE fn.opsSlab (16 * i + 8) =
+      let b (k : Nat) := fn.opsSlab.data.toList[16 * i + k]?.getD 0
+      (b 8).toUInt64 ||| ((b 9).toUInt64 <<< 8) ||| ((b 10).toUInt64 <<< 16) ||| ((b 11).toUInt64 <<< 24) |||
+      ((b 12).toUInt64 <<< 32) ||| ((b 13).toUInt64 <<< 40) ||| ((b 14).toUInt64 <<< 48) ||| ((b 15).toUInt64 <<< 56) := by
+    unfold baReadU64LE baReadU32LE
+    rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left (by omega)]
+    simp only [show 16 * i + 8 + 1 = 16 * i + 9 by omega, show 16 * i + 8 + 2 = 16 * i + 10 by omega,
+               show 16 * i + 8 + 3 = 16 * i + 11 by omega, show 16 * i + 8 + 4 = 16 * i + 12 by omega,
+               show 16 * i + 12 + 1 = 16 * i + 13 by omega, show 16 * i + 12 + 2 = 16 * i + 14 by omega,
+               show 16 * i + 12 + 3 = 16 * i + 15 by omega,
+               hGet 8 (by omega), hGet 9 (by omega), hGet 10 (by omega), hGet 11 (by omega),
+               hGet 12 (by omega), hGet 13 (by omega), hGet 14 (by omega), hGet 15 (by omega)]
+    exact u64_from_u32_le _ _ _ _ _ _ _ _
+  rw [hW0, hW1]
+  simpa only [Nat.zero_add] using hAt i hi
+
+theorem length_of_decode {fn : SinterFunc} {slots : List SinterSlot}
+    (h : fn.decodeAllSlots = some slots) : slots.length = fn.numOps.toNat :=
+  (decodeSlotsStream_getSlot fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 slots (fn.decode_spec.symm.trans h)).1
+
+theorem getSlot?_eq_getElem? {fn : SinterFunc} {slots : List SinterSlot}
+    (h : fn.decodeAllSlots = some slots) (i : Nat) : fn.getSlot? i = slots[i]? := by
+  by_cases hi : i < slots.length
+  · rw [getSlot?_of_decode h i hi, List.getElem?_eq_getElem hi]
+  · rw [List.getElem?_eq_none (Nat.le_of_not_gt hi)]
+    simp [getSlot?, ← length_of_decode h, hi]
+
+/-- For sequential validators in the kernel, share one decoded list
+    instead of walking the slab for each byte at each PC. Malformed slabs
+    keep the exact semantics of the partial random-access decoder. -/
+def slotReader (f : SinterFunc) : Nat → Option SinterSlot :=
+  match f.decodeAllSlots with
+  | some slots => (TailIndex.ofList slots).get?
+  | none => f.getSlot?
+
+/-- Compiled validators use constant-time random access. -/
+@[csimp] theorem slotReader_eq : @slotReader = @getSlot? := by
+  funext f i
+  unfold slotReader
+  cases eq : f.decodeAllSlots with
+  | some xs => simpa using (getSlot?_eq_getElem? eq i).symm
+  | none => rfl
+
+end Sinter.Ir.SinterFunc

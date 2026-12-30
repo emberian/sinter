@@ -365,24 +365,37 @@ def loopHeaders (fn : SinterFunc) (blocks : Array (List SinterSlot)) : Option (L
   guard (heads.all fun h => order.all fun i => i ≤ h || pred[i]!.all (· ≥ h))
   return heads
 
-/-- Nest join labels in reverse execution order. Every body occurs once.
-    A non-final region has an extra join at its end for the next header. -/
-def emitRegions (c : Context) (blocks : Array (List SinterSlot)) (heads : List Nat) :
-    Option Code := do
-  let mut stop := blocks.size
-  let mut suffix : Code := []
-  for start in (0 :: heads.filter (· != 0)).reverse do
-    let active := (heads.filter (· ≤ start)).reverse
-    let border := if stop < blocks.size then 1 else 0
-    let mut part : Code := []
-    for i in [start:stop] do
-      let xs ← blocks[i]?
+-- Consume exactly the current region and return its unvisited suffix.
+private def emitPart (c : Context) (start stop border : Nat) (active : List Nat) :
+    List (List SinterSlot) → Nat → Code → Option (Code × List (List SinterSlot))
+  | rest, i, part => do
+    if i == stop then return (part, rest)
+    match rest with
+    | [] => none
+    | xs :: tail =>
       let body ← emitBlock c ⟨i,stop,stop-i-1+border,some active⟩ xs
-      part := if i == start then body else .block none part :: body
-    let region := if stop < blocks.size then WasmInstr.block none part :: suffix else part
-    suffix := if heads.contains start then [.loop none region] else region
-    stop := start
-  return suffix
+      emitPart c start stop border active tail (i+1)
+        (if i == start then body else .block none part :: body)
+
+/-- Headers from loopHeaders are in increasing order. Consume blocks once
+    in that order, sharing the active label stack. Nest the joins on return. -/
+def emitRegions (c : Context) (blocks : Array (List SinterSlot)) (heads : List Nat) :
+    Option Code :=
+  match heads with
+  | 0 :: hs => go hs blocks.toList 0 [0]
+  | hs => go hs blocks.toList 0 []
+where
+  go : List Nat → List (List SinterSlot) → Nat → List Nat → Option Code
+    | hs, rest, start, active => do
+      let stop := hs.head?.getD blocks.size
+      let border := if stop < blocks.size then 1 else 0
+      let (part, tail) ← emitPart c start stop border active rest start []
+      let region ← match hs with
+        | [] => pure part
+        | h :: more => do
+          let suffix ← go more tail h (h :: active)
+          pure (if stop < blocks.size then WasmInstr.block none part :: suffix else part)
+      return if active.isEmpty then region else [.loop none region]
 
 def scratch (fn : SinterFunc) : List WasmTy :=
   let width := fn.blocks.toList.foldl (fun n b => max n b.paramsCnt.toNat) 0
@@ -478,14 +491,22 @@ theorem swap_wf : checkModuleWf swapLoop = true := rfl
 
 theorem swap_valid : (swapOutput.map validateWasmModule) = some true := by decide +kernel
 
+/-- Region borders add a join, even when all three bodies emit no code.
+    Running out of blocks before the next header must fail. -/
+theorem tooth_region_borders :
+    let c : Context := ⟨swapLoop.funcs[0]!, ⟨[],none⟩, #[], none⟩
+    let bs : Array (List SinterSlot) := #[[],[],[]]
+    (match emitRegions c bs [0,1,2] with
+     | some [.loop none [.block none [], .loop none [.block none [], .loop none []]]] => true
+     | _ => false) &&
+    (emitRegions c bs [4]).isNone &&
+    (emitRegions c #[] []).any List.isEmpty &&
+    (emitRegions c (Array.replicate 24 []) (List.range 24)).isSome := by decide +kernel
+
 /-- A sequential swap destroys the first input before reading it. -/
 theorem tooth_sequential_swap (wm : WasmModule) (s : WasmStore) :
     evalWasmInstrs wm (evalWasmCallAux wm 0 0) 4 none [] [⟨11,0⟩,⟨22,0⟩] s
       (copies [(1,0),(0,1)]) = some (.normal [] [⟨22,0⟩,⟨22,0⟩] s) := rfl
-
-#trjitt_verify_axioms swap_wf
-#trjitt_verify_axioms swap_valid
-#trjitt_verify_axioms tooth_sequential_swap
 
 def resultWord : Option StepOutcome → Option UInt64
   | some (.returned v ..) => some v
@@ -507,9 +528,6 @@ theorem staged_swap (wm : WasmModule) (s : WasmStore) (a b t u : WasmVal)
     evalWasmInstrs wm (evalWasmCallAux wm 0 0) 8 none stack (a::b::t::u::rest) s
       (copies [(1,2),(0,3)] ++ copies [(2,0),(3,1)]) =
     some (.normal stack (b::a::b::a::rest) s) := rfl
-
-#trjitt_verify_axioms staged_swap
-#trjitt_verify_axioms swap_simulates
 
 /-- Load a vector, update its lanes, and forward the result through
     a normal call and a tail call. The second function consumes both halves. -/
@@ -548,10 +566,6 @@ theorem vector_simulates :
     let expected := some (1060, ((sampleArena0.writeMasked128 0 0 20 40).bytes.data.toList))
     wordAndMemory (evalModule 32 vectorModule [0] #[sampleArena0]) = expected ∧
     wasmAndMemory vectorOutput [0] sampleArena0 = expected := by decide +kernel
-
-#trjitt_verify_axioms vector_wf
-#trjitt_verify_axioms vector_valid
-#trjitt_verify_axioms vector_simulates
 
 /-! ## Linking typed bodies
 
@@ -638,8 +652,6 @@ theorem emitWasmModule_valid (m : SinterModule) (ex : List (String × Nat)) (wm 
         exact (ok.2 e he).2
       · contradiction
 
-#trjitt_verify_axioms emitWasmModule_valid
-
 /-- A true two-entry SCC. Either of blocks 1 and 2 can be the first
     visited. A counter descends around the cycle. -/
 def twoEntry : SinterModule :=
@@ -662,9 +674,6 @@ theorem twoEntry_simulates :
     resultWord (evalModule 32 twoEntry [3,1] #[]) = some 1 ∧
     wasmWord twoEntryOutput 64 [3,1] ⟨[],[],sampleArena0⟩ = some 1 := by decide +kernel
 
-#trjitt_verify_axioms twoEntry_valid
-#trjitt_verify_axioms twoEntry_simulates
-
 /-- A bounds check from the frontend must trap before the first byte of
     the store. The backend maps explicit trap codes to unreachable. -/
 theorem tooth_oob_store :
@@ -683,7 +692,6 @@ theorem tooth_oob_store :
             a[0]!.bytes.data.toList == mem.bytes.data.toList &&
             s.mem.bytes.data.toList == mem.bytes.data.toList
           | _,_ => false) = true := by decide +kernel
-#trjitt_verify_axioms tooth_oob_store
 
 def binaryModule (op : AluOp) : SinterModule :=
   let fn := SinterFunc.ofSlots "binary" 2 .i64 #[.i64,.i64,.tok,.i64]
@@ -735,7 +743,3 @@ theorem emitWasmModule_simulates (op : AluOp) (x y : UInt64) (s : WasmStore)
   rw [binary_eval]
   simp only [List.mem_cons,List.not_mem_nil,or_false] at h
   rcases h with (rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl) <;> rfl
-
-#trjitt_verify_axioms binary_valid
-#trjitt_verify_axioms binary_eval
-#trjitt_verify_axioms emitWasmModule_simulates

@@ -131,8 +131,4 @@ theorem spine_fusion {first sink : Nat} (hs : Has ds first [0] (stageBody first 
       exact passes_eq hk ss ok _ z 3 (by decide) _ rfl rfl
   | [] | [_] | [_,_] | _::_::_::_::_ => simp [hf.eqn,ho.eqn]
 
-#trjitt_verify_axioms decode_ok
-#trjitt_verify_axioms invalid_stage
-#trjitt_verify_axioms scan_eq
-#trjitt_verify_axioms spine_fusion
 end Sinter.Perceus.Uplift

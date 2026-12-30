@@ -1,4 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Arm.Exec
+import ZellicX86.Spec.Decode.Decode
 import Sinter.Elab.Rules
 import Sinter.Elab.ScheduleCore
 import Sinter.Frontend.Dictionary
@@ -40,25 +42,7 @@ def eraseEntry (env : KEnv) (entry : KName)
   let view := { index with prepareBody := prepare, reduceApp? := Dictionary.reduce? index }
   act.run { env := view, csimpMap }
 
--- The existing SSA codec is backed by Trjitt's byte primitives. Load their
--- Lake facets once for the editor as well as for command-line elaboration.
-initialize readerLoaded : IO.Ref Bool ← IO.mkRef false
-
-private def ensureReader : IO Unit := do
-  if ← readerLoaded.get then return
-  let ext := if System.Platform.isOSX then "dylib" else "so"
-  for dir in ← searchPathRef.get do
-    let slab := dir / s!"trjitt_Trjitt_FastByteSlab.{ext}"
-    let bounds := dir / s!"trjitt_Trjitt_ByteBounds.{ext}"
-    if (← slab.pathExists) && (← bounds.pathExists) then
-      loadDynlib (← IO.FS.realPath slab)
-      loadDynlib (← IO.FS.realPath bounds)
-      readerLoaded.set true
-      return
-  throw (IO.userError "Build the editor's byte primitives with lake build +Trjitt.ByteBounds:dynlib")
-
 def reflectInput (id : Ident) : CommandElabM Input := do
-  ensureReader
   let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
   let env ← getEnv
   let t ← IO.monoNanosNow

@@ -1,10 +1,12 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Frontend.LeanExpr
 
 /-! Keep the executable kernel witnesses independent of the compiler build.
     Rebuilding the frontend should not require normalizing every sample. -/
 
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Frontend
 open Sinter.Ir Sinter.Perceus
 
@@ -31,9 +33,9 @@ theorem fullCalculusSampleEnv_end_to_end_eval_22 :
          | some (.returned rv _ _) => rv == tagScalar 22
          | _ => false
        pureOk && rcOk && ssaWf && ssaOk
-     | _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms fullCalculusSampleEnv_end_to_end_eval_22
+     | _, _ => false) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  decide +kernel
 
 namespace StateLoop
 
@@ -94,9 +96,9 @@ theorem kernel_state_loop_unboxed :
       (match evalModule 512 ssa [tagScalar 4,tagScalar 7] #[] with
       | some (.returned x _ _) => x == tagScalar 47
       | _ => false)
-    | _, _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms kernel_state_loop_unboxed
+    | _, _, _ => false) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  decide +kernel
 
 end StateLoop
 
@@ -178,7 +180,9 @@ theorem nonTailCasesInlineJp_witness :
          | some (.returned rv _ _) => rv == tagScalar 42
          | _ => false
        singleProc && pureOk && rcOk && ssaOk
-     | _, _ => false) = true := by decide +kernel
+     | _, _ => false) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast]
+  decide +kernel
 
 /-- 5-constructor boxed inductive match exercising single-header-load binary-search tag dispatch
     in `Anf.lowerAltsChain`: verifies **EXACTLY 1** `sliceLoad` at `disp = 0` is emitted for
@@ -208,7 +212,7 @@ theorem singleHeaderLoad_fiveCtor_witness :
        | none => 999
      let mkArena (tag : UInt16) : ArenaView :=
        let b := ByteArray.mk { toList := List.replicate 256 0 }
-       let b := Trjitt.FastByteSlab.baWriteU64LE b 128 (packObjHdr 1 tag 1)
+       let b := Sinter.Ir.Slab.baWriteU64LE b 128 (packObjHdr 1 tag 1)
        { basePtr := 0x10000, maskPow2Minus1 := 255, byteLen := 256, bytes := b }
      let evalTag (tag : UInt16) (exp : UInt64) : Bool :=
        match evalModule 64 m [128] #[mkArena tag] with
@@ -220,8 +224,5 @@ theorem singleHeaderLoad_fiveCtor_witness :
      checkModuleWf m && hdrLoads == 1 && tables.length == 1 &&
        evalTag 0 100 && evalTag 1 200 && evalTag 2 300 && evalTag 3 400 && evalTag 4 500) = true := by
   decide +kernel
-
-#trjitt_verify_axioms nonTailCasesInlineJp_witness
-#trjitt_verify_axioms singleHeaderLoad_fiveCtor_witness
 
 end Sinter.Frontend

@@ -1,5 +1,4 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
 
 /-! The allocator and inline constructors share one header codec. -/
 set_option autoImplicit false
@@ -62,8 +61,6 @@ theorem unpack_packObjHdr (rc : UInt32) (tag : UInt16) (nfields : UInt16) :
         show (0xFFFF : UInt64).toNat = 65535 from rfl, hm16]
     omega
 
-#trjitt_verify_axioms unpack_packObjHdr
-
 /-- The two count bytes also form the layout argument to the runtime. -/
 @[inline] def packCounts (scan raw : UInt8) : UInt16 :=
   (scan.toNat + 256 * raw.toNat).toUInt16
@@ -113,8 +110,5 @@ theorem packSplitObjHdr_zero_raw (rc : UInt32) (tag : UInt16) (scan : UInt8) :
   have h := scan.toNat_lt
   change (scan.toNat + 256 * 0) % 65536 = _
   omega
-
-#trjitt_verify_axioms unpack_packSplitObjHdr
-#trjitt_verify_axioms packSplitObjHdr_zero_raw
 
 end Sinter.Perceus

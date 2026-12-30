@@ -159,13 +159,11 @@ theorem transpose_context {x y : F} (h : x ≠ y) (p s : List F) :
   change auth (p ++ ([x] ++ [y]) ++ s) ≠ auth (p ++ ([y] ++ [x]) ++ s)
   simp only [auth_append, auth_one]
   exact fun e => transpose_ne h (cancel_context p s e)
-#trjitt_verify_axioms transpose_context
 
 theorem bit_flip_bits {x y : F} (h : x ≠ y) (p s : List Bool) :
     authBits x y (p ++ [false] ++ s) ≠ authBits x y (p ++ [true] ++ s) := by
   simp only [authBits, List.map_append, List.map_cons, List.map_nil]
   exact bit_flip h _ _
-#trjitt_verify_axioms bit_flip_bits
 
 /-- An actual bit-packed trace can be streamed bytewise in low-bit-first order. -/
 def byteBits (b : UInt8) := (List.range 8).map b.toBitVec.getLsbD
@@ -173,7 +171,6 @@ def authBytes (x y : F) (bs : List UInt8) := authBits x y (bs.flatMap byteBits)
 theorem authBytes_append (x y : F) (u v : List UInt8) :
     authBytes x y (u ++ v) = authBytes x y u * authBytes x y v := by
   simp only [authBytes, List.flatMap_append, authBits_append]
-#trjitt_verify_axioms authBytes_append
 
 inductive Node where
   | symbol (k : F)
@@ -216,37 +213,4 @@ theorem shared_node (x : F) :
 /-- #tooth Forward edges and cycles have no value. -/
 theorem bad_edge (x : F) : dagAuth [.symbol x, .cat 0 1] = none := rfl
 
-#trjitt_verify_axioms mul_zero
-#trjitt_verify_axioms zero_mul
-#trjitt_verify_axioms one_mul
-#trjitt_verify_axioms left_comm
-#trjitt_verify_axioms xor_left
-#trjitt_verify_axioms xor2
-#trjitt_verify_axioms mm_eq
-#trjitt_verify_axioms det_M
-#trjitt_verify_axioms det_M_b
-#trjitt_verify_axioms det_I
-#trjitt_verify_axioms det_mul
-#trjitt_verify_axioms mm_assoc
-#trjitt_verify_axioms mm_I
-#trjitt_verify_axioms I_mm
-#trjitt_verify_axioms mm_inv
-#trjitt_verify_axioms inv_mm
-#trjitt_verify_axioms advance_eq
-#trjitt_verify_axioms fold_auth
-#trjitt_verify_axioms auth_nil
-#trjitt_verify_axioms auth_one
-#trjitt_verify_axioms auth_append
-#trjitt_verify_axioms det_auth
-#trjitt_verify_axioms authBits_append
-#trjitt_verify_axioms hot_splice
-#trjitt_verify_axioms hot_splice_whole
-#trjitt_verify_axioms cancel_context
-#trjitt_verify_axioms bit_flip
-#trjitt_verify_axioms transpose_ne
-#trjitt_verify_axioms suffix_only_false
-#trjitt_verify_axioms runDag_map
-#trjitt_verify_axioms dagAuth_eq
-#trjitt_verify_axioms shared_node
-#trjitt_verify_axioms bad_edge
 end Sinter.Splice

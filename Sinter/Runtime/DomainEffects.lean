@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Trjitt.AxiomGate
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
 import Sinter.Perceus.Anf
@@ -348,9 +347,6 @@ theorem tooth_incompatible_signature_refused :
     typedDispatch .f64 .f32 (some ⟨sampleUser, .i64, .f32⟩) = .error .noHandler ∧
     typedDispatch .f64 .f32 (some ⟨sampleUser, .f64, .v128⟩) = .error .noHandler := ⟨rfl, rfl⟩
 
-#trjitt_verify_axioms sample_typed_dispatch
-#trjitt_verify_axioms tooth_incompatible_signature_refused
-
 theorem sampleNested_eval : sampleNested = .ok (11, 9, 9, 9) := rfl
 
 /-- #tooth. A prompt for a different tag cannot capture the segment. -/
@@ -361,10 +357,6 @@ theorem tooth_wrong_handler_refused :
 theorem tooth_bad_destination_refused :
     performEffect #[] { sampleFiber 1 sampleUser with top.dst := 3 } sampleUser 1 =
       .error .badDestination := rfl
-
-#trjitt_verify_axioms sampleNested_eval
-#trjitt_verify_axioms tooth_wrong_handler_refused
-#trjitt_verify_axioms tooth_bad_destination_refused
 
 theorem sampleBranches_eval : sampleBranches = .ok (99, 10, 33, 44) := rfl
 
@@ -394,12 +386,6 @@ theorem tooth_cloned_parent_refused :
       let (s, d) ← sampleCapture
       let (t, _, _) ← cloneMultiShotCow samplePool s d.key
       resumeOneShot t d.key 0) = .error .alreadyConsumed := rfl
-
-#trjitt_verify_axioms sampleBranches_eval
-#trjitt_verify_axioms tooth_double_resume_oneshot_refused
-#trjitt_verify_axioms tooth_shallow_reentry_refused
-#trjitt_verify_axioms tooth_wrong_generation_refused
-#trjitt_verify_axioms tooth_cloned_parent_refused
 
 def Spent (s : ContStore) (k : ContHandle) : Prop :=
   s[k.contId]? = some ⟨k.gen, none⟩
@@ -532,8 +518,6 @@ theorem writeLocal_sound {t u : ContStore} {a b : ContHandle} {c : Capture}
     rw [ite_eq_right (fun neq => neq rfl)]
     exact ⟨_, rfl, by simp [FiberFrame.read, FiberFrame.write]⟩
 
-#trjitt_verify_axioms writeLocal_sound
-
 /-- The original is dead, both indices are fresh and distinct, and a successful
 write to the first changes its readback while preserving the entire second capture. -/
 theorem cloneMultiShotCow_isolation_sound {p : DomainPool} {s t : ContStore} {k a b : ContHandle}
@@ -565,14 +549,6 @@ theorem cloneMultiShotCow_isolation_sound {p : DomainPool} {s t : ContStore} {k 
   refine ⟨(spent.push _).push _, rfl, rfl, by simp, c, live, ha, hb, ?_⟩
   intro r v u
   exact writeLocal_sound ha hb (by simp) r v
-
-#trjitt_verify_axioms readCont_live
-#trjitt_verify_axioms Spent.refused
-#trjitt_verify_axioms Spent.push
-#trjitt_verify_axioms Spent.edit
-#trjitt_verify_axioms Spent.persistent
-#trjitt_verify_axioms resumeOneShot_linearity_sound
-#trjitt_verify_axioms cloneMultiShotCow_isolation_sound
 
 /-! ## Ownership and local scheduling -/
 
@@ -790,11 +766,6 @@ theorem tooth_clone_saved_caller_refused :
       let (s, d) ← performEffect #[] f sampleUser 0
       cloneMultiShotCow p s d.key) = .error .mutableCapture := rfl
 
-#trjitt_verify_axioms tooth_clone_saved_caller_refused
-#trjitt_verify_axioms cloneMultiShotCow_excludes_mutable
-#trjitt_verify_axioms tooth_clone_mutable_refused
-#trjitt_verify_axioms tooth_clone_delta_refused
-
 def sampleTransfer := domainRun samplePool [.alloc 0, .send 0 1 128]
 
 def sampleDomainOps : List DomainOp :=
@@ -854,17 +825,6 @@ theorem tooth_bump_overflow_refused :
 theorem tooth_drop_budget_enforced :
     domainRun samplePool [.alloc 0, .alloc 0, .drop 0 128, .drain 0 0, .drop 0 136] =
       .error .full := rfl
-
-#trjitt_verify_axioms tooth_channel_full_refused
-#trjitt_verify_axioms tooth_duplicate_send_refused
-#trjitt_verify_axioms tooth_bump_overflow_refused
-#trjitt_verify_axioms tooth_drop_budget_enforced
-#trjitt_verify_axioms sampleDomainOps_eval
-#trjitt_verify_axioms tooth_use_after_linear_send_refused
-#trjitt_verify_axioms tooth_inflight_borrow_refused
-#trjitt_verify_axioms tooth_mutate_frozen_shared_handle_refused
-#trjitt_verify_axioms tooth_replayed_recv_refused
-#trjitt_verify_axioms tooth_drop_overflow_refused
 
 namespace ArenaLedger
 
@@ -982,12 +942,6 @@ theorem Safe.drain {l : ArenaLedger} (safe : l.Safe) (d n : Nat) :
     (l.drain d n).Safe :=
   safe.shrink _ _ (List.drop_sublist _ _)
 
-#trjitt_verify_axioms Safe.shrink
-#trjitt_verify_axioms Safe.insert
-#trjitt_verify_axioms Safe.move
-#trjitt_verify_axioms Safe.allocate
-#trjitt_verify_axioms Safe.drain
-
 end ArenaLedger
 
 def DisjointOwned (p : DomainPool) : Prop :=
@@ -1066,13 +1020,6 @@ theorem local_work_isolated {p q : DomainPool} {i j budget : Nat} (ne : j ≠ i)
     rw [← Except.ok.inj drain]
     simp [DomainPool.domain, ArenaLedger.drain, ArenaLedger.put, ne]
 
-#trjitt_verify_axioms ledger_disjoint_owned
-#trjitt_verify_axioms domainInit_safe
-#trjitt_verify_axioms domainStep_safe
-#trjitt_verify_axioms domainStep_preserves_disjoint_owned
-#trjitt_verify_axioms domainRun_preserves_disjoint_owned
-#trjitt_verify_axioms local_work_isolated
-
 theorem domainDrain_budget {p q : DomainPool} {d n : Nat} (ok : domainDrain p d n = .ok q) :
     (p.domain d).dropQueue.length - (q.domain d).dropQueue.length =
       min n (p.domain d).dropQueue.length := by
@@ -1081,8 +1028,6 @@ theorem domainDrain_budget {p q : DomainPool} {d n : Nat} (ok : domainDrain p d 
   rw [← Except.ok.inj ok]
   simp [DomainPool.domain, ArenaLedger.drain, ArenaLedger.put]
   omega
-
-#trjitt_verify_axioms domainDrain_budget
 
 theorem ArenaLedger.move_destination {l t : ArenaLedger} {a b : Place} {h : UInt64}
     (ok : l.move a b h = .ok t) : h ∈ t.slots b := by
@@ -1138,11 +1083,6 @@ theorem domainBroadcastFrozen_read_only {p q : DomainPool} {src : Nat} {h : UInt
     exact ArenaLedger.move_destination step
   exact ⟨⟨_, by simp [readFrozen, valid, frozen], (unpack_packObjHdr 0 arrayObjTag 0).1⟩,
     by simp [borrowMutable, Nat.not_le_of_gt valid, frozen]⟩
-
-#trjitt_verify_axioms ArenaLedger.move_destination
-#trjitt_verify_axioms domainSendLinear_exclusive
-#trjitt_verify_axioms domainRecvLinear_exclusive
-#trjitt_verify_axioms domainBroadcastFrozen_read_only
 
 /-! ## Non-moving host submissions -/
 
@@ -1288,8 +1228,6 @@ theorem sampleHostRoundTrip :
 theorem tooth_invalid_bank_refused :
     IoPort.register ⟨#[], 0⟩ sampleSoa1 sampleGrant sampleArena0 = .error .invalidBank := rfl
 
-#trjitt_verify_axioms tooth_invalid_bank_refused
-
 /-- #tooth. Revoke the parent of the row's membrane. -/
 theorem tooth_revoked_membrane_refused :
     submitSysEffect { sampleRing with port := { samplePort with bank := samplePort.bank.revoke 1, bankValid := rfl } }
@@ -1354,20 +1292,6 @@ theorem tooth_completion_replay_refused :
       let (s, f) ← completeSysEffect s sub.key 8
       let (s, _) ← submitSysEffect s f sampleWrite
       completeSysEffect s sub.key 8) = .error .badCompletion := rfl
-
-#trjitt_verify_axioms tooth_wrapped_host_address_refused
-#trjitt_verify_axioms tooth_recycled_row_refused
-#trjitt_verify_axioms tooth_clone_pending_host_refused
-#trjitt_verify_axioms tooth_oversize_completion_refused
-#trjitt_verify_axioms tooth_completion_replay_refused
-#trjitt_verify_axioms sampleHostRoundTrip
-#trjitt_verify_axioms tooth_revoked_membrane_refused
-#trjitt_verify_axioms tooth_out_of_slice_length_refused
-#trjitt_verify_axioms tooth_mask_alias_refused
-#trjitt_verify_axioms tooth_missing_buffer_right_refused
-#trjitt_verify_axioms tooth_pinned_rebind_refused
-#trjitt_verify_axioms tooth_early_wakeup_refused
-#trjitt_verify_axioms tooth_stale_completion_refused
 
 def LiveIoCap (p : IoPort) (r : SysIoRequest) : Prop :=
   p.bank.wf = true ∧ r.cap.arena = p.grant.arena ∧ r.cap.row = p.grant.row ∧
@@ -1506,11 +1430,6 @@ theorem submitSysEffect_spatial_and_cap_sound {s t : SysRing} {f : Fiber} {r : S
   · intro v
     simp [resumeOneShot, resumeCore, parked]
 
-#trjitt_verify_axioms IoPort.authorize_sound
-#trjitt_verify_axioms sliceValid_sound
-#trjitt_verify_axioms performEffect_live
-#trjitt_verify_axioms submitSysEffect_spatial_and_cap_sound
-
 /-- A completion advances the FIFO exactly one slot, preserving the view
 and consuming the continuation associated with the matching descriptor. -/
 theorem completeSysEffect_sound {s t : SysRing} {k : ContHandle} {v : UInt64} {f : Fiber}
@@ -1541,8 +1460,6 @@ theorem completeSysEffect_sound {s t : SysRing} {k : ContHandle} {v : UInt64} {f
   refine ⟨rfl, rfl, rfl, ?_, ?_, sub, slot, matchesSub.1.symm, matchesSub.2⟩
   · simp [Spent, retireCont, lt]
   · simp [Capture.splice, FiberFrame.read, FiberFrame.write]
-
-#trjitt_verify_axioms completeSysEffect_sound
 
 /-! ## Header fast path
 
@@ -1628,11 +1545,6 @@ theorem tooth_kernel_stale_generation_refused :
       return (first, v.readMasked .w64 true 0 24, snaps.length, second)) =
       some (0, 0, 0, 1) := rfl
 
-#trjitt_verify_axioms domainEffectsRuntimeModule_wf
-#trjitt_verify_axioms tooth_stale_consume_token_refused
-#trjitt_verify_axioms tooth_kernel_double_resume_refused
-#trjitt_verify_axioms tooth_kernel_stale_generation_refused
-
 /-! ## Direct-style round trip across two domains -/
 
 /-- Project the register overlay back into the interpreter at a scheduling
@@ -1645,8 +1557,6 @@ def FiberFrame.restore (f : FiberFrame) (arenas : Array ArenaView) : ExecState :
 theorem restore_atObserve (s : ExecState) (id : UInt32) (dst : VReg) :
     (FiberFrame.atObserve s id dst).restore s.arenas =
       { s with pc := s.pc + 1, snaps := [⟨id, s.funcId, s.blkId, s.pc, s.regs⟩] } := rfl
-
-#trjitt_verify_axioms restore_atObserve
 
 /-- An entry point for the receiving fiber. At observation 42 the destination
 is register 1. The rest of the function adds the reply to the payload. -/
@@ -1721,9 +1631,5 @@ theorem tooth_unscheduled_park_refused :
     (do
       let f ← sampleReceiver
       parkFiber samplePool 0 f) = .error .badDomain := rfl
-
-#trjitt_verify_axioms sampleFinishModule_wf
-#trjitt_verify_axioms sampleTwoDomainEffectPingPong_eval
-#trjitt_verify_axioms tooth_unscheduled_park_refused
 
 end Sinter.Runtime

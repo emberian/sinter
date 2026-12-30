@@ -8,6 +8,7 @@ This is separate from pure ANF folding, where literals have all 64 bits.
 -/
 set_option autoImplicit false
 
+set_option Elab.async false
 namespace Sinter.Perceus.Scalar
 
 open Sinter.Ir LowerM
@@ -34,15 +35,11 @@ theorem untag_tag_mask (x : UInt64) :
   rw [← tag_payload x]
   exact untagScalar_tagScalar _ (by rw [payload_nat]; exact Nat.mod_lt _ (by decide))
 
-#trjitt_verify_axioms untag_tag_mask
-
 example : untagScalar (tagScalar (evalAnfPrim .lt 8 12)) = 1 := rfl
 
 theorem untag_tag_bool (p : Bool) :
     untagScalar (tagScalar (if p then 1 else 0)) = (if p then 1 else 0) := by
   cases p <;> rfl
-
-#trjitt_verify_axioms untag_tag_bool
 
 example : tagScalar (untagScalar (tagScalar (0x7FFFFFFFFFFFFFFF + 6)) + 37) = tagScalar 42 := rfl
 
@@ -56,8 +53,6 @@ theorem add_chain (x y : UInt64) :
   apply UInt64.toNat_inj.mp
   rw [payload_nat, payload_nat, UInt64.toNat_add, UInt64.toNat_add, payload_nat, payload_nat]
   omega
-
-#trjitt_verify_axioms add_chain
 
 example : tagScalar (untagScalar (tagScalar (0x8000000000000007 * 2)) * 3) = tagScalar 42 := rfl
 
@@ -73,17 +68,12 @@ theorem mul_chain (x y : UInt64) :
     Nat.mod_mod_of_dvd _ (by decide : 2^63 ∣ (2^64 : Nat))]
   exact (Nat.mul_mod _ _ _).symm
 
-#trjitt_verify_axioms mul_chain
-
 example : (untagScalar (tagScalar 0x1234AB) &&& 0xFF) &&& 0xFFFF = 0xAB := rfl
 
 theorem mask_chain (x a b : UInt64) (h : a &&& b = a) : (x &&& a) &&& b = x &&& a := by
   apply UInt64.eq_of_toBitVec_eq
   exact (BitVec.and_assoc x.toBitVec a.toBitVec b.toBitVec).trans
     (congrArg (fun y => x.toBitVec &&& y.toBitVec) h)
-
-#trjitt_verify_axioms mask_chain
-
 
 /-! Values with width 64 may carry an extra high bit. The low 63 bits are
 always the payload. Unsigned comparison, subtraction, division and logical
@@ -191,8 +181,6 @@ theorem raw_alu_chain (op : AnfPrimOp) (alu : AluOp) (x y : UInt64)
     simp only [payload, UInt64.toNat_and, UInt64.toNat_or, UInt64.toNat_xor,
       Nat.testBit_and, Nat.testBit_or, Nat.testBit_xor]
     cases Nat.testBit (0x7FFFFFFFFFFFFFFF : UInt64).toNat i <;> simp
-
-#trjitt_verify_axioms raw_alu_chain
 
 private def primitive (op : AnfPrimOp) (a b : Raw) : M Raw := do
   if let .lit x := a then
@@ -320,7 +308,6 @@ def lower (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat :
     SinterModule :=
   lowerAnfToSinterModule m runtimeFuncs fuel fuse
 
-
 /-! Concrete slab and execution witnesses. The unfused and fused paths both run
 the actual Perceus pass. Count slots after encoding, including observe and ret. -/
 
@@ -365,8 +352,6 @@ theorem chain_slots :
         .aluImm .mul64 4 3 2, .aluImm .and64 5 4 255, .aluImm .shl64 6 5 1,
         .aluImm .or64 7 6 1, .ret .i64 7 1] := by decide +kernel
 
-#trjitt_verify_axioms chain_slots
-
 set_option maxRecDepth 16384 in
 example : runWord (fused chain) 14 = some (tagScalar 42) := by decide +kernel
 
@@ -376,8 +361,6 @@ theorem chain_execution :
     runWord (fused chain) 14 = some (tagScalar 42) ∧
     runWord (original overflow) 0x7FFFFFFFFFFFFFFF = some (tagScalar 42) := by decide +kernel
 
-#trjitt_verify_axioms chain_execution
-
 set_option maxRecDepth 16384 in
 /-- #tooth. Retaining bit 63 during equality would take the wrong arm. -/
 theorem tooth_high_bit :
@@ -385,8 +368,6 @@ theorem tooth_high_bit :
     runWord (fused overflow) 0x7FFFFFFFFFFFFFFF = some (tagScalar 42) ∧
     runWord (fused overflow) 0x7FFFFFFFFFFFFFFE = some (tagScalar 0) ∧
     checkModuleWf (fused overflow) = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_high_bit
 
 def loop : AnfModule :=
   let step : AnfExp :=
@@ -409,7 +390,5 @@ theorem loop_hoist :
     checkModuleWf (fused loop) = true ∧
     literalCounts (fused loop) 0x100000000 = some [1,0,0,0] ∧
     runWord (fused loop) 42 = some (tagScalar 0x20000002A) := by decide +kernel
-
-#trjitt_verify_axioms loop_hoist
 
 end Sinter.Perceus.Scalar

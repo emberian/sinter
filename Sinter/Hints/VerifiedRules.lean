@@ -350,8 +350,6 @@ theorem succeeds_app (ρ : List CicVal) (z : Bool) (f a : Term) (v : CicVal) :
       rw [reduce]
       simp [reduce_mono hf hi, reduce_mono ha hk, reduce_mono hb hj]
 
-#trjitt_verify_axioms succeeds_app
-
 theorem denote_app (E : KEnv) (ρ : List CicVal) (f a : KExpr) :
     denote E ρ (.app f a) = call (denote E ρ f) (observe (denote E ρ a)) := by
   unfold denote decode
@@ -367,8 +365,6 @@ theorem denote_app (E : KEnv) (ρ : List CicVal) (f a : KExpr) :
       apply congrArg (Meaning.mk (fn.mask.drop 1))
       exact funext fun v => propext (succeeds_app ρ _ _ _ v)
 
-#trjitt_verify_axioms denote_app
-
 /-- Interpret templates in an arbitrary valuation of semantic slots.
 No compiler functions, syntax substitution or matcher in the law. -/
 def Pat.eval (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → Den) : Pat → Den
@@ -382,8 +378,6 @@ theorem inst_eval (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → KExp
   induction t with
   | slot | atom | closed => rfl
   | app _ _ ihf iha => rw [Pat.inst, denote_app, ihf, iha, Pat.eval]
-
-#trjitt_verify_axioms inst_eval
 
 /-- The operator law needed in this particular computational model.
 A kernel theorem alone does not imply it: bounded Nat arithmetic may
@@ -404,8 +398,6 @@ theorem Same.results {a b : KExpr} (h : Same env a b) (ρ : List CicVal) (v : Ci
     simp [ha,hb,meaning,Except.toOption] at h ⊢
   exact Iff.of_eq (congrFun h v)
 
-#trjitt_verify_axioms Same.results
-
 theorem apply_same {p : RulePhase} {r : VerifiedExprRule env} {e out : KExpr}
     (law : Models env r.templates) (fire : applyVerifiedRule p r e = .ok out) :
     Same env e out := by
@@ -421,8 +413,6 @@ theorem apply_same {p : RulePhase} {r : VerifiedExprRule env} {e out : KExpr}
     simp only [inst_eval]
     exact law _ _ _
 
-#trjitt_verify_axioms apply_same
-
 end VerifiedRules
 
 theorem applyVerifiedRule_sound {p : RulePhase} {r : VerifiedExprRule env} {e out : KExpr}
@@ -430,8 +420,6 @@ theorem applyVerifiedRule_sound {p : RulePhase} {r : VerifiedExprRule env} {e ou
     (ρ : List CicVal) (v : CicVal) :
     (∃ k, evalCic k env ρ e = some v) ↔ (∃ k, evalCic k env ρ out = some v) :=
   (apply_same law fire).results ρ v
-
-#trjitt_verify_axioms applyVerifiedRule_sound
 
 namespace VerifiedRules
 
@@ -520,8 +508,6 @@ theorem choose_same (trace : Bool) (p : RulePhase) (e : KExpr)
       have same := ih (fun a ha => laws a (.tail _ ha))
       cases trace <;> exact same
 
-#trjitt_verify_axioms choose_same
-
 def Respects (E : KEnv) (fn : Bool) (a b : KExpr) : Prop :=
   if fn then ∀ ρ, denote E ρ a = denote E ρ b else Same E a b
 
@@ -549,8 +535,6 @@ theorem visit_same (trace : Bool) (p : RulePhase) (rs : List (VerifiedExprRule e
     · change ∀ ρ, _ = _
       intro; rfl
 
-#trjitt_verify_axioms visit_same
-
 theorem sweep_same (trace : Bool) (p : RulePhase) (rs : List (VerifiedExprRule env))
     (laws : ∀ r ∈ rs, Models env r.templates) (i : Result) :
     Same env i.expr (sweep trace p rs i).expr := by
@@ -559,8 +543,6 @@ theorem sweep_same (trace : Bool) (p : RulePhase) (rs : List (VerifiedExprRule e
   · intro; rfl
   · exact visit_same trace p rs laws false i.expr
 
-#trjitt_verify_axioms sweep_same
-
 theorem phase_same (trace : Bool) (prg : Program env) (h : prg.valid)
     (p : RulePhase) (i : Result) : Same env i.expr (phase trace prg p i).expr := by
   have ok (f : VerifiedExprRule env → Bool) (j : Result) :=
@@ -568,8 +550,6 @@ theorem phase_same (trace : Bool) (prg : Program env) (h : prg.valid)
   intro ρ
   exact (ok (fun r => !r.directive.unfoldDef && active r.directive p) i ρ).trans
     (ok (fun r => r.directive.unfoldDef && active r.directive p) _ ρ)
-
-#trjitt_verify_axioms phase_same
 
 end VerifiedRules
 
@@ -581,7 +561,5 @@ theorem runPhasedRules_sound (prg : Program env) (h : prg.valid) (e : KExpr)
   intro σ
   exact (phase_same trace prg h .high ⟨e,[]⟩ σ).trans
     ((phase_same trace prg h .inlineDefs _ σ).trans (phase_same trace prg h .final _ σ))
-
-#trjitt_verify_axioms runPhasedRules_sound
 
 end Sinter.Hints

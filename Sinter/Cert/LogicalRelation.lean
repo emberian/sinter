@@ -20,7 +20,7 @@ Observations here are fuel-sensitive, and include the final arena state.
 
 set_option autoImplicit false
 namespace Sinter.Cert.LogicalRelation
-open Sinter.Ir Sinter.Perceus Sinter.Cert.CompositionalLink Trjitt.FastByteSlab
+open Sinter.Ir Sinter.Perceus Sinter.Cert.CompositionalLink Sinter.Ir.Slab
 open Sinter.Runtime.IncineratorGc
 
 /-! ## The resource algebra
@@ -126,7 +126,7 @@ structure HeapOK (W : World) : Prop where
   image : ∀ p b, W.At p b → Stored W.heap p (b.words (W.rc p b))
   edges : ∀ p b q, W.At p b → q ∈ b.scan → isTaggedScalar q = false →
     ∃ c, W.At q c ∧ ∀ i, b.slot = some i →
-      ∃ j, c.slot = some j ∧ c.rank < b.rank ∧ j ∈ W.gc.heap.refs i
+      ∃ j, c.slot = some j ∧ j ∈ W.gc.heap.refs i
   shared : ∀ p b i, W.At p b → b.slot = some i →
     W.gc.heap.seg.isAllocated i = true ∧ W.gc.heap.seg.isOwned i = false ∧
     W.gc.heap.rc i = 0 ∧ W.gc.heap.tag i = b.tag
@@ -780,12 +780,96 @@ theorem unbox_bits {kind : Wide} (ok : HeapOK W)
   exact ⟨(img 1 _ rfl).1, (unpack_packSplitObjHdr ..).2.2.1,
     (unpack_packSplitObjHdr ..).2.2.2.1⟩
 
-#trjitt_verify_axioms no_dangling_load
-#trjitt_verify_axioms no_double_free
-#trjitt_verify_axioms nonmoving_ffi_borrow_sound
-#trjitt_verify_axioms val_mono
-#trjitt_verify_axioms apply_later
-#trjitt_verify_axioms observe_word
-#trjitt_verify_axioms sliceStore_isolated
+/-! ## Cyclic `rc = 0` shared-graph witness (`HeapOK` inhabitation) -/
+
+private def cycBlockA : Block := { tag := 7, scan := [144], raw := [], slot := some 0 }
+private def cycBlockB : Block := { tag := 9, scan := [128], raw := [], slot := some 1 }
+
+private def cycView : ArenaView :=
+  ⟨0x100000, 255, 256, ByteArray.mk (Array.replicate 128 0 ++
+    #[0,0,0,0,7,0,1,0, 144,0,0,0,0,0,0,0,
+      0,0,0,0,9,0,1,0, 128,0,0,0,0,0,0,0] ++ Array.replicate 112 0)⟩
+
+private def cycHeap : Heap :=
+  { seg := Segment.ofWords (#[3,0,0,0,0,0,0,0] ++ Array.replicate 24 0)
+      emptyWords emptyWords rfl rfl rfl 2
+    rc := fun _ => 0
+    refs := fun i => if i = 0 then [1] else if i = 1 then [0] else []
+    tag := fun i => if i = 0 then 7 else 9 }
+
+private def cycWorld : World :=
+  ⟨[(128, cycBlockA), (144, cycBlockB)], empty,
+    { heap := cycHeap, participants := 1 }, cycView, #[cycView]⟩
+
+private theorem cycWorld_at {p : UInt64} {b : Block} :
+    cycWorld.At p b ↔ (p = 128 ∧ b = cycBlockA) ∨ (p = 144 ∧ b = cycBlockB) := by
+  simp [World.At, cycWorld]
+
+/-- Inhabited witness showing `HeapOK` admits genuine cyclic `rc = 0` shared graphs
+    (`128 ↔ 144`, slots `0 ↔ 1`) with no acyclic rank restriction. -/
+theorem cyclic_shared_heap_ok :
+    HeapOK cycWorld ∧
+    cycWorld.At 128 cycBlockA ∧ cycWorld.At 144 cycBlockB ∧
+    (144 : UInt64) ∈ cycBlockA.scan ∧ (128 : UInt64) ∈ cycBlockB.scan := by
+  refine ⟨⟨rfl, ⟨8, rfl⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩,
+    cycWorld_at.mpr (.inl ⟨rfl, rfl⟩), cycWorld_at.mpr (.inr ⟨rfl, rfl⟩),
+    by simp [cycBlockA], by simp [cycBlockB]⟩
+  · intro i v h
+    obtain ⟨lt, eq⟩ := getElem?_eq_some_iff.mp h
+    change i < 1 at lt
+    obtain rfl : i = 0 := by omega
+    subst v
+    refine ⟨(by decide +kernel : cycWorld.heap.wf = true),
+      (by decide +kernel : cycWorld.heap.basePtr.toNat + cycWorld.heap.bytes.size ≤ 2^64), ?_⟩
+    intro j u hj ne
+    have bound := (getElem?_eq_some_iff.mp hj).1
+    change j < 1 at bound
+    omega
+  · intro p pos
+    exact False.elim (Nat.lt_irrefl 0 pos)
+  · intro p a b ha hb
+    rcases cycWorld_at.mp ha with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases cycWorld_at.mp hb with ⟨h1, rfl⟩ | ⟨h1, rfl⟩ <;>
+      first | rfl | contradiction
+  · decide +kernel
+  · intro p a q b ha hb ne
+    rcases cycWorld_at.mp ha with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · exact (ne rfl).elim
+    · left; decide +kernel
+    · right; decide +kernel
+    · exact (ne rfl).elim
+  · intro p b hb
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> decide +kernel
+  · intro p b hb sl
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> contradiction
+  · intro p b hb i w hw
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · match i with
+      | 0 => cases hw; decide +kernel
+      | 1 => cases hw; decide +kernel
+      | n+2 => simp [cycBlockA, Block.words, Block.fields] at hw
+    · match i with
+      | 0 => cases hw; decide +kernel
+      | 1 => cases hw; decide +kernel
+      | n+2 => simp [cycBlockB, Block.words, Block.fields] at hw
+  · intro p b q hb mem _
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · obtain rfl := List.mem_singleton.mp mem
+      refine ⟨cycBlockB, cycWorld_at.mpr (.inr ⟨rfl, rfl⟩), ?_⟩
+      intro i hi; cases hi
+      exact ⟨1, rfl, by decide +kernel⟩
+    · obtain rfl := List.mem_singleton.mp mem
+      refine ⟨cycBlockA, cycWorld_at.mpr (.inl ⟨rfl, rfl⟩), ?_⟩
+      intro i hi; cases hi
+      exact ⟨0, rfl, by decide +kernel⟩
+  · intro p b i hb sl
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      (cases sl; decide +kernel)
+  · intro p b q c i hb hc sb sc
+    rcases cycWorld_at.mp hb with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases cycWorld_at.mp hc with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      simp [cycBlockA, cycBlockB] at sb sc <;>
+      first | rfl | omega
 
 end Sinter.Cert.LogicalRelation

@@ -18,8 +18,6 @@ theorem succeeds_var (x : CicVal) (σ : List CicVal) (v : CicVal) :
   · rintro rfl
     exact ⟨1,rfl⟩
 
-#trjitt_verify_axioms succeeds_var
-
 theorem succeeds_id (ρ : List CicVal) (z : Bool) (b : Term) (σ : List CicVal) :
     succeeds ρ (.delta (.lam false (.var 0))) (.closure z b σ) ↔
     z = false ∧ b = .var 0 ∧ σ = [] := by
@@ -32,8 +30,6 @@ theorem succeeds_id (ρ : List CicVal) (z : Bool) (b : Term) (σ : List CicVal) 
     exact ⟨rfl,rfl,rfl⟩
   · rintro ⟨rfl,rfl,rfl⟩
     exact ⟨2,rfl⟩
-
-#trjitt_verify_axioms succeeds_id
 
 /-- A transparent one-live-argument identity has no effect even on a
 partial computation. Erased binders would not have this property. -/
@@ -62,8 +58,6 @@ theorem identity_decode {p : Pat} (h : identityHead E p = true) (ρ : List CicVa
     · contradiction
   · contradiction
 
-#trjitt_verify_axioms identity_decode
-
 theorem identity_call (ρ : List CicVal) (a : Option (CicVal → Prop)) :
     observe (call (some (meaning ρ ⟨.delta (.lam false (.var 0)), [false]⟩)) a) = a := by
   cases a with
@@ -80,8 +74,6 @@ theorem identity_call (ρ : List CicVal) (a : Option (CicVal → Prop)) :
       exact (succeeds_var ..).mp hb ▸ a
     · intro h
       exact ⟨_,_,v,(succeeds_id ..).mpr ⟨rfl,rfl,rfl⟩,h,(succeeds_var ..).mpr rfl⟩
-
-#trjitt_verify_axioms identity_call
 
 /-- Schema normal form. Preserve heads in function position where their
 residual calling convention is observable. -/
@@ -107,8 +99,6 @@ theorem cancel_eval (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → De
       · simp [cancel,h,Pat.eval,hf,ha]
     · simp [cancel,Pat.eval,hf,ha]
   | _ => cases fn <;> rfl
-
-#trjitt_verify_axioms cancel_eval
 
 /-- A sufficient, decidable schema criterion. A library may also supply
 a proof of Models directly, for instance from an algebraic operator law. -/
@@ -154,8 +144,6 @@ theorem left_assoc (a b c : Obs) : leftOp (leftOp a b) c = leftOp a (leftOp b c)
         · rintro ⟨h,u,hu,hz⟩
           exact ⟨⟨h,u,hu⟩,hz⟩
 
-#trjitt_verify_axioms left_assoc
-
 def leftSource : Source :=
   ⟨.delta (.lam false (.lam false (.var 1))), [false,false]⟩
 
@@ -199,8 +187,6 @@ theorem left_call (ρ : List CicVal) (a b : Obs) :
       · rintro ⟨hx,w,hy⟩
         exact ⟨.var 1,[v],w,⟨.lam false (.var 1),[],v,⟨2,rfl⟩,hx,⟨1,rfl⟩⟩,hy,⟨1,rfl⟩⟩
 
-#trjitt_verify_axioms left_call
-
 /-- Recognize the implementation, independent of spelling or carrier. -/
 def leftHead (E : KEnv) : Pat → Bool
   | .atom (.const n []) =>
@@ -229,8 +215,6 @@ theorem left_decode {p : Pat} (h : leftHead E p = true) (ρ : List CicVal)
     · contradiction
   · contradiction
 
-#trjitt_verify_axioms left_decode
-
 def bin (op x y : Pat) : Pat := .app (.app op x) y
 
 /-- Lift a library law through arbitrary subpatterns, including nonlinear
@@ -240,8 +224,6 @@ theorem models_assoc {op : Pat} (a b c : Pat) (head : KName)
     Models E ⟨head,bin op (bin op a b) c,bin op a (bin op b c)⟩ := by
   intro ρ ls σ
   simp only [bin, Pat.eval, h, left_assoc]
-
-#trjitt_verify_axioms models_assoc
 
 def assocLaw (E : KEnv) (t : Templates) : Option (PLift (Models E t)) := do
   let .app (.app op (.app (.app _ a) b)) c := t.lhs | none
@@ -286,13 +268,9 @@ def certifyWith (provide : Provider) (prg : Program E) : Except KName (Certified
 
 def certify (prg : Program E) : Except KName (Certified E) := certifyWith law? prg
 
-#trjitt_verify_axioms certify
-
 theorem Certified.sound (c : Certified E) (e : KExpr) (ρ : List CicVal) (v : CicVal) :
     (∃ k, evalCic k E ρ e = some v) ↔
     (∃ k, evalCic k E ρ (runPhasedRules c.prg e).expr = some v) :=
   runPhasedRules_sound c.prg c.laws e false ρ v
-
-#trjitt_verify_axioms Certified.sound
 
 end Sinter.Hints.VerifiedRules

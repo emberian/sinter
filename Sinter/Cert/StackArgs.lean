@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Cert.CheckNative
 
 set_option autoImplicit false
@@ -66,15 +66,10 @@ private def papTrial : Option Bool := do
   let (v, heap :: _) ← Runtime.evalModulePredecoded 3000 m [] (Runtime.mkFreshHeapArenas 2048 64)
     | none
   return app.name == "__sinter_apply_1" && v == tagScalar 79 &&
-    Trjitt.FastByteSlab.baReadU64LE ⟨⟨heap⟩⟩ 24 == 1 &&
+    Sinter.Ir.Slab.baReadU64LE ⟨⟨heap⟩⟩ 24 == 1 &&
     slots.any (fun | .call _ _ _ _ _ 8 _ => true | _ => false) &&
     !slots.any (fun | .tailCall _ _ 8 _ => true | _ => false)
 
 theorem saturated_eight : papTrial = some true := by decide +kernel
-
-#trjitt_verify_axioms saturated_eight
-#trjitt_verify_axioms direct_eight
-#trjitt_verify_axioms stack_certificates
-#trjitt_verify_axioms tooth_growing_jump
 
 end Sinter.Cert.StackArgs

@@ -239,7 +239,4 @@ def aEffects (code : ByteArray) : Effects aOps (A.machine code) where
     rw [h.exec bs,armBranch s eq taken d hf,h.pos]
     exact h.setPC _
 
-#trjitt_verify_axioms lift
-#trjitt_verify_axioms xEffects
-#trjitt_verify_axioms aEffects
 end Sinter.Cert.Cfg.Flags

@@ -11,7 +11,7 @@ End-to-end machine-checked SPIR-V 1.6 (`vulkan1.3`) proofs in `LeanSpv` (`0 sorr
 compositor:
 
 1. **`SinterTileBinScan` (`shaders/sinter_tile_bin_scan.spv`)**:
-   4-Wave32 (`local_size_x = 128`) hierarchical tile-binning prefix scan using `subgroupExclusiveAdd`,
+   four-subgroup (`local_size_x = 128`) hierarchical tile-binning prefix scan using `subgroupExclusiveAdd`,
    workgroup shared `spine[4]`, `controlBarrier`, `subgroupAdd`, and saturating command-buffer write cap.
    Proved: `CompilesTo` (`validateVulkanComplete = .ok`), UB-free under all `SIMT-Step` policies,
    `VulkanRaceFree ex ∧ ¬ HasDataRace ex` in the Vulkan memory model, `inhabited`, and functionally equal
@@ -92,7 +92,7 @@ macro "wp_sel" v:term:max : tactic =>
   `(tactic| refine wp_select_u32 (w := $v) rfl hb rfl rfl rfl rfl rfl rfl ?_)
 
 /-! ============================================================================
-    ## Part 1: 4-Wave32 Prefix-Scan Tile Binning (`shaders/sinter_tile_bin_scan.spv`)
+    ## Part 1: four-subgroup Prefix-Scan Tile Binning (`shaders/sinter_tile_bin_scan.spv`)
     ============================================================================ -/
 
 namespace SinterTileBinScan
@@ -900,7 +900,7 @@ theorem sampleReady :
   output := by simp [sampleOutInit]
   numbers := by decide
 
-/-- Inhabited 1-workgroup Wave32 witness proving both existence of a consistent Vulkan execution AND
+/-- Inhabited 1-workgroup 32-lane subgroup witness proving both existence of a consistent Vulkan execution AND
     exact readback of:
     - pixel `0` (`(0, 0)` in trusted chrome `y = 0 < 2`): `0xFF112233` (adversarial red rect rejected!),
     - pixel `33` (`(1, 2)` in vat canvas `y = 2 ≥ 2`): `0xFFFFFFFF` (composited glyph pixel!). -/
@@ -1160,7 +1160,7 @@ theorem tooth_wordMap :
   lane i hi := ⟨79, tooth_lane_wp hi⟩
 
 /-- **`#tooth` Theorem — Unclipped Mutated Shader Violates Trusted System Chrome Integrity**:
-    On an inhabited 1-workgroup Wave32 dispatch with `chromeHeight = 2` and `chromeBannerRgba = 0xFF112233`,
+    On an inhabited 1-workgroup 32-lane subgroup dispatch with `chromeHeight = 2` and `chromeBannerRgba = 0xFF112233`,
     the mutated unclipped shader `sinter_tile_fine_raster_unclipped_tooth.spv` allows untrusted vat command
     `solidRect (0, 0, 8, 8, 0xFF0000FF)` to overwrite pixel `i = 0` (`py = 0 < 2`) inside the reserved
     trusted system-chrome band (`R.out (outAt 0) = word 0xFF0000FF#32 ≠ word (0xFF112233#32 ||| 0xFF000000#32)`). -/

@@ -12,9 +12,6 @@ variable {α : Type} [DecidableEq α]
 
 namespace X86
 
-def bytes (ρ : α → V) (p : List (Instr α)) :=
-  p.flatMap fun i => encode i.op (ρ i.dst) (ρ i.src)
-
 def steps (prof : Profile) : Nat → State → Req (Option State)
   | 0, s => .pure (some s)
   | n+1, s => do
@@ -79,9 +76,6 @@ end X86
 
 namespace A64
 
-def le (w : Word) : List Byte :=
-  [w.extractLsb' 0 8, w.extractLsb' 8 8, w.extractLsb' 16 8, w.extractLsb' 24 8]
-
 def words : List Byte → List Word
   | a::b::c::d::rest => (d ++ c ++ b ++ a) :: words rest
   | _ => []
@@ -92,9 +86,6 @@ theorem words_le (w : Word) (bs : List Byte) : words (le w ++ bs) = w :: words b
       BitVec.extractLsb'_append_extractLsb'_eq_extractLsb' (by decide),
       BitVec.extractLsb'_append_extractLsb'_eq_extractLsb' (by decide)]
   rw [BitVec.extractLsb'_eq_self]
-
-def bytes (ρ : α → V) (p : List (Instr α)) :=
-  p.flatMap fun i => le (encode i.op (ρ i.dst) (ρ i.src))
 
 def view (ρ : α → V) (s : ArmState) (i : α) := read_sfp 128 (ρ i) s
 
@@ -153,11 +144,4 @@ theorem run_sound (ρ : α → V) (inj : ∀ i j, ρ i = ρ j → i = j)
       rw [fr j (fun k hk => hj k (List.mem_cons_of_mem _ hk)), read_put, ite_eq_right (hj i (by simp))]
 
 end A64
-#trjitt_verify_axioms X86.index
-#trjitt_verify_axioms X86.read_put
-#trjitt_verify_axioms X86.run_sound
-#trjitt_verify_axioms A64.words_le
-#trjitt_verify_axioms A64.read_put
-#trjitt_verify_axioms A64.pc_put
-#trjitt_verify_axioms A64.run_sound
 end Sinter.Splice

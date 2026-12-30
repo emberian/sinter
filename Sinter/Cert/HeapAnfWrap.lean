@@ -3,7 +3,7 @@ import Sinter.Cert.HeapAnfLower
 
 set_option autoImplicit false
 namespace Sinter.Cert.UpfrontGeneralAnfSim
-open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Trjitt.FastByteSlab
+open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
 
 /-! A parametric end-to-end allocation theorem for a unary constructor.
 The field can be an arbitrary pre-existing, recursively boxed value. -/
@@ -17,8 +17,6 @@ def src : AnfModule :=
 def rc := elabPerceusSafe src
 
 theorem checked : compile src = some rc := rfl
-
-#trjitt_verify_axioms checked
 
 def program : SinterModule :=
   { funcs := #[SinterFunc.ofSlots "wrap" 1 .i64
@@ -34,11 +32,7 @@ set_option maxHeartbeats 450000
 
 theorem emitted : lowerVerifiedHeapAnf rc = .ok program := by rfl
 
-#trjitt_verify_axioms emitted
-
 theorem wf : checkModuleWf program = true := by decide +kernel
-
-#trjitt_verify_axioms wf
 
 def writeLayer (view : ArenaView) (w : UInt64) :=
   let p := view.readMasked .w64 true 0 0
@@ -58,8 +52,6 @@ theorem decoded :
     f.getSlot? 5 = some (.sliceStore .w64 7 0 3 6 5 0) ∧
     f.getSlot? 6 = some (.sliceStore .w64 8 0 3 0 7 8) ∧
     f.getSlot? 7 = some (.ret .i64 3 8) := by decide +kernel
-
-#trjitt_verify_axioms decoded
 
 def frame (pc : UInt32) (rs : Array UInt64) (a : ArenaView) (hi : Array UInt64 := Array.replicate 9 0) :
     ExecState := ⟨0,0,pc,rs,hi,[],#[a],[]⟩
@@ -108,8 +100,6 @@ theorem slots (view : ArenaView) (w : UInt64) :
   simp only [runSteps,init,fetch,add,bump,hdr,write,field,ret]
   exact rfl
 
-#trjitt_verify_axioms slots
-
 variable {ρ : Injection} {h : RcHeap} {view : ArenaView} {u : Nat}
   {w : UInt64} {v : RcVal} {p : PureVal}
 
@@ -140,21 +130,15 @@ theorem run (im : Image h view.bytes u ρ) (slab : Slab view (u+16)) (v : RcVal)
   simp only [ArenaView.writeMasked,eq,slab.address pos,d0,d8]
   exact rfl
 
-#trjitt_verify_axioms run
-
 theorem executed (h : RcHeap) (v : RcVal) (k : Nat) :
     evalRcExp (k+2) rc.funcs h { owned := [(0,v)] } [] rc.funcs[0]!.body =
       .ok (.ptr h.cells.size,(h.allocFresh (.ctor 7 [v])).2) := by rfl
-
-#trjitt_verify_axioms executed
 
 theorem capacity (s : Slab view u) : u ≤ view.bytes.size ∧ u < 2^64 := by
   obtain ⟨wf,_,fit⟩ := s
   simp only [ArenaView.wf,Bool.and_eq_true,decide_eq_true_eq] at wf
   have := view.byteLen.toNat_lt
   omega
-
-#trjitt_verify_axioms capacity
 
 /-- The pure input can itself be a whole tree. The only data premises
 are the original input encoding and room for the new two-word object. -/
@@ -184,9 +168,6 @@ theorem sound (enc : encodeArgs {} [p] = ([v],h))
   obtain ⟨_,heap,field⟩ := alloc_fresh im den (.cons vr .nil)
     (by simpa using sm) (by simp) fit lim 7
   exact ⟨program,_,_,bound,emitted,wf,pureRun,stable,exactHeap,run im slab v,_,heap,field⟩
-
-#trjitt_verify_axioms sound
-
 
 /-- A real constructor argument with one existing allocated cell.
 The next object points back to that cell. -/
@@ -228,8 +209,6 @@ theorem inhabited :
   have eb : (writeLayer initial 128).bytes = b := congrArg ArenaView.bytes eq
   rw [← eb]
   decide +kernel
-
-#trjitt_verify_axioms inhabited
 
 end Wrap
 

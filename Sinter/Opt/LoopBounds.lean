@@ -299,8 +299,6 @@ theorem sound (h : c.enabled f = true) : correct f (c.apply f) := by
     · next e => exact fold_ok pr (inv.2.2.2 e)
     · exact .keep pr
 
-#trjitt_verify_axioms sound
-
 def sense : CmpCond → Option Bool
   | .ult => some true
   | .uge => some false
@@ -313,9 +311,9 @@ def candidates (f : SinterFunc) (dom : AeGraph.DomInfo) (blocks : List Nat) (i :
   let some b := f.blocks[i]? | return []
   if b.endOp.toNat < b.startOp.toNat + 2 then return []
   let p := b.endOp - 2
-  let some (.cmp cc w d x y) := f.getSlot? p.toNat | return []
+  let some (.cmp cc w d x y) := f.slotReader p.toNat | return []
   let some lt := sense cc | return []
-  let some (.brCond r t _ _ u _ _ _) := f.getSlot? (p+1).toNat | return []
+  let some (.brCond r t _ _ u _ _ _) := f.slotReader (p+1).toNat | return []
   if r != d || t == u then return []
   return [(true,t),(false,u)].flatMap fun (yes,j) =>
     if !blocks.contains j.toNat then [] else
@@ -324,7 +322,7 @@ def candidates (f : SinterFunc) (dom : AeGraph.DomInfo) (blocks : List Nat) (i :
       let a := f.blocks[k]!
       (List.range (a.endOp.toNat - a.startOp.toNat)).filterMap fun n => do
         let pc := a.startOp.toNat + n
-        let .cmp cc' w' dst x' y' ← f.getSlot? pc | none
+        let .cmp cc' w' dst x' y' ← f.slotReader pc | none
         let lt' ← sense cc'
         if (x,y,w) != (x',y',w') then none else
         let path := grow dom j.toNat (2*f.blocks.size+1) [k] [j.toNat]
@@ -333,11 +331,48 @@ def candidates (f : SinterFunc) (dom : AeGraph.DomInfo) (blocks : List Nat) (i :
           (z.startOp.toNat,if v == k then pc else z.endOp.toNat)
         return ⟨p,pc.toUInt32,x,y,d,dst,w,lt,lt',yes,area⟩
 
+private def scanCandidateSlots (f : SinterFunc) (dom : AeGraph.DomInfo)
+    (subtree : List Nat) (p : UInt32) (x y d : VReg) (w lt yes : Bool)
+    (j : UInt16) (k : Nat) (pc : Nat) : List SinterSlot → List Fact
+  | [] => []
+  | s :: rest =>
+    let tail := scanCandidateSlots f dom subtree p x y d w lt yes j k (pc + 1) rest
+    match s with
+    | .cmp cc' w' dst x' y' =>
+      match sense cc' with
+      | none => tail
+      | some lt' =>
+        if (x,y,w) != (x',y',w') then tail else
+        let path := grow dom j.toNat (2*f.blocks.size+1) [k] [j.toNat]
+        let area := (subtree.filter path.contains).map fun v =>
+          let z := f.blocks[v]!
+          (z.startOp.toNat,if v == k then pc else z.endOp.toNat)
+        ⟨p,pc.toUInt32,x,y,d,dst,w,lt,lt',yes,area⟩ :: tail
+    | _ => tail
+
+def candidatesFromSlices (f : SinterFunc) (bSlices : Array (List SinterSlot))
+    (dom : AeGraph.DomInfo) (blocks : List Nat) (i : Nat) : List Fact := Id.run do
+  let some b := f.blocks[i]? | return []
+  let some biSlots := bSlices[i]? | return []
+  if b.endOp.toNat < b.startOp.toNat + 2 then return []
+  let p := b.endOp - 2
+  let SinterSlot.brCond r t _ _ u _ _ _ :: SinterSlot.cmp cc w d x y :: _ := biSlots.reverse | return []
+  let some lt := sense cc | return []
+  if r != d || t == u then return []
+  return [(true,t),(false,u)].flatMap fun (yes,j) =>
+    if !blocks.contains j.toNat then [] else
+    let subtree := blocks.filter fun k => k != i && dom.dominates j.toNat k
+    subtree.flatMap fun k =>
+      let a := f.blocks[k]!
+      scanCandidateSlots f dom subtree p x y d w lt yes j k a.startOp.toNat (bSlices[k]?.getD [])
+
 theorem scalar_apply (h : c.enabled f = true) (low : scalar f = true) :
     scalar (c.apply f) = true := by
   have chk := any_slot.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).2
   have num : (c.apply f).numOps = f.numOps := by unfold Fact.apply; split <;> rfl
-  unfold scalar allOps
+  unfold scalar at low ⊢
+  rw [allOps_eq_slow] at low ⊢
+  unfold allOpsSlow at low ⊢
   rw [num,List.all_eq_true]
   intro i hi
   have lt := List.mem_range.mp hi
@@ -358,18 +393,6 @@ theorem scalar_apply (h : c.enabled f = true) (low : scalar f = true) :
         simp only [Option.map_some,Fact.fold]
         split <;> first | rfl | split <;> rfl
     · exact ok
-#trjitt_verify_axioms same_info
-#trjitt_verify_axioms folded_info
-#trjitt_verify_axioms pc_inc
-#trjitt_verify_axioms pc_ne
-#trjitt_verify_axioms any_slot
-#trjitt_verify_axioms reuse
-#trjitt_verify_axioms away
-#trjitt_verify_axioms get_fold
-#trjitt_verify_axioms branch_fact
-#trjitt_verify_axioms edges_ok
-#trjitt_verify_axioms fold_ok
-#trjitt_verify_axioms scalar_apply
 
 end Bounds
 

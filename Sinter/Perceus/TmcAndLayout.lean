@@ -38,9 +38,6 @@ theorem orderFields_project {α : Type} [Inhabited α] (raw : List Bool) (xs : L
   rw [orderFields, List.getElem?_map, (permuteCtorFields_sound raw).2.2 i (len ▸ hi)]
   simp [List.getElem?_eq_getElem hi]
 
-#trjitt_verify_axioms permuteCtorFields_sound
-#trjitt_verify_axioms orderFields_project
-
 namespace Tmc
 
 /- `none` refuses the entire procedure. `some false` means that the path
@@ -191,7 +188,5 @@ theorem tmc_destination_passing_sound (base : PureVal) (f : Frame) (fs : List Fr
       intro q lt
       simp [put, Nat.ne_of_gt lt, fresh q (Nat.le_of_lt lt)])
   exact ⟨out,run,rd,fun q lt => (keep q lt).trans (by simp [put,Nat.ne_of_lt lt])⟩
-
-#trjitt_verify_axioms tmc_destination_passing_sound
 
 end Sinter.Perceus

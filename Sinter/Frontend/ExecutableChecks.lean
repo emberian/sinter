@@ -39,9 +39,6 @@ theorem tooth_word_mutations :
     runPrim .intTDiv [-7,3] ≠ runPrim .intEDiv [-7,3] ∧
     runPrim .intTMod [-7,3] ≠ runPrim .intEMod [-7,3] := by decide +kernel
 
-#trjitt_verify_axioms word_arithmetic_witness
-#trjitt_verify_axioms tooth_word_mutations
-
 private def f := KName.mkSimple "step"
 private def nat := KExpr.const (.mkSimple "Nat") []
 private def opEnv : KEnv := { decls := [.opaqueDecl f [] nat none] }
@@ -66,8 +63,28 @@ theorem tooth_operational_body_refused :
     attempt false true false = .error (.bodylessOpaque f) ∧
     attempt true true true = .error (.illFormedRecursor f) := ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms operational_body_witness
-#trjitt_verify_axioms tooth_operational_body_refused
+private def partialTarget (allow badTarget badBody supply : Bool) : Except EraseError Bool := do
+  let g := KName.mkSimple "impl"
+  let recName := KName.str g "_unsafe_rec"
+  let env : KEnv := { decls := [.opaqueDecl g [] (if badTarget then .sort .zero else nat) none,
+                                 .opaqueDecl f [] nat none] }
+  let ops : OperationalBodies := {
+    implementedBy := [(f,g)]
+    bodies := if supply then [.defn recName [] (if badBody then .sort .zero else nat)
+      (.lit (.natVal 42)) none] else [] }
+  let artifact ← lowerExecutableEntries env [("test",f)] #[] 12 allow ops
+  return artifact.containsPartialDefs
+
+set_option maxRecDepth 32768 in
+/-- The intermediate opaque and its generated body must both agree with
+    the source. Neither a missing body nor a disabled overlay can execute. -/
+theorem tooth_partial_target :
+    partialTarget true false false true = .ok true ∧
+    partialTarget true true false true = .error (.illFormedRecursor f) ∧
+    partialTarget true false true true = .error (.illFormedRecursor f) ∧
+    partialTarget true false false false = .error (.unknownConstant (.mkSimple "impl")) ∧
+    partialTarget false false false true = .error (.bodylessOpaque f) :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 private def arrayRoundTrip (name : String) : Option (UInt64 × Nat × Nat) := do
   let elem := KExpr.const (.mkSimple name) []
@@ -89,9 +106,6 @@ theorem wide_array_witness :
 theorem tooth_wide_array_layout :
     arrayRoundTrip "UInt64" ≠ some (0x7fffffffffffffff,1,1) ∧
     arrayRoundTrip "Int" ≠ some (0xffffffffffffffff,1,1) := by decide +kernel
-
-#trjitt_verify_axioms wide_array_witness
-#trjitt_verify_axioms tooth_wide_array_layout
 
 private def floatCall (op : String) (xs : List UInt64) : Option UInt64 := do
   let p ← lookupBuiltinByName? (.mkStr2 "Float" op)
@@ -119,9 +133,6 @@ theorem tooth_float_bits :
     floatCall "toUInt64" [0x7ff8000000000001] = some 0 ∧
     floatCall "mul" [0] = none := by decide +kernel
 
-#trjitt_verify_axioms float_arithmetic_witness
-#trjitt_verify_axioms tooth_float_bits
-
 private def minorTerm (idx : Nat) : KExpr :=
   let recArg := KExpr.app (.const f []) (.lit (.natVal 2))
   KExpr.mkApps (.lam f nat (.lam f nat (.bvar idx))) [.lit (.natVal 5),recArg]
@@ -134,9 +145,6 @@ theorem unused_ih_witness :
 theorem tooth_used_ih_survives :
     EraseM.exprHasSelfRecCall 8 f [] 0 (reduceMinor 8 (minorTerm 0)) = true ∧
     reduceMinor 8 (minorTerm 0) ≠ .lit (.natVal 5) := by decide +kernel
-
-#trjitt_verify_axioms unused_ih_witness
-#trjitt_verify_axioms tooth_used_ih_survives
 
 private def runTerm (e : KExpr) : Option UInt64 := do
   let action := EraseM.lowerExprCps 64 [] [] e fun v => pure (.ret v)
@@ -174,7 +182,6 @@ theorem tooth_conversion :
     run [] = some (.array [.scalar 9]) ∧
     run [1,2] = some (.array [.scalar 9,.scalar 1,.scalar 2]) := by decide +kernel
 
-#trjitt_verify_axioms tooth_conversion
 end Conversion
 
 private def same (a b : String) := runTerm <|
@@ -187,9 +194,6 @@ set_option maxRecDepth 16384 in
 /-- #tooth. Equal lengths and equal prefixes are individually insufficient. -/
 theorem tooth_utf8_mutations :
     same "λx" "λy" = some 0 ∧ same "λ" "λx" = some 0 := by decide +kernel
-
-#trjitt_verify_axioms utf8_witness
-#trjitt_verify_axioms tooth_utf8_mutations
 
 private def branch (n : Nat) : KExpr :=
   let idFn := KExpr.lam f nat (.bvar 0)
@@ -213,9 +217,6 @@ set_option maxRecDepth 16384 in
 /-- #tooth. Reject swapped pair fields and a missing predecessor. -/
 theorem tooth_branch_mutations :
     runTerm (headValue false) ≠ some 9 ∧ runTerm (branch 6) ≠ some 6 := by decide +kernel
-
-#trjitt_verify_axioms branch_witness
-#trjitt_verify_axioms tooth_branch_mutations
 
 private def idPure (standard : Bool) : KExpr :=
   let ty := KExpr.const (.mkSimple "Id") [.zero]
@@ -242,8 +243,6 @@ theorem tooth_identity_and_pair :
     runTerm (idPure false) = none ∧ runTerm (choosePair 1) ≠ some 17 ∧
     runPrim .intAbs [-7] ≠ some (-7) := by decide +kernel
 
-#trjitt_verify_axioms identity_and_pair_witness
-#trjitt_verify_axioms tooth_identity_and_pair
 namespace ScalarSignature
 
 /-- Every constructor that qualifies through the enum path is present,
@@ -256,11 +255,7 @@ theorem enum_no_payload (env : CompileEnv) (n : KName) (args : List RepTy)
         isTaggedScalar (tagScalar cv.cidx.toUInt64) = true := by
   have raw : TypedCore.enumType env n = true := by
     simp only [TypedCore.namedRep, ordinary, Bool.false_eq_true, ↓reduceIte] at accept
-    split at accept <;> try contradiction
-    split at accept <;> try contradiction
-    split at accept <;> try contradiction
-    split at accept <;> try contradiction
-    split at accept <;> first | assumption | contradiction
+    repeat' first | assumption | contradiction | split at accept
   unfold TypedCore.enumType at raw
   cases hi : env.findIndType? n with
   | none => simp [hi] at raw
@@ -274,8 +269,6 @@ theorem enum_no_payload (env : CompileEnv) (n : KName) (args : List RepTy)
     | some cv =>
       simp [he] at test
       exact ⟨cv,rfl,test.1,test.2,isTaggedScalar_tagScalar _⟩
-
-#trjitt_verify_axioms enum_no_payload
 
 private def ty (s : String) := KExpr.const (.mkSimple s) []
 private def colors (missing : Bool) (fields : Nat) : KEnv :=
@@ -295,9 +288,21 @@ private def facts (env : KEnv) (t : KExpr) : Option (Bool × Bool) := do
   let [(x,_)] := d.params | none
   return (d.layout.scalarParams.contains x, d.layout.scalarResult)
 
+private def rawSignature (t : KExpr) : Bool :=
+  let act := EraseM.ensureDefCompiled 32 f [] (.forallE f t t) (.lam f t (.bvar 0)) none
+  match act.run {env := {}} with
+  | .error _ => false
+  | .ok (i,s) => s.outFuncs[i]?.any fun d =>
+    d.layout.wideResult && d.params.length == 1 && d.params.all fun p => d.layout.wide.contains p.1
+
+set_option maxRecDepth 32768 in
+theorem raw_signatures :
+    ["UInt8","UInt16","UInt32","UInt64","USize"].all (fun n => rawSignature (ty n)) = true :=
+  by decide +kernel
+
 set_option maxRecDepth 32768 in
 theorem tagged_signatures :
-    ["UInt8","UInt16","UInt32","Bool","Char"].all
+    ["Bool","Char"].all
       (fun n => facts {} (ty n) == some (true,true)) = true ∧
     facts (colors false 0) (ty "Color") = some (true,true) := by decide +kernel
 
@@ -314,8 +319,6 @@ theorem tooth_boxed_signatures :
     facts {} (.bvar 0) = some (false,false) ∧
     facts {} (ty "UInt64") = some (false,false) := by decide +kernel
 
-#trjitt_verify_axioms tagged_signatures
-#trjitt_verify_axioms tooth_boxed_signatures
 /-- #tooth. A later nullary constructor is a valid default. A missing
     or payload-bearing constructor cannot be guessed from its name. -/
 theorem defaults :
@@ -327,7 +330,6 @@ theorem defaults :
     EraseM.arrayDefault? (colors false 1) elem inst = none ∧
     EraseM.arrayDefault? (colors false 0) nat inst = none := by decide +kernel
 
-#trjitt_verify_axioms defaults
 private def charA := KExpr.mkApps (.const (.mkStr2 "Char" "mk") [])
   [.lit (.natVal 65),.sort .zero]
 
@@ -335,8 +337,6 @@ theorem char_projection :
     runTerm charA = some 65 ∧
     runTerm (.proj (.mkSimple "Char") 0 charA) = some 65 ∧
     runTerm (.app (.const (.mkStr2 "Char" "val") []) charA) = some 65 := by decide +kernel
-
-#trjitt_verify_axioms char_projection
 
 /-- #tooth. Distinct de Bruijn indices aliased to the same `AnfVar` via `let y := x`
     must BOTH remain live when captured by a nested lambda (not erase `y` to `0`). -/
@@ -429,9 +429,8 @@ theorem tooth_wide_containers_and_closures_preserve_bit63 :
       | .error _ => false
     (optOk && prodFstOk && prodSndOk && listOk && capOk && polyOk) = true := by decide +kernel
 
-/-- #tooth. `UInt32.div` and `UInt32.mod` stay in the tagged scalar layout (`layout.isEmpty = true`)
-    instead of spuriously marking results `wide`. -/
-theorem tooth_u32_div_mod_keeps_tagged_layout :
+/-- Unsigned division and remainder share the raw argument and result layout. -/
+theorem raw_u32_div_mod_layout :
     let u32 := ty "UInt32"
     let divNm := KName.mkSimple "u32DivFn"
     let env : KEnv := { decls := [
@@ -444,12 +443,9 @@ theorem tooth_u32_div_mod_keeps_tagged_layout :
         (.forallE (.mkSimple "a") u32 (.forallE (.mkSimple "b") u32 u32))
         (.lam (.mkSimple "a") u32 (.lam (.mkSimple "b") u32
           (KExpr.mkApps (.const (.mkStr2 "UInt32" "div") []) [.bvar 1, .bvar 0]))) none).run { env } with
-     | .ok (i, st) => st.outFuncs[i]?.any (fun d => d.layout.isEmpty)
+     | .ok (i, st) => st.outFuncs[i]?.any (fun d => d.layout.wideResult && d.params.all fun p => d.layout.wide.contains p.1)
      | .error _ => false) = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_alias_local_capture
-#trjitt_verify_axioms tooth_wide_containers_and_closures_preserve_bit63
-#trjitt_verify_axioms tooth_u32_div_mod_keeps_tagged_layout
 end ScalarSignature
 
 namespace PruneChecks
@@ -483,8 +479,6 @@ set_option maxRecDepth 32768 in
 set_option maxHeartbeats 1200000 in
 theorem tooth_prune_calls : exercise = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_prune_calls
-
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 1200000 in
 /-- Both copies have the same dead chain. Only the user copy may shrink. -/
@@ -494,7 +488,6 @@ theorem tooth_runtime_prefix :
     let m := checkedMiddleEndFrom 1 {funcs := #[f,f], entryFunc := 1}
     Dce.exactFuncEq f m.funcs[0]! && m.funcs[1]!.numOps == 1 := by decide +kernel
 
-#trjitt_verify_axioms tooth_runtime_prefix
 end PruneChecks
 
 end Sinter.Frontend

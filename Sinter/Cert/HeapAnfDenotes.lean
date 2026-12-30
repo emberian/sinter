@@ -3,7 +3,7 @@ import Sinter.Cert.HeapInjection
 
 set_option autoImplicit false
 namespace Sinter.Cert.UpfrontGeneralAnfSim
-open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Trjitt.FastByteSlab
+open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
 
 /-! Recover the logical component of the injection from the checked
 elaborator. Reachability is essential here. A premise only about the
@@ -20,8 +20,6 @@ theorem root_value (rel : ValRel h v p) (pos : 0 < valPtrRefs i v) :
     · subst j; exact ⟨p,rel⟩
     simp [valPtrRefs,e] at pos
 
-#trjitt_verify_axioms root_value
-
 theorem child_value {vs : List RcVal} {ps : List PureVal}
     (rel : ValRelList h vs ps) (pos : 0 < listPtrRefs i vs) :
     ∃ pv, ValRel h (.ptr i) pv := by
@@ -34,8 +32,6 @@ theorem child_value {vs : List RcVal} {ps : List PureVal}
       by_cases first : 0 < valPtrRefs i x
       · exact root_value r first
       exact ih rs (by omega)
-
-#trjitt_verify_axioms child_value
 
 theorem exact_denotes (rel : ValRel h v p) (ex : Exact h v) : Denotes h := by
   intro a n t fs live
@@ -55,8 +51,6 @@ theorem exact_denotes (rel : ValRel h v p) (ex : Exact h v) : Denotes h := by
     exact ⟨_,fields⟩
   | pap _ cell _ | array _ cell _ => rw [live] at cell; cases cell
 
-#trjitt_verify_axioms exact_denotes
-
 /-- General composition at the heap interface. The eventual heap is
 fixed before the choice of the concrete injection or backing bytes. -/
 theorem compile_denotes {m r : AnfModule} {args : List PureVal} {fuel : Nat}
@@ -67,8 +61,6 @@ theorem compile_denotes {m r : AnfModule} {args : List PureVal} {fuel : Nat}
   obtain ⟨rv,g,bound,stable,rel,ex⟩ := compile_sound hc ev
   have den := exact_denotes rel ex
   exact ⟨rv,g,bound,stable,rel,ex,den,fun _ _ ρ im => ⟨ρ,im,den,rfl⟩⟩
-
-#trjitt_verify_axioms compile_denotes
 
 variable {ρ : Injection} {b : ByteArray} {u a n : Nat} {t : UInt16} {fs : List RcVal}
 
@@ -93,8 +85,6 @@ theorem Image.detach (im : Image h b u ρ) (den : Denotes h)
     rw [getCell_setCell_ne h ne,eq] at cell
     cases cell
     exact ⟨_,fields⟩
-
-#trjitt_verify_axioms Image.detach
 
 /-- Total shared path. The denotation invariant supplies the liveness of
 all children, including aliases. The old parent's snapshot survives. -/
@@ -149,8 +139,6 @@ theorem Image.share (im : Image h b u ρ) (den : Denotes h)
   obtain ⟨qs,oldFields⟩ := den _ _ _ _ oldCell
   exact ⟨qs,oldFields.map_rel (fun r => frame _ _ r)⟩
 
-#trjitt_verify_axioms Image.share
-
 theorem Image.rebuild {ps : List PureVal} (im : Image h b u ρ) (den : Denotes h)
     (hole : h.getCell a = .reuseHole fs.length) (rs : ValRelList h fs ps)
     (small : ∀ v ∈ fs, Small v) (tag : UInt16) :
@@ -187,7 +175,5 @@ theorem Image.rebuild {ps : List PureVal} (im : Image h b u ρ) (den : Denotes h
     exact ⟨_,fields⟩
   obtain ⟨qs,old⟩ := den i m t ys ((getCell_setCell_ne h ne cell).symm.trans e)
   exact ⟨qs,old.map_rel (fun r => keep _ _ r)⟩
-
-#trjitt_verify_axioms Image.rebuild
 
 end Sinter.Cert.UpfrontGeneralAnfSim

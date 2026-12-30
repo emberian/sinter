@@ -1,5 +1,4 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
 
@@ -14,6 +13,7 @@ interleavings of the operations below, including publication of barrier entries.
 
 set_option autoImplicit false
 
+set_option Elab.async false
 namespace Sinter.Runtime.IncineratorGc
 open Sinter.Ir
 
@@ -123,17 +123,6 @@ theorem tooth_header_is_not_payload :
     payloadIndex? 0x18100 8192 5 = none ∧ payloadIndex? 0x1a001 8192 5 = none ∧
     payloadIndex? 0x1a000 8192 5 = some 0 := by decide +kernel
 
-#trjitt_verify_axioms payloadIndex_slotAddr
-#trjitt_verify_axioms tooth_header_is_not_payload
-#trjitt_verify_axioms samplePayload
-#trjitt_verify_axioms tooth_inverted_segment_mask
-#trjitt_verify_axioms tooth_halved_power_of_two
-#trjitt_verify_axioms roundUpPow2_least
-#trjitt_verify_axioms roundUpPow2_exact
-#trjitt_verify_axioms segmentBase_spec
-#trjitt_verify_axioms segmentBase_slotAddr
-#trjitt_verify_axioms addrToSlotIdx_slotAddr
-
 /-! ## 32 allocation words and one summary word -/
 
 def allOnes : UInt64 := 0xffffffffffffffff
@@ -222,8 +211,6 @@ theorem Segment.allocated_lt {s : Segment} {i : Nat} (h : s.isAllocated i = true
   · have hw : s.allocWords.size ≤ i / 64 := by rw [s.allocSize]; omega
     simp [Segment.isAllocated, testSlot, word, Array.getElem?_eq_none hw, bit] at h
 
-#trjitt_verify_axioms Segment.allocated_lt
-
 def Segment.setAllocated (s : Segment) (i : Nat) (hi : i < 2048) (v : Bool) : Segment :=
   let a := putSlot s.allocWords i v
   let w := i / 64
@@ -279,14 +266,6 @@ private theorem freeMask_spec (x : UInt64) {c i : Nat} (hc : c < 64) (hi : i < 6
       BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.shiftLeft_eq', hs,
       BitVec.getLsbD_shiftLeft, show allOnes.toBitVec = ~~~(0#64) from rfl, BitVec.getLsbD_not, BitVec.getLsbD_zero]
   simp [hi, show i - c < 64 by omega, and_comm]
-
-#trjitt_verify_axioms bit_putBit
-#trjitt_verify_axioms test_putSlot
-#trjitt_verify_axioms summarize_spec
-#trjitt_verify_axioms Segment.wellFormed
-#trjitt_verify_axioms Segment.isAllocated_set
-#trjitt_verify_axioms tzcnt_first
-#trjitt_verify_axioms freeMask_spec
 
 /-- TZCNT returns 64 on an empty mask. A successful scan skips only
     allocated bits between the cursor and the selected bit. -/
@@ -439,12 +418,6 @@ theorem allocSlotBitmap_none_iff (s : Segment) :
       obtain ⟨hi, free, _⟩ := allocSlotBitmap_sound ha
       simp [all i hi] at free
 
-#trjitt_verify_axioms full_bits
-#trjitt_verify_axioms tzcnt_le_of_bit
-#trjitt_verify_axioms summary_free
-#trjitt_verify_axioms scan_empty_full
-#trjitt_verify_axioms allocSlotBitmap_none_iff
-
 def sweepWord64 (a p m : UInt64) : UInt64 := a &&& (p ||| m)
 
 /-- Thirty-two independent 64-bit updates. Clear the trace bitmap for the next
@@ -467,14 +440,6 @@ theorem sweepSegmentBitwise_preserves_perceus_and_marked (s : Segment) (i : Nat)
   simp only [sweepSegmentBitwise, Segment.ofWords, Segment.isAllocated, Segment.isOwned,
     Segment.isMarked, testSlot, word, Array.getElem?_ofFn, dite_eq_left hw, Option.getD_some,
     sweepWord64, bit, UInt64.toBitVec_and, UInt64.toBitVec_or, BitVec.getLsbD_and, BitVec.getLsbD_or]
-
-#trjitt_verify_axioms tzcnt_freeMask
-#trjitt_verify_axioms sampleBitmapBoundary
-#trjitt_verify_axioms tooth_full_segment_refuses_allocation
-#trjitt_verify_axioms allocSlotBitmap_sound
-#trjitt_verify_axioms allocSlotBitmap_preserves_metadata
-#trjitt_verify_axioms sampleSweep
-#trjitt_verify_axioms sweepSegmentBitwise_preserves_perceus_and_marked
 
 /-! ## Vat-local ownership and transfer to tracing
 
@@ -696,16 +661,6 @@ theorem drainDrops_bounded (budget : Nat) (h : Heap) : (drainDrops budget h).1 �
     split
     · exact Nat.zero_le _
     · exact Nat.succ_le_succ (ih _)
-
-#trjitt_verify_axioms sampleLocalLifecycle
-#trjitt_verify_axioms samplePromotion
-#trjitt_verify_axioms tooth_nonunique_reuse_refused
-#trjitt_verify_axioms alloc_initializes_header
-#trjitt_verify_axioms promotion_transfers_ownership
-#trjitt_verify_axioms shared_zero_writes
-#trjitt_verify_axioms resetReuse_preserves_bitmap
-#trjitt_verify_axioms last_drop_clears
-#trjitt_verify_axioms drainDrops_bounded
 
 end Heap
 
@@ -935,10 +890,6 @@ theorem tooth_missing_satb_barrier_reclaims_live :
   refine ⟨.edge (.root (i := 1) (by simp)) (by decide +kernel), ?_⟩
   decide +kernel
 
-#trjitt_verify_axioms sampleCyclicSharedGc_reclaims_dead_cycle_preserves_live
-#trjitt_verify_axioms tooth_unhandshaked_mutator_sweep_refused
-#trjitt_verify_axioms tooth_missing_satb_barrier_reclaims_live
-
 /-- #tooth With all participants acknowledged and the root work drained,
     an unpublished entry alone must still keep the sweep closed. -/
 theorem tooth_buffered_target_refused :
@@ -996,10 +947,6 @@ theorem tooth_sync1_promotion_survives :
       return (b.heap.seg.isMarked 0, swept.heap.seg.isAllocated 0, swept.heap.seg.isAllocated 3)) =
         some (true, true, true) := by decide +kernel
 
-#trjitt_verify_axioms tooth_promoted_cell_survives
-#trjitt_verify_axioms tooth_hybrid_child_survives
-#trjitt_verify_axioms tooth_sync1_promotion_survives
-
 theorem acknowledge_once {g out : GC} {t : Nat} (ok : acknowledge g t = some out) :
     t < g.participants ∧ g.ack t = 0 ∧ out.ack t = 1 ∧
     (∀ u, u ≠ t → out.ack u = g.ack u) ∧ (acknowledge out t).isNone = true := by
@@ -1034,12 +981,6 @@ theorem handshake_resets {g out : GC} {roots : List Nat}
     split at h
     · next ready => cases h; exact ⟨(allAck_spec _).mp ready.2.1, fun _ => rfl⟩
     · contradiction
-
-#trjitt_verify_axioms tooth_buffered_target_refused
-#trjitt_verify_axioms tooth_white_allocation_reclaimed
-#trjitt_verify_axioms acknowledge_once
-#trjitt_verify_axioms allAck_spec
-#trjitt_verify_axioms handshake_resets
 
 /-! ## Safety for arbitrary successful interleavings
 
@@ -1140,8 +1081,6 @@ theorem swap_gray_witness {g out : GC} {t src field target old : Nat}
     all_goals simp [GC.satb, writeField, satbWriteBarrier, Heap.logFields, active, replaceAt,
       List.getElem?_set_self, bound]
   · contradiction
-
-#trjitt_verify_axioms swap_gray_witness
 
 private theorem progress_swap {g out : GC} {t src field target : Nat}
     (logging : g.phase.logging = true) (ok : swap g t src field target = some out) :
@@ -1303,18 +1242,6 @@ private theorem progress_fresh {g out : GC} {t count : Nat} {tag : UInt16} {fiel
         simp [Heap.install, replaceAt, ne, ref]
   · contradiction
 
-#trjitt_verify_axioms Progress.trans
-#trjitt_verify_axioms progress_unchanged
-#trjitt_verify_axioms progress_publish
-#trjitt_verify_axioms buffered_iff
-#trjitt_verify_axioms progress_logged
-#trjitt_verify_axioms progress_promote
-#trjitt_verify_axioms progress_reset
-#trjitt_verify_axioms progress_release
-#trjitt_verify_axioms progress_ref
-#trjitt_verify_axioms progress_swap
-#trjitt_verify_axioms progress_fresh
-
 private theorem progress_scan {g out : GC} (ok : scan g = some out) : Progress g out := by
   unfold scan at ok
   split at ok
@@ -1469,15 +1396,6 @@ theorem incinerator_satb_never_reclaims_live {g snap last swept : GC} {roots : L
     · contradiction
   · exact sweep_finished cut alloc (steps.finished i (.inr free))
 
-#trjitt_verify_axioms progress_scan
-#trjitt_verify_axioms sweep_finished
-#trjitt_verify_axioms progress_step
-#trjitt_verify_axioms progress_run
-#trjitt_verify_axioms startSnapshot_white
-#trjitt_verify_axioms finished_at_cut
-#trjitt_verify_axioms live_finished
-#trjitt_verify_axioms incinerator_satb_never_reclaims_live
-
 /-- Once black and shared, a slot survives every remaining interleaving. -/
 theorem incinerator_black_shared_survives {mid last swept : GC} {after : List Event}
     {i : Nat} (post : run mid after = some last) (cut : enterSweep last = some swept)
@@ -1512,8 +1430,6 @@ theorem incinerator_promoted_survives_suffix {g mid last swept : GC} {after : Li
     · contradiction
   · contradiction
 
-#trjitt_verify_axioms incinerator_promoted_survives_suffix
-
 theorem incinerator_fresh_survives_suffix {snap mid last swept : GC} {before after : List Event}
     {i : Nat} (pre : run snap before = some mid) (post : run mid after = some last)
     (old : snap.heap.seg.isAllocated i = false) (born : mid.heap.seg.isAllocated i = true)
@@ -1521,8 +1437,6 @@ theorem incinerator_fresh_survives_suffix {snap mid last swept : GC} {before aft
     (cut : enterSweep last = some swept) : swept.heap.seg.isAllocated i = true :=
   incinerator_black_shared_survives post cut born shared
     (((progress_run pre).finished i (.inr old)).resolve_right (by simp [born]))
-
-#trjitt_verify_axioms incinerator_black_shared_survives
 
 private theorem sampleHeap_valid (i : Nat) (path : Reachable { sampleHeap with phase := .sync2 } [0] i) :
     sampleHeap.seg.isAllocated i = true := by
@@ -1556,10 +1470,6 @@ theorem sampleTrace_inhabited :
       unfold snap g; decide +kernel
     rw [trace] at test
     exact Option.some.inj test
-
-#trjitt_verify_axioms incinerator_fresh_survives_suffix
-#trjitt_verify_axioms sampleHeap_valid
-#trjitt_verify_axioms sampleTrace_inhabited
 
 /-! ## Packed SinterSSA kernels
 
@@ -1640,7 +1550,7 @@ def incineratorRuntimeFuncs : Array SinterFunc :=
 
 def incineratorRuntimeModule : SinterModule := { funcs := incineratorRuntimeFuncs, entryFunc := 0 }
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-- A view of one segment's metadata, including the guard tail. -/
 private def sampleMetadata : ArenaView :=
@@ -1752,10 +1662,6 @@ theorem tooth_cursor_and_segment_offset :
      | some (.returned rv _ _) => rv == 0x18040
      | _ => false) = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_cursor_and_segment_offset
-#trjitt_verify_axioms guarded_suffix
-#trjitt_verify_axioms eval_guarded_free_scan
-
 set_option maxRecDepth 32768 in
 theorem sampleRuntimeExecution :
     sampleMetadata.wf = true ∧
@@ -1778,14 +1684,6 @@ set_option maxRecDepth 32768 in
 /-- #tooth Returning with the first store token is rejected. -/
 theorem tooth_stale_sweep_token_refused :
     checkModuleWf { funcs := #[sweepKernel 15], entryFunc := 0 } = false := by decide +kernel
-
-#trjitt_verify_axioms test_shifted_bit
-#trjitt_verify_axioms evalAlu_ctz64
-#trjitt_verify_axioms eval_free_scan
-#trjitt_verify_axioms sampleRuntimeExecution
-#trjitt_verify_axioms incineratorRuntimeModule_wf
-#trjitt_verify_axioms tooth_stale_sweep_token_refused
-
 
 /-- Events identify dynamic instructions, including the generation of a
     reused inbox or acknowledgement word. Reads-from relates a particular
@@ -1817,4 +1715,3 @@ inductive Votes (rf : EventRelation) : AtomicEvent → List AtomicEvent → Prop
 def Segment.nonFullSummary (s : Segment) := s.fullSummary ^^^ 0xffffffff
 
 end Sinter.Runtime.IncineratorGc
-

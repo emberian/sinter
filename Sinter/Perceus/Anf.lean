@@ -1,10 +1,12 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Std.Data.HashSet.Lemmas
 import Sinter.Perceus.BigNatLayout
 import Sinter.Perceus.Ref
-import Trjitt.ByteBounds
 import Sinter.Ir.SinterSsa
 import Sinter.Ir.Sem
+import Sinter.Opt.IfConvert
 import Sinter.Perceus.ByteLayout
+import Sinter.Perceus.ReturnABI
 
 /-!
 # `ANF-Perceus`: Constructor-Level Upper IR, Perceus `dup`/`drop` + `reset`/`reuse` Pass & `SinterSSA` Lowering (`Sinter.Perceus.Anf`)
@@ -14,7 +16,7 @@ flat 64-bit register/word `SinterSSA`:
 1. **64-Bit Value & Object Representation**:
    - **Tagged unboxed scalars**: `(val <<< 1) ||| 1` (`low bit = 1`) for nullary constructors
      (`Bool`, `Option.none`, `List.nil`, enums, erased `.zero`-qty/`Prop` unit) and unboxed fast-path
-     scalars (small Nat, small Int and narrow unsigned words). Exact numbers
+     scalars (small Nat and small Int). Typed unsigned words travel raw. Exact numbers
      outside the immediate range use non-scanned limb storage.
    - **Boxed heap objects**: 8-byte aligned arena pointers (`ptr ≥ 128`, `(ptr &&& 1) == 0`) starting
      with `[ rc : UInt32 | tag : UInt16 | scan : UInt8 | raw : UInt8 ]` followed by the
@@ -44,7 +46,7 @@ set_option autoImplicit false
 
 namespace Sinter.Perceus
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 open Sinter.Ir
 
 /-! ## 1. Tagged Unboxed Scalars & 64-Bit Boxed Object Header Codec -/
@@ -93,9 +95,6 @@ theorem untagScalar_tagScalar (v : UInt64) (hv : v.toNat < 2 ^ 63) :
       show (1 : UInt64).toNat = 1 from rfl]
   rw [← Nat.shiftLeft_add_eq_or_of_lt (by decide : 1 < 2 ^ 1) v.toNat, Nat.shiftLeft_eq]
   omega
-
-#trjitt_verify_axioms isTaggedScalar_tagScalar
-#trjitt_verify_axioms untagScalar_tagScalar
 
 /-! ## 2. `ANF-Perceus` Syntax (`AnfAtom`, `PrimOp`, `AnfRhs`, `AnfExp`, `AnfFunDecl`, `AnfModule`) -/
 
@@ -158,8 +157,6 @@ theorem F64Prim.opcode_correct (op : F64Prim) (a b ah bh : UInt64) :
     Sinter.Isa.FloatSimd.evalFpSimdCode op.opcode.code a ah b bh 0 0 0 =
       some (op.eval a b, 0) := by cases op <;> rfl
 
-#trjitt_verify_axioms F64Prim.opcode_correct
-
 /-- Unboxed scalar ALU & comparison primitives. -/
 inductive AnfPrimOp where
   | add | sub | sub64 | mul | div | mod
@@ -195,6 +192,9 @@ def evalAnfPrim (op : AnfPrimOp) (a b : UInt64) : UInt64 :=
     zero on error and an owned nonzero word on success. -/
 inductive ProcessOp where
   | write | readFile | writeFile | nanos | append | decimal | parseNat | length
+  | openHandle | readHandle | writeBytes | getLine | isEof | readBinFile | writeBinFile
+  | createDir | createDirAll | removeFile | metadata | symlinkMetadata | pathExists | isDir | readDir
+  | closeHandle
   deriving DecidableEq, Repr, Inhabited
 
 def ProcessOp.code : ProcessOp → UInt8
@@ -206,6 +206,30 @@ def ProcessOp.code : ProcessOp → UInt8
   | .decimal => 5
   | .parseNat => 6
   | .length => 7
+  -- 8 is reserved for the launcher's untagged argv pointer.
+  | .openHandle => 9
+  | .readHandle => 10
+  | .writeBytes => 11
+  | .getLine => 12
+  | .isEof => 13
+  | .readBinFile => 14
+  | .writeBinFile => 15
+  | .createDir => 16
+  | .createDirAll => 17
+  | .removeFile => 18
+  | .metadata => 19
+  | .symlinkMetadata => 20
+  | .pathExists => 21
+  | .isDir => 22
+  | .readDir => 23
+  | .closeHandle => 24
+
+def ProcessOp.fallible : ProcessOp → Bool
+  | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle => false
+  | _ => true
+
+/-- Process-only object with one scanned read buffer and two raw words (fd, cursor). -/
+def handleObjTag : UInt16 := 0xfff8
 
 /-- Runtime calls consume owned arguments. The scalar interpreters can
     also evaluate numeric calls whose inputs and result fit their domain. -/
@@ -218,6 +242,7 @@ inductive RuntimeOp where
   | process (op : ProcessOp)
   | objectTag
   | bytes (op : ByteOp)
+  | flat (stride : Nat) (op : FlatOp)
   | literal (bytes : List UInt8)
   deriving DecidableEq, Repr, Inhabited
 
@@ -280,12 +305,15 @@ structure FieldLayout where
   wideResult : Bool := false
   scalarParams : List AnfVar := []
   scalarResult : Bool := false
+  /-- Worker call destination to fresh names for the immediately saved
+      result words. They have no ownership until selected by an arm. -/
+  snapshots : List (AnfVar × List AnfVar) := []
   deriving Repr, Inhabited
 
 /-- No physical layout changes. Tagged scalar facts do not change the ABI
     and can be remapped when specialization renumbers parameters. -/
 def FieldLayout.isEmpty (l : FieldLayout) : Bool :=
-  l.rawCounts.isEmpty && l.rawReads.isEmpty && l.wide.isEmpty && !l.wideResult
+  l.rawCounts.isEmpty && l.rawReads.isEmpty && l.wide.isEmpty && !l.wideResult && l.snapshots.isEmpty
 
 def FieldLayout.rawCount (l : FieldLayout) (x : AnfVar) : Nat :=
   (l.rawCounts.lookup x).getD 0
@@ -891,7 +919,6 @@ theorem tooth_ref_heap :
     h.evalRef 8 .put [.ptr 1,.scalar 0] = .error .typeMismatch :=
   ⟨rfl,rfl,rfl,(by intro h; cases h),rfl⟩
 
-
 mutual
 def evalRcApply (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap)
     (fnVal : RcVal) (argVals : List RcVal) : Except RcFault (RcVal × RcHeap) :=
@@ -1233,6 +1260,7 @@ def rhsOwnedUses (decls : List AnfFunDecl) (x : AnfVar) : AnfRhs → Nat
   | .mkPap _ _ cap       => atomsConsumeList x cap
   | .applyN fn as        => atomConsumesVar x fn + atomsConsumeList x as
   | .runtimeCall .objectTag _ => 0
+  | .runtimeCall (.flat _ op) es => if op.consumes then atomsConsumeList x (es.take 1) else 0
   | .runtimeCall (.bytes op) es => if op.consumes then atomsConsumeList x (es.take 1) else 0
   | .mkArray es | .runtimeCall _ es => atomsConsumeList x es
   | .arrayReserve _      => 0
@@ -1361,8 +1389,6 @@ theorem tooth_nested_reuse :
     tryInsertReuse 3 2 (arm box) = (arm box, false) := by
   exact ⟨rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_nested_reuse
-
 private def atomVarOpt : AnfAtom → Option AnfVar
   | .var x    => some x
   | .scalar _ => none
@@ -1382,10 +1408,11 @@ private def liveWithJps (jps : List (Nat × List AnfVar)) (e : AnfExp) (v : AnfV
 private def rcFreeRhs (decls : List AnfFunDecl) (vars : List AnfVar) : AnfRhs → Bool
   | .runtimeCall (.numeric op) _ => op.rcFree
   | .runtimeCall .objectTag _ => true
+  | .runtimeCall (.flat _ (.read ..)) _ => true
   | .runtimeCall (.bytes op) _ => op.scalar
   | .atom (.scalar _) | .prim .. | .arrayLen _ => true
   | .atom (.var y) => vars.contains y
-  | .directCall f as => decls[f]?.any fun d =>
+  | .directCall f as => f == ReturnABI.takeRaw || decls[f]?.any fun d =>
       as.length == d.params.length && (d.layout.scalarResult || d.layout.wideResult)
   | _ => false
 
@@ -1446,19 +1473,19 @@ private theorem jumpsTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar) (
     jumpsTo j e = !(jumpFacts ds j vs e).isEmpty := by
   cases e with
   | ret | tailCall => rfl
-  | jmp k args => by_cases h : k = j <;> simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h]
+  | jmp k args => by_cases h : k = j <;> simp [jumpsTo, jumpFacts, bne_iff_ne, h]
   | letVal x r b => exact jumpsTo_eq ds j (bindFact vs x (rcFreeRhs ds vs r)) b
   | dup _ b | drop _ b | dropReuse _ b => exact jumpsTo_eq ds j vs b
   | reset r _ _ xs b => exact jumpsTo_eq ds j (vs.filter fun x => x != r && !xs.contains x) b
   | ifScalar _ t f =>
-    simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, jumpsTo_eq ds j vs t, jumpsTo_eq ds j vs f]
+    simp [jumpsTo, jumpFacts, anyJump_append, jumpsTo_eq ds j vs t, jumpsTo_eq ds j vs f]
   | cases _ as d =>
     cases d with
-    | none => simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, armsJumpTo_eq ds j vs as]
-    | some b => simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, armsJumpTo_eq ds j vs as, jumpsTo_eq ds j vs b]
+    | none => simp [jumpsTo, jumpFacts, armsJumpTo_eq ds j vs as]
+    | some b => simp [jumpsTo, jumpFacts, anyJump_append, armsJumpTo_eq ds j vs as, jumpsTo_eq ds j vs b]
   | jp k ps jb b =>
     by_cases h : k = j
-    · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h]
+    · simp [jumpsTo, jumpFacts, h]
     · simp [jumpsTo, jumpFacts, anyJump_append, bne_iff_ne, h, jumpsTo_eq ds j (vs.filter fun x => !ps.contains x) jb,
         jumpsTo_eq ds j vs b]
 
@@ -1472,8 +1499,6 @@ private theorem armsJumpTo_eq (ds : List AnfFunDecl) (j : Nat) (vs : List AnfVar
       simp [armsJumpTo, jumpAltFacts, anyJump_append, jumpsTo_eq ds j (vs.filter fun x => !xs.contains x) b,
         armsJumpTo_eq ds j vs rest]
 end
-
-#trjitt_verify_axioms jumpsTo_eq
 
 def scalarEdges (ps : List AnfVar) (edges : List (List Bool)) (x : AnfVar) : Bool :=
   edges.all fun edge => edge.length == ps.length && edge[ps.idxOf x]?.getD false
@@ -1526,8 +1551,6 @@ theorem tooth_borrowRead :
     borrowRead [] 2 getElem (op 3) = false ∧
     borrowRead [(4,[2])] 2 getElem (op 1) = false := by
   exact ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_borrowRead
 
 mutual
 private def maxVarExp : AnfExp → Nat
@@ -1652,6 +1675,9 @@ def perceusElabExpWith (eraseScalarRc : Bool) : Nat → List AnfFunDecl → List
         match rhs with
         | .atom (.var x) => ([x], [])
         | .runtimeCall .objectTag fs => ([],fs.filterMap atomVarOpt)
+        | .runtimeCall (.flat _ op) fs =>
+          let n := if op.consumes then 1 else 0
+          ((fs.take n).filterMap atomVarOpt, (fs.drop n).filterMap atomVarOpt)
         | .runtimeCall (.bytes op) fs =>
           let n := if op.consumes then 1 else 0
           ((fs.take n).filterMap atomVarOpt, (fs.drop n).filterMap atomVarOpt)
@@ -1923,6 +1949,9 @@ private def floatUses : AnfExp → FloatUses → FloatUses
         | _ => s
       else { s with inputs := (if op.unary then [a] else [a,b]).filterMap atomVarOpt ++ s.inputs }
     floatUses body next
+  | .letVal x (.atom (.var y)) b, s =>
+    let uses := floatUses b s
+    if uses.inputs.contains x then {uses with inputs := y :: uses.inputs} else uses
   | .letVal _ _ b, s | .dup _ b, s | .drop _ b, s | .dropReuse _ b, s
   | .reset _ _ _ _ b, s => floatUses b s
   | .jp _ _ a b, s | .ifScalar _ a b, s => floatUses b (floatUses a s)
@@ -1944,8 +1973,6 @@ theorem staticOffset_bounds (i : Nat) (hi : i < 398) :
   unfold staticOffset
   omega
 
-#trjitt_verify_axioms staticOffset_bounds
-
 abbrev ClosedTable := List (List UInt64 × UInt64)
 
 structure ClosedPool where
@@ -1955,12 +1982,42 @@ structure ClosedPool where
       fallback. Check its actual value before interning a parent. -/
   children : List (VReg × UInt64) := []
 
+/-- Append-only storage for lowering. Keep the size in the state so that
+    starting a new block never has to traverse the preceding slots. -/
+structure LowerBuf (α : Type) where
+  rev : List α := []
+  size : Nat := 0
+  length_eq : rev.length = size
+
+namespace LowerBuf
+variable {α : Type}
+
+def ofArray (a : Array α) : LowerBuf α :=
+  ⟨a.toList.reverse, a.size, by simp⟩
+
+def push (b : LowerBuf α) (x : α) : LowerBuf α :=
+  ⟨x :: b.rev, b.size + 1, by simp [b.length_eq]⟩
+
+def finish (b : LowerBuf α) : Array α := ⟨b.rev.reverse⟩
+
+theorem finish_push (b : LowerBuf α) (x : α) :
+    (b.push x).finish = b.finish.push x := by
+  apply Array.ext'
+  simp [finish, push]
+
+theorem finish_size (b : LowerBuf α) : b.finish.size = b.size := by
+  change b.rev.reverse.length = b.size
+  rw [List.length_reverse, b.length_eq]
+
+end LowerBuf
+
 /-- SSA basic-block & linear-token lowering state for `ANF-Perceus → SinterSSA`. -/
 structure LowerSt where
-  regTypes   : Array ValTy := #[]
+  regs       : LowerBuf ValTy := ⟨[], 0, rfl⟩
   blocks     : Array SinterBlock := #[]
-  slots      : Array SinterSlot := #[]
-  args       : Array VReg := #[]
+  ops        : LowerBuf SinterSlot := ⟨[], 0, rfl⟩
+  /-- Tag branch-table entries so we can relocate them during the single final traversal. -/
+  argWords   : LowerBuf (VReg × Bool) := ⟨[], 0, rfl⟩
   curBlk     : UInt16 := 0
   curStart   : Nat := 0
   curParO    : UInt16 := 0
@@ -1969,7 +2026,7 @@ structure LowerSt where
   liveTok    : VReg := 0
   varMap     : List (AnfVar × VReg) := []
   scalarVars : List AnfVar := []
-  jpBlkMap   : List (Nat × UInt16 × List Bool) := []
+  jpBlkMap   : List (Nat × UInt16 × List (Bool × Bool)) := []
   nextObsId  : UInt32 := 100
   baseFuncs  : Nat := 0
   /-- Dominating literal registers seeded once by the optional scalar pass. -/
@@ -1988,6 +2045,18 @@ structure LowerSt where
   floatArgs  : List Nat := []
   floatConstants : List (UInt64 × VReg) := []
   closed : ClosedPool := {}
+  dropFn : Option UInt16 := none
+  /-- Function-entry cached `localRow = (domain & 63) << 8` when `limit ≥ 65536`, else `0`. -/
+  localRowReg : Option VReg := none
+
+def LowerSt.slots (s : LowerSt) := s.ops.finish
+def LowerSt.regTypes (s : LowerSt) := s.regs.finish
+
+def LowerSt.pushWords (s : LowerSt) (rs : List VReg) (table := false) : LowerSt :=
+  {s with argWords := rs.foldl (fun b r => b.push (r, table)) s.argWords}
+
+def LowerSt.args (s : LowerSt) (relocate : UInt16 → UInt16) : Array VReg :=
+  ⟨s.argWords.rev.reverse.map fun (v, table) => if table then relocate v else v⟩
 
 /-- Iota-strict state monad (`0` `StateT` $2^N$ beta-duplication in kernel WHNF!). -/
 structure LowerM (α : Type) where
@@ -1997,29 +2066,29 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, sv, jm, no, bf, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr⟩)⟩
 
 namespace LowerM
 
 def freshVReg (ty : ValTy := .i64) : LowerM VReg := do
   let s ← get
-  let r := s.regTypes.size.toUInt16
-  set { s with regTypes := s.regTypes.push ty }
+  let r := s.regs.size.toUInt16
+  set { s with regs := s.regs.push ty }
   return r
 
 def bindAnfVar (v : AnfVar) (r : VReg) (scalar : Bool := false) : LowerM Unit :=
   modify fun s =>
     -- Scalar.fuse also binds tagged results directly, outside lowerRhs.
-    let tagged := match s.slots.back? with
+    let tagged := match s.ops.rev.head? with
       | some (.const64 .i64 dst w) => dst == r && isTaggedScalar w
       | some (.aluImm .or64 dst _ 1) => dst == r
       | _ => false
@@ -2029,13 +2098,12 @@ def bindAnfVar (v : AnfVar) (r : VReg) (scalar : Bool := false) : LowerM Unit :=
 
 def pushArgRegs (rs : List VReg) : LowerM (UInt16 × UInt8) := do
   let s ← get
-  let off := s.args.size.toUInt16
-  let args' := rs.foldl Array.push s.args
-  set { s with args := args' }
+  let off := s.argWords.size.toUInt16
+  set (s.pushWords rs)
   return (off, rs.length.toUInt8)
 
 def emitSlot (sl : SinterSlot) : LowerM Unit :=
-  modify fun s => { s with slots := s.slots.push sl }
+  modify fun s => { s with ops := s.ops.push sl }
 
 def emitConst (imm : UInt64) : LowerM VReg := do
   let r ← freshVReg .i64
@@ -2064,7 +2132,7 @@ def startAllocatedBlock (blkId : UInt16) (paramVars : List AnfVar) (pRegs : List
   (paramVars.zip pRegs).forM fun (v, r) => bindAnfVar v r (known.contains v)
   modify fun s => { s with
     curBlk   := blkId
-    curStart := s.slots.size
+    curStart := s.ops.size
     curParO  := pOff
     curParC  := pCnt
     curTokP  := tokP
@@ -2075,7 +2143,7 @@ def sealAllocatedBlock (term : SinterSlot) : LowerM Unit := do
   let s ← get
   let blk : SinterBlock := {
     startOp   := s.curStart.toUInt32
-    endOp     := s.slots.size.toUInt32
+    endOp     := s.ops.size.toUInt32
     paramsOff := s.curParO
     paramsCnt := s.curParC
     tokParam  := s.curTokP }
@@ -2097,7 +2165,7 @@ def resolveWord (raw : Bool) (a : AnfAtom) : LowerM VReg := do
     let s ← get
     match s.varMap.lookup x with
     | some r =>
-      if s.regTypes[r.toNat]? == some .f64 then
+      if (if r.toNat < s.regs.size then s.regs.rev[s.regs.size - 1 - r.toNat]? else none) == some .f64 then
         let w ← freshVReg
         emitSlot (.fpSimd Sinter.Isa.FloatSimd.FpSimdOp.i64FromBitsF64.code w r noReg noReg 0)
         if raw then return w else return ← emitTag w
@@ -2114,7 +2182,7 @@ private def resolveFloat (a : AnfAtom) : LowerM VReg := do
   if let .var x := a then
     let s ← get
     if let some r := s.varMap.lookup x then
-      if s.regTypes[r.toNat]? == some .f64 then return r
+      if (if r.toNat < s.regs.size then s.regs.rev[s.regs.size - 1 - r.toNat]? else none) == some .f64 then return r
   let w ← resolveWord true a
   let r ← freshVReg .f64
   emitSlot (.fpSimd Sinter.Isa.FloatSimd.FpSimdOp.f64FromBitsI64.code r w noReg noReg 0)
@@ -2345,7 +2413,7 @@ private def literal? (s : LowerSt) (a : AnfAtom) : Option UInt64 := do
   | .scalar n => return if s.layout.wide.isEmpty then untagScalar (tagScalar n) else n
   | .var v =>
     let r ← s.varMap.lookup v
-    let .const64 .i64 _ n ← s.slots.findRev? (fun
+    let .const64 .i64 _ n ← s.ops.rev.find? (fun
       | .const64 .i64 dst _ => dst == r
       | _ => false) | none
     return if s.layout.wide.contains v then n else untagScalar n
@@ -2355,18 +2423,46 @@ private def incrementCounter (zero : VReg) (off : UInt32) : LowerM Unit := do
   let old ← emitHeapLoad zero off
   emitHeapStore zero (← aluImm .add64 old 1) off
 
-/-- Both odd scalars and small sentinels bypass all heap accesses. -/
+/-- Let odd scalars bypass even the range check. Small even sentinels
+    also skip all header access and runtime calls. -/
 private def enterBox (v : VReg) (done : Edge) : LowerM Unit := do
+  let even ← reserve
   let box ← reserve
-  let odd ← aluImm .and64 v 1
-  let small ← cmp .ult v (← emitConst 128)
-  branch (← alu .or64 odd small) done box
+  branch (← aluImm .and64 v 1) done even
+  enter even
+  branch (← cmp .ult v (← emitConst 128)) done box
   enter box
 
 private def emitDup (v : VReg) : LowerM Unit := do
-  let _ ← emitCallSlot runtimeDupIdx [v]
+  -- In large procedures share the same checked increment and overflow
+  -- trap as the runtime instead of copying six blocks per retained field.
+  if (← get).dropFn.isSome then
+    let _ ← emitCallSlot runtimeDupIdx [v]
+    return
+  let done ← reserve
+  enterBox v done
+  let hdr ← emitHeapLoad v 0
+  let zero ← emitConst 0
+  let counted ← reserve
+  let overflow ← reserve
+  let inc ← reserve
+  -- Match dupValFunc on the low 32 bits. Promoted headers are read-only.
+  branch (← cmp .eq hdr zero true) done counted
+  enter counted
+  let next ← aluImm .add64 hdr 1
+  branch (← cmp .eq next zero true) overflow inc
+  enter overflow
+  -- A carry into the tag traps before any write.
+  sealAllocatedBlock (.trap 11)
+  enter inc
+  emitHeapStore v next 0
+  jump done
+  enter done
 
 private def emitDrop (v : VReg) : LowerM Unit := do
+  if let some f := (← get).dropFn then
+    let _ ← emitCallSlot f [v]
+    return
   let done ← reserve
   enterBox v done
   let hdr ← emitHeapLoad v 0
@@ -2426,16 +2522,36 @@ private def loadFields (sr : VReg) (vars : List AnfVar) (body : AnfExp) : LowerM
   return (← loadFieldsWithOrig sr vars body).1
 
 private def emitLocalRow (zero : VReg) : LowerM VReg := do
+  -- Compact single-domain heaps (`limit < 65536`, e.g. 256B/2KB unit arenas)
+  -- only have Row 0 and may omit View 1 (`TmcWitness.mapInput`).
+  let multi ← cmp .uge (← emitHeapLoad zero 8) (← emitConst 65536)
+  let readDom ← reserve
+  let single ← reserve
+  let done ← reserve true
+  branch multi readDom single
+  enter readDom
   let domWord ← freshVReg .i64
   emitSlot (.sliceLoad .w64 true domWord 1 zero (← get).liveTok 0)
-  aluImm .shl64 (← aluImm .and64 domWord 63) 8
+  let row ← aluImm .shl64 (← aluImm .and64 domWord 63) 8
+  jump done [row]
+  enter single
+  jump done [zero]
+  enter done
+  return done.regs[0]!
+
+private def getLocalRow (zero : VReg) : LowerM VReg := do
+  match (← get).localRowReg with
+  | some r => pure r
+  | none =>
+    if (← get).baseFuncs ≤ runtimeTransferIdx.toNat then pure zero
+    else emitLocalRow zero
 
 /-- A unique parent gives the extracted fields its own references. Only a
     shared parent needs new references for the fields. -/
 private def emitReset (sr : VReg) (fields : List VReg) : LowerM VReg := do
   let hdr ← emitHeapLoad sr 0
   let zero ← emitConst 0
-  let localRow ← if (← get).baseFuncs ≤ runtimeTransferIdx.toNat then pure zero else emitLocalRow zero
+  let localRow ← getLocalRow zero
   let one ← emitConst 1
   let unique ← reserve
   let pending ← reserve
@@ -2520,8 +2636,6 @@ theorem tooth_reuseHeader :
       unchanged fs 0 (.var 1) 9 && !unchanged fs 0 (.var 1) 11 &&
       !unchanged fs 1 (.var 1) 9 := by decide +kernel
 
-#trjitt_verify_axioms tooth_reuseHeader
-
 /-- Pop from the head of the same size class as mach_alloc_obj. A compact
     heap pools the first three classes at stride 64. Never speculate a
     lease load through a null head. The cursor already contains word*64.
@@ -2531,7 +2645,7 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   if n == 0 || n > 8 || raw > n || (← get).baseFuncs ≤ runtimeTransferIdx.toNat then
     return ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
   let z ← emitConst 0
-  let localRow ← emitLocalRow z
+  let localRow ← getLocalRow z
   let headOff ← emitConst (48 + 8 * n.log2).toUInt64
   let headOff ← if n < 4 then do
       let small ← cmp .ult (← emitHeapLoad z 8) (← emitConst 65536)
@@ -2590,14 +2704,15 @@ private def closedWords (xs : List AnfAtom) (regs : List VReg) (scan : Nat)
     a row left by a different image in the same arena. A compact heap
     has no alignment gap and always uses the ordinary allocator. -/
 private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
-    (regs : List VReg) : LowerM (Option VReg) := do
-  if xs.isEmpty || xs.length > 8 || raw > xs.length || tag >= arrayObjTag ||
+    (regs : List VReg) (magnitude := false) : LowerM (Option VReg) := do
+  if xs.isEmpty || xs.length > 8 || raw > xs.length || (!magnitude && tag >= arrayObjTag) ||
       (← get).baseFuncs ≤ runtimeTransferIdx.toNat then return none
   let pool := (← get).closed
   if !pool.enabled then return none
   let scan := xs.length - raw
   let some words := closedWords xs regs scan pool | return none
-  let hdr := packSplitObjHdr 0 tag scan.toUInt8 raw.toUInt8
+  let hdr := if magnitude then packObjHdr 0 bigNatObjTag 0
+             else packSplitObjHdr 0 tag scan.toUInt8 raw.toUInt8
   let key := hdr :: words
   let address ← match pool.table.lookup key with
     | some p => pure p
@@ -2641,7 +2756,8 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
   enter hit
   jump done [ptr]
   enter slow
-  let fresh ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord xs.length raw)]
+  let fresh ← if magnitude then emitCallSlot NumLayout.alloc [regs[0]!]
+    else do emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord xs.length raw)]
   storeFields fresh regs
   jump done [fresh]
   enter done
@@ -2652,13 +2768,21 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
 /-- Compute the candidate without touching memory. For add the tagged sum
     fits in 64 bits, and bit 63 decides promotion. A product needs both halves.
     The single branch takes the common edge straight to the value join. -/
-private def emitNumeric (op : NumOp) (args : List AnfAtom) : LowerM VReg := do
+private def emitNumeric (op : NumOp) (args : List AnfAtom)
+    (retains : List AnfVar := []) : LowerM VReg := do
   if args.length != op.arity then return ← emitCallSlot noReg []
-  let rs ← args.mapM (resolveWord (op == .fromWord))
+  let rs ← args.zipIdx.mapM fun (a,i) =>
+    resolveWord (op == .fromWord || (op == .mulModBarrett && i >= 2)) a
   let a := rs[0]!
   let b := rs[1]?.getD a
   let linked := (← get).baseFuncs >= NumLayout.count
   let slow := if linked then NumLayout.index op else noReg
+  -- A successful tagged edge cannot observe a retain on either
+  -- operand. Preserve order and multiplicity on every runtime edge.
+  let fallback : Unit → LowerM VReg := fun _ => do
+    for v in retains do
+      if !(← get).scalarVars.contains v then emitDup (← resolveAtom (.var v))
+    emitCallSlot slow rs
   let both ← aluImm .and64 (← alu .and64 a b) 1
   let (val, ok) ← match op with
     | .add => do
@@ -2675,8 +2799,15 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom) : LowerM VReg := do
       emitSlot (.wide .umulWide64 lo hi (← aluImm .lshr64 a 1) (← aluImm .lshr64 b 1) noReg)
       let overflow ← alu .or64 hi (← aluImm .lshr64 lo 62)
       pure (← emitTag lo, ← alu .and64 both (← cmp .eq overflow (← emitConst 0)))
-    | .div => do pure (← emitTaggedPrim .div a b,both)
-    | .mod => do pure (← emitTaggedPrim .mod a b,both)
+    | .div | .mod => do
+      if let some (AnfAtom.scalar d) := args[1]? then
+        if d < 2^62 then
+          let q ← emitConstDiv (op == .mod) (← aluImm .lshr64 a 1) d
+          pure (← emitTag q,both)
+        else
+          pure (← emitTaggedPrim (if op == .div then .div else .mod) a b,both)
+      else
+        pure (← emitTaggedPrim (if op == .div then .div else .mod) a b,both)
     | .eq | .ieq => do pure (← emitTaggedPrim .eq a b,both)
     | .lt => do pure (← emitTaggedPrim .lt a b,both)
     | .le => do pure (← emitTaggedPrim .le a b,both)
@@ -2701,13 +2832,13 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom) : LowerM VReg := do
       let off ← alu .add64 w (← emitConst (2^62))
       pure (w, ← alu .and64 both (← cmp .sge off (← emitConst 0)))
     | .ilt | .ile => do pure (← emitTag (← cmp (if op == .ilt then .slt else .sle) a b),both)
-    | _ => return ← emitCallSlot slow rs
+    | _ => return ← fallback ()
   let cold ← reserve
   let done ← reserve true
   let (off,cnt) ← pushArgRegs [val]
   sealAllocatedBlock (.brCond ok done.id off cnt cold.id 0 0 (← get).liveTok)
   enter cold
-  if linked then jump done [← emitCallSlot slow rs] else sealAllocatedBlock (.trap 13)
+  if linked then jump done [← fallback ()] else sealAllocatedBlock (.trap 13)
   enter done
   return done.regs[0]!
 
@@ -2716,6 +2847,13 @@ private def emitLiteral (n : Nat) : LowerM VReg := do
   if (← get).baseFuncs < NumLayout.count then return ← emitCallSlot noReg []
   let ds := Runtime.BigNat.digits n
   let len ← emitConst ds.length.toUInt64
+  -- Length, capacity, then at most six limbs fit in one constant row.
+  -- Never overwrite a row populated by another module in the same heap.
+  if ds.length ≤ 6 then
+    let fields := ds.length.toUInt64 :: ds.length.toUInt64 :: ds
+    let regs ← ds.mapM emitConst
+    if let some p ← emitClosed? bigNatObjTag fields.length (fields.map AnfAtom.scalar)
+        (len :: len :: regs) true then return p
   let p ← emitCallSlot NumLayout.alloc [len]
   ds.zipIdx.forM fun (d,i) => do
     emitHeapStore p (← emitConst d) (ArrayLayout.dataOff + (8*i).toUInt32)
@@ -2763,7 +2901,7 @@ private def emitProcess (op : ProcessOp) (args : List VReg) : LowerM VReg := do
     [← emitConst op.code.toUInt64, args.headD z, args[1]?.getD z]
   for a in args do
     let _ ← emitCallSlot runtimeDropIdx [a]
-  if op != .write && op != .readFile && op != .writeFile then return v
+  if !op.fallible then return v
   let ok ← cmp .ne v (← emitConst 0)
   let tag ← alu .sub64 z ok
   let box ← emitCallSlot runtimeAllocIdx [tag, z]
@@ -2772,7 +2910,51 @@ private def emitProcess (op : ProcessOp) (args : List VReg) : LowerM VReg := do
   emitHeapStore box payload 8
   return box
 
-private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) : LowerM VReg := do
+/-- A large Nat is a pointer. It exceeds every arena capacity, so force
+    the ordinary out-of-range edge instead of shifting its address. -/
+private def resolveIndex (a : AnfAtom) : LowerM VReg := do
+  let raw ← resolveWord true a
+  if let .var v := a then
+    let s ← get
+    if !s.layout.wide.contains v && !s.scalarVars.contains v then
+      let i ← freshVReg
+      let odd ← aluImm .and64 (← resolveAtom a) 1
+      emitSlot (.select .i64 i odd raw (← emitConst 0xffffffffffffffff))
+      return i
+  return raw
+
+private def requireBound (ok : VReg) (code : UInt32 := 11) : LowerM Unit := do
+  let valid ← reserve
+  let fail ← reserve
+  branch ok valid fail
+  enter fail
+  sealAllocatedBlock (.trap code)
+  enter valid
+
+/-- For packed bytes, both the slow and fast edges use byte counts. -/
+private def writeByte (push : Bool) (a i v : VReg) : LowerM VReg := do
+  let fast ← reserve
+  let slow ← reserve
+  let done ← reserve true
+  let limit ← emitHeapLoad a (if push then ArrayLayout.capOff else ArrayLayout.sizeOff)
+  let fits ← cmp .ult i limit
+  let unique ← cmp .eq (← emitHeapLoad a 0) (← emitConst 1) true
+  branch (← alu .and64 fits unique) fast slow
+  enter fast
+  let addr ← alu .add64 a i
+  let out ← freshVReg .tok
+  emitSlot (.sliceStore .w8 out 0 addr v (← get).liveTok ArrayLayout.dataOff)
+  modify fun s => {s with liveTok := out}
+  if push then emitHeapStore a (← aluImm .add64 i 1) ArrayLayout.sizeOff
+  jump done [a]
+  enter slow
+  let result ← if push then emitCallSlot ByteOp.push.idx [a,v]
+                else emitCallSlot ByteOp.set.idx [a,i,v]
+  jump done [result]
+  enter done
+  return done.regs[0]!
+
+private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult := false) : LowerM VReg := do
   match op with
   | .atomicLoadU64 | .atomicStoreU64 | .atomicCasU64 | .atomicFetchAddU64 | .atomicFetchOrU64 | .atomicFenceSeqCst =>
     let words ← args.mapM (resolveWord true)
@@ -2826,7 +3008,23 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) : LowerM VReg
     let mask := b.abi.2
     if (← get).baseFuncs <= ByteOp.prepare.toNat || xs.length != mask.length then
       return ← emitCallSlot noReg []
-    let regs ← (mask.zip xs).mapM fun (raw,a) => resolveWord raw a
+    let regs ← (mask.zip xs).mapM fun (raw,a) => if raw then resolveIndex a else resolveAtom a
+    if let (.push, [a,v]) := (b,regs) then
+      return ← writeByte true a (← emitHeapLoad a ArrayLayout.sizeOff) v
+    if let (.set, [a,i,v]) := (b,regs) then return ← writeByte false a i v
+    -- Keep the same unsigned bound and trap code as ByteOp.get. The
+    -- scaled heap address only exists on the success edge.
+    if let (.get, [a,i]) := (b,regs) then
+      let read ← reserve
+      let fail ← reserve
+      branch (← cmp .ult i (← emitHeapLoad a ArrayLayout.sizeOff)) read fail
+      enter fail
+      sealAllocatedBlock (.trap 11)
+      enter read
+      let addr ← alu .add64 a i
+      let byte ← freshVReg
+      emitSlot (.sliceLoad .w8 true byte 0 addr (← get).liveTok ArrayLayout.dataOff)
+      if rawResult then return byte else return ← emitTag byte
     let result ← emitCallSlot b.idx regs
     if b.scalar then emitTag result else pure result
   | .literal bs, [] =>
@@ -2915,6 +3113,161 @@ private def updateArray (swap : Bool) (a i x : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
+private def flatSlot (a i : VReg) (stride : Nat) : LowerM VReg := do
+  let offset ← match stride with
+    | 1 => aluImm .shl64 i 3
+    | 2 => aluImm .shl64 i 4
+    | 4 => aluImm .shl64 i 5
+    | 8 => aluImm .shl64 i 6
+    | _ => alu .mul64 i (← emitConst (8 * stride).toUInt64)
+  alu .add64 a offset
+
+private def flatAlloc (stride : Nat) (cap : VReg) : LowerM VReg := do
+  -- Bound the product before scaling. The allocator independently checks
+  -- the physical word count against the actual arena limit.
+  if stride > 1 then
+    requireBound (← cmp .ule cap (← emitConst (0x1fffffffffffffff / stride.toUInt64))) 10
+  let words ← if stride == 1 then pure cap else alu .mul64 cap (← emitConst stride.toUInt64)
+  let a ← arrayCall ArrayLayout.alloc [words]
+  emitHeapStore a (← emitConst (rawArrayHeader stride)) 0
+  if stride > 1 then emitHeapStore a cap ArrayLayout.capOff
+  return a
+
+private def flatDisp (field : Nat) := ArrayLayout.dataOff + (8 * field).toUInt32
+
+private def storeFlat (base : VReg) (vs : List VReg) : LowerM Unit :=
+  vs.zipIdx.forM fun (v,j) => emitHeapStore base v (flatDisp j)
+
+/-- Shared arrays are prepared before any payload access. A failed set
+    or swap keeps its input, matching mach_array_set and mach_array_swap. -/
+private def updateFlat (stride : Nat) (op : FlatOp) (a i : VReg) (vs : List VReg) :
+    LowerM VReg := do
+  let push := op == .push
+  let swap := op == .swap
+  let done ← reserve true
+  let n ← emitHeapLoad a ArrayLayout.sizeOff
+  if !push then
+    let valid ← cmp .ult i n
+    let valid ← if swap then do alu .and64 valid (← cmp .ult vs[0]! n) else pure valid
+    let check ← reserve
+    let skip ← reserve
+    branch valid check skip
+    enter skip
+    jump done [a]
+    enter check
+  let slow ← reserve
+  let fast ← reserve
+  let write ← reserve true
+  let unique ← cmp .eq (← emitHeapLoad a 0) (← emitConst 1) true
+  let ok ← if push then do
+      alu .and64 unique (← cmp .ult n (← emitHeapLoad a ArrayLayout.capOff))
+    else pure unique
+  branch ok fast slow
+  enter fast
+  jump write [a]
+  enter slow
+  jump write [← arrayCall ArrayLayout.prepare [a,← emitConst (if push then 1 else 0)]]
+  enter write
+  let dst := write.regs[0]!
+  let p ← flatSlot dst (if push then n else i) stride
+  if swap then
+    let q ← flatSlot dst vs[0]! stride
+    for j in [:stride] do
+      let u ← emitHeapLoad p (flatDisp j)
+      let v ← emitHeapLoad q (flatDisp j)
+      emitHeapStore p v (flatDisp j)
+      emitHeapStore q u (flatDisp j)
+  else
+    storeFlat p vs
+    if push then emitHeapStore dst (← aluImm .add64 n 1) ArrayLayout.sizeOff
+  jump done [dst]
+  enter done
+  return done.regs[0]!
+
+private def lowerFlat (stride : Nat) (op : FlatOp) (args : List AnfAtom) (wide : Bool) :
+    LowerM VReg := do
+  if stride == 0 || stride > 8 then return ← emitCallSlot noReg []
+  match op, args with
+  | .reserve, [n] => flatAlloc stride (← resolveIndex n)
+  | .literal, xs =>
+    if xs.length % stride != 0 then return ← emitCallSlot noReg []
+    let n ← emitConst (xs.length / stride).toUInt64
+    let a ← flatAlloc stride n
+    storeFlat a (← xs.mapM (resolveWord true))
+    emitHeapStore a n ArrayLayout.sizeOff
+    return a
+  | .replicate, count :: xs =>
+    if xs.length != stride then return ← emitCallSlot noReg []
+    let n ← resolveIndex count
+    let vs ← xs.mapM (resolveWord true)
+    let a ← flatAlloc stride n
+    let loop ← reserve true
+    let fill ← reserve
+    let done ← reserve
+    jump loop [← emitConst 0]
+    enter loop
+    emitObs
+    let i := loop.regs[0]!
+    branch (← cmp .ult i n) fill done
+    enter fill
+    storeFlat (← flatSlot a i stride) vs
+    jump loop [← aluImm .add64 i 1]
+    enter done
+    emitHeapStore a n ArrayLayout.sizeOff
+    return a
+  | .read field fallback, [arr,idx] =>
+    if field >= stride then return ← emitCallSlot noReg []
+    let a ← resolveAtom arr
+    let i ← resolveIndex idx
+    let valid ← cmp .ult i (← emitHeapLoad a ArrayLayout.sizeOff)
+    let load := fun _ : Unit => do
+      let x ← emitHeapLoad (← flatSlot a i stride) (flatDisp field)
+      if wide then pure x else emitTag x
+    if let some d := fallback then
+      let read ← reserve
+      let miss ← reserve
+      let done ← reserve true
+      branch valid read miss
+      enter miss
+      jump done [← emitConst (if wide then d else tagScalar d)]
+      enter read
+      jump done [← load ()]
+      enter done
+      return done.regs[0]!
+    requireBound valid
+    load ()
+  | .set, a :: i :: xs =>
+    if xs.length != stride then return ← emitCallSlot noReg []
+    updateFlat stride op (← resolveAtom a) (← resolveIndex i) (← xs.mapM (resolveWord true))
+  | .push, a :: xs =>
+    if xs.length != stride then return ← emitCallSlot noReg []
+    updateFlat stride op (← resolveAtom a) noReg (← xs.mapM (resolveWord true))
+  | .swap, [a,i,j] =>
+    updateFlat stride op (← resolveAtom a) (← resolveIndex i) [← resolveIndex j]
+  | _, _ => emitCallSlot noReg []
+
+/-- All adjacent projections from one immutable row share the same
+    checked address. Stop at any other binding, including a rebinding of
+    an operand, so a mutation or an alternate path cannot bypass a test. -/
+private def rowReads (stride : Nat) (a i : AnfAtom) : AnfExp → List (AnfVar × Nat) × AnfExp
+  | e@(.letVal v (.runtimeCall (.flat w (.read col none)) [b,j]) rest) =>
+    if w == stride && col < w && a == b && i == j && a != .var v && i != .var v then
+      let (fields,tail) := rowReads stride a i rest
+      ((v,col)::fields,tail)
+    else ([],e)
+  | e => ([],e)
+
+private def lowerRow (stride : Nat) (arr idx : AnfAtom) (fields : List (AnfVar × Nat)) :
+    LowerM Unit := do
+  let a ← resolveAtom arr
+  let i ← resolveIndex idx
+  requireBound (← cmp .ult i (← emitHeapLoad a ArrayLayout.sizeOff))
+  let base ← flatSlot a i stride
+  for (v,col) in fields do
+    let x ← emitHeapLoad base (flatDisp col)
+    let r ← if (← get).layout.wide.contains v then pure x else emitTag x
+    bindAnfVar v r true
+
 private def needsWord (layout : FieldLayout) : AnfAtom → Bool
   | .var v => layout.wide.contains v
   | .scalar n => n >= 0x8000000000000000
@@ -2925,6 +3278,31 @@ private def boxWord (r : VReg) : LowerM VReg := do
   let ptr ← emitAlloc 0 1 1
   emitHeapStore ptr r 8
   return ptr
+
+/-- The array and the replaced cell must both be exclusive. Holding an
+    array alias keeps all of its elements live, even at element RC one.
+    The payload and index have already been evaluated before either store. -/
+private def setRawWord (a i value : VReg) : LowerM VReg := do
+  let read ← reserve
+  let check ← reserve
+  let write ← reserve
+  let slow ← reserve
+  let done ← reserve true
+  let valid ← cmp .ult i (← emitHeapLoad a ArrayLayout.sizeOff)
+  let unique ← cmp .eq (← emitHeapLoad a 0) (← emitConst 1) true
+  branch (← alu .and64 valid unique) read slow
+  enter read
+  let old ← emitHeapLoad (← arraySlot a i) ArrayLayout.dataOff
+  branch (← aluImm .and64 old 1) slow check
+  enter check
+  branch (← cmp .eq (← emitHeapLoad old 0) (← emitConst (reuseHeader 0 1 1))) write slow
+  enter write
+  emitHeapStore old value 8
+  jump done [a]
+  enter slow
+  jump done [← arrayCall ArrayLayout.set [a,i,← boxWord value]]
+  enter done
+  return done.regs[0]!
 
 private def papWord (a : AnfAtom) : LowerM VReg := do
   if needsWord (← get).layout a then boxWord (← resolveWord true a)
@@ -2944,12 +3322,45 @@ private def takeWord (v : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
+/-- Snapshot before even a post-call release of borrowed arguments.
+    Only the corresponding arm can claim a saved word. Inactive lanes
+    are opaque bits, never interpreted as references. -/
+private def saveResults (names : List AnfVar) : LowerM Unit := do
+  if names.isEmpty then return
+  let z ← emitConst 0
+  for (x,i) in names.zipIdx do
+    let r ← freshVReg
+    emitSlot (.sliceLoad .w64 true r 1 z (← get).liveTok (ReturnABI.offset i))
+    bindAnfVar x r
+
+private def publishResults (fields : List AnfAtom) (raw : Nat) : LowerM VReg := do
+  let scan := fields.length - raw
+  let words ← fields.zipIdx.mapM fun (a,i) => resolveWord (i >= scan) a
+  if !words.tail.isEmpty then
+    -- Never let a masked write in an undersized host view alias the
+    -- domain ID. The allocator checks the remaining stack independently.
+    let size ← freshVReg
+    emitSlot (.viewLen size 1 (← get).liveTok)
+    let ok ← reserve
+    let short ← reserve
+    branch (← cmp .uge size (← emitConst (8 * words.length).toUInt64)) ok short
+    enter short
+    sealAllocatedBlock (.trap 12)
+    enter ok
+    let z ← emitConst 0
+    for (r,i) in words.tail.zipIdx do
+      let tok ← freshVReg .tok
+      emitSlot (.sliceStore .w64 tok 1 z r (← get).liveTok (ReturnABI.offset i))
+      modify fun s => { s with liveTok := tok }
+  return words.head!
+
 def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
     (privateShell : Bool := false) : LowerM VReg := do
   let layout := (← get).layout
   let wide := layout.wide.contains dst
   match rhs with
-  | .runtimeCall op args => emitRuntimeCall op args
+  | .runtimeCall (.flat stride op) args => lowerFlat stride op args wide
+  | .runtimeCall op args => emitRuntimeCall op args wide
   | .atom a => resolveWord wide a
   | .prim op a b =>
     if let .fp fp := op then
@@ -2959,6 +3370,7 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
         return r
     -- UInt64.ofNat is a wide add-zero. Keep the high bit when
     -- materializing literals, including those later used as divisors.
+    if op == .bitOr && b == .scalar 0 then return ← resolveWord wide a
     if wide && op == .add && b == .scalar 0 then return ← resolveWord true a
     if op == .div || op == .mod then
       if let some d := literal? (← get) b then
@@ -2991,9 +3403,20 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
     let objR ← resolveAtom (.var obj)
     readField objR dst idx
   | .directCall fIdx args =>
+    if fIdx == ReturnABI.publish then
+      if args.isEmpty || args.length > ReturnABI.width + 1 then return noReg
+      return ← publishResults args (layout.rawCount dst)
+    if fIdx == ReturnABI.takeField || fIdx == ReturnABI.takeRaw then
+      if let [.scalar name] := args then
+        let r := ((← get).varMap.lookup name.toNat).getD noReg
+        if fIdx == ReturnABI.takeRaw && !wide then return ← emitTag r
+        return r
+      return noReg
     let aRegs ← callArgs fIdx args
     let base := (← get).baseFuncs
-    emitCallSlot (base + fIdx).toUInt16 aRegs
+    let primary ← emitCallSlot (base + fIdx).toUInt16 aRegs
+    if let some names := layout.snapshots.lookup dst then saveResults names
+    return primary
   | .mkPap fIdx arity captured =>
     if hasRuntime then
       let cRegs ← captured.mapM papWord
@@ -3029,19 +3452,20 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
       do emitHeapStore ptr (← resolveAtom e) (ArrayLayout.dataOff + (8*i).toUInt32)
     emitHeapStore ptr n ArrayLayout.sizeOff
     return ptr
-  | .arrayReserve cap => arrayCall ArrayLayout.alloc [← resolveWord true cap]
+  | .arrayReserve cap => arrayCall ArrayLayout.alloc [← resolveIndex cap]
   | .arrayReplicate count val =>
-    arrayCall ArrayLayout.replicate [← resolveWord true count, ← resolveAtom val]
+    arrayCall ArrayLayout.replicate [← resolveIndex count, ← resolveAtom val]
   | .arrayLen arr =>
-    emitTag (← emitHeapLoad (← resolveAtom (.var arr)) ArrayLayout.sizeOff)
+    let n ← emitHeapLoad (← resolveAtom (.var arr)) ArrayLayout.sizeOff
+    if wide then pure n else emitTag n
   | .arrayGet arr idx fallback =>
-    readArray (← resolveAtom (.var arr)) (← resolveWord true idx) fallback
+    readArray (← resolveAtom (.var arr)) (← resolveIndex idx) fallback
   | .arraySetCow arr idx val =>
-    updateArray false (← resolveAtom (.var arr)) (← resolveWord true idx) (← resolveAtom val)
+    updateArray false (← resolveAtom (.var arr)) (← resolveIndex idx) (← resolveAtom val)
   | .arrayPushCow arr val =>
     arrayCall ArrayLayout.push [← resolveAtom (.var arr), ← resolveAtom val]
   | .arraySwapCow arr i j =>
-    updateArray true (← resolveAtom (.var arr)) (← resolveWord true i) (← resolveWord true j)
+    updateArray true (← resolveAtom (.var arr)) (← resolveIndex i) (← resolveIndex j)
 
 /-- A local lowering pass may emit a pure scalar prefix and supply an already
 decoded condition when its remaining expression starts with an ifScalar. -/
@@ -3075,40 +3499,115 @@ def comparePrefix (rawInputs : Bool) : PrefixLowering := fun e => do
 private def altTag : AnfAlt → UInt16
   | .mk tag _ _ _ => tag
 
-private def dedupAltsByTag : List AnfAlt → List AnfAlt → List AnfAlt
-  | [], _ => []
-  | a :: rest, seen =>
-    if seen.any (fun s => altTag s == altTag a) then dedupAltsByTag rest seen
-    else a :: dedupAltsByTag rest (a :: seen)
+-- The kernel uses the structural first-occurrence specification. Native
+-- lowering keeps the same reversed accumulator plus its tag index.
+private def dedupAltsByTag (alts : List AnfAlt) :=
+  alts.eraseDupsBy (fun a b => altTag a == altTag b)
 
-private def insertAltByTag (a : AnfAlt) : List AnfAlt → List AnfAlt
-  | [] => [a]
-  | b :: bs => if altTag a < altTag b then a :: b :: bs else b :: insertAltByTag a bs
+private def indexAlts : List AnfAlt → Std.HashSet UInt16 → List AnfAlt → List AnfAlt
+  | [], _, acc => acc.reverse
+  | a :: rest, seen, acc =>
+    if seen.contains (altTag a) then indexAlts rest seen acc
+    else indexAlts rest (seen.insert (altTag a)) (a :: acc)
 
-private def sortAltsByTag (alts : List AnfAlt) : List AnfAlt :=
-  alts.foldr insertAltByTag []
+private def dedupAltsFast (alts : List AnfAlt) := indexAlts alts ∅ []
+
+@[csimp] private theorem dedupAltsByTag_eq : dedupAltsByTag = dedupAltsFast := by
+  have go (alts acc : List AnfAlt) (seen : Std.HashSet UInt16)
+      (ok : ∀ t, seen.contains t = acc.any (fun a => t == altTag a)) :
+      List.eraseDupsBy.loop (fun a b => altTag a == altTag b) alts acc =
+        indexAlts alts seen acc := by
+    induction alts generalizing acc seen with
+    | nil => rfl
+    | cons a alts ih =>
+      rw [List.eraseDupsBy.loop, indexAlts, ← ok]
+      cases seen.contains (altTag a)
+      · apply ih
+        intro t
+        simp only [Std.HashSet.contains_insert, ok, List.any_cons]
+        rw [show (altTag a == t) = (t == altTag a) by
+          rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, eq_comm]]
+      · exact ih acc seen ok
+  funext alts
+  exact go alts [] ∅ (by simp)
+
+private def uniqueKeys (seen : Std.HashSet Nat) : List Nat → Bool
+  | [] => true
+  | k :: ks => !seen.contains k && uniqueKeys (seen.insert k) ks
+
+private theorem uniqueKeys_iff (seen : Std.HashSet Nat) (ks : List Nat) :
+    uniqueKeys seen ks = true ↔ ks.Nodup ∧ ∀ k ∈ ks, k ∉ seen := by
+  induction ks generalizing seen with
+  | nil => simp [uniqueKeys]
+  | cons k ks ih =>
+    simp [uniqueKeys, ih, List.nodup_cons]
+    grind
+
+private def distinctKeys (ks : List Nat) := decide ks.Nodup
+private def distinctKeysFast (ks : List Nat) := uniqueKeys ∅ ks
+
+@[csimp] private theorem distinctKeys_eq : distinctKeys = distinctKeysFast := by
+  funext ks
+  rw [Bool.eq_iff_iff, distinctKeys, distinctKeysFast, uniqueKeys_iff]
+  simp
+
+-- List.foldr compiles to a backwards array traversal. Thus even on
+-- unvalidated inputs the first arm wins, exactly as in List.lookup.
+private def fillTable (lo width : Nat) (arms : List (Nat × UInt16)) (d : UInt16) :=
+  arms.foldr (fun (k, v) t =>
+    if lo ≤ k then t.setIfInBounds (k - lo) v else t) (Array.replicate width d)
+
+private theorem fillTable_at (lo width : Nat) (arms : List (Nat × UInt16)) (d : UInt16)
+    (i : Nat) :
+    let t := fillTable lo width arms d
+    t.size = width ∧ t[i]? = if i < width then some ((arms.lookup (lo + i)).getD d) else none := by
+  induction arms with
+  | nil => simp [fillTable, Array.getElem?_replicate]
+  | cons a arms ih =>
+    obtain ⟨k,v⟩ := a
+    change (let t := if lo ≤ k then (fillTable lo width arms d).setIfInBounds (k-lo) v
+                     else fillTable lo width arms d
+            t.size = width ∧ t[i]? = _)
+    dsimp only at ih ⊢
+    rw [List.lookup_cons]
+    by_cases hit : lo + i = k
+    · subst k
+      simp [Array.getElem?_setIfInBounds, ih.1]
+    · simp only [beq_eq_false_iff_ne.mpr hit]
+      split
+      · simp [Array.getElem?_setIfInBounds_ne (show k-lo ≠ i by omega), ih.1, ih.2]
+      · exact ih
 
 /-- Table positions are offsets from the minimum key. Holes select the default. -/
 def tableWords (lo width : Nat) (arms : List (Nat × UInt16)) (d : UInt16) : List UInt16 :=
   (List.range width).map fun i => (arms.lookup (lo + i)).getD d
 
+private def tableWordsExec (lo width : Nat) (arms : List (Nat × UInt16)) (d : UInt16) :=
+  (fillTable lo width arms d).toList
+
+@[csimp] private theorem tableWords_eq : tableWords = tableWordsExec := by
+  funext lo width arms d
+  apply List.ext_getElem?
+  intro i
+  conv => rhs; rw [tableWordsExec, Array.getElem?_toList, (fillTable_at lo width arms d i).2]
+  by_cases h : i < width
+  · rw [List.getElem?_eq_getElem (by simpa [tableWords] using h)]
+    simp [tableWords, h]
+  · rw [List.getElem?_eq_none (by simpa [tableWords] using Nat.le_of_not_gt h)]
+    simp [h]
+
 theorem tableWords_select (lo width : Nat) (arms : List (Nat × UInt16)) (d : UInt16)
     (i : UInt64) :
     tableTarget (tableWords lo width arms d) d i =
       if i.toNat < width then (arms.lookup (lo + i.toNat)).getD d else d := by
-  by_cases h : i.toNat < width
-  · rw [tableTarget_in_bounds _ _ _ (by simpa [tableWords])]
-    simp [tableWords, h]
-  · rw [tableTarget_out_of_bounds _ _ _ (by simp [tableWords]; omega)]
-    simp [h]
-
-#trjitt_verify_axioms tableWords_select
+  rw [tableTarget, tableWords_eq, tableWordsExec, Array.getElem?_toList, (fillTable_at lo width arms d i.toNat).2]
+  split <;> rfl
 
 /-- Construct a table only with a concrete miss edge and unambiguous keys. -/
 def makeTable? (lo width : Nat) (arms : List (Nat × UInt16)) (miss : Option UInt16) :
     Option (List UInt16) := do
   let d ← miss
-  guard (width < 65536 && (arms.map Prod.fst).Nodup &&
+  guard (width < 65536 && distinctKeys (arms.map Prod.fst) &&
     arms.all fun a => lo ≤ a.1 && a.1 < lo + width)
   return tableWords lo width arms d
 
@@ -3116,9 +3615,10 @@ def makeTable? (lo width : Nat) (arms : List (Nat × UInt16)) (miss : Option UIn
 theorem tooth_table_construction :
     makeTable? 2 4 [(5,7),(2,4)] (some 8) = some [4,8,8,7] ∧
     makeTable? 2 4 [(5,7),(2,4)] none = none ∧
-    makeTable? 2 4 [(5,7),(5,4)] (some 8) = none := by decide +kernel
-
-#trjitt_verify_axioms tooth_table_construction
+    makeTable? 2 4 [(5,7),(5,4)] (some 8) = none ∧
+    makeTable? 2 4 [(1,7)] (some 8) = none ∧
+    makeTable? 2 4 [(6,7)] (some 8) = none ∧
+    makeTable? 0 65536 [] (some 8) = none := by decide +kernel
 
 /-- Mixed representations use disjoint even (boxed) and odd (immediate) keys.
     This keeps the default correct even on a tag of the opposite representation. -/
@@ -3130,7 +3630,7 @@ private def denseKeys (alts : List AnfAlt) : Option (Bool × Bool × Nat × Nat 
     | .mk t s _ _ => if sc && bx then 2 * t.toNat + (if s then 1 else 0) else t.toNat
   let lo := keys.foldl min 131072
   let width := keys.foldl max 0 + 1 - lo
-  guard (width ≤ 2 * keys.length && width < 65536 && keys.Nodup)
+  guard (width ≤ 2 * keys.length && width < 65536 && distinctKeys keys)
   return (sc,bx,lo,width,keys)
 
 private def boxedKey (sr : VReg) : LowerM VReg := do
@@ -3242,8 +3742,6 @@ theorem tooth_pairRead :
     pairRead? (body 2 0) = none ∧ pairRead? (body 1 1) = none := by
   exact ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_pairRead
-
 private def tailTransfer (loop : Option (Nat × UInt16)) (base f : Nat)
     (a : UInt16) (n : UInt8) (t : VReg) : SinterSlot :=
   match loop with
@@ -3257,7 +3755,18 @@ theorem tooth_loopBack :
     tailTransfer none 14 3 3 2 4 = .tailCall 17 3 2 4 :=
   ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_loopBack
+/-- Only sink consecutive retains of actual numeric arguments. Raw
+    fromWord does not require an odd input, so it is always excluded. -/
+def guardedNumeric? (e : AnfExp) :
+    Option (List AnfVar × AnfVar × NumOp × List AnfAtom × AnfExp) := do
+  let .dup v b := e | none
+  let (vs,rest) := match b with
+    | .dup w next => ([v,w], next)
+    | _ => ([v],b)
+  let .letVal x (.runtimeCall (.numeric op) args) k := rest | none
+  guard (op != .fromWord && args.length == op.arity &&
+    vs.all fun y => args.contains (.var y))
+  return (vs,x,op,args,k)
 
 mutual
 /-- Lower an `AnfExp` terminating the current basic block, turning `jp`/`jmp`, `ifScalar`,
@@ -3269,6 +3778,24 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
   | fuel' + 1 =>
     let (rest, rawCond) ← fuse e
     if hasRuntime then
+      if let .letVal cell (.ctorBox 0 [word]) (.letVal dst (.arraySetCow arr i (.var v)) k) := rest then
+        if cell == v && cell != arr && !atomTouchesVar cell i && !expMentionsVar cell k &&
+            (← get).layout.rawCount cell == 1 && (← get).baseFuncs > ArrayLayout.get.toNat then
+          let r ← setRawWord (← resolveAtom (.var arr)) (← resolveWord true i) (← resolveWord true word)
+          bindAnfVar dst r
+          return ← lowerExpInBlock fuel' hasRuntime k fuse
+
+      if let .letVal _ (.runtimeCall (.flat w (.read _ none)) [a,i]) _ := rest then
+        if w > 1 && w <= 8 then
+          let (fields,tail) := rowReads w a i rest
+          if fields.length > 1 then
+            lowerRow w a i fields
+            return ← lowerExpInBlock fuel' hasRuntime tail fuse
+      if let some (vs,x,op,args,k) := guardedNumeric? rest then
+        if (← get).baseFuncs >= NumLayout.count then
+          let r ← emitNumeric op args vs
+          bindAnfVar x r op.rcFree
+          return ← lowerExpInBlock fuel' hasRuntime k fuse
       if let some (p,x,y,b) := pairRead? rest then
         let layout := (← get).layout
         if !layout.rawReads.contains x && !layout.rawReads.contains y then
@@ -3342,9 +3869,16 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       lowerExpInBlock fuel' hasRuntime body fuse
     | .jp jpId params jpBody body =>
       -- Allocate join-point target `SinterBlock` with block parameters `params`!
-      let (jpBlk, pRegs, tokP, pOff, pCnt) ← allocBlockHeader params
+      -- As on a self-tail edge, a wide parameter read as a floating
+      -- operand can travel in the FP bank, including on the initial jump.
+      let wide := (← get).layout.wide
+      let floats := if hasRuntime && params.any wide.contains then
+          let uses := floatUses jpBody {}
+          params.filter fun v => wide.contains v && uses.inputs.contains v
+        else []
+      let (jpBlk, pRegs, tokP, pOff, pCnt) ← allocBlockHeader params floats
       let saved ← get
-      let target := (jpId, jpBlk, params.map saved.layout.wide.contains)
+      let target := (jpId, jpBlk, params.map fun v => (wide.contains v, floats.contains v))
       modify fun s => { s with jpBlkMap := target :: s.jpBlkMap }
       lowerExpInBlock fuel' hasRuntime body fuse
       -- Now emit `jpBlk` (with `ObservePt` so backward jumps to `jpBlk` satisfy `checkObserveBounded`!)
@@ -3357,7 +3891,9 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       let jps := (← get).jpBlkMap
       match jps.find? (fun p => p.1 == jpId) with
       | some (_, tgtBlk, mask) =>
-        let aRegs ← args.zipIdx.mapM fun (a,i) => resolveWord (mask[i]?.getD false) a
+        let aRegs ← args.zipIdx.mapM fun (a,i) =>
+          let (wide,fp) := mask[i]?.getD (false,false)
+          if fp then resolveFloat a else resolveWord wide a
         let (aOff, aCnt) ← pushArgRegs aRegs
         let tok := (← get).liveTok
         sealAllocatedBlock (.br tgtBlk aOff aCnt tok)
@@ -3390,7 +3926,8 @@ def lowerExpInBlock (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
     with balanced binary-search splitting when `≥ 4` scalar arms. -/
 def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (savedVarMap : List (AnfVar × VReg)) (savedScalarVars : List AnfVar)
-    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering) : LowerM Unit := do
+    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
+    (sorted : Bool := false) : LowerM Unit := do
   match fuel with
   | 0 => sealAllocatedBlock (.trap 97)
   | fuel' + 1 =>
@@ -3415,10 +3952,8 @@ def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         lowerExpInBlock fuel' hasRuntime body fuse
     | _ =>
       if alts.length >= 4 then
-        let sorted := sortAltsByTag alts
-        let mid := sorted.length / 2
-        let left := sorted.take mid
-        let right := sorted.drop mid
+        let ordered := if sorted then alts else alts.mergeSort (fun a b => altTag a ≤ altTag b)
+        let (left, right) := ordered.splitAt (ordered.length / 2)
         let pivotTag := altTag right.head!
         let ltR ← cmp .ult sr (← emitConst (tagScalar pivotTag.toUInt64))
         let leftBlk ← reserve
@@ -3426,10 +3961,10 @@ def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         branch ltR leftBlk rightBlk
         modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
         enter leftBlk
-        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars left defBlk? fuse
+        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars left defBlk? fuse true
         modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
         enter rightBlk
-        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars right defBlk? fuse
+        lowerScalarAlts fuel' hasRuntime sr savedVarMap savedScalarVars right defBlk? fuse true
       else
         match alts with
         | AnfAlt.mk tag isSc fvars body :: rest =>
@@ -3451,7 +3986,8 @@ def lowerScalarAlts (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (`0` additional header loads!), using balanced binary search when `≥ 4` boxed arms. -/
 def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
     (savedVarMap : List (AnfVar × VReg)) (savedScalarVars : List AnfVar)
-    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering) : LowerM Unit := do
+    (alts : List AnfAlt) (defBlk? : Option Edge) (fuse : PrefixLowering)
+    (sorted : Bool := false) : LowerM Unit := do
   match fuel with
   | 0 => sealAllocatedBlock (.trap 97)
   | fuel' + 1 =>
@@ -3475,10 +4011,8 @@ def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
         lowerExpInBlock fuel' hasRuntime body fuse
     | _ =>
       if alts.length >= 4 then
-        let sorted := sortAltsByTag alts
-        let mid := sorted.length / 2
-        let left := sorted.take mid
-        let right := sorted.drop mid
+        let ordered := if sorted then alts else alts.mergeSort (fun a b => altTag a ≤ altTag b)
+        let (left, right) := ordered.splitAt (ordered.length / 2)
         let pivotTag := altTag right.head!
         let ltR ← cmp .ult tagR (← emitConst pivotTag.toUInt64)
         let leftBlk ← reserve
@@ -3486,10 +4020,10 @@ def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
         branch ltR leftBlk rightBlk
         modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
         enter leftBlk
-        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars left defBlk? fuse
+        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars left defBlk? fuse true
         modify fun s => { s with varMap := savedVarMap, scalarVars := savedScalarVars }
         enter rightBlk
-        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars right defBlk? fuse
+        lowerBoxedByTag fuel' hasRuntime sr tagR savedVarMap savedScalarVars right defBlk? fuse true
       else
         match alts with
         | AnfAlt.mk tag isSc fvars body :: rest =>
@@ -3555,10 +4089,10 @@ def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         let some targets := makeTable? lo width (keys.zip (arms.map Edge.id)) (some miss.id)
           | return ← sealAllocatedBlock (.trap 96)
         let st ← get
-        if st.args.size + targets.length > 65535 || st.blocks.size > 65536 then
+        if st.argWords.size + targets.length > 65535 || st.blocks.size > 65536 then
           return ← sealAllocatedBlock (.trap 97)
-        set { st with args := targets.foldl Array.push st.args }
-        sealAllocatedBlock (.brTable index st.args.size.toUInt16 width.toUInt16 miss.id st.liveTok)
+        set (st.pushWords targets true)
+        sealAllocatedBlock (.brTable index st.argWords.size.toUInt16 width.toUInt16 miss.id st.liveTok)
         (arms.zip alts).forM fun (edge,.mk _ isSc vars body) => do
           modify fun s => { s with varMap := saved.varMap, scalarVars := saved.scalarVars, jpBlkMap := saved.jpBlkMap }
           enter edge
@@ -3569,8 +4103,8 @@ def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         match def? with
         | some d => return ← lowerExpInBlock fuel' hasRuntime d fuse
         | none => return ← sealAllocatedBlock (.trap 96)
-      let scAlts := dedupAltsByTag (alts.filter fun | .mk _ isSc _ _ => isSc) []
-      let bxAlts := dedupAltsByTag (alts.filter fun | .mk _ isSc _ _ => !isSc) []
+      let scAlts := dedupAltsByTag (alts.filter fun | .mk _ isSc _ _ => isSc)
+      let bxAlts := dedupAltsByTag (alts.filter fun | .mk _ isSc _ _ => !isSc)
       let saved ← get
       let defBlk? : Option Edge ← match def? with
         | some _ => do let b ← reserve; pure (some b)
@@ -3653,23 +4187,21 @@ def modHasApplyN (m : AnfModule) : Bool :=
 /-- Sort sealed basic blocks into ascending `startOp` order and rewrite intra-procedure
     direct and table block targets so `blocks` partitions `0 .. numOps` contiguously
     (matching `Sinter.Cert.layoutFunc`'s `blk.startOp == first` invariant!). -/
-private def canonicalizeFuncBlocks (blocks : Array SinterBlock) (slots : Array SinterSlot)
-    (args : Array VReg) : Array SinterBlock × Array SinterSlot × Array VReg :=
-  let n := blocks.size
-  let indexed : List (Nat × SinterBlock) := (List.range n).map fun i => (i, blocks[i]!)
+private def canonicalizeFuncBlocks (st : LowerSt) :
+    Array SinterBlock × Array SinterSlot × Array VReg :=
+  let blocks := st.blocks
+  let slots := st.slots
+  let indexed := blocks.toList.zipIdx.map fun (b,i) => (i,b)
   let rec insertByStart (x : Nat × SinterBlock) : List (Nat × SinterBlock) → List (Nat × SinterBlock)
     | [] => [x]
     | y :: ys => if x.2.startOp.toNat < y.2.startOp.toNat then x :: y :: ys else y :: insertByStart x ys
   let sorted := indexed.foldr insertByStart []
-  let isAlreadySorted := (List.range n).all fun i =>
-    match (sorted.drop i).head? with
-    | some (oldIdx, _) => oldIdx == i
-    | none => true
-  if isAlreadySorted then (blocks, slots, args)
+  -- Pair each sealed block with its new ID once. Repeated drop from
+  -- the beginning of the sorted list used to cost two quadratic scans.
+  let numbered := sorted.zipIdx
+  if numbered.all (fun ((i,_),j) => i == j) then (blocks, slots, st.args id)
   else
-    let remapList : List (Nat × UInt16) :=
-      (List.range sorted.length).filterMap fun newIdx =>
-        ((sorted.drop newIdx).head?).map fun (oldIdx, _) => (oldIdx, newIdx.toUInt16)
+    let remapList := numbered.map fun ((i,_),j) => (i,j.toUInt16)
     let mapBlk (b : UInt16) : UInt16 :=
       match remapList.find? (fun p => p.1 == b.toNat) with
       | some (_, nb) => nb
@@ -3681,15 +4213,7 @@ private def canonicalizeFuncBlocks (blocks : Array SinterBlock) (slots : Array S
       | .brCond c tb tO tC fb fO fC tIn => .brCond c (mapBlk tb) tO tC (mapBlk fb) fO fC tIn
       | .brTable r o n d t => .brTable r o n (mapBlk d) t
       | other => other).toArray
-    -- Only the disjoint table windows contain block IDs.
-    let newArgs := slots.toList.foldl (init := args) fun acc sl =>
-      match sl with
-      | .brTable _ off n .. =>
-        (List.range n.toNat).foldl (init := acc) fun a i =>
-          let j := off.toNat + i
-          a.set! j (mapBlk a[j]!)
-      | _ => acc
-    (newBlocks, newSlots, newArgs)
+    (newBlocks, newSlots, st.args mapBlk)
 
 private abbrev PapTarget := AnfFunDecl × Nat
 
@@ -3797,7 +4321,7 @@ private def buildLeaf (base : Nat) (chunk : ApplyChunk) : SinterFunc :=
       let args ← takeCaptures chunk.arity clos uniq rs.tail
       dispatchCalls base idx args chunk.targets
   let (_,st) := act.run { baseFuncs := base }
-  let (blocks,slots,args) := canonicalizeFuncBlocks st.blocks st.slots st.args
+  let (blocks,slots,args) := canonicalizeFuncBlocks st
   SinterFunc.ofSlots s!"__sinter_apply_leaf_{chunk.proc}" arity.toUInt8 .i64
     st.regTypes blocks slots args
 
@@ -3915,7 +4439,7 @@ private def buildUnary (baseFuncs : Nat) (cands : List PapTarget)
     let supplied := [arg]
     emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied cands chunks
   let (_, st) := act.run { baseFuncs }
-  let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st.blocks st.slots st.args
+  let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st
   SinterFunc.ofSlots "__sinter_apply_1" 2 .i64 st.regTypes cBlocks cSlots cArgs
 
 /-- The exact path transfers captures once. Other applications retain
@@ -3944,7 +4468,7 @@ private def buildMulti (base k : Nat) (unary : UInt16)
     let cands := targets.filter fun (d,_) => k <= d.params.length
     emitApplyDispatch base clos index arity uniq args cands chunks
   let (_,st) := act.run { baseFuncs := base }
-  let (blocks,slots,args) := canonicalizeFuncBlocks st.blocks st.slots st.args
+  let (blocks,slots,args) := canonicalizeFuncBlocks st
   SinterFunc.ofSlots ("__sinter_apply_" ++ toString k) (k+1).toUInt8 .i64 st.regTypes blocks slots args
 
 private structure PapUses where
@@ -4025,29 +4549,63 @@ private def sendsInArms : List AnfAlt → Bool
   | .mk _ _ _ b :: rest => sendsPacket b || sendsInArms rest
 end
 
+mutual
+private def rcBlocks : AnfExp → Nat
+  | .drop _ b => 7 + rcBlocks b
+  | .dup _ b => 6 + rcBlocks b
+  | .reset _ _ _ fields b => 6 * fields.length + rcBlocks b
+  | .letVal _ _ b | .dropReuse _ b => rcBlocks b
+  | .jp _ _ a b | .ifScalar _ a b => rcBlocks a + rcBlocks b
+  | .cases _ as d => rcArmBlocks as + (match d with | some b => rcBlocks b | none => 0)
+  | _ => 0
+private def rcArmBlocks : List AnfAlt → Nat
+  | [] => 0
+  | .mk _ _ _ b :: rest => rcBlocks b + rcArmBlocks rest
+end
+
+mutual
+private def expNeedsLocalRow : AnfExp → Bool
+  | .reset .. => true
+  | .letVal _ (.ctorBox _ args) body =>
+    (args.length >= 1 && args.length <= 8) || expNeedsLocalRow body
+  | .letVal _ _ body | .dup _ body | .drop _ body | .dropReuse _ body => expNeedsLocalRow body
+  | .ifScalar _ t f | .jp _ _ t f => expNeedsLocalRow t || expNeedsLocalRow f
+  | .cases _ alts d =>
+    altsNeedLocalRow alts || match d with | some b => expNeedsLocalRow b | none => false
+  | _ => false
+
+private def altsNeedLocalRow : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: rest => expNeedsLocalRow b || altsNeedLocalRow rest
+end
+
 private def lowerWithConstants (enabled : Bool) (table : ClosedTable)
     (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat := 512)
     (fuse : PrefixLowering := noFusion) (applyFnIdx : Option UInt16 := none)
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
     (self : Option Nat := none) (decls : List AnfFunDecl := [])
-    (applyTwo applyThree : Option UInt16 := none) : SinterFunc × ClosedTable :=
+    (applyTwo applyThree dropFn : Option UInt16 := none) : SinterFunc × ClosedTable :=
   let paramVars := d.params.map Prod.fst
   let hasRt := runtimeFuncs.size >= 7
   let act : LowerM Unit := do
     let (b0, pRegs, tokP, pOff, pCnt) ← allocBlockHeader paramVars
     startAllocatedBlock b0 paramVars pRegs tokP pOff pCnt d.layout.scalarParams
     emitObs
+    if tmcSelf.isNone && runtimeFuncs.size > runtimeTransferIdx.toNat && expNeedsLocalRow d.body then
+      let zero ← emitConst 0
+      let row ← emitLocalRow zero
+      modify fun s => { s with localRowReg := some row }
     match tmcSelf, self with
     | some f, _ => if hasRt then startTmc f paramVars pRegs
     | none, some f => if hasSelfTail f d.body then startTailLoop f paramVars pRegs d.body
     | _, _ => pure ()
     let fusion := if hasRt && !d.layout.wide.isEmpty then comparePrefix true else fuse
     lowerExpInBlock fuel hasRt d.body fusion
-  let (_, st) := act.run { baseFuncs := runtimeFuncs.size, applyFnIdx, applyTwo, applyThree, wideArgs, decls,
+  let st := (act.run { baseFuncs := runtimeFuncs.size, applyFnIdx, applyTwo, applyThree, wideArgs, decls, dropFn,
                             closed := { enabled, table },
-                            layout := if hasRt then d.layout else {} }
-  let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st.blocks st.slots st.args
-  (SinterFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes cBlocks cSlots cArgs,
+                            layout := if hasRt then d.layout else {} }).2
+  let canon := canonicalizeFuncBlocks st
+  (SinterFunc.ofSlots d.name paramVars.length.toUInt8 .i64 st.regTypes canon.1 canon.2.1 canon.2.2,
     st.closed.table)
 
 /-- Lower a single `AnfFunDecl` into a `SinterFunc` (`ObservePt` emitted at procedure entry so mutual
@@ -4060,16 +4618,36 @@ def lowerAnfDecl (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat 
   (lowerWithConstants (!sendsPacket d.body) [] runtimeFuncs d fuel fuse applyFnIdx tmcSelf
     wideArgs self decls applyTwo applyThree).1
 
-/-- Lower a complete `ANF-Perceus` module (linking `runtimeFuncs` at `0..k-1` when provided, and
-    appending `__sinter_apply_1` automatically whenever `hasRuntime && modHasApplyN m`) into a
-    `SinterModule`. -/
-def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 512)
-    (fuse : PrefixLowering := noFusion)
-    (tmc : Nat → AnfFunDecl → Bool := fun _ _ => false) : SinterModule :=
+-- Expose each user function independently to the kernel. The compiled
+-- implementation maps arrays directly so native lowering stays linear.
+private def convertUsers (runtime users extra : Array SinterFunc) :=
+  let linked := runtime ++ users ++ extra
+  Array.mk (runtime.toList ++ users.toList.map (Opt.AeGraph.IfConvert.convert linked) ++ extra.toList)
+
+private def convertArray (runtime users extra : Array SinterFunc) :=
+  let linked := runtime ++ users ++ extra
+  runtime ++ users.map (Opt.AeGraph.IfConvert.convert linked) ++ extra
+
+@[csimp] private theorem convertUsers_eq : convertUsers = convertArray := by
+  funext runtime users extra
+  apply Array.ext'
+  simp [convertUsers, convertArray]
+
+/-- Construct all user declarations before applying SSA conversions that
+need the complete callee table. The second array holds application stubs. -/
+def lowerUserDecls (m : AnfModule) (runtimeFuncs : Array SinterFunc) (fuel : Nat)
+    (fuse : PrefixLowering) (tmc : Nat → AnfFunDecl → Bool) :
+    Array SinterFunc × Array SinterFunc :=
   let hasRt := runtimeFuncs.size >= 7
+  -- Budget inline RC by its estimated CFG growth. A shared reset
+  -- retains each scanned field and a release includes a shallow drain.
+  -- Keep procedure and PAP target indices stable when adding a helper.
+  let outline := fun (d : AnfFunDecl) => decide (rcBlocks d.body ≥ 48)
+  let share := hasRt && m.funcs.any outline
+  let dropIdx := (runtimeFuncs.size + m.funcs.length).toUInt16
   let needApply := hasRt && modHasApplyN m
   let applyIdx? : Option UInt16 :=
-    if needApply then some (runtimeFuncs.size + m.funcs.length).toUInt16 else none
+    if needApply then some (dropIdx + (if share then 1 else 0)) else none
   let wideArgs := if hasRt then (m.funcs.map fun d =>
     d.params.map fun p => d.layout.wide.contains p.1).toArray else #[]
   let use := if needApply then m.funcs.foldl (fun u d => collectPap u d.body) {targets := ⟨Array.replicate m.funcs.length 0⟩} else {}
@@ -4078,13 +4656,16 @@ def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #
   let three := if use.three then some (unary + (if use.two then 2 else 1)) else none
   let canIntern := !m.funcs.any (fun d => sendsPacket d.body)
   let userFuncs := if hasRt then
-      (m.funcs.zipIdx.foldl (init := (#[], [])) fun (fs,table) (d,i) =>
+      (m.funcs.zipIdx.foldl (init := ([], [])) fun (fs,table) (d,i) =>
         let loop := if tmc i d then some i else none
-        let (fn,table') := lowerWithConstants canIntern table runtimeFuncs d fuel fuse applyIdx?
-          loop wideArgs (some i) m.funcs two three
-        (fs.push fn, table')).1
+        let lowered := lowerWithConstants canIntern table runtimeFuncs d fuel fuse applyIdx?
+          loop wideArgs (some i) m.funcs two three (if share && outline d then some dropIdx else none)
+        (lowered.1 :: fs, lowered.2)).1.reverse.toArray
     else (m.funcs.zipIdx.map fun (d,i) =>
       lowerAnfDecl runtimeFuncs d fuel fuse applyIdx? none wideArgs (some i) [] two three).toArray
+  let userFuncs := if !share then userFuncs else
+    userFuncs.push (lowerAnfDecl runtimeFuncs {
+      name := "__sinter_release", params := [(0,.owned)], body := .drop 0 (.ret (.scalar 0)) })
   let extraFuncs := if !needApply then #[] else
     let targets := papTargets m.funcs use
     let counts := [1] ++ (if use.two then [2] else []) ++ (if use.three then [3] else [])
@@ -4093,12 +4674,26 @@ def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #
       if k == 1 then buildUnary runtimeFuncs.size targets chunks
       else buildMulti runtimeFuncs.size k unary targets chunks
     (roots ++ chunks.map (buildLeaf runtimeFuncs.size)).toArray
+  (userFuncs, extraFuncs)
+
+def linkUserDecls (runtimeFuncs : Array SinterFunc) (entry : Nat)
+    (parts : Array SinterFunc × Array SinterFunc) : SinterModule :=
+  let userFuncs := parts.1
+  let extraFuncs := parts.2
   -- Never silently wrap a callee index into a different procedure.
   if runtimeFuncs.size + userFuncs.size + extraFuncs.size > 65535 then
     { funcs := #[], entryFunc := noReg }
   else
-    { funcs     := runtimeFuncs ++ userFuncs ++ extraFuncs
-      entryFunc := (runtimeFuncs.size + m.entryFunc).toUInt16 }
+    { funcs     := convertUsers runtimeFuncs userFuncs extraFuncs
+      entryFunc := (runtimeFuncs.size + entry).toUInt16 }
+
+/-- Lower a complete `ANF-Perceus` module (linking `runtimeFuncs` at `0..k-1` when provided, and
+    appending `__sinter_apply_1` automatically whenever `hasRuntime && modHasApplyN m`) into a
+    `SinterModule`. -/
+def lowerAnfToSinterModule (m : AnfModule) (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 512)
+    (fuse : PrefixLowering := noFusion)
+    (tmc : Nat → AnfFunDecl → Bool := fun _ _ => false) : SinterModule :=
+  linkUserDecls runtimeFuncs m.entryFunc (lowerUserDecls m runtimeFuncs fuel fuse tmc)
 
 end LowerM
 

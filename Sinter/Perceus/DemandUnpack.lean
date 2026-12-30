@@ -152,10 +152,6 @@ private theorem solve_fixed (ds : List AnfFunDecl) (n : Nat) (t : Table)
 theorem analyze_fixed (ds : List AnfFunDecl) : analyze ds = round ds (analyze ds) :=
   solve_fixed ds _ _ (Nat.le_refl _)
 
-#trjitt_verify_axioms progress
-#trjitt_verify_axioms solve_fixed
-#trjitt_verify_axioms analyze_fixed
-
 /-- The syntactic scope guard preserves failed lookups even on open ANF.
     The tagged ABI encodes this ANF literal as erasedScalarWord. -/
 def eraseOne (bound : List Nat) (ds : Row) : AnfAtom → AnfAtom
@@ -360,7 +356,6 @@ private theorem erase_args_ok {b : List Nat} {ρ σ : PureEnv} (s : Scoped b ρ 
     generalize evalPureAtoms σ _ = ws at *
     cases ha <;> cases hs <;> first | exact .none | exact .some ⟨by assumption,by assumption⟩
 
-
 private theorem fixed_row {α : Type} (f : α → α → α) (k : Nat) {a : α}
     {xs ys : List α} (h : xs = raiseWith f xs ys) (hy : ys[k]? = some a) :
     ∀ v, xs[k]? = some v → v = f v a := by
@@ -468,7 +463,6 @@ private theorem apply_ok {ds : List AnfFunDecl} {n : Nat}
       · simp [he]
   rw [run,run,ih f _ _ (related_refl _ _)]
   simp only [ap _ _]
-
 
 private def Rhs (ds : List AnfFunDecl) (n : Nat) :=
   ∀ b ρ σ r, Scoped b ρ σ → Agree ρ σ (rhs (analyze ds) r) →
@@ -657,36 +651,6 @@ private theorem simulation (ds : List AnfFunDecl) (n : Nat) :
   | succ n ih =>
     exact ⟨exp_ok ih.1 ih.2.1,rhs_ok (call_ok ih.1) ih.2.2,apply_ok (call_ok ih.1) ih.2.2⟩
 
-#trjitt_verify_axioms plus_zero
-#trjitt_verify_axioms join_zero
-#trjitt_verify_axioms many_zero
-#trjitt_verify_axioms seq
-#trjitt_verify_axioms choice
-#trjitt_verify_axioms read
-#trjitt_verify_axioms reads
-#trjitt_verify_axioms unknown
-#trjitt_verify_axioms lookup_bind
-#trjitt_verify_axioms scope_bind
-#trjitt_verify_axioms bind_cons
-#trjitt_verify_axioms scope_many
-#trjitt_verify_axioms agree_bind
-#trjitt_verify_axioms agree_many
-#trjitt_verify_axioms related_length
-#trjitt_verify_axioms related_refl
-#trjitt_verify_axioms erase_args_ok
-#trjitt_verify_axioms fixed_row
-#trjitt_verify_axioms row_ok
-#trjitt_verify_axioms params_ok
-#trjitt_verify_axioms empty_scope
-#trjitt_verify_axioms direct_ok
-#trjitt_verify_axioms apply_ok
-#trjitt_verify_axioms rhs_ok
-#trjitt_verify_axioms call_ok
-#trjitt_verify_axioms arms_ok
-#trjitt_verify_axioms erase_cases
-#trjitt_verify_axioms exp_ok
-#trjitt_verify_axioms simulation
-
 end Demand
 
 /-- Same observation at every fuel, including failures, unbound operands,
@@ -695,9 +659,6 @@ theorem eliminateAbsentParams_sound (m : AnfModule) (fuel : Nat) (vs : List Pure
     evalPureModule fuel (eliminateAbsentParams m) vs = evalPureModule fuel m vs :=
   (Demand.call_ok (Demand.simulation m.funcs fuel).1 m.entryFunc vs vs
     (Demand.related_refl _ _)).symm
-
-#trjitt_verify_axioms eliminateAbsentParams_sound
-
 
 namespace Demand
 
@@ -738,9 +699,6 @@ theorem tooth_rare :
     eraseArgs [0] [.usedOnce] [.var 0] = [.var 0] ∧
     tagScalar 0 = erasedScalarWord :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms mutual_absence
-#trjitt_verify_axioms tooth_rare
 
 end Demand
 
@@ -825,7 +783,6 @@ def unpackNestedProducts (tag : UInt16) (fs : List Field) : AnfRhs :=
   .ctorBox tag (orderFields (mask (fs.map Field.shape)) (fs.flatMap Field.atoms))
 
 namespace Unpack
-
 
 private theorem width (fs : List Field) :
     (fs.flatMap Field.atoms).length = (mask (fs.map Field.shape)).length := by
@@ -957,7 +914,6 @@ private theorem nested_success {ρ : PureEnv} {fs : List Field} {vs : List PureV
     obtain ⟨i,hi,rfl⟩ := List.getElem_of_mem ha'
     exact ⟨_,eval_at hw i hi⟩
 
-
 private theorem read_slots (obj : PureVal) (ids : List Nat) (xs : List PureVal)
     (len : ids.length = xs.length)
     (ok : ∀ i, (hi : i < ids.length) → project obj ids[i] = xs[i]?) :
@@ -1012,18 +968,6 @@ private theorem restore_ok (ρ : PureEnv) (o : PureVal) (pre : List Shape)
       simp only [reads,Option.bind_eq_bind,Option.bind_some,sh,hv,tail] <;>
       simp_all only [hv,Option.some.injEq,Option.bind_some]
 
-#trjitt_verify_axioms width
-#trjitt_verify_axioms eval_len
-#trjitt_verify_axioms eval_at
-#trjitt_verify_axioms eval_success
-#trjitt_verify_axioms reorder_eval
-#trjitt_verify_axioms split_fields
-#trjitt_verify_axioms field_len
-#trjitt_verify_axioms field_eval
-#trjitt_verify_axioms nested_success
-#trjitt_verify_axioms read_slots
-#trjitt_verify_axioms restore_ok
-
 end Unpack
 
 /-- The actual ctorBox and its projection sequence implement the original
@@ -1048,9 +992,6 @@ theorem unpackNestedProducts_sound (ds : List AnfFunDecl) (ρ : PureEnv) (n : Na
     intro i hi
     simp only [List.flatMap_nil,List.length_nil,Nat.zero_add,List.nil_append]
     exact orderFields_project _ vs ((eval_len h).symm.trans (width fs)) i hi
-
-#trjitt_verify_axioms unpackNestedProducts_sound
-
 
 namespace Unpack
 
@@ -1093,10 +1034,6 @@ theorem tooth_layout :
     findMatchingPureAlt (.ctor 7 [.array [],.ctor 2 [],.scalar 5,.scalar 6,.scalar 9])
       [.mk 7 false [0,1,2] (.ret (.var 1))] = none :=
   ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms cases_sound
-#trjitt_verify_axioms mixed_products
-#trjitt_verify_axioms tooth_layout
 
 end Unpack
 end Sinter.Perceus

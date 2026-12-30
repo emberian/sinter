@@ -26,15 +26,11 @@ theorem laws {op : AnfPrimOp} {z : UInt64} (ok : unit? op = some z) (a b c : UIn
   rw [UInt64.toNat_and,Nat.and_comm]
   exact (Nat.and_two_pow_sub_one_eq_mod a.toNat 64).trans (Nat.mod_eq_of_lt a.toNat_lt)
 
-#trjitt_verify_axioms laws
-
 theorem commutative {op : AnfPrimOp} {z : UInt64} (ok : unit? op = some z) (a b : UInt64) :
     evalAnfPrim op a b = evalAnfPrim op b a := by
   cases op <;> simp [unit?] at ok <;>
     simp [evalAnfPrim, UInt64.add_comm, UInt64.mul_comm, UInt64.or_comm,
       UInt64.and_comm, UInt64.xor_comm]
-
-#trjitt_verify_axioms commutative
 
 structure Plan where
   self : Nat
@@ -269,7 +265,6 @@ theorem Fits.front (h : Fits c acc ρ σ) :
   | none => rfl
   | some a => exact h.2 a rfl
 
-
 def invoke (ds : Table) (i f : Nat) (vs : List PureVal) :=
   evalPureModule i ⟨ds,f⟩ vs
 
@@ -417,7 +412,6 @@ theorem unchanged (calls : Calls c ds os fw i j) (rhs : RhsOk c ds os fw i j)
   all_goals
     rw [evalPureExp,evalPureExp]
     repeat' first | exact ih _ _ _ ok jp | exact same _ _ | split
-
 
 def combine (c : Plan) (a : Option PureVal) (x : Option PureVal) :=
   match a with | some (.scalar y) => x.bind (act c y) | _ => none
@@ -578,9 +572,6 @@ theorem site_ok {r : Nat} {xs : List AnfAtom} {e : AnfExp}
     (congrArg (fun t => evalPureExp i ds ρ [] (.letVal y t (.ret (.var y)))) heq).trans
       (swap_step law i y ρ _ _),rfl,ha,hr,hxs⟩
 
-#trjitt_verify_axioms swap_step
-#trjitt_verify_axioms site_ok
-
 theorem recurse (law : unit? c.op = some c.unit) (calls : Calls c ds os fw i j)
     (h : Fits c acc ρ σ) {r : Nat} {xs : List AnfAtom} {e : AnfExp}
     (hs : (site c r xs e).isSome = true) :
@@ -687,7 +678,6 @@ theorem edited {n : Nat} (law : unit? c.op = some c.unit)
         dsimp only at h
         simp only [he,h.1]
         exact ih _ _ _ _ (fit.many h.2.1 vs) h.2.2
-
 
 structure Extension (c : Plan) (ds os : Table) (d : AnfFunDecl) : Prop where
   atSelf : ds[c.self]? = some d
@@ -849,5 +839,3 @@ theorem tailModMonoid_sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :
   split
   · exact (sweep _ _ _ (by assumption)).2 xs v
   · rfl
-
-#trjitt_verify_axioms tailModMonoid_sound

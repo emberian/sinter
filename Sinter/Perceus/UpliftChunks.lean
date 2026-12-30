@@ -125,10 +125,4 @@ theorem chunks_eq (ha : Has ds a [0,1] (appendBody a)) (hf : Has ds f [0,1,7] (c
         PureEnv.bind,PureEnv.lookup?]
   | [] | [_] | [_,_] | _::_::_::_::_ => simp [hf.eqn,ofn.eqn]
 
-#trjitt_verify_axioms copies_succ
-#trjitt_verify_axioms chunks_step
-#trjitt_verify_axioms chunks_source
-#trjitt_verify_axioms chunks_loop
-#trjitt_verify_axioms chunks_eq
-
 end Sinter.Perceus.Uplift

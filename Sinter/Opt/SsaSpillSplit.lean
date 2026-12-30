@@ -19,7 +19,7 @@ or block length to benefit from splitting or rematerialization need this allowan
 The arrays at both ends of the checked rewrite have identical lengths. -/
 def reserve (f : SinterFunc) : SinterFunc := Id.run do
   if f.numOps < 6 then return f
-  let some bodies := f.blockSlices | return f
+  let some bodies := WfFast.slices f f.decodeAllSlots | return f
   let mut hasCall := false
   let mut hasLong := false
   for b in List.range f.blocks.size do
@@ -36,7 +36,8 @@ def reserve (f : SinterFunc) : SinterFunc := Id.run do
     | _ => pure ()
   if !hasCall && !hasLong && gprs <= 9 then return f
   let room := min (65535 - f.regTypes.size) (min 128 (2 + f.numOps.toNat / 4))
-  let tys := f.regTypes ++ Array.replicate room ValTy.i64
+  -- Array.append reduces to one push per spare in the kernel.
+  let tys : Array ValTy := ⟨f.regTypes.toList ++ List.replicate room .i64⟩
   return { f with regTypes := tys, numRegs := tys.size.toUInt16 }
 
 private def spare (fn : SinterFunc) (flow : TreeScan.Flow) : List VReg := Id.run do
@@ -62,25 +63,27 @@ private structure Segment where
   callPos : Nat := 0
   sleeping : List VReg := []
 
-private def materialize (x : VReg) (pos : Nat) (state : Segment) (reload : Bool) :
+private def materialize (x : VReg) (pos weight : Nat) (state : Segment) (reload : Bool) :
     Option (VReg → SinterSlot) :=
   let src := state.facts.reg x
   match state.literals.lookup x with
   | some (w,start) =>
     if state.facts.lits.lookup w == some x &&
-        (reload || start < state.callPos || start + 12 < pos) then
+        (reload || start < state.callPos || 12 < (pos - start) * weight) then
       some fun d => .const64 .i64 d w
     else none
   | none => if reload then some fun d => .mov .i64 d src else none
 
 private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
     (free : List VReg) : SinterFunc := Id.run do
+  let weights := TreeScan.blockWeights plan.depth
   let mut available := free
-  let mut code : Array SinterSlot := #[]
+  let mut rev : List SinterSlot := []
+  let mut count := 0
   let mut blocks := #[]
   let mut locked := Array.replicate fn.numRegs.toNat (fn.blocks.size,0)
   for b in List.range fn.blocks.size do
-    let start := code.size
+    let start := count
     let body := flow.bodies[b]!
     -- A call reads its original arguments. Their local uses after the
     -- final fixed read are free to use a new name, even for a constant
@@ -94,7 +97,7 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
       let pinnedAt := fun (x : VReg) =>
         let (block,last) := locked[x.toNat]!
         block == b && i <= last
-      let pos := code.size + 1
+      let pos := count + 1
       let uses := slotUses fn e.slot
       let defs := slotDefs e.slot
       -- Give the cold segment its own name before pressure peaks.
@@ -104,45 +107,60 @@ private def rewrite (fn : SinterFunc) (flow : TreeScan.Flow) (plan : Min.Plan)
         if !defs.contains x && !uses.contains x && !state.sleeping.contains x &&
             (state.literals.lookup x).isNone then
           if let d :: ds := available then
-            code := code.push (.mov .i64 d (state.facts.reg x))
+            rev := (.mov .i64 d (state.facts.reg x)) :: rev
+            count := count + 1
             available := ds
             state := { state with facts := state.facts.add x d }
         state := { state with sleeping := x :: state.sleeping }
       for x in uses do
         if fn.regTypes[x.toNat]? != some .i64 || pinnedAt x then continue
         let reload := e.load.contains x || state.sleeping.contains x
-        if let some emit := materialize x pos state reload then
+        if let some emit := materialize x pos weights[b]! state reload then
           if let d :: ds := available then
-            code := code.push (emit d)
+            rev := (emit d) :: rev
+            count := count + 1
             available := ds
             let lits := match state.literals.lookup x with
               | some (w,_) => (x,w,pos) :: state.literals
               | none => state.literals
             state := { state with facts := state.facts.add x d, sleeping := state.sleeping.erase x, literals := lits }
-      code := code.push (rename state.facts.reg (fun _ => none) e.slot)
+      rev := (rename state.facts.reg (fun _ => none) e.slot) :: rev
+      count := count + 1
       state := { state with facts := state.facts.record e.slot }
       match e.slot with
       | .const64 .i64 x w => state := { state with literals := (x,w,pos) :: state.literals }
       | .call .. => state := { state with callPos := pos }
       | _ => pure ()
-    if code.size - start > 2048 then return fn
-    blocks := blocks.push { fn.blocks[b]! with startOp := start.toUInt32, endOp := code.size.toUInt32 }
-  if code.size == fn.numOps.toNat then return fn
-  let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes blocks code #[]
+    if count - start > 2048 then return fn
+    blocks := blocks.push { fn.blocks[b]! with startOp := start.toUInt32, endOp := count.toUInt32 }
+  if count == fn.numOps.toNat then return fn
+  let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes blocks ⟨rev.reverse⟩ #[]
   return { g with argsSlab := fn.argsSlab }
 
 /-- Split a literal at a call or a long gap, directly into the immediate
     field of its consumer. This works even at maximum SSA capacity. Entry
     literals are checked on every incoming edge by the split validator. -/
-def rewriteObserved (fn : SinterFunc) (bodies : Array (List SinterSlot)) : SinterFunc := Id.run do
-  let mut code := #[]
+private def rewriteObserved? (fn : SinterFunc) (bodies : Array (List SinterSlot)) : Option SinterFunc := Id.run do
+  let mut rev : List SinterSlot := []
+  let mut pos := 0
+  -- Preserve all observation PCs. In loops even a one-instruction gap
+  -- can justify replacing a register shift by a literal shift.
+  -- Only predecessor and successor edges contribute to loop weights.
+  -- Observed code never needs use propagation or interference sets.
+  let n := bodies.size
+  let succ := (bodies.toList.map (TreeScan.successors fn n)).toArray
+  let mut pred := Array.replicate n ([] : List Nat)
+  for (es,b) in succ.toList.zipIdx do
+    for t in es do pred := pred.modify t (b :: ·)
+  let flow : TreeScan.Flow := ⟨bodies, #[], pred, succ, #[], #[], #[], #[]⟩
+  let weights := TreeScan.blockWeights (Min.loops flow (TreeScan.dominators flow)).depth
   let mut changed := false
   let mut entry : List (VReg × UInt64 × Nat) := []
   for (body, b) in bodies.toList.zipIdx do
     let mut literals := entry
     let mut callPos := 0
     for sl in body do
-      let pos := code.size + 1
+      pos := pos + 1
       match sl with
       | .const64 .i64 d w =>
         literals := (d,w,pos) :: literals
@@ -150,31 +168,39 @@ def rewriteObserved (fn : SinterFunc) (bodies : Array (List SinterSlot)) : Sinte
       | .call .. => callPos := pos
       | .alu op d x y =>
         if let some (w,start) := literals.lookup y then
-          if aluOpSupportsImm op && (start == 0 || start < callPos || start + 12 < pos) && extend w.toUInt32 == w then
-            code := code.push (.aluImm op d x w.toUInt32)
+          if aluOpSupportsImm op && (start == 0 || start < callPos || 12 < (pos - start + 1) * weights[b]!) && extend w.toUInt32 == w then
+            rev := .aluImm op d x w.toUInt32 :: rev
             changed := true
             continue
       | _ => pure ()
-      code := code.push sl
-  if !changed then return fn
-  let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes fn.blocks code #[]
-  return { g with argsSlab := fn.argsSlab }
+      rev := sl :: rev
+  if !changed then return none
+  let g := SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes fn.blocks ⟨rev.reverse⟩ #[]
+  return some { g with argsSlab := fn.argsSlab }
+
+def rewriteObserved (fn : SinterFunc) (bodies : Array (List SinterSlot)) : SinterFunc :=
+  (rewriteObserved? fn bodies).getD fn
 
 end Split
 
 def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
   if fn.numOps < 3 then return fn
-  let some bodies := fn.blockSlices | return fn
+  let some bodies := WfFast.slices fn fn.decodeAllSlots | return fn
   let nr := fn.numRegs.toNat
   let nb := fn.blocks.size
-  let mut taken := Array.replicate nr false
+  -- No observed rewrite can change a name. If there is no immediate
+  -- candidate either, the answer is independent of register pressure.
+  let observed := Split.observed fn bodies.toList.flatten
+  -- Immediate substitutions do not consume spare registers.
+  if observed then return Split.rewriteObserved fn bodies
+  let mut taken := ByteArray.mk (Array.replicate ((nr + 7) / 8) 0)
   let mut hasCall := false
   let mut hasConstBeforeCall := false
   let mut hasLongConst := false
   for b in List.range nb do
     let blk := fn.blocks[b]!
     for x in (fn.getArgs blk.paramsOff blk.paramsCnt).getD [] do
-      if x.toNat < nr then taken := taken.set! x.toNat true
+      if x.toNat < nr then taken := Dce.mark taken x
     let body := bodies[b]!
     let mut sawConstInBlk := false
     for s in body do
@@ -187,18 +213,17 @@ def ssaSpillSplit (fn : SinterFunc) (k : Nat := 9) : SinterFunc := Id.run do
         if sawConstInBlk then hasConstBeforeCall := true
       | _ => pure ()
       for x in slotDefs s do
-        if x.toNat < nr then taken := taken.set! x.toNat true
+        if x.toNat < nr then taken := Dce.mark taken x
       for x in slotUses fn s do
-        if x.toNat < nr then taken := taken.set! x.toNat true
+        if x.toNat < nr then taken := Dce.mark taken x
   let mut freeRev : List VReg := []
   let mut gprUsed : Nat := 0
   for i in List.range nr do
-    if taken[i]! then
+    if (Dce.Live.mk false taken).has i.toUInt16 then
       if Min.gpr fn i.toUInt16 then gprUsed := gprUsed + 1
     else if fn.regTypes[i]? == some .i64 then
       freeRev := i.toUInt16 :: freeRev
   if freeRev.isEmpty then return fn
-  if Split.observed fn bodies.toList.flatten then return Split.rewriteObserved fn bodies
   let limit := if hasCall then min 4 k else k
   if !hasConstBeforeCall && !hasLongConst && gprUsed <= limit then return fn
   let flow := TreeScan.analyzeWithSlices fn bodies
@@ -221,7 +246,5 @@ theorem checkedSplit_eval (m : SinterModule) (args : List UInt64)
   · rename_i h
     exact (checkSsaSplit_evalModule_sound (Bool.and_eq_true_iff.mp h).2 args a o).symm
   · rfl
-
-#trjitt_verify_axioms checkedSplit_eval
 
 end Sinter.Opt

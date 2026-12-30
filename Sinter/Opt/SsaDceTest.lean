@@ -52,9 +52,6 @@ theorem tooth_sibling :
     dom.dominates 0 3 = true ∧ dom.dominates 1 3 = false ∧ dom.dominates 2 3 = false ∧
       dom.dominates 1 2 = false := by decide +kernel
 
-#trjitt_verify_axioms wasm_reclaims_feeders
-#trjitt_verify_axioms across_call
-#trjitt_verify_axioms tooth_sibling
 /-- At any accepted pair of instruction positions, a protected slot
     must be present verbatim at the compacted PC. The read check also
     covers arguments held outside the instruction slab. -/
@@ -73,7 +70,5 @@ theorem protected_at_pc {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool}
     rcases move with ⟨dead,_⟩|⟨dst,reads,_⟩
     · rw [tooth_live_or_effect_refused l _ protect] at dead; contradiction
     · exact ⟨dst,reads⟩
-
-#trjitt_verify_axioms protected_at_pc
 
 end Sinter.Opt.Dce

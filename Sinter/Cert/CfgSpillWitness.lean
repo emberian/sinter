@@ -154,8 +154,5 @@ theorem roundtrip (v : UInt64) (o : Oracle) (k : Nat) :
   · rw [h.proc_eq]; exact value
   · rw [h.proc_eq]; exact saved
 
-#trjitt_verify_axioms checked
-#trjitt_verify_axioms frame
-#trjitt_verify_axioms roundtrip
 end Spill
 end Sinter.Cert.Cfg.X

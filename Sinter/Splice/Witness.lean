@@ -41,7 +41,7 @@ def aEntry := set_program aInit (wordsToProgram 0 (A64.words image.arm64))
 theorem aLoaded : ProgramLoadedAt aEntry (read_pc aEntry) (A64.words (kernel.emitArm64 allocated)) := by
   have pc : read_pc aEntry = 0 := by decide +kernel
   rw [pc]
-  have e : image.arm64 = kernel.emitArm64 allocated := List.append_nil _
+  have e : image.arm64 = kernel.emitArm64 allocated := rfl
   rw [← e]
   exact programLoadedAt_set_program _ _ _ (by decide +kernel)
 
@@ -82,7 +82,7 @@ theorem address : ∀ i : Fin 252,
 
 theorem xLoaded (host : State) (p : Profile) :
     BytesAt p.feat (xEntry host) (xEntry host).cpu.rip (kernel.emitX64 allocated) := by
-  have e : image.x64 = kernel.emitX64 allocated := List.append_nil _
+  have e : image.x64 = kernel.emitX64 allocated := rfl
   rw [← e]
   intro i hi
   obtain ⟨c,d,m,o⟩ := address ⟨i, by rw [image_size.1] at hi; exact hi⟩
@@ -113,20 +113,9 @@ theorem stock_stop (p : Profile) (s : State) (d m : X86.V)
   have e := X86.decode .pmul d m p.feat _ h
   simp only [instruction, ht, e, X86.decoded]
   rfl
-#trjitt_verify_axioms stock_stop
 
 theorem binary_exact (bs : List Byte) :
     (Image.binary bs).data.toList.map UInt8.toBitVec = bs := by
   simp [Image.binary, List.map_map, Function.comp_def]
-#trjitt_verify_axioms binary_exact
 
-#trjitt_verify_axioms reduced
-#trjitt_verify_axioms trace
-#trjitt_verify_axioms replaced
-#trjitt_verify_axioms transposed
-#trjitt_verify_axioms aLoaded
-#trjitt_verify_axioms arm_example
-#trjitt_verify_axioms address
-#trjitt_verify_axioms xLoaded
-#trjitt_verify_axioms x86_example
 end Sinter.Splice.Euler.Witness

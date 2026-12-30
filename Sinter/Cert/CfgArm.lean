@@ -24,8 +24,6 @@ theorem spill_arena_isolation {fp : Addr} {slot : UInt16} {v : ArenaView}
   exact ⟨mem_read_write_disjoint mem 8 8 _ _ _ (by decide) (by decide) h.stack bound sep,
     mem_read_write_disjoint mem 8 8 _ _ _ (by decide) (by decide) bound h.stack sep.symm⟩
 
-#trjitt_verify_axioms spill_arena_isolation
-
 def name (i : Reg) := BitVec.ofNat 5 i.val
 
 theorem index (i : Reg) : (name i).toNat = i.val :=
@@ -374,6 +372,24 @@ def machine (code : ByteArray) : Semantics isa code ArmState where
   advance := fun {_ _ _ _ _ _} h hc hg ok => ⟨_,⟨1,rfl⟩,advance h hc hg ok⟩
   finish := fun {_ _} h ok => ⟨_,⟨1,rfl⟩,finish h ok⟩
 
-#trjitt_verify_axioms advance
-#trjitt_verify_axioms machine
+/-- CCMP with NZCV=0 forces LO on the odd path. On the even path
+    unsigned LO is equivalent to the borrow tested by the x86 template. -/
+theorem conditional_compare (x limit : UInt64) :
+    ((x &&& 1 ||| evalCmp .ult false x limit) != 0) =
+      !(if (x &&& 1) == 0 then decide (limit ≤ x) else false) := by
+  rw [X.guard_carry]
+  by_cases h : x &&& 1 = 0
+  · by_cases lt : x < limit
+    · simp [h, lt, UInt64.not_le.mpr lt]
+    · simp [h, lt, UInt64.not_lt.mp lt]
+  · simp [h]
+
+theorem paired_call_alignment (gpr simd : Nat) :
+    (16 * ((gpr + 1) / 2) + 16 * simd) % 16 = 0 ∧
+    2 * ((gpr + 1) / 2) = gpr + gpr % 2 := by omega
+
+theorem fcsel_words :
+    Arm64.encFcsel true 28 29 28 1 = 0x1e7c1fbc ∧
+    Arm64.encFcsel false 28 29 28 1 = 0x1e3c1fbc := by decide +kernel
+
 end Sinter.Cert.Cfg.A

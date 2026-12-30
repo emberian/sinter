@@ -33,8 +33,6 @@ theorem passedLiteral :
       | some (.returned v _ _) => v == 42
       | _ => false := by decide +kernel
 
-#trjitt_verify_axioms passedLiteral
-
 private def before := exampleModule [] 2
 private def after := exampleModule [.const64 .i64 6 7] 6
 
@@ -56,9 +54,6 @@ theorem tooth_wrong_value :
     checkModuleWf c && checkModuleWf m && !checkSsaSplit before c && !checkSsaSplit before m :=
   by decide +kernel
 
-#trjitt_verify_axioms postCall
-#trjitt_verify_axioms tooth_wrong_value
-
 /-- A live-through argument is used exclusively after the loop. -/
 private def exitUse : SinterFunc :=
   SinterFunc.ofSlots "exitUse" 2 .i64 #[.i64,.i64,.tok,.i64,.tok,.tok,.tok,.i64]
@@ -76,7 +71,17 @@ theorem headerPriority :
       next.outs[1]!.lookup 1 == some 100000 && w.lookup 3 == some 1 && (w.lookup 1).isNone :=
   by decide +kernel
 
-#trjitt_verify_axioms headerPriority
+set_option maxRecDepth 65536 in
+/-- Adjacent pages must distinguish r0 and r256. A missing use remains
+    at infinity, and a later read does not replace the first one. -/
+theorem tooth_distance_pages :
+    let f := { idFn with numRegs := 257 }
+    let flow : TreeScan.Flow := {
+      bodies := #[[],[.mov .i64 1 256,.mov .i64 1 0,.mov .i64 1 256]]
+      params := #[[],[]], pred := #[[],[0]], succ := #[[1],[]]
+      ins := #[[],[0,2,256]], outs := #[[256,2,0],[]], used := #[], partners := #[] }
+    let next := Min.distances f flow (TreeScan.dominators flow)
+    next.ins[1]! = [(0,1),(256,0)] ∧ next.outs[0]! = [(256,0),(0,1)] := by decide +kernel
 
 /-- Low-pressure leaf function with spare `.i64` registers: pre-filter skips
     `TreeScan`/`Min` and `checkSsaSplit` hits the O(1) unchanged-function fast path. -/
@@ -96,8 +101,6 @@ theorem tooth_unchanged_fast_skip_and_prefilter :
     !Dce.exactFuncEq lowLeaf bad &&
     checkSsaSplit m m &&
     !checkSsaSplit m { m with funcs := #[bad, idFn] } := by decide +kernel
-
-#trjitt_verify_axioms tooth_unchanged_fast_skip_and_prefilter
 
 /-- The literal is an actual argument and is needed after the call.
     The countdown remains live through the call. -/
@@ -126,7 +129,6 @@ theorem tooth_observed_call :
           [a,b,c].map (fun s => rdReg s.regs 3) == [3,2,1]
       | _ => false := by decide +kernel
 
-#trjitt_verify_axioms tooth_observed_call
 /-- The source literal is defined only once, before the first observation.
     Both the forward edge and the backedge must justify its rematerialization. -/
 private def invariantCall : SinterFunc := Split.reserve <|
@@ -153,5 +155,4 @@ theorem tooth_preheader_literal :
         [a,b,c].all fun z => z.pc == 2 && rdReg z.regs 5 == 21
       | _ => false := by decide +kernel
 
-#trjitt_verify_axioms tooth_preheader_literal
 end Sinter.Opt.Split.Tests

@@ -172,15 +172,4 @@ theorem tooth_capture :
     flatten [(0,.box 1 [.var 6])] [.box 1 [5,6]] [.var 0] = none :=
   ⟨rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_keep_ordinary
-#trjitt_verify_axioms tooth_scalar_default
-#trjitt_verify_axioms tooth_capture
-#trjitt_verify_axioms pair_workers
-#trjitt_verify_axioms tooth_escape_refused
-#trjitt_verify_axioms join_worker
-#trjitt_verify_axioms tooth_mixed_join
-#trjitt_verify_axioms tooth_nested_growth
-#trjitt_verify_axioms tooth_ninth
-#trjitt_verify_axioms tooth_open_table
-
 end Sinter.Perceus.SpecConstr

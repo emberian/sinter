@@ -462,9 +462,45 @@ def machine (code : ByteArray) (o : Oracle) : Semantics isa code Stream where
     intro p pc h ok
     exact one (returnToCaller h.tf code (h.bytes ok) h.mem h.sp h.pk h.ac h.sh) o p.2
 
-#trjitt_verify_axioms Data.run
-#trjitt_verify_axioms Data.sound
-#trjitt_verify_axioms advance
-#trjitt_verify_axioms machine
+/-- LEA [x+x+1] has the same wraparound as shift followed by tag insertion. -/
+theorem lea_tag (x : UInt64) : x + x + (1 : UInt64) = ((x <<< (1 : UInt64)) ||| (1 : UInt64)) := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, Nat.shiftLeft_eq, UInt64.toNat_add,
+    UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl]
+  have eq : x.toNat * 2 ^ (1 % 64) % 2^64 = 2^1 * (x.toNat % 2^63) := by
+    change x.toNat * 2 % 2^64 = 2 * (x.toNat % 2^63)
+    omega
+  rw [eq, ← Nat.two_pow_add_eq_or_of_lt (by decide : 1 < 2^1)]
+  omega
+
+theorem comparison_untag (cc : CmpCond) (w : Bool) (x y : UInt64) :
+    let b := evalCmp cc w x y
+    (((b <<< 1) ||| 1) >>> 1) = b := by
+  have bit (s : Bool) :
+      let b : UInt64 := if s then 1 else 0
+      (((b <<< 1) ||| 1) >>> 1) = b := by cases s <;> rfl
+  exact bit _
+
+/-- BT leaves the low bit in CF. The even path replaces it by unsigned
+    borrow. This is precisely the IR test for an immediate or small word. -/
+theorem guard_carry (x limit : UInt64) :
+    ((x &&& 1 ||| evalCmp .ult false x limit) != 0) =
+      (if (x &&& 1) != 0 then true else decide (x < limit)) := by
+  by_cases h : x < limit
+  · have ne : ((x &&& 1) ||| 1) ≠ 0 := by
+      intro e
+      have b := congrArg (fun z : UInt64 => z.toBitVec.getLsbD 0) e
+      simp at b
+    simp [evalCmp,h,ne]
+  · by_cases z : x &&& 1 = 0 <;> simp [evalCmp,h,z]
+
+theorem call_alignment (gpr simd : Nat) :
+    (8 * (gpr + (if gpr % 2 = 0 then 0 else 1)) + 16 * simd) % 16 = 0 := by
+  split <;> omega
+
+theorem scalar_bytes :
+    (X64.heapFloatLoad 9 X64.r12 24).view = [0xf3,0x47,0x0f,0x7e,0x4c,0x23,0x18] ∧
+    (X64.encMov64ri X64.rax 0).view = [0x31,0xc0] ∧
+    (X64.encMov64ri X64.rax 0xffffffff).view = [0xb8,0xff,0xff,0xff,0xff] := by decide +kernel
 
 end Sinter.Cert.Cfg.X

@@ -8,7 +8,7 @@ dir=build/bignat
 root=$(LEAN_NUM_THREADS=2 lean --print-prefix)
 lib=$root/lib/lean/Init
 compiler=${SINTERC:-.lake/build/bin/sinterc}
-for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactEq exactCompare exactOps exactSignedOrd; do
+for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactFused exactBits exactEq exactCompare exactOps exactSignedOrd; do
   "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry "$entry" --exe -o "$dir/$entry" || exit 1
 done
 "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry exactFactorial \
@@ -41,6 +41,9 @@ for x,y in pairs:
     check('exactSigned',x,y,want=tuple(map(abs,divmod(-1-x,y))) if y else (0,1+x))
     check('exactIntProd',x,y,want=abs((-x-1)*y-(-x-1+y)))
     check('exactWord',x,want=x%(1<<64))
+    for m in [0, 1, 2**64-2**32+1, 2**160+5]:
+        check('exactFused',x,y,m,want=(x*y%m,(x+y)%m) if m else (x*y,x+y))
+    check('exactBits',x,64,want=(x&(1<<64),x|(1<<64)))
     for k in [0,1,61,62,63,64,65,128,255,530]:
         check('exactShift',x,k,want=(x<<k,x>>k))
 check('exactShift',0,2**128,want=(0,0))
@@ -144,5 +147,105 @@ for x,y in pairs:
                 assert read(r,True)==want,(op,a,b,read(r,True),want)
                 release(r)
                 tests+=1
+# Exercise every normalization shift and quotient windows at radix
+# boundaries, including a high estimate that needs two corrections.
+B = 1 << 32
+windows = [(q*y + r, y)
+           for y in (B*B//2 + B-1, B*B-1, B**4//2 + B**3-1)
+           for q in (B-3, B-1, B, B+1, B**3-1)
+           for r in (0, 1, y-1)]
+for i in range(2048):
+    bits = 1 + i % 1024
+    y = (1 << (bits-1)) | rng.getrandbits(bits-1)
+    windows.append((rng.getrandbits(bits+1+i%512), y))
+for x,y in windows:
+    for op,want in zip(('div','mod'),divmod(x,y)):
+        r=call('nat_'+op+'_slow',box(x),box(y))
+        assert read(r)==want,(op,x,y,read(r),want)
+        release(r)
+        tests+=1
 print('PASS',tests,'direct numeric calls')
+
+B = 1 << 64
+prime = B - 2**32 + 1
+cases = [(a,b,m) for m in (0,1,2,2**32-1,2**62,prime,B-1,B,B+1)
+         for a,b in [(B-1,B-1), (B-1,2), (B,2), (1,B+1), (2**62-1,2), (1,0)]]
+for i in range(4096):
+    w = 1+i%64
+    cases.append((rng.getrandbits(64),rng.getrandbits(64),(1<<(w-1))|rng.getrandbits(w-1)))
+# Check reciprocal rounding, the 65th remainder bit and box reuse
+# independently of the frontend's constant recognition.
+for m in (97,998244353,2013265921,2130706433,2**61-1,prime,B-59,B-10):
+    cases.extend((rng.getrandbits(64),rng.getrandbits(64),m) for _ in range(256))
+reductions=0
+for a,b,m in cases:
+    if 2 <= m < B:
+        mu=B*B//m
+        x,y=box(a),box(b)
+        before=heap[3]
+        r=call('nat_mul_mod_barrett',x,y,m,mu//B,mu%B)
+        want=a*b%m
+        assert read(r)==want,(a,b,m,read(r),want)
+        if max(a,b)<B:
+            assert heap[3]-before == int(want>=2**62 and max(a,b)<2**62)
+            if want>=2**62 and max(a,b)>=2**62:
+                assert r in (x,y)
+        release(r)
+        reductions+=1
+    for op,want in [('nat_add_once',a+b-m if a+b>=m else a+b),
+                    ('nat_sub_wrap',a-b if a>=b else max(m-(b-a),0))]:
+        r = call(op,box(a),box(b),box(m))
+        assert read(r)==want,(op,a,b,m,read(r),want)
+        release(r)
+    for op,v in [('nat_mul_mod',a*b),('nat_add_mod',a+b)]:
+        x,y,d = box(a),box(b),box(m)
+        before = heap[3]
+        r = call(op,x,y,d)
+        want = v%m if m else v
+        assert read(r)==want,(op,a,b,m,read(r),want)
+        if 0<m<B and max(a,b)<B:
+            # Only a promoted result without an available box may allocate.
+            assert heap[3]-before == int(want>=2**62 and max(a,b)<2**62)
+            if want>=2**62 and max(a,b)>=2**62:
+                assert r in (x,y)
+        release(r)
+x=box(B-2)
+call('mach_dup_val',x)
+r=call('nat_mul_mod',x,x,box(prime))
+assert read(r)==(B-2)**2%prime
+release(r)
+x=box(B-2)
+call('mach_dup_val',x)
+mu=B*B//(B-59)
+r=call('nat_mul_mod_barrett',x,x,B-59,mu//B,mu%B)
+assert read(r)==(B-2)**2%(B-59)
+release(r)
+print('PASS',reductions,'reciprocal reductions and shared inputs')
+print('PASS',2*len(cases),'modular results and',2*len(cases),'conditional corrections, allocation counts and aliasing')
+
+for i in [0,1,61,62,63,64,127,128,191,192,255,256,599,600,65535]:
+    bit=1<<i
+    for a in [0,1,B-1,B,B**10+5,bit]:
+        x=box(a)
+        before=heap[3]
+        r=call('nat_test_bit',x,box(i))
+        assert read(r)==int(bool(a&bit)) and heap[3]==before
+        r=call('nat_mask_bit',box(a),box(i))
+        assert read(r)==a&bit
+        release(r)
+        x=box(a)
+        before=heap[3]
+        r=call('nat_set_bit',x,box(i))
+        assert read(r)==a|bit
+        if a>=2**62 and i//64 < (a.bit_length()+63)//64:
+            assert x==r and heap[3]==before
+        release(r)
+        x=box(a)
+        call('mach_dup_val',x)
+        r=call('nat_set_bit',x,box(i))
+        assert read(x)==a and read(r)==a|bit
+        release(x)
+        release(r)
+assert read(call('nat_test_bit',box(B+1),box(B)))==0
+print('PASS bit lookup, mask, growth and shared/unique updates')
 PY

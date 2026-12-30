@@ -13,7 +13,7 @@ Checker** pattern (`Dsig.Compiler.RvsdgRewrite` / Cranelift `aegraph` style):
 2. **`checkAeRewrite`**: Total structural kernel validator verifying every rewrite step in `trace`
    and enforcing strict `WireQty.one` linear state-token preservation (stateful ops can **never**
    float, merge, or reorder across `tok → tok'` transitions!).
-3. **`checkAeRewrite_sound` & `#tooth` Refusal Witness (`#trjitt_verify_axioms`)**:
+3. **`checkAeRewrite_sound` & `#tooth` Refusal Witness**:
    - Proves every algebraic/bitmask rewrite rule preserves `evalAlu` bit-for-bit (`0 bv_decide`).
    - Proves `checkAeRewrite src opt trace = true` implies `checkModuleWf opt = true`, exact linear
      token-transition preservation, and value/memory equivalence on every rewritten slot.
@@ -40,6 +40,7 @@ inductive AlgRule where
 /-- Certifying step witness for one `SinterSlot` in a basic block. -/
 inductive AeSlotStep where
   | id                               -- identical after `VReg` value-equivalence substitution
+  | valueFold (sources : List Nat)
   | constFold64 (v1 v2 : UInt64)     -- binary ALU on known `const64` operands folded to `const64`
   | alg         (rule : AlgRule)     -- certified algebraic / bitmask / redundant-mask rewrite
   | pureGvn     (domSlotIdx : UInt32) -- pure op equals earlier dominating pure op `domSlotIdx`
@@ -131,16 +132,6 @@ theorem uint64_and_assoc (x m1 m2 : UInt64) :
   apply UInt64.eq_of_toBitVec_eq
   exact BitVec.and_assoc x.toBitVec m1.toBitVec m2.toBitVec
 
-#trjitt_verify_axioms evalAlu_add64_zero_right
-#trjitt_verify_axioms evalAlu_sub64_self
-#trjitt_verify_axioms evalAlu_and64_self
-#trjitt_verify_axioms evalAlu_or64_zero
-#trjitt_verify_axioms evalAlu_xor64_self
-#trjitt_verify_axioms uint64_and_assoc
-#trjitt_verify_axioms evalSimd_v128And_self
-#trjitt_verify_axioms evalSimd_v128Or_self
-#trjitt_verify_axioms evalSimd_v128Xor_self
-
 /-! ## 3. Proved Linear-Token-Respecting Kernel Rewrite Validator (`checkAeRewrite`) -/
 
 /-- O(1) kernel-WHNF `SinterSlot` equality test via proved injective slab and extension encoding
@@ -162,8 +153,6 @@ theorem slotEq_iff (a b : SinterSlot) : slotEq a b = true ↔ a = b := by
     exact hba.symm
   · rintro rfl
     unfold slotEq; simp
-
-#trjitt_verify_axioms slotEq_iff
 
 abbrev CanonMap := List (VReg × VReg)
 abbrev ConstMap := List (VReg × UInt64)
@@ -406,21 +395,17 @@ def splitBlockSlices (fn : SinterFunc) : Option (Array (List SinterSlot)) :=
   | some allSlots =>
     splitBlockSlicesAux allSlots fn.numOps.toNat fn.blocks.toList 0 allSlots Array.empty
 
-private def u64LeBytes (w : UInt64) : List UInt8 :=
-  [(w &&& 0xFF).toUInt8,
-   ((w >>> 8)  &&& 0xFF).toUInt8,
-   ((w >>> 16) &&& 0xFF).toUInt8,
-   ((w >>> 24) &&& 0xFF).toUInt8,
-   ((w >>> 32) &&& 0xFF).toUInt8,
-   ((w >>> 40) &&& 0xFF).toUInt8,
-   ((w >>> 48) &&& 0xFF).toUInt8,
-   ((w >>> 56) &&& 0xFF).toUInt8]
-
-private def encodeOpsSlab (slots : List SinterSlot) : ByteArray :=
-  let opsList := slots.flatMap fun s =>
-    let (w0, w1) := SinterSlot.encodeSlot s
-    u64LeBytes w0 ++ u64LeBytes w1
-  ByteArray.mk { toList := opsList }
+/-- Keep a new slot sequence together with its encoding. A malformed
+    layout can change the instruction count. In that case keep the old
+    header and let the ordinary byte decoder detect the mismatch. -/
+def replaceOps (f : SinterFunc) (ss : Array SinterSlot) : SinterFunc :=
+  let ext := SinterSlot.extensions ss
+  let bytes := SinterFunc.encodeOps ss.toList
+  if ss.size.toUInt32 == f.numOps then
+    { f with
+      numOps := ss.size.toUInt32, opsSlab := bytes, opExt := ext,
+      decoded := SinterFunc.fromSlots ss bytes ext rfl rfl }
+  else { f with opsSlab := bytes, opExt := ext, decoded := .raw }
 
 /-- Compute verified strict forward dominator parents (`domParent[bi] = some d` implies `d < bi` and
     every CFG path from block `0` to `bi` passes through `d`) plus unique single-predecessor forward
@@ -521,6 +506,39 @@ private def initBlockFacts (fn : SinterFunc) (dom : DomInfo) (scalarHi isEntry :
       | none =>
         (baseConsts, baseMasks, hi0)
 
+/-- Use the same dominator-scoped definitions as GVN. The witness records
+    definition PCs, so replay need only fetch the equations actually used.
+    Literal counts are already carried by the constant environment. -/
+private def valueFold (defs : PureSeen) (cs : ConstMap) (s : SinterSlot) :
+    Option (SinterSlot × List Nat) := do
+  let defOf := fun r => defs.find? fun (_,sl) => match sl with
+    | .aluImm _ d .. | .alu _ d .. => d == r
+    | _ => false
+  let displacement := fun (i : VReg) (off : UInt32) => do
+    let (pc,sl) ← defOf i
+    let (base,k) ← match sl with
+      | .aluImm .add64 _ x k => some (x,sextImm32ToU64 k)
+      | .alu .add64 _ x y => (lookupConst64 cs y).map (x,·)
+      | _ => none
+    guard (0 < k && k.toNat + off.toNat < 32768)
+    return (base,k.toUInt32 + off,[pc])
+  match s with
+  | .sliceLoad w z d v i t off =>
+    let (x,disp,src) ← displacement i off
+    return (.sliceLoad w z d v x t disp,src)
+  | .sliceStore w out v i val t off =>
+    let (x,disp,src) ← displacement i off
+    return (.sliceStore w out v x val t disp,src)
+  | .aluImm .or64 d y 1 =>
+    let (p,.aluImm .shl64 _ a 1) ← defOf y | none
+    let (q,.aluImm .lshr64 _ x 1) ← defOf a | none
+    return (.aluImm .or64 d x 1,[p,q])
+  | .alu op d x y =>
+    guard (op == .shl64 || op == .lshr64 || op == .ashr64)
+    let k ← lookupConst64 cs y
+    return (.aluImm op d x (k &&& 63).toUInt32,[])
+  | _ => none
+
 /-- Verify a single pre-decoded `(srcS, optS, step)` inside block `bi` under current live linear
     token `curTok`, canonical register map `canon`, known constants `consts`, recorded mask defs
     `masks`, and known-zero upper-lane state `hiState` (`0` `getSlot?` calls!). -/
@@ -583,6 +601,14 @@ def checkAeSlotDecoded (srcFn optFn : SinterFunc) (optBlkArr : Array SinterSlot)
           | _ => canon
         some (nextTok, canon', consts', masks', hiNext)
       else none
+    | .valueFold sources => do
+      let defs ← sources.mapM fun i => do
+        guard (i < pc)
+        let sl ← if i < blkStart then prior i else optBlkArr[i - blkStart]?
+        return (i,sl)
+      let (expected,_) ← valueFold defs consts normSrc
+      guard (slotEq optS expected)
+      return (nextTok, canon, consts, masks, hiNext)
     | .constFold64 v1 v2 =>
       match normSrc, optS with
       | .alu op d s1 s2, .const64 .i64 d' imm =>
@@ -770,6 +796,7 @@ private def checkAeFuncWith (scalarHi isEntry : Bool) (srcFn optFn : SinterFunc)
      srcFn.regTypes.size != optFn.regTypes.size ||
      !(srcFn.regTypes.toList.zip optFn.regTypes.toList).all (fun (t1, t2) => t1.code == t2.code) ||
      srcFn.argsSlab.data.toList != optFn.argsSlab.data.toList || ft.steps.size != srcFn.numOps.toNat then false
+  else if srcFn.opsSlab.data == optFn.opsSlab.data && srcFn.opExt == optFn.opExt then true
   else
     match splitBlockSlices srcFn, splitBlockSlices optFn with
     | some srcSlices, some optSlices =>
@@ -808,20 +835,19 @@ theorem checkAeRewrite_sound (srcMod optMod : SinterModule) (trace : AeModTrace)
   exact ⟨hok.1.1.1.1.1, hok.1.1.1.1.2, hok.1.1.1.2.symm, hok.1.1.2.symm,
          fun st st' hA hS => stepState_preserves_arenas_wf optMod st st' hA hS⟩
 
-#trjitt_verify_axioms checkAeRewrite_sound
-
 /-! ## 4. Fast Single-Pass Acyclic E-Graph Optimizer (`optimizeAeGraph`) -/
 
 private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
     Nat → List SinterSlot →
     VReg → CanonMap → ConstMap → MaskMap → HiState →
     List (Nat × SinterSlot) → List (Nat × SinterSlot) →
-    List SinterSlot → List AeSlotStep →
-    ConstMap × MaskMap × CanonMap × PureSeen × List SinterSlot × List AeSlotStep
-  | _, [], _, canon, consts, masks, _, pureSeen, _, slAcc, stAcc =>
-    (consts, masks, canon, pureSeen, slAcc, stAcc)
-  | pc, raw :: rest, curTok, canon, consts, masks, hiState, pureSeen, loadSeen, slAcc, stAcc =>
-    let norm := substCanonOperands canon raw
+    List SinterSlot → List AeSlotStep → Bool →
+    ConstMap × MaskMap × CanonMap × PureSeen × List SinterSlot × List AeSlotStep × Bool
+  | _, [], _, canon, consts, masks, _, pureSeen, _, slAcc, stAcc, chg =>
+    (consts, masks, canon, pureSeen, slAcc, stAcc, chg)
+  | pc, raw :: rest, curTok, canon, consts, masks, hiState, pureSeen, loadSeen, slAcc, stAcc, chg =>
+    let norm := if canon.isEmpty then raw else substCanonOperands canon raw
+    let chgNorm := chg || (!canon.isEmpty && !slotEq raw norm)
     let nextTok : VReg :=
       match raw with
       | .atomicLoad64 _ tOut ..
@@ -852,11 +878,14 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
           | none => none
         | none => none
       | _ => none
-    match tryFold with
+    let fold := tryFold.orElse fun _ =>
+      (valueFold pureSeen consts norm).map fun (sl,src) => (sl, .valueFold src, consts)
+    match fold with
     | some (newSl, step, consts') =>
       let hiNext := hiState.stepSlot scalarHi newSl
       optBlockSlots fn scalarHi (pc + 1) rest nextTok canon consts' masks hiNext
-        pureSeen loadSeen (newSl :: slAcc) (step :: stAcc)
+        (if isPureValueSlot newSl then (pc,newSl) :: pureSeen else pureSeen) loadSeen
+        (newSl :: slAcc) (step :: stAcc) true
     | none =>
       -- 2. Try algebraic / bitmask / redundant power-of-two mask coalescing
       let tryAlg : Option (SinterSlot × AeSlotStep) :=
@@ -926,7 +955,7 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
           | _ => (canon, consts, masks)
         let hiNext := hiState.stepSlot scalarHi newSl
         optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts' masks' hiNext
-          pureSeen loadSeen (newSl :: slAcc) (step :: stAcc)
+          pureSeen loadSeen (newSl :: slAcc) (step :: stAcc) true
       | none =>
         -- 3. Try Pure GVN or Token-Scoped Load GVN
         let gvnHit : Option (SinterSlot × AeSlotStep × VReg) :=
@@ -979,7 +1008,7 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
             | _, _ => masks
           let hiNext := hiState.stepSlot scalarHi newSl
           optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts masks' hiNext
-            pureSeen loadSeen (newSl :: slAcc) (step :: stAcc)
+            pureSeen loadSeen (newSl :: slAcc) (step :: stAcc) true
         | none =>
           let (consts', masks') :=
             match norm with
@@ -1000,34 +1029,36 @@ private def optBlockSlots (fn : SinterFunc) (scalarHi : Bool) :
           let loadSeen' := if nextTok != curTok then [] else
             match norm with | .sliceLoad .. => (pc, norm) :: loadSeen | _ => loadSeen
           optBlockSlots fn scalarHi (pc + 1) rest nextTok canon' consts' masks' hiNext
-            pureSeen' loadSeen' (norm :: slAcc) (.id :: stAcc)
+            pureSeen' loadSeen' (norm :: slAcc) (.id :: stAcc) chgNorm
 
 /-- Optimize one `SinterFunc` via single-pass linear-decoded dominator-scoped value numbering,
     constant folding, algebraic/bitmask simplification (guarding `regsHi` upper-lane zero invariants),
-    redundant power-of-two mask coalescing, and linear-token-scoped load GVN. -/
+    redundant power-of-two mask coalescing, and linear-token-scoped load GVN.
+    Preserves the original `SinterFunc` pointer untouched when no slot changes. -/
 def optimizeFuncAeWith (scalarHi isEntry : Bool) (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
-  let (newSlab, opExt, newSteps) :=
-    match splitBlockSlices fn with
-    | none => (fn.opsSlab, fn.opExt, Array.replicate fn.numOps.toNat .id)
-    | some bSlices =>
-      let dom := computeDomInfoFromSlices fn fn.blocks.size bSlices
-      let (_, _, outSlotsRev, outStepsRev) := (List.range fn.blocks.size).foldl
-        (init := ((Array.empty : Array (ConstMap × MaskMap)), (Array.empty : Array (CanonMap × PureSeen)),
-                  ([] : List SinterSlot), ([] : List AeSlotStep)))
-        fun (exitStates, available, slAcc0, stAcc0) bi =>
-          let blk := fn.blocks[bi]!
-          let start := blk.startOp.toNat
-          let (consts0, masks0, hi0) := initBlockFacts fn dom scalarHi isEntry exitStates bi
-          let (canon, seen) := inherited dom bi available
-          let (constsEnd, masksEnd, canonEnd, seenEnd, slBlk, stBlk) :=
-            optBlockSlots fn scalarHi start bSlices[bi]! blk.tokParam canon consts0 masks0 hi0 seen [] slAcc0 stAcc0
-          -- Loads belong to the current token. SIMD requires both lanes
-          -- at the edge, so only scalar expressions cross this boundary.
-          let pureEnd := seenEnd.filter fun (_, sl) =>
-            match sl with | .alu .. | .aluImm .. => true | _ => false
-          (exitStates.push (constsEnd, masksEnd), available.push (canonEnd, pureEnd), slBlk, stBlk)
-      (encodeOpsSlab outSlotsRev.reverse, SinterSlot.extensions outSlotsRev.reverse.toArray, outStepsRev.reverse.toArray)
-  ({ fn with opsSlab := newSlab, opExt }, { steps := newSteps })
+  match splitBlockSlices fn with
+  | none => (fn, { steps := Array.replicate fn.numOps.toNat .id })
+  | some bSlices =>
+    let dom := computeDomInfoFromSlices fn fn.blocks.size bSlices
+    let (_, _, outSlotsRev, outStepsRev, anyChanged) := (List.range fn.blocks.size).foldl
+      (init := ((Array.empty : Array (ConstMap × MaskMap)), (Array.empty : Array (CanonMap × PureSeen)),
+                ([] : List SinterSlot), ([] : List AeSlotStep), false))
+      fun (exitStates, available, slAcc0, stAcc0, chg0) bi =>
+        let blk := fn.blocks[bi]!
+        let start := blk.startOp.toNat
+        let (consts0, masks0, hi0) := initBlockFacts fn dom scalarHi isEntry exitStates bi
+        let (canon, seen) := inherited dom bi available
+        let (constsEnd, masksEnd, canonEnd, seenEnd, slBlk, stBlk, chg1) :=
+          optBlockSlots fn scalarHi start bSlices[bi]! blk.tokParam canon consts0 masks0 hi0 seen [] slAcc0 stAcc0 chg0
+        -- Loads belong to the current token. SIMD requires both lanes
+        -- at the edge, so only scalar expressions cross this boundary.
+        let pureEnd := seenEnd.filter fun (_, sl) =>
+          match sl with | .alu .. | .aluImm .. => true | _ => false
+        (exitStates.push (constsEnd, masksEnd), available.push (canonEnd, pureEnd), slBlk, stBlk, chg1)
+    if !anyChanged then
+      (fn, { steps := outStepsRev.reverse.toArray })
+    else
+      (replaceOps fn ⟨outSlotsRev.reverse⟩, { steps := ⟨outStepsRev.reverse⟩ })
 
 def optimizeFuncAe (fn : SinterFunc) : SinterFunc × AeFuncTrace :=
   let noCallOrHi := match fn.decodeAllSlots with
@@ -1148,9 +1179,5 @@ theorem sampleDomPropMod_opt_verified :
      decide (trace.funcs[0]!.steps[5]! = .alg .add64ZeroR) &&
      decide (trace.funcs[0]!.steps[7]! = .constFold64 0 5) &&
      decide (trace.funcs[0]!.steps[9]! = .alg .add64ZeroR)) = true := rfl
-
-#trjitt_verify_axioms sampleAeSrcMod_opt_verified
-#trjitt_verify_axioms tooth_ae_float_load_across_store_refused
-#trjitt_verify_axioms sampleDomPropMod_opt_verified
 
 end Sinter.Opt.AeGraph

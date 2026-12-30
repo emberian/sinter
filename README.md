@@ -61,6 +61,52 @@ to construct packed bytes or call numeric primitives directly. Executables
 automatically keep the helpers needed by the launcher. Procedure indices in
 profile maps and observation tables refer to the linked module.
 
+### Compile a batch in one process
+
+The package facet shares one resident compiler across stale outputs. You can
+also run `sinterc batch jobs.jsonl` or `sinterc batch --stdin` directly.
+Each nonempty line is a whitespace-separated command or a JSON array of
+arguments. Use JSON for paths with spaces.
+
+```json
+["compile-olean","--lib-list","init.list","Core.olean","Example.olean","--entry","bench=bench","--target","host","--out-dir","out"]
+```
+
+Each job flushes `OK <microseconds>` or `ERR <code>` to stdout. Diagnostics
+go to stderr. A failed job does not stop later jobs. The process exits
+nonzero if any job failed. The timer includes parsing, compilation, native
+checks and output writes. It excludes waiting for input and sending the reply.
+
+Supply toolchain inputs first, in import order. An optional `--lib-list`
+file holds those absolute paths, one per line. Only installed toolchain
+paths are eligible for persistent indexing. Project files, including every
+local module before the final target, are opened afresh. Keep the installed
+toolchain immutable for the life of a batch. Restart after upgrading it.
+
+For more than 16 inputs the compiler automatically stores the routing index
+in `.lake/sinter-catalog-<hash>.bin` or in the temporary directory if
+`.lake` is absent. `--cache-catalog` enables smaller prefixes, `--catalog PATH`
+selects a file and `--no-catalog` disables reuse. Populate the index once
+before measuring. Disk hits require the same ordered paths, sizes and
+modification times. Use a trusted location for the index. The first job
+using each runtime function, target and ABI also pays for its template.
+
+For repeated native library jobs with `--lib-list` and explicit entries,
+`--incremental` keeps up to 48 lowered modules and their allocation plans.
+It compares the argument list and every project file's bytes on every
+request. A project with companion files uses the ordinary compilation path.
+The compiler still splices the runtime, emits and relocates user blocks,
+checks the container and writes new outputs. Certified jobs may reuse a
+previously accepted witness for the same IR only if every newly emitted
+code byte matches. Use the default mode to time fresh user compilation.
+
+Run `python3 tests/bench_subms_compiler.py` after building `sinterc` on
+Linux x86-64. Pass `--baseline PATH` to include a previous compiler in the
+one-shot comparison. The benchmark uses the full import closure, records
+phase and job times in `.lake/subms/measurements.json`, compares both
+native files with `--fresh-runtime` and checks both frozen digest inputs.
+Pass `--incremental` to measure unchanged-input jobs separately.
+
 ### Build libraries by default
 
 The `:sinter` package facet also builds the project's Lean libraries.
@@ -163,10 +209,10 @@ Every module and executable root in `Sinter/` is audited end-to-end by `sinter-c
 | **Whole-Env Linter & Upfront Verified Compiler** | `Sinter/EnvAudit.lean` (`sinter-check-env`: audits all declarations, `@[csimp]`s, and premises across `140+` modules), `Sinter/Cert/{UpfrontCompilerSound,UpfrontNative,UpfrontObjects,UpfrontGeneralAnfSim}.lean` (`compileVerified_correct` for `sinterc --verified` with `0` runtime output validators; `HeapRel` boxed-constructor lowering) |
 | **Lean 4 `.olean` Frontend & Interactive Workbench** | `Sinter/Frontend/{OleanGraph,OleanLower,OleanPlugin,LeanExport,LeanExpr,CompileEnv,Dictionary,NatRecLoop,Specialize,CicErasureSim,ExecutableChecks}.lean`, `Sinter/Cli.lean` (`sinterc`), `Sinter/Elab/{Cone,Inspect,Rules,ScheduleCore,Schedule,LiveBench}.lean` (`#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule`, `#sinter_eval_native`) |
 | **GHC-Inspired & Perceus Functional Middle-End** | `Sinter/Perceus/{Anf,Uplift,SpecConstr,CallArityExitify,Optimize,UnboxContify,TailModMonoid,TmcAndLayout,ObjectHeader,TaggedWord,ArrayLayout,ArrayCow,CheckPerceusSim,RcSound,LowerSsaSim}.lean` (`upliftLists_sound`, `specConstr_sound`, `callArityExitify_sound`, `unboxContify_sound`, `tailModMonoid_sound`, `tmc_destination_passing_sound`, `checkPerceusModule_sound`), `Sinter/Hints/{VerifiedRules,Repr,Laws,AeRules,Regime}.lean` (`applyVerifiedRule_sound`, `runPhasedRules_sound`) |
-| **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,IncineratorOps,IncineratorGc,IncineratorLaws,IncineratorFastInline,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
-| **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{CodeBuf,SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,MachO64Host,WasmBinary}.lean`, `Sinter/Cert/{MultiBlockIsaRefinement,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
+| **2,048-Slot `Perceus + Incinerator` Runtime & Effects** | `Sinter/Runtime/{Allocator,AllocatorProofs,IncineratorOps,IncineratorGc,IncineratorLaws,IncineratorFastInline,AllocatorChecks,ArrayChecks,DrainChecks,DomainEffects}.lean` (28-procedure zero-C runtime: 32-word `1,984`-slot 32 KiB `TZCNT+BLSR` segments, Yuasa SATB write barrier `incinerator_satb_never_reclaims_live`, incremental `ObservePt` mark engine, 16-pair `v128` SIMD sweep, cross-size-class empty-extent coalescing `reformat_conserves_pool`, `rc = 0` shared DAGs, one-shot fibers & linear `Domain` channels) |
+| **Chordal `Tree-Scan` Backends, Multi-Block ISA Proofs & Wasm** | `Sinter/Backend/{CodeBuf,SsaFlow,RegAlloc,X64,Arm64,WasmEmit}.lean`, `Sinter/Object/{Elf64Exe,Elf64Host,Elf64IsaProofs,MachO64Host,WasmBinary}.lean`, `Sinter/Isa/{FloatSimd,FloatSimdProofs}.lean`, `Sinter/Cert/{X64IsaProofs,Arm64IsaProofs,MultiBlockIsaRefinement,Cfg*,NativeIsaSim,CheckNative,DirectHeap,CompositionalLink,ApexCorrectness}.lean` (`simulates_multiblock_cfg_x64`, `simulates_multiblock_cfg_arm64`, `scheduleParallelMoves_correct`, `AutoGraph.buildGraphX64`/`Arm64`, `checkStandaloneElf64Exe_sound`, `parseWasmBinary_encodeWasmBinary`) |
 | **Proof-Carrying Splices (`sBPFv3` & Dual-ISA `PMULL`)** | `Sinter/Splice/{Contract,SbpfBackend,BabyBearSplice}.lean` (`checkSpliceWeave_sound`, `ext5Mul_splice_refines_spec` & `ext5Mul_cert` for all canonical `a, b < 2013265921` in `F_{p}[X]/(X^5 - 3)`), `Sinter/Splice/{NativeContract,GF128,Field,EulerContinuant,EulerNative}.lean` (`weaveNativeSplice_sound`, `Field.nonzero_unit`, `dagAuth_eq`, `hot_splice`, 44-insn `PCLMULQDQ`/`PMULL` `SL_2(GF(2^128))` kernels) |
-| **`Towers` Skew Composition, Vats & Vulkan 1.3 DRF Model** | `Sinter/Towers/{Core,CompCertSkew,SlackAndLinearity,CompilerStack,TeleportMigration}.lean` (Rideau *Towers* `Journey`/`ReturnCosts`, `HaltedSoundness`, `CompCert` mid-reply Skew completion, `SpendingSlack` on 64-bit word leases, 3-leg `x86-64 → ARM64 → x86-64` `MVAT` effect conservation), `Sinter/Gpu/{SpirvAtomics,VulkanHostApi,VulkanModel}.lean` (SPIR-V 1.6 scoped atomics/barriers/wave-32 subgroups & timeline-semaphore DRF visibility), `Sinter/Vat/{MicroVat,Fork,Teleport,CompiledVatKernel}.lean` |
+| **`Towers` Skew Composition, Vats & Vulkan 1.3 DRF Model** | `Sinter/Towers/{Core,CompCertSkew,SlackAndLinearity,CompilerStack,TeleportMigration}.lean` (Rideau *Towers* `Journey`/`ReturnCosts`, `HaltedSoundness`, `CompCert` mid-reply Skew completion, `SpendingSlack` on 64-bit word leases, 3-leg `x86-64 → ARM64 → x86-64` `MVAT` effect conservation), `Sinter/Gpu/{SpirvAtomics,VulkanHostApi,VulkanModel}.lean` (SPIR-V 1.6 scoped atomics/barriers/32-lane subgroups & timeline-semaphore DRF visibility), `Sinter/Vat/{MicroVat,Fork,Teleport,CompiledVatKernel}.lean` |
 
 ---
 

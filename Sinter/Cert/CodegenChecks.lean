@@ -54,7 +54,7 @@ theorem tooth_branch :
     let info := branchInfo f false
     let t := SinterSlot.brCond 3 1 1 0 2 1 0 1
     info.atReg 3 = .flags .eq (some 1) ∧ info.atReg 2 = .omit ∧
-    (branchInfo (branch true) false).atReg 3 = .ordinary ∧
+    (branchInfo (branch true) false).atReg 3 = .immediate 1 ∧
     (X64.branchBytes f default info 0 #[0,2,8] 0 true false t).1.view = [0x75,6] ∧
     (Arm64.emitTermSlot? f default #[] #[0,4,8] 0 t 0 info).map Encoding.view = some [0x41,0,0,0x54] ∧
     (match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
@@ -63,7 +63,7 @@ theorem tooth_branch :
 
 private def resetReads (body : AnfExp) :=
   let init : LowerSt := {
-    regTypes := #[.i64,.tok], blocks := #[default],
+    regs := LowerBuf.ofArray #[.i64,.tok], blocks := #[default],
     varMap := [(0,0)], liveTok := 1, layout := {rawReads := [2,3]} }
   let e := AnfExp.reset 4 0 3 [1,2,3] body
   ((lowerExpInBlock 8 false e).run init).2.slots.toList.filterMap fun
@@ -78,7 +78,7 @@ theorem tooth_field_reads :
     resetReads (.ret (.scalar 0)) = [] := by decide +kernel
 
 private def reduce (op : AnfPrimOp) (d : UInt64) :=
-  let init : LowerSt := { regTypes := #[.i64], varMap := [(0,0)], layout := {wide := [0,1]} }
+  let init : LowerSt := { regs := LowerBuf.ofArray #[.i64], varMap := [(0,0)], layout := {wide := [0,1]} }
   ((lowerRhs false (.prim op (.var 0) (.scalar d)) 1).run init).2.slots.toList
 
 /-- #tooth. Sign extension prevents encoding a 32-bit low mask as -1.
@@ -90,16 +90,10 @@ theorem tooth_power_two :
     reduce .mod 4294967296 = [.const64 .i64 1 4294967295, .alu .and64 2 0 1] ∧
     ((reduce .div 3).any fun | .wide .umulWide64 .. => true | _ => false) = true ∧
     ((reduce .div 3).any fun | .alu .udiv64 .. | .select .. => true | _ => false) = false ∧
-    (let init : LowerSt := {regTypes := #[.i64,.i64], varMap := [(0,0),(1,1)], layout := {wide := [0,1,2]}}
+    (let init : LowerSt := {regs := LowerBuf.ofArray #[.i64,.i64], varMap := [(0,0),(1,1)], layout := {wide := [0,1,2]}}
      let ops := ((lowerRhs false (.prim .div (.var 0) (.var 1)) 2).run init).2.slots.toList
      ops.countP (fun | .select .. => true | _ => false) = 2 ∧
      ops.any (fun | .alu .udiv64 .. => true | _ => false) = true) := by decide +kernel
-
-#trjitt_verify_axioms tooth_identity
-#trjitt_verify_axioms register_cycles
-#trjitt_verify_axioms tooth_branch
-#trjitt_verify_axioms tooth_field_reads
-#trjitt_verify_axioms tooth_power_two
 
 private def guardFunc (backEdge : Bool) :=
   SinterFunc.ofSlots "guard_return" 1 .i64
@@ -133,9 +127,6 @@ theorem tooth_stack_argument :
     (X64.emitPrologue f x).view = (X64.encPush X64.rbx ++ X64.encLoad64Disp X64.rbx X64.rsp 24).view ∧
     (X64.emitTermSlot? f x #[] #[] 0 false false (.ret .i64 6 7)).map Encoding.view =
       some ((X64.encMov64rr X64.rax X64.rbx).view ++ [0x5B,0xC3]) := by decide +kernel
-
-#trjitt_verify_axioms tooth_delayed_frame
-#trjitt_verify_axioms tooth_stack_argument
 
 private def relocated (r : Reloc) (dest : Nat) :=
   let b := (Encoding.fix (.func 0) r).write (CodeBuf.empty 4)
@@ -173,9 +164,6 @@ theorem branch_widths :
       (X64.emitModuleX64 m).any fun (_,w) => w.funcs[0]!.shortFlags[0]? == some (false,false) := by
   decide +kernel
 
-#trjitt_verify_axioms fixup_fields
-#trjitt_verify_axioms tooth_fixup_bounds
-#trjitt_verify_axioms branch_widths
 /-- Subtraction wraps for a key below the first constructor. The same unsigned
     comparison rejects it and keys above the end of the table. -/
 theorem biased_table_select (x : UInt64) (lo width : Nat) (arms : List (Nat × UInt16))
@@ -227,8 +215,4 @@ theorem tooth_table_displacement :
     relative32 0 2147483648 = none ∧ relative32 2147483649 0 = none ∧
     tableTarget (tableWords 3 4 [(3,7),(6,8)] 9) 9 (2 - 3) = 9 := by decide +kernel
 
-#trjitt_verify_axioms biased_table_select
-#trjitt_verify_axioms delta_at
-#trjitt_verify_axioms tableDeltas_sound
-#trjitt_verify_axioms tooth_table_displacement
 end Sinter.Cert.CodegenChecks

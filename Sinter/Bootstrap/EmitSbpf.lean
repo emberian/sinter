@@ -66,7 +66,7 @@ private def renderCertLean (x64Code : ByteArray) (x64Wit : X64.X64ModWitness)
   let armOff0 := armWit.funcs[0]!.entryOff
   let armOff1 := armWit.funcs[1]!.entryOff
   "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
-  "import Sinter.Bootstrap.SbpfBootstrap\n\n" ++
+  "import Sinter.Bootstrap.SbpfBootstrap\nimport Sinter.Object.Elf64IsaProofs\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 131072\n" ++
   "set_option maxHeartbeats 16000000\n\n" ++
@@ -99,10 +99,6 @@ private def renderCertLean (x64Code : ByteArray) (x64Wit : X64.X64ModWitness)
   "    let bs := step1MacosDylib.data.toList\n" ++
   "    rdU32List bs 0 = MH_MAGIC_64 ∧ rdU32List bs 4 = CPU_TYPE_ARM64 ∧ rdU32List bs 12 = MH_DYLIB :=\n" ++
   "  writeHostMachO64Dylib_header _ _ _\n\n" ++
-  "#trjitt_verify_axioms machStep1_x64_binary_certified\n" ++
-  "#trjitt_verify_axioms machStep1_x64_so_header_certified\n" ++
-  "#trjitt_verify_axioms machStep1_arm64_binary_certified\n" ++
-  "#trjitt_verify_axioms machStep1_arm64_dylib_header_certified\n\n" ++
   "end Sinter.Bootstrap\n"
 
 def main (args : List String) : IO UInt32 := do

@@ -93,16 +93,6 @@ theorem arms_mono {s t : Table} (h : Grows s t) (x : Nat) (as : List AnfAlt) :
     | mk _ _ ps body => exact join_mono (hide_mono ps (uses_mono h x body)) (arms_mono h x as)
 end
 
-#trjitt_verify_axioms plus_mono
-#trjitt_verify_axioms join_mono
-#trjitt_verify_axioms repeat_mono
-#trjitt_verify_axioms row_mono
-#trjitt_verify_axioms args_mono
-#trjitt_verify_axioms rhs_mono
-#trjitt_verify_axioms hide_mono
-#trjitt_verify_axioms uses_mono
-#trjitt_verify_axioms arms_mono
-
 private theorem mapped {α β : Type} {r : β → β → Prop} (xs : List α)
     {f g : α → β} (h : ∀ x, r (f x) (g x)) :
     Pointwise r (xs.map f) (xs.map g) := by
@@ -169,13 +159,6 @@ theorem analyze_least (ds : List AnfFunDecl) (t : Table)
       · exact ih _ (by simpa only [← stable] using round_mono ds le)
   exact loop _ _ (bottom ds t shape)
 
-#trjitt_verify_axioms mapped
-#trjitt_verify_axioms equations_mono
-#trjitt_verify_axioms raise_mono
-#trjitt_verify_axioms round_mono
-#trjitt_verify_axioms bottom
-#trjitt_verify_axioms analyze_least
-
 private theorem row_width (xs ys : Row) :
     (raiseWith ParamDemand.join xs ys).length = xs.length := by
   induction xs generalizing ys with
@@ -202,10 +185,6 @@ theorem analyze_arities (ds : List AnfFunDecl) :
       · rfl
       · rw [ih]; exact round_widths _ _
   simp [analyze,same,List.map_map,Function.comp_def]
-
-#trjitt_verify_axioms row_width
-#trjitt_verify_axioms round_widths
-#trjitt_verify_axioms analyze_arities
 
 private theorem raise_right {α : Type} {r : α → α → Prop} (f : α → α → α)
     (h : ∀ {a b}, r a b → f a b = b) {xs ys : List α}
@@ -241,9 +220,5 @@ theorem analyze_equations (ds : List AnfFunDecl) :
         exact equations_mono ds h
   exact (analyze_fixed ds).trans (joined (go _ _ (bottom ds _ (by
     simp [equations,List.map_map,Function.comp_def]))))
-
-#trjitt_verify_axioms raise_right
-#trjitt_verify_axioms joined
-#trjitt_verify_axioms analyze_equations
 
 end Sinter.Perceus.Demand

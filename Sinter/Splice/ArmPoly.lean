@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Splice.VectorOps
+import Sinter.Splice.VectorEncoding
 import Trjitt.Tactics.LnsymSim
 
 set_option autoImplicit false
@@ -36,18 +36,6 @@ theorem pmull_op (x y : Limb) :
     (x.extractLsb' 0 64) (y.extractLsb' 0 64)) 0 = _
   rw [BitVec.partInstall_eq, BitVec.extractLsb'_eq_self, BitVec.extractLsb'_eq_self, poly_mul]
 
-abbrev V := BitVec 5
-abbrev Word := BitVec 32
-def rr (base : Word) (d n m : V) : Word :=
-  base ||| (m.setWidth 32 <<< 16) ||| (n.setWidth 32 <<< 5) ||| d.setWidth 32
-
-def encode (op : Op) (d s : V) : Word :=
-  match op with
-  | .pmul => rr 0x0ee0e000 d d s
-  | .copy => rr 0x4ea01c00 d s s
-  | .swap => rr 0x6e004000 d s s
-  | .xor => rr 0x6e201c00 d d s
-
 def decoded (op : Op) (d s : V) : ArmInst :=
   match op with
   | .pmul => .DPSFP (.Advanced_simd_three_different
@@ -58,8 +46,6 @@ def decoded (op : Op) (d s : V) : ArmInst :=
       { Q := 1, op2 := 0, Rm := s, imm4 := 8, Rn := s, Rd := d })
   | .xor => .DPSFP (.Advanced_simd_three_same
       { Q := 1, U := 1, size := 0, Rm := s, opcode := 3, Rn := d, Rd := d })
-
-
 
 theorem decode (op : Op) (d s : V) :
     decode_raw_inst (encode op d s) = some (decoded op d s) := by
@@ -103,12 +89,4 @@ theorem step (op : Op) (d m : V) (s : ArmState)
     stepi s = put s d (op.eval (read_sfp 128 d s) (read_sfp 128 m s)) := by
   simp only [stepi, ok, h, decode, exec]
 
-#trjitt_verify_axioms lsb_one
-#trjitt_verify_axioms poly_loop
-#trjitt_verify_axioms poly_mul
-#trjitt_verify_axioms pmull_op
-#trjitt_verify_axioms decode
-#trjitt_verify_axioms swap_ext
-#trjitt_verify_axioms exec
-#trjitt_verify_axioms step
 end Sinter.Splice.A64

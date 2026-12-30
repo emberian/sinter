@@ -199,13 +199,6 @@ theorem good_arm {c : Context} {env : PureEnv} {x : Nat} {v : PureVal}
     simpa [← hk] using hit
   · exact (ok τ ext).2 p k (by simpa [c', List.lookup, e, beq_eq_false_iff_ne.mpr (Ne.symm e)] using hk)
 
-#trjitt_verify_axioms empty
-#trjitt_verify_axioms valid_bind
-#trjitt_verify_axioms good_let
-#trjitt_verify_axioms valid_fields
-#trjitt_verify_axioms good_fields
-#trjitt_verify_axioms good_arm
-
 theorem first (v : PureVal) (t : UInt16) (s : Bool) (xs : List Nat) (b : AnfExp)
     (as : List AnfAlt) :
     findMatchingPureAlt v (.mk t s xs b :: as) =
@@ -282,13 +275,6 @@ theorem arms_sound {ds : List AnfFunDecl} {f : Nat} (ih : ExpEq ds f)
     · exact ih _ _ js b (good_arm ok hv hit)
     · exact rest
 
-#trjitt_verify_axioms first
-#trjitt_verify_axioms run_cases
-#trjitt_verify_axioms specialize_sound
-#trjitt_verify_axioms dispatch_sound
-#trjitt_verify_axioms arms_sound
-
-
 def ApplyEq (ds : List AnfFunDecl) (f : Nat) : Prop :=
   ∀ v vs, evalPureApply f (ds.map decl) v vs = evalPureApply f ds v vs
 
@@ -299,8 +285,6 @@ theorem call_body {ds : List AnfFunDecl} {f : Nat} (ih : ExpEq ds f)
     (env : PureEnv) (b : AnfExp) :
     evalPureExp f (ds.map decl) env [] (visit {} b) = evalPureExp f ds env [] b :=
   ih {} env [] b (empty env)
-
-#trjitt_verify_axioms call_body
 
 theorem apply_step {ds : List AnfFunDecl} {f : Nat} (ih : ExpEq ds f) (ap : ApplyEq ds f) :
     ApplyEq ds (f+1) := by
@@ -399,12 +383,6 @@ theorem eval_all (ds : List AnfFunDecl) (f : Nat) :
   | zero => exact ⟨fun _ _ _ _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
   | succ f ih => exact ⟨exp_step ih.1 ih.2.1, rhs_step ih.1 ih.2.2, apply_step ih.1 ih.2.2⟩
 
-#trjitt_verify_axioms apply_step
-#trjitt_verify_axioms rhs_step
-#trjitt_verify_axioms find_join
-#trjitt_verify_axioms exp_step
-#trjitt_verify_axioms eval_all
-
 end DecisionTree
 
 def optimizeDecisionTrees (m : AnfModule) : AnfModule :=
@@ -419,8 +397,6 @@ theorem optimizeDecisionTrees_sound (m : AnfModule) (fuel : Nat) :
   | some d =>
     simp only [evalPureModule, optimizeDecisionTrees, List.getElem?_map, h, Option.map_some]
     simp only [DecisionTree.decl, DecisionTree.call_body (DecisionTree.eval_all m.funcs fuel).1]
-
-#trjitt_verify_axioms optimizeDecisionTrees_sound
 
 namespace DecisionTree
 
@@ -449,9 +425,6 @@ theorem tooth_projection_miss :
     evalPureModule 5 (optimizeDecisionTrees (nested 4 0)) input = none ∧
     evalPureModule 4 (optimizeDecisionTrees (nested 5 0)) input = none :=
   ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms projection_fused
-#trjitt_verify_axioms tooth_projection_miss
 
 end DecisionTree
 end Sinter.Perceus

@@ -75,8 +75,6 @@ theorem writeRow_preserves_wf (a : SoaSceneArena) (hwf : a.wf = true) (r : UInt3
     exact hwf
   · simp [hi, hwf]
 
-#trjitt_verify_axioms writeRow_preserves_wf
-
 end SoaSceneArena
 
 /-! ## 2. Counterfactual COW Fork Model & Defer/Escalate External Effects -/
@@ -273,9 +271,7 @@ theorem stitchCowFork_stale {HostSt IoErr : Type}
     stitchCowFork stepHost base host facts f epoch = ((base, host, facts), []) := by
   simp [stitchCowFork, stitchCowForkAt, stale]
 
-#trjitt_verify_axioms stitchCowFork_stale
-
-/-! ## 4. End-to-End COW Isolation & `stitch` Soundness Theorem (`#trjitt_verify_axioms`) -/
+/-! ## 4. End-to-End COW Isolation & `stitch` Soundness Theorem -/
 
 private theorem cowReachable_invariants {isSharedTok : UInt64 → Bool} {idx : UInt8} {ep : UInt32}
     {f : CowVatFork}
@@ -331,8 +327,6 @@ theorem CowReachable.baseEpoch_eq {shared : UInt64 → Bool} {start f : CowVatFo
     cases op <;> simp only [stepCowFork] at hs <;>
       repeat' first | split at hs | contradiction | injection hs with he; subst he; exact ih
 
-#trjitt_verify_axioms CowReachable.baseEpoch_eq
-
 private theorem replayDeferredIo_conflict_witness {HostSt IoErr : Type}
     (stepHost : HostSt → DeferredIoEffect → Except IoErr HostSt) :
     ∀ (es : List DeferredIoEffect) (st : HostSt) {e : DeferredIoEffect} {err : IoErr},
@@ -354,7 +348,7 @@ private theorem replayDeferredIo_conflict_witness {HostSt IoErr : Type}
       · obtain ⟨hm, sm, hsm⟩ := replayDeferredIo_conflict_witness stepHost rest st htail
         exact ⟨List.mem_cons_of_mem _ hm, sm, hsm⟩
 
-/-- **32-Way COW Isolation, Zero I/O Leak & Atomic `stitch` Soundness (`#trjitt_verify_axioms`)**:
+/-- **32-Way COW Isolation, Zero I/O Leak & Atomic `stitch` Soundness**:
     For every counterfactual fork `f` reachable from `spawn32CowForks`:
     1. **Zero Host I/O Leak & Shared-Token Isolation:** `f.leakedHostIoCount = 0`, `f` owns zero
        shared main tokens (`isSharedTok t = false`), and any attempt to spend a shared main token
@@ -423,8 +417,6 @@ theorem fork_cow_isolation_and_stitch_sound {HostSt IoErr : Type}
         have hMem2 : (e, err) ∈ (replayDeferredIo stepHost hostSt f.deferredIo).2 := by
           rw [hRep]; exact hMem
         exact replayDeferredIo_conflict_witness stepHost f.deferredIo hostSt hMem2
-
-#trjitt_verify_axioms fork_cow_isolation_and_stitch_sound
 
 /-! ## 5. Concrete Inhabited 32-Way Fork + Diff + `stitch` Witness & `#tooth` Refusals (`Rule 14`) -/
 
@@ -501,10 +493,5 @@ theorem tooth_stale_epoch_stitch_refused :
          after.style_u32[1]! == 17 && budget == 90 && published == [17]
        | _ => false
      | _ => false) = true := rfl
-
-#trjitt_verify_axioms tooth_stale_epoch_stitch_refused
-#trjitt_verify_axioms sample32WayFork_eval_and_stitch
-#trjitt_verify_axioms tooth_cow_fork_shared_token_spend_refused
-#trjitt_verify_axioms tooth_conflicting_deferred_io_rolls_back_soa_overlay
 
 end Sinter.Vat

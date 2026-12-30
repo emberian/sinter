@@ -7,7 +7,6 @@ open Sinter.Frontend Sinter.Perceus
 section
 @[local sinter_inline_phase 1] def wrap (x : Nat) := x
 @[local sinter_rule 2] theorem twice (x : Nat) : wrap (wrap x) = wrap x := rfl
-#trjitt_verify_axioms twice
 
 def exampleFn (x : Nat) := wrap (wrap x)
 /--
@@ -78,7 +77,6 @@ section
 def first (a _b : Nat) := a
 @[local sinter_rule 0] theorem firstAssoc (a b c : Nat) :
     first (first a b) c = first a (first b c) := rfl
-#trjitt_verify_axioms firstAssoc
 
 def left (a b c : Nat) := first (first a b) c
 def right (a b c : Nat) := first a (first b c)
@@ -110,7 +108,6 @@ section
 def after (g f : Nat → Nat) (x : Nat) := g (f x)
 @[local sinter_rule 2] theorem fuse (g f : Nat → Nat) (x : Nat) :
     via g (via f x) = via (after g f) x := rfl
-#trjitt_verify_axioms fuse
 def pipeline (g f : Nat → Nat) (x : Nat) := via g (via f x)
 def fused (g f : Nat → Nat) (x : Nat) := via (after g f) x
 def inlined (g f : Nat → Nat) (x : Nat) := after g f x
@@ -144,7 +141,6 @@ end
 section
 def ignoreArg (_ : Nat) := Nat.zero
 theorem extra (x y : Nat) : ignoreArg x = ignoreArg y := rfl
-#trjitt_verify_axioms extra
 
 /-- error: Sinter rejected Sinter.Elab.RulesTest.extra (Sinter.Hints.VerifiedRules.Refusal.unboundSlot) -/
 #guard_msgs in

@@ -2,7 +2,7 @@
 import Sinter.Towers.Core
 import Sinter.Builtins
 import Sinter.Runtime.IncineratorFastInline
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Runtime.DomainEffects
 
 /-!
@@ -60,10 +60,6 @@ theorem bound {m : Measure A} {u v : Ahead I S} (h : Segment (spends m) u n v) :
     n + remaining m v ≤ remaining m u :=
   countdown (remaining m) decreases h
 
-#trjitt_verify_axioms countdown
-#trjitt_verify_axioms decreases
-#trjitt_verify_axioms bound
-
 /-- Natural balances are advances on the one-state clock. An actual
 runtime decrease supplies the residual square, with the inner leg idle. -/
 abbrev clock := Examples.clock
@@ -101,12 +97,6 @@ theorem tooth_no_double_spend :
   refine ⟨spend_credit (by decide), fun h => ?_⟩
   have bad : 2 + 0 ≤ 1 := bound h
   omega
-
-#trjitt_verify_axioms credit
-#trjitt_verify_axioms spend_credit
-#trjitt_verify_axioms account
-#trjitt_verify_axioms Segment.cons
-#trjitt_verify_axioms tooth_no_double_spend
 
 end SpendingSlack
 
@@ -193,8 +183,6 @@ theorem can_pop_iff (w : Nat) (l : WordLease) (k : Nat) (enough : k ≤ balance 
     have zero : balance y = 0 := by unfold balance; rw [empty]; rfl
     omega
 
-#trjitt_verify_axioms can_pop_iff
-
 /-- At any early handoff return unused reservations. The returned maps
 and slot sequence agree with scalar allocation, including black marking. -/
 theorem lease_flush (h : Heap) (w : Nat) (hw : w < 32)
@@ -225,14 +213,6 @@ theorem tooth_empty_lease :
     exhausted ⟨afterPop y, nz, rfl⟩
   exact ⟨full, by unfold balance; rw [empty]; rfl, by rw [empty]; rfl,
     fun h => exhausted ⟨_, h⟩⟩
-
-#trjitt_verify_axioms claim_budget
-#trjitt_verify_axioms clear_one
-#trjitt_verify_axioms debit
-#trjitt_verify_axioms segment_bound
-#trjitt_verify_axioms popMany_exact
-#trjitt_verify_axioms lease_flush
-#trjitt_verify_axioms tooth_empty_lease
 
 end Lease
 
@@ -273,11 +253,6 @@ theorem tooth_queue_is_not_potential :
     (drainDropsSpec 64 sampleChainSlab).2.worklist = [] ∧
     ¬ ((drainDropsSpec 2 sampleChainSlab).1 ≤ sampleChainSlab.worklist.length) :=
   ⟨rfl, rfl, by decide⟩
-
-#trjitt_verify_axioms segment
-#trjitt_verify_axioms slice
-#trjitt_verify_axioms slice64
-#trjitt_verify_axioms tooth_queue_is_not_potential
 
 end Drain
 
@@ -345,10 +320,6 @@ theorem strong_iff_section (thinA : ∀ a b, Subsingleton (A.Run a b)) :
     Nonempty (FunctorialSection (A := A) (C := C) Legal) :=
   ⟨fun ⟨s⟩ => ⟨sectionOfStrong thinA s⟩, fun ⟨s⟩ => ⟨strongOfSection s⟩⟩
 
-#trjitt_verify_axioms sectionOfStrong
-#trjitt_verify_axioms strongOfSection
-#trjitt_verify_axioms strong_iff_section
-
 end Linearization
 
 namespace OverlappingWrites
@@ -388,8 +359,6 @@ theorem tooth_overlapping_writes : ¬ Nonempty Strong ∧ ¬ Nonempty Section :=
     exact Bool.noConfusion ((forced false).symm.trans (forced true))
   exact ⟨bad, fun ⟨s⟩ => bad ⟨strongOfSection s⟩⟩
 
-#trjitt_verify_axioms pointwise
-#trjitt_verify_axioms tooth_overlapping_writes
 end OverlappingWrites
 
 namespace Channel
@@ -536,9 +505,6 @@ def channelSection (safe : initial.ledger.Safe) :
     FunctorialSection (A := sequences) (C := executions initial) (Legal (initial := initial)) :=
   sectionOfStrong (fun _ _ => ⟨by rintro ⟨_⟩ ⟨_⟩; rfl⟩) (strong safe)
 
-#trjitt_verify_axioms project
-#trjitt_verify_axioms strong
-#trjitt_verify_axioms channelSection
 /-- Overlap the receive with the send, publish first, and return to
 the receiver before the sender. Both responses are forced by the ledger. -/
 def funded : DomainPool :=
@@ -593,11 +559,6 @@ theorem tooth_replayed_packet :
     have e : delivered.peek 1 = none := rfl
     rw [e] at front
     contradiction
-
-#trjitt_verify_axioms funded_safe
-#trjitt_verify_axioms overlap_runs
-#trjitt_verify_axioms overlap_linearizes
-#trjitt_verify_axioms tooth_replayed_packet
 
 end Channel
 

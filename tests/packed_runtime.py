@@ -63,3 +63,65 @@ if len(sys.argv) > 2 and sys.argv[2] == "codebuf":
           "shared CodeBuf lost an alias")
     check(heap[other+24:other+35] == original + original[1:], "incorrect appended bytes")
     print("CodeBuf unique and shared edits passed")
+
+if sys.argv[2:] == ["guards"]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def detached():
+        ptr = call("alloc_obj", 13, 0)
+        check(call("reset_obj", ptr) == ptr, "expected a detached shell")
+        return ptr
+
+    def slot(ptr, offset):
+        seg = ptr & ~32767
+        index = (ptr - seg - read(seg + 808)) >> read(seg + 784)
+        return seg + offset + (index // 64) * 8, 1 << (index % 64)
+
+    def contains(ptr, offset):
+        address, bit = slot(ptr, offset)
+        return bool(read(address) & bit)
+
+    # A stale mark on a detached shell must clear without changing a
+    # sibling's mark, including on the first release of a leased word.
+    left, right = detached(), detached()
+    for ptr in (left, right):
+        addr, mask = slot(ptr, 512)
+        word.from_buffer(heap, addr).value |= mask
+    call("free_shell", left)
+    check(not contains(left, 512) and contains(right, 512), "sibling mark lost")
+    call("free_shell", right)
+    check(not contains(right, 512), "stale mark retained")
+
+    # Two producers share only the heap. Exercise empty drains, racing
+    # publication and a final drain after both producers have joined.
+    def remote_free(domain, ptrs):
+        private = c.create_string_buffer((1 << 16) + 16)
+        word.from_buffer(private).value = domain
+        remote = (word * 8)(*views)
+        remote[4] = c.addressof(private)
+        for ptr in ptrs:
+            lib.mach_free_shell(remote, ptr)
+
+    with ThreadPoolExecutor(2) as pool:
+        for _ in range(8):
+            call("incin_drain_remote", 0)
+            batch = [detached() for _ in range(512)]
+            jobs = [pool.submit(remote_free, j + 1, batch[j::2]) for j in range(2)]
+            while not all(job.done() for job in jobs):
+                call("incin_drain_remote", 0)
+            for job in jobs:
+                job.result()
+            call("incin_drain_remote", 0)
+            check(read(208) == 0 and not any(contains(p, 256) for p in batch), "lost remote release")
+
+    # Cloning a mixed array retains only the scanned pointer. Each drop
+    # must release one copy of it and ignore the odd immediate.
+    child = call("alloc_obj", 5, 0)
+    original = call("array_push", call("array_push", call("array_alloc", 3), 129), child)
+    call("dup_val", original)
+    clone = call("array_push", original, 131)
+    check(original != clone and read(child) & 0xffffffff == 2, "shared element not retained")
+    for ptr in (original, clone):
+        call("drop_lazy", ptr)
+    check(call("drain_drops", 20) == 3 and read(16) == 0, "mixed array scan failed")
+    print("PASS mark clearing, 4096 remote releases and mixed array cloning")

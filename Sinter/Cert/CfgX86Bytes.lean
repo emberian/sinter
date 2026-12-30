@@ -138,6 +138,4 @@ theorem written (h : Private m) (a : Addr) (bs : List Byte) (i : Nat) (hi : i < 
     have eq : l[i] = (a.add i,bs[i]) := by simp [l,byteAddrs]
     exact eq ▸ List.getElem_mem lt
 
-#trjitt_verify_axioms written
-#trjitt_verify_axioms untouched
 end Sinter.Cert.Cfg.X

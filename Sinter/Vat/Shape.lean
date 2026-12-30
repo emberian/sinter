@@ -10,7 +10,7 @@ Step 4.1 of the `Mach` 1 kHz Multi-Vat Engine:
      `±0.0`, `±∞`, and canonical positive quiet NaN `0x7FF8_0000_0000_0000`) alongside tagged 48-bit
      payloads in the negative quiet-NaN range `0xFFF8 .. 0xFFFC` (`null`, `undef`, `bool`, `i32`,
      `objRef`, `capHandle`).
-   - `unbox_box` proved in pure kernel arithmetic (`0 bv_decide`, `#trjitt_verify_axioms`), plus
+   - `unbox_box` proved in pure kernel arithmetic (`0 bv_decide`), plus
      `#tooth` proof that raw negative-NaN `f64` bit patterns are canonicalized on `boxDynVal` and can
      never forge `objRef` or `capHandle` authority.
 2. **Deterministic `Shape` Transition DAGs & C4 `[primary, around]` Vtable Flattening**:
@@ -186,9 +186,7 @@ def sampleDynVals : List DynVal :=
 theorem sampleDynVals_all_wf_and_roundtrip :
     (sampleDynVals.all fun v => v.wf && (unbox (box v) == v)) = true := rfl
 
-#trjitt_verify_axioms sampleDynVals_all_wf_and_roundtrip
-
-/-- **64-Bit NaN-Box Round-Trip Bijection Theorem (`0 bv_decide`, `#trjitt_verify_axioms`)**:
+/-- **64-Bit NaN-Box Round-Trip Bijection Theorem (`0 bv_decide`)**:
     Every well-formed `DynVal` (`f64`, `i32`, `bool`, `null`, `undef`, `objRef`, `capHandle`)
     unboxes losslessly from its 64-bit `box` representation. -/
 theorem unbox_box (v : DynVal) (hwf : v.wf = true) :
@@ -231,16 +229,12 @@ theorem unbox_box (v : DynVal) (hwf : v.wf = true) :
     rw [ite_eq_right hnf, ht, hm, hl]
     rfl
 
-#trjitt_verify_axioms unbox_box
-
 /-- `#tooth` negative witness: raw IEEE-754 negative-qNaN payload bits passed to `DynVal.f64`
     are scrubbed to `canonQNaN64` upon boxing and can NEVER forge a `capHandle` or `objRef`! -/
 theorem tooth_forged_nan_bits_cannot_spoof_capHandle :
     unbox (box (.f64 (packTag48 tagCapHandle 19 42))) = .f64 canonQNaN64 ∧
     unbox (box (.f64 (packTag48 tagCapHandle 19 42))) ≠ .capHandle 42 19 := by
   decide
-
-#trjitt_verify_axioms tooth_forged_nan_bits_cannot_spoof_capHandle
 
 end DynVal
 
@@ -335,7 +329,7 @@ def transitionShape? (dag : ShapeDag) (curShapeId propId : UInt32) : Option UInt
   else
     none
 
-/-- **Prefix-Slot Preservation & Strict DAG Acyclicity Theorem (`#trjitt_verify_axioms`)**:
+/-- **Prefix-Slot Preservation & Strict DAG Acyclicity Theorem**:
     In any `checkShapeDagWf dag = true`, every transition `transitionShape? dag sid prop = some nxt`
     strictly increases `shapeId` (`sid.toNat < nxt.toNat < dag.shapes.size`, ruling out cycles),
     preserves every existing property ID at its exact dense `slotIdx < src.slotCount`, and places
@@ -373,8 +367,6 @@ theorem shapeTransition_preserves_slots_and_acyclic (dag : ShapeDag)
       intro k hk
       rw [hEdge.2, List.getElem?_append_left hk]
   · simp [hsid] at htr
-
-#trjitt_verify_axioms shapeTransition_preserves_slots_and_acyclic
 
 /-! ## 3. C4 `[primary, around]` Open-Object Vtables Flattened to Dense Slots (`0` AST-Copy Blowup) -/
 
@@ -480,7 +472,7 @@ private theorem c4MergeFuel_nodup : ∀ (fuel : Nat) (seqs : List (List UInt32))
             have ht : rest.contains c = true := List.contains_iff_mem.mpr hmem
             rw [hc] at ht; nomatch ht
 
-/-- **C4 Linearization Duplicate-Freeness Theorem (`#trjitt_verify_axioms`)**:
+/-- **C4 Linearization Duplicate-Freeness Theorem**:
     Every diamond ancestor appears at most once in any accepted C4 MRO (`mro.Nodup`). -/
 theorem c4LinearizeU32_nodup (layers : List MethodLayer) (cid : UInt32) (mro : List UInt32)
     (h : c4LinearizeU32 layers cid = some mro) :
@@ -525,8 +517,6 @@ theorem c4LinearizeU32_nodup (layers : List MethodLayer) (cid : UInt32) (mro : L
                 have ht : merged.contains cid = true := List.contains_iff_mem.mpr hIn
                 rw [hmc] at ht; nomatch ht
 
-#trjitt_verify_axioms c4LinearizeU32_nodup
-
 /-- `#tooth` witness: inconsistent diamond hierarchy (`Left` wants `[A, B]`, `Right` wants `[B, A]`)
     is deterministically rejected by `c4LinearizeU32`! -/
 def inconsistentDiamondLayers : List MethodLayer :=
@@ -538,8 +528,6 @@ def inconsistentDiamondLayers : List MethodLayer :=
 
 theorem tooth_c4_inconsistent_diamond_refused :
     c4LinearizeU32 inconsistentDiamondLayers 5 = none := rfl
-
-#trjitt_verify_axioms tooth_c4_inconsistent_diamond_refused
 
 /-- Dense dispatch target in a flattened `[primary, around]` vtable (`0` AST duplication!). -/
 inductive VtableEntry where
@@ -605,7 +593,7 @@ def dispatchFlatVtable (vt : FlatVtable) (methodSlot : UInt32)
     evalVtableEntry vt.chainArena evalPrim evalWrap (vt.chainArena.size + 1) vt.slots[methodSlot.toNat]
   else none
 
-/-- **`around` Interception Over Subclass `primary` Override in Flattened Vtables (`#trjitt_verify_axioms`)**:
+/-- **`around` Interception Over Subclass `primary` Override in Flattened Vtables**:
     When `Base` (`classId = 1`) defines `primary(0) := baseFn` AND `around(0) := wrapFn`, and leaf
     subclass `Sub` (`classId = 2`, parent `[1]`) overrides `primary(0) := subFn`:
     1. `c4LinearizeU32` produces `some [2, 1]`;
@@ -624,12 +612,10 @@ theorem around_vtable_intercepts_leaf_override (baseFn subFn wrapFn : UInt32)
       some (evalWrap wrapFn (evalPrim subFn)) := by
   refine ⟨rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms around_vtable_intercepts_leaf_override
-
 /-! ## 4. Linear-Token `ShapeGuard` Static & Dynamic Soundness -/
 
 /-- **Static Linear-Token Invalidation Theorem Directly Over `Sinter.Ir.checkBlockOps`
-    (`#trjitt_verify_axioms`)**:
+   **:
     Whenever `curTok ∉ guards.map GuardFact.tokReg` AND every guard's token belongs to the already-seen
     `defined` set (`∀ gf ∈ guards, gf.tokReg ∈ defined`), NO operation anywhere in `ops` can ever
     validate against ANY old `gf ∈ guards`!
@@ -889,8 +875,6 @@ theorem checkBlockOps_fresh_tok_never_returns {mods : Array SinterFunc} {fn : Si
                   rw [List.contains_iff_mem.mpr hm] at hFalse; nomatch hFalse)
                 preTail s post hRestEq hUse
               rw [hNext] at hChk; nomatch hChk
-
-#trjitt_verify_axioms checkBlockOps_fresh_tok_never_returns
 
 /-! ### Shape-Aware Verifier with `PreservesShape` Callee Summaries & Dynamic Heap Soundness -/
 
@@ -1220,7 +1204,7 @@ private theorem checkObjHeapWf_get (dag : ShapeDag) (heap : ObjHeap)
     exact ⟨hlt, beq_iff_eq.mp hp⟩
   · simp [hlt] at hp
 
-/-- **Linear-Token `ShapeGuard` Soundness Theorem (`#trjitt_verify_axioms`)**:
+/-- **Linear-Token `ShapeGuard` Soundness Theorem**:
     In any `SinterSSA` operation sequence passing `checkBlockShapeOps dag summaries mods fn`,
     starting from a well-formed `ObjHeap` (`checkObjHeapWf dag heap = true`) where active guards
     hold and `.preservesAllShapes` callees satisfy `PreservesHeapShapes` and return well-formed heaps:
@@ -1708,8 +1692,6 @@ theorem shapeGuard_linear_tok_sound
       case ret => nomatch hChk
       case trap => nomatch hChk
 
-#trjitt_verify_axioms shapeGuard_linear_tok_sound
-
 /-! ## 5. Concrete Inhabited Multi-Step Witnesses & `#tooth` Mutation Refusals (`Rule 14`) -/
 
 /-- Concrete 3-shape transition DAG:
@@ -1797,11 +1779,5 @@ theorem tooth_oob_shape_slot_rejected :
       [ .shapeGuard 2 0 1 2,
         .shapeLoad 3 0 2 1 2 ]
       1 [1, 0] [] = none := rfl
-
-#trjitt_verify_axioms sampleShapeDag_wf
-#trjitt_verify_axioms sampleShapeOps_typechecks_and_runs
-#trjitt_verify_axioms tooth_heap_mutation_between_shapeGuard_and_load_rejected
-#trjitt_verify_axioms tooth_unknown_call_between_shapeGuard_and_load_rejected
-#trjitt_verify_axioms tooth_oob_shape_slot_rejected
 
 end Sinter.Vat

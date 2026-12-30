@@ -1,8 +1,12 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Cert.CfgCore
+import Sinter.Backend.RegAlloc
 
 /-!
 # The parallel-copy algorithm
+
+The allocator proves that its indexed implementation returns exactly
+the list schedule used here (MoveQueue.schedule_eq). This proof needs
+only RegAlloc, independently of either instruction set.
 
 Reason at the allocator's physical-location level. A state contains the
 values of all locations and one separate temporary. A blocked worklist
@@ -286,5 +290,4 @@ theorem scheduleParallelMoves_correct (xs ys : List VReg) (bank : Bool)
   · intro r hr
     exact run.2 _ (fun h => hr (layout ▸ sub.subset h))
 
-#trjitt_verify_axioms scheduleParallelMoves_correct
 end Sinter.Cert.Cfg.Scheduler

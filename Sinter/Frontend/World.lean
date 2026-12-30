@@ -9,6 +9,61 @@ namespace Sinter.Frontend.World
 
 open Sinter.Perceus
 
+/-- Saturated filesystem primitives. Standard streams use the same port
+    as open handles, but borrow their descriptor for the process lifetime. -/
+def fileOp? (name : String) (arity : Nat) : Option ProcessOp := do
+  let name := if name.startsWith "IO.Prim.Handle." then
+      "IO.FS.Handle." ++ (name.drop "IO.Prim.Handle.".length).toString
+    else name
+  match name, arity with
+  | "IO.FS.Handle.mk", 2 => some .openHandle
+  | "IO.FS.Handle.read", 2 | "IO.FS.Stream.read", 2 => some .readHandle
+  | "IO.FS.Handle.write", 2 | "IO.FS.Stream.write", 2 => some .writeBytes
+  | "IO.FS.Handle.putStr", 2 | "IO.FS.Stream.putStr", 2 => some .write
+  | "IO.FS.Handle.getLine", 1 | "IO.FS.Stream.getLine", 1 => some .getLine
+  | "IO.FS.Handle.isEof", 1 => some .isEof
+  | "IO.FS.readFile", 1 => some .readFile
+  | "IO.FS.writeFile", 2 => some .writeFile
+  | "IO.FS.readBinFile", 1 => some .readBinFile
+  | "IO.FS.writeBinFile", 2 => some .writeBinFile
+  | "IO.FS.createDir", 1 => some .createDir
+  | "IO.FS.createDirAll", 1 => some .createDirAll
+  | "IO.FS.removeFile", 1 => some .removeFile
+  | "System.FilePath.metadata", 1 => some .metadata
+  | "System.FilePath.symlinkMetadata", 1 => some .symlinkMetadata
+  | "System.FilePath.pathExists", 1 => some .pathExists
+  | "System.FilePath.isDir", 1 => some .isDir
+  | "System.FilePath.readDir", 1 => some .readDir
+  | _, _ => none
+
+/-- These constructors can occur without a library olean in a process
+    input. Use their declaration order, including exclusive creation. -/
+def fileScalar? : String → Option UInt64
+  | "IO.getStdin" | "IO.FS.Mode.read" | "IO.FS.FileType.dir" => some 0
+  | "IO.getStdout" | "IO.FS.Mode.write" | "IO.FS.FileType.file" => some 1
+  | "IO.getStderr" | "IO.FS.Mode.writeNew" | "IO.FS.FileType.symlink" => some 2
+  | "IO.FS.Mode.readWrite" | "IO.FS.FileType.other" => some 3
+  | "IO.FS.Mode.append" => some 4
+  | _ => none
+
+/-- Physical slots in the port's constructors. Metadata has two scanned
+    SystemTimes followed by three raw fields. The type tag is narrow. -/
+def fileField? : String → Option (Nat × Option String)
+  | "IO.FS.DirEntry.root" | "IO.FS.Metadata.accessed" | "IO.FS.SystemTime.sec" => some (0,none)
+  | "IO.FS.DirEntry.fileName" | "IO.FS.Metadata.modified" => some (1,none)
+  | "IO.FS.SystemTime.nsec" => some (1,some "UInt32")
+  | "IO.FS.Metadata.byteSize" => some (2,some "UInt64")
+  | "IO.FS.Metadata.type" => some (3,some "UInt32")
+  | "IO.FS.Metadata.numLinks" => some (4,some "UInt64")
+  | _ => none
+
+theorem tooth_file_dispatch :
+    fileOp? "IO.FS.Handle.read" 2 = some .readHandle ∧
+    fileOp? "IO.FS.Handle.read" 1 = none ∧
+    fileOp? "IO.Prim.Handle.mk" 2 = some .openHandle ∧
+    ProcessOp.metadata.fallible = true ∧ ProcessOp.isDir.fallible = false ∧
+    ProcessOp.symlinkMetadata.code ≠ ProcessOp.metadata.code := by decide +kernel
+
 def pack (failed : Bool) (v : AnfAtom) : AnfRhs :=
   .ctorBox (if failed then 1 else 0) [v]
 

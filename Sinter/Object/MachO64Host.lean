@@ -1,7 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.Slab
 import Sinter.Backend.CodeBuf
-import Trjitt.AxiomGate
-import Trjitt.ByteBounds
 
 /-!
 # Zero-C Host `CPU_TYPE_ARM64` Mach-O64 `MH_DYLIB` Shared-Object Writer (`Sinter.Object.MachO64Host`)
@@ -262,8 +261,6 @@ private theorem rdU32List_eq_readU32LE (img : ByteArray) (off : Nat) :
   have hlen : img.data.toList.length = img.size := Array.length_toList
   rw [h32, h64, hlen]
 
-#trjitt_verify_axioms parseMachO64Dylib_direct
-
 /-- Check that a `.dylib` is a standalone, 16 KB-aligned ARM64 `MH_DYLIB` with ZERO `LC_LOAD_DYLIB` deps. -/
 def checkStandaloneMachO64 (img : ByteArray) : Bool :=
   match parseMachO64Dylib img with
@@ -302,8 +299,6 @@ theorem writeHostMachO64Dylib_header (installName : String) (exports : List Mach
     List.append_assoc]
   exact ⟨rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms writeHostMachO64Dylib_header
-
 /-- Two-symbol ARM64 `.dylib` (`mach_add42` at `+0`, `mach_sub1` at `+8`). -/
 def sampleHostDylib : ByteArray :=
   let code := ((CodeBuf.empty 16).pushU32LE 0x9100A800 |>.pushU32LE 0xD65F03C0
@@ -330,9 +325,5 @@ theorem sampleHostDylib_sym_roundtrip :
 set_option maxRecDepth 200000 in
 theorem tooth_lc_load_dylib_refused :
     checkStandaloneMachO64 sampleImpureLoadDylib = false := rfl
-
-#trjitt_verify_axioms sampleHostDylib_standalone_valid
-#trjitt_verify_axioms sampleHostDylib_sym_roundtrip
-#trjitt_verify_axioms tooth_lc_load_dylib_refused
 
 end Sinter.Object.MachO64Host

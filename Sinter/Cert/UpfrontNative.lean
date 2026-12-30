@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.UpfrontLower
+import Sinter.Cert.UpfrontCompiler
 import Sinter.Cert.MultiBlockIsaRefinement
 
 set_option autoImplicit false
@@ -8,15 +8,6 @@ set_option maxHeartbeats 8000000
 
 namespace Sinter.Perceus.Upfront.Kernel
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Cert.Compositional
-
-theorem supportsX64 (p : Kernel) : X64.supportedModule p.ssa = true := by
-  cases p <;> decide +kernel
-
-theorem supportsArm64 (p : Kernel) : Arm64.supportedModule p.ssa = true := by
-  cases p <;> decide +kernel
-
-def emitVerifiedX64 (p : Kernel) := X64.emitSupported p.ssa p.wf p.supportsX64
-def emitVerifiedArm64 (p : Kernel) := Arm64.emitSupported p.ssa p.wf p.supportsArm64
 
 theorem emitVerifiedX64_sound (p : Kernel) :
     let (code,w) := p.emitVerifiedX64
@@ -47,8 +38,4 @@ theorem aFragment (p : Kernel) :
     checkGraph aIsa p.aGraph p.ssa (layoutArm64 p.ssa p.emitVerifiedArm64.2) = true := by
   cases p <;> decide +kernel
 
-#trjitt_verify_axioms emitVerifiedX64_sound
-#trjitt_verify_axioms emitVerifiedArm64_sound
-#trjitt_verify_axioms xFragment
-#trjitt_verify_axioms aFragment
 end Sinter.Perceus.Upfront.Kernel

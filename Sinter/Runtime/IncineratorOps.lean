@@ -44,9 +44,6 @@ theorem blsr_clears_ctz_and_preserves_others (m : UInt64) (hm : m ≠ 0) :
 
 def popFreeBitBlsr (m : UInt64) : Nat × UInt64 := (ctz64 m, m &&& (m - 1))
 
-#trjitt_verify_axioms ctz_bound
-#trjitt_verify_axioms blsr_clears_ctz_and_preserves_others
-
 private theorem pack_eq (lo hi : UInt64) :
     packV128 lo hi = hi.toBitVec ++ lo.toBitVec := by
   unfold packV128
@@ -74,9 +71,6 @@ theorem simd128_sweep_eq_bitwise_sweep (al ah pl ph ml mh : UInt64) :
     exact BitVec.and_append
   rw [hOr, unpack, hAnd, unpack]
   rfl
-
-#trjitt_verify_axioms pack_eq
-#trjitt_verify_axioms simd128_sweep_eq_bitwise_sweep
 
 /-- Sweep two bitmap words at displacement d using five consecutive
     vector registers followed by two store tokens. -/

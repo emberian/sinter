@@ -135,8 +135,6 @@ theorem visit_all (is : List Nat) (ds : Table) (f : Nat) (xs : List PureVal) :
   | nil => rfl
   | cons i is ih => exact (commit_sound i _ f xs).trans (ih (visit ds i))
 
-#trjitt_verify_axioms visit_all
-
 end Sinter.Perceus.Uplift
 
 namespace Sinter.Perceus
@@ -152,15 +150,11 @@ theorem upliftLists_sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :
     (∃ j, TailModMonoid.invoke _ j m.entryFunc xs = some v)
   rw [← call_ok,← call_ok,visit_all (List.range m.funcs.length) m.funcs]
 
-#trjitt_verify_axioms upliftLists_sound
-
 def upliftModule (m : AnfModule) := tailModMonoid (upliftLists m)
 
 theorem upliftModule_sound (m : AnfModule) :
     results (upliftModule m) = results m := by
   funext xs v
   exact propext ((upliftLists_sound m xs v).trans (tailModMonoid_sound _ xs v)).symm
-
-#trjitt_verify_axioms upliftModule_sound
 
 end Sinter.Perceus

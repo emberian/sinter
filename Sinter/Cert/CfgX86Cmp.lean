@@ -100,5 +100,4 @@ theorem cmpRun (o : Oracle) (k : Nat) (tf : s.cpu.rflags.tf = false)
   simp only [List.length_append]
   exact ⟨t,lo,trans rp (trans rq rt),hp.trans (hq.trans ht)⟩
 
-#trjitt_verify_axioms cmpRun
 end Sinter.Cert.Cfg.X

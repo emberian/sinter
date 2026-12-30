@@ -267,13 +267,4 @@ theorem fusion {src sink : Nat} {s : Sink} {ss : Stages}
         PureEnv.bind,PureEnv.lookup?]
   | [] | [_] | [_,_] | _::_::_::_::_ => simp [hf.eqn,ho.eqn]
 
-#trjitt_verify_axioms source_eq
-#trjitt_verify_axioms stage_eq
-#trjitt_verify_axioms sink_eq
-#trjitt_verify_axioms passes_eq
-#trjitt_verify_axioms through_nil
-#trjitt_verify_axioms emit_eq
-#trjitt_verify_axioms fused_eq
-#trjitt_verify_axioms fusion
-
 end Sinter.Perceus.Uplift

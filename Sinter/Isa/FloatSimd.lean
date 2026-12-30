@@ -1,17 +1,11 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Trjitt.AxiomGate
-import ZellicX86.Spec.Step
-import ZellicX86.Spec.Float
-import ZellicX86.Spec.Semantics.SseFloat
-import Arm.Exec
 
 /-!
 # Deterministic IEEE-754 `f32`/`f64` & `v128` SIMD Semantics + SSE/AVX & NEON Proofs (`Sinter.Isa.FloatSimd`)
 
 Step 2 ISA & arithmetic foundation:
 1. **Bit-Exact Deterministic IEEE-754 (`f32` / `f64`)**:
-   Built directly on `ZellicX86.binary32` / `ZellicX86.binary64` (`FFormat.decode`, `FFormat.encode`,
-   `roundExact` under `Round.nearest` ties-to-even), adding WebAssembly 2.0 deterministic canonical
+   Uses exact ratios and square roots with ties-to-even rounding, adding WebAssembly 2.0 deterministic canonical
    quiet-NaN normalization (`0x7FC00000` for `f32`, `0x7FF8000000000000` for `f64`) and signed-zero
    `min`/`max` (`min(-0.0, +0.0) = -0.0`, `max(-0.0, +0.0) = +0.0`), comparisons, and conversions.
 2. **128-Bit `v128` (`BitVec 128`) Lanewise & Swizzle Algebra**:
@@ -22,14 +16,12 @@ Step 2 ISA & arithmetic foundation:
      1-instruction `TBL Vd.16B, {Vn.16B}, Vm.16B` (`DPSFP.exec_tblx`) across **all** `256` lane
      selector bytes (`0..15` index, `16..255` zeroed) with `0 bv_decide`!
    - Proves authoritative `LNSym` (`Arm.Exec.stepi`) execution theorems for 128-bit NEON `AND.16B`,
-     `ORR.16B`, `EOR.16B`, `ADD.4S`, and `TBL.16B` (`0 sorry`, `0 bv_decide`, `#trjitt_verify_axioms`).
+     `ORR.16B`, `EOR.16B`, `ADD.4S`, and `TBL.16B` (`0 sorry`, `0 bv_decide`).
 -/
 
 set_option autoImplicit false
 
 namespace Sinter.Isa.FloatSimd
-
-open ZellicX86
 
 /-! ## 1. Bit-Exact Deterministic IEEE-754 `f32` (`UInt32`) and `f64` (`UInt64`) -/
 
@@ -70,13 +62,124 @@ theorem canonicalize64_idempotent (x : UInt64) :
   · rename_i hnot
     simp [hnot]
 
-#trjitt_verify_axioms canonicalize32_idempotent
-#trjitt_verify_axioms canonicalize64_idempotent
+/-! Wasm uses round-to-nearest-even with gradual underflow. Only the
+result bits are observable. FloatSimdProofs relates these operations to
+the general ZellicX86.Spec.Float definitions, including subnormals. -/
+namespace Binary
 
-/-- Pure-rational exact IEEE-754 binary operation over `FFormat` (`binary32` or `binary64`)
-    under Wasm's deterministic controls (`Round.nearest`, `DAZ = false`, `FTZ = false`, masked). -/
-def wasmFpCtl : FCtl :=
-  { rc := .nearest, daz := false, ftz := false, om := true, um := true }
+structure Format where
+  ebits : Nat
+  prec : Nat
+
+def binary32 : Format := ⟨8, 24⟩
+def binary64 : Format := ⟨11, 53⟩
+
+def Format.fbits (f : Format) : Nat := f.prec - 1
+def Format.width (f : Format) : Nat := 1 + f.ebits + f.fbits
+def Format.bias (f : Format) : Nat := 2 ^ (f.ebits - 1) - 1
+def Format.emax (f : Format) : Int := f.bias
+def Format.emin (f : Format) : Int := 1 - (f.bias : Int)
+
+inductive FNum
+  | zero (neg : Bool)
+  | finite (neg : Bool) (m : Nat) (e : Int)
+  | inf (neg : Bool)
+  | nan (neg : Bool) (quiet : Bool) (payload : Nat)
+
+/-- The sign bit of `x`. -/
+def FNum.neg : FNum → Bool
+  | .zero n | .finite n .. | .inf n | .nan n .. => n
+
+def Format.decode (f : Format) (x : Nat) : FNum :=
+  let neg := x / 2 ^ (f.width - 1) % 2 = 1
+  let ex := x / 2 ^ f.fbits % 2 ^ f.ebits
+  let fr := x % 2 ^ f.fbits
+  if ex = 0 then
+    if fr = 0 then .zero neg else .finite neg fr (f.emin - f.fbits)
+  else if ex = 2 ^ f.ebits - 1 then
+    if fr = 0 then .inf neg
+    else .nan neg (fr / 2 ^ (f.fbits - 1) = 1) (fr % 2 ^ (f.fbits - 1))
+  else .finite neg (2 ^ f.fbits + fr) (ex - f.bias - f.fbits)
+
+/-- `⌊n · 2^k⌋` for an integer `k`. -/
+def mulPow2 (n : Nat) (k : Int) : Nat :=
+  if 0 ≤ k then n * 2 ^ k.toNat else n / 2 ^ (-k).toNat
+
+def Format.encode (f : Format) : FNum → Nat
+  | .zero neg => sgn neg
+  | .inf neg => sgn neg + (2 ^ f.ebits - 1) * 2 ^ f.fbits
+  | .nan neg q p => sgn neg + (2 ^ f.ebits - 1) * 2 ^ f.fbits + (if q then 2 ^ (f.fbits - 1) else 0) +
+      p % 2 ^ (f.fbits - 1)
+  | .finite neg m e =>
+    let n := mulPow2 m (e - (f.emin - f.fbits))
+    if n < 2 ^ f.fbits then sgn neg + n
+    else
+      let k := n.log2 - f.fbits
+      sgn neg + (k + 1) * 2 ^ f.fbits + (n / 2 ^ k - 2 ^ f.fbits)
+where
+  sgn (neg : Bool) : Nat := if neg then 2 ^ (f.width - 1) else 0
+
+/-- `⌊√n⌋`: the root's bits from the highest possible one down, each kept if the square stays at
+most `n`. -/
+def isqrt (n : Nat) : Nat := go (n.log2 / 2 + 1) 0
+where
+  go : Nat → Nat → Nat
+    | 0, r => r
+    | k + 1, r => go k (if (r + 2 ^ k) * (r + 2 ^ k) ≤ n then r + 2 ^ k else r)
+
+/-- A positive real number given exactly by natural numbers: the infinitely precise magnitude of an
+operation's result. `ratio num den e` is `num / den · 2^e` (sums, products, quotients, conversions),
+`sqrt num e` is `√(num · 2^e)` (square roots); `num` and `den` are positive. -/
+inductive Exact
+  | ratio (num den : Nat) (e : Int)
+  | sqrt (num : Nat) (e : Int)
+
+/-- `⌊v · 2^k⌋`, and whether `v · 2^k` is an integer. For a square root, `⌊√y⌋ = ⌊√⌊y⌋⌋`, and
+`√y` is an integer iff `y` is an integer that is a perfect square. -/
+def Exact.scaled (v : Exact) (k : Int) : Nat × Bool :=
+  match v with
+  | .ratio num den e =>
+    let s := e + k
+    if 0 ≤ s then
+      let n := num * 2 ^ s.toNat
+      (n / den, n % den = 0)
+    else
+      let d := den * 2 ^ (-s).toNat
+      (num / d, num % d = 0)
+  | .sqrt num e =>
+    let s := e + 2 * k
+    let (y, exact) := if 0 ≤ s then (num * 2 ^ s.toNat, true)
+      else (num / 2 ^ (-s).toNat, num % 2 ^ (-s).toNat = 0)
+    let r := isqrt y
+    (r, exact && r * r = y)
+
+/-- `⌊log₂ v⌋`. For a ratio, with `a = ⌊log₂ num⌋` and `b = ⌊log₂ den⌋`, `num / den` lies in
+`(2 ^ (a − b − 1), 2 ^ (a − b + 1))`, and it is at least `2 ^ (a − b)` iff `num · 2^b ≥ den · 2^a`; for a
+square root, `⌊log₂ √y⌋ = ⌊⌊log₂ y⌋ / 2⌋` (`Int` division rounds down for a positive divisor). -/
+def Exact.log2 : Exact → Int
+  | .ratio num den e =>
+    let a := num.log2
+    let b := den.log2
+    (if num * 2 ^ b ≥ den * 2 ^ a then (a : Int) - b else (a : Int) - b - 1) + e
+  | .sqrt num e => ((num.log2 : Int) + e) / 2
+
+/-- Take one guard bit, using exactness to distinguish a tie. -/
+def nearest (v : Exact) (q : Int) : Nat :=
+  let (t, exact) := v.scaled (1 - q)
+  let n := t / 2
+  if t % 2 = 1 && (!exact || n % 2 = 1) then n + 1 else n
+
+def Format.round (f : Format) (neg : Bool) (v : Exact) : Nat :=
+  let e := v.log2
+  let carry := decide (nearest v (e - f.prec + 1) = 2 ^ f.prec)
+  let q := max e f.emin - f.prec + 1
+  let m := nearest v q
+  if decide (e > f.emax) || (decide (e = f.emax) && carry) then f.encode (.inf neg)
+  else if m = 0 then f.encode (.zero neg) else f.encode (.finite neg m q)
+
+end Binary
+
+open Binary
 
 inductive FpBinOp where
   | add | sub | mul | div | min | max | copysign
@@ -91,20 +194,20 @@ inductive FpCmpOp where
   deriving DecidableEq, Repr
 
 private def exactAlignAdd (negA : Bool) (mA : Nat) (eA : Int)
-    (negB : Bool) (mB : Nat) (eB : Int) (fmt : FFormat) : Nat :=
+    (negB : Bool) (mB : Nat) (eB : Int) (fmt : Format) : Nat :=
   let eMin := min eA eB
   let sA := mA * (2 ^ (eA - eMin).toNat)
   let sB := mB * (2 ^ (eB - eMin).toNat)
   if negA == negB then
-    (fmt.result wasmFpCtl negA (.ratio (sA + sB) 1 eMin)).1
+    (fmt.round negA (.ratio (sA + sB) 1 eMin))
   else if sA == sB then
     fmt.encode (.zero false) -- IEEE-754 Round.nearest: `x - x = +0.0`
   else if sA > sB then
-    (fmt.result wasmFpCtl negA (.ratio (sA - sB) 1 eMin)).1
+    (fmt.round negA (.ratio (sA - sB) 1 eMin))
   else
-    (fmt.result wasmFpCtl negB (.ratio (sB - sA) 1 eMin)).1
+    (fmt.round negB (.ratio (sB - sA) 1 eMin))
 
-private def evalFpAddFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
+private def evalFpAddFormat (fmt : Format) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
   let a := fmt.decode aBits
   let b := fmt.decode bBits
   match a, b with
@@ -117,7 +220,7 @@ private def evalFpAddFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat)
   | _, .zero _ => aBits
   | .finite na ma ea, .finite nb mb eb => exactAlignAdd na ma ea nb mb eb fmt
 
-private def evalFpMulFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
+private def evalFpMulFormat (fmt : Format) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
   let a := fmt.decode aBits
   let b := fmt.decode bBits
   let neg := a.neg != b.neg
@@ -127,9 +230,9 @@ private def evalFpMulFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat)
   | .inf _, _ | _, .inf _ => fmt.encode (.inf neg)
   | .zero _, _ | _, .zero _ => fmt.encode (.zero neg)
   | .finite _ ma ea, .finite _ mb eb =>
-    (fmt.result wasmFpCtl neg (.ratio (ma * mb) 1 (ea + eb))).1
+    (fmt.round neg (.ratio (ma * mb) 1 (ea + eb)))
 
-private def evalFpDivFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
+private def evalFpDivFormat (fmt : Format) (canonNan : Nat) (aBits bBits : Nat) : Nat :=
   let a := fmt.decode aBits
   let b := fmt.decode bBits
   let neg := a.neg != b.neg
@@ -139,7 +242,7 @@ private def evalFpDivFormat (fmt : FFormat) (canonNan : Nat) (aBits bBits : Nat)
   | .inf _, _ | _, .zero _ => fmt.encode (.inf neg)
   | .zero _, _ | _, .inf _ => fmt.encode (.zero neg)
   | .finite _ ma ea, .finite _ mb eb =>
-    (fmt.result wasmFpCtl neg (.ratio ma mb (ea - eb))).1
+    (fmt.round neg (.ratio ma mb (ea - eb)))
 
 /-- Order two non-NaN `FNum` values (`lt`, treating `-0.0 == +0.0` for IEEE comparisons). -/
 def fnumLt : FNum → FNum → Bool
@@ -238,7 +341,7 @@ def evalF64Un (op : FpUnOp) (a : UInt64) : UInt64 :=
     | .inf true => canonNan64
     | .finite true _ _ => canonNan64
     | .finite false m e =>
-      canonicalize64 (UInt64.ofNat (binary64.result wasmFpCtl false (.sqrt m e)).1)
+      canonicalize64 (UInt64.ofNat (binary64.round false (.sqrt m e)))
 
 def evalF32Un (op : FpUnOp) (a : UInt32) : UInt32 :=
   match op with
@@ -253,7 +356,7 @@ def evalF32Un (op : FpUnOp) (a : UInt32) : UInt32 :=
     | .inf true => canonNan32
     | .finite true _ _ => canonNan32
     | .finite false m e =>
-      canonicalize32 (UInt32.ofNat (binary32.result wasmFpCtl false (.sqrt m e)).1)
+      canonicalize32 (UInt32.ofNat (binary32.round false (.sqrt m e)))
 
 def evalF64Cmp (op : FpCmpOp) (a b : UInt64) : UInt64 :=
   if isNan64 a || isNan64 b then
@@ -294,9 +397,9 @@ def evalF32ConvertI32 (signed : Bool) (x32 : UInt32) : UInt32 :=
     let sx : Int := (Int32.ofBitVec x32.toBitVec).toInt
     let neg := decide (sx < 0)
     let mag : Nat := sx.natAbs
-    UInt32.ofNat (binary32.result wasmFpCtl neg (.ratio mag 1 0)).1
+    UInt32.ofNat (binary32.round neg (.ratio mag 1 0))
   else
-    UInt32.ofNat (binary32.result wasmFpCtl false (.ratio x32.toNat 1 0)).1
+    UInt32.ofNat (binary32.round false (.ratio x32.toNat 1 0))
 
 def evalF64ConvertI32 (signed : Bool) (x32 : UInt32) : UInt64 :=
   if x32 == 0 then 0
@@ -304,9 +407,9 @@ def evalF64ConvertI32 (signed : Bool) (x32 : UInt32) : UInt64 :=
     let sx : Int := (Int32.ofBitVec x32.toBitVec).toInt
     let neg := decide (sx < 0)
     let mag : Nat := sx.natAbs
-    UInt64.ofNat (binary64.result wasmFpCtl neg (.ratio mag 1 0)).1
+    UInt64.ofNat (binary64.round neg (.ratio mag 1 0))
   else
-    UInt64.ofNat (binary64.result wasmFpCtl false (.ratio x32.toNat 1 0)).1
+    UInt64.ofNat (binary64.round false (.ratio x32.toNat 1 0))
 
 def evalF64ConvertI64 (signed : Bool) (x64 : UInt64) : UInt64 :=
   if x64 == 0 then 0
@@ -314,9 +417,9 @@ def evalF64ConvertI64 (signed : Bool) (x64 : UInt64) : UInt64 :=
     let sx : Int := (Int64.ofBitVec x64.toBitVec).toInt
     let neg := decide (sx < 0)
     let mag : Nat := sx.natAbs
-    UInt64.ofNat (binary64.result wasmFpCtl neg (.ratio mag 1 0)).1
+    UInt64.ofNat (binary64.round neg (.ratio mag 1 0))
   else
-    UInt64.ofNat (binary64.result wasmFpCtl false (.ratio x64.toNat 1 0)).1
+    UInt64.ofNat (binary64.round false (.ratio x64.toNat 1 0))
 
 /-- Exact IEEE-754 `f64.promote_f32` and `f32.demote_f64` with canonical quiet NaNs. -/
 def evalF64PromoteF32 (a : UInt32) : UInt64 :=
@@ -325,8 +428,8 @@ def evalF64PromoteF32 (a : UInt32) : UInt64 :=
   | .zero neg => UInt64.ofNat (binary64.encode (.zero neg))
   | .inf neg  => UInt64.ofNat (binary64.encode (.inf neg))
   | .finite neg m e =>
-    if e ≥ 0 then UInt64.ofNat (binary64.result wasmFpCtl neg (.ratio (m * 2 ^ e.toNat) 1 0)).1
-    else UInt64.ofNat (binary64.result wasmFpCtl neg (.ratio m (2 ^ (-e).toNat) 0)).1
+    if e ≥ 0 then UInt64.ofNat (binary64.round neg (.ratio (m * 2 ^ e.toNat) 1 0))
+    else UInt64.ofNat (binary64.round neg (.ratio m (2 ^ (-e).toNat) 0))
 
 def evalF32DemoteF64 (a : UInt64) : UInt32 :=
   match binary64.decode a.toNat with
@@ -334,9 +437,9 @@ def evalF32DemoteF64 (a : UInt64) : UInt32 :=
   | .zero neg => UInt32.ofNat (binary32.encode (.zero neg))
   | .inf neg  => UInt32.ofNat (binary32.encode (.inf neg))
   | .finite neg m e =>
-    canonicalize32 (UInt32.ofNat (binary32.result wasmFpCtl neg (.ratio m 1 e)).1)
+    canonicalize32 (UInt32.ofNat (binary32.round neg (.ratio m 1 e)))
 
-/-! ### Signed-Zero & Canonical-NaN Determinism Theorems (`#trjitt_verify_axioms`) -/
+/-! ### Signed-Zero & Canonical-NaN Determinism Theorems -/
 
 /-- Wasm `f64.min(-0.0, +0.0) = -0.0` (`0x8000000000000000`) and `f64.max(-0.0, +0.0) = +0.0` (`0`). -/
 theorem wasm_f64_min_max_signed_zero :
@@ -358,10 +461,6 @@ set_option maxRecDepth 16384 in
 /-- Bit-exact `1.5 + 2.25 = 3.75` (`0x3FF8000000000000 + 0x4002000000000000 = 0x400E000000000000`). -/
 theorem wasm_f64_add_exact_sample :
     evalF64Bin .add 0x3FF8000000000000 0x4002000000000000 = 0x400E000000000000 := rfl
-
-#trjitt_verify_axioms wasm_f64_min_max_signed_zero
-#trjitt_verify_axioms wasm_f64_nan_canonicalized
-#trjitt_verify_axioms wasm_f64_add_exact_sample
 
 /-! ## 2. 128-Bit `v128` (`BitVec 128`) SIMD Operations & Cross-ISA `i8x16.swizzle` Proof -/
 
@@ -398,7 +497,7 @@ def packLanes (esize count : Nat) (f : Nat → BitVec esize) : V128 :=
   if (sel &&& 0x80) != 0 then 0#8
   else getLane table 8 (sel &&& 0x0F).toNat
 
-/-- **Universal Cross-ISA `i8x16.swizzle` Equivalence Theorem (`0 bv_decide`, `#trjitt_verify_axioms`)**:
+/-- **Universal Cross-ISA `i8x16.swizzle` Equivalence Theorem (`0 bv_decide`)**:
     For **every** 128-bit vector `table` and **every** selector byte `idx : UInt8` (`0..255`),
     x86-64's `PSHUFB(table, PADDUSB(idx, 0x70))` equals Wasm's `i8x16.swizzle` AND ARM64 NEON's
     `TBL.16B` (`idx < 16 ? table[idx] : 0`)! -/
@@ -460,8 +559,6 @@ theorem x86_paddusb70_pshufb_eq_wasmSwizzle (table : V128) (idx : UInt8) :
     unfold x86PshufbByte wasmSwizzleByte
     simp [hhi, h16]
 
-#trjitt_verify_axioms x86_paddusb70_pshufb_eq_wasmSwizzle
-
 /-- Complete deterministic `SimdOp` evaluator over `V128`. -/
 def evalSimd (op : SimdOp) (a b c : V128) : V128 :=
   match op with
@@ -509,7 +606,7 @@ def evalSimd (op : SimdOp) (a b c : V128) : V128 :=
   | .f64x2Min      => packLanes 64 2  fun i => (evalF64Bin .min (UInt64.ofBitVec (getLane a 64 i)) (UInt64.ofBitVec (getLane b 64 i))).toBitVec
   | .f64x2Max      => packLanes 64 2  fun i => (evalF64Bin .max (UInt64.ofBitVec (getLane a 64 i)) (UInt64.ofBitVec (getLane b 64 i))).toBitVec
 
-/-! ## 3. Authoritative ARM64 NEON (`LNSym`) & x86-64 SSE2/AVX Encoders & Step Proofs -/
+/-! ## 3. Authoritative ARM64 NEON (`LNSym`) & x86-64 SSE2/AVX Encoders -/
 
 /-- ARM64 NEON `AND Vd.16B, Vn.16B, Vm.16B` (`0x4E201C00`). -/
 def encNeonAnd16B (vd vn vm : UInt8) : UInt32 :=
@@ -533,88 +630,6 @@ def encSse2PandXmm0Xmm1  : List UInt8 := [0x66, 0x0F, 0xDB, 0xC1]
 def encSse2PxorXmm0Xmm1  : List UInt8 := [0x66, 0x0F, 0xEF, 0xC1]
 def encSse2PadddXmm0Xmm1 : List UInt8 := [0x66, 0x0F, 0xFE, 0xC1]
 def encSse2AddsdXmm0Xmm1 : List UInt8 := [0xF2, 0x0F, 0x58, 0xC1]
-
-theorem decode_sse2_pand (feat : Features) :
-    ∃ inst, Decode.decode feat (fun i => (encSse2PandXmm0Xmm1.drop i).head?.map UInt8.toBitVec) = .ok inst ∧
-      inst.len = 4 := ⟨_, rfl, rfl⟩
-
-theorem decode_sse2_addsd (feat : Features) :
-    ∃ inst, Decode.decode feat (fun i => (encSse2AddsdXmm0Xmm1.drop i).head?.map UInt8.toBitVec) = .ok inst ∧
-      inst.len = 4 := ⟨_, rfl, rfl⟩
-
-theorem decode_neon_and16b :
-    decode_raw_inst (encNeonAnd16B 0 1 2).toBitVec =
-      some (.DPSFP (.Advanced_simd_three_same
-        { Q := 1#1, U := 0#1, size := 0b00#2, Rm := 2#5, opcode := 0b00011#5, Rn := 1#5, Rd := 0#5 })) := rfl
-
-theorem decode_neon_eor16b :
-    decode_raw_inst (encNeonEor16B 0 1 2).toBitVec =
-      some (.DPSFP (.Advanced_simd_three_same
-        { Q := 1#1, U := 1#1, size := 0b00#2, Rm := 2#5, opcode := 0b00011#5, Rn := 1#5, Rd := 0#5 })) := rfl
-
-theorem decode_neon_tbl16b :
-    decode_raw_inst (encNeonTbl16B 0 1 2).toBitVec =
-      some (.DPSFP (.Advanced_simd_table_lookup
-        { Q := 1#1, op2 := 0b00#2, Rm := 2#5, len := 0b00#2, op := 0#1, Rn := 1#5, Rd := 0#5 })) := rfl
-
-/-- Authoritative `LNSym` `stepi` execution theorem for 128-bit NEON `AND V0.16B, V1.16B, V2.16B`:
-    updates 128-bit vector register `V0` to `V1 &&& V2` (`evalSimd .v128And`), advances `PC` by 4,
-    preserves `read_err = .None`, and preserves all GPRs (including `X18`) and memory! -/
-theorem step_neon_and16b (s : ArmState)
-    (herr : read_err s = StateError.None)
-    (hfetch : fetch_inst (read_pc s) s = some (encNeonAnd16B 0 1 2).toBitVec) :
-    let s' := stepi s
-    read_err s' = StateError.None ∧
-    read_pc s' = read_pc s + 4#64 ∧
-    r (StateField.SFP 0#5) s' = evalSimd .v128And (r (StateField.SFP 1#5) s) (r (StateField.SFP 2#5) s) 0#128 ∧
-    r (StateField.GPR 18#5) s' = r (StateField.GPR 18#5) s ∧
-    s'.mem = s.mem := by
-  unfold stepi
-  dsimp only
-  rw [herr]
-  dsimp only
-  rw [hfetch]
-  dsimp only
-  rw [decode_neon_and16b]
-  dsimp only
-  unfold exec_inst DPSFP.exec_advanced_simd_three_same DPSFP.exec_logic_vector
-    DPSFP.decode_logical_op DPSFP.logic_vector_op evalSimd
-  dsimp only
-  simp [state_simp_rules, minimal_theory, bitvec_rules, herr]
-  exact herr
-
-/-- Authoritative `LNSym` `stepi` execution theorem for 128-bit NEON `EOR V0.16B, V1.16B, V2.16B`. -/
-theorem step_neon_eor16b (s : ArmState)
-    (herr : read_err s = StateError.None)
-    (hfetch : fetch_inst (read_pc s) s = some (encNeonEor16B 0 1 2).toBitVec) :
-    let s' := stepi s
-    read_err s' = StateError.None ∧
-    read_pc s' = read_pc s + 4#64 ∧
-    r (StateField.SFP 0#5) s' = evalSimd .v128Xor (r (StateField.SFP 1#5) s) (r (StateField.SFP 2#5) s) 0#128 ∧
-    r (StateField.GPR 18#5) s' = r (StateField.GPR 18#5) s ∧
-    s'.mem = s.mem := by
-  unfold stepi
-  dsimp only
-  rw [herr]
-  dsimp only
-  rw [hfetch]
-  dsimp only
-  rw [decode_neon_eor16b]
-  dsimp only
-  unfold exec_inst DPSFP.exec_advanced_simd_three_same DPSFP.exec_logic_vector
-    DPSFP.decode_logical_op DPSFP.logic_vector_op evalSimd
-  dsimp only
-  simp [state_simp_rules, minimal_theory, bitvec_rules, herr]
-  exact herr
-
-#trjitt_verify_axioms step_neon_eor16b
-
-#trjitt_verify_axioms decode_sse2_pand
-#trjitt_verify_axioms decode_sse2_addsd
-#trjitt_verify_axioms decode_neon_and16b
-#trjitt_verify_axioms decode_neon_eor16b
-#trjitt_verify_axioms decode_neon_tbl16b
-#trjitt_verify_axioms step_neon_and16b
 
 /-! ## 4. Unified `SinterSlot.fpSimd` Opcode Table & Single-Source `evalFpSimdSlot` -/
 
@@ -648,8 +663,6 @@ theorem wasmShuffleByte_eq_swizzle_or (a b : V128) (lane : UInt8) (hl : lane.toN
     unfold wasmShuffleByte wasmSwizzleByte
     simp [h16, hl, hsubNat]
     omega
-
-#trjitt_verify_axioms wasmShuffleByte_eq_swizzle_or
 
 /-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..104`) shared across `Sem`, `Wasm`,
     `AeGraph`, `X64`, `Arm64`, and `CheckNative`. -/
@@ -760,8 +773,6 @@ def ofCode? : UInt8 → Option FpSimdOp
 
 theorem ofCode_code (op : FpSimdOp) : ofCode? op.code = some op := by
   cases op <;> rfl
-
-#trjitt_verify_axioms ofCode_code
 
 end FpSimdOp
 

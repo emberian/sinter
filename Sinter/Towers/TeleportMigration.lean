@@ -43,8 +43,6 @@ theorem isa_laws (a : ISA) (k : Nat) :
   ⟨(exactPass a).observes, (exactPass a).realizes_cut rfl, (exactPass a).split.agrees,
     (exactPass a).live k⟩
 
-#trjitt_verify_axioms isa_laws
-
 namespace Teleport
 
 def essence (src : ISA) (v : MicroVat) (n : Nat) :=
@@ -141,14 +139,6 @@ theorem tooth_replay (a b : ISA) (v : MicroVat) (n : Nat) (h : Fits n) :
     deserializeVat b v (n+1) (serializeVat a v n) = none := by
   simp [guard, deserializeVat, codec a v n h, resume a v n h, captured, loopState, history]
 
-#trjitt_verify_axioms history
-#trjitt_verify_axioms captured
-#trjitt_verify_axioms codec
-#trjitt_verify_axioms resume
-#trjitt_verify_axioms entry_exact
-#trjitt_verify_axioms install
-#trjitt_verify_axioms tooth_unvalidated_epoch
-#trjitt_verify_axioms tooth_replay
 end Teleport
 
 open Teleport
@@ -188,8 +178,6 @@ theorem from_packet (b : ISA) (n : Nat) {j xs} (h : (nativeStage b).Path n j xs)
     rw [entry_exact]
     exact .more ((nativeStage b).advance _ 1 (by exact Nat.le_refl _))
       (.more ((nativeStage b).advance _ 0 (by exact Nat.zero_lt_succ _)) (.done _))
-
-#trjitt_verify_axioms from_packet
 
 /-- Realizing the full history identifies a point of the target bridge.
 Its prior run is evidence only. Execution starts with the suffix at that point. -/
@@ -265,11 +253,6 @@ theorem crossIsaMigrate_preserves_effects_and_liveness
     ssaStage.io.of (leg (.x64 o) back)).length
   rw [io,leg_effect,List.length_append,List.length_append]
   exact Nat.le_refl _
-
-#trjitt_verify_axioms leg_effect
-#trjitt_verify_axioms transfer
-#trjitt_verify_axioms migrate_once
-#trjitt_verify_axioms crossIsaMigrate_preserves_effects_and_liveness
 
 /-- The first slot after publication. Both driver instructions remain. -/
 def publish (a : ISA) (n : Nat) (x y : UInt64) :
@@ -351,9 +334,6 @@ theorem concrete_round_trip :
   · rw [h]
     rfl
 
-#trjitt_verify_axioms interrupt_x64
-#trjitt_verify_axioms interrupt_arm
-#trjitt_verify_axioms concrete_round_trip
 end InFlight
 
 /-- #tooth A valid packet with epoch 1 must fail at a receiver on epoch 2. -/
@@ -374,11 +354,6 @@ theorem tooth_duplicate_or_lost {i j : Nat}
   rw [h] at len
   constructor <;> intro he <;> rw [he] at other <;>
     simp only [List.length_append, List.length_cons, List.length_nil] at len other <;> omega
-
-#trjitt_verify_axioms two_packets_fit
-#trjitt_verify_axioms round_trip
-#trjitt_verify_axioms tooth_epoch_example
-#trjitt_verify_axioms tooth_duplicate_or_lost
 
 /-! ## A partial unboxed trace and its SSA fallback -/
 namespace Deopt
@@ -509,8 +484,6 @@ theorem flush_to_handover {i : Nat} {z}
   exact ⟨missAt limit z.n,(fast a limit).flush z,((fast a limit).flush_ok z).2,
     List.append_nil _,rfl,bank_exact a _ _⟩
 
-#trjitt_verify_axioms flush_to_handover
-
 theorem wholeEffects (i j : Nat) (c : Edge limit)
     (f : (fast a limit).comp.Run ((fast a limit).cut i)
       ((fast a limit).cut (Edge.index limit c)))
@@ -519,17 +492,6 @@ theorem wholeEffects (i j : Nat) (c : Edge limit)
       f.val ++ g.val :=
   Skew.stitchSkew_effect_conservation_sound (handover a limit) ssaStage.io
     (fastSplit a limit) fallback.split (fun _ => rfl) i j c f g
-
-#trjitt_verify_axioms fast_emits
-#trjitt_verify_axioms fastSplit
-#trjitt_verify_axioms fastObserves
-#trjitt_verify_axioms fastLive
-#trjitt_verify_axioms missAt
-#trjitt_verify_axioms wholeSplit
-#trjitt_verify_axioms wholeObservesWithin
-#trjitt_verify_axioms wholeRealizes
-#trjitt_verify_axioms wholeLive
-#trjitt_verify_axioms wholeEffects
 
 /-- A usable lease permits one unboxed call. The next call is rejected
 by the same guard, even though it remains legal in the SSA interpreter. -/
@@ -571,10 +533,5 @@ theorem tooth_repeated_fast :
   have : 2 = 3 := congrArg List.length h
   contradiction
 
-#trjitt_verify_axioms hot
-#trjitt_verify_axioms cold
-#trjitt_verify_axioms tooth_expired
-#trjitt_verify_axioms switched
-#trjitt_verify_axioms tooth_repeated_fast
 end Deopt
 end Sinter.Towers

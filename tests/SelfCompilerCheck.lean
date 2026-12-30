@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Bootstrap.SelfHostCompiler
+import Sinter.Runtime.AllocatorProofs
 
 /-! Exercise the pure entry points in Stage 0 independently of native
     self-compilation. The generated KEnv comes from an actual olean. -/
@@ -76,7 +77,3 @@ def main (args : List String) : IO Unit := do
          (sinterCompileBundleToElf64 (obj.extract 0 3) spec).isEmpty &&
          (sinterCompileOleanToElf64 (obj.extract 0 104) spec).isEmpty do
     throw (IO.userError "accepted malformed compiler input")
-
-#trjitt_verify_axioms sinterCompileOleanToElf64
-#trjitt_verify_axioms sinterCompileKEnvBinToElf64
-#trjitt_verify_axioms sinterCompileBundleToElf64

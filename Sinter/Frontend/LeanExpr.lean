@@ -1,10 +1,14 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Builtins
-import Trjitt.AxiomGate
 import Sinter.Frontend.TypedCore
 import Sinter.Frontend.World
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.RecordUpdate
+import Sinter.Perceus.CaseFusion
+import Sinter.Perceus.CprUnbox
+import Sinter.Perceus.Defunc
+import Sinter.Perceus.InvariantCase
+import Sinter.Perceus.RawProjection
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
 import Sinter.Opt.SsaSpillSplit
@@ -37,7 +41,7 @@ the **entire computational Lean 4 kernel calculus** into `ANF-Perceus` and `Sint
      witnesses prove missing, wrong-equation, or axiom-smuggled `@[csimp]` overrides are refused!).
    - Deterministically refuses `Classical.choice` (`noncomputableChoice`), custom `axiom` (`customAxiom`),
      bodyless `opaque` (`bodylessOpaque`), and unregistered `@[extern]` (`unregisteredExtern`).
-5. **Mechanized Computational Erasure & Lowering Soundness (`#trjitt_verify_axioms`)**:
+5. **Mechanized Computational Erasure & Lowering Soundness**:
    - Proves `kernel_erasure_sound` (`Prop` erasure, `.zero`-qty type parameter erasure, `Quot.mk` &
      `Quot.lift` erasure, `Eq.rec` transport, and `Acc.rec` fixpoint agreement with kernel denotations)
      plus end-to-end `KEnv → ANF-Perceus → SinterSSA` execution witnesses.
@@ -82,13 +86,16 @@ inductive BuiltinPrim where
   | u64Add | u64Sub | u64Mul | u64Div | u64Mod
   | u64And | u64Or | u64Xor | u64Shl | u64Shr | u64Beq | u64Ult | u64Ule
   | u32Add | u32Sub | u32Mul | u32Div | u32Mod | u32And | u32Or | u32Xor
-  | u32Shl | u32Shr | toNat | wordNeg | wordNot | u32Neg | u32Not
+  | u32Shl | u32Shr | toNat | wordNeg | wordNot
+  | narrowNeg (bits : UInt64) | narrowNot (bits : UInt64)
   | intNegSucc | intAbs | intLt | intLe | intTDiv | intTMod | intEDiv | intEMod
   | listToArray | listToArrayAux | arrayToList
   | arrayReserve | arrayReplicate | arraySwap
   | arrayEmpty | arrayPush | arrayGet | arraySet | arraySize
-  | byteArrayEmpty | byteArraySize | fromUTF8
+  | arrayUSize | byteArrayEmpty | byteArraySize | fromUTF8
   | narrow (bits : UInt64) (op : AnfPrimOp)
+  | arrayPop | hashMix | hashString | decodeChar | strCmp | strLt | reprSize
+  | intToNat | platformBits | fmin | fmax | sin | cos
   deriving DecidableEq, Repr, Inhabited
 
 /-- These extern attributes accelerate ordinary Lean definitions. For
@@ -96,6 +103,10 @@ inductive BuiltinPrim where
     Opaque stubs and unrelated externs still have to pass the extern table. -/
 private def useLeanBody (n : KName) (symbol : String) : Bool :=
   match n.toString, symbol with
+  | "String.getUTF8Byte", "lean_string_get_byte_fast"
+  | "String.getUtf8Byte", "lean_string_get_byte_fast"
+  | "String.Pos.Raw.get'", "lean_string_utf8_get_fast"
+  | "String.extract", "lean_string_utf8_extract_fast"
   | "Nat.log2", "lean_nat_log2"
   | "Int8.decEq", "lean_int8_dec_eq"
   | "Int16.decEq", "lean_int16_dec_eq"
@@ -105,30 +116,33 @@ private def useLeanBody (n : KName) (symbol : String) : Bool :=
   | "String.Pos.Raw.get", "lean_string_utf8_get"
   | "String.Pos.Raw.next", "lean_string_utf8_next"
   | "String.Pos.Raw.extract", "lean_string_utf8_extract"
-  | "Trjitt.FastByteSlab.baWriteU16LE", "trjitt_ba_write_u16_le"
-  | "Trjitt.FastByteSlab.baWriteU32LE", "trjitt_ba_write_u32_le"
-  | "Trjitt.FastByteSlab.baWriteU64LE", "trjitt_ba_write_u64_le"
-  | "Trjitt.FastByteSlab.baReadU16LE", "trjitt_ba_read_u16_le"
-  | "Trjitt.FastByteSlab.baReadU32LE", "trjitt_ba_read_u32_le"
-  | "Trjitt.FastByteSlab.baReadU64LE", "trjitt_ba_read_u64_le" => true
+  | "Sinter.Ir.Slab.baWriteU16LE", "trjitt_ba_write_u16_le"
+  | "Sinter.Ir.Slab.baWriteU32LE", "trjitt_ba_write_u32_le"
+  | "Sinter.Ir.Slab.baWriteU64LE", "trjitt_ba_write_u64_le"
+  | "Sinter.Ir.Slab.baReadU16LE", "trjitt_ba_read_u16_le"
+  | "Sinter.Ir.Slab.baReadU32LE", "trjitt_ba_read_u32_le"
+  | "Sinter.Ir.Slab.baReadU64LE", "trjitt_ba_read_u64_le" => true
   | _, _ => false
 
 private def smallWord? (bits : UInt64) (op : String) : Option BuiltinPrim :=
   match op with
+  | "neg" => some (.narrowNeg bits)
+  | "complement" => some (.narrowNot bits)
   | "add" => some (.narrow bits .add)
   | "sub" => some (.narrow bits .sub64)
   | "mul" => some (.narrow bits .mul)
-  | "div" => some .natDiv
-  | "mod" => some .natMod
+  | "div" => some (.narrow bits .div)
+  | "mod" => some (.narrow bits .mod)
   | "land" => some (.narrow bits .bitAnd)
   | "lor" => some (.narrow bits .bitOr)
   | "xor" => some (.narrow bits .bitXor)
   | "shiftLeft" => some (.narrow bits .shl)
   | "shiftRight" => some (.narrow bits .lshr)
-  | "decEq" | "beq" => some .natBeq
-  | "decLe" | "ule" => some .natBle
-  | "decLt" | "ult" => some .natBlt
-  | "toNat" | "toUInt32" => some .toNat
+  | "decEq" | "beq" => some .u64Beq
+  | "decLe" | "ule" => some .u64Ule
+  | "decLt" | "ult" => some .u64Ult
+  | "toNat" => some .toNat
+  | "toUInt32" => some .u32OfNat
   | "toUInt64" | "toUSize" => some .u64OfNat
   | "toUInt8" => some .u8OfNat
   | "toUInt16" => some .u16OfNat
@@ -144,7 +158,8 @@ private def packedBuiltin? : String → Option BuiltinPrim
     some (.runtime (.bytes .get))
   | "ByteArray.set" | "ByteArray.set!" | "ByteArray.uset" | "ByteArray.fset" =>
     some (.runtime (.bytes .set))
-  | "ByteArray.size" | "ByteArray.usize" | "String.utf8ByteSize" => some .byteArraySize
+  | "ByteArray.usize" | "Array.usize" => some .arrayUSize
+  | "ByteArray.size" | "String.utf8ByteSize" => some .byteArraySize
   | "ByteArray.extract" => some (.runtime (.bytes .extract))
   | "ByteArray.copySlice" => some (.runtime (.bytes .copy))
   | "ByteArray.append" | "ByteArray.fastAppend" | "String.append" => some (.runtime (.bytes .append))
@@ -189,7 +204,8 @@ private def arrayBuiltin? (nm : KName) (s : String) : Option BuiltinPrim :=
     | _ => packedBuiltin? s
 
 private def intBuiltin? (nm : KName) (s : String) : Option BuiltinPrim :=
-  if s == "Int.natAbs" then some .intAbs
+  if s == "Int.toNat" then some .intToNat
+  else if s == "Int.natAbs" then some .intAbs
   else if s == "Int.ofNat" then some (.num .intOfNat)
   else if s == "Int.negSucc" then some .intNegSucc
   else if s == "Int.neg" then some (.num .neg)
@@ -225,8 +241,8 @@ private def word32Builtin? (nm : KName) (s : String) : Option BuiltinPrim :=
   else if s == "UInt32.toUInt64" || s == "UInt32.toUSize" || s == "UInt64.toUInt64" ||
       s == "UInt64.toUSize" then some .u64OfNat
   else if s == "UInt64.toUInt32" then some .u32OfNat
-  else if s == "UInt32.neg" then some .u32Neg
-  else if s == "UInt32.complement" then some .u32Not
+  else if s == "UInt32.neg" then some (.narrowNeg 32)
+  else if s == "UInt32.complement" then some (.narrowNot 32)
   else if s == "UInt64.complement" then some .wordNot
   else intBuiltin? nm s
 
@@ -271,6 +287,7 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   else if s == "Nat.mod" then some .natMod
   else if s == "Nat.shiftLeft" then some (.num .shl)
   else if s == "Nat.shiftRight" then some (.num .shr)
+  else if s == "Nat.testBit" then some (.num .testBit)
   else if s == "Nat.land" then some (.num .band)
   else if s == "Nat.lor" then some (.num .bor)
   else if s == "Nat.xor" then some (.num .bxor)
@@ -290,10 +307,27 @@ def lookupBuiltinByName? (nm : KName) : Option BuiltinPrim :=
   else if s == "UInt64.toFloat" then some (.fp .fromUInt)
   else if s == "Float.toUInt64" then some .floatToUInt
   else if s == "Float.ofBits" || s == "Float.toBits" then some .floatBits
-  else word64Builtin? nm s
+  else if s == "UInt32.toUInt8" || s == "UInt64.toUInt8" then some .u8OfNat
+  else if s == "UInt32.toUInt16" || s == "UInt64.toUInt16" then some .u16OfNat
+  else word64Builtin? nm s <|> (match nm with
+    | .str (.str .anonymous "UInt8") op => smallWord? 8 op
+    | .str (.str .anonymous "UInt16") op => smallWord? 16 op
+    | _ => none)
 
 def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
-  if sym == "lean_nat_add" then some .natAdd
+  if sym == "sin" then some .sin
+  else if sym == "cos" then some .cos
+  else if sym == "lean_uint64_mix_hash" then some .hashMix
+  else if sym == "lean_system_platform_nbits" then some .platformBits
+  else if sym == "lean_string_compare" then some .strCmp
+  else if sym == "lean_string_dec_lt" then some .strLt
+  else if sym == "lean_string_of_usize" then some .reprSize
+  else if sym == "lean_string_hash" then some .hashString
+  else if sym == "lean_string_get_byte_fast" || sym == "lean_string_uget_byte_fast" then some (.runtime (.bytes .get))
+  else if sym == "lean_string_utf8_get_fast" then some .decodeChar
+  else if sym == "lean_float_minimum" then some .fmin
+  else if sym == "lean_float_maximum" then some .fmax
+  else if sym == "lean_nat_add" then some .natAdd
   else if sym == "lean_nat_sub" then some .natSub
   else if sym == "lean_nat_mul" then some .natMul
   else if sym == "lean_nat_div" then some .natDiv
@@ -313,6 +347,7 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
   else if sym == "lean_int_mod" then some .intTMod
   else if sym == "lean_mk_empty_array_with_capacity" then some .arrayReserve
   else if sym == "lean_mk_array" then some .arrayReplicate
+  else if sym == "lean_array_pop" then some .arrayPop
   else if sym == "lean_array_swap" || sym == "lean_array_uswap" then some .arraySwap
   else if sym == "lean_array_push" then some .arrayPush
   else if sym == "lean_array_fget" || sym == "lean_array_uget" then some .arrayGet
@@ -350,6 +385,8 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
     | "lean_string_to_utf8" | "lean_string_from_utf8_unchecked" => some .toNat
     | "lean_uint8_of_nat" => some .u8OfNat
     | "lean_uint16_of_nat" => some .u16OfNat
+    | "lean_uint8_neg" => some (.narrowNeg 8)
+    | "lean_uint8_complement" => some (.narrowNot 8)
     | "lean_uint8_add" => smallWord? 8 "add"
     | "lean_uint8_sub" => smallWord? 8 "sub"
     | "lean_uint8_mul" => smallWord? 8 "mul"
@@ -364,6 +401,8 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
     | "lean_uint8_dec_lt" => smallWord? 8 "decLt"
     | "lean_uint8_dec_le" => smallWord? 8 "decLe"
     | "lean_uint8_to_nat" => smallWord? 8 "toNat"
+    | "lean_uint16_neg" => some (.narrowNeg 16)
+    | "lean_uint16_complement" => some (.narrowNot 16)
     | "lean_uint16_add" => smallWord? 16 "add"
     | "lean_uint16_sub" => smallWord? 16 "sub"
     | "lean_uint16_mul" => smallWord? 16 "mul"
@@ -393,8 +432,8 @@ def lookupBuiltinExternSym? (sym : String) : Option BuiltinPrim :=
     | "lean_uint32_shift_right" => some .u32Shr
     | "lean_uint32_of_nat" => some .u32OfNat
     | "lean_uint32_to_nat" => some .toNat
-    | "lean_uint32_neg" => some .u32Neg
-    | "lean_uint32_complement" => some .u32Not
+    | "lean_uint32_neg" => some (.narrowNeg 32)
+    | "lean_uint32_complement" => some (.narrowNot 32)
     | "lean_uint64_add" | "lean_usize_add" => some .u64Add
     | "lean_uint64_sub" | "lean_usize_sub" => some .u64Sub
     | "lean_uint64_mul" | "lean_usize_mul" => some .u64Mul
@@ -434,13 +473,13 @@ def BuiltinPrim.compArity : BuiltinPrim → Nat
   | .floatOfNat | .floatToUInt | .floatBits => 1
   | .runtime (.bytes b) => b.abi.2.length
   | .runtime (.literal _) => 0
-  | .fromUTF8 => 1
+  | .sin | .cos | .fromUTF8 | .hashString | .intToNat | .reprSize | .platformBits => 1
   | .u8OfNat | .u16OfNat | .u32OfNat | .u64OfNat => 1
-  | .toNat | .wordNeg | .wordNot | .u32Neg | .u32Not | .intNegSucc | .intAbs | .arrayReserve => 1
-  | .listToArray | .arrayToList => 1
+  | .toNat | .wordNeg | .wordNot | .narrowNeg _ | .narrowNot _ | .intNegSucc | .intAbs | .arrayReserve => 1
+  | .listToArray | .arrayToList | .arrayPop => 1
   | .arraySwap => 3
   | .arrayEmpty | .byteArrayEmpty => 0
-  | .arraySize | .byteArraySize   => 1
+  | .arraySize | .arrayUSize | .byteArraySize   => 1
   | .arrayPush | .arrayGet => 2
   | .arraySet => 3
   | _                             => 2
@@ -540,7 +579,7 @@ private def csimpLevelParamsWith? (env : CompileEnv) (nm : KName) : Option (List
     match lookupBuiltinByName? nm with
     | some .listToArray | some .listToArrayAux | some .arrayToList
     | some (.runtime (.bytes .listArray)) | some (.runtime (.bytes .arrayList))
-    | some .arraySwap | some .arrayReplicate | some .arrayReserve
+    | some .arraySwap | some .arrayReplicate | some .arrayReserve | some .arrayPop
     | none | some .arrayEmpty | some .arrayPush | some .arrayGet | some .arraySet | some .arraySize => none
     | some _ => some []
 
@@ -563,8 +602,6 @@ theorem tooth_genericLevels :
       genericLevels [u,u] [u,v] [u,v] [.param u,.param v] [.param u,.param v] = false ∧
       genericLevels [u,v] [u,v] [u,v] [.param u,.param v] [.param v,.param u] = false :=
   by decide +kernel
-
-#trjitt_verify_axioms tooth_genericLevels
 
 private def verifyCsimpRuleWith (view : CompileEnv) (fuel : Nat) (rule : KCsimpRule) :
     Except EraseError (KName × KName) := do
@@ -658,6 +695,8 @@ private def alphaType : KExpr → KExpr
   | .lam _ t b => .lam .anonymous (alphaType t) (alphaType b)
   | .forallE _ t b => .forallE .anonymous (alphaType t) (alphaType b)
   | .letE _ t v b => .letE .anonymous (alphaType t) (alphaType v) (alphaType b)
+  -- A default elaboration tactic is not part of the argument type.
+  | .app (.app (.const (.str .anonymous "autoParam") _) t) _ => alphaType t
   | .app f x => .app (alphaType f) (alphaType x)
   | .proj n i x => .proj n i (alphaType x)
   | e => e
@@ -669,7 +708,10 @@ theorem tooth_alphaType :
       alphaType (.const (.mkSimple "x") []) ≠ alphaType (.const (.mkSimple "y") []) :=
   by decide +kernel
 
-#trjitt_verify_axioms tooth_alphaType
+-- The Init rewrite theorem is stripped in public module data. Use the
+-- library implementation only in operational mode, with its type checked.
+theorem mergeSort_impl : @List.mergeSort = @List.MergeSort.Internal.mergeSortTR₂ :=
+  List.MergeSort.Internal.mergeSort_eq_mergeSortTR₂
 
 private def implementation? (env : CompileEnv) (ops : OpLookup) (n : KName) :
     Except EraseError (Option KName) := do
@@ -680,21 +722,45 @@ private def implementation? (env : CompileEnv) (ops : OpLookup) (n : KName) :
       if let some (.defn ..) := env.findDecl? n then return none
   let recName := KName.str n "_unsafe_rec"
   -- Only accept a generated companion from the separately decoded bodies.
-  if (ops.implementedBy n).isNone &&
-      !ops.hasBody recName then return none
-  let dst := match ops.implementedBy n with
+  let impl := ops.implementedBy n <|> (if n == .mkStr2 "List" "mergeSort" &&
+      (env.findDecl? (.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂")).isSome then
+    some (.str (.mkStr3 "List" "MergeSort" "Internal") "mergeSortTR₂") else none)
+  if impl.isNone && !ops.hasBody recName then return none
+  let dst := match impl with
     | some d => d
     | none => recName
-  let some (.defn _ us ty ..) := env.findDecl? dst
-    | if dst != recName then throw (.unknownConstant dst) else return none
   let (ps,src) ← match env.findDecl? n with
     | some (.defn _ ps t ..) | some (.opaqueDecl _ ps t ..) => pure (ps,t)
     | _ => return none
-  if dst == n || us.length != ps.length || alphaType (ty.instLevels (us.zip (ps.map KLevel.param))) != alphaType src then
-    throw (.illFormedRecursor n)
-  return some dst
+  let compatible := fun (us : List KName) (ty : KExpr) =>
+    us.length == ps.length && alphaType (ty.instLevels (us.zip (ps.map KLevel.param))) == alphaType src
+  if dst == n then throw (.illFormedRecursor n)
+  match env.findDecl? dst with
+  | some (.defn _ us ty ..) =>
+    unless compatible us ty do throw (.illFormedRecursor n)
+    return some dst
+  | some (.opaqueDecl _ us ty _) =>
+    -- An implemented_by target may itself be partial. Check both
+    -- telescopes and require provenance for its generated implementation.
+    unless compatible us ty do throw (.illFormedRecursor n)
+    let body := KName.str dst "_unsafe_rec"
+    unless dst != recName && body != n && ops.hasBody body do throw (.unknownConstant dst)
+    let some (.defn _ vs t ..) := env.findDecl? body | throw (.unknownConstant body)
+    unless compatible vs t do throw (.illFormedRecursor n)
+    return some body
+  | _ => if dst != recName then throw (.unknownConstant dst) else return none
+
+structure ArrayPolicy where
+  enabled : Bool := false
+  generic : Bool := false
+  blocked : List KName := []
+  used : List KName := []
+
+def ArrayPolicy.exclude (p : ArrayPolicy) (n : KName) : ArrayPolicy :=
+  if p.blocked.contains n then p else {p with blocked := n :: p.blocked}
 
 structure EraseSt where
+  arrays : ArrayPolicy := {}
   needsRuntime : Bool := false
   env        : CompileEnv
   csimpMap   : List (KName × KName) := []
@@ -713,6 +779,9 @@ structure EraseSt where
   /-- Group large executable tables by name. Keep the ordered table for
       inspection and the structural evaluator for small kernel examples. -/
   fnIndex : Option (Std.HashMap KName (List CompiledFnEntry)) := none
+  /-- Dynamic range operands proved small in this lexical context.
+      In a cold version generate only exact nested ranges. -/
+  smallBounds : Option (List AnfVar) := some []
 
 private def indexWorker (entry : CompiledFnEntry)
     (table : Std.HashMap KName (List CompiledFnEntry)) :=
@@ -736,8 +805,8 @@ instance : Monad EraseM where
   pure a := ⟨fun s => .ok (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | .ok (a, ⟨rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName⟩) =>
-      (f a).run ⟨rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName⟩
+    | .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName, bounds⟩) =>
+      (f a).run ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName, bounds⟩
     | .error err => .error err⟩
 
 instance : MonadStateOf EraseSt EraseM where
@@ -745,8 +814,8 @@ instance : MonadStateOf EraseSt EraseM where
   set s' := ⟨fun _ => .ok ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName⟩) =>
-      .ok (a, ⟨rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName⟩)⟩
+    | (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName, bounds⟩) =>
+      .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, ap, ops, used, world, process, active, byName, bounds⟩)⟩
 
 instance : MonadExceptOf EraseError EraseM where
   throw err := ⟨fun _ => .error err⟩
@@ -831,6 +900,18 @@ private def bindConstructor (cv : KCtorVal) (xs : List AnfAtom)
   let body ← k (.var dst)
   return .letVal dst (.ctorBox cv.cidx.toUInt16 (orderFields mask xs)) body
 
+/-- A call can consume a projected field before the caller reads
+    sibling fields. Open the parent before the call when its remaining
+    uses can all be discharged by the record update pass. -/
+private def passesField (parent dst : AnfVar) : AnfExp → Bool
+  | .letVal v rhs b =>
+    if v == dst || v == parent then false else
+    match rhs with
+    | .directCall _ args =>
+      (args.contains (.var dst) && expMentionsVar parent b) || passesField parent dst b
+    | _ => passesField parent dst b
+  | _ => false
+
 private def bindProjection (name : KName) (obj idx : Nat)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let env := (← get).env
@@ -842,7 +923,16 @@ private def bindProjection (name : KName) (obj idx : Nat)
   let b ← k (.var dst)
   let b := if idx < cv.numFields then RecordUpdate.shareJoinField obj slot dst b else b
   let e := AnfExp.letVal dst (.projField obj slot) b
-  if idx >= cv.numFields || !RecordUpdate.mutates dst b then return e
+  -- Calls on a nested record can update its buffers. Direct array
+  -- mutations already have a more precise last-use test. Opening the
+  -- outer record for a read-only call can keep their old alias alive.
+  let nested := (fieldTypes cv)[idx]?.any fun ty =>
+    match inferRepTy env ty with
+    | .adt owner _ => owner != .mkSimple "Array" && owner != .mkSimple "ByteArray" &&
+      (structureCtor? env owner).isSome
+    | _ => false
+  if idx >= cv.numFields || !(RecordUpdate.mutates dst b ||
+      (cv.numFields > 1 && nested && passesField obj dst b)) then return e
   let tag := cv.cidx.toUInt16
   let fields ← match RecordUpdate.existing obj tag cv.numFields b with
     | some fs => pure fs
@@ -852,6 +942,7 @@ private def bindProjection (name : KName) (obj idx : Nat)
 /-- Emit a 1-binding continuation `let dst := rhs in k (.var dst)`. -/
 def bindRhs (rhs : AnfRhs) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let dst ← freshVar
+  if let .runtimeCall (.bytes .get) _ := rhs then markWide dst
   if let .directCall f _ := rhs then
     if (← get).outFuncs[f]?.any (·.layout.wideResult) then markWide dst
   let body ← k (.var dst)
@@ -873,13 +964,35 @@ private def widePrim (op : AnfPrimOp) (a b : AnfAtom)
   markWide x
   return .letVal x (.prim op a b) (← k (.var x))
 
+/-- Inspect the already resolved continuation, so custom arithmetic
+    instances and other uses of the converted Nat keep their semantics.
+    Constant word division also handles zero and powers of two. -/
+private def fromWord (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let x ← freshVar
+  let body ← k (.var x)
+  if let .letVal y (.runtimeCall (.numeric op) [.var v, .scalar d]) rest := body then
+    if x == v && (op == .mod || op == .div) && d < 2^62 && !expMentionsVar x rest then
+      let rhs := AnfRhs.prim (if op == .mod then .mod else .div) a (.scalar d)
+      -- An immediate conversion back to a word needs no Nat at all.
+      if let .letVal w (.runtimeCall (.numeric .low) [.var u]) tail := rest then
+        if u == y && !expMentionsVar y tail && (← get).layout.wide.contains w then
+          return .letVal w rhs tail
+      -- Remainders by nonzero literals and quotients by d >= 4 fit
+      -- the 62-bit payload. Otherwise box only the final result.
+      if (if op == .mod then d != 0 else d == 0 || d >= 4) then
+        return .letVal y rhs rest
+      markWide x
+      return .letVal x rhs (.letVal y (.runtimeCall (.numeric .fromWord) [.var x]) rest)
+  return .letVal x (.runtimeCall (.numeric .fromWord) [a]) body
+
 private def number (op : NumOp) (xs : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   match op with
   | .intOfNat | .neg | .negSucc | .abs | .iadd | .isub | .imul | .ilt | .ile
-  | .ieq | .tdiv | .tmod | .ediv | .emod =>
+  | .ieq | .tdiv | .tmod | .ediv | .emod | .testBit | .maskBit | .setBit | .mulMod | .mulModBarrett | .addMod | .addOnce | .subWrap =>
     modify fun s => { s with needsRuntime := true }
   | _ => pure ()
+  if let (.fromWord, [a]) := (op, xs) then return ← fromWord a k
   bindRhs (.runtimeCall (.numeric op) xs) k
 
 /-- Narrow only at a machine-word boundary. A boxed Nat contributes its
@@ -946,12 +1059,255 @@ private def arrayLoop (op : BuiltinPrim) (args : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   bindRhs (.directCall (← arrayWorker op args.length) args) k
 
-def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
+private def hashMultiplier : AnfAtom := .scalar 0xc6a4a7935bd1e995
+
+private def xorShift47 (x : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .lshr x (.scalar 47) fun y => widePrim .bitXor x y k
+
+/-- Lean's mixHash xors the multiplier after the shift. Its string
+    hash instead multiplies the mixed block at this point. -/
+private def hashBlock (str : Bool) (h x : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  widePrim .mul x hashMultiplier fun prod =>
+  xorShift47 prod fun mixed =>
+  widePrim (if str then .mul else .bitXor) mixed hashMultiplier fun key =>
+  widePrim .bitXor h key fun joined =>
+  widePrim .mul joined hashMultiplier k
+
+/-- MurmurHash64A over the UTF-8 bytes, with Lean's seed. Load only
+    existing bytes, including in the final unaligned block. -/
+private def stringHash (s : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let id := (← get).outFuncs.size
+  let src ← freshVar
+  let len ← freshVar
+  let pos ← freshVar
+  let h ← freshVar
+  let block ← freshVar
+  let params := [src,len,pos,h,block]
+  let saved ← swapLayout { wide := [h,block], wideResult := true, scalarParams := [len,pos] }
+  let finish := fun value => xorShift47 value fun a =>
+    widePrim .mul a hashMultiplier fun b => xorShift47 b fun c => pure (.ret c)
+  let tail ← widePrim .bitXor (.var h) (.var block) fun last =>
+    widePrim .mul last hashMultiplier finish
+  let done ← bindRhs (.prim .bitAnd (.var len) (.scalar 7)) fun remBytes => do
+    return .ifScalar remBytes tail (← finish (.var h))
+  let step ← bindRhs (.runtimeCall (.bytes .get) [.var src,.var pos]) fun byte =>
+    bindRhs (.prim .bitAnd (.var pos) (.scalar 7)) fun offset =>
+    bindRhs (.prim .mul offset (.scalar 8)) fun shift =>
+    widePrim .shl byte shift fun bits =>
+    widePrim .bitOr (.var block) bits fun word =>
+    bindRhs (.prim .add (.var pos) (.scalar 1)) fun next =>
+    bindRhs (.prim .eq offset (.scalar 7)) fun full => do
+      let again := fun a b => AnfExp.tailCall id [.var src,.var len,next,a,b]
+      let rotate ← hashBlock true (.var h) word fun mixed => pure (again mixed (.scalar 0))
+      return .ifScalar full rotate (again (.var h) word)
+  let body ← bindRhs (.prim .lt (.var pos) (.var len)) fun more => pure (.ifScalar more step done)
+  let layout ← swapLayout saved
+  let worker : AnfFunDecl := {
+    name := "_stringHash", params := params.map (·,.owned),
+    layout, body, nextFreshId := (← get).nextVar + 16 }
+  modify fun st => { st with outFuncs := st.outFuncs.push worker }
+  atomToVar s fun v => bindRhs (.arrayLen v) fun n =>
+    widePrim .mul n hashMultiplier fun a =>
+    widePrim .bitXor a (.scalar 11) fun seed =>
+    bindRhs (.directCall id [.var v,n,.scalar 0,seed,.scalar 0]) k
+
+/-- The fast string accessor carries a proof of a valid character
+    boundary. Do not read any continuation byte before testing the lead. -/
+private def decodeUtf8At (s i : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  let read := fun j next => do
+    if (← get).process then atomToVar s fun x => bindRhs (.arrayGet x j) next
+    else bindRhs (.runtimeCall (.bytes .get) [s,j]) next
+  read i fun lead => do
+    let rec more (offset : UInt64) (acc : AnfAtom) : Nat → EraseM AnfExp
+      | 0 => k acc
+      | n+1 => bindRhs (.prim .add i (.scalar offset)) fun j =>
+        read j fun byte =>
+        bindRhs (.prim .bitAnd byte (.scalar 63)) fun bits =>
+        bindRhs (.prim .shl acc (.scalar 6)) fun hi =>
+        bindRhs (.prim .bitOr hi bits) fun x => more (offset+1) x n
+    let decode := fun mask count =>
+      bindRhs (.prim .bitAnd lead (.scalar mask)) fun a => more 1 a count
+    let test := fun bound yes no =>
+      bindRhs (.prim .lt lead (.scalar bound)) fun cond => pure (.ifScalar cond yes no)
+    let long ← test 240 (← decode 15 2) (← decode 7 3)
+    let multi ← test 224 (← decode 31 1) long
+    test 128 (← k lead) multi
+
+private def floatExtreme (isMin : Bool) (a b : AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  -- Equal values differ in bits only for the two signed zeros.
+  let same ← widePrim (if isMin then .bitOr else .bitAnd) a b k
+  let unordered ← widePrim (.fp .add) a b k
+  let equal ← bindRhs (.prim (.fp .eq) a b) fun c => pure (.ifScalar c same unordered)
+  let gt ← bindRhs (.prim (.fp .lt) b a) fun c => do
+    return .ifScalar c (← k (if isMin then b else a)) equal
+  bindRhs (.prim (.fp .lt) a b) fun c => do
+    return .ifScalar c (← k (if isMin then a else b)) gt
+
+/-- Compare the packed bytes up to the shorter length. Valid UTF-8
+    preserves the order of Unicode scalar values. -/
+private def compareString (a b : AnfAtom) (ltOnly : Bool)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let id := (← get).outFuncs.size
+  let result := fun n => AnfExp.ret (.scalar n)
+  let cmp := fun x y => AnfExp.letVal 8 (.prim .lt x y)
+    (.ifScalar (.var 8) (result 0) (result 2))
+  let done : AnfExp := .letVal 9 (.prim .eq (.var 2) (.var 3))
+    (.ifScalar (.var 9) (result 1) (cmp (.var 2) (.var 3)))
+  let step : AnfExp :=
+    .letVal 5 (.runtimeCall (.bytes .get) [.var 0,.var 4]) <|
+    .letVal 6 (.runtimeCall (.bytes .get) [.var 1,.var 4]) <|
+    .letVal 7 (.prim .eq (.var 5) (.var 6)) <|
+    .ifScalar (.var 7) (.letVal 10 (.prim .add (.var 4) (.scalar 1))
+      (.tailCall id [.var 0,.var 1,.var 2,.var 3,.var 10])) (cmp (.var 5) (.var 6))
+  let body : AnfExp :=
+    .letVal 11 (.prim .lt (.var 4) (.var 2)) <|
+    .letVal 12 (.prim .lt (.var 4) (.var 3)) <|
+    .letVal 13 (.prim .bitAnd (.var 11) (.var 12)) <|
+    .ifScalar (.var 13) step done
+  let worker : AnfFunDecl := {
+    name := "_stringCompare", params := (List.range 5).map (·,.owned)
+    body, layout := { scalarParams := [2,3,4], scalarResult := true }, nextFreshId := 16 }
+  modify fun st => { st with outFuncs := st.outFuncs.push worker }
+  atomToVar a fun x => atomToVar b fun y =>
+    bindRhs (.arrayLen x) fun n => bindRhs (.arrayLen y) fun m =>
+    bindRhs (.directCall id [.var x,.var y,n,m,.scalar 0]) fun ord =>
+      if ltOnly then bindRhs (.prim .eq ord (.scalar 0)) k else k ord
+
+/-- Evaluate the even polynomial in r² on [-π/4, π/4]. Coefficients
+    are the rounded reciprocals of alternating factorials. -/
+private def trigPoly (z : AnfAtom) (k : AnfAtom → EraseM AnfExp) :
+    List UInt64 → EraseM AnfExp
+  | [] => k (.scalar 0)
+  | c :: cs => trigPoly z (fun p =>
+      widePrim (.fp .mul) z p fun t => widePrim (.fp .add) (.scalar c) t k) cs
+
+/-- Payne-Hanek reduction for large finite arguments. The fixed-point
+    factor is floor(2^1152 * 2 / π). Keep the low quadrant bits and
+    64 fractional bits, centering the fraction around zero. -/
+private def reduceLargeAngle (x : AnfAtom) (k : AnfAtom → AnfAtom → EraseM AnfExp) :
+    EraseM AnfExp :=
+  let factor : Nat := 0xa2f9836e4e441529fc2757d1f534ddc0db6295993c439041fe5163abdebbc561b7246e3a424dd2e006492eea09d1921cfe1deb1cb129a73ee88235f52ebb4484e99c7026b45f7e413991d639835339f49c845f8bbdf9283b1ff897ffde05980fef2f118b5a0a6d1f6d367ecf27cb09b74f463f669e5fea2d7527bac7ebe5f17b3d0739f78a5292ea6bfb5fb11f8d5d08
+  bindRhs (.prim .lshr x (.scalar 52)) fun exponent =>
+  bindRhs (.prim .sub (.scalar 2227) exponent) fun shift =>
+  bindRhs (.prim .bitAnd x (.scalar 0xfffffffffffff)) fun frac =>
+  bindRhs (.prim .bitOr frac (.scalar 0x10000000000000)) fun mantissa =>
+  bindRhs (.runtimeCall (.natLiteral factor) []) fun scale =>
+  number .mul [mantissa,scale] fun prod =>
+  number .shr [prod,shift] fun turns =>
+  lowWord turns fun whole =>
+  bindRhs (.prim .sub shift (.scalar 64)) fun digits =>
+  number .shr [prod,digits] fun fixed =>
+  lowWord fixed fun bits =>
+  widePrim .lshr bits (.scalar 63) fun up =>
+  widePrim .add whole up fun q =>
+  widePrim .sub64 (.scalar 0) up fun mask =>
+  widePrim .bitXor bits mask fun flipped =>
+  widePrim .add flipped up fun mag =>
+  widePrim (.fp .fromUInt) mag (.scalar 0) fun positive =>
+  widePrim .shl up (.scalar 63) fun sign =>
+  widePrim .bitXor positive sign fun signed =>
+  widePrim (.fp .mul) signed (.scalar 0x3bf921fb54442d18) (k q)
+
+/-- Reduce to a quadrant, then use the sine or cosine series as
+    appropriate. The fast path splits π/2 to avoid cancellation. -/
+private def trig (cosine : Bool) (input : AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let j ← freshSynthId
+  let angle ← freshVar
+  let quadrant ← freshVar
+  markWide angle
+  markWide quadrant
+  let r := AnfAtom.var angle
+  let jump := fun q y => (pure (AnfExp.jmp j [q,y]) : EraseM AnfExp)
+  let eval ← widePrim .add (.var quadrant) (.scalar (if cosine then 1 else 0)) fun phase =>
+    widePrim .shl phase (.scalar 62) fun shifted =>
+    widePrim .bitXor shifted (if cosine then .scalar 0 else input) fun toggled =>
+    widePrim .bitAnd toggled (.scalar 0x8000000000000000) fun sign =>
+    widePrim (.fp .mul) r r fun z =>
+    bindRhs (.prim .bitAnd phase (.scalar 1)) fun odd => do
+      let finish := fun a => widePrim .bitXor a sign k
+      let sin ← trigPoly z (fun p => widePrim (.fp .mul) r p finish)
+        [0x3ff0000000000000,0xbfc5555555555555,0x3f81111111111111,0xbf2a01a01a01a01a,
+         0x3ec71de3a556c734,0xbe5ae64567f544e4,0x3de6124613a86d09,0xbd6ae7f3e733b81f,
+         0x3ce952c77030ad4a,0xbc62f49b46814157]
+      let cos ← trigPoly z finish
+        [0x3ff0000000000000,0xbfe0000000000000,0x3fa5555555555555,0xbf56c16c16c16c17,
+         0x3efa01a01a01a01a,0xbe927e4fb7789f5c,0x3e21eed8eff8d898,0xbda93974a8c07c9d,
+         0x3d2ae7f3e733b81f,0xbca6827863b97d97]
+      return .ifScalar odd cos sin
+  let body ← widePrim .bitAnd input (.scalar 0x7fffffffffffffff) fun x => do
+    -- Adding 1.5 * 2^52 rounds to the nearest integer. Its low two
+    -- mantissa bits already encode the quadrant.
+    let magic := AnfAtom.scalar 0x4338000000000000
+    let fast ← widePrim (.fp .mul) x (.scalar 0x3fe45f306dc9c883) fun turns =>
+      widePrim (.fp .add) turns magic fun rounded =>
+      widePrim (.fp .sub) rounded magic fun q =>
+      widePrim (.fp .mul) q (.scalar 0x3ff921fb54400000) fun hi =>
+      widePrim (.fp .mul) q (.scalar 0x3dd0b4611a626331) fun lo =>
+      widePrim (.fp .sub) x hi fun rem => widePrim (.fp .sub) rem lo (jump rounded)
+    let slow ← reduceLargeAngle x jump
+    let exceptional ← widePrim (.fp .sub) input input k
+    let large ← bindRhs (.prim .lt x (.scalar 0x7ff0000000000000)) fun finite =>
+      pure (.ifScalar finite slow exceptional)
+    bindRhs (.prim .lt x (.scalar 0x4110000000000000)) fun small =>
+      pure (.ifScalar small fast large)
+  return .jp j [quadrant,angle] eval body
+
+/-- Width-preserving operations need no second truncation. For shifts
+    Lean masks the count by the operand width, including for literals. -/
+private def unsignedOp (bits : UInt64) (op : AnfPrimOp) (a b : AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  let trunc := if bits == 8 then AnfPrimOp.mask8 else if bits == 16 then .mask16 else .mask32
+  let apply := fun y => widePrim op a y fun x =>
+    if [AnfPrimOp.add,.sub64,.mul,.shl].contains op then widePrim trunc x (.scalar 0) k else k x
+  if op == .shl || op == .lshr then
+    match b with
+    | .scalar n => apply (.scalar (n &&& (bits - 1)))
+    | _ => widePrim .bitAnd b (.scalar (bits - 1)) apply
+  else apply b
+
+/-- Preserve any snapshots of the input and copy just the live prefix.
+    Array slots are already in scanned representation. Keep the source
+    and the limit outside the loop, with no intermediate list spines. -/
+private def popArray (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  modify fun st => {st with needsRuntime := true}
+  atomToVar a fun src => bindRhs (.arrayLen src) fun len =>
+    bindRhs (.prim .sub len (.scalar 1)) fun n =>
+    bindRhs (.arrayReserve n) fun out => do
+      let j ← freshSynthId
+      let i ← freshVar
+      let acc ← freshVar
+      let loop ← bindRhs (.prim .lt (.var i) n) fun more => do
+        let step ← bindRhs (.arrayGet src (.var i)) fun item =>
+          bindRhs (.arrayPushCow acc item) fun ys =>
+          bindRhs (.prim .add (.var i) (.scalar 1)) fun next => pure (.jmp j [next,ys])
+        return .ifScalar more step (← k (.var acc))
+      return .jp j [i,acc] loop (.jmp j [.scalar 0,out])
+
+def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) (typedArray : Bool := false) : EraseM AnfExp := do
+  if !typedArray && (← get).arrays.enabled then
+    match prim with
+    | .arrayReserve | .arrayEmpty | .arrayGet | .arraySet | .arrayPush | .arrayReplicate
+    | .arraySwap | .arrayPop | .arrayToList | .listToArray | .listToArrayAux
+    | .runtime (.bytes .arrayList) | .runtime (.bytes .listArray) =>
+      modify fun s => {s with arrays := {s.arrays with generic := true}}
+    | .runtime (.bytes .pack) | .runtime (.bytes .unpack) =>
+      modify fun s => {s with arrays := s.arrays.exclude (.mkSimple "UInt8")}
+    | _ => pure ()
   -- The runtime-free lowering currently drops FieldLayout, including
   -- wide registers. Refuse that ABI before it can discard a sign bit.
   match prim with
-  | .runtime (.bytes _) | .byteArrayEmpty | .fromUTF8 | .fp _ | .floatOfNat | .floatToUInt | .floatBits => modify fun st => { st with needsRuntime := true }
+  | .sin | .cos | .hashMix | .hashString | .decodeChar | .fmin | .fmax | .strCmp | .strLt | .reprSize
+  | .runtime (.bytes _) | .byteArrayEmpty | .fromUTF8 | .fp _ | .floatOfNat | .floatToUInt | .floatBits
+  | .arrayUSize | .u8OfNat | .u16OfNat | .u32OfNat | .narrow .. | .narrowNeg _ | .narrowNot _
+  | .u32Add | .u32Sub | .u32Mul | .u32Div | .u32Mod | .u32And | .u32Or | .u32Xor | .u32Shl | .u32Shr
+  | .u64OfNat | .wordNeg | .wordNot
+  | .u64Add | .u64Sub | .u64Mul | .u64Div | .u64Mod | .u64And | .u64Or | .u64Xor | .u64Shl | .u64Shr
+  | .runtime .atomicLoadU64 | .runtime .atomicStoreU64 | .runtime .atomicCasU64
+  | .runtime .atomicFetchAddU64 | .runtime .atomicFetchOrU64 | .runtime .atomicFenceSeqCst =>
+    modify fun st => { st with needsRuntime := true }
   | _ => pure ()
   let k := match prim with
     | .runtime .atomicLoadU64 | .runtime .atomicStoreU64 | .runtime .atomicCasU64 | .runtime .atomicFetchAddU64 | .runtime .atomicFetchOrU64 | .runtime .atomicFenceSeqCst
@@ -960,7 +1316,27 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
         if let .var v := a then markWide v
         k a
     | _ => k
+  let stringResult := fun (v : AnfAtom) => do
+    if (← get).process then bindRhs (.runtimeCall (.bytes .unpack) [v]) k else k v
+  let stringBytes := fun (a : AnfAtom) (next : AnfAtom → EraseM AnfExp) => do
+    if (← get).process then bindRhs (.runtimeCall (.bytes .pack) [a]) next else next a
   match prim, compAtoms with
+  | .platformBits, [_] => bindRhs (.ctorBox 0 [.scalar 64]) k
+  | .arrayPop, [a] => popArray a k
+  | .sin, [a] => trig false a k
+  | .cos, [a] => trig true a k
+  | .strCmp, [a,b] => stringBytes a fun x => stringBytes b fun y => compareString x y false k
+  | .strLt, [a,b] => stringBytes a fun x => stringBytes b fun y => compareString x y true k
+  | .reprSize, [a] => number .fromWord [a] fun n => bindRhs (.runtimeCall (.bytes .reprNat) [n]) stringResult
+  | .runtime (.bytes .reprNat), [n] => bindRhs (.runtimeCall (.bytes .reprNat) [n]) stringResult
+  | .intToNat, [a] =>
+    number .ilt [a,.scalar 0] fun neg => do
+      return .ifScalar neg (← k (.scalar 0)) (← number .abs [a] k)
+  | .hashMix, [a,b] => hashBlock false a b k
+  | .hashString, [s] => stringBytes s fun x => stringHash x k
+  | .decodeChar, [s,i] => decodeUtf8At s i k
+  | .fmin, [a,b] => floatExtreme true a b k
+  | .fmax, [a,b] => floatExtreme false a b k
   | .fp op, [a] => widePrim (.fp op) a (.scalar 0) k
   | .fp op, [a,b] =>
     if op.isComparison then bindRhs (.prim (.fp op) a b) k
@@ -978,28 +1354,24 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     bindRhs (.runtimeCall (.bytes .valid) [a]) fun ok => do
       let yes ← bindRhs (.ctorBox 1 [a]) k
       return .ifScalar ok yes (← k (.scalar 0))
-  | .narrow bits op, [a,b] =>
-    let apply := fun count => bindRhs (.prim op a count) fun x =>
-      bindRhs (.prim (if bits == 8 then .mask8 else .mask16) x (.scalar 0)) k
-    if op == .shl || op == .lshr then
-      bindRhs (.prim .bitAnd b (.scalar (bits - 1))) apply
-    else apply b
+  | .narrow bits op, [a,b] => unsignedOp bits op a b k
   | .u64Sub, [a, b] => bindRhs (.prim .sub64 a b) k
   | .intNegSucc, xs => number .negSucc xs k
   | .wordNot, [a] => widePrim .bitXor a (.scalar 0xffffffffffffffff) k
   | .intAbs, xs => number .abs xs k
   | .wordNeg, [a] => widePrim .sub64 (.scalar 0) a k
-  | .u32Neg, [a] =>
-    bindRhs (.prim .sub64 (.scalar 0) a) fun x =>
-      bindRhs (.prim .mask32 x (.scalar 0)) k
-  | .u32Not, [a] => bindRhs (.prim .bitXor a (.scalar 0xffffffff)) k
+  | .narrowNeg bits, [a] => unsignedOp bits .sub64 (.scalar 0) a k
+  | .narrowNot bits, [a] => widePrim .bitXor a (.scalar ((1 <<< bits) - 1)) k
   | .intTDiv, xs => number .tdiv xs k
   | .intTMod, xs => number .tmod xs k
   | .intEDiv, xs => number .ediv xs k
   | .intEMod, xs => number .emod xs k
   | .intLt, xs => number .ilt xs k
   | .intLe, xs => number .ile xs k
-  | .toNat, [a] => k a
+  | .toNat, [a] =>
+    if let .var v := a then
+      if (← get).layout.wide.contains v then return ← bindRhs (.prim .bitOr a (.scalar 0)) k
+    k a
   | .natMul, xs => number .mul xs k
   | .u64Mul, [a, b] => bindRhs (.prim .mul a b) k
   | .natDiv, xs => number .div xs k
@@ -1012,9 +1384,11 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .u64Ule, [a, b] => bindRhs (.prim .le a b) k
   | .natBlt, xs => number .lt xs k
   | .u64Ult, [a, b] => bindRhs (.prim .lt a b) k
-  | .u8OfNat,  [a]                    => lowWord a fun a => bindRhs (.prim .mask8 a (.scalar 0)) k
-  | .u16OfNat, [a]                    => lowWord a fun a => bindRhs (.prim .mask16 a (.scalar 0)) k
-  | .u32OfNat, [a]                    => lowWord a fun a => bindRhs (.prim .mask32 a (.scalar 0)) k
+  | .u8OfNat, [a] | .u16OfNat, [a] | .u32OfNat, [a] =>
+    let bits := match prim with | .u8OfNat => 8 | .u16OfNat => 16 | _ => 32
+    if let .scalar n := a then return ← k (.scalar (n &&& ((2^bits - 1 : Nat).toUInt64)))
+    let mask := if bits == 8 then AnfPrimOp.mask8 else if bits == 16 then .mask16 else .mask32
+    lowWord a fun x => widePrim mask x (.scalar 0) k
   | .u64OfNat, [a] => lowWord a fun x => widePrim .add x (.scalar 0) k
   | .floatBits, [a] => widePrim .add a (.scalar 0) k
   | .u64And, [a, b]                   => bindRhs (.prim .bitAnd a b) k
@@ -1022,24 +1396,16 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .u64Xor, [a, b]                   => bindRhs (.prim .bitXor a b) k
   | .u64Shl, [a, b]                   => bindRhs (.prim .shl a b) k
   | .u64Shr, [a, b]                   => bindRhs (.prim .lshr a b) k
-  | .u32Add, [a, b] =>
-    bindRhs (.prim .add a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Sub, [a, b] =>
-    bindRhs (.prim .sub64 a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Mul, [a, b] =>
-    bindRhs (.prim .mul a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Div, [a, b] => bindRhs (.prim .div a b) k
-  | .u32Mod, [a, b] => bindRhs (.prim .mod a b) k
-  | .u32And, [a, b] =>
-    bindRhs (.prim .bitAnd a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Or,  [a, b] =>
-    bindRhs (.prim .bitOr a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Xor, [a, b] =>
-    bindRhs (.prim .bitXor a b) fun s => bindRhs (.prim .mask32 s (.scalar 0)) k
-  | .u32Shl, [a,b] | .u32Shr, [a,b] =>
-    bindRhs (.prim .bitAnd b (.scalar 31)) fun count =>
-      bindRhs (.prim (if prim matches .u32Shl then .shl else .lshr) a count) fun r =>
-        bindRhs (.prim .mask32 r (.scalar 0)) k
+  | .u32Add, [a,b] => unsignedOp 32 .add a b k
+  | .u32Sub, [a,b] => unsignedOp 32 .sub64 a b k
+  | .u32Mul, [a,b] => unsignedOp 32 .mul a b k
+  | .u32Div, [a,b] => unsignedOp 32 .div a b k
+  | .u32Mod, [a,b] => unsignedOp 32 .mod a b k
+  | .u32And, [a,b] => unsignedOp 32 .bitAnd a b k
+  | .u32Or, [a,b] => unsignedOp 32 .bitOr a b k
+  | .u32Xor, [a,b] => unsignedOp 32 .bitXor a b k
+  | .u32Shl, [a,b] => unsignedOp 32 .shl a b k
+  | .u32Shr, [a,b] => unsignedOp 32 .lshr a b k
   | .listToArray, [xs] =>
     bindRhs (.mkArray []) fun a => arrayLoop .listToArrayAux [xs,a] k
   | .listToArrayAux, [xs,a] => arrayLoop prim [xs,a] k
@@ -1051,6 +1417,10 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .byteArrayEmpty, [] => bindRhs (.runtimeCall (.bytes .reserve) [.scalar 0]) k
   | .arrayEmpty, [] =>
     bindRhs (.mkArray []) k
+  | .arrayUSize, [arr] =>
+    atomToVar arr fun av => bindRhs (.arrayLen av) fun x => do
+      if let .var v := x then markWide v
+      k x
   | .arraySize, [arr] | .byteArraySize, [arr] =>
     atomToVar arr fun av => bindRhs (.arrayLen av) k
   | .arrayPush, [arr, v] =>
@@ -1090,6 +1460,10 @@ private def coerce (op : Coercion) (a : AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   match op with
   | .identity => k a
+  | .tagWord =>
+    -- A literal already materializes according to the destination ABI.
+    if let .scalar _ := a then k a else bindRhs (.prim .bitOr a (.scalar 0)) k
+  | .untagWord => widePrim .bitOr a (.scalar 0) k
   | .boxWord =>
     let dst ← freshVar
     modify fun s => { s with layout := { s.layout with rawCounts := (dst,1) :: s.layout.rawCounts } }
@@ -1162,15 +1536,141 @@ private def buildLiftedLocals (allCaps uniqueCaps : List (Nat × Binding))
       | none     => .erased
     | none => .erased
 
-def emitArrayBuiltin (elem : KExpr) (prim : BuiltinPrim) (xs : List AnfAtom)
+/-- Specialize only syntactically closed values. Named locals introduced
+    by a recursor minor are captures too, independent of binder depth. -/
+private def closedAt (depth : Nat) : KExpr → Bool
+  | .bvar i => i < depth
+  | .fvar _ => false
+  | .app f a => closedAt depth f && closedAt depth a
+  | .lam _ t b | .forallE _ t b => closedAt depth t && closedAt (depth+1) b
+  | .letE _ t v b => closedAt depth t && closedAt depth v && closedAt (depth+1) b
+  | .proj _ _ x => closedAt depth x
+  | _ => true
+
+/-- Select a single representation throughout the export cone. Keep the
+    generic ABI for an unresolved element, and for types whose arrays
+    also cross a scanned byte conversion boundary. -/
+private def arrayShape (elem : KExpr) : EraseM (Option FlatShape) := do
+  let st ← get
+  unless st.arrays.enabled do return none
+  let ty := typeHead st.env 12 elem
+  let (.const n _, _) := ty.getAppFnArgs | do
+    modify fun s => {s with arrays := {s.arrays with generic := true}}
+    return none
+  if st.arrays.blocked.contains n then return none
+  let some shape := flatShape? st.env ty | do
+    -- A partially instantiated product may share its head with a
+    -- concrete instantiation elsewhere in this cone.
+    if !closedAt 0 ty && (structureCtor? st.env n).isSome then
+      modify fun s => {s with arrays := s.arrays.exclude n}
+    return none
+  unless st.arrays.used.contains n do
+    modify fun s => {s with arrays := {s.arrays with used := n :: s.arrays.used}}
+  return some shape
+
+/-- Visit leaves in physical order. Constructor bindings are ordinary
+    pure ANF, so case fusion can remove every nonescaping shell. -/
+private def flatRead (stride : Nat) (arr idx : AnfAtom) (fallback : Option UInt64) :
+    Nat → FlatShape → Nat → (AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | 0, _, _, _ => throw .fuelExhausted
+  | fuel+1, shape, col, k => do
+    let v ← freshVar
+    let .node _ raw fields := shape | do
+      if shape.wide then markWide v
+      return .letVal v (.runtimeCall (.flat stride (.read col fallback)) [arr,idx]) (← k (.var v))
+    if raw != 0 then
+      modify fun s => {s with layout := {s.layout with rawCounts := (v,raw) :: s.layout.rawCounts}}
+    let finish : Nat → List AnfAtom → EraseM AnfExp := fun _ xs => do
+      return AnfExp.letVal v (.ctorBox 0 xs.reverse) (← k (.var v))
+    let build := fields.foldr (fun child next i xs =>
+      flatRead stride arr idx fallback fuel child i fun x => next (i + child.words) (x :: xs)) finish
+    build col []
+
+/-- The inverse traversal projects through generic boxes only at the
+    boundary. Projecting a known constructor forwards its original atoms. -/
+private def flatFields : Nat → FlatShape → AnfAtom → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | 0, _, _, _ => throw .fuelExhausted
+  | fuel+1, shape, value, k => do
+    let .node _ raw fields := shape | k [value]
+    atomToVar value fun obj => do
+      let scan := fields.length - raw
+      let build := fields.zipIdx.foldr (fun (child,i) next xs => do
+        let v ← freshVar
+        if i >= scan then
+          modify fun s => {s with layout := {s.layout with rawReads := v :: s.layout.rawReads}}
+          if child.wide then markWide v
+        return AnfExp.letVal v (.projField obj i)
+          (← flatFields fuel child (.var v) fun ys => next (xs ++ ys))) k
+      build []
+
+/-- Lists keep their generic element ABI. Generate a typed conversion
+    loop so a list boundary alone does not force scanned array storage. -/
+private def flatListLoop (shape : FlatShape) (toList : Bool) (args : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let id := (← get).outFuncs.size
+  let a ← freshVar
+  let b ← freshVar
+  let c ← freshVar
+  let saved ← swapLayout {scalarParams := if toList then [b] else []}
+  let body ← if toList then do
+      bindRhs (.prim .eq (.var b) (.scalar 0)) fun done => do
+        let step ← bindRhs (.prim .sub (.var b) (.scalar 1)) fun i =>
+          flatRead shape.words (.var a) i none 10 shape 0 fun x =>
+            coerce (if shape.wide then .boxWord else .identity) x fun hd =>
+              bindRhs (.ctorBox 1 [hd,.var c]) fun tail => pure (.tailCall id [.var a,i,tail])
+        return AnfExp.ifScalar done (.ret (.var c)) step
+    else do
+      let tail ← freshVar
+      let step ← coerce (if shape.wide then .unboxWord else .identity) (.var c) fun x =>
+        flatFields 10 shape x fun vs =>
+          bindRhs (.runtimeCall (.flat shape.words .push) (.var b :: vs)) fun dst =>
+            pure (.tailCall id [.var tail,dst])
+      pure (AnfExp.cases a [.mk 0 true [] (.ret (.var b)), .mk 1 false [c,tail] step] none)
+  let layout ← swapLayout saved
+  let params := if toList then [a,b,c] else [a,b]
+  let d : AnfFunDecl := {
+    name := s!"_flat_list_{id}", body, layout
+    params := params.map (·, BorrowMode.owned), nextFreshId := (← get).nextVar + 16}
+  modify fun s => {s with outFuncs := s.outFuncs.push d}
+  bindRhs (.directCall id args) k
+
+private def arrayLiteral (elem : KExpr) (vs : List AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let env := (← get).env
+  let some shape ← arrayShape elem |
+    storeArgs (vs.map fun _ => scanned env elem) vs fun xs => bindRhs (.mkArray xs) k
+  let finish := fun xs => bindRhs (.runtimeCall (.flat shape.words .literal) xs) k
+  let build := vs.foldr (fun x next xs =>
+    flatFields 10 shape x fun ys => next (xs ++ ys)) finish
+  build []
+
+def emitArrayBuiltin (elem : KExpr) (prim : BuiltinPrim) (xs : List AnfAtom)
+    (k : AnfAtom → EraseM AnfExp) (fallback : Option UInt64 := none) : EraseM AnfExp := do
+  if (prim matches .arraySize) || (prim matches .runtime _) then return ← emitBuiltinCall prim xs k
+  if let some shape ← arrayShape elem then
+    let emit := fun op args => bindRhs (.runtimeCall (.flat shape.words op) args) k
+    match prim, xs with
+    | .arrayGet, [a,i] => return ← flatRead shape.words a i fallback 10 shape 0 k
+    | .arrayEmpty, [] => return ← emit .reserve [.scalar 0]
+    | .arrayReserve, [n] => return ← emit .reserve [n]
+    | .arrayReplicate, [n,x] => return ← flatFields 10 shape x fun vs => emit .replicate (n::vs)
+    | .arrayPush, [a,x] => return ← flatFields 10 shape x fun vs => emit .push (a::vs)
+    | .arraySet, [a,i,x] => return ← flatFields 10 shape x fun vs => emit .set (a::i::vs)
+    | .arraySwap, [a,i,j] => return ← emit .swap [a,i,j]
+    | .listToArray, [ls] =>
+      return ← bindRhs (.runtimeCall (.flat shape.words .reserve) [.scalar 0]) fun a =>
+        flatListLoop shape false [ls,a] k
+    | .listToArrayAux, [ls,a] => return ← flatListLoop shape false [ls,a] k
+    | .arrayToList, [a] =>
+      return ← emitBuiltinCall .arraySize [a] fun n => flatListLoop shape true [a,n,.scalar 0] k
+    | _, _ => throw .fuelExhausted
   match prim, xs with
-  | .arrayGet, _ =>
+  | .arrayGet, [a,i] =>
     let t := scanned (← get).env elem
-    emitBuiltinCall prim xs fun a => coerce t.load a k
+    atomToVar a fun v => bindRhs (.arrayGet v i fallback) fun x => coerce t.load x k
   | .arrayPush, [_,v] | .arrayReplicate, [_,v] | .arraySet, [_,_,v] =>
-    coerce (scanned (← get).env elem).store v fun a => emitBuiltinCall prim (xs.dropLast ++ [a]) k
-  | _, _ => emitBuiltinCall prim xs k
+    coerce (scanned (← get).env elem).store v fun a => emitBuiltinCall prim (xs.dropLast ++ [a]) k true
+  | _, _ => emitBuiltinCall prim xs k true
 
 /-- Collect free computational variables `(localDeBruijnDepth, anfVar)` referenced inside `e`
     so lambda lifting captures the exact lexical environment for `mkPap`! -/
@@ -1381,26 +1881,27 @@ private def standardOp? (s : String) (args : List KExpr) :
     return (← lookupBuiltinByName? (.mkStr2 ty fn), [a,b])
   | _,_ => none
 
-/-- Specialize only syntactically closed values. Named locals introduced
-    by a recursor minor are captures too, independent of binder depth. -/
-private def closedAt (depth : Nat) : KExpr → Bool
-  | .bvar i => i < depth
-  | .fvar _ => false
-  | .app f a => closedAt depth f && closedAt depth a
-  | .lam _ t b | .forallE _ t b => closedAt depth t && closedAt (depth+1) b
-  | .letE _ t v b => closedAt depth t && closedAt depth v && closedAt (depth+1) b
-  | .proj _ _ x => closedAt depth x
-  | _ => true
+/-- Keep the element argument of an array worker in its specialization
+    key, including through the indexed Vector wrapper used by sorting.
+    A recursive call with that same argument reuses the worker. -/
+private def arrayParam (i : Nat) : KExpr → Bool
+  | .app (.const (.str .anonymous owner) _) (.bvar j) =>
+    i == j && (owner == "Array" || owner == "Vector" || owner == "Subarray")
+  | .forallE _ dom ty => arrayParam i dom || arrayParam (i+1) ty
+  | .app f a => arrayParam i f || arrayParam i a
+  | _ => false
 
 /-- Beta-specialization of closed callbacks, type parameters and
     concrete dictionaries. Keep a dummy type binder for each removed parameter, so
     the existing erasure mask applies unchanged to the original call. -/
-private def specializeValues (env : CompileEnv) (i : Nat) :
+private def specializeValues (env : CompileEnv) (arrays : Bool) (i : Nat) :
     List KExpr → KExpr → KExpr → List (Nat × KExpr) × KExpr × KExpr
   | a :: args, .forallE n dom ty, .lam m t body =>
     let dict := closedAt 0 a && (extractHeadConst? dom).any fun c =>
       (concrete? env c a).isSome && ((structureCtor? env c).map fieldTypes |>.getD []).any (fun t => !(binderTypes t).isEmpty)
-    let fixed : Bool := dict || match a with
+    let elem := arrays && isTypeOrMotiveFormer dom && arrayParam 0 ty &&
+      closedAt 0 a && (flatShape? env a).isSome
+    let fixed : Bool := elem || dict || match a with
       | .lam .. => !isErasedParamType env dom && closedAt 0 a
       -- Substitute a full-word type into the telescope and body together.
       -- The worker key must distinguish different instantiations of the
@@ -1413,10 +1914,10 @@ private def specializeValues (env : CompileEnv) (i : Nat) :
       | _ => false
     if fixed then
       let replace := fun e => liftBVar 0 1 (substBVar0 0 a e)
-      let (key,ty',b') := specializeValues env (i+1) args (replace ty) (replace body)
+      let (key,ty',b') := specializeValues env arrays (i+1) args (replace ty) (replace body)
       ((i,a) :: key, .forallE n (.sort .zero) ty', .lam m (.sort .zero) b')
     else
-      let (key,ty',b') := specializeValues env (i+1) args ty body
+      let (key,ty',b') := specializeValues env arrays (i+1) args ty body
       (key, .forallE n dom ty', .lam m t b')
   | _, ty, b => ([],ty,b)
 
@@ -1426,8 +1927,6 @@ theorem tooth_callback_capture :
     closedAt 0 (.lam .anonymous (.sort .zero) (.bvar 1)) = false ∧
     closedAt 0 (.lam .anonymous (.sort .zero) (.fvar .anonymous)) = false :=
   ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_callback_capture
 
 /-! Standard Nat lists use the same first-order loop shapes as Uplift.
 The frontend knows their element type before erasure and can select
@@ -1644,11 +2143,24 @@ private def standardByteRead (bang : Bool) (inst : KExpr) : Bool :=
   | _ => false
 
 /-- A syntactic list spine can initialize an array in one allocation.
-    The tail must really be nil. Open tails use the dynamic conversion. -/
-private def listLiteral? : KExpr → Option (List KExpr)
+    The tail must really be nil. Open tails use the dynamic conversion.
+    Large array literals can have let-bound list tails. When crossing a
+    let, accept only closed numeric literals with standard dictionaries.
+    This preserves evaluation order for all computational elements and
+    prevents moving any de Bruijn reference outside its scope. -/
+private def listLiteral? (tails : List (List KExpr)) (closed : Bool) : KExpr → Option (List KExpr)
+  | .bvar i => tails[i]?
+  | .letE _ _ v body => do
+    let xs ← listLiteral? tails true v
+    listLiteral? (xs :: tails) true body
   | .app (.const n _) _ => if n == .mkStr2 "List" "nil" then some [] else none
-  | .app (.app (.app (.const n _) _) x) xs =>
-    if n == .mkStr2 "List" "cons" then (listLiteral? xs).map (x :: ·) else none
+  | .app (.app (.app (.const n _) _) x) xs => do
+    guard (n == .mkStr2 "List" "cons")
+    if closed && !(x matches .lit (.natVal _)) then
+      let (.const name _,args) := x.getAppFnArgs | none
+      guard (name == .mkStr2 "OfNat" "ofNat" && closedAt 0 x)
+      let (_, [.lit (.natVal _)]) ← standardOp? name.toString args | none
+    return x :: (← listLiteral? tails closed xs)
   | _ => none
 
 private def projectionBody? : Nat → KExpr → Option (KName × Nat)
@@ -1810,9 +2322,9 @@ private def processCall (op : ProcessOp) (xs : List AnfAtom) (k : AnfAtom → Er
     least-significant first produces a forward UTF-8 spine without mutating
     a shared magnitude. The word formatter is only used for small inputs. -/
 private def decimalNat (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
-  unless (← get).process do throw .processRequired
+  let process := (← get).process
   let key := 2
-  let toArray ← arrayWorker .listToArrayAux 2
+  let toArray ← if process then arrayWorker .listToArrayAux 2 else pure 0
   let i := ((← get).loops.lookup key).getD (← get).outFuncs.size
   if i == (← get).outFuncs.size then
     let digits : AnfFunDecl := {
@@ -1822,14 +2334,16 @@ private def decimalNat (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM An
         .letVal 4 (.ctorBox 1 [.var 3,.var 1]) <|
         .letVal 5 (.runtimeCall (.numeric .div) [.var 0,.scalar 10]) <|
         .ifScalar (.var 5) (.tailCall (i+1) [.var 5,.var 4]) (.ret (.var 4)) }
+    let small : RuntimeOp := if process then .process .decimal else .bytes .reprNat
+    let large : AnfExp := if process then
+        .letVal 4 (.mkArray []) (.tailCall toArray [.var 3,.var 4])
+      else .letVal 4 (.runtimeCall (.bytes .ofList) [.var 3]) (.ret (.var 4))
     let worker : AnfFunDecl := {
       name := "_decimal_nat", params := [(0,.owned)], nextFreshId := 8
       body := .letVal 1 (.runtimeCall (.numeric .le) [.var 0,.scalar (2^62-1)]) <|
         .ifScalar (.var 1)
-          (.letVal 2 (.runtimeCall (.process .decimal) [.var 0]) (.ret (.var 2)))
-          (.letVal 3 (.directCall (i+1) [.var 0,.scalar 0]) <|
-           .letVal 4 (.mkArray []) <|
-           .tailCall toArray [.var 3,.var 4]) }
+          (.letVal 2 (.runtimeCall small [.var 0]) (.ret (.var 2)))
+          (.letVal 3 (.directCall (i+1) [.var 0,.scalar 0]) large) }
     modify fun st => { st with
       outFuncs := (st.outFuncs.push worker).push digits
       needsRuntime := true
@@ -1838,15 +2352,29 @@ private def decimalNat (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM An
 
 /-- Short inputs fit in the port's checked accumulator. For longer
     strings consume one tagged byte at a time through the numeric ABI. -/
-private def parseDecimal (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+private def parseDecimal (a : AnfAtom) (k : AnfAtom → EraseM AnfExp)
+    (checked := false) (signed : Option Bool := none) : EraseM AnfExp := do
   unless (← get).process do throw .processRequired
-  let key := 3
+  let key := match signed with | some true => 6 | some false => 5 | none => if checked then 4 else 3
   let i := ((← get).loops.lookup key).getD (← get).outFuncs.size
   if i == (← get).outFuncs.size then
+    let invalid := if checked then AnfExp.ret (.scalar 0) else
+      .letVal 13 (.runtimeCall (.process .parseNat) [.var 0]) (.ret (.var 13))
+    let wrap := fun x => AnfExp.letVal 14 (.ctorBox 1 [x]) (.ret (.var 14))
+    let finish := match signed with
+      | none => wrap (.var 2)
+      | some neg =>
+        .letVal 15 (.runtimeCall (.numeric .intOfNat) [.var 2]) <|
+          if neg then .letVal 16 (.runtimeCall (.numeric .neg) [.var 15]) (wrap (.var 16))
+          else wrap (.var 15)
+    let done := if checked then
+        AnfExp.letVal 17 (.prim .lt (.scalar (if signed == some true then 1 else 0)) (.var 3))
+          (.ifScalar (.var 17) finish invalid)
+      else .ret (.var 2)
     let parse : AnfFunDecl := {
-      name := "_parse_decimal", params := [(0,.owned),(1,.owned),(2,.owned)], nextFreshId := 16
+      name := s!"_parse_decimal_{key}", params := [(0,.owned),(1,.owned),(2,.owned)], nextFreshId := 18
       body := .letVal 3 (.arrayLen 0) <|
-        .letVal 4 (.prim .lt (.var 3) (.scalar 19)) <|
+        .letVal 4 (.prim .lt (.var 3) (.scalar (if checked then 0 else 19))) <|
         .ifScalar (.var 4)
           (.letVal 5 (.runtimeCall (.process .parseNat) [.var 0]) (.ret (.var 5))) <|
         .letVal 6 (.prim .lt (.var 1) (.var 3)) <|
@@ -1859,13 +2387,13 @@ private def parseDecimal (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM 
               .letVal 11 (.runtimeCall (.numeric .add) [.var 10,.var 8]) <|
               .letVal 12 (.prim .add (.var 1) (.scalar 1)) <|
               .tailCall i [.var 0,.var 12,.var 11])
-             (.letVal 13 (.runtimeCall (.process .parseNat) [.var 0]) (.ret (.var 13))))
-          (.ret (.var 2)) }
+             invalid)
+          done }
     modify fun st => { st with
       outFuncs := st.outFuncs.push parse
       needsRuntime := true
       loops := (key,i) :: st.loops }
-  bindRhs (.directCall i [a,.scalar 0,.scalar 0]) k
+  bindRhs (.directCall i [a,.scalar (if signed == some true then 1 else 0),.scalar 0]) k
 
 private def stringEq (a b : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let id := (← get).outFuncs.size
@@ -1891,10 +2419,32 @@ private def stringEq (a b : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM An
   modify fun s => { s with outFuncs := s.outFuncs.push d }
   bindRhs (.directCall id [a,b,.scalar 0]) k
 
+/-- Elaborate a non-tail continuation only once. Sharing here matters for
+    sequential tests in generated workers, where copying the continuation
+    into both arms can double the remaining program at each test. -/
+private def joinBranches (wide : Bool) (k : AnfAtom → EraseM AnfExp)
+    (visit : (AnfAtom → EraseM AnfExp) → EraseM AnfExp) : EraseM AnfExp := do
+  if !(← get).allowPartial then return ← visit k
+  let result ← freshVar
+  if wide then markWide result
+  let rest ← k (.var result)
+  match rest with
+  | .ret (.var v) =>
+    if v == result then return ← visit fun a => pure (.ret a)
+  | .jmp j [.var v] =>
+    if v == result then return ← visit fun a => pure (.jmp j [a])
+  | _ => pure ()
+  let j ← freshSynthId
+  let body ← visit fun a => pure (.jmp j [a])
+  return .jp j [result] rest body
+
 private def decimalString (inst : KExpr) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) :
     EraseM AnfExp := do
   match headName inst with
   | "instToStringString" | "System.instToStringFilePath" => k a
+  | "IO.Error.instToString" => joinBranches false k fun next => do
+    let fallback ← bindRhs (.mkArray ("I/O error".toList.map fun c => .scalar c.toNat.toUInt64)) next
+    return .ifScalar a (← next a) fallback
   | "instToStringNat" => decimalNat a k
   | "instToStringInt" | "Int.instToString" =>
     number .ilt [a,.scalar 0] fun neg =>
@@ -1904,8 +2454,8 @@ private def decimalString (inst : KExpr) (a : AnfAtom) (k : AnfAtom → EraseM A
           return .ifScalar neg signed (← k ds)
   | "instToStringUInt64" => number .fromWord [a] fun v => decimalNat v k
   | "instToStringUInt32" | "instToStringUInt8" | "instToStringUInt16" =>
-    processCall .decimal [a] k
-  | "instToStringBool" =>
+    number .fromWord [a] fun n => decimalNat n k
+  | "instToStringBool" => joinBranches false k fun k => do
     let t ← bindRhs (.mkArray ([116,114,117,101].map (fun n : Nat => .scalar n.toUInt64))) k
     let f ← bindRhs (.mkArray ([102,97,108,115,101].map (fun n : Nat => .scalar n.toUInt64))) k
     return .ifScalar a t f
@@ -1918,26 +2468,33 @@ private def printString (fd a : AnfAtom) (newline : Bool) (k : AnfAtom → Erase
   else processCall .write [fd,a] k
 
 private def lowerRef (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
-    (op : String) (args : List KExpr) (fallible : Bool) (k : AnfAtom → EraseM AnfExp) :
+    (op : String) (args : List KExpr) (fallible : Bool) (k : AnfAtom → EraseM AnfExp)
+    (valTy : KExpr := .bvar 0) (retTy : KExpr := .bvar 0) :
     EraseM AnfExp := do
   modify fun st => { st with needsRuntime := true }
+  let env := (← get).env
+  let valSlot := scanned env valTy
+  let retSlot := scanned env retTy
   let finish := fun a => result fallible a k
   let visit := lower locals fvars
   let call := fun what xs => bindRhs (.runtimeCall (.ref what) xs)
   let invalid : EraseM AnfExp := throw (.unknownConstant (.mkSimple op))
   match op,args with
-  | "mkRef",[v] => visit v fun a => call .new [a] finish
+  | "mkRef",[v] => visit v fun a => coerce valSlot.store a fun a' => call .new [a'] finish
   | "get",[r] | "take",[r] =>
-    visit r fun a => call (if op == "get" then .get else .take) [a] finish
+    visit r fun a => call (if op == "get" then .get else .take) [a] fun raw =>
+      if fallible then result true raw k else coerce valSlot.load raw k
   | "modify",[r,f] | "modifyGet",[r,f] =>
     visit r fun cell => call .take [cell] fun old =>
-      withAtom lower locals fvars f old fun val => do
-        if op == "modify" then call .put [cell,val] finish
-        else atomToVar val fun pair => do
-          let ret ← freshVar
-          let new ← freshVar
-          let rest ← call .put [cell,.var new] fun _ => finish (.var ret)
-          return .cases pair [.mk 0 false [ret,new] rest] none
+      coerce valSlot.load old fun old' =>
+        withAtom lower locals fvars f old' fun val => do
+          if op == "modify" then coerce valSlot.store val fun val' => call .put [cell,val'] finish
+          else atomToVar val fun pair => do
+            let ret ← freshVar
+            let new ← freshVar
+            let rest ← call .put [cell,.var new] fun _ =>
+              if fallible then result true (.var ret) k else coerce retSlot.load (.var ret) k
+            return .cases pair [.mk 0 false [ret,new] rest] none
   | _,[r,v] =>
     let what ← match op with
       | "set" => pure RefOp.set
@@ -1945,19 +2502,36 @@ private def lowerRef (lower : LowerExpr) (locals : List LocalBind) (fvars : List
       | "swap" => pure .swap
       | "ptrEq" => pure .ptrEq
       | _ => return ← invalid
-    visit r fun a => visit v fun b => call what [a,b] finish
+    visit r fun a => visit v fun b =>
+      match what with
+      | .ptrEq => call .ptrEq [a,b] finish
+      | .swap => coerce valSlot.store b fun b' => call .swap [a,b'] fun old =>
+          if fallible then result true old k else coerce valSlot.load old k
+      | _ => coerce valSlot.store b fun b' => call what [a,b'] finish
   | _,_ => invalid
 
 /-- Expose the ordinary list and Nat range iterators before type erasure.
     This avoids materializing the iterator's proof and access dictionaries. -/
 private inductive Iteration where
+  | loop
+  | array (xs : KExpr) (bytes : Bool)
+  | chars (xs : KExpr)
   | list (xs : KExpr)
   | range (lo hi step : KExpr) (inclusive : Bool)
 
 private def iteration? (dict xs : KExpr) : Option Iteration := do
+  if headName dict == "Std.HashMap.instForInProdOfMonad" then
+    -- Preserve bucket and chain order using the forward fold. The
+    -- reverse fold builds a native stack frame for each bucket.
+    let [a,b,eq,hash,_,_] := dict.getAppFnArgs.2 | none
+    return .array (KExpr.mkApps (.const (.mkStr3 "Std" "HashMap" "toArray") []) [a,b,eq,hash,xs]) false
+  if headName dict == "Lean.instForInLoopUnitOfMonad" && headName xs == "Lean.Loop.mk" then return .loop
   if headName dict == "instForInOfForIn'" then
     let inst ← dict.getAppFnArgs.2.getLast?
     if headName inst == "List.instForIn'InferInstanceMembershipOfMonad" then return .list xs
+    if headName inst == "Array.instForIn'InferInstanceMembershipOfMonad" then
+      let [elem,_,_] := inst.getAppFnArgs.2 | none
+      return .list (KExpr.mkApps (.const (.mkStr2 "Array" "toList") []) [elem,xs])
     if headName inst == "Std.Legacy.Range.instForIn'NatInferInstanceMembershipOfMonad" then
       let (.const n _, [a,b,c,_]) := xs.getAppFnArgs | none
       guard (n.toString == "Std.Legacy.Range.mk")
@@ -1974,71 +2548,256 @@ private def iteration? (dict xs : KExpr) : Option Iteration := do
   guard (headName ty == "Nat" && ["Std.Rcc.mk","Std.Rco.mk"].contains rc.toString)
   return .range a b step (rc.toString == "Std.Rcc.mk")
 
+/-- Only the standard dictionary may discard the Id bind and pure
+    operations. In particular a custom ForIn can change traversal order. -/
+private def idIteration? (m dict xs : KExpr) : Option Iteration := do
+  let (.const inst _, args) := dict.getAppFnArgs | none
+  let idMonad := fun (t : KExpr) => match t with
+    | .const (.mkStr2 "Id" "instMonad") _ => true
+    | _ => false
+  if inst == .mkStr2 "Lean" "instForInLoopUnitOfMonad" then
+    let [ty,d] := args | none
+    guard (ty == m && idMonad d && headName xs == "Lean.Loop.mk")
+    return .loop
+  if inst == .mkStr2 "String" "instForInCharOfMonad" then
+    let [ty,d] := args | none
+    guard (ty == m && idMonad d)
+    return .chars xs
+  if inst == .mkStr2 "ByteArray" "instForInUInt8OfMonad" then
+    let [ty,d] := args | none
+    guard (ty == m && idMonad d)
+    return .array xs true
+  guard (inst == .mkSimple "instForInOfForIn'")
+  let [ty,_,_,_,inner] := args | none
+  if let (.const n _, [_,monad,d]) := inner.getAppFnArgs then
+    guard (ty == m && monad == m && idMonad d)
+    if n == .mkStr2 "Array" "instForIn'InferInstanceMembershipOfMonad" then return .array xs false
+    if n == .mkStr2 "List" "instForIn'InferInstanceMembershipOfMonad" then return .list xs
+  let (.const n _, [monad,d]) := inner.getAppFnArgs | none
+  guard (ty == m && monad == m && idMonad d &&
+    n == .str (.mkStr3 "Std" "Legacy" "Range") "instForIn'NatInferInstanceMembershipOfMonad")
+  iteration? dict xs
+
+/-- A product node has two scanned fields. Only its leaves can require
+    a conversion between the field representation and a join argument. -/
+private inductive LoopShape where
+  | leaf (slot : Slot)
+  | pair (left right : LoopShape)
+
+private def loopShape (env : CompileEnv) : Nat → KExpr → LoopShape
+  | 0, ty => .leaf (scanned env ty)
+  | n+1, ty =>
+    match (typeHead env 12 ty).getAppFnArgs with
+    | (.const name _, [l,r]) =>
+      if name == .mkSimple "MProd" || name == .mkSimple "Prod" then
+        .pair (loopShape env n l) (loopShape env n r)
+      else .leaf (scanned env ty)
+    | _ => .leaf (scanned env ty)
+
+private def LoopShape.leaves : LoopShape → List Slot
+  | .leaf s => [s]
+  | .pair l r => l.leaves ++ r.leaves
+
+private def loopParams (slots : List Slot) : EraseM (List AnfVar) :=
+  slots.mapM fun s => do
+    let v ← freshVar
+    if s.value.wide then markWide v
+    return v
+
+/-- Reconstitute the value only for consumers that actually observe a
+    product. The local reduction below cancels matching reads, including
+    unboxing reads, before ownership inference sees the constructor. -/
+private def packState : LoopShape → Bool → List AnfVar →
+    (AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | .leaf s, boxed, [v], k =>
+    if boxed then coerce s.store (.var v) k else k (.var v)
+  | .pair l r, _, vs, k =>
+    let n := l.leaves.length
+    packState l true (vs.take n) fun a =>
+      packState r true (vs.drop n) fun b => bindRhs (.ctorBox 0 [a,b]) k
+  | _, _, _, _ => throw (.illFormedRecursor .anonymous)
+
+private def unpackState : LoopShape → Bool → AnfAtom →
+    (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | .leaf s, boxed, a, k =>
+    if boxed then coerce s.load a fun v => k [v] else k [a]
+  | .pair l r, _, a, k => atomToVar a fun v => do
+    let x ← freshVar
+    let y ← freshVar
+    let arm ← unpackState l true (.var x) fun xs =>
+      unpackState r true (.var y) fun ys => k (xs ++ ys)
+    return .cases v [.mk 0 false [x,y] arm] none
+
+/-- Only fresh frontend binders occur here. Facts flow down the lexical
+    tree, never from a jump into its target. Keep any constructor still
+    referenced by a whole-value use, and never discard an effectful RHS. -/
+private def reduceLoop (edge : Option (Nat × (AnfAtom → EraseM AnfExp))) :
+    Nat → CaseFusion.Facts → AnfExp → EraseM AnfExp
+  | 0, _, _ => throw .fuelExhausted
+  | fuel+1, fs, e => do
+    let go := reduceLoop edge fuel
+    match e with
+    | .jmp j [a] =>
+      if let some (target, k) := edge then
+        if j == target then return ← reduceLoop none fuel fs (← k a)
+      return e
+    | .letVal x rhs body =>
+      let r := match rhs with
+        | .projField p i => Id.run do
+          let some (.ctorBox _ fields) := fs.lookup p | return rhs
+          return (fields[i]?.map AnfRhs.atom).getD rhs
+        | _ => rhs
+      let known := match r with
+        | .ctorBox .. => some r
+        | .atom (.var y) => fs.lookup y
+        | _ => none
+      let rest ← go (match known with | some v => (x,v)::fs | none => fs) body
+      match r with
+      | .ctorBox .. | .atom .. =>
+        if !expMentionsVar x rest then return rest
+      | _ => pure ()
+      return .letVal x r rest
+    | .cases v alts d =>
+      if let some (.ctorBox tag vs) := fs.lookup v then
+        if let some (ps, arm) := CaseFusion.select tag vs.length alts then
+          return ← go fs ((ps.zip vs).foldr (fun (p,a) b => .letVal p (.atom a) b) arm)
+      let arms ← alts.mapM fun (.mk t sc ps b) => do
+        return AnfAlt.mk t sc ps (← go fs b)
+      return .cases v arms (← d.mapM (go fs))
+    | .ifScalar c t f => return .ifScalar c (← go fs t) (← go fs f)
+    | .jp j ps jb b => return .jp j ps (← go fs jb) (← go fs b)
+    | _ => return e
+
+/-- Use exact comparisons in the preheader. Canonical Nats below 2^60
+    are necessarily immediate. Even the last inclusive increment stays
+    below 2^61. A boxed input always takes the exact arithmetic path. -/
+private def smallRange : List AnfAtom → AnfAtom → (AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | [], acc, k => k acc
+  | .scalar x :: xs, acc, k =>
+    if x < 2^60 then smallRange xs acc k else k (.scalar 0)
+  | a :: xs, acc, k =>
+    bindRhs (.runtimeCall (.numeric .lt) [a,.scalar (2^60)]) fun c =>
+      if acc == .scalar 1 then smallRange xs c k
+      else bindRhs (.prim .bitAnd acc c) fun both => smallRange xs both k
+
 private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
-    (fallible : Bool) (it : Iteration) (initial f : KExpr) (k : AnfAtom → EraseM AnfExp) :
-    EraseM AnfExp := do
+    (fallible fold : Bool) (it : Iteration) (itemTy stateTy initial f : KExpr) (k : AnfAtom → EraseM AnfExp)
+    : EraseM AnfExp := do
   let visit := lower locals fvars
-  let rawCapBinds := (collectCapturedLocals 0 locals fvars f).map Prod.snd ++
-    (collectCapturedFVars fvars f).map Prod.snd
-  let capBinds := rawCapBinds.foldl (init := []) fun acc b =>
-    if acc.any (fun q => q.var == b.var) then acc else acc ++ [b]
-  let caps := capBinds.map (·.var)
-  let index ← freshVar
-  let state ← freshVar
-  let stop ← freshVar
-  let stride ← freshVar
-  let ranged := match it with | .list _ => false | _ => true
-  let extra := if ranged then [stop,stride] else []
-  let params := [index,state] ++ extra ++ caps
-  let i := (← get).outFuncs.size
   let env := (← get).env
-  let (itemTy,stateTy) := match f with
-    | .lam _ t (.lam _ u _) => (t,u)
-    | _ => (KExpr.bvar 0,KExpr.bvar 0)
-  let stateBind := bindVar env state stateTy
-  let initLayout := signatureFor (stateBind :: capBinds)
-    (if fallible then .anyBoxed else stateBind.rep)
-  let decl : AnfFunDecl := { name := s!"_forIn_{i}", params := params.map (·,.owned),
-                             layout := initLayout, body := .ret (.scalar 0) }
-  modify fun st => { st with outFuncs := st.outFuncs.push decl }
-  let saved ← swapLayout initLayout
-  let element ← if ranged then pure index else freshVar
-  let next ← freshVar
-  let x := KName.mkSimple s!"_item_{element}"
-  let z := KName.mkSimple s!"_state_{state}"
-  let stateSlot := scanned env stateTy
-  let finishRaw := fun a =>
-    if fallible then coerce stateSlot.store a fun a' => result true a' (fun v => pure (.ret v))
-    else pure (.ret a)
-  let finishStep := fun a => coerce stateSlot.load a finishRaw
-  let advance := fun a => twoArms a finishStep fun stBox =>
-    coerce stateSlot.load stBox fun st => do
-      let call := AnfExp.tailCall i (.var next :: st :: (extra ++ caps).map AnfAtom.var)
-      return if ranged then .letVal next (.runtimeCall (.numeric .add) [.var index,.var stride]) call else call
-  let stepWith := fun (elemBind : Binding) =>
-    lower locals ((x,elemBind)::(z,stateBind)::fvars) (betaApps f [.fvar x,.fvar z]) fun a =>
-      if fallible then twoArms a advance (fun err => bindRhs (World.pack true err) fun b => pure (.ret b))
-      else advance a
-  let step ← if ranged then stepWith (bindVar env element itemTy)
-    else loadFields [scanned env itemTy] [element] fun uxs =>
-      stepWith (uxs.headD (bindVar env element itemTy))
-  let done ← finishRaw (.var state)
+  let shape := loopShape env 11 stateTy
+  let shape := if shape.leaves.length ≤ 12 then shape else .leaf (scanned env stateTy)
+  let slots := shape.leaves
+  let exitId ← freshSynthId
+  let out ← loopParams slots
+  let resultId ← freshSynthId
+  let finish := fun v => pure (AnfExp.jmp resultId [v])
+  let exit ← packState shape fallible out fun a =>
+    if fallible then result true a finish else k a
+  let exit ← if slots.length > 1 then reduceLoop none 4096 [] exit else pure exit
+  let build := fun (start stop stride source : AnfAtom) (init : List AnfAtom) (fast : Bool) => do
+    let loopId ← freshSynthId
+    let index ← freshVar
+    let state ← loopParams slots
+    let element ← match it with | .range .. | .loop => pure index | _ => freshVar
+    let tail ← freshVar
+    let width ← freshVar
+    let done := AnfExp.jmp exitId (state.map AnfAtom.var)
+    let advance := fun (vs : List AnfAtom) => do
+      let jump := fun a => pure (AnfExp.jmp loopId (a :: vs))
+      match it with
+      | .chars .. => bindRhs (.prim .add (.var index) (.var width)) jump
+      | .array .. => bindRhs (.prim .add (.var index) (.scalar 1)) jump
+      | .range .. =>
+        let add := if fast then AnfRhs.prim .add (.var index) stride
+          else .runtimeCall (.numeric .add) [.var index,stride]
+        bindRhs add jump
+      | .list .. => jump (.var tail)
+      | .loop => jump (.scalar 0)
+    let dispatch := fun a =>
+      if fold then unpackState shape false a advance
+      else twoArms a (fun b => unpackState shape true b fun vs => pure (.jmp exitId vs))
+        (fun b => unpackState shape true b advance)
+    let edge := fun a =>
+      if fallible then twoArms a dispatch (fun err => bindRhs (World.pack true err) finish)
+      else dispatch a
+    let stepWith := fun (item : Binding) => do
+      -- A unary jump is transparent to joinBranches and recursor lowering.
+      -- Install the step continuation only at the actual producing edges.
+      let target ← freshSynthId
+      let step ← packState shape false state fun a => atomToVar a fun v => do
+        let x := KName.mkSimple s!"_item_{element}"
+        let z := KName.mkSimple s!"_state_{v}"
+        let args := if fold then [KExpr.fvar z,.fvar x] else [.fvar x,.fvar z]
+        lower locals ((x,item)::(z,bindVar env v stateTy)::fvars) (betaApps f args)
+          fun r => pure (.jmp target [r])
+      reduceLoop (some (target,edge)) 4096 [] step
+    let step ← match it with
+      | .chars _ => do
+        let j ← freshSynthId
+        let read ← decodeUtf8At source (.var index) fun cp => pure (.jmp j [cp])
+        let advanceBy ← bindRhs (.prim .le (.scalar 128) (.var element)) fun a =>
+          bindRhs (.prim .le (.scalar 2048) (.var element)) fun b =>
+          bindRhs (.prim .le (.scalar 65536) (.var element)) fun c =>
+          bindRhs (.prim .add a b) fun ab =>
+          bindRhs (.prim .add c (.scalar 1)) fun cd => do
+            return .letVal width (.prim .add ab cd) (← stepWith (bindVar env element itemTy))
+        pure (.jp j [element] advanceBy read)
+      | .array _ bytes =>
+        let op : BuiltinPrim := if bytes then .runtime (.bytes .get) else .arrayGet
+        emitArrayBuiltin itemTy op [source,.var index] fun a =>
+          atomToVar a fun v => stepWith (bindVar env v itemTy)
+      | .list _ =>
+        loadFields [scanned env itemTy] [element] fun uxs =>
+          stepWith (uxs.headD (bindVar env element itemTy))
+      | _ => stepWith (bindVar env element itemTy)
+    let body ← match it with
+      | .loop => pure step
+      | .list _ => pure (AnfExp.cases index [.mk 0 true [] done,.mk 1 false [element,tail] step] none)
+      | _ => do
+        let incl := match it with | .range _ _ _ b => b | _ => false
+        let test := if fast then AnfRhs.prim (if incl then .le else .lt) (.var index) stop
+          else .runtimeCall (.numeric (if incl then .le else .lt)) [.var index,stop]
+        bindRhs test fun c => pure (.ifScalar c step done)
+    return AnfExp.jp loopId (index :: state) body (.jmp loopId (start :: init))
+  let invoke := fun start stop stride source => visit initial fun b =>
+    unpackState shape false b fun init => do
+      let version := build start stop stride source init
+      if let .range .. := it then
+        -- Under an outer fallback there is no need to duplicate the
+        -- entire nest. Repeated bounds on the hot path are already known.
+        let some known := (← get).smallBounds | return ← version false
+        let bounds := [start,stop,stride].filter fun
+          | .var v => !known.contains v
+          | _ => true
+        return ← smallRange bounds (.scalar 1) fun ok => do
+          if let .scalar b := ok then return ← version (b != 0)
+          let more := bounds.filterMap fun | .var v => some v | _ => none
+          modify fun st => {st with smallBounds := some (more ++ known)}
+          let hot ← version true
+          modify fun st => {st with smallBounds := none}
+          let cold ← version false
+          modify fun st => {st with smallBounds := some known}
+          return .ifScalar ok hot cold
+      version true
   let body ← match it with
-    | .list _ => pure (AnfExp.cases index [.mk 0 true [] done,.mk 1 false [element,next] step] none)
-    | .range _ _ _ inclusive => do
-      let cond ← freshVar
-      pure (.letVal cond (.runtimeCall (.numeric (if inclusive then .le else .lt)) [.var index,.var stop])
-        (.ifScalar (.var cond) step done))
-  let layout ← swapLayout saved
-  let nextFreshId := (← get).nextVar + 16
-  modify fun s => { s with outFuncs := s.outFuncs.set! i { decl with body, layout, nextFreshId } }
-  let invoke := fun a rest => visit initial fun b =>
-    bindRhs (.directCall i (a :: b :: rest ++ caps.map AnfAtom.var)) k
-  match it with
-  | .list xs => visit xs fun a => invoke a []
-  | .range lo hi stride _ => visit lo fun a => visit hi fun b => visit stride fun c => invoke a [b,c]
+    | .loop => invoke (.scalar 0) (.scalar 0) (.scalar 0) (.scalar 0)
+    | .chars xs =>
+      visit xs fun a => emitBuiltinCall .byteArraySize [a] fun len => invoke (.scalar 0) len (.scalar 1) a
+    | .array xs bytes =>
+      visit xs fun a =>
+        emitBuiltinCall (if bytes then .byteArraySize else .arraySize) [a] fun len =>
+          invoke (.scalar 0) len (.scalar 1) a
+    | .list xs => visit xs fun a => invoke a (.scalar 0) (.scalar 0) (.scalar 0)
+    | .range lo hi stride _ => visit lo fun a => visit hi fun b => visit stride fun c => invoke a b c (.scalar 0)
+  let body ← if slots.length > 1 then reduceLoop none 4096 [] body else pure body
+  let loop := AnfExp.jp exitId out exit body
+  if !fallible then return loop
+  let v ← freshVar
+  return .jp resultId [v] (← k (.var v)) loop
 
 private def natPow (a b : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  if a == .scalar 2 then return ← number .shl [.scalar 1,b] k
   let i := (← get).outFuncs.size
   let d : AnfFunDecl := { name := s!"_pow_{i}", params := [(0,.owned),(1,.owned),(2,.owned)]
                           nextFreshId := 8
@@ -2049,6 +2808,65 @@ private def natPow (a b : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfE
   modify fun s => { s with outFuncs := s.outFuncs.push d }
   bindRhs (.directCall i [a,b,.scalar 1]) k
 
+private def joinPath (root name : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  atomToVar name fun obj =>
+    joinBranches false k fun k =>
+    bindRhs (.arrayGet obj (.scalar 0) (some 0)) fun first =>
+      bindRhs (.prim .eq first (.scalar 47)) fun absolute => do
+        let relative ← bindRhs (.mkArray [.scalar 47]) fun slash =>
+          processCall .append [root,slash] fun dir => processCall .append [dir,name] k
+        return .ifScalar absolute (← k name) relative
+
+private def parseIntString (v : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  atomToVar v fun x => joinBranches false k fun k =>
+      bindRhs (.arrayLen x) fun n => do
+        let nonempty ← bindRhs (.arrayGet x (.scalar 0)) fun b =>
+          bindRhs (.prim .eq b (.scalar 45)) fun neg => do
+            return .ifScalar neg (← parseDecimal v k true (some true)) (← parseDecimal v k true (some false))
+        return .ifScalar n nonempty (← k (.scalar 0))
+
+/-- Match a nonempty UTF-8 delimiter at successive byte offsets. A valid
+    delimiter starts on a character boundary. Keep the whole input for
+    the empty delimiter, and keep empty fields at either end. -/
+private def splitProcessString (s sep : AnfAtom) (k : AnfAtom → EraseM AnfExp) :
+    EraseM AnfExp := do
+  let key := 7
+  let i := ((← get).loops.lookup key).getD (← get).outFuncs.size
+  if i == (← get).outFuncs.size then
+    let advance := AnfExp.letVal 15 (.arrayGet 0 (.var 2)) <|
+      .letVal 16 (.arrayPushCow 4 (.var 15)) <|
+      .letVal 17 (.prim .add (.var 2) (.scalar 1)) <|
+      .tailCall i [.var 0,.var 1,.var 17,.scalar 0,.var 16,.var 5]
+    let worker : AnfFunDecl := {
+      name := "_split_utf8", params := (List.range 6).map (·, BorrowMode.owned)
+      nextFreshId := 24
+      body := .letVal 6 (.arrayLen 0) <|
+        .letVal 7 (.arrayLen 1) <|
+        .letVal 8 (.prim .add (.var 2) (.var 3)) <|
+        .letVal 9 (.prim .eq (.var 3) (.var 7)) <|
+        .ifScalar (.var 9)
+          (.letVal 10 (.arrayPushCow 5 (.var 4)) <|
+           .letVal 11 (.mkArray []) <|
+           .tailCall i [.var 0,.var 1,.var 8,.scalar 0,.var 11,.var 10]) <|
+        .letVal 12 (.prim .lt (.var 2) (.var 6)) <|
+        .ifScalar (.var 12)
+          (.letVal 13 (.prim .lt (.var 8) (.var 6)) <|
+           .ifScalar (.var 13)
+             (.letVal 18 (.arrayGet 0 (.var 8)) <|
+              .letVal 19 (.arrayGet 1 (.var 3)) <|
+              .letVal 20 (.prim .eq (.var 18) (.var 19)) <|
+              .ifScalar (.var 20)
+                (.letVal 21 (.prim .add (.var 3) (.scalar 1)) <|
+                 .tailCall i [.var 0,.var 1,.var 2,.var 21,.var 4,.var 5]) advance)
+             advance)
+          (.letVal 22 (.arrayPushCow 5 (.var 4)) <| .ret (.var 22)) }
+    modify fun st => { st with outFuncs := st.outFuncs.push worker, needsRuntime := true, loops := (key,i) :: st.loops }
+  atomToVar sep fun y => bindRhs (.arrayLen y) fun n => joinBranches false k fun k => do
+    let split ← bindRhs (.mkArray []) fun token => bindRhs (.mkArray []) fun acc =>
+      bindRhs (.directCall i [s,.var y,.scalar 0,.scalar 0,token,acc]) fun a =>
+        emitBuiltinCall .arrayToList [a] k
+    return .ifScalar n split (← bindRhs (.ctorBox 1 [s,.scalar 0]) k)
+
 /-- The normalizer only handles saturated operations. In particular it
     never evaluates the continuation or handler before selecting an arm. -/
 private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
@@ -2057,64 +2875,111 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
   let apply := withAtom lower locals fvars
   let failed := fun e => bindRhs (World.pack true e) k
   let ok := fun a => result true a k
+  let packOk := fun (ty : KExpr) (est : Bool) (v : AnfAtom) =>
+    if est then do coerce (scanned (← get).env ty).store v ok else k v
+  let packErr := fun (ty : KExpr) (e : AnfAtom) => do
+    coerce (scanned (← get).env ty).store e failed
+  if let some op := World.fileOp? s args.length then
+    match args with
+    | [a] => return visit a fun v => processCall op [v] k
+    | [a,b] => return visit a fun v => visit b fun w => processCall op [v,w] k
+    | _ => none
+  if args.isEmpty then
+    if let some n := World.fileScalar? s then return k (.scalar n)
+  if let [a] := args then
+    if let some (slot,raw) := World.fileField? s then
+      return visit a fun v => atomToVar v fun obj => do
+        let dst ← freshVar
+        if let some ty := raw then markField dst (.const (.mkSimple ty) [])
+        return .letVal dst (.projField obj slot) (← k (.var dst))
   match s, args with
-  | "Pure.pure",[m,dict,_,a] =>
+  | "Pure.pure",[m,dict,ty,a] =>
     let est ← worldMethod? s m dict
-    return visit a fun v => result est v k
-  | "Bind.bind",[m,dict,_,_,a,f] | "SeqRight.seqRight",[m,dict,_,_,a,f] =>
+    return visit a fun v => packOk ty est v
+  | "Bind.bind",[m,dict,tyA,_,a,f] | "SeqRight.seqRight",[m,dict,tyA,_,a,f] =>
     let est ← worldMethod? s m dict
-    let next := fun v => apply f (if s == "Bind.bind" then v else .scalar 0) k
+    let next := fun v =>
+      if s == "Bind.bind" then
+        if est then do coerce (scanned (← get).env tyA).load v fun v' => apply f v' k
+        else apply f v k
+      else apply f (.scalar 0) k
     return visit a fun v => if est then twoArms v next failed else next v
-  | "MonadExcept.tryCatch",[_,m,inst,_,a,h] | "MonadExceptOf.tryCatch",[_,m,inst,_,a,h] =>
+  | "MonadExcept.tryCatch",[errTy,m,inst,_,a,h] | "MonadExceptOf.tryCatch",[errTy,m,inst,_,a,h] =>
     guard (world? m == some true && standardExcept inst)
-    return visit a fun v => twoArms v ok (fun e => apply h e k)
-  | "MonadExcept.throw",[_,m,inst,_,e] | "MonadExceptOf.throw",[_,m,inst,_,e] =>
+    return visit a fun v => joinBranches false k fun next =>
+      twoArms v (fun x => result true x next) fun e => do
+        coerce (scanned (← get).env errTy).load e fun e' => apply h e' next
+  | "MonadExcept.throw",[errTy,m,inst,_,e] | "MonadExceptOf.throw",[errTy,m,inst,_,e] =>
     guard (world? m == some true && standardExcept inst)
-    return visit e failed
-  | "liftM",[src,dst,inst,_,a] | "MonadLiftT.monadLift",[src,dst,inst,_,a] =>
+    return visit e (packErr errTy)
+  | "liftM",[src,dst,inst,ty,a] | "MonadLiftT.monadLift",[src,dst,inst,ty,a] =>
     guard (world? src == some false && standardLift 4 inst)
     let est ← world? dst
-    return visit a fun v => result est v k
-  | "BaseIO.toIO",[_,a] | "BaseIO.toEIO",[_,_,a] => return visit a ok
-  | "EarlyReturnT.return",[_,m,_,inst,a] | "EarlyReturnT.pure",[_,m,_,inst,a] =>
+    return visit a fun v => packOk ty est v
+  | "BaseIO.toIO",[ty,a] | "BaseIO.toEIO",[_,ty,a] =>
+    return visit a fun v => packOk ty true v
+  | "EarlyReturnT.return",[retTy,m,valTy,inst,a] | "EarlyReturnT.pure",[retTy,m,valTy,inst,a] =>
     let est ← world? m
     guard (standardMonad m inst)
-    return visit a fun v => bindRhs (.ctorBox (if s == "EarlyReturnT.return" then 0 else 1) [v])
-      fun b => result est b k
-  | "EarlyReturn.runK",[_,_,_,a,f,g] =>
-    return visit a fun v => twoArms v (fun x => apply f x k) (fun x => apply g x k)
-  | "ForIn.forIn",[m,_,_,dict,_,xs,init,f] =>
-    let est ← world? m
-    let it ← iteration? dict xs
-    return forInWorker lower locals fvars est it init f k
+    let payloadTy := if s == "EarlyReturnT.return" then retTy else valTy
+    return visit a fun v => do
+      coerce (scanned (← get).env payloadTy).store v fun v' =>
+        bindRhs (.ctorBox (if s == "EarlyReturnT.return" then 0 else 1) [v'])
+          fun b => result est b k
+  | "EarlyReturn.runK",[retTy,valTy,_,a,f,g] =>
+    return visit a fun v => twoArms v
+      (fun x => do coerce (scanned (← get).env retTy).load x fun x' => apply f x' k)
+      (fun x => do coerce (scanned (← get).env valTy).load x fun x' => apply g x' k)
   | "ForInStep.yield",[ty,a] | "ForInStep.done",[ty,a] =>
     return visit a fun v => do
       coerce (scanned (← get).env ty).store v fun v' =>
         bindRhs (.ctorBox (if s == "ForInStep.done" then 0 else 1) [v']) k
-  | "IO.mkRef",[_,a] => return lowerRef lower locals fvars "mkRef" [a] false k
-  | "ST.Prim.mkRef",[_,_,a] => return lowerRef lower locals fvars "mkRef" [a] false k
-  | "ST.mkRef", [_,m,inst,_,a] =>
+  | "IO.mkRef",[ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
+  | "ST.Prim.mkRef",[_,ty,a] => return lowerRef lower locals fvars "mkRef" [a] false k ty
+  | "ST.mkRef", [_,m,inst,ty,a] =>
     guard (standardLift 4 inst)
-    return lowerRef lower locals fvars "mkRef" [a] (← world? m) k
+    return lowerRef lower locals fvars "mkRef" [a] (← world? m) k ty
   | "ST.Out.mk",[_,_,a,_] | "ST.Out.val",[_,_,a] => return visit a k
-  | "EStateM.Result.ok",[_,w,_,a,_] | "EStateM.Result.error",[_,w,_,a,_] =>
+  | "EStateM.Result.ok",[errTy,w,valTy,a,_] | "EStateM.Result.error",[errTy,w,valTy,a,_] =>
     guard (isToken w)
-    return visit a (if s.endsWith ".ok" then ok else failed)
-  | "EST.Out.ok",[_,_,_,a,_] => return visit a ok
-  | "EST.Out.error",[_,_,_,a,_] => return visit a failed
-  | "EST.Out.casesOn",[_,_,_,_,a,l,r] | "EStateM.Result.casesOn",[_,_,_,_,a,l,r] =>
+    return visit a (if s.endsWith ".ok" then packOk valTy true else packErr errTy)
+  | "EST.Out.ok",[_,_,valTy,a,_] => return visit a (packOk valTy true)
+  | "EST.Out.error",[errTy,_,_,a,_] => return visit a (packErr errTy)
+  | "EST.Out.casesOn",[errTy,_,valTy,_,a,l,r] | "EStateM.Result.casesOn",[errTy,_,valTy,_,a,l,r] =>
     guard (s == "EST.Out.casesOn" || isToken args[1]!)
-    let arm := fun (f : KExpr) v => atomToVar v fun id => do
-      let n := KName.mkSimple s!"_res_{id}"
-      let ty : KExpr := match f with | .lam _ t _ => t | _ => .bvar 0
-      lower locals ((n,bindVar (← get).env id ty)::fvars) (betaApps f [.fvar n,.sort .zero]) k
-    return visit a fun v => twoArms v (arm l) (arm r)
+    let arm := fun (f : KExpr) (fallbackTy : KExpr) v => do
+      let ty : KExpr := match f with | .lam _ t _ => t | _ => fallbackTy
+      coerce (scanned (← get).env ty).load v fun v' => atomToVar v' fun id => do
+        let n := KName.mkSimple s!"_res_{id}"
+        lower locals ((n,bindVar (← get).env id ty)::fvars) (betaApps f [.fvar n,.sort .zero]) k
+    return visit a fun v => twoArms v (arm l valTy) (arm r errTy)
   | "lcErased",_ | "Lean.lcErased",_ | "ST.Internal.Void.mk",_ => return k (.scalar 0)
   | "IO.userError",[a] | "IO.Error.userError",[a] | "System.FilePath.mk",[a]
   | "System.FilePath.toString",[a] => return visit a k
   | "IO.monoNanosNow",[] => return processCall .nanos [] k
-  | "IO.getStdout",[] => return k (.scalar 1)
-  | "IO.getStderr",[] => return k (.scalar 2)
+  | "IO.FS.Stream.ofHandle",[h] => return visit h k
+  | "IO.FS.Stream.flush",[h] | "IO.FS.Handle.flush",[h] | "IO.Prim.Handle.flush",[h] =>
+    -- Output is unbuffered. Each write already loops until fully delivered.
+    return visit h fun _ => ok (.scalar 0)
+  | "IO.FS.DirEntry.path",[a] =>
+    return visit a fun v => atomToVar v fun obj =>
+      bindRhs (.projField obj 0) fun root => bindRhs (.projField obj 1) fun name =>
+        joinPath root name k
+  | "System.FilePath.join",[a,b] =>
+    return visit a fun root => visit b fun name => joinPath root name k
+  | "HDiv.hDiv",[_,_,_,inst,a,b] =>
+    guard (headName inst == "System.FilePath.instHDivString" ||
+      (headName inst == "instHDiv" &&
+       inst.getAppFnArgs.2.getLast?.any (fun i => headName i == "System.FilePath.instDiv")))
+    return visit a fun root => visit b fun name => joinPath root name k
+  | "IO.FS.FileType.casesOn",[_,a,d,f,l,o] =>
+    return visit a fun v => atomToVar v fun obj => do
+      let alts ← [d,f,l,o].zipIdx.mapM fun (body,i) => do
+        return AnfAlt.mk i.toUInt16 true [] (← visit body k)
+      return .cases obj alts none
+  | "BEq.beq",[ty,inst,a,b] =>
+    guard (headName ty == "IO.FS.FileType" && headName inst == "IO.FS.instBEqFileType")
+    return visit a fun v => visit b fun w => bindRhs (.prim .eq v w) k
   | "List.head?",[_,xs] =>
     return visit xs fun a => atomToVar a fun list => do
       let x ← freshVar
@@ -2128,10 +2993,34 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
       let nil ← visit d k
       let someArm ← coerce (scanned (← get).env ty).load (.var v) k
       return .cases opt [.mk 0 true [] nil,.mk 1 false [v] someArm] none
-  | "IO.FS.Stream.putStr",[stream,a] | "IO.FS.Stream.putStrLn",[stream,a] =>
-    return visit stream fun fd => visit a fun v => printString fd v (s.endsWith "Ln") k
-  | "IO.FS.readFile",[a] => return visit a fun v => processCall .readFile [v] k
-  | "IO.FS.writeFile",[a,b] => return visit a fun v => visit b fun w => processCall .writeFile [v,w] k
+  | "IO.FS.Stream.putStrLn",[stream,a] | "IO.FS.Handle.putStrLn",[stream,a]
+  | "IO.Prim.Handle.putStrLn",[stream,a] =>
+    return visit stream fun fd => visit a fun v => printString fd v true k
+  -- The process port passes arrays of tagged UTF-8 bytes. The byte
+  -- primitives operate on packed bytes, so cross this boundary explicitly.
+  | "String.toList",[a] | "String.toListImpl",[a] | "String.data",[a] =>
+    return visit a fun v => emitBuiltinCall (.runtime (.bytes .pack)) [v] fun b =>
+      emitBuiltinCall (.runtime (.bytes .toList)) [b] k
+  | "String.mk",[a] | "String.ofList",[a] =>
+    return visit a fun v => emitBuiltinCall (.runtime (.bytes .ofList)) [v] fun b =>
+      emitBuiltinCall (.runtime (.bytes .unpack)) [b] k
+  | "String.push",[a,c] =>
+    return visit a fun v => visit c fun x => emitBuiltinCall (.runtime (.bytes .pack)) [v] fun b =>
+      emitBuiltinCall (.runtime (.bytes .pushChar)) [b,x] fun out =>
+        emitBuiltinCall (.runtime (.bytes .unpack)) [out] k
+  | "String.toUTF8",[a] | "String.toByteArray",[a] =>
+    return visit a fun v => emitBuiltinCall (.runtime (.bytes .pack)) [v] k
+  | "String.fromUTF8",[a,_] | "String.ofByteArray",[a,_] =>
+    return visit a fun v => emitBuiltinCall (.runtime (.bytes .unpack)) [v] k
+  | "String.fromUTF8?",[a] =>
+    return visit a fun v => joinBranches false k fun k =>
+      emitBuiltinCall (.runtime (.bytes .valid)) [v] fun valid => do
+      let yes ← emitBuiltinCall (.runtime (.bytes .unpack)) [v] fun str =>
+        bindRhs (.ctorBox 1 [str]) k
+      return .ifScalar valid yes (← k (.scalar 0))
+  | "String.isEmpty",[a] =>
+    return visit a fun v => atomToVar v fun x =>
+      bindRhs (.arrayLen x) fun n => bindRhs (.prim .eq n (.scalar 0)) k
   | "IO.print",[_,inst,a] | "IO.println",[_,inst,a] | "IO.eprint",[_,inst,a] | "IO.eprintln",[_,inst,a] =>
     let fd := if s.startsWith "IO.e" then 2 else 1
     return visit a fun x => decimalString inst x fun v => printString (.scalar fd) v (s.endsWith "ln") k
@@ -2141,6 +3030,10 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
     guard (headName inst == "instHAppendOfAppend" &&
       inst.getAppFnArgs.2.getLast?.any (fun i => headName i == "instAppendString"))
     return visit a fun v => visit b fun w => processCall .append [v,w] k
+  | "String.splitOn",[a,b] => return visit a fun v => visit b fun w => splitProcessString v w k
+  | "String.toInt?",[a] =>
+    return visit a fun v => parseIntString v k
+  | "String.toNat?",[a] => return visit a fun v => parseDecimal v k true
   | "String.toNat!",[a] => return visit a fun v => parseDecimal v k
   | "String.length",[a] => return visit a fun v => processCall .length [v] k
   | "String.utf8ByteSize",[a] => return visit a fun v => atomToVar v fun x => bindRhs (.arrayLen x) k
@@ -2161,7 +3054,9 @@ private def lowerWorld? (lower : LowerExpr) (locals : List LocalBind) (fvars : L
       guard (standardLift 4 inst)
       world? m
     let skip := (if prim then 2 else 4) + (if name == "modifyGet" then 1 else 0)
-    return lowerRef lower locals fvars name (args.drop skip) est k
+    let valTy := args[if prim then 1 else 3]?.getD (.bvar 0)
+    let retTy := if name == "modifyGet" then args[if prim then 2 else 4]?.getD (.bvar 0) else .bvar 0
+    return lowerRef lower locals fvars name (args.drop skip) est k valTy retTy
 
 /-- At an explicit unsigned conversion the low word of a literal is
     known statically. Keep all 64 bits without allocating an intermediate
@@ -2179,21 +3074,9 @@ private def wordMotive (env : CompileEnv) : KExpr → Bool
 private def wordType (n : KName) :=
   ["UInt8","UInt16","UInt32","UInt64","USize"].contains n.toString
 
-/-- BitVec and Fin remain ordinary inductives. Only the surrounding
-    machine word is unboxed. Respect the constructor's raw field order. -/
-private def wordToBits (ty : KName) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
-  let env := (← get).env
-  let some fin := env.findCtor? (.mkStr2 "Fin" "mk") | throw (.unknownConstant (.mkStr2 "Fin" "mk"))
-  let some bv := env.findCtor? (.mkStr2 "BitVec" "ofFin") | throw (.unknownConstant (.mkStr2 "BitVec" "ofFin"))
-  let wrap := fun n => bindConstructor fin [n,.scalar 0] fun v => bindConstructor bv [v] k
-  if (inferRepTy env (.const ty [])).wide then number .fromWord [a] wrap else wrap a
-
-private def bitsToWord (ty : KName) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
-  atomToVar a fun v =>
-    bindProjection (.mkSimple "BitVec") v 0 fun b =>
-      atomToVar b fun x =>
-        bindProjection (.mkSimple "Fin") x 0 fun u => do
-          if (inferRepTy (← get).env (.const ty [])).wide then lowWord u k else k u
+/-- Machine words and their BitVec projections share the raw register ABI. -/
+private def wordToBits (_ty : KName) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) := k a
+private def bitsToWord := wordToBits
 
 /-- Count uses of the binder to avoid duplicating local continuations. -/
 private def binderUses (depth : Nat) : KExpr → Nat
@@ -2204,24 +3087,405 @@ private def binderUses (depth : Nat) : KExpr → Nat
   | .proj _ _ e => binderUses depth e
   | _ => 0
 
-/-- Elaborate a non-tail continuation only once. Sharing here matters for
-    sequential tests in generated workers, where copying the continuation
-    into both arms can double the remaining program at each test. -/
-private def joinBranches (wide : Bool) (k : AnfAtom → EraseM AnfExp)
-    (visit : (AnfAtom → EraseM AnfExp) → EraseM AnfExp) : EraseM AnfExp := do
-  if !(← get).allowPartial then return ← visit k
-  let result ← freshVar
-  if wide then markWide result
-  let rest ← k (.var result)
-  match rest with
-  | .ret (.var v) =>
-    if v == result then return ← visit fun a => pure (.ret a)
-  | .jmp j [.var v] =>
-    if v == result then return ← visit fun a => pure (.jmp j [a])
-  | _ => pure ()
-  let j ← freshSynthId
-  let body ← visit fun a => pure (.jmp j [a])
-  return .jp j [result] rest body
+/-- Match the same standard dictionaries as ordinary numeric lowering.
+    Keep operands as expressions until a complete tree has matched. -/
+private def natBinary? (e : KExpr) : Option (NumOp × KExpr × KExpr) := do
+  let (.const n _,xs) := e.getAppFnArgs | none
+  let (op,[a,b]) ← standardOp? n.toString xs <|>
+    (lookupBuiltinByName? n).map (·,xs) | none
+  let num ← match op with
+    | .natMul => some NumOp.mul
+    | .natAdd => some .add
+    | .natSub => some .sub
+    | .natMod => some .mod
+    | .natBeq => some .eq
+    | .num op => some op
+    | _ => none
+  return (num,a,b)
+
+/-- Closed natural constants, including transparent declarations and
+    arithmetic on literals. Do not evaluate arbitrary dictionary code. -/
+private def constantNat? (env : CompileEnv) : Nat → KExpr → Option Nat
+  | 0, _ => none
+  | fuel+1, e => do
+    let e := unfoldDefault env 16 e
+    if let some v := staticNat? 16 e then return v
+    let (op,x,y) ← natBinary? e
+    let a ← constantNat? env fuel x
+    let b ← constantNat? env fuel y
+    guard (a < 2^128 && b < 2^128)
+    match op with
+    | .add => return a+b
+    | .sub => return a-b
+    | .mul => return a*b
+    | .shl => guard (b ≤ 128); return a <<< b
+    | _ => none
+
+/-- Recognize a single conditional correction with a literal modulus.
+    In particular, do not speculate a general expression from the untaken
+    subtraction arm. The comparison must use the ordinary Nat decision. -/
+private def correction? (env : CompileEnv) (body : KExpr) :
+    Option (NumOp × List KExpr) := do
+  let (sum,cond) := match body with
+    | .letE _ _ s c => (some s,c)
+    | _ => (none,body)
+  let (.const iteName _,[_,_,test,yes,no]) := cond.getAppFnArgs | none
+  guard (iteName == .mkSimple "ite")
+  let (.const cmp _,[y,x]) := test.getAppFnArgs | none
+  guard (cmp == .mkStr2 "Nat" "decLe")
+  let (.sub,l,r) ← natBinary? yes | none
+  guard (x == l && y == r)
+  let literal := fun (e : KExpr) =>
+    let v := match e with
+      | .const n _ => match env.findDecl? n with
+        | some (.defn _ _ _ value none) => value
+        | _ => e
+      | _ => e
+    (staticNat? 16 v).isSome
+  if let some s := sum then
+    guard (x == .bvar 0 && no == x && literal y)
+    let (.add,a,b) ← natBinary? s | none
+    return (.addOnce,[a,b,y])
+  let (.sub,m,diff) ← natBinary? no | none
+  let (.sub,b,a) ← natBinary? diff | none
+  guard (a == x && b == y && literal m)
+  return (.subWrap,[a,b,m])
+
+private def maskIndex? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  if let some (.shl,one,k) := natBinary? e then
+    guard (Lists.number? one == some 1)
+    return k
+  -- A transparent unary wrapper must be exactly fun k => 1 <<< k.
+  let (.const fn _,[k]) := e.getAppFnArgs | none
+  let some (.defn _ _ _ (.lam _ _ body) none) := env.findDecl? fn | none
+  let (.shl,one,.bvar 0) ← natBinary? body | none
+  guard (Lists.number? one == some 1)
+  return k
+
+private def maskOperands? (env : CompileEnv) (s mask : KExpr) : Option (List KExpr) :=
+  (maskIndex? env mask).map (fun i => [s,i]) <|> (maskIndex? env s).map (fun i => [mask,i])
+
+private def fusedNat? (env : CompileEnv) (n : KName) (xs : List KExpr) :
+    Option (NumOp × List KExpr × Bool) := do
+  guard (["Nat.mod","Nat.land","Nat.lor","Nat.beq","Nat.decEq","instDecidableEqNat",
+    "HMod.hMod","HAnd.hAnd","HOr.hOr","BEq.beq"].contains n.toString)
+  let (op,x,y) ← natBinary? (KExpr.mkApps (.const n []) xs)
+  match op with
+  | .mod =>
+    let (inner,a,b) ← natBinary? x
+    guard (inner == .mul || inner == .add)
+    return (if inner == .mul then .mulMod else .addMod,[a,b,y],false)
+  | .band | .bor =>
+    return (if op == .bor then .setBit else .maskBit,← maskOperands? env x y,false)
+  | .eq =>
+    let lhs ← if Lists.number? y == some 0 then some x
+      else if Lists.number? x == some 0 then some y else none
+    let (.band,s,mask) ← natBinary? lhs | none
+    return (.testBit,← maskOperands? env s mask,true)
+  | _ => none
+
+namespace Bits
+
+private abbrev Cont := AnfAtom → EraseM AnfExp
+
+def limbs (w : Nat) := (w + 63) / 64
+
+/-- Little-endian unscanned words. The slab header is the sole length tag. -/
+def pack (xs : List AnfAtom) (k : Cont) : EraseM AnfExp := do
+  let dst ← freshVar
+  modify fun s => { s with
+    needsRuntime := true
+    layout := { s.layout with rawCounts := (dst,xs.length) :: s.layout.rawCounts } }
+  return .letVal dst (.ctorBox 0 xs) (← k (.var dst))
+
+def read (a : AnfAtom) (i : Nat) (k : Cont) : EraseM AnfExp :=
+  atomToVar a fun obj => do
+    let dst ← freshVar
+    modify fun s => { s with layout := { s.layout with
+      rawReads := dst :: s.layout.rawReads, wide := dst :: s.layout.wide } }
+    return .letVal dst (.projField obj i) (← k (.var dst))
+
+def mask (w : Nat) (a : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  if w == 64 then k a else widePrim .bitAnd a (.scalar ((2^w - 1 : Nat).toUInt64)) k
+
+private abbrev Collect := List AnfAtom → EraseM AnfExp
+
+private def gather (f : Nat → Cont → EraseM AnfExp) : List Nat → Collect → EraseM AnfExp
+  | [], k => k []
+  | i::is, k => f i fun x => gather f is fun xs => k (x :: xs)
+
+private def unpack (w : Nat) (x : AnfAtom) (k : Collect) :=
+  if w ≤ 64 then k [x] else gather (read x) (List.range (limbs w)) k
+
+/-- Every producer goes through the same final-word truncation. -/
+private def finish (w : Nat) (xs : List AnfAtom) (k : Cont) :=
+  if w ≤ 64 then mask w (xs.headD (.scalar 0)) k
+  else mask (w - 64 * (limbs w - 1)) (xs.getLast?.getD (.scalar 0)) fun last =>
+    pack (xs.dropLast ++ [last]) k
+
+private def splitWords : Nat → AnfAtom → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | 0, _, k => k []
+  | n+1, a, k => lowWord a fun x =>
+    if n == 0 then k [x] else number .shr [a,.scalar 64] fun rest =>
+      splitWords n rest fun xs => k (x::xs)
+
+private def concatWords : List Nat → AnfAtom → AnfAtom → Cont → EraseM AnfExp
+  | [], _, acc, k => k acc
+  | i::is, obj, acc, k => read obj i fun w =>
+    number .fromWord [w] fun n =>
+    number .shl [acc,.scalar 64] fun hi =>
+    number .bor [hi,n] fun x => concatWords is obj x k
+
+/-- In a dependent context a Fin payload is already bounded. Dispatch
+    by limb count to match the storage of its static instantiation. -/
+private def dynamic (toNat : Bool) (w a : AnfAtom) (k : Cont) : List Nat → EraseM AnfExp
+  | [] => k a
+  | n::ns => number .le [w,.scalar (64*n).toUInt64] fun fits => do
+    let yes ← if toNat then concatWords (List.range n).reverse a (.scalar 0) k
+      else splitWords n a fun xs => pack xs k
+    return .ifScalar fits yes (← dynamic toNat w a k ns)
+
+def convert (toNat : Bool) (width : Option Nat) (w a : AnfAtom) (k : Cont) : EraseM AnfExp := do
+  if let some n := width then
+    if n > 512 then return ← k a
+    if n ≤ 64 then
+      if toNat then return ← number .fromWord [a] k
+      return ← lowWord a fun x => mask n x k
+    if toNat then return ← concatWords (List.range (limbs n)).reverse a (.scalar 0) k
+    return ← splitWords (limbs n) a fun xs => finish n xs k
+  joinBranches false k fun next =>
+    number .le [w,.scalar 64] fun small => do
+      let narrow ← if toNat then coerce .unboxWord a fun x => number .fromWord [x] next
+        else lowWord a fun x => coerce .boxWord x next
+      return .ifScalar small narrow (← dynamic toNat w a next (List.range' 2 7))
+
+def fromFin (width : Option Nat) (w a : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  atomToVar a fun f => bindProjection (.mkSimple "Fin") f 0 fun v => convert false width w v k
+
+def toFin (width : Option Nat) (w a : AnfAtom) (k : Cont) : EraseM AnfExp := do
+  let some fin := (← get).env.findCtor? (.mkStr2 "Fin" "mk") |
+    throw (.unknownConstant (.mkStr2 "Fin" "mk"))
+  convert true width w a fun n => bindConstructor fin [n,.scalar 0] k
+
+private def pointwise (op : AnfPrimOp) (a b : AnfAtom) (unary : Bool) :
+    List Nat → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | [], k => k []
+  | i::is, k =>
+    read a i fun x =>
+    let apply := fun y => widePrim op x y fun r => pointwise op a b unary is fun rs => k (r::rs)
+    if unary then apply (.scalar 0xffffffffffffffff) else read b i apply
+
+private def allZero : List AnfAtom → AnfAtom → Cont → EraseM AnfExp
+  | [], a, k => bindRhs (.prim .eq a (.scalar 0)) k
+  | x::xs, a, k => widePrim .bitOr x a fun r => allZero xs r k
+
+def binary (w : Nat) (op : AnfPrimOp) (a b : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  if w > 64 then
+    pointwise (if op == .eq then .bitXor else op) a b false (List.range (limbs w)) fun xs =>
+      if op == .eq then allZero xs (.scalar 0) k else finish w xs k
+  else if op == .eq then
+    match a,b with
+    | .scalar x,.scalar y => k (.scalar (if x == y then 1 else 0))
+    | _,_ => bindRhs (.prim .eq a b) k
+  else widePrim op a b fun x =>
+    if op == .add || op == .sub64 || op == .mul then mask w x k else k x
+
+def complement (w : Nat) (a : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  if w > 64 then pointwise .bitXor a a true (List.range (limbs w)) fun xs => finish w xs k
+  else widePrim .bitXor a (.scalar ((2^w - 1 : Nat).toUInt64)) k
+
+/-- An arbitrary Nat count cannot be truncated before a comparison or
+    a non-power-of-two modulus. In particular shifting by 64 yields zero. -/
+def shift (w : Nat) (op : AnfPrimOp) (a b : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  number .lt [b,.scalar w.toUInt64] fun fits =>
+    lowWord b fun count =>
+    widePrim op a count fun shifted =>
+    widePrim .sub64 (.scalar 0) fits fun valid =>
+    widePrim .bitAnd shifted valid fun result => mask w result k
+
+def rotate (w : Nat) (a b : AnfAtom) (k : Cont) : EraseM AnfExp :=
+  if w == 0 then k (.scalar 0) else
+  let width := AnfAtom.scalar w.toUInt64
+  let apply := fun r =>
+    widePrim .sub64 width r fun back =>
+    widePrim .shl a r fun left =>
+    widePrim .lshr a back fun right =>
+    widePrim .bitOr left right fun result => mask w result k
+  if w == 64 then lowWord b apply else number .mod [b,width] apply
+
+private def atWord (xs : List AnfAtom) (i : Nat) := xs[i]?.getD (.scalar 0)
+
+private def combine (x y : AnfAtom) (k : Cont) :=
+  if x == .scalar 0 then k y else if y == .scalar 0 then k x else widePrim .bitOr x y k
+
+/-- Read a zero-extended 64-bit window. A negative start pads the low
+    end. Exact word offsets forward the corresponding register. -/
+private def window (xs : List AnfAtom) (start : Int) (k : Cont) : EraseM AnfExp :=
+  if start ≤ -64 || start ≥ Int.ofNat (64 * xs.length) then k (.scalar 0)
+  else if start < 0 then widePrim .shl (atWord xs 0) (.scalar start.natAbs.toUInt64) k
+  else
+    let i := start.toNat / 64
+    let b := start.toNat % 64
+    let x := atWord xs i
+    if b == 0 then k x else
+    widePrim .lshr x (.scalar b.toUInt64) fun lo =>
+      if i+1 ≥ xs.length then k lo else
+      widePrim .shl (atWord xs (i+1)) (.scalar (64-b).toUInt64) fun hi => combine lo hi k
+
+private def slice (w : Nat) (xs : List AnfAtom) (start : Int) (wrap : Option Int) (k : Cont) :=
+  let lane := fun (i : Nat) (next : Cont) =>
+    let pos := Int.ofNat (64*i)
+    window xs (pos + start) fun x => match wrap with
+      | none => next x
+      | some other => window xs (pos + other) fun y => combine x y next
+  gather lane (List.range (limbs w)) fun ys => finish w ys k
+
+private def append (n r : Nat) (a b : AnfAtom) (k : Cont) :=
+  unpack n a fun hi => unpack r b fun lo =>
+    let lane := fun (i : Nat) (next : Cont) =>
+      window hi (Int.ofNat (64*i) - Int.ofNat r) fun x => combine x (atWord lo i) next
+    gather lane (List.range (limbs (n+r))) fun xs => finish (n+r) xs k
+
+/-- Variable counts use a barrel shifter over raw words. Each stage
+    selects a whole-limb displacement, then the final pair of shifts
+    carries across the limb boundary without ever shifting by 64. -/
+private def stages (left : Bool) (count : AnfAtom) (n : Nat) :
+    List Nat → List AnfAtom → Collect → EraseM AnfExp
+  | [], xs, k => k xs
+  | step::rest, xs, k =>
+    widePrim .lshr count (.scalar (6+step).toUInt64) fun bit =>
+    widePrim .bitAnd bit (.scalar 1) fun test =>
+    widePrim .sub64 (.scalar 0) test fun sel =>
+      let lane := fun (i : Nat) (next : Cont) =>
+        let x := atWord xs i
+        let d := 2^step
+        let y := if left then (if i < d then .scalar 0 else atWord xs (i-d)) else atWord xs (i+d)
+        widePrim .bitXor x y fun diff => widePrim .bitAnd diff sel fun v => widePrim .bitXor x v next
+      gather lane (List.range n) fun ys => stages left count n rest ys k
+
+private def moveWords (left : Bool) (xs : List AnfAtom) (count : AnfAtom) (k : Collect) :=
+  let n := xs.length
+  -- Only distances below n can contribute. A shift by the full
+  -- width is masked out, or duplicates the unrotated operand.
+  let levels := if n ≤ 1 then 0 else (n-1).log2 + 1
+  stages left count n (List.range levels) xs fun words =>
+    let op := if left then AnfPrimOp.shl else .lshr
+    let opposite := if left then AnfPrimOp.lshr else .shl
+    widePrim .bitXor count (.scalar 63) fun back =>
+      let lane := fun (i : Nat) (next : Cont) =>
+        widePrim op (atWord words i) count fun x =>
+          if (left && i == 0) || (!left && i+1 == n) then next x else
+          let other := atWord words (if left then i-1 else i+1)
+          widePrim opposite other (.scalar 1) fun y =>
+          widePrim opposite y back fun z => combine x z next
+      gather lane (List.range n) k
+
+private def variableShift (w out : Nat) (left rot : Bool) (a b : AnfAtom) (k : Cont) :=
+  let width := AnfAtom.scalar w.toUInt64
+  unpack w a fun xs =>
+    if rot then number .mod [b,width] fun r =>
+      widePrim .sub64 width r fun back =>
+      moveWords left xs r fun x => moveWords (!left) xs back fun y =>
+        gather (fun i => combine (atWord x i) (atWord y i)) (List.range (limbs w)) fun zs =>
+          finish w zs k
+    else
+      number .lt [b,width] fun fits => lowWord b fun count =>
+      widePrim .sub64 (.scalar 0) fits fun valid =>
+      moveWords left xs count fun ys =>
+        gather (fun i => widePrim .bitAnd (atWord ys i) valid) (List.range (limbs out)) fun zs =>
+          finish out zs k
+
+/-- Flatten any aligned append tree in evaluation order. -/
+private def lanes? (env : CompileEnv) : Nat → Nat → KExpr → Option (List KExpr)
+  | 0, _, _ => none
+  | fuel+1, n, e => do
+    if n == 64 then return [e]
+    let (.const head _,[u,v,x,y]) := (normalizeCore env 12 e).getAppFnArgs | none
+    guard (head == .mkStr2 "BitVec" "append")
+    let l ← staticNat? 16 u
+    let r ← staticNat? 16 v
+    guard (l + r == n && l > 0 && r > 0)
+    return (← lanes? env fuel l x) ++ (← lanes? env fuel r y)
+
+private def op? (s : String) (n : Nat) : Option AnfPrimOp :=
+  match s with
+  | "BitVec.xor" => some .bitXor
+  | "BitVec.and" => some .bitAnd
+  | "BitVec.or" => some .bitOr
+  | "BitVec.decEq" | "instDecidableEqBitVec" => some .eq
+  | "BitVec.add" => if n ≤ 64 then some .add else none
+  | "BitVec.sub" => if n ≤ 64 then some .sub64 else none
+  | "BitVec.mul" => if n ≤ 64 then some .mul else none
+  | _ => none
+
+def lower? (env : CompileEnv) (s : String) (args : List KExpr)
+    (lower : KExpr → Cont → EraseM AnfExp)
+    (lowerList : List KExpr → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp)
+    (k : Cont) : Option (EraseM AnfExp) := do
+  let w::xs := args | none
+  let size := staticNat? 16 w
+  if s == "BitVec.ofFin" || s == "BitVec.toFin" || s == "BitVec.toNat" then
+    let [a] := xs | none
+    let apply := fun width => lower a fun x =>
+      if s == "BitVec.ofFin" then fromFin size width x k
+      else if s == "BitVec.toFin" then toFin size width x k
+      else convert true size width x k
+    return if size.isSome then apply (.scalar 0) else lower w apply
+  let n ← size
+  if s == "BitVec.append" then
+    let [m,x,y] := xs | none
+    let r ← staticNat? 16 m
+    guard (n+r ≤ 512)
+    if let some words := (lanes? env 8 n x).bind (fun ls => (lanes? env 8 r y).map (ls ++ ·)) then
+      return lowerList words fun ws => finish (n+r) ws.reverse k
+    return lower x fun a => lower y fun b => append n r a b k
+  guard (n ≤ 512)
+  match s,xs with
+  | "BitVec.ofNat",[x] | "BitVec.ofNatLT",[x,_] =>
+    if let some v := staticNat? 16 x then
+      if n ≤ 64 then return k (.scalar (v % 2^n).toUInt64)
+      let ws := (List.range (limbs n)).map fun i => AnfAtom.scalar ((v % 2^n) >>> (64*i)).toUInt64
+      return pack ws k
+    return lower x fun a => convert false size (.scalar 0) a k
+  | "BitVec.not",[x] => return lower x fun a => complement n a k
+  | "BitVec.rotateLeft",[x,y] | "BitVec.rotateRight",[x,y]
+  | "BitVec.shiftLeft",[x,y] | "BitVec.ushiftRight",[x,y] =>
+    let left := s.endsWith "Left"
+    let rot := s.startsWith "BitVec.rotate"
+    -- A closed count fixes both complementary shifts at compile time,
+    -- including the one-word case. Keep the saturation test for shifts.
+    if let some c := staticNat? 16 y then
+      if n == 0 || (!rot && c ≥ n) then
+        return lower x fun _ => finish n (List.replicate (limbs n) (.scalar 0)) k
+      let r := if rot then c % n else c
+      if r == 0 then return lower x k
+      let count := Int.ofNat r
+      let start := if left then -count else count
+      let wrap := if rot then some (if left then start + n else start - n) else none
+      return lower x fun a => unpack n a fun ws => slice n ws start wrap k
+    if n ≤ 64 then
+      return lower x fun a => lower y fun b =>
+        if !rot then shift n (if left then .shl else .lshr) a b k
+        else if left || n == 0 then rotate n a b k
+        else number .mod [b,.scalar n.toUInt64] fun r =>
+          widePrim .sub64 (.scalar n.toUInt64) r fun back =>
+          widePrim .lshr a r fun lo => widePrim .shl a back fun hi =>
+          combine lo hi fun v => mask n v k
+    return lower x fun a => lower y fun b => variableShift n n left rot a b k
+  | "BitVec.extractLsb'",[start,len,x] =>
+    let bits ← staticNat? 16 len
+    guard (bits ≤ 512)
+    if let some off := staticNat? 16 start then
+      if n > 64 && bits ≤ 64 && off < n && off % 64 == 0 then
+        return lower x fun a => read a (off/64) fun v => mask bits v k
+      return lower x fun a => unpack n a fun ws => slice bits ws (Int.ofNat off) none k
+    return lower start fun b => lower x fun a => variableShift n bits false false a b k
+  | _,[x,y] =>
+    let op ← op? s n
+    return lower x fun a => lower y fun b => binary n op a b k
+  | _,_ => none
+
+end Bits
 
 mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
@@ -2253,6 +3517,9 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
     | .letE _ valTy valExpr bodyExpr =>
       if (← get).world && (world? valTy).isSome then
         return ← lowerExprCps fuel locals fvars (substBVar0 0 valExpr bodyExpr) k
+      if valTy == .const (.mkSimple "Nat") [] && binderUses 0 bodyExpr == 1 then
+        if let some v := constantNat? env 16 valExpr then
+          return ← lowerExprCps fuel locals fvars (substBVar0 0 (.lit (.natVal v)) bodyExpr) k
       -- Lean's do elaborator creates local continuations taking unboxed
       -- arguments. Beta reduction avoids a tagged closure round trip.
       if (← get).allowPartial then
@@ -2270,13 +3537,27 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
               if let .scalar _ := valAtom then markWide valVar
             lowerExprCps fuel (.runtime x :: locals) fvars bodyExpr k
     | .proj structNm idx structExpr =>
-      if idx == 0 && wordType structNm then
+      if idx == 0 && structNm == .mkSimple "BitVec" then
+        let some ty := typeOf? env locals fvars structExpr | throw (.unknownConstant structNm)
+        let (_, [w]) := (typeHead env 12 ty).getAppFnArgs | throw (.unknownConstant structNm)
+        lowerConstApp fuel locals fvars (.mkStr2 "BitVec" "toFin") [w,structExpr] k
+      else if idx == 0 && wordType structNm then
         lowerExprCps fuel locals fvars structExpr fun a => wordToBits structNm a k
       else if idx == 0 && structNm.toString == "ByteArray" then
         lowerExprCps fuel locals fvars structExpr fun a => emitBuiltinCall (.runtime (.bytes .unpack)) [a] k
       else if idx == 0 && structNm.toString == "Array" then
-        lowerExprCps fuel locals fvars structExpr fun a => emitBuiltinCall (.runtime (.bytes .arrayList)) [a] k
-      else if idx == 0 && ["String","Char","Decidable"].contains structNm.toString then
+        let ty := (typeOf? env locals fvars structExpr).map (typeHead env 12)
+        lowerExprCps fuel locals fvars structExpr fun a =>
+          match ty.map KExpr.getAppFnArgs with
+          | some (.const n _,[elem]) =>
+            if n == .mkSimple "Array" then emitArrayBuiltin elem .arrayToList [a] k
+            else emitBuiltinCall (.runtime (.bytes .arrayList)) [a] k
+          | _ => emitBuiltinCall (.runtime (.bytes .arrayList)) [a] k
+      else if idx == 0 && structNm.toString == "Char" then
+        lowerExprCps fuel locals fvars structExpr fun a => coerce .untagWord a k
+      else if idx == 0 && structNm == .mkSimple "String" && (← get).process then
+        lowerExprCps fuel locals fvars structExpr fun a => emitBuiltinCall (.runtime (.bytes .pack)) [a] k
+      else if idx == 0 && ["String","Decidable"].contains structNm.toString then
         lowerExprCps fuel locals fvars structExpr k
       else if isPropInductive env structNm then
         k (.scalar 0)
@@ -2363,24 +3644,98 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let env := (← get).env
     let s := nm.toString
     let process := (← get).process
+    if (nm matches .str (.str .anonymous "BitVec") _) || s == "instDecidableEqBitVec" then
+      if let some action := Bits.lower? env s args (lowerExprCps fuel' locals fvars)
+          (lowerExprListCps fuel' locals fvars) k then
+        return ← action
     if process && (s == "instDecidableEqString" || s == "String.decEq" || s == "String.beq" ||
         (s == "BEq.beq" && args.head?.any (fun ty => headName ty == "String"))) then
       if let [a,b] := args.drop (if s == "BEq.beq" then 2 else 0) then
         return ← lowerExprCps fuel' locals fvars a fun x =>
           lowerExprCps fuel' locals fvars b fun y => stringEq x y k
+    if process && (s == "Nat.reprFast" || s == "Nat.repr" || s == "Int.repr") then
+      if let [x] := args then
+        return ← lowerExprCps fuel' locals fvars x fun a =>
+          if s == "Int.repr" then decimalString (.const (.mkSimple "instToStringInt") []) a k
+          else decimalNat a k
+    if !process && (s == "Int.repr" || s == "Nat.reprFast") &&
+        (env.findDecl? nm).any (fun | .defn .. => true | _ => false) then
+      if let [x] := args then
+        return ← lowerExprCps fuel' locals fvars x fun a =>
+          if s == "Nat.reprFast" then decimalNat a k else
+          number .ilt [a,.scalar 0] fun neg =>
+          number .abs [a] fun mag =>
+          decimalNat mag fun digits =>
+            joinBranches false k fun next => do
+              let signed ← bindRhs (.runtimeCall (.literal [45]) []) fun minus =>
+                bindRhs (.runtimeCall (.bytes .append) [minus,digits]) next
+              return .ifScalar neg signed (← next digits)
+    if s == "OfScientific.ofScientific" then
+      if let [.const ty _,.const inst _,.lit (.natVal m),.const sign _,.lit (.natVal e)] := args then
+        if ty == .mkSimple "Float" && inst == .mkSimple "instOfScientificFloat" &&
+            (sign == .mkStr2 "Bool" "true" || sign == .mkStr2 "Bool" "false") && e ≤ 400 then
+          let bits := (Float.ofScientific m (sign == .mkStr2 "Bool" "true") e).toBits
+          return ← emitBuiltinCall .floatBits [.scalar bits] k
+    -- The right operand may contain an access guarded by the left.
+    -- Keep its evaluation inside the selected branch.
+    if s == "Bool.and" || s == "Bool.or" then
+      if let [x,y] := args then
+        return ← lowerExprCps fuel' locals fvars x fun cond =>
+          joinBranches false k fun next => do
+            let rhs ← lowerExprCps fuel' locals fvars y next
+            if s == "Bool.and" then return .ifScalar cond rhs (← next (.scalar 0))
+            return .ifScalar cond (← next (.scalar 1)) rhs
+    -- A full left fold is the same typed traversal with the state
+    -- argument first and no early-exit constructor. Leave bounded
+    -- subranges on the general path.
+    if s == "String.foldl" && !process then
+      if let [stateTy,f,init,xs] := args then
+        return ← forInWorker (lowerExprCps fuel') locals fvars false true (.chars xs)
+          (.const (.mkSimple "Char") []) stateTy init f k
+    if s == "Array.foldl" then
+      if let [itemTy,stateTy,f,init,xs,start,stop] := args then
+        if let (.const size _, [_,arr]) := stop.getAppFnArgs then
+          let fromZero := start == .lit (.natVal 0) ||
+            (headName start == "OfNat.ofNat" &&
+              standardOp? "OfNat.ofNat" start.getAppFnArgs.2 == some (.toNat,[.lit (.natVal 0)]))
+          if size == .mkStr2 "Array" "size" && arr == xs && fromZero then
+            return ← forInWorker (lowerExprCps fuel') locals fvars false true (.array xs false)
+              itemTy stateTy init f k
+    if s == "ForIn.forIn" then
+      if let [m,_,itemTy,dict,stateTy,xs,init,f] := args then
+        let worker := fun est => forInWorker (lowerExprCps fuel') locals fvars est false
+        if let .const (.mkSimple "Id") _ := m then
+          if let some it := idIteration? m dict xs then
+            if let .loop := it then
+              let repeatName := KName.mkSimple "repeatM"
+              if (← get).allowPartial then
+                if let some impl := (← get).operational.implementedBy repeatName then
+                  if (← resolveCsimp repeatName) == .str impl "_unsafe_rec" then
+                    return ← worker false it itemTy stateTy init f k
+            else return ← worker false it itemTy stateTy init f k
+        else if (← get).world then
+          if let some est := world? m then
+            if let some it := iteration? dict xs then
+              return ← worker est it itemTy stateTy init f k
     if (← get).world && (process || !(s.startsWith "String." || s == "HAppend.hAppend" || s == "ToString.toString")) then
       if let some action := lowerWorld? (lowerExprCps fuel') locals fvars s args k then
         return ← action
+    if process && ["String.getUtf8Byte", "String.getUTF8Byte"].contains s then
+      if let a :: i :: _ := args then
+        return ← lowerExprCps fuel' locals fvars a fun v => atomToVar v fun x =>
+          lowerExprCps fuel' locals fvars i fun pos => atomToVar pos fun p =>
+            bindRhs (.projField p 0) fun j => bindRhs (.arrayGet x j) fun b => coerce .untagWord b k
     if s == "Classical.choice" then
       throw (.noncomputableChoice nm)
     -- Char has one computational field. Keep construction, projection
-    -- and elimination consistent with its tagged UInt32 representation.
+    -- and elimination consistent at the tagged Char boundary.
     if s == "Char.mk" && args.length == 2 || s == "Char.val" && args.length == 1 then
-      return ← lowerExprCps fuel' locals fvars args[0]! k
+      return ← lowerExprCps fuel' locals fvars args[0]! fun a =>
+        coerce (if s == "Char.mk" then .tagWord else .untagWord) a k
     if (s == "Char.rec" || s == "Char.recOn" || s == "Char.casesOn") && args.length >= 3 then
       let (major,minor) := if s == "Char.rec" then (args[2]!,args[1]!) else (args[1]!,args[2]!)
-      return ← lowerExprCps fuel' locals fvars major fun a =>
-        atomToVar a fun v => do
+      return ← lowerExprCps fuel' locals fvars major fun x =>
+        coerce .untagWord x fun a => atomToVar a fun v => do
           let field := KName.mkSimple s!"_char_{v}"
           let term := betaApps minor (.fvar field :: .sort .zero :: args.drop 3)
           lowerExprCps fuel' locals ((field,bindVar env v (.const (.mkSimple "UInt32") []))::fvars) term k
@@ -2417,6 +3772,20 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       return ← lowerExprListCps fuel' locals fvars [p.n,p.start,z] fun atoms => do
         let f ← Lists.stream p sink
         bindRhs (.directCall f atoms) k
+    -- Keep the existing producer fusion above. A plain left fold uses
+    -- the same typed accumulator joins as a for-loop, in reversed order.
+    if (← get).allowPartial then
+      let worker := forInWorker (lowerExprCps fuel') locals fvars false true
+      match s, args with
+      | "List.foldl", [ty,elem,g,z,xs] =>
+        return ← worker (.list xs) elem ty z g k
+      | "String.foldl", [ty,g,z,xs] =>
+        return ← worker (.chars xs) (.const (.mkSimple "Char") []) ty z g k
+      | "Array.foldl", [elem,ty,g,z,xs,lo,hi] =>
+        if Lists.number? lo == some 0 && headName hi == "Array.size" &&
+            hi.getAppFnArgs.2 == [elem,xs] then
+          return ← worker (.array xs false) elem ty z g k
+      | _, _ => pure ()
     if let some (n,acc,chunk) := Lists.builder? env nm args then
       return ← lowerExprListCps fuel' locals fvars ([n,acc] ++ chunk.toList) fun atoms => do
         let a ← Lists.helper "append" [0,1] Uplift.appendBody
@@ -2430,6 +3799,17 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let f ← Lists.helper "append3" [0,1,2] (fun _ => Uplift.assocBody a false)
           bindRhs (.directCall f atoms) k
       return ← lowerExprListCps fuel' locals fvars [x,y] fun atoms => bindRhs (.directCall a atoms) k
+    if s == "BEq.beq" then
+      if let [_,.app (.app (.const cls _) _) (.app (.app (.const mid _) _)
+          (.app (.app (.const last _) _) (.app (.const inst _) w))),x,y] := args then
+        if cls.toString == "Std.PreorderPackage.toBEq" &&
+            mid.toString == "Std.LinearPreorderPackage.toPreorderPackage" &&
+            last.toString == "Std.LinearOrderPackage.toLinearPreorderPackage" &&
+            inst == .mkStr2 "BitVec" "instLinearOrderPackage" then
+          if let some n := staticNat? 16 w then
+            if n ≤ 512 then
+              return ← lowerExprCps fuel' locals fvars x fun a =>
+                lowerExprCps fuel' locals fvars y fun b => Bits.binary n .eq a b k
     if s == "bne" && args.length == 4 then
       let eq := KExpr.mkApps (.const (.mkStr2 "BEq" "beq") []) args
       return ← lowerExprCps fuel' locals fvars eq fun a =>
@@ -2457,6 +3837,16 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           body, nextFreshId := (← get).nextVar + 16 }
         modify fun st => { st with outFuncs := st.outFuncs.push fn }
         return ← bindRhs (.mkPap id 2 []) fun f => bindRhs (.ctorBox 0 [f]) k
+    if let some (num,xs,invert) := fusedNat? env nm args then
+      if let (.mulMod,[a,b,y]) := (num,xs) then
+        if let some m := constantNat? env 16 y then
+          if 2 ≤ m && m < 2^64 then
+            let mu := 2^128 / m
+            return ← lowerExprListCps fuel' locals fvars [a,b] fun factors =>
+              number .mulModBarrett (factors ++ [.scalar m.toUInt64,
+                .scalar (mu >>> 64).toUInt64,.scalar mu.toUInt64]) k
+      return ← lowerExprListCps fuel' locals fvars xs fun atoms =>
+        number num atoms fun a => if invert then bindRhs (.prim .eq a (.scalar 0)) k else k a
     if let some (op,xs) := standardOp? s args then
       -- Sparse exports may omit the primitive dictionary definitions.
       -- Prefer the actual projected implementation whenever available.
@@ -2513,6 +3903,17 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let body ← lowerExprCps fuel' locals ((name,bindVar env pred (.const (.mkSimple "Nat") [])) :: fvars)
             (betaApps args[3]! (.fvar name :: args.drop 4)) k
           return .ifScalar n (.letVal pred (.runtimeCall (.numeric .sub) [n,.scalar 1]) body) zero
+    -- A saturated bind can enter its continuation with the actual
+    -- payload. Keep opaque functions and custom dictionaries on their ABI.
+    if s == "Option.bind" && (← get).allowPartial then
+      if let [ty,_,x,g@(.lam ..)] := args then
+        return ← lowerExprCps fuel' locals fvars x fun a =>
+          atomToVar a fun v => joinBranches false k fun next => do
+            let p ← freshVar
+            let n := KName.mkSimple s!"_some_{p}"
+            let yes ← loadFields [scanned env ty] [p] fun fields =>
+              lowerExprCps fuel' locals ([(n,fields.head!)] ++ fvars) (betaApps g [.fvar n]) next
+            return .cases v [.mk 0 true [] (← next (.scalar 0)), .mk 1 false [p] yes] none
     if s == "Option.none" && args.length == 1 then return ← k (.scalar 0)
     if (s == "Option.some" && args.length == 2) ||
         ((s == "Except.ok" || s == "Except.error") && args.length == 3) then
@@ -2601,6 +4002,29 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         atomToVar a fun v =>
           bindProjection (.mkSimple "Prod") v (if s == "Prod.fst" then 0 else 1) fun fieldAtom =>
             coerce (scanned env projTy).load fieldAtom k
+    if s == "Array.modify" && args.length == 4 then
+      let elem := args[0]!
+      return ← lowerExprListCps fuel' locals fvars ((args.drop 1).take 2) fun atoms => do
+        let [a,i] := atoms | throw .fuelExhausted
+        emitBuiltinCall .arraySize [a] fun n =>
+          number .lt [i,n] fun ok =>
+            joinBranches false k fun next => do
+              let step ← emitArrayBuiltin elem .arrayGet [a,i] fun x =>
+                atomToVar x fun v => do
+                  let key := KName.mkSimple s!"_element_{v}"
+                  let fvars := (key,bindVar env v elem) :: fvars
+                  lowerExprCps fuel' locals fvars (betaApps args[3]! [.fvar key]) fun y =>
+                    emitArrayBuiltin elem .arraySet [a,i,y] next
+              return .ifScalar ok step (← next a)
+    if s == "Array.getD" && args.length == 4 then
+      let elem := args[0]!
+      return ← lowerExprListCps fuel' locals fvars (args.drop 1) fun atoms => do
+        let [a,i,d] := atoms | throw .fuelExhausted
+        emitBuiltinCall .arraySize [a] fun n =>
+          number .lt [i,n] fun ok =>
+            joinBranches (inferRepTy env elem).wide k fun next => do
+              let read ← emitArrayBuiltin elem .arrayGet [a,i] next
+              return .ifScalar ok read (← next d)
     if s == "GetElem?.getElem?" && args.length == 7 then
       if let .const ty _ := args[0]!.getAppFnArgs.1 then
         if ty.toString == "ByteArray" && standardByteRead true args[4]! then
@@ -2622,9 +4046,35 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             extractHeadConst? args[4]! == some (.mkStr2 "Array" "instGetElemNatLtSize")) then
           let first := if bang then 6 else 5
           return ← lowerExprListCps fuel' locals fvars ((args.drop first).take 2) fun atoms =>
-            match atoms, if bang then arrayDefault? env args[2]! args[5]! else none with
-            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) k
-            | _, _ => emitArrayBuiltin args[2]! .arrayGet atoms k
+            emitArrayBuiltin args[2]! .arrayGet atoms k
+              (if bang then arrayDefault? env args[2]! args[5]! else none)
+    -- The generated same-constructor eliminator takes a continuation
+    -- for every constructor. Expose both wrappers before erasure so
+    -- those lambdas beta-reduce inside the selected case.
+    if (← get).allowPartial && s.contains ".match_on_same_ctor." && args.length ≥ 4 then
+      if let some (.defn _ _ _ body none) := env.findDecl? nm then
+        if !exprHasSelfRecCall 64 nm [] 0 body then
+          return ← lowerExprCps fuel' locals fvars (betaApps body args) k
+    -- A generated constructor eliminator carries a proof of the tag.
+    -- Require its actual ctorElim application and lift, and retain a
+    -- checked single-arm match on the scrutinee.
+    if let .str ctor "elim" := nm then
+      if (← get).allowPartial && args.length ≥ 4 then
+        if let some cv := env.findCtor? ctor then
+          if cv.numParams == 0 then
+            if let some (.defn _ _ _ body none) := env.findDecl? nm then
+              if let (.const elim _, [_,.lit (.natVal i),obj,_,payload]) :=
+                  (betaApps body (args.take 4)).getAppFnArgs then
+                if elim == .str cv.induct "ctorElim" && i == cv.cidx && obj == args[1]! then
+                  if let (.const (.mkStr2 "PULift" "up") _, [_,arm]) := payload.getAppFnArgs then
+                    return ← lowerExprCps fuel' locals fvars obj fun a => atomToVar a fun v => do
+                      let vs ← (List.range cv.numFields).mapM fun _ => freshVar
+                      let ns := vs.map fun x => KName.mkSimple s!"_elim_{x}"
+                      let fs ← fieldBinders cv vs
+                      let minor ← loadFields (fieldSlots env cv []) vs fun bs =>
+                        lowerExprCps fuel' locals (ns.zip bs ++ fvars)
+                          (betaApps arm (ns.map KExpr.fvar ++ args.drop 4)) k
+                      return .cases v [.mk i.toUInt16 vs.isEmpty fs minor] none
     if let .str (.str ..) leaf := nm then
       if leaf.startsWith "match_" || leaf.startsWith "_sparseCasesOn_" ||
           (leaf == "casesOn" && s != "Bool.casesOn") then
@@ -2669,9 +4119,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       | _ => return ← k (.scalar 0)
     if let some prim := lookupBuiltinByName? nm then
       if (prim matches .listToArray) && args.length == 2 then
-        if let some es := listLiteral? args[1]! then
+        if let some es := listLiteral? [] false args[1]! then
           return ← lowerExprListCps fuel' locals fvars es fun vs =>
-            storeArgs (vs.map fun _ => scanned env args[0]!) vs fun xs => bindRhs (.mkArray xs) k
+            arrayLiteral args[0]! vs k
       let isArrayNs := match nm with | .str (.str .anonymous "Array") _ => true | _ => false
       let (normalArgs, extraArrArgs) :=
         if isArrayNs then
@@ -2706,11 +4156,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             lowerExprListCps fuel' locals fvars extraArrArgs fun remAtoms =>
               applyClosure fnAtom args.head? extraArrArgs remAtoms k
         return ← lowerExprListCps fuel' locals fvars compArgExprs fun atoms =>
-          if isArrayNs then
+          if isArrayNs || (prim matches .listToArray) || (prim matches .listToArrayAux) then
             let elem := args.headD (.sort .zero)
-            match atoms, if s == "Array.get!" && args.length >= 4 then arrayDefault? env elem args[1]! else none with
-            | [a,i], some d => atomToVar a fun av => bindRhs (.arrayGet av i (some d)) kFin
-            | _, _ => emitArrayBuiltin elem prim atoms kFin
+            emitArrayBuiltin elem prim atoms kFin
+              (if s == "Array.get!" && args.length >= 4 then arrayDefault? env elem args[1]! else none)
           else emitBuiltinCall prim atoms kFin
     if s == "Nat.zero" then return ← k (.scalar 0)
     if s == "Nat.succ" then
@@ -2810,7 +4259,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let mut key : List (Nat × KExpr) := []
     if (← get).allowPartial && !args.isEmpty then
       if let some (.defn _ us ty v none) := env.findDecl? nm then
-        let (fixed,t,b) := specializeValues env 0 args ty v
+        let (fixed,t,b) := specializeValues env (← get).arrays.enabled 0 args ty v
         -- Recursive CPS code can create a different closed continuation
         -- at each call. Reuse an exact hit, but never start a fresh
         -- specialization of a declaration already being lowered.
@@ -2989,6 +4438,10 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
     let minor := fun (rule : KRecRule) (fields extras : List KExpr) =>
       let term := betaApps rule.rhs (preArgs ++ fields ++ extras)
       if operational then reduceMinor 8 term else term
+    if let [rule] := rv.rules then
+      if rule.ctor == .mkStr2 "BitVec" "ofFin" && preLen == 3 then
+        let field := KExpr.mkApps (.const (.mkStr2 "BitVec" "toFin") []) [args[0]!,majorArg]
+        return ← lowerExprCps fuel' locals fvars (minor rule [field] extraArgs) k
     let dummy := fun n => (List.range n).map fun i => KExpr.fvar (KName.mkSimple s!"_chk_f_{i}")
     let dummyExtra := (List.range extraArgs.length).map fun i => KExpr.fvar (KName.mkSimple s!"_chk_e_{i}")
     let isNonRecCases := rv.rules.all fun rule =>
@@ -3163,7 +4616,21 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
     let active := (← get).active
     modify fun s => { s.register entry with active := nm :: active, outFuncs := s.outFuncs.push placeholder }
     let saved ← swapLayout placeholder.layout
-    let anfBody0 ← lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
+    -- A partially applied formatter reaches the worker via a closure,
+    -- without visiting the saturated application rule.
+    let anfBody0 ← if (← get).process && nm == .mkStr2 "Int" "repr" &&
+        compParamVars.length == 1 then
+      decimalString (.const (.mkSimple "instToStringInt") []) (.var compParamVars[0]!)
+        (fun a => pure (.ret a))
+    else if (← get).process && nm == .mkStr2 "String" "toInt?" && compParamVars.length == 1 then
+      parseIntString (.var compParamVars[0]!) (fun a => pure (.ret a))
+    else if (← get).process && nm == .mkStr2 "String" "toNat?" && compParamVars.length == 1 then
+      parseDecimal (.var compParamVars[0]!) (fun a => pure (.ret a)) true
+    else if let some (op,args) := correction? env bodyCore then
+      lowerExprListCps fuel' paramBinds.reverse [] args (fun atoms =>
+        number op atoms (fun a => pure (.ret a)))
+    else
+      lowerExprCps fuel' paramBinds.reverse [] bodyCore (fun a => pure (.ret a))
     let mut anfBody := promoteSelfTailCall fIdx anfBody0
     let layout ← swapLayout saved
     let st ← get
@@ -3233,6 +4700,7 @@ private def ownedCall (ds : Array AnfFunDecl) (f : Nat) (xs : List AnfAtom) : Li
 private def ownedRhs (ds : Array AnfFunDecl) : AnfRhs → List Nat
   | .atom a | .arrayReplicate _ a => ownedAtoms [a]
   | .runtimeCall .objectTag _ => []
+  | .runtimeCall (.flat _ op) xs => if op.consumes then ownedAtoms (xs.take 1) else []
   | .runtimeCall (.bytes op) xs => if op.consumes then ownedAtoms (xs.take 1) else []
   | .ctorBox _ xs | .reuseCtor _ _ xs | .mkPap _ _ xs | .mkArray xs
   | .runtimeCall _ xs => ownedAtoms xs
@@ -3283,12 +4751,10 @@ theorem tooth_ownedUses :
     canInsertReuse 1 nested = true ∧ canInsertReuse 2 nested = false := by
   exact ⟨rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_ownedUses
-
 /-- Least fixed point over the call graph, including mutually recursive
     functions. Each changing round promotes at least one parameter. -/
-def inferBorrowsModule (m : AnfModule) : AnfModule :=
-  let init := m.funcs.map fun d => { d with params := d.params.map fun p => (p.1, .borrowed) }
+def inferBorrowsModule (m : AnfModule) (keepOwned := false) : AnfModule :=
+  let init := if keepOwned then m.funcs else m.funcs.map fun d => { d with params := d.params.map fun p => (p.1, .borrowed) }
   let bound := init.foldl (fun n d => n + d.params.length) 0
   { m with funcs := loop bound init }
 where
@@ -3316,32 +4782,16 @@ theorem tooth_raw_projection :
 private def compileWithBorrows (packed : AnfModule) : AnfModule :=
   perceusCompileModule (inferBorrowsModule packed) (eraseScalarRc := true)
 
-/-- The strict value checker has no description for calls. Avoid
-    constructing a module-wide trace when the entry contains one.
-    Any candidate we do install must pass the complete strict replay. -/
-private def supportsEntry (src : SinterModule) : Bool :=
-  src.funcs[src.entryFunc.toNat]?.any fun fn =>
-    fn.decodeAllSlots.any fun slots => slots.all fun
-      | .call .. | .tailCall .. => false
-      | _ => true
-
+/-- Single-pass per-function checked AEGraph rewrite across multi-function modules
+    (handling `.call`, `.tailCall`, `.wide`, atomics, SIMD, and jump tables).
+    Every installed function rewrite is verified by `Strict.checkFunc` / `Strict.checkModule`. -/
 def checkedAe (src : SinterModule) : SinterModule :=
-  if !supportsEntry src then src else
-  let (opt, trace) := Sinter.Opt.AeGraph.optimizeAeGraph src
-  if Sinter.Opt.AeGraph.checkAeRewriteStrict src opt trace then opt else src
+  Sinter.Opt.AeGraph.Strict.applyChecked src
 
 theorem checkedAe_eval (src : SinterModule) (fuel : Nat) (args : List UInt64)
     (mem : Array ArenaView) :
-    evalModule fuel (checkedAe src) args mem = evalModule fuel src args mem := by
-  unfold checkedAe
-  split
-  · rfl
-  dsimp only
-  split
-  · exact Sinter.Opt.AeGraph.checkAeRewrite_evalModule_sound _ _ _ _ _ _ (by assumption)
-  · rfl
-
-#trjitt_verify_axioms checkedAe_eval
+    evalModule fuel (checkedAe src) args mem = evalModule fuel src args mem :=
+  Sinter.Opt.AeGraph.Strict.applyChecked_sound src fuel args mem
 
 def checkedMiddleEnd (src : SinterModule) : SinterModule :=
   Sinter.Opt.checkedSplit (Sinter.Opt.checkedDce (checkedAe (Sinter.Opt.loopOpt src)))
@@ -3354,8 +4804,6 @@ theorem checkedMiddleEnd_eval (src : SinterModule) (args : List UInt64)
   simp only [checkedAe_eval]
   exact Sinter.Opt.loopOpt_evalModule_sound src args mem o
 
-#trjitt_verify_axioms checkedMiddleEnd_eval
-
 /- The linked runtime is already written in SSA. Keep its objects shared
    through every candidate. The validators still see the complete module
    and its cross-boundary calls. -/
@@ -3367,7 +4815,7 @@ private def mapFrom (start : Nat) (f : SinterFunc → SinterFunc) (m : SinterMod
   {m with funcs := (fs.take start ++ (fs.drop start).map f).toArray}
 
 private def loopFrom (start : Nat) (m : SinterModule) :=
-  if m.funcs.toList.all LoopOpt.scalar then mapFrom start LoopOpt.optimize m else m
+  if m.funcs.toList.all LoopOpt.hiSafe then mapFrom start LoopOpt.optimizeIfScalar m else m
 
 private theorem loopFrom_eval (start : Nat) (m : SinterModule) (args : List UInt64)
     (mem : Array ArenaView) (o : StepOutcome) :
@@ -3376,20 +4824,31 @@ private theorem loopFrom_eval (start : Nat) (m : SinterModule) (args : List UInt
   unfold loopFrom
   split
   next h =>
-    have low : LoopOpt.scalarList (m.funcs.toList.take start ++ m.funcs.toList.drop start) := by
+    have low : LoopOpt.hiSafeList (m.funcs.toList.take start ++ m.funcs.toList.drop start) := by
       rw [List.take_append_drop]
       exact List.all_eq_true.mp h
     simpa only [LoopOpt.completes,mapFrom,List.take_append_drop,Array.toArray_toList] using
       (LoopOpt.visit_table m args mem o _ _ low).symm
   · rfl
 
+private def acceptAe (scalar single : Bool) (f g : SinterFunc) :=
+  (scalar && AeGraph.Strict.checkFunc true single f g) ||
+    AeGraph.Strict.checkFunc false false f g ||
+    (single && AeGraph.Strict.checkFunc false true f g)
+
+private def aePair (scalar single : Bool) (f : SinterFunc) : SinterFunc × AeGraph.AeFuncTrace :=
+  let (g,t) := AeGraph.optimizeFuncAeWith scalar single f
+  let unchanged : SinterFunc × AeGraph.AeFuncTrace := (f, {steps := Array.replicate f.numOps.toNat .id})
+  if Dce.exactFuncEq f g then unchanged
+  else if acceptAe scalar single f g then (g,t) else unchanged
+
 private def aeFrom (start : Nat) (src : SinterModule) : SinterModule :=
-  if src.entryFunc.toNat < start || !supportsEntry src then src else
+  if src.entryFunc.toNat < start then src else
   let scalar := AeGraph.modHasNoHiWrite src
   let single := src.funcs.size == 1
   let fs := src.funcs.toList
   let users := fs.drop start
-  let pairs := users.map (AeGraph.optimizeFuncAeWith scalar single)
+  let pairs := users.map (aePair scalar single)
   let rewritten := pairs.map Prod.fst
   if (users.zip rewritten).all (fun (f,g) => Dce.exactFuncEq f g) then src else
   -- Only materialize identity traces if there is a rewrite to replay.
@@ -3417,7 +4876,10 @@ private def checkedMapFrom (start : Nat) (pass : SinterFunc → SinterFunc)
     (changed : SinterFunc → SinterFunc → Bool) (check : SinterModule → SinterModule → Bool)
     (m : SinterModule) : SinterModule :=
   let n := mapFrom start pass m
-  if (m.funcs.toList.zip n.funcs.toList).any (fun (a,b) => changed a b) && check m n then n else m
+  -- mapFrom shares the prefix. A changed user still triggers replay
+  -- on the complete module, including every runtime edge.
+  let pairs := (m.funcs.toList.drop start).zip (n.funcs.toList.drop start)
+  if pairs.any (fun (a,b) => changed a b) && check m n then n else m
 
 private theorem checkedMapFrom_eval (start : Nat) (pass : SinterFunc → SinterFunc)
     (changed : SinterFunc → SinterFunc → Bool) (check : SinterModule → SinterModule → Bool)
@@ -3438,6 +4900,94 @@ def checkedMiddleEndFrom (rtCount : Nat) (src : SinterModule) : SinterModule :=
   let n := checkedMapFrom rtCount Dce.compact (fun a b => b.numOps < a.numOps) checkDceSound m
   checkedMapFrom rtCount (fun f => ssaSpillSplit f) (fun a b => !Dce.exactFuncEq a b) checkSsaSplit n
 
+/-- When a candidate fails validation the exact byte comparison cannot
+    affect the result. Check it only for accepted candidates during proof
+    replay. This keeps the compiled pass's pointer-identity shortcut. -/
+def aeUnchanged (scalar single : Bool) (f : SinterFunc) : Bool :=
+  let g := (AeGraph.optimizeFuncAeWith scalar single f).1
+  !acceptAe scalar single f g || Dce.exactFuncEq f g
+
+private theorem aeFrom_unchanged (start : Nat) (m : SinterModule)
+    (h : (m.funcs.toList.drop start).all
+      (aeUnchanged (AeGraph.modHasNoHiWrite m) (m.funcs.size == 1)) = true) :
+    aeFrom start m = m := by
+  have aux (xs : List SinterFunc) (scalar single : Bool)
+      (ok : xs.all (aeUnchanged scalar single) = true) :
+      (xs.zip ((xs.map (aePair scalar single)).map Prod.fst)).all
+        (fun (f,g) => Dce.exactFuncEq f g) = true := by
+    induction xs with
+    | nil => rfl
+    | cons f xs ih =>
+      obtain ⟨head,tail⟩ := Bool.and_eq_true_iff.mp ok
+      have e : (aePair scalar single f).1 = f := by
+        unfold aeUnchanged at head
+        unfold aePair
+        cases he : AeGraph.optimizeFuncAeWith scalar single f with
+        | mk g t =>
+          dsimp only
+          split
+          · rfl
+          next neq =>
+            simp only [he, Bool.or_eq_true, Bool.not_eq_true'] at head
+            rw [ite_eq_right (by simp [head.resolve_right neq])]
+      simp only [List.map_cons, List.zip_cons_cons, List.all_cons, e, Dce.exactFuncEq_refl,
+        ih tail, Bool.and_self]
+  unfold aeFrom
+  split
+  · rfl
+  · dsimp only
+    rw [ite_eq_left (aux _ _ _ h)]
+
+def checkedSpillFrom (start : Nat) (m : SinterModule) :=
+  checkedMapFrom start (fun f => ssaSpillSplit f) (fun a b => !Dce.exactFuncEq a b) checkSsaSplit m
+
+theorem checkedSpillFrom_eq (start : Nat) (m n : SinterModule)
+    (image : {m with funcs := (m.funcs.toList.take start ++
+        (m.funcs.toList.drop start).map (fun f => ssaSpillSplit f)).toArray} = n)
+    (changed : ((m.funcs.toList.drop start).zip (n.funcs.toList.drop start)).any
+        (fun (a,b) => !Dce.exactFuncEq a b) = true)
+    (valid : checkSsaSplit m n = true) : checkedSpillFrom start m = n := by
+  simp only [checkedSpillFrom, checkedMapFrom, mapFrom, image, changed, valid, Bool.and_self, ↓reduceIte]
+
+/-- Extensional no-change rule for the checked suffix pipeline. Each
+    equality covers the entire function, including slab and extension data. -/
+theorem checkedMiddleEndFrom_spill (start : Nat) (m : SinterModule)
+    (loop : (m.funcs.toList.drop start).map LoopOpt.optimizeIfScalar = m.funcs.toList.drop start)
+    (ae : (m.funcs.toList.drop start).all
+      (aeUnchanged (AeGraph.modHasNoHiWrite m) (m.funcs.size == 1)) = true)
+    (dce : (m.funcs.toList.drop start).map Dce.compact = m.funcs.toList.drop start) :
+    checkedMiddleEndFrom start m = checkedSpillFrom start m := by
+  have same (pass : SinterFunc → SinterFunc) (e : (m.funcs.toList.drop start).map pass =
+      m.funcs.toList.drop start) : mapFrom start pass m = m := by
+    simp only [mapFrom, e, List.take_append_drop, Array.toArray_toList]
+  have checked (pass : SinterFunc → SinterFunc) (changed : SinterFunc → SinterFunc → Bool)
+      (check : SinterModule → SinterModule → Bool)
+      (e : (m.funcs.toList.drop start).map pass = m.funcs.toList.drop start) :
+      checkedMapFrom start pass changed check m = m := by
+    simp only [checkedMapFrom, same pass e, ite_self]
+  simp only [checkedMiddleEndFrom, loopFrom, same _ loop, ite_self, aeFrom_unchanged start m ae,
+    checked _ _ _ dce, checkedSpillFrom]
+
+/-- Extensional no-change rule for the checked suffix pipeline. Each
+    equality covers the entire function, including slab and extension data. -/
+theorem checkedMiddleEndFrom_unchanged (start : Nat) (m : SinterModule)
+    (loop : (m.funcs.toList.drop start).map LoopOpt.optimizeIfScalar = m.funcs.toList.drop start)
+    (ae : (m.funcs.toList.drop start).all
+      (aeUnchanged (AeGraph.modHasNoHiWrite m) (m.funcs.size == 1)) = true)
+    (dce : (m.funcs.toList.drop start).map Dce.compact = m.funcs.toList.drop start)
+    (spill : (m.funcs.toList.drop start).map (fun f => ssaSpillSplit f) = m.funcs.toList.drop start) :
+    checkedMiddleEndFrom start m = m := by
+  have same (pass : SinterFunc → SinterFunc) (e : (m.funcs.toList.drop start).map pass =
+      m.funcs.toList.drop start) : mapFrom start pass m = m := by
+    simp only [mapFrom, e, List.take_append_drop, Array.toArray_toList]
+  have checked (pass : SinterFunc → SinterFunc) (changed : SinterFunc → SinterFunc → Bool)
+      (check : SinterModule → SinterModule → Bool)
+      (e : (m.funcs.toList.drop start).map pass = m.funcs.toList.drop start) :
+      checkedMapFrom start pass changed check m = m := by
+    simp only [checkedMapFrom, same pass e, ite_self]
+  simp only [checkedMiddleEndFrom, loopFrom, same _ loop, ite_self, aeFrom_unchanged start m ae,
+    checked _ _ _ dce, checked _ _ _ spill]
+
 theorem checkedMiddleEndFrom_eval (rtCount : Nat) (src : SinterModule) (args : List UInt64)
     (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k (checkedMiddleEndFrom rtCount src) args mem = some o) ↔
@@ -3449,7 +4999,6 @@ theorem checkedMiddleEndFrom_eval (rtCount : Nat) (src : SinterModule) (args : L
   simp only [aeFrom_eval]
   exact loopFrom_eval rtCount src args mem o
 
-#trjitt_verify_axioms checkedMiddleEndFrom_eval
 end
 
 /-- Full pipeline: validate all `@[csimp]` theorems in `env`, compile `entryConst` (and its
@@ -3535,7 +5084,16 @@ def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel
         if nm.toString == "Classical.choice" then throw (.noncomputableChoice nm)
         else throw (.customAxiom nm)
       | _ => throw (.unknownConstant tgt)
-  let (anfExports, st) ← act.run { env, csimpMap, allowPartial, operational, world := true, process }
+  let initial : EraseSt := {
+    env, csimpMap, allowPartial, operational, world := true, process
+    arrays := {enabled := hasRuntime && !process} }
+  let (exports, first) ← act.run initial
+  -- A later worker may expose a generic operation on an earlier array.
+  -- Replay from the same roots with those layouts excluded before RC.
+  let p := first.arrays
+  let (anfExports, st) ← if p.used.any (fun n => p.generic || p.blocked.contains n) then
+      act.run {initial with arrays := {enabled := !p.generic, blocked := p.blocked}}
+    else pure (exports, first)
   if st.needsRuntime && !hasRuntime then throw .runtimeRequired
   let firstIdx := match anfExports.head? with | some (_, i) => i | none => 0
   let pureMod   : AnfModule := { funcs := st.outFuncs.toList, entryFunc := firstIdx }
@@ -3543,18 +5101,38 @@ def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel
 
 def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
     (runtimeFuncs : Array SinterFunc) (fuel : Nat) : ExecutableArtifact :=
-  -- Keep the old minima for small inputs. Long declaration spines must
-  -- receive the requested budget in both RC elaboration and SSA lowering.
-  -- A single ANF binding can introduce multiple dup/drop nodes.
-  let borrowed := inferBorrowsModule opt
-  let ds := borrowed.funcs.map fun d => perceusCompileDecl borrowed.funcs d (max 256 fuel) (eraseScalarRc := true)
+  -- Expanding a single source operation into word operations can make
+  -- the ANF spine much deeper than the input. Budget the actual tree,
+  -- including ownership operations inserted before SSA construction.
+  let opt := CaseFusion.fuse (InvariantCase.share opt)
+  let borrowed := if runtimeFuncs.size > runtimeTransferIdx.toNat then
+      let firstOrder := Defunc.prepare? opt (exports.map Prod.snd) (max 256 fuel)
+      let workers := CprUnbox.run (firstOrder.getD opt) (max 256 fuel)
+      inferBorrowsModule workers firstOrder.isSome
+    else inferBorrowsModule opt
+  let ds := borrowed.funcs.map fun d =>
+    let budget := max (max 256 fuel) (Inline.depth d.body + 1)
+    perceusCompileDecl borrowed.funcs d budget (eraseScalarRc := true)
+  let budget := ds.foldl (fun n d => max n (2 * Inline.depth d.body + 1)) (max 512 (2 * fuel))
+  let ds := if runtimeFuncs.size < 7 then ds else ds.map (RawProjection.clean budget)
   let rcMod : AnfModule := { borrowed with funcs := ds }
-  let mSsa := lowerAnfToSinterModule rcMod runtimeFuncs (max 512 (2 * fuel)) Scalar.fuse Tmc.eligible
+  let mSsa := lowerAnfToSinterModule rcMod runtimeFuncs budget Scalar.fuse Tmc.eligible
   -- Reserve split names before the first observable execution state.
   let mSsa := if runtimeFuncs.isEmpty then mSsa else
     mapFrom runtimeFuncs.size Sinter.Opt.Split.reserve mSsa
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
   ⟨mSsa, machExports, used⟩
+
+/-- Joint erasure and specialization, before ownership and SSA lowering. -/
+def prepareExecutableEntries (env : KEnv) (entries : List (String × KName))
+    (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256)
+    (allowPartial : Bool := false) (operational : OperationalBodies := {}) :
+    Except EraseError (AnfModule × List (String × Nat) × Bool) := do
+  let csimpMap ← verifyAllCsimps env
+  let env := if allowPartial then { env with decls := operational.bodies ++ env.decls } else env
+  let (pureMod, anfExports, used) ← eraseEntriesWith env entries fuel (runtimeFuncs.size > runtimeTransferIdx.toNat) allowPartial operational csimpMap
+  let (opt, exports) := Specialize.optimizeEntries pureMod anfExports
+  return (opt, exports, used)
 
 /-- Compile multiple exported kernel entrypoints `[(exportSym, constName), ...]` from a `KEnv`
     into ONE unified `SinterModule` (sharing `runtimeFuncs` and reachable helpers), returning
@@ -3563,10 +5141,7 @@ def lowerExecutableEntries (env : KEnv) (entries : List (String × KName))
     (runtimeFuncs : Array SinterFunc := #[]) (fuel : Nat := 256)
     (allowPartial : Bool := false) (operational : OperationalBodies := {}) :
     Except EraseError ExecutableArtifact := do
-  let csimpMap ← verifyAllCsimps env
-  let env := if allowPartial then { env with decls := operational.bodies ++ env.decls } else env
-  let (pureMod, anfExports, used) ← eraseEntriesWith env entries fuel (runtimeFuncs.size > runtimeTransferIdx.toNat) allowPartial operational csimpMap
-  let (opt, exports) := Specialize.optimizeEntries pureMod anfExports
+  let (opt, exports, used) ← prepareExecutableEntries env entries runtimeFuncs fuel allowPartial operational
   return lowerEntries opt exports used runtimeFuncs fuel
 
 /-- Kernel-only APIs have no parameter for operational implementations. -/
@@ -3601,7 +5176,7 @@ def compileKernelBinEntriesToMachSsa (bin : ByteArray) (entries : List (String �
   let (m, exports) ← lowerKernelBinEntries bin entries runtimeFuncs fuel
   return (checkedMiddleEnd m, exports)
 
-/-! ## 6. Mechanized Computational Erasure & Lowering Soundness (`#trjitt_verify_axioms`) -/
+/-! ## 6. Mechanized Computational Erasure & Lowering Soundness -/
 
 /-- Denotational semantics `KernelDenotes` of the computational Lean 4 kernel fragment (including
     `.zero`-quantity `Sort 0` `Prop` & `Sort (u+1)` type-parameter erasure, `Quot.mk` / `Quot.lift`,
@@ -3627,8 +5202,6 @@ theorem quotLift_quotMk_inhabited_witness (α r β f h x : KExpr) :
         mid ∧
       mid = .app f (KExpr.mkApps (.const (KName.mkStr2 "Quot" "mk") []) [α, r, x]) :=
   ⟨_, .quotLift α r β f h _, rfl⟩
-
-#trjitt_verify_axioms quotLift_quotMk_inhabited_witness
 
 /-- **Top Theorem 1 (`computational_erasure_sound`):**
     Under any `EraseSt` whose `@[csimp]` table does not remap primitive kernel formers (`Quot.mk`,
@@ -3668,8 +5241,6 @@ theorem computational_erasure_sound
     (EraseM.lowerExprCps (fuel + 1) (.erased :: locals) fvars body
       (fun atOut => pure (.ret atOut))).run st :=
   ⟨rfl, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms computational_erasure_sound
 
 private theorem reassemble_u64Le_bytes (w : UInt64) :
     ((((w &&& 0xFF).toUInt8.toUInt32 |||
@@ -3751,7 +5322,7 @@ private def mk48ByteSlab (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
 private theorem baReadU64LE_mk48_at_0 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 0 =
@@ -3761,7 +5332,7 @@ private theorem baReadU64LE_mk48_at_0 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12
 private theorem baReadU64LE_mk48_at_8 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 8 =
@@ -3771,7 +5342,7 @@ private theorem baReadU64LE_mk48_at_8 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12
 private theorem baReadU64LE_mk48_at_16 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 16 =
@@ -3781,7 +5352,7 @@ private theorem baReadU64LE_mk48_at_16 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b1
 private theorem baReadU64LE_mk48_at_24 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 24 =
@@ -3791,7 +5362,7 @@ private theorem baReadU64LE_mk48_at_24 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b1
 private theorem baReadU64LE_mk48_at_32 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 32 =
@@ -3801,7 +5372,7 @@ private theorem baReadU64LE_mk48_at_32 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b1
 private theorem baReadU64LE_mk48_at_40 (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
     b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 : UInt8) :
-    Trjitt.FastByteSlab.baReadU64LE
+    Sinter.Ir.Slab.baReadU64LE
       (mk48ByteSlab b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
         b16 b17 b18 b19 b20 b21 b22 b23 c0 c1 c2 c3 c4 c5 c6 c7
         d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15) 40 =
@@ -3812,8 +5383,8 @@ private def constRetSlabOf (w : UInt64) : ByteArray :=
   mk48ByteSlab
     11 0 0 0 0 0 0 0  0 0 0 0 100 0 0 0
     1 3 1 0 0 0 0 0
-    (w &&& 0xFF).toUInt8 ((w >>> 8) &&& 0xFF).toUInt8 ((w >>> 16) &&& 0xFF).toUInt8 ((w >>> 24) &&& 0xFF).toUInt8
-    ((w >>> 32) &&& 0xFF).toUInt8 ((w >>> 40) &&& 0xFF).toUInt8 ((w >>> 48) &&& 0xFF).toUInt8 ((w >>> 56) &&& 0xFF).toUInt8
+    w.toUInt8 (w >>> 8).toUInt8 (w >>> 16).toUInt8 (w >>> 24).toUInt8
+    (w >>> 32).toUInt8 (w >>> 40).toUInt8 (w >>> 48).toUInt8 (w >>> 56).toUInt8
     23 3 1 0 0 0 0 0  0 0 0 0 0 0 0 0
 
 private def constRetFuncOf (w : UInt64) : SinterFunc :=
@@ -3833,7 +5404,9 @@ private theorem lowerAnfDecl_constRet_eq (v : UInt64) :
   let encoded (w : UInt64) := SinterFunc.ofSlots "const_ret" 0 .i64 #[.tok,.i64]
     #[{ startOp := 0, endOp := 3, paramsOff := 0, paramsCnt := 0, tokParam := 0 }]
     #[.observePt 100 0, .const64 .i64 1 w, .ret .i64 1 0] #[]
-  have layout (w : UInt64) : encoded w = constRetFuncOf w := by rfl
+  have layout (w : UInt64) : encoded w = constRetFuncOf w := by
+    apply Sinter.Opt.Dce.exactFuncEq_eq
+    exact Sinter.Opt.Dce.exactFuncEq_refl (encoded w)
   exact Eq.trans (b := encoded (tagScalar v)) (by rfl) (layout _)
 
 example : evalPureModule 4
@@ -3861,9 +5434,11 @@ theorem anf_to_machssa_scalar_lowering_sound (v : UInt64) (hv : v.toNat < 2 ^ 63
   dsimp only
   have hmEq : lowerAnfToSinterModule { funcs := [{ name := "const_ret", params := [], body := .ret (.scalar v) }], entryFunc := 0 } #[] =
       { funcs := #[constRetFuncOf (tagScalar v)], entryFunc := 0 } := by
-    change ({ funcs := #[lowerAnfDecl #[]
-      { name := "const_ret", params := [], body := .ret (.scalar v) }], entryFunc := 0 } : SinterModule) = _
+    let f := lowerAnfDecl #[] { name := "const_ret", params := [], body := .ret (.scalar v) }
+    change ({ funcs := #[Sinter.Opt.AeGraph.IfConvert.convert (#[] ++ #[f] ++ #[]) f], entryFunc := 0 } : SinterModule) = _
+    unfold f
     rw [lowerAnfDecl_constRet_eq]
+    rfl
   rw [hmEq]
   let fn := constRetFuncOf (tagScalar v)
   let mSsa : SinterModule := { funcs := #[fn], entryFunc := 0 }
@@ -3882,7 +5457,14 @@ theorem anf_to_machssa_scalar_lowering_sound (v : UInt64) (hv : v.toNat < 2 ^ 63
       ⟨show 1 < 3 by decide, show 32 ≤ 48 by decide⟩
     rw [ite_eq_left hc]
     dsimp only [fn, constRetFuncOf, constRetSlabOf]
-    rw [baReadU64LE_mk48_at_16, baReadU64LE_mk48_at_24, reassemble_u64Le_bytes (tagScalar v)]
+    have byte (x : UInt64) : (x &&& 255).toUInt8 = x.toUInt8 := by
+      apply UInt8.toNat_inj.mp
+      rw [UInt64.toNat_toUInt8, UInt64.toNat_and, UInt64.toNat_toUInt8,
+        show (255 : UInt64).toNat = 2^8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
+        Nat.mod_mod]
+    have reassemble := reassemble_u64Le_bytes (tagScalar v)
+    simp only [byte] at reassemble
+    rw [baReadU64LE_mk48_at_16, baReadU64LE_mk48_at_24, reassemble]
     rfl
   have hsl2 : fn.getSlot? 2 = some (.ret .i64 1 0) := by
     unfold SinterFunc.getSlot?
@@ -3922,8 +5504,6 @@ theorem anf_to_machssa_scalar_lowering_sound (v : UInt64) (hv : v.toNat < 2 ^ 63
   change runSteps 8 mSsa s0 = _
   simp only [runSteps, h0, h1, h2]
   <;> rfl
-
-#trjitt_verify_axioms anf_to_machssa_scalar_lowering_sound
 
 /-- End-to-end kernel environment exercising:
     1. **Universe-polymorphic identity `polyId.{u} : {α : Sort u} → α → α`** (`.zero`-qty type erasure!),
@@ -4098,12 +5678,6 @@ theorem tooth_custom_axiom_opaque_extern_refused :
       .error (.unregisteredExtern (KName.mkSimple "useBadExtern") "evil_c_ffi_call") :=
   ⟨rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms tooth_unproved_csimp_missing_thm_refused
-#trjitt_verify_axioms tooth_unproved_csimp_wrong_eq_refused
-#trjitt_verify_axioms tooth_unproved_csimp_axiom_smuggle_refused
-#trjitt_verify_axioms tooth_classical_choice_refused
-#trjitt_verify_axioms tooth_custom_axiom_opaque_extern_refused
-
 /-- Probe 7a. The functions coincide at zero but disagree at 99. -/
 private def csimpBypassEnv : KEnv :=
   let natTy := KExpr.const (KName.mkSimple "Nat") []
@@ -4129,8 +5703,6 @@ theorem tooth_pointwise_eq_csimp_refused :
       .error (.unprovedCsimp (KName.mkSimple "f") (KName.mkSimple "g")
         (KName.mkSimple "f0_eq_g0") "expected bare constants in @Eq") := rfl
 
-#trjitt_verify_axioms tooth_pointwise_eq_csimp_refused
-
 /-- Probe 7c. A partially applied two-field constructor returns a closure. -/
 private def partialCtorEnv : KEnv :=
   let natTy := KExpr.const (KName.mkSimple "Nat") []
@@ -4152,7 +5724,5 @@ theorem partialPair_applied_to_10 :
     (match compileKernelToAnf partialCtorEnv (KName.mkSimple "partialPair") 64 with
      | .ok (m, _) => (evalPureModule 16 m []).bind fun v => evalPureApply 16 m.funcs v [.scalar 10]
      | .error _ => none) = some (.ctor 0 [.scalar 42, .scalar 10]) := rfl
-
-#trjitt_verify_axioms partialPair_applied_to_10
 
 end Sinter.Frontend

@@ -1233,9 +1233,6 @@ theorem dictionary_allocations : evalPureModule 32 dictBench [.scalar 15] = some
     rcMeasure (optimizeAnf dictBench) 15 = some (42,0) :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms dictionary_accepted
-#trjitt_verify_axioms dictionary_allocations
-
 /-- #tooth. Change only the actual capture. The same worker and calling
 convention would now add 16 twice, returning 44 on the witness input. -/
 def corruptCapture (m : AnfModule) : AnfModule :=
@@ -1250,8 +1247,6 @@ theorem tooth_capture_refused :
     | none => true) = false ∧
     evalPureModule 32 (corruptCapture (optimizeAnf dictBench)) [.scalar 15] =
       some (.scalar 44) := ⟨rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_capture_refused
 
 private theorem inputs_val (xs : List PureVal) :
     (inputs xs.length).map (Sym.val (store xs)) = xs := by
@@ -1331,14 +1326,10 @@ theorem checkAnfSpecializeAt_sound (m out : AnfModule) (slots ws : List Key) (l 
         rw [← right ha] at hg
         exact ⟨_, (left ha _).symm.trans (transfer hrev g w args v hw' hg _ (Nat.le_refl _))⟩
 
-#trjitt_verify_axioms checkAnfSpecializeAt_sound
-
 theorem checkAnfSpecialize_sound (m out : AnfModule) (ws : List Key) (l : Limits)
     (h : checkAnfSpecialize m out ws l = true) (args : List PureVal) (v : PureVal) :
     (∃ f, evalPureModule f m args = some v) ↔ (∃ g, evalPureModule g out args = some v) :=
   checkAnfSpecializeAt_sound m out ws ws l h args v
-
-#trjitt_verify_axioms checkAnfSpecialize_sound
 
 private theorem original_index {m : AnfModule} {i : Nat} {d : AnfFunDecl}
     (hd : m.funcs[i]? = some d) (extra : List Key) :
@@ -1390,8 +1381,6 @@ theorem specializeIndependently_sound (m : AnfModule) (roots : List Nat) (l : Li
       exact ⟨⟨List.contains_iff_mem.mpr hm, (original_index hd _).symm⟩, h⟩
     · rfl
 
-#trjitt_verify_axioms specializeIndependently_sound
-
 set_option maxRecDepth 8192 in
 example : evalPureModule 5 (optimizeAnf dictBench) [.scalar 7] = some (.scalar 26) := rfl
 
@@ -1404,8 +1393,6 @@ theorem optimizeAnf_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v 
     · exact checkAnfSpecialize_sound _ _ _ _ (by assumption) _ _
     · rfl
   · rfl
-
-#trjitt_verify_axioms optimizeAnf_sound
 
 /-- Nat.fold with a captured step, a strict state pair and a genuine tail
 back-edge. Each iteration eliminates both the apply and the pair. -/
@@ -1435,9 +1422,6 @@ theorem fold_allocations :
     rcMeasure (optimizeAnf foldBench) 10 = some (42,0) :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms fold_allocations
-
-
 /-- Dynamic list input. Both paths are replayed, and the worker gets only
     the accumulator and list after specializing away the binary closure. -/
 def listBench : AnfModule :=
@@ -1464,8 +1448,6 @@ theorem list_worker :
     ((optimizeAnf listBench).funcs.map (·.params.length)) = [1,2] ∧
     count (optimizeAnf listBench) = ⟨0,0,0,2⟩ :=
   ⟨rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms list_worker
 
 /-- A runtime search tree with empty, leaf and five-field colored node
     constructors. Pass the comparison method in a one-field dictionary. -/
@@ -1507,8 +1489,6 @@ theorem rbtree_dictionary_specialized :
     evalPureModule 48 (optimizeAnf rbtreeBench) [.scalar 3,.ctor 2 []] = some (.scalar 99) :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms rbtree_dictionary_specialized
-
 /-- A direct call remains visible when inlining is disabled. Both captures
     and actual arguments still have to agree with the worker signature. -/
 def noInline : Limits := { inlineDepth := 0 }
@@ -1520,8 +1500,6 @@ set_option maxRecDepth 8192 in
 theorem direct_saturation :
     count (optimizeAnf dictBench noInline) = ⟨0,0,0,3⟩ ∧
     rcMeasure (optimizeAnf dictBench noInline) 15 = some (42,0) := ⟨rfl,rfl⟩
-
-#trjitt_verify_axioms direct_saturation
 
 /-- The only call lives in the default. Replaying a different default
     must fail even when every explicit alternative still agrees. -/
@@ -1543,8 +1521,6 @@ theorem tooth_default_refused :
     evalPureModule 16 (optimizeAnf (defaultBench 2) noInline) [.ctor 2 []] = some (.scalar 2) :=
   ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_default_refused
-
 /-- #tooth. A one-argument call to a binary PAP must not become a direct call.
 The pure program returns a function. A forged worker drops the capture. -/
 def unsaturated : AnfModule :=
@@ -1560,10 +1536,7 @@ theorem tooth_unsaturated_refused :
       ⟨[{ name := "bad", params := [(0,.owned)], body := .ret (.var 0) }],0⟩
       [plain 0 1] = false ∧ specialize? unsaturated = none := ⟨rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_unsaturated_refused
-
 end Sinter.Perceus.Specialize
-
 
 namespace Sinter.Perceus.Inline
 open TailModMonoid
@@ -1630,7 +1603,6 @@ theorem sweep_sound (todo : List (Nat × Plan)) (ds : Table) (g : Nat) (vs : Lis
   | nil => rfl
   | cons a as ih => exact (one_sound ds a.1 a.2 g vs v).trans (ih _)
 
-#trjitt_verify_axioms sweep_sound
 def signature (d : AnfFunDecl) :=
   (d.name,d.params,d.layout.scalarParams,d.layout.scalarResult,d.layout.wideResult)
 
@@ -1647,7 +1619,6 @@ theorem sweep_signature (todo : List (Nat × Plan)) (ds : Table) (g : Nat) :
       simp only [Option.map_some]
       split <;> rfl
 
-#trjitt_verify_axioms sweep_signature
 end Sinter.Perceus.Inline
 
 namespace Sinter.Perceus
@@ -1660,12 +1631,8 @@ theorem inlineSmallFuncs_sound (m : AnfModule) (args : List PureVal) (v : PureVa
     (∃ j, evalPureModule j (inlineSmallFuncs m) args = some v) :=
   Inline.sweep_sound _ _ _ _ _
 
-#trjitt_verify_axioms inlineSmallFuncs_sound
-
 theorem inlineSmallFuncs_signatures (m : AnfModule) (i : Nat) :
     (inlineSmallFuncs m).funcs[i]?.map Inline.signature = m.funcs[i]?.map Inline.signature :=
   Inline.sweep_signature _ _ _
-
-#trjitt_verify_axioms inlineSmallFuncs_signatures
 
 end Sinter.Perceus

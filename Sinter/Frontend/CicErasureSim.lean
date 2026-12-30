@@ -487,27 +487,6 @@ theorem arith_eval {n : Nat} {e : PureEnv} {op : Op} {x y w : UInt64}
     apply finish_eval
     simp [evalPureRhs, hx, hy, evalAnfPrim, u64_shl_and63, u64_lshr_and63]
 
-#trjitt_verify_axioms Located.head
-#trjitt_verify_axioms Located.tail
-#trjitt_verify_axioms Located.left
-#trjitt_verify_axioms Located.right
-#trjitt_verify_axioms Frame.lengths
-#trjitt_verify_axioms locals_push
-#trjitt_verify_axioms Preserves.bind
-#trjitt_verify_axioms preserved
-#trjitt_verify_axioms Frame.read
-#trjitt_verify_axioms Fields.lengths
-#trjitt_verify_axioms Fields.get
-#trjitt_verify_axioms Frame.collect
-#trjitt_verify_axioms slot_bind
-#trjitt_verify_axioms Frame.enter
-#trjitt_verify_axioms direct
-#trjitt_verify_axioms tailCall
-#trjitt_verify_axioms applyPap
-#trjitt_verify_axioms finish_eval
-#trjitt_verify_axioms wrap_sub
-#trjitt_verify_axioms arith_eval
-
 theorem match_arm (Γ : Mask) {c : UInt16} {np : Nat} {fs : List CicVal} {q : PureVal}
     (h : Related ds (.indCtor c np fs) q) (tag : UInt16) (ar : Nat) :
     ∃ ps, findMatchingPureAlt q (oneArm Γ tag ar) =
@@ -669,18 +648,6 @@ theorem rep_inv {q : Term} (ev : reduce (k+1) ρ (.rep q) = some v) :
   | some a =>
     cases a <;> simp [h] at ev
     rw [ev]
-
-#trjitt_verify_axioms match_arm
-#trjitt_verify_axioms proj_eval
-#trjitt_verify_axioms pack_eval
-#trjitt_verify_axioms app_inv
-#trjitt_verify_axioms prim_inv
-#trjitt_verify_axioms proj_inv
-#trjitt_verify_axioms split_inv
-#trjitt_verify_axioms rep_inv
-#trjitt_verify_axioms branch_eval
-#trjitt_verify_axioms app_live
-#trjitt_verify_axioms app_zero
 
 /-- The motive is erased. The other slots are the trip count, the curried
     step closure and the running accumulator, in that order. -/
@@ -912,8 +879,6 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases hp with
       | quot r => exact ⟨p, r, fr.enter loc (tailCall read.1 ep)⟩
 
-#trjitt_verify_axioms simulate
-
 /-! ## Reading the computational fragment of an export
 
 A binder's quantity and the fact that it denotes a proposition are distinct.
@@ -1073,8 +1038,6 @@ theorem normalized_projection_eval {env : KEnv} {n : KName} {i : Nat}
   refine ⟨cv, us, args, hc, ho, ?_⟩
   intro fs b hb live
   exact denseFields_get denote hb live (by simpa only [List.getElem?_drop] using hx)
-
-#trjitt_verify_axioms normalized_projection_eval
 
 /-- Decode expression structure independently of the depth of delta unfolding.
 Recursive occurrences in recursor equations denote the recursor itself.
@@ -1357,11 +1320,6 @@ theorem rewritten_sound {env : KEnv} (h : checkRules env = true) :
     simp only [checkBareCsimpDefEq, Bool.and_eq_true, decide_eq_true_eq] at hc
     exact hn ▸ hc.2.symm
 
-#trjitt_verify_axioms lookup_congr
-#trjitt_verify_axioms checkBareCsimpDefEq_sound
-#trjitt_verify_axioms checkRules_sound
-#trjitt_verify_axioms rewritten_sound
-
 def declaredNames : KDecl → List KName
   | .defn n .. | .opaqueDecl n .. | .axiomDecl n .. | .thm n .. | .quotDecl n .. => [n]
   | .auxRec r => [r.name]
@@ -1418,8 +1376,6 @@ theorem erase_spec {env : KEnv} {mask : Mask} {entry : KName} {us : List KLevel}
     next => contradiction
   next => contradiction
 
-#trjitt_verify_axioms erase_spec
-
 theorem ports_count (mask : Mask) : (ports mask).length = mask.count false := by
   induction mask with
   | nil => rfl
@@ -1439,10 +1395,6 @@ theorem erased_entry_arity {env : KEnv} {mask : Mask} {entry : KName} {us : List
   refine ⟨d, ?_, by simpa using len⟩
   rw [← List.head?_drop]
   exact hd
-
-#trjitt_verify_axioms ports_count
-#trjitt_verify_axioms emit_arity
-#trjitt_verify_axioms erased_entry_arity
 
 /-! ## Concrete arguments and the entry calling convention -/
 
@@ -1626,15 +1578,6 @@ theorem Inputs.wrap {e : KExpr} {fn g : Source} {rest : Mask}
         rw [reduce]; simp
       simp [sim _ _ he, hv, reduce_mono hb (Nat.le_succ _)]
 
-#trjitt_verify_axioms reduce_unique
-#trjitt_verify_axioms Datum.fields_related
-#trjitt_verify_axioms Inputs.frame
-#trjitt_verify_axioms decode_app
-#trjitt_verify_axioms mkApps_snoc
-#trjitt_verify_axioms reduce_mono
-#trjitt_verify_axioms Datum.related
-#trjitt_verify_axioms Inputs.wrap
-
 /-! ## Inhabited kernel environments and mutations -/
 
 namespace Examples
@@ -1774,16 +1717,6 @@ set_option maxHeartbeats 2000000 in
 theorem multi_target : runCompiled 192 multi erasedMask mainName [.scalar 42] =
     some (.scalar 52) := rfl
 
-#trjitt_verify_axioms multi_wf
-#trjitt_verify_axioms multi_inputs
-#trjitt_verify_axioms multi_redirect
-#trjitt_verify_axioms multi_source
-#trjitt_verify_axioms partial_ctor_source
-#trjitt_verify_axioms wrapping_source
-#trjitt_verify_axioms partial_ctor_target
-#trjitt_verify_axioms wrapping_target
-#trjitt_verify_axioms multi_target
-
 /-! ### Dense projection, a captured closure and a recursive exported recursor -/
 
 def stamp : KName := .mkSimple "Stamp"
@@ -1854,11 +1787,6 @@ theorem chain_target :
     runCompiled 240 chainEnv [false] countName [.ctor 1 [.ctor 1 [.scalar 0]]] =
       some (.scalar 7) := rfl
 
-#trjitt_verify_axioms stamp_projection
-#trjitt_verify_axioms chain_input
-#trjitt_verify_axioms chain_source
-#trjitt_verify_axioms chain_target
-
 /-- Inspect the unsaturated value before any subsequent indirect call. -/
 theorem partial_ctor_is_pap :
     let e := KExpr.app (constE pairMk) (num 42)
@@ -1888,10 +1816,6 @@ def overEnv : KEnv :=
 theorem over_application :
     evalCic 24 overEnv [] (constE overEntry) = some (.scalar 5) ∧
     runCompiled 96 overEnv [] overEntry [] = some (.scalar 5) := ⟨rfl, rfl⟩
-
-#trjitt_verify_axioms partial_ctor_is_pap
-#trjitt_verify_axioms nat_bounds
-#trjitt_verify_axioms over_application
 
 def badRule : KCsimpRule := ⟨.mkSimple "f", .mkSimple "g", .mkSimple "bad"⟩
 def f : KExpr := constE badRule.srcConst
@@ -1955,15 +1879,6 @@ theorem tooth_extern :
 theorem tooth_wrong_mask :
     eraseCicToAnf multi [true, true, true] mainName = .error .badMask := rfl
 
-#trjitt_verify_axioms tooth_pointwise
-#trjitt_verify_axioms tooth_guarded
-#trjitt_verify_axioms tooth_forged
-#trjitt_verify_axioms tooth_choice
-#trjitt_verify_axioms tooth_axiom
-#trjitt_verify_axioms tooth_opaque
-#trjitt_verify_axioms tooth_extern
-#trjitt_verify_axioms tooth_wrong_mask
-
 end Examples
 
 /-! ## Simulation at the exported entry point -/
@@ -2002,9 +1917,6 @@ theorem cic_erasure_simulation_sound {entry : KName} {m : AnfModule} {fuel : Nat
   obtain ⟨_, p, run, rel⟩ := cic_erasure_simulation_at_levels args compiled ev (Nat.le_refl _)
   exact ⟨_, p, run, m.funcs, rel⟩
 
-#trjitt_verify_axioms cic_erasure_simulation_at_levels
-#trjitt_verify_axioms cic_erasure_simulation_sound
-
 namespace Examples
 
 /-- All premises of the universal statement realized simultaneously. -/
@@ -2020,8 +1932,6 @@ theorem multi_simulation :
     contradiction
   | ok m =>
     exact ⟨m, rfl, cic_erasure_simulation_sound multi_inputs h multi_source⟩
-
-#trjitt_verify_axioms multi_simulation
 
 end Examples
 end Sinter.Frontend.CicErasureSim

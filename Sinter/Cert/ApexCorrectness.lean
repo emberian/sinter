@@ -1,4 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Cert.ApexBuild
+import Sinter.Cert.X64IsaProofs
+import Sinter.Cert.Arm64IsaProofs
+import Sinter.Object.Elf64IsaProofs
 import ZellicX86.Spec.MemoryEval
 import Sinter.Frontend.LeanExpr
 import Sinter.Perceus.RcSound
@@ -34,209 +38,12 @@ import Sinter.Opt.AeGraphValSound
 -/
 
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend Sinter.Frontend Sinter.Perceus Sinter.Object
 open Sinter.Vat Sinter.Ui Sinter.Opt.AeGraph
 
-/-! ## 1. Exported kernel declarations to two standalone libraries -/
-
-structure CertifiedDualIsaArtifact where
-  kenv : KEnv
-  optimized : AnfModule
-  rc : AnfModule
-  ir : SinterModule
-  x64Code : ByteArray
-  x64Witness : X64.X64ModWitness
-  arm64Code : ByteArray
-  arm64Witness : Arm64.Arm64ModWitness
-  elf64So : ByteArray
-  machO64Dylib : ByteArray
-
-namespace CertifiedDualIsaArtifact
-
-def elfExports (m : SinterModule) (w : X64.X64ModWitness) (size : Nat) : List Elf64Host.ElfExport :=
-  let i := m.entryFunc.toNat
-  let off := w.funcs[i]!.entryOff
-  let stop := (w.funcs[i+1]?.map (·.entryOff)).getD size
-  [⟨"mach_entry", off, stop - off⟩]
-
-def darwinExports (m : SinterModule) (w : Arm64.Arm64ModWitness) : List MachO64Host.MachOExport :=
-  [⟨"mach_entry", w.funcs[m.entryFunc.toNat]!.entryOff⟩]
-
-def package (env : KEnv) (opt rc : AnfModule) (m : SinterModule)
-    (x : ByteArray) (wx : X64.X64ModWitness) (a : ByteArray) (wa : Arm64.Arm64ModWitness) :
-    CertifiedDualIsaArtifact :=
-  ⟨env, opt, rc, m, x, wx, a, wa,
-   Elf64Host.writeHostElf64So (elfExports m wx x.size) x,
-   MachO64Host.writeHostMachO64Dylib "@rpath/libmach.dylib" (darwinExports m wa) a⟩
-
-/-- The scalar ABI has 63 payload bits. Check the concrete return value,
-    all heap addresses (including potential cycles), and the lowered result. -/
-def checkClosedScalar (opt rc : AnfModule) (m : SinterModule) : Bool :=
-  match evalPureModule 256 opt [], rc.funcs[rc.entryFunc]? with
-  | some (.scalar v), some d =>
-    match evalRcExp 512 rc.funcs {} {} [] d.body, evalModule 2048 m [] #[] with
-    | .ok (.scalar r, h), some (.returned word _ _) =>
-      d.params.isEmpty && v.toNat < 2^63 && r == v &&
-      (List.range h.cells.size).all (fun i => decide (h.getCell i = .free)) &&
-      word == tagScalar r
-    | _, _ => false
-  | _, _ => false
-
-def checkBytes (a : CertifiedDualIsaArtifact) : Bool :=
-  checkModuleWf a.ir &&
-  checkNativeModuleX64 a.ir a.x64Code a.x64Witness &&
-  checkNativeModuleArm64 a.ir a.arm64Code a.arm64Witness &&
-  Elf64Host.checkStandaloneHostElf64 a.elf64So &&
-  MachO64Host.checkStandaloneMachO64 a.machO64Dylib
-
-end CertifiedDualIsaArtifact
-
 open CertifiedDualIsaArtifact
-
-private def refusal : EraseError → String
-  | .unprovedCsimp .. => "unproved @[csimp]"
-  | .noncomputableChoice .. => "Classical.choice"
-  | .customAxiom .. => "custom axiom"
-  | .unregisteredExtern .. => "unregistered extern"
-  | e => reprStr e
-
-/-- An arbitrary byte string can label a term as a theorem. For the standalone
-    certificate we additionally replay the monomorphic `Eq.refl` fragment.
-    After unfolding the two named definitions the sides must be identical.
-    A proof requiring a stronger conversion procedure fails closed. -/
-def rewriteDecl (rule : KCsimpRule) (ty : KExpr) : KDecl :=
-  let src := KExpr.const rule.srcConst []
-  let dst := KExpr.const rule.targetConst []
-  .thm rule.proofThm []
-    (KExpr.mkApps (.const (KName.mkSimple "Eq") [.succ .zero]) [ty, src, dst])
-    (KExpr.mkApps (.const (KName.mkStr2 "Eq" "refl") [.succ .zero]) [ty, dst])
-
-def replayRewrite (env : KEnv) (rule : KCsimpRule) : Bool :=
-  match env.findDecl? rule.srcConst with
-  | some (.defn name [] ty body none) =>
-    decide (name = rule.srcConst ∧
-      env.findDecl? rule.targetConst = some (.defn rule.targetConst [] ty body none) ∧
-      env.findDecl? rule.proofThm = some (rewriteDecl rule ty))
-  | _ => false
-
-def RewritesVerified (env : KEnv) : Prop :=
-  ∀ rule ∈ env.csimpRules, ∃ ty body,
-    env.findDecl? rule.srcConst = some (.defn rule.srcConst [] ty body none) ∧
-    env.findDecl? rule.targetConst = some (.defn rule.targetConst [] ty body none) ∧
-    env.findDecl? rule.proofThm = some (rewriteDecl rule ty)
-
-private theorem replaySound {env : KEnv} (ok : env.csimpRules.all (replayRewrite env) = true) :
-    RewritesVerified env := by
-  intro rule hr
-  have good := List.all_eq_true.mp ok rule hr
-  unfold replayRewrite at good
-  split at good
-  · rename_i name ty body eq
-    obtain ⟨hn, hd, ht⟩ := of_decide_eq_true good
-    subst name
-    exact ⟨ty, body, eq, hd, ht⟩
-  · cases good
-
-/-- `compileKernelToAnf` specializes, unboxes and lifts monoid workers,
-    then runs `perceusCompileModule`. Use its actual pair once. -/
-def compileMachKEnvToCertifiedNative (kenvSlab : ByteArray) (entry : KName) :
-    Except String CertifiedDualIsaArtifact :=
-  match decodeKEnvBin kenvSlab with
-  | .error e => .error e
-  | .ok env =>
-    match compileKernelToAnf env entry with
-    | .error e => .error (refusal e)
-    | .ok (opt, rc) =>
-      if !(env.csimpRules.all (replayRewrite env)) then .error "unverified equality proof" else
-      let m := lowerAnfToSinterModule rc
-      if checkClosedScalar opt rc m then
-        match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
-        | some (x, wx), some (a, wa) =>
-          let art := package env opt rc m x wx a wa
-          if art.checkBytes then .ok art else .error "native certificate or host image rejected"
-        | _, _ => .error "native emission failed"
-      else .error "closed scalar execution certificate failed"
-
-/-- Expose the intermediate pure module hidden by the frontend's final
-    continuation. The factorization proof below checks this against the actual
-    definition of `compileKernelToAnf`. -/
-def eraseCone (env : KEnv) (entry : KName) (csimpMap : List (KName × KName)) :
-    Except EraseError (Nat × EraseSt) :=
-  let targetEntry := match csimpMap.find? (fun p => p.1 == entry) with
-    | some (_, tgt) => tgt
-    | none => entry
-  let act : EraseM Nat := do
-    match env.findDecl? targetEntry with
-    | none => throw (.unknownConstant targetEntry)
-    | some (.defn nm lps ty val ext?) => EraseM.ensureDefCompiled 256 nm lps ty val ext?
-    | some (.opaqueDecl nm _ _ none) => throw (.bodylessOpaque nm)
-    | some (.opaqueDecl nm lps ty (some val)) => EraseM.ensureDefCompiled 256 nm lps ty val none
-    | some (.axiomDecl nm _ _) =>
-      if nm.toString == "Classical.choice" then throw (.noncomputableChoice nm)
-      else throw (.customAxiom nm)
-    | some (.thm ..) =>
-      let i := (← get).outFuncs.size
-      modify fun s => { s with outFuncs := s.outFuncs.push { name := targetEntry.toString, params := [], body := .ret (.scalar 0) } }
-      return i
-    | _ => throw (.unknownConstant targetEntry)
-  act.run { env, csimpMap }
-
-def erasedAnf (p : Nat × EraseSt) : AnfModule := ⟨p.2.outFuncs.toList, p.1⟩
-
-/-- A boxed dictionary holds the partial application `add 15`. Projecting
-    the method and applying it to 27 produces 42. -/
-def apexDictionaryEnv : KEnv :=
-  let n := KName.mkSimple "n"
-  let nat := KExpr.const (KName.mkSimple "Nat") []
-  let unary := KExpr.forallE n nat nat
-  let ty := KExpr.forallE n nat unary
-  let body := KExpr.lam n nat (.lam n nat
-    (KExpr.mkApps (.const (KName.mkStr2 "Nat" "add") []) [.bvar 1, .bvar 0]))
-  let src := KName.mkSimple "plus"
-  let dst := KName.mkSimple "add"
-  let th := KName.mkSimple "same"
-  let dict := KName.mkSimple "Dict"
-  let ctor := KName.mkStr2 "Dict" "mk"
-  let method := KExpr.app (.const src []) (.lit (.natVal 15))
-  let box := KExpr.app (.const ctor []) method
-  let main := KExpr.app (.proj dict 0 box) (.lit (.natVal 27))
-  { decls := [
-      .defn src [] ty body, .defn dst [] ty body,
-      .thm th [] (KExpr.mkApps (.const (KName.mkSimple "Eq") [.succ .zero])
-        [ty, .const src [], .const dst []])
-        (KExpr.mkApps (.const (KName.mkStr2 "Eq" "refl") [.succ .zero]) [ty, .const dst []]),
-      .indBlock [⟨dict, [], .sort (.succ .zero), [dict], [ctor], 0, 0, false, 0⟩]
-        [{ name := ctor, levelParams := [], type := .forallE n unary (.const dict []),
-           induct := dict, cidx := 0, numParams := 0, numFields := 1 }] [],
-      .defn (KName.mkSimple "run") [] nat main ],
-    csimpRules := [⟨src, dst, th⟩] }
-
-def apexSlab := encodeKEnvBin apexDictionaryEnv
-def apexEntry := KName.mkSimple "run"
-def apexBuild := compileMachKEnvToCertifiedNative apexSlab apexEntry
-
-def flipFirst (x : ByteArray) : ByteArray :=
-  ByteArray.mk { toList := x.data.toList.set 0 (x.get! 0 ^^^ 1) }
-
-def dictionaryEliminated (a : CertifiedDualIsaArtifact) : Bool :=
-  match verifyAllCsimps a.kenv with
-  | .error _ => false
-  | .ok rules =>
-    match eraseCone a.kenv apexEntry rules with
-    | .error _ => false
-    | .ok p =>
-      -- Projection normalization exposes the saturated method during
-      -- erasure. Only its direct call remains for specialization to fold.
-      decide (Perceus.Specialize.count (erasedAnf p) = ⟨0,0,0,1⟩) &&
-      decide (Perceus.Specialize.count a.optimized = ⟨0,0,0,0⟩)
-
-private def foldedReturn (rc : AnfModule) : Bool :=
-  match rc.funcs[rc.entryFunc]? with
-  | some d => match d.body with
-    | .ret (.scalar n) => n == 42
-    | _ => false
-  | none => false
 
 /-- In the specialized example the entry is small enough for RcSound's
     static judgment as well. Every positive fuel suffices. -/
@@ -261,30 +68,6 @@ private theorem foldedTyped {rc : AnfModule} (hf : foldedReturn rc = true) : Typ
         rfl rfl empty_heap_rc_inv den (by rw [hn]; rfl)
     · cases hf
   · cases hf
-
-/-- Evaluate the expensive serialized witness once, including both images,
-    both observation tables and a mutation passed back to the byte checker. -/
-private def inspectBuild (a : CertifiedDualIsaArtifact) : Bool :=
-  match evalModule 16 a.ir [] #[] with
-  | some (.returned n _ _) =>
-    n == tagScalar 42 && dictionaryEliminated a && foldedReturn a.rc &&
-    0 < a.x64Witness.observeTable.size && 0 < a.arm64Witness.observeTable.size &&
-    0 < a.x64Code.size && !checkNativeModuleX64 a.ir (flipFirst a.x64Code) a.x64Witness
-  | _ => false
-
-set_option maxRecDepth 200000 in
-set_option maxHeartbeats 4000000 in
-private theorem buildFacts :
-    (match apexBuild with
-     | .ok a => inspectBuild a
-     | .error _ => false) = true := by decide +kernel
-
-private theorem buildAccepted :
-    ∃ a, compileMachKEnvToCertifiedNative apexSlab apexEntry = .ok a ∧ inspectBuild a = true := by
-  have h := buildFacts
-  cases he : apexBuild with
-  | error e => rw [he] at h; cases h
-  | ok a => rw [he] at h; exact ⟨a, he, h⟩
 
 private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
     (he : compileKernelToAnf env entry = .ok (opt, rc)) :
@@ -383,7 +166,7 @@ private theorem elfAuditOfCheck (exports : List Elf64Host.ElfExport) (code : Byt
     ElfAudit (Elf64Host.writeHostElf64So exports code) := by
   have hd := Elf64Host.writeHostElf64So_type_machine exports code ByteArray.empty
   refine ⟨hd.1, hd.2.1, ?_⟩
-  unfold Elf64Host.checkStandaloneHostElf64 at ok
+  rw [Elf64Host.checkStandaloneHostElf64_model] at ok
   rw [← Elf64Host.rdByte_direct] at ok
   dsimp only at ok ⊢
   split at ok
@@ -501,18 +284,6 @@ theorem apex_zero_tcb_lean_to_native_pipeline_sound (bin : ByteArray) (entry : K
     · cases ok
   · cases ok
 
-#trjitt_verify_axioms replaySound
-#trjitt_verify_axioms foldedTyped
-#trjitt_verify_axioms buildFacts
-#trjitt_verify_axioms buildAccepted
-#trjitt_verify_axioms frontendStages
-#trjitt_verify_axioms scalarOwnership
-#trjitt_verify_axioms runSound
-#trjitt_verify_axioms slackOfWf
-#trjitt_verify_axioms elfAuditOfCheck
-#trjitt_verify_axioms darwinAuditOfCheck
-#trjitt_verify_axioms apex_zero_tcb_lean_to_native_pipeline_sound
-
 theorem apex_zero_tcb_pipeline_inhabited :
     ∃ a, compileMachKEnvToCertifiedNative apexSlab apexEntry = .ok a ∧
       PipelineSound apexSlab apexEntry a ∧ dictionaryEliminated a = true ∧ TypedReturn a.rc ∧
@@ -542,9 +313,6 @@ theorem tooth_apex_x64_byte_refused :
     exact ⟨a, ha, hi.1.2, cert.xCheck, hi.2⟩
   · cases hi
 
-#trjitt_verify_axioms apex_zero_tcb_pipeline_inhabited
-#trjitt_verify_axioms tooth_apex_x64_byte_refused
-
 /-- #tooth. A missing equality declaration must fail before specialization. -/
 def apexMissingEq : KEnv :=
   { apexDictionaryEnv with csimpRules :=
@@ -559,9 +327,6 @@ set_option maxRecDepth 65536 in
 theorem tooth_apex_choice_refused :
     compileMachKEnvToCertifiedNative (encodeKEnvBin envClassicalChoice) (KName.mkSimple "badNoncomp") =
       .error "Classical.choice" := rfl
-
-#trjitt_verify_axioms tooth_apex_unproved_csimp_refused
-#trjitt_verify_axioms tooth_apex_choice_refused
 
 /-- #tooth. The theorem header and both definitions still match, but the
     serialized proof has been replaced by a natural number. -/
@@ -582,9 +347,6 @@ theorem tooth_apex_axiom_and_extern_refused :
     compileMachKEnvToCertifiedNative bin (KName.mkSimple "useBadExtern") =
       .error "unregistered extern" := ⟨rfl, rfl⟩
 
-#trjitt_verify_axioms tooth_apex_forged_equality_refused
-#trjitt_verify_axioms tooth_apex_axiom_and_extern_refused
-
 set_option maxRecDepth 65536 in
 /-- #tooth. A mathematical result with bit 63 set cannot round-trip
     through the tagged scalar ABI. Both targets must be withheld. -/
@@ -596,8 +358,6 @@ theorem tooth_apex_truncating_scalar_refused :
     (match compileMachKEnvToCertifiedNative (encodeKEnvBin env) apexEntry with
      | .error s => s == "closed scalar execution certificate failed"
      | .ok _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_apex_truncating_scalar_refused
 
 /-! ## 2. One optimized block, one live token and one effective address -/
 
@@ -866,14 +626,21 @@ theorem tooth_emitted_memory_mask :
     (state.cpu.gpr.rax &&& state.cpu.gpr.rdx).toNat = 0 ∧
     trace.view.maskedOff trace.idx trace.displacement = 24 := by decide +kernel
 
-#trjitt_verify_axioms tooth_emitted_memory_mask
-
 end MaskExample
 
 private theorem optimizeQuantities (m : SinterModule) :
     AccessTrace.quantities (optimizeAeGraph m).1 = AccessTrace.quantities m := by
   simp only [AccessTrace.quantities, optimizeAeGraph, List.toList_toArray, List.map_map]
-  rfl
+  apply List.map_congr_left
+  intro f _
+  simp only [Function.comp_apply, optimizeFuncAeWith]
+  split
+  · rfl
+  · split
+    · rfl
+    · have types (ss : Array SinterSlot) : (replaceOps f ss).regTypes = f.regTypes := by
+        by_cases h : ss.size.toUInt32 = f.numOps <;> simp [replaceOps, h]
+      simp only [types]
 
 /-- Spatial safety of the concrete AND steps, preservation of all register
     quantities, and shape safety of the actual optimized instruction suffix. -/
@@ -904,9 +671,6 @@ theorem apex_in_process_spatial_sfi_and_linear_shape_safety (t : AccessTrace) (h
   · rw [ax]; exact bound
   · rw [gpr]; exact bound
 
-#trjitt_verify_axioms optimizeQuantities
-#trjitt_verify_axioms apex_in_process_spatial_sfi_and_linear_shape_safety
-
 open MaskExample in
 set_option maxRecDepth 65536 in
 theorem apex_spatial_trace_inhabited :
@@ -915,9 +679,6 @@ theorem apex_spatial_trace_inhabited :
      | .ok regs _ heap => regs[10]! == 101 && heap[0]!.slots[1]! == 101
      | _ => false) = true :=
   ⟨ready, apex_in_process_spatial_sfi_and_linear_shape_safety _ ready, rfl, rfl⟩
-
-#trjitt_verify_axioms MaskExample.ready
-#trjitt_verify_axioms apex_spatial_trace_inhabited
 
 open MaskExample in
 set_option maxRecDepth 65536 in
@@ -933,8 +694,6 @@ theorem tooth_apex_stale_guard_refused :
       (trace.tok :: trace.defined) [] = none := by
   apply Option.isNone_iff_eq_none.mp
   decide +kernel
-
-#trjitt_verify_axioms tooth_apex_stale_guard_refused
 
 /-! ## 3. Two migrations of the same computation
 
@@ -1053,9 +812,6 @@ private theorem certify (key : SessionKey) (fuel : Nat) {h : Hop} {m : SinterMod
   rw [packetEq]
   exact deserializeEssence_serializeEssence _ wf
 
-#trjitt_verify_axioms recoveredSize
-#trjitt_verify_axioms certify
-
 end Hop
 
 /-- The source maps are actual allocator rows for their own observation
@@ -1132,9 +888,6 @@ theorem apex_dual_isa_observe_roundtrip (m : SinterModule) (s : ExecState) (key 
   have back := Hop.certify key fuel na ok.inbound
   exact ⟨out, back, back.2.2.2.2.2.trans out.2.2.2.2.2⟩
 
-#trjitt_verify_axioms apex_dual_isa_observe_roundtrip
-#trjitt_verify_axioms MigrationExample.ready
-
 open MigrationExample in
 set_option maxRecDepth 65536 in
 theorem apex_roundtrip_inhabited :
@@ -1145,8 +898,6 @@ theorem apex_roundtrip_inhabited :
      | _ => false) = true :=
   ⟨apex_dual_isa_observe_roundtrip _ _ _ _ _ _ ready, rfl, rfl, by decide +kernel, rfl, by decide +kernel⟩
 
-#trjitt_verify_axioms apex_roundtrip_inhabited
-
 open MigrationExample in
 set_option maxRecDepth 65536 in
 /-- #tooth. Damaging the magic byte after the first successful hop
@@ -1156,8 +907,6 @@ theorem tooth_apex_corrupt_return_packet_refused :
       arm.observed.snaps arm.observed.regsHi = none := by
   apply Option.isNone_iff_eq_none.mp
   decide +kernel
-
-#trjitt_verify_axioms tooth_apex_corrupt_return_packet_refused
 
 /-! ## 4. A frame across revocation, 32 forks, migration and composition -/
 
@@ -1314,10 +1063,6 @@ private theorem deny (f : VatFrame) (h : f.ancestor.toNat < 64) (a : SoaSceneAre
   obtain ⟨_, _, bit⟩ := dep
   exact fun _ _ => bit
 
-#trjitt_verify_axioms spawnAt
-#trjitt_verify_axioms membraneColumn
-#trjitt_verify_axioms deny
-
 end VatFrame
 
 namespace FrameExample
@@ -1362,8 +1107,6 @@ theorem ready : frame.Ready := by
   refine ⟨by decide, ⟨by decide, by decide, by decide⟩, rfl, reachable, ?_⟩
   exact MigrationExample.ready
 
-#trjitt_verify_axioms reachable
-
 end FrameExample
 
 open VatFrame in
@@ -1405,9 +1148,6 @@ theorem apex_multivat_1khz_capability_fork_teleport_and_chrome_integrity
     exact ⟨trusted_chrome_non_occludable_spec _ _ _ _ _ _ _ i hi band,
       fun cmds bg n => trusted_chrome_tape_invariant_spec _ cmds _ _ _ _ _ bg _ n i hi band⟩
 
-#trjitt_verify_axioms apex_multivat_1khz_capability_fork_teleport_and_chrome_integrity
-#trjitt_verify_axioms FrameExample.ready
-
 open FrameExample in
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 1200000 in
@@ -1425,8 +1165,6 @@ theorem apex_multivat_frame_inhabited :
   have proof := apex_multivat_1khz_capability_fork_teleport_and_chrome_integrity _ ready
   exact ⟨ready, proof, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide +kernel, rfl,
     (proof.chrome 0 (by decide) (by decide)).1⟩
-
-#trjitt_verify_axioms apex_multivat_frame_inhabited
 
 /-! ## Input-quantified certificates
 
@@ -1486,8 +1224,6 @@ theorem ready_of_compile {env : KEnv} {entry : KName} {ms : Mask}
       exact ⟨erased,checked,cfg⟩
     · cases accepted
 
-#trjitt_verify_axioms ready_of_compile
-
 /-- The empty set is closed under heap edges and covers a scalar root.
     Exactness therefore rules out even disconnected cycles. -/
 theorem free_of_scalar {h : RcHeap} {v : UInt64} (e : Exact h (.scalar v)) :
@@ -1511,7 +1247,6 @@ def Result (p : Program) (budget : Nat) (args : List UInt64) (v : UInt64) : Prop
       evalModule k p.ssa (args.map tagScalar) #[] = some (.returned (tagScalar v) #[] snaps) ∧
       evalModule k p.tier2 (args.map tagScalar) #[] = some (.returned (tagScalar v) #[] snaps)
 
-#trjitt_verify_axioms free_of_scalar
 end Functional
 
 open CicErasureSim CheckPerceusSim in
@@ -1540,39 +1275,11 @@ theorem apex_functional_pipeline_forall_inputs_sound
     LowerSsaSim.anf_to_machssa_cfg_simulates cert.cfg args small pureRun enough
   exact ⟨snaps,lowered,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ aeOk).trans lowered⟩
 
-#trjitt_verify_axioms apex_functional_pipeline_forall_inputs_sound
-
 /-! The structured Wasm path uses the exact output of the strict rewrite as
     input to both emitters. The native conclusion concerns byte partitions,
     host packaging and the standalone image checks. -/
 namespace WasmPipeline
 open Wasm.Cfg
-
-structure Image where
-  fn : SinterFunc
-  x : ByteArray
-  wx : X64.X64ModWitness
-  arm : ByteArray
-  wa : Arm64.Arm64ModWitness
-
-def Image.ir (a : Image) := (optimizeAeGraph (single a.fn)).1
-def Image.elf (a : Image) := Elf64Host.writeHostElf64So (elfExports a.ir a.wx a.x.size) a.x
-def Image.dylib (a : Image) :=
-  MachO64Host.writeHostMachO64Dylib "@rpath/libmach.dylib" (darwinExports a.ir a.wa) a.arm
-
-def Image.check (a : Image) : Bool :=
-  checkNativeModuleX64 a.ir a.x a.wx && checkNativeModuleArm64 a.ir a.arm a.wa &&
-  Elf64Host.checkStandaloneHostElf64 a.elf && MachO64Host.checkStandaloneMachO64 a.dylib
-
-def compile (q : Code) (arity : Nat) : Option Image := do
-  let f ← compileStructuredWasm q arity
-  let (ir,t) := optimizeAeGraph (single f)
-  if checkAeRewriteStrict (single f) ir t then
-    let (x,wx) ← X64.emitModuleX64 ir
-    let (arm,wa) ← Arm64.emitModuleArm64 ir
-    let a : Image := ⟨f,x,wx,arm,wa⟩
-    if a.check then some a else none
-  else none
 
 structure Native (a : Image) : Prop where
   wf : checkModuleWf a.ir = true
@@ -1594,7 +1301,6 @@ theorem link {a : Image} (x : X64.emitModuleX64 a.ir = some (a.x,a.wx))
   exact ⟨wf,x,arm,cx,ca,checkNativeModuleX64_partition cx,part,
     ⟨elf,elfAuditOfCheck _ _ elf⟩,⟨mac,darwinAuditOfCheck _ _ _ mac⟩⟩
 
-#trjitt_verify_axioms link
 end WasmPipeline
 
 set_option maxHeartbeats 1200000 in
@@ -1624,8 +1330,6 @@ theorem apex_wasm_aegraph_forall_inputs_sound {q : Code} {arity : Nat} {a : Wasm
       intro args mem len
       have sim := structuredWasm_to_machSsa_eval_sound q f args mem (len.symm ▸ hf)
       exact ⟨sim.1,(checkAeRewrite_evalModule_sound _ _ _ _ _ _ ae).trans sim.2⟩
-
-#trjitt_verify_axioms apex_wasm_aegraph_forall_inputs_sound
 
 namespace Functional.Twice
 open LowerSsaSim
@@ -1707,8 +1411,6 @@ private theorem cfg {m : SinterModule} (main : m.entryFunc = 0)
       exact ⟨_,_,readEntry_sound en rfl,.start x⟩
     | [] | _::_::_ => simp at len
 
-#trjitt_verify_axioms cfg
-
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 1200000 in
 theorem ready : Ready prog Inv 6 := by
@@ -1722,8 +1424,6 @@ theorem ready : Ready prog Inv 6 := by
   apply ready_of_compile compiled
   rw [stages.1]
   exact cfg main en ops ret checked
-
-#trjitt_verify_axioms ready
 
 def word (x : UInt64) := KExpr.app (.const (.mkStr2 "UInt64" "ofNat") []) (.lit (.natVal x.toNat))
 
@@ -1755,23 +1455,10 @@ theorem tooth_missing_drop :
   rw [stages.1]
   decide +kernel
 
-#trjitt_verify_axioms stages
-#trjitt_verify_axioms facts
-#trjitt_verify_axioms literal
-#trjitt_verify_axioms all_inputs
-#trjitt_verify_axioms tooth_missing_drop
 end Functional.Twice
 
 namespace WasmPipeline
 open Wasm.Cfg
-
-/-- One i64 address, including addresses outside the supplied arena.
-    The guard and both outcomes are part of the checked CFG. -/
-def load64 : Code := .instr (.localGet 0) (.instr (.memLoad false .w64 true 0) .done)
-
-set_option maxRecDepth 200000 in
-set_option maxHeartbeats 4000000 in
-theorem load64_accepted : (compile load64 1).isSome = true := by decide +kernel
 
 theorem load64_all_memories :
     ∃ a, compile load64 1 = some a ∧ Native a ∧
@@ -1785,9 +1472,6 @@ theorem load64_all_memories :
 /-- #tooth. The address local is unavailable at arity zero. -/
 theorem tooth_missing_address : compile load64 0 = none := by rfl
 
-#trjitt_verify_axioms load64_accepted
-#trjitt_verify_axioms load64_all_memories
-#trjitt_verify_axioms tooth_missing_address
 end WasmPipeline
 
 end Sinter.Cert

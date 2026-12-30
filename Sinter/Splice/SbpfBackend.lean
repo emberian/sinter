@@ -24,7 +24,7 @@ Builds directly on `Trjitt.Sbpf` (`Version.v3`), `Trjitt.SbpfSem`, `Trjitt.SbpfE
        `.consumablePtr` read-only slice base pointer to be reused as a scratch register *after*
        its loads complete!).
 2. **Universal Frame & Weave Soundness (`auditSpliceInsnsLoop_frame_sound`, `checkSpliceWeave_sound`)**:
-   - Proves (`#trjitt_verify_axioms`) over `Trjitt.Sbpf.stepInsn` / `ExecSteps` that any woven
+   - Proves over `Trjitt.Sbpf.stepInsn` / `ExecSteps` that any woven
      splice accepted by `checkSpliceWeave`, `checkSliceCallSite`, and `FactCtx.checkPreconds`
      refines its pure `pureSpec`, preserves **every** live caller register `r ∈ liveCallerRegs`,
      pinned `r9`, frame pointer `r10`, all caller stack-frame spill slots (`st'.mem.stack = st.mem.stack`),
@@ -93,10 +93,6 @@ theorem prepend_runFuel {prog : VerifiedProgram} {sys : SyscallHandler}
 
 end ExecSteps
 
-#trjitt_verify_axioms ExecSteps.single
-#trjitt_verify_axioms ExecSteps.trans
-#trjitt_verify_axioms ExecSteps.prepend_runFuel
-
 /-- Expand one `Trjitt.Sbpf.Insn` into 1 (or 2 for `lddw`) `Option Insn` slots. -/
 def insnToSlots (i : Insn) : List (Option Insn) :=
   match i with
@@ -158,9 +154,6 @@ theorem slotsEmbeddedAt_cons_single {prog : VerifiedProgram} {pcBase : Nat}
   have hidx : pcBase + 1 + k = pcBase + (k + 1) := by omega
   rw [hidx, hget (k + 1) hk1]
   rfl
-
-#trjitt_verify_axioms slotsEmbeddedAt_append
-#trjitt_verify_axioms slotsEmbeddedAt_cons_single
 
 /-! ## 2. Well-Formed Solana Guest Memory (`HeapMemWf`) & Direct Heap/Stack Lemmas -/
 
@@ -385,18 +378,6 @@ theorem writeBytesLE_get!_outside (b : ByteArray) (off : Nat) (w : MemWidth) (va
         byteArray_get!_set!_ne _ (off + 1) idx _ (by omega),
         byteArray_get!_set!_ne _ off idx _ (by omega)]
 
-#trjitt_verify_axioms heapMemWf_of_memLayoutEq
-#trjitt_verify_axioms sextInt64_ofNat_int16
-#trjitt_verify_axioms sextInt64_nonneg_int16
-#trjitt_verify_axioms heap_addr_toNat
-#trjitt_verify_axioms heap_load_word
-#trjitt_verify_axioms heap_load_b4
-#trjitt_verify_axioms heap_store_word
-#trjitt_verify_axioms heap_store_b4
-#trjitt_verify_axioms byteArray_get!_set!_ne
-#trjitt_verify_axioms byteArray_get!_set!_self
-#trjitt_verify_axioms writeBytesLE_get!_outside
-
 /-! ## 3. Parametric `SbpfSplice` Contract, Forward Instruction Auditor & `checkSpliceWeave` -/
 
 /-- Parametric `sBPFv3` splice pairing a target-agnostic pure Lean `pureSpec` with a
@@ -589,10 +570,7 @@ theorem auditSpliceInsnsLoop_prefix {sp : SbpfSplice} {bodyWritable : List Reg} 
     cases i <;> simp only [List.cons_append, auditSpliceInsnsLoop, Bool.and_eq_true, Bool.false_eq_true] at h ⊢
     all_goals exact ⟨h.1, ih ys _ h.2⟩
 
-#trjitt_verify_axioms auditSpliceInsnsLoop_slots_eq_one
-#trjitt_verify_axioms auditSpliceInsnsLoop_prefix
-
-/-! ## 4. Universal Frame & Refinement Soundness for `checkSpliceWeave` (`#trjitt_verify_axioms`) -/
+/-! ## 4. Universal Frame & Refinement Soundness for `checkSpliceWeave` -/
 
 /-- Any continuing step of `solanaBuiltinSyscallHandler` modifies ONLY `r0`, `mem`, `returnData`,
     `returnProgramId`, and `cu`, leaving every register `r ≠ 0` (`r1..r10`) unchanged! -/
@@ -829,8 +807,6 @@ theorem solanaBuiltinSyscallHandler_preserves_nonzero_reg
       injection hcont with hEq; rw [← hEq]; exact set0_ne _ 0 (by dsimp only; exact consume_regs hc)
   exact hMain st st' hcont
 
-#trjitt_verify_axioms solanaBuiltinSyscallHandler_preserves_nonzero_reg
-
 /-- Invariant asserting that every `(k, reg) ∈ intact` currently holds the heap base address
     `VADDR_HEAP_V3 + UInt64.ofNat sliceOffsets[k]` of a valid slice in `st.mem.heap`. -/
 def IntactSlicePtrsHold (sp : SbpfSplice) (sliceOffsets : List Nat) (st : VmState)
@@ -915,7 +891,7 @@ private theorem audited_store_heap_frame
   · left; omega
   · right; omega
 
-/-- **Multi-Instruction Audited Splice Frame Theorem (`#trjitt_verify_axioms`):**
+/-- **Multi-Instruction Audited Splice Frame Theorem:**
     Across ANY straight-line audited splice body `body : List Insn` embedded at `pcBase`,
     stepping `ExecSteps` through `body`:
     1. Preserves `RegsWf`, `HeapMemWf`, and `frames`,
@@ -1197,8 +1173,6 @@ theorem auditSpliceInsnsLoop_frame_sound
               stPreSys stSys r hne0 hsys
           · cases hstepCopy
 
-#trjitt_verify_axioms auditSpliceInsnsLoop_frame_sound
-
 /-- Proof-carrying refinement certificate for an `SbpfSplice`. -/
 structure SbpfSpliceCert (sp : SbpfSplice) : Prop where
   refines :
@@ -1240,7 +1214,7 @@ structure SbpfSpliceCert (sp : SbpfSplice) : Prop where
         (∀ post ∈ sp.postconds, ∀ (hlt : post.sliceParamIdx < sliceOffsets.length),
           post.inv.denote heapAfter sliceOffsets[post.sliceParamIdx])
 
-/-- **Mechanized `checkSpliceWeave_sound` Theorem (`#trjitt_verify_axioms`):**
+/-- **Mechanized `checkSpliceWeave_sound` Theorem:**
     Combining a splice's local `SbpfSpliceCert` with `checkSliceCallSite`, `FactCtx.checkPreconds`,
     and `checkSpliceWeave` guarantees:
     1. All preconditions flow soundly from `FactCtx.holds` into the machine proof,
@@ -1358,8 +1332,6 @@ theorem checkSpliceWeave_sound
           hregFrame 10 (sub_not_in 10 hno10),
           fun r hrLive => hregFrame r (sub_not_in r (List.all_eq_true.mp hliveDisj r hrLive)),
           houtE, hpostE⟩
-
-#trjitt_verify_axioms checkSpliceWeave_sound
 
 /-! ## 5. Zero-GC High-Level Contract Language (`ContractStm`), Pure Evaluator & Inlined `sBPFv3` Compiler -/
 
@@ -1569,10 +1541,10 @@ def allocContractVars (numVars : Nat) (usableCalleeRegs : List Reg := [7, 8]) : 
     (init := (([] : List ContractVarLoc), 0))
     fun (acc, nextSlot) v =>
       if h : v < pool.length then
-        (acc ++ [.calleeReg pool[v]], nextSlot)
+        (.calleeReg pool[v] :: acc, nextSlot)
       else
-        (acc ++ [.frameSlot nextSlot], nextSlot + 1)
-  { locs := locsList.toArray, numFrameSlots := spills }
+        (.frameSlot nextSlot :: acc, nextSlot + 1)
+  { locs := locsList.reverse.toArray, numFrameSlots := spills }
 
 /-- Backward live-variable analysis over `ContractStm` so `checkSpliceWeave` protects every
     caller variable live after each `spliceCall`! -/
@@ -1875,7 +1847,7 @@ def verifyDecodeStructuralLoop (ver : Version) (text : ByteArray) (numSlots : Na
     else
       .ok insns
 
-/-- **Exact Equivalence with `Trjitt.Sbpf.verifyDecodeLoopWithMode` (`#trjitt_verify_axioms`):**
+/-- **Exact Equivalence with `Trjitt.Sbpf.verifyDecodeLoopWithMode`:**
     Whenever `numSlots - pc ≤ fuel`, `verifyDecodeStructuralLoop` returns the exact same result as
     `Trjitt.Sbpf.verifyDecodeLoopWithMode`! -/
 theorem verifyDecodeStructuralLoop_eq_wf (ver : Version) (text : ByteArray) (numSlots : Nat)
@@ -1917,8 +1889,6 @@ theorem verifyDecodeStructuralLoop_eq_wf (ver : Version) (text : ByteArray) (num
               have hpos := insn.slots_pos
               exact ih (pc + insn.slots) (insns.set! pc (some insn)) (by omega)
     · simp [hlt]
-
-#trjitt_verify_axioms verifyDecodeStructuralLoop_eq_wf
 
 /-- $O(N)$ structurally-recursive streaming `sBPFv3` byte-list decoder & static validator:
     walks `text.data.toList` in one linear pass (avoiding $O(N^2)$ `ByteArray.get! (pc * 8)` list

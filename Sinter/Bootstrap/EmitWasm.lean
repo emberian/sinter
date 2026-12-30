@@ -102,8 +102,6 @@ set_option maxRecDepth 65536 in
 theorem mkWasmTier1LowerFunc_wf :
     checkModuleWf { funcs := #[mkWasmTier1LowerFunc], entryFunc := 0 } = true := rfl
 
-#trjitt_verify_axioms mkWasmTier1LowerFunc_wf
-
 /-! ## 2. Wasm 2.0 `simd128` Benchmark Modules (BLAKE3, Flexbox `f32x4`, LZ4 Bitmask) -/
 
 /-- Encode unsigned LEB128 for deterministic in-Lean `.wasm` binary synthesis. -/
@@ -296,7 +294,7 @@ private def shiftCalleeIds (delta : UInt16) (fn : SinterFunc) : SinterFunc :=
     | some s                                  => s
     | none                                    => .trap 0).toArray
   let args : Array VReg := ((List.range (fn.argsSlab.size / 2)).map fun i =>
-    Trjitt.FastByteSlab.baReadU16LE fn.argsSlab (2 * i)).toArray
+    Sinter.Ir.Slab.baReadU16LE fn.argsSlab (2 * i)).toArray
   SinterFunc.ofSlots fn.name fn.arity fn.retTy fn.regTypes fn.blocks slots args
 
 def buildStep2Module : Option SinterModule := do
@@ -372,8 +370,6 @@ theorem sampleFpSimdNativeMod_x64_arm64_certified :
        checkNativeModuleArm64 t2Mod aCode aWit &&
        xCode.size > 60 && aCode.size > 60
      | _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms sampleFpSimdNativeMod_x64_arm64_certified
 
 /-- Render concrete `Step2Cert.lean` certifying `buildStep2Module`'s exact x86-64 ELF64 `.so`
     and AArch64 Mach-O64 `.dylib` machine-code bytes in Lean + `con-ron --verified` + `nanoda_bin`! -/
@@ -497,7 +493,7 @@ def renderStep2CertLean (mod : SinterModule)
   let machoExStr := "[" ++ String.intercalate ", " ((List.range nf).map fun fi =>
     "{ name := \"" ++ mod.funcs[fi]!.name ++ "\", codeOff := " ++ toString armWit.funcs[fi]!.entryOff ++ " }") ++ "]"
   "/- SPDX-License-Identifier: AGPL-3.0-only -/\n" ++
-  "import Sinter.Bootstrap.EmitWasm\n\n" ++
+  "import Sinter.Bootstrap.EmitWasm\nimport Sinter.Object.Elf64IsaProofs\n\n" ++
   "set_option autoImplicit false\n" ++
   "set_option maxRecDepth 131072\n" ++
   "set_option maxHeartbeats 16000000\n\n" ++
@@ -530,10 +526,6 @@ def renderStep2CertLean (mod : SinterModule)
   "    let bs := step2MacosDylib.data.toList\n" ++
   "    rdU32List bs 0 = MH_MAGIC_64 ∧ rdU32List bs 4 = CPU_TYPE_ARM64 ∧ rdU32List bs 12 = MH_DYLIB :=\n" ++
   "  writeHostMachO64Dylib_header _ _ _\n\n" ++
-  "#trjitt_verify_axioms machStep2_x64_binary_certified\n" ++
-  "#trjitt_verify_axioms machStep2_x64_so_header_certified\n" ++
-  "#trjitt_verify_axioms machStep2_arm64_binary_certified\n" ++
-  "#trjitt_verify_axioms machStep2_arm64_dylib_header_certified\n\n" ++
   "end Sinter.Bootstrap.Wasm\n"
 
 end Sinter.Bootstrap.Wasm

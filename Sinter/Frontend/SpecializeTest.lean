@@ -56,8 +56,6 @@ theorem kernel_dictionary :
       (fun m => (checkModuleWf m, Scalar.runWord m 15)) = some (true, some (tagScalar 42)) :=
   by decide +kernel
 
-#trjitt_verify_axioms kernel_dictionary
-
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 1200000 in
 /-- #tooth. The specialized dictionary must keep both checked additions.

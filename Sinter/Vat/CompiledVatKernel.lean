@@ -1,4 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
+import Lean.Elab.Tactic.Basic
 import Sinter.Bootstrap.SbpfBootstrap
 import Sinter.Ui.ComputeRaster
 
@@ -25,6 +27,7 @@ set_option autoImplicit false
 set_option maxRecDepth 32768
 set_option maxHeartbeats 6000000
 
+set_option Elab.async false
 namespace Sinter.Vat.Compiled
 
 open Sinter.Ir Sinter.Bootstrap Sinter.Bootstrap.BuildM Sinter.Ui
@@ -160,6 +163,7 @@ private theorem eval_validate (tick : SinterFunc) (v : Views) (raw req : UInt64)
     evalModule 64 (moduleWith tick 0) [raw, req] v.table =
       some (.returned (checkWords v ((raw >>> 56) &&& 255) ((raw >>> 48) &&& 255)
         ((raw >>> 32) &&& 65535) (raw.toUInt32 + 0).toUInt64 req) v.table []) := by
+  rw [evalModule_eq_indexed]
   kernel_rfl
 
 private theorem unpack_fields (raw : UInt64) :
@@ -238,7 +242,7 @@ theorem compiled_revokeMembrane_eq_spec (tick : SinterFunc) (v : Views) (b : Mem
   let ok := bit (m.toUInt64 < 64)
   let bits := if ok != 0 then (1 : UInt64) <<< (m.toUInt64 &&& 63) else 0
   have run : evalModule 12 (moduleWith tick 1) [m.toUInt64] v.table =
-      some (.returned ok { v with ctl := v.ctl.atomicOr64 bits }.table []) := by kernel_rfl
+      some (.returned ok { v with ctl := v.ctl.atomicOr64 bits }.table []) := by rw [evalModule_eq_indexed]; kernel_rfl
   have he : (m.toUInt64 < 64) ↔ m.toNat < 64 := by
     rw [UInt64.lt_iff_toNat_lt, UInt8.toNat_toUInt64]; rfl
   rw [run]
@@ -260,7 +264,7 @@ theorem compiled_chrome_clamp_non_occludable (tick : SinterFunc) (v : Views)
     chrome ≤ max y chrome := by
   let result := if bit (y.toUInt64 < chrome.toUInt64) != 0 then chrome.toUInt64 else y.toUInt64
   have run : evalModule 4 (moduleWith tick 2) [off, y.toUInt64, chrome.toUInt64] v.table =
-      some (.returned result { v with tape := v.tape.writeMasked .w32 off 8 result }.table []) := by kernel_rfl
+      some (.returned result { v with tape := v.tape.writeMasked .w32 off 8 result }.table []) := by rw [evalModule_eq_indexed]; kernel_rfl
   have eq : result = (max y chrome).toUInt64 := by
     simp only [result, bit_ne, decide_eq_true_eq, UInt32.toUInt64_lt]
     rw [UInt32.max_def]
@@ -270,10 +274,6 @@ theorem compiled_chrome_clamp_non_occludable (tick : SinterFunc) (v : Views)
   rw [UInt32.max_def]
   simp only [UInt32.le_iff_toNat_le]
   split <;> omega
-
-#trjitt_verify_axioms compiled_validateCap_eq_spec
-#trjitt_verify_axioms compiled_revokeMembrane_eq_spec
-#trjitt_verify_axioms compiled_chrome_clamp_non_occludable
 
 private def invoke (fid : UInt16) (xs : List VReg) : BuildM VReg := do
   let (off, n) ← pushArgs xs
@@ -422,11 +422,10 @@ def vatModule : SinterModule := moduleWith tickFunc 0
 set_option maxRecDepth 131072 in
 theorem vatModule_wf :
     (checkModuleWf vatModule && checkObserveBounded tickFunc 64) = true := by
+  rw [checkModuleWf_eq_fast]
   decide +kernel
 
-#trjitt_verify_axioms vatModule_wf
-
-open Trjitt.FastByteSlab in
+open Sinter.Ir.Slab in
 private def probe (gen : UInt16) (revoked : UInt64) : Views :=
   let blank := ByteArray.mk (Array.replicate 48 0)
   let view (n : UInt64) (bytes : ByteArray) : ArenaView := ⟨0, 31, n, bytes⟩
@@ -452,8 +451,5 @@ theorem tooth_revoked_ancestor_refused :
   unfold vatModule
   rw [eval_validate]
   kernel_rfl
-
-#trjitt_verify_axioms tooth_stale_gen_refused
-#trjitt_verify_axioms tooth_revoked_ancestor_refused
 
 end Sinter.Vat.Compiled

@@ -175,14 +175,6 @@ theorem trace_agreement (x y : D.Cut seed) (g : (D.bridge seed).Run x y) :
     trace c D.emitC ((D.skew seed).down.run g).val (D.tgt x.point) :=
   (interval (x.segment y g.down)).2.2.2.1
 
-#trjitt_verify_axioms Positive.ranked
-#trjitt_verify_axioms Cut.advance
-#trjitt_verify_axioms interval
-#trjitt_verify_axioms Cut.segment
-#trjitt_verify_axioms Cut.mono
-#trjitt_verify_axioms skew
-#trjitt_verify_axioms trace_agreement
-
 /-- Finite realization needs no rank. Empty concrete replies are allowed. -/
 theorem matchRun (x : D.Cut seed) {n z} (f : iter a n (D.src x.point) = some z) :
     ∃ y : D.Cut seed, y.index = x.index+n ∧ D.src y.point = z := by
@@ -310,14 +302,6 @@ def splitInterprets (pos : D.Positive) (seed : D.Match) : (D.skew seed).SplitInt
       omega
   agrees := by intro r o g h _; rfl
 
-#trjitt_verify_axioms matchRun
-#trjitt_verify_axioms realizes
-#trjitt_verify_axioms block
-#trjitt_verify_axioms finish
-#trjitt_verify_axioms observes
-#trjitt_verify_axioms observesWithin
-#trjitt_verify_axioms splitInterprets
-
 /-- Enough instructions for n blocks give at least n abstract steps.
 Empty replies between blocks consume no part of the concrete budget. -/
 theorem progressPrefix (wf : D.Ranked) (x : D.Cut seed) {k z}
@@ -425,13 +409,6 @@ theorem forward_liveness (wf : D.Ranked) (seed : D.Match) :
   · exact (Nat.add_sub_cancel' large).symm
   · exact Nat.sub_pos_of_lt lt
 
-#trjitt_verify_axioms progressPrefix
-#trjitt_verify_axioms boundedLive
-#trjitt_verify_axioms uniformLiveness
-#trjitt_verify_axioms haltedSoundness
-#trjitt_verify_axioms runningSoundness
-#trjitt_verify_axioms forward_liveness
-
 /-- Erase the clock for clients interested only in the original machines.
 Each concrete run is now measured directly by the underlying instruction count. -/
 def raw (D : Diagram a c E M) (seed : D.Match) : Skew (runs a) (runs c) where
@@ -472,10 +449,6 @@ theorem raw_observesWithin (wf : D.Ranked) (seed : D.Match) :
   obtain ⟨y, g, k, cap, run, eq, _⟩ := raw_completion wf x f.property
   exact ⟨y, g, ⟨k,run⟩, ⟨cap,cap⟩, Subtype.ext eq⟩
 
-#trjitt_verify_axioms raw
-#trjitt_verify_axioms raw_completion
-#trjitt_verify_axioms raw_observesWithin
-
 /-- All guarantees concern the same skew, the same visit at entry,
 and the same instruction counter. The index n requests n+1 steps. -/
 structure Implementation (D : Diagram a c E M) (seed : D.Match) where
@@ -493,11 +466,7 @@ def lift (pos : D.Positive) (cap : 0 < M) (seed : D.Match) : D.Implementation se
     boundedLive pos.ranked seed cap, fun n => live_of_ticks (boundedLive pos.ranked seed cap n),
     haltedSoundness pos seed, runningSoundness D seed⟩
 
-#trjitt_verify_axioms lift
-
 end Diagram
-#trjitt_verify_axioms trace_add
-#trjitt_verify_axioms clocked_iter
 namespace Examples
 
 def slot : Bool → Option Bool
@@ -600,13 +569,6 @@ theorem tooth_premature_branch_slack_refused :
     ¬ Simulates Branch.self Branch.Silent Branch.said Branch.said.of :=
   ⟨Branch.self_observes, Branch.no_residual, Branch.no_simulation⟩
 
-#trjitt_verify_axioms seven
-#trjitt_verify_axioms implemented
-#trjitt_verify_axioms seven_mid_reply
-#trjitt_verify_axioms tooth_short_suffix
-#trjitt_verify_axioms erased
-#trjitt_verify_axioms tooth_unranked_stutter_breaks_liveness
-#trjitt_verify_axioms tooth_premature_branch_slack_refused
 /-- An eliminated instruction alternates with a real instruction forever.
 The rank pays for exactly one empty reply at a time. -/
 def alternating : Diagram (fun b : Bool => some (!b)) Sinter.Towers.Examples.tick Unit 1 where
@@ -649,10 +611,6 @@ theorem tooth_rank_does_not_separate_visits :
   have bad : 1 ≤ 0 := (s.lift y x ⟨0,rfl⟩).val.down
   exact Nat.not_succ_le_zero _ bad
 
-#trjitt_verify_axioms alternating
-#trjitt_verify_axioms alternating_ranked
-#trjitt_verify_axioms tooth_rank_does_not_separate_visits
-
 /-- Each abstract tick requires two concrete instructions. Every state
 recurs, and the half-reply ends at the very same machine state. -/
 def paired : Diagram Sinter.Towers.Examples.tick Sinter.Towers.Examples.tick Unit 2 where
@@ -675,9 +633,6 @@ theorem tooth_unstamped_loop :
   let x := paired.start ()
   have bad : 0 = 1 := congrArg Subtype.val (s.lift x x ⟨1,rfl⟩).property
   contradiction
-
-#trjitt_verify_axioms paired
-#trjitt_verify_axioms tooth_unstamped_loop
 
 end Examples
 
@@ -796,14 +751,6 @@ theorem body_slot_skew (o : Oracle) (x y : UInt64) (p q : Boundary)
     ⟨Diagram.lift ?_ (by decide) _⟩⟩
   · exact fun _ => bounds.1.1
   · exact fun _ => bounds.2.1
-
-#trjitt_verify_axioms window_run
-#trjitt_verify_axioms silent_trace
-#trjitt_verify_axioms fragment
-#trjitt_verify_axioms x_iter
-#trjitt_verify_axioms arm_iter
-#trjitt_verify_axioms widths
-#trjitt_verify_axioms body_slot_skew
 
 end Native
 

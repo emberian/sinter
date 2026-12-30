@@ -159,8 +159,6 @@ theorem decode_encode (i : Inst) : decode (encode i) = some i := by
     simp only [encode, packet, Binary.opcode, Scan.literal, List.length_cons, List.length_nil]
     rfl
 
-#trjitt_verify_axioms decode_encode
-
 theorem word_fixtures :
     encode (.binary .iAdd 1 2 3 4 5 6) = [0x000700ea,1,2,3,4,5,6] ∧
     decode [0x000900e6,1,2,3,4,5,6,7,8] = some (.cas 1 2 3 4 5 6 7 8) ∧
@@ -170,9 +168,6 @@ theorem word_fixtures :
 theorem tooth_packet_refused :
     decode [0x000600ea,1,2,3,4,5,6] = none ∧ decode [0x000300e1,2,3,4] = none ∧
     decode [0x000600e7,1,2,3,4,5] = none ∧ decode [0x00060156,1,2,3,3,4] = none := by decide
-
-#trjitt_verify_axioms word_fixtures
-#trjitt_verify_axioms tooth_packet_refused
 
 /-! ## Standalone instruction typing
 
@@ -372,8 +367,6 @@ theorem load_store_orders (m : Semantics) (a : Storage) (x : Id) :
     ((Atomic.store x).legal m a = true → m.order = .relaxed ∨ m.order = .release) := by
   cases h : m.order <;> simp [Atomic.legal, h, Order.acquires, Order.releases]
 
-#trjitt_verify_axioms load_store_orders
-
 def exampleEnv : Env where
   bound := 32
   deviceScope := true
@@ -427,10 +420,6 @@ theorem tooth_acquire_store_refused :
     validate exampleEnv (.memoryBarrier 11 4) = none ∧
     validate { exampleEnv with deviceScope := false } (.memoryBarrier 17 7) = none ∧
     validate exampleEnv (.memoryBarrier 3 12) = none ∧ semanticsOf 0x106 = none := by decide
-
-#trjitt_verify_axioms scoped_examples
-#trjitt_verify_axioms tooth_missing_workgroup_memory
-#trjitt_verify_axioms tooth_acquire_store_refused
 
 /-! ## One linearization point per atomic instruction -/
 
@@ -504,8 +493,6 @@ private theorem scalar_spec (request : Lane → Bool) (xs : List Lane) (base : U
         cases h : request i <;>
           simp [scalarFetch, Binary.eval, h, (ih _).2, bump]
 
-#trjitt_verify_axioms scalar_spec
-
 /-- The elected lane reserves the popcount in one fetch-add. Each participant
 adds its exclusive ballot rank to the broadcast old counter. -/
 def coalesce (active pred : Lane → Bool) (base : UInt32) : (Lane → Option UInt32) × UInt32 :=
@@ -514,18 +501,16 @@ def coalesce (active pred : Lane → Bool) (base : UInt32) : (Lane → Option UI
   (fun i => if mask 0 i then some (base + bitCount mask .exclusiveScan i) else none,
     Binary.iAdd.eval base count)
 
-theorem wave32_ballot_atomic_coalesce_sound (active pred : Lane → Bool) (base : UInt32) :
+theorem subgroup32_ballot_atomic_coalesce_sound (active pred : Lane → Bool) (base : UInt32) :
     let scalar := scalarFetch (fun i => active i && pred i) (List.finRange 32) base
-    let wave := coalesce active pred base
-    wave.2 = scalar.2 ∧ ∀ i : Lane, wave.1 i = scalar.1 i.val := by
+    let subgroup := coalesce active pred base
+    subgroup.2 = scalar.2 ∧ ∀ i : Lane, subgroup.1 i = scalar.1 i.val := by
   have h := scalar_spec (fun i => active i && pred i) (List.finRange 32) base
   refine ⟨h.1.symm, ?_⟩
   intro i
   rw [h.2]
   simp [coalesce, ballot, bitCount, lanes, List.getElem?_eq_getElem, i.isLt]
   rfl
-
-#trjitt_verify_axioms wave32_ballot_atomic_coalesce_sound
 
 theorem ballot_scan_is_iadd (active pred : Lane → Bool) (g : Scan) (i : Lane) :
     bitCount (ballot active pred) g i =
@@ -538,8 +523,6 @@ theorem ballot_scan_is_iadd (active pred : Lane → Bool) (g : Scan) (i : Lane) 
     cases ha : active j <;> cases hp : pred j <;>
       simp [ballot, ha, hp, UInt32.ofNat_add, UInt32.add_comm] at ih ⊢ <;>
       simp [ih, UInt32.add_comm]
-
-#trjitt_verify_axioms ballot_scan_is_iadd
 
 /-! ## Executable workgroup
 
@@ -686,8 +669,6 @@ theorem atomic_iadd_step (w : Workgroup) (i : Tid) (p x r : Id) (a : Storage)
   intros
   simp_all
 
-#trjitt_verify_axioms atomic_iadd_step
-
 def duo (ops : List (Nat × Operation)) : Workgroup where
   members := [(0,0),(0,1)]
   threads i := { code := ops, reg := fun _ => 1,
@@ -713,9 +694,6 @@ theorem tooth_collective :
     (step w (0,0)).map (fun u => (u.threads (0,1)).seen .workgroup (0,0)) = some 0 ∧
     (coalesce (fun _ => true) (· == 4) 12).1 4 = some 12 ∧
     bitCount (ballot (fun _ => true) (· == 4)) .inclusiveScan 4 = 1 := by decide
-
-#trjitt_verify_axioms two_lane_execution
-#trjitt_verify_axioms tooth_collective
 
 /-! ## Histograms and reservation queues
 
@@ -745,8 +723,6 @@ theorem reserve_spec (w : Workgroup) (r : Request) (b : Nat) :
     simp [reserve, issueAtomic, Atomic.modify, Workgroup.put, Thread.write, Binary.eval]
   · simp [reserve, issueAtomic, Atomic.modify, Workgroup.put, Thread.write, Binary.eval, h]
 
-#trjitt_verify_axioms reserve_spec
-
 def serve (w : Workgroup) : List Request → List UInt32 × Workgroup
   | [] => ([], w)
   | r :: rs =>
@@ -766,8 +742,6 @@ theorem serve_sum (w : Workgroup) (rs : List Request) (b : Nat) :
       UInt32.add_assoc, UInt32.ofNat_add]
     by_cases h : b = r.bin <;> simp [weight, h]
 
-#trjitt_verify_axioms serve_sum
-
 /-- A bin's final count is independent of the permutation, and every returned
 old count includes exactly the contributions to that bin before its issue. -/
 theorem histogram_linearizable (w : Workgroup) (input pre : List Request)
@@ -784,8 +758,6 @@ theorem histogram_linearizable (w : Workgroup) (input pre : List Request)
     induction pre generalizing w with
     | nil => exact congrArg some (reserve_spec w r r.bin).1
     | cons a pre ih => exact ih (reserve w a).2
-
-#trjitt_verify_axioms histogram_linearizable
 
 open VulkanHostApi.Worklist
 
@@ -807,8 +779,6 @@ theorem queue_refines_chain {n : Nat} (w : Workgroup) (tid : Fin n → Tid)
     have next := ih (reserve w (queueRequest tid count i)).2 (by rw [update]; exact tail)
     exact ⟨by simp only [List.map_cons, serve, next.1, spec.1, head]; rfl, next.2⟩
 
-#trjitt_verify_axioms queue_refines_chain
-
 /-- No overflow, arbitrary capacity and any permutation of the invocations.
 The issued intervals have unique owners and cover the entire usable prefix. -/
 theorem atomic_worklist_linearizable {n : Nat} (w : Workgroup) (tid : Fin n → Tid)
@@ -829,8 +799,6 @@ theorem atomic_worklist_linearizable {n : Nat} (w : Workgroup) (tid : Fin n → 
   rw [refinement.2]
   exact ⟨sum, _, refinement.1, chain, unique, cover⟩
 
-#trjitt_verify_axioms atomic_worklist_linearizable
-
 theorem histogram_and_queue_fixture :
     let w := duo []
     let rs : List Request := [⟨(0,0),3,1⟩, ⟨(0,1),4,1⟩, ⟨(0,0),3,1⟩]
@@ -848,9 +816,6 @@ theorem tooth_lost_update :
     stale + 1 ≠ (serve w [r,{ r with thread := (0,1) }]).2.words (.workgroup,0) ∧
     checkCounter 0xffffffff (fun _ : Fin 2 => 1) = false := by decide
 
-#trjitt_verify_axioms histogram_and_queue_fixture
-#trjitt_verify_axioms tooth_lost_update
-
 /-! ## Scope and operation fixtures -/
 
 /-- A paired publication advances a consumer's version frontier exactly on
@@ -867,8 +832,6 @@ theorem scoped_publication (producer consumer : Tid) (src dst : Scope) (m n : Se
   all_goals
     repeat' split
     all_goals simp_all
-
-#trjitt_verify_axioms scoped_publication
 
 def messagePassing (src dst : Scope) : Workgroup :=
   let producer : Tid := (0,0)
@@ -891,7 +854,7 @@ def handoff (src dst : Scope) : Option (UInt32 × Nat) :=
     (t.reg 3, t.seen .workgroup (0,0))
 
 /-- #tooth A subgroup fence on either side cannot carry the producer's
-ordinary writes to another wave. -/
+ordinary writes to another subgroup. -/
 theorem tooth_scope_handoff :
     handoff .workgroup .workgroup = some (17,9) ∧
     handoff .subgroup .workgroup = some (17,0) ∧
@@ -915,9 +878,5 @@ theorem tooth_atomic_values :
     Binary.sMax.eval 0xffffffff 1 = 1 ∧ Binary.uMax.eval 0xffffffff 1 = 0xffffffff ∧
     Binary.exchange.eval 5 4 = 4 ∧ Binary.iSub.eval 5 4 = 1 ∧
     Binary.and.eval 5 6 = 4 ∧ Binary.or.eval 5 6 = 7 ∧ Binary.xor.eval 5 6 = 3 := by decide
-
-#trjitt_verify_axioms tooth_scope_handoff
-#trjitt_verify_axioms ballot_elect_execution
-#trjitt_verify_axioms tooth_atomic_values
 
 end Sinter.Gpu.SpirvAtomics

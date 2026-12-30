@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Bootstrap.PerceusBenchWf
-import Sinter.Bootstrap.DynamicPapBench
+import Sinter.Runtime.AllocatorProofs
 
 set_option autoImplicit false
 
@@ -13,12 +13,11 @@ private def forceFuncsCPS : List SinterFunc → (List SinterFunc → Bool) → B
   | f :: fs, k =>
     match f.opsSlab.data.toList with
     | [] => false
-    | b0 :: bs =>
-      let fForced : SinterFunc := { f with opsSlab := ByteArray.mk ⟨b0 :: bs⟩ }
-      forceFuncsCPS fs (fun tl => k (fForced :: tl))
+    -- Preserve the nonempty-slab check and the proof of its decoding.
+    | _ :: _ => forceFuncsCPS fs (fun tl => k (f :: tl))
 
-def rbExecution : Bool :=
-  match rbCompiled with
+private def rbExecutionOn (out : Lowered) : Bool :=
+  match out with
   | .ok (mod, expIdxs) =>
     forceFuncsCPS mod.funcs.toList fun forcedList =>
       let modForced : SinterModule := { mod with funcs := ⟨forcedList⟩ }
@@ -59,20 +58,17 @@ def rbExecution : Bool :=
       | _ => false
   | .error _ => false
 
+def rbExecution : Bool := rbExecutionOn rbCompiled
+
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 131072 in
 theorem rbExecution_ok : rbExecution = true := by
-  unfold rbExecution
-  rw [rbStage]
-  unfold rbRaw lowerKernelBinEntries
-  rw [rbRoundTrip]
+  refine (congrArg rbExecutionOn rbCompiled_eq).trans ?_
   decide +kernel
-
-#trjitt_verify_axioms rbExecution_ok
 
 /-- **Inhabited End-to-End `MACHKENV → ANF-Perceus → SinterSSA` Zero-Alloc RBMap Witness:**
     1. Encodes `step3RbSliceKEnv` to a `MACHKENV` binary DAG slab (`encodeKEnvBin`) and compiles
-       `step3_rbmap_build`, `step3_rbmap_update`, and `step3_rbmap_sum` linked with all Zero-C
+       `step3_rbmap_build`, `step3_rbmap_update`, and `step3_rbmap_sum` linked with all reachable Zero-C
        `Sinter.Runtime.Allocator` procedures (`checkModuleWf = true`, every procedure `arity ≤ 5`), and
     2. Executes `step3_rbmap_build 2` followed by `step3_rbmap_update tree 2 2` over
        `mkFreshHeapArenas`, proving `2` initial 5-field RBTree allocations (`alloc1 == 2`) and
@@ -81,7 +77,5 @@ theorem rbExecution_ok : rbExecution = true := by
 theorem step3BenchModule_wf_and_rbmap_zero_alloc_witness :
     (rbWellFormed && rbExecution) = true := by
   simp [rbWellFormed_ok, rbExecution_ok]
-
-#trjitt_verify_axioms step3BenchModule_wf_and_rbmap_zero_alloc_witness
 
 end Sinter.Bootstrap.Perceus

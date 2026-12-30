@@ -39,11 +39,6 @@ theorem slots_nonoverlap {shift i j : Nat} (lt : i < j) :
   simp only [Nat.shiftLeft_eq]
   omega
 
-#trjitt_verify_axioms geometry
-#trjitt_verify_axioms physical_slot
-#trjitt_verify_axioms slotAddr_injective
-#trjitt_verify_axioms slots_nonoverlap
-
 /-- The roots supplied to the snapshot include every allocated Perceus
     owner. A queued shell can retain a zero header and still be an owner. -/
 def withOwners (h : Heap) (roots : List Nat) :=
@@ -64,9 +59,6 @@ theorem shared_survives {g snap last swept : GC} {roots : List Nat}
     (shared : snap.heap.seg.isOwned i = false) :
     swept.heap.seg.isAllocated i = true :=
   incinerator_satb_never_reclaims_live start valid trace cut (.inl ⟨live,.inl shared⟩)
-
-#trjitt_verify_axioms owner_root
-#trjitt_verify_axioms shared_survives
 
 /-- An isolated region may have arbitrary internal edges, including
     back edges and shared tails. SATB entries count as roots for this cut.
@@ -144,10 +136,6 @@ theorem isolated_reclaimed (h : Isolated dead g) {last : GC}
       · exact False.elim (hi (Segment.allocated_lt e))
   · contradiction
 
-#trjitt_verify_axioms Isolated.publish
-#trjitt_verify_axioms Isolated.scan
-#trjitt_verify_axioms isolated_reclaimed
-
 /-- Instantiate isolation with the complement of actual inductive
     reachability. No acyclicity, bound on path length or incoming-edge
     hypothesis is required. Roots at the cut include pending SATB entries.
@@ -170,8 +158,6 @@ theorem unreachable_reclaimed {last : GC} (roots : List Nat)
   · intro i live j edge dead
     exact live (fun path => dead (.edge path edge))
 
-#trjitt_verify_axioms unreachable_reclaimed
-
 /-- A partial word with one live bit disproves summary-based recycling.
     A word of sentinels can also make an empty segment's summary nonzero. -/
 theorem tooth_summary_is_not_occupancy :
@@ -180,8 +166,6 @@ theorem tooth_summary_is_not_occupancy :
     let b := Segment.ofWords reserved reserved emptyWords rfl rfl rfl
     a.fullSummary = 0 ∧ a.isAllocated 0 = true ∧
     b.fullSummary = 0x80000000 ∧ b.isAllocated 1983 = false := by decide +kernel
-
-#trjitt_verify_axioms tooth_summary_is_not_occupancy
 
 /-- Model a coalesced extent by its base and byte length. Splitting
     consumes the prefix, irrespective of its previous size class. -/
@@ -206,8 +190,6 @@ theorem cross_class_reuse (b n : Nat) :
   refine ⟨?_,by decide,by decide⟩
   simp [takeExtent, Nat.succ_mul]
 
-#trjitt_verify_axioms reuse_conserves
-#trjitt_verify_axioms cross_class_reuse
 /-- The exact xor used on refill, including bit 31. A nonzero
     candidate mask has a first set bit below 32, and that word has
     an actual hole. Every earlier word is full. -/
@@ -236,8 +218,6 @@ theorem summary_tzcnt (s : Segment) (nz : s.fullSummary ^^^ 0xffffffff ≠ 0) :
   rw [test _ (by omega)] at eq
   simpa [lt] using eq
 
-#trjitt_verify_axioms summary_tzcnt
-
 /-- A physical extent is a contiguous sequence of segment addresses.
     The list abstraction tracks individual segments through coalescing,
     including their order and multiplicity. -/
@@ -263,10 +243,6 @@ theorem reformat_conserves_pool (b left n right : Nat) :
   dsimp only
   rw [coalesce_exact b (left+n), coalesce_exact b left n, Nat.add_mul, Nat.add_assoc]
   simp [bases, Nat.mul_assoc, show slots 4 * 16 = slots 7 * 128 by decide]
-
-#trjitt_verify_axioms coalesce_exact
-#trjitt_verify_axioms reformat_conserves_pool
-
 
 open Sinter.Ir
 
@@ -335,10 +311,5 @@ theorem mark_nonclobber (s : Segment) {i j : Nat} (hi : i < 2048) (hj : j < 2048
     · rfl
     · exact (test_putSlot s.markSize hi true i).trans (ite_eq_left rfl)
   · exact (test_putSlot (s.setMark i true).markSize hj true j).trans (ite_eq_left rfl)
-
-#trjitt_verify_axioms epoch_happens_before
-#trjitt_verify_axioms channel_happens_before
-#trjitt_verify_axioms fetch_or_union
-#trjitt_verify_axioms mark_nonclobber
 
 end Sinter.Runtime.IncineratorGc

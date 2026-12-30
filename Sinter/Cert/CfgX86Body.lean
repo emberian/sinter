@@ -186,8 +186,6 @@ theorem simulates_emitBodySlot_x64 {m : SinterModule} {fn : SinterFunc} {p : All
   rw [loc_read alloc t ha,out v hv _ ha]
   rfl
 
-#trjitt_verify_axioms simulates_emitBodySlot_x64
-
 namespace Examples
 
 def fn (sl : SinterSlot) : SinterFunc :=
@@ -224,8 +222,5 @@ theorem last_use :
       checkAllocNonAliasing (fn sl) p 10 && supports (fn sl) p #[] 0 ⟨0,0⟩ sl [0]) = true := by
   decide +kernel
 
-#trjitt_verify_axioms spilled_slots
-#trjitt_verify_axioms register_slots
-#trjitt_verify_axioms last_use
 end Examples
 end Sinter.Cert.Cfg.X

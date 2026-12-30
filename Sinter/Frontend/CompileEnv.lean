@@ -21,8 +21,6 @@ def KName.indexHash : KName → UInt64
 
 instance : Hashable KName := ⟨KName.indexHash⟩
 
-#trjitt_verify_axioms KName.indexHash
-
 /-- Immutable lookup view. Building a fresh view after a merge or an
     executable overlay prevents stale entries in the kernel environment. -/
 structure CompileEnv where

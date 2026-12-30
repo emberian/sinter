@@ -7,6 +7,24 @@ namespace Sinter.Perceus
     Only the first size slots own references, even when capacity is larger. -/
 def arrayObjTag : UInt16 := 0xFFFD
 
+/-- Raw slabs use logical size and capacity. The high byte records the
+    stride in words. The scan byte is always zero, including during CoW. -/
+def rawArrayObjTag : UInt16 := 0xfff8
+
+def rawArrayHeader (stride : Nat) : UInt64 :=
+  packSplitObjHdr 1 rawArrayObjTag 0 stride.toUInt8
+
+/-- Operations carry the statically selected stride. A read returns one
+    scalar, so projections do not create interior pointers or RC roots. -/
+inductive FlatOp where
+  | reserve | literal | replicate | push | set | swap
+  | read (field : Nat) (fallback : Option UInt64)
+  deriving DecidableEq, Repr, Inhabited
+
+def FlatOp.consumes : FlatOp → Bool
+  | .push | .set | .swap => true
+  | _ => false
+
 namespace ArrayLayout
 def sizeOff : UInt32 := 8
 def capOff : UInt32 := 16

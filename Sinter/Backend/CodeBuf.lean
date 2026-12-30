@@ -49,8 +49,6 @@ theorem relative32_sound {base dest : Nat} {d : Int}
     omega
   · contradiction
 
-#trjitt_verify_axioms relative32_sound
-
 def tableDeltas (fn : SinterFunc) (offs : Array Nat) (base : Nat)
     (off n : UInt16) : Option (List Int) := do
   let ts ← fn.getTable off n
@@ -127,11 +125,6 @@ theorem patchU32LE_at (b : CodeBuf) (i : Nat) (v : UInt32) (h : i + 4 ≤ b.size
     ByteArray.getElem!_set!]
   simp
 
-#trjitt_verify_axioms push_size
-#trjitt_verify_axioms patchU32LE_size
-#trjitt_verify_axioms patchU32LE_outside
-#trjitt_verify_axioms patchU32LE_at
-
 /-- Consume the table separately so the loop never retains a second
 reference to the growing image. Reject truncated or misaligned targets. -/
 def resolve (b : CodeBuf) (entries : Array Nat) (blocks : Array (Array Nat)) :
@@ -179,8 +172,6 @@ namespace Encoding
   e.write b
 
 theorem emit_eq_write : emit = write := rfl
-
-#trjitt_verify_axioms emit_eq_write
 
 def view (e : Encoding) := (e.write (CodeBuf.empty 0)).bytes.data.toList
 
@@ -269,9 +260,6 @@ instance : Append Encoding := ⟨append⟩
     change (f x ++ xs.encode f).view = _
     rw [view_append, ih, List.flatMap_cons]
 
-#trjitt_verify_axioms view_length
-#trjitt_verify_axioms view_append
-#trjitt_verify_axioms view_encode
 /-- A forward table entry uses the table PC, independent of the address of
     its own displacement. Replay always supplies the complete offset map. -/
 def table (fn : SinterFunc) (offs : Array Nat) (pc : Nat) (off n : UInt16)

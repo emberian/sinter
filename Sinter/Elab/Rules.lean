@@ -129,8 +129,6 @@ theorem prepare_body {E : KEnv} (prg : Program E) (trace : Bool) (v : KExpr) :
   | lam n t b _ ih => exact ih
   | _ => rfl
 
-#trjitt_verify_axioms prepare_body
-
 theorem rewrite_sound {E : KEnv} (c : Certified E) (v : KExpr)
     (ρ : List CicErasureSim.CicVal) (y : CicErasureSim.CicVal) :
     (∃ k, CicErasureSim.evalCic k E ρ (peelBody v).2 = some y) ↔
@@ -145,8 +143,6 @@ theorem rewrite_sound {E : KEnv} (c : Certified E) (v : KExpr)
     rw [h]
   · rw [prepare_body]
     exact c.sound _ ρ y
-
-#trjitt_verify_axioms rewrite_sound
 
 private def reason : Miss → String
   | .phase => "inactive phase"

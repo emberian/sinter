@@ -102,8 +102,6 @@ private theorem appliedPredicate_sort_check (x : KExpr) :
     appliedPredicate (.forallE .anonymous x (.sort (.succ .zero))) [x] = false :=
   ⟨rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms appliedPredicate_sort_check
-
 def binderTypes : KExpr → List KExpr
   | .forallE _ t b => t :: binderTypes b
   | _ => []
@@ -176,11 +174,10 @@ theorem tooth_beta_prefix :
     betaApps e [.bvar 0,.bvar 1] = l (.app (.app (.bvar 1) (.bvar 2)) (.bvar 1)) ∧
     betaApps (l (l (.bvar 1))) [l (.bvar 0),.bvar 2,.bvar 3] = .bvar 3 := by decide +kernel
 
-#trjitt_verify_axioms tooth_beta_prefix
-
 inductive RepTy where
   | erased
   | tagged63
+  | uint (bits : Nat)
   | word64
   | f64
   | f32
@@ -195,11 +192,11 @@ def RepTy.tagged : RepTy → Bool
   | _ => false
 
 def RepTy.wide : RepTy → Bool
-  | .word64 | .f64 => true
+  | .uint _ | .word64 | .f64 => true
   | _ => false
 
 def RepTy.raw : RepTy → Bool
-  | .tagged63 | .word64 | .f64 | .f32 => true
+  | .tagged63 | .uint _ | .word64 | .f64 | .f32 => true
   | _ => false
 
 namespace TypedCore
@@ -242,8 +239,6 @@ theorem normalizeProj_sound {env : CompileEnv} {n : KName} {i : Nat} {obj field 
       exact ⟨cv, us, args, hc, ho, ha, hi, by simpa only [List.getElem?_drop] using h⟩
     · contradiction
   · contradiction
-
-#trjitt_verify_axioms normalizeProj_sound
 
 private def transparent? (env : CompileEnv) (n : KName) (us : List KLevel) :
     Option (KExpr × KExpr) := do
@@ -344,19 +339,39 @@ def enumType (env : CompileEnv) (n : KName) : Bool :=
     !ind.ctors.isEmpty && ind.ctors.all fun c =>
       (env.findCtor? c).any fun cv => cv.induct == n && cv.numFields == 0
 
-def taggedPrimitives : List String := ["Bool", "UInt8", "UInt16", "UInt32", "Char"]
+def taggedPrimitives : List String := ["Bool", "Char"]
 
 /-- Classify a normalized head. An incomplete enum table must remain
 boxed. A type alias gets its representation from the target head. -/
 def namedRep (env : CompileEnv) (n : KName) (args : List RepTy) : RepTy :=
   let s := n.toString
   if taggedPrimitives.contains s then .tagged63
+  else if s == "UInt8" then .uint 8
+  else if s == "UInt16" then .uint 16
+  else if s == "UInt32" then .uint 32
   else if ["UInt64", "USize"].contains s then .word64
   else if s == "Float" then .f64
   else if s == "Float32" then .f32
   else if s == "V128" then .v128
   else if enumType env n then .tagged63
   else .adt n args
+
+/-- Widths in applications of append can be closed sums. Recognize
+    only literal Nat and the standard instance, never a user dictionary. -/
+def staticNat? : Nat → KExpr → Option Nat
+  | 0, _ => none
+  | k+1, e => do
+    if let .lit (.natVal n) := e then return n
+    let (.const n _,args) := e.getAppFnArgs | none
+    match n.toString, args with
+    | "OfNat.ofNat", [_,.lit (.natVal v),.app (.const inst _) (.lit (.natVal v'))] =>
+      guard (inst == .mkSimple "instOfNatNat" && v == v')
+      return v
+    | "Nat.add", [x,y] => return (← staticNat? k x) + (← staticNat? k y)
+    | "HAdd.hAdd", [_,_,_,.app (.app (.const cls _) _) (.const inst _),x,y] =>
+      guard (cls == .mkSimple "instHAdd" && inst == .mkSimple "instAddNat")
+      return (← staticNat? k x) + (← staticNat? k y)
+    | _, _ => none
 
 private def infer (env : CompileEnv) : Nat → KExpr → RepTy
   | 0, _ => .anyBoxed
@@ -367,7 +382,10 @@ private def infer (env : CompileEnv) : Nat → KExpr → RepTy
     | .forallE _ dom cod => .arrow (infer env k dom) (infer env k cod)
     | _ =>
       match t.getAppFnArgs with
-      | (.const n _, args) => namedRep env n (args.map (infer env k))
+      | (.const n _, args) =>
+        if n == .mkSimple "BitVec" && args.length == 1 then
+          if (staticNat? 16 args[0]!).any (· ≤ 64) then .word64 else .anyBoxed
+        else namedRep env n (args.map (infer env k))
       | _ => .anyBoxed
 
 def inferRepTy (env : CompileEnv) (ty : KExpr) : RepTy := infer env 64 ty
@@ -463,11 +481,13 @@ def inferType? (env : CompileEnv) (named : List (KName × Binding)) (localTy : N
     return substBVar0 0 a (← inferType? env named (fun | 0 => some t | i+1 => localTy i) b)
 
 inductive Coercion where
-  | identity | boxWord | unboxWord
+  | identity | boxWord | unboxWord | tagWord | untagWord
   deriving DecidableEq, Repr
 
 def coerceRep (fromTy toTy : RepTy) : Coercion :=
   match fromTy, toTy with
+  | .uint _, .anyBoxed => .tagWord
+  | .anyBoxed, .uint _ => .untagWord
   | .word64, .anyBoxed | .f64, .anyBoxed => .boxWord
   | .anyBoxed, .word64 | .anyBoxed, .f64 => .unboxWord
   | _, _ => .identity
@@ -483,6 +503,7 @@ def unboxRhs (b : AnfVar) : AnfRhs := .projField b 0
 def Coercion.rhs (op : Coercion) (v : AnfVar) : AnfRhs :=
   match op with
   | .identity => .atom (.var v)
+  | .tagWord | .untagWord => .prim .bitOr (.var v) (.scalar 0)
   | .boxWord => boxRhs (.var v)
   | .unboxWord => unboxRhs v
 
@@ -490,9 +511,8 @@ theorem coerce_unbox_box_id (t : RepTy) (w : UInt64) (h : t.wide = true) :
     evalPureExp 6 [] [(0,.scalar w)] []
       (.letVal 1 ((coerceRep t .anyBoxed).rhs 0)
         (.letVal 2 ((coerceRep .anyBoxed t).rhs 1) (.ret (.var 2)))) = some (.scalar w) := by
-  cases t <;> first | rfl | contradiction
-
-#trjitt_verify_axioms coerce_unbox_box_id
+  cases t <;> first | rfl | contradiction |
+    (change some (PureVal.scalar ((w ||| 0) ||| 0)) = some (.scalar w); simp)
 
 end TypedCore
 open TypedCore
@@ -506,3 +526,53 @@ def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
 def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool := (inferRepTy env ty).tagged
 
 end Sinter.Frontend
+
+namespace Sinter.Frontend.TypedCore
+open Sinter.Perceus
+
+/-- A leaf is one payload word. Internal nodes describe the ordinary
+    constructor ABI, in physical field order, for values that escape.
+    An instantiated generic wide field has an extra one-word box there. -/
+inductive FlatShape where
+  | leaf (wide : Bool)
+  | node (words raw : Nat) (fields : List FlatShape)
+  deriving Inhabited
+
+def FlatShape.words : FlatShape → Nat
+  | .leaf _ => 1
+  | .node n _ _ => n
+
+def FlatShape.wide : FlatShape → Bool
+  | .leaf w => w
+  | .node .. => false
+
+private def shape? (env : CompileEnv) : Nat → KExpr → Option FlatShape
+  | 0, _ => none
+  | fuel+1, t => do
+    let ty := typeHead env 12 t
+    let (.const name _, args) := ty.getAppFnArgs | none
+    let rep := inferRepTy env ty
+    if rep.wide || (args.isEmpty && taggedPrimitives.contains name.toString) then
+      return .leaf rep.wide
+    let iv ← env.findIndType? name
+    let cv ← structureCtor? env name
+    guard (!iv.isRec && iv.numIndices == 0 && iv.numNested == 0 &&
+      args.length == cv.numParams && cv.numFields >= 2 && cv.numFields <= 8)
+    let slots := fieldSlots env cv args
+    guard (slots.length == cv.numFields)
+    let mask := slots.map (·.storage.raw)
+    let children : List FlatShape ← slots.mapM fun slot => do
+      let child ← shape? env fuel slot.ty
+      if slot.store == .boxWord then
+        return FlatShape.node 1 1 [child]
+      guard (!slot.storage.raw || child.words == 1)
+      return child
+    let words : Nat := (children.map FlatShape.words).sum
+    guard (words <= 8)
+    return .node words (mask.count true) (orderFields mask children)
+
+/-- Every product contributes at least two leaves, hence eight levels
+    suffice. Exact Nat and Int can be heap objects and are never leaves. -/
+def flatShape? (env : CompileEnv) (t : KExpr) : Option FlatShape := shape? env 8 t
+
+end Sinter.Frontend.TypedCore

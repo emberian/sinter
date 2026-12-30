@@ -203,8 +203,6 @@ private theorem published {l : Line} {y : Touch} {p : Address}
       decide_eq_true ⟨acq.1, acq.2.1 wr⟩⟩
   simp [Line.visible, vis]
 
-#trjitt_verify_axioms published
-
 private theorem byte_exact {ls : List Line} {ops : List Op} {xs : List Touch}
     (ready : Ready ls (.use xs :: ops)) {y : Touch} (hy : y ∈ xs) {p : Address}
     (hit : Hits y.span p) {a b : Memory} (same : a p = b p) :
@@ -220,8 +218,6 @@ private theorem byte_exact {ls : List Line} {ops : List Op} {xs : List Touch}
       simp [cached, latest, h.1, h.2, vis, rest]
     · simp only [cached, latest, ite_eq_right h, rest]
       rw [ite_eq_right (fun bad => h ⟨bad.1, bad.2.1⟩)]
-
-#trjitt_verify_axioms byte_exact
 
 private theorem snapshot_exact {ls : List Line} {ops : List Op} {xs : List Touch}
     (ready : Ready ls (.use xs :: ops)) {a b : Memory} (same : Agrees a b xs) :
@@ -240,8 +236,6 @@ private theorem snapshot_exact {ls : List Line} {ops : List Op} {xs : List Touch
     · rfl
   rw [h]
 
-#trjitt_verify_axioms snapshot_exact
-
 private theorem barrier_ready {ls : List Line} {b : VkBufferMemoryBarrier2} {ops : List Op}
     (r : Ready ls (.barrier b :: ops)) : Ready (ls.map (·.publish b)) ops := by
   intro l hl
@@ -256,8 +250,6 @@ private theorem barrier_ready {ls : List Line} {b : VkBufferMemoryBarrier2} {ops
     · exact origin _ h
   · exact origin _ hc
 
-#trjitt_verify_axioms barrier_ready
-
 private theorem issue_ready {q : Queue} {xs : List Touch} {ops : List Op}
     (r : Ready q.log (.use xs :: ops)) (valid : checkSync2 (.use xs :: ops) = true)
     (k : Kernel) (signal : UInt64) (reads : Inbox) : Ready (issue k signal q xs reads).log ops := by
@@ -268,8 +260,6 @@ private theorem issue_ready {q : Queue} {xs : List Touch} {ops : List Op}
       List.all_eq_true.mp (Bool.and_eq_true_iff.mp valid).1 x hx⟩
   · obtain ⟨origin, after⟩ := r l old
     exact ⟨origin, (Bool.and_eq_true_iff.mp after).2⟩
-
-#trjitt_verify_axioms issue_ready
 
 theorem command_buffer_exact (k : Kernel) (signal : UInt64) (ops : List Op)
     (a b : Memory) (valid : checkSync2 ops = true) (same : Agrees a b (ops.flatMap Op.leases)) :
@@ -290,8 +280,6 @@ theorem command_buffer_exact (k : Kernel) (signal : UInt64) (ops : List Op)
       rw [execute, execute, snapshot_exact ready h]
       exact ih (Bool.and_eq_true_iff.mp valid).2
         (fun x hx => same x (List.mem_append_right _ hx)) _ (issue_ready ready valid _ _ _)
-
-#trjitt_verify_axioms command_buffer_exact
 
 /-! ## Timeline and mapping transitions -/
 
@@ -329,15 +317,11 @@ theorem wait_exact (sem : TimelineSemaphore) (d : Device) (v : UInt64)
       some (if d.due p ≤ v then d.current p else d.mapped p) := by
   simp [vkWaitSemaphores, TimelineSemaphore.wait, reached, acquireThrough]
 
-#trjitt_verify_axioms wait_exact
-
 theorem initial_alias (arenas : Nat → ArenaView) (view : View) (j : Nat)
     (ok : view.span.lo + j < (arenas view.span.memory).bytes.size) :
     (initial arenas).mapped (SpanIndex view.span j) =
       (arenas view.span.memory).bytes[view.span.lo + j] := by
   simp [initial, arenaMemory, SpanIndex, ok]
-
-#trjitt_verify_axioms initial_alias
 
 theorem upload_byte (old : Memory) (s : Span) (words : List UInt32)
     (j : Nat) (inside : j < s.size) (present : j / 4 < words.length) :
@@ -345,8 +329,6 @@ theorem upload_byte (old : Memory) (s : Span) (words : List UInt32)
   have hit : Hits s (SpanIndex s j) := by simp [Hits, SpanIndex, Span.contains, Span.hi, inside]
   rw [upload, ite_eq_left hit]
   simp [SpanIndex, List.getElem?_eq_getElem present]
-
-#trjitt_verify_axioms upload_byte
 
 def overwritten (ops : List Op) (p : Address) : Bool :=
   (ops.flatMap Op.leases).any fun x => x.access.writes && decide (Hits x.span p)
@@ -421,8 +403,6 @@ theorem Invariant.readback {h : Host} {d : Device} (inv : Invariant h d)
   obtain ⟨q, hq, eq, y, hy, wr, hit⟩ := inv.pending p (UInt64.not_le.mp live)
   exact live (eq ▸ clear q hq y hy wr hit)
 
-#trjitt_verify_axioms Invariant.readback
-
 variable {s t : Host} {a : Action} {d : Device}
 
 private theorem free_of_safe (safe : a.Safe s t) {x y : Touch} {p : Address}
@@ -439,8 +419,6 @@ private theorem free_of_safe (safe : a.Safe s t) {x y : Touch} {p : Address}
     exact safe q hq y hy mem p.2 ix iy
   | _ => contradiction
 
-#trjitt_verify_axioms free_of_safe
-
 theorem step_drf (ok : step s a = some t) (safe : a.Safe s t) : ¬ Race s a := by
   intro race
   cases race with
@@ -454,8 +432,6 @@ theorem step_drf (ok : step s a = some t) (safe : a.Safe s t) : ¬ Race s a := b
     exact missing ⟨b, hb, ⟨mem.trans mx, hit⟩, src, dst,
       fun write => ⟨(masks write).1, (masks write).2.1⟩⟩
 
-#trjitt_verify_axioms step_drf
-
 private theorem submit_valid {id : Nat} {w v : UInt64} (ok : vkQueueSubmit2 s id w v = some t) :
     checkSync2 (s.buffers id).ops = true := by
   unfold vkQueueSubmit2 at ok
@@ -464,8 +440,6 @@ private theorem submit_valid {id : Nat} {w v : UInt64} (ok : vkQueueSubmit2 s id
   · rename_i h
     exact (Bool.and_eq_true_iff.mp h).2
   · contradiction
-
-#trjitt_verify_axioms submit_valid
 
 theorem step_exact (k : Kernel) (inv : Invariant s d) (ok : step s a = some t)
     (safe : a.Safe s t) :
@@ -482,8 +456,6 @@ theorem step_exact (k : Kernel) (inv : Invariant s d) (ok : step s a = some t)
     simp only [transition, submit, eq]
   | _ => rfl
 
-#trjitt_verify_axioms step_exact
-
 private theorem Invariant.carry (inv : Invariant s d) (keep : Retains s t)
     (eq : t.sem.counter = s.sem.counter) : Invariant t d := by
   constructor
@@ -492,8 +464,6 @@ private theorem Invariant.carry (inv : Invariant s d) (keep : Retains s t)
   · intro p live
     obtain ⟨q, hq, rest⟩ := inv.pending p (UInt64.lt_of_le_of_lt keep.monotone live)
     exact ⟨q, (keep.keep q hq).1, rest⟩
-
-#trjitt_verify_axioms Invariant.carry
 
 private theorem Invariant.after_submit (inv : Invariant s d) (k : Kernel)
     (ops : List Op) (id : Nat) (v : UInt64) (lt : s.sem.counter < v)
@@ -519,8 +489,6 @@ private theorem Invariant.after_submit (inv : Invariant s d) (k : Kernel)
       rw [ite_eq_right no]
       exact inv.pending p live
 
-#trjitt_verify_axioms Invariant.after_submit
-
 private theorem Invariant.after_upload (inv : Invariant s d) (view : Span) (data : List UInt32) :
     Invariant s (hostWrite d view data) := by
   constructor
@@ -538,8 +506,6 @@ private theorem Invariant.after_upload (inv : Invariant s d) (view : Span) (data
     · rename_i no
       rw [ite_eq_right no]
       exact inv.pending p live
-
-#trjitt_verify_axioms Invariant.after_upload
 
 theorem preserve (k : Kernel) (inv : Invariant s d) (ok : step s a = some t)
     (safe : a.Safe s t) (keep : Retains s t) :
@@ -578,8 +544,6 @@ theorem preserve (k : Kernel) (inv : Invariant s d) (ok : step s a = some t)
     simp only [step, vkResetCommandBuffer] at ok
     split at ok <;> cases ok
     rfl
-
-#trjitt_verify_axioms preserve
 
 /-! ## Origin of same-dispatch accesses
 
@@ -620,8 +584,6 @@ private theorem recorded_dispatch {cb out : CommandBuffer} (g : Grid) (args : Op
     subst xs
     exact .inr ⟨_, _, _, _, abi, rfl, apart⟩
 
-#trjitt_verify_axioms recorded_dispatch
-
 private theorem recorded_command {cb out : CommandBuffer} {cmd : Command}
     (before : Recorded cb.ops) (ok : record cb cmd = some out) : Recorded out.ops := by
   cases cmd with
@@ -659,8 +621,6 @@ private theorem recorded_command {cb out : CommandBuffer} {cmd : Command}
     cases ok
     exact before
 
-#trjitt_verify_axioms recorded_command
-
 private theorem RecordingInvariant.put {id : Nat} {cb : CommandBuffer}
     (h : RecordingInvariant s) (valid : Recorded cb.ops) : RecordingInvariant (s.put id cb) := by
   intro k
@@ -668,8 +628,6 @@ private theorem RecordingInvariant.put {id : Nat} {cb : CommandBuffer}
   split
   · exact valid
   · exact h k
-
-#trjitt_verify_axioms RecordingInvariant.put
 
 theorem recording_preserved (h : RecordingInvariant s) (ok : step s a = some t) :
     RecordingInvariant t := by
@@ -700,8 +658,6 @@ theorem recording_preserved (h : RecordingInvariant s) (ok : step s a = some t) 
     repeat' split
     all_goals exact h k
 
-#trjitt_verify_axioms recording_preserved
-
 /-- Every prefix has a race-free next action, identical device effects and
 correct readback for every acquired physical byte. -/
 inductive DRF (k : Kernel) : Host → Device → List Action → Prop where
@@ -727,8 +683,6 @@ theorem simulate_frames (k : Kernel) {actions : List Action}
       rw [timeline, done]
       exact right
 
-#trjitt_verify_axioms simulate_frames
-
 /-- Any accepted host trace, any initial arena contents and any deterministic
 shader contract implementation. Both executions agree on every input snapshot,
 every output byte and every timeline acquisition, even with partial retirement. -/
@@ -748,8 +702,6 @@ theorem validated_timeline_drf_and_deterministic_visibility
   obtain ⟨drf, out, a, b, post⟩ :=
     simulate_frames k (timeline_cpu_gpu_frame_aliasing_free accepted) init (by simp [RecordingInvariant, Recorded])
   exact ⟨drf, out, a, b, post.readback, post.visible⟩
-
-#trjitt_verify_axioms validated_timeline_drf_and_deterministic_visibility
 
 /-! ## Concrete programs and broken synchronization -/
 
@@ -798,8 +750,6 @@ theorem upload_two_dispatches_readback :
     arena.wf = true ∧ VulkanHostApi.Sinter.accepted (pipeline transferToAtomic) = true ∧
     result (pipeline transferToAtomic) = some 0x10210004 := by decide
 
-#trjitt_verify_axioms upload_two_dispatches_readback
-
 def write (off : Nat) : Touch := ⟨(view off).span,.computeShader,.shaderStorageWrite⟩
 def fetch (off : Nat) : Touch := ⟨(view off).span,.transfer,.transferRead⟩
 
@@ -830,9 +780,6 @@ theorem tooth_release_acquire :
     VulkanHostApi.Sinter.accepted (pipeline { transferToAtomic with dstAccessMask := [] }) = false := by
   decide
 
-#trjitt_verify_axioms publication_visible
-#trjitt_verify_axioms tooth_release_acquire
-
 def indirectRead : Touch := ⟨⟨0,4,12⟩,.drawIndirect,.indirectCommandRead⟩
 
 def publishIndirect : VkBufferMemoryBarrier2 :=
@@ -855,8 +802,6 @@ theorem tooth_indirect_domain :
     checkSync2 [.use [write 4],.barrier publishIndirect,.use [indirectRead]] = true ∧
     checkSync2 [.use [write 4],.barrier atomicToConsumer,.use [indirectRead]] = false := by decide
 
-#trjitt_verify_axioms tooth_indirect_domain
-
 def bufferWith (ops : List Op) : Host :=
   { buffers := fun _ => { state := .executable, ops := ops } }
 
@@ -869,8 +814,6 @@ theorem tooth_alias_race :
     (p := (0,7)) rfl (.head _) (.head _) ?_ ?_, by decide, by decide⟩
   · exact ⟨by decide, by decide, .inl rfl⟩
   · simp [Ordered]
-
-#trjitt_verify_axioms tooth_alias_race
 
 def pendingWriter : Host :=
   { sem := ⟨0,1⟩, history := [⟨0,2,[write 4]⟩],
@@ -888,8 +831,6 @@ theorem tooth_stale_timeline :
   refine ⟨by decide, by decide, by decide, by decide, ?_, by decide⟩
   exact .live (q := ⟨0,2,[write 4]⟩) (p := (0,4)) (.head _) (.head _) (by decide)
     (.head _) ⟨by decide, by decide, .inl rfl⟩
-
-#trjitt_verify_axioms tooth_stale_timeline
 
 end Litmus
 

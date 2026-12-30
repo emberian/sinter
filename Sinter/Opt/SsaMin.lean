@@ -26,12 +26,12 @@ private def ancestor (parent : Array Nat) (h : Nat) : Nat → Nat → Bool
 
 -- Reverse predecessor closure, stopping at the header. Merge the
 -- latches of a multi-backedge loop before marking its exits.
-private def collect (pred : Array (List Nat)) :
-    Nat → List Nat → Array Bool → List Nat → Array Bool × List Nat
+private def collect (pred : Array (List Nat)) (stamp : Nat) :
+    Nat → List Nat → Array Nat → List Nat → Array Nat × List Nat
   | 0, _, seen, acc | _, [], seen, acc => (seen,acc)
   | n+1, b :: bs, seen, acc =>
-    if seen[b]! then collect pred n bs seen acc else
-    collect pred n (pred[b]! ++ bs) (seen.set! b true) (b :: acc)
+    if seen[b]! == stamp then collect pred stamp n bs seen acc else
+    collect pred stamp n (pred[b]! ++ bs) (seen.set! b stamp) (b :: acc)
 
 def loops (flow : TreeScan.Flow) (tree : TreeScan.Tree) : Loops := Id.run do
   let nb := flow.succ.size
@@ -41,17 +41,22 @@ def loops (flow : TreeScan.Flow) (tree : TreeScan.Tree) : Loops := Id.run do
   let ranks := tree.rpo.zipIdx.foldl (fun a (b,i) => a.set! b i) (Array.replicate nb nb)
   -- Do not pull unreachable predecessors into a reachable natural loop.
   let pred := (flow.pred.toList.map fun ps => ps.filter fun b => tree.parent[b]! < nb).toArray
+  -- Nat generations never wrap, even for repeated headers.
+  let mut marks := Array.replicate nb 0
+  let mut stamp := 0
   for h in tree.rpo do
     if tree.parent[h]! >= nb then continue
     let latches := pred[h]!.filter fun b =>
       ranks[b]! >= ranks[h]! && ancestor tree.parent h (nb+1) b
     if !latches.isEmpty then
       heads := heads.set! h true
-      let (inside,body) := collect pred (4*nb) latches ((Array.replicate nb false).set! h true) [h]
+      stamp := stamp + 1
+      let (inside,body) := collect pred stamp (4*nb) latches (marks.set! h stamp) [h]
+      marks := inside
       for b in body do
         depth := depth.modify b (· + 1)
         for q in flow.succ[b]! do
-          if !inside[q]! then exits := exits.set! b (q :: exits[b]!)
+          if marks[q]! != stamp then exits := exits.set! b (q :: exits[b]!)
   return ⟨heads,exits,depth⟩
 
 structure Next where
@@ -59,41 +64,126 @@ structure Next where
   outs : Array Distances
   loops : Loops
 
+-- Dense register indexing with lazily allocated pages. Unused register
+-- ranges share an empty page, including the entire row for inactive blocks.
+private abbrev Row := Array (Array (Option Nat))
+
+private def getDist (row : Row) (r : VReg) : Option Nat := do
+  let page ← row[r.toNat / 256]?
+  page[r.toNat % 256]?.join
+
+private def putDist (nr : Nat) (r : VReg) (d : Nat) (row : Row) : Row :=
+  row.modify (r.toNat / 256) fun page =>
+    let page := if page.isEmpty then Array.replicate (min nr 256) none else page
+    page.setIfInBounds (r.toNat % 256) (some d)
+
+private def indexRow (nr : Nat) (input : Distances) : Row :=
+  input.foldr (fun (r,d) => putDist nr r d) (Array.replicate ((nr+255)/256) #[])
+
+-- Prove the lookup contract even for repeated keys. In a live set every
+-- key is unique, but the public list view still specifies first occurrence.
+private theorem getDist_indexRow (nr : Nat) (input : Distances) (r : VReg)
+    (hr : r.toNat < nr) : getDist (indexRow nr input) r = input.lookup r := by
+  have page : ∃ p : Array (Option Nat),
+      (indexRow nr input)[r.toNat / 256]? = some p ∧
+      (p.isEmpty = true ∨ p.size = min nr 256) ∧ p[r.toNat % 256]?.join = input.lookup r := by
+    induction input with
+    | nil =>
+      refine ⟨#[], ?_, .inl rfl, ?_⟩
+      · simp [indexRow, Array.getElem?_replicate, show r.toNat / 256 < (nr+255)/256 by omega]
+      · simp
+    | cons a input ih =>
+      obtain ⟨k,d⟩ := a
+      obtain ⟨p,hp,sz,atR⟩ := ih
+      rw [indexRow, List.foldr_cons]
+      unfold indexRow at hp
+      rw [List.lookup_cons]
+      simp only [putDist, Array.getElem?_modify, hp]
+      by_cases same : k.toNat / 256 = r.toNat / 256
+      · simp only [same, ↓reduceIte, Option.map_some, Option.some.injEq, exists_eq_left']
+        have bound : r.toNat % 256 < min nr 256 := by omega
+        have update (q : Array (Option Nat)) (size : q.size = min nr 256)
+            (old : q[r.toNat % 256]?.join = input.lookup r) :
+            (q.setIfInBounds (k.toNat % 256) (some d))[r.toNat % 256]?.join =
+              (match r == k with | true => some d | false => input.lookup r) := by
+          by_cases hit : r = k
+          · subst k
+            simp [Array.getElem?_setIfInBounds, size, bound]
+          · have ne : k.toNat % 256 ≠ r.toNat % 256 := by
+              have := mt UInt16.toNat_inj.mp hit
+              omega
+            simp [beq_eq_false_iff_ne.mpr hit, ne, old]
+        split
+        · rename_i empty
+          have eq := Array.isEmpty_iff.mp empty
+          subst p
+          exact ⟨.inr (by simp), update _ (by simp) (by simpa [Array.getElem?_replicate,bound] using atR)⟩
+        · rename_i ne
+          exact ⟨.inr (by simp [sz.resolve_left ne]), update _ (sz.resolve_left ne) atR⟩
+      · have ne : r ≠ k := by rintro rfl; contradiction
+        exact ⟨p,by simp [same],sz,by simpa [beq_eq_false_iff_ne.mpr ne] using atR⟩
+  obtain ⟨p,hp,_,atR⟩ := page
+  simpa [getDist,hp] using atR
+
+private structure BlockUse where
+  first : List (VReg × Option Nat)
+  len : Nat
+  edges : List (Nat × Nat)
+  deriving Inhabited
+
+private structure Sweep where
+  rows : Array Row
+  ins : Array Distances
+  outs : Array Distances
+  scratch : Array (Option Nat)
+
 private def solve (flow : TreeScan.Flow) (ls : Loops) (rev : List Nat)
-    (localUse : Array (Distances × Nat)) : Nat → Array Distances → Array Distances → Next
-  | 0, ins, outs => ⟨ins,outs,ls⟩
-  | k+1, ins, outs =>
-    let (ins,outs,changed) := rev.foldl (init := (ins,outs,false)) fun (ins,outs,changed) b =>
+    (localUse : Array BlockUse) : Nat → Sweep → Next
+  | 0, s => ⟨s.ins,s.outs,ls⟩
+  | k+1, s =>
+    let (s,changed) := rev.foldl (init := (s,false)) fun (s,changed) b =>
+      let block := localUse[b]!
       let out := flow.outs[b]!.filterMap fun r =>
-        let best := flow.succ[b]!.foldl (init := none) fun d q =>
-          match ins[q]!.lookup r with
+        let best := block.edges.foldl (init := none) fun d (q,cost) =>
+          match getDist s.rows[q]! r with
           | none => d
-          | some n =>
-            let len := n + (if ls.exits[b]!.contains q then penalty else 0)
-            some (min (d.getD len) len)
+          | some n => some (min (d.getD (n+cost)) (n+cost))
         best.map (r,·)
-      let (first,len) := localUse[b]!
-      let input := flow.ins[b]!.filterMap fun r =>
-        match first.lookup r with
+      -- Only finite outputs touch scratch. Clear those same slots before
+      -- the next block, including when revisiting this block in a later sweep.
+      let tmp := out.foldl (fun a (r,d) => a.set! r.toNat (some d)) s.scratch
+      let input := block.first.filterMap fun (r,first) =>
+        match first with
         | some j => some (r,j)
-        | none => (out.lookup r).map fun d => (r,len+d)
-      let changed := changed || input != ins[b]!
-      (ins.set! b input, outs.set! b out, changed)
-    if changed then solve flow ls rev localUse k ins outs else ⟨ins,outs,ls⟩
+        | none => tmp[r.toNat]!.map fun d => (r,block.len+d)
+      let scratch := out.foldl (fun a (r,_) => a.set! r.toNat none) tmp
+      let diff := input != s.ins[b]!
+      let rows := if diff then s.rows.set! b (indexRow scratch.size input) else s.rows
+      (⟨rows,s.ins.set! b input,s.outs.set! b out,scratch⟩, changed || diff)
+    if changed then solve flow ls rev localUse k s else ⟨s.ins,s.outs,ls⟩
 
 def distances (fn : SinterFunc) (flow : TreeScan.Flow) (tree : TreeScan.Tree) : Next := Id.run do
   let nb := flow.ins.size
-  let mut localUse := #[]
+  let nr := fn.numRegs.toNat
+  let ls := loops flow tree
+  let mut localUse : Array BlockUse := #[]
+  let mut uses : Array (Option (Nat × Nat)) := Array.replicate nr none
+  let mut exits := Array.replicate nb nb
   for b in List.range nb do
     let mut pc := 0
-    let mut first : Distances := []
     for sl in flow.bodies[b]! do
       for x in slotUses fn sl do
-        if flow.ins[b]!.contains x && (first.lookup x).isNone then first := (x,pc) :: first
+        if x.toNat < nr && !(uses[x.toNat]!.any (·.1 == b)) then
+          uses := uses.set! x.toNat (some (b,pc))
       pc := pc + 1
-    localUse := localUse.push (first,pc)
+    let first := flow.ins[b]!.map fun r =>
+      (r, uses[r.toNat]!.bind fun (i,d) => if i == b then some d else none)
+    for q in ls.exits[b]! do exits := exits.set! q b
+    let edges := flow.succ[b]!.map fun q => (q, if exits[q]! == b then penalty else 0)
+    localUse := localUse.push ⟨first,pc,edges⟩
   let empty := Array.replicate nb []
-  return solve flow (loops flow tree) tree.rpo.reverse localUse (nb+1) empty empty
+  return solve flow ls tree.rpo.reverse localUse (nb+1)
+    ⟨Array.replicate nb #[],empty,empty,Array.replicate nr none⟩
 
 /-- Distances within the block are stored as absolute positions. No
 decrement of the resident set is needed when advancing the cursor. -/

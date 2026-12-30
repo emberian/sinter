@@ -108,7 +108,4 @@ theorem sum {v : PureVal} {x : UInt64}
       rw [inc _ _ _ _ _ _ hg hw] at h
       rw [ih k (by omega) h, UInt64.add_assoc, UInt64.add_comm 1, UInt64.sub_add_cancel]
 
-#trjitt_verify_axioms sum
-#trjitt_verify_axioms start_eq
-#trjitt_verify_axioms step
 end Sinter.Perceus.ScalarIter

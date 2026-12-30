@@ -1,4 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Lean.Elab.Deriving.ToExpr
+import Sinter.Runtime.RuntimeWf
 import Sinter.Splice.SbpfBackend
 import Sinter.Cert.CheckNative
 
@@ -15,7 +17,7 @@ and demonstrates Sinter's proof-carrying rich splicing architecture end-to-end:
    - Proves **universal symbolic equivalence for ALL `a₀..a₄, b₀..b₄ < 2013265921`**, **ALL** valid
      physical register assignments, **ALL** PC offsets `pcBase`, and **BOTH** disjoint `dst` AND
      in-place `dst == a` aliasing (including shared base register `rDst == rA`!), gated by
-     `#trjitt_verify_axioms`.
+     `sinter-check-env`.
 2. **Verified `sol_sha256` Static Syscall Splice (`solSha256SingleSplice`, `solSha256Single_cert`)**:
    - Parametric syscall splice with 8-byte aligned descriptor scratch (`MutSlice 16`), read-only
      message slice, exclusive 32-byte digest output (`MutSlice 32`), `r0..r5` ABI clobber modeling,
@@ -28,7 +30,7 @@ and demonstrates Sinter's proof-carrying rich splicing architecture end-to-end:
      `ext5Mul`, and `sol_sha256`), verified by `Trjitt.Sbpf.verifyProgramWithConfig .v3`, executed
      on `Trjitt.Sbpf.runFuel`, and matched bit-for-bit against pure evaluation & `SinterSSA` /
      certified x86-64 + ARM64 native code!
-4. **Sharp `#tooth` Refusal Suite (`#trjitt_verify_axioms`)**:
+4. **Sharp `#tooth` Refusal Suite**:
    - `tooth_aliased_disjoint_slice_refused` (`dst == b` rejected + concrete corruption witness)
    - `tooth_undeclared_reg_clobber_refused` (live caller register clobber rejected)
    - `tooth_out_of_footprint_store_refused` (`+20` write past `MutSlice 20` rejected)
@@ -40,6 +42,7 @@ set_option autoImplicit false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
+set_option Elab.async false
 namespace Sinter.Splice.BabyBear
 
 open Trjitt.Sbpf
@@ -187,12 +190,6 @@ theorem lazy4_with_3x_carry_no_u64_overflow
   have h4 : (held + 1) * ((PB - 1) * (PB - 1)) ≤ 4 * ((PB - 1) * (PB - 1)) :=
     Nat.mul_le_mul_right _ (by omega)
   exact ⟨hba, by omega, hstep, by omega⟩
-
-#trjitt_verify_axioms ext5MulSpec_eq_smashies_fold
-#trjitt_verify_axioms ext5MulSpec_canonical
-#trjitt_verify_axioms ext5MulSpec_comm
-#trjitt_verify_axioms ext5MulSpec_one_right
-#trjitt_verify_axioms lazy4_with_3x_carry_no_u64_overflow
 
 /-! ## 2. Little-Endian `ByteArray` Serialization & Disjointness Lemmas -/
 
@@ -366,12 +363,6 @@ theorem readExt5Bytes_writeBytesLE_disjoint (b : ByteArray) (wOff rOff : Nat) (v
       readU32LE_writeBytesLE_b4_disjoint _ _ _ _ (by omega),
       readU32LE_writeBytesLE_b4_disjoint _ _ _ _ (by omega),
       readU32LE_writeBytesLE_b4_disjoint _ _ _ _ (by omega)]
-
-#trjitt_verify_axioms readU32LE_writeBytesLE_b4_self
-#trjitt_verify_axioms readU32LE_writeBytesLE_b4_disjoint
-#trjitt_verify_axioms readExt5Bytes_writeExt5Bytes_self
-#trjitt_verify_axioms writeExt5Bytes_denote_canonical
-#trjitt_verify_axioms readExt5Bytes_writeBytesLE_disjoint
 
 /-! ## 3. Metaprogrammed 94-Instruction Parametric `ext5MulSplice` & Universal Proof -/
 
@@ -1069,8 +1060,6 @@ theorem accumPairProductsAux_spec
         · rw [Nat.add_assoc] at hmodE
           simpa [pairSum] using hmodE
 
-#trjitt_verify_axioms accumPairProductsAux_spec
-
 /-- Exact relation between `(pairSum a b (lowPairs k) + 3 * (pairSum a b (highPairs k) % PB)) % PB`
     and `(ext5MulSpec a b).limb k` for every `k : Fin 5`. -/
 private theorem limb_pairSum_eq_ext5MulSpec (a b : Ext5Val) (k : Fin 5) :
@@ -1381,8 +1370,6 @@ theorem emitExt5LimbInsns_spec
       rw [vmState_getReg_setReg_ne st2 sAcc r _ hrAcc]
       change (st1.setReg sAcc _).getReg r = _
       rw [vmState_getReg_setReg_ne st1 sAcc r _ hrAcc, hreg1 r hrAcc hrTmp]
-
-#trjitt_verify_axioms emitExt5LimbInsns_spec
 
 set_option maxHeartbeats 1600000 in
 /-- **Universal Symbolic Equivalence of the 94-Instruction BabyBear Quintic Multiplier (`ext5Mul_splice_refines_spec`):**
@@ -1697,8 +1684,6 @@ theorem ext5Mul_splice_refines_spec
         hrgK1 r hnAcc hnTmp, hrgK0 r hnAcc hnTmp]
     exact hRegFrameA r (by simp [hn0, hn1, hn2, hn3, hn4])
 
-#trjitt_verify_axioms ext5Mul_splice_refines_spec
-
 private theorem validAuditedLoad_dropIntactReg_self
     (sp : SbpfSplice) (r : Reg) (xs : List (Nat × Reg)) (w : MemWidth) (off : Int16) :
     validAuditedLoad sp (dropIntactReg r xs) w r off = false := by
@@ -1713,7 +1698,7 @@ private theorem validAuditedLoad_dropIntactReg_self
   subst hEq
   simp at hne
 
-/-- **Proof-Carrying `SbpfSpliceCert` for `ext5MulSplice` (`#trjitt_verify_axioms`):**
+/-- **Proof-Carrying `SbpfSpliceCert` for `ext5MulSplice`:**
     Plugs directly into `checkSpliceWeave_sound` for **any** valid register allocation and **any**
     disjoint or in-place (`dst == a`, `rDst == rA`, or squaring `a == b`, `rA == rB`) call site! -/
 theorem ext5Mul_cert : SbpfSpliceCert ext5MulSplice where
@@ -1916,8 +1901,6 @@ theorem ext5Mul_cert : SbpfSpliceCert ext5MulSplice where
       · nomatch hspec
     · nomatch hLen3
 
-#trjitt_verify_axioms ext5Mul_cert
-
 /-! ## 5. Verified `sol_sha256` Static Syscall Splice (`solSha256SingleSplice`) -/
 
 /-- Pure specification of `solSha256SingleSplice msgLen` over `arenaBytes` and `[descOff, msgOff, outOff]`:
@@ -1998,7 +1981,6 @@ def hybridOrderLayout : ArenaLayout :=
   (ArenaLayout.allocAll 0 256 hybridOrderDecls).getD default
 
 theorem hybridOrderLayout_valid : checkArenaLayout hybridOrderLayout = true := rfl
-#trjitt_verify_axioms hybridOrderLayout_valid
 
 private def slotRef (idx : Nat) : SliceRef :=
   SliceRef.whole (hybridOrderLayout.slots[idx]!)
@@ -2133,13 +2115,11 @@ def expectedHornerExt5 : Ext5Val :=
 set_option maxRecDepth 131072
 set_option maxHeartbeats 8000000
 
-def checkHybridOrderEndToEnd : Bool :=
-  match compiledHybridOrder, evalContractPure hybridOrderProg sampleInitArena with
-  | .ok c, .ok _ pureArena =>
-    (verifyCompiledContractV3 c).isOk &&
-    decide (c.resources.cuBound ≤ 600) &&
-    decide (c.resources.stackBytes ≤ SOLANA_MAX_FRAME_BYTES) &&
-    match runCompiledContractV3 c sampleInitArena 600 512 with
+def checkSettlement (budget stack : Nat) (pureArena : ByteArray)
+    (result : Option (UInt64 × ByteArray × Nat)) : Bool :=
+    decide (budget ≤ 600) &&
+    decide (stack ≤ SOLANA_MAX_FRAME_BYTES) &&
+    match result with
     | some (r0, sbpfArena, usedCu) =>
       let oAcct := (hybridOrderLayout.slots[0]!).offset
       let oAcc  := (hybridOrderLayout.slots[5]!).offset
@@ -2150,7 +2130,7 @@ def checkHybridOrderEndToEnd : Bool :=
       let digMatches := (List.range 32).all fun i =>
         sbpfArena.get! (oDig + i) == expectedDig.get! i
       (r0 == 0) &&
-      decide (usedCu ≤ c.resources.cuBound) &&
+      decide (usedCu ≤ budget) &&
       (sbpfArena.data == pureArena.data) &&
       (readExt5Bytes sbpfArena oAcc == expectedHornerExt5) &&
       digMatches &&
@@ -2158,19 +2138,18 @@ def checkHybridOrderEndToEnd : Bool :=
       (Trjitt.Sbpf.readU64LE sbpfArena (oAcct + 16) == 375000) &&
       (Trjitt.Sbpf.readU64LE sbpfArena (oAcct + 24) == 0)
     | none => false
+
+def checkImages (c : Except SpliceCompileError CompiledSbpfContract) (a : PureContractRes)
+    (i : ByteArray) : Bool :=
+  match c, a with
+  | .ok code, .ok _ pureArena =>
+    (verifyCompiledContractV3 code).isOk &&
+      checkSettlement code.resources.cuBound code.resources.stackBytes pureArena
+        (runCompiledContractV3 code i 600 512)
   | _, _ => false
 
-/-- **Inhabited End-to-End `sBPFv3` Verification, Execution, CU Accounting & Pure-Spec Parity Theorem:**
-    1. `compiledHybridOrder` compiles with `0` errors (`resources.cuBound ≤ 600`, `stackBytes ≤ 4096`),
-    2. Raw `sBPFv3` `.text` passes `Trjitt.Sbpf.verifyProgramWithConfig .v3` (`isOk = true`),
-    3. Executing on `Trjitt.Sbpf.runFuel` with `solanaBuiltinSyscallHandler` returns `r0 = 0`,
-       consumes `≤ resources.cuBound ≤ 600` CUs, computes exact `expectedHornerExt5`, computes
-       exact 32-byte FIPS 180-4 SHA-256 settlement digest, updates `vaultBal = 375,000`, `status = 2`,
-       `lockedAmt = 0`, AND matches `evalContractPure` bit-for-bit across the entire 256-byte arena! -/
-theorem hybrid_order_sbpf_and_pure_verified :
-    checkHybridOrderEndToEnd = true := by decide +kernel
-
-#trjitt_verify_axioms hybrid_order_sbpf_and_pure_verified
+def checkHybridOrderEndToEnd : Bool :=
+  checkImages compiledHybridOrder (evalContractPure hybridOrderProg sampleInitArena) sampleInitArena
 
 /-- Multi-Target `SinterSSA` + Certified x86-64 & ARM64 Native Compilation Parity:
     Compiles the pure BabyBear limb-multiply-accumulate & conservation kernel into `SinterSSA`
@@ -2195,31 +2174,7 @@ def nativeConservationAndLimb0Func : Sinter.Ir.SinterFunc :=
 def nativeConservationModule : Sinter.Ir.SinterModule :=
   { funcs := #[nativeConservationAndLimb0Func], entryFunc := 0 }
 
-theorem hybrid_order_multitarget_native_parity :
-    Sinter.Ir.checkModuleWf nativeConservationModule = true ∧
-    (match Sinter.Backend.X64.emitModuleX64 nativeConservationModule with
-     | some (code, wit) => Sinter.Cert.checkNativeModuleX64 nativeConservationModule code wit
-     | none => false) = true ∧
-    (match Sinter.Backend.Arm64.emitModuleArm64 nativeConservationModule with
-     | some (code, wit) => Sinter.Cert.checkNativeModuleArm64 nativeConservationModule code wit
-     | none => false) = true ∧
-    (match evalContractPure hybridOrderProg sampleInitArena with
-     | .ok _ pureArena =>
-       let postInitArena := writeExt5Bytes sampleInitArena (hybridOrderLayout.slots[5]!).offset expectedHornerExt5
-       let view : Sinter.Ir.ArenaView := {
-         basePtr := 0x10000, maskPow2Minus1 := 255, byteLen := 256,
-         bytes := ByteArray.mk { toList := postInitArena.data.toList ++ List.replicate 16 0 } }
-       match Sinter.Ir.evalModule 16 nativeConservationModule [] #[view] with
-       | some (.returned rv _ _) =>
-         rv == 375000 + expectedHornerExt5.l0.toUInt64 &&
-         (readExt5Bytes pureArena (hybridOrderLayout.slots[5]!).offset).l0 == expectedHornerExt5.l0
-       | _ => false
-     | _ => false) = true :=
-  ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel⟩
-
-#trjitt_verify_axioms hybrid_order_multitarget_native_parity
-
-/-! ## 7. Sharp `#tooth` Negative Refusal Theorems (`#trjitt_verify_axioms`) -/
+/-! ## 7. Sharp `#tooth` Negative Refusal Theorems -/
 
 /-- **#tooth 1 (`tooth_aliased_disjoint_slice_refused`):**
     1. Passing `dst == b` (`sliceArgs = [sB, sA, sB]`) to `ext5MulSplice` (violating `MayAliasInput 1`,
@@ -2230,31 +2185,91 @@ theorem hybrid_order_multitarget_native_parity :
        concrete canonical inputs `a = ⟨2, 1, 0, 0, 0⟩, b = ⟨5, 7, 0, 0, 0⟩` genuinely corrupts
        limb 1 (`2 * 7 + 1 * 10 = 24` instead of `2 * 7 + 1 * 5 = 19` because `b[0] = 5` is overwritten
        with `dst[0] = 10` at `k = 0`!), proving the static check prevents a real machine bug! -/
-def runRawExt5DstEqBWitness : Option Ext5Val :=
-  let a : Ext5Val := ⟨2, 1, 0, 0, 0⟩
-  let b : Ext5Val := ⟨5, 7, 0, 0, 0⟩
-  let h0 := ByteArray.mk { toList := List.replicate 64 0 }
-  let h1 := writeExt5Bytes h0 0 a
-  let h2 := writeExt5Bytes h1 32 b
+private def aliasText : ByteArray :=
   let insns := [.lddw 9 VADDR_HEAP_V3,
                 .alu64Reg .mov 2 9,
                 .alu64Reg .mov 3 9, .alu64Imm .add 3 32,
                 .alu64Reg .mov 1 3] ++ -- BUG: `rDst = r1` aliases `rB = r3` (`offset 32`)!
                emitExt5MulParametric 1 2 3 0 4 5 6 7 8 2 ++
                [.alu64Imm .mov 0 0, .exit]
-  let text := encodeSbpfV3Insns insns
-  let numSlots := text.size / 8
-  let initInsns : Array (Option Insn) := { toList := List.replicate numSlots none }
-  match verifyDecodeStructuralLoop .v3 text numSlots true numSlots 0 initInsns with
+  encodeSbpfV3Insns insns
+
+private def aliasHeap : ByteArray :=
+  let a : Ext5Val := ⟨2, 1, 0, 0, 0⟩
+  let b : Ext5Val := ⟨5, 7, 0, 0, 0⟩
+  let h0 := ByteArray.mk { toList := List.replicate 64 0 }
+  let h1 := writeExt5Bytes h0 0 a
+  let h2 := writeExt5Bytes h1 32 b
+  h2
+
+private def aliasDecode (text : ByteArray) :=
+  let n := text.size / 8
+  verifyDecodeStructuralLoop .v3 text n true n 0 ⟨List.replicate n none⟩
+
+private def aliasRun (n : Nat) (code : Except VerifyError (Array (Option Insn))) : Option Ext5Val :=
+  match code with
   | .error _ => none
-  | .ok decoded =>
+  | .ok slots =>
     let vp : VerifiedProgram := {
-      version := .v3, entryPc := 0, numSlots, insns := decoded,
-      isLeader := #[] , blocks := #[], pcToBlock := #[], cfg := {} }
-    let st0 := mkContractVmState h2 500 64
+      version := .v3, entryPc := 0, numSlots := n, insns := slots,
+      isLeader := #[], blocks := #[], pcToBlock := #[], cfg := {} }
+    let st0 := mkContractVmState aliasHeap 500 64
     match runFuel vp (solanaBuiltinSyscallHandler (SyscallCfg.ofProgram vp)) 120 st0 with
     | .halt .ok stEnd => some (readExt5Bytes stEnd.mem.heap.data 32)
     | _ => none
+
+def runRawExt5DstEqBWitness : Option Ext5Val :=
+  aliasRun (aliasText.size / 8) (aliasDecode aliasText)
+
+deriving instance Lean.ToExpr for AluOp
+deriving instance Lean.ToExpr for MemWidth
+deriving instance Lean.ToExpr for EndianKind
+deriving instance Lean.ToExpr for JmpCond
+deriving instance Lean.ToExpr for Insn
+
+local elab "alias_bytes" : term => return Lean.toExpr aliasText.data
+private def rawText : ByteArray := ⟨alias_bytes⟩
+private theorem rawText_eq : aliasText = rawText := by witness_refl
+
+local elab "alias_slots" : term => do
+  let .ok slots := aliasDecode rawText | throwError "aliased program did not decode"
+  return Lean.toExpr slots
+
+private def rawSlots : Array (Option Insn) := alias_slots
+
+-- Count instructions, not slots, so a multi-slot instruction is never
+-- divided at a checkpoint. Each equality runs the structural verifier.
+private def partialSlots (n : Nat) : Nat × Array (Option Insn) :=
+  let pc := ((rawSlots.toList.zipIdx.filter fun (v,_) => v.isSome)[n]?).map Prod.snd
+  let k := pc.getD rawSlots.size
+  (k, ⟨rawSlots.toList.take k ++ List.replicate (rawSlots.size - k) none⟩)
+
+private def verifyRest (fuel k : Nat) :=
+  let boundary := partialSlots k
+  verifyDecodeStructuralLoop .v3 rawText (rawText.size / 8) true fuel boundary.1 boundary.2
+
+private theorem decode40 (n : Nat) : verifyRest (n+40) 0 = verifyRest n 40 := by witness_refl
+
+private theorem decode55 (n : Nat) : verifyRest (n+15) 40 = verifyRest n 55 := by witness_refl
+
+private theorem decode70 (n : Nat) : verifyRest (n+15) 55 = verifyRest n 70 := by witness_refl
+
+private theorem decode80 (n : Nat) : verifyRest (n+10) 70 = verifyRest n 80 := by witness_refl
+
+private theorem decode90 (n : Nat) : verifyRest (n+10) 80 = verifyRest n 90 := by witness_refl
+
+private theorem decodeTail : verifyRest (rawText.size / 8 - 90) 90 = .ok rawSlots := by witness_refl
+
+private theorem rawSlots_eq : aliasDecode rawText = .ok rawSlots := by
+  let n := rawText.size / 8 - 90
+  have start : aliasDecode rawText = verifyRest (n+20+30+40) 0 := by witness_refl
+  exact start.trans <| (decode40 (n+50)).trans <| (decode55 (n+35)).trans <|
+    (decode70 (n+20)).trans <| (decode80 (n+10)).trans <| (decode90 n).trans decodeTail
+
+private theorem aliasExecution : runRawExt5DstEqBWitness =
+    aliasRun (rawText.size / 8) (.ok rawSlots) :=
+  (congrArg (fun t : ByteArray => aliasRun (t.size / 8) (aliasDecode t)) rawText_eq).trans
+    (congrArg (aliasRun (rawText.size / 8)) rawSlots_eq)
 
 theorem tooth_aliased_disjoint_slice_refused :
     let sA := slotRef 1
@@ -2273,9 +2288,7 @@ theorem tooth_aliased_disjoint_slice_refused :
     (match runRawExt5DstEqBWitness with
      | some out => out.l1 == 24 && out != ext5MulSpec ⟨2, 1, 0, 0, 0⟩ ⟨5, 7, 0, 0, 0⟩
      | none     => false) = true :=
-  ⟨rfl, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms tooth_aliased_disjoint_slice_refused
+  ⟨rfl, rfl, rfl, by rw [aliasExecution]; decide +kernel⟩
 
 /-- **#tooth 2 (`tooth_undeclared_reg_clobber_refused`):**
     1. Mutating an instruction inside `ext5MulSplice` to write register `r7` when `r7` is NOT in
@@ -2316,8 +2329,6 @@ theorem tooth_undeclared_reg_clobber_refused :
      compileContractSbpf badProg [7, 8] = .error (.weaveRejected "babybear_ext5_mul")) :=
   ⟨rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms tooth_undeclared_reg_clobber_refused
-
 /-- **#tooth 3 (`tooth_out_of_footprint_store_refused`):**
     1. Writing 4 bytes at offset `+20` (`st32 rDst sAcc 20`, spanning `[20, 24)` past `MutSlice 20`!), OR
     2. Writing 4 bytes to read-only input `b` (`RefSlice 20`),
@@ -2346,8 +2357,6 @@ theorem tooth_out_of_footprint_store_refused :
     checkSpliceWeave rogueWriteReadOnlySplice [sDst, sA, sB] ext5BindingDisjoint [] = false :=
   ⟨rfl, rfl⟩
 
-#trjitt_verify_axioms tooth_out_of_footprint_store_refused
-
 /-- **#tooth 4 (`tooth_stack_or_cu_budget_exceeded_refused`):**
     1. Exceeding Solana's `4,096 B` stack frame (`513` 8-byte spill variables = `4,104 B > 4,096 B`), OR
     2. Exceeding the contract's declared compute-unit cap (`cuBudget = 200` when `hybridOrderProg`
@@ -2365,9 +2374,7 @@ theorem tooth_stack_or_cu_budget_exceeded_refused :
     (match compileContractSbpf { hybridOrderProg with cuBudget := 200 } [] with
      | .error (.budgetExceeded actual 200 _) => decide (200 < actual)
      | _ => false) = true :=
-  ⟨rfl, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms tooth_stack_or_cu_budget_exceeded_refused
+  ⟨rfl, rfl, rfl, by decide +kernel⟩
 
 /-- **#tooth 5 (`tooth_mutated_slice_invalidates_canonical_precond_refused`):**
     Calling `ext5MulSplice` after mutating a previously validated `CanonicalExt5` slice with an
@@ -2387,7 +2394,5 @@ theorem tooth_mutated_slice_invalidates_canonical_precond_refused :
         .storeSlice .b4 sA 0 0,         -- kills `(sA, .canonicalBbLimbs 5)` in `FactCtx`!
         .spliceCall 0 [] [sDst, sA, sB] [] ext5BindingDisjoint] }
     compileContractSbpf mutatedPrecondProg [] = .error (.missingPrecond "babybear_ext5_mul") := rfl
-
-#trjitt_verify_axioms tooth_mutated_slice_invalidates_canonical_precond_refused
 
 end Sinter.Splice.BabyBear

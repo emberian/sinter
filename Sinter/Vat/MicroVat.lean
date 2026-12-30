@@ -7,7 +7,7 @@ import Sinter.Vat.Shape
 Step 4.2a of the `Mach` 1 kHz Multi-Vat Engine:
 1. **Unboxed 64-Bit `CapHandle(arena:8, rights:8, gen:16, row:32)`**:
    - Lossless packing into a single 64-bit register (`CapHandle.unpack_pack`, `0 bv_decide`,
-     `#trjitt_verify_axioms`) with zero JS↔DOM wrapper objects and zero reference-counting cycles.
+     `sinter-check-env`) with zero JS↔DOM wrapper objects and zero reference-counting cycles.
 2. **Flat SIMD-Aligned SoA UI/DOM Scene Columns (`SoaSceneArena`) + Transitive `MembraneBank`**:
    - Stores scene topology and layout in flat dense columns (`parent_u32`, `first_child_u32`,
      `next_sib_u32`, `style_u32`, `flags_dirty_u32`, `box_f32x4`, `gen_u16`, `membrane_u8`).
@@ -65,7 +65,7 @@ namespace CapHandle
 @[inline] def attenuatesRights (child parent : UInt8) : Bool :=
   (child &&& parent) == child
 
-/-- **Exact 64-Bit `CapHandle` Pack/Unpack Round-Trip Theorem (`0 bv_decide`, `#trjitt_verify_axioms`)**. -/
+/-- **Exact 64-Bit `CapHandle` Pack/Unpack Round-Trip Theorem (`0 bv_decide`)**. -/
 theorem unpack_pack (c : CapHandle) : unpack (pack c) = c := by
   rcases c with ⟨ar, ri, gn, rw32⟩
   have hshl (x y : UInt64) : (x <<< y).toNat = x.toNat * 2 ^ (y.toNat % 64) % 2 ^ 64 :=
@@ -115,8 +115,6 @@ theorem unpack_pack (c : CapHandle) : unpack (pack c) = c := by
   · apply UInt32.toNat_inj.mp
     rw [UInt64.toNat_toUInt32, UInt64.toNat_and, hpk,
         show (0xFFFFFFFF : UInt64).toNat = 4294967295 from rfl, hm32]; omega
-
-#trjitt_verify_axioms unpack_pack
 
 end CapHandle
 
@@ -284,7 +282,7 @@ def delegateCapHandle (bank : MembraneBank) (soa : SoaSceneArena)
     else
       .error .insufficientRights
 
-/-- **Transitive Membrane Revocation Theorem (`#trjitt_verify_axioms`)**:
+/-- **Transitive Membrane Revocation Theorem**:
     For ANY row governed by membrane `mid` whose transitive ancestor mask `bank.ancMask[mid]`
     includes ancestor bit `ancM` (`(ancMask[mid] &&& (1 <<< ancM)) != 0`), revoking `ancM`
     causes `validateCapAccess (bank.revoke ancM)` to fail-closed (never returning `.ok`) for
@@ -347,8 +345,6 @@ theorem revokeMembrane_severs_all_descendants
       simp [hCondTrue] at hOk
     · nomatch hOk
   · nomatch hOk
-
-#trjitt_verify_axioms revokeMembrane_severs_all_descendants
 
 /-! ### `#tooth` Witnesses for Stale Generation, Revoked Membrane & Escalated Rights -/
 
@@ -413,13 +409,6 @@ theorem tooth_escalated_rights_delegation_refused :
     delegateCapHandle MembraneBank.init64 sampleSoa1 sampleCapLive (rightRead ||| rightMutateTree) =
       .error .insufficientRights := rfl
 
-#trjitt_verify_axioms tooth_stale_generation_cap_refused
-#trjitt_verify_axioms tooth_revoked_ancestor_membrane_cap_refused
-#trjitt_verify_axioms tooth_rederive_existing_membrane_refused
-#trjitt_verify_axioms tooth_root_and_revoked_membranes_refused
-#trjitt_verify_axioms MembraneBank.deriveChild_once
-#trjitt_verify_axioms tooth_escalated_rights_delegation_refused
-
 /-! ## 3. `Slot` Fine-Grained Dependency Bitsets (`moved_pin_blocks` → `ObservePt` OSR Deopt) -/
 
 /-- Tier-2 compiled specialization trace guarded by an `Obend.Slot` 64-bit dependency pin mask. -/
@@ -456,7 +445,7 @@ def invalidatePinAndScheduleOsr (pinIdx : UInt8) (livePinsMask : UInt64)
     | _          => none
   (live', deopts)
 
-/-- **`moved_pin_blocks` Triggers Bounded-Slack `ObservePt` OSR Theorem (`#trjitt_verify_axioms`)**:
+/-- **`moved_pin_blocks` Triggers Bounded-Slack `ObservePt` OSR Theorem**:
     Whenever a judge-valid `CompiledSlotTrace` cites `pinIdx < 64` (`(tr.supportPinsMask &&& (1 <<< pinIdx)) != 0`),
     invalidating `pinIdx` immediately transitions `tr` to `.blocked deadMask` with `deadMask ≠ 0`
     (with `pinIdx` explicitly present in `deadMask`) and schedules `(tr.traceId, tr.deoptObserveId)`
@@ -509,8 +498,6 @@ theorem moved_pin_blocks_and_schedules_observePt_osr
   refine ⟨tr, hMem, ?_⟩
   change (match evalSlotBitset tr live' with | .blocked _ => some (tr.traceId, tr.deoptObserveId) | _ => none) = _
   rw [hEval]
-
-#trjitt_verify_axioms moved_pin_blocks_and_schedules_observePt_osr
 
 /-! ## 4. `< 50 KB` Micro-Vats & Polarized `VatSchemaMorphism` Live State Upgrade -/
 
@@ -658,7 +645,7 @@ def applyLiveVatUpgrade (M : VatSchemaMorphism) (v : MicroVat) : Option MicroVat
     if upgraded.withinBudget then some upgraded else none
   else none
 
-/-- **Polarized Live Micro-Vat Upgrade Soundness Theorem (`#trjitt_verify_axioms`)**:
+/-- **Polarized Live Micro-Vat Upgrade Soundness Theorem**:
     Whenever `applyLiveVatUpgrade M v = some v'`:
     1. `v'` strictly respects the `< 50 KB` micro-vat memory budget (`v'.withinBudget = true`),
        increments `schemaEpoch`, rejects wildcard catch-all sum masking (`M.hasWildcardCatchAll = false`),
@@ -713,8 +700,6 @@ theorem liveVatUpgrade_polarized_sound (M : VatSchemaMorphism) (v v' : MicroVat)
       exact ⟨(sId, dId, att), hTrMem, dc, by simpa [buildUpgradedMicroVat, hNeg] using hdcMem, hS, hdEq.symm, hAtt, hdcMust⟩
     · simp [hBud] at hUp
   · simp [hGate] at hUp
-
-#trjitt_verify_axioms liveVatUpgrade_polarized_sound
 
 /-- Concrete `< 50 KB` micro-vat witness (`4.3 KB` total resident footprint < `51,200 B`) + `#tooth`
     refusal when a `.negativeAuthority` upgrade attempts to drop a `mustUnderstand = true` caveat! -/
@@ -778,10 +763,5 @@ theorem negativeAuthority_covers_known_fields (M : VatSchemaMorphism) (v v' : Mi
   | mapped src dst delta =>
     have eq : src = id := beq_iff_eq.mp hit
     exact ⟨dst, delta, eq ▸ hd⟩
-
-#trjitt_verify_axioms sampleMicroVat_budget_and_upgrade_ok
-#trjitt_verify_axioms tooth_negativeAuthority_caveat_downgrade_refused
-#trjitt_verify_axioms tooth_negativeAuthority_field_wipeout_refused
-#trjitt_verify_axioms negativeAuthority_covers_known_fields
 
 end Sinter.Vat

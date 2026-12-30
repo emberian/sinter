@@ -1,13 +1,16 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
+import Sinter.Ir.EvalFast
+import Sinter.Cert.X64IsaProofs
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Cert.CheckNative
 
 set_option autoImplicit false
 set_option maxRecDepth 131072
 set_option maxHeartbeats 8000000
+set_option Elab.async false
 namespace Sinter.Runtime.InlineChecks
 open Sinter.Ir Sinter.Perceus Sinter.Backend IncineratorFastInline IncineratorGc
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-- The inline ALU pair consumes the same bit as a scalar refill pop. -/
 theorem inline_pop (m : UInt64) (h : m ≠ 0) :
@@ -90,9 +93,8 @@ private def literal : AnfFunDecl :=
 private def staticTrial : Option Bool := do
   let fn := lowerAnfDecl runtimeFuncs literal
   let m : SinterModule := ⟨#[fn],0, .empty⟩
-  let some (.returned p a _) := evalModule 150 m [] (mkFreshHeapArenas 65536 64) | none
-  let some (.returned q b _) := evalModule 150 m [] a | none
-  let rd := baReadU64LE b[0]!.bytes
+  let some (p, q, out :: _) := replayTwice 150 m (mkFreshHeapArenas 65536 64) | none
+  let rd := fun i => baReadU64LE ⟨⟨(out.drop i).take 8⟩⟩ 0
   return p == 4168 && q == p && rd 0 == 128 && rd 24 == 0 &&
     rd 4096 == packSplitObjHdr 0 1 1 0 && rd 4104 == tagScalar 42 &&
     rd 4168 == packSplitObjHdr 0 3 2 0 && rd 4176 == 4096 && rd 4184 == tagScalar 9
@@ -125,14 +127,5 @@ theorem decode_lease (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
     (∃ i, decode .ctz64 1 = .ok i ∧ i.mn = .bit .tzcnt ∧ i.len = 5) ∧
     (∃ i, decode .blsr64 2 = .ok i ∧ i.mn = .bit .blsr ∧ i.len = 5) := by
   exact ⟨⟨_,rfl,rfl,rfl⟩,⟨_,rfl,rfl,rfl⟩⟩
-
-#trjitt_verify_axioms tooth_unique_packet
-#trjitt_verify_axioms decode_lease
-#trjitt_verify_axioms inline_pop
-#trjitt_verify_axioms inline_sweep
-#trjitt_verify_axioms tooth_wrong_remainder
-#trjitt_verify_axioms inline_range
-#trjitt_verify_axioms cold_warm_retire
-#trjitt_verify_axioms immortal_dag
 
 end Sinter.Runtime.InlineChecks

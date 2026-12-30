@@ -5,6 +5,7 @@ set -euo pipefail
 out=$(mktemp -d .lake/io-XXXXXXXX)
 echo "Process artifacts in $out"
 cli=.lake/build/bin/sinterc
+input=/dev/null
 compile() {
   src=$1
   bin="$out/${src##*/}"
@@ -14,22 +15,39 @@ compile() {
   readelf -lW "$bin" > "$bin.phdr"
   grep -q 'GNU_STACK.* RW ' "$bin.phdr"
   if grep -Eq 'INTERP|DYNAMIC|RWE' "$bin.phdr"; then exit 1; fi
+  LC_ALL=C ldd "$bin" > "$bin.ldd" 2>&1 || true
+  grep -Eq '^[[:space:]]*not a dynamic executable$' "$bin.ldd"
+  readelf -dW "$bin" > "$bin.dynamic"
+  if grep -q NEEDED "$bin.dynamic"; then exit 1; fi
 }
 compare() {
-  local expected=$1 a=0 b=0
+  local expected=$1 a=0 b=0 copy=false
   shift
-  LEAN_NUM_THREADS=2 lean --run "$src.lean" "$@" > "$bin.ref" 2> "$bin.ref.err" || a=$?
+  LEAN_NUM_THREADS=2 lean --run "$src.lean" "$@" < "$input" > "$bin.ref" 2> "$bin.ref.err" || a=$?
+  if [[ $a != "$expected" ]]; then cat "$bin.ref.err"; return 1; fi
   if [[ $src == */Files && $expected == 17 ]]; then
     cmp "$1" "$2"
     printf 'stale content must be truncated\n' > "$2"
   fi
-  timeout 30 "$bin" "$@" > "$bin.stdout" 2> "$bin.stderr" || b=$?
+  if [[ ( $src == */Handles || $src == */Binary ) && $expected == 0 ]]; then
+    copy=true
+    cp "$2" "$bin.expected"
+    head -c 32768 /dev/zero > "$2"
+  elif [[ $src == */Paths ]]; then
+    test -d "$2"
+    test ! -e "$3"
+    mv "$1" "$bin.tree"
+  fi
+  ( if [[ $src == */HandleLifetime ]]; then ulimit -n 32; fi
+    exec timeout 30 "$bin" "$@"
+  ) < "$input" > "$bin.stdout" 2> "$bin.stderr" || b=$?
   echo "${src##*/} argc=$# Lean=$a ELF=$b stdout=$(wc -c < "$bin.stdout") stderr=$(wc -c < "$bin.stderr")"
-  test "$a" = "$expected"
   test "$a" = "$b"
   cmp "$bin.ref" "$bin.stdout"
   cmp "$bin.ref.err" "$bin.stderr"
   if [[ $src == */Files && $expected == 17 ]]; then cmp "$1" "$2"; fi
+  if $copy; then cmp "$bin.expected" "$2"; fi
+  if [[ $src == */Paths ]]; then diff -r "$bin.tree" "$1"; fi
 }
 compile tests/lean4_compile_bench/binarytrees.st
 compare 0 14
@@ -58,4 +76,60 @@ compare 6 hello world
 compare 9 a b stop c
 compile tests/standalone/Transfers
 compare 25
-echo 'PASS process ABI, refs, streams, clock, files and unmodified binarytrees.st'
+compile tests/standalone/Binary
+printf '\000\377\300\200binary\000\n' > "$out/octets"
+head -c 12289 /dev/zero | tr '\000' '\376' >> "$out/octets"
+compare 0 "$out/octets" "$out/copy.bin"
+cmp "$out/octets" "$out/copy.bin"
+# A pipe has no useful size hint. Exercise buffer growth and short reads.
+cat "$out/octets" | timeout 30 "$bin" /dev/stdin "$out/pipe.bin" > "$bin.pipe" 2> "$bin.pipe.err"
+cmp "$bin.ref" "$bin.pipe"
+cmp "$bin.ref.err" "$bin.pipe.err"
+cmp "$out/octets" "$out/pipe.bin"
+compare 0 "$out/utf8 path" "$out/copy.bin"
+compare 0 "$out/empty" "$out/copy.bin"
+compare 7 "$out/missing" "$out/copy.bin"
+compare 7 "$out/octets" "$out"
+compile tests/standalone/Handles
+{
+  head -c 4095 /dev/zero | tr '\000' x
+  printf '🌲\n\000\377abc'
+  head -c 8193 /dev/zero | tr '\000' y
+  printf 'second\nlast without newline'
+} > "$out/mixed"
+compare 0 "$out/mixed" "$out/handled"
+compare 0 "$out/empty" "$out/handled"
+compare 8 "$out/missing" "$out/handled"
+compile tests/standalone/Streams
+printf 'input λ\n\000\377Xmore text\n\377\000' > "$out/stdin"
+input="$out/stdin"
+compare 0
+printf 'bad\377\200A\300\200\n123\355\240\200\000\342Z\nrest' > "$out/stdin"
+compare 0
+input=/dev/null
+compare 0
+compile tests/standalone/HandleLifetime
+compare 0 "$out/octets"
+compile tests/standalone/HandleEof
+printf 'abrest\n' > "$out/lookahead"
+timeout 30 "$bin" "$out/lookahead" > "$bin.stdout" 2> "$bin.stderr"
+test ! -s "$bin.stderr"
+printf 'false\nfalse\nabfalse\nrest\ntrue\n' | cmp - "$bin.stdout"
+compile tests/standalone/Paths
+truncate -s 4294967303 "$out/sparse"
+ln -s sparse "$out/link"
+mkfifo "$out/fifo"
+tree="$out/new/a//b/δ"
+compare 0 "$out/new" "$tree" "$tree/file" "$out/link" "$out/fifo"
+compile tests/standalone/Entries
+mkdir "$out/listing"
+compare 0 "$out/listing"
+for i in {1..520}; do : > "$out/listing/file $i"; done
+mkdir "$out/listing/🌲"
+ln -s missing "$out/listing/.hidden"
+: > "$out/listing/"$'bad\377\200'
+compare 0 "$out/listing"
+test "$(head -n 1 "$bin.stdout")" = 523
+compare 9 "$out/missing"
+compare 9 "$out/octets"
+echo 'PASS process ABI, refs, streams, clock, text, binary, handles, directories, metadata and unmodified binarytrees.st'

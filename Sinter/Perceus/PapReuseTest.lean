@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.Anf
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 
 set_option autoImplicit false
 namespace Sinter.Perceus.DispatchTests
@@ -51,19 +51,74 @@ private def stores (slots : List SinterSlot) (d : UInt32) : Nat :=
     | .sliceStore _ _ _ _ _ _ off => d == off
     | _ => false).length
 
--- First field on the slow edge only. Second once after the join. The only other
--- store increments the reuse counter, with no inline RC/header store.
+-- The sole header store must target the child loaded from the first
+-- field on the shared path. The reusable parent keeps its header.
+private def childIncrementOnly (slots : List SinterSlot) : Bool :=
+  let targets := slots.filterMap fun
+    | .sliceStore .w64 _ 0 p _ _ 0 => some p
+    | _ => none
+  slots.any fun
+    | .sliceLoad .w64 true child 0 0 _ 8 => child != 0 && targets == [child]
+    | _ => false
+
+-- First field on the slow edge only. Second once after the join.
 set_option maxRecDepth 65536 in
 theorem diffStores :
     let f := lowerAnfDecl stubs reuse
     let slots := f.decodeAllSlots.getD []
-    stores slots 8 == 1 && stores slots 16 == 1 && stores slots 0 == 0 &&
-      stores slots 32 == 1 && direct f runtimeReuseAllocIdx := by decide +kernel
+    stores slots 8 == 1 && stores slots 16 == 1 && stores slots 0 == 1 && childIncrementOnly slots &&
+      stores slots 32 == 1 && !direct f runtimeDupIdx && direct f runtimeReuseAllocIdx := by decide +kernel
 
-#trjitt_verify_axioms pruned
-#trjitt_verify_axioms diffStores
+private def dupOnly : SinterModule :=
+  let f := lowerAnfDecl stubs {
+    name := "retain", params := [(0,.owned)], body := .dup 0 (.ret (.var 0)) }
+  { funcs := #[f], entryFunc := 0 }
+
+private def dupHeader (rc : UInt32) : Option (UInt32 × UInt64) := do
+  let a : ArenaView := ⟨0,255,256,ByteArray.mk {toList := List.replicate 272 0}⟩
+  let a := a.writeMasked .w64 128 0 (packSplitObjHdr rc 7 2 3)
+  match ← evalModule 40 dupOnly [128] #[a] with
+  | .returned 128 ars _ => return (0,ars[0]!.readMasked .w64 true 128 0)
+  | .trapped 11 ars _ => return (11,ars[0]!.readMasked .w64 true 128 0)
+  | _ => none
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 3000000 in
+/-- A standalone retain must work without any linked helper. Exercise
+    both scalar exits without an arena and check the tag across overflow. -/
+theorem inline_retain :
+    checkModuleWf dupOnly = true ∧
+    (evalModule 40 dupOnly [126] #[]).any (fun s => s matches .returned 126 ..) = true ∧
+    (evalModule 40 dupOnly [129] #[]).any (fun s => s matches .returned 129 ..) = true ∧
+    dupHeader 0 = some (0,packSplitObjHdr 0 7 2 3) ∧
+    dupHeader 0xfffffffe = some (0,packSplitObjHdr 0xffffffff 7 2 3) ∧
+    dupHeader 0xffffffff = some (11,packSplitObjHdr 0xffffffff 7 2 3) := by decide +kernel
 
 open Sinter.Runtime
+
+set_option Elab.async false
+
+-- Keep the postcondition outside the proof of static validity. The
+-- kernel can release the CFG analysis before executing the program.
+private abbrev Result := Option (UInt64 × List (List UInt8))
+
+private def checked (m : SinterModule) (fuel work : Nat) (post : Result → Bool) : Bool :=
+  checkModuleWf m && post (evalModulePredecoded fuel m [] (mkFreshHeapArenas 2048 work))
+
+private theorem checked_iff (m : SinterModule) (fuel work : Nat) (post : Result → Bool)
+    (hp : m.funcs.toList.take runtimeFuncs.size = runtimeFuncs.toList) :
+    checked m fuel work post = true ↔
+      checkSuffix runtimeFuncs.size m = true ∧
+      post (evalModulePredecoded fuel m [] (mkFreshHeapArenas 2048 work)) = true := by
+  rw [checked, checkModuleWf_eq_fast, checkSuffix_eq _ runtimeFuncs_wf m hp, Bool.and_eq_true]
+
+-- The mixed dispatcher has a much larger CFG. Bound its peak with
+-- separate checks, but share the reduction for the small single-row tests.
+local macro "replay_pap" : tactic =>
+  `(tactic| (
+    rw [checkModuleWf_eq_fast, checkSuffix_eq runtimeFuncs runtimeFuncs_wf, eval_runtime]
+    · decide +kernel
+    all_goals witness_refl))
 
 private def word (bs : List UInt8) (off : Nat) : UInt64 :=
   ((bs.drop off).take 8).foldr (fun b n => (n <<< 8) ||| b.toUInt64) 0
@@ -77,29 +132,31 @@ theorem saturated :
     checkModuleWf m &&
       match evalModulePredecoded 2700 m [] (mkFreshHeapArenas 2048 64) with
       | some (rv,h :: _) => rv == tagScalar 21 && word h 24 == 2
-      | _ => false := by decide +kernel
+      | _ => false := by
+  dsimp only
+  replay_pap
 
 private def recycle (oldTag : UInt16) : Bool :=
   let d := { reuse with
     params := []
     body := .letVal 0 (.ctorBox oldTag [.scalar 5,.scalar 7]) reuse.body }
   let m := lowerAnfToSinterModule ⟨[d],0⟩ runtimeFuncs
-  checkModuleWf m &&
-    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
+  checked m 2400 64 fun result =>
+    match result with
     | some (p,h :: _) =>
+      let obj := h.drop p.toNat
       word h 24 == 1 && word h 32 == 1 &&
-      word h p.toNat == packSplitObjHdr 1 9 2 0 &&
-      word h (p.toNat+8) == tagScalar 5 && word h (p.toNat+16) == tagScalar 17
+      word obj 0 == packSplitObjHdr 1 9 2 0 &&
+      word obj 8 == tagScalar 5 && word obj 16 == tagScalar 17
     | _ => false
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 6400000 in
 /-- #tooth. Always keeping the old header fails the second case.
 Both executions consume a unique shell and return one live object. -/
-theorem tooth_crossTag : recycle 9 && recycle 8 := by decide +kernel
-
-#trjitt_verify_axioms saturated
-#trjitt_verify_axioms tooth_crossTag
+theorem tooth_crossTag : recycle 9 && recycle 8 := by
+  apply Bool.and_eq_true_iff.mpr
+  constructor <;> dsimp only [recycle, checked] <;> replay_pap
 
 /-- #tooth. Duplicate binder `[2, 2]` in `reset` must still store slot 0 when
     reusing `[.var 2, .var 2]` (not leave old slot 0 intact!). -/
@@ -110,13 +167,14 @@ private def dupBinderReuse : Bool :=
       (.reset 1 0 2 [2, 2]
         (.letVal 4 (.reuseCtor 1 9 [.var 2, .var 2]) (.ret (.var 4)))) }
   let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
-  checkModuleWf m &&
-    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
+  checked m 2400 64 fun result =>
+    match result with
     | some (p, h :: _) =>
+      let obj := h.drop p.toNat
       word h 24 == 1 && word h 32 == 1 &&
-      word h p.toNat == packSplitObjHdr 1 9 2 0 &&
-      word h (p.toNat + 8) == tagScalar 7 &&
-      word h (p.toNat + 16) == tagScalar 7
+      word obj 0 == packSplitObjHdr 1 9 2 0 &&
+      word obj 8 == tagScalar 7 &&
+      word obj 16 == tagScalar 7
     | _ => false
 
 /-- #tooth. Cross-split `(scan=2, raw=0) -> (scan=1, raw=1)` reuse updates the
@@ -129,13 +187,14 @@ private def crossSplitReuse : Bool :=
       (.reset 1 0 2 [2, 3]
         (.letVal 4 (.reuseCtor 1 9 [.var 2, .scalar 19]) (.ret (.var 4)))) }
   let m := lowerAnfToSinterModule ⟨[d], 0⟩ runtimeFuncs
-  checkModuleWf m &&
-    match evalModulePredecoded 2400 m [] (mkFreshHeapArenas 2048 64) with
+  checked m 2400 64 fun result =>
+    match result with
     | some (p, h :: _) =>
+      let obj := h.drop p.toNat
       word h 24 == 1 && word h 32 == 1 &&
-      word h p.toNat == packSplitObjHdr 1 9 1 1 &&
-      word h (p.toNat + 8) == tagScalar 5 &&
-      word h (p.toNat + 16) == 19
+      word obj 0 == packSplitObjHdr 1 9 1 1 &&
+      word obj 8 == tagScalar 5 &&
+      word obj 16 == 19
     | _ => false
 
 /-- #tooth. Saturated `__sinter_apply_2` with mixed `.owned`/`.borrowed` params,
@@ -174,22 +233,31 @@ private def multiPapMixedAndOverUnder : Bool :=
       (.letVal 11 (.applyN (.var 10) [.scalar 1])
       (.letVal 12 (.prim .add (.var 6) (.var 11)) (.ret (.var 12)))))))))))))) }
   let m := lowerAnfToSinterModule (perceusCompileModule ⟨[mix3, mkAdd, add2, entry], 3⟩) runtimeFuncs
-  checkModuleWf m &&
-    match evalModulePredecoded 5000 m [] (mkFreshHeapArenas 2048 128) with
+  checked m 5000 128 fun result =>
+    match result with
     | some (rv, _) => rv == tagScalar ((10 + 20 + 5) + (10 + 20 + 7) + (3 + 4 + 1))
     | _ => false
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 8000000 in
 theorem tooth_reuse_dup_and_split :
-    dupBinderReuse = true ∧ crossSplitReuse = true := by decide +kernel
+    dupBinderReuse = true ∧ crossSplitReuse = true := by
+  constructor
+  · dsimp only [dupBinderReuse, checked]
+    replay_pap
+  · dsimp only [crossSplitReuse, checked]
+    replay_pap
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 12000000 in
 theorem tooth_multi_pap_mixed_over_under :
-    multiPapMixedAndOverUnder = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_reuse_dup_and_split
-#trjitt_verify_axioms tooth_multi_pap_mixed_over_under
+    multiPapMixedAndOverUnder = true := by
+  dsimp only [multiPapMixedAndOverUnder]
+  apply (checked_iff _ _ _ _ (by witness_refl)).mpr
+  constructor
+  · decide +kernel
+  · rw [eval_runtime]
+    · decide +kernel
+    · witness_refl
 
 end Sinter.Perceus.DispatchTests

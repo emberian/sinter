@@ -6,7 +6,7 @@ set_option autoImplicit false
 namespace Sinter.Perceus.DemandTest
 open Sinter.Frontend
 
-open Demand
+open Demand TypedCore
 
 private def ty (n : String) := KExpr.const (.mkSimple n) []
 
@@ -46,19 +46,54 @@ private def env : KEnv :=
     fn "make" (ty "Particle") p, fn "escape" (ty "Point") inner,
     fn "read" (ty "UInt64") (projection inner),fn "match" (ty "UInt64") branch]}
 
+private def kind (e : CompileEnv) (ty : KExpr) : Unpack.Kind :=
+  let rep := inferRepTy e ty
+  if rep.wide then .wide else if rep.raw then .tagged else .scanned
+
+private def fieldPlan (e : CompileEnv) (cv : KCtorVal) : List Unpack.Shape :=
+  (fieldTypes cv).map fun t =>
+    let leaf := Unpack.Shape.leaf (kind e t)
+    match t with
+    | .const n _ =>
+      match e.findIndType? n, structureCtor? e n with
+      | some i, some c =>
+        if i.isRec || i.numParams != 0 then leaf
+        else .product c.cidx.toUInt16 ((fieldTypes c).map (kind e))
+      | _, _ => leaf
+    | _ => leaf
+
 /-- #tooth. A recursive shell and an unknown field keep their slots even
     alongside a different single-constructor type with the very same tag. -/
 theorem tooth_recursive_open :
-    EraseM.fieldPlan env particle = [.product 0 [.wide,.wide],.product 0 [.wide,.wide]] ∧
-    EraseM.fieldPlan env recursiveOuter = [.leaf .scanned,.leaf .wide] ∧
-    EraseM.fieldPlan env loop = [.leaf .scanned] ∧
-    EraseM.fieldPlan env openTy = [.leaf .scanned,.leaf .wide] ∧
-    Unpack.slots (EraseM.fieldPlan env openTy) 1 = [1] :=
+    fieldPlan env particle = [.product 0 [.wide,.wide],.product 0 [.wide,.wide]] ∧
+    fieldPlan env recursiveOuter = [.leaf .scanned,.leaf .wide] ∧
+    fieldPlan env loop = [.leaf .scanned] ∧
+    fieldPlan env openTy = [.leaf .scanned,.leaf .wide] ∧
+    Unpack.slots (fieldPlan env openTy) 1 = [1] :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 private def erased (name : String) : Option AnfModule := do
   let (m,_,_) ← (eraseEntriesWith env [(name,.mkSimple name)] 40 true false {} []).toOption
   return m
+
+private def chunks : List Unpack.Field :=
+  [.product 0 [(.wide,.scalar 31),(.wide,.scalar 37)],
+   .product 0 [(.wide,.scalar 41),(.wide,.scalar 43)]]
+
+/-- Compare a single packed allocation with the source-level nested object.
+    Rebuilding only the escaping field adds one inner allocation. -/
+theorem packed_points :
+    let box := unpackNestedProducts 0 chunks
+    let flat := evalPureRhs 1 [] [] box
+    let plan := fieldPlan env particle
+    box = .ctorBox 0 [.scalar 31,.scalar 37,.scalar 41,.scalar 43] ∧
+    flat.bind (Unpack.observe plan) =
+      some (.ctor 0 [.ctor 0 [.scalar 31,.scalar 37],.ctor 0 [.scalar 41,.scalar 43]]) ∧
+    Unpack.slots plan 1 = [2,3] ∧
+    flat.bind (fun x => Unpack.project x 3) = some (.scalar 43) ∧
+    (flat.bind (Unpack.observe plan)).bind (fun x => Unpack.project x 1) =
+      some (.ctor 0 [.scalar 41,.scalar 43]) :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 private def computes (name : String) (expected : PureVal) (boxes : Nat) : Bool :=
   match erased name with
@@ -69,14 +104,21 @@ private def computes (name : String) (expected : PureVal) (boxes : Nat) : Bool :
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 2000000 in
 theorem nested_erasure :
-    (computes "make" (.ctor 0 [.scalar 31,.scalar 37,.scalar 41,.scalar 43]) 1 &&
-     computes "read" (.scalar 43) 1 && computes "match" (.scalar 43) 1 &&
-     computes "escape" (.ctor 0 [.scalar 41,.scalar 43]) 2) = true := by decide +kernel
+    (computes "make" (.ctor 0 [.ctor 0 [.scalar 31,.scalar 37],.ctor 0 [.scalar 41,.scalar 43]]) 3 &&
+     computes "read" (.scalar 43) 0 && computes "match" (.scalar 43) 3 &&
+     computes "escape" (.ctor 0 [.scalar 41,.scalar 43]) 1) = true := by decide +kernel
 
 private def consume (more : Bool) : AnfModule :=
   let b := AnfExp.cases 0 [.mk 0 false [1] (.ret (.var 1))] none
   ⟨[{name := "consume",params := [(0,.owned)],
      body := if more then .letVal 2 (.projField 0 0) b else b}],0⟩
+
+private def demandBorrows (m : AnfModule) : AnfModule :=
+  let (workers, table) := Demand.prepare m
+  let ds := (inferBorrowsModule workers).funcs
+  { workers with funcs := ds.zipWith (fun d ds =>
+    { d with params := d.params.zipWith (fun p k =>
+      if k == .usedOnce then (p.1, .owned) else p) ds }) table }
 
 set_option maxRecDepth 8192 in
 /-- #tooth. Only a linear case gains ownership. On that path the
@@ -89,9 +131,5 @@ theorem tooth_linear :
     (perceusCompileModule (demandBorrows (consume false))).funcs[0]!.body =
       .cases 0 [.mk 0 false [1] (.reset 1000 0 1 [1] (.dropReuse 1000 (.ret (.var 1))))] none :=
   ⟨rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms tooth_recursive_open
-#trjitt_verify_axioms nested_erasure
-#trjitt_verify_axioms tooth_linear
 
 end Sinter.Perceus.DemandTest

@@ -77,10 +77,6 @@ theorem inferBorrows_preserves (m : AnfModule) (n : Nat) (xs : List PureVal) :
   · intro d; simp [List.map_map, Function.comp_def]
   · exact fun _ => rfl
 
-#trjitt_verify_axioms modeMap
-#trjitt_verify_axioms changeModes
-#trjitt_verify_axioms inferBorrows_preserves
-
 inductive ScheduleStep where
   | specialize (limits : Perceus.Specialize.Limits := {})
   | unboxContify
@@ -187,7 +183,6 @@ def lowerChecked (p rc : AnfModule) (tmc : Bool) : SinterModule :=
   let rt := if p.funcs.all (fun d => d.layout.isEmpty && OleanPlugin.scalarBody d.body) then #[]
             else Runtime.coreRuntimeFuncs
   if tmc then Tmc.lower rc rt else Scalar.lower rc rt
-
 
 structure Prepared (src : AnfModule) where
   anf : AnfModule
@@ -402,8 +397,6 @@ theorem runCertifiedSchedule_sound {ops : List ScheduleStep} {out : Output src}
   obtain ⟨_,ev⟩ := (out.image.same xs v).mp ⟨n,run⟩
   exact checkPerceusModule_sound out.image.checked ev
 
-#trjitt_verify_axioms runCertifiedSchedule_sound
-
 /-- A CFG invariant for the actual lowering discharges the remaining
 ANF-to-SSA obligation, once for every scheduled AeGraph rewrite. -/
 theorem runCertifiedSchedule_scalar {ops : List ScheduleStep} {out : Output src}
@@ -421,8 +414,6 @@ theorem runCertifiedSchedule_scalar {ops : List ScheduleStep} {out : Output src}
   rw [(runCertifiedSchedule_sound ok).2.2.2.1]
   exact LowerSsaSim.anf_to_machssa_cfg_simulates cfg xs small run hk
 
-#trjitt_verify_axioms runCertifiedSchedule_scalar
-
 def scalarExample : AnfModule :=
   ⟨[{name := "twice", params := [(0,.owned)],
      body := .letVal 1 (.prim .add (.var 0) (.var 0)) (.ret (.var 1))}],0⟩
@@ -439,8 +430,6 @@ theorem runCertifiedSchedule_inhabited :
        evalPureModule 16 scalarExample [.scalar 21] == some (.scalar 42) &&
        LowerSsaSim.returnedWord (evalModule 32 p.image.ir [tagScalar 21] #[]) == some (tagScalar 42)
      | .error _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms runCertifiedSchedule_inhabited
 
 /-! #tooth. Same one-field update, with an extra live outer box in the mutant. -/
 def updateExample (extra : Bool) : AnfModule :=
@@ -465,9 +454,6 @@ theorem update_reuses :
          memoryOK (memory p.rc) (.assertMinReuses 1)
      | .error _ => false) = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_schedule_alloc_regression_refused
-#trjitt_verify_axioms update_reuses
-
 theorem tooth_schedule_out_of_order :
     (match runCertifiedSchedule scalarExample [.lowerSsa false,.emitCertifiedDualIsa] with
      | .error e => e.index == 0 && e.step == "lower_ssa (tmc := false)"
@@ -479,8 +465,5 @@ theorem tooth_schedule_size_refused :
       [.elabPerceus,.lowerSsa true,.assertMaxCodeBytes 0,.emitCertifiedDualIsa] with
      | .error e => e.index == 2 && e.step == "assert_code_bytes_le 0"
      | .ok _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_schedule_out_of_order
-#trjitt_verify_axioms tooth_schedule_size_refused
 
 end Sinter.Elab

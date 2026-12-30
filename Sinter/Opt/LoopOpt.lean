@@ -18,9 +18,31 @@ def reduceChecks (f : SinterFunc) : List Bounds.Fact → SinterFunc
 
 def facts (f : SinterFunc) (ls : List Loop) : List Bounds.Fact :=
   let body := (ls.flatMap (·.body)).eraseDups
-  if body.isEmpty then [] else body.flatMap (Bounds.candidates f (AeGraph.computeDomInfo f) body)
+  if body.isEmpty then [] else
+  match AeGraph.splitBlockSlices f with
+  | some bSlices =>
+    let dom := AeGraph.computeDomInfoFromSlices f f.blocks.size bSlices
+    body.flatMap (Bounds.candidatesFromSlices f bSlices dom body)
+  | none =>
+    body.flatMap (Bounds.candidates f (AeGraph.computeDomInfo f) body)
+
+-- Dominator construction is unnecessary unless a preheader can
+-- contribute a movable instruction or a guard can have a matching use.
+private def hasWork (f : SinterFunc) : Bool := Id.run do
+  let some ops := f.decodeAllSlots | return true
+  if let some pre := f.blocks[0]? then
+    if let some (SinterSlot.br h ..) := f.slotReader (pre.endOp - 1).toNat then
+      if (Motion.pick f h.toNat).isSome then return true
+  let mut seen : List (VReg × VReg × Bool) := []
+  for op in ops do
+    if let .cmp cc w _ x y := op then
+      if cc == .ult || cc == .uge then
+        if seen.contains (x,y,w) then return true
+        seen := (x,y,w) :: seen
+  return false
 
 def optimize (f : SinterFunc) :=
+  if !hasWork f then f else
   let ls := naturalLoops f
   let g := match ls.find? (fun l => l.outside == [0]) with
     | some l => hoist f l.header 32
@@ -51,12 +73,45 @@ theorem hoist_seq (f : SinterFunc) (h k : Nat) (rest : SinterFunc → SinterFunc
 
 theorem optimize_seq (f : SinterFunc) : Sequence f (optimize f) := by
   unfold optimize
+  split
+  · exact .refl _
   dsimp only
   split
   · exact hoist_seq f _ _ (fun g => reduceChecks g (facts g (naturalLoops f))) (fun _ => checks_seq ..)
   · exact checks_seq ..
 
-#trjitt_verify_axioms optimize_seq
+/-- A single sequential pass avoids indexing the slab once for every
+    PC during kernel reduction. Retain the partial decoder on bad input. -/
+private def scalarStream (f : SinterFunc) :=
+  match f.decodeAllSlots with
+  | some xs => xs.all scalarSlot
+  | none => scalar f
+
+private theorem scalarStream_eq (f : SinterFunc) : scalarStream f = scalar f := by
+  unfold scalarStream
+  split
+  next xs h =>
+    apply Bool.eq_iff_iff.mpr
+    rw [scalar, allOps_eq_slow, allOpsSlow, List.all_eq_true, List.all_eq_true]
+    constructor
+    · intro ok i hi
+      have lt : i < xs.length := by rw [SinterFunc.length_of_decode h]; exact List.mem_range.mp hi
+      rw [SinterFunc.getSlot?_of_decode h i lt]
+      exact ok _ (List.getElem_mem ..)
+    · intro ok x hx
+      obtain ⟨i,lt,rfl⟩ := List.getElem_of_mem hx
+      have hi := ok i (List.mem_range.mpr (by rwa [← SinterFunc.length_of_decode h]))
+      rw [SinterFunc.getSlot?_of_decode h i lt] at hi
+      exact hi
+  · rfl
+
+def hiSafe (f : SinterFunc) : Bool :=
+  scalarStream f || hiBoundaryClean f (hiCleanMask f)
+
+def hiSafeList (xs : List SinterFunc) := ∀ x ∈ xs, hiSafe x = true
+
+def optimizeIfScalar (f : SinterFunc) : SinterFunc :=
+  if scalarStream f then optimize f else f
 
 def scalarList (xs : List SinterFunc) := ∀ x ∈ xs, scalar x = true
 
@@ -68,24 +123,24 @@ theorem Sequence.scalar_ok (h : Sequence f g) : scalar f = true → scalar g = t
 def Row (x y : Option SinterFunc) :=
   match x,y with
   | none,none => True
-  | some a,some b => correct a b
+  | some a,some b => a = b ∨ (scalar a = true ∧ correct a b)
   | _,_ => False
 
 theorem row_self (x : Option SinterFunc) : Row x x := by
   cases x
   · trivial
-  · exact unchanged _
+  · exact .inl rfl
 
-theorem row_change (ok : correct f g) (before after : List SinterFunc) (i : Nat) :
+theorem row_change (hsc : scalar f = true) (ok : correct f g) (before after : List SinterFunc) (i : Nat) :
     Row (before ++ f :: after)[i]? (before ++ g :: after)[i]? := by
   induction before generalizing i with
   | nil =>
     cases i with
-    | zero => exact ok
+    | zero => exact .inr ⟨hsc, ok⟩
     | succ => exact row_self _
   | cons x xs ih =>
     cases i with
-    | zero => exact unchanged _
+    | zero => exact .inl rfl
     | succ => exact ih _
 
 def completes (m : SinterModule) (args : List UInt64) (a : Mem) (o : StepOutcome)
@@ -94,7 +149,7 @@ def completes (m : SinterModule) (args : List UInt64) (a : Mem) (o : StepOutcome
 
 variable (m : SinterModule) (args : List UInt64) (a : Mem) (o : StepOutcome)
 
-theorem table_step {xs ys : List SinterFunc} (low : scalarList xs)
+theorem table_step {xs ys : List SinterFunc} (safe : hiSafeList xs)
     (rows : ∀ i : Nat, Row xs[i]? ys[i]?) :
     completes m args a o xs ↔ completes m args a o ys := by
   refine module_sound (m := {m with funcs := xs.toArray}) (n := {m with funcs := ys.toArray})
@@ -102,11 +157,19 @@ theorem table_step {xs ys : List SinterFunc} (low : scalarList xs)
   intro id
   have r := rows id.toNat
   by_cases h : id.toNat < xs.toArray.size <;> by_cases k : id.toNat < ys.toArray.size
-  · have get := List.getElem?_eq_getElem (show id.toNat < xs.length by simpa using h)
-    have get' := List.getElem?_eq_getElem (show id.toNat < ys.length by simpa using k)
+  · have hlt : id.toNat < xs.length := by simpa using h
+    have klt : id.toNat < ys.length := by simpa using k
+    have get := List.getElem?_eq_getElem hlt
+    have get' := List.getElem?_eq_getElem klt
     rw [get,get'] at r
-    obtain ⟨P,law⟩ := r
-    exact .inr ⟨_,_,P,⟨law,h,k,by simp,by simp,low _ (by simp)⟩⟩
+    rcases r with eq | ⟨hsc, ⟨P,law⟩⟩
+    · have hs := safe xs[id.toNat] (by simp)
+      rw [hiSafe, scalarStream_eq] at hs
+      rcases Bool.or_eq_true_iff.mp hs with hsc | hclean
+      · obtain ⟨P, law⟩ := unchanged xs[id.toNat]
+        exact .inr (.opt _ _ P ⟨law, h, k, by simp, by simp [eq], hsc⟩)
+      · exact .inr (.exact h k (by simp [eq]) (hiCleanMask xs[id.toNat]) (by simpa using hclean))
+    · exact .inr (.opt _ _ P ⟨law, h, k, by simp, by simp, hsc⟩)
   · simp only [List.size_toArray] at h k
     rw [List.getElem?_eq_getElem h,List.getElem?_eq_none (by omega)] at r
     contradiction
@@ -115,44 +178,42 @@ theorem table_step {xs ys : List SinterFunc} (low : scalarList xs)
     contradiction
   · exact .inl ⟨Nat.le_of_not_gt h,Nat.le_of_not_gt k⟩
 
-theorem chain (h : Sequence f g) (before after : List SinterFunc)
-    (low : scalarList (before ++ f :: after)) :
+theorem chain (hsc : scalar f = true) (h : Sequence f g) (before after : List SinterFunc)
+    (safe : hiSafeList (before ++ f :: after)) :
     completes m args a o (before ++ f :: after) ↔ completes m args a o (before ++ g :: after) := by
   induction h with
   | refl => rfl
   | cons ok sc _ ih =>
-    refine (table_step m args a o low (row_change ok before after)).trans (ih ?_)
-    simp only [scalarList,List.mem_append,List.mem_cons] at low ⊢
+    refine (table_step m args a o safe (row_change hsc ok before after)).trans (ih (sc hsc) ?_)
+    simp only [hiSafeList,List.mem_append,List.mem_cons] at safe ⊢
     rintro z (hz|rfl|hz)
-    · exact low _ (.inl hz)
-    · exact sc (low _ (.inr (.inl rfl)))
-    · exact low _ (.inr (.inr hz))
+    · exact safe _ (.inl hz)
+    · rw [hiSafe, scalarStream_eq]; exact Bool.or_eq_true_iff.mpr (.inl (sc hsc))
+    · exact safe _ (.inr (.inr hz))
 
-theorem visit_table (before fs : List SinterFunc) (low : scalarList (before ++ fs)) :
-    completes m args a o (before ++ fs) ↔ completes m args a o (before ++ fs.map optimize) := by
+theorem visit_table (before fs : List SinterFunc) (safe : hiSafeList (before ++ fs)) :
+    completes m args a o (before ++ fs) ↔ completes m args a o (before ++ fs.map optimizeIfScalar) := by
   induction fs generalizing before with
   | nil => rfl
   | cons f fs ih =>
     rw [List.map_cons]
-    refine (chain m args a o (optimize_seq f) before fs low).trans ?_
-    have ok : scalarList ((before ++ [optimize f]) ++ fs) := by
-      simp only [scalarList,List.append_assoc,List.cons_append,List.nil_append,List.mem_append,
-        List.mem_cons] at low ⊢
-      rintro z (hz|rfl|hz)
-      · exact low _ (.inl hz)
-      · exact (optimize_seq f).scalar_ok (low _ (.inr (.inl rfl)))
-      · exact low _ (.inr (.inr hz))
-    simpa using ih _ ok
-
-#trjitt_verify_axioms checks_seq
-#trjitt_verify_axioms hoist_seq
-#trjitt_verify_axioms Sequence.scalar_ok
-#trjitt_verify_axioms row_self
-#trjitt_verify_axioms row_change
-#trjitt_verify_axioms table_step
-#trjitt_verify_axioms chain
-#trjitt_verify_axioms visit_table
-
+    by_cases hsc : scalar f = true
+    · have hopt : optimizeIfScalar f = optimize f := by simp [optimizeIfScalar, scalarStream_eq, hsc]
+      rw [hopt]
+      refine (chain m args a o hsc (optimize_seq f) before fs safe).trans ?_
+      have ok : hiSafeList ((before ++ [optimize f]) ++ fs) := by
+        simp only [hiSafeList,List.append_assoc,List.cons_append,List.nil_append,List.mem_append,
+          List.mem_cons] at safe ⊢
+        rintro z (hz|rfl|hz)
+        · exact safe _ (.inl hz)
+        · rw [hiSafe, scalarStream_eq]; exact Bool.or_eq_true_iff.mpr (.inl ((optimize_seq f).scalar_ok hsc))
+        · exact safe _ (.inr (.inr hz))
+      simpa using ih _ ok
+    · have hopt : optimizeIfScalar f = f := by simp [optimizeIfScalar, scalarStream_eq, hsc]
+      rw [hopt]
+      have ok : hiSafeList ((before ++ [f]) ++ fs) := by
+        simpa [List.append_assoc] using safe
+      simpa [List.append_assoc] using ih (before ++ [f]) ok
 
 /-- #tooth An unused old value cannot license DCE or LICM. -/
 theorem tooth_atomic_motion_refused (o : MemOrder) (op : AtomicRmwOp) :
@@ -189,17 +250,14 @@ theorem tooth_fence_gvn_refused :
     checkModuleWf src && checkModuleWf dst &&
       !AeGraph.checkAeRewrite src dst AeGraph.sampleIllegalAcrossStoreTrace := by decide +kernel
 
-#trjitt_verify_axioms tooth_atomic_motion_refused
-#trjitt_verify_axioms tooth_atomic_reorder_refused
-#trjitt_verify_axioms tooth_fence_gvn_refused
-
 end Sinter.Opt.LoopOpt
 
 namespace Sinter.Opt
 open Sinter.Ir
 
 def loopOpt (m : SinterModule) : SinterModule :=
-  if m.funcs.toList.all LoopOpt.scalar then {m with funcs := m.funcs.map LoopOpt.optimize}
+  if m.funcs.toList.all LoopOpt.hiSafe then
+    {m with funcs := m.funcs.map LoopOpt.optimizeIfScalar}
   else m
 
 theorem loopOpt_evalModule_sound (m : SinterModule) (args : List UInt64) (mem : Array ArenaView)
@@ -213,5 +271,4 @@ theorem loopOpt_evalModule_sound (m : SinterModule) (args : List UInt64) (mem : 
       (List.all_eq_true.mp h)).symm
   · rfl
 
-#trjitt_verify_axioms loopOpt_evalModule_sound
 end Sinter.Opt

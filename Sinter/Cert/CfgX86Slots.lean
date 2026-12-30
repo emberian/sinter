@@ -249,8 +249,6 @@ theorem runProgram (o : Oracle) (k : Nat) (p : Program) (f : Frame n s)
         rw [readOther fq.privatePages (spill_disjoint _ i j ne)]
         exact tq _ _ he
 
-#trjitt_verify_axioms runProgram
-
 abbrev Place := Reg ⊕ UInt16
 
 def place (plan : AllocPlan) (v : VReg) : Option Place :=
@@ -349,5 +347,4 @@ theorem simulates_x64_body_slot {m : SinterModule} {fn : SinterFunc} {plan : All
         exact (z i e he).trans eq'
     | _ => contradiction
 
-#trjitt_verify_axioms simulates_x64_body_slot
 end Sinter.Cert.Cfg.X

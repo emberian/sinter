@@ -30,7 +30,7 @@ semantics (`WasmSem`), and Spectre-v1-clean lowerer into `SinterSSA` (`SinterMod
    - **Transient speculative confinement**: even under mispredicted out-of-bounds `idx32`, the
      masked access is unconditionally confined to `[0, memView.bytes.size)` (`0` `SIGSEGV` reliance!).
 4. **`WasmSem ↔ SinterSSA` Semantic Simulation (`compileWasm_wf`, `compileWasmOp_simulates`, `compileWasm_simulates`)**:
-   Proved in pure kernel logic (`0 sorry`, `0 bv_decide`, `#trjitt_verify_axioms`), accompanied by
+   Proved in pure kernel logic (`0 sorry`, `0 bv_decide`), accompanied by
    an inhabited multi-block `.wasm` binary witness exercising `loop`, `v128` `simd128`
    (`i8x16.swizzle`, `i32x4.add`), linear memory `v128.load`/`v128.store`, `return_call`, and
    `f64` signed-zero/canonical-NaN arithmetic!
@@ -40,7 +40,7 @@ set_option autoImplicit false
 
 namespace Sinter.Frontend.Wasm
 
-open Sinter.Ir Sinter.Isa.FloatSimd Trjitt.FastByteSlab
+open Sinter.Ir Sinter.Isa.FloatSimd Sinter.Ir.Slab
 
 /-! ## 1. WebAssembly 2.0 + `simd128` Types, Values, & Structured AST -/
 
@@ -1493,8 +1493,6 @@ theorem wasmMemAccess_spectre_v1_clean (memView : ArenaView) (hwf : memView.wf =
     memView.maskedOff (rawIdx &&& 0xFFFFFFFF) disp + w.bytes ≤ memView.bytes.size :=
   ArenaView.maskedOff_in_bounds memView hwf (rawIdx &&& 0xFFFFFFFF) disp w
 
-#trjitt_verify_axioms wasmMemAccess_spectre_v1_clean
-
 /-- **Theorem 2 (`wasmMemAccess_inbounds_exact`)**:
     Whenever a Wasm memory access is architecturally in-bounds
     (`(rawIdx &&& 0xFFFFFFFF).toNat + disp.toNat + w.bytes ≤ memView.byteLen.toNat`) and
@@ -1587,8 +1585,6 @@ theorem wasmMemAccess_inbounds_exact (memView : ArenaView) (hwf : memView.wf = t
       have hAndBitI := congrArg (fun n => n.testBit i) hNatPow
       rw [Nat.testBit_and, hMp1BitI, hMi, Nat.zero_testBit] at hAndBitI
       nomatch hAndBitI
-
-#trjitt_verify_axioms wasmMemAccess_inbounds_exact
 
 /-! ## 6. Structured `Wasm → SinterSSA` Lowerer (`compileWasmModule`) -/
 
@@ -2456,7 +2452,7 @@ def compileWasmBinaryTier2 (raw : ByteArray) (entryExport : String := "run") :
       some (Sinter.Opt.checkedDce chosen, tr)
     else none
 
-/-! ## 7. Well-Formedness & `WasmSem ↔ SinterSSA` Semantic Simulation Theorems (`#trjitt_verify_axioms`) -/
+/-! ## 7. Well-Formedness & `WasmSem ↔ SinterSSA` Semantic Simulation Theorems -/
 
 /-- **Theorem 3 (`compileWasm_wf`)**:
     Every `SinterModule` produced by `compileWasmModule` comes from a type-valid `WasmModule` and
@@ -2479,8 +2475,6 @@ theorem compileWasm_wf (wm : WasmModule) (entryExport : String) (mm : SinterModu
         subst hEq
         exact ⟨hVal, hwf⟩
       · nomatch hcomp
-
-#trjitt_verify_axioms compileWasm_wf
 
 /-- **Theorem 4 (`compileWasmTier2_wf_and_safe`)**:
     The AE candidate passes the trace checker. The compacted output passes
@@ -2519,9 +2513,6 @@ theorem compileWasmTier2_eval (raw : ByteArray) (entryExport : String)
     exact exists_congr fun k => by
       rw [Sinter.Opt.AeGraph.checkAeRewrite_evalModule_sound _ _ _ k args a strict]
   · rfl
-
-#trjitt_verify_axioms compileWasmTier2_eval
-#trjitt_verify_axioms compileWasmTier2_wf_and_safe
 
 /-- State simulation relation between a `WasmSem` operand/memory state and a `SinterSSA` `ExecState`
     standing at an instruction slot `st.pc` inside `st.funcId`, `st.blkId`. -/
@@ -2667,8 +2658,6 @@ theorem compileWasm_simulates
   · -- Part (C): Must-tail `return_call` constant stack depth
     intro calleeId aOff aCnt tokIn st' hslot hstep
     exact stepState_tailCall_frames_eq mm st st' hf hb hslot hstep
-
-#trjitt_verify_axioms compileWasm_simulates
 
 /-! ## 8. Inhabited Multi-Block `.wasm` `simd128` + `return_call` + `f64` Execution Witness (`Rule 14`) -/
 
@@ -3008,8 +2997,6 @@ theorem sampleWasmSimdTail_e2e_verified :
        | _, _ => false
      | _, _ => false) = true := rfl
 
-#trjitt_verify_axioms sampleWasmSimdTail_e2e_verified
-
 /-- **Out-of-Bounds Linear Memory Trap Parity Witness (`sampleWasmOobTrap_verified`)**:
     A 16-byte `v128.store` at `idx = 60` (`60 + 16 = 76 > byteLen = 64`) deterministically traps
     with code `0x10` in **both** `WasmSem` AND `SinterSSA`, leaving linear memory & guard tail untouched! -/
@@ -3042,9 +3029,7 @@ theorem sampleWasmOobTrap_verified :
        | _, _ => false
      | _, _ => false) = true := rfl
 
-#trjitt_verify_axioms sampleWasmOobTrap_verified
-
-/-! ## 9. Five `#tooth` Malformed `.wasm` Binary Refusal Theorems (`#trjitt_verify_axioms`) -/
+/-! ## 9. Five `#tooth` Malformed `.wasm` Binary Refusal Theorems -/
 
 private def mkMinimalWasmByteList (retTyByte : UInt8) (bodyOps : List UInt8) : List UInt8 :=
   let hdr : List UInt8 := [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
@@ -3078,11 +3063,5 @@ theorem tooth_wasm_oob_local_refused :
 theorem tooth_wasm_oob_func_refused :
     (let raw := mkMinimalWasmByteList 0x7E [0x12, 0x07]
      (parseWasmBinaryList raw).isSome && (compileWasmBinaryList raw).isNone) = true := rfl
-
-#trjitt_verify_axioms tooth_wasm_bad_magic_refused
-#trjitt_verify_axioms tooth_wasm_type_mismatch_refused
-#trjitt_verify_axioms tooth_wasm_invalid_br_depth_refused
-#trjitt_verify_axioms tooth_wasm_oob_local_refused
-#trjitt_verify_axioms tooth_wasm_oob_func_refused
 
 end Sinter.Frontend.Wasm

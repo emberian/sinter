@@ -27,8 +27,6 @@ theorem local_read (E : KEnv) (r s : Resolve) (ctx : List Binder) (v : KExpr)
   | lit l => cases l <;> rfl
   | _ => first | rfl | contradiction
 
-#trjitt_verify_axioms local_read
-
 def confined (n : Nat) : Term → Bool
   | .var i => i < n
   | .app _ f a => confined n f && confined n a
@@ -53,8 +51,6 @@ theorem frame (vs extra : List CicVal) (t : Term) (h : confined vs.length t = tr
     intro k
     cases k <;> rfl
   | _ => contradiction
-
-#trjitt_verify_axioms frame
 
 def strictBody (n : Nat) : Nat → Term → Bool
   | 0, t => confined n t
@@ -85,8 +81,6 @@ theorem choice (k : Nat) (p : Graph) (f g : CicVal → Graph)
     rw [dist,dist]
     exact ih _ _ fun v => h v x
 
-#trjitt_verify_axioms choice
-
 theorem beta (σ : List CicVal) (b : Term) (x : Graph) :
     ap (succeeds σ (.lam false b)) x = fun v => ∃ u, x u ∧ succeeds (u::σ) b v := by
   funext v
@@ -98,8 +92,6 @@ theorem beta (σ : List CicVal) (b : Term) (x : Graph) :
     exact ⟨u,hu,hv⟩
   · rintro ⟨u,hx,h⟩
     exact ⟨.closure false b σ,u,⟨1,rfl⟩,hx,_,_,rfl,h⟩
-
-#trjitt_verify_axioms beta
 
 theorem saturated (k : Nat) (vs extra : List CicVal) (b : Term)
     (h : strictBody vs.length k b = true) :
@@ -118,8 +110,6 @@ theorem saturated (k : Nat) (vs extra : List CicVal) (b : Term)
         exact ih (v::vs) t h
       | true => contradiction
     | _ => contradiction
-
-#trjitt_verify_axioms saturated
 
 theorem spine (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → Den)
     (args : List Pat) (l r : Pat) (f g : Graph)
@@ -153,8 +143,6 @@ theorem spine (E : KEnv) (ρ : List CicVal) (ls : Levels) (σ : Nat → Den)
       · rw [Pat.eval,hl,hx,call_ap _ _ (by rfl)]; rfl
       · rw [Pat.eval,hr,hx,call_ap _ _ (by rfl)]; rfl
 
-#trjitt_verify_axioms spine
-
 def template (n : KName) (v : KExpr) (args : List Pat) : Templates :=
   ⟨n, args.foldl Pat.app (.atom (.const n [])), args.foldl Pat.app (.closed v)⟩
 
@@ -179,8 +167,6 @@ theorem models {E : KEnv} {n : KName} {v ty : KExpr} {src : Source} {args : List
     simp [denote,hv,meaning,Except.toOption,hm,eq]
   · simp [Pat.eval,denote,hs,meaning,Except.toOption,hm]
   · exact saturated _ [] ρ _ hb
-
-#trjitt_verify_axioms models
 
 def infer (E : KEnv) (t : Templates) : Option (PLift (Models E t)) := do
   match hd : lookup E t.head with

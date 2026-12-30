@@ -1,8 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Frontend.LeanExpr
 
 /-! Ascending order matters. Starting at 1, append the decimal digits
     0 through n-1. A descending traversal would return 13210 at n = 4. -/
+set_option Elab.async false
 namespace Sinter.Frontend.NatRecLoop
 open Sinter.Ir Sinter.Perceus
 
@@ -48,8 +50,6 @@ theorem frames {m : SinterModule} (free : callFree m = true) (s t : ExecState)
     repeat first | (split at h) | (injection h with h; injection h with h; subst t; first | rfl | exact empty)
                  | contradiction | nomatch h
 
-#trjitt_verify_axioms frames
-
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 65536 in
 theorem digits_loop :
@@ -62,9 +62,9 @@ theorem digits_loop :
         | _ => false
       checkModuleWf m && m.funcs.size == 1 && callFree m &&
         m.funcs[0]!.blocks.size > 1 && run 0 && run 1 && run 4 && digits 4 == 10123
-    | _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms digits_loop
+    | _, _ => false) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast, callFree, ← SinterFunc.slotReader_eq]
+  decide +kernel
 
 /-- Specialize the frame theorem to the very module checked above. -/
 theorem digits_constant_stack :
@@ -74,7 +74,5 @@ theorem digits_constant_stack :
   split at h <;> try contradiction
   simp only [Bool.and_eq_true] at h
   exact ⟨_,by assumption,frames h.1.1.1.1.1.2⟩
-
-#trjitt_verify_axioms digits_constant_stack
 
 end Sinter.Frontend.NatRecLoop

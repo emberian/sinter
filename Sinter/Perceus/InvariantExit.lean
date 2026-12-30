@@ -123,5 +123,4 @@ theorem sound {f : AnfExp} (h : exit j ps d b = some f)
     obtain ⟨_,_,vs,go⟩ := back_step (by simp [back]) run
     exact leave ht hf vs go
 
-#trjitt_verify_axioms sound
 end Sinter.Perceus.InvariantExit

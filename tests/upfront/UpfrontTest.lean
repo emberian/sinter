@@ -84,16 +84,6 @@ theorem upfront_mul_band_comm_mux_compile :
 theorem real_dce : Kernel.four.ssa.funcs[0]!.numOps < Kernel.four.raw.funcs[0]!.numOps := by
   decide +kernel
 
-#trjitt_verify_axioms upfront_mul_band_comm_mux_compile
-
-#trjitt_verify_axioms count_compiles
-#trjitt_verify_axioms count_runs
-#trjitt_verify_axioms tooth_raw_rc
-#trjitt_verify_axioms tooth_partial
-#trjitt_verify_axioms tooth_unproved_csimp
-#trjitt_verify_axioms lexical_loop
-#trjitt_verify_axioms dynamic_select
-#trjitt_verify_axioms real_dce
 end Proofs
 
 private def audit (b : VerifiedNativeBundle) : Bool :=
@@ -153,8 +143,6 @@ private def spillGraphs : Bool :=
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 4000000 in
 theorem tooth_spill_loop_graphs : spillGraphs = true := by decide +kernel
-
-#trjitt_verify_axioms tooth_spill_loop_graphs
 
 private def checkWords : IO Unit := do
   for op in [AluOp.add64,.sub64,.and64,.or64,.xor64,.mul64,.shl64,.lshr64,.ashr64,

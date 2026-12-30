@@ -501,47 +501,4 @@ theorem readParams (ρ : PureEnv) (hd : ps.Nodup) (hl : ps.length = vs.length) :
       change evalPureAtoms ((ρ.bind x v).bindMany ps vs) (.var x :: ps.map .var) = _
       rw [evalPureAtoms,evalPureAtom,outside _ _ _ _ hn,lookup,ite_eq_left rfl,ih _ hp hl]
 
-#trjitt_verify_axioms Rel.zero
-#trjitt_verify_axioms Rel.const
-#trjitt_verify_axioms Rel.symm
-#trjitt_verify_axioms Rel.weaken
-#trjitt_verify_axioms Rel.step
-#trjitt_verify_axioms Rel.left
-#trjitt_verify_axioms Rel.right
-#trjitt_verify_axioms Rel.both
-#trjitt_verify_axioms Rel.seq
-#trjitt_verify_axioms Same.trans
-#trjitt_verify_axioms eLet
-#trjitt_verify_axioms eJp
-#trjitt_verify_axioms eJmp
-#trjitt_verify_axioms eTail
-#trjitt_verify_axioms rDirect
-#trjitt_verify_axioms rApply
-#trjitt_verify_axioms aFull
-#trjitt_verify_axioms eCases
-#trjitt_verify_axioms eIf
-#trjitt_verify_axioms Rel.option
-#trjitt_verify_axioms Rel.test
-#trjitt_verify_axioms eRet
-#trjitt_verify_axioms peelE
-#trjitt_verify_axioms peelR
-#trjitt_verify_axioms identical
-#trjitt_verify_axioms rhsStep
-#trjitt_verify_axioms applyStep
-#trjitt_verify_axioms transfer
-#trjitt_verify_axioms self
-#trjitt_verify_axioms lookup
-#trjitt_verify_axioms outside
-#trjitt_verify_axioms inside
-#trjitt_verify_axioms Bound.more
-#trjitt_verify_axioms Agree.l
-#trjitt_verify_axioms Agree.r
-#trjitt_verify_axioms Agree.more
-#trjitt_verify_axioms Agree.atom
-#trjitt_verify_axioms Agree.atoms
-#trjitt_verify_axioms Agree.rhs
-#trjitt_verify_axioms available
-#trjitt_verify_axioms evalLength
-#trjitt_verify_axioms readParams
-
 end Sinter.Perceus.CallArity

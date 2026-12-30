@@ -15,20 +15,24 @@ inductive NumOp where
   | fromWord | low
   | intOfNat | negSucc | neg | abs | iadd | isub | imul | ieq | ilt | ile
   | tdiv | tmod | ediv | emod
+  | mulMod | addMod | testBit | setBit | maskBit | addOnce | subWrap | mulModBarrett
   deriving DecidableEq, Repr, Inhabited
 
 namespace NumOp
 
 def all : List NumOp :=
   [.add,.sub,.mul,.div,.mod,.eq,.lt,.le,.shl,.shr,.band,.bor,.bxor,.fromWord,.low,
-   .intOfNat,.negSucc,.neg,.abs,.iadd,.isub,.imul,.ieq,.ilt,.ile,.tdiv,.tmod,.ediv,.emod]
+   .intOfNat,.negSucc,.neg,.abs,.iadd,.isub,.imul,.ieq,.ilt,.ile,.tdiv,.tmod,.ediv,.emod,
+   .mulMod,.addMod,.testBit,.setBit,.maskBit,.addOnce,.subWrap,.mulModBarrett]
 
 def arity : NumOp → Nat
   | .intOfNat | .negSucc | .abs | .neg | .fromWord | .low => 1
+  | .mulMod | .addMod | .addOnce | .subWrap => 3
+  | .mulModBarrett => 5
   | _ => 2
 
 def rcFree : NumOp → Bool
-  | .eq | .lt | .le | .ieq | .ilt | .ile | .low => true
+  | .eq | .lt | .le | .ieq | .ilt | .ile | .low | .testBit => true
   | _ => false
 
 /-- Projection into the scalar-only pure and RC interpreters. An out-of-domain
@@ -50,6 +54,13 @@ def evalSmall (op : NumOp) (xs : List UInt64) : Option UInt64 := do
   | .mul => nat (x*y)
   | .div => nat (x/y)
   | .mod => nat (x%y)
+  | .mulMod | .mulModBarrett => nat ((x*y) % xs[2]!.toNat)
+  | .addMod => nat ((x+y) % xs[2]!.toNat)
+  | .addOnce => nat (if x+y ≥ xs[2]!.toNat then x+y-xs[2]!.toNat else x+y)
+  | .subWrap => nat (if x ≥ y then x-y else xs[2]!.toNat-(y-x))
+  | .testBit => test (x.testBit y)
+  | .setBit => if y < 62 then nat (x ||| (1 <<< y)) else none
+  | .maskBit => if y < 64 then nat (x &&& (1 <<< y)) else some 0
   | .shl => if x == 0 then some 0 else if y < 62 then nat (x <<< y) else none
   | .shr => nat (x >>> y)
   | .band => nat (x &&& y)
@@ -85,7 +96,8 @@ def finish : UInt16 := len + 3
 def compareMag : UInt16 := len + 4
 def sign : UInt16 := len + 5
 def pack : UInt16 := len + 6
-def base : UInt16 := len + 7
+def returnWord : UInt16 := len + 7
+def base : UInt16 := len + 8
 def index (op : NumOp) : UInt16 := base + (NumOp.all.idxOf op).toUInt16
 def count : Nat := base.toNat + NumOp.all.length
 end NumLayout

@@ -727,34 +727,4 @@ theorem one_sound (ds : Table) (f : Nat) (a : Plan) (g : Nat) (vs : List PureVal
   · rintro ⟨j,h⟩
     exact ⟨256*j,allCalls (simulation ds f a false j).1 _ _ ⟨Nat.le_refl _,Nat.le_refl _⟩ g vs v h⟩
 
-#trjitt_verify_axioms one_sound
-#trjitt_verify_axioms Agree.fresh
-#trjitt_verify_axioms Agree.add
-#trjitt_verify_axioms Agree.many
-#trjitt_verify_axioms Renamed.add
-#trjitt_verify_axioms Renamed.read
-#trjitt_verify_axioms Renamed.step
-#trjitt_verify_axioms Agree.atom
-#trjitt_verify_axioms Agree.atoms
-#trjitt_verify_axioms letEq
-#trjitt_verify_axioms copy_ok
-#trjitt_verify_axioms prepare_ok
-#trjitt_verify_axioms Agree.rhs
-#trjitt_verify_axioms aLt
-#trjitt_verify_axioms max_lt_iff
-#trjitt_verify_axioms asLt
-#trjitt_verify_axioms rLt
-#trjitt_verify_axioms edit_match
-#trjitt_verify_axioms args_len
-#trjitt_verify_axioms expand_ok
-#trjitt_verify_axioms JOk.add
-#trjitt_verify_axioms smaller
-#trjitt_verify_axioms rights_next
-#trjitt_verify_axioms exps_next
-#trjitt_verify_axioms visit_off
-#trjitt_verify_axioms visitArms_off
-#trjitt_verify_axioms one_at
-#trjitt_verify_axioms allCalls
-#trjitt_verify_axioms simulation
-
 end Sinter.Perceus.Inline

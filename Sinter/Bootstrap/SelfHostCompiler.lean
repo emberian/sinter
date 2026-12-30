@@ -67,17 +67,7 @@ def checkedElf? (m : SinterModule) (exports : List (String × Nat)) : Option Byt
 
 /-- Shared with the CLI. Check proof rewrites before overlaying any
     partial implementations. Only the kernel view resolves dictionaries. -/
-def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodies) :
-    Except EraseError (CompileEnv × OpLookup × List (KName × KName)) := do
-  let rules ← verifyAllCsimps env
-  let execEnv := if partialOK then {env with decls := ops.bodies ++ env.decls} else env
-  let index := CompileEnv.indexed execEnv
-  let kernel := if partialOK then CompileEnv.indexed env else index
-  let opIndex := if partialOK then OpLookup.indexed ops else {}
-  let view := if olean then
-      {index with prepareBody := Dictionary.prepare kernel, reduceApp? := Dictionary.reduce? kernel}
-    else index
-  return (view, opIndex, rules)
+abbrev compilerInputs := Dictionary.compilerInputs
 
 /-- The compiler itself has a deeper application spine than a small user
     program. Use the same fuel for both sides of the bootstrap gate. -/

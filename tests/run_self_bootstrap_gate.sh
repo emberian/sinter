@@ -173,7 +173,7 @@ lake env lean -o "$out/compiler_header.olean" tests/compiler_header.lean
 printf 'header=compilerHeader\nroundtrip=roundTripHeader\ncount=countConstants\naudit=checkImage\nmach_codebuf=editBuffer\nmultiplier=multiplier' >"$out/header.spec"
 compile header "$out/compiler_header.olean" "$r/Sinter/Object/Elf64Host.olean" \
   "$r"/Sinter/Frontend/{OleanGraph,LeanExport,OperationalBodies,CompileEnv}.olean \
-  "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf}.olean "$r"/ZellicX86/Spec/{Elf,ExecCode}.olean "${libraries[@]}"
+  "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf}.olean "${libraries[@]}"
 python3 tests/packed_runtime.py "$out/libheader.so" codebuf
 python3 - "$out" <<'PY'
 import pathlib, subprocess, sys
@@ -217,12 +217,10 @@ cone=(
   "$r"/Sinter/Bootstrap/SelfHostCompiler.olean
   "$r"/Sinter/Frontend/{OleanGraph,OleanLower,LeanExpr,LeanExport,OleanPlugin,OperationalBodies,CompileEnv,Dictionary,Specialize}.olean
   "$r"/Sinter/Runtime/{Allocator,IncineratorGc,IncineratorOps,DomainEffects}.olean
-  "$r"/Sinter/{Ir/{Sem,SinterSsa},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
+  "$r"/Sinter/{Ir/{Sem,SinterSsa,Slab},Backend/{X64,RegAlloc,CodeBuf,SsaFlow},Isa/FloatSimd,Cert/CheckNative,Object/Elf64Host}.olean
   "$r"/Sinter/Perceus/{Anf,ArrayLayout,ByteLayout,HeapProgram,TaggedWord,TailModMonoid,ObjectHeader,UnboxContify,Optimize,Scalar,TmcAndLayout}.olean
   "$r"/Sinter/Perceus/{AnfRegion,CallArityExitify,Inline,RecordUpdate,SpecConstr,Uplift,UpliftAppend,UpliftChunks,UpliftEval,UpliftSpine,UpliftStream}.olean
-  "$r"/Sinter/Opt/{AeGraph,AeGraphValSound,SsaDce,SsaMin,SsaSplitCheck,SsaSpillSplit,LoopSim,LoopBounds,LoopMotion,LoopOpt}.olean
-  "$r"/Trjitt/{ByteBounds,FastByteSlab}.olean
-  "$r"/ZellicX86/Spec/{Elf,ExecCode,Float,Semantics/SseFloat,Word}.olean
+  "$r"/Sinter/Opt/{AeGraph,AeGraphValSound,SsaDce,IfConvert,SsaMin,SsaSplitCheck,SsaSpillSplit,LoopSim,LoopBounds,LoopMotion,LoopOpt}.olean
 )
 printf 'compile_bundle=Sinter.Bootstrap.sinterCompileBundleToElf64\ncompile_olean=Sinter.Bootstrap.sinterCompileOleanToElf64\ncompile_kenv=Sinter.Bootstrap.sinterCompileKEnvBinToElf64' >"$out/sinterc_stage1.spec"
 bundle "$out/compiler.bundle" "${cone[@]}"
@@ -238,11 +236,12 @@ for entry in compile_bundle compile_olean compile_kenv; do
   fi
   grep -Fxq 'failed out[1] != 0' "$out/$entry-reject.log"
 done
-stage2=$out/libsinterc_stage2.so
+rebuilt=$out/libsinterc_rebuilt.so
 native() {
   local stage=$1 symbol=$2 input=$3 stem=$4
-  local image=$out/lib$stem$stage.so
-  timed "stage$stage-$stem" "$out/io" "$out/libsinterc_stage$stage.so" "$symbol" \
+  local image=$out/lib$stem$stage.so compiler=$stage1
+  if [[ $stage == 2 ]]; then compiler=$rebuilt; fi
+  timed "compiler-$stage-$stem" "$out/io" "$compiler" "$symbol" \
     "$out/$input" "$out/$stem.spec" "$image"
   elf "$image"
   cmp "$out/lib$stem.so" "$image"
@@ -256,11 +255,11 @@ programs() {
 }
 
 programs 1
-timed sinterc_stage2 "$out/io" "$stage1" compile_bundle "$out/compiler.bundle" \
-  "$out/sinterc_stage1.spec" "$stage2"
-elf "$stage2"
-sha256sum "$stage1" "$stage2"
-cmp "$stage1" "$stage2"
+timed sinterc_rebuilt "$out/io" "$stage1" compile_bundle "$out/compiler.bundle" \
+  "$out/sinterc_stage1.spec" "$rebuilt"
+elf "$rebuilt"
+sha256sum "$stage1" "$rebuilt"
+cmp "$stage1" "$rebuilt"
 programs 2
 for stem in real rb scalar; do
   cmp "$out/lib${stem}1.so" "$out/lib${stem}2.so"

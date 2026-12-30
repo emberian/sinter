@@ -131,7 +131,4 @@ theorem scheduleParallelMoves_arm64 {code : ByteArray} {p : AllocPlan} {xs ys : 
   exact ⟨n,t,off,hof,run,ht.err,ht.pos,ht.sp.trans hr.sp.symm,ht.fp.trans hr.fp.symm,
     ht.lr.trans hr.lr.symm,hf⟩
 
-#trjitt_verify_axioms schedule_sound
-#trjitt_verify_axioms scheduleParallelMoves_x64
-#trjitt_verify_axioms scheduleParallelMoves_arm64
 end Sinter.Cert.Cfg

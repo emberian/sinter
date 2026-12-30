@@ -6,7 +6,7 @@ import Sinter.Perceus.Anf
 
 Proves functional equivalence, zero-use-after-free safety, and exact reference-count multiset
 conservation (`liveRc = heapRefs + envRefs + extRefs`) for `ANF-Perceus` (`0 sorry`,
-`#trjitt_verify_axioms` on every top theorem):
+`sinter-check-env` on every top theorem):
 
 1. **Explicit RC-Multiset Ownership Invariant (`RcOwnershipInv`)**:
    - Every `.live rc payload` cell at address `p` satisfies `rc ≥ 1` and
@@ -15,13 +15,13 @@ conservation (`liveRc = heapRefs + envRefs + extRefs`) for `ANF-Perceus` (`0 sor
      `extRefs p = 0`, `reuseRefs p env.reuses = 1`, and matches its `ReuseTok.hole p k` size class `k`.
    - Every `.free` cell at address `p` has `0` incoming references from `heapRefs`, `envRefs`,
      `extRefs`, and `reuseRefs`.
-2. **`reset_reuse_sound` (`#trjitt_verify_axioms`)**:
+2. **`reset_reuse_sound`**:
    - Universal theorem proving `RcHeap.resetCtor` + `RcHeap.reuseOrAllocCtor` never faults under
      `RcOwnershipInv`, constructs a live heap object denoting `PureVal.ctor tag' newPureFields`,
      preserves `RcOwnershipInv` and `ValRel` of all live continuations/aliases, AND guarantees
      **`0` fresh heap allocations (`hOut.freshAllocs = hMid.freshAllocs`)** whenever the matched
      scrutinee was unique (`rc == 1`) while preserving shared snapshots unmutated whenever `rc > 1`!
-3. **`perceus_rc_sound` (`#trjitt_verify_axioms`)**:
+3. **`perceus_rc_sound`**:
    - Universal Perceus execution soundness theorem over `PerceusEvalSound` / `PerceusTyped`
      expressions (`ret`, `letVal` `atom`/`prim`/`ctorBox`/`reuseCtor`, `dup`, `drop`, `reset`,
      `dropReuse`, `ifScalar`), proving `evalRcExp` never faults (`0` `useAfterFree`,
@@ -1102,8 +1102,6 @@ theorem rbMapInsert_perceus_zero_alloc_witness :
        | _ => false
      | _, _ => false) = true := rfl
 
-#trjitt_verify_axioms rbMapInsert_perceus_zero_alloc_witness
-
 /-- **Top Theorem 1 (`reset_reuse_sound`):**
     Composing Perceus `resetCtor` on an owned `k`-field boxed constructor `scrut ↦ .ptr a`
     (denoting `PureVal.ctor tag pfs`) with `reuseOrAllocCtor` on any replacement `k`-field payload
@@ -1161,8 +1159,6 @@ theorem reset_reuse_sound {h : RcHeap} {ext : HeapAddr → Nat} {env1 : RcEnv}
       rw [(huniq1 h1rc).1, ← hlenNew, hnewRel.length_eq]
     exact huniqReuse a htokEq
 
-#trjitt_verify_axioms reset_reuse_sound
-
 /-- Environment correspondence between a Perceus `RcEnv` (in heap `h`) and a pure functional
     `PureEnv`: every owned and borrowed variable in `env` denotes its pure counterpart in `penv`. -/
 def EnvDenotes (h : RcHeap) (env : RcEnv) (penv : PureEnv) : Prop :=
@@ -1210,8 +1206,6 @@ inductive PerceusTyped (decls : List AnfFunDecl) : List AnfVar → List AnfVar �
 theorem perceusTyped_inhabited_witness :
     PerceusTyped [] [1] [] (.ifScalar (.var 1) (.ret (.var 1)) (.ret (.var 1))) :=
   .ifScalarVar (by simp) (.retVar 1) (.retVar 1)
-
-#trjitt_verify_axioms perceusTyped_inhabited_witness
 
 /-- **Top Theorem 2 (`perceus_rc_sound`):**
     For every Perceus-typed expression `PerceusTyped decls ownedCtx reuseCtx e` evaluated in ANY
@@ -1490,8 +1484,6 @@ theorem perceus_rc_sound {decls : List AnfFunDecl} {ownedCtx reuseCtx : List Anf
             exact hevF
           exact ⟨outV, hOut, hevIf, houtRel, hinvOut⟩
 
-#trjitt_verify_axioms perceus_rc_sound
-
 /-! ## 6. `#tooth` Double-Drop & Use-After-Drop Refusal Witnesses -/
 
 /-- `#tooth` #1 (`tooth_double_drop_refused`):
@@ -1528,9 +1520,5 @@ theorem tooth_heap_use_after_free_refused :
        (match h2.dupVal (.ptr addr) with | .error (.useAfterFree 0) => true | _ => false) &&
        (match h2.resetCtor (.ptr addr) 1 with | .error (.useAfterFree 0) => true | _ => false)
      | .error _ => false) = true := rfl
-
-#trjitt_verify_axioms tooth_double_drop_refused
-#trjitt_verify_axioms tooth_use_after_drop_refused
-#trjitt_verify_axioms tooth_heap_use_after_free_refused
 
 end Sinter.Perceus

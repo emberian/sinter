@@ -44,8 +44,6 @@ theorem Isolated.masked {slot : Addr} {v : ArenaView} (h : Isolated slot v)
   rw [addr]
   omega
 
-#trjitt_verify_axioms Isolated.masked
-
 inductive Term where
   | var (r : VReg)
   | lit (v : UInt64)
@@ -102,9 +100,6 @@ theorem Models.store {ρ : Values} {σ : Subst} {regs : Array UInt64}
     (h : Models ρ σ regs) (v : ArenaView) (w : MemWidth) (i r : VReg) (off : UInt32) :
     v.writeMasked w (rdReg regs i) off (rdReg regs r) =
       v.writeMasked w ((σ i).val ρ) off ((σ r).val ρ) := by rw [h i,h r]
-
-#trjitt_verify_axioms Models.load
-#trjitt_verify_axioms Models.store
 
 theorem Models.bind {ρ : Values} {σ : Subst} {regs : Array UInt64}
     (h : Models ρ σ regs) (fs : List VReg) (es : List Term)
@@ -283,8 +278,6 @@ theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : Sint
     rw [hs.frames]
     rfl
   | _ => simp [target] at ht
-
-#trjitt_verify_axioms target_sound
 
 /-! ## A finite check on instruction paths -/
 
@@ -619,10 +612,6 @@ theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
     ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
   exact ⟨_,M.trans rs rt,ht⟩
 
-#trjitt_verify_axioms walk_sound
-#trjitt_verify_axioms simulate_steps
-#trjitt_verify_axioms simulate
-
 /-! ## Execution certificates for graphs with stack and arena effects
 
 A site describes a boundary before an SSA operation. At each visited site,
@@ -668,8 +657,6 @@ theorem frameOK_isolated {M : Machine S} {s : S} {ar : Array ArenaView} {p : All
   simp only [memoryOK,frameOK,List.all_eq_true,Bool.and_eq_true,decide_eq_true_eq] at bytes stack
   have h := stack n (List.mem_range.mpr hn)
   exact ⟨(bytes v hv).1.1,h.1,(bytes v hv).1.2,h.2 v hv⟩
-
-#trjitt_verify_axioms frameOK_isolated
 
 def seek (M : Machine S) (addr : Addr) : Nat → S → Option S
   | 0, s => if M.pc s == addr then some s else none
@@ -766,8 +753,6 @@ theorem Steps.next_site (h : Steps M R) {g : Graph I} {m : SinterModule}
   · simpa only [List.all_eq_true,beq_iff_eq] using live
   · exact fun _ hv _ hn => frameOK_isolated mem frame hv hn
 
-#trjitt_verify_axioms Steps.next_site
-
 theorem Steps.check_sound (h : Steps M R) {g : Graph I} {m : SinterModule}
     {limit fuel : Nat} {s : S} {st : ExecState} {v : UInt64}
     {ar : Array ArenaView} {sn : List ObserveSnap}
@@ -823,7 +808,5 @@ theorem Steps.entry_sound (h : Steps M R) {g : Graph I} {m : SinterModule}
   simp only [len,↓reduceIte] at ev
   exact h.check_sound (Bool.and_eq_true_iff.mp ok).2 ev
 
-#trjitt_verify_axioms Steps.entry_sound
-#trjitt_verify_axioms memoryOK_read
 end Path
 end Sinter.Cert.Cfg

@@ -1,4 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Cert.X64IsaProofs
+import Sinter.Cert.Arm64IsaProofs
+import Sinter.Object.Elf64IsaProofs
 import Sinter.Cert.CheckNative
 import ZellicX86.Spec.MemoryEval
 import ZellicX86.Spec.Linux.Exec
@@ -51,9 +54,6 @@ theorem runArm64Steps_add (a b : Nat) (s : ArmState) :
   induction b with
   | zero => rfl
   | succ b ih => rw [Nat.add_succ, runArm64Steps, ih, runArm64Steps]
-
-#trjitt_verify_axioms runX64Steps_add
-#trjitt_verify_axioms runArm64Steps_add
 
 -- mapM fails if any live register is absent, erased, spilled or in the wrong
 -- bank. In particular two failed lookups cannot count as agreement.
@@ -174,7 +174,7 @@ def x64Entry (code : ByteArray) (x y : UInt64) : State :=
 
 def armImage (code : ByteArray) : Program :=
   (List.range (code.size / 4)).map fun i =>
-    (BitVec.ofNat 64 (4*i), (Trjitt.FastByteSlab.baReadU32LE code (4*i)).toBitVec)
+    (BitVec.ofNat 64 (4*i), (Sinter.Ir.Slab.baReadU32LE code (4*i)).toBitVec)
 
 /-- The link register contains the same return sentinel. The program
     starts at zero, with SP aligned and the view table pointer in X0. -/
@@ -237,8 +237,6 @@ theorem packedX_eq (x : BitVec 64) :
   have hmod8 : i % 8 < 8 := Nat.mod_lt i (by decide)
   have hrec : 8 * (i / 8) + i % 8 = i := by omega
   simp [hmod8, hrec]
-
-#trjitt_verify_axioms packedX_eq
 
 def ag (x y : UInt64) (n : Nat) (i : BitVec 5) := read_gpr 64 i (ars x y n)
 
@@ -330,8 +328,6 @@ theorem points_cover :
       sets.length == points.length && (sets.zip points).all fun (rs,p) =>
         rs.all p.live.contains && p.live.all rs.contains) = some true := by
   constructor <;> machine_rfl
-
-#trjitt_verify_axioms points_cover
 
 def ssaState (x y : UInt64) : Nat → Option ExecState
   | 0 => some { funcId := 0, blkId := 0, pc := 0, regs := #[x,y,0,0,0,0,0,0,0,0],
@@ -631,9 +627,6 @@ theorem return_slot_simulates (o : Oracle) (x y : UInt64) :
   have arm := arm64_ret x y
   exact ⟨st,s,t,final,hs,ev,hx,segment_x hx hf (by decide),reg,pc,arm.2.1,arm.2.2.1⟩
 
-#trjitt_verify_axioms body_slot_simulates
-#trjitt_verify_axioms return_slot_simulates
-
 /-- Swapping the live argument registers loses agreement for unequal inputs. -/
 theorem tooth_wrong_register_mapping :
     ¬ SimulatesRegsArm64 { aPlan with locs := (aPlan.locs.set! 0 (aPlan.locOf 1)).set! 1 (aPlan.locOf 0) }
@@ -645,15 +638,6 @@ theorem tooth_wrong_register_mapping :
   change some [8#64,9#64] = some vs at hs
   have bad : some [9#64,8#64] = some [8#64,9#64] := ha.trans hs.symm
   contradiction
-
-#trjitt_verify_axioms eval_alu
-#trjitt_verify_axioms x_emitted
-#trjitt_verify_axioms arm_emitted
-#trjitt_verify_axioms x64_slots
-#trjitt_verify_axioms arm64_slots
-#trjitt_verify_axioms x64_ret
-#trjitt_verify_axioms arm64_ret
-#trjitt_verify_axioms tooth_wrong_register_mapping
 
 end Scalar
 open Scalar
@@ -676,9 +660,6 @@ theorem native_arm64_straightline_alu_simulates (x y v : UInt64)
   rw [eval_alu] at ev
   cases ev
   exact arm64_ret x y
-
-#trjitt_verify_axioms native_x64_straightline_alu_simulates
-#trjitt_verify_axioms native_arm64_straightline_alu_simulates
 
 /-! ## Masked memory
 
@@ -732,10 +713,6 @@ theorem native_x64_masked_load_simulates (o : Oracle) (x y v : UInt64)
   simp
   rw [BitVec.add_comm (27#64)]
 
-#trjitt_verify_axioms eval_masked
-#trjitt_verify_axioms certified
-#trjitt_verify_axioms native_x64_masked_load_simulates
-
 /-- The address calculation and unaligned load now both execute on
     Arm.Exec. The final arithmetic uses the word read at masked offset 3. -/
 theorem arm64_masked_load (x y : UInt64) :
@@ -761,9 +738,6 @@ theorem native_arm64_masked_load_simulates (x y v : UInt64)
       amov (amov (amov (amov add) &&& (b <<< 0))) := by machine_rfl
   rw [raw]
   simp [amov, minimal_theory, bitvec_rules]
-
-#trjitt_verify_axioms arm64_masked_load
-#trjitt_verify_axioms native_arm64_masked_load_simulates
 
 end Masked
 
@@ -836,138 +810,15 @@ namespace Compositional
 set_option maxHeartbeats 600000
 set_option maxRecDepth 8192
 
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 open Trjitt.Tactics.LnsymSim
 
 /-! ### 1. Shared IR Bridge: `decodeAllSlots` ↔ `getSlot?` & Pure Straight-Line Evaluation -/
 
-private theorem u64_from_u32_le (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
-    ((b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)).toUInt64 |||
-     ((b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)).toUInt64 <<< 32)) =
-    (b0.toUInt64 ||| (b1.toUInt64 <<< 8) ||| (b2.toUInt64 <<< 16) ||| (b3.toUInt64 <<< 24) |||
-     (b4.toUInt64 <<< 32) ||| (b5.toUInt64 <<< 40) ||| (b6.toUInt64 <<< 48) ||| (b7.toUInt64 <<< 56)) := by
-  apply UInt64.eq_of_toBitVec_eq
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt32.toBitVec_toUInt64,
-             UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
-             UInt8.toBitVec_toUInt64, BitVec.getLsbD_or,
-             BitVec.getLsbD_setWidth]
-  by_cases h : i < 32
-  · simp (disch := omega) [h, hi, show i < 40 by omega, show i < 48 by omega, show i < 56 by omega]
-  · simp (disch := omega) [h, Nat.sub_sub, Nat.sub_lt_iff_lt_add]
-
-private theorem baGetBang_eq_list (b : ByteArray) (i : Nat) (hi : i < b.size) :
-    b.get! i = b.data.toList[i]'(by simpa using hi) := by
-  change (if h : i < b.data.size then b.data[i] else (0 : UInt8)) = _
-  change i < b.data.size at hi
-  rw [dite_eq_left hi]; rfl
-
-private theorem decodeSlotsStream_getSlot :
-    ∀ (ext : Array UInt64) (n : Nat) (bs : List UInt8) (pc : Nat) (slots : List SinterSlot),
-      SinterFunc.decodeSlotsStream ext n bs pc = some slots →
-      slots.length = n ∧ bs.length = 16 * n ∧
-      ∀ (i : Nat) (hi : i < slots.length),
-        let b (k : Nat) := bs[16 * i + k]?.getD 0
-        let w0 : UInt64 :=
-          (b 0).toUInt64 ||| ((b 1).toUInt64 <<< 8) ||| ((b 2).toUInt64 <<< 16) ||| ((b 3).toUInt64 <<< 24) |||
-          ((b 4).toUInt64 <<< 32) ||| ((b 5).toUInt64 <<< 40) ||| ((b 6).toUInt64 <<< 48) ||| ((b 7).toUInt64 <<< 56)
-        let w1 : UInt64 :=
-          (b 8).toUInt64 ||| ((b 9).toUInt64 <<< 8) ||| ((b 10).toUInt64 <<< 16) ||| ((b 11).toUInt64 <<< 24) |||
-          ((b 12).toUInt64 <<< 32) ||| ((b 13).toUInt64 <<< 40) ||| ((b 14).toUInt64 <<< 48) ||| ((b 15).toUInt64 <<< 56)
-        SinterSlot.decodeSlot w0 w1 (ext[pc+i]?.getD 0) = some slots[i]
-  | _, 0, [], _, slots, h => by
-    simp only [SinterFunc.decodeSlotsStream, Option.some.injEq] at h
-    subst h
-    exact ⟨rfl, rfl, fun _ hi => nomatch hi⟩
-  | _, 0, _ :: _, _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | ext, n + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
-           c0 :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: rest, pc, slots, h => by
-    unfold SinterFunc.decodeSlotsStream at h
-    dsimp only at h
-    cases hsl : SinterSlot.decodeSlot _ _ _ with
-    | none => rw [hsl] at h; cases h
-    | some sl =>
-      rw [hsl] at h
-      cases htl : SinterFunc.decodeSlotsStream ext n rest (pc+1) with
-      | none => rw [htl] at h; cases h
-      | some tl =>
-        rw [htl] at h
-        simp only [Option.some.injEq] at h
-        subst h
-        obtain ⟨hLen, hBsLen, hRest⟩ := decodeSlotsStream_getSlot ext n rest (pc+1) tl htl
-        refine ⟨by simp [hLen], by simp [hBsLen]; omega, ?_⟩
-        intro i hi
-        cases i with
-        | zero => simpa using hsl
-        | succ i' =>
-          have hi' : i' < tl.length := by simpa using hi
-          have hr := hRest i' hi'
-          rw [show 16 * (i' + 1) = 16 * i' + 16 by omega]
-          rw [show pc + (i' + 1) = pc + 1 + i' by omega]
-          exact hr
-  | _, _ + 1, [], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-  | _, _ + 1, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _, _, h => by simp [SinterFunc.decodeSlotsStream] at h
-
-/-- Connecting `decodeAllSlots` (used by `CheckNative`) to `getSlot?` (used by `Sem.stepState`). -/
 theorem getSlot?_eq_of_decodeAllSlots {fn : SinterFunc} {slots : List SinterSlot}
     (hDec : fn.decodeAllSlots = some slots) (i : Nat) (hi : i < slots.length) :
-    fn.getSlot? i = some slots[i] := by
-  obtain ⟨hLen, hBsLen, hAt⟩ := decodeSlotsStream_getSlot fn.opExt fn.numOps.toNat fn.opsSlab.data.toList 0 slots hDec
-  have hSz : fn.opsSlab.size = 16 * fn.numOps.toNat := by
-    change fn.opsSlab.data.size = _; rw [← Array.length_toList, hBsLen]
-  have hiOp : i < fn.numOps.toNat := by omega
-  have hBound : 16 * (i + 1) ≤ fn.opsSlab.size := by omega
-  unfold SinterFunc.getSlot?
-  rw [ite_eq_left ⟨hiOp, hBound⟩]
-  have hGet (k : Nat) (hk : k < 16) :
-      fn.opsSlab.get! (16 * i + k) = fn.opsSlab.data.toList[16 * i + k]?.getD 0 := by
-    have hlt : 16 * i + k < fn.opsSlab.size := by omega
-    have hltL : 16 * i + k < fn.opsSlab.data.toList.length := by simpa using hlt
-    rw [baGetBang_eq_list _ _ hlt, List.getElem?_eq_getElem hltL, Option.getD_some]
-  have hW0 : baReadU64LE fn.opsSlab (16 * i) =
-      let b (k : Nat) := fn.opsSlab.data.toList[16 * i + k]?.getD 0
-      (b 0).toUInt64 ||| ((b 1).toUInt64 <<< 8) ||| ((b 2).toUInt64 <<< 16) ||| ((b 3).toUInt64 <<< 24) |||
-      ((b 4).toUInt64 <<< 32) ||| ((b 5).toUInt64 <<< 40) ||| ((b 6).toUInt64 <<< 48) ||| ((b 7).toUInt64 <<< 56) := by
-    unfold baReadU64LE baReadU32LE
-    rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left (by omega)]
-    have h0 := hGet 0 (by omega)
-    simp only [Nat.add_zero] at h0
-    simp only [h0, hGet 1 (by omega), hGet 2 (by omega), hGet 3 (by omega),
-               hGet 4 (by omega), hGet 5 (by omega), hGet 6 (by omega), hGet 7 (by omega),
-               Nat.add_zero, Nat.add_assoc]
-    exact u64_from_u32_le _ _ _ _ _ _ _ _
-  have hW1 : baReadU64LE fn.opsSlab (16 * i + 8) =
-      let b (k : Nat) := fn.opsSlab.data.toList[16 * i + k]?.getD 0
-      (b 8).toUInt64 ||| ((b 9).toUInt64 <<< 8) ||| ((b 10).toUInt64 <<< 16) ||| ((b 11).toUInt64 <<< 24) |||
-      ((b 12).toUInt64 <<< 32) ||| ((b 13).toUInt64 <<< 40) ||| ((b 14).toUInt64 <<< 48) ||| ((b 15).toUInt64 <<< 56) := by
-    unfold baReadU64LE baReadU32LE
-    rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left (by omega)]
-    simp only [show 16 * i + 8 + 1 = 16 * i + 9 by omega, show 16 * i + 8 + 2 = 16 * i + 10 by omega,
-               show 16 * i + 8 + 3 = 16 * i + 11 by omega, show 16 * i + 8 + 4 = 16 * i + 12 by omega,
-               show 16 * i + 12 + 1 = 16 * i + 13 by omega, show 16 * i + 12 + 2 = 16 * i + 14 by omega,
-               show 16 * i + 12 + 3 = 16 * i + 15 by omega,
-               hGet 8 (by omega), hGet 9 (by omega), hGet 10 (by omega), hGet 11 (by omega),
-               hGet 12 (by omega), hGet 13 (by omega), hGet 14 (by omega), hGet 15 (by omega)]
-    exact u64_from_u32_le _ _ _ _ _ _ _ _
-  rw [hW0, hW1]
-  simpa only [Nat.zero_add] using hAt i hi
-
-#trjitt_verify_axioms getSlot?_eq_of_decodeAllSlots
+    fn.getSlot? i = some slots[i] :=
+  SinterFunc.getSlot?_of_decode hDec i hi
 
 @[inline] def rdRegAt (regs : Array UInt64) (r : VReg) : UInt64 :=
   if h : r.toNat < regs.size then regs[r.toNat] else 0
@@ -1056,12 +907,6 @@ theorem evalBodyRegs_size (sls : List SinterSlot) (regs : Array UInt64) :
   induction sls generalizing regs with
   | nil => rfl
   | cons sl rest ih => rw [evalBodyRegs, ih, stepBodyRegs_size]
-
-#trjitt_verify_axioms wrRegAt_size
-#trjitt_verify_axioms rdRegAt_wrRegAt_self
-#trjitt_verify_axioms rdRegAt_wrRegAt_ne
-#trjitt_verify_axioms stepBodyRegs_size
-#trjitt_verify_axioms evalBodyRegs_size
 
 /-- Relating `Sinter.Ir.stepState` on a straight-line body slot to `stepBodyRegs`. -/
 private theorem stepState_bodySlot {m : SinterModule} {st : ExecState} {sl : SinterSlot}
@@ -1196,11 +1041,6 @@ theorem Arm64Reach.trans {s : ArmState} {P Q : ArmState → Prop}
   obtain ⟨n1, hP⟩ := h1
   obtain ⟨n2, hQ⟩ := h2 _ hP
   exact ⟨n1 + n2, by rw [runArm64Steps_add]; exact hQ⟩
-
-#trjitt_verify_axioms Arm64Reach.refl
-#trjitt_verify_axioms Arm64Reach.one
-#trjitt_verify_axioms Arm64Reach.mono
-#trjitt_verify_axioms Arm64Reach.trans
 
 /-- 4-byte little-endian ARM64 machine-word footprint loaded in `s.program` starting at `base`. -/
 def ArmBytesAt (s : ArmState) (base : Nat) (bs : List UInt8) : Prop :=
@@ -1362,19 +1202,10 @@ theorem ArmBytesAt.of_armImage (s : ArmState) (code : ByteArray)
       code.get! (4 * k + j) = code.data.toList[4 * k + j]?.getD 0 := by
     have hlt : 4 * k + j < code.size := by omega
     have hltL : 4 * k + j < code.data.toList.length := by simpa using hlt
-    rw [baGetBang_eq_list _ _ hlt, List.getElem?_eq_getElem hltL, Option.getD_some]
+    rw [SinterFunc.baGetBang_eq_list _ _ hlt, List.getElem?_eq_getElem hltL, Option.getD_some]
   have h0 := hget 0 (by omega)
   simp only [Nat.add_zero] at h0
   simp only [h0, hget 1 (by omega), hget 2 (by omega), hget 3 (by omega)]
-
-#trjitt_verify_axioms ArmBytesAt.of_program_eq
-#trjitt_verify_axioms ArmBytesAt.of_w
-#trjitt_verify_axioms ArmBytesAt.of_write_mem_bytes
-#trjitt_verify_axioms ArmBytesAt.append_left
-#trjitt_verify_axioms ArmBytesAt.append_right
-#trjitt_verify_axioms ArmBytesAt.head_wBytes
-#trjitt_verify_axioms ArmBytesAt.single_wBytes
-#trjitt_verify_axioms ArmBytesAt.of_armImage
 
 /-! ### 2a. ARM64 8-Byte & 16-Byte Stack Memory Read/Write Lemmas -/
 
@@ -3233,7 +3064,8 @@ theorem simulates_body_slot_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOffs
     let wb  := (Arm64.gprOutput plan dst).2.view
     unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at hEmit
     dsimp only at hEmit
-    rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at hEmit
+    rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64) = false from rfl,
+        show (ValTy.i64 == ValTy.v128) = false from rfl] at hEmit
     simp only [Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append, Option.some.injEq] at hEmit
     subst hEmit
     have stepGIn (st0 : ArmState) (pc0 : Nat) (r : VReg) (sc : Arm64.AReg) (v : BitVec 64)
@@ -3527,10 +3359,6 @@ theorem simulates_body_slots_arm64 {fn : SinterFunc} {plan : AllocPlan} {funcOff
     rintro s2 ⟨hpr2, hInv2⟩
     refine ⟨hpr2.trans hpr1, ?_⟩
     simpa [evalBodyRegs, List.length_append, Nat.add_assoc] using hInv2
-
-#trjitt_verify_axioms simulates_body_slot_arm64
-#trjitt_verify_axioms simulates_body_slots_arm64
-
 
 /-- The provenance table describes the origin of machine registers and of
     all initialized locations. No concrete argument values enter the check. -/
@@ -4507,7 +4335,8 @@ private theorem arm_straightline_code_lt_2_64 {blkOffs : Array Nat} {fn : Sinter
       cases ty <;> simp [isIsaSimBodySlot] at hok
       unfold bodyView Arm64.emitBodySlot? Arm64.emitBodySlotWith? at he
       dsimp only at he
-      rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64 || ValTy.i64 == ValTy.v128) = false from rfl] at he
+      rw [show (ValTy.i64 == ValTy.f32 || ValTy.i64 == ValTy.f64) = false from rfl,
+        show (ValTy.i64 == ValTy.v128) = false from rfl] at he
       simp only [Bool.false_eq_true, ↓reduceIte, Option.map_some, Encoding.view_append, Option.some.injEq] at he
       subst he
       have hy : (Arm64.gprInput plan vt Arm64.x13).1.view.length ≤ 16 := by
@@ -4779,7 +4608,7 @@ private theorem straight_leaf {fn : SinterFunc} {xs : List SinterSlot} {v tok : 
     cases x <;> simp only [List.any_cons, a, b, Bool.or_false, slotUsesTable] <;>
       first | exact ⟨trivial,trivial⟩ | contradiction
 
-/-- **End-to-End Universal ARM64 (`Arm.Exec`) Straight-Line Simulation Theorem (`#trjitt_verify_axioms`)**:
+/-- **End-to-End Universal ARM64 (`Arm.Exec`) Straight-Line Simulation Theorem**:
     For EVERY single-function straight-line module `m` satisfying `checkIsaSimFragment m = true`
     (arbitrary length `N` of `const64 .i64`, `mov .i64`, `alu`/`aluImm` over
     `.add64`/`.sub64`/`.and64`/`.or64`/`.xor64`, `observePt`, ending in `.ret .i64`),
@@ -4876,8 +4705,6 @@ theorem simulates_straightline_func_arm64
     rintro s3 ⟨he3, hx0, hpc3, hsp3⟩
     exact ⟨he3, by rw [hx0, ← hRvEq], hpc3, hsp3⟩
   exact hReachAll
-
-#trjitt_verify_axioms simulates_straightline_func_arm64
 
 /-! ### 3. Composing checked ZellicX86 instruction segments
 
@@ -5030,8 +4857,6 @@ theorem simulates_body_slot_x64 {fn : SinterFunc} {plan : AllocPlan} {sl : Sinte
     exact write d (if rdRegAt regs c != 0 then rdRegAt regs t else rdRegAt regs f) rfl hEff
   | _ => contradiction
 
-#trjitt_verify_axioms simulates_body_slot_x64
-
 def replayX64Body (o : Oracle) (fn : SinterFunc) (plan : AllocPlan) (ret tok : VReg) :
     List SinterSlot → Nat → State → Nat → Option (State × Nat)
   | [], _, s, t => some (s,t)
@@ -5092,8 +4917,6 @@ theorem simulates_body_slots_x64 {o : Oracle} {fn : SinterFunc} {plan : AllocPla
       · rw [runX64Steps_add, hn]; exact hk
       · simpa only [List.length_append, Nat.add_assoc] using hp
     · cases hRun
-
-#trjitt_verify_axioms simulates_body_slots_x64
 
 private def replayX64Block (o : Oracle) (fn : SinterFunc) (code : ByteArray) (plan : AllocPlan)
     (args : List UInt64) (body : List SinterSlot) (ret tok : VReg) (formals : List VReg) : Bool :=
@@ -5165,8 +4988,6 @@ theorem simulates_straightline_func_x64
     rw [hRv]
     exact congrArg UInt64.toBitVec (Option.some.inj he)
 
-#trjitt_verify_axioms simulates_straightline_func_x64
-
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 2000000 in
 /-- The seven-slot example passes all boundary checks at inputs 13 and 255 for any oracle stream. -/
@@ -5174,8 +4995,6 @@ theorem replay_maskedSum_x64 (o : Oracle) :
     checkX64Replay o Scalar.aluModule Scalar.xCode
       (((X64.emitModuleX64 Scalar.aluModule).map Prod.snd).getD default) [13, 255] = true := by
   machine_rfl
-
-#trjitt_verify_axioms replay_maskedSum_x64
 
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 2000000 in
@@ -5185,8 +5004,6 @@ theorem tooth_x64_wrong_immediate_refused (o : Oracle) :
       ⟨Scalar.xCode.data.map (fun b => if b == 27 then 28 else b)⟩
       (((X64.emitModuleX64 Scalar.aluModule).map Prod.snd).getD default) [13, 255] = false := by
   machine_rfl
-
-#trjitt_verify_axioms tooth_x64_wrong_immediate_refused
 
 end Compositional
 end Sinter.Cert

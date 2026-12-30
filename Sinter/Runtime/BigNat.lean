@@ -150,11 +150,312 @@ private def prepare (a cap : VReg) : AllocBuildM VReg := do
   enterBlock ready
   return ready.params[0]!
 
+/-- Read the low word and a flag for additional limbs. A boxed magnitude
+    always has a first digit, including when storage has spare capacity. -/
+private def peekWord (x : VReg) : AllocBuildM (VReg × VReg) := do
+  let large ← reserveBlock
+  let done ← reserveBlock [.i64,.i64]
+  let small ← aluI .and64 x 1
+  endBrCond small done [← aluI .lshr64 x 1,← constI64 0] large []
+  enterBlock large
+  endBr done [← load64 0 x ArrayLayout.dataOff,← aluI .sub64 (← load64 0 x ArrayLayout.sizeOff) 1]
+  enterBlock done
+  return (done.params[0]!,done.params[1]!)
+
+private def dropNat (x : VReg) : AllocBuildM Unit := do
+  let big ← reserveBlock
+  let done ← reserveBlock
+  endBrCond (← aluI .and64 x 1) done [] big []
+  enterBlock big
+  release x
+  endBr done
+  enterBlock done
+
+/-- All input digits have already been read. Only reclaim an exclusive
+    box. In particular two owned references to the same value cannot
+    both pass the test. -/
+private def returnWordFunc := buildProc "nat_return_word" 3 do
+  let args ← entry 3
+  let x := args[0]!
+  let a := args[1]!
+  let b := args[2]!
+  let small ← reserveBlock
+  let large ← reserveBlock
+  endBrCond (← aluI .lshr64 x 62) large [] small []
+  enterBlock small
+  release a
+  release b
+  endRet (← aluI .add64 (← aluI .shl64 x 1) 1)
+  enterBlock large
+  for (p,q) in [(a,b),(b,a)] do
+    let inspect ← reserveBlock
+    let reuse ← reserveBlock
+    let next ← reserveBlock
+    endBrCond (← aluI .and64 p 1) next [] inspect []
+    enterBlock inspect
+    endBrCond (← AllocBuildM.cmp .eq (← load64 0 p) (← constI64 1) true) reuse [] next []
+    enterBlock reuse
+    -- Int.natAbs also enters subtraction with a signed magnitude.
+    store64 0 p (← constI64 (packObjHdr 1 bigNatObjTag 0))
+    store64 0 p x ArrayLayout.dataOff
+    release q
+    endRet p
+    enterBlock next
+  dropNat a
+  dropNat b
+  let one ← constI64 1
+  let p ← buffer one
+  store64 0 p one ArrayLayout.sizeOff
+  store64 0 p x ArrayLayout.dataOff
+  endRet p
+
+/-- One base-2^32 quotient digit. For B = 2^32 the dividend is
+    r*B + next, r < den, B^2/2 ≤ den. Estimate from the high half,
+    cap at B-1 and correct while q*low > rem*B + next. When rem ≥ B
+    the comparison is automatically false (the right side would wrap).
+    The final difference is in [0,den), so its low word is exact. -/
+private def remDigit (r next den dh dl mask : VReg) : AllocBuildM VReg := do
+  let est ← alu .udiv64 r dh
+  let q ← sel (← AllocBuildM.cmp .ugt est mask) mask est
+  let trial ← reserveBlock [.i64]
+  let done ← reserveBlock
+  endBr trial [q]
+  enterBlock trial
+  obs 114
+  let t := trial.params[0]!
+  let rem ← alu .sub64 r (← alu .mul64 t dh)
+  let rhs ← alu .or64 (← aluI .shl64 rem 32) next
+  let over ← AllocBuildM.cmp .ugt (← alu .mul64 t dl) rhs
+  let fits ← AllocBuildM.cmp .ule rem mask
+  endBrCond (← alu .and64 fits over) trial [← aluI .sub64 t 1] done []
+  enterBlock done
+  alu .sub64 (← alu .or64 (← aluI .shl64 r 32) next) (← alu .mul64 t den)
+
+/-- Reduce hi:lo without allocating a dividend. Normalize only after
+    reducing the high word, so no leading bit is lost. -/
+private def remWide (hi lo m : VReg) : AllocBuildM VReg := do
+  let reduce ← reserveBlock
+  let norm ← reserveBlock [.i64]
+  endBrCond (← AllocBuildM.cmp .ult hi m) norm [hi] reduce []
+  enterBlock reduce
+  endBr norm [← alu .urem64 hi m]
+  enterBlock norm
+  let z ← constI64 0
+  let s ← alu .clz64 m m
+  let den ← alu .shl64 m s
+  let carry ← sel s (← alu .lshr64 lo (← alu .sub64 z s)) z
+  let h ← alu .or64 (← alu .shl64 norm.params[0]! s) carry
+  let l ← alu .shl64 lo s
+  let mask ← constI64 0xffffffff
+  let dh ← aluI .lshr64 den 32
+  let dl ← alu .and64 den mask
+  let r ← remDigit h (← aluI .lshr64 l 32) den dh dl mask
+  alu .lshr64 (← remDigit r (← alu .and64 l mask) den dh dl mask) s
+
+/-- For X = hi:lo, q = high128(X * floor(2^128/m)) is either the exact
+    quotient or one less. Accumulate all four partial products, including
+    both carries out of limb one. X - qm can occupy 65 bits. -/
+private def barrett (hi lo m mh ml : VReg) : AllocBuildM VReg := do
+  let z ← constI64 0
+  let (_,ll) ← wide .umulWide64 lo ml
+  let (lh,lhi) ← wide .umulWide64 lo mh
+  let (hl,hli) ← wide .umulWide64 hi ml
+  let (hh,hhi) ← wide .umulWide64 hi mh
+  let (mid,c) ← wide .addCarry64 ll lh z
+  let (_,d) ← wide .addCarry64 mid hl z
+  let (top,u) ← wide .addCarry64 hh lhi c
+  let (q,v) ← wide .addCarry64 top hli d
+  let qh ← alu .add64 hhi (← alu .add64 u v)
+  let (pl,ph) ← wide .umulWide64 q m
+  let (r,borrow) ← wide .subBorrow64 lo pl z
+  let high ← alu .sub64 hi (← alu .add64 ph (← alu .mul64 qh m))
+  let extra ← alu .sub64 high borrow
+  let correct ← alu .or64 extra (← AllocBuildM.cmp .uge r m)
+  sel correct (← alu .sub64 r m) r
+
+/-- The first two arguments are owned Nats. The modulus and reciprocal
+    are raw constants. Preserve exact arithmetic for multi-limb factors. -/
+private def barrettFunc := buildProc "nat_mul_mod_barrett" 5 do
+  let args ← entry 5
+  let a := args[0]!
+  let b := args[1]!
+  let m := args[2]!
+  let (x,u) ← peekWord a
+  let (y,v) ← peekWord b
+  let slow ← reserveBlock
+  let fast ← reserveBlock
+  endBrCond (← alu .or64 u v) slow [] fast []
+  enterBlock slow
+  let prod ← callNum .mul [a,b]
+  endTailCall (NumLayout.index .mod) [prod,← callNum .fromWord [m]]
+  enterBlock fast
+  let (lo,hi) ← wide .umulWide64 x y
+  endTailCall NumLayout.returnWord [← barrett hi lo m args[3]! args[4]!,a,b]
+
+private def modFunc (mul : Bool) := buildProc (if mul then "nat_mul_mod" else "nat_add_mod") 3 do
+  let args ← entry 3
+  let a := args[0]!
+  let b := args[1]!
+  let m := args[2]!
+  let (x,u) ← peekWord a
+  let (y,v) ← peekWord b
+  let (d,w) ← peekWord m
+  let many ← alu .or64 (← alu .or64 u v) w
+  let slow ← reserveBlock
+  let fast ← reserveBlock
+  endBrCond (← alu .or64 many (← AllocBuildM.cmp .eq d (← constI64 0))) slow [] fast []
+  enterBlock slow
+  let val ← callNum (if mul then .mul else .add) [a,b]
+  endTailCall (NumLayout.index .mod) [val,m]
+  enterBlock fast
+  let (lo,hi) ← if mul then wide .umulWide64 x y else wide .addCarry64 x y (← constI64 0)
+  dropNat m
+  let narrow ← reserveBlock
+  let full ← reserveBlock
+  endBrCond hi full [] narrow []
+  enterBlock narrow
+  endTailCall NumLayout.returnWord [← alu .urem64 lo d,a,b]
+  enterBlock full
+  endTailCall NumLayout.returnWord [← remWide hi lo d,a,b]
+
+/-- Common field corrections. These identities are deliberately distinct
+    from modular addition. The arguments need not be reduced or even
+    smaller than the modulus. Route a 65-bit result to the general path. -/
+private def correctedFunc (add : Bool) :=
+  buildProc (if add then "nat_add_once" else "nat_sub_wrap") 3 do
+    let args ← entry 3
+    let a := args[0]!
+    let b := args[1]!
+    let m := args[2]!
+    let (x,u) ← peekWord a
+    let (y,v) ← peekWord b
+    let (d,w) ← peekWord m
+    let many ← alu .or64 (← alu .or64 u v) w
+    let z ← constI64 0
+    let (r,bad) ← if add then do
+        let (lo,c) ← wide .addCarry64 x y z
+        let ge ← AllocBuildM.cmp .uge lo d
+        let take ← alu .or64 c ge
+        pure (← sel take (← alu .sub64 lo d) lo,← alu .or64 many (← alu .and64 c ge))
+      else do
+        let diff ← alu .sub64 y x
+        let neg ← sel (← AllocBuildM.cmp .ult d diff) z (← alu .sub64 d diff)
+        pure (← sel (← AllocBuildM.cmp .ult x y) neg (← alu .sub64 x y),many)
+    let slow ← reserveBlock
+    let yes ← reserveBlock
+    let no ← reserveBlock
+    let fast ← reserveBlock
+    endBrCond bad slow [] fast []
+    enterBlock slow
+    if add then
+      let sum ← callNum .add [a,b]
+      endBrCond (← callI64 NumLayout.compareMag [sum,m]) yes [] no []
+      enterBlock yes
+      endTailCall (NumLayout.index .sub) [sum,m]
+      enterBlock no
+      release m
+      endRet sum
+    else
+      endBrCond (← callI64 NumLayout.compareMag [a,b]) yes [] no []
+      enterBlock yes
+      release m
+      endTailCall (NumLayout.index .sub) [a,b]
+      enterBlock no
+      endTailCall (NumLayout.index .sub) [m,← callNum .sub [b,a]]
+    enterBlock fast
+    dropNat m
+    endTailCall NumLayout.returnWord [r,a,b]
+
+/-- A boxed index is beyond every addressable limb. A value-producing
+    AND needs the actual power of two on a hit, a predicate never does. -/
+private def testBitFunc (mask : Bool) :=
+  buildProc (if mask then "nat_mask_bit" else "nat_test_bit") 2 do
+    let args ← entry 2
+    let x := args[0]!
+    let k := args[1]!
+    let one ← constI64 1
+    let inspect ← reserveBlock
+    let miss ← reserveBlock
+    let hit ← reserveBlock
+    endBrCond (← aluI .and64 k 1) inspect [] miss []
+    enterBlock inspect
+    let count ← aluI .lshr64 k 1
+    let limb ← digit x (← aluI .lshr64 count 6)
+    endBrCond (← alu .and64 limb (← alu .shl64 one count)) hit [] miss []
+    enterBlock miss
+    release x
+    release k
+    endRet one
+    enterBlock hit
+    release x
+    if mask then endTailCall (NumLayout.index .shl) [← constI64 3,k]
+    else endRet (← constI64 3)
+
+/-- No initialized limb above the updated one changes. When growing,
+    initialize the gap and publish the new length only after the copy. -/
+private def setBitFunc := buildProc "nat_set_bit" 2 do
+  let args ← entry 2
+  let x := args[0]!
+  let k := args[1]!
+  let one ← constI64 1
+  let invalid ← reserveBlock
+  let start ← reserveBlock
+  endBrCond (← aluI .and64 k 1) start [] invalid []
+  enterBlock invalid
+  endTrap 10
+  enterBlock start
+  let count ← aluI .lshr64 k 1
+  let idx ← aluI .lshr64 count 6
+  let bit ← alu .shl64 one count
+  let small ← reserveBlock
+  let big ← reserveBlock
+  let inlineOK ← alu .and64 (← aluI .and64 x 1) (← AllocBuildM.cmp .ult count (← constI64 62))
+  endBrCond inlineOK small [] big []
+  enterBlock small
+  endRet (← alu .or64 x (← aluI .shl64 bit 1))
+  enterBlock big
+  let n ← lengthOf x
+  let size ← sel (← AllocBuildM.cmp .ult idx n) n (← aluI .add64 idx 1)
+  let p ← prepare x size
+  let loop ← reserveBlock [.i64]
+  let copy ← reserveBlock
+  let done ← reserveBlock
+  let free ← reserveBlock
+  let ret ← reserveBlock
+  endBr loop [← sel (← AllocBuildM.cmp .eq x p) n (← constI64 0)]
+  enterBlock loop
+  obs 115
+  let i := loop.params[0]!
+  endBrCond (← AllocBuildM.cmp .ult i size) copy [] done []
+  enterBlock copy
+  putLimb p i (← digit x i)
+  endBr loop [← aluI .add64 i 1]
+  enterBlock done
+  putLimb p idx (← alu .or64 (← getLimb p idx) bit)
+  store64 0 p size ArrayLayout.sizeOff
+  endBrCond (← AllocBuildM.cmp .eq x p) ret [] free []
+  enterBlock free
+  release x
+  endBr ret
+  enterBlock ret
+  endRet p
+
 private def zipFunc (op : NumOp) (name : String) (bitOp : AluOp := .and64) :=
   buildProc name 2 do
     let args ← entry 2
     let a := args[0]!
     let b := args[1]!
+    if op == .add || op == .sub then
+      let (x,u) ← peekWord a
+      let (y,v) ← peekWord b
+      let fast ← reserveBlock
+      let slow ← reserveBlock
+      let (val,carry) ← if op == .add then wide .addCarry64 x y (← constI64 0)
+        else do pure (← sel (← AllocBuildM.cmp .ult x y) (← constI64 0) (← alu .sub64 x y),← constI64 0)
+      endBrCond (← alu .or64 (← alu .or64 u v) carry) slow [] fast []
+      enterBlock fast
+      endTailCall NumLayout.returnWord [val,a,b]
+      enterBlock slow
     let na ← lengthOf a
     let nb ← lengthOf b
     let n ← sel (← AllocBuildM.cmp .ult na nb) nb na
@@ -316,9 +617,47 @@ private def shiftFunc (left : Bool) :=
     release a
     finish p cap
 
-/-- Restoring binary division. The remainder has an extra digit, so
-    doubling it cannot discard a bit. A final borrow restores the old
-    divisor. Quotient digits are built most significant bit first. -/
+/-- Normalize to a full leading word. The extra word receives the
+    carry, including when no shift was needed. -/
+private def normalizedCopy (a n shift : VReg) : AllocBuildM VReg := do
+  let out ← buffer (← aluI .add64 n 1)
+  let z ← constI64 0
+  let back ← alu .sub64 z shift
+  let loop ← reserveBlock [.i64,.i64]
+  let body ← reserveBlock
+  let done ← reserveBlock
+  endBr loop [z,z]
+  enterBlock loop
+  obs 107
+  let i := loop.params[0]!
+  let carry := loop.params[1]!
+  endBrCond (← AllocBuildM.cmp .ult i n) body [] done []
+  enterBlock body
+  let d ← digit a i
+  putLimb out i (← alu .or64 carry (← alu .shl64 d shift))
+  endBr loop [← aluI .add64 i 1,← sel shift (← alu .lshr64 d back) z]
+  enterBlock done
+  putLimb out n carry
+  return out
+
+private def halfAddr (p i : VReg) : AllocBuildM VReg := do
+  alu .add64 p (← aluI .shl64 i 2)
+
+private def half (p i : VReg) : AllocBuildM VReg := do
+  let x ← freshReg .i64
+  emit (.sliceLoad .w32 true x 0 (← halfAddr p i) (← peekLiveTok) ArrayLayout.dataOff)
+  return x
+
+private def putHalf (p i x : VReg) : AllocBuildM Unit := do
+  let out ← freshReg .tok
+  emit (.sliceStore .w32 out 0 (← halfAddr p i) x (← peekLiveTok) ArrayLayout.dataOff)
+  setLiveTok out
+
+/-- Long division in radix 2^32. A normalized divisor has top digit
+    at least 2^31. Dividing the top two dividend digits by it gives
+    an upper estimate, at most two too large. Subtract the product,
+    then add the divisor back until the high borrow clears. Each
+    digit product plus incoming borrow fits in an unsigned word. -/
 private def divFunc (modulo : Bool) :=
   buildProc (if modulo then "nat_mod_slow" else "nat_div_slow") 2 do
     let args ← entry 2
@@ -338,64 +677,102 @@ private def divFunc (modulo : Bool) :=
       endRet one
     enterBlock start
     let na ← lengthOf a
-    let width ← aluI .add64 (← lengthOf b) 1
-    let rem ← buffer width
-    clear rem width
-    let q ← if modulo then pure z else buffer na
-    let step ← reserveBlock [.i64,.i64]
-    let bit ← reserveBlock
-    let trial ← reserveBlock [.i64,.i64,.i64]
-    let subBody ← reserveBlock
-    let decideBit ← reserveBlock
-    let restore ← reserveBlock [.i64,.i64]
-    let restoreBody ← reserveBlock
-    let next ← reserveBlock
-    let done ← reserveBlock
-    endBr step [← aluI .shl64 na 6,z]
-    enterBlock step
-    obs 107
-    let k := step.params[0]!
-    let acc := step.params[1]!
-    endBrCond k bit [] done []
-    enterBlock bit
-    let j ← aluI .sub64 k 1
-    let idx ← aluI .lshr64 j 6
-    let d ← digit a idx
-    let incoming ← aluI .and64 (← alu .lshr64 d j) 1
-    endBr trial [z,incoming,z]
-    enterBlock trial
-    obs 108
-    let i := trial.params[0]!
-    let c := trial.params[1]!
-    let borrow := trial.params[2]!
-    endBrCond (← AllocBuildM.cmp .ult i width) subBody [] decideBit []
-    enterBlock subBody
-    let x ← getLimb rem i
-    let (twice,hi) ← wide .addCarry64 x x c
-    let (diff,low) ← wide .subBorrow64 twice (← digit b i) borrow
-    putLimb rem i diff
-    endBr trial [← aluI .add64 i 1,hi,low]
-    enterBlock decideBit
-    endBrCond borrow restore [z,z] next []
-    enterBlock restore
-    obs 109
-    let u := restore.params[0]!
-    endBrCond (← AllocBuildM.cmp .ult u width) restoreBody [] next []
-    enterBlock restoreBody
-    let (sum,carry) ← wide .addCarry64 (← getLimb rem u) (← digit b u) restore.params[1]!
-    putLimb rem u sum
-    endBr restore [← aluI .add64 u 1,carry]
-    enterBlock next
-    if modulo then endBr step [j,z] else
-      let v ← alu .or64 (← aluI .shl64 acc 1) (← aluI .xor64 borrow 1)
-      putLimb q idx v
-      endBr step [j,v]
-    enterBlock done
+    let nb ← lengthOf b
+    let top ← digit b (← aluI .sub64 nb 1)
+    let shift ← alu .clz64 top top
+    let u ← normalizedCopy a na shift
+    let v ← normalizedCopy b nb shift
     release a
     release b
-    if modulo then finish rem width else
-      release rem
-      finish q na
+    let n ← aluI .shl64 nb 1
+    let den ← half v (← aluI .sub64 n 1)
+    let mask ← constI64 0xffffffff
+    let size ← aluI .add64 (← alu .sub64 na nb) 1
+    let q ← if modulo then pure z else buffer size
+    let step ← reserveBlock [.i64]
+    let estimate ← reserveBlock
+    let trial ← reserveBlock [.i64,.i64]
+    let subBody ← reserveBlock
+    let check ← reserveBlock
+    let correct ← reserveBlock [.i64,.i64]
+    let restore ← reserveBlock [.i64,.i64]
+    let addBody ← reserveBlock
+    let retry ← reserveBlock
+    let next ← reserveBlock
+    let done ← reserveBlock
+    endBr step [← aluI .shl64 size 1]
+    enterBlock step
+    obs 108
+    let left := step.params[0]!
+    endBrCond left estimate [] done []
+    enterBlock estimate
+    let j ← aluI .sub64 left 1
+    let endIdx ← alu .add64 j n
+    let hi ← half u endIdx
+    let lo ← half u (← aluI .sub64 endIdx 1)
+    let num ← alu .or64 (← aluI .shl64 hi 32) lo
+    let guess ← alu .udiv64 num den
+    let candidate ← sel (← AllocBuildM.cmp .ult guess mask) guess mask
+    endBr trial [z,z]
+    enterBlock trial
+    obs 109
+    let i := trial.params[0]!
+    let borrow := trial.params[1]!
+    endBrCond (← AllocBuildM.cmp .ult i n) subBody [] check []
+    enterBlock subBody
+    let atIdx ← alu .add64 i j
+    let x ← half u atIdx
+    let prod ← alu .add64 (← alu .mul64 candidate (← half v i)) borrow
+    let diff ← alu .sub64 x (← alu .and64 prod mask)
+    putHalf u atIdx diff
+    let carry ← alu .add64 (← aluI .lshr64 prod 32) (← aluI .lshr64 diff 63)
+    endBr trial [← aluI .add64 i 1,carry]
+    enterBlock check
+    endBr correct [candidate,← alu .sub64 hi borrow]
+    enterBlock correct
+    obs 110
+    let d := correct.params[0]!
+    let high := correct.params[1]!
+    endBrCond high restore [z,z] next []
+    enterBlock restore
+    obs 111
+    let k := restore.params[0]!
+    let c := restore.params[1]!
+    endBrCond (← AllocBuildM.cmp .ult k n) addBody [] retry []
+    enterBlock addBody
+    let dst ← alu .add64 k j
+    let sum ← alu .add64 c (← alu .add64 (← half u dst) (← half v k))
+    putHalf u dst sum
+    endBr restore [← aluI .add64 k 1,← aluI .lshr64 sum 32]
+    enterBlock retry
+    endBr correct [← aluI .sub64 d 1,← alu .add64 high c]
+    enterBlock next
+    putHalf u endIdx z
+    unless modulo do putHalf q j d
+    endBr step [j]
+    enterBlock done
+    release v
+    if modulo then
+      let back ← alu .sub64 z shift
+      let unshift ← reserveBlock [.i64]
+      let write ← reserveBlock
+      let ret ← reserveBlock
+      endBr unshift [z]
+      enterBlock unshift
+      obs 112
+      let t := unshift.params[0]!
+      endBrCond (← AllocBuildM.cmp .ult t nb) write [] ret []
+      enterBlock write
+      let succ ← aluI .add64 t 1
+      let low ← alu .lshr64 (← getLimb u t) shift
+      let cross ← alu .shl64 (← getLimb u succ) back
+      putLimb u t (← alu .or64 low (← sel shift cross z))
+      endBr unshift [succ]
+      enterBlock ret
+      finish u nb
+    else
+      release u
+      finish q size
 
 private def comparison (op : NumOp) (name : String) := buildProc name 2 do
   let args ← entry 2
@@ -559,6 +936,14 @@ def proc : NumOp → SinterFunc
   | .mul => mulFunc
   | .div => divFunc false
   | .mod => divFunc true
+  | .mulMod => modFunc true
+  | .mulModBarrett => barrettFunc
+  | .addMod => modFunc false
+  | .addOnce => correctedFunc true
+  | .subWrap => correctedFunc false
+  | .testBit => testBitFunc false
+  | .maskBit => testBitFunc true
+  | .setBit => setBitFunc
   | .eq => comparison .eq "nat_eq_slow"
   | .lt => comparison .lt "nat_lt_slow"
   | .le => comparison .le "nat_le_slow"
@@ -585,7 +970,7 @@ def proc : NumOp → SinterFunc
   | .emod => signedDivision true true "int_emod"
 
 def funcs : Array SinterFunc :=
-  #[lenFunc,readFunc,allocFunc,finishFunc,cmpFunc,signFunc,packFunc] ++
+  #[lenFunc,readFunc,allocFunc,finishFunc,cmpFunc,signFunc,packFunc,returnWordFunc] ++
     (NumOp.all.map proc).toArray
 
 end Sinter.Runtime.BigNat.SSA

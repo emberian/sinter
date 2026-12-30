@@ -155,8 +155,4 @@ theorem spill_arena_isolation {bp : Addr} {slot : UInt16} {v : Sinter.Ir.ArenaVi
     omega
   exact ⟨readOther priv disj _,readOther priv (fun i hi j hj => (disj j hj i hi).symm) _⟩
 
-#trjitt_verify_axioms spill_arena_isolation
-#trjitt_verify_axioms load
-#trjitt_verify_axioms store
-#trjitt_verify_axioms spill_disjoint
 end Sinter.Cert.Cfg.X

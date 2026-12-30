@@ -1,6 +1,10 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
+import Lean.Elab.Deriving.ToExpr
+import Sinter.Runtime.RuntimeWf
 import Sinter.Frontend.Specialize
 
+set_option Elab.async false
 namespace Sinter.Perceus.TailModMonoid
 open Sinter.Ir Sinter.Frontend.Specialize Sinter.Perceus.Specialize
 
@@ -84,12 +88,80 @@ def onlyTail (m : SinterModule) : Bool := Id.run do
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 65536 in
+private theorem countdownWf : checkModuleWf (compileSsa countdown) = true := by
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
+
+set_option maxRecDepth 65536 in
+private theorem countdownTail : onlyTail (compileSsa countdown) = true := by decide +kernel
+
+-- Split execution at a real intermediate state so that the kernel can
+-- release the first iterations before checking the remainder.
+deriving instance Lean.ToExpr for ObserveSnap
+
+private def checkpoint (k : Nat) : Option ExecState := do
+  let m := compileSsa countdown
+  let f ← m.funcs[m.entryFunc.toNat]?
+  let b ← f.blocks[0]?
+  let params ← f.getArgs b.paramsOff b.paramsCnt
+  let regs := bindParams (Array.replicate f.numRegs.toNat 0) params [tagScalar 6]
+  let mut st : ExecState := ⟨m.entryFunc, 0, b.startOp, regs, #[], [], #[], []⟩
+  for _ in List.range k do
+    let .next t ← indexedStep m st | none
+    st := t
+  return st
+
+open Lean in
+local elab "countdown_state" k:num : term => do
+  let some st := checkpoint k.getNat | throwError "no intermediate state"
+  return mkAppN (mkConst ``ExecState.mk) #[toExpr st.funcId, toExpr st.blkId, toExpr st.pc,
+    toExpr st.regs, toExpr st.regsHi, mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``CallFrame),
+    mkApp (mkConst ``Array.mk [Level.zero]) (mkConst ``ArenaView) |>.app
+      (mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``ArenaView)), toExpr st.snaps]
+
+private def early : ExecState := countdown_state 52
+private def late : ExecState := countdown_state 104
+
+set_option maxRecDepth 65536 in
+private theorem firstIterations (k : Nat) :
+    evalIndexed (k+52) (compileSsa countdown) [tagScalar 6] #[] =
+      indexedRun k (compileSsa countdown) early := by
+  witness_refl
+
+set_option maxRecDepth 65536 in
+private theorem moreIterations (k : Nat) :
+    indexedRun (k+52) (compileSsa countdown) early =
+      indexedRun k (compileSsa countdown) late := by
+  witness_refl
+
+private def resultWord : Option StepOutcome → Option UInt64
+  | some (.returned y _ _) => some y
+  | _ => none
+
+private theorem resultWord_eq (m : SinterModule) (x : UInt64) :
+    Scalar.runWord m x = resultWord (evalIndexed 256 m [tagScalar x] #[]) := by
+  unfold Scalar.runWord
+  rw [evalModule_eq_indexed]
+  cases evalIndexed 256 m [tagScalar x] #[] with
+  | none => rfl
+  | some s => cases s <;> rfl
+
+set_option maxRecDepth 65536 in
+private theorem countdownResult :
+    Scalar.runWord (compileSsa countdown) 6 = some (tagScalar 21) := by
+  refine (resultWord_eq _ _).trans ?_
+  refine (congrArg resultWord ((firstIterations 204).trans (moreIterations 152))).trans ?_
+  witness_refl
+
+set_option maxHeartbeats 2000000 in
+set_option maxRecDepth 65536 in
 theorem pipeline :
     let p := (compileAnf countdown).1
     let ir := compileSsa countdown
     p.funcs.length = 2 ∧ (optimizeEntries countdown [("sumTo",0)]).1.funcs.length = 2 ∧
     rcMeasure p 6 = some (21,0) ∧ checkModuleWf ir = true ∧
-    onlyTail ir = true ∧ Scalar.runWord ir 6 = some (tagScalar 21) := by decide +kernel
+    onlyTail ir = true ∧ Scalar.runWord ir 6 = some (tagScalar 21) := by
+  exact ⟨by decide +kernel, by decide +kernel, by decide +kernel, countdownWf, countdownTail, countdownResult⟩
 
 set_option maxRecDepth 65536 in
 theorem fallback :
@@ -100,11 +172,6 @@ theorem fallback :
     (evalPureModule 64 { out with entryFunc := 0 }
       [.ctor 1 [.scalar 10,.ctor 1 [.scalar 4,.scalar 0]]] == some (.scalar 7)) = true :=
   by decide +kernel
-
-#trjitt_verify_axioms five_ops
-#trjitt_verify_axioms tooth_sub_refused
-#trjitt_verify_axioms pipeline
-#trjitt_verify_axioms fallback
 
 /-- Re-tagging at each tail boundary commutes with every accepted
     operation. The pure evaluator uses the full word throughout. -/
@@ -145,9 +212,5 @@ theorem tooth_dynamic_index :
       body := .letVal 1 (.applyN (.var 0) [.scalar 7,.scalar 0]) (.ret (.var 1)) }
     let m := tailModMonoid ⟨[dyn,listFold .add 0 (.var 1) 1],0⟩
     m.funcs.length = 2 ∧ (evalPureModule 64 m [.pap 2 2 []]).isNone = true := by decide +kernel
-
-#trjitt_verify_axioms tagged_combine
-#trjitt_verify_axioms bit63
-#trjitt_verify_axioms tooth_dynamic_index
 
 end Sinter.Perceus.TailModMonoid

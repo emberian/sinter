@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import ZellicX86.Spec.Elf
 import Sinter.Elab.Schedule
 import Lean.LoadDynlib
 

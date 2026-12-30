@@ -103,7 +103,7 @@ def build_one(name, backend, directory, opts, record):
             commands.append([*args, src])
         if sinter:
             link = [opts.sinterc, "compile-olean", *deps, *objects,
-                    "--entry", "main", "--allow-partial", "--exe", "-o", exe]
+                    "--entry", "main", "--allow-partial", "--exe", "--verify", "-o", exe]
         else:
             link = ["leanc", "-O3", "-DNDEBUG", "-o", exe, *generated]
         sample = {}

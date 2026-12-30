@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Frontend.LeanExpr
+import Sinter.Frontend.Dictionary
 import Sinter.Opt.PruneRuntime
 import Sinter.Runtime.Allocator
 
@@ -38,8 +38,6 @@ theorem checkedRuntimeSlice_eval {src : SinterModule} {roots : List Nat} {count 
   · rintro ⟨out,eq,k,run⟩
     exact ⟨k,out,run,eq⟩
 
-#trjitt_verify_axioms checkedRuntimeSlice_eval
-
 inductive HeapOrigin : SinterModule → Prop where
   | runtime : HeapOrigin Runtime.allocatorModule
   | anf (m : AnfModule) :
@@ -48,6 +46,12 @@ inductive HeapOrigin : SinterModule → Prop where
       {allowPartial : Bool} {ops : OperationalBodies} {a : ExecutableArtifact}
       {roots : List Nat} {p : Opt.RuntimeSlice}
       (compiled : lowerExecutableEntries env specs Runtime.runtimeFuncs fuel allowPartial ops = .ok a)
+      (linked : Opt.pruneUnreachableRuntime Runtime.runtimeFuncs.size roots a.ssa = some p) :
+      HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
+  | indexed {env : KEnv} {specs : List (String × KName)} {fuel : Nat}
+      {allowPartial : Bool} {ops : OperationalBodies} {a : ExecutableArtifact}
+      {roots : List Nat} {p : Opt.RuntimeSlice}
+      (compiled : Dictionary.lowerIndexed env specs Runtime.runtimeFuncs fuel allowPartial ops = .ok a)
       (linked : Opt.pruneUnreachableRuntime Runtime.runtimeFuncs.size roots a.ssa = some p) :
       HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)
   | kernel {bin : ByteArray} {specs : List (String × KName)} {fuel : Nat}
@@ -75,6 +79,15 @@ theorem heapWord_view {vid disp} (h : heapWord vid disp = true) :
   simp only [heapWord, Runtime.heapViewId, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
   exact ⟨h.1.1, h.1.2, h.2⟩
 
-#trjitt_verify_axioms heapWord_view
+/-- Raw Float bits use w64 in the heap. Neither byte nor word loads
+    require an aligned displacement on the supported targets. -/
+def directAccess (w : MemWidth) (vid : UInt16) (disp : UInt32) : Bool :=
+  (w == .w64 || w == .w8) && vid == Runtime.heapViewId && disp < 32768
+
+theorem directAccess_view {w vid disp} (h : directAccess w vid disp = true) :
+    (w = .w64 ∨ w = .w8) ∧ vid = 0 ∧ disp < 32768 := by
+  simp only [directAccess, Runtime.heapViewId, Bool.and_eq_true, Bool.or_eq_true,
+    beq_iff_eq, decide_eq_true_eq] at h
+  exact ⟨h.1.1,h.1.2,h.2⟩
 
 end Sinter.Perceus

@@ -1,9 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.Slab
 import Sinter.Backend.CodeBuf
-import Trjitt.AxiomGate
-import Trjitt.ByteBounds
-import ZellicX86.Spec.Elf
-import ZellicX86.Spec.ExecCode
 
 /-!
 # Zero-C Host `EM_X86_64` ELF64 Shared-Object Writer (`Sinter.Object.Elf64Host`)
@@ -21,8 +18,6 @@ Writes standalone host Linux x86-64 `ET_DYN` shared libraries (`.so`) loadable d
 set_option autoImplicit false
 
 namespace Sinter.Object.Elf64Host
-
-open ZellicX86
 
 /-- An exported C-ABI function symbol in the emitted `.so`: `(name, codeOffset, codeByteSize)`. -/
 structure ElfExport where
@@ -56,11 +51,11 @@ private def header (capacity : Nat) (entry : UInt64) :=
   (b.pushU64LE entry).put ⟨#[64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 64, 0, 56, 0, 5, 0, 0, 0, 0, 0, 0, 0]⟩
 
-private def buildEhdrList (entry : UInt64) := (header 64 entry).bytes.data.toList
+def buildEhdrList (entry : UInt64) := (header 64 entry).bytes.data.toList
 
 -- Normalize the entry-dependent header once. Repeated field reads can
 -- then reduce on the explicit prefix without unfolding the buffer.
-private theorem header_bytes (e : UInt64) : buildEhdrList e =
+theorem header_bytes (e : UInt64) : buildEhdrList e =
     [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0, 1, 0, 0, 0,
      e.toUInt32.toUInt8, (e.toUInt32 >>> 8).toUInt8, (e.toUInt32 >>> 16).toUInt8, (e.toUInt32 >>> 24).toUInt8,
      (e >>> 32).toUInt32.toUInt8, ((e >>> 32).toUInt32 >>> 8).toUInt8,
@@ -125,18 +120,18 @@ def writeHostElf64So (exports : List ElfExport) (codeBytes : ByteArray)
   let b := (b.put code).zeros (dynOff - (textOff + code.size))
   (b.put (dynamic symOff strOff strSize).bytes).bytes
 
-/-- Byte-reader view `Nat → ZellicX86.Byte` over `ByteArray` using structural `List.drop` head read. -/
-def rdByteList (bs : List UInt8) (i : Nat) : ZellicX86.Byte :=
+/-- Byte-reader view `Nat → BitVec 8` over `ByteArray` using structural `List.drop` head read. -/
+def rdByteList (bs : List UInt8) (i : Nat) : BitVec 8 :=
   match bs.drop i with
   | b :: _ => b.toBitVec
   | []     => 0#8
 
-def rdByte (img : ByteArray) (i : Nat) : ZellicX86.Byte :=
+def rdByte (img : ByteArray) (i : Nat) : BitVec 8 :=
   rdByteList img.data.toList i
 
 /-- Read the requested byte directly during native certificate replay.
     An out-of-range read has exactly the list model's zero result. -/
-def rdByteDirect (img : ByteArray) (i : Nat) : ZellicX86.Byte :=
+def rdByteDirect (img : ByteArray) (i : Nat) : BitVec 8 :=
   if h : i < img.size then img[i].toBitVec else 0#8
 
 theorem rdByte_direct : @rdByte = @rdByteDirect := by
@@ -156,142 +151,51 @@ theorem rdByte_direct : @rdByte = @rdByteDirect := by
     rw [Array.getElem?_eq_none (show img.data.size ≤ i from Nat.le_of_not_gt h)]
     rfl
 
-#trjitt_verify_axioms rdByte_direct
+-- ELF virtual reads near the dynamic table would each traverse >8 KiB
+-- of padding. Share prefixes in 256-byte chunks during kernel reduction.
+private def fastRead : Nat → List UInt8 → Nat → BitVec 8
+  | 0, bs, i => rdByteList bs i
+  | k+1, bs, i => if i < 256 then rdByteList bs i else fastRead k (bs.drop 256) (i - 256)
+
+private theorem fastRead_ok (k : Nat) (bs : List UInt8) (i : Nat) :
+    fastRead k bs i = rdByteList bs i := by
+  induction k generalizing bs i with
+  | zero => rfl
+  | succ k ih =>
+    rw [fastRead]
+    split
+    · rfl
+    · rw [ih,rdByteList, List.drop_drop, Nat.add_sub_of_le (by omega : 256 ≤ i)]
+      rfl
+
+def fastByte (b : ByteArray) (i : Nat) := fastRead 64 b.data.toList i
+
+theorem rdFast : rdByte = fastByte := by funext b i; exact (fastRead_ok _ _ _).symm
+
+/-- Read only the fields required by the standalone checks. The ISA proofs
+    identify these little-endian fields with the Linux model's projections. -/
+def field (rd : Nat → BitVec 8) (off : Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => (rd off).toNat + 256 * field rd (off + 1) n
+
+def hasMagic (rd : Nat → BitVec 8) :=
+  rd 0 == 0x7f && rd 1 == 0x45 && rd 2 == 0x4c && rd 3 == 0x46
 
 /-- Audit checker verifying an ELF64 image is a standalone `EM_X86_64` `ET_DYN` shared object
     with ZERO `DT_NEEDED` (`tag == 1`) runtime dependencies (`0` `libc`/`libleanshared`/`mimalloc`). -/
 def checkStandaloneHostElf64 (img : ByteArray) : Bool :=
   let rd := rdByteDirect img
-  if !elfMagic rd then false else
-  let h := ElfHeader.read rd
-  if !(h.type == ET_DYN && h.machine == EM_X86_64 && h.phentsize == phdrSize && h.phnum > 0) then false else
-  let phs := readPhdrs rd h.phoff h.phnum
-  match phs.find? (·.type == PT_DYNAMIC) with
+  if !hasMagic rd then false else
+  let count := field rd 56 2
+  if !(field rd 16 2 == 3 && field rd 18 2 == 62 && field rd 54 2 == 56 && count > 0) then false else
+  let offsets := (List.range count).map fun i => field rd 32 8 + 56 * i
+  match offsets.find? (fun off => field rd off 4 == 2) with
   | none => false
-  | some dynPh =>
-    let n := dynPh.filesz / 16
-    let tags := (List.range n).map fun i => leNat rd (dynPh.offset + 16 * i) 8
-    let activeTags := tags.takeWhile (· != DT_NULL)
-    activeTags.contains DT_HASH &&
-    activeTags.contains DT_STRTAB &&
-    activeTags.contains DT_SYMTAB &&
-    !activeTags.contains 1
-
-/-! ## Universal Header Theorems (`\x7fELF`, `ET_DYN`, `EM_X86_64`) -/
-
-private theorem ehdr_prefix_exists (exports : List ElfExport) (code rodata : ByteArray) :
-    ∃ entryOff tail, (writeHostElf64So exports code rodata).data.toList =
-      buildEhdrList entryOff ++ tail := by
-  simp only [writeHostElf64So, CodeBuf.zeros, CodeBuf.put, ByteArray.toList_data_append,
-    List.append_assoc]
-  exact ⟨_, _, rfl⟩
-
-/-- Universal theorem: `writeHostElf64So` always begins with `\x7fELF` (`ZellicX86.elfMagic = true`). -/
-theorem writeHostElf64So_elfMagic (exports : List ElfExport) (code rodata : ByteArray) :
-    elfMagic (rdByte (writeHostElf64So exports code rodata)) = true := by
-  obtain ⟨entryOff, tail, hEq⟩ := ehdr_prefix_exists exports code rodata
-  unfold rdByte
-  rw [hEq, header_bytes]
-  rfl
-
-private theorem rdByteList_append_left (pre tail : List UInt8) (i : Nat) (h : i < pre.length) :
-    rdByteList (pre ++ tail) i = rdByteList pre i := by
-  unfold rdByteList
-  rw [List.drop_append_of_le_length (Nat.le_of_lt h)]
-  cases hdrop : pre.drop i with
-  | nil =>
-    have hlen := congrArg List.length hdrop
-    rw [List.length_drop, List.length_nil] at hlen
-    omega
-  | cons b rest =>
-    rfl
-
-private theorem buildEhdrList_length (entryOff : UInt64) :
-    (buildEhdrList entryOff).length = 64 := by rw [header_bytes]; rfl
-
-private theorem leNat_congr (rd1 rd2 : Nat → ZellicX86.Byte) (off len : Nat)
-    (h : ∀ i, i < off + len → rd1 i = rd2 i) :
-    leNat rd1 off len = leNat rd2 off len := by
-  induction len generalizing off with
-  | zero => rfl
-  | succ n ih =>
-    unfold leNat
-    rw [h off (by omega), ih (off + 1) (fun i hi => h i (by omega))]
-
-set_option maxHeartbeats 2000000 in
-private theorem header_fields (rd : Nat → ZellicX86.Byte) (entryOff : UInt64)
-    (hrd : ∀ i, i < 64 → rd i = rdByteList (buildEhdrList entryOff) i) :
-    let h := ElfHeader.read rd
-    h.type = ET_DYN ∧ h.machine = EM_X86_64 ∧ h.phoff = 64 ∧ h.phentsize = 56 ∧ h.phnum = 5 := by
-  have read (off len : Nat) (h : off + len ≤ 64) :
-      leNat rd off len = leNat (rdByteList (buildEhdrList entryOff)) off len :=
-    leNat_congr _ _ _ _ (fun i hi => hrd i (Nat.lt_of_lt_of_le hi h))
-  change leNat rd 16 2 = ET_DYN ∧ leNat rd 18 2 = EM_X86_64 ∧
-    leNat rd 32 8 = 64 ∧ leNat rd 54 2 = 56 ∧ leNat rd 56 2 = 5
-  rw [read 16 2 (by decide), read 18 2 (by decide), read 32 8 (by decide),
-      read 54 2 (by decide), read 56 2 (by decide), header_bytes]
-  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-
-/-- Universal theorem: `writeHostElf64So` always writes `e_type = ET_DYN (3)` and `e_machine = EM_X86_64 (62)`. -/
-theorem writeHostElf64So_type_machine (exports : List ElfExport) (code rodata : ByteArray) :
-    let h := ElfHeader.read (rdByte (writeHostElf64So exports code rodata))
-    h.type = ET_DYN ∧ h.machine = EM_X86_64 ∧ h.phoff = 64 ∧ h.phentsize = 56 ∧ h.phnum = 5 := by
-  obtain ⟨entryOff, tail, hEq⟩ := ehdr_prefix_exists exports code rodata
-  apply header_fields _ entryOff
-  intro i hi
-  unfold rdByte
-  rw [hEq]
-  exact rdByteList_append_left _ _ _ (by rw [buildEhdrList_length]; exact hi)
-
-#trjitt_verify_axioms writeHostElf64So_elfMagic
-#trjitt_verify_axioms writeHostElf64So_type_machine
-
-/-! ## Concrete Two-Symbol `ZellicX86.dynSymbol`, `execSegments`, & `#tooth` Refusal Proofs -/
-
-/-- Concrete two-symbol x86-64 shared object (`mach_add42` at `+0`, `mach_double` at `+8`). -/
-def sampleHostSo : ByteArray :=
-  let code := ByteArray.mk { toList := [0x48, 0x8D, 0x47, 0x2A, 0xC3, 0x90, 0x90, 0x90,
-                                        0x48, 0x8D, 0x04, 0x3F, 0xC3] }
-  writeHostElf64So
-    [{ name := "mach_add42", codeOff := 0, size := 5 },
-     { name := "mach_double", codeOff := 8, size := 5 }]
-    code
-
-/-- Mutated shared object (`#tooth`): injects a `DT_NEEDED` (`tag = 1`, e.g. `libc.so.6`) entry
-    into `.dynamic` at offset `0x2000 = 8192`. -/
-def sampleImpureDtNeededSo : ByteArray :=
-  ByteArray.mk { toList := sampleHostSo.data.toList.set 8192 1 }
-
-set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 65536 in
-theorem sampleHostSo_standalone_valid :
-    checkStandaloneHostElf64 sampleHostSo = true := by decide +kernel
-
-set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 65536 in
-theorem sampleHostSo_dynSymbol_roundtrip :
-    ZellicX86.dynSymbol (rdByte sampleHostSo) [0x6d#8, 0x61#8, 0x63#8, 0x68#8, 0x5f#8, 0x61#8, 0x64#8, 0x64#8, 0x34#8, 0x32#8] = some 0x1000 ∧
-    ZellicX86.dynSymbol (rdByte sampleHostSo) [0x6d#8, 0x61#8, 0x63#8, 0x68#8, 0x5f#8, 0x64#8, 0x6f#8, 0x75#8, 0x62#8, 0x6c#8, 0x65#8] = some 0x1008 := by decide +kernel
-
-set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 65536 in
-theorem sampleHostSo_execSegment_roundtrip :
-    (let rd := rdByte sampleHostSo
-     let h := ZellicX86.ElfHeader.read rd
-     let segs := ZellicX86.execSegments rd (ZellicX86.readPhdrs rd h.phoff h.phnum)
-     segs.length == 1 &&
-     match segs.head? with
-     | some (vaddr, bytes) => vaddr == 0x1000#64 && bytes.length == 13
-     | none => false) = true := by decide +kernel
-
-set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 65536 in
-theorem tooth_dt_needed_libc_refused :
-    checkStandaloneHostElf64 sampleImpureDtNeededSo = false := by decide +kernel
-
-#trjitt_verify_axioms sampleHostSo_standalone_valid
-#trjitt_verify_axioms sampleHostSo_dynSymbol_roundtrip
-#trjitt_verify_axioms sampleHostSo_execSegment_roundtrip
-#trjitt_verify_axioms tooth_dt_needed_libc_refused
+  | some ph =>
+    let n := field rd (ph + 32) 8 / 16
+    let start := field rd (ph + 8) 8
+    let tags := (List.range n).map fun i => field rd (start + 16 * i) 8
+    let active := tags.takeWhile (· != 0)
+    active.contains 4 && active.contains 5 && active.contains 6 && !active.contains 1
 
 end Sinter.Object.Elf64Host

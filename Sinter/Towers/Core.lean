@@ -45,9 +45,6 @@ theorem boundTrips {I : Journey A C} {P S W : Test C} {Q : Test A}
   obtain ⟨o, g, k, sk, eq⟩ := travel r f
   exact ⟨o, g, k, sk, eq, bound r o g (eq.symm ▸ add f k pf sk)⟩
 
-#trjitt_verify_axioms converse_involutive
-#trjitt_verify_axioms boundTrips
-
 def anyRun (X : Comp) : Test X := fun _ => True
 
 /-- In the reverse direction the departure is an observation point.
@@ -108,12 +105,6 @@ theorem realizationBoundsCompose {P : Test A} {H : Test C}
 
 end Costs
 
-#trjitt_verify_axioms realizes_iff_return
-#trjitt_verify_axioms reportCompose
-#trjitt_verify_axioms resumeCompose
-#trjitt_verify_axioms translationsCompose
-#trjitt_verify_axioms realizationBoundsCompose
-
 /-! ## Progress and halting -/
 
 /-- SkewSpan needs only prefix closure. The two additional laws exclude
@@ -169,12 +160,6 @@ theorem progressRealizability_haltedSoundness (preserve : ProgressPreservation I
 
 end Halting
 
-#trjitt_verify_axioms runningBefore
-#trjitt_verify_axioms haltedAfter
-#trjitt_verify_axioms haltedSound
-#trjitt_verify_axioms runningSoundness_haltedPreservation
-#trjitt_verify_axioms progressRealizability_haltedSoundness
-
 /-! ## Productive families of finite prefixes -/
 
 abbrev Prefixes (X : Comp) (x : X.State) := ∀ {y}, X.Run x y → Prop
@@ -219,10 +204,6 @@ theorem uniformOverLivenessCompose (hi : UniformLiveness U F G)
   exact boundedOverLivenessCompose h (lo m)
 
 end Live
-
-#trjitt_verify_axioms uniformLivenessCompose
-#trjitt_verify_axioms boundedOverLivenessCompose
-#trjitt_verify_axioms uniformOverLivenessCompose
 
 /-! ## Store the two continuations in identity layers -/
 
@@ -292,14 +273,6 @@ theorem recoverRealization (ids : ∀ x, S (C.stay x))
 
 end Store
 
-#trjitt_verify_axioms identity_observes
-#trjitt_verify_axioms identity_realizes
-#trjitt_verify_axioms storeObservation
-#trjitt_verify_axioms storeRealization
-#trjitt_verify_axioms unpack
-#trjitt_verify_axioms recoverObservation
-#trjitt_verify_axioms recoverRealization
-
 /-- Positive thresholds indexed from zero. Even the first excludes a stay. -/
 def ticks {X : Type} (step : X → Option X) (n : Nat) : Progress (runs step) where
   is f := n < f.val
@@ -326,10 +299,6 @@ theorem live_of_ticks {X : Type} {step : X → Option X} {I : Skew A (runs step)
   obtain ⟨z, f, tf, hf⟩ := ticks_longEnough step (n + 1) T root more
   obtain ⟨y, g, e, eq, p⟩ := h r f hf
   exact ⟨y, g, ⟨z, f, e, tf, eq⟩, p⟩
-
-#trjitt_verify_axioms ticks
-#trjitt_verify_axioms ticks_longEnough
-#trjitt_verify_axioms live_of_ticks
 
 namespace Examples
 
@@ -438,17 +407,6 @@ theorem tooth_recovery_needs_departure :
   · intro h
     obtain ⟨_, _, _, bad, _⟩ := h () one
     exact bad
-
-#trjitt_verify_axioms addBudget
-#trjitt_verify_axioms clockTrips
-#trjitt_verify_axioms clockBounds
-#trjitt_verify_axioms skewClock_costs
-#trjitt_verify_axioms tooth_missing_advance
-#trjitt_verify_axioms clockLive
-#trjitt_verify_axioms skewClock_live
-#trjitt_verify_axioms tooth_premature_halt
-#trjitt_verify_axioms stored_tick
-#trjitt_verify_axioms tooth_recovery_needs_departure
 
 end Examples
 

@@ -55,8 +55,6 @@ theorem cow_shared_alias_preserved (h copied : RcHeap) (a rc : Nat)
   · simpa [RcHeap.allocFresh, RcHeap.getCell, lt, Array.getElem_push, Nat.lt_succ_of_lt lt] using keep
   · simp [RcHeap.getCell]
 
-#trjitt_verify_axioms cow_shared_alias_preserved
-
 private def probe (rc : Nat) (rhs : AnfRhs) : Option (RcVal × List HeapCell) :=
   let h : RcHeap := { cells := #[.live rc (.array [.scalar 4,.scalar 8])] }
   let env : RcEnv := { owned := [(0,.ptr 0)] }
@@ -82,9 +80,6 @@ theorem tooth_cow_alias_mutations :
     probe 2 testSet ≠ some (.ptr 0,[cell [4,12]]) ∧
     probe 1 testPush ≠ some (.ptr 0,[cell [4,8]]) ∧
     probe 2 testSwap ≠ some (.ptr 0,[cell [8,4]]) := by decide +kernel
-
-#trjitt_verify_axioms cow_unique_and_shared
-#trjitt_verify_axioms tooth_cow_alias_mutations
 
 /-- Specialize the shared-copy argument to an actual consuming push
     in the evaluator, with an arbitrary element, including a pointer. -/
@@ -121,9 +116,6 @@ theorem eval_shared_set (h copied : RcHeap) (a r : Nat) (old : List RcVal)
     · contradiction
     · exact acyclic (List.mem_of_getElem? hj)
 
-#trjitt_verify_axioms eval_shared_push
-#trjitt_verify_axioms eval_shared_set
-
 private def box := ObjPayload.ctor 0 [.scalar 7]
 private def repeatAndDrop (n : UInt64) : Option (HeapCell × HeapCell × HeapCell) := do
   let h : RcHeap := {cells := #[.live 1 box]}
@@ -143,9 +135,6 @@ theorem tooth_array_replicate_and_bounds :
     repeatAndDrop 3 ≠ some (.live 1 box,.free,.free) ∧
     repeatAndDrop 0 ≠ some (.live 1 box,.live 1 box,.free) ∧
     probe 1 (.arrayGet 0 (.scalar 2)) = none := by decide +kernel
-
-#trjitt_verify_axioms array_replicate_drop_witness
-#trjitt_verify_axioms tooth_array_replicate_and_bounds
 
 namespace JoinCow
 
@@ -198,10 +187,6 @@ theorem tooth_reenter :
     let j := AnfExp.jmp 7 [.scalar 0]
     original j = true ∧ original (.jp 8 [] j (.jmp 8 [])) = true := by
   decide +kernel
-
-#trjitt_verify_axioms push_unique
-#trjitt_verify_axioms preserve_snapshot
-#trjitt_verify_axioms tooth_reenter
 
 end JoinCow
 end Sinter.Perceus

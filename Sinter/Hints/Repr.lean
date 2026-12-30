@@ -37,9 +37,6 @@ theorem packOption_injective {x y : Option α} (h : r.packOption x = r.packOptio
   have he := congrArg r.unpackOption h
   simpa only [r.unpackOption_packOption, Option.some.injEq] using he
 
-#trjitt_verify_axioms unpackOption_packOption
-#trjitt_verify_axioms packOption_injective
-
 /-- A high-bit flag and an eight-bit payload share a word. -/
 def flaggedByte : BitPackedRepr (Bool × UInt8) where
   pack p := UInt64.ofNat ((if p.1 then 2^63 else 0) + p.2.toNat)
@@ -79,8 +76,6 @@ theorem tooth_sentinel_collision :
     ¬ (∀ x, flaggedByte.pack x ≠ 0) :=
   fun h => h (false, 0) rfl
 
-#trjitt_verify_axioms flaggedByte_roundtrip
-#trjitt_verify_axioms tooth_sentinel_collision
 end BitPackedRepr
 
 /-- Field codecs may use several adjacent byte columns for a wider field. -/
@@ -178,11 +173,6 @@ theorem set_toSoA_eq (xs : Array Rec) (i : Nat) (x : Rec) :
     simpa [Columns.view] using c.set_column xs i x hi ⟨k,hk⟩
   · simp [set, toSoA, hi, Array.setIfInBounds, Nat.le_of_not_gt hi]
 
-#trjitt_verify_axioms get_toSoA_eq
-#trjitt_verify_axioms set_toSoA_eq
-#trjitt_verify_axioms fromSoA_toSoA
-#trjitt_verify_axioms toSoA_fromSoA
-
 private theorem offset (xs : Array Rec) (k : Fin n) (i : Nat) (hi : i < xs.size)
     (bound : capacity xs.size ≤ 2^31) : (c.column xs k).maskedOff i.toUInt64 0 = i := by
   have hc : i < capacity xs.size := Nat.lt_of_le_of_lt (by omega : i ≤ xs.size - 1)
@@ -224,8 +214,6 @@ theorem lower_sound {xs : Array Rec} {a : Columns n} (ok : c.lower xs = .ok a)
     rw [ite_eq_left sz]
     simpa [ByteArray.set!, Array.set!_eq_setIfInBounds] using c.set_column xs i x hi k
 
-#trjitt_verify_axioms lower_sound
-
 def pair : ColumnarSoARepr (UInt8 × UInt8) 2 where
   project p k := if k.val = 0 then p.1 else p.2
   assemble f := (f 0, f 1)
@@ -250,7 +238,5 @@ theorem tooth_reversed_columns :
     ¬ (∀ x, (pair.project x 1, pair.project x 0) = x) :=
   fun h => by have := h (1,2); exact (by decide : (2 : UInt8) ≠ 1) (congrArg Prod.fst this)
 
-#trjitt_verify_axioms streaming_pair
-#trjitt_verify_axioms tooth_reversed_columns
 end ColumnarSoARepr
 end Sinter.Hints

@@ -69,8 +69,6 @@ theorem reciprocal_correct (x d m : UInt64) (k : Nat)
   apply UInt64.toNat_inj.mp
   rw [UInt64.toNat_sub_of_le _ _ (by change (x / d * d).toNat ≤ x.toNat; omega), prod, UInt64.toNat_mod, Nat.mod_eq_sub_div_mul]
 
-#trjitt_verify_axioms reciprocal_correct
-
 /-- Each step doubles the numerator, moving the quotient bit into q.
     The upper bound guarantees room for the final upward rounding. -/
 private theorem bits_bound (d : UInt64) (n : Nat) (r q : UInt64)
@@ -172,14 +170,10 @@ theorem wordReciprocal_valid (d m : UInt64) (k : Nat)
   rw [Nat.mul_add, Nat.mul_comm d.toNat m.toNat, Nat.mul_comm d.toNat (2^64)]
   omega
 
-#trjitt_verify_axioms wordReciprocal_valid
-
 theorem wordReciprocal_correct (x d m : UInt64) (k : Nat)
     (hit : wordReciprocal d k = some m) :
     magicQuot x m k = x / d ∧ x - magicQuot x m k * d = x % d :=
   reciprocal_correct x d m k (wordReciprocal_valid d m k hit)
-
-#trjitt_verify_axioms wordReciprocal_correct
 
 /-- #tooth The neighbouring low multiplier rounds an exact multiple down. -/
 theorem reciprocal_65521 :
@@ -188,8 +182,6 @@ theorem reciprocal_65521 :
     validReciprocal 65521 (m-1) 15 = false ∧
     magicQuot 65521 (m-1) 15 ≠ 1 ∧
     magicQuot 0xffffffffffffffff m 15 = 0xffffffffffffffff / 65521 := by decide +kernel
-
-#trjitt_verify_axioms reciprocal_65521
 
 theorem scalar_rc (n : UInt64) (h : RcHeap) (fuel : Nat) :
     isTaggedScalar (tagScalar n) = true ∧ h.dupVal (.scalar n) = .ok h ∧
@@ -216,10 +208,6 @@ theorem forwarded_borrow (h : RcHeap) (a dead : RcVal) (k : Nat) (body : AnfExp)
         evalRcExp k ds h' {owned := [(1,.scalar 0)], borrowed := [(0,a)]} [] body) := by
   rfl
 
-#trjitt_verify_axioms scalar_rc
-#trjitt_verify_axioms tail_holds_iff
-#trjitt_verify_axioms forwarded_borrow
-
 private def reader : AnfFunDecl :=
   { name := "read", params := [(0,.borrowed)]
     body := .letVal 1 (.projField 0 0) (.ret (.var 1)) }
@@ -238,8 +226,6 @@ theorem local_owner (n : UInt64) :
       (.drop 1 (.tailCall 0 [.var 0])) = .error (.useAfterFree 0) := by
   constructor <;> rfl
 
-#trjitt_verify_axioms local_owner
-
 private def withUpdate (op : AnfRhs) : AnfExp :=
   .letVal 2 op (.letVal 3 (.directCall 0 [.var 1]) (.ret (.var 3)))
 
@@ -257,8 +243,6 @@ theorem slot_lifetime :
       {cells := #[.live 1 (.array [.ptr 1]),.live 1 (.ctor 0 [.scalar 42])]} =
       .ok (.scalar 42, {cells := #[.free,.free], freeCount := 2, reuseHits := 1}) :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms slot_lifetime
 
 /-- Every admitted parameter is justified by all entrance and loop
     edges with the final facts in scope. No monotonicity assumption on
@@ -296,8 +280,6 @@ theorem all_join_edges (ps : List AnfVar) (entries : List (List Bool))
   | none => simp [h] at both
   | some b => simpa [h] using both.2
 
-#trjitt_verify_axioms all_join_edges
-
 private def scalarFn : AnfFunDecl :=
   {name := "zero", params := [], body := .ret (.scalar 0), layout := {scalarResult := true}}
 
@@ -312,8 +294,6 @@ theorem join_witness :
     joinScalars [scalarFn] [0] 9 [1,2] good (.ret (.scalar 0)) = [] ∧
     joinScalars [scalarFn] [0] 9 [1,2] (.ret (.scalar 0))
       (.ifScalar (.var 0) start (.jmp 9 [.var 4,.scalar 0])) = [2] := by decide +kernel
-
-#trjitt_verify_axioms join_witness
 
 private def result (m : SinterModule) (xs : List UInt64) : Option UInt64 := do
   let .returned x _ _ ← evalModule 160 m xs #[] | none
@@ -337,8 +317,6 @@ theorem counted_loop :
     checkModuleWf m = true ∧ checkObserveBounded m.funcs[0]! = true ∧
     hasCall m.funcs[0]! = false ∧ result m [tagScalar 3,tagScalar 42] = some (tagScalar 42) :=
   by decide +kernel
-
-#trjitt_verify_axioms counted_loop
 
 /-- Exercise encode, decode and execution of the actual emitted operations. -/
 private def divResult (op : AnfPrimOp) (x d : UInt64) : Option UInt64 := do
@@ -364,8 +342,6 @@ theorem divider_slots :
     divResult .mod 0x8000000000000005 0x8000000000000000 = some 5 ∧
     divResult .mod 7 0 = some 7 ∧ divResult .div 7 0 = some 0 := by decide +kernel
 
-#trjitt_verify_axioms divider_slots
-
 private def arrayResult (index : UInt64) (fallback : Option UInt64) : Option UInt64 := do
   let f := lowerAnfDecl (Array.replicate 14 default) {
     name := "read", params := [(0,.borrowed),(1,.borrowed)]
@@ -388,8 +364,6 @@ theorem bounds_witness :
     arrayResult 0 (some 7) = some (tagScalar 42) ∧
     arrayResult 1 (some 7) = some (tagScalar 7) ∧
     arrayResult 1 none = some 0 := by decide +kernel
-
-#trjitt_verify_axioms bounds_witness
 
 private def scalarCaller : AnfFunDecl := {
   name := "caller", params := [(0,.owned)], layout := {scalarParams := [0], scalarResult := true}
@@ -416,8 +390,6 @@ theorem signature_chain :
       (·.contains runtimeDropIdx) = true := by
   exact ⟨rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms signature_chain
-
 private def comparison (op : AnfPrimOp) (keep : Bool) : Option Bool := do
   let f := lowerAnfDecl (Array.replicate 7 default) {
     name := "branch", params := [(0,.owned)], layout := {wide := [0]}
@@ -438,8 +410,6 @@ theorem comparison_slots :
     comparison .eq false = some false ∧ comparison .lt false = some false ∧
     comparison .le false = some false ∧ comparison .le true = some true := by decide +kernel
 
-#trjitt_verify_axioms comparison_slots
-
 /-- Whenever `canBorrowSlot` approves borrowing an array element `x` from `arr`,
     the owner `arr` is guaranteed free/live at entry of `e` (preventing early drop
     before the borrowed use). -/
@@ -459,8 +429,6 @@ theorem canBorrowSlot_owner_live (ds : List AnfFunDecl) (arr x : AnfVar) (e : An
   | .ret _ | .dup _ _ | .drop _ _ | .dropReuse _ _ | .reset _ _ _ _ _
   | .cases _ _ _ | .ifScalar _ _ _ | .jp _ _ _ _ | .jmp _ _ | .tailCall _ _ =>
     simp [canBorrowSlot] at h
-
-#trjitt_verify_axioms canBorrowSlot_owner_live
 
 private def consumer : AnfFunDecl :=
   { name := "consumeArr", params := [(0,.owned)]
@@ -493,8 +461,6 @@ theorem tooth_borrow_and_shadow_safety :
     run shadowRead hOne = .ok (.scalar 55, {cells := #[.free], freeCount := 1}) := by
   refine ⟨rfl, rfl, rfl, rfl⟩
 
-#trjitt_verify_axioms tooth_borrow_and_shadow_safety
-
 /-- #tooth. Under linear (`eraseScalarRc = false`) elaboration, passing an owned
     known-scalar variable to both `.owned` and `.borrowed` tailCall parameters
     demotes cleanly with matching post-call drop instead of leaking an unmatched `dup`. -/
@@ -507,7 +473,5 @@ theorem tooth_tailCall_linear_no_unmatched_dup :
     (match compiled.body with
      | .dup 0 (.letVal _ (.directCall 0 [.var 0, .var 0]) (.drop 0 (.ret (.var _)))) => true
      | _ => false) = true := rfl
-
-#trjitt_verify_axioms tooth_tailCall_linear_no_unmatched_dup
 
 end Sinter.Perceus.AnfLoopChecks

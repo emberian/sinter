@@ -163,10 +163,6 @@ theorem check_valRel (p : ScratchPhase) (fn : String) (x : AnfVar) (depth : Nat)
   split at ok <;> try contradiction
   exact keep p depth rel (by assumption)
 
-#trjitt_verify_axioms clear_metadata
-#trjitt_verify_axioms cleared_free
-#trjitt_verify_axioms check_valRel
-
 def examplePhase : ScratchPhase :=
   { base := 3, seg := Segment.empty.setAllocated 0 (by decide) true
     backing := { cells := #[
@@ -191,8 +187,6 @@ theorem tooth_scratch :
     examplePhase.clear.heap.getCell 3 = .free := by
   exact ⟨rfl,rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms copied_out
-#trjitt_verify_axioms tooth_scratch
 end ScratchPhase
 
 /-- Zero RC transfers ownership to tracing. An immortal must also be
@@ -223,9 +217,6 @@ theorem tooth_unpinned :
     checkImmortal "rom" (pinned false) 0 = .error ⟨"rom",.slot 0,.unpinned 0⟩ ∧
     (sweepSegmentBitwise (pinned false).seg).isAllocated 0 = false :=
   ⟨rfl,rfl,rfl⟩
-
-#trjitt_verify_axioms immortal_sound
-#trjitt_verify_axioms tooth_unpinned
 
 /-! ## Allocation and fully in-place updates
 
@@ -302,9 +293,6 @@ theorem reuse_sound {fn : String} {s t : Facts} {r k : Nat}
   cases size
   simp [RcHeap.reuseOrAllocCtor, live, RcHeap.setCell]
   split <;> simp
-
-#trjitt_verify_axioms takeHole_size
-#trjitt_verify_axioms reuse_sound
 
 def bindRhs (fn : String) (s : Facts) (dst : AnfVar) (rhs : AnfRhs) :
     Except PerfViolation Facts :=
@@ -400,7 +388,6 @@ theorem entry_reset {d : AnfFunDecl} {c : EntryOwnership} {x k : Nat}
     exact ⟨a,rfl,by simp [RcHeap.getCell,RcHeap.setCell,bound],by simp [RcHeap.setCell,bound]⟩
   · simp [sz] at run
 
-#trjitt_verify_axioms entry_reset
 end Allocation
 
 def checkZeroAllocContract (d : AnfFunDecl) (c : EntryOwnership := unrestricted) :=
@@ -469,10 +456,6 @@ theorem tooth_discarded :
     checkFbipContract d checkedInput = .error ⟨"update",.anf 1,.unusedToken⟩ :=
   ⟨rfl,rfl⟩
 
-#trjitt_verify_axioms tooth_discarded
-#trjitt_verify_axioms in_place
-#trjitt_verify_axioms tooth_shared
-#trjitt_verify_axioms tooth_fresh
 end Allocation
 
 /-! ## Cold call edges and physical spill budgets -/
@@ -610,9 +593,6 @@ def allocateChecked (fn : SinterFunc) (cold : ColdBlockSet) (gprs simds k : Nat)
   checkMaxSpillsContract fn k result.allocation
   return result
 
-#trjitt_verify_axioms Cold.swap_distinct
-#trjitt_verify_axioms checkMaxSpills_sound
-
 namespace Cold
 
 def guarded : SinterFunc :=
@@ -669,9 +649,5 @@ theorem tooth_cold_prefer_protects_hotAcross :
     let p : AllocPlan := { locs := #[.physGpr 1, .physGpr 0], numPhysUsed := 2, numSpills := 0, liveAtObs := [] }
     prefer [0] [0] [1] p 0 = p := rfl
 
-#trjitt_verify_axioms tooth_cold_prefer_protects_hotAcross
-#trjitt_verify_axioms tooth_spill128
-#trjitt_verify_axioms cold_changes_placement
-#trjitt_verify_axioms tooth_spill
 end Cold
 end Sinter.Hints

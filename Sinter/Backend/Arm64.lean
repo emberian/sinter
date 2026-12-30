@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
+import Sinter.Backend.HeapCall
+import Sinter.Backend.RuntimeTemplate
 import Sinter.Perceus.HeapProgram
 import Sinter.Isa.FloatSimd
-import Arm.Exec
 
 /-!
 # Single-pass AArch64 Native Emitter & `LNSym` (`Arm`) Step Proofs (`Sinter.Backend.Arm64`)
@@ -20,7 +21,7 @@ Compiles `SinterModule` directly to standalone AAPCS64 / Apple Darwin ARM64 mach
    Emits `and x13, x13, x14; ldr/str ..., [x15, x13]` — zero conditional bounds branch.
 3. **Pure-Kernel `LNSym` (`Arm.Decode.decode_raw_inst` & `Arm.Exec.stepi`) Theorems**:
    Proved directly against upstream `Arm.Exec`. Each public proof is audited by
-   `#trjitt_verify_axioms`.
+   `sinter-check-env`.
 -/
 
 set_option autoImplicit false
@@ -72,8 +73,6 @@ theorem physGprOf_ne_x18 (idx : UInt8) : physGprOf idx ≠ 18 := by
     rw [UInt8.toNat_add, show (20 : UInt8).toNat = 20 from rfl, show (18 : UInt8).toNat = 18 from rfl,
         Nat.mod_eq_of_lt (by omega)] at hn
     omega
-
-#trjitt_verify_axioms physGprOf_ne_x18
 
 /-- Incoming AAPCS64 scalar argument registers `a0..a6` (`x0` is `arenas`, `x1..x7` hold up to 7 C-ABI args!). -/
 def abiArgReg (i : Nat) : AReg := (1 + (i % 7)).toUInt8
@@ -219,6 +218,10 @@ def encCset64 (rd : AReg) (cc : CmpCond) : UInt32 :=
 
 def encCsel64 (rd rn rm : AReg) (condCode : UInt32) : UInt32 :=
   (0x9A800000 : UInt32) ||| (rField rm <<< 16) ||| ((condCode &&& 15) <<< 12) ||| (rField rn <<< 5) ||| rField rd
+
+def encFcsel (double : Bool) (rd rn rm : AReg) (cc : UInt32) : UInt32 :=
+  (if double then 0x1E600C00 else 0x1E200C00 : UInt32) ||| (rField rm <<< 16) |||
+    ((cc &&& 15) <<< 12) ||| (rField rn <<< 5) ||| rField rd
 
 /-- Unconditional branch `B imm26`, call `BL imm26`, `CBZ Xt, imm19`, `RET`, `BRK #1`. -/
 def encB (byteDisp : Int) : UInt32 :=
@@ -371,8 +374,7 @@ private def emitCallerSavesForCall (live : Array (List VReg)) (plan : AllocPlan)
   match live[tokOut.toNat]? with
   | none => emitCallerSaves plan
   | some liveAcross =>
-    emitCallerSavesList (((List.range 12).map Nat.toUInt8).filter fun p =>
-      liveAcross.any fun r => plan.locOf r == .physGpr p)
+    emitCallerSavesList (liveColors plan liveAcross .physGpr ((List.range 12).map Nat.toUInt8))
 
 /-- Save and restore 128-bit NEON registers (`v0..v7, v16..v23` are caller-saved in AAPCS64)
     in 16-byte-aligned chunks (`0` bytes when empty). -/
@@ -392,8 +394,7 @@ def emitCallerSimdSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (to
   let bank := (List.range 16).map Nat.toUInt8
   let regs := match live[tokOut.toNat]? with
     | none => bank.filter fun p => plan.locs.contains (.physSimd p)
-    | some liveAcross => bank.filter fun p =>
-      liveAcross.any fun r => plan.locOf r == .physSimd p
+    | some liveAcross => liveColors plan liveAcross .physSimd bank
   emitCallerSimdSavesList regs
 
 /-- X1..X7 are allocation indices 0..6. Schedule the GPR copies against
@@ -987,7 +988,11 @@ def emitBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : Alloc
     some (lhs ++ rhs ++ Encoding.word (encCmpReg (!is32) rn rm) ++ Encoding.word (encCset64 rd cc) ++ wb)
   | .select ty dst cond vt vf =>
     some <|
-    if ty == .f32 || ty == .f64 || ty == .v128 then
+    if ty == .f32 || ty == .f64 then
+      loadSimdInto plan vf v28 ++ loadSimdInto plan vt v29 ++ loadVRegInto plan cond x15 ++
+      Encoding.word (encCmpReg true x15 xsp) ++
+      Encoding.word (encFcsel (ty == .f64) v28 v29 v28 1) ++ storeSimdFrom plan v28 dst
+    else if ty == .v128 then
       loadSimdInto plan vf v28 ++
       loadSimdInto plan vt v29 ++
       loadVRegInto plan cond x15 ++
@@ -1218,14 +1223,31 @@ def heapPrologue (fn : SinterFunc) (plan : AllocPlan) :=
   heapEntryFor fn.arity ++ if (flow fn plan true).delayed.isSome then Encoding.nil
     else frameSetup fn plan true ++ incoming fn plan true
 
-private def heapMov (store : Bool) (reg index : AReg) (disp : UInt32) : Encoding :=
-  if disp == 0 then
-    Encoding.word (if store then encStrReg .w64 reg heapBase index
-            else encLdrReg .w64 true reg heapBase index)
-  else
+private def heapMov (w : MemWidth) (store zext : Bool) (reg index : AReg) (disp : UInt32) : Encoding :=
+  let indexed := fun i => Encoding.word (if store then encStrReg w reg heapBase i
+                                        else encLdrReg w zext reg heapBase i)
+  if disp == 0 then indexed index
+  else if w == .w64 && disp % 8 == 0 then
     Encoding.word (encAddReg true x13 heapBase index) ++
     Encoding.word (if store then encStr64UOff reg x13 disp.toNat
-            else encLdr64UOff reg x13 disp.toNat)
+                   else encLdr64UOff reg x13 disp.toNat)
+  else
+    -- ADD immediate has twelve bits. Never truncate a large byte offset.
+    let adjust := if disp < 4096 then Encoding.word (encAddSubImm true false x13 index disp)
+      else encMovImm64 x14 disp.toUInt64 ++ Encoding.word (encAddReg true x13 index x14)
+    adjust ++ indexed x13
+
+-- TST, CMP and CBZ all branch to the result move. The count is the
+-- low word. CMN detects overflow before any write to the full header.
+def retainWord (plan : AllocPlan) (arg dst : VReg) : Encoding :=
+  let (pre,x) := gprInput plan arg x13
+  pre ++ Encoding.word ((0xF240001F : UInt32) ||| (rField x <<< 5)) ++
+    Encoding.word 0x54000141 ++
+    Encoding.word (encAddSubImm true true xsp x 128 ||| 0x20000000) ++
+    Encoding.word 0x54000103 ++ heapMov .w64 false true x14 x 0 ++
+    Encoding.word 0x340000CE ++ Encoding.word 0x310005DF ++ Encoding.word 0x54000041 ++
+    Encoding.word encBrk ++ Encoding.word (encAddSubImm true false x14 x14 1) ++
+    heapMov .w64 true false x14 x 0 ++ storeFromIntoVReg plan x dst
 
 def heapBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
@@ -1233,25 +1255,38 @@ def heapBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : Alloc
   match sl with
   | .call retTy dst tokOut calleeId aOff aCnt _ =>
     emitCall? true live fn plan offs pc retTy dst tokOut calleeId aOff aCnt
-  | .sliceLoad .w64 true dst vid idx _ disp =>
-    if !Perceus.heapWord vid disp then masked () else
+  | .sliceLoad w zext dst vid idx _ disp =>
+    if !Perceus.directAccess w vid disp then masked () else
     let (pre, ri) := gprInput plan idx x13
     let (rd, wb) := gprOutput plan dst
-    some (pre ++ heapMov false rd ri disp ++ wb)
-  | .sliceStore .w64 _ vid idx val _ disp =>
-    if !Perceus.heapWord vid disp then masked () else
+    some (pre ++ heapMov w false zext rd ri disp ++ wb)
+  | .sliceStore w _ vid idx val _ disp =>
+    if !Perceus.directAccess w vid disp then masked () else
     let (pre, ri) := gprInput plan idx x13
     let (src, rs) := gprInput plan val x0
-    some (pre ++ src ++ heapMov true rs ri disp)
+    some (pre ++ src ++ heapMov w true false rs ri disp)
+  | .atomicCas64 .. | .atomicRmw64 .. =>
+    -- STXR uses w16 for its status, so restore the private base on exit.
+    (masked ()).map (· ++ Encoding.word (encLdr64UOff heapBase x19 0))
   | _ => masked ()
 
 def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   heapBodySlotWith? (callLiveTable fn) fn plan offs pc sl
 
-def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
-  let normal := if heap then heapBodySlotWith? live fn plan offs else emitBodySlotWith? live fn plan offs
+  let normal := if heap then fun pc sl =>
+      let fallback := fun _ : Unit => heapBodySlotWith? live fn plan offs pc sl
+      match sl with
+      | .call .i64 dst _ id off 1 _ =>
+        if image.any (isRetain · id) then
+          match fn.getArgs off 1 with
+          | some [arg] => some (retainWord plan arg dst)
+          | _ => none
+        else fallback ()
+      | _ => fallback ()
+    else emitBodySlotWith? live fn plan offs
   if fn.blocks.size == 1 then normal else
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
@@ -1262,8 +1297,14 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
       | .omit => some Encoding.nil
       | .result => some (encMovImm64 x0 n)
       | _ => normal (pc + setup.length) sl
-    | .cmp _ is32 d a b =>
+    | .cmp cc is32 d a b =>
       match info.atReg d with
+      | .omit => some Encoding.nil
+      | .immediate n =>
+        let (pre,x) := gprInput plan a x13
+        let (dst,wb) := gprOutput plan d
+        some (pre ++ Encoding.word (encAddSubImm (!is32) true xsp x n.toUInt32 ||| 0x20000000) ++
+          Encoding.word (encCset64 dst cc) ++ wb)
       | .flags _ imm =>
         let (pre, lhs) := gprInput plan a x13
         match imm with
@@ -1275,7 +1316,13 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
           some (pre ++ rhs ++ Encoding.word (encCmpReg (!is32) lhs r))
       | _ => normal (pc + setup.length) sl
     | .aluImm .and64 d a 1 =>
-      if info.atReg d == .flags .ne none then
+      if let .oddOrBelow n := info.atReg d then
+        let (pre,x) := gprInput plan a x13
+        -- TST x,#1 then CCMP x,x14,#0,EQ makes LO true for odd words.
+        some (pre ++ encMovImm64 x14 n ++
+          Encoding.word ((0xF240001F : UInt32) ||| (rField x <<< 5)) ++
+          Encoding.word ((0xFA4E0000 : UInt32) ||| (rField x <<< 5)))
+      else if info.atReg d == .flags .ne none then
         let (pre,r) := gprInput plan a x13
         some (pre ++ Encoding.word ((0xF240001F : UInt32) ||| (rField r <<< 5)))
       else
@@ -1284,6 +1331,12 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
         some (pre ++ Encoding.word ((0x92400000 : UInt32) ||| (rField r <<< 5) ||| rField dst) ++ wb)
     | .aluImm op d a n =>
       match info.atReg d with
+      | .tag =>
+        let (pre,r) := gprInput plan a x13
+        let (dst,wb) := gprOutput plan d
+        some (pre ++ Encoding.word ((0xD37FF800 : UInt32) ||| (rField r <<< 5) ||| rField dst) ++
+          Encoding.word ((0xB2400000 : UInt32) ||| (rField dst <<< 5) ||| rField dst) ++ wb)
+      | .copy => some (copyGpr plan plan a d)
       | .omit | .flags .. => some Encoding.nil
       | _ => match plan.locOf a, plan.locOf d with
         | .physGpr ra, .physGpr rd =>
@@ -1305,7 +1358,21 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
             else normal (pc + setup.length) sl
           | _ => normal (pc + setup.length) sl
         | _, _ => normal (pc + setup.length) sl
+    | .select .i64 d _ a b =>
+      match info.atReg d with
+      | .selectFlags cc =>
+        let (yes,x) := gprInput plan a x13
+        let (no,y) := gprInput plan b x14
+        let (dst,wb) := gprOutput plan d
+        some (yes ++ no ++ Encoding.word (encCsel64 dst x y (armCondCode cc)) ++ wb)
+      | _ => normal (pc + setup.length) sl
     | .alu op d a b =>
+      if op == .or64 && info.atReg d == .flags .ult none then some Encoding.nil
+      else if op == .and64 && info.atReg d == .flags .ne none then
+        let (lhs,x) := gprInput plan a x13
+        let (rhs,y) := gprInput plan b x14
+        some (lhs ++ rhs ++ Encoding.word (encAndReg true xsp x y ||| 0x60000000))
+      else
       match plan.locOf a, plan.locOf b, plan.locOf d with
       | .physGpr ra, .physGpr rb, .physGpr rd =>
         let bin := fun (enc : Bool → AReg → AReg → AReg → UInt32) =>
@@ -1321,11 +1388,9 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes
 
-
-
 def bodyTemplate (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
-  bodyWithFrame heap live fn plan offs info (frameSetup fn plan heap)
+  bodyWithFrame heap none live fn plan offs info (frameSetup fn plan heap)
 
 private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : PreparedFunc :=
   let plan := TreeScan.allocateWith fn d.flow d.points 16 16 [12,13,14,15]
@@ -1343,19 +1408,24 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
 
 /-- Emit each block once, then resolve the fixed-width fields. Internal
 heap calls enter after the public bridge. Observations use absolute PCs. -/
-private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc) :
-    Option (ByteArray × Arm64ModWitness) := do
+private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
+    (seed : NativeImage Arm64FuncWitness)
+    (plans : Array PreparedFunc := #[]) (callees : SinterModule := m) : Option (NativeImage Arm64FuncWitness) := do
   let nf := m.funcs.size
-  let mut cursor : Nat := 0
+  let start := seed.funcs.size
+  guard (decoded.size + start == nf)
+  let mut cursor := seed.buf.size
   let mut revChunks : List (List UInt8) := []
   let mut fixes : Array Fixup := #[]
-  let mut obs : Array ObserveEntry := #[]
-  let mut funcs : Array Arm64FuncWitness := Array.emptyWithCapacity nf
-  let mut targets := Array.emptyWithCapacity nf
-  let mut blocks := Array.emptyWithCapacity nf
-  for fi in List.range nf do
+  let mut obs := seed.buf.obs
+  let mut funcs := seed.funcs
+  let mut targets := seed.targets
+  let mut blocks := seed.blocks
+  for fi in [start:nf] do
     let fn ← m.funcs[fi]?
-    let p := prepare fn (← decoded[fi]?) heap
+    let p ← match plans[fi-start]? with
+      | some ready => pure ready
+      | none => do pure (prepare fn (← decoded[fi-start]?) heap)
     guard (entryValid p.plan (entryFormals fn))
     let entry := cursor
     if heap then
@@ -1366,7 +1436,7 @@ private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array Decode
       let (c1, r1, f1) := CodeBuf.appendChunk p.setup cursor revChunks fixes
       let (c2, r2, f2) := CodeBuf.appendChunk (incoming fn p.plan heap p.usesTable p.hasCalls) c1 r1 f1
       cursor := c2; revChunks := r2; fixes := f2
-    let body := bodyWithFrame heap p.callLiveByTok fn p.plan #[] p.info p.setup
+    let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
     let mut points := p.plan.liveAtObs
     let mut offsets := Array.emptyWithCapacity p.blocks.size
     for bi in List.range p.blocks.size do
@@ -1394,9 +1464,35 @@ private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array Decode
     guard (cursor - entry ≤ 134217728)
     funcs := funcs.push ⟨p.plan, entry, offsets⟩
     blocks := blocks.push offsets
-  let buf : CodeBuf := { bytes := ByteArray.mk ⟨revChunks.reverse.flatten⟩, fixups := fixes, obs := obs }
-  let out ← buf.resolve targets blocks
-  return (out.bytes, ⟨funcs, out.obs⟩)
+  let suffix := ByteArray.mk ⟨revChunks.reverse.flatten⟩
+  return ⟨⟨seed.buf.bytes ++ suffix, fixes, obs⟩,funcs,targets,blocks⟩
+
+private def finishImage (img : NativeImage Arm64FuncWitness) : Option (ByteArray × Arm64ModWitness) := do
+  let out ← img.buf.resolve img.targets img.blocks
+  return (out.bytes, ⟨img.funcs,out.obs⟩)
+
+private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc) :
+    Option (ByteArray × Arm64ModWitness) := do
+  finishImage (← emitImage heap m decoded {})
+
+def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
+    Option (RuntimeTemplate Arm64FuncWitness) := do
+  -- A template contains one function, but its calls still use unpruned
+  -- runtime ordinals. Inspect that image for the same retain inlining
+  -- decision that fresh emission makes after relocation.
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {}
+    (callees := { funcs := Runtime.runtimeFuncs, entryFunc := 0 })).template
+
+/-- Prepare user functions lazily for this ISA. Even an unchanged job
+    lays out every user block and resolves the complete call graph. -/
+def prepareSpliced (src : SinterModule ⊕ Perceus.HeapProgram) (users : Array DecodedFunc) :
+    NativeImage Arm64FuncWitness → Option (ByteArray × Arm64ModWitness) :=
+  let m := src.elim id (·.ir)
+  let plans := Thunk.mk fun _ =>
+    users.mapIdx fun i d => prepare m.funcs[m.funcs.size - users.size + i]! d src.isRight
+  fun seed => do
+    guard (users.size + seed.funcs.size == m.funcs.size)
+    finishImage (← emitImage src.isRight m users seed (plans := plans.get))
 
 /-- A shared decode must come from this exact input. Heap addressing is
 available only through the lowering pipeline's provenance witness. -/
@@ -1428,8 +1524,6 @@ theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
   simp only [emitModuleArm64, emitModuleArm64OfWf, wf, ↓reduceDIte, emitSupported]
   exact (Option.some_get supported).symm
 
-#trjitt_verify_axioms emitSupported_eq
-
 def emitHeapArm64 (p : Perceus.HeapProgram) : Option (ByteArray × Arm64ModWitness) :=
   if checkModuleWf p.ir then emitWith true p.ir else none
 
@@ -1449,8 +1543,6 @@ theorem call_register_shuffle_and_field_offset :
       Encoding.word 0x9100A06D ++ Encoding.word (encLdr64UOff x14 x19 8) ++
       Encoding.word (encAndReg true x13 x13 x14) ++ Encoding.word (encLdr64UOff x15 x19 0)).view := by decide +kernel
 
-#trjitt_verify_axioms call_register_shuffle_and_field_offset
-
 /-- When call-crossing values fit in callee-saved GPRs (`12..15` = `x20..x23`) and leaf values
     use caller-saved GPRs (`0..11`), per-call-site volatile saves shrink to `0` STP/LDPs. -/
 theorem call_crossing_zero_caller_saves_arm64 :
@@ -1464,164 +1556,5 @@ theorem frameBytes_mod16 (numSpills numSpill128 : UInt16) :
   unfold frameBytes
   simp only [beq_iff_eq]
   split <;> omega
-
-#trjitt_verify_axioms call_crossing_zero_caller_saves_arm64
-#trjitt_verify_axioms frameBytes_mod16
-
-/-! ## 5. Authoritative `LNSym` (`Arm.Decode.decode_raw_inst` & `Arm.Exec.stepi`) Certification -/
-
-/-- `LNSym` decoder certification for our spatial-SFI `AND X13, X13, X14` mask word, `ADD X0, X13, X14`,
-    `SUB X0, X13, X14`, and `RET` (`0xD65F03C0`). -/
-theorem decode_arm64_and64_x13_x14 :
-    decode_raw_inst (encAndReg true x13 x13 x14).toBitVec =
-      some (.DPR (.Logical_shifted_reg
-        { sf := 1#1, opc := 0b00#2, shift := 0b00#2, N := 0#1,
-          Rm := 14#5, imm6 := 0#6, Rn := 13#5, Rd := 13#5 })) := by
-  decide +kernel
-
-theorem decode_arm64_add64_x0_x13_x14 :
-    decode_raw_inst (encAddReg true x0 x13 x14).toBitVec =
-      some (.DPR (.Add_sub_shifted_reg
-        { sf := 1#1, op := 0#1, S := 0#1, shift := 0b00#2,
-          Rm := 14#5, imm6 := 0#6, Rn := 13#5, Rd := 0#5 })) := by
-  decide +kernel
-
-theorem decode_arm64_sub64_x0_x13_x14 :
-    decode_raw_inst (encSubReg true x0 x13 x14).toBitVec =
-      some (.DPR (.Add_sub_shifted_reg
-        { sf := 1#1, op := 1#1, S := 0#1, shift := 0b00#2,
-          Rm := 14#5, imm6 := 0#6, Rn := 13#5, Rd := 0#5 })) := by
-  decide +kernel
-
-theorem decode_arm64_ret :
-    decode_raw_inst encRet.toBitVec =
-      some (.BR (.Uncond_branch_reg
-        { opc := 0b0010#4, op2 := 0b11111#5, op3 := 0b000000#6, Rn := 30#5, op4 := 0b00000#5 })) := by
-  decide +kernel
-
-#trjitt_verify_axioms decode_arm64_and64_x13_x14
-#trjitt_verify_axioms decode_arm64_add64_x0_x13_x14
-#trjitt_verify_axioms decode_arm64_sub64_x0_x13_x14
-#trjitt_verify_axioms decode_arm64_ret
-
-/-- Full `LNSym` `Arm.Exec.stepi` execution theorem for our branchless spatial-SFI `AND X13, X13, X14`
-    mask instruction: in ANY error-free `ArmState` `s` where `fetch_inst (read_pc s) s` holds
-    `(encAndReg true x13 x13 x14).toBitVec`, `stepi s` advances `PC` by 4 bytes, updates `X13` to
-    `read_gpr 64 13#5 s &&& read_gpr 64 14#5 s`, leaves `read_err = .None`, preserves `X18` (Apple Darwin!),
-    `X19` (`arenas`), `X29` (`fp`), `X30` (`lr`), `SP` (`31#5`), and leaves memory `s.mem` untouched! -/
-theorem step_arm64_and64_x13_x14 (s : ArmState)
-    (herr : read_err s = StateError.None)
-    (hfetch : fetch_inst (read_pc s) s = some (encAndReg true x13 x13 x14).toBitVec) :
-    let s' := stepi s
-    read_err s' = StateError.None ∧
-    read_pc s' = read_pc s + 4#64 ∧
-    r (StateField.GPR 13#5) s' = (r (StateField.GPR 13#5) s &&& r (StateField.GPR 14#5) s) ∧
-    r (StateField.GPR 18#5) s' = r (StateField.GPR 18#5) s ∧
-    r (StateField.GPR 19#5) s' = r (StateField.GPR 19#5) s ∧
-    r (StateField.GPR 29#5) s' = r (StateField.GPR 29#5) s ∧
-    r (StateField.GPR 30#5) s' = r (StateField.GPR 30#5) s ∧
-    r (StateField.GPR 31#5) s' = r (StateField.GPR 31#5) s ∧
-    s'.mem = s.mem := by
-  unfold stepi
-  dsimp only
-  rw [herr]
-  dsimp only
-  rw [hfetch]
-  dsimp only
-  rw [decode_arm64_and64_x13_x14]
-  dsimp only
-  unfold exec_inst DPR.exec_logical_shifted_reg
-  dsimp only
-  simp [state_simp_rules, minimal_theory, bitvec_rules]
-  exact herr
-
-#trjitt_verify_axioms step_arm64_and64_x13_x14
-
-/-! ## 6. Large stack frames
-
-The pinned Arm.Decode.DataProcRegInst lacks the extended-register class.
-Keep the missing case separate and explicit. Only decode 64-bit ADD/SUB with
-S=0, option=011 (UXTX), imm3=000, using Arm's bit matcher and ArmState. -/
-
-structure AddSubUXTX where
-  op : BitVec 1
-  Rm : BitVec 5
-  Rn : BitVec 5
-  Rd : BitVec 5
-  deriving DecidableEq
-
-open BitVec in
-def decodeAddSubUXTX (word : BitVec 32) : Option AddSubUXTX :=
-  match_bv word with
-  | [1, op:1, 0, 01011001, Rm:5, 011000, Rn:5, Rd:5] => some { op, Rm, Rn, Rd }
-  | _ => none
-
-def AddSubUXTX.exec (i : AddSubUXTX) (s : ArmState) : ArmState :=
-  let a := read_gpr 64 i.Rn s
-  let b := read_gpr_zr 64 i.Rm s
-  write_gpr 64 i.Rd (if i.op = 1#1 then a - b else a + b) (write_pc (read_pc s + 4#64) s)
-
-private def frameWord (bs : Encoding) (off : Nat) : BitVec 32 :=
-  (Trjitt.FastByteSlab.baReadU32LE (bs.write (CodeBuf.empty 0)).bytes off).toBitVec
-
-theorem large_frame_adjustments (fb : Nat) (h : 4096 ≤ fb) :
-    emitSubSp fb = encMovImm64 x13 fb.toUInt64 ++ Encoding.word 0xCB2D63FF ∧
-    emitAddSp fb = encMovImm64 x13 fb.toUInt64 ++ Encoding.word 0x8B2D63FF := by
-  simp only [emitSubSp, emitAddSp, ite_eq_right (show ¬ fb ≤ 4080 by omega)]
-  exact ⟨rfl, rfl⟩
-
-theorem decode_arm64_sub_sp_ext :
-    (emitSubSp 4096).view = (Encoding.word 0xD282000D ++ Encoding.word 0xCB2D63FF).view ∧
-    decodeAddSubUXTX (frameWord (emitSubSp 4096) 4) = some ⟨1#1, 13#5, 31#5, 31#5⟩ :=
-  ⟨rfl, by decide +kernel⟩
-
-theorem decode_arm64_add_sp_ext :
-    (emitAddSp 4096).view = (Encoding.word 0xD282000D ++ Encoding.word 0x8B2D63FF).view ∧
-    decodeAddSubUXTX (frameWord (emitAddSp 4096) 4) = some ⟨0#1, 13#5, 31#5, 31#5⟩ :=
-  ⟨rfl, by decide +kernel⟩
-
-/-- Record the precise boundary of the upstream decoder for both emitted words. -/
-theorem arm_decode_sp_ext_unsupported :
-    decode_raw_inst (frameWord (emitSubSp 4096) 4) = none ∧
-    decode_raw_inst (frameWord (emitAddSp 4096) 4) = none := by decide +kernel
-
-/-- Interpret MOVZ with Arm.Exec and the following UXTX word with the decoder above. -/
-private def adjustedSp (bs : Encoding) (s : ArmState) : Option (BitVec 64) := do
-  let mov ← decode_raw_inst (frameWord bs 0)
-  let adj ← decodeAddSubUXTX (frameWord bs 4)
-  return read_gpr 64 31#5 (adj.exec (exec_inst mov s))
-
-theorem step_arm64_large_frame (s : ArmState) :
-    adjustedSp (emitSubSp 4096) s = some (read_gpr 64 31#5 s - 4096#64) ∧
-    adjustedSp (emitAddSp 4096) s = some (read_gpr 64 31#5 s + 4096#64) := by
-  have mov : decode_raw_inst 0xD282000D#32 =
-      some (.DPI (.Move_wide_imm { sf := 1#1, opc := 0b10#2, hw := 0#2,
-                                   imm16 := 4096#16, Rd := 13#5 })) := by decide +kernel
-  unfold adjustedSp
-  rw [decode_arm64_sub_sp_ext.2, decode_arm64_add_sp_ext.2,
-      show frameWord (emitSubSp 4096) 0 = 0xD282000D#32 from rfl,
-      show frameWord (emitAddSp 4096) 0 = 0xD282000D#32 from rfl, mov]
-  simp [AddSubUXTX.exec, exec_inst, DPI.exec_move_wide_imm, state_simp_rules,
-    minimal_theory, bitvec_rules]
-  <;> rfl
-
-/-- Probe 3. The old SUB decodes as shifted-register, reads XZR and discards
-    its result. The only state change is advancing the program counter. -/
-theorem tooth_shifted_reg_31_is_xzr_not_sp (s : ArmState) :
-    let old := (encSubReg true xsp xsp x13).toBitVec
-    decodeAddSubUXTX old = none ∧
-    decode_raw_inst old = some (.DPR (.Add_sub_shifted_reg
-      { sf := 1#1, op := 1#1, S := 0#1, shift := 0#2,
-        Rm := 13#5, imm6 := 0#6, Rn := 31#5, Rd := 31#5 })) ∧
-    (decode_raw_inst old).map (fun i => exec_inst i s) = some (write_pc (read_pc s + 4#64) s) := by
-  dsimp only
-  exact ⟨by decide +kernel, by decide +kernel, rfl⟩
-
-#trjitt_verify_axioms large_frame_adjustments
-#trjitt_verify_axioms decode_arm64_sub_sp_ext
-#trjitt_verify_axioms decode_arm64_add_sp_ext
-#trjitt_verify_axioms arm_decode_sp_ext_unsupported
-#trjitt_verify_axioms step_arm64_large_frame
-#trjitt_verify_axioms tooth_shifted_reg_31_is_xzr_not_sp
 
 end Sinter.Backend.Arm64

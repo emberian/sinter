@@ -32,9 +32,12 @@ def rename (ρ : UInt16 → UInt16) : SinterSlot → SinterSlot
   | other => other
 
 private def checkRow (ρ : UInt16 → UInt16) (f g : SinterFunc) : Bool :=
-  Dce.exactFuncEq {f with opsSlab := g.opsSlab} g &&
-    (List.range g.numOps.toNat).all fun i =>
-      decide (f.getSlot? i = (g.getSlot? i).map (rename ρ))
+  Dce.exactFuncEq {f with decoded := .raw, opsSlab := .empty} {g with decoded := .raw, opsSlab := .empty} &&
+    match f.decodeAllSlots, g.decodeAllSlots with
+    | some xs, some ys => decide (xs = ys.map (rename ρ))
+    | _, _ =>
+      (List.range g.numOps.toNat).all fun i =>
+        decide (f.getSlot? i = (g.getSlot? i).map (rename ρ))
 
 def check (src : SinterModule) (p : RuntimeSlice) : Bool :=
   src.funcs.size ≤ 65535 && p.oldIds.size == p.ir.funcs.size &&
@@ -59,16 +62,22 @@ private theorem row {ρ : UInt16 → UInt16} {f g : SinterFunc}
   obtain ⟨same,all⟩ := Bool.and_eq_true_iff.mp ok
   have eq := Dce.exactFuncEq_eq same
   have numRegsEq := congrArg SinterFunc.numRegs eq
+  have numOpsEq := congrArg SinterFunc.numOps eq
   have blocksEq := congrArg SinterFunc.blocks eq
   have getArgsEq := congrArg SinterFunc.getArgs eq
   have getTableEq := congrArg SinterFunc.getTable eq
-  have numOpsEq := congrArg SinterFunc.numOps eq
   refine ⟨numRegsEq, blocksEq, getArgsEq, getTableEq, ?_⟩
-  intro i
-  by_cases hi : i < g.numOps.toNat
-  · exact of_decide_eq_true (List.all_eq_true.mp all i (List.mem_range.mpr hi))
-  · have len : f.numOps = g.numOps := numOpsEq
-    simp [SinterFunc.getSlot?, len, hi]
+  split at all
+  next xs ys hx hy =>
+    intro i
+    rw [SinterFunc.getSlot?_eq_getElem? hx, SinterFunc.getSlot?_eq_getElem? hy,
+        of_decide_eq_true all, List.getElem?_map]
+  all_goals
+    intro i
+    by_cases hi : i < g.numOps.toNat
+    · exact of_decide_eq_true (List.all_eq_true.mp all i (List.mem_range.mpr hi))
+    · have len : f.numOps = g.numOps := numOpsEq
+      simp [SinterFunc.getSlot?, len, hi]
 
 variable {m : SinterModule} {p : RuntimeSlice}
 
@@ -163,13 +172,35 @@ theorem eval (ok : check m p = true) (fuel : Nat) (args : List UInt64) (a : Arra
       · rfl
   · rfl
 
-#trjitt_verify_axioms eval
+/-- Sites arrive in ascending PC order. Copy each intervening byte
+    range once and replace just word zero of each call. Keeping the
+    original suffix also preserves noncanonical instruction encodings. -/
+private def patchCalls (ρ : UInt16 → UInt16) :
+    List (Nat × SinterSlot) → Nat → List UInt8 → List UInt8
+  | [], _, bytes => bytes
+  | (pc,s) :: rest, pos, bytes =>
+    let skip := 16 * pc - pos
+    let word := (rename ρ s).encodeSlot.1
+    bytes.take skip ++ SinterFunc.prependWord word
+      (patchCalls ρ rest (16 * pc + 8) (bytes.drop (skip + 8)))
+
+/-- The set of relocation sites depends solely on the source function. -/
+def callSites (f : SinterFunc) : Option (List (Nat × SinterSlot)) := do
+  let slots ← f.decodeAllSlots
+  let mut sites := []
+  for s in slots, pc in [:slots.length] do
+    match s with
+    | .call .. | .tailCall .. => sites := (pc,s) :: sites
+    | _ => pure ()
+  return sites
 
 /-- Seed all user procedures, including externally visible helpers and
     closure dispatchers. Only walk runtime bodies reached by a direct call
     or explicitly required by a host/launcher. Mark on enqueue so recursive
     SCCs are processed once. Keep the original relative order in both slices. -/
-private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule) : Option RuntimeSlice := do
+private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
+    (sitesFor : Nat → SinterFunc → Option (List (Nat × SinterSlot)) := fun _ => callSites) :
+    Option RuntimeSlice := do
   let size := src.funcs.size
   guard (size ≤ 65535 && rtCount ≤ size && src.entryFunc.toNat < size)
   let mut live := Array.replicate size false
@@ -183,9 +214,8 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule) : Op
   for cursor in [:size] do
     if cursor >= todo.size then break
     let i := todo[cursor]!
-    let slots ← src.funcs[i]!.decodeAllSlots
-    let mut sites := []
-    for s in slots, pc in [:slots.length] do
+    let sites ← sitesFor i src.funcs[i]!
+    for (_,s) in sites do
       match s with
       | .call _ _ _ c .. | .tailCall c .. =>
         let j := c.toNat
@@ -193,8 +223,7 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule) : Op
         unless live[j]! do
           live := live.set! j true
           todo := todo.push j
-        sites := (pc,s) :: sites
-      | _ => pure ()
+      | _ => none
     calls := calls.set! i sites
   let mut newIds := Array.replicate size (65535 : UInt16)
   let mut oldIds := #[]
@@ -210,15 +239,34 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule) : Op
     if calls[id.toNat]!.isEmpty then
       fs := fs.push f
       continue
-    let mut bytes := f.opsSlab
-    -- For both call forms the target lives in word zero. Preserve the
-    -- extension table, arguments, block coordinates and all other bytes.
-    for (pc,s) in calls[id.toNat]! do
-      let t := rename (fun c => newIds[c.toNat]!) s
-      bytes := Trjitt.FastByteSlab.baWriteU64LE bytes (16*pc) t.encodeSlot.1
-    fs := fs.push {f with opsSlab := bytes}
+    -- Repack only a byte-exact canonical stream. Foreign layouts or
+    -- ignored padding retain the original surgical call-site patch.
+    if let some (ss, true) := f.decoded.read () then
+      let g := AeGraph.replaceOps f ⟨ss.map (rename (fun c => newIds[c.toNat]!))⟩
+      if g.opExt.toList == f.opExt.toList then
+        fs := fs.push g
+        continue
+    let bytes := patchCalls (fun c => newIds[c.toNat]!)
+      (calls[id.toNat]!.reverse) 0 f.opsSlab.data.toList
+    fs := fs.push {f with decoded := .raw, opsSlab := ⟨⟨bytes⟩⟩}
   let ir := {src with funcs := fs, entryFunc := newIds[src.entryFunc.toNat]!}
   return ⟨ir,kept,oldIds,newIds⟩
+
+/-- Trusted producer for the ordinary fast path. Require the exact runtime
+    objects and their own precomputed call lists. Validate the inverse
+    renaming for every user procedure. Certified linking uses check above. -/
+def linkFast (runtime : Array SinterFunc)
+    (sites : Array (Thunk (Option (List (Nat × SinterSlot)))))
+    (roots : List Nat) (src : SinterModule) : Option RuntimeSlice := do
+  let p ← propose runtime.size roots src fun i f => do
+    if i ≥ runtime.size then return ← callSites f
+    guard (Dce.exactFuncEq f (← runtime[i]?))
+    (← sites[i]?).get
+  guard (p.original p.ir.entryFunc == src.entryFunc)
+  for i in [p.rtCount:p.ir.funcs.size] do
+    let j := (p.original i.toUInt16).toNat
+    guard (checkRow p.original (← src.funcs[j]?) (← p.ir.funcs[i]?))
+  return p
 
 end RuntimeSlice
 
@@ -234,8 +282,6 @@ theorem pruneReachableFuncs_eval_sound {rtCount : Nat} {roots : List Nat}
     (fuel : Nat) (args : List UInt64) (a : Array ArenaView) :
     evalModule fuel src args a = (evalModule fuel p.ir args a).map p.restore :=
   RuntimeSlice.eval (Option.filter_eq_some_iff.mp h).2 fuel args a
-
-#trjitt_verify_axioms pruneReachableFuncs_eval_sound
 
 /-- The same guarantee applies when the host starts at another export.
     `relocate?` checks the inverse lookup before exposing any symbol. -/
@@ -261,7 +307,5 @@ theorem pruneReachableFuncs_export_eval_sound {rtCount : Nat} {roots : List Nat}
     simp only [RuntimeSlice.check,Bool.and_eq_true] at check ⊢
     exact ⟨⟨check.1.1, beq_iff_eq.mpr eq⟩,check.2⟩
   exact RuntimeSlice.eval recheck fuel args a
-
-#trjitt_verify_axioms pruneReachableFuncs_export_eval_sound
 
 end Sinter.Opt

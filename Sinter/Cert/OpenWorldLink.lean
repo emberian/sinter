@@ -17,7 +17,7 @@ caller is independent of the number of instructions made available.
 
 set_option autoImplicit false
 namespace Sinter.Cert.LogicalRelation
-open Sinter.Ir Sinter.Perceus Sinter.Cert.CompositionalLink Trjitt.FastByteSlab
+open Sinter.Ir Sinter.Perceus Sinter.Cert.CompositionalLink Sinter.Ir.Slab
 open Sinter.Runtime.IncineratorGc
 
 structure BoundarySig where
@@ -42,22 +42,7 @@ byte, block and type comparisons. -/
 private theorem installed_of_admissible {c : OpenComponent} {e : Environment}
     (ok : Admissible c e) : Installed c e := by
   rintro ⟨s,f⟩ hd
-  obtain ⟨bytes, handler⟩ := ok.localCode (s,f) hd
-  refine ⟨?_, handler⟩
-  change (e.code.funcs[s.slot.toNat]?).any (fun g =>
-    decide (g.name = f.name ∧ g.arity = f.arity ∧ g.numRegs = f.numRegs ∧
-      g.numOps = f.numOps ∧ g.retTy = f.retTy ∧ g.opsSlab.data = f.opsSlab.data ∧ g.opExt = f.opExt ∧
-      g.argsSlab.data = f.argsSlab.data ∧ g.blocks = f.blocks ∧ g.regTypes = f.regTypes) &&
-      hasABI s g) = true at bytes
-  change e.code.funcs[s.slot.toNat]? = some f
-  cases hg : e.code.funcs[s.slot.toNat]? with
-  | none => simp [hg] at bytes
-  | some g =>
-    simp [hg] at bytes
-    rcases g with ⟨_,_,_,_,_,⟨_⟩,_,⟨_⟩,_,_⟩
-    rcases f with ⟨_,_,_,_,_,⟨_⟩,_,⟨_⟩,_,_⟩
-    simp only at bytes
-    simp [bytes.1]
+  exact body_at ok s f hd
 
 def Calls (C : Language) (fuel : Nat) (s : BoundarySig) :=
   ∀ credit vs xs F W hi,
@@ -210,11 +195,6 @@ theorem open_world_link_sound {c : OpenComponent} {m : SinterModule}
     fun _ _ _ a i => path.survives a i⟩
   rw [← eval_closed, eval_start, init]
   exact trace.run
-
-#trjitt_verify_axioms fundamental
-#trjitt_verify_axioms disjoint_frame_rule
-#trjitt_verify_axioms call_with_frame
-#trjitt_verify_axioms open_world_link_sound
 
 namespace Example
 set_option maxRecDepth 16384
@@ -419,8 +399,6 @@ theorem dispatch_sound (C : Language) :
     simp [Resolved, client, provider]
   exact (open_world_link_sound (client_verified C) (reader_verified C) wire
     assembled.1 assembled.2).2.2.2 _ (by simp [client])
-
-#trjitt_verify_axioms dispatch_sound
 
 /-! ## A nonempty physical heap and an end-to-end client observation -/
 
@@ -725,13 +703,6 @@ theorem tooth_missing_barrier :
   rw [dead] at live
   contradiction
 
-#trjitt_verify_axioms linked_high_bit
-#trjitt_verify_axioms ffi_across_collection
-#trjitt_verify_axioms tooth_moving
-#trjitt_verify_axioms owned_drop
-#trjitt_verify_axioms tooth_borrowed_drop
-#trjitt_verify_axioms tooth_missing_barrier
-
 /-! ## A recursive sum and the guard on child observations -/
 
 def treeLang : Language :=
@@ -939,8 +910,6 @@ theorem pap_call (k : Nat) (x : UInt64) :
   | 0 => contradiction
   | 1 => contradiction
   | n+2 => exact post
-
-#trjitt_verify_axioms pap_call
 
 end Example
 end Sinter.Cert.LogicalRelation

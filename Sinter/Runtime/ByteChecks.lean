@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 
+set_option Elab.async false
 namespace Sinter.Runtime
 open Sinter.Perceus Sinter.Ir
 
@@ -30,8 +31,6 @@ theorem packed_header_guards (rc : UInt32) (i : UInt64) :
   · simp [evalCmp,ne]
   · exact fun bad => (Nat.not_lt_zero i.toNat) ((scan_guard_excludes_raw rc byteArrayTag 0 0 i).mp bad)
 
-#trjitt_verify_axioms packed_header_guards
-
 /-- Retain both sides of a shared update. A subsequent unique update must
     leave the allocation counter unchanged. Run actual SSA including the
     byte-width stores and the allocator, with input and result in Arena 0. -/
@@ -54,7 +53,7 @@ private def runBytes (push mutate : Bool) : Option Bool :=
   let m := lowerAnfToSinterModule ⟨[driver push],0⟩ rt
   match evalModulePredecoded 3000 m [] (mkFreshHeapArenas 2048 64) with
   | some (p,heap :: _) =>
-    let word := fun (i : Nat) => Trjitt.FastByteSlab.baReadU64LE ⟨⟨heap⟩⟩ i
+    let word := fun (i : Nat) => Sinter.Ir.Slab.baReadU64LE ⟨⟨(heap.drop i).take 8⟩⟩ 0
     let x := (word (p.toNat+8)).toNat
     let y := (word (p.toNat+16)).toNat
     let hdr := packObjHdr 1 byteArrayTag 0
@@ -71,15 +70,21 @@ private def runBytes (push mutate : Bool) : Option Bool :=
 set_option maxRecDepth 131072
 set_option maxHeartbeats 8000000
 
-theorem packed_push_cow : runBytes true false = some true := by decide +kernel
-theorem packed_set_cow : runBytes false false = some true := by decide +kernel
+theorem packed_push_cow : runBytes true false = some true := by
+  unfold runBytes
+  dsimp only
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
+theorem packed_set_cow : runBytes false false = some true := by
+  unfold runBytes
+  dsimp only
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
 
 /-- #tooth. Ignoring the refcount must corrupt the live original. -/
 theorem tooth_packed_alias :
-    runBytes true true = some false ∧ runBytes false true = some false := by decide +kernel
-
-#trjitt_verify_axioms packed_push_cow
-#trjitt_verify_axioms packed_set_cow
-#trjitt_verify_axioms tooth_packed_alias
+    runBytes true true = some false ∧ runBytes false true = some false := by
+  constructor <;> unfold runBytes <;> dsimp only <;>
+    rw [eval_ready _ _ (by decide +kernel)] <;> decide +kernel
 
 end Sinter.Runtime

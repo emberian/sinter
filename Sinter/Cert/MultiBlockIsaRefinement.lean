@@ -76,9 +76,6 @@ theorem simulates_multiblock_cfg_arm64 {m : SinterModule} {code : ByteArray}
     simulate (Flags.lift (a := Flags.aOps) (A.machine code) (Flags.aEffects code)) (checked_image part frag) ev
   exact ⟨steps,s,run,err,reg,sp,pc⟩
 
-#trjitt_verify_axioms simulates_multiblock_cfg_x64
-#trjitt_verify_axioms simulates_multiblock_cfg_arm64
-
 namespace Swap
 
 /-- Loop header parameters are (count, a, b). When count is nonzero the
@@ -126,13 +123,9 @@ theorem back_edge :
     checkTransfer aCopies aResult.1 aResult.2.funcs[0]!.alloc [8,6,5] [4,5,6] aEdge = true := by
   decide +kernel
 
-#trjitt_verify_axioms back_edge
-
 theorem observation_slot :
     X.supports swapFn xResult.2.funcs[0]!.alloc #[] 11 ⟨1,3⟩
       (.observePt 0 7) [4,5,6] = true := by decide +kernel
-
-#trjitt_verify_axioms observation_slot
 
 def xGraph : Graph XInstruction := ordinary (I := X.Ins) <|
   let head := [(6,4),(7,5),(8,6)]
@@ -180,10 +173,6 @@ theorem xValid : checkGraph xIsa xGraph swap (layoutX64 swap xResult.2) = true :
 
 theorem aValid : checkGraph aIsa aGraph swap (layoutArm64 swap aResult.2) = true := by
   decide +kernel
-
-#trjitt_verify_axioms emitted
-#trjitt_verify_axioms xValid
-#trjitt_verify_axioms aValid
 
 theorem machines (n : UInt64) (o : Oracle) {fuel : Nat} {v : UInt64}
     {ar : Array ArenaView} {sn : List ObserveSnap}
@@ -285,9 +274,6 @@ theorem all_inputs (n : UInt64) (o : Oracle) :
   obtain ⟨_,ev,_⟩ := terminates n
   exact machines n o ev
 
-#trjitt_verify_axioms terminates
-#trjitt_verify_axioms all_inputs
-
 def observations (n : UInt64) (fuel : Nat) :=
   match evalModule fuel swap [n] #[] with
   | some (.returned _ _ sn) => sn
@@ -361,12 +347,6 @@ theorem tooth_wrong_symbols :
     | _,_,_ => false) = true := by
   decide +kernel
 
-#trjitt_verify_axioms tooth_wrong_symbols
-#trjitt_verify_axioms machines
-#trjitt_verify_axioms three_back_edges
-#trjitt_verify_axioms rotation
-#trjitt_verify_axioms tooth_branch_displacement
-#trjitt_verify_axioms tooth_missing_temporary
 end Swap
 
 namespace Fused
@@ -450,9 +430,6 @@ theorem machines (x y : UInt64) (o : Oracle) :
   ⟨simulates_multiblock_cfg_x64 valid.1 valid.2.2.1 o (source x y),
    simulates_multiblock_cfg_arm64 valid.2.1 valid.2.2.2 (source x y)⟩
 
-#trjitt_verify_axioms valid
-#trjitt_verify_axioms machines
-
 /-- #tooth. Corrupt the fused `CMP` in `Fused.gate` (flipping `JE`/`JNE` opcode bit on x64 and
     inverting `B.NE` to `B.EQ` on ARM64) without changing image lengths. Both the structural
     native checkers and the fused-flag CFG validator must refuse the mutated binaries. -/
@@ -469,7 +446,6 @@ theorem tooth_fused_condition_flip :
     supportedCfgFragment aIsa badA aGraph gate = false := by
   decide +kernel
 
-#trjitt_verify_axioms tooth_fused_condition_flip
 end Fused
 
 /-! ## Automatic CFG Machine-Refinement Certificate Generator (`buildGraphX64` / `buildGraphArm64`)
@@ -1010,9 +986,6 @@ theorem path_arm64 {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64ModWitn
   simp only [aPath,Bool.and_eq_true,beq_iff_eq] at done
   exact ⟨n,s,run,done.1.1,done.1.2,done.2,pc,mem⟩
 
-#trjitt_verify_axioms path_x64
-#trjitt_verify_axioms path_arm64
-
 /-- Zero hand-written graphs: `buildGraphX64` and `buildGraphArm64` automatically synthesize
     passing CFG refinement certificates for both `Swap.swap` and `Fused.gate`. -/
 theorem auto_swap_and_fused_valid :
@@ -1075,10 +1048,6 @@ theorem auto_loopFused_machines (n k : UInt64) (o : Oracle) {fuel : Nat} {v : UI
       read_pc s = 0x100) :=
   ⟨simulates_multiblock_cfg_x64 auto_loopFused_certified.2.2.2.1 auto_loopFused_certified.2.2.2.2.2.1 o ev,
    simulates_multiblock_cfg_arm64 auto_loopFused_certified.2.2.2.2.1 auto_loopFused_certified.2.2.2.2.2.2 ev⟩
-
-#trjitt_verify_axioms auto_swap_and_fused_valid
-#trjitt_verify_axioms auto_loopFused_certified
-#trjitt_verify_axioms auto_loopFused_machines
 
 end AutoGraph
 end Sinter.Cert

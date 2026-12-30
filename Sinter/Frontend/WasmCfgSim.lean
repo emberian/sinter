@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.WfFast
 import Sinter.Frontend.Wasm
 
 /-!
@@ -13,6 +14,7 @@ set_option autoImplicit false
 set_option warningAsError true
 set_option maxRecDepth 16384
 set_option maxHeartbeats 2400000
+set_option Elab.async false
 namespace Sinter.Frontend.Wasm
 open Sinter.Ir
 namespace Cfg
@@ -117,11 +119,11 @@ def Sound (f : SinterFunc) (c : Test) (s : Sem) : Prop :=
     runSteps k (single f) (state p r u m) = some (s (e.map (read r)) m)
 
 def fetch (f : SinterFunc) (p : Pos) : Option SinterSlot :=
-  if p.b.toNat < f.blocks.size then f.getSlot? p.pc.toNat else none
+  if p.b.toNat < f.blocks.size then f.slotReader p.pc.toNat else none
 
 theorem fetched {f : SinterFunc} {p : Pos} {sl : SinterSlot} (h : fetch f p = some sl) :
     p.b.toNat < f.blocks.size ∧ f.getSlot? p.pc.toNat = some sl := by
-  unfold fetch at h; split at h <;> simp_all
+  rw [fetch, SinterFunc.slotReader_eq] at h; split at h <;> simp_all
 
 /-- Scalar operations that write one fresh name. Operands are in pop order. -/
 inductive Prim where
@@ -499,23 +501,6 @@ theorem plan_sound (f : SinterFunc) (q : Plan) : Sound f (test f q) (denote q) :
       denote,finish,Env.map,hx,List.map_cons,List.map_nil]
     rfl
 
-#trjitt_verify_axioms size_put
-#trjitt_verify_axioms read_put
-#trjitt_verify_axioms read_others
-#trjitt_verify_axioms size_bind
-#trjitt_verify_axioms bind_skip
-#trjitt_verify_axioms bind_reads
-#trjitt_verify_axioms fetched
-#trjitt_verify_axioms get_map
-#trjitt_verify_axioms prim_step
-#trjitt_verify_axioms prim_sound
-#trjitt_verify_axioms edge_sound
-#trjitt_verify_axioms jump_sound
-#trjitt_verify_axioms cond_sound
-#trjitt_verify_axioms store_sound
-#trjitt_verify_axioms move_map
-#trjitt_verify_axioms plan_sound
-
 /-! ## Structured source and lowering -/
 
 inductive Atom where
@@ -761,15 +746,6 @@ theorem lower_sound (q : Code) (path : List Nat) (b h : Nat) (ls : Labels Plan) 
   | brIf d q ih =>
     simp only [lower,evalCode,test_cond,ih,interp]
 
-#trjitt_verify_axioms end_offset
-#trjitt_verify_axioms cmp_oob
-#trjitt_verify_axioms narrow_sound
-#trjitt_verify_axioms guarded_sound
-#trjitt_verify_axioms atom_sound
-#trjitt_verify_axioms test_cond
-#trjitt_verify_axioms interp_extend
-#trjitt_verify_axioms lower_sound
-
 def rootLabels : Labels Plan
   | 0 => planExit 0 1 .ret
   | _+1 => fun _ => .rename .invalid .ret
@@ -786,8 +762,6 @@ theorem root_sound (q : Code) (args : List UInt64) (m : ArenaView) :
     cases d <;> rfl
   rw [plan,lower_sound,hh]
   rfl
-
-#trjitt_verify_axioms root_sound
 
 /-! ## From a checked packed function to the module entry point -/
 
@@ -819,8 +793,6 @@ theorem accepts_sound (q : Code) (f : SinterFunc) (args : List UInt64) (m : Aren
   simp only [evalModule, single, UInt16.toNat_zero, List.getElem_toArray,
     List.getElem_cons_zero, hb, ↓reduceDIte, hx, len, beq_self_eq_true, ↓reduceIte]
   exact go
-
-#trjitt_verify_axioms accepts_sound
 
 /-! ## Assembly
 
@@ -924,8 +896,6 @@ theorem structuredWasm_to_machSsa_eval_sound (q : Code) (f : SinterFunc)
   obtain ⟨⟨ok,wf⟩,rfl⟩ := h
   exact ⟨wf, accepts_sound _ _ _ _ ok⟩
 
-#trjitt_verify_axioms structuredWasm_to_machSsa_eval_sound
-
 /-- Break with x when the low word of y is nonzero. Otherwise increment
     the word at x by one or two and return the new value. -/
 def diamond : Code :=
@@ -937,7 +907,10 @@ def diamond : Code :=
   .block 1 (.instr (.localGet 0) <| .instr (.localGet 1) <| .brIf 0 (.instr .drop load)) .done
 
 set_option maxRecDepth 65536 in
-theorem diamond_compiles : (compileStructuredWasm diamond 2).isSome = true := by decide +kernel
+theorem diamond_compiles : (compileStructuredWasm diamond 2).isSome = true := by
+  unfold compileStructuredWasm
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
 
 def diamondFn := (compileStructuredWasm diamond 2).get diamond_compiles
 
@@ -976,13 +949,6 @@ theorem diamond_update (m : ArenaView) (h : m.byteLen = 8) :
   change len = 8 at h
   subst len
   rfl
-
-#trjitt_verify_axioms diamond_compiles
-#trjitt_verify_axioms diamond_universal
-#trjitt_verify_axioms tooth_stack_arity
-#trjitt_verify_axioms tooth_oob
-#trjitt_verify_axioms diamond_early_exit
-#trjitt_verify_axioms diamond_update
 
 end Cfg
 end Sinter.Frontend.Wasm

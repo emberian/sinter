@@ -57,7 +57,7 @@ def pushArgs (rs : List VReg) : AllocBuildM (UInt16 × UInt8) :=
   ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>
     let cnt := rs.length
     ((na.toUInt16, cnt.toUInt8),
-     ⟨nr, nb, ns, na + cnt, rr, br, sr, rs.reverse ++ ar, cb, cs, po, pc, tp, lt⟩)⟩
+     ⟨nr, nb, ns, na + cnt, rr, br, sr, rs.reverseAux ar, cb, cs, po, pc, tp, lt⟩)⟩
 
 def peekLiveTok : AllocBuildM VReg :=
   ⟨fun ⟨nr, nb, ns, na, rr, br, sr, ar, cb, cs, po, pc, tp, lt⟩ =>

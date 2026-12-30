@@ -37,10 +37,48 @@ lean_exe «sinter-emit-tables» where
 lean_exe «sinter-self-check» where
   root := `tests.SelfCompilerCheck
 
+/-- Share a single compiler across the package facet's incremental jobs.
+    The mutex covers one request and reply, including the first spawn. -/
+structure SinterWorker where
+  input : IO.FS.Handle
+  output : IO.FS.Handle
+  wait : IO UInt32
+
+abbrev SinterPool := Std.Mutex (Option SinterWorker)
+
+def sinterRequest (worker : Option SinterPool) (bin : FilePath) (args : Array String) :
+    JobM Unit := do
+  let some pool := worker | proc { cmd := bin.toString, args }
+  let run : IO Unit := pool.atomically do
+    let child ← match ← get with
+      | some child => pure child
+      | none => do
+        let proc ← IO.Process.spawn {
+          cmd := bin.toString, args := #["batch", "--stdin"], stdin := .piped, stdout := .piped }
+        let (input, proc) ← proc.takeStdin
+        let child : SinterWorker := ⟨input,proc.stdout,proc.wait⟩
+        set (some child)
+        pure child
+    child.input.putStrLn (Lean.toJson args).compress
+    child.input.flush
+    let reply ← child.output.getLine
+    unless reply.startsWith "OK " do
+      throw (IO.userError s!"sinterc batch failed for {args}: {reply}")
+  run
+
+def finishSinterWorker (pool : SinterPool) : IO Unit := do
+  let wait ← pool.atomically do
+    let worker ← get
+    set (none : Option SinterWorker)
+    return worker.map (·.wait)
+  if let some done := wait then
+    unless (← done) == 0 do throw (IO.userError "sinterc batch failed")
+
 /-- Compile a Lean `Module` (and its transitive `.olean` cone) directly through `sinterc`
     into certified zero-C native code (either a standalone executable when `exePath?` is set,
     or `lib<Mod>.so` + `lib<Mod>.dylib` in the package's shared library directory). -/
-def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : FetchM (Job FilePath) := do
+def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none)
+    (worker : Option SinterPool := none) : FetchM (Job FilePath) := do
   let some sintercExe ← findLeanExe? `sinterc
     | error "sinter: missing `sinterc` executable target in workspace"
   let sintercJob ← sintercExe.exe.fetch
@@ -68,10 +106,7 @@ def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : F
       -- Propagate a failed compilation so Lake never reports a stale binary.
       buildFileUnlessUpToDate' outExe do
         if let some dir := outExe.parent then IO.FS.createDirAll dir
-        proc {
-          cmd := sintercBin.toString
-          args := #["compile-olean"] ++ oleans ++ #["--exe", "-o", outExe.toString]
-        }
+        sinterRequest worker sintercBin (#["compile-olean"] ++ oleans ++ #["--exe", "-o", outExe.toString])
       return outExe
     | none =>
       let stem := mod.name.toStringWithSep "_" (escape := false)
@@ -79,11 +114,8 @@ def buildSinterModuleJob (mod : Module) (exePath? : Option FilePath := none) : F
       let outLib := outDir / nameToSharedLib stem
       buildFileUnlessUpToDate' outLib do
         IO.FS.createDirAll outDir
-        proc {
-          cmd := sintercBin.toString
-          args := #["compile-olean"] ++ oleans ++
-            #["--allow-partial", "--out-dir", outDir.toString, "--name", stem]
-        }
+        sinterRequest worker sintercBin (#["compile-olean"] ++ oleans ++
+          #["--allow-partial", "--out-dir", outDir.toString, "--name", stem])
       return outLib
 
 /-- Drop-in module facet (`lake build MyMod:sinter`): compiles `MyMod.olean` directly to
@@ -102,18 +134,21 @@ library_facet sinter (lib : LeanLib) : Array FilePath := do
 /-- Drop-in package facet (`lake build :sinter`, or attach as a `@[default_target]`):
     compiles every `lean_lib` and `lean_exe` in the downstream package through Sinter. -/
 package_facet sinter (pkg : Package) : Array FilePath := do
+  let pool : SinterPool ← Std.Mutex.new none
   let mut jobs : Array (Job FilePath) := #[]
   for lib in pkg.leanLibs do
     let mods ← (← lib.modules.fetch).await
     for m in mods do
-      jobs := jobs.push (← fetch <| m.facet `sinter)
+      jobs := jobs.push (← buildSinterModuleJob m none (some pool))
   for exe in pkg.leanExes do
     unless pkg.baseName == `sinter do
       if System.Platform.isLinux && System.Platform.target.startsWith "x86_64" then
-        jobs := jobs.push (← buildSinterModuleJob exe.root (some exe.file))
+        jobs := jobs.push (← buildSinterModuleJob exe.root (some exe.file) (some pool))
       else
-        jobs := jobs.push (← fetch <| exe.root.facet `sinter)
-  return Job.collectArray jobs s!"{pkg.baseName}:sinter"
+        jobs := jobs.push (← buildSinterModuleJob exe.root none (some pool))
+  (Job.collectArray jobs s!"{pkg.baseName}:sinter").mapM fun files => do
+    finishSinterWorker pool
+    return files
 
 @[default_target]
 lean_exe «sinter-check-env» where
@@ -146,10 +181,10 @@ lean_exe «sinter-atomic-frontend» where
   root := `tests.AtomicFrontend
 
 lean_exe «sinter-emit-incin» where
-  root := `Sinter.Runtime.IncineratorRuntime
+  root := `Sinter.Bootstrap.EmitIncin
 
 lean_exe «sinter-emit-incin-fast» where
-  root := `Sinter.Runtime.IncineratorFastInline
+  root := `Sinter.Bootstrap.EmitIncinFast
 
 @[default_target]
 lean_exe «trjitt» where

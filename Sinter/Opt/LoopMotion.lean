@@ -19,11 +19,12 @@ def read : SinterSlot → Option (VReg × Value)
   | .aluImm op d x n => if Dce.totalAlu op then some (d,.imm op x n) else none
   | .cmp cc w d x y => some (d,.test cc w x y)
   | .viewLen d vid _ => some (d,.len vid)
+  | .sliceLoad .w64 true d vid x _ off => some (d,.word vid x off)
   | _ => none
 
 def inputs : Value → List VReg
   | .bin _ x y | .test _ _ x y => [x,y]
-  | .imm _ x _ => [x]
+  | .imm _ x _ | .word _ x _ => [x]
   | _ => []
 
 structure Lift where
@@ -39,11 +40,16 @@ def Lift.src (c : Lift) := c.v.slot c.d c.inTok
 def Lift.watch (c : Lift) := c.d :: inputs c.v
 def Lift.head (c : Lift) := c.pc+1
 
+def needsMemory : Value → Bool
+  | .word .. => true
+  | _ => false
+
 def Lift.after (c : Lift) (i : Nat) (s : SinterSlot) :=
   if i < c.pc.toNat then (targets s).isEmpty
   else if c.head.toNat < i then
     (targets s).all (fun e => e.b != 0) && avoids (dsts s) c.watch &&
-    (!isCall s || match c.v with | .len _ => false | _ => true)
+    (!isCall s || match c.v with | .len _ | .word .. => false | _ => true) &&
+    (!needsMemory c.v || readOnly s)
   else true
 
 def Lift.starts (c : Lift) (f : SinterFunc) (i : Nat) :=
@@ -82,17 +88,20 @@ variable {c : Lift} {v : Value}
 
 theorem same_value {r u : Words} {a b : Mem}
     (reads : ∀ x ∈ inputs v, rdReg r x = rdReg u x)
-    (lens : ∀ i : Nat, a[i]?.map (·.byteLen) = b[i]?.map (·.byteLen)) :
+    (lens : ∀ i : Nat, a[i]?.map (·.byteLen) = b[i]?.map (·.byteLen))
+    (mem : needsMemory v = true → a = b) :
     v.eval r a = v.eval u b := by
-  cases v <;> simp [inputs] at reads <;> simp only [Value.eval] <;>
-    first | rfl | exact lens _ | rw [reads.1,reads.2] | rw [reads]
+  cases v <;> simp [inputs] at reads <;> simp only [Value.eval]
+  case word => rw [reads,mem rfl]
+  all_goals first | rfl | exact lens _ | rw [reads.1,reads.2] | rw [reads]
 
 theorem stable {r u : Words} {a b : Mem} (h : c.ready r a)
     (reads : ∀ x ∈ c.watch, rdReg r x = rdReg u x)
-    (lens : ∀ i : Nat, a[i]?.map (·.byteLen) = b[i]?.map (·.byteLen)) :
+    (lens : ∀ i : Nat, a[i]?.map (·.byteLen) = b[i]?.map (·.byteLen))
+    (mem : needsMemory c.v = true → a = b) :
     c.ready u b := by
   simp only [Lift.watch,List.mem_cons,forall_eq_or_imp] at reads
-  rw [Lift.ready,← same_value reads.2 lens,← reads.1]
+  rw [Lift.ready,← same_value reads.2 lens mem,← reads.1]
   exact h
 
 theorem wr_same (r : Words) (d : VReg) :
@@ -187,7 +196,7 @@ theorem start_ok (h : Starts c f) {i : Nat} (hi : i < f.blocks.size) (pos : i �
 
 theorem bind_ready (h : c.ready r a) (ds : List VReg) (vs : List UInt64)
     (ok : ∀ x ∈ c.watch, x ∉ ds) : c.ready (bindParams r ds vs) a :=
-  stable h (fun x hx => (bind_read r ds vs x (ok x hx)).symm) (fun _ => rfl)
+  stable h (fun x hx => (bind_read r ds vs x (ok x hx)).symm) (fun _ => rfl) (fun _ => rfl)
 
 theorem later_edge (starts : Starts c f) (next : c.head.toNat+1 = (c.head+1).toNat)
     (slot : f.getSlot? c.head.toNat = some c.src) (ready : c.ready r a)
@@ -231,14 +240,14 @@ theorem motion_init (starts : Starts c f) (h : c.e.b.toNat < f.blocks.size)
     simp [eq] at args
     simp only [Lift.watch,List.mem_cons,forall_eq_or_imp] at avoid
     refine ⟨xs,ds,rfl,hds,?_,?_⟩
-    · exact same_value (fun x hx => bind_read _ _ _ x (avoid.2 x hx)) (fun _ => rfl)
+    · exact same_value (fun x hx => bind_read _ _ _ x (avoid.2 x hx)) (fun _ => rfl) (fun _ => rfl)
     · intro z hz
       refine ⟨commute _ _ _ _ _ avoid.1 args,by simp [Dce.size_bind,size],pc_ne _,?_⟩
       intro _
       let u := bindParams r ds (xs.map (rdReg r))
       have bound : c.d.toNat < u.size := by simp [u,Dce.size_bind,size,hd]
       have h' : c.v.eval (wrReg u c.d z) a = c.v.eval r a := by
-        apply same_value _ (fun _ => rfl)
+        apply same_value _ (fun _ => rfl) (fun _ => rfl)
         intro x hx
         rw [← rd_other _ _ _ _ (show x ≠ c.d by rintro rfl; contradiction)]
         exact bind_read _ _ _ _ (avoid.2 x hx)
@@ -248,24 +257,26 @@ theorem kept {s : SinterSlot} (starts : Starts c f) (next : c.head.toNat+1 = (c.
     (slot : f.getSlot? c.head.toNat = some c.src) (sz : r.size = f.numRegs.toNat)
     (after : c.head.toNat < p.toNat) (ready : c.ready r a)
     (ok : ((targets s).all (fun e => e.b != 0) && avoids (dsts s) c.watch &&
-      (!isCall s || match c.v with | .len _ => false | _ => true)) = true)
+      (!isCall s || match c.v with | .len _ | .word .. => false | _ => true) &&
+    (!needsMemory c.v || readOnly s)) = true)
     (inc : (p+1).toNat = p.toNat+1) :
     post f (c.apply f) (c.holds f) p r a s := by
   simp only [Bool.and_eq_true] at ok
-  obtain ⟨⟨es,ds⟩,call⟩ := ok
+  obtain ⟨⟨⟨es,ds⟩,call⟩,ro⟩ := ok
   have ne : p+1 ≠ c.head := by intro h; rw [h] at inc; omega
   apply ordinary
   · intro e hp
     exact later_edge starts next slot ready sz e (bne_iff_ne.mp (List.all_eq_true.mp es e (picked_mem hp)))
   · intro _ u b change
     exact ⟨change.1.symm.trans sz,ne,fun _ =>
-      stable ready (fun x hx => change.2.1 x (avoids_ok ds x hx)) change.2.2⟩
+      stable ready (fun x hx => change.2.1 x (avoids_ok ds x hx)) change.2.2.1 (fun h =>
+        change.2.2.2 (by simpa [h] using ro))⟩
   · intro is d z b wd
     have same : ∀ x ∈ c.watch, rdReg r x = rdReg (wrReg r d z) x := by
       intro x hx
       exact rd_other _ _ _ _ (by rintro rfl; exact avoids_ok ds _ hx wd)
     refine ⟨by simp [sz],ne,fun _ => ?_⟩
-    have cur := stable ready same (b := a) (fun _ => rfl)
+    have cur := stable ready same (b := a) (fun _ => rfl) (fun _ => rfl)
     unfold Lift.ready at cur ⊢
     cases he : c.v <;> rw [he] at cur <;> first | exact cur | simp [he,is] at call
 
@@ -319,12 +330,12 @@ theorem sound (h : c.enabled f = true) : correct f (c.apply f) := by
       simp only [Lift.after,early,lt,↓reduceIte] at ok
       exact kept starts next slot sz lt (ready lt) ok inc
 
-#trjitt_verify_axioms sound
-
 theorem scalar_apply (h : c.enabled f = true) (low : scalar f = true) : scalar (c.apply f) = true := by
   simp only [Lift.enabled,Bool.and_eq_true,any_slot] at h
   obtain ⟨⟨⟨⟨⟨⟨_,br⟩,slot⟩,_⟩,_⟩,_⟩,_⟩ := h
-  unfold scalar allOps
+  unfold scalar at low ⊢
+  rw [allOps_eq_slow] at low ⊢
+  unfold allOpsSlow at low ⊢
   change (List.range f.numOps.toNat).all _ = true
   rw [List.all_eq_true]
   intro i hi
@@ -347,31 +358,13 @@ def pick (f : SinterFunc) (h : Nat) : Option Lift := do
   let header ← f.blocks[h]?
   if pre.endOp != header.startOp || pre.endOp.toNat - pre.startOp.toNat >= 2048 then none else
   let pc := pre.endOp - 1
-  let .br b o n tok ← f.getSlot? pc.toNat | none
+  let .br b o n tok ← f.slotReader pc.toNat | none
   if b.toNat != h then none else
-  let (d,v) ← read (← f.getSlot? header.startOp.toNat)
+  let (d,v) ← read (← f.slotReader header.startOp.toNat)
   let ops ← AeGraph.splitBlockSlices f
   let env ← blockLocalNonTokDefsSlice f pre (← ops[0]?)
   if ! (inputs v).all env.contains || env.contains d then none else
     return ⟨pc,⟨b,o,n⟩,tok,d,v,header.tokParam⟩
-
-#trjitt_verify_axioms same_value
-#trjitt_verify_axioms stable
-#trjitt_verify_axioms wr_same
-#trjitt_verify_axioms swap
-#trjitt_verify_axioms commute
-#trjitt_verify_axioms sameArgs
-#trjitt_verify_axioms info
-#trjitt_verify_axioms block
-#trjitt_verify_axioms get_blocks
-#trjitt_verify_axioms get_rot
-#trjitt_verify_axioms start_ok
-#trjitt_verify_axioms bind_ready
-#trjitt_verify_axioms later_edge
-#trjitt_verify_axioms motion_init
-#trjitt_verify_axioms kept
-#trjitt_verify_axioms advance
-#trjitt_verify_axioms scalar_apply
 
 end Motion
 

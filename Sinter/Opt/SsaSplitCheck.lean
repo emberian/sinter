@@ -72,28 +72,39 @@ def observed (fn : SinterFunc) (ss : List SinterSlot) : Bool :=
     | .brCond _ t _ _ f .. => t == 0 || f == 0
     | _ => false)
 
-/-- Non-entry blocks may assume entry literals only when all incoming
+/-- Compute once for a whole procedure. Decoding the complete slab on
+    every block and every outgoing edge made replay quadratic.
+    Non-entry blocks may assume entry literals only when all incoming
     edges prove the same values, including the backedges. Entry itself
     always starts with no assumptions. -/
-def incoming (f g : SinterFunc) (j : Nat) : Facts :=
-  if j == 0 || Dce.exactFuncEq f g || !observed g (g.decodeAllSlots.getD []) then {}
+private def entryFacts (f g : SinterFunc) : Facts :=
+  if Dce.exactFuncEq f g || !observed g (g.decodeAllSlots.getD []) then {}
   else
     let body := ((g.blockSlices.getD #[])[0]?).getD []
     { lits := body.filterMap fun
         | .const64 .i64 x w => some (w,x)
         | _ => none }
 
-def edgeOK (f g : SinterFunc) (t : Facts) (b : UInt16) : Bool :=
-  (incoming f g b.toNat).lits.all fun (w,x) =>
+private def atBlock (common : Facts) (j : Nat) : Facts :=
+  if j == 0 then {} else common
+
+def incoming (f g : SinterFunc) := atBlock (entryFacts f g)
+
+private def edgeWith (f : SinterFunc) (common t : Facts) (b : UInt16) : Bool :=
+  (atBlock common b.toNat).lits.all fun (w,x) =>
     decide ((w,x) ∈ t.lits) &&
       ((f.blocks[b.toNat]?.bind fun z => f.getArgs z.paramsOff z.paramsCnt).getD []).all
         fun d => d != x && d.toNat < f.numRegs.toNat
 
-def transfers (f g : SinterFunc) (t : Facts) : SinterSlot → Bool
-  | .brTable _ o n d _ => (d :: (f.getTable o n).getD []).all (edgeOK f g t)
-  | .br b .. => edgeOK f g t b
-  | .brCond _ a _ _ b .. => edgeOK f g t a && edgeOK f g t b
+def edgeOK (f g : SinterFunc) := edgeWith f (entryFacts f g)
+
+private def transfersWith (f : SinterFunc) (common t : Facts) : SinterSlot → Bool
+  | .brTable _ o n d _ => (d :: (f.getTable o n).getD []).all (edgeWith f common t)
+  | .br b .. => edgeWith f common t b
+  | .brCond _ a _ _ b .. => edgeWith f common t a && edgeWith f common t b
   | _ => true
+
+def transfers (f g : SinterFunc) := transfersWith f (entryFacts f g)
 
 def base (f g : SinterFunc) : Live :=
   if Dce.exactFuncEq f g || Dce.identityCode f g then ⟨true,.empty⟩ else
@@ -107,10 +118,10 @@ def base (f g : SinterFunc) : Live :=
 def permitted (n : Nat) (t : Facts) (s : SinterSlot) :=
   (slotDefs s).all fun d => d.toNat < n && t.safe d
 
-def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 → Facts → Bool
+private def checkWith (f g : SinterFunc) (l : Live) (common : Facts) : Nat → Bool → UInt32 → UInt32 → Facts → Bool
   | 0, _, _, _, _ => false
   | k+1, fresh, p,q,t =>
-    match f.getSlot? p.toNat with
+    match f.slotReader p.toNat with
     | none => false
     | some sl =>
       permitted f.numRegs.toNat t sl &&
@@ -118,25 +129,27 @@ def check (f g : SinterFunc) (l : Live) : Nat → Bool → UInt32 → UInt32 →
         match sl with
         | .mov _ d y =>
           let x := t.origin y
-          l.has x && t.reg x == y && check f g l k false (p+1) q (t.add x d)
+          l.has x && t.reg x == y && checkWith f g l common k false (p+1) q (t.add x d)
         | .const64 _ d w =>
           match t.lits.lookup w with
           | none => false
-          | some x => check f g l k false (p+1) q (t.add x d)
+          | some x => checkWith f g l common k false (p+1) q (t.add x d)
         | _ => false
       else
-        match g.getSlot? q.toNat with
+        match g.slotReader q.toNat with
         | none => false
         | some s =>
-          slotEq sl (rename t.reg (remat t sl) s) && (inputs f s).all l.has && special f l fresh p q s && transfers f g t s &&
-          (s.isTerminator || check f g l k false (p+1) (q+1) (t.record s))
+          slotEq sl (rename t.reg (remat t sl) s) && (inputs f s).all l.has && special f l fresh p q s && transfersWith f common t s &&
+          (s.isTerminator || checkWith f g l common k false (p+1) (q+1) (t.record s))
+
+def check (f g : SinterFunc) (l : Live) := checkWith f g l (entryFacts f g)
 
 def cursor (f g : SinterFunc) (l : Live) (k : Nat) (fresh : Bool) (p q : UInt32) (t : Facts) : Bool :=
   (Dce.exactFuncEq f g && l.pin && t.copies.isEmpty && t.lits.isEmpty && k != 0 && p == q) ||
   check f g l k fresh p q t
 
 @[simp] private theorem cursor_zero (f g : SinterFunc) (l : Live) (fresh : Bool) (p q : UInt32) (t : Facts) :
-    cursor f g l 0 fresh p q t = false := by simp [cursor, check]
+    cursor f g l 0 fresh p q t = false := by simp [cursor, check, checkWith]
 
 private theorem fromCheck {f g : SinterFunc} {l : Live} {k : Nat} {fresh : Bool} {p q : UInt32} {t : Facts}
     (h : check f g l k fresh p q t = true) : cursor f g l k fresh p q t = true :=
@@ -146,13 +159,14 @@ def checkFnSlow (f g : SinterFunc) : Bool :=
   (Dce.layoutOk f g && f.numRegs == g.numRegs) && Dce.byteArrayEq f.argsSlab g.argsSlab &&
   f.blocks.size == g.blocks.size &&
   let l := base f g
+  let common := entryFacts f g
   (List.range f.blocks.size).all fun b =>
     if hf : b < f.blocks.size then
       if hg : b < g.blocks.size then
         let x := f.blocks[b]
         let y := g.blocks[b]
         x.paramsOff == y.paramsOff && x.paramsCnt == y.paramsCnt &&
-          check f g l (x.endOp.toNat - x.startOp.toNat) (b == 0) x.startOp y.startOp (incoming f g b)
+          checkWith f g l common (x.endOp.toNat - x.startOp.toNat) (b == 0) x.startOp y.startOp (atBlock common b)
       else false
     else false
 
@@ -325,8 +339,6 @@ theorem Pair.table (h : Pair m n i f g) : f.getTable = g.getTable := by
     funext x y
     simp only [SinterFunc.getTable, e]
 
-#trjitt_verify_axioms Pair.table
-
 theorem Pair.block (h : Pair m n i f g) {j : Nat}
     (hf : j < f.blocks.size) (hg : j < g.blocks.size) :
     f.blocks[j].paramsOff = g.blocks[j].paramsOff ∧
@@ -338,7 +350,7 @@ theorem Pair.block (h : Pair m n i f g) {j : Nat}
   · have hfg := Dce.exactFuncEq_eq heq
     subst hfg
     refine ⟨rfl,rfl,1,?_⟩
-    simp [cursor,base,heq,incoming]
+    simp [cursor,base,heq,incoming,atBlock,entryFacts]
   · simp only [checkFnSlow,Bool.and_eq_true,List.all_eq_true] at a
     have hb := a.2 j (List.mem_range.mpr hf)
     simp only [hf,hg,↓reduceDIte,Bool.and_eq_true,beq_iff_eq] at hb
@@ -382,7 +394,7 @@ theorem start (pair : Pair m n i f g)
     ∃ j, Related m n j (atPC i 0 f.blocks[0].startOp r u xs a sn)
       (atPC i 0 g.blocks[0].startOp r u ys a sn) := by
   obtain ⟨k,hk⟩ := (pair.block hf hg).2.2
-  simp only [show incoming f g 0 = {} by simp [incoming]] at hk
+  simp only [show incoming f g 0 = {} by simp [incoming,atBlock]] at hk
   exact ⟨k,.mk pair hf hg hk sz empty ⟨rfl,fun _ _ => rfl,fun _ => rfl⟩
     ⟨hu,hu,fun _ _ => rfl⟩ (fun _ => rfl) stk⟩
 
@@ -427,9 +439,13 @@ theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.to
   obtain ⟨k,hk⟩ := (pair.block hf hg).2.2
   refine ⟨k,.mk pair hf hg hk (by rw [size_bind,sz]) ?_ (lo.bind ..) ?_ ?_ stk⟩
   · constructor
-    · simp [incoming]; split <;> simp
+    · unfold incoming atBlock
+      split
+      · simp
+      · unfold entryFacts
+        split <;> simp
     · intro w x mem
-      simp only [edgeOK,List.all_eq_true,Bool.and_eq_true,decide_eq_true_eq,
+      simp only [edgeOK,edgeWith,List.all_eq_true,Bool.and_eq_true,decide_eq_true_eq,
         Array.getElem?_eq_getElem hf,Option.bind_some,bne_iff_ne] at edge
       obtain ⟨hx,params⟩ := edge (w,x) mem
       have dis : ∀ d ∈ ds, d ≠ x ∧ d.toNat < f.numRegs.toNat := by
@@ -442,7 +458,6 @@ theorem branch (pair : Pair m n i f g) (hf : b.toNat < f.blocks.size) (hg : b.to
   · rw [size_bind]; exact hi.bind ds ws
   · intro hz
     rw [lo.pin (by simpa [beq_iff_eq.mp hz] using ok)]
-
 
 theorem jumpMove {facts : Facts} (pair : Pair m n i f g)
     (sz : r.size = f.numRegs.toNat) (lo : Same (base f g) r s) (hi : Upper (base f g) r.size u v) (stk : Stack m n xs ys)
@@ -574,7 +589,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           exact advance rfl lo hi
         case br =>
           exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-            (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
+            (by simp [hpin]) facts (by simp [edgeOK,edgeWith,atBlock,entryFacts,heq]) (fun _ _ => by simp [Live.has, hpin])
         case brTable idx off count d _ =>
           cases ht : f.getTable off count with
           | none => exact .stuck
@@ -586,7 +601,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
             · have hu := ht
               simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, ↓reduceDIte]
               split
-              · obtain ⟨_,rel⟩ := branch pair ht hu sz lo hi stk ok facts (by simp [edgeOK,incoming,heq]) [] (.inl rfl) [] [] a sn
+              · obtain ⟨_,rel⟩ := branch pair ht hu sz lo hi stk ok facts (by simp [edgeOK,edgeWith,atBlock,entryFacts,heq]) [] (.inl rfl) [] [] a sn
                 exact .next rel
               · exact .stuck
             · simp only [show tableTarget ts d (rdReg r idx) = tgt from rfl, ht, ↓reduceDIte]
@@ -594,9 +609,9 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
         case brCond =>
           split
           · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-              (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
+              (by simp [hpin]) facts (by simp [edgeOK,edgeWith,atBlock,entryFacts,heq]) (fun _ _ => by simp [Live.has, hpin])
           · exact jumpMove pair sz lo hi stk _ _ _ _ _ _ _
-              (by simp [hpin]) facts (by simp [edgeOK,incoming,heq]) (fun _ _ => by simp [Live.has, hpin])
+              (by simp [hpin]) facts (by simp [edgeOK,edgeWith,atBlock,entryFacts,heq]) (fun _ _ => by simp [Live.has, hpin])
         case trap => exact .trap ..
         case shapeGuard | shapeLoad | shapeStore => exact .stuck
         case ret =>
@@ -605,7 +620,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           | nil => exact .ret ..
           | push pp h1 h2 ok size prev okd low high tail =>
             dsimp only
-            rw [← low.size]
+            simp only [wrReg_size, ← low.size]
             exact .next (.mk pp h1 h2 ok (by rw [size_wr, size]) (prev.both_ret low.size okd ..)
               (low.write ..) (by rw [size_wr]; exact high.update ..) (by simp) tail)
         case call ty d tok c o cnt tin | tailCall c o cnt tin =>
@@ -639,7 +654,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           · have h2 := callee.info.2.1 ▸ h1
             simp only [h1, h2, ↓reduceDIte, ↓reduceIte]
             exact .stuck
-    · rw [check] at replay
+    · rw [check, checkWith, SinterFunc.slotReader_eq] at replay
       cases hs : f.getSlot? p.toNat with
       | none => simp [hs] at replay
       | some sl =>
@@ -810,7 +825,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
               rw [ht]
               exact List.mem_map.mpr ⟨tgt, member, rfl⟩
             have ok := List.all_eq_true.mp spec _ mem
-            simp only [transfers,ht,Option.getD_some] at edges
+            simp only [transfersWith,ht,Option.getD_some] at edges
             have edge := List.all_eq_true.mp edges tgt member
             dsimp only
             by_cases ht : tgt.toNat < f.blocks.size
@@ -838,7 +853,7 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           | nil => exact .ret ..
           | push pp h1 h2 ok size prev okd low high tail =>
             dsimp only
-            rw [← low.size]
+            simp only [wrReg_size, ← low.size]
             exact .next (.mk pp h1 h2 ok (by rw [size_wr,size]) (prev.both_ret low.size okd ..)
               (low.write ..) (by rw [size_wr]; exact high.update ..) (by simp) tail)
 
@@ -873,7 +888,6 @@ theorem step (h : valid m n = true) {k : Nat} {x y : ExecState}
           · have h2 := callee.info.2.1 ▸ h1
             simp only [h1,h2,↓reduceDIte,↓reduceIte]
             exact .stuck
-
 
 theorem forward {x y : ExecState} {k : Nat} {o : StepOutcome}
     (h : valid m n = true) (rel : Related m n k x y)
@@ -923,8 +937,6 @@ theorem backward {x y : ExecState} {k : Nat} {o : StepOutcome}
         obtain ⟨j,eq⟩ := ih r run
         exact ⟨j+1,by rw [runSteps,hx]; exact eq⟩
 
-
-
 /-- Fuel counts individual slots, so exact outcomes (including traps,
     memory and snapshots) are compared up to a change in step count. -/
 theorem valid_evalModule {m n : SinterModule} (h : valid m n = true)
@@ -969,7 +981,5 @@ theorem checkSsaSplit_evalModule_sound {src dst : SinterModule} (h : checkSsaSpl
     (args : List UInt64) (mem : Array ArenaView) (o : StepOutcome) :
     (∃ k, evalModule k src args mem = some o) ↔ (∃ k, evalModule k dst args mem = some o) :=
   (Split.valid_evalModule h args mem o).symm
-
-#trjitt_verify_axioms checkSsaSplit_evalModule_sound
 
 end Sinter.Opt

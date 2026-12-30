@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Trjitt.AxiomGate
 
 /-! Polynomial basis, bit zero constant. A linear operator proof keeps the
 128-bit algebra independent of the choice of carryless multiplier. -/
@@ -195,29 +194,4 @@ theorem gf128Mul_eq (x y : F) : gf128Mul x y = mul x y := by
   conv => rhs; rw [← split128 x, ← split128 y]
   simp only [add_left, add_right, pow_left, pow_right, power_add]
   ac_rfl
-#trjitt_verify_axioms z_add
-#trjitt_verify_axioms power_add
-#trjitt_verify_axioms eval_add
-#trjitt_verify_axioms power_z
-#trjitt_verify_axioms eval_z
-#trjitt_verify_axioms eval_power
-#trjitt_verify_axioms eval_zero
-#trjitt_verify_axioms exchange
-#trjitt_verify_axioms shift_exact
-#trjitt_verify_axioms basis
-#trjitt_verify_axioms eval_one
-#trjitt_verify_axioms mul_one
-#trjitt_verify_axioms comm
-#trjitt_verify_axioms assoc
-#trjitt_verify_axioms add_left
-#trjitt_verify_axioms add_right
-#trjitt_verify_axioms pow_right
-#trjitt_verify_axioms pow_left
-#trjitt_verify_axioms raw_eval
-#trjitt_verify_axioms eval_stop
-#trjitt_verify_axioms clmul64_eq
-#trjitt_verify_axioms split128
-#trjitt_verify_axioms modulus
-#trjitt_verify_axioms fold64_eq
-#trjitt_verify_axioms gf128Mul_eq
 end Sinter.Splice

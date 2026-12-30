@@ -1,11 +1,33 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Object.Elf64IsaProofs
 import Sinter.Object.Elf64Exe
+import Sinter.Perceus.Anf
 
 /-! Derive the process entry and its bytes from the writer alone. This
     module is a proof client, outside the compiler's execution path. -/
 set_option autoImplicit false
 namespace Sinter.Object.Elf64Exe
 open ZellicX86 Sinter.Object.Elf64Host
+
+private def selectors : List UInt8 → List UInt8 → Bool
+  | [], 0x0f :: 0x0b :: _ => true
+  | op :: ops, 0x83 :: 0xfe :: imm :: 0x0f :: 0x84 :: _ :: _ :: _ :: _ :: rest =>
+    op == imm && selectors ops rest
+  | _, _ => false
+
+open Sinter.Perceus in
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 2000000 in
+/-- Check the actual cmp esi,imm8 / je rel32 chain from the end of
+    the prologue to ud2. Slot 8 belongs to argv alone. -/
+theorem port_selectors :
+    let before : List ProcessOp := [.write,.readFile,.writeFile,.nanos,.append,.decimal,.parseNat,.length]
+    let after : List ProcessOp := [.openHandle,.readHandle,.writeBytes,.getLine,.isEof,
+      .readBinFile,.writeBinFile,.createDir,.createDirAll,.removeFile,.metadata,
+      .symlinkMetadata,.pathExists,.isDir,.readDir,.closeHandle]
+    let codes := before.map ProcessOp.code ++ [8] ++ after.map ProcessOp.code
+    codes = (List.range 25).map Nat.toUInt8 ∧
+      selectors codes (Sinter.Object.LinuxPort.text.drop 38) = true := by decide +kernel
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 16384 in

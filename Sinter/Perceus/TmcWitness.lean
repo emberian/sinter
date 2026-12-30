@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Perceus.TmcAndLayout
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.RuntimeWf
 
 /-! Execution certificates for the destination loop used in the Perceus gate. -/
 set_option autoImplicit false
@@ -8,7 +8,7 @@ namespace Sinter.Perceus
 open Sinter.Ir
 
 namespace Tmc
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 /-- List.map (· + 1) on a monomorphic list. Physical Cons fields are
     [tail | head]. Perceus, not the fixture, selects reset and reuse. -/
@@ -22,6 +22,15 @@ def mapSucc : AnfModule :=
 
 def mapSsa := lower (perceusCompileModule mapSucc) Runtime.runtimeFuncs
 
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 3200000 in
+/-- Check static validity separately from the small-step frame and
+    destination checks below. -/
+theorem mapSsa_wf : checkModuleWf mapSsa = true := by
+  rw [checkModuleWf_eq_fast, Runtime.checkSuffix_eq Runtime.runtimeFuncs Runtime.runtimeFuncs_wf]
+  · decide +kernel
+  · witness_refl
+
 def mapInput (rc : UInt32 := 1) : Array ArenaView :=
   let bs : List UInt8 :=
     [152,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0] ++ List.replicate 112 0 ++
@@ -29,36 +38,85 @@ def mapInput (rc : UInt32 := 1) : Array ArenaView :=
   #[{ basePtr := 0x100000, maskPow2Minus1 := 255, byteLen := 256, bytes := ByteArray.mk { toList := bs } },
     { basePtr := 0x200000, maskPow2Minus1 := 31, byteLen := 64, bytes := ByteArray.mk { toList := List.replicate 64 0 } }]
 
+-- Abstract the one fetch in the existing small-step definition. This
+-- avoids maintaining a second copy of the instruction semantics. The
+-- kernel checks the abstraction by conversion with the original reader.
+private def abstractOp (outer inner : Lean.Name) : Lean.Elab.Term.TermElabM Lean.Expr := do
+  let .defnInfo info ← Lean.getConstInfo outer | throwError "expected a definition"
+  let op ← Lean.getConstInfo inner
+  Lean.Meta.withLocalDeclD `op op.type fun arg => do
+    let body := info.value.replace fun e => if e.isConstOf inner then some arg else none
+    Lean.Meta.mkLambdaFVars #[arg] body
+
+local elab "step_template" : term => abstractOp ``stepState ``SinterFunc.getSlot?
+local elab "eval_template" : term => abstractOp ``evalModule ``runSteps
+
+private def stepWith : (SinterFunc → Nat → Option SinterSlot) →
+    SinterModule → ExecState → Option StepOutcome := step_template
+
+private def indexedStep := stepWith SinterFunc.slotReader
+
+private theorem indexedStep_eq : indexedStep = stepState := by
+  rw [indexedStep, SinterFunc.slotReader_eq]
+  rfl
+
+private def indexedRun : Nat → SinterModule → ExecState → Option StepOutcome
+  | 0, _, _ => none
+  | n+1, m, s =>
+    match indexedStep m s with
+    | none => none
+    | some (.next t) => indexedRun n m t
+    | some done => some done
+
+private theorem indexedRun_eq : indexedRun = runSteps := by
+  funext n m s
+  induction n generalizing s with
+  | zero => rfl
+  | succ n ih =>
+    rw [indexedRun, runSteps, indexedStep_eq]
+    cases stepState m s with
+    | none => rfl
+    | some t => cases t <;> first | rfl | exact ih _
+
+private abbrev Run := Nat → SinterModule → ExecState → Option StepOutcome
+private abbrev Eval := Nat → SinterModule → List UInt64 → Array ArenaView → Option StepOutcome
+private def evalWith : Run → Eval := eval_template
+
+private theorem evalWith_eq : evalWith indexedRun = evalModule := by
+  rw [indexedRun_eq]
+  rfl
+
 /-- Check every small step, including steps between observation points.
     An exhausted run, trap, or transient call frame fails the check. -/
-private def frameFree (m : SinterModule) : Nat → ExecState → Bool
+private def frameFreeWith (step : SinterModule → ExecState → Option StepOutcome) (m : SinterModule) : Nat → ExecState → Bool
   | 0, _ => false
   | fuel+1, s =>
-    s.frames.length == 0 && match stepState m s with
-      | some (.next next) => frameFree m fuel next
+    s.frames.length == 0 && match step m s with
+      | some (.next next) => frameFreeWith step m fuel next
       | some (.returned ..) => true
       | _ => false
 
-def mapWitness : Bool :=
+private def mapWith (step : SinterModule → ExecState → Option StepOutcome) (ev : Eval) : Bool :=
   let m := mapSsa
   let fn := m.funcs[m.entryFunc.toNat]!
   let regs := (Array.replicate fn.numRegs.toNat (0 : UInt64)).set! 0 128
   let s : ExecState := {
     funcId := m.entryFunc, blkId := 0, pc := 0, regs, frames := [], arenas := mapInput 1, snaps := [] }
   fn.getArgs fn.blocks[0]!.paramsOff fn.blocks[0]!.paramsCnt == some [0] &&
-    frameFree m 120 s &&
-    match evalModule 120 m [128] (mapInput 1) with
+    frameFreeWith step m 120 s &&
+    match ev 120 m [128] (mapInput 1) with
     | some (.returned root ars _) =>
       let b := ars[0]!.bytes
       root == 128 && baReadU64LE b 24 == 0 && baReadU64LE b 32 == 1 &&
         baReadU64LE b 136 == tagScalar 0 && baReadU64LE b 144 == 129
     | _ => false
 
+def mapWitness : Bool := mapWith stepState evalModule
 
 /-- Inject a forged pending destination at the generated worker's loop
     header. Even if an earlier pass supplied an alias, the machine must
     trap before writing the base case through that alias. -/
-private def sharedDestinationTrap : Bool :=
+private def trapWith (run : Run) : Bool :=
   let m := mapSsa
   let fn := m.funcs[m.entryFunc.toNat]!
   let header := fn.blocks[1]!
@@ -69,11 +127,13 @@ private def sharedDestinationTrap : Bool :=
   let s : ExecState := {
     funcId := m.entryFunc, blkId := 1, pc := header.startOp, regs,
     frames := [], arenas := mapInput 2, snaps := [] }
-  match runSteps 80 m s with
+  match run 80 m s with
   | some (.trapped 92 ars _) =>
     baReadU64LE ars[0]!.bytes 136 == 1 &&
     baReadU64LE ars[0]!.bytes 128 == packSplitObjHdr 2 1 1 1
   | _ => false
+
+private def sharedDestinationTrap := trapWith runSteps
 
 end Tmc
 
@@ -88,15 +148,15 @@ theorem tooth_tmc_shared_dst_refused :
     readSpine h 1 0 = some (.ctor 1 [.scalar 7, .scalar 0]) ∧
     readSpine bad 1 0 = some (.ctor 1 [.scalar 7, .scalar 9]) ∧
     fill h 0 (.value (.scalar 9)) = none ∧ sharedDestinationTrap = true :=
-  ⟨rfl, rfl, rfl, by decide +kernel⟩
-
-#trjitt_verify_axioms tooth_tmc_shared_dst_refused
-
+  ⟨rfl, rfl, rfl, by
+    refine (congrArg trapWith indexedRun_eq.symm).trans ?_
+    decide +kernel⟩
 
 set_option maxHeartbeats 3200000 in
 set_option maxRecDepth 131072 in
-theorem tmc_list_map_constant_stack_witness : Tmc.mapWitness = true := by decide +kernel
-
-#trjitt_verify_axioms tmc_list_map_constant_stack_witness
+theorem tmc_list_map_constant_stack_witness : Tmc.mapWitness = true := by
+  refine (congrArg (fun op => Tmc.mapWith op evalModule) Tmc.indexedStep_eq.symm).trans ?_
+  refine (congrArg (Tmc.mapWith Tmc.indexedStep) Tmc.evalWith_eq.symm).trans ?_
+  decide +kernel
 
 end Sinter.Perceus

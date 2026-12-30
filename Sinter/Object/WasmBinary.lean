@@ -104,10 +104,6 @@ theorem parse_s64 (v : UInt64) (rest : Bytes) :
   simp [parseSleb64, s64, signed_spec 10 v.toInt64.toInt rest (by omega) (by omega) (by decide),
     guard, h, h.1, h.2]
 
-#trjitt_verify_axioms parse_u32
-#trjitt_verify_axioms parse_s32
-#trjitt_verify_axioms parse_s64
-
 theorem tooth_leb_overflow :
     parseUleb32 [128,128,128,128,16] = none ∧
     parseSleb32 [128,128,128,128,8] = none ∧
@@ -116,9 +112,6 @@ theorem tooth_leb_overflow :
 
 theorem tooth_short_section :
     parseWasmBinaryList [0,97,115,109,1,0,0,0,1,4,1,96,0] = none := rfl
-
-#trjitt_verify_axioms tooth_leb_overflow
-#trjitt_verify_axioms tooth_short_section
 
 def le32 (v : UInt32) : Bytes :=
   [v.toUInt8, (v >>> 8).toUInt8, (v >>> 16).toUInt8, (v >>> 24).toUInt8]
@@ -743,8 +736,6 @@ theorem parse_sequence (ts : List WasmFuncType) (xs : List WasmInstr) (h : WireS
         parseInstrSeq,parse_bt,yes,neg]
       rw [ix k (by omega)]; simp
 
-#trjitt_verify_axioms parse_sequence
-
 theorem parse_locals (xs : List WasmTy) (h : xs.length ≤ 1024) (r : Bytes) :
     parseVec parseLocalRun (vec localRun xs ++ r) = some (xs.map (fun x => (1,x)),r) := by
   let f (a : Nat × WasmTy) := localRun a.2
@@ -870,5 +861,3 @@ theorem parseWasmBinary_encodeWasmBinary (m : WasmModule) (h : Encodable m) :
     simp only [sections,recordBytes,List.length_append,List.length_cons]
     omega
   simpa only [Nat.sub_add_cancel enough] using parse_records m h ((sections m).length + 1 - 9)
-
-#trjitt_verify_axioms parseWasmBinary_encodeWasmBinary

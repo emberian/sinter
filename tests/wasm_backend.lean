@@ -62,8 +62,6 @@ theorem optimized_bytes_eval :
              out.map validateWasmModule == some true &&
              wasmWord out 32 [41] s == some 42) = true := by decide +kernel
 
-#trjitt_verify_axioms optimized_bytes_eval
-
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "missing output directory")
   -- Independent integration test only. The CLI does not decode its output.

@@ -385,35 +385,4 @@ theorem commit_sound (f : Nat) (c : Option (Change ds f)) (g : Nat) (xs : List P
       | none => rfl
       | some v => rw [b h'] at h; contradiction
 
-#trjitt_verify_axioms constant
-#trjitt_verify_axioms later
-#trjitt_verify_axioms chain
-#trjitt_verify_axioms calls
-#trjitt_verify_axioms apply_step
-#trjitt_verify_axioms transfer
-#trjitt_verify_axioms stable
-#trjitt_verify_axioms Settles.unique
-#trjitt_verify_axioms selfEdits
-#trjitt_verify_axioms run_spec
-#trjitt_verify_axioms call_spec
-#trjitt_verify_axioms call_ok
-#trjitt_verify_axioms unfolding_call
-#trjitt_verify_axioms step
-#trjitt_verify_axioms ret
-#trjitt_verify_axioms branch
-#trjitt_verify_axioms let_step
-#trjitt_verify_axioms let_prim
-#trjitt_verify_axioms let_box
-#trjitt_verify_axioms let_call
-#trjitt_verify_axioms tail_call
-#trjitt_verify_axioms case_of
-#trjitt_verify_axioms fits_eq
-#trjitt_verify_axioms has_ok
-#trjitt_verify_axioms Has.eqn
-#trjitt_verify_axioms Has.keep
-#trjitt_verify_axioms Has.set
-#trjitt_verify_axioms edits_of
-#trjitt_verify_axioms transfer_call
-#trjitt_verify_axioms commit_sound
-
 end Sinter.Perceus.Uplift

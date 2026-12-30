@@ -33,7 +33,6 @@ def interpret [DecidableEq α] (p : List (Instr α)) (v : α → F) := p.foldl (
 theorem bits_append {n : Nat} (x y : BitVec n) (i : Nat) :
     BitVec.getLsbD (w := no_index (n+n)) (x ++ y) i = if i < n then y.getLsbD i else x.getLsbD (i-n) :=
   BitVec.getLsbD_append
-#trjitt_verify_axioms bits_append
 
 theorem swap_lo (x : F) : lo (swap64 x) = hi x := by
   apply BitVec.eq_of_getLsbD_eq_iff.mpr
@@ -58,7 +57,4 @@ theorem fold_swap (x : F) :
   rw [fold64, swap_eq, BitVec.xor_assoc, clmul64_eq, clmul64_eq,
       show widen 0x87 = (1 : F) ^^^ widen 0x86 by rfl, Poly.add_right, Poly.mul_one]
 
-#trjitt_verify_axioms swap_lo
-#trjitt_verify_axioms swap_eq
-#trjitt_verify_axioms fold_swap
 end Sinter.Splice

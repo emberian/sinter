@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Perceus.ArrayCow
 
+set_option Elab.async false
 namespace Sinter.Runtime
 open Sinter.Perceus Sinter.Ir
 
@@ -23,7 +24,7 @@ private def cowModule := lowerAnfToSinterModule ⟨[cowDriver],0⟩ runtimeFuncs
 private def inspectCow (m : SinterModule) : Bool :=
   match evalModulePredecoded 2700 m [] (mkFreshHeapArenas 2048 64) with
   | some (ptr, heap :: _) =>
-    let atWord := fun (off : Nat) => Trjitt.FastByteSlab.baReadU64LE ⟨⟨heap⟩⟩ off
+    let atWord := fun (off : Nat) => Sinter.Ir.Slab.baReadU64LE ⟨⟨(heap.drop off).take 8⟩⟩ 0
     let x := atWord (ptr.toNat + 8)
     let y := atWord (ptr.toNat + 16)
     let z := atWord (ptr.toNat + 24)
@@ -35,7 +36,10 @@ private def inspectCow (m : SinterModule) : Bool :=
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 5000000 in
-theorem array_ssa_witness : inspectCow cowModule = true := by decide +kernel
+theorem array_ssa_witness : inspectCow cowModule = true := by
+  unfold inspectCow
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
 
 /-- #tooth. Replace the uniqueness check by an unconditional identity. -/
 private def destructive : SinterFunc :=
@@ -47,10 +51,15 @@ set_option maxRecDepth 131072 in
 set_option maxHeartbeats 5000000 in
 theorem tooth_array_ssa_refuses_destructive_update :
     let m := { cowModule with funcs := cowModule.funcs.set! ArrayLayout.prepare.toNat destructive }
-    checkModuleWf m = true ∧ inspectCow m = false := by decide +kernel
-
-#trjitt_verify_axioms array_ssa_witness
-#trjitt_verify_axioms tooth_array_ssa_refuses_destructive_update
+    checkModuleWf m = true ∧ inspectCow m = false := by
+  dsimp only
+  constructor
+  · rw [checkModuleWf_eq_fast, checkModuleWfFast, Bool.and_eq_true]
+    refine ⟨by decide +kernel, checkParts _ _ 24 ?_ (checkParts _ _ 24 ?_ (checkParts _ _ 24 ?_ ?_))⟩ <;>
+      decide +kernel
+  · unfold inspectCow
+    rw [eval_ready _ _ (by decide +kernel)]
+    decide +kernel
 
 /-- The alternate dynamic scan is impossible for any nonempty raw
     suffix, even for an object whose tag equals the reserved array tag. -/
@@ -73,15 +82,11 @@ theorem raw_excludes_dynamic (h : UInt64) (tail : unpackHdrNumRawWords h ≠ 0) 
     rfl
   simp [evalCmp, ne]
 
-#trjitt_verify_axioms raw_excludes_dynamic
-
 /-- #tooth A tag-only dispatch would treat this raw slot as a length. -/
 theorem tooth_array_tag_with_raw :
     let h := packSplitHdr 1 Perceus.arrayObjTag 0 1
     unpackHdrTag h = Perceus.arrayObjTag ∧ unpackHdrNumRawWords h = 1 ∧
     evalCmp .eq false (h >>> 32) Perceus.arrayObjTag.toUInt64 = 0 :=
   by decide +kernel
-
-#trjitt_verify_axioms tooth_array_tag_with_raw
 
 end Sinter.Runtime

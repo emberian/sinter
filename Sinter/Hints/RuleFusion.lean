@@ -30,8 +30,6 @@ theorem call_ap (f : Meaning) (arg : Graph) (h : f.mask.headD false = false) :
   · rintro ⟨_,x,hf,hx,b,σ,rfl,hb⟩
     exact ⟨b,σ,x,hf,hx,hb⟩
 
-#trjitt_verify_axioms call_ap
-
 def body : Term := .app false (.var 1) (.var 0)
 def comp : Term := .app false (.var 2) body
 def source (b : Term) (k : Nat) : Source :=
@@ -65,10 +63,6 @@ theorem var_iff (σ : List CicVal) (i : Nat) (v : CicVal) :
     exact h
   · intro h; exact ⟨1,h⟩
 
-#trjitt_verify_axioms lam_iff
-#trjitt_verify_axioms delta_iff
-#trjitt_verify_axioms var_iff
-
 theorem capture (ρ : List CicVal) (t : Term) (g f : Graph) :
     ap (ap (succeeds ρ (.delta (.lam false (.lam false t)))) g) f = captured t g f := by
   funext v
@@ -83,8 +77,6 @@ theorem capture (ρ : List CicVal) (t : Term) (g f : Graph) :
   · rintro ⟨u,w,hu,hw,h⟩
     exact ⟨.closure false t [u],w,⟨.closure false (.lam false t) [],u,⟨2,rfl⟩,hu,
       _,_,rfl,⟨1,rfl⟩⟩,hw,_,_,rfl,h⟩
-
-#trjitt_verify_axioms capture
 
 theorem body_iff (g x : CicVal) (σ : List CicVal) (v : CicVal) :
     succeeds (x :: g :: σ) body v ↔ invoke g x v := by
@@ -102,9 +94,6 @@ theorem comp_iff (g f x v : CicVal) :
   · rintro ⟨y,hf,b,σ,hg,hb⟩
     exact ⟨b,σ,y,hg,hf,hb⟩
 
-#trjitt_verify_axioms body_iff
-#trjitt_verify_axioms comp_iff
-
 theorem map_call (ρ : List CicVal) (g x : Graph) :
     observe (call (call (some (meaning ρ (source body 2))) (some g)) (some x)) =
     some (ap g x) := by
@@ -121,9 +110,6 @@ theorem compose_call (ρ : List CicVal) (g f : Graph) :
   rw [call_ap _ _ (by rfl), call_ap _ _ (by rfl)]
   exact congrArg some (capture ρ _ g f)
 
-#trjitt_verify_axioms map_call
-#trjitt_verify_axioms compose_call
-
 theorem fusion (g f x : Graph) :
     ap (captured (.lam false comp) g f) x = ap g (ap f x) := by
   funext v
@@ -137,8 +123,6 @@ theorem fusion (g f x : Graph) :
   · rintro ⟨u,y,hu,⟨w,a,hw,ha,hy⟩,he⟩
     exact ⟨.closure false comp [w,u],a,⟨u,w,hu,hw,⟨1,rfl⟩⟩,ha,_,_,rfl,
       (comp_iff ..).mpr ⟨y,hy,he⟩⟩
-
-#trjitt_verify_axioms fusion
 
 def binary (fn a b : Pat) : Pat := .app (.app fn a) b
 
@@ -159,8 +143,6 @@ theorem models {E : KEnv} (m c : KName)
   cases observe (g.eval E ρ ls σ) <;> cases observe (f.eval E ρ ls σ) <;>
     cases observe (x.eval E ρ ls σ) <;> try rfl
   rw [map_call, map_call, compose_call, map_call, fusion]
-
-#trjitt_verify_axioms models
 
 /-- Inspect the definitions of the two operators at registration. These
 are fixed schemas, independent of the expression being optimized. -/

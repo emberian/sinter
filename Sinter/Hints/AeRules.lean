@@ -104,7 +104,6 @@ theorem rewrite_eval (rs : List UserAeRule) (p : AePat) (env : VReg → UInt64) 
   | bin op x y ihx ihy =>
     rw [rewrite, (extract rs _).property, evalPat, evalPat, ihx, ihy]
 
-#trjitt_verify_axioms rewrite_eval
 end UserAeRule
 
 inductive AeViolation where
@@ -159,12 +158,12 @@ theorem put_ok {env : VReg → UInt64} {t : Symbols} {r : Words}
 
 /-- A trace is also a proof of termination within the decoded slot count.
 High words may be arbitrary throughout. No accepted slot reads them. -/
-theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : Entry m f)
+theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : FuncAt m m.entryFunc f)
     (hb : 0 < f.blocks.size) (a : Array ArenaView) (env : VReg → UInt64) (p : AePat)
     (k : Nat) (pc : UInt32) (t : Symbols) (r u : Words)
     (sz : r.size = f.numRegs.toNat) (agree : Agrees env t r)
     (ok : trace f k pc t = .ok p) (extra : Nat) :
-    runSteps (extra+k) m (state m 0 pc r u a []) =
+    runSteps (extra+k) m (state m.entryFunc 0 pc r u [] a []) =
       some (.returned (evalPat p env) a []) := by
   induction k generalizing pc t r u with
   | zero => simp [trace] at ok
@@ -181,12 +180,12 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : Entry m f)
       have hv : evalAlu op (rd r x) (rd r y) = some (evalPat q env) := by
         rw [← agree x, ← agree y]
         exact total_ok op safe.1 _ _
-      have step : stepState m (state m 0 pc r u a []) =
-          some (.next (state m 0 (pc+1) (wr r d (evalPat q env)) u a [])) := by
+      have step : stepState m (state m.entryFunc 0 pc r u [] a []) =
+          some (.next (state m.entryFunc 0 (pc+1) (wr r d (evalPat q env)) u [] a [])) := by
         unfold stepState
         simp only [state, hi, he, hb', hs, ↓reduceDIte]
         change (match evalAlu op (rd r x) (rd r y) with
-          | some w => some (StepOutcome.next (state m 0 (pc+1) (wr r d w) u a []))
+          | some w => some (StepOutcome.next (state m.entryFunc 0 (pc+1) (wr r d w) u [] a []))
           | none => some (.trapped 1 a [])) = _
         rw [hv]
         rfl
@@ -195,8 +194,8 @@ theorem trace_sound {m : SinterModule} {f : SinterFunc} (hm : Entry m f)
     · rename_i d w hs
       split at ok <;> try contradiction
       rename_i safe
-      have step : stepState m (state m 0 pc r u a []) =
-          some (.next (state m 0 (pc+1) (wr r d w) (wr (pad r.size u) d 0) a [])) := by
+      have step : stepState m (state m.entryFunc 0 pc r u [] a []) =
+          some (.next (state m.entryFunc 0 (pc+1) (wr r d w) (wr (pad r.size u) d 0) [] a [])) := by
         unfold stepState
         simp only [state, hi, he, hb', hs, ↓reduceDIte]
         rfl
@@ -298,8 +297,6 @@ theorem checkAeWithUserRules_eval_sound (rs : List UserAeRule) (src dst : Sinter
   rw [left, right, ← sig.1, ← sig.2, ← eq]
   simp only [UserAeRule.rewrite_eval]
 
-#trjitt_verify_axioms checkAeWithUserRules_eval_sound
-
 namespace DomainAe
 
 /-- Rebuild a compact expression DAG. Previously emitted nodes are shared.
@@ -376,8 +373,6 @@ theorem optimizeAeWithUserRules_checked {rs : List UserAeRule} {m n : SinterModu
   split at ok <;> try contradiction
   cases ok
   exact ⟨by assumption, by assumption⟩
-
-#trjitt_verify_axioms optimizeAeWithUserRules_checked
 
 namespace Bitboard
 
@@ -462,10 +457,5 @@ theorem tooth_candidate_preserves_uninit_reg :
       | none => false
     | .error _ => false) = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_candidate_preserves_uninit_reg
-#trjitt_verify_axioms tooth_dead_division
-#trjitt_verify_axioms two_step
-#trjitt_verify_axioms compact
-#trjitt_verify_axioms tooth_wrong_mask
 end Bitboard
 end Sinter.Hints

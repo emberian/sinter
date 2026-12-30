@@ -75,7 +75,11 @@ set_option Elab.async false
 
 set_option maxHeartbeats 12000000 in
 set_option maxRecDepth 131072 in
-private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by decide +kernel
+private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by
+  rw [checkModuleWf_eq_fast, Sinter.Runtime.checkSuffix_eq Sinter.Runtime.allocatorRuntime
+    Sinter.Runtime.allocatorRuntime_wf]
+  · decide +kernel
+  · witness_refl
 
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 131072 in
@@ -108,8 +112,6 @@ theorem dynamicPapDispatch_eval_sound :
   dsimp only
   rw [dynamicPapWf]
   decide +kernel
-
-#trjitt_verify_axioms dynamicPapDispatch_eval_sound
 
 /-- Emit and dual-ISA certify (`checkHeapX64` + `checkHeapArm64` + standalone ELF/Mach-O)
     the unspecialized dynamic higher-order PAP module (`__sinter_apply_1`), also checking exact

@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
+import Sinter.Backend.HeapCall
+import Sinter.Backend.RuntimeTemplate
 import Sinter.Perceus.HeapProgram
 import Sinter.Isa.FloatSimd
-import ZellicX86.Spec.Step
 
 /-!
 # Single-pass x86-64 Native Emitter & `ZellicX86` Step Proofs (`Sinter.Backend.X64`)
@@ -22,7 +23,7 @@ Compiles `SinterModule` directly to standalone SysV AMD64 machine code (`ByteArr
 3. Backward jumps use rel8 when possible. Forward jumps reserve rel32 fields.
 4. **Pure-Kernel `ZellicX86` Decode & Step Theorems**:
    Proved directly against `ZellicX86.Decode.decode` and `ZellicX86.instruction`.
-   Each public proof is audited by `#trjitt_verify_axioms`.
+   Each public proof is audited by `sinter-check-env`.
 -/
 
 set_option autoImplicit false
@@ -30,7 +31,6 @@ set_option autoImplicit false
 namespace Sinter.Backend.X64
 
 open Sinter.Ir Sinter.Backend
-open ZellicX86
 
 /-! ## 1. Architectural x86-64 Register Encoding (`0..15`) -/
 
@@ -364,8 +364,7 @@ private def callerSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (to
   match live[tokOut.toNat]? with
   | none => callerSaves plan
   | some liveAcross =>
-    callerSavesList (([4, 5, 6, 7, 8, 9] : List PReg).filter fun p =>
-      liveAcross.any fun r => plan.locOf r == .physGpr p)
+    callerSavesList (liveColors plan liveAcross .physGpr [4, 5, 6, 7, 8, 9])
 
 /-- Per-call-site volatile SIMD saves: all allocatable `xmm0..xmm11` are caller-saved on
     SysV AMD64. Save every `physSimd` register holding a value live across `.call` (`tokOut`). -/
@@ -373,8 +372,7 @@ def callerSimdSavesForCall (live : Array (List VReg)) (plan : AllocPlan) (tokOut
   let bank := (List.range 12).map Nat.toUInt8
   let regs := match live[tokOut.toNat]? with
     | none => bank.filter fun p => plan.locs.contains (RegLoc.physSimd p)
-    | some liveAcross => bank.filter fun p =>
-      liveAcross.any fun r => plan.locOf r == RegLoc.physSimd p
+    | some liveAcross => liveColors plan liveAcross .physSimd bank
   regs.map physSimdOf
 
 /-- Save and restore 128-bit XMM registers on the stack in 16-byte-aligned chunks (`0` bytes when empty). -/
@@ -562,7 +560,7 @@ private def emitSimdBinDirect (plan : AllocPlan) (comm : Bool) (pref opc : Encod
   | .physSimd pD, .physSimd p2 =>
     let xD := physSimdOf pD
     let x2 := physSimdOf p2
-    if xD != x2 then
+    if xD != x2 || s1 == s2 then
       loadSimdInto plan s1 xD ++ encSseRR pref opc xD x2
     else if comm then
       match plan.locOf s1 with
@@ -580,7 +578,7 @@ private def emitFpBinCanonDirect (plan : AllocPlan) (comm is64 : Bool) (pref opc
   | .physSimd pD, .physSimd p2 =>
     let xD := physSimdOf pD
     let x2 := physSimdOf p2
-    if xD != x2 then
+    if xD != x2 || s1 == s2 then
       loadSimdInto plan s1 xD ++ encSseRR pref opc xD x2 ++ emitCanonNanRegX64 xD is64
     else if comm then
       match plan.locOf s1 with
@@ -622,9 +620,14 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .i32FromBitsF32 =>
       loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm12 rax false ++ storeFromIntoVReg plan rax dst
     | .f64FromBitsI64 =>
-      loadVRegInto plan s1 rax ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6E) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
+      let d := match plan.locOf dst with
+        | .physSimd p => physSimdOf p
+        | _ => xmm12
+      loadSimdInto plan s1 d ++ storeSimdFrom plan d dst
     | .i64FromBitsF64 =>
-      loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x7E) xmm12 rax true ++ storeFromIntoVReg plan rax dst
+      match plan.locOf s1 with
+      | .physSimd p => storeSimdFrom plan (physSimdOf p) dst
+      | _ => loadSimdInto plan s1 xmm12 ++ storeSimdFrom plan xmm12 dst
     | .f32Add => emitFpBinCanonDirect plan true  false (Encoding.one 0xF3) (Encoding.two 0x0F 0x58) dst s1 s2
     | .f32Sub => emitFpBinCanonDirect plan false false (Encoding.one 0xF3) (Encoding.two 0x0F 0x5C) dst s1 s2
     | .f32Mul => emitFpBinCanonDirect plan true  false (Encoding.one 0xF3) (Encoding.two 0x0F 0x59) dst s1 s2
@@ -704,11 +707,16 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
     | .f64ConvertUI64 =>
       -- CVTSI2SD is signed. In the upper half halve with a sticky low bit
       -- before rounding, then double the result exactly.
-      let cvt := encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) xmm12 rax true
+      let d := match plan.locOf dst with
+        | .physSimd p => physSimdOf p
+        | _ => xmm12
+      let cvt := encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x2A) d rax true
       let high := (Encoding.four 0x48 0x89 0xc2 0x83 ++ Encoding.four 0xe2 1 0x48 0xd1 ++ Encoding.four 0xe8 0x48 0x09 0xd0) ++
-        cvt ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) xmm12 xmm12
-      loadVRegInto plan s1 rax ++ (Encoding.four 0x48 0x85 0xc0 0x78 ++ Encoding.one ((cvt.length+2).toUInt8)) ++
-        cvt ++ (Encoding.two 0xeb high.length.toUInt8) ++ high ++ storeSimdFrom plan xmm12 dst
+        cvt ++ encSseRR (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) d d
+      -- Break the old destination dependency of scalar CVTSI2SD.
+      loadVRegInto plan s1 rax ++ encSseRR Encoding.nil (Encoding.two 0x0F 0x57) d d ++
+        (Encoding.four 0x48 0x85 0xc0 0x78 ++ Encoding.one ((cvt.length+2).toUInt8)) ++
+        cvt ++ (Encoding.two 0xeb high.length.toUInt8) ++ high ++ storeSimdFrom plan d dst
     | .f64PromoteF32 =>
       loadSimdInto plan s1 xmm12 ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x5A) xmm12 xmm12 ++ emitCanonNanX64 true ++ storeSimdFrom plan xmm12 dst
     | .f32DemoteF64 =>
@@ -1114,7 +1122,10 @@ private def emitBodyWith? (heap : Bool) (live : Array (List VReg)) (fn : SinterF
     some <|
     let (pre, rc) := gprInput plan cond rcx
     let test := pre ++ encBinRr true 0x85 rc rc
-    if ty == .f32 || ty == .f64 || ty == .v128 then
+    if ty == .f32 || ty == .f64 then
+      loadVRegInto plan vf rax ++ loadVRegInto plan vt rdx ++ test ++
+        encCmov 5 rax rdx ++ storeFromIntoVReg plan rax dst
+    else if ty == .v128 then
       loadSimdInto plan vf xmm12 ++ loadSimdInto plan vt xmm13 ++ test ++
       (Encoding.four 0x74 0x05 0xF3 0x45 ++ Encoding.three 0x0F 0x6F 0xE5) ++ -- je +5; movdqu xmm12, xmm13
       storeSimdFrom plan xmm12 dst
@@ -1210,6 +1221,12 @@ def emitBodySlot (fn : SinterFunc) (plan : AllocPlan) (funcOffs : Array Nat) (cu
 
 private def tailArgsFit (fn : SinterFunc) (count : UInt8) : Bool :=
   count ≤ 5 || count ≤ fn.arity
+
+-- Scale by two and set the tag without touching flags. The displacement
+-- byte is present even for R13, and REX.X keeps R12 usable as an index.
+private def tagWord (dst src : PReg) : Encoding :=
+  Encoding.four (rex true (dst ≥ 8) (src ≥ 8) (src ≥ 8)) 0x8d
+    (modrm 1 dst 4) (sib 0 src src) ++ Encoding.one 1
 
 /-- When emitting, only the prefix through the current block is known.
 Replay instead supplies the complete offsets and the two witnessed widths.
@@ -1372,36 +1389,68 @@ def heapTargets (m : SinterModule) (entries : Array Nat) :=
 def heapPrologue (fn : SinterFunc) (plan : AllocPlan) : Encoding :=
   heapEntry fn.arity ++ if (flow fn plan true).delayed.isSome then Encoding.nil else (frame fn plan true).1
 
-private def heapMov (store : Bool) (reg index : PReg) (disp : UInt32) : Encoding :=
+private def heapMov (w : MemWidth) (store zext : Bool) (reg index : PReg) (disp : UInt32) : Encoding :=
   let modBits := if disp == 0 then 0 else if disp ≤ 127 then 1 else 2
-  (Encoding.four (rex true (reg ≥ 8) (index ≥ 8) true) (if store then 0x89 else 0x8B) (modrm modBits reg 4) (sib 0 index r11)) ++
-    if disp == 0 then Encoding.nil else if disp ≤ 127 then (Encoding.one disp.toUInt8) else u32LE disp
+  let rexByte := rex (w == .w64 || (!store && !zext)) (reg ≥ 8) (index ≥ 8) true
+  let opcode := if w == .w8 then
+      if store then Encoding.two rexByte 0x88
+      else Encoding.three rexByte 0x0F (if zext then 0xB6 else 0xBE)
+    else Encoding.two rexByte (if store then 0x89 else 0x8B)
+  opcode ++ Encoding.two (modrm modBits reg 4) (sib 0 index r11) ++
+    if disp == 0 then Encoding.nil else if disp ≤ 127 then Encoding.one disp.toUInt8 else u32LE disp
 
-/-- Direct word templates preserve both spill temporaries. A dying index
-    can share its register with the load destination. -/
+-- MOVQ xmm,m64 zeroes the upper lane, as required by f64FromBitsI64.
+def heapFloatLoad (reg index : PReg) (disp : UInt32) : Encoding :=
+  let mode := if disp == 0 then 0 else if disp ≤ 127 then 1 else 2
+  Encoding.four 0xF3 (rex false (reg ≥ 8) (index ≥ 8) true) 0x0F 0x7E ++
+    Encoding.two (modrm mode reg 4) (sib 0 index r11) ++
+    if disp == 0 then Encoding.nil else if disp ≤ 127 then Encoding.one disp.toUInt8 else u32LE disp
+
+-- All allocated registers except the result survive this leaf sequence.
+-- Read the full header, test only its low word and trap before incrementing.
+def retainWord (plan : AllocPlan) (arg dst : VReg) : Encoding :=
+  let (pre,x) := gprInput plan arg rax
+  let inc := encGrp1Imm false 7 rdx (-1) ++ encJcc 5 true encUd2.length ++ encUd2 ++
+    encLeaDisp rdx rdx 1 ++ heapMov .w64 true false rdx x 0
+  let header := heapMov .w64 false true rdx x 0 ++ encBinRr false 0x85 rdx rdx ++
+    encJcc 4 true inc.length ++ inc
+  let check := encGrp1Imm true 7 x 128 ++ encJcc 2 true header.length ++ header
+  pre ++ Encoding.four (rex false false false (x ≥ 8)) 0xF6 (modrm 3 0 x) 1 ++
+    encJcc 5 true check.length ++ check ++ storeFromIntoVReg plan x dst
+
 def heapBodySlotWith? (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   let masked := fun _ : Unit => emitBodyWith? true live fn plan offs pc sl
   match sl with
-  | .sliceLoad .w64 true dst vid idx _ disp =>
-    if !Perceus.heapWord vid disp then masked () else
+  | .sliceLoad w zext dst vid idx _ disp =>
+    if !Perceus.directAccess w vid disp then masked () else
     let (pre, ri) := gprInput plan idx rax
     let (rd, wb) := gprOutput plan dst
-    some (pre ++ heapMov false rd ri disp ++ wb)
-  | .sliceStore .w64 _ vid idx val _ disp =>
-    if !Perceus.heapWord vid disp then masked () else
+    some (pre ++ heapMov w false zext rd ri disp ++ wb)
+  | .sliceStore w _ vid idx val _ disp =>
+    if !Perceus.directAccess w vid disp then masked () else
     let (pre, ri) := gprInput plan idx rax
     let (src, rs) := gprInput plan val rcx
-    some (pre ++ src ++ heapMov true rs ri disp)
+    some (pre ++ src ++ heapMov w true false rs ri disp)
   | _ => masked ()
 
 def heapBodySlot? (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
   heapBodySlotWith? (callLiveTable fn) fn plan offs pc sl
 
-def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
+def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
-  let normal := if heap then heapBodySlotWith? live fn plan offs else emitBodySlotWith? live fn plan offs
+  let normal := if heap then fun pc sl =>
+      let fallback := fun _ : Unit => heapBodySlotWith? live fn plan offs pc sl
+      match sl with
+      | .call .i64 dst _ id off 1 _ =>
+        if image.any (isRetain · id) then
+          match fn.getArgs off 1 with
+          | some [arg] => some (retainWord plan arg dst)
+          | _ => none
+        else fallback ()
+      | _ => fallback ()
+    else emitBodySlotWith? live fn plan offs
   if fn.blocks.size == 1 then normal else
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
@@ -1412,8 +1461,26 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
       | .omit => some Encoding.nil
       | .result => some (encMov64ri rax n)
       | _ => normal (pc + setup.length) sl
-    | .cmp _ is32 d a b =>
+    | .sliceLoad .w64 _ d _ i _ off =>
+      match heap, info.atReg d with
+      | true, .fpLoad out =>
+        let (pre,x) := gprInput plan i rax
+        let dst := match plan.locOf out with
+          | .physSimd p => physSimdOf p
+          | _ => xmm12
+        some (pre ++ heapFloatLoad dst x off ++ storeSimdFrom plan dst out)
+      | _, _ => normal (pc + setup.length) sl
+    | .fpSimd _ d .. =>
+      if heap && info.atReg d == .fpLoaded then some Encoding.nil
+      else normal (pc + setup.length) sl
+    | .cmp cc is32 d a b =>
       match info.atReg d with
+      | .omit => some Encoding.nil
+      | .immediate n =>
+        let (pre,x) := gprInput plan a rax
+        let (dst,wb) := gprOutput plan d
+        let cmp := if n == 0 then encBinRr (!is32) 0x85 x x else encGrp1Imm (!is32) 7 x n.toNat
+        some (pre ++ cmp ++ encSetccInto dst (x64CondCode cc) ++ wb)
       | .flags _ imm =>
         let (pre, lhs) := gprInput plan a rax
         match imm with
@@ -1422,18 +1489,49 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
           let (rhs, r) := gprInput plan b rdx
           some (pre ++ rhs ++ encBinRr (!is32) 0x39 lhs r)
       | _ => normal (pc + setup.length) sl
+    | .alu .or64 d .. =>
+      if info.atReg d == .flags .ult none then some Encoding.nil
+      else normal (pc + setup.length) sl
     | .aluImm .and64 d a 1 =>
-      if info.atReg d == .flags .ne none then
+      if let .oddOrBelow n := info.atReg d then
+        let (pre,x) := gprInput plan a rax
+        let cmp := encGrp1Imm true 7 x n.toNat
+        -- BT x,0 sets CF. Keep it on odd values, otherwise take CF from CMP.
+        some (pre ++ Encoding.four (rex true false false (x ≥ 8)) 0x0F 0xBA (modrm 3 4 x) ++
+          Encoding.one 0 ++ encJcc 2 true cmp.length ++ cmp)
+      else if info.atReg d == .flags .ne none then
         let (pre,r) := gprInput plan a rax
         some (pre ++ (Encoding.four (rex false false false (r ≥ 8)) 0xF6 (modrm 3 0 r) 1))
       else normal (pc + setup.length) sl
     | .aluImm op d a n =>
       match info.atReg d with
+      | .tag =>
+        let (pre,src) := gprInput plan a rax
+        let (dst,wb) := gprOutput plan d
+        some (pre ++ tagWord dst src ++ wb)
+      | .copy => some (copyGpr plan plan a d)
       | .omit | .flags .. => some Encoding.nil
       | _ => match op, n, plan.locOf a, plan.locOf d with
         | .sub64, 1, .physGpr s, .physGpr dst =>
           some (encLeaDisp (physGprOf dst) (physGprOf s) (-1))
         | _, _, _, _ => normal (pc + setup.length) sl
+    | .alu .and64 d a b =>
+      if info.atReg d == .flags .ne none then
+        let (lhs,x) := gprInput plan a rax
+        let (rhs,y) := gprInput plan b rdx
+        some (lhs ++ rhs ++ encBinRr true 0x85 x y)
+      else normal (pc + setup.length) sl
+    | .select .i64 d _ a b =>
+      match info.atReg d with
+      | .selectFlags cc =>
+        let (yes,x) := gprInput plan a rdx
+        let (no,y) := gprInput plan b rax
+        let (dst,wb) := gprOutput plan d
+        let op := x64CondCode cc
+        let choose := if dst == x then encCmov (op ^^^ 1) dst y
+          else encMov64rr dst y ++ encCmov op dst x
+        some (yes ++ no ++ choose ++ wb)
+      | _ => normal (pc + setup.length) sl
     | .alu .add64 d a b =>
       match plan.locOf a, plan.locOf b, plan.locOf d with
       | .physGpr ra, .physGpr rb, .physGpr rd =>
@@ -1447,11 +1545,9 @@ def bodyWithFrame (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (pl
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes
 
-
-
 def bodyTemplate (heap : Bool) (live : Array (List VReg)) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
-  bodyWithFrame heap live fn plan offs info ((frame fn plan heap).1)
+  bodyWithFrame heap none live fn plan offs info ((frame fn plan heap).1)
 
 private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : PreparedFunc :=
   let plan := TreeScan.allocateWith fn d.flow d.points (if heap then 9 else 10) 12 [0,1,2,3]
@@ -1468,19 +1564,24 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
 
 /-- Emit each block once, then resolve the fixed-width fields. Internal
 heap calls enter after the public bridge. Observations use absolute PCs. -/
-private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
-    (port : Option (Nat × Encoding) := none) : Option (ByteArray × X64ModWitness) := do
+private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
+    (seed : NativeImage X64FuncWitness) (port : Option (Nat × Encoding) := none)
+    (plans : Array PreparedFunc := #[]) (callees : SinterModule := m) : Option (NativeImage X64FuncWitness) := do
   let nf := m.funcs.size
-  let mut cursor : Nat := 0
+  let start := seed.funcs.size
+  guard (decoded.size + start == nf)
+  let mut cursor := seed.buf.size
   let mut revChunks : List (List UInt8) := []
   let mut fixes : Array Fixup := #[]
-  let mut obs : Array ObserveEntry := #[]
-  let mut funcs : Array X64FuncWitness := Array.emptyWithCapacity nf
-  let mut targets := Array.emptyWithCapacity nf
-  let mut blocks := Array.emptyWithCapacity nf
-  for fi in List.range nf do
+  let mut obs := seed.buf.obs
+  let mut funcs := seed.funcs
+  let mut targets := seed.targets
+  let mut blocks := seed.blocks
+  for fi in [start:nf] do
     let fn ← m.funcs[fi]?
-    let p := prepare fn (← decoded[fi]?) heap
+    let p ← match plans[fi-start]? with
+      | some ready => pure ready
+      | none => do pure (prepare fn (← decoded[fi-start]?) heap)
     let entry := cursor
     -- The port occupies its declared call index. CodeBuf resolves callers
     -- to this entry alongside every other forward or backward target.
@@ -1499,7 +1600,7 @@ private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array Decode
     if p.info.delayed.isNone then
       let (c', r', f') := CodeBuf.appendChunk p.setup cursor revChunks fixes
       cursor := c'; revChunks := r'; fixes := f'
-    let body := bodyWithFrame heap p.callLiveByTok fn p.plan #[] p.info p.setup
+    let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
     let mut points := p.plan.liveAtObs
     let mut offsets := Array.emptyWithCapacity p.blocks.size
     let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
@@ -1538,9 +1639,35 @@ private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array Decode
     guard (cursor - entry ≤ 2147483648)
     funcs := funcs.push ⟨p.plan, entry, offsets, flags⟩
     blocks := blocks.push offsets
-  let buf : CodeBuf := { bytes := ByteArray.mk ⟨revChunks.reverse.flatten⟩, fixups := fixes, obs := obs }
-  let out ← buf.resolve targets blocks
-  return (out.bytes, ⟨funcs, out.obs⟩)
+  let suffix := ByteArray.mk ⟨revChunks.reverse.flatten⟩
+  return ⟨⟨seed.buf.bytes ++ suffix, fixes, obs⟩,funcs,targets,blocks⟩
+
+private def finishImage (img : NativeImage X64FuncWitness) : Option (ByteArray × X64ModWitness) := do
+  let out ← img.buf.resolve img.targets img.blocks
+  return (out.bytes, ⟨img.funcs,out.obs⟩)
+
+private def emitDecoded (heap : Bool) (m : SinterModule) (decoded : Array DecodedFunc)
+    (port : Option (Nat × Encoding) := none) : Option (ByteArray × X64ModWitness) := do
+  finishImage (← emitImage heap m decoded {} port)
+
+def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
+    Option (RuntimeTemplate X64FuncWitness) := do
+  -- A template contains one function, but its calls still use unpruned
+  -- runtime ordinals. Inspect that image for the same retain inlining
+  -- decision that fresh emission makes after relocation.
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {}
+    (callees := { funcs := Runtime.runtimeFuncs, entryFunc := 0 })).template
+
+/-- Prepare user functions lazily for this ISA. Even an unchanged job
+    lays out every user block and resolves the complete call graph. -/
+def prepareSpliced (src : SinterModule ⊕ Perceus.HeapProgram) (users : Array DecodedFunc) :
+    NativeImage X64FuncWitness → Option (ByteArray × X64ModWitness) :=
+  let m := src.elim id (·.ir)
+  let plans := Thunk.mk fun _ =>
+    users.mapIdx fun i d => prepare m.funcs[m.funcs.size - users.size + i]! d src.isRight
+  fun seed => do
+    guard (users.size + seed.funcs.size == m.funcs.size)
+    finishImage (← emitImage src.isRight m users seed (plans := plans.get))
 
 /-- A shared decode must come from this exact input. Heap addressing is
 available only through the lowering pipeline's provenance witness. -/
@@ -1580,8 +1707,6 @@ theorem emitSupported_eq (m : SinterModule) (wf : checkModuleWf m = true)
   simp only [emitModuleX64, emitModuleX64OfWf, wf, ↓reduceDIte, emitSupported]
   exact (Option.some_get supported).symm
 
-#trjitt_verify_axioms emitSupported_eq
-
 def emitHeapX64 (p : Perceus.HeapProgram) : Option (ByteArray × X64ModWitness) :=
   if checkModuleWf p.ir then emitWith true p.ir else none
 
@@ -1596,8 +1721,6 @@ theorem call_register_shuffle :
       encMov64rr r8 rsi ++ encMov64rr rsi rax ++ encLoad64Disp r9 rbp (-48) ++ encMov64rr rdi r15).view ∧
     (List.range 11).map (fun n => (callerSaves { plan with numPhysUsed := n.toUInt8 }).length) =
       [0, 0, 0, 0, 0, 2, 2, 4, 4, 6, 6] := by decide +kernel
-
-#trjitt_verify_axioms call_register_shuffle
 
 /-- When call-crossing values fit in callee-saved GPRs (`0..3`) and leaf values use
     caller-saved GPRs (`4..9`), per-call-site volatile saves shrink to `0` PUSH/POPs. -/
@@ -1646,192 +1769,5 @@ theorem frameLayout_rsp_aligned (fn : SinterFunc) (plan : AllocPlan) (heap : Boo
     · simp only [hev, beq_self_eq_true, ↓reduceIte]; omega
     · have hne : (sLen % 2 == 0) = false := beq_eq_false_iff_ne.mpr hev
       simp only [hne, Bool.false_eq_true, ↓reduceIte]; omega
-
-#trjitt_verify_axioms call_crossing_zero_caller_saves_x64
-#trjitt_verify_axioms frameLayout_rsp_aligned
-
-/-! ## 6. Authoritative `ZellicX86.Decode.decode` & `ZellicX86.instruction` Certification -/
-
-/-- Fetch stream starting with concrete `prefixBytes` followed by arbitrary trailing bytes `tail`. -/
-def fetchStream (prefixBytes : List UInt8) (tail : Nat → Option ZellicX86.Byte) (i : Nat) :
-    Option ZellicX86.Byte :=
-  match prefixBytes.drop i with
-  | b :: _ => some b.toBitVec
-  | []     => tail (i - prefixBytes.length)
-
-theorem decode_x64_atomics (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    (∃ i, Decode.decode feat (fetchStream lockCmpxchg.view tail) = .ok i ∧
-      i.mn = .cmpxchg ∧ i.lock = true ∧ i.len = 5) ∧
-    (∃ i, Decode.decode feat (fetchStream lockXadd.view tail) = .ok i ∧
-      i.mn = .xadd ∧ i.lock = true ∧ i.len = 5) ∧
-    (∃ i, Decode.decode feat (fetchStream swapMem.view tail) = .ok i ∧ i.mn = .xchg ∧ i.len = 3) ∧
-    (∃ i, Decode.decode feat (fetchStream mfence.view tail) = .ok i ∧ i.mn = .mfence ∧ i.len = 3) :=
-  ⟨⟨_,rfl,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl⟩, ⟨_,rfl,rfl,rfl⟩⟩
-
-#trjitt_verify_axioms decode_x64_atomics
-
-/-- Universal `ZellicX86.Decode.decode` certification for `REX.W MOV r64, r64` (`encMov64rr` when `dst ≠ src`),
-    `XOR eax, eax` (`encMov64ri rax 0`), `ADD rax, rdx` (`48 01 D0`), `SUB rax, rdx` (`48 29 D0`),
-    `AND rax, rdx` (`48 21 D0` — the branchless power-of-two spatial SFI mask instruction!),
-    `JMP rel32`, and `RET` (`C3`) across **all** trailing instruction bytes `tail`! -/
-theorem decode_x64_and64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x21 rax rdx).view tail) = .ok inst ∧
-      inst.mn = .and ∧ inst.len = 3 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-theorem decode_x64_add64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x01 rax rdx).view tail) = .ok inst ∧
-      inst.mn = .add ∧ inst.len = 3 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-theorem decode_x64_sub64_rax_rdx (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream (encBinRr true 0x29 rax rdx).view tail) = .ok inst ∧
-      inst.mn = .sub ∧ inst.len = 3 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-theorem decode_x64_ret (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream encRet.view tail) = .ok inst ∧
-      inst.mn = .ret ∧ inst.len = 1 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-theorem decode_x64_ud2 (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat (fetchStream encUd2.view tail) = .ok inst ∧
-      inst.mn = .ud2 ∧ inst.len = 2 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms decode_x64_and64_rax_rdx
-#trjitt_verify_axioms decode_x64_add64_rax_rdx
-#trjitt_verify_axioms decode_x64_sub64_rax_rdx
-#trjitt_verify_axioms decode_x64_ret
-#trjitt_verify_axioms decode_x64_ud2
-
-/-- Full `ZellicX86.instruction` execution theorem for our branchless spatial-SFI `AND rax, rdx`
-    mask instruction (`48 21 D0`): for ANY `Profile`, ANY `ZellicX86.State` `s` (`tf = false`) whose
-    instruction fetch at `s.cpu.rip` reads `[0x48, 0x21, 0xD0]`, and ANY oracle answer stream `o`
-    (covering all Intel SDM undefined `AF` flag choices!), `ZellicX86.instruction prof s` steps cleanly
-    to `.running s'` with `s'.cpu.rip = s.cpu.rip.add 3`, `s'.cpu.gpr.rax = s.cpu.gpr.rax &&& s.cpu.gpr.rdx`,
-    `s'.proc = s.proc`, and all other GPRs (`rcx..r15`) strictly preserved! -/
-theorem step_x64_and64_rax_rdx (prof : Profile) (s : State) (o : Oracle) (t : Nat)
-    (htf : s.cpu.rflags.tf = false)
-    (hf0 : fetchByte prof.feat s 0 = some 0x48#8)
-    (hf1 : fetchByte prof.feat s 1 = some 0x21#8)
-    (hf2 : fetchByte prof.feat s 2 = some 0xD0#8) :
-    ∃ s' t', (instruction prof s).runStream o t = (.running s' none, t') ∧
-      s'.cpu.rip = s.cpu.rip.add 3 ∧
-      s'.cpu.gpr.rax = (s.cpu.gpr.rax &&& s.cpu.gpr.rdx) ∧
-      s'.cpu.gpr.rdx = s.cpu.gpr.rdx ∧
-      s'.cpu.gpr.rsp = s.cpu.gpr.rsp ∧
-      s'.cpu.gpr.rbp = s.cpu.gpr.rbp ∧
-      s'.cpu.gpr.r15 = s.cpu.gpr.r15 ∧
-      s'.proc = s.proc := by
-  have hfun : fetchByte prof.feat s =
-      fetchStream (encBinRr true 0x21 rax rdx).view (fun k => fetchByte prof.feat s (k + 3)) := by
-    funext i
-    match i with
-    | 0 => exact hf0
-    | 1 => exact hf1
-    | 2 => exact hf2
-    | k + 3 =>
-      rw [show (encBinRr true 0x21 rax rdx).view = [0x48,0x21,0xd0] from rfl]
-      simp [fetchStream]
-  have hdec : Decode.decode prof.feat (fetchByte prof.feat s) =
-      .ok { mn := .and, opsz := 64, ops := [.reg ⟨64, 0, false⟩, .reg ⟨64, 2, false⟩],
-            len := 3, rep := none, lock := false, mask := none, zero := false, fop := 0 } := by
-    rw [hfun]
-    rfl
-  unfold instruction
-  simp only [htf, Bool.false_eq_true, ↓reduceIte, hdec]
-  have hsetW (x : BitVec 64) : x.setWidth 64 = x := by
-    simp
-  simp only [ZellicX86.exec, ZellicX86.Sem.and, ZellicX86.alu, ZellicX86.logicOp,
-             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done,
-             ZellicX86.Prog.readReg, ZellicX86.Prog.writeReg, ZellicX86.Prog.readFlags,
-             ZellicX86.Prog.writeFlags, ZellicX86.Prog.undefined, ZellicX86.Prog.undefinedBit,
-             ZellicX86.Prog.bind, ZellicX86.Op.Ret, ZellicX86.State.modCpu,
-             Bind.bind, Pure.pure, regOf, hsetW]
-  exact ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms step_x64_and64_rax_rdx
-
-/-- Universal `ZellicX86.Decode.decode` certification for our fused memory-operand spatial-SFI
-    mask instruction `AND rax, QWORD PTR [r15 + 8]` (`[rex true false false true, 0x23] ++ memBaseDisp rax r15 8`
-    = `[0x49, 0x23, 0x47, 0x08]`) emitted by `emitSliceAddress` across all trailing bytes `tail`. -/
-theorem decode_x64_and64_rax_mem_r15 (feat : Features) (tail : Nat → Option ZellicX86.Byte) :
-    ∃ inst, Decode.decode feat
-        (fetchStream (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view tail) = .ok inst ∧
-      inst.mn = .and ∧ inst.len = 4 := by
-  exact ⟨_, rfl, rfl, rfl⟩
-
-#trjitt_verify_axioms decode_x64_and64_rax_mem_r15
-
-/-- Full `ZellicX86.instruction` execution theorem for the fused memory-source spatial-SFI mask
-    `AND rax, QWORD PTR [r15 + 8]` (`49 23 47 08`): whenever the 8-byte arena-view mask word at
-    `r15 + 8` passes canonical & page-fault checks (`ac = false`, `any !canonical = false`,
-    `faultingPages = []`), `rax` is bitwise masked in place by
-    `ofBytesLE 64 (readBytes s.proc.mm.mem (s.cpu.gpr.r15 + 8#64) 8)`, `rip` advances by 4,
-    memory `s'.proc = s.proc` is unchanged, and `rsp`/`rbp`/`r15` are preserved across all oracle choices. -/
-theorem step_x64_and64_rax_mem_r15 (prof : Profile) (s : State) (o : Oracle) (t : Nat)
-    (htf : s.cpu.rflags.tf = false)
-    (hac : s.cpu.rflags.ac = false)
-    (hf0 : fetchByte prof.feat s 0 = some 0x49#8)
-    (hf1 : fetchByte prof.feat s 1 = some 0x23#8)
-    (hf2 : fetchByte prof.feat s 2 = some 0x47#8)
-    (hf3 : fetchByte prof.feat s 3 = some 0x08#8)
-    (hcan : (byteAddrs (s.cpu.gpr.r15 + 8#64) 8).any (fun a => !a.canonical prof.feat.la57) = false)
-    (hflt : faultingPages prof.feat s.cpu.pkru s.proc.mm.mem .read (byteAddrs (s.cpu.gpr.r15 + 8#64) 8) = []) :
-    ∃ s' t', (instruction prof s).runStream o t = (.running s' none, t') ∧
-      s'.cpu.rip = s.cpu.rip.add 4 ∧
-      s'.cpu.gpr.rax =
-        (s.cpu.gpr.rax &&& ofBytesLE 64 (readBytes s.proc.mm.mem (s.cpu.gpr.r15 + 8#64) 8)) ∧
-      s'.cpu.gpr.rsp = s.cpu.gpr.rsp ∧
-      s'.cpu.gpr.rbp = s.cpu.gpr.rbp ∧
-      s'.cpu.gpr.r15 = s.cpu.gpr.r15 ∧
-      s'.proc = s.proc := by
-  have hfun : fetchByte prof.feat s =
-      fetchStream (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view
-        (fun k => fetchByte prof.feat s (k + 4)) := by
-    funext i
-    match i with
-    | 0 => exact hf0
-    | 1 => exact hf1
-    | 2 => exact hf2
-    | 3 => exact hf3
-    | k + 4 =>
-      rw [show (Encoding.two (rex true false false true) 0x23 ++ memBaseDisp rax r15 8).view =
-        [0x49,0x23,0x47,0x08] from rfl]
-      simp [fetchStream]
-  have hdec : Decode.decode prof.feat (fetchByte prof.feat s) =
-      .ok { mn := .and, opsz := 64,
-            ops := [.reg ⟨64, 0, false⟩,
-                    .mem { seg := none, base := some 15, index := none, scale := 1,
-                           disp := 8, ripRel := false, addr32 := false, width := 64 }],
-            len := 4, rep := none, lock := false, mask := none, zero := false, fop := 0 } := by
-    rw [hfun]; rfl
-  unfold instruction
-  dsimp only []
-  rw [hdec]
-  simp only [htf, Bool.false_eq_true, ↓reduceIte]
-  have hsetW (x : BitVec 64) : x.setWidth 64 = x := by
-    simp
-  have hval15 : (Fin.ofNat 16 15 : Fin 16).val = 15 := rfl
-  have haddr : s.cpu.gpr.r15 + (0 : BitVec 64) * 1#64 + 8#64 = s.cpu.gpr.r15 + 8#64 := by
-    have h0 : (0 : BitVec 64) * 1#64 = 0#64 := rfl
-    rw [h0, BitVec.add_zero]
-  simp only [ZellicX86.exec, ZellicX86.Sem.and, ZellicX86.alu, ZellicX86.logicOp,
-             ZellicX86.readOp, ZellicX86.writeOp, ZellicX86.done,
-             ZellicX86.memRef, ZellicX86.effOffset,
-             ZellicX86.Prog.read, ZellicX86.Prog.readReg, ZellicX86.Prog.writeReg,
-             ZellicX86.Prog.readFlags, ZellicX86.Prog.writeFlags,
-             ZellicX86.Prog.undefined, ZellicX86.Prog.undefinedBit,
-             ZellicX86.Prog.bind, ZellicX86.Prog.run,
-             ZellicX86.Op.Ret, ZellicX86.State.modCpu,
-             ZellicX86.checkAccess, ZellicX86.checkBytes,
-             Bind.bind, Pure.pure,
-             ZellicX86.Req.bind, ZellicX86.Req.request, ZellicX86.Req.runStream,
-             Gprs.get, regOf, hval15, hsetW, haddr, hac, hcan, hflt, Bool.false_eq_true, ↓reduceIte]
-  refine ⟨_, _, rfl, rfl, ?_, rfl, rfl, rfl, rfl⟩
-  simp [ZellicX86.State.modCpu, Gprs.set]
-
-#trjitt_verify_axioms step_x64_and64_rax_mem_r15
 
 end Sinter.Backend.X64

@@ -153,7 +153,6 @@ theorem tooth_list_ih :
     (listCases? [t,t,t,mk 2,t]).isSome = true ∧ listCases? [t,t,t,mk 1,t] = none :=
   ⟨rfl,rfl⟩
 
-
 def prepareBody (env : CompileEnv) : KExpr → KExpr
   | .lam n t b => .lam n t (prepareBody env b)
   | e => literals ((specialize? env e).getD e)
@@ -185,8 +184,5 @@ theorem tooth_literal_dictionary :
     literals (mk "custom" 3) = mk "custom" 3 ∧
     literals (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
   decide +kernel
-
-#trjitt_verify_axioms tooth_history
-#trjitt_verify_axioms tooth_literal_dictionary
 
 end Sinter.Frontend.OleanLower

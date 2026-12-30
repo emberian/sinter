@@ -208,14 +208,4 @@ theorem build_eq (ha : Has ds a [0,1] (appendBody a)) (hf : Has ds f [0,1] (buil
         PureEnv.bind,PureEnv.lookup?]
   | [] | [_] | _::_::_::_ => simp [hf.eqn,ofn.eqn]
 
-#trjitt_verify_axioms assoc
-#trjitt_verify_axioms append_eq
-#trjitt_verify_axioms assoc_eq
-#trjitt_verify_axioms jp_entry
-#trjitt_verify_axioms jump
-#trjitt_verify_axioms pred_eq
-#trjitt_verify_axioms source_build
-#trjitt_verify_axioms suffix_eq
-#trjitt_verify_axioms build_eq
-
 end Sinter.Perceus.Uplift

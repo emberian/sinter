@@ -988,43 +988,6 @@ theorem decl_ok : Local decl := by
     simpa using hb.more (ps := d.params.map Prod.fst) (vs := vs) (by simp [hl])
   · exact fun n => (self ds n).1 _ _ _
 
-#trjitt_verify_axioms installedAppend
-#trjitt_verify_axioms Ready.pair
-#trjitt_verify_axioms fvVars
-#trjitt_verify_axioms agreeVars
-#trjitt_verify_axioms distinct_ok
-#trjitt_verify_axioms push_old
-#trjitt_verify_axioms installed
-#trjitt_verify_axioms wrap_ok
-#trjitt_verify_axioms tailResult
-#trjitt_verify_axioms stableJ
-#trjitt_verify_axioms evalAppend
-#trjitt_verify_axioms exactCall
-#trjitt_verify_axioms etaCall
-#trjitt_verify_axioms constantLet
-#trjitt_verify_axioms invariant_value
-#trjitt_verify_axioms loop_ok
-#trjitt_verify_axioms recursive_ok
-#trjitt_verify_axioms counted_guard
-#trjitt_verify_axioms Carrier.hot
-#trjitt_verify_axioms Carrier.cold
-#trjitt_verify_axioms Carrier.carry
-#trjitt_verify_axioms Carrier.sound
-#trjitt_verify_axioms decl_ok
-
-#trjitt_verify_axioms saturated
-#trjitt_verify_axioms removeSite
-#trjitt_verify_axioms appendNone
-#trjitt_verify_axioms forward
-#trjitt_verify_axioms entryRegion
-#trjitt_verify_axioms walk
-#trjitt_verify_axioms contify
-#trjitt_verify_axioms extract
-#trjitt_verify_axioms carried
-#trjitt_verify_axioms plainLoop
-#trjitt_verify_axioms floatLoop
-#trjitt_verify_axioms tryFloat
-
 end CallArity
 
 open CallArity in
@@ -1043,5 +1006,4 @@ theorem callArityExitify_sound (m : AnfModule) (xs : List PureVal) (v : PureVal)
     obtain ⟨i,hi⟩ := (run (j+1)).2 j (by omega) v h
     exact ⟨i,hi i (Nat.le_refl _)⟩
 
-#trjitt_verify_axioms callArityExitify_sound
 end Sinter.Perceus

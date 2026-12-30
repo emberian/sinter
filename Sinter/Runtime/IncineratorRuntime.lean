@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Ir.EvalFast
 import Sinter.Runtime.IncineratorGc
-import Sinter.Runtime.Allocator
+import Sinter.Runtime.AllocatorProofs
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Host
 import Sinter.Object.MachO64Host
@@ -22,7 +23,7 @@ namespace Sinter.Runtime.IncineratorRuntime
 
 open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Runtime.IncineratorGc
 open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
-open Trjitt.FastByteSlab
+open Sinter.Ir.Slab
 
 abbrev SizeClass := Fin 6
 def stride (c : SizeClass) : Nat := 2 ^ (c.val + 4)
@@ -90,12 +91,6 @@ theorem slot_roundtrip (b : UInt64) (aligned : b.toNat % 32768 = 0)
   rw [Nat.shiftLeft_eq, Nat.succ_mul, ← Nat.add_assoc]
   exact stop
 
-#trjitt_verify_axioms class_examples
-#trjitt_verify_axioms routes_least
-#trjitt_verify_axioms slot_bounds
-#trjitt_verify_axioms segments_disjoint
-#trjitt_verify_axioms slot_roundtrip
-
 theorem routes_none_iff (n : Nat) : sizeClassOfBytes n = none ↔ 512 < n := by
   unfold sizeClassOfBytes
   repeat' split
@@ -139,11 +134,6 @@ theorem reserved_survive (s : Segment) (c : SizeClass)
     rfl
   · simp only [Segment.isOwned, sweepSegmentBitwise, Segment.ofWords]
     exact p
-
-#trjitt_verify_axioms routes_none_iff
-#trjitt_verify_axioms slots_disjoint
-#trjitt_verify_axioms segment_view_index
-#trjitt_verify_axioms reserved_survive
 
 /-! ## Native procedures
 
@@ -260,25 +250,23 @@ def sweepSegment2048 : SinterFunc := sweepKernel 20
 def runtime : SinterModule :=
   { funcs := #[allocFast, freePerceus, promoteShared, sweepSegment2048], entryFunc := 0 }
 
-theorem module_wf : checkModuleWf runtime = true := by decide +kernel
+theorem module_wf : checkModuleWf runtime = true := by
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
 
 /-- #tooth A return ignoring the summary write is refused. -/
 theorem tooth_stale_summary :
-    checkModuleWf { funcs := #[sweepKernel 19], entryFunc := 0 } = false := by decide +kernel
-
-#trjitt_verify_axioms module_wf
-#trjitt_verify_axioms tooth_stale_summary
-
+    checkModuleWf { funcs := #[sweepKernel 19], entryFunc := 0 } = false := by
+  rw [checkModuleWf_eq_fast]
+  decide +kernel
 
 -- A small guarded view suffices for this prefix of a segment. Using the
 -- interpreter on the packed functions checks the token sequence, addresses
 -- and actual field layout together.
 private def fixture (phase : UInt64) : ArenaView :=
-  let bytes := ByteArray.mk { toList := List.replicate 2064 0 }
-  let bytes := baWriteU64LE bytes 784 5
-  let bytes := baWriteU64LE bytes 792 phase
-  let bytes := baWriteU64LE bytes 800 0x0002000a00000001
-  let bytes := baWriteU64LE bytes 808 1024
+  let bytes := ByteArray.mk ⟨List.replicate 784 0 ++
+    ([5, phase, 0x0002000a00000001, 1024] : List UInt64).foldr SinterFunc.prependWord
+      (List.replicate (2064-816) 0)⟩
   { basePtr := 0x18000, maskPow2Minus1 := 2047, byteLen := 2048, bytes }
 
 private def invoke (v : ArenaView) (id : UInt16) (xs : List UInt64) : Option (UInt64 × ArenaView) :=
@@ -286,15 +274,9 @@ private def invoke (v : ArenaView) (id : UInt16) (xs : List UInt64) : Option (UI
   -- uses word lists so kernel reduction need not replay hundreds of
   -- packed slab reads and byte-array rewrites per invocation.
   let m := { runtime with entryFunc := id }
-  if id == 3 then
-    match evalModulePredecoded 460 m xs #[v] with
-    | some (r, [bytes]) => some (r, { v with bytes := ByteArray.mk ⟨bytes⟩ })
-    | _ => none
-  else
-    -- Promotion uses a 32-bit RC store, outside the word evaluator.
-    match evalModule 100 m xs #[v] with
-    | some (.returned r vs _) => some (r, vs[0]!)
-    | _ => none
+  match evalModulePredecoded 460 m xs #[v] with
+  | some (r, [bytes]) => some (r, { v with bytes := ByteArray.mk ⟨bytes⟩ })
+  | _ => none
 
 -- The two native replays and the interpreter witnesses have disjoint
 -- reduction graphs. Release each one before starting the next.
@@ -344,12 +326,6 @@ theorem cursor_fallback :
     let b := baWriteU64LE (baWriteU64LE v.bytes 776 63) 0 0x8000000000000001
     (invoke { v with bytes := b } 0 [1]).map Prod.fst = some 1056 := by decide +kernel
 
-#trjitt_verify_axioms cursor_fallback
-#trjitt_verify_axioms packed_lifecycle
-#trjitt_verify_axioms black_promotion
-#trjitt_verify_axioms tooth_wrong_class_or_full
-#trjitt_verify_axioms tooth_corrupt_high_summary_refused
-
 private def flip (code : ByteArray) : ByteArray :=
   ByteArray.mk { toList := code.data.toList.set 0 (code.get! 0 ^^^ 1) }
 
@@ -358,44 +334,17 @@ theorem x64_certified :
     (match X64.emitModuleX64 runtime with
      | some (code, w) => checkNativeModuleX64 runtime code w &&
         !checkNativeModuleX64 runtime (flip code) w
-     | none => false) = true := by decide +kernel
+     | none => false) = true := by
+  simp only [X64.emitModuleX64, checkNativeModuleX64, module_wf, ↓reduceDIte]
+  decide +kernel
 
 /-- #tooth A bit flip preserves AArch64 alignment but invalidates the certificate. -/
 theorem arm64_certified :
     (match Arm64.emitModuleArm64 runtime with
      | some (code, w) => checkNativeModuleArm64 runtime code w &&
         !checkNativeModuleArm64 runtime (flip code) w
-     | none => false) = true := by decide +kernel
-
-#trjitt_verify_axioms x64_certified
-#trjitt_verify_axioms arm64_certified
+     | none => false) = true := by
+  simp only [Arm64.emitModuleArm64, checkNativeModuleArm64, module_wf, ↓reduceDIte]
+  decide +kernel
 
 end Sinter.Runtime.IncineratorRuntime
-
-open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Runtime.IncineratorRuntime
-open Sinter.Object.Elf64Host Sinter.Object.MachO64Host
-
-/-- Emit both images, refusing a stale witness, malformed module or dependent image. -/
-def main (args : List String) : IO UInt32 := do
-  let dir := args.headD "."
-  IO.FS.createDirAll dir
-  unless checkModuleWf runtime do throw (IO.userError "invalid SSA")
-  let some (x, xw) := X64.emitModuleX64 runtime | throw (IO.userError "x86 emission")
-  let some (a, aw) := Arm64.emitModuleArm64 runtime | throw (IO.userError "ARM emission")
-  unless checkNativeModuleX64 runtime x xw && checkNativeModuleArm64 runtime a aw do
-    throw (IO.userError "native certificate")
-  let ids := List.range runtime.funcs.size
-  let elf := writeHostElf64So (ids.map fun i =>
-    let off := xw.funcs[i]!.entryOff
-    let stop := if i+1 < runtime.funcs.size then xw.funcs[i+1]!.entryOff else x.size
-    { name := runtime.funcs[i]!.name, codeOff := off, size := stop-off }) x
-  let dylib := writeHostMachO64Dylib "@rpath/libsinter_incinerator.dylib" (ids.map fun i =>
-    { name := runtime.funcs[i]!.name, codeOff := aw.funcs[i]!.entryOff }) a
-  unless checkStandaloneHostElf64 elf && checkStandaloneMachO64 dylib do
-    throw (IO.userError "dependent or invalid library")
-  for i in ids do
-    IO.println s!"{runtime.funcs[i]!.name} x86={xw.funcs[i]!.entryOff} arm={aw.funcs[i]!.entryOff}"
-  IO.println s!"certified x86={x.size} arm={a.size} bytes"
-  IO.FS.writeBinFile s!"{dir}/libsinter_incinerator.so" elf
-  IO.FS.writeBinFile s!"{dir}/libsinter_incinerator.dylib" dylib
-  return 0

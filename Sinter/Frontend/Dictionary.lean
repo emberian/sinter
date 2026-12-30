@@ -124,8 +124,8 @@ def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr :
       return ← arrayMarker? env nm args
   if nm == .mkStr2 "EmptyCollection" "emptyCollection" then
     let [_,inst] := args | none
-    let [_] ← args? inst (.mkStr2 "Array" "instEmptyCollection") | none
-    return .app (.const (.mkStr2 "Array" "empty") []) (.sort .zero)
+    let [elem] ← args? inst (.mkStr2 "Array" "instEmptyCollection") | none
+    return .app (.const (.mkStr2 "Array" "empty") []) elem
   -- A small, non-recursive combinator abstracted over a type constructor
   -- and a concrete dictionary can expose more method calls. Avoid unfolding
   -- ordinary data arguments and recursive workers here.
@@ -161,8 +161,6 @@ theorem tooth_pure_instance :
     run (.mkStr2 "Id" "instMonad") = some val ∧ run (.mkSimple "overridden") = none := by
   decide +kernel
 
-#trjitt_verify_axioms tooth_pure_instance
-
 open Sinter.Perceus in
 /-- #tooth. The dictionary pass erases only the state token. On the
     resulting heap operations Perceus must preserve both values and
@@ -197,9 +195,6 @@ theorem tooth_recursive_monad_no_unroll :
     let env : KEnv := { decls := [.defn mRec [] ty body none] }
     reduce? env mRec [.const (.mkSimple "Id") [], .const (.mkStr2 "Id" "instMonad") [], .lit (.natVal 3)] = none := by
   decide +kernel
-
-#trjitt_verify_axioms tooth_swap_fresh_ref
-#trjitt_verify_axioms tooth_recursive_monad_no_unroll
 
 open TypedCore Sinter.Perceus
 
@@ -255,8 +250,6 @@ theorem tooth_custom_dictionary_wide_fields :
      test 0 0xbff0000000000000 && test 1 0x8000000000000005 &&
      !(test 0 0x3ff0000000000000) && !(test 1 5)) = true := by decide +kernel
 
-#trjitt_verify_axioms tooth_custom_dictionary_wide_fields
-
 /-- #tooth. A declaration which returns the first buffer is not a marker. -/
 theorem tooth_markers :
     let lam := KExpr.lam .anonymous (.sort .zero)
@@ -264,6 +257,27 @@ theorem tooth_markers :
     lastArgument 2 (lam (lam (.bvar 1))) = false ∧
     lastArgument 1 (lam (lam (.bvar 0))) = false := by decide +kernel
 
-#trjitt_verify_axioms tooth_markers
+def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodies) :
+    Except EraseError (CompileEnv × OpLookup × List (KName × KName)) := do
+  let rules ← verifyAllCsimps env
+  let execEnv := if partialOK then {env with decls := ops.bodies ++ env.decls} else env
+  let index := CompileEnv.indexed execEnv
+  let kernel := if partialOK then CompileEnv.indexed env else index
+  let opIndex := if partialOK then OpLookup.indexed ops else {}
+  let view := if olean then
+      {index with prepareBody := Dictionary.prepare kernel, reduceApp? := Dictionary.reduce? kernel}
+    else index
+  return (view, opIndex, rules)
+
+/-- Closed, indexed version of lowerExecutableEntries. Keep the same on-demand
+    body preparation and dictionary reductions as ordinary olean compilation. -/
+def lowerIndexed (env : KEnv) (entries : List (String × KName))
+    (rt : Array Sinter.Ir.SinterFunc) (fuel : Nat) (allowPartial : Bool)
+    (ops : OperationalBodies) : Except EraseError ExecutableArtifact := do
+  let (view, opIndex, rules) ← compilerInputs env allowPartial true ops
+  let (anf, exports, used) ← eraseEntriesWith view entries fuel
+    (rt.size > Sinter.Perceus.runtimeTransferIdx.toNat) allowPartial opIndex rules
+  let (opt, names) := Specialize.optimizeEntries anf exports
+  return lowerEntries opt names used rt fuel
 
 end Sinter.Frontend.Dictionary

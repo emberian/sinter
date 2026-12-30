@@ -52,7 +52,7 @@ theorem get_conserves (p old outside : Nat) :
 theorem set_conserves (p old new outside : Nat) :
     run p new (steps .set) ⟨old, outside + edge p old + edge p new⟩ =
       some ⟨new, outside + edge p new⟩ := by
-  simp only [steps, run, if_neg (by omega : ¬outside + edge p old + edge p new < edge p old)]
+  simp only [steps, run, ite_eq_right (by omega : ¬outside + edge p old + edge p new < edge p old)]
   congr 2
   omega
 

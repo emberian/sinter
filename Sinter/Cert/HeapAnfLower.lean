@@ -3,7 +3,7 @@ import Sinter.Cert.HeapInjection
 
 set_option autoImplicit false
 namespace Sinter.Cert.UpfrontGeneralAnfSim
-open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Trjitt.FastByteSlab
+open Sinter.Perceus Sinter.Perceus.CheckPerceusSim Sinter.Ir Sinter.Ir.Slab
 
 /-!
 Structural lowering for the scanned constructor ABI. User functions retain
@@ -382,9 +382,9 @@ def assemble (ds : List AnfFunDecl) (name : String) (arity : Nat)
     body start.regs
   let (res,s) := emit.run.run { decls := ds }
   let used ← res
-  if s.regTypes.size ≥ 65536 || s.blocks.size ≥ 65536 || s.args.size ≥ 65536 ||
+  if s.regTypes.size ≥ 65536 || s.blocks.size ≥ 65536 || s.argWords.size ≥ 65536 ||
       s.slots.size ≥ 2^32 then throw "SSA index exceeds wire width"
-  return (SinterFunc.ofSlots name arity.toUInt8 .i64 s.regTypes s.blocks s.slots s.args,used.drops)
+  return (SinterFunc.ofSlots name arity.toUInt8 .i64 s.regTypes s.blocks s.slots (s.args id),used.drops)
 
 def procedure (ds : List AnfFunDecl) (d : AnfFunDecl) : Except String (SinterFunc × Bool) :=
   assemble ds d.name d.params.length fun rs =>

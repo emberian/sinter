@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Trjitt.AxiomGate
 
 noncomputable def exactFactorial (n : Nat) : Nat :=
   Nat.rec (motive := fun _ => Nat) 1 (fun i acc => Nat.mul acc (Nat.succ i)) n
@@ -13,6 +12,13 @@ def fieldTest (x : Nat) : Nat :=
 
 def exactArithmetic (x y : Nat) : Nat × Nat :=
   (Nat.div x y, Nat.mod x y)
+
+def exactFused (x y m : Nat) : Nat × Nat :=
+  (Nat.mod (Nat.mul x y) m, Nat.mod (Nat.add x y) m)
+
+def exactBits (x i : Nat) : Nat × Nat :=
+  (if Nat.testBit x i then Nat.land x (Nat.shiftLeft 1 i) else 0,
+   Nat.lor x (Nat.shiftLeft 1 i))
 
 def exactShift (x y : Nat) : Nat × Nat :=
   (Nat.shiftLeft x y, Nat.shiftRight x y)

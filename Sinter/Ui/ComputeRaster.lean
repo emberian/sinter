@@ -218,8 +218,6 @@ theorem layoutDirtyCone_preserves_wf (a : SoaSceneArena) (chromeHeight : UInt32)
   simp only [layoutDirtyConeSoa, SoaSceneArena.wf, sizes.1, sizes.2]
   exact hwf
 
-#trjitt_verify_axioms layoutDirtyCone_preserves_wf
-
 /-- A clean chain preserves both the exact cached box and all flag bits,
     including pre-existing paint invalidations. -/
 theorem layoutDirtyCone_clean_preserved (a : SoaSceneArena) (chromeHeight : UInt32)
@@ -228,8 +226,6 @@ theorem layoutDirtyCone_clean_preserved (a : SoaSceneArena) (chromeHeight : UInt
     (layoutDirtyConeSoa a chromeHeight).box_f32x4[r]? = a.box_f32x4[r]? ∧
     (layoutDirtyConeSoa a chromeHeight).flags_dirty_u32[r]? = a.flags_dirty_u32[r]? :=
   (layoutPrefix_clean a chromeHeight a.size r hClean).2
-
-#trjitt_verify_axioms layoutDirtyCone_clean_preserved
 
 /-- **`#tooth` Refusal Witness — Naive Full Relayout Clobbers Clean Cached Subtree Boxes**:
     On a live clean row (`dirtyLayoutBit = 0`) holding a pinned animation/scroll-offset box
@@ -250,8 +246,6 @@ theorem tooth_naive_full_relayout_clobbers_clean_cached_boxes :
     (layoutDirtyConeSoa a 32).box_f32x4[0]? = some ⟨42, 64, 120, 32⟩ ∧
     (naiveFullRelayoutSoa a 32).box_f32x4[0]? ≠ some ⟨42, 64, 120, 32⟩ := by
   refine ⟨by decide, by decide, by decide⟩
-
-#trjitt_verify_axioms tooth_naive_full_relayout_clobbers_clean_cached_boxes
 
 /-! ## 2. Flat 32-Byte 2D `GLCompute` Command Tape, Tile-Bin Prefix Scan & Fine Rasterizer Spec -/
 
@@ -317,7 +311,7 @@ def emitSoaDrawTape (a : SoaSceneArena) (paletteRgba : UInt32 → UInt32) : Arra
 
 /-! ### Exact Specifications Matching `SinterTileBinScan` and `SinterTileFineRaster` (`.spv` Binaries) -/
 
-/-- Exact saturating 4-Wave32 tile-binning prefix-scan specification (`sinter_tile_bin_scan.spv`). -/
+/-- Exact saturating four-subgroup tile-binning prefix-scan specification (`sinter_tile_bin_scan.spv`). -/
 def evalTileBinScanSpec (startOffset maxWriteCap : UInt32) (tileHits : Array UInt32) (tileIdx : Nat) : UInt32 :=
   let prefixSum : BitVec 32 :=
     ((List.range tileIdx).map fun k => (tileHits[k]?.getD 0).toBitVec).sum
@@ -335,8 +329,6 @@ theorem tileBinScan_capped (startOffset maxWriteCap : UInt32) (tileHits : Array 
     rw [BitVec.ule, decide_eq_true_eq] at hle
     exact hle
   · exact Nat.le_refl _
-
-#trjitt_verify_axioms tileBinScan_capped
 
 def boxInsideBv (px py x0 y0 x1 y1 : BitVec 32) : BitVec 32 :=
   let inX := (if x0.ule px then 1#32 else 0#32) &&& (if px.ult x1 then 1#32 else 0#32)
@@ -448,8 +440,6 @@ theorem trusted_chrome_non_occludable_spec
     exact decide_eq_true hBand
   rw [ite_eq_left hUlt]
 
-#trjitt_verify_axioms trusted_chrome_non_occludable_spec
-
 /-- **Untrusted Tape Invariance on Trusted System Chrome**:
     Any two arbitrary untrusted vat command tapes `(cmds₁, numCmds₁)` and `(cmds₂, numCmds₂)` evaluate
     to bit-identical pixels across the entire system-chrome band `y < chromeHeight`. -/
@@ -463,8 +453,6 @@ theorem trusted_chrome_tape_invariant_spec
   rw [trusted_chrome_non_occludable_spec cmds₁ _ _ _ _ _ _ i hiPx hBand,
       trusted_chrome_non_occludable_spec cmds₂ _ _ _ _ _ _ i hiPx hBand]
 
-#trjitt_verify_axioms trusted_chrome_tape_invariant_spec
-
 /-- **`#tooth` Refusal Witness — Unclipped Rasterizer Allows Untrusted Draw to Spoof System Chrome**:
     Without the `py < chromeHeight` guard, an untrusted full-screen `solidRect (0, 0, 8, 8, 0xFF0000FF)`
     overwrites pixel `0` (`py = 0 < 2`) inside the trusted origin/consent band! -/
@@ -476,8 +464,6 @@ theorem tooth_unclipped_raster_occludes_chrome :
     evalUnclippedRasterPixelTooth spoofTape 64 8 0xFF000000 1 0 = some 0xFF0000FF ∧
     evalUnclippedRasterPixelTooth spoofTape 64 8 0xFF000000 1 0 ≠ some 0xFF112233 := by
   refine ⟨by decide, by decide, by decide⟩
-
-#trjitt_verify_axioms tooth_unclipped_raster_occludes_chrome
 
 /-- Concrete inhabited multi-node SoA scene + 5-kind command tape + tile-bin prefix scan +
     `GLCompute` fine rasterizer end-to-end witness (`16 × 6` mini-framebuffer, `chromeHeight = 2`):
@@ -522,8 +508,6 @@ theorem dirty_parent_relayouts_child_witness :
     layoutDirtyConeSoa b 2 = b := by
   decide
 
-#trjitt_verify_axioms dirty_parent_relayouts_child_witness
-
 theorem sampleUiFrame_dirtyCone_and_raster_ok :
     let laidOut := layoutDirtyConeSoa sampleUiScene 2
     let autoTape := emitSoaDrawTape laidOut (fun r => if r == 1 then 0x80FF0000 else 0xFF00AA44)
@@ -552,9 +536,6 @@ theorem sampleUiFrame_dirtyCone_and_raster_ok :
     -- Vat canvas glyph pixel at (2, 4) -> index 4*16 + 2 = 66 is crisp white 0xFFFFFFFF:
     fb[66]? = some 0xFFFFFFFF := by
   decide
-
-#trjitt_verify_axioms sampleUiFrame_dirtyCone_and_raster_ok
-
 
 /-! ## Vulkan recording and submission for a draw tape
 
@@ -781,20 +762,6 @@ theorem tooth_ui_interpass_hazards (v : Valid f) :
     Host.idle, Host.put, record, dispatch, CmdBufState.isPending, guard, failed, a, b, h, aliasing,
     vkQueueSubmit2, Host.canSubmit, Host.free, TimelineSemaphore.wait, pair, PushWrite.valid,
     Frame.push, Frame.fine, fineRasterFor]
-
-#trjitt_verify_axioms missing_barrier
-#trjitt_verify_axioms aliased_bins
-#trjitt_verify_axioms uploaded
-#trjitt_verify_axioms scan_valid
-#trjitt_verify_axioms fine_valid
-#trjitt_verify_axioms barrier_valid
-#trjitt_verify_axioms synchronized
-#trjitt_verify_axioms upload_size
-#trjitt_verify_axioms recorded
-#trjitt_verify_axioms submit_valid
-#trjitt_verify_axioms compositor_sound
-#trjitt_verify_axioms sample_submitted
-#trjitt_verify_axioms tooth_ui_interpass_hazards
 
 end Compositor
 end Sinter.Ui

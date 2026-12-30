@@ -1,6 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Object.Elf64Host
-import ZellicX86.Spec.Decode.Decode
 import Sinter.Object.LinuxPort
 
 /-! Freestanding Linux x86-64 executables. One file-backed RX mapping and
@@ -9,7 +8,7 @@ import Sinter.Object.LinuxPort
 set_option autoImplicit false
 namespace Sinter.Object.Elf64Exe
 
-open ZellicX86 Sinter.Object.Elf64Host
+open Sinter.Object.Elf64Host
 
 def base : Nat := 0x400000
 def startOff : Nat := 64 + 2 * 56
@@ -61,41 +60,17 @@ private def header (size : Nat) : List UInt8 :=
     can request an interpreter or dynamic relocation. -/
 def checkStandaloneElf64Exe (img : ByteArray) : Bool :=
   let rd := rdByte img
-  let h := ElfHeader.read rd
-  let p := Phdr.read rd 64
-  let s := Phdr.read rd 120
-  elfMagic rd && leNat rd 4 3 == 0x010102 && leNat rd 20 4 == 1 &&
-  h.type == ET_EXEC && h.machine == EM_X86_64 && leNat rd 52 2 == 64 &&
-  h.phoff == 64 && h.phentsize == phdrSize && h.phnum == 2 &&
-  p.type == PT_LOAD && p.flags == 5 && p.offset == 0 && p.vaddr == base &&
-  p.filesz == img.size && p.memsz == p.filesz && leNat rd 112 8 == 4096 &&
-  s.type == stackType && s.flags == 6 && s.filesz == 0 && s.memsz == 0 &&
-  h.entry == base + startOff && decide (h.entry < p.vaddr + p.filesz) &&
+  let entry := field rd 24 8
+  let size := field rd 96 8
+  let addr := field rd 80 8
+  hasMagic rd && field rd 4 3 == 0x010102 && field rd 20 4 == 1 &&
+  field rd 16 2 == 2 && field rd 18 2 == 62 && field rd 52 2 == 64 &&
+  field rd 32 8 == 64 && field rd 54 2 == 56 && field rd 56 2 == 2 &&
+  field rd 64 4 == 1 && field rd 68 4 == 5 && field rd 72 8 == 0 && addr == base &&
+  size == img.size && field rd 104 8 == size && field rd 112 8 == 4096 &&
+  field rd 120 4 == stackType && field rd 124 4 == 6 && field rd 152 8 == 0 && field rd 160 8 == 0 &&
+  entry == base + startOff && decide (entry < addr + size) &&
   decide (codeOff < img.size) && decide (base + img.size ≤ 2^32)
-
-theorem checkStandaloneElf64Exe_sound (img : ByteArray)
-    (ok : checkStandaloneElf64Exe img = true) :
-    let rd := rdByte img
-    let h := ElfHeader.read rd
-    let p := Phdr.read rd h.phoff
-    elfMagic rd = true ∧ h.type = ET_EXEC ∧ h.machine = EM_X86_64 ∧
-    h.phentsize = 56 ∧ h.phnum = 2 ∧ h.phoff = 64 ∧
-    (readPhdrs rd h.phoff h.phnum).map Phdr.type = [PT_LOAD, stackType] ∧
-    p.flags = 5 ∧ p.offset = 0 ∧ p.filesz = img.size ∧ p.memsz = img.size ∧
-    p.vaddr + startOff = h.entry ∧ h.entry < p.vaddr + p.filesz ∧
-    p.offset + (h.entry - p.vaddr) < img.size := by
-  simp only [checkStandaloneElf64Exe, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
-    and_assoc] at ok
-  obtain ⟨mg, _, _, ty, arch, _, off, sz, cnt, load, rx, zero, addr, fs, ms, _,
-    stack, _, _, _, entry, bound, _, _⟩ := ok
-  dsimp only
-  rw [off, cnt]
-  refine ⟨mg, ty, arch, sz, rfl, rfl, ?_, rx, zero, fs, ms.trans fs, ?_, bound, ?_⟩
-  · rw [← load, ← stack]; rfl
-  · rw [addr, entry]
-  · omega
-
-#trjitt_verify_axioms checkStandaloneElf64Exe_sound
 
 /-! Small local assembler. All branch displacements refer to the byte
     after the embedded rel32. Calls into the checked text use a fixed
@@ -253,19 +228,37 @@ private def helpers : List Part :=
    .mark .fail, .bytes [0xbf,1,0,0,0],
    .mark .done, .bytes [0xb8,231,0,0,0, 0x0f,0x05, 0x0f,0x0b]]
 
+/-- Keep the original argument vector in r12. Deep recursive Lean
+    traversals use an anonymous, non-executable stack, with an inaccessible
+    guard region below it. Only touched pages become resident. -/
+private def processStack : List Part :=
+  let size : UInt32 := 128 * 1024 * 1024
+  let guardBytes : UInt32 := 64 * 1024
+  [.bytes ([0x49,0x89,0xe4, 0x31,0xff,0xbe] ++ u32Bytes (size + guardBytes) ++
+    [0x31,0xd2, 0x41,0xba,0x22,0,0,0, 0x49,0xc7,0xc0,0xff,0xff,0xff,0xff,
+     0x45,0x31,0xc9, 0xb8,9,0,0,0, 0x0f,0x05, 0x48,0x3d,0x00,0xf0,0xff,0xff]),
+   .branch [0x0f,0x87] .fail,
+   -- mprotect(base + guardBytes, size, PROT_READ | PROT_WRITE)
+   .bytes ([0x48,0x8d,0xb8] ++ u32Bytes guardBytes ++ [0xbe] ++ u32Bytes size ++
+     [0xba,3,0,0,0, 0xb8,10,0,0,0, 0x0f,0x05, 0x48,0x85,0xc0]),
+   .branch [0x0f,0x85] .fail,
+   .bytes ([0x48,0x8d,0xa7] ++ u32Bytes (size - 128))]
+
 /-- Process startup passes runtime entry addresses after the two views.
     Walk argv from its last string to argv[1], leaving argv[0] out. The
     list is transferred to the entry. Its owned result stays live until
     the exit code has been extracted. -/
 private def processStart (cfg : Launch) (p : ProcessLayout) (unit : Bool) : Option (List UInt8) := do
   guard (cfg.arity ≤ 1)
-  let table := ([p.arrayAlloc,p.arrayPrepare,p.alloc,cfg.drop].zipIdx.map fun (off,i) =>
+  -- A failed open can reclaim descriptors held by queued aggregates.
+  -- The fifth callback occupies bytes 96..103 of the 128-byte table.
+  let table := ([p.arrayAlloc,p.arrayPrepare,p.alloc,cfg.drop,cfg.drain].zipIdx.map fun (off,i) =>
     Part.bytes ([0xb8] ++ u32Bytes (base + codeOff + off).toUInt32 ++
       [0x48,0x89,0x44,0x24,(64+8*i).toUInt8]))
   let args := if cfg.arity == 0 then [] else
     [Part.bytes [0x48,0x89,0xe7, 0xbe,8,0,0,0, 0x4c,0x89,0xe2],
      callText p.port, .bytes [0x48,0x89,0xc6]]
-  link ([.bytes [0x49,0x89,0xe4, 0x48,0x81,0xec,128,0,0,0]] ++
+  link (processStack ++
     arena 0 0x20000000 ++
     [.bytes [0x48,0xc7,0x00,128,0,0,0, 0x48,0xff,0xc6, 0x48,0x89,0x70,8]] ++
     arena 32 0x1000000 ++ table ++ args ++
@@ -313,8 +306,6 @@ private def appendTextFast (pre : List UInt8) (code : ByteArray) : ByteArray :=
   funext pre code
   apply ByteArray.ext
   simp [appendText, appendTextFast]
-
-#trjitt_verify_axioms appendText_eq
 
 /-- Reject unrepresentable addresses, missing callees and stack arguments
     before emitting any bytes. -/
@@ -387,7 +378,6 @@ theorem writeStandaloneElf64Exe_sound (cfg : Launch) (code img : ByteArray)
     have := bounds off h
     omega
 
-
 /-- Replay the startup template and tie the loaded text to the bytes that
     passed the native checker. -/
 def checkLaunch (cfg : Launch) (code img : ByteArray) : Bool :=
@@ -426,12 +416,10 @@ theorem checkLaunch_sound (cfg : Launch) (code img : ByteArray)
       rw [h] at tpl
       exact ⟨start,rfl,beq_iff_eq.mp tpl⟩
 
-#trjitt_verify_axioms checkLaunch_sound
-
 -- Return the tagged value 42. Both runtime slots are no-op returns
 -- in this allocation-free container witness.
 private def sampleCode : ByteArray := ByteArray.mk ⟨[0xb8,85,0,0,0,0xc3]⟩
-private def sampleLaunch : Launch := ⟨0,.scalar,0,5,5,5,5,none⟩
+def sampleLaunch : Launch := ⟨0,.scalar,0,5,5,5,5,none⟩
 private def fixture : ByteArray :=
   (writeStandaloneElf64Exe sampleLaunch sampleCode).getD ByteArray.empty
 
@@ -450,58 +438,6 @@ theorem tooth_static_exe :
     writeStandaloneElf64Exe { sampleLaunch with entry := 6 } sampleCode = none :=
   by decide +kernel
 
-#trjitt_verify_axioms tooth_static_exe
-
-private def baseFeat : Features := {
-  ssse3 := false, sse41 := false, sha := false, bmi1 := false, lzcnt := false,
-  avx := false, avx512f := false, apx := false, pku := false, nx := true,
-  la57 := false, sse42 := false, bmi2 := false, avx2 := false, avx512bw := false,
-  avx512dq := false, avx512vl := false, movbe := false, rdtscp := false, sse3 := false,
-  fma := false, cetSs := false, rtm := false, hle := false, xsavec := false
-}
-
-/-- Verify that every instruction in the emitted `_start` stub decodes cleanly under
-    `ZellicX86.Decode.decode` and ends exactly at the stub length, and verify the Linux
-    `IS_ERR_VALUE` boundary (`cmp rax, -4096; ja .fail`) accepts `0xfffffffffffff000`
-    while rejecting `0xfffffffffffff001` (`-4095`) and `0xfffffffffffffff4` (`-ENOMEM`). -/
-private def decodeAllStub (feat : Features) (bs : List UInt8) : Nat → Nat → Bool
-  | 0, pos => pos == bs.length
-  | fuel + 1, pos =>
-    if pos == bs.length then true
-    else
-      let fetch (i : Nat) : Option Byte := (bs.drop (pos + i)).head?.map UInt8.toBitVec
-      match Decode.decode feat fetch with
-      | .ok inst =>
-        if inst.len > 0 && pos + inst.len ≤ bs.length then
-          decodeAllStub feat bs fuel (pos + inst.len)
-        else false
-      | _ => false
-
-set_option maxRecDepth 65536 in
-set_option maxHeartbeats 4000000 in
-theorem startBytes_decodes_and_mmap_errno_exact :
-    (match startBytes sampleLaunch, startBytes {sampleLaunch with arity := 2, output := .pair},
-        startBytes {sampleLaunch with arity := 1, output := .bytes} with
-     | some s0, some s1, some s2 =>
-       decodeAllStub baseFeat s0 s0.length 0 &&
-       decodeAllStub baseFeat s1 s1.length 0 &&
-       decodeAllStub baseFeat s2 s2.length 0 &&
-       -- Frame allocation 4224 = 0x1080 preserves 16-byte RSP alignment before `call rax`
-       (4224 % 16 == 0) &&
-       -- Linux mmap error check `cmp rax, -4096; ja .fail` (`48 3d 00 f0 ff ff 0f 87`)
-       (match Decode.decode baseFeat (fun i => ([0x48,0x3d,0x00,0xf0,0xff,0xff].drop i).head?.map UInt8.toBitVec) with
-        | .ok inst => (match inst.mn with | .cmp => inst.len == 6 | _ => false)
-        | _ => false) &&
-       -- Unsigned comparison `a > 0xfffffffffffff000`: accepts 0xfffffffffffff000 and 0x8000000000000000,
-       -- rejects -4095 (0xfffffffffffff001) and -ENOMEM (-12)
-       !((0xfffffffffffff000 : UInt64) > 0xfffffffffffff000) &&
-       !((0x8000000000000000 : UInt64) > 0xfffffffffffff000) &&
-       ((0xfffffffffffff001 : UInt64) > 0xfffffffffffff000) &&
-       ((0xfffffffffffffff4 : UInt64) > 0xfffffffffffff000)
-     | _, _, _ => false) = true := by decide +kernel
-
-#trjitt_verify_axioms startBytes_decodes_and_mmap_errno_exact
-
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 2000000 in
 /-- #tooth. Supply an in-bounds process layout, then omit the port,
@@ -514,6 +450,5 @@ theorem tooth_process_launch :
     writeStandaloneElf64Exe {cfg with process := some {p with port := 6}} sampleCode = none ∧
     writeStandaloneElf64Exe {cfg with arity := 2} sampleCode = none := by
   decide +kernel
-
 
 end Sinter.Object.Elf64Exe

@@ -48,8 +48,6 @@ theorem joinResult :
     rcMeasure (callArityExitify (bench (edge 4))) 40 = some (42,0) ∧
     edit (edge 1) = edge 1 := ⟨rfl,rfl,rfl⟩
 
-#trjitt_verify_axioms joinResult
-
 theorem arityTwo :
     edit (.letVal 1 (.mkPap 1 2 []) (.cases 0
       [.mk 0 true [] (.letVal 2 (.applyN (.var 1) [.scalar 7,.scalar 8]) (.ret (.var 2)))]
@@ -174,8 +172,6 @@ theorem tooth_zero :
     let e := countedBody 1 2 3 (.scalar 0) (.letVal 4 fixed (.jmp 0 [.var 1,.var 4]))
     (tryFloat 8 0 [0] [1,2] e [.scalar 0,.scalar 3]).isNone = true := rfl
 
-#trjitt_verify_axioms tooth_zero
-
 theorem pureConstant :
     let r := AnfRhs.prim .add (.scalar 1) (.scalar 2)
     let body := AnfExp.letVal 2 r (.ifScalar (.var 1) (.jmp 3 [.scalar 0]) (.ret (.var 2)))
@@ -183,18 +179,5 @@ theorem pureConstant :
     (match edit e with | .letVal 2 (.prim ..) (.jp ..) => true | _ => false) = true ∧
     evalPureModule 32 (callArityExitify (bench e)) [.scalar 1] = some (.scalar 3) :=
   ⟨rfl,rfl⟩
-
-#trjitt_verify_axioms positiveTrip
-#trjitt_verify_axioms tooth_index
-#trjitt_verify_axioms pureConstant
-#trjitt_verify_axioms exclusive
-#trjitt_verify_axioms arityTwo
-#trjitt_verify_axioms tooth_escape
-#trjitt_verify_axioms once
-#trjitt_verify_axioms twoExits
-#trjitt_verify_axioms tooth_exit
-#trjitt_verify_axioms tooth_float
-#trjitt_verify_axioms stateFold
-#trjitt_verify_axioms tooth_carrier
 
 end Sinter.Perceus.CallArityTest

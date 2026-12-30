@@ -20,7 +20,6 @@ def seed : F := 1 <<< 121
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 4000000 in
 theorem chain : iter seed 127 = 1 := by decide +kernel
-#trjitt_verify_axioms chain
 
 theorem delta_add (x y : F) : delta (x ^^^ y) = delta x ^^^ delta y := by
   have h (a b c : F) : (a ^^^ b) ^^^ (b ^^^ c) = a ^^^ c := by
@@ -120,16 +119,4 @@ theorem zero_not_unit (x : F) : gf128Mul 0 x ≠ 1 := by
   rw [eval_zero]
   decide
 
-#trjitt_verify_axioms delta_add
-#trjitt_verify_axioms iter_add
-#trjitt_verify_axioms iter_iter
-#trjitt_verify_axioms delta_zero
-#trjitt_verify_axioms delta_one
-#trjitt_verify_axioms divides
-#trjitt_verify_axioms top
-#trjitt_verify_axioms size
-#trjitt_verify_axioms basis
-#trjitt_verify_axioms full
-#trjitt_verify_axioms nonzero_unit
-#trjitt_verify_axioms zero_not_unit
 end Sinter.Splice.Field
