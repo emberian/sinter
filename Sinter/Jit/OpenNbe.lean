@@ -1,0 +1,337 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Jit.NbeReadback
+
+/-!
+# Demand-driven open evaluation
+
+Each transition returns its value together with an erasable conversion
+derivation. Fuel limits depth, including delta and beta steps. Exhaustion
+suspends the unvisited term verbatim. No syntactic miss proves inequality.
+-/
+
+set_option autoImplicit false
+namespace Sinter.Jit
+open Frontend Term
+
+namespace OpenNbe
+
+structure Result (env : KEnv) (e : KExpr) where
+  val : NbeVal
+  sound : CicDefEq env e (reifyNbe val)
+
+variable {env : KEnv} {e e' : KExpr}
+
+def Result.via (h : CicDefEq env e e') (r : Result env e') : Result env e :=
+  ⟨r.val, .trans h r.sound⟩
+
+abbrev Eval (env : KEnv) := (e : KExpr) → Result env e
+
+def blocked (env : KEnv) (e : KExpr) : Result env e :=
+  ⟨.inr (.head (.blocked e)), .refl⟩
+
+private def delay (v : NbeVal) (frame : Frame)
+    (h : CicDefEq env e (frame.plug (reifyNbe v))) : Result env e :=
+  ⟨suspend v frame, by rw [reify_suspend]; exact h⟩
+
+private theorem Result.scalar {b : Bool} (r : Result env e)
+    (h : r.val = .inl (.scalar b)) : CicDefEq env e (bool b) := by
+  have hr := r.sound
+  rw [h] at hr
+  exact hr
+
+/-- Pass the right operand by syntax. In particular its evaluator is never
+called when the left operand is false or neutral. -/
+private def evalAnd (ev : Eval env) (x y : KExpr) : Result env (andThen x y) :=
+  let r := ev x
+  match h : r.val with
+  | .inl (.scalar false) =>
+    ⟨.inl (.scalar false), .trans (.binary (r.scalar h) .refl) .andFalse⟩
+  | .inl (.scalar true) =>
+    .via (.trans (.binary (r.scalar h) .refl) .andTrue) (ev y)
+  | _ => delay r.val (.andThen y) (.binary r.sound .refl)
+
+private def evalPrim (ev : Eval env) (op : Prim) (x y : KExpr) : Result env (bin op x y) :=
+  let l := ev x
+  let r := ev y
+  let step : CicDefEq env (bin op x y) (bin op (reifyNbe l.val) (reifyNbe r.val)) :=
+    .binary l.sound r.sound
+  match hl : l.val, hr : r.val with
+  | .inl (.nat a), .inl (.nat b) =>
+    let eq : CicDefEq env (bin op x y) (bin op (nat a) (nat b)) := by
+      rw [hl, hr] at step
+      exact step
+    .via eq (match op with
+      | .add => ⟨.inl (.nat (a + b)), .add⟩
+      | .beq => ⟨.inl (.scalar (Nat.beq a b)), .beq⟩
+      | .ble => ⟨.inl (.scalar (Nat.ble a b)), .ble⟩)
+  | .inl _, _ => delay r.val (.right op (reifyNbe l.val)) step
+  | _, _ => delay l.val (.left op (reifyNbe r.val)) step
+
+private def evalCases (ev : Eval env) (k : Elim) (u : KLevel) (m x f t : KExpr) :
+    Result env (cases k u m x f t) :=
+  let r := ev x
+  let step : CicDefEq env (cases k u m x f t) (cases k u m (reifyNbe r.val) f t) := by
+    cases k
+    · exact .app .refl r.sound
+    · exact .app (.app (.app .refl r.sound) .refl) .refl
+  match h : r.val with
+  | .inl (.scalar b) =>
+    let eq : CicDefEq env (cases k u m x f t) (cases .recBool u m (bool b) f t) := by
+      rw [h] at step
+      exact .trans step (by cases k; exact .refl; exact .unfoldCases)
+    .via eq (match b with
+      | false => .via .recFalse (ev f)
+      | true => .via .recTrue (ev t))
+  | _ => delay r.val (.cases k u m f t) step
+
+private def evalAppend (ev : Eval env) (u : KLevel) (a xs ys : KExpr) :
+    Result env (append u a xs ys) :=
+  let r := ev xs
+  let step : CicDefEq env (append u a xs ys) (append u a (reifyNbe r.val) ys) :=
+    .binary r.sound .refl
+  let stuck := fun _ : Unit => delay r.val (.append u a ys) step
+  match h : reifyNbe r.val with
+  | .app (.const (.str (.str .anonymous "List") "nil") [v]) b =>
+    if hv : v = u then
+      .via (by subst v; rw [h] at step; exact .trans step .appendNil) (ev ys)
+    else stuck ()
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [v]) b) x) tail =>
+    if hv : v = u then
+      ⟨.inl (.ctor 1 (.mkStr2 "List" "cons") [u] [b,x,append u a tail ys]),
+        by subst v; rw [h] at step; exact .trans step .appendCons⟩
+    else stuck ()
+  | _ => stuck ()
+
+private def evalAll (ev : Eval env) (u : KLevel) (a xs p : KExpr) :
+    Result env (all u a xs p) :=
+  let r := ev xs
+  let step : CicDefEq env (all u a xs p) (all u a (reifyNbe r.val) p) :=
+    .binary r.sound .refl
+  let stuck := fun _ : Unit => delay r.val (.all u a p) step
+  match h : reifyNbe r.val with
+  | .app (.const (.str (.str .anonymous "List") "nil") [v]) _ =>
+    if hv : v = u then
+      ⟨.inl (.scalar true), by subst v; rw [h] at step; exact .trans step .allNil⟩
+    else stuck ()
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [v]) _) x) tail =>
+    if hv : v = u then
+      .via (by subst v; rw [h] at step; exact .trans step .allCons)
+        (evalAnd ev (.app p x) (all u a tail p))
+    else stuck ()
+  | _ => stuck ()
+
+private def evalFn (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
+  let r := ev f
+  match h : r.val with
+  | .inl (.closure n a body) =>
+    .via (by
+      have eq := r.sound
+      rw [h] at eq
+      exact .trans (.app eq .refl) .beta) (ev (substBVar0 0 x body))
+  | _ => delay r.val (.app x) (.app r.sound .refl)
+
+private def evalApp (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
+  match h : recHead? env f with
+  | none => evalFn ev f x
+  | some head =>
+    let r := ev x
+    match rule : iota? env head (reifyNbe r.val) with
+    | some body => .via (.trans (.app .refl r.sound) (.iota h rule)) (ev body)
+    | none => delay r.val (.recursor f) (.app .refl r.sound)
+
+private def evalConst (ev : Eval env) (c : KName) (us : List KLevel) :
+    Result env (.const c us) :=
+  let stuck := blocked env (.const c us)
+  match h : env.findDecl? c with
+  | some (.defn d ps ty b none) =>
+    if hd : d = c then
+      if hu : ps.length = us.length then
+        .via (.delta (ty := ty) (by subst d; exact h) hu) (ev (b.instLevels (ps.zip us)))
+      else stuck
+    else stuck
+  | _ => stuck
+
+private def evalProj (ev : Eval env) (s : KName) (i : Nat) (x : KExpr) :
+    Result env (.proj s i x) :=
+  let r := ev x
+  match h : TypedCore.normalizeProj? env s i (reifyNbe r.val) with
+  | some field => .via (.trans (.proj r.sound) (.field h)) (ev field)
+  | none => delay r.val (.proj s i) (.proj r.sound)
+
+private theorem rebuild (e : KExpr) (args : List KExpr) :
+    KExpr.mkApps (KExpr.getAppFnArgs.go e args).1 (KExpr.getAppFnArgs.go e args).2 =
+      KExpr.mkApps e args := by
+  induction e generalizing args with
+  | app f a ih _ => exact ih (a :: args)
+  | _ => rfl
+
+/-- Retain all constructor parameters for projections and readback. The
+round-trip proof avoids comparing a reconstructed tree at runtime. -/
+private def ctor? (env : KEnv) (e : KExpr) : Option (Result env e) :=
+  match h : e.getAppFnArgs with
+  | (.const c us, args) => do
+    let cv ← env.findCtor? c
+    guard (args.length == cv.numParams + cv.numFields && us.length == cv.levelParams.length)
+    return ⟨.inl (.ctor cv.cidx c us args), by
+      have eq : KExpr.mkApps e.getAppFnArgs.1 e.getAppFnArgs.2 = e := rebuild e []
+      rw [h] at eq
+      rw [← eq]
+      exact .refl⟩
+  | _ => none
+
+private def step (ev : Eval env) : Eval env
+  | .fvar n => ⟨.inr (.head (.fvar n)), .refl⟩
+  | .lit (.natVal x) => ⟨.inl (.nat x), .refl⟩
+  | .lam n a b => ⟨.inl (.closure n a b), .refl⟩
+  | .letE _ _ x b => .via .zeta (ev (substBVar0 0 x b))
+  | .proj s i x => evalProj ev s i x
+  | .const (.str (.str .anonymous "Bool") "true") [] => ⟨.inl (.scalar true), .refl⟩
+  | .const (.str (.str .anonymous "Bool") "false") [] => ⟨.inl (.scalar false), .refl⟩
+  | .app (.app (.const (.str (.str .anonymous "Bool") "and") []) x) y => evalAnd ev x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "add") []) x) y => evalPrim ev .add x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "beq") []) x) y => evalPrim ev .beq x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "ble") []) x) y => evalPrim ev .ble x y
+  | .app (.app (.app (.app (.const (.str (.str .anonymous "Bool") "rec") [u]) m) f) t) x =>
+    evalCases ev .recBool u m x f t
+  | .app (.app (.app (.app (.const (.str (.str .anonymous "Bool") "casesOn") [u]) m) x) f) t =>
+    evalCases ev .casesBool u m x f t
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "all") [u]) a) xs) p =>
+    evalAll ev u a xs p
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "append") [u]) a) xs) ys =>
+    evalAppend ev u a xs ys
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [u]) a) x) xs =>
+    ⟨.inl (.ctor 1 (.mkStr2 "List" "cons") [u] [a,x,xs]), .refl⟩
+  | .app (.const (.str (.str .anonymous "List") "nil") [u]) a =>
+    ⟨.inl (.ctor 0 (.mkStr2 "List" "nil") [u] [a]), .refl⟩
+  | .app f x =>
+    match ctor? env (.app f x) with
+    | some v => v
+    | none => evalApp ev f x
+  | .const c us =>
+    match ctor? env (.const c us) with
+    | some v => v
+    | none => evalConst ev c us
+  | e => blocked env e
+
+/-! ## Specialize a repeatedly used prefix
+
+Decode a closed constructor spine once. The native loop has two dynamic
+inputs, the lower bound and the open suffix. It does not construct an
+appended list, rebuild applications for each predicate, or traverse the
+suffix. The decoding proof is erased before code generation.
+-/
+namespace NatPrefix
+
+def ty : KExpr := .const (.mkSimple "Nat") []
+
+def quoteList : List Nat → KExpr
+  | [] => nil .zero ty
+  | x :: xs => cons .zero ty (nat x) (quoteList xs)
+
+def predicate (lo : Nat) : KExpr := .app Prim.ble.head (nat lo)
+
+def source (xs : List Nat) (lo : Nat) (tail : Neutral) : KExpr :=
+  all .zero ty (append .zero ty (quoteList xs) tail.read) (predicate lo)
+
+def run (lo : Nat) (tail : Neutral) : List Nat → NbeVal
+  | [] => .inr (.push tail (.all .zero ty (predicate lo)))
+  | x :: xs => if Nat.ble lo x then run lo tail xs else .inl (.scalar false)
+
+theorem run_sound (env : KEnv) (lo : Nat) (tail : Neutral) (xs : List Nat) :
+    CicDefEq env (source xs lo tail) (reifyNbe (run lo tail xs)) := by
+  induction xs with
+  | nil => exact .binary .appendNil .refl
+  | cons x xs ih =>
+    have h : CicDefEq env (source (x :: xs) lo tail)
+        (andThen (bool (Nat.ble lo x)) (source xs lo tail)) :=
+      .trans (.binary .appendCons .refl) (.trans .allCons (.binary .ble .refl))
+    cases hb : Nat.ble lo x with
+    | false =>
+      rw [hb] at h
+      rw [run, hb]
+      exact .trans h .andFalse
+    | true =>
+      rw [hb] at h
+      rw [run, hb]
+      exact .trans h (.trans .andTrue ih)
+
+/-- Independently relate the two possible machine answers to Init.List.all
+for every instantiation of the open tail. The success arm specifies the exact
+residual spine, including its predicate and free-variable identity. -/
+theorem run_all (lo : Nat) (tail : Neutral) (xs : List Nat) :
+    (run lo tail xs = .inr (.push tail (.all .zero ty (predicate lo))) ∧
+      ∀ ys : List Nat, (xs ++ ys).all (Nat.ble lo) = ys.all (Nat.ble lo)) ∨
+    (run lo tail xs = .inl (.scalar false) ∧
+      ∀ ys : List Nat, (xs ++ ys).all (Nat.ble lo) = false) := by
+  induction xs with
+  | nil => exact .inl ⟨rfl, fun _ => rfl⟩
+  | cons x xs ih =>
+    cases h : Nat.ble lo x with
+    | false => exact .inr ⟨by simp [run, h], fun ys => by simp [h]⟩
+    | true => simpa only [run, h, ite_true, List.cons_append, List.all_cons, Bool.true_and] using ih
+
+/-- Pair the reusable predicate loop input with its source expression. -/
+structure Plan (e : KExpr) where
+  data : List Nat
+  quoted : quoteList data = e
+
+def compile? : (e : KExpr) → Option (Plan e)
+  | .app (.const (.str (.str .anonymous "List") "nil") [.zero]) (.const (.str .anonymous "Nat") []) =>
+    some ⟨[], rfl⟩
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [.zero])
+        (.const (.str .anonymous "Nat") [])) (.lit (.natVal x))) xs =>
+    match compile? xs with
+    | some p => some ⟨x :: p.data, by rw [quoteList, p.quoted]; rfl⟩
+    | none => none
+  | _ => none
+
+def specialize? (env : KEnv) : (e : KExpr) → Option (Result env e)
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "all") [.zero])
+      (.const (.str .anonymous "Nat") []))
+      (.app (.app (.app (.const (.str (.str .anonymous "List") "append") [.zero])
+        (.const (.str .anonymous "Nat") [])) xs) (.fvar n)))
+      (.app (.const (.str (.str .anonymous "Nat") "ble") []) (.lit (.natVal lo))) =>
+    match compile? xs with
+    | none => none
+    | some p =>
+      some ⟨run lo (.head (.fvar n)) p.data, by
+        have h := run_sound env lo (.head (.fvar n)) p.data
+        unfold source at h
+        rw [p.quoted] at h
+        exact h⟩
+  | _ => none
+
+end NatPrefix
+
+def evalCore (env : KEnv) : Nat → Eval env
+  | 0 => blocked env
+  | k+1 => step (evalCore env k)
+
+/-- Try staging once per query. Retrying a failed decode on every recursive
+tail would scan a prefix with one non-literal at its end quadratically. -/
+def eval (env : KEnv) (fuel : Nat) (e : KExpr) : Result env e :=
+  if fuel == 0 then blocked env e else
+  match NatPrefix.specialize? env e with
+  | some r => r
+  | none => evalCore env fuel e
+
+end OpenNbe
+
+def openNbe (env : KEnv) (fuel : Nat) (e : KExpr) : NbeVal :=
+  (OpenNbe.eval env fuel e).val
+
+theorem openNbe_defEq_sound (env : KEnv) (fuel : Nat) (e : KExpr) :
+    CicDefEq env e (reifyNbe (openNbe env fuel e)) :=
+  (OpenNbe.eval env fuel e).sound
+
+/-- One structural comparison. False means the caller should fall back. -/
+def openNbeEq (env : KEnv) (fuel : Nat) (x y : KExpr) : Bool :=
+  decide (reifyNbe (openNbe env fuel x) = reifyNbe (openNbe env fuel y))
+
+theorem openNbeEq_sound (env : KEnv) (fuel : Nat) (x y : KExpr)
+    (h : openNbeEq env fuel x y = true) : CicDefEq env x y := by
+  have hx := openNbe_defEq_sound env fuel x
+  rw [of_decide_eq_true h] at hx
+  exact .trans hx (.symm (openNbe_defEq_sound env fuel y))
+
+end Sinter.Jit

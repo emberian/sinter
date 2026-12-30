@@ -178,6 +178,7 @@ import Sinter.Ir.WfFast
 import Sinter.Isa.FloatSimd
 import Sinter.Isa.FloatSimdProofs
 import Sinter.Jit.MetaAbiBridge
+import Sinter.Jit.OpenNbe
 import Sinter.MegaGhidra.AlgebraicCleanAndRepIso
 import Sinter.MegaGhidra.CfgStructuring
 import Sinter.MegaGhidra.CounterexampleOracle
