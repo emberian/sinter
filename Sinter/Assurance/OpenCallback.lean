@@ -145,7 +145,7 @@ def shared (i : Nat) := {papBlock with slot := some i}
 
 variable {i : Nat} {w : UInt64}
 
-private theorem free (ok : HeapOK W) (loc : W.At w (shared i)) (t : Ty) :
+theorem free (ok : HeapOK W) (loc : W.At w (shared i)) (t : Ty) :
     ticket t w W = empty := by
   have absent : ¬ W.Local w := by
     rintro ⟨b,a,sl⟩
@@ -154,10 +154,13 @@ private theorem free (ok : HeapOK W) (loc : W.At w (shared i)) (t : Ty) :
     contradiction
   simp [ticket,absent]
 
-private theorem identityApply (loc : W.At w (shared i)) (t : Ty) (j : Nat) :
-    Apply lang j (ValRel lang j) (.arrow t t) papVal w W := by
+def atModule (m : SinterModule) := {lang with machine := closedEnv m}
+
+private theorem identityApply {m : SinterModule} (row : m.funcs[0]? = some identityCode)
+    (loc : W.At w (shared i)) (t : Ty) (j : Nat) :
+    Apply (atModule m) j (ValRel (atModule m) j) (.arrow t t) papVal w W := by
   intro arg x F pre
-  have val : ValRel lang j t arg x W := by
+  have val : ValRel (atModule m) j t arg x W := by
     cases pre.argsRel with
     | cons _ tail => cases tail with | cons h _ => exact h
   have balance : plus F.kept (ticket t x W) = W.owners := by
@@ -167,16 +170,21 @@ private theorem identityApply (loc : W.At w (shared i)) (t : Ty) (j : Nat) :
     funext z
     simpa [plus,empty] using congrFun eq z
   let st : ExecState := ⟨0,0,0,#[w,x,0],#[],[],W.views,[]⟩
-  have init : start lang.machine lang.applySlot [w,x] #[] W.views = some st := rfl
-  have done (m n : Nat) : ExpRel lang j t F W (m+1)
-      (evalPureApply (n+2) lang.pureCode papVal [arg])
-      (start lang.machine lang.applySlot [w,x] #[] W.views) := by
-    have step : lang.machine.tick st = some (.returned x W.views []) := tick rfl rfl w x #[] _
+  have init : start (atModule m).machine (atModule m).applySlot [w,x] #[] W.views = some st := by
+    change start (closedEnv m) 0 [w,x] #[] W.views = some st
+    unfold start
+    change m.funcs[(0 : UInt16).toNat]?.bind _ = _
+    rw [show (0 : UInt16).toNat = 0 from rfl,row]
+    rfl
+  have done (extra n : Nat) : ExpRel (atModule m) j t F W (extra+1)
+      (evalPureApply (n+2) (atModule m).pureCode papVal [arg])
+      (start (atModule m).machine (atModule m).applySlot [w,x] #[] W.views) := by
+    have step : (atModule m).machine.tick st = some (.returned x W.views []) := tick row rfl w x #[] _
     exact ⟨st,W,_,init,.ret rfl pre.heap pre.frame step,rfl,balance,
       return_tt val (.stop _ pre.heap pre.frame)⟩
-  have timeout (n : Nat) (lt : n < 2) : ExpRel lang j t F W 0
-      (evalPureApply n lang.pureCode papVal [arg])
-      (start lang.machine lang.applySlot [w,x] #[] W.views) := by
+  have timeout (n : Nat) (lt : n < 2) : ExpRel (atModule m) j t F W 0
+      (evalPureApply n (atModule m).pureCode papVal [arg])
+      (start (atModule m).machine (atModule m).applySlot [w,x] #[] W.views) := by
     refine ⟨st,W,none,init,.timeout rfl pre.heap pre.frame,?_⟩
     have : n = 0 ∨ n = 1 := by omega
     rcases this with rfl | rfl <;> trivial
@@ -193,24 +201,29 @@ private theorem identityApply (loc : W.At w (shared i)) (t : Ty) (j : Nat) :
 
 /-- The specialized dispatcher is parametric in the argument relation,
 including arrows with local captures and recursive datatypes. -/
-theorem identity (loc : W.At w (shared i)) (t : Ty) (k : Nat) :
-    ValRel lang k (.arrow t t) papVal w W := by
+theorem identityAt {m : SinterModule} (row : m.funcs[0]? = some identityCode)
+    (loc : W.At w (shared i)) (t : Ty) (k : Nat) :
+    ValRel (atModule m) k (.arrow t t) papVal w W := by
   rw [ValRel]
   intro U future
   have atU := future.grows _ _ loc
-  have layer (R : Rel) : Layer lang R (.arrow t t) papVal w U :=
+  have layer (R : Rel) : Layer (atModule m) R (.arrow t t) papVal w U :=
     ⟨0,1,[],shared i,[],identityCode,_,rfl,by decide,by decide,by decide,
-      atU,rfl,rfl,rfl,.nil,rfl,rfl,rfl,rfl,rfl⟩
-  exact ⟨layer _,fun j _ => ⟨layer _,identityApply atU t j⟩⟩
+      atU,rfl,rfl,rfl,.nil,rfl,row,rfl,rfl,rfl⟩
+  exact ⟨layer _,fun j _ => ⟨layer _,identityApply row atU t j⟩⟩
+
+theorem identity (loc : W.At w (shared i)) (t : Ty) (k : Nat) :
+    ValRel lang k (.arrow t t) papVal w W :=
+  identityAt (m := code) rfl loc t k
 
 def idFn := CicVal.closure false (.var 0) []
 def wordFn := Ty.arrow .word64 .word64
 def higher := Ty.arrow wordFn wordFn
 
-private theorem reference : Related lang.pureCode idFn papVal :=
+theorem reference : Related lang.pureCode idFn papVal :=
   .clos .nil ⟨[],rfl⟩
 
-private theorem liveWord (x : UInt64) :
+theorem liveWord (x : UInt64) :
     Observed.Live lang.pureCode idFn [papVal,.scalar x] (.scalar x) :=
   .cons (fuel := 1) reference rfl (.cons (fuel := 1) (.scalar x) rfl .nil)
 
@@ -251,7 +264,7 @@ theorem callback {j : Nat} {z : UInt64}
   exact pay
 
 
-private theorem heap : HeapOK papWorld := by
+theorem heap : HeapOK papWorld := by
   obtain ⟨_,_,_,_,_,trace,_⟩ := pap_call 0 0
   exact trace.path.summary.1
 
