@@ -3491,6 +3491,11 @@ private def acquireHeap (ptr : VReg) (off : UInt32) : LowerM VReg := do
 /-- Return a private, unmarked slot to the owner's active lease. The
     runtime handles remote owners, large slots and all bitmap changes. -/
 private def freeLocalShell (p row : VReg) : LowerM Unit := do
+  -- Procedures already sharing release code have many cold failure
+  -- arms. Share the owner check and bitmap update on those arms too.
+  if (← get).dropFn.isSome && (← get).tailLoop.isNone && !(← get).profileHeap then
+    let _ ← emitCallSlot runtimeFreeShellIdx [p]
+    return
   let localSlot ← reserve
   let check ← reserve
   let epoch ← reserve
