@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.RealPap
 import Sinter.Assurance.RealPapInstall
-import Sinter.Perceus.TaggedWord
+import Sinter.Cert.TaggedEnter
 
 /-! Open-world meaning of two distinct targets of the generated dispatcher.
 The saved scalar is returned by the first worker. The second transports the
@@ -35,17 +35,10 @@ variable {C : Language} {second : Bool} {cap w x : UInt64} {slot k : Nat} {W : W
   {t : Ty} {q : PureVal}
 
 theorem tagged (small : cap.toNat < 2^63) :
-    ValRel C k .tagged63 (.scalar cap) (tagScalar cap) W := by
-  rw [ValRel]
-  exact fun _ _ => ⟨⟨_,rfl,small,rfl⟩,fun _ _ => ⟨⟨_,rfl,small,rfl⟩,trivial⟩⟩
+    ValRel C k .tagged63 (.scalar cap) (tagScalar cap) W := tagged_value small
 
-theorem freeTagged (ok : HeapOK W) (x : UInt64) : ticket .tagged63 (tagScalar x) W = empty := by
-  have outside : ¬ W.Local (tagScalar x) := by
-    rintro ⟨b,atB,_⟩
-    have align := (ok.bounds _ _ atB).2.1
-    rw [tagged_nat] at align
-    omega
-  simp [ticket,outside]
+theorem freeTagged (ok : HeapOK W) (x : UInt64) :
+    ticket .tagged63 (tagScalar x) W = empty := tagged_ticket ok x
 
 theorem free (ok : HeapOK W) (loc : W.At w (block second cap slot)) (a : Ty) :
     ticket a w W = empty := by
