@@ -15,6 +15,7 @@ def changed (x : Nat) := x + 1
 SAMPLE
 lake env lean --root="$dir" -o "$dir/Sample.olean" "$dir/Sample.lean"
 lake env lean --run tests/OleanReplay.lean "$dir/Sample.olean" "$dir"
+lake env lean --run tests/Arm64Link.lean "$dir/Sample.olean"
 for f in idNat poly erasedAfter; do
   chmod +x "$dir/$f"
   for n in 0 1 42 4611686018427387903; do
@@ -22,4 +23,4 @@ for f in idNat poly erasedAfter; do
     [[ "$value" == "$n" ]] || { echo "$f $n printed $value" >&2; exit 1; }
   done
 done
-echo 'PASS .olean projection recognition, relocation and executable launch'
+echo 'PASS .olean projection recognition, relocation, linked Arm execution and ELF launch'

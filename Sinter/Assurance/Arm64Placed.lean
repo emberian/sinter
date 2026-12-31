@@ -205,7 +205,7 @@ def machine (L : Layout) (p : L.Placed) :
 private def loadInst (d : ZellicX86.Reg) (slot : BitVec 12) : ArmInst :=
   .LDST (.Reg_unsigned_imm {size := 3,V := 0,opc := 1,imm12 := slot,Rn := 31,Rt := name d})
 
-private structure Incoming (args : AbiWords) (s : ArmState) : Prop where
+structure Incoming (args : AbiWords) (s : ArmState) : Prop where
   align : (G s 31).toNat % 16 = 0
   word : ∀ j, 7+j < args.length →
     s.mem.read_bytes 8 (G s 31 + BitVec.ofNat 64 (8*j)) = (args[7+j]?.getD 0).toBitVec
@@ -321,6 +321,64 @@ def accepts (entry : Nat) (code : ByteArray) (graph : Graph Ins) (m : SinterModu
   decide (entry < code.size) && (setup code (Cfg.arity m) ⟨a.base,a.args⟩ graph.prologue).any
     (supportedCfgFragmentAt 255 a code { graph with prologue := [] } m)
 
+/-- State of the original caller at a procedure boundary. A restored
+relay frame can leave its saved bytes below SP. It cannot disturb live
+stack words, registers, vector state or any byte of an arena. -/
+structure Arrival (L : Layout) (off : Nat) (s : ArmState) : Prop where
+  ready : ReadyAt L.code s (BitVec.ofNat 64 off)
+  regs : G s = G L.state
+  vec : ∀ j, read_sfp 64 j s = read_sfp 64 j L.state
+  data : Contents (ARead s) L.vs
+  stack : Incoming L.args s
+
+theorem Arrival.initial {L : Layout} (p : L.Placed)
+    (entry : AEntry L.origin L.img L.code L.entry L.args L.vs L.state) :
+    Arrival L L.entry L.state :=
+  ⟨(start L p L.args).1,rfl,fun _ => rfl,entry.2.2.2.2.1,.start entry⟩
+
+/-- A call into a certified scalar leaf can have a nonempty observation
+history and a materialized high-word bank. It returns to the original LR. -/
+theorem invoke_leaf {L : Layout} {m : SinterModule} {graph : Graph Ins} {fuel out}
+    {off : Nat} {hi : Array UInt64} {snaps : List ObserveSnap}
+    (check : accepts off L.code graph m = true) (p : L.Placed)
+    (atEntry : Arrival L off s)
+    (ev : Cfg.invoke fuel m L.args L.vs hi snaps = some out) :
+    ∃ t, Path arm L.vs (arm.sp L.state) s t ∧ AExit L.state t out := by
+  obtain ⟨_,ok⟩ := Bool.and_eq_true_iff.mp check
+  rw [Cfg.invoke_arity ev] at ok
+  obtain ⟨a,walk,body⟩ := (Option.any_eq_true _ _).mp ok
+  have holds : Cfg.Holds (input L.args) (arch off).args (file s) := by
+    have eq : file s = file L.state := by
+      funext j
+      exact congrArg UInt64.ofBitVec (congrFun atEntry.regs (name j))
+    rw [eq]
+    exact (start L p L.args).2
+  obtain ⟨mid,pre,here,vals⟩ := setup_sound (s := s)
+    (a := ⟨(arch off).base,(arch off).args⟩) atEntry.ready atEntry.stack holds walk
+  obtain ⟨v,sn,t,rfl,post,pos,val⟩ := simulate_invoked (machine {L with entry := off} p)
+    (limit := 255) (g := {graph with prologue := []}) (entry := a) (initial := mid)
+    body (fun _ => ⟨here,vals⟩) ev
+  have path : Segment s t := pre.trans post
+  refine ⟨t,path.path _ _ atEntry.ready.ok,?_⟩
+  have same (j : BitVec 5) (hj : 18 ≤ j.toNat) :
+      read_gpr 64 j t = read_gpr 64 j L.state := by
+    simp only [read_gpr,BitVec.setWidth_eq]
+    exact (path.gpr j hj).trans (congrFun atEntry.regs j)
+  refine ⟨?_,?_,same _ (by decide),?_,fun i => (path.vec _).trans (atEntry.vec _),?_⟩
+  · simpa only [G,read_gpr,BitVec.setWidth_eq] using val
+  · rw [pos,path.gpr _ (by decide),atEntry.regs]
+    simp only [G,read_gpr,BitVec.setWidth_eq]
+  · intro i
+    apply same
+    rw [BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]
+    omega
+  · have eq : ARead t = ARead s := by
+      funext a
+      change t.mem.read_bytes 1 a = s.mem.read_bytes 1 a
+      rw [path.mem]
+    rw [eq]
+    exact atEntry.data
+
 theorem execution {L : Layout} {m : SinterModule} {graph : Graph Ins} {fuel out}
     (check : accepts L.entry L.code graph m = true) (p : L.Placed)
     (iso : LogicalRelation.Isolated L.vs) (ev : evalModule fuel m L.args L.vs = some out) :
@@ -329,33 +387,9 @@ theorem execution {L : Layout} {m : SinterModule} {graph : Graph Ins} {fuel out}
   have size : L.entry < L.code.size := of_decide_eq_true lt
   have room : aBase + L.code.size ≤ 2^64 := p.2.2.code.1
   have entry := (L.loaded p iso (by omega)).2
-  rw [Cfg.arity_eq ev] at ok
-  obtain ⟨a,walk,body⟩ := (Option.any_eq_true _ _).mp ok
-  obtain ⟨ready,holds⟩ := start L p L.args
-  obtain ⟨mid,pre,here,vals⟩ := setup_sound (s := L.state)
-    (a := ⟨(arch L.entry).base,(arch L.entry).args⟩) ready (Incoming.start entry) holds walk
-  obtain ⟨v,sn,t,rfl,post,pos,val⟩ := simulate_at (machine L p) (limit := 255)
-    (g := {graph with prologue := []}) (entry := a) (initial := mid) body (fun _ => ⟨here,vals⟩) ev
-  have path : Segment L.state t := pre.trans post
-  apply AExecutionFrom.of_path entry (path.path _ _ L.ok)
-  have same (j : BitVec 5) (hj : 18 ≤ j.toNat) :
-      read_gpr 64 j t = read_gpr 64 j L.state := by
-    simp only [read_gpr,BitVec.setWidth_eq]
-    exact path.gpr j hj
-  refine ⟨?_,?_,same _ (by decide),?_,fun _ => path.vec _,?_⟩
-  · simpa only [G,read_gpr,BitVec.setWidth_eq] using val
-  · rw [pos,path.gpr _ (by decide)]
-    simp only [G,read_gpr,BitVec.setWidth_eq]
-  · intro i
-    apply same
-    rw [BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]
-    omega
-  · have eq : ARead t = ARead L.state := by
-      funext a
-      change t.mem.read_bytes 1 a = L.state.mem.read_bytes 1 a
-      rw [path.mem]
-    rw [eq]
-    exact entry.2.2.2.2.1
+  obtain ⟨_,path,exit⟩ := invoke_leaf check p (.initial p entry)
+    (hi := #[]) (snaps := []) (by rw [Cfg.invoke_entry]; exact ev)
+  exact AExecutionFrom.of_path entry path exit
 
 /-- Besides the source and emitter premises, a finite, input-independent
 graph check suffices. No machine path, caller register invariant, recursion
