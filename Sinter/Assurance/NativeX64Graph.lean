@@ -12,7 +12,7 @@ open Sinter.Ir Sinter.Backend Sinter.Cert ZellicX86
 namespace Native.RegGraph
 
 def check (m : SinterModule) (code : ByteArray) (entry : Nat) (g : Cfg.Graph Cfg.X.Ins) :=
-  decide (entry < code.size) && Cfg.supportedCfgFragment (arch entry) code g m
+  decide (entry < code.size) && Cfg.supportedCfgFragmentWith 255 (arch entry) code g m
 
 /-- RET reads exactly these eight bytes. No address in the unused
 reservation below RSP needs to be canonical. -/

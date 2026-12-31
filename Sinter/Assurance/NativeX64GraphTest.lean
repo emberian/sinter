@@ -40,4 +40,15 @@ theorem simulation {code w origin img args vs k out reserve table sp}
   simp only [em,Option.any_some,Bool.and_eq_true] at ok
   exact validate_sound ok.1.2 mapped iso placed ((returnSlot_iff placed.1).mp slot) ev
 
+/-- An incoming stack word is present even though only the first argument
+is live. Selecting that stack word instead requires an actual memory load. -/
+private def six (r : VReg) : SinterModule :=
+  { funcs := #[SinterFunc.ofSlots "six" 6 .i64 #[.i64,.i64,.i64,.i64,.i64,.i64,.tok]
+      #[⟨0,1,0,6,6⟩] #[.ret .i64 r 6] #[0,1,2,3,4,5]], entryFunc := 0 }
+
+theorem stack_arguments :
+    (X64.emitModuleX64 (six 0)).any (fun (c,w) => validate (six 0) c w) = true ∧
+    (X64.emitModuleX64 (six 5)).any (fun (c,w) => !validate (six 5) c w) = true := by
+  decide +kernel
+
 end Sinter.Assurance.Native.RegGraph.Loop
