@@ -88,8 +88,8 @@ def secondView : ArenaView :=
 theorem stack_mutation :
     (X64.emitModuleX64 sixM).any (fun (c,w) =>
       checkNativeModuleX64 sixM c w &&
-      (c.data.toList.drop 12).take 5 == [0x48,0x8b,0x74,0x24,8] &&
-      !checkNativeModuleX64 sixM (c.set! 16 16) w) = true := by decide +kernel
+      c.data.toList.take 5 == [0x48,0x8b,0x74,0x24,8] &&
+      !checkNativeModuleX64 sixM (c.set! 4 16) w) = true := by decide +kernel
 
 end Example
 end Sinter.Assurance
