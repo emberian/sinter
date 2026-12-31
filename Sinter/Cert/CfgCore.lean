@@ -457,6 +457,23 @@ def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n 
     | some sl => checkArc a code g fn n sl false && checkArc a code g fn n sl true
     | none => false
 
+def arity (m : SinterModule) := (entryFormals m.funcs[m.entryFunc.toNat]!).length
+
+theorem arity_eq {m : SinterModule} {args vs k out}
+    (ev : evalModule k m args vs = some out) : arity m = args.length := by
+  unfold evalModule at ev
+  split at ev <;> try contradiction
+  rename_i hf
+  dsimp only at ev
+  split at ev <;> try contradiction
+  rename_i hb
+  split at ev <;> try contradiction
+  rename_i fs eq
+  split at ev <;> try contradiction
+  rename_i len
+  rw [arity,getElem!_pos m.funcs _ hf,entryFormals,ite_eq_left hb,getElem!_pos m.funcs[m.entryFunc.toNat].blocks 0 hb,eq]
+  exact beq_iff_eq.mp len
+
 /-- Live inputs of each slot, in execution order, for graph inference. -/
 def liveSets (fn : SinterFunc) (b : Liveness.Flow) (ins : List RegSet) :=
   (b.slots.foldr (init := (Liveness.liveOut ins b,[])) fun sl (after,sets) =>
