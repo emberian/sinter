@@ -33,6 +33,7 @@ private structure App where
 
 private structure Flow where
   parents : Forest := {}
+  ranks : Std.HashMap Node Nat := {}
   fields : List (Node × Nat × Option Node) := []
   labels : List (Node × Label) := []
   captures : List (Node × List Node) := []
@@ -49,7 +50,15 @@ private def link (a b : Node) : Scan Unit :=
   modify fun s =>
     let x := root s.parents a
     let y := root s.parents b
-    if x == y then s else {s with parents := s.parents.insert x y}
+    if x == y then s else
+    -- Repeated links from one formal to successive actuals otherwise
+    -- create a linear chain. A rank increase requires two equal ranks,
+    -- so a root of rank r represents at least 2^r distinct nodes.
+    let rx := s.ranks.getD x 0
+    let ry := s.ranks.getD y 0
+    if rx > ry then {s with parents := s.parents.insert y x}
+    else {s with parents := s.parents.insert x y
+                 ranks := if rx == ry then s.ranks.insert y (ry+1) else s.ranks}
 
 private def ordinary (x : Node) : Scan Unit :=
   modify fun s => {s with ordinary := x :: s.ordinary}
