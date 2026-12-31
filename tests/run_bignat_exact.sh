@@ -181,11 +181,16 @@ for x,y in pairs:
                 tests+=1
 # Exercise every normalization shift and quotient windows at radix
 # boundaries, including a high estimate that needs two corrections.
-B = 1 << 32
 windows = [(q*y + r, y)
+           for B in (1 << 32, 1 << 64)
            for y in (B*B//2 + B-1, B*B-1, B**4//2 + B**3-1)
            for q in (B-3, B-1, B, B+1, B**3-1)
            for r in (0, 1, y-1)]
+B = 1 << 64
+windows.extend([(B**2//2, B**2//2+B-1), (2*B, B+1), (B**8-1, 1)])
+for s in range(64):
+    d = ((B//2) >> s)*B + B-1
+    windows.append((B*d-1, d))
 for i in range(2048):
     bits = 1 + i % 1024
     y = (1 << (bits-1)) | rng.getrandbits(bits-1)
@@ -198,7 +203,35 @@ for x,y in windows:
         tests+=1
 print('PASS',tests,'direct numeric calls')
 
-B = 1 << 64
+# A one-word modulus needs no scratch even when both inputs are
+# shared. Only a large result without a reusable box may allocate.
+for d in (1, 3, 2**62, B-1):
+    for x in (B, 2*B-3, B**33-2):
+        for shared in (False, True):
+            a,b = box(x),box(d)
+            if shared:
+                for p in (a,b):
+                    if not p&1:
+                        call('mach_dup_val',p)
+            before = heap[3]
+            r = call('nat_mod_slow',a,b)
+            assert read(r) == x%d
+            assert heap[3]-before == int(shared and x%d >= 2**62)
+            if shared:
+                assert read(a) == x and read(b) == d
+                release(a)
+                release(b)
+            elif x%d >= 2**62:
+                assert r == a
+            release(r)
+for x,y in [(B**7-1,B**9-1), (B**7-1, 17), (B**2-1, B-1)]:
+    a,b = box(x),box(y)
+    before = heap[3]
+    r = call('nat_mul_slow',a,b)
+    assert read(r) == x*y and heap[3] == before+1
+    release(r)
+print('PASS division and multiplication allocation counts')
+
 prime = B - 2**32 + 1
 cases = [(a,b,m) for m in (0,1,2,2**32-1,2**62,prime,B-1,B,B+1)
          for a,b in [(B-1,B-1), (B-1,2), (B,2), (1,B+1), (2**62-1,2), (1,0)]]

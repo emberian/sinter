@@ -710,6 +710,17 @@ private def linkArm64 (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64
   return (bs,⟨fs,obs⟩)
 
 
+/-- Link independently measured procedures with the usual folding and fixups. -/
+def linkPlannedX64 (m : SinterModule) (policy : FoldPolicy)
+    (ts : Array (RuntimeTemplate X64.X64FuncWitness)) :=
+  linkX64 m true {} policy (ts.map fun t =>
+    ⟨⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩,none⟩)
+
+def linkPlannedArm64 (m : SinterModule) (policy : FoldPolicy)
+    (ts : Array (RuntimeTemplate Arm64.Arm64FuncWitness)) (heap := true) :=
+  linkArm64 m heap {} policy (ts.map fun t =>
+    ⟨⟨t.buf,(t.witness.alloc,#[]),t.target,t.blocks⟩,none⟩)
+
 /-- Fresh and spliced modules share the resident cache's linker. The
 runtime, call indices, heap bridges, folding policy and observation
 tables are fixed before scheduling the procedure templates. -/

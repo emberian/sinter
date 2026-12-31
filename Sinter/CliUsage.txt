@@ -45,6 +45,13 @@ Usage:
     Rank static heap and performance findings across reachable declarations.
     Defaults to 20 results and computable definitions in the last input.
     Scores assume eight visits per loop. Use --json for structured evidence.
+  sinterc cone-xray <in1.olean> [in2.olean ...] [--entry <Decl> ...] [--json]
+                    [--lib-list <path>] [--allow-partial] [--fuel <N>]
+    Profile serial native compilation and replay both targets. A single
+    supported IO entry uses the process runtime and both platform ports.
+    Omit --entry to discover computable exports in the final module.
+    Show phase times, Linux RSS, pruning, worker counts, shortest demand paths
+    and the 15 largest and slowest procedures, including runtime helpers.
   sinterc inspect <in1.olean> [in2.olean ...] [--entry <Decl> ...] --json
     Report managed ANF sites, slab balances and checked x86-64 and ARM64 layouts.
   --enforce-fip <fn,...>  --enforce-zero-alloc <fn,...>  --enforce-no-pap <fn,...>

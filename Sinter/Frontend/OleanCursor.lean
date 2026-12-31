@@ -880,30 +880,43 @@ private def promote (q : Work) (names : List KName) : Work :=
   let x ← a[i]?
   return (x,a.setIfInBounds i {})
 
+/-- The ordinary cursor specializes these callbacks to no-ops. A diagnostic
+    consumer can measure the interleaved row reads and retain dependency
+    plans without changing the worklist order or proof promotion policy. -/
+structure Observer (m : Type → Type) [Monad m] where
+  beforeRead : m Unit := pure ()
+  afterRead : Slot → Bool → Bool → Constant → List ConePrune.Plan → m Unit :=
+    fun _ _ _ _ _ => pure ()
+  complete : ConePrune.Walk → m Unit := fun _ => pure ()
+
 -- Only charge fuel to a distinct indexed name or extension source.
-private def walk (forest : OleanForest) (compileRules : Bool) : Nat → Work → Array Selected →
-    Result (Work × Array Selected)
-  | 0, _, _ => throw (.fuelExhausted 0)
+@[specialize] private def walk {m : Type → Type} [Monad m] [MonadExceptOf OleanDecodeError m]
+    (observer : Observer m) (forest : OleanForest) (compileRules : Bool) : Nat → Work → Array Selected →
+    m (Work × Array Selected)
+  | 0, _, _ => throwThe OleanDecodeError (.fuelExhausted 0)
   | fuel+1, q, selected => do
     let mut q := q
     let mut selected := selected
     let mut found := false
     for n in q.todo do
       q := {q with todo := q.todo.tail}
-      let ids ← forest.lookup n
+      let ids ← liftExcept (forest.lookup n)
       let extra := forest.edges.getD n []
       if ids.isEmpty && extra.isEmpty then continue
       q := enqueue q extra
       if compileRules then q := promote q (forest.witnesses.getD n [])
       for id in ids do
-        let some row := forest.constDir.atId id | throw (.invalidArray id.toNat)
+        let some row := forest.constDir.atId id | throwThe OleanDecodeError (.invalidArray id.toNat)
         let i := row.fileIdx.toNat
-        let some f := forest.files[i]? | throw (.invalidArray i)
-        let some (s,rest) := detach selected i | throw (.invalidArray i)
+        let some f := forest.files[i]? | throwThe OleanDecodeError (.invalidArray i)
+        let some (s,rest) := detach selected i | throwThe OleanDecodeError (.invalidArray i)
         let p := row.partBase + row.constObjOff.toUInt64
-        let (dc,plans,s) ← demand f p s id.toNat (q.proofs.contains n)
+        let auditBody := q.proofs.contains n
+        observer.beforeRead
+        let (dc,plans,s) ← liftExcept (demand f p s id.toNat auditBody)
+        observer.afterRead row (ids.length == 1) auditBody dc plans
         let name := DecodedConstant.name dc
-        if name != n then throw (.wrongConstantName n name)
+        if name != n then throwThe OleanDecodeError (.wrongConstantName n name)
         let mayLoad := fun n => match forest.lookup n with
           | .ok [] => false
           | _ => true
@@ -918,16 +931,18 @@ private def walk (forest : OleanForest) (compileRules : Bool) : Nat → Work →
         selected := rest.setIfInBounds i s
       found := true
       break
-    if found then walk forest compileRules fuel q selected else return (q,selected)
+    if found then walk observer forest compileRules fuel q selected else return (q,selected)
 
 end Cursor
 
 /-- Signature queries never load witnesses. The compiler requests the
 proof of a reachable rewrite and passes it to the ordinary rule verifier. -/
-def pullReachableCone (forest : OleanForest) (roots : List KName)
-    (compileRules := false) (fastPanic := false) : Result DecodedCone := do
+@[specialize] def pullObservedCone {m : Type → Type} [Monad m] [MonadExceptOf OleanDecodeError m]
+    (observer : Cursor.Observer m) (forest : OleanForest) (roots : List KName)
+    (compileRules := false) (fastPanic := false) : m DecodedCone := do
   let budget := 2 * (forest.constDir.rows.size + forest.edges.size) + 1
-  let (q,selected) ← walk forest compileRules budget (enqueue {walk := {fastPanic}} roots) (Array.replicate forest.files.size {})
+  let (q,selected) ← walk observer forest compileRules budget (enqueue {walk := {fastPanic}} roots) (Array.replicate forest.files.size {})
+  observer.complete q.walk
   let mut proven : Std.HashMap KName Unit := {}
   for s in selected do
     for (_,dc) in s.decls do
@@ -953,6 +968,10 @@ def pullReachableCone (forest : OleanForest) (roots : List KName)
                     bodies := ms.flatMap (·.operational.bodies)
                     implementedBy := ms.flatMap (·.operational.implementedBy)
                     directives := ms.flatMap (·.operational.directives)}}
+
+def pullReachableCone (forest : OleanForest) (roots : List KName)
+    (compileRules := false) (fastPanic := false) : Result DecodedCone :=
+  pullObservedCone {} forest roots compileRules fastPanic
 
 def pullReachableKEnv (forest : OleanForest) (roots : List KName) : Result KEnv :=
   (pullReachableCone forest roots).map (·.kenv)

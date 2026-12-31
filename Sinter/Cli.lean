@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.BatchArgs
+import Sinter.Foundry.ConeXray
 import Sinter.Foundry.Doctor
 import Sinter.Daemon.LiveDeltaServer
 import Sinter.Lift
@@ -1584,6 +1585,10 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
 
 def runCli (args : List String) : IO UInt32 := do
   match args with
+  | ["cone-xray", "--help"] | ["cone-xray", "-h"] => IO.println usageText; return 0
+  | "cone-xray" :: rest =>
+    ConeXray.cli rest (discoverModuleEntries · false)
+      (fun env n => (entryAbi env n).any (·.2.isIO))
   | "decide" :: rest => decideCli rest
   | ["decide-worker"] => return 2 -- Linux host entry is in host/sinter_worker.c
   | "lift" :: rest => Sinter.Lift.run rest

@@ -1010,8 +1010,27 @@ def emitBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocP
         Encoding.word (encAndReg true x15 x15 x0) ++
         encMovImm64 x0 0 ++
         Encoding.word (encCmpReg true x0 x15) ++
-        Encoding.word ((0xDA000000 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x0) ++ -- SBCS X0, X13, X14
+        Encoding.word ((0xFA000000 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x0) ++ -- SBCS X0, X13, X14
         encCset64 x15 .ult
+      | .udiv128 =>
+        -- AArch64 UDIV has no double-width dividend. Keep X15:X13
+        -- in registers, with IP1 counting down. On shift overflow the
+        -- carry already says to subtract, so skip the low comparison.
+        Encoding.word (encCmpReg true x15 x14) ++
+        Encoding.word 0x54000063 ++ -- b.lo +12
+        Encoding.word 0x92800000 ++ -- movn x0, #0
+        Encoding.word (encB 48) ++
+        encMovImm64 17 64 ++
+        Encoding.word (encAddReg true x13 x13 x13 ||| 0x20000000) ++
+        Encoding.word 0xBA0F01EF ++ -- adcs x15, x15, x15
+        Encoding.word 0x54000042 ++ -- b.cs +8
+        Encoding.word (encCmpReg true x15 x14) ++
+        Encoding.word (encSubReg true x0 x15 x14) ++
+        Encoding.word (encCsel64 x15 x0 x15 2) ++
+        Encoding.word 0x9A1F01AD ++ -- adc x13, x13, xzr
+        Encoding.word (encAddSubImm true true 17 17 1) ++
+        Encoding.word (encCbz64 17 (-32) ||| 0x01000000) ++
+        encMov64 x0 x13
       | .umulWide64 =>
         Encoding.word (encMulReg true x0 x13 x14) ++
         Encoding.word ((0x9BC07C00 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x15) -- UMULH X13, X14
@@ -1456,8 +1475,11 @@ def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan
     (offs : Array Nat) (info : BranchInfo) :=
   bodyWithFrame heap none live fn plan offs info (frameSetup fn plan heap)
 
-private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : PreparedFunc :=
-  let plan := TreeScan.allocateWith fn d.flow d.points 16 16 [12,13,14,15]
+def allocateDecl (fn : SinterFunc) (d : DecodedFunc) (_heap : Bool) : AllocPlan :=
+  TreeScan.allocateWith fn d.flow d.points 16 16 [12,13,14,15]
+
+private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool)
+    (plan := allocateDecl fn d heap) : PreparedFunc :=
   let setup := frameSetup fn plan heap d.usesTable d.hasCalls
   let teardown := emitFrameTeardown fn plan heap d.usesTable d.hasCalls
   let info := branchInfoWith fn (heap && (incoming fn plan heap d.usesTable d.hasCalls).isEmpty) d.flow.bodies
@@ -1556,6 +1578,12 @@ def emitProcessArm64 (m : SinterModule) (_wf : checkModuleWf m = true)
   finishImage m none (← emitImage false m (← m.funcs.mapM decodeNative) {}
     (some (i,port.encode Encoding.one)))
 
+/-- Use the same local emitter when allocation has already been timed separately. -/
+def plannedTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc)
+    (plan : AllocPlan) : Option (RuntimeTemplate Arm64FuncWitness) := do
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {}
+    (plans := #[prepare fn d heap plan]) (callees := m)).template
+
 /-- Emit a locally resolved stencil using the actual linked image to
     decide whether a retain call may be inlined. -/
 def declTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc) :
@@ -1564,10 +1592,12 @@ def declTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : Decoded
 
 /-- One process-port stencil at its original ordinal. -/
 def portTemplate (heap : Bool) (m : SinterModule) (fn : SinterFunc) (d : DecodedFunc)
-    (text : List UInt8) : Option (RuntimeTemplate Arm64FuncWitness) := do
+    (text : List UInt8) (plan := allocateDecl fn d heap) :
+    Option (RuntimeTemplate Arm64FuncWitness) := do
   guard (fn.name == "mach_process" && fn.arity == 3 && !text.isEmpty && text.length % 4 == 0)
   let body := text.encode Encoding.one
-  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (some (0,body)) (callees := m)).template
+  (← emitImage heap { funcs := #[fn], entryFunc := 0 } #[d] {} (some (0,body))
+    (plans := #[prepare fn d heap plan]) (callees := m)).template
 
 def runtimeTemplate (heap : Bool) (fn : SinterFunc) (d : DecodedFunc) :
     Option (RuntimeTemplate Arm64FuncWitness) := do

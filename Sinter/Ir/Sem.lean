@@ -250,6 +250,11 @@ def evalWide (op : WideOp) (a b c : UInt64) : UInt64 × UInt64 :=
   | .umulWide64 =>
     let prod : Nat := a.toNat * b.toNat
     (UInt64.ofNat prod, UInt64.ofNat (prod / 2 ^ 64))
+  | .udiv128 =>
+    if c.toNat < b.toNat then
+      let num := a.toNat + 2^64 * c.toNat
+      (UInt64.ofNat (num / b.toNat), UInt64.ofNat (num % b.toNat))
+    else (0xffffffffffffffff, c)
   | .smulWide64 =>
     let prod : BitVec 128 := a.toBitVec.signExtend 128 * b.toBitVec.signExtend 128
     (UInt64.ofBitVec (prod.setWidth 64), UInt64.ofBitVec ((prod >>> 64).setWidth 64))

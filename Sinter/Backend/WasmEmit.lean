@@ -102,7 +102,7 @@ def alu (op : AluOp) (a b : Code) : Code :=
 
 /-- Split multiplication in radix 2^32. Include carry from all three
     contributions to the middle word before shifting it out. -/
-def wide (op : WideOp) (x y z : Code) : Code × Code :=
+def wide (c : Context) (op : WideOp) (q r : VReg) (x y z : Code) : Code × Code :=
   let bin (p : AluOp) (a b : Code) := a ++ b ++ [WasmInstr.intBin true p]
   let lt (a b : Code) := a ++ b ++ [WasmInstr.intCmp true .ult, .i64ExtendI32 false]
   let add := bin .add64
@@ -116,6 +116,21 @@ def wide (op : WideOp) (x y z : Code) : Code × Code :=
   | .subBorrow64 =>
     let ab := sub x y
     (sub ab carry, bin .or64 (lt x y) (lt ab carry))
+  | .udiv128 =>
+    -- Wasm has only single-word division. Shift r:q as a pair and
+    -- retain bit 64 of the new remainder for the unsigned test.
+    let top (a : VReg) := bin .lshr64 [c.get a] [.i64Const 63]
+    let twice (a : VReg) := add [c.get a] [c.get a]
+    let take := sub [c.get r] y ++ [c.set r] ++ add [c.get q] [.i64Const 1] ++ [c.set q]
+    let body := top r ++ [.i32WrapI64] ++ add (twice r) (top q) ++ [c.set r] ++
+      twice q ++ [c.set q, c.get r] ++ y ++
+      [.intCmp true .uge, .intBin false .or32, .ifElse none take [],
+       .localGet c.pc, .i32Const 1, .intBin false .sub32, .localTee c.pc, .brIf 0]
+    -- Save the dispatcher's program counter across the private loop.
+    let run := x ++ [c.set q, .localGet c.pc, .i32Const 64, .localSet c.pc,
+      .loop none body, .localSet c.pc]
+    (z ++ [c.set r, c.get r] ++ y ++ [.intCmp true .ult,
+      .ifElse none run [.i64Const 0xffffffffffffffff, c.set q], c.get q], [c.get r])
   | .umulWide64 | .smulWide64 =>
     let lo (a : Code) := bin .and64 a [.i64Const 0xffffffff]
     let hi (a : Code) := bin .lshr64 a [.i64Const 32]
@@ -279,7 +294,7 @@ def slot (c : Context) (p : Position) : SinterSlot → Option Code
     let x := UInt64.ofBitVec (k.toBitVec.signExtend 64)
     return alu op (c.word a) [.i64Const x] ++ [c.set r]
   | .wide op lo hi a b d =>
-    let (x,y) := wide op (c.word a) (c.word b) (if d == noReg then [.i64Const 0] else c.word d)
+    let (x,y) := wide c op lo hi (c.word a) (c.word b) (if d == noReg then [.i64Const 0] else c.word d)
     some (x ++ y ++ [c.set hi,c.set lo])
   | .cmp cc small r a b =>
     let wrap := narrow (if small then .i32 else .i64)
@@ -514,8 +529,9 @@ def emit (c : Context) (ls : Labels) (env : Temps) (fall : Bool) : SRegion → E
     return [.block none (.block none cases :: deflt)]
 termination_by r => sizeOf r
 
-def lower (c : Context) (r : SRegion) : Except Error (Code × Array WasmTy) :=
-  (emit c [] [] false r).run #[]
+def lower (c : Context) (r : SRegion) (temps : Array WasmTy := #[]) :
+    Except Error (Code × Array WasmTy) :=
+  (emit c [] [] false r).run temps
 
 end Direct
 
@@ -535,14 +551,17 @@ def lowerFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc
   let init := (entry.zip c.sig.params).zipIdx.flatMap fun ((r,t),i) =>
     WasmInstr.localGet i :: (widen t ++ [c.set r])
   let locals := c.fn.regTypes.toList.map ty
+  let counter : Array WasmTy :=
+    if blocks.toList.any (fun xs => xs.any (fun | .wide .udiv128 .. => true | _ => false))
+    then #[.i32] else #[]
   if let [xs] := blocks.toList then
     if !(xs.any fun s => match s with | .br .. | .brCond .. | .brTable .. => true | _ => false) then
       let r := Sinter.Core.elaborateRegion c.fn.numRegs.toNat (straight xs)
       let ops ← Sinter.Core.RegionLower.flatten r
       let body ← emitBlock c ⟨0,1,0,none⟩ ops
-      return ⟨typeIdx, locals, init ++ body⟩
+      return ⟨typeIdx, locals ++ counter.toList, init ++ body⟩
   let r := Sinter.Core.optimize c.fn.numRegs.toNat (Sinter.Core.layout c.fn blocks)
-  match Direct.lower c r with
+  match Direct.lower c r counter with
   | .ok (body,temps) =>
     if profile then
       dbg_trace "REGIONS direct=1 {(Sinter.Core.stats false false r).line} {c.fn.name}"

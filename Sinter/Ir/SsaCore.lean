@@ -128,12 +128,15 @@ theorem ofCode_code (op : AluOp) : ofCode? op.code = some op := by
 
 end AluOp
 
-/-- 128-bit wide carry / borrow / double-width multiply operations producing `(dstLo, dstHi)`. -/
+/-- Wide arithmetic operations producing `(dstLo, dstHi)`. -/
 inductive WideOp where
   | addCarry64
   | subBorrow64
   | umulWide64
   | smulWide64
+  /-- Divide src3:src1 by src2, returning quotient and remainder.
+      If src3 ≥ src2 (including division by zero), return (max, src3). -/
+  | udiv128
   deriving DecidableEq, Repr, Inhabited
 
 namespace WideOp
@@ -143,12 +146,14 @@ namespace WideOp
   | .subBorrow64 => 1
   | .umulWide64  => 2
   | .smulWide64  => 3
+  | .udiv128     => 4
 
 @[inline] def ofCode? : UInt8 → Option WideOp
   | 0 => some .addCarry64
   | 1 => some .subBorrow64
   | 2 => some .umulWide64
   | 3 => some .smulWide64
+  | 4 => some .udiv128
   | _ => none
 
 theorem ofCode_code (op : WideOp) : ofCode? op.code = some op := by

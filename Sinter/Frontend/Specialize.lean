@@ -33,7 +33,7 @@ private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l 
     return (name,ws.idxOf key)
   return (bundle,remapped)
 
-private def selectBundle (m : AnfModule) (exports : Exports) (l : Limits) :
+def selectBundle (m : AnfModule) (exports : Exports) (l : Limits) :
     Bundle m × Exports :=
   match together? m exports (m.entryFunc :: exports.map Prod.snd) l with
   | some pair => pair
