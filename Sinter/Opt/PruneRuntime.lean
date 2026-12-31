@@ -53,7 +53,9 @@ private def checkWith (all : List Nat → (Nat → Bool) → Bool)
 
 def check := checkWith List.all
 
-private structure Row (ρ : UInt16 → UInt16) (f g : SinterFunc) : Prop where
+/-- All fields read by the evaluator agree after renaming the direct
+call operands. The target may have a different native layout. -/
+structure Row (ρ : UInt16 → UInt16) (f g : SinterFunc) : Prop where
   regs : f.numRegs = g.numRegs
   blocks : f.blocks = g.blocks
   args : f.getArgs = g.getArgs
@@ -84,10 +86,17 @@ private theorem row {ρ : UInt16 → UInt16} {f g : SinterFunc}
 
 variable {m : SinterModule} {p : RuntimeSlice}
 
-private theorem lookup (ok : check m p = true) (i : UInt16) :
-    (¬ (p.original i).toNat < m.funcs.size) ∧ (¬ i.toNat < p.ir.funcs.size) ∨
-    ∃ (hf : (p.original i).toNat < m.funcs.size) (hg : i.toNat < p.ir.funcs.size),
-      Row p.original m.funcs[(p.original i).toNat] p.ir.funcs[i.toNat] := by
+/-- A table may grow or be reordered. Send missing operands to missing
+slots too, so malformed lookups cannot turn into successful calls.
+No injectivity is needed for rows with identical behavior. -/
+def Embedding (ρ : UInt16 → UInt16) (src dst : SinterModule) : Prop :=
+  ∀ i : UInt16,
+    (¬ (ρ i).toNat < dst.funcs.size) ∧ (¬ i.toNat < src.funcs.size) ∨
+    ∃ (hf : (ρ i).toNat < dst.funcs.size) (hg : i.toNat < src.funcs.size),
+      Row ρ dst.funcs[(ρ i).toNat] src.funcs[i.toNat]
+
+theorem embedding (ok : check m p = true) : Embedding p.original p.ir m := by
+  intro i
   simp only [check, checkWith, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
   obtain ⟨⟨⟨sz,len⟩,_⟩,all⟩ := ok
   by_cases hg : i.toNat < p.ir.funcs.size
@@ -389,79 +398,100 @@ theorem prefix_wf {rt : Array SinterFunc} {dst : SinterModule}
     simpa using List.getElem_mem (l := p.ir.funcs.toList.take p.rtCount) l
   exact Typing.transport calls (row i hp hd h old) lv (decoded i hd h) (List.all_eq_true.mp wf _ (by simp))
 
-def restoreSnap (p : RuntimeSlice) (s : ObserveSnap) : ObserveSnap :=
-  {s with funcId := p.original s.funcId}
+namespace Embedding
 
-def restoreFrame (p : RuntimeSlice) (f : CallFrame) : CallFrame :=
-  {f with callerFunc := p.original f.callerFunc}
+def snap (ρ : UInt16 → UInt16) (s : ObserveSnap) : ObserveSnap :=
+  {s with funcId := ρ s.funcId}
 
-def restoreState (p : RuntimeSlice) (s : ExecState) : ExecState :=
+def frame (ρ : UInt16 → UInt16) (f : CallFrame) : CallFrame :=
+  {f with callerFunc := ρ f.callerFunc}
+
+def state (ρ : UInt16 → UInt16) (s : ExecState) : ExecState :=
   {s with
-    funcId := p.original s.funcId, frames := s.frames.map p.restoreFrame,
-    snaps := s.snaps.map p.restoreSnap}
+    funcId := ρ s.funcId, frames := s.frames.map (frame ρ),
+    snaps := s.snaps.map (snap ρ)}
 
-def restore (p : RuntimeSlice) : StepOutcome → StepOutcome
-  | .next s => .next (p.restoreState s)
-  | .returned v a xs => .returned v a (xs.map p.restoreSnap)
-  | .trapped c a xs => .trapped c a (xs.map p.restoreSnap)
+def outcome (ρ : UInt16 → UInt16) : StepOutcome → StepOutcome
+  | .next s => .next (state ρ s)
+  | .returned v a xs => .returned v a (xs.map (snap ρ))
+  | .trapped c a xs => .trapped c a (xs.map (snap ρ))
+
+variable {ρ : UInt16 → UInt16} {src : SinterModule}
 
 set_option maxHeartbeats 1800000 in
-private theorem step (ok : check m p = true) (s : ExecState) :
-    stepState m (p.restoreState s) = (stepState p.ir s).map p.restore := by
-  rcases lookup ok s.funcId with ⟨hf,hg⟩ | ⟨hf,hg,r⟩
-  · simp only [stepState, stepWith,restoreState,hf,hg,↓reduceDIte,Option.map_none]
-  unfold restoreState
+theorem step (ok : Embedding ρ src m) (s : ExecState) :
+    stepState m (state ρ s) = (stepState src s).map (outcome ρ) := by
+  rcases ok s.funcId with ⟨hf,hg⟩ | ⟨hf,hg,r⟩
+  · simp only [stepState, stepWith,state,hf,hg,↓reduceDIte,Option.map_none]
+  unfold state
   simp only [stepState, stepWith,hf,hg,↓reduceDIte]
   rw [r.slots, r.args, r.table]
   rw [r.blocks]
   split
-  · cases hs : p.ir.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
+  · cases hs : src.funcs[s.funcId.toNat].getSlot? s.pc.toNat with
     | none => rfl
     | some op =>
       cases op <;> simp only [Option.map_some,rename]
       case call _ _ _ c _ _ _ | tailCall c _ _ _ =>
-        rcases lookup ok c with ⟨bad,bad'⟩ | ⟨a,b,t⟩
+        rcases ok c with ⟨bad,bad'⟩ | ⟨a,b,t⟩
         · simp only [bad,bad',↓reduceDIte,Option.map_none]
         · simp only [a,b,↓reduceDIte,t.regs,t.args]
           rw [t.blocks]
           repeat' first | rfl | (split <;> try simp only [*]) | contradiction
       case ret => cases s.frames <;> rfl
-      case observePt => simp [restore,restoreState,restoreSnap]
+      case observePt => simp [outcome,state,snap]
       all_goals repeat' first | rfl | (split <;> try simp only [*]) | contradiction
   · rfl
 
-private theorem run (ok : check m p = true) (fuel : Nat) (s : ExecState) :
-    runSteps fuel m (p.restoreState s) = (runSteps fuel p.ir s).map p.restore := by
+theorem run (ok : Embedding ρ src m) (fuel : Nat) (s : ExecState) :
+    runSteps fuel m (state ρ s) = (runSteps fuel src s).map (outcome ρ) := by
   induction fuel generalizing s with
   | zero => rfl
   | succ fuel ih =>
     rw [runSteps,runSteps,step ok]
-    cases stepState p.ir s with
+    cases stepState src s with
     | none => rfl
     | some x => cases x <;> first | rfl | exact ih _
 
-theorem eval (ok : check m p = true) (fuel : Nat) (args : List UInt64) (a : Array ArenaView) :
-    evalModule fuel m args a = (evalModule fuel p.ir args a).map p.restore := by
-  have entry : p.original p.ir.entryFunc = m.entryFunc :=
-    beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
+theorem eval (ok : Embedding ρ src m) (entry : ρ src.entryFunc = m.entryFunc)
+    (fuel : Nat) (args : List UInt64) (a : Array ArenaView) :
+    evalModule fuel m args a = (evalModule fuel src args a).map (outcome ρ) := by
   unfold evalModule
   rw [← entry]
-  rcases lookup ok p.ir.entryFunc with ⟨hf,hg⟩ | ⟨hf,hg,r⟩
+  rcases ok src.entryFunc with ⟨hf,hg⟩ | ⟨hf,hg,r⟩
   · simp only [hf,hg,↓reduceDIte,Option.map_none]
   simp only [hf,hg,↓reduceDIte]
   rw [r.blocks,r.regs,r.args]
   split
   · rename_i h
-    cases p.ir.funcs[p.ir.entryFunc.toNat].getArgs (p.ir.funcs[p.ir.entryFunc.toNat].blocks[0]'h).paramsOff
-        (p.ir.funcs[p.ir.entryFunc.toNat].blocks[0]'h).paramsCnt with
+    cases src.funcs[src.entryFunc.toNat].getArgs (src.funcs[src.entryFunc.toNat].blocks[0]'h).paramsOff
+        (src.funcs[src.entryFunc.toNat].blocks[0]'h).paramsCnt with
     | none => rfl
     | some xs =>
       dsimp only
       split
       · exact run ok fuel {
-          funcId := p.ir.entryFunc, blkId := 0, pc := _, regs := _, frames := [], arenas := a, snaps := []}
+          funcId := src.entryFunc, blkId := 0, pc := _, regs := _, frames := [], arenas := a, snaps := []}
       · rfl
   · rfl
+
+theorem export_eval (ok : Embedding ρ src m) (i : UInt16)
+    (fuel : Nat) (args : List UInt64) (a : Array ArenaView) :
+    evalModule fuel {m with entryFunc := ρ i} args a =
+      (evalModule fuel {src with entryFunc := i} args a).map (outcome ρ) :=
+  eval (src := {src with entryFunc := i}) (m := {m with entryFunc := ρ i}) ok rfl fuel args a
+
+end Embedding
+
+def restoreSnap (p : RuntimeSlice) := Embedding.snap p.original
+def restoreFrame (p : RuntimeSlice) := Embedding.frame p.original
+def restoreState (p : RuntimeSlice) := Embedding.state p.original
+def restore (p : RuntimeSlice) := Embedding.outcome p.original
+
+theorem eval (ok : check m p = true) (fuel : Nat) (args : List UInt64) (a : Array ArenaView) :
+    evalModule fuel m args a = (evalModule fuel p.ir args a).map p.restore :=
+  (embedding ok).eval
+    (beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2) fuel args a
 
 /-- Sites arrive in ascending PC order. Copy each intervening byte
     range once and replace just word zero of each call. Keeping the
