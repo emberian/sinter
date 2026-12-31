@@ -68,7 +68,7 @@ def run(args, wd):
         shutil.copyfile(src, wd / src.name)
     env = dict(os.environ, LEAN_PATH='.', LEAN_NUM_THREADS='4')
     for key in ['SINTER_META_TRACE', 'LEAN_SINTER_DISABLE', 'LEAN_SINTER_META_LIB',
-                'LEAN_SINTER_WORKER', 'LEAN_SINTER_TRUST_WORKER']:
+                'LEAN_SINTER_WORKER']:
         env.pop(key, None)
     modes = {'stock': [args.stock]}
     if args.control:

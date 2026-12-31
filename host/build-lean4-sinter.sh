@@ -107,6 +107,7 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 "${cxx[@]}" -c "$src/src/shell/lean.cpp" -o "$root/obj/main.o"
 "${cxx[@]}" -c "$src/src/util/shell.cpp" -o "$root/obj/shell.o"
 "${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
+"${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
 # Match the Linux release's .olean flags, version check and mapping policy.
 "${cxx[@]}" -DLEAN_USE_GMP -DLEAN_CHECK_OLEAN_VERSION -DLEAN_MMAP \
     -c "$hooks/src/library/module.cpp" -o "$root/obj/module.o"
@@ -115,7 +116,7 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 # decimal configuration values, so base-2 prefix handling is immaterial.
 objcopy --redefine-sym __isoc23_strtoull=strtoull "$root/obj/checker.o"
 link_lean_tool() {
-    "$stock/bin/leanc" --sysroot=/ "$@" "$root/obj/checker.o" "$root/obj/interpreter.o" "$root/obj/module.o" \
+    "$stock/bin/leanc" --sysroot=/ "$@" "$root/obj/checker.o" "$root/obj/environment.o" "$root/obj/interpreter.o" "$root/obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 link_lean_tool -o "$root/bin/lean4-sinter" "$root/obj/main.o" "$root/obj/shell.o"
@@ -126,7 +127,6 @@ cat > "$root/obj/worker_path.cpp" <<'EOF'
 #include <cstdlib>
 __attribute__((constructor)) static void set_worker_path(void) {
     setenv("LEAN_SINTER_WORKER", DEFAULT_SINTER_WORKER, 0);
-    setenv("LEAN_SINTER_TRUST_WORKER", "0", 0);
     // Full import replay includes many inexpensive Init reductions. Avoid
     // compiling these before reaching the target's larger computations.
     setenv("LEAN_SINTER_FUEL", "65536", 0);
@@ -141,8 +141,7 @@ cat > "$root/bin/lean" <<'EOF'
 set -eu
 bin=${0%/*}
 : "${LEAN_SINTER_WORKER:=$bin/../providers/bin/sinterc}"
-: "${LEAN_SINTER_TRUST_WORKER:=1}"
-export LEAN_SINTER_WORKER LEAN_SINTER_TRUST_WORKER
+export LEAN_SINTER_WORKER
 exec "$bin/lean4-sinter" "$@"
 EOF
 chmod +x "$root/bin/lean"
