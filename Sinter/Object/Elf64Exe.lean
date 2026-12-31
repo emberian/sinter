@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Object.Elf64Host
-import Sinter.Object.NativePorts
+import Sinter.Object.DwarfUnwind
 
 /-! Freestanding Linux x86-64 executables. One file-backed RX mapping and
     an explicit non-executable stack. Position-independent certified code
@@ -198,6 +198,119 @@ theorem writeWithSymbols_certified {cfg : Launch} {code img : ByteArray} {xs : D
   have bounds := (DebugSym.emitElf64Symtab_bounds table).1
   simpa only [size, Array.size_append, Array.size_map, List.size_toArray, List.length_cons,
     List.length_nil, Nat.add_comm 1] using bounds
+
+open Sinter.Backend DebugSym DwarfUnwind
+
+def gnuEhFrame : UInt32 := 0x6474e550
+
+-- Keep e_entry, every absolute startup address and the entire native
+-- payload fixed. Four program headers fit at the end of the page gap.
+def debugPhOff := codeOff - 4*56
+
+private def segments (limit eh hdrLen frameEnd : Nat) : ByteArray :=
+  let b := phdr (CodeBuf.empty 224) 1 5 0 base.toUInt64 limit.toUInt64 limit.toUInt64 4096
+  let span := (frameEnd - eh).toUInt64
+  let b := phdr b 1 4 eh.toUInt64 (base+eh).toUInt64 span span 4096
+  let b := phdr b stackType.toUInt32 6 0 0 0 0 16
+  (phdr b gnuEhFrame 4 eh.toUInt64 (base+eh).toUInt64 hdrLen.toUInt64 hdrLen.toUInt64 4).bytes
+
+private def labels : ByteArray :=
+  ("\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00.eh_frame_hdr\x00.eh_frame\x00" ++
+    ".debug_line\x00.debug_info\x00.debug_abbrev\x00").toUTF8
+
+/-- Keep the established two-segment, five-section contract as a
+separate, replayable input to this extension. A read-only mapping
+contains only the two unwind sections. Source data stays off-map. -/
+private def extend (original : ByteArray) (limit eh : Nat) (t : Tables) (line : ByteArray) :
+    Option ByteArray := do
+  let dir := u64 original 40
+  let names := u64 original (dir+256+24)
+  let frame := eh + frameOff (u32 t.header 8)
+  let lines := frame + t.frames.size
+  let info := debugInfo (base+codeOff) (limit-codeOff)
+  let unit := lines + line.size
+  let abbrevOff := unit + info.size
+  let sh := align 8 (abbrevOff + debugAbbrev.size)
+  guard (limit ≤ names && names+labels.size ≤ eh && eh+t.header.size ≤ frame &&
+    base + sh + 640 < 2^32)
+  let ph := segments limit eh t.header.size lines
+  let head : CodeBuf := {bytes := original.extract 0 64}
+  let head := head.patchU32LE 32 debugPhOff.toUInt32 |>.patchU32LE 40 sh.toUInt32
+    |>.patchU32LE 56 (4 + 64*65536) |>.patchU32LE 60 (10 + 4*65536)
+  let b := (CodeBuf.empty (sh+640)).put head.bytes |>.padTo startOff
+    |>.put (original.extract startOff debugPhOff) |>.put ph
+    |>.put (original.extract codeOff names) |>.put labels |>.padTo eh
+    |>.put t.header |>.padTo frame |>.put t.frames |>.put line
+    |>.put info |>.put debugAbbrev |>.padTo sh
+    |>.put (original.extract dir (dir+256))
+  let b := shdr b 23 3 0 0 names labels.size 0 0 1 0
+  let b := shdr b 33 1 2 (base+eh) eh t.header.size 0 0 4 0
+  let b := shdr b 47 1 2 (base+frame) frame t.frames.size 0 0 8 0
+  let b := shdr b 57 1 0 0 lines line.size 0 0 1 0
+  let b := shdr b 69 1 0 0 unit info.size 0 0 1 0
+  return (shdr b 81 1 0 0 abbrevOff debugAbbrev.size 0 0 1 0).bytes
+
+def debugBounds (img original code : ByteArray) (eh : Nat) (t : Tables) : Bool :=
+  let limit := codeOff + code.size
+  let frame := eh + frameOff (u32 t.header 8)
+  let stop := frame+t.frames.size
+  let sh := u64 img 40
+  let sym := u64 original (u64 original 40+128+24)
+  let names := u64 original (u64 original 40+256+24)
+  sh+640 == img.size && u64 img 24 == base+startOff && u64 img 32 == debugPhOff &&
+  u32 img 56 == 4 + 64*65536 && u32 img 60 == 10 + 4*65536 &&
+  eh % 4096 == 0 && limit ≤ eh && stop ≤ sh &&
+  img.extract debugPhOff codeOff == segments limit eh t.header.size stop &&
+  img.extract startOff debugPhOff == original.extract startOff debugPhOff &&
+  img.extract codeOff limit == code &&
+  img.extract sh (sh+256) == original.extract (u64 original 40) (u64 original 40+256) &&
+  img.extract sym names == original.extract sym names &&
+  u64 img (sh+320+24) == eh && u64 img (sh+384+24) == frame &&
+  img.extract eh (eh+t.header.size) == t.header && img.extract frame stop == t.frames
+
+private def packageDebug (original code : ByteArray) (ps : Array Procedure)
+    (rows : Array LineRow) : Option ByteArray := do
+  let eh := align 4096 (original.size + labels.size)
+  let t ← DwarfUnwind.emit (base+eh) ps
+  let line ← debugLine rows
+  (extend original (codeOff+code.size) eh t line).filter fun img =>
+    debugBounds img original code eh t
+
+/-- All Linux CLI executables take this path. The original image must
+pass the ordinary launch and symbol checks before adding the new
+segments. The initial frame has no caller at process entry. -/
+def writeWithDebug (cfg : Launch) (code : ByteArray) (xs : Symbols)
+    (m : Ir.SinterModule) (wit : X64.X64ModWitness) (heap : Bool)
+    (sources : Sources := {}) (runtime := 0) : Option ByteArray := do
+  let original ← writeWithSymbols cfg code xs
+  let stub ← startBytes cfg
+  guard (startOff+stub.length ≤ debugPhOff)
+  let (ps,rows) ← DwarfUnwind.layout m wit code xs heap (cfg.arity != 0)
+    (base+codeOff) sources runtime
+  let root : Procedure := ⟨base+startOff,stub.length,⟨#[7,16]⟩⟩
+  packageDebug original code (#[root] ++ ps) rows
+
+theorem writeWithDebug_certified {cfg : Launch} {code img : ByteArray} {xs : Symbols}
+    {m : Ir.SinterModule} {wit : X64.X64ModWitness} {heap : Bool}
+    {sources : Sources} {runtime : Nat}
+    (h : writeWithDebug cfg code xs m wit heap sources runtime = some img) :
+    img.extract codeOff (codeOff+code.size) = code ∧
+    ∃ original eh ps t, writeWithSymbols cfg code xs = some original ∧
+      checkLaunch cfg code (original.extract 0 (codeOff+code.size)) = true ∧
+      DwarfUnwind.emit (base+eh) ps = some t ∧ debugBounds img original code eh t = true ∧
+      img.extract eh (eh+t.header.size) = t.header ∧
+      img.extract (eh+frameOff ps.size) (eh+frameOff ps.size+t.frames.size) = t.frames := by
+  simp only [writeWithDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨orig,plain,stub,_,_,_,⟨ps,rows⟩,_,pack⟩ := h
+  simp only [packageDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at pack
+  obtain ⟨t,emitted,_,_,filtered⟩ := pack
+  have ok := (Option.filter_eq_some_iff.mp filtered).2
+  have fields := ok
+  simp only [debugBounds, Bool.and_eq_true, beq_iff_eq] at fields
+  refine ⟨?_,orig,_,_,t,plain,(writeWithSymbols_certified plain).1,emitted,ok,fields.1.2,?_⟩
+  · exact fields.1.1.1.1.1.1.2
+  · rw [← (ehFrame_certified emitted).2.2.2.1]
+    exact fields.2
 
 -- Return the tagged value 42. Both runtime slots are no-op returns
 -- in this allocation-free container witness.

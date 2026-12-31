@@ -1,0 +1,85 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Object.Elf64Exe
+import Sinter.Runtime.ProcBuilder
+import Sinter.Cert.CheckNative
+
+/-! Run with an optional output path to retain the recursive Linux
+fixture. It has two non-tail calls, two exits and live callee saves. -/
+set_option autoImplicit false
+open Sinter.Ir Sinter.Backend Sinter.Backend.X64 Sinter.Runtime.AllocBuildM
+open Sinter.Object Sinter.Object.Elf64Exe
+
+private def tree := buildProc "Dwarf.tree" 1 do
+  let entry ← reserveBlock [.i64]
+  let leaf ← reserveBlock
+  let node ← reserveBlock [.i64]
+  enterBlock entry
+  let n := entry.params.head!
+  endBrCond (← cmp .eq n (← constI64 0)) leaf [] node [n]
+  enterBlock leaf
+  endRet (← constI64 1)
+  enterBlock node
+  let k ← aluI .sub64 node.params.head! 1
+  let a ← callI64 0 [k]
+  let b ← callI64 0 [k]
+  endRet (← alu .add64 a b)
+
+private def root := buildProc "Dwarf.root" 0 do
+  enterBlock (← reserveBlock)
+  let n ← callI64 0 [← constI64 25]
+  endRet (← aluI .add64 n 1)
+
+private def cleanup := buildProc "Dwarf.cleanup" 0 do
+  enterBlock (← reserveBlock)
+  endRet (← constI64 1)
+
+private def require (b : Bool) (why : String) : IO Unit := do
+  unless b do throw (IO.userError why)
+
+private def corrupt (b : ByteArray) (i : Nat) := b.set! i (b[i]! ^^^ 1)
+
+open DwarfUnwind in
+private def checkTables : IO Unit := do
+  let a : Procedure := ⟨0x401000,16,⟨#[]⟩⟩
+  let b := {a with pc := a.pc+16}
+  let ps := #[a,b]
+  let va := 0x402000
+  let some t := DwarfUnwind.emit va ps | throw (IO.userError "adjacent procedures")
+  require ((DwarfUnwind.emit va #[b,a]).isNone && (DwarfUnwind.emit va #[a,a]).isNone &&
+    (DwarfUnwind.emit va #[a,{b with pc := b.pc-1}]).isNone &&
+    (DwarfUnwind.emit va #[{a with size := 0}]).isNone &&
+    (DwarfUnwind.emit (va+1) ps).isNone &&
+    (DwarfUnwind.emit (2^34) ps).isNone) "accepted malformed ranges"
+  for i in [0,4,8,12,16,20,24] do
+    require (!valid va ps {t with header := corrupt t.header i}) "corrupt search entry"
+  for i in [8,24,28,32,36,40,41,47,t.frames.size-1] do
+    require (!valid va ps {t with frames := corrupt t.frames i}) "corrupt frame record"
+
+def main (args : List String) : IO Unit := do
+  checkTables
+  require (probeOffsets 4088 == [] && probeOffsets 4096 == [4096] &&
+    probeOffsets 8200 == [4096,8192,8200]) "probe spacing"
+  let large := {linearScanAlloc cleanup 10 with numSpills := 1024}
+  let (_,saves,_,bytes) := (replayFrame cleanup large false).2
+  let setup := encPush rbp ++ encMov64rr rbp rsp ++ saves.encode encPush ++ encLoad64Disp rax rsp (-4096) ++
+    encLoad64Disp rax rsp (-8192) ++ encLoad64Disp rax rsp (-(bytes : Int)) ++
+    encGrp1Imm true 5 rsp bytes
+  require (bytes > 8192 && (emitPrologue cleanup large).view.take setup.length == setup.view)
+    "large procedure skipped a probe"
+  let m : SinterModule := {funcs := #[tree,root,cleanup], entryFunc := 1}
+  let some (code,w) := emitModuleX64 m | throw (IO.userError "recursive emission")
+  require (Sinter.Cert.checkNativeModuleX64 m code w) "native replay"
+  let pos := fun (i : Nat) => w.funcs[i]!.entryOff
+  let cfg : Launch := ⟨0,.scalar,pos 1,pos 2,pos 2,pos 2,pos 2,none,false⟩
+  let xs := DebugSym.procedures m (w.funcs.map (·.entryOff)) code.size
+  let src : DebugSym.Sources := [("Dwarf.tree",("tests/DwarfUnwind.lean",12)),
+    ("Dwarf.root",("tests/DwarfUnwind.lean",27)),("Dwarf.cleanup",("tests/DwarfUnwind.lean",32))]
+    |>.foldl (fun (m : DebugSym.Sources) (n,l) => m.insert n l) {}
+  let some img := writeWithDebug cfg code xs m w false src | throw (IO.userError "ELF layout")
+  let ph := DebugSym.u64 img 32
+  require (DebugSym.u32 img (ph+168) == gnuEhFrame.toNat &&
+    img.extract codeOff (codeOff+code.size) == code) "program header or code changed"
+  if let path :: _ := args then IO.FS.writeBinFile path img
+  if let _ :: probe :: _ := args then
+    IO.FS.writeBinFile probe ((encStackAlloc bytes).write .empty).bytes
+  IO.println s!"PASS recursive ELF with {xs.size} procedures and {bytes} byte probe fixture"

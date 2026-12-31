@@ -116,6 +116,7 @@ private structure CliOpts where
   incremental : Bool := false
   mode       : String := ""
   inputs     : List String := []
+  sources    : DebugSym.Sources := {}
   privateInputs : List String := []
   entries    : List String := []
   outDir     : String := "."
@@ -147,6 +148,21 @@ private structure CliOpts where
   sandboxHeap : Bool := false
   autoEntries : Bool := false
   fuel       : Nat := 512
+
+/-- Preserve module-local ordinals across linking, pruning and function
+folding. The small cursor keeps its input order, the lazy catalog carries
+the resolved path even on a cached import. -/
+private def sourceLocations (inputs : List String) (cone : DecodedCone) : DebugSym.Sources := Id.run do
+  let paths := inputs.toArray
+  let mut sources : DebugSym.Sources := {}
+  for (path,decls) in cone.locations, i in [:cone.locations.size] do
+    let path := if path.isEmpty then paths[i]?.getD "" else path
+    if path.isEmpty then continue
+    let path := path.replace ".lake/build/lib/lean/" ""
+    let path := ((System.FilePath.mk path).withExtension "lean").toString
+    for (name,ordinal) in decls do
+      sources := sources.insert name.toString (path,ordinal)
+  return sources
 
 private def CliOpts.withSummaries (opts : CliOpts) (a : ExecutableArtifact) : CliOpts :=
   { opts with
@@ -567,7 +583,8 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
                             add := x64Wit.funcs[add]!.entryOff
                             mul := x64Wit.funcs[mul]!.entryOff
                             profileHeap := opts.profileHeap }
-      let some img := writeWithSymbols cfg x64Code xs
+      let some img := writeWithDebug cfg x64Code xs mod x64Wit src.isRight opts.sources
+          (linked.map (·.rtCount) |>.getD 0)
         | IO.eprintln "sinterc: invalid standalone layout"; return 1
       saveExecutable path img
       unless opts.quiet do IO.println s!"{label} {path} ({img.size} B, static x86-64, {arity} arguments)"
@@ -891,7 +908,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let checked ← phaseTime opts "backend.checkX64" emitted
   let cfg := config fun i => layout.funcs[i]!.entryOff
   let xs := DebugSym.procedures mod (layout.funcs.map (·.entryOff)) code.size
-  let some img := writeWithSymbols cfg code xs | do
+  let some img := writeWithDebug cfg code xs mod layout pin.isSome opts.sources p.rtCount | do
     IO.eprintln "sinterc: invalid process layout"
     return 1
   let packaged ← phaseTime opts "backend.elf" checked
@@ -1539,7 +1556,8 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
               opts.catalog.enabled != some false then some (ref,⟨"",{},none⟩)
           else none
         | _,_ => units
-      opts := {opts with units, stdlib}
+      let sources := if opts.exe && opts.target != some .arm64 then sourceLocations opts.inputs cone else {}
+      opts := {opts with units, stdlib, sources}
       -- Compile original bodies. Never install a rule whose witness was
       -- not verified, and keep the ordinary CLI strict by default.
       let merged := if opts.noCsimp then {cone.kenv with csimpRules := []} else cone.kenv

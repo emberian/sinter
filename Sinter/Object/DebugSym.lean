@@ -79,7 +79,89 @@ private def tables (mach : Bool) (xs : Symbols) (addr size : Nat)
       rows := rows.push2 18 0 |>.pushU16LE 1 |>.pushU64LE pc |>.pushU64LE len
   return (rows.bytes, names.bytes)
 
-private def shdr (b : CodeBuf) (name kind flags addr off size link info alignment stride : Nat) :=
+/-- Names from the input cone, with one-based module declaration
+ordinals. Sinter's compacted inputs do not require source text. -/
+abbrev Sources := Std.HashMap String (String × Nat)
+
+structure LineRow where
+  pc : Nat
+  size : Nat
+  path : String
+  line : Nat
+  deriving Inhabited
+
+/-- All operands here are at most 64 bits. The signed form uses
+Euclidean division so a negative delta sign-extends. -/
+def leb (b : CodeBuf) (value : Int) (signed := false) : CodeBuf := Id.run do
+  let mut b := b
+  let mut n := value
+  for _ in [:10] do
+    let lo := (n % 128).toNat.toUInt8
+    if (if signed then -64 ≤ n && n < 64 else 0 ≤ n && n < 128) then
+      return b.push8 lo
+    b := b.push8 (lo ||| 128)
+    n := n / 128
+  return b
+
+/-- A single DW_TAG_compile_unit with DW_AT_stmt_list (sec_offset),
+low_pc (addr), high_pc (data4 offset) and name (string). BFD needs a
+compilation unit to discover the line table. Function names live in
+the ordinary ELF symbol table, including exact aliases. -/
+def debugAbbrev : ByteArray := ⟨#[1,0x11,0, 0x10,0x17, 0x11,1, 0x12,6, 3,8, 0,0,0]⟩
+
+def debugInfo (addr size : Nat) : ByteArray :=
+  let b := (CodeBuf.empty 48).pushU32LE 0 |>.pushU16LE 4 |>.pushU32LE 0 |>.push2 8 1
+    |>.pushU32LE 0 |>.pushU64LE addr.toUInt64 |>.pushU32LE size.toUInt32
+    |>.put "Sinter".toUTF8 |>.push8 0
+  (b.patchU32LE 0 (b.size-4).toUInt32).bytes
+
+private def endSequence (b : CodeBuf) (n : Nat) :=
+  (leb (b.push8 2) n).push3 0 1 1
+
+/-- DWARF v4. Intern paths, use a single sequence for adjacent ranges
+and close the sequence at each gap. The exclusive high PC never leaks
+a source row into the following padding. -/
+def debugLine (rows : Array LineRow) : Option ByteArray := do
+  guard (!rows.isEmpty)
+  let mut files : Std.HashMap String Nat := {}
+  let mut b := (CodeBuf.empty (64 + 6*rows.size)).pushU32LE 0 |>.pushU16LE 4 |>.pushU32LE 0
+    |>.put ⟨#[1,1,1,251,14,13, 0,1,1,1,1,0,0,0,1,0,0,1, 0]⟩
+  for r in rows do
+    unless files.contains r.path do
+      guard (!r.path.isEmpty && !r.path.toList.contains '\x00')
+      files := files.insert r.path (files.size+1)
+      b := b.put r.path.toUTF8 |>.push4 0 0 0 0
+  b := b.push8 0
+  b := b.patchU32LE 6 (b.size-10).toUInt32
+  let mut file := 1
+  let mut line := 1
+  let mut span := 0
+  let mut stop := 0
+  for r in rows do
+    guard (stop ≤ r.pc && 0 < r.size && r.pc+r.size < 2^64 && 0 < r.line && r.line < 2^31)
+    if span == 0 || stop != r.pc then
+      if span != 0 then b := endSequence b span
+      b := b.push3 0 9 2 |>.pushU64LE r.pc.toUInt64
+      file := 1
+      line := 1
+    else
+      b := leb (b.push8 2) span
+    let next ← files[r.path]?
+    if file != next then b := leb (b.push8 4) next
+    let delta := (r.line : Int) - line
+    if -5 ≤ delta && delta ≤ 8 then
+      b := b.push8 (delta+18).toNat.toUInt8
+    else
+      b := (leb (b.push8 3) delta true).push8 1
+    file := next
+    line := r.line
+    span := r.size
+    stop := r.pc + r.size
+  b := endSequence b span
+  guard (b.size < 0xfffffff0)
+  return (b.patchU32LE 0 (b.size-4).toUInt32).bytes
+
+def shdr (b : CodeBuf) (name kind flags addr off size link info alignment stride : Nat) :=
   b.pushU32LE name.toUInt32 |>.pushU32LE kind.toUInt32 |>.pushU64LE flags.toUInt64
     |>.pushU64LE addr.toUInt64 |>.pushU64LE off.toUInt64 |>.pushU64LE size.toUInt64
     |>.pushU32LE link.toUInt32 |>.pushU32LE info.toUInt32
