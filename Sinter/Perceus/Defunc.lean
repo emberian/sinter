@@ -175,12 +175,29 @@ private def close (ds : Array AnfFunDecl) : Nat → Scan Unit
         else if let some b := y then ordinary b
       table := table.insert key (y.or (table[key]?).join)
     let sets := groups s
+    -- Calls of the same arity and scalar mask constrain the same set
+    -- of formals. Connect the first call to all matching workers and
+    -- subsequent calls to one of them. Each variable and the result
+    -- are then in the same classes as in the full Cartesian product.
+    -- A scalar carries no node, so its position must agree as well.
+    let mut pivots : Std.HashMap (Node × List Bool) (Option Label) := {}
     for a in s.calls do
-      for (g,n) in sets[find a.clos]?.getD [] do
-        let d := ds[g]!
-        if n + a.args.length == d.params.length then
-          connect a.fn ((formals g d).drop n) a.args
-          link (.localVar a.fn a.dst) (.result g)
+      let cls := find a.clos
+      let mask := a.args.map fun | .var _ => true | .scalar _ => false
+      let key := (cls,mask)
+      let apply := fun (g,n) => do
+        connect a.fn ((formals g ds[g]!).drop n) a.args
+        link (.localVar a.fn a.dst) (.result g)
+      match pivots[key]? with
+      | some (some pivot) => apply pivot
+      | some none => pure ()
+      | none =>
+        let mut pivot := none
+        for (g,n) in sets[cls]?.getD [] do
+          if n + a.args.length == ds[g]!.params.length then
+            apply (g,n)
+            pivot := some (g,n)
+        pivots := pivots.insert key pivot
     if (← get).parents.size != s.parents.size then close ds fuel
 
 private def flood (es : List (Node × Node)) : Nat → Std.HashSet Node → Option (Std.HashSet Node)
