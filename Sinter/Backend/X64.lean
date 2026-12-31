@@ -169,7 +169,7 @@ private def callerSaves (plan : AllocPlan) : List PReg :=
 /-- Per-call-site volatile GPR saves: only save volatile physical GPRs (`4..9`) that hold
     a value actually live across this `.call` (`tokOut`). Falls back to `callerSaves plan`
     if `fn` does not record `tokOut` (e.g. standalone slot tests). -/
-private def callerSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
+def callerSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut : VReg) : List PReg :=
   match live[tokOut.toNat]? with
   | none => callerSaves plan
   | some liveAcross =>
@@ -185,7 +185,7 @@ def callerSimdSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut 
   regs.map physSimdOf
 
 /-- Save and restore 128-bit XMM registers on the stack in 16-byte-aligned chunks (`0` bytes when empty). -/
-private def emitSimdCallerSaves (regs : List PReg) : Encoding × Encoding :=
+def emitSimdCallerSaves (regs : List PReg) : Encoding × Encoding :=
   if regs.isEmpty then (Encoding.nil, Encoding.nil) else
   let bytes : Nat := 16 * regs.length
   let save := encGrp1Imm true 5 rsp bytes ++
@@ -199,7 +199,7 @@ private def emitSimdCallerSaves (regs : List PReg) : Encoding × Encoding :=
     no allocation index, participate just like RSI, R8 and R9. Delay all
     non-GPR sources until the old argument registers have no readers.
     RDI may itself hold an actual, so install the arena pointer last. -/
-private def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : Encoding :=
+def emitCallRegs (plan : AllocPlan) (actuals : List VReg) (heap := false) : Encoding :=
   let args := (actuals.take 5).zipIdx
   let regs := args.filterMap fun (a, i) =>
     match plan.locOf a with
@@ -284,7 +284,7 @@ private def frame (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
   let (pin, saves, fp, bytes) := frameLayout fn plan heap table calls
   let (base, first) := stackWords fp saves.length bytes
   let setup := (if fp then encPush rbp ++ encMov64rr rbp rsp else Encoding.nil) ++
-    saves.encode encPush ++ (if bytes == 0 then Encoding.nil else encGrp1Imm true 5 rsp bytes) ++
+    saves.encode encPush ++ encStackAlloc bytes ++
     (if pin then encMov64rr r15 rdi else Encoding.nil) ++
     incoming fn plan base first
   let teardown := (if bytes == 0 then Encoding.nil else encGrp1Imm true 0 rsp bytes) ++
@@ -1363,6 +1363,13 @@ private def fuse (plan : AllocPlan) (info : BranchInfo) (f : Core.Isle.Fusion) :
     finish d cc (pre ++ encGrp1Imm (!small) 7 x (Int32.ofBitVec n.toUInt32.toBitVec).toInt)
   | _ => none
 
+/-- The unwind writer needs the same padded, ordered save lists
+as the instruction stream, including saves shared across calls. -/
+def callCuts (info : BranchInfo) (tok : VReg) : List PReg × List PReg :=
+  match info.cuts[tok.toNat]? with
+  | some c => (callerSavesList c.save, (callerSavesList c.reload).reverse)
+  | none => ([],[])
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1382,11 +1389,8 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
     let setup := if delayed then delayedSetup else Encoding.nil
     let (setup,reload) := match sl with
       | .call _ _ tok .. =>
-        match info.cuts[tok.toNat]? with
-        | some c =>
-          (setup ++ (callerSavesList c.save).encode encPush,
-            (callerSavesList c.reload).reverse.encode encPop)
-        | none => (setup,Encoding.nil)
+        let (pushes,pops) := callCuts info tok
+        (setup ++ pushes.encode encPush, pops.encode encPop)
       | _ => (setup,Encoding.nil)
     match windowOp info.xWindows sl with
     | .skip => return setup
@@ -1515,7 +1519,7 @@ def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan
 def allocateDecl (fn : SinterFunc) (d : DecodedFunc) (heap : Bool) : AllocPlan :=
   TreeScan.allocateWith fn d.flow d.points (if heap then 9 else 10) 12 [0,1,2,3]
 
-private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool)
+def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool)
     (plan := allocateDecl fn d heap) : PreparedFunc :=
   let (setup, teardown) := frame fn plan heap d.usesTable d.hasCalls
   let info := branchInfoWith fn (heap && (incoming fn plan).isEmpty) d.flow.bodies

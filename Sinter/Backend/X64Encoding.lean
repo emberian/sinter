@@ -177,6 +177,39 @@ def encGrp1Imm (is64 : Bool) (ext : UInt8) (dst : PReg) (imm : Int) : Encoding :
   else
     pref ++ (Encoding.two 0x81 (modrm 3 ext dst)) ++ disp32Bytes imm
 
+/-- Distances from the unmodified stack pointer. Include the final
+partial page without reading below the frame. Exactly one page also
+needs a touch before the next CALL. -/
+def probeOffsets (bytes : Nat) : List Nat :=
+  if bytes < 4096 then [] else
+    (List.range ((bytes + 4095) / 4096)).map fun i => min bytes (4096 * (i+1))
+
+/-- RAX is scratch at procedure entry. Keep the stack pointer unchanged
+until all the reads have completed, including on a guard-page fault. -/
+def encStackAlloc (bytes : Nat) : Encoding :=
+  if bytes == 0 then Encoding.nil else
+    (probeOffsets bytes).encode (fun n => encLoad64Disp rax rsp (-(n : Int))) ++
+    encGrp1Imm true 5 rsp bytes
+
+/-- No gap larger than a page. The final read reaches the new RSP. -/
+theorem probeOffsets_cover {bytes : Nat} (h : 4096 ≤ bytes) :
+    bytes ∈ probeOffsets bytes ∧
+    ∀ d < bytes, ∃ n ∈ probeOffsets bytes, d < n ∧ n ≤ d + 4096 ∧ n ≤ bytes := by
+  have cover : ∀ d < bytes, ∃ n ∈ probeOffsets bytes, d < n ∧ n ≤ d + 4096 ∧ n ≤ bytes := by
+    intro d hd
+    refine ⟨min bytes (4096 * (d / 4096 + 1)), ?_, by omega⟩
+    simp only [probeOffsets, Nat.not_lt.mpr h, ↓reduceIte]
+    exact List.mem_map.mpr ⟨d / 4096, List.mem_range.mpr (by omega), rfl⟩
+  obtain ⟨n,hn,_,_,_⟩ := cover (bytes-1) (by omega)
+  have eq : n = bytes := by omega
+  exact ⟨eq ▸ hn, cover⟩
+
+theorem encStackAlloc_view {bytes : Nat} (h : 4096 ≤ bytes) :
+    (encStackAlloc bytes).view =
+      (probeOffsets bytes).flatMap (fun (n : Nat) => (encLoad64Disp rax rsp (-(n : Int))).view) ++
+      (encGrp1Imm true 5 rsp bytes).view := by
+  simp [encStackAlloc, show bytes ≠ 0 by omega]
+
 /-- `SHL/SHR/SAR dst, CL` (`D3 /ext`). -/
 def encShiftCl (is64 : Bool) (ext : UInt8) (dst : PReg) : Encoding :=
   let pref := if is64 then (Encoding.one (rex true false false (dst ≥ 8))) else rexOpt32 false false (dst ≥ 8)
