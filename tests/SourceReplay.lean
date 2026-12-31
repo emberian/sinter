@@ -1,11 +1,27 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.GraphIdentity
+import Sinter.Assurance.GraphLiteral
 
 set_option autoImplicit false
 open Sinter Sinter.Frontend Sinter.Ir Sinter.Assurance Sinter.Perceus Sinter.Cert Sinter.Object
 open Sinter.Assurance.Project.Identity
 
 private def corrupt (b : ByteArray) (i : Nat) := b.set! i (b[i]! ^^^ 1)
+
+private def runModels (label : String) (steps : Nat) (m : SinterModule) (b : Images)
+    (c : Call) (word : UInt64) : IO Unit := do
+  let some (.returned v _ _) := evalModule steps m c.words c.world.views
+    | throw (IO.userError "SSA did not return")
+  let xl : Native.Loader.Layout :=
+    ⟨Elf64Exe.base,b.elf,b.xCode,b.xCfg.entry,c.words,c.world.views,4096,0x200000000,0x300000008⟩
+  let al : Native.ArmLoader.Layout :=
+    ⟨NativePorts.Darwin.base,b.mach,b.aCode,b.aCfg.entry,c.words,c.world.views,4096,0x200000000,0x300000000⟩
+  let (.running s,[],_) := ZellicX86.run profile quietOracle steps xl.state 3
+    | throw (IO.userError "x86 process failed")
+  let t := _root_.run steps al.state
+  unless v == word && s.cpu.rip == 0x100 && s.cpu.gpr.rax == word.toBitVec &&
+      read_pc t == 0x100 && read_gpr 64 0 t == word.toBitVec && read_err t == .None do
+    throw (IO.userError s!"reply mismatch for {label}")
+  IO.println s!"{label} -> {word} (SSA, x86-64, Arm64)"
 
 def main : IO Unit := do
   let m := optimized (Project.rc metaData)
@@ -21,18 +37,18 @@ def main : IO Unit := do
       graphs m b (Project.armGraph (b.aCfg.entry+4)) then
     throw (IO.userError "accepted a damaged graph")
   for n in ([0,1,37,37,2^62-1] : List (Fin (2^62))) do
-    let c := call n
-    let word := tagScalar n.val.toUInt64
-    let some (.returned v _ _) := evalModule 2 m c.words c.world.views
-      | throw (IO.userError "SSA did not return")
-    let xl : Native.Loader.Layout :=
-      ⟨Elf64Exe.base,b.elf,b.xCode,b.xCfg.entry,c.words,c.world.views,4096,0x200000000,0x300000008⟩
-    let al : Native.ArmLoader.Layout :=
-      ⟨NativePorts.Darwin.base,b.mach,b.aCode,b.aCfg.entry,c.words,c.world.views,4096,0x200000000,0x300000000⟩
-    let (.running s,[],_) := ZellicX86.run profile quietOracle 2 xl.state 3
-      | throw (IO.userError "x86 process failed")
-    let t := stepi (stepi al.state)
-    unless v == word && s.cpu.rip == 0x100 && s.cpu.gpr.rax == word.toBitVec &&
-        read_pc t == 0x100 && read_gpr 64 0 t == word.toBitVec && read_err t == .None do
-      throw (IO.userError s!"reply mismatch for {n.val}")
-    IO.println s!"{n.val} -> {word} (SSA, x86-64, Arm64)"
+    runModels s!"identity {n.val}" 2 m b (call n) (tagScalar n.val.toUInt64)
+  let cfg : Elf64Exe.Launch := ⟨0,.scalar,0,0,0,0,0,none,false⟩
+  for n in [0,42,32767,32768] do
+    let some (_,worker) := (Immediate.binary n).compile Immediate.entry
+      | throw (IO.userError "literal compilation failed")
+    let code := optimized worker
+    let some ⟨img,_⟩ := buildDebugImages code cfg cfg #[] false {} Runtime.runtimeFuncs.size
+      | throw (IO.userError "literal package failed")
+    let ok := graphs code img (Immediate.graph img.aCfg.entry n)
+    -- This graph only materializes one 16-bit immediate on Arm.
+    unless ok == (n < 32768) do
+      throw (IO.userError s!"unexpected literal graph result at {n}")
+    if ok then
+      runModels s!"constant {n}" 3 code img (Immediate.call n Lowering.Boxed.world)
+        (tagScalar n.toUInt64)
