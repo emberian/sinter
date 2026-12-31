@@ -70,7 +70,7 @@ cp "$archive" "$out/archive-original"
 grep -E '^STDLIB hits=[1-9][0-9]* .*fixed=[1-9][0-9]* bytes=[1-9]' "$out/native.log"
 # Distinct roots must reuse lifted library code. Runtime matches alone
 # do not demonstrate that generated names and specializations rebind.
-grep -E '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9][0-9]*/[0-9]+ specialized=[1-9]' "$out/native.log"
+grep -E '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9][0-9]*/[0-9]+ specialized=[1-9].* relocated=[1-9]' "$out/native.log"
 cmp "$out/raw" "$out/native"
 cmp "$archive" "$out/archive-original"
 "$out/other" "${client[@]}" -o "$out/mismatch" 2>"$out/mismatch.log"

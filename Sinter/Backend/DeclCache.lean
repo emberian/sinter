@@ -117,13 +117,24 @@ private def workerRef (d : AnfFunDecl) (residual := false) : ByteArray := Id.run
   for (kind,index) in o.path do b := word (blob b kind.toUTF8) index
   return if residual then b.bytes else (b.pushU64LE o.specialization).bytes
 
-/-- Only call ordinals are abstracted. Closure tags, literals, spill
-    types, extension words and every non-call operand stay in the key. -/
+/-- Ordinary units abstract just call ordinals. Native residuals may
+    also bind the image-specific slot of a packed PAP header. The arity,
+    capture count, register and exact store remain in the signature. -/
 private structure UnitKey where
   signature : ByteArray
   callees : Array Nat
   digest : UInt64 × UInt64
   summary : Summary
+  headers : Array (UInt16 × UInt64) := #[]
+
+-- LowerM.packPapMeta places the function number in bits 1 through 16.
+-- Only consider a direct word-store pair. The final value always comes
+-- from this image's SSA, even for an ordinary data store of this shape.
+private def headerStore (r : UInt16) (v : UInt64) (next : Option SinterSlot) : Bool :=
+  let arity := (v >>> 17) &&& 0xffff
+  v &&& 1 == 1 && arity ≤ 255 && v >>> 33 < arity && match next with
+    | some (.sliceStore .w64 _ 0 _ x _ 8) => x == r
+    | _ => false
 
 private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : List SinterSlot)
     (heap arm : Bool) (imports : Option (Nat × Array AnfFunDecl) := none)
@@ -143,9 +154,15 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
   b := word (blob b f.argsSlab) f.opExt.size
   for x in f.opExt do b := b.pushU64LE x
   let mut calls := #[]
+  let mut headers := #[]
+  let stream := if residual then slots.toArray else #[]
   let mut ops : CodeBuf := {bytes := f.opsSlab}
   for sl in slots, pc in [:slots.length] do
     match sl with
+    | .const64 .i64 r v =>
+      if residual && headerStore r v stream[pc+1]? then
+        headers := headers.push (r,v)
+        ops := ops.patchU32LE (16*pc+8) (v.toUInt32 &&& 0xfffe0001)
     | .call _ _ _ id .. | .tailCall id .. =>
       let target ← m.funcs[id.toNat]?
       let i := calls.idxOf id.toNat
@@ -153,7 +170,20 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
         calls := calls.push id.toNat
         let callee ← match imports with
           | some (rt,ds) => do
-            if id.toNat < rt then pure none else
+            if id.toNat < rt then pure none
+            else if rt + ds.size ≤ id.toNat then
+              -- Lowering appends the release thunk and the dynamic PAP
+              -- dispatchers after all ANF rows. They have fixed entry ABIs
+              -- but image-specific implementations. Keep the entry name,
+              -- arity and result type and rebind every call at link time.
+              guard (target.retTy == .i64 && match target.name with
+                | "__sinter_release" => target.arity == 1
+                | "__sinter_apply_1" => target.arity == 2
+                | "__sinter_apply_2" => target.arity == 3
+                | "__sinter_apply_3" => target.arity == 4
+                | _ => false)
+              pure none
+            else
               let d ← ds[id.toNat-rt]?
               guard (d.name == target.name && d.params.length == target.arity.toNat)
               pure (some d)
@@ -173,8 +203,11 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
       guard (16 * pc + 8 ≤ f.opsSlab.size)
       ops := (ops.patchU32LE (16*pc) x.toUInt32).patchU32LE (16*pc+4) (x >>> 32).toUInt32
     | _ => pure ()
+  if residual then
+    b := word b headers.size
+    for (r,_) in headers do b := b.pushU16LE r
   let sig := (blob b ops.bytes).bytes
-  return ⟨sig,calls,(hash sig,hash (abi ++ sig)),s⟩
+  return ⟨sig,calls,(hash sig,hash (abi ++ sig)),s,headers⟩
 
 /-- Hash the ordered reachable graph, giving recursive back-edges a
     traversal-local index. A call into a mutable unit disqualifies the
@@ -271,7 +304,7 @@ private def read64 (b : ByteArray) (pos : Nat) : UInt64 :=
   (CodeBuf.readU32LE b pos).toUInt64 ||| ((CodeBuf.readU32LE b (pos+4)).toUInt64 <<< 32)
 
 private def readBank (b : ByteArray) : Option StdlibBank := do
-  let native := b.extract 0 8 == "SINTX642".toUTF8
+  let native := b.extract 0 8 == "SINTX643".toUTF8
   guard (b.size ≥ 24 && (native || b.extract 0 8 == "SINTLIB1".toUTF8))
   let stop := b.size - 8
   guard (hash (b.extract 0 stop) == read64 b stop)
@@ -332,7 +365,7 @@ def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store
 def publishStdlib (ref : IO.Ref Store) (path : String) : IO Unit := do
   let some bank := (← ref.get).bank | throw (IO.userError "missing stdlib builder")
   unless bank.writing && !bank.rows.isEmpty do throw (IO.userError "no verified stdlib templates")
-  let magic := if bank.native then "SINTX642" else "SINTLIB1"
+  let magic := if bank.native then "SINTX643" else "SINTLIB1"
   let mut b := (CodeBuf.empty 4096 |>.put magic.toUTF8).pushU64LE bank.compiler
   for (key,row) in bank.rows do b := blob (putKey b key) row
   OleanCatalog.publish path (b.pushU64LE (hash b.bytes)).bytes
@@ -381,7 +414,7 @@ private def putLoc (b : CodeBuf) : RegLoc → CodeBuf
 /-- The interface is stored with its original ANF binders. The loader
     checks positional ABI compatibility and the full machine signature.
     Raw disk data is never interpreted as an optimizer directive. -/
-private def encode (e : Entry) : Option ByteArray := do
+private def encode (e : Entry) (sites : Array Nat := #[]) : Option ByteArray := do
   let t := e.stencil
   let (p,flags) := t.witness
   let mut b := blob (CodeBuf.empty |>.put version.toUTF8) e.signature
@@ -410,6 +443,7 @@ private def encode (e : Entry) : Option ByteArray := do
     | .rel32 => b := b.pushU32LE 0
     | .imm26 op => b := b.pushU32LE op
     | _ => none
+  for offset in sites do b := word b offset
   return (b.pushU64LE (hash b.bytes)).bytes
 
 private abbrev Reader := StateT Nat Option
@@ -571,9 +605,20 @@ private def decode (arm : Bool) (k : UnitKey) (bs : ByteArray) : Option Entry :=
   let h := (CodeBuf.readU32LE bs endPos).toUInt64 ||| ((CodeBuf.readU32LE bs (endPos+4)).toUInt64 <<< 32)
   guard (hash (bs.extract 0 endPos) == h)
   let ((summary,t),stop) ← (read arm bs).run pos
-  guard (stop == endPos)
+  guard (stop + 4*k.headers.size == endPos)
   guard (summary.abi == k.summary.abi && symbolicLinks t.buf k.callees.size)
-  return ⟨k.signature,summary,t,true⟩
+  let mut buf := t.buf
+  for (_,v) in k.headers, i in [:k.headers.size] do
+    let off := (CodeBuf.readU32LE bs (stop + 4*i)).toNat
+    guard (!arm && off > 0 && off + 4 ≤ buf.size)
+    let op ← buf.bytes[off-1]?
+    guard (0xb8 ≤ op && op ≤ 0xbf)
+    let old := CodeBuf.readU32LE buf.bytes off
+    guard ((old ^^^ v.toUInt32) &&& 0xfffe0001 == 0)
+    if v >>> 32 != 0 then
+      guard (off + 8 ≤ buf.size && read64 buf.bytes off >>> 32 == v >>> 32)
+    buf := buf.patchU32LE off v.toUInt32
+  return ⟨k.signature,summary,{t with buf},true⟩
 
 private def stencil (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
     (d : DecodedFunc) (port : Option (List UInt8)) (plan : Option AllocPlan := none) : Option Stencil := do
@@ -590,6 +635,39 @@ private def stencil (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
       | some p => X64.plannedTemplate heap m f d p
       | none => X64.declTemplate heap m f d
   return ⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩
+
+/-- Discover immediate offsets at installation time by re-emitting with
+    one distinct marker per header register. Require that restoring the
+    four-byte operands gives exactly the verified original bytes. A
+    missing, repeated or folded immediate disqualifies this variant.
+    Readers still replay the fully relocated image. -/
+private def headerSites (m : SinterModule) (heap : Bool) (f : SinterFunc)
+    (data : ReplayData) (k : UnitKey) (t : Stencil) : Option (Array Nat) := do
+  if k.headers.isEmpty then return #[]
+  let d ← data.native
+  let mut marks : Std.HashMap UInt16 UInt64 := {}
+  for (r,v) in k.headers do
+    marks := marks.insert r ((v &&& 0xffffffff00000000) ||| 0x5a000000 ||| r.toUInt64)
+  let blocks := d.blocks.map fun block => block.map fun
+    | .const64 .i64 r v => SinterSlot.const64 .i64 r (marks.getD r v)
+    | sl => sl
+  let probe ← X64.plannedTemplate heap m f {d with blocks} t.witness.1
+  let mut check := probe.buf
+  guard (check.size == t.buf.size)
+  let mut offsets : Std.HashMap UInt16 Nat := {}
+  for i in [1:check.size-3] do
+    let v := CodeBuf.readU32LE check.bytes i
+    if v >>> 16 == 0x5a00 && marks.contains v.toUInt16 then
+      let op ← check.bytes[i-1]?
+      guard (0xb8 ≤ op && op ≤ 0xbf && !offsets.contains v.toUInt16)
+      offsets := offsets.insert v.toUInt16 i
+  let mut sites := #[]
+  for (r,v) in k.headers do
+    let i ← offsets[r]?
+    sites := sites.push i
+    check := check.patchU32LE i v.toUInt32
+  guard (check.bytes == t.buf.bytes)
+  return sites
 
 private def generate (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
     (data : ReplayData) : Option Stencil := do
@@ -692,6 +770,7 @@ private structure UnitResult where
   hit : Bool := false
   issued : Option EmitX64.Allocation := none
   residual : Bool := false
+  relocated : Bool := false
   records : List ((UInt64 × UInt64) × ByteArray) := []
 
 /-- Resolve a template by exact local SSA and ABI. Movable call sites
@@ -738,7 +817,7 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
     let some (bank,k,id) := key residual | continue
     if let some b := bank.rows[id]? then
       if let some e := decode arm k b then
-        return {piece := ⟨e.stencil,some k.callees⟩, hit := true, residual}
+        return {piece := ⟨e.stencil,some k.callees⟩, hit := true, residual, relocated := !k.headers.isEmpty}
     if bank.writing then pending := (id,k) :: pending
   -- Keep liveness, allocation and encoding on the same worker. The
   -- large decoded graph never has to cross the task boundary.
@@ -748,7 +827,8 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
   let t ← stencil arm heap m f (← data.native) replacement (issued.map (·.plan))
   let records := pending.filterMap fun (id,k) => do
     let row ← symbolic t k
-    return (id,← encode ⟨k.signature,k.summary,row,false⟩)
+    let sites ← headerSites m heap f data k t
+    return (id,← encode ⟨k.signature,k.summary,row,false⟩ sites)
   return {piece := ⟨t,none⟩, issued, records}
 
 private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
@@ -828,7 +908,7 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
         if o.specialization != 0 then
           specialized := specialized + 1
           if row.hit then specHits := specHits + 1
-      IO.eprintln s!"STDLIB manifest={hits}/{owners} lifted={liftHits}/{lifted} specialized={specHits}/{specialized} allLambdas={lambdas} residual={rows.toList.countP (·.residual)}"
+      IO.eprintln s!"STDLIB manifest={hits}/{owners} lifted={liftHits}/{lifted} specialized={specHits}/{specialized} allLambdas={lambdas} residual={rows.toList.countP (·.residual)} relocated={rows.toList.countP (·.relocated)}"
       IO.eprintln s!"STDLIB manifestBytes={covered}/{ownerBytes} liftedBytes={hitBytes}/{liftedBytes} allLambdaBytes={lambdaBytes}"
   return some rows
 
