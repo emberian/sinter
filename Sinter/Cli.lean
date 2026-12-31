@@ -1710,14 +1710,10 @@ private def compileDecision (cache : Option DecisionCache) (old : Option Decisio
       return some ({prev with conversion := some session}, image)
     unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
     let decls := more ++ prev.decls
-    -- Older clients can send full telescopes even for large array
-    -- decisions. Their typed lazy lowering can disagree with the kernel
-    -- on array lookups. Keep the logical constructors and iota rules.
+    -- Only typed sessions have the field and binder layouts needed by
+    -- SSA. Keep compact deltas on their original declaration table.
     let large := decls.length > 384
-    let arrays := large && decls.any fun
-      | .indBlock ts _ _ => ts.any (·.name == .mkSimple "Array")
-      | _ => false
-    if compact || prev.library.isSome || arrays || DecisionGraph.useGraph more body then
+    if compact || prev.library.isSome || DecisionGraph.useGraph more body then
       let (library,entry) ← IO.ofExcept <| if old.isNone then frame.initial.get
         else Jit.Decision.extend (prev.library.getD {}) decls body
       let admitted : DecisionSession := {decls := [], store := prev.store, library := some library}
