@@ -1714,7 +1714,13 @@ private def compileDecision (cache : Option DecisionCache) (old : Option Decisio
     let decls := more ++ prev.decls
     -- Only typed sessions have the field and binder layouts needed by
     -- SSA. Keep compact deltas on their original declaration table.
-    let large := decls.length > 384
+    -- Closed array expressions can have small declaration tables even
+    -- when their audited source closures are large. Keep them on the
+    -- same per-procedure path. Unary Nat entries use the argument cache.
+    let arrays := decls.any fun
+      | .indBlock ts _ _ => ts.any (·.name == .mkSimple "Array")
+      | _ => false
+    let lazySSA := decls.length > 384 || (arrays && (unaryDecision? ⟨decls,[]⟩ body).isNone)
     if compact || prev.library.isSome || DecisionGraph.useGraph more body then
       let (library,entry) ← IO.ofExcept <| if old.isNone then frame.initial.get
         else Jit.Decision.extend (prev.library.getD {}) decls body
@@ -1729,7 +1735,7 @@ private def compileDecision (cache : Option DecisionCache) (old : Option Decisio
     if cone.visited.any DecisionGraph.forbidden then return none
     -- Full telescopes permit the ordinary kernel frontend. Compile only
     -- entered SSA bodies and keep the source for later deltas.
-    if large then
+    if lazySSA then
       let admitted : DecisionSession := {decls,store := prev.store}
       return ← tryDecision admitted trace do
         let p ← IO.ofExcept (Jit.LazyStubJit.Program.ofKEnv env goal 4096)
