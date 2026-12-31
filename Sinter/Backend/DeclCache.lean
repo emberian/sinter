@@ -237,12 +237,12 @@ private structure StdlibBank where
 private def read64 (b : ByteArray) (pos : Nat) : UInt64 :=
   (CodeBuf.readU32LE b pos).toUInt64 ||| ((CodeBuf.readU32LE b (pos+4)).toUInt64 <<< 32)
 
-private def readBank (compiler : UInt64) (b : ByteArray) : Option StdlibBank := do
-  guard (b.size ≥ 24 && b.extract 0 8 == "SINTLIB1".toUTF8 && read64 b 8 == compiler)
+private def readBank (b : ByteArray) : Option StdlibBank := do
+  guard (b.size ≥ 24 && b.extract 0 8 == "SINTLIB1".toUTF8)
   let stop := b.size - 8
   guard (hash (b.extract 0 stop) == read64 b stop)
   let mut pos := 16
-  let mut bank : StdlibBank := {compiler, writing := false}
+  let mut bank : StdlibBank := {compiler := read64 b 8, writing := false}
   for _ in [:stop / 20] do
     if pos == stop then break
     guard (pos+20 ≤ stop)
@@ -270,10 +270,12 @@ header or incomplete file leaves the ordinary compiler available. -/
 def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store)) := do
   if !write && !(← System.FilePath.pathExists path) then return none
   let start ← IO.monoNanosNow
-  let compiler := hash (← IO.FS.readBinFile (← IO.appPath))
-  let bank ← if write then pure (some (StdlibBank.mk compiler true {} {})) else do
-    try pure (readBank compiler (← IO.FS.readBinFile path))
-    catch _ => pure none
+  let bank ← if write then do
+      let compiler := hash (← IO.FS.readBinFile (← IO.appPath))
+      pure (some (StdlibBank.mk compiler true {} {}))
+    else
+      try pure (readBank (← IO.FS.readBinFile path))
+      catch _ => pure none
   if profile then
     IO.eprintln s!"STDLIB loaded={(bank.map (·.rows.size)).getD 0} ns={(← IO.monoNanosNow)-start}"
   let some bank := bank | return none
@@ -678,7 +680,8 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
 private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
     (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :=
   let rows := List.range' start (m.funcs.size - start)
-  (Sinter.Core.ParallelScc.stripedMap workers (compileRow m arm heap rt port library) rows).toArray.mapM id
+  let jobs := min workers (max 1 (rows.length / 8))
+  (Sinter.Core.ParallelScc.stripedMap jobs (compileRow m arm heap rt port library) rows).toArray.mapM id
 
 private theorem compileRows_eq (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
     (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :
@@ -690,6 +693,17 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
     (start rt : Nat) (port : Option (Nat × List UInt8)) : IO (Option (Array Piece)) := do
   let some rows := compileRows job.workers m arm heap start rt port (some (bank,job.units,job.summaries))
     | return none
+  -- A small program often has no candidates. Delay reading the entire
+  -- compiler binary until a candidate could actually enter the linker.
+  -- On a mismatch discard every tentative hit before resolving symbols.
+  if rows.any (·.hit) then
+    let valid ← try
+        pure (bank.compiler == hash (← IO.FS.readBinFile (← IO.appPath)))
+      catch _ => pure false
+    unless valid do
+      if job.profile then IO.eprintln "STDLIB compiler mismatch"
+      return (compileRows job.workers m arm heap start rt port none).map fun fresh =>
+        fresh.map (·.piece)
   if bank.writing then
     let mut entries := bank.rows
     for row in rows do

@@ -46,6 +46,9 @@ Usage:
     stdin: PING | INSPECT name | PATCH_DECL name delta | ADD_RULE mask | RUN name [args] | CHECK | QUIT
   --catalog <path> | --cache-catalog | --no-catalog selects the toolchain index.
   --lib-list <path> prepends an immutable toolchain path list, one file per line.
+  --write-stdlib-cache <path> records verified x86-64 templates from --lib-list.
+  Use with --exe --verify. A catalog named sinter-catalog.bin automatically
+  probes sinter-stdlib.cache in its directory. --no-catalog disables both.
   --incremental reuses unchanged batch library inputs supplied with --lib-list.
   --jobs N selects up to 64 native workers for compile-olean. The Linux host
   defaults to LEAN_NUM_THREADS when set. Use --jobs 1 for serial compilation.

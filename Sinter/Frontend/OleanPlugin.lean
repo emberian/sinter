@@ -39,16 +39,33 @@ def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     IO (DecodedCone × List (KName × KName)) := do
   let lazyIndex := inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
       opts.enabled == some true || opts.libList.isSome
+  let localFiles := (inputs.zipIdx.filter fun (path,_) => !lazyIndex || !isToolchain path).toArray
+  let scan := fun (lo hi : Nat) => do
+    let mut rows := #[]
+    for j in [lo:hi] do
+      let (path,i) := localFiles[j]!
+      let input ← match discovered with
+        | some (p,x) => if p == path then pure x else
+            cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
+        | none => cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
+      rows := rows.push (path,input,← contractTags path input)
+    pure rows
+  -- Return chunks in path order, including the first failing extension.
+  -- No task modifies the catalog or reopens a project input.
+  let n := min (min 64 opts.workers) (localFiles.size / 8)
+  let rows ← if n ≤ 1 then scan 0 localFiles.size else do
+    let mut tasks := #[]
+    for j in [:n] do
+      tasks := tasks.push (← IO.asTask (scan (j * localFiles.size / n) ((j+1) * localFiles.size / n))
+        (prio := .dedicated))
+    let mut rows := #[]
+    for task in tasks do rows := rows ++ (← IO.ofExcept task.get)
+    pure rows
   let mut bins := #[]
   let mut project : ProjectInputs := {}
   let mut tags := #[]
-  for path in inputs, i in [:inputs.length] do
-    if lazyIndex && isToolchain path then continue
-    let input ← match discovered with
-      | some (p,x) => if p == path then pure x else
-          cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
-      | none => cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
-    tags := tags ++ (← contractTags path input).toArray
+  for (path,input,found) in rows do
+    tags := tags ++ found.toArray
     if lazyIndex then project := project.insert path (input.bin,input.siblings)
     else bins := bins.push input
   if lazyIndex then
