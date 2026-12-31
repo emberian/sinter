@@ -4,6 +4,7 @@ import Sinter.Cert.CheckNative
 import Sinter.Core.FipModal
 import Sinter.Object.Sha256
 import Sinter.Perceus.DemandUnpack
+import Sinter.Runtime.Allocator
 
 /-! SINTMOD1. The independently checksummed interface is a prefix of the
 object. The body interns external targets once and stores procedure-local
@@ -219,8 +220,21 @@ private def exported : Codec Export :=
     (fun e => (e.name,e.slot,e.telescope,e.summary,e.mask,e.credit,e.demand))
     (fun (n,i,t,s,m,f,d) => ⟨n,i,t,s,m,f,d⟩) (by intro x; rfl)
 
+-- Runtime IDs are ordinals. Bind the full ordered helper ABI before
+-- interpreting any ordinal, including the start of the import range.
+private def runtimeABI : List UInt8 :=
+  let rows := Runtime.processRuntime.toList.map fun f => (f.name,f.arity,f.retTy.code)
+  (Sha256.sha256 ⟨((Codec.list (pair string (pair byte byte))).put rows).toArray⟩).data.toList
+
+private def compatible {α : Type} (tag : List UInt8) (c : Codec α) : Codec α where
+  put x := tag ++ c.put x
+  get bs := do
+    guard (bs.take tag.length == tag)
+    c.get (bs.drop tag.length)
+  law := by intro x t; simp [c.law,guard]
+
 private def header : Codec Interface :=
-  frame "SINTMOD1".toUTF8.data.toList <|
+  frame "SINTMOD1".toUTF8.data.toList <| compatible runtimeABI <|
     (pair target (list exported)).via (fun i => (i.isa,i.exports))
       (fun (t,es) => ⟨t,es⟩) (by intro x; rfl)
 
@@ -389,12 +403,17 @@ def encode (e : Evidence) : ByteArray :=
   let alloc := (p.numPhysUsed,p.numSimdUsed,p.numSpills.toNat,p.numSpill128.toNat,
     p.locs.toList.map location,live)
   let flags := e.flags.toList.map fun (a,b) => a.toUInt8 + b.toUInt8 * 2
-  ⟨(evidenceCode.put (f.name,ir,alloc,e.blocks.toList,flags,e.points)).toArray⟩
+  let data := evidenceCode.put (f.name,ir,alloc,e.blocks.toList,flags,e.points)
+  ⟨(data ++ (Codec.list nat).put f.nativeOrder.toList).toArray⟩
 
 def decode (bs : ByteArray) : Option Evidence := do
-  let ((name,ir,alloc,pcs,flags,points),[]) ← evidenceCode.get bs.data.toList | none
+  let ((name,ir,alloc,pcs,flags,points),tail) ← evidenceCode.get bs.data.toList
+  let (order,[]) ← (Codec.list nat).get tail | none
   let (arity,ret,ops,ext,args,blocks,types) := ir
   let (g,s,lo,hi,locs,live) := alloc
+  let nativeOrder := order.toArray
+  guard ((order.isEmpty && blocks.length ≤ 1) ||
+    (Opt.CodeLayout.checked blocks.length nativeOrder).ids == nativeOrder)
   guard (ops.size % 16 == 0 && ops.size / 16 < 2^32 && ext.size % 8 == 0 &&
     types.size < 65536 && lo < 65536 && hi < 65536 && locs.length == types.size &&
     flags.all (· < 4) && points.length == live.length)
@@ -402,7 +421,7 @@ def decode (bs : ByteArray) : Option Evidence := do
     guard (a < b && b ≤ ops.size / 16 && c < 65536 && t < 65536)
     return SinterBlock.mk a.toUInt32 b.toUInt32 c.toUInt16 d t.toUInt16
   let f : SinterFunc := {
-    name, numRegs := types.size.toUInt16, arity, retTy := ← ValTy.ofCode? ret
+    name, nativeOrder, numRegs := types.size.toUInt16, arity, retTy := ← ValTy.ofCode? ret
     numOps := (ops.size / 16).toUInt32, opsSlab := ops
     opExt := (Array.range (ext.size / 8)).map fun i => Slab.baReadU64LE ext (8*i)
     argsSlab := args, blocks := blocks.toArray, regTypes := ← types.data.mapM ValTy.ofCode? }

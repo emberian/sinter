@@ -27,7 +27,12 @@ namespace Driver
 def run (x : Nat) := Middle.shift x
 end Driver
 EOF
-for m in Base Middle Driver; do
+cat > Choice.lean <<'EOF'
+import Base
+def choose (x : Nat) : Nat :=
+  if Nat.beq x 0 then Base.fixed else Base.scale x
+EOF
+for m in Base Middle Driver Choice; do
   "$toolchain/bin/lean" -o "$m.olean" "$m.lean"
 done
 sed -e 's/x 3/x 5/' -e 's/:= 9/:= 11/' Base.lean > Edit.lean
@@ -42,10 +47,17 @@ done
 mv Base.olean saved.olean
 mv Base.sinter.o saved.o
 "$compiler" compile-mod Middle.olean --deps Base.sinter.rmeta -o Middle.sinter.o
+"$compiler" compile-mod Middle.olean --target arm64 --deps Arm.sinter.rmeta -o ArmMiddle.sinter.o
 "$compiler" compile-mod Middle.olean --thinlto --deps Base.sinter.rmeta -o Thin.sinter.o
+"$compiler" compile-mod Choice.olean --deps Base.sinter.rmeta -o Choice.sinter.o
+"$compiler" compile-mod Choice.olean --target arm64 --deps Arm.sinter.rmeta -o ArmChoice.sinter.o
 mv saved.o Base.sinter.o
 mv Middle.sinter.rmeta saved.rmeta
 "$compiler" compile-mod Driver.olean --deps Middle.sinter.o -o Driver.sinter.o
+# The compiler must stop at the header even if the text section is missing.
+cp saved.rmeta header.sinter.o
+"$compiler" compile-mod Driver.olean --deps header.sinter.o -o fromPrefix.sinter.o
+cmp Driver.sinter.o fromPrefix.sinter.o
 mv saved.rmeta Middle.sinter.rmeta
 mv saved.olean Base.olean
 link() {
@@ -54,6 +66,9 @@ link() {
 link Base Middle app
 link Base Thin thin
 link Edit Middle edited
+"$compiler" link-mods Choice.sinter.o Base.sinter.o --entry choose -o branch
+test "$(./branch 0)" = 9
+test "$(./branch 17)" = 58
 readelf -h app | grep -q 'EXEC'
 if readelf -l app | grep -E 'INTERP|DYNAMIC'; then exit 1; fi
 "$compiler" link-mods Driver.sinter.o Middle.sinter.o Base.sinter.o --entry Driver.run -o reversed
@@ -62,7 +77,7 @@ for m in Base Edit; do
   "$compiler" compile-olean "$m.olean" Middle.olean Driver.olean --entry Driver.run --exe -o "whole$m"
 done
 python3 - <<'PY'
-import pathlib, subprocess
+import hashlib, pathlib, subprocess
 def result(p,x):
     return subprocess.check_output(["./"+p,str(x)]).strip()
 for x in [0,1,2,9,127,65535,10**9,2**62,2**65+1]:
@@ -76,51 +91,130 @@ assert data.startswith(header) and header.startswith(b"SINTMOD1")
 for k,b in dict(short=data[:-1],suffix=data+b"x",badheader=data[:8]+bytes([data[8]^1])+data[9:],
                 badcode=data[:-1]+bytes([data[-1]^1])).items():
     pathlib.Path(k+".sinter.o").write_bytes(b)
+
+# Change the first instruction of every provider procedure, keeping all
+# relocations, evidence and framing intact. The checksum must still pass.
+raw = bytearray(data)
+tag = hashlib.sha256(header).digest()
+assert raw[len(header):len(header)+32] == tag
+pos = len(header)+32
+def nat():
+    global pos
+    low, shift = 0, 0
+    while raw[pos] == 255:
+        low |= raw[pos+1] << shift
+        pos += 2
+        shift += 8
+    pos += 1
+    return low | raw[pos-1] << shift
+length = nat()
+digest = pos
+pos += 32
+assert pos+length == len(raw)
+def checksum():
+    return hashlib.sha256(tag+raw[digest+32:]).digest()
+assert raw[digest:digest+32] == checksum()
+assert nat() == 0  # no symbolic imports
+for _ in range(nat()):
+    n = nat()
+    assert n > 0
+    raw[pos] ^= 1
+    pos += n
+    for _ in range(nat()):
+        nat(), nat(), nat()  # offset, kind, target
+    n = nat()
+    pos += n
+assert pos == len(raw)
+raw[digest:digest+32] = checksum()
+pathlib.Path("mismatch.sinter.o").write_bytes(raw)
 PY
 refuse() {
   if "$@" >out.log 2>&1; then echo "unexpected success: $*" >&2; exit 1; fi
   test ! -e invalid
 }
-for bad in short suffix badheader badcode Other Arm; do refuse link "$bad" Middle invalid; done
+for bad in short suffix badheader badcode mismatch Other Arm; do refuse link "$bad" Middle invalid; done
 refuse link Edit Thin invalid
 refuse "$compiler" link-mods Middle.sinter.o Driver.sinter.o --entry Driver.run -o invalid
 refuse "$compiler" link-mods Base.sinter.o Base.sinter.o --entry Base.scale -o invalid
 refuse "$compiler" link-mods Base.sinter.o --entry Missing -o invalid
+cat > Main.lean <<'EOF'
+namespace Main
+def main : IO UInt32 := pure 42
+end Main
+EOF
+"$toolchain/bin/lean" -o Main.olean Main.lean
+"$compiler" compile-mod Main.olean -o Main.sinter.o
+"$compiler" link-mods Main.sinter.o --entry Main.main -o ioapp
+status=0
+./ioapp || status=$?
+test "$status" = 42
 echo "module objects: parity and negative checks passed"
 if [[ ${BENCH:-0} == 1 ]]; then
-  python3 - "$compiler" <<'PY'
-import time,statistics,subprocess,sys,json
-worker = None
-def run(*args):
-    t = time.perf_counter_ns()
-    if worker:
-        worker.stdin.write(json.dumps(args)+"\n")
-        worker.stdin.flush()
-        reply=worker.stdout.readline()
-        assert reply.startswith("OK "),(reply,args)
-    else:
-        subprocess.run([sys.argv[1],*args],stdout=subprocess.DEVNULL,check=True)
-    return (time.perf_counter_ns()-t)/1e6
-def whole(m):
-    return run("compile-olean",m+".olean","Middle.olean","Driver.olean","--entry","Driver.run","--exe","-o","all")
-for mode in ["cold","resident"]:
-  if mode=="resident":
-    worker=subprocess.Popen([sys.argv[1],"batch","--stdin"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-  samples = {k:[] for k in ["compile","link","rebuild","whole"]}
-  for i in range(24):
-    m = "Edit" if i%2 else "Base"
-    if i%4 in (0,3): w = whole(m)
-    c = run("compile-mod",m+".olean","-o","changed.sinter.o")
-    l = run("link-mods","changed.sinter.o","Middle.sinter.o","Driver.sinter.o","--entry","Driver.run","-o","linked")
-    if i%4 in (1,2): w = whole(m)
-    if i>=4:
-        for k,v in zip(samples,[c,l,c+l,w]): samples[k].append(v)
-    for x in [0,123,2**63]:
-        assert subprocess.check_output(["./linked",str(x)]) == subprocess.check_output(["./all",str(x)])
-  for k,xs in samples.items():
-    print(f"{mode} {k} ms n={len(xs)} min={min(xs):.3f} median={statistics.median(xs):.3f} p95={sorted(xs)[18]:.3f}")
-  if worker:
-    worker.stdin.close()
-    assert worker.wait()==0
+  python3 - "$compiler" "$toolchain/bin/lean" <<'PY'
+import json, pathlib, statistics, subprocess, sys, time
+compiler, lean = sys.argv[1:]
+
+def bench(providers, consumers, entry, expected):
+    print(f"{len(consumers)+1} modules, entry {entry}")
+    oleans = [m+".olean" for m in consumers]
+    objects = [m+".sinter.o" for m in consumers]
+    def run(*args):
+        t = time.perf_counter_ns()
+        if worker:
+            worker.stdin.write(json.dumps(args)+"\n")
+            worker.stdin.flush()
+            reply = worker.stdout.readline()
+            assert reply.startswith("OK "),(reply,args)
+        else:
+            subprocess.run([compiler,*args],stdout=subprocess.DEVNULL,check=True)
+        return (time.perf_counter_ns()-t)/1e6
+    for mode in ["cold","resident"]:
+        worker = None
+        if mode == "resident":
+            worker = subprocess.Popen([compiler,"batch","--stdin"],stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,text=True)
+        rows = []
+        for i in range(24):
+            src = providers[i%2]+".olean"
+            whole = ["compile-olean",src,*oleans,"--entry",entry,"--exe","-o","all"]
+            if i%4 in (0,3):
+                w = run(*whole)
+            c = run("compile-mod",src,"-o","changed.sinter.o")
+            l = run("link-mods","changed.sinter.o",*objects,"--entry",entry,"-o","linked")
+            if i%4 in (1,2):
+                w = run(*whole)
+            if i >= 4:
+                rows.append((c,l,c+l,w))
+            for x in [0,123,2**65+1]:
+                result = subprocess.check_output(["./linked",str(x)])
+                assert result == subprocess.check_output(["./all",str(x)])
+                assert int(result) == expected(x,i%2)
+        for k,xs in zip(["compile","link","rebuild","whole"],zip(*rows)):
+            print(f"{mode} {k} ms n={len(xs)} min={min(xs):.3f} median={statistics.median(xs):.3f} p95={sorted(xs)[18]:.3f}")
+        if worker:
+            worker.stdin.close()
+            assert worker.wait() == 0
+
+bench(["Base","Edit"],["Middle","Driver"],"Driver.run",lambda x,i: (3+2*i)*x+16+2*i)
+
+def build(name, src, dep=None):
+    pathlib.Path(name+".lean").write_text(src)
+    subprocess.run([lean,"-o",name+".olean",name+".lean"],check=True)
+    args = ["--deps",dep+".sinter.rmeta"] if dep else []
+    subprocess.run([compiler,"compile-mod",name+".olean",*args,"-o",name+".sinter.o"],check=True)
+
+build("Seed","def seed (x : Nat) := Nat.add x 2\n")
+build("SeedEdit","def seed (x : Nat) := Nat.add x 4\n")
+modules, prev, offset = ["Seed"], "seed", 0
+for m in range(1,8):
+    src = "import "+modules[-1]+"\n"
+    for k in range(10):
+        name = f"layer{m}_{k}"
+        src += f"def {name} (x : Nat) := Nat.add ({prev} x) {m+k}\n"
+        prev = name
+        offset += m+k
+    build(f"Group{m}",src,modules[-1])
+    modules.append(f"Group{m}")
+bench(["Seed","SeedEdit"],modules[1:],prev,lambda x,i: x+offset+2+2*i)
 PY
 fi

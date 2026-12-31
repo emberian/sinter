@@ -57,7 +57,14 @@ private def lower (imports : Nat) (ds : List AnfFunDecl) : SinterModule :=
     else ((),Core.NatLoopUnswitch.lower a c d)
   let m := (LowerM.lowerModuleWith () step ⟨rc,imports⟩ processRuntime 8192).2
   let first := processRuntime.size + imports
-  {m with funcs := m.funcs.extract 0 first ++ (m.funcs.extract first m.funcs.size).map Core.prepareNative}
+  -- Pin layout before external callees acquire their final names and
+  -- addresses. Replay must use exactly the order chosen for the stencil.
+  let locals := (m.funcs.extract first m.funcs.size).map fun f =>
+    let f := Core.prepareNative f
+    if f.blocks.size ≤ 1 || !f.nativeOrder.isEmpty then f else
+      let slowCalls := Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps f.blockSlices)
+      Opt.CodeLayout.layoutFunc f (some {slowCalls})
+  {m with funcs := m.funcs.extract 0 first ++ locals}
 
 def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
     (env : KEnv) (ops : OperationalBodies) (roots : List KName) (entryABI : EntryABI) :
@@ -248,7 +255,8 @@ private def place (g : Graph) (rt : Opt.RuntimeSlice) (piece : Node × Nat) : Op
     | _ => return op
   let fn := {f with opsSlab := SinterFunc.encodeOps relocated, decoded := .raw}
   let w : X64.X64FuncWitness := ⟨e.plan,pc,e.blocks.map (pc + ·),e.flags⟩
-  let obs ← (e.plan.liveAtObs.zip e.points).mapM fun ((id,b,i,regs),off) => do
+  let order := Opt.CodeLayout.checked f.blocks.size f.nativeOrder
+  let obs ← ((placedObservations e.plan order).zip e.points).mapM fun ((id,b,i,regs),off) => do
     guard (off ≤ node.proc.text.size && pc + off < 2^32)
     return ObserveEntry.mk id b i (pc+off).toUInt32
       (regs.toArray.map fun (r,l) => (r,X64.physical e.plan l))
