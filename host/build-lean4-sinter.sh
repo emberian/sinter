@@ -151,8 +151,146 @@ def inspectImports (env : Option Lean.Environment) (names : List Lean.Name) : Na
     names.foldl (fun n name => n + ((e.getModuleIdx? name).getD default).toNat)
       (e.imports.size + e.allImportedModuleNames.size)
 
+-- Exercise concrete dictionary and iterator specializations. Keep this
+-- driver outside the manifest, just like any other client of the bank.
+def collectIndex (args : List String) : Nat := Id.run do
+  let mut offsets : Std.HashMap Nat Nat := {}
+  let mut tokens : Std.HashMap String Nat := {}
+  let mut pairs : Std.HashMap (Nat × Nat) Nat := {}
+  let mut seen : Std.HashSet Nat := {}
+  let mut labels : Std.HashSet String := {}
+  for (s,i) in args.zipIdx do
+    let n := s.length
+    offsets := offsets.insert i n
+    tokens := tokens.insert s i
+    pairs := pairs.insert (i,n) (i+n)
+    seen := seen.insert n
+    labels := labels.insert s
+  let mut total := 0
+  for (s,i) in tokens do
+    if let some n := offsets[i]? then
+      if labels.contains s && seen.contains n then
+        total := total + pairs.getD (i,n) 0
+    offsets := offsets.erase i
+    labels := labels.erase s
+  return total + offsets.size + labels.size + seen.toList.sum
+
+def inspectLines (lines : List String) : Except String (Array String) := do
+  let mut out := #[]
+  for line in lines do
+    for field in line.splitOn "." do
+      if field.isEmpty then throw "empty component"
+      out := out.push field
+  return out
+
+-- Cover both dictionary operations and formatting on the same small
+-- input. These also reach the iterator, list and string implementations
+-- used by clients that do not import the compiler.
+def describeIndex (args : List String) : String := Id.run do
+  let mut index : Std.HashMap String Nat := {}
+  let mut ids : Std.HashMap Nat String := {}
+  for (s,i) in args.zipIdx do
+    index := index.insertIfNew s i
+    ids := ids.insertIfNew i s
+    index := index.alter s fun n => some (n.getD 0 + 1)
+  let rows := index.filter fun s _ => s.all Lean.isIdRest
+  let cols := rows.map fun k n => k.length + n
+  let size := cols.fold (fun n _ i => n + i) 0
+  let good := ids.all fun _ s => !s.isEmpty && Lean.isIdFirst s.front
+  let large := index.any fun _ i => i > 8
+  let chunks := args.flatMap fun s => s.splitOn "."
+  let (small,rest) := chunks.partition fun s => s.length < 8
+  let sizes := (small.map String.length).zip (rest.map String.length)
+  let names := args.toArray.filter fun s => s.all Lean.isIdRest
+  let values := names.filterMap String.toNat?
+  let start := values.find? (· > 0)
+  let pairs := names.zip (names.map String.length)
+  let lengths := (pairs.map Prod.snd).toList
+  let first := lengths.findSome? fun n => if n > 0 then some n else none
+  let valid := lengths.all (· < 1024) && !rest.any String.isEmpty
+  let data := args.map fun s => s.toUTF8.toList
+  return reprStr (size,good,large,valid,sizes,start,first,data)
+
+-- Parse a word index both as a list and an array. Use an error
+-- continuation so the reader also needs the short-circuiting cases.
+def wordValue (s : String) : Except String Nat :=
+  match s.toNat? with
+  | some n => .ok n
+  | none => .error s
+
+def parseWord (s : String) : Except String (String × UInt64) := do
+  let n ← wordValue s
+  return (s,n.toUInt64)
+
+def indexWords (args : List String) : Except String (Array String) := do
+  let pairs ← args.mapM parseWord
+  let mut names : Std.HashMap UInt64 String := {}
+  let mut counts : Std.HashMap UInt32 UInt64 := {}
+  for (name,key) in pairs do
+    names := names.insert key name
+    counts := counts.insert key.toUInt32 key
+  let nums ← args.toArray.mapM wordValue
+  let lookups := nums.map fun n => names[n.toUInt64]?
+  let present := lookups.filter Option.isSome
+  let hits := nums.filter fun n => counts.contains n.toUInt32
+  let summary := hits.map fun n =>
+    (counts[n.toUInt32]?).map (fun k => (names[k]?).map String.length)
+  let missing := args.find? fun a => (wordValue a).toOption.isNone
+  if missing.isSome then throw (missing.getD "")
+  let lengths := summary.toList.filterMap fun v => v.bind id
+  let total := lengths.foldl (fun i n => i + n) 0
+  return (present.filterMap id).push (toString total)
+
+-- Exercise optional lookups on boxed keys and short-circuiting parsers.
+def inspectNames (args : List String) : List Nat := Id.run do
+  let mut table : Std.HashMap Lean.Name String := {}
+  let mut keys : Std.HashMap (Nat × String) Lean.Name := {}
+  let mut entries : Std.HashMap String (List Nat) := {}
+  for (s,i) in args.zipIdx do
+    let n := Lean.Name.mkSimple s
+    table := table.insert n s
+    keys := keys.insert (i,s) n
+    entries := entries.insert s (i :: entries.getD s [])
+  let mut result := []
+  for (s,i) in args.zipIdx do
+    let key := keys[(i,s)]?
+    let found := key.bind fun n => table[n]?
+    let offset := found.bind fun t => entries[t]?
+    if key == some (Lean.Name.mkSimple s) && offset.isSome then
+      result := (offset.map List.length).getD 0 :: result
+    if table.contains (Lean.Name.mkSimple s) then
+      result := (found.map String.length).getD 0 :: result
+  return result
+
+def inspectText (args : List String) : String :=
+  let texts := args.filter (fun s => s.all Lean.isIdRest)
+  let head := texts.takeWhile (fun s => !s.isEmpty)
+  let suffix := texts.drop head.length
+  let a := head.toArray
+  let b := suffix.toArray
+  let filtered := a.filterMap (fun s => s.toNat?.map (· + 1))
+  let sizes := a.map (fun s => s.toUTF8.size)
+  let good := sizes.all (fun n => n > 0) && b.any String.isEmpty
+  let found := (head.find? (fun s => s == "read")).map String.toUTF8
+  let group := (a ++ b).toList.map fun s => (s.takeWhile Lean.isIdRest).toString
+  let path := group.foldl (fun t s => t ++ "." ++ s) ""
+  reprStr (good, path, found.map ByteArray.size, filtered.toList, head == suffix)
+
 def archiveMain (args : List String) : IO Unit := do
   main args
+  IO.println (collectIndex args)
+  IO.println (describeIndex args)
+  IO.println (inspectNames args).sum
+  IO.println (inspectText args)
+  match Lean.Json.parse (String.intercalate " " args) with
+  | .ok value => IO.println value.compress
+  | .error e => IO.println e
+  match indexWords (args.filter (fun s => s.toNat?.isSome)) with
+  | .error e => IO.println e
+  | .ok xs => IO.println xs.size
+  match inspectLines args with
+  | .error e => IO.println e
+  | .ok xs => IO.println (String.intercalate "/" xs.toList)
   let mut buf := ByteArray.empty
   let mut tree : Std.TreeMap String Nat := {}
   for a in args do
@@ -180,14 +318,14 @@ smoke=("$root/providers/bin/sinterc" compile-olean --lib-list "$lib/sinter-olean
 test "$("$obj/smoke")" = sinter
 # Use a second entry point so the read-only pass must rebind calls
 # to a different program layout. Keep the legacy bank for older clients.
-"${smoke[@]}" --entry archiveMain --write-stdlib-cache "$lib/sinter-stdlib.x64.stencils" -o "$obj/reader"
+"${smoke[@]}" --entry archiveMain --no-csimp --write-stdlib-cache "$lib/sinter-stdlib.x64.stencils" -o "$obj/reader"
 "$obj/reader" read "$obj/Smoke.olean" 7 13 7 > "$obj/reader.out"
 test "$(tail -n1 "$obj/reader.out")" = 5
 "${smoke[@]}" --profile -o "$obj/smoke-replayed" 2> "$obj/replay.log" || {
     cat "$obj/replay.log" >&2
     exit 1
 }
-grep -Eq '^STDLIB hits=[1-9]' "$obj/replay.log"
+grep -Eq '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9].* specialized=[1-9].* relocated=[1-9]' "$obj/replay.log"
 cmp "$obj/smoke" "$obj/smoke-replayed"
 
 printf '#define LEAN_GITHASH "%s"\n' "$revision" > "$root/obj/githash.h"
