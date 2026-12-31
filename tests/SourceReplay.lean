@@ -23,7 +23,7 @@ private def runModels (label : String) (steps : Nat) (m : SinterModule) (b : Ima
     throw (IO.userError s!"reply mismatch for {label}")
   IO.println s!"{label} -> {word} (SSA, x86-64, Arm64)"
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
   let m := optimized (Project.rc metaData)
   let some ⟨b,_⟩ := install
     | throw (IO.userError "production graph validation failed")
@@ -38,17 +38,18 @@ def main : IO Unit := do
     throw (IO.userError "accepted a damaged graph")
   for n in ([0,1,37,37,2^62-1] : List (Fin (2^62))) do
     runModels s!"identity {n.val}" 2 m b (call n) (tagScalar n.val.toUInt64)
-  let cfg : Elf64Exe.Launch := ⟨0,.scalar,0,0,0,0,0,none,false⟩
+  if let [dir] := args then IO.FS.writeBinFile (dir ++ "/identity") b.elf
   for n in [0,42,32767,32768] do
     let some (_,worker) := (Immediate.binary n).compile Immediate.entry
       | throw (IO.userError "literal compilation failed")
     let code := optimized worker
-    let some ⟨img,_⟩ := buildDebugImages code cfg cfg #[] false {} Runtime.runtimeFuncs.size
+    let some ⟨img,_⟩ := buildNumericImages code
       | throw (IO.userError "literal package failed")
     let ok := graphs code img (Immediate.graph img.aCfg.entry n)
     -- This graph only materializes one 16-bit immediate on Arm.
     unless ok == (n < 32768) do
       throw (IO.userError s!"unexpected literal graph result at {n}")
+    if let [dir] := args then IO.FS.writeBinFile (dir ++ s!"/literal-{n}") img.elf
     if ok then
       runModels s!"constant {n}" 3 code img (Immediate.call n Lowering.Boxed.world)
         (tagScalar n.toUInt64)

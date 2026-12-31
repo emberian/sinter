@@ -120,9 +120,7 @@ def install : Option {b // Accepted b} := do
   match h : source.compile entry with
   | none => none
   | some (p,worker) =>
-    let cfg : Elf64Exe.Launch := ⟨1,.scalar,0,0,0,0,0,none,false⟩
-    let ⟨b,built,ok⟩ ← certify (buildDebugImages (optimized worker) cfg cfg #[]
-      false {} Runtime.runtimeFuncs.size)
+    let ⟨b,built,ok⟩ ← certify (buildNumericImages (optimized worker))
     if sz : b.elf.size ≤ 2^30 ∧ b.xCode.size ≤ 2^30 ∧ b.mach.size ≤ 2^30 ∧ b.aCode.size ≤ 2^30 then
       return ⟨b,by
         have eq : worker = rc metaData := congrArg Prod.snd (Option.some.inj (h.symm.trans compile))

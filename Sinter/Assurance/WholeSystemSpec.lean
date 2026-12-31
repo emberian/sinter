@@ -68,13 +68,17 @@ structure Built (m : SinterModule) (b : Images) (fmt : ElfFormat := .symbols) : 
 
 /-- Run both emitters and both executable writers once. A successful
 result carries the equations consumed by the trace theorem. -/
-private def packageImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
+private def packageImages (m : SinterModule)
+    (xCfg : X64.X64ModWitness → Option Elf64Exe.Launch)
+    (aCfg : Arm64.Arm64ModWitness → Option Elf64Exe.Launch)
     (names : X64.X64ModWitness → Nat → DebugSym.Symbols) (aNames : DebugSym.Symbols)
     (fmt : ElfFormat) : Option {b // Built m b fmt} :=
   match hx : X64.emitModuleX64 m, ha : Arm64.emitModuleArm64 m with
-  | some (x,wx), some (a,wa) =>
-    let xc := {xCfg with entry := wx.funcs[m.entryFunc.toNat]!.entryOff}
-    let ac := {aCfg with entry := wa.funcs[m.entryFunc.toNat]!.entryOff}
+  | some (x,wx), some (a,wa) => do
+    let xLaunch ← xCfg wx
+    let aLaunch ← aCfg wa
+    let xc := {xLaunch with entry := wx.funcs[m.entryFunc.toNat]!.entryOff}
+    let ac := {aLaunch with entry := wa.funcs[m.entryFunc.toNat]!.entryOff}
     let xNames := names wx x.size
     match he : fmt.write xc x xNames m wx,
           hm : NativePorts.Darwin.executable ac a aNames with
@@ -85,15 +89,35 @@ private def packageImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
 
 def buildImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
     (xNames aNames : DebugSym.Symbols) : Option {b // Built m b} :=
-  packageImages m xCfg aCfg (fun _ _ => xNames) aNames .symbols
+  packageImages m (fun _ => some xCfg) (fun _ => some aCfg) (fun _ _ => xNames) aNames .symbols
 
 /-- Compute the procedure names from the emitted offsets as in the
 freestanding Linux CLI, retaining the final file for every invocation. -/
 def buildDebugImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
     (aNames : DebugSym.Symbols) (heap : Bool) (sources : DebugSym.Sources := {}) (runtime := 0) :
     Option {b // Built m b (.debug heap sources runtime)} :=
-  packageImages m xCfg aCfg (fun w => DebugSym.procedures m (w.funcs.map (·.entryOff)))
-    aNames (.debug heap sources runtime)
+  packageImages m (fun _ => some xCfg) (fun _ => some aCfg)
+    (fun w => DebugSym.procedures m (w.funcs.map (·.entryOff))) aNames (.debug heap sources runtime)
+
+/-- Resolve the launcher helpers in the same target-specific offset
+table used by the body. No placeholder targets for argument parsing,
+release or deferred drops are needed. -/
+private def numericLaunch (m : SinterModule) (offsets : Array Nat) : Option Elf64Exe.Launch := do
+  let entry := m.entryFunc.toNat
+  let f ← m.funcs[entry]?
+  let address (name : String) : Option Nat := do
+    let i ← m.funcs.findIdx? (·.name == name)
+    offsets[i]?
+  return ⟨f.arity.toNat,.scalar,← offsets[entry]?,← address "mach_drop_lazy",
+    ← address "mach_drain_drops",← address "nat_add_slow",← address "nat_mul_slow",none,false⟩
+
+def buildNumericImages (m : SinterModule) :
+    Option {b // Built m b (.debug false {} Runtime.runtimeFuncs.size)} :=
+  packageImages m
+    (fun w => numericLaunch m (w.funcs.map (·.entryOff)))
+    (fun w => numericLaunch m (w.funcs.map (·.entryOff)))
+    (fun w => DebugSym.procedures m (w.funcs.map (·.entryOff))) #[]
+    (.debug false {} Runtime.runtimeFuncs.size)
 
 theorem Built.mapping {m : SinterModule} {b : Images} {fmt : ElfFormat} (built : Built m b fmt) :
     XMapping b.xCode b.xWitness.funcs[m.entryFunc.toNat]!.entryOff Elf64Exe.base b.elf := by
