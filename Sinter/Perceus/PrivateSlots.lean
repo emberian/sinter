@@ -90,8 +90,14 @@ def flags : Vars → List Bool → Vars
 
 def params (d : AnfFunDecl) := d.params.map Prod.fst
 
+/-- An array update or projected read may forward an argument, even
+    when the optimizer is applied to a module with arbitrary inputs. -/
+def forwards : RuntimeOp → Bool
+  | .arrayPop | .flat .. => true
+  | _ => false
+
 def taint (s : Vars) : AnfRhs → Bool
-  | .runtimeCall op xs => op == .arrayPop && xs.any (dirty s)
+  | .runtimeCall op xs => forwards op && xs.any (dirty s)
   | .prim .. | .arrayLen .. | .arrayReserve .. | .directCall .. | .applyN .. => false
   | .atom a => dirty s a
   | .projField x _ | .arrayGet x .. | .arraySwapCow x .. => s.contains x
@@ -307,8 +313,67 @@ theorem clean_nat (x : Nat) : Clean n (.nat x) := by
     simp only [List.mem_map]
     rintro _ ⟨_,_,rfl⟩; constructor
 
+theorem All.get (h : All n xs) {i : Nat} (hv : xs[i]? = some v) : Clean n v :=
+  h v (List.mem_of_getElem? hv)
+
+theorem All.set (h : All n xs) (i : Nat) (hv : Clean n v) : All n (xs.set i v) := by
+  intro w hw
+  rcases List.mem_or_eq_of_mem_set hw with m|rfl
+  · exact h w m
+  · exact hv
+
+private theorem cleanRows (k m : Nat) (h : All n xs) : All n (flatRows k m xs) := by
+  induction m generalizing xs with
+  | zero => simp [All,flatRows]
+  | succ m ih =>
+    intro w hw
+    rcases List.mem_cons.mp hw with rfl|hw
+    · exact .ctor _ (fun _ e => h _ (List.mem_of_mem_take e))
+    · exact ih (xs := xs.drop k) (fun _ e => h _ (List.mem_of_mem_drop e)) w hw
+
+private theorem All.rest {x : PureVal} (h : All n (x::xs)) : All n xs :=
+  fun _ e => h _ (List.mem_cons_of_mem _ e)
+
+private theorem cleanFlat (k : Nat) (op : FlatOp) (h : All n xs)
+    (hv : FlatOp.eval k op xs = some v) : Clean n v := by
+  unfold FlatOp.eval at hv
+  split at hv <;> try contradiction
+  · cases hv; exact .array (by simp)
+  · split at hv <;> try contradiction
+    cases hv; exact .array (cleanRows _ _ h)
+  · split at hv <;> try contradiction
+    cases hv; apply Clean.array
+    intro w hw
+    rw [(List.mem_replicate.mp hw).2]
+    exact .ctor _ h.rest
+  · cases h _ (List.mem_cons_self ..) with
+    | array hs =>
+      split at hv <;> try contradiction
+      cases hv; apply Clean.array
+      intro w hw
+      rcases List.mem_append.mp hw with hm|hm
+      · exact hs _ hm
+      · cases List.mem_singleton.mp hm; exact .ctor _ h.rest
+  · cases h _ (List.mem_cons_self ..) with
+    | array hs =>
+      split at hv <;> try contradiction
+      cases hv; split
+      · exact .array (All.set hs _ (.ctor _ h.rest.rest))
+      · exact .array hs
+  · cases h _ (List.mem_cons_self ..) with
+    | array hs =>
+      split at hv
+      · next ha hb => cases hv; exact .array ((All.set hs _ (All.get hs hb)).set _ (All.get hs ha))
+      · cases hv; exact .array hs
+  · cases h _ (List.mem_cons_self ..) with
+    | array hs =>
+      split at hv
+      · next e => cases All.get hs e with | ctor _ hf => exact All.get hf hv
+      · obtain ⟨_,_,rfl⟩ := Option.map_eq_some_iff.mp hv; constructor
+      · contradiction
+
 theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure arg = some v) :
-    (op = .arrayPop → ∀ xs, arg = some xs → All n xs) → Clean n v := by
+    (forwards op = true → ∀ xs, arg = some xs → All n xs) → Clean n v := by
   intro hp
   simp only [RuntimeOp.evalPure,Bind.bind,Option.bind_eq_some_iff] at hv
   obtain ⟨vs,ha,hv⟩ := hv
@@ -342,14 +407,8 @@ theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure
       rw [List.dropLast_eq_take] at hw
       exact hs _ (List.mem_of_mem_take hw)
 
-theorem All.get (h : All n xs) {i : Nat} (hv : xs[i]? = some v) : Clean n v :=
-  h v (List.mem_of_getElem? hv)
-
-theorem All.set (h : All n xs) (i : Nat) (hv : Clean n v) : All n (xs.set i v) := by
-  intro w hw
-  rcases List.mem_or_eq_of_mem_set hw with m|rfl
-  · exact h w m
-  · exact hv
+  · split at hv <;> try contradiction
+    exact cleanFlat _ _ (hp rfl _ ha) hv
 
 theorem localClean {r : AnfRhs} (h : Valid (ds,a,σ) s ρ)
     (hr : Ok ds a (request σ ds.length s r)) (hl : (match r with

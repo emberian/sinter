@@ -570,6 +570,37 @@ private def ScalarFp.eval (fp : ScalarFp) (ws : List UInt64) : Option UInt64 := 
     (ws.headD 0) 0 (ws[1]?.getD 0) 0 (ws[2]?.getD 0) 0 0
   return v
 
+/-- Logical view of the initialized prefix of a raw literal. The physical
+    payload is a concatenation of rows without constructor headers. -/
+def flatRows (width : Nat) : Nat → List PureVal → List PureVal
+  | 0, _ => []
+  | n+1, xs => .ctor 0 (xs.take width) :: flatRows width n (xs.drop width)
+
+/-- Like the ordinary array operations, use logical row indices and expose
+    no capacity or addresses. A leaf buffer is the one-column case. -/
+def FlatOp.eval (k : Nat) : FlatOp → List PureVal → Option PureVal
+  | .reserve, [.scalar _] => some (.array [])
+  | .literal, xs =>
+    if xs.length % k = 0 then some (.array (flatRows k (xs.length / k) xs)) else none
+  | .replicate, .scalar n :: xs =>
+    if xs.length = k then some (.array (List.replicate n.toNat (.ctor 0 xs))) else none
+  | .push, .array rows :: xs =>
+    if xs.length = k then some (.array (rows ++ [.ctor 0 xs])) else none
+  | .set, .array rows :: .scalar i :: xs =>
+    if xs.length = k then
+      some (.array (if i.toNat < rows.length then rows.set i.toNat (.ctor 0 xs) else rows))
+    else none
+  | .swap, [.array rows,.scalar i,.scalar j] =>
+    match rows[i.toNat]?, rows[j.toNat]? with
+    | some a, some b => some (.array ((rows.set i.toNat b).set j.toNat a))
+    | _, _ => some (.array rows)
+  | .read j d, [.array rows,.scalar i] =>
+    match rows[i.toNat]? with
+    | some (.ctor _ xs) => xs[j]?
+    | none => d.map PureVal.scalar
+    | _ => none
+  | _, _ => none
+
 def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option PureVal := do
   let vs ← args
   match op, vs with
@@ -586,6 +617,7 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
   | .literal bs, [] => some (.array (bs.map fun b => .scalar b.toUInt64))
   | .bytes .equal, [.array x,.array y] => some (.scalar (if PureVal.beqList x y then 1 else 0))
   | .arrayPop, [.array xs] => some (.array xs.dropLast)
+  | .flat k op, xs => if 1 ≤ k ∧ k ≤ 8 then FlatOp.eval k op xs else none
   | _, _ => none
 
 /-- Lexical join-point closure in the pure evaluator. -/
