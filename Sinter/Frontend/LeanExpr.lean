@@ -1598,7 +1598,7 @@ private def signatureFor (params : List Binding) (result : RepTy) : FieldLayout 
     result := slotRep result }
 
 private def signature (env : CompileEnv) (ty : KExpr) (ps : List AnfVar) : FieldLayout :=
-  let ts := (binderTypes ty).filter fun t => !isErasedParamType env t
+  let ts := filterCompArgs (paramErasureMask env ty) (binderTypes ty)
   signatureFor ((ps.zip ts).map fun (v,t) => bindVar env v t)
     (if ts.length == ps.length then storageRep env (stripForalls ty) else .anyBoxed)
 
@@ -4069,16 +4069,16 @@ local macro "sinterToolchainVersion%" : term => return Lean.Syntax.mkStrLit Lean
 
 -- An eta-expanded state argument can be hidden behind a type alias.
 -- Derive the ABI and erasure mask from the same binders that enter scope.
-private def peelTopLambdas (env : CompileEnv) (ty : KExpr) : KExpr →
+private def peelTopLambdas (env : CompileEnv) (ctx : List KExpr) (ty : KExpr) : KExpr →
     EraseM (List LocalBind × KExpr × RepTy)
   | .lam _ t body => do
     let (dom, cod) := match typeHead env 12 ty with
       | .forallE _ d c => (d,c)
       | _ => (t,.bvar 0)
-    let rep := storageRep env dom
+    let rep := if boundProof env ctx dom then RepTy.erased else storageRep env dom
     let x ← if ((← get).world && isToken dom) || (rep matches .erased) then pure LocalBind.erased
       else do pure (.runtime ⟨← freshVar, dom, rep⟩)
-    let (xs,e,r) ← peelTopLambdas env cod body
+    let (xs,e,r) ← peelTopLambdas env (dom :: ctx) cod body
     return (x :: xs, e, r)
   | core => return ([], core, storageRep env ty)
 
@@ -5593,7 +5593,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
         return ← commitLeaf u
     let (paramBinds, bodyCore, result) ← match head with
       | some h => instantiateHead h
-      | none => peelTopLambdas env ty (env.prepareBody ty val)
+      | none => peelTopLambdas env [] ty (env.prepareBody ty val)
     let params := paramBinds.filterMap fun | .runtime x => some x | .erased => none
     let compParamVars := params.map (·.var)
     let eraseMask := paramBinds.map fun | .runtime _ => false | .erased => true
@@ -6044,7 +6044,7 @@ private def prepareWorker (initial : EraseSt) (budget : Nat) (info : SymbolInfo)
   let some (.defn nm us ty val none) := info.decl | none
   let env := initial.env
   let body := env.prepareBody ty val
-  let ((binds,core,result),after) ← (EraseM.peelTopLambdas env ty body).run initial |>.toOption
+  let ((binds,core,result),after) ← (EraseM.peelTopLambdas env [] ty body).run initial |>.toOption
   let head : WorkerHead := {binds, vars := after.nextVar - 1, body := core, result}
   let isolated := {initial with units := {
       isolating := true, remaining := budget

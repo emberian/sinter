@@ -81,12 +81,6 @@ def isErasedParamType (env : CompileEnv) (paramTy : KExpr) : Bool :=
   extractHeadConst? paramTy == some (.mkStr2 "IO" "RealWorld") ||
   extractHeadConst? paramTy == some (.mkStr3 "ST" "Internal" "Void")
 
-/-- Extract the parameter-by-parameter `.zero`-erasure mask `[b_0, b_1, ...]` from a `forallE`
-    declaration type (`true` = erase argument at compile time, `false` = runtime computational argument). -/
-def paramErasureMask (env : CompileEnv) : KExpr → List Bool
-  | .forallE _ dom body => isErasedParamType env dom :: paramErasureMask env body
-  | _                   => []
-
 def ctorErasureMask (env : CompileEnv) (ctx : List KExpr) : KExpr → List Bool
   | .forallE _ dom body =>
     let (head, args) := dom.getAppFnArgs
@@ -274,6 +268,25 @@ def typeHead (env : CompileEnv) : Nat → KExpr → KExpr
           return typeHead env k (betaApps (v.instLevels (ps.zip us)) xs)
     | _ => pure ()
     return t
+
+/-- Keep every domain, including erased ones, in de Bruijn order. A
+    variable of type Prop can head a proof domain. A variable of type
+    Type cannot, even though the variable itself is erased in both cases. -/
+def boundProof (env : CompileEnv) (ctx : List KExpr) : KExpr → Bool
+  | .forallE _ a b | .letE _ a _ b => boundProof env (a :: ctx) b
+  | e =>
+    match e.getAppFnArgs with
+    | (.bvar i, args) => ctx[i]?.any fun ty =>
+      let ty := match ty with
+        | .app .. | .letE .. => typeHead env 4 ty
+        | _ => ty
+      appliedPredicate ty args
+    | _ => false
+
+def paramMaskFrom (env : CompileEnv) (ctx : List KExpr) : KExpr → List Bool
+  | .forallE _ dom body =>
+    (isErasedParamType env dom || boundProof env ctx dom) :: paramMaskFrom env (dom :: ctx) body
+  | _ => []
 
 /-- Apply just the arguments provided, retaining any remaining telescope. -/
 def resultType (env : CompileEnv) : KExpr → List KExpr → KExpr
@@ -540,6 +553,9 @@ theorem coerce_unbox_box_id (t : RepTy) (w : UInt64) (h : t.wide = true) :
 
 end TypedCore
 open TypedCore
+
+/-- A true bit drops the corresponding argument of a declared telescope. -/
+def paramErasureMask (env : CompileEnv) := paramMaskFrom env []
 
 def rawFieldType (env : CompileEnv) (t : KExpr) : Bool := (storageRep env t).raw
 

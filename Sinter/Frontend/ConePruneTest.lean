@@ -39,32 +39,32 @@ def proofArgs (env : CompileEnv) (replace : KExpr → KExpr) : KExpr → List KE
   | _, args => args
 
 private theorem proofArgs_live (env : CompileEnv) (replace : KExpr → KExpr)
-    (ty : KExpr) (args : List KExpr) :
-    SameLive (paramErasureMask env ty) args (proofArgs env replace ty args) := by
-  induction ty generalizing args with
+    (ctx : List KExpr) (ty : KExpr) (args : List KExpr) :
+    SameLive (TypedCore.paramMaskFrom env ctx ty) args (proofArgs env replace ty args) := by
+  induction ty generalizing ctx args with
   | forallE n d t _ ih =>
     cases args with
     | nil => exact .stop _
     | cons a as =>
-      simp only [paramErasureMask, proofArgs]
+      simp only [TypedCore.paramMaskFrom, proofArgs]
       split
       · rename_i h
         have z : isErasedParamType env d = true := by
           rcases Bool.or_eq_true_iff.mp h with h|h
           · simp [isErasedParamType, propFormer d h]
           · simp [isErasedParamType, h]
-        rw [z]
-        exact .skip _ _ (ih as)
-      · cases isErasedParamType env d
-        · exact .keep _ (ih as)
-        · exact .skip _ _ (ih as)
+        rw [z, Bool.true_or]
+        exact .skip _ _ (ih (d :: ctx) as)
+      · cases (isErasedParamType env d || TypedCore.boundProof env ctx d)
+        · exact .keep _ (ih (d :: ctx) as)
+        · exact .skip _ _ (ih (d :: ctx) as)
   | _ => exact .extra args
 
 theorem proofArgs_erasure_eq (env : CompileEnv) (replace : KExpr → KExpr)
     (ty : KExpr) (args : List KExpr) :
     EraseM.filterCompArgs (paramErasureMask env ty) (proofArgs env replace ty args) =
       EraseM.filterCompArgs (paramErasureMask env ty) args :=
-  (proofArgs_live env replace ty args).erase.symm
+  (proofArgs_live env replace [] ty args).erase.symm
 
 /-- Compare every binder, opcode, slot representation and alternative.
 UnitLower's comparison returns kernel equality evidence. No hashing or
