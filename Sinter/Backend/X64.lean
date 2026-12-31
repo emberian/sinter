@@ -465,6 +465,21 @@ def emitFpSimdX64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (imm
       loadVRegInto plan s1 rax ++ (Encoding.two 0x89 0xC0) ++ encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x2A) xmm12 rax true ++ storeSimdFrom plan xmm12 dst
     -- Keep operand order even for add/mul. Swapping two NaNs can change
     -- which payload survives. SSE needs a copy only for a destructive tie.
+    | .f32FmaRaw | .f64FmaRaw =>
+      -- VFMADD213SS/SD xmm12,xmm13,xmm14. All three inputs are read
+      -- before publishing the destination, even when it aliases a source.
+      loadSimdInto plan s1 xmm12 ++ loadSimdInto plan s2 xmm13 ++ loadSimdInto plan s3 xmm14 ++
+        Encoding.three 0xc4 0x42 (if op == .f32FmaRaw then 0x11 else 0x91) ++
+        Encoding.two 0xa9 0xe6 ++ storeSimdFrom plan xmm12 dst
+    | .f32SqrtRaw | .f32PromoteRaw | .f64DemoteRaw =>
+      loadSimdInto plan s1 xmm12 ++
+        encSseRR (Encoding.one (if op == .f64DemoteRaw then 0xf2 else 0xf3))
+          (Encoding.two 0x0f (if op == .f32SqrtRaw then 0x51 else 0x5a)) xmm12 xmm12 ++
+        storeSimdFrom plan xmm12 dst
+    | .f32AddRaw => emitSimdBinDirect plan false (Encoding.one 0xF3) (Encoding.two 0x0F 0x58) dst s1 s2
+    | .f32SubRaw => emitSimdBinDirect plan false (Encoding.one 0xF3) (Encoding.two 0x0F 0x5C) dst s1 s2
+    | .f32MulRaw => emitSimdBinDirect plan false (Encoding.one 0xF3) (Encoding.two 0x0F 0x59) dst s1 s2
+    | .f32DivRaw => emitSimdBinDirect plan false (Encoding.one 0xF3) (Encoding.two 0x0F 0x5E) dst s1 s2
     | .f64AddRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x58) dst s1 s2
     | .f64SubRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x5C) dst s1 s2
     | .f64MulRaw => emitSimdBinDirect plan false (Encoding.one 0xF2) (Encoding.two 0x0F 0x59) dst s1 s2

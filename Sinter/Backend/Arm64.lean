@@ -635,6 +635,18 @@ def emitFpSimdArm64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (i
     | .f32Ge => fcmpScalar false 0xA -- GE (`N=V`: Greater 0010 & Equal 0110 have N=0=V; Less 1000 & Unordered 0011 have N!=V -> FALSE!)
     | .f32ConvertSI32 => loadVRegInto plan s1 x13 ++ Encoding.word ((0x1E220000 : UInt32) ||| (rField x13 <<< 5) ||| rField v28) ++ storeSimdFrom plan v28 dst
     | .f32ConvertUI32 => loadVRegInto plan s1 x13 ++ Encoding.word ((0x1E230000 : UInt32) ||| (rField x13 <<< 5) ||| rField v28) ++ storeSimdFrom plan v28 dst
+    | .f32FmaRaw | .f64FmaRaw =>
+      let base : UInt32 := if op == .f32FmaRaw then 0x1F000000 else 0x1F400000
+      loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ loadSimdInto plan s3 v30 ++
+        Encoding.word (base ||| (rField v29 <<< 16) ||| (rField v30 <<< 10) |||
+          (rField v28 <<< 5) ||| rField v28) ++ storeSimdFrom plan v28 dst
+    | .f32AddRaw => raw 0x1E202800 false
+    | .f32SubRaw => raw 0x1E203800 false
+    | .f32MulRaw => raw 0x1E200800 false
+    | .f32DivRaw => raw 0x1E201800 false
+    | .f32SqrtRaw => raw 0x1E21C000 true
+    | .f32PromoteRaw => raw 0x1E22C000 true
+    | .f64DemoteRaw => raw 0x1E624000 true
     | .f64AddRaw => raw 0x1E602800 false
     | .f64SubRaw => raw 0x1E603800 false
     | .f64MulRaw => raw 0x1E600800 false

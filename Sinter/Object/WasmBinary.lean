@@ -295,6 +295,8 @@ def fpEncoding (imm : UInt32) : FpSimdOp → Option (WasmInstr × Bytes)
   | .i64FromBitsF64 => some (.fpSimdUn .i64FromBitsF64 .f64 .i64 0, [0xBD])
   | .f32FromBitsI32 => some (.fpSimdUn .f32FromBitsI32 .i32 .f32 0, [0xBE])
   | .f64FromBitsI64 => some (.fpSimdUn .f64FromBitsI64 .i64 .f64 0, [0xBF])
+  | .f32FmaRaw | .f64FmaRaw | .f32AddRaw | .f32SubRaw | .f32MulRaw | .f32DivRaw
+  | .f32SqrtRaw | .f32PromoteRaw | .f64DemoteRaw
   | .v128FromPair64 | .f64AddRaw | .f64SubRaw | .f64MulRaw | .f64DivRaw | .f64SqrtRaw | .f64NegRaw => none
 
 def loadCode : WasmTy → MemWidth → Bool → Bytes

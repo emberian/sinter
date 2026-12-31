@@ -34,7 +34,8 @@ def dispatchPair (i : Nat) (l : Label) : Bool :=
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 1600000 in
 theorem dispatch_decode :
-    selectors.length = 28 ∧ selectors[8]? = some .argv ∧
+    selectors.length = 30 ∧ selectors[8]? = some .argv ∧
+    selectors[28]? = some .getEnv ∧ selectors[29]? = some .realPath ∧
     selectors.zipIdx.all (fun (l,i) => dispatchPair i l) = true := by decide +kernel
 
 theorem syscall_decode :
@@ -63,9 +64,9 @@ theorem port_selectors {text : List UInt8} (h : NativePorts.X64Asm.linuxPort = s
     let before : List ProcessOp := [.write,.readFile,.writeFile,.nanos,.append,.decimal,.parseNat,.length]
     let after : List ProcessOp := [.openHandle,.readHandle,.writeBytes,.getLine,.isEof,
       .readBinFile,.writeBinFile,.createDir,.createDirAll,.removeFile,.metadata,
-      .symlinkMetadata,.pathExists,.isDir,.readDir,.closeHandle,.getpid,.rename,.chmod]
+      .symlinkMetadata,.pathExists,.isDir,.readDir,.closeHandle,.getpid,.rename,.chmod,.getEnv,.realPath]
     let codes := before.map ProcessOp.code ++ [8] ++ after.map ProcessOp.code
-    codes = (List.range 28).map Nat.toUInt8 ∧
+    codes = (List.range 30).map Nat.toUInt8 ∧
       selectors codes (text.drop NativePorts.X64Asm.introBytes.length) = true := by
   obtain ⟨p,_,rfl⟩ := Option.map_eq_some_iff.mp h
   simp only [NativePorts.X64Asm.portText, List.append_assoc, List.drop_left]

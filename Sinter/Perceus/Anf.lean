@@ -195,7 +195,7 @@ inductive ProcessOp where
   | write | readFile | writeFile | nanos | append | decimal | parseNat | length
   | openHandle | readHandle | writeBytes | getLine | isEof | readBinFile | writeBinFile
   | createDir | createDirAll | removeFile | metadata | symlinkMetadata | pathExists | isDir | readDir
-  | closeHandle | getpid | rename | chmod
+  | closeHandle | getpid | rename | chmod | getEnv | realPath
   deriving DecidableEq, Repr, Inhabited
 
 def ProcessOp.code : ProcessOp → UInt8
@@ -227,13 +227,46 @@ def ProcessOp.code : ProcessOp → UInt8
   | .getpid => 25
   | .rename => 26
   | .chmod => 27
+  | .getEnv => 28
+  | .realPath => 29
 
 def ProcessOp.fallible : ProcessOp → Bool
-  | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle | .getpid => false
+  | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle | .getpid
+  | .getEnv => false
   | _ => true
 
 /-- Process-only object with one scanned read buffer and two raw words (fd, cursor). -/
 def handleObjTag : UInt16 := 0xfff8
+
+/-- Scalar operations with binary32 operands or a third input. The ANF
+    ABI uses raw words. Only the SSA instruction uses SIMD registers. -/
+inductive ScalarFp where
+  | add | sub | mul | div | sqrt | eq | lt | le | promote | demote | fma32 | fma64
+  deriving DecidableEq, Repr, Inhabited
+
+def ScalarFp.arity : ScalarFp → Nat
+  | .fma32 | .fma64 => 3
+  | .sqrt | .promote | .demote => 1
+  | _ => 2
+
+def ScalarFp.comparison : ScalarFp → Bool
+  | .eq | .lt | .le => true
+  | _ => false
+
+open Sinter.Isa.FloatSimd in
+def ScalarFp.opcode : ScalarFp → FpSimdOp
+  | .add => .f32AddRaw
+  | .sub => .f32SubRaw
+  | .mul => .f32MulRaw
+  | .div => .f32DivRaw
+  | .sqrt => .f32SqrtRaw
+  | .eq => .f32Eq
+  | .lt => .f32Lt
+  | .le => .f32Le
+  | .promote => .f32PromoteRaw
+  | .demote => .f64DemoteRaw
+  | .fma32 => .f32FmaRaw
+  | .fma64 => .f64FmaRaw
 
 /-- Runtime calls consume owned arguments. The scalar interpreters can
     also evaluate numeric calls whose inputs and result fit their domain. -/
@@ -246,6 +279,7 @@ inductive RuntimeOp where
   | natLow | natEq
   | ref (op : RefOp)
   | process (op : ProcessOp)
+  | scalarFp (op : ScalarFp)
   | objectTag
   | bytes (op : ByteOp)
   | flat (stride : Nat) (op : FlatOp)
@@ -528,6 +562,12 @@ def RuntimeOp.evalExact (op : NatArith) (x y : PureVal) : Option PureVal := do
 def RuntimeOp.evalNatEq (x y : PureVal) : Option PureVal := do
   return .scalar (if (← x.nat?) = (← y.nat?) then 1 else 0)
 
+private def ScalarFp.eval (fp : ScalarFp) (ws : List UInt64) : Option UInt64 := do
+  guard (ws.length == fp.arity)
+  let (v,_) ← Sinter.Isa.FloatSimd.evalFpSimdCode fp.opcode.code
+    (ws.headD 0) 0 (ws[1]?.getD 0) 0 (ws[2]?.getD 0) 0 0
+  return v
+
 def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option PureVal := do
   let vs ← args
   match op, vs with
@@ -538,6 +578,9 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
   | .numeric num, xs =>
     let words ← xs.mapM fun | .scalar x => some x | _ => none
     return .scalar (← num.evalSmall words)
+  | .scalarFp fp, xs =>
+    let ws ← xs.mapM fun | .scalar x => some x | _ => none
+    return .scalar (← fp.eval ws)
   | .literal bs, [] => some (.array (bs.map fun b => .scalar b.toUInt64))
   | .bytes .equal, [.array x,.array y] => some (.scalar (if PureVal.beqList x y then 1 else 0))
   | _, _ => none
@@ -3654,6 +3697,24 @@ private def writeByte (push : Bool) (a i v : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
+open Sinter.Isa.FloatSimd in
+private def emitScalarFp (fp : ScalarFp) (args : List AnfAtom) (raw : Bool) : LowerM VReg := do
+  if args.length != fp.arity then return ← emitCallSlot noReg []
+  let xs ← args.mapM fun a => do
+    if fp == .demote || fp == .fma64 then return ← resolveFloat a
+    let w ← resolveWord true a
+    let x ← freshVReg .f32
+    emitSlot (.fpSimd FpSimdOp.f32FromBitsI32.code x w noReg noReg 0)
+    return x
+  let double := fp == .promote || fp == .fma64
+  let v ← freshVReg (if fp.comparison then .i64 else if double then .f64 else .f32)
+  emitSlot (.fpSimd fp.opcode.code v (xs.headD noReg) (xs[1]?.getD noReg) (xs[2]?.getD noReg) 0)
+  if fp.comparison then return ← if raw then pure v else emitTag v
+  if double then return v
+  let w ← freshVReg .i64
+  emitSlot (.fpSimd FpSimdOp.i32FromBitsF32.code w v noReg noReg 0)
+  if raw then return w else emitTag w
+
 private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult := false) : LowerM VReg := do
   match op with
   | .atomicLoadU64 | .atomicStoreU64 | .atomicCasU64 | .atomicFetchAddU64 | .atomicFetchOrU64 | .atomicFenceSeqCst =>
@@ -3686,6 +3747,7 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
   if let .exactNat num := op then return ← emitNumeric num.numOp args
   if op == .natLow then return ← emitNumeric .low args
   if op == .natEq then return ← emitNumeric .eq args
+  if let .scalarFp fp := op then return ← emitScalarFp fp args rawResult
   if let .numeric num := op then return ← emitNumeric num args
   if let .natLiteral n := op then return ← emitLiteral n
   if (← get).baseFuncs <= runtimeTransferIdx.toNat then return ← emitCallSlot noReg []

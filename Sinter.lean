@@ -79,6 +79,7 @@ import Sinter.Core.Counted
 import Sinter.Core.DeltaCompiler
 import Sinter.Core.DeltaIndex
 import Sinter.Core.FipModal
+import Sinter.Core.FlatStructArray
 import Sinter.Core.GaloisFixpoint
 import Sinter.Core.IntrinsicTable
 import Sinter.Core.IsleCodec

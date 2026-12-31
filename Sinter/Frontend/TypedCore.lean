@@ -379,6 +379,13 @@ def staticNat? : Nat → KExpr → Option Nat
     | "OfNat.ofNat", [_,.lit (.natVal v),.app (.const inst _) (.lit (.natVal v'))] =>
       guard (inst == .mkSimple "instOfNatNat" && v == v')
       return v
+    -- A packed IEEE value crosses a dependent BitVec spec.numBits
+    -- parameter in Float.Model.UnpackedFloat.pack and unpack.
+    | "Float.Model.Format.numBits", [.const fmt _] =>
+      match fmt.toString with
+      | "Float.Model.Format.binary32" => some 32
+      | "Float.Model.Format.binary64" => some 64
+      | _ => none
     | "Nat.add", [x,y] => return (← staticNat? k x) + (← staticNat? k y)
     | "HAdd.hAdd", [_,_,_,.app (.app (.const cls _) _) (.const inst _),x,y] =>
       guard (cls == .mkSimple "instHAdd" && inst == .mkSimple "instAddNat")

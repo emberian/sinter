@@ -142,6 +142,13 @@ def fp (c : Context) (op : FpSimdOp) (dst a b d : VReg) (imm : UInt32) : Option 
   -- Wasm arithmetic directly, including bit-preserving negation.
   let scalar := match op with
     | .f64AddRaw => FpSimdOp.f64Add
+    | .f32AddRaw => .f32Add
+    | .f32SubRaw => .f32Sub
+    | .f32MulRaw => .f32Mul
+    | .f32DivRaw => .f32Div
+    | .f32SqrtRaw => .f32Sqrt
+    | .f32PromoteRaw => .f64PromoteF32
+    | .f64DemoteRaw => .f32DemoteF64
     | .f64SubRaw => .f64Sub
     | .f64MulRaw => .f64Mul
     | .f64DivRaw => .f64Div

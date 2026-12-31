@@ -664,7 +664,7 @@ theorem wasmShuffleByte_eq_swizzle_or (a b : V128) (lane : UInt8) (hl : lane.toN
     simp [h16, hl, hsubNat]
     omega
 
-/-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..104`) shared across `Sem`, `Wasm`,
+/-- Single-source `SinterSlot.fpSimd` opcode enumeration (`0..113`) shared across `Sem`, `Wasm`,
     `RegionLower`, `X64`, `Arm64`, and `CheckNative`. -/
 inductive FpSimdOp where
   -- Scalar f32 (`0..19`)
@@ -694,6 +694,7 @@ inductive FpSimdOp where
   | f64x2Add | f64x2Sub | f64x2Mul | f64x2Div | f64x2Min | f64x2Max
   -- Native Lean Float operations. The Wasm codes retain canonical NaNs.
   | f64AddRaw | f64SubRaw | f64MulRaw | f64DivRaw | f64SqrtRaw | f64NegRaw
+  | f32FmaRaw | f64FmaRaw | f32AddRaw | f32SubRaw | f32MulRaw | f32DivRaw | f32SqrtRaw | f32PromoteRaw | f64DemoteRaw
   deriving DecidableEq, Repr, Inhabited
 
 namespace FpSimdOp
@@ -733,6 +734,15 @@ def code : FpSimdOp → UInt8
   | .f64x2Min => 97       | .f64x2Max => 98
   | .f64AddRaw => 99      | .f64SubRaw => 100     | .f64MulRaw => 101
   | .f64DivRaw => 102     | .f64SqrtRaw => 103    | .f64NegRaw => 104
+  | .f32FmaRaw => 105
+  | .f64FmaRaw => 106
+  | .f32AddRaw => 107
+  | .f32SubRaw => 108
+  | .f32MulRaw => 109
+  | .f32DivRaw => 110
+  | .f32SqrtRaw => 111
+  | .f32PromoteRaw => 112
+  | .f64DemoteRaw => 113
 
 def ofCode? : UInt8 → Option FpSimdOp
   | 0 => some .f32FromBitsI32 | 1 => some .i32FromBitsF32
@@ -769,6 +779,15 @@ def ofCode? : UInt8 → Option FpSimdOp
   | 97 => some .f64x2Min      | 98 => some .f64x2Max
   | 99 => some .f64AddRaw | 100 => some .f64SubRaw | 101 => some .f64MulRaw
   | 102 => some .f64DivRaw | 103 => some .f64SqrtRaw | 104 => some .f64NegRaw
+  | 105 => some .f32FmaRaw
+  | 106 => some .f64FmaRaw
+  | 107 => some .f32AddRaw
+  | 108 => some .f32SubRaw
+  | 109 => some .f32MulRaw
+  | 110 => some .f32DivRaw
+  | 111 => some .f32SqrtRaw
+  | 112 => some .f32PromoteRaw
+  | 113 => some .f64DemoteRaw
   | _ => none
 
 theorem ofCode_code (op : FpSimdOp) : ofCode? op.code = some op := by
@@ -813,6 +832,16 @@ def evalFpSimdCode (opCode : UInt8)
     | .i64FromBitsF64 => scalar aLo
     -- Follow the host Float implementation, including target-dependent
     -- NaN payload selection. Negation flips only the sign, even for sNaN.
+    | .f32FmaRaw      => scalar ((Float32.ofBits aLo.toUInt32).fma
+        (Float32.ofBits bLo.toUInt32) (Float32.ofBits cLo.toUInt32)).toBits.toUInt64
+    | .f64FmaRaw      => scalar ((Float.ofBits aLo).fma (Float.ofBits bLo) (Float.ofBits cLo)).toBits
+    | .f32AddRaw      => scalar (Float32.ofBits aLo.toUInt32 + Float32.ofBits bLo.toUInt32).toBits.toUInt64
+    | .f32SubRaw      => scalar (Float32.ofBits aLo.toUInt32 - Float32.ofBits bLo.toUInt32).toBits.toUInt64
+    | .f32MulRaw      => scalar (Float32.ofBits aLo.toUInt32 * Float32.ofBits bLo.toUInt32).toBits.toUInt64
+    | .f32DivRaw      => scalar (Float32.ofBits aLo.toUInt32 / Float32.ofBits bLo.toUInt32).toBits.toUInt64
+    | .f32SqrtRaw     => scalar (Float32.ofBits aLo.toUInt32).sqrt.toBits.toUInt64
+    | .f32PromoteRaw  => scalar (Float32.ofBits aLo.toUInt32).toFloat.toBits
+    | .f64DemoteRaw   => scalar (Float.ofBits aLo).toFloat32.toBits.toUInt64
     | .f64AddRaw      => scalar (Float.ofBits aLo + Float.ofBits bLo).toBits
     | .f64SubRaw      => scalar (Float.ofBits aLo - Float.ofBits bLo).toBits
     | .f64MulRaw      => scalar (Float.ofBits aLo * Float.ofBits bLo).toBits

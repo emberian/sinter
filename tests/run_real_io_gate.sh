@@ -95,6 +95,51 @@ compare 0 ''
 compare 0 -1
 compare 0 18446744073709551617
 compare 0 -123456789012345678901234567890
+compile tests/standalone/Environment "${init[@]}" --verify
+unset MISSING
+FOOBAR=longer FOO=bar compare 0 FOO MISSING FOO FOOB FOOBAR '' 'FOO='
+FOO= compare 0 FOO MISSING
+FOO='λ=🌲' compare 0 FOO
+compile tests/standalone/RealPath "${init[@]}" --verify
+mkdir -p "$out/dir/sub"
+ln -s dir/sub "$out/relative"
+ln -s "$PWD/$out/relative" "$out/absolute"
+ln -s ../relative "$out/dir/nested"
+ln -s loop "$out/loop"
+ln -s missing "$out/dangling"
+compare 0 . / /../.. "$out//dir/./sub/.." "$out/absolute/.." "$out/dir/nested/../.."
+compare 0 '' "$out/missing" "$out/missing/.." "$out/loop" "$out/dangling" "$out/empty/."
+for i in {40..1}; do ln -s "hop$((i+1))" "$out/hop$i"; done
+mkdir "$out/hop41"
+ln -s hop1 "$out/hop0"
+compare 0 "$out/hop1" "$out/hop0"
+compile tests/standalone/FloatFma "${init[@]}" --verify
+# (1+2^-23)*1.5 is exactly halfway. A subnormal addend breaks the tie
+# but disappears in a binary64 sum. Also exercise cancellation and zero.
+compare 0 1065353217,1069547520,2147483649 1065353219,1069547520,1 \
+  1065353217,1065353215,3212836864 2147483648,1065353216,2147483648 \
+  1,1056964608,1 2139095039,1073741824,4286578687 2143289635,1065353216,1
+# Verify the scalar FMA3 encodings in the executable itself. The ELF
+# writer needs no section headers, so inspect the load image directly.
+python3 - "$bin" <<'PYCODE'
+import sys
+from pathlib import Path
+image = Path(sys.argv[1]).read_bytes()
+for op, encoding in [("vfmadd213ss", "c4 42 11 a9 e6"), ("vfmadd213sd", "c4 42 91 a9 e6")]:
+    if bytes.fromhex(encoding) not in image:
+        raise SystemExit(f"missing {op}")
+PYCODE
+# Exercise the native computed-field override and the C inline literal
+# hash against compiled Lean, including an interior zero limb.
+hashBin="$out/ComputedHash"
+lean -o "$hashBin.olean" -c "$hashBin.c" tests/standalone/ComputedHash.lean
+leanc -O3 -DNDEBUG -o "$hashBin.ref" "$hashBin.c"
+"$cli" compile-olean "${init[@]}" "$hashBin.olean" --allow-partial --no-csimp --verify --exe -o "$hashBin"
+values=(0 123 9223372036854775808 18446744073709551615 18446744073709551616
+        18446744073709551619 340282366920938463463374607431768211457)
+"$hashBin.ref" "${values[@]}" > "$hashBin.expected"
+timeout 30 "$hashBin" "${values[@]}" > "$hashBin.actual"
+cmp "$hashBin.expected" "$hashBin.actual"
 compile tests/standalone/PackedStrings "${init[@]}"
 compare 0 '' '🌲λ🌲λ水🌲λ' 'aaabaaaab' 'a,β,,c,' ',,,' '🌲'
 compare 0 '  λ🌲 ' $'\t水\n\r' '    ' 'λ🌲水' 'a🌲β' '🌲λ'

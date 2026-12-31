@@ -10,6 +10,7 @@ open Sinter.Backend Arm64 Elf64Exe
 
 private inductive L where
   | port | ok | fail | done | fatal | allocBytes | copy | copyDone
+  | getEnv | envNext | envCmp | envFound | envLen | envCopy
   | argv | argLoop | argLen | argCopy | argDone | append | length | char | advance
   | decimal | digit | parse | parseLoop | stream | file | path | openFile
   | opened | read | probe | eof | closed | readError | drop | write
@@ -77,7 +78,7 @@ private def prologue :=
 private def operations : List (Nat × L) :=
   [(0,.stream),(1,.file),(2,.file),(3,.nanos),(4,.append),(5,.decimal),
    (6,.parse),(7,.length),(8,.argv),(11,.stream),(14,.file),(15,.file),
-   (18,.file),(25,.pid),(27,.file)]
+   (18,.file),(25,.pid),(27,.file),(28,.getEnv)]
 
 private def common : List Block := [
   (.port, prologue ++ operations.flatMap (fun (i,l) => [test 28 i.toUInt64,eq l]) ++ [jump .fail]),
@@ -102,6 +103,15 @@ private def common : List Block := [
     addR 0 11 12,tag 0,jump .done])]
 
 private def strings : List Block := [
+  -- LC_MAIN's envp is saved alongside the three allocator callbacks.
+  (.getEnv, [load 23 19 88,addR 21 20 21,load 24 21 8,addI 21 21 24,test 24 0,eq .ok]),
+  (.envNext, [load 25 23 0,addI 23 23 8,test 25 0,eq .ok,val 26 0]),
+  (.envCmp, [byte 9 25 26,test 9 0,eq .envNext,test 9 61,eq .envFound,
+    cmp 26 24,cs .envNext,byte 10 21 26,cmp 9 10,ne .envNext,addI 26 26 1,jump .envCmp]),
+  (.envFound, [cmp 26 24,ne .envNext,addR 25 25 26,addI 25 25 1,val 26 0]),
+  (.envLen, [byte 9 25 26,test 9 0,eq .envCopy,addI 26 26 1,jump .envLen]),
+  (.envCopy, [mov 1 26,call .allocBytes,mov 27 0,store 26 9 8,addI 10 9 24,mov 11 25,
+    mov 12 26,call .copy,val 1 1,val 2 1,callback 72,addR 9 20 0,store 27 9 8,jump .done]),
   (.argv, [val 23 1]),
   (.argLoop, [test 21 1,ls .argDone,subI 21 21 1,val 9 8,ins (encMulReg true 9 21 9),
     ins (encLdrReg .w64 true 24 22 9),val 25 0]),
@@ -186,7 +196,7 @@ private def launchIO (cfg : Launch) (p : ProcessLayout) (unit : Bool) (code : By
     Option ByteArray := do
   guard (cfg.arity ≤ 1)
   -- Copy both arena descriptors, leaving space for the allocator callbacks.
-  let setup := subI xsp xsp 96 ++ mov 19 xsp ++ mov 21 1 ++ mov 22 2
+  let setup := subI xsp xsp 96 ++ mov 19 xsp ++ mov 21 1 ++ mov 22 2 ++ store 3 19 88
   let mut b := setup.write {bytes := code}
   for i in [:8] do b := (load 8 0 (8*i) ++ store 8 19 (8*i)).write b
   b ← callbacks b [p.arrayAlloc,p.alloc,cfg.drop]

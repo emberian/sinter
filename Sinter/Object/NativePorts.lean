@@ -77,6 +77,10 @@ inductive Label where
   | follow | trueResult | statError | buildMetadata | haveType | systemTime
   | readDir | dirBatch | dirRecord | dirName | rootReady | start
   | getpid | rename | renameRetry | chmod | chmodRetry
+  | getEnv | envNext | envCmp | envFound | envLen | envCopy
+  | realPath | cwd | absolute | slash | part | dots | popDir
+  | ordinary | copyPart | inspect | readLink | linkEnd | splice | pushLink
+  | canonical
   | parsed | invalid | slowDigit | advance | flush | boxed | quotient | column | sendDigits
   | released | exit | fault | sentinel
   deriving DecidableEq, Repr
@@ -204,14 +208,15 @@ def limitSpan := mem true (Encoding.two 0x0f 0x47) rcx (atReg rbp 4256)
 -- table. Spill the selector outside the 4 KiB path buffer and stat record.
 def prologue : List Encoding := [
   encPush rbp, encPush rbx, encPush r12, encPush r13, encPush r14, encPush r15,
-  subI rsp 8456, mov rbp rsp, mov r15 rdi, load r14 rdi 0, mov r12 rdx, mov r13 rcx,
+  subI rsp 12552, mov rbp rsp, mov r15 rdi, load r14 rdi 0, mov r12 rdx, mov r13 rcx,
   store32 rsi (atReg rbp 4352)]
 
 def selectors : List Label := [
   .writeStream, .readBinary, .writeFile, .nanos, .append, .decimal, .parseNat,
   .length, .argv, .openHandle, .readHandle, .writeStream, .getLine, .isEof,
   .readBinary, .writeFile, .mkdirOne, .mkdirAll, .removeFile, .statPath,
-  .statPath, .statPath, .statPath, .readDir, .closeHandle, .getpid, .rename, .chmod]
+  .statPath, .statPath, .statPath, .readDir, .closeHandle, .getpid, .rename, .chmod,
+  .getEnv, .realPath]
 
 /-- Keep the symbolic dispatch separate from its relocations. This makes
 the selector theorem independent of the size and content of the handlers. -/
@@ -227,7 +232,7 @@ def introBytes := prologue.flatMap Encoding.view
 private def exitBlocks : List Block := [
   (.success, [imm rax 1, jmp .done]),
   (.failed, [imm rax 0]),
-  (.done, [addI rsp 8456, encPop r15, encPop r14, encPop r13, encPop r12, encPop rbx, encPop rbp,
+  (.done, [addI rsp 12552, encPop r15, encPop r14, encPop r13, encPop r12, encPop rbx, encPop rbp,
     encRet])]
 
 -- Walk backward from argv[argc-1] to argv[1], consing packed strings.
@@ -480,9 +485,67 @@ private def processOps : List Block := [
   (.chmodRetry, [mov rdi rbp, mov rsi r13, imm rax 90, syscall,
     cmpI rax (-4), je .chmodRetry, testR rax rax, js .failed, jmp .success])]
 
+-- Slot 104 follows the five runtime callbacks. Match the entire name
+-- before the first '=' and copy only the value. A zero-length value
+-- still gets an owned byte array inside an Option.some constructor.
+private def environment : List Block := [
+  (.getEnv, [load rbx r15 104, addR r12 r14, load r13 r12 8, testR r13 r13, je .success]),
+  (.envNext, [load rdx rbx 0, addI rbx 8, testR rdx rdx, je .success, imm rcx 0]),
+  (.envCmp, [loadByte rax (indexed rdx rcx 0), testR rax rax, je .envNext,
+    cmpI32 rax 61, je .envFound, cmpR rcx r13, jae .envNext,
+    loadByte r8 (indexed r12 rcx 24), cmp32 rax r8, jne .envNext, incR rcx, jmp .envCmp]),
+  (.envFound, [cmpR rcx r13, jne .envNext, lea rbx (indexed rdx rcx 1), imm rsi 0]),
+  (.envLen, [cmpChar (indexed rbx rsi 0) 0, je .envCopy, incR rsi, jmp .envLen]),
+  (.envCopy, [call .allocBytes, lea rdi (indexed r14 rax 0), load rcx rdi 16, store rdi rcx 8,
+    addI rdi 24, mov rsi rbx, copyBytes, call .normalize, mov rbx rax, mov rdi r15,
+    imm rsi 1, imm rdx 1, callback 80, storeAt rbx (indexed r14 rax 8), jmp .done])]
+
+-- Resolve components in traversal order. rbp[0..4095] holds the absolute
+-- prefix of length r13. r12 points into the pending suffix at +4360.
+-- readlinkat uses a disjoint buffer at +8456 so even a growing relative
+-- target can be spliced before the unconsumed suffix without overlap.
+private def canonicalPath : List Block := [
+  (.realPath, [addI rbp 4360, call .packPath, subI rbp 4360, testR rax rax, js .failed,
+    je .failed, lea r12 (atReg rbp 4360), storeZero (atReg rbp 4240),
+    cmpChar (atReg r12 0) 47, je .absolute]),
+  (.cwd, [imm rax 79, mov rdi rbp, imm rsi 4096, syscall, cmpI rax (-4), je .cwd,
+    testR rax rax, js .failed, cmpChar (atReg rbp 0) 47, jne .failed,
+    lea r13 (atReg rax (-1)), jmp .part]),
+  (.absolute, [storeChar (atReg rbp 0) 47, imm r13 1]),
+  (.slash, [incR r12]),
+  (.part, [cmpChar (atReg r12 0) 0, je .canonical, cmpChar (atReg r12 0) 47, je .slash,
+    cmpChar (atReg r12 0) 46, jne .ordinary, cmpChar (atReg r12 1) 0, je .canonical,
+    cmpChar (atReg r12 1) 47, je .slash, cmpChar (atReg r12 1) 46, jne .ordinary,
+    cmpChar (atReg r12 2) 0, je .dots, cmpChar (atReg r12 2) 47, jne .ordinary]),
+  (.dots, [addI r12 2]),
+  (.popDir, [cmpI r13 1, jbe .part, decR r13, cmpChar (indexed rbp r13 0) 47, jne .popDir, jmp .part]),
+  (.ordinary, [mov rbx r13, cmpI r13 1, je .copyPart, cmpI r13 4095, jae .failed,
+    storeChar (indexed rbp r13 0) 47, incR r13]),
+  (.copyPart, [loadByte rax (atReg r12 0), test32 rax rax, je .inspect,
+    cmpI32 rax 47, je .inspect, cmpI r13 4095, jae .failed,
+    storeByte rax (indexed rbp r13 0), incR r12, incR r13, jmp .copyPart]),
+  -- Every prefix must exist, including components subsequently removed
+  -- by '..'. A slash after a regular file is ENOTDIR, even at the end.
+  (.inspect, [storeChar (indexed rbp r13 0) 0, imm r10 256, call .statAt,
+    testR rax rax, js .failed, cmpI32 rdx 0xa000, je .readLink,
+    cmpChar (atReg r12 0) 0, je .canonical, cmpI32 rdx 0x4000, jne .failed, jmp .slash]),
+  (.readLink, [imm rdi (-100), mov rsi rbp, lea rdx (atReg rbp 8456), imm r10 4096,
+    imm rax 267, syscall, cmpI rax (-4), je .readLink, testR rax rax, js .failed,
+    je .failed, cmpI rax 4096, jae .failed, incMem (atReg rbp 4240),
+    cmpMem (atReg rbp 4240) 40, ja .failed, mov r13 rbx, imm rcx 0]),
+  (.linkEnd, [cmpChar (indexed r12 rcx 0) 0, je .splice, incR rcx, jmp .linkEnd]),
+  (.splice, [lea rbx (indexed rax rcx 1), cmpI rbx 4096, ja .failed,
+    lea rdi (indexed rbp rax 8456), mov rsi r12, incR rcx, copyBytes,
+    lea r12 (atReg rbp 4360), mov rdi r12, lea rsi (atReg rbp 8456), mov rcx rbx, copyBytes]),
+  (.pushLink, [cmpChar (atReg r12 0) 47, je .absolute, jmp .part]),
+  (.canonical, [storeChar (indexed rbp r13 0) 0, imm r10 0, call .statAt,
+    testR rax rax, js .failed, mov rsi r13, call .allocBytes, lea rdi (indexed r14 rax 0),
+    store rdi r13 8, addI rdi 24, mov rsi rbp, mov rcx r13, copyBytes, call .normalize, jmp .done])]
+
 def blocks : List Block :=
   exitBlocks ++ arguments ++ numbers ++ paths ++ writes ++ utf8 ++
-    handles ++ buffers ++ lines ++ files ++ directories ++ metadata ++ entries ++ processOps
+    handles ++ buffers ++ lines ++ files ++ directories ++ metadata ++ entries ++ processOps ++
+    environment ++ canonicalPath
 
 /-- Resolve each forward JE from the end of its own instruction. Handler
 offsets are relative to the first byte following the default UD2. -/
@@ -530,6 +593,9 @@ def start (cfg : Launch) : Option ByteArray := do
      testR rax rax, jne .fault, lea rsp (atReg rdi (stack-128))] ++
     arena 0 1073741824 ++ [imm rsi 128, store rax rsi 0, imm rsi 1073741824, store rax rsi 8] ++
     arena 32 33554432
+  -- r12 still points to the initial stack. Skip argc, argv and its
+  -- terminator. The borrowed vector stays valid for the process lifetime.
+  let saveEnv := [load rax r12 0, lea rax (indexed r12 rax 16 3), store rsp rax 104]
   let table := [p.arrayAlloc,p.arrayPrepare,p.alloc,cfg.drop,cfg.drain].zipIdx.flatMap fun (off,i) =>
     [pc off, store rsp rax (64+8*i)]
   let args := if cfg.arity == 0 then [] else
@@ -538,7 +604,7 @@ def start (cfg : Launch) : Option ByteArray := do
     imm r12 1, cmpShort (atReg rdx 4) 0, jne .released] ++
     (if unit then [imm r12 0] else [load r12 rdx 8, shr r12 1])
   assemble [
-    (.start,setup ++ table ++ args ++ run),
+    (.start,setup ++ saveEnv ++ table ++ args ++ run),
     (.released,[mov rdi rsp, invoke cfg.drop, mov rdi rsp, imm rsi (-1), invoke cfg.drain,
       load rax rsp 0, cmpMem (atReg rax 16) 0, jne .fault, mov rdi r12, jmp .exit]),
     (.fault,[imm rdi 1]), (.exit,[imm rax 231, syscall, encUd2])]
@@ -645,14 +711,14 @@ private def mapArena (n : UInt64) (off : Nat) : Encoding :=
     word (encAddSubImm true true 2 1 1) ++ word (encStr64UOff 2 xsp (off+8)) ++
     word (encStr64UOff xsp xsp (off+24))
 
-/-- LC_MAIN supplies argc/argv in x0/x1. Call the linked procedure with
-the arena table, argc, argv. It returns an unboxed exit status. The six
+/-- LC_MAIN supplies argc/argv/envp in x0/x1/x2. Call the linked procedure with
+the arena table, argc, argv and envp. It returns an unboxed exit status. The six
 leaf stubs immediately preceding user code use the kernel register ABI. -/
 def startup (entry : Nat) : Option (ByteArray × Symbols) := do
-  let setup := encMov64 20 0 ++ encMov64 21 1 ++ word (encAddSubImm true true xsp xsp 64) ++
+  let setup := encMov64 20 0 ++ encMov64 21 1 ++ encMov64 22 2 ++ word (encAddSubImm true true xsp xsp 64) ++
     mapArena 1073741824 0 ++ encMovImm64 2 128 ++ word (encStr64UOff 2 0 0) ++
     word (encStr64UOff 1 0 8) ++ mapArena 33554432 32 ++
-    encMov64 0 xsp ++ encMov64 1 20 ++ encMov64 2 21 ++
+    encMov64 0 xsp ++ encMov64 1 20 ++ encMov64 2 21 ++ encMov64 3 22 ++
     Encoding.fix (.func 1) (.imm26 (encBl 0)) ++ unixCall 1 ++ word encBrk
   let fail := encMovImm64 0 1 ++ unixCall 1 ++ word encBrk
   let mut code := (setup ++ fail).write (CodeBuf.empty userOff)

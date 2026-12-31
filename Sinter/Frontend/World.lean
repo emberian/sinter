@@ -19,6 +19,7 @@ inductive BindOp where
   | throwErrorOf
   | liftM
   | liftT
+  | asTask | taskPure | taskGet | eioToBase
   | baseToIO
   | baseToEIO
   | earlyReturn
@@ -46,6 +47,7 @@ inductive FileOp where
   | pathMk
   | pathString
   | pid
+  | millis
   | nanos
   | ofHandle
   | flush
@@ -95,13 +97,15 @@ private def actions : Core.IntrinsicTable.Static Action := ⟨#[
    ("ST.Internal.Void.mk",.file .voidMk),
    ("String.length",.value .length)],
   [("IO.FS.Stream.read",.file (.process 2 .readHandle))],
-  [("Pure.pure",.bind .pureCall)],
-  [("System.FilePath.isDir",.file (.process 1 .isDir))],
+  [("Pure.pure",.bind .pureCall),
+   ("IO.initializing",.file (.scalar 0))],
+  [("System.FilePath.isDir",.file (.process 1 .isDir)),
+   ("Task.pure",.bind .taskPure)],
   [("BEq.beq",.file .beq)],
   [("IO.FS.Stream.write",.file (.process 2 .writeBytes)),
    ("IO.Prim.Handle.write",.file (.process 2 .writeBytes)),
    ("Lean.lcErased",.file .erased)],
-  [],
+  [("IO.getEnv",.file (.process 1 .getEnv))],
   [("EarlyReturn.runK",.bind .runEarly)],
   [("IO.getStdout",.file (.scalar 1))],
   [("IO.FS.Stream.flush",.file .flush),
@@ -125,10 +129,12 @@ private def actions : Core.IntrinsicTable.Static Action := ⟨#[
   [],
   [("EStateM.Result.ok",.bind .stateOk), ("IO.Process.getPID",.file .pid)],
   [("IO.FS.FileType.casesOn",.file .fileTypeCases),
-   ("MonadExceptOf.tryCatch",.bind .tryCatchOf)],
+   ("MonadExceptOf.tryCatch",.bind .tryCatchOf),
+   ("IO.FS.realPath",.file (.process 1 .realPath))],
   [],
   [("IO.FS.FileType.symlink",.file (.scalar 2)), ("IO.getStdin",.file (.scalar 0))],
-  [("IO.FS.SystemTime.nsec",.file (.field 1 (some "UInt32")))],
+  [("IO.FS.SystemTime.nsec",.file (.field 1 (some "UInt32"))),
+   ("EIO.toBaseIO",.bind .eioToBase)],
   [("IO.FS.readBinFile",.file (.process 1 .readBinFile))],
   [("IO.FS.createDir",.file (.process 1 .createDir)),
    ("IO.FS.createDirAll",.file (.process 1 .createDirAll))],
@@ -138,7 +144,8 @@ private def actions : Core.IntrinsicTable.Static Action := ⟨#[
   [("Bind.bind",.bind .bindCall), ("System.FilePath.join",.file .joinPath)],
   [("IO.Prim.Handle.getLine",.file (.process 1 .getLine)), ("ST.Out.mk",.bind .makeOut)],
   [("EStateM.Result.error",.bind .stateError),
-   ("IO.Prim.Handle.isEof",.file (.process 1 .isEof))],
+   ("IO.Prim.Handle.isEof",.file (.process 1 .isEof)),
+   ("IO.monoMsNow",.file .millis)],
   [("EST.Out.casesOn",.bind .estCases),
    ("ForInStep.done",.bind .stepDone),
    ("ToString.toString",.value .toStringCall)],
@@ -150,13 +157,16 @@ private def actions : Core.IntrinsicTable.Static Action := ⟨#[
    ("IO.FS.Mode.append",.file (.scalar 4))],
   [("EST.Out.error",.bind .estError),
    ("IO.FS.Handle.putStr",.file (.process 2 .write)),
-   ("String.isEmpty",.value .stringEmpty)],
+   ("String.isEmpty",.value .stringEmpty),
+   ("IO.wait",.bind .taskGet)],
   [("Option.getD",.file .optionGetD), ("SeqRight.seqRight",.bind .seqRight)],
   [("IO.FS.Mode.read",.file (.scalar 0)), ("IO.FS.Mode.writeNew",.file (.scalar 2))],
   [("IO.Prim.setAccessRights",.file (.process 2 .chmod))],
   [("IO.FS.DirEntry.fileName",.file (.field 1 none)), ("IO.getStderr",.file (.scalar 2))],
-  [("IO.Prim.Handle.putStrLn",.file .putStrLn)],
-  [("IO.mkRef",.bind .newIORef)],
+  [("IO.Prim.Handle.putStrLn",.file .putStrLn),
+   ("Task.get",.bind .taskGet)],
+  [("IO.mkRef",.bind .newIORef),
+   ("BaseIO.asTask",.bind .asTask)],
   [("HDiv.hDiv",.file .hDiv), ("String.splitOn",.value .splitOn)],
   [("HPow.hPow",.value .hPow),
    ("IO.FS.Metadata.modified",.file (.field 1 none)),
@@ -221,6 +231,8 @@ theorem tooth_file_dispatch :
     fileOp? "IO.FS.Handle.read" 2 = some .readHandle ∧
     fileOp? "IO.FS.Handle.read" 1 = none ∧
     fileOp? "IO.Prim.Handle.mk" 2 = some .openHandle ∧
+    fileOp? "IO.getEnv" 1 = some .getEnv ∧ ProcessOp.getEnv.fallible = false ∧
+    fileOp? "IO.FS.realPath" 1 = some .realPath ∧ ProcessOp.realPath.fallible = true ∧
     ProcessOp.metadata.fallible = true ∧ ProcessOp.isDir.fallible = false ∧
     ProcessOp.symlinkMetadata.code ≠ ProcessOp.metadata.code := by decide +kernel
 

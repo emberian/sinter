@@ -323,6 +323,9 @@ theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure
   · simp only [Option.bind_eq_some_iff] at hv
     obtain ⟨_,_,_,_,hv⟩ := hv
     cases hv; constructor
+  · simp only [Option.bind_eq_some_iff] at hv
+    obtain ⟨_,_,_,_,hv⟩ := hv
+    cases hv; constructor
   · cases hv
     apply Clean.array
     simp only [List.mem_map]
