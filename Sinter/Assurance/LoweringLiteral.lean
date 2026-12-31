@@ -1,0 +1,101 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Assurance.LoweringDischarge
+import Sinter.Assurance.LoweringWitness
+
+/-! Exact execution and decoding for literal results on arbitrary packed
+worlds. The machine trace is independent of the payload range. -/
+set_option autoImplicit false
+set_option Elab.async false
+set_option warningAsError true
+set_option maxRecDepth 65536
+set_option maxHeartbeats 1800000
+
+namespace Sinter.Assurance.Lowering
+open Ir Perceus Perceus.RcSound Cert Cert.LogicalRelation
+
+/-- A let binding can declare a vector local, so the signature check
+depends on the body and stays a premise. -/
+theorem single_wf {b : AnfExp} (scope : Syntax.body (single b) [] [] b = true)
+    (abi : ScalarABI (single b)) : PureWf (single b) := by
+  refine ⟨⟨Nat.zero_lt_succ _,?_⟩,abi⟩
+  intro d hd
+  obtain rfl := List.mem_singleton.mp hd
+  exact ⟨.nil,scope⟩
+
+/-- An odd ABI word cannot be a raw box, even if the decoder is allowed
+to choose an entirely different logical world for the returned bytes. -/
+theorem encoded_tag_iff {w : World} (ok : HeapOK w) (ρ : HeapInjection.Injection) (x : UInt64) :
+    EncodedWord w ρ (.scalar x) (tagScalar x) ↔
+      x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0 := by
+  refine ⟨?_,fun range => .inl ⟨range,rfl⟩⟩
+  rintro (⟨range,_⟩ | ⟨b,atB,_⟩)
+  · exact range
+  have aligned := (ok.bounds _ _ atB).2.1
+  have bit := beq_iff_eq.mp (isTaggedScalar_tagScalar x)
+  have odd := congrArg UInt64.toNat bit
+  rw [UInt64.toNat_and,show (1 : UInt64).toNat = 2^1-1 from rfl,
+    Nat.and_two_pow_sub_one_eq_mod] at odd
+  omega
+
+namespace Literal
+
+def source (x : UInt64) := single (.ret (.scalar x))
+def code (x : UInt64) := image (source x)
+
+theorem valid (x : UInt64) :
+    PureWf (source x) ∧ TableFits (perceusCompileModule (source x)) ∧
+    TaggedSteps (perceusCompileModule (source x)) [] ∧
+    evalRcModule 1 (perceusCompileModule (source x)) [] = .ok (.scalar x,{}) ∧
+    checkModuleWf (code x) = true := by
+  have check : checkModuleWf (code x) = true := by
+    rw [code,image,linked_wf_suffix]; witness_refl
+  refine ⟨single_wf rfl rfl,TableFits.of_wf check,?_,rfl,check⟩
+  intro d hd _
+  obtain rfl := Option.some.inj hd
+  exact InRange.ret
+
+def output (x : UInt64) (w : World) : Run :=
+  ⟨[],w,3,w.views,[{obsId := 100,funcId := (code x).entryFunc,blkId := 0,pc := 0,regs := #[0,0]}],
+    .answer (tagScalar x)⟩
+
+variable {w : World}
+
+theorem safe (x : UInt64) (ok : HeapOK w) : (output x w).safe (code x) := by
+  let m := code x
+  let s := HeapSim.initial m [] w.views
+  let t := HeapSim.successor m s
+  let u := HeapSim.successor m t
+  have frame := Preserved.refl ok.spatial
+  have hs : Preserved w.views s.arenas := by rw [show s.arenas = w.views by witness_refl]; exact frame
+  have ht : Preserved w.views t.arenas := by rw [show t.arenas = w.views by witness_refl]; exact frame
+  have hu : Preserved w.views u.arenas := by rw [show u.arenas = w.views by witness_refl]; exact frame
+  refine ⟨s,by witness_refl,2,u,Nat.lt_succ_self _,?_,?_⟩
+  · exact .step (t := t) (by rw [← indexedStep_eq]; witness_refl) hs
+      (.step (by rw [← indexedStep_eq]; witness_refl) ht (.zero _ hu))
+  · rw [← indexedStep_eq]; witness_refl
+
+theorem decoded_iff (x : UInt64) (packed : PackedArgs [] [] w) :
+    (output x w).decoded (.scalar x) {} ↔
+      x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0 := by
+  constructor
+  · rintro ⟨_,z,_,ok,ρ,_,word⟩
+    exact (encoded_tag_iff ok ρ x).mp word
+  · obtain ⟨_,ρ,im,_⟩ := packed
+    exact fun range => ⟨Preserved.refl im.valid.spatial,w,rfl,im.valid,ρ,im,
+      (encoded_tag_iff im.valid ρ x).mpr range⟩
+
+/-- This characterizes *all* successful budgets and includes guest views.
+Use the reverse replay to rule out any alternative decoding. -/
+theorem physical_iff (x : UInt64) (packed : PackedArgs [] [] w) :
+    (∃ r : Run, r.args = [] ∧ r.initial = w ∧ r.safe (code x) ∧ r.decoded (.scalar x) {}) ↔
+      x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0 := by
+  obtain ⟨ρ,im,_⟩ := packed.2
+  have trace := safe x im.valid
+  rw [← decoded_iff x packed]
+  constructor
+  · rintro ⟨r,a,b,steps,dec⟩
+    exact (Run.replay steps dec a b (Run.exec_of_safe trace)).2
+  · exact fun dec => ⟨output x w,rfl,rfl,trace,dec⟩
+
+end Literal
+end Sinter.Assurance.Lowering

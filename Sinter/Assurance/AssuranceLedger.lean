@@ -7,7 +7,9 @@ import Sinter.Assurance.FrontendPayloads
 import Sinter.Assurance.FrontendPrograms
 import Sinter.Assurance.FrontendScope
 import Sinter.Assurance.LinkedOwnership
+import Sinter.Assurance.LoweringBoundary
 import Sinter.Assurance.LoweringControl
+import Sinter.Assurance.LoweringEncoding
 import Sinter.Assurance.LoweringHeap
 import Sinter.Assurance.LoweringWitness
 import Sinter.Assurance.NativeCalls
@@ -310,11 +312,17 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Lowering.array_size, ``Lowering.Between.arrayLen, ``Lowering.follow_segment,
        ``Lowering.Count.wf, ``Lowering.Count.lower, ``Lowering.Count.terminates, ``Lowering.Count.executes,
        ``ReturnRoot.wf, ``ReturnRoot.lower, ``Sinter.Perceus.AnfSsa.dispatch_join, ``Sinter.Perceus.AnfSsa.pap_run,
-       ``Sinter.Perceus.AnfSsa.reuse_run, ``Sinter.Perceus.AnfSsa.tmc_run],
+       ``Sinter.Perceus.AnfSsa.reuse_run, ``Sinter.Perceus.AnfSsa.tmc_run,
+       ``SafeSteps.remaining, ``Run.replay, ``Run.physical_iff, ``lowering_and_heap_iff,
+       ``Lowering.single_wf, ``Lowering.encoded_tag_iff, ``Lowering.Literal.valid,
+       ``Lowering.Literal.safe, ``Lowering.Literal.decoded_iff, ``Lowering.Literal.physical_iff],
      #[``procedure_table, ``scalar_abi, ``scalar_guard, ``tagged_intermediate, ``Lowering.carry_out_of_range,
        ``tooth_table_capacity, ``overflow_sentinel, ``lowering_capacity_obstruction,
        ``Lowering.tooth_vector, ``Lowering.bounded_wf_obstruction, ``Lowering.tooth_guard,
        ``Lowering.tooth_carry, ``Lowering.checked_execution_obstruction,
+       ``Lowering.Boundary.tooth_snapshot, ``Lowering.Boundary.wf_obstruction,
+       ``Lowering.Boundary.tooth_bound_guard, ``Lowering.Boundary.lower_obstruction,
+       ``Lowering.Boundary.not_lowering,
        ``Sinter.Perceus.AnfSsa.tooth_shadow_register, ``Sinter.Perceus.AnfSsa.tooth_rc_overflow]⟩
   else if contract == ``AllocatorRuntimeHeapSound then
     ⟨#[``SafeSteps.run, ``ReturnRoot.lower_image, ``ReturnRoot.stages, ``Lowering.Count.heap,
@@ -359,11 +367,17 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``HeapSim.Pressure.compact, ``HeapSim.Pressure.regular, ``HeapSim.Pressure.walk_sound,
        ``HeapSim.Pressure.checked, ``HeapSim.Pressure.replay,
        ``HeapSim.Pressure.exhausted_prefix, ``HeapSim.Pressure.continues,
-       ``HeapSim.Pressure.predecessor],
+       ``HeapSim.Pressure.predecessor,
+       ``Run.replay, ``Run.physical_iff, ``Lowering.Literal.safe, ``Lowering.Literal.decoded_iff,
+       ``Lowering.encoded_tag_eq, ``Lowering.answer_run, ``Lowering.Boxed.world_ok,
+       ``Lowering.Boxed.packed, ``Lowering.Boxed.valid],
      #[``formatted_limit, ``retry_edge, ``HeapSim.Boundary.unformatted,
        ``Allocator.capacity_trap, ``Allocator.Example.no_slot,
        ``HeapSim.Boundary.packed, ``HeapSim.Boundary.reserve_trap, ``HeapSim.Boundary.missing_limit,
-       ``HeapSim.Pressure.rejected, ``HeapSim.Pressure.no_safe]⟩
+       ``HeapSim.Pressure.rejected, ``HeapSim.Pressure.no_safe,
+       ``Lowering.Boundary.tooth_wide_literal, ``Lowering.Boundary.heap_obstruction,
+       ``Lowering.Boundary.not_heap, ``Lowering.Boxed.tooth_boxed_guard,
+       ``Lowering.Boxed.encoding_obstruction]⟩
   else if contract == ``X64UniversalIsaSound then
     ⟨#[``Body.module_path, ``Body.path_checked, ``Body.path_linearScan, ``Body.path_allocated, ``Body.site_step,
        ``Body.Arc.run, ``Body.Exit.run, ``Body.test_edge, ``Body.Progress.refl, ``Body.Progress.trans,

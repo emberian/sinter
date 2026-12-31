@@ -1,0 +1,149 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Assurance.LoweringLiteral
+
+/-! Check each field against the current domain. In particular, a
+successful RC path, a valid linked procedure and a formatted arena can
+coexist with a non-resource trap or an undecodable return. -/
+set_option autoImplicit false
+set_option Elab.async false
+set_option warningAsError true
+set_option maxRecDepth 65536
+set_option maxHeartbeats 1800000
+
+namespace Sinter.Assurance.Lowering
+open Ir Perceus Perceus.RcSound Cert Cert.LogicalRelation
+
+namespace Boundary
+
+/-- The RC interpreter creates a snapshot even in a scalar declaration.
+The lowerer requires a multi-result signature for this instruction. -/
+def snapshot := single (.letVal 0 (.returnFields 0 [.scalar 42]) (.ret (.var 0)))
+
+theorem tooth_snapshot :
+    PureWf snapshot ∧ TableFits (perceusCompileModule snapshot) ∧
+    TaggedSteps (perceusCompileModule snapshot) [] ∧
+    evalRcModule 8 (perceusCompileModule snapshot) [] =
+      .ok (.ptr 0,{cells := #[.live 1 (.ctor 0 [.scalar 42])]}) ∧
+    checkModuleWf (image snapshot) = false ∧
+    ∀ n args vs, evalModule n (image snapshot) args vs = none := by
+  refine ⟨single_wf rfl rfl,by unfold TableFits; decide +kernel,?_,rfl,?_,?_⟩
+  · intro d hd _
+    obtain rfl := Option.some.inj hd
+    exact InRange.bind rfl trivial (fun _ _ => InRange.ret)
+  · rw [image,linked_wf_suffix]; witness_refl
+  · intro n args vs
+    rw [evalModule_eq_indexed]; witness_refl
+
+theorem wf_obstruction :
+    ¬ (∀ p, PureWf p → TableFits (perceusCompileModule p) → checkModuleWf (image p) = true) := by
+  intro check
+  obtain ⟨wf,fit,_,_,bad,_⟩ := tooth_snapshot
+  exact Bool.noConfusion ((check _ wf fit).symm.trans bad)
+
+/-- Inserting one let binding between the literal and the guard changes
+the scalar region. There is no narrow primitive on either branch. -/
+def boundGuard := single (.letVal 0 (.atom (.scalar 0x8000000000000000))
+  (.ifScalar (.var 0) (.ret (.scalar 42)) (.cases 0 [] none)))
+
+private theorem guard_range : TaggedSteps (perceusCompileModule boundGuard) [] := by
+  intro d hd _
+  obtain rfl := Option.some.inj hd
+  refine InRange.bind (by rfl) (by trivial) (fun _ _ => InRange.step (by trivial) ?_)
+  intro q edge
+  cases edge with
+  | branch =>
+    split
+    · exact InRange.drop fun _ _ => InRange.ret
+    · refine InRange.step (by trivial) ?_
+      intro _ edge
+      cases edge with
+      | arm _ pick | project _ pick => cases pick
+
+/-- A trap other than exhaustion excludes both results at every budget.
+The module is a variable here, so no step of this argument evaluates a
+lowered image. -/
+private theorem trap_excludes {m : SinterModule} {n : Nat} {c : UInt32} {r : Run}
+    (bad : Allocator.observe (evalModule n m r.args r.initial.views) = .trap c r.initial.views)
+    (code : c ≠ 10) : ¬ r.exec m := by
+  intro exec
+  unfold Run.exec at exec
+  cases e : evalModule n m r.args r.initial.views with
+  | none => rw [e] at bad; contradiction
+  | some o =>
+    rw [e,same_outcome e exec] at bad
+    cases result : r.result <;> rw [result] at bad <;>
+      simp only [Result.outcome,Allocator.observe,reduceCtorEq,
+        Allocator.Result.trap.injEq] at bad
+    exact code bad.1.symm
+
+private theorem guard_valid : checkModuleWf (image boundGuard) = true := by
+  rw [image,linked_wf_suffix]; witness_refl
+
+private theorem guard_trap (vs : Arenas) :
+    Allocator.observe (evalModule 24 (image boundGuard) [] vs) = .trap 96 vs := by
+  rw [evalModule_eq_indexed]; witness_refl
+
+/-- The validated image takes the missing-case trap. Determinism rules
+out a different result at any other fuel, on every initial memory. -/
+theorem tooth_bound_guard :
+    PureWf boundGuard ∧ TableFits (perceusCompileModule boundGuard) ∧
+    TaggedSteps (perceusCompileModule boundGuard) [] ∧
+    evalRcModule 16 (perceusCompileModule boundGuard) [] = .ok (.scalar 42,{}) ∧
+    checkModuleWf (image boundGuard) = true ∧
+    (∀ vs, Allocator.observe (evalModule 24 (image boundGuard) [] vs) = .trap 96 vs) ∧
+    ∀ r : Run, r.args = [] → ¬r.exec (image boundGuard) :=
+  ⟨single_wf rfl rfl,TableFits.of_wf guard_valid,guard_range,rfl,guard_valid,guard_trap,
+    fun _ args => trap_excludes (n := 24) (by rw [args]; exact guard_trap _) (by decide)⟩
+
+/-- Even adding successful validation to the dynamic field would not
+exclude the let-bound guard. -/
+theorem lower_obstruction :
+    ¬ (∀ {p xs v h k args w}, PureWf p → TableFits (perceusCompileModule p) →
+      TaggedSteps (perceusCompileModule p) xs →
+      evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
+      checkModuleWf (image p) = true →
+      ∃ r : Run, r.args = args ∧ r.initial = w ∧ r.exec (image p)) := by
+  intro lower
+  obtain ⟨wf,fit,range,run,check,_,bad⟩ := tooth_bound_guard
+  obtain ⟨ok,limit⟩ := HeapSim.Boundary.ready_ok
+  obtain ⟨r,args,_,exec⟩ := lower wf fit range run (packed_nil ok limit) check
+  exact bad r args exec
+
+theorem not_lowering : ¬ AnfToSsaLoweringSound :=
+  fun sound => wf_obstruction sound.wf
+
+/-- A returned literal has no primitive on its path, so the range
+premise holds at any width. The run is safe and its word is odd, which
+no decoding world can read as a box of the full-width source value. -/
+theorem tooth_wide_literal :
+    let x : UInt64 := 0x8000000000000000
+    let r := Literal.output x HeapSim.Boundary.ready
+    PureWf (Literal.source x) ∧ TableFits (perceusCompileModule (Literal.source x)) ∧
+    TaggedSteps (perceusCompileModule (Literal.source x)) [] ∧
+    evalRcModule 1 (perceusCompileModule (Literal.source x)) [] = .ok (.scalar x,{}) ∧
+    PackedArgs [] r.args r.initial ∧ r.exec (Literal.code x) ∧ r.safe (Literal.code x) ∧
+    ¬ r.decoded (.scalar x) {} := by
+  dsimp only
+  obtain ⟨wf,fit,range,run,_⟩ := Literal.valid 0x8000000000000000
+  obtain ⟨ok,limit⟩ := HeapSim.Boundary.ready_ok
+  have packed := packed_nil ok limit
+  have safe := Literal.safe 0x8000000000000000 ok
+  refine ⟨wf,fit,range,run,packed,Run.exec_of_safe safe,safe,?_⟩
+  intro dec
+  exact absurd ((Literal.decoded_iff _ packed).mp dec) (by decide)
+
+theorem heap_obstruction :
+    ¬ (∀ {p xs v h k} (r : Run), PureWf p → TableFits (perceusCompileModule p) →
+      TaggedSteps (perceusCompileModule p) xs →
+      evalRcModule k (perceusCompileModule p) xs = .ok (v,h) →
+      PackedArgs xs r.args r.initial → r.exec (image p) → r.decoded v h) := by
+  intro heap
+  obtain ⟨wf,fit,range,run,packed,exec,_,bad⟩ := tooth_wide_literal
+  exact bad (heap _ wf fit range run packed exec)
+
+theorem not_heap : ¬ AllocatorRuntimeHeapSound :=
+  fun sound => heap_obstruction fun r wf fit range run packed exec =>
+    (sound.heap r wf fit range run packed exec).2
+
+end Boundary
+end Sinter.Assurance.Lowering

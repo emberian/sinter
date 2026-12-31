@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.StageObligations
+import Sinter.Assurance.LoweringDischarge
 import Sinter.Cert.UpfrontElfSound
 import Sinter.Cert.UpfrontMachOSound
 
@@ -7,6 +7,30 @@ set_option autoImplicit false
 namespace Sinter.Assurance
 open Sinter.Ir Sinter.Frontend Sinter.Perceus Sinter.Cert Sinter.Object Sinter.Backend
 open Elf64Exe DebugSym NativePorts
+
+/-- Factor the two universal contracts through one safe trace per RC
+evaluation. Static validation remains mandatory even for unused code. -/
+theorem lowering_and_heap_iff :
+    AnfToSsaLoweringSound ∧ AllocatorRuntimeHeapSound ↔
+    (∀ p, PureWf p → TableFits (perceusCompileModule p) →
+      checkModuleWf (linked (perceusCompileModule p)) = true) ∧
+    (∀ {p xs v h k args w}, PureWf p → TableFits (perceusCompileModule p) →
+      Lowering.TaggedSteps (perceusCompileModule p) xs →
+      RcSound.evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
+      ∃ r : Run, r.args = args ∧ r.initial = w ∧
+        r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h) := by
+  constructor
+  · rintro ⟨lower,heap⟩
+    refine ⟨lower.wf,?_⟩
+    intro p xs v h k args w wf fits range run packed
+    obtain ⟨r,a,b,exec⟩ := lower.lower wf fits range run packed
+    exact ⟨r,a,b,heap.heap r wf fits range run (by rwa [a,b]) exec⟩
+  · rintro ⟨check,simulate⟩
+    refine ⟨⟨check,?_⟩,⟨?_⟩⟩
+    · intro p xs v h k args w wf fits range run packed
+      exact (Run.physical_iff.mp (simulate wf fits range run packed)).1
+    · intro p xs v h k r wf fits range run packed exec
+      exact (Run.physical_iff.mp (simulate wf fits range run packed)).2 r rfl rfl exec
 
 theorem middle_equivalence (start : Nat) (m : SinterModule) :
     Equivalence m (checkedMiddleEndFrom start m) :=
