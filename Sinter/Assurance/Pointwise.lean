@@ -15,7 +15,7 @@ def Erasure.EventsWith (R : ReplyRelation) (env : KEnv) (entry : KName) (p rc : 
       ∃ v, R p.funcs e.reply v ∧ ∃ fuel, evalPureModule fuel p xs = some v
 
 abbrev Erasure.Realized := Erasure.EventsWith Represents
-abbrev Erasure.ReturnsEvents := Erasure.EventsWith Returned
+abbrev Erasure.ReturnsEvents := Erasure.EventsWith ReturnedValue
 
 theorem Erasure.Realized.returns {env entry p rc} (h : Realized env entry p rc) :
     ReturnsEvents env entry p rc := by

@@ -13,8 +13,8 @@ open Frontend Perceus CicErasureSim
 
 /-- A client may project a functional field and invoke it repeatedly.
 Each step uses the exact worker table that produced the enclosing record. -/
-theorem Returned.project_calls {ds : Table} {tag np} {i : Nat} {fs w f xs v}
-    (rep : Returned ds (.core (.indCtor tag np fs)) w) (pos : fs[i]? = some f)
+theorem ReturnedValue.project_calls {ds : Table} {tag np} {i : Nat} {fs w f xs v}
+    (rep : ReturnedValue ds (.core (.indCtor tag np fs)) w) (pos : fs[i]? = some f)
     (live : Observed.Live ds f xs v) :
     ∃ g r, evalPureRhs 1 ds [(0,w)] (.projField 0 i) = some g ∧
       Observed.Calls ds g xs r ∧ Observed ds v r := by

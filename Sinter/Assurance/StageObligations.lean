@@ -64,9 +64,9 @@ end
 
 /-- Production closures may differ in layout when they agree on calls,
 fields and values. Incoming functions retain the reference convention. -/
-inductive Returned (ds : List AnfFunDecl) : BoundaryValue → PureVal → Prop where
-  | value {a b} : Represents ds a b → Returned ds a b
-  | core {a b} : Observed ds a b → Returned ds (.core a) b
+inductive ReturnedValue (ds : List AnfFunDecl) : BoundaryValue → PureVal → Prop where
+  | value {a b} : Represents ds a b → ReturnedValue ds a b
+  | core {a b} : Observed ds a b → ReturnedValue ds (.core a) b
 
 /-- Range of each input and result of the scalar signed runtime operation. -/
 def Erasure.Fits (i : Int) := -(2^61) ≤ i ∧ i < 2^61
@@ -452,7 +452,7 @@ structure FrontendCicErasureSound : Prop where
     compileKernelToAnf env entry = .ok (p,rc) →
     PureScope p ∧ rc = perceusCompileModule p ∧
       ∀ e xs, CicSemantics env entry e → Arguments p.funcs e.args xs →
-        ∃ v, Returned p.funcs e.reply v ∧ ∃ fuel, evalPureModule fuel p xs = some v
+        ∃ v, ReturnedValue p.funcs e.reply v ∧ ∃ fuel, evalPureModule fuel p xs = some v
 
 structure Owned (rc : AnfModule) (xs : List PureVal) (v : PureVal)
     (r : RcVal) (h : RcHeap) : Prop where

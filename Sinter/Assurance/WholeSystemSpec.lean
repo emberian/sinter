@@ -327,7 +327,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
     (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values)
     (placed : ∀ c ∈ calls, c.placed b) :
     Installation (optimized rc) b fmt ∧
-      ∃ runs, Replay (DeliveredWith Returned p rc b) calls runs := by
+      ∃ runs, Replay (DeliveredWith ReturnedValue p rc b) calls runs := by
   have entryProof := front.erase cone (Source.compiled read compile)
   obtain ⟨wf,runs,trace⟩ := Erasure.Realized.execute entryProof rcSafe lower heap abi capacity
     calls valid ranges
