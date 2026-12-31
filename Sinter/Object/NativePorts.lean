@@ -133,6 +133,36 @@ def js := jcc 8
 def jle := jcc 14
 
 def syscall := Encoding.two 0x0f 0x05
+
+/- Linux x86-64 kernel ABI. Arguments in rdi/rsi/rdx/r10/r8/r9, raw result
+in rax, clobbering rcx and r11. Keep these independent of the synchronous
+process selector table so a reactor needs neither its frame nor its heap. -/
+namespace Linux
+
+def invoke (nr : UInt64) := encMov64ri rax nr ++ syscall
+def read := invoke 0
+def write := invoke 1
+def close := invoke 3
+def connect := invoke 42
+def getsockopt := invoke 55
+def epollCreate := encMov64ri rdi 0x80000 ++ invoke 291
+def epollCtl := invoke 233
+
+/-- Wait with the thread's current signal mask. The fourth argument is
+the timeout in milliseconds. A kernel sigset occupies eight bytes. -/
+def epollPwait := encMov64ri r8 0 ++ encMov64ri r9 8 ++ invoke 281
+
+-- NONBLOCK | CLOEXEC. A new timer starts disarmed on CLOCK_MONOTONIC.
+def fdFlags : UInt64 := 0x80800
+def timerfdCreate := encMov64ri rdi 1 ++ encMov64ri rsi fdFlags ++ invoke 283
+def timerfdSettime := invoke 286
+def eventfd := encMov64ri rsi fdFlags ++ invoke 290
+def pipe2 := encMov64ri rsi fdFlags ++ invoke 293
+def socket := encGrp1Imm true 1 rsi fdFlags.toNat ++ invoke 41
+def accept4 := encMov64ri r10 fdFlags ++ invoke 288
+
+end Linux
+
 def copyBytes := Encoding.two 0xf3 0xa4
 def scanByte := Encoding.two 0xf2 0xae
 def addR := encBinRr true 0x01
