@@ -75,23 +75,28 @@ private theorem clears {s : Placement.Span} (above : 0x300000 ≤ s.start)
   | 1 => change work.basePtr.toNat + work.bytes.size ≤ _; decide +kernel
   | i+2 => omega
 
+private theorem fixed {origin text : Nat} {img code : ByteArray} {sp : BitVec 64} {incoming : Nat}
+    (file : img.size ≤ 2^30) (body : code.size ≤ 2^30)
+    (base : 0x300000 ≤ origin ∧ origin ≤ 2^32)
+    (pc : 0x300000 ≤ text ∧ text ≤ 2^32 + 4096)
+    (stack : 0x300000000 ≤ sp.toNat ∧ sp.toNat ≤ 0x300000008) (one : incoming ≤ 1) :
+    Placement.layout origin text img code world.views 4096 incoming 0x200000000 sp := by
+  refine ⟨by omega,⟨?_,?_,?_,?_,?_,?_,?_,?_,?_⟩⟩
+  all_goals try apply clears
+  all_goals try right; right; left
+  all_goals try simp only [show world.views.size = 2 from rfl,
+    show (0x200000000 : BitVec 64).toNat = 8589934592 from rfl]
+  all_goals omega
+
+theorem x64_placement {img code : ByteArray} (file : img.size ≤ 2^30) (body : code.size ≤ 2^30)
+    (x : UInt64) : Placement.x64 Elf64Exe.base img code [x] world.views 4096 0x200000000 0x300000008 :=
+  ⟨by decide,fixed file body (by decide) (by decide) (by decide) (Nat.le_refl _)⟩
+
 theorem ready {b : Images} (size : fits b) (n : Fin (2^62)) : (call n).ready b := by
   obtain ⟨elf,x,mach,a⟩ := size
-  refine ⟨⟨0x200000000,0x300000008,?_,by decide +kernel⟩,0x200000000,0x300000000,?_⟩
-  all_goals
-    refine ⟨by decide,by change 4096 ≤ _; decide,⟨?_,?_,?_,?_,?_,?_,?_,?_,?_⟩⟩
-    all_goals try simp only [show (call n).world.views = world.views from rfl,
-      show (call n).xStackBytes = 4096 from rfl,show (call n).aStackBytes = 4096 from rfl,
-      show (call n).words.length = 1 from rfl,show world.views.size = 2 from rfl,
-      show (0x200000000 : BitVec 64).toNat = 8589934592 from rfl,
-      show (0x300000008 : BitVec 64).toNat = 12884901896 from rfl,
-      show (0x300000000 : BitVec 64).toNat = 12884901888 from rfl]
-    all_goals try apply clears
-    all_goals first | decide +kernel | skip
-    all_goals try right; right; left
-    all_goals try simp only [xBase,aBase,Elf64Exe.base,Elf64Exe.codeOff,
-      NativePorts.Darwin.base,NativePorts.Darwin.codeOff,NativePorts.Darwin.userOff]
-    all_goals first | decide +kernel | omega
+  refine ⟨⟨0x200000000,0x300000008,x64_placement elf x _,by decide +kernel⟩,
+    0x200000000,0x300000000,by decide,?_⟩
+  exact fixed mach a (by decide) (by decide) (by decide) (by change 0 ≤ 1; decide)
 
 theorem trace {b : Images} {fmt : ElfFormat}
     (built : Built (optimized (rc metaData)) b fmt)
