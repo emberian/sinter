@@ -64,6 +64,7 @@ end
 def decl (p : Plan) (base f : Nat) (copy : Bool) (d : AnfFunDecl) : AnfFunDecl :=
   let r := p.rule f copy
   {d with name := if copy then d.name ++ "$cpr" else d.name
+          origin := if copy then d.origin.map (·.child "cpr" 0) else d.origin
           params := d.params.map fun (x,m) => (x,r.mode x m)
           nextFreshId := max d.nextFreshId r.next
           body := edit p base r d.body

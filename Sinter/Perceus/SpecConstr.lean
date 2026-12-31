@@ -965,7 +965,13 @@ def seed (ds : Table) (k : Key) : Option Seed := do
   if ready [] xs k.2 then
     let body ← lower {limit := ds.length} budget (scope [] xs k.2) d.body
     let ys := names k.2
+    -- Normalize fresh pattern variables by position.
+    let key := hash (k.2.map fun
+      | .pass _ => (0,0,0)
+      | .lit u => (1,u,0)
+      | .box t fs => (2,t.toUInt64,fs.length))
     let worker := { d with name := "$sc_" ++ d.name
+                           origin := d.origin.map (·.specialize "sc" key)
                            params := ys.map (·,.owned)
                            body
                            nextFreshId := d.nextFreshId + ys.length }

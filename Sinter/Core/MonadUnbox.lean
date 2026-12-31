@@ -247,6 +247,7 @@ private def complete (ds : Array AnfFunDecl) (st : Build) (done : Array AnfFunDe
       {st with next := slot + 1}
     let worker := {d with
       name := d.name ++ "$ref" ++ toString i
+      origin := d.origin.map (·.child "ref" i)
       params := d.params.set i (slot,.owned)
       signature := {d.signature with result := .scannedPtr 0}
       body, nextFreshId := next.next}

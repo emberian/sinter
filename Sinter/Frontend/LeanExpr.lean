@@ -482,7 +482,12 @@ structure EraseUnits where
   missed : Nat := 0
   remaining : Nat := 0
 
+deriving instance Hashable for KLevel
+deriving instance Hashable for KLit
+deriving instance Hashable for KExpr
+
 structure EraseSt where
+  lifts : LiftCursor := {}
   arrays : ArrayPolicy := {}
   needsRuntime : Bool := false
   env        : CompileEnv
@@ -540,8 +545,8 @@ instance : Monad EraseM where
   pure a := ⟨fun s => .ok (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
-      (f a).run ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩
+    | .ok (a, ⟨lifts, arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
+      (f a).run ⟨lifts, arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩
     | .error err => .error err⟩
 
 instance : MonadStateOf EraseSt EraseM where
@@ -549,8 +554,8 @@ instance : MonadStateOf EraseSt EraseM where
   set s' := ⟨fun _ => .ok ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
-      .ok (a, ⟨arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩)⟩
+    | (a, ⟨lifts, arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩) =>
+      .ok (a, ⟨lifts, arrays, rt, env, cm, ft, of, nv, ns, loops, ly, wideNames, ap, ops, used, world, process, active, byName, prior, bounds, ranges, units⟩)⟩
 
 instance : MonadExceptOf EraseError EraseM where
   throw err := ⟨fun _ => .error err⟩
@@ -620,6 +625,13 @@ def freshVar : EraseM AnfVar := do
   let s ← get
   set { s with nextVar := s.nextVar + 1 }
   return s.nextVar
+
+-- Reserve in the enclosing body before lowering a lift. On return,
+-- restore the advanced parent cursor before running the continuation.
+private def reserveLift (kind : String) : EraseM (Option WorkerOrigin) := do
+  let (origin,lifts) := (← get).lifts.reserve kind
+  modify fun s => {s with lifts}
+  return origin
 
 def freshSynthId : EraseM Nat := do
   let s ← get
@@ -4233,11 +4245,13 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       let capParams ← captures.mapM fun _ => freshVar
       let param := bindVar env (← freshVar) domTy
       let fIdx := (← get).outFuncs.size
+      let (origin,outer) := (← get).lifts.reserve "lam"
       let placeholder : AnfFunDecl := {
         name := s!"_lam_{sid}"
+        origin
         params := (capParams ++ [param.var]).map (·, .owned)
         body := .ret (.scalar 0) }
-      modify fun s => { s with outFuncs := s.outFuncs.push placeholder }
+      modify fun s => { s with lifts := {parent := origin}, outFuncs := s.outFuncs.push placeholder }
       let result := (typeOf? env locals fvars expr).map fun t =>
         match inferRepTy env t with
         | .arrow _ cod => cod
@@ -4257,6 +4271,7 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       let layout ← swapLayout saved
       let nextFresh := (← get).nextVar + 16
       modify fun s => { s with
+        lifts := outer
         outFuncs := s.outFuncs.set! fIdx { placeholder with signature := layout, body := lamBody, nextFreshId := nextFresh } }
       storeArgs slots (captures.map fun x => .var x.var) fun capAtoms =>
         bindRhs (.mkPap fIdx (capParams.length + 1) capAtoms) k
@@ -4679,7 +4694,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let layout ← swapLayout saved
           let id := (← get).outFuncs.size
           let fn : AnfFunDecl := {
-            name := s!"_beq_{id}", params := [(x,.owned),(y,.owned)], signature := layout
+            name := s!"_beq_{id}", origin := ← reserveLift "beq", params := [(x,.owned),(y,.owned)], signature := layout
             body, nextFreshId := (← get).nextVar + 16 }
           modify fun st => { st with outFuncs := st.outFuncs.push fn }
           return ← bindRhs (.mkPap id 2 []) fun f => bindRhs (.ctorBox 0 [f]) k
@@ -5146,7 +5161,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               bindConstructor cv xs (fun a => pure (.ret a))
           let layout ← swapLayout saved
           let idx := (← get).outFuncs.size
-          let decl : AnfFunDecl := { name := s!"_ctor_{sid}", signature := layout, params := params.map (·, .owned),
+          let decl : AnfFunDecl := { name := s!"_ctor_{sid}", origin := ← reserveLift "ctor", signature := layout, params := params.map (·, .owned),
                                      body, nextFreshId := (← get).nextVar + 16 }
           modify fun s => { s with outFuncs := s.outFuncs.push decl }
           -- The dispatcher adapts captures to the typed worker parameters.
@@ -5291,8 +5306,10 @@ def lowerFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr
     let x := bindVar env xVar αTy
     let indices := if natBase.isSome then [callArgs.head!] else [callArgs.head!, .sort .zero]
     let result := resultType env (betaApps mot indices) callArgs.tail
+    let (origin,outer) := (← get).lifts.reserve stem
     let placeholder : AnfFunDecl := {
       name := s!"{stem}_{sid}"
+      origin
       params := allParamVars.map (·, .owned)
       signature := signatureFor (capBindings ++ fvarBindings ++ [x] ++ extras) (storageRep env result)
       body := .ret (.scalar 0) }
@@ -5307,7 +5324,7 @@ def lowerFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr
       anfIdx    := fixFnIdx
       eraseMask := List.replicate allParamVars.length false
       compArity := allParamVars.length }
-    modify fun s => { s.register fixEntry with outFuncs := s.outFuncs.push placeholder }
+    modify fun s => { s.register fixEntry with lifts := {parent := origin}, outFuncs := s.outFuncs.push placeholder }
     let liftedLocals := buildLiftedLocals allLocalCaps rawCaps capVars
     let fixFVars :=
       (capNms.zip capBindings) ++ (fvarCapNms.zip fvarBindings) ++ [(xNm, x)] ++ (extraNms.zip extras)
@@ -5330,6 +5347,7 @@ def lowerFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr
     let layout ← swapLayout saved
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
+      lifts := outer
       outFuncs := s.outFuncs.set! fixFnIdx { placeholder with signature := layout, body := optAnfBody, nextFreshId := nextFresh } }
     lowerExprListCps fuel' locals fvars callArgs fun callAtoms => do
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v.var) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v.var)
@@ -5486,8 +5504,10 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
     let capBindings := renameBindings (rawCaps.map Prod.snd) capVars
     let fvarBindings := renameBindings (fvarCaps.map Prod.snd) fvarCapVars
     let extras := bindingsFor env locals fvars extraVars extraArgs
+    let (origin,outer) := (← get).lifts.reserve "rec"
     let placeholder : AnfFunDecl := {
       name := s!"_rec_{rv.name}_{sid}"
+      origin
       params := allParams.map (·, .owned)
       signature := signatureFor (capBindings ++ fvarBindings ++ extras) resultRep
       body := .ret (.scalar 0) }
@@ -5495,7 +5515,7 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
     let helperEntry : CompiledFnEntry := {
       constName := helperNm, anfIdx := recFnIdx,
       eraseMask := List.replicate allParams.length false, compArity := allParams.length }
-    modify fun s => { s.register helperEntry with outFuncs := s.outFuncs.push placeholder }
+    modify fun s => { s.register helperEntry with lifts := {parent := origin}, outFuncs := s.outFuncs.push placeholder }
     let liftedLocals := buildLiftedLocals allLocalCaps rawCaps capVars
     let extraNms := (List.range extraVars.length).map fun i => KName.mkSimple s!"_re_{sid}_{i}"
     let fvarCapNms := fvarCaps.map Prod.fst
@@ -5516,6 +5536,7 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
     let layout ← swapLayout saved
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
+      lifts := outer
       outFuncs := s.outFuncs.set! recFnIdx {
         placeholder with signature := layout, body := promoteSelfTailCall recFnIdx (Assurance.switchRule majVar alts).code, nextFreshId := nextFresh } }
     lowerExprListCps fuel' locals fvars (majorArg :: extraArgs) fun callAtoms => do
@@ -5529,6 +5550,13 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
     observeFuel fuel'
     if let some existing := ← lookupCompiledFn? nm staticArgs then
       return existing.anfIdx
+    -- Capture the resolved kernel declaration and ordered, closed
+    -- specialization arguments before lifting any part of its body.
+    let origin : WorkerOrigin := {
+      decl := nm
+      -- Binder annotations can contain fresh elaborator names.
+      specialization := if staticArgs.isEmpty then 0
+        else hash (staticArgs.map fun (i,v) => (i,alphaType v))}
     let startVar := (← get).nextVar
     let request := specKey? (← get) nm staticArgs fuel'
     if let some key := request then
@@ -5557,7 +5585,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
           let layout ← swapLayout saved
           let idx := (← get).outFuncs.size
           let decl : AnfFunDecl := {
-            name := nm.toString, params := params.map (·,.owned), signature := layout,
+            name := nm.toString, origin := some origin, params := params.map (·,.owned), signature := layout,
             body, nextFreshId := (← get).nextVar + 16 }
           let entry : CompiledFnEntry := {
             constName := nm, anfIdx := idx, eraseMask := List.replicate ar false,
@@ -5580,7 +5608,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       let fIdx := (← get).outFuncs.size
       let mask := paramErasureMask (← get).env ty
       let decl : AnfFunDecl := {
-        name := nm.toString, params := pVars.map (·, .owned), signature := layout, body, nextFreshId := (← get).nextVar + 16 }
+        name := nm.toString, origin := some origin, params := pVars.map (·, .owned), signature := layout, body, nextFreshId := (← get).nextVar + 16 }
       let entry : CompiledFnEntry := {
         constName := nm, anfIdx := fIdx, eraseMask := mask.take (mask.length), compArity := ar, declTy := ty }
       modify fun s => { s.register entry with outFuncs := s.outFuncs.push decl }
@@ -5600,6 +5628,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
     let fIdx := (← get).outFuncs.size
     let placeholder : AnfFunDecl := {
       name := nm.toString
+      origin := some origin
       params := compParamVars.map (·, .owned)
       signature := signatureFor params result
       body := .ret (.scalar 0) }
@@ -5617,7 +5646,10 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
         units := {s.units with pending := some pending}}
       return fIdx
     let active := (← get).active
-    modify fun s => { s.register entry with active := nm :: active, outFuncs := s.outFuncs.push placeholder }
+    let outer := (← get).lifts
+    modify fun s => { s.register entry with
+      active := nm :: active
+      lifts := {parent := some origin}, outFuncs := s.outFuncs.push placeholder }
     let saved ← swapLayout placeholder.layout
     -- A partially applied formatter reaches the worker via a closure,
     -- without visiting the saturated application rule.
@@ -5653,13 +5685,15 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       if let some body := suffixWorker? fIdx worker st.nextVar candidates anfBody then
         let suffix ← freshVar
         let d := { placeholder with
-          name := nm.toString ++ "._suffix", signature := layout, body,
+          name := nm.toString ++ "._suffix", origin := some (origin.child "suffix" 0),
+          signature := layout, body,
           params := placeholder.params ++ [(suffix,.owned)], nextFreshId := suffix + 17 }
         modify fun s => { s with outFuncs := s.outFuncs.push d }
         anfBody := .tailCall worker (compParamVars.map AnfAtom.var ++ [.scalar 0])
     let nextFresh := (← get).nextVar + 16
     modify fun s => { s with
       active
+      lifts := outer
       outFuncs := s.outFuncs.set! fIdx { placeholder with signature := layout, body := anfBody, nextFreshId := nextFresh } }
     return ← commitWorker request startVar fIdx
 end
@@ -5688,7 +5722,10 @@ def forceWorker (fuel i : Nat) : EraseM Unit := do
   let some pending := (← get).units.pending | throw .fuelExhausted
   let some w := pending[i]? | return
   let some d := (← get).outFuncs[i]? | throw .fuelExhausted
-  modify fun s => {s with active := [w.name], units := {s.units with pending := some (pending.erase i)}}
+  let outer := (← get).lifts
+  modify fun s => {s with
+    active := [w.name], lifts := {parent := d.origin}
+    units := {s.units with pending := some (pending.erase i)}}
   let saved ← swapLayout d.layout
   let body ← if let some (op,args) := correction? (← get).env w.body then
       lowerExprListCps fuel w.binds.reverse [] args fun atoms =>
@@ -5699,7 +5736,7 @@ def forceWorker (fuel i : Nat) : EraseM Unit := do
   unless LowerM.CallABI.ofDecl ready == LowerM.CallABI.ofDecl d do
     throw (.invalidDirective w.name "changed suspended call signature")
   modify fun s => {s with
-    active := [], outFuncs := s.outFuncs.set! i {ready with nextFreshId := s.nextVar + 16}}
+    active := [], lifts := outer, outFuncs := s.outFuncs.set! i {ready with nextFreshId := s.nextVar + 16}}
 
 end EraseM
 
@@ -5905,7 +5942,7 @@ where
     identical projection of a reference still transfers ownership. -/
 theorem tooth_raw_projection :
     let read := fun (raw : List AnfVar) => AnfFunDecl.mk "field" [(0,.owned)]
-      (.letVal 1 (.projField 0 0) (.ret (.var 1))) 2 (.reads raw)
+      (.letVal 1 (.projField 0 0) (.ret (.var 1))) 2 (.reads raw) none
     let modes := (inferBorrowsModule ⟨[read [1], read []], 0⟩).funcs.map (·.params)
     modes = [[(0,.borrowed)], [(0,.owned)]] := by decide +kernel
 

@@ -1720,6 +1720,34 @@ structure Worker (ds : Table) (abi : Bool) (d : AnfFunDecl) (w : Key) where
     Rel i (E src (PureEnv.bindMany [] (d.params.map Prod.fst) (w.actual vs)) [] d.body)
       (E os (PureEnv.bindMany [] ((out idx).params.map Prod.fst) vs) [] (out idx).body)
 
+-- Symbols refer to residual arguments by position. A closure in a
+-- specialization pattern refers to its source, never to a module slot.
+mutual
+private def symKey (ds : Table) : Sym → Option UInt64
+  | .ref i => some (mixHash 1 (hash i))
+  | .lit n => some (mixHash 2 n)
+  | .box t xs => do return mixHash (mixHash 3 (hash t)) (← patternKey ds xs)
+  | .pap f a xs => do
+    let o ← (← ds[f]?).origin
+    return mixHash (mixHash 4 (hash (o,a))) (← patternKey ds xs)
+
+private def patternKey (ds : Table) : List Sym → Option UInt64
+  | [] => some 0
+  | x :: xs => do return mixHash (← symKey ds x) (← patternKey ds xs)
+end
+
+private def workerOrigin (ds : Table) (d : AnfFunDecl) (w : Key) : Option WorkerOrigin := do
+  let o ← d.origin
+  if w = plain w.fn w.arity then return o
+  return o.specialize "spec" (mixHash (hash w.arity) (← patternKey ds w.pattern))
+
+/-- A closure and its enclosing worker may both move. The callback's
+    source identity and the order of its captures are unchanged. -/
+theorem workerOrigin_reindex (d callback other : AnfFunDecl) :
+    workerOrigin [callback,d] d ⟨1,[.pap 0 2 [.ref 0]],1⟩ =
+    workerOrigin [other,callback,d] d ⟨2,[.pap 1 2 [.ref 0]],1⟩ := by
+  rfl
+
 def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
     (choose : Key → Bool := fun _ => false) : Option (Worker ds abi d w) := do
   guard (d.signature.returns.isNone && w.arity ≤ 255)
@@ -1747,6 +1775,7 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
       pure shared
     let out := fun idx => {d with
       name := if w = plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (idx w)
+      origin := workerOrigin ds d w
       body := a.out idx
       params := formals w
       nextFreshId := a.state.next

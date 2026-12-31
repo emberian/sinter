@@ -1029,7 +1029,7 @@ theorem mutual_absence :
     join, recursive accumulation saturates and an open lookup stays open. -/
 set_option maxRecDepth 8192 in
 theorem tooth_rare :
-    let f := fun e => AnfFunDecl.mk "test" [(0,.owned)] e 4 {}
+    let f := fun e => AnfFunDecl.mk "test" [(0,.owned)] e 4 {} none
     let cold := f (.cases 7 [.mk 23 true [] (.ret (.var 0))] (some (.ret (.scalar 1))))
     let twice := f (.letVal 2 (.directCall 0 [.var 0]) (.tailCall 0 [.var 0]))
     let loop := f (.ifScalar (.var 0) (.tailCall 2 [.var 0]) (.ret (.scalar 5)))

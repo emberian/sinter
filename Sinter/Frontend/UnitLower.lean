@@ -84,13 +84,14 @@ private def sameDefault : Nat → (a b : Option AnfExp) → Same a b
 end
 
 def sameDecl : (a b : AnfFunDecl) → Same a b
-  | ⟨x,ps,b,i,l⟩, ⟨y,qs,c,j,m⟩ => do
+  | ⟨x,ps,b,i,l,o⟩, ⟨y,qs,c,j,m,p⟩ => do
     let ⟨h⟩ ← same x y
     let ⟨k⟩ ← same ps qs
     let ⟨e⟩ ← same i j
     let ⟨f⟩ ← same l m
+    let ⟨u⟩ ← same o p
     let ⟨g⟩ ← sameExp 65536 b c
-    return ⟨by cases h; cases k; cases e; cases f; cases g; rfl⟩
+    return ⟨by cases h; cases k; cases e; cases f; cases u; cases g; rfl⟩
 
 structure Saved {C V : Type} (run : CallTable → C → AnfFunDecl → V) where
   input : AnfFunDecl

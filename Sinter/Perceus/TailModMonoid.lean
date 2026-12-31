@@ -149,6 +149,7 @@ end
 def lowered (c : Plan) (d : AnfFunDecl) (w : Bool) : AnfFunDecl :=
   let l := d.signature
   { name := if w then d.name ++ "_acc" else d.name
+    origin := if w then d.origin.map (·.child "acc" 0) else d.origin
     params := if w then (c.acc,.owned) :: d.params else d.params
     body := rewrite c w d.body
     nextFreshId := c.temp+1

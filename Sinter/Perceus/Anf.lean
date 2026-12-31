@@ -8,6 +8,7 @@ import Sinter.Ir.Sem
 import Sinter.Ir.WfFast
 import Sinter.Perceus.ByteLayout
 import Sinter.Perceus.ReturnABI
+import Sinter.Perceus.WorkerOrigin
 import Sinter.Runtime.FlightLayout
 
 /-!
@@ -451,6 +452,7 @@ structure AnfFunDecl where
   body        : AnfExp
   nextFreshId : Nat := 1000
   signature   : FieldLayout := {}
+  origin      : Option WorkerOrigin := none
   deriving Repr, Inhabited
 
 mutual

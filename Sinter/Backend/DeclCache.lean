@@ -36,17 +36,6 @@ private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 private def compilerTag (arm : Bool) :=
   if arm then "sinter-4.37.1-abi16" else "sinter-4.37.1-abi15"
 
-deriving instance Hashable for KLevel
-deriving instance Hashable for KLit
-deriving instance Hashable for KExpr
-
-/-- The source-level route precedes optimization. Several concrete
-instantiations of a declaration can occupy different entry slots. -/
-private def sourceId (cone : DeclConeHash) (name : String) (pattern : UInt64)
-    (ordinal : Nat) (arm heap : Bool) : DeclConeHash :=
-  let mode := mixHash (hash (compilerTag arm)) (hash (arm,heap))
-  (mixHash cone.1 (mixHash mode (hash name)),mixHash cone.2 (mixHash pattern ordinal.toUInt64))
-
 private def putKey (b : CodeBuf) (id : DeclConeHash) :=
   (b.pushU64LE id.1).pushU64LE id.2
 
@@ -101,10 +90,32 @@ def Summary.bytes (s : Summary) : ByteArray := Id.run do
     interface by argument position, so unrelated new binders cannot
     invalidate machine code with the same exact SSA signature. -/
 private def Summary.abi (s : Summary) : ByteArray := Id.run do
-  let mut b := word (putResult (CodeBuf.empty 32) s.layout) s.params.length
+  -- The optional boxing adapter has already been lowered to a call.
+  -- Its presence is ABI data, its table position belongs to this image.
+  let returns := s.layout.returns.map fun r => {r with boxedEntry := r.boxedEntry.map fun _ => 0}
+  let mut b := word (putResult (CodeBuf.empty 32) {s.layout with returns}) s.params.length
   for (v,mode) in s.params do
     b := putRep (b.push8 (mode == .owned).toUInt8) (s.layout.rep v)
   return b.bytes
+
+-- Distinguish string components containing dots from nested names and
+-- numeric components. Only a resolved declaration may authorize a row.
+private def putName (b : CodeBuf) : KName → CodeBuf
+  | .anonymous => b.push8 0
+  | .num p n => blob ((putName b p).push8 1) (toString n).toUTF8
+  | .str p s => blob ((putName b p).push8 2) s.toUTF8
+
+private def immutable (units : LibraryUnits) (o : WorkerOrigin) :=
+  units.names.contains o.decl
+
+/-- The same encoding identifies a procedure and each symbolic callee.
+Unattributed helpers can be callees but never enter the native bank. -/
+private def workerRef (d : AnfFunDecl) (residual := false) : ByteArray := Id.run do
+  let some o := d.origin | return (ByteArray.empty.push 0) ++ d.name.toUTF8
+  let mut b := putName ((CodeBuf.empty 64).push8 (if residual then 2 else 1)) o.decl
+  b := word b o.path.length
+  for (kind,index) in o.path do b := word (blob b kind.toUTF8) index
+  return if residual then b.bytes else (b.pushU64LE o.specialization).bytes
 
 /-- Only call ordinals are abstracted. Closure tags, literals, spill
     types, extension words and every non-call operand stay in the key. -/
@@ -115,9 +126,10 @@ private structure UnitKey where
   summary : Summary
 
 private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : List SinterSlot)
-    (heap arm : Bool) (imports : Option (Nat × Array AnfFunDecl) := none) : Option UnitKey := do
+    (heap arm : Bool) (imports : Option (Nat × Array AnfFunDecl) := none)
+    (origin : Option ByteArray := none) (residual := false) : Option UnitKey := do
   let mut b := blob (CodeBuf.empty |>.put (compilerTag arm).toUTF8 |>.push8 heap.toUInt8 |>.push8 arm.toUInt8)
-    f.name.toUTF8
+    (origin.getD f.name.toUTF8)
   b := ((b.push8 f.arity).push8 f.retTy.code).pushU16LE f.numRegs
   let abi := s.abi
   b := b.put abi
@@ -139,19 +151,24 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
       let i := calls.idxOf id.toNat
       if i == calls.size then
         calls := calls.push id.toNat
-        b := ((blob b target.name.toUTF8).push8 target.arity).push8 (isRetain m id).toUInt8
+        let callee ← match imports with
+          | some (rt,ds) => do
+            if id.toNat < rt then pure none else
+              let d ← ds[id.toNat-rt]?
+              guard (d.name == target.name && d.params.length == target.arity.toNat)
+              pure (some d)
+          | none => pure none
+        -- A residual specialization is parameterized by symbolic
+        -- callee slots. Check the entire ABI of each imported slot,
+        -- including all target properties used by instruction selection.
+        let name := (callee.map fun d => if residual then ByteArray.empty else workerRef d).getD target.name.toUTF8
+        b := ((blob b name).push8 target.arity).push8 (isRetain m id).toUInt8
         b := b.push8 (Opt.CodeLayout.slowHelper target.name).toUInt8
-        if let some (rt,ds) := imports then
-          -- Rebind only the ordinal. Include the exported ABI of each
-          -- distinct callee, also when the concrete call instruction is
-          -- unchanged by an ownership or return-representation change.
+        if imports.isSome then
           b := b.push8 target.retTy.code
-          if id.toNat < rt then
-            b := b.push8 0
-          else
-            let d ← ds[id.toNat-rt]?
-            guard (d.name == target.name && d.params.length == target.arity.toNat)
-            b := blob (b.push8 1) (summarize d).abi
+          b := match callee with
+            | none => b.push8 0
+            | some d => blob (b.push8 1) (summarize d).abi
       let x := (Opt.RuntimeSlice.rename (fun _ => i.toUInt16) sl).encodeSlot.1
       guard (16 * pc + 8 ≤ f.opsSlab.size)
       ops := (ops.patchU32LE (16*pc) x.toUInt32).patchU32LE (16*pc+4) (x >>> 32).toUInt32
@@ -228,7 +245,6 @@ theorem summarize_rel (d : AnfFunDecl) {code : CodeBuf} {deps : Array DeclConeHa
 private structure Resident where
   witness : ClosedCone
   plan : Dictionary.UnitPlan
-  patterns : Std.HashMap String UInt64
 
 /-- Ephemeral proposals for unchanged project siblings. No project code is
 published to the library directory. Check the exact function and every
@@ -255,7 +271,7 @@ private def read64 (b : ByteArray) (pos : Nat) : UInt64 :=
   (CodeBuf.readU32LE b pos).toUInt64 ||| ((CodeBuf.readU32LE b (pos+4)).toUInt64 <<< 32)
 
 private def readBank (b : ByteArray) : Option StdlibBank := do
-  let native := b.extract 0 8 == "SINTX641".toUTF8
+  let native := b.extract 0 8 == "SINTX642".toUTF8
   guard (b.size ≥ 24 && (native || b.extract 0 8 == "SINTLIB1".toUTF8))
   let stop := b.size - 8
   guard (hash (b.extract 0 stop) == read64 b stop)
@@ -316,7 +332,7 @@ def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store
 def publishStdlib (ref : IO.Ref Store) (path : String) : IO Unit := do
   let some bank := (← ref.get).bank | throw (IO.userError "missing stdlib builder")
   unless bank.writing && !bank.rows.isEmpty do throw (IO.userError "no verified stdlib templates")
-  let magic := if bank.native then "SINTX641" else "SINTLIB1"
+  let magic := if bank.native then "SINTX642" else "SINTLIB1"
   let mut b := (CodeBuf.empty 4096 |>.put magic.toUTF8).pushU64LE bank.compiler
   for (key,row) in bank.rows do b := blob (putKey b key) row
   OleanCatalog.publish path (b.pushU64LE (hash b.bytes)).bytes
@@ -343,17 +359,9 @@ def commit (session : Option (IO.Ref Store × LibraryUnits)) (record : EraseUnit
     IO.eprintln s!"UNITS closed={lib.closed.isSome} erasedHits={record.hits} filled={record.missed} borrowSteps={lower.borrowHits} rcHits={lower.rcHits} ssaHits={lower.ssaHits}"
   let some cone := lib.closed | return ()
   let plan : Dictionary.UnitPlan := {symbols, rows := record.produced, origin, lower}
-  let mut patterns : Std.HashMap String UInt64 := {}
-  for (_,unit) in record.produced do
-    for worker in unit.workers do
-      unless worker.staticArgs.isEmpty do
-        let name := worker.constName.toString
-        -- The full kernel arguments were compared before importing. This
-        -- second, order-independent hash only partitions stencil variants.
-        patterns := patterns.insert name (patterns.getD name 0 + hash worker.staticArgs)
   ref.modify fun s =>
     let ps := if s.plans.size ≥ 64 then {} else s.plans
-    {s with plans := ps.insert cone.digest ⟨cone,plan,patterns⟩}
+    {s with plans := ps.insert cone.digest ⟨cone,plan⟩}
 
 structure Job where
   store : IO.Ref Store
@@ -683,7 +691,8 @@ private structure UnitResult where
   piece : Piece
   hit : Bool := false
   issued : Option EmitX64.Allocation := none
-  record : Option ((UInt64 × UInt64) × ByteArray) := none
+  residual : Bool := false
+  records : List ((UInt64 × UInt64) × ByteArray) := []
 
 /-- Resolve a template by exact local SSA and ABI. Movable call sites
 refer to slots in the current callee list. Rebinding them cannot retain
@@ -694,40 +703,53 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
   let f ← m.funcs[i]?
   let data := replayData f
   let replacement := port.bind fun (k,text) => if k == i then some text else none
-  let key := do
+  -- Try the precise source specialization first. Two different closed
+  -- arguments can erase to exactly the same specialization of the same
+  -- source worker. In that case the residual key is its full positional
+  -- machine input, with calls bound only at the link of this executable.
+  let key := fun (residual : Bool) => do
     let (bank,units,summaries) ← library
+    guard (!residual || (bank.native && i ≥ rt))
     guard (replacement.isNone && (!bank.native || !arm))
-    let name := hash f.name
-    guard (bank.writing || bank.names.contains name)
-    let summary ← if i < rt then do
+    let (summary,origin) ← if i < rt then do
         -- Fixed process runtime procedures have SSA signatures only.
         -- The selected port depends on the image and never enters the bank.
         guard (bank.native && heap && port.isSome)
-        pure (DeclUnitSummary.mk [] {} none)
+        pure (DeclUnitSummary.mk [] {} none,none)
       else do
-        guard (units.names.contains f.name)
         let d ← summaries[i-rt]?
         guard (d.name == f.name && d.params.length == f.arity.toNat)
-        pure (summarize d)
+        let o ← d.origin
+        guard (immutable units o)
+        if bank.native then
+          pure (summarize d,some (workerRef d residual))
+        else
+          guard (o.decl.toString == f.name)
+          pure (summarize d,none)
+    let name := match origin with
+      | some ref => mixHash (hash ref) (hash (Summary.abi summary))
+      | none => hash f.name
+    guard (bank.writing || bank.names.contains name)
     let k ← unitKey m f summary (← data.slots) heap arm
-      (if bank.native then some (rt,summaries) else none)
+      (if bank.native then some (rt,summaries) else none) origin residual
     return (bank,k,(name,k.digest.1))
-  if let some (bank,k,id) := key then
+  let mut pending := []
+  for residual in [false,true] do
+    let some (bank,k,id) := key residual | continue
     if let some b := bank.rows[id]? then
       if let some e := decode arm k b then
-        return {piece := ⟨e.stencil,some k.callees⟩, hit := true}
+        return {piece := ⟨e.stencil,some k.callees⟩, hit := true, residual}
+    if bank.writing then pending := (id,k) :: pending
   -- Keep liveness, allocation and encoding on the same worker. The
   -- large decoded graph never has to cross the task boundary.
   let issued := if heap && !arm && port.isSome && replacement.isNone then
       some (EmitX64.allocate f data rfl)
     else none
   let t ← stencil arm heap m f (← data.native) replacement (issued.map (·.plan))
-  let record := do
-    let (bank,k,id) ← key
-    guard bank.writing
+  let records := pending.filterMap fun (id,k) => do
     let row ← symbolic t k
     return (id,← encode ⟨k.signature,k.summary,row,false⟩)
-  return {piece := ⟨t,none⟩, issued, record}
+  return {piece := ⟨t,none⟩, issued, records}
 
 private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
     (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :=
@@ -760,13 +782,54 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
   if bank.writing then
     let mut entries := bank.rows
     for row in rows do
-      if let some (id,bytes) := row.record then entries := entries.insert id bytes
+      for (id,bytes) in row.records do entries := entries.insert id bytes
     job.store.modify fun s => {s with bank := some {bank with rows := entries}}
   if job.profile then
     let saved := rows.foldl (fun n r => if r.hit then n + r.piece.stencil.buf.size else n) 0
     let total := rows.foldl (fun n r => n + r.piece.stencil.buf.size) 0
     let fixed := (rows.extract 0 (rt-start)).toList.countP (·.hit)
     IO.eprintln s!"STDLIB hits={rows.toList.countP (·.hit)} procedures={rows.size} fixed={fixed} bytes={saved}/{total}"
+    if bank.native then
+      let mut owners := 0
+      let mut hits := 0
+      let mut lifted := 0
+      let mut liftHits := 0
+      let mut lambdas := 0
+      let mut lambdaBytes := 0
+      let mut liftedBytes := 0
+      let mut hitBytes := 0
+      let mut ownerBytes := 0
+      let mut covered := 0
+      let mut specialized := 0
+      let mut specHits := 0
+      for row in rows, i in [start:m.funcs.size] do
+        if i < rt then continue
+        let some d := job.summaries[i-rt]? | continue
+        -- The prefix is only for comparing the diagnostic count with
+        -- symbol-table measurements. It never establishes eligibility.
+        let lam := d.name.startsWith "_lam_"
+        let size := row.piece.stencil.buf.size
+        if lam then
+          lambdas := lambdas + 1
+          lambdaBytes := lambdaBytes + size
+        let some o := d.origin | continue
+        unless immutable job.units o do continue
+        owners := owners + 1
+        ownerBytes := ownerBytes + size
+        if row.hit then
+          hits := hits + 1
+          covered := covered + size
+        if lam then
+          lifted := lifted + 1
+          liftedBytes := liftedBytes + size
+          if row.hit then
+            liftHits := liftHits + 1
+            hitBytes := hitBytes + size
+        if o.specialization != 0 then
+          specialized := specialized + 1
+          if row.hit then specHits := specHits + 1
+      IO.eprintln s!"STDLIB manifest={hits}/{owners} lifted={liftHits}/{lifted} specialized={specHits}/{specialized} allLambdas={lambdas} residual={rows.toList.countP (·.residual)}"
+      IO.eprintln s!"STDLIB manifestBytes={covered}/{ownerBytes} liftedBytes={hitBytes}/{liftedBytes} allLambdaBytes={lambdaBytes}"
   return some rows
 
 /-- Each miss is emitted as a single procedure with local branches
@@ -786,26 +849,22 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
     unless slots.all slotSupportedNative do return none
     rows := rows.push (f,data)
     let k := do
-      guard (job.units.names.contains f.name)
       let d ← job.summaries[i-rt]?
       guard (d.name == f.name && d.params.length == f.arity.toNat)
-      unitKey m f (summarize d) slots heap arm
+      guard (immutable job.units (← d.origin))
+      unitKey m f (summarize d) slots heap arm (some (rt,job.summaries)) (some (workerRef d))
     keys := keys.push k
   let cone := job.units.closed.map (·.digest)
-  let plans := (← job.store.get).plans
-  let patterns : Std.HashMap String UInt64 := match cone with
-    | some h => plans[h]?.map Resident.patterns |>.getD {}
-    | none => {}
-  let mut seen : Std.HashMap String Nat := {}
+  -- The normalized signature already records this worker's origin and
+  -- ABI. Partition it by the checked transitive cone, without grouping
+  -- all specializations by name or numbering them in demand order.
   let mut variants := #[]
   let mut ids := #[]
-  for (f,_) in rows, i in [:rows.size] do
+  for i in [:rows.size] do
     let valid := if keys[i]!.isSome then coneHash keys rt i else none
     variants := variants.push valid
-    let ordinal := seen.getD f.name 0
-    seen := seen.insert f.name (ordinal+1)
     let route := valid.map fun v => match cone with
-      | some h => sourceId h f.name (patterns.getD f.name 0) ordinal arm heap
+      | some h => (mixHash h.1 v.1, mixHash h.2 v.2)
       | none => v
     ids := ids.push route
   let mut hits := 0

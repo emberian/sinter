@@ -1750,7 +1750,7 @@ structure ClosedCone where
 
 structure LibraryUnits where
   directory : String
-  names : Std.HashMap String Unit
+  names : Std.HashMap KName Unit
   closed : Option ClosedCone := none
 
 structure DecodedCone where
@@ -2147,7 +2147,7 @@ private def immutableUnits (lib : Library) (imports : Array ConeFile)
   let mut slots := #[]
   let mut a := hash lib.header
   let mut b := mixHash 0xd1b54a32d192ed03 a
-  let mut names : Std.HashMap String Unit := {}
+  let mut names : Std.HashMap KName Unit := {}
   for f in imports do
     if independent && !f.selected.isEmpty then
       a := mixHash a f.content
@@ -2160,7 +2160,7 @@ private def immutableUnits (lib : Library) (imports : Array ConeFile)
         b := mixHash dc.name.indexHash (mixHash ord.toUInt64 b)
       if idx.slots.contains dc.name || idx.edges.contains dc.name then continue
       match dc with
-      | .defnInfo .. | .opaqueInfo .. => names := names.insert dc.name.toString ()
+      | .defnInfo .. | .opaqueInfo .. => names := names.insert dc.name ()
       | _ => pure ()
   return ⟨lib.directory, names,
     if independent then some ⟨lib.header,slots,(a,b),symbols⟩ else none⟩
