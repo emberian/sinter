@@ -83,9 +83,21 @@ done
 # Rebuild the shared library as well, since LakeMain loads it at startup.
 lib="$root/lib/lean"
 obj="$root/obj"
-lake_units=(Executable Module Run)
+# Compile against the new facet types and module jobs. Shadow only these
+# units, since the installed release owns the remaining Lake imports.
+types="$obj/types/Lake/Build"
+mkdir -p "$types"
+for item in "$stock"/lib/lean/Lake/*; do
+    [[ ${item##*/} == Build ]] || ln -s "$item" "$obj/types/Lake/"
+done
+for item in "$stock"/lib/lean/Lake/Build/*; do
+    case ${item##*/} in Data.*|Module.*|Executable.*|Run.*) continue ;; esac
+    ln -s "$item" "$types/"
+done
+lake_units=(Data Module Executable Run)
 for facet in "${lake_units[@]}"; do
-    "$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/$facet.c" "$hooks/src/lake/Lake/Build/$facet.lean"
+    LEAN_PATH="$obj/types" "$stock/bin/lean" -R "$hooks/src/lake" -o "$types/$facet.olean" \
+        -c "$obj/$facet.c" "$hooks/src/lake/Lake/Build/$facet.lean"
     "$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/$facet.c" -o "$obj/$facet.c.o.export"
 done
 "$stock/bin/lean" -R "$src/src/lake" -c "$obj/LakeMain.c" "$src/src/lake/LakeMain.lean"
