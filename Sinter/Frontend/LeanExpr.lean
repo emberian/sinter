@@ -161,13 +161,15 @@ private def SeenNames.insert : SeenNames → KName → SeenNames
     else .large (((k :: xs).foldl (fun m n => (m.intern n).2) ({} : InternTable)))
   | .large m, k => .large (m.intern k).2
 
+/-- The budget counts distinct declarations. Shared proof terms can
+    mention the same name many times. Skip only already checked names,
+    including when the final distinct declaration used the last unit. -/
 private def checkProofConeAux : Nat → CompileEnv → SeenNames → List KName → Bool
-  | 0, _, _, _ => false
-  | _, _, _, [] => true
-  | fuel + 1, env, seen, c :: rest =>
-    if seen.contains c then
-      checkProofConeAux fuel env seen rest
-    else
+  | 0, _, seen, todo => todo.all seen.contains
+  | fuel + 1, env, seen, todo =>
+    match todo.dropWhile seen.contains with
+    | [] => true
+    | c :: rest =>
       let seen' := seen.insert c
       match env.findDecl? c with
       | none =>
