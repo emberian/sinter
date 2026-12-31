@@ -11,6 +11,57 @@ import tempfile
 from bench_subms_compiler import ROOT, batch, corpus, prepare
 
 
+def check_process(cli, tools, out, manifest):
+    source = out / "Process.lean"
+    source.write_text("import Std\n"
+                      "def main (args : List String) : IO Unit := do\n"
+                      "  IO.println (args.filterMap String.toNat?).sum\n")
+    corpus.command([tools / "lean", "-o", "Process.olean", source.name], out)
+    exe = out / "process"
+    cmd = [cli, "compile-olean", "--lib-list", manifest, out / "Process.olean",
+           "--entry", "main", "--exe", "--verify", "--allow-partial", "--jobs", "4",
+           "--catalog", out / "process.bin", "--profile", "-o", exe]
+    corpus.command(cmd, ROOT)
+    first = exe.read_bytes()
+    _, log = corpus.command(cmd, ROOT)
+    assert re.search(r"CMX hits=\d+ disk=[1-9]\d* .*fresh=[1-9]", log), log
+    assert exe.read_bytes() == first
+    assert subprocess.check_output([exe, "13", "7", "13"]) == b"33\n"
+
+    # Keep the code and all locations intact. An impossible SIMD count
+    # must be rejected on disk hits, even alongside fresh proven rows.
+    reseal = out / "Reseal.lean"
+    reseal.write_text("""
+def main (args : List String) : IO Unit := do
+  for file in args do
+    let mut b ← IO.FS.readBinFile file
+    let stop := b.size - 8
+    let h := hash (b.extract 0 stop)
+    for j in [:8] do b := b.set! (stop+j) (h >>> (8*j).toUInt64).toUInt8
+    IO.FS.writeBinFile file b
+""")
+    files = list((out / "process.bin.units").glob("*.cmx"))
+    assert files
+    for file in files:
+        data = bytearray(file.read_bytes())
+        assert data.startswith(b"SINTCMX3")
+        pos = 8
+        for width in (1, 1, 1, 4, 2):  # key, summary, text, block offsets, branch flags
+            if width == 4:
+                pos += 4  # entry offset
+            count = int.from_bytes(data[pos:pos+4], "little")
+            pos += 4 + width * count
+        assert data[pos+1] <= 12
+        data[pos+1] = 255
+        file.write_bytes(data)
+    corpus.command([tools / "lean", "--run", reseal, *files], out)
+    failed = subprocess.run([*cmd[:-1], out / "rejected"], cwd=ROOT, text=True, capture_output=True)
+    assert failed.returncode == 1 and "rejected process machine code" in failed.stderr, failed.stderr
+    assert re.search(r"CMX hits=\d+ disk=[1-9]", failed.stderr), failed.stderr
+    assert not (out / "rejected").exists()
+    print("PASS process cache parity and allocation replay on mixed rows")
+
+
 def check(out):
     os.environ.update(LEAN_PATH=".", LEAN_NUM_THREADS="4")
     tools = Path(corpus.command(["lean", "--print-prefix"], ROOT)[1]).resolve() / "bin"
@@ -25,6 +76,7 @@ def check(out):
                                  "--profile", *flags], ROOT)
         return [(work / ("libnative." + ext)).read_bytes() for ext in ("so", "dylib")], log
 
+    check_process(cli, tools, out, job[2])
     original = job.copy()
     compile_job()
     units = list((out / "test.bin.units").glob("*.cmx"))

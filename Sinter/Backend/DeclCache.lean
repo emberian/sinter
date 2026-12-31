@@ -753,18 +753,6 @@ private def bindRefs (m : SinterModule) (rt : Nat) (ids : Array (Option DeclCone
       b := putKey (b.push8 1) ref
   return {k with signature := (b.put k.signature).bytes}
 
-private inductive Request where
-  | hit (piece : Piece)
-  | localMiss (f : SinterFunc) (data : ReplayData)
-  | unitMiss (f : SinterFunc) (data : ReplayData) (key : UnitKey) (id : DeclConeHash) (path : Option String)
-
-private def Request.run (arm heap : Bool) (m : SinterModule) : Request → Option Piece
-  | .hit p => some p
-  | .localMiss f d => do return ⟨← generate arm heap m f d,none⟩
-  | .unitMiss f d k .. => do
-    let t ← generate arm heap m f d
-    return ⟨← symbolic t k,some k.callees⟩
-
 private structure UnitResult where
   piece : Piece
   hit : Bool := false
@@ -772,6 +760,27 @@ private structure UnitResult where
   residual : Bool := false
   relocated : Bool := false
   records : List ((UInt64 × UInt64) × ByteArray) := []
+
+private inductive Request where
+  | hit (piece : Piece)
+  | localMiss (f : SinterFunc) (slots : List SinterSlot)
+  | unitMiss (f : SinterFunc) (key : UnitKey) (id : DeclConeHash) (path : Option String)
+
+/-- Only fresh process rows have allocation evidence. A cache hit, even in
+    memory, still goes through the independent storage checker. -/
+private def Request.run (arm heap process : Bool) (m : SinterModule) :
+    Request → Option UnitResult
+  | .hit p => some {piece := p, hit := true}
+  | .localMiss f _ => fresh f none
+  | .unitMiss f key .. => fresh f (some key)
+where
+  fresh (f : SinterFunc) (key : Option UnitKey) : Option UnitResult := do
+    let data := replayData f
+    let issued := if process && heap && !arm then some (EmitX64.allocate f data rfl) else none
+    let t ← stencil arm heap m f (← data.native) none (issued.map (·.plan))
+    match key with
+    | none => return {piece := ⟨t,none⟩, issued}
+    | some k => return {piece := ⟨← symbolic t k,some k.callees⟩, issued}
 
 /-- Resolve a template by exact local SSA and ABI. Movable call sites
 refer to slots in the current callee list. Rebinding them cannot retain
@@ -912,22 +921,35 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
       IO.eprintln s!"STDLIB manifestBytes={covered}/{ownerBytes} liftedBytes={hitBytes}/{liftedBytes} allLambdaBytes={lambdaBytes}"
   return some rows
 
+/-- The module validator already established exactly the per-row replay
+    decision. When no such proof is supplied, run the ordinary check. -/
+private def checkedRow (m : SinterModule) (wf : Option (PLift (checkModuleWf m = true)))
+    (i : Nat) (hi : i < m.funcs.size) :
+    {b // b = WfFast.replay m.funcs m.funcs[i] (replayData m.funcs[i]).slices} :=
+  match wf with
+  | none => ⟨WfFast.checkArray m.funcs m.funcs[i],by
+      rw [WfFast.checkArray_eq,← WfFast.checkFuncSlices_eq_replay]
+      rfl⟩
+  | some h => ⟨true,by
+      rw [← WfFast.checkFuncSlices_eq_replay]
+      exact (List.all_eq_true.mp (Bool.and_eq_true_iff.mp h.down).2 m.funcs[i] (by simp)).symm⟩
+
 /-- Each miss is emitted as a single procedure with local branches
     resolved. Flow and register allocation are lazy even for disk hits. -/
-private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) :
-    IO (Option (Array Piece)) := do
+private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat)
+    (wf : Option (PLift (checkModuleWf m = true)) := none) (process := false) :
+    IO (Option (Array UnitResult)) := do
   if !job.fast then
     if let some bank := (← job.store.get).bank then
-      return (← prepareBank job bank arm heap m rt rt none).map fun rows => rows.map (·.piece)
+      return ← prepareBank job bank arm heap m rt rt none
   let mut keys := #[]
   let mut rows := #[]
-  for i in [rt:m.funcs.size] do
-    let f := m.funcs[i]!
-    let data := replayData f
-    unless WfFast.replay m.funcs f data.slices do return none
-    let some slots := data.slots | return none
+  for h : i in [rt:m.funcs.size] do
+    let f := m.funcs[i]
+    unless (checkedRow m wf i h.upper).val do return none
+    let some slots := f.decodeAllSlots | return none
     unless slots.all slotSupportedNative do return none
-    rows := rows.push (f,data)
+    rows := rows.push (f,slots)
     let k := do
       let d ← job.summaries[i-rt]?
       guard (d.name == f.name && d.params.length == f.arity.toNat)
@@ -957,7 +979,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
   -- inputs and never race to publish a disk unit or update an IO.Ref.
   let mut requests : Array Request := #[]
   let dir := job.units.directory
-  for (f,data) in rows, i in [:rows.size] do
+  for (f,slots) in rows, i in [:rows.size] do
     if let some k := keys[i]! then
       if let some id := ids[i]! then
         let some v := variants[i]! | return none
@@ -968,7 +990,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
           if loaded then disk := disk + 1
           requests := requests.push (.hit ⟨t,some k.callees⟩)
         else
-          requests := requests.push (.unitMiss f data k id path)
+          requests := requests.push (.unitMiss f k id path)
         continue
     -- A project worker may move when the library or another root changes.
     -- Check the normalized SSA, retained callee facts and ABI, then rebind
@@ -977,7 +999,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
       let key := do
         let d ← job.summaries[i]?
         guard (d.name == f.name && d.params.length == f.arity.toNat)
-        unitKey m f (summarize d) (← data.slots) heap arm
+        unitKey m f (summarize d) slots heap arm
       if let some k := key then
         let id := (mixHash address.1 (hash (arm,heap)),hash address.2)
         if let some (t,_) ← lookup job arm k id none then
@@ -985,26 +1007,25 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
           requests := requests.push (.hit ⟨t,some k.callees⟩)
         else
           modularMisses := modularMisses + 1
-          requests := requests.push (.unitMiss f data k id none)
+          requests := requests.push (.unitMiss f k id none)
         continue
     if let some t ← lookupLocal job arm heap m f then
       localHits := localHits + 1
       requests := requests.push (.hit ⟨t,none⟩)
     else
-      requests := requests.push (.localMiss f data)
-  let results := Sinter.Core.ParallelScc.stripedMap job.workers (Request.run arm heap m) requests.toList
-  let mut pieces := Array.emptyWithCapacity requests.size
+      requests := requests.push (.localMiss f slots)
+  let results := Sinter.Core.ParallelScc.stripedMap job.workers (Request.run arm heap process m) requests.toList
+  let mut output := Array.emptyWithCapacity requests.size
   let mut misses := 0
   for req in requests, result in results do
-    let some piece := result | return none
-    pieces := pieces.push piece
+    let some row := result | return none
+    output := output.push row
     match req with
     | .hit _ => pure ()
-    | .localMiss f data =>
-      let some slots := data.slots | return none
-      rememberLocal job arm heap m f slots piece.stencil
-    | .unitMiss _ _ k id path =>
-      let e := Entry.mk k.signature k.summary piece.stencil false
+    | .localMiss f slots =>
+      rememberLocal job arm heap m f slots row.piece.stencil
+    | .unitMiss _ k id path =>
+      let e := Entry.mk k.signature k.summary row.piece.stencil false
       remember job id e
       let some path := path | continue
       if !job.fast then
@@ -1018,7 +1039,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
     IO.eprintln s!"CMX hits={hits} disk={disk} misses={misses} fresh={rows.size-hits-misses-localHits-modularHits} local={localHits}"
     if !routes.isEmpty then
       IO.eprintln s!"MODULAR nativeHits={modularHits} nativeMisses={modularMisses}"
-  return some pieces
+  return some output
 
 private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
     (m : SinterModule) (policy : Option FoldPolicy) (entry : W → Nat)
@@ -1158,7 +1179,7 @@ theorem emitArm64_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : Na
     and runtime boundary. Retain only unlinked stencils. Rebuild every
     relocation, observation and witness against the current runtime seed. -/
 private def residentEmitter {W R : Type} (job : Job) (m : SinterModule) (arm heap : Bool)
-    (policy : FoldPolicy) (link : NativeImage W → FoldPolicy → Array Piece → Option R) :
+    (wf : Option (PLift (checkModuleWf m = true))) (policy : FoldPolicy) (link : NativeImage W → FoldPolicy → Array Piece → Option R) :
     IO (NativeImage W → IO (Option R)) := do
   let saved ← IO.mkRef (none : Option (Array Piece))
   return fun seed => do
@@ -1168,33 +1189,43 @@ private def residentEmitter {W R : Type} (job : Job) (m : SinterModule) (arm hea
         if job.profile then IO.eprintln s!"CMX prepared={xs.size}"
         pure (some xs)
       | none => do
-        let xs ← prepare job arm heap m policy.fixed
+        let xs := (← prepare job arm heap m policy.fixed wf).map (·.map (·.piece))
         saved.set xs
         pure xs
     let some xs := pieces | return none
     return link seed policy xs
 
-def preparedX64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy) :=
-  residentEmitter job m false heap policy (linkX64 m heap)
+def preparedX64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy)
+    (wf : Option (PLift (checkModuleWf m = true)) := none) :=
+  residentEmitter job m false heap wf policy (linkX64 m heap)
 
-def preparedArm64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy) :=
-  residentEmitter job m true heap policy (linkArm64 m heap)
+def preparedArm64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy)
+    (wf : Option (PLift (checkModuleWf m = true)) := none) :=
+  residentEmitter job m true heap wf policy (linkArm64 m heap)
+
+private def prepareX64 (job : Job) (m : SinterModule) (heap : Bool)
+    (seed : NativeImage X64.X64FuncWitness) (policy : FoldPolicy)
+    (wf : Option (PLift (checkModuleWf m = true))) (process : Bool) :
+    IO (Option ((ByteArray × X64.X64ModWitness) × EmitX64.Allocations)) := do
+  let some rows ← prepare job false heap m seed.funcs.size wf process | return none
+  let start ← IO.monoNanosNow
+  let out := linkX64 m heap seed policy (rows.map (·.piece))
+  if job.profile then IO.eprintln s!"PROFILE cmx.spliceX64 {(← IO.monoNanosNow)-start} ns"
+  -- The prefix already occupies the first slots in the linked image.
+  let known := if process then Array.replicate seed.funcs.size none ++ rows.map (·.issued) else #[]
+  return out.map (·,known)
 
 def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
-    (policy : FoldPolicy := {}) :
+    (policy : FoldPolicy := {}) (wf : Option (PLift (checkModuleWf m = true)) := none) :
     IO (Option (ByteArray × X64.X64ModWitness)) := do
-  let some pieces ← prepare job false heap m seed.funcs.size | return none
-  let start ← IO.monoNanosNow
-  let out := linkX64 m heap seed policy pieces
-  if job.profile then IO.eprintln s!"PROFILE cmx.spliceX64 {(← IO.monoNanosNow)-start} ns"
-  return out
+  return (← prepareX64 job m heap seed policy wf false).map Prod.fst
 
 def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
-    (policy : FoldPolicy := {}) :
+    (policy : FoldPolicy := {}) (wf : Option (PLift (checkModuleWf m = true)) := none) :
     IO (Option (ByteArray × Arm64.Arm64ModWitness)) := do
-  let some pieces ← prepare job true heap m seed.funcs.size | return none
+  let some rows ← prepare job true heap m seed.funcs.size wf | return none
   let start ← IO.monoNanosNow
-  let out := linkArm64 m heap seed policy pieces
+  let out := linkArm64 m heap seed policy (rows.map (·.piece))
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceArm64 {(← IO.monoNanosNow)-start} ns"
   return out
 
@@ -1203,7 +1234,7 @@ as runtime and user procedures. A toolchain hit skips allocation and
 encoding, then takes the very same linker and replay path. -/
 def processX64WithPlans (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
     (port : Nat) (text : List UInt8) (origin : Option (PLift (Sinter.Perceus.HeapOrigin m)))
-    (cache : Option Job) (profile : Bool) :
+    (cache : Option Job) (profile : Bool) (wf : Option (PLift (checkModuleWf m = true)) := none) :
     IO (Option ((ByteArray × X64.X64ModWitness) × EmitX64.Allocations)) := do
   let heap := origin.isSome
   let replacement := some (port,text)
@@ -1215,7 +1246,7 @@ def processX64WithPlans (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
         else return none
       else
         let some seed := X64.processPrefix m policy.fixed port text origin | return none
-        return (← x64 job m heap seed policy).map (·, #[])
+        return ← prepareX64 job m heap seed policy wf true
     | none => pure (compileRows workers m false heap 0 policy.fixed replacement none)
   let some rows := rows | return none
   let emitted ← IO.monoNanosNow

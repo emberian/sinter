@@ -410,6 +410,7 @@ private def acceptArm (src : NativeSource) := match src with
 private structure CheckedEmission (src : NativeSource) extends Emission where
   replayX : ReplayCheck (acceptX64 src)
   replayA : ReplayCheck (acceptArm src)
+  wf? : Option (PLift (checkModuleWf (src.elim id (·.ir)) = true))
 
 private def withChecks (workers count : Nat) (session : Option Replay.Session) (profile : Bool)
     (src : NativeSource) (emit : Emission)
@@ -426,14 +427,14 @@ private def withChecks (workers count : Nat) (session : Option Replay.Session) (
         (checkNativeModuleX64Rows m c wf b w) (checkNativeModuleX64Rows_eq m c wf b w),
       fun b w => a m c false w (Replay.plannedArm64 m c false w ap)
         (fun _ => checkNativeModuleArm64 m b w)
-        (checkNativeModuleArm64Rows m c wf b w) (checkNativeModuleArm64Rows_eq m c wf b w)⟩
+        (checkNativeModuleArm64Rows m c wf b w) (checkNativeModuleArm64Rows_eq m c wf b w), some ⟨wf⟩⟩
   | .inr p => ⟨emit,
       fun b w => x p.ir c true w (Replay.plannedX64 p.ir c true w xp)
         (fun _ => checkHeapX64 p b w)
         (checkHeapX64Rows p c wf b w) (checkHeapX64Rows_eq p c wf b w),
       fun b w => a p.ir c true w (Replay.plannedArm64 p.ir c true w ap)
         (fun _ => checkHeapArm64 p b w)
-        (checkHeapArm64Rows p c wf b w) (checkHeapArm64Rows_eq p c wf b w)⟩
+        (checkHeapArm64Rows p c wf b w) (checkHeapArm64Rows_eq p c wf b w), some ⟨wf⟩⟩
 
 private structure PreparedJob (src : NativeSource) where
   emit : CheckedEmission src
@@ -446,7 +447,7 @@ private def prepareEmission (src : NativeSource) (slice : Option Sinter.Opt.Runt
     (session : Option Replay.Session) (profile : Bool) : Option (CheckedEmission src) := do
   let mod := src.elim id (·.ir)
   let unchecked (emit : Emission) : CheckedEmission src :=
-    ⟨emit,fun b w => pure ⟨acceptX64 src b w,rfl⟩,fun b w => pure ⟨acceptArm src b w,rfl⟩⟩
+    ⟨emit,fun b w => pure ⟨acceptX64 src b w,rfl⟩,fun b w => pure ⟨acceptArm src b w,rfl⟩,none⟩
   let emit (ds : Array DecodedFunc) (x a : Nat → Option AllocPlan) : Emission :=
     ⟨fun seed => pure (DeclCache.emitX64Planned workers mod src.isRight seed policy ds none x),
      fun seed => pure (DeclCache.emitArm64Planned workers mod src.isRight seed policy ds none a)⟩
@@ -455,11 +456,12 @@ private def prepareEmission (src : NativeSource) (slice : Option Sinter.Opt.Runt
       return unchecked (emit (← prepareSuffix mod p cache) (fun _ => none) (fun _ => none))
     guard (mod.entryFunc.toNat < mod.funcs.size && sameRuntime mod p)
     if let some job := decls then
-      let cached : Emission :=
-        ⟨(DeclCache.x64 job mod src.isRight · policy), (DeclCache.arm64 job mod src.isRight · policy)⟩
-      if fast then return unchecked cached
+      let cached (wf : Option (PLift (checkModuleWf mod = true))) : Emission :=
+        ⟨(DeclCache.x64 job mod src.isRight · policy wf), (DeclCache.arm64 job mod src.isRight · policy wf)⟩
+      if fast then return unchecked (cached none)
       let .isTrue hw := (inferInstance : Decidable (cache.wf = true)) | none
-      return withChecks workers p.rtCount session profile src cached cache (cache.wf_eq.symm.trans hw)
+      have wf := cache.wf_eq.symm.trans hw
+      return withChecks workers p.rtCount session profile src (cached (some ⟨wf⟩)) cache wf
   let .isTrue hw := (inferInstance : Decidable (cache.wf = true)) | none
   have wf := cache.wf_eq.symm.trans hw
   let start := (slice.map (·.rtCount)).getD 0
@@ -921,7 +923,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     IO.eprintln "sinterc: unsupported foreign call layout"
     return 1
   let image ← DeclCache.processX64WithPlans jobs mod policy port text pin
-    (opts.withSummaries artifact).cache opts.profile
+    (opts.withSummaries artifact).cache opts.profile (some ⟨wf⟩)
   let some ((code,layout),known) := image | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
@@ -965,8 +967,8 @@ private def emitLinked (src : NativeSource) (exports : List (String × Nat)) (op
         policy (opts.workers.getD 1) opts.cache opts.replay opts.profile | return 1
       let emit ← match opts.cache, slice with
         | some job, some _ => do
-          let x ← DeclCache.preparedX64 job mod src.isRight policy
-          let a ← DeclCache.preparedArm64 job mod src.isRight policy
+          let x ← DeclCache.preparedX64 job mod src.isRight policy emit.wf?
+          let a ← DeclCache.preparedArm64 job mod src.isRight policy emit.wf?
           pure {emit with toEmission := ⟨x,a⟩}
         | _, _ => pure emit
       pure (some (PreparedJob.mk (src := src) emit
