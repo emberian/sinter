@@ -63,10 +63,8 @@ target sinter_leaf.o pkg : FilePath := do
 
 target sinter_worker.o pkg : FilePath := do
   let src ← inputTextFile (pkg.dir / "host" / "sinter_worker.c")
-  let graph ← inputTextFile (pkg.dir / "host" / "sinter_graph.h")
-  let deps := src.zipWith (fun path _ => path) graph
   let inc := (← getLeanSysroot) / "include"
-  buildO (pkg.buildDir / "c" / "sinter_worker.o") deps #["-I", inc.toString] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
+  buildO (pkg.buildDir / "c" / "sinter_worker.o") src #["-I", inc.toString] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
 
 @[default_target]
 lean_exe «sinterc» where

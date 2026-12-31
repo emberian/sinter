@@ -1236,24 +1236,6 @@ private def unsignedOp (bits : UInt64) (op : AnfPrimOp) (a b : AnfAtom)
     | _ => widePrim .bitAnd b (.scalar (bits - 1)) apply
   else apply b
 
-/-- Preserve any snapshots of the input and copy just the live prefix.
-    Array slots are already in scanned representation. Keep the source
-    and the limit outside the loop, with no intermediate list spines. -/
-private def popArray (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
-  modify fun st => {st with needsRuntime := true}
-  atomToVar a fun src => bindRhs (.arrayLen src) fun len =>
-    bindRhs (.prim .sub len (.scalar 1)) fun n =>
-    bindRhs (.arrayReserve n) fun out => do
-      let j ← freshSynthId
-      let i ← freshVar
-      let acc ← freshVar
-      let loop ← bindRhs (.prim .lt (.var i) n) fun more => do
-        let step ← bindRhs (.arrayGet src (.var i)) fun item =>
-          bindRhs (.arrayPushCow acc item) fun ys =>
-          bindRhs (.prim .add (.var i) (.scalar 1)) fun next => pure (.jmp j [next,ys])
-        return .ifScalar more step (← k (.var acc))
-      return .jp j [i,acc] loop (.jmp j [.scalar 0,out])
-
 /-- Init implements these primitives with a function-valued Nat.rec
 whose fuel is the entire input. Strictly constructing that many closures
 overflows the stack even on a single live word. Shift the arbitrary-width
@@ -1319,7 +1301,9 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     | _ => k
   match prim, compAtoms with
   | .platformBits, [_] => bindRhs (.ctorBox 0 [.scalar 64]) k
-  | .arrayPop, [a] => popArray a k
+  | .arrayPop, [a] =>
+    modify fun st => {st with needsRuntime := true}
+    bindRhs (.runtimeCall .arrayPop [a]) k
   | .sin, [a] => trig false a k
   | .cos, [a] => trig true a k
   | .strCmp, [a,b] => compareString a b false k
@@ -1397,6 +1381,9 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .floatToUInt, [a] => floatToUInt64 a k
   | .runtime (.bytes .copy), [src,s,dst,d,n] =>
     bindRhs (.runtimeCall (.bytes .copy) [dst,src,s,d,n]) k
+  | .runtime (.bytes .charOfNat), [.scalar n] =>
+    -- Keep literal character fields visible to closed-object lowering.
+    k (.scalar (Char.ofNat n.toNat).toNat.toUInt64)
   | .runtime (.bytes .append), [a,b] => bindRule (Assurance.appendRule a b) k
   | .runtime op, xs => bindRhs (.runtimeCall op xs) k
   | .num op, xs => number op xs k
@@ -1594,11 +1581,18 @@ private def applyClosure
     else args
   if actuals.isEmpty then return ← k fn
   lower actuals fun xs => do
-    let dst ← freshVar
-    if let some t := ty then
-      let rep := inferRepTy env (resultType env t args)
-      if rep.wide then modify fun s => recordSlot s dst (slotRep rep)
-    return .letVal dst (.applyN fn xs) (← k (.var dst))
+    let some t := ty | bindRhs (.applyN fn xs) k
+    -- Erasing a type argument can expose a word passed to a generic
+    -- closure. Its declared slot still expects a box, even when the
+    -- optimizer turns this application into a direct call.
+    let (slots, result) := callSlots env t t args
+    let runtime := if (← get).world then
+        slots.filter fun s => !isToken s.ty && !isTypeOrMotiveFormer s.ty
+      else slots
+    storeArgs runtime xs fun ys => do
+      let dst ← freshVar
+      if result.storage.wide then modify fun s => recordSlot s dst (slotRep result.storage)
+      return .letVal dst (.applyN fn ys) (← coerce result.load (.var dst) k)
 
 private def renameBindings (xs : List Binding) (vs : List AnfVar) : List Binding :=
   (xs.zip vs).map fun (x,v) => { x with var := v }
@@ -5699,7 +5693,9 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
       (Sinter.Core.MonadUnbox.run base (max 256 fuel),plan.isSome)
     else (opt,false)
   -- Optimize the actual worker ABIs, including the legalized CPR adapters.
-  let optimized := Structured.run prepared
+  -- Freshen after the last worker rewrite. Each declaration has its own
+  -- counter, so editing one body leaves unrelated cache keys unchanged.
+  let optimized := freshenModule (Structured.run prepared)
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
   let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs fun d =>

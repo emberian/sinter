@@ -183,7 +183,11 @@ private def delayedTest : Bool := Id.run do
   unless w.refs.isEmpty && w.waiting.isEmpty do return false
   let ctorTy := KExpr.forallE .anonymous prop (.forallE .anonymous (.bvar 0) nat)
   let ctor := header ctorTy true
-  unless ctor.argument 1 == .erased && ctor.argument 2 == .live do return false
+  unless ctor.argument 0 == .live && ctor.argument 1 == .erased && ctor.argument 2 == .live do
+    return false
+  let yesName := KName.mkSimple "True"
+  let propArg := visit load 0 (.ref yesName) (ctor.argument 0) {}
+  unless propArg.refs == [yesName] do return false
   let miss := visit (fun _ => false) 0 (.ref live) (.slot .anonymous 0) {}
   let thm := register load {} proofName {proof := true}
   return miss.refs == [live] &&

@@ -281,6 +281,7 @@ inductive RuntimeOp where
   | process (op : ProcessOp)
   | scalarFp (op : ScalarFp)
   | objectTag
+  | arrayPop
   | bytes (op : ByteOp)
   | flat (stride : Nat) (op : FlatOp)
   | literal (bytes : List UInt8)
@@ -583,6 +584,7 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
     return .scalar (← fp.eval ws)
   | .literal bs, [] => some (.array (bs.map fun b => .scalar b.toUInt64))
   | .bytes .equal, [.array x,.array y] => some (.scalar (if PureVal.beqList x y then 1 else 0))
+  | .arrayPop, [.array xs] => some (.array xs.dropLast)
   | _, _ => none
 
 /-- Lexical join-point closure in the pure evaluator. -/
@@ -1200,6 +1202,17 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
       let (vs,rest) ← env.consumeAtoms args
       let (out,after) ← h.evalRef fuel' op vs
       return (out,after,rest)
+    | .runtimeCall .arrayPop [x] => do
+      let (.ptr a,rest) ← env.consumeAtom x | throw .typeMismatch
+      let .live rc (.array xs) := h.getCell a | throw .typeMismatch
+      if rc == 0 then throw (.zeroRefCount a)
+      let some last := xs.getLast? | return (.ptr a,h,rest)
+      if rc == 1 then
+        let h' ← h.dropVal fuel' last
+        return (.ptr a,h'.setCell a (.live 1 (.array xs.dropLast)),rest)
+      let h' ← (h.setCell a (.live (rc-1) (.array xs))).dupVals xs.dropLast
+      let (p,h'') := h'.allocFresh (.array xs.dropLast)
+      return (.ptr p,h'',rest)
     | .runtimeCall kind args => do
       let .numeric op := kind | .error .typeMismatch
       let (vs,env') ← env.consumeAtoms args
@@ -2290,6 +2303,50 @@ def perceusElabAlts (fuel : Nat) (decls : List AnfFunDecl) (scrut : AnfVar) (scr
     (otherOwned : List AnfVar) (freshId : Nat) (alts : List AnfAlt) : List AnfAlt × Nat :=
   elabArmsLive false fuel (fun i => decls[i]?) {} {} scrut scrutOwned otherOwned freshId (.buildArms alts) alts
 
+/-- In pure ANF a read of the original array can precede an update.
+    Cross only independent straight-line bindings. Check both directions
+    of dependence, including shadowing of the index and destination. -/
+private def pullArrayRead (a : AnfVar) : AnfExp →
+    Option (AnfVar × AnfRhs × SlotRep × AnfExp)
+  | .letVal v rhs k rep => do
+    match rhs with
+    | .arrayLen p | .arrayGet p .. =>
+      guard (p == a)
+      return (v,rhs,rep,k)
+    | .arraySetCow .. | .arraySwapCow .. | .mkArray .. | .atom ..
+    | .prim .. | .runtimeCall (.numeric _) _ =>
+      let (x,r,t,rest) ← pullArrayRead a k
+      guard (x != v && !rhsTouchesVar v r && !rhsTouchesVar x rhs)
+      return (x,r,t,.letVal v rhs rest rep)
+    | _ => none
+  | _ => none
+
+mutual
+/-- Schedule before liveness so a live element receives its own credit
+    and the update can consume the last reference to its backing array. -/
+private def scheduleArrayReads : AnfExp → AnfExp
+  | .letVal v rhs k rep =>
+    let body := scheduleArrayReads k
+    let normal := AnfExp.letVal v rhs body rep
+    match rhs with
+    | .arraySetCow a .. | .arraySwapCow a .. | .arrayPushCow a .. =>
+      match pullArrayRead a body with
+      | some (x,r,t,rest) =>
+        if x != v && !rhsTouchesVar v r && !rhsTouchesVar x rhs then
+          .letVal x r (.letVal v rhs rest rep) t
+        else normal
+      | none => normal
+    | _ => normal
+  | .ifScalar c t f => .ifScalar c (scheduleArrayReads t) (scheduleArrayReads f)
+  | .jp j ps u b => .jp j ps (scheduleArrayReads u) (scheduleArrayReads b)
+  | .cases s as d => .cases s (scheduleArrayArms as) (match d with
+      | some b => some (scheduleArrayReads b) | none => none)
+  | e => e
+private def scheduleArrayArms : List AnfAlt → List AnfAlt
+  | [] => []
+  | .mk tag sc vs b :: rest => .mk tag sc vs (scheduleArrayReads b) :: scheduleArrayArms rest
+end
+
 mutual
 /-- Sufficient fuel for the elaborator. Both entering a match and
 advancing to the next alternative consume fuel. An arm needs one spare
@@ -2317,8 +2374,9 @@ def compileDeclWith (decls : DeclLookup) (d : AnfFunDecl) (fuel : Nat := 256)
   let layout := d.layout
   let facts := VarBits.ofList (layout.scalarParams ++ layout.wide)
   let free := VarBits.ofList ((d.params.map Prod.fst).filter facts.contains)
-  let budget := max fuel (elabDepth d.body)
-  let (body', fresh') := elabLive eraseScalarRc budget decls {} free initOwned startFresh (.build d.body) d.body
+  let body := if eraseScalarRc then scheduleArrayReads d.body else d.body
+  let budget := max fuel (elabDepth body)
+  let (body', fresh') := elabLive eraseScalarRc budget decls {} free initOwned startFresh (.build body) body
   { d with body := body', nextFreshId := fresh' }
 
 def perceusCompileDecl (ds : List AnfFunDecl) (d : AnfFunDecl) (fuel : Nat := 256)
@@ -3421,20 +3479,34 @@ private def closedWords (xs : List AnfAtom) (regs : List VReg) (scan : Nat)
     | .scalar v => some (if i < scan then tagScalar v else v)
     | .var _ => if i < scan then pool.children.lookup r else none
 
+private inductive ClosedKind where
+  | ctor
+  | magnitude
+  | array (size : VReg)
+
 /-- Publish the header last. Do not overwrite an occupied row, including
     a row left by a different image in the same arena. A compact heap
     has no alignment gap and always uses the ordinary allocator. -/
 private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
-    (regs : List VReg) (magnitude := false) : LowerM (Option VReg) := do
-  if xs.isEmpty || xs.length > 8 || raw > xs.length || (!magnitude && tag >= arrayObjTag) ||
+    (regs : List VReg) (kind : ClosedKind := .ctor) : LowerM (Option VReg) := do
+  if xs.isEmpty || xs.length > 8 || raw > xs.length ||
       (← get).baseFuncs ≤ runtimeTransferIdx.toNat then return none
   let pool := (← get).closed
   if !pool.enabled then return none
   let scan := xs.length - raw
   let some words := closedWords xs regs scan pool | return none
-  let hdr := if magnitude then packObjHdr 0 bigNatObjTag 0
-             else packSplitObjHdr 0 tag scan.toUInt8 raw.toUInt8
-  let key := hdr :: words
+  -- Array headers have no fixed scan count. Size and capacity are raw
+  -- prefix words, never tagged elements or candidate child references.
+  let (hdr,payload,fields) ← match kind with
+    | .ctor => do
+      if tag >= arrayObjTag then return none
+      pure (packSplitObjHdr 0 tag scan.toUInt8 raw.toUInt8, words, regs)
+    | .magnitude => pure (packObjHdr 0 bigNatObjTag 0, words, regs)
+    | .array n => do
+      if xs.length > 6 then return none
+      let size := xs.length.toUInt64
+      pure (packObjHdr 0 arrayObjTag 0, size :: size :: words, n :: n :: regs)
+  let key := hdr :: payload
   let address ← match pool.table.lookup key with
     | some p => pure p
     | none => do
@@ -3466,20 +3538,22 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
   let old ← emitHeapLoad ptr 0
   branch old occupied init
   enter init
-  storeFields ptr regs
+  storeFields ptr fields
   emitHeapStore ptr header 0
   jump hit
   enter occupied
-  let same ← regs.zipIdx.foldlM (init := (← cmp .eq old header)) fun acc (r,i) => do
+  let same ← fields.zipIdx.foldlM (init := (← cmp .eq old header)) fun acc (r,i) => do
     let field ← emitHeapLoad ptr (8 * (i+1)).toUInt32
     alu .and64 acc (← cmp .eq field r)
   branch same hit slow
   enter hit
   jump done [ptr]
   enter slow
-  let fresh ← if magnitude then emitCallSlot NumLayout.alloc [regs[0]!]
-    else do emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord xs.length raw)]
-  storeFields fresh regs
+  let fresh ← match kind with
+    | .magnitude => emitCallSlot NumLayout.alloc [regs[0]!]
+    | .array n => emitCallSlot ArrayLayout.alloc [n]
+    | .ctor => do emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord xs.length raw)]
+  storeFields fresh fields
   jump done [fresh]
   enter done
   let result := done.regs[0]!
@@ -3596,7 +3670,7 @@ private def emitLiteral (n : Nat) : LowerM VReg := do
     let fields := ds.length.toUInt64 :: ds.length.toUInt64 :: ds
     let regs ← ds.mapM emitConst
     if let some p ← emitClosed? bigNatObjTag fields.length (fields.map AnfAtom.scalar)
-        (len :: len :: regs) true then return p
+        (len :: len :: regs) .magnitude then return p
   let p ← emitCallSlot NumLayout.alloc [len]
   ds.zipIdx.forM fun (d,i) => do
     emitHeapStore p (← emitConst d) (ArrayLayout.dataOff + (8*i).toUInt32)
@@ -3697,6 +3771,36 @@ private def writeByte (push : Bool) (a i v : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
+/-- Pop owns the source. Prepare preserves snapshots and transfers all
+    slots to a unique buffer. Log the removed edge before shortening the
+    scan range, then release its reference exactly once. -/
+private def emitArrayPop (a : VReg) : LowerM VReg := do
+  let nonempty ← reserve
+  let empty ← reserve
+  let log ← reserve
+  let shrink ← reserve
+  let done ← reserve true
+  let n ← emitHeapLoad a ArrayLayout.sizeOff
+  branch n nonempty empty
+  enter empty
+  jump done [a]
+  enter nonempty
+  let z ← emitConst 0
+  let dst ← emitCallSlot ArrayLayout.prepare [a,z]
+  let len ← aluImm .sub64 n 1
+  let slot ← alu .add64 dst (← aluImm .shl64 len 3)
+  let last ← emitHeapLoad slot ArrayLayout.dataOff
+  branch (← acquireHeap z 128) log shrink
+  enter log
+  let _ ← emitCallSlot runtimeSatbLogIdx [last]
+  jump shrink
+  enter shrink
+  emitHeapStore dst len ArrayLayout.sizeOff
+  emitDrop last
+  jump done [dst]
+  enter done
+  return done.regs[0]!
+
 open Sinter.Isa.FloatSimd in
 private def emitScalarFp (fp : ScalarFp) (args : List AnfAtom) (raw : Bool) : LowerM VReg := do
   if args.length != fp.arity then return ← emitCallSlot noReg []
@@ -3752,6 +3856,7 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
   if let .natLiteral n := op then return ← emitLiteral n
   if (← get).baseFuncs <= runtimeTransferIdx.toNat then return ← emitCallSlot noReg []
   match op, args with
+  | .arrayPop, [a] => emitArrayPop (← resolveAtom a)
   | .ref what, xs => emitRef what (← xs.mapM resolveAtom)
   | .process what, xs => emitProcess what (← xs.mapM resolveAtom)
   | .objectTag, [a] =>
@@ -4344,9 +4449,11 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
     if hasRuntime && wide then takeWord result else pure result
   | .mkArray elems =>
     let n ← emitConst elems.length.toUInt64
+    let regs ← elems.mapM resolveAtom
+    if let some ptr ← emitClosed? arrayObjTag 0 elems regs (.array n) then return ptr
     let ptr ← arrayCall ArrayLayout.alloc [n]
-    elems.zipIdx.forM fun (e,i) =>
-      do emitHeapStore ptr (← resolveAtom e) (ArrayLayout.dataOff + (8*i).toUInt32)
+    regs.zipIdx.forM fun (r,i) =>
+      emitHeapStore ptr r (ArrayLayout.dataOff + (8*i).toUInt32)
     emitHeapStore ptr n ArrayLayout.sizeOff
     return ptr
   | .arrayReserve cap => arrayCall ArrayLayout.alloc [← resolveIndex cap]
@@ -5612,19 +5719,20 @@ private def startTailLoop (i : Nat) (vs : List AnfVar) (rs : List VReg) (body : 
   modify fun s => { s with tailLoop := some (i,header) }
   loopObs .selfTail
 
-/- A linear send consumes a unique packet. Until escape analysis can
-   separate sendable results, keep their producers unique across calls. -/
+/- A linear send consumes a unique packet and pointer equality observes
+   sharing. Keep producers fresh across calls in either case. -/
 mutual
-private def sendsPacket : AnfExp → Bool
-  | .letVal _ (.runtimeCall .sendLinear _) _ _ => true
-  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => sendsPacket b
-  | .ifScalar _ l r | .jp _ _ l r => sendsPacket l || sendsPacket r
-  | .cases _ as d => sendsInArms as || (match d with | some b => sendsPacket b | none => false)
+private def needsFreshObjects : AnfExp → Bool
+  | .letVal _ (.runtimeCall .sendLinear _) _ _
+  | .letVal _ (.runtimeCall (.ref .ptrEq) _) _ _ => true
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => needsFreshObjects b
+  | .ifScalar _ l r | .jp _ _ l r => needsFreshObjects l || needsFreshObjects r
+  | .cases _ as d => armsNeedFreshObjects as || (match d with | some b => needsFreshObjects b | none => false)
   | _ => false
 
-private def sendsInArms : List AnfAlt → Bool
+private def armsNeedFreshObjects : List AnfAlt → Bool
   | [] => false
-  | .mk _ _ _ b :: rest => sendsPacket b || sendsInArms rest
+  | .mk _ _ _ b :: rest => needsFreshObjects b || armsNeedFreshObjects rest
 end
 
 mutual
@@ -5710,7 +5818,7 @@ def lowerAnfDecl (runtimeFuncs : Array SinterFunc) (d : AnfFunDecl) (fuel : Nat 
     (tmcSelf : Option Nat := none) (wideArgs : Array (List Bool) := #[])
     (self : Option Nat := none) (decls : List AnfFunDecl := [])
     (applyTwo applyThree : Option UInt16 := none) : SinterFunc :=
-  (lowerWithConstants (!sendsPacket d.body) [] runtimeFuncs.size d fuel fuse applyFnIdx tmcSelf
+  (lowerWithConstants (!needsFreshObjects d.body) [] runtimeFuncs.size d fuel fuse applyFnIdx tmcSelf
     wideArgs self decls.toArray applyTwo applyThree).1
 
 /-- The information read across an ANF call by ownership and SSA lowering.
@@ -5800,7 +5908,7 @@ def lowerModuleWith {σ : Type} (state : σ)
   let unary := applyIdx?.getD noReg
   let two := if use.two then some (unary + 1) else none
   let three := if use.three then some (unary + (if use.two then 2 else 1)) else none
-  let canIntern := !m.funcs.any (fun d => sendsPacket d.body)
+  let canIntern := !m.funcs.any (fun d => needsFreshObjects d.body)
   let (state,userFuncs) := if hasRt then
       let abis := CallTable.make m.funcs
       let (st,fs,_) := m.funcs.zipIdx.foldl (init := (state, [], [])) fun (st,fs,table) (d,i) =>
@@ -5810,7 +5918,7 @@ def lowerModuleWith {σ : Type} (state : σ)
         (st, fn :: fs, table')
       (st,fs.reverse.toArray)
     else m.funcs.zipIdx.foldl (init := (state,#[])) fun (st,fs) (d,i) =>
-      let (origins,fn,_) := lowerWithOrigins (!sendsPacket d.body) [] runtimeFuncs.size d fuel fuse
+      let (origins,fn,_) := lowerWithOrigins (!needsFreshObjects d.body) [] runtimeFuncs.size d fuel fuse
         applyIdx? none wideArgs (some i) #[] two three
       (bare st origins,fs.push fn)
   let userFuncs := if !share then userFuncs else

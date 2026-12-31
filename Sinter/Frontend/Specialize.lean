@@ -5,6 +5,7 @@ import Sinter.Perceus.DecisionTree
 import Sinter.Core.BidirFlow
 import Sinter.Perceus.DemandUnpack
 import Sinter.Perceus.Prune
+import Sinter.Perceus.AlphaHygiene
 
 /-!
 After erasure, specialize recursive calls and joins before the existing
@@ -63,7 +64,7 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
 
 /-- The first component is precisely the pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=
-  let opt := (pruneUnreachableAnf (optimizeEntries m [] l).1 []).1
+  let opt := freshenModule (pruneUnreachableAnf (optimizeEntries m [] l).1 []).1
   (opt, perceusCompileModule opt)
 
 def compileSsa (m : AnfModule) (rt : Array SinterFunc := #[]) (l : Limits := {}) : SinterModule :=
@@ -101,7 +102,7 @@ theorem compileAnf_pure_sound (m : AnfModule) (l : Limits) (xs : List PureVal) (
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (compileAnf m l).1 xs = some v) :=
   by
-    simp only [compileAnf, ← pruneUnreachableAnf_sound]
+    simp only [compileAnf, freshenModule_evalPure_eq, ← pruneUnreachableAnf_sound]
     exact optimizeEntries_sound m [] l xs v
 
 def twoExports := optimizeEntries dictBench [("twice",0),("add",2)]

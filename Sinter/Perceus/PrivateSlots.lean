@@ -91,7 +91,8 @@ def flags : Vars → List Bool → Vars
 def params (d : AnfFunDecl) := d.params.map Prod.fst
 
 def taint (s : Vars) : AnfRhs → Bool
-  | .prim .. | .runtimeCall .. | .arrayLen .. | .arrayReserve .. | .directCall .. | .applyN .. => false
+  | .runtimeCall op xs => op == .arrayPop && xs.any (dirty s)
+  | .prim .. | .arrayLen .. | .arrayReserve .. | .directCall .. | .applyN .. => false
   | .atom a => dirty s a
   | .projField x _ | .arrayGet x .. | .arraySwapCow x .. => s.contains x
   | .arrayReplicate _ a => dirty s a
@@ -307,9 +308,10 @@ theorem clean_nat (x : Nat) : Clean n (.nat x) := by
     rintro _ ⟨_,_,rfl⟩; constructor
 
 theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure arg = some v) :
-    Clean n v := by
+    (op = .arrayPop → ∀ xs, arg = some xs → All n xs) → Clean n v := by
+  intro hp
   simp only [RuntimeOp.evalPure,Bind.bind,Option.bind_eq_some_iff] at hv
-  obtain ⟨vs,_,hv⟩ := hv
+  obtain ⟨vs,ha,hv⟩ := hv
   split at hv <;> try contradiction
   · cases hv; exact clean_nat _
   · simp only [RuntimeOp.evalExact, Bind.bind, Option.bind_eq_some_iff] at hv
@@ -331,6 +333,14 @@ theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure
     simp only [List.mem_map]
     rintro _ ⟨_,_,rfl⟩; constructor
   · cases hv; constructor
+  · cases hv
+    have h := hp rfl _ ha _ (List.mem_cons_self ..)
+    cases h with
+    | array hs =>
+      apply Clean.array
+      intro w hw
+      rw [List.dropLast_eq_take] at hw
+      exact hs _ (List.mem_of_mem_take hw)
 
 theorem All.get (h : All n xs) {i : Nat} (hv : xs[i]? = some v) : Clean n v :=
   h v (List.mem_of_getElem? hv)
@@ -351,7 +361,10 @@ theorem localClean {r : AnfRhs} (h : Valid (ds,a,σ) s ρ)
   all_goals simp only [evalPureRhs,Bind.bind,Option.bind_eq_some_iff] at hv
   all_goals simp only [taint,Bool.or_eq_false_iff] at hb
   case atom => exact h.atom hv hb
-  case runtimeCall => exact runtime _ _ hv
+  case runtimeCall op xs =>
+    apply runtime _ _ hv
+    intro he _ ha
+    exact h.atoms ha (by simpa [he] using hb)
   case prim => split at hv <;> cases hv <;> constructor
   case arrayLen => split at hv <;> cases hv <;> constructor
   case ctorBox | reuseCtor =>

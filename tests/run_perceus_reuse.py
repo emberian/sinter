@@ -45,6 +45,56 @@ for n in range(6, 17):
     assert heap[3] == 0 and work[1:7] == list(range(11, 17))
 print("PASS native stack arguments 6..16, raw words and disjoint return/drop slots")
 
+for shared in [False, True]:
+    for name in ["swapAndSize", "saveOld", "popOwned"]:
+        arena()
+        a = call("mach_array_alloc", 3)
+        assert call("popOwned", a) == a
+        child = alloc(7, 1, 17)
+        heap[a//8+1:a//8+5] = [2, 3, child, 11]
+        if shared:
+            call("mach_dup_val", a)
+        b = call(name, a)
+        assert (b != a) == shared
+        if shared:
+            assert heap[a//8:a//8+5] == [hdr(1, 0xfffd, 0), 2, 3, child, 11]
+        words = {"swapAndSize": [11, child, 5], "saveOld": [15, 17, child], "popOwned": [child]}[name]
+        assert heap[b//8+1] == len(words) and heap[b//8+3:b//8+3+len(words)] == words
+        assert heap[child//8] == hdr(1+shared, 7, 1)
+        if name == "popOwned":
+            assert call("popOwned", b) == b and heap[b//8+1] == 0
+            assert heap[child//8] & 0xffffffff == int(shared)
+print("PASS reads across updates, retained elements, empty, unique and shared pop")
+
+# The removed edge must reach the SATB log during concurrent marking.
+arena()
+a = call("mach_array_alloc", 1)
+child = call("mach_promote_shared_rc0", alloc(7, 1, 17))
+heap[a//8+1], heap[a//8+3] = 1, child
+heap[144//8] = 1  # one participant
+heap[128//8] = 1  # logging active
+assert call("popOwned", a) == a and heap[a//8+1] == 0
+assert arrays[3][:3] == [8, 0, child]
+print("PASS pop logs the discarded edge during concurrent marking")
+
+for size in [4096, 1 << 20]:
+    arena(size)
+    a = call("constantArray")
+    child = heap[a//8+3]
+    assert heap[a//8+1:a//8+5] == [2, 2, child, 9] and heap[child//8+1] == 19
+    if size == 4096:
+        assert heap[a//8] == hdr(1, 0xfffd, 0)
+    else:
+        assert heap[a//8] == hdr(0, 0xfffd, 0) and heap[3] == 0
+        b = call("popOwned", a)
+        assert b != a and heap[b//8+1] == 1 and call("constantArray") == a
+        assert heap[a//8+1:a//8+5] == [2, 2, child, 9]
+        # Simulate a different image using the same row in this arena.
+        heap[a//8+4] = 23
+        c = call("constantArray")
+        assert c != a and heap[c//8+4] == 9 and heap[a//8+4] == 23
+print("PASS closed array, compact heap fallback, snapshot and occupied row")
+
 for size in [4096, 1 << 20]:
     arena(size)
     p = alloc(2, 2, 11, 13)

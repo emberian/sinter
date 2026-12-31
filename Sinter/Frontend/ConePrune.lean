@@ -20,10 +20,10 @@ inductive Gate where
   | predicate (head : KName) (arity : Nat)
   deriving Inhabited, Repr, BEq
 
-/-- Only drop propositions and proofs here. Keep Type arguments for the
-representation, projection and specialization queries in the eraser. -/
+/-- Drop proof values. Keep the proposition itself, like other type
+arguments, for erasure queries through dependent and higher-order calls. -/
 def domain (ty : KExpr) : Gate :=
-  if codomainIsAlwaysSortZero ty || isPropProofType {} ty then .erased else
+  if isPropProofType {} ty then .erased else
   match (stripForalls ty).getAppFnArgs with
   | (.const n _,args) => .predicate n args.length
   | _ => .live

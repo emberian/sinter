@@ -198,6 +198,9 @@ theorem checkStandaloneElf64Exe_sound (img : ByteArray)
   · rw [addr, entry]
   · omega
 
+-- Keep each launch image in its own kernel conversion cache.
+set_option Elab.async false
+
 private def baseFeat : Features := {
   ssse3 := false, sse41 := false, sha := false, bmi1 := false, lzcnt := false,
   avx := false, avx512f := false, apx := false, pku := false, nx := true,
@@ -258,6 +261,20 @@ private theorem decodeAllStub_eq (feat : Features) (bs : List UInt8) (fuel pos :
       · rfl
     · rfl
 
+private def decodes (cfg : Launch) :=
+  (startBytes cfg).any fun bs => decodeSuffix baseFeat bs.length bs bs.length
+
+private theorem decoded (cfg : Launch) (ok : decodes cfg = true) :
+    ∃ bs, startBytes cfg = some bs ∧ decodeAllStub baseFeat bs bs.length 0 = true := by
+  unfold decodes at ok
+  cases h : startBytes cfg with
+  | none => simp [h] at ok
+  | some bs =>
+    refine ⟨bs,rfl,?_⟩
+    rw [decodeAllStub_eq _ _ _ 0 (Nat.zero_le _), List.drop_zero, Nat.sub_zero]
+    rw [h] at ok
+    exact ok
+
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 4000000 in
 /-- Verify that every instruction in the emitted `_start` stub decodes cleanly under
@@ -284,7 +301,12 @@ theorem startBytes_decodes_and_mmap_errno_exact :
        ((0xfffffffffffff001 : UInt64) > 0xfffffffffffff000) &&
        ((0xfffffffffffffff4 : UInt64) > 0xfffffffffffff000)
      | _, _, _ => false) = true := by
-  simp only [decodeAllStub_eq _ _ _ 0 (Nat.zero_le _), List.drop_zero, Nat.sub_zero]
+  obtain ⟨a,ha,da⟩ := decoded sampleLaunch (by as_aux_lemma => decide +kernel)
+  obtain ⟨b,hb,db⟩ := decoded {sampleLaunch with arity := 2, output := .pair}
+    (by as_aux_lemma => decide +kernel)
+  obtain ⟨c,hc,dc⟩ := decoded {sampleLaunch with arity := 1, output := .bytes}
+    (by as_aux_lemma => decide +kernel)
+  simp only [ha,hb,hc,da,db,dc]
   decide +kernel
 
 end Sinter.Object.Elf64Exe
@@ -306,12 +328,29 @@ def verifyResult (r : Except PluginError LeanDynlibPlugin) : Bool :=
   | .ok p => verifySample p
   | .error _ => false
 
+/-- The emitter already supplies the native replay proofs. Keep kernel
+conversion of the two container images and symbol reads independent. -/
+private theorem verify_parts (r : Except PluginError LeanDynlibPlugin) :
+    verifyResult r = true ↔
+      r.toOption.any (fun p => p.arity == 1 && p.symbol == "l_Mach_bump") = true ∧
+      r.toOption.any (fun p => checkStandaloneHostElf64 p.so) = true ∧
+      r.toOption.any (fun p => checkStandaloneMachO64 p.dylib) = true ∧
+      r.toOption.any (fun p => ZellicX86.dynSymbol (rdByte p.so)
+        (p.symbol.toUTF8.data.toList.map UInt8.toBitVec) == some 4096) = true ∧
+      r.toOption.any (fun p => lookupMachOSym p.dylib p.symbol.toUTF8.data.toList == some 1024) = true := by
+  cases r with
+  | error => simp [verifyResult,Except.toOption]
+  | ok p => simp [verifyResult,verifySample,p.xok,p.aok,Except.toOption,and_assoc]
+
 set_option maxHeartbeats 1600000 in
 set_option maxRecDepth 100000 in
 theorem sampleLeanPlugin_x64_and_arm64_certified :
     verifyResult samplePlugin = true := by
-  simp only [verifyResult, verifySample, checkStandaloneHostElf64, ← rdByte_direct, rdFast]
-  decide +kernel
+  rw [verify_parts]
+  simp only [checkStandaloneHostElf64, ← rdByte_direct, rdFast]
+  exact ⟨by as_aux_lemma => decide +kernel, by as_aux_lemma => decide +kernel,
+    by as_aux_lemma => decide +kernel, by as_aux_lemma => decide +kernel,
+    by as_aux_lemma => decide +kernel⟩
 
 /-- #tooth. Even a certified module with the wrong export must fail this test. -/
 theorem tooth_wrong_export (p : LeanDynlibPlugin) :

@@ -59,8 +59,24 @@ private def pushRecord : AnfFunDecl :=
   { name := "pushRecord", params := [(0,.owned),(1,.owned)]
     body := RecordUpdate.openRecord 0 2 [10,11] body }
 
+private def arrays : List AnfFunDecl :=
+  [{name := "popOwned", params := [(0,.owned)]
+    body := .letVal 1 (.runtimeCall .arrayPop [.var 0]) (.ret (.var 1))},
+   {name := "swapAndSize", params := [(0,.owned)]
+    body := .letVal 1 (.arraySwapCow 0 (.scalar 0) (.scalar 1)) <|
+      .letVal 2 (.arrayLen 0) <|
+      .letVal 3 (.arrayPushCow 1 (.var 2)) (.ret (.var 3))},
+   {name := "saveOld", params := [(0,.owned)]
+    body := .letVal 1 (.arraySetCow 0 (.scalar 0) (.scalar 7)) <|
+      .letVal 2 (.arraySetCow 1 (.scalar 1) (.scalar 8)) <|
+      .letVal 3 (.arrayGet 0 (.scalar 0)) <|
+      .letVal 4 (.arrayPushCow 2 (.var 3)) (.ret (.var 4))},
+   {name := "constantArray", params := []
+    body := .letVal 0 (.ctorBox 3 [.scalar 9]) <|
+      .letVal 1 (.mkArray [.var 0,.scalar 4]) (.ret (.var 1))}]
+
 private def src : AnfModule :=
-  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target,pushRecord],0⟩
+  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target,pushRecord] ++ arrays,0⟩
 
 private def rc := perceusCompileModule src true
 

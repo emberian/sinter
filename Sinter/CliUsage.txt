@@ -7,6 +7,7 @@ Usage:
     crc64(bits, state) advances the reflected CRC by bits zero bits.
     horner4(lo, hi, scale) evaluates a scaled derivative on four packed i32 lanes.
   sinterc decide <in.olean> [in2.olean ...] --entry <closedBool> [--expected true|false]
+  sinterc decide <in.sinterkv> --entry <closedBool> [--expected true|false]
     Verify the logical cone and replay the checked x86-64 leaf in a Linux seccomp child.
   sinterc decide-worker
     Trusted Linux x86-64 kernel worker. Read length-framed MACHKENV deltas on stdin.

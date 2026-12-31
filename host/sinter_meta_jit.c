@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include <lean/lean.h>
 #include <cpuid.h>
+#include <dlfcn.h>
+#include <link.h>
 #include <sys/mman.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +18,7 @@ struct sinter_meta_api_v1 {
 };
 extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __attribute__((weak));
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
-extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg);
+extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t);
 
 static uint64_t tag(lean_object *x) { return lean_obj_tag(x); }
 static void drop(lean_object *x, size_t n) { while (n--) lean_dec(x); }
@@ -31,7 +33,77 @@ static lean_object *pair(lean_object *key, uintptr_t ptr) {
     return p;
 }
 
-// The only runtime call targets exposed to generated code.
+// A generated closure may cross threads, escape through a ref or outlive
+// its creating interpreter. One MT Lean external owns all linked pages.
+// The table of IR declarations belongs only to the interpreter.
+enum { MAX_IMAGES = 64, MAX_MISSES = 128 };
+struct image { void *base; size_t bytes; };
+struct arena {
+    lean_object *token; // weak back-pointer, live whenever this code is running
+    size_t count;
+    struct image images[MAX_IMAGES];
+};
+struct context {
+    lean_object *imports;
+    struct arena *arena;
+};
+static lean_external_class *arena_class;
+
+static void release_arena(void *ptr) {
+    struct arena *a = ptr;
+    for (size_t i = 0; i < a->count; ++i)
+        munmap(a->images[i].base, a->images[i].bytes);
+    free(a);
+}
+
+static void visit_arena(void *ptr, b_lean_obj_arg visit) {
+    (void)ptr;
+    (void)visit; // pages contain no owning Lean pointers
+}
+
+// Two extra fixed arguments, so lean_apply_* still sees the original
+// unsupplied arity. Drop the last pin *after* returning to permanent text.
+typedef lean_object *obj;
+#define UNPACK(...) __VA_ARGS__
+#define STUB(N, PARAMS, ARGS) \
+    static obj stub##N(obj pin, obj code, UNPACK PARAMS) { \
+        obj result = ((obj (*) PARAMS)lean_unbox(code)) ARGS; \
+        lean_dec(pin); \
+        return result; \
+    }
+STUB(1, (obj a), (a))
+STUB(2, (obj a, obj b), (a, b))
+STUB(3, (obj a, obj b, obj c), (a, b, c))
+STUB(4, (obj a, obj b, obj c, obj d), (a, b, c, d))
+STUB(5, (obj a, obj b, obj c, obj d, obj e), (a, b, c, d, e))
+#undef STUB
+#undef UNPACK
+
+static obj closure(struct arena *arena, uintptr_t code, unsigned arity, unsigned n, obj *args) {
+    static void *const stubs[] = {NULL, stub1, stub2, stub3, stub4, stub5};
+    obj f = lean_alloc_closure(stubs[arity], arity + 2, n + 2);
+    lean_inc(arena->token);
+    lean_closure_set(f, 0, arena->token);
+    // Linux x86-64 user addresses fit in a 63-bit immediate.
+    lean_closure_set(f, 1, lean_box(code));
+    for (unsigned i = 0; i < n; ++i) lean_closure_set(f, i + 2, args[i]);
+    return f;
+}
+
+// Look up a generated Lean C function in the process (including
+// libleanshared). Never dlopen a second runtime or call a data symbol.
+static obj resolve(obj name) {
+    const char *symbol = lean_string_cstr(name);
+    void *address = dlsym(RTLD_DEFAULT, symbol);
+    Dl_info info;
+    void *extra;
+    if (address && (!dladdr1(address, &info, &extra, RTLD_DL_SYMENT) || !extra ||
+                    ELF64_ST_TYPE(((Elf64_Sym *)extra)->st_info) != STT_FUNC))
+        address = NULL;
+    lean_dec(name);
+    return lean_box_uint64((uintptr_t)address);
+}
+
 static lean_object *runtime;
 static lean_object *make_runtime(void) {
     lean_object *a = lean_mk_empty_array();
@@ -40,6 +112,17 @@ static lean_object *make_runtime(void) {
     ADD("drop", drop);
     ADD("inc", lean_inc_n);
     ADD("alloc", alloc);
+    ADD("closure", closure);
+    ADD("apply1", lean_apply_1);
+    ADD("apply2", lean_apply_2);
+    ADD("apply3", lean_apply_3);
+    ADD("apply4", lean_apply_4);
+    ADD("applyN", lean_apply_n);
+    ADD("ref.new", lean_st_mk_ref);
+    ADD("ref.get", lean_st_ref_get);
+    ADD("ref.take", lean_st_ref_take);
+    ADD("ref.put", lean_st_ref_put);
+    ADD("ref.swap", lean_st_ref_swap);
     ADD("box64", lean_box_uint64);
     ADD("Array.usize", lean_array_size);
     ADD("Array.uget", lean_array_uget);
@@ -59,36 +142,52 @@ static lean_object *make_runtime(void) {
     return a;
 }
 
-enum { MAX_IMAGES = 64 };
-struct image { void *base; size_t bytes; };
-struct context {
-    lean_object *imports;
-    size_t count;
-    struct image images[MAX_IMAGES];
-};
-
 static void *create(void) {
     struct context *ctx = calloc(1, sizeof(*ctx));
-    if (ctx) ctx->imports = lean_mk_empty_array();
+    if (!ctx) return NULL;
+    ctx->arena = calloc(1, sizeof(struct arena));
+    if (!ctx->arena) { free(ctx); return NULL; }
+    ctx->arena->token = lean_alloc_external(arena_class, ctx->arena);
+    lean_mark_mt(ctx->arena->token);
+    ctx->imports = lean_mk_empty_array();
     return ctx;
 }
 
 static void destroy(void *state) {
     struct context *ctx = state;
     lean_dec(ctx->imports);
-    for (size_t i = 0; i < ctx->count; ++i)
-        munmap(ctx->images[i].base, ctx->images[i].bytes);
+    lean_dec(ctx->arena->token);
     free(ctx);
+}
+
+// Retain a bounded number of misses for mutual recursion. If the hook
+// retries a declaration, replace its old entry in place.
+static void remember(struct context *ctx, obj decl, uintptr_t raw, uintptr_t boxed) {
+    size_t n = lean_array_size(ctx->imports);
+    size_t i = 0;
+    while (i < n && lean_ctor_get(lean_array_uget_borrowed(ctx->imports, i), 0) != decl) ++i;
+    if (i == n && !raw && n >= MAX_MISSES + ctx->arena->count) return;
+    lean_inc(decl);
+    obj entry = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(entry, 0, decl);
+    lean_ctor_set(entry, 1, pair(lean_box_uint64(raw), boxed));
+    ctx->imports = i == n ? lean_array_push(ctx->imports, entry)
+                          : lean_array_uset(ctx->imports, i, entry);
 }
 
 static void *compile(void *state, b_lean_obj_arg decl) {
     struct context *ctx = state;
-    if (ctx->count == MAX_IMAGES) return NULL;
+    struct arena *arena = ctx->arena;
+    if (arena->count == MAX_IMAGES) return NULL;
     lean_inc(decl);
     lean_inc(ctx->imports);
     lean_inc(runtime);
-    lean_object *result = sinter_meta_emit(decl, ctx->imports, runtime);
-    if (lean_is_scalar(result)) return NULL; // none
+    obj lookup = lean_alloc_closure((void *)resolve, 1, 0);
+    obj result = sinter_meta_emit(decl, ctx->imports, runtime, lookup, (uintptr_t)arena);
+    if (lean_is_scalar(result)) {
+        remember(ctx, decl, 0, 0);
+        return NULL;
+    }
     lean_object *out = lean_ctor_get(result, 0);
     lean_object *code = lean_ctor_get(out, 0);
     size_t n = lean_sarray_size(code);
@@ -104,13 +203,11 @@ static void *compile(void *state, b_lean_obj_arg decl) {
         munmap(base, n);
         return NULL;
     }
-    // Serialize instruction fetch on the executing thread. The interpreter never
-    // shares an entry or patches a published page.
+    // Publish immutable RX code only after serializing instruction fetch.
     unsigned a, b, c, d;
     __cpuid(0, a, b, c, d);
-    ctx->images[ctx->count++] = (struct image){base, n};
-    lean_inc(decl);
-    ctx->imports = lean_array_push(ctx->imports, pair(decl, (uintptr_t)(base + body)));
+    arena->images[arena->count++] = (struct image){base, n};
+    remember(ctx, decl, (uintptr_t)(base + body), (uintptr_t)base);
     return base;
 }
 
@@ -119,7 +216,10 @@ static const struct sinter_meta_api_v1 provider = {create, compile, destroy};
 LEAN_EXPORT lean_obj_res initialize_sinter_meta_jit(uint8_t builtin) {
     lean_object *r = initialize_sinter_Sinter_Jit_MetaAbiBridge(builtin);
     if (lean_io_result_is_ok(r) && lean_register_sinter_meta_v1) {
-        if (!runtime) runtime = make_runtime();
+        if (!runtime) {
+            arena_class = lean_register_external_class(release_arena, visit_arena);
+            runtime = make_runtime();
+        }
         lean_register_sinter_meta_v1(&provider);
     }
     return r;

@@ -14,7 +14,7 @@ import Sinter.Backend.DeclCache
 import Sinter.Runtime.Allocator
 import Sinter.Cert.ResidentReplay
 import Sinter.Cert.SinterDecide
-import Sinter.Frontend.DecisionGraph
+import Sinter.Jit.Decision
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.DarwinPort
@@ -1391,9 +1391,13 @@ private def decideCli (args : List String) : IO UInt32 := do
     | _ => return 2
   try
     let goal := (parseEntrySpec name).2
-    let cone ← compileCone (← IO.mkRef {}) {enabled := some false} inputs [] [goal] #[]
+    let nameOfInput := inputs.headD ""
+    let env ← if inputs.length == 1 && nameOfInput.endsWith ".sinterkv" then
+        IO.ofExcept (decodeKEnvBin (← IO.FS.readBinFile nameOfInput))
+      else do
+        pure (← compileCone (← IO.mkRef {}) {enabled := some false} inputs [] [goal] #[]).kenv
     -- Operational.implementedBy and partial implementations never enter this path.
-    let b ← runDecision cone.kenv goal
+    let b ← runDecision env goal
     IO.println s!"{name} = {b} (tag {tagBool b})"
     if expected.any (· != b) then
       IO.eprintln "sinterc decide: unexpected result"
@@ -1410,11 +1414,11 @@ private structure DecisionSession where
   store : IO.Ref DeclCache.Store
   plan : Dictionary.UnitPlan := {}
   unary : Option (KName × ByteArray × Nat) := none
-  graph : Option InternTable := none
+  library : Option Jit.Decision.Library := none
 
 private inductive DecisionImage where
   | ssa (bytes : ByteArray) (pc arg : Nat)
-  | graph (rows : Array DecisionGraph.Row) (root : DecisionGraph.Term)
+  | executed (bit : Nat)
 
 /-- Compile an application of a monomorphic Nat predicate as a call to
     its actual entry. Only raw Nat literals fitting Sinter's tagged ABI
@@ -1488,7 +1492,6 @@ private def decisionImage (session : DecisionSession) (env : KEnv) (goal : KName
 private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (trace : Bool) :
     IO (Option (DecisionSession × DecisionImage)) := do
   try
-    let start ← IO.monoNanosNow
     let delta ← IO.ofExcept (decodeKEnvBin bytes)
     let root@(.defn goal [] _ body none) :: more := delta.decls | return none
     let compact := goal == .mkSimple "_sinterKernelGraph"
@@ -1497,13 +1500,24 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
       | some s => pure s
       | none => pure ({decls := [], store := ← IO.mkRef {}} : DecisionSession)
     unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
-    if compact || prev.graph.isSome || DecisionGraph.useGraph more body then
-      let decoded ← IO.monoNanosNow
-      let (symbols,rows,entry) ← IO.ofExcept (DecisionGraph.prepare (prev.graph.getD {})
-        (if prev.graph.isSome then more else more ++ prev.decls) body)
-      if trace then IO.eprintln s!"sinter: graph rows={rows.size} decode_us={(decoded-start)/1000} prepare_us={((← IO.monoNanosNow)-decoded)/1000}"
-      return some ({prev with decls := [], graph := some symbols}, .graph rows entry)
     let decls := more ++ prev.decls
+    if compact || prev.library.isSome || DecisionGraph.useGraph more body then
+      let (library,entry) ← IO.ofExcept (Jit.Decision.extend (prev.library.getD {}) decls body)
+      let bit ← Jit.Decision.run library entry trace
+      return some ({decls := [], store := prev.store, library := some library}, .executed bit.toNat)
+    -- Full telescopes permit the ordinary kernel frontend. Compile only
+    -- entered SSA bodies and keep the source for later deltas.
+    if decls.length > 384 then
+      let env : KEnv := ⟨root :: decls,[]⟩
+      let cone ← IO.ofExcept ((checkConePure env goal).mapError describeFailure)
+      if cone.visited.any DecisionGraph.forbidden then return none
+      let p ← IO.ofExcept (Jit.LazyStubJit.Program.ofKEnv env goal 4096)
+      let tag ← Jit.LazyStubJit.Native.withSession p false fun s => do
+        let tag ← s.invoke []
+        if trace then IO.eprintln s!"sinter: lazy compiled={(← s.compiled).length}/{p.size} decls={decls.length}"
+        return tag
+      unless tag == 1 || tag == 3 do return none
+      return some ({decls,store := prev.store}, .executed (tag >>> 1).toNat)
     let mut session := prev
     unless more.isEmpty do
       -- New names may affect optional lookups. Invalidate source caches,

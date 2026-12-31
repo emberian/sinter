@@ -1,29 +1,34 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Lean.Compiler.IR.Basic
+import Sinter.Jit.MetaClosuresRef
 import Sinter.Backend.X64Encoding
 
 set_option autoImplicit false
 namespace Sinter.Jit.MetaAbiBridge
 open Lean.IR Sinter.Backend Sinter.Backend.X64
 
-abbrev Imports := Array (Decl × UInt64)
-abbrev Runtime := Array (String × UInt64)
+/-! Compile well-typed Lean λRC IR. Raw calls use the Sinter register ABI,
+boxed entries the owning Lean closure ABI. A group is linked in a single
+W^X image. Edges out of it go to earlier images or native functions. -/
 
-/-! Compile well-typed Lean λRC IR from the interpreter. A native entry has
-Sinter's register ABI (unused arena in RDI, up to five words, result in RAX).
-The boxed entry has Lean's owning closure ABI. Links are only to older images
-in this interpreter, so the call graph is acyclic except for local tail jumps.
-No references to Lean objects are embedded in code. -/
-
-private structure Context where
+private structure LocalFn where
   fn : Decl
+  boxed : Nat
+  raw : Nat
+  loop : Nat
+  deriving Inhabited
+
+private structure Context extends LocalFn where
   deps : Imports
   rt : Runtime
+  resolve : Resolve
+  arena : UInt64
   slots : Nat
+  voids : List VarId
 
 private structure Output where
   buf : CodeBuf := CodeBuf.empty 512
-  labels : Array Nat := #[0, 0]  -- raw entry, self-tail loop
+  labels : Array Nat := #[]
+  group : Array LocalFn := #[]
   deriving Inhabited
 
 private abbrev Emit := StateT Output Option
@@ -63,7 +68,7 @@ private def argument (c : Context) (r : PReg) (a : Arg) : Emit Unit := do
     readSlot r x.idx
 
 private def wordType : IRType → Bool
-  | .uint8 | .uint16 | .uint32 | .uint64 | .usize | .object | .tobject | .tagged | .erased => true
+  | .uint8 | .uint16 | .uint32 | .uint64 | .usize | .object | .tobject | .tagged | .erased | .void => true
   | _ => false
 
 private def wide (t : IRType) := t == .uint64 || t == .usize
@@ -73,6 +78,7 @@ private def callAt (addr : UInt64) : Emit Unit :=
 
 private def runtimeCall (c : Context) (name : String) : Emit Unit := do
   let some (_, addr) := c.rt.find? (·.1 == name) | failure
+  guard (addr != 0)
   callAt addr
 
 private def rc (c : Context) (op : String) (n : Nat) : Emit Unit := do
@@ -109,7 +115,7 @@ private def adapter (c : Context) : Emit Unit := do
     if p.ty.isScalar then unboxRax p.ty
     emit (encMov64rr (abiArgReg i) rax)
   emit (encMov64ri rdi 0)
-  branch (Encoding.one 0xe8) 0
+  branch (Encoding.one 0xe8) c.raw
   save (ps.size+1) rax
   for h : i in [:ps.size] do
     if ps[i].borrow || wide ps[i].ty then
@@ -119,32 +125,137 @@ private def adapter (c : Context) : Emit Unit := do
   if c.fn.resultType.isScalar then boxRax c c.fn.resultType
   finish
 
-private def alu (op : String) (binary : Bool) : Emit Unit := do
+private def alu (op : String) (binary : Bool) : Option Encoding := do
   if !binary then
     guard (op == "complement" || op == "neg")
-    emit (Encoding.three 0x48 0xf7 (if op == "neg" then 0xd8 else 0xd0))
+    pure (Encoding.three 0x48 0xf7 (if op == "neg" then 0xd8 else 0xd0))
   else
     match op with
-    | "add" => emit (encBinRr true 0x01 rax rcx)
-    | "sub" => emit (encBinRr true 0x29 rax rcx)
-    | "mul" => emit (encImulRr true rax rcx)
-    | "land" => emit (encBinRr true 0x21 rax rcx)
-    | "lor" => emit (encBinRr true 0x09 rax rcx)
-    | "xor" => emit (encBinRr true 0x31 rax rcx)
-    | "shiftLeft" => emit (encShiftCl true 4 rax)
-    | "shiftRight" => emit (encShiftCl true 5 rax)
+    | "add" => pure (encBinRr true 0x01 rax rcx)
+    | "sub" => pure (encBinRr true 0x29 rax rcx)
+    | "mul" => pure (encImulRr true rax rcx)
+    | "land" => pure (encBinRr true 0x21 rax rcx)
+    | "lor" => pure (encBinRr true 0x09 rax rcx)
+    | "xor" => pure (encBinRr true 0x31 rax rcx)
+    | "shiftLeft" => pure (encShiftCl true 4 rax)
+    | "shiftRight" => pure (encShiftCl true 5 rax)
     | "decEq" | "decLt" | "decLe" =>
       let cc := if op == "decEq" then 4 else if op == "decLt" then 2 else 6
-      emit (encBinRr true 0x39 rax rcx ++ encSetccRax cc)
+      pure (encBinRr true 0x39 rax rcx ++ encSetccRax cc)
     | _ => failure
 
-private def applyFn (c : Context) (f : FunId) (ys : Array Arg) : Emit Unit := do
-  guard (!ys.isEmpty && ys.size ≤ 5 && f != c.fn.name)
-  if let some (d, addr) := c.deps.find? (·.1.name == f) then
-    guard (ys.size == d.params.size)
+/-- Enqueue once before emitting any body, so back edges already have labels. -/
+private def enqueue (d : Decl) : Emit LocalFn := do
+  let .fdecl _ ps ty _ info := d | failure
+  guard (wordType ty && !ps.isEmpty && ps.size ≤ maxParams && ps.size ≤ info.maxVar &&
+    info.maxVar ≤ 256 && info.sorryDep?.isNone && (← get).group.size < 16)
+  let l : LocalFn := ⟨d, ← fresh, ← fresh, ← fresh⟩
+  modify fun s => { s with group := s.group.push l }
+  return l
+
+private inductive Entry where
+  | localFn (l : LocalFn)
+  | published (d : Decl) (raw boxed : UInt64)
+
+private def Entry.arity : Entry → Nat
+  | .localFn l => l.fn.params.size
+  | .published d .. => d.params.size
+
+private def lookup (c : Context) (f : FunId) : Emit (Option Entry) := do
+  if let some l := (← get).group.find? (·.fn.name == f) then
+    return some (.localFn l)
+  let some (d, raw, boxed) := c.deps.find? (·.1.name == f) | return none
+  if raw == 0 && boxed == 0 then return some (.localFn (← enqueue d))
+  guard (raw != 0 && boxed != 0)
+  return some (.published d raw boxed)
+
+/-- Stack storage for an argument vector or the overflow arguments of a
+    SysV call. RBP-relative source slots stay valid across the adjustment. -/
+private def withVector (c : Context) (ys : Array Arg) (k : Emit Unit) : Emit Unit := do
+  let bytes := Int.ofNat ((ys.size+1)/2*16)
+  if bytes != 0 then
+    emit (encGrp1Imm true 5 rsp bytes)
+    for h : i in [:ys.size] do
+      argument c rax ys[i]
+      emit (encStore64Disp rsp rax (Int.ofNat (8*i)))
+  k
+  if bytes != 0 then emit (encGrp1Imm true 0 rsp bytes)
+
+/-- The IR has already boxed the captures and inserted RC operations.
+    The host adds a lifetime token for the entire linked code arena. -/
+private def pap (c : Context) (f : FunId) (ys : Array Arg) : Emit Unit := do
+  let target ← lookup c f
+  let some target ← (match target, unwrapped? f with
+    | none, some base => lookup c base
+    | _, _ => pure target) | failure
+  let arity := target.arity
+  guard (ys.size < arity && arity ≤ maxParams && c.arena != 0)
+  match target with
+  | .localFn l =>
+    -- lea rsi, [rip + boxed]
+    branch (Encoding.three 0x48 0x8d 0x35) l.boxed
+  | .published _ _ boxed => emit (encMov64ri rsi boxed)
+  withVector c ys do
+    emit (encMov64ri rdi c.arena ++ encMov64ri rdx arity.toUInt64 ++
+          encMov64ri rcx ys.size.toUInt64 ++ encMov64rr r8 rsp)
+    runtimeCall c "closure"
+
+/-- Both the closure and every argument move into lean_apply_*. -/
+private def ap (c : Context) (x : VarId) (ys : Array Arg) : Emit Unit := do
+  let some op := applyTarget ys.size | failure
+  argument c rdi (.var x)
+  if ys.size ≤ 4 then
     for h : i in [:ys.size] do argument c (abiArgReg i) ys[i]
-    emit (encMov64ri rdi 0)
+    runtimeCall c op
+  else
+    withVector c ys do
+      emit (encMov64ri rsi ys.size.toUInt64 ++ encMov64rr rdx rsp)
+      runtimeCall c op
+
+private def narrowResult (ty : IRType) : Emit Unit := do
+  match ty with
+  | .uint8 => emit (encGrp1Imm true 4 rax 255)
+  | .uint16 => emit (encGrp1Imm true 4 rax 65535)
+  | .uint32 => emit (encMov32rr rax rax)
+  | _ => pure ()
+
+/-- Use the mangled *raw* function for direct applications. Its ownership
+    matches the IR, even when a separate owning wrapper exists. Zero-argument
+    references can be data or lazy constants and must never be called. -/
+private def nativeCall (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
+  guard (!ys.isEmpty && ys.size ≤ 16)
+  -- Raw Lean C functions omit void parameters. V1 gives us no signature
+  -- for a native import, so reject ambiguous interior world tokens. A
+  -- trailing dummy word is harmless on SysV. Boxed functions keep all slots.
+  if (unwrapped? f).isNone then
+    for h : i in [:ys.size] do
+      if i + 1 < ys.size then
+        let .var x := ys[i] | failure
+        guard (!c.voids.contains x)
+  let addr := c.resolve f.mangle
+  guard (addr != 0)
+  withVector c (ys.extract 6 ys.size) do
+    for h : i in [:ys.size] do
+      if i < 6 then argument c (cArg i) ys[i]
     callAt addr
+  narrowResult ty
+
+private def direct (c : Context) (target : Entry) (boxed : Bool) (ys : Array Arg) : Emit Unit := do
+  guard (ys.size == target.arity && ys.size ≤ maxParams)
+  for h : i in [:ys.size] do argument c (if boxed then cArg i else abiArgReg i) ys[i]
+  if !boxed then emit (encMov64ri rdi 0)
+  match target with
+  | .localFn l => branch (Encoding.one 0xe8) (if boxed then l.boxed else l.raw)
+  | .published _ raw adapter => callAt (if boxed then adapter else raw)
+
+private def applyFn (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
+  guard (!ys.isEmpty)
+  if let some target ← lookup c f then return ← direct c target false ys
+  if let some base := unwrapped? f then
+    if let some target ← lookup c base then return ← direct c target true ys
+  if let some (op, args) := refCall? f ys then
+    for h : i in [:args.size] do argument c (cArg i) args[i]
+    runtimeCall c op
     return
   match f with
   | `Array.uget | `Array.ugetBorrowed =>
@@ -168,28 +279,28 @@ private def applyFn (c : Context) (f : FunId) (ys : Array Arg) : Emit Unit := do
     argument c rdi a
     argument c rsi b
     runtimeCall c f.toString
-    -- A C uint8_t result only defines AL.
-    if f == `Nat.decEq || f == `Nat.decLe || f == `Nat.decLt then
-      emit (encGrp1Imm true 4 rax 255)
+    narrowResult ty
   | .str base op =>
-    let width : Nat ← match base with
-      | `UInt8 => pure 8
-      | `UInt16 => pure 16
-      | `UInt32 => pure 32
-      | `UInt64 | `USize => pure 64
-      | _ => failure
+    let width := match base with
+      | `UInt8 => 8
+      | `UInt16 => 16
+      | `UInt32 => 32
+      | `UInt64 | `USize => 64
+      | _ => 0
+    if width == 0 || ys.size > 2 then return ← nativeCall c ty f ys
+    let some inst := alu op (ys.size == 2) | return ← nativeCall c ty f ys
     match ys with
-    | #[a] => argument c rax a; alu op false
+    | #[a] => argument c rax a
     | #[a,b] =>
       argument c rax a
       argument c rcx b
       if width < 64 && (op == "shiftLeft" || op == "shiftRight") then
         emit (encGrp1Imm true 4 rcx (Int.ofNat (width-1)))
-      alu op true
     | _ => failure
+    emit inst
     if width == 32 then emit (encMov32rr rax rax)
     else if width < 32 then emit (encGrp1Imm true 4 rax (Int.ofNat (2^width-1)))
-  | _ => failure
+  | _ => nativeCall c ty f ys
 
 private def field (c : Context) (x : VarId) (off : Nat) (t : IRType) : Emit Unit := do
   guard (off < 65536)
@@ -221,19 +332,24 @@ private def expression (c : Context) (ty : IRType) (e : Expr) : Emit Unit := do
   | .sproj i off x => field c x (8*i+off) ty
   | .box t x => argument c rax (.var x); boxRax c t
   | .unbox x => argument c rax (.var x); unboxRax ty
-  | .fap f ys => applyFn c f ys
+  | .fap f ys => applyFn c ty f ys
+  | .pap f ys => pap c f ys
+  | .ap x ys => ap c x ys
   | _ => failure
 
 private abbrev Joins := List (JoinPointId × Nat × Array Param)
 
 /-- Read all sources before overwriting any destination (including cycles). -/
 private def jump (c : Context) (label : Nat) (ps : Array Param) (ys : Array Arg) : Emit Unit := do
-  guard (ys.size == ps.size && ys.size ≤ 5)
+  guard (ys.size == ps.size && ys.size ≤ maxParams)
   for h : i in [:ys.size] do argument c (abiArgReg i) ys[i]
   for h : i in [:ps.size] do
     guard (wordType ps[i].ty && 0 < ps[i].x.idx && ps[i].x.idx ≤ c.slots)
     save ps[i].x.idx (abiArgReg i)
   branch (Encoding.one 0xe9) label
+
+private def addVoids (ps : Array Param) (acc : List VarId) :=
+  ps.foldl (fun xs p => if p.ty.isVoid then p.x :: xs else xs) acc
 
 private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit Unit := do
   let fuel+1 := fuel | failure
@@ -242,14 +358,13 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
   | .vdecl x ty e k =>
     guard (wordType ty && 0 < x.idx && x.idx ≤ c.slots)
     if let .fap f ys := e then
-      if f == c.fn.name then
-        let .ret (.var y) := k | failure
-        guard (x == y)
-        jump c 1 c.fn.params ys
-        return
+      if let .ret (.var y) := k then
+        if f == c.fn.name && x == y then
+          jump c c.loop c.fn.params ys
+          return
     expression c ty e
     save x.idx rax
-    body c joins k fuel
+    body (if ty.isVoid then { c with voids := x :: c.voids } else c) joins k fuel
   | .inc x n _ _ k | .dec x n _ _ k =>
     argument c rdi (.var x)
     rc c (if b matches .inc .. then "inc" else "drop") n
@@ -277,7 +392,7 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
     let target ← fresh
     body c ((j, target, ps) :: joins) k fuel
     bindLabel target
-    body c joins v fuel
+    body { c with voids := addVoids ps c.voids } joins v fuel
   | .jmp j ys =>
     let some (_, label, ps) := joins.find? (·.1 == j) | failure
     jump c label ps ys
@@ -285,25 +400,34 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
   | _ => failure
 
 private def generate (c : Context) (b : FnBody) : Emit Unit := do
+  bindLabel c.boxed
   adapter c
-  bindLabel 0
+  bindLabel c.raw
   enter c.slots
   let ps := c.fn.params
   for h : i in [:ps.size] do
     guard (ps[i].x.idx == i+1)
     save (i+1) (abiArgReg i)
-  bindLabel 1
+  bindLabel c.loop
   body c [] b 256
 
-/-- The host receives either a complete image and its internal entry offset,
-    or a negative cache result. The public boxed entry starts at byte zero. -/
+private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : Resolve)
+    (arena : UInt64) : Emit Nat := do
+  let root ← enqueue d
+  for i in [:16] do
+    let some l := (← get).group[i]? | break
+    let .fdecl _ _ _ b info := l.fn | failure
+    let voids := addVoids l.fn.params []
+    generate ⟨l, deps, rt, resolve, arena, info.maxVar, voids⟩ b
+  return root.raw
+
+/-- Publish only a complete group. The root's owning entry starts at zero. -/
 @[export sinter_meta_emit]
-def compile (d : Decl) (deps : Imports) (rt : Runtime) : Option (ByteArray × Nat) := do
-  let .fdecl _ ps ty b info := d | none
-  guard (wordType ty && !ps.isEmpty && ps.size ≤ 5 && ps.size ≤ info.maxVar &&
-    info.maxVar ≤ 256 && info.sorryDep?.isNone)
-  let (_, out) ← (generate ⟨d, deps, rt, info.maxVar⟩ b).run {}
+def compile (d : Decl) (deps : Imports) (rt : Runtime)
+    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0) : Option (ByteArray × Nat) := do
+  let (raw, out) ← (generateGroup d deps rt resolve arena).run {}
+  guard (out.buf.size ≤ 65536)
   let resolved ← out.buf.resolve out.labels #[]
-  return (resolved.bytes, out.labels[0]!)
+  return (resolved.bytes, out.labels[raw]!)
 
 end Sinter.Jit.MetaAbiBridge

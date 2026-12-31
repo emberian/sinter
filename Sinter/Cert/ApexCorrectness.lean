@@ -1273,13 +1273,13 @@ def prog : Program :=
     raw := (CicErasureSim.eraseCicToAnf env [false] name).toOption.getD ⟨[],0⟩
     limits := { inlineDepth := 12, budget := 96 } }
 
-def body : AnfExp := .letVal 1 (.prim .add (.var 0) (.var 0)) (.ret (.var 1))
+def body : AnfExp := .letVal 2 (.prim .add (.var 0) (.var 0)) (.ret (.var 2))
 def specialized : AnfModule :=
-  ⟨[{name := "cic.0", params := [(0,.owned)], body, nextFreshId := 2}],0⟩
+  ⟨[{name := "cic.0", params := [(0,.owned)], body, nextFreshId := 4}],0⟩
 
 def elaborated : AnfModule :=
-  ⟨[{name := "cic.0", params := [(0,.owned)], nextFreshId := 2,
-     body := .letVal 1 (.prim .add (.var 0) (.var 0)) (.drop 0 (.ret (.var 1)))}],0⟩
+  ⟨[{name := "cic.0", params := [(0,.owned)], nextFreshId := 4,
+     body := .letVal 2 (.prim .add (.var 0) (.var 0)) (.drop 0 (.ret (.var 2)))}],0⟩
 
 set_option maxRecDepth 32768 in
 theorem stages : prog.pureAnf = specialized ∧ prog.rc = elaborated := ⟨by witness_refl,by witness_refl⟩
@@ -1299,14 +1299,14 @@ def added (x : UInt64) : ExecState :=
 inductive Inv : Invariant where
   | startCall (x : UInt64) : Inv [(0,.scalar x)] [] body (start x)
   | finishCall (x : UInt64) :
-      Inv [(1,.scalar (x+x)),(0,.scalar x)] [] (.ret (.var 1)) (added x)
+      Inv [(2,.scalar (x+x)),(0,.scalar x)] [] (.ret (.var 2)) (added x)
 
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 2000000 in
 private theorem cfg : Certified specialized (Tmc.lower elaborated #[]) Inv 3 := by
   constructor
   · intro d hd args _ len
-    have he : some ({ name := "cic.0", params := [(0,.owned)], body, nextFreshId := 2 }
+    have he : some ({ name := "cic.0", params := [(0,.owned)], body, nextFreshId := 4 }
         : AnfFunDecl) = some d := hd
     cases he
     change 1 = args.length at len

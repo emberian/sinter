@@ -88,6 +88,7 @@ import Sinter.Core.IsleTile
 import Sinter.Core.IsleTileTest
 import Sinter.Core.LoopInvariant
 import Sinter.Core.MemCap
+import Sinter.Core.ModularSpec
 import Sinter.Core.MonadUnbox
 import Sinter.Core.MonadUnboxTest
 import Sinter.Core.NatLoopUnswitch
@@ -190,8 +191,10 @@ import Sinter.Ir.VReg
 import Sinter.Ir.WfFast
 import Sinter.Isa.FloatSimd
 import Sinter.Isa.FloatSimdProofs
+import Sinter.Jit.Decision
 import Sinter.Jit.LazyStubJit
 import Sinter.Jit.MetaAbiBridge
+import Sinter.Jit.MetaClosuresRef
 import Sinter.Jit.OpenNbe
 import Sinter.MegaGhidra.AlgebraicCleanAndRepIso
 import Sinter.MegaGhidra.CfgStructuring
@@ -229,6 +232,7 @@ import Sinter.Opt.SsaDce
 import Sinter.Opt.SsaDceTest
 import Sinter.Opt.SsaMin
 import Sinter.Perceus.Anf
+import Sinter.Perceus.AlphaHygiene
 import Sinter.Perceus.AnfLoopChecks
 import Sinter.Perceus.AnfRegion
 import Sinter.Perceus.ArrayCow

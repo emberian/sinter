@@ -3,3 +3,9 @@ precompileModules = false
 
 [[lean_lib]]
 name = "Checker"
+
+[[lean_lib]]
+name = "Closures"
+
+[[lean_lib]]
+name = "Rewriter"
