@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Object.ModuleObject
+import Sinter.Object.LinkPlacement
 import Sinter.Object.Elf64Exe
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
@@ -177,27 +177,27 @@ private theorem reuse_eq {α β : Type} [BEq α] [LawfulBEq α] (f : α → Opti
           rfl
     · rfl
 
-private abbrev Key := Nat × Nat
 private abbrev Definitions := Std.HashMap KName (Key × ExportView)
 private abbrev Dest := Nat ⊕ Key
 
 private structure UnitFile where
+  source : Source
   imports : Array Symbol
   procs : Array (Thunk (Option Procedure))
   exports : List ExportView
-  deriving Inhabited
 
 private def loadUnit (raw : ByteArray) : Option UnitFile := do
-  let o ← decodeForLink raw
+  let some ⟨o,decoded⟩ := (decodeForLink raw).attach | none
   guard (o.interface.isa == .x64 && processRuntime.size + o.imports.length + o.procedures.length ≤ 65535)
   let es ← o.interface.exports.mapM readExport
   guard (es.all fun h => h.row.slot < o.procedures.length)
   -- Relocation validity is local to this exact file. Leave dead rows
   -- suspended, and share checked rows while the file bytes match.
   let count := processRuntime.size + o.imports.length + o.procedures.length
-  let procs := o.procedures.toArray.map fun p =>
+  let src : Source := ⟨raw,o,o.procedures.toArray,decoded,rfl⟩
+  let procs := src.procedures.map fun p =>
     Thunk.mk fun _ => if p.validRelocs .x64 count then some p else none
-  return ⟨o.imports.toArray,procs,es⟩
+  return ⟨src,o.imports.toArray,procs,es⟩
 
 private def definitions (files : Array UnitFile) : Option Definitions := do
   let mut table : Definitions := {}
@@ -274,6 +274,8 @@ private structure Prefix where
   text : ByteArray
   witness : X64.X64ModWitness
   port : Option (Nat × List UInt8)
+  pruned : ∃ io roots, Opt.pruneUnreachableRuntime (runtimeSource io).funcs.size roots
+    (runtimeSource io) = some slice
 
 /-- Link only transitive helper dependencies. The process port has
 handwritten text, which the separate process checker verifies verbatim. -/
@@ -281,40 +283,27 @@ private def runtime (helpers : List Nat) (arity : Nat) (io : Bool) : Option Pref
   let extra := if io then [runtimeProcessIdx,ArrayLayout.alloc,ArrayLayout.prepare,procAllocIdx]
     else if arity == 0 then [] else [NumLayout.index .add,NumLayout.index .mul]
   let roots := (procDropLazyIdx :: procDrainDropsIdx :: extra).map UInt16.toNat ++ helpers
-  let fs := if io then processRuntime else runtimeFuncs
-  let src : SinterModule := {funcs := fs, entryFunc := procDropLazyIdx}
-  let p ← Opt.pruneUnreachableRuntime fs.size roots src
+  let src := runtimeSource io
+  let some ⟨p,pruned⟩ := (Opt.pruneUnreachableRuntime src.funcs.size roots src).attach | none
   if io then
     let i ← p.relocate? runtimeProcessIdx.toNat
     let port ← NativePorts.X64Asm.linuxPort
     if h : checkModuleWf p.ir then
       let (text,w) ← X64.emitProcessX64 p.ir h port i
-      return ⟨p,text,w,some (i,port)⟩
+      return ⟨p,text,w,some (i,port),⟨io,roots,pruned⟩⟩
     else none
   let image ← runtimeCache.x64 p false
-  return ⟨p,image.buf.bytes,⟨image.funcs,image.buf.obs⟩,none⟩
+  return ⟨p,image.buf.bytes,⟨image.funcs,image.buf.obs⟩,none,⟨io,roots,pruned⟩⟩
 
 private def newIndex (g : Graph) (rt : Opt.RuntimeSlice) : Dest → Option Nat
   | .inl i => rt.relocate? i
   | .inr k => (g.indices[k]?).map (rt.rtCount + ·)
 
 private structure Placed where
-  fn : SinterFunc
+  body : Body
   fixups : Array Fixup
   witness : X64.X64FuncWitness
   obs : Array ObserveEntry
-
-/-- Attach the builder's decode certificate to the relocated slab. The
-object owns its extension words and count, so retain those fields even
-for noncanonical inputs that need the ordinary byte decoder. -/
-private def relocatedFunc (f : SinterFunc) (slots : List SinterSlot) : SinterFunc :=
-  let ss := slots.toArray
-  let bytes := SinterFunc.encodeOps slots
-  let decoded : SinterFunc.Decode f.numOps bytes f.opExt :=
-    if h : ss.size.toUInt32 = f.numOps ∧ SinterSlot.extensions ss = f.opExt then
-      h.1 ▸ SinterFunc.fromSlots ss bytes f.opExt (by simp [ss,bytes]) h.2
-    else .raw
-  {f with opsSlab := bytes, decoded}
 
 private abbrev Placement := ByteArray × Nat × Nat × Array (Nat × Nat × Nat)
 
@@ -332,28 +321,24 @@ private def placement (g : Graph) (rt : Opt.RuntimeSlice) (node : Node) (pc : Na
 are errors, including an SSA call with a deleted machine relocation. -/
 private def place (key : Placement) : Option Placed := do
   let (certificate,size,pc,edges) := key
-  let e ← Evidence.decode certificate
+  let some ⟨e,dec⟩ := (Evidence.decode certificate).attach | none
   let f := e.fn
   let mut map : Std.HashMap Nat UInt16 := {}
   let mut fixes := #[]
   for (off,slot,i) in edges do
     map := map.insert slot i.toUInt16
     fixes := fixes.push (Fixup.mk (pc+off) (.func i) .rel32)
-  let slots ← f.decodeAllSlots
-  let relocated ← slots.mapM fun op => do
-    match op with
-    | .call _ _ _ id .. | .tailCall id .. =>
-      let j ← map[id.toNat]?
-      return Opt.RuntimeSlice.rename (fun _ => j) op
-    | _ => return op
-  let fn := relocatedFunc f relocated
+  let some ⟨slots,src⟩ := f.decodeAllSlots.attach | none
+  guard (slots.all fun op => (Opt.CodeLayout.callee op).all fun id => map.contains id.toNat)
+  let ρ := fun id : UInt16 => map[id.toNat]?.getD 65535
+  let body ← Body.relocate certificate e dec slots src ρ
   let w : X64.X64FuncWitness := ⟨e.plan,pc,e.blocks.map (pc + ·),e.flags⟩
   let order := Opt.CodeLayout.checked f.blocks.size f.nativeOrder
   let obs ← ((placedObservations e.plan order).zip e.points).mapM fun ((id,b,i,regs),off) => do
     guard (off ≤ size && pc + off < 2^32)
     return ObserveEntry.mk id b i (pc+off).toUInt32
       (regs.toArray.map fun (r,l) => (r,X64.physical e.plan l))
-  return ⟨fn,fixes,w,obs.toArray⟩
+  return ⟨body,fixes,w,obs.toArray⟩
 
 /-- Exact displacements are read back from final code. -/
 structure Call where
@@ -394,8 +379,17 @@ private structure Parts where
   pre : Option (Saved prefixFor) := none
   placed : Array (Saved place) := #[]
 
+def Linked (inputs : List ByteArray) (entry : KName) (i : Image) : Prop :=
+  ∃ l, Installed l inputs entry i.ir
+
+private structure Candidate (inputs : List ByteArray) (entry : KName) where
+  image : Image
+  parts : Parts
+  written : writeStandaloneElf64Exe image.launch image.code = some image.elf
+  linked : Linked inputs entry image
+
 private def assemble (old : Parts) (entryABI : EntryABI) (inputs : List ByteArray) (entry : KName) :
-    Option (Image × Parts) := do
+    Option (Candidate inputs entry) := do
   let loaded ← (stripedMap (min 4 inputs.length)
     (fun raw => reuse loadUnit old.units[raw.size]? raw) inputs).mapM id
   let files := (loaded.map Saved.value).toArray
@@ -424,15 +418,12 @@ private def assemble (old : Parts) (entryABI : EntryABI) (inputs : List ByteArra
     let some row := placed | none
     saved := saved.push row
     let p := row.value
-    fs := fs.push p.fn
+    fs := fs.push p.body.fn
     ws := ws.push p.witness
     obs := obs ++ p.obs
     fixes := fixes ++ p.fixups
-  -- The same arity checked at the import site must hold at the definition.
-  for (k,exported) in table.toList.map Prod.snd do
-    if let some i := g.indices[k]? then
-      let fn ← fs[rt.rtCount+i]?
-      guard (fn.arity.toNat == exported.decl.params.length && fn.retTy == .i64)
+  -- The placement certificate below checks every reachable export's
+  -- signature against the final function, including the entry.
   let entrySlot := rt.rtCount + (← g.indices[root]?)
   guard ((← fs[entrySlot]?).arity.toNat == arity)
   let targets := ws.map (·.entryOff)
@@ -441,10 +432,14 @@ private def assemble (old : Parts) (entryABI : EntryABI) (inputs : List ByteArra
     let .func idx := f.target | none
     return Call.mk f.offset (← targets[idx]?)
   let launch ← launchFor pre (← targets[entrySlot]?) arity out
-  let elf ← writeStandaloneElf64Exe launch code
+  let some ⟨elf,written⟩ := (writeStandaloneElf64Exe launch code).attach | none
   let units := loaded.foldl (fun t row => t.insert row.key.size row) ({} : Std.HashMap Nat (Saved loadUnit))
-  return (⟨{funcs := fs,entryFunc := entrySlot.toUInt16},code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩,
-    ⟨units,some prefixRow,saved⟩)
+  let ir : SinterModule := {funcs := fs,entryFunc := entrySlot.toUInt16}
+  let layout : Layout := ⟨files.map (·.source),g.nodes.map (·.key),rt,pre.pruned⟩
+  let ⟨_,valid⟩ ← certify layout inputs entry ir g.indices
+    (fun n => table[n]?.map Prod.fst) (saved.map (·.value.body))
+  return ⟨⟨ir,code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩,
+    ⟨units,some prefixRow,saved⟩,written,⟨layout,valid⟩⟩
 
 private theorem assemble_eq (old : Parts) (abi : EntryABI) (inputs : List ByteArray) (name : KName) :
     assemble old abi inputs name = assemble {} abi inputs name := by
@@ -482,7 +477,22 @@ private def Image.bounds (i : Image) : Bool :=
 def Image.valid (i : Image) : Bool := i.replay && i.bounds
 
 def linkMods (entryABI : EntryABI) (inputs : List ByteArray) (entry : KName) : Option Image :=
-  ((assemble {} entryABI inputs entry).map Prod.fst).filter Image.valid
+  ((assemble {} entryABI inputs entry).map Candidate.image).filter Image.valid
+
+theorem linkMods_standalone {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
+    writeStandaloneElf64Exe i.launch i.code = some i.elf := by
+  obtain ⟨candidate,_,rfl⟩ := Option.map_eq_some_iff.mp (Option.filter_eq_some_iff.mp h).1
+  exact candidate.written
+
+theorem linkMods_linked {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
+    Linked inputs entry i := by
+  obtain ⟨candidate,_,rfl⟩ := Option.map_eq_some_iff.mp (Option.filter_eq_some_iff.mp h).1
+  exact candidate.linked
+
+theorem linkMods_size {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
+    i.ir.funcs.size ≤ 65535 := by
+  obtain ⟨_,installed⟩ := linkMods_linked h
+  exact installed.bounded
 
 private structure Snapshot where
   parts : Parts := {}
@@ -503,7 +513,7 @@ private def relink (old : Snapshot) (abi : EntryABI) (inputs : List ByteArray) (
     {r // r = linkMods abi inputs entry} × Snapshot :=
   match h : assemble old.parts abi inputs entry with
   | none => (⟨none,by rw [linkMods,← assemble_eq old.parts,h]; rfl⟩,old)
-  | some (i,parts) =>
+  | some ⟨i,parts,_,_⟩ =>
     let (checked,next) := i.checkUsing old
     if ok : checked.val && i.bounds then
       (⟨some i,by
