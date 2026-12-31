@@ -136,6 +136,20 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 # Keep Replay ahead of the release archive in both statically linked tools.
 "$stock/bin/lean" -R "$hooks/src" -c "$obj/Replay.c" "$hooks/src/Lean/Replay.lean"
 "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Replay.c" -o "$obj/Replay.o"
+# ExprDefEq needs the new WHNF helpers at compile time. Override just this
+# import for code generation, leaving the installed release oleans intact.
+(
+    cd "$obj"
+    "$stock/bin/lean" -R "$hooks/src" -o WHNF.olean -c WHNF.c "$hooks/src/Lean/Meta/WHNF.lean"
+    cat > ExprDefEq.setup.json <<'EOF'
+{"name":"Lean.Meta.ExprDefEq","isModule":true,"dynlibs":[],"plugins":[],"options":{},
+ "importArts":{"Lean.Meta.WHNF":[["WHNF.olean"],["WHNF.ir.sig","WHNF.ir"]]}}
+EOF
+    "$stock/bin/lean" --setup ExprDefEq.setup.json -c ExprDefEq.c "$hooks/src/Lean/Meta/ExprDefEq.lean"
+    for mod in WHNF ExprDefEq; do
+        "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$mod.c" -o "$mod.o"
+    done
+)
 # Match the Linux release's .olean flags, version check and mapping policy.
 "${cxx[@]}" -DLEAN_USE_GMP -DLEAN_CHECK_OLEAN_VERSION -DLEAN_MMAP \
     -c "$hooks/src/library/module.cpp" -o "$root/obj/module.o"
@@ -148,7 +162,8 @@ link_lean_tool() {
         "$obj/instantiate.o" "$obj/interpreter.o" "$obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
-link_lean_tool -o "$root/bin/lean4-sinter" "$root/obj/main.o" "$root/obj/shell.o"
+# Resolve lean_whnf and lean_is_expr_def_eq before searching libLean.a.
+link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/WHNF.o" "$obj/ExprDefEq.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
 # Compile its own main and provide the worker path before kernel initialization.
 "$stock/bin/lean" -R "$hooks/src" -c "$obj/LeanChecker.c" "$hooks/src/LeanChecker.lean"
