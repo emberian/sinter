@@ -837,6 +837,8 @@ private def buildLocalFree (profileHeap : Bool) : SinterFunc :=
     let release ← reserveBlock
     let large ← reserveBlock
     let regular ← reserveBlock
+    let push ← reserveBlock
+    let flush ← reserveBlock
     let clearMarks ← reserveBlock
     let finish ← reserveBlock
     let link ← reserveBlock
@@ -872,15 +874,24 @@ private def buildLocalFree (profileHeap : Bool) : SinterFunc :=
     let cursor ← load64 heapViewId seg offCursor
     let same ← cmp .eq (← aluI .lshr64 cursor 6) word
     let remaining ← load64 heapViewId seg offLease
+    let active ← sel same remaining z
+    let marks ← acquire heapViewId addr offMarks
+    -- An outlined shell release can return to the current word just
+    -- like the inline one. Never resurrect a retired lease or carry
+    -- a marked slot into a subsequent allocation.
+    endBrCond (← sel (← alu .and64 marks bit) z active) push [] flush []
+    enterBlock push
+    store64 0 seg (← alu .or64 remaining bit) offLease
+    endRet z
+    enterBlock flush
     let summary ← load64 heapViewId seg offSummary
-    let remove ← alu .or64 bit (← sel same remaining z)
+    let remove ← alu .or64 bit active
     let keep ← negateBits remove
     clearBits addr keep 0
     store64 heapViewId addr (← alu .and64 owned keep) offOwned
     -- The owner and unused reservations cannot be new tracing roots.
     -- An already-clear mask needs no locked write. When any bit is
     -- set, retain the atomic AND to preserve concurrent sibling marks.
-    let marks ← acquire heapViewId addr offMarks
     endBrCond (← alu .and64 marks remove) clearMarks [] finish []
     enterBlock clearMarks
     let _ ← fetch .and64 0 addr keep offMarks
