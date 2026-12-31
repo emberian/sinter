@@ -100,7 +100,7 @@ for facet in "${lake_units[@]}"; do
         -c "$obj/$facet.c" "$hooks/src/lake/Lake/Build/$facet.lean"
     "$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/$facet.c" -o "$obj/$facet.c.o.export"
 done
-"$stock/bin/lean" -R "$src/src/lake" -c "$obj/LakeMain.c" "$src/src/lake/LakeMain.lean"
+LEAN_PATH="$obj/types" "$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/LakeMain.c" "$hooks/src/lake/LakeMain.lean"
 "$stock/bin/leanc" -O3 -DNDEBUG -c "$obj/LakeMain.c" -o "$obj/LakeMain.o"
 cp "$stock/lib/lean/libLake.a" "$lib/"
 # Multiple Lake namespaces can have a Module.c.o.export. Select by initializer.
