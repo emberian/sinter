@@ -225,13 +225,68 @@ private structure LocalPiece where
   retains : List (UInt16 × Bool)
   stencil : Stencil
 
+/-- Read-only toolchain rows. The outer index is just a routing hint.
+A hit still needs the full normalized declaration, positional ABI,
+callee metadata and final native replay. -/
+private structure StdlibBank where
+  compiler : UInt64
+  writing : Bool
+  rows : Std.HashMap (UInt64 × UInt64) ByteArray := {}
+  names : Std.HashSet UInt64 := {}
+
+private def read64 (b : ByteArray) (pos : Nat) : UInt64 :=
+  (CodeBuf.readU32LE b pos).toUInt64 ||| ((CodeBuf.readU32LE b (pos+4)).toUInt64 <<< 32)
+
+private def readBank (compiler : UInt64) (b : ByteArray) : Option StdlibBank := do
+  guard (b.size ≥ 24 && b.extract 0 8 == "SINTLIB1".toUTF8 && read64 b 8 == compiler)
+  let stop := b.size - 8
+  guard (hash (b.extract 0 stop) == read64 b stop)
+  let mut pos := 16
+  let mut bank : StdlibBank := {compiler, writing := false}
+  for _ in [:stop / 20] do
+    if pos == stop then break
+    guard (pos+20 ≤ stop)
+    let name := read64 b pos
+    let key := read64 b (pos+8)
+    let endPos := pos + 20 + (CodeBuf.readU32LE b (pos+16)).toNat
+    guard (endPos ≤ stop)
+    bank := {bank with rows := bank.rows.insert (name,key) (b.extract (pos+20) endPos),
+                       names := bank.names.insert name}
+    pos := endPos
+  guard (pos == stop && !bank.rows.isEmpty)
+  return bank
+
 structure Store where
+  private bank : Option StdlibBank := none
   direct : Sinter.Core.ModularSpec.DirectBank := {}
   routes : Std.HashMap String Sinter.Core.ModularSpec.Address := {}
   middle : Sinter.Frontend.ResidentMiddle.Store := {}
   private plans : Std.HashMap DeclConeHash Resident := {}
   private localPieces : Std.HashMap UInt64 LocalPiece := {}
   private entries : Std.HashMap (UInt64 × UInt64) Entry := {}
+
+/-- The compiler executable itself partitions toolchain builds. A bad
+header or incomplete file leaves the ordinary compiler available. -/
+def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store)) := do
+  if !write && !(← System.FilePath.pathExists path) then return none
+  let start ← IO.monoNanosNow
+  let compiler := hash (← IO.FS.readBinFile (← IO.appPath))
+  let bank ← if write then pure (some (StdlibBank.mk compiler true {} {})) else do
+    try pure (readBank compiler (← IO.FS.readBinFile path))
+    catch _ => pure none
+  if profile then
+    IO.eprintln s!"STDLIB loaded={(bank.map (·.rows.size)).getD 0} ns={(← IO.monoNanosNow)-start}"
+  let some bank := bank | return none
+  return some (← IO.mkRef {bank := some bank})
+
+/-- Called only after the complete executable passes native replay. -/
+def publishStdlib (ref : IO.Ref Store) (path : String) : IO Unit := do
+  let some bank := (← ref.get).bank | throw (IO.userError "missing stdlib builder")
+  unless bank.writing && !bank.rows.isEmpty do throw (IO.userError "no verified stdlib templates")
+  let mut b := (CodeBuf.empty 4096 |>.put "SINTLIB1".toUTF8).pushU64LE bank.compiler
+  for (key,row) in bank.rows do b := blob (putKey b key) row
+  OleanCatalog.publish path (b.pushU64LE (hash b.bytes)).bytes
+  IO.eprintln s!"STDLIB published={bank.rows.size}"
 
 /-- A digest is just a route. Recheck the ordered immutable manifest
 and the entire selected ordinal vector, including aliases. -/
@@ -583,10 +638,74 @@ private def Request.run (arm heap : Bool) (m : SinterModule) : Request → Optio
     let t ← generate arm heap m f d
     return ⟨← symbolic t k,some k.callees⟩
 
+private structure UnitResult where
+  piece : Piece
+  hit : Bool := false
+  record : Option ((UInt64 × UInt64) × ByteArray) := none
+
+/-- Resolve a template by exact local SSA and ABI. Movable call sites
+refer to slots in the current callee list. Rebinding them cannot retain
+addresses from the executable that built the bank. -/
+private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
+    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl))
+    (i : Nat) : Option UnitResult := do
+  let f ← m.funcs[i]?
+  let data := replayData f
+  let replacement := port.bind fun (k,text) => if k == i then some text else none
+  let key := do
+    let (bank,units,summaries) ← library
+    guard (rt ≤ i && replacement.isNone && units.names.contains f.name)
+    let name := hash f.name
+    guard (bank.writing || bank.names.contains name)
+    let d ← summaries[i-rt]?
+    guard (d.name == f.name && d.params.length == f.arity.toNat)
+    let k ← unitKey m f (summarize d) (← data.slots) heap arm
+    return (bank,k,(name,k.digest.1))
+  if let some (bank,k,id) := key then
+    if let some b := bank.rows[id]? then
+      if let some e := decode arm k b then
+        return {piece := ⟨e.stencil,some k.callees⟩, hit := true}
+  -- Keep liveness, allocation and encoding on the same worker. The
+  -- large decoded graph never has to cross the task boundary.
+  let t ← stencil arm heap m f (← data.native) replacement
+  let record := do
+    let (bank,k,id) ← key
+    guard bank.writing
+    let row ← symbolic t k
+    return (id,← encode ⟨k.signature,k.summary,row,false⟩)
+  return {piece := ⟨t,none⟩, record}
+
+private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
+    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :=
+  let rows := List.range' start (m.funcs.size - start)
+  (Sinter.Core.ParallelScc.stripedMap workers (compileRow m arm heap rt port library) rows).toArray.mapM id
+
+private theorem compileRows_eq (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
+    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :
+    compileRows workers m arm heap start rt port library =
+      compileRows 1 m arm heap start rt port library := by
+  simp only [compileRows,Sinter.Core.ParallelScc.stripedMap_eq]
+
+private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : SinterModule)
+    (start rt : Nat) (port : Option (Nat × List UInt8)) : IO (Option (Array Piece)) := do
+  let some rows := compileRows job.workers m arm heap start rt port (some (bank,job.units,job.summaries))
+    | return none
+  if bank.writing then
+    let mut entries := bank.rows
+    for row in rows do
+      if let some (id,bytes) := row.record then entries := entries.insert id bytes
+    job.store.modify fun s => {s with bank := some {bank with rows := entries}}
+  if job.profile then
+    IO.eprintln s!"STDLIB hits={rows.toList.countP (·.hit)} procedures={rows.size}"
+  return some (rows.map (·.piece))
+
 /-- Each miss is emitted as a single procedure with local branches
     resolved. Flow and register allocation are lazy even for disk hits. -/
 private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) :
     IO (Option (Array Piece)) := do
+  if !job.fast then
+    if let some bank := (← job.store.get).bank then
+      return ← prepareBank job bank arm heap m rt rt none
   let mut keys := #[]
   let mut rows := #[]
   for i in [rt:m.funcs.size] do
@@ -664,7 +783,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
       requests := requests.push (.hit ⟨t,none⟩)
     else
       requests := requests.push (.localMiss f data)
-  let results := Sinter.Core.ParallelScc.taskMap job.workers (Request.run arm heap m) requests.toList
+  let results := Sinter.Core.ParallelScc.stripedMap job.workers (Request.run arm heap m) requests.toList
   let mut pieces := Array.emptyWithCapacity requests.size
   let mut misses := 0
   for req in requests, result in results do
@@ -762,18 +881,23 @@ private def compilePieces (workers : Nat) (arm heap : Bool) (m : SinterModule)
     (plans : Nat → Option AllocPlan) :
     Option (Array Piece) := do
   guard (start + ds.size == m.funcs.size)
-  let order ← Sinter.Core.ParallelScc.nativeOrder start ds
-  Sinter.Core.ParallelScc.orderedMap workers order ds.size fun i => do
+  -- Templates use symbolic procedure IDs. Even recursive peers can be
+  -- compiled independently, without building a serial SCC permutation.
+  let compile := fun (i : Nat) => show Option Piece from do
     let f ← m.funcs[start+i]?
     let d ← ds[i]?
+    guard (d.blocks.all fun block => block.all fun
+      | .call _ _ _ j .. | .tailCall j .. => j.toNat < m.funcs.size
+      | _ => true)
     let replacement := port.bind fun (k,text) => if k == start+i then some text else none
     return ⟨← stencil arm heap m f d replacement (plans (start+i)),none⟩
+  (Sinter.Core.ParallelScc.stripedMap workers compile (List.range ds.size)).toArray.mapM id
 
 private theorem compilePieces_eq (workers : Nat) (arm heap : Bool) (m : SinterModule)
     (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8))
     (plans : Nat → Option AllocPlan) :
     compilePieces workers arm heap m start ds port plans = compilePieces 1 arm heap m start ds port plans := by
-  simp only [compilePieces,Sinter.Core.ParallelScc.orderedMap_eq workers]
+  simp only [compilePieces,Sinter.Core.ParallelScc.stripedMap_eq]
 
 def emitX64Planned (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
     (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none)
@@ -864,5 +988,31 @@ def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64
   let out := linkArm64 m heap seed policy pieces
   if job.profile then IO.eprintln s!"PROFILE cmx.spliceArm64 {(← IO.monoNanosNow)-start} ns"
   return out
+
+/-- Fresh process images can include the port in the same striped pass
+as runtime and user procedures. A toolchain hit skips allocation and
+encoding, then takes the very same linker and replay path. -/
+def processX64 (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
+    (port : Nat) (text : List UInt8) (origin : Option (PLift (Sinter.Perceus.HeapOrigin m)))
+    (cache : Option Job) : IO (Option (ByteArray × X64.X64ModWitness)) := do
+  let heap := origin.isSome
+  let replacement := some (port,text)
+  let pieces ← match cache with
+    | some job => do
+      if let some bank := (← job.store.get).bank then
+        if !job.fast then prepareBank job bank false heap m 0 policy.fixed replacement
+        else return none
+      else
+        let some seed := X64.processPrefix m policy.fixed port text origin | return none
+        return ← x64 job m heap seed policy
+    | none => pure ((compileRows workers m false heap 0 policy.fixed replacement none).map
+        fun rows => rows.map (·.piece))
+  let some pieces := pieces | return none
+  return linkX64 m heap {} policy pieces
+
+def processArm64 (workers : Nat) (m : SinterModule) (port : Nat) (text : List UInt8) :
+    Option (ByteArray × Arm64.Arm64ModWitness) := do
+  let rows ← compileRows workers m true false 0 0 (some (port,text)) none
+  linkArm64 m false {} {} (rows.map (·.piece))
 
 end Sinter.Backend.DeclCache

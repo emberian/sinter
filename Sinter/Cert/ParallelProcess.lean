@@ -10,19 +10,19 @@ open Sinter.Ir Sinter.Backend Sinter.Core.ParallelScc
 
 def wellFormed (jobs : Nat) (m : SinterModule) : Bool :=
   m.entryFunc.toNat < m.funcs.size &&
-    (taskMap jobs (WfFast.checkArray m.funcs) m.funcs.toList).all id
+    (stripedMap jobs (WfFast.checkArray m.funcs) m.funcs.toList).all id
 
 theorem wellFormed_eq (jobs : Nat) (m : SinterModule) :
     wellFormed jobs m = checkModuleWf m := by
-  rw [wellFormed,taskMap_eq,List.all_map,checkModuleWf_eq_fast]
+  rw [wellFormed,stripedMap_eq,List.all_map,checkModuleWf_eq_fast]
   rfl
 
 def decode (jobs : Nat) (m : SinterModule) : Option (Array DecodedFunc) :=
-  (taskMap jobs decodeNative m.funcs.toList).toArray.mapM id
+  (stripedMap jobs decodeNative m.funcs.toList).toArray.mapM id
 
 theorem decode_eq (jobs : Nat) (m : SinterModule) :
     decode jobs m = m.funcs.mapM decodeNative := by
-  rw [decode,taskMap_eq,← Array.toList_map,Array.toArray_toList,Array.mapM_map]
+  rw [decode,stripedMap_eq,← Array.toList_map,Array.toArray_toList,Array.mapM_map]
   rfl
 
 private abbrev Publish := NativeLayout → Option NativeLayout
@@ -123,13 +123,13 @@ def checkHeap (jobs : Nat) (p : Perceus.HeapProgram) (_wf : checkModuleWf p.ir =
   let os := offsetsX64 true m w
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   code.size < 2147483648 && w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-  checkLayout ((taskMap jobs (prepare os m w port text) (List.range m.funcs.size)).foldlM
+  checkLayout ((stripedMap jobs (prepare os m w port text) (List.range m.funcs.size)).foldlM
     publish {}) code w.observeTable
 
 theorem checkHeap_eq (jobs : Nat) (p : Perceus.HeapProgram) (wf : checkModuleWf p.ir = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) :
     checkHeap jobs p wf port text code w = checkHeapProcessX64 p wf port text code w := by
-  simp only [checkHeap,taskMap_eq,List.foldlM_map,publish_eq]
+  simp only [checkHeap,stripedMap_eq,List.foldlM_map,publish_eq]
   rfl
 
 /- Plain layouts thread the cursor through the instruction walk. Compute
@@ -185,7 +185,7 @@ def checkX64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
     (fun fetch => stepX64Cached os fetch false m w) port text
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-  checkLayout ((taskMap jobs job (List.range m.funcs.size)).foldlM publish {}) code w.observeTable
+  checkLayout ((stripedMap jobs job (List.range m.funcs.size)).foldlM publish {}) code w.observeTable
 
 theorem checkX64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) :
@@ -194,7 +194,7 @@ theorem checkX64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true
     plain_eq m w.funcs (·.entryOff) (·.alloc) 10 12
       (fun fetch => stepX64Cached (offsetsX64 false m w) fetch false m w) port text l i
       (by intro fn hf; simp only [stepX64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_some])
-  simp only [checkX64,taskMap_eq,List.foldlM_map,eq]
+  simp only [checkX64,stripedMap_eq,List.foldlM_map,eq]
   rfl
 
 def checkArm64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
@@ -205,7 +205,7 @@ def checkArm64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
     (fun fetch => stepArm64Cached os fetch false m w) port text
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty && text.length % 4 == 0 &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-  checkLayout ((taskMap jobs job (List.range m.funcs.size)).foldlM publish {}) code w.observeTable
+  checkLayout ((stripedMap jobs job (List.range m.funcs.size)).foldlM publish {}) code w.observeTable
 
 theorem checkArm64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : Arm64.Arm64ModWitness) :
@@ -214,7 +214,7 @@ theorem checkArm64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = tr
     plain_eq m w.funcs (·.entryOff) (·.alloc) 16 16
       (fun fetch => stepArm64Cached (offsetsArm64 false m w) fetch false m w) port text l i
       (by intro fn hf; simp only [stepArm64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_some])
-  simp only [checkArm64,taskMap_eq,List.foldlM_map,eq]
+  simp only [checkArm64,stripedMap_eq,List.foldlM_map,eq]
   rfl
 
 end Sinter.Cert.ParallelProcess

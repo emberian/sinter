@@ -24,20 +24,35 @@ def cursorInput (path : String) (explicit : Bool) (snapshot : Option ByteArray :
     return {bin,siblings,publicRules}
   return {bin}
 
-/-- The persistent toolchain catalog owns disk and resident unit identity.
-Ordinary jobs can index the supplied buffers directly. -/
+private def contractTags (path : String) (input : Cursor.Input) : IO (List (KName × KName)) := do
+  if isToolchain path then return []
+  match Cursor.contracts input with
+  | .ok tags => return tags
+  | .error e => throw (IO.userError s!"{path}: failed to read contracts: {e.describe}")
+
+/-- Check all project extensions, including modules outside the demanded
+cone. Keep their exact public and private buffers for the lazy walk.
+The toolchain still opens companions on demand. -/
 def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
-    (inputs required : List String) (roots : List KName) (snapshots : Array ByteArray) :
-    IO DecodedCone := do
-  -- Large jobs use the same public routing and on-demand companions
-  -- even when persistence is disabled. Small standalone buffers can
-  -- still use the packed cursor without a routing pass.
-  if inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
-      opts.enabled == some true || opts.libList.isSome then
-    return ← decodeOleanConeLazy ref opts inputs required roots snapshots
+    (inputs required : List String) (roots : List KName) (snapshots : Array ByteArray)
+    (discovered : Option (String × Cursor.Input) := none) :
+    IO (DecodedCone × List (KName × KName)) := do
+  let lazyIndex := inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
+      opts.enabled == some true || opts.libList.isSome
   let mut bins := #[]
-  for path in inputs do
-    bins := bins.push (← cursorInput path (required.contains path) snapshots[bins.size]?)
+  let mut project : ProjectInputs := {}
+  let mut tags := #[]
+  for path in inputs, i in [:inputs.length] do
+    if lazyIndex && isToolchain path then continue
+    let input ← match discovered with
+      | some (p,x) => if p == path then pure x else
+          cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
+      | none => cursorInput path (required.contains path) snapshots[i]? (!lazyIndex)
+    tags := tags ++ (← contractTags path input).toArray
+    if lazyIndex then project := project.insert path (input.bin,input.siblings)
+    else bins := bins.push input
+  if lazyIndex then
+    return (← decodeOleanConeLazy ref opts inputs required roots snapshots (project := project), tags.toList)
   let forest ← match OleanForest.build bins true with
     | .ok f => pure f
     | .error e => throw (IO.userError e.describe)
@@ -46,7 +61,7 @@ def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     if opts.profile then
       let proofs := cone.kenv.decls.countP fun | .thm .. => true | _ => false
       IO.eprintln s!"CONE cursor inputs={cone.inputCount} demanded={cone.decoded} signatures={cone.operational.erasedTheorems.length} proofs={proofs}"
-    return cone
+    return (cone,tags.toList)
   | .error err => throw (IO.userError err.describe)
 
 /-! Lean's C symbol spelling. String components use fixed-width hexadecimal

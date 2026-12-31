@@ -107,6 +107,8 @@ private structure CliOpts where
   workers : Option Nat := none
   catalog : CatalogOptions := {}
   units : Option (IO.Ref DeclCache.Store × LibraryUnits) := none
+  stdlib : Option (IO.Ref DeclCache.Store × LibraryUnits) := none
+  writeStdlib : Option String := none
   cache : Option DeclCache.Job := none
   replay : Option Replay.Session := none
   freshRuntime : Bool := false
@@ -147,7 +149,7 @@ private structure CliOpts where
 private def CliOpts.withSummaries (opts : CliOpts) (a : ExecutableArtifact) : CliOpts :=
   { opts with
     inspected := if opts.inspectCode then some a else none
-    cache := opts.units.map fun (store,units) =>
+    cache := (opts.stdlib <|> opts.units).map fun (store,units) =>
       ⟨store, units, a.summaries.toArray, opts.profile, opts.fast, opts.workers.getD 1⟩ }
 
 private def CliOpts.rowJobs (opts : CliOpts) (count : Nat) :=
@@ -164,8 +166,8 @@ private def mapSuffix (jobs start : Nat) (pass : SinterFunc → SinterFunc) (m :
     {n // n = Sinter.Opt.mapFrom start pass m} :=
   let fs := m.funcs.toList
   ⟨{m with funcs := (fs.take start ++
-    Core.ParallelScc.taskMap jobs pass (fs.drop start)).toArray}, by
-      rw [Core.ParallelScc.taskMap_eq]
+    Core.ParallelScc.stripedMap jobs pass (fs.drop start)).toArray}, by
+      rw [Core.ParallelScc.stripedMap_eq]
       rfl⟩
 
 private def optimizeLinked (opts : CliOpts) (rt : Nat) (m : SinterModule) :
@@ -207,6 +209,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     parseArgs rest {opts with requests := opts.requests ++ (← contractList .zero_alloc xs)}
   | "--enforce-no-pap" :: xs :: rest, opts => do
     parseArgs rest {opts with requests := opts.requests ++ (← contractList .no_pap xs)}
+  | "--write-stdlib-cache" :: path :: rest, opts =>
+    parseArgs rest {opts with writeStdlib := some path}
   | "--catalog" :: path :: rest, opts =>
     parseArgs rest { opts with catalog := { opts.catalog with path := some path, enabled := some true } }
   | "--cache-catalog" :: rest, opts =>
@@ -751,6 +755,19 @@ private def runtimeRoots (opts : CliOpts) : List Nat :=
   else if opts.exe || opts.launch.isSome then (launchRoots opts).map UInt16.toNat
   else [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
 
+/-- Both relocation and the inverse call-site check use the ordered
+schedule. Expose the original linker equation to every heap proof. -/
+private def linkRuntime (opts : CliOpts) (size : Nat) (roots : List Nat) (m : SinterModule) :
+    Option {p // Sinter.Opt.pruneUnreachableRuntime size roots m = some p} := do
+  let schedule := lowerSchedule (opts.rowJobs m.funcs.size)
+  let p ← (Sinter.Opt.pruneWith schedule.val.map size roots m).attach
+  return ⟨p.val,by
+    have h : Sinter.Opt.pruneWith schedule.val.map size roots m =
+        Sinter.Opt.pruneUnreachableRuntime size roots m := by
+      rw [schedule.property]
+      exact Sinter.Opt.pruneWith_eq size roots m
+    exact h.symm.trans p.property⟩
+
 /-- Keep the existing symbols for all retained runtime procedures. User
     exports must survive, in order, including aliases of the same function. -/
 private def linkedExports (p : Sinter.Opt.RuntimeSlice) (users : List (String × Nat)) :
@@ -771,7 +788,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     Sinter.Perceus.ArrayLayout.prepare, procAllocIdx]
   let roots := extra.map UInt16.toNat ++ runtimeRoots opts
   let size := if opts.profileHeap then (flightRuntime true).size else processRuntime.size
-  let some linked := (Sinter.Opt.pruneUnreachableRuntime size roots raw).attach | do
+  let some linked := linkRuntime opts size roots raw | do
     IO.eprintln "sinterc: failed to link process runtime"
     return 1
   let p := linked.val
@@ -824,8 +841,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let some path := opts.output | return 2
   if opts.target == some .arm64 then
     let some bytes := NativePorts.Darwin.processPort | return 1
-    let some ds := ParallelProcess.decode jobs mod | return 1
-    let some (code,layout) := DeclCache.emitArm64 (opts.workers.getD 1) mod false {} {} ds (some (port,bytes)) | do
+    let some (code,layout) := DeclCache.processArm64 jobs mod port bytes | do
       IO.eprintln "sinterc: ARM64 process emission failed"
       return 1
     let emitted ← phaseTime opts "backend.emitArm64" ready
@@ -840,13 +856,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     return rc
   let policy : FoldPolicy := ⟨p.rtCount,[entry]⟩
   let some text := NativePorts.X64Asm.linuxPortFor mod port (arity != 0) | return 1
-  let image ← match (opts.withSummaries artifact).cache with
-    | some job => do
-      let some seed := X64.processPrefix mod p.rtCount port text pin | return 1
-      DeclCache.x64 job mod pin.isSome seed policy
-    | none => do
-      let some ds := ParallelProcess.decode jobs mod | return 1
-      pure (DeclCache.emitX64 (opts.workers.getD 1) mod pin.isSome {} policy ds (some (port,text)))
+  let image ← DeclCache.processX64 jobs mod policy port text pin (opts.withSummaries artifact).cache
   let some (code,layout) := image | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
@@ -932,7 +942,7 @@ private def emitLowered (opts : CliOpts) (artifact : ExecutableArtifact)
       pure (artifact.ssa,0,artifact.exports,none)
     else do
       let link := if opts.fast && !opts.freshRuntime then linkFastRuntime
-        else Sinter.Opt.pruneUnreachableRuntime rt.size
+        else fun roots m => (linkRuntime opts rt.size roots m).map Subtype.val
       let some p := link (runtimeRoots opts) artifact.ssa
         | IO.eprintln "sinterc: failed to link runtime"; return 1
       let some exports := linkedExports p artifact.exports
@@ -1108,15 +1118,13 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       let .ok (checked,lowered) := result | return (match result with | .error rc => rc | _ => 1)
       let artifact := checked.val
       have compiled := checked.property
-      let some linked := (Sinter.Opt.pruneUnreachableRuntime runtimeFuncs.size (runtimeRoots opts)
-          artifact.ssa).attach | IO.eprintln "sinterc: failed to link runtime"; return 1
+      let some linked := linkRuntime opts runtimeFuncs.size (runtimeRoots opts) artifact.ssa | IO.eprintln "sinterc: failed to link runtime"; return 1
       let p := linked.val
       let some exports := linkedExports p artifact.exports
           | IO.eprintln "sinterc: missing user export after linking"; return 1
       let linkedAt ← phaseTime opts "linkRuntime" lowered
-      let result ← if opts.units.isNone then pure (prepareMiddle p.rtCount p.ir) else do
-        let out ← optimizeLinked opts p.rtCount p.ir
-        pure (PreparedMiddle.mk out.val (prepareReplay out.val) out.property)
+      let out ← optimizeLinked opts p.rtCount p.ir
+      let result : PreparedMiddle p.rtCount p.ir := ⟨out.val,prepareReplay out.val,out.property⟩
       let cache := (runtimeRows linked.property result).getD result.cache
       let _ ← phaseTime opts "Regions" linkedAt
       let program : Sinter.Perceus.HeapProgram := ⟨result.ir, by
@@ -1133,8 +1141,7 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
         return 1
       | .ok artifact =>
         unless ← enforce opts artifact do return 1
-        let some linked := (Sinter.Opt.pruneUnreachableRuntime runtimeFuncs.size (runtimeRoots opts)
-            artifact.ssa).attach | IO.eprintln "sinterc: failed to link trusted runtime"; return 1
+        let some linked := linkRuntime opts runtimeFuncs.size (runtimeRoots opts) artifact.ssa | IO.eprintln "sinterc: failed to link trusted runtime"; return 1
         let p := linked.val
         let some exports := linkedExports p artifact.exports
             | IO.eprintln "sinterc: missing user export after linking"; return 1
@@ -1260,6 +1267,12 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         { rawOpts with autoEntries := true }
       else
         rawOpts
+    if opts.writeStdlib.isSome && (opts.mode != "compile-olean" || !opts.exe || opts.fast ||
+        opts.catalog.fastPanic || opts.wasm || opts.noRuntime || opts.freshRuntime ||
+        opts.pluginMode || opts.profileHeap || opts.target == some .arm64 || jobs.isSome ||
+        opts.catalog.libList.isNone || opts.catalog.enabled == some false) then
+      IO.eprintln "sinterc: --write-stdlib-cache requires a verified x86-64 executable with --lib-list"
+      return 2
     if opts.catalog.fastPanic && (opts.mode != "compile-olean" || opts.pluginMode || opts.wasm) then
       IO.eprintln "sinterc: --fast-panic requires standalone native compile-olean"
       return 2
@@ -1352,10 +1365,13 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         return 2
       let start ← IO.monoNanosNow
       let mut opts := opts
+      let mut targetInput := none
       let roots ← do
         if opts.autoEntries then
           let some path := opts.inputs.getLast? | return 2
-          match Cursor.discover (← cursorInput path (opts.privateInputs.contains path) (compileRules := false)) with
+          let input ← cursorInput path (opts.privateInputs.contains path) (compileRules := !opts.noCsimp)
+          targetInput := some (path,input)
+          match Cursor.discover input with
           | .error err =>
             IO.eprintln s!"sinterc: failed to decode target .olean: {err.describe}"
             return 1
@@ -1385,12 +1401,27 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
       let policy := { opts.catalog with profile := opts.profile, compileRules := !opts.noCsimp
                                         workers := opts.workers.getD 1 }
       let result ← (compileCone catalog policy
-        opts.inputs opts.privateInputs roots snapshots).toBaseIO
-      let .ok cone := result | do
+        opts.inputs opts.privateInputs roots snapshots targetInput).toBaseIO
+      let .ok (cone,tags) := result | do
         if let .error err := result then IO.eprintln s!"sinterc: failed to decode input cone: {err}"
         return 1
       let decoded ← phaseTime opts "decodeOlean" start
-      let units ← if opts.catalog.fastPanic || opts.noCsimp || opts.freshRuntime || opts.pluginMode || opts.wasm ||
+      -- An installed bank is read-only. Keep the normal resident
+      -- compiler for batch requests, which can also reuse erasure.
+      let bankPath := opts.writeStdlib <|> opts.catalog.path.bind fun path => do
+        let file := System.FilePath.mk path
+        guard (file.fileName == some "sinter-catalog.bin")
+        return ((file.parent.getD ".") / "sinter-stdlib.cache").toString
+      let stdlib ← if opts.exe && !opts.fast && !opts.catalog.fastPanic && !opts.freshRuntime &&
+          !opts.noRuntime && !opts.wasm && !opts.pluginMode && !opts.profileHeap && jobs.isNone &&
+          opts.target != some .arm64 && opts.catalog.enabled != some false then do
+        match bankPath, cone.units with
+        | some path,some lib => do
+          let ref ← DeclCache.openStdlib path opts.writeStdlib.isSome opts.profile
+          pure (ref.map (·,lib))
+        | _,_ => pure none
+        else pure none
+      let units ← if stdlib.isSome || opts.catalog.fastPanic || opts.noCsimp || opts.freshRuntime || opts.pluginMode || opts.wasm ||
           opts.noRuntime || opts.catalog.enabled == some false then pure none else
         cone.units.mapM fun u => do
           let ref ← match store with
@@ -1405,21 +1436,15 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
               opts.catalog.enabled != some false then some (ref,⟨"",{},none⟩)
           else none
         | _,_ => units
-      opts := {opts with units}
+      opts := {opts with units, stdlib}
       -- Compile original bodies. Never install a rule whose witness was
       -- not verified, and keep the ordinary CLI strict by default.
       let merged := if opts.noCsimp then {cone.kenv with csimpRules := []} else cone.kenv
-      for path in opts.inputs do
-        if isToolchain path then continue
-        let input ← cursorInput path (opts.privateInputs.contains path) (compileRules := false)
-        match Cursor.contracts input with
-        | .error e => IO.eprintln s!"sinterc: failed to read contracts: {e.describe}"; return 1
-        | .ok tags =>
-          for (decl,kind) in tags do
-            let some c := GlassBox.Contract.parse kind.toString
-              | IO.eprintln s!"sinterc: unknown contract {kind}"; return 1
-            let target := ((merged.csimpRules.find? (·.srcConst == decl)).map (·.targetConst)).getD decl
-            opts := {opts with tags := (target.toString,c) :: opts.tags}
+      for (decl,kind) in tags do
+        let some c := GlassBox.Contract.parse kind.toString
+          | IO.eprintln s!"sinterc: unknown contract {kind}"; return 1
+        let target := ((merged.csimpRules.find? (·.srcConst == decl)).map (·.targetConst)).getD decl
+        opts := {opts with tags := (target.toString,c) :: opts.tags}
       if opts.pluginMode && !opts.tags.isEmpty then
         IO.eprintln "sinterc: cannot check attributes in the plugin adapter"
         return 1
@@ -1434,7 +1459,12 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
                 if ev.miss.isNone then IO.eprintln s!"RULE {ev.rule.name} fired phase={ev.phase.number} in {root}"
       let prepared := if opts.pluginMode then OleanLower.prepare merged else merged
       let _ ← phaseTime opts "conePrune+OleanLower" decoded
-      runCompileKEnv prepared opts ops (if opts.catalog.fastPanic then none else cone.views) save
+      let rc ← runCompileKEnv prepared opts ops (if opts.catalog.fastPanic then none else cone.views) save
+      if rc == 0 then
+        if let some path := opts.writeStdlib then
+          let some (ref,_) := stdlib | IO.eprintln "sinterc: missing toolchain inputs"; return 1
+          DeclCache.publishStdlib ref path
+      return rc
     | "compile-machkenv" =>
       match opts.inputs with
       | [path] =>

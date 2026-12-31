@@ -119,11 +119,35 @@ shared=(-lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared)
 
 # Index immutable release paths once. Project oleans stay outside this catalog.
 find "$stock"/lib/lean/{Init,Std,Lean,Lake}{,.olean} -name '*.olean' | LC_ALL=C sort > "$lib/sinter-oleans.txt"
-echo 'def main : IO Unit := IO.println "sinter"' > "$obj/Smoke.lean"
+# Exercise the string, collection, name and JSON paths used by command
+# line programs. Only procedures from the pinned manifest can enter the
+# bank. Replay a second, read-only build before installing the worker.
+cat > "$obj/Smoke.lean" <<'LEAN'
+import Lean
+
+def main (args : List String) : IO Unit := do
+  if args.isEmpty then
+    IO.println "sinter"
+  else
+    let mut counts : Std.HashMap String Nat := {}
+    for s in args do
+      counts := counts.insert s (counts.getD s 0 + 1)
+    for (s,n) in counts.toList do
+      IO.println s!"{s} {n}"
+    let values := args.filterMap String.toNat?
+    let names := values.map fun n => Lean.Name.num .anonymous n
+    let set := names.foldl (fun s n => s.insert n) ({} : Std.HashSet Lean.Name)
+    IO.println s!"{set.size} {values.sum} {names.length} {(values.toArray.qsort (· < ·)).toList}"
+    let json := Lean.Json.mkObj (counts.toList.map fun (s,n) => (s,Lean.toJson n))
+    IO.println json.compress
+LEAN
 "$stock/bin/lean" -R "$obj" -o "$obj/Smoke.olean" "$obj/Smoke.lean"
-"$root/providers/bin/sinterc" compile-olean --lib-list "$lib/sinter-oleans.txt" "$obj/Smoke.olean" \
-    --catalog "$lib/sinter-catalog.bin" --allow-partial --jobs "${LEAN_NUM_THREADS:-4}" --exe -o "$obj/smoke"
+smoke=("$root/providers/bin/sinterc" compile-olean --lib-list "$lib/sinter-oleans.txt" "$obj/Smoke.olean"
+    --catalog "$lib/sinter-catalog.bin" --allow-partial --jobs "${LEAN_NUM_THREADS:-4}" --fuel 2048 --exe --verify)
+"${smoke[@]}" --write-stdlib-cache "$lib/sinter-stdlib.cache" -o "$obj/smoke"
 test "$("$obj/smoke")" = sinter
+"${smoke[@]}" -o "$obj/smoke-replayed"
+cmp "$obj/smoke" "$obj/smoke-replayed"
 
 printf '#define LEAN_GITHASH "%s"\n' "$revision" > "$root/obj/githash.h"
 cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++

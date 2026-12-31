@@ -1898,6 +1898,10 @@ private def readSource (path : String) (compileRules : Bool)
   let r ← readPublic path snapshot
   return (← checked path ((catalog path r compileRules).run {})).1
 
+/-- Project contract discovery and the cone walk share one snapshot.
+An empty array records the absence of companions at the time of the read. -/
+abbrev ProjectInputs := Std.HashMap String (ByteArray × Array ByteArray)
+
 private structure PublicRow where
   keys : Array UInt64
   count : Nat
@@ -1907,11 +1911,12 @@ private structure PublicRow where
 /-- Workers only own public bytes. Drop toolchain buffers before the
 join, then insert routes in manifest order, including duplicate hashes. -/
 private def scanPublic (paths : Array String) (workers : Nat) (retain compileRules : Bool)
-    (snapshots : Array ByteArray := #[]) : IO (Array PublicRow) := do
+    (snapshots : Array ByteArray := #[]) (project : ProjectInputs := {}) : IO (Array PublicRow) := do
   let scan := fun (lo hi : Nat) => do
     let mut rows := #[]
     for i in [lo:hi] do
-      let (keys,src) ← readSource paths[i]! compileRules snapshots[i]?
+      let path := paths[i]!
+      let (keys,src) ← readSource path compileRules ((project[path]?.map Prod.fst) <|> snapshots[i]?)
       let flag := if !src.isMod then 0 else if src.rules.isEmpty then 1 else 2
       rows := rows.push (PublicRow.mk keys src.count flag (if retain then some src else none))
     pure rows
@@ -2069,14 +2074,21 @@ private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptio
   return (some lib,rest)
 
 private def openSource (src : Source) (explicit compileRules : Bool) (file : Nat) (idx : ConeIndex)
-    (logical := false) :
+    (logical := false) (siblings : Option (Array ByteArray) := none) :
     IO (ConeFile × ConeIndex × Nat) := do
   let path := src.path
-  let r ← if explicit || (src.isMod && (← hasCompanions path)) then do
-      let server ← IO.FS.readBinFile (path ++ ".server")
-      let priv ← IO.FS.readBinFile (path ++ ".private")
-      checked path (companionRegion src.pub.bin server priv)
-    else pure src.pub
+  let r ← match siblings with
+    | some parts => do
+      if !explicit && (!src.isMod || parts.isEmpty) then pure src.pub
+      else
+        let #[server,priv] := parts | throw (IO.userError s!"{path}: missing companions")
+        checked path (companionRegion src.pub.bin server priv)
+    | none => do
+      if explicit || (src.isMod && (← hasCompanions path)) then
+        let server ← IO.FS.readBinFile (path ++ ".server")
+        let priv ← IO.FS.readBinFile (path ++ ".private")
+        checked path (companionRegion src.pub.bin server priv)
+      else pure src.pub
   let initial : DecodeCache := ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
   let visible ← if !compileRules then pure (some []) else
     if r.parts.isEmpty || explicit then pure none
@@ -2151,7 +2163,7 @@ private def immutableUnits (lib : Library) (imports : Array ConeFile)
     project index. Selections, proof visibility and DAG state are job-local. -/
 def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     (inputs required : List String) (roots : List KName)
-    (snapshots : Array ByteArray := #[]) (logical := false) : IO DecodedCone := do
+    (snapshots : Array ByteArray := #[]) (logical := false) (project : ProjectInputs := {}) : IO DecodedCone := do
   let start ← IO.monoNanosNow
   -- A logical cone must not reuse an executable catalog or its headers.
   let opts := if logical then
@@ -2168,7 +2180,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   if !required.isEmpty then
     for path in paths, i in [:paths.size] do
       if required.contains path then load := i :: load
-  let rows ← scanPublic localPaths.toArray opts.workers true opts.compileRules snapshots
+  let rows ← scanPublic localPaths.toArray opts.workers true opts.compileRules snapshots project
   for row in rows do
     let i := paths.size + sources.size
     let some src := row.source | throw (IO.userError "missing public module")
@@ -2224,6 +2236,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
       else
         let some src := sources[i-paths.size]? | throw (IO.userError "missing module")
         let (f,next,extra) ← openSource src (required.contains src.path) opts.compileRules files.size idx logical
+          (project[src.path]?.map Prod.snd)
         companionPairs := companionPairs + extra / 2
         reads := reads + extra
         files := files.push { f with order := i }
