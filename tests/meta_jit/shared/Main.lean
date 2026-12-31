@@ -16,6 +16,28 @@ open Lean.IR
 @[extern "sinter_test_payload"] opaque runPayload
   (pack readDouble readSingle literal global : Decl) : IO Unit
 
+@[extern "sinter_test_rc"] opaque runRC
+  (shared testTag bump drop replace discard : Decl) : IO Unit
+
+private def checkRC : IO Unit := do
+  let unary := fun name borrow ty body => Decl.fdecl name #[⟨⟨1⟩, borrow, .tobject⟩] ty body
+    { maxVar := 2, maxJp := 0 }
+  let flag := fun (n : Nat) => FnBody.vdecl ⟨2⟩ .uint8 (.lit (.num n)) (.ret (.var ⟨2⟩))
+  let shared := unary `shared true .uint8
+    (.vdecl ⟨2⟩ .uint8 (.isShared ⟨1⟩) (.ret (.var ⟨2⟩)))
+  let testTag := unary `testTag true .uint8
+    (.case `T ⟨1⟩ .tobject #[.ctor ⟨`a, 42, 0, 0, 0⟩ (flag 1), .default (flag 0)])
+  let bump := unary `bump false .tobject
+    (.inc ⟨1⟩ 257 true false (.ret (.var ⟨1⟩)))
+  let drop := unary `drop false .uint8 (.dec ⟨1⟩ 1 true false (flag 0))
+  let replace := Decl.fdecl `replace #[⟨⟨1⟩, false, .object⟩, ⟨⟨2⟩, false, .object⟩] .object
+    (.vdecl ⟨3⟩ .tobject (.reset 2 ⟨1⟩)
+      (.vdecl ⟨4⟩ .object (.reuse ⟨3⟩ ⟨`b, 42, 2, 0, 0⟩ true #[.erased, .var ⟨2⟩])
+        (.ret (.var ⟨4⟩)))) { maxVar := 4, maxJp := 0 }
+  let discard := unary `discard false .tobject
+    (.vdecl ⟨2⟩ .tobject (.reset 2 ⟨1⟩) (.dec ⟨2⟩ 1 true false (.ret .erased)))
+  runRC shared testTag bump drop replace discard
+
 private def checkPayload : IO Unit := do
   let types : Array IRType := #[.usize, .float, .float32, .uint32, .uint16, .uint8]
   let ps := types.mapIdx fun i t => Param.mk ⟨i+1⟩ true t
@@ -66,5 +88,6 @@ def main : IO Unit := do
   let words := (Array.range 16).map fun i => Param.mk ⟨i+1⟩ false .uint64
   runBoxes (.fdecl `lastWord words .uint64 (.ret (.var ⟨16⟩)) { maxVar := 16, maxJp := 0 })
   checkPayload
+  checkRC
   for n in [1:17] do checkEscape n
   IO.println "shared symbol, escaped closures and reference counts passed"

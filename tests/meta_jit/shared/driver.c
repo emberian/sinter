@@ -188,3 +188,77 @@ LEAN_EXPORT lean_obj_res sinter_test_payload(obj pack, obj read_double, obj read
     lean_dec(t);
     return lean_io_result_mk_ok(lean_box(0));
 }
+
+// The raw probes expose intermediate counts that an owning adapter would hide.
+LEAN_EXPORT lean_obj_res sinter_test_rc(obj shared, obj test_tag, obj bump, obj drop,
+                                      obj replace, obj discard) {
+    if (!cls) cls = lean_register_external_class(count_drop, visit);
+    void *ctx = api->boxed.create(), *s, *t, *b, *d;
+    if (!ctx || !api->compile_pair(ctx, shared, &s) || !api->compile_pair(ctx, test_tag, &t) ||
+        !api->compile_pair(ctx, bump, &b) || !api->compile_pair(ctx, drop, &d)) abort();
+    uint64_t (*is_shared)(void *, obj) = s, (*tag42)(void *, obj) = t;
+    obj (*inc257)(void *, obj) = b;
+    uint64_t (*dec1)(void *, obj) = d;
+    obj (*swap)(obj, obj) = api->boxed.compile(ctx, replace);
+    obj (*clear)(obj) = api->boxed.compile(ctx, discard);
+    if (!s || !t || !b || !d || !swap || !clear) abort();
+    lean_dec(shared);
+    lean_dec(test_tag);
+    lean_dec(bump);
+    lean_dec(drop);
+    lean_dec(replace);
+    lean_dec(discard);
+
+    lean_object persistent = {.m_rc = 0, .m_tag = 42};
+    obj frozen[] = {lean_box(42), &persistent};
+    for (unsigned i = 0; i < 2; ++i) {
+        obj x = frozen[i];
+        if (!is_shared(NULL, x) || !tag42(NULL, x) || inc257(NULL, x) != x) abort();
+        dec1(NULL, x);
+    }
+    if (persistent.m_rc != 0 || tag42(NULL, lean_box(43))) abort();
+    for (int mt = 0; mt <= 1; ++mt) {
+        unsigned drops = 0;
+        obj x = lean_alloc_external(cls, &drops);
+        if (mt) lean_mark_mt(x);
+        if (is_shared(NULL, x) != mt || inc257(NULL, x) != x ||
+            lean_internal_get_rc(x) != (mt ? -258 : 258)) abort();
+        for (int i = 257; i >= 1; --i) {
+            if (!is_shared(NULL, x)) abort();
+            dec1(NULL, x);
+            if (lean_internal_get_rc(x) != (mt ? -i : i) || drops) abort();
+        }
+        dec1(NULL, x);
+        if (drops != 1) abort();
+    }
+
+    // Shared and MT inputs keep their original fields and tag. A unique
+    // input must donate the allocation or safely release its cleared token.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        for (unsigned keep = 0; keep < 2; ++keep) {
+            unsigned old = 0, fresh = 0;
+            obj x = lean_alloc_ctor(7, 2, 0);
+            lean_ctor_set(x, 0, lean_alloc_external(cls, &old));
+            lean_ctor_set(x, 1, lean_alloc_external(cls, &old));
+            if (mode == 2) lean_mark_mt(x);
+            if (mode) lean_inc(x);
+            if (tag42(NULL, x)) abort();
+            if (keep) {
+                obj y = swap(x, lean_alloc_external(cls, &fresh));
+                if ((x == y) != (mode == 0) || !tag42(NULL, y) || is_shared(NULL, y) ||
+                    lean_ctor_get(y, 0) != lean_box(0) || fresh) abort();
+                lean_dec(y);
+                if (fresh != 1) abort();
+            } else if (clear(x) != lean_box(0)) abort();
+            if (mode) {
+                if (old || lean_obj_tag(x) != 7 || lean_internal_get_rc(x) != (mode == 2 ? -1 : 1))
+                    abort();
+                lean_dec(x);
+            }
+            if (old != 2) abort();
+        }
+    }
+    api->boxed.destroy(ctx);
+    puts("inline tags, RC, reset, reuse and discarded tokens passed");
+    return lean_io_result_mk_ok(lean_box(0));
+}

@@ -20,6 +20,20 @@
 #include <string.h>
 
 _Static_assert(sizeof(lean_object) == 8 && sizeof(void *) == 8, "expected 64-bit Lean ABI");
+_Static_assert(offsetof(lean_object, m_rc) == 0 && sizeof(int) == 4, "expected 32-bit RC at byte 0");
+_Static_assert(LEAN_RC_INC_MAX >= 1024, "inline increments must fit Lean's sticky RC range");
+
+// m_tag is a bit-field, so C forbids offsetof(lean_object, m_tag).
+// Check the byte layout used by the emitter and probe the actual bit-fields
+// before registering any executable code, even in release builds.
+struct header_bytes { int32_t rc; uint16_t cs_sz; uint8_t other, tag; };
+_Static_assert(sizeof(struct header_bytes) == sizeof(lean_object) &&
+               offsetof(struct header_bytes, tag) == 7, "expected tag at byte 7");
+static bool compatible_header(void) {
+    const lean_object o = {.m_rc = 1, .m_cs_sz = 2, .m_other = 3, .m_tag = 0xab};
+    const struct header_bytes bytes = {1, 2, 3, 0xab};
+    return !memcmp(&o, &bytes, sizeof o) && (uintptr_t)lean_box(0) == 1;
+}
 
 struct sinter_meta_api_v1 {
     void *(*create)(void);
@@ -42,13 +56,12 @@ extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __at
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
 extern lean_obj_res lean_sinter_meta_signature(lean_obj_arg) __attribute__((weak));
 extern b_lean_obj_res lean_sinter_meta_init_global(b_lean_obj_arg) __attribute__((weak));
+extern lean_obj_res sinter_meta_empty_imports(size_t);
+extern lean_obj_res sinter_meta_remember(lean_obj_arg, lean_obj_arg, uint64_t, uint64_t, size_t);
 extern lean_obj_res sinter_meta_inputs(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t,
                                      lean_obj_arg, lean_obj_arg);
 
-static uint64_t tag(lean_object *x) { return lean_obj_tag(x); }
-// The IR asks for the complement of exclusivity, including MT and persistent objects.
-static uint64_t is_shared(lean_object *x) { return !lean_is_exclusive(x); }
 static void drop(lean_object *x, size_t n) { while (n--) lean_dec(x); }
 static lean_object *alloc(unsigned tag, unsigned n, unsigned bytes) {
     return lean_alloc_ctor(tag, n, bytes);
@@ -67,12 +80,6 @@ static lean_object *reset(lean_object *x, size_t n) {
         return lean_box(0);
     }
     for (size_t i = 0; i < n; ++i) lean_ctor_release(x, i);
-    return x;
-}
-
-static lean_object *reuse(unsigned tag, unsigned n, unsigned bytes, lean_object *x, unsigned update) {
-    if (lean_is_scalar(x)) return alloc(tag, n, bytes);
-    if (update) lean_ctor_set_tag(x, tag);
     return x;
 }
 
@@ -287,15 +294,12 @@ static lean_object *runtime;
 static lean_object *make_runtime(void) {
     lean_object *a = lean_mk_empty_array();
 #define ADD(key, fn) a = lean_array_push(a, pair(lean_mk_string(key), (uintptr_t)(fn)))
-    ADD("tag", tag);
     ADD("drop", drop);
+    ADD("decRefCold", lean_dec_ref_cold);
     ADD("del", lean_del_object);
-    ADD("isShared", is_shared);
-    ADD("inc", lean_inc_n);
+    ADD("inc", lean_inc_ref_n);
     ADD("alloc", alloc);
     ADD("reset", reset);
-    ADD("reuse", reuse);
-    ADD("setTag", lean_ctor_set_tag);
     ADD("retain", retain);
     ADD("loadConst", load_const);
     ADD("box32bits", box32bits);
@@ -357,7 +361,7 @@ static void *create(void) {
     if (!ctx->arena) { free(ctx); return NULL; }
     ctx->arena->token = lean_alloc_external(arena_class, ctx->arena);
     lean_mark_mt(ctx->arena->token);
-    ctx->imports = lean_mk_empty_array();
+    ctx->imports = sinter_meta_empty_imports(16);
     return ctx;
 }
 
@@ -373,16 +377,9 @@ static void destroy(void *state) {
 static void remember(struct context *ctx, obj decl, uintptr_t raw, uintptr_t boxed) {
     // Nullary IR reads go through loadConst, never through direct calls.
     if (!lean_array_size(lean_ctor_get(decl, 1))) return;
-    size_t n = lean_array_size(ctx->imports);
-    size_t i = 0;
-    while (i < n && lean_ctor_get(lean_array_uget_borrowed(ctx->imports, i), 0) != decl) ++i;
-    if (i == n && !raw && n >= MAX_MISSES + ctx->arena->count) return;
     lean_inc(decl);
-    obj entry = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(entry, 0, decl);
-    lean_ctor_set(entry, 1, pair(lean_box_uint64(raw), boxed));
-    ctx->imports = i == n ? lean_array_push(ctx->imports, entry)
-                          : lean_array_uset(ctx->imports, i, entry);
+    ctx->imports = sinter_meta_remember(ctx->imports, decl, raw, boxed,
+                                        MAX_MISSES + ctx->arena->count);
 }
 
 // Persistent code cache. Hash only the semantic inputs. A separate checksum
@@ -711,7 +708,8 @@ static const struct sinter_meta_api_v3 provider = {{{create, compile, destroy}, 
 
 LEAN_EXPORT lean_obj_res initialize_sinter_meta_jit(uint8_t builtin) {
     lean_object *r = initialize_sinter_Sinter_Jit_MetaAbiBridge(builtin);
-    if (lean_io_result_is_ok(r) && (lean_register_sinter_meta_v3 || lean_register_sinter_meta_v2 ||
+    if (compatible_header() && lean_io_result_is_ok(r) &&
+        (lean_register_sinter_meta_v3 || lean_register_sinter_meta_v2 ||
                                     lean_register_sinter_meta_v1)) {
         if (!runtime) {
             arena_class = lean_register_external_class(release_arena, visit_arena);

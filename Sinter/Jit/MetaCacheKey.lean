@@ -9,6 +9,22 @@ set_option autoImplicit false
 namespace Sinter.Jit.MetaAbiBridge.Cache
 open Lean.IR Sinter.Backend
 
+/-- One index per provider context. Cache keys and emitted calls must see
+    the same bindings, including a previous miss promoted to a raw entry. -/
+abbrev ImportIndex := Std.HashMap FunId (Decl × UInt64 × UInt64)
+
+def index (deps : Imports) : ImportIndex :=
+  deps.foldr (fun item m => m.insert item.1.name item) {}
+
+@[export sinter_meta_empty_imports]
+def emptyImports (capacity : USize) : ImportIndex :=
+  Std.HashMap.emptyWithCapacity capacity.toNat
+
+@[export sinter_meta_remember]
+def remember (deps : ImportIndex) (d : Decl) (raw boxed : UInt64) (limit : USize) : ImportIndex :=
+  if raw == 0 && deps.size ≥ limit.toNat then deps
+  else deps.insert d.name (d, raw, boxed)
+
 private structure Inputs where
   buf : ByteArray := ByteArray.emptyWithCapacity 512
   ids : Std.HashMap FunId Nat := {}
@@ -120,7 +136,7 @@ private def header (d : Decl) : Write Unit := do
 
 -- Follow the same name and owning-wrapper precedence as the emitter. Unrelated
 -- declarations in a process, their order and ASLR must not perturb the key.
-private def collect (root : Decl) (deps : Imports) (signature : FunId → Option Decl) :
+private def collect (root : Decl) (deps : ImportIndex) (signature : FunId → Option Decl) :
     Write Imports := do
   let mut group := #[root]
   let mut published := #[]
@@ -133,11 +149,11 @@ private def collect (root : Decl) (deps : Imports) (signature : FunId → Option
     body b 4096
     for f in (← get).refs do
       if group.any (·.name == f) then byte 0; continue
-      let mut found := deps.find? (·.1.name == f)
+      let mut found := deps[f]?
       if found.isNone then
         if let some base := unwrapped? f then
           if group.any (·.name == base) then byte 1; continue
-          found := deps.find? (·.1.name == base)
+          found := deps[base]?
       if let some (decl, raw, boxed) := found then
         if raw == 0 && boxed == 0 then
           byte 2; name decl.name
@@ -153,9 +169,12 @@ private def collect (root : Decl) (deps : Imports) (signature : FunId → Option
   return published
 
 @[export sinter_meta_inputs]
-def inputs (root : Decl) (deps : Imports) (signature : FunId → Option Decl) :
+def indexedInputs (root : Decl) (deps : ImportIndex) (signature : FunId → Option Decl) :
     Option (ByteArray × Imports) := do
   let (published, s) ← (collect root deps signature).run {}
   return (s.buf, published)
+
+def inputs (root : Decl) (deps : Imports) (signature : FunId → Option Decl) :=
+  indexedInputs root (index deps) signature
 
 end Sinter.Jit.MetaAbiBridge.Cache

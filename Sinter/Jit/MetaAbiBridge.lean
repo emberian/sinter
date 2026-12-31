@@ -27,7 +27,7 @@ private structure LocalFn where
   deriving Inhabited
 
 private structure Context extends LocalFn where
-  deps : Imports
+  deps : Cache.ImportIndex
   rt : Runtime
   resolve : Resolve
   signature : FunId → Option Decl
@@ -37,6 +37,76 @@ private structure Context extends LocalFn where
   voids : List VarId
   floats : List VarId
 
+private def useVar (counts : Array Nat) (x : VarId) :=
+  counts.modify x.idx (· + 1)
+
+private def useArg (counts : Array Nat) : Arg → Array Nat
+  | .var x => useVar counts x
+  | .erased => counts
+
+private def useExpr (counts : Array Nat) : Expr → Array Nat
+  | .ctor _ ys | .fap _ ys | .pap _ ys => ys.foldl useArg counts
+  | .reuse x _ _ ys | .ap x ys => ys.foldl useArg (useVar counts x)
+  | .reset _ x | .proj _ x | .uproj _ x | .sproj _ _ x
+  | .box _ x | .unbox x | .isShared x => useVar counts x
+  | .lit _ => counts
+
+private def countUses (b : FnBody) (counts : Array Nat) (fuel : Nat) : Option (Array Nat) := do
+  let fuel+1 := fuel | failure
+  match b with
+  | .vdecl x _ e k =>
+    -- The return shortcut consumes this expression directly in RAX.
+    if let .ret (.var y) := k then
+      if x == y then return useExpr counts e
+    countUses k (useExpr counts e) fuel
+  | .jdecl _ _ v k => countUses k (← countUses v counts fuel) fuel
+  | .set x _ a k => countUses k (useArg (useVar counts x) a) fuel
+  | .uset x _ y k | .sset x _ _ y _ k => countUses k (useVar (useVar counts x) y) fuel
+  | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ k | .del x k =>
+    countUses k (useVar counts x) fuel
+  | .case _ x _ alts =>
+    guard (alts.size ≤ 256)
+    alts.foldlM (fun a alt => countUses alt.body a fuel) (useVar counts x)
+  | .ret a => return useArg counts a
+  | .jmp _ ys => return ys.foldl useArg counts
+  | .unreachable => failure
+
+private inductive Home where
+  | reg (r : PReg)
+  | spill (word : Nat)
+  | unused
+  deriving Inhabited
+
+private structure Frame where
+  homes : Array Home := #[]
+  saved : Array PReg := #[]
+  words : Nat := 0
+  deriving Inhabited
+
+/-- Give each hot slot one home for the entire procedure, including join
+    points and tail loops. All five registers survive both raw and C calls.
+    Raw meta entries pass the arena explicitly and do not pin R15. -/
+private def allocate (b : FnBody) (slots : Nat) : Option Frame := do
+  let mut counts ← countUses b (Array.replicate (slots+1) 0) 4096
+  let mut homes := Array.replicate (slots+1) Home.unused
+  let mut saved := #[]
+  for r in #[rbx, r12, r13, r14, r15] do
+    let mut best := 0
+    for h : i in [1:counts.size] do
+      if counts[i] > counts[best]! then best := i
+    if best == 0 then break
+    homes := homes.set! best (.reg r)
+    counts := counts.set! best 0
+    saved := saved.push r
+  -- Saved registers occupy the first words below RBP. Compact all spills
+  -- below them and omit destinations with no reads.
+  let mut words := saved.size
+  for h : i in [1:counts.size] do
+    if counts[i] > 0 then
+      words := words + 1
+      homes := homes.set! i (.spill words)
+  return ⟨homes, saved, words⟩
+
 private structure Output where
   buf : CodeBuf := CodeBuf.empty 512
   labels : Array Nat := #[]
@@ -45,6 +115,7 @@ private structure Output where
   -- immediate field of a MOVABS, never to a literal with the same bits.
   relocs : Array (Nat × String) := #[]
   plugin : Bool := false
+  frame : Frame := {}
   -- Slot zero is never a source. Ordinary emission and labels kill the fact.
   raxSlot : Nat := 0
   deriving Inhabited
@@ -63,22 +134,42 @@ private def bindLabel (i : Nat) : Emit Unit :=
 private def branch (opc : Encoding) (i : Nat) : Emit Unit :=
   emit (opc ++ Encoding.fix (.func i) .rel32)
 
-private def enter (words : Nat) : Emit Unit :=
-  -- ENDBR64 at both indirect entry points, including inter-image calls.
-  emit (Encoding.four 0xf3 0x0f 0x1e 0xfa ++ encPush rbp ++ encMov64rr rbp rsp ++
-        encGrp1Imm true 5 rsp (Int.ofNat ((words+1)/2*16)))
-
-private def finish : Emit Unit := emit (Encoding.two 0xc9 0xc3)
-
 private def displacement (i : Nat) : Int := -(8 * Int.ofNat i)
 
-private def save (i : Nat) (r : PReg) : Emit Unit :=
-  emit (encStore64Disp rbp r (displacement i))
+private def enter (frame : Frame) : Emit Unit := do
+  -- ENDBR64 at both indirect entry points, including inter-image calls.
+  modify fun s => {s with frame}
+  emit (Encoding.four 0xf3 0x0f 0x1e 0xfa ++ encPush rbp ++ encMov64rr rbp rsp)
+  for r in frame.saved do emit (encPush r)
+  let bytes := (frame.words+1)/2*16 - frame.saved.size*8
+  if bytes != 0 then emit (encGrp1Imm true 5 rsp bytes)
 
-private def readSlot (r : PReg) (i : Nat) : Emit Unit :=
-  modify fun s =>
-    let inst := if s.raxSlot == i then encMov64rr r rax else encLoad64Disp r rbp (displacement i)
-    { s with buf := inst.emit s.buf, raxSlot := if r == rax then i else s.raxSlot }
+private def finish : Emit Unit := do
+  let frame := (← get).frame
+  unless frame.saved.isEmpty do
+    if frame.words != frame.saved.size || frame.words % 2 != 0 then
+      emit (Encoding.two 0x48 0x8d ++ memBaseDisp rsp rbp (displacement frame.saved.size))
+    for r in frame.saved.reverse do emit (encPop r)
+  emit (Encoding.two 0xc9 0xc3)
+
+-- The owning adapter has a separate frame and retains its original arguments.
+private def Frame.home (f : Frame) (i : Nat) : Home :=
+  f.homes[i]?.getD (.spill i)
+
+private def save (i : Nat) (r : PReg) : Emit Unit := do
+  match (← get).frame.home i with
+  | .reg dst => emit (encMov64rr dst r)
+  | .spill word => emit (encStore64Disp rbp r (displacement word))
+  | .unused => pure ()
+
+private def readSlot (r : PReg) (i : Nat) : Emit Unit := do
+  let s ← get
+  let src := if s.raxSlot == i then Home.reg rax else s.frame.home i
+  let inst ← match src with
+    | .reg src => pure (encMov64rr r src)
+    | .spill word => pure (encLoad64Disp r rbp (displacement word))
+    | .unused => failure
+  modify fun s => {s with buf := inst.emit s.buf, raxSlot := if r == rax then i else s.raxSlot}
 
 private def argument (c : Context) (r : PReg) (a : Arg) : Emit Unit := do
   match a with
@@ -121,10 +212,48 @@ private def runtimeCall (c : Context) (name : String) : Emit Unit := do
   guard (addr != 0)
   callAt addr
 
-private def rc (c : Context) (op : String) (n : Nat) : Emit Unit := do
+-- test al,1 / jz heap / shr rax,1 / jmp done / heap: movzx eax,byte [rax+7]
+private def objectTag : Encoding :=
+  Encoding.four 0xa8 1 0x74 6 ++ encShiftImm true 5 rax 1 ++
+  Encoding.two 0xeb 4 ++ Encoding.four 0x0f 0xb6 0x40 7
+
+private def testScalar : Encoding := Encoding.four 0x40 0xf6 0xc7 1  -- test dil,1
+
+-- Scalars, MT and persistent objects all fail the exclusivity test.
+-- Writing EAX first leaves the high bits clear after SETNE AL.
+private def isShared : Encoding :=
+  encMov64ri rax 1 ++ testScalar ++ Encoding.two 0x75 6 ++
+  Encoding.three 0x83 0x3f 1 ++ Encoding.three 0x0f 0x95 0xc0
+
+/-- RDI holds the object. A single aligned 32-bit read distinguishes ST,
+    persistent and MT counts. Only positive counts can be written locally.
+    The runtime handles sticky counts, atomic updates and final release. -/
+private def rc (c : Context) (inc : Bool) (n : Nat) : Emit Unit := do
   guard (n ≤ 1024)
-  emit (encMov64ri rsi n.toUInt64)
-  runtimeCall c op
+  if n == 0 then return
+  if !inc && n != 1 then
+    emit (encMov64ri rsi n.toUInt64)
+    return ← runtimeCall c "drop"
+  let done ← fresh
+  let cold ← fresh
+  branch (testScalar ++ Encoding.two 0x0f 0x85) done
+  emit (Encoding.two 0x8b 7) -- mov eax,[rdi]
+  if inc then
+    branch (Encoding.four 0x85 0xc0 0x0f 0x8e) cold -- test eax,eax / jle
+    emit (encGrp1Imm false 0 rax n)
+  else
+    branch (encGrp1Imm false 7 rax 1 ++ Encoding.two 0x0f 0x8e) cold
+    emit (encGrp1Imm false 5 rax 1)
+  branch (Encoding.three 0x89 7 0xe9) done -- mov [rdi],eax / jmp
+  bindLabel cold
+  -- INC arrives with ZF set for a persistent object. DROP compared to 1.
+  unless inc do emit (Encoding.two 0x85 0xc0)
+  branch (Encoding.two 0x0f 0x84) done
+  if inc || (← get).plugin then
+    emit (encMov64ri rsi n.toUInt64)
+    runtimeCall c (if inc then "inc" else "drop")
+  else runtimeCall c "decRefCold"
+  bindLabel done
 
 private def unboxRax (ty : IRType) : Emit Unit := do
   guard (ty.isScalar && wordType ty)
@@ -167,7 +296,7 @@ private def withStack (words : Nat) (k : Emit Unit) : Emit Unit := do
     objects can alias the result, and the raw IR already contains its own RC ops. -/
 private def adapter (c : Context) : Emit Unit := do
   let ps := c.fn.params
-  enter (ps.size + 1)
+  enter {words := ps.size + 1}
   for i in [:ps.size] do incoming true i
   let regs := regCount false
   withStack (ps.size - regs) do
@@ -186,7 +315,7 @@ private def adapter (c : Context) : Emit Unit := do
     for h : i in [:ps.size] do
       if release ps[i] then
         readSlot rdi (i+1)
-        rc c "drop" 1
+        rc c false 1
     readSlot rax (ps.size+1)
   if c.fn.resultType.isScalar then boxRax c c.fn.resultType
   finish
@@ -230,7 +359,7 @@ private def Entry.arity : Entry → Nat
 private def lookup (c : Context) (f : FunId) : Emit (Option Entry) := do
   if let some l := (← get).group.find? (·.fn.name == f) then
     return some (.localFn l)
-  let some (d, raw, boxed) := c.deps.find? (·.1.name == f) | return none
+  let some (d, raw, boxed) := c.deps[f]? | return none
   if raw == 0 && boxed == 0 then return some (.localFn (← enqueue d))
   guard (raw != 0 && boxed != 0)
   return some (.published d raw boxed)
@@ -244,7 +373,7 @@ private def withVector (c : Context) (ys : Array Arg) (k : Emit Unit) : Emit Uni
       emit (encStore64Disp rsp rax (Int.ofNat (8*i)))
     k
 
-/-- Keep all sources in their frame slots until the last register and
+/-- Keep all sources in their assigned homes until the last register and
     stack argument has been read. This also stages parallel loop copies. -/
 private def withArgs (c : Context) (boxed : Bool) (ys : Array Arg) (k : Emit Unit) : Emit Unit := do
   let regs := regCount boxed
@@ -490,6 +619,35 @@ private def storeField (c : Context) (x : VarId) (off : Nat) (a : Arg) (t : IRTy
     | _ => Encoding.two 0x48 0x89
   emit (op ++ memBaseDisp rcx rax (Int.ofNat (8 + off)))
 
+private def setTag (tag : Nat) : Emit Unit := do
+  guard (tag < 244)
+  emit (Encoding.four 0xc6 0x40 7 tag.toUInt8) -- mov byte [rax+7],tag
+
+private def reset (c : Context) (n : Nat) (x : VarId) : Emit Unit := do
+  guard (n < 256)
+  argument c rdi (.var x)
+  -- Bound the unrolled code for large constructors.
+  if n > 4 then
+    emit (encMov64ri rsi n.toUInt64)
+    return ← runtimeCall c "reset"
+  let shared ← fresh
+  let done ← fresh
+  branch (Encoding.three 0x83 0x3f 1 ++ Encoding.two 0x0f 0x85) shared
+  emit (encMov64rr rax rdi)
+  for i in [:n] do
+    let off := Int.ofNat (8+8*i)
+    emit (encLoad64Disp rdi rax off)
+    rc c false 1
+    -- Reload after a possible cold call. As in lean_ctor_release, a
+    -- discarded token must never decrement the moved fields again.
+    argument c rax (.var x)
+    emit (Encoding.two 0x48 0xc7 ++ memBaseDisp 0 rax off ++ u32LE 1)
+  branch (Encoding.one 0xe9) done
+  bindLabel shared
+  rc c false 1
+  emit (encMov64ri rax 1)
+  bindLabel done
+
 private def constructor (c : Context) (i : CtorInfo) (ys : Array Arg)
     (reuse : Option (VarId × Bool) := none) : Emit Unit := do
   let bytes := 8 * i.usize + i.ssize
@@ -497,12 +655,20 @@ private def constructor (c : Context) (i : CtorInfo) (ys : Array Arg)
   if i.isScalar then
     guard reuse.isNone
     return ← emit (encMov64ri rax (i.cidx*2+1).toUInt64)
-  emit (encMov64ri rdi i.cidx.toUInt64 ++ encMov64ri rsi i.size.toUInt64 ++ encMov64ri rdx bytes.toUInt64)
+  let alloc := do
+    emit (encMov64ri rdi i.cidx.toUInt64 ++ encMov64ri rsi i.size.toUInt64 ++ encMov64ri rdx bytes.toUInt64)
+    runtimeCall c "alloc"
   if let some (x, update) := reuse then
-    argument c rcx (.var x)
-    emit (encMov64ri r8 (if update then 1 else 0))
-    runtimeCall c "reuse"
-  else runtimeCall c "alloc"
+    let freshBlock ← fresh
+    let fields ← fresh
+    argument c rax (.var x)
+    branch (Encoding.four 0xa8 1 0x0f 0x85) freshBlock
+    if update then setTag i.cidx
+    branch (Encoding.one 0xe9) fields
+    bindLabel freshBlock
+    alloc
+    bindLabel fields
+  else alloc
   for h : j in [:ys.size] do
     argument c rcx ys[j]
     emit (encStore64Disp rax rcx (Int.ofNat (8+8*j)))
@@ -522,15 +688,11 @@ private def expression (c : Context) (ty : IRType) (e : Expr) : Emit Unit := do
     emit (encMov64ri rdi ptr)
     runtimeCall c "retain"
   | .ctor i ys => constructor c i ys
-  | .reset n x =>
-    guard (n < 256)
-    argument c rdi (.var x)
-    emit (encMov64ri rsi n.toUInt64)
-    runtimeCall c "reset"
+  | .reset n x => reset c n x
   | .reuse x i update ys => constructor c i ys (some (x, update))
   | .isShared x =>
     argument c rdi (.var x)
-    runtimeCall c "isShared"
+    emit isShared
   | .proj i x | .uproj i x => field c x (8*i) ty
   | .sproj i off x => field c x (8*i+off) ty
   | .box t x => argument c rax (.var x); boxRax c t
@@ -590,10 +752,8 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
     storeField c x (8*i+off) (.var y) t
     body c joins k fuel
   | .setTag x tag k =>
-    guard (tag < 244)
-    argument c rdi (.var x)
-    emit (encMov64ri rsi tag.toUInt64)
-    runtimeCall c "setTag"
+    argument c rax (.var x)
+    setTag tag
     body c joins k fuel
   | .del x k =>
     -- Discard an unused reuse token without releasing moved fields again.
@@ -602,14 +762,12 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
     body c joins k fuel
   | .inc x n _ _ k | .dec x n _ _ k =>
     argument c rdi (.var x)
-    rc c (if b matches .inc .. then "inc" else "drop") n
+    rc c (b matches .inc ..) n
     body c joins k fuel
   | .case _ x ty alts =>
     guard (wordType ty && !alts.isEmpty && alts.size ≤ 256)
-    if ty.isScalar then argument c rax (.var x)
-    else
-      argument c rdi (.var x)
-      runtimeCall c "tag"
+    argument c rax (.var x)
+    unless ty.isScalar do emit objectTag
     -- Lean IR cases are exhaustive. Each arm terminates or jumps, so the
     -- fall-through path still has the discriminant in RAX.
     for h : i in [:alts.size] do
@@ -635,14 +793,16 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
   | _ => failure
 
 private def generate (c : Context) (b : FnBody) : Emit Unit := do
+  let some frame := allocate b c.slots | failure
   let plugin := (← get).plugin
   bindLabel c.boxed
   unless plugin do adapter c
   bindLabel c.raw
-  enter c.slots
+  enter frame
   let ps := c.fn.params
   for h : i in [:ps.size] do
     guard (ps[i].x.idx == i+1)
+    if frame.home (i+1) matches .unused then continue
     incoming plugin i
     if plugin && ps[i].ty.isScalar then
       -- The upper bits of narrow SysV arguments are unspecified.
@@ -652,7 +812,7 @@ private def generate (c : Context) (b : FnBody) : Emit Unit := do
   bindLabel c.loop
   body c [] b 4096
 
-private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : Resolve)
+private def generateGroup (d : Decl) (deps : Cache.ImportIndex) (rt : Runtime) (resolve : Resolve)
     (arena : UInt64) (signature : FunId → Option Decl) (resource : Resource → UInt64) : Emit Nat := do
   let root ← enqueue d
   for i in [:maxFunctions] do
@@ -680,18 +840,23 @@ where
       discard <| enqueue d
     for l in (← get).group do
       let .fdecl _ _ _ b info := l.fn | failure
-      generate ⟨l, #[], #[], fun _ => 0, fun _ => none, fun _ => 0, 0, info.maxVar, [], []⟩ b
+      generate ⟨l, {}, #[], fun _ => 0, fun _ => none, fun _ => 0, 0, info.maxVar, [], []⟩ b
 
 /-- Publish only a complete group. The root's owning entry starts at zero. -/
 @[export sinter_meta_emit]
-def compileImage (d : Decl) (deps : Imports) (rt : Runtime)
-    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)
-    (signature : FunId → Option Decl := fun _ => none)
-    (resource : Resource → UInt64 := fun _ => 0) : Option (ByteArray × Nat × Array (Nat × String)) := do
+private def compileIndexed (d : Decl) (deps : Cache.ImportIndex) (rt : Runtime)
+    (resolve : Resolve) (arena : UInt64) (signature : FunId → Option Decl)
+    (resource : Resource → UInt64) : Option (ByteArray × Nat × Array (Nat × String)) := do
   let (raw, out) ← (generateGroup d deps rt resolve arena signature resource).run {}
   guard (out.buf.size ≤ maxCodeBytes)
   let resolved ← out.buf.resolve out.labels #[]
   return (resolved.bytes, out.labels[raw]!, out.relocs)
+
+def compileImage (d : Decl) (deps : Imports) (rt : Runtime)
+    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)
+    (signature : FunId → Option Decl := fun _ => none)
+    (resource : Resource → UInt64 := fun _ => 0) :=
+  compileIndexed d (Cache.index deps) rt resolve arena signature resource
 
 def compile (d : Decl) (deps : Imports) (rt : Runtime)
     (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)

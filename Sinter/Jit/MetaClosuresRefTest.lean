@@ -59,7 +59,7 @@ private def signature (n : Nat) : Array Param :=
 
 private def scalar (n : Nat) :=
   compile (.fdecl `test (signature n) .uint64 (.ret (.var ⟨1⟩))
-    { maxVar := n, maxJp := 0 }) #[] #[("box64", 1), ("drop", 2)]
+    { maxVar := n, maxJp := 0 }) #[] #[("box64", 1), ("decRefCold", 2)]
 
 #guard (scalar 0).isNone && (scalar 17).isNone
 #guard (Array.range 16).all fun i => (scalar (i+1)).isSome
@@ -75,6 +75,32 @@ private def frame (n : Nat) :=
 #guard (compile (.fdecl `borrow #[⟨⟨1⟩, true, .uint16⟩] .uint16
   (.ret (.var ⟨1⟩)) { maxVar := 1, maxJp := 0 }) #[] #[]).isSome
 #guard (compile (probe (.ctor ⟨`payload, 0, 0, 128, 0⟩ #[])) #[] #[("alloc", 1)]).isNone
+
+-- No helper dependency for inspecting scalars and heap headers. Only the
+-- allocation fallback and cold decrements need relocations for small reuse.
+#guard (compile (probe (.isShared ⟨1⟩)) #[] #[]).isSome
+#guard (compile (probe (.reset 2 ⟨1⟩)) #[] #[("decRefCold", 1)]).isSome
+#guard (compile (probe (.reuse ⟨1⟩ ⟨`K, 1, 1, 0, 0⟩ false #[value]))
+  #[] #[("alloc", 1)]).isSome
+#guard (compile (probe (.reset 256 ⟨1⟩)) #[] #[("reset", 1), ("decRefCold", 2)]).isNone
+
+-- The five most frequent sources are x2..x6, even though x1 arrives first.
+-- They live across alloc, and the caller's values must be restored in reverse.
+private def hot : Option ByteArray := do
+  let ps := (Array.range 6).map fun i => Param.mk ⟨i+1⟩ false .object
+  let args := ps.map fun p => Arg.var p.x
+  let fields := args ++ args.extract 1 6
+  let b := FnBody.vdecl ⟨7⟩ .object (.ctor ⟨`node, 0, fields.size, 0, 0⟩ fields)
+    (.ret (.var ⟨7⟩))
+  let (bytes, off) ← compile (.fdecl `hot ps .object b {maxVar := 7, maxJp := 0})
+    #[] #[("alloc", 1)]
+  return bytes.extract off bytes.size
+
+#guard hot.any fun bytes =>
+  bytes.extract 8 17 == ⟨#[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]⟩ &&
+  bytes.extract 21 28 == ⟨#[0x48, 0x89, 0x75, 0xd0, 0x48, 0x89, 0xd3]⟩ &&
+  bytes.extract (bytes.size - 11) bytes.size ==
+    ⟨#[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc9, 0xc3]⟩
 
 -- A chain of consecutive uses should not read the preceding spill from RBP.
 private def linear : Option ByteArray := do
@@ -98,7 +124,7 @@ private def chain (n : Nat) : Option Nat := do
       .vdecl ⟨17⟩ .uint64 (.fap (name (i+1)) args) (.ret (.var ⟨17⟩)))
     { maxVar := 17, maxJp := 0 }
   let deps := (Array.range (n-1)).map fun i => (link (i+1), 0, 0)
-  let (bytes, _) ← compile (link 0) deps #[("box64", 1), ("drop", 2)]
+  let (bytes, _) ← compile (link 0) deps #[("box64", 1), ("decRefCold", 2)]
   return bytes.size
 
 #guard (chain 128).any fun n => 65536 < n && n ≤ 512 * 1024
