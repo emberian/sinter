@@ -51,6 +51,22 @@ private def useExpr (counts : Array Nat) : Expr → Array Nat
   | .box _ x | .unbox x | .isShared x => useVar counts x
   | .lit _ => counts
 
+-- These consumers fetch their first operand before emitting any code.
+-- The following expression can therefore read a single-use result from
+-- RAX even when it has no register or spill slot of its own.
+private def forwards (x : VarId) : FnBody → Bool
+  | .case _ y .. | .inc y .. | .dec y .. | .del y .. | .set y ..
+  | .setTag y .. | .sset y .. | .uset y .. => x == y
+  | .vdecl _ _ e _ =>
+    match e with
+    | .proj _ y | .uproj _ y | .sproj _ _ y | .box _ y | .unbox y
+    | .reset _ y | .reuse y .. | .isShared y | .ap y _ => x == y
+    | .fap (.str base _) ys =>
+      ys.size ≤ 2 && ys[0]? == some (.var x) &&
+        [`Nat, `UInt8, `UInt16, `UInt32, `UInt64, `USize].contains base
+    | _ => false
+  | _ => false
+
 private def countUses (b : FnBody) (counts : Array Nat) (fuel : Nat) : Option (Array Nat) := do
   let fuel+1 := fuel | failure
   match b with
@@ -58,7 +74,10 @@ private def countUses (b : FnBody) (counts : Array Nat) (fuel : Nat) : Option (A
     -- The return shortcut consumes this expression directly in RAX.
     if let .ret (.var y) := k then
       if x == y then return useExpr counts e
-    countUses k (useExpr counts e) fuel
+    let counts := useExpr counts e
+    unless forwards x k do return ← countUses k counts fuel
+    let counts ← countUses k counts fuel
+    return counts.modify x.idx (fun n => if n == 1 then 0 else n)
   | .jdecl _ _ v k => countUses k (← countUses v counts fuel) fuel
   | .set x _ a k => countUses k (useArg (useVar counts x) a) fuel
   | .uset x _ y k | .sset x _ _ y _ k => countUses k (useVar (useVar counts x) y) fuel
@@ -544,6 +563,39 @@ private def loadConst (c : Context) (f : FunId) (ty : IRType) : Emit Unit := do
     runtimeCall c "loadConst"
   if ty.isScalar then unboxRax ty
 
+/-- Both operands are borrowed. Preserve RDI and RSI until the last
+    overflow test so the runtime can promote the original small Nats. -/
+private def natOp (c : Context) (ty : IRType) (f : FunId) : Emit Unit := do
+  let slow ← fresh
+  let done ← fresh
+  -- The low bit of the intersection is set only for two immediates.
+  emit (encMov32rr rax rdi ++ encBinRr false 0x21 rax rsi)
+  branch (Encoding.four 0xa8 1 0x0f 0x84) slow
+  match f with
+  | `Nat.add =>
+    -- (2a+1) - 1 + (2b+1). Carry means the tagged sum needs a heap box.
+    emit (Encoding.four 0x48 0x8d 0x47 0xff ++ encBinRr true 0x01 rax rsi)
+    branch (Encoding.two 0x0f 0x82) slow
+  | `Nat.sub =>
+    -- Saturate to zero on unsigned borrow, then set the tag.
+    emit (encMov64ri rcx 0 ++ encMov64rr rax rdi ++ encBinRr true 0x29 rax rsi ++
+      Encoding.four 0x48 0x0f 0x42 0xc1 ++ encGrp1Imm true 1 rax 1)
+  | `Nat.mul =>
+    -- The nonnegative signed 64-bit range is exactly the small Nat range.
+    emit (encMov64rr rax rdi ++ encShiftImm true 5 rax 1 ++
+      encMov64rr rcx rsi ++ encShiftImm true 5 rcx 1 ++ encImulRr true rax rcx)
+    branch (Encoding.two 0x0f 0x80) slow
+    emit (encShiftImm true 4 rax 1 ++ encGrp1Imm true 1 rax 1)
+  | `Nat.decEq | `Nat.decLe | `Nat.decLt =>
+    let cc := if f == `Nat.decEq then 4 else if f == `Nat.decLt then 2 else 6
+    emit (encBinRr true 0x39 rdi rsi ++ encSetccRax cc)
+  | _ => failure
+  branch (Encoding.one 0xe9) done
+  bindLabel slow
+  runtimeCall c f.toString
+  narrowResult ty
+  bindLabel done
+
 private def applyFn (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
   if ys.isEmpty then return ← loadConst c f ty
   if c.cell == 0 then
@@ -579,8 +631,7 @@ private def applyFn (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : E
     let #[a, b] := ys | failure
     argument c rdi a
     argument c rsi b
-    runtimeCall c f.toString
-    narrowResult ty
+    natOp c ty f
   | .str base op =>
     let width := match base with
       | `UInt8 => 8
@@ -706,13 +757,20 @@ private abbrev Joins := List (JoinPointId × Nat × Array Param)
 /-- Read all sources before overwriting any destination (including cycles). -/
 private def jump (c : Context) (label : Nat) (ps : Array Param) (ys : Array Arg) : Emit Unit := do
   guard (ys.size == ps.size && ys.size ≤ maxParams)
-  withArgs c false ys do
-    for h : i in [:ps.size] do
-      guard (wordType ps[i].ty && 0 < ps[i].x.idx && ps[i].x.idx ≤ c.slots)
-      if i < regCount false then save ps[i].x.idx (abiArgReg i)
+  -- Invariant loop parameters already occupy the right register or slot.
+  let mut dests := #[]
+  let mut args := #[]
+  for p in ps, a in ys do
+    guard (wordType p.ty && 0 < p.x.idx && p.x.idx ≤ c.slots)
+    if a == .var p.x then continue
+    dests := dests.push p.x.idx
+    args := args.push a
+  withArgs c false args do
+    for h : i in [:dests.size] do
+      if i < regCount false then save dests[i] (abiArgReg i)
       else
         emit (encLoad64Disp rax rsp (Int.ofNat (8*(i - regCount false))))
-        save ps[i].x.idx rax
+        save dests[i] rax
   branch (Encoding.one 0xe9) label
 
 private def addVoids (ps : Array Param) (acc : List VarId) :=

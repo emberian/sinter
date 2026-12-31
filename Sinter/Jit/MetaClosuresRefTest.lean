@@ -102,7 +102,8 @@ private def hot : Option ByteArray := do
   bytes.extract (bytes.size - 11) bytes.size ==
     ⟨#[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc9, 0xc3]⟩
 
--- A chain of consecutive uses should not read the preceding spill from RBP.
+-- The temporary in a chain of consecutive uses stays in RAX. Only the
+-- incoming parameter needs a saved register, and the chain has no spills.
 private def linear : Option ByteArray := do
   let b := FnBody.vdecl ⟨2⟩ .uint16 (.fap `UInt16.neg #[ref])
     (.vdecl ⟨3⟩ .uint16 (.fap `UInt16.neg #[value]) (.ret (.var ⟨3⟩)))
@@ -111,7 +112,10 @@ private def linear : Option ByteArray := do
   return bytes.extract off bytes.size
 
 #guard linear.any fun bytes =>
-  !(Array.range bytes.size).any fun i => bytes.extract i (i+4) == ⟨#[0x48, 0x8b, 0x45, 0xf0]⟩
+  bytes.extract 8 13 == ⟨#[0x53, 0x48, 0x83, 0xec, 8]⟩ &&
+  !(Array.range bytes.size).any fun i =>
+    bytes.extract i (i+3) == ⟨#[0x48, 0x8b, 0x45]⟩ ||
+    bytes.extract i (i+3) == ⟨#[0x48, 0x89, 0x45]⟩
 
 -- Each link passes all 16 words. The chain fits only if both the function
 -- and code limits have been raised. One further declaration must fail.

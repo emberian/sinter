@@ -66,6 +66,18 @@ def checks : IO Unit := do
   IO.println s!"probe {acc}"
 
 #eval checks
+
+@[noinline] def natOps (x y : Nat) :=
+  (x + y, x - y, x * y, decide (x < y), decide (x ≤ y), decide (x = y))
+
+-- Cross the immediate boundary in both directions and exercise promotion
+-- from two small operands. The printed results are compared to stock Lean.
+#eval show IO Unit from do
+  let cases : List Nat := [0, 1, 2, 2^31, 2^32, 2^63-1, 2^63, 2^130]
+  for x in cases do
+    for y in cases do
+      IO.println (natOps x y)
+
 end Probe
 
 #models emptyModels : 4 [] = 16
