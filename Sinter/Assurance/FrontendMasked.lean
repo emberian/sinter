@@ -121,7 +121,7 @@ theorem ProjectionBody.event (src : ProjectionBody env entry l r) {e : Event}
   | @math ps ty body xs v decl call =>
     obtain ⟨mask,strip⟩ := src.math _ _ _ decl
     have len := call.mask_length []
-    rw [mask] at len
+    conv at len => lhs; rw [mask]
     obtain ⟨b,eq,run⟩ := invoke_body call
     rw [← len,strip] at eq
     cases eq
@@ -129,7 +129,9 @@ theorem ProjectionBody.event (src : ProjectionBody env entry l r) {e : Event}
     | var got =>
       rw [List.append_nil] at got
       change (mathArgs env body xs).length = _ ∧ (mathArgs env body xs)[_]? = some v
-      rw [mathArgs,mask]
+      rw [mathArgs,← mathSlots_live (invokeMask env [] body) xs]
+      generalize mathSlots (invokeMask env [] body) xs = ys at *
+      rw [mask]
       exact ⟨live_length id len,live_index id len got⟩
 
 private theorem selected {Γ : Names} {xs : List BoundaryValue} {i x : Nat} {v : BoundaryValue}

@@ -26,13 +26,23 @@ theorem workers_wf (compiled : compileKernelToAnf env name = .ok (p,rc))
   rw [eq]
   exact plan.scope.2.2 _ (by rw [Syntax.body]; exact plan.scope.2.1)
 
-/-- Replay the semantics of the actual pre-specialization table.
+private theorem live_slots (xs : List BoundaryValue) :
+    mathSlots (List.replicate xs.length false) xs = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.length_cons,List.replicate_succ]
+    exact congrArg (List.cons x) ih
+
+/-- Replay a fully computational telescope at the pre-specialization table.
+The same argument vector is used by the source substitution and the ABI.
 The assumptions identify only syntactic output, the source invocation
 and the argument relation. There is no target evaluation premise. -/
 theorem production_math {ps ty body e u f a Δ rules st d}
     (compiled : compileKernelToAnf env name = .ok (p,rc))
     (decl : env.findDecl? name = some (.defn name ps ty body none))
     (source : Invoke env [] body xs reply) (args : Arguments p.funcs xs vs)
+    (live : invokeMask env [] body = List.replicate xs.length false)
     (checked : verifyAllCsimps env = .ok rules) (erased : eraseCone env name rules = .ok st)
     (entry : (erasedAnf st).funcs[(erasedAnf st).entryFunc]? = some d)
     (nd : (d.params.map Prod.fst).Nodup) (arity : d.params.length = xs.length)
@@ -48,7 +58,7 @@ theorem production_math {ps ty body e u f a Δ rules st d}
   rw [erased] at he
   cases he
   obtain ⟨_,w,rel,run⟩ := math_spine source args entry nd arity strip plan code
-  refine ⟨.math decl source,owned,w,rel,?_⟩
+  refine ⟨.math (xs := xs) decl (by rw [live,live_slots]; exact source),owned,w,rel,?_⟩
   rw [opt]
   exact (Frontend.Specialize.compileAnf_pure_sound _ _ _ _).mp run
 

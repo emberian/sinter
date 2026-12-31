@@ -251,7 +251,7 @@ theorem tooth_erased_arity :
   have call : Invoke ignoreType [] body [.core .erasedTypeOrProp] (.nat 42) :=
     .bind (.done (.nat _))
   refine ⟨⟨⟨_,_,_,decl⟩,?_,by decide +kernel,checkRules_sound rfl⟩,by decide +kernel,
-    ?_,.math decl call,?_,.math decl call⟩
+    ?_,.math (xs := [.core .erasedTypeOrProp]) decl call,?_,.math decl call⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
     trivial

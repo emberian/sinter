@@ -58,7 +58,7 @@ theorem compute (a b : Nat) {vs}
   rw [← arity] at plan
   have result := production_math (body := lam nat (lam nat calcBody)) (e := calcBody) (ps := []) (ty := piE nat (piE nat nat))
     (st := raw) (rules := []) (d := main (erasedAnf raw))
-    programs.2.2.2.1.2 rfl src args rfl (by witness_refl) (by witness_refl)
+    programs.2.2.2.1.2 rfl src args rfl rfl (by witness_refl) (by witness_refl)
     (by rw [arity]; decide) (by witness_refl) rfl plan (by witness_refl)
   exact ⟨result.1,result.2.2⟩
 

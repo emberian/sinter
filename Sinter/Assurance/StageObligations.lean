@@ -103,7 +103,7 @@ def runtimeArgs := liveArgs BoundaryValue.core
 
 /-- Use exactly the lambda classifier and context extension of readExpr.
 The extended evaluator also accepts bodies outside the decoder's language,
-including string literals, so inspecting binders must not decode the body. -/
+so inspecting binders must be independent of decoding the body. -/
 def invokeMask (env : KEnv) (ctx : List Binder) : KExpr → Mask
   | .lam _ ty body =>
     let x := binder env ctx ty
@@ -121,13 +121,39 @@ theorem Invoke.mask_length {env ρ body xs v} (call : Invoke env ρ body xs v)
 def mathArgs (env : KEnv) (body : KExpr) (xs : List BoundaryValue) :=
   liveArgs id (invokeMask env [] body) xs
 
+/-- Like CIC closure application, keep one de Bruijn slot per binder but
+give zero-quantity binders their unique erased value. Preserve even an
+unmatched suffix so that Invoke.mask_length still rejects extra actuals. -/
+def mathSlots : Mask → List BoundaryValue → List BoundaryValue
+  | z :: zs, x :: xs => (if z then .core .erasedTypeOrProp else x) :: mathSlots zs xs
+  | _, xs => xs
+
+theorem mathSlots_length (ms : Mask) (xs : List BoundaryValue) :
+    (mathSlots ms xs).length = xs.length := by
+  induction ms generalizing xs with
+  | nil => rfl
+  | cons z zs ih => cases xs <;> simp [mathSlots,ih]
+
+theorem mathSlots_live (ms : Mask) (xs : List BoundaryValue) :
+    liveArgs id ms (mathSlots ms xs) = liveArgs id ms xs := by
+  induction ms generalizing xs with
+  | nil => rfl
+  | cons z zs ih =>
+    cases xs with
+    | nil => rfl
+    | cons x xs =>
+      cases z
+      · exact congrArg (List.cons x) (ih xs)
+      · exact ih xs
+
 inductive CicSemantics (env : KEnv) (entry : KName) : Event → Prop where
   | kernel {fuel xs v us fn} :
       CicErasureSim.decode env (.const entry us) = .ok fn → fn.mask.length = xs.length →
       evalCicApp fuel env entry xs us = some v →
       CicSemantics env entry ⟨runtimeArgs fn.mask xs, .core v⟩
   | math {ps ty body xs v} : env.findDecl? entry = some (.defn entry ps ty body none) →
-      Invoke env [] body xs v → CicSemantics env entry ⟨mathArgs env body xs,v⟩
+      Invoke env [] body (mathSlots (invokeMask env [] body) xs) v →
+      CicSemantics env entry ⟨mathArgs env body xs,v⟩
 
 /- Source scoping is independent of RC insertion and all SSA validators. -/
 namespace Syntax

@@ -54,6 +54,7 @@ inductive Term where
   | var (i : Nat)
   | word (n : UInt64)
   | nat (n : Nat)
+  | string (s : String)
   | erased
   | delta (body : Term)
   | lam (zero : Bool) (body : Term)
@@ -75,6 +76,7 @@ inductive Term where
 inductive CicVal where
   | scalar (n : UInt64)
   | nat (n : Nat)
+  | string (s : String)
   | erasedTypeOrProp
   | indCtor (tag : UInt16) (erasedParams : Nat) (fields : List CicVal)
   | quotMk (a : CicVal)
@@ -95,6 +97,7 @@ def reduce (fuel : Nat) (ρ : List CicVal) (t : Term) : Option CicVal :=
     | .var i => ρ[i]?
     | .word n => some (.scalar n)
     | .nat n => some (.nat n)
+    | .string s => some (.string s)
     | .erased => some .erasedTypeOrProp
     | .delta b => reduce k [] b
     | .lam z b => some (.closure z b ρ)
@@ -159,9 +162,11 @@ def ports : Mask → List Nat
   | [] => []
   | z :: Γ => if z then ports Γ else ports Γ ++ [Γ.length + 4]
 
+/-- Erasure produces the untagged ANF zero. The lowering pass will
+apply tagScalar once, obtaining erasedScalarWord at the machine ABI. -/
 def slot : Mask → Nat → AnfAtom
-  | [], _ => .scalar erasedScalarWord
-  | z :: Γ, 0 => if z then .scalar erasedScalarWord else .var (Γ.length + 4)
+  | [], _ => .scalar 0
+  | z :: Γ, 0 => if z then .scalar 0 else .var (Γ.length + 4)
   | _ :: Γ, i+1 => slot Γ i
 
 def captures (Γ : Mask) : List AnfAtom := (ports Γ).map AnfAtom.var
@@ -207,11 +212,12 @@ def branchBody (Γ : Mask) (i : Nat) (tag : UInt16) (ar left right : Nat) : AnfE
 def emit (Γ : Mask) (k : Nat) : Term → Table
   | .var i => [worker k Γ (.ret (slot Γ i))]
   | .word n => [worker k Γ (.ret (.scalar n))]
+  | .string s => [worker k Γ (finish (.runtimeCall (.literal s.toUTF8.data.toList) []))]
   | .nat n => [worker k Γ (finish (.runtimeCall (.natLiteral n) []))]
   | .natPrim op => [worker k Γ (finish (.runtimeCall (.numeric op.numOp) [slot Γ 1,slot Γ 0]))]
   | .natBeq => [worker k Γ (finish (.runtimeCall (.numeric .eq) [slot Γ 1,slot Γ 0]))]
   | .natLow => [worker k Γ (finish (.runtimeCall (.numeric .low) [slot Γ 0]))]
-  | .erased => [worker k Γ (.ret (.scalar erasedScalarWord))]
+  | .erased => [worker k Γ (.ret (.scalar 0))]
   | .delta b => worker k Γ (.tailCall (k+1) []) :: emit [] (k+1) b
   | .lam z b =>
     worker k Γ (finish (.mkPap (k+1) (ports (z :: Γ)).length (captures Γ))) ::
@@ -249,9 +255,11 @@ mutual
 /-- Closures are tied to their actual code address and captured substitution.
 The quotient case forgets exactly one wrapper. -/
 inductive Related (ds : Table) : CicVal → PureVal → Prop where
+  | string (s) : Related ds (.string s)
+      (.array (s.toUTF8.data.toList.map fun b => .scalar b.toUInt64))
   | nat (n) : Related ds (.nat n) (.nat n)
   | scalar (n) : Related ds (.scalar n) (.scalar n)
-  | erased : Related ds .erasedTypeOrProp (.scalar erasedScalarWord)
+  | erased : Related ds .erasedTypeOrProp (.scalar 0)
   | enum (tag np) : Related ds (.indCtor tag np []) (.scalar tag.toUInt64)
   | box {tag np a as' ps} : Fields ds (a :: as') ps →
       Related ds (.indCtor tag np (a :: as')) (.ctor tag ps)
@@ -766,6 +774,10 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases ev
       rw [emit] at loc
       exact ⟨_, .scalar w, fr.enter loc rfl⟩
+    | string s =>
+      cases ev
+      rw [emit] at loc
+      exact ⟨_, .string s, fr.enter loc rfl⟩
     | nat a =>
       cases ev
       rw [emit] at loc
@@ -1289,7 +1301,11 @@ def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
     (ctx : List Binder) : KExpr → Except EraseError Source
   | .bvar i => .ok ⟨.var i, (ctx[i]?.map Binder.domains).getD []⟩
   | .fvar _ => .error .unsupported
-  | .lit (.strVal s) => .ok ⟨stringLiteral s, []⟩
+  | .lit (.strVal s) =>
+    -- A full export can inspect the constructors of String. Partial
+    -- exports use intrinsic String, whose payload is a byte array.
+    .ok ⟨if (env.findIndType? (.mkSimple "String")).isSome then stringLiteral s
+         else .string s, []⟩
   | .lit (.natVal n) => .ok ⟨.nat n, []⟩
   | .forallE .. | .sort _ => .ok ⟨.erased, []⟩
   | .const n us =>
@@ -1692,7 +1708,7 @@ theorem reduce_mono {t : Term} {n : Nat} (h : reduce k ρ t = some v) (le : k �
     | succ n =>
       have hn : k ≤ n := by omega
       cases t with
-      | var | word | nat | natPrim | natLow | natBeq | lam | erased | prim | pack | stuck => exact h
+      | var | word | nat | string | natPrim | natLow | natBeq | lam | erased | prim | pack | stuck => exact h
       | natLoop i =>
         obtain ⟨u,f,z,hu,hf,hz,branch⟩ := loop_inv h
         rw [reduce,hu,hf,hz]
