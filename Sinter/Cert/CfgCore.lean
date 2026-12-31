@@ -459,7 +459,10 @@ def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n 
 
 def entryTerms (n : Nat) := (List.range n).map fun i => Term.var i.toUInt16
 
-def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
+/-- The certificate uses the argument bank exposed by the selected
+machine. The source arity can exceed the size of this bank when only
+the available arguments are live. -/
+def supportedCfgFragmentWith (limit : Nat) (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
   match m.funcs[m.entryFunc.toNat]? with
   | none => false
   | some fn =>
@@ -468,11 +471,14 @@ def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : Sinte
     | some b, some v =>
       match fn.getArgs b.paramsOff b.paramsCnt with
       | some fs =>
-        fs.length ≤ 5 && fs.length == fn.arity.toNat &&
+        fs.length ≤ limit && fs.length == fn.arity.toNat &&
         fs.all (fun f => f.toNat < fn.numRegs.toNat) &&
         g.nodes.any (matchesNode ⟨0,b.startOp⟩ (rename (fun _ => .lit 0) fs (entryTerms fs.length)) v)
       | none => false
     | _, _ => false
+
+def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
+  supportedCfgFragmentWith 5 a code g m
 
 theorem lookup_mem {r : Reg} {x : VReg} {rs : List (Reg × VReg)}
     (h : rs.lookup r = some x) : (r,x) ∈ rs := by
@@ -564,23 +570,30 @@ theorem simulate_steps (M : Semantics a code S) {g : Graph I} {m : SinterModule}
           obtain ⟨v,sn,u,done,ru,hu⟩ := ih hn' (eq ▸ cor.1.1) (ea ▸ ht) ga ev
           exact ⟨v,sn,_,by rw [done,cor.1.2],M.trans rt ru,hu⟩
 
-private theorem entryTerms_val (args : List UInt64) (h : args.length ≤ 5) :
+private theorem entryTerms_val (args : List UInt64) (h : args.length < 256) :
     (entryTerms args.length).map (Term.val (fun r => args[r.toNat]?.getD 0)) = args := by
-  match args with
-  | [] | [_] | [_,_] | [_,_,_] | [_,_,_,_] | [_,_,_,_,_] => rfl
-  | _::_::_::_::_::_::_ => simp at h
+  apply List.ext_getElem
+  · simp [entryTerms]
+  intro i _ hi
+  simp only [entryTerms,List.getElem_map,List.getElem_range,Term.val]
+  have eq : i.toUInt16.toNat = i := by
+    rw [Nat.toUInt16_eq,UInt16.toNat_ofNat',Nat.mod_eq_of_lt (by omega)]
+  rw [eq,List.getElem?_eq_getElem hi,Option.getD_some]
 
 private theorem emptyModels (ρ : Values) (n : Nat) :
     Models ρ (fun _ => .lit 0) (Array.replicate n 0) := by
   intro r
   simp [rdReg,Term.val]
 
-theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
-    (ok : supportedCfgFragment a code g m = true)
+theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
+    (start : ∀ args : List UInt64, args.length ≤ limit → M.ready (M.entry args) a.base ∧
+      Holds (fun r => args[r.toNat]?.getD 0) a.args (M.file (M.entry args)))
+    {g : Graph I} {m : SinterModule}
+    (ok : supportedCfgFragmentWith limit a code g m = true)
     {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
     (ev : evalModule fuel m args ar = some out) :
     ∃ v sn t, out = .returned v ar sn ∧ M.reach (M.entry args) t ∧ M.final t v := by
-  unfold supportedCfgFragment at ok
+  unfold supportedCfgFragmentWith at ok
   split at ok <;> try contradiction
   rename_i fn hm
   simp only [Bool.and_eq_true] at ok
@@ -590,7 +603,7 @@ theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
   split at ok <;> try contradiction
   rename_i fs hf
   simp only [Bool.and_eq_true,List.all_eq_true,List.any_eq_true,decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨h5,_⟩,bounds⟩,n,hn,hmatch⟩ := ok
+  obtain ⟨⟨⟨small,arity⟩,bounds⟩,n,hn,hmatch⟩ := ok
   obtain ⟨h0,hfn⟩ := Array.getElem?_eq_some_iff.mp hm
   obtain ⟨h1,heq⟩ := Array.getElem?_eq_some_iff.mp hb
   unfold evalModule at ev
@@ -600,12 +613,15 @@ theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
   rename_i hlen
   have len := beq_iff_eq.mp hlen
   let ρ : Values := fun r => args[r.toNat]?.getD 0
-  have bd : args.length ≤ 5 := len ▸ h5
-  obtain ⟨hr,hg⟩ := M.start args bd
+  have bd : args.length ≤ limit := len ▸ small
+  obtain ⟨hr,hg⟩ := start args bd
   obtain ⟨s,rs,hs,gs⟩ := walk_sound M hw hr (by trivial) hg
   have hbind := (emptyModels ρ fn.numRegs.toNat).bind fs (entryTerms fs.length) (by simpa using bounds)
   have init : (entryTerms fs.length).map (Term.val ρ) = args := by
-    rw [len]; exact entryTerms_val args bd
+    rw [len]
+    apply entryTerms_val
+    rw [← len,beq_iff_eq.mp arity]
+    exact fn.arity.toNat_lt
   rw [init] at hbind
   obtain ⟨ep,ea,ga⟩ := match_sound hmatch hbind.2 gs
   have epos := congrArg Point.block ep
@@ -615,6 +631,13 @@ theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
              regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
     ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
   exact ⟨v,sn,_,done,M.trans rs rt,ht⟩
+
+theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
+    (ok : supportedCfgFragment a code g m = true)
+    {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
+    (ev : evalModule fuel m args ar = some out) :
+    ∃ v sn t, out = .returned v ar sn ∧ M.reach (M.entry args) t ∧ M.final t v :=
+  simulate_from_with M M.start ok ev
 
 theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
     (ok : supportedCfgFragment a code g m = true)

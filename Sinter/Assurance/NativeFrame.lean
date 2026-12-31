@@ -184,13 +184,13 @@ end Native
 
 open Native
 
-theorem AExecution.of_run {origin img code entry args vs o s}
+theorem AExecutionFrom.of_run {origin img code entry args vs o s}
     (start : AEntry origin img code entry args vs s) {l : Nat}
     (ok : ∀ k ≤ l, read_err (_root_.run k s) = .None)
     (writes : ∀ k < l, Footprint arm vs (arm.sp s) (_root_.run k s) (_root_.run (k+1) s))
     (exit : AExit s (_root_.run l s) o) :
-    AExecution origin img code entry args vs o := by
-  refine ⟨s,start,fun budget => ?_⟩
+    AExecutionFrom origin img code entry args vs o s := by
+  refine ⟨start,fun budget => ?_⟩
   obtain ⟨n,bound,fits,last⟩ := monitor (fun k => arm.sp (_root_.run k s)) l budget
   obtain ⟨_,g,proj,_,model,compiled,_⟩ := ByteTrace.projection (fun k => ARead (_root_.run k s)) n
   refine ⟨n,_,g,?_,?_,proj,model,compiled⟩
@@ -202,12 +202,12 @@ theorem AExecution.of_run {origin img code entry args vs o s}
     · exact .inl exit
     · exact .inr ⟨ok _ lt,fail⟩
 
-theorem AExecution.of_path {origin img code entry args vs o s t}
+theorem AExecutionFrom.of_path {origin img code entry args vs o s t}
     (start : AEntry origin img code entry args vs s)
     (path : Path arm vs (arm.sp s) s t) (exit : AExit s t o) :
-    AExecution origin img code entry args vs o := by
+    AExecutionFrom origin img code entry args vs o s := by
   obtain ⟨l,f,rfl,rfl,tr⟩ := path.trace
-  apply AExecution.of_run start (l := l)
+  apply AExecutionFrom.of_run start (l := l)
   · intro k hk
     rw [tr.arm_run k hk]
     exact tr.ok k hk
@@ -216,6 +216,20 @@ theorem AExecution.of_path {origin img code entry args vs o s t}
     exact tr.writes k hk
   · rw [tr.arm_run l (by omega)]
     exact exit
+
+theorem AExecution.of_run {origin img code entry args vs o s}
+    (start : AEntry origin img code entry args vs s) {l : Nat}
+    (ok : ∀ k ≤ l, read_err (_root_.run k s) = .None)
+    (writes : ∀ k < l, Footprint arm vs (arm.sp s) (_root_.run k s) (_root_.run (k+1) s))
+    (exit : AExit s (_root_.run l s) o) :
+    AExecution origin img code entry args vs o :=
+  ⟨s,AExecutionFrom.of_run start ok writes exit⟩
+
+theorem AExecution.of_path {origin img code entry args vs o s t}
+    (start : AEntry origin img code entry args vs s)
+    (path : Path arm vs (arm.sp s) s t) (exit : AExit s t o) :
+    AExecution origin img code entry args vs o :=
+  ⟨s,AExecutionFrom.of_path start path exit⟩
 
 theorem XExecutionFrom.of_run {origin img code entry args vs o s}
     (start : XEntry origin img code entry args vs s)

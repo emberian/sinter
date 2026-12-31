@@ -180,4 +180,39 @@ theorem loop_eval (x : UInt64) (ar : Array ArenaView) :
     kernel_rfl
 
 end Examples
+
+namespace Native.ArmLoader
+
+/-- Enter the loop directly, skipping the tail-call relay. -/
+def countdown : SinterModule := {Examples.loop with entryFunc := 1}
+
+private theorem same_steps (st : ExecState) (k : Nat) :
+    runSteps k countdown st = runSteps k Examples.loop st := by
+  induction k generalizing st with
+  | zero => rfl
+  | succ k ih =>
+    have same : stepState countdown st = stepState Examples.loop st := rfl
+    rw [runSteps,runSteps,same]
+    split <;> first | rfl | exact ih _
+
+theorem cycle_source (x : UInt64) (vs : Array ArenaView) :
+    ∃ sn, evalModule (4*x.toNat+4) countdown [x] vs = some (.returned 0 vs sn) := by
+  obtain ⟨sn,ev⟩ := Examples.loop_run x x 0 vs []
+  rw [← same_steps] at ev
+  refine ⟨sn,Eq.trans ?_ ev⟩
+  kernel_rfl
+
+/-- The two operands start in X6 and X7. They are absent from the
+five-argument certificate bank shared by the original graph machines. -/
+def seven : SinterModule :=
+  { funcs := #[SinterFunc.ofSlots "sum67" 7 .i64
+      #[.i64,.i64,.i64,.i64,.i64,.i64,.i64,.tok,.i64]
+      #[⟨0,2,0,7,7⟩]
+      #[.alu .add64 8 5 6,.ret .i64 8 7] #[0,1,2,3,4,5,6]], entryFunc := 0 }
+
+theorem seven_source (a b c d e x y : UInt64) (vs : Array ArenaView) :
+    evalModule 2 seven [a,b,c,d,e,x,y] vs = some (.returned (x+y) vs []) := by
+  kernel_rfl
+
+end Native.ArmLoader
 end Sinter.Assurance
