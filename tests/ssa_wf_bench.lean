@@ -59,3 +59,21 @@ def main (args : List String) : IO Unit := do
   unless answer = ref ∧ answer = some (List.replicate 160 live) do
     throw (IO.userError "sparse row mismatch")
   IO.println s!"sparse blocks=160 live=48 verification_ns={u-t}"
+
+  -- In round two, row 1 changes order alone. Row 0 must still see it
+  -- in round three while the independent chain 4 → 5 → 6 is growing.
+  -- The wide definition set selects sparse propagation even here.
+  let block := fun succs => (⟨[],[],[],[],succs⟩ : Liveness.Flow)
+  let rows := [block [1,1,65535],block [2],block [3],block [3],block [5],block [6],
+    ⟨[],[],[64],(List.range 33).map Nat.toUInt16,[]⟩]
+  let ordered : List (List VReg) := [[1,2],[1,2],[1,2],[2,1]]
+  let seed := ordered ++ [[],[],[]]
+  let full : List (List VReg) := List.replicate 3 [64]
+  unless Liveness.solveLive rows 3 seed == none &&
+      Liveness.solveLive rows 4 seed == some (List.replicate 4 [2,1] ++ full) do
+    throw (IO.userError "lost a reordered live row or propagated through two edges in one round")
+  -- With membership already stable throughout, return the original
+  -- ordered rows without taking even a single extra round.
+  let stable := ordered ++ full
+  unless Liveness.solveLive rows 1 stable == some stable do
+    throw (IO.userError "row order alone kept liveness iteration running")

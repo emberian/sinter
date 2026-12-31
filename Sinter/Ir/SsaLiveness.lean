@@ -211,122 +211,264 @@ def solveList (blocks : List Flow) : Nat → List RegSet → Option (List RegSet
     if (next.zip ins).all (fun (n, old) => n.length == old.length && n.all old.contains)
     then some ins else solveList blocks fuel next
 
-/-- A cached transfer depends on the ordered list of successor inputs.
-Reuse only if every input is unchanged. Sharing a list is an equality
-shortcut, with structural comparison on distinct objects. -/
-private def gatherInputs (a : Array RegSet) (b : Flow) :=
-  b.succs.map fun i => a[i]?.getD []
-
-private def transferFrom (b : Flow) (xs : List RegSet) :=
-  let out := xs.foldl merge []
+/-- The union of successor rows is duplicate-free. Removing definitions
+and local reads therefore needs only two fixed membership tests. No
+growing index is needed for the second union. -/
+private def transfer (a : Array RegSet) (b : Flow) :=
+  let out := (b.succs.map (fun i => a[i]?.getD [])).foldl merge []
   let defined := membership b.defs
-  merge b.uses (out.filter fun r => !defined.has r)
+  let used := membership b.uses
+  out.foldl (fun rs r => if defined.has r || used.has r then rs else r :: rs) b.uses
+
+private theorem transfer_eq (a : Array RegSet) :
+    transfer a = fun b =>
+      let out := b.succs.foldl (fun acc i => joinRegs acc (a[i]?.getD [])) []
+      joinRegs b.uses (out.filter fun r => !b.defs.contains r) := by
+  funext b
+  have nd (xs : RegSet) (h : xs.Nodup) (ys : RegSet) : (joinRegs xs ys).Nodup := by
+    induction ys generalizing xs with
+    | nil => exact h
+    | cons y ys ih =>
+      apply ih
+      dsimp only
+      split
+      · exact h
+      next hy => exact List.nodup_cons.mpr ⟨by simpa using hy,h⟩
+  have distinct (rows : List RegSet) (acc : RegSet) (h : acc.Nodup) :
+      (rows.foldl joinRegs acc).Nodup := by
+    induction rows generalizing acc with
+    | nil => exact h
+    | cons r rows ih => exact ih _ (nd _ h r)
+  have fuse (out rs : RegSet) (h : out.Nodup)
+      (eq : ∀ r ∈ out, rs.contains r = b.uses.contains r) :
+      out.foldl (fun xs r => if b.defs.contains r || b.uses.contains r then xs else r :: xs) rs =
+        joinRegs rs (out.filter fun r => !b.defs.contains r) := by
+    induction out generalizing rs with
+    | nil => rfl
+    | cons x xs ih =>
+      have tail := fun r hr => eq r (List.mem_cons_of_mem _ hr)
+      obtain ⟨fresh,h⟩ := List.nodup_cons.mp h
+      have more (r : VReg) (hr : r ∈ xs) : (x :: rs).contains r = b.uses.contains r := by
+        have ne : x ≠ r := by rintro rfl; contradiction
+        simpa [ne,Ne.symm ne] using tail r hr
+      cases hd : b.defs.contains x <;> cases hu : b.uses.contains x <;>
+        simp only [List.foldl_cons,List.filter_cons,hd,hu,Bool.false_or,Bool.true_or,
+          Bool.not_true,Bool.not_false,↓reduceIte,Bool.false_eq_true,joinRegs,
+          eq x (List.mem_cons_self ..)] <;>
+        first | exact ih _ h tail | exact ih _ h more
+  simp only [transfer,membership_eq,merge_eq]
+  rw [fuse _ _ (distinct _ _ .nil) (fun _ _ => rfl),List.foldl_map]
 
 private def sameRows (x y : RegSet) : Bool :=
   x.length == y.length && x.all (membership y).has
 
-private structure CachedRow where
-  flow : Flow
-  deps : List RegSet
-  regs : RegSet
-  ok : regs = transferFrom flow deps
-
-private def initial (a : Array RegSet) (b : Flow) : CachedRow :=
-  let xs := gatherInputs a b
-  ⟨b,xs,transferFrom b xs,rfl⟩
-
-private def sameInputs : List RegSet → List RegSet → Bool
-  | [], [] => true
-  | x::xs,y::ys =>
-    withPtrEq x y (fun _ => x == y) (by rintro rfl; simp) && sameInputs xs ys
-  | _,_ => false
-
-private theorem sameInputs_eq (xs ys : List RegSet) : sameInputs xs ys = true ↔ xs = ys := by
-  induction xs generalizing ys with
-  | nil => cases ys <;> simp [sameInputs]
-  | cons x xs ih => cases ys <;> simp [sameInputs,withPtrEq,ih]
-
-private def refresh (a : Array RegSet) (r : CachedRow) : CachedRow × Bool :=
-  let xs := gatherInputs a r.flow
-  if sameInputs xs r.deps then (r,true)
-  else
-    let out := transferFrom r.flow xs
-    (⟨r.flow, xs, out, rfl⟩, sameRows out r.regs)
-
-private def step (a : Array RegSet) (rows : List CachedRow) :=
-  rows.map (refresh a)
-
-private def repeatRows : Nat → List CachedRow → Option (List RegSet)
-  | 0,_ => none
-  | n+1,rows =>
-    let ins := rows.map CachedRow.regs
-    let updated := step ins.toArray rows
-    if updated.all Prod.snd then some ins else repeatRows n (updated.map Prod.fst)
-
 private theorem agreeSelf (xs : RegSet) : sameRows xs xs = true := by
   simp [sameRows, membership_eq, List.all_eq_true]
 
-private theorem step_exact (a : Array RegSet) (rows : List CachedRow) :
-    let next := (rows.map CachedRow.flow).map (fun b => transferFrom b (gatherInputs a b))
-    (step a rows).map Prod.fst = (rows.map CachedRow.flow).map (initial a) ∧
-    (step a rows).all Prod.snd = (next.zip (rows.map CachedRow.regs)).all (fun (n,o) => sameRows n o) := by
-  induction rows with
-  | nil => exact ⟨rfl,rfl⟩
-  | cons r rs ih =>
-    simp only [step,List.map_cons,List.zip_cons_cons,List.all_cons] at *
-    rw [ih.1,ih.2]
-    rcases r with ⟨b,xs,out,ok⟩
-    subst out
-    simp only [refresh,initial]
-    split
-    · next h => simp [sameInputs_eq _ _ |>.mp h,agreeSelf]
-    · exact ⟨rfl,rfl⟩
+/- Synchronous sparse propagation. Every round reads one immutable snapshot,
+then installs exactly its changed rows together. A row that merely changed
+order must still wake its predecessors if the round continues. -/
+private abbrev Parents := Array (List Nat)
+private abbrev Changes := List (Nat × RegSet)
 
-private theorem repeat_exact (fuel : Nat) (rows : List CachedRow) :
-    repeatRows fuel rows = solveList (rows.map CachedRow.flow) fuel (rows.map CachedRow.regs) := by
-  induction fuel generalizing rows with
-  | zero => rfl
-  | succ n ih =>
-    rw [repeatRows,solveList]
-    dsimp only
-    rw [(step_exact ..).2]
-    simp only [gatherInputs,transferFrom,List.foldl_map,sameRows,merge_eq,membership_eq]
-    split
-    · rfl
-    · rw [ih,(step_exact ..).1]
-      simp only [List.map_map,Function.comp_def,initial,transferFrom,gatherInputs,List.foldl_map,merge_eq,membership_eq]
+private def parents (bs : Array Flow) : Parents :=
+  let edges := bs.toList.zipIdx.flatMap fun (b,i) => b.succs.map (·,i)
+  edges.foldl (fun p e => p.modify e.1 (e.2 :: ·)) (Array.replicate bs.size [])
 
-private def solveCached (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
+private def wake (p : Parents) (ds : Changes) : List Nat :=
+  (Std.HashSet.ofList (ds.flatMap fun d => p[d.1]?.getD [])).toList
+
+private def changes (bs : Array Flow) (a : Array RegSet) (todo : List Nat) : Changes :=
+  todo.filterMap fun i => do
+    let b ← bs[i]?
+    let old := a[i]?.getD []
+    let new := transfer a b
+    if withPtrEq new old (fun _ => new == old) (by intro h; simp [h]) then none
+    else some (i,new)
+
+private def install (a : Array RegSet) (ds : Changes) :=
+  ds.foldl (fun t d => t.setIfInBounds d.1 d.2) a
+
+private def iterate (bs : Array Flow) (p : Parents) :
+    Nat → Array RegSet → List Nat → Option (List RegSet)
+  | 0,_,_ => none
+  | n+1,a,todo =>
+    let ds := changes bs a todo
+    if ds.all (fun d => sameRows d.2 (a[d.1]?.getD [])) then some a.toList
+    else iterate bs p n (install a ds) (wake p ds)
+
+private def solveSparse (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
   | 0,_ => none
   | n+1,ins =>
-    let rows := blocks.map (initial ins.toArray)
-    let next := rows.map CachedRow.regs
+    let next := blocks.map (transfer ins.toArray)
     if (next.zip ins).all (fun (r,old) => sameRows r old)
-    then some ins else repeatRows n rows
+    then some ins
+    else iterate blocks.toArray (parents blocks.toArray) n next.toArray (List.range blocks.length)
 
-private theorem solveCached_eq (blocks : List Flow) (n : Nat) (ins : List RegSet) :
-    solveCached blocks n ins = solveList blocks n ins := by
+private theorem parents_mem (bs : Array Flow) {i j : Nat} {b : Flow}
+    (hi : bs[i]? = some b) (hj : j ∈ b.succs) (lt : j < bs.size) :
+    i ∈ (parents bs)[j]?.getD [] := by
+  have aux (edges : List (Nat × Nat)) (p : Parents) (h : j < p.size)
+      (hm : i ∈ p[j]?.getD [] ∨ (j,i) ∈ edges) :
+      i ∈ (edges.foldl (fun a e => a.modify e.1 (e.2 :: ·)) p)[j]?.getD [] := by
+    induction edges generalizing p with
+    | nil => simpa using hm
+    | cons e es ih =>
+      rw [List.foldl_cons]
+      apply ih _ (by simpa)
+      by_cases he : e.1 = j
+      · rcases e with ⟨k,r⟩
+        change k = j at he
+        subst k
+        simp [Array.getElem?_modify,Array.getElem?_eq_getElem h] at hm ⊢
+        grind
+      · simp [Array.getElem?_modify,he]
+        grind
+  apply aux _ _ (by simpa)
+  right
+  exact List.mem_flatMap.mpr ⟨(b,i),List.mk_mem_zipIdx_iff_getElem?.mpr (by simpa),
+    List.mem_map.mpr ⟨j,hj,rfl⟩⟩
+
+-- Missing entries are already exact fixed points of the current snapshot.
+private def Covers (bs : Array Flow) (a : Array RegSet) (todo : List Nat) :=
+  ∀ i b, bs[i]? = some b → transfer a b ≠ a[i]?.getD [] → i ∈ todo
+
+private theorem changes_mem {bs : Array Flow} {a : Array RegSet} {todo : List Nat}
+    (cov : Covers bs a todo) (i : Nat) (x : RegSet) :
+    (i,x) ∈ changes bs a todo ↔
+    ∃ b, bs[i]? = some b ∧ transfer a b = x ∧ x ≠ a[i]?.getD [] := by
+  rw [changes,List.mem_filterMap]
+  constructor
+  · rintro ⟨j,_,h⟩
+    cases e : bs[j]? with
+    | none => simp [e] at h
+    | some b =>
+      simp [e,withPtrEq] at h
+      grind
+  · rintro ⟨b,hi,rfl,ne⟩
+    exact ⟨i,cov i b hi ne,by simp [hi,withPtrEq,ne]⟩
+
+private theorem install_eq {bs : Array Flow} {a : Array RegSet} {todo : List Nat}
+    (size : a.size = bs.size) (cov : Covers bs a todo) :
+    install a (changes bs a todo) = bs.map (transfer a) := by
+  have sz (ds : Changes) (u : Array RegSet) : (install u ds).size = u.size := by
+    induction ds generalizing u with
+    | nil => rfl
+    | cons d ds ih => rw [show install u (d::ds) = install (u.setIfInBounds d.1 d.2) ds from rfl,ih]; simp
+  apply Array.ext (by simp [sz,size])
+  intro i hi _
+  rw [sz,size] at hi
+  let t := transfer a bs[i]
+  have get : bs[i]? = some bs[i] := Array.getElem?_eq_getElem hi
+  have aux (ds : Changes) (u : Array RegSet) (lt : i < u.size)
+      (sound : ∀ x, (i,x) ∈ ds → x = t) (covered : u[i]? = some t ∨ (i,t) ∈ ds) :
+      (install u ds)[i]? = some t := by
+    induction ds generalizing u with
+    | nil => simpa [install] using covered
+    | cons d ds ih =>
+      rw [show install u (d::ds) = install (u.setIfInBounds d.1 d.2) ds from rfl]
+      apply ih _ (by simpa) (fun x hx => sound x (List.mem_cons_of_mem _ hx))
+      rw [Array.getElem?_setIfInBounds]
+      rcases d with ⟨j,y⟩
+      by_cases eq : j = i
+      · subst j
+        have e := sound y (List.mem_cons_self ..)
+        simp [e,lt]
+      · simp [eq,Ne.symm eq] at covered ⊢
+        exact covered
+  have lt : i < a.size := by omega
+  have h := aux (changes bs a todo) a lt (by simp [changes_mem cov,get,t]) (by
+    by_cases eq : t = a[i]
+    · left; rw [Array.getElem?_eq_getElem lt,eq]
+    · right; rw [changes_mem cov]; exact ⟨_,get,rfl,by simpa [Array.getElem?_eq_getElem lt]⟩)
+  simpa [t,Array.getElem?_eq_getElem (show i < (install a (changes bs a todo)).size by rwa [sz])] using h
+
+private theorem wake_covers {bs : Array Flow} {a : Array RegSet} {todo : List Nat}
+    (size : a.size = bs.size) (cov : Covers bs a todo) :
+    Covers bs (bs.map (transfer a)) (wake (parents bs) (changes bs a todo)) := by
+  intro i b hi ne
+  apply Classical.byContradiction
+  intro miss
+  apply ne
+  have same (j : Nat) (mem : j ∈ b.succs) :
+      (bs.map (transfer a))[j]?.getD [] = a[j]?.getD [] := by
+    rw [Array.getElem?_map]
+    cases h : bs[j]? with
+    | none =>
+      have lt := Array.getElem?_eq_none_iff.mp h
+      simp [Array.getElem?_eq_none (show a.size ≤ j by omega)]
+    | some c =>
+      simp only [Option.map_some,Option.getD_some]
+      apply Classical.byContradiction
+      intro ne
+      have lt := (Array.getElem?_eq_some_iff.mp h).choose
+      exact miss (by
+        simp only [wake,Std.HashSet.mem_toList,Std.HashSet.mem_ofList,List.contains_iff_mem]
+        exact List.mem_flatMap.mpr ⟨(j,transfer a c),(changes_mem cov ..).mpr ⟨_,h,rfl,ne⟩,
+          parents_mem bs hi mem lt⟩)
+  rw [Array.getElem?_map,hi]
+  simp only [Option.map_some,Option.getD_some,transfer]
+  rw [List.map_congr_left (f := fun i => (bs.map (transfer a))[i]?.getD [])
+    (g := fun i => a[i]?.getD []) same]
+
+-- A changed order alone does not keep the global iteration alive.
+private theorem stable_iff {bs : Array Flow} {a : Array RegSet} {todo : List Nat}
+    (size : a.size = bs.size) (cov : Covers bs a todo) :
+    (changes bs a todo).all (fun d => sameRows d.2 (a[d.1]?.getD [])) = true ↔
+      (((bs.toList.map (transfer a)).zip a.toList).all fun (r,o) => sameRows r o) = true := by
+  rw [List.all_eq_true,List.all_eq_true]
+  constructor
+  · intro p z hz
+    obtain ⟨i,lt,rfl⟩ := List.mem_iff_getElem.mp hz
+    simp [size] at lt
+    simp only [List.getElem_zip,List.getElem_map,Array.getElem_toList]
+    have ha := Array.getElem?_eq_getElem (xs := a) (show i < a.size by omega)
+    by_cases h : transfer a bs[i] = a[i]
+    · simp [h,agreeSelf]
+    · simpa [ha] using p (i,transfer a bs[i]) ((changes_mem cov ..).mpr
+        ⟨_,Array.getElem?_eq_getElem lt,rfl,by simpa [ha]⟩)
+  · rintro p ⟨i,x⟩ hm
+    obtain ⟨b,h,rfl,_⟩ := (changes_mem cov ..).mp hm
+    obtain ⟨lt,rfl⟩ := Array.getElem?_eq_some_iff.mp h
+    have l : i < ((bs.toList.map (transfer a)).zip a.toList).length := by simp [size,lt]
+    simpa [Array.getElem?_eq_getElem (show i < a.size by omega)] using p _ (List.getElem_mem l)
+
+private theorem iterate_eq (bs : Array Flow) (n : Nat) (a : Array RegSet) (todo : List Nat)
+    (size : a.size = bs.size) (cov : Covers bs a todo) :
+    iterate bs (parents bs) n a todo = solveList bs.toList n a.toList := by
+  induction n generalizing a todo with
+  | zero => rfl
+  | succ n ih =>
+    rw [iterate,solveList]
+    dsimp only
+    rw [Bool.eq_iff_iff.mpr (stable_iff size cov),install_eq size cov,
+      ih _ _ (by simp) (wake_covers size cov)]
+    simp only [transfer_eq,Array.toList_map,Array.toArray_toList,sameRows,membership_eq]
+
+private theorem solveSparse_eq (bs : List Flow) (n : Nat) (ins : List RegSet) :
+    solveSparse bs n ins = solveList bs n ins := by
   cases n with
   | zero => rfl
   | succ n =>
-    rw [solveCached,solveList]
+    rw [solveSparse,solveList]
     dsimp only
-    rw [repeat_exact]
-    simp only [List.map_map,Function.comp_def,initial,transferFrom,gatherInputs,List.foldl_map,sameRows,merge_eq,membership_eq]
-    simp
+    rw [iterate_eq _ _ _ _ (by simp) (by
+      intro i b h _
+      simpa using (Array.getElem?_eq_some_iff.mp h).choose)]
+    simp only [transfer_eq,List.toList_toArray,sameRows,membership_eq]
 
-/-- Keep small reductions simple. The large-graph solver reuses transfers
+/-- Keep small reductions simple. The large-graph solver propagates changes
 without changing the order of rows, convergence predicate, or fuel. -/
 def solveLive (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :=
   if blocks.length ≤ 128 && blocks.all (fun b => (b.defs.drop 32).isEmpty && (b.uses.drop 32).isEmpty)
-    then solveList blocks fuel ins else solveCached blocks fuel ins
+    then solveList blocks fuel ins else solveSparse blocks fuel ins
 
 theorem solveLive_eq (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :
     solveLive blocks fuel ins = solveList blocks fuel ins := by
   unfold solveLive
   split
   · rfl
-  · exact solveCached_eq _ _ _
+  · exact solveSparse_eq _ _ _
 
 -- Independently reconstruct the live-through set at each call PC. The
 -- output token indexes the emitter's cache. The result is born after the
