@@ -38,9 +38,7 @@ def beginAt (tag layout : UInt64) (v u : ArenaView) : ExecState :=
    regs := bindParams (Array.replicate fn.numRegs.toNat 0) params [tag,layout],
    frames := [], arenas := #[v,u], snaps := []}
 
-def path (small : Bool) : Path.Path :=
-  if small then [true,false,false,false,false,true,false,false,false]
-  else [true,false,false,false,false,false,true,true,false,false,false,false]
+def path (small : Bool) : Path.Path := Allocator.oomPath small
 
 theorem compact (v u : ArenaView) (tag layout : UInt64) :
     check 255 (beginAt tag layout v u) (path true) =

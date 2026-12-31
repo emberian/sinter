@@ -38,13 +38,18 @@ def exhausted (h w : ArenaView) (l : UInt64) (compact : Bool) :=
     (evalCmp .eq false 64 IncineratorGc.allOnes != 0) = false ∧
     (segment h w l != 0) = false ∧ True)
 
+/-- Branch choices of the two exhausted allocations, through the bounded
+drain and the failed retry. Every replay of these paths reads this list. -/
+def oomPath (compact : Bool) : Path.Path :=
+  if compact then [true,false,false,false,false,true,false,false,false,false]
+  else [true,false,false,false,false,false,true,true,false,false,false,false,false]
+
 theorem compactOOMTrace :
-    trace procAllocIdx [t,l] h w [true,false,false,false,false,true,false,false,false,false] =
+    trace procAllocIdx [t,l] h w (oomPath true) =
       (exhausted h w l true, .trap 10 #[h,w]) := by path_refl
 
 theorem regularOOMTrace :
-    trace procAllocIdx [t,l] h w
-      [true,false,false,false,false,false,true,true,false,false,false,false,false] =
+    trace procAllocIdx [t,l] h w (oomPath false) =
       (exhausted h w l false, .trap 10 #[h,w]) := by path_refl
 
 end Sinter.Assurance.Allocator
