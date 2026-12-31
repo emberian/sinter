@@ -2746,6 +2746,9 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
   | .jp j ps u b => do
     let u ← scheduleReads ds u
     let b ← scheduleReads ds b
+    -- A recursive back edge cannot enter its own join. Leaving an
+    -- unentered cycle in SSA makes the join parameters dominate themselves.
+    unless jumpsTo j b do return b
     return (unboxJoin j ps u b).getD (.jp j ps u b)
   | .cases s as d => do
     let arms ← scheduleReadArms ds as
