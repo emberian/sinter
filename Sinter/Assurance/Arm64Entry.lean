@@ -54,15 +54,15 @@ theorem selected_returns : Example.wrongEntry.entryFunc = 1 ∧
     ArmResult Example.wrongEntry [] #[] 2 3 42 :=
   ⟨rfl,result Example.wrongEntry_ok.1 Example.wrongEntry_eval (by decide +kernel)⟩
 
-theorem sixth_returns : ArmResult Example.sixM [0,0,0,0,0,0] #[] 3 13 42 :=
+theorem sixth_returns : ArmResult Example.sixM [0,0,0,0,0,0] #[] 3 5 42 :=
   result (by decide +kernel) rfl (by decide +kernel)
 
 theorem eight_returns : Example.eightM.entryFunc = 1 ∧
-    ArmResult Example.eightM Example.eightArgs #[arena] 3 22 42 :=
+    ArmResult Example.eightM Example.eightArgs #[arena] 3 14 42 :=
   ⟨rfl,result (by decide +kernel) rfl (by decide +kernel)⟩
 
 theorem second_view_returns :
-    ArmResult (Example.readSecond 8) Example.eightArgs #[arena,Example.secondView] 2 25 0x0807060504030201 :=
+    ArmResult (Example.readSecond 8) Example.eightArgs #[arena,Example.secondView] 2 15 0x0807060504030201 :=
   result (by decide +kernel) rfl (by decide +kernel)
 
 end Sinter.Assurance.Examples
