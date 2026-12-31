@@ -1,13 +1,27 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.AllocatorRefinement
 import Sinter.Assurance.AnfSsaUniversalSim
+import Sinter.Assurance.Arm64PlacedLoop
 import Sinter.Assurance.Arm64UniversalSim
 import Sinter.Assurance.AssuranceLedger
 import Sinter.Assurance.DischargedStages
+import Sinter.Assurance.FlatReserve
+import Sinter.Assurance.FlatRows
+import Sinter.Assurance.FrontendArithmetic
+import Sinter.Assurance.FrontendErased
+import Sinter.Assurance.FrontendString
+import Sinter.Assurance.GraphIdentity
+import Sinter.Assurance.GraphLiteral
+import Sinter.Assurance.GraphReplay
+import Sinter.Assurance.LoweringWorkers
+import Sinter.Assurance.NativeX64GraphTest
+import Sinter.Assurance.OwnershipFlat
 import Sinter.Assurance.PerceusUniversalSim
+import Sinter.Assurance.ScalarFlowExamples
 import Sinter.Assurance.StageObligations
 import Sinter.Assurance.VerifiedFrontend
 import Sinter.Assurance.WholeSystemSpec
+import Sinter.Assurance.WorkerResultsTest
 import Sinter.Assurance.X64UniversalSim
 import Sinter.Backend.Arm64
 import Sinter.Backend.CodeBuf
