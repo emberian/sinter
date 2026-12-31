@@ -195,6 +195,28 @@ sed 's/pure 42/pure 43/' Main.lean > Updated.lean
 "$toolchain/bin/lean" -o Updated.olean Updated.lean
 "$compiler" compile-mod Updated.olean -o Updated.sinter.o
 "$compiler" link-mods Updated.sinter.o --entry Main.main -o updated
+# Both sides of an import can change size independently. Keep the same
+# export signature and helper set while moving the entry procedure.
+sed 's/Nat.add (Nat.mul x 3) 7/Nat.add (Nat.add (Nat.mul x 3) 7) 3/' Base.lean > Grew.lean
+"$toolchain/bin/lean" -o Grew.olean Grew.lean
+"$compiler" compile-mod Grew.olean -o Grew.sinter.o
+cat > Tiny.lean <<'EOF'
+import Base
+def main : IO UInt32 := pure (UInt32.ofNat (Base.scale 5))
+EOF
+sed 's/(Base.scale 5)/(Nat.add (Base.scale 5) 17)/' Tiny.lean > Long.lean
+cat > Via.lean <<'EOF'
+import Base
+def forwardCall (x : Nat) := Base.scale x
+def main : IO UInt32 := pure (UInt32.ofNat (forwardCall 5))
+EOF
+for caller in Tiny Long Via; do
+  "$toolchain/bin/lean" -o "$caller.olean" "$caller.lean"
+  "$compiler" compile-mod "$caller.olean" --deps Base.sinter.o -o "$caller.sinter.o"
+  for provider in Base Grew; do
+    "$compiler" link-mods "$provider.sinter.o" "$caller.sinter.o" --entry main -o "$provider$caller"
+  done
+done
 # Replace bytes under the same name and timestamp. In MainMismatch even
 # the decoded certificate and every relocation input are unchanged.
 python3 - "$compiler" <<'PY'
@@ -236,6 +258,21 @@ replace("BaseMismatch")
 check(["Current","Middle","Driver"],"Driver.run")
 replace("Base")
 check(["Current","Middle","Driver"],"Driver.run","app")
+# Skip the launch page. Growing just the caller leaves every provider
+# byte in place. A provider change is visible before either entry body.
+def first_change(a,b):
+    x,y = Path(a).read_bytes(),Path(b).read_bytes()
+    assert len(x) != len(y)
+    return next(i for i in range(4096,min(len(x),len(y))) if x[i]!=y[i])
+provider = first_change("BaseTiny","GrewTiny")
+assert provider == first_change("BaseLong","GrewLong")
+assert provider < first_change("BaseTiny","BaseLong")
+for p,c,code in [("Base","Tiny",22),("Base","Long",39),("Grew","Long",42),
+                 ("Grew","Tiny",25),("Grew","Via",25),("Base","Via",22),
+                 ("Base","Tiny",22)]:
+    replace(p)
+    out = check([c,"Current"],"main",p+c)
+    assert subprocess.run(["./"+str(out)]).returncode == code
 worker.stdin.close()
 assert worker.wait()==1  # the batch reports all refusals on exit
 PY

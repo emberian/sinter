@@ -231,11 +231,13 @@ private structure Graph where
   indices : Std.HashMap Key Nat
   helpers : List Nat
 
-/-- Breadth first, in relocation order. Imported targets are resolved
-against this job's table once each, even at repeated call sites. -/
+/-- Discover in relocation order, then put the entry unit after its
+providers and the entry procedure last. Changing the length of the
+caller leaves the addresses of its dependencies alone. Neither the
+input file order nor any previous link participates in placement. -/
 private def reachable (files : Array UnitFile) (table : Definitions) (root : Key) : Option Graph := do
   let imports := files.map fun u => u.imports.map fun s => Thunk.mk fun _ => resolve table s
-  let mut ids : Std.HashMap Key Nat := ({} : Std.HashMap Key Nat).insert root 0
+  let mut found : Std.HashSet Key := ({} : Std.HashSet Key).insert root
   let mut seen : Std.HashSet Nat := {}
   let mut nodes := #[]
   let mut helpers := []
@@ -255,11 +257,17 @@ private def reachable (files : Array UnitFile) (table : Definitions) (root : Key
       match ← node.dest r.slot with
       | .inl i => helpers := i :: helpers
       | .inr key =>
-        if !ids.contains key then
-          ids := ids.insert key ids.size
+        if !found.contains key then
+          found := found.insert key
           pending := pending.push key
-  guard (nodes.size == ids.size)
-  return ⟨nodes,ids,helpers⟩
+  guard (nodes.size == found.size)
+  let entry ← nodes[0]?
+  let (providers,locals) := (nodes.extract 1 nodes.size).partition (·.key.1 != root.1)
+  let order := (providers ++ locals).push entry
+  let mut indices : Std.HashMap Key Nat := {}
+  for n in order, i in [:order.size] do
+    indices := indices.insert n.key i
+  return ⟨order,indices,helpers⟩
 
 private structure Prefix where
   slice : Opt.RuntimeSlice
@@ -365,13 +373,12 @@ structure Image where
   launch : Launch
   elf : ByteArray
 
-private def launchFor (pre : Prefix) (arity : Nat) (out : Output) : Option Launch := do
+private def launchFor (pre : Prefix) (entry arity : Nat) (out : Output) : Option Launch := do
   let pc := fun (i : UInt16) => do
     let j ← pre.slice.relocate? i.toNat
     return (← pre.witness.funcs[j]?).entryOff
   let drop ← pc procDropLazyIdx
   let drain ← pc procDrainDropsIdx
-  let entry := pre.text.size
   if out.isIO then
     let process := some (ProcessLayout.mk (← pc runtimeProcessIdx) (← pc ArrayLayout.alloc)
       (← pc ArrayLayout.prepare) (← pc procAllocIdx))
@@ -426,16 +433,17 @@ private def assemble (old : Parts) (entryABI : EntryABI) (inputs : List ByteArra
     if let some i := g.indices[k]? then
       let fn ← fs[rt.rtCount+i]?
       guard (fn.arity.toNat == exported.decl.params.length && fn.retTy == .i64)
-  guard ((← fs[rt.rtCount]?).arity.toNat == arity)
+  let entrySlot := rt.rtCount + (← g.indices[root]?)
+  guard ((← fs[entrySlot]?).arity.toNat == arity)
   let targets := ws.map (·.entryOff)
   let code := (← CodeBuf.resolve ⟨bytes,fixes,#[]⟩ targets #[]).bytes
   let calls ← fixes.toList.mapM fun f => do
     let .func idx := f.target | none
     return Call.mk f.offset (← targets[idx]?)
-  let launch ← launchFor pre arity out
+  let launch ← launchFor pre (← targets[entrySlot]?) arity out
   let elf ← writeStandaloneElf64Exe launch code
   let units := loaded.foldl (fun t row => t.insert row.key.size row) ({} : Std.HashMap Nat (Saved loadUnit))
-  return (⟨{funcs := fs,entryFunc := rt.rtCount.toUInt16},code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩,
+  return (⟨{funcs := fs,entryFunc := entrySlot.toUInt16},code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩,
     ⟨units,some prefixRow,saved⟩)
 
 private theorem assemble_eq (old : Parts) (abi : EntryABI) (inputs : List ByteArray) (name : KName) :
@@ -467,6 +475,7 @@ private theorem Image.replay_eq (i : Image) : i.replay = i.native := by
   · by_cases h : checkModuleWf i.ir = true <;> simp [ParallelProcess.wellFormed_eq, h]
 
 private def Image.bounds (i : Image) : Bool :=
+  (i.witness.funcs[i.ir.entryFunc.toNat]?).map (·.entryOff) == some i.launch.entry &&
   i.calls.all (Call.valid i.code) &&
   i.witness.funcs.toList.all (·.entryOff < i.code.size) && checkLaunch i.launch i.code i.elf
 
@@ -525,6 +534,14 @@ def linkUsing (session : Option Session) (abi : EntryABI) (inputs : List ByteArr
     s.state.set {}
   return ⟨_,rfl⟩
 
+/-- The launch target is the entry procedure's final address, even
+when its object and the procedure itself move during placement. -/
+theorem linkMods_entry {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
+    ∃ fw, i.witness.funcs[i.ir.entryFunc.toNat]? = some fw ∧ fw.entryOff = i.launch.entry := by
+  have valid := (Option.filter_eq_some_iff.mp h).2
+  simp only [Image.valid,Image.bounds,Bool.and_eq_true,beq_iff_eq,Option.map_eq_some_iff] at valid
+  exact valid.2.1.1.1
+
 theorem linkMods_certified {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
     i.native = true ∧ checkStandaloneElf64Exe i.elf = true ∧
     i.elf.extract codeOff i.elf.size = i.code ∧
@@ -536,7 +553,7 @@ theorem linkMods_certified {abi inputs entry i} (h : linkMods abi inputs entry =
   have valid := (Option.filter_eq_some_iff.mp h).2
   simp only [Image.valid,Image.bounds,Image.replay_eq,Bool.and_eq_true,List.all_eq_true,Call.valid,
     decide_eq_true_eq,beq_iff_eq,and_assoc] at valid
-  obtain ⟨native,calls,targets,launch⟩ := valid
+  obtain ⟨native,_,calls,targets,launch⟩ := valid
   obtain ⟨hdr,_,text,bounds,_⟩ := checkLaunch_sound _ _ _ launch
   exact ⟨native,hdr,text,bounds,targets,calls⟩
 
