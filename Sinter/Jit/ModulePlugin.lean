@@ -106,11 +106,11 @@ private def emit (ds : Array IR.Decl) (stem pre abi : String) (split : Bool) : O
     receives only module parts, without the package import search path.
     Import just the declaration table, without loading dependencies or
     executing any of the module's initializers. -/
-private def readIR (dir : System.FilePath) (paths : Array System.FilePath) : IO (Array IR.Decl) := do
+private def readIR (dir : System.FilePath) (paths : Array System.FilePath) : IO (Option (Array IR.Decl)) := do
   let parts ← readModuleDataParts paths
   let some (data, _) := parts.back? | throw <| IO.userError "empty IR"
   let some entry := data.entries.find? (·.1 == IR.declMapExt.name)
-    | throw <| IO.userError "missing Lean IR"
+    | return none
   let file := dir / "decls.olean"
   let mod := `SinterPluginDecls
   let table : ModuleData := { (default : ModuleData) with entries := #[entry] }
@@ -118,7 +118,14 @@ private def readIR (dir : System.FilePath) (paths : Array System.FilePath) : IO 
   let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert mod (.ofArrays #[#[file]])
   let env ← importModules #[{module := mod}] {} (arts := arts) (loadExts := false)
   let some idx := env.getModuleIdx? mod | throw <| IO.userError "missing IR declaration table"
-  return IR.declMapExt.getModuleEntries env idx
+  return some (IR.declMapExt.getModuleEntries env idx)
+
+-- Lake can memoize these decisions for identical input artifacts. I/O errors,
+-- linker failures and other exceptions must remain retryable.
+private def unsupported (reason : String) : IO UInt32 := do
+  IO.eprintln reason
+  IO.println "SINTER_UNSUPPORTED_PLUGIN_V1"
+  return 1
 
 def run (args : List String) : IO UInt32 := do
   let "--plugin" :: stem :: pre :: "--sysroot" :: root :: "--abi" :: abi :: "-o" :: out :: paths := args
@@ -127,9 +134,10 @@ def run (args : List String) : IO UInt32 := do
       (paths.length == 1 || paths.length == 2) do return 2
   let root := System.FilePath.mk root
   IO.FS.withTempDir fun dir => do
-    let ds ← readIR dir (paths.toArray.map System.FilePath.mk)
+    let some ds ← readIR dir (paths.toArray.map System.FilePath.mk)
+      | return ← unsupported "missing Lean IR"
     let some obj := emit ds stem pre (← IO.FS.readFile abi) (paths.length == 2)
-      | IO.eprintln "unsupported module IR or native ABI"; return 1
+      | return ← unsupported "unsupported module IR or native ABI"
     let path := dir / "module.o"
     IO.FS.writeBinFile path obj
     let result ← IO.Process.output {

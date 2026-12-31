@@ -83,6 +83,12 @@ lean_exe «sinterc» where
 /-- Keep the Lean IR reader and its compiler dependencies out of sinterc. -/
 lean_exe «sinter-ir-plugin» where
   root := `Sinter.IrPlugin
+  -- The installed plugin uses the toolchain's Lean. Keep the build tree
+  -- executable independently runnable against its original sysroot.
+  moreLinkArgs := if System.Platform.isLinux then
+    let libDir : String := run_io return ((← Lean.findSysroot) / "lib" / "lean").toString
+    #["-Wl,-rpath,$ORIGIN/../../lib/lean:" ++ libDir, "-lleanshared"]
+  else #[]
 
 lean_exe «sinter-emit-tables» where
   root := `tests.decision_tree
