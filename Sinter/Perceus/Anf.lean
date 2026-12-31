@@ -875,6 +875,103 @@ def evalPureModule (fuel : Nat) (m : AnfModule) (args : List PureVal) : Option P
       evalPureExp fuel m.funcs (PureEnv.bindMany [] (decl.params.map Prod.fst) args) [] decl.body
     else none
 
+private def annotateJp (l : FieldLayout) (j : PureJp) : PureJp :=
+  {j with jpBody := annotate l j.jpBody}
+
+private theorem annotatedMatch (l : FieldLayout) (v : PureVal) (as : List AnfAlt) :
+    findMatchingPureAlt v (annotateArms l as) =
+    (findMatchingPureAlt v as).map (fun (ps,vs,b) => (ps,vs,annotate l b)) := by
+  induction as with
+  | nil => rfl
+  | cons a as ih =>
+    cases a with
+    | mk t sc ps b =>
+      cases v <;> cases sc <;> simp only [findMatchingPureAlt,annotateArms] <;>
+        first | exact ih | split <;> first | rfl | exact ih
+
+private theorem annotatedFind (l : FieldLayout) (i : Nat) (js : List PureJp) :
+    (js.map (annotateJp l)).find? (fun j => j.jpId == i) =
+    (js.find? (fun j => j.jpId == i)).map (annotateJp l) := by
+  induction js with
+  | nil => rfl
+  | cons j js ih =>
+    simp only [List.map_cons,List.find?_cons]
+    by_cases h : (j.jpId == i) = true
+    · simp [annotateJp,h]
+    · simp [annotateJp,h] at ih ⊢
+      exact ih
+
+private theorem annotatedEval (l : FieldLayout) (ds : List AnfFunDecl)
+    (n : Nat) (env : PureEnv) (js : List PureJp) (e : AnfExp) :
+    evalPureExp n ds env (js.map (annotateJp l)) (annotate l e) =
+    evalPureExp n ds env js e := by
+  induction n generalizing env js e with
+  | zero => rfl
+  | succ n ih =>
+    cases e <;> simp only [annotate,evalPureExp,ih,annotatedMatch,annotatedFind] <;> try rfl
+    case jp j ps u b => exact ih env (⟨j,ps,env,u⟩::js) b
+    case jmp i args =>
+      cases js.find? (fun j => j.jpId == i) <;> cases evalPureAtoms env args <;>
+        simp [annotateJp,ih]
+    case ifScalar c a b =>
+      cases evalPureAtom env c with
+      | none => rfl
+      | some v =>
+        cases v <;> try rfl
+        rename_i z
+        by_cases h : (z != 0) = true <;> simp [h,ih]
+    case cases x as d =>
+      cases d <;> simp only [annotate,annotatedMatch] <;>
+        cases env.lookup? x <;> try rfl
+      all_goals
+        rename_i v
+        cases h : findMatchingPureAlt v as with
+        | none => simp [h,ih]
+        | some p =>
+          rcases p with ⟨ps,vs,b⟩
+          simp [h,ih]
+
+private theorem closeParams (d : AnfFunDecl) : d.closeSlots.params = d.params := by
+  simp only [AnfFunDecl.closeSlots]
+  split <;> rfl
+
+private theorem closeBody (ds : List AnfFunDecl) (n : Nat) (env : PureEnv) (d : AnfFunDecl) :
+    evalPureExp n ds env [] d.closeSlots.body = evalPureExp n ds env [] d.body := by
+  simp only [AnfFunDecl.closeSlots]
+  split
+  · rfl
+  · exact annotatedEval d.signature ds n env [] d.body
+
+private theorem closedTable (ds : List AnfFunDecl) (n : Nat) :
+    evalPureExp n (ds.map AnfFunDecl.closeSlots) = evalPureExp n ds ∧
+    evalPureRhs n (ds.map AnfFunDecl.closeSlots) = evalPureRhs n ds ∧
+    evalPureApply n (ds.map AnfFunDecl.closeSlots) = evalPureApply n ds := by
+  induction n with
+  | zero => exact ⟨rfl,rfl,rfl⟩
+  | succ n ih =>
+    obtain ⟨exp,rhs,app⟩ := ih
+    refine ⟨?_,?_,?_⟩
+    · funext env js e
+      cases e <;> simp only [evalPureExp, exp, rhs, List.getElem?_map] <;> try rfl
+      rename_i i as
+      cases ds[i]? <;> cases evalPureAtoms env as <;> simp [closeParams,closeBody]
+    · funext env r
+      cases r <;> simp only [evalPureRhs, exp, app, List.getElem?_map] <;> try rfl
+      rename_i i as
+      cases ds[i]? <;> cases evalPureAtoms env as <;> simp [closeParams,closeBody]
+    · funext v vs
+      cases v <;> simp only [evalPureApply, exp, app, List.getElem?_map] <;> try rfl
+      rename_i i ar xs
+      cases ds[i]? <;> simp [closeParams,closeBody]
+
+/-- Moving inferred representations to let binders preserves pure evaluation
+at the same fuel, including captured join continuations and PAP calls. -/
+theorem evalPureModule_closeSlots (n : Nat) (m : AnfModule) (xs : List PureVal) :
+    evalPureModule n {m with funcs := m.funcs.map AnfFunDecl.closeSlots} xs =
+    evalPureModule n m xs := by
+  simp only [evalPureModule,List.getElem?_map,(closedTable m.funcs n).1]
+  cases m.funcs[m.entryFunc]? <;> simp [closeParams,closeBody]
+
 /-! ## 4. Concrete Perceus RC Heap & In-Place `reset`/`reuse` Operational Semantics (`evalRcExp`) -/
 
 abbrev HeapAddr := Nat

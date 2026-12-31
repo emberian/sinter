@@ -99,11 +99,20 @@ def captured (x : Nat) : Dict := ⟨fun y => Nat.add x y⟩
   assert_zero_alloc
   lower_ssa
   emit_certified
-/-- error: Sinter elab_perceus failed: Perceus replay rejected (check for residual PAP, dynamic apply, array or projection) -/
+-- The callback escapes in the returned dictionary. Its allocation is
+-- necessary here and the ownership checker accepts this residual PAP.
+#sinter_schedule captured do
+  specialize
+  perceus_borrows
+  lower_ssa
+  emit_certified
+
+/-- error: Sinter assert_max_pap 0 failed: observed 1 fresh ctorBox, 1 mkPap, 0 reuseCtor -/
 #guard_msgs in
 #sinter_schedule captured do
   specialize
   perceus_borrows
+  assert_max_pap 0
   lower_ssa
   emit_certified
 

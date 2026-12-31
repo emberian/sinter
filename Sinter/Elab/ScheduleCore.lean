@@ -2,6 +2,7 @@
 import Sinter.Frontend.OleanPlugin
 import Sinter.Perceus.RcSound
 import Sinter.Perceus.Scalar
+import Sinter.Perceus.ObservationOptimize
 import Sinter.Runtime.Allocator
 
 /-! A closed instruction set for interactive compilation. All passes consume the actual
@@ -79,6 +80,9 @@ theorem inferBorrows_preserves (m : AnfModule) (n : Nat) (xs : List PureVal) :
 
 inductive ScheduleStep where
   | specialize (limits : Perceus.Specialize.Limits := {})
+  | observe
+  | capture
+  | virtualize
   | unboxContify
   | inferBorrows
   | elabPerceus
@@ -93,6 +97,9 @@ inductive ScheduleStep where
 
 def ScheduleStep.label : ScheduleStep → String
   | .specialize _ => "specialize"
+  | .observe => "observe"
+  | .capture => "capture"
+  | .virtualize => "virtualize"
   | .unboxContify => "unbox_contify"
   | .inferBorrows => "infer_borrows"
   | .elabPerceus => "elab_perceus"
@@ -234,6 +241,15 @@ def prepare (s : Prepared src) : ScheduleStep → Except String (Prepared src)
   | .specialize l =>
     .ok ⟨Perceus.Specialize.optimizeAnf s.anf l, fun xs v =>
       (s.same xs v).trans (Perceus.Specialize.optimizeAnf_sound _ _ _ _)⟩
+  | .capture =>
+    let t := ObservationOptimize.capture s.anf
+    .ok ⟨t.out, fun xs v => (s.same xs v).trans (t.sound xs v)⟩
+  | .virtualize =>
+    .ok ⟨ObservationVirtual.run s.anf, fun xs v =>
+      (s.same xs v).trans (ObservationVirtual.sound _ _ _)⟩
+  | .observe =>
+    .ok ⟨ObservationOptimize.run s.anf, fun xs v =>
+      (s.same xs v).trans (ObservationOptimize.sound _ _ _ _)⟩
   | .unboxContify =>
     .ok ⟨UnboxContify.unboxContify s.anf, fun xs v =>
       (s.same xs v).trans (UnboxContify.unboxContify_sound _ _ _)⟩
@@ -303,7 +319,7 @@ def Stage.image : Stage src → Except String (Image src)
 images, so subsequent emission cannot change the register allocation. -/
 def advance (s : Stage src) (step : ScheduleStep) : Except String (Stage src) := do
   match step with
-  | .specialize _ | .unboxContify | .inferBorrows =>
+  | .specialize _ | .observe | .capture | .virtualize | .unboxContify | .inferBorrows =>
     let .pureAnf p := s | throw "ANF already elaborated"
     return .pureAnf (← prepare p step)
   | .elabPerceus =>

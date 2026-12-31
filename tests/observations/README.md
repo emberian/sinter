@@ -4,6 +4,83 @@ A producer returns a value. Its caller may need only a question answered
 about that value. A pass can change the representation if it can deliver
 that answer with the required effects for every admitted continuation.
 
+## Inspect and challenge the optimizer
+
+Use the commands in a Lean file with Sinter on the import path.
+
+```lean
+import Sinter.Elab.ObservationPlanner
+import Sinter.Elab.Schedule
+
+inductive Parcel where
+  | mk (value extra : Nat)
+def pack (x : Nat) := Parcel.mk x 1
+def charge (k : Nat) : Parcel → Nat
+  | .mk value _ => Nat.add k value
+def price (x : Nat) := charge x (pack x)
+
+#sinter_requests price
+#sinter_audit price
+```
+
+* `#sinter_requests` prints individual erased calls with site numbers, named
+  producers and observers, occurrence demand, aggregate demand and fallback
+  reason. Two requests may be two operands of the **same** consuming call.
+  The final lines group alternatives by that call.
+* `#sinter_audit` compares erasure and one specialization step. At each
+  stage it tries the passes independently, reports the unfiltered direct
+  call population, refusal counts and changed ANF bodies, and compares
+  exposing the producer, the consumer, and both. Duplicate target sets
+  share one trial. A changed expression can have exactly the same cost.
+  No schedule is installed. Static costs count syntactic sites in every
+  arm, including unreachable code. Compare against executed code before
+  drawing performance conclusions.
+* In `#sinter_schedule`, use `observe`, `capture` and `virtualize` as
+  opt-in ANF steps before ownership elaboration. [The scheduler test](../ObservationPlanner.lean)
+  includes an end-to-end example. These steps do not change the default
+  schedule. General lowering still requires the existing RC and native checks.
+
+### What the checks mean
+
+[Graph](../../Sinter/Perceus/ObservationGraph.lean) gives lexical identities
+to calls, bindings and joins. The [backward solver](../../Sinter/Perceus/ObservationFlow.lean)
+checks closure over the extracted constraints. [Forward facts](../../Sinter/Perceus/ObservationForward.lean)
+can disagree at a merge. Unknown demand defaults to whole. Supply all
+external entries when using these APIs for an open program. Rebuild after
+every change to the table.
+
+[Recipes](../../Sinter/Perceus/ObservationRecipe.lean) describe argument
+and result layouts, shared executions and residual uses. The
+[planner](../../Sinter/Perceus/ObservationPlanner.lean) groups potential
+cuts at an observer. An adjacent capture still needs a valid implementation.
+[Search](../../Sinter/Perceus/ObservationSearch.lean) separates admission,
+ranking and the budget for exploring dominated alternatives. Opportunity
+credit is a prediction. A lower score establishes no runtime bound.
+
+* [Observe](../../Sinter/Perceus/ObservationCheck.lean) checks a canonical
+  tagged binary producer and an ordered tail fold. When the children
+  receive identical inputs it can reuse one recursive result. It rechecks
+  the actual chosen body and current table before replacing the client.
+* [Capture](../../Sinter/Perceus/ObservationOptimize.lean) tries alternative
+  inlining plans at calls with available environments. It uses the existing
+  verified inliner and simplifier. Large callers and recursive targets are
+  bounded. The current selection compares whole tables, so a local benefit
+  can be hidden by a loss elsewhere.
+* [Virtualize](../../Sinter/Perceus/ObservationVirtual.lean) follows products
+  and partial applications through aliases and joins. The second simplifier
+  pass can expose work behind a jump. The theorem includes slot closure.
+* [Ownership](../../Sinter/Perceus/ObservationOwnership.lean) tests a local
+  array reborrow across a disjoint write. [Linking](../../Sinter/Perceus/ObservationLink.lean)
+  validates relocation of a reachable component including its dependencies.
+  Both are independent checks, outside the default pipeline.
+
+See [the audit](../../Sinter/Perceus/ObservationAudit.lean) for exact
+expression comparison and [its controls](../ObservationAudit.lean) for
+unresolved calls and equal-cost unequal bodies. Site ordinals from distinct
+graphs cannot be used to attribute a disappearing request to a rewrite.
+Verify the resulting worker, its machine code, its dynamic reach and its
+effect on the whole program separately.
+
 ## Which contract to use
 
 [Observation.lean](../../Sinter/Core/Observation.lean) defines the common
@@ -133,7 +210,8 @@ Run on a configured Lean build host from the repository root.
 
 ```sh
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
-  Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation
+  Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
+  Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationPlanner,Schedule}
 lake env bash tests/run_observation_contracts.sh
 ```
 
@@ -142,9 +220,9 @@ after building `sinterc`.
 
 ## Open integration work
 
-1. Derive and validate observation summaries from actual ANF callers, including
-   aliases and escaped values. Compare a single retained traversal against
-   recomputation, and report rejected candidates as well as successful ones.
+1. Broaden validation beyond canonical tail folds. Measure which case
+   scrutinees, aliases and jump arguments admit a worker that supplies the
+   next observation directly. Track the cost of preserving other uses.
 2. Extend the declared-store model to inferred call footprints and ownership.
    If a write invalidates a witness, find another realization or fall back.
 3. Carry the ordered chunk law to generated shader instructions, capacity

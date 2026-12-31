@@ -11,6 +11,9 @@ declare_syntax_cat sinterStep (behavior := both)
 syntax &"specialize" : sinterStep
 syntax &"specialize" "(" &"maxRounds" ":=" num ")" : sinterStep
 syntax &"specialize" "(" &"budget" ":=" num ")" : sinterStep
+syntax &"observe" : sinterStep
+syntax &"capture" : sinterStep
+syntax &"virtualize" : sinterStep
 syntax &"unbox_contify" : sinterStep
 syntax &"infer_borrows" : sinterStep
 syntax &"elab_perceus" : sinterStep
@@ -35,6 +38,9 @@ private def parseStep (s : TSyntax `sinterStep) : CommandElabM (List ScheduleSte
   | `(sinterStep| specialize (maxRounds := $n:num)) =>
     return List.replicate n.getNat (.specialize {})
   | `(sinterStep| specialize (budget := $n:num)) => return [.specialize {budget := n.getNat}]
+  | `(sinterStep| observe) => return [.observe]
+  | `(sinterStep| capture) => return [.capture]
+  | `(sinterStep| virtualize) => return [.virtualize]
   | `(sinterStep| unbox_contify) => return [.unboxContify]
   | `(sinterStep| infer_borrows) => return [.inferBorrows]
   | `(sinterStep| elab_perceus) => return [.elabPerceus]

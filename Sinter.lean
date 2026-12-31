@@ -170,6 +170,7 @@ import Sinter.Elab.Cone
 import Sinter.Elab.Contracts
 import Sinter.Elab.Inspect
 import Sinter.Elab.LiveBench
+import Sinter.Elab.ObservationPlanner
 import Sinter.Elab.Rules
 import Sinter.Elab.RulesTest
 import Sinter.Elab.Schedule
@@ -312,6 +313,18 @@ import Sinter.Perceus.Inline
 import Sinter.Perceus.InlineTest
 import Sinter.Perceus.InvariantExit
 import Sinter.Perceus.ObjectHeader
+import Sinter.Perceus.ObservationAudit
+import Sinter.Perceus.ObservationCheck
+import Sinter.Perceus.ObservationFlow
+import Sinter.Perceus.ObservationForward
+import Sinter.Perceus.ObservationGraph
+import Sinter.Perceus.ObservationLink
+import Sinter.Perceus.ObservationOptimize
+import Sinter.Perceus.ObservationOwnership
+import Sinter.Perceus.ObservationPlanner
+import Sinter.Perceus.ObservationRecipe
+import Sinter.Perceus.ObservationSearch
+import Sinter.Perceus.ObservationVirtual
 import Sinter.Perceus.Optimize
 import Sinter.Perceus.PapReuseTest
 import Sinter.Perceus.PrivateSlots
