@@ -94,7 +94,7 @@ Lake passes the root and imported `.olean` files of eligible `lean_exe` targets 
 
 The installed Lean also compiles hot metaprograms and tactics on demand.
 
-**Kernel trust.** The installed `lean` accepts successful replies from its bundled `providers/bin/sinterc` for eligible conversions. A different compiler selected through `LEAN_SINTER_WORKER` can build executables but cannot settle kernel conversions. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
+**Kernel trust.** Both `lean` and `leanchecker` use successful conversion results from the bundled `providers/bin/sinterc` directly. The worker and its code generator are part of the trusted base. The kernel checks the provider’s real path relative to the running executable. An unbundled path, refusal or malformed reply leaves conversion to Lean. Set `LEAN_SINTER_WORKER=off` to disable the worker. Run `lake +sinter env leanchecker --fresh MyProject.Root` to replay a module and its imports.
 
 ---
 

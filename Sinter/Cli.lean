@@ -1562,6 +1562,7 @@ private inductive DecisionImage where
   | executed (bit : Nat)
   | equal
   | declined
+  | different
 
 /-- Compile an application of a monomorphic Nat predicate as a call to
     its actual entry. Only raw Nat literals fitting Sinter's tagged ABI
@@ -1652,9 +1653,13 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
     if pair then
       -- The envelope carries lhs and rhs in its two expression slots.
       let session ← IO.ofExcept (Jit.OpenDecision.extend (prev.conversion.getD {}) more ty body)
-      let proof := Jit.OpenNbe.checkDefEq session.env 1024 ty body
-      if trace then IO.eprintln s!"sinter: open readback={proof.isSome} delta={more.length}"
-      return some ({prev with conversion := some session}, if proof.isSome then .equal else .declined)
+      let result := Jit.OpenDecision.compareValues session.env 1024 ty body
+      if trace then IO.eprintln s!"sinter: open readback={result == some true} delta={more.length}"
+      let image : DecisionImage := match result with
+        | some true => .equal
+        | some false => .different
+        | none => .declined
+      return some ({prev with conversion := some session}, image)
     unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
     let decls := more ++ prev.decls
     -- Older clients can send full telescopes even for large array

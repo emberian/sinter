@@ -17,11 +17,11 @@ typedef uint64_t (*unary_fn)(arena *, uint64_t);
 
 #if defined(__linux__) && defined(__x86_64__)
 static int execute(lean_object *image) {
-    // The two nullary DecisionImage constructors are equal and declined.
-    // Neither can be produced by executing a compiled Boolean.
+    // Nullary DecisionImage constructors are equal, declined and different.
+    // None can be produced by executing a compiled Boolean.
     if (lean_is_scalar(image)) {
         size_t tag = lean_unbox(image);
-        return tag == 2 || tag == 3 ? (int)tag : -1;
+        return tag >= 2 && tag <= 4 ? (int)tag : -1;
     }
     if (lean_obj_tag(image) == 1) {
         size_t bit = lean_unbox(lean_ctor_get(image, 0));
@@ -56,7 +56,7 @@ static int execute(lean_object *image) {
 }
 
 static lean_object *serve(int argc, char **argv) {
-    (void)argc; (void)argv;
+    int pairs = argc == 2 && !strcmp(argv[1], "decide-pair-worker");
     lean_object *state = lean_box(0);
     int trace = getenv("LEAN_SINTER_TRACE") != NULL;
     for (char line[24]; fgets(line, sizeof line, stdin);) {
@@ -74,7 +74,7 @@ static lean_object *serve(int argc, char **argv) {
         if (!lean_is_scalar(opt)) {
             lean_object *pair = lean_ctor_get(opt, 0);
             bit = execute(lean_ctor_get(pair, 1));
-            if (bit >= 0 && bit <= 3) {
+            if (bit >= 0 && bit <= 4) {
                 lean_object *next = lean_ctor_get(pair, 0);
                 lean_inc(next);
                 state = lean_alloc_ctor(1, 1, 0);
@@ -82,9 +82,11 @@ static lean_object *serve(int argc, char **argv) {
             } else bit = -1;
         }
         lean_dec(r);
-        // Only R2? acknowledges the table without answering the query.
-        const char *reply = bit == 3 ? "R2?" : bit == 2 ? "R2=" :
-                            bit == 1 ? "R21" : bit == 0 ? "R20" : "R2!";
+        // The legacy endpoint uses ! for a fatal error. Only the pair
+        // endpoint uses ! for inequality and x for an invalid session.
+        const char *reply = bit == 4 ? (pairs ? "R2!" : "R2?") :
+                            bit == 3 ? "R2?" : bit == 2 ? "R2=" :
+                            bit == 1 ? "R21" : bit == 0 ? "R20" : (pairs ? "R2x" : "R2!");
         if (puts(reply) < 0 || fflush(stdout) || bit < 0) break;
     }
     lean_dec(state);

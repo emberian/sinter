@@ -51,4 +51,46 @@ def extend (old : Session) (delta : List KDecl) (lhs rhs : KExpr) : Except Strin
   unless operandScoped t 0 lhs && operandScoped t 0 rhs do throw "invalid conversion operand"
   return ⟨t, ⟨delta ++ old.env.decls, []⟩⟩
 
+private def resultLevel? : KExpr → Option KLevel
+  | .forallE _ _ body => resultLevel? body
+  | .sort u => some u
+  | _ => none
+
+/-- A constructor separates data only at a definitely positive universe.
+All level operations are monotone, so assigning zero gives a lower bound. -/
+private def dataHead? (env : KEnv) (c : KName) (us : List KLevel) (args : List KExpr) :
+    Option KName := do
+  let ctor ← env.findCtor? c
+  guard (args.length == ctor.numParams + ctor.numFields)
+  let family ← env.findIndType? ctor.induct
+  guard (us.length == family.levelParams.length && family.ctors[ctor.cidx]? == some c)
+  let u ← resultLevel? family.type
+  guard ((u.substParams (family.levelParams.zip us)).eval (fun _ => 0) > 0)
+  return ctor.induct
+
+private def disjoint (env : KEnv) : NbeVal → NbeVal → Bool
+  | .inl (.nat x), .inl (.nat y) => x != y
+  | .inl (.scalar x), .inl (.scalar y) => x != y
+  | .inl (.ctor _ c us xs), .inl (.ctor _ d vs ys) =>
+    c != d && (dataHead? env c us xs).any fun f => dataHead? env d vs ys == some f
+  | _, _ => false
+
+/-- Compare the two readbacks once. Only disjoint rigid values justify a
+negative answer. Distinct neutrals, closures and suspended work are undecided. -/
+def compareValues (env : KEnv) (fuel : Nat) (lhs rhs : KExpr) : Option Bool :=
+  let a := openNbe env fuel lhs
+  let b := openNbe env fuel rhs
+  if reifyNbe a = reifyNbe b then some true
+  else if disjoint env a b then some false
+  else none
+
+theorem compareValues_sound (env : KEnv) (fuel : Nat) (lhs rhs : KExpr)
+    (h : compareValues env fuel lhs rhs = some true) : CicDefEq env lhs rhs := by
+  apply openNbeEq_sound env fuel
+  unfold compareValues at h
+  dsimp only at h
+  split at h
+  · exact decide_eq_true ‹_›
+  · split at h <;> contradiction
+
 end Sinter.Jit.OpenDecision
