@@ -333,7 +333,7 @@ def prepareNative (f : SinterFunc) := Opt.Dce.beforePublish (buildNative f)
 
 namespace RegionLower
 
-def lower (f : SinterFunc) : SinterFunc := lowerRegion f (region f)
+def straight (f : SinterFunc) : SinterFunc := lowerRegion f (region f)
 
 inductive Line : Facts → Slots → Slots → Prop
   | ret (g : Facts) (ty : ValTy) (v t : VReg) : Line g [.ret ty v t] [.ret ty v t]
@@ -362,13 +362,13 @@ theorem Line.length {g : Facts} {xs ys : Slots} (h : Line g xs ys) :
     ys.length = xs.length := by
   induction h <;> simp_all
 
-structure Modified (f t : SinterFunc) : Prop where
+structure Straight (f t : SinterFunc) : Prop where
   info : ∃ b xs ys, f.blocks.toList = [b] ∧ b.startOp = 0 ∧ b.endOp = f.numOps ∧
     f.regTypes.toList.contains .shapeGuard = false ∧ f.decodeAllSlots = some xs ∧
     Line (initial f) xs ys ∧ t = pack f ys
 
-theorem cases_lower (f : SinterFunc) : lower f = f ∨ Modified f (lower f) := by
-  unfold lower region
+theorem cases_straight (f : SinterFunc) : straight f = f ∨ Straight f (straight f) := by
+  unfold straight region
   split <;> try exact .inl (lower_cfg _)
   rename_i b xs hb hx
   split <;> try exact .inl (lower_cfg _)
@@ -388,6 +388,115 @@ theorem decode_pack {f : SinterFunc} {xs ys : Slots}
     simp [len,SinterFunc.length_of_decode dec]
   simp only [pack,SinterFunc.ofSlots,SinterFunc.decodeAllSlots,SinterFunc.fromSlots,
     size,↓reduceDIte,Option.map_some,List.toList_toArray]
+
+namespace Guard
+open LoopFacts AlgebraicAnalysis.Guarded
+
+def resolve (f : SinterFunc) (dst off : UInt16) (cnt : UInt8) : Option Edge := do
+  let b ← f.blocks[dst.toNat]?
+  let ps ← f.getArgs b.paramsOff b.paramsCnt
+  let xs ← f.getArgs off cnt
+  return ⟨dst,b.startOp,ps.toArray,xs.toArray⟩
+
+def allowed (f : SinterFunc) (l : Loop) (j : UInt16) (p : Summary)
+    (c : Option VReg) (dst off : UInt16) (cnt : UInt8) : Bool :=
+  (resolve f dst off cnt).any (l.permits j p c)
+
+def terminator (f : SinterFunc) (l : Loop) (j : UInt16) (p : Summary) : SinterSlot → Bool
+  | .ret .. | .trap .. => true
+  | .br d o n _ => allowed f l j p none d o n
+  | .brCond c a b d e g h _ =>
+    allowed f l j p (some c) a b d && allowed f l j p none e g h
+  | _ => false
+
+/-- Incremental left-associated fold. Retain the source summary even
+    when a comparison was replaced. Only normal edges have successors. -/
+def walk (f : SinterFunc) (l : Loop) (j : UInt16) : Summary → Slots → Option Slots
+  | _, [] => none
+  | p, [s] => if terminator f l j p s then some [l.term j p s] else none
+  | p, s :: t :: ss =>
+    if transfer s then none else
+    (walk f l j (l.next p s) (t::ss)).map (l.replace j p s :: ·)
+
+/-- Check both instruction slabs at the PCs actually fetched. This
+    also rejects overlap and holes that would change the proposed code. -/
+def matchesAt (f : SinterFunc) : UInt32 → Slots → Bool
+  | _, [] => true
+  | pc, s::ss => f.getSlot? pc.toNat == some s && matchesAt f (pc+1) ss
+
+def proposed (f : SinterFunc) (bs : Array Slots) (i : Nat) : Option Loop := do
+  let .brCond c dst _ _ _ _ _ _ :: .cmp .ult false flag x n :: _ := bs[i]!.reverse | none
+  guard (c == flag && i != 0 && dst != 0 && dst.toNat != i)
+  let body ← bs[dst.toNat]?
+  guard (body.any fun
+    | .cmp _ false _ a _ => a == x
+    | _ => false)
+  let init ← bs[0]?
+  let bound := fun r => init.findSome? fun
+    | .const64 _ d w => if d == r then some w.toNat else none
+    | _ => none
+  let start := do
+    let .br h off cnt _ ← init.getLast? | none
+    guard (h.toNat == i)
+    let e ← resolve f h off cnt
+    bound (origin x e.params.toList e.args.toList x)
+  let inc := body.findSome? fun
+    | .aluImm .add64 _ a k => if a == x then some k.toNat else none
+    | _ => none
+  return ⟨f.numRegs.toNat,i.toUInt16,dst,x,n,flag,start.getD 0,
+    inc.getD 1,(bound n).getD (2^64-1)⟩
+
+def row (f : SinterFunc) (l : Loop) (bs : Array Slots) (i : Nat) : Option Slots :=
+  (bs[i]?).bind (walk f l i.toUInt16 l.init)
+
+def check (f t : SinterFunc) (l : Loop) (bs : Array Slots) (rows : Array (Option Slots)) :=
+  l.size == f.numRegs.toNat && l.header != 0 && l.body != 0 &&
+  (List.range f.blocks.size).all fun i =>
+    match f.blocks[i]?,bs[i]?,rows[i]? with
+    | some b,some xs,some (some ys) =>
+      matchesAt f b.startOp xs && matchesAt t b.startOp ys
+    | _,_,_ => false
+
+structure Valid (f t : SinterFunc) (l : Loop) : Prop where
+  packed : ∃ ys, t = pack f ys
+  wf : checkFuncWf #[] t = true
+  cert : ∃ bs, check f t l bs ((List.range f.blocks.size).map (row f l bs)).toArray = true
+
+def lower? (f : SinterFunc) : Option SinterFunc := do
+  let bs ← f.blockSlices
+  let indices := List.range f.blocks.size
+  let l ← (List.range bs.size).findSome? (proposed f bs)
+  let rows := (indices.map (row f l bs)).toArray
+  let ys := rows.toList.flatMap (·.getD [])
+  let t := pack f ys
+  guard (check f t l bs rows && checkFuncWf #[] t)
+  return t
+
+theorem valid {f t : SinterFunc} (h : lower? f = some t) : ∃ l, Valid f t l := by
+  simp only [lower?,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+    Option.some.injEq] at h
+  obtain ⟨bs,_,l,_,_,test,rfl⟩ := h
+  simp [guard] at test
+  exact ⟨l,⟨_,rfl⟩,test.2,bs,test.1⟩
+
+end Guard
+
+inductive Modified (f t : SinterFunc) : Prop
+  | line (h : Straight f t)
+  | loop {l} (h : Guard.Valid f t l)
+
+def lower (f : SinterFunc) :=
+  if f.blocks.size < 2 then straight f else (Guard.lower? f).getD f
+
+theorem cases_lower (f : SinterFunc) : lower f = f ∨ Modified f (lower f) := by
+  unfold lower
+  split
+  · exact (cases_straight f).imp_right .line
+  cases h : Guard.lower? f with
+  | none => exact .inl rfl
+  | some t =>
+    obtain ⟨l,v⟩ := Guard.valid h
+    exact .inr (.loop v)
 
 end RegionLower
 end Sinter.Core

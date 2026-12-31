@@ -310,7 +310,7 @@ private theorem slices {b : SinterBlock} (blocks : f.blocks.toList = [b])
   simp [List.range_succ,start,stop,pos,← len,ne]
   exact ⟨List.length_pos_iff.mpr ne,rfl⟩
 
-theorem Modified.wf {mods : Array SinterFunc} (m : Modified f t)
+theorem Straight.wf {mods : Array SinterFunc} (m : Straight f t)
     (wf : checkFuncWf mods f = true) : checkFuncWf mods t = true := by
   obtain ⟨b,xs,ys,bs,start,stop,guardFree,dec,h,rfl⟩ := m.info
   let t := pack f ys
@@ -377,6 +377,52 @@ theorem Modified.wf {mods : Array SinterFunc} (m : Modified f t)
         have hh := step (by assumption)
         rw [hh]
         exact pass
+
+/-- Checking a leaf against an empty callee table rules out calls and
+    tail calls. Extending that table cannot invalidate a successful check. -/
+private theorem leaf_wf (mods : Array SinterFunc) (ok : checkFuncWf #[] f = true) :
+    checkFuncWf mods f = true := by
+  have ops (xs : Slots) (tok : VReg) (ds : List VReg) (gs : List GuardFact) (out) :
+      checkBlockOps #[] f xs tok ds gs = some out →
+      checkBlockOps mods f xs tok ds gs = some out := by
+    induction xs generalizing tok ds gs with
+    | nil => exact id
+    | cons s ss ih =>
+      intro h
+      cases s <;> simp only [checkBlockOps,Array.size_empty,Nat.not_lt_zero,↓reduceDIte] at h ⊢
+      all_goals
+        repeat' first | contradiction | split at h
+        all_goals simp_all only [↓reduceIte,↓reduceDIte,Option.some.injEq,Bool.false_eq_true]
+        all_goals first | exact ih _ _ _ h | simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at h ⊢; grind
+  have block (i : Nat) (b : SinterBlock) (ss : Slots) (ds : List VReg)
+      (h : checkBlockWfSlice #[] f i b ss ds = true) :
+      checkBlockWfSlice mods f i b ss ds = true := by
+    simp only [checkBlockWfSlice] at h ⊢
+    repeat' first | contradiction | split at h
+    all_goals
+      try simp_all only [↓reduceIte,↓reduceDIte,Option.some.injEq,Bool.false_eq_true]
+      try
+        have pass := ops _ _ _ _ _ (by assumption)
+        rw [pass]
+        exact h
+      all_goals simp [Array.size_empty] at h
+  simp only [checkFuncWf,checkFuncSlices,Bool.and_eq_true] at ok ⊢
+  refine ⟨ok.1,?_⟩
+  have h := ok.2
+  split at h <;> try contradiction
+  rename_i slices hs
+  simp only [Bool.and_eq_true] at h ⊢
+  refine ⟨h.1,?_⟩
+  have rest := h.2
+  split at rest <;> try contradiction
+  rename_i ds hd
+  exact List.all_eq_true.mpr fun i hi => block _ _ _ _ (List.all_eq_true.mp rest i hi)
+
+theorem Modified.wf {mods : Array SinterFunc} (m : Modified f t)
+    (wf : checkFuncWf mods f = true) : checkFuncWf mods t = true := by
+  cases m with
+  | line a => exact a.wf wf
+  | loop a => exact leaf_wf mods a.wf
 
 theorem lower_wf {mods : Array SinterFunc} (wf : checkFuncWf mods f = true) :
     checkFuncWf mods (lower f) = true := by

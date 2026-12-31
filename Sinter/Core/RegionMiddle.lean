@@ -24,8 +24,11 @@ structure Header (f t : SinterFunc) : Prop where
 theorem header (e : f = t ∨ Modified f t) : Header f t := by
   rcases e with rfl|m
   · exact ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
-  obtain ⟨_,_,_,_,_,_,_,_,_,rfl⟩ := m.info
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+  cases m with
+  | loop a =>
+    obtain ⟨_,rfl⟩ := a.packed
+    exact ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+  | line m => obtain ⟨_,_,_,_,_,_,_,_,_,rfl⟩ := m.info; exact ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 structure Link (m n : SinterModule) : Prop where
   size : m.funcs.size = n.funcs.size
@@ -86,11 +89,52 @@ def Same (m n : SinterModule) (i : UInt16) : Prop := m.funcs[i.toNat]? = n.funcs
 def Stack (m n : SinterModule) (fs : List CallFrame) : Prop :=
   ∀ fr ∈ fs, Same m n fr.callerFunc
 
+open LoopFacts AlgebraicAnalysis AlgebraicAnalysis.Guarded
+
 inductive Active (m n : SinterModule) (s : ExecState) : Prop
   | same (eq : Same m n s.funcId)
   | line {f t g xs ys} (cur : Current f m s) (dst : Current t n s)
       (src : Window f s.pc xs) (out : Window t s.pc ys)
       (body : Line g xs ys) (ok : g.Valid s) (clean : Clean g s)
+
+  | loop {f t l xs ys x p} (cur : Current f m s) (dst : Current t n s)
+      (valid : Guard.Valid f t l) (size : s.regs.size = l.size)
+      (en : l.Entry s.blkId x) (pr : l.Prefix p x (bank s))
+      (src : Guard.matchesAt f s.pc xs) (out : Guard.matchesAt t s.pc ys)
+      (body : Guard.walk f l s.blkId p xs = some ys)
+
+namespace Guard
+variable {l : Loop} {x : Registers} {p : Summary}
+
+theorem start (v : Valid f t l) (cur : Current f m s) (dst : Current t n s)
+    (size : s.regs.size = l.size) (en : l.Entry s.blkId (bank s)) (entry : Entry f s) :
+    Active m n s := by
+  obtain ⟨bs,ok⟩ := v.cert
+  simp only [check,Bool.and_eq_true,List.all_eq_true] at ok
+  have rowOk := ok.2 s.blkId.toNat (List.mem_range.mpr cur.2)
+  obtain ⟨b,hb,pc⟩ := entry
+  simp only [hb,List.getElem?_toArray,List.getElem?_map,List.getElem?_range cur.2,
+    Option.map_some,row,show s.blkId.toNat.toUInt16 = s.blkId by simp] at rowOk
+  cases hx : bs[s.blkId.toNat]? with
+  | none => simp [hx] at rowOk
+  | some xs =>
+    cases hw : walk f l s.blkId l.init xs with
+    | none => simp [hx,hw] at rowOk
+    | some ys =>
+      simp only [hx,Option.bind_some,hw,Bool.and_eq_true] at rowOk
+      exact .loop cur dst v size en (l.initial _) (pc.symm ▸ rowOk.1) (pc.symm ▸ rowOk.2) hw
+
+theorem first (v : Valid f t l) (cur : Current f m s) (dst : n.funcs[s.funcId.toNat]? = some t)
+    (size : s.regs.size = f.numRegs.toNat) (blk : s.blkId = 0) (entry : Entry f s) :
+    Active m n s := by
+  obtain ⟨bs,ok⟩ := v.cert
+  simp only [check,Bool.and_eq_true,beq_iff_eq,bne_iff_ne] at ok
+  obtain ⟨_,rfl⟩ := v.packed
+  refine start v cur ⟨dst,cur.2⟩ (size.trans ok.1.1.1.symm) ?_ entry
+  rw [blk]
+  exact ⟨fun h => (ok.1.1.2 h.symm).elim,fun h => (ok.1.2 h.symm).elim⟩
+
+end Guard
 
 theorem enter (l : Link m n) {i : UInt16} (hi : i.toNat < m.funcs.size)
     (hb : 0 < m.funcs[i.toNat].blocks.size) (func : s.funcId = i) (blk : s.blkId = 0)
@@ -104,6 +148,11 @@ theorem enter (l : Link m n) {i : UInt16} (hi : i.toNat < m.funcs.size)
   have dst : n.funcs[s.funcId.toNat]? = some n.funcs[i.toNat] := by rw [func]; exact Array.getElem?_eq_getElem hi'
   rcases l.proc _ hi hi' with same|mod
   · exact .same (by rw [Same,src,dst,same])
+  rcases mod with mod|v
+  case loop =>
+    have bound : s.blkId.toNat < m.funcs[i.toNat].blocks.size := by rw [blk]; exact hb
+    exact Guard.first v ⟨src,bound⟩ dst size blk
+      ⟨_,by rw [blk]; exact Array.getElem?_eq_getElem hb,pc⟩
   obtain ⟨b,xs,ys,blocks,start,_,_,dec,h,e⟩ := mod.info
   rw [e] at dst
   have first : m.funcs[i.toNat].blocks[0] = b := by
@@ -207,9 +256,152 @@ theorem unchanged (l : Link m n) (eq : Same m n s.funcId) (stk : Stack m n s.fra
   · have ht : ¬ s.funcId.toNat < n.funcs.size := by rwa [← l.size]
     simp [hf,ht]
 
+namespace Guard
+variable {l : Loop} {x : Registers} {p : Summary}
+
+private theorem jump (cur : Current f m s) (dst : Current t n s)
+    (v : Valid f t l) (size : s.regs.size = l.size)
+    (en : l.Entry s.blkId x) (pr : l.Prefix p x (bank s)) (stk : Stack m n s.frames)
+    {d o tok : UInt16} {k : UInt8} {c : Option VReg}
+    (allow : allowed f l s.blkId p c d o k)
+    (yes : ∀ r, c = some r → bank s r ≠ 0)
+    (a : stepState m s = suppliedStep (.br d o k tok) m s)
+    (b : stepState n s = suppliedStep (.br d o k tok) n s) : Sound m n s := by
+  unfold allowed at allow
+  cases he : resolve f d o k with
+  | none => simp [he] at allow
+  | some e =>
+    simp only [he,Option.any_some] at allow
+    have tr := LoopFacts.edge (s := s) e
+    rw [size] at tr
+    have into := Loop.permits_ok en pr tr allow yes
+    have sz := (stable_edge s e).size.trans size
+    simp only [resolve,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq] at he
+    obtain ⟨bl,hb,ps,hp,args,ha,rfl⟩ := he
+    obtain ⟨rows,rfl⟩ := v.packed
+    obtain ⟨hm,bm⟩ := cur
+    obtain ⟨hn,bn⟩ := dst
+    obtain ⟨hi,rfl⟩ := Array.getElem?_eq_some_iff.mp hm
+    obtain ⟨hj,ht⟩ := Array.getElem?_eq_some_iff.mp hn
+    obtain ⟨hd,rfl⟩ := Array.getElem?_eq_some_iff.mp hb
+    unfold Sound
+    rw [a,b]
+    have blocks : n.funcs[s.funcId.toNat].blocks = m.funcs[s.funcId.toNat].blocks := by rw [ht]; rfl
+    have ar : n.funcs[s.funcId.toNat].getArgs = m.funcs[s.funcId.toNat].getArgs := by rw [ht]; rfl
+    simp only [suppliedStep,stepWith,hi,hj,blocks,ar,bm,hd,↓reduceDIte,hp,ha]
+    refine ⟨trivial,fun u hu => ?_⟩
+    cases hu
+    simp only [Edge.bind,List.toList_toArray] at into sz
+    exact ⟨start v ⟨Array.getElem?_eq_getElem hi,hd⟩
+      ⟨(Array.getElem?_eq_getElem hj).trans (congrArg some ht),hd⟩ sz into
+      ⟨_,Array.getElem?_eq_getElem hd,rfl⟩,stk⟩
+
+private theorem endStep (cur : Current f m s) (dst : Current t n s)
+    (v : Valid f t l) (size : s.regs.size = l.size)
+    (en : l.Entry s.blkId x) (pr : l.Prefix p x (bank s)) (stk : Stack m n s.frames)
+    {op : SinterSlot} (ok : terminator f l s.blkId p op)
+    (a : f.getSlot? s.pc.toNat = some op) (b : t.getSlot? s.pc.toNat = some (l.term s.blkId p op)) :
+    Sound m n s := by
+  have left := fetch_eq cur a
+  have right := fetch_eq dst b
+  cases op <;> try contradiction
+  case br => exact jump cur dst v size en pr stk ok (by simp) left right
+  case brCond c i o k j u w tok =>
+    simp only [terminator,Bool.and_eq_true] at ok
+    by_cases hc : rdReg s.regs c ≠ 0
+    · apply jump (tok := tok) cur dst v size en pr stk ok.1
+      · intro r e; cases e; exact hc
+      · rw [left]; simp [suppliedStep,stepWith,hc]
+      · rw [right,Loop.term]; split <;> simp [suppliedStep,stepWith,hc]
+    · have no : ¬ l.taken s.blkId p c := fun h => hc (Loop.taken_ok en pr h)
+      have zero := Decidable.not_not.mp hc
+      apply jump (tok := tok) cur dst v size en pr stk ok.2 (by simp)
+      · rw [left]; simp [suppliedStep,stepWith,zero]
+      · rw [right,Loop.term,ite_eq_right no]; simp [suppliedStep,stepWith,zero]
+  all_goals
+    unfold Sound
+    rw [left,right]
+    obtain ⟨hf,hb⟩ := cur
+    obtain ⟨ht,hc⟩ := dst
+    obtain ⟨hi,rfl⟩ := Array.getElem?_eq_some_iff.mp hf
+    obtain ⟨hj,rfl⟩ := Array.getElem?_eq_some_iff.mp ht
+    simp only [Loop.term,suppliedStep,stepWith,hi,hj,hb,hc,↓reduceDIte]
+    refine ⟨trivial,fun u hu => ?_⟩
+    first
+    | cases hu
+    | cases he : s.frames with
+      | nil => simp [he] at hu
+      | cons fr fs => rw [he] at hu; cases hu; exact restored stk fr fs he rfl rfl
+
+private theorem replace_eq (en : l.Entry s.blkId x) (pr : l.Prefix p x (bank s))
+    (op : SinterSlot) : suppliedStep (l.replace s.blkId p op) m s = suppliedStep op m s := by
+  unfold Loop.replace
+  split <;> try rfl
+  split <;> try rfl
+  rename_i hit
+  simp only [Bool.and_eq_true,beq_iff_eq] at hit
+  have hot := en.2 hit.1.1
+  have cmp := Loop.proves_ok hot pr.tracks hit.2
+  have one := (pr.tracks.keep hit.1.2).trans hot.2.2
+  unfold bank at cmp one
+  simp [suppliedStep,stepWith,cmp,one,evalAlu]
+
+private theorem ordinaryStep {op : SinterSlot} (cur : Current f m s) (dst : Current t n s)
+    (nt : transfer op = false) :
+    suppliedStep op m s = suppliedStep op n s ∧
+    ∀ u, suppliedStep op m s = some (.next u) →
+      u.funcId = s.funcId ∧ u.blkId = s.blkId ∧ u.pc = s.pc+1 ∧ u.frames = s.frames := by
+  obtain ⟨hf,hb⟩ := cur
+  obtain ⟨ht,hc⟩ := dst
+  obtain ⟨hi,rfl⟩ := Array.getElem?_eq_some_iff.mp hf
+  obtain ⟨hj,rfl⟩ := Array.getElem?_eq_some_iff.mp ht
+  cases op <;> try contradiction
+  all_goals
+    simp only [suppliedStep,stepWith,hi,hj,hb,hc,↓reduceDIte]
+    refine ⟨trivial,fun u h => ?_⟩
+    repeat' first | contradiction | split at h
+    all_goals cases h <;> exact ⟨rfl,rfl,rfl,rfl⟩
+
+theorem step (cur : Current f m s) (dst : Current t n s) (v : Valid f t l)
+    (size : s.regs.size = l.size) (en : l.Entry s.blkId x) (pr : l.Prefix p x (bank s))
+    {xs ys : Slots} (src : matchesAt f s.pc xs) (out : matchesAt t s.pc ys)
+    (body : walk f l s.blkId p xs = some ys) (stk : Stack m n s.frames) : Sound m n s := by
+  match xs with
+  | [] => contradiction
+  | [op] =>
+    rw [walk] at body
+    split at body <;> try contradiction
+    cases body
+    simp only [matchesAt,Bool.and_true,beq_iff_eq] at src out
+    exact endStep cur dst v size en pr stk (by assumption) src out
+  | op :: q :: ss =>
+    rw [walk] at body
+    split at body <;> try contradiction
+    rename_i nt
+    have no := Bool.eq_false_iff.mpr nt
+    obtain ⟨rest,hr,rfl⟩ := Option.map_eq_some_iff.mp body
+    rw [matchesAt,Bool.and_eq_true,beq_iff_eq] at src out
+    obtain ⟨eq,more⟩ := ordinaryStep cur dst no
+    unfold Sound
+    rw [fetch_eq cur src.1,fetch_eq dst out.1,replace_eq en pr]
+    refine ⟨eq,fun u hu => ?_⟩
+    obtain ⟨id,blk,pc,frames⟩ := more u hu
+    obtain ⟨tr,sz⟩ := LoopFacts.slot cur no hu
+    rw [size] at tr
+    have cu : Current f m u := by rw [Current,id,blk]; exact cur
+    have du : Current t n u := by rw [Current,id,blk]; exact dst
+    refine ⟨.loop (xs := q :: ss) (ys := rest) cu du v (sz.trans size) (blk.symm ▸ en) (pr.slot tr) ?_ ?_ ?_,frames.symm ▸ stk⟩
+    · rw [pc]; exact src.2
+    · rw [pc]; exact out.2
+    · rw [blk]; exact hr
+
+end Guard
+
 theorem step (l : Link m n) (a : Active m n s) (stk : Stack m n s.frames) : Sound m n s := by
   cases a with
   | same eq => exact unchanged l eq stk
+  | loop cur dst v sz en pr src out body => exact Guard.step cur dst v sz en pr src out body stk
   | @line f t g xs ys cur dst src out body ok clean =>
     cases body with
     | @set g xs ys d e rest =>
@@ -332,6 +524,38 @@ theorem middle_forward (k : Nat) {fuel : Nat} {args : List UInt64}
     {mem : Array ArenaView} {o : StepOutcome} (h : evalModule fuel m args mem = some o) :
     evalModule fuel (middle k m) args mem = some o :=
   dcePairs_forward (dce_pairs ..) args mem o fuel (((link k m).eval ..).trans h)
+
+/- A nonzero seed, a nonunit stride, a signed test, a tag test and a
+   redundant bounds branch. The last block can also inject a bad edge. -/
+private def guardFixture (limit : SinterSlot) (stride : UInt32) (last : SinterSlot := .trap 11) : SinterFunc :=
+  SinterFunc.ofSlots "loop" 0 .i64
+    #[.tok, .i64, .i64, .i64, .tok, .i64, .tok, .i64, .i64, .i64, .i64, .i64, .i64, .tok, .tok, .i64]
+    #[⟨0,3,0,0,0⟩,⟨3,6,1,1,4⟩,⟨6,14,0,0,6⟩,⟨14,15,0,0,13⟩,⟨15,16,0,0,14⟩]
+    #[.const64 .i64 1 4, limit, .br 1 0 1 0,
+      .observePt 7 4, .cmp .ult false 5 3 2, .brCond 5 2 0 0 3 0 0 4,
+      .const64 .i64 7 (2^62), .cmp .slt false 8 3 2, .cmp .ult false 9 3 7, .const64 .i64 10 4,
+      .cmp .uge false 11 3 10, .aluImm .add64 12 3 stride, .cmp .ult false 15 3 2,
+      .brCond 15 1 2 1 4 0 0 6, .ret .i64 3 13, last] #[1,3,12]
+
+#guard
+  let src := guardFixture (.const64 .i64 2 10) 2
+  let t := lower src
+  checkFuncWf #[] src && checkFuncWf #[] t &&
+  t.getSlot? 3 == some (.observePt 7 4) &&
+  t.getSlot? 7 == some (.aluImm .add64 8 5 0) &&
+  t.getSlot? 8 == some (.aluImm .add64 9 5 0) &&
+  t.getSlot? 10 == some (.aluImm .add64 11 5 0) &&
+  t.getSlot? 12 == some (.aluImm .add64 15 5 0) &&
+  t.getSlot? 13 == some (.br 1 2 1 6)
+
+#guard
+  let t := lower (guardFixture (.viewLen 2 0 0) 1)
+  t.getSlot? 7 == some (.cmp .slt false 8 3 2) &&
+  t.getSlot? 8 == some (.cmp .ult false 9 3 7) &&
+  t.getSlot? 13 == some (.br 1 2 1 6)
+
+#guard (Guard.lower? (guardFixture (.const64 .i64 2 (2^64-1)) 2)).isNone
+#guard (Guard.lower? (guardFixture (.const64 .i64 2 10) 2 (.br 2 0 0 14))).isNone
 
 end RegionLower
 end Sinter.Core
