@@ -100,13 +100,23 @@ private def emit (ds : Array IR.Decl) (stem pre abi : String) (split : Bool) : O
     t := {t with calls := t.calls.push (off, "sinter_" ++ op.replace "." "_")}
   objectFile (← addInitializers t stem split lines)
 
-private def readIR (paths : Array System.FilePath) : IO (Array IR.Decl) := do
+/-- Let Lean's registered IR extension read its own entries. The plugin
+    receives only module parts, without the package import search path.
+    Import just the declaration table, without loading dependencies or
+    executing any of the module's initializers. -/
+private def readIR (dir : System.FilePath) (paths : Array System.FilePath) : IO (Array IR.Decl) := do
   let parts ← readModuleDataParts paths
   let some (data, _) := parts.back? | throw <| IO.userError "empty IR"
-  let some (_, ds) := data.entries.find? (·.1 == IR.declMapExt.name)
+  let some entry := data.entries.find? (·.1 == IR.declMapExt.name)
     | throw <| IO.userError "missing Lean IR"
-  -- Lean serializes this particular extension as an array of IR.Decl.
-  return unsafe unsafeCast ds
+  let file := dir / "decls.olean"
+  let mod := `SinterPluginDecls
+  let table : ModuleData := { (default : ModuleData) with entries := #[entry] }
+  saveModuleDataParts mod #[(file, table)]
+  let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert mod (.ofArrays #[#[file]])
+  let env ← importModules #[{module := mod}] {} (arts := arts) (loadExts := false)
+  let some idx := env.getModuleIdx? mod | throw <| IO.userError "missing IR declaration table"
+  return IR.declMapExt.getModuleEntries env idx
 
 def run (args : List String) : IO UInt32 := do
   let "--plugin" :: stem :: pre :: "--sysroot" :: root :: "--abi" :: abi :: "-o" :: out :: paths := args
@@ -114,10 +124,10 @@ def run (args : List String) : IO UInt32 := do
   unless System.Platform.isLinux && System.Platform.target.startsWith "x86_64" &&
       (paths.length == 1 || paths.length == 2) do return 2
   let root := System.FilePath.mk root
-  let ds ← readIR (paths.toArray.map System.FilePath.mk)
-  let some obj := emit ds stem pre (← IO.FS.readFile abi) (paths.length == 2)
-    | IO.eprintln "unsupported module IR or native ABI"; return 1
   IO.FS.withTempDir fun dir => do
+    let ds ← readIR dir (paths.toArray.map System.FilePath.mk)
+    let some obj := emit ds stem pre (← IO.FS.readFile abi) (paths.length == 2)
+      | IO.eprintln "unsupported module IR or native ABI"; return 1
     let path := dir / "module.o"
     IO.FS.writeBinFile path obj
     let result ← IO.Process.output {
