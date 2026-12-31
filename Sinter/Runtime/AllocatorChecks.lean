@@ -167,8 +167,7 @@ open IncineratorFastInline in
 theorem lease_pop_eval (m : UInt64) (nz : m ≠ 0) :
     (do
       let bit ← evalAlu .ctz64 m m
-      let prev ← evalAlu .sub64 m 1
-      let rest ← evalAlu .and64 m prev
+      let rest ← evalAlu .blsr64 m m
       return (bit,rest)) = some ((popFreeBitBlsr m).1.toUInt64, (popFreeBitBlsr m).2) ∧
     testBit m (ctz64 m) = true ∧ testBit (popFreeBitBlsr m).2 (ctz64 m) = false := by
   obtain ⟨hit, clear, _⟩ := blsr_clears_ctz_and_preserves_others m nz
@@ -183,14 +182,63 @@ set_option maxRecDepth 65536 in
 theorem packed_lease_pop :
     let fn := runtimeFuncs[procAllocIdx.toNat]!
     let inputs := fun (i : Nat) => fn.getArgs fn.blocks[i]!.paramsOff fn.blocks[i]!.paramsCnt
-    (match inputs 12, inputs 15, (blockOps fn 15).take 5 with
-     | some [seg], some [m,base], [.alu .ctz64 bit x y, .aluImm .sub64 prev z 1,
-          .alu .and64 rest w u, .sliceStore .w64 _ v ptr val t off, .alu .or64 _ k b] =>
-       x == m && y == m && z == m && w == m && u == prev &&
-       v == heapViewId && ptr == seg && val == rest && t == fn.blocks[15]!.tokParam &&
+    (match inputs 17, (blockOps fn 17).take 4 with
+     | some [m,base,seg], [.alu .ctz64 bit x y, .alu .blsr64 rest w u,
+          .sliceStore .w64 _ v ptr val t off, .alu .or64 _ k b] =>
+       x == m && y == m && w == m && u == m &&
+       v == heapViewId && ptr == seg && val == rest && t == fn.blocks[17]!.tokParam &&
        off == offLease && k == base && b == bit
-     | _,_,_ => false) = true :=
+     | _,_ => false) = true :=
   by decide +kernel
+
+set_option maxRecDepth 65536 in
+/-- Both an absent head and an empty lease enter the same guarded slice.
+    The warm path transfers the original segment directly to the pop.
+    After local and remote releases, reload the head before claiming. -/
+theorem packed_refill_budget :
+    let f := runtimeFuncs[procAllocIdx.toNat]!
+    (blockOps f 1).getLast? = some (.brCond 57 2 11 1 3 12 0 3) ∧
+    f.getArgs 11 7 = some [57,58,59,4,61,52,66] ∧
+    f.getArgs f.blocks[2]!.paramsOff f.blocks[2]!.paramsCnt = some [4] ∧
+    blockOps f 2 = [.sliceLoad .w64 true 58 0 4 5 offLease,
+      .sliceLoad .w64 true 59 0 4 5 offCursor, .brCond 58 17 12 3 3 15 0 5] ∧
+    blockOps f 3 = [.sliceLoad .w64 true 60 0 53 6 offWorkHead, .brCond 60 4 15 0 5 15 0 6] ∧
+    blockOps f 4 = [.const64 .i64 61 128, .call .i64 62 63 procDrainDropsIdx 15 1 7,
+      .br 5 16 0 63] ∧
+    blockOps f 5 = [.call .i64 64 65 procDrainRemoteIdx 16 1 8,
+      .sliceLoad .w64 true 66 0 56 65 0, .brCond 66 15 17 1 6 18 0 65] ∧
+    (blockOps f 16).getLast? = some (.br 17 28 3 162) ∧
+    f.getArgs 28 3 = some [146,161,21] := by decide +kernel
+
+/-- For each of the allocation, ownership and mark words, flushing
+    after an inline return clears exactly the old reservations and the
+    released bit. A subsequent claim can still use the other slots. -/
+theorem drain_lease_flush (bitmap lease bit : UInt64) :
+    (do
+      let released ← evalAlu .or64 lease bit
+      let keep ← evalAlu .xor64 released IncineratorGc.allOnes
+      evalAlu .and64 bitmap keep) = some ((bitmap &&& ~~~lease) &&& ~~~bit) := by
+  change some (bitmap &&& ((lease ||| bit) ^^^ (-1 : UInt64))) = _
+  rw [UInt64.xor_neg_one]
+  apply congrArg some
+  apply UInt64.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [UInt64.toBitVec_and,UInt64.toBitVec_not,UInt64.toBitVec_or,
+    BitVec.getLsbD_and,BitVec.getLsbD_not,BitVec.getLsbD_or,hi,decide_true,Bool.true_and]
+  cases lease.toBitVec.getLsbD i <;> cases bit.toBitVec.getLsbD i <;> simp
+
+set_option maxRecDepth 65536 in
+/-- Only an owned, unmarked slot may return by a single lease store. -/
+theorem packed_lease_return :
+    let d := runtimeFuncs[procDrainDropsIdx.toNat]!
+    blockOps d 12 = [.aluImm .lshr64 73 63 3, .alu .add64 74 58 73, .const64 .i64 75 1,
+      .alu .shl64 76 75 68, .sliceLoad .w64 true 77 0 74 17 offOwned,
+      .atomicLoad64 78 79 .acquire 0 74 17 offMarks, .const64 .i64 80 IncineratorGc.allOnes,
+      .alu .xor64 81 78 80, .alu .and64 82 77 81, .alu .and64 83 82 76,
+      .brCond 83 13 20 0 14 20 0 79] ∧
+    blockOps d 13 = [.alu .or64 84 62 76, .sliceStore .w64 85 0 58 84 18 offLease,
+      .br 16 20 0 85] := by decide +kernel
 
 set_option maxRecDepth 65536 in
 /-- A shared reset drains up to 64 items on a nonempty worklist.
@@ -220,19 +268,22 @@ theorem packed_scan_loops :
       .sliceLoad .w64 true 51 0 50 15 8,.call .i64 52 53 procSatbLogIdx 14 1 15,
       .call .i64 54 55 procDropLazyIdx 15 1 53,
       .aluImm .add64 56 12 1,.br 7 16 2 55] ∧
-    (blockOps d 2).drop 3 = [.sliceLoad .w64 true 25 1 24 23 Perceus.ReturnABI.dropBase,
-      .sliceLoad .w64 true 26 0 25 23 0, .aluImm .lshr64 27 26 48,.aluImm .and64 28 27 255,
-      .aluImm .lshr64 29 26 32,.const64 .i64 30 65533,.cmp .eq false 31 29 30,
-      .brCond 31 3 6 0 4 6 3 23] ∧
-    blockOps d 3 = [.sliceLoad .w64 true 32 0 25 5 8, .aluImm .add64 33 25 16, .br 4 9 3 5] ∧
-    d.getArgs 6 14 = some [14,28,25,14,32,33,38,7,8,37,37,38,7,8] ∧
-    d.getArgs d.blocks[4]!.paramsOff d.blocks[4]!.paramsCnt = some [6,7,8] ∧
-    blockOps d 4 = [.observePt 61 9,.cmp .ult false 34 6 7,.brCond 34 5 12 0 7 12 0 9] ∧
-    blockOps d 5 = [.aluImm .shl64 35 6 3,.alu .add64 36 8 35,
-      .sliceLoad .w64 true 37 0 36 10 8, .aluImm .add64 38 6 1, .aluImm .and64 39 37 1,
-      .brCond 39 4 12 3 6 15 0 10] ∧
-    blockOps d 6 = [.call .i64 40 41 procSatbLogIdx 15 1 11,
-      .call .i64 42 43 procDropLazyIdx 16 1 41, .br 4 17 3 43] := by decide +kernel
+    (blockOps d 2).drop 3 = [.sliceLoad .w64 true 34 1 33 32 Perceus.ReturnABI.dropBase,
+      .sliceLoad .w64 true 35 0 34 32 0, .aluImm .lshr64 36 35 48,
+      .aluImm .and64 37 36 255, .brCond 37 5 6 3 3 9 0 32] ∧
+    blockOps d 3 = [.aluImm .lshr64 38 35 32, .const64 .i64 39 65533,
+      .cmp .eq false 40 38 39, .brCond 40 4 9 0 10 9 0 5] ∧
+    blockOps d 4 = [.sliceLoad .w64 true 41 0 34 6 8, .aluImm .add64 42 34 16, .br 5 9 3 6] ∧
+    d.getArgs 6 14 = some [23,37,34,23,41,42,47,8,9,46,46,47,8,9] ∧
+    d.getArgs d.blocks[5]!.paramsOff d.blocks[5]!.paramsCnt = some [7,8,9] ∧
+    blockOps d 5 = [.observePt 61 10,.cmp .ult false 43 7 8,.brCond 43 6 12 0 10 12 0 10] ∧
+    blockOps d 6 = [.aluImm .shl64 44 7 3, .alu .add64 45 9 44,
+      .sliceLoad .w64 true 46 0 45 11 8, .aluImm .add64 47 7 1, .aluImm .and64 48 46 1,
+      .brCond 48 5 12 3 7 15 0 11] ∧
+    blockOps d 7 = [.atomicLoad64 49 50 .acquire 0 23 12 offGcPhase,
+      .brCond 49 8 15 0 9 15 0 50] ∧
+    blockOps d 8 = [.call .i64 51 52 procSatbLogIdx 15 1 13, .br 9 16 0 52] ∧
+    blockOps d 9 = [.call .i64 53 54 procDropLazyIdx 16 1 14, .br 5 17 3 54] := by decide +kernel
 
 /-- #tooth A blocked third allocation can only succeed if a pending last
     drop is available. Neither the two-slot capacity nor the worklist
@@ -253,6 +304,26 @@ set_option maxHeartbeats 9000000 in
 theorem tooth_pressure :
     pressureTrial true = some (1280,1) ∧ pressureTrial false = none := by
   constructor <;> decide +kernel
+
+-- Slot zero is queued. Slot one is already available, so a pressure-only
+-- collector would claim it and leave the pending node untouched.
+private def refillTrial : Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let a := leasedFixture
+  let h := a[0]!
+  let bits := IncineratorGc.allOnes - 2
+  let h := (h.writeMasked .w64 256 0 bits).writeMasked .w64 256 offOwned bits
+  let h := (h.writeMasked .w64 256 offSummary (fullSummary - 1)).writeMasked .w64 256 offNonFullSummary 1
+  let h := (h.writeMasked .w64 256 offLease 0).writeMasked .w64 0 offWorkHead 1
+  let w := a[1]!.writeMasked .w64 0 Perceus.ReturnABI.dropBase 1280
+  let (r,b :: _) ← evalModulePredecoded 600 {allocatorModule with entryFunc := procAllocIdx}
+    [2,0] #[h,w] | none
+  let after := { h with bytes := ByteArray.mk ⟨b⟩ }
+  return (r,after.readMasked .w64 true 0 offWorkHead,after.readMasked .w64 true 0 offDropSteps,
+    after.readMasked .w64 true 256 offLease)
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 6400000 in
+theorem refill_reuses_before_pressure : refillTrial = some (1280,0,1,2) := by decide +kernel
 
 /-- Compare the reference interpreter on the two linked entrypoints,
     including the untouched worklist and scheduler bytes. -/

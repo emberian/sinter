@@ -30,10 +30,12 @@ def finished (h : ArenaView) (seg : UInt64) :=
   (evalCmp .eq false (rd (claim h seg) seg offSummary) fullSummary &&&
     evalCmp .eq false (rest (free h seg)) 0) != 0
 
+/-- No local or remote releases intervene. The second head test is the
+    reload after the remote poll, before the first summary read. -/
 def available (h w : ArenaView) (l : UInt64) (last : Bool) :=
   let s := segment h w l
   (evalCmp .ule false l 65535 != 0) = true ∧ (s != 0) = true ∧ (lease h w l != 0) = false ∧
-    (remote h w != 0) = false ∧
+    (depth h w != 0) = false ∧ (remote h w != 0) = false ∧ (s != 0) = true ∧
     ((evalCmp .ult false (rd h s offSummary) fullSummary &&&
       evalCmp .ne false (free h s) 0) != 0) = true ∧ finished h s = last ∧ True
 
@@ -52,11 +54,11 @@ set_option maxRecDepth 131072
 set_option maxHeartbeats 4000000
 
 theorem refillTrace :
-    trace procAllocIdx [t,l] h w [true,true,false,false,true,false] =
+    trace procAllocIdx [t,l] h w [true,true,false,false,false,true,true,false] =
       (available h w l false,result h w t l false) := by path_refl
 
 theorem retireTrace :
-    trace procAllocIdx [t,l] h w [true,true,false,false,true,true] =
+    trace procAllocIdx [t,l] h w [true,true,false,false,false,true,true,true] =
       (available h w l true,result h w t l true) := by path_refl
 
 theorem run {last : Bool} (ok : available h w l last) :

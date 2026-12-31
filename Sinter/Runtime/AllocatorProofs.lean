@@ -3,6 +3,8 @@ import Sinter.Runtime.Allocator
 import Sinter.Runtime.RuntimeWf
 
 set_option autoImplicit false
+-- Avoid keeping multiple large interpreter witnesses live during elaboration.
+set_option Elab.async false
 
 namespace Sinter.Runtime
 open Sinter.Ir.Slab Sinter.Ir

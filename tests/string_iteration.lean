@@ -45,3 +45,5 @@ def charGuard (s : String) : Option Nat := do
   return n
 
 def checkedGuard (s : String) : Nat := (charGuard s).getD 77
+
+def charLength (s : String) : Nat := s.length

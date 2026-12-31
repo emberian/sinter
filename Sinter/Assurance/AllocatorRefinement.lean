@@ -92,6 +92,7 @@ theorem capacity_trap (h w : ArenaView) (tag layout : UInt64)
   have dr : draining h w = false := by simp [draining,noWork,evalCmp]
   have first : (evalCmp .ule false layout 65535 != 0) = true := by simp [evalCmp,valid]
   have miss : (segment h w layout != 0) = false := by rw [empty]; rfl
+  have idle : (depth h w != 0) = false := by rw [noWork]; rfl
   have quiet : (remote h w != 0) = false := by rw [noRemote]; rfl
   by_cases compact : limit h < 65536
   · have sm : (small h != 0) = true := by simp [small,evalCmp,compact]
@@ -103,7 +104,7 @@ theorem capacity_trap (h w : ArenaView) (tag layout : UInt64)
     have stop : compactAvailable h = false := by
       simp [compactAvailable,full,vacant,evalCmp,ne,fits]
     exact replayObs (compactOOMTrace h w tag layout)
-      ⟨first,miss,quiet,miss,sm,stop,dr,miss,trivial⟩
+      ⟨first,miss,idle,quiet,miss,sm,stop,dr,miss,trivial⟩
   · have sm : (small h != 0) = false := by simp [small,evalCmp,compact]
     have big : (32768 : UInt64) ≤ limit h := by
       rw [UInt64.le_iff_toNat_le]
@@ -112,7 +113,7 @@ theorem capacity_trap (h w : ArenaView) (tag layout : UInt64)
       change 32768 ≤ (limit h).toNat
       omega
     refine replayObs (regularOOMTrace h w tag layout)
-      ⟨first,miss,quiet,miss,sm,?_,?_,?_,rfl,dr,miss,trivial⟩
+      ⟨first,miss,idle,quiet,miss,sm,?_,?_,?_,rfl,dr,miss,trivial⟩
     · simp [evalCmp,fits,big]
     · rw [pool]; rfl
     · rw [full]

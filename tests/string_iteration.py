@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from bench_corpus.run_corpus import closure, command
 
-entries = ["charSum", "charPair", "charChecked", "charPush", "charLookup", "checkedGuard"]
+entries = ["charSum", "charPair", "charChecked", "charPush", "charLookup", "checkedGuard", "charLength"]
 root = Path(__file__).resolve().parents[1]
 tools = Path(command(["lean", "--print-prefix"], root)[1]) / "bin"
 with TemporaryDirectory(dir=root / ".lake") as tmp:
@@ -59,6 +59,8 @@ for name in entries:
         if name == "charPush":
             size = word.from_buffer(heap, result+8).value
             assert result == a and heap[a+24:a+24+size] == (text+"🚀").encode()
+        elif name == "charLength":
+            assert result == 2*len(text)+1, (name, text[:16], result)
         elif name == "charLookup":
             expected = [0, 1, 2, 6, 4][len(text.encode()) % 5]
             assert result == 2*expected+1, (name, text[:16], result, expected)
@@ -72,3 +74,17 @@ for name in entries:
             assert result == 2*expected+1, (name, text[:16], result, expected)
     print(name, "allocations", costs, flush=True)
     assert max(costs) <= {"charLookup": 1}.get(name, 0), (name, costs)
+
+# Exercise every starting byte and tail size. Stale continuation bytes
+# in the last physical word must have no influence on the result.
+for left in range(8):
+    for right in range(8):
+        for middle in ("", "λ", "水", "🌲", "λ🌲水"):
+            text = "a"*left + middle + "b"*right
+            size = len(text.encode())
+            a = packed(text)
+            c.memset(c.addressof(heap)+a+24+size, 0x80, (-size) % 8)
+            start = allocs.value
+            assert call("charLength", a) == 2*len(text)+1, (text, size)
+            assert allocs.value == start
+print("PASS packed length at all word boundaries")

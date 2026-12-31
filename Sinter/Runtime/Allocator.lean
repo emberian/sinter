@@ -3,6 +3,7 @@ import Sinter.Runtime.IncineratorOps
 import Sinter.Perceus.ReturnABI
 import Sinter.Runtime.BigNat
 import Sinter.Runtime.DomainEffects
+import Sinter.Runtime.FlightCounters
 
 /-! The shared zero-C heap, bounded lazy-drop worklist and scheduler ABI.
     A positive count denotes local ownership. With count zero the side
@@ -364,15 +365,17 @@ def returnPoolFunc : SinterFunc :=
 
 open AllocBuildM in
 /-- Allocate one header plus both field prefixes. Invalid counts trap before any
-    write. On exhaustion, take at most one 64-node slice of deferred
-    work and retry the requested class before reporting OOM. The three
-    largest classes accommodate split layouts. -/
-private def buildAlloc (process : Bool) : SinterFunc :=
+    write. A lease miss pays for up to two words of deferred nodes before
+    claiming a word or growing the heap. Keep the final 64-node OOM retry
+    separate. A node may itself scan a variable number of array elements. -/
+private def buildAlloc (profileHeap : Bool) : SinterFunc :=
   buildProc "mach_alloc_obj" 2 do
     let entry ← reserveBlock [.i64,.i64]
-    let maintenance ← if process then do pure (some (← reserveBlock, ← reserveBlock)) else pure none
     let route ← reserveBlock
+    let active ← reserveBlock [.i64]
     let collect ← reserveBlock
+    let drain ← reserveBlock
+    let retry ← reserveBlock
     let grow ← reserveBlock
     let compact ← reserveBlock
     let normalHeap ← reserveBlock
@@ -382,10 +385,9 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     let publish ← reserveBlock
     let compactPublish ← reserveBlock
     let linkFresh ← reserveBlock
-    let active ← reserveBlock [.i64]
-    let refill ← reserveBlock
+    let refill ← reserveBlock [.i64]
     let claim ← reserveBlock
-    let pop ← reserveBlock [.i64,.i64]
+    let pop ← reserveBlock [.i64,.i64,.i64]
     let unlink ← reserveBlock
     let install ← reserveBlock [.i64]
     let fail ← reserveBlock
@@ -396,13 +398,6 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     let z ← constI64 0
     let one ← constI64 1
     let ones ← constI64 IncineratorGc.allOnes
-    -- Standalone processes have no scheduler to drain deferred drops.
-    if let some (drain, resume) := maintenance then
-      endBrCond (← cmp .uge (← load64 0 (← localRow z) offWorkHead) (← constI64 256)) drain [] resume []
-      enterBlock drain
-      let _ ← callI64 procDrainDropsIdx [← constI64 4096]
-      endBr resume []
-      enterBlock resume
     endBrCond (← cmp .ule layout (← constI64 65535)) route [] fail []
 
     enterBlock route
@@ -419,10 +414,26 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     let first ← load64 heapViewId head
     endBrCond first active [first] collect []
 
+    -- The last pop may have unlinked the segment. Both misses use one
+    -- budget. A warm lease bypasses even the worklist load.
+    enterBlock active
+    let current := active.params[0]!
+    let remaining ← load64 heapViewId current offLease
+    let cursor ← load64 heapViewId current offCursor
+    endBrCond remaining pop [remaining,cursor,current] collect []
+
     enterBlock collect
+    endBrCond (← load64 heapViewId localBase offWorkHead) drain [] retry []
+    enterBlock drain
+    let _ ← callI64 procDrainDropsIdx [← constI64 128]
+    endBr retry []
+
+    -- Either drain can relink a retired segment. Reload the class head
+    -- before growing, and read its summary only after both drains.
+    enterBlock retry
     let _ ← callI64 procDrainRemoteIdx [owner]
-    let found ← load64 0 head
-    endBrCond found active [found] grow []
+    let found ← load64 heapViewId head
+    endBrCond found refill [found] grow []
 
     enterBlock grow
     endBrCond small compact [] normalHeap []
@@ -455,7 +466,7 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     enterBlock pressure
     let _ ← callI64 procDrainDropsIdx [← constI64 64]
     let recycled ← load64 heapViewId head
-    endBrCond recycled active [recycled] fail []
+    endBrCond recycled refill [recycled] fail []
 
     enterBlock init
     obs 10
@@ -492,16 +503,10 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     endBr linkFresh []
     enterBlock linkFresh
     store64 heapViewId head fresh
-    endBr active [fresh]
-
-    enterBlock active
-    let seg := active.params[0]!
-    let remaining ← load64 heapViewId seg offLease
-    let cursor ← load64 heapViewId seg offCursor
-    endBrCond remaining pop [remaining,cursor] refill []
+    endBr refill [fresh]
 
     enterBlock refill
-    let _ ← callI64 procDrainRemoteIdx [owner]
+    let seg := refill.params[0]!
     let summary ← load64 heapViewId seg offSummary
     let available ← load64 heapViewId seg offNonFullSummary
     let word ← alu .ctz64 available available
@@ -519,12 +524,13 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     setSummary seg newSummary
     let baseSlot ← aluI .shl64 word 6
     store64 heapViewId seg baseSlot offCursor
-    endBr pop [free,baseSlot]
+    endBr pop [free,baseSlot,seg]
 
     enterBlock pop
+    let seg := pop.params[2]!
     let m := pop.params[0]!
     let bit ← alu .ctz64 m m
-    let rest ← alu .and64 m (← aluI .sub64 m 1)
+    let rest ← alu .blsr64 m m
     store64 heapViewId seg rest offLease
     let slot ← alu .or64 pop.params[1]! bit
     let ptr ← alu .add64 (← alu .add64 seg (← load64 heapViewId seg offPayload))
@@ -540,6 +546,8 @@ private def buildAlloc (process : Bool) : SinterFunc :=
     let out := install.params[0]!
     let oldCnt ← load64 heapViewId localBase offAllocCount
     store64 heapViewId localBase (← aluI .add64 oldCnt 1) offAllocCount
+    if profileHeap then
+      let _ ← callI64 Flight.allocIdx [shift,tag,n]
     let tagSh ← aluI .shl64 (← aluI .and64 tag 65535) 32
     store64 heapViewId out (← alu .or64 (← alu .or64 one tagSh) (← aluI .shl64 layout 48))
     endRet out
@@ -594,7 +602,7 @@ def dupValFunc : SinterFunc :=
 open AllocBuildM in
 /-- Only the last local reference can enqueue. Check worklist capacity
     before touching the header, so a full view cannot wrap and lose work. -/
-private def buildDrop (process : Bool) : SinterFunc :=
+private def buildDrop (process : Bool) (profileHeap := false) : SinterFunc :=
   buildProc "mach_drop_lazy" 1 do
     let (val,z,hdr) ← countedBox false
     let dec ← reserveBlock
@@ -626,7 +634,10 @@ private def buildDrop (process : Bool) : SinterFunc :=
       enterBlock enqueue
     store64 heapViewId val (← aluI .sub64 hdr 1)
     store64 worklistViewId (← aluI .shl64 head 3) val Perceus.ReturnABI.dropBase
-    store64 heapViewId base (← aluI .add64 head 1) offWorkHead
+    let depth ← aluI .add64 head 1
+    store64 heapViewId base depth offWorkHead
+    if profileHeap then
+      let _ ← callI64 Flight.queueIdx [depth]
     endRet one
     enterBlock fail
     endTrap 12
@@ -739,7 +750,7 @@ open AllocBuildM in
     (`0` increment to `allocCount`!) and returns `reuseTok`.
     Otherwise recycles `reuseTok` (if boxed) via `proc 5` (`mach_free_shell`) and tail-calls
     `proc 0` (`mach_alloc_obj(tag, layout)`). -/
-def reuseOrAllocFunc : SinterFunc :=
+private def buildReuse (profileHeap : Bool) : SinterFunc :=
   buildProc "mach_reuse_or_alloc" 3 do
     let bEntry     ← reserveBlock [.i64, .i64, .i64]
     let bCheckSize ← reserveBlock []
@@ -771,6 +782,7 @@ def reuseOrAllocFunc : SinterFunc :=
     endBrCond matchNf bReuseHit [] bFreeMiss []
 
     enterBlock bReuseHit
+    if profileHeap then Flight.tick .reuseHits
     let tag16 ← aluI .and64 tag 0xFFFF
     let tagSh ← aluI .shl64 tag16 32
     let nfSh  ← aluI .shl64 layout 48
@@ -779,17 +791,21 @@ def reuseOrAllocFunc : SinterFunc :=
     endRet reuseTok
 
     enterBlock bFreeMiss
+    if profileHeap then Flight.tick .reuseMismatch
     let _ ← callI64 procFreeShellIdx [reuseTok]
     endBr bFallback []
 
     enterBlock bFallback
+    if profileHeap then Flight.tick .reuseMisses
     endTailCall procAllocIdx [tag, layout]
+
+def reuseOrAllocFunc : SinterFunc := buildReuse false
 
 open AllocBuildM in
 /-- Release a detached shell or a uniquely consumed closure. Clearing an
     active word flushes its unused reservations in the same three stores.
     Traced cells have no ownership bit and cannot enter the free path. -/
-def localFreeShellFunc : SinterFunc :=
+private def buildLocalFree (profileHeap : Bool) : SinterFunc :=
   buildProc "mach_incin_local_free" 1 do
     let entry ← reserveBlock [.i64]
     let inspect ← reserveBlock
@@ -809,21 +825,25 @@ def localFreeShellFunc : SinterFunc :=
 
     enterBlock inspect
     let seg ← segmentOf ptr
-    let slot ← slotOf seg ptr
-    let addr ← wordAddr seg slot
+    let shift ← load64 0 seg offShift
+    let start ← alu .add64 seg (← load64 0 seg offPayload)
+    let slot ← alu .lshr64 (← alu .sub64 ptr start) shift
+    let word ← aluI .lshr64 slot 6
+    let addr ← alu .add64 seg (← aluI .shl64 word 3)
     let bit ← alu .shl64 one slot
     let owned ← load64 heapViewId addr offOwned
     endBrCond (← alu .and64 owned bit) release [] done []
 
     enterBlock release
-    endBrCond (← cmp .eq (← load64 0 seg offShift) (← constI64 13)) large [] regular []
+    if profileHeap then
+      let _ ← callI64 Flight.freeIdx [shift,ptr]
+    endBrCond (← cmp .eq shift (← constI64 13)) large [] regular []
     enterBlock large
     store64 0 seg z
     store64 0 seg z offOwned
     let _ ← callI64 procPoolIdx [seg]
     endRet z
     enterBlock regular
-    let word ← aluI .lshr64 slot 6
     let cursor ← load64 heapViewId seg offCursor
     let same ← cmp .eq (← aluI .lshr64 cursor 6) word
     let remaining ← load64 heapViewId seg offLease
@@ -831,7 +851,7 @@ def localFreeShellFunc : SinterFunc :=
     let remove ← alu .or64 bit (← sel same remaining z)
     let keep ← negateBits remove
     clearBits addr keep 0
-    clearBits addr keep offOwned
+    store64 heapViewId addr (← alu .and64 owned keep) offOwned
     -- The owner and unused reservations cannot be new tracing roots.
     -- An already-clear mask needs no locked write. When any bit is
     -- set, retain the atomic AND to preserve concurrent sibling marks.
@@ -842,7 +862,7 @@ def localFreeShellFunc : SinterFunc :=
     endBr finish
     enterBlock finish
     store64 heapViewId seg (← sel same z remaining) offLease
-    reopenWord seg (← negateBits (← alu .shl64 one word))
+    setSummary seg (← alu .and64 summary (← negateBits (← alu .shl64 one word)))
     endBrCond (← retired summary remaining) link [] done []
 
     enterBlock link
@@ -850,6 +870,8 @@ def localFreeShellFunc : SinterFunc :=
     endBr done []
     enterBlock done
     endRet z
+
+def localFreeShellFunc : SinterFunc := buildLocalFree false
 
 open AllocBuildM in
 /-- Only the owner edits its allocation map. The last remote reference
@@ -875,7 +897,7 @@ def freeShellFunc : SinterFunc :=
     let target ← row owner
     endBrCond (← cmp .eq owner (← domain z)) localFree [] retry []
     enterBlock localFree
-    endRet (← callI64 procLocalFreeIdx [ptr])
+    endTailCall procLocalFreeIdx [ptr]
     enterBlock retry
     obs 153
     let head ← acquire 0 seg offXthreadFree
@@ -936,31 +958,40 @@ open AllocBuildM in
     Bounded-budget worklist drain loop! While `steps < maxSteps` and `workHead > 0`:
     pops `ptr := Arena1[(workHead - 1) * 8]` (`workHead := workHead - 1`), reads
     `scan := (Arena0[ptr] >>> 48) &&& 255`, loops `i = 0 .. scan - 1` (with `ObservePt`)
-    calling `proc 2` (`mach_drop_lazy`) on each child `Arena0[ptr + 8*(i+1)]`, calls `proc 5`
-    (`mach_free_shell(ptr)`) to clear the slot in all three bitmaps, increments `dropSteps`
+    calling `proc 2` (`mach_drop_lazy`) on each boxed child. Recycle the shell
+    into the active lease or return it to its owner, increment `dropSteps`
     (`Arena0[40]`) and `steps`, and returns `steps` (`steps ≤ maxSteps`). -/
-def buildDrain (bound : VReg → AllocBuildM VReg) : SinterFunc :=
+def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : SinterFunc :=
   buildProc "mach_drain_drops" 1 do
     let bEntry    ← reserveBlock [.i64]
     let bOuterHdr ← reserveBlock [.i64]
     let bPopNode  ← reserveBlock []
+    let bUnscanned ← reserveBlock
     let bArray    ← reserveBlock
     let bInnerHdr ← reserveBlock [.i64,.i64,.i64]
     let bInnerBdy ← reserveBlock []
     let bPointer  ← reserveBlock []
-    let bRecycle  ← reserveBlock []
-    let bDone     ← reserveBlock []
+    let bLog      ← reserveBlock
+    let bDrop     ← reserveBlock
+    let bRecycle  ← reserveBlock
+    let bLocal    ← reserveBlock
+    let bCheck    ← reserveBlock
+    let bReturn   ← reserveBlock
+    let bFree     ← reserveBlock
+    let bRemote   ← reserveBlock
+    let bCount    ← reserveBlock
+    let bDone     ← reserveBlock
 
     enterBlock bEntry
     let maxSteps := bEntry.params[0]!
     let cZero    ← constI64 0
+    let baseRow ← localRow cZero
     endBr bOuterHdr [cZero]
 
     enterBlock bOuterHdr
     let steps := bOuterHdr.params[0]!
     obs 60
     let underCap ← cmp .ult steps maxSteps
-    let baseRow ← localRow cZero
     let workHead ← load64 heapViewId baseRow offWorkHead
     let hasWork  ← cmp .ugt workHead cZero
     let cont     ← alu .and64 underCap hasWork
@@ -973,10 +1004,12 @@ def buildDrain (bound : VReg → AllocBuildM VReg) : SinterFunc :=
     let ptr     ← load64 worklistViewId wOff Perceus.ReturnABI.dropBase
     let hdr     ← load64 heapViewId ptr 0
     let fixed ← bound hdr
-    -- Only the reserved dynamic header can read a length from the payload.
-    -- Even a matching tag with nonzero raw count takes the fixed path.
+    endBrCond fixed bInnerHdr [cZero,fixed,ptr] bUnscanned []
+    enterBlock bUnscanned
+    -- A zero fixed count includes arrays. Only the exact dynamic header
+    -- may read a size. Scalar shells and byte buffers skip the scan.
     let dynamic ← cmp .eq (← aluI .lshr64 hdr 32) (← constI64 Perceus.arrayObjTag.toUInt64)
-    endBrCond dynamic bArray [] bInnerHdr [cZero,fixed,ptr]
+    endBrCond dynamic bArray [] bRecycle []
     enterBlock bArray
     let size ← load64 heapViewId ptr Perceus.ArrayLayout.sizeOff
     let base ← aluI .add64 ptr (Perceus.ArrayLayout.dataOff - 8)
@@ -997,12 +1030,49 @@ def buildDrain (bound : VReg → AllocBuildM VReg) : SinterFunc :=
     -- Tagged immediates cannot be candidates for either operation.
     endBrCond (← aluI .and64 childVal 1) bInnerHdr [nextIdx,scan,payload] bPointer []
     enterBlock bPointer
-    let _        ← callI64 procSatbLogIdx [childVal]
-    let _        ← callI64 procDropLazyIdx [childVal]
+    endBrCond (← acquire 0 cZero offGcPhase) bLog [] bDrop []
+    enterBlock bLog
+    let _ ← callI64 procSatbLogIdx [childVal]
+    endBr bDrop
+    enterBlock bDrop
+    let _ ← callI64 procDropLazyIdx [childVal]
     endBr bInnerHdr [nextIdx,scan,payload]
 
     enterBlock bRecycle
-    let _       ← callI64 procFreeShellIdx [ptr]
+    -- The work stack contains only last references. Check the owner
+    -- before touching its private cursor, lease or ownership bitmap.
+    let seg ← segmentOf ptr
+    let ownerRow ← row (← load64 0 seg offOwnerDomain)
+    endBrCond (← cmp .eq ownerRow baseRow) bLocal [] bRemote []
+    enterBlock bLocal
+    let lease ← load64 0 seg offLease
+    let cursor ← load64 0 seg offCursor
+    let slot ← slotOf seg ptr
+    -- Only the head can have a nonempty lease. A dedicated extent has
+    -- no lease. Retired heads need the ordinary relink on first free.
+    let same ← cmp .ult (← alu .sub64 slot cursor) (← constI64 64)
+    endBrCond (← sel same lease cZero) bCheck [] bFree []
+    enterBlock bCheck
+    let addr ← alu .add64 seg (← aluI .lshr64 cursor 3)
+    let bit ← alu .shl64 (← constI64 1) slot
+    let owned ← load64 0 addr offOwned
+    let marks ← acquire 0 addr offMarks
+    let privateBits ← alu .and64 owned (← negateBits marks)
+    endBrCond (← alu .and64 privateBits bit) bReturn [] bFree []
+    enterBlock bReturn
+    if profileHeap then
+      let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
+    -- Both maps still reserve the word. Root scan and sweep flush the
+    -- remainder before enumerating live slots, just as for a fresh claim.
+    store64 0 seg (← alu .or64 lease bit) offLease
+    endBr bCount
+    enterBlock bFree
+    let _ ← callI64 procLocalFreeIdx [ptr]
+    endBr bCount
+    enterBlock bRemote
+    let _ ← callI64 procFreeShellIdx [ptr]
+    endBr bCount
+    enterBlock bCount
     let oldDrp  ← load64 heapViewId baseRow offDropSteps
     let newDrp  ← aluI .add64 oldDrp 1
     store64 heapViewId baseRow newDrp offDropSteps
@@ -1784,7 +1854,7 @@ open AllocBuildM Perceus in
     elements a single slot spans an integral number of segments. The
     same three bitmaps protect slot zero. Shift 13 denotes a dedicated
     extent, returned to the global pool on either form of release. -/
-private def buildArrayAlloc (process : Bool) : SinterFunc :=
+private def buildArrayAlloc (process : Bool) (profileHeap := false) : SinterFunc :=
   buildProc "mach_array_alloc" 1 do
     let entry ← reserveBlock [.i64]
     let maintenance ← if process then do pure (some (← reserveBlock, ← reserveBlock)) else pure none
@@ -1852,6 +1922,8 @@ private def buildArrayAlloc (process : Bool) : SinterFunc :=
     store64 0 s z offXthreadFree
     let localBase ← row owner
     store64 0 localBase (← aluI .add64 (← load64 0 localBase offAllocCount) 1) offAllocCount
+    if profileHeap then
+      let _ ← callI64 Flight.allocIdx [← constI64 13,← constI64 arrayObjTag.toUInt64,← aluI .add64 cap 2]
     endBr init [← aluI .add64 s 1024]
 
     enterBlock init
@@ -1868,7 +1940,7 @@ def arrayAllocFunc : SinterFunc := buildArrayAlloc false
 open AllocBuildM Perceus in
 /-- Consume one reference, yielding a unique buffer. A growing unique
     buffer transfers its references. Shared copies acquire each slot. -/
-def arrayPrepareFunc : SinterFunc :=
+private def buildArrayPrepare (profileHeap : Bool) : SinterFunc :=
   buildProc "mach_array_prepare" 2 do
     let entry ← reserveBlock [.i64,.i64]
     let drain ← reserveBlock []
@@ -1894,6 +1966,7 @@ def arrayPrepareFunc : SinterFunc :=
     let grow ← alu .and64 push (← cmp .eq n cap)
     endBrCond (← alu .and64 unique (← cmp .eq grow z)) reuse [] clone []
     enterBlock reuse
+    if profileHeap then Flight.tick .cowInPlace
     endRet a
     enterBlock clone
     let maxCap ← constI64 0x7fffffffffffffff
@@ -1932,6 +2005,17 @@ def arrayPrepareFunc : SinterFunc :=
     store64 0 (← alu .add64 dst off) v ArrayLayout.dataOff
     endBr loop [← aluI .add64 i 1]
     enterBlock finish
+    if profileHeap then
+      -- Only a completed shared copy is a COW miss. Immutable constants
+      -- and transfer on capacity exhaustion have separate counters.
+      let shared ← cmp .ugt hdr one true
+      let immortal ← cmp .eq hdr z true
+      Flight.count .cowClones shared
+      Flight.count .cowWords (← sel shared words z)
+      Flight.count .growths unique
+      Flight.count .growthWords (← sel unique words z)
+      Flight.count .immortalClones immortal
+      Flight.count .immortalWords (← sel immortal words z)
     endBrCond unique free [] dec []
     enterBlock free
     let _ ← callI64 procFreeShellIdx [a]
@@ -1939,6 +2023,8 @@ def arrayPrepareFunc : SinterFunc :=
     enterBlock dec
     let _ ← callI64 procDropLazyIdx [a]
     endRet dst
+
+def arrayPrepareFunc : SinterFunc := buildArrayPrepare false
 
 open AllocBuildM Perceus in
 def arrayPushFunc : SinterFunc :=
@@ -2309,11 +2395,58 @@ def arrayListFunc := proc "array_list" .arrayList fun xs => do
   enterBlock done
   endRet acc
 
+def highBits : UInt64 := 0x8080808080808080
+
+-- Only bit 7 of each byte survives. Shifting puts bit 6 of that same
+-- byte under the mask, so the carry across byte boundaries is irrelevant.
+private def continuations (w high mask : VReg) : AllocBuildM VReg := do
+  let bits ← alu .and64 high (← alu .xor64 (← aluI .shl64 w 1) mask)
+  alu .popcnt64 bits bits
+
+/-- Strings have already passed UTF-8 validation. Each non-continuation
+    starts one scalar, even if the rest of it falls in the next word. -/
+def lengthFunc := proc "string_length" .length fun xs => do
+  let loop ← reserveBlock [.i64,.i64,.i64]
+  let word ← reserveBlock
+  let multi ← reserveBlock
+  let tail ← reserveBlock
+  let short ← reserveBlock
+  let done ← reserveBlock
+  let mask ← constI64 highBits
+  let eight ← constI64 8
+  endBr loop [xs[0]!,← size xs[0]!,← constI64 0]
+  enterBlock loop
+  obs 93
+  let p := loop.params[0]!
+  let n := loop.params[1]!
+  let acc := loop.params[2]!
+  endBrCond (← cmp .uge n eight) word [] tail []
+  enterBlock word
+  let w ← load64 0 p ArrayLayout.dataOff
+  let high ← alu .and64 w mask
+  let next ← aluI .add64 p 8
+  let rest ← aluI .sub64 n 8
+  let total ← aluI .add64 acc 8
+  endBrCond high multi [] loop [next,rest,total]
+  enterBlock multi
+  endBr loop [next,rest,← alu .sub64 total (← continuations w high mask)]
+  enterBlock tail
+  endBrCond n short [] done []
+  enterBlock short
+  -- allocFunc rounds up to words. Shift out all padding (possibly
+  -- stale from a previous use) and introduce only zero bytes.
+  let pad ← aluI .shl64 (← alu .sub64 eight n) 3
+  let last ← alu .shl64 (← load64 0 p ArrayLayout.dataOff) pad
+  let count ← continuations last (← alu .and64 last mask) mask
+  endRet (← alu .sub64 (← alu .add64 acc n) count)
+  enterBlock done
+  endRet acc
+
 /-- Walk UTF-8 backwards so that constructing a list needs no reversal.
     Reject lone or excess continuations, overlong encodings, surrogates
     and code points outside the Unicode range. -/
-def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list"
-    else if op == .length then "string_length" else "utf8_valid") op fun xs => do
+private def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list"
+    else "utf8_valid") op fun xs => do
   let loop ← reserveBlock [.i64,.i64,.i64,.i64]
   let read ← reserveBlock
   let cont ← reserveBlock
@@ -2351,7 +2484,7 @@ def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list"
   let valid ← alu .and64 (← cmp .uge c minVal) (← scalarValid c)
   endBrCond (← alu .and64 ok valid) accept [] fail []
   enterBlock accept
-  let next ← if op == .toList then do cons (← tagged c) acc else aluI .add64 acc 1
+  let next ← if op == .toList then do cons (← tagged c) acc else pure z
   endBr loop [prev,next,z,z]
   enterBlock finish
   endBrCond shift fail [] done []
@@ -2382,7 +2515,7 @@ def reprFunc := proc "nat_repr" .reprNat fun xs => do
 def funcs : Array SinterFunc :=
   #[allocFunc, pushFunc, indexFunc false, indexFunc true, convertFunc true,
     convertFunc false, copyFunc, extractFunc, appendFunc, equalFunc, charFunc,
-    pushCharFunc, fromListFunc true, decodeFunc .toList, decodeFunc .length,
+    pushCharFunc, fromListFunc true, decodeFunc .toList, lengthFunc,
     reprFunc, decodeFunc .valid, fromListFunc false, arrayListFunc, prepareFunc]
 
 end Packed
@@ -2405,13 +2538,24 @@ def runtimeFuncs : Array SinterFunc := allocatorRuntime ++ BigNat.SSA.funcs ++ P
 open AllocBuildM in
 /-- The process port is only linked in a Linux executable. Its unlinked
     semantics reject calls, including accidental use from an interpreter. -/
-def processRuntime : Array SinterFunc := (runtimeFuncs.set! procAllocIdx.toNat (buildAlloc true)
-  |>.set! coreRuntimeFuncs.size (buildArrayAlloc true)
+def processRuntime : Array SinterFunc := (runtimeFuncs.set! coreRuntimeFuncs.size (buildArrayAlloc true)
   |>.set! procDropLazyIdx.toNat (buildDrop true)).push <|
   buildProc "mach_process" 3 do
     let entry ← reserveBlock [.i64,.i64,.i64]
     enterBlock entry
     endTrap 13
+
+/-- Build a separate prefix. Numeric launches retain the unused port
+slot until pruning, so both launch ABIs share probe indices. -/
+def flightRuntime (process : Bool) : Array SinterFunc :=
+  Flight.withProbes <| processRuntime
+    |>.set! procAllocIdx.toNat (buildAlloc true)
+    |>.set! procDropLazyIdx.toNat (buildDrop process true)
+    |>.set! procReuseAllocIdx.toNat (buildReuse true)
+    |>.set! procLocalFreeIdx.toNat (buildLocalFree true)
+    |>.set! procDrainDropsIdx.toNat (buildDrain AllocBuildM.scanBound true)
+    |>.set! Perceus.ArrayLayout.alloc.toNat (buildArrayAlloc process true)
+    |>.set! Perceus.ArrayLayout.prepare.toNat (buildArrayPrepare true)
 
 def runtimeExports : List (String × Nat) :=
   runtimeFuncs.toList.zipIdx.map fun (f,i) => (f.name,i)

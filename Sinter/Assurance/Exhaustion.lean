@@ -21,7 +21,7 @@ def draining (h w : ArenaView) :=
 
 def exhausted (h w : ArenaView) (l : UInt64) (compact : Bool) :=
   (evalCmp .ule false l 65535 != 0) = true ∧ (segment h w l != 0) = false ∧
-  (remote h w != 0) = false ∧ (segment h w l != 0) = false ∧
+  (depth h w != 0) = false ∧ (remote h w != 0) = false ∧ (segment h w l != 0) = false ∧
   (small h != 0) = compact ∧
   (if compact then compactAvailable h = false ∧ draining h w = false ∧
     (segment h w l != 0) = false ∧ True else
@@ -37,12 +37,12 @@ def exhausted (h w : ArenaView) (l : UInt64) (compact : Bool) :=
     (segment h w l != 0) = false ∧ True)
 
 theorem compactOOMTrace :
-    trace procAllocIdx [t,l] h w [true,false,false,false,true,false,false,false] =
+    trace procAllocIdx [t,l] h w [true,false,false,false,false,true,false,false,false] =
       (exhausted h w l true, .trap 10 #[h,w]) := by path_refl
 
 theorem regularOOMTrace :
     trace procAllocIdx [t,l] h w
-      [true,false,false,false,false,true,true,false,false,false,false] =
+      [true,false,false,false,false,false,true,true,false,false,false,false] =
       (exhausted h w l false, .trap 10 #[h,w]) := by path_refl
 
 end Sinter.Assurance.Allocator

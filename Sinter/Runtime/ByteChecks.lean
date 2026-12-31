@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Runtime.AllocatorProofs
+import Sinter.Runtime.Utf8Length
 
 set_option Elab.async false
 namespace Sinter.Runtime
