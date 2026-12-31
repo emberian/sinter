@@ -384,15 +384,20 @@ private def build (name : Lean.Name) (ps : Array IrParam) (ty : IrType) (b : IrF
   guard (code.size < 2^32)
   let f := SinterFunc.ofSlots name.toString ps.size.toUInt8 .i64 s.types s.blocks code s.args
   let m : SinterModule := {funcs := #[f] ++ s.imports.map signature, entryFunc := 0}
-  guard (checkModuleWfFast m)
   return ⟨m,s.imports,s.labels⟩
 
-def translate : IrDecl → Option Lifted
+private def draft : IrDecl → Option Lifted
   | .extern .. => none
   | .fdecl name ps ty b limit => do
     guard (limit ≤ 4096)
     let init : Build := {types := Array.replicate limit .i64, sourceTypes := Array.replicate (limit+1) .void}
     return (← (build name ps ty b limit).run init).1
+
+private def Lifted.checked (l : Lifted) : Option Lifted := do
+  guard (checkModuleWfFast l.ir)
+  return l
+
+def translate (d : IrDecl) : Option Lifted := draft d >>= Lifted.checked
 
 /-- Use the same pre-publication structured pass as native compilation,
 then the fixed-layout region pass and published SSA dead-code elimination. -/
@@ -667,13 +672,40 @@ private def certificate (l : Lifted) (ps : Array IrParam) (b : IrFnBody) :
 def validate (l : Lifted) (ps : Array IrParam) (b : IrFnBody) :=
   (certificate l ps b).isSome
 
+/-- Only the import list is needed to resolve a call group. Keep the
+module private until the host has bindings and validation succeeds. -/
+structure LiftPlan where
+  private result : Lifted
+  private params : Array IrParam
+  private body : IrFnBody
+
+def planLift (d : IrDecl) : Option LiftPlan := do
+  let .fdecl _ ps _ b _ := d | failure
+  return ⟨← draft d, ps, b⟩
+
+def LiftPlan.imports (p : LiftPlan) := p.result.imports
+
 /-- Fail closed on any disagreement between the functional source and
 the emitted program. Foreign operations retain their separate ABI contract. -/
-def liftIrToSsa (d : IrDecl) : Option Lifted := do
-  let .fdecl _ ps _ b _ := d | failure
-  let l ← translate d
-  guard (!core 4096 b || validate l ps b)
+def LiftPlan.finish (p : LiftPlan) : Option Lifted := do
+  let l ← p.result.checked
+  guard (!core 4096 p.body || validate l p.params p.body)
   return l
+
+/-- Validation preserves the complete import list in adapter order. -/
+theorem LiftPlan.finish_spec {p : LiftPlan} {l : Lifted} (h : p.finish = some l) :
+    checkModuleWf l.ir = true ∧ l.imports = p.imports := by
+  rw [checkModuleWf_eq_fast]
+  simp only [finish,Lifted.checked,Option.bind_eq_bind,Option.bind_eq_some_iff,
+    Option.pure_def,Option.some.injEq] at h
+  obtain ⟨_,⟨_,ok,rfl⟩,_,_,rfl⟩ := h
+  refine ⟨?_, rfl⟩
+  unfold guard at ok
+  split at ok
+  · assumption
+  · contradiction
+
+def liftIrToSsa (d : IrDecl) : Option Lifted := planLift d >>= LiftPlan.finish
 
 def initial (l : Lifted) (ps : Array IrParam) (args : List UInt64) :=
   let n := (l.ir.funcs[l.ir.entryFunc.toNat]?.getD default).numRegs.toNat
@@ -689,9 +721,12 @@ theorem liftIrToSsa_sound {name ps ty b limit l args r}
     ∃ n, evalModule n l.ir args mem = some (.returned r mem []) ∧
       evalModule n (Sinter.Core.RegionLower.middle 0 l.ir) args mem = some (.returned r mem []) := by
   have valid : Certified l ps b := by
-    simp only [liftIrToSsa,supported,Bool.not_true,Bool.false_or,Option.bind_eq_bind,
-      Option.bind_eq_some_iff,guard,validate] at lift
-    obtain ⟨x,_,h⟩ := lift
+    simp only [liftIrToSsa,planLift,Option.bind_eq_bind,
+      Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at lift
+    obtain ⟨p,⟨_,_,rfl⟩,h⟩ := lift
+    simp only [LiftPlan.finish,supported,Bool.not_true,Bool.false_or,Option.bind_eq_bind,
+      Option.bind_eq_some_iff,guard,validate] at h
+    obtain ⟨x,_,h⟩ := h
     cases hc : certificate x ps b with
     | none => simp [hc] at h
     | some ok =>

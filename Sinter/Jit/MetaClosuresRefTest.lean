@@ -120,6 +120,16 @@ private def arms (other : FnBody) : Decl :=
 #guard (Unified.lift (arms (flag 0))).isSome
 #guard (Unified.lift (arms (.ret value))).isNone
 
+-- A resolvable call followed by a jump missing its argument. Import
+-- planning succeeds, but neither linker may publish the malformed SSA.
+#guard Id.run do
+  let b := FnBody.jdecl ⟨1⟩ #[⟨⟨3⟩, false, .object⟩] (.ret (.var ⟨3⟩))
+    (.vdecl ⟨4⟩ .object (.fap `step #[ref, value]) (.jmp ⟨1⟩ #[]))
+  let bad := Decl.fdecl `probe raw.params .object b {maxVar := 4, maxJp := 1}
+  let some plan := Unified.ofDecl bad >>= Sinter.Frontend.LambdaRcIr.planLift | return false
+  return plan.imports.size == 1 && plan.finish.isNone &&
+    (link bad 10 20).isNone && (compilePlugin #[bad, dep]).isNone
+
 -- Integer results alone do not authorize an untyped C call. Float32 and
 -- Float64 consume different widths even when assigned the same XMM slot.
 private def fpCall (arg result : IRType) : Decl :=

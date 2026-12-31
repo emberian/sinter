@@ -830,14 +830,14 @@ private def pluginEntry (c : Context) : Emit Unit := do
 /-- A gap in the adapter stream. Import offsets are relative to the
 first byte after the gap. No native code has been requested yet. -/
 private structure Pending where
-  lifted : Lifted
+  plan : LiftPlan
   start : Nat
   imports : Array Nat
 
 /-- Resolve the entire group with the real adapters. They discover local
 callees and can refuse a missing binding, signature or resource. -/
 private def prepare (c : Context) : Emit Pending := do
-  let some l := lift c.fn | failure
+  let some plan := ofDecl c.fn >>= planLift | failure
   bindLabel c.boxed
   if (← get).plugin then pluginEntry c else adapter c
   bindLabel c.raw
@@ -845,11 +845,11 @@ private def prepare (c : Context) : Emit Pending := do
   let start := (← get).buf.size
   guard (start ≤ maxCodeBytes)
   let mut imports := #[]
-  for op in l.imports do
+  for op in plan.imports do
     imports := imports.push ((← get).buf.size - start)
     hostEntry c op
     guard ((← get).buf.size ≤ maxCodeBytes)
-  return ⟨l, start, imports⟩
+  return ⟨plan, start, imports⟩
 
 /-- Insert each checked body immediately before its imports. A body uses
 only local displacements. Adapter labels and relocation sites move by
@@ -857,12 +857,14 @@ the total length of bodies inserted at or before their old offset. -/
 private def publish (plans : Array Pending) : Emit Unit := do
   let adapters := (← get).buf
   guard adapters.obs.isEmpty
+  -- Check the entire linked group before optimizing any member.
+  let some bodies := plans.mapM (·.plan.finish) | failure
   let mut shifts : Array (Nat × Nat) := #[]
   let mut text := ByteArray.empty
   let mut cursor := 0
-  for p in plans do
-    let m := p.lifted.native
-    let some (_,w,size) := x64 p.lifted m | failure
+  for p in plans, l in bodies do
+    let m := l.native
+    let some (_,w,size) := x64 l m | failure
     let shift := text.size - cursor + size
     guard (adapters.size + shift ≤ maxCodeBytes)
     let some body := linkX64 m w size (p.imports.map (size + ·)) | failure
