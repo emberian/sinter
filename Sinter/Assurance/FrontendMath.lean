@@ -47,7 +47,7 @@ inductive Binary : KName → RuntimeOp → BoundaryValue → BoundaryValue → B
   | signed (a b : Int) (ha : Fits a) (hb : Fits b) (small : Fits (a+b)) :
       Binary (.mkStr2 "Int" "add") (.numeric .iadd) (.int a) (.int b) (.int (a+b))
 
-private theorem small_nat {a : Nat} (h : a < 2^62) :
+theorem small_nat {a : Nat} (h : a < 2^62) :
     PureVal.nat a = .scalar a.toUInt64 ∧ a.toUInt64.toNat = a :=
   ⟨by simp [PureVal.nat,NatPayload.encode,Runtime.BigNat.limit,h,PureVal.ofPayload],
     Nat.mod_eq_of_lt (by change a < 2^64; omega)⟩
@@ -179,16 +179,16 @@ def Reads (ds : Table) (Γ : Names) (ρ : PureEnv) (c : Context) :=
 def Extends (Γ : Names) (ρ σ : PureEnv) :=
   ∀ a, Syntax.atom Γ a = true → evalPureAtom σ a = evalPureAtom ρ a
 
-private theorem Reads.lift (h : Reads ds Γ ρ c) (sub : Γ ⊆ Δ) (ex : Extends Γ ρ σ) :
+theorem Reads.lift (h : Reads ds Γ ρ c) (sub : Γ ⊆ Δ) (ex : Extends Γ ρ σ) :
     Reads ds Δ σ c := by
   intro z hz
   obtain ⟨sc,p,r,read⟩ := h z hz
   exact ⟨weaken sub sc,p,r,(ex _ sc).trans read⟩
 
-private theorem Extends.trans (h : Extends Γ ρ σ) (sub : Γ ⊆ Δ) (g : Extends Δ σ τ) :
+theorem Extends.trans (h : Extends Γ ρ σ) (sub : Γ ⊆ Δ) (g : Extends Δ σ τ) :
     Extends Γ ρ τ := fun _ sc => (g _ (weaken sub sc)).trans (h _ sc)
 
-private theorem fresh_bind {d : Nat} (fresh : d ∉ Γ) (p : PureVal) :
+theorem fresh_bind {d : Nat} (fresh : d ∉ Γ) (p : PureVal) :
     Extends Γ ρ (ρ.bind d p) := by
   intro a sc
   cases a with
@@ -203,12 +203,12 @@ def Returns (m : AnfModule) (ρ : PureEnv) (k : AnfExp) (w : PureVal) :=
 def Continues (m : AnfModule) (ρ σ : PureEnv) (f : Prefix) :=
   ∀ k w, Returns m σ k w → Returns m ρ (f k) w
 
-private theorem ret {p} (h : evalPureAtom ρ a = some p) : Returns m ρ (.ret a) p :=
+theorem Returns.atom {p} (h : evalPureAtom ρ a = some p) : Returns m ρ (.ret a) p :=
   ⟨1,fun n hn => by cases n with
     | zero => omega
     | succ => exact h⟩
 
-private theorem let_cont {rhs : AnfRhs} {p : PureVal} {d : Nat} {k : Nat}
+theorem let_cont {rhs : AnfRhs} {p : PureVal} {d : Nat} {k : Nat}
     (h : ∀ n ≥ k, evalPureRhs n m.funcs ρ rhs = some p) :
     Continues m ρ (ρ.bind d p) (fun e => .letVal d rhs e) := by
   rintro e w ⟨b,tail⟩
@@ -259,7 +259,7 @@ theorem Emits.simulate (h : Emits E m Γ c e v f a Δ) (input : Reads ds Γ ρ c
   | delta _ _ ih => exact ih (by simp [Reads])
   | call _ _ slot ar code fresh ih =>
     obtain ⟨σ,p,_,hp,read,cont⟩ := ih (ρ := []) (by simp [Reads])
-    obtain ⟨k,hk⟩ := cont _ _ (ret read)
+    obtain ⟨k,hk⟩ := cont _ _ (Returns.atom read)
     refine ⟨_,p,fresh_bind fresh p,hp,lookup_bind _ _ _,let_cont (k := k+1) ?_⟩
     intro n hn
     cases n with
@@ -405,7 +405,7 @@ theorem math_spine {xs vs} {body : KExpr} {d : AnfFunDecl} {u : BoundaryValue}
   have same := deterministic run origin
   subst u
   obtain ⟨σ,p,_,rel,read,cont⟩ := plan.simulate (argument_reads (ρ := []) args nodup length)
-  obtain ⟨k,hk⟩ := cont _ _ (ret read)
+  obtain ⟨k,hk⟩ := cont _ _ (Returns.atom read)
   refine ⟨?_,p,rel,k,?_⟩
   · rw [code]
     exact plan.scope.2.2 _ (by rw [Syntax.body]; exact plan.scope.2.1)

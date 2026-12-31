@@ -14,7 +14,7 @@ set_option maxHeartbeats 400000
 namespace Sinter.Assurance.Erasure
 open Frontend Perceus CicErasureSim
 
-private def binaryTerm (op : NatArith) (a b : Term) :=
+def binaryTerm (op : NatArith) (a b : Term) :=
   Term.app false (.app false (.lam false (.lam false (.natPrim op))) a) b
 
 inductive Arithmetic : KName → NatArith → Prop where
@@ -55,7 +55,7 @@ inductive Plan (E : KEnv) :
 variable {E : KEnv} {Γ Δ : Names} {c : List AnfAtom} {e : KExpr} {t : Term}
   {f : Prefix} {a : AnfAtom} {ρ : List BoundaryValue} {v : BoundaryValue} {m : AnfModule}
 
-private theorem both {i : Nat} (x : c[i]? = some a) (y : ρ[i]? = some v) :
+theorem zip_get {i : Nat} (x : c[i]? = some a) (y : ρ[i]? = some v) :
     (c.zip ρ)[i]? = some (a,v) := by
   obtain ⟨hx,rfl⟩ := List.getElem?_eq_some_iff.mp x
   obtain ⟨hy,rfl⟩ := List.getElem?_eq_some_iff.mp y
@@ -64,7 +64,7 @@ private theorem both {i : Nat} (x : c[i]? = some a) (y : ρ[i]? = some v) :
 theorem Plan.emits (plan : Plan E Γ c e t f a Δ) (ev : MathEval E ρ e v) :
     Emits E m Γ (c.zip ρ) e v f a Δ := by
   induction plan generalizing ρ v with
-  | var index sc => cases ev with | var read => exact .var (both index read) sc
+  | var index sc => cases ev with | var read => exact .var (zip_get index read) sc
   | immediate n h => cases ev; exact .immediate n h
   | nat n d h => cases ev; exact .nat n d h
   | str s d h => cases ev; exact .str s d h
@@ -111,7 +111,7 @@ theorem view_iff {x : CicVal} {w : PureVal} {ds : List AnfFunDecl} :
     · rintro ⟨h⟩; cases h; exact .string s
   | _ => exact Iff.rfl
 
-private theorem beta_inv {x b : Term} {σ : List CicVal} {v : CicVal} {k : Nat}
+theorem beta_inv {x b : Term} {σ : List CicVal} {v : CicVal} {k : Nat}
     (ev : reduce k σ (.app false (.lam false b) x) = some v) :
     ∃ a j, reduce j σ x = some a ∧ reduce j (a::σ) b = some v := by
   cases k with
@@ -124,7 +124,7 @@ private theorem beta_inv {x b : Term} {σ : List CicVal} {v : CicVal} {k : Nat}
       cases head
       exact ⟨a,n+1,h,r⟩
 
-private theorem op_inv {x y : Term} {σ : List CicVal} {v : CicVal} {k : Nat} {op : NatArith}
+theorem op_inv {x y : Term} {σ : List CicVal} {v : CicVal} {k : Nat} {op : NatArith}
     (ev : reduce k σ (binaryTerm op x y) = some v) :
     ∃ a b i j, reduce i σ x = some (.nat a) ∧ reduce j σ y = some (.nat b) ∧
       v = .nat (op.compute a b) := by
@@ -210,7 +210,7 @@ theorem consume {n k i : Nat} {xs σ : List CicVal} {g w : CicVal}
       simpa only [List.reverse_cons,List.append_assoc,List.singleton_append] using
         ih (σ := x::σ) (i := k) tail read
 
-private theorem reverse_zip {α β : Type} {xs : List α} {ys : List β}
+theorem reverse_zip {α β : Type} {xs : List α} {ys : List β}
     (len : xs.length = ys.length) : (xs.zip ys).reverse = xs.reverse.zip ys.reverse := by
   apply List.ext_getElem
   · simp
