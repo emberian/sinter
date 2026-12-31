@@ -67,13 +67,17 @@ def row (x y : Port) : List (Instr Port) :=
    ⟨.copy,6,x⟩, ⟨.pmul,x,4⟩, ⟨.xor,x,9⟩, ⟨.xor,x,y⟩, ⟨.copy,y,6⟩]
 
 def code := row 0 1 ++ row 2 3
-/-- A call site may carry a pointer and a live SIMD neighbor. Simultaneous
-block formals model the register pressure at inline entry, including scratch. -/
+/-- Forward every port, the live SIMD neighbor and the pointer together.
+The allocator can discard unused formals, so the continuation must read
+even the ports that the splice will use as scratch. -/
 def pressure : SinterFunc :=
   SinterFunc.ofSlots "continuant" 12 .i64
     #[.v128,.v128,.v128,.v128,.v128,.v128,.v128,.v128,.v128,.v128,.v128,.i64,.tok]
     #[{startOp := 0, endOp := 1, paramsOff := 0, paramsCnt := 12, tokParam := 12}]
-    #[.ret .i64 11 12] #[0,1,2,3,4,5,6,7,8,9,10,11]
+    #[.tailCall 0 0 12 12] #[0,1,2,3,4,5,6,7,8,9,10,11]
+
+theorem pressure_wf : checkModuleWf { funcs := #[pressure], entryFunc := 0 } = true := by
+  decide +kernel
 
 def allocated : Site 1 10 where
   xp := linearScanAlloc pressure 10 12
