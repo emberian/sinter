@@ -1,15 +1,22 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.AllocatorRefinement
 import Sinter.Assurance.AnfSsaUniversalSim
+import Sinter.Assurance.Arm64InferTest
 import Sinter.Assurance.Arm64PlacedLoop
 import Sinter.Assurance.Arm64UniversalSim
+import Sinter.Assurance.CaptureDispatch
+import Sinter.Assurance.ClosureLinkTest
+import Sinter.Assurance.FlatProjection
 import Sinter.Assurance.FlatReserve
 import Sinter.Assurance.FlatRows
 import Sinter.Assurance.FrontendArithmetic
+import Sinter.Assurance.FrontendCases
+import Sinter.Assurance.FrontendClosure
 import Sinter.Assurance.FrontendErased
 import Sinter.Assurance.FrontendLiterals
 import Sinter.Assurance.FrontendPayloads
 import Sinter.Assurance.FrontendPrograms
+import Sinter.Assurance.FrontendRecursor
 import Sinter.Assurance.FrontendScope
 import Sinter.Assurance.FrontendString
 import Sinter.Assurance.GraphIdentity
@@ -17,6 +24,7 @@ import Sinter.Assurance.GraphLiteral
 import Sinter.Assurance.GraphReplay
 import Sinter.Assurance.LinkedOwnership
 import Sinter.Assurance.LoweringBoundary
+import Sinter.Assurance.LoweringCallsSource
 import Sinter.Assurance.LoweringControl
 import Sinter.Assurance.LoweringEncoding
 import Sinter.Assurance.LoweringHeap
@@ -27,10 +35,17 @@ import Sinter.Assurance.NativeCalls
 import Sinter.Assurance.NativePlacement
 import Sinter.Assurance.NativeWitness
 import Sinter.Assurance.NativeX64GraphTest
+import Sinter.Assurance.NativeX64StackTest
 import Sinter.Assurance.NativeX64Witness
+import Sinter.Assurance.OleanCallback
+import Sinter.Assurance.OpenCallback
+import Sinter.Assurance.OpenCapture
+import Sinter.Assurance.OpenProjection
 import Sinter.Assurance.OwnershipBoundary
 import Sinter.Assurance.OwnershipFlat
+import Sinter.Assurance.OwnershipPatterns
 import Sinter.Assurance.OwnershipWitness
+import Sinter.Assurance.OwnershipWorkers
 import Sinter.Assurance.PhysicalCow
 import Sinter.Assurance.PhysicalDrain
 import Sinter.Assurance.PhysicalFailure
@@ -38,6 +53,7 @@ import Sinter.Assurance.PhysicalPressure
 import Sinter.Assurance.PhysicalReserve
 import Sinter.Assurance.PhysicalTrace
 import Sinter.Assurance.ScalarFlowExamples
+import Sinter.Assurance.ScalarNative
 import Sinter.Assurance.ScalarStages
 import Sinter.Assurance.ShadowReset
 import Sinter.Assurance.StageDomains
@@ -45,7 +61,8 @@ import Sinter.Assurance.VerifiedFrontend
 import Sinter.Assurance.WholeSystemSpec
 import Sinter.Assurance.WorkerResultsTest
 import Sinter.Assurance.X64UniversalSim
-import Sinter.Cert.OpenWorldLink
+import Sinter.Cert.OpenWorldMany
+import Sinter.Object.ThinLink
 import Sinter.Cert.SinterDecide
 import Sinter.Daemon.LiveDeltaServer
 import Sinter.Memory.WeakMemoryTest
@@ -256,7 +273,19 @@ open Lowering in
 
 def evidence (contract : Lean.Name) : Evidence :=
   if contract == ``FrontendCicErasureSound then
-    ⟨#[``erasure_iff, ``Erasure.Production.typeId_compiles,
+    ⟨#[``Erasure.Realized.returns, ``Observed.apply, ``Observed.calls, ``Observed.field,
+       ``Observed.nat, ``ReturnedValue.project_calls, ``Erasure.Fold.stages, ``Erasure.Fold.event,
+       ``Erasure.Fold.evaluate, ``Erasure.Cases.Program.realized,
+       ``Erasure.Cases.Program.natOwnership, ``Erasure.Cases.pred_stages,
+       ``Erasure.Cases.opt_stages, ``Erasure.Cases.square_stages, ``Erasure.Cases.pack_stages,
+       ``Erasure.Closure.Program.returns, ``Erasure.Production.Capture.stages,
+       ``Erasure.Production.Capture.invoke, ``Erasure.Closure.Inlined.realized,
+       ``Erasure.Production.Capture.local_stages, ``ClosureLink.Arrow.apply,
+       ``ClosureLink.Arrow.transport, ``ClosureLink.Equivalent.arrow,
+       ``ClosureLink.simplify_agreement, ``ClosureLink.Iterate.linked,
+       ``ClosureLink.Iterate.compiled, ``ClosureLink.Iterate.open_call,
+       ``Project.recognizes_sound, ``Project.Package.event,
+       ``erasure_iff, ``Erasure.Production.typeId_compiles,
        ``Erasure.Production.typeId_realized, ``Erasure.Production.typeId_event,
        ``Erasure.NaturalProgram.realized, ``Erasure.NaturalProgram.stages,
        ``Erasure.Production.calc_stages, ``Erasure.Production.str_compiles,
@@ -279,7 +308,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Erasure.array_read, ``Erasure.array_write, ``Erasure.Production.utf8,
        ``Erasure.Production.push, ``Erasure.Production.compute, ``Erasure.Production.signed,
        ``Erasure.Production.nat_cases, ``Erasure.Production.recursor],
-     #[``Erasure.Production.rawMath_obstruction, ``Erasure.Production.dense_obstruction,
+     #[``Erasure.Production.Capture.reference_obstruction, ``ClosureLink.Iterate.rejects_once,
+       ``Erasure.Production.rawMath_obstruction, ``Erasure.Production.dense_obstruction,
        ``recursive_join, ``erased_telescope, ``signed_range,
        ``tooth_int_cases_heap_tag,
        ``Erasure.tooth_recursive_join, ``Erasure.join_obstruction, ``Erasure.tooth_erased_arity, ``Erasure.arity_obstruction,
@@ -288,6 +318,15 @@ def evidence (contract : Lean.Name) : Evidence :=
   else if contract == ``PerceusRcHeapSound then
     ⟨#[``Sinter.Perceus.RcSound.flatPlan, ``Sinter.Perceus.RcSound.retainRows,
        ``Sinter.Perceus.RcSound.retainFlat, ``Sinter.Perceus.RcSound.flatSound,
+       ``Sinter.Perceus.Production.Pending.linear, ``Ownership.Rebuild.rewrite,
+       ``Ownership.Pattern.structured, ``Ownership.insert_patterns,
+       ``OwnershipPatterns.map_owned, ``OwnershipPatterns.stage_owned,
+       ``OwnershipPatterns.build_owned, ``OwnershipPatterns.join_owned,
+       ``OwnershipWorkers.snapshot_owned, ``OwnershipWorkers.transfer,
+       ``OwnershipWorkers.lanes_transfer, ``OwnershipWorkers.tagged_transfer,
+       ``OwnershipWorkers.nullary_transfer, ``OwnershipWorkers.producer_protocol,
+       ``OwnershipWorkers.project_owned, ``OwnershipWorkers.adapter_owned,
+       ``OwnershipWorkers.distributed_owned, ``OwnershipWorkers.alias_owned,
        ``OwnershipBoundary.split_return,
        ``OwnershipFlat.transform_owned, ``OwnershipFlat.edit_owned,
        ``OwnershipFlat.pairs_owned, ``OwnershipFlat.repeat_owned, ``Project.accepted,
@@ -340,7 +379,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``OwnershipBoundary.freshen_insert, ``OwnershipBoundary.insert_remaining,
        ``OwnershipBoundary.unique, ``OwnershipBoundary.no_fault, ``OwnershipBoundary.owned_iff,
        ``OwnershipBoundary.reserve_owned],
-     #[``OwnershipBoundary.tooth_guarded, ``OwnershipFlat.tooth_flat_faults,
+     #[``OwnershipPatterns.tooth_cancel, ``OwnershipWorkers.tooth_duplicate_lane,
+       ``OwnershipBoundary.tooth_guarded, ``OwnershipFlat.tooth_flat_faults,
        ``Sinter.Perceus.Production.DefaultArm.tooth_nonconstructor, ``OwnershipExample.tooth_capture_order,
        ``Literal.tooth_literals, ``Sinter.Perceus.Production.tooth_shadow,
        ``Sinter.Perceus.Production.tooth_fixed_budget, ``scoped_names, ``OwnershipBoundary.tooth_domains,
@@ -351,7 +391,13 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``OwnershipBoundary.tooth_reserve, ``OwnershipBoundary.tooth_reserve_borrow,
        ``OwnershipBoundary.tooth_reserve_malformed]⟩
   else if contract == ``AnfToSsaLoweringSound then
-    ⟨#[``Lowering.Domain.no_process, ``Lowering.Domain.process_rejected,
+    ⟨#[``Lowering.Calls.Returns.call, ``Lowering.Calls.Graph.simulate,
+       ``Lowering.Calls.Source.graph, ``Lowering.Calls.Source.lower,
+       ``Lowering.Calls.shared_runs, ``Lowering.ScalarFlow.Generate.verify_sound,
+       ``Lowering.ScalarFlow.Generate.uniform_sound,
+       ``Lowering.ScalarFlow.Generate.Combine.verified,
+       ``Lowering.ScalarFlow.Generate.Mask.verified,
+       ``Lowering.Domain.no_process, ``Lowering.Domain.process_rejected,
        ``Lowering.target_header, ``Lowering.nullary_target,
        ``Lowering.wf_routed_remaining, ``Lowering.tableFits_no_apply,
        ``Lowering.routed_stages, ``Lowering.routed_wf, ``Lowering.Routed.branch_stages,
@@ -388,7 +434,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Lowering.Literal.steps_iff, ``Lowering.Literal.scalar_iff,
        ``Lowering.single_wf, ``Lowering.encoded_tag_iff, ``Lowering.Literal.valid,
        ``Lowering.Literal.safe, ``Lowering.Literal.decoded_iff, ``Lowering.Literal.physical_iff],
-     #[``Lowering.Domain.tooth_process,
+     #[``Lowering.Calls.tooth_shared,
+       ``Lowering.Domain.tooth_process,
        ``procedure_table, ``scalar_abi, ``scalar_guard, ``tagged_intermediate, ``Lowering.carry_out_of_range,
        ``tooth_table_capacity, ``overflow_sentinel, ``lowering_capacity_obstruction,
        ``Lowering.tooth_vector, ``Lowering.bounded_wf_obstruction, ``Lowering.tooth_guard,
@@ -401,7 +448,11 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Lowering.Boundary.bound_guard_excluded,
        ``Sinter.Perceus.AnfSsa.tooth_shadow_register, ``Sinter.Perceus.AnfSsa.tooth_rc_overflow]⟩
   else if contract == ``AllocatorRuntimeHeapSound then
-    ⟨#[``HeapSim.BodyFrame.raw, ``HeapSim.Flat.allocate, ``HeapSim.Flat.layout,
+    ⟨#[``Allocator.outlined_code, ``Allocator.outlined_scalar, ``Lowering.ScalarSteps.returned,
+       ``HeapSim.Projection.well_formed, ``HeapSim.Projection.owned,
+       ``HeapSim.Projection.materialized, ``HeapSim.Projection.queued,
+       ``HeapSim.Projection.outcome, ``HeapSim.Projection.stages, ``HeapSim.Projection.heap,
+       ``HeapSim.BodyFrame.raw, ``HeapSim.Flat.allocate, ``HeapSim.Flat.layout,
        ``HeapSim.Flat.execute, ``HeapSim.Flat.run, ``HeapSim.Flat.stages,
        ``HeapSim.Flat.literal_read, ``HeapSim.Flat.materialize,
        ``HeapSim.Flat.Rows.read, ``HeapSim.Flat.Rows.fallback, ``Project.safe,
@@ -461,7 +512,9 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Lowering.Boundary.wide_literal_excluded, ``Lowering.Boxed.tooth_boxed_guard,
        ``Lowering.Boxed.encoding_obstruction, ``Lowering.Boxed.boxed_excluded]⟩
   else if contract == ``X64UniversalIsaSound then
-    ⟨#[``x64_remaining, ``Native.RegGraph.simulation, ``Native.RegGraph.returnSlot_iff,
+    ⟨#[``Native.Incoming.validate_sound, ``Native.Incoming.eight_execution,
+       ``Native.Incoming.eight_raw, ``Native.Incoming.accessible_iff,
+       ``x64_remaining, ``Native.RegGraph.simulation, ``Native.RegGraph.returnSlot_iff,
        ``Native.RegGraph.validate_sound, ``Native.RegGraph.Loop.certified,
        ``Native.RegGraph.Loop.simulation, ``Native.RegGraph.Loop.stack_arguments,
        ``Built.scalarExecution,
@@ -491,9 +544,13 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Example.selected_returns, ``Example.sixth_returns, ``Example.eight_returns,
        ``Example.compare_returns, ``Example.byte_returns, ``Example.word_returns,
        ``Example.second_view_entry],
-     #[``native_placement, ``Placement.overlay_excluded, ``Placement.x64_collision, ``Example.stack_mutation, ``Example.mutations]⟩
+     #[``native_placement, ``Placement.overlay_excluded, ``Native.Incoming.tooth_stack_argument,
+       ``Placement.x64_collision, ``Example.stack_mutation, ``Example.mutations]⟩
   else if contract == ``Arm64UniversalIsaSound then
-    ⟨#[``Native.ArmLoader.Layout.loaded, ``Native.ArmLoader.execution,
+    ⟨#[``Native.ArmLoader.validate_graph, ``Native.ArmLoader.validate_sound,
+       ``Native.ArmLoader.eight_execution, ``Native.ArmLoader.arithmetic_execution,
+       ``Native.ArmLoader.wide_checked, ``Native.ArmLoader.rotate_execution,
+       ``Native.ArmLoader.Layout.loaded, ``Native.ArmLoader.execution,
        ``Native.ArmLoader.simulate, ``Native.ArmLoader.cycle_checked,
        ``Native.ArmLoader.loop_execution, ``Native.ArmLoader.seven_execution,
        ``Native.ArmLoader.raw_loop,
@@ -519,18 +576,30 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Examples.second_view_returns, ``Examples.masked_widths, ``Examples.vector_transfer,
        ``Examples.indexed_heap_word, ``Examples.retain_paths],
      #[``native_placement, ``Placement.overlay_excluded, ``Native.ArmLoader.mutations,
+       ``Native.ArmLoader.rotate_mutation,
        ``Placement.arm64_collision, ``Sinter.Cert.IsaSimulation.ArmLimit.no_return]⟩
   else if contract == ``MiddleEndRegionSound then
     ⟨#[``middle_equivalence, ``Core.elaborateRegion_ok, ``Core.RegionLower.lower_eval,
        ``Core.RegionLower.middle_forward, ``Core.RegionLower.middle_eval,
        ``checkedMiddleEndFrom_wf, ``apex_wasm_binary_all_inputs], #[]⟩
   else if contract == ``ContainerLoaderSound then
-    ⟨#[``Source.compiled, ``Executed.of_safe, ``Executed.deliver, ``Replay.deliver,
+    ⟨#[``Sinter.Object.ThinLink.linkMods_entry, ``LogicalRelation.Verified.merge,
+       ``LogicalRelation.Verified.mergeMany, ``LogicalRelation.Verified.close,
+       ``LogicalRelation.open_world_link_many_sound, ``LogicalRelation.Example.relay_open,
+       ``LogicalRelation.Example.relay_high_bit, ``LogicalRelation.Example.Cycle.runs,
+       ``OpenArrow.exactResult, ``OpenArrow.invoke, ``OpenArrow.field, ``OpenArrow.live,
+       ``OpenArrow.linked, ``OpenArrow.capture, ``OpenCallback.link, ``OpenCallback.callback, ``OpenCallback.execute,
+       ``Project.Open.Export.substitution, ``CaptureDispatch.captured,
+       ``Project.Open.Export.verified, ``Project.Open.Export.linked, ``Project.Open.Export.link,
+       ``Project.Package.replay, ``Project.Package.trace, ``Lowering.ScalarFlow.Package.execute,
+       ``Lowering.ScalarFlow.Generate.Mask.installed,
+       ``Source.compiled, ``Executed.of_safe, ``Executed.deliver, ``Replay.deliver,
        ``Erasure.Realized.execute, ``Executed.graphs_deliver, ``Project.dual,
        ``Project.Identity.installed, ``Immediate.checked, ``Immediate.answer,
        ``elf_layout, ``elf_debug_layout, ``Built.install, ``Built.loaded,
        ``mach_layout, ``Elf64Exe.checkLaunch_sound, ``NativePorts.mach_signature_extent,
-       ``NativePorts.mach_signed, ``NativePorts.Darwin.executable_image], #[]⟩
+       ``NativePorts.mach_signed, ``NativePorts.Darwin.executable_image],
+     #[``LogicalRelation.Example.Cycle.wrong_reader, ``CaptureDispatch.overflow]⟩
   else if contract == ``apex_streaming_delta_daemon_and_reflection_sound then
     ⟨#[``Sinter.Daemon.liveDaemon_batch_equiv, ``Sinter.Cert.sinter_decide_sound,
        ``Sinter.Cert.sinter_decide_anf], #[]⟩
