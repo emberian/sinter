@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.ScalarFlow
+import Sinter.Assurance.ScalarLoopStride
 
 /-! Instantiations on the production ownership pass and linker. The
 recursive join transports two words on every backedge. Its accumulator
@@ -22,14 +22,6 @@ private theorem fits {e : RcEnv} {a : AnfAtom} {x : UInt64}
   cases h
   exact .inl bound
 
-private theorem pair {e : RcEnv} {a b : AnfAtom}
-    (ha : FitsAtom e a) (hb : FitsAtom e b) : FitsAtoms e [a,b] := by
-  intro i hi
-  simp only [List.mem_cons,List.not_mem_nil,or_false] at hi
-  rcases hi with rfl | rfl
-  · exact ha
-  · exact hb
-
 namespace Transfer
 
 private def step := AnfExp.ifScalar (.var 2)
@@ -41,191 +33,22 @@ def source := binary (.jp 5 [2,3] step (.jmp 5 [.var 0,.var 1]))
 
 def rc := perceusCompileModule source
 
-private def body := AnfExp.ifScalar (.var 2)
-  (.letVal 4 (.prim .sub64 (.var 2) (.scalar 1)) (.drop 2
-    (.letVal 5 (.prim .add (.var 3) (.scalar 1)) (.drop 3 (.jmp 5 [.var 4,.var 5])))))
-  (.drop 2 (.ret (.var 3)))
+/-- Compute the recurrence from the actual declarations and linked
+slots. The generated proof is reused for every trip count. -/
+theorem generated : (Loop.stride 48 source).map Subtype.val = some 1 := by witness_refl
 
-private def loop : RcJp := ⟨5,[2,3],body⟩
-private def env (x y : UInt64) : RcEnv := {owned := [(3,.scalar y),(2,.scalar x)]}
-
-private def ops : List SinterSlot := [
-  .observePt 100 2,.br 1 4 2 2,.observePt 101 5,.aluImm .lshr64 6 3 1,
-  .brCond 6 2 6 0 3 6 0 5,.aluImm .lshr64 9 3 1,.const64 .i64 10 1,.alu .sub64 11 9 10,
-  .aluImm .lshr64 12 4 1,.aluImm .add64 13 12 1,
-  .aluImm .shl64 14 13 1,.aluImm .or64 15 14 1,
-  .aluImm .shl64 16 11 1,.aluImm .or64 17 16 1,.br 1 6 2 7,.ret .i64 4 8]
-
-private structure Layout (f : SinterFunc) : Prop where
-  decode : f.decodeAllSlots = some ops
-  head : f.blocks[1]? = some ⟨2,5,2,2,5⟩
-  step : f.blocks[2]? = some ⟨5,15,6,0,7⟩
-  done : f.blocks[3]? = some ⟨15,16,6,0,8⟩
-  empty : f.getArgs 6 0 = some []
-  formal : f.getArgs 2 2 = some [3,4]
-  first : f.getArgs 4 2 = some [0,1]
-  back : f.getArgs 6 2 = some [17,15]
-
-private structure Scratch where
-  a : UInt64 := 0
-  b : UInt64 := 0
-  cond : UInt64 := 0
-  prev : UInt64 := 0
-  one : UInt64 := 0
-  dec : UInt64 := 0
-  acc : UInt64 := 0
-  inc : UInt64 := 0
-  yi : UInt64 := 0
-  yt : UInt64 := 0
-  xi : UInt64 := 0
-  xt : UInt64 := 0
-
-private def head (x y : UInt64) (s : Scratch) : Cursor :=
-  ⟨1,2,#[s.a,s.b,0,tagScalar x,tagScalar y,0,s.cond,0,0,s.prev,s.one,s.dec,s.acc,s.inc,
-    s.yi,s.yt,s.xi,s.xt]⟩
-
-private theorem iterate {f : SinterFunc} (layout : Layout f)
-    (x y : UInt64) (small : x.toNat + y.toNat < 2^63) (s : Scratch) :
-    Plan f (x+y) (env x y) [loop] body (head x y s) := by
-  induction hx : x.toNat generalizing x y s with
-  | zero =>
-    have z : x = 0 := UInt64.toNat_inj.mp hx
-    subst x
-    rw [UInt64.zero_add]
-    have sy : y.toNat < 2^63 := by omega
-    refine .emit (i := .observePt 101 5) (Slot.of_decode layout.decode rfl) .observe ?_
-    refine .emit (i := .aluImm .lshr64 6 3 1) (Slot.of_decode layout.decode rfl)
-      (.imm (x := 0) (congrArg some (untagScalar_tagScalar _ (by decide)))) ?_
-    refine .branch (x := 0) (r := 6) (tok := 5) rfl (fits (x := 0) rfl (by decide))
-      (Slot.of_decode layout.decode rfl) Iff.rfl
-      (.bind layout.step layout.empty layout.empty) (.bind layout.done layout.empty layout.empty)
-      (fun nz => (nz rfl).elim) (fun _ => ?_)
-    exact .drop (u := 0) (rest := {owned := [(3,.scalar y)]}) rfl
-      (.ret (ty := .i64) (r := 4) (tok := 8) (rest := {}) rfl (fits rfl sy) (.inl sy)
-        (Slot.of_decode layout.decode rfl) rfl)
-  | succ n ih =>
-    have sx : x.toNat < 2^63 := by omega
-    have sy : y.toNat < 2^63 := by omega
-    have nz : x ≠ 0 := by intro h; subst x; simp at hx
-    have dec : (x-1).toNat = n := by
-      rw [UInt64.toNat_sub_of_le x 1 (by change 1 ≤ x.toNat; omega)]
-      change x.toNat - 1 = n
-      omega
-    have inc : (y+1).toNat = y.toNat + 1 := by
-      rw [UInt64.toNat_add,Nat.mod_eq_of_lt (by change y.toNat + 1 < 2^64; omega)]
-      rfl
-    have sd : (x-1).toNat < 2^63 := by omega
-    have si : (y+1).toNat < 2^63 := by omega
-    have sum : x+y = (x-1)+(y+1) := by
-      apply UInt64.toNat_inj.mp
-      rw [UInt64.toNat_add,UInt64.toNat_add,dec,inc,hx]
-      congr 1; omega
-    have shift := congrArg some (untagScalar_tagScalar x sx)
-    refine .emit (i := .observePt 101 5) (Slot.of_decode layout.decode rfl) .observe ?_
-    refine .emit (i := .aluImm .lshr64 6 3 1) (Slot.of_decode layout.decode rfl) (.imm (x := x) shift) ?_
-    refine .branch (x := x) (r := 6) (tok := 5) rfl (fits rfl sx)
-      (Slot.of_decode layout.decode rfl) Iff.rfl
-      (.bind layout.step layout.empty layout.empty) (.bind layout.done layout.empty layout.empty)
-      (fun _ => ?_) (fun z => (nz z).elim)
-    refine .prim (x := x) (y := 1) rfl rfl (fun _ => ⟨sx,by decide,sd⟩) ?_
-    refine .drop (u := x) (rest := {owned := [(4,.scalar (x-1)),(3,.scalar y)]}) rfl ?_
-    refine .prim (x := y) (y := 1) rfl rfl (fun _ => ⟨sy,by decide,si⟩) ?_
-    refine .drop (u := y) (rest := {owned := [(5,.scalar (y+1)),(4,.scalar (x-1))]}) rfl ?_
-    refine .jump (jp := loop) (xs := [.scalar (x-1),.scalar (y+1)]) (rest := {})
-      rfl rfl (pair (fits rfl sd) (fits rfl si)) rfl ?_
-    refine Plan.cut ⟨2,5,#[s.a,s.b,0,tagScalar x,tagScalar y,0,x,0,0,s.prev,s.one,s.dec,s.acc,s.inc,
-      s.yi,s.yt,s.xi,s.xt]⟩ (by witness_refl) ?_
-    refine .emit (i := .aluImm .lshr64 9 3 1) (Slot.of_decode layout.decode rfl) (.imm (x := x) shift) ?_
-    refine .emit (i := .const64 .i64 10 1) (Slot.of_decode layout.decode rfl) .const ?_
-    refine .emit (i := .alu .sub64 11 9 10) (Slot.of_decode layout.decode rfl) (.alu (x := x-1) rfl) ?_
-    refine Plan.cut ⟨2,8,#[s.a,s.b,0,tagScalar x,tagScalar y,0,x,0,0,x,1,x-1,s.acc,s.inc,
-      s.yi,s.yt,s.xi,s.xt]⟩ (by witness_refl) ?_
-    refine .emit (i := .aluImm .lshr64 12 4 1) (Slot.of_decode layout.decode rfl)
-      (.imm (x := y) (congrArg some (untagScalar_tagScalar y sy))) ?_
-    refine .emit (i := .aluImm .add64 13 12 1) (Slot.of_decode layout.decode rfl) (.imm (x := y+1) rfl) ?_
-    refine Plan.cut ⟨2,10,#[s.a,s.b,0,tagScalar x,tagScalar y,0,x,0,0,x,1,x-1,y,y+1,
-      s.yi,s.yt,s.xi,s.xt]⟩ (by witness_refl) ?_
-    refine .emit (i := .aluImm .shl64 14 13 1) (Slot.of_decode layout.decode rfl) (.imm (x := (y+1) <<< 1) rfl) ?_
-    refine .emit (i := .aluImm .or64 15 14 1) (Slot.of_decode layout.decode rfl) (.imm (x := tagScalar (y+1)) rfl) ?_
-    refine Plan.cut ⟨2,12,#[s.a,s.b,0,tagScalar x,tagScalar y,0,x,0,0,x,1,x-1,y,y+1,
-      (y+1) <<< 1,tagScalar (y+1),s.xi,s.xt]⟩ (by witness_refl) ?_
-    refine .emit (i := .aluImm .shl64 16 11 1) (Slot.of_decode layout.decode rfl) (.imm (x := (x-1) <<< 1) rfl) ?_
-    refine .emit (i := .aluImm .or64 17 16 1) (Slot.of_decode layout.decode rfl) (.imm (x := tagScalar (x-1)) rfl) ?_
-    refine .emit (i := .br 1 6 2 7) (Slot.of_decode layout.decode rfl)
-      (.jump (.bind layout.head layout.back layout.formal)) ?_
-    refine Plan.cut (head (x-1) (y+1) ⟨s.a,s.b,x,x,1,x-1,y,y+1,(y+1) <<< 1,tagScalar (y+1),
-      (x-1) <<< 1,tagScalar (x-1)⟩) (by witness_refl) ?_
-    rw [sum]
-    exact ih (x-1) (y+1) (by omega) _ dec
-
-private def fn := (linked rc).funcs[(linked rc).entryFunc.toNat]!
-
-private theorem layout : Layout fn := by
-  constructor <;> witness_refl
+private theorem correct (x y : UInt64) (small : x.toNat + y.toNat < 2^63) :
+    Entry rc [x,y] (x+y) ∧ Verified source [x,y] (x+y) := by
+  have proof := Loop.stride_sound generated x y (by omega)
+    (by change x.toNat * 1 + y.toNat < 2^63; simpa using small)
+  rw [UInt64.mul_one] at proof
+  exact proof
 
 theorem entry (x y : UInt64) (small : x.toNat + y.toNat < 2^63) :
-    Entry rc [x,y] (x+y) := by
-  let d := rc.funcs[0]!
-  have sx : x.toNat < 2^63 := by omega
-  have sy : y.toNat < 2^63 := by omega
-  refine ⟨?_,d,fn,⟨0,2,0,2,2⟩,[0,1],rfl,rfl,by witness_refl,by witness_refl,by witness_refl,rfl,?_⟩
-  · intro i hi
-    simp only [List.mem_cons,List.not_mem_nil,or_false] at hi
-    rcases hi with rfl | rfl
-    · exact .inl sx
-    · exact .inl sy
-  have size : fn.numRegs = 18 := by witness_refl
-  rw [size]
-  refine .join ?_
-  refine .jump (jp := loop) (rest := {}) (xs := [.scalar x,.scalar y]) rfl rfl
-    (pair (fits rfl sx) (fits rfl sy)) rfl ?_
-  refine .emit (i := .observePt 100 2) (Slot.of_decode layout.decode rfl) .observe ?_
-  refine .emit (i := .br 1 4 2 2) (Slot.of_decode layout.decode rfl)
-    (.jump (.bind layout.head layout.first layout.formal)) ?_
-  exact iterate layout x y small {a := tagScalar x,b := tagScalar y}
-
-private def startEnv (binders : PureEnv) (x y : UInt64) :=
-  binders.bindMany [2,3] [.scalar x,.scalar y]
-
-private theorem pure_loop (binders : PureEnv) (x y : UInt64) :
-    ∃ k, evalPureExp k source.funcs (startEnv binders x y)
-      [⟨5,[2,3],binders,step⟩] step = some (.scalar (x+y)) := by
-  induction hx : x.toNat generalizing x y with
-  | zero =>
-    have z : x = 0 := UInt64.toNat_inj.mp hx
-    subst x
-    rw [UInt64.zero_add]
-    exact ⟨2,rfl⟩
-  | succ n ih =>
-    have nz : x ≠ 0 := by intro h; subst x; simp at hx
-    have dec : (x-1).toNat = n := by
-      rw [UInt64.toNat_sub_of_le x 1 (by change 1 ≤ x.toNat; omega)]
-      change x.toNat - 1 = n
-      omega
-    obtain ⟨k,run⟩ := ih (x-1) (y+1) dec
-    have sum : x+y = (x-1)+(y+1) := by
-      rw [UInt64.add_comm y 1,← UInt64.add_assoc,UInt64.sub_add_cancel]
-    refine ⟨k+4,?_⟩
-    rw [sum]
-    unfold step
-    rw [evalPureExp]
-    simp only [show evalPureAtom (startEnv binders x y) (.var 2) = some (.scalar x) from rfl,
-      bne_iff_ne]
-    rw [ite_eq_left nz]
-    exact run
+    Entry rc [x,y] (x+y) := (correct x y small).1
 
 theorem verified (x y : UInt64) (small : x.toNat + y.toNat < 2^63) :
-    Verified source [x,y] (x+y) := by
-  refine Entry.verified (entry x y small) ?_ ?_ ?_
-  · refine ⟨⟨Nat.zero_lt_succ _,?_⟩,rfl⟩
-    intro d hd
-    obtain rfl := List.mem_singleton.mp hd
-    refine ⟨?_,rfl⟩
-    simp [NoShadowDecl,source,binary,step,AlphaHygiene.markAll,AlphaHygiene.scan,
-      AlphaHygiene.mark,BitSet.contains_empty,BitSet.contains_insert]
-  · rw [image,linked_wf_suffix]; witness_refl
-  · obtain ⟨k,run⟩ := pure_loop [(1,.scalar y),(0,.scalar x)] x y
-    exact ⟨k+2,run⟩
+    Verified source [x,y] (x+y) := (correct x y small).2
 
 /-- The program works at any entry ordinal, with arbitrary other
 declarations. The table may require generated auxiliary functions. -/
