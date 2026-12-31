@@ -14,7 +14,8 @@ extern int sinter_run_leaf(const char *hex);
 extern int __real_main(int argc, char **argv);
 
 int __wrap_main(int argc, char **argv) {
-    if (argc == 2 && (!strcmp(argv[1], "decide-worker") || !strcmp(argv[1], "decide-pair-worker")))
+    if ((argc == 2 && (!strcmp(argv[1], "decide-worker") || !strcmp(argv[1], "decide-pair-worker"))) ||
+        (argc == 4 && !strcmp(argv[1], "decide-daemon") && !strcmp(argv[2], "--socket")))
         return sinter_worker(argc, argv);
     if (argc == 3 && !strcmp(argv[1], "--sinter-bool-leaf")) return sinter_run_leaf(argv[2]);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {

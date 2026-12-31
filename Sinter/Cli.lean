@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Std.Sync.Mutex
 import Sinter.BatchArgs
 import Sinter.Foundry.ConeXray
 import Sinter.Foundry.Doctor
@@ -1547,6 +1548,47 @@ private def decideCli (args : List String) : IO UInt32 := do
     IO.eprintln s!"sinterc decide: {e}"
     return 1
 
+-- Only the first frame is independent of a connection's acknowledged
+-- declarations. A later delta can reuse its decoded syntax, never the
+-- name resolution or result of the same bytes on another connection.
+private structure DecodedFrame where
+  delta : KEnv
+  initial : Thunk (Except String (Jit.Decision.Library × DecisionGraph.Term))
+  image : Std.Mutex (Option (ByteArray × Nat × Nat))
+
+private structure Frames where
+  entries : Std.HashMap ByteArray DecodedFrame := {}
+  size : Nat := 0
+
+private structure DecisionCache where
+  frames : Std.Mutex Frames
+  store : IO.Ref DeclCache.Store
+
+@[export sinter_new_decision_cache]
+private def newDecisionCache : IO (Option DecisionCache) := do
+  Jit.LazyStubJit.Native.enableSharing
+  return some ⟨← Std.Mutex.new {}, ← IO.mkRef {}⟩
+
+private def decodeFrame (bytes : ByteArray) : IO DecodedFrame := do
+  let delta ← IO.ofExcept (decodeKEnvBin bytes)
+  let initial := Thunk.mk fun _ => do
+    let .defn _ [] _ body none :: ds := delta.decls | throw "missing root"
+    Jit.Decision.extend {} ds body
+  return ⟨delta, initial, ← Std.Mutex.new none⟩
+
+private def decisionFrame (bytes : ByteArray) (cache : Option DecisionCache) (trace : Bool) : IO DecodedFrame := do
+  let some c := cache | return ← decodeFrame bytes
+  if bytes.size > 4194304 then return ← decodeFrame bytes
+  c.frames.atomically do
+    if let some hit := (← get).entries[bytes]? then
+      if trace then IO.eprintln "sinter: daemon decode hit"
+      return hit
+    let frame ← decodeFrame bytes
+    modify fun st =>
+      let st := if st.size + bytes.size > 33554432 || st.entries.size >= 256 then {} else st
+      ⟨st.entries.insert bytes frame, st.size + bytes.size⟩
+    return frame
+
 /-- Only immutable, admitted dependencies persist. The synthetic entry is
     replaced on every request. The host never deserializes executable code. -/
 private structure DecisionSession where
@@ -1637,10 +1679,12 @@ private def tryDecision (admitted : DecisionSession) (trace : Bool)
 /-- Only a successfully admitted delta can acknowledge a recoverable refusal.
 A malformed frame or invalid declaration table invalidates the connection. -/
 @[export sinter_compile_decision]
-private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (trace : Bool) :
+private def compileDecision (cache : Option DecisionCache) (old : Option DecisionSession)
+    (bytes : ByteArray) (trace : Bool) :
     IO (Option (DecisionSession × DecisionImage)) := do
   try
-    let delta ← IO.ofExcept (decodeKEnvBin bytes)
+    let frame ← decisionFrame bytes cache trace
+    let delta := frame.delta
     let root@(.defn goal [] ty body none) :: more := delta.decls | return none
     unless delta.csimpRules.isEmpty do return none
     let pair := goal == .mkSimple "_sinterKernelOpen"
@@ -1649,7 +1693,11 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
     unless pair || compact || goal == .mkSimple "_sinterKernelGoal" do return none
     let prev ← match old with
       | some s => pure s
-      | none => pure ({decls := [], store := ← IO.mkRef {}} : DecisionSession)
+      | none => do
+        let store ← match cache with
+          | some c => pure c.store
+          | none => IO.mkRef {}
+        pure ({decls := [], store} : DecisionSession)
     if pair then
       -- The envelope carries lhs and rhs in its two expression slots.
       let session ← IO.ofExcept (Jit.OpenDecision.extend (prev.conversion.getD {}) more ty body)
@@ -1670,7 +1718,8 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
       | .indBlock ts _ _ => ts.any (·.name == .mkSimple "Array")
       | _ => false
     if compact || prev.library.isSome || arrays || DecisionGraph.useGraph more body then
-      let (library,entry) ← IO.ofExcept (Jit.Decision.extend (prev.library.getD {}) decls body)
+      let (library,entry) ← IO.ofExcept <| if old.isNone then frame.initial.get
+        else Jit.Decision.extend (prev.library.getD {}) decls body
       let admitted : DecisionSession := {decls := [], store := prev.store, library := some library}
       return ← tryDecision admitted trace do
         let bit ← Jit.Decision.run library entry trace
@@ -1699,9 +1748,21 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
       let symbols := (decls.flatMap CicErasureSim.declaredNames).foldl
         (fun (st : InternTable) n => (st.intern n).2) {}
       session := {decls, store := prev.store, plan := {symbols,keep := fun _ => true}}
-    return ← tryDecision session trace do
+    let emit := do
       let (next,code,pc,arg) ← decisionImage session env goal body trace start
-      return (next,.ssa code pc arg)
+      return (next, DecisionImage.ssa code pc arg)
+    return ← tryDecision session trace do
+      if old.isSome || cache.isNone then return ← emit
+      -- Concurrent first requests share the checked text, never an
+      -- execution result. Each invocation gets fresh arenas in the host.
+      frame.image.atomically do
+        if let some (code,pc,arg) ← get then
+          if trace then IO.eprintln "sinter: daemon image hit"
+          return (session,.ssa code pc arg)
+        let result ← emit
+        if let .ssa code pc arg := result.2 then
+          if code.size <= 262144 then set (some (code,pc,arg))
+        return result
   catch e =>
     if trace then IO.eprintln s!"sinter: declined {e}"
     return none
@@ -1733,7 +1794,8 @@ def runCli (args : List String) : IO UInt32 := do
       (fun env n => (entryAbi env n).any (·.2.isIO))
   | "profile-run" :: rest => profileRun rest
   | "decide" :: rest => decideCli rest
-  | ["decide-worker"] => return 2 -- Linux host entry is in host/sinter_worker.c
+  -- Linux host entry points are in host/sinter_worker.c.
+  | ["decide-worker"] | ["decide-pair-worker"] | "decide-daemon" :: _ => return 2
   | "lift" :: rest => Sinter.Lift.run rest
   | "decompile" :: rest => Sinter.Lift.run rest true
   | ["specialize-dsl", "--help"] => do IO.println usageText; return 0

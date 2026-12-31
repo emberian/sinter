@@ -11,6 +11,8 @@ Usage:
     Verify the logical cone and replay the checked x86-64 leaf in a Linux seccomp child.
   sinterc decide-worker
     Trusted Linux x86-64 kernel worker. Read length-framed MACHKENV deltas on stdin.
+  sinterc decide-daemon --socket <path>
+    Serve independent kernel sessions on a Linux x86-64 socket in a private 0700 directory.
   sinterc lift <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M] [--roundtrip]
     Lift an Isle window or a complete leaf function. --roundtrip requires an Isle window.
   sinterc decompile <file_or_hex> [--arch x86_64|arm64|sbpf] [--offset N] [--len M]

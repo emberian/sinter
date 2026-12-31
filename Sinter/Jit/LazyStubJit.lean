@@ -3,6 +3,7 @@ import Sinter.Backend.DeclCache
 import Sinter.Core.RegionLower
 import Sinter.Cert.CheckNative
 import Sinter.Object.Elf64Exe
+import Std.Sync.Mutex
 
 /-! Demand compilation for a fixed set of procedure ordinals.
 
@@ -623,21 +624,24 @@ structure Publication (p : Program) where
   table : JitTable p
   bytes : ByteArray
 
-def publish (t : JitTable p) (i pc : Nat) (d : Destinations p := destinations p) : Option (Publication p) := do
-  guard (i < p.size && t.slots[i]?.join.isNone)
-  let u := t.resolve i
+private def finishPublication (u : JitTable p) (i pc : Nat) (d : Destinations p) :
+    Option (Publication p) := do
   let some e ← u.slots[i]? | none
   let sig ← p.abi.funcs[i]?
   guard (e.index == i && e.fn.arity == sig.arity && e.fn.retTy == sig.retTy)
   let bytes ← checkedLink d pc (← e.code)
   return ⟨u,bytes⟩
 
+def publish (t : JitTable p) (i pc : Nat) (d : Destinations p := destinations p) : Option (Publication p) := do
+  guard (i < p.size && t.slots[i]?.join.isNone)
+  finishPublication (t.resolve i) i pc d
+
 theorem publish_ok {d : Destinations p} {t : JitTable p} {i pc : Nat} {r : Publication p}
     (h : publish t i pc d = some r) :
     t.slots[i]?.join = none ∧ r.table = t.resolve i ∧
     r.table.slots[i]?.join = some (compile p i) ∧
     ((compile p i).code.bind (checkedLink d pc)) = some r.bytes := by
-  unfold publish at h
+  unfold publish finishPublication at h
   simp only [bind,Option.bind_eq_some_iff,pure] at h
   obtain ⟨_,check,slot,hit,rest⟩ := h
   have cond : i < p.size ∧ t.slots[i]?.join = none := by
@@ -764,6 +768,74 @@ private def receive (h : IO.FS.Handle) : IO (UInt64 × UInt64) := do
     if b.size == 16 then return (Slab.baReadU64LE b 0,Slab.baReadU64LE b 8)
   throw (IO.userError "malformed JIT response")
 
+private structure SavedStencil where
+  abi : SinterModule
+  fn : SinterFunc
+  code : Option Program.Stencil
+  valid : code = Program.stencil abi (Core.prepareNative fn)
+
+-- No body, ABI or relocation is accepted on the strength of a digest.
+private def sameABI (a b : SinterModule) : Bool :=
+  a.entryFunc == b.entryFunc && a.rodata == b.rodata && a.funcs.size == b.funcs.size &&
+    (List.range a.funcs.size).all fun i => Opt.Dce.exactFuncEq a.funcs[i]! b.funcs[i]!
+
+private theorem sameABI_eq {a b : SinterModule} (h : sameABI a b) : a = b := by
+  simp only [sameABI, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨entry,data⟩,size⟩,rows⟩ := h
+  have funcs : a.funcs = b.funcs := by
+    apply Array.ext size
+    intro i ha hb
+    have eq := Opt.Dce.exactFuncEq_eq (List.all_eq_true.mp rows i (List.mem_range.mpr ha))
+    simpa [getElem!_pos,ha,hb] using eq
+  cases a; cases b
+  simp_all
+
+private abbrev Stencils := Std.Mutex (Std.HashMap UInt64 SavedStencil)
+private initialize resident : IO.Ref (Option Stencils) ← IO.mkRef none
+
+/-- Enable once before the first client thread starts in the decision daemon. -/
+def enableSharing : IO Unit := do
+  resident.set (some (← Std.Mutex.new {}))
+
+private def compileCached (cache : Stencils) (p : Program) (i : Nat) :
+    IO {e : Entry p // e.index = i} := do
+  let fn := p.body i
+  let key := mixHash (hash fn.opsSlab) (hash (fn.name,p.size))
+  cache.atomically do
+    if let some row := (← get)[key]? then
+      if hf : Opt.Dce.exactFuncEq fn row.fn then
+        if ha : sameABI p.abi row.abi then
+          if (← IO.getEnv "LEAN_SINTER_TRACE").isSome then IO.eprintln "sinter: daemon stencil hit"
+          return ⟨⟨i,fn,row.code,rfl,by
+            unfold Program.emit
+            rw [Opt.Dce.exactFuncEq_eq hf,sameABI_eq ha]; exact row.valid⟩, rfl⟩
+    let code := p.emit fn
+    modify fun st =>
+      let st := if st.size >= 2048 then {} else st
+      st.insert key ⟨p.abi,fn,code,rfl⟩
+    return ⟨⟨i,fn,code,rfl,rfl⟩,rfl⟩
+
+private def publishEntry (t : JitTable p) (i pc : Nat) (d : Destinations p)
+    (e : Entry p) : Option (Publication p) := do
+  finishPublication (← t.install i e) i pc d
+
+private theorem publishEntry_eq {t : JitTable p} {i pc : Nat} {d : Destinations p}
+    {e : Entry p} (h : e.index = i) : publishEntry t i pc d e = publish t i pc d := by
+  have eq := e.canonical
+  rw [h] at eq
+  rw [eq]
+  by_cases hi : i < p.size
+  · cases hs : t.slots[i]?.join <;>
+      simp [publishEntry,publish,JitTable.install,JitTable.resolve,compile,hi,hs,guard] <;> rfl
+  · simp [publishEntry,publish,JitTable.install,compile,hi,guard]; rfl
+
+private def publishNative (t : JitTable p) (i pc : Nat) (d : Destinations p) :
+    IO {r // r = publish t i pc d} := do
+  let some cache ← resident.get | return ⟨publish t i pc d,rfl⟩
+  if i >= p.size then return ⟨publish t i pc d,rfl⟩
+  let e ← compileCached cache p i
+  return ⟨publishEntry t i pc d e.val,publishEntry_eq e.property⟩
+
 private structure Cursor (p : Program) where
   table : JitTable p
   nextPC : Nat := firstText
@@ -783,13 +855,13 @@ def Session.compiled (s : Session p) : IO (List Nat) := do
 private def Session.load (s : Session p) (i : Nat) (request : Option Nat) : IO Unit := do
   -- Consume the old cursor so that successful updates can reuse both
   -- backing arrays. A protocol error invalidates the suspended session.
-  let bytes? ← s.cursor.modifyGet fun state => Id.run do
-    let some c := state | return (none,none)
-    if request.any (· != c.nextPC) then return (none,none)
-    let some r := publish c.table i c.nextPC s.dest | return (none,none)
-    let next := c.nextPC + (r.bytes.size + 4095) / 4096 * 4096
-    return (some r.bytes,some ⟨r.table,next⟩)
-  let some bytes := bytes? | throw (IO.userError s!"refused lazy JIT publication at slot {i}")
+  let refused := IO.userError s!"refused lazy JIT publication at slot {i}"
+  let some c ← s.cursor.swap none | throw refused
+  if request.any (· != c.nextPC) then throw refused
+  let some r := (← publishNative c.table i c.nextPC s.dest).val | throw refused
+  let bytes := r.bytes
+  let next := c.nextPC + (bytes.size + 4095) / 4096 * 4096
+  s.cursor.set (some ⟨r.table,next⟩)
   -- Preloading supplies the command index as well as the publication index.
   let b := if request.isSome then CodeBuf.empty 16 else (CodeBuf.empty 24).pushU64LE i.toUInt64
   s.input.write (((b.pushU64LE i.toUInt64).pushU64LE bytes.size.toUInt64).put bytes).bytes
