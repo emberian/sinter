@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.ObservationFinite
-import Lean
+import Sinter.Elab.ObservationRecurrence
 
 /-! Synthesize a pure source observation from the behavior of its entire
 Boolean continuation. The layout generator can change freely. The kernel
@@ -120,58 +120,13 @@ private def plan (d : DefinitionVal) : MetaM (Expr × Expr) :=
     let proof := mkAppN (mkApp2 (mkConst cases [0]) motive p) certs
     return (value,← mkAppM ``funext #[← mkLambdaFVars #[p] proof])
 
-private def publish (d : DefinitionVal) (dst witness : Name) (value proof : Expr) : MetaM Unit := do
-  addAndCompile (.defnDecl {name := dst, levelParams := [], type := d.type, value, hints := .abbrev, safety := .safe})
-  let type ← mkEq (mkConst d.name) (mkConst dst)
-  addDecl (.thmDecl {name := witness, levelParams := [], type, value := proof})
-  for ax in ← collectAxioms witness do
-    unless ax == ``propext || ax == ``Quot.sound do
-      throwError "observation depends on {ax}"
-  Lean.Compiler.CSimp.add witness .global
-  logInfo m!"{d.name} → {dst} via {witness}"
+def strategy : ObservationSynthesis.Strategy :=
+  ⟨"_finite",fun _ d => d.type.getForallBody.isConstOf ``Bool,plan⟩
 
-elab "synthesize_observation " source:ident " as " target:ident : command => do
-  let src ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo source
-  let dst := (← getCurrNamespace) ++ target.getId
-  liftTermElabM do
-    let .defnInfo d ← getConstInfo src | throwError "expected a definition"
-    unless d.safety == .safe do throwError "expected a safe definition"
-    let (value,proof) ← plan d
-    publish d dst (dst.appendAfter "_correct") value proof
+elab "synthesize_observation " source:ident " as " target:ident : command =>
+  strategy.named source target
 
-/-- Walk the entry's definitions before erasure. Restrict discovery to
-    project code, leave existing csimp choices alone, and do not enter
-    freshly emitted implementations. The bound is on distinct declarations.
-    An unsupported shape is a miss. A certificate failure is an error. -/
-elab "synthesize_observations_for " entry:ident : command => do
-  let root ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo entry
-  let ns ← getCurrNamespace
-  liftTermElabM do
-    let env ← getEnv
-    let mut todo := #[root]
-    let mut seen : NameSet := {}
-    let mut cursor : Nat := 0
-    let mut tried : Nat := 0
-    let mut accepted : Nat := 0
-    let mut visits : Nat := 0
-    while cursor < todo.size && visits < 512 do
-      let n := todo[cursor]!
-      cursor := cursor + 1
-      if seen.contains n then continue
-      seen := seen.insert n
-      if let some i := env.getModuleIdxFor? n then
-        let base := env.header.moduleNames[i.toNat]!.getRoot
-        if [`Init,`Std,`Lean].contains base then continue
-      let some (.defnInfo d) := env.find? n | continue
-      visits := visits + 1
-      if ((Lean.Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
-      todo := todo ++ d.value.getUsedConstants
-      unless d.safety == .safe && d.type.getForallBody.isConstOf ``Bool do continue
-      tried := tried + 1
-      let some (value,proof) ← observing? (plan d) | continue
-      let dst := (if ns.isPrefixOf n then n else ns ++ n).appendAfter "_finite"
-      publish d dst (dst.appendAfter "_correct") value proof
-      accepted := accepted + 1
-    logInfo m!"{root} · {visits} definitions, {tried} Boolean definitions tried, {accepted} installed, truncated={decide (cursor < todo.size)}"
+elab "synthesize_observations_for " entry:ident : command =>
+  ObservationSynthesis.discoverWith (fun env names => [ObservationRecurrence.indexedStrategy env names, strategy]) entry
 
 end Sinter.Elab.ObservationFinite

@@ -1,0 +1,110 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Elab.ObservationFinite
+
+set_option autoImplicit false
+namespace LoopTest
+
+-- One terminal observation forces two further rounds of discovery.
+-- The producer returns both the current and previous count information.
+def advance (s : Nat × Nat × List Nat) (x : Nat) :=
+  (s.1 + s.2.1, s.2.1 + s.2.2.length, x :: s.2.2)
+
+def charge (seed : Nat) (xs : List Nat) :=
+  (xs.foldl advance (seed, 0, [])).1
+
+synthesize_recurrence charge as compressed
+example : charge = compressed := compressed_correct
+example (k : Nat) (xs : List Nat) : compressed k xs =
+    (xs.foldl (fun s _ => (s.1+s.2.1,s.2.1+s.2.2,s.2.2+1)) (k,0,0)).1 := rfl
+
+-- Equal current answers need not give equal future answers.
+#guard charge 0 [1,2] == 0 && charge 0 [1,2,3] == 1
+
+def right (xs : List Nat) :=
+  (xs.foldr (fun i acc => (3 * acc.1 + i, i :: acc.2)) (0, ([] : List Nat))).1
+synthesize_recurrence right as rightFast
+example (xs : List Nat) : rightFast xs = xs.reverse.foldl (fun a i => 3 * a + i) 0 := rfl
+#guard rightFast [2,4] == 14
+
+def iter (n : Nat) :=
+  (Nat.repeat (fun p : Nat × List Nat => (p.1+p.2.length, p.1 :: p.2)) n (0,[])).1
+synthesize_recurrence iter as iterFast
+example : iter = iterFast := iterFast_correct
+#guard iterFast 100 == 4950
+
+-- Two turns share one projected answer. The generated let is significant.
+def build (xs : List Nat) :=
+  (xs.foldl (fun acc i => (i+1) :: acc) ([] : List Nat)).reverse
+def read (xs : List Nat) : Nat :=
+  let values := build xs
+  values.foldl (fun a x => 10*a+x) 0 + values.foldl (fun a x => 3*a+x) 1
+
+def entry (n : Nat) := read (List.range n)
+synthesize_observations_for entry
+example : read = read_recurrence := read_recurrence_correct
+#guard read_recurrence [0,1,2] == 168
+#guard read_recurrence [2,1,0] != read_recurrence [0,1,2]
+
+run_cmd do
+  let some (.defnInfo d) := (← Lean.getEnv).find? ``read_recurrence | throwError "missing worker"
+  let .letE _ _ val body _ := d.value.bindingBody! | throwError "lost shared result"
+  unless val.isAppOf ``List.foldl && !(body.find? (·.isConstOf ``List.foldl)).isSome do
+    throwError "expected one fold before the client"
+
+-- Reject retaining an evolving state verbatim. The client can still
+-- call the original producer, including after entry-driven discovery.
+def collect (xs : List Nat) := xs.foldl (fun acc i => i :: acc) ([] : List Nat)
+synthesize_observations_for collect
+run_cmd do
+  unless ((Lean.Compiler.CSimp.ext.getState (← Lean.getEnv)).map.find? ``collect).isNone do
+    throwError "unexpected rule for identity observation"
+
+-- Register one local law for a new view. The compiler can derive a
+-- closed form without being told the iteration count or final result.
+def volume (xs : List Nat) : Nat := xs.length * 2
+@[sinter_observation] theorem volume_cons (i : Nat) (xs : List Nat) :
+    volume (i::xs) = volume xs + 2 := by simp [volume,Nat.add_mul]
+@[sinter_observation] theorem volume_nil : volume [] = 0 := rfl
+def workload (n : Nat) := volume (Nat.repeat (fun l => 9 :: l) n [])
+synthesize_recurrence workload as amount
+example (n : Nat) : amount n = 2*n := rfl
+
+-- Consumers behind a polymorphic producer can use a generated indexed fold.
+def indexed {α : Type} (i : Nat) (xs : List α) := (xs.zipIdx i).map Prod.swap
+def weighted (i : Nat) (xs : List Nat) :=
+  (indexed i xs).foldl (fun n p => n + p.1 * p.2) 0
+synthesize_observations_for weighted
+example : weighted = weighted_recurrence := weighted_recurrence_correct
+#guard weighted_recurrence 4 [3,1,7] == 59
+end LoopTest
+
+-- Call the public functions. The native differential selects the rules
+-- only via the proof-gated compiler simplification mechanism.
+def recurrenceEntry (n : Nat) := LoopTest.charge 11 (List.range n)
+def pairedEntry (n : Nat) := LoopTest.entry n
+
+-- Evaluating the projected recurrence eagerly on the untaken branch
+-- can overflow the stack. Keep the decision outside the generated loop.
+def guardedEntry (n : Nat) :=
+  if n % 2 == 1 then
+    (Nat.repeat (fun p : Nat × List Nat => ((p.1*3+1)%17,3::p.2)) n (7,[])).1
+  else 12
+synthesize_observations_for guardedEntry
+#guard guardedEntry_recurrence 100000 == 12
+example (n : Nat) : guardedEntry_recurrence n =
+    if n % 2 == 1 then Nat.repeatTR (fun p => (p*3+1)%17) n 7 else 12 := rfl
+
+def withShared (f : Nat → Nat) (n : Nat) :=
+  let v := f n
+  (Nat.repeat (fun p : Nat × List Nat => ((p.1*3+1)%17,3::p.2)) n (7,[])).1 + v*v
+synthesize_recurrence withShared as keepLet
+run_cmd do
+  let some (.defnInfo d) := (← Lean.getEnv).find? ``keepLet | throwError "missing worker"
+  unless d.value.bindingBody!.bindingBody!.isLet do throwError "lost caller share"
+
+def reversedEntry (n : Nat) :=
+  (List.range n).reverse.foldl (fun p x => (p*3+x)%17) 7
+synthesize_observations_for reversedEntry
+run_cmd do
+  unless ((Lean.Compiler.CSimp.ext.getState (← Lean.getEnv)).map.find? ``reversedEntry).isNone do
+    throwError "unexpected introduction of a right fold"

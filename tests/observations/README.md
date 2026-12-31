@@ -135,6 +135,82 @@ instances, invalid layouts, and repeated discovery. The native gate
 compares rule selection, executable contents and outputs with csimp
 disabled and enabled.
 
+## Derive a loop state from its clients
+
+```lean
+import Sinter.Elab.ObservationFinite
+
+def record (p : Nat × List Nat) (i : Nat) :=
+  (p.1 + p.2.length + i, i :: p.2)
+
+def charge (seed : Nat) (xs : List Nat) :=
+  (xs.foldl record (seed, [])).1
+
+synthesize_observations_for charge
+#print charge_recurrence
+#print axioms charge_recurrence_correct
+```
+
+The client asks for the total. Pulling that question through one turn
+introduces the length of the old history. Pulling length through the
+same turn asks only for the previous length. Discovery can stop, and
+the generated worker keeps a pair of numbers starting at `(seed, 0)`.
+It updates the pair to `(total + length + i, length + 1)`. No bound
+on the length of the input is needed for the proof.
+
+Use `synthesize_recurrence charge as fast` to request this strategy
+directly. Use `set_option trace.Sinter.observation true` to see misses
+during entry discovery. Both commands are opt-in. Native consumers must
+include the Core modules referenced by the witness. See the
+[paired native gate](../run_observations.sh) for the full input list.
+
+### How a discovery becomes reusable
+
+The [shared discovery code](../../Sinter/Elab/ObservationSynthesis.lean)
+takes a list of strategies, each with a candidate filter and a generator
+of a replacement expression and an equality proof. The first successful
+proposal is checked and installed. This source-level choice does not
+yet use profile feedback or the ANF cost frontier.
+
+* Add a reusable local equation with `@[sinter_observation]` when a new
+  view can cross an operation. [The volume example](../ObservationRecurrence.lean)
+  gives rules only for empty and nonempty lists. The compiler discovers
+  a closed expression for the repeated operation itself.
+* [Loop synthesis](../../Sinter/Elab/ObservationRecurrence.lean) collects
+  questions about fields, unary views, or whole folds over segments.
+  It adds new questions until all next values can be expressed from
+  the summary and current input. It tries at most 12 visible sites per
+  definition, one successful region, up to 16 coordinates. A summary
+  that requires the original state or a future input can be declined.
+  Discovery is syntactic and makes no minimality guarantee.
+* [The induction laws](../../Sinter/Core/ObservationRecurrence.lean)
+  check the initial state, one turn and the final reader. The same
+  obligation covers left and right list folds, counted iteration and
+  [array folds with arbitrary slice bounds](../../Sinter/Core/ObservationArray.lean).
+  [Conditional laws](../../Sinter/Core/ObservationBranch.lean) move
+  the question inside the selected arm and group fields with one guard.
+* If the state is already appropriate, the compiler can still transport
+  an input through map, filter or indexing. A small
+  [arithmetic generator](../../Sinter/Elab/ObservationAffine.lean)
+  factors weighted offsets of a symbolic base and proves the new
+  expression incrementally. The fallback shares repeated strict Nat
+  operations. Both are bounded.
+* [Preview and resume](../../Sinter/Core/ObservationResume.lean) are
+  separate semantic tools. [The checked example](../ObservationResume.lean)
+  distinguishes all three coordinates of a generated summary by
+  future requests. For reachable states a smaller checkpoint suffices,
+  with reconstruction only at resume. The compiler does not currently
+  discover these reachability invariants.
+
+The theorem concerns pure Lean values. A proof alone cannot prevent
+added work or stack use. Preserve enclosing lets and branch boundaries,
+share the final projected loop, and inspect the actual generated code.
+The native gate compares public calls with csimp enabled and disabled,
+including a large untaken branch. A newly introduced right fold can use
+linear stack. The input-only route declines that case. Counted residuals
+use tail recursion and projected right folds use a reversed left fold,
+which can cost temporary storage.
+
 ## Which contract to use
 
 [Observation.lean](../../Sinter/Core/Observation.lean) defines the common
