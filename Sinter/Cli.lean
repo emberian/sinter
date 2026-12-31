@@ -147,7 +147,13 @@ private structure CliOpts where
   trustedHeap : Bool := false
   sandboxHeap : Bool := false
   autoEntries : Bool := false
-  fuel       : Nat := 512
+  fuelOverride : Option Nat := none
+
+-- Use the installer budget for executable builds from a release manifest.
+-- Deep application cones otherwise exhaust erasure and trigger Lake's C fallback.
+private def CliOpts.fuel (opts : CliOpts) : Nat :=
+  opts.fuelOverride.getD (if opts.mode == "compile-olean" && opts.exe &&
+    opts.catalog.libList.isSome then 2048 else 512)
 
 /-- Preserve module-local ordinals across linking, pruning and function
 folding. The small cursor keeps its input order, the lazy catalog carries
@@ -292,7 +298,7 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     | _ => .error "--jobs requires a positive integer"
   | "--fuel" :: fStr :: rest, opts =>
     match fStr.toNat? with
-    | some n => parseArgs rest { opts with fuel := n }
+    | some n => parseArgs rest { opts with fuelOverride := some n }
     | none   => .error s!"invalid --fuel value: {fStr}"
   | "--machkenv" :: path :: rest, opts =>
     parseArgs rest { opts with mode := "compile-machkenv", inputs := path :: opts.inputs }
