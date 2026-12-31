@@ -169,9 +169,9 @@ def Call.placed (b : Images) (c : Call) :=
 
 /-- All intermediate answers, including the final physical word, must
 denote the reply to this call. Neither backend gets to pick its own heap. -/
-def Delivered (p rc : AnfModule) (b : Images) (c : Call) (r : Run) :=
+def DeliveredWith (R : ReplyRelation) (p rc : AnfModule) (b : Images) (c : Call) (r : Run) :=
   r.args = c.words ∧ r.initial = c.world ∧
-  (∃ v rv h, Represents p.funcs c.event.reply v ∧
+  (∃ v rv h, R p.funcs c.event.reply v ∧
     (∃ k, evalPureModule k p c.values = some v) ∧ Owned rc c.values v rv h ∧
     ClosedRcInv h {owned := [(0,rv)]} ∧ r.decoded rv h) ∧
   r.safe (linked rc) ∧
@@ -180,6 +180,8 @@ def Delivered (p rc : AnfModule) (b : Images) (c : Call) (r : Run) :=
   evalModule r.fuel (optimized rc) c.words c.world.views = some o ∧
   XExecution Elf64Exe.base b.elf b.xCode b.xCfg.entry c.words c.world.views o ∧
   AExecution NativePorts.Darwin.base b.mach b.aCode b.aCfg.entry c.words c.world.views o
+
+abbrev Delivered := DeliveredWith Represents
 
 /-- Ordered trace refinement. Retains duplicate calls and the exact
 number of replies, even when two calls share all arguments. -/
@@ -236,33 +238,35 @@ theorem Source.compiled {src : Source} {env : KEnv} {entry : KName} {p rc : AnfM
 
 /-- The observable part of a delivery through optimized SSA, independent
 of the two machine simulations. -/
-structure Executed (p rc : AnfModule) (c : Call) (r : Run) : Prop where
+structure ExecutedWith (R : ReplyRelation) (p rc : AnfModule) (c : Call) (r : Run) : Prop where
   args : r.args = c.words
   world : r.initial = c.world
-  reply : ∃ v rv h, Represents p.funcs c.event.reply v ∧
+  reply : ∃ v rv h, R p.funcs c.event.reply v ∧
     (∃ k, evalPureModule k p c.values = some v) ∧ Owned rc c.values v rv h ∧
     ClosedRcInv h {owned := [(0,rv)]} ∧ r.decoded rv h
   safe : r.safe (linked rc)
   before : r.exec (linked rc)
   after : r.exec (optimized rc)
 
-theorem Executed.of_safe {p rc : AnfModule} {c : Call} {r : Run} {v rv h k}
-    (rep : Represents p.funcs c.event.reply v)
+abbrev Executed := ExecutedWith Represents
+
+theorem Executed.of_safe {R : ReplyRelation} {p rc : AnfModule} {c : Call} {r : Run} {v rv h k}
+    (rep : R p.funcs c.event.reply v)
     (run : evalPureModule k p c.values = some v)
     (owned : Owned rc c.values v rv h)
     (args : r.args = c.words) (world : r.initial = c.world)
     (safe : r.safe (linked rc)) (decoded : r.decoded rv h) :
-    Executed p rc c r := by
+    ExecutedWith R p rc c r := by
   have raw := Run.exec_of_safe safe
   exact ⟨args,world,⟨v,rv,h,rep,⟨k,run⟩,owned,owned.exactCounts.ownership,decoded⟩,safe,raw,
     (middle_equivalence Runtime.runtimeFuncs.size (linked rc) _ _ _).1 _ raw⟩
 
-theorem Executed.deliver {p rc : AnfModule} {b : Images} {fmt : ElfFormat} {c : Call} {r : Run}
-    (run : Executed p rc c r) (built : Built (optimized rc) b fmt)
+theorem Executed.deliver {R : ReplyRelation} {p rc : AnfModule} {b : Images} {fmt : ElfFormat} {c : Call} {r : Run}
+    (run : ExecutedWith R p rc c r) (built : Built (optimized rc) b fmt)
     (wf : checkModuleWf (optimized rc) = true)
     (isolated : LogicalRelation.Isolated c.world.views) (placed : c.placed b)
     (x86 : X64UniversalIsaSound) (arm : Arm64UniversalIsaSound) :
-    Delivered p rc b c r := by
+    DeliveredWith R p rc b c r := by
   obtain ⟨args,world,reply,safe,raw,after⟩ := run
   unfold Run.exec at raw after
   rw [args,world] at raw after
@@ -274,27 +278,27 @@ theorem Executed.deliver {p rc : AnfModule} {b : Images} {fmt : ElfFormat} {c : 
     by rw [built.aEntry]; exact ⟨sa,ea⟩⟩
 
 /-- The backends cannot select new heaps, budgets or replies. -/
-theorem Replay.deliver {p rc : AnfModule} {b : Images} {fmt : ElfFormat}
+theorem Replay.deliver {R : ReplyRelation} {p rc : AnfModule} {b : Images} {fmt : ElfFormat}
     {calls : List Call} {runs : List Run}
-    (trace : Replay (Executed p rc) calls runs) (built : Built (optimized rc) b fmt)
+    (trace : Replay (ExecutedWith R p rc) calls runs) (built : Built (optimized rc) b fmt)
     (wf : checkModuleWf (optimized rc) = true)
     (isolated : ∀ c ∈ calls, LogicalRelation.Isolated c.world.views)
     (placed : ∀ c ∈ calls, c.placed b)
     (x86 : X64UniversalIsaSound) (arm : Arm64UniversalIsaSound) :
-    Replay (Delivered p rc b) calls runs := by
+    Replay (DeliveredWith R p rc b) calls runs := by
   induction trace with
   | nil => exact .nil
   | cons h _ ih =>
-    exact .cons (h.deliver built wf (isolated _ (.head _)) (placed _ (.head _)) x86 arm)
+    exact .cons (Executed.deliver h built wf (isolated _ (.head _)) (placed _ (.head _)) x86 arm)
       (ih (fun c hc => isolated c (.tail _ hc)) (fun c hc => placed c (.tail _ hc)))
 
-theorem Erasure.Realized.execute {env entry p rc}
-    (source : Erasure.Realized env entry p rc)
+theorem Erasure.Realized.execute {R : ReplyRelation} {env entry p rc}
+    (source : Erasure.EventsWith R env entry p rc)
     (rcSafe : PerceusRcHeapSound) (lower : AnfToSsaLoweringSound)
     (heap : AllocatorRuntimeHeapSound) (abi : ScalarABI p) (capacity : TableFits rc)
     (calls : List Call) (valid : ∀ c ∈ calls, c.valid env entry p)
     (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values) :
-    checkModuleWf (optimized rc) = true ∧ ∃ runs, Replay (Executed p rc) calls runs := by
+    checkModuleWf (optimized rc) = true ∧ ∃ runs, Replay (ExecutedWith R p rc) calls runs := by
   obtain ⟨scope,rfl,erase⟩ := source
   have wf : PureWf p := ⟨scope,abi⟩
   obtain ⟨check,simulate⟩ := lowering_and_heap_iff.mp ⟨lower,heap⟩
@@ -323,7 +327,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
     (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values)
     (placed : ∀ c ∈ calls, c.placed b) :
     Installation (optimized rc) b fmt ∧
-      ∃ runs, Replay (Delivered p rc b) calls runs := by
+      ∃ runs, Replay (DeliveredWith Returned p rc b) calls runs := by
   have entryProof := front.erase cone (Source.compiled read compile)
   obtain ⟨wf,runs,trace⟩ := Erasure.Realized.execute entryProof rcSafe lower heap abi capacity
     calls valid ranges
