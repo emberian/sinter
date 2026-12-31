@@ -117,20 +117,20 @@ In an earlier size comparison (IP51), stripped binaries were smaller on all 46 w
 
 ### End-to-end Lake builds
 
-These medians compare stock Lean v4.37.1 with [Sinter](https://github.com/emberian/sinter/commit/31d40e2) and the [Lean fork](https://github.com/emberian/lean4-sinter/commit/30455a7) installed together. The compiler server initializes on the first compile request, and Lake checks for job completion between progress updates. Unchanged builds were about **1.8× faster**. All three source edits took longer.
+These medians compare stock Lean v4.37.1 with [Sinter](https://github.com/emberian/sinter/commit/9ece541) and the [Lean fork](https://github.com/emberian/lean4-sinter/commit/f2451fd) installed together. The first compiler job can run while the server preloads imports. Later jobs can reuse the validated import graph. Sinter indexes declarations once per demand walk. Across these three projects, **clean builds took 7–16% less time and edits took 9–11% less time**. Unchanged builds were about **1.8× faster**.
 
 | Zoo slice | Clean (ms) | Up to date (ms) | Main edit (ms) |
 |---|---:|---:|---:|
-| lasm | 844 → 878 | 145 → 81 | 543 → 560 |
-| mojo-grimoire | 843 → 914 | 142 → 80 | 542 → 560 |
-| theseus | 1,344 → 1,303 | 144 → 80 | 545 → 643 |
+| lasm | 844 → 782 | 143 → 80 | 544 → 485 |
+| mojo-grimoire | 944 → 794 | 144 → 80 | 543 → 494 |
+| theseus | 1,344 → 1,196 | 144 → 79 | 643 → 576 |
 
-The [Lake benchmark](tests/bench_lake.py) runs three alternating pairs with four Lean threads. Each fresh project gets a clean build, three unchanged builds and an edit that adds one to the printed result. All three slices selected whole-program compilation. The benchmark compares module files byte for byte and runs each executable on three inputs, checking that the edit takes effect. Timings include Lake startup and exclude output comparisons. The small samples on a shared host make these estimates sensitive to scheduling.
+The [Lake benchmark](tests/bench_lake.py) ran five alternating pairs with four Lean threads. Each fresh project gets a clean build, three unchanged builds and an edit that adds one to the printed result. All three slices selected whole-program compilation. The benchmark compares module files byte for byte and runs each executable on three inputs, checking that the edit takes effect. Timings include Lake startup and exclude output comparisons. The small samples on a shared host make these estimates sensitive to scheduling.
 
 Use the same source directories as the Zoo harness and pass the two installed toolchain roots.
 
 ```sh
-python3 tests/bench_lake.py --sources "$ZOO" --stock "$STOCK" --sinter "$SINTER"
+python3 tests/bench_lake.py --pairs 5 --sources "$ZOO" --stock "$STOCK" --sinter "$SINTER"
 ```
 
 ### Cold con-leche builds
@@ -173,6 +173,8 @@ In the [IP82 fixture](tests/run_module_objects.sh), a resident eight-module rebu
 The [Lake module facet](https://github.com/emberian/lean4-sinter/commit/deba14bfcadd2dd572e53c1b631709ad61496f79) caches `.sinter.o` files. Request one with `lake +sinter build +Name:sinter.o`. Lake falls back to whole-program compilation if the interfaces lack required definitions. In [IP96](IP96_REPORT.md), a fresh CLI rebuild of a small caller of a precompiled con-leche bundle took 7.85 s versus 21.26 s for the whole program. Editing the bundle root reversed the result, at 52.08 s versus 23.22 s. These timings start from compiled Lean modules.
 
 A [subsequent linker change](https://github.com/emberian/sinter/commit/31d40e2403ac63be3cb21d4bd65562372e1e5a6d) parallelizes instruction replay and reuses decoded slots after relocation checks. For the same con-leche caller workload, median **link time alone** fell from 7.84 s to 5.61 s in fresh processes and from 8.04 s to 5.65 s in resident workers. Each mode used three pairs. The linked bytes matched in every pair.
+
+[Resident linking](Sinter/Object/ThinLink.lean) now reuses validated placements and instruction checks when their inputs match. On the same provider, alternating two caller edits in one worker cut the median warm link from **5,698 ms to 141 ms** (32 warm edits on the new worker). Including caller compilation took 145 ms. The first link took 5.14 s, and an edit that moved entry addresses took 2.94 s. Fresh Lake processes do not retain this state. The worker keeps one successful snapshot, with a 64 MiB limit on serialized inputs. Its resident memory settled near 484 MiB. Lean proves that `linkUsing` agrees with `linkMods` on successes and refusals.
 
 IP96 also found that GNU `strip --strip-all` moved the text address on older debug executables. The current [ELF writer](Sinter/Object/Elf64Exe.lean) reserves the program headers ahead of the text. The [unwind regression](tests/DwarfUnwind.lean) checks that stripping preserves the entry point and executable code. The [layout theorem](Sinter/Assurance/ElfDebug.lean) covers the compiler’s final debug file before external tools modify it.
 
@@ -274,6 +276,7 @@ lake build Sinter sinter-check-env
 The [environment auditor](Sinter/EnvAudit.lean) checks built modules for proof dependencies outside `propext`, `Classical.choice` and `Quot.sound`, foreign bindings and implementation overrides. IP88’s full library audit covered **107,491 declarations, including 49,725 theorems, across 489 modules with zero P0 findings**. These counts describe that build. IP66 also recorded a build above the 3.0 GB memory target and could not identify the peak child.
 
 - **What replay checks.** Native compilation replays certificates against emitted bytes by default. `--verify` requires replay and `--fast` skips it. A cached procedure still needs ABI checks and final replay after relocation. The [assurance ledger](Sinter/Assurance/AssuranceLedger.lean) records discharged results including `MiddleEndRegionSound` and `ContainerLoaderSound`. The [whole-system theorem](Sinter/Assurance/WholeSystemSpec.lean) still depends on [stage obligations](Sinter/Assurance/StageObligations.lean) for erasure, ownership, lowering, allocation and both native ISAs. IP81 documents frontend and placement counterexamples. IP91 repaired the two frontend examples. The general erasure proof remains open.
+- **Source to both machines.** [Project.dual](Sinter/Assurance/GraphReplay.lean) proves ordered delivery for compiled projections with a single live argument, including erased binders, subject to graph checks and valid call placement. The [identity installation](Sinter/Assurance/GraphIdentity.lean) supplies a binary input, formatted heap and both placements. For every successful installation and every list of naturals below 2^62, the proof tracks the exact incoming word and unchanged arena bytes through optimized SSA and the x86-64 and Arm64 execution models. The [regression](tests/SourceReplay.lean) builds the files, runs both models and rejects altered code and an incorrect graph entry.
 - **What can run.** `--allow-partial` permits operational definitions for executables. Certificate replay does not prove termination. Logical reflection uses a separate purity check. Standalone native code assumes trusted Lean inputs and a valid private heap. The OS, external libraries and host ABI remain operational dependencies.
 - **What the kernel trusts.** The fork checks the worker’s executable-relative path and authenticates daemon peers. An invalid endpoint can fall back to a private worker. A refusal or malformed answer leaves reduction to Lean. Successful answers are used directly (IP54, IP63). For independent replay, use `lake +leanprover/lean4:v4.37.1 env leanchecker --fresh MyProject.Root` with the same compiled imports.
 
