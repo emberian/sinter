@@ -423,6 +423,11 @@ set_option maxRecDepth 131072 in
 theorem vatModule_wf :
     (checkModuleWf vatModule && checkObserveBounded tickFunc 64) = true := by
   rw [checkModuleWf, ← WfFast.check_eq]
+  -- The frame procedure has large blocks but a small graph. Reduce the
+  -- equivalent list solver in the kernel and keep sparse native replay.
+  delta WfFast.check WfFast.checkSlices Liveness.valid Liveness.inputs
+  rw [show Liveness.solveLive = Liveness.solveList from
+    funext fun blocks => funext fun fuel => funext fun ins => Liveness.solveLive_eq blocks fuel ins]
   decide +kernel
 
 open Sinter.Ir.Slab in
