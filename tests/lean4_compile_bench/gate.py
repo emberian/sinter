@@ -136,6 +136,10 @@ def run(name):
                     'printf "%s\\n" "${TEST_ARGS[@]}"', "bench", init]).decode().splitlines()
     if name == "const_fold":
         os.environ["LEAN_STACK_SIZE_KB"] = "4194304"
+        # mkExpr 0 1 is Val 1. Both evaluations return one, even when
+        # the entire pair can be interned without advancing the heap.
+        if command([out / "host", lib, name, "0"]) != b"1 1\n":
+            raise RuntimeError("incorrect zero-depth constant fold")
     expected = root / (name+".lean.out.expected")
     oracle = out / (name+(".large" if large else ".test")+".stdout")
     if not mac:

@@ -22,6 +22,16 @@ static word *object(word p) {
     CHECK(!(p % 8) && p >= 128 && p < heap[0]);
     return heap + p/8;
 }
+// A closed result can occupy a static row before the first dynamic
+// allocation. Check staticOffset, closedCapacity and the exact
+// header of an immutable, two-field scanned product.
+static word *pair_result(word p) {
+    if (p < heap[0]) return object(p);
+    const word base = 16384, stride = 72, count = 113;
+    CHECK(p >= base && p < base + count*stride && (p-base) % stride == 0);
+    CHECK(p + stride <= arenas[0].size && heap[p/8] == ((word)2 << 48));
+    return heap + p/8;
+}
 static word rc(word p) { return (uint32_t)*object(p); }
 static void *sym(const char *s) {
     void *p = dlsym(image,s);
@@ -320,7 +330,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(k,"const_fold") || !strcmp(k,"rbmap_checkpoint")) {
         word p = argc==5 ? ((Two)sym("bench"))(a,tag(n),tag(strtoull(argv[4],NULL,10)))
                          : ((One)sym("bench"))(a,tag(n));
-        printf("%" PRIu64 " %" PRIu64 "\n",scalar(object(p)[1]),scalar(object(p)[2]));
+        word *pair = pair_result(p);
+        printf("%" PRIu64 " %" PRIu64 "\n",scalar(pair[1]),scalar(pair[2]));
         release(p);
     } else {
         word v = scalar(((One)sym("bench"))(a,tag(n)));
