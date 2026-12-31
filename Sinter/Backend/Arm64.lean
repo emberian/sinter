@@ -1347,6 +1347,43 @@ private def heapPair (plan : AllocPlan) (store : Bool) (i a b : VReg) (d : UInt3
   return Encoding.word (encAddReg true x13 heapBase (physGprOf base)) ++
     Encoding.word (op 2 (physGprOf x) (physGprOf y) x13 d.toNat)
 
+def shiftedWord (sub : Bool) (dst x y : AReg) (k : UInt32) :=
+  (if sub then encSubReg true dst x y else encAddReg true dst x y) ||| (k <<< 10)
+
+def multiplyWord (sub : Bool) (dst a b c : AReg) : UInt32 :=
+  (if sub then 0x9B008000 else 0x9B000000 : UInt32) ||| (rField c <<< 16) |||
+    (rField a <<< 10) ||| (rField b <<< 5) ||| rField dst
+
+private def fuse (plan : AllocPlan) (info : BranchInfo) : Core.Isle.Fusion → Option Encoding
+  | .shift op a b _ d k none =>
+    let (lhs,x) := gprInput plan a x13
+    let (rhs,y) := gprInput plan b x14
+    let (dst,wb) := gprOutput plan d
+    some (lhs ++ rhs ++ Encoding.word (shiftedWord (op == .sub) dst x y k) ++ wb)
+  | .mac op a b c _ d =>
+    let (acc,x) := gprInput plan a x13
+    let (lhs,y) := gprInput plan b x14
+    let (rhs,z) := gprInput plan c x15
+    let (dst,wb) := gprOutput plan d
+    some (acc ++ lhs ++ rhs ++ Encoding.word (multiplyWord (op == .sub) dst x y z) ++ wb)
+  | .extract a _ d k w =>
+    let (pre,x) := gprInput plan a x13
+    let (dst,wb) := gprOutput plan d
+    some (pre ++ Encoding.word ((0xD3400000 : UInt32) ||| (k <<< 16) ||| ((k+w-1) <<< 10) |||
+      (rField x <<< 5) ||| rField dst) ++ wb)
+  | .test a mask _ _ d cc => do
+    let (pre,x) := gprInput plan a x13
+    let tst ← match mask with
+      | .reg b =>
+        let (rhs,y) := gprInput plan b x14
+        some (rhs ++ Encoding.word (encAndReg true xsp x y ||| 0x60000000))
+      | .imm n => (Core.Isle.Fusion.lowWidth n).map fun (w : UInt32) =>
+        Encoding.word ((0xF240001F : UInt32) ||| ((w-1) <<< 10) ||| (rField x <<< 5))
+    if let .flags .. := info.atReg d then return pre ++ tst
+    let (dst,wb) := gprOutput plan d
+    return pre ++ tst ++ encCset64 dst cc ++ wb
+  | _ => none
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1364,6 +1401,10 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
     let setup := if delayed then delayedSetup else Encoding.nil
+    match windowOp info.aWindows sl with
+    | .skip => return setup
+    | .emit f => return setup ++ (← fuse plan info f)
+    | .keep => pure ()
     let bytes ← match sl with
     | .sliceLoad .w64 _ d 0 i _ off =>
       match info.atReg d with

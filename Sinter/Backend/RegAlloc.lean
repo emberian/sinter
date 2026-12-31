@@ -5,7 +5,7 @@ import Sinter.Opt.SsaMin
 import Sinter.Backend.CodeBuf
 import Sinter.Ir.WfFast
 import Sinter.Ir.Sem
-import Sinter.Core.IsleRules
+import Sinter.Core.IsleFusion
 
 /-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
 Tokens and shape guards erase. Copy preferences never merge interfering
@@ -574,7 +574,23 @@ inductive BranchValue where
   | result
   deriving Inhabited, DecidableEq
 
+inductive WindowOp where
+  | keep
+  | skip
+  | emit (f : Core.Isle.Fusion)
+  deriving Inhabited
+
+abbrev Windows := Array WindowOp
+
+def windowOp (ws : Windows) (s : SinterSlot) : WindowOp :=
+  match s with
+  | .alu _ d .. | .aluImm _ d .. | .cmp _ _ d .. | .const64 _ d .. =>
+    ws[d.toNat]?.getD .keep
+  | _ => .keep
+
 structure BranchInfo where
+  xWindows : Windows := #[]
+  aWindows : Windows := #[]
   values : Array BranchValue := #[]
   delayed : Option VReg := none
   -- Removed singleton trap blocks map to the last bounds failure.
@@ -703,6 +719,43 @@ private def pairWord? (p : AllocPlan) (a b : SinterSlot) : Option (VReg × VReg 
   let .physGpr _ := p.locOf y | none
   return (first,second,other)
 
+/-- Reserve disjoint windows, longest first. Restrict substitution to
+    unique definitions and require a single use of every interior value.
+    Earlier memory, tag, return and conditional plans take precedence. -/
+private def windows (arch : Core.Isle.Arch) (blocks : Array (List SinterSlot))
+    (vs : Array BranchValue) (defs : Array Nat) (once : VReg → Bool) : Windows := Id.run do
+  let mut ws := Array.replicate vs.size WindowOp.keep
+  for block in blocks do
+    let mut rest := block
+    for first in block do
+      rest := rest.tail
+      match first with
+      | .aluImm .shl64 .. | .aluImm .lshr64 .. | .aluImm .and64 ..
+      | .alu .and64 .. | .alu .mul64 .. | .alu .add64 .. | .const64 .. => pure ()
+      | _ => continue
+      let second :: tail := rest | continue
+      let pair := [first,second]
+      let longer := match tail with
+        | third :: _ => (Core.Isle.Fusion.rule arch).apply? [first,second,third]
+        | [] => none
+      let some f := longer.orElse fun _ => (Core.Isle.Fusion.rule arch).apply? pair | continue
+      let d :: temps := (f.slots.flatMap slotDefs).reverse | continue
+      let free := fun (r : VReg) => defs[r.toNat]? == some 1 &&
+        match ws[r.toNat]? with | some .keep => true | _ => false
+      if !free d || !temps.all (fun r => once r && free r) then continue
+      let ordinary := fun (r : VReg) => vs[r.toNat]? == some .ordinary
+      match f with
+      | .test _ _ t z _ cc =>
+        if !ordinary t || vs[z.toNat]? != some .omit ||
+            !(vs[d.toNat]? == some (.immediate 0) || vs[d.toNat]? == some (.flags cc (some 0)))
+          then continue
+      | .compare _ _ _ t _ _ cc =>
+        if !ordinary t || !(ordinary d || vs[d.toNat]? == some (.flags cc none)) then continue
+      | _ => if !ordinary d || !temps.all ordinary then continue
+      for r in temps do ws := ws.set! r.toNat .skip
+      ws := ws.set! d.toNat (.emit f)
+  return ws
+
 /-- A fused definition must immediately precede its sole consumer in the
     same block. Count *all* uses, including edge arguments and dominated
     blocks. An adjacent one-use constant can become a compare immediate. -/
@@ -710,8 +763,13 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
     (privatePlan : Option (Bool × AllocPlan) := none) : BranchInfo := Id.run do
   if fn.blocks.size == 1 && privatePlan.isNone then return {}
   let mut uses := Array.replicate fn.numRegs.toNat (0 : Nat)
+  let mut defs := Array.replicate fn.numRegs.toNat (0 : Nat)
+  for b in fn.blocks do
+    for r in (fn.getArgs b.paramsOff b.paramsCnt).getD [] do
+      defs := defs.modify r.toNat (· + 1)
   for block in blocks.toList do
     for sl in block do
+      for r in slotDefs sl do defs := defs.modify r.toNat (· + 1)
       for r in slotUses fn sl do
         uses := uses.modify r.toNat (· + 1)
   let once := fun (r : VReg) => uses[r.toNat]? == some 1
@@ -730,7 +788,7 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
           vs := vs.set! d.toNat (.fpLoad out)
           vs := vs.set! out.toNat .fpLoaded
       | some (.const64 _ r n), .cmp _ _ d _ b =>
-        if b == r && once r && n < 4096 then
+        if b == r && once r && Core.Isle.cmpImm .arm64 false n then
           vs := vs.set! d.toNat (.immediate n)
           vs := vs.set! r.toNat .omit
       | some (.aluImm .and64 d _ 1), .select .i64 r c _ _
@@ -756,7 +814,11 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
         let imm := match vs[d.toNat]! with
           | .immediate n => some n
           | _ => none
-        if privatePlan.any Prod.fst && imm == some 0 && (cc == .eq || cc == .ne) then
+        let test := match rest with
+          | .const64 .i64 _ 0 :: mask :: _ =>
+            !small && once lhs && (Core.Isle.Fusion.mask? mask).any (·.1 == lhs)
+          | _ => false
+        if privatePlan.any Prod.fst && !test && imm == some 0 && (cc == .eq || cc == .ne) then
           vs := vs.set! c.toNat (.zeroBranch lhs small (cc == .eq))
         else vs := vs.set! c.toNat (.flags cc imm)
     | .alu .or64 d a b =>
@@ -816,7 +878,10 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
                 vs := vs.set! addr.toNat (.scaled x y)
         before := prev
         prev := some sl
-  let info : BranchInfo := { values := vs, pads }
+  let info : BranchInfo := {
+    values := vs, pads
+    xWindows := if privatePlan.any Prod.fst then #[] else windows .x64 blocks vs defs once
+    aWindows := if privatePlan.any (!·.1) then #[] else windows .arm64 blocks vs defs once }
   if canDelay then
     if let some (r, start) := earlyReturn? fn blocks info then
       return { info with values := vs.set! r.toNat .result, delayed := some start }

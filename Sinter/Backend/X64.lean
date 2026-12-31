@@ -1325,6 +1325,44 @@ def scaledHeapWord (plan : AllocPlan) (store : Bool) (base index data : VReg) (o
     Encoding.four (rex true (r ≥ 8) (i ≥ 8) false) (if store then 0x89 else 0x8b)
       (modrm 1 r 4) (sib 3 i rax) ++ Encoding.one off.toUInt8 ++ post
 
+/-- R12 is a valid index with REX.X. A base with low bits 101
+    requires an explicit displacement even when the addend is zero. -/
+def scaledLea (dst base index : PReg) (k : UInt32) (n : UInt32) : Encoding :=
+  let disp := (Int32.ofBitVec n.toBitVec).toInt
+  let mode : UInt8 := if n == 0 && base &&& 7 != 5 then 0 else if fitsDisp8 disp then 1 else 2
+  Encoding.four (rex true (dst ≥ 8) (index ≥ 8) (base ≥ 8)) 0x8D
+    (modrm mode dst 4) (sib k.toUInt8 index base) ++
+    if mode == 0 then Encoding.nil else if mode == 1 then Encoding.one (disp8Byte disp)
+    else disp32Bytes disp
+
+private def fuse (plan : AllocPlan) (info : BranchInfo) (f : Core.Isle.Fusion) : Option Encoding :=
+  let lea := fun a b d k n =>
+    let (lhs,x) := gprInput plan a rax
+    let (rhs,y) := gprInput plan b rdx
+    let (dst,wb) := gprOutput plan d
+    some (lhs ++ rhs ++ scaledLea dst x y k n ++ wb)
+  let finish := fun d cc bytes =>
+    if let .flags .. := info.atReg d then some bytes else
+    let (dst,wb) := gprOutput plan d
+    some (bytes ++ encSetccInto dst (x64CondCode cc) ++ wb)
+  match f with
+  | .shift .sub .. => none
+  | .shift _ a b _ d k none => lea a b d k 0
+  | .shift _ a b _ _ k (some (r,n)) => lea a b r k n
+  | .offset a b _ d n => lea a b d 0 n
+  | .test a mask _ _ d cc =>
+    let (pre,x) := gprInput plan a rax
+    let test := match mask with
+      | .reg b =>
+        let (rhs,y) := gprInput plan b rdx
+        rhs ++ encBinRr true 0x85 x y
+      | .imm n => Encoding.three (rex true false false (x ≥ 8)) 0xf7 (modrm 3 0 x) ++ u32LE n
+    finish d cc (pre ++ test)
+  | .compare n _ a _ d small cc =>
+    let (pre,x) := gprInput plan a rax
+    finish d cc (pre ++ encGrp1Imm (!small) 7 x (Int32.ofBitVec n.toUInt32.toBitVec).toInt)
+  | _ => none
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1342,6 +1380,10 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
     let setup := if delayed then delayedSetup else Encoding.nil
+    match windowOp info.xWindows sl with
+    | .skip => return setup
+    | .emit f => return setup ++ (← fuse plan info f)
+    | .keep => pure ()
     let bytes ← match sl with
     | .const64 _ d n =>
       match info.atReg d with
