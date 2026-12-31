@@ -67,37 +67,34 @@ theorem invoke_observedForward {m : SinterModule} {args vs hi fuel fn target out
     (ev : invoke (fuel+2) m args vs hi snaps = some out) :
     args.length = 1 ∧ ∃ hi' sn', invoke fuel {m with entryFunc := target} args vs hi' sn' = some out := by
   obtain ⟨x,next,off,tok,rfl,hb,slot,formals,step⟩ := observed_step row check ev
-  obtain ⟨hf,atFn⟩ := Array.getElem?_eq_some_iff.mp row
-  refine ⟨rfl,?_⟩
-  clear ev
-  let st : ExecState := ⟨m.entryFunc,0,1,#[x,0],hi,[],vs,next⟩
-  have ev : runSteps (fuel+1) m st = some out := step
-  rw [runSteps] at ev
-  unfold stepState stepWith at ev
-  simp only [st,dite_eq_left hf,atFn,show (0 : UInt16).toNat = 0 from rfl,dite_eq_left hb,
-    show (1 : UInt32).toNat = 1 from rfl,slot,formals] at ev
-  have hc : target.toNat < m.funcs.size := by
-    apply Classical.byContradiction; intro hn
-    rw [dite_eq_right hn] at ev; contradiction
-  rw [dite_eq_left hc] at ev
-  have hcb : 0 < m.funcs[target.toNat].blocks.size := by
-    apply Classical.byContradiction; intro hn
-    rw [dite_eq_right hn] at ev; contradiction
-  rw [dite_eq_left hcb] at ev
-  cases formal : m.funcs[target.toNat].getArgs m.funcs[target.toNat].blocks[0].paramsOff
-      m.funcs[target.toNat].blocks[0].paramsCnt with
-  | none => rw [formal] at ev; contradiction
-  | some ys =>
-    rw [formal] at ev
-    change (entryFormals m.funcs[target.toNat]!).length = 1 at arityTarget
-    rw [getElem!_pos m.funcs _ hc,entryFormals,ite_eq_left hcb,
-      getElem!_pos m.funcs[target.toNat].blocks 0 hcb,formal] at arityTarget
-    change ys.length = 1 at arityTarget
-    refine ⟨bindParamsHi m.funcs[target.toNat].numRegs.toNat
-      (Array.replicate m.funcs[target.toNat].numRegs.toNat 0) ys ([0].map (rdReg hi)),next,?_⟩
-    simp only [invoke,dite_eq_left hc,dite_eq_left hcb,formal,arityTarget,List.length_singleton,
-      beq_self_eq_true,↓reduceIte]
-    rw [← reroot]
-    exact ev
+  obtain ⟨hi',run⟩ := invoke_tail (pc := 1) row hb slot formals arityTarget step
+  exact ⟨rfl,hi',next,run⟩
+
+def relayTarget (fn : SinterFunc) := Cfg.forward fn <|> Cfg.observedForward fn
+
+theorem invoke_relay {m : SinterModule} {args vs hi fuel fn target out snaps}
+    (row : m.funcs[m.entryFunc.toNat]? = some fn) (check : relayTarget fn = some target)
+    (arity : Cfg.arity {m with entryFunc := target} = 1)
+    (ev : Cfg.invoke fuel m args vs hi snaps = some out) :
+    args.length = 1 ∧ ∃ fuel' hi' sn',
+      Cfg.invoke fuel' {m with entryFunc := target} args vs hi' sn' = some out := by
+  cases fuel with
+  | zero => rw [Cfg.invoke_zero] at ev; contradiction
+  | succ fuel =>
+    unfold relayTarget at check
+    cases e : Cfg.forward fn with
+    | some t =>
+      rw [e] at check
+      cases check
+      obtain ⟨one,_,run⟩ := Cfg.invoke_forward row e arity ev
+      exact ⟨one,_,_,_,run⟩
+    | none =>
+      rw [e] at check
+      have obs : Cfg.observedForward fn = some target := check
+      cases fuel with
+      | zero => rw [Cfg.invoke_observedForward_one row obs] at ev; contradiction
+      | succ k =>
+        obtain ⟨one,_,_,run⟩ := Cfg.invoke_observedForward row obs arity ev
+        exact ⟨one,k,_,_,run⟩
 
 end Sinter.Cert.Cfg

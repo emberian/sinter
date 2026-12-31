@@ -501,35 +501,19 @@ theorem reroot (m : SinterModule) (target : UInt16) (k : Nat) (st : ExecState) :
     rw [runSteps,runSteps,eq]
     split <;> first | rfl | exact ih _
 
-theorem invoke_forward {m : SinterModule} {args vs hi fuel fn target out snaps}
-    (row : m.funcs[m.entryFunc.toNat]? = some fn) (check : forward fn = some target)
-    (arityTarget : arity {m with entryFunc := target} = 1)
-    (ev : invoke (fuel+1) m args vs hi snaps = some out) :
-    args.length = 1 ∧ ∃ hi', invoke fuel {m with entryFunc := target} args vs hi' snaps = some out := by
-  unfold forward at check
-  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def] at check
-  obtain ⟨_,g,sl,slot,h⟩ := check
-  split at h <;> try contradiction
-  cases h
-  simp only [guard,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at g
-  split at g <;> try contradiction
-  rename_i ok
-  obtain ⟨⟨regs,b⟩,formals⟩ := ok
+theorem invoke_tail {m : SinterModule} {x vs hi fuel fn target out snaps pc off tok}
+    (row : m.funcs[m.entryFunc.toNat]? = some fn) (hb : 0 < fn.blocks.size)
+    (slot : fn.getSlot? (UInt32.toNat pc) = some (.tailCall target off 1 tok))
+    (formals : fn.getArgs off 1 = some [0]) (arityTarget : arity {m with entryFunc := target} = 1)
+    (ev : runSteps (fuel+1) m ⟨m.entryFunc,0,pc,#[x,0],hi,[],vs,snaps⟩ = some out) :
+    ∃ hi', invoke fuel {m with entryFunc := target} [x] vs hi' snaps = some out := by
   obtain ⟨hf,atFn⟩ := Array.getElem?_eq_some_iff.mp row
-  obtain ⟨hb,atB⟩ := Array.getElem?_eq_some_iff.mp b
-  unfold invoke at ev
-  simp only [dite_eq_left hf,atFn,dite_eq_left hb,atB,formals,regs] at ev
-  split at ev <;> try contradiction
-  rename_i len
-  have one : args.length = 1 := (beq_iff_eq.mp len).symm
-  refine ⟨one,?_⟩
-  obtain ⟨x,rfl⟩ := List.length_eq_one_iff.mp one
-  let st : ExecState := ⟨m.entryFunc,0,0,#[x,0],hi,[],vs,snaps⟩
+  let st : ExecState := ⟨m.entryFunc,0,pc,#[x,0],hi,[],vs,snaps⟩
   change runSteps (fuel+1) m st = _ at ev
   rw [runSteps] at ev
   unfold stepState stepWith at ev
   simp only [st,dite_eq_left hf,atFn,show (0 : UInt16).toNat = 0 from rfl,dite_eq_left hb,
-    show (0 : UInt32).toNat = 0 from rfl,slot,formals] at ev
+    slot,formals] at ev
   have hc : target.toNat < m.funcs.size := by
     apply Classical.byContradiction; intro hn
     rw [dite_eq_right hn] at ev; contradiction
@@ -553,6 +537,31 @@ theorem invoke_forward {m : SinterModule} {args vs hi fuel fn target out snaps}
       beq_self_eq_true,↓reduceIte]
     rw [← reroot]
     exact ev
+
+theorem invoke_forward {m : SinterModule} {args vs hi fuel fn target out snaps}
+    (row : m.funcs[m.entryFunc.toNat]? = some fn) (check : forward fn = some target)
+    (arityTarget : arity {m with entryFunc := target} = 1)
+    (ev : invoke (fuel+1) m args vs hi snaps = some out) :
+    args.length = 1 ∧ ∃ hi', invoke fuel {m with entryFunc := target} args vs hi' snaps = some out := by
+  unfold forward at check
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def] at check
+  obtain ⟨_,g,sl,slot,h⟩ := check
+  split at h <;> try contradiction
+  cases h
+  simp only [guard,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at g
+  split at g <;> try contradiction
+  rename_i ok
+  obtain ⟨⟨regs,b⟩,formals⟩ := ok
+  obtain ⟨hf,atFn⟩ := Array.getElem?_eq_some_iff.mp row
+  obtain ⟨hb,atB⟩ := Array.getElem?_eq_some_iff.mp b
+  unfold invoke at ev
+  simp only [dite_eq_left hf,atFn,dite_eq_left hb,atB,formals,regs] at ev
+  split at ev <;> try contradiction
+  rename_i len
+  have one : args.length = 1 := (beq_iff_eq.mp len).symm
+  refine ⟨one,?_⟩
+  obtain ⟨x,rfl⟩ := List.length_eq_one_iff.mp one
+  exact invoke_tail (pc := 0) row hb slot formals arityTarget ev
 
 theorem invoke_arity {m : SinterModule} {args vs k out hi snaps}
     (ev : invoke k m args vs hi snaps = some out) : arity m = args.length := by
