@@ -333,4 +333,29 @@ theorem Entry.taggable (cert : Entry rc xs v) : Taggable v := by
   obtain ⟨_,_,_,_,_,_,_,_,_,_,_,plan⟩ := cert
   exact (plan.source rc.funcs).2.2
 
+/-- The two stages on a concrete source and argument family. The
+physical execution is derived for every formatted world with any number
+of guest arenas. No evaluation or successful validation is assumed. -/
+def Verified (p : AnfModule) (xs : List UInt64) (v : UInt64) :=
+  let rc := perceusCompileModule p
+  let inputs := xs.map PureVal.scalar
+  PureWf p ∧ TableFits rc ∧ checkModuleWf (linked rc) = true ∧
+    (∃ n, evalPureModule n p inputs = some (.scalar v)) ∧ ScalarSteps rc inputs ∧
+    Owned rc inputs (.scalar v) (.scalar v) {} ∧
+    ∀ w, HeapOK w → HeapLimit w →
+      ScalarArgs inputs (xs.map tagScalar) w ∧
+      ∃ r : Run, r.args = xs.map tagScalar ∧ r.initial = w ∧ r.result = .answer (tagScalar v) ∧
+        r.final = w.views ∧ r.exec (linked rc) ∧ r.exec (optimized rc) ∧
+        r.safe (linked rc) ∧ r.decoded (.scalar v) {}
+
+theorem Entry.verified {p : AnfModule} {xs : List UInt64} {v : UInt64}
+    (cert : Entry (perceusCompileModule p) xs v)
+    (wf : PureWf p) (check : checkModuleWf (image p) = true)
+    (pure : ∃ n, evalPureModule n p (xs.map PureVal.scalar) = some (.scalar v)) :
+    Verified p xs v := by
+  refine ⟨wf,TableFits.of_wf check,check,pure,cert.source.1,cert.owned,?_⟩
+  intro w ok limit
+  have packed := (scalar_args ok limit xs cert.1 _).mpr rfl
+  exact ⟨packed,cert.returns packed⟩
+
 end Sinter.Assurance.Lowering.ScalarFlow

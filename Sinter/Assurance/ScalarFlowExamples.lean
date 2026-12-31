@@ -30,31 +30,6 @@ private theorem pair {e : RcEnv} {a b : AnfAtom}
   · exact ha
   · exact hb
 
-/-- The two stages on a concrete source and argument family. The
-physical execution is derived for every formatted world with any number
-of guest arenas. No evaluation or successful validation is assumed. -/
-def Verified (p : AnfModule) (xs : List UInt64) (v : UInt64) :=
-  let rc := perceusCompileModule p
-  let inputs := xs.map PureVal.scalar
-  PureWf p ∧ TableFits rc ∧ checkModuleWf (linked rc) = true ∧
-    (∃ n, evalPureModule n p inputs = some (.scalar v)) ∧ ScalarSteps rc inputs ∧
-    Owned rc inputs (.scalar v) (.scalar v) {} ∧
-    ∀ w, HeapOK w → HeapLimit w →
-      ScalarArgs inputs (xs.map tagScalar) w ∧
-      ∃ r : Run, r.args = xs.map tagScalar ∧ r.initial = w ∧ r.result = .answer (tagScalar v) ∧
-        r.final = w.views ∧ r.exec (linked rc) ∧ r.exec (optimized rc) ∧
-        r.safe (linked rc) ∧ r.decoded (.scalar v) {}
-
-private theorem verified {p : AnfModule} {xs : List UInt64} {v : UInt64}
-    (cert : Entry (perceusCompileModule p) xs v)
-    (wf : PureWf p) (check : checkModuleWf (image p) = true)
-    (pure : ∃ n, evalPureModule n p (xs.map PureVal.scalar) = some (.scalar v)) :
-    Verified p xs v := by
-  refine ⟨wf,TableFits.of_wf check,check,pure,cert.source.1,cert.owned,?_⟩
-  intro w ok limit
-  have packed := (scalar_args ok limit xs cert.1 _).mpr rfl
-  exact ⟨packed,cert.returns packed⟩
-
 namespace Transfer
 
 private def step := AnfExp.ifScalar (.var 2)
@@ -241,7 +216,7 @@ private theorem pure_loop (binders : PureEnv) (x y : UInt64) :
 
 theorem verified (x y : UInt64) (small : x.toNat + y.toNat < 2^63) :
     Verified source [x,y] (x+y) := by
-  refine ScalarFlow.verified (entry x y small) ?_ ?_ ?_
+  refine Entry.verified (entry x y small) ?_ ?_ ?_
   · refine ⟨⟨Nat.zero_lt_succ _,?_⟩,rfl⟩
     intro d hd
     obtain rfl := List.mem_singleton.mp hd
@@ -365,7 +340,7 @@ theorem entry (x y z : UInt64) (sx : x.toNat < 2^63) (sy : y.toNat < 2^63)
 theorem verified (x y z : UInt64) (sx : x.toNat < 2^63) (sy : y.toNat < 2^63)
     (room : (x*y).toNat + 3 < 2^63) (fallback : x*y = 0 → Taggable z) :
     Verified (source z) [x,y] (result x y z) := by
-  refine ScalarFlow.verified (entry x y z sx sy room fallback) ?_ ?_ ?_
+  refine Entry.verified (entry x y z sx sy room fallback) ?_ ?_ ?_
   · refine ⟨⟨Nat.zero_lt_succ _,?_⟩,rfl⟩
     intro d hd
     obtain rfl := List.mem_singleton.mp hd
