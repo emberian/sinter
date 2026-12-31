@@ -6,6 +6,7 @@ import Sinter.Backend.CodeBuf
 import Sinter.Ir.WfFast
 import Sinter.Ir.Sem
 import Sinter.Core.IsleFusion
+import Sinter.Core.Packed
 
 /-! SSA tree-scan allocation with separate GPR, SIMD and spill banks.
 Tokens and shape guards erase. Copy preferences never merge interfering
@@ -578,13 +579,14 @@ inductive WindowOp where
   | keep
   | skip
   | emit (f : Core.Isle.Fusion)
+  | packed (pair : Core.Packed.Pair)
   deriving Inhabited
 
 abbrev Windows := Array WindowOp
 
 def windowOp (ws : Windows) (s : SinterSlot) : WindowOp :=
   match s with
-  | .alu _ d .. | .aluImm _ d .. | .cmp _ _ d .. | .const64 _ d .. =>
+  | .alu _ d .. | .aluImm _ d .. | .cmp _ _ d .. | .const64 _ d .. | .fpSimd _ d .. =>
     ws[d.toNat]?.getD .keep
   | _ => .keep
 
@@ -836,7 +838,7 @@ private def pairWord? (p : AllocPlan) (a b : SinterSlot) : Option (VReg × VReg 
 /-- Reserve disjoint windows, longest first. Restrict substitution to
     unique definitions and require a single use of every interior value.
     Earlier memory, tag, return and conditional plans take precedence. -/
-private def windows (arch : Core.Isle.Arch) (blocks : Array (List SinterSlot))
+private def windows (fn : SinterFunc) (arch : Core.Isle.Arch) (blocks : Array (List SinterSlot))
     (vs : Array BranchValue) (defs : Array Nat) (once : VReg → Bool) : Windows := Id.run do
   let mut ws := Array.replicate vs.size WindowOp.keep
   for block in blocks do
@@ -868,6 +870,27 @@ private def windows (arch : Core.Isle.Arch) (blocks : Array (List SinterSlot))
       | _ => if !ordinary d || !temps.all ordinary then continue
       for r in temps do ws := ws.set! r.toNat .skip
       ws := ws.set! d.toNat (.emit f)
+    -- The interpreter and native replay share Packed.select?. Reserve
+    -- both destinations only after the ordinary instruction windows.
+    -- Gather all sources at the first PC, before either home is reused.
+    let mut next := none
+    for sl in block.reverse do
+      let after := next
+      next := some sl
+      let some rhs := after | continue
+      match sl with
+      | .alu .. | .fpSimd .. => pure ()
+      | _ => continue
+      let some p := Core.Packed.select? sl rhs | continue
+      let free := fun (r : VReg) => defs[r.toNat]? == some 1 &&
+        vs[r.toNat]? == some .ordinary &&
+        match ws[r.toNat]? with | some .keep => true | _ => false
+      if !free p.lo.dst || !free p.hi.dst then continue
+      let ty := if p.op.floating then ValTy.f64 else .i64
+      let typed := fun (l : Core.Packed.Lane) =>
+        regTy? fn l.dst == some ty && regTy? fn l.x == some ty && regTy? fn l.y == some ty
+      if !typed p.lo || !typed p.hi then continue
+      ws := (ws.set! p.lo.dst.toNat (.packed p)).set! p.hi.dst.toNat .skip
   return ws
 
 /-- A fused definition must immediately precede its sole consumer in the
@@ -994,8 +1017,8 @@ def branchInfoWith (fn : SinterFunc) (canDelay : Bool) (blocks : Array (List Sin
         prev := some sl
   let info : BranchInfo := {
     values := vs, pads
-    xWindows := if privatePlan.any Prod.fst then #[] else windows .x64 blocks vs defs once
-    aWindows := if privatePlan.any (!·.1) then #[] else windows .arm64 blocks vs defs once }
+    xWindows := if privatePlan.any Prod.fst then #[] else windows fn .x64 blocks vs defs once
+    aWindows := if privatePlan.any (!·.1) then #[] else windows fn .arm64 blocks vs defs once }
   if canDelay then
     if let some (r, start) := earlyReturn? fn blocks info then
       return { info with values := vs.set! r.toNat .result, delayed := some start }

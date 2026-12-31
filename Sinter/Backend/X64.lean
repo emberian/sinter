@@ -1370,6 +1370,30 @@ def callCuts (info : BranchInfo) (tok : VReg) : List PReg × List PReg :=
   | some c => (callerSavesList c.save, (callerSavesList c.reload).reverse)
   | none => ([],[])
 
+/-- Gather low qwords before overwriting any allocated home. The packed
+instruction retains the original operand order even for raw addition
+and multiplication. Scalar results have zero in the upper half. -/
+def emitPacked (plan : AllocPlan) (p : Core.Packed.Pair) : Encoding :=
+  let gather (d : PReg) (x y : VReg) :=
+    let (pre,r) := match plan.locOf y with
+      | .physSimd i => (Encoding.nil,physSimdOf i)
+      | _ => (loadSimdInto plan y xmm14,xmm14)
+    loadSimdInto plan x d ++ pre ++ encSseRR (Encoding.one 0x66) (Encoding.two 0x0F 0x6C) d r
+  let low := match plan.locOf p.lo.dst with
+    | .physSimd i => encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x7E) (physSimdOf i) xmm12
+    | .spill128 _ => encSseRR (Encoding.one 0xF3) (Encoding.two 0x0F 0x7E) xmm13 xmm12 ++
+        storeSimdFrom plan xmm13 p.lo.dst
+    | _ => storeSimdFrom plan xmm12 p.lo.dst
+  let code : UInt8 := match p.op with
+    | .add => 0xD4 | .sub => 0xFB | .xor => 0xEF | .and => 0xDB | .or => 0xEB
+    | .fadd _ => 0x58 | .fsub _ => 0x5C | .fmul _ => 0x59 | .fdiv _ => 0x5E
+  let square := p.lo.x == p.lo.y && p.hi.x == p.hi.y
+  gather xmm12 p.lo.x p.hi.x ++ (if square then Encoding.nil else gather xmm13 p.lo.y p.hi.y) ++
+    encSseRR (Encoding.one 0x66) (Encoding.two 0x0F code) xmm12 (if square then xmm12 else xmm13) ++
+    (if p.op.floating && !p.op.raw then emitCanonNanX64 true else Encoding.nil) ++ low ++
+    encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x73) 3 xmm12 8 ++
+    storeSimdFrom plan xmm12 p.hi.dst
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1393,6 +1417,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         (setup ++ pushes.encode encPush, pops.encode encPop)
       | _ => (setup,Encoding.nil)
     match windowOp info.xWindows sl with
+    | .packed p => return setup ++ emitPacked plan p
     | .skip => return setup
     | .emit f => return setup ++ (← fuse plan info f)
     | .keep => pure ()

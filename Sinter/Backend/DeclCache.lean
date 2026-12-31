@@ -32,9 +32,9 @@ private def word (b : CodeBuf) (n : Nat) := b.pushU32LE n.toUInt32
 private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 
 -- Partition both lookup routes and exact signatures by template revision.
--- Identical SSA can have different stack homes after a change to spill costs.
+-- Identical scalar SSA can now select a packed instruction window.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi10" else "sinter-4.37.1-abi9"
+  if arm then "sinter-4.37.1-abi12" else "sinter-4.37.1-abi11"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit

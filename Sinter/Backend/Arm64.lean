@@ -1384,6 +1384,34 @@ private def fuse (plan : AllocPlan) (info : BranchInfo) : Core.Isle.Fusion → O
     return pre ++ tst ++ encCset64 dst cc ++ wb
   | _ => none
 
+/-- ZIP1 gathers the low doublewords. Use scalar DUP for the results,
+so that writing an f64 also clears its upper half. All four inputs are
+consumed before either allocated destination is changed. -/
+def emitPacked (plan : AllocPlan) (p : Core.Packed.Pair) : Encoding :=
+  let gather (d : AReg) (x y : VReg) :=
+    let input (r : VReg) (tmp : AReg) : Encoding × AReg := match plan.locOf r with
+      | .physSimd i => (Encoding.nil,physSimdOf i)
+      | _ => (loadSimdInto plan r tmp,tmp)
+    let (a,u) := input x d
+    let (b,v) := input y v30
+    a ++ b ++ Encoding.word ((0x4EC03800 : UInt32) ||| (rField v <<< 16) ||| (rField u <<< 5) ||| rField d)
+  let extract (dst : VReg) (lane : UInt32) :=
+    let (d,post) := match plan.locOf dst with
+      | .physSimd i => (physSimdOf i,Encoding.nil)
+      | _ => (v29,storeSimdFrom plan v29 dst)
+    Encoding.word ((0x5E080400 : UInt32) ||| (lane <<< 20) ||| (rField v28 <<< 5) ||| rField d) ++ post
+  let base : UInt32 := match p.op with
+    | .add => 0x4EE08400 | .sub => 0x6EE08400
+    | .xor => 0x6E201C00 | .and => 0x4E201C00 | .or => 0x4EA01C00
+    | .fadd _ => 0x4E60D400 | .fsub _ => 0x4EE0D400
+    | .fmul _ => 0x6E60DC00 | .fdiv _ => 0x6E60FC00
+  let square := p.lo.x == p.lo.y && p.hi.x == p.hi.y
+  let rhs := if square then v28 else v29
+  gather v28 p.lo.x p.hi.x ++ (if square then Encoding.nil else gather v29 p.lo.y p.hi.y) ++
+    Encoding.word (base ||| (rField rhs <<< 16) ||| (rField v28 <<< 5) ||| rField v28) ++
+    (if p.op.floating && !p.op.raw then emitCanonNanArm64 true else Encoding.nil) ++
+    extract p.lo.dst 0 ++ extract p.hi.dst 1
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1409,6 +1437,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         | none => (setup,Encoding.nil)
       | _ => (setup,Encoding.nil)
     match windowOp info.aWindows sl with
+    | .packed p => return setup ++ emitPacked plan p
     | .skip => return setup
     | .emit f => return setup ++ (← fuse plan info f)
     | .keep => pure ()
