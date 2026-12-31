@@ -26,9 +26,13 @@ def arch (entry : Nat) : ISA Ins where
   step code c u i := if allowed i then stepAt bytes code c u i else none
   ret code pc := bytes code pc Trjitt.Emit.X64Encoder.ret
 
-structure Ready (L : Layout) (s : State) (pc : Addr) : Prop where
-  live : Live L s pc s.cpu.gpr [0x100]
-  keep : ∀ r ∈ saved, s.cpu.gpr.get r = L.state.cpu.gpr.get r
+/-- The same graph can run at the public entry or inside a call.
+The stack and saved bank are those of this activation. -/
+structure ReadyAt (L : Layout) (stack : List Addr) (bank : Gprs) (s : State) (pc : Addr) : Prop where
+  live : Live L s pc s.cpu.gpr stack
+  keep : ∀ r ∈ saved, s.cpu.gpr.get r = bank.get r
+
+abbrev Ready (L : Layout) := ReadyAt L [0x100] L.state.cpu.gpr
 
 variable {L : Layout} {s t : State} {o : Oracle} {k : Nat} {pc q : Addr} {f : Gprs}
 
@@ -39,20 +43,22 @@ theorem onePath (quiet : IsaSimulation.X86.Quiet profile o)
   have eq : XRead t = XRead s := by unfold XRead; rw [post.proc_eq]
   exact ⟨t,j,.one trivial next (.pure eq) trivial,post⟩
 
-theorem Ready.next (h : Ready L s pc) (post : StateAt s t q f)
+variable {stack : List Addr} {bank : Gprs}
+
+theorem ReadyAt.next (h : ReadyAt L stack bank s pc) (post : StateAt s t q f)
     (sp : f.rsp = s.cpu.gpr.rsp) (same : ∀ r ∈ saved, f.get r = s.cpu.gpr.get r) :
-    Ready L t q := by
+    ReadyAt L stack bank t q := by
   refine ⟨?_,fun r hr => ?_⟩
   · rw [post.gprs_eq]
     exact h.live.next post sp
   rw [post.gprs_eq,same r hr,h.keep r hr]
 
-private theorem advance {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {ρ : Values}
-    (quiet : IsaSimulation.X86.Quiet profile o) (h : Ready L p.1 u.addr)
+theorem advanceAt {entry : Nat} {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {ρ : Values}
+    (quiet : IsaSimulation.X86.Quiet profile o) (h : ReadyAt L stack bank p.1 u.addr)
     (hc : Enabled ρ c) (hg : Cfg.Holds ρ u.bank (file p.1))
-    (ok : (arch L.entry).step L.code c u i = some v) :
+    (ok : (arch entry).step L.code c u i = some v) :
     ∃ t : Stream, Native.Path (x86 o) L.vs L.sp p t ∧
-      Ready L t.1 v.addr ∧ Cfg.Holds ρ v.bank (file t.1) := by
+      ReadyAt L stack bank t.1 v.addr ∧ Cfg.Holds ρ v.bank (file t.1) := by
   change (if allowed i then stepAt bytes L.code c u i else none) = some v at ok
   split at ok <;> try contradiction
   rename_i valid
@@ -106,21 +112,20 @@ private theorem advance {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {ρ : 
     · change Cfg.Holds ρ u.bank (file t)
       unfold file; rw [same]; exact hg
 
-private def supply (L : Layout) (args : List UInt64) : State :=
-  let s := L.state
+def supply (s : State) (args : List UInt64) : State :=
   let arg := fun i : Nat => (args[i]?.getD 0).toBitVec
   {s with cpu := {s.cpu with gpr := {s.cpu.gpr with
     rsi := arg 0, rdx := arg 1, rcx := arg 2, r8 := arg 3, r9 := arg 4}}}
 
 /-- The input bank tracks the register arguments. A stack argument
 can be omitted only when no checked expression depends on its value. -/
-private theorem initial (placed : L.Placed) (mapped : XMapping L.code L.entry L.origin L.img)
-    (iso : LogicalRelation.Isolated L.vs) (can : Canonical L) (args : List UInt64) :
-    Ready L (supply L args) (arch L.entry).base ∧
-    Cfg.Holds (fun r => args[r.toNat]?.getD 0) (arch L.entry).args (file (supply L args)) := by
-  have init := Live.start placed mapped iso can
-  refine ⟨⟨⟨?_,rfl,rfl,init.sp,init.bound,init.stack⟩,?_⟩,?_⟩
-  · exact ⟨placed,can,rfl,rfl,rfl,rfl,init.world.pages,init.world.text,init.world.data⟩
+theorem initialAt {entry : Nat} (init : Live L s (arch entry).base s.cpu.gpr stack)
+    (args : List UInt64) :
+    ReadyAt L stack s.cpu.gpr (supply s args) (arch entry).base ∧
+    Cfg.Holds (fun r => args[r.toNat]?.getD 0) (arch entry).args (file (supply s args)) := by
+  refine ⟨⟨⟨?_,init.rip,rfl,init.sp,init.bound,init.stack⟩,?_⟩,?_⟩
+  · exact ⟨init.world.placed,init.world.canonical,init.world.tf,init.world.ac,init.world.sh,
+      init.world.pk,init.world.pages,init.world.text,init.world.data⟩
   · intro r hr
     simp only [saved,List.mem_cons,List.not_mem_nil,or_false] at hr
     rcases hr with (rfl|rfl|rfl|rfl|rfl|rfl) <;> rfl
@@ -135,21 +140,21 @@ theorem initial_state (placed : L.Placed) (mapped : XMapping L.code L.entry L.or
     (iso : LogicalRelation.Isolated L.vs) (can : Canonical L) :
     Ready L L.state (arch L.entry).base ∧
     Cfg.Holds (fun r => L.args[r.toNat]?.getD 0) (arch L.entry).args (file L.state) :=
-  initial placed mapped iso can L.args
+  initialAt (entry := L.entry) (Live.start placed mapped iso can) L.args
 
 def machine (L : Layout) (placed : L.Placed) (mapped : XMapping L.code L.entry L.origin L.img)
     (iso : LogicalRelation.Isolated L.vs) (can : Canonical L)
     (quiet : IsaSimulation.X86.Quiet profile o) (cursor : Nat) :
     Semantics (arch L.entry) L.code Stream where
-  entry args := (supply L args,cursor)
+  entry args := (supply L.state args,cursor)
   reach := Native.Path (x86 o) L.vs L.sp
   refl _ := .stop trivial
   trans := Native.Path.trans
   ready p := Ready L p.1
   file p := Cfg.X.file p.1
   final p x := ∀ sn, XExit L.state p.1 (.returned x L.vs sn)
-  start args _ := initial placed mapped iso can args
-  advance := advance quiet
+  start args _ := initialAt (entry := L.entry) (Live.start placed mapped iso can) args
+  advance := advanceAt (entry := L.entry) quiet
   finish := by
     intro p pc h ok
     obtain ⟨t,j,path,post⟩ := Block.ret ok (by decide) _ h.live o quiet p.2
@@ -173,7 +178,7 @@ theorem execution {m : SinterModule} {graph : Graph Ins} {limit fuel out}
   intro oracle quiet cursor
   obtain ⟨v,sn,t,rfl,path,exit⟩ := simulate_from_with
     (machine L placed mapped iso can quiet cursor)
-    (fun args _ => initial placed mapped iso can args) ok ev
+    (fun args _ => initialAt (entry := L.entry) (Live.start placed mapped iso can) args) ok ev
   exact ⟨t,path,exit sn⟩
 
 end Sinter.Assurance.Native.RegGraph
