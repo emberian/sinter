@@ -197,6 +197,7 @@ inductive ProcessOp where
   | openHandle | readHandle | writeBytes | getLine | isEof | readBinFile | writeBinFile
   | createDir | createDirAll | removeFile | metadata | symlinkMetadata | pathExists | isDir | readDir
   | closeHandle | getpid | rename | chmod | getEnv | realPath
+  | foreign (slot : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 def ProcessOp.code : ProcessOp → UInt8
@@ -230,10 +231,22 @@ def ProcessOp.code : ProcessOp → UInt8
   | .chmod => 27
   | .getEnv => 28
   | .realPath => 29
+  | .foreign _ => 64
+
+/-- Builtin selectors fit the port mask. An import uses a distinct
+full-width selector and a single owned argument packet. -/
+def ProcessOp.selector (op : ProcessOp) : UInt64 :=
+  match op with
+  | .foreign slot => (64 + slot).toUInt64
+  | _ => op.code.toUInt64
+
+theorem ProcessOp.foreign_selector (i : Nat) (h : 64 + i < 2^31) :
+    (ProcessOp.foreign i).selector.toNat = 64 + i := by
+  exact Nat.mod_eq_of_lt (show 64 + i < 2^64 by omega)
 
 def ProcessOp.fallible : ProcessOp → Bool
   | .nanos | .append | .decimal | .parseNat | .length | .pathExists | .isDir | .closeHandle | .getpid
-  | .getEnv => false
+  | .getEnv | .foreign _ => false
   | _ => true
 
 /-- Process-only object with one scanned read buffer and two raw words (fd, cursor). -/
@@ -4010,7 +4023,7 @@ private def emitProcess (op : ProcessOp) (args : List VReg) : LowerM VReg := do
     return ← emitCallSlot noReg []
   let z ← emitConst erasedScalarWord
   let v ← emitCallSlot runtimeProcessIdx
-    [← emitConst op.code.toUInt64, args.headD z, args[1]?.getD z]
+    [← emitConst op.selector, args.headD z, args[1]?.getD z]
   for a in args do
     let _ ← emitCallSlot runtimeDropIdx [a]
   if !op.fallible then return v
