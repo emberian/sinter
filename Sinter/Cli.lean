@@ -20,6 +20,7 @@ import Sinter.Cert.ReplayPlans
 import Sinter.Cert.SinterDecide
 import Sinter.Jit.Decision
 import Sinter.Jit.OpenDecision
+import Sinter.Jit.ModulePlugin
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.DarwinPort
@@ -45,6 +46,7 @@ Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and
   packages checked text as static Linux x86-64 ELF or ad-hoc signed Darwin ARM64 Mach-O. Arguments are
   the UTF-8 argument list for IO Unit or IO UInt32, or decimal naturals. Results can be a Nat, a pair of Nats or a
   stdout buffer (Array UInt8). IO entries use generated recursion companions. Other overrides require `--allow-partial`.
+- **`sinterc compile-ir --plugin`** builds Lake module plugins from Lean IR on Linux x86-64.
 - **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
 - **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
 - **`sinterc compile-olean <in.olean> --entry <Decl> --wasm -o <out.wasm>`**
@@ -1788,6 +1790,7 @@ def runCli (args : List String) : IO UInt32 := do
   | "cone-xray" :: rest =>
     ConeXray.cli rest (discoverModuleEntries · false)
       (fun env n => (entryAbi env n).any (·.2.isIO))
+  | "compile-ir" :: rest => Jit.ModulePlugin.run rest
   | "profile-run" :: rest => profileRun rest
   | "decide" :: rest => decideCli rest
   -- Linux host entry points are in host/sinter_worker.c.

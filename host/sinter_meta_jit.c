@@ -2,6 +2,14 @@
 // Linux x86-64 Lean plugin. The compiler is Lean, the host owns executable memory.
 #define _GNU_SOURCE
 #include <lean/lean.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include <cpuid.h>
 #include <dlfcn.h>
 #include <link.h>
@@ -34,6 +42,7 @@ extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __at
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
 extern lean_obj_res lean_sinter_meta_signature(lean_obj_arg) __attribute__((weak));
 extern b_lean_obj_res lean_sinter_meta_init_global(b_lean_obj_arg) __attribute__((weak));
+extern lean_obj_res sinter_meta_inputs(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t,
                                      lean_obj_arg, lean_obj_arg);
 
@@ -376,38 +385,294 @@ static void remember(struct context *ctx, obj decl, uintptr_t raw, uintptr_t box
                           : lean_array_uset(ctx->imports, i, entry);
 }
 
+// Persistent code cache. Hash only the semantic inputs. A separate checksum
+// covers both the unlinked text and the variable-length relocation stream.
+typedef unsigned __int128 digest;
+static digest hash_bytes(digest h, const void *data, size_t n) {
+    const unsigned char *p = data;
+    while (n--) h = (h ^ *p++) * (((digest)1 << 88) + 0x13b);
+    return h;
+}
+
+static digest provider_id;
+static int cache_dir = -1;
+static bool cache_trace;
+
+static int provider_note(struct dl_phdr_info *info, size_t size, void *arg) {
+    (void)size;
+    if (info->dlpi_addr != (uintptr_t)arg) return 0;
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr *p = info->dlpi_phdr + i;
+        if (p->p_type != PT_NOTE) continue;
+        const char *note = (const char *)(info->dlpi_addr + p->p_vaddr);
+        size_t left = p->p_filesz;
+        while (left >= sizeof(Elf64_Nhdr)) {
+            Elf64_Nhdr nh;
+            memcpy(&nh, note, sizeof nh);
+            size_t names = ((size_t)nh.n_namesz + 3) & ~(size_t)3;
+            size_t len = sizeof nh + names + (((size_t)nh.n_descsz + 3) & ~(size_t)3);
+            if (len > left) break;
+            if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 && nh.n_descsz &&
+                !memcmp(note + sizeof nh, "GNU", 4)) {
+                digest seed = ((digest)0x6c62272e07bb0142ULL << 64) | 0x62b821756295c58dULL;
+                provider_id = hash_bytes(seed, note + sizeof nh + names, nh.n_descsz);
+                return 1;
+            }
+            note += len;
+            left -= len;
+        }
+    }
+    return 1;
+}
+
+static int private_dir(const char *path) {
+    if (mkdir(path, 0700) && errno != EEXIST) return -1;
+    int fd = open(path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat s;
+    if (fstat(fd, &s) || s.st_uid != geteuid() || (s.st_mode & 0022) ||
+        faccessat(fd, ".", W_OK | X_OK, 0)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void cache_init(void) {
+    const char *dir = getenv("LEAN_SINTER_CACHE_DIR");
+    cache_trace = getenv("SINTER_META_CACHE_TRACE") != NULL;
+    if (dir && (!*dir || !strcmp(dir, "off"))) return;
+    Dl_info info;
+    if (!dladdr(&cache_init, &info)) return;
+    dl_iterate_phdr(provider_note, info.dli_fbase);
+    if (!provider_id) return;
+    if (dir) {
+        cache_dir = private_dir(dir);
+        return;
+    }
+    cache_dir = private_dir(".lake/build/sinter-meta");
+    if (cache_dir >= 0) return;
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    char path[PATH_MAX];
+    if (xdg && *xdg == '/') {
+        if (snprintf(path, sizeof path, "%s/sinter-meta", xdg) >= (int)sizeof path) return;
+    } else if (home && *home == '/') {
+        if (snprintf(path, sizeof path, "%s/.cache/sinter-meta", home) >= (int)sizeof path) return;
+    } else return;
+    cache_dir = private_dir(path);
+}
+
+struct cache_request {
+    digest key;
+    char name[40];
+    obj bindings;
+};
+struct cache_entry {
+    digest checksum;
+    digest key;
+    uint32_t size, body;
+    unsigned char bytes[];
+};
+struct relocation { uint32_t offset, target; };
+enum { MAX_BLOB = 3 * MAX_CODE_BYTES };
+
+static uint64_t cache_time(void) {
+    struct timespec t;
+    if (!cache_trace || clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void cache_log(const char *action, struct cache_request *req, uint64_t start) {
+    if (cache_trace)
+        fprintf(stderr, "[sinter-cache] %s %s %llu ns\n", action, req->name[0] ? req->name : "-",
+                (unsigned long long)(cache_time() - start));
+}
+
+// Dense indices are stable because runtime is fixed by the provider build
+// and bindings is ordered by IR traversal, independent of compilation order.
+static uintptr_t binding(struct cache_request *req, struct arena *arena, size_t i) {
+    if (!i) return (uintptr_t)arena;
+    --i;
+    if (i < lean_array_size(runtime))
+        return lean_unbox_uint64(lean_ctor_get(lean_array_uget_borrowed(runtime, i), 1));
+    i -= lean_array_size(runtime);
+    if (i / 2 >= lean_array_size(req->bindings)) return 0;
+    obj pair = lean_ctor_get(lean_array_uget_borrowed(req->bindings, i / 2), 1);
+    return lean_unbox_uint64(lean_ctor_get(pair, i % 2));
+}
+
+static digest checksum(struct cache_entry *e, size_t len) {
+    return hash_bytes(e->key, &e->size, len - offsetof(struct cache_entry, size));
+}
+
+static struct cache_entry *cache_load(struct cache_request *req, struct context *ctx) {
+    struct arena *arena = ctx->arena;
+    int fd = openat(cache_dir, req->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    struct cache_entry *e = NULL;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0077) || st.st_size < (off_t)offsetof(struct cache_entry, bytes) ||
+        st.st_size > MAX_BLOB) goto miss;
+    size_t len = st.st_size;
+    e = malloc(len);
+    if (!e || read(fd, e, len) != (ssize_t)len) goto miss;
+    if (e->key != req->key || !e->body || e->body >= e->size || e->size > MAX_CODE_BYTES ||
+        e->size > len - offsetof(struct cache_entry, bytes) ||
+        e->checksum != checksum(e, len)) goto miss;
+    unsigned char *p = e->bytes + e->size, *end = (unsigned char *)e + len;
+    size_t last = 0;
+    while (p < end) {
+        struct relocation r;
+        if ((size_t)(end - p) < sizeof r) goto miss;
+        memcpy(&r, p, sizeof r);
+        p += sizeof r;
+        if (r.offset < last + 2 || r.offset + sizeof(uintptr_t) > e->size ||
+            e->bytes[r.offset - 2] != 0x48 || (e->bytes[r.offset - 1] & 0xf8) != 0xb8) goto miss;
+        uintptr_t addr;
+        if (r.target == UINT32_MAX) {
+            unsigned char *zero = memchr(p, 0, end - p);
+            if (!zero || zero == p) goto miss;
+            addr = (uintptr_t)checked_symbol(ctx, (const char *)p, STT_FUNC, 0);
+            p = zero + 1;
+        } else addr = binding(req, arena, r.target);
+        if (!addr) goto miss;
+        memcpy(e->bytes + r.offset, &addr, sizeof addr);
+        last = r.offset + sizeof addr;
+    }
+    close(fd);
+    return e;
+miss:
+    free(e);
+    close(fd);
+    return NULL;
+}
+
+static void cache_store(struct cache_request *req, struct context *ctx, obj code,
+                        size_t body, obj relocs) {
+    struct arena *arena = ctx->arena;
+    size_t n = lean_sarray_size(code);
+    size_t len = offsetof(struct cache_entry, bytes) + n;
+    size_t count = lean_array_size(relocs);
+    size_t capacity = len + count * sizeof(struct relocation);
+    for (size_t i = 0; i < count; ++i)
+        capacity += lean_string_size(lean_ctor_get(lean_array_uget_borrowed(relocs, i), 1));
+    if (capacity > MAX_BLOB) return;
+    struct cache_entry *e = malloc(capacity < sizeof *e ? sizeof *e : capacity);
+    if (!e) return;
+    e->key = req->key;
+    e->size = n;
+    e->body = body;
+    memcpy(e->bytes, lean_sarray_cptr(code), n);
+    size_t slots = 1 + lean_array_size(runtime) + 2 * lean_array_size(req->bindings);
+    for (size_t i = 0; i < count; ++i) {
+        obj fix = lean_array_uget_borrowed(relocs, i);
+        size_t off = lean_unbox(lean_ctor_get(fix, 0));
+        obj sym = lean_ctor_get(fix, 1);
+        uintptr_t addr;
+        if (off + sizeof addr > n) goto done;
+        memcpy(&addr, e->bytes + off, sizeof addr);
+        memset(e->bytes + off, 0, sizeof addr);
+        size_t j = 0;
+        while (j < slots && binding(req, arena, j) != addr) ++j;
+        struct relocation r = {off, j < slots ? (uint32_t)j : UINT32_MAX};
+        memcpy((char *)e + len, &r, sizeof r);
+        len += sizeof r;
+        if (r.target == UINT32_MAX) {
+            const char *name = lean_string_cstr(sym);
+            if (!*name || (uintptr_t)checked_symbol(ctx, name, STT_FUNC, 0) != addr) goto done;
+            memcpy((char *)e + len, name, lean_string_size(sym));
+            len += lean_string_size(sym);
+        }
+    }
+    e->checksum = checksum(e, len);
+    // Anchor creation and replacement to the same checked directory.
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "/proc/self/fd/%d/%s.XXXXXX", cache_dir, req->name);
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd >= 0) {
+        bool ok = write(fd, e, len) == (ssize_t)len;
+        if (close(fd) || !ok || renameat(AT_FDCWD, tmp, cache_dir, req->name)) unlink(tmp);
+    }
+done:
+    free(e);
+}
+
 static void *emit_image(void *state, b_lean_obj_arg decl, void **raw, struct root **roots) {
     *raw = NULL;
     struct context *ctx = state;
     struct arena *arena = ctx->arena;
     if (arena->count == MAX_IMAGES) return NULL;
-    lean_inc(decl);
-    lean_inc(ctx->imports);
-    lean_inc(runtime);
-    obj lookup = lean_alloc_closure((void *)resolve, 2, 1);
-    lean_closure_set(lookup, 0, lean_box((uintptr_t)ctx));
-    obj find = lean_alloc_closure((void *)signature, 1, 0);
-    obj bind = lean_alloc_closure((void *)resource, 3, 2);
-    lean_closure_set(bind, 0, lean_box((uintptr_t)ctx));
-    lean_closure_set(bind, 1, lean_box((uintptr_t)roots));
-    obj result = sinter_meta_emit(decl, ctx->imports, runtime, lookup, (uintptr_t)arena, find, bind);
-    if (lean_is_scalar(result)) {
-        remember(ctx, decl, 0, 0);
-        return NULL;
-    }
-    lean_object *out = lean_ctor_get(result, 0);
-    lean_object *code = lean_ctor_get(out, 0);
-    size_t n = lean_sarray_size(code);
-    size_t body = lean_unbox(lean_ctor_get(out, 1));
-    if (!body || body >= n || n > MAX_CODE_BYTES || n > MAX_ARENA_BYTES - arena->code_bytes) {
-        lean_dec(result);
-        return NULL;
-    }
 
+    struct cache_request req = {0};
+    struct cache_entry *cached = NULL;
+    obj inputs = lean_box(0);
+    uint64_t start = cache_time();
+    if (cache_dir >= 0) {
+        lean_inc(decl);
+        lean_inc(ctx->imports);
+        inputs = sinter_meta_inputs(decl, ctx->imports, lean_alloc_closure((void *)signature, 1, 0));
+        if (!lean_is_scalar(inputs)) {
+            obj plan = lean_ctor_get(inputs, 0);
+            obj bytes = lean_ctor_get(plan, 0);
+            req.bindings = lean_ctor_get(plan, 1);
+            req.key = hash_bytes(provider_id, lean_sarray_cptr(bytes), lean_sarray_size(bytes));
+            snprintf(req.name, sizeof req.name, "%016llx%016llx.bin",
+                     (unsigned long long)(req.key >> 64), (unsigned long long)req.key);
+            cached = cache_load(&req, ctx);
+        }
+    }
+    size_t n, body;
+    const void *text;
+    obj result = lean_box(0);
+    if (cached) {
+        n = cached->size;
+        body = cached->body;
+        text = cached->bytes;
+    } else {
+        lean_inc(decl);
+        lean_inc(ctx->imports);
+        lean_inc(runtime);
+        obj lookup = lean_alloc_closure((void *)resolve, 2, 1);
+        lean_closure_set(lookup, 0, lean_box((uintptr_t)ctx));
+        obj find = lean_alloc_closure((void *)signature, 1, 0);
+        obj bind = lean_alloc_closure((void *)resource, 3, 2);
+        lean_closure_set(bind, 0, lean_box((uintptr_t)ctx));
+        lean_closure_set(bind, 1, lean_box((uintptr_t)roots));
+        result = sinter_meta_emit(decl, ctx->imports, runtime, lookup, (uintptr_t)arena, find, bind);
+        if (lean_is_scalar(result)) {
+            lean_dec(inputs);
+            remember(ctx, decl, 0, 0);
+            return NULL;
+        }
+        obj out = lean_ctor_get(result, 0);
+        obj code = lean_ctor_get(out, 0);
+        obj info = lean_ctor_get(out, 1);
+        n = lean_sarray_size(code);
+        body = lean_unbox(lean_ctor_get(info, 0));
+        text = lean_sarray_cptr(code);
+        if (!body || body >= n || n > MAX_CODE_BYTES) {
+            lean_dec(result);
+            lean_dec(inputs);
+            return NULL;
+        }
+        if (req.bindings && !*roots)
+            cache_store(&req, ctx, code, body, lean_ctor_get(info, 1));
+    }
+    if (n > MAX_ARENA_BYTES - arena->code_bytes) {
+        free(cached);
+        lean_dec(result);
+        lean_dec(inputs);
+        return NULL;
+    }
     char *base = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) { lean_dec(result); return NULL; }
-    memcpy(base, lean_sarray_cptr(code), n);
+    if (base != MAP_FAILED) memcpy(base, text, n);
+    bool hit = cached != NULL;
+    free(cached);
     lean_dec(result);
+    lean_dec(inputs);
+    if (base == MAP_FAILED) return NULL;
     __builtin___clear_cache(base, base + n);
     if (mprotect(base, n, PROT_READ | PROT_EXEC)) {
         munmap(base, n);
@@ -418,6 +683,7 @@ static void *emit_image(void *state, b_lean_obj_arg decl, void **raw, struct roo
     __cpuid(0, a, b, c, d);
     arena->code_bytes += n;
     arena->images[arena->count++] = (struct image){base, n, *roots};
+    cache_log(hit ? "hit" : req.name[0] ? "emit" : "uncached", &req, start);
     *raw = base + body;
     remember(ctx, decl, (uintptr_t)*raw, (uintptr_t)base);
     return base;
@@ -450,6 +716,7 @@ LEAN_EXPORT lean_obj_res initialize_sinter_meta_jit(uint8_t builtin) {
         if (!runtime) {
             arena_class = lean_register_external_class(release_arena, visit_arena);
             runtime = make_runtime();
+            cache_init();
         }
         if (lean_register_sinter_meta_v3) lean_register_sinter_meta_v3(&provider);
         else if (lean_register_sinter_meta_v2) lean_register_sinter_meta_v2(&provider.pair);

@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Jit.MetaClosuresRef
+import Sinter.Jit.MetaCacheKey
 import Sinter.Backend.X64Encoding
 
 set_option autoImplicit false
@@ -41,6 +41,10 @@ private structure Output where
   buf : CodeBuf := CodeBuf.empty 512
   labels : Array Nat := #[]
   group : Array LocalFn := #[]
+  -- In a plugin these are PLT32 calls. For the JIT they point to the
+  -- immediate field of a MOVABS, never to a literal with the same bits.
+  relocs : Array (Nat × String) := #[]
+  plugin : Bool := false
   -- Slot zero is never a source. Ordinary emission and labels kill the fact.
   raxSlot : Nat := 0
   deriving Inhabited
@@ -96,10 +100,23 @@ private def width : IRType → Nat
   | .uint32 | .float32 => 4
   | _ => 8
 
-private def callAt (addr : UInt64) : Emit Unit :=
-  emit (encMov64ri rax addr ++ Encoding.two 0xff 0xd0)
+private def reloc (off : Nat) (name : String) : Emit Unit :=
+  modify fun s => {s with relocs := s.relocs.push (s.buf.size + off, name)}
+
+private def address (reg : PReg) (addr : UInt64) (name : String := "") : Emit Unit := do
+  guard (!(← get).plugin)
+  reloc 2 name
+  emit (Encoding.two 0x48 (0xb8 + reg) ++ u64LE addr)
+
+private def callAt (addr : UInt64) (name : String := "") : Emit Unit := do
+  address rax addr name
+  emit (Encoding.two 0xff 0xd0)
 
 private def runtimeCall (c : Context) (name : String) : Emit Unit := do
+  if (← get).plugin then
+    reloc 1 name
+    emit (Encoding.one 0xe8 ++ u32LE 0)
+    return
   let some (_, addr) := c.rt.find? (·.1 == name) | failure
   guard (addr != 0)
   callAt addr
@@ -251,9 +268,10 @@ private def pap (c : Context) (f : FunId) (ys : Array Arg) : Emit Unit := do
   | .localFn l =>
     -- lea rsi, [rip + boxed]
     branch (Encoding.three 0x48 0x8d 0x35) l.boxed
-  | .published _ _ boxed => emit (encMov64ri rsi boxed)
+  | .published _ _ boxed => address rsi boxed
   withVector c ys do
-    emit (encMov64ri rdi c.arena ++ encMov64ri rdx arity.toUInt64 ++
+    address rdi c.arena
+    emit (encMov64ri rdx arity.toUInt64 ++
           encMov64ri rcx ys.size.toUInt64 ++ encMov64rr r8 rsp)
     runtimeCall c "closure"
 
@@ -278,9 +296,9 @@ private def narrowResult (ty : IRType) : Emit Unit := do
 
 /-- The raw ABI passes floating point bits as words. SysV C has independent
     integer and SSE register banks and a common stack overflow area. -/
-private def withCArgs (c : Context) (args : Array (Param × Arg)) (addr : UInt64) : Emit Unit := do
+private def withCArgs (c : Context) (args : Array (Param × Arg)) (addr : UInt64) (symbol : String) : Emit Unit := do
   if !args.any (fun (p, _) => floating p.ty) then
-    return ← withArgs c true (args.map Prod.snd) (callAt addr)
+    return ← withArgs c true (args.map Prod.snd) (callAt addr symbol)
   let mut words := #[]
   let mut xmm := #[]
   let mut stack := #[]
@@ -294,7 +312,7 @@ private def withCArgs (c : Context) (args : Array (Param × Arg)) (addr : UInt64
       argument c rax xmm[i]
       -- movq xmm[i], rax
       emit (Encoding.four 0x66 0x48 0x0f 0x6e ++ Encoding.one (modrm 3 i.toUInt8 rax))
-    callAt addr
+    callAt addr symbol
 
 /-- Match the C emitter. Standard externs omit both erased and void slots,
     Lean functions omit only void slots. Use the IR signature to distinguish
@@ -320,7 +338,7 @@ private def importedCall (c : Context) (ty : IRType) (d : Decl) (ys : Array Arg)
   let args := (d.params.zip ys).filter fun (p, _) =>
     !p.ty.isVoid && !(foreign && p.ty.isErased)
   guard (floating d.resultType == floating ty)
-  withCArgs c args addr
+  withCArgs c args addr symbol
   if floating ty then
     -- movq rax, xmm0
     emit (Encoding.four 0x66 0x48 0x0f 0x7e ++ Encoding.one 0xc0)
@@ -342,13 +360,15 @@ private def nativeCall (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) 
         guard (!c.voids.contains x)
   let addr := c.resolve f.mangle
   guard (addr != 0)
-  withArgs c true ys (callAt addr)
+  withArgs c true ys (callAt addr f.mangle)
   narrowResult ty
 
 private def direct (c : Context) (target : Entry) (boxed : Bool) (ys : Array Arg) : Emit Unit := do
   guard (ys.size == target.arity && ys.size ≤ maxParams)
-  withArgs c boxed ys do
-    if !boxed then emit (encMov64ri rdi 0)
+  let plugin := (← get).plugin
+  guard (!plugin || !boxed)
+  withArgs c (boxed || plugin) ys do
+    if !boxed && !plugin then emit (encMov64ri rdi 0)
     match target with
     | .localFn l => branch (Encoding.one 0xe8) (if boxed then l.boxed else l.raw)
     | .published _ raw adapter => callAt (if boxed then adapter else raw)
@@ -615,14 +635,20 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
   | _ => failure
 
 private def generate (c : Context) (b : FnBody) : Emit Unit := do
+  let plugin := (← get).plugin
   bindLabel c.boxed
-  adapter c
+  unless plugin do adapter c
   bindLabel c.raw
   enter c.slots
   let ps := c.fn.params
   for h : i in [:ps.size] do
     guard (ps[i].x.idx == i+1)
-    incoming false i
+    incoming plugin i
+    if plugin && ps[i].ty.isScalar then
+      -- The upper bits of narrow SysV arguments are unspecified.
+      readSlot rax (i+1)
+      narrowResult ps[i].ty
+      save (i+1) rax
   bindLabel c.loop
   body c [] b 4096
 
@@ -637,15 +663,41 @@ private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : 
       addFloats l.fn.params []⟩ b
   return root.raw
 
+/-- Emit one C-ABI text section for the complete module, including the
+    actual owning wrappers present in Lean's IR. No process addresses or
+    JIT-only adapters may escape into a plugin. -/
+def compilePlugin (ds : Array Decl) :
+    Option (ByteArray × Array Nat × Array (Nat × String)) := do
+  let (_, out) ← build.run {plugin := true}
+  guard (out.buf.size ≤ maxCodeBytes)
+  let resolved ← out.buf.resolve out.labels #[]
+  return (resolved.bytes, out.group.map (fun l => out.labels[l.raw]!), out.relocs)
+where
+  build : Emit Unit := do
+    for d in ds do
+      guard (!d.params.isEmpty && !floating d.resultType &&
+        d.params.all fun p => wordType p.ty && !p.ty.isVoid && !floating p.ty)
+      discard <| enqueue d
+    for l in (← get).group do
+      let .fdecl _ _ _ b info := l.fn | failure
+      generate ⟨l, #[], #[], fun _ => 0, fun _ => none, fun _ => 0, 0, info.maxVar, [], []⟩ b
+
 /-- Publish only a complete group. The root's owning entry starts at zero. -/
 @[export sinter_meta_emit]
+def compileImage (d : Decl) (deps : Imports) (rt : Runtime)
+    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)
+    (signature : FunId → Option Decl := fun _ => none)
+    (resource : Resource → UInt64 := fun _ => 0) : Option (ByteArray × Nat × Array (Nat × String)) := do
+  let (raw, out) ← (generateGroup d deps rt resolve arena signature resource).run {}
+  guard (out.buf.size ≤ maxCodeBytes)
+  let resolved ← out.buf.resolve out.labels #[]
+  return (resolved.bytes, out.labels[raw]!, out.relocs)
+
 def compile (d : Decl) (deps : Imports) (rt : Runtime)
     (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)
     (signature : FunId → Option Decl := fun _ => none)
     (resource : Resource → UInt64 := fun _ => 0) : Option (ByteArray × Nat) := do
-  let (raw, out) ← (generateGroup d deps rt resolve arena signature resource).run {}
-  guard (out.buf.size ≤ maxCodeBytes)
-  let resolved ← out.buf.resolve out.labels #[]
-  return (resolved.bytes, out.labels[raw]!)
+  let (code, raw, _) ← compileImage d deps rt resolve arena signature resource
+  return (code, raw)
 
 end Sinter.Jit.MetaAbiBridge
