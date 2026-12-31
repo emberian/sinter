@@ -3,9 +3,8 @@ import Sinter.Assurance.LoweringLiteral
 import Sinter.Assurance.StageDomains
 
 /-! Keep the signature-only counterexample and check execution
-against the repaired scalar domain. A
-successful RC path, a valid linked procedure and a formatted arena can
-coexist with a non-resource trap or an undecodable return. -/
+against the primitive-only range condition. A successful RC path, a valid
+linked procedure and a formatted arena can coexist with a non-resource trap or an undecodable return. -/
 set_option autoImplicit false
 set_option Elab.async false
 set_option warningAsError true
@@ -54,10 +53,12 @@ theorem wf_obstruction :
 
 /-- Inserting one let binding between the literal and the guard changes
 the scalar region. There is no narrow primitive on either branch. -/
-def boundGuard := single (.letVal 0 (.atom (.scalar 0x8000000000000000))
+def letGuard (x : UInt64) := single (.letVal 0 (.atom (.scalar x))
   (.ifScalar (.var 0) (.ret (.scalar 42)) (.cases 0 [] none)))
 
-private theorem guard_range : TaggedSteps (perceusCompileModule boundGuard) [] := by
+def boundGuard := letGuard 0x8000000000000000
+
+private theorem guard_range (x : UInt64) : TaggedSteps (perceusCompileModule (letGuard x)) [] := by
   intro d hd _
   obtain rfl := Option.some.inj hd
   refine InRange.bind (by rfl) (by trivial) (fun _ _ => InRange.step (by trivial) ?_)
@@ -70,6 +71,30 @@ private theorem guard_range : TaggedSteps (perceusCompileModule boundGuard) [] :
       intro _ edge
       cases edge with
       | arm _ pick | project _ pick => cases pick
+
+theorem let_guard_iff (x : UInt64) :
+    ScalarSteps (perceusCompileModule (letGuard x)) [] ↔ Taggable x := by
+  refine ⟨fun steps => steps.2 _ rfl rfl _ .refl rfl _ rfl,fun fit => ⟨guard_range x,?_⟩⟩
+  intro d hd _
+  obtain rfl := Option.some.inj hd
+  refine Along.bindLiteral (fun _ => fit) (Along.step ?_ ?_)
+  · intro y read
+    change Except.ok (RcVal.scalar x) = Except.ok (RcVal.scalar y) at read
+    cases read
+    exact fit
+  · intro q edge
+    cases edge with
+    | branch =>
+      split
+      · exact Along.drop fun _ _ => Along.ret (FitsAtom.literal (.inl (by decide)))
+      · refine Along.step ?_ ?_
+        · intro y read
+          change Except.ok (RcVal.scalar x) = Except.ok (RcVal.scalar y) at read
+          cases read
+          exact fit
+        · intro _ edge
+          cases edge with
+          | arm _ pick | project _ pick => cases pick
 
 /-- A trap other than exhaustion excludes both results at every budget.
 The module is a variable here, so no step of this argument evaluates a
@@ -105,7 +130,7 @@ out a different result at any other fuel, on every initial memory. -/
     (∀ vs, Allocator.observe (evalModule 24 (image boundGuard) [] vs) = .trap 96 vs) ∧
     ∀ r : Run, r.args = [] → ¬r.exec (image boundGuard) :=
   ⟨single_wf rfl (by simp [NoShadowExp,AlphaHygiene.scan,AlphaHygiene.mark,
-       AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty]) rfl,TableFits.of_wf guard_valid,guard_range,rfl,guard_valid,guard_trap,
+       AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty]) rfl,TableFits.of_wf guard_valid,guard_range _,rfl,guard_valid,guard_trap,
     fun _ args => trap_excludes (n := 24) (by rw [args]; exact guard_trap _) (by decide)⟩
 
 /-- Even adding successful validation to the dynamic field would not
@@ -122,8 +147,11 @@ theorem lower_obstruction :
   obtain ⟨r,args,_,exec⟩ := lower wf fit range run (packed_nil ok limit) check
   exact bad r args exec
 
-theorem not_lowering : ¬ AnfToSsaLoweringSound :=
-  fun sound => lower_obstruction fun wf fit range run args _ => sound.lower wf fit range run args
+theorem bound_guard_excluded : ¬ ScalarSteps (perceusCompileModule boundGuard) [] := by
+  intro steps
+  have fit : Taggable 0x8000000000000000 :=
+    steps.2 _ rfl rfl _ .refl rfl _ rfl
+  exact absurd fit (by unfold Taggable; decide)
 
 /- A returned literal has no primitive on its path, so the range
 premise holds at any width. The run is safe and its word is odd, which
@@ -154,9 +182,11 @@ theorem heap_obstruction :
   obtain ⟨wf,fit,range,run,packed,exec,_,bad⟩ := tooth_wide_literal
   exact bad (heap _ wf fit range run packed exec)
 
-theorem not_heap : ¬ AllocatorRuntimeHeapSound :=
-  fun sound => heap_obstruction fun r wf fit range run packed exec =>
-    (sound.heap r wf fit range run packed exec).2
+theorem wide_literal_excluded :
+    ¬ ScalarSteps (perceusCompileModule (Literal.source 0x8000000000000000)) [] := by
+  rw [Literal.steps_iff]
+  unfold Taggable
+  decide
 
 end Boundary
 end Sinter.Assurance.Lowering

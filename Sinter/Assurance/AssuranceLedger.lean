@@ -344,6 +344,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``ReturnRoot.wf, ``ReturnRoot.lower, ``Sinter.Perceus.AnfSsa.dispatch_join, ``Sinter.Perceus.AnfSsa.pap_run,
        ``Sinter.Perceus.AnfSsa.reuse_run, ``Sinter.Perceus.AnfSsa.tmc_run,
        ``SafeSteps.remaining, ``Run.replay, ``Run.physical_iff, ``lowering_and_heap_iff,
+       ``Lowering.Taggable.guard, ``Lowering.Along.bindLiteral, ``Lowering.Boundary.let_guard_iff,
+       ``Lowering.Literal.steps_iff, ``Lowering.Literal.scalar_iff,
        ``Lowering.single_wf, ``Lowering.encoded_tag_iff, ``Lowering.Literal.valid,
        ``Lowering.Literal.safe, ``Lowering.Literal.decoded_iff, ``Lowering.Literal.physical_iff],
      #[``procedure_table, ``scalar_abi, ``scalar_guard, ``tagged_intermediate, ``Lowering.carry_out_of_range,
@@ -355,7 +357,7 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Lowering.Domain.tooth_dispatch, ``Lowering.Domain.tooth_runtime_arity, ``Lowering.Domain.tooth_flat_field,
        ``Lowering.Boundary.tooth_snapshot, ``Lowering.Boundary.wf_obstruction,
        ``Lowering.Boundary.tooth_bound_guard, ``Lowering.Boundary.lower_obstruction,
-       ``Lowering.Boundary.not_lowering,
+       ``Lowering.Boundary.bound_guard_excluded,
        ``Sinter.Perceus.AnfSsa.tooth_shadow_register, ``Sinter.Perceus.AnfSsa.tooth_rc_overflow]⟩
   else if contract == ``AllocatorRuntimeHeapSound then
     ⟨#[``SafeSteps.run, ``ReturnRoot.lower_image, ``ReturnRoot.stages, ``Lowering.Count.heap,
@@ -403,14 +405,15 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``HeapSim.Pressure.predecessor,
        ``Run.replay, ``Run.physical_iff, ``Lowering.Literal.safe, ``Lowering.Literal.decoded_iff,
        ``Lowering.encoded_tag_eq, ``Lowering.answer_run, ``Lowering.Boxed.world_ok,
-       ``Lowering.Boxed.packed, ``Lowering.Boxed.valid],
+       ``Lowering.Boxed.packed, ``Lowering.Boxed.valid, ``Lowering.Boxed.steps, ``ScalarArgs.packed,
+       ``Lowering.scalar_nil, ``Lowering.scalar_input, ``Lowering.Boxed.tagged_run],
      #[``formatted_limit, ``retry_edge, ``HeapSim.Boundary.unformatted,
        ``Allocator.capacity_trap, ``Allocator.Example.no_slot,
        ``HeapSim.Boundary.packed, ``HeapSim.Boundary.reserve_trap, ``HeapSim.Boundary.missing_limit,
        ``HeapSim.Pressure.rejected, ``HeapSim.Pressure.no_safe,
        ``Lowering.Boundary.tooth_wide_literal, ``Lowering.Boundary.heap_obstruction,
-       ``Lowering.Boundary.not_heap, ``Lowering.Boxed.tooth_boxed_guard,
-       ``Lowering.Boxed.encoding_obstruction]⟩
+       ``Lowering.Boundary.wide_literal_excluded, ``Lowering.Boxed.tooth_boxed_guard,
+       ``Lowering.Boxed.encoding_obstruction, ``Lowering.Boxed.boxed_excluded]⟩
   else if contract == ``X64UniversalIsaSound then
     ⟨#[``Body.module_path, ``Body.path_checked, ``Body.path_linearScan, ``Body.path_allocated, ``Body.site_step,
        ``Body.Arc.run, ``Body.Exit.run, ``Body.test_edge, ``Body.Progress.refl, ``Body.Progress.trans,
@@ -584,13 +587,8 @@ theorem codec_trace :
 
 open HeapSim.Boundary in
 theorem scalar_input (x : UInt64) (hx : x.toNat < 2^63) :
-    PackedArgs [.scalar x] [tagScalar x] ready := by
-  refine ⟨ready_ok.2,fun _ => 128,⟨ready_ok.1,?_,?_⟩,?ar⟩
-  · intro i j live
-    exact False.elim (live (by simp [RcHeap.getCell]))
-  · intro i n pl h
-    simp [RcHeap.getCell] at h
-  case ar => exact ⟨.inl ⟨.inl hx,rfl⟩,trivial⟩
+    ScalarArgs [.scalar x] [tagScalar x] ready :=
+  Lowering.scalar_input ready_ok.1 ready_ok.2 (.inl hx)
 
 def twiceCall (x : UInt64) : Call :=
   ⟨⟨[.core (.scalar x)],.core (.scalar (x+x))⟩,[.scalar x],[tagScalar x],
@@ -640,7 +638,7 @@ def choose : AnfModule :=
 open HeapSim.Boundary in
 theorem linked_call :
     PureWf choose ∧ evalPureModule 8 choose [.scalar 7] = some (.scalar 7) ∧
-    PackedArgs [.scalar 7] [tagScalar 7] ready ∧
+    ScalarArgs [.scalar 7] [tagScalar 7] ready ∧
     (∃ h, evalRcModule 16 (perceusCompileModule choose) [.scalar 7] = .ok (.scalar 7,h)) ∧
     ∃ r : Run, r.args = [tagScalar 7] ∧ r.initial = ready ∧
       r.result = .answer (tagScalar 7) ∧ r.exec (linked (perceusCompileModule choose)) := by

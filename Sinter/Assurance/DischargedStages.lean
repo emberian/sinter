@@ -15,8 +15,8 @@ theorem lowering_and_heap_iff :
     (∀ p, PureWf p → TableFits (perceusCompileModule p) →
       checkModuleWf (linked (perceusCompileModule p)) = true) ∧
     (∀ {p xs v h k args w}, PureWf p → TableFits (perceusCompileModule p) →
-      Lowering.TaggedSteps (perceusCompileModule p) xs →
-      RcSound.evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
+      Lowering.ScalarSteps (perceusCompileModule p) xs →
+      RcSound.evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → ScalarArgs xs args w →
       ∃ r : Run, r.args = args ∧ r.initial = w ∧
         r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h) := by
   constructor

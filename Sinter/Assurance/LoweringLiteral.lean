@@ -37,6 +37,35 @@ theorem encoded_tag_iff {w : World} (ok : HeapOK w) (ρ : HeapInjection.Injectio
     Nat.and_two_pow_sub_one_eq_mod] at odd
   omega
 
+/-- The guard needs only zero reflection. Small negatives can lose a
+sign bit without becoming zero. The sole nonzero collision is bit 63. -/
+theorem Taggable.guard {x : UInt64} (fit : Taggable x) :
+    untagScalar (tagScalar x) = 0 ↔ x = 0 := by
+  refine ⟨fun h => ?_,by rintro rfl; rfl⟩
+  rw [Scalar.untag_tag_mask] at h
+  have low := congrArg UInt64.toNat h
+  rw [UInt64.toNat_and,show (0x7fffffffffffffff : UInt64).toNat = 2^63-1 from rfl,
+    Nat.and_two_pow_sub_one_eq_mod] at low
+  change x.toNat % 2^63 = 0 at low
+  have max := x.toNat_lt
+  have cases' : x = 0 ∨ x = 0x8000000000000000 := by
+    rw [← UInt64.toNat_inj,← UInt64.toNat_inj]
+    change x.toNat = 0 ∨ x.toNat = 2^63
+    omega
+  rcases cases' with rfl | rfl
+  · rfl
+  · exact absurd fit (by unfold Taggable; decide)
+
+theorem scalar_nil {w : World} (ok : HeapOK w) (limit : HeapLimit w) : ScalarArgs [] [] w := by
+  obtain ⟨_,ρ,im,enc⟩ := packed_nil ok limit
+  exact ⟨limit,ρ,im,enc,trivial,fun _ _ _ live => by simp [RcHeap.getCell] at live⟩
+
+theorem scalar_input {w : World} (ok : HeapOK w) (limit : HeapLimit w)
+    {x : UInt64} (fit : Taggable x) : ScalarArgs [.scalar x] [tagScalar x] w := by
+  obtain ⟨_,ρ,im,_⟩ := packed_nil ok limit
+  exact ⟨limit,ρ,im,⟨.inl ⟨fit,rfl⟩,trivial⟩,⟨fun _ => rfl,trivial⟩,
+    fun _ _ _ live => by simp [RcHeap.getCell] at live⟩
+
 namespace Literal
 
 def source (x : UInt64) := single (.ret (.scalar x))
@@ -96,6 +125,21 @@ theorem physical_iff (x : UInt64) (packed : PackedArgs [] [] w) :
   · rintro ⟨r,a,b,steps,dec⟩
     exact (Run.replay steps dec a b (Run.exec_of_safe trace)).2
   · exact fun dec => ⟨output x w,rfl,rfl,trace,dec⟩
+
+theorem steps_iff (x : UInt64) :
+    ScalarSteps (perceusCompileModule (source x)) [] ↔ Taggable x := by
+  refine ⟨fun range => ?_,fun fit => ⟨(valid x).2.2.1,?_⟩⟩
+  · exact range.2 _ rfl rfl _ .refl x rfl
+  · intro d hd _
+    obtain rfl := Option.some.inj hd
+    exact Along.ret (FitsAtom.literal fit)
+
+/-- For every literal, including signed immediates, the source domain
+coincides exactly with existence of a safe, correctly decoded trace. -/
+theorem scalar_iff (x : UInt64) (packed : ScalarArgs [] [] w) :
+    ScalarSteps (perceusCompileModule (source x)) [] ↔
+      ∃ r : Run, r.args = [] ∧ r.initial = w ∧ r.safe (code x) ∧ r.decoded (.scalar x) {} :=
+  (steps_iff x).trans (physical_iff x packed.packed).symm
 
 end Literal
 end Sinter.Assurance.Lowering

@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.LoweringLiteral
 
-/-! The argument relation admits two words for one narrow scalar. A guard
+/-! The general heap decoder admits two words for one narrow scalar. A guard
 tests the payload bits of the word it receives, so the boxed form of zero
 takes the nonzero arm. The source path has no primitive, and every scalar
 on it is a small immediate. -/
@@ -156,6 +156,58 @@ theorem valid :
     intro q edge
     cases edge with
     | branch => split <;> exact InRange.drop fun _ _ => InRange.ret
+
+theorem steps : ScalarSteps (perceusCompileModule source) [.scalar 0] := by
+  refine ⟨valid.2.2.1,?_⟩
+  intro d hd _
+  obtain rfl := Option.some.inj hd
+  show Along _ (.exp _ _ [] (.ifScalar (.var 0) (.drop 0 (.ret (.scalar 42)))
+    (.drop 0 (.ret (.scalar 7)))) []) Point.representable
+  refine Along.step ?_ ?_
+  · intro x h
+    change Except.ok (RcVal.scalar 0) = Except.ok (RcVal.scalar x) at h
+    cases h
+    exact .inl (by decide)
+  · intro q edge
+    cases edge with
+    | branch =>
+      split <;> exact Along.drop fun _ _ => Along.ret (FitsAtom.literal (.inl (by decide)))
+
+theorem boxed_excluded : ¬ ScalarArgs [.scalar 0] [128] world := by
+  rintro ⟨_,_,_,_,canon,_⟩
+  have bad : (128 : UInt64) = tagScalar 0 := canon.1 (.inl (by decide))
+  exact absurd bad (by decide)
+
+private def answer : Option StepOutcome → Option (UInt64 × Arenas)
+  | some (.returned y vs _) => some (y,vs)
+  | _ => none
+
+private theorem zero_obs (vs : Arenas) :
+    answer (evalModule 64 code [tagScalar 0] vs) = some (tagScalar 7,vs) := by
+  rw [code,evalModule_eq_indexed]; witness_refl
+
+/-- The canonical zero selects the source arm. On any formatted arena
+pair, the linked execution is safe and preserves the heap byte for byte. -/
+theorem tagged_run {w : World} (ok : HeapOK w) (limit : HeapLimit w)
+    (pair : w.views.size ≤ 2) :
+    ScalarArgs [.scalar 0] [tagScalar 0] w ∧
+    ∃ r : Run, r.args = [tagScalar 0] ∧ r.initial = w ∧ r.result = .answer (tagScalar 7) ∧
+      r.exec code ∧ r.safe code ∧ r.decoded (.scalar 7) {} := by
+  refine ⟨scalar_input ok limit (.inl (by decide)),?_⟩
+  have obs := zero_obs w.views
+  cases ev : evalModule 64 code [tagScalar 0] w.views with
+  | none => rw [ev] at obs; contradiction
+  | some o =>
+    rw [ev] at obs
+    cases o with
+    | next | trapped => contradiction
+    | returned y mem log =>
+      obtain ⟨rfl,rfl⟩ := Prod.mk.inj (Option.some.inj obs)
+      obtain ⟨_,ρ,im,_⟩ := packed_nil ok limit
+      let r : Run := ⟨[tagScalar 0],w,64,w.views,log,.answer (tagScalar 7)⟩
+      have exec : r.exec code := ev
+      exact ⟨r,rfl,rfl,rfl,exec,HeapSim.successful (y := tagScalar 7) rfl ok.spatial pair exec,
+        Preserved.refl ok.spatial,w,rfl,ok,ρ,im,.inl ⟨.inl (by decide),rfl⟩⟩
 
 private theorem tagged_obs :
     Scalar.Checks.returnedWord (evalModule 64 code [tagScalar 0] world.views) =

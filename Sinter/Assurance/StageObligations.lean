@@ -353,12 +353,53 @@ def Point.inRange : Point → Prop
 
 /-- The bound applies along the actual source path, including calls,
 joins, and dead intermediate results. It makes no claim about SSA. -/
-def InRange (ds : List AnfFunDecl) (start : Point) :=
-  ∀ q, Walk (Edge ds) start q → q.inRange
+def Along (ds : List AnfFunDecl) (start : Point) (P : Point → Prop) :=
+  ∀ q, Walk (Edge ds) start q → P q
+
+abbrev InRange (ds : List AnfFunDecl) (start : Point) := Along ds start Point.inRange
 
 def TaggedSteps (rc : AnfModule) (xs : List PureVal) :=
   ∀ d, rc.funcs[rc.entryFunc]? = some d → d.params.length = xs.length →
     InRange rc.funcs (initial rc xs d)
+
+/-- The immediate form admitted by the signed and unsigned scalar ABIs.
+Only the unsigned part can be read back by a logical shift for arithmetic. -/
+def Taggable (x : UInt64) : Prop :=
+  x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0
+
+/-- At a tagged use, inspect the source value, including one carried
+through a join, a formal, a projection or a previous binding. -/
+def FitsAtom (e : RcEnv) (a : AnfAtom) :=
+  ∀ x, e.peekAtom a = .ok (.scalar x) → Taggable x
+
+def FitsAtoms (e : RcEnv) (as : List AnfAtom) :=
+  ∀ a ∈ as, FitsAtom e a
+
+/-- Check transfers into tagged slots. A constructor's unscanned suffix
+and a wide local keep their bits. PAP arguments have their own boxing
+adapter. Literal conditions are tested directly before any tag shift. -/
+def Point.representable : Point → Prop
+  | .exp _ e _ (.ret a) _ => FitsAtom e a
+  | .exp _ e _ (.ifScalar (.var x) ..) _
+  | .exp _ e _ (.cases x ..) _ => FitsAtom e (.var x)
+  | .exp _ e _ (.jmp _ as) _
+  | .exp _ e _ (.tailCall _ as) _
+  | .exp _ e _ (.letVal _ (.directCall _ as) ..) _
+  | .exp _ e _ (.letVal _ (.mkArray as) ..) _ => FitsAtoms e as
+  | .exp _ e _ (.letVal _ (.atom a) _ rep) _ => rep.wide = false → FitsAtom e a
+  | .exp _ e _ (.letVal _ (.ctorBox _ as) _ rep) _
+  | .exp _ e _ (.letVal _ (.reuseCtor _ _ as) _ rep) _ =>
+    FitsAtoms e (as.take (as.length - rep.rawCount))
+  | .exp _ e _ (.letVal _ (.arrayReplicate _ a) ..) _
+  | .exp _ e _ (.letVal _ (.arraySetCow _ _ a) ..) _
+  | .exp _ e _ (.letVal _ (.arrayPushCow _ a) ..) _ => FitsAtom e a
+  | _ => True
+
+/-- Source-only obligations, separate from validation and from execution
+of the image. The primitive condition alone misses literal transfers. -/
+def ScalarSteps (rc : AnfModule) (xs : List PureVal) :=
+  TaggedSteps rc xs ∧ ∀ d, rc.funcs[rc.entryFunc]? = some d → d.params.length = xs.length →
+    Along rc.funcs (initial rc xs d) Point.representable
 
 end Lowering
 
@@ -392,7 +433,7 @@ integer ABI. Full-width words may instead occupy an unscanned box. -/
 def EncodedWord (w : World) (ρ : HeapInjection.Injection) : RcVal → UInt64 → Prop
   | .ptr a, y => y = ρ a
   | .scalar x, y =>
-    ((x.toNat < 2^63 ∨ -(2^61) ≤ x.toInt64.toInt ∧ x.toInt64.toInt < 0) ∧ y = tagScalar x) ∨
+    (Lowering.Taggable x ∧ y = tagScalar x) ∨
     ∃ b, w.At y b ∧ b.scan = [] ∧ b.raw = [x]
 
 def EncodedList (w : World) (ρ : HeapInjection.Injection) : List RcVal → AbiWords → Prop
@@ -410,22 +451,25 @@ def Buffer (w : World) (p : UInt64) (b : LogicalRelation.Block) (len stride : Na
     len ≤ cap ∧ stop ≤ w.heap.byteLen.toNat ∧
     ∀ q c, w.At q c → p < q → stop ≤ q.toNat
 
-def Payload (w : World) (p : UInt64) (ρ : HeapInjection.Injection)
+def PayloadWith (w : World) (p : UInt64) (encode : List RcVal → AbiWords → Prop)
     (b : LogicalRelation.Block) : ObjPayload → Prop
   | .ctor t fs => b.tag = t ∧
       if t = bigNatObjTag ∨ t = bigNegObjTag then
         ∃ limbs : AbiWords, fs = limbs.map RcVal.scalar ∧ Buffer w p b limbs.length 8 ∧
           Stored w.heap (p+24) limbs
-      else EncodedList w ρ fs b.fields
+      else encode fs b.fields
   | .pap f n fs => b.tag = closureObjTag ∧ f < 2^16 ∧ n < 2^16 ∧ fs.length < 2^16 ∧
       ∃ words, b.fields = packPapMeta f.toUInt64 n.toUInt64 fs.length.toUInt64 :: words ∧
-        EncodedList w ρ fs words
+        encode fs words
   | .array vs =>
       (b.tag = arrayObjTag ∧ Buffer w p b vs.length 8 ∧
-        ∃ words, EncodedList w ρ vs words ∧ Stored w.heap (p+24) words) ∨
+        ∃ words, encode vs words ∧ Stored w.heap (p+24) words) ∨
       (b.tag = byteArrayTag ∧ Buffer w p b vs.length 1 ∧
         ∀ i v, vs[i]? = some v → ∃ x : UInt8, v = .scalar x.toUInt64 ∧
           w.heap.bytes[p.toNat+24+i]? = some x)
+
+abbrev Payload (w : World) (p : UInt64) (ρ : HeapInjection.Injection) :=
+  PayloadWith w p (EncodedList w ρ)
 
 structure Physical (h : RcHeap) (ρ : HeapInjection.Injection) (w : World) : Prop where
   valid : HeapOK w
@@ -444,6 +488,32 @@ def HeapLimit (w : World) :=
 
 def PackedArgs (xs : List PureVal) (args : AbiWords) (w : World) :=
   HeapLimit w ∧ PackedImage xs args w
+
+/-- A generic decoder also accepts boxes of small scalars. The calling
+convention must select their immediate representation before a guard or
+primitive reads the payload. Pointers and large boxes retain their usual
+physical interpretation. -/
+def CanonicalWords : List RcVal → AbiWords → Prop
+  | [], [] => True
+  | .ptr _ :: xs, _ :: ys => CanonicalWords xs ys
+  | .scalar x :: xs, y :: ys =>
+    (Lowering.Taggable x → y = tagScalar x) ∧ CanonicalWords xs ys
+  | _, _ => False
+
+/-- Enforce the same representation on roots and nested inputs. Reuse
+the layout relation so raw limbs and byte buffers are never tagged. -/
+def ScalarArgs (xs : List PureVal) (args : AbiWords) (w : World) :=
+  HeapLimit w ∧
+  let (vs,h) := encodeArgs {} xs
+  ∃ ρ, Physical h ρ w ∧ EncodedList w ρ vs args ∧ CanonicalWords vs args ∧
+    ∀ a n pl, h.getCell a = .live n pl →
+      ∃ b, w.At (ρ a) b ∧ PayloadWith w (ρ a)
+        (fun fs ws => EncodedList w ρ fs ws ∧ CanonicalWords fs ws) b pl
+
+theorem ScalarArgs.packed {xs args w} (ok : ScalarArgs xs args w) : PackedArgs xs args w := by
+  refine ⟨ok.1,?_⟩
+  obtain ⟨ρ,im,words,_⟩ := ok.2
+  exact ⟨ρ,im,words⟩
 
 /-- The public heap and worklist retain their address extents. Guest
 memory is framed byte-for-byte on this pure path, including on failure. -/
@@ -519,15 +589,15 @@ structure AnfToSsaLoweringSound : Prop where
   wf : ∀ p, PureWf p → TableFits (perceusCompileModule p) →
     checkModuleWf (linked (perceusCompileModule p)) = true
   lower : ∀ {p xs v h k args w}, PureWf p → TableFits (perceusCompileModule p) →
-    Lowering.TaggedSteps (perceusCompileModule p) xs →
-    evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
+    Lowering.ScalarSteps (perceusCompileModule p) xs →
+    evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → ScalarArgs xs args w →
     ∃ r : Run, r.args = args ∧ r.initial = w ∧ r.exec (linked (perceusCompileModule p))
 
 structure AllocatorRuntimeHeapSound : Prop where
   heap : ∀ {p xs v h k} (r : Run), PureWf p → TableFits (perceusCompileModule p) →
-    Lowering.TaggedSteps (perceusCompileModule p) xs →
+    Lowering.ScalarSteps (perceusCompileModule p) xs →
     evalRcModule k (perceusCompileModule p) xs = .ok (v,h) →
-    PackedArgs xs r.args r.initial → r.exec (linked (perceusCompileModule p)) →
+    ScalarArgs xs r.args r.initial → r.exec (linked (perceusCompileModule p)) →
     r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h
 
 def Equivalence (m n : SinterModule) : Prop :=

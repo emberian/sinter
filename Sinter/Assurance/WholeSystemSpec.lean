@@ -78,7 +78,7 @@ structure Call where
 
 def Call.valid (env : KEnv) (entry : KName) (p : AnfModule) (c : Call) :=
   CicSemantics env entry c.event ∧ Arguments p.funcs c.event.args c.values ∧
-    PackedArgs c.values c.words c.world
+    ScalarArgs c.values c.words c.world
 
 /-- The two loaders may use different descriptor and stack addresses.
 Both must be able to place the very same packed arenas. -/
@@ -137,7 +137,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
     (compile : src.compile entry = some (p,rc)) (built : Built (optimized rc) b)
     (abi : ScalarABI p) (capacity : TableFits rc)
     (calls : List Call) (valid : ∀ c ∈ calls, c.valid env entry p)
-    (ranges : ∀ c ∈ calls, Lowering.TaggedSteps rc c.values)
+    (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values)
     (placed : ∀ c ∈ calls, c.placed b) :
     Installation (optimized rc) b ∧
       ∃ runs, Replay (Delivered p rc b) calls runs := by
@@ -165,7 +165,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
   unfold Run.exec at raw
   rw [args,world] at raw
   have after := (equiv _ _ _).1 _ raw
-  obtain ⟨_,_,physical,_⟩ := packed
+  obtain ⟨_,_,physical,_⟩ := packed.packed
   have isolated := physical.valid.spatial
   obtain ⟨px,pa⟩ := placed c hc
   obtain ⟨sx,_,ex⟩ := x86.simulate mid built.x (.file built.xEntry built.elf) isolated px after

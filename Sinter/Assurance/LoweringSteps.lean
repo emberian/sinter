@@ -18,12 +18,58 @@ theorem Walk.append {α : Type} {R : α → α → Prop} {x y z : α}
 
 /-- Local rules for the source range obligation. Only reachable
 continuations need a proof, even if the source has many branches. -/
-theorem InRange.step {ds p} (here : Point.inRange p)
-    (more : ∀ q, Edge ds p q → InRange ds q) : InRange ds p := by
+theorem Along.step {ds p} {P : Point → Prop} (here : P p)
+    (more : ∀ q, Edge ds p q → Along ds q P) : Along ds p P := by
   intro q path
   cases path with
   | refl => exact here
   | step edge tail => exact more _ edge q tail
+
+theorem InRange.step {ds p} (here : Point.inRange p)
+    (more : ∀ q, Edge ds p q → InRange ds q) : InRange ds p :=
+  Along.step here more
+
+theorem FitsAtom.literal {e : RcEnv} {x : UInt64} (hx : Taggable x) :
+    FitsAtom e (.scalar x) := by
+  intro y read
+  change Except.ok (RcVal.scalar x) = Except.ok (RcVal.scalar y) at read
+  cases read
+  exact hx
+
+theorem Along.ret {ds h e js a} (fit : FitsAtom e a) :
+    Along ds (.exp h e js (.ret a) []) Point.representable := by
+  refine Along.step fit ?_
+  intro _ edge
+  cases edge
+  refine Along.step (by trivial) ?_
+  intro _ edge
+  cases edge
+
+theorem Along.drop {ds h e js x b}
+    (cont : ∀ g rest, Along ds (.exp g rest js b []) Point.representable) :
+    Along ds (.exp h e js (.drop x b) []) Point.representable := by
+  refine Along.step (by trivial) ?_
+  intro _ edge
+  cases edge
+  exact cont _ _
+
+/-- Keep the actual bound value when crossing a literal binding. Its
+width matters again at every subsequent read, even in another block. -/
+theorem Along.bindLiteral {ds h e js v x b rep}
+    (fit : SlotRep.wide rep = false → Taggable x)
+    (cont : Along ds (.exp h (e.bindOwned v (.scalar x)) js b []) Point.representable) :
+    Along ds (.exp h e js (.letVal v (.atom (.scalar x)) b rep) []) Point.representable := by
+  refine Along.step (fun narrow => FitsAtom.literal (fit narrow)) ?_
+  intro _ edge
+  cases edge with
+  | @rhs k _ _ _ _ _ _ _ _ _ _ _ _ eval =>
+    cases k with
+    | zero => contradiction
+    | succ k =>
+      change Except.ok (RcVal.scalar x,h,e) = Except.ok _ at eval
+      cases eval
+      exact cont
+  | invoke form => rcases form with h | ⟨_,h⟩ <;> contradiction
 
 theorem InRange.ret {ds h e js a} : InRange ds (.exp h e js (.ret a) []) := by
   refine step (by trivial) ?_
