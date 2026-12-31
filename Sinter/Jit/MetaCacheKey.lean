@@ -10,23 +10,25 @@ namespace Sinter.Jit.MetaAbiBridge.Cache
 open Lean.IR Sinter.Backend
 
 private structure Inputs where
-  buf : CodeBuf := .empty 512
+  buf : ByteArray := ByteArray.emptyWithCapacity 512
+  ids : Std.HashMap FunId Nat := {}
   refs : Array FunId := #[]
 
 private abbrev Write := StateT Inputs Option
 
-private def byte (b : UInt8) : Write Unit :=
-  modify fun s => {s with buf := s.buf.push8 b}
+@[inline] private def byte (b : UInt8) : Write Unit :=
+  modify fun s => {s with buf := s.buf.push b}
 
-private def nat (n : Nat) : Write Unit := do
-  if n < 255 then byte n.toUInt8
-  else
-    guard (n < 2^64)
-    modify fun s => {s with buf := (s.buf.push8 255).pushU64LE n.toUInt64}
+private def largeNat (n : Nat) : Write Unit := do
+  guard (n < 2^64)
+  modify fun s => {s with buf := (CodeBuf.pushU64LE {bytes := s.buf.push 255} n.toUInt64).bytes}
+
+@[inline] private def nat (n : Nat) : Write Unit :=
+  if n < 255 then byte n.toUInt8 else largeNat n
 
 private def string (v : String) : Write Unit := do
   nat v.utf8ByteSize
-  modify fun s => {s with buf := s.buf.put v.toUTF8}
+  modify fun s => {s with buf := s.buf ++ v.toUTF8}
 
 private def name : Lean.Name → Write Unit
   | .anonymous => byte 0
@@ -46,7 +48,7 @@ private def params (ps : Array Param) : Write Unit := do
 private def ctor (i : CtorInfo) : Write Unit := do
   name i.name; nat i.cidx; nat i.size; nat i.usize; nat i.ssize
 
-private def arg : Arg → Write Unit
+@[inline] private def arg : Arg → Write Unit
   | .var x => byte 0 *> nat x.idx
   | .erased => byte 1
 
@@ -54,9 +56,14 @@ private def args (ys : Array Arg) : Write Unit := do
   nat ys.size
   for a in ys do arg a
 
+-- Number callees at their first occurrence. Subsequent calls only need
+-- the small ordinal, even for long package-qualified names.
 private def ref (f : FunId) : Write Unit := do
-  name f
-  modify fun s => {s with refs := s.refs.push f}
+  if let some i := (← get).ids[f]? then
+    nat (i + 1)
+  else
+    byte 0; name f
+    modify fun s => {s with refs := s.refs.push f, ids := s.ids.insert f s.ids.size}
 
 private def expr (e : Expr) : Write Unit := do
   match e with
@@ -117,7 +124,6 @@ private def collect (root : Decl) (deps : Imports) (signature : FunId → Option
     Write Imports := do
   let mut group := #[root]
   let mut published := #[]
-  let mut seen : Lean.NameSet := {}
   for i in [:maxFunctions] do
     let some d := group[i]? | break
     let .fdecl _ _ _ b info := d | failure
@@ -126,8 +132,6 @@ private def collect (root : Decl) (deps : Imports) (signature : FunId → Option
     modify fun s => {s with refs := #[]}
     body b 4096
     for f in (← get).refs do
-      if seen.contains f then continue
-      seen := seen.insert f
       if group.any (·.name == f) then byte 0; continue
       let mut found := deps.find? (·.1.name == f)
       if found.isNone then
@@ -152,6 +156,6 @@ private def collect (root : Decl) (deps : Imports) (signature : FunId → Option
 def inputs (root : Decl) (deps : Imports) (signature : FunId → Option Decl) :
     Option (ByteArray × Imports) := do
   let (published, s) ← (collect root deps signature).run {}
-  return (s.buf.bytes, published)
+  return (s.buf, published)
 
 end Sinter.Jit.MetaAbiBridge.Cache

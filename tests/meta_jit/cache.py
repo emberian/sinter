@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -98,25 +99,32 @@ def check(exe, wd):
     del os.environ['LEAN_PATH']
 
 
-def benchmark(lake, wd, rounds):
+def child_cpu():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def benchmark(lake, wd, rounds, large):
     # Each fresh importer runs the same tactic on variable inputs. Independent
     # non-inlined helpers make repeated compilation visible above startup noise.
+    count, steps = (224, 48) if large else (96, 24)
+    print('helpers', count, 'multiply-adds per helper', steps)
     modules = [f'Use{i}' for i in range(8)]
     (wd / 'lakefile.toml').write_text('name = "cachebench"\nprecompileModules = false\n'
         'defaultTargets = ["Cases"]\n[[lean_lib]]\nname = "Cases"\n'
         f'roots = {json.dumps(["Cases", "Hot", *modules])}\n')
     helpers = ['import Lean.Elab.Tactic.Basic', 'open Lean Elab Tactic']
     calls = []
-    for i in range(96):
+    for i in range(count):
         expr = 'x'
-        for j in range(24):
+        for j in range(steps):
             expr = f'({expr} * 131 + {1+i+j})'
         helpers.append(f'@[noinline] def hot{i} (x : UInt64) := {expr}')
         calls.append(f'    acc := hot{i} acc')
     expected = 1
     for _ in range(8):
-        for i in range(96):
-            for j in range(24):
+        for i in range(count):
+            for j in range(steps):
                 expected = (expected * 131 + 1+i+j) % 2**64
     helpers += ['elab "check_hot" : tactic => do', '  let mut acc : UInt64 := 1',
                 '  for _ in [:8] do', *calls,
@@ -134,12 +142,14 @@ def benchmark(lake, wd, rounds):
         for m in modules:
             (wd / (m + '.lean')).write_text(
                 f'import Hot\nexample : True := by check_hot\n-- measurement {i}\n')
+        initial_cpu = child_cpu()
         start = time.monotonic()
         _, events = invoke(wd, mode, lake, '-v', 'build', trace=trace)
         elapsed = time.monotonic() - start
+        cpu = child_cpu() - initial_cpu
         hashes = [hashlib.sha256((wd / '.lake/build/lib/lean' / (m + '.olean')).read_bytes()).digest()
                   for m in modules]
-        return elapsed, events, hashes
+        return (elapsed, cpu), events, hashes
 
     _, _, expected_hashes = build(-1, cache, False)
     samples = {'off': [], 'warm': []}
@@ -148,26 +158,32 @@ def benchmark(lake, wd, rounds):
             t, _, hashes = build(f'{i}-{label}', 'off' if label == 'off' else cache, False)
             assert hashes == expected_hashes, label
             samples[label].append(t)
-    for label, times in samples.items():
-        print(label, times, 'median', statistics.median(times))
-    print('speedup', statistics.median(samples['off']) / statistics.median(samples['warm']))
+    for column, metric in enumerate(['wall', 'cpu']):
+        medians = {}
+        for label, measurements in samples.items():
+            times = [m[column] for m in measurements]
+            medians[label] = statistics.median(times)
+            print(metric, label, times, 'median', medians[label])
+        print(metric, 'speedup', medians['off'] / medians['warm'])
     _, control, _ = build('trace-off', 'off', True)
     emits = [int(t) for k, _, t in control if k == 'uncached']
     print('uncached', len(emits), 'median emit ns', statistics.median(emits))
     _, events, _ = build('trace-on', cache, True)
     hits = [int(t) for k, _, t in events if k == 'hit']
+    assert not any(k == 'emit' for k, _, _ in events)
     print('hits', len(hits), 'median hit ns', statistics.median(hits))
     print('provider speedup', statistics.median(emits) / statistics.median(hits))
-    assert min(len(emits), len(hits)) >= len(modules) * 90
+    assert min(len(emits), len(hits)) >= len(modules) * count
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('lean', type=Path)
     parser.add_argument('--rounds', default=0, type=int)
+    parser.add_argument('--large', action='store_true', help='exercise 224 larger tactic helpers')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exe = args.lean.absolute()
         check(exe, Path(tmp))
         if args.rounds:
-            benchmark(exe.with_name('lake'), Path(tmp), args.rounds)
+            benchmark(exe.with_name('lake'), Path(tmp), args.rounds, args.large)
