@@ -109,6 +109,8 @@ Usage:
     Supports one to five inputs and one result of Nat, Bool, ByteArray,
     Array Nat or Array Bool. Raw symbols borrow object arguments (@&),
     take and return unboxed Bool, and return owned objects. The ___boxed
-    interpreter entry consumes its inputs. Use trusted code fitting the
-    private 256 MiB heap and 16 MiB work area. Exhaustion can trap.
+    interpreter entry consumes its inputs. Direct heap code can borrow
+    compatible array payloads. --sandbox-heap copies them. Each thread
+    reuses a private 256 MiB heap and 16 MiB work area per plugin until
+    thread exit. Use trusted code fitting these bounds. Exhaustion can trap.
   --plugin takes one entry and uses its mangled Lean name as the symbol and library stem.

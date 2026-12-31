@@ -9,7 +9,7 @@ compiler=$root/providers/bin/sinterc
 manifest=$root/lib/lean/sinter-oleans.txt
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp tests/LeanAbi{,Use}.lean "$tmp/"
+cp tests/LeanAbi{,Use}.lean tests/lean_abi_bench.c "$tmp/"
 cd "$tmp"
 "$stock/bin/lean" -o LeanAbi.olean -c LeanAbi.c LeanAbi.lean
 "$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -fPIC -c LeanAbi.c -o stock.o
@@ -20,7 +20,7 @@ base=("$compiler" compile-olean --lib-list "$manifest" --catalog "$tmp/catalog.b
 abi=("${base[@]}" --lean-abi-so)
 plugins=()
 links=()
-for f in select appendHex valid count fanin add choose mixed; do
+for f in select appendHex valid count fanin add choose mixed noop sameBytes sameNats; do
     entry=LeanAbiTest.$f
     # Compile the actual release definition, keeping the same caller symbol.
     if [[ $f == valid ]]; then entry=l_LeanAbiTest_valid=Std.Http.URI.isValidPercentEncoding; fi
@@ -68,6 +68,48 @@ sed 's/^#eval show IO Unit from do$/def _root_.main : IO Unit := do/' LeanAbiUse
 "$stock/bin/leanc" -O3 -DNDEBUG -o raw Raw.c "${links[@]}" -Wl,--export-dynamic
 ./raw > raw.out
 diff -u stock.out raw.out
+
+# The masked backend must never interpret a host address as an arena offset.
+"${abi[@]}" --sandbox-heap --entry LeanAbiTest.select --name masked
+"$tool" --load-dynlib="$tmp/libmasked.so" "${plugins[@]:1}" LeanAbiUse.lean > masked.out
+diff -u stock.out masked.out
+
+# Keep one caller and one set of live Lean objects for both native APIs.
+# Rename the stock exports so the loader cannot interpose either version.
+sed 's/l_LeanAbiTest_/l_Stock_/g' LeanAbi.c > Stock.c
+cat > Bench.lean <<'LEAN'
+import LeanAbi
+@[extern "lean_abi_run"] opaque runAbi : IO Unit
+def main : IO Unit := runAbi
+LEAN
+LEAN_PATH=. "$stock/bin/lean" -c Bench.c Bench.lean
+"$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -fPIC -c Stock.c -o Stock.o
+# The bundled compiler's sysroot omits the Linux thread and timing headers.
+cc -O3 -DNDEBUG -I"$stock/include" -Wall -Wextra -Werror -pthread -c lean_abi_bench.c -o driver.o
+"$stock/bin/leanc" -O3 -DNDEBUG -o bench Bench.c driver.o Stock.o "${links[@]}" \
+    -pthread -Wl,--export-dynamic
+if [[ ${2:-} == --bench ]]; then
+    python3 - <<'PY'
+import os, statistics, subprocess
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+out = subprocess.check_output(["./bench"], text=True,
+                              env=dict(os.environ, SINTER_ABI_TIMING="1", LEAN_NUM_THREADS="1"))
+times = {}
+for line in out.splitlines():
+    if not line.startswith("sample "):
+        print(line)
+        continue
+    _, name, idx, calls, checksum, ns = line.split()
+    times.setdefault((name, calls, checksum), [[], []])[int(idx)].append(int(ns) / int(calls))
+for (name, calls, checksum), samples in times.items():
+    assert all(len(s) == 7 for s in samples)
+    stock, plugin = map(statistics.median, samples)
+    print(f"{name} native calls={calls} checksum={checksum} stock={stock:.2f}ns "
+          f"sinter={plugin:.2f}ns speedup={stock/plugin:.4g}x")
+PY
+else
+    ./bench
+fi
 
 # Optional fresh-process comparison, including loading, elaboration and
 # argument/result conversion. Use the same source for the two libraries.
@@ -121,6 +163,6 @@ end LeanAbiTest
     for mode, samples in [("process", times), ("in-process", inner)]:
         stock, plugin = map(statistics.median, samples)
         print(f"{name} {mode} checksum={ref} stock={stock:.3f}ms sinter={plugin:.3f}ms "
-              f"speedup={stock/plugin:.3f}x")
+              f"speedup={stock/plugin:.4g}x")
 PY
 fi

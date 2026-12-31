@@ -12,6 +12,10 @@ namespace LeanAbiTest
 @[extern "l_LeanAbiTest_mixed"] opaque mixed (a : @& Nat) (b : Bool) (c : @& ByteArray)
     (d : @& Array Bool) (e : @& Nat) : Nat
 
+@[extern "l_LeanAbiTest_noop"] opaque noop (x : @& Nat) : Nat
+@[extern "l_LeanAbiTest_sameBytes"] opaque sameBytes (x : @& ByteArray) : ByteArray
+@[extern "l_LeanAbiTest_sameNats"] opaque sameNats (x : @& Array Nat) : Array Nat
+
 #eval show IO Unit from do
   let bits := #[true, false, true, true, true]
   let xs := #[2^62-1, 0, 2^62, 2^63, 2^145+1]
@@ -35,5 +39,15 @@ namespace LeanAbiTest
     throw (IO.userError "five argument mismatch")
   unless appendHex original 65535 == "λffff".toUTF8 && original == "λ".toUTF8 do
     throw (IO.userError "ByteArray mutation or result mismatch")
+  let kept := select bits xs
+  let keptBytes := appendHex original 4096
+  for i in [:256] do
+    let n := 2^(61 + i % 91) + i
+    let ys := #[i, n, i+1]
+    unless noop n == n && sameNats ys == ys && sameBytes original == original &&
+        select #[true, true] ys == #[i, n] && appendHex ByteArray.empty 15 == "f".toUTF8 do
+      throw (IO.userError "arena reuse mismatch")
+  unless kept == #[2^62-1, 2^62, 2^63, 2^145+1] && keptBytes == "λ1000".toUTF8 do
+    throw (IO.userError "retained result changed")
   IO.println "Lean ABI checks passed"
 end LeanAbiTest

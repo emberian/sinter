@@ -177,6 +177,7 @@ private def sourceLocations (inputs : List String) (cone : DecodedCone) : DebugS
 
 private def CliOpts.withSummaries (opts : CliOpts) (a : ExecutableArtifact) : CliOpts :=
   { opts with
+    leanSignature := opts.leanSignature.map (·.withReads a runtimeFuncs.size)
     inspected := if opts.inspectCode then some a else none
     cache := (opts.stdlib <|> opts.units).map fun (store,units) =>
       ⟨store, units, a.summaries.toArray, opts.profile, opts.fast, opts.workers.getD 1⟩ }
@@ -612,7 +613,7 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
         IO.eprintln "sinterc: Lean ABI entry arity changed during lowering"
         return 1
       let some obj := LeanAbi.pluginObject x64Code x64Wit.funcs[entry]!.entryOff
-          x64Wit.funcs[alloc]!.entryOff name sig
+          x64Wit.funcs[alloc]!.entryOff name sig src.isRight
         | IO.eprintln "sinterc: invalid Lean ABI object"; return 1
       LeanAbi.link obj outDir libStem
       unless opts.quiet do
