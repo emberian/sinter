@@ -54,6 +54,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run.stdout.split() == ['3'] * 10, run
     assert 'pushedSize native hits=7' in run.stderr, run
 
+# Cross the shared cache threshold with a counter already in use. In the
+# default configuration the provider starts for the scalar worker, but
+# objectStep waits until its 1,024th call, including tail calls.
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    functions = ''.join(f'@[noinline] def helper{i} (n : Nat) := n + {i}\n' for i in range(72))
+    (path / 'Wide.lean').write_text(functions + '''
+@[noinline] def scalarStep (n : UInt64) := n + 1
+@[noinline] partial def objectStep (n k : Nat) : Nat :=
+  if k == 0 then n else objectStep (n+1) (k-1)
+''')
+    subprocess.run([exe, '-j1', '-o', 'Wide.olean', 'Wide.lean'], cwd=tmp,
+                   env=dict(env, LEAN_PATH='.', LEAN_SINTER_DISABLE='1'), check=True)
+    visits = ''.join(f'  n := helper{i} n\n' for i in range(72))
+    (path / 'Use.lean').write_text('''import Wide
+#eval show IO Unit from do
+  let mut n := objectStep 0 0
+''' + visits + '''  IO.println (scalarStep (scalarStep (scalarStep (scalarStep n.toUInt64))))
+  IO.println (objectStep n 1021)
+#eval objectStep 7 0
+#eval objectStep 8 0
+''')
+    for override in [False, True]:
+        opts = dict(env, LEAN_PATH='.')
+        if override:
+            opts['LEAN_SINTER_META_LIB'] = str(exe.parent.parent / 'lib/lean' / provider)
+        run = subprocess.run([exe, '-j1', 'Use.lean'], cwd=tmp, env=opts,
+                             check=True, capture_output=True, text=True)
+        assert run.stdout.split() == ['2560', '3577', '7', '8'], run
+        assert 'scalarStep native hits=1\n' in run.stderr, run
+        counts = re.findall(r'\[sinter-meta\] objectStep native hits=(\d+)', run.stderr)
+        assert counts == ['1'] * (3 if override else 2), run
+
 # Each command starts a fresh interpreter. Imported IR must keep both
 # its call counter and its native target across those boundaries.
 with tempfile.TemporaryDirectory() as tmp:

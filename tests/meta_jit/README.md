@@ -24,9 +24,16 @@ bash host/build-lean4-sinter.sh "$toolchain"
 The interpreter counts calls in C++ before looking for
 `../lib/lean/libsinter_meta_jit.so` relative to the executable. A missing
 library leaves execution interpreted. Local IR uses a four-call threshold.
-For persistent IR the threshold is four calls under a local or directly
-imported entry and 24 under a transitive entry. Calls accumulate across
-commands and threads for the same imported IR object.
+For persistent IR the initial threshold is four calls under a local or
+directly imported entry and 24 under a transitive entry. Calls accumulate
+across commands and threads for the same imported IR object.
+
+A tactic can visit hundreds of imported helpers only a handful of times
+each. Once the shared cache contains more than 64 declarations, the default
+threshold rises to 1,024 calls for imported helpers with a non-scalar argument
+or no arguments. Helpers with only scalar arguments keep the initial
+threshold. Call counts carry over, and compiled code stays available.
+This policy lasts until the cache is retired.
 
 Automatic discovery skips import processing and callbacks with an
 `initFn`, `Linter` or `TacticAnalysis` name component. Even short commands can
@@ -39,7 +46,7 @@ also meet one of the following conditions.
   interpreters have accumulated 4,096 such calls in this cache generation.
 
 Nullary loads alone do not trigger automatic discovery. Once the provider
-is loaded, the extra startup checks no longer apply.
+is loaded, the extra startup checks end. The call thresholds still apply.
 
 * Set `LEAN_SINTER_META_LIB` to an absolute path to select a different
   provider. This replaces default discovery and uses four calls for all entries.
