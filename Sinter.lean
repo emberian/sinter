@@ -133,6 +133,8 @@ import Sinter.Core.ModularSpec
 import Sinter.Core.MonadUnbox
 import Sinter.Core.MonadUnboxTest
 import Sinter.Core.NatLoopUnswitch
+import Sinter.Core.Observation
+import Sinter.Core.ObservationFold
 import Sinter.Core.OmniTower
 import Sinter.Core.OmniTowerTest
 import Sinter.Core.ParallelScc
@@ -213,6 +215,7 @@ import Sinter.Frontend.UnitLower
 import Sinter.Frontend.Wasm
 import Sinter.Frontend.World
 import Sinter.Gpu.AtomicBins
+import Sinter.Gpu.BinObservation
 import Sinter.Gpu.SpirvAtomics
 import Sinter.Gpu.VulkanHostApi
 import Sinter.Gpu.VulkanModel
@@ -316,6 +319,7 @@ import Sinter.Perceus.ScalarIter
 import Sinter.Perceus.SlotRewrite
 import Sinter.Perceus.SpecConstr
 import Sinter.Perceus.SpecConstrTest
+import Sinter.Perceus.StreamObservation
 import Sinter.Perceus.Structured
 import Sinter.Perceus.StructuredTest
 import Sinter.Perceus.TaggedWord
@@ -389,6 +393,7 @@ import Sinter.Towers.ScalarTrace
 import Sinter.Towers.SlackAndLinearity
 import Sinter.Towers.TeleportMigration
 import Sinter.Ui.ComputeRaster
+import Sinter.Ui.PixelObservation
 import Sinter.Vat.CompiledVatKernel
 import Sinter.Vat.Fork
 import Sinter.Vat.MicroVat
