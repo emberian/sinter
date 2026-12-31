@@ -186,12 +186,15 @@ def resultBinder (worker : Nat → Bool) (slots : Scope) (x : AnfVar) : AnfRhs �
   | _ => slots
 
 /-- The malformed-call path emits the reserved procedure index. In
-particular a table size bound cannot make a missing operand valid. -/
-def runtimeShape (n : Nat) : RuntimeOp → Bool
+particular a table size bound cannot make a missing operand valid.
+The pure linker uses `runtimeFuncs`, which ends just before the process
+port. Only `processRuntime` supplies that additional call target. -/
+def runtimeShape (n : Nat) (op : RuntimeOp) (processPort := false) : Bool :=
+  match op with
   | .numeric op => n == op.arity
   | .scalarFp op => n == op.arity
   | .bytes op => n == op.abi.2.length
-  | .process _ => n ≤ 2
+  | .process _ => processPort && n ≤ 2
   | .literal _ => n == 0
   | .natLiteral _ => true
   | .atomicLoadU64 | .atomicFenceSeqCst | .objectTag | .arrayPop
