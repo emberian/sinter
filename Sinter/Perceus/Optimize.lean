@@ -116,7 +116,7 @@ private def selectStatic (s : Env) (v : Sym) (d : Option AnfExp) : List AnfAlt �
 
 /-- A loop index can change while constants inside a captured environment
     stay fixed. Decide separately which of these to put in a worker key. -/
-private def splitAtDepth (literals fields : Bool) : Nat → Nat → List Sym → List Sym × List Sym
+private def splitAtDepth (literals fields boxed : Bool) : Nat → Nat → List Sym → List Sym × List Sym
   | 0, n, xs => ((List.range xs.length).map (fun i => .ref (n+i)), xs)
   | k+1, n, xs =>
     let (rev, args) := xs.foldl (init := (([] : List Sym), ([] : List Sym))) fun (ps, vs) x =>
@@ -125,16 +125,16 @@ private def splitAtDepth (literals fields : Bool) : Nat → Nat → List Sym →
       | .box t fs =>
         -- A loop can pack a changing index into a product. Preserve
         -- the literal policy until entering a captured environment.
-        let (p, v) := splitAtDepth literals fields k i fs
+        let (p, v) := splitAtDepth boxed fields boxed k i fs
         (.box t p :: ps, vs ++ v)
       | .pap f ar cs =>
-        let (p, v) := splitAtDepth fields fields k i cs
+        let (p, v) := splitAtDepth fields fields fields k i cs
         (.pap f ar p :: ps, vs ++ v)
       | .lit z => if literals && z < 2^62 then (x :: ps, vs) else (.ref i :: ps, vs ++ [x])
       | _ => (.ref i :: ps, vs ++ [x])
     (rev.reverse, args)
 
-def splitArgs (literals : Bool) := splitAtDepth literals literals
+def splitArgs (literals : Bool) := splitAtDepth literals literals literals
 
 mutual
 def inScope (n : Nat) : Sym → Bool
@@ -734,8 +734,8 @@ private def workerArgs (tail : Bool) (depth : Nat) (layout : FieldLayout) (xs : 
 /-- A closure and its continuation often capture the same environment.
 Share identical dynamic words between them. The substitution equation at
 the call site checks that every repeated occurrence is reconstructed. -/
-private def openArgs (literals fields : Bool) (depth : Nat) (xs : List Sym) :=
-  let (ps,vs) := splitAtDepth literals fields depth 0 xs
+private def openArgs (literals fields boxed : Bool) (depth : Nat) (xs : List Sym) :=
+  let (ps,vs) := splitAtDepth literals fields boxed depth 0 xs
   if vs.length ≤ 1 || !(ps.any (fun x => x matches .pap .. | .box ..)) then (ps,vs) else
   let words := vs.eraseDups
   if words.length == vs.length then (ps,vs) else
@@ -765,7 +765,14 @@ private def callbackArgs (c : Config) (f : Nat) (xs : List Sym) :=
     (!xs.any (fun x => x matches .ref ..) &&
      (xs.any (fun x => x matches .box ..) || c.ds[f]?.any (fun d => d.body matches .cases ..)) &&
      (splitArgs true c.depth 0 xs).2.isEmpty))
-  let (ps,vs) := openArgs literals (literals || callback) c.depth xs
+  -- Try the precise representation first. If the policy declines a
+  -- boxed key, widen fields without forgetting closure discriminators.
+  let precise := literals || callback
+  let (ps,vs) := openArgs literals precise precise c.depth xs
+  let (ps,vs) := if callback && xs.any (fun x => x matches .box ..) &&
+      !c.choose ⟨f,ps,vs.length⟩ then
+      openArgs false true false c.depth xs
+    else (ps,vs)
   if xs.length > 5 && xs.any (fun x => x matches .pap _ _ [_]) &&
       !c.choose ⟨f,ps,vs.length⟩ then captureArgs xs
   else (ps,vs)
@@ -787,7 +794,7 @@ example :
 
 -- Boxing a changing counter must not generate a worker per iteration.
 example :
-    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let c : Config := ⟨[],true,3,{},fun w => w.arity == 2,some 0,2⟩
     let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.box 0 [.lit i,.ref 3]]
     (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.box 0 [.ref 1,.ref 0]] ∧
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
@@ -2120,13 +2127,43 @@ def explore (ds : Table) (l : Limits) (pick : Key → Bool) : Nat → List Key �
       let done := w::seen
       explore ds l pick k (a.code.keys.foldl (extend done) todo) done
 
-def discover (ds : Table) (l : Limits) (select : Key → Bool) (limit := 5) : List Key :=
-  let pick := fun w => fits limit ds w && select w
+private def discoverWith (ds : Table) (l : Limits) (pick : Key → Bool) : List Key :=
   let todo := ds.foldl (init := []) fun keys d =>
     match worker ds true l d (plain 0 d.params.length) pick with
     | some a => a.keys.foldl (extend []) keys
     | none => keys
   explore ds l pick l.maxWorkers todo []
+
+/-- Erase literals in product state and retain literals in closure
+    environments. Re-index dynamic references just as the emitter does. -/
+private def family? (depth : Nat) (w : Key) : Option Key := do
+  guard (w.pattern.any (· matches .pap ..) && w.pattern.any (· matches .box ..))
+  let (ps,vs) := openArgs false true false depth w.pattern
+  let general : Key := ⟨w.fn,ps,vs.length⟩
+  guard (w != general)
+  return general
+
+/-- Rediscover from the roots when a family consumes a third of the
+    per-target budget. Retaining the first few concrete workers as a
+    prelude would duplicate the loop on the path to its general version. -/
+private def crowded (depth : Nat) (keys : List Key) : List Key :=
+  let families := keys.filterMap (family? depth)
+  families.eraseDups.filter fun k => families.count k ≥ 8
+
+def discover (ds : Table) (l : Limits) (select : Key → Bool) (limit := 5) : List Key :=
+  let pick := fun w => fits limit ds w && select w
+  let keys := discoverWith ds l pick
+  let wide := crowded l.depth keys
+  if wide.isEmpty then keys else
+    discoverWith ds l fun w => pick w && !((family? l.depth w).any wide.contains)
+
+-- A stable boxed discriminator and a changing counter induce different
+-- decisions. Varying the captured constant splits the family.
+example :
+    let key := fun n => Key.mk 0 [.pap 1 2 [.lit 7,.ref 0],.box 0 [.lit n,.ref 0]] 1
+    let ks := (List.range 8).map fun i => key i.toUInt64
+    crowded 3 ks == [⟨0,[.pap 1 2 [.lit 7,.ref 0],.box 0 [.ref 1,.ref 0]],2⟩] &&
+    (crowded 3 (ks.take 7)).isEmpty := by decide +kernel
 
 def original (ds : Table) (l : Limits) (ws : List Key) (d : AnfFunDecl) : AnfFunDecl :=
   match worker ds true l d (plain 0 d.params.length) ws.contains with
