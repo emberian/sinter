@@ -222,27 +222,75 @@ private def dependentType := piE nat (piE (.sort .zero) (piE (.bvar 0) (piE nat 
 private def dependentBody := lam nat (lam (.sort .zero) (lam (.bvar 0) (lam nat (.bvar 3))))
 def dependentEnv : KEnv := {decls := [.defn root [] dependentType dependentBody none]}
 
-/-- Inserting a proof of the immediately preceding proposition changes
-the emitted arity from two to three. Both source masks still have two
-live positions. No arithmetic or application of a closure is involved. -/
+/-- The type variable is erased in both telescopes. Only an inhabitant
+of a proposition is erased. Check the index past an intervening live
+binder as well as a proof of a fully applied predicate. -/
+theorem dependent_masks :
+    paramErasureMask dependentEnv dependentType = [false,true,true,false] ∧
+    invokeMask dependentEnv [] dependentBody = [false,true,true,false] ∧
+    paramErasureMask dependentEnv (piE (.sort (.succ .zero)) (piE (.bvar 0) nat)) =
+      [true,false] ∧
+    paramErasureMask dependentEnv
+      (piE (piE nat (.sort .zero)) (piE nat (piE (.app (.bvar 1) (.bvar 0)) nat))) =
+      [true,false,true] := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
+
+theorem dependent_projection : ProjectionBody dependentEnv root [] [true,true,false] := by
+  constructor
+  · intro us f dec
+    cases us with
+    | nil =>
+      have ok : CicErasureSim.decode dependentEnv (.const root []) =
+          .ok ⟨.delta (.lam false (.lam true (.lam true (.lam false (.var 3))))),
+            [false,true,true,false]⟩ := rfl
+      rw [ok] at dec
+      cases dec
+      rfl
+    | cons u us =>
+      have bad : CicErasureSim.decode dependentEnv (.const root (u::us)) = .error .unsupported := rfl
+      rw [bad] at dec
+      contradiction
+  · intro ps ty body decl
+    have got : dependentEnv.findDecl? root =
+        some (.defn root [] dependentType dependentBody none) := rfl
+    rw [got] at decl
+    cases decl
+    exact ⟨dependent_masks.2.1,rfl⟩
+
 theorem dependent_entry :
     ConePure dependentEnv root ∧ Accepted dependentEnv ∧
     (output dependentEnv).funcs[(output dependentEnv).entryFunc]? = some (main dependentEnv) ∧
-    (main dependentEnv).params.length = 3 := by
+    (main dependentEnv).params.length = 2 := by
   refine ⟨⟨⟨_,_,_,rfl⟩,?_,by decide +kernel,checkRules_sound rfl⟩,
     accept (by decide +kernel),by witness_refl,by witness_refl⟩
   intro d hd
   obtain rfl := List.mem_singleton.mp hd
   trivial
 
-theorem tooth_dependent_slot (a b : Nat) :
+/-- The compiled entry projects the first live argument for every
+represented input and both kinds of source event. -/
+theorem dependent_simulation :
+    ConePure dependentEnv root ∧
+    ∃ p rc, compileKernelToAnf dependentEnv root = .ok (p,rc) ∧
+      PureScope p ∧ rc = perceusCompileModule p ∧
+      ∀ e vs, CicSemantics dependentEnv root e → Arguments p.funcs e.args vs →
+        ∃ v, Represents p.funcs e.reply v ∧ ∃ k, evalPureModule k p vs = some v := by
+  obtain ⟨cone,⟨_,compiled⟩,got,len⟩ := dependent_entry
+  refine ⟨cone,_,_,compiled,dependent_projection.production (x := 0) compiled got
+    ?_ len (by witness_refl) (by witness_refl)⟩
+  have all : (output dependentEnv).funcs = [main dependentEnv] := by witness_refl
+  intro w hw
+  rw [all] at hw
+  exact List.mem_singleton.mp hw
+
+theorem dependent_slot (a b : Nat) :
     let ds := (output dependentEnv).funcs
     let vs := [PureVal.nat a,.nat b]
     CicSemantics dependentEnv root ⟨[.nat a,.nat b],.nat a⟩ ∧
     CicSemantics dependentEnv root ⟨[.core (.nat a),.core (.nat b)],.core (.nat a)⟩ ∧
     Arguments ds [.nat a,.nat b] vs ∧
     Arguments ds [.core (.nat a),.core (.nat b)] vs ∧
-    ∀ k, evalPureModule k (output dependentEnv) vs = none := by
+    evalPureModule 1 (output dependentEnv) vs = some (.nat a) := by
   intro ds vs
   let erased := BoundaryValue.core .erasedTypeOrProp
   let fn := (CicErasureSim.decode dependentEnv (.const root [])).toOption.getD ⟨.erased,[]⟩
@@ -253,18 +301,7 @@ theorem tooth_dependent_slot (a b : Nat) :
       (xs := [.nat a,.erasedTypeOrProp,.erasedTypeOrProp,.nat b]) rfl rfl (by witness_refl),
     .cons (nat_rep ds a) (.cons (nat_rep ds b) .nil),
     .cons (.core (.nat a)) (.cons (.core (.nat b)) .nil),?_⟩
-  obtain ⟨_,_,got,len⟩ := dependent_entry
-  intro k
-  rw [evalPureModule,got]
-  simp only [len,vs,List.length_cons,List.length_nil]
-  rfl
-
-theorem dependent_obstruction : ¬ FrontendCicErasureSound := by
-  intro sound
-  obtain ⟨cone,⟨_,compiled⟩,_⟩ := dependent_entry
-  obtain ⟨math,_,args,_,fail⟩ := tooth_dependent_slot 17 23
-  obtain ⟨_,_,k,run⟩ := (sound.erase cone compiled).2.2 _ _ math args
-  cases (fail k).symm.trans run
+  witness_refl
 
 end Production
 end Sinter.Assurance.Erasure
