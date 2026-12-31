@@ -6,55 +6,6 @@ to its first byte. Pointers in the CIE/FDE stream use a different base,
 the address of the pointer itself. All distances are checked before
 narrowing. The checker reads both streams back from the emitted bytes. -/
 set_option autoImplicit false
-namespace Sinter.Object.NativePorts.X64Asm
-open Sinter.Backend X64
-private def portEdges : Array (List Nat) := Id.run do
-  let mut edges := Array.replicate Label.sentinel.ctorIdx []
-  let mut next := []
-  for (l,insns) in blocks.reverse do
-    let mut deps := next
-    if let some last := insns.getLast? then
-      match last.view with
-      | [0xe9,_,_,_,_] | [0xc3] | [0x0f,0x0b] => deps := []
-      | _ => pure ()
-    for e in insns do
-      for f in (e.write (CodeBuf.empty e.length)).fixups do
-        if let .func i := f.target then deps := i :: deps
-    edges := edges.set! l.ctorIdx deps
-    next := [l.ctorIdx]
-  return edges
-
-/-- Preserve the original selector numbers, including aliases of a
-shared handler. Relink in the original block order to keep fallthroughs. -/
-def slicedBlocks (mask : UInt64) : Option (List Block) := do
-  guard (selectors.length ≤ 64)
-  let active := selectors.zipIdx.filter fun (_,i) => mask &&& (1 <<< i.toUInt64) != 0
-  let mut live := Array.replicate portEdges.size false
-  let mut todo := #[]
-  for (l,_) in active do
-    unless live[l.ctorIdx]! do
-      live := live.set! l.ctorIdx true
-      todo := todo.push l.ctorIdx
-  for cursor in [:portEdges.size] do
-    let some i := todo[cursor]? | break
-    for j in portEdges[i]! do
-      unless live[j]! do
-        live := live.set! j true
-        todo := todo.push j
-  let dispatch := active.flatMap fun (l,i) => [cmpI32 rsi i,je l]
-  let body := blocks.filter fun (l,_) => live[l.ctorIdx]!
-  return (.start,prologue ++ dispatch ++ [encUd2]) :: body
-
-def portBlocksFor (m : Ir.SinterModule) (port : Nat) (argv : Bool) : Option (List Block) :=
-  let full := fun _ : Unit =>
-    let dispatch := selectors.zipIdx.flatMap fun (l,i) => [cmpI32 rsi i,je l]
-    some ((.start,prologue ++ dispatch ++ [encUd2]) :: blocks)
-  match Opt.RuntimeSlice.processSelectors m port argv with
-  | some mask => slicedBlocks mask <|> full ()
-  | none => full ()
-
-end Sinter.Object.NativePorts.X64Asm
-
 namespace Sinter.Object.DwarfUnwind
 open Sinter.Backend Sinter.Ir DebugSym
 
@@ -426,7 +377,7 @@ private def portCFI (m : SinterModule) (idx : Nat) (argv heap : Bool)
     for e in insns do
       pc := pc + e.length
       let insn := e.view
-      if insn == (encStackAlloc 12552).view || insn == (encGrp1Imm true 5 rsp 12552).view then
+      if insn == (encStackAlloc 12552).view then
         w := w.adjust pc (w.depth+12552)
       else if insn == (encGrp1Imm true 0 rsp 12552).view then w := w.adjust pc (w.depth-12552)
       else if insn == (encGrp1Imm true 5 rsp 8).view then w := w.adjust pc (w.depth+8)

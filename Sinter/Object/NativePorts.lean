@@ -240,7 +240,7 @@ def limitSpan := mem true (Encoding.two 0x0f 0x47) rcx (atReg rbp 4256)
 -- table. Spill the selector outside the 4 KiB path buffer and stat record.
 def prologue : List Encoding := [
   encPush rbp, encPush rbx, encPush r12, encPush r13, encPush r14, encPush r15,
-  subI rsp 12552, mov rbp rsp, mov r15 rdi, load r14 rdi 0, mov r12 rdx, mov r13 rcx,
+  encStackAlloc 12552, mov rbp rsp, mov r15 rdi, load r14 rdi 0, mov r12 rdx, mov r13 rcx,
   store32 rsi (atReg rbp 4352)]
 
 def selectors : List Label := [
@@ -618,7 +618,7 @@ private def portEdges : Array (List Nat) := Id.run do
 
 /-- Preserve the original selector numbers, including aliases of a
 shared handler. Relink in the original block order to keep fallthroughs. -/
-def slicePort (mask : UInt64) : Option (List UInt8) := do
+def slicedBlocks (mask : UInt64) : Option (List Block) := do
   guard (selectors.length ≤ 64)
   let active := selectors.zipIdx.filter fun (_,i) => mask &&& (1 <<< i.toUInt64) != 0
   let mut live := Array.replicate portEdges.size false
@@ -635,8 +635,21 @@ def slicePort (mask : UInt64) : Option (List UInt8) := do
         todo := todo.push j
   let dispatch := active.flatMap fun (l,i) => [cmpI32 rsi i,je l]
   let body := blocks.filter fun (l,_) => live[l.ctorIdx]!
-  let text ← assemble ((.start,prologue ++ dispatch ++ [encUd2]) :: body)
+  return (.start,prologue ++ dispatch ++ [encUd2]) :: body
+
+def slicePort (mask : UInt64) : Option (List UInt8) := do
+  let text ← assemble (← slicedBlocks mask)
   return text.data.toList
+
+/-- Expose the selected block boundaries for CFI. The caller checks that
+relocating this exact sequence reproduces the linked port bytes. -/
+def portBlocksFor (m : Ir.SinterModule) (port : Nat) (argv : Bool) : Option (List Block) :=
+  let full := fun _ : Unit =>
+    let dispatch := selectors.zipIdx.flatMap fun (l,i) => [cmpI32 rsi i,je l]
+    some ((.start,prologue ++ dispatch ++ [encUd2]) :: blocks)
+  match Opt.RuntimeSlice.processSelectors m port argv with
+  | some mask => slicedBlocks mask <|> full ()
+  | none => full ()
 
 def linuxPortFor (m : Ir.SinterModule) (port : Nat) (argv : Bool) : Option (List UInt8) :=
   match Opt.RuntimeSlice.processSelectors m port argv with
@@ -764,7 +777,7 @@ def numericStart (cfg : Launch) : Option ByteArray := do
   guard (cfg.process.isNone && !cfg.output.isIO && cfg.arity ≤ 5)
   let loads := ([rsi,rdx,rcx,r8,r9].take cfg.arity).zipIdx.map fun (r,i) =>
     load r rsp (64+8*i)
-  let init := [mov r12 rsp,subI rsp 4224,cmpMem (atReg r12 0) (cfg.arity+1).toUInt8,jne .invalid] ++
+  let init := [mov r12 rsp,encStackAlloc 4224,cmpMem (atReg r12 0) (cfg.arity+1).toUInt8,jne .invalid] ++
     arena 0 1073741824 ++ [imm rsi 128,store rax rsi 0,imm rsi 1073741824,store rax rsi 8] ++
     arena 32 33554432 ++ [imm r13 0]
   let run := [mov rdi rsp] ++ loads ++ [invoke cfg.entry,mov r12 rax,load rbx rsp 0]

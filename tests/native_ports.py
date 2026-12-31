@@ -33,8 +33,32 @@ def elf(exe):
         print(exe.name, len(rows), "ELF symbols")
         return
     data = exe.read_bytes()
-    size = struct.unpack_from("<Q", data, 96)[0]
-    assert size < len(data)
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    stride, count = struct.unpack_from("<HH", data, 54)
+    assert (stride, count) == (56, 4)
+    ph = [struct.unpack_from("<II6Q", data, phoff + stride*i) for i in range(count)]
+    assert [(kind, flags) for kind, flags, *_ in ph] == [
+        (1, 5), (1, 4), (0x6474e551, 6), (0x6474e550, 4)]
+    size = ph[0][5]
+    eh, va, length = ph[3][2], ph[3][3], ph[3][5]
+    assert size <= eh == ph[1][2] and va == ph[1][3] == 0x400000 + eh
+    assert eh + length < eh + ph[1][5] <= len(data)
+    # Decode the actual search table, including both kinds of relative
+    # pointer. Folded symbols must resolve to one physical record.
+    fmt, rel, count = struct.unpack_from("<IiI", data, eh)
+    ranges = sorted({(a, n) for a, n, _ in rows})
+    assert fmt == 0x3b031b01 and count == len(ranges) and length == 12 + 8*count
+    cie = eh + 4 + rel
+    assert cie % 8 == 0 and data[cie+8:cie+12] == b"\x04zR\0"
+    cursor = cie + 24
+    for i, (a, n) in enumerate(ranges):
+        key, ptr = struct.unpack_from("<ii", data, eh+12+8*i)
+        assert va + key == a and eh + ptr == cursor and cursor % 8 == 0
+        record, back, delta, size_pc = struct.unpack_from("<IIiI", data, cursor)
+        assert cursor+4-back == cie and 0x400000+cursor+8+delta == a and size_pc == n
+        cursor += 4 + record
+    assert cursor+4 == eh+ph[1][5] and data[cursor:cursor+4] == bytes(4)
+    assert ".lean:" in check("addr2line", "-f", "-e", exe, hex(ranges[1][0]))
     text = sorted(r for r in rows if r[2] != "_start")
     assert text[0][0] == 0x401000 and text[-1][0] + text[-1][1] == 0x400000 + size
     # Folded procedures share an exact range. Every distinct extent must
@@ -45,14 +69,17 @@ def elf(exe):
     pc, n = next((a, n) for a, n, s in text if s == "mach_process")
     port = data[pc-0x400000:pc-0x400000+n]
     pos = port.index(bytes.fromhex("83 fe 00 0f 84"))
-    start = pos + 28 * 9 + 2
-    for i in range(28):
+    # Files.lean reaches write, readFile, writeFile, append and argv.
+    # The port may also be linked in full when slicing is disabled.
+    selectors = [0, 1, 2, 4, 8] if port[pos+3*9+2] == 4 else list(range(30))
+    start = pos + len(selectors) * 9 + 2
+    for i in selectors:
         assert port[pos:pos+5] == bytes([0x83, 0xfe, i, 0x0f, 0x84])
         dest = pos + 9 + struct.unpack_from("<i", port, pos+5)[0]
         assert start <= dest < n
         pos += 9
     assert port[pos:pos+2] == bytes.fromhex("0f 0b")
-    print(exe.name, len(rows), "ELF symbols, 28 linked selectors")
+    print(exe.name, len(rows), "ELF symbols,", count, "FDEs,", len(selectors), "linked selectors")
     print(*[line for line in nm.splitlines() if line.endswith((" _start", " mach_process", " main"))], sep="\n")
 
 

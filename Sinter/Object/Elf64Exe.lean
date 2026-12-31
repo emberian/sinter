@@ -257,26 +257,37 @@ def debugBounds (img original code : ByteArray) (eh : Nat) (t : Tables) : Bool :
   let sh := u64 img 40
   let sym := u64 original (u64 original 40+128+24)
   let names := u64 original (u64 original 40+256+24)
+  img.extract 0 32 == original.extract 0 32 && img.extract 48 56 == original.extract 48 56 &&
   sh+640 == img.size && u64 img 24 == base+startOff && u64 img 32 == debugPhOff &&
   u32 img 56 == 4 + 64*65536 && u32 img 60 == 10 + 4*65536 &&
   eh % 4096 == 0 && limit ≤ eh && stop ≤ sh &&
   img.extract debugPhOff codeOff == segments limit eh t.header.size stop &&
   img.extract startOff debugPhOff == original.extract startOff debugPhOff &&
-  img.extract codeOff limit == code &&
   img.extract sh (sh+256) == original.extract (u64 original 40) (u64 original 40+256) &&
   img.extract sym names == original.extract sym names &&
-  u64 img (sh+320+24) == eh && u64 img (sh+384+24) == frame &&
+  u64 img (sh+320+24) == eh && u64 img (sh+320+32) == t.header.size &&
+  u64 img (sh+384+24) == frame && u64 img (sh+384+32) == t.frames.size &&
+  u32 img (debugPhOff+168) == gnuEhFrame.toNat &&
+  u64 img (debugPhOff+176) == eh && u64 img (debugPhOff+184) == base+eh &&
+  u64 img (debugPhOff+200) == t.header.size &&
+  img.extract codeOff limit == code &&
   img.extract eh (eh+t.header.size) == t.header && img.extract frame stop == t.frames
 
-private def packageDebug (original code : ByteArray) (ps : Array Procedure)
+def lineOff (img : ByteArray) := u64 img (u64 img 40+448+24)
+
+private def packageDebug (original code : ByteArray) (stub : List UInt8) (ps : Array Procedure)
     (rows : Array LineRow) : Option ByteArray := do
   let eh := align 4096 (original.size + labels.size)
   let t ← DwarfUnwind.emit (base+eh) ps
   let line ← debugLine rows
   (extend original (codeOff+code.size) eh t line).filter fun img =>
-    debugBounds img original code eh t
+    debugBounds img original code eh t &&
+    img.extract startOff (startOff+stub.length) == ByteArray.mk ⟨stub⟩ &&
+    lineOff img == eh + frameOff ps.size + t.frames.size &&
+    u64 img (u64 img 40+448+32) == line.size &&
+    img.extract (lineOff img) (lineOff img+line.size) == line
 
-/-- All Linux CLI executables take this path. The original image must
+/-- Freestanding Linux CLI executables take this path. The original image must
 pass the ordinary launch and symbol checks before adding the new
 segments. The initial frame has no caller at process entry. -/
 def writeWithDebug (cfg : Launch) (code : ByteArray) (xs : Symbols)
@@ -288,29 +299,39 @@ def writeWithDebug (cfg : Launch) (code : ByteArray) (xs : Symbols)
   let (ps,rows) ← DwarfUnwind.layout m wit code xs heap (cfg.arity != 0)
     (base+codeOff) sources runtime
   let root : Procedure := ⟨base+startOff,stub.length,⟨#[7,16]⟩⟩
-  packageDebug original code (#[root] ++ ps) rows
+  packageDebug original code stub (#[root] ++ ps) rows
 
 theorem writeWithDebug_certified {cfg : Launch} {code img : ByteArray} {xs : Symbols}
     {m : Ir.SinterModule} {wit : X64.X64ModWitness} {heap : Bool}
     {sources : Sources} {runtime : Nat}
     (h : writeWithDebug cfg code xs m wit heap sources runtime = some img) :
     img.extract codeOff (codeOff+code.size) = code ∧
-    ∃ original eh ps t, writeWithSymbols cfg code xs = some original ∧
+    ∃ stub original eh body ps t rows line, startBytes cfg = some stub ∧
+      img.extract startOff (startOff+stub.length) = ByteArray.mk ⟨stub⟩ ∧
+      writeWithSymbols cfg code xs = some original ∧
       checkLaunch cfg code (original.extract 0 (codeOff+code.size)) = true ∧
+      DwarfUnwind.layout m wit code xs heap (cfg.arity != 0) (base+codeOff) sources runtime =
+        some (body,rows) ∧
+      ps = #[⟨base+startOff,stub.length,⟨#[7,16]⟩⟩] ++ body ∧
       DwarfUnwind.emit (base+eh) ps = some t ∧ debugBounds img original code eh t = true ∧
+      u32 img (debugPhOff+168) = gnuEhFrame.toNat ∧
+      debugLine rows = some line ∧ img.extract (lineOff img) (lineOff img+line.size) = line ∧
       img.extract eh (eh+t.header.size) = t.header ∧
       img.extract (eh+frameOff ps.size) (eh+frameOff ps.size+t.frames.size) = t.frames := by
   simp only [writeWithDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-  obtain ⟨orig,plain,stub,_,_,_,⟨ps,rows⟩,_,pack⟩ := h
+  obtain ⟨orig,plain,stub,start,_,_,⟨ps,rows⟩,layoutEq,pack⟩ := h
   simp only [packageDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at pack
-  obtain ⟨t,emitted,_,_,filtered⟩ := pack
-  have ok := (Option.filter_eq_some_iff.mp filtered).2
+  obtain ⟨t,emitted,line,lines,filtered⟩ := pack
+  have checked := (Option.filter_eq_some_iff.mp filtered).2
+  simp only [Bool.and_eq_true, beq_iff_eq, and_assoc] at checked
+  obtain ⟨ok,stubEq,_,_,lineEq⟩ := checked
   have fields := ok
   simp only [debugBounds, Bool.and_eq_true, beq_iff_eq] at fields
-  refine ⟨?_,orig,_,_,t,plain,(writeWithSymbols_certified plain).1,emitted,ok,fields.1.2,?_⟩
-  · exact fields.1.1.1.1.1.1.2
-  · rw [← (ehFrame_certified emitted).2.2.2.1]
-    exact fields.2
+  refine ⟨fields.1.1.2,stub,orig,_,ps,_,t,rows,line,start,stubEq,plain,
+    (writeWithSymbols_certified plain).1,layoutEq,rfl,emitted,ok,
+    fields.1.1.1.1.1.1.2,lines,lineEq,fields.1.2,?_⟩
+  rw [← (ehFrame_certified emitted).2.2.2.1]
+  exact fields.2
 
 -- Return the tagged value 42. Both runtime slots are no-op returns
 -- in this allocation-free container witness.
