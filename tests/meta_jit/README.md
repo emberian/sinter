@@ -215,3 +215,43 @@ All eight inputs retained the same native and fallback names and hit counts.
 The 341 cached images had identical entry offsets, machine code and relocation
 records after excluding the provider key and checksum. Every primary and
 split module file matched stock Lean byte for byte.
+
+### Short field reads and immediate values
+
+The x86-64 bridge can fit a short field load in the five bytes of a
+call to its adapter. It uses the emitter's function relocations after
+confirming that resolving them produces the exact linked replay. Long
+displacements and tail jumps keep their adapters. Definite heap objects
+can use the same optimization to read a constructor tag. Mixed values
+still need a low-bit test before reading a header.
+
+Two consecutive checked decrements share one test in SSA. If both
+objects are immediate the program skips both calls. Otherwise it releases
+the original operands in order. Small Nat arithmetic and comparisons
+now use the raw argument registers directly. Only the slow path sets up
+a C call frame for boxed operands or overflow.
+
+| Input | Native names | Stock (s) | `6965b71` (s) | Fast paths (s) | vs `6965b71` |
+|---|---:|---:|---:|---:|---:|
+| Module | 3 | 1.833 | 0.379 | 0.325 | -14.2% |
+| Tally | 1 | 0.874 | 0.313 | 0.292 | -6.5% |
+| Rewrite | 6 | 1.761 | 0.579 | 0.530 | -8.5% |
+| Subset | 2 | 0.790 | 0.399 | 0.396 | -0.8% |
+| Ring | 1 | 1.719 | 1.813 | 1.722 | -5.0% |
+| Rify | 9 | 1.263 | 1.319 | 1.269 | -3.8% |
+| Slope | 16 | 2.746 | 2.817 | 2.733 | -3.0% |
+| Colon | 24 | 2.608 | 2.674 | 2.661 | -0.5% |
+
+Both providers used the fork's adaptive default admission with no
+provider override. Each process ran with one Lean thread and the worker
+disabled on a shared Linux x86-64 host. The table gives median elapsed
+seconds for four rotating rounds on Module through Subset and three on
+the IP97 Mathlib inputs. One traced process warmed each provider's
+separate cache before timing. The small Mathlib differences are within
+the range of variation in these runs.
+
+The four focused medians totalled 1.544 s, down 7.6% from 1.670 s.
+Stock Lean took 5.259 s. The Mathlib medians totalled 8.385 s against
+8.624 s for the previous provider and 8.336 s for stock. Both providers
+retained the same native and fallback names and hit counts on all eight
+inputs. All primary and split module files matched stock byte for byte.

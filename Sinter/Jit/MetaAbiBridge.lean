@@ -547,12 +547,12 @@ private def directBoxed (c : Context) (target : Entry) (ys : Array Arg) : Emit U
     | .localFn l => branch (Encoding.one 0xe8) l.boxed
     | .published _ _ adapter => callAt adapter
 
-private def loadWord (t : IRType) (disp : Int) : Emit Unit := do
+private def loadWord (t : IRType) (base : PReg) (disp : Int) : Encoding :=
   match width t with
   | 1 | 2 =>
-    emit (Encoding.two 0x0f (if t == .uint8 then 0xb6 else 0xb7) ++ memBaseDisp rax rax disp)
-  | 4 => emit (Encoding.one 0x8b ++ memBaseDisp rax rax disp)
-  | _ => emit (encLoad64Disp rax rax disp)
+    Encoding.two 0x0f (if t == .uint8 then 0xb6 else 0xb7) ++ memBaseDisp rax base disp
+  | 4 => Encoding.one 0x8b ++ memBaseDisp rax base disp
+  | _ => encLoad64Disp rax base disp
 
 /-- λRC borrows nullary results. The explicit IR increments acquire ownership.
     Never call a data address or run an initializer during compilation. -/
@@ -564,7 +564,7 @@ private def loadConst (c : Context) (f : FunId) (ty : IRType) : Emit Unit := do
     let addr := c.resource (.data f.mangle (width ty) (!ty.isScalar))
     if addr != 0 then
       emit (encMov64ri rax addr)
-      return ← loadWord ty 0
+      return ← emit (loadWord ty rax 0)
     -- Compiler-generated closed terms have private symbols. Link their
     -- nullary IR and memoize the owning adapter's result in this image.
     let .str _ suffix := f | failure
@@ -589,38 +589,39 @@ private def loadConst (c : Context) (f : FunId) (ty : IRType) : Emit Unit := do
     runtimeCall c "loadConst"
   if ty.isScalar then unboxRax ty
 
-/-- Both operands are borrowed. Preserve RDI and RSI until the last
-    overflow test so the runtime can promote the original small Nats. -/
+/-- Both operands are borrowed. Keep the original raw RSI and RDX until
+    the last overflow test. Only a promotion or boxed operand needs the
+    aligned C call frame and the move to the runtime argument registers. -/
 private def natOp (c : Context) (ty : IRType) (f : FunId) : Emit Unit := do
   let slow ← fresh
-  let done ← fresh
   -- The low bit of the intersection is set only for two immediates.
-  emit (encMov32rr rax rdi ++ encBinRr false 0x21 rax rsi)
+  emit (encMov32rr rax rsi ++ encBinRr false 0x21 rax rdx)
   branch (Encoding.four 0xa8 1 0x0f 0x84) slow
   match f with
   | `Nat.add =>
     -- (2a+1) - 1 + (2b+1). Carry means the tagged sum needs a heap box.
-    emit (Encoding.four 0x48 0x8d 0x47 0xff ++ encBinRr true 0x01 rax rsi)
+    emit (Encoding.four 0x48 0x8d 0x46 0xff ++ encBinRr true 0x01 rax rdx)
     branch (Encoding.two 0x0f 0x82) slow
   | `Nat.sub =>
     -- Saturate to zero on unsigned borrow, then set the tag.
-    emit (encMov64ri rcx 0 ++ encMov64rr rax rdi ++ encBinRr true 0x29 rax rsi ++
+    emit (encMov64ri rcx 0 ++ encMov64rr rax rsi ++ encBinRr true 0x29 rax rdx ++
       Encoding.four 0x48 0x0f 0x42 0xc1 ++ encGrp1Imm true 1 rax 1)
   | `Nat.mul =>
     -- The nonnegative signed 64-bit range is exactly the small Nat range.
-    emit (encMov64rr rax rdi ++ encShiftImm true 5 rax 1 ++
-      encMov64rr rcx rsi ++ encShiftImm true 5 rcx 1 ++ encImulRr true rax rcx)
+    emit (encMov64rr rax rsi ++ encShiftImm true 5 rax 1 ++
+      encMov64rr rcx rdx ++ encShiftImm true 5 rcx 1 ++ encImulRr true rax rcx)
     branch (Encoding.two 0x0f 0x80) slow
     emit (encShiftImm true 4 rax 1 ++ encGrp1Imm true 1 rax 1)
   | `Nat.decEq | `Nat.decLe | `Nat.decLt =>
     let cc := if f == `Nat.decEq then 4 else if f == `Nat.decLt then 2 else 6
-    emit (encBinRr true 0x39 rdi rsi ++ encSetccRax cc)
+    emit (encBinRr true 0x39 rsi rdx ++ encSetccRax cc)
   | _ => failure
-  branch (Encoding.one 0xe9) done
+  emit encRet
   bindLabel slow
+  emit (encPush rcx ++ encMov64rr rdi rsi ++ encMov64rr rsi rdx)
   runtimeCall c f.toString
   narrowResult ty
-  bindLabel done
+  emit (encPop rcx ++ encRet)
 
 private def applyFn (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
   if ys.isEmpty then return ← loadConst c f ty
@@ -721,19 +722,23 @@ private def runtimeType : IrType → Option IRType
 private def importArgs (mask : Array Bool) (first := 1) : Array Arg :=
   mask.mapIdx fun i erased => if erased then .erased else .var ⟨i+first⟩
 
+/-- The out-of-line adapter and a relaxed call use the same load.
+Only a definite heap pointer may read the tag byte at offset seven. -/
+private def readOp : Import → Option Encoding
+  | .heapTag => some (loadWord .uint8 rsi 7)
+  | .read off ty => do
+    guard (8 ≤ off && off < 65544)
+    return loadWord (← runtimeType ty) rsi off
+  | _ => none
+
 /-- Small leaf adapters consume raw ABI registers directly. The slow
 path can call a C function and must realign the stack on entry. -/
 private def hostEntry (c : Context) (op : Import) : Emit Unit := do
   match op with
   | .tag => emit (encMov64rr rax rsi ++ objectTag ++ encRet)
-  | .read off ty =>
-    guard (8 ≤ off && off < 65544)
-    let t ← runtimeType ty
-    if width t == 8 then emit (encLoad64Disp rax rsi off ++ encRet)
-    else
-      emit (encMov64rr rax rsi)
-      loadWord t off
-      emit encRet
+  | .heapTag | .read .. =>
+    let some load := readOp op | failure
+    emit (load ++ encRet)
   | .write off ty =>
     guard (off < 65544)
     let inst := match width (← runtimeType ty) with
@@ -771,9 +776,7 @@ private def hostEntry (c : Context) (op : Import) : Emit Unit := do
           return ← emit (Encoding.two 0xff 0xe0)
     if [`Nat.add,`Nat.sub,`Nat.mul,`Nat.decEq,`Nat.decLt,`Nat.decLe].contains f then
       guard (op.arity == 2)
-      emit (encPush rcx ++ encMov64rr rdi rsi ++ encMov64rr rsi rdx)
       natOp c (← runtimeType t) f
-      emit (encPop rcx ++ encRet)
     else framed
   | _ => framed
 where
@@ -851,6 +854,58 @@ private def prepare (c : Context) : Emit Pending := do
     guard ((← get).buf.size ≤ maxCodeBytes)
   return ⟨plan, start, imports⟩
 
+/-- A raw read takes its object in RSI and returns the word in RAX.
+With a short displacement the load fits in CALL's five bytes. -/
+private def shortRead (op : Import) : Option {e : Encoding // e.length = 5} := do
+  let load ← readOp op
+  match h : load.length with
+  | 3 => return ⟨load ++ Encoding.two 0x66 0x90, by change load.length + 2 = 5; omega⟩
+  | 4 => return ⟨load ++ Encoding.one 0x90, by change load.length + 1 = 5; omega⟩
+  | _ => none
+
+private def replaceCall (text : ByteArray) (pc : Nat) (e : {e : Encoding // e.length = 5}) :=
+  (e.val.emit CodeBuf.empty).bytes.copySlice 0 text pc 5 false
+
+/-- Every short read occupies precisely the original call slot. Keep
+all other instructions, branch targets and observation PCs in place. -/
+private theorem replaceCall_layout (text : ByteArray) (pc : Nat) (fit : pc+5 ≤ text.size)
+    (e : {e : Encoding // e.length = 5}) :
+    (replaceCall text pc e).size = text.size ∧
+    replaceCall text pc e = text.extract 0 pc ++ (e.val.emit CodeBuf.empty).bytes ++
+      text.extract (pc+5) text.size := by
+  let bytes := (e.val.emit CodeBuf.empty).bytes
+  have size : bytes.size = 5 := e.val.sized.trans e.property
+  have same : bytes.extract 0 5 = bytes := size ▸ ByteArray.extract_zero_size
+  have eq : replaceCall text pc e =
+      text.extract 0 pc ++ bytes ++ text.extract (pc+5) text.size := by
+    unfold replaceCall
+    rw [ByteArray.copySlice_eq_append]
+    change text.extract 0 pc ++ bytes.extract 0 (0+5) ++
+      text.extract (pc + min 5 (bytes.size - 0)) text.size = _
+    rw [Nat.zero_add, same, size, Nat.sub_zero, show min (5 : Nat) 5 = 5 by decide]
+  refine ⟨?_,eq⟩
+  rw [eq, ByteArray.size_append, ByteArray.size_append, ByteArray.size_extract,
+    ByteArray.size_extract, size]
+  omega
+
+/-- Obtain call sites from the emitter's relocation records. Require
+the same allocation and byte-for-byte agreement with the linked replay.
+Tail jumps must still reach the returning adapter. -/
+private def inlineReads (l : Lifted) (m : Sinter.Ir.SinterModule) (w : X64ModWitness)
+    (targets : Array Nat) (body : ByteArray) : Option ByteArray := do
+  let fn ← m.funcs[0]?
+  let t ← plannedTemplate false m fn (← decodeNative fn) (← w.funcs[0]?).alloc
+  let resolved ← t.buf.resolve (#[0] ++ targets) #[]
+  guard (resolved.bytes == body)
+  let mut out := body
+  for f in t.buf.fixups do
+    let .func (i+1) := f.target | continue
+    let some load := shortRead (← l.imports[i]?) | continue
+    let .rel32 := f.kind | none
+    guard (0 < f.offset && f.offset + 4 ≤ body.size)
+    if body[f.offset-1]! == 0xe8 then out := replaceCall out (f.offset-1) load
+  return out
+
 /-- Insert each checked body immediately before its imports. A body uses
 only local displacements. Adapter labels and relocation sites move by
 the total length of bodies inserted at or before their old offset. -/
@@ -867,7 +922,11 @@ private def publish (plans : Array Pending) : Emit Unit := do
     let some (_,w,size) := x64 l m | failure
     let shift := text.size - cursor + size
     guard (adapters.size + shift ≤ maxCodeBytes)
-    let some body := linkX64 m w size (p.imports.map (size + ·)) | failure
+    let targets := p.imports.map (size + ·)
+    let some body := linkX64 m w size targets | failure
+    let body := if l.imports.any fun op => (shortRead op).isSome then
+        (inlineReads l m w targets body).getD body
+      else body
     text := adapters.bytes.copySlice cursor text text.size (p.start - cursor) false
     text := body.copySlice 0 text text.size size false
     cursor := p.start

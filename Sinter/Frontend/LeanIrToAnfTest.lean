@@ -68,6 +68,27 @@ private def ownership : IrFnBody :=
       | .call _ _ _ i .. => some i
       | _ => none) == [1,2,3] && native l
 
+-- Without a host the cold calls trap. Only a pair of immediate words
+-- may reach the continuation. Check both operand orders and both IRs.
+#guard Id.run do
+  let b := IrFnBody.dec 1 1 true false (.dec 2 2 true true (.ret .erased))
+  let ps := #[IrParam.mk 1 false .tobject, ⟨2,false,.tobject⟩]
+  let some l := liftIrToSsa (.fdecl `dropBoth ps .tagged b 2) | return false
+  return native l && l.imports == #[.rc false 1 true false,.rc false 2 true true] &&
+    [l.ir, l.native].all fun m =>
+      returns m [1,0xffffffffffffffff] 1 &&
+      [[1,8], [8,1], [8,16]].all fun args => match evalModule 32 m args #[] with
+        | some (.trapped ..) => true
+        | _ => false
+
+private def tagTest (ty : IrType) :=
+  liftIrToSsa (.fdecl `tag #[⟨1,true,ty⟩] .tagged
+    (.case `T 1 ty [(some {name := `T.a, cidx := 0, size := 1}, .ret .erased),
+                     (none, .ret .erased)]) 1)
+
+#guard (tagTest .object).any (·.imports == #[.heapTag])
+#guard (tagTest .tobject).any (·.imports == #[.tag])
+
 -- A dead multiply can go away. The reset token and the reuse that
 -- consumes it must survive even if a field is itself erased.
 #guard (lift (.vdecl 3 .uint64 (.fap `UInt64.mul #[.var 1,.var 2]) (.ret (.var 1)))).any

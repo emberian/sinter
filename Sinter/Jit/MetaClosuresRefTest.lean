@@ -84,7 +84,7 @@ private def frame (n : Nat) :=
   #[] #[("alloc", 1)]).isSome
 #guard (compile (probe (.reset 256 ⟨1⟩)) #[] #[("reset", 1), ("decRefCold", 2)]).isNone
 
--- With one import both linkers place its target immediately after the
+-- With one unrelaxed import both linkers place its target immediately after the
 -- checked body. Verify the published raw bytes after ENDBR64, including
 -- the incoming sixth argument and the eleven-word constructor call.
 private def matchesBody (d : Decl) (rt : Runtime) : Bool := Id.run do
@@ -93,6 +93,30 @@ private def matchesBody (d : Decl) (rt : Runtime) : Bool := Id.run do
   let some (bytes, off) := compile d #[] rt | return false
   return img.imports.size ≤ 1 && img.bodyBytes > 0 &&
     bytes.extract (off+4) (off+4+img.bodyBytes) == img.text.extract 0 img.bodyBytes
+
+-- The table ABI still calls the reader. The linked provider can replace
+-- just that call with a short load, even at the last signed-byte offset.
+private def field (ty : IRType) (off : Nat) : Decl :=
+  .fdecl `field #[⟨⟨1⟩, false, .object⟩] ty
+    (.vdecl ⟨2⟩ ty (.sproj 0 off ⟨1⟩) (.ret value)) {maxVar := 2, maxJp := 0}
+
+private def inlineField (ty : IRType) (load : Array UInt8) : Bool := Id.run do
+  let d := field ty 119
+  let some img := Unified.lift d >>= Unified.emitX64 | return false
+  let some (bytes, off) := compile d #[] #[("box64",1)] | return false
+  let body := bytes.extract (off+4) (off+4+img.bodyBytes)
+  let src := img.text.extract 0 img.bodyBytes
+  for pc in [:src.size-4] do
+    if src[pc]! == 0xe8 &&
+       body == src.extract 0 pc ++ ⟨load⟩ ++ src.extract (pc+5) src.size then return true
+  return false
+
+#guard inlineField .uint8 #[0x0f,0xb6,0x46,127,0x90]
+#guard inlineField .uint16 #[0x0f,0xb7,0x46,127,0x90]
+#guard inlineField .uint32 #[0x8b,0x46,127,0x66,0x90]
+#guard inlineField .uint64 #[0x48,0x8b,0x46,127,0x90]
+#guard matchesBody (field .uint8 120) #[]
+#guard (compile (field .uint8 65536) #[] #[]).isNone
 
 #guard Id.run do
   let ps := (Array.range 6).map fun i => Param.mk ⟨i+1⟩ false .object

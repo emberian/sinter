@@ -97,6 +97,7 @@ world tokens, with none for an erased operand. Closure arguments are boxed.
 Calls, including reads of mutable headers, advance the token. -/
 inductive Import where
   | tag
+  | heapTag
   | read (offset : Nat) (ty : IrType)
   | write (offset : Nat) (ty : IrType)
   | rc (inc : Bool) (n : Nat) (check persistent : Bool)
@@ -290,6 +291,34 @@ private def expression (name : Lean.Name) (bound : Nat) (d : VReg) (ty : IrType)
 private def validParams (limit : Nat) (ps : Array IrParam) :=
   ps.all fun p => 0 < p.x && p.x ≤ limit && word p.ty
 
+/-- The two ANDs in the checked-decrement guard branch past the calls
+exactly when both arguments have the immediate bit set. -/
+theorem dropPair_guard (a b : UInt64) :
+    (evalAlu .and64 a b >>= fun t => evalAlu .and64 t 1) =
+      some (if a.toNat % 2 = 1 ∧ b.toNat % 2 = 1 then 1 else 0) := by
+  have lo (x : UInt64) : x &&& 1 = if x.toNat % 2 = 1 then 1 else 0 := by
+    apply UInt64.toNat_inj.mp
+    split <;> simp only [UInt64.toNat_and, UInt64.toNat_one, UInt64.toNat_zero,
+      Nat.and_one_is_mod] <;> omega
+  change some (a &&& b &&& 1) = _
+  rw [UInt64.and_assoc, lo b]
+  split <;> simp_all only [lo a, UInt64.and_zero, and_true, and_false, ↓reduceIte]
+
+/-- Two adjacent checked decrements need no calls when both words are
+immediate. A heap operand takes the original pair in source order. -/
+private def dropPair (a b : VReg) (first second : Import) : Emit Unit := do
+  let both ← fresh
+  let scalar ← fresh
+  emit (.alu .and64 both a b)
+  emit (.aluImm .and64 scalar both 1)
+  let slow := (← get).blocks.size.toUInt16
+  close (.brCond scalar (slow+1) 0 0 slow 0 0 (← get).token)
+  discard <| start #[]
+  invoke (← fresh) first #[a]
+  invoke (← fresh) second #[b]
+  close (.br (slow+1) 0 0 (← get).token)
+  discard <| start #[]
+
 /-- Emit continuations before join bodies. Each branch reads its entire
 argument window in the predecessor, so a jump is a parallel assignment.
 Deferred labels keep even nested joins forward in block order. -/
@@ -331,7 +360,7 @@ private def lower (name : Lean.Name) (limit : Nat) (scope : List Nat)
     let mut r ← read x
     unless ty.scalar do
       let t ← fresh
-      invoke t .tag #[r]
+      invoke t (if ty == .object then .heapTag else .tag) #[r]
       r := t
     for (a,k) in alts, n in [:alts.length] do
       if n+1 == alts.length then next k
@@ -349,6 +378,10 @@ private def lower (name : Lean.Name) (limit : Nat) (scope : List Nat)
         next k
         let miss ← start #[]
         modify fun s => {s with code := s.code.set! pc (.brCond test miss 0 0 hit 0 0 tok)}
+  | .dec x n true p (.dec y m true q k) =>
+    let fuel+1 := fuel | failure
+    dropPair (← read x) (← read y) (.rc false n true p) (.rc false m true q)
+    lower name limit scope k fuel
   | .inc x n check persistent k | .dec x n check persistent k =>
     invoke (← fresh) (.rc (b matches .inc ..) n check persistent) #[← read x]
     next k

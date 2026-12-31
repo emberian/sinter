@@ -37,7 +37,7 @@ private def checkMixed : IO Unit := do
   runMixed (caller `wide target) target (caller `narrow single) single
 
 @[extern "sinter_test_rc"] opaque runRC
-  (shared testTag bump drop replace discard : Decl) : IO Unit
+  (shared testTag bump drop replace discard dropBoth : Decl) : IO Unit
 
 private def checkRC : IO Unit := do
   let unary := fun name borrow ty body => Decl.fdecl name #[⟨⟨1⟩, borrow, .tobject⟩] ty body
@@ -56,7 +56,9 @@ private def checkRC : IO Unit := do
         (.ret (.var ⟨4⟩)))) { maxVar := 4, maxJp := 0 }
   let discard := unary `discard false .tobject
     (.vdecl ⟨2⟩ .tobject (.reset 2 ⟨1⟩) (.dec ⟨2⟩ 1 true false (.ret .erased)))
-  runRC shared testTag bump drop replace discard
+  let dropBoth := Decl.fdecl `dropBoth #[⟨⟨1⟩, false, .tobject⟩, ⟨⟨2⟩, false, .tobject⟩] .tagged
+    (.dec ⟨1⟩ 1 true false (.dec ⟨2⟩ 1 true false (.ret .erased))) {maxVar := 2, maxJp := 0}
+  runRC shared testTag bump drop replace discard dropBoth
 
 private def checkPayload : IO Unit := do
   let types : Array IRType := #[.usize, .float, .float32, .uint32, .uint16, .uint8]

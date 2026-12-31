@@ -189,9 +189,15 @@ LEAN_EXPORT lean_obj_res sinter_test_payload(obj pack, obj read_double, obj read
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+struct drop_mark { unsigned *order, digit; };
+static void record_drop(void *data) {
+    struct drop_mark *m = data;
+    *m->order = 10 * *m->order + m->digit;
+}
+
 // The raw probes expose intermediate counts that an owning adapter would hide.
 LEAN_EXPORT lean_obj_res sinter_test_rc(obj shared, obj test_tag, obj bump, obj drop,
-                                      obj replace, obj discard) {
+                                      obj replace, obj discard, obj drop_both) {
     if (!cls) cls = lean_register_external_class(count_drop, visit);
     void *ctx = api->boxed.create(), *s, *t, *b, *d;
     if (!ctx || !api->compile_pair(ctx, shared, &s) || !api->compile_pair(ctx, test_tag, &t) ||
@@ -201,13 +207,30 @@ LEAN_EXPORT lean_obj_res sinter_test_rc(obj shared, obj test_tag, obj bump, obj 
     uint64_t (*dec1)(void *, obj) = d;
     obj (*swap)(obj, obj) = api->boxed.compile(ctx, replace);
     obj (*clear)(obj) = api->boxed.compile(ctx, discard);
-    if (!s || !t || !b || !d || !swap || !clear) abort();
+    obj (*release)(obj, obj) = api->boxed.compile(ctx, drop_both);
+    if (!s || !t || !b || !d || !swap || !clear || !release) abort();
     lean_dec(shared);
     lean_dec(test_tag);
     lean_dec(bump);
     lean_dec(drop);
     lean_dec(replace);
     lean_dec(discard);
+    lean_dec(drop_both);
+
+    // Exercise both sides of the paired tag test and observe release order.
+    lean_external_class *ordered = lean_register_external_class(record_drop, visit);
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        unsigned order = 0;
+        struct drop_mark first = {&order, 1}, second = {&order, 2};
+        obj a = (mask & 1) ? lean_alloc_external(ordered, &first) : lean_box(0);
+        obj b = (mask & 2) ? lean_alloc_external(ordered, &second) : lean_box(1);
+        if (mask & 2) lean_mark_mt(b);
+        if (release(a, b) != lean_box(0) || order != (mask == 3 ? 12 : mask)) abort();
+    }
+    unsigned drops = 0;
+    obj alias = lean_alloc_external(cls, &drops);
+    lean_inc(alias);
+    if (release(alias, alias) != lean_box(0) || drops != 1) abort();
 
     lean_object persistent = {.m_rc = 0, .m_tag = 42};
     obj frozen[] = {lean_box(42), &persistent};
