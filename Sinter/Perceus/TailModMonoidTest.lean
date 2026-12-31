@@ -52,8 +52,8 @@ private def natFold (op : NumOp) (flip := false) : AnfModule :=
           (.letVal 4 (.runtimeCall (.numeric op) args) (.ret (.var 4))))] none }],0⟩
 
 set_option maxRecDepth 32768 in
-/-- #tooth. Do not select saturating subtraction or turn a sum that
-    exceeds the scalar interpreter's domain into a wrapped result. -/
+/-- #tooth. Refuse saturating subtraction. Both the input and worker
+    must produce the exact natural sum across the small payload limit. -/
 theorem tooth_exact_worker :
     let m := tailModMonoid (natFold .add)
     let rev := tailModMonoid (natFold .add true)
@@ -62,8 +62,8 @@ theorem tooth_exact_worker :
     (evalPureModule 64 rev (triple 7 15 20) == some (.scalar 42)) = true ∧
     m.funcs.length = 2 ∧
     (evalPureModule 64 m (triple 7 15 20) == some (.scalar 42)) = true ∧
-    (evalPureModule 64 m overflow).isNone = true ∧
-    (evalPureModule 64 (natFold .add) overflow).isNone = true ∧
+    (evalPureModule 64 m overflow == some (.nat 0x4000000000000000)) = true ∧
+    (evalPureModule 64 (natFold .add) overflow == some (.nat 0x4000000000000000)) = true ∧
     (tailModMonoid (natFold .sub)).funcs.length = 1 := by decide +kernel
 
 def countdown : AnfModule :=

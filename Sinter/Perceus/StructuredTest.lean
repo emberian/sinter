@@ -341,7 +341,8 @@ private def witness : AnfModule :=
   let arm := AnfAlt.mk 2 false [7] (.ret (.var 7))
   let edge := fun a => AnfExp.letVal 4 (.ctorBox 2 [a]) (.jmp 8 [.var 4])
   let choice := AnfExp.ifScalar (.var 1) (edge (.var 11)) (edge (.var 13))
-  ⟨[⟨"test",[(1,.owned),(11,.owned),(13,.owned)],.jp 8 [2] (.cases 2 [arm] none) choice,14,{}⟩],0⟩
+  ⟨[{name := "test", params := [(1,.owned),(11,.owned),(13,.owned)],
+     body := .jp 8 [2] (.cases 2 [arm] none) choice, nextFreshId := 14}],0⟩
 
 #guard (Specialize.count (run witness)).box == 0
 #guard [0,1].all fun c =>
@@ -359,7 +360,8 @@ private def sample (eff : Bool) : AnfModule :=
     (.ifScalar (.var 2) (.ret (.var 1)) step)
   let pair := AnfExp.letVal 2 (.ctorBox 0 [.var 0,.scalar 42]) (.ret (.var 2))
   let prod := if eff then AnfExp.letVal 1 (.runtimeCall (.ref .ptrEq) [.var 0,.var 0]) pair else pair
-  ⟨[⟨"loop",[(0,.owned),(1,.owned)],loop,10,{}⟩,⟨"prod",[(0,.owned)],prod,4,{}⟩],0⟩
+  ⟨[{name := "loop", params := [(0,.owned),(1,.owned)], body := loop, nextFreshId := 10},
+    {name := "prod", params := [(0,.owned)], body := prod, nextFreshId := 4}],0⟩
 
 -- Count producer calls syntactically only on the loop back edge.
 #guard match (LoopInvariant.run (sample false)).funcs[0]!.body with
