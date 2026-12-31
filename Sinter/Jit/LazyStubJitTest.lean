@@ -107,6 +107,21 @@ private def six : AnfModule :=
        (.letVal 10 (.prim .mul (.var 9) (.var 5)) (.ret (.var 10))))))}]}
 
 private def abiSmoke : IO Unit := do
+  -- A specialized match on a pair of UInt32s can leave the untagged
+  -- index's representation on the signature. Reading tagged 1 as a raw
+  -- word would turn the test 1 < 3 into 3 < 3.
+  let some indices := Program.ofRuntimeAnf {funcs := [
+    {name := "inBounds", params := [(0,.borrowed)]
+     signature := {slots := [(1,.rawWord 64,false)],result := .tagged63}
+     body := .letVal 1 (.prim .bitOr (.var 0) (.scalar 0))
+       (.letVal 2 (.prim .bitOr (.var 1) (.scalar 0))
+       (.letVal 3 (.prim .lt (.var 2) (.scalar 3)) (.ret (.var 3))))}]}
+    | throw (IO.userError "specialized layout")
+  Native.withSession indices false fun s => do
+    for (i,want) in [(1,3),(2,3),(3,1)] do
+      let args := [tagScalar i]
+      check ((← s.invoke args) == want) "specialized index representation"
+      check (answer (evalModule 128 indices.eager args #[]) == some want) "SSA index representation"
   let some p := Program.ofAnf six | throw (IO.userError "stack argument layout")
   Native.withSession p false fun s => do
     let args := [1,2,3,4,5].map tagScalar

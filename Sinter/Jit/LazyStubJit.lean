@@ -47,7 +47,9 @@ procedures. RC insertion and SSA generation are suspended together.
 Closed-object interning is disabled because it depends on source order. -/
 def ofRuntimeAnf (m : AnfModule) (fuel := 512) : Option Program := do
   guard (m.entryFunc < m.funcs.length)
-  let m := freshenModule m
+  -- Specialization can leave a let's raw representation on the signature.
+  -- The runtime lowerer reads the binder itself when choosing word coercions.
+  let m := freshenModule {m with funcs := m.funcs.map AnfFunDecl.closeSlots}
   let rt := Runtime.runtimeFuncs
   let (users,abi) := LowerM.lowerModuleWith (#[] : Array (Thunk SinterFunc))
     (fun acc calls c d =>
