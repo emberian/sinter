@@ -327,8 +327,7 @@ theorem direct_addr (h : Stream s pc (Arm64.encAddReg true 13 16 (Arm64.physGprO
     inRange,BitVec.ofNat_add,Examples.input_eq x,BitVec.add_assoc]
 
 /-- First payload word in arena zero. The pinned path uses ADD and an
-    unsigned immediate. This is a different instruction class from the
-    unsupported indexed word at displacement zero. -/
+    unsigned immediate for both header and payload words. -/
 theorem direct_word (v : ArenaView) (x : UInt64)
     (a : p.locOf arg = .physGpr j) (d : p.locOf data = .physGpr i)
     (em : Arm64.heapBodySlot? fn p fo pc (slot store arg data tok out 8) = some enc)

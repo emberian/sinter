@@ -116,18 +116,20 @@ theorem cyclic_simulates (o : Oracle) (x : UInt64) (ar : Array ArenaView)
     (ev : evalModule fuel program [x] ar = some (.returned rv ar' sn)) :
     ∃ w n s k, X64.emitModuleX64 program = some (image,w) ∧
       checkNativeModuleX64 program image w = true ∧
-      runX64Steps prof o n (x64CallEntry image [x]) 0 = some (s,k) ∧
+      runX64Steps prof o n (x64ModuleCallEntry program image w [x] ar) 0 = some (s,k) ∧
       s.cpu.gpr.rax = rv.toBitVec ∧ s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 := by
-  obtain ⟨w,ok⟩ := emitted
-  obtain ⟨g,start,dx,dy⟩ := initSegment (x64CallEntry image [x]).cpu.gpr
+  obtain ⟨w,ok,zero⟩ := emitted
+  have initial := X64MachineInv.entry program image w [x] ar
+  rw [zero] at initial
+  obtain ⟨g,start,dx,dy⟩ := initSegment (x64ModuleCallEntry program image w [x] ar).cpu.gpr
   obtain ⟨y,_,u,eval,seg,ax⟩ := simulate x.toNat x x 0 0 0 rfl ar [] g
-    (x64CallEntry image [x]).cpu.gpr.r15 dx dy
+    (x64ModuleCallEntry program image w [x] ar).cpu.gpr.r15 dx dy
   have entry (limit : Nat) : evalModule limit program [x] ar =
       runSteps limit program (first x ar) := by
     rw [evalModule_eq_indexed,runSteps_eq_indexed]; rfl
   rw [entry] at ev
   have same : rv = y := return_unique ev ((entrySteps x ar _).trans eval)
-  obtain ⟨⟨s,k⟩,⟨n,run⟩,inv⟩ := start.trans seg _ (X64MachineInv.entry image [x]) o 0
+  obtain ⟨⟨s,k⟩,⟨n,run⟩,inv⟩ := start.trans seg _ initial o 0
   have regs : s.cpu.gpr = u := inv.regs
   exact ⟨w,n,s,k,ok,X64.emitModuleX64_sound ok,run,by rw [regs,same,ax],inv.rip,by rw [regs,inv.sp]; rfl⟩
 

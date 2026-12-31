@@ -1,130 +1,99 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.X64Examples
+import Sinter.Assurance.Arm64Examples
+import Sinter.Cert.ModuleEntry
 import Sinter.Cert.CfgX86Memory
 
 set_option autoImplicit false
-set_option maxRecDepth 32768
-set_option maxHeartbeats 3000000
+set_option maxRecDepth 65536
+set_option maxHeartbeats 4000000
 
-namespace Sinter.Assurance
-open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Cert.Compositional Sinter.Cert.Cfg
-open Sinter.Cert.Cfg.X ZellicX86 Trjitt.Tactics.ZellicX86Sim
-open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
+namespace Sinter.Assurance.Example
+open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Cert.Compositional Sinter.Cert.Cfg.X ZellicX86
 
-namespace Example
-namespace Sixth
-open ZellicX86.Decode
+-- Leave the large, oracle-parametric reduction to the kernel. The proof
+-- term is just Eq.refl true, checked against the actual run below.
+open Lean Meta Elab Tactic in
+local elab "run_refl" : tactic => do
+  let g ← getMainGoal
+  g.assign (← mkEqRefl (mkConst `Bool.true))
+  replaceMainGoal []
 
-def image : ByteArray := ⟨#[
-  73,137,243,73,137,210,76,137,207,73,137,201,72,139,116,36,8,
-  72,133,246,15,132,2,0,0,0,235,254,190,42,0,0,0,72,137,240,195,
-  190,42,0,0,0,72,137,240,195]⟩
+def X64Result (o : Oracle) (m : SinterModule) (args : List UInt64)
+    (ar : Array ArenaView) (fuel n : Nat) (v : UInt64) : Prop :=
+  checkModuleWf m = true ∧ evalModule fuel m args ar = some (.returned v ar []) ∧
+  ∃ c w, X64.emitModuleX64 m = some (c,w) ∧ checkNativeModuleX64 m c w = true ∧
+    CallImage.fits c ar = true ∧
+    let start := x64ModuleCallEntry m c w args ar
+    start.cpu.rip = BitVec.ofNat 64 (0x20000 + w.funcs[m.entryFunc.toNat]!.entryOff) ∧
+    ∃ s k, runX64Steps prof o n start 0 = some (s,k) ∧
+      s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 ∧ s.cpu.gpr.rax = v.toBitVec
 
-def args : List UInt64 := [0,0,0,0,0,0]
+private theorem result {o : Oracle} {m : SinterModule} {args : List UInt64} {ar : Array ArenaView}
+    {fuel n : Nat} {v : UInt64} (wf : checkModuleWf m = true)
+    (ev : evalModule fuel m args ar = some (.returned v ar []))
+    (ok : ((X64.emitModuleX64 m).any fun (c,w) => CallImage.fits c ar &&
+      (runX64Steps prof o n (x64ModuleCallEntry m c w args ar) 0).any fun (t,_) =>
+        decide (t.cpu.rip = 0x100 ∧ t.cpu.gpr.rsp = 0x12000 ∧ t.cpu.gpr.rax = v.toBitVec)) = true) :
+    X64Result o m args ar fuel n v := by
+  cases e : X64.emitModuleX64 m with
+  | none => simp [e] at ok
+  | some pair =>
+    obtain ⟨c,w⟩ := pair
+    simp only [e,Option.any_some,Bool.and_eq_true] at ok
+    refine ⟨wf,ev,c,w,e,X64.emitModuleX64_sound e,ok.1,rfl,?_⟩
+    cases h : runX64Steps prof o n (x64ModuleCallEntry m c w args ar) 0 with
+    | none => simp [h] at ok
+    | some pair =>
+      obtain ⟨s,k⟩ := pair
+      rw [h] at ok
+      exact ⟨s,k,rfl,of_decide_eq_true ok.2⟩
 
-private def Avoids (s : State) (o : Oracle) (k : Nat) :=
-  ∀ n t j, runX64Steps prof o n s k = some (t,j) → t.cpu.rip ≠ 0x100
+/-- Function zero still spins. The public entry selects function one. -/
+theorem selected_returns (o : Oracle) :
+    wrongEntry.entryFunc = 1 ∧ X64Result o wrongEntry [] #[] 2 3 42 :=
+  ⟨rfl,result wrongEntry_ok.1 wrongEntry_eval (by run_refl)⟩
 
-private def Miss (pc : Addr) := ∀ s, Ready image s pc → ∀ o k, Avoids s o k
+/-- The original sixth-argument branch must take the zero arm. TEST
+    requests an undefined AF bit, but the branch only inspects ZF. -/
+theorem sixth_returns (o : Oracle) :
+    X64Result o sixM [0,0,0,0,0,0] #[] 3 10 42 :=
+  result (by decide +kernel) rfl (by run_refl)
 
-variable {s t : State} {o : Oracle} {k j : Nat} {pc : Addr}
+theorem eight_returns (o : Oracle) :
+    eightM.entryFunc = 1 ∧ X64Result o eightM eightArgs #[Examples.arena] 3 15 42 :=
+  ⟨rfl,result (by decide +kernel) rfl (by run_refl)⟩
 
-private theorem before (ne : s.cpu.rip ≠ 0x100) (run : runX64Steps prof o 1 s k = some (t,j))
-    (tail : Avoids t o j) : Avoids s o k := by
-  rintro (_|n) u l h
-  · cases h; exact ne
-  · rw [Nat.add_comm,runX64Steps_add,run] at h
-    exact tail n u l h
+theorem compare_returns (o : Oracle) :
+    X64Result o Examples.compareSelf [9] #[] 4 10 1 :=
+  result Examples.compare_source.1 Examples.compare_source.2 (by run_refl)
 
-private theorem loop : Miss 0x2001a := by
-  intro s h o k n
-  induction n generalizing s k with
-  | zero =>
-    intro t j run; cases run; rw [h.rip]; decide
-  | succ n ih =>
-    have back : s.cpu.rip.add (jmp (.inl (-2))).length + delta (.inl (-2)) = 0x2001a := by
-      rw [h.rip]; decide +kernel
-    obtain ⟨t,j,r,g⟩ := branch h.tf (.inl (-2)) (h.bytes (by decide +kernel)) (by rw [back]; rfl) o k
-    rw [back] at g
-    intro u l run
-    rw [Nat.add_comm,runX64Steps_add,r] at run
-    exact ih t (h.next g rfl rfl) j u l run
+/-- The table, payload and frame coexist across the wrapper tail call. -/
+theorem word_returns (o : Oracle) :
+    X64Result o Examples.readWord [0] #[Examples.arena] 4 14 42 :=
+  result (by decide +kernel) rfl (by run_refl)
 
-private theorem move (d r : Reg) (sp : d ≠ rsp) (bp : d ≠ rbp)
-    (ne : pc ≠ 0x100) (bytes : loaded image pc (mov64rr d r) = true)
-    (tail : Miss (pc.add (mov64rr d r).length)) : Miss pc := by
-  intro s h o k
-  obtain ⟨t,j,r,g⟩ := Data.run d (.mov r) h.tf rfl (h.bytes bytes) o k
-  rw [h.rip] at g
-  exact before (by rw [h.rip]; exact ne) r (tail t
-    (h.next g (gprs_get_set_ne _ sp _) (gprs_get_set_ne _ bp _)) o j)
+theorem byte_returns (o : Oracle) :
+    X64Result o Examples.readByte [0] #[Examples.arena] 4 14 42 :=
+  result Examples.byte_source.2.1 Examples.byte_source.2.2 (by run_refl)
 
-/-- The first incoming stack word aliases the hard-coded view pointer. -/
-private theorem fromStack (h : Ready image s 0x2000c) :
-    Update s (mov64rm rsi rsp 8) rsi 0x12020 := by
-  have bytes := h.bytes (bs := mov64rm rsi rsp 8) (by decide +kernel)
-  have perm : Access8 s 0x12000 .read := by
-    intro i lt
-    rw [h.mem,h.pk]
-    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
-    rcases this with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide +kernel
-  have value : word s.proc.mm.mem 0x12000 = 0x12020 := by rw [h.mem]; decide +kernel
-  rw [← value]
-  refine decodeStep h.tf bytes (fun f => decode_mov64rm _ f rsi rsp 8) ?_
-  dsimp only [exec,Sem.mov,readOp,memRef,effOffset,Prog.read]
-  trjitt_x86_req
-  have addr : s.cpu.gpr.get rsp + 0 * BitVec.ofNat 64 1 +
-      BitVec.ofNat 64 (Decode.sext 32 64 (8 : Int32).toUInt32.toNat) = 0x12000 := by
-    change s.cpu.gpr.rsp + 0 * 1#64 + 8#64 = _
-    rw [h.sp]; decide +kernel
-  rw [addr,show (64 / 8 : Nat) = 8 from rfl,access _ _ _ _ (by exact h.ac) (by exact perm)]
-  trjitt_x86_req
-  refine ⟨_,rfl,rfl,rfl,rfl,h.tf,?_,rfl,rfl,rfl⟩
-  simp [setWidth_64_self,word]
+/-- In the same state, check all three argument words, both header
+    records, the arena-zero pin and the unaligned, cross-page payload. -/
+theorem second_view_entry :
+    (X64.emitModuleX64 (readSecond 8)).any (fun (c,w) =>
+      let ar := #[Examples.arena,secondView]
+      let s := x64ModuleCallEntry (readSecond 8) c w eightArgs ar
+      let g := s.cpu.gpr
+      let mem := s.proc.mm.mem
+      CallImage.fits c ar && checkNativeModuleX64 (readSecond 8) c w &&
+        decide (word mem (g.rsp + 8) = 6 ∧ word mem (g.rsp + 16) = 12 ∧
+          word mem (g.rsp + 24) = 24 ∧ g.rdi = g.r15 ∧ g.r11 = 0x8000 ∧
+          word mem g.r15 = g.r11 ∧ word mem (g.r15 + 8) = 15 ∧
+          word mem (g.r15 + 16) = 16 ∧ word mem (g.r15 + 24) = 0 ∧
+          word mem (g.r15 + 32) = 0x8ff5 ∧ word mem (g.r15 + 40) = 15 ∧
+          word mem (g.r15 + 48) = 16 ∧ word mem (g.r15 + 56) = 0 ∧
+          mem.check prof.feat s.cpu.pkru .read 0x8ffd = none ∧
+          mem.check prof.feat s.cpu.pkru .read 0x9004 = none ∧
+          word mem 0x8ffd = 0x0807060504030201)) = true := by decide +kernel
 
-private theorem dispatch : Miss 0x2000c := by
-  intro s h o k
-  obtain ⟨t,j,r,p⟩ := fromStack h o k
-  refine before (by rw [h.rip]; decide) r ?_
-  rw [h.rip] at p
-  have ht : Ready image t 0x20011 := h.next p rfl rfl
-  obtain ⟨u,l,r',b,z⟩ := testReg ht.tf rsi (ht.bytes (by decide +kernel)) o j
-  refine before (by rw [ht.rip]; decide) r' ?_
-  rw [ht.rip] at b
-  have hu : Ready image u 0x20014 := ht.next b rfl rfl
-  obtain ⟨v,q,r'',c⟩ := conditional hu.tf (ccOf false) (.inr 2) (hu.bytes (by decide +kernel))
-    (by rw [hu.rip]; decide +kernel) o l
-  refine before (by rw [hu.rip]; decide) r'' ?_
-  rw [p.gprs_eq,gprs_get_set_self] at z
-  have zf : u.cpu.rflags.zf = false := z
-  simp [hu.rip,ccOf,X64Cond.code,Rflags.cond,zf] at c
-  exact loop v (hu.next c rfl rfl) o q
-
-private theorem entry : Miss 0x20000 := by
-  apply move r11 rsi (by decide) (by decide) (by decide +kernel) (by decide +kernel)
-  apply move r10 rdx (by decide) (by decide) (by decide +kernel) (by decide +kernel)
-  apply move rdi r9 (by decide) (by decide) (by decide +kernel) (by decide +kernel)
-  apply move r9 rcx (by decide) (by decide) (by decide +kernel) (by decide +kernel)
-  exact dispatch
-
-/-- Fixing the entry index alone does not fix the calling convention.
-    An all-zero input returns 42 in the source and loops in machine code. -/
-theorem counterexample (o : Oracle) :
-    ∃ w, sixM.entryFunc = 0 ∧ checkModuleWf sixM = true ∧ X64.emitModuleX64 sixM = some (image,w) ∧
-      checkNativeModuleX64 sixM image w = true ∧
-      evalModule 3 sixM args #[] = some (.returned 42 #[] []) ∧
-      ¬ ∃ n s k, runX64Steps prof o n (x64CallEntry image args) 0 = some (s,k) ∧ s.cpu.rip = 0x100 := by
-  have h : (X64.emitModuleX64 sixM).any (fun p => decide (p.1.data.toList = image.data.toList)) = true :=
-    by decide +kernel
-  obtain ⟨⟨⟨⟨bytes⟩⟩,w⟩,ok⟩ := Option.isSome_iff_exists.mp
-    (show (X64.emitModuleX64 sixM).isSome = true by decide +kernel)
-  rw [ok] at h
-  have eq : bytes = image.data.toList := of_decide_eq_true h
-  rw [eq] at ok
-  refine ⟨w,rfl,by decide +kernel,ok,X64.emitModuleX64_sound ok,by rfl,?_⟩
-  rintro ⟨n,s,k,r,pc⟩
-  exact entry _ ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩ o 0 n s k r pc
-
-end Sixth
-end Example
-end Sinter.Assurance
+end Sinter.Assurance.Example

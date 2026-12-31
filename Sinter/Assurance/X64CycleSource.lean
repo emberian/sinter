@@ -28,16 +28,9 @@ def image : ByteArray := ⟨#[
   72,141,127,3,235,237,72,137,254,76,137,255,65,95,233,0,0,0,0,
   72,141,182,232,3,0,0,72,137,240,195]⟩
 
-theorem emitted : ∃ w, X64.emitModuleX64 program = some (image,w) := by
-  have h : (X64.emitModuleX64 program).any (fun p => decide (p.1.data.toList = image.data.toList)) = true :=
-    by decide +kernel
-  cases e : X64.emitModuleX64 program with
-  | none => rw [e] at h; contradiction
-  | some pair =>
-    obtain ⟨⟨⟨bytes⟩⟩,w⟩ := pair
-    rw [e] at h
-    have eq : bytes = image.data.toList := of_decide_eq_true h
-    exact ⟨w,by rw [eq]⟩
+theorem emitted : ∃ w, X64.emitModuleX64 program = some (image,w) ∧
+    w.funcs[program.entryFunc.toNat]!.entryOff = 0 :=
+  emittedAtZero _ _ (by decide +kernel)
 
 def header (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSnap) : ExecState :=
   { funcId := 0,blkId := 1,pc := 2,regs := #[init,0,0,x,y,0,0,a,b,0]

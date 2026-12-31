@@ -30,9 +30,10 @@ def summarize (d : AnfFunDecl) : Summary :=
 private def word (b : CodeBuf) (n : Nat) := b.pushU32LE n.toUInt32
 private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 
--- The compiler tag partitions calling conventions independently of the
--- file format. Change it whenever code generation or replay changes ABI.
-private def compilerTag := "sinter-4.37.1-abi4"
+-- Partition both lookup routes and exact signatures by template revision.
+-- ARM revision 5 replaces CSINC and indexed transfers. Keep x64 hits.
+private def compilerTag (arm : Bool) :=
+  if arm then "sinter-4.37.1-abi5" else "sinter-4.37.1-abi4"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -42,7 +43,7 @@ deriving instance Hashable for KExpr
 instantiations of a declaration can occupy different entry slots. -/
 private def sourceId (cone : DeclConeHash) (name : String) (pattern : UInt64)
     (ordinal : Nat) (arm heap : Bool) : DeclConeHash :=
-  let mode := mixHash (hash compilerTag) (hash (arm,heap))
+  let mode := mixHash (hash (compilerTag arm)) (hash (arm,heap))
   (mixHash cone.1 (mixHash mode (hash name)),mixHash cone.2 (mixHash pattern ordinal.toUInt64))
 
 private def putKey (b : CodeBuf) (id : DeclConeHash) :=
@@ -114,7 +115,7 @@ private structure UnitKey where
 
 private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : List SinterSlot)
     (heap arm : Bool) : Option UnitKey := do
-  let mut b := blob (CodeBuf.empty |>.put compilerTag.toUTF8 |>.push8 heap.toUInt8 |>.push8 arm.toUInt8)
+  let mut b := blob (CodeBuf.empty |>.put (compilerTag arm).toUTF8 |>.push8 heap.toUInt8 |>.push8 arm.toUInt8)
     f.name.toUTF8
   b := ((b.push8 f.arity).push8 f.retTy.code).pushU16LE f.numRegs
   let abi := s.abi

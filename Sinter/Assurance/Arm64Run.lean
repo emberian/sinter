@@ -2,6 +2,7 @@
 import Sinter.Assurance.Arm64Control
 import Sinter.Assurance.Arm64Examples
 import Sinter.Cert.CfgArm
+import Sinter.Cert.ModuleEntry
 
 /-! Symbolic execution rules at static offsets in a concrete text image.
     PCs, displacements and register numbers are static. Inputs, memory,
@@ -228,13 +229,20 @@ theorem input_eq (x : UInt64) : x.toBitVec = BitVec.ofNat 64 x.toNat := by
 
 /-- The relay is the first seven words of both images. Its table
     pointer is preserved through the tail transfer. -/
-theorem relay_step (m : SinterModule) (which : m = loop ∨ m = count) (x : UInt64) :
-    let start := armCallEntry (code m) 0 [x]
+theorem relay_step (m : SinterModule) (which : m = loop ∨ m = count) (x : UInt64)
+    (w : Arm64.Arm64ModWitness) (ar : Array ArenaView)
+    (zero : w.funcs[m.entryFunc.toNat]!.entryOff = 0) :
+    let start := armModuleCallEntry m (code m) w [x] ar
     let t := run 7 start
     At m 28 t ∧ G t 1 = BitVec.ofNat 64 x.toNat ∧ G t 30 = 0x100 ∧
       G t 31 = armStackTop ∧ G t 18 = G start 18 := by
-  let u := armCallEntry (code m) 0 [x]
-  have a : At m 0 u := by constructor <;> with_unfolding_all rfl
+  let u := armModuleCallEntry m (code m) w [x] ar
+  have a : At m 0 u := by
+    refine ⟨?_,?_,?_⟩
+    · with_unfolding_all rfl
+    · rw [← zero]
+      exact (armModuleCallEntry_registers m (code m) w [x] ar).1
+    · with_unfolding_all rfl
   have sp : G u 31 = armStackTop := by with_unfolding_all rfl
   obtain ⟨b,_,gb⟩ := a.adjust true 64 (by decide) (by rcases which with rfl|rfl <;> static_word)
   have bs : G (stepi u) 31 = BitVec.ofNat 64 131008 := by rw [gb,ite_eq_left rfl,sp]; rfl
@@ -254,14 +262,15 @@ theorem relay_step (m : SinterModule) (which : m = loop ∨ m = count) (x : UInt
     G (run 7 u) 30 = 0x100 ∧ G (run 7 u) 31 = armStackTop ∧ G (run 7 u) 18 = G u 18
   refine ⟨h,?_,?_,?_,?_⟩ <;>
     simp only [run] <;>
-    simp [gh,gg,gf,ge,gd,gc,gb,name,← input_eq] <;> try with_unfolding_all rfl
+    simp [gh,gg,gf,ge,gd,gc,gb] <;> try with_unfolding_all rfl
 
 /-- Tail transfer through the ordinary frame setup/teardown followed by
     an arbitrary number of backward jumps. -/
-theorem loop_arm (x : UInt64) :
-    ∃ n, let t := run n (armCallEntry (code loop) 0 [x])
-      Returned 0 t ∧ G t 18 = G (armCallEntry (code loop) 0 [x]) 18 := by
-  obtain ⟨start,arg,lr,base,res⟩ := relay_step loop (.inl rfl) x
+theorem loop_arm (x : UInt64) (w : Arm64.Arm64ModWitness) (ar : Array ArenaView)
+    (zero : w.funcs[loop.entryFunc.toNat]!.entryOff = 0) :
+    ∃ n, let t := run n (armModuleCallEntry loop (code loop) w [x] ar)
+      Returned 0 t ∧ G t 18 = G (armModuleCallEntry loop (code loop) w [x] ar) 18 := by
+  obtain ⟨start,arg,lr,base,res⟩ := relay_step loop (.inl rfl) x w ar zero
   obtain ⟨n,ok,pos,val,sp,platform,_⟩ := loop_header x.toNat start x.toNat_lt arg
   refine ⟨7+n,?_⟩
   dsimp only

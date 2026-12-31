@@ -85,11 +85,18 @@ def evidence (contract : Lean.Name) : Evidence :=
     ⟨#[``Allocator.alloc_refines, ``Allocator.retain_release, ``Allocator.Example.last_slot],
      #[``Allocator.capacity_trap, ``Allocator.Example.no_slot]⟩
   else if contract == ``X64UniversalIsaSound then
-    ⟨#[``emitModuleX64_multifunc_simulates_zellic, ``Cycle.cyclic_simulates],
-     #[``Example.universal_counterexample, ``Example.Sixth.counterexample]⟩
+    ⟨#[``emitModuleX64_multifunc_simulates_zellic, ``Cycle.cyclic_simulates,
+       ``Example.selected_returns, ``Example.sixth_returns, ``Example.eight_returns,
+       ``Example.compare_returns, ``Example.byte_returns, ``Example.word_returns,
+       ``Example.second_view_entry],
+     #[``Example.stack_mutation, ``Example.mutations]⟩
   else if contract == ``Arm64UniversalIsaSound then
-    ⟨#[``loop_simulates_arm, ``count_simulates_arm],
-     #[``compare_counterexample, ``Examples.tooth_byte_no_return]⟩
+    ⟨#[``loop_simulates_arm, ``count_simulates_arm, ``Compare.body,
+       ``Examples.selected_returns, ``Examples.sixth_returns, ``Examples.eight_returns,
+       ``Examples.compare_returns, ``Examples.all_comparisons, ``Examples.byte_returns, ``Examples.word_returns,
+       ``Examples.second_view_returns, ``Examples.masked_widths, ``Examples.vector_transfer,
+       ``Examples.indexed_heap_word, ``Examples.retain_paths],
+     #[``Sinter.Cert.IsaSimulation.ArmLimit.no_return]⟩
   else if contract == ``apex_streaming_delta_daemon_and_reflection_sound then
     ⟨#[``Sinter.Daemon.liveDaemon_batch_equiv, ``Sinter.Cert.sinter_decide_sound,
        ``Sinter.Cert.sinter_decide_anf], #[]⟩

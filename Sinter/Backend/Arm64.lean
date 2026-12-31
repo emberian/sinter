@@ -18,7 +18,7 @@ Compiles `SinterModule` directly to standalone AAPCS64 / Apple Darwin ARM64 mach
    - Frame `x29` (`fp`), `x30` (`lr`), 16-byte-aligned `sp`; must-tail `tailCall` tears down the
      frame restoring `sp = sp₀`, `x29, x30`, `x19..x23` and executes `B imm26 calleeEntry` (`O(1)` stack).
 2. **Branchless Power-of-Two Masked Memory (`sliceLoad` / `sliceStore`)**:
-   Emits `and x13, x13, x14; ldr/str ..., [x15, x13]` — zero conditional bounds branch.
+   Emits `and x13, x13, x14; add x15, x15, x13; ldr/str ..., [x15]` — zero conditional bounds branch.
 3. **Pure-Kernel `LNSym` (`Arm.Decode.decode_raw_inst` & `Arm.Exec.stepi`) Theorems**:
    Proved directly against upstream `Arm.Exec`. Each public proof is audited by
    `sinter-check-env`.
@@ -199,7 +199,7 @@ def encMsubReg (is64 : Bool) (rd rn rm ra : AReg) : UInt32 :=
   (if is64 then (0x9B008000 : UInt32) else 0x1B008000) ||| (rField rm <<< 16) |||
     (rField ra <<< 10) ||| (rField rn <<< 5) ||| rField rd
 
-/-- `CSINC Xd, XZR, XZR, invert(cond)` (`CSET Xd, cond`). -/
+/-- AArch64 condition field for CMP consumers. -/
 def armCondCode : CmpCond → UInt32
   | .eq  => 0x0 -- EQ
   | .ne  => 0x1 -- NE
@@ -212,12 +212,16 @@ def armCondCode : CmpCond → UInt32
   | .sgt => 0xC -- GT
   | .sge => 0xA -- GE
 
-def encCset64 (rd : AReg) (cc : CmpCond) : UInt32 :=
-  let invCond := (armCondCode cc) ^^^ 1
-  (0x9A9F07E0 : UInt32) ||| (invCond <<< 12) ||| rField rd
-
 def encCsel64 (rd rn rm : AReg) (condCode : UInt32) : UInt32 :=
   (0x9A800000 : UInt32) ||| (rField rm <<< 16) ||| ((condCode &&& 15) <<< 12) ||| (rField rn <<< 5) ||| rField rd
+
+/-- MOVZ preserves NZCV. X13 is dead after the compare or carry operation.
+    The pinned conditional-select executor supports CSEL but rejects CSINC. -/
+def materializeCond (rd : AReg) (condCode : UInt32) : Encoding :=
+  encMovImm64 x13 1 ++ Encoding.word (encCsel64 rd x13 xsp condCode)
+
+def encCset64 (rd : AReg) (cc : CmpCond) : Encoding :=
+  materializeCond rd (armCondCode cc)
 
 def encFcsel (double : Bool) (rd rn rm : AReg) (cc : UInt32) : UInt32 :=
   (if double then 0x1E600C00 else 0x1E200C00 : UInt32) ||| (rField rm <<< 16) |||
@@ -267,6 +271,27 @@ def encFmovSFromW (vd wn : AReg) : UInt32 :=
 
 def encFmovWFromS (wd vn : AReg) : UInt32 :=
   (0x1E260000 : UInt32) ||| (rField vn <<< 5) ||| rField wd
+
+/-- Immediate-offset slice transfers. The address is already computed and
+    the scaled offset fits in twelve bits. LNSym implements GPR byte, W and
+    X transfers, plus SIMD H and Q transfers. H28 keeps halfword accesses
+    single and exact-width. FMOV copies bits without conversion. -/
+def sliceTransfer (w : MemWidth) (store zext : Bool) (rt rn : AReg)
+    (off : Nat := 0) : Encoding :=
+  let op := fun (base : UInt32) (r : AReg) => Encoding.word
+    (base ||| ((off / w.bytes).toUInt32 <<< 10) ||| (rField rn <<< 5) ||| rField r)
+  let extend := fun (bits : UInt32) =>
+    if store || zext then Encoding.nil else
+      -- SBFM Xt, Xt, #0, #(bits-1) (SXTB, SXTH or SXTW)
+      Encoding.word ((0x93400000 : UInt32) ||| ((bits - 1) <<< 10) ||| (rField rt <<< 5) ||| rField rt)
+  match w with
+  | .w8 => op (if store then 0x39000000 else 0x39400000) rt ++ extend 8
+  | .w16 =>
+    if store then Encoding.word (encFmovSFromW v28 rt) ++ op 0x7d000000 v28
+    else op 0x7d400000 v28 ++ Encoding.word (encFmovWFromS rt v28) ++ extend 16
+  | .w32 => op (if store then 0xb9000000 else 0xb9400000) rt ++ extend 32
+  | .w64 => Encoding.word (if store then encStr64UOff rt rn off else encLdr64UOff rt rn off)
+  | .w128 => Encoding.word (if store then encStr128UOff rt rn off else encLdr128UOff rt rn off)
 
 /-! ## 3. Stack Frame & Per-Slot Deterministic ARM64 Machine Templates -/
 
@@ -501,8 +526,9 @@ private def stackWord (store : Bool) (off : Nat) : Encoding :=
   if off < 32768 then
     Encoding.word (if store then encStr64UOff x13 xsp off else encLdr64UOff x13 xsp off)
   else
-    encMovImm64 x14 off.toUInt64 ++
-    Encoding.word (if store then encStrReg .w64 x13 xsp x14 else encLdrReg .w64 true x13 xsp x14)
+    -- Shifted-register ADD interprets register 31 as XZR. Copy SP first.
+    encMovImm64 x14 off.toUInt64 ++ encMov64 x15 xsp ++
+    Encoding.word (encAddReg true x14 x15 x14) ++ sliceTransfer .w64 store true x13 x14
 
 private def stackStart (fn : SinterFunc) (plan : AllocPlan) (heap : Bool)
     (table := usesTable fn) (calls := hasCalls fn) : Nat :=
@@ -579,7 +605,7 @@ def emitFpSimdArm64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (i
       let fcmpOpc : UInt32 := if is64 then 0x1E602000 else 0x1E202000
       loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++
       Encoding.word (fcmpOpc ||| (rField v29 <<< 16) ||| (rField v28 <<< 5)) ++
-      Encoding.word ((0x9A9F07E0 : UInt32) ||| ((armCc ^^^ 1) <<< 12) ||| rField x0) ++ -- CSET X0, cond
+      materializeCond x0 armCc ++
       storeFromIntoVReg plan x0 dst
     match op with
     | .f32FromBitsI32 => loadVRegInto plan s1 x0 ++ Encoding.word (encFmovSFromW v28 x0) ++ storeSimdFrom plan v28 dst
@@ -703,7 +729,7 @@ def emitFpSimdArm64 (plan : AllocPlan) (opCode : UInt8) (dst s1 s2 s3 : VReg) (i
       Encoding.word ((0x4E083C00 : UInt32) ||| (rField v28 <<< 5) ||| rField x13) ++
       Encoding.word ((0x4E183C00 : UInt32) ||| (rField v28 <<< 5) ||| rField x14) ++
       Encoding.word (encOrrReg true x13 x13 x14) ++
-      Encoding.word (encCmpReg true x13 xsp) ++ Encoding.word (encCset64 x0 .ne) ++ storeFromIntoVReg plan x0 dst
+      Encoding.word (encCmpReg true x13 xsp) ++ encCset64 x0 .ne ++ storeFromIntoVReg plan x0 dst
     | .i8x16Add     => loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ neon3 0x4E208400 v28 v28 v29 ++ storeSimdFrom plan v28 dst
     | .i8x16Sub     => loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ neon3 0x6E208400 v28 v28 v29 ++ storeSimdFrom plan v28 dst
     | .i8x16Eq      => loadSimdInto plan s1 v28 ++ loadSimdInto plan s2 v29 ++ neon3 0x6E208C00 v28 v28 v29 ++ storeSimdFrom plan v28 dst
@@ -966,14 +992,14 @@ def emitBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocP
         Encoding.word (encAndReg true x15 x15 x0) ++
         Encoding.word (encCmpReg true x15 x0) ++
         Encoding.word ((0xBA000000 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x0) ++ -- ADCS X0, X13, X14
-        Encoding.word (encCset64 x15 .uge)
+        encCset64 x15 .uge
       | .subBorrow64 =>
         encMovImm64 x0 1 ++
         Encoding.word (encAndReg true x15 x15 x0) ++
         encMovImm64 x0 0 ++
         Encoding.word (encCmpReg true x0 x15) ++
         Encoding.word ((0xDA000000 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x0) ++ -- SBCS X0, X13, X14
-        Encoding.word (encCset64 x15 .ult)
+        encCset64 x15 .ult
       | .umulWide64 =>
         Encoding.word (encMulReg true x0 x13 x14) ++
         Encoding.word ((0x9BC07C00 : UInt32) ||| (rField x14 <<< 16) ||| (rField x13 <<< 5) ||| rField x15) -- UMULH X13, X14
@@ -985,7 +1011,7 @@ def emitBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocP
     let (lhs, rn) := gprInput plan s1 x13
     let (rhs, rm) := gprInput plan s2 x14
     let (rd, wb) := gprOutput plan dst
-    some (lhs ++ rhs ++ Encoding.word (encCmpReg (!is32) rn rm) ++ Encoding.word (encCset64 rd cc) ++ wb)
+    some (lhs ++ rhs ++ Encoding.word (encCmpReg (!is32) rn rm) ++ encCset64 rd cc ++ wb)
   | .select ty dst cond vt vf =>
     some <|
     if ty == .f32 || ty == .f64 then
@@ -1009,29 +1035,23 @@ def emitBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocP
   | .sliceLoad w zext dst vid idx _ disp =>
     if vid >= 1024 then none else
     some <|
-    let addrMask := emitSliceAddress plan vid idx disp
+    let addr := emitSliceAddress plan vid idx disp ++ Encoding.word (encAddReg true x15 x15 x13)
     if w == .w128 then
-      addrMask ++ Encoding.word (encLdr128Reg v28 x15 x13) ++ storeSimdFrom plan v28 dst
+      addr ++ sliceTransfer w false zext v28 x15 ++ storeSimdFrom plan v28 dst
     else
       let (rd, wb) := gprOutput plan dst
-      -- Use the unsigned-offset form decoded by Arm.Exec. X15 is a
-      -- dedicated address scratch, disjoint from all allocated values.
-      if w == .w64 then
-        addrMask ++ Encoding.word (encAddReg true x15 x15 x13) ++
-          Encoding.word (encLdr64UOff rd x15 0) ++ wb
-      else addrMask ++ Encoding.word (encLdrReg w zext rd x15 x13) ++ wb
+      addr ++ sliceTransfer w false zext rd x15 ++ wb
   | .sliceStore w _ vid idx valReg _ disp =>
     if vid >= 1024 then none else
     some <|
-    let addrMask := emitSliceAddress plan vid idx disp
+    let pre := emitSliceAddress plan vid idx disp
+    let add := Encoding.word (encAddReg true x15 x15 x13)
     if w == .w128 then
-      addrMask ++ loadSimdInto plan valReg v28 ++ Encoding.word (encStr128Reg v28 x15 x13)
+      -- Finish the address before loadSimdInto can reuse X13.
+      pre ++ add ++ loadSimdInto plan valReg v28 ++ sliceTransfer w true false v28 x15
     else
       let (valBytes, rt) := gprInput plan valReg x0
-      if w == .w64 then
-        addrMask ++ valBytes ++ Encoding.word (encAddReg true x15 x15 x13) ++
-          Encoding.word (encStr64UOff rt x15 0)
-      else addrMask ++ valBytes ++ Encoding.word (encStrReg w rt x15 x13)
+      pre ++ valBytes ++ add ++ sliceTransfer w true false rt x15
   | .atomicLoad64 dst _ o vid i _ d =>
     if vid >= 1024 then none else
     some (atomicAddress plan vid i d ++
@@ -1233,30 +1253,32 @@ def heapPrologue (fn : SinterFunc) (plan : AllocPlan) :=
     else frameSetup fn plan true ++ incoming fn plan true
 
 private def heapMov (w : MemWidth) (store zext : Bool) (reg index : AReg) (disp : UInt32) : Encoding :=
-  let indexed := fun i => Encoding.word (if store then encStrReg w reg heapBase i
-                                        else encLdrReg w zext reg heapBase i)
-  if disp == 0 then indexed index
-  else if w == .w64 && disp % 8 == 0 then
-    Encoding.word (encAddReg true x13 heapBase index) ++
-    Encoding.word (if store then encStr64UOff reg x13 disp.toNat
-                   else encLdr64UOff reg x13 disp.toNat)
+  let access := fun i off =>
+    Encoding.word (encAddReg true x13 heapBase i) ++ sliceTransfer w store zext reg x13 off
+  if disp.toNat % w.bytes == 0 && disp.toNat / w.bytes < 4096 then
+    access index disp.toNat
   else
-    -- ADD immediate has twelve bits. Never truncate a large byte offset.
+    -- An unaligned or large displacement must participate in the byte sum.
     let adjust := if disp < 4096 then Encoding.word (encAddSubImm true false x13 index disp)
       else encMovImm64 x14 disp.toUInt64 ++ Encoding.word (encAddReg true x13 index x14)
-    adjust ++ indexed x13
+    adjust ++ access x13 0
 
 -- TST, CMP and CBZ all branch to the result move. The count is the
 -- low word. CMN detects overflow before any write to the full header.
 def retainWord (plan : AllocPlan) (arg dst : VReg) : Encoding :=
   let (pre,x) := gprInput plan arg x13
-  pre ++ Encoding.word ((0xF240001F : UInt32) ||| (rField x <<< 5)) ++
-    Encoding.word 0x54000141 ++
-    Encoding.word (encAddSubImm true true xsp x 128 ||| 0x20000000) ++
-    Encoding.word 0x54000103 ++ heapMov .w64 false true x14 x 0 ++
+  -- Keep the address in X15 across the update. A spilled argument lives
+  -- in X13 until the result move, including on the counted path.
+  let update := Encoding.word (encAddReg true x15 heapBase x) ++
+    Encoding.word (encLdr64UOff x14 x15 0) ++
     Encoding.word 0x340000CE ++ Encoding.word 0x310005DF ++ Encoding.word 0x54000041 ++
     Encoding.word encBrk ++ Encoding.word (encAddSubImm true false x14 x14 1) ++
-    heapMov .w64 true false x14 x 0 ++ storeFromIntoVReg plan x dst
+    Encoding.word (encStr64UOff x14 x15 0)
+  pre ++ Encoding.word ((0xF240001F : UInt32) ||| (rField x <<< 5)) ++
+    Encoding.word ((0x54000001 : UInt32) ||| (((update.length + 12) / 4).toUInt32 <<< 5)) ++
+    Encoding.word (encAddSubImm true true xsp x 128 ||| 0x20000000) ++
+    Encoding.word ((0x54000003 : UInt32) ||| (((update.length + 4) / 4).toUInt32 <<< 5)) ++
+    update ++ storeFromIntoVReg plan x dst
 
 def heapBodySlotWith? (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan) (offs : Array Nat)
     (pc : Nat) (sl : SinterSlot) : Option Encoding :=
@@ -1334,7 +1356,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         let (pre,x) := gprInput plan a x13
         let (dst,wb) := gprOutput plan d
         some (pre ++ Encoding.word (encAddSubImm (!is32) true xsp x n.toUInt32 ||| 0x20000000) ++
-          Encoding.word (encCset64 dst cc) ++ wb)
+          encCset64 dst cc ++ wb)
       | .flags _ imm =>
         let (pre, lhs) := gprInput plan a x13
         match imm with

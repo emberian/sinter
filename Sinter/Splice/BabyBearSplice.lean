@@ -2,7 +2,6 @@
 import Lean.Elab.Deriving.ToExpr
 import Sinter.Runtime.RuntimeWf
 import Sinter.Splice.SbpfBackend
-import Sinter.Cert.CheckNative
 
 /-!
 # Universal BabyBear `F_{p^5}` Multiplier Splice, `sol_sha256` Syscall Splice, Hybrid Handler & `#tooth` Suite (`Sinter.Splice.BabyBearSplice`)

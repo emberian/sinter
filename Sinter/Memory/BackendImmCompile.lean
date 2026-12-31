@@ -610,29 +610,26 @@ open Arm64
 theorem sliceLoad (c : Context) (fn : SinterFunc) (w : MemWidth) (z : Bool)
     (dst v i tok : UInt16) (d : UInt32) (ok : ¬v ≥ 1024) :
     let p := c.plan
-    let addr := emitSliceAddress p v i d
+    let addr := emitSliceAddress p v i d ++ Encoding.word (encAddReg true x15 x15 x13)
     (emitBodySlot fn p c.offsets c.pc (.sliceLoad w z dst v i tok d)).view =
       (if w == MemWidth.w128 then
-        addr ++ Encoding.word (encLdr128Reg v28 x15 x13) ++ storeSimdFrom p v28 dst
+        addr ++ sliceTransfer w false z v28 x15 ++ storeSimdFrom p v28 dst
        else
         let (r,save) := gprOutput p dst
-        if w == .w64 then
-          addr ++ Encoding.word (encAddReg true x15 x15 x13) ++ Encoding.word (encLdr64UOff r x15 0) ++ save
-        else addr ++ Encoding.word (encLdrReg w z r x15 x13) ++ save).view := by
+        addr ++ sliceTransfer w false z r x15 ++ save).view := by
   simp only [emitBodySlot,emitBodySlot?,emitBodySlotWith?,ok,↓reduceIte,Option.getD_some]
 
 theorem sliceStore (c : Context) (fn : SinterFunc) (w : MemWidth)
     (out v i x tok : UInt16) (d : UInt32) (ok : ¬v ≥ 1024) :
     let p := c.plan
     let addr := emitSliceAddress p v i d
+    let add := Encoding.word (encAddReg true x15 x15 x13)
     (emitBodySlot fn p c.offsets c.pc (.sliceStore w out v i x tok d)).view =
       (if w == MemWidth.w128 then
-        addr ++ loadSimdInto p x v28 ++ Encoding.word (encStr128Reg v28 x15 x13)
+        addr ++ add ++ loadSimdInto p x v28 ++ sliceTransfer w true false v28 x15
        else
         let (pre,r) := gprInput p x x0
-        if w == .w64 then
-          addr ++ pre ++ Encoding.word (encAddReg true x15 x15 x13) ++ Encoding.word (encStr64UOff r x15 0)
-        else addr ++ pre ++ Encoding.word (encStrReg w r x15 x13)).view := by
+        addr ++ pre ++ add ++ sliceTransfer w true false r x15).view := by
   simp only [emitBodySlot,emitBodySlot?,emitBodySlotWith?,ok,↓reduceIte,Option.getD_some]
 end A
 

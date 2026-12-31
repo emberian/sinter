@@ -415,6 +415,8 @@ def XEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
     ∀ i a, args[i]? = some a →
       ([r.rsi,r.rdx,r.rcx,r.r8,r.r9][i]?.getD (read (r.rsp + BitVec.ofNat 64 (8*(i-4))))) = a.toBitVec
 
+/-- X0 is the view table. User arguments occupy X1 through X7, then
+eight-byte stack slots starting at SP. The return address is in X30. -/
 def AEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords) (vs : Arenas) (s : ArmState) :=
   let sp := read_gpr 64 31 s
   ImageAt (ARead s) origin img ∧
@@ -423,8 +425,8 @@ def AEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
     (read_pc s).toNat = aBase + entry ∧ read_pc s ≠ read_gpr 64 30 s ∧ Contents (ARead s) vs ∧
     TableAt (fun a => read_mem_bytes 8 a s) (read_gpr 64 0 s) vs ∧ sp.toNat % 16 = 0 ∧
     ∀ i a, args[i]? = some a →
-      (if i < 5 then read_gpr 64 (BitVec.ofNat 5 (i+1)) s
-       else read_mem_bytes 8 (sp + BitVec.ofNat 64 (8*(i-5))) s) = a.toBitVec
+      (if i < 7 then read_gpr 64 (BitVec.ofNat 5 (i+1)) s
+       else read_mem_bytes 8 (sp + BitVec.ofNat 64 (8*(i-7))) s) = a.toBitVec
 
 def XExit (s t : ZellicX86.State) : StepOutcome → Prop
   | .returned v mem _ =>

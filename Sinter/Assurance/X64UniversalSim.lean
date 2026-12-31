@@ -10,11 +10,8 @@ import Sinter.Assurance.X64Recursive
 import Sinter.Assurance.X64Source
 import Sinter.Assurance.X64Branch
 
-/-! The two positive whole-image results cover Example.recursive and
-    Cycle.program. The fixed x64CallEntry starts at offset zero even when
-    the source uses a different entry. It also reads a view pointer where
-    the sixth scalar argument should be. See Example.universal_counterexample
-    and Example.Sixth.counterexample for accepted images that never return. -/
+/-! The inductive paths cover Example.recursive and Cycle.program.
+    X64Entry covers procedure selection and the incoming argument page. -/
 
 set_option autoImplicit false
 set_option maxRecDepth 32768
@@ -86,29 +83,32 @@ theorem emitModuleX64_multifunc_simulates_zellic
     {code : ByteArray} {w : X64.X64ModWitness} (emit : X64.emitModuleX64 recursive = some (code,w))
     (o : Oracle) {x rv : UInt64} {a a' : Array ArenaView} {sn : List ObserveSnap} {fuel : Nat}
     (bound : x.toNat ≤ 255) (ev : evalModule fuel recursive [x] a = some (.returned rv a' sn)) :
-    ∃ n s k, runX64Steps prof o n (x64CallEntry code [x]) 0 = some (s,k) ∧
+    ∃ n s k, runX64Steps prof o n (x64ModuleCallEntry recursive code w [x] a) 0 = some (s,k) ∧
       s.cpu.gpr.rax = rv.toBitVec ∧ s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 := by
-  obtain ⟨wit,real⟩ := emitted
+  obtain ⟨wit,real,zero⟩ := emitted
   rw [emit] at real
-  cases real
+  obtain ⟨e1,e2⟩ := Prod.mk.inj (Option.some.inj real)
+  subst code wit
+  have initial := X64MachineInv.entry recursive image w [x] a
+  rw [zero] at initial
   cases fuel with
   | zero => contradiction
   | succ fuel =>
     rw [enterEval] at ev
-    obtain ⟨u,jump,arg,_,_⟩ := tail (x64CallEntry image [x]).cpu.gpr [0x100] (by decide)
+    obtain ⟨u,jump,arg,_,_⟩ := tail (x64ModuleCallEntry recursive image w [x] a).cpu.gpr [0x100] (by decide)
     obtain ⟨y,f,e,run,r,_⟩ := recursive_segment x.toNat x rfl u arg 0x100 (by decide +kernel)
       [] [] .root (by simp; omega) 0 a
     have same : rv = y := return_unique ev e
-    obtain ⟨⟨s,k⟩,⟨n,steps⟩,inv⟩ := jump.trans run _ (X64MachineInv.entry image [x]) o 0
+    obtain ⟨⟨s,k⟩,⟨n,steps⟩,inv⟩ := jump.trans run _ initial o 0
     have regs : s.cpu.gpr = f := inv.regs
     exact ⟨n,s,k,steps,by rw [regs,same,r],inv.rip,by rw [regs,inv.sp]; rfl⟩
 
 theorem recursive_witness (o : Oracle) :
     checkModuleWf recursive = true ∧ evalModule 23 recursive [4] #[] = some (.returned 12 #[] []) ∧
     ∃ code w, X64.emitModuleX64 recursive = some (code,w) ∧ checkNativeModuleX64 recursive code w = true ∧
-      ∃ n s k, runX64Steps prof o n (x64CallEntry code [4]) 0 = some (s,k) ∧
+      ∃ n s k, runX64Steps prof o n (x64ModuleCallEntry recursive code w [4] #[]) 0 = some (s,k) ∧
         s.cpu.gpr.rax = 12 ∧ s.cpu.rip = 0x100 ∧ s.cpu.gpr.rsp = 0x12000 := by
-  obtain ⟨w,ok⟩ := emitted
+  obtain ⟨w,ok,_⟩ := emitted
   have ev : evalModule 23 recursive [4] #[] = some (.returned 12 #[] []) := by
     rw [evalModule_eq_indexed]; rfl
   exact ⟨by decide +kernel,ev,image,w,ok,X64.emitModuleX64_sound ok,

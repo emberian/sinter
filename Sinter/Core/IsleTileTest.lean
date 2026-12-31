@@ -126,8 +126,8 @@ def unfusedIndex :=
   X64.encMov64rr X64.rax X64.rsi ++ X64.encShiftImm true 4 X64.rax 3 ++
   X64.encBinRr true 0x01 X64.rax X64.rbx ++ X64.encLoad64Disp X64.r12 X64.rax 24
 
-def unfusedTag : Words :=
-  [0x9240002d,0xf10001bf,Arm64.encCset64 13 .ne,0xb500004d]
+def unfusedTag :=
+  bytesA [0x9240002d,0xf10001bf] ++ (Arm64.encCset64 13 .ne).view ++ bytesA [0xb500004d]
 
 #tooth indexSavings :
   unfusedIndex.view.length = 14 ∧ (sibBytes .array false).length = 5 ∧
@@ -135,7 +135,7 @@ def unfusedTag : Words :=
   (bytesA (fieldsA false)).length = 4
 
 #tooth tagSizes :
-  (bytesA unfusedTag).length = 16 ∧ (bytesA tagA).length = 8 ∧
+  unfusedTag.length = 20 ∧ (bytesA tagA).length = 8 ∧
   (bytesA [0x37000041]).length = 4 ∧ tagX.length = 4
 
 def inlineBoundsX :=

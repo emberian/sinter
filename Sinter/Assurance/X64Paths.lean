@@ -26,11 +26,15 @@ structure X64MachineInv (code : ByteArray) (s : State) (pc : Addr) (g : Gprs) (x
 namespace X64MachineInv
 variable {code : ByteArray} {pc q v : Addr} {g f : Gprs} {xs ys : Words} {s t : State}
 
-theorem entry (code : ByteArray) (args : List UInt64) :
-    X64MachineInv code (x64CallEntry code args) 0x20000 (x64CallEntry code args).cpu.gpr [0x100] := by
-  refine ⟨World.entry ..,rfl,rfl,rfl,by decide,?_,trivial⟩
-  have rd : readBytes (x64CallEntry code args).proc.mm.mem (top 1) 8 = [0,1,0,0,0,0,0,0] := by rfl
-  change word (x64CallEntry code args).proc.mm.mem (top 1) = 0x100
+theorem entry (m : SinterModule) (code : ByteArray) (w : X64.X64ModWitness)
+    (args : List UInt64) (ar : Array ArenaView) :
+    let start := x64ModuleCallEntry m code w args ar
+    X64MachineInv code start (BitVec.ofNat 64 (0x20000 + w.funcs[m.entryFunc.toNat]!.entryOff))
+      start.cpu.gpr [0x100] := by
+  let start := x64ModuleCallEntry m code w args ar
+  refine ⟨World.moduleEntry ..,rfl,rfl,rfl,by decide,?_,trivial⟩
+  have rd : readBytes start.proc.mm.mem (top 1) 8 = [0,1,0,0,0,0,0,0] := by rfl
+  change word start.proc.mm.mem (top 1) = 0x100
   rw [word,rd]
   decide +kernel
 

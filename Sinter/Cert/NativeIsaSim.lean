@@ -239,7 +239,8 @@ def checkIsaSimFragment (m : SinterModule) : Bool :=
 /-- Initial stack pointer for universal ARM64 straight-line simulation (16-byte aligned). -/
 def armStackTop : BitVec 64 := 0x20000#64
 
-/-- Generic AAPCS64 entry state for arbitrary emitted `code`, `entryOff`, and `args` (`≤ 5` args). -/
+/-- Scalar certificate state for ≤ 5 arguments with no arena inputs.
+    For public module calls use `armModuleCallEntry` in `Sinter.Cert.ModuleEntry`. -/
 def armCallEntry (code : ByteArray) (entryOff : Nat) (args : List UInt64) : ArmState :=
   let base : ArmState :=
     write_pc (BitVec.ofNat 64 entryOff) <|
@@ -4158,6 +4159,9 @@ instruction counts as input. A failed fetch, trap, wrong PC, or wrong bank
 rejects the replay. The lifting theorem below uses allocator non-aliasing to
 turn these local effects into agreement with the SSA register file. -/
 
+/-- Scalar certificate state for byte offset zero and ≤ 5 arguments.
+    Its fixed test view starts at RSP + 8. Public calls use
+    `x64ModuleCallEntry` in `Sinter.Cert.ModuleEntry`. -/
 def x64CallEntry (code : ByteArray) (args : List UInt64) : State :=
   let s := Scalar.x64Entry code (args[0]?.getD 0) (args[1]?.getD 0)
   let count := (code.size + 4095) / 4096

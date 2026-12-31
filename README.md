@@ -344,11 +344,15 @@ open Sinter.Assurance.AssuranceLedger
 #eval dualSilicon
 ```
 
-The ISA results cover particular recursive and looping programs.
-The counterexamples show where stronger claims fail, including x86-64
-entry and stack argument placement and ARM64 instruction coverage in
-the pinned execution model. The ledger keeps these program proofs
-separate from universal stage instances.
+[ModuleEntry](Sinter/Cert/ModuleEntry.lean) starts at the procedure selected
+by the emission witness. The arena table takes the first argument register.
+On x86-64 the sixth user word starts at RSP + 8. On ARM64 the eighth starts
+at SP. The [x86-64](Sinter/Assurance/X64Entry.lean) and
+[ARM64](Sinter/Assurance/Arm64Entry.lean) proofs run emitted programs that
+select a nonzero entry, sum stack and register arguments, and read masked
+arena data. The ledger also covers loops and recursion. Both universal ISA
+contracts remain open. For example, the pinned ARM64 execution model stops
+at the exclusive load in the atomic fetch-add example.
 
 ## Specialize a staged guest interpreter
 

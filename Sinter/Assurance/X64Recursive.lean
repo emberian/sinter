@@ -22,16 +22,9 @@ def image : ByteArray := ⟨#[
   72,137,198,72,141,118,3,72,137,240,65,95,195,
   72,137,240,65,95,195]⟩
 
-theorem emitted : ∃ w, X64.emitModuleX64 recursive = some (image,w) := by
-  have h : (X64.emitModuleX64 recursive).any (fun p => decide (p.1.data.toList = image.data.toList)) = true :=
-    by decide +kernel
-  cases e : X64.emitModuleX64 recursive with
-  | none => rw [e] at h; contradiction
-  | some pair =>
-    obtain ⟨⟨⟨bytes⟩⟩,w⟩ := pair
-    rw [e] at h
-    have eq : bytes = image.data.toList := of_decide_eq_true h
-    exact ⟨w,by rw [eq]⟩
+theorem emitted : ∃ w, X64.emitModuleX64 recursive = some (image,w) ∧
+    w.funcs[recursive.entryFunc.toNat]!.entryOff = 0 :=
+  emittedAtZero _ _ (by decide +kernel)
 
 /-- #tooth Damage the saved register, its restore or a byte of the recursive
     displacement. Each mutation has the original length and witness. -/

@@ -90,7 +90,7 @@ theorem tooth_untrusted_heap_refused :
         ((Encoding.word 0xd503201f).view)).flatten
       let fx := ByteArray.mk (hx ++ nx ++ rx).toArray
       let fa := ByteArray.mk (ha ++ na ++ ra).toArray
-      fx.size == x.size && fa.size == a.size && bx.length == 14 && ba.length == 20 &&
+      fx.size == x.size && fa.size == a.size && bx.length == 14 && ba.length == 24 &&
       checkNativeModuleX64 foreignWords x wx && checkNativeModuleArm64 foreignWords a wa &&
       !checkNativeModuleX64 foreignWords fx wx && !checkNativeModuleArm64 foreignWords fa wa
     | _, _ => false) = true := by decide +kernel
@@ -106,7 +106,7 @@ theorem direct_word_encodings :
     x load = some [0x4f, 0x8b, 0x2c, 0x23] ∧
     x store = some [0x4f, 0x89, 0x6c, 0x23, 40] ∧
     x (.sliceLoad .w64 true 2 0 0 1 128) = some [0x4f, 0x8b, 0xac, 0x23, 128, 0, 0, 0] ∧
-    a load = some ((Encoding.word 0xf8626a03).view) ∧
+    a load = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0xf94001a3).view) ∧
     a store = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0xf90015a3).view) := by decide +kernel
 
 /-- Byte refinement includes signed extension and truncation on store. -/
@@ -144,11 +144,12 @@ theorem direct_byte_encodings :
     x (l true 0) = some [0x47,0x0f,0xb6,0x2c,0x23] ∧
     x (l false 32767) = some [0x4f,0x0f,0xbe,0xac,0x23,0xff,0x7f,0,0] ∧
     x s = some [0x47,0x88,0x6c,0x23,24] ∧
-    a (l true 0) = some (Encoding.word 0x38626a03).view ∧
-    a (l false 0) = some (Encoding.word 0x38a26a03).view ∧
-    a s = some ((Encoding.word 0x9100604d).view ++ (Encoding.word 0x382d6a03).view) ∧
+    a (l true 0) = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0x394001a3).view) ∧
+    a (l false 0) = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0x394001a3).view ++
+      (Encoding.word 0x93401c63).view) ∧
+    a s = some ((Encoding.word 0x8b02020d).view ++ (Encoding.word 0x390061a3).view) ∧
     a (l true 32767) = some ((Encoding.word 0xd28fffee).view ++
-      (Encoding.word 0x8b0e004d).view ++ (Encoding.word 0x386d6a03).view) ∧
+      (Encoding.word 0x8b0e004d).view ++ (Encoding.word 0x8b0d020d).view ++ (Encoding.word 0x394001a3).view) ∧
     directAccess .w8 0 32768 = false ∧ directAccess .w64 0 32767 = true ∧
     directAccess .w128 0 0 = false := by decide +kernel
 
@@ -222,8 +223,8 @@ theorem retain_encodings :
        0x49,0x8b,0x14,0x1b,0x85,0xd2,0x74,0x0f,0x83,0xfa,0xff,0x75,2,
        0x0f,0x0b,0x48,0x8d,0x52,1,0x49,0x89,0x14,0x1b] ∧
     (Arm64.retainWord p 0 1).view =
-      ([0xf240003f,0x54000141,0xf102003f,0x54000103,0xf8616a0e,0x340000ce,
-        0x310005df,0x54000041,0xd4200020,0x910005ce,0xf8216a0e] : List UInt32).flatMap
+      ([0xf240003f,0x54000161,0xf102003f,0x54000123,0x8b01020f,0xf94001ee,0x340000ce,
+        0x310005df,0x54000041,0xd4200020,0x910005ce,0xf90001ee] : List UInt32).flatMap
           (fun op => (Encoding.word op).view) := by decide +kernel
 
 /-- No name, procedure number or witness can authorize a modified helper. -/

@@ -238,10 +238,12 @@ end Recursive
 
 namespace Examples
 
-theorem count_arm (x : UInt64) (room : x.toNat < 2048) :
-    ∃ n, let t := run n (armCallEntry (code count) 0 [x])
-      Returned x t ∧ G t 18 = G (armCallEntry (code count) 0 [x]) 18 := by
-  obtain ⟨start,arg,lr,base,res⟩ := relay_step count (.inr rfl) x
+theorem count_arm (x : UInt64) (room : x.toNat < 2048)
+    (w : Arm64.Arm64ModWitness) (ar : Array ArenaView)
+    (zero : w.funcs[count.entryFunc.toNat]!.entryOff = 0) :
+    ∃ n, let t := run n (armModuleCallEntry count (code count) w [x] ar)
+      Returned x t ∧ G t 18 = G (armModuleCallEntry count (code count) w [x] ar) 18 := by
+  obtain ⟨start,arg,lr,base,res⟩ := relay_step count (.inr rfl) x w ar zero
   obtain ⟨n,out,_⟩ := Recursive.nested (fs := []) x.toNat 131072 rfl start
     (by decide) (by decide) (by omega) base arg
   refine ⟨7+n,?_⟩

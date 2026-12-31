@@ -162,14 +162,14 @@ private theorem preserve {len : Nat} {st' : ExecState} {after : List VReg}
   have world : World ctx.code t := by
     refine ⟨post.frame.tf,post.frame.ac,by rw [post.thread,w.sh],fx.pk.trans w.pk,
       post.frame.privatePages,?_,?_⟩
-    · intro a acc
+    · intro a acc range
       rcases fx.mem with eq | ⟨i,r,v,_,eq⟩
-      · rw [eq,w.checks]
-      · rw [eq,writeCheck w.priv,w.checks]
-    · intro a ha
+      · rw [eq,w.checks a acc range]
+      · rw [eq,writeCheck w.priv,w.checks a acc range]
+    · intro a ha range
       rcases fx.mem with eq | ⟨i,r,v,hd,eq⟩
-      · rw [eq,w.text a ha]
-      · rw [eq,untouched w.priv,w.text a ha]
+      · rw [eq,w.text a ha range]
+      · rw [eq,untouched w.priv,w.text a ha range]
         intro j hj e
         have b := (inv.area i (lim _ _ hd)).1
         simp only [toBytesLE,List.length_map,List.length_range] at hj

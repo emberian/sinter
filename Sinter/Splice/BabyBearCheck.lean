@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Lean.Elab.Deriving.ToExpr
 import Sinter.Splice.BabyBearSplice
+import Sinter.Cert.CheckNative
 import Sinter.Runtime.RuntimeWf
 
 /-! Inspect the compiled and decoded images, then replay the VM a bounded

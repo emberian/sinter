@@ -11,6 +11,20 @@ open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Cert.Compositional Sinter.Cert.
 open Sinter.Cert.Cfg.X ZellicX86 Trjitt.Tactics.ZellicX86Sim
 open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
 
+/-- Reduce the byte image and selected entry together. The inductive
+    segment proofs start at the first procedure of these two images. -/
+theorem emittedAtZero (m : SinterModule) (image : ByteArray)
+    (h : (X64.emitModuleX64 m).any (fun (c,w) =>
+      decide (c.data.toList = image.data.toList) && w.funcs[m.entryFunc.toNat]!.entryOff == 0) = true) :
+    ∃ w, X64.emitModuleX64 m = some (image,w) ∧ w.funcs[m.entryFunc.toNat]!.entryOff = 0 := by
+  cases e : X64.emitModuleX64 m with
+  | none => simp [e] at h
+  | some pair =>
+    obtain ⟨⟨⟨bytes⟩⟩,w⟩ := pair
+    simp only [e,Option.any_some,Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq] at h
+    have eq : bytes = image.data.toList := h.1
+    exact ⟨w,by rw [eq],h.2⟩
+
 namespace Example
 
 def spin := SinterFunc.ofSlots "spin" 0 .i64 #[.tok] #[⟨0,2,0,0,0⟩]
@@ -38,54 +52,37 @@ theorem wrongEntry_ok : checkModuleWf wrongEntry = true ∧
 
 theorem wrongEntry_eval : evalModule 2 wrongEntry [] #[] = some (.returned 42 #[] []) := by rfl
 
-/-- An executable short backedge at offset zero, for arbitrary input registers. -/
-theorem spin_forever {code : ByteArray} (loop : loaded code 0x20000 (jmp (.inl (-2))) = true)
-    (o : Oracle) (args : List UInt64) (n : Nat) :
-    ∃ s k, runX64Steps prof o n (x64CallEntry code args) 0 = some (s,k) ∧ Ready code s 0x20000 := by
-  induction n with
-  | zero => exact ⟨_,_,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
-  | succ n ih =>
-    obtain ⟨s,k,run,h⟩ := ih
-    have back : s.cpu.rip.add (jmp (.inl (-2))).length + delta (.inl (-2)) = 0x20000 := by
-      rw [h.rip]; decide +kernel
-    obtain ⟨t,j,step,post⟩ := branch h.tf _ (h.bytes loop) (by rw [back]; rfl) o k
-    rw [back] at post
-    exact ⟨t,j,by rw [runX64Steps_add,run]; exact step,h.next post rfl rfl⟩
-
-/-- #tooth The certified bytes have an infinite orbit at the public machine entry.
-The source entry takes two steps, with no stack growth or arena access. -/
-theorem no_return {code : ByteArray} {wit : X64.X64ModWitness}
-    (emit : X64.emitModuleX64 wrongEntry = some (code,wit)) (o : Oracle) (n : Nat)
-    {s : State} {k : Nat} (run : runX64Steps prof o n (x64CallEntry code []) 0 = some (s,k)) :
-    s.cpu.rip ≠ 0x100 := by
-  have loop : (X64.emitModuleX64 wrongEntry).any
-      (fun p => loaded p.1 0x20000 (jmp (.inl (-2)))) = true := by decide +kernel
-  rw [emit] at loop
-  obtain ⟨t,j,ht,h⟩ := spin_forever (code := code) loop o [] n
-  rw [run] at ht
-  cases ht
-  rw [h.rip]
-  decide
-
-/-- Even the RIP-only consequence of a universal simulation fails.
-    The actual declared entry is a two-slot scalar leaf. -/
-theorem universal_counterexample (o : Oracle) :
-    ∃ code w, checkModuleWf wrongEntry = true ∧
-      X64.emitModuleX64 wrongEntry = some (code,w) ∧
-      checkNativeModuleX64 wrongEntry code w = true ∧
-      evalModule 2 wrongEntry [] #[] = some (.returned 42 #[] []) ∧
-      ¬ ∃ n s k, runX64Steps prof o n (x64CallEntry code []) 0 = some (s,k) ∧
-        s.cpu.rip = 0x100 := by
-  obtain ⟨⟨code,w⟩,emit⟩ := Option.isSome_iff_exists.mp wrongEntry_ok.2
-  refine ⟨code,w,wrongEntry_ok.1,emit,X64.emitModuleX64_sound emit,wrongEntry_eval,?_⟩
-  rintro ⟨n,s,k,h,pc⟩
-  exact no_return emit o n h pc
-
 def sixth := SinterFunc.ofSlots "sixth" 6 .i64
   #[.i64,.i64,.i64,.i64,.i64,.i64,.tok,.tok,.tok,.i64]
   #[⟨0,1,0,6,6⟩,⟨1,3,0,0,7⟩,⟨3,5,0,0,8⟩]
   #[.brCond 5 1 0 0 2 0 0 6, .observePt 0 7, .br 1 0 0 7, .const64 .i64 9 42, .ret .i64 9 8] #[0,1,2,3,4,5]
 def sixM : SinterModule := {funcs := #[sixth,answer],entryFunc := 0}
+
+/-- A nonzero entry and three distinct words past the SysV register
+    arguments. The last input also crosses the AAPCS64 register boundary. -/
+def eightM : SinterModule :=
+  { funcs := #[spin, SinterFunc.ofSlots "sum678" 8 .i64
+      #[.i64,.i64,.i64,.i64,.i64,.i64,.i64,.i64,.tok,.i64,.i64]
+      #[⟨0,3,0,8,8⟩]
+      #[.alu .add64 9 5 6,.alu .add64 10 9 7,.ret .i64 10 8] #[0,1,2,3,4,5,6,7]],
+    entryFunc := 1 }
+
+def eightArgs : List UInt64 := [1,2,3,4,5,6,12,24]
+
+/-- The last stack argument supplies the index into view one. The load
+    crosses a page boundary, so mapping only the base page cannot work. -/
+def readSecond (arity : UInt8) : SinterModule :=
+  let tok := arity.toUInt16
+  let dst := tok + 1
+  let args := (List.range arity.toNat).map Nat.toUInt16
+  { funcs := #[spin, SinterFunc.ofSlots "second" arity .i64
+      (Array.replicate arity.toNat .i64 ++ #[.tok,.i64])
+      #[⟨0,2,0,arity,tok⟩]
+      #[.sliceLoad .w64 true dst 1 (tok-1) tok 0,.ret .i64 dst tok] args.toArray],
+    entryFunc := 1 }
+
+def secondView : ArenaView :=
+  ⟨0x8ff5,15,16,⟨(List.replicate 8 (0 : UInt8) ++ [1,2,3,4,5,6,7,8] ++ List.replicate 16 0).toArray⟩⟩
 
 /-- #tooth Redirect the first incoming stack argument to the second slot. -/
 theorem stack_mutation :

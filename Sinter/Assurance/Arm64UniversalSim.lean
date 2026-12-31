@@ -1,4 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Assurance.Arm64Compare
+import Sinter.Assurance.Arm64Entry
 import Sinter.Assurance.Arm64Alu
 import Sinter.Assurance.Arm64Stack
 import Sinter.Assurance.Arm64Source
@@ -6,10 +8,9 @@ import Sinter.Assurance.Arm64Branches
 import Sinter.Assurance.Arm64Scalar
 import Sinter.Assurance.Arm64Layout
 
-/-! Upfront simulation and its limit in the pinned Arm.Exec semantics.
-    The successful paths are proved by induction over an unbounded loop
-    counter and a stack-bounded recursive argument. The pure comparison
-    counterexample has no arena or host ABI precondition to discharge. -/
+/-! Simulation in the pinned Arm.Exec semantics. The inductive paths
+    below use the public module entry for a single scalar argument.
+    Arm64Entry covers module entry with supplied arenas and stack words. -/
 set_option autoImplicit false
 set_option maxRecDepth 16384
 set_option maxHeartbeats 1200000
@@ -23,14 +24,16 @@ def Simulates (m : SinterModule) (args : List UInt64) : Prop :=
   ∀ {code : ByteArray} {w : Arm64.Arm64ModWitness}, Arm64.emitModuleArm64 m = some (code,w) →
   ∀ {fuel : Nat} {ar : Array ArenaView} {rv : UInt64} {after : Array ArenaView}
     {snaps : List ObserveSnap}, evalModule fuel m args ar = some (.returned rv after snaps) →
-    ∃ n, let s := armCallEntry code w.funcs[m.entryFunc.toNat]!.entryOff args
+    ∃ n, let s := armModuleCallEntry m code w args ar
       Returned rv (run n s) ∧ G (run n s) 18 = G s 18
 
 private theorem from_entry {m : SinterModule} {x v : UInt64}
     (entry : m.entryFunc = 0) (em : Emitted m)
     (source : ∀ ar, ∃ fuel ss, evalModule fuel m [x] ar = some (.returned v ar ss))
-    (isa : ∃ n, let t := run n (armCallEntry (Examples.code m) 0 [x])
-      Returned v t ∧ G t 18 = G (armCallEntry (Examples.code m) 0 [x]) 18) :
+    (isa : ∀ (w : Arm64.Arm64ModWitness) (ar : Array ArenaView),
+      w.funcs[m.entryFunc.toNat]!.entryOff = 0 →
+      ∃ n, let start := armModuleCallEntry m (Examples.code m) w [x] ar
+        Returned v (run n start) ∧ G (run n start) 18 = G start 18) :
     Simulates m [x] := by
   intro bytes w emit fuel ar rv after ss ev
   obtain ⟨wit,hw,atZero,_,_⟩ := em
@@ -39,11 +42,8 @@ private theorem from_entry {m : SinterModule} {x v : UInt64}
   obtain ⟨eb,ew⟩ := pair
   subst bytes w
   obtain ⟨k,snaps,he⟩ := source ar
-  rw [eval_unique ev he,entry]
-  change ∃ n, let s := armCallEntry (Examples.code m) wit.funcs[0]!.entryOff [x]
-    Returned v (run n s) ∧ G (run n s) 18 = G s 18
-  rw [atZero]
-  exact isa
+  rw [eval_unique ev he]
+  exact isa wit ar (by rw [entry]; exact atZero)
 
 /-- For every input, every arena array and every terminating fuel. -/
 theorem loop_simulates_arm (x : UInt64) : Simulates loop [x] :=
@@ -54,33 +54,15 @@ theorem count_simulates_arm (x : UInt64) (room : x.toNat < 2048) : Simulates cou
   from_entry (v := x) rfl count_emitted (fun ar => ⟨_,_,count_eval x ar⟩) (count_arm x room)
 
 /-- Six nested frames, five recursive BLs, and the initial tail call. -/
-theorem arm64_recursive_witness :
+theorem arm_recursive_witness :
     checkIsaSimFragment count = false ∧ Emitted count ∧
     evalModule 28 count [5] #[] = some (.returned 5 #[] []) ∧
-    ∃ n, Returned 5 (run n (armCallEntry (code count) 0 [5])) := by
-  obtain ⟨w,hw,hzero,_,_⟩ := count_emitted
+    ∃ w n, Arm64.emitModuleArm64 count = some (code count,w) ∧
+      Returned 5 (run n (armModuleCallEntry count (code count) w [5] #[])) := by
+  obtain ⟨w,hw,_,_,_⟩ := count_emitted
   have ev : evalModule 28 count [5] #[] = some (.returned 5 #[] []) := count_eval 5 #[]
   obtain ⟨n,ok,_⟩ := count_simulates_arm 5 (by decide) hw ev
-  change Returned 5 (run n (armCallEntry _ w.funcs[0]!.entryOff [5])) at ok
-  rw [hzero] at ok
-  exact ⟨by decide +kernel,count_emitted,ev,n,ok⟩
-
-/-- #tooth The requested implication fails even if X18 preservation is
-    dropped. This witness is pure, with small frames and an in-range B. -/
-theorem compare_counterexample :
-    ∃ (m : SinterModule) (code : ByteArray) (w : Arm64.Arm64ModWitness),
-      checkModuleWf m = true ∧ m.funcs.size = 2 ∧ m.funcs[1]!.blocks.size = 2 ∧
-      Arm64.emitModuleArm64 m = some (code,w) ∧ checkNativeModuleArm64 m code w = true ∧
-      code.size < 1048576 ∧
-      (∀ f ∈ w.funcs.toList, Arm64.frameBytes f.alloc.numSpills f.alloc.numSpill128 ≤ 4080) ∧
-      evalModule 4 m [9] #[] = some (.returned 1 #[] []) ∧
-      ¬∃ n, Returned 1 (run n (armCallEntry code w.funcs[m.entryFunc.toNat]!.entryOff [9])) := by
-  obtain ⟨w,hw,zero,small,checked⟩ := compare_emitted
-  refine ⟨compareSelf,_,w,compare_source.1,rfl,rfl,hw,checked,by decide +kernel,small,compare_source.2,?_⟩
-  change ¬∃ n, Returned 1 (run n (armCallEntry _ w.funcs[0]!.entryOff [9]))
-  rw [zero]
-  rintro ⟨n,ok,_,pc,_⟩
-  exact tooth_cmp_no_return n ⟨ok,pc⟩
+  exact ⟨by decide +kernel,count_emitted,ev,w,n,hw,ok⟩
 
 open Sinter.Cert.Compositional Sinter.Cert.IsaSimulation
 
