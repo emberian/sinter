@@ -34,29 +34,15 @@ def Morphism.everywhere (p : Morphism) : RegionPass trivialAnalysis where
     intro f ρ s r t h _ m n
     exact congrFun (congrFun (p.sound h m ρ) n) s
 
-private theorem pack (lo hi : UInt64) : packV128 lo hi = hi.toBitVec ++ lo.toBitVec := by
-  unfold packV128
-  rw [BitVec.or_comm, ← BitVec.setWidth_append_eq_shiftLeft_setWidth_or]
-  rfl
-
-private theorem unpack (lo hi : UInt64) : unpackV128 (packV128 lo hi) = (lo,hi) := by
-  rw [pack]
-  exact Prod.ext (congrArg UInt64.ofBitVec BitVec.extractLsb'_append_eq_right)
-    (congrArg UInt64.ofBitVec BitVec.extractLsb'_append_eq_left)
-
 /-- Reduce the actual SSA opcode evaluator, including the high bank. -/
 theorem packed_op (op : Op) (x y k : UInt64) :
     evalFpSimdCode op.vector.code x y k k 0 0 0 = some (op.scalar x k,op.scalar y k) := by
   cases op
-  · change some (unpackV128 (packV128 x y ^^^ packV128 k k)) = some (x ^^^ k,y ^^^ k)
-    rw [← unpack (x ^^^ k) (y ^^^ k),pack,pack,pack,BitVec.xor_append]
-    rfl
-  · change some (unpackV128 (packV128 x y &&& packV128 k k)) = some (x &&& k,y &&& k)
-    rw [← unpack (x &&& k) (y &&& k),pack,pack,pack,BitVec.and_append]
-    rfl
-  · change some (unpackV128 (packV128 x y ||| packV128 k k)) = some (x ||| k,y ||| k)
-    rw [← unpack (x ||| k) (y ||| k),pack,pack,pack,BitVec.or_append]
-    rfl
+  · exact Packed.Op.xor.lanes x y k k
+  · exact Packed.Op.and.lanes x y k k
+  · exact Packed.Op.or.lanes x y k k
+  · exact Packed.Op.add.lanes x y k k
+  · exact Packed.Op.sub.lanes x y k k
 
 theorem lanes (op : Op) (ks : Slice) (x y : UInt64) :
     vector op ks x y = (scalar op ks x,scalar op ks y) := by
@@ -96,7 +82,7 @@ theorem tile_ok (l : Loop) (h : legal l) (src : ByteArray) (keys : Slice) :
 
 theorem map_ok (l : Loop) (h : legal l) (rs : Array UInt64) (v : ArenaView) :
     mapView l rs v = {v with bytes := (times (one l.op v.bytes (l.operands.map (rdReg rs)))
-      (min (rdReg rs l.count).toNat (v.bytes.size / 8)) (0,v.bytes)).2} := by
+      (min (rdReg rs l.count).toNat ((v.bytes.size - l.offset.toNat) / 8)) (l.offset.toNat,v.bytes)).2} := by
   have he : Counted.main l v.bytes rs =
       times (one l.op v.bytes (l.operands.map (rdReg rs))) l.width := by
     unfold Counted.main

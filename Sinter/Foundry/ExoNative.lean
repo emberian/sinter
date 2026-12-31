@@ -1,20 +1,23 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Foundry.ExoSchedule
+import Sinter.Core.AutoVectorize
+import Sinter.Perceus.ArrayLayout
 
 /-! Materialize the unary-key slice ABI. The caller supplies a valid view
-covering n whole words without mask wrap, n in v0 and the key in v1.
+covering the prefix and n whole payload words without mask wrap, n in v0 and the key in v1.
 Both the unrolled main loop and the scalar tail thread the linear token. -/
 set_option autoImplicit false
 namespace Sinter.Foundry.ExoSchedule
 open Sinter.Core Sinter.Core.Counted Sinter.Ir Sinter.Isa.FloatSimd
 
-def scalarKernel (op : Op) (view : UInt16 := 0) : SRegion :=
-  .counted { view, count := 0, op, operands := #[1] }
+def scalarKernel (op : Op) (view : UInt16 := 0) (offset : UInt32 := 0) : SRegion :=
+  .counted { view, count := 0, op, operands := #[1], offset }
 
 def alu : Op → AluOp
   | .xor => .xor64
   | .and => .and64
   | .or => .or64
+  | .add => .add64
+  | .sub => .sub64
 
 theorem alu_ok (op : Op) (x k : UInt64) :
     evalAlu (alu op) x k = some (op.scalar x k) := by cases op <;> rfl
@@ -45,6 +48,7 @@ def lower (name : String) (region : SRegion) : Option SinterFunc := do
   let .counted l := region | none
   guard (l.count == 0 && l.operands == #[1] && [1,2,4,8].contains l.width)
   guard (!l.packed || l.width % 2 == 0)
+  guard (l.offset.toNat + 8*l.width ≤ 2^31)
   let stride := (8*l.width).toUInt32
   let lanes := if l.packed then 2 else 1
   let w := if l.packed then MemWidth.w128 else .w64
@@ -58,7 +62,7 @@ def lower (name : String) (region : SRegion) : Option SinterFunc := do
     .observePt 0 8, .cmp .ult false 9 7 5, .brCond 9 2 0 0 3 4 1 8]
   let mut tok : VReg := 10
   for i in [:l.width / lanes] do
-    let disp := (8*i*lanes).toUInt32
+    let disp := l.offset + (8*i*lanes).toUInt32
     let v := regs.size.toUInt16
     regs := regs ++ #[ty,ty,.tok]
     let op := if l.packed then SinterSlot.fpSimd l.op.vector.code (v+1) v 6 noReg 0
@@ -72,13 +76,24 @@ def lower (name : String) (region : SRegion) : Option SinterFunc := do
   slots := slots ++ #[
     .aluImm .add64 11 7 stride, .br 1 5 1 tok,
     .observePt 1 13, .cmp .ult false 14 12 4, .brCond 14 4 0 0 5 0 0 13,
-    .sliceLoad .w64 true v l.view 12 15 0, .alu (alu l.op) (v+1) v 1,
-    .sliceStore .w64 (v+2) l.view 12 (v+1) 15 0,
+    .sliceLoad .w64 true v l.view 12 15 l.offset, .alu (alu l.op) (v+1) v 1,
+    .sliceStore .w64 (v+2) l.view 12 (v+1) 15 l.offset,
     .aluImm .add64 (v+3) 12 8, .br 3 6 1 (v+2),
     .ret .i64 0 (v+4)]
   return SinterFunc.ofSlots name 2 .i64 regs
     #[⟨0,5,0,2,2⟩,⟨5,8,3,1,8⟩,⟨8,ep,0,0,10⟩,⟨ep,ep+3,7,1,13⟩,
       ⟨ep+3,ep+8,0,0,15⟩,⟨ep+8,ep+9,0,0,v+4⟩]
     slots #[0,1,3,7,7,11,v+3,12]
+
+/-- The slice ABI accepts a scalar map and selects the packed schedule
+before assigning the loop labels, registers and observation PCs. -/
+def compileMap (name : String) (op : Op) (view : UInt16 := 0) (offset : UInt32 := 0) :
+    Option SinterFunc :=
+  lower name (autoVectorizeRegion (scalarKernel op view offset))
+
+/-- A unique raw array (tag 0xfff8) at the view base. The caller passes
+the initialized word count, excluding spare capacity and the header. -/
+def compileFlatMap (name : String) (op : Op) (view : UInt16 := 0) : Option SinterFunc :=
+  compileMap name op view Sinter.Perceus.ArrayLayout.dataOff
 
 end Sinter.Foundry.ExoSchedule

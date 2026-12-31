@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.ScopedAeGraph
+import Sinter.Core.AutoVectorize
 
 /-! Structured machine middle end. RegionIR defines the constructors and
 their interpreter. RegionLift and RegionLayout compose certified open
@@ -20,18 +21,18 @@ private def mergeValues : RegionPass analysis where
     split at hit <;> split at hit <;> first | contradiction | exact RegionCSE.pass.sound hit hg
 
 /-- Number, fold and move pure operations while branches are still visible.
-Convert the resulting diamonds into linear plans last. -/
+Convert diamonds into linear plans before scheduling vector operations. -/
 def optimize (numRegs : Nat) (r : SRegion) (joinCopies := true) : SRegion :=
   let elaborated := elaborateRegion numRegs r
   let numbered := if joinCopies then (RegionCSE.sweep mergeValues ⟨numRegs,[]⟩ false elaborated).1 else elaborated
-  RegionIfConvert.pass.visit () numbered
+  autoVectorizeRegion (RegionIfConvert.pass.visit () numbered)
 
 theorem optimize_ok (m : SinterModule) (r : SRegion) (ρ : Cache) (n : Nat) (s : ExecState)
     (joinCopies := true) :
     evalRegion m ρ (optimize s.regs.size r joinCopies) n s = evalRegion m ρ r n s := by
   unfold optimize
   have h : analysis.Holds ⟨s.regs.size,[]⟩ ρ s := ⟨Nat.le_refl _,by simp⟩
-  rw [RegionIfConvert.pass.visit_sound _ _ _ _ _ _ trivial]
+  rw [autoVectorize_sound,RegionIfConvert.pass.visit_sound _ _ _ _ _ _ trivial]
   split
   · rw [RegionCSE.sweep_eq, mergeValues.visit_sound _ _ _ _ _ _ h, elaborateRegion_ok]
   · exact elaborateRegion_ok ..

@@ -12,24 +12,30 @@ open Sinter.Ir Sinter.Ir.Slab Sinter.Isa.FloatSimd
 namespace Counted
 
 inductive Op where
-  | xor | and | or
+  | xor | and | or | add | sub
   deriving BEq, Inhabited, Repr
 
 def Op.scalar : Op → UInt64 → UInt64 → UInt64
   | .xor => (· ^^^ ·)
   | .and => (· &&& ·)
   | .or => (· ||| ·)
+  | .add => (· + ·)
+  | .sub => (· - ·)
 
 def Op.vector : Op → FpSimdOp
   | .xor => .v128Xor
   | .and => .v128And
   | .or => .v128Or
+  | .add => .i64x2Add
+  | .sub => .i64x2Sub
 
 structure Loop where
   view : UInt16
   count : VReg
   op : Op
   operands : Array VReg
+  /-- Byte displacement to the first payload word in this view. -/
+  offset : UInt32 := 0
   width : Nat := 1
   packed : Bool := false
   hoisted : Bool := false
@@ -69,8 +75,8 @@ def main (l : Loop) (src : ByteArray) (regs : Array UInt64) : Cursor → Cursor 
   else fun s => tile l src (l.operands.map (rdReg regs)) s
 
 def mapView (l : Loop) (regs : Array UInt64) (v : ArenaView) : ArenaView :=
-  let n := min (rdReg regs l.count).toNat (v.bytes.size / 8)
-  let cur := times (main l v.bytes regs) (n / l.width) (0,v.bytes)
+  let n := min (rdReg regs l.count).toNat ((v.bytes.size - l.offset.toNat) / 8)
+  let cur := times (main l v.bytes regs) (n / l.width) (l.offset.toNat,v.bytes)
   let out := times (one l.op v.bytes (l.operands.map (rdReg regs))) (n % l.width) cur
   { v with bytes := out.2 }
 

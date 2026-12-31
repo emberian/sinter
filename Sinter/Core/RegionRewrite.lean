@@ -64,6 +64,7 @@ def sweep (p : RegionPass analysis) (g : RegionFacts) (need : Bool) : SRegion �
   | .effect op => (p.applyAt g (.effect op),if need then post g (.effect op) else g)
   | .cfg => (p.applyAt g .cfg,if need then post g .cfg else g)
   | .counted l => (p.applyAt g (.counted l),if need then post g (.counted l) else g)
+  | .packed a => (p.applyAt g (.packed a),if need then post g (.packed a) else g)
 termination_by r => sizeOf r
 
 theorem sweep_eq (p : RegionPass analysis) (g : RegionFacts) (need : Bool) (r : SRegion) :
@@ -87,7 +88,7 @@ theorem sweep_eq (p : RegionPass analysis) (g : RegionFacts) (need : Bool) (r : 
     rw [sweep,RegionPass.visit,h,deflt]
   | case5 _ _ _ _ _ _ _ ih | case6 _ _ _ _ ih =>
     rw [sweep,RegionPass.visit,ih]
-  | case7 | case8 | case9 | case10 | case11 => rw [sweep,RegionPass.visit]
+  | case7 | case8 | case9 | case10 | case11 | case12 => rw [sweep,RegionPass.visit]
 
 end RegionCSE
 
@@ -123,7 +124,7 @@ theorem independent_ok (m : SinterModule) (r : SRegion) (ρ σ : Cache)
       rcases a with ⟨d,e,src⟩
       cases src <;> simp only [independent,Bool.false_eq_true] at h <;> try contradiction
       all_goals simp only [evalRegion]; cases n <;> rfl
-  case case2 | case10 | case11 => simp only [evalRegion]
+  case case2 | case10 | case11 | case12 => simp only [evalRegion]
   case case3 => simp [independent] at h
   case case4 ρ a b ia ib | case5 ρ _ a b _ ia ib | case7 ρ _ a b ia ib =>
     simp only [independent,Bool.and_eq_true] at h

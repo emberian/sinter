@@ -13,6 +13,7 @@ inductive Action where
   | effect (s : Ir.SinterSlot)
   | cfg
   | counted (kernel : Counted.Loop)
+  | packed (p : Packed.Pair)
 
 /-- Interpret a structured path expression directly. Labelled stars let
     nested loops have independent symbolic trip counts. -/
@@ -45,6 +46,7 @@ def fold : SRegion → α
   | .loop h _ _ body _ => A.star h (fold body)
   | .letVal _ body => fold body
   | .counted l => A.letter (.counted l)
+  | .packed p => A.letter (.packed p)
 termination_by r => sizeOf r
 
 /-- The local simulation obligations of the two interpretations. -/
@@ -85,7 +87,7 @@ theorem fold_sound (s : A.Sim B R) (r : SRegion) : R (A.fold r) (B.fold r) := by
   case case8 _ _ _ x y => exact s.seq x (s.alt s.one y)
   case case9 _ _ _ _ _ body => exact s.star _ body
   case case10 _ _ body => exact body
-  case case11 => exact s.letter _
+  case case11 | case12 => exact s.letter _
 
 /-- Relational concretization. Cache scope is quantified at every leaf,
     so a saved read never silently becomes a fresh computation. -/
@@ -95,6 +97,7 @@ structure Sound (A : KleeneSummary α) (γ : α → Ir.ExecState → Ir.ExecStat
   atom : ∀ {a ρ n s k t}, atomRun ρ a n s = some (k,.next t) → γ (A.letter (.atom a)) s t
   effect : ∀ {op n s k t}, effectRun m op n s = some (k,.next t) → γ (A.letter (.effect op)) s t
   counted : ∀ {l n s k t}, Counted.run l n s = some (k,.next t) → γ (A.letter (.counted l)) s t
+  packed : ∀ {p : Packed.Pair} {n s k t}, p.run m n s = some (k,.next t) → γ (A.letter (.packed p)) s t
   cfg : ∀ {n s t}, Ir.runSteps n m s = some (.next t) → γ (A.letter .cfg) s t
   seq : ∀ {a b x y z}, γ a x y → γ b y z → γ (A.seq a b) x z
   left : ∀ {a b x y}, γ a x y → γ (A.alt a b) x y
@@ -188,6 +191,7 @@ theorem eval_sound (g : A.Sound γ m) (r : SRegion)
     obtain ⟨_,rfl⟩ := h
     exact g.cfg e
   case case11 => exact g.counted h
+  case case12 => exact g.packed h
 
 end KleeneSummary
 
@@ -361,7 +365,7 @@ def transfer : Action → Translation
     match (e.params.toList.zip e.args.toList).reverse.lookup d with
     | some v => identity v
     | none => identity d
-  | .cfg | .effect _ | .counted _ => fun _ => none
+  | .cfg | .effect _ | .counted _ | .packed _ => fun _ => none
 
 def compose (a b : Translation) : Translation := fun x => do
   let (y,k) ← b x
@@ -396,7 +400,7 @@ theorem affine_counter (h : UInt16) (a : Translation) (i : Ir.VReg) (step : Poly
 def localCost (opaqueCost : Option Ir.SinterSlot → Cost Poly) : Action → Cost Poly
   | .atom _ => ⟨.const 1,.const 0⟩
   | .effect op => opaqueCost (some op)
-  | .cfg | .counted _ => opaqueCost none
+  | .cfg | .counted _ | .packed _ => opaqueCost none
 
 /-- Both analyses can share a traversal. -/
 def product {α β : Type} (a : KleeneSummary α) (b : KleeneSummary β) :

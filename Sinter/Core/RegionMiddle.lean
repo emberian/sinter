@@ -506,6 +506,14 @@ theorem lower_eval (k fuel : Nat) (m : SinterModule) (args : List UInt64) (mem :
   rw [evalFunc_eq_evalModule]
   exact (link k m).eval ..
 
+/-- The pair selector can also run directly on lifted blocks, without
+a register-count assumption or the preceding scalar analyses. -/
+theorem vectorized_entry (cur : Current f m s) (en : Entry f s) (id : s.blkId = 0)
+    (ρ : Cache) (n : Nat) :
+    finish m (evalRegion m ρ (autoVectorizeRegion (liftFunc f)) n s) = runSteps n m s := by
+  rw [autoVectorize_sound]
+  exact (lift_ok f cur en id n ρ).done
+
 def middle (start : Nat) (m : SinterModule) :=
   mapFrom start Dce.published (lowerFrom start m)
 

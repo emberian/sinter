@@ -81,6 +81,39 @@ theorem decode_sse2_addsd (feat : Features) :
     ∃ inst, Decode.decode feat (fun i => (encSse2AddsdXmm0Xmm1.drop i).head?.map UInt8.toBitVec) = .ok inst ∧
       inst.len = 4 := ⟨_, rfl, rfl⟩
 
+/-- Two-address SSE forms used by the scalar pair selector. -/
+private def decodesPacked (feat : Features) (op : UInt8) : Prop :=
+  let code : List UInt8 := [0x66,0x0F,op,0xC1]
+  ∃ inst, Decode.decode feat (fun i => (code.drop i).head?.map UInt8.toBitVec) = .ok inst ∧
+    inst.len = 4
+
+theorem decode_packed_double (feat : Features) :
+    decodesPacked feat 0x58 ∧ decodesPacked feat 0x5C ∧
+    decodesPacked feat 0x59 ∧ decodesPacked feat 0x5E :=
+  ⟨⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩⟩
+
+theorem decode_packed_integer (feat : Features) :
+    decodesPacked feat 0xD4 ∧ decodesPacked feat 0xFB ∧
+    decodesPacked feat 0xEF ∧ decodesPacked feat 0x74 ∧ decodesPacked feat 0xD7 :=
+  ⟨⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩,⟨_,rfl,rfl⟩⟩
+
+/-- Check the complete fields, including Q and element size, for
+V0, V1, V2. These distinguish doubleword operations from 4S forms. -/
+private def threeSame (bits : BitVec 32) (u : BitVec 1) (size : BitVec 2)
+    (op : BitVec 5) : Prop :=
+  decode_raw_inst bits = some (.DPSFP (.Advanced_simd_three_same
+    { Q := 1#1, U := u, size, Rm := 2#5, opcode := op, Rn := 1#5, Rd := 0#5 }))
+
+theorem decode_neon_double :
+    threeSame 0x4E62D420 0 1 26 ∧ threeSame 0x4EE2D420 0 3 26 ∧
+    threeSame 0x6E62DC20 1 1 27 ∧ threeSame 0x6E62FC20 1 1 31 :=
+  ⟨rfl,rfl,rfl,rfl⟩
+
+theorem decode_neon_integer :
+    threeSame 0x4EE28420 0 3 16 ∧ threeSame 0x6EE28420 1 3 16 ∧
+    threeSame 0x6E228C20 1 0 17 :=
+  ⟨rfl,rfl,rfl⟩
+
 theorem decode_neon_and16b :
     decode_raw_inst (encNeonAnd16B 0 1 2).toBitVec =
       some (.DPSFP (.Advanced_simd_three_same

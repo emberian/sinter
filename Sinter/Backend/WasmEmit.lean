@@ -484,9 +484,59 @@ def tableLabel (ls : Labels) : SRegion → Option Nat
     if e.params.isEmpty then ls.findIdx? (· == some e.target) else none
   | _ => none
 
+/-- Snapshot both operands on the stack before writing either scalar
+destination. The temporary is private to the emitted function. -/
+def packed (c : Context) (p : Packed.Pair) : Emit Code := do
+  let fp := p.op.floating
+  let t := if fp then WasmTy.f64 else .i64
+  unless [p.lo.x,p.hi.x,p.lo.y,p.hi.y,p.lo.dst,p.hi.dst].all (fun r => regType c.fn r == t) do
+    return (← simple c (p.op.slot p.lo)) ++ (← simple c (p.op.slot p.hi))
+  let gather (a b : VReg) : Code :=
+    let splat := if fp then FpSimdOp.f64x2Splat else .i64x2Splat
+    let ins := if fp then FpSimdOp.f64x2ReplaceLane else .v128Replace64
+    [c.get a,.fpSimdUn splat t .v128 0] ++
+      if a == b then [] else [c.get b,.fpSimdBin ins .v128 t .v128 1]
+  let ext := if fp then FpSimdOp.f64x2ExtractLane else .v128Extract64
+  let tmp ← alloc c .v128
+  return gather p.lo.x p.hi.x ++ gather p.lo.y p.hi.y ++
+    [.fpSimdBin p.op.vector .v128 .v128 .v128 0,.localTee (c.reg tmp),
+     .fpSimdUn ext .v128 t 0,c.set p.lo.dst,c.get tmp,.fpSimdUn ext .v128 t 1,c.set p.hi.dst]
+
+/-- Counted views start at their payload displacement. Clamp the
+unsigned word count before narrowing to a wasm32 byte cursor. The vector
+loop stops at the last complete pair, leaving at most one word. -/
+def counted (c : Context) (l : Counted.Loop) : Emit Code := do
+  if c.source.isSome || (l.packed && l.width % 2 != 0) then throw .unsupported
+  let some (start,len) := view c.largeMemory l.view | throw .unsupported
+  let base := start + l.offset.toNat
+  let pos ← alloc c .i32
+  let stop ← alloc c .i32
+  let limit := WasmInstr.i64Const ((len - l.offset.toNat)/8).toUInt64
+  let init := c.word l.count ++ [limit] ++ c.word l.count ++
+    [limit,.intCmp true .ult,.select,.i32WrapI64,.i32Const 3,.intBin false .shl32,c.set stop,
+     .i32Const 0,c.set pos]
+  let chunk (vec : Bool) : Code :=
+    let w := if vec then MemWidth.w128 else .w64
+    let t := if vec then WasmTy.v128 else .i64
+    let op := match l.op with
+      | .xor => AluOp.xor64 | .and => .and64 | .or => .or64
+      | .add => .add64 | .sub => .sub64
+    let keys := l.operands.toList.flatMap fun r =>
+      c.word r ++ if vec then
+        [.fpSimdUn .i64x2Splat .i64 .v128 0,.fpSimdBin l.op.vector .v128 .v128 .v128 0]
+      else [.intBin true op]
+    [c.get pos,c.get pos,.memLoad t w true base.toUInt32] ++ keys ++
+      [.memStore t w base.toUInt32,c.get pos,.i32Const (if vec then 16 else 8),.intBin false .add32,c.set pos]
+  let body (vec : Bool) : Code :=
+    let mask : Code := if vec then [.i32Const 0xfffffff0,.intBin false .and32] else []
+    [.loop none ([c.get pos,c.get stop] ++ mask ++ [.intCmp false .ult,
+      .ifElse none (chunk vec ++ [.br 1]) []])]
+  return init ++ (if l.packed then body true else []) ++ body false
+
 def emit (c : Context) (ls : Labels) (env : Temps) (fall : Bool) : SRegion → Emit Code
   | .cfg => throw (.cfg "layout")
-  | .counted _ => throw (.cfg "native counted loop")
+  | .counted l => counted c l
+  | .packed p => packed c p
   | .step (.set a) => assign c env a a.dst
   | .step (.edge e) => do return copy c e none ++ (← jump ls e.target fall)
   | .effect op => simple c op
@@ -557,6 +607,10 @@ def lowerFunc (c : Context) (typeIdx : Nat) (profile := false) : Option WasmFunc
   if let [xs] := blocks.toList then
     if !(xs.any fun s => match s with | .br .. | .brCond .. | .brTable .. => true | _ => false) then
       let r := Sinter.Core.elaborateRegion c.fn.numRegs.toNat (straight xs)
+      -- A terminal and at most one operation cannot contain a pair.
+      if xs.length ≥ 3 then
+        if let .ok (body,temps) := Direct.lower c (Sinter.Core.autoVectorizeRegion r) counter then
+          return ⟨typeIdx, locals ++ temps.toList, init ++ body⟩
       let ops ← Sinter.Core.RegionLower.flatten r
       let body ← emitBlock c ⟨0,1,0,none⟩ ops
       return ⟨typeIdx, locals ++ counter.toList, init ++ body⟩

@@ -1313,6 +1313,14 @@ theorem dec_region (m : SinterModule) (ρ : Cache) (r : SRegion) :
     unfold Counted.run at run
     split at run <;> cases run
     exact Nat.sub_le ..
+  case case12 =>
+    refine ⟨fun _ => rfl,?_⟩
+    intro s t n k run
+    unfold Packed.Pair.run at run
+    split at run <;> try contradiction
+    split at run <;> try contradiction
+    split at run <;> cases run
+    omega
 
 def neutral : Assign := ⟨0,.imm .add64 0 0,.low 0⟩
 

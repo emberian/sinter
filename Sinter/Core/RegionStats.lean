@@ -20,12 +20,15 @@ structure Stats where
   nested : Nat := 0
   branches : Nat := 0
   switches : Nat := 0
+  slpPairs : Nat := 0
+  vectorLoops : Nat := 0
 
 def Stats.add (x y : Stats) : Stats :=
   ⟨x.loops+y.loops,x.multi+y.multi,x.moved+y.moved,x.movedMulti+y.movedMulti,
     x.hoists+y.hoists,x.saved+y.saved,x.cse+y.cse,x.loopsCSE+y.loopsCSE,
     x.nestedCSE+y.nestedCSE,x.collapsed+y.collapsed,
-    x.nested+y.nested,x.branches+y.branches,x.switches+y.switches⟩
+    x.nested+y.nested,x.branches+y.branches,x.switches+y.switches,
+    x.slpPairs+y.slpPairs,x.vectorLoops+y.vectorLoops⟩
 
 def atomStats : Atom → Stats
   | .set ⟨_,_,.saved⟩ => {saved := 1}
@@ -70,7 +73,8 @@ def stats (inside := false) (pre := false) : SRegion → Stats
   | .step a => atomStats a
   | .linear c => linearStats inside c
   | .effect _ | .cfg => {}
-  | .counted l => {loops := 1, hoists := l.hoisted.toNat}
+  | .packed _ => {slpPairs := 1}
+  | .counted l => {loops := 1, hoists := l.hoisted.toNat, vectorLoops := l.packed.toNat}
   | .letVal _ b =>
     let s := stats inside true b
     {s with hoists := s.hoists+1}
@@ -94,6 +98,7 @@ def Stats.line (s : Stats) :=
   s!"loops={s.loops} multi={s.multi} moved={s.moved} movedMulti={s.movedMulti} " ++
   s!"hoists={s.hoists} saved={s.saved} cse={s.cse} collapsed={s.collapsed} " ++
   s!"loopsCSE={s.loopsCSE} nestedCSE={s.nestedCSE} " ++
-  s!"nested={s.nested} branches={s.branches} switches={s.switches}"
+  s!"nested={s.nested} branches={s.branches} switches={s.switches} " ++
+  s!"slpPairs={s.slpPairs} vectorLoops={s.vectorLoops}"
 
 end Sinter.Core

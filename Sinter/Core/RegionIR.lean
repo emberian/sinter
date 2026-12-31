@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.Counted
+import Sinter.Core.Packed
 
 /-! Structured machine regions. Every edge carries a resolved parallel
 assignment. Loop parameters are bound by the incoming edge, including on
@@ -130,12 +131,36 @@ inductive SRegion where
   | effect (op : SinterSlot)
   | cfg
   | counted (kernel : Counted.Loop)
+  | packed (p : Packed.Pair)
   deriving Inhabited
 
 /-- Normal exits carry remaining source fuel. Final outcomes include
 traps, observations and arena contents exactly as in the flat interpreter. -/
 abbrev Result := Option (Nat × StepOutcome)
 abbrev Run := Nat → ExecState → Result
+
+namespace Packed
+
+/-- Floating slots use suppliedStep, which also checks the enclosing
+function and block. Integer assignments need no such lookup. -/
+def current (m : SinterModule) (s : ExecState) : Bool :=
+  if h : s.funcId.toNat < m.funcs.size then decide (s.blkId.toNat < m.funcs[s.funcId.toNat].blocks.size)
+  else false
+
+def Op.value (op : Op) (v : UInt64) : Value :=
+  (v,if op.floating then some 0 else none)
+
+def Pair.run (p : Pair) (m : SinterModule) : Run
+  | n+2, s =>
+    if p.op.floating && !current m s then none else
+    match p.op.eval (rdReg s.regs p.lo.x) (rdReg s.regs p.hi.x)
+        (rdReg s.regs p.lo.y) (rdReg s.regs p.hi.y) with
+    | none => none
+    | some (x,y) =>
+      some (n,.next (put (put s p.lo.dst (p.op.value x)) p.hi.dst (p.op.value y)))
+  | _, _ => none
+
+end Packed
 
 def thenRun (x : Result) (k : Run) : Result :=
   match x with
@@ -248,6 +273,7 @@ def evalRegion (m : SinterModule) (ρ : Cache) : SRegion → Run
   | .letVal e b => fun n s => evalRegion m (ρ.push e s) b n s
   | .cfg => fun n s => (runSteps n m s).map (0,·)
   | .counted l => Counted.run l
+  | .packed p => p.run m
 termination_by r => sizeOf r
 
 end Sinter.Core

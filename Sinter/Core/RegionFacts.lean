@@ -140,6 +140,7 @@ def footprint : SRegion → Foot
   | .loop _ _ _ b _ | .letVal _ b => footprint b
   | .cfg => {}
   | .counted _ => {memory := true}
+  | .packed p => (writes p.lo.dst).union (writes p.hi.dst)
 termination_by r => sizeOf r
 
 variable {m : SinterModule} {ρ : Cache} {n k : Nat}
@@ -289,6 +290,12 @@ theorem stable {r : SRegion} (run : evalRegion m ρ r n s = some (k,.next t)) :
     unfold Counted.run at run
     split at run <;> cases run
     exact ⟨rfl,fun _ _ => rfl,fun _ _ => rfl,by simp⟩
+  case case12 =>
+    unfold Packed.Pair.run at run
+    split at run <;> try contradiction
+    split at run <;> try contradiction
+    split at run <;> cases run
+    exact ((stable_put ..).left _).trans ((stable_put ..).right _)
 
 structure Binding where
   e : Expr

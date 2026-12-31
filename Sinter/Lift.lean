@@ -167,6 +167,7 @@ private def render : SRegion → String
   | .join h a b => s!"join {h} ({render a}) ({render b})"
   | .loop h _ _ b _ => s!"loop {h} ({render b})"
   | .counted l => s!"counted {reprStr l}"
+  | .packed p => s!"packed {reprStr p}"
   | .letVal e b => s!"letVal {reprStr (e.slot 0)} ({render b})"
   | .switch .. => "switch"
   | .linear .. => "linear"

@@ -65,6 +65,7 @@ def visit (f : F) : SRegion → SRegion
   | .effect op => p.applyAt f (.effect op)
   | .cfg => p.applyAt f .cfg
   | .counted l => p.applyAt f (.counted l)
+  | .packed pair => p.applyAt f (.packed pair)
 termination_by r => sizeOf r
 
 theorem bind_congr {x : Result} {u v : Run}
