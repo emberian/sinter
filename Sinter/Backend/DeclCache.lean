@@ -32,9 +32,9 @@ private def word (b : CodeBuf) (n : Nat) := b.pushU32LE n.toUInt32
 private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 
 -- Partition both lookup routes and exact signatures by template revision.
--- Identical scalar SSA can now select a packed instruction window.
+-- Physical layout and the associated observation order are part of the ABI.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi14" else "sinter-4.37.1-abi13"
+  if arm then "sinter-4.37.1-abi16" else "sinter-4.37.1-abi15"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -140,6 +140,7 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
       if i == calls.size then
         calls := calls.push id.toNat
         b := ((blob b target.name.toUTF8).push8 target.arity).push8 (isRetain m id).toUInt8
+        b := b.push8 (Opt.CodeLayout.slowHelper target.name).toUInt8
         if let some (rt,ds) := imports then
           -- Rebind only the ordinal. Include the exported ABI of each
           -- distinct callee, also when the concrete call instruction is
@@ -236,7 +237,7 @@ private structure LocalPiece where
   input : SinterFunc
   arm : Bool
   heap : Bool
-  retains : List (UInt16 × Bool)
+  callFacts : List (UInt16 × Bool × Bool)
   stencil : Stencil
 
 /-- Read-only toolchain rows. The outer index is just a routing hint.
@@ -387,10 +388,12 @@ private def encode (e : Entry) : Option ByteArray := do
   for loc in p.locs do b := putLoc b loc
   guard (t.buf.obs.size == p.liveAtObs.length)
   b := word b t.buf.obs.size
-  for row in t.buf.obs, (_,_,_,live) in p.liveAtObs do
+  -- Observation rows follow native addresses. The allocation plan
+  -- follows source PCs, so a positional zip can pair unrelated live sets.
+  for row in t.buf.obs do
     b := word ((((b.pushU32LE row.obsId).pushU16LE row.blockId).pushU32LE row.opIdx).pushU32LE
-      row.nativeOff) live.length
-    for (r,_) in live do b := b.pushU16LE r
+      row.nativeOff) row.liveMap.size
+    for (r,_) in row.liveMap do b := b.pushU16LE r
   b := word b t.buf.fixups.size
   for fix in t.buf.fixups do
     let .func j := fix.target | none
@@ -548,7 +551,9 @@ private def read (arm : Bool) (bs : ByteArray) : Reader (Summary × Stencil) := 
     let op ← u32
     guard (pos+4 ≤ bytes.size)
     fixes := fixes.push (Fixup.mk pos (.func idx) (if op == 0 then .rel32 else .imm26 op))
-  return (summary,⟨⟨bytes,fixes,obs⟩,({plan with liveAtObs := live.reverse},flags),target.toNat,blocks⟩)
+  -- Keep the table in emitted order and restore only the allocation rows.
+  let logical := Opt.CodeLayout.stableSort live fun (_,_,a,_) (_,_,b,_) => a ≤ b
+  return (summary,⟨⟨bytes,fixes,obs⟩,({plan with liveAtObs := logical},flags),target.toNat,blocks⟩)
 
 private def decode (arm : Bool) (k : UnitKey) (bs : ByteArray) : Option Entry := do
   let pos := 12+k.signature.size
@@ -625,23 +630,26 @@ private structure Piece where
 private def localId (arm heap : Bool) (f : SinterFunc) :=
   mixHash (hash (f.name,arm,heap)) (hash f.opsSlab)
 
+private def callFacts (m : SinterModule) (j : UInt16) :=
+  (isRetain m j, m.funcs[j.toNat]?.any fun f => Opt.CodeLayout.slowHelper f.name)
+
 private def lookupLocal (job : Job) (arm heap : Bool) (m : SinterModule)
     (f : SinterFunc) : IO (Option Stencil) := do
   let id := localId arm heap f
   if let some p := (← job.store.get).localPieces[id]? then
     if p.arm == arm && p.heap == heap && Opt.Dce.exactFuncEq p.input f &&
-        p.retains.all (fun (j,v) => isRetain m j == v) then return some p.stencil
+        p.callFacts.all (fun (j,v) => callFacts m j == v) then return some p.stencil
   return none
 
 private def rememberLocal (job : Job) (arm heap : Bool) (m : SinterModule)
     (f : SinterFunc) (slots : List SinterSlot) (t : Stencil) : IO Unit := do
   let id := localId arm heap f
-  let retains := slots.filterMap fun
-    | .call _ _ _ j .. | .tailCall j .. => some (j,isRetain m j)
+  let facts := slots.filterMap fun
+    | .call _ _ _ j .. | .tailCall j .. => some (j,callFacts m j)
     | _ => none
   job.store.modify fun s =>
     let old := if s.localPieces.size ≥ 8192 then {} else s.localPieces
-    {s with localPieces := old.insert id ⟨f,arm,heap,retains,t⟩}
+    {s with localPieces := old.insert id ⟨f,arm,heap,facts,t⟩}
 
 /-- The signature starts with a stable unit reference and the ordered
 unit references for the fixup vector. Back edges refer to the same key.

@@ -254,6 +254,23 @@ private def score (h : ProfileHints) (loops : Min.Loops) (b t : Nat) (single : B
     | some count => min count (h.hits[b]?.getD count) * 1024 + min base 1023
     | none => base
 
+/-- A direct predecessor that can only enter cold code belongs with it.
+Each label enters the worklist at most once. Restrict propagation to
+one- and two-way branches and respect a positive recorded hit count. -/
+private def propagate (flow : TreeScan.FlowFlat) (h : ProfileHints) :
+    Nat → List Nat → Array Bool → Array Bool
+  | 0, _, rare | _, [], rare => rare
+  | k+1, b::bs, rare =>
+    let step := fun (acc : List Nat × Array Bool) (p : Nat) =>
+      let (todo,r) := acc
+      if p == 0 || r[p]! || h.hits[p]?.any (· > 0) then (todo,r) else
+      match flow.bodies[p]!.getLast? with
+      | some (.br ..) | some (.brCond ..) =>
+        if flow.succ[p]!.all (fun t => r[t]!) then (p::todo,r.set! p true) else (todo,r)
+      | _ => (todo,r)
+    let (todo,r) := flow.pred[b]!.foldl step (bs,rare)
+    propagate flow h k todo r
+
 /-- Pettis–Hansen chain merging in descending frequency order. A table
 ends a chain. Edges into a loop from outside can join its header, but a
 latch cannot steal it from the preheader. Cold blocks form a stable tail. -/
@@ -261,6 +278,7 @@ def schedule (flow : TreeScan.FlowFlat) (loops : Min.Loops) (h : ProfileHints) :
   let n := flow.bodies.size
   let ids := List.range n
   let rare := (ids.map fun i => cold h i flow.bodies[i]!).toArray
+  let rare := propagate flow h n (ids.filter (fun b => rare[b]!)) rare
   let edges := ids.flatMap fun b =>
     let targets := match flow.bodies[b]!.getLast? with
       | some (.br ..) | some (.brCond ..) => flow.succ[b]!
