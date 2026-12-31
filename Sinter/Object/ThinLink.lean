@@ -19,51 +19,6 @@ open ModuleObject Elf64Exe
 
 abbrev EntryABI := KExpr → Option (Nat × Output)
 
-private structure Header where
-  row : Export
-  ty : KExpr
-  decl : DeclCache.Summary
-  abi : ByteArray
-
-private def readExport (r : Export) : Option Header := do
-  let env ← (decodeKEnvBin r.telescope).toOption
-  let [.opaqueDecl n [] ty none] := env.decls | none
-  let s ← DeclCache.Summary.decode r.summary
-  let arity := s.params.length
-  guard (n == r.name && env.csimpRules.isEmpty && arity < 256 && r.mask.data.all (· ≤ 1) &&
-    (r.mask.data.toList.count 0) == arity && r.demand.length == arity &&
-    s.layout.returns.isNone && s.bytes == r.summary &&
-    s.unfolding.all (fun e => Inline.size e < 64 && (Inline.edges e).isEmpty))
-  -- Rebind by position. Caller and callee need not have shared a
-  -- fresh-variable counter, nor agree on private locals or unfolding.
-  let abi : DeclCache.Summary := {
-    params := s.params.zipIdx.map fun ((_,m),i) => (i,m)
-    layout := {result := s.layout.result
-               slots := s.params.zipIdx.map fun ((x,_),i) => (i,s.layout.rep x,false)}
-    unfolding := none }
-  let key := (Codec.pair Codec.bytes (Codec.pair Codec.bytes Codec.bytes)).put
-    (r.telescope,r.mask,abi.bytes)
-  return ⟨r,ty,s,Sha256.sha256 ⟨key.toArray⟩⟩
-
-private def Header.worker (h : Header) (slot : Nat) : CompiledFnEntry :=
-  {constName := h.row.name, anfIdx := slot, compArity := h.decl.params.length
-   eraseMask := h.row.mask.data.toList.map (· == 1), declTy := h.ty}
-
-private def Header.stub (h : Header) : AnfFunDecl :=
-  {h.decl.stub with name := h.row.name.toString}
-
-private def Header.symbol (h : Header) (pin : Bool) : Symbol :=
-  ⟨h.row.name,h.abi,if pin then Sha256.sha256 h.row.summary else .empty,h.decl.params.length⟩
-
-private def buildExport (n : KName) (slot : Nat) (entry : CompiledFnEntry)
-    (d : AnfFunDecl) : Export :=
-  let ty := encodeKEnvBin {decls := [.opaqueDecl n [] entry.declTy none]}
-  let mask := ByteArray.mk (entry.eraseMask.map Bool.toUInt8).toArray
-  let use := Demand.uses (fun _ => []) d.body
-  let demand := d.params.map fun (x,_) => use x
-  let credit : Core.FIPGrade := if (Core.analyzeFip d).isFip then .zero else .omega
-  ⟨n,slot,ty,(DeclCache.summarize d).bytes,mask,credit,demand⟩
-
 private def eraseRoot (n : KName) : EraseM (KName × Nat) := do
   let t ← EraseM.resolveCsimp n
   match (← get).env.findDecl? t with
@@ -73,7 +28,7 @@ private def eraseRoot (n : KName) : EraseM (KName × Nat) := do
     return (n,← EraseM.ensureDefCompiled 4096 name levels ty val none)
   | _ => throw (.unknownConstant t)
 
-private def specialize (thin : Bool) (imports : List Header) (locals : List AnfFunDecl) :
+private def specialize (thin : Bool) (imports : List ExportView) (locals : List AnfFunDecl) :
     List Symbol × List AnfFunDecl := Id.run do
   let n := imports.length
   let edges := if thin then Std.HashSet.ofList (locals.flatMap (Inline.edges ·.body)) else {}
@@ -104,23 +59,23 @@ private def lower (imports : Nat) (ds : List AnfFunDecl) : SinterModule :=
   let first := processRuntime.size + imports
   {m with funcs := m.funcs.extract 0 first ++ (m.funcs.extract first m.funcs.size).map Core.prepareNative}
 
-private def compile (isa : ISA) (thin : Bool) (inputs : List Interface)
+def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
     (env : KEnv) (ops : OperationalBodies) (roots : List KName) (entryABI : EntryABI) :
     Except String ModuleObject := do
   unless inputs.all (·.isa == isa) do throw "incompatible dependency target"
   let some imports := (inputs.flatMap (·.exports)).mapM readExport
     | throw "invalid dependency interface"
   let names := imports.map (·.row.name)
-  if names.eraseDups.length != names.length || names.any (fun n => (env.findDecl? n).isSome) then
+  let (view,operational,aliases) ← (Dictionary.compilerInputs env false true ops).mapError reprStr
+  if (Std.HashSet.ofList names).size != names.length || names.any (fun n => (view.findDecl? n).isSome) then
     throw "duplicate imported definition"
-  let process := roots.any fun n => match env.findDecl? n with
+  let process := roots.any fun n => match view.findDecl? n with
     | some (.defn _ _ ty ..) => (entryABI ty).any (·.2.isIO)
     | _ => false
-  let (view,operational,aliases) ← (Dictionary.compilerInputs env false true ops).mapError reprStr
   let initial : EraseSt :=
     {env := view, operational, world := true, process, csimpMap := indexAliases aliases
      fnTable := imports.zipIdx.map fun (h,i) => h.worker i
-     outFuncs := (imports.map Header.stub).toArray, wideNames := some {}}
+     outFuncs := (imports.map ExportView.stub).toArray, wideNames := some {}}
   let (exports,st) ← ((roots.mapM eraseRoot).run initial).mapError reprStr
   let n := imports.length
   let locals := (st.outFuncs.toList.drop n).map AnfFunDecl.closeSlots
@@ -128,13 +83,16 @@ private def compile (isa : ISA) (thin : Bool) (inputs : List Interface)
   let ds := locals.map fun d =>
     let d := freshenDecl d
     if process then d else {d with params := d.params.map fun p => (p.1,.borrowed)}
-  let ds := (inferBorrowsModule ⟨imports.map Header.stub ++ ds,n⟩ true).funcs
+  let ds := (inferBorrowsModule ⟨imports.map ExportView.stub ++ ds,n⟩ true).funcs
   let m := lower n ds
   let start := processRuntime.size + n
   if m.funcs.size ≤ start then throw "no module procedures or too many function slots"
+  let decls := ds.toArray
+  let entries := st.fnTable.foldl (init := ({} : Std.HashMap Nat CompiledFnEntry))
+    fun t e => t.insert e.anfIdx e
   let exported ← exports.mapM fun (name,i) => do
-    let some d := ds[i]? | throw "missing export"
-    let some entry := st.fnTable.find? (·.anfIdx == i) | throw "missing worker signature"
+    let some d := decls[i]? | throw "missing export"
+    let some entry := entries[i]? | throw "missing worker signature"
     let row := buildExport name (i-n) entry d
     unless i ≥ n && (readExport row).isSome do throw s!"invalid export {name}"
     return row
@@ -147,13 +105,13 @@ private def compile (isa : ISA) (thin : Bool) (inputs : List Interface)
   return ⟨⟨isa,exported⟩,symbols,out.toList⟩
 
 private abbrev Key := Nat × Nat
-private abbrev Definitions := Std.HashMap KName (Key × Header)
+private abbrev Definitions := Std.HashMap KName (Key × ExportView)
 private abbrev Dest := Nat ⊕ Key
 
 private structure UnitFile where
   imports : Array Symbol
   procs : Array Procedure
-  exports : List Header
+  exports : List ExportView
   deriving Inhabited
 
 private def loadUnit (raw : ByteArray) : Option UnitFile := do
@@ -455,7 +413,7 @@ private def compileFile (discover : List DecodedConstVal → List KName) (abi : 
   if roots.isEmpty then throw (IO.userError "no exportable definitions")
   let (cone,tags) ← compileCone (← IO.mkRef {}) {} [src] [] roots #[] (some (src,input))
   unless tags.isEmpty do throw (IO.userError "module contains contracts requiring whole-program checks")
-  let o ← IO.ofExcept (compile opts.isa opts.thin deps cone.kenv cone.operational roots abi)
+  let o ← IO.ofExcept (compileModule opts.isa opts.thin deps cone.kenv cone.operational roots abi)
   let bytes := encodeModuleObject o
   IO.FS.writeBinFile output bytes
   IO.FS.writeBinFile sidecar o.interface.encode

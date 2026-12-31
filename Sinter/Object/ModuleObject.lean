@@ -294,6 +294,52 @@ end Sinter.Object
 namespace Sinter.Object.ModuleObject
 open Sinter.Frontend Sinter.Perceus Sinter.Backend Sinter.Cert Sinter.Ir
 
+/-- Decoded telescope, ownership, SlotRep layout and optional ANF template. -/
+structure ExportView where
+  row : Export
+  ty : KExpr
+  decl : DeclCache.Summary
+  abi : ByteArray
+
+def readExport (r : Export) : Option ExportView := do
+  let env ← (decodeKEnvBin r.telescope).toOption
+  let [.opaqueDecl n [] ty none] := env.decls | none
+  let s ← DeclCache.Summary.decode r.summary
+  let arity := s.params.length
+  guard (n == r.name && env.csimpRules.isEmpty && arity < 256 && r.mask.data.all (· ≤ 1) &&
+    (r.mask.data.toList.count 0) == arity && r.demand.length == arity &&
+    s.layout.returns.isNone && s.bytes == r.summary &&
+    s.unfolding.all (fun e => Inline.size e < 64 && (Inline.edges e).isEmpty))
+  -- Rebind by position. Caller and callee need not have shared a
+  -- fresh-variable counter, nor agree on private locals or unfolding.
+  let abi : DeclCache.Summary := {
+    params := s.params.zipIdx.map fun ((_,m),i) => (i,m)
+    layout := {result := s.layout.result
+               slots := s.params.zipIdx.map fun ((x,_),i) => (i,s.layout.rep x,false)}
+    unfolding := none }
+  let key := (Codec.pair Codec.bytes (Codec.pair Codec.bytes Codec.bytes)).put
+    (r.telescope,r.mask,abi.bytes)
+  return ⟨r,ty,s,Sha256.sha256 ⟨key.toArray⟩⟩
+
+def ExportView.worker (h : ExportView) (slot : Nat) : CompiledFnEntry :=
+  {constName := h.row.name, anfIdx := slot, compArity := h.decl.params.length
+   eraseMask := h.row.mask.data.toList.map (· == 1), declTy := h.ty}
+
+def ExportView.stub (h : ExportView) : AnfFunDecl :=
+  {h.decl.stub with name := h.row.name.toString}
+
+def ExportView.symbol (h : ExportView) (pin : Bool) : Symbol :=
+  ⟨h.row.name,h.abi,if pin then Sha256.sha256 h.row.summary else .empty,h.decl.params.length⟩
+
+def buildExport (n : KName) (slot : Nat) (entry : CompiledFnEntry)
+    (d : AnfFunDecl) : Export :=
+  let ty := encodeKEnvBin {decls := [.opaqueDecl n [] entry.declTy none]}
+  let mask := ByteArray.mk (entry.eraseMask.map Bool.toUInt8).toArray
+  let use := Demand.uses (fun _ => []) d.body
+  let demand := d.params.map fun (x,_) => use x
+  let credit : Core.FIPGrade := if (Core.analyzeFip d).isFip then .zero else .omega
+  ⟨n,slot,ty,(DeclCache.summarize d).bytes,mask,credit,demand⟩
+
 /-- The native evidence is deliberately independent of the allocator.
 Loading a procedure only reconstructs its slots, locations and branch choices. -/
 structure Evidence where
