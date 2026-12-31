@@ -124,6 +124,45 @@ theorem no_return_fields {p : AnfModule} (wf : PureWf p) {d : AnfFunDecl} (hd : 
   have bad := within_body path (Bool.and_eq_true_iff.mp (List.all_eq_true.mp wf.2 d hd)).2
   exact Bool.noConfusion (show false = true from bad)
 
+/-- The pure prefix has no process port. This holds even for a call in
+an unreachable case arm, join body or branch. -/
+theorem no_process {p : AnfModule} (wf : PureWf p) {d : AnfFunDecl} (hd : d ∈ p.funcs)
+    {x op xs b rep} : ¬ Within (.letVal x (.runtimeCall (.process op) xs) b rep) d.body := by
+  intro path
+  have bad := within_body path (Bool.and_eq_true_iff.mp (List.all_eq_true.mp wf.2 d hd)).2
+  exact Bool.noConfusion (show false = true from bad)
+
+def processCall (op : ProcessOp) (xs : List UInt64) :=
+  single (bind (.runtimeCall (.process op) (xs.map AnfAtom.scalar)))
+
+/-- An arity check alone accepted these programs. Every process selector
+and every list of up to two literal arguments produces a bad pure image,
+even with a nonempty table and enough room for all its procedures. -/
+theorem process_rejected (op : ProcessOp) (xs : List UInt64) (ok : xs.length ≤ 2) :
+    Syntax.runtimeShape xs.length (.process op) true = true ∧ Rejected (processCall op xs) := by
+  refine ⟨decide_eq_true ok,?_⟩
+  unfold processCall
+  match xs with
+  | [] | [_] | [_,_] =>
+    refine reject rfl (clean _) rfl rfl (by unfold TableFits; exact of_decide_eq_true (by witness_refl)) ?_
+    rw [image,linked_wf_suffix]
+    as_aux_lemma => witness_refl
+  | _::_::_::_ => simp at ok
+
+open Sinter.Runtime in
+/- Re-link the same source with the process prefix. Check the actual
+port and the whole generated suffix against its complete call table.
+The port itself is a trap stub until the Linux launcher supplies it. -/
+#tooth tooth_process :
+    Rejected (processCall .getpid []) ∧
+    let m := Tmc.lower (perceusCompileModule (processCall .getpid [])) processRuntime
+    m.funcs[runtimeProcessIdx.toNat]!.name = "mach_process" ∧
+    WfFast.check m.funcs.toList m.funcs[runtimeProcessIdx.toNat]! = true ∧
+    checkSuffix processRuntime.size m = true := by
+  refine ⟨(process_rejected .getpid [] (by decide)).2,?_⟩
+  dsimp only
+  exact ⟨by witness_refl,by witness_refl,by witness_refl⟩
+
 /-- Scan both branches, the join step and continuation, the first and
 later arms, and the default even when the offending site is unreachable. -/
 theorem nested (r : AnfRhs) (bad : Syntax.resultOp true [] r = false) :
