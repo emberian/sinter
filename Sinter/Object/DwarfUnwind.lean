@@ -287,27 +287,27 @@ private def nativeCFI (m : SinterModule) (fn : SinterFunc) (fw : X64FuncWitness)
     (code : ByteArray) (stop : Nat) (heap : Bool) (initial : Writer) : Option Writer := do
   let d ← decodeNative fn
   let p := X64.prepare fn d heap fw.alloc
+  let order := Opt.CodeLayout.placement fn d.flow d.points
+    (Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps (some d.flow.bodies)))
+  let p := {p with info := Cert.placedInfo fn order p.info}
   let (_,saves,fp,bytes) := (replayFrame fn fw.alloc heap d.usesTable d.hasCalls).2
   let entry := fw.entryOff + (if heap then (heapEntry fn.arity).length else 0)
-  -- Physical layout can disable a delayed frame. The first witnessed
-  -- block starts at the entry exactly when setup has not run there.
-  let delayed := p.info.delayed.isSome && fw.blkOffs[0]? == some entry
-  let p := if delayed then p else {p with info := {p.info with delayed := none}}
+  let delayed := p.info.delayed.isSome
   let start ← if delayed then fw.blkOffs[2]? else some entry
-  guard (fw.blkOffs.size == d.blocks.size && start+p.setup.length ≤ stop &&
-    matchesAt code start p.setup)
+  guard (fw.blkOffs.size == d.blocks.size && order.ids.size == fw.blkOffs.size &&
+    fw.blkOffs[0]? == some (if delayed then entry else entry+p.setup.length) &&
+    start+p.setup.length ≤ stop && matchesAt code start p.setup)
   let mut w := prologue initial start saves fp bytes
   let depth := w.depth
   let body := bodyWithFrame heap (some m) p.callLiveByTok fn fw.alloc #[] p.info p.setup
-  let order := fw.blkOffs.zipIdx.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
-  -- Elided jumps can share a PC with the next physical block.
-  let mut next := 0
-  for i in [:order.size] do
-    let (pc,bi) ← order[i]?
-    for j in [next:order.size] do
-      if order[j]!.1 != pc then break
-      next := j+1
-    let limit := (order[next]?.map Prod.fst).getD stop
+  -- Labels remain logical. Only the shared placement can distinguish
+  -- an elided jump from its physical successor at the very same PC.
+  for i in [:order.ids.size] do
+    let bi ← order.ids[i]?
+    let pc ← fw.blkOffs[bi]?
+    let limit := match order.ids[i+1]? with
+      | some next => fw.blkOffs[next]!
+      | none => stop
     guard (pc ≤ limit && limit ≤ stop)
     if delayed && bi < 2 then continue
     let slots ← p.blocks[bi]?

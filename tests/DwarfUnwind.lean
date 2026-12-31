@@ -55,8 +55,42 @@ private def checkTables : IO Unit := do
   for i in [8,24,28,32,36,40,41,47,t.frames.size-1] do
     require (!valid va ps {t with frames := corrupt t.frames i}) "corrupt frame record"
 
+-- A tag test admits an early return when block 1 precedes block 2.
+-- Force a real RBP frame and keep the argument in RSI, so reversing
+-- these successors exercises the placement guard on the delayed setup.
+private def tagged := buildProc "Dwarf.tagged" 1 do
+  let entry ← reserveBlock [.i64]
+  let leaf ← reserveBlock
+  let node ← reserveBlock
+  enterBlock entry
+  let n := entry.params.head!
+  endBrCond (← aluI .and64 n 1) leaf [] node []
+  enterBlock leaf
+  endRet (← constI64 1)
+  enterBlock node
+  endRet (← aluI .add64 n 2)
+
+private def checkPlacement : IO Unit := do
+  for (ids,delayed) in [(#[0,1,2],true),(#[0,2,1],false)] do
+    let fn := {tagged with nativeOrder := ids}
+    let m : SinterModule := {funcs := #[fn], entryFunc := 0}
+    let some d := decodeNative fn | throw (IO.userError "tagged decoder")
+    let a := allocateDecl fn d true
+    let param := (entryFormals fn).head!
+    let a := {a with numSpills := 1, locs := a.locs.set! param.toNat (.physGpr 4)}
+    let some t := plannedTemplate true m fn d a | throw (IO.userError "tagged template")
+    require ((t.blocks[0]! == (heapEntry 1).length) == delayed &&
+      decide (t.blocks[1]! < t.blocks[2]!) == delayed) "wrong setup placement"
+    let xs := DebugSym.procedures m #[0] t.buf.size
+    let some (ps,_) := DwarfUnwind.layout m ⟨#[t.witness],#[]⟩ t.buf.bytes xs true false 0x401000 {} 0
+      | throw (IO.userError "placed CFI")
+    require (ps.size == 1 && ps[0]!.cfi.data.toList.contains 0x86 &&
+      (DwarfUnwind.emit 0x402000 ps).isSome) "missing RBP frame"
+  IO.println "PASS regular and delayed frame placement"
+
 def main (args : List String) : IO Unit := do
   checkTables
+  checkPlacement
   require (probeOffsets 4088 == [] && probeOffsets 4096 == [4096] &&
     probeOffsets 8200 == [4096,8192,8200]) "probe spacing"
   let large := {linearScanAlloc cleanup 10 with numSpills := 1024}
