@@ -827,33 +827,73 @@ private def pluginEntry (c : Context) : Emit Unit := do
   if floating c.fn.resultType then emit (xmmMove true 0 c.fn.resultType)
   finish
 
-private def publish (c : Context) : Emit Unit := do
+/-- A gap in the adapter stream. Import offsets are relative to the
+first byte after the gap. No native code has been requested yet. -/
+private structure Pending where
+  lifted : Lifted
+  start : Nat
+  imports : Array Nat
+
+/-- Resolve the entire group with the real adapters. They discover local
+callees and can refuse a missing binding, signature or resource. -/
+private def prepare (c : Context) : Emit Pending := do
   let some l := lift c.fn | failure
-  let m := l.native
-  let some (_,w,size) := x64 l m | failure
   bindLabel c.boxed
   if (← get).plugin then pluginEntry c else adapter c
   bindLabel c.raw
   emit (Encoding.four 0xf3 0x0f 0x1e 0xfa)
   let start := (← get).buf.size
-  guard (start + size ≤ maxCodeBytes)
-  modify fun s => {s with buf := s.buf.zeros size}
-  let mut targets := #[]
+  guard (start ≤ maxCodeBytes)
+  let mut imports := #[]
   for op in l.imports do
-    targets := targets.push ((← get).buf.size - start)
+    imports := imports.push ((← get).buf.size - start)
     hostEntry c op
     guard ((← get).buf.size ≤ maxCodeBytes)
-  let some text := linkX64 m w size targets | failure
-  modify fun s => {s with buf := {s.buf with bytes := text.copySlice 0 s.buf.bytes start size}}
+  return ⟨l, start, imports⟩
+
+/-- Insert each checked body immediately before its imports. A body uses
+only local displacements. Adapter labels and relocation sites move by
+the total length of bodies inserted at or before their old offset. -/
+private def publish (plans : Array Pending) : Emit Unit := do
+  let adapters := (← get).buf
+  guard adapters.obs.isEmpty
+  let mut shifts : Array (Nat × Nat) := #[]
+  let mut text := ByteArray.empty
+  let mut cursor := 0
+  for p in plans do
+    let m := p.lifted.native
+    let some (_,w,size) := x64 p.lifted m | failure
+    let shift := text.size - cursor + size
+    guard (adapters.size + shift ≤ maxCodeBytes)
+    let some body := linkX64 m w size (p.imports.map (size + ·)) | failure
+    text := adapters.bytes.copySlice cursor text text.size (p.start - cursor) false
+    text := body.copySlice 0 text text.size size false
+    cursor := p.start
+    shifts := shifts.push (cursor,shift)
+  text := adapters.bytes.copySlice cursor text text.size (adapters.size - cursor)
+  let move := fun (pos : Nat) => Id.run do
+    for i in [:shifts.size] do
+      let (off,delta) := shifts[shifts.size-1-i]!
+      if off ≤ pos then return pos + delta
+    return pos
+  let some fixups := adapters.fixups.mapM (fun f => do
+    let .rel32 := f.kind | none
+    some {f with offset := move f.offset}) | failure
+  modify fun s => {s with
+    buf := {bytes := text, fixups}
+    labels := s.labels.map move
+    relocs := s.relocs.map fun (off,name) => (move off,name)}
 
 end Unified
 
 private def generateGroup (d : Decl) (deps : Cache.ImportIndex) (rt : Runtime) (resolve : Resolve)
     (arena : UInt64) (signature : FunId → Option Decl) (resource : Resource → UInt64) : Emit Nat := do
   let root ← enqueue d
+  let mut plans := #[]
   for i in [:maxFunctions] do
     let some l := (← get).group[i]? | break
-    Unified.publish ⟨l, deps, rt, resolve, signature, resource, arena, 0, #[]⟩
+    plans := plans.push (← Unified.prepare ⟨l, deps, rt, resolve, signature, resource, arena, 0, #[]⟩)
+  Unified.publish plans
   return root.raw
 
 /-- Emit one C-ABI text section for the complete module, including the
@@ -871,8 +911,9 @@ where
       guard (!d.params.isEmpty &&
         d.params.all fun p => wordType p.ty && !p.ty.isVoid)
       discard <| enqueue d
-    for l in (← get).group do
-      Unified.publish ⟨l, {}, #[], fun _ => 0, fun _ => none, fun _ => 0, 0, 0, #[]⟩
+    let plans ← (← get).group.mapM fun l =>
+      Unified.prepare ⟨l, {}, #[], fun _ => 0, fun _ => none, fun _ => 0, 0, 0, #[]⟩
+    Unified.publish plans
 
 /-- Publish only a complete group. The root's owning entry starts at zero. -/
 @[export sinter_meta_emit]

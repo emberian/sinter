@@ -178,3 +178,33 @@ and separate warmed disk caches. Timed processes ran without tracing.
 The Mathlib files at `58f6e1ab` were `MathlibTest.Tactic.Ring.Ring`,
 `Mathlib.RingTheory.Ideal.Colon`, `Mathlib.Analysis.Convex.Slope` and
 `MathlibTest.Tactic.Rify`.
+
+### Resolving host imports before native compilation
+
+A function can call a runtime helper that the host cannot supply. The JIT
+now prepares the adapters for the entire call group first. If any binding
+fails, the interpreter keeps the group and the optimizer and native emitter
+never run for it. For an accepted group the linker inserts each checked
+body between its entry and its adapters, then adjusts labels and relocations.
+
+| Input | Original SSA (s) | Early resolution (s) | Wall time change |
+|---|---:|---:|---:|
+| Module | 0.391 | 0.392 | +0.1% |
+| Rewrite | 0.598 | 0.587 | -1.8% |
+| Tally | 0.301 | 0.308 | +2.2% |
+| Subset | 0.416 | 0.417 | +0.3% |
+| Ring | 7.195 | 2.779 | -61.4% |
+| Colon | 4.214 | 3.006 | -28.7% |
+| Slope | 10.023 | 3.861 | -61.5% |
+| Rify | 5.325 | 2.206 | -58.6% |
+
+These medians compare three alternating pairs per input on a shared Linux
+x86-64 host, using the IP97 interpreter, inputs, provider settings and
+dependency revision above. Each provider had its own disk cache warmed by
+one traced process per input. The control was IP97's SSA provider. Stock
+Lean supplied the reference module files.
+
+All eight inputs retained the same native and fallback names and hit counts.
+The 341 cached images had identical entry offsets, machine code and relocation
+records after excluding the provider key and checksum. Every primary and
+split module file matched stock Lean byte for byte.
