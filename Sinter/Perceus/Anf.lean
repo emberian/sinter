@@ -3842,57 +3842,6 @@ private def unchanged (orig : List (AnfVar × VReg)) (i : Nat) (a : AnfAtom) (r 
   | .var v => r != noReg && orig[i]? == some (v,r)
   | _ => false
 
-/-- A tracked, non-null reset token already owns a detached slot of
-    the credited class. Reinstall both count bytes, even on a shrink.
-    Unknown or mismatched tickets from hand-written ANF still go through
-    the checked helper and cannot suppress any payload stores. -/
-private def emitReuse (token : VReg) (tag : UInt16) (args : List AnfAtom)
-    (fields : List VReg) (raw : Nat) : LowerM VReg := do
-  let n := fields.length
-  if layoutWord n raw > 65535 then
-    return ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst 65536]
-  let (orig,hdr) := ((← get).resetFields.lookup token).getD ([],noReg)
-  if (← get).profileHeap && hdr != noReg then
-    -- Both shared and immutable parents return a null token. Count
-    -- only consumed tickets, using the header captured before reset.
-    let z ← emitConst 0
-    let off := Runtime.Flight.Event.reuseImmutable.offset
-    let immutable ← cmp .eq hdr z true
-    emitHeapStore z (← alu .add64 (← emitHeapLoad z off) immutable) off
-  if !sameSlabClass orig.length n then
-    let ptr ← emitCallSlot runtimeReuseAllocIdx
-      [token, ← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
-    storeFields ptr fields
-    return ptr
-  let hit ← reserve
-  let slow ← reserve
-  let done ← reserve true
-  branch token hit slow
-  enter hit
-  recordEvent .reuseHits
-  emitHeapStore token (← emitConst (reuseHeader tag n raw)) 0
-  jump done [token]
-  enter slow
-  recordEvent .reuseMisses
-  let ptr ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
-  let indexed := (args.zip fields).zipIdx
-  indexed.forM fun ((a,r),i) => do
-    if unchanged orig i a r then emitHeapStore ptr r (8 * (i+1)).toUInt32
-  jump done [ptr]
-  enter done
-  let dst := done.regs[0]!
-  indexed.forM fun ((a,r),i) => do
-    unless unchanged orig i a r do emitHeapStore dst r (8 * (i+1)).toUInt32
-  return dst
-
-/-- #tooth. Cross-tag and layout changes, shadowing and reordered fields. -/
-theorem tooth_reuseHeader :
-    let h := packSplitObjHdr 1 7 2 1
-    let fs := [(1,9),(2,10)]
-    h == reuseHeader 7 3 1 && h != reuseHeader 8 3 1 && h != reuseHeader 7 3 2 &&
-      unchanged fs 0 (.var 1) 9 && !unchanged fs 0 (.var 1) 11 &&
-      !unchanged fs 1 (.var 1) 9 := by decide +kernel
-
 /-- Pop from the head of the same size class as mach_alloc_obj. A compact
     heap pools the first three classes at stride 64. Never speculate a
     lease load through a null head. The cursor already contains word*64.
@@ -3954,6 +3903,67 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   jump done [fallback]
   enter done
   return done.regs[0]!
+
+/-- A tracked, non-null reset token already owns a detached slot of
+    the credited class. Reinstall both count bytes, even on a shrink.
+    Unknown or mismatched tickets from hand-written ANF still go through
+    the checked helper and cannot suppress any payload stores. -/
+private def emitReuse (token : VReg) (tag : UInt16) (args : List AnfAtom)
+    (fields : List VReg) (raw : Nat) : LowerM VReg := do
+  let n := fields.length
+  if layoutWord n raw > 65535 then
+    return ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst 65536]
+  -- Limit code growth to unary wrappers around a direct self call in
+  -- a procedure with a self-tail loop. The ticket may still succeed.
+  let st ← get
+  let returned := match st.ops.rev.head?, fields with
+    | some (.call .i64 dst _ callee ..), [r] =>
+      dst == r && st.tailLoop.any (fun (i,_) => callee.toNat == st.baseFuncs + i)
+    | _,_ => false
+  let (orig,hdr) := (st.resetFields.lookup token).getD ([],noReg)
+  if (← get).profileHeap && hdr != noReg then
+    -- Both shared and immutable parents return a null token. Count
+    -- only consumed tickets, using the header captured before reset.
+    let z ← emitConst 0
+    let off := Runtime.Flight.Event.reuseImmutable.offset
+    let immutable ← cmp .eq hdr z true
+    emitHeapStore z (← alu .add64 (← emitHeapLoad z off) immutable) off
+  if !sameSlabClass orig.length n then
+    let ptr ← emitCallSlot runtimeReuseAllocIdx
+      [token, ← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+    storeFields ptr fields
+    return ptr
+  let hit ← reserve
+  let slow ← reserve
+  let done ← reserve true
+  branch token hit slow
+  enter hit
+  recordEvent .reuseHits
+  emitHeapStore token (← emitConst (reuseHeader tag n raw)) 0
+  jump done [token]
+  enter slow
+  recordEvent .reuseMisses
+  -- A missing ticket can still use the local lease. emitAlloc retains
+  -- the runtime fallback for exhausted leases and small runtimes.
+  let ptr ← if returned && raw == 0 then emitAlloc tag n raw else
+    emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+  let indexed := (args.zip fields).zipIdx
+  indexed.forM fun ((a,r),i) => do
+    if unchanged orig i a r then emitHeapStore ptr r (8 * (i+1)).toUInt32
+  jump done [ptr]
+  enter done
+  let dst := done.regs[0]!
+  indexed.forM fun ((a,r),i) => do
+    unless unchanged orig i a r do emitHeapStore dst r (8 * (i+1)).toUInt32
+  return dst
+
+/-- #tooth. Cross-tag and layout changes, shadowing and reordered fields. -/
+theorem tooth_reuseHeader :
+    let h := packSplitObjHdr 1 7 2 1
+    let fs := [(1,9),(2,10)]
+    h == reuseHeader 7 3 1 && h != reuseHeader 8 3 1 && h != reuseHeader 7 3 2 &&
+      unchanged fs 0 (.var 1) 9 && !unchanged fs 0 (.var 1) 11 &&
+      !unchanged fs 1 (.var 1) 9 := by decide +kernel
 
 /-- Only literal scalar words and earlier interned children qualify.
     VRegs identify definitions even when ANF names are shadowed. -/
