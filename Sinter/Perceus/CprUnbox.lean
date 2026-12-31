@@ -120,19 +120,20 @@ private def unpack (r : Saved) (a : Arm) (xs : List Nat) (b : AnfExp) : Edit Anf
       ids := ids.take i ++ vs ++ ids.drop (i+1)
       fields := fields.take i ++ List.replicate step.width (.scannedPtr 0) ++ fields.drop (i+1)
       out := .letVal x (.ctorBox 0 (vs.map AnfAtom.var)) out
+  let mut discriminant := none
   if r.splitSum then
     -- A StateRefT worker returns (action result, final state). Distribute
     -- the state across the two result arms, including the exception arm.
     let x::rest := ids | failure
     let v ← fresh
     let tag ← fresh
+    discriminant := some tag
     ids := v::rest
     -- Preserve sharing for a long bind chain. Duplicating the entire
     -- continuation at each call would grow the code exponentially.
     let branch := fun (y : Nat) (body : AnfExp) =>
       let alt := fun t => AnfAlt.mk t true [] (.letVal y (.ctorBox t [.var v]) body)
-      AnfExp.letVal tag (.readResult r.primary none false)
-        (.cases tag [alt 0,alt 1] none) .tagged63
+      AnfExp.cases tag [alt 0,alt 1] none
     if Inline.size out ≤ 32 then
       out := branch x out
     else
@@ -145,6 +146,10 @@ private def unpack (r : Saved) (a : Arm) (xs : List Nat) (b : AnfExp) : Edit Anf
     let rep := if x >= st.base then lane else st.layout.rep x
     guard (!rep.wide || lane.wide)
     out := .letVal x (.readResult r.primary (some i) lane.wide) out rep
+  -- The final payload read releases the logical snapshot. Borrow the
+  -- discriminant first, then transfer the fields and branch on the tag.
+  if let some tag := discriminant then
+    return .letVal tag (.readResult r.primary none false) out .tagged63
   return out
 
 private def dispatch (r : Saved) (k : Arm → Edit AnfExp) : Edit AnfExp := do

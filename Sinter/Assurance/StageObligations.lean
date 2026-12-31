@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.RcPath
+import Sinter.Assurance.WorkerResults
 import Sinter.Assurance.ElfDebug
 import Sinter.Object.DarwinPort
 import Sinter.Cert.ApexCorrectness
@@ -279,9 +280,11 @@ def PureScope (p : AnfModule) : Prop :=
   p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
     NoShadowDecl d = true ∧ Syntax.body p (d.params.map Prod.fst) [] d.body = true
 
+/-- Lexical provenance and the producer/consumer protocol are separate.
+A mention on an unexecuted path cannot transfer any payload. -/
 def ResultSources (p : AnfModule) : Prop :=
-  ∀ d ∈ p.funcs, Syntax.results false (fun i => p.funcs[i]?.any fun w =>
-    w.signature.returns.isSome) [] d.body = true
+  ∀ d ∈ p.funcs, (Syntax.results false (fun i => p.funcs[i]?.any fun w =>
+    w.signature.returns.isSome) [] d.body && WorkerResults.check p d) = true
 
 /-- A scanned value can carry either an aligned pointer or an immediate.
 A raw word, vector, floating register or local scratch pointer has a
@@ -362,7 +365,11 @@ theorem ScalarABI.resultSources {p : AnfModule} (abi : ScalarABI p) : ResultSour
     | none => rfl
     | some d => simp [abi.single d (List.mem_of_getElem? h)]
   intro d hd
-  rw [ordinary]
+  have noWorkers : p.funcs.any (·.signature.returns.isSome) = false := by
+    apply List.any_eq_false.mpr
+    intro w hw
+    simp [abi.single w hw]
+  rw [ordinary,WorkerResults.check,noWorkers,Bool.not_false,Bool.true_or,Bool.and_true]
   exact Syntax.results_of_scalar _ (Bool.and_eq_true_iff.mp (List.all_eq_true.mp abi d hd)).2
 
 /-- Erasure and ownership concern lexical scope even for programs that
