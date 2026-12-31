@@ -2129,6 +2129,129 @@ private def binary? (e : KExpr) : Option (AnfPrimOp × KExpr × KExpr) := do
     | _ => none
   return (prim,a,b)
 
+/-- A pure, first-order Nat pipeline. Keep the callback expressions so
+    arithmetic is lowered by the ordinary exact numeric path. -/
+inductive Action where
+  | map (fn : KExpr)
+  | filter (fn : KExpr)
+  | reverse
+
+def backward : List Action → Bool
+  | [] => false
+  | .reverse :: rest => !backward rest
+  | _ :: rest => backward rest
+
+/-- Compile one element in source order. The callback result type
+    includes the back edge in the emitter and the updated state in the
+    fold law below. Only the selected branch evaluates the next stage. -/
+def runItem {α β : Type} (apply : KExpr → α → (α → β) → β)
+    (test : KExpr → α → (Unit → β) → β → β) (skip : β) (emit : α → β) :
+    List Action → α → β
+  | [], x => emit x
+  | .reverse :: rest, x => runItem apply test skip emit rest x
+  | .map f :: rest, x => apply f x (runItem apply test skip emit rest)
+  | .filter f :: rest, x => test f x (fun _ => runItem apply test skip emit rest x) skip
+
+section
+variable (mapFn : KExpr → Nat → Nat) (pred : KExpr → Nat → Bool)
+
+def materialize : List Action → List Nat → List Nat
+  | [], xs => xs
+  | .reverse :: rest, xs => materialize rest xs.reverse
+  | .map f :: rest, xs => materialize rest (xs.map (mapFn f))
+  | .filter f :: rest, xs => materialize rest (xs.filter (pred f))
+
+private def selectItem : List Action → Nat → Option Nat
+  | [], x => some x
+  | .reverse :: rest, x => selectItem rest x
+  | .map f :: rest, x => selectItem rest (mapFn f x)
+  | .filter f :: rest, x => if pred f x then selectItem rest x else none
+
+private theorem normalize (steps : List Action) (xs : List Nat) :
+    materialize mapFn pred steps xs =
+      let ys := xs.filterMap (selectItem mapFn pred steps)
+      if backward steps then ys.reverse else ys := by
+  induction steps generalizing xs with
+  | nil => simp [materialize,backward,show selectItem mapFn pred [] = some by funext; rfl]
+  | cons a rest ih =>
+    cases a with
+    | reverse =>
+      simp only [materialize,ih,List.filterMap_reverse,backward]
+      rw [show selectItem mapFn pred (.reverse :: rest) = selectItem mapFn pred rest by rfl]
+      by_cases h : backward rest = true <;> simp [h]
+    | map f =>
+      rw [materialize,ih,List.filterMap_map]
+      rfl
+    | filter f =>
+      rw [materialize,ih,List.filterMap_filter]
+      rfl
+
+/-- For any interpretation of the pure callbacks, eliminating all
+    intermediate lists leaves the fold order and answer unchanged.
+    The accumulator need not be commutative or associative. -/
+theorem runItem_foldl {σ : Type} (step : σ → Nat → σ) (seed : σ) (xs : List Nat)
+    (actions : List Action) (forward : backward actions = false) :
+    (materialize mapFn pred actions xs).foldl step seed =
+      xs.foldl (fun s x => runItem (fun f a k => k (mapFn f a))
+        (fun f a yes no => if pred f a then yes () else no) s (step s) actions x) seed := by
+  simp only [normalize,forward,Bool.false_eq_true,↓reduceIte,List.foldl_filterMap]
+  congr 1
+  funext s x
+  clear forward
+  induction actions generalizing x with
+  | nil => rfl
+  | cons a rest ih =>
+    cases a <;> simp only [selectItem,runItem]
+    · exact ih _
+    · rename_i f
+      by_cases h : pred f x = true
+      · simpa [h] using ih x
+      · simp [h]
+    · exact ih _
+end
+
+private def arithmetic : Nat → KExpr → Bool
+  | 0, _ => false
+  | fuel+1, e =>
+    if e == .bvar 0 || (number? e).isSome then true else
+    match binary? e with
+    | some (op,a,b) => (op matches .add | .sub | .mul | .div | .mod) &&
+        arithmetic fuel a && arithmetic fuel b
+    | none => false
+
+private def predicate (e : KExpr) : Bool := Id.run do
+  let e := match e.getAppFnArgs with
+    | (.const (.mkSimple "bne") _,args) => KExpr.mkApps (.const (.mkStr2 "BEq" "beq") []) args
+    | _ => e
+  let some (op,a,b) := binary? e | return false
+  return (op matches .eq | .lt | .le) && arithmetic 12 a && arithmetic 12 b
+
+private def stages : Nat → KExpr → List Action → Option (KExpr × List Action)
+  | 0, _, _ => none
+  | fuel+1, e, acc => do
+    match e.getAppFnArgs with
+    | (.const (.mkStr2 "List" "map") _,[a,b,f@(.lam _ _ body),xs]) =>
+      guard (a == nat && b == nat && arithmetic 12 body)
+      stages fuel xs (.map f :: acc)
+    | (.const (.mkStr2 "List" "filter") _,[a,f@(.lam _ _ body),xs]) =>
+      guard (a == nat && predicate body)
+      stages fuel xs (.filter f :: acc)
+    | (.const (.mkStr2 "List" "reverse") _,[a,xs]) =>
+      guard (a == nat)
+      stages fuel xs (.reverse :: acc)
+    | _ => return (e,acc)
+
+/-- Each intermediate list must be the next operation's input, used
+    nowhere else. Do not move a shared binding into a callback. -/
+private def feedsNext (body : KExpr) : Bool := Id.run do
+  let input ← match body with
+    | .letE _ _ value _ => pure value
+    | e =>
+      let (.const (.mkStr2 "List" "foldl") _,[_,_,_,_,xs]) := e.getAppFnArgs | return false
+      pure xs
+  let some (base,_) := stages 32 input [] | return false
+  return base == .bvar 0
+
 private def unary? (e : KExpr) : Option (AnfPrimOp × UInt64) := do
   if e == .bvar 0 then return (.add,0)
   let (op,.bvar 0,b) ← binary? e | none
@@ -2947,10 +3070,20 @@ private def lowerNatTail (lower : LowerExpr) (locals : List LocalBind)
   if params.length == extra.length then return out
   reduceLoop none 4096 [] out
 
+/-- Rejected items jump back with the unmodified accumulator. Each map
+    binds its result once, even if the next callback uses it twice. -/
+private def streamItem (lower : LowerExpr) (locals : List LocalBind)
+    (fvars : List (KName × Binding)) (skip : EraseM AnfExp)
+    (yieldItem : AnfVar → EraseM AnfExp) :=
+  Lists.runItem (withAtom lower locals fvars)
+    (fun f item next reject => withAtom lower locals fvars f item fun keep => do
+      return .ifScalar keep (← next ()) (← reject))
+    skip (fun a => atomToVar a yieldItem)
+
 private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
     (fallible fold : Bool) (it : Iteration) (itemTy stateTy initial f : KExpr) (k : AnfAtom → EraseM AnfExp)
     (optional := false) (thread : Option (KExpr × KExpr) := none)
-    (exceptResult := false) : EraseM AnfExp := do
+    (exceptResult := false) (steps : List Lists.Action := []) : EraseM AnfExp := do
   let visit := lower locals fvars
   let env := (← get).env
   -- The standard list iterator consumes the range in ascending order.
@@ -3041,7 +3174,11 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
           let w := state.getLast!
           let name := KName.mkSimple s!"_thread_{w}"
           lower locals ((name,bindVar env w ty)::bindings) (betaApps f (args ++ [.fvar name])) yieldStep
-        else lower locals bindings (betaApps f args) yieldStep
+        else if steps.isEmpty then lower locals bindings (betaApps f args) yieldStep
+        else
+          streamItem lower locals bindings (yieldStep a) (fun u =>
+            lower locals ((x,bindVar env u itemTy)::(z,bindVar env v stateTy)::fvars) (betaApps f args) yieldStep)
+            steps (.var item.var)
       reduceLoop (some (target,edge)) 4096 [] step
     let step ← match it with
       | .chars _ => do
@@ -3574,6 +3711,28 @@ private def binderUses (depth : Nat) : KExpr → Nat
   | .letE _ _ a b => binderUses depth a + binderUses (depth + 1) b
   | .proj _ _ e => binderUses depth e
   | _ => 0
+
+/-- Inline only a single-use producer spine ending at a standard fold.
+    An odd number of reversals would require a descending traversal. -/
+private def rangeFold? : Nat → KExpr → Option (KExpr × KExpr × KExpr × KExpr × List Lists.Action)
+  | 0, _ => none
+  | fuel+1, .letE _ ty value body => do
+    guard (headName ty == "List" && Lists.feedsNext body && binderUses 0 body == 1)
+    rangeFold? fuel (substBVar0 0 value body)
+  | _, e => do
+    let (.const (.mkStr2 "List" "foldl") _,[ty,item,f@(.lam _ _ (.lam ..)),z,xs]) := e.getAppFnArgs | none
+    guard (item == .const (.mkSimple "Nat") [] &&
+      (ty == item || ty == .const (.mkSimple "UInt64") []))
+    let (base,steps) ← Lists.stages 32 xs []
+    guard (!steps.isEmpty && !Lists.backward steps)
+    let (.const (.mkStr2 "List" "range") _,[_]) := base.getAppFnArgs | none
+    return (ty,f,z,base,steps)
+
+/-- Respect explicit operational overrides and replacement lemmas. -/
+private def defaultLists (st : EraseSt) :=
+  ["range","map","filter","reverse","foldl"].all fun name =>
+    let n := KName.mkStr2 "List" name
+    (st.csimpMap.find? n).isNone && (st.operational.implementedBy n).isNone
 
 /-- Match the same standard dictionaries as ordinary numeric lowering.
     Keep operands as expressions until a complete tree has matched. -/
@@ -4174,6 +4333,11 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       modify fun st => { st with needsRuntime := true }
       bindRule (Assurance.literalRule s) k
     | .letE _ valTy valExpr bodyExpr =>
+      if (← get).allowPartial && headName valTy == "List" then
+        if let some (ty,f,z,xs,steps) := rangeFold? 32 expr then
+          if defaultLists (← get) then
+            return ← forInWorker (lowerExprCps fuel) locals fvars false true (.list xs)
+              (.const (.mkSimple "Nat") []) ty z f k (steps := steps)
       if (← get).world && (world? valTy).isSome then
         return ← lowerExprCps fuel locals fvars (substBVar0 0 valExpr bodyExpr) k
       if valTy == .const (.mkSimple "Nat") [] && binderUses 0 bodyExpr == 1 then
