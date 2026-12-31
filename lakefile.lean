@@ -67,8 +67,15 @@ target sinter_worker.o pkg : FilePath := do
   let inc := (← getLeanSysroot) / "include"
   buildO (pkg.buildDir / "c" / "sinter_worker.o") src #["-I", inc.toString] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
 
+/-- The ABI helper travels with the compiler. Only generated plugins link it. -/
+target sinter_lean_abi.o pkg : FilePath := do
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_lean_abi.c")
+  buildO (pkg.binDir / "sinter_lean_abi.o") src #["-I", (← getLeanIncludeDir).toString]
+    #["-O3", "-DNDEBUG", "-fvisibility=hidden", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
+
 @[default_target]
 lean_exe «sinterc» where
+  needs := if System.Platform.isLinux then #[sinter_lean_abi.o] else #[]
   root := `Sinter.Cli
   moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o] else #[]
   moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
