@@ -24,6 +24,72 @@ theorem allocatorModule_wf :
   rw [checkModuleWf_eq_fast, checkSuffix_eq runtimeFuncs runtimeFuncs_wf _ (by witness_refl)]
   decide +kernel
 
+/-! ## Traced leases -/
+
+/-- On a sweep the reserved tail contributes exactly 2048 - capacity
+    ones. Counting both parts detects emptiness even on a partial word. -/
+theorem sweep_occupancy (cap live : Nat) (bound : cap ≤ 2048) (fits : live ≤ cap) :
+    evalCmp .ne false (2048 - cap + live).toUInt64 (2048 - cap.toUInt64) =
+      if live = 0 then 0 else 1 := by
+  have small (n : Nat) (h : n ≤ 2048) : n.toUInt64.toNat = n :=
+    UInt64.toNat_ofNat_of_lt' (by unfold UInt64.size; omega)
+  have hc := small cap bound
+  have sub : ((2048 : UInt64) - cap.toUInt64).toNat = 2048 - cap := by
+    rw [UInt64.toNat_sub_of_le _ _ (by change cap.toUInt64.toNat ≤ 2048; omega), hc]
+    rfl
+  have eq : (2048 - cap + live).toUInt64 = 2048 - cap.toUInt64 ↔ live = 0 := by
+    rw [← UInt64.toNat_inj, small _ (by omega), sub]
+    omega
+  change (if (2048 - cap + live).toUInt64 != 2048 - cap.toUInt64 then (1 : UInt64) else 0) = _
+  simp only [bne_iff_ne, ne_eq, eq, ite_not]
+
+/-- A claimed run beginning at the first available bit stops before
+    every existing reservation, including the one possible root. -/
+theorem trace_run_disjoint (taken : UInt64) (first i : Nat)
+    (lo : first ≤ i) (hi : i < 64) (hit : IncineratorGc.bit taken i = true) :
+    IncineratorGc.tzcnt ((IncineratorGc.allOnes <<< first.toUInt64) &&& taken) ≤ i := by
+  apply Nat.le_of_not_gt
+  intro lt
+  have no : IncineratorGc.bit ((IncineratorGc.allOnes <<< first.toUInt64) &&& taken) i = false :=
+    BitVec.getLsbD_false_of_lt_ctz lt
+  have hs : (first.toUInt64.toBitVec % 64).toNat = first := by
+    change first.toUInt64.toNat % 64 = first
+    rw [show first.toUInt64.toNat = first from
+      UInt64.toNat_ofNat_of_lt' (by unfold UInt64.size; omega), Nat.mod_eq_of_lt (by omega)]
+  unfold IncineratorGc.bit at no hit
+  rw [UInt64.toBitVec_and, BitVec.getLsbD_and, hit, UInt64.toBitVec_shiftLeft,
+      BitVec.shiftLeft_eq', hs, BitVec.getLsbD_shiftLeft,
+      show IncineratorGc.allOnes.toBitVec = ~~~(0#64) by rfl, BitVec.getLsbD_not] at no
+  simp [hi, Nat.not_lt.mpr lo, show i-first < 64 by omega] at no
+
+/-- The two compact fallbacks fit wholly in the unused segment padding.
+    Neither slot can overwrite the previous live leaf. -/
+theorem compact_trace_slots (p : Nat) :
+    let q := if p = 1152 then 1216 else 1152
+    256 + 880 ≤ q ∧ q + 56 ≤ 1272 ∧ q ≠ p := by
+  dsimp
+  split <;> omega
+
+open Sinter.Perceus in
+private def tracedPair : AnfFunDecl :=
+  { name := "trace_trial", params := [(0,.owned)], signature := .scalars [0] true
+    body := .letVal 1 (.ctorBox 21 [.var 0])
+      (.dup 1 (.letVal 2 (.ctorBox 20 [.var 0])
+        (.drop 1 (.letVal 3 (.projField 2 0)
+          (.drop 2 (.letVal 4 (.projField 1 0) (.drop 1 (.ret (.var 4))))))))) }
+
+set_option maxHeartbeats 8000000 in
+set_option maxRecDepth 131072 in
+/-- The first leaf crosses the second refill. Every RC site disappears
+    and only the two constructor initializations write a header. -/
+theorem traced_pair_lowering :
+    let ops := (Sinter.Perceus.lowerAnfDecl allocatorRuntime tracedPair).decodeAllSlots.getD []
+    (ops.filterMap fun
+      | .call _ _ _ i .. => some i
+      | _ => none) = [procIncinTickIdx, procIncinTickIdx] ∧
+    ops.countP (fun | .sliceStore .w64 _ 0 _ _ _ 0 => true | _ => false) = 2 := by
+  decide +kernel
+
 /-! ## Packed RC and scanning contracts -/
 
 /-- Interpret the two ALU instructions emitted by scanBound. -/
