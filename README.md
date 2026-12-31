@@ -115,17 +115,23 @@ The serial run used seven alternating pairs and included startup. Rotating the s
 
 In an earlier size comparison (IP51), stripped binaries were smaller on all 46 workloads. The median ratio was 0.00575×, about 1/174 of the reference size. In IP66, the installed compiler achieved a 3.93× geometric mean speedup for the backend and link, or 1.81× including the frontend. IP75 separately measured a geometric mean speedup of **2.230×** for eleven direct backend builds. The corresponding clean Lake builds were slightly slower than stock (**0.978×** speedup).
 
-### Unchanged builds and edits
+### End-to-end Lake builds
 
-The [Lake compiler server](https://github.com/emberian/lean4-sinter/commit/c4b485dab77a8423d3043415e53dba14a1a00bb1) now waits for a compile request before initializing Lean. Lake can also finish between progress updates. On three small Zoo projects these changes cut the median time for an ordinary up-to-date build roughly in half.
+These medians compare stock Lean v4.37.1 with [Sinter](https://github.com/emberian/sinter/commit/31d40e2) and the [Lean fork](https://github.com/emberian/lean4-sinter/commit/30455a7) installed together. The compiler server initializes on the first compile request, and Lake checks for job completion between progress updates. Unchanged builds were about **1.8× faster**. All three source edits took longer.
 
-| Project | Clean (ms) | Up to date (ms) | Main edit (ms) |
+| Zoo slice | Clean (ms) | Up to date (ms) | Main edit (ms) |
 |---|---:|---:|---:|
-| lasm | 1,132 → 1,031 | 320 → 165 | 779 → 800 |
-| mojo-grimoire | 1,125 → 1,060 | 321 → 161 | 781 → 707 |
-| theseus | 1,776 → 1,468 | 323 → 162 | 824 → 769 |
+| lasm | 844 → 878 | 145 → 81 | 543 → 560 |
+| mojo-grimoire | 843 → 914 | 142 → 80 | 542 → 560 |
+| theseus | 1,344 → 1,303 | 144 → 80 | 545 → 643 |
 
-Each row compares the same IP70 release before and after the two changes, with four Lean threads. Four alternating pairs each ran a clean build, three unchanged builds and one build after adding a declaration to Main. The module files, executable bytes and test output matched within each pair. Clean and edited builds varied more than unchanged builds. These runs used the whole-program backend.
+The [Lake benchmark](tests/bench_lake.py) runs three alternating pairs with four Lean threads. Each fresh project gets a clean build, three unchanged builds and an edit that adds one to the printed result. All three slices selected whole-program compilation. The benchmark compares module files byte for byte and runs each executable on three inputs, checking that the edit takes effect. Timings include Lake startup and exclude output comparisons. The small samples on a shared host make these estimates sensitive to scheduling.
+
+Use the same source directories as the Zoo harness and pass the two installed toolchain roots.
+
+```sh
+python3 tests/bench_lake.py --sources "$ZOO" --stock "$STOCK" --sinter "$SINTER"
+```
 
 ### Cold con-leche builds
 
