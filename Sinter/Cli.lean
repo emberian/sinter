@@ -152,10 +152,10 @@ private def CliOpts.rowJobs (opts : CliOpts) (count : Nat) :=
 
 open Sinter.Core.ParallelScc in
 private def lowerSchedule (jobs : Nat) : {s : UnitLower.Schedule // s = {}} :=
-  ⟨⟨fun {_ _} => taskMap jobs⟩,by
+  ⟨⟨fun {_ _} => stripedMap jobs⟩,by
     congr 1
     funext α β f xs
-    exact taskMap_eq jobs f xs⟩
+    exact stripedMap_eq jobs f xs⟩
 
 private def mapSuffix (jobs start : Nat) (pass : SinterFunc → SinterFunc) (m : SinterModule) :
     {n // n = Sinter.Opt.mapFrom start pass m} :=
@@ -1657,7 +1657,14 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
       return some ({prev with conversion := some session}, if proof.isSome then .equal else .declined)
     unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
     let decls := more ++ prev.decls
-    if compact || prev.library.isSome || DecisionGraph.useGraph more body then
+    -- Older clients can send full telescopes even for large array
+    -- decisions. Their typed lazy lowering can disagree with the kernel
+    -- on array lookups. Keep the logical constructors and iota rules.
+    let large := decls.length > 384
+    let arrays := large && decls.any fun
+      | .indBlock ts _ _ => ts.any (·.name == .mkSimple "Array")
+      | _ => false
+    if compact || prev.library.isSome || arrays || DecisionGraph.useGraph more body then
       let (library,entry) ← IO.ofExcept (Jit.Decision.extend (prev.library.getD {}) decls body)
       let admitted : DecisionSession := {decls := [], store := prev.store, library := some library}
       return ← tryDecision admitted trace do
@@ -1670,7 +1677,7 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
     if cone.visited.any DecisionGraph.forbidden then return none
     -- Full telescopes permit the ordinary kernel frontend. Compile only
     -- entered SSA bodies and keep the source for later deltas.
-    if decls.length > 384 then
+    if large then
       let admitted : DecisionSession := {decls,store := prev.store}
       return ← tryDecision admitted trace do
         let p ← IO.ofExcept (Jit.LazyStubJit.Program.ofKEnv env goal 4096)

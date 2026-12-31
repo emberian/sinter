@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Perceus.Structured
 import Sinter.Perceus.Optimize
+import Sinter.Perceus.Prune
 
 set_option autoImplicit false
 set_option maxRecDepth 32768
@@ -502,5 +503,55 @@ private def dictionaries (observe : Bool) : AnfModule :=
 #guard
   let out := Specialize.count (run (dictionaries true))
   out.box == 2 && out.pap == 2
+
+-- A branching helper with six arguments cannot use the straight spine.
+-- Both exits must reach the caller's single result continuation.
+private def lifted : AnfFunDecl :=
+  { name := "_lam_7", params := (List.range 6).map (·, .owned)
+    body := .ifScalar (.var 0) (.ret (.var 1)) (.ret (.var 5)) }
+
+private def actuals : List AnfAtom :=
+  [.var 0,.scalar 40,.scalar 3,.scalar 4,.scalar 5,.scalar 10]
+
+private def site := AnfExp.letVal 1 (.directCall 1 actuals)
+  (.letVal 2 (.prim .add (.var 1) (.scalar 2)) (.ret (.var 2)))
+
+private def withHelper (b : AnfExp) (d : AnfFunDecl := lifted) : AnfModule :=
+  ⟨[{name := "entry", params := [(0,.owned)], body := b},d],0⟩
+
+theorem one_shot_join :
+    let m := contifyLifted (withHelper site) []
+    (match m.funcs[0]!.body with | .jp _ [_] _ _ => true | _ => false) = true ∧
+    Inline.edges m.funcs[0]!.body = [] ∧
+    (evalPureModule 64 m [.scalar 1] == some (.scalar 42)) = true ∧
+    (evalPureModule 64 m [.scalar 0] == some (.scalar 12)) = true := by
+  decide +kernel
+
+-- Call arity turns a saturated closure into a tail call inside a join.
+-- Dropping its last edge must let the checked pruner remove the slot.
+#guard
+  let b := AnfExp.letVal 7 (.mkPap 1 6 (actuals.take 5))
+    (.letVal 8 (.applyN (.var 7) [.scalar 10]) (.ret (.var 8)))
+  let m := callArityExitify (withHelper b)
+  let reduced := (pruneUnreachableAnf (contifyLifted m []) []).1
+  reduced.funcs.length == 1 && (Inline.edges reduced.funcs[0]!.body).isEmpty &&
+    [0,1].all (fun c => evalPureModule 64 reduced [.scalar c] ==
+      some (.scalar (if c == 0 then 10 else 40)))
+
+-- A tail helper left inside an existing join should disappear too.
+#guard
+  let b := AnfExp.jp 8 [0] (.tailCall 1 actuals) (.jmp 8 [.var 0])
+  let m := contifyLifted (withHelper b) []
+  (Inline.edges m.funcs[0]!.body).isEmpty &&
+    evalPureModule 64 m [.scalar 1] == some (.scalar 40)
+
+#guard
+  let kept := fun m roots => (Inline.edges (contifyLifted m roots).funcs[0]!.body).contains 1
+  let escapes := AnfExp.letVal 7 (.mkPap 1 6 [.var 0]) site
+  let twice := AnfExp.ifScalar (.var 0) site site
+  let full := AnfExp.jp 9 (List.range 249) (.ret (.scalar 0)) site
+  kept (withHelper site) [1] && kept (withHelper escapes) [] && kept (withHelper twice) [] &&
+    kept (withHelper site {lifted with body := .tailCall 0 [.var 0]}) [] &&
+    kept (withHelper (.tailCall 1 [.var 0])) [] && kept (withHelper full) []
 
 end Sinter.Perceus.Structured.Test

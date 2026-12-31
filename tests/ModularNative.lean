@@ -70,7 +70,73 @@ private def genericField : IO Unit := do
   unless n == .mkSimple "missingValue" do throw (IO.userError "unexpected missing field")
   IO.println "PASS instantiated proof and computational fields"
 
+open Sinter.Frontend Sinter.Perceus.LowerM in
+/-- Deliberately mix cached and uncached rows, with publishers on both
+sides of the pool limit. Compare against the stateful fold, including
+after changing the first constant while leaving every ABI intact. -/
+private def parallelLowering : IO Unit := do
+  let keep := fun (s : String) => s.startsWith "keep"
+  let schedule : UnitLower.Schedule := ⟨fun {_ _} => Sinter.Core.ParallelScc.stripedMap 8⟩
+  let rt := Sinter.Runtime.runtimeFuncs
+  let count := 2 * (closedCapacity + 4)
+  let build := fun (old : UnitLower.Store) (parallel edit : Bool) =>
+    let ds := (List.range count).map fun i =>
+      let lit := if edit && i == 0 then count else i
+      let a := AnfAtom.scalar lit.toUInt64
+      let body := if i % 2 == 0 then AnfExp.letVal 0 (.ctorBox 0 [a]) (.ret (.var 0))
+        else .ret a
+      let name := (if i % 3 == 1 then "skip" else "keep") ++ toString i
+      ({name, params := [], body} : AnfFunDecl)
+    let (st,rc) := UnitLower.compileRC old keep ds (fun _ => 512) (if parallel then schedule else {})
+    let step := UnitLower.step old keep
+    if parallel then
+      lowerModuleWith st step ⟨rc,0⟩ rt 512 Scalar.fuse (rows := UnitLower.lowerRows schedule old)
+    else lowerModuleWith st step ⟨rc,0⟩ rt 512 Scalar.fuse
+  let same := fun (a b : SinterModule) => a.entryFunc == b.entryFunc &&
+    a.funcs.size == b.funcs.size && (a.funcs.zip b.funcs).all (fun (x,y) => Sinter.Opt.Dce.exactFuncEq x y)
+  let (cold,serial) := build {} false false
+  let (next,parallel) := build {} true false
+  let (warm,reused) := build next true false
+  let (edited,changed) := build warm true true
+  let (_,fresh) := build {} false true
+  let expected := cold.rcRows.toList.countP Option.isSome
+  unless expected > 0 && expected < count && next.rcHits == 0 && next.ssaHits == 0 &&
+      next.origins.size == count && warm.rcHits == expected && warm.ssaHits == expected &&
+      edited.rcHits + 1 == expected && edited.ssaHits == 0 &&
+      same serial parallel && same serial reused && same fresh changed && !same serial changed do
+    throw (IO.userError "parallel lowering changed row order, pool addresses or cache hits")
+  IO.println "PASS ordered SSA, mixed cache hits, full and edited constant pools"
+
+open Sinter.Frontend in
+/-- A caller-supplied closure pins the ANF table. Once the executable
+dispatcher exists, only the private helper with no calls may disappear. -/
+private def liftedSlots : IO Unit := do
+  let ps := [(0,BorrowMode.owned),(1,.owned)]
+  let m : AnfModule := ⟨[
+    {name := "entry", params := ps, body := .letVal 2 (.directCall 1 [.var 0])
+      (.letVal 3 (.applyN (.var 1) [.var 2]) (.ret (.var 3)))},
+    {name := "_lam_1",params := [(0,.owned)],body := .ifScalar (.var 0) (.ret (.scalar 7)) (.ret (.scalar 8))},
+    {name := "_lam_2",params := [(0,.owned)],body := .letVal 1 (.mkPap 3 2 [.var 0]) (.ret (.var 1))},
+    {name := "_lam_3",params := ps,body := .ret (.var 0)}],0⟩
+  let rt := Sinter.Runtime.runtimeFuncs
+  let build := fun old n => lowerUnits old (fun _ => true) m
+    [("entry",0),("make",2),("alias",2)] false rt 512
+    (schedule := ⟨fun {_ _} => Sinter.Core.ParallelScc.stripedMap n⟩)
+  let (a,cold) := build {} 1
+  let (b,warm) := build cold 8
+  let names := ["entry","_lam_2","_lam_3"]
+  unless cold.rcRows.size == 4 && warm.rcHits == 4 && warm.ssaHits == 4 &&
+      a.summaries.map (·.name) == names && a.managed.map (·.name) == names && a.origins.size == 3 &&
+      Inline.edges a.summaries[1]!.body == [2] &&
+      a.exports == [("entry",rt.size),("make",rt.size+1),("alias",rt.size+1)] &&
+      b.exports == a.exports && a.ssa.funcs.size == b.ssa.funcs.size &&
+      (a.ssa.funcs.zip b.ssa.funcs).all (fun (x,y) => Sinter.Opt.Dce.exactFuncEq x y) do
+    throw (IO.userError "lifted procedure, closure, export or cache slot mismatch")
+  IO.println "PASS lifted slot removal, open closure, export aliases and warm cache"
+
 def main : IO Unit := do
+  parallelLowering
+  liftedSlots
   dictionaries
   genericField
   let some folded := sample {} | throw (IO.userError "fold failed")

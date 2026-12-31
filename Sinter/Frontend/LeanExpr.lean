@@ -17,6 +17,7 @@ import Sinter.Perceus.Defunc
 import Sinter.Frontend.Specialize
 import Sinter.Perceus.UnboxContify
 import Sinter.Core.RegionMiddle
+import Sinter.Opt.PruneRuntime
 
 /-!
 # Full Computational Lean 4 Kernel Frontend → `ANF-Perceus` → `SinterSSA` (`Sinter.Frontend.LeanExpr`)
@@ -5891,6 +5892,40 @@ def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel
   let (m,es,used,_) ← eraseRecording {} env entries fuel hasRuntime allowPartial operational csimpMap process discover
   return (m,es,used)
 
+/-- An open apply can prevent ANF compaction even after losing the last
+call to a lifted helper. At SSA the PAP tags are already data. Keep the
+entire runtime, dispatchers, exports and every referenced ANF slot, then
+let the checked linker follow any additional machine calls. Reindex the
+published annotations only. Resident rows retain their original keys. -/
+private def compactLifted? (schedule : UnitLower.Schedule) (rt : Nat)
+    (a : ExecutableArtifact) : Option ExecutableArtifact := do
+  let n := a.summaries.length
+  guard (rt + n ≤ a.ssa.funcs.size && a.origins.size == n && a.managed.length == n)
+  let mut keep := Array.replicate n false
+  for (d,i) in a.summaries.zipIdx do
+    if !d.name.startsWith "_lam_" then keep := keep.set! i true
+    for f in Inline.edges d.body do
+      if f < n then keep := keep.set! f true
+  guard (keep.contains false)
+  let roots := (List.range a.ssa.funcs.size).filter fun i =>
+    i < rt || keep[i-rt]?.getD true
+  let p ← Sinter.Opt.pruneWith schedule.map a.ssa.funcs.size (a.exports.map Prod.snd ++ roots) a.ssa
+  guard (p.ir.funcs.size < a.ssa.funcs.size)
+  let exports ← a.exports.mapM fun (name,i) => do return (name,← p.relocate? i)
+  let ids := p.oldIds.filterMap fun i =>
+    if rt ≤ i.toNat && i.toNat < rt+n then some (i.toNat - rt) else none
+  let slots := (p.newIds.extract rt (rt+n)).map fun i => i.toNat - rt
+  let plan : Prune.Plan := ⟨ids,slots⟩
+  guard (ids.all fun i => i < n && plan.has i)
+  return {a with ssa := p.ir, exports, summaries := Prune.table plan a.summaries,
+                 managed := Prune.table plan a.managed, origins := ids.map fun i => a.origins[i]!}
+
+-- Keep the module-wide identity scan out of the row closure. The native
+-- compiler can otherwise sink passFor into every call to the edit.
+@[noinline] private def editRows (schedule : UnitLower.Schedule)
+    (edit : AnfFunDecl → AnfExp) (ds : List AnfFunDecl) :=
+  schedule.map (fun d => freshenDecl {d with body := edit d}) ds
+
 def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
     (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false)
     (profileHeap := false) (schedule : UnitLower.Schedule := {}) : ExecutableArtifact × LowerStore :=
@@ -5918,9 +5953,8 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- Optimize the actual worker ABIs, including the legalized CPR adapters.
   -- Freshen after the last worker rewrite. Each declaration has its own
   -- counter, so editing one body leaves unrelated cache keys unchanged.
-  let pass := Structured.passFor prepared
   let optimized := {prepared with
-    funcs := schedule.map (fun d => freshenDecl {d with body := pass.edit d}) prepared.funcs}
+    funcs := editRows schedule (Structured.passFor prepared).edit prepared.funcs}
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
   let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs
@@ -5935,12 +5969,15 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   let (st,mSsa) := LowerM.lowerModuleWith st step rcMod runtimeFuncs budget Scalar.fuse
     (fun t os => {t with origins := t.origins.push os})
     (UnitLower.lowerRows schedule old.toStore) schedule.map
-  let mSsa := if structured then mSsa else
-    let fs := mSsa.funcs.toList
-    {mSsa with funcs := (fs.take runtimeFuncs.size ++
-      schedule.map Sinter.Core.prepareNative (fs.drop runtimeFuncs.size)).toArray}
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
-  (⟨mSsa, machExports, used, borrowed.funcs, rcMod.funcs, st.origins⟩,{toStore := st, rounds, borrowHits, prunedSize})
+  let raw : ExecutableArtifact := ⟨mSsa, machExports, used, borrowed.funcs, rcMod.funcs, st.origins⟩
+  let out := if profileHeap then raw else (compactLifted? schedule runtimeFuncs.size raw).getD raw
+  let mSsa := if structured then out.ssa else
+    let fs := out.ssa.funcs.toList
+    {out.ssa with funcs := (fs.take runtimeFuncs.size ++
+      schedule.map Sinter.Core.prepareNative (fs.drop runtimeFuncs.size)).toArray}
+  -- The erasure witness must reduce without evaluating SSA relocation.
+  ({out with ssa := mSsa, containsPartialDefs := used},{toStore := st, rounds, borrowHits, prunedSize})
 
 def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
     (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false)

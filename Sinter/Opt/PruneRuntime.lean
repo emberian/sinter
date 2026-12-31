@@ -39,16 +39,19 @@ private def checkRow (ρ : UInt16 → UInt16) (f g : SinterFunc) : Bool :=
       (List.range g.numOps.toNat).all fun i =>
         decide (f.getSlot? i = (g.getSlot? i).map (rename ρ))
 
-def check (src : SinterModule) (p : RuntimeSlice) : Bool :=
+private def checkWith (all : List Nat → (Nat → Bool) → Bool)
+    (src : SinterModule) (p : RuntimeSlice) : Bool :=
   src.funcs.size ≤ 65535 && p.oldIds.size == p.ir.funcs.size &&
   p.original p.ir.entryFunc == src.entryFunc &&
-  (List.range p.ir.funcs.size).all fun i =>
+  all (List.range p.ir.funcs.size) fun i =>
     if hg : i < p.ir.funcs.size then
       let j := (p.original i.toUInt16).toNat
       if hf : j < src.funcs.size then
         checkRow p.original src.funcs[j] p.ir.funcs[i]
       else false
     else false
+
+def check := checkWith List.all
 
 private structure Row (ρ : UInt16 → UInt16) (f g : SinterFunc) : Prop where
   regs : f.numRegs = g.numRegs
@@ -85,7 +88,7 @@ private theorem lookup (ok : check m p = true) (i : UInt16) :
     (¬ (p.original i).toNat < m.funcs.size) ∧ (¬ i.toNat < p.ir.funcs.size) ∨
     ∃ (hf : (p.original i).toNat < m.funcs.size) (hg : i.toNat < p.ir.funcs.size),
       Row p.original m.funcs[(p.original i).toNat] p.ir.funcs[i.toNat] := by
-  simp only [check, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  simp only [check, checkWith, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
   obtain ⟨⟨⟨sz,len⟩,_⟩,all⟩ := ok
   by_cases hg : i.toNat < p.ir.funcs.size
   · have h := List.all_eq_true.mp all i.toNat (List.mem_range.mpr hg)
@@ -344,7 +347,7 @@ theorem prefix_wf {rt : Array SinterFunc} {dst : SinterModule}
       dst.funcs[i] = p.ir.funcs[i])
     (decoded : ∀ i (hi : i < dst.funcs.size), i < p.rtCount → dst.funcs[i].decodeAllSlots.isSome = true) :
     (dst.funcs.toList.take p.rtCount).all (checkFuncWf dst.funcs) = true := by
-  simp only [check,Bool.and_eq_true,beq_iff_eq] at link
+  simp only [check,checkWith,Bool.and_eq_true,beq_iff_eq] at link
   simp only [partitioned,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at part
   obtain ⟨⟨⟨⟨live,_⟩,small⟩,bound⟩,index⟩ := part
   have row (i : Nat) (hi : i < p.ir.funcs.size) (hj : i < dst.funcs.size) (h : i < p.rtCount)
@@ -510,7 +513,8 @@ def processSelectors (m : SinterModule) (port : Nat) (argv : Bool) : Option UInt
     or explicitly required by a host/launcher. Mark on enqueue so recursive
     SCCs are processed once. Keep the original relative order in both slices. -/
 private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
-    (sitesFor : Nat → SinterFunc → Option (List (Nat × SinterSlot)) := fun _ => callSites) :
+    (sitesFor : Nat → SinterFunc → Option (List (Nat × SinterSlot)) := fun _ => callSites)
+    (gather : (UInt16 → SinterFunc) → List UInt16 → List SinterFunc := List.map) :
     Option RuntimeSlice := do
   let size := src.funcs.size
   guard (size ≤ 65535 && rtCount ≤ size && src.entryFunc.toNat < size)
@@ -548,24 +552,22 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
       newIds := newIds.set! i oldIds.size.toUInt16
       oldIds := oldIds.push i.toUInt16
       if i < rtCount then kept := kept + 1
-  let mut fs := Array.emptyWithCapacity oldIds.size
-  for id in oldIds do
+  let relocate := fun (id : UInt16) => Id.run do
     let f := src.funcs[id.toNat]!
     if calls[id.toNat]!.all (fun (_,s) => match s with
         | .call _ _ _ c .. | .tailCall c .. => newIds[c.toNat]! == c
         | _ => false) then
-      fs := fs.push f
-      continue
+      return f
     -- Repack only a byte-exact canonical stream. Foreign layouts or
     -- ignored padding retain the original surgical call-site patch.
     if let some (ss, true) := f.decoded.read () then
       let g := Core.RegionLower.pack f (ss.map (rename (fun c => newIds[c.toNat]!)))
       if g.opExt.toList == f.opExt.toList then
-        fs := fs.push g
-        continue
+        return g
     let bytes := patchCalls (fun c => newIds[c.toNat]!)
       (calls[id.toNat]!.reverse) 0 f.opsSlab.data.toList
-    fs := fs.push {f with decoded := .raw, opsSlab := ⟨⟨bytes⟩⟩}
+    return {f with decoded := .raw, opsSlab := ⟨⟨bytes⟩⟩}
+  let fs := (gather relocate oldIds.toList).toArray
   let ir := {src with funcs := fs, entryFunc := newIds[src.entryFunc.toNat]!}
   return ⟨ir,kept,oldIds,newIds⟩
 
@@ -590,6 +592,22 @@ end RuntimeSlice
 def pruneUnreachableRuntime (rtCount : Nat) (roots : List Nat) (src : SinterModule) :
     Option RuntimeSlice :=
   (RuntimeSlice.propose rtCount roots src).filter (RuntimeSlice.check src)
+
+/-- After reachability fixes the inverse map, both call relocation and
+validation are independent per procedure. Use the same ordered map for
+both. The CLI proves its schedule equal to List.map. -/
+def pruneWith (map : {α β : Type} → (α → β) → List α → List β)
+    (rtCount : Nat) (roots : List Nat) (src : SinterModule) : Option RuntimeSlice :=
+  (RuntimeSlice.propose rtCount roots src (gather := map)).filter
+    (RuntimeSlice.checkWith (fun xs f => (map f xs).all id) src)
+
+theorem pruneWith_eq (rtCount : Nat) (roots : List Nat) (src : SinterModule) :
+    pruneWith (@List.map) rtCount roots src = pruneUnreachableRuntime rtCount roots src := by
+  have eq : (fun (xs : List Nat) (f : Nat → Bool) => (xs.map f).all id) = List.all := by
+    funext xs f
+    simp [List.all_map,Function.comp_def]
+  unfold pruneWith pruneUnreachableRuntime RuntimeSlice.check
+  rw [eq]
 
 /-- Exact for every fuel, including failure, traps, memory and the entire
     observation history. Translate compact snapshot IDs back to source IDs. -/
@@ -621,7 +639,7 @@ theorem pruneReachableFuncs_export_eval_sound {rtCount : Nat} {roots : List Nat}
       · simp [h'] at e
   let q := {p with ir := {p.ir with entryFunc := j.toUInt16}}
   have recheck : RuntimeSlice.check {src with entryFunc := i.toUInt16} q = true := by
-    simp only [RuntimeSlice.check,Bool.and_eq_true] at check ⊢
+    simp only [RuntimeSlice.check,RuntimeSlice.checkWith,Bool.and_eq_true] at check ⊢
     exact ⟨⟨check.1.1, beq_iff_eq.mpr eq⟩,check.2⟩
   exact RuntimeSlice.eval recheck fuel args a
 

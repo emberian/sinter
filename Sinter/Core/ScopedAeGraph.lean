@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Std.Data.TreeMap.Lemmas
 import Sinter.Core.RegionLayout
 import Sinter.Core.RegionRewrite
 import Sinter.Backend.RegAlloc
@@ -139,15 +140,17 @@ theorem intern_preserves (g : PureSea) (key : Node) (i : Nat) (hi : i < g.nodes.
 end PureSea
 
 /-- Absolute generations avoid touching the expression table on a write.
-Branching snapshots the arrays. Mutations in a sibling cannot escape. -/
+The persistent maps share untouched paths between sibling blocks.
+A short branch can use a high register without copying the whole bank. -/
 structure Epoch where
   now : Nat
-  changed : Array Nat
+  bound : Nat
+  changed : Std.TreeMap Nat Nat
 
 def Epoch.age (g : Epoch) (x : VReg) := g.changed[x.toNat]?.getD 0
 
 def Epoch.bump (g : Epoch) (x : VReg) : Epoch :=
-  ⟨g.now+1,g.changed.setIfInBounds x.toNat (g.now+1)⟩
+  ⟨g.now+1,g.bound,if x.toNat < g.bound then g.changed.insert x.toNat (g.now+1) else g.changed⟩
 
 structure Entry where
   e : Expr
@@ -168,45 +171,37 @@ def Entry.fresh (b : Entry) (g : Epoch) : Bool :=
 
 def Entry.Ok (b : Entry) (g : Epoch) (s : ExecState) : Prop :=
   b.stamp ≤ g.now ∧ b.e.safe ∧
-  (∀ x ∈ b.dst :: b.e.reads, x.toNat < g.changed.size) ∧ (b.fresh g → b.e.eval s = some (copyValue b.e s b.dst))
+  (∀ x ∈ b.dst :: b.e.reads, x.toNat < g.bound) ∧ (b.fresh g → b.e.eval s = some (copyValue b.e s b.dst))
 
-abbrev Index := Array (Option Entry)
-def Index.fetch (a : Index) (i : Nat) := a[i]?.join
-
-def Index.write (a : Index) (i : Nat) (b : Entry) : Index :=
-  if i < a.size then a.setIfInBounds i (some b)
-  else (a ++ Array.replicate (i-a.size) none).push (some b)
+abbrev Index := Std.TreeMap Nat Entry
+def Index.fetch (a : Index) (i : Nat) := a[i]?
+def Index.write (a : Index) (i : Nat) (b : Entry) : Index := a.insert i b
+def Index.stores (a : Index) (b : Entry) := ∃ i : Nat, a[i]? = some b
 
 theorem mem_write {a : Index} {i : Nat} {b c : Entry}
-    (h : some c ∈ a.write i b) : c = b ∨ some c ∈ a := by
-  unfold Index.write at h
-  split at h
-  · rename_i lt
-    simp only [Array.setIfInBounds,lt,↓reduceDIte] at h
-    obtain ⟨j,hj,e⟩ := Array.mem_iff_getElem.mp h
-    rw [Array.getElem_set] at e
-    split at e
-    · exact .inl (Option.some.inj e.symm)
-    · exact .inr (Array.mem_iff_getElem.mpr ⟨j,by simpa using hj,e⟩)
-  · simp at h
-    exact h.symm
+    (h : (a.write i b).stores c) : c = b ∨ a.stores c := by
+  obtain ⟨j,hj⟩ := h
+  simp only [Index.write, Std.TreeMap.getElem?_insert] at hj
+  split at hj
+  · exact .inl (Option.some.inj hj.symm)
+  · exact .inr ⟨j,hj⟩
 
 structure Scope where
   epoch : Epoch
-  defs : Index := #[]
-  values : Index := #[]
+  defs : Index := {}
+  values : Index := {}
   calls : Nat := 0
 
-def initial (bound : Nat) : Scope := ⟨⟨0, Array.replicate (min bound 65536) 0⟩,#[],#[],0⟩
+def initial (bound : Nat) : Scope := ⟨⟨0,min bound 65536,{}⟩,{},{},0⟩
 
 def Scope.contains (g : Scope) (b : Entry) :=
-  some b ∈ g.defs ∨ some b ∈ g.values
+  g.defs.stores b ∨ g.values.stores b
 
 def Scope.Holds (g : Scope) (s : ExecState) :=
-  g.epoch.changed.size ≤ s.regs.size ∧ ∀ b, g.contains b → b.Ok g.epoch s
+  g.epoch.bound ≤ s.regs.size ∧ ∀ b, g.contains b → b.Ok g.epoch s
 
 def Scope.invalidate (g : Scope) (w : Foot) : Scope :=
-  if w.allRegs then initial g.epoch.changed.size
+  if w.allRegs then initial g.epoch.bound
   else {g with epoch := w.regs.foldl Epoch.bump g.epoch}
 
 def Scope.clobber (g : Scope) (w : Foot) : Scope :=
@@ -214,25 +209,25 @@ def Scope.clobber (g : Scope) (w : Foot) : Scope :=
   {g' with calls := g.calls + (if w.memory then 1 else 0)}
 
 theorem age_bump (g : Epoch) (x y : VReg) :
-    (g.bump x).age y = if x = y ∧ x.toNat < g.changed.size then g.now+1 else g.age y := by
+    (g.bump x).age y = if x = y ∧ x.toNat < g.bound then g.now+1 else g.age y := by
   unfold Epoch.age Epoch.bump
-  by_cases hx : x.toNat < g.changed.size
+  by_cases hx : x.toNat < g.bound
   · by_cases he : x = y
-    · subst y; simp [hx, Array.setIfInBounds]
+    · subst y; simp [hx]
     · have hn : x.toNat ≠ y.toNat := fun h => he (UInt16.toNat_inj.mp h)
-      simp [hx,he,Array.setIfInBounds,hn]
-  · simp [hx,Array.setIfInBounds]
+      simp [hx,he,hn,Std.TreeMap.getElem?_insert,Std.LawfulEqCmp.compare_eq_iff_eq]
+  · simp [hx]
 
 theorem epoch_fold (g : Epoch) (xs : List VReg) :
     let q := xs.foldl Epoch.bump g
-    q.changed.size = g.changed.size ∧ g.now ≤ q.now ∧
+    q.bound = g.bound ∧ g.now ≤ q.now ∧
     ∀ y, (min (g.age y) (g.now+1) ≤ q.age y) ∧
-      (y ∈ xs → y.toNat < g.changed.size → g.now < q.age y) := by
+      (y ∈ xs → y.toNat < g.bound → g.now < q.age y) := by
   induction xs generalizing g with
   | nil => simp [Nat.min_le_left]
   | cons x xs ih =>
     obtain ⟨sz,now,age⟩ := ih (g.bump x)
-    have same : (g.bump x).changed.size = g.changed.size := by simp [Epoch.bump]
+    have same : (g.bump x).bound = g.bound := by simp [Epoch.bump]
     have inc : (g.bump x).now = g.now+1 := rfl
     refine ⟨sz.trans same,Nat.le_trans (Nat.le_succ _) now,fun y => ?_⟩
     obtain ⟨lo,gt⟩ := age y
@@ -245,7 +240,7 @@ theorem epoch_fold (g : Epoch) (xs : List VReg) :
 variable {s t : ExecState} {g : Scope} {w : Foot} {e : Expr}
 
 theorem initial_ok (n : Nat) (h : n ≤ s.regs.size) : (initial n).Holds s :=
-  ⟨by simp [initial]; omega,by simp [initial,Scope.contains]⟩
+  ⟨by simp [initial]; omega,by simp [initial,Scope.contains,Index.stores]⟩
 
 theorem clobber_ok (h : g.Holds s) (st : Stable w s t) : (g.clobber w).Holds t := by
   unfold Scope.clobber Scope.invalidate
@@ -254,7 +249,7 @@ theorem clobber_ok (h : g.Holds s) (st : Stable w s t) : (g.clobber w).Holds t :
   rename_i ok
   let q := w.regs.foldl Epoch.bump g.epoch
   obtain ⟨sz,now,age⟩ := epoch_fold g.epoch w.regs
-  refine ⟨by change (w.regs.foldl Epoch.bump g.epoch).changed.size ≤ _; rw [sz,st.size]; exact h.1,fun b hb => ?_⟩
+  refine ⟨by change (w.regs.foldl Epoch.bump g.epoch).bound ≤ _; rw [sz,st.size]; exact h.1,fun b hb => ?_⟩
   obtain ⟨le,safe,bound,val⟩ := h.2 b hb
   refine ⟨Nat.le_trans le now,safe,fun x hx => sz.symm ▸ bound x hx,?_⟩
   intro fresh
@@ -288,11 +283,7 @@ theorem lookup_ok {a : Index} {i : Nat} {b : Entry} (h : g.Holds s)
     (ha : a = g.defs ∨ a = g.values) (hit : g.lookup a i = some b) :
     b.e.eval s = some (copyValue b.e s b.dst) := by
   obtain ⟨eq,fr⟩ := Option.filter_eq_some_iff.mp hit
-  have mem : some b ∈ a := by
-    unfold Index.fetch at eq
-    cases he : a[i]? <;> simp [he] at eq
-    subst_vars
-    exact Array.mem_of_getElem? he
+  have mem : a.stores b := ⟨i,eq⟩
   exact (h.2 b (by unfold Scope.contains; rcases ha with rfl|rfl <;> simp [mem])).2.2.2 fr
 
 def Scope.definition (g : Scope) (x : VReg) :=
@@ -312,8 +303,8 @@ def firstBinding (g : Scope) (b : Entry) :=
 def remember (g : Scope) (b : Entry) : Index :=
   if firstBinding g b then g.values else g.values.write b.id.toNat b
 
-theorem mem_remember {g : Scope} {b c : Entry} (h : some c ∈ remember g b) :
-    c = b ∨ some c ∈ g.values := by
+theorem mem_remember {g : Scope} {b c : Entry} (h : (remember g b).stores c) :
+    c = b ∨ g.values.stores c := by
   unfold remember at h
   split at h
   · exact .inr h
@@ -322,7 +313,7 @@ theorem mem_remember {g : Scope} {b c : Entry} (h : some c ∈ remember g b) :
 def Scope.record (g : Scope) (d : VReg) (e : Expr) (id : EId) : Scope :=
   let q := g.clobber (writes d)
   if e.safe && id != nullId && (writes d).keeps e &&
-      (d :: e.reads).all (fun x => x.toNat < q.epoch.changed.size) then
+      (d :: e.reads).all (fun x => x.toNat < q.epoch.bound) then
     let b := Entry.mk e d id q.epoch.now q.calls
     {q with defs := q.defs.write d.toNat b, values := remember q b}
   else q
@@ -1137,7 +1128,7 @@ structure Output where
   ranks : List Nat := []
   priority : Nat := 0
   wishes : List (VReg × Nat) := []
-  ranksByReg : Array Nat := #[]
+  ranksByReg : Std.TreeMap Nat Nat := {}
 
 def pack (g : Scope) (sea : PureSea) (r : SRegion) : Output :=
   {graph := sea, next := g.clobber (footprint r), frag := opaqueFrag r}
@@ -1175,18 +1166,16 @@ def sorted (a : Assign) (p : Nat) (r : Output) : List Nat × Frag :=
     rw [sink_ok,sink_ok]
     exact f.support xs hx m ρ n s t h⟩)
 
-/-- Backward priorities are dense in the register number. A parent passes
-its rank to its children, breaking ties by their own pressure. -/
-def want (t : Array Nat) (x : VReg) (p : Nat) :=
-  if x.toNat < t.size then t.setIfInBounds x.toNat p
-  else (t ++ Array.replicate (x.toNat - t.size) 0).push p
+/-- A parent passes its rank to its children, breaking ties by their own
+pressure. Store only pending requests, even for high register numbers. -/
+def want (t : Std.TreeMap Nat Nat) (x : VReg) (p : Nat) := t.insert x.toNat p
 
 def append (a b : Output) : Output :=
   match a.frag.code with
   | .step (.set x) =>
     let p := max a.priority (b.ranksByReg[x.dst.toNat]?.getD 0)
     let result := sorted x p b
-    let rest := b.ranksByReg.setIfInBounds x.dst.toNat 0
+    let rest := b.ranksByReg.erase x.dst.toNat
     let wants := a.wishes.foldl (fun t (r,n) => want t r (n+p)) rest
     {graph := b.graph, next := b.next, frag := result.2
      requests := a.requests ++ b.requests, ranks := result.1, ranksByReg := wants}
