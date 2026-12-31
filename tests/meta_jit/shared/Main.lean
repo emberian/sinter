@@ -1,6 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Lean.Compiler.IR.Basic
 
+/-! Execute synthetic λRC fragments through the shared native provider. -/
+
 open Lean.IR
 
 @[extern "sinter_test_shared"] opaque runBridge
@@ -10,6 +12,31 @@ open Lean.IR
   (n selected : USize) (pick forward capture : Decl) : IO Unit
 
 @[extern "sinter_test_boxes"] opaque runBoxes (pick : Decl) : IO Unit
+
+@[extern "sinter_test_payload"] opaque runPayload
+  (pack readDouble readSingle literal global : Decl) : IO Unit
+
+private def checkPayload : IO Unit := do
+  let types : Array IRType := #[.usize, .float, .float32, .uint32, .uint16, .uint8]
+  let ps := types.mapIdx fun i t => Param.mk ⟨i+1⟩ true t
+  let x : VarId := ⟨4096⟩
+  let mut k := FnBody.setTag x 42 (.ret (.var x))
+  for (idx, off) in [(5, 18), (4, 16), (3, 12), (2, 8), (1, 0)] do
+    k := .sset x 1 off ⟨idx+1⟩ types[idx]! k
+  let mut body := FnBody.vdecl x .object (.ctor ⟨`payload, 1, 0, 1, 19⟩ #[]) (.uset x 0 ⟨1⟩ k)
+  for i in [:1500] do
+    body := .vdecl ⟨1506-i⟩ .uint8 (.lit (.num 1)) body
+  let pack := Decl.fdecl `pack ps .object
+    body
+    { maxVar := 4096, maxJp := 0 }
+  let readField := fun name ty off => Decl.fdecl name #[⟨⟨1⟩, true, .object⟩] ty
+    (.vdecl ⟨2⟩ ty (.sproj 1 off ⟨1⟩) (.ret (.var ⟨2⟩))) { maxVar := 2, maxJp := 0 }
+  let literal := Decl.fdecl `literal #[] .object
+    (.vdecl ⟨1⟩ .object (.lit (.str "α\x00β")) (.ret (.var ⟨1⟩))) { maxVar := 1, maxJp := 0 }
+  let global := Decl.fdecl `readGlobal #[] .object
+    (.vdecl ⟨1⟩ .object (.fap `testGlobal #[]) (.inc ⟨1⟩ 1 false true (.ret (.var ⟨1⟩))))
+    { maxVar := 1, maxJp := 0 }
+  runPayload pack (readField `doubleField .float 0) (readField `singleField .float32 8) literal global
 
 private def checkEscape (n : Nat) : IO Unit := do
   -- Alternate between aliasing a captured value and a supplied stack word.
@@ -38,5 +65,6 @@ def main : IO Unit := do
   unless actual == Lean.mkApp x y do throw (IO.userError "wrong native Expr.app result")
   let words := (Array.range 16).map fun i => Param.mk ⟨i+1⟩ false .uint64
   runBoxes (.fdecl `lastWord words .uint64 (.ret (.var ⟨16⟩)) { maxVar := 16, maxJp := 0 })
+  checkPayload
   for n in [1:17] do checkEscape n
   IO.println "shared symbol, escaped closures and reference counts passed"

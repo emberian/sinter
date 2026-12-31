@@ -105,3 +105,35 @@ unsafe def reload : IO Unit :=
     assert run.stdout.split() == ['11'] * 4, run
     assert run.stderr.count('[sinter-meta] step published\n') == 2, run
     assert re.findall(r'step native hits=(\d+)', run.stderr) == ['1', '4'] * 2, run
+
+# Exercise real closed quotations and initialized module state. The floating
+# point conversions must honor the runtime's canonical NaN representation.
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    (path / 'Quoted.lean').write_text('''import Lean
+open Lean Elab Tactic
+initialize counter : IO.Ref Nat ← IO.mkRef 0
+@[noinline] def tick : IO Unit := counter.modify (· + 1)
+@[noinline] def fp (x : UInt64) := (Float.ofBits x + 1).toBits
+@[noinline] def fp32 (x : UInt32) := (Float32.ofBits x * 2).toBits
+syntax "next!" num : term
+macro_rules | `(next! $n:num) => `(Nat.succ $n)
+elab "checkNext" : tactic => do evalTactic (← `(tactic| rfl))
+''')
+    (path / 'Use.lean').write_text('''import Quoted
+#eval show IO Unit from do
+  for i in [:12] do
+    tick
+    unless fp (0x7ff0000000000001 + i.toUInt64) == 0x7ff8000000000000 do
+      throw (IO.userError "Float")
+    unless fp32 (0x7f800001 + i.toUInt32) == 0x7fc00000 do
+      throw (IO.userError "Float32")
+  IO.println (← counter.get)
+''' + 'example : next! 7 = 8 := by checkNext\n' * 12)
+    subprocess.run([exe, '-j1', '-o', 'Quoted.olean', 'Quoted.lean'], cwd=tmp,
+                   env=dict(env, LEAN_SINTER_DISABLE='1'), check=True)
+    run = subprocess.run([exe, '-j1', 'Use.lean'], cwd=tmp, env=env,
+                         check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == '12', run
+    for name in ['tick', 'fp', 'fp32', r'\S*macroRules_[^. ]+', r'\S*elabRules_[^. ]+']:
+        assert re.search(rf'\[sinter-meta\] {name} native hits=[1-9]', run.stderr), run

@@ -133,3 +133,58 @@ LEAN_EXPORT lean_obj_res sinter_test_escape(size_t n, size_t selected, lean_obj_
     printf("arity=%zu captures=%u supplied=%zu raw=%u\n", n, captures, 2*(n-fixed), n == 16 ? 16 : 0);
     return lean_io_result_mk_ok(lean_box(0));
 }
+
+// An unboxed nullary import is a data slot. Its caller explicitly acquires
+// one owner in the IR and must leave the slot's reference intact.
+LEAN_EXPORT obj l_testGlobal;
+
+LEAN_EXPORT lean_obj_res sinter_test_payload(obj pack, obj read_double, obj read_single,
+        obj literal, obj global) {
+    void *ctx = api->boxed.create();
+    if (!ctx) abort();
+    l_testGlobal = lean_mk_string("data");
+    obj (*make)(obj, obj, obj, obj, obj, obj) = api->boxed.compile(ctx, pack);
+    obj (*get_double)(obj) = api->boxed.compile(ctx, read_double);
+    obj (*get_single)(obj) = api->boxed.compile(ctx, read_single);
+    obj (*string)(void) = api->boxed.compile(ctx, literal);
+    obj (*load)(void) = api->boxed.compile(ctx, global);
+    if (!make || !get_double || !get_single || !string || !load) abort();
+    lean_dec(pack);
+    lean_dec(read_double);
+    lean_dec(read_single);
+    lean_dec(literal);
+    lean_dec(global);
+    obj d = lean_box_float(-23.5), f = lean_box_float32(0.125f);
+    lean_inc(d);
+    lean_inc(f);
+    obj v = make(lean_box_usize(SIZE_MAX), d, f, lean_box_uint32(0xdeadbeef),
+                 lean_box(0x4567), lean_box(0xab));
+    if (!lean_is_exclusive(d) || !lean_is_exclusive(f)) abort();
+    lean_dec(d);
+    lean_dec(f);
+    if (lean_obj_tag(v) != 42 || lean_ctor_get_usize(v, 0) != SIZE_MAX ||
+        lean_ctor_get_float(v, 8) != -23.5 || lean_ctor_get_float32(v, 16) != 0.125f ||
+        lean_ctor_get_uint32(v, 20) != 0xdeadbeef || lean_ctor_get_uint16(v, 24) != 0x4567 ||
+        lean_ctor_get_uint8(v, 26) != 0xab) abort();
+    lean_inc(v);
+    d = get_double(v);
+    f = get_single(v);
+    if (lean_unbox_float(d) != -23.5 || lean_unbox_float32(f) != 0.125f) abort();
+    lean_dec(d);
+    lean_dec(f);
+    obj s = string(), t = string();
+    obj g = load();
+    if (g != l_testGlobal || lean_is_exclusive(g)) abort();
+    lean_dec(g);
+    api->boxed.destroy(ctx);
+    if (!lean_is_exclusive(l_testGlobal)) abort();
+    lean_dec(l_testGlobal);
+    l_testGlobal = NULL;
+    // After retirement the only two remaining owners are these results.
+    if (s != t || lean_internal_get_rc(s) != -2) abort();
+    if (lean_string_size(s) != 6 || memcmp(lean_string_cstr(s), "α\0β", 6) ||
+        !lean_string_dec_eq(s, t)) abort();
+    lean_dec(s);
+    lean_dec(t);
+    return lean_io_result_mk_ok(lean_box(0));
+}

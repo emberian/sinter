@@ -141,7 +141,9 @@ def run(args, wd):
     # The boxed wrapper reaches the threshold one call before its dependency.
     require('Probe.rotate native hits=1\n' in trace, trace)
     require('Probe.rotate._boxed native hits=92\n' in trace, trace)
-    require('Probe.wideLoop native hits=15\n' in trace, trace)
+    # The range loop links wideLoop on its fourth iteration. The other
+    # twelve rotating calls have no further interpreter transitions.
+    require('Probe.wideLoop native hits=3\n' in trace, trace)
     require('Probe.swapLoop native hits=1\n' in trace, trace)
     require('Probe.unsupported fallback hits=0\n' in trace, trace)
     require('Probe.cold ' not in trace, trace)

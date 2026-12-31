@@ -1,7 +1,7 @@
 # Sinter metaprogram JIT
 
 On Linux x86-64 the Lean v4.37.1 interpreter hook compiles hot λRC functions
-with 1–16 word parameters, including the implicit context, state and world
+with 0–16 word parameters, including the implicit context, state and world
 parameters of Lean metaprograms. The plugin is optional. Unsupported
 declarations continue in the interpreter.
 
@@ -31,12 +31,13 @@ Automatic discovery skips import processing and callbacks with an
 make an imported helper hot. To start the provider, an imported worker must
 also meet one of the following conditions.
 
-* All its arguments are scalars.
+* It has at least one argument and all arguments are scalars.
 * It reaches four calls in one interpreter under a local or direct entry.
 * The interpreter has counted 1,024 eligible imported calls or completed
   interpreters have accumulated 4,096 such calls in this cache generation.
 
-Once the provider is loaded, the extra startup checks no longer apply.
+Nullary loads alone do not trigger automatic discovery. Once the provider
+is loaded, the extra startup checks no longer apply.
 
 * Set `LEAN_SINTER_META_LIB` to an absolute path to select a different
   provider. This replaces default discovery and uses four calls for all entries.
@@ -102,8 +103,10 @@ and escaped closures retain the code they need.
 The v2 interface returns both an owning adapter and a raw entry in a single
 compilation. Raw entries reserve RDI for the arena table and use five
 integer registers plus stack words for IR values. Interpreter slots pass
-directly with the IR's ownership conventions. The boxed adapter and Lean C
-imports use six registers plus stack words. The adapter unboxes scalars,
+directly with the IR's ownership conventions. Raw entries carry floating
+point bits in word slots. The boxed adapter uses six integer registers plus
+stack words. C imports also use the eight SysV SSE argument registers when
+the IR signature requires them. The adapter unboxes scalars,
 then releases borrowed arguments and heap scalar boxes after the raw call.
 A v1 host or provider can still use the boxed interface. Earlier providers
 retain per-interpreter code ownership.
@@ -112,9 +115,17 @@ Groups of up to 128 functions and 512 KiB of code share one immutable
 executable image. Direct calls can also link to earlier images. Native
 imports use IR signatures to resolve standard C externs and Lean-mangled
 functions in the process. Standard C externs omit erased and void slots.
-Generated Lean functions omit only void slots. Unresolved symbols and data
-references still cause fallback. Hosts without signature lookup also
-decline ambiguous interior world tokens.
+Generated Lean functions omit only void slots. Each function can use up to
+4,096 variable slots. Without signature lookup the provider declines ambiguous
+interior world tokens and calls with unverified floating point arguments.
+
+Nullary references borrow initialized globals or read size-checked ELF data
+slots. The provider links supported private closed initializers into the image
+and memoizes their results on first use. Literal strings are copied out of IR
+storage. The arena releases both kinds of roots with the last code pin. IR
+increments acquire owners of borrowed globals, while a string literal
+produces its own reference. Unresolved constants and unsupported initializers
+fall back to interpretation.
 
 Partial applications transfer their captures to a Lean closure with two
 additional fixed slots for an owning entry and a pin on the executable

@@ -64,6 +64,29 @@ private def scalar (n : Nat) :=
 #guard (scalar 0).isNone && (scalar 17).isNone
 #guard (Array.range 16).all fun i => (scalar (i+1)).isSome
 
+-- A nullary declaration can initialize a cached value. Its consumers must
+-- still resolve a constant, never call a data symbol as a function.
+private def frame (n : Nat) :=
+  compile (.fdecl `init #[] .uint8
+    (.vdecl ⟨n⟩ .uint8 (.lit (.num 7)) (.ret (.var ⟨n⟩)))
+    { maxVar := n, maxJp := 0 }) #[] #[]
+
+#guard (frame 4096).isSome && (frame 4097).isNone
+#guard (compile (.fdecl `borrow #[⟨⟨1⟩, true, .uint16⟩] .uint16
+  (.ret (.var ⟨1⟩)) { maxVar := 1, maxJp := 0 }) #[] #[]).isSome
+#guard (compile (probe (.ctor ⟨`payload, 0, 0, 128, 0⟩ #[])) #[] #[("alloc", 1)]).isNone
+
+-- A chain of consecutive uses should not read the preceding spill from RBP.
+private def linear : Option ByteArray := do
+  let b := FnBody.vdecl ⟨2⟩ .uint16 (.fap `UInt16.neg #[ref])
+    (.vdecl ⟨3⟩ .uint16 (.fap `UInt16.neg #[value]) (.ret (.var ⟨3⟩)))
+  let (bytes, off) ← compile (.fdecl `linear #[⟨⟨1⟩, false, .uint16⟩] .uint16 b
+    { maxVar := 3, maxJp := 0 }) #[] #[]
+  return bytes.extract off bytes.size
+
+#guard linear.any fun bytes =>
+  !(Array.range bytes.size).any fun i => bytes.extract i (i+4) == ⟨#[0x48, 0x8b, 0x45, 0xf0]⟩
+
 -- Each link passes all 16 words. The chain fits only if both the function
 -- and code limits have been raised. One further declaration must fail.
 private def chain (n : Nat) : Option Nat := do
