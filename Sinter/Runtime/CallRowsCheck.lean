@@ -51,20 +51,30 @@ theorem replaceHead (fs mods : List SinterFunc) (data : Snapshot)
 -- Concrete dispatchers have long ordered dominance chains. Normalize
 -- the proved list projection separately from liveness, avoiding a cache
 -- of every delayed row of every packed iteration in the kernel.
-macro "check_dispatch_proc" : tactic =>
+macro "check_dispatch_proc_using " live:term : tactic =>
   `(tactic| (
     refine Sinter.Runtime.checkNext _ _ (by as_aux_lemma => decide +kernel) ?_ ?_
     · simp only [WfFast.checkSlices,Bool.and_eq_true]
       refine ⟨?_,⟨⟨?_,?_⟩,?_⟩⟩
       · as_aux_lemma => decide +kernel
       · as_aux_lemma => decide +kernel
-      · as_aux_lemma => decide +kernel
+      · exact $live
       · simp only [computeDomDefsFromSlices,domFixLoop_eq]
         as_aux_lemma => decide +kernel))
 
-macro "check_proc_rows " data:term : tactic =>
+macro "check_dispatch_proc" : tactic =>
+  `(tactic| check_dispatch_proc_using (by as_aux_lemma => decide +kernel))
+
+/-- Computing the data-flow solution can retain the register allocator's
+entire call analysis. Check that table independently, then use it when
+comparing the two live sets. -/
+def calls (f : SinterFunc) :=
+  let ss := (WfFast.slices f f.decodeAllSlots).getD #[]
+  (Sinter.Backend.TreeScan.points f (Sinter.Backend.TreeScan.analyzeWithSlices f ss)).calls
+
+macro "check_proc_rows " data:term " using " live:term : tactic =>
   `(tactic| (
     refine Sinter.Runtime.CallRows.replaceHead _ _ $data (by as_aux_lemma => witness_refl) ?_
-    check_dispatch_proc))
+    check_dispatch_proc_using $live))
 
 end Sinter.Runtime.CallRows
