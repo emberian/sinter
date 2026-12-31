@@ -563,6 +563,76 @@ private def hotPrefix (p : Plan) (s : LowerSt) (stop : VReg) (owner : Option VRe
     else comparePrefix true e
   | e => pure (e,none)
 
+def Plan.hotLayout (p : Plan) (l : LayoutIndex) : LayoutIndex :=
+  {l with wide := l.wide.add p.raw}
+
+/-- Changing a loop's register representation must leave the generic
+closure ABI unchanged, including genuinely wide values and literals. -/
+theorem Plan.hotLayout_papBoxed (p : Plan) (l : LayoutIndex) (a : AnfAtom) :
+    papBoxed (p.hotLayout l) a = papBoxed l a := by
+  cases a <;> rfl
+
+private theorem get_run {α : Type} (k : LowerSt → LowerM α) (s : LowerSt) :
+    ((get : LowerM LowerSt) >>= k).run s = (k s).run s := by rfl
+
+private theorem papWord_tagged (s : LowerSt) (x : AnfVar) (r : VReg)
+    (source : (s.layout.rep x).wide = false) (raw : s.layout.wide.contains x = true)
+    (binding : s.bindings.lookup x = some r) (ty : s.regs[r.toNat]? = some .i64) :
+    (papWord (.var x)).run s = (emitTag r).run s := by
+  simp only [papWord,get_run,papBoxed,source,Bool.false_eq_true,↓reduceIte,
+    resolveAtom,resolveWord,binding,ty,raw,beq_iff_eq,Bool.not_false,Option.some.injEq,reduceCtorEq]
+
+private theorem rd_wr (a : Array UInt64) (r : VReg) (v : UInt64) (hr : r.toNat < a.size) :
+    rdReg (wrReg a r v) r = v := by
+  simp [rdReg,wrReg,hr,Array.set!_eq_setIfInBounds,Array.setIfInBounds]
+
+/-- When a small Nat occupies a raw register, both closure creation and
+application use this conversion. Execute its emitted instructions in any
+enclosing SSA block. They restore the tagged value without touching the
+heap, even when the word is passed to a polymorphic callback. -/
+theorem papWord_steps (s : LowerSt) (x : AnfVar) (r : VReg)
+    (source : (s.layout.rep x).wide = false) (raw : s.layout.wide.contains x = true)
+    (binding : s.bindings.lookup x = some r) (ty : s.regs[r.toNat]? = some .i64) :
+    let out := (papWord (.var x)).run s
+    let tmp := s.regs.size.toUInt16
+    out.2.ops.rev = .aluImm .or64 out.1 tmp 1 :: .aluImm .shl64 tmp r 1 :: s.ops.rev ∧
+    ∀ (m : SinterModule) (st : ExecState) (hf : st.funcId.toNat < m.funcs.size),
+      st.blkId.toNat < m.funcs[st.funcId.toNat].blocks.size →
+      m.funcs[st.funcId.toNat].getSlot? st.pc.toNat = out.2.ops.rev[1]? →
+      m.funcs[st.funcId.toNat].getSlot? (st.pc+1).toNat = out.2.ops.rev[0]? →
+      tmp.toNat < st.regs.size → out.1.toNat < st.regs.size →
+      (rdReg st.regs r).toNat < limit →
+      ∃ a b, stepState m st = some (.next a) ∧ stepState m a = some (.next b) ∧
+        b.pc = st.pc + 1 + 1 ∧ b.arenas = st.arenas ∧
+        rdReg b.regs out.1 = tagScalar (rdReg st.regs r) ∧
+        untagScalar (rdReg b.regs out.1) = rdReg st.regs r := by
+  intro out tmp
+  have code : out.2.ops.rev = .aluImm .or64 out.1 tmp 1 :: .aluImm .shl64 tmp r 1 :: s.ops.rev := by
+    unfold out
+    rw [papWord_tagged s x r source raw binding ty]
+    rfl
+  refine ⟨code, ?_⟩
+  intro m st hf hb inst1 inst2 ht hd hs
+  rw [code] at inst1 inst2
+  let val := rdReg st.regs r
+  let a := {st with pc := st.pc + 1, regs := wrReg st.regs tmp (val <<< 1)}
+  let b := {a with pc := a.pc + 1, regs := wrReg a.regs out.1 (tagScalar val)}
+  have read : rdReg a.regs tmp = val <<< 1 := rd_wr _ _ _ ht
+  have write : rdReg b.regs out.1 = tagScalar val :=
+    rd_wr _ _ _ (by simp only [a, wrReg_size, hd])
+  refine ⟨a,b,?_,?_,rfl,rfl,write,?_⟩
+  · unfold stepState stepWith
+    rw [dite_eq_left hf, dite_eq_left hb, inst1]
+    rfl
+  · unfold stepState stepWith
+    rw [dite_eq_left hf, dite_eq_left hb, inst2]
+    change some (StepOutcome.next {a with pc := a.pc+1, regs := wrReg a.regs out.1 (rdReg a.regs tmp ||| 1)}) = _
+    rw [read]
+    rfl
+  · rw [write, untagScalar_tagScalar]
+    unfold limit at hs
+    exact Nat.lt_trans hs (by decide)
+
 private def hot (p : Plan) (j : Nat) (entry : AnfExp) (s : LowerSt)
     (stop : VReg) (owner : Option VReg) : LowerM Unit := do
   -- A recursive worker's incoming formal can share the join's name.
@@ -573,7 +643,7 @@ private def hot (p : Plan) (j : Nat) (entry : AnfExp) (s : LowerSt)
     if expMentionsVar n p.h.taken || expMentionsVar n p.h.done then bindAnfVar n (← emitTag stop) true
   if let .var v := p.h.stop then
     modify fun st => {st with bindings := st.bindings.noteScalar v}
-  let layout := {s.layout with wide := s.layout.wide.add p.raw}
+  let layout := p.hotLayout s.layout
   modify fun st => {st with layout}
   let h := p.h
   let test := AnfRhs.prim .lt (.var h.index) h.stop

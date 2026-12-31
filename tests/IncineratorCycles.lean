@@ -47,3 +47,28 @@ def stCycles (n : Nat) : Nat := runST fun s => do
     let r ← makeSTCycle s i
     sum := sum + (← r.get).1
   return sum
+
+/-- The hot loop keeps i untagged. Calling back through a cell must
+    restore the ordinary Nat representation of the captured index. -/
+def stCallbackCycles (n : Nat) : Nat := runST fun s => do
+  let mut sum := 0
+  for i in [:n] do
+    let r ← ST.mkRef (σ := s) (fun _ : Nat => pure 0 : Nat → ST s Nat)
+    r.set fun depth => do
+      if depth == 0 then return i
+      (← r.get) (depth - 1)
+    sum := sum + (← (← r.get) 1)
+  return sum
+
+/-- A promoted index can also be a supplied argument. Capture a true
+    64-bit word in the same call to check that its top bit survives. -/
+def stCallbackArg (n seed : Nat) : Nat := runST fun s => do
+  let word := seed.toUInt64
+  let mut sum := 0
+  for i in [:n] do
+    let r ← ST.mkRef (σ := s) (fun _ : Nat => pure 0 : Nat → ST s Nat)
+    r.set fun j => do
+      if j == 0 then return word.toNat
+      return j + (← (← r.get) 0)
+    sum := sum + (← (← r.get) i)
+  return sum

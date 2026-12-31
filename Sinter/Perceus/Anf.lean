@@ -4720,8 +4720,15 @@ private def setRawWord (a i value : VReg) : LowerM VReg := do
   enter done
   return done.regs[0]!
 
-private def papWord (a : AnfAtom) : LowerM VReg := do
-  if needsWord (← get).layout a then boxWord (← resolveWord true a)
+/-- A loop may keep a small Nat in a raw register. Its closure slot still
+expects a tagged Nat. Only a source word or a literal too large for the
+tagged representation needs a separate box. -/
+def papBoxed (layout : LayoutIndex) : AnfAtom → Bool
+  | .var v => (layout.rep v).wide
+  | a => needsWord layout a
+
+def papWord (a : AnfAtom) : LowerM VReg := do
+  if papBoxed (← get).layout a then boxWord (← resolveWord true a)
   else resolveAtom a
 
 private def takeWord (v : VReg) : LowerM VReg := do
@@ -4953,7 +4960,7 @@ private def frameBox (tag : UInt16) (raw : Nat) (xs : List AnfAtom) (regs : List
   let st ← get
   let edges := (xs.take scan).zipIdx.filterMap fun (a,j) =>
     -- papWord also boxes wide *literals*, which own an ordinary edge.
-    let boxed := tag == closureObjTag && needsWord st.layout a
+    let boxed := tag == closureObjTag && papBoxed st.layout a
     let counted := match a with
       | .var v => !st.bindings.scalars.contains v
       | _ => false
