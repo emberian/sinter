@@ -130,7 +130,11 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
      -isystem "$LIBCXX_HEADERS" -I"$stock/include" -I"$hooks/src" -I"$src/src"
      -I"$root/obj" -ffunction-sections -fdata-sections)
 "${cxx[@]}" -c "$src/src/shell/lean.cpp" -o "$root/obj/main.o"
-"${cxx[@]}" -c "$src/src/util/shell.cpp" -o "$root/obj/shell.o"
+# The client forwards the job before loading any Lean libraries.
+"${CXX:-clang++}" -std=c++20 -O2 -DLEAN_SINTER_CLIENT "$hooks/src/util/shell.cpp" -o "$root/bin/lean-sinter-client"
+"${cxx[@]}" -DLEAN_SINTER_ZYGOTE -c "$hooks/src/util/shell.cpp" -o "$obj/shell.o"
+"$stock/bin/lean" -R "$hooks/src" -c "$obj/Frontend.c" "$hooks/src/Lean/Elab/Frontend.lean"
+"$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Frontend.c" -o "$obj/Frontend.o"
 "${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
 "${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
 "${cxx[@]}" -c "$hooks/src/kernel/instantiate.cpp" -o "$obj/instantiate.o"
@@ -164,7 +168,8 @@ link_lean_tool() {
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 # Resolve lean_whnf and lean_is_expr_def_eq before searching libLean.a.
-link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/WHNF.o" "$obj/ExprDefEq.o"
+link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/Frontend.o" \
+    -Wl,--wrap=initialize_libuv,--wrap=lean_compacted_region_read "$obj/WHNF.o" "$obj/ExprDefEq.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
 # Compile its own main and provide the worker path before kernel initialization.
 "$stock/bin/lean" -R "$hooks/src" -c "$obj/LeanChecker.c" "$hooks/src/LeanChecker.lean"
