@@ -14,8 +14,8 @@ set_option maxHeartbeats 1800000
 namespace Sinter.Assurance.Lowering
 open Ir Perceus Perceus.RcSound Cert Cert.LogicalRelation
 
-/-- A tagged return word decodes to at most one scalar. The box
-alternative needs an aligned address. -/
+/-- A tagged return must agree on the low 63 bits. The box alternative
+needs an aligned address. Signed and unsigned interpretations can differ. -/
 theorem encoded_tag_eq {w : World} (ok : HeapOK w) {ρ : HeapInjection.Injection} {x y : UInt64}
     (enc : EncodedWord w ρ (.scalar x) (tagScalar y)) : tagScalar y = tagScalar x := by
   rcases enc with ⟨_,eq⟩ | ⟨b,atB,_⟩
@@ -43,6 +43,15 @@ theorem answer_run {m : SinterModule} {n : Nat} {args : AbiWords} {w : World} {y
     | returned v mem log =>
       obtain rfl := Option.some.inj obs
       exact ⟨⟨args,w,n,mem,log,.answer v⟩,rfl,rfl,rfl,e⟩
+
+/-- Canonical argument words have the source branch decision, even
+when the same world contains an unscanned box for that value. -/
+theorem scalar_guard {x y : UInt64} {w : World} (fit : Taggable x)
+    (pack : ScalarArgs [.scalar x] [y] w) :
+    y = tagScalar x ∧ (untagScalar y = 0 ↔ x = 0) := by
+  obtain ⟨_,_,_,_,canon,_⟩ := pack
+  have eq : y = tagScalar x := canon.1 fit
+  exact ⟨eq,by rw [eq]; exact fit.guard⟩
 
 namespace Boxed
 
@@ -174,8 +183,8 @@ theorem steps : ScalarSteps (perceusCompileModule source) [.scalar 0] := by
       split <;> exact Along.drop fun _ _ => Along.ret (FitsAtom.literal (.inl (by decide)))
 
 theorem boxed_excluded : ¬ ScalarArgs [.scalar 0] [128] world := by
-  rintro ⟨_,_,_,_,canon,_⟩
-  have bad : (128 : UInt64) = tagScalar 0 := canon.1 (.inl (by decide))
+  intro pack
+  have bad := (scalar_guard (.inl (by decide)) pack).1
   exact absurd bad (by decide)
 
 private def answer : Option StepOutcome → Option (UInt64 × Arenas)

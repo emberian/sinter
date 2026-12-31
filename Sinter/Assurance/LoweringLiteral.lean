@@ -56,15 +56,52 @@ theorem Taggable.guard {x : UInt64} (fit : Taggable x) :
   · rfl
   · exact absurd fit (by unfold Taggable; decide)
 
-theorem scalar_nil {w : World} (ok : HeapOK w) (limit : HeapLimit w) : ScalarArgs [] [] w := by
-  obtain ⟨_,ρ,im,enc⟩ := packed_nil ok limit
-  exact ⟨limit,ρ,im,enc,trivial,fun _ _ _ live => by simp [RcHeap.getCell] at live⟩
+private theorem scalar_words {w : World} {ρ : HeapInjection.Injection}
+    (xs : List UInt64) (fit : ∀ x ∈ xs, Taggable x) (ws : AbiWords) :
+    EncodedList w ρ (xs.map RcVal.scalar) ws ∧ CanonicalWords (xs.map RcVal.scalar) ws ↔
+      ws = xs.map tagScalar := by
+  induction xs generalizing ws with
+  | nil => cases ws <;> simp [EncodedList,CanonicalWords]
+  | cons x xs ih =>
+    have hx := fit x (List.mem_cons_self ..)
+    have tail := ih (fun y hy => fit y (List.mem_cons_of_mem _ hy))
+    cases ws with
+    | nil => simp [EncodedList]
+    | cons y ys =>
+      constructor
+      · rintro ⟨⟨_,enc⟩,⟨head,canon⟩⟩
+        rw [List.map_cons,head hx,(tail ys).mp ⟨enc,canon⟩]
+      · intro eq
+        obtain ⟨rfl,rfl⟩ := List.cons.inj eq
+        obtain ⟨enc,canon⟩ := (tail _).mpr rfl
+        exact ⟨⟨.inl ⟨hx,rfl⟩,enc⟩,fun _ => rfl,canon⟩
+
+/-- The unique ABI word vector for any number of immediate arguments.
+The result holds even when the world also contains boxes of those values. -/
+theorem scalar_args {w : World} (ok : HeapOK w) (limit : HeapLimit w)
+    (xs : List UInt64) (fit : ∀ x ∈ xs, Taggable x) (ws : AbiWords) :
+    ScalarArgs (xs.map PureVal.scalar) ws w ↔ ws = xs.map tagScalar := by
+  have encode : encodeArgs {} (xs.map PureVal.scalar) = (xs.map RcVal.scalar,{}) := by
+    clear fit
+    induction xs with
+    | nil => rfl
+    | cons x xs ih => simp only [List.map_cons,encodeArgs,ih]; rfl
+  unfold ScalarArgs
+  rw [encode]
+  constructor
+  · rintro ⟨_,_,_,enc,canon,_⟩
+    exact (scalar_words xs fit ws).mp ⟨enc,canon⟩
+  · intro eq
+    obtain ⟨_,ρ,im,_⟩ := packed_nil ok limit
+    obtain ⟨enc,canon⟩ := (scalar_words (w := w) (ρ := ρ) xs fit ws).mpr eq
+    exact ⟨limit,ρ,im,enc,canon,fun _ _ _ live => by simp [RcHeap.getCell] at live⟩
+
+theorem scalar_nil {w : World} (ok : HeapOK w) (limit : HeapLimit w) : ScalarArgs [] [] w :=
+  (scalar_args ok limit [] (by simp) []).mpr rfl
 
 theorem scalar_input {w : World} (ok : HeapOK w) (limit : HeapLimit w)
-    {x : UInt64} (fit : Taggable x) : ScalarArgs [.scalar x] [tagScalar x] w := by
-  obtain ⟨_,ρ,im,_⟩ := packed_nil ok limit
-  exact ⟨limit,ρ,im,⟨.inl ⟨fit,rfl⟩,trivial⟩,⟨fun _ => rfl,trivial⟩,
-    fun _ _ _ live => by simp [RcHeap.getCell] at live⟩
+    {x : UInt64} (fit : Taggable x) : ScalarArgs [.scalar x] [tagScalar x] w :=
+  (scalar_args ok limit [x] (by simpa using fit) _).mpr rfl
 
 namespace Literal
 
@@ -140,6 +177,44 @@ theorem scalar_iff (x : UInt64) (packed : ScalarArgs [] [] w) :
     ScalarSteps (perceusCompileModule (source x)) [] ↔
       ∃ r : Run, r.args = [] ∧ r.initial = w ∧ r.safe (code x) ∧ r.decoded (.scalar x) {} :=
   (steps_iff x).trans (physical_iff x packed.packed).symm
+
+open Frontend
+
+/-- Last literal before the frontend switches to its large-Nat path. -/
+def kernel : KEnv := {decls := [.defn (.mkSimple "main") [] (.const (.mkSimple "Nat") [])
+  (.lit (.natVal (2^62-1))) none]}
+
+/-- The upper immediate boundary survives the production frontend,
+ownership insertion, linking and execution on any formatted heap. -/
+theorem kernel_run (ok : HeapOK w) (limit : HeapLimit w) :
+    let x : UInt64 := 0x3fffffffffffffff
+    ∃ p rc, compileKernelToAnf kernel (.mkSimple "main") = .ok (p,rc) ∧
+      rc = perceusCompileModule p ∧ PureWf p ∧ TableFits rc ∧
+      ScalarSteps rc [] ∧ ScalarArgs [] [] w ∧
+      evalRcModule 1 rc [] = .ok (.scalar x,{}) ∧
+      checkModuleWf (linked rc) = true ∧
+      ∃ r : Run, r.args = [] ∧ r.initial = w ∧ r.result = .answer (tagScalar x) ∧
+        r.exec (linked rc) ∧ r.safe (linked rc) ∧ r.decoded (.scalar x) {} := by
+  intro x
+  let p : AnfModule := ⟨[{
+    name := "main",params := [],body := .ret (.scalar x),
+    nextFreshId := 0,origin := some {decl := .mkSimple "main"}}],0⟩
+  let rc := perceusCompileModule p
+  have same : linked rc = code x := by witness_refl
+  have check : checkModuleWf (linked rc) = true := by rw [same]; exact (valid x).2.2.2.2
+  have pack := scalar_nil ok limit
+  have fit : Taggable x := .inl (by unfold x; decide)
+  refine ⟨p,rc,by witness_refl,rfl,?_,TableFits.of_wf check,?_,pack,rfl,check,?_⟩
+  · refine ⟨⟨Nat.zero_lt_succ _,?_⟩,rfl⟩
+    intro d hd
+    obtain rfl := List.mem_singleton.mp hd
+    exact ⟨rfl,rfl⟩
+  · constructor <;> intro d hd _ <;> obtain rfl := Option.some.inj hd
+    · exact InRange.ret
+    · exact Along.ret (FitsAtom.literal fit)
+  · rw [same]
+    have trace := safe x ok
+    exact ⟨output x w,rfl,rfl,rfl,Run.exec_of_safe trace,trace,(decoded_iff x pack.packed).mpr fit⟩
 
 end Literal
 end Sinter.Assurance.Lowering
