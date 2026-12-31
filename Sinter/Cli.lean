@@ -1555,7 +1555,6 @@ private def decideCli (args : List String) : IO UInt32 := do
 -- name resolution or result of the same bytes on another connection.
 private structure DecodedFrame where
   delta : KEnv
-  initial : Thunk (Except String (Jit.Decision.Library × DecisionGraph.Term))
   image : Std.Mutex (Option (ByteArray × Nat × Nat))
 
 private structure Frames where
@@ -1573,10 +1572,7 @@ private def newDecisionCache : IO (Option DecisionCache) := do
 
 private def decodeFrame (bytes : ByteArray) : IO DecodedFrame := do
   let delta ← IO.ofExcept (decodeKEnvBin bytes)
-  let initial := Thunk.mk fun _ => do
-    let .defn _ [] _ body none :: ds := delta.decls | throw "missing root"
-    Jit.Decision.extend {} ds body
-  return ⟨delta, initial, ← Std.Mutex.new none⟩
+  return ⟨delta, ← Std.Mutex.new none⟩
 
 private def decisionFrame (bytes : ByteArray) (cache : Option DecisionCache) (trace : Bool) : IO DecodedFrame := do
   let some c := cache | return ← decodeFrame bytes
@@ -1722,8 +1718,9 @@ private def compileDecision (cache : Option DecisionCache) (old : Option Decisio
       | _ => false
     let lazySSA := decls.length > 384 || (arrays && (unaryDecision? ⟨decls,[]⟩ body).isNone)
     if compact || prev.library.isSome || DecisionGraph.useGraph more body then
-      let (library,entry) ← IO.ofExcept <| if old.isNone then frame.initial.get
-        else Jit.Decision.extend (prev.library.getD {}) decls body
+      -- Keep the hot graph local. Sharing its terms forces atomic reference
+      -- counting throughout reduction. Native stencils are shared downstream.
+      let (library,entry) ← IO.ofExcept (Jit.Decision.extend (prev.library.getD {}) decls body)
       let admitted : DecisionSession := {decls := [], store := prev.store, library := some library}
       return ← tryDecision admitted trace do
         let bit ← Jit.Decision.run library entry trace
