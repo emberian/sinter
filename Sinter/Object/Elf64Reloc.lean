@@ -24,7 +24,7 @@ private def sectionHeader (b : CodeBuf) (name kind flags off size link info alig
 
 /-- ELF64 relocatable text with PLT32 calls. The bundled ELF linker binds
     local helpers, leaving Lean runtime symbols to the loading process. -/
-def objectFile (t : Text) (exportOnly : Option String := none) : Option ByteArray := do
+def objectFile (t : Text) (hidden : List String := []) : Option ByteArray := do
   guard (t.code.size < 2^31)
   let mut strings := (CodeBuf.empty 512).put "\x00.text\x00.rela.text\x00.symtab\x00.strtab\x00".toUTF8
   let mut syms := (CodeBuf.empty 512).zeros 24
@@ -33,11 +33,11 @@ def objectFile (t : Text) (exportOnly : Option String := none) : Option ByteArra
     guard (!name.isEmpty && !name.contains '\x00' && !index.contains name && off < t.code.size)
     index := index.insert name (syms.size / 24)
     -- STV_HIDDEN prevents accidental interposition of a private arena entry.
-    let visibility := if exportOnly.any (· != name) then 2 else 0
+    let visibility := if hidden.contains name then 2 else 0
     syms := syms.pushU32LE strings.size.toUInt32 |>.push2 0x12 visibility |>.pushU16LE 1
       |>.pushU64LE off.toUInt64 |>.pushU64LE 0
     strings := (strings.put name.toUTF8).push8 0
-  guard (exportOnly.all index.contains)
+  guard (hidden.all index.contains)
   let mut rel := CodeBuf.empty (24 * t.calls.size)
   for (off, name) in t.calls do
     guard (!name.isEmpty && !name.contains '\x00' && off + 4 ≤ t.code.size)

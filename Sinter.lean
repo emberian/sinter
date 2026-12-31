@@ -154,6 +154,7 @@ import Sinter.Frontend.ErasureChecks
 import Sinter.Frontend.ExecutableChecks
 import Sinter.Frontend.KernelAst
 import Sinter.Frontend.KernelBinary
+import Sinter.Frontend.LeanAbi
 import Sinter.Frontend.LeanExpr
 import Sinter.Frontend.NatRecLoop
 import Sinter.Frontend.OleanCatalog
@@ -224,6 +225,7 @@ import Sinter.Memory.X86Tso
 import Sinter.Object.Elf64Exe
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64IsaProofs
+import Sinter.Object.Elf64Reloc
 import Sinter.Object.DarwinPort
 import Sinter.Object.DebugSym
 import Sinter.Object.NativePorts

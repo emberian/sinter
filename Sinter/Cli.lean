@@ -9,6 +9,7 @@ import Sinter.Lift
 import Sinter.Foundry.CrcCode
 import Sinter.Foundry.Wasm
 import Sinter.Frontend.OleanPlugin
+import Sinter.Frontend.LeanAbi
 import Sinter.Frontend.Dictionary
 import Sinter.Frontend.OleanLower
 import Sinter.Frontend.Wasm
@@ -20,7 +21,6 @@ import Sinter.Cert.ReplayPlans
 import Sinter.Cert.SinterDecide
 import Sinter.Jit.Decision
 import Sinter.Jit.OpenDecision
-import Sinter.Jit.ModulePlugin
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.DarwinPort
@@ -46,7 +46,7 @@ Compiles real Lean 4 `.olean` v4 modules (as well as `MACHKENV` binary slabs and
   packages checked text as static Linux x86-64 ELF or ad-hoc signed Darwin ARM64 Mach-O. Arguments are
   the UTF-8 argument list for IO Unit or IO UInt32, or decimal naturals. Results can be a Nat, a pair of Nats or a
   stdout buffer (Array UInt8). IO entries use generated recursion companions. Other overrides require `--allow-partial`.
-- **`sinterc compile-ir --plugin`** builds Lake module plugins from Lean IR on Linux x86-64.
+- The Linux host dispatches `compile-ir` to its sibling executable before Lean startup.
 - **`sinterc compile-machkenv <in.sinterkv> --entry <Decl> ... --out-dir <dir>`** (or `--machkenv <file>`).
 - **`sinterc compile-wasm <in.wasm> [--entry <exportName>] --out-dir <dir>`** (or `--wasm <file>`).
 - **`sinterc compile-olean <in.olean> --entry <Decl> --wasm -o <out.wasm>`**
@@ -139,6 +139,8 @@ private structure CliOpts where
   fast : Bool := false
   allowPartial : Bool := false
   pluginMode : Bool := false
+  leanAbiSo : Bool := false
+  leanSignature : Option LeanAbi.Signature := none
   noRuntime  : Bool := false
   fullRuntime : Bool := false
   trustedHeap : Bool := false
@@ -254,6 +256,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
   | "--fip-stats" :: rest, opts => parseArgs rest { opts with fipStats := true }
   | "--profile-heap" :: rest, opts => parseArgs rest { opts with profileHeap := true }
   | "--profile" :: rest, opts => parseArgs rest { opts with profile := true }
+  | "--lean-abi-so" :: rest, opts =>
+    parseArgs rest { opts with leanAbiSo := true }
   | "--plugin" :: rest, opts =>
     parseArgs rest { opts with pluginMode := true }
   | "--sandbox-heap" :: rest, opts =>
@@ -568,6 +572,20 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
       saveExecutable path img
       unless opts.quiet do IO.println s!"{label} {path} ({img.size} B, static x86-64, {arity} arguments)"
       return 0
+    if opts.leanAbiSo then
+      let some sig := opts.leanSignature | return 1
+      let some (name, entry) := exports.getLast? | return 1
+      let some alloc := exports.lookup "mach_array_alloc" | return 1
+      unless mod.funcs[entry]?.any (·.arity.toNat == sig.arity) do
+        IO.eprintln "sinterc: Lean ABI entry arity changed during lowering"
+        return 1
+      let some obj := LeanAbi.pluginObject x64Code x64Wit.funcs[entry]!.entryOff
+          x64Wit.funcs[alloc]!.entryOff name sig
+        | IO.eprintln "sinterc: invalid Lean ABI object"; return 1
+      LeanAbi.link obj outDir libStem
+      unless opts.quiet do
+        IO.println s!"LEAN ABI {outDir}/lib{libStem}.so ({x64Code.size} B replayed x86-64, symbol={name}, arity={sig.arity})"
+      return 0
     let elfExports : List ElfExport := exports.map fun (sym, fi) =>
       let off := x64Wit.funcs[fi]!.entryOff
       { name := sym, codeOff := off, size := xs[fi]!.2.2.toNat }
@@ -752,6 +770,7 @@ private def launchRoots (opts : CliOpts) : List UInt16 :=
 
 private def runtimeRoots (opts : CliOpts) : List Nat :=
   if opts.fullRuntime then List.range runtimeFuncs.size
+  else if opts.leanAbiSo then [Sinter.Perceus.ArrayLayout.alloc.toNat]
   else if opts.exe || opts.launch.isSome then (launchRoots opts).map UInt16.toNat
   else [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
 
@@ -1099,6 +1118,12 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
   else
     let rawEntrySpecs := opts.entries.map parseEntrySpec
     let mut opts := opts
+    if opts.leanAbiSo then
+      let [(name, entry)] := rawEntrySpecs | return 2
+      let some sig := LeanAbi.check env name entry | do
+        IO.eprintln "sinterc: unsupported Lean ABI symbol or signature"
+        return 2
+      opts := {opts with leanSignature := some sig}
     let doctorIO := opts.doctorTop.isSome && rawEntrySpecs.length == 1 &&
       rawEntrySpecs.any (fun (_,n) => (entryAbi env n).any (·.2.isIO))
     if opts.exe || doctorIO then
@@ -1326,6 +1351,12 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         let .ok host := nativeTarget "host" | IO.eprintln "sinterc: specify --target on this host"; return 2
         pure {opts with target := some host}
       else pure opts
+    if opts.leanAbiSo && (opts.mode != "compile-olean" || opts.target != some .x86_64 ||
+        opts.entries.length != 1 || opts.exe || opts.wasm || opts.pluginMode || opts.inspectCode ||
+        opts.allowPartial || opts.fast || opts.catalog.fastPanic || opts.noRuntime || opts.fullRuntime ||
+        !System.Platform.isLinux || !System.Platform.target.startsWith "x86_64") then
+      IO.eprintln "sinterc: --lean-abi-so requires checked Linux x86-64 compile-olean with one explicit --entry"
+      return 2
     if opts.profileHeap && (opts.mode != "compile-olean" || !opts.exe || opts.target != some .x86_64 ||
         opts.fast || opts.trustedHeap || opts.noRuntime || opts.pluginMode || opts.wasm) then
       IO.eprintln "sinterc: --profile-heap requires checked x86_64 compile-olean --exe with the runtime"
@@ -1840,7 +1871,6 @@ def runCli (args : List String) : IO UInt32 := do
   | "cone-xray" :: rest =>
     ConeXray.cli rest (discoverModuleEntries · false)
       (fun env n => (entryAbi env n).any (·.2.isIO))
-  | "compile-ir" :: rest => Jit.ModulePlugin.run rest
   | "profile-run" :: rest => profileRun rest
   | "decide" :: rest => decideCli rest
   -- Linux host entry points are in host/sinter_worker.c.

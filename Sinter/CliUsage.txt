@@ -88,4 +88,11 @@ Usage:
   Use a private slab with valid runtime objects and control words.
   compile-olean discovers sibling .server and .private files on demand.
   --private-olean <file.olean> requires both companions.
+  --lean-abi-so links one checked Linux x86-64 entry with the host Lean runtime.
+    Use --entry [symbol=]Decl --out-dir DIR --name STEM for libSTEM.so.
+    Supports one to five inputs and one result of Nat, Bool, ByteArray,
+    Array Nat or Array Bool. Raw symbols borrow object arguments (@&),
+    take and return unboxed Bool, and return owned objects. The ___boxed
+    interpreter entry consumes its inputs. Use trusted code fitting the
+    private 256 MiB heap and 16 MiB work area. Exhaustion can trap.
   --plugin takes one entry and uses its mangled Lean name as the symbol and library stem.
