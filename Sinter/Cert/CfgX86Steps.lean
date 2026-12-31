@@ -17,17 +17,19 @@ open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
 
 abbrev prof := Scalar.baseProfile
 
-def One (s : State) (P : State → Prop) :=
-  ∀ o t, ∃ u k, runX64Steps prof o 1 s t = some (u,k) ∧ P u
+def OneAt (p : Profile) (s : State) (P : State → Prop) :=
+  ∀ o t, ∃ u k, runX64Steps p o 1 s t = some (u,k) ∧ P u
 
-theorem decodeStep {s : State} {P : State → Prop} {i : Inst} {bs : List Byte}
-    (tf : s.cpu.rflags.tf = false) (bytes : BytesAt prof.feat s s.cpu.rip bs)
-    (dec : ∀ fetch, FetchMatches fetch bs → Decode.decode prof.feat fetch = .ok i)
+abbrev One := OneAt prof
+
+theorem decodeStep {p : Profile} {s : State} {P : State → Prop} {i : Inst} {bs : List Byte}
+    (tf : s.cpu.rflags.tf = false) (bytes : BytesAt p.feat s s.cpu.rip bs)
+    (dec : ∀ fetch, FetchMatches fetch bs → Decode.decode p.feat fetch = .ok i)
     (effect : ReqAll (fun r => ∃ u, r = .ok .next u ∧ P u)
-      ((exec prof i).run prof.feat prof.linux.splitLock
+      ((exec p i).run p.feat p.linux.splitLock
         (s.modCpu fun c => { c with rip := c.rip.add i.len, rflags := { c.rflags with rf := false } }))) :
-    One s P := by
-  have all : ReqAll (fun r => ∃ u, r = .running u none ∧ P u) (instruction prof s) := by
+    OneAt p s P := by
+  have all : ReqAll (fun r => ∃ u, r = .running u none ∧ P u) (instruction p s) := by
     unfold instruction
     simp only [tf, Bool.false_eq_true, ↓reduceIte, dec _ bytes.toFetchMatches]
     change ReqAll _ (Req.bind _ _)
@@ -36,53 +38,55 @@ theorem decodeStep {s : State} {P : State → Prop} {i : Inst} {bs : List Byte}
     exact .pure ⟨u,rfl,hu⟩
   intro o t
   obtain ⟨u,hu,h⟩ := all.runStream o t
-  refine ⟨u,((instruction prof s).runStream o t).2,?_,h⟩
-  change (match (instruction prof s).runStream o t with
+  refine ⟨u,((instruction p s).runStream o t).2,?_,h⟩
+  change (match (instruction p s).runStream o t with
     | (.running u none,k) => some (u,k)
     | _ => none) = _
-  cases eq : (instruction prof s).runStream o t with
+  cases eq : (instruction p s).runStream o t with
   | mk r k =>
     rw [eq] at hu
     dsimp only at hu
     subst r
     rfl
 
-def Update (s : State) (bs : List Byte) (d : Reg) (v : BitVec 64) :=
-  One s fun t => StateAt s t (s.cpu.rip.add bs.length) (s.cpu.gpr.set d v)
+def UpdateAt (p : Profile) (s : State) (bs : List Byte) (d : Reg) (v : BitVec 64) :=
+  OneAt p s fun t => StateAt s t (s.cpu.rip.add bs.length) (s.cpu.gpr.set d v)
 
-variable {s : State} (tf : s.cpu.rflags.tf = false)
+abbrev Update := UpdateAt prof
+
+variable {p : Profile} {s : State} (tf : s.cpu.rflags.tf = false)
 include tf
 
-theorem move (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (mov64rr d r)) :
-    Update s (mov64rr d r) d (s.cpu.gpr.get r) := by
+theorem move (d r : Reg) (h : BytesAt p.feat s s.cpu.rip (mov64rr d r)) :
+    UpdateAt p s (mov64rr d r) d (s.cpu.gpr.get r) := by
   refine decodeStep tf h (fun f => decode_mov64rr _ f d r) ?_
   trjitt_x86_req
   refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
   simp [setWidth_64_self]
 
-theorem literal (d : Reg) (x : UInt64) (h : BytesAt prof.feat s s.cpu.rip (mov64ri d x)) :
-    Update s (mov64ri d x) d x.toBitVec := by
+theorem literal (d : Reg) (x : UInt64) (h : BytesAt p.feat s s.cpu.rip (mov64ri d x)) :
+    UpdateAt p s (mov64ri d x) d x.toBitVec := by
   refine decodeStep tf h (fun f => decode_mov64ri _ f d x) ?_
   trjitt_x86_req
   refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
   simp [setWidth_64_self, show BitVec.ofNat 64 x.toNat = x.toBitVec by apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat,Nat.mod_eq_of_lt x.toBitVec.isLt]]
 
-theorem small (d : Reg) (x : UInt32) (h : BytesAt prof.feat s s.cpu.rip (mov32ri d x)) :
-    Update s (mov32ri d x) d x.toUInt64.toBitVec := by
+theorem small (d : Reg) (x : UInt32) (h : BytesAt p.feat s s.cpu.rip (mov32ri d x)) :
+    UpdateAt p s (mov32ri d x) d x.toUInt64.toBitVec := by
   refine decodeStep tf h (fun f => decode_mov32ri _ f d x) ?_
   trjitt_x86_req
   refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
   simp [show BitVec.ofNat 32 x.toNat = x.toBitVec by apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat,Nat.mod_eq_of_lt x.toBitVec.isLt]]
 
-theorem clear (d : Reg) (h : BytesAt prof.feat s s.cpu.rip (alu32rr .xor d d)) :
-    Update s (alu32rr .xor d d) d 0 := by
+theorem clear (d : Reg) (h : BytesAt p.feat s s.cpu.rip (alu32rr .xor d d)) :
+    UpdateAt p s (alu32rr .xor d d) d 0 := by
   refine decodeStep tf h (fun f => decode_alu32rr _ f .xor d d) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
   refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;> simp [Rflags.arith,tf]
 
-theorem lea (d r : Reg) (k : Int32) (h : BytesAt prof.feat s s.cpu.rip (lea64Disp d r k)) :
-    Update s (lea64Disp d r k) d (s.cpu.gpr.get r + k.toBitVec.signExtend 64) := by
+theorem lea (d r : Reg) (k : Int32) (h : BytesAt p.feat s s.cpu.rip (lea64Disp d r k)) :
+    UpdateAt p s (lea64Disp d r k) d (s.cpu.gpr.get r + k.toBitVec.signExtend 64) := by
   refine decodeStep tf h (fun f => decode_lea64Disp _ f d r k) ?_
   dsimp only [exec, Sem.lea, effOffset]
   trjitt_x86_req
@@ -90,8 +94,8 @@ theorem lea (d r : Reg) (k : Int32) (h : BytesAt prof.feat s s.cpu.rip (lea64Dis
   simp [decode_sext32_64_toNat, setWidth_64_self, show k.toUInt32.toBitVec = k.toBitVec from rfl]
 
 theorem binary (op : X64AluOp) (ne : op ≠ .cmp) (d r : Reg)
-    (h : BytesAt prof.feat s s.cpu.rip (alu64rr op d r)) :
-    Update s (alu64rr op d r) d (evalX64Alu op (s.cpu.gpr.get d) (s.cpu.gpr.get r)) := by
+    (h : BytesAt p.feat s s.cpu.rip (alu64rr op d r)) :
+    UpdateAt p s (alu64rr op d r) d (evalX64Alu op (s.cpu.gpr.get d) (s.cpu.gpr.get r)) := by
   refine decodeStep tf h (fun f => decode_alu64rr _ f op d r) ?_
   cases op <;> try contradiction
   all_goals
@@ -101,8 +105,8 @@ theorem binary (op : X64AluOp) (ne : op ≠ .cmp) (d r : Reg)
       simp [Rflags.arith,tf,setWidth_64_self,bitvec_add_zero_bool,bitvec_sub_zero_bool]
 
 theorem immediate (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
-    (h : BytesAt prof.feat s s.cpu.rip (alu64ri32 op d k)) :
-    Update s (alu64ri32 op d k) d (evalX64Alu op (s.cpu.gpr.get d) (k.toBitVec.signExtend 64)) := by
+    (h : BytesAt p.feat s s.cpu.rip (alu64ri32 op d k)) :
+    UpdateAt p s (alu64ri32 op d k) d (evalX64Alu op (s.cpu.gpr.get d) (k.toBitVec.signExtend 64)) := by
   refine decodeStep tf h (fun f => decode_alu64ri32 _ f op d k) ?_
   cases op <;> try contradiction
   all_goals
@@ -112,16 +116,16 @@ theorem immediate (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
       simp [Rflags.arith,tf,setWidth_64_self,bitvec_add_zero_bool,bitvec_sub_zero_bool,
         decode_sext32_64_toNat,show k.toUInt32.toBitVec = k.toBitVec from rfl]
 
-theorem multiply (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (imul64rr d r)) :
-    Update s (imul64rr d r) d (s.cpu.gpr.get d * s.cpu.gpr.get r) := by
+theorem multiply (d r : Reg) (h : BytesAt p.feat s s.cpu.rip (imul64rr d r)) :
+    UpdateAt p s (imul64rr d r) d (s.cpu.gpr.get d * s.cpu.gpr.get r) := by
   refine decodeStep tf h (fun f => decode_imul64rr _ f d r) ?_
   trjitt_x86_req
   refine ⟨_,rfl,rfl,rfl,rfl,tf,?_,rfl,rfl,rfl⟩
   simpa [setWidth_64_self] using
     congrArg (s.cpu.gpr.set d) (bitvec_signExtend_mul_setWidth (w := 64) (s.cpu.gpr.get d) (s.cpu.gpr.get r))
 
-theorem multiply32 (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (imul32rr d r)) :
-    Update s (imul32rr d r) d
+theorem multiply32 (d r : Reg) (h : BytesAt p.feat s s.cpu.rip (imul32rr d r)) :
+    UpdateAt p s (imul32rr d r) d
       (((s.cpu.gpr.get d).setWidth 32 * (s.cpu.gpr.get r).setWidth 32).setWidth 64) := by
   refine decodeStep tf h (fun f => decode_imul32rr _ f d r) ?_
   trjitt_x86_req
@@ -130,8 +134,8 @@ theorem multiply32 (d r : Reg) (h : BytesAt prof.feat s s.cpu.rip (imul32rr d r)
     (bitvec_signExtend_mul_setWidth (w := 32) ((s.cpu.gpr.get d).setWidth 32) ((s.cpu.gpr.get r).setWidth 32))
 
 theorem binary32 (op : X64AluOp) (ne : op ≠ .cmp) (d r : Reg)
-    (h : BytesAt prof.feat s s.cpu.rip (alu32rr op d r)) :
-    Update s (alu32rr op d r) d
+    (h : BytesAt p.feat s s.cpu.rip (alu32rr op d r)) :
+    UpdateAt p s (alu32rr op d r) d
       ((evalX64Alu op ((s.cpu.gpr.get d).setWidth 32) ((s.cpu.gpr.get r).setWidth 32)).setWidth 64) := by
   refine decodeStep tf h (fun f => decode_alu32rr _ f op d r) ?_
   cases op <;> try contradiction
@@ -142,8 +146,8 @@ theorem binary32 (op : X64AluOp) (ne : op ≠ .cmp) (d r : Reg)
       simp [Rflags.arith,tf,bitvec_add_zero_bool,bitvec_sub_zero_bool]
 
 theorem immediate32 (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
-    (h : BytesAt prof.feat s s.cpu.rip (alu32ri32 op d k)) :
-    Update s (alu32ri32 op d k) d
+    (h : BytesAt p.feat s s.cpu.rip (alu32ri32 op d k)) :
+    UpdateAt p s (alu32ri32 op d k) d
       ((evalX64Alu op ((s.cpu.gpr.get d).setWidth 32) k.toBitVec).setWidth 64) := by
   refine decodeStep tf h (fun f => decode_alu32ri32 _ f op d k) ?_
   cases op <;> try contradiction
@@ -157,8 +161,8 @@ theorem immediate32 (op : X64AluOp) (ne : op ≠ .cmp) (d : Reg) (k : Int32)
           exact Nat.mod_eq_of_lt k.toBitVec.isLt]
 
 theorem byCL32 (op : X64ShiftOp) (d : Reg)
-    (h : BytesAt prof.feat s s.cpu.rip (shift32cl op d)) :
-    Update s (shift32cl op d) d
+    (h : BytesAt p.feat s s.cpu.rip (shift32cl op d)) :
+    UpdateAt p s (shift32cl op d) d
       ((evalX64Shift op ((s.cpu.gpr.get d).setWidth 32) (((s.cpu.gpr.get rcx).setWidth 8).toNat % 32)).setWidth 64) := by
   refine decodeStep tf h (fun f => decode_shift32cl _ f op d) ?_
   have norm : (⟨1, by omega⟩ : Reg) = rcx := rfl
@@ -174,8 +178,8 @@ theorem byCL32 (op : X64ShiftOp) (d : Reg)
         simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
 
 theorem byImm32 (op : X64ShiftOp) (d : Reg) (k : UInt8)
-    (h : BytesAt prof.feat s s.cpu.rip (shift32imm op d k)) :
-    Update s (shift32imm op d k) d
+    (h : BytesAt p.feat s s.cpu.rip (shift32imm op d k)) :
+    UpdateAt p s (shift32imm op d k) d
       ((evalX64Shift op ((s.cpu.gpr.get d).setWidth 32) (k.toNat % 32)).setWidth 64) := by
   refine decodeStep tf h (fun f => decode_shift32imm _ f op d k) ?_
   have norm : (BitVec.ofNat 8 k.toNat).toNat = k.toNat := by
@@ -192,8 +196,8 @@ theorem byImm32 (op : X64ShiftOp) (d : Reg) (k : UInt8)
         simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
 
 theorem byCL (op : X64ShiftOp) (d : Reg)
-    (h : BytesAt prof.feat s s.cpu.rip (shift64cl op d)) :
-    Update s (shift64cl op d) d
+    (h : BytesAt p.feat s s.cpu.rip (shift64cl op d)) :
+    UpdateAt p s (shift64cl op d) d
       (evalX64Shift op (s.cpu.gpr.get d) (((s.cpu.gpr.get rcx).setWidth 8).toNat % 64)) := by
   refine decodeStep tf h (fun f => decode_shift64cl _ f op d) ?_
   have norm : (⟨1, by omega⟩ : Reg) = rcx := rfl
@@ -209,8 +213,8 @@ theorem byCL (op : X64ShiftOp) (d : Reg)
         simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
 
 theorem byImm (op : X64ShiftOp) (d : Reg) (k : UInt8)
-    (h : BytesAt prof.feat s s.cpu.rip (shift64imm op d k)) :
-    Update s (shift64imm op d k) d
+    (h : BytesAt p.feat s s.cpu.rip (shift64imm op d k)) :
+    UpdateAt p s (shift64imm op d k) d
       (evalX64Shift op (s.cpu.gpr.get d) (k.toNat % 64)) := by
   refine decodeStep tf h (fun f => decode_shift64imm _ f op d k) ?_
   have norm : (BitVec.ofNat 8 k.toNat).toNat = k.toNat := by
@@ -226,8 +230,8 @@ theorem byImm (op : X64ShiftOp) (d : Reg) (k : UInt8)
       refine ⟨_,rfl,rfl,rfl,rfl,?_,?_,rfl,rfl,rfl⟩ <;>
         simp only [norm,setWidth_64_self,z,u,Rflags.arith,tf] <;> simp
 
-theorem testReg (r : Reg) (h : BytesAt prof.feat s s.cpu.rip (test64rr r r)) :
-    One s fun t => StateAt s t (s.cpu.rip.add 3) s.cpu.gpr ∧
+theorem testReg (r : Reg) (h : BytesAt p.feat s s.cpu.rip (test64rr r r)) :
+    OneAt p s fun t => StateAt s t (s.cpu.rip.add 3) s.cpu.gpr ∧
       t.cpu.rflags.zf = (s.cpu.gpr.get r == 0) := by
   refine decodeStep tf h (fun f => decode_test64rr _ f r r) ?_
   trjitt_x86_req
@@ -248,9 +252,9 @@ def jcc (cc : X64Cond) : Rel → List Byte
   | .inl v => jccRel8 cc v
   | .inr v => jccRel32 cc v
 
-theorem branch (d : Rel) (h : BytesAt prof.feat s s.cpu.rip (jmp d))
-    (can : ((s.cpu.rip.add (jmp d).length) + delta d).canonical prof.feat.la57 = true) :
-    One s fun t => StateAt s t (s.cpu.rip.add (jmp d).length + delta d) s.cpu.gpr := by
+theorem branch (d : Rel) (h : BytesAt p.feat s s.cpu.rip (jmp d))
+    (can : ((s.cpu.rip.add (jmp d).length) + delta d).canonical p.feat.la57 = true) :
+    OneAt p s fun t => StateAt s t (s.cpu.rip.add (jmp d).length + delta d) s.cpu.gpr := by
   cases d with
   | inl v =>
     refine decodeStep tf h (fun f => decode_jmpRel8 _ f v) ?_
@@ -272,9 +276,9 @@ theorem branch (d : Rel) (h : BytesAt prof.feat s s.cpu.rip (jmp d))
     exact ⟨_,rfl,rfl,rfl,by rw [eq]; rfl,tf,rfl,rfl,rfl,rfl⟩
 
 theorem conditional (cc : X64Cond) (d : Rel)
-    (h : BytesAt prof.feat s s.cpu.rip (jcc cc d))
-    (can : ((s.cpu.rip.add (jcc cc d).length) + delta d).canonical prof.feat.la57 = true) :
-    One s fun t => StateAt s t
+    (h : BytesAt p.feat s s.cpu.rip (jcc cc d))
+    (can : ((s.cpu.rip.add (jcc cc d).length) + delta d).canonical p.feat.la57 = true) :
+    OneAt p s fun t => StateAt s t
       (if {s.cpu.rflags with rf := false}.cond cc.code then
         s.cpu.rip.add (jcc cc d).length + delta d else s.cpu.rip.add (jcc cc d).length)
       s.cpu.gpr := by

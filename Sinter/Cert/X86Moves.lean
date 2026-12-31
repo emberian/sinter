@@ -21,13 +21,13 @@ theorem quiet_step {p : Profile} {o : Oracle} (quiet : Quiet p o) (s : State) (k
   rw [quiet k]
   rfl
 
-theorem process_step {s : State} {P : State → Prop} (one : One s P)
-    {o : Oracle} (quiet : Quiet prof o) (k : Nat) :
-    ∃ u t, (step prof s).runStream o k = (.running u none,t) ∧ P u := by
+theorem process_step {p : Profile} {s : State} {P : State → Prop} (one : OneAt p s P)
+    {o : Oracle} (quiet : Quiet p o) (k : Nat) :
+    ∃ u t, (step p s).runStream o k = (.running u none,t) ∧ P u := by
   obtain ⟨u,t,h,post⟩ := one o (k+1)
   refine ⟨u,t,?_,post⟩
   rw [quiet_step quiet]
-  change (match (instruction prof s).runStream o (k+1) with
+  change (match (instruction p s).runStream o (k+1) with
     | (.running v none,j) => some (v,j)
     | _ => none) = some (u,t) at h
   split at h <;> simp_all

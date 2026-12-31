@@ -279,9 +279,9 @@ theorem Data.sound {ρ : Values} {x : Bank} {e : Term} {d : Reg} {i : Data}
     rw [Term.val,← h _ _ hz]
     cases op <;> first | rfl | contradiction
 
-theorem Data.run (d : Reg) (i : Data) (tf : s.cpu.rflags.tf = false) (ok : i.valid = true)
-    (bs : BytesAt prof.feat s s.cpu.rip (i.bytes d)) :
-    Update s (i.bytes d) d (i.value s.cpu.gpr d) := by
+theorem Data.run {p : Profile} (d : Reg) (i : Data) (tf : s.cpu.rflags.tf = false) (ok : i.valid = true)
+    (bs : BytesAt p.feat s s.cpu.rip (i.bytes d)) :
+    UpdateAt p s (i.bytes d) d (i.value s.cpu.gpr d) := by
   cases i with
   | mul w r =>
     cases w
@@ -341,7 +341,8 @@ theorem checked {α : Type} {pred : Prop} [Decidable pred] {x y : α}
   by_cases hp : pred <;> simp [hp] at h
   exact ⟨hp,h⟩
 
-def step (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
+def stepAt (loaded : ByteArray → Addr → List Byte → Bool)
+    (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
   | .set d i =>
     if d ≠ rsp ∧ d ≠ rbp ∧ i.valid = true ∧ loaded code u.addr (i.bytes d) = true then
       some ⟨u.addr.add (i.bytes d).length,writes u.bank d (i.term u.bank d)⟩
@@ -359,6 +360,8 @@ def step (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
         dst.canonical prof.feat.la57 then
       some ⟨if taken then dst else next,u.bank⟩
     else none
+
+abbrev step := stepAt loaded
 
 def isa : ISA Ins where
   base := 0x20000
@@ -397,7 +400,7 @@ theorem advance (o : Oracle) {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {
     ∃ q, Reach o p q ∧ Ready code q.1 v.addr ∧ Holds ρ v.bank (file q.1) := by
   cases i with
   | set d i =>
-    dsimp only [step] at ok
+    dsimp only [step,stepAt] at ok
     obtain ⟨⟨hs,hb,valid,bs⟩,rfl⟩ := checked ok
     obtain ⟨q,rq,g⟩ := one (i.run d h.tf valid (h.bytes bs)) o p.2
     rw [h.rip] at g
@@ -411,7 +414,7 @@ theorem advance (o : Oracle) {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {
       unfold file
       rw [g.gprs_eq,gprs_get_set_ne _ ne.symm]
   | go off =>
-    dsimp only [step] at ok
+    dsimp only [step,stepAt] at ok
     obtain ⟨cond,rfl⟩ := checked ok
     obtain ⟨bs,can⟩ := Bool.and_eq_true_iff.mp cond
     rw [← h.rip] at can
@@ -422,7 +425,7 @@ theorem advance (o : Oracle) {p : Stream} {u v : Cursor} {c : Guard} {i : Ins} {
     rw [g.gprs_eq]
     exact hg
   | branchZero r nz taken off =>
-    dsimp only [step] at ok
+    dsimp only [step,stepAt] at ok
     obtain ⟨cond,rfl⟩ := checked ok
     simp only [Bool.and_eq_true] at cond
     obtain ⟨⟨⟨test,bs⟩,jb⟩,can⟩ := cond

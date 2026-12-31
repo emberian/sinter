@@ -172,17 +172,17 @@ def test : SinterSlot → Option VReg
 
 def choose (ρ : Values) (sl : SinterSlot) : Bool := (test sl).any fun c => ρ c != 0
 
-structure Here (fn : SinterFunc) (p : Point) (st : ExecState) : Prop where
-  func : st.funcId = 0
+structure Here (fn : SinterFunc) (p : Point) (st : ExecState) (idx : UInt16 := 0) : Prop where
+  func : st.funcId = idx
   block : st.blkId = p.block
   pc : st.pc = p.pc
   frames : st.frames = []
   size : st.regs.size = fn.numRegs.toNat
 
-def Corresponds (fn : SinterFunc) (ρ : Values) (d : Dest) (z : Option StepOutcome) : Prop :=
+def Corresponds (fn : SinterFunc) (idx : UInt16) (ar : Array ArenaView) (ρ : Values) (d : Dest) (z : Option StepOutcome) : Prop :=
   match d, z with
-  | .out r, some (.returned v _ _) => v = ρ r
-  | .toPoint p σ, some (.next st) => Here fn p st ∧ Models ρ σ st.regs
+  | .out r, some (.returned v mem _) => mem = ar ∧ v = ρ r
+  | .toPoint p σ, some (.next st) => (Here fn p st idx ∧ st.arenas = ar) ∧ Models ρ σ st.regs
   | _, _ => False
 
 private def doJump (fn : SinterFunc) (st : ExecState) (t o : UInt16) (n : UInt8) :=
@@ -196,9 +196,12 @@ private def doJump (fn : SinterFunc) (st : ExecState) (t o : UInt16) (n : UInt8)
     | _, _ => none
   else none
 
+section
+variable {idx : UInt16}
+
 private theorem jump_sound {fn : SinterFunc} {st : ExecState} {p : Point} {d : Dest}
-    (hs : Here fn p st) (t o : UInt16) (n : UInt8) (h : jump fn t o n = some d) :
-    Corresponds fn (rdReg st.regs) d (doJump fn st t o n) := by
+    (hs : Here fn p st idx) (t o : UInt16) (n : UInt8) (h : jump fn t o n = some d) :
+    Corresponds fn idx st.arenas (rdReg st.regs) d (doJump fn st t o n) := by
   unfold jump at h
   unfold doJump
   split at h <;> try contradiction
@@ -213,27 +216,27 @@ private theorem jump_sound {fn : SinterFunc} {st : ExecState} {p : Point} {d : D
   have i : Models (rdReg st.regs) .var st.regs := fun _ => rfl
   have a := i.bind fs (xs.map Term.var) (by simpa [hs.size] using hb)
   simp only [List.map_map, show Term.val (rdReg st.regs) ∘ Term.var = rdReg st.regs from rfl] at a
-  exact ⟨⟨hs.func,rfl,rfl,hs.frames,a.1.trans hs.size⟩, a.2⟩
+  exact ⟨⟨⟨hs.func,rfl,rfl,hs.frames,a.1.trans hs.size⟩,rfl⟩, a.2⟩
 
 private theorem assign_sound {fn : SinterFunc} {st : ExecState} {p : Point} {d : Dest}
-    (hs : Here fn p st) (dst : VReg) (e : Term) (hi : Array UInt64)
+    (hs : Here fn p st idx) (dst : VReg) (e : Term) (hi : Array UInt64)
     (h : assign fn p dst e = some d) :
-    Corresponds fn (rdReg st.regs) d (some (.next { st with
+    Corresponds fn idx st.arenas (rdReg st.regs) d (some (.next { st with
       pc := st.pc + 1, regs := wrReg st.regs dst (e.val (rdReg st.regs)), regsHi := hi })) := by
   unfold assign at h
   split at h <;> try contradiction
   rename_i hd
   cases h
   have i : Models (rdReg st.regs) .var st.regs := fun _ => rfl
-  exact ⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,
-    (wrRegAt_size ..).trans hs.size⟩, i.write dst e (hs.size.symm ▸ hd)⟩
+  exact ⟨⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,
+    (wrRegAt_size ..).trans hs.size⟩,rfl⟩, i.write dst e (hs.size.symm ▸ hd)⟩
 
 theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : SinterSlot}
-    {st : ExecState} {d : Dest} (hm : m.funcs[0]? = some fn)
-    (hs : Here fn p st) (hb : p.block.toNat < fn.blocks.size)
+    {st : ExecState} {d : Dest} (hm : m.funcs[idx.toNat]? = some fn)
+    (hs : Here fn p st idx) (hb : p.block.toNat < fn.blocks.size)
     (hi : fn.getSlot? p.pc.toNat = some sl)
     (ht : target fn p (choose (rdReg st.regs) sl) sl = some d) :
-    Corresponds fn (rdReg st.regs) d (stepState m st) := by
+    Corresponds fn idx st.arenas (rdReg st.regs) d (stepState m st) := by
   have hf : st.funcId.toNat < m.funcs.size := by
     rw [hs.func]
     exact (Array.getElem?_eq_some_iff.mp hm).choose
@@ -264,7 +267,7 @@ theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : Sint
   | observePt =>
     simp only [target, Option.some.injEq] at ht
     subst d
-    exact ⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,hs.size⟩, fun _ => rfl⟩
+    exact ⟨⟨⟨hs.func,hs.block,congrArg (· + 1) hs.pc,hs.frames,hs.size⟩,rfl⟩, fun _ => rfl⟩
   | br t o n _ => exact jump_sound hs t o n ht
   | brCond c t o n f q k _ =>
     dsimp only [target,choose,test,Option.any] at ht ⊢
@@ -276,8 +279,10 @@ theorem target_sound {m : SinterModule} {fn : SinterFunc} {p : Point} {sl : Sint
     subst d
     dsimp only
     rw [hs.frames]
-    rfl
+    exact ⟨rfl,rfl⟩
   | _ => simp [target] at ht
+
+end
 
 /-! ## A finite check on instruction paths -/
 
@@ -455,10 +460,10 @@ def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n 
 def entryTerms (n : Nat) := (List.range n).map fun i => Term.var i.toUInt16
 
 def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
-  match m.funcs[0]? with
+  match m.funcs[m.entryFunc.toNat]? with
   | none => false
   | some fn =>
-    m.entryFunc == 0 && g.nodes.all (checkNode a code g fn) &&
+    g.nodes.all (checkNode a code g fn) &&
     match fn.blocks[0]?, walk a code none ⟨a.base,a.args⟩ g.prologue with
     | some b, some v =>
       match fn.getArgs b.paramsOff b.paramsCnt with
@@ -511,14 +516,13 @@ private theorem checkArc_sound (M : Semantics a code S) {g : Graph I} {fn : Sint
   exact ⟨d,v,t,hd,arc,ht⟩
 
 theorem simulate_steps (M : Semantics a code S) {g : Graph I} {m : SinterModule}
-    {fn : SinterFunc} (hm : m.funcs[0]? = some fn)
+    {fn : SinterFunc} (hm : m.funcs[m.entryFunc.toNat]? = some fn)
     (hall : ∀ n ∈ g.nodes, checkNode a code g fn n = true)
-    {fuel : Nat} {st : ExecState} {s : S} {n : Node I} {v : UInt64}
-    {ar : Array ArenaView} {sn : List ObserveSnap}
-    (hn : n ∈ g.nodes) (hs : Here fn n.pos st)
+    {fuel : Nat} {st : ExecState} {s : S} {n : Node I} {out : StepOutcome}
+    (hn : n ∈ g.nodes) (hs : Here fn n.pos st m.entryFunc)
     (h : M.ready s n.addr) (hg : Holds (rdReg st.regs) (inputs n.live) (M.file s))
-    (ev : runSteps fuel m st = some (.returned v ar sn)) :
-    ∃ t, M.reach s t ∧ M.final t v := by
+    (ev : runSteps fuel m st = some out) :
+    ∃ v sn t, out = .returned v st.arenas sn ∧ M.reach s t ∧ M.final t v := by
   induction fuel generalizing n st s with
   | zero => contradiction
   | succ k ih =>
@@ -539,7 +543,7 @@ theorem simulate_steps (M : Semantics a code S) {g : Graph I} {m : SinterModule}
     | some z =>
       rw [hstep] at ev cor
       cases z with
-      | trapped => cases ev
+      | trapped => cases d <;> contradiction
       | returned rv ar' sn' =>
         cases ev
         cases d with
@@ -548,16 +552,17 @@ theorem simulate_steps (M : Semantics a code S) {g : Graph I} {m : SinterModule}
           simp only [passes,Bool.and_eq_true,decide_eq_true_eq] at hp
           obtain ⟨u,ru,ret⟩ := M.finish ht hp.2
           rw [gt _ _ hp.1] at ret
-          exact ⟨_,M.trans rt ru, (show _ = rdReg st.regs x from cor).symm ▸ ret⟩
+          change ar' = st.arenas ∧ rv = rdReg st.regs x at cor
+          exact ⟨rv,sn',_,by rw [cor.1],M.trans rt ru,cor.2.symm ▸ ret⟩
       | next st' =>
         cases d with
         | out => contradiction
         | toPoint p σ =>
           obtain ⟨n',hn',hm'⟩ := List.any_eq_true.mp hp
-          change Here fn p st' ∧ Models (rdReg st.regs) σ st'.regs at cor
+          change (Here fn p st' m.entryFunc ∧ st'.arenas = st.arenas) ∧ Models (rdReg st.regs) σ st'.regs at cor
           obtain ⟨eq,ea,ga⟩ := match_sound hm' cor.2 gt
-          obtain ⟨u,ru,hu⟩ := ih hn' (eq ▸ cor.1) (ea ▸ ht) ga ev
-          exact ⟨_,M.trans rt ru,hu⟩
+          obtain ⟨v,sn,u,done,ru,hu⟩ := ih hn' (eq ▸ cor.1.1) (ea ▸ ht) ga ev
+          exact ⟨v,sn,_,by rw [done,cor.1.2],M.trans rt ru,hu⟩
 
 private theorem entryTerms_val (args : List UInt64) (h : args.length ≤ 5) :
     (entryTerms args.length).map (Term.val (fun r => args[r.toNat]?.getD 0)) = args := by
@@ -570,16 +575,16 @@ private theorem emptyModels (ρ : Values) (n : Nat) :
   intro r
   simp [rdReg,Term.val]
 
-theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
+theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
     (ok : supportedCfgFragment a code g m = true)
-    {args : List UInt64} {fuel : Nat} {v : UInt64} {ar : Array ArenaView} {sn : List ObserveSnap}
-    (ev : evalModule fuel m args #[] = some (.returned v ar sn)) :
-    ∃ t, M.reach (M.entry args) t ∧ M.final t v := by
+    {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
+    (ev : evalModule fuel m args ar = some out) :
+    ∃ v sn t, out = .returned v ar sn ∧ M.reach (M.entry args) t ∧ M.final t v := by
   unfold supportedCfgFragment at ok
   split at ok <;> try contradiction
   rename_i fn hm
-  simp only [Bool.and_eq_true,beq_iff_eq] at ok
-  obtain ⟨⟨he,hall⟩,ok⟩ := ok
+  simp only [Bool.and_eq_true] at ok
+  obtain ⟨hall,ok⟩ := ok
   split at ok <;> try contradiction
   rename_i b w hb hw
   split at ok <;> try contradiction
@@ -589,8 +594,7 @@ theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
   obtain ⟨h0,hfn⟩ := Array.getElem?_eq_some_iff.mp hm
   obtain ⟨h1,heq⟩ := Array.getElem?_eq_some_iff.mp hb
   unfold evalModule at ev
-  rw [he] at ev
-  simp only [show (0 : UInt16).toNat = 0 from rfl,dite_eq_left h0,hfn,dite_eq_left h1,
+  simp only [dite_eq_left h0,hfn,dite_eq_left h1,
     heq,hf] at ev
   split at ev <;> try contradiction
   rename_i hlen
@@ -606,11 +610,20 @@ theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
   obtain ⟨ep,ea,ga⟩ := match_sound hmatch hbind.2 gs
   have epos := congrArg Point.block ep
   have epc := congrArg Point.pc ep
-  obtain ⟨t,rt,ht⟩ := simulate_steps M hm (List.all_eq_true.mp hall) hn
-    (st := { funcId := 0, blkId := 0, pc := b.startOp, frames := [], snaps := [], arenas := #[],
+  obtain ⟨v,sn,t,done,rt,ht⟩ := simulate_steps M hm (List.all_eq_true.mp hall) hn
+    (st := { funcId := m.entryFunc, blkId := 0, pc := b.startOp, frames := [], snaps := [], arenas := ar,
              regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
     ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
-  exact ⟨_,M.trans rs rt,ht⟩
+  exact ⟨v,sn,_,done,M.trans rs rt,ht⟩
+
+theorem simulate (M : Semantics a code S) {g : Graph I} {m : SinterModule}
+    (ok : supportedCfgFragment a code g m = true)
+    {args : List UInt64} {fuel : Nat} {v : UInt64} {ar : Array ArenaView} {sn : List ObserveSnap}
+    (ev : evalModule fuel m args #[] = some (.returned v ar sn)) :
+    ∃ t, M.reach (M.entry args) t ∧ M.final t v := by
+  obtain ⟨_,_,t,eq,rt,ht⟩ := simulate_from M ok ev
+  cases eq
+  exact ⟨t,rt,ht⟩
 
 /-! ## Execution certificates for graphs with stack and arena effects
 
