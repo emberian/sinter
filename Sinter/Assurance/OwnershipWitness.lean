@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.OwnershipStage
+import Sinter.Assurance.OwnershipScope
 
 /-! A single example that crosses each control boundary. The input
 uses repeated binder numbers in disjoint arms. -/
@@ -42,22 +42,32 @@ theorem structured : ∀ d ∈ (freshenModule source).funcs, Structured (freshen
     change ∀ v, atomTouchesVar v (.var 2) = true → v ∈ ([0] : Vars) ∨ v ∈ ([2] : Vars)
     simp [atomTouchesVar]
   obtain rfl := List.mem_singleton.mp h
-  let D := (freshenModule source).funcs
-  have found : D[0]? = some (freshenDecl takeSecond) := rfl
-  refine .jp (by decide +kernel) (.project (by decide +kernel) (.body
-    (.call found rfl rfl (pair (by decide +kernel) (by decide +kernel))
-      (.cases (by decide +kernel) (.cons ?_ (.cons ?_ .nil)) ?_)))) ?_
-  · exact .reuse rfl rfl (pair (by decide +kernel) (by decide +kernel))
-      (.tail found rfl (pair (by decide +kernel) (by decide +kernel)))
-  · exact .release rfl (fun _ => rfl) (.tail found rfl (pair (by decide +kernel) (by decide +kernel)))
-  · rintro b h
+  have single : ∀ w ∈ (freshenModule source).funcs, w.signature.returns = none := by
+    intro w hw
+    change w ∈ [freshenDecl takeSecond,freshenDecl route] at hw
+    rcases List.mem_cons.mp hw with rfl|hw
+    · rfl
+    obtain rfl := List.mem_singleton.mp hw
+    rfl
+  refine Ownership.Pattern.structured
+    (own := fun v => v ∉ (formal (freshenDecl route).params).borrowed)
+    ?_ (fun _ h => h) single rfl
+  refine .join (.proj (by decide +kernel) (.call (.cases ?_ ?_ ?_))) (.jump ..)
+  · intro t sc xs b m
+    rcases List.mem_cons.mp m with m|m
+    · cases m
+      exact ⟨fun _ _ _ => ⟨by decide +kernel,rfl⟩,.rebuild (.spend rfl)⟩
+    · cases List.mem_singleton.mp m
+      exact ⟨fun _ _ _ => ⟨by decide +kernel,rfl⟩,.release (fun _ => rfl)⟩
+  · intro t sc xs b m
+    rcases List.mem_cons.mp m with m|m
+    · cases m
+      exact .bind (.ctor ..) (.tail ..)
+    · cases List.mem_singleton.mp m
+      exact .tail ..
+  · intro b h
     cases h
-    apply Production.Control.ret
-    intro i hi
-    exact .inr (List.mem_singleton.mpr (eq_of_beq hi))
-  · exact .jmp (cap := [0]) rfl rfl (fun v h => by
-      obtain rfl := List.mem_singleton.mp h
-      decide +kernel) (pair (by decide +kernel) (by decide +kernel))
+    exact .ret _
 
 /-- Arbitrary nested payloads. The reuse path returns the captured root,
 the cancellation path returns the projected child and the default returns

@@ -184,12 +184,12 @@ theorem tail_step (hit : D[i]? = some d) (len : d.params.length = as.length)
 
 /-- The temporary owner of a borrowed actual is released after the call,
 even when the very same name also occurs in the transfer list. -/
-theorem direct_step {rep : SlotRep} (hit : D[i]? = some d) (len : d.params.length = as.length)
+theorem direct_step {source : AnfExp} {rep : SlotRep} (hit : D[i]? = some d) (len : d.params.length = as.length)
     (ordinary : d.signature.returns = none) (nd : os.Nodup) (new : New js os bs x)
     (read : Accessible os bs as) (n f : Nat) (facts : VarBits)
-    (next : ∀ more, Accept D js ts bs (x :: os.filter (keep J x b)) b
+    (next : ∀ more, Accept D js ts bs (x :: os.filter (keep J x b)) source
       (bodyIn J D n more (x :: os.filter (keep J x b)) f b).1) :
-    Accept D js ts bs os (.letVal x (.directCall i as) b rep)
+    Accept D js ts bs os (.letVal x (.directCall i as) source rep)
       (bodyIn J D (n+1) facts os f (.letVal x (.directCall i as) b rep)).1 := by
   let own := (modes d.params as).1
   let bor := (modes d.params as).2

@@ -117,12 +117,12 @@ theorem emitted (J : JoinEnv) (op : Op r as) (fresh : x ∉ os) (D : Decls) (n f
       Bool.and_true,Option.isSome_none,Option.any_none,↓reduceIte]
     exact ⟨_,rfl⟩
 
-theorem letCore {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as)
+theorem letCore {source : AnfExp} {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as)
     (fresh : x ∉ os ∧ x ∉ bs) (free : x ∉ reserved js) (disjoint : x ∉ vars as)
     (read : ∀ i, rhsTouchesVar i r = true → i ∈ os ∨ i ∈ bs ∨ i ∈ vars as)
-    (next : Accept D js ts bs (x :: os.filter (keep J x b)) b p) :
+    (next : Accept D js ts bs (x :: os.filter (keep J x b)) source p) :
     let late := after os (vars as) (keep J x b) (fun i => rhsTouchesVar i r)
-    Accept D js ts bs (vars as ++ (late ++ os.filter (keep J x b))) (.letVal x r b rep)
+    Accept D js ts bs (vars as ++ (late ++ os.filter (keep J x b))) (.letVal x r source rep)
       (.letVal x r (prependDrops late p) rep) := by
   intro late
   let kept := os.filter (keep J x b)
@@ -155,11 +155,11 @@ theorem letCore {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r a
     change checkRhs D (Ctx.clear {owned := zs,borrowed := bs,loans,reuse := ts}) r = _ at t
     all_goals cases op <;> first | contradiction | (simp only [t,Option.any_some]; exact cont) | simp
 
-theorem letStep {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as) (nd : os.Nodup)
+theorem letStep {source : AnfExp} {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as) (nd : os.Nodup)
     (fresh : x ∉ os ∧ x ∉ bs) (free : x ∉ reserved js)
     (read : ∀ i, rhsTouchesVar i r = true → i ∈ os ∨ i ∈ bs)
-    (next : Accept D js ts bs (x :: os.filter (keep J x b)) b p) :
-    Accept D js ts bs os (.letVal x r b rep) (emitLet J os x r as b rep p) := by
+    (next : Accept D js ts bs (x :: os.filter (keep J x b)) source p) :
+    Accept D js ts bs os (.letVal x r source rep) (emitLet J os x r as b rep p) := by
   apply arrange _ _ _ nd (fun i hi => read i (op.touch hi))
   exact letCore op fresh free (fun h => (read _ (op.touch h)).elim fresh.1 fresh.2)
     (fun i hi => (read i hi).imp_right Or.inl) next

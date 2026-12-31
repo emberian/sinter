@@ -62,11 +62,34 @@ inductive Arm (D : Decls) (bs : Vars) : Labels → JoinEnv → Vars → Nat → 
       (∀ t, (tryInsertReuse t xs.length b).2 = false) →
       Control D bs L J (xs.filter (liveWithJps J (.build b)) ++ others os x) b →
       Arm D bs L J os x false xs b
-  | reuse {L J os x xs y tag as b rep} :
-      resetHere J os x false xs (.letVal y (.ctorBox tag as) b rep) = true →
-      sameSlabClass xs.length as.length = true → Accessible (xs ++ others os x) bs as →
-      Control D bs L J (y :: (xs ++ others os x).filter (keep J y b)) b →
-      Arm D bs L J os x false xs (.letVal y (.ctorBox tag as) b rep)
+  | spend {L J os x xs b} :
+      resetHere J os x false xs b = true →
+      (∀ t, (tryInsertReuse t xs.length b).2 = true) →
+      (∀ t, Pending D bs L J (xs ++ others os x) t xs.length b (tryInsertReuse t xs.length b).1) →
+      Arm D bs L J os x false xs b
+
+/-- A pending shell can survive ordinary bindings, including recursive
+calls. Both sides of a branch must discharge the same ticket. The owner
+list follows the actual rewritten continuation, which mentions the ticket. -/
+inductive Pending (D : Decls) (bs : Vars) :
+    Labels → JoinEnv → Vars → Nat → Nat → AnfExp → AnfExp → Prop where
+  | cancel {L J os t w b} : Control D bs L J os b →
+      Pending D bs L J os t w b (.dropReuse t b)
+  | spend {L J os t w x tag as b rep} : sameSlabClass w as.length = true →
+      Accessible os bs as → Control D bs L J (x :: os.filter (keep J x b)) b →
+      Pending D bs L J os t w (.letVal x (.ctorBox tag as) b rep)
+        (.letVal x (.reuseCtor t tag as) b rep)
+  | bind {L J os t w x r as b u rep} : Op r as →
+      (∀ v, rhsTouchesVar v r = true → v ∈ os ∨ v ∈ bs) →
+      Pending D bs L J (x :: os.filter (keep J x u)) t w b u →
+      Pending D bs L J os t w (.letVal x r b rep) (.letVal x r u rep)
+  | call {L J os t w x i as b u rep d} : D[i]? = some d → d.params.length = as.length →
+      d.signature.returns = none → Accessible os bs as →
+      Pending D bs L J (x :: os.filter (keep J x u)) t w b u →
+      Pending D bs L J os t w (.letVal x (.directCall i as) b rep) (.letVal x (.directCall i as) u rep)
+  | branch {L J os t w a l r l' r'} : (∀ v, atomTouchesVar v a = true → v ∈ os ∨ v ∈ bs) →
+      Pending D bs L J os t w l l' → Pending D bs L J os t w r r' →
+      Pending D bs L J os t w (.ifScalar a l r) (.ifScalar a l' r')
 end
 
 variable {L : Labels} {D : Decls} {J : JoinEnv} {js : Joins} {bs os xs ys : Vars}
@@ -464,6 +487,68 @@ theorem Branches.linear {L J os x arms js seen out f n} (src : Branches D bs L J
 termination_by 4*n + 3
 decreasing_by all_goals omega
 
+theorem Pending.linear {L J os t w b u js seen out f n} (src : Pending D bs L J os t w b u)
+    (tr : Tracks L J js) (ready : Ready js bs os seen f)
+    (clean : scan b seen = some out) (lim : maxVarExp b < f)
+    (facts : VarBits) (depth : elabDepth b + 1 ≤ n) :
+    Accept D js [(t,w)] bs os b (bodyIn J D n facts os f u).1 := by
+  cases n with
+  | zero => omega
+  | succ n =>
+    cases src with
+    | cancel sub =>
+      apply cancel_step
+      exact sub.linear tr ready clean lim facts (by omega)
+    | spend fit read sub =>
+      simp only [scan,mark] at clean
+      split at clean <;> try contradiction
+      rename_i miss
+      rw [elabDepth] at depth
+      rw [maxVarExp,Nat.max_lt] at lim
+      apply rebuild_step ready.nd (ready.new miss) read fit
+      exact fun more => sub.linear tr (ready.bind miss lim.1 _) clean lim.2 more (by omega)
+    | @bind _ _ _ _ _ x r as b u rep op read sub =>
+      simp only [scan,mark] at clean
+      split at clean <;> try contradiction
+      rename_i miss
+      have fresh := ready.new miss
+      rw [elabDepth] at depth
+      rw [maxVarExp,Nat.max_lt] at lim
+      obtain ⟨more,eq⟩ := emitted J op fresh.1 D n f facts u rep
+      rw [eq]
+      apply letStep op ready.nd ⟨fresh.1,fresh.2.1⟩ fresh.2.2 read
+      exact sub.linear tr (ready.bind miss lim.1 _) clean lim.2 more (by omega)
+    | call hit len ordinary read sub =>
+      simp only [scan,mark] at clean
+      split at clean <;> try contradiction
+      rename_i miss
+      rw [elabDepth] at depth
+      rw [maxVarExp,Nat.max_lt] at lim
+      apply direct_step hit len ordinary ready.nd (ready.new miss) read
+      exact fun more => sub.linear tr (ready.bind miss lim.1 _) clean lim.2 more (by omega)
+    | @branch _ _ _ _ _ a l r l' r' read left right =>
+      rw [scan,Option.bind_eq_some_iff] at clean
+      obtain ⟨mid,hl,hr⟩ := clean
+      rw [elabDepth] at depth
+      rw [maxVarExp,Nat.max_lt] at lim
+      let a1 := bodyIn J D n facts os f l'
+      let a2 := bodyIn J D n facts os a1.2 r'
+      change Accept _ _ _ _ _ _ (.ifScalar a a1.1 a2.1)
+      intro zs perm ls k hk
+      cases k with
+      | zero => simp [height] at hk
+      | succ k =>
+        rw [height,Nat.succ_le_succ_iff,Nat.max_le] at hk
+        rw [checkAt,checkStep]
+        simp only [Bool.and_eq_true,decide_true]
+        have more : f ≤ a1.2 := (supply D n).1 ..
+        exact ⟨⟨⟨trivial,peek (fun v h => (read v h).imp_left perm.mem_iff.mpr)⟩,
+          left.linear tr ready hl lim.1 facts (by omega) zs perm [] k hk.1⟩,
+          right.linear tr (ready.advance more (scan_more l hl)) hr
+            (Nat.lt_of_lt_of_le lim.2 more) facts (by omega) zs perm [] k hk.2⟩
+termination_by 4*n + 1
+decreasing_by all_goals omega
+
 theorem Arm.linear {L J os x sc xs b js seen mid out f n} (src : Arm D bs L J os x sc xs b)
     (tr : Tracks L J js) (ready : Ready js bs os seen f) (m : markAll xs seen = some mid)
     (clean : scan b mid = some out) (lt : ∀ i ∈ xs, i < f) (lim : maxVarExp b < f)
@@ -499,28 +584,29 @@ theorem Arm.linear {L J os x sc xs b js seen mid out f n} (src : Arm D bs L J os
     apply cancel_step
     intro ws pw
     exact drops _ body ws (pw.trans (by rw [← List.append_assoc]; exact (splitFields nd live).append_right _))
-  | @reuse _ _ _ _ xs y tag as b rep reset fit read next =>
+  | @spend _ _ _ _ xs b reset hit next =>
     have hx : x ∈ os := by simp [resetHere] at reset; grind
-    simp only [headArm,reset,tryInsertReuse,fit,↓reduceIte] at hk ⊢
+    simp only [headArm,reset,hit,↓reduceIte] at hk ⊢
     rw [height] at hk
     apply reset_ok ready.nd hx perm fr _ (Nat.le_of_succ_le hk)
     have ext := outer.extend m lt (List.Sublist.refl xs)
-    simp only [scan,mark] at clean
-    split at clean <;> try contradiction
-    rename_i miss
-    rw [maxVarExp,Nat.max_lt] at lim
-    rw [elabDepth] at depth
-    cases n with
-    | zero => omega
-    | succ n =>
-      apply rebuild_step ext.nd (ext.new miss) read fit
-      intro more
-      exact next.linear tr ((ext.bind miss lim.1 _).advance (Nat.le_succ f) (fun _ h => h)) clean
-        (by omega) more (by omega)
+    exact (next f).linear tr (ext.advance (Nat.le_succ f) (fun _ h => h)) clean (by omega)
+      (facts.remove xs) depth
 termination_by 4*n + 2
 decreasing_by all_goals omega
 
 end
+
+theorem Arm.reuse {y : Nat} {tag : UInt16} {as : List AnfAtom} {rep : SlotRep}
+    (reset : resetHere J os x false xs (.letVal y (.ctorBox tag as) b rep) = true)
+    (fit : sameSlabClass xs.length as.length = true) (read : Accessible (xs ++ others os x) bs as)
+    (next : Control D bs L J (y :: (xs ++ others os x).filter (keep J y b)) b) :
+    Arm D bs L J os x false xs (.letVal y (.ctorBox tag as) b rep) := by
+  apply Arm.spend reset
+  · simp [tryInsertReuse,fit]
+  · intro t
+    simp only [tryInsertReuse,fit,↓reduceIte]
+    exact .spend fit read next
 
 def Structured (D : Decls) (d : AnfFunDecl) :=
   Control D (formal d.params).borrowed [] {} (formal d.params).owned d.body
