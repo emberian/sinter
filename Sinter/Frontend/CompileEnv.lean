@@ -92,10 +92,12 @@ structure OpLookup where
   hasBody : KName → Bool := fun _ => false
   erasedTheorem : KName → Bool := fun _ => false
   fastPanic : Bool := false
+  foreignSlots : List (KName × Nat) := []
 
 instance : Coe OperationalBodies OpLookup where
   coe ops := ⟨fun n => ops.implementedBy.lookup n,
-    fun n => ops.bodies.any (fun | .defn d .. => d == n | _ => false), ops.erasedTheorems.contains,ops.fastPanic⟩
+    fun n => ops.bodies.any (fun | .defn d .. => d == n | _ => false),
+    ops.erasedTheorems.contains, ops.fastPanic, ops.foreignSlots⟩
 
 /-- Return concrete data so eta expansion cannot move the index build
 inside each lookup. The singleton form also reduces without hashing. -/
@@ -125,6 +127,6 @@ def OpLookup.indexed (ops : OperationalBodies) : OpLookup :=
     | .defn n .. => (m.intern n).2
     | _ => m
   let erased := ops.erasedTheorems.foldl (fun (m : InternTable) n => (m.intern n).2) {}
-  ⟨impl.find?, bodies.contains, erased.contains, ops.fastPanic⟩
+  ⟨impl.find?, bodies.contains, erased.contains, ops.fastPanic, ops.foreignSlots⟩
 
 end Sinter.Frontend

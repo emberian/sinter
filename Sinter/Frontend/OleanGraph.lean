@@ -2016,7 +2016,7 @@ private def combineViews (a b : ConeViews) : ConeViews :=
   ⟨union a.kernel b.kernel, union a.executable b.executable,
     ⟨fun n => a.operations.implementedBy n <|> b.operations.implementedBy n,
      fun n => a.operations.hasBody n || b.operations.hasBody n,
-     (fun n => a.operations.erasedTheorem n || b.operations.erasedTheorem n), false⟩⟩
+     (fun n => a.operations.erasedTheorem n || b.operations.erasedTheorem n), false, []⟩⟩
 
 private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexed : Nat) : DecodedCone :=
   let fresh := finishCone imports.seen project imports.theorems

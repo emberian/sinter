@@ -20,6 +20,8 @@ structure OperationalBodies where
   erasedTheorems : List KName := []
   /-- Explicit runtime policy. Never inferred from partiality or missing bodies. -/
   fastPanic : Bool := false
+  /-- Process-local selectors assigned to explicitly admitted C imports. -/
+  foreignSlots : List (KName × Nat) := []
   deriving Repr
 
 end Sinter.Frontend

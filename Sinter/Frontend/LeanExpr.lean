@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Builtins
 import Sinter.Frontend.BuiltinTable
+import Sinter.Frontend.ForeignAbi
 import Sinter.Assurance.ScalarRules
 import Sinter.Assurance.Recursors
 import Sinter.Frontend.UnitLower
@@ -580,7 +581,8 @@ private def immutableValue (ids : InternTable) : KExpr → Bool
 private def specKey? (s : EraseSt) (nm : KName) (args : List (Nat × KExpr)) (fuel : Nat) :
     Option SpecKey := do
   let ids := s.units.symbols
-  guard (!s.operational.fastPanic && !ids.names.isEmpty && ids.contains nm && !s.active.any ids.contains)
+  guard (s.operational.foreignSlots.isEmpty && !s.operational.fastPanic &&
+    !ids.names.isEmpty && ids.contains nm && !s.active.any ids.contains)
   guard (args.all fun p => immutableValue ids p.2)
   return ⟨nm,args,fuel,s.outFuncs.size,s.nextSynth,s.arrays,s.loops,s.smallBounds,
     s.allowPartial,s.process,s.needsRuntime,s.containsPartialDefs,s.prior⟩
@@ -2391,6 +2393,36 @@ private def shareIH (self : Nat) (seen : List (List AnfAtom × AnfVar)) : AnfExp
     payload under tag 0 (ok) or 1 (error). The state is never a field. -/
 private def result (fallible : Bool) (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) :=
   if fallible then bindRhs (World.pack false a) k else k a
+
+/-- C strings need a sentinel even when byte capacity equals length.
+The COW push consumes this edge, preserving other aliases. The port
+excludes the sentinel from the byte count passed alongside the pointer. -/
+private def terminateStrings : List (ForeignAbi.Kind × AnfAtom) →
+    (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | [], k => k []
+  | (kind,a)::xs, k =>
+    let next := fun v => terminateStrings xs fun vs => k (v::vs)
+    if kind == .string then bindRhs (.runtimeCall (.bytes .push) [a,.scalar 0]) next
+    else next a
+
+private def foreignBody (slot : Nat) (sig : ForeignAbi.Signature) (ty : KExpr)
+    (params : List AnfVar) : EraseM AnfExp := do
+  modify fun st => {st with needsRuntime := true}
+  let rty := stripForalls ty
+  let payload := if sig.io then rty.getAppFnArgs.2.headD rty else rty
+  let env := (← get).env
+  let invoke := fun args => do
+    let v ← freshVar
+    modify fun st => recordSlot st v (slotRep (storageRep env payload))
+    let body ← if sig.io then
+        coerce (scanned env payload).store (.var v) fun a => result true a fun x => pure (.ret x)
+      else pure (AnfExp.ret (.var v))
+    return AnfExp.letVal v (.runtimeCall (.process (.foreign slot)) args) body
+  if params.isEmpty then return ← invoke []
+  terminateStrings (sig.args.zip (params.map AnfAtom.var)) fun xs => do
+    let packet ← freshVar
+    modify fun st => recordSlot st packet (.scannedPtr (sig.raw.count true).toUInt8)
+    return .letVal packet (.ctorBox 0 (orderFields sig.raw xs)) (← invoke [.var packet])
 
 private def twoArms (a : AnfAtom) (left right : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
   atomToVar a fun v => do
@@ -5515,6 +5547,23 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
             let wrapper := KExpr.lam x dom (.app (.const op []) (.bvar 0))
             return ← ensureWorker fuel' nm _lps ty wrapper none staticArgs
     if let some sym := ext?.filter (fun sym => !useLeanBody nm sym) then
+      if let some slot := (← get).operational.foreignSlots.lookup nm then
+        if (← get).process && _lps.isEmpty && ForeignAbi.eligible nm sym then
+          let some sig := ForeignAbi.signature sym ty | throw (.unregisteredExtern nm sym)
+          let ar := sig.args.length
+          let params ← (List.range ar).mapM (fun _ => freshVar)
+          let saved ← swapLayout (signature (← get).env ty params)
+          let body ← foreignBody slot sig ty params
+          let layout ← swapLayout saved
+          let idx := (← get).outFuncs.size
+          let decl : AnfFunDecl := {
+            name := nm.toString, params := params.map (·,.owned), signature := layout,
+            body, nextFreshId := (← get).nextVar + 16 }
+          let entry : CompiledFnEntry := {
+            constName := nm, anfIdx := idx, eraseMask := List.replicate ar false,
+            compArity := ar, declTy := ty }
+          modify fun s => {s.register entry with outFuncs := s.outFuncs.push decl}
+          return idx
       let prim ← if sym == "lean_obj_tag_nat" && nm == .mkSimple "getObjTagNat" &&
           (← get).allowPartial then do
         modify fun st => { st with needsRuntime := true, containsPartialDefs := true }

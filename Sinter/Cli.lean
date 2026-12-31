@@ -23,6 +23,7 @@ import Sinter.Jit.Decision
 import Sinter.Jit.OpenDecision
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
+import Sinter.Object.Elf64Dynamic
 import Sinter.Object.ThinLink
 import Sinter.Object.DarwinPort
 import Sinter.Object.MachO64Host
@@ -130,6 +131,9 @@ private structure CliOpts where
   requireReplay : Bool := false
   profile : Bool := false
   profileHeap : Bool := false
+  allowFfi : Bool := false
+  linkLibs : List String := []
+  foreignTable : List ForeignAbi.Import := []
   fipStats : Bool := false
   inspectCode : Bool := false
   doctorTop : Option Nat := none
@@ -277,6 +281,10 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
     if opts.target.isSome then throw "duplicate --target"
     parseArgs rest { opts with target := some (← nativeTarget t) }
   | "--fip-stats" :: rest, opts => parseArgs rest { opts with fipStats := true }
+  | "--allow-ffi" :: rest, opts => parseArgs rest {opts with allowFfi := true}
+  | "--link-lib" :: lib :: rest, opts =>
+    if lib.isEmpty || lib.startsWith "-" || lib.contains '\x00' then .error "invalid shared library"
+    else parseArgs rest {opts with linkLibs := opts.linkLibs ++ [lib]}
   | "--profile-heap" :: rest, opts => parseArgs rest { opts with profileHeap := true }
   | "--profile" :: rest, opts => parseArgs rest { opts with profile := true }
   | "--lean-abi-so" :: rest, opts =>
@@ -859,9 +867,18 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     return 1
   have wf : checkModuleWf mod = true := (ParallelProcess.wellFormed_eq jobs mod).symm.trans checkedWf
   let ready ← phaseTime opts "backend.prepare" middle
+  let some imports := ForeignAbi.live opts.foreignTable artifact.managed | do
+    IO.eprintln "sinterc: invalid foreign import index"
+    return 1
+  let add := p.relocate? (Sinter.Perceus.NumLayout.index .add).toNat
+  let mul := p.relocate? (Sinter.Perceus.NumLayout.index .mul).toNat
+  if !output.isIO && arity != 0 && (add.isNone || mul.isNone) then return 1
   let config := fun (pc : Nat → Nat) =>
     let process : ProcessLayout := ⟨pc port,pc arrayAlloc,pc arrayPrepare,pc alloc⟩
-    Launch.mk arity output (pc entry) (pc drop) (pc drain) 0 0 (some process) opts.profileHeap
+    Launch.mk arity output (pc entry) (pc drop) (pc drain)
+      (if output.isIO then 0 else (add.map pc).getD 0)
+      (if output.isIO then 0 else (mul.map pc).getD 0)
+      (if output.isIO then some process else none) opts.profileHeap
   -- For a process entry, replay both actual ports without packaging or
   -- running an executable. Keep the same heap pin as normal emission.
   if let some top := opts.doctorTop then
@@ -898,7 +915,10 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     if rc == 0 && !opts.quiet then IO.println s!"containsPartialDefs={used}"
     return rc
   let policy : FoldPolicy := ⟨p.rtCount,[entry]⟩
-  let some text := NativePorts.X64Asm.linuxPortFor mod port (arity != 0) | return 1
+  let some linux := NativePorts.X64Asm.linuxPortFor mod port (output.isIO && arity != 0) | return 1
+  let some text := ForeignAbi.port imports Elf64Dynamic.slotAddress linux | do
+    IO.eprintln "sinterc: unsupported foreign call layout"
+    return 1
   let image ← DeclCache.processX64WithPlans jobs mod policy port text pin
     (opts.withSummaries artifact).cache opts.profile
   let some ((code,layout),known) := image | do
@@ -915,13 +935,18 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let checked ← phaseTime opts "backend.checkX64" emitted
   let cfg := config fun i => layout.funcs[i]!.entryOff
   let xs := DebugSym.procedures mod (layout.funcs.map (·.entryOff)) code.size
-  let some img := writeWithDebug cfg code xs mod layout pin.isSome opts.sources p.rtCount | do
+  let image := if imports.isEmpty then writeWithDebug cfg code xs mod layout pin.isSome opts.sources p.rtCount
+    else Elf64Dynamic.writeDynamicElf64Exe cfg code (imports.map (·.2.symbol)) opts.linkLibs
+  let some img := image | do
     IO.eprintln "sinterc: invalid process layout"
     return 1
   let packaged ← phaseTime opts "backend.elf" checked
   saveExecutable path img
   let _ ← phaseTime opts "write" packaged
-  unless opts.quiet do IO.println s!"ELF {path} ({img.size} B, static x86-64, IO) containsPartialDefs={used}"
+  unless opts.quiet do
+    let linkage := if imports.isEmpty then "static" else s!"dynamic, {imports.length} imports"
+    let abi := if output.isIO then "IO" else s!"{arity} arguments"
+    IO.println s!"ELF {path} ({img.size} B, {linkage} x86-64, {abi}) containsPartialDefs={used}"
   return 0
 
 private abbrev SaveJob := IO UInt32 → IO Unit
@@ -1226,7 +1251,13 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
           IO.eprintln "sinterc: csimp target has a different process ABI"
           return 2
       opts := { opts with launch := some abi }
-    let process := opts.launch.any (·.2.isIO)
+    -- Import slots are local to this executable. Never reuse a cached
+    -- erasure or port from a different binding of the same ordinal.
+    let table := if opts.allowFfi then ForeignAbi.candidates (ops.bodies ++ env.decls) else []
+    let ops := {ops with foreignSlots := ForeignAbi.bindings table}
+    if !table.isEmpty then
+      opts := {opts with foreignTable := table, units := none, stdlib := none}
+    let process := opts.launch.any (·.2.isIO) || !table.isEmpty
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
     let entrySpecs := rawEntrySpecs
     let discover := opts.autoEntries && !opts.exe
@@ -1441,6 +1472,13 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
         let .ok host := nativeTarget "host" | IO.eprintln "sinterc: specify --target on this host"; return 2
         pure {opts with target := some host}
       else pure opts
+    if !opts.linkLibs.isEmpty && !opts.allowFfi then
+      IO.eprintln "sinterc: --link-lib requires --allow-ffi"
+      return 2
+    if opts.allowFfi && (opts.mode != "compile-olean" || !opts.exe || opts.fast ||
+        opts.target != some .x86_64 || opts.writeStdlib.isSome) then
+      IO.eprintln "sinterc: --allow-ffi requires checked x86_64 compile-olean --exe"
+      return 2
     if opts.leanAbiSo && (opts.mode != "compile-olean" || opts.target != some .x86_64 ||
         opts.entries.length != 1 || opts.exe || opts.wasm || opts.pluginMode || opts.inspectCode ||
         opts.allowPartial || opts.fast || opts.catalog.fastPanic || opts.noRuntime || opts.fullRuntime ||

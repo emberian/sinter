@@ -28,7 +28,16 @@ Usage:
                         [--plugin] [--allow-partial] [--profile] [--fip-stats] [--no-runtime] [--fuel <N>]
     (Omitting --entry exports all computable definitions declared in the final .olean module.)
   sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl>] [--target host|x86_64|arm64] --exe -o <path> [--allow-partial] [--verify] [--profile-heap]
+                        [--allow-ffi [--link-lib <name|soname|path>] ...]
     (Omitting --entry defaults to `main` for IO Unit or IO UInt32, optionally taking List String. Also accepts 0..5 decimal Nat args -> Nat, Nat × Nat, or Array UInt8.)
+    Linux x86-64 --allow-ffi trusts fixed C prototypes on user externs. Repeat --link-lib
+    for shared libraries, e.g. --link-lib m --link-lib /opt/demo/libmyffi.so.
+    Reachable imports enable the dynamic loader and libc. Other programs remain static.
+    UInt8/16/32/64, USize, Float, Float32 and Bool use up to six integer and eight SSE
+    slots. Borrowed String and ByteArray pass a pointer and byte length. Strings have a
+    trailing zero outside the count. strlen takes just the pointer. Never retain or mutate
+    these buffers. IO wraps scalar results as success and IO Unit expects a void function.
+    No varargs, callbacks, stack arguments or Lean runtime objects.
   sinterc profile-run <in1.olean> [in2.olean ...] [--entry <Decl>] [--json] -- [args...]
     Compile and run on Linux x86-64 with the same entry rules as --exe.
     Target stdin, stdout and exit code pass through. The report goes to stderr.
