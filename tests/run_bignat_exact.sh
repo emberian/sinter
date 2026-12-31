@@ -209,6 +209,74 @@ for x,y in windows:
         tests+=1
 print('PASS',tests,'direct numeric calls')
 
+# Keep the source boxes live across signed consumers. A magnitude
+# observation must preserve the sign of every retained reference, even
+# when a signed box would fit in an unsigned tagged word.
+retained=0
+for x in [2**61-1,2**61,2**61+1,2**62-1,2**62,2**63,B-1,B,B**3+1,B**5-1]:
+    for y in [0,1,2,2**61,2**62-1,B-1,B,B**4-1,x]:
+        for a,b in [(x,y),(-x,y),(x,-y),(-x,-y)]:
+            tq=(x//y)*(-1 if a*b<0 else 1) if y else 0
+            eq=(a//y)*(-1 if b<0 else 1) if y else 0
+            for op,want in [('mul_slow',a*b),('add_slow',a+b),('sub_slow',a-b),
+                            ('eq_slow',a==b),('lt_slow',a<b),('le_slow',a<=b),
+                            ('ediv',eq),('emod',a-eq*b),('tdiv',tq),('tmod',a-tq*b)]:
+                p,q=box(a,True,1),box(b,True,1)
+                call('mach_dup_val',p)
+                call('mach_dup_val',q)
+                before=heap[3]
+                r=call('int_'+op,p,q)
+                if op in ('eq_slow','lt_slow','le_slow'):
+                    assert heap[3]==before
+                assert read(r,True)==want,(a,b,op,want)
+                release(r)
+                assert read(p,True)==a and read(q,True)==b
+                release(p)
+                release(q)
+                retained+=1
+print('PASS',retained,'retained signed calls')
+
+# A sign may change in place only at RC=1. For the RC=0 root,
+# restore the test allocation's reference after checking immutability.
+for n in [2**62,B,B**4-1]:
+    for rc in (0,1,2):
+        p=box(n)
+        if rc==0:
+            heap[p//8]-=1
+        elif rc==2:
+            call('mach_dup_val',p)
+        result=call('int_pack',p,1)
+        assert (p==result)==(rc==1)
+        assert read(result,True)==-n
+        if rc!=1:
+            if rc==0:
+                assert heap[p//8]&0xffffffff==0
+                heap[p//8]+=1
+            assert read(p)==n
+            release(p)
+        release(result)
+print('PASS exclusive, retained and immortal sign packing')
+
+# Prefix quotient with just enough slack, one less and one more.
+# Include two-limb prefixes and all four corners of the suffix box.
+guarded=0
+for P in [B,B**2,B**6]:
+    for q in [0,1,2,3,10,2**32-1,2**62-1,2**62,2**63-1,B-2]:
+        for y in [q+1,max(q+1,B//2),B-1]:
+            for r in {max(0,q-1),q,min(q+1,y-1)}:
+                for a,b in [(0,P-1),(P-1,0),(0,0),(P-1,P-1)]:
+                    x=(q*y+r)*P+a
+                    d=y*P+b
+                    left,right=box(x),box(d)
+                    before=heap[3]
+                    t=call('nat_div_slow',left,right)
+                    assert read(t)==x//d,(x,d,read(t))
+                    if q<=r:
+                        assert heap[3]==before
+                    release(t)
+                    guarded+=1
+print('PASS',guarded,'quotient guard boundaries')
+
 # A one-word modulus needs no scratch even when both inputs are
 # shared. Only a large result without a reusable box may allocate.
 for d in (1, 3, 2**62, B-1):

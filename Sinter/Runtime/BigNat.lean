@@ -409,6 +409,25 @@ private def setBitFunc := buildProc "nat_set_bit" 2 do
   enterBlock ret
   endRet p
 
+/-- Split the zipped operation into a common boxed prefix and a
+    generic suffix. Both reads precede the store if p aliases a. -/
+private def zipPrefix (op : NumOp) (a b na nb p z : VReg) :
+    AllocBuildM (VReg × VReg) := do
+  let stop ← sel (← AllocBuildM.cmp .ult na nb) na nb
+  let loop ← reserveBlock [.i64,.i64]
+  let done ← reserveBlock [.i64,.i64]
+  endBrCond (← AllocBuildM.cmp .ugt stop (← constI64 1)) loop [z,z] done [z,z]
+  enterBlock loop
+  obs 123
+  let i := loop.params[0]!
+  let wordOp := if op == .add then WideOp.addCarry64 else WideOp.subBorrow64
+  let (out,carry) ← wide wordOp (← getLimb a i) (← getLimb b i) loop.params[1]!
+  putLimb p i out
+  let next ← aluI .add64 i 1
+  endBrCond (← AllocBuildM.cmp .ult next stop) loop [next,carry] done [next,carry]
+  enterBlock done
+  return (done.params[0]!,done.params[1]!)
+
 private def zipFunc (op : NumOp) (name : String) (bitOp : AluOp := .and64) :=
   buildProc name 2 do
     let args ← entry 2
@@ -431,12 +450,14 @@ private def zipFunc (op : NumOp) (name : String) (bitOp : AluOp := .and64) :=
     let cap ← if op == .add then aluI .add64 n 1 else pure n
     let p ← prepare a cap
     let z ← constI64 0
+    let (start,carry) ← if op == .add || op == .sub then zipPrefix op a b na nb p z
+      else pure (z,z)
     let loop ← reserveBlock [.i64,.i64]
     let body ← reserveBlock
     let done ← reserveBlock
     let free ← reserveBlock
     let norm ← reserveBlock
-    endBr loop [z,z]
+    endBr loop [start,carry]
     enterBlock loop
     obs 102
     let i := loop.params[0]!
@@ -476,6 +497,47 @@ private def clear (p n : VReg) : AllocBuildM Unit := do
   endBr loop [← aluI .add64 i 1]
   enterBlock done
 
+/-- If exactly one factor fits in a limb, the multiplication table
+    has one row. All output words are assigned once, with no clear
+    or accumulator reads. The longer input is necessarily boxed. -/
+private def scalarProduct (a b na nb p n z y0 more : VReg) : AllocBuildM Unit := do
+  let right ← reserveBlock
+  let left ← reserveBlock
+  let pick ← reserveBlock
+  let start ← reserveBlock [.i64,.i64,.i64]
+  let loop ← reserveBlock [.i64,.i64]
+  let done ← reserveBlock
+  let general ← reserveBlock
+  let one ← constI64 1
+  let longA ← AllocBuildM.cmp .ugt na one
+  endBrCond more left [] right []
+  enterBlock right
+  endBrCond longA start [a,na,y0] general []
+  enterBlock left
+  endBrCond longA general [] pick []
+  enterBlock pick
+  endBr start [b,nb,← digit a z]
+  enterBlock start
+  let src := start.params[0]!
+  let size := start.params[1]!
+  let scale := start.params[2]!
+  endBr loop [z,z]
+  enterBlock loop
+  obs 122
+  let i := loop.params[0]!
+  let (lo,hi) ← wide .umulWide64 (← getLimb src i) scale
+  let (out,bit) ← wide .addCarry64 lo loop.params[1]!
+  putLimb p i out
+  let next ← aluI .add64 i 1
+  let carry ← alu .add64 hi bit
+  endBrCond (← AllocBuildM.cmp .ult next size) loop [next,carry] done []
+  enterBlock done
+  putLimb p size carry
+  release a
+  release b
+  finish p n
+  enterBlock general
+
 private def mulFunc := buildProc "nat_mul_slow" 2 do
   let args ← entry 2
   let a := args[0]!
@@ -486,6 +548,7 @@ private def mulFunc := buildProc "nat_mul_slow" 2 do
   let n ← alu .add64 na nb
   let p ← buffer n
   let z ← constI64 0
+  scalarProduct a b na nb p n z y0 more
   clear p nb
   let outer ← reserveBlock [.i64]
   let rowStart ← reserveBlock
@@ -664,6 +727,29 @@ private def normalizedCopy (a n shift : VReg) (divisor := false) : AllocBuildM V
   enterBlock ready
   return ready.params[0]!
 
+/-- For quotient-only division of two boxed values, read just the
+    numerator prefix aligned with the denominator's top limb. If
+    x = q*y + r with q ≤ r, the unread suffix cannot change q
+    (Observation.prefixQuotientWide). Otherwise keep the original division. -/
+private def prefixQuotient (a b na nb last top z : VReg) : AllocBuildM Unit := do
+  let extra ← reserveBlock
+  let check ← reserveBlock
+  let divide ← reserveBlock [.i64]
+  let hit ← reserveBlock
+  let fallback ← reserveBlock
+  endBrCond (← AllocBuildM.cmp .eq na nb) divide [z] extra []
+  enterBlock extra
+  endBrCond (← AllocBuildM.cmp .eq na (← aluI .add64 nb 1)) check [] fallback []
+  enterBlock check
+  let hi ← getLimb a nb
+  endBrCond (← AllocBuildM.cmp .ult hi top) divide [hi] fallback []
+  enterBlock divide
+  let (q,r) ← wide .udiv128 (← getLimb a last) top divide.params[0]!
+  endBrCond (← AllocBuildM.cmp .ule q r) hit [] fallback []
+  enterBlock hit
+  endTailCall NumLayout.returnWord [q,a,b]
+  enterBlock fallback
+
 /-- Algorithm D in radix 2^64. The saturated two-by-one estimate
     never undershoots. Subtract once in the current window and add
     the divisor back at most twice until the high word is zero. -/
@@ -690,6 +776,7 @@ private def divFunc (modulo : Bool) :=
     singleDiv modulo a b na nb z
     let last ← aluI .sub64 nb 1
     let top ← getLimb b last
+    unless modulo do prefixQuotient a b na nb last top z
     let shift ← alu .clz64 top top
     let u ← normalizedCopy a na shift
     let v ← normalizedCopy b nb shift true
@@ -884,6 +971,7 @@ private def packFunc := buildProc "int_pack" 2 do
   let large ← reserveBlock
   let positive ← reserveBlock
   let negative ← reserveBlock
+  let copy ← reserveBlock
   let write ← reserveBlock [.i64]
   let posHdr ← constI64 (packObjHdr 1 bigNatObjTag 0)
   let negHdr ← constI64 (packObjHdr 1 bigNegObjTag 0)
@@ -905,6 +993,10 @@ private def packFunc := buildProc "int_pack" 2 do
   enterBlock positive
   endRet mag
   enterBlock negative
+  -- A unique normalized boxed magnitude can change sign directly.
+  let unique ← AllocBuildM.cmp .eq (← load64 0 mag) one true
+  endBrCond unique write [mag] copy []
+  enterBlock copy
   -- Subtracting zero acquires an exclusive reference, even for RC-zero roots.
   endBr write [← callNum .sub [mag,one]]
   enterBlock write
@@ -932,14 +1024,22 @@ private def unaryInt (op : NumOp) (name : String) := buildProc name 1 do
     endTailCall NumLayout.pack [← callNum .add [x,← constI64 3],← constI64 1]
   | _ => endTailCall NumLayout.pack [x,← constI64 0]
 
+/-- An internal consuming view. The payload of either boxed sign is
+    already the magnitude. Pass these only to readers of length and
+    limbs or operations that normalize their result, never to a path
+    that may expose its input as a Nat (e.g. mod by zero). -/
+private def magnitudeView (x neg : VReg) : AllocBuildM VReg := do
+  let convert ← alu .and64 x neg
+  sel convert (← alu .sub64 (← constI64 2) x) x
+
 private def signedFunc (op : NumOp) (name : String) := buildProc name 2 do
   let args ← entry 2
   let a := args[0]!
   let b := args[1]!
   let sa ← callI64 NumLayout.sign [a]
   let sb ← callI64 NumLayout.sign [b]
-  let x ← callNum .abs [a]
-  let y ← callNum .abs [b]
+  let x ← magnitudeView a sa
+  let y ← magnitudeView b sb
   let neg ← alu .xor64 sa sb
   match op with
   | .imul => endTailCall NumLayout.pack [← callNum .mul [x,y],neg]
@@ -971,8 +1071,8 @@ private def signedDivision (euclidean modulo : Bool) (name : String) := buildPro
   let b := args[1]!
   let sa ← callI64 NumLayout.sign [a]
   let sb ← callI64 NumLayout.sign [b]
-  let x ← callNum .abs [a]
-  let y ← callNum .abs [b]
+  let x ← if modulo then callNum .abs [a] else magnitudeView a sa
+  let y ← if modulo then callNum .abs [b] else magnitudeView b sb
   let sign ← if modulo then pure sa else alu .xor64 sa sb
   if euclidean then
     let rounded ← reserveBlock

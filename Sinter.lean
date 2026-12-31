@@ -357,6 +357,7 @@ import Sinter.Runtime.ArrayChecks
 import Sinter.Runtime.BigNat
 import Sinter.Runtime.BigNatDivision
 import Sinter.Runtime.BigNatEmit
+import Sinter.Runtime.BigNatObservation
 import Sinter.Runtime.BigNatProof
 import Sinter.Runtime.BigNatShift
 import Sinter.Runtime.BigNatSigned
