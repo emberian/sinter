@@ -30,3 +30,15 @@ def main : IO Unit := do
       | throw (IO.userError "loop did not return")
     unless v == 3*n && sn.length == n.toNat+1 do
       throw (IO.userError "wrong loop outcome")
+    -- XOR, then TEST/Jcc for each pass, LEA/LEA/JMP per iteration,
+    -- and the MOV/RET exit. RET succeeds in both canonical halves.
+    let steps := 5 * (n.toNat+1)
+    let load (sp : Addr) : Native.Loader.Layout :=
+      ⟨Elf64Exe.base,b.elf,b.xCode,b.xCfg.entry,[n],#[sampleArena0],0,0x20000,sp⟩
+    for sp in [0x7ffffffffff8,0xffff800000000008] do
+      let (.running s,[],_) := ZellicX86.run profile quietOracle steps (load sp).state 3
+        | throw (IO.userError "process stopped before returning")
+      unless s.cpu.rip == 0x100 && s.cpu.gpr.rsp == sp+8 && s.cpu.gpr.rax == v.toBitVec do
+        throw (IO.userError "x86 return differs from SSA")
+    let (.done (.killed _ (.exception (.ss _))),_,_) := ZellicX86.run profile quietOracle steps (load 0x8000000000401028).state 3
+      | throw (IO.userError "accepted noncanonical return address slot")
