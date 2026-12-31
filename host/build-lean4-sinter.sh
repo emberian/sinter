@@ -108,6 +108,10 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 "${cxx[@]}" -c "$src/src/util/shell.cpp" -o "$root/obj/shell.o"
 "${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
 "${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
+"${cxx[@]}" -c "$hooks/src/kernel/instantiate.cpp" -o "$obj/instantiate.o"
+# Keep Replay ahead of the release archive in both statically linked tools.
+"$stock/bin/lean" -R "$hooks/src" -c "$obj/Replay.c" "$hooks/src/Lean/Replay.lean"
+"$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Replay.c" -o "$obj/Replay.o"
 # Match the Linux release's .olean flags, version check and mapping policy.
 "${cxx[@]}" -DLEAN_USE_GMP -DLEAN_CHECK_OLEAN_VERSION -DLEAN_MMAP \
     -c "$hooks/src/library/module.cpp" -o "$root/obj/module.o"
@@ -116,13 +120,14 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 # decimal configuration values, so base-2 prefix handling is immaterial.
 objcopy --redefine-sym __isoc23_strtoull=strtoull "$root/obj/checker.o"
 link_lean_tool() {
-    "$stock/bin/leanc" --sysroot=/ "$@" "$root/obj/checker.o" "$root/obj/environment.o" "$root/obj/interpreter.o" "$root/obj/module.o" \
+    "$stock/bin/leanc" --sysroot=/ "$@" "$obj/Replay.o" "$obj/checker.o" "$obj/environment.o" \
+        "$obj/instantiate.o" "$obj/interpreter.o" "$obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 link_lean_tool -o "$root/bin/lean4-sinter" "$root/obj/main.o" "$root/obj/shell.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
 # Compile its own main and provide the worker path before kernel initialization.
-"$stock/bin/lean" -R "$src/src" -c "$root/obj/LeanChecker.c" "$src/src/LeanChecker.lean"
+"$stock/bin/lean" -R "$hooks/src" -c "$obj/LeanChecker.c" "$hooks/src/LeanChecker.lean"
 cat > "$root/obj/worker_path.cpp" <<'EOF'
 #include <cstdlib>
 __attribute__((constructor)) static void set_worker_path(void) {
