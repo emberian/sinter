@@ -222,6 +222,9 @@ theorem Data.run (s : ArmState) (d : Reg) (i : Data) :
 
 inductive Ins where
   | set (d : Reg) (i : Data)
+  /-- Incoming argument loads are valid during ABI setup only. -/
+  | incoming (d : Reg) (slot : BitVec 12)
+  | movk (d : Reg) (hw : BitVec 2) (k : BitVec 16)
   | go (off : BitVec 26)
   | branchZero (a : Reg) (nz taken : Bool) (off : BitVec 19)
 
@@ -234,17 +237,60 @@ def cb (a : Reg) (nz : Bool) (off : BitVec 19) : ArmInst :=
 def ret : ArmInst :=
   .BR (.Uncond_branch_reg {opc := 2, op2 := 31, op3 := 0, Rn := 30, op4 := 0})
 
-def step (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
+def patchInst (d : Reg) (hw : BitVec 2) (k : BitVec 16) : ArmInst :=
+  .DPI (.Move_wide_imm {sf := 1, opc := 3, hw, imm16 := k, Rd := name d})
+
+def patch (hw : BitVec 2) (k : BitVec 16) (old : UInt64) : UInt64 :=
+  UInt64.ofBitVec (BitVec.partInstall (hw ++ 0#4).toNat 16 k old.toBitVec)
+
+/-- A MOVK reads its own destination. Fold it only after a known literal. -/
+def patched (hw : BitVec 2) (k : BitVec 16) : Option Term → Option Term
+  | some (.lit x) => some (.lit (patch hw k x))
+  | _ => none
+
+theorem patch_run (s : ArmState) (d : Reg) (hw : BitVec 2) (k : BitVec 16) :
+    let t := exec_inst (patchInst d hw k) s
+    read_err t = read_err s ∧ read_pc t = read_pc s + 4 ∧ t.program = s.program ∧
+    t.mem = s.mem ∧ (∀ j, read_sfp 64 j t = read_sfp 64 j s) ∧
+    ∀ j, r (.GPR j) t = if j = name d then (patch hw k (file s d)).toBitVec else r (.GPR j) s := by
+  simp [patchInst,patch,file,get,exec_inst,state_simp_rules,minimal_theory,bitvec_rules,
+    gpr_write,name_ne,BitVec.partInstall]
+
+theorem patch_sound {ρ : Values} {x : Bank} {t : ArmState} {d : Reg} {hw : BitVec 2} {k : BitVec 16}
+    (h : Holds ρ x (file s))
+    (g : ∀ j, r (.GPR j) t = if j = name d then (patch hw k (file s d)).toBitVec else r (.GPR j) s) :
+    Holds ρ (writes x d (patched hw k (x d))) (file t) := by
+  apply h.write
+  · intro e he
+    unfold patched at he
+    split at he <;> try contradiction
+    rename_i v found
+    cases he
+    have old := h d _ found
+    unfold file get
+    rw [g,ite_eq_left rfl,old]
+    rfl
+  · intro j ne
+    simp only [file,get,g,same,ne,↓reduceIte]
+
+def stepWith (accept : ByteArray → Addr → ArmInst → Bool) (code : ByteArray) (c : Guard) (u : Cursor) : Ins → Option Cursor
   | .set d i =>
-    if loaded code u.addr (i.inst d) then some ⟨u.addr + 4, writes u.bank d (i.term u.bank)⟩
+    if accept code u.addr (i.inst d) then some ⟨u.addr + 4, writes u.bank d (i.term u.bank)⟩
+    else none
+  | .incoming .. => none
+  | .movk d hw k =>
+    if accept code u.addr (patchInst d hw k) then
+      some ⟨u.addr + 4, writes u.bank d (patched hw k (u.bank d))⟩
     else none
   | .go off =>
-    if loaded code u.addr (jumpInst off) then some ⟨u.addr + (off ++ 0#2).signExtend 64,u.bank⟩
+    if accept code u.addr (jumpInst off) then some ⟨u.addr + (off ++ 0#2).signExtend 64,u.bank⟩
     else none
   | .branchZero a nz taken off =>
-    if loaded code u.addr (cb a nz off) && checksGuard u.bank a (if taken then nz else !nz) c then
+    if accept code u.addr (cb a nz off) && checksGuard u.bank a (if taken then nz else !nz) c then
       some ⟨if taken then u.addr + (off ++ 0#2).signExtend 64 else u.addr + 4,u.bank⟩
     else none
+
+def step := stepWith loaded
 
 def isa : ISA Ins where
   base := 0
@@ -311,6 +357,15 @@ theorem advance {u v : Cursor} {c : Guard} {i : Ins} {ρ : Values}
       exact Data.sound hg he
     · intro j ne
       rw [fg,ite_eq_right ne]
+  | incoming => contradiction
+  | movk d hw k =>
+    obtain ⟨bs,rfl⟩ := checked ok
+    rw [h.exec bs]
+    obtain ⟨he,hp,prog,_,_,g⟩ := patch_run s d hw k
+    obtain ⟨n1,n2,n3⟩ := notSaved d
+    exact ⟨⟨he.trans h.err,by rw [hp,h.pos],prog.trans h.program,
+      by rw [g,ite_eq_right n1,h.sp],by rw [g,ite_eq_right n2,h.fp],
+      by rw [g,ite_eq_right n3,h.lr]⟩,patch_sound hg g⟩
   | go off =>
     obtain ⟨bs,rfl⟩ := checked ok
     rw [h.exec bs]

@@ -1,40 +1,29 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.Arm64Placed
+import Sinter.Assurance.Arm64Infer
+import Sinter.Assurance.X64Examples
 import Sinter.Assurance.Arm64Source
 import Sinter.Assurance.NativePlacement
 
 /-! Select the second procedure of the two-function countdown. Its
 finite graph includes an observation point and a loop-carried parameter.
-A separate function consumes both high argument registers. Neither
-certificate depends on input values, arenas or a launch address. -/
+Other functions consume both high argument registers, load an incoming
+stack word and build a four-part literal. The generated certificates are
+independent of input values, arenas and launch addresses. -/
 set_option autoImplicit false
 set_option maxRecDepth 65536
 set_option maxHeartbeats 2400000
 namespace Sinter.Assurance.Native.ArmLoader
 open Sinter.Ir Sinter.Cert Sinter.Backend Cfg
 
-def cycleGraph : Graph Cfg.A.Ins where
-  prologue := []
-  nodes := [
-    ⟨⟨0,0⟩,28,[(1,0)],[],[]⟩,
-    ⟨⟨1,1⟩,28,[(1,2)],[],[]⟩,
-    ⟨⟨1,2⟩,28,[(1,2)],[.branchZero 1 false true 3],[.branchZero 1 false false 3]⟩,
-    {pos := ⟨2,3⟩,addr := 32,live := [(1,2)],no := [.set 1 (.imm true 1 1)]},
-    {pos := ⟨2,4⟩,addr := 36,live := [(1,5)],no := [.go (-2)]},
-    {pos := ⟨3,5⟩,addr := 40,live := [(1,2)],no := [.set 0 (.mov 1)]}]
+def Checked (m : SinterModule) (entry : Nat) :=
+  checkModuleWf m = true ∧ ∃ code w, Arm64.emitModuleArm64 m = some (code,w) ∧
+    w.funcs[m.entryFunc.toNat]!.entryOff = entry ∧ validate m code w = true
 
-def sevenGraph : Graph Cfg.A.Ins where
-  prologue := [.set 2 (.mov 6),.set 1 (.mov 7)]
-  nodes := [
-    {pos := ⟨0,0⟩,addr := 8, live := [(2,5),(1,6)], no :=
-      [.set 13 (.mov 2),.set 14 (.mov 1),.set 0 (.bin .add 13 14),.set 1 (.mov 0)]},
-    {pos := ⟨0,1⟩,addr := 24, live := [(1,8)], no := [.set 0 (.mov 1)]}]
-
-private theorem checked_emission (m : SinterModule) (g : Graph Cfg.A.Ins) (entry : Nat)
+theorem checked_emission (m : SinterModule) (entry : Nat) (wf : checkModuleWf m = true)
     (ok : ((Arm64.emitModuleArm64 m).any fun (code,w) =>
-      w.funcs[m.entryFunc.toNat]!.entryOff == entry && accepts entry code g m) = true) :
-    ∃ code w, Arm64.emitModuleArm64 m = some (code,w) ∧
-      w.funcs[m.entryFunc.toNat]!.entryOff = entry ∧ accepts entry code g m = true := by
+      w.funcs[m.entryFunc.toNat]!.entryOff == entry && validate m code w) = true) :
+    Checked m entry := by
+  refine ⟨wf,?_⟩
   cases e : Arm64.emitModuleArm64 m with
   | none => rw [e] at ok; contradiction
   | some pair =>
@@ -42,26 +31,41 @@ private theorem checked_emission (m : SinterModule) (g : Graph Cfg.A.Ins) (entry
     simp only [e,Option.any_some,Bool.and_eq_true,beq_iff_eq] at ok
     exact ⟨_,_,rfl,ok⟩
 
-theorem cycle_checked :
-    checkModuleWf countdown = true ∧
-    ∃ code w, Arm64.emitModuleArm64 countdown = some (code,w) ∧
-      w.funcs[countdown.entryFunc.toNat]!.entryOff = 28 ∧
-      accepts 28 code cycleGraph countdown = true :=
-  ⟨by decide +kernel,checked_emission _ _ _ (by decide +kernel)⟩
+theorem cycle_checked : Checked countdown 28 :=
+  checked_emission _ _ (by decide +kernel) (by decide +kernel)
 
-theorem seven_checked :
-    checkModuleWf seven = true ∧
-    ∃ code w, Arm64.emitModuleArm64 seven = some (code,w) ∧
-      w.funcs[seven.entryFunc.toNat]!.entryOff = 0 ∧ accepts 0 code sevenGraph seven = true :=
-  ⟨by decide +kernel,checked_emission _ _ _ (by decide +kernel)⟩
+theorem seven_checked : Checked seven 0 :=
+  checked_emission _ _ (by decide +kernel) (by decide +kernel)
 
-/-- Entering the relay, redirecting the backward jump to the subtract or
-using the sixth argument in both positions all invalidate the proofs. -/
+theorem eight_checked : Checked Example.eightM 4 :=
+  checked_emission _ _ (by decide +kernel) (by decide +kernel)
+
+def wide : SinterModule :=
+  {funcs := #[SinterFunc.ofSlots "wide" 0 .i64 #[.tok,.i64] #[⟨0,2,0,0,0⟩]
+    #[.const64 .i64 1 0x123456789abcdef0,.ret .i64 1 0] #[]],entryFunc := 0}
+
+theorem wide_checked : Checked wide 0 :=
+  checked_emission _ _ (by decide +kernel) (by decide +kernel)
+
+def rejected (m : SinterModule) (i : Nat) (v : UInt8) :=
+  (Arm64.emitModuleArm64 m).any fun (c,w) => !validate m (c.set! i v) w
+
+/-- Regeneration must still reject a different entry, a backward jump
+that skips the test, a duplicated X6, a read past the last argument and
+a changed high halfword. -/
 theorem mutations :
-    accepts 0 (Examples.code countdown) cycleGraph countdown = false ∧
-    accepts 28 ((Examples.code countdown).set! 36 0xff) cycleGraph countdown = false ∧
-    accepts 0 ((Examples.code seven).set! 6 6) sevenGraph seven = false := by
+    ((Arm64.emitModuleArm64 countdown).any fun (c,w) =>
+      !validate countdown c {w with funcs := w.funcs.modify 1 fun f => {f with entryOff := 0}}) = true ∧
+    rejected countdown 36 0xff = true ∧ rejected seven 6 6 = true ∧
+    rejected Example.eightM 13 7 = true ∧ rejected wide 13 0x47 = true := by
   decide +kernel
+
+theorem Checked.validated {m : SinterModule} {entry code w} (h : Checked m entry)
+    (em : Arm64.emitModuleArm64 m = some (code,w)) : validate m code w = true := by
+  obtain ⟨_,_,emit,_,check⟩ := h.2
+  rw [em] at emit
+  cases emit
+  exact check
 
 theorem loop_execution (x : UInt64) {code w origin img vs reserve}
     (em : Arm64.emitModuleArm64 countdown = some (code,w))
@@ -73,11 +77,8 @@ theorem loop_execution (x : UInt64) {code w origin img vs reserve}
         Placement.arm64 origin img code [x] vs reserve (read_gpr 64 0 s) (read_gpr 64 31 s) ∧
         AExecutionFrom origin img code w.funcs[countdown.entryFunc.toNat]!.entryOff
           [x] vs (.returned 0 vs sn) s := by
-  obtain ⟨_,_,emit,pos,check⟩ := cycle_checked.2
-  rw [em] at emit
-  cases emit
   obtain ⟨sn,ev⟩ := cycle_source x vs
-  exact ⟨sn,ev,simulate (graph := cycleGraph) em (by rw [pos]; exact check) map iso place ev⟩
+  exact ⟨sn,ev,validate_sound em (cycle_checked.validated em) map iso place ev⟩
 
 theorem seven_execution (a b c d e x y : UInt64) {code w origin img vs reserve}
     (em : Arm64.emitModuleArm64 seven = some (code,w))
@@ -88,11 +89,22 @@ theorem seven_execution (a b c d e x y : UInt64) {code w origin img vs reserve}
       Placement.arm64 origin img code [a,b,c,d,e,x,y] vs reserve (read_gpr 64 0 s) (read_gpr 64 31 s) ∧
       AExecutionFrom origin img code w.funcs[seven.entryFunc.toNat]!.entryOff
         [a,b,c,d,e,x,y] vs (.returned (x+y) vs []) s := by
-  obtain ⟨_,_,emit,pos,check⟩ := seven_checked.2
-  rw [em] at emit
-  cases emit
-  exact simulate (graph := sevenGraph) em (by rw [pos]; exact check) map iso place
+  exact validate_sound em (seven_checked.validated em) map iso place
     (seven_source a b c d e x y vs)
+
+/-- All three operands vary. The eighth is read by LDR from the
+incoming stack at SP and contributes to the observed sum. -/
+theorem eight_execution (a b c d e x y z : UInt64) {code w origin img vs reserve}
+    (em : Arm64.emitModuleArm64 Example.eightM = some (code,w))
+    (map : AMapping code w.funcs[Example.eightM.entryFunc.toNat]!.entryOff origin img)
+    (iso : LogicalRelation.Isolated vs)
+    (place : ∃ table sp, Placement.arm64 origin img code [a,b,c,d,e,x,y,z] vs reserve table sp) :
+    ∃ s : ArmState,
+      Placement.arm64 origin img code [a,b,c,d,e,x,y,z] vs reserve (read_gpr 64 0 s) (read_gpr 64 31 s) ∧
+      AExecutionFrom origin img code w.funcs[Example.eightM.entryFunc.toNat]!.entryOff
+        [a,b,c,d,e,x,y,z] vs (.returned (x+y+z) vs []) s := by
+  apply validate_sound (k := 3) em (eight_checked.validated em) map iso place
+  witness_refl
 
 /-- An inhabited raw call at every trip count, with a live arena, an
 unaligned descriptor table and no reserved stack. -/

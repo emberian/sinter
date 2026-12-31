@@ -20,16 +20,11 @@ variable {code : ByteArray} {s t u : ArmState} {pc : Address}
 
 def relocate (p : Address) := BitVec.ofNat 64 aBase + p
 
-private theorem member {xs : Program} {raw : BitVec 32} (h : xs.find? pc = some raw) :
-    (pc,raw) ∈ xs := by
-  induction xs with
-  | nil => contradiction
-  | cons p ps ih =>
-    obtain ⟨a,b⟩ := p
-    unfold Map.find? at h
-    split at h
-    · cases h; simp [*]
-    · exact List.mem_cons_of_mem _ (ih h)
+/-- Read one aligned word directly at its module offset. This keeps the
+checker independent of the number of procedures preceding the entry. -/
+def indexed (code : ByteArray) (off : Address) (i : ArmInst) : Bool :=
+  off.toNat % 4 == 0 && off.toNat + 4 ≤ code.size &&
+    decide (decode_raw_inst (Slab.baReadU32LE code off.toNat).toBitVec = some i)
 
 structure ReadyAt (code : ByteArray) (s : ArmState) (pc : Address) : Prop where
   ok : read_err s = .None
@@ -37,17 +32,16 @@ structure ReadyAt (code : ByteArray) (s : ArmState) (pc : Address) : Prop where
   prog : s.program = program code
   room : aBase + code.size ≤ 2^64
 
-theorem ReadyAt.exec (h : ReadyAt code s pc) {i : ArmInst} (ok : loaded code pc i = true) :
+theorem ReadyAt.exec (h : ReadyAt code s pc) {i : ArmInst} (ok : indexed code pc i = true) :
     stepi s = exec_inst i s := by
-  obtain ⟨raw,lookup,dec⟩ := Option.bind_eq_some_iff.mp (of_decide_eq_true ok)
-  have mem := member lookup
-  simp only [Scalar.armImage,List.mem_map,List.mem_range,Prod.mk.injEq] at mem
-  obtain ⟨j,bound,rfl,rfl⟩ := mem
-  apply stepi_eq_of_fetch_inst_of_decode_raw_inst s _ _ _ h.ok h.pos _ dec
-  rw [relocate,← BitVec.ofNat_add]
-  exact fetch h.prog h.room j (by omega)
+  simp only [indexed,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨⟨al,room⟩,dec⟩ := ok
+  have word := fetch h.prog h.room (pc.toNat/4) (by omega)
+  rw [show 4 * (pc.toNat/4) = pc.toNat by omega,BitVec.ofNat_add,BitVec.ofNat_toNat,
+    BitVec.setWidth_eq] at word
+  exact stepi_eq_of_fetch_inst_of_decode_raw_inst s _ _ _ h.ok h.pos word dec
 
-/-- A register-only path preserves all the platform and callee saves,
+/-- A path without stores preserves all the platform and callee saves,
 including the link register. The path is composable even before choosing
 an enclosing call's stack top. -/
 structure Segment (s t : ArmState) : Prop where
@@ -113,7 +107,7 @@ private theorem checked {α : Type} {pred : Prop} [Decidable pred] {x y : α}
 
 theorem step_sound {a b : Cursor} {c : Guard} {i : Ins} {ρ : Values}
     (h : ReadyAt code s a.addr) (hc : Enabled ρ c) (hg : Cfg.Holds ρ a.bank (file s))
-    (ok : step code c a i = some b) :
+    (ok : Cfg.A.stepWith indexed code c a i = some b) :
     Segment s (stepi s) ∧ ReadyAt code (stepi s) b.addr ∧ Cfg.Holds ρ b.bank (file (stepi s)) := by
   cases i with
   | set d i =>
@@ -132,6 +126,18 @@ theorem step_sound {a b : Cursor} {c : Guard} {i : Ins} {ρ : Values}
       exact Data.sound hg he
     · intro j ne
       simp only [file,Cfg.A.get,regs,same,ne,↓reduceIte]
+  | incoming => contradiction
+  | movk d hw k =>
+    obtain ⟨bs,rfl⟩ := checked ok
+    have inst := h.exec bs
+    rw [inst]
+    obtain ⟨err,pos,prog,mem,vec,regs⟩ := patch_run s d hw k
+    have out := err.trans h.ok
+    refine ⟨one inst out mem ?_ vec,⟨out,?_,prog.trans h.prog,h.room⟩,patch_sound hg regs⟩
+    · intro j hj
+      have ne : j ≠ name d := by intro e; rw [e,index] at hj; omega
+      rw [G,regs,ite_eq_right ne]
+    · rw [pos,h.pos,relocate,BitVec.add_assoc]; rfl
   | go off =>
     obtain ⟨bs,rfl⟩ := checked ok
     have eq : stepi s = write_pc (relocate (a.addr + (off ++ 0#2).signExtend 64)) s := by
@@ -150,8 +156,7 @@ theorem step_sound {a b : Cursor} {c : Guard} {i : Ins} {ρ : Values}
     obtain ⟨path,next,eq⟩ := set_pc h eq
     exact ⟨path,next,eq.symm ▸ hg⟩
 
-
-private theorem finish_step (h : ReadyAt code s pc) (ok : loaded code pc ret = true) :
+private theorem finish_step (h : ReadyAt code s pc) (ok : indexed code pc ret = true) :
     Segment s (stepi s) ∧ read_pc (stepi s) = G (stepi s) 30 ∧
       G (stepi s) 0 = (file s 0).toBitVec := by
   have eq := h.exec ok
@@ -164,8 +169,10 @@ private theorem finish_step (h : ReadyAt code s pc) (ok : loaded code pc ret = t
 /-- Certificate PCs count bytes from the start of the *entire* code
 image, so the selected entry need not be the first function. -/
 def arch (entry : Nat) : ISA Ins :=
-  { Cfg.A.isa with base := BitVec.ofNat 64 entry
-                   args := inputs [(1,0),(2,1),(3,2),(4,3),(5,4),(6,5),(7,6)] }
+  { base := BitVec.ofNat 64 entry
+    step := Cfg.A.stepWith indexed
+    ret := fun code pc => indexed code pc Cfg.A.ret
+    args := inputs [(1,0),(2,1),(3,2),(4,3),(5,4),(6,5),(7,6)] }
 
 private theorem start (L : Layout) (p : L.Placed) (args : List UInt64) :
     ReadyAt L.code {L with args}.state (arch L.entry).base ∧
@@ -195,8 +202,124 @@ def machine (L : Layout) (p : L.Placed) :
   advance := fun h hc hg ok => ⟨_,step_sound h hc hg ok⟩
   finish := fun h ok => ⟨_,finish_step h ok⟩
 
+private def loadInst (d : ZellicX86.Reg) (slot : BitVec 12) : ArmInst :=
+  .LDST (.Reg_unsigned_imm {size := 3,V := 0,opc := 1,imm12 := slot,Rn := 31,Rt := name d})
+
+private structure Incoming (args : AbiWords) (s : ArmState) : Prop where
+  align : (G s 31).toNat % 16 = 0
+  word : ∀ j, 7+j < args.length →
+    s.mem.read_bytes 8 (G s 31 + BitVec.ofNat 64 (8*j)) = (args[7+j]?.getD 0).toBitVec
+
+private theorem Incoming.start {origin img code entry args vs}
+    (h : AEntry origin img code entry args vs s) : Incoming args s := by
+  obtain ⟨_,_,_,_,_,_,al,load⟩ := h
+  simp only [read_gpr,BitVec.setWidth_eq] at al load
+  refine ⟨al,fun j hj => ?_⟩
+  have a := load _ _ (List.getElem?_eq_getElem hj)
+  rw [ite_eq_right (by omega),Nat.add_sub_cancel_left] at a
+  rw [List.getElem?_eq_getElem hj,Option.getD_some]
+  exact a
+
+private theorem Incoming.keep {args} (h : Incoming args s) (p : Segment s t) : Incoming args t := by
+  constructor
+  · rw [p.gpr _ (by decide)]; exact h.align
+  · intro j hj
+    rw [p.gpr _ (by decide),p.mem]; exact h.word j hj
+
+private theorem load (h : ReadyAt code s pc) {args} (inc : Incoming args s)
+    (d : ZellicX86.Reg) (slot : BitVec 12)
+    (bs : indexed code pc (loadInst d slot) = true) (live : 7 + slot.toNat < args.length) :
+    Segment s (stepi s) ∧ ReadyAt code (stepi s) (pc+4) ∧
+    ∀ r, file (stepi s) r = if r = d then args[7+slot.toNat]?.getD 0 else file s r := by
+  have inst := h.exec bs
+  have al : CheckSPAlignment s := aligned (G s 31).isLt inc.align (by simp)
+  have scale : slot.setWidth 64 <<< 3 = BitVec.ofNat 64 (8*slot.toNat) := by
+    apply BitVec.eq_of_toNat_eq
+    have := slot.isLt
+    simp only [BitVec.toNat_shiftLeft,BitVec.toNat_ofNat,BitVec.toNat_setWidth,Nat.shiftLeft_eq]
+    omega
+  have err := h.ok
+  have pos := h.pos
+  unfold read_err at err
+  unfold read_pc at pos
+  rw [inst]
+  have regs : ∀ j, G (exec_inst (loadInst d slot) s) j =
+      if j = name d then (args[7+slot.toNat]?.getD 0).toBitVec else G s j := by
+    intro j
+    rw [← inc.word slot.toNat live]
+    simp [G,loadInst,exec_inst,state_simp_rules,minimal_theory,bitvec_rules,name_ne,al,
+      Memory.State.read_mem_bytes_eq_mem_read_bytes,scale]
+    split
+    · subst j; exact r_of_w_same
+    · exact r_of_w_different (by simp [*])
+  have saved (j : BitVec 5) (hj : 18 ≤ j.toNat) :
+      G (exec_inst (loadInst d slot) s) j = G s j := by
+    have ne : j ≠ name d := by intro e; rw [e,index] at hj; omega
+    rw [regs,ite_eq_right ne]
+  refine ⟨one inst ?_ ?_ saved ?_,⟨?_,?_,?_,h.room⟩,?_⟩
+  case refine_7 =>
+    intro j
+    change UInt64.ofBitVec (G _ (name j)) = _
+    simp only [regs,same]
+    split <;> rfl
+  all_goals simp [loadInst,exec_inst,state_simp_rules,minimal_theory,bitvec_rules,
+    name_ne,al,err,pos,relocate,BitVec.add_assoc,h.prog]
+
+private def input (args : AbiWords) : Values := fun r => args[r.toNat]?.getD 0
+
+private def setupStep (code : ByteArray) (arity : Nat) (a : Cursor) : Ins → Option Cursor
+  | .incoming d slot =>
+    let k := 7 + slot.toNat
+    if indexed code a.addr (loadInst d slot) && k < arity then
+      some ⟨a.addr + 4, writes a.bank d (some (.var k.toUInt16))⟩
+    else none
+  | i => Cfg.A.stepWith indexed code none a i
+
+private theorem setupStep_sound {args} {a b : Cursor} {i : Ins}
+    (h : ReadyAt code s a.addr) (inc : Incoming args s) (hg : Cfg.Holds (input args) a.bank (file s))
+    (ok : setupStep code args.length a i = some b) :
+    Segment s (stepi s) ∧ ReadyAt code (stepi s) b.addr ∧ Cfg.Holds (input args) b.bank (file (stepi s)) := by
+  cases i with
+  | incoming d slot =>
+    obtain ⟨guard,rfl⟩ := checked ok
+    obtain ⟨idx,lt⟩ := Bool.and_eq_true_iff.mp guard
+    obtain ⟨seg,next,regs⟩ := load h inc d slot idx (of_decide_eq_true lt)
+    refine ⟨seg,next,hg.write ?_ ?_⟩
+    · intro e he
+      cases he
+      have eq : (7+slot.toNat).toUInt16.toNat = 7+slot.toNat := by
+        have := slot.isLt
+        rw [Nat.toUInt16_eq,UInt16.toNat_ofNat',Nat.mod_eq_of_lt (by omega)]
+      rw [regs,ite_eq_left rfl,Term.val,input,eq]
+    · intro j ne
+      rw [regs,ite_eq_right ne]
+  | _ =>
+    dsimp only [setupStep] at ok
+    exact step_sound (c := none) h (by trivial) hg ok
+
+private def setup (code : ByteArray) (arity : Nat) : Cursor → List Ins → Option Cursor
+  | a, [] => some a
+  | a, i::is => (setupStep code arity a i).bind fun b => setup code arity b is
+
+private theorem setup_sound {args} {a b : Cursor} {is : List Ins}
+    (h : ReadyAt code s a.addr) (inc : Incoming args s) (hg : Cfg.Holds (input args) a.bank (file s))
+    (ok : setup code args.length a is = some b) :
+    ∃ t, Segment s t ∧ ReadyAt code t b.addr ∧ Cfg.Holds (input args) b.bank (file t) := by
+  induction is generalizing s a with
+  | nil => cases ok; exact ⟨_,.refl _,h,hg⟩
+  | cons i is ih =>
+    rw [setup,Option.bind_eq_some_iff] at ok
+    obtain ⟨mid,head,tail⟩ := ok
+    obtain ⟨seg,next,vals⟩ := setupStep_sound h inc hg head
+    obtain ⟨t,post,last,bank⟩ := ih next (inc.keep seg) vals tail
+    exact ⟨_,seg.trans post,last,bank⟩
+
+/-- Stack arguments can enter the bank only while registers still
+represent the call inputs. Later graph edges use the ordinary ISA. -/
 def accepts (entry : Nat) (code : ByteArray) (graph : Graph Ins) (m : SinterModule) :=
-  decide (entry < code.size) && supportedCfgFragmentWith 255 (arch entry) code graph m
+  let a := arch entry
+  decide (entry < code.size) && (setup code (Cfg.arity m) ⟨a.base,a.args⟩ graph.prologue).any
+    (supportedCfgFragmentAt 255 a code { graph with prologue := [] } m)
 
 theorem execution {L : Layout} {m : SinterModule} {graph : Graph Ins} {fuel out}
     (check : accepts L.entry L.code graph m = true) (p : L.Placed)
@@ -206,9 +329,14 @@ theorem execution {L : Layout} {m : SinterModule} {graph : Graph Ins} {fuel out}
   have size : L.entry < L.code.size := of_decide_eq_true lt
   have room : aBase + L.code.size ≤ 2^64 := p.2.2.code.1
   have entry := (L.loaded p iso (by omega)).2
-  obtain ⟨v,sn,t,rfl,path,pos,val⟩ := simulate_from_with (machine L p) (limit := 255)
-    (fun args _ => start L p args) ok ev
-  change Segment L.state t at path
+  rw [Cfg.arity_eq ev] at ok
+  obtain ⟨a,walk,body⟩ := (Option.any_eq_true _ _).mp ok
+  obtain ⟨ready,holds⟩ := start L p L.args
+  obtain ⟨mid,pre,here,vals⟩ := setup_sound (s := L.state)
+    (a := ⟨(arch L.entry).base,(arch L.entry).args⟩) ready (Incoming.start entry) holds walk
+  obtain ⟨v,sn,t,rfl,post,pos,val⟩ := simulate_at (machine L p) (limit := 255)
+    (g := {graph with prologue := []}) (entry := a) (initial := mid) body (fun _ => ⟨here,vals⟩) ev
+  have path : Segment L.state t := pre.trans post
   apply AExecutionFrom.of_path entry (path.path _ _ L.ok)
   have same (j : BitVec 5) (hj : 18 ≤ j.toNat) :
       read_gpr 64 j t = read_gpr 64 j L.state := by
