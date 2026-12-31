@@ -2648,18 +2648,29 @@ def arrayReplicateFunc : SinterFunc :=
     let entry ← reserveBlock [.i64,.i64]
     let loop ← reserveBlock [.i64]
     let fill ← reserveBlock []
+    let retain ← reserveBlock []
+    let write ← reserveBlock []
     let done ← reserveBlock []
     enterBlock entry
     let n := entry.params[0]!
     let v := entry.params[1]!
     let a ← callI64 ArrayLayout.alloc [n]
+    -- Immediate words skip the retain in countedBox. Check the
+    -- invariant once, retaining all possible boxed values as before.
+    let odd ← aluI .and64 v 1
+    let small ← cmp .ult v (← constI64 heapDataStart)
+    let immediate ← alu .or64 odd small
     endBr loop [← constI64 0]
     enterBlock loop
     obs 120
     let i := loop.params[0]!
     endBrCond (← cmp .ult i n) fill [] done []
     enterBlock fill
+    endBrCond immediate write [] retain []
+    enterBlock retain
     let _ ← callI64 procStickyDupIdx [v]
+    endBr write []
+    enterBlock write
     store64 0 (← alu .add64 a (← aluI .shl64 i 3)) v ArrayLayout.dataOff
     endBr loop [← aluI .add64 i 1]
     enterBlock done

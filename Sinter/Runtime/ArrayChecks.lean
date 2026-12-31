@@ -131,3 +131,60 @@ theorem tooth_array_tag_with_raw :
   by decide +kernel
 
 end Sinter.Runtime
+
+/-! Execute the linked replicate procedure via the normal ANF lowering.
+For a box the caller keeps one reference in addition to the n slots.
+Even an empty array must consume the reference passed to replicate. -/
+set_option autoImplicit false
+set_option Elab.async false
+set_option maxRecDepth 131072
+set_option maxHeartbeats 8000000
+namespace Sinter.Runtime.ReplicateTest
+open Sinter.Ir Sinter.Perceus
+
+private def driver (n : UInt64) (boxed : Bool) : AnfFunDecl :=
+  { name := "replicate_test", params := []
+    body := if boxed then
+      .letVal 0 (.ctorBox 17 [.scalar 23]) <|
+      .dup 0 <|
+      .letVal 1 (.arrayReplicate (.scalar n) (.var 0)) <|
+      .letVal 2 (.ctorBox 18 [.var 0, .var 1]) (.ret (.var 2))
+    else
+      .letVal 0 (.arrayReplicate (.scalar n) (.scalar 700)) (.ret (.var 0)) }
+
+private def linked (n : UInt64) (boxed : Bool) :=
+  lowerAnfToSinterModule ⟨[driver n boxed], 0⟩ runtimeFuncs
+
+private def verify (n : UInt64) (boxed : Bool) : Bool :=
+  match evalModulePredecoded 1800 (linked n boxed) [] (mkFreshHeapArenas 2048 64) with
+  | some (ret, heap :: _) =>
+    let read := fun (off : UInt64) =>
+      Slab.baReadU64LE ⟨⟨(heap.drop off.toNat).take 8⟩⟩ 0
+    let a := if boxed then read (ret + 16) else ret
+    let v := if boxed then read (ret + 8) else tagScalar 700
+    let rc := !boxed || (read v == packObjHdr (n+1).toUInt32 17 1 && read (v+8) == tagScalar 23)
+    rc && read (a+8) == n && read (a+16) == n &&
+      (List.range n.toNat).all fun i => read (a+24+i.toUInt64*8) == v
+  | _ => false
+
+theorem zero_immediate : verify 0 false = true := by
+  unfold verify
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
+
+theorem many_immediate : verify 8 false = true := by
+  unfold verify
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
+
+theorem zero_boxed : verify 0 true = true := by
+  unfold verify
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
+
+theorem many_boxed : verify 4 true = true := by
+  unfold verify
+  rw [eval_runtime _ _ (by witness_refl)]
+  decide +kernel
+
+end Sinter.Runtime.ReplicateTest
