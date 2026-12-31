@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.NatMethod
 import Sinter.Frontend.TypedCore
 import Sinter.Perceus.Anf
 import Sinter.Perceus.ScalarIter
@@ -1158,10 +1159,12 @@ private def simplifyBody (env : KEnv) : KExpr → KExpr
       match wordLiteral env a with
       | some x => .lit (.natVal x)
       | none => .app f a
-    | .app (.app (.app (.app (.app (.const n us) _) lhs) motive) minor) rhs, _ =>
+    | .app (.app (.app (.app (.app (.const n us) ty) lhs) motive) minor) rhs, _ =>
       if n == .mkStr2 "Eq" "rec" && us.length == 2 &&
           (lhs == rhs || constantMotive motive) && (env.findRec? n).any equalityRecursor then
         minor
+      else if let some fn := NatMethod.project? env n us ty lhs motive minor then
+        .app (.app fn rhs) a
       else .app f a
     | .app (.const n []) (.lit (.strVal x)), .lit (.strVal y) =>
       if n == .mkStr3 "String" "Internal" "append" && (env.findDecl? n).any (fun

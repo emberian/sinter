@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Frontend.NatMethod
 import Sinter.Builtins
 import Sinter.Frontend.BuiltinTable
 import Sinter.Frontend.ForeignAbi
@@ -4279,8 +4280,16 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       -- General application spine `head args` (including bare `.const nm us` when `args = []`!)
       let (head, args) := expr.getAppFnArgs
       match head with
-      | .const rawNm _ =>
+      | .const rawNm us =>
         let nm ← resolveCsimp rawNm
+        if let [a,b,c,dict,x,y] := args then
+          if NatMethod.sparse env nm a b c then
+            -- A supplied dictionary cannot fall back to the builtin
+            -- selected by its spelling if projection failed.
+            let some fn := NatMethod.project? env nm us a b c dict | throw (.unknownConstant nm)
+            if let .const target _ := fn then
+              return ← lowerConstApp fuel locals fvars (← resolveCsimp target) [x,y] k
+            return ← lowerExprCps fuel locals fvars (.app (.app fn x) y) k
         -- Preserve the saturated fold until range fusion has seen its
         -- producer. Respect any explicit replacement of the combinator.
         if rawNm == .mkStr2 "List" "foldl" && nm == .str rawNm "_unsafe_rec" then
