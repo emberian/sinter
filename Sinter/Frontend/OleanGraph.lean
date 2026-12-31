@@ -1541,6 +1541,7 @@ private structure ConeFile where
   order : Nat := 0
   dependencies : List KName := []
   content : UInt64 := 0
+  path : String := ""
 
 private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     (publicRules : Option (List KCsimpRule) := none) (logical := false) :
@@ -1570,7 +1571,7 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     edges := edges.insert n (rule.targetConst :: rule.proofThm :: (edges.lookup n).getD [])
   for (n, target) in impl do
     edges := edges.insert n (target :: (edges.lookup n).getD [])
-  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, [], 0⟩,
+  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, [], 0, ""⟩,
     ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length + tags.length, idx.imported⟩)
 
 def DecodedConstant.name : DecodedConstant → KName
@@ -1760,6 +1761,9 @@ structure DecodedCone where
   inputCount : Nat := 0
   views : Option (Thunk ConeViews) := none
   units : Option LibraryUnits := none
+  -- Retain only demanded names and one-based declaration ordinals.
+  -- An empty path denotes the corresponding explicit input by index.
+  locations : Array (String × List (KName × Nat)) := #[]
 
 private def selectedTheorems (selected : Array ConeFile) (initial : Names := .small []) : Names :=
   selected.foldl (init := initial) fun acc f =>
@@ -1786,6 +1790,7 @@ private def finishCone (seen : Names) (selected : Array ConeFile)
                      implementedBy := mods.flatMap (·.operational.implementedBy) }
     indexed := selected.foldl (fun i f => i + f.count) 0
     inputCount := selected.size
+    locations := selected.map fun f => (f.path, f.selected.map fun (i,d) => (d.name,i+1))
     decoded := selected.foldl (fun i f => i + f.selected.length) 0 }
 
 /-- Read names, pointers and attributes first. Only a demanded slot may
@@ -2017,6 +2022,7 @@ private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexe
   let fresh := finishCone imports.seen project imports.theorems
   let shared := imports.cone
   { indexed, units := shared.units, decoded := shared.decoded + fresh.decoded
+    locations := shared.locations ++ fresh.locations
     views := imports.views.map fun v => Thunk.mk fun _ => combineViews v.get (indexViews fresh)
     kenv := if imports.views.isSome then
       { decls := shared.kenv.decls ++ fresh.kenv.decls
@@ -2094,7 +2100,7 @@ private def openSource (src : Source) (explicit compileRules : Bool) (file : Nat
     if r.parts.isEmpty || explicit then pure none
     else do pure (some (← checked path ((exportedRules src).run {})).1)
   let ((f,next),cache) ← checked path ((indexModule r file idx visible logical).run initial)
-  return ({ f with cache },next,if r.parts.isEmpty then 0 else 2)
+  return ({ f with cache, path },next,if r.parts.isEmpty then 0 else 2)
 
 /-- Share a closure across distinct projects when the same library
     requests led to it. A new slot must neither shadow a loaded library

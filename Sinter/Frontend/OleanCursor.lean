@@ -953,9 +953,15 @@ proof of a reachable rewrite and passes it to the ordinary rule verifier. -/
       if let .thmInfo cv _ := dc then proven := proven.insert cv.name ()
   let mut count := 0
   let mut mods : List DecodedOleanModule := []
+  let mut locations := #[]
+  let mut base := 0
   for f in forest.files, s in selected do
     count := count + s.decls.size
-    let ds := (s.decls.toList.mergeSort fun a b => a.1 ≤ b.1).map Prod.snd
+    -- The directory concatenates files and reserves ID zero.
+    let sorted := s.decls.toList.mergeSort fun a b => a.1 ≤ b.1
+    locations := locations.push ("",sorted.map fun (id,d) => (DecodedConstant.name d,id-base))
+    base := base + f.names.count
+    let ds := sorted.map Prod.snd
     let m := finishModule f.v.pub f.isModule f.names.count ds f.externs []
       (f.overrides.filter fun e => q.seen.contains e.1)
     let tags := f.directives.filter fun t => q.seen.contains t.head
@@ -967,7 +973,7 @@ proof of a reachable rewrite and passes it to the ordinary rule verifier. -/
       q.seen.contains r.srcConst && (!f.isModule || proven.contains r.proofThm)
   return {
     kenv := {env with csimpRules := rules}, decoded := count,
-    indexed := forest.constDir.rows.size, inputCount := forest.files.size,
+    indexed := forest.constDir.rows.size, inputCount := forest.files.size, locations,
     operational := {fastPanic, erasedTheorems := ms.flatMap (·.operational.erasedTheorems)
                     bodies := ms.flatMap (·.operational.bodies)
                     implementedBy := ms.flatMap (·.operational.implementedBy)
