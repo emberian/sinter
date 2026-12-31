@@ -380,14 +380,6 @@ theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure
   obtain ⟨vs,ha,hv⟩ := hv
   split at hv <;> try contradiction
   · cases hv; exact clean_nat _
-  · simp only [RuntimeOp.evalExact, Bind.bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨_,_,_,_,hv⟩ := hv
-    cases hv; exact clean_nat _
-  · simp only [RuntimeOp.evalNatEq, Bind.bind, Option.bind_eq_some_iff] at hv
-    obtain ⟨_,_,_,_,hv⟩ := hv
-    cases hv; constructor
-  · obtain ⟨_,_,hv⟩ := Option.bind_eq_some_iff.mp hv
-    cases hv; constructor
   · simp only [Option.bind_eq_some_iff] at hv
     obtain ⟨_,_,_,_,hv⟩ := hv
     cases hv; exact clean_payload _

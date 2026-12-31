@@ -117,12 +117,12 @@ set_option autoImplicit false
 def more : AnfExp :=
   .letVal 4 (.applyN (.var 1) [.var 3])
     (.letVal 5 (.applyN (.var 4) [.var 2])
-      (.letVal 6 (.runtimeCall (.exactNat .sub) [.var 0,.scalar 1])
-        (.letVal 7 (.runtimeCall (.exactNat .add) [.var 3,.scalar 1])
+      (.letVal 6 (.runtimeCall (.numeric .sub) [.var 0,.scalar 1])
+        (.letVal 7 (.runtimeCall (.numeric .add) [.var 3,.scalar 1])
           (.jmp 0 [.var 6,.var 1,.var 5,.var 7]))))
 
 def header : AnfExp :=
-  .letVal 8 (.runtimeCall .natEq [.var 0,.scalar 0])
+  .letVal 8 (.runtimeCall (.numeric .eq) [.var 0,.scalar 0])
     (.ifScalar (.var 8) (.ret (.var 2)) more)
 
 def start (n f z i : AnfAtom) : AnfExp :=
@@ -146,17 +146,10 @@ theorem start_eq
 theorem done (i : Nat) :
     run d e (k+3) 0 f z i = some z := by rfl
 
-theorem arithmetic (op : NatArith) (a b : Nat) :
-    (RuntimeOp.exactNat op).evalPure (some [.nat a,.nat b]) =
-      some (.nat (op.compute a b)) := by
-  change RuntimeOp.evalExact op _ _ = _
-  simp [RuntimeOp.evalExact,PureVal.nat_roundtrip,NatArith.correct]
-
 theorem zero (n : Nat) :
-    RuntimeOp.natEq.evalPure (some [.nat n,.scalar 0]) =
-      some (.scalar (if n = 0 then 1 else 0)) := by
-  change RuntimeOp.evalNatEq (.nat n) (.nat 0) = _
-  simp [RuntimeOp.evalNatEq,PureVal.nat_roundtrip]
+    (RuntimeOp.numeric .eq).evalPure (some [.nat n,.scalar 0]) =
+      some (.scalar (if n = 0 then 1 else 0)) :=
+  RuntimeOp.numeric_eq n 0
 
 theorem step (hn : n ≠ 0) :
     run d e (k+7) n f z i =
@@ -165,7 +158,7 @@ theorem step (hn : n ≠ 0) :
           run d e k (n-1) f z' (i+1) := by
   let ρ := e.bindMany [0,1,2,3] [.nat n,f,z,.nat i]
   let js := [PureJp.mk 0 [0,1,2,3] e header]
-  have hz : evalPureRhs (k+6) d ρ (.runtimeCall .natEq [.var 0,.scalar 0]) = some (.scalar 0) :=
+  have hz : evalPureRhs (k+6) d ρ (.runtimeCall (.numeric .eq) [.var 0,.scalar 0]) = some (.scalar 0) :=
     (zero n).trans (by rw [ite_eq_right hn])
   unfold run
   rw [header,evalPureExp,hz]
@@ -186,11 +179,11 @@ theorem step (hn : n ≠ 0) :
     | none => rfl
     | some w =>
       let σ := (((ρ.bind 8 (.scalar 0)).bind 4 g).bind 5 w)
-      have hs : evalPureRhs (k+2) d σ (.runtimeCall (.exactNat .sub) [.var 0,.scalar 1]) =
-          some (.nat (n-1)) := arithmetic .sub n 1
+      have hs : evalPureRhs (k+2) d σ (.runtimeCall (.numeric .sub) [.var 0,.scalar 1]) =
+          some (.nat (n-1)) := RuntimeOp.numeric_arithmetic .sub n 1
       have ha : evalPureRhs (k+1) d (σ.bind 6 (.nat (n-1)))
-          (.runtimeCall (.exactNat .add) [.var 3,.scalar 1]) = some (.nat (i+1)) :=
-        arithmetic .add i 1
+          (.runtimeCall (.numeric .add) [.var 3,.scalar 1]) = some (.nat (i+1)) :=
+        RuntimeOp.numeric_arithmetic .add i 1
       dsimp only [Option.bind_some]
       rw [evalPureExp,hs]
       change evalPureExp (k+2) d (σ.bind 6 (.nat (n-1))) js _ = _

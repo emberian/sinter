@@ -303,31 +303,24 @@ With no declared shape the same two bodies release it. -/
     · exact .inl (.ret _)
     · exact .inl (.call (.ret _))
 
-/-- The two spellings lower to the same numeric operation. The pure
-interpreter accepts both, while the RC interpreter handles only the
-numeric spelling. Both pass the corrected scalar domain. -/
-def low (op : RuntimeOp) : AnfModule :=
-  ⟨[{name := "low",params := [],body := .letVal 0 (.runtimeCall op [.scalar 7]) (.ret (.var 0))}],0⟩
+/-- A scalar observation consumes the owned operand. The low word of
+a multi-limb natural need not identify the input. -/
+def low : AnfModule :=
+  ⟨[{name := "low",params := [],body := .letVal 0 (.runtimeCall (.numeric .low) [.scalar 7]) (.ret (.var 0))}],0⟩
 
 #tooth tooth_low :
-    PureWf (low .natLow) ∧ evalPureModule 4 (low .natLow) [] = some (.scalar 7) ∧
-    evalRcModule 8 (perceusCompileModule (low .natLow)) [] = .error .typeMismatch ∧
-    PureWf (low (.numeric .low)) ∧ evalPureModule 4 (low (.numeric .low)) [] = some (.scalar 7) ∧
-    ∃ r h, Owned (perceusCompileModule (low (.numeric .low))) [] (.scalar 7) r h := by
-  refine ⟨⟨single_scope (by fresh_names) rfl,rfl⟩,rfl,rfl,
-    ⟨single_scope (by fresh_names) rfl,rfl⟩,rfl,?_⟩
-  apply Ownership.insert_scalar (p := low (.numeric .low)) (k := 4)
-  · exact ⟨single_scope (by fresh_names) rfl,rfl⟩
-  · intro d hd
+    PureWf low ∧ evalPureModule 4 low [] = some (.scalar 7) ∧
+    evalRcModule 8 (perceusCompileModule low) [] = .ok (.scalar 7,{}) ∧
+    (∃ r h, Owned (perceusCompileModule low) [] (.scalar 7) r h) ∧
+    (RuntimeOp.numeric .low).evalPure (some [.nat (2^128+7)]) = some (.scalar 7) ∧
+    (RuntimeOp.numeric .eq).evalPure (some [.nat (2^128+7),.nat 7]) = some (.scalar 0) := by
+  have wf : PureWf low := ⟨single_scope (by fresh_names) rfl,rfl⟩
+  refine ⟨wf,rfl,rfl,?_,RuntimeOp.numeric_low (2^128+7),?_⟩
+  · refine Ownership.insert_scalar (k := 4) wf ?_ rfl
+    intro d hd
     obtain rfl := List.mem_singleton.mp hd
     exact .inl (.bind (.numeric _ _) (.ret _))
-  · rfl
-
-theorem low_obstruction : ¬ PerceusRcHeapSound := by
-  intro sound
-  obtain ⟨wf,ev,fault,_⟩ := tooth_low
-  obtain ⟨_,_,own⟩ := sound.insert wf.1 (ScalarABI.resultSources wf.2) ev
-  exact no_fault own (by decide) fault
+  · rw [RuntimeOp.numeric_eq, if_neg (by decide)]
 
 def emptyArray (r : AnfRhs) : AnfModule :=
   ⟨[{name := "empty",params := [],body := .letVal 0 r (.ret (.var 0))}],0⟩

@@ -208,9 +208,9 @@ def emit (Γ : Mask) (k : Nat) : Term → Table
   | .var i => [worker k Γ (.ret (slot Γ i))]
   | .word n => [worker k Γ (.ret (.scalar n))]
   | .nat n => [worker k Γ (finish (.runtimeCall (.natLiteral n) []))]
-  | .natPrim op => [worker k Γ (finish (.runtimeCall (.exactNat op) [slot Γ 1,slot Γ 0]))]
-  | .natBeq => [worker k Γ (finish (.runtimeCall .natEq [slot Γ 1,slot Γ 0]))]
-  | .natLow => [worker k Γ (finish (.runtimeCall .natLow [slot Γ 0]))]
+  | .natPrim op => [worker k Γ (finish (.runtimeCall (.numeric op.numOp) [slot Γ 1,slot Γ 0]))]
+  | .natBeq => [worker k Γ (finish (.runtimeCall (.numeric .eq) [slot Γ 1,slot Γ 0]))]
+  | .natLow => [worker k Γ (finish (.runtimeCall (.numeric .low) [slot Γ 0]))]
   | .erased => [worker k Γ (.ret (.scalar erasedScalarWord))]
   | .delta b => worker k Γ (.tailCall (k+1) []) :: emit [] (k+1) b
   | .lam z b =>
@@ -224,9 +224,9 @@ def emit (Γ : Mask) (k : Nat) : Term → Table
     [worker k Γ (.letVal 3 (.runtimeCall (.natLiteral i) [])
       (NatIter.start (slot Γ 0) (slot Γ 1) (slot Γ 2) (.var 3))) 5]
   | .natCases =>
-    [worker k Γ (.letVal 1 (.runtimeCall .natEq [slot Γ 2,.scalar 0])
+    [worker k Γ (.letVal 1 (.runtimeCall (.numeric .eq) [slot Γ 2,.scalar 0])
       (.ifScalar (.var 1) (.ret (slot Γ 1))
-        (.letVal 0 (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1])
+        (.letVal 0 (.runtimeCall (.numeric .sub) [slot Γ 2,.scalar 1])
           (finish (.applyN (slot Γ 0) [.var 0])))))]
   | .prim op => [worker k Γ (arith op (slot Γ 1) (slot Γ 0))]
   | .pack tag _ fs => [worker k Γ (makeCtor tag (fs.map (slot Γ)))]
@@ -784,7 +784,7 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases rx; cases ry
       refine ⟨_,.nat _,fr.enter loc (finish_eval ?_)⟩
       rw [evalPureRhs,evalPureAtoms,ex,evalPureAtoms,ey,evalPureAtoms]
-      exact NatIter.arithmetic _ _ _
+      exact RuntimeOp.numeric_arithmetic op _ _
     | natBeq =>
       rw [emit] at loc
       rw [reduce] at ev
@@ -798,8 +798,7 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       obtain ⟨_,ry,ey⟩ := read.2 _ _ hy
       cases rx; cases ry
       refine ⟨_,.enum _ _,fr.enter loc (finish_eval ?_)⟩
-      simp [evalPureRhs, evalPureAtoms, ex, ey, RuntimeOp.evalPure, RuntimeOp.evalNatEq,
-        PureVal.nat_roundtrip]
+      simp [evalPureRhs, evalPureAtoms, ex, ey, RuntimeOp.numeric_eq]
       split <;> rfl
     | natLow =>
       rw [emit] at loc
@@ -810,7 +809,7 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       obtain ⟨_,rx,ex⟩ := read.2 _ _ hx
       cases rx
       refine ⟨_,.scalar _,fr.enter loc (finish_eval ?_)⟩
-      simp [evalPureRhs,evalPureAtoms,ex,RuntimeOp.evalPure,PureVal.nat_roundtrip]
+      simp [evalPureRhs,evalPureAtoms,ex,RuntimeOp.numeric_low]
     | erased =>
       cases ev
       rw [emit] at loc
@@ -865,7 +864,7 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
       cases ru
       obtain ⟨pz, rz, ez⟩ := read.2 _ _ hz
       obtain ⟨ps, rs, es⟩ := read.2 _ _ hs
-      have htest : evalPureRhs (m+5) ds (locals Γ vs) (.runtimeCall .natEq [slot Γ 2,.scalar 0]) =
+      have htest : evalPureRhs (m+5) ds (locals Γ vs) (.runtimeCall (.numeric .eq) [slot Γ 2,.scalar 0]) =
           some (.scalar (if u = 0 then 1 else 0)) := by
         rw [evalPureRhs,evalPureAtoms,eu]
         exact NatIter.zero u
@@ -894,13 +893,13 @@ theorem simulate {fuel n : Nat} {t : Term} (ev : reduce fuel ρ t = some v)
           rw [evalPureExp, htest]
           let e := (locals Γ vs).bind 1 (.scalar 0)
           change evalPureExp (m + 4) ds e []
-            (.letVal 0 (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1])
+            (.letVal 0 (.runtimeCall (.numeric .sub) [slot Γ 2,.scalar 1])
               (finish (.applyN (slot Γ 0) [.var 0]))) = some p
-          have hsub : evalPureRhs (m+3) ds e (.runtimeCall (.exactNat .sub) [slot Γ 2,.scalar 1]) =
+          have hsub : evalPureRhs (m+3) ds e (.runtimeCall (.numeric .sub) [slot Γ 2,.scalar 1]) =
               some (.nat (u-1)) := by
             rw [evalPureRhs,evalPureAtoms,show evalPureAtom e (slot Γ 2) = _ from
               (slot_bind (by decide : 1 < 4) _).trans eu]
-            exact NatIter.arithmetic .sub u 1
+            exact RuntimeOp.numeric_arithmetic .sub u 1
           rw [evalPureExp,hsub]
           apply finish_eval
           have hes : evalPureAtom (e.bind 0 (.nat (u-1))) (slot Γ 0) =

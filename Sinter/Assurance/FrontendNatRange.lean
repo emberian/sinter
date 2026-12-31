@@ -63,6 +63,51 @@ theorem arithmetic_rc (op : NatArith) (a b : Nat) :
   exact RcSound.sound (pureMod := output (arithEnv op))
     (rcMod := perceusCompileModule (output (arithEnv op))) checked (arithmetic_run op a b 0)
 
+/-- Low word and equality are scalar observations even when their inputs
+have multiple limbs. Use the actual entry signatures to exercise erasure,
+specialization and RC insertion together. -/
+def lowEnv : KEnv :=
+  {decls := [.defn root [] (piE nat (constE (.mkSimple "UInt64")))
+    (lam nat (call (.mkStr2 "UInt64" "ofNat") [] [.bvar 0])) none]}
+
+def eqEnv : KEnv :=
+  {decls := [.defn root [] (piE nat (piE nat (constE (.mkSimple "Bool"))))
+    (lam nat (lam nat (op2 "Nat" "beq" (.bvar 1) (.bvar 0)))) none]}
+
+def ScalarObservation (env : KEnv) (xs : List PureVal) (word : UInt64) : Prop :=
+  let p := output env
+  evalPureModule 3 p xs = some (.scalar word) ∧
+  ∃ h bound, (∀ k ≥ bound, RcSound.evalRcModule k (perceusCompileModule p) xs =
+    .ok (.scalar word,h)) ∧ RcSound.Exact h (.scalar word) ∧ ∀ i, h.getCell i = .free
+
+private theorem observe {env : KEnv} {xs : List PureVal} {word : UInt64}
+    (check : RcSound.accepted (output env) = true)
+    (run : evalPureModule 3 (output env) xs = some (.scalar word)) :
+    ScalarObservation env xs word := by
+  obtain ⟨h,k,ev,live,_,freed⟩ := RcSound.scalar check run
+  exact ⟨run,h,k,ev,live,freed⟩
+
+theorem observe_low (a : Nat) :
+    ScalarObservation lowEnv [.nat a] a.toUInt64 := by
+  apply observe (by witness_refl)
+  have code : evalPureModule 3 (output lowEnv) [.nat a] =
+      match (RuntimeOp.numeric .low).evalPure (some [.nat a]) with
+      | none => none
+      | some v => evalPureExp 2 (output lowEnv).funcs [(2,v),(0,.nat a)] []
+          (.letVal 4 (.prim .add (.var 2) (.scalar 0)) (.ret (.var 4))) := by witness_refl
+  rw [code, RuntimeOp.numeric_low]
+  change some (PureVal.scalar (a.toUInt64 + 0)) = _
+  rw [UInt64.add_zero]
+
+theorem observe_eq (a b : Nat) :
+    ScalarObservation eqEnv [.nat a,.nat b] (if a = b then 1 else 0) := by
+  apply observe (by witness_refl)
+  have code : evalPureModule 3 (output eqEnv) [.nat a,.nat b] =
+      match (RuntimeOp.numeric .eq).evalPure (some [.nat a,.nat b]) with
+      | none => none
+      | some v => some v := by witness_refl
+  rw [code, RuntimeOp.numeric_eq]
+
 theorem add_run (a b k : Nat) :
     evalPureModule (k+2) (output addEnv) [.nat a,.nat b] = some (.nat (a+b)) :=
   arithmetic_run .add a b k

@@ -193,9 +193,9 @@ def runtimeShape (n : Nat) : RuntimeOp → Bool
   | .process _ => n ≤ 2
   | .literal _ => n == 0
   | .natLiteral _ => true
-  | .atomicLoadU64 | .atomicFenceSeqCst | .natLow | .objectTag | .arrayPop
+  | .atomicLoadU64 | .atomicFenceSeqCst | .objectTag | .arrayPop
   | .ref .new | .ref .get | .ref .take | .promoteShared | .recvLinear => n == 1
-  | .atomicStoreU64 | .atomicFetchAddU64 | .atomicFetchOrU64 | .exactNat _ | .natEq | .ref _ => n == 2
+  | .atomicStoreU64 | .atomicFetchAddU64 | .atomicFetchOrU64 | .ref _ => n == 2
   | .atomicCasU64 | .sendLinear => n == 3
   | .perform => n == 4
   | .flat k op => 1 ≤ k && k ≤ 8 && match op with

@@ -37,17 +37,13 @@ private theorem signed_word (i : Int) (h : Fits i) :
   unfold Fits at h
   exact Int64.toInt_ofInt_of_le (by omega) (by omega)
 
-/-- Both natural arithmetic paths support arbitrary magnitudes.
+/-- Natural arithmetic supports arbitrary magnitudes.
 Signed arithmetic retains its immediate range premises. -/
 inductive Binary : KName → RuntimeOp → BoundaryValue → BoundaryValue → BoundaryValue → Prop where
   | add (a b : Nat) :
       Binary (.mkStr2 "Nat" "add") (.numeric .add) (.nat a) (.nat b) (.nat (a+b))
   | mul (a b : Nat) :
       Binary (.mkStr2 "Nat" "mul") (.numeric .mul) (.nat a) (.nat b) (.nat (a*b))
-  | exactAdd (a b : Nat) :
-      Binary (.mkStr2 "Nat" "add") (.exactNat .add) (.nat a) (.nat b) (.nat (a+b))
-  | exactMul (a b : Nat) :
-      Binary (.mkStr2 "Nat" "mul") (.exactNat .mul) (.nat a) (.nat b) (.nat (a*b))
   | signed (a b : Int) (ha : Fits a) (hb : Fits b) (small : Fits (a+b)) :
       Binary (.mkStr2 "Int" "add") (.numeric .iadd) (.int a) (.int b) (.int (a+b))
 
@@ -60,12 +56,6 @@ theorem Binary.eval {n : KName} {op : RuntimeOp} {p q : PureVal}
     (rule : Binary n op x y v) (left : Represents ds x p) (right : Represents ds y q) :
     ∃ w, Represents ds v w ∧ op.evalPure (some [p,q]) = some w := by
   cases rule with
-  | exactAdd a b =>
-    rw [nat_unique left,nat_unique right]
-    exact ⟨_,nat_rep ds _,NatIter.arithmetic .add a b⟩
-  | exactMul a b =>
-    rw [nat_unique left,nat_unique right]
-    exact ⟨_,nat_rep ds _,NatIter.arithmetic .mul a b⟩
   | add a b =>
     rw [nat_unique left,nat_unique right]
     exact ⟨_,nat_rep ds _,RuntimeOp.numeric_arithmetic .add a b⟩
@@ -147,8 +137,6 @@ theorem Emits.source (h : Emits E m Γ c e v f a Δ) : MathEval E (c.map Prod.sn
   | call decl _ _ _ _ _ ih => exact .delta decl ih
   | binary _ _ rule _ h₁ h₂ =>
     cases rule
-    · exact .add h₁ h₂
-    · exact .mul h₁ h₂
     · exact .add h₁ h₂
     · exact .mul h₁ h₂
     · exact .signed h₁ h₂ (by assumption) (by assumption) (by assumption)

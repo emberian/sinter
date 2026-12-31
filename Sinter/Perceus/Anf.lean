@@ -305,8 +305,6 @@ inductive RuntimeOp where
   | atomicLoadU64 | atomicStoreU64 | atomicCasU64 | atomicFetchAddU64 | atomicFetchOrU64 | atomicFenceSeqCst
   | numeric (op : NumOp)
   | natLiteral (n : Nat)
-  | exactNat (op : NatArith)
-  | natLow | natEq
   | ref (op : RefOp)
   | process (op : ProcessOp)
   | scalarFp (op : ScalarFp)
@@ -597,15 +595,11 @@ def NumOp.evalPayload (op : NumOp) (xs : List NatPayload) : Option NatPayload :=
   | .add, [a,b] => return .encode (a.decode + b.decode)
   | .sub, [a,b] => return .encode (a.decode - b.decode)
   | .mul, [a,b] => return .encode (a.decode * b.decode)
+  | .eq, [a,b] => return .small (if a.decode = b.decode then 1 else 0)
+  | .low, [a] => return .small a.decode.toUInt64
   | _, _ =>
     let ws ← xs.mapM fun | .small w => some w | _ => none
     return .small (← op.evalSmall ws)
-
-def RuntimeOp.evalExact (op : NatArith) (x y : PureVal) : Option PureVal := do
-  return .nat (Runtime.BigNat.toNat (op.limbs (← x.nat?) (← y.nat?)))
-
-def RuntimeOp.evalNatEq (x y : PureVal) : Option PureVal := do
-  return .scalar (if (← x.nat?) = (← y.nat?) then 1 else 0)
 
 private def ScalarFp.eval (fp : ScalarFp) (ws : List UInt64) : Option UInt64 := do
   guard (ws.length == fp.arity)
@@ -648,9 +642,6 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
   let vs ← args
   match op, vs with
   | .natLiteral n, [] => some (.nat n)
-  | .exactNat op, [x,y] => evalExact op x y
-  | .natEq, [x,y] => evalNatEq x y
-  | .natLow, [x] => return .scalar (← x.nat?).toUInt64
   | .numeric num, xs =>
     let inputs ← xs.mapM PureVal.payload?
     return .ofPayload (← num.evalPayload inputs)
@@ -667,6 +658,17 @@ theorem RuntimeOp.numeric_arithmetic (op : NatArith) (a b : Nat) :
     (numeric op.numOp).evalPure (some [.nat a,.nat b]) = some (.nat (op.compute a b)) := by
   cases op <;> simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NatArith.numOp,
     NumOp.evalPayload,NatPayload.roundtrip,NatArith.compute]
+
+theorem RuntimeOp.numeric_eq (a b : Nat) :
+    (numeric .eq).evalPure (some [.nat a,.nat b]) =
+      some (.scalar (if a = b then 1 else 0)) := by
+  simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NumOp.evalPayload,
+    NatPayload.roundtrip] <;> rfl
+
+theorem RuntimeOp.numeric_low (a : Nat) :
+    (numeric .low).evalPure (some [.nat a]) = some (.scalar a.toUInt64) := by
+  simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NumOp.evalPayload,
+    NatPayload.roundtrip] <;> rfl
 
 /-- Lexical join-point closure in the pure evaluator. -/
 structure PureJp where
@@ -1999,7 +2001,6 @@ def liveWithJps (jps : JoinEnv) (live : LiveInfo) (v : AnfVar) : Bool :=
 /-- Both tagged scalars and raw machine words are RC-free. Only the
     wide layout controls ABI conversions. Never infer tagging from this. -/
 private def rcFreeRhs (decls : DeclLookup) (vars : VarBits) : AnfRhs → Bool
-  | .runtimeCall .natLow _ | .runtimeCall .natEq _ => true
   | .runtimeCall (.numeric op) _ => op.rcFree
   | .runtimeCall .objectTag _ => true
   | .runtimeCall (.flat _ (.read ..)) _ => true
@@ -4254,9 +4255,6 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
     modify fun s => { s with liveTok := t }
     return out
   | _ => pure ()
-  if let .exactNat num := op then return ← emitNumeric num.numOp args
-  if op == .natLow then return ← emitNumeric .low args
-  if op == .natEq then return ← emitNumeric .eq args
   if let .scalarFp fp := op then return ← emitScalarFp fp args rawResult
   if let .numeric num := op then return ← emitNumeric num args
   if let .natLiteral n := op then return ← emitLiteral n
