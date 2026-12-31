@@ -96,7 +96,7 @@ private theorem conflict_mem {p : Pool} {ps : Phases} {row : List VReg} {r s : V
   suffices aux : ∀ seen, distinctBits p.prefs row seen ≠ true by
     obtain ⟨xs,mem,a,b⟩ := peers_mem same 5 hr hs
     refine ⟨xs,List.mem_flatMap.mpr ⟨row,hp,?_⟩,a,b⟩
-    simp only [if_neg (aux 0),mem]
+    simp only [ite_eq_right (aux 0),mem]
   clear hp
   induction row with
   | nil => contradiction
