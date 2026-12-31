@@ -1022,13 +1022,19 @@ private def compileIndexed (env : KEnv) (entrySpecs : List (String × KName)) (r
     return .error 1
   | .ok (view, opIndex, rules) =>
     let ready ← phaseTime opts "index" start
+    let erasure := lowerSchedule (opts.rowJobs env.decls.length)
     match he : eraseRecording plan.begin view entrySpecs fuel (rt.size > Sinter.Perceus.runtimeTransferIdx.toNat)
-        partialOK opIndex rules process discover with
+        partialOK opIndex rules process discover erasure.val with
     | .error err =>
       IO.eprintln s!"sinterc: compilation failed: {describeFailure err}"
       return .error 1
     | .ok (anf, names, used, record) =>
       if names.isEmpty then return .error (← emitEmpty opts)
+      have he : eraseRecording plan.begin view entrySpecs fuel
+          (rt.size > Sinter.Perceus.runtimeTransferIdx.toNat) partialOK opIndex rules process discover =
+          .ok (anf,names,used,record) := by simpa only [erasure.property] using he
+      if opts.profile then
+        IO.eprintln s!"ERASURE prepared={record.prepared} independent={record.independent}"
       let erased ← phaseTime opts "LeanExpr->ANF" ready
       let result ← optimizeNative opts anf names
       let optimized := result.val

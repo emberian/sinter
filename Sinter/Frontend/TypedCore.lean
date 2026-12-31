@@ -421,7 +421,7 @@ structure Binding where
   deriving Inhabited, Repr
 
 def bindVar (env : CompileEnv) (v : AnfVar) (ty : KExpr) : Binding :=
-  ⟨v, ty, inferRepTy env ty⟩
+  ⟨v, ty, storageRep env ty⟩
 
 /-- Storage is fixed by the original declaration, even when substitution
 exposes a raw type at the use site. -/
@@ -432,10 +432,10 @@ structure Slot where
   deriving Inhabited, Repr
 
 def slot (env : CompileEnv) (decl actual : KExpr) : Slot :=
-  ⟨inferRepTy env decl, actual, inferRepTy env actual⟩
+  ⟨storageRep env decl, actual, storageRep env actual⟩
 
 def scanned (env : CompileEnv) (ty : KExpr) : Slot :=
-  ⟨.anyBoxed, ty, inferRepTy env ty⟩
+  ⟨.anyBoxed, ty, storageRep env ty⟩
 
 /-- Instantiate both telescopes in lockstep. Substituting only into the
 second one keeps a generic ABI stable across all its instantiations. -/
@@ -547,7 +547,7 @@ def ctorRawMask (env : CompileEnv) (cv : KCtorVal) : List Bool :=
   let ts := fieldTypes cv
   ts.map (rawFieldType env) ++ List.replicate (cv.numFields - ts.length) false
 
-def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool := (inferRepTy env ty).tagged
+def taggedScalarType (env : CompileEnv) (ty : KExpr) : Bool := (storageRep env ty).tagged
 
 end Sinter.Frontend
 
@@ -581,7 +581,7 @@ def FlatShape.lanes : FlatShape → List Bool
 def scalarInterface (env : CompileEnv) (ty : KExpr) : Bool :=
   (stripForalls ty :: binderTypes ty).all fun t =>
     let t := typeHead env 12 t
-    t == .const (.mkSimple "Nat") [] || (inferRepTy env t).raw
+    t == .const (.mkSimple "Nat") [] || (storageRep env t).raw
 
 /-- An exact natural may be a pointer. Only accept literal words whose
     canonical representation is immediate. -/
@@ -600,7 +600,7 @@ private def shape? (env : CompileEnv) : Nat → KExpr → Option FlatShape
   | fuel+1, t => do
     let ty := typeHead env 12 t
     let (.const name _, args) := ty.getAppFnArgs | none
-    let rep := inferRepTy env ty
+    let rep := storageRep env ty
     if rep.wide || (args.isEmpty && taggedPrimitives.contains name.toString) then
       return .leaf rep.wide
     let iv ← env.findIndType? name
