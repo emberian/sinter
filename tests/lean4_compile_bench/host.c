@@ -13,7 +13,7 @@ typedef word (*One)(Arena *, word);
 typedef word (*Two)(Arena *, word, word);
 typedef word (*Three)(Arena *, word, word, word);
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "line %d failed %s\n", __LINE__, #c); exit(1); } } while (0)
-static Arena arenas[2];
+static Arena arenas[5];
 static word *heap;
 static void *image;
 static word tag(word x) { return 2*x+1; }
@@ -43,36 +43,43 @@ static void test_primitives(void) {
     drain(a,UINT64_MAX);
     CHECK(((Two)sym("sub64"))(a,0,1) == UINT64_MAX);
     CHECK(((Two)sym("subSize"))(a,0,1) == UINT64_MAX);
-    CHECK(((Two)sym("sub32"))(a,tag(0),tag(1)) == tag(UINT32_MAX));
+    CHECK(((Two)sym("sub32"))(a,0,1) == UINT32_MAX);
     CHECK(((Two)sym("subNat"))(a,tag(0),tag(1)) == tag(0));
-    CHECK(((Two)sym("shift32"))(a,tag(3),tag(33)) == tag(6));
-    CHECK(((Two)sym("shr32"))(a,tag(0x80000000),tag(63)) == tag(1));
-    CHECK(((Two)sym("div32"))(a,tag(UINT32_MAX),tag(4)) == tag(UINT32_MAX/4));
-    CHECK(((Two)sym("mod32"))(a,tag(UINT32_MAX),tag(0)) == tag(UINT32_MAX));
-    CHECK(((Two)sym("le32"))(a,tag(UINT32_MAX),tag(UINT32_MAX)) == tag(1));
-    CHECK(((Two)sym("eq32"))(a,tag(42),tag(42)) == tag(1));
-    CHECK(((Two)sym("lt32"))(a,tag(UINT32_MAX),tag(0)) == tag(0));
+    CHECK(((Two)sym("shift32"))(a,3,33) == 6);
+    CHECK(((Two)sym("shr32"))(a,0x80000000,63) == 1);
+    CHECK(((Two)sym("div32"))(a,UINT32_MAX,4) == UINT32_MAX/4);
+    CHECK(((Two)sym("mod32"))(a,UINT32_MAX,0) == UINT32_MAX);
+    CHECK(((Two)sym("le32"))(a,UINT32_MAX,UINT32_MAX) == tag(1));
+    CHECK(((Two)sym("eq32"))(a,42,42) == tag(1));
+    CHECK(((Two)sym("lt32"))(a,UINT32_MAX,0) == tag(0));
     CHECK(((One)sym("round32"))(a,tag(0x100000002)) == tag(2));
     CHECK(((Two)sym("divSize"))(a,UINT64_MAX,2) == UINT64_MAX/2);
     CHECK(((Two)sym("modSize"))(a,UINT64_MAX,0) == UINT64_MAX);
     CHECK(((Two)sym("shrSize"))(a,UINT64_MAX,65) == UINT64_MAX/2);
     CHECK(((Two)sym("wideArray"))(a,UINT64_MAX,7) == (UINT64_MAX^7));
-    CHECK(((One)sym("signedArray"))(a,(word)INT64_MIN) == (word)INT64_MIN);
+    word large = ((One)sym("nat_alloc"))(a,1);
+    object(large)[0] = ((word)0xfff9 << 32) | 1;
+    object(large)[1] = 1;
+    object(large)[3] = (word)INT64_MIN;
+    word signed_value = ((One)sym("signedArray"))(a,large);
+    CHECK(object(signed_value)[0] >> 32 == 0xfff9 && object(signed_value)[1] == 1 &&
+          object(signed_value)[3] == (word)INT64_MIN);
+    release(signed_value);
     drain(a,UINT64_MAX);
-    CHECK(((One)sym("intCtor"))(a,tag(41)) == (word)-42);
+    CHECK(((One)sym("intCtor"))(a,tag(41)) == tag(-42));
     CHECK(((One)sym("implemented"))(a,tag(12)) == tag(14));
     CHECK(((One)sym("partialSum"))(a,tag(12)) == tag(78));
     for (int64_t x=-19; x<=19; x++) for (int64_t y=-5; y<=5; y++) {
-        CHECK(((Two)sym("intCalc"))(a,x,y) == (word)(x*y+x+y));
+        CHECK(((Two)sym("intCalc"))(a,tag(x),tag(y)) == tag(x*y+x+y));
         int64_t q = y ? x/y : 0, r = y ? x%y : x;
-        CHECK(((Two)sym("tdiv"))(a,x,y) == (word)q);
-        CHECK(((Two)sym("tmod"))(a,x,y) == (word)r);
+        CHECK(((Two)sym("tdiv"))(a,tag(x),tag(y)) == tag(q));
+        CHECK(((Two)sym("tmod"))(a,tag(x),tag(y)) == tag(r));
         if (y && r<0) { q += y<0 ? 1 : -1; r += y<0 ? -y : y; }
-        CHECK(((Two)sym("ediv"))(a,x,y) == (word)q);
-        CHECK(((Two)sym("emod"))(a,x,y) == (word)r);
-        CHECK(((Two)sym("intLt"))(a,x,y) == tag(x<y));
-        CHECK(((Two)sym("intLe"))(a,x,y) == tag(x<=y));
-        CHECK(((Two)sym("intEq"))(a,x,y) == tag(x==y));
+        CHECK(((Two)sym("ediv"))(a,tag(x),tag(y)) == tag(q));
+        CHECK(((Two)sym("emod"))(a,tag(x),tag(y)) == tag(r));
+        CHECK(((Two)sym("intLt"))(a,tag(x),tag(y)) == tag(x<y));
+        CHECK(((Two)sym("intLe"))(a,tag(x),tag(y)) == tag(x<=y));
+        CHECK(((Two)sym("intEq"))(a,tag(x),tag(y)) == tag(x==y));
     }
     One empty = sym("emptyArray");
     Two push = sym("pushArray"), repeat = sym("repeatArray");
@@ -154,8 +161,11 @@ static void test_primitives(void) {
         Two alloc = sym("mach_alloc_obj");
         word child = alloc(a,5,1);
         object(child)[1] = tag(42);
+        // Lease refill can drain queued drops. Allocate before enqueuing.
+        word parents[65];
+        for (word i=0; i<depth; ++i) parents[i] = alloc(a,5,1);
         for (word i=0; i<depth; ++i) {
-            word parent = alloc(a,5,1);
+            word parent = parents[i];
             object(parent)[1] = child;
             ++*object(child);
             CHECK(drop(a,parent) == 1);
@@ -192,8 +202,8 @@ int main(int argc, char **argv) {
     CHECK(argc >= 3);
     image = dlopen(argv[1], RTLD_NOW);
     if (!image) { fprintf(stderr,"%s\n",dlerror()); return 2; }
-    for (int i=0; i<2; i++) {
-        word bytes = 1ULL << (i ? 27 : 31);
+    for (int i=0; i<5; i++) {
+        word bytes = 1ULL << (i==0 ? 31 : i==1 ? 27 : i==2 ? 10 : 16);
         void *mem = calloc(1,bytes+64);
         CHECK(mem);
         arenas[i] = (Arena){(uintptr_t)mem,bytes-1,bytes,0};
@@ -224,24 +234,24 @@ int main(int argc, char **argv) {
             int64_t q = y ? x/y : 0;
             int64_t r = x - y*q;
             if (y && 2*llabs(r) >= llabs(y)) q += (x<0) == (y<0) ? 1 : -1;
-            CHECK(divide(a,x,y) == (word)q);
-            CHECK(mod(a,x,y) == (word)(x-y*q));
+            CHECK(divide(a,tag(x),tag(y)) == tag(q));
+            CHECK(mod(a,tag(x),tag(y)) == tag(x-y*q));
         }
     } else if (!strcmp(k,"binarytrees.st")) {
         One make = sym("make"), check = sym("check");
         Three sum = sym("sumT");
         if (n < 6) n = 6;
-        word t = make(a,tag(n+1));
-        printf("stretch tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n+1,scalar(check(a,t)));
+        word t = make(a,n+1);
+        printf("stretch tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n+1,check(a,t));
         release(t);
-        word keep = make(a,tag(n));
+        word keep = make(a,n);
         for (word d=4; d<=n; d+=2) {
             word count = 1ULL << (n-d+4);
-            word v = scalar(sum(a,tag(d),tag(count),tag(0)));
+            word v = sum(a,d,count,0);
             printf("%" PRIu64 "\t trees of depth %" PRIu64 "\t check: %" PRIu64 "\n",count,d,v);
             drain(a,UINT64_MAX);
         }
-        printf("long lived tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n,scalar(check(a,keep)));
+        printf("long lived tree of depth %" PRIu64 "\t check: %" PRIu64 "\n",n,check(a,keep));
         release(keep);
     } else if (!strcmp(k,"deriv")) {
         word e = ((One)sym("start"))(a,tag(0));
@@ -265,8 +275,8 @@ int main(int argc, char **argv) {
             // its header until recycled. Count distinct physical buffers.
             word array_tag = (object(xs)[0] >> 32) & 65535;
             for (word seg=32768; seg<heap[0]; seg+=32768) {
-                word shift = object(seg)[26], off = object(seg)[29];
-                CHECK(shift >= 4 && shift <= 12 && off >= 256 && off < 32768);
+                word shift = object(seg)[784/8], off = object(seg)[808/8];
+                CHECK(shift >= 4 && shift <= 12 && off >= 1024 && off < 32768);
                 word stride = 1ULL << shift;
                 for (word q=seg+off; q+stride<=seg+32768; q+=stride) {
                     if (((object(q)[0] >> 32) & 65535) != array_tag) continue;
@@ -285,7 +295,8 @@ int main(int argc, char **argv) {
             word xs = sort(a,tag(i));
             word *buf = object(xs);
             CHECK(buf[1] == i);
-            for (word p=1; p<i; p++) CHECK(scalar(buf[2+p]) <= scalar(buf[3+p]));
+            if (i) CHECK(((buf[0] >> 32) & 65535) == 0xfff8);
+            for (word p=1; p<i; p++) CHECK(buf[2+p] <= buf[3+p]);
             // Untimed preflight also checks the precise input multiset.
             if (argc == 5 && !j && i) {
                 uint32_t *ref = malloc(i*sizeof(*ref));
@@ -296,7 +307,7 @@ int main(int argc, char **argv) {
                     seed = seed*1664525u + 1013904223u;
                 }
                 qsort(ref,i,sizeof(*ref),compare_elem);
-                for (word k=0; k<i; ++k) CHECK(scalar(buf[k+3]) == ref[k]);
+                for (word k=0; k<i; ++k) CHECK(buf[k+3] == ref[k]);
                 free(ref);
             }
             release(xs);

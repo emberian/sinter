@@ -71,6 +71,14 @@ def build(name):
     cli = [Path(".lake/build/bin/sinterc"), "compile-olean", obj]
     prelude = prefix.parent / "lib/lean/Init/Prelude.olean"
     args = ["--out-dir", out, "--name", name]
+    if name == "primitives":
+        # The host invokes reset and release helpers through dlsym.
+        args.append("--full-runtime")
+    if name == "unionfind":
+        # Resolve the monad operations pulled from Init by the adapter.
+        imports = out / "init-imports"
+        imports.write_bytes(command([lean, "--run", root.parent / "real_apps_bench" / "Imports.lean"]))
+        cli[2:2] = ["--lib-list", imports]
     if name == "structural":
         cli.insert(2, prelude)
     else:
