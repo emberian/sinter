@@ -1665,14 +1665,16 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
       IO.eprintln s!"sinterc: missing or unrecognized subcommand\n\n{usageText}"
       return 2
 
-private def moduleJob (link : Bool) (args : List String) (quiet := false) :=
+private def moduleJob (link : Bool) (args : List String) (quiet := false)
+    (session : Option Sinter.Object.ThinLink.Session := none) :=
   Sinter.Object.ThinLink.cli link args (discoverModuleEntries · false)
-    entryAbiOfType parseKName saveExecutable quiet
+    entryAbiOfType parseKName saveExecutable quiet session
 
 private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
   let catalog ← IO.mkRef {}
   let jobs ← IO.mkRef []
   let replay ← Replay.Session.create
+  let linker ← Sinter.Object.ThinLink.Session.create
   let store ← IO.mkRef {}
   let stdout ← IO.getStdout
   let mut failed := false
@@ -1685,7 +1687,7 @@ private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
     let rc ← try
       match jobArgs line with
       | .ok ("compile-mod" :: rest) => moduleJob false rest true
-      | .ok ("link-mods" :: rest) => moduleJob true rest true
+      | .ok ("link-mods" :: rest) => moduleJob true rest true (some linker)
       | .ok args@("compile-olean" :: _) => runJob catalog args (some jobs) (some store) (replay := some replay)
       | .ok _ => do
         IO.eprintln "sinterc: batch expects compile-olean, compile-mod or link-mods jobs"

@@ -141,13 +141,49 @@ private def compileBundle (isa : ISA) (env : KEnv) (ops : OperationalBodies)
   let ps ← emitProcedures isa m start
   return ⟨⟨isa,[row]⟩,[],ps⟩
 
+/-- A hint can point at any saved row. Check its entire input before
+using the old answer. Neither table position nor a hash proves a hit. -/
+private structure Saved {α β : Type} (f : α → Option β) where
+  key : α
+  value : β
+  valid : f key = some value
+
+private def fresh {α β : Type} (f : α → Option β) (key : α) : Option (Saved f) :=
+  match h : f key with
+  | none => none
+  | some b => some ⟨key,b,h⟩
+
+private def reuse {α β : Type} [BEq α] [LawfulBEq α] (f : α → Option β)
+    (hint : Option (Saved f)) (key : α) : Option (Saved f) :=
+  match hint with
+  | some row => if key == row.key then some row else fresh f key
+  | none => fresh f key
+
+private theorem reuse_eq {α β : Type} [BEq α] [LawfulBEq α] (f : α → Option β)
+    (hint : Option (Saved f)) (key : α) : reuse f hint key = fresh f key := by
+  cases hint with
+  | none => rfl
+  | some row =>
+    simp only [reuse]
+    split
+    next h =>
+      rw [beq_iff_eq.mp h]
+      unfold fresh
+      split
+      · next he => rw [row.valid] at he; contradiction
+      · next b he =>
+          have eb := Option.some.inj (he.symm.trans row.valid)
+          subst b
+          rfl
+    · rfl
+
 private abbrev Key := Nat × Nat
 private abbrev Definitions := Std.HashMap KName (Key × ExportView)
 private abbrev Dest := Nat ⊕ Key
 
 private structure UnitFile where
   imports : Array Symbol
-  procs : Array Procedure
+  procs : Array (Thunk (Option Procedure))
   exports : List ExportView
   deriving Inhabited
 
@@ -156,7 +192,12 @@ private def loadUnit (raw : ByteArray) : Option UnitFile := do
   guard (o.interface.isa == .x64 && processRuntime.size + o.imports.length + o.procedures.length ≤ 65535)
   let es ← o.interface.exports.mapM readExport
   guard (es.all fun h => h.row.slot < o.procedures.length)
-  return ⟨o.imports.toArray,o.procedures.toArray,es⟩
+  -- Relocation validity is local to this exact file. Leave dead rows
+  -- suspended, and share checked rows while the file bytes match.
+  let count := processRuntime.size + o.imports.length + o.procedures.length
+  let procs := o.procedures.toArray.map fun p =>
+    Thunk.mk fun _ => if p.validRelocs .x64 count then some p else none
+  return ⟨o.imports.toArray,procs,es⟩
 
 private def definitions (files : Array UnitFile) : Option Definitions := do
   let mut table : Definitions := {}
@@ -175,58 +216,49 @@ private def resolve (table : Definitions) (s : Symbol) : Option Key := do
 private structure Node where
   key : Key
   proc : Procedure
-  evidence : Evidence
-  edges : List (Relocation × Dest)
+  imports : Array (Thunk (Option Key))
   deriving Inhabited
 
-private def visit (files : Array UnitFile) (table : Definitions) (k : Key) : Option Node := do
-  let u ← files[k.1]?
-  let p ← u.procs[k.2]?
-  let e ← Evidence.decode p.certificate
+private def Node.dest (n : Node) (slot : Nat) : Option Dest := do
   let rt := processRuntime.size
-  guard (p.validRelocs .x64 (rt + u.imports.size + u.procs.size))
-  let edges ← p.reloc.mapM fun r => do
-    if r.slot < rt then return (r,Sum.inl r.slot)
-    let i := r.slot - rt
-    if let some s := u.imports[i]? then return (r,Sum.inr (← resolve table s))
-    return (r,Sum.inr (k.1,i-u.imports.size))
-  return ⟨k,p,e,edges⟩
+  if slot < rt then return .inl slot
+  let i := slot - rt
+  if let some target := n.imports[i]? then return .inr (← target.get)
+  return .inr (n.key.1,i-n.imports.size)
 
 private structure Graph where
   nodes : Array Node
   indices : Std.HashMap Key Nat
   helpers : List Nat
 
-/-- Resolve one frontier at a time. Publish new vertices in relocation
-order so neither input ordering nor worker scheduling changes layout. -/
+/-- Breadth first, in relocation order. Imported targets are resolved
+against this job's table once each, even at repeated call sites. -/
 private def reachable (files : Array UnitFile) (table : Definitions) (root : Key) : Option Graph := do
+  let imports := files.map fun u => u.imports.map fun s => Thunk.mk fun _ => resolve table s
   let mut ids : Std.HashMap Key Nat := ({} : Std.HashMap Key Nat).insert root 0
   let mut seen : Std.HashSet Nat := {}
   let mut nodes := #[]
   let mut helpers := []
-  let mut pending := [root]
-  for _ in [:files.foldl (fun n u => n + u.procs.size) 0] do
-    if pending.isEmpty then break
-    let layer := stripedMap (min 4 pending.length) (visit files table) pending
-    pending := []
-    for row in layer do
-      let some node := row | none
-      let mi := node.key.1
-      if !seen.contains mi then
-        -- A fully inlined edge may have no machine relocation left.
-        for s in (← files[mi]?).imports do
-          unless s.unfoldingHash.isEmpty do let _ ← resolve table s
-        seen := seen.insert mi
-      nodes := nodes.push node
-      for (_,edge) in node.edges do
-        match edge with
-        | .inl i => helpers := i :: helpers
-        | .inr key =>
-          if !ids.contains key then
-            ids := ids.insert key ids.size
-            pending := key :: pending
-    pending := pending.reverse
-  guard (pending.isEmpty && nodes.size == ids.size)
+  let mut pending := #[root]
+  for cursor in [:files.foldl (fun n u => n + u.procs.size) 0] do
+    let some k := pending[cursor]? | break
+    let u ← files[k.1]?
+    let p ← (← u.procs[k.2]?).get
+    let node := Node.mk k p (← imports[k.1]?)
+    if !seen.contains k.1 then
+      -- A fully inlined edge may have no machine relocation left.
+      for s in u.imports, target in node.imports do
+        unless s.unfoldingHash.isEmpty do let _ ← target.get
+      seen := seen.insert k.1
+    nodes := nodes.push node
+    for r in p.reloc do
+      match ← node.dest r.slot with
+      | .inl i => helpers := i :: helpers
+      | .inr key =>
+        if !ids.contains key then
+          ids := ids.insert key ids.size
+          pending := pending.push key
+  guard (nodes.size == ids.size)
   return ⟨nodes,ids,helpers⟩
 
 private structure Prefix where
@@ -276,18 +308,29 @@ private def relocatedFunc (f : SinterFunc) (slots : List SinterSlot) : SinterFun
     else .raw
   {f with opsSlab := bytes, decoded}
 
+private abbrev Placement := ByteArray × Nat × Nat × Array (Nat × Nat × Nat)
+
+/-- Recompute every destination from the new symbol and helper tables.
+The placement key includes the entire evidence, text length, absolute
+start and every relocation's offset, old slot and resolved target. -/
+private def placement (g : Graph) (rt : Opt.RuntimeSlice) (node : Node) (pc : Nat) :
+    Option Placement := do
+  let mut edges := #[]
+  for r in node.proc.reloc do
+    edges := edges.push (r.offset,r.slot,← newIndex g rt (← node.dest r.slot))
+  return (node.proc.certificate,node.proc.text.size,pc,edges)
+
 /-- Relocate the *witness* independently of the code. Missing call slots
 are errors, including an SSA call with a deleted machine relocation. -/
-private def place (g : Graph) (rt : Opt.RuntimeSlice) (piece : Node × Nat) : Option Placed := do
-  let (node,pc) := piece
-  let e := node.evidence
+private def place (key : Placement) : Option Placed := do
+  let (certificate,size,pc,edges) := key
+  let e ← Evidence.decode certificate
   let f := e.fn
   let mut map : Std.HashMap Nat UInt16 := {}
   let mut fixes := #[]
-  for (r,dest) in node.edges do
-    let i ← newIndex g rt dest
-    map := map.insert r.slot i.toUInt16
-    fixes := fixes.push (Fixup.mk (pc+r.offset) (.func i) .rel32)
+  for (off,slot,i) in edges do
+    map := map.insert slot i.toUInt16
+    fixes := fixes.push (Fixup.mk (pc+off) (.func i) .rel32)
   let slots ← f.decodeAllSlots
   let relocated ← slots.mapM fun op => do
     match op with
@@ -299,7 +342,7 @@ private def place (g : Graph) (rt : Opt.RuntimeSlice) (piece : Node × Nat) : Op
   let w : X64.X64FuncWitness := ⟨e.plan,pc,e.blocks.map (pc + ·),e.flags⟩
   let order := Opt.CodeLayout.checked f.blocks.size f.nativeOrder
   let obs ← ((placedObservations e.plan order).zip e.points).mapM fun ((id,b,i,regs),off) => do
-    guard (off ≤ node.proc.text.size && pc + off < 2^32)
+    guard (off ≤ size && pc + off < 2^32)
     return ObserveEntry.mk id b i (pc+off).toUInt32
       (regs.toArray.map fun (r,l) => (r,X64.physical e.plan l))
   return ⟨fn,fixes,w,obs.toArray⟩
@@ -337,26 +380,43 @@ private def launchFor (pre : Prefix) (arity : Nat) (out : Output) : Option Launc
   let mul ← if arity == 0 then some 0 else pc (NumLayout.index .mul)
   return {arity,output := out,entry,drop,drain,add,mul}
 
-private def assemble (entryABI : EntryABI) (files : Array UnitFile) (entry : KName) :
-    Option Image := do
+private def prefixFor (args : List Nat × Nat × Bool) := runtime args.1 args.2.1 args.2.2
+
+private structure Parts where
+  units : Std.HashMap Nat (Saved loadUnit) := {}
+  pre : Option (Saved prefixFor) := none
+  placed : Array (Saved place) := #[]
+
+private def assemble (old : Parts) (entryABI : EntryABI) (inputs : List ByteArray) (entry : KName) :
+    Option (Image × Parts) := do
+  let loaded ← (stripedMap (min 4 inputs.length)
+    (fun raw => reuse loadUnit old.units[raw.size]? raw) inputs).mapM id
+  let files := (loaded.map Saved.value).toArray
   let table ← definitions files
   let (root,h) ← table[entry]?
   let (arity,out) ← entryABI h.ty
   let g ← reachable files table root
-  let pre ← runtime g.helpers arity out.isIO
+  let prefixRow ← reuse prefixFor old.pre (g.helpers,arity,out.isIO)
+  let pre := prefixRow.value
   let rt := pre.slice
   guard (rt.rtCount + g.nodes.size ≤ 65535)
   let mut bytes := pre.text
   let mut pieces := #[]
   for n in g.nodes do
-    pieces := pieces.push (n,bytes.size)
+    pieces := pieces.push (n,bytes.size,pieces.size)
     bytes := bytes ++ n.proc.text
   let mut fs := rt.ir.funcs
   let mut ws := pre.witness.funcs
   let mut obs := pre.witness.observeTable
   let mut fixes := #[]
-  for placed in stripedMap (min 4 pieces.size) (place g rt) pieces.toList do
-    let some p := placed | none
+  let work := fun (n,pc,i) => do
+    let k ← placement g rt n pc
+    reuse place old.placed[i]? k
+  let mut saved := #[]
+  for placed in stripedMap (min 4 pieces.size) work pieces.toList do
+    let some row := placed | none
+    saved := saved.push row
+    let p := row.value
     fs := fs.push p.fn
     ws := ws.push p.witness
     obs := obs ++ p.obs
@@ -374,7 +434,13 @@ private def assemble (entryABI : EntryABI) (files : Array UnitFile) (entry : KNa
     return Call.mk f.offset (← targets[idx]?)
   let launch ← launchFor pre arity out
   let elf ← writeStandaloneElf64Exe launch code
-  return ⟨{funcs := fs,entryFunc := rt.rtCount.toUInt16},code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩
+  let units := loaded.foldl (fun t row => t.insert row.key.size row) ({} : Std.HashMap Nat (Saved loadUnit))
+  return (⟨{funcs := fs,entryFunc := rt.rtCount.toUInt16},code,⟨ws,obs⟩,pre.port,calls,launch,elf⟩,
+    ⟨units,some prefixRow,saved⟩)
+
+private theorem assemble_eq (old : Parts) (abi : EntryABI) (inputs : List ByteArray) (name : KName) :
+    assemble old abi inputs name = assemble {} abi inputs name := by
+  simp only [assemble,reuse_eq]
 
 def Image.native (i : Image) : Bool :=
   match i.port with
@@ -400,14 +466,64 @@ private theorem Image.replay_eq (i : Image) : i.replay = i.native := by
   · rfl
   · by_cases h : checkModuleWf i.ir = true <;> simp [ParallelProcess.wellFormed_eq, h]
 
-def Image.valid (i : Image) : Bool :=
-  i.replay && i.calls.all (Call.valid i.code) &&
+private def Image.bounds (i : Image) : Bool :=
+  i.calls.all (Call.valid i.code) &&
   i.witness.funcs.toList.all (·.entryOff < i.code.size) && checkLaunch i.launch i.code i.elf
 
+def Image.valid (i : Image) : Bool := i.replay && i.bounds
+
 def linkMods (entryABI : EntryABI) (inputs : List ByteArray) (entry : KName) : Option Image :=
-  (do
-    let files ← (stripedMap (min 4 inputs.length) loadUnit inputs).mapM id
-    assemble entryABI files.toArray entry).filter Image.valid
+  ((assemble {} entryABI inputs entry).map Prod.fst).filter Image.valid
+
+private structure Snapshot where
+  parts : Parts := {}
+  checked : Option ParallelProcess.Resident.Cache := none
+
+private def Image.checkUsing (i : Image) (old : Snapshot) :
+    {v : Bool // v = i.native} × Option ParallelProcess.Resident.Cache :=
+  match h : i.port with
+  | none => (⟨checkNativeModuleX64Parallel 4 i.ir i.code i.witness, by simp [Image.native,h]⟩,none)
+  | some (slot,port) =>
+    let (r,c) := ParallelProcess.Resident.check old.checked 4 i.ir slot port i.code i.witness
+    (⟨r.val,by rw [r.property]; simp only [Image.native,h]⟩,c)
+
+/-- The result, including any refusal, is independent of every previous
+job. Only the final ordered bytes, witness and relocation checks may
+publish a new snapshot. -/
+private def relink (old : Snapshot) (abi : EntryABI) (inputs : List ByteArray) (entry : KName) :
+    {r // r = linkMods abi inputs entry} × Snapshot :=
+  match h : assemble old.parts abi inputs entry with
+  | none => (⟨none,by rw [linkMods,← assemble_eq old.parts,h]; rfl⟩,old)
+  | some (i,parts) =>
+    let (checked,next) := i.checkUsing old
+    if ok : checked.val && i.bounds then
+      (⟨some i,by
+        rw [linkMods,← assemble_eq old.parts,h]
+        exact (Option.filter_eq_some_iff.mpr ⟨rfl,by
+          rw [Image.valid,Image.replay_eq,← checked.property]; exact ok⟩).symm⟩,⟨parts,next⟩)
+    else
+      (⟨none,by
+        rw [linkMods,← assemble_eq old.parts,h]
+        simp [Image.valid,Image.replay_eq,← checked.property,Option.filter,ok]⟩,old)
+
+/-- Retain only the latest successful link. The budget counts serialized input
+bytes, independent of module count. Larger jobs use the cold linker. -/
+structure Session where
+  private state : IO.Ref Snapshot
+
+def Session.create : IO Session := do return ⟨← IO.mkRef {}⟩
+
+/-- Batch and one-shot requests have identical results for all object
+bytes, including stale, malformed or reordered inputs. -/
+def linkUsing (session : Option Session) (abi : EntryABI) (inputs : List ByteArray)
+    (entry : KName) : IO {r // r = linkMods abi inputs entry} := do
+  if let some s := session then
+    if inputs.foldl (fun n b => n+b.size) 0 ≤ 64 * 1024 * 1024 then
+      let (r,next) := relink (← s.state.get) abi inputs entry
+      s.state.set next
+      return r
+    s.state.set {}
+  return ⟨_,rfl⟩
 
 theorem linkMods_certified {abi inputs entry i} (h : linkMods abi inputs entry = some i) :
     i.native = true ∧ checkStandaloneElf64Exe i.elf = true ∧
@@ -418,7 +534,7 @@ theorem linkMods_certified {abi inputs entry i} (h : linkMods abi inputs entry =
     ∀ c ∈ i.calls, c.field + 4 ≤ i.code.size ∧ c.target < i.code.size ∧
       (c.field : Int) + 4 + (CodeBuf.readU32LE i.code c.field).toInt32.toInt = c.target := by
   have valid := (Option.filter_eq_some_iff.mp h).2
-  simp only [Image.valid,Image.replay_eq,Bool.and_eq_true,List.all_eq_true,Call.valid,
+  simp only [Image.valid,Image.bounds,Image.replay_eq,Bool.and_eq_true,List.all_eq_true,Call.valid,
     decide_eq_true_eq,beq_iff_eq,and_assoc] at valid
   obtain ⟨native,calls,targets,launch⟩ := valid
   obtain ⟨hdr,_,text,bounds,_⟩ := checkLaunch_sound _ _ _ launch
@@ -507,7 +623,8 @@ private def compileFile (discover : List DecodedConstVal → List KName) (abi : 
   unless quiet do IO.println s!"SINTMOD1 {output} ({o.interface.exports.length} exports, {o.procedures.length} procedures, {bytes.size} B)"
 
 def cli (link : Bool) (args : List String) (discover : List DecodedConstVal → List KName)
-    (abi : EntryABI) (name : String → KName) (save : String → ByteArray → IO Unit) (quiet := false) :
+    (abi : EntryABI) (name : String → KName) (save : String → ByteArray → IO Unit) (quiet := false)
+    (session : Option Session := none) :
     IO UInt32 := do
   let usage := if link then "sinterc link-mods <files.sinter.o ...> --entry <Decl> -o <app>"
     else "sinterc compile-mod <Mod.olean> [--deps <interfaces ...> [--thinlto] | --bundle <manifest> --entry <Decl> [--allow-partial]] [--target x86_64|arm64] -o <Mod.sinter.o>"
@@ -519,7 +636,7 @@ def cli (link : Bool) (args : List String) (discover : List DecodedConstVal → 
     if link then
       let some entry := opts.entry | IO.eprintln usage; return 2
       let inputs ← opts.files.mapM fun (path : String) => IO.FS.readBinFile path
-      let some i := linkMods abi inputs (name entry) | do
+      let some i := (← linkUsing session abi inputs (name entry)).val | do
         IO.eprintln s!"sinterc: link failed for {entry} (invalid object, missing or incompatible symbol, stale unfolding, or failed native replay)"
         return 1
       save out i.elf

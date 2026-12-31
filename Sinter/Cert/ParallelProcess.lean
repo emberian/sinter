@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.ResidentReplay
+import Sinter.Cert.RuntimeReplay
 import Sinter.Core.ParallelScc
 
 /-! Independent verification at the final linked addresses. Publication
@@ -152,15 +153,22 @@ private theorem plain_eq {α : Type} (m : SinterModule) (rows : Array α)
         simp only [Option.bind_assoc]
         rfl
 
+private def x64Job (m : SinterModule) (w : X64.X64ModWitness)
+    (os : Array Nat) (port : Nat) (text : List UInt8) :=
+  plain m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 10 12
+    (fun fetch => stepX64Cached os fetch false m w) port text
+
+private def checkRowsX64 (m : SinterModule) (port : Nat) (text : List UInt8)
+    (code : ByteArray) (w : X64.X64ModWitness) (rows : Unit → List (Option Publish)) : Bool :=
+  w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
+  w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+  checkLayout ((rows ()).foldlM publish {}) code w.observeTable
+
 def checkX64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8)
     (code : ByteArray) (w : X64.X64ModWitness) : Bool :=
-  let os := offsetsX64 false m w
-  let job := plain m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 10 12
-    (fun fetch => stepX64Cached os fetch false m w) port text
-  w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
-  w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-  checkLayout ((stripedMap jobs job (List.range m.funcs.size)).foldlM publish {}) code w.observeTable
+  checkRowsX64 m port text code w fun _ =>
+    stripedMap jobs (x64Job m w (offsetsX64 false m w) port text) (List.range m.funcs.size)
 
 theorem checkX64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) :
@@ -169,7 +177,7 @@ theorem checkX64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true
     plain_eq m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 10 12
       (fun fetch => stepX64Cached (offsetsX64 false m w) fetch false m w) port text l i
       (step_eq false _ m w l i)
-  simp only [checkX64,stripedMap_eq,List.foldlM_map,eq]
+  simp only [checkX64,checkRowsX64,x64Job,stripedMap_eq,List.foldlM_map,eq]
   rfl
 
 def checkArm64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
@@ -196,5 +204,171 @@ theorem checkArm64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = tr
         | some u => exact Replay.place_eq false fn _ l _)
   simp only [checkArm64,stripedMap_eq,List.foldlM_map,eq]
   rfl
+
+/- Resident process jobs can reuse an unchanged function's validation.
+SSA typing consults the other procedures only for call signatures. Native
+replay also sees their slow-helper names and the final address table. -/
+namespace Resident
+open WfFast
+
+private def signature (f : SinterFunc) := (f.name,f.arity,f.retTy)
+
+private abbrev Same (a b : Nat → Option SinterFunc) :=
+  ∀ i, (a i).map signature = (b i).map signature
+
+private theorem ops_same {a b : Nat → Option SinterFunc} (h : Same a b)
+    (t : Tables) (xs : List SinterSlot) (r : VReg) {w : Nat} (s : RegMask w) (g : List GuardFact) :
+    ops a t xs r s g = ops b t xs r s g := by
+  induction xs generalizing r s g with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x <;> simp only [ops, ih] <;> try rfl
+    case call _ _ _ i _ _ _ =>
+      have eq := h i.toNat
+      cases ha : a i.toNat <;> cases hb : b i.toNat <;>
+        simp only [ha,hb,Option.map_some,Option.map_none,Option.some.injEq,
+          signature,Prod.mk.injEq,reduceCtorEq] at eq <;> try contradiction <;> try rfl
+      all_goals simp only [ha,hb,eq]
+
+private theorem block_same {a b : Nat → Option SinterFunc} (h : Same a b)
+    (fn : SinterFunc) (t : Tables) (i : Nat) (blk : SinterBlock)
+    (ss : List SinterSlot) {w : Nat} (s : RegMask w) :
+    block a fn t i blk ss s = block b fn t i blk ss s := by
+  simp only [block,ops_same h]
+  cases ss.getLast? with
+  | none => rfl
+  | some term =>
+    cases term <;> try rfl
+    case tailCall j _ _ _ =>
+      have eq := h j.toNat
+      cases ha : a j.toNat <;> cases hb : b j.toNat <;>
+        simp only [ha,hb,Option.map_some,Option.map_none,Option.some.injEq,
+          signature,Prod.mk.injEq,reduceCtorEq] at eq <;> try contradiction <;> try rfl
+      all_goals simp only [ha,hb,eq]
+
+private theorem same {a b : SinterModule}
+    (h : a.funcs.map signature = b.funcs.map signature) :
+    Same (fun i => a.funcs[i]?) (fun i => b.funcs[i]?) := by
+  intro i
+  simpa only [Array.getElem?_map] using congrArg (fun xs => xs[i]?) h
+
+private theorem wf_same {a b : SinterModule}
+    (h : a.funcs.map signature = b.funcs.map signature) (fn : SinterFunc) :
+    checkFuncWf a.funcs fn = checkFuncWf b.funcs fn := by
+  rw [← checkArray_eq,← checkArray_eq]
+  simp only [checkArray,checkSlicesAt,block_same (same h)]
+
+private theorem slow_same {a b : SinterModule}
+    (h : a.funcs.map signature = b.funcs.map signature) (ids : List UInt16) :
+    Opt.CodeLayout.slowCalls a ids = Opt.CodeLayout.slowCalls b ids := by
+  unfold Opt.CodeLayout.slowCalls
+  congr 1
+  funext i
+  have eq := same h i.toNat
+  cases ha : a.funcs[i.toNat]? <;> cases hb : b.funcs[i.toNat]? <;>
+    simp only [ha,hb,Option.map_some,Option.map_none,Option.some.injEq,
+      signature,Prod.mk.injEq,reduceCtorEq] at eq <;> try contradiction <;> try rfl
+  all_goals simp only [ha,hb,Option.any_some,eq]
+
+private theorem job_same {a b : SinterModule} {v w : X64.X64ModWitness}
+    {i : Nat} (os : Array Nat) (port : Nat) (text : List UInt8)
+    (h : a.funcs.map signature = b.funcs.map signature)
+    (hf : a.funcs[i]? = b.funcs[i]?) (hw : v.funcs[i]? = w.funcs[i]?) :
+    x64Job a v os port text i = x64Job b w os port text i := by
+  simp only [x64Job,plain,stepX64Cached,withReplay,hf,hw,slow_same h]
+  rfl
+
+/-- Only one snapshot survives. Its jobs have already rendered their
+bytes, so they retain neither live-set analysis nor the previous image. -/
+structure Cache where
+  private mk ::
+  private m : SinterModule
+  private wf : checkModuleWf m = true
+  private w : X64.X64ModWitness
+  private port : Nat
+  private text : List UInt8
+  private rows : Array (Option Publish)
+  private valid : rows = ((List.range m.funcs.size).map
+    (x64Job m w (offsetsX64 false m w) port text)).toArray
+
+private def reuseWf (m : SinterModule) (c : Cache)
+    (h : m.funcs.map signature = c.m.funcs.map signature) (x : SinterFunc × Nat) :
+    {v : Bool // v = checkArray m.funcs x.1} :=
+  let miss := fun _ : Unit => (⟨_,rfl⟩ : {v : Bool // v = checkArray m.funcs x.1})
+  match he : c.m.funcs[x.2]? with
+  | none => miss ()
+  | some fn =>
+    if hf : Opt.Dce.exactFuncEq x.1 fn then
+      ⟨true,by
+        rw [checkArray_eq,wf_same h,Opt.Dce.exactFuncEq_eq hf]
+        exact (List.all_eq_true.mp (Bool.and_eq_true_iff.mp c.wf).2 fn
+          (by simpa using Array.mem_of_getElem? he)).symm⟩
+    else miss ()
+
+private def checkedWf (jobs : Nat) (m : SinterModule) (old : Option Cache) :
+    {v : Bool // v = checkModuleWf m} :=
+  let miss := fun _ : Unit =>
+    (⟨wellFormed jobs m,wellFormed_eq jobs m⟩ : {v : Bool // v = checkModuleWf m})
+  match old with
+  | none => miss ()
+  | some c =>
+    if h : m.funcs.map signature = c.m.funcs.map signature then
+      let work := fun x => (reuseWf m c h x).val
+      ⟨m.entryFunc.toNat < m.funcs.size &&
+        (stripedMap jobs work m.funcs.toList.zipIdx).all id, by
+          have e : work = checkArray m.funcs ∘ Prod.fst := funext fun x => (reuseWf m c h x).property
+          rw [stripedMap_eq,e,← List.map_map,List.zipIdx_map_fst,checkArray_eq,List.all_map]
+          rfl⟩
+    else miss ()
+
+private def reuse (m : SinterModule) (w : X64.X64ModWitness) (os : Array Nat)
+    (port : Nat) (text : List UInt8) (c : Cache)
+    (h : m.funcs.map signature = c.m.funcs.map signature)
+    (ho : os = offsetsX64 false c.m c.w) (hp : port = c.port) (ht : text = c.text)
+    (i : Nat) : {r // r = x64Job m w os port text i} :=
+  let miss := fun _ : Unit => (⟨_,rfl⟩ : {r // r = x64Job m w os port text i})
+  match ha : m.funcs[i]?, hb : c.m.funcs[i]?, hv : w.funcs[i]?, hw : c.w.funcs[i]? with
+  | some f, some g, some v, some u =>
+    if hf : Opt.Dce.exactFuncEq f g then
+      if he : withPtrEq v u (fun _ => decide (v = u)) (by intro e; exact decide_eq_true e) then
+        ⟨c.rows[i]?.join,by
+          have eq : v = u := by simpa [withPtrEq] using he
+          have lt := (Array.getElem_of_getElem? hb).choose
+          rw [job_same (v := w) (w := c.w) os port text h
+              (ha.trans ((congrArg some (Opt.Dce.exactFuncEq_eq hf)).trans hb.symm))
+              (hv.trans ((congrArg some eq).trans hw.symm)),ho,hp,ht,c.valid]
+          simp [List.getElem?_range lt]⟩
+      else miss ()
+    else miss ()
+  | _,_,_,_ => miss ()
+
+private def run (old : Option Cache) (m : SinterModule) (w : X64.X64ModWitness)
+    (os : Array Nat) (port : Nat) (text : List UInt8) :
+    {f // f = x64Job m w os port text} :=
+  let miss := fun _ : Unit => (⟨_,rfl⟩ : {f // f = x64Job m w os port text})
+  match old with
+  | none => miss ()
+  | some c =>
+    if h : m.funcs.map signature = c.m.funcs.map signature ∧
+        os = offsetsX64 false c.m c.w ∧ port = c.port ∧ text = c.text then
+      let worker := reuse m w os port text c h.1 h.2.1 h.2.2.1 h.2.2.2
+      ⟨fun i => (worker i).val,funext fun i => (worker i).property⟩
+    else miss ()
+
+def check (old : Option Cache) (jobs : Nat) (m : SinterModule)
+    (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) :
+    {v : Bool // v = (if wf : checkModuleWf m then checkX64 jobs m wf port text code w else false)} ×
+    Option Cache :=
+  let ok := checkedWf jobs m old
+  if h : ok.val then
+    let wf := ok.property.symm.trans h
+    let work := run old m w (offsetsX64 false m w) port text
+    let rows := stripedMap jobs work.val (List.range m.funcs.size)
+    let valid := checkRowsX64 m port text code w fun _ => rows
+    (⟨valid,by rw [dite_eq_left wf]; simp only [valid,rows,work.property]; rfl⟩,
+      some ⟨m,wf,w,port,text,rows.toArray,by rw [show rows = _ from stripedMap_eq ..,work.property]⟩)
+  else (⟨false,by rw [dite_eq_right (fun e => h (ok.property.trans e))]⟩,none)
+
+end Resident
 
 end Sinter.Cert.ParallelProcess

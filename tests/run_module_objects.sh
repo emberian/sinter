@@ -191,6 +191,54 @@ for bad in MainMismatch MainSlab; do
   refuse "$compiler" link-mods "$bad.sinter.o" --entry Main.main -o invalid
   grep -q "link failed" out.log
 done
+sed 's/pure 42/pure 43/' Main.lean > Updated.lean
+"$toolchain/bin/lean" -o Updated.olean Updated.lean
+"$compiler" compile-mod Updated.olean -o Updated.sinter.o
+"$compiler" link-mods Updated.sinter.o --entry Main.main -o updated
+# Replace bytes under the same name and timestamp. In MainMismatch even
+# the decoded certificate and every relocation input are unchanged.
+python3 - "$compiler" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+worker = subprocess.Popen([sys.argv[1],"batch","--stdin"],stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,text=True)
+def check(objects,entry,expected=None):
+    path = Path("resident"+str(check.index))
+    check.index += 1
+    args = ["link-mods",*(x+".sinter.o" for x in objects),"--entry",entry,"-o",str(path)]
+    worker.stdin.write(json.dumps(args)+"\n")
+    worker.stdin.flush()
+    reply = worker.stdout.readline()
+    if expected is None:
+        assert reply.startswith("ERR 1") and not path.exists(), (args,reply)
+    else:
+        assert reply.startswith("OK ") and path.read_bytes()==Path(expected).read_bytes(), (args,reply)
+    return path
+check.index = 0
+def replace(name):
+    path = Path("Current.sinter.o")
+    path.write_bytes(Path(name+".sinter.o").read_bytes())
+    os.utime(path, (1,1))
+for name,expected,code in [("Main","ioapp",42),("MainMismatch",None,None),
+                           ("MainSlab",None,None),("Updated","updated",43),("Main","ioapp",42)]:
+    replace(name)
+    out = check(["Current"],"Main.main",expected)
+    if expected:
+        assert subprocess.run(["./"+str(out)]).returncode == code
+replace("Base")
+check(["Current","Middle","Driver"],"Driver.run","app")
+check(["Driver","Middle","Current"],"Driver.run","app")
+check(["Driver","Thin","Current"],"Driver.run","thin")
+replace("Edit")
+check(["Driver","Thin","Current"],"Driver.run")
+check(["Driver","Middle","Current"],"Driver.run","edited")
+replace("BaseMismatch")
+check(["Current","Middle","Driver"],"Driver.run")
+replace("Base")
+check(["Current","Middle","Driver"],"Driver.run","app")
+worker.stdin.close()
+assert worker.wait()==1  # the batch reports all refusals on exit
+PY
 echo "module objects: parity and negative checks passed"
 if [[ ${BENCH:-0} == 1 ]]; then
   python3 - "$compiler" "$toolchain/bin/lean" <<'PY'
