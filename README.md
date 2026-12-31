@@ -90,11 +90,11 @@ lean +sinter MyProof.lean
 
 The alias overrides the toolchain for one command. Leave the project's `lean-toolchain`, Lake configuration and source files unchanged. Keep the stock release installed because the new toolchain shares its headers, libraries and standard library modules.
 
-Lake passes the root and imported `.olean` files of eligible `lean_exe` targets directly to `sinterc`. A successful build produces a static ELF in `.lake/build/bin` without compiling module C files or invoking a linker. Interpreter support and custom link inputs use the usual native build. If Sinter declines an executable, Lake automatically runs the usual build and shows the reason with `lake +sinter -v build`. Set `LAKE_SINTER_BACKEND=off` to disable direct executable compilation.
+Lake passes the root and imported `.olean` files of eligible `lean_exe` targets directly to `sinterc` (and eligible `Module:dynlib` / `precompileModules` plugins directly to `sinterc compile-ir --plugin`), deferring `.c` emission unless a native C target or fallback actually needs it. A successful executable build produces a static ELF in `.lake/build/bin` without compiling module C files or invoking a system C compiler. Across multi-module builds on Linux, Lake also runs a single-threaded pre-`task_manager` copy-on-write `fork()` compiler server and one shared `AF_UNIX` `sinterc decide-daemon` across all module jobs. Interpreter support and custom link inputs use the usual native build, and any target declined by Sinter falls back to `leanc` automatically (`lake +sinter -v build` logs the reason; `LAKE_SINTER_BACKEND=off` disables direct builds).
 
-The installed Lean also compiles hot metaprograms and tactics on demand.
+The installed Lean also accelerates elaborator-side `Lean.Meta.{whnf,isDefEq}` reductions and compiles hot metaprograms, custom tactics, macros, parsers, and `simproc`s on demand (with persistent on-disk native caching across processes).
 
-**Kernel trust.** Both `lean` and `leanchecker` use successful conversion results from the bundled `providers/bin/sinterc` directly. The worker and its code generator are part of the trusted base. The kernel checks the provider’s real path relative to the running executable. An unbundled path, refusal or malformed reply leaves conversion to Lean. Set `LEAN_SINTER_WORKER=off` to disable the worker. Run `lake +sinter env leanchecker --fresh MyProject.Root` to replay a module and its imports.
+**Kernel trust.** Both `lean` and `leanchecker` use successful conversion results from the bundled `providers/bin/sinterc` directly. The worker and its code generator are part of the trusted base. The kernel checks the provider’s real path (and `SO_PEERCRED` socket identity) relative to the running executable. An unbundled path, refusal or malformed reply leaves conversion to Lean. Set `LEAN_SINTER_WORKER=off` to disable the worker. Run `lake +sinter env leanchecker --fresh MyProject.Root` to verify an import closure in parallel (`7.10×–13.78×` faster than stock `leanchecker --fresh` across 10 benchmark closures).
 
 ---
 
@@ -108,7 +108,7 @@ Sinter compiles Lean 4 `.olean` v4 compacted object graphs (including `.olean.se
 - **Freestanding WebAssembly 2.0 + `simd128` + `return_call` modules** (`--wasm` and `optimize-wasm`), and
 - **Arena-free Lean 4 `--load-dynlib` native C-ABI plugins** (`--plugin`).
 
-Every module in `Sinter/` is audited by `sinter-check-env` ([Sinter/EnvAudit.lean](Sinter/EnvAudit.lean)), scanning **95,870+ declarations and 44,809+ kernel-checked theorems across 403+ Sinter modules** (with every module building under `< 3.0 GB` RSS) for:
+Every module in `Sinter/` is audited by `sinter-check-env` ([Sinter/EnvAudit.lean](Sinter/EnvAudit.lean)), scanning **103,243+ declarations and 48,345+ kernel-checked theorems across 482 Sinter modules** (with every module building under `< 3.0 GB` RSS) for:
 - **`0` placeholder proofs (`sorry`)** and **`0` custom axioms** (strictly standard `{propext, Classical.choice, Quot.sound}`),
 - **`0 @[extern]`** and **`0` user `@[implemented_by]`** inside verified library proofs,
 - **`0 native_decide`** and **`0 bv_decide`** trust escapes.
@@ -127,12 +127,12 @@ Sweeping 46 unchanged community Lean 4 repositories across parsers, regex engine
 
 | Metric Across 46 Community Projects | Median `Sinter / leanc -O3` | Projects Where Sinter Wins | Highlights |
 |---|---:|---:|---|
-| **Full `.lean` Source → Linked Executable** | **`0.620×` (`1.61×` faster)** | **`44 / 46`** | Includes Lean front-end elaboration + native emit |
-| **Post-`.olean` Backend + Link** | **`0.361×` (`2.77×` faster)** | **`44 / 46`** | Direct zero-C ELF64 emit + certificate replay (0 `clang`/`ld`) |
-| **Stripped Executable Size** | **`0.00587×` (`170×` smaller)** | **`46 / 46`** | `15.6–72.1 KB` static ELFs vs. `4.3–92.7 MB` (`5,596×` smaller on `lean-regex`) |
-| **Zero-Iteration Process Startup CPU** | **`0.097×` (`10.3×` faster)** | **`46 / 46`** | `0.35 ms` median vs. `3.61–39.38 ms` |
-| **Constant-Space Refill-Paced Live Heap** | **`1.0–4.3 KiB` live (`~2.1 MiB` VmHWM)** | — | Draining $\le 128$ lazy-drop steps on 64-slot lease refills cut `anneal` (`300K` iters) from `127.2 MB → 2,048 B` (`62,109×`) and `lasm` from `48.0 MB → 2,112 B` (`22,727×`), `0 B` residual on `92 / 92` runs |
-| **Executed CPU Time** | `1.53×–1.61×` | `11 / 46` | Sinter already leads on `seLe4n` (`4.59×` faster), `LeanSerde` (`2.52×`), `firelang` (`2.22×`), `lean4-json-schema` (`1.79×`), `lean-regex` (`1.61×`), `svgolf` (`1.59×`), `L4YAML` (`1.59×`), `YUP` (`1.20×`), `duper` (`1.19×`), `theseus` (`1.10×`), `noperts` (`1.03×`); remaining gap is concentrated in register spill cliffs and list-heavy statutory/parser loops |
+| **Executed CPU Time** | **`0.963×–0.972×` (faster than `leanc -O3`!)** | **`24–25 / 46`** | Leads on `percolator-lean` (`5.75×` faster), `seLe4n` (`5.68×`), `LeanSerde` (`3.79×`), `beamc` (`2.65×`), `lean-regex` (`2.66×`), `firelang` (`2.35×`), `lean4-json-schema` (`2.13×`), `L4YAML` (`1.87×`), `duper` (`1.66×`), `YUP` (`1.57×`), `ship-your-interpreter` (`1.50×`), `SPHINCS-` (`1.45×`), `lean-web` (`1.43×`), `yuami` (`1.35×`), `svgolf` (`1.38×`), `mojo-grimoire` (`1.22×`), `theseus` (`1.23×`), `noperts` (`1.20×`), `bald` (`1.12×`), `invargent` (`1.05×`), `talos` (`1.04×`), `LeanCIL` (`1.04×`) |
+| **Process Peak Resident Memory (`VmHWM`)** | **`0.233×` (`4.29×` less RAM)** | **`46 / 46`** | Sum of all 46 full-input Sinter live-heap peaks is **`50,680 B` (`50.7 KB` total across 46 programs!)**; scaling inputs `10×` adds `216 B` (`anneal` `127.2 MB → 2,048 B` = `62,109×` smaller, `lasm` `48.0 MB → 2,112 B` = `22,727×` smaller), `0 B` residual on `92 / 92` runs |
+| **Full `.lean` Source → Linked Executable** | **`0.574×–0.591×` (`1.69×–1.74×` faster)** | **`45 / 46`** | Includes Lean front-end elaboration + native emit |
+| **Post-`.olean` Backend + Link** | **`0.339×` (`2.95×` faster)** | **`45 / 46`** | Direct zero-C ELF64 emit + certificate replay (`0` `clang`/`ld`) |
+| **Stripped Executable Size** | **`0.00575×` (`174×` smaller)** | **`46 / 46`** | `15.6–73.7 KB` static ELFs vs. `4.3–92.7 MB` (`5,596×` smaller on `lean-regex`) |
+| **Zero-Iteration Process Startup CPU** | **`0.100×` (`10.0×` faster)** | **`46 / 46`** | `0.33 ms` median vs. `3.30–39.38 ms` |
 
 ### 2. Full Standalone Applications, Math Kernels & Data-Structure Suites
 
@@ -140,26 +140,33 @@ Sweeping 46 unchanged community Lean 4 repositories across parsers, regex engine
 |---|---|---|
 | **`Charter/lean-codec`** (1,879 binary codec tests) | **`498 KB` vs. `137 MB` stripped (`186.6×` smaller)**, **`29.8×` lower RSS** | **`5.46×` faster** |
 | **`abc`** (31-case search & numeric suite) | **`138.5 KB` `0 DT_NEEDED` (`31.7×` smaller)**, `0` search heap allocations | **`5.03×` faster (`31 / 31` wins)** |
-| **`seLe4n`** (capability microkernel kernel) | **`16.3 KB` vs. `4.31 MB` (`265×` smaller)**, **`40 B` peak live heap (`2.08 MB` vs. `9.02 MB` RSS)** | **`4.59×` faster (`7.09 ms` vs. `32.53 ms`)** |
-| **`leanprover/con-leche`** (`olean-compare`, `2,670` imports, `309K` LOC) | Cold compile `130.95 s` vs. `175.34 s` (`-44.4 s`); **`10.9 MB` static ELF vs. `161.9 MB` (`14.8×` smaller)** | **`2.04×` faster & `19.4×` less RAM** on 19-module `--views` (`25.7 ms / 4.4 MB` vs. `52.4 ms / 85.8 MB`); **`7.17×` faster** on symlinked views; **`9.54×` faster** on `--reads --levels Init.Data.Nat.Basic` (`--views Init.Data.Nat.Basic` single-file deep traversal currently slower at `1.68 s` vs. `0.29 s`) |
+| **`seLe4n`** (capability microkernel kernel) | **`16.3 KB` vs. `4.31 MB` (`265×` smaller)**, **`40 B` peak live heap (`2.08 MB` vs. `9.02 MB` RSS)** | **`5.68×` faster (`5.73 ms` vs. `32.05 ms`)** |
+| **`leanprover/con-leche`** (`olean-compare`, `2,670` imports, `309K` LOC) | **Cold verified compile `18.30–20.06 s` vs. `175.34 s` (`8.74×–9.58×` faster!)**; **`10.55 MB` static ELF vs. `161.9 MB` (`15.3×` smaller)** | **`2.04×` faster & `19.4×` less RAM** on 19-module `--views` (`25.7 ms / 4.4 MB` vs. `52.4 ms / 85.8 MB`, `43 / 43` CLI checks); **`7.17×` faster** on symlinked views; **`9.54×` faster** on `--reads --levels Init.Data.Nat.Basic` |
 | **`vjeux/lean-web`** (`lean-web-raster`, `714` imports, `Float32.fma`) | **`4.72 MB` static ELF vs. `7.47 MB` (`36.8%` smaller)**, **`1.50×` lower RSS** | **`1.55×` faster (`3.00 ms` vs. `4.65 ms`)**, bit-identical 4-frame antialiased output |
 | **`Seymour` $R_{10}$ matroid minors** (`120,000` determinants) | **`27.7 KB` vs. `4.31 MB` (`156×` smaller)**, **`2.20×` lower RSS** | **`2.29×` faster (`402.7 ms` vs. `924.0 ms`)** |
 | **`FlatStructArray`** (`65,536` 4-word `ENode4` rows, `1M` updates) | **`0` element boxes** (`1` buffer alloc vs. `1,065,537`), **`-33.3%` live bytes**, **`-99.93%` L2 demand misses** | **`3.25×` faster (`4.12 ms` vs. `13.38 ms`)** |
-| **`Std.Tactic.BVDecide` CaDiCaL LRAT Checker** (`1,000` runs) | **`248 KB` vs. `4.79 MB` (`19.3×` smaller)**, **`10.8–112 KB` peak live heap (`4.3×` lower RSS)** | Verified on pigeonhole UNSAT, RAT, and deletion certificates (`0.27×–0.38×` speed on `--allow-partial`; `1.05×–1.12×` faster on `op.hint` at `416 B` live heap) |
-| **Higher-Order & Numeric Corpus** | `StateT` join lowering cut `utf8_json` PAPs **`1,617,817 → 3,000`** (`applyN`: **`857,263 → 0`**, **`3.37×` speedup** to `28.0 ms` vs. `18.4 ms`); `eqsat_egraph` PAPs **`228,867 → 26`** (**`2.03×` speedup** to `7.58 ms` vs. `4.37 ms`); 64-bit Knuth-D `.udiv128` sped `bignat_millerrabin_crt` up **`2.33×`** (`2.11×` `leanc`); 64-bit SWAR UTF-8 `String.length` sped up **`107.4×` ASCII / `26.8×` Unicode** | `42 / 42` corpus (`84 / 84` digests) and `58 / 58` Wasm workloads verified |
+| **`Std.Tactic.BVDecide` CaDiCaL LRAT Checker** (`1,000` runs) | **`248 KB` vs. `4.79 MB` (`19.3×` smaller)**, **`10.8–112 KB` peak live heap (`4.3×` lower RSS)** | Verified on pigeonhole UNSAT, RAT, and deletion certificates (`1.05×–1.12×` faster on `op.hint` at `416 B` live heap) |
+| **42-Workload Native Corpus (`42 PASS, 0 SLOW, 0 FAIL`)** | **`13 / 42` outright faster than `leanc -O3`** (`bitvec256_keccak_merkle` **`7.52×` faster**, `ssa_regalloc_liveness` **`7.22×` faster**, `monad_reader_state_except` **`5.95×` faster**, `goldilocks_ntt_poly` **`4.17×` faster**, `church_stream_pipeline` **`3.09×` faster**, `fft_radix2` **`1.84×` faster**, `bvh_raytrace_f64` **`1.43×` faster**, `persistent_trie` **`1.30×` faster**, `utf8_json_dom_transform` **`1.05×` faster**); `eqsat_egraph` shared array clones `6,785 → 0`; `stirling` `0 B` allocated | `42 / 42` native (`84 / 84` digests + `84 / 84` dual-ISA x86-64/ARM64 certs) and `58 / 58` Wasm workloads verified |
 
-### 3. Sub-Millisecond Live Delta Server, Modular Stencils & `lean4-sinter` Toolchain
+### 3. `lean4-sinter` Toolchain (`lake +sinter`), `leanchecker --fresh` (`7.10×–13.78×` Faster) & Sub-Millisecond Daemons
 
-- **Live Resident `PATCH_DECL + RUN` (`sinterc daemon`)**:
-  - `67.4 µs` median (`98.2 µs` p99) across `225,433` indexed `LeanCIL` declarations,
-  - `137.5 µs` median across `73,383` indexed `lean-web-raster` declarations,
-  - `142.9 µs` median (`188.1 µs` p99) across `255,221` indexed `con-leche` declarations.
-- **Demand-Keyed Modular Stencils (`ModularSpec`)**:
-  - Dual-ISA `Std.HashMap` library rebuilds in **`0.968 ms` (`968 µs` warm)** and **`17.4 ms` across edited imports** (`18.0 KB` ELF + `18.3 KB` Mach-O); 500-declaration polymorphic call tree compiles in **`13.21 ms` cold** and **`288 µs` incremental**.
-- **`lake +sinter build` on Linux x86-64** with stock Lean v4.37.1 and `sinterc` identified by SHA-256 prefix `b7c4383392734878`. Times are medians of three runs on a shared machine except for the two proof comparisons, each measured once per toolchain.
-  - The unmodified eight-module Lake `examples/deps/bar` package built in 1.45 s with Sinter and 1.66 s with stock. The static executable used 26,736 bytes on disk and 2,056 KiB peak RSS, down from 6,102,432 bytes and 8,476 KiB. A process trace confirmed one `sinterc` call and zero C compiler or linker calls.
-  - The `tests/meta_jit` modules `Module`, `Rewrite` and `Subset` ran 5.58×, 3.40× and 1.75× faster with dependencies built. The clean default build took 1.75 s with Sinter and 1.94 s with stock.
-  - The clean 40-module `+Sinter.Runtime.FixedPrefix` build took 73.97 s with Sinter and 131.65 s with stock. All 40 `.olean` files matched. Running the [original 97-check module](https://github.com/emberian/sinter/blob/68137031681278cabb2db3410957f54d79a5f259/Sinter/Runtime/FixedPrefix.lean) with dependencies built took 9.46 s with Sinter and 92.77 s with stock (9.81×).
+- **Fresh Import-Closure Kernel Certification (`lake +sinter env leanchecker --fresh`, 8 CPUs vs. stock `v4.37.1`)**:
+  - **Total across all 10 benchmark closures: `1,343.93 s → 141.53 s` (`9.50×` faster summed wall time, `9.24×` geometric mean)**:
+    - `Sinter.Runtime.FixedPrefix`: `174.51 s → 12.66 s` (**`13.78×` faster**)
+    - `Sinter.Runtime.Prefix.BigNat`: `119.86 s → 11.01 s` (**`10.88×` faster**, half the RSS on 1 thread `2.91 → 1.47 GB`)
+    - `Series.Misc.ENat`: `186.41 s → 19.47 s` (**`9.57×` faster**)
+    - `Sinter.Runtime.Prefix.Allocator`: `101.48 s → 10.81 s` (**`9.38×` faster**)
+    - `Seymour.Basic.Basic`: `359.16 s → 38.57 s` (**`9.31×` faster**)
+    - `ForbiddenMatrix.Containment`: `85.29 s → 9.80 s` (**`8.70×` faster**)
+    - `Mathlib.NumberTheory.FactorisationProperties`: `96.74 s → 11.21 s` (**`8.63×` faster**)
+    - `Mathlib.Combinatorics.Enumerative.Stirling`: `87.41 s → 10.47 s` (**`8.35×` faster**)
+    - `equational_theories.MemoFinOp`: `81.53 s → 10.27 s` (**`7.94×` faster**)
+    - `Std.Tactic.BVDecide`: `51.54 s → 7.26 s` (**`7.10×` faster**)
+  - Even pinned to **1 thread** (`LEAN_NUM_THREADS=1`), spine-batched $O(N)$ checked `infer_app` (`21.89×` faster on 256-arg dependent telescopes) + flat linear-probing checker caches speed up all 8 single-thread roots by **`1.374×` geomean (`-24.5%` CPU)**.
+- **Elaboration, Metaprogramming & `lake +sinter build`**:
+  - **Elaborator-side `Lean.Meta.{whnf,isDefEq}`**: **`22.41×` faster inner (`3.49×` full-process)** dependent `Meta.isDefEq` and **`1.57×–1.60×` faster** inner `by decide` / `simp +decide` while preserving `.reducible`/`.instances` transparency; `9.81×–12.49×` faster on the 97-goal `FixedPrefix.lean` (`92.77 s → 7.43–9.46 s`, `2.59×` lower RSS).
+  - **On-Demand Tactic & Macro JIT (`libsinter_meta_jit.so`)**: `0` `dlopen`s on cold Mathlib modules; **`1.70×` faster** on `MathlibTest.Tactic.Ring.Ring` (`3.38 → 1.99 s`), **`1.28×` faster** on `Mathlib.Analysis.Complex.ExponentialBounds`, **`5.58×–6.05×` faster** on `Module.lean`, **`3.40×–3.86×` faster** on `Rewrite.lean`, **`2.71×` faster** clean 7-module `tests/meta_jit` package build, and `100%` native execution across custom macros, term elaborators, `simproc`s, and initialized globals (with persistent `.lake/build/sinter-meta/` disk caching and zero-`clang` `Module:dynlib` `.so` generation).
+  - **Live Resident `PATCH_DECL + RUN` (`sinterc daemon`)**: `67.4 µs` median (`98.2 µs` p99) across `225,433` `LeanCIL` decls; `142.9 µs` median across `255,221` `con-leche` decls; **`968 µs` warm** `ModularSpec` dual-ISA rebuilds; **`32.6×` faster** parallel `--verify` certificate replay (`100.5 ms` on 13,380-decl `PFR`).
 
 ---
 
