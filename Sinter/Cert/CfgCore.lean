@@ -457,17 +457,24 @@ def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n 
     | some sl => checkArc a code g fn n sl false && checkArc a code g fn n sl true
     | none => false
 
+/-- Live inputs of each slot, in execution order, for graph inference. -/
+def liveSets (fn : SinterFunc) (b : Liveness.Flow) (ins : List RegSet) :=
+  (b.slots.foldr (init := (Liveness.liveOut ins b,[])) fun sl (after,sets) =>
+    let before := joinRegs (after.filter fun v => !(slotDefs sl).contains v) (slotUses fn sl)
+    (before,before :: sets)).2
+
 def entryTerms (n : Nat) := (List.range n).map fun i => Term.var i.toUInt16
 
 /-- The certificate uses the argument bank exposed by the selected
 machine. The source arity can exceed the size of this bank when only
 the available arguments are live. -/
-def supportedCfgFragmentWith (limit : Nat) (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
+def supportedCfgFragmentAt (limit : Nat) (a : ISA I) (code : ByteArray) (g : Graph I)
+    (m : SinterModule) (entry : Cursor) : Bool :=
   match m.funcs[m.entryFunc.toNat]? with
   | none => false
   | some fn =>
     g.nodes.all (checkNode a code g fn) &&
-    match fn.blocks[0]?, walk a code none ⟨a.base,a.args⟩ g.prologue with
+    match fn.blocks[0]?, walk a code none entry g.prologue with
     | some b, some v =>
       match fn.getArgs b.paramsOff b.paramsCnt with
       | some fs =>
@@ -476,6 +483,9 @@ def supportedCfgFragmentWith (limit : Nat) (a : ISA I) (code : ByteArray) (g : G
         g.nodes.any (matchesNode ⟨0,b.startOp⟩ (rename (fun _ => .lit 0) fs (entryTerms fs.length)) v)
       | none => false
     | _, _ => false
+
+def supportedCfgFragmentWith (limit : Nat) (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
+  supportedCfgFragmentAt limit a code g m ⟨a.base,a.args⟩
 
 def supportedCfgFragment (a : ISA I) (code : ByteArray) (g : Graph I) (m : SinterModule) : Bool :=
   supportedCfgFragmentWith 5 a code g m
@@ -585,15 +595,17 @@ private theorem emptyModels (ρ : Values) (n : Nat) :
   intro r
   simp [rdReg,Term.val]
 
-theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
-    (start : ∀ args : List UInt64, args.length ≤ limit → M.ready (M.entry args) a.base ∧
-      Holds (fun r => args[r.toNat]?.getD 0) a.args (M.file (M.entry args)))
-    {g : Graph I} {m : SinterModule}
-    (ok : supportedCfgFragmentWith limit a code g m = true)
+/-- Start at a checked intermediate register bank, e.g. after a
+machine-specific prologue whose steps have already been proved. -/
+theorem simulate_at (M : Semantics a code S) {limit : Nat}
+    {g : Graph I} {m : SinterModule} {entry : Cursor} {initial : S}
+    (ok : supportedCfgFragmentAt limit a code g m entry = true)
     {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
+    (start : args.length ≤ limit → M.ready initial entry.addr ∧
+      Holds (fun r => args[r.toNat]?.getD 0) entry.bank (M.file initial))
     (ev : evalModule fuel m args ar = some out) :
-    ∃ v sn t, out = .returned v ar sn ∧ M.reach (M.entry args) t ∧ M.final t v := by
-  unfold supportedCfgFragmentWith at ok
+    ∃ v sn t, out = .returned v ar sn ∧ M.reach initial t ∧ M.final t v := by
+  unfold supportedCfgFragmentAt at ok
   split at ok <;> try contradiction
   rename_i fn hm
   simp only [Bool.and_eq_true] at ok
@@ -614,7 +626,7 @@ theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
   have len := beq_iff_eq.mp hlen
   let ρ : Values := fun r => args[r.toNat]?.getD 0
   have bd : args.length ≤ limit := len ▸ small
-  obtain ⟨hr,hg⟩ := start args bd
+  obtain ⟨hr,hg⟩ := start bd
   obtain ⟨s,rs,hs,gs⟩ := walk_sound M hw hr (by trivial) hg
   have hbind := (emptyModels ρ fn.numRegs.toNat).bind fs (entryTerms fs.length) (by simpa using bounds)
   have init : (entryTerms fs.length).map (Term.val ρ) = args := by
@@ -631,6 +643,16 @@ theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
              regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
     ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
   exact ⟨v,sn,_,done,M.trans rs rt,ht⟩
+
+theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
+    (start : ∀ args : List UInt64, args.length ≤ limit → M.ready (M.entry args) a.base ∧
+      Holds (fun r => args[r.toNat]?.getD 0) a.args (M.file (M.entry args)))
+    {g : Graph I} {m : SinterModule}
+    (ok : supportedCfgFragmentWith limit a code g m = true)
+    {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
+    (ev : evalModule fuel m args ar = some out) :
+    ∃ v sn t, out = .returned v ar sn ∧ M.reach (M.entry args) t ∧ M.final t v := by
+  exact simulate_at M (entry := ⟨a.base,a.args⟩) ok (start args) ev
 
 theorem simulate_from (M : Semantics a code S) {g : Graph I} {m : SinterModule}
     (ok : supportedCfgFragment a code g m = true)

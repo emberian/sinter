@@ -50,11 +50,6 @@ private def paths (fw : X64.X64FuncWitness) (bi off : Nat) (sl : SinterSlot) :
       | _ => none
     return (seq,seq,off+p.bytes.length)
 
-private def liveSets (fn : SinterFunc) (b : Liveness.Flow) (ins : List RegSet) :=
-  (b.slots.foldr (init := (Liveness.liveOut ins b,[])) fun sl (after,sets) =>
-    let before := joinRegs (after.filter fun v => !(slotDefs sl).contains v) (slotUses fn sl)
-    (before,before :: sets)).2
-
 /-- Infer a candidate for a frameless entry, including fallthrough edges
 and both displacement widths. Arcs needing register shuffles can still
 be supplied directly to the checker. -/
