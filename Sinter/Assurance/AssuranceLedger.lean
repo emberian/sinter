@@ -312,7 +312,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Sinter.Perceus.Production.cutoff_repaired, ``ScalarABI.single, ``ScalarABI.resultSources,
        ``Ownership.Program.structured, ``Ownership.insert, ``Ownership.insert_scalar,
        ``OwnershipBoundary.freshen_insert, ``OwnershipBoundary.insert_remaining,
-       ``OwnershipBoundary.unique, ``OwnershipBoundary.no_fault, ``OwnershipBoundary.owned_iff],
+       ``OwnershipBoundary.unique, ``OwnershipBoundary.no_fault, ``OwnershipBoundary.owned_iff,
+       ``OwnershipBoundary.reserve_owned],
      #[``Sinter.Perceus.Production.DefaultArm.tooth_nonconstructor, ``OwnershipExample.tooth_capture_order,
        ``Literal.tooth_literals, ``Sinter.Perceus.Production.tooth_shadow,
        ``Sinter.Perceus.Production.tooth_fixed_budget, ``scoped_names, ``OwnershipBoundary.tooth_domains,
@@ -320,7 +321,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``OwnershipBoundary.tooth_repeated_label, ``OwnershipBoundary.repeated_label_obstruction,
        ``OwnershipBoundary.tooth_result_lane, ``OwnershipBoundary.result_lane_obstruction,
        ``OwnershipBoundary.tooth_declared_shape, ``OwnershipBoundary.tooth_low,
-       ``OwnershipBoundary.tooth_reserve, ``OwnershipBoundary.reserve_obstruction]⟩
+       ``OwnershipBoundary.tooth_reserve, ``OwnershipBoundary.tooth_reserve_borrow,
+       ``OwnershipBoundary.tooth_reserve_malformed]⟩
   else if contract == ``AnfToSsaLoweringSound then
     ⟨#[``Run.entered, ``TableFits.of_wf, ``Sinter.Perceus.AnfSsa.table_layout, ``Lowering.Simple.check,
        ``Lowering.suffix_at, ``Lowering.signature_only, ``Lowering.Domain.nested, ``Lowering.Domain.join_count,

@@ -2130,6 +2130,9 @@ def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .applyN fn as | .dispatch _ fn as => c.takeAll (fn :: as)
   | .runtimeCall (.numeric _) as => c.takeAll as
   | .runtimeCall (.natLiteral _) [] | .runtimeCall (.literal _) [] => some c
+  | .arrayReserve cap => if c.peek cap then some c else none
+  | .runtimeCall (.flat k .reserve) [cap] =>
+    if 1 ≤ k ∧ k ≤ 8 ∧ c.peek cap then some c else none
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
     if reuseFits k as.length then d.takeAll as else none
   | .directCall i as => c.callTo D i as
@@ -3237,6 +3240,25 @@ private theorem numericSound {op : NumOp} {as : List AnfAtom} (m : Match h R pe 
   intro k hk
   simp [evalRcRhs,tc,Bind.bind,Except.bind,mapped,answer,hk,store]
 
+private theorem reserveSound {cap : AnfAtom} (m : Match h R pe s c e) (b : Bank h R T e)
+    (read : c.peek cap = true)
+    (ev : evalPureRhs (n+1) D pe (.arrayReserve cap) = some pv) :
+    RhsResult E (.arrayReserve cap) h e pe s c c R T pv := by
+  obtain ⟨rc,_,p,src,rel⟩ := m.read read
+  simp only [evalPureRhs,src] at ev
+  cases p <;> try contradiction
+  cases ev
+  generalize val s cap = v at rc rel
+  cases rel
+  obtain ⟨bg,kg⟩ := allocate (pl := .array []) (R := owns e + R) (T := tickets e.reuses + T)
+    (h := h) (by change Balanced h (0 + _) _; rw [zCount]; exact b)
+  refine ⟨_,_,e,⟨1,?_⟩,.array (by decide) (getCell_allocFresh_self _ _) .nil,bg,
+    fun _ _ hr _ => kg _ _ hr,m.keep kg,.refl⟩
+  rintro (_|k) hk
+  · omega
+  simp [evalRcRhs,RcHeap.reserveArray,rc,Bind.bind,Except.bind,RcHeap.allocFresh]
+  rfl
+
 private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R pe s c e)
     (b : Bank h R T e) (lo : c.loans = []) (hc : checkRhs D c (.runtimeCall op as) = some d)
     (ev : evalPureRhs (n+1) D pe (.runtimeCall op as) = some pv) :
@@ -3244,6 +3266,27 @@ private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R
   unfold Bank at b
   cases op
   case numeric => exact numericSound m b lo hc ev
+  case flat k op =>
+    cases op <;> try contradiction
+    cases as with
+    | nil => contradiction
+    | cons cap xs =>
+      cases xs <;> try contradiction
+      simp only [checkRhs] at hc
+      split at hc <;> try contradiction
+      rename_i valid
+      cases hc
+      have width : 1 ≤ k ∧ k ≤ 8 := ⟨valid.1,valid.2.1⟩
+      have src : evalPureRhs (n+1) D pe (.arrayReserve cap) = some pv := by
+        rw [← ev]
+        cases he : evalPureAtom pe cap with
+        | none => simp [evalPureRhs,evalPureAtoms,he,RuntimeOp.evalPure]
+        | some v => cases v <;> simp [evalPureRhs,evalPureAtoms,he,RuntimeOp.evalPure,width,FlatOp.eval]
+      obtain ⟨v,g,z,⟨bound,run⟩,post⟩ := reserveSound (E := E) m b valid.2.2 src
+      refine ⟨v,g,z,⟨bound,?_⟩,post⟩
+      intro fuel le
+      rw [← run fuel le]
+      cases fuel <;> simp [evalRcRhs,width]
   all_goals cases as <;> simp only [checkRhs] at hc <;> try contradiction
   · rename_i x
     cases hc
@@ -3303,6 +3346,11 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
       simp [evalRcRhs,ta,tb,Bind.bind,Except.bind]
     · change Balanced _ (0 + _) _; rwa [zCount]
   | runtimeCall op as => exact runtimeSound m b lo hc ev
+  | arrayReserve cap =>
+    simp only [checkRhs] at hc
+    split at hc <;> try contradiction
+    cases hc
+    exact reserveSound m b (by assumption) ev
   | mkArray as =>
     obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
     simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv

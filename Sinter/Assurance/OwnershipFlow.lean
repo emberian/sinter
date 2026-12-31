@@ -21,6 +21,8 @@ inductive Op : AnfRhs → List AnfAtom → Prop where
   | numeric (op as) : Op (.runtimeCall (.numeric op) as) as
   | nat (n) : Op (.runtimeCall (.natLiteral n) []) []
   | bytes (bs) : Op (.runtimeCall (.literal bs) []) []
+  | reserve (cap) : Op (.arrayReserve cap) []
+  | flatReserve (k cap) (width : 1 ≤ k ∧ k ≤ 8) : Op (.runtimeCall (.flat k .reserve) [cap]) []
 
 variable {D : Decls} {bs os : Vars} {r : AnfRhs} {as : List AnfAtom} {x : AnfVar}
   {p b : AnfExp} {rep : SlotRep}
@@ -60,6 +62,15 @@ theorem Op.check {ts : List (Nat × Nat)} (op : Op r as) {zs : Vars}
     have pb := peek (ls := []) (ts := ts) (a := b) (os := zs) (bs := bs) (fun i hi => read i (by simp [rhsTouchesVar,hi]))
     rw [checkRhs,pa,pb]
     exact t
+  | reserve a =>
+    have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs) read
+    rw [checkRhs,pa]
+    exact t
+  | flatReserve k a width =>
+    have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs)
+      (fun i hi => read i (by simp [rhsTouchesVar,hi]))
+    rw [checkRhs,ite_eq_left ⟨width.1,width.2,pa⟩]
+    exact t
   | _ => exact t
 
 def keep (J : JoinEnv) (x : AnfVar) (b : AnfExp) (v : AnfVar) :=
@@ -86,6 +97,10 @@ theorem emitted (J : JoinEnv) (op : Op r as) (fresh : x ∉ os) (D : Decls) (n f
   have no (g l : AnfVar → Bool) : ((os.filter g).filter l).contains x = false := by
     simp [fresh]
   have fl (xs : Vars) : xs.filter (fun _ => true) = xs := List.filter_eq_self.mpr (by simp)
+  have borrowed (a : AnfAtom) (i : Nat) :
+      ([a].filterMap atomVarOpt).contains i = [a].any (atomTouchesVar i) := by
+    apply Bool.eq_iff_iff.mpr
+    cases a <;> simp [atomVarOpt,atomTouchesVar]
   cases op
   case' move a => cases a
   all_goals
@@ -93,7 +108,11 @@ theorem emitted (J : JoinEnv) (op : Op r as) (fresh : x ∉ os) (D : Decls) (n f
       List.head?_cons,Option.getD_some,List.partition_eq_filter_filter,Bool.false_and,
       Bool.not_false,Bool.true_and,Bool.false_or,Bool.and_false,List.contains_nil,no,fl,Bool.false_eq_true,
       Bool.and_true,Option.isSome_none,Option.any_none,↓reduceIte]
-    exact ⟨_,rfl⟩
+    first | exact ⟨_,rfl⟩
+          | simp only [FlatOp.consumes,↓reduceIte,List.drop_zero,List.take_zero,
+              List.filterMap_nil,List.contains_nil,borrowed,rhsTouchesVar,Bool.not_false,
+              Bool.true_and,Bool.and_self,Bool.or_self,no,Bool.false_eq_true]
+            exact ⟨_,rfl⟩
 
 theorem letCore {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as)
     (fresh : x ∉ os ∧ x ∉ bs) (free : x ∉ reserved js) (disjoint : x ∉ vars as)
@@ -191,6 +210,8 @@ theorem Op.live {s : VarBits} (op : Op r as) (ok : s.Valid) :
   | ctor | array | pap | data | numeric => exact atoms_live as ok
   | apply f xs | dispatch _ f xs => exact atoms_live (f::xs) ok
   | nat | bytes => exact ⟨ok,fun _ => rfl⟩
+  | reserve cap => exact atom_live cap ok
+  | flatReserve _ cap _ => exact atoms_live [cap] ok
 
 theorem retStep {J : JoinEnv} {js : Joins} {a : AnfAtom} (nd : os.Nodup)
     (read : ∀ i, atomTouchesVar i a = true → i ∈ os ∨ i ∈ bs)

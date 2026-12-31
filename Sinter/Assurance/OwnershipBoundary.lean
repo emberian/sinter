@@ -320,35 +320,93 @@ def low : AnfModule :=
     intro d hd
     obtain rfl := List.mem_singleton.mp hd
     exact .inl (.bind (.numeric _ _) (.ret _))
-  · rw [RuntimeOp.numeric_eq, if_neg (by decide)]
+  · rw [RuntimeOp.numeric_eq, ite_eq_right (by decide)]
 
 def emptyArray (r : AnfRhs) : AnfModule :=
   ⟨[{name := "empty",params := [],body := .letVal 0 r (.ret (.var 0))}],0⟩
 
-def reserve := emptyArray (.runtimeCall (.flat 1 .reserve) [.scalar 0])
+def reserveAt (k : Nat) (cap : UInt64) :=
+  emptyArray (.runtimeCall (.flat k .reserve) [.scalar cap])
 
-/- Even a validated flat-array allocation can fail at the RC boundary.
-Both source programs return an empty array, without input or recursion. -/
+def reserve := reserveAt 1 0
+
+/-- Capacity and stride do not contribute any initialized fields. The
+    compiled call owns exactly the fresh empty array at address zero. -/
+theorem reserve_owned (k : Nat) (cap : UInt64) (width : 1 ≤ k ∧ k ≤ 8) :
+    Owned (perceusCompileModule (reserveAt k cap)) [] (.array []) (.ptr 0)
+      {cells := #[.live 1 (.array [])],freshAllocs := 1} := by
+  have wf : PureWf (reserveAt k cap) := by
+    refine ⟨single_scope (by fresh_names) rfl,?_⟩
+    simp [ScalarABI,reserveAt,emptyArray,scalarDecl,Syntax.results,Syntax.resultOp,
+      Syntax.runtimeShape,width.1,width.2]
+    exact ⟨rfl,rfl⟩
+  have src : evalPureModule 4 (reserveAt k cap) [] = some (.array []) := by
+    change (match (RuntimeOp.flat k .reserve).evalPure (some [.scalar cap]) with
+      | some v => some v | none => none) = _
+    simp [RuntimeOp.evalPure,width,FlatOp.eval]
+  have run : evalRcModule 8 (perceusCompileModule (reserveAt k cap)) [] =
+      .ok (.ptr 0,{cells := #[.live 1 (.array [])],freshAllocs := 1}) := by
+    let ds := (perceusCompileModule (reserveAt k cap)).funcs
+    change (do
+      let (v,g,z) ← evalRcRhs 7 ds {} {} (.runtimeCall (.flat k .reserve) [.scalar cap])
+      evalRcExp 7 ds g (z.bindOwned 0 v) [] (.ret (.var 0))) = _
+    rw [evalRcRhs,ite_eq_left width]
+    rfl
+  obtain ⟨r,h,own⟩ := Ownership.insert_scalar wf (by
+    intro d hd
+    obtain rfl := List.mem_singleton.mp hd
+    exact .inl (.bind (.flatReserve _ _ width) (.ret _))) src
+  obtain ⟨rfl,rfl⟩ := unique own run
+  exact own
+
+/- The validated flat reserve and ordinary empty array both return a
+single live shell. -/
 open Ir in
 #tooth tooth_reserve :
     PureWf reserve ∧ checkModuleWf (linked (perceusCompileModule reserve)) = true ∧
     evalPureModule 4 reserve [] = some (.array []) ∧
-    evalRcModule 8 (perceusCompileModule reserve) [] = .error .typeMismatch ∧
+    evalRcModule 8 (perceusCompileModule reserve) [] =
+      .ok (.ptr 0,{cells := #[.live 1 (.array [])],freshAllocs := 1}) ∧
+    (∃ r h, Owned (perceusCompileModule reserve) [] (.array []) r h) ∧
     PureWf (emptyArray (.mkArray [])) ∧
     evalPureModule 4 (emptyArray (.mkArray [])) [] = some (.array []) ∧
     ∃ r h, Owned (perceusCompileModule (emptyArray (.mkArray []))) [] (.array []) r h := by
   have wf : PureWf (emptyArray (.mkArray [])) := ⟨single_scope (by fresh_names) rfl,rfl⟩
-  refine ⟨⟨single_scope (by fresh_names) rfl,rfl⟩,?_,rfl,rfl,wf,rfl,?_⟩
+  refine ⟨⟨single_scope (by fresh_names) rfl,rfl⟩,?_,rfl,rfl,
+    ⟨_,_,reserve_owned 1 0 (by decide)⟩,wf,rfl,?_⟩
   · rw [linked_wf_suffix]; witness_refl
   · refine Ownership.insert_scalar (k := 4) wf ?_ rfl
     intro d hd
     obtain rfl := List.mem_singleton.mp hd
     exact .inl (.bind (.array _) (.ret _))
 
-theorem reserve_obstruction : ¬ PerceusRcHeapSound := by
-  intro sound
-  obtain ⟨wf,_,ev,fault,_⟩ := tooth_reserve
-  obtain ⟨_,_,own⟩ := sound.insert wf.1 wf.2.resultSources ev
-  exact no_fault own (by decide) fault
+/-- Read a capacity twice and release both unused allocations. -/
+def readCapacity : AnfModule :=
+  ⟨[{name := "capacity",params := [(0,.owned)],
+     body := .letVal 1 (.runtimeCall (.flat 8 .reserve) [.var 0])
+       (.letVal 2 (.arrayReserve (.var 0)) (.ret (.var 0)))}],0⟩
+
+#tooth tooth_reserve_borrow :
+    ∀ cap : UInt64, evalRcModule 8 (perceusCompileModule readCapacity) [.scalar cap] =
+      .ok (.scalar cap,{cells := #[.free,.free],freshAllocs := 2,freeCount := 2}) ∧
+    ∃ r h, Owned (perceusCompileModule readCapacity) [.scalar cap] (.scalar cap) r h := by
+  intro cap
+  have wf : PureWf readCapacity := ⟨single_scope (by fresh_names) rfl,rfl⟩
+  refine ⟨rfl,Ownership.insert_scalar (k := 4) wf ?_ rfl⟩
+  intro d hd
+  obtain rfl := List.mem_singleton.mp hd
+  exact .inl (.bind (.flatReserve _ _ (by decide)) (.bind (.reserve _) (.ret _)))
+
+#tooth tooth_reserve_malformed :
+    evalPureModule 4 (reserveAt 0 1) [] = none ∧
+    evalRcModule 8 (perceusCompileModule (reserveAt 0 1)) [] = .error .typeMismatch ∧
+    evalPureModule 4 (reserveAt 9 1) [] = none ∧
+    evalRcModule 8 (perceusCompileModule (reserveAt 9 1)) [] = .error .typeMismatch ∧
+    evalRcRhs 1 [] {} {} (.runtimeCall (.flat 1 .reserve) []) = .error .typeMismatch ∧
+    evalRcRhs 1 [] {} {} (.runtimeCall (.flat 1 .reserve) [.scalar 1,.scalar 2]) =
+      .error .typeMismatch ∧
+    evalPureModule 4 readCapacity [.array []] = none ∧
+    evalRcModule 8 (perceusCompileModule readCapacity) [.array []] = .error .typeMismatch :=
+  ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 end Sinter.Assurance.OwnershipBoundary

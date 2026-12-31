@@ -31,7 +31,7 @@ private theorem Op.renamed {r as} (op : Op r as) (s : State) :
     Op (rhs s r) (as.map (atom s.vars)) ∧ ∀ i, rhsTouchesVar i (rhs s r) = true →
       ∃ j, rhsTouchesVar j r = true ∧ i = s.vars.read j := by
   constructor
-  · cases op <;> simp only [rhs,List.map_nil,List.map_cons] <;> constructor
+  · cases op <;> simp only [rhs,List.map_nil,List.map_cons] <;> constructor <;> assumption
   intro i hi
   cases op with
   | move a => exact atom_src s a i hi
@@ -45,6 +45,8 @@ private theorem Op.renamed {r as} (op : Op r as) (s : State) :
   | apply f xs | dispatch _ f xs => exact atoms_src s (f::xs) i hi
   | ctor | array | pap | data | numeric => exact atoms_src s as i hi
   | nat | bytes => contradiction
+  | reserve cap => exact atom_src s cap i hi
+  | flatReserve _ cap _ => exact atoms_src s [cap] i hi
 
 private theorem Flow.rename {b} (src : Flow b) (s : State) (xs : Vars)
     (scope : ∀ i, expMentionsVar i b = true → s.vars.read i ∈ xs) :

@@ -68,6 +68,8 @@ theorem rhs_scope {m : AnfModule} {Γ : Syntax.Scope} {r : AnfRhs}
   · exact atoms_scope ok use
   · contradiction
   · contradiction
+  · exact atom_scope ok use
+  · exact atoms_scope ok use
 
 private theorem flow_scope {strict : Bool} {m : AnfModule} {Γ : Syntax.Scope} {e : AnfExp} {i : AnfVar}
     (src : Flow e) (ok : Syntax.body m Γ [] e strict = true)

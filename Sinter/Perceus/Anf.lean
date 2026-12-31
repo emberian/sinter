@@ -1244,6 +1244,14 @@ theorem tooth_ref_heap :
     h.evalRef 8 .put [.ptr 1,.scalar 0] = .error .typeMismatch :=
   ⟨rfl,rfl,rfl,(by intro h; cases h),rfl⟩
 
+/-- Both array layouts borrow the capacity and own only the initialized
+    prefix. Reserving space starts with one live shell and no children. -/
+def RcHeap.reserveArray (h : RcHeap) (env : RcEnv) (cap : AnfAtom) :
+    Except RcFault (RcVal × RcHeap × RcEnv) := do
+  let .scalar _ ← env.peekAtom cap | throw .typeMismatch
+  let (a,g) := h.allocFresh (.array [])
+  return (.ptr a,g,env)
+
 mutual
 def evalRcApply (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap)
     (fnVal : RcVal) (argVals : List RcVal) : Except RcFault (RcVal × RcHeap) :=
@@ -1309,6 +1317,8 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
     | .runtimeCall (.natLiteral n) [] =>
       let (v,g) := h.storePayload (.encode n)
       .ok (v,g,env)
+    | .runtimeCall (.flat k .reserve) [cap] =>
+      if 1 ≤ k ∧ k ≤ 8 then h.reserveArray env cap else .error .typeMismatch
     | .runtimeCall (.ref op) args => do
       let (vs,rest) ← env.consumeAtoms args
       let (out,after) ← h.evalRef fuel' op vs
@@ -1412,10 +1422,7 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
       let (evals, env') ← env.consumeAtoms elems
       let (addr, h') := h.allocFresh (.array evals)
       .ok (.ptr addr, h', env')
-    | .arrayReserve cap => do
-      let .scalar _ ← env.peekAtom cap | throw .typeMismatch
-      let (a,h') := h.allocFresh (.array [])
-      return (.ptr a,h',env)
+    | .arrayReserve cap => h.reserveArray env cap
     | .arrayReplicate count val => do
       let .scalar n ← env.peekAtom count | throw .typeMismatch
       let (v,env') ← env.consumeAtom val
