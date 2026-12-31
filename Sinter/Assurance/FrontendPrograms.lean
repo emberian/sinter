@@ -27,7 +27,7 @@ private def mulCode : Prefix := fun k =>
 
 private def operations : Prefix := fun k => addCode (mulCode k)
 
-private theorem calc_plan (a b : Nat) (small : (a+b)*3 < 2^62) :
+private theorem calc_plan (a b : Nat) :
     Emits calcEnv (erasedAnf raw) [1,2] (context [1,2] [.nat a,.nat b])
       calcBody (.nat ((a+b)*3)) operations (.var 5) [5,4,3,1,2] := by
   let d := ((erasedAnf raw).funcs[1]?).getD default
@@ -35,27 +35,26 @@ private theorem calc_plan (a b : Nat) (small : (a+b)*3 < 2^62) :
   have load : (erasedAnf raw).funcs[1]? = some d := by witness_refl
   have arity : d.params = [] := by witness_refl
   have code : d.body = .ret (.scalar 3) := by witness_refl
-  have sum : a+b < 2^62 := by omega
   exact .letE (f := addCode) (g := mulCode) (Δ := [3,1,2])
     (.binary (d := 3) (Θ := [1,2]) (.var (i := 1) (v := .nat a) (a := .var 1) rfl rfl) (.var (i := 0) (a := .var 2) rfl rfl)
-      (.add a b sum) (by decide))
+      (.add a b) (by decide))
     (.beta (f := id) (g := mulCode) (.var (i := 0) (v := .nat (a+b)) (a := .var 3) rfl rfl)
       (.binary (d := 5) (Θ := [4,3,1,2]) (.var (i := 0) (v := .nat (a+b)) (a := .var 3) rfl rfl)
         (.call (Γ := [3,1,2]) (d := 4) (worker := d) (i := 1) decl (.immediate 3 (by decide)) load arity code (by decide))
-        (.mul _ _ sum (by decide) small) (by decide)))
+        (.mul _ _) (by decide)))
 
 /-- Two live binders, a shared sum, a beta redex and a delta call.
 The eraser emits a separate constant worker. The simulation is transported
 through the optimizer, which is free to inline that worker. -/
-theorem compute (a b : Nat) (small : (a+b)*3 < 2^62) {vs}
+theorem compute (a b : Nat) {vs}
     (args : Arguments (output calcEnv).funcs [.nat a,.nat b] vs) :
     CicSemantics calcEnv root ⟨[.nat a,.nat b],.nat ((a+b)*3)⟩ ∧
     ∃ w, Represents (output calcEnv).funcs (.nat ((a+b)*3)) w ∧
       ∃ k, evalPureModule k (output calcEnv) vs = some w := by
   have arity : (main (erasedAnf raw)).params.map Prod.fst = [1,2] := by witness_refl
   have src : Invoke calcEnv [] (lam nat (lam nat calcBody)) [.nat a,.nat b] (.nat ((a+b)*3)) :=
-    .bind (.bind (.done (calc_plan a b small).source))
-  have plan := calc_plan a b small
+    .bind (.bind (.done (calc_plan a b).source))
+  have plan := calc_plan a b
   rw [← arity] at plan
   have result := production_math (body := lam nat (lam nat calcBody)) (e := calcBody) (ps := []) (ty := piE nat (piE nat nat))
     (st := raw) (rules := []) (d := main (erasedAnf raw))
@@ -161,9 +160,12 @@ private theorem pred_succ (n : Nat) (h : n+1 < 2^62) :
   have run : evalPureExp 4 (output predEnv).funcs [(0,.scalar (n+1).toUInt64)] [] predCode =
       some (.scalar n.toUInt64) := by
     apply pred_step
-    · simp [RuntimeOp.evalPure,NumOp.evalSmall,NumOp.arity,guard,word]
-    · have bound : n < 4611686018427387904 := by omega
-      simp [RuntimeOp.evalPure,NumOp.evalSmall,NumOp.arity,guard,word,bound]
+    · simp [RuntimeOp.evalPure,PureVal.payload?,NumOp.evalPayload,PureVal.ofPayload,
+        NumOp.evalSmall,NumOp.arity,guard,word]
+    · have sub := RuntimeOp.numeric_arithmetic .sub (n+1) 1
+      change (RuntimeOp.numeric .sub).evalPure (some [.nat (n+1),.nat 1]) = some (.nat n) at sub
+      rw [eq _ h,eq n (by omega)] at sub
+      exact sub
   have step (ds : Table) (run : evalPureExp 4 ds [(0,.scalar (n+1).toUInt64)] [] predCode =
       some (.scalar n.toUInt64)) : evalPureExp 4 ds [(0,.nat (n+1))] [] predCode = some (.nat n) := by
     rw [eq _ h,eq n (by omega)]

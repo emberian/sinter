@@ -37,12 +37,12 @@ private theorem signed_word (i : Int) (h : Fits i) :
   unfold Fits at h
   exact Int64.toInt_ofInt_of_le (by omega) (by omega)
 
-/-- The production numeric primitive operates on immediates in the
-pure interpreter. ExactNat is the separate limb-aware path. -/
+/-- Both natural arithmetic paths support arbitrary magnitudes.
+Signed arithmetic retains its immediate range premises. -/
 inductive Binary : KName → RuntimeOp → BoundaryValue → BoundaryValue → BoundaryValue → Prop where
-  | add (a b : Nat) (small : a+b < 2^62) :
+  | add (a b : Nat) :
       Binary (.mkStr2 "Nat" "add") (.numeric .add) (.nat a) (.nat b) (.nat (a+b))
-  | mul (a b : Nat) (ha : a < 2^62) (hb : b < 2^62) (small : a*b < 2^62) :
+  | mul (a b : Nat) :
       Binary (.mkStr2 "Nat" "mul") (.numeric .mul) (.nat a) (.nat b) (.nat (a*b))
   | exactAdd (a b : Nat) :
       Binary (.mkStr2 "Nat" "add") (.exactNat .add) (.nat a) (.nat b) (.nat (a+b))
@@ -66,18 +66,12 @@ theorem Binary.eval {n : KName} {op : RuntimeOp} {p q : PureVal}
   | exactMul a b =>
     rw [nat_unique left,nat_unique right]
     exact ⟨_,nat_rep ds _,NatIter.arithmetic .mul a b⟩
-  | add a b h =>
-    obtain ⟨ea,wa⟩ := small_nat (show a < 2^62 by omega)
-    obtain ⟨eb,wb⟩ := small_nat (show b < 2^62 by omega)
-    refine ⟨_,nat_rep ds _,?_⟩
-    rw [nat_unique left,nat_unique right,ea,eb,(small_nat h).1]
-    simp [RuntimeOp.evalPure,NumOp.evalSmall,NumOp.arity,guard,wa,wb,h]
-  | mul a b ha hb h =>
-    obtain ⟨ea,wa⟩ := small_nat ha
-    obtain ⟨eb,wb⟩ := small_nat hb
-    refine ⟨_,nat_rep ds _,?_⟩
-    rw [nat_unique left,nat_unique right,ea,eb,(small_nat h).1]
-    simp [RuntimeOp.evalPure,NumOp.evalSmall,NumOp.arity,guard,wa,wb,h]
+  | add a b =>
+    rw [nat_unique left,nat_unique right]
+    exact ⟨_,nat_rep ds _,RuntimeOp.numeric_arithmetic .add a b⟩
+  | mul a b =>
+    rw [nat_unique left,nat_unique right]
+    exact ⟨_,nat_rep ds _,RuntimeOp.numeric_arithmetic .mul a b⟩
   | signed a b ha hb h =>
     cases left
     cases right
@@ -86,14 +80,15 @@ theorem Binary.eval {n : KName} {op : RuntimeOp} {p q : PureVal}
     rw [ite_eq_left ha,ite_eq_left hb,ite_eq_left h]
     have wa := signed_word a ha
     have wb := signed_word b hb
-    change (do
-      let w ← (if decide (-(2^61) ≤ a.toInt64.toUInt64.toInt64.toInt + b.toInt64.toUInt64.toInt64.toInt) &&
+    have hs : NumOp.iadd.evalSmall [a.toInt64.toUInt64,b.toInt64.toUInt64] =
+        some (a+b).toInt64.toUInt64 := by
+      change (if decide (-(2^61) ≤ a.toInt64.toUInt64.toInt64.toInt + b.toInt64.toUInt64.toInt64.toInt) &&
         decide (a.toInt64.toUInt64.toInt64.toInt + b.toInt64.toUInt64.toInt64.toInt < 2^61)
         then some (a.toInt64.toUInt64.toInt64.toInt + b.toInt64.toUInt64.toInt64.toInt).toInt64.toUInt64
-        else none)
-      pure (PureVal.scalar w) : Option PureVal) = _
-    rw [wa,wb,decide_eq_true h.1,decide_eq_true h.2]
-    rfl
+        else none) = _
+      rw [wa,wb,decide_eq_true h.1,decide_eq_true h.2]
+      rfl
+    simp [RuntimeOp.evalPure,PureVal.payload?,NumOp.evalPayload,hs,PureVal.ofPayload]
 
 end
 
