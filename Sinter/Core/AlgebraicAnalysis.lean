@@ -509,5 +509,161 @@ theorem affine_sound {n : Counts} {act : Action → Relation}
     obtain ⟨g,rfl,hg⟩ := ha step
     exact hg back
 
+/-! Guarded natural recurrences. The incoming edge must establish the
+    half-open guard on *each* traversal. A modular ADD alone does not
+    imply a lower bound. Unrecognized paths lose all register facts. -/
+namespace Guarded
+open Sinter.Ir
+
+inductive Term where
+  | reg (v : VReg) (k : Nat)
+  | lit (w : UInt64)
+  | ult (x y : VReg)
+  | top
+  deriving DecidableEq, Inhabited
+
+abbrev Map := VReg → Term
+
+def Term.add (n : Nat) : Term → Term
+  | .reg x k => .reg x (k+n)
+  | .lit w => .lit (w + n.toUInt64)
+  | .ult x y => if n = 0 then .ult x y else .top
+  | .top => .top
+
+def subst (a : Map) : Term → Term
+  | .reg x n => (a x).add n
+  | .ult x y => if a x = .reg x 0 ∧ a y = .reg y 0 then .ult x y else .top
+  | t => t
+
+def idMap : Map := fun x => .reg x 0
+def forget : Map := fun _ => .top
+
+def Tracks (a : Map) (x y : Registers) : Prop :=
+  ∀ d, match a d with
+    | .reg v k => y d = x v + k.toUInt64
+    | .lit w => y d = w
+    | .ult v w => y d = evalCmp .ult false (x v) (x w)
+    | .top => True
+
+theorem id_ok (x : Registers) : Tracks idMap x x := by
+  intro d
+  simp [idMap]
+
+theorem Tracks.reg {a x y d v k} (t : Tracks a x y) (h : a d = .reg v k) :
+    y d = x v + k.toUInt64 := by simpa only [h] using t d
+
+theorem Tracks.lit {a x y d w} (t : Tracks a x y) (h : a d = .lit w) :
+    y d = w := by simpa only [h] using t d
+
+theorem Tracks.keep {a x y d} (t : Tracks a x y) (h : a d = .reg d 0) :
+    y d = x d := by simpa using t.reg h
+
+theorem Tracks.ult {a x y d v w} (t : Tracks a x y) (h : a d = .ult v w) :
+    y d = evalCmp .ult false (x v) (x w) := by simpa only [h] using t d
+
+theorem Tracks.seq {a b x y z} (s : Tracks a x y) (t : Tracks b y z) :
+    Tracks (fun d => subst a (b d)) x z := by
+  intro d
+  dsimp only
+  cases e : b d with
+  | top => trivial
+  | lit => exact t.lit e
+  | ult u v =>
+    by_cases h : a u = .reg u 0 ∧ a v = .reg v 0
+    · simp [subst,h,t.ult e,s.keep h.1,s.keep h.2]
+    · simp [subst,h]
+  | reg v k =>
+    have r := s v
+    rw [t.reg e]
+    cases f : a v <;> simp [subst,Term.add,f,Nat.toUInt64,UInt64.ofNat_add,UInt64.add_assoc] at r ⊢
+    all_goals first | simp [r,UInt64.add_assoc]; done | by_cases z : k = 0 <;> simp [z,r]
+
+structure Summary where
+  out : Map
+  stride : Option Nat := none
+
+def close (i : VReg) (cap : Nat) (a : Summary) : Option Nat :=
+  match a.out i with
+  | .reg v k => if v = i ∧ cap + k ≤ 2^64 then some k else none
+  | _ => none
+
+variable (letter : Action → Map) (i : VReg) (cap : Nat)
+
+def domain : KleeneSummary Summary where
+  zero := ⟨forget,none⟩
+  one := ⟨idMap,none⟩
+  letter a := ⟨letter a,none⟩
+  seq a b := ⟨fun d => subst a.out (b.out d),none⟩
+  alt a b := ⟨fun d => if a.out d = b.out d then a.out d else .top,none⟩
+  star _ a := ⟨forget,close i cap a⟩
+
+def paths : KleeneSummary Relation where
+  zero _ _ := False
+  one := Eq
+  letter a := Tracks (letter a)
+  seq a b x z := ∃ y, a x y ∧ b y z
+  alt a b x y := a x y ∨ b x y
+  star _ a x y := ∃ k, Power (fun u v => (u i).toNat < cap ∧ a u v) k x y
+
+def Covers (j : VReg) (r : Relation) (a : Summary) :=
+  ∀ ⦃x y⦄, r x y → Tracks a.out x y ∧ ∀ c, a.stride = some c →
+    ∃ k, Advance c (x j).toNat k (y j).toNat
+
+theorem sound (r : SRegion) :
+    Covers i ((paths letter i cap).fold r) ((domain letter i cap).fold r) := by
+  apply KleeneSummary.fold_sound
+  constructor
+  · intro x y h; contradiction
+  · intro x y h
+    change x = y at h
+    subst y
+    exact ⟨id_ok _,fun _ e => by contradiction⟩
+  · intro a x y h; exact ⟨h,fun _ e => by contradiction⟩
+  · intro a b f g ha hb x z run
+    obtain ⟨y,l,r⟩ := run
+    exact ⟨(ha l).1.seq (hb r).1,fun _ e => by contradiction⟩
+  · intro a b f g ha hb x y run
+    refine ⟨?_,fun _ e => by contradiction⟩
+    intro d
+    dsimp only [domain]
+    by_cases eq : f.out d = g.out d
+    · rw [ite_eq_left eq]
+      rcases run with h|h
+      · exact (ha h).1 d
+      · rw [eq]; exact (hb h).1 d
+    · rw [ite_eq_right eq]; trivial
+  · intro h a f ha x y run
+    refine ⟨fun _ => trivial,?_⟩
+    intro c eq
+    change close i cap f = some c at eq
+    unfold close at eq
+    split at eq <;> try contradiction
+    rename_i v k e
+    split at eq <;> try contradiction
+    rename_i test
+    obtain ⟨rfl,bound⟩ := test
+    cases eq
+    obtain ⟨count,hk⟩ := run
+    refine ⟨count,?_⟩
+    induction hk with
+    | zero => exact .initial
+    | @succ j x y z _ step ih =>
+      obtain ⟨inside,act⟩ := step
+      rw [(ha act).1.reg e,UInt64.toNat_add]
+      have small : c < 2^64 := by omega
+      rw [show c.toUInt64.toNat = c by simp [Nat.toUInt64, Nat.mod_eq_of_lt small],
+        Nat.mod_eq_of_lt (by omega)]
+      exact .next ih
+
+theorem interval {x y : Registers} {r : SRegion} {c : Nat}
+    (h : ((domain letter i cap).fold r).stride = some c)
+    (path : (paths letter i cap).fold r x y) :
+    (x i).toNat ≤ (y i).toNat ∧ ∃ k, (y i).toNat = (x i).toNat + k*c := by
+  obtain ⟨k,run⟩ := (sound letter i cap r path).2 c h
+  have eq := (advance_iff ..).mp run
+  unfold value at eq
+  exact ⟨by omega,k,eq⟩
+
+end Guarded
 end AlgebraicAnalysis
 end Sinter.Core

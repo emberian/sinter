@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.RegionLift
+import Sinter.Core.AlgebraicAnalysis
 import Sinter.Core.RegionPass
 
 set_option autoImplicit false
@@ -500,4 +501,152 @@ def analysis : Analysis RegionFacts where
         · subst e; rfl
         · simpa [Binding.valid,eq] using hg.2 b mem
 
+namespace LoopFacts
+open AlgebraicAnalysis AlgebraicAnalysis.Guarded
+
+def bank (s : ExecState) : Registers := rdReg s.regs
+
+def rhs : Expr → Term
+  | .lit _ w => .lit w
+  | .mov _ v => .reg v 0
+  | .imm .add64 x n => .reg x (UInt64.ofBitVec (n.toBitVec.signExtend 64)).toNat
+  | .cmp .ult false x y => .ult x y
+  | _ => .top
+
+def letter (n : Nat) : Action → Guarded.Map
+  | .atom (.edge e) => fun d =>
+    if d.toNat < n then .reg (origin d e.params.toList e.args.toList d) 0 else .top
+  | .effect op => match instruction op with
+    | .step (.set a) => fun d =>
+      if d = a.dst then (if d.toNat < n then rhs a.expr else .top) else .reg d 0
+    | _ => fun d => if (effectFoot op).free d then .reg d 0 else .top
+  | _ => forget
+
+theorem edge (e : Edge) : Tracks (letter s.regs.size (.atom (.edge e))) (bank s) (bank (e.bind s)) := by
+  intro d
+  by_cases h : d.toNat < s.regs.size
+  · simpa [letter,bank,h,Edge.bind] using origin_ok d s.regs e.params.toList e.args.toList s.regs d h rfl
+  · simp [letter,h]
+
+private theorem rhs_ok {e : Expr} {v : Value} (h : e.eval s = some v) :
+    match rhs e with
+    | .reg x k => v.1 = bank s x + k.toUInt64
+    | .lit w => v.1 = w
+    | .ult x y => v.1 = evalCmp .ult false (bank s x) (bank s y)
+    | .top => True := by
+  cases e <;> try trivial
+  case imm op x n => cases op <;> first | trivial | simp [Expr.eval,evalAlu] at h; subst v; simp [rhs,bank]
+  case cmp cc w x y => cases cc <;> cases w <;> first | trivial | cases h; rfl
+  all_goals simp [Expr.eval,evalAlu] at h; subst v; simp [rhs,bank]
+
+theorem slot {m : SinterModule} {f : SinterFunc} {op : SinterSlot} (cur : Current f m s)
+    (nt : transfer op = false) (run : suppliedStep op m s = some (.next t)) :
+    Tracks (letter s.regs.size (.effect op)) (bank s) (bank t) ∧ t.regs.size = s.regs.size := by
+  have ex : evalRegion m emptyCache (instruction op) 1 s = some (0,.next t) := by
+    rw [instruction_eq _ cur,advance,run]
+    cases op <;> first | contradiction | rfl
+  have st := stable ex
+  refine ⟨?_,st.size⟩
+  by_cases set : ∃ a, instruction op = .step (.set a)
+  · obtain ⟨a,eq⟩ := set
+    have src : a.src = .compute := by cases op <;> cases eq <;> rfl
+    simp only [eq,evalRegion,atomRun,Assign.value,src] at ex
+    cases h : a.expr.eval s with
+    | none => simp [h] at ex
+    | some v =>
+      rw [h] at ex
+      cases ex
+      intro d
+      by_cases same : d = a.dst
+      · subst d
+        by_cases hd : a.dst.toNat < s.regs.size
+        · have ok := rhs_ok h
+          cases he : rhs a.expr <;> simp only [letter,eq,↓reduceIte,hd,bank,put,readSelf hd,he] at ok ⊢ <;> exact ok
+        · simp [letter,eq,hd]
+      · simp [letter,eq,same,bank,put,readOther _ _ same]
+  · have eq : instruction op = .effect op := by
+      cases op <;> first | rfl | exact (set ⟨_,rfl⟩).elim
+    rw [eq,footprint] at st
+    intro d
+    by_cases h : (effectFoot op).free d
+    · simpa [letter,eq,h,bank] using st.lo d h
+    · simp [letter,eq,h]
+
+/-- At the header the counter is on an arithmetic progression. The true
+    edge also carries the materialized guard, available as the value one. -/
+structure Loop where
+  size : Nat
+  header : UInt16
+  body : UInt16
+  index : VReg
+  limit : VReg
+  flag : VReg
+  start : Nat
+  stride : Nat
+  cap : Nat
+
+namespace Loop
+variable (l : Loop)
+
+def Head (r : Registers) :=
+  (∃ k, (r l.index).toNat = l.start + k*l.stride) ∧ (r l.limit).toNat ≤ l.cap
+
+def Hot (r : Registers) :=
+  l.Head r ∧ r l.index < r l.limit ∧ r l.flag = 1
+
+def Entry (j : UInt16) (r : Registers) :=
+  (j = l.header → l.Head r) ∧ (j = l.body → l.Hot r)
+
+abbrev A := domain (letter l.size) l.index l.cap
+abbrev R := Guarded.paths (letter l.size) l.index l.cap
+
+def Prefix (p : Summary) (x y : Registers) :=
+  ∃ r, p = l.A.fold r ∧ l.R.fold r x y
+
+def init := l.A.letter (.atom (.edge ⟨0,0,#[],#[]⟩))
+
+theorem initial (x : Registers) : l.Prefix l.init x x := by
+  refine ⟨.step (.edge ⟨0,0,#[],#[]⟩),by rw [KleeneSummary.fold]; rfl,?_⟩
+  rw [KleeneSummary.fold]
+  intro d
+  by_cases h : d.toNat < l.size <;> simp [R,Guarded.paths,letter,h,origin]
+
+variable {l} {x y z : Registers} {p : Summary}
+
+theorem Prefix.tracks (h : l.Prefix p x y) : Tracks p.out x y := by
+  obtain ⟨r,rfl,path⟩ := h
+  exact (Guarded.sound _ _ _ r path).1
+
+theorem Prefix.slot (h : l.Prefix p x y) {op : SinterSlot}
+    (t : Tracks (letter l.size (.effect op)) y z) :
+    l.Prefix (l.A.seq p (l.A.letter (.effect op))) x z := by
+  obtain ⟨r,rfl,path⟩ := h
+  exact ⟨.seq r (.effect op),by rw [KleeneSummary.fold,KleeneSummary.fold],by
+    rw [KleeneSummary.fold,KleeneSummary.fold]; exact ⟨y,path,t⟩⟩
+
+theorem Prefix.edge (h : l.Prefix p x y) {e : Edge}
+    (t : Tracks (letter l.size (.atom (.edge e))) y z) :
+    l.Prefix (l.A.seq p (l.A.letter (.atom (.edge e)))) x z := by
+  obtain ⟨r,rfl,path⟩ := h
+  exact ⟨.seq r (.step (.edge e)),by rw [KleeneSummary.fold,KleeneSummary.fold],by
+    rw [KleeneSummary.fold,KleeneSummary.fold]; exact ⟨y,path,t⟩⟩
+
+theorem Prefix.back (h : l.Prefix p x y) (hot : l.Hot x)
+    (step : (l.A.star l.header p).stride = some l.stride)
+    (lim : p.out l.limit = .reg l.limit 0) : l.Head y := by
+  have same := h.tracks.keep lim
+  obtain ⟨r,rfl,path⟩ := h
+  let body := SRegion.loop l.header #[] #[] r #[]
+  have key : (l.A.fold body).stride = some l.stride := by
+    unfold body; rw [KleeneSummary.fold]; exact step
+  have run : l.R.fold body x y := by
+    unfold body
+    rw [KleeneSummary.fold]
+    exact ⟨1,.succ (.zero _) ⟨Nat.lt_of_lt_of_le (UInt64.lt_iff_toNat_lt.mp hot.2.1) hot.1.2,path⟩⟩
+  obtain ⟨_,k,hk⟩ := Guarded.interval _ _ _ key run
+  obtain ⟨j,hj⟩ := hot.1.1
+  exact ⟨⟨j+k,by rw [hk,hj,Nat.add_mul,Nat.add_assoc]⟩,same.symm ▸ hot.1.2⟩
+
+end Loop
+end LoopFacts
 end Sinter.Core
