@@ -89,8 +89,8 @@ def evalSmall (op : NumOp) (xs : List UInt64) : Option UInt64 := do
 end NumOp
 
 namespace NumLayout
-/-- Four domain procedures and thirteen Incinerator procedures follow the array ABI. -/
-def len : UInt16 := ArrayLayout.get + 18
+/-- Four domain procedures and fourteen Incinerator procedures follow the array ABI. -/
+def len : UInt16 := ArrayLayout.get + 19
 def read : UInt16 := len + 1
 def alloc : UInt16 := len + 2
 def finish : UInt16 := len + 3

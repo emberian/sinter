@@ -137,8 +137,18 @@ theorem simd128_sweep_eq_bitwise_sweep (al ah pl ph ml mh : UInt64) :
   rw [hOr, unpack, hAnd, unpack]
   rfl
 
-/-- Sweep two bitmap words at displacement d using five consecutive
-    vector registers followed by two store tokens. -/
+/-- The two scalar inputs to the summary and population reductions are
+    exactly the words written back, in address order. -/
+theorem extract_swept_pair (lo hi : UInt64) :
+    evalFpSimdCode FpSimdOp.v128Extract64.code lo hi 0 0 0 0 0 = some (lo, 0) ∧
+    evalFpSimdCode FpSimdOp.v128Extract64.code lo hi 0 0 0 0 1 = some (hi, 0) := by
+  change some (UInt64.ofBitVec ((packV128 lo hi).extractLsb' 0 64), 0) = _ ∧
+         some (UInt64.ofBitVec ((packV128 lo hi).extractLsb' 64 64), 0) = _
+  rw [pack_eq, BitVec.extractLsb'_append_eq_right, BitVec.extractLsb'_append_eq_left]
+  exact ⟨rfl,rfl⟩
+
+/-- Five consecutive vector registers followed by two store tokens and
+    two scalar results. Neither reduction needs to read the heap again. -/
 def sweepPairAt (base zero t r : VReg) (d : UInt32) : List SinterSlot :=
   [.sliceLoad .w128 true r 0 base t d,
    .sliceLoad .w128 true (r+1) 0 base t (256+d),
@@ -146,6 +156,8 @@ def sweepPairAt (base zero t r : VReg) (d : UInt32) : List SinterSlot :=
    .fpSimd FpSimdOp.v128Or.code (r+3) (r+1) (r+2) noReg 0,
    .fpSimd FpSimdOp.v128And.code (r+4) r (r+3) noReg 0,
    .sliceStore .w128 (r+5) 0 base (r+4) t d,
-   .sliceStore .w128 (r+6) 0 base zero (r+5) (512+d)]
+   .sliceStore .w128 (r+6) 0 base zero (r+5) (512+d),
+   .fpSimd FpSimdOp.v128Extract64.code (r+7) (r+4) noReg noReg 0,
+   .fpSimd FpSimdOp.v128Extract64.code (r+8) (r+4) noReg noReg 1]
 
 end Sinter.Runtime.IncineratorFastInline

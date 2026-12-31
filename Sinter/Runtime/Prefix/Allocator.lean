@@ -11,7 +11,7 @@ set_option maxHeartbeats 6400000
 
 private theorem allocatorRuntime_closed :
     allocatorRuntime.toList.all (WfFast.check allocatorRuntime.toList) = true := by
-  iterate 30
+  iterate 31
     refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
   decide +kernel
 

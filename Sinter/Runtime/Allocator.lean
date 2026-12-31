@@ -135,6 +135,7 @@ def offDetached : UInt32 := 224
 def procLocalFreeIdx : UInt16 := 28
 def procDrainRemoteIdx : UInt16 := 29
 def procReturnPoolIdx : UInt16 := 30
+def procIncinTickIdx : UInt16 := 31
 
 def fullSummary : UInt64 := 0xffffffff
 def procTakeSpanIdx : UInt16 := 18
@@ -1186,12 +1187,35 @@ private def validBits (w cap z : VReg) : AllocBuildM VReg := do
   let part ← negateBits (← alu .shl64 ones cap)
   sel (← cmp .ule (← aluI .add64 lo 64) cap) ones (← sel (← cmp .ult lo cap) part z)
 
+open Sinter.Isa.FloatSimd in
+private def sweepPairs (seg z ones : VReg) (fold finish : BlkHandle) :
+    AllocBuildM (VReg × VReg) := do
+  let zero ← freshReg .v128
+  emit (.fpSimd FpSimdOp.i64x2Splat.code zero z noReg noReg 0)
+  endBr fold [← constI64 256,z,z]
+  enterBlock fold
+  obs 132
+  let disp ← aluI .sub64 fold.params[0]! 16
+  let addr ← alu .add64 seg disp
+  let rs ← mapFreshRegs [.v128,.v128,.v128,.v128,.v128,.tok,.tok,.i64,.i64]
+  (IncineratorFastInline.sweepPairAt addr zero (← peekLiveTok) rs[0]! 0).forM emit
+  setLiveTok rs[6]!
+  let lo := rs[7]!
+  let hi := rs[8]!
+  let pair ← alu .or64 (← cmp .eq lo ones) (← aluI .shl64 (← cmp .eq hi ones) 1)
+  let summary ← alu .or64 (← aluI .shl64 fold.params[1]! 2) pair
+  let bits ← alu .add64 (← alu .popcnt64 lo lo) (← alu .popcnt64 hi hi)
+  let total ← alu .add64 fold.params[2]! bits
+  endBrCond disp fold [disp,summary,total] finish []
+  enterBlock finish
+  return (summary,total)
+
 end AllocBuildM
 
 open AllocBuildM Sinter.Isa.FloatSimd in
-/-- Flush first. SIMD preserves sentinels, so separately reduce the real
-    occupied bits. A partial segment may be anywhere in its class list.
-    Unlink before reusing its link as a free extent. -/
+/-- Flush first. All 2048 - capacity sentinels stay set. Count bits
+    directly in each swept pair and compare once against that baseline.
+    Visit high words first so summary formation needs only fixed shifts. -/
 def sweepSegmentFunc : SinterFunc :=
   buildProc "mach_sweep_segment2048" 1 do
     let entry ← reserveBlock [.i64]
@@ -1220,22 +1244,8 @@ def sweepSegmentFunc : SinterFunc :=
     let old ← load64 0 seg offSummary
     let wasFull ← retired old (← load64 0 seg offLease)
     flushLease seg z
-    let zero ← freshReg .v128
-    emit (.fpSimd FpSimdOp.i64x2Splat.code zero z noReg noReg 0)
-    (List.range 16).forM fun j => do
-      let rs ← mapFreshRegs [.v128,.v128,.v128,.v128,.v128,.tok,.tok]
-      (IncineratorFastInline.sweepPairAt seg zero (← peekLiveTok) rs[0]! (16*j).toUInt32).forM emit
-      setLiveTok rs[6]!
-    endBr fold [z,z,z]
-    enterBlock fold
-    obs 132
-    let w := fold.params[0]!
-    let a ← load64 0 (← alu .add64 seg (← aluI .shl64 w 3))
-    let summary ← alu .or64 fold.params[1]! (← alu .shl64 (← cmp .eq a ones) w)
-    let occupied ← alu .or64 fold.params[2]! (← alu .and64 a (← validBits w cap z))
-    let next ← aluI .add64 w 1
-    endBrCond (← cmp .ult next (← constI64 32)) fold [next,summary,occupied] finish []
-    enterBlock finish
+    let (summary,total) ← sweepPairs seg z ones fold finish
+    let occupied ← cmp .ne total (← alu .sub64 (← constI64 2048) cap)
     setSummary seg summary
     store64 0 seg z offPhase
     endBrCond occupied live [] empty []
@@ -1264,6 +1274,126 @@ def sweepSegmentFunc : SinterFunc :=
     endRet summary
     enterBlock invalid
     endRet (← constI64 IncineratorGc.allOnes)
+
+/-! ## Owner-local traced leaves
+
+A scoped leaf cannot be stored or passed on. At a refill the compiler
+can supply one other live leaf. No general stack scan, SATB buffer or
+gray stack is needed. The low three frame bits remain scratch occupancy.
+The compiler excludes any call or jump that could carry a leaf across
+an unregistered safepoint.
+
+The owner leases a 32 KiB extent. Shift zero excludes it from the shared
+walk, exactly as for an extent detached from the pool. It is never on a
+class list and the physical walk can always advance by offSpan. There is
+no dependency on scheduler views in a standalone process.
+-/
+
+def offTraceHead : UInt32 := 240
+def offTraceLimit : UInt32 := 248
+
+open AllocBuildM in
+/-- Cold path for a traced lease. Each call either bumps a virgin segment
+    or sweeps just one exhausted segment. Reserve each free run up to the
+    next live slot so the mutator can bump without touching any bitmap. -/
+def incinTickFunc : SinterFunc :=
+  buildProc "mach_incin_tick" 1 do
+    let entry ← reserveBlock [.i64]
+    let normal ← reserveBlock
+    let check ← reserveBlock
+    let grow ← reserveBlock
+    let init ← reserveBlock [.i64]
+    let virgin ← reserveBlock
+    let sweep ← reserveBlock
+    let fold ← reserveBlock [.i64,.i64,.i64]
+    let finish ← reserveBlock
+    let claim ← reserveBlock [.i64]
+    let lease ← reserveBlock [.i64,.i64]
+    let compact ← reserveBlock
+    let scratch ← reserveBlock
+    let fail ← reserveBlock
+    enterBlock entry
+    let z ← constI64 0
+    let ones ← constI64 IncineratorGc.allOnes
+    let root := entry.params[0]!
+    let len ← load64 0 z offHeapLimit
+    endBrCond (← cmp .uge len (← constI64 65536)) normal [] compact []
+    enterBlock normal
+    let id ← domain z
+    let base ← row id
+    let endPtr ← load64 0 base offTraceLimit
+    let seg ← alu .and64 (← aluI .sub64 endPtr 1) (← constI64 IncineratorGc.segBaseMask)
+    endBrCond endPtr check [] grow []
+    enterBlock check
+    let avail ← load64 0 seg offNonFullSummary
+    endBrCond avail claim [avail] sweep []
+    enterBlock grow
+    let fresh ← callI64 procTakeSpanIdx [← constI64 32768]
+    endBrCond fresh init [z] fail []
+    enterBlock init
+    obs 164
+    let i := init.params[0]!
+    let addr ← alu .add64 fresh i
+    let mask ← sel (← cmp .ult i (← constI64 56)) z
+      (← sel (← cmp .eq i (← constI64 56)) (← constI64 0xffff000000000000) ones)
+    store64 0 addr ones
+    store64 0 addr mask offOwned
+    store64 0 addr z offMarks
+    let j ← aluI .add64 i 8
+    endBrCond (← cmp .ult j (← constI64 256)) init [j] virgin []
+    enterBlock virgin
+    store64 0 fresh z offShift
+    store64 0 fresh (← constI64 32768) offSpan
+    store64 0 fresh (← constI64 496) offCapacity
+    store64 0 fresh (← constI64 1024) offPayload
+    store64 0 fresh id offOwnerDomain
+    setSummary fresh (← constI64 fullSummary)
+    endBr lease [← aluI .add64 fresh 1024,← aluI .add64 fresh 32768]
+    enterBlock sweep
+    -- A single live root can pin at most one of the 496 slots.
+    -- Unsigned subtraction also rejects null and addresses below start.
+    let slot ← aluI .lshr64 (← aluI .sub64 (← alu .sub64 root seg) 1024) 6
+    let here ← cmp .ult slot (← constI64 496)
+    let a ← wordAddr seg (← sel here slot z)
+    store64 0 a (← alu .shl64 here slot) offMarks
+    let (summary, _) ← sweepPairs seg z ones fold finish
+    setSummary seg summary
+    endBr claim [← alu .xor64 summary (← constI64 fullSummary)]
+    enterBlock claim
+    let free := claim.params[0]!
+    let w ← alu .ctz64 free free
+    let word ← alu .add64 seg (← aluI .shl64 w 3)
+    let taken ← load64 0 word
+    let holes ← negateBits taken
+    let first ← alu .ctz64 holes holes
+    let tailMask ← alu .shl64 ones first
+    let stopBits ← alu .and64 tailMask taken
+    let last ← alu .ctz64 stopBits stopBits
+    let run ← alu .sub64 last first
+    -- XOR of the two tails gives the run even for last == 64.
+    let stopMask ← sel stopBits (← alu .shl64 ones last) z
+    let bits ← alu .or64 taken (← alu .xor64 tailMask stopMask)
+    store64 0 word bits
+    let full ← alu .xor64 free (← constI64 fullSummary)
+    setSummary seg (← alu .or64 full (← alu .shl64 (← cmp .eq bits ones) w))
+    let offset ← alu .add64 (← aluI .shl64 w 12) (← aluI .shl64 first 6)
+    let start ← alu .add64 (← aluI .add64 seg 1024) offset
+    endBr lease [start,← alu .add64 start (← aluI .shl64 run 6)]
+    enterBlock lease
+    let ptr := lease.params[0]!
+    store64 0 base (← aluI .add64 ptr 64) offTraceHead
+    store64 0 base lease.params[1]! offTraceLimit
+    endRet ptr
+    enterBlock compact
+    -- Two disjoint scratch slots fit between the compact segment
+    -- metadata and its payload. Never mask a short view onto control.
+    let fits ← alu .and64 (← cmp .uge len (← constI64 1280)) (← cmp .ule len (← viewSize 0))
+    endBrCond fits scratch [] fail []
+    enterBlock scratch
+    let first ← constI64 1152
+    endRet (← sel (← cmp .eq root first) (← constI64 1216) first)
+    enterBlock fail
+    endTrap 10
 
 /-! ## Incremental collection
 
@@ -2550,7 +2680,7 @@ def allocatorRuntime : Array SinterFunc := coreRuntimeFuncs ++
     arrayUpdateFunc true, arrayReplicateFunc, arrayGetFunc, promoteSharedRc0Func,
     sweepSegmentFunc, effectPerform1ShotFunc, domainChannelTransferFunc,
     takeSpanFunc, poolSpanFunc, satbLogFunc, satbWriteBarrierFunc, shadeFunc, markStepFunc,
-    scanRootsFunc, handshakeTickFunc, scanOwnedFieldsFunc, scanLogFunc, localFreeShellFunc, drainRemoteFunc, returnPoolFunc]
+    scanRootsFunc, handshakeTickFunc, scanOwnedFieldsFunc, scanLogFunc, localFreeShellFunc, drainRemoteFunc, returnPoolFunc, incinTickFunc]
 
 def runtimeFuncs : Array SinterFunc := allocatorRuntime ++ BigNat.SSA.funcs ++ Packed.funcs
 

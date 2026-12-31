@@ -10,7 +10,9 @@ open Sinter.Ir Sinter.Ir.Slab
 /-- The collector, arbitrary-precision helpers and process port occupy
     distinct call indices. Neither kind of magnitude is a scanned cell. -/
 theorem extended_runtime_layout :
-    procReturnPoolIdx + 1 = Perceus.NumLayout.len ∧
+    procReturnPoolIdx + 1 = procIncinTickIdx ∧
+    procIncinTickIdx + 1 = Perceus.NumLayout.len ∧
+    (runtimeFuncs[procIncinTickIdx.toNat]?).map (·.name) = some "mach_incin_tick" ∧
     Perceus.ByteOp.first.toNat = Perceus.NumLayout.count ∧
     runtimeFuncs.size = Perceus.runtimeProcessIdx.toNat ∧
     (runtimeFuncs[Perceus.ByteOp.first.toNat]?).map (·.name) = some "mach_bytes_alloc" ∧
