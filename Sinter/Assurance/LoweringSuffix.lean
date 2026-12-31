@@ -224,6 +224,43 @@ theorem simple_single {d : AnfFunDecl} (shape : Simple d)
     WfFast.check mods (lowerAnfDecl runtimeFuncs (perceusCompileDecl ds d) 512 Scalar.fuse) = true := by
   cases shape <;> as_aux_lemma => witness_refl
 
+/-- All the user rows and at most one shared release procedure. This
+does not depend on successful lowering of the individual bodies. -/
+private theorem no_dispatch_size (p : AnfModule) (pair : Unit × Array SinterFunc)
+    (share : Bool) (extra : Array SinterFunc)
+    (rows : Rows p p.funcs.zipIdx pair.2.toList)
+    (none : extra = #[])
+    (room : runtimeFuncs.size + p.funcs.length + 1 ≤ 65535) :
+    let m := (let (state,fs) := pair
+      let users := if !share then fs else fs.push release
+      if runtimeFuncs.size + users.size + extra.size > 65535 then
+        ((state, {funcs := #[],entryFunc := noReg}) : Unit × SinterModule)
+      else (state,{funcs := runtimeFuncs ++ users ++ extra,entryFunc := (runtimeFuncs.size + p.entryFunc).toUInt16})).2
+    0 < m.funcs.size ∧ m.funcs.size ≤ 65535 := by
+  obtain ⟨s,fs⟩ := pair
+  have size := rows.length
+  simp only [Array.length_toList,List.length_zipIdx] at size
+  subst extra
+  have pos := has_runtime
+  have small : runtimeFuncs.size + p.funcs.length ≤ 65535 := by omega
+  have shared : runtimeFuncs.size + (p.funcs.length + 1) ≤ 65535 := by omega
+  cases share <;> simp [size,Nat.not_lt_of_ge small,Nat.not_lt_of_ge shared] <;> omega
+
+/-- A source-level capacity bound for arbitrary RC modules using no
+dynamic application. It leaves one slot for the optional release helper,
+even if the source contains calls, loops, joins or allocations. -/
+theorem tableFits_no_apply {rc : AnfModule} (none : modHasApplyN rc = false)
+    (room : runtimeFuncs.size + rc.funcs.length + 1 ≤ 65535) : TableFits rc := by
+  unfold TableFits linked Tmc.lower lowerAnfToSinterModule lowerModuleWith
+  apply no_dispatch_size rc
+  · rw [ite_eq_left has_runtime]
+    dsimp only
+    apply ordered
+    rintro ⟨s,fs,t⟩ ⟨d,i⟩
+    refine ⟨_,rfl,_,?_,?_,?_,rfl⟩ <;> rfl
+  · simp only [none,Bool.and_false,Bool.not_false,ite_true]
+  · exact room
+
 private theorem direct_size (p : AnfModule) (pair : Unit × Array SinterFunc)
     (share : Bool) (extra : Array SinterFunc)
     (rows : Rows p p.funcs.zipIdx pair.2.toList)

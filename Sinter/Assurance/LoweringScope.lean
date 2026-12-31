@@ -73,8 +73,8 @@ theorem workers_domain (entry : p.entryFunc < p.funcs.length) (src : ∀ d ∈ p
 
 /-- Only uncovered rows at their actual positions and generated
 dispatchers remain. The release worker is independent of dispatch. -/
-def Remaining (p : AnfModule) : Prop :=
-  (∀ i d f, p.funcs[i]? = some d → ¬ Worker d →
+def RemainingExcept (p : AnfModule) (covered : Nat → AnfFunDecl → Prop) : Prop :=
+  (∀ i d f, p.funcs[i]? = some d → ¬ covered i d →
     Emits (perceusCompileModule p) (perceusCompileDecl p.funcs d,i) f →
     ((image p).funcs.toList.drop runtimeFuncs.size)[i]? = some f →
     WfFast.check (image p).funcs.toList f = true) ∧
@@ -84,8 +84,12 @@ def Remaining (p : AnfModule) : Prop :=
 
 /-- Exact residual obligation for the well-formedness field. In
 particular there is no quantification over fictitious lowering contexts. -/
-theorem wf_remaining (wf : PureWf p) (fit : TableFits (perceusCompileModule p)) :
-    checkModuleWf (image p) = true ↔ Remaining p := by
+theorem wf_except (wf : PureWf p) (fit : TableFits (perceusCompileModule p))
+    (covered : Nat → AnfFunDecl → Prop)
+    (proved : ∀ i d f, p.funcs[i]? = some d → covered i d →
+      Emits (perceusCompileModule p) (perceusCompileDecl p.funcs d,i) f →
+      WfFast.check (image p).funcs.toList f = true) :
+    checkModuleWf (image p) = true ↔ RemainingExcept p covered := by
   constructor
   · intro valid
     rw [image,linked_wf_suffix,checkSuffix,Bool.and_eq_true] at valid
@@ -107,9 +111,8 @@ theorem wf_remaining (wf : PureWf p) (fit : TableFits (perceusCompileModule p)) 
   · intro i rc f get emitted row
     simp only [perceusCompileModule,compileDeclsIndexed_eq,List.getElem?_map] at get
     obtain ⟨u,atU,rfl⟩ := Option.map_eq_some_iff.mp get
-    by_cases known : Worker u
-    · obtain ⟨c,base,_,_,rfl⟩ := emitted
-      exact known.wf _ _ _ _ base
+    by_cases known : covered i u
+    · exact proved _ _ _ atU known emitted
     · exact rest _ _ _ atU known emitted row
   · intro app
     have len : (perceusCompileModule p).funcs.length = p.funcs.length := by
@@ -117,6 +120,14 @@ theorem wf_remaining (wf : PureWf p) (fit : TableFits (perceusCompileModule p)) 
     rw [len]
     exact dispatch app
   · simpa only [perceusCompileModule,compileDeclsIndexed_eq,List.length_map] using wf.1.1
+
+def Remaining (p : AnfModule) := RemainingExcept p (fun _ => Worker)
+
+theorem wf_remaining (wf : PureWf p) (fit : TableFits (perceusCompileModule p)) :
+    checkModuleWf (image p) = true ↔ Remaining p := by
+  apply wf_except wf fit
+  rintro i d f _ known ⟨c,base,_,_,rfl⟩
+  exact known.wf _ _ _ _ base
 
 /-- The full well-formedness conclusion for arbitrary mixtures, table
 lengths, entry ordinals and literal payloads. No validation premise. -/
@@ -132,6 +143,17 @@ theorem workers_wf (wf : PureWf p) (fit : TableFits (perceusCompileModule p))
     rw [(src u hu).no_apply] at has
     contradiction
 
+theorem Worker.check (src : Worker d) (wf : PureWf p) (hd : d ∈ p.funcs) :
+    checkDecl p.funcs d (perceusCompileDecl p.funcs d) = true := by
+  obtain ⟨clean,ok⟩ := wf.1.2 d hd
+  have finish (prog : Ownership.Program d.body) := (prog.structured wf.2.single ok).check clean
+  cases src with
+  | simple h => exact h.check _
+  | literal => exact finish (.ret _)
+  | select => exact finish (.branch (.ret _) (.ret _))
+  | binary => exact finish (.bind (.prim _ _ _) (.ret _))
+  | transfer => exact finish (.join (.ret _) (.branch (.jump _ _) (.jump _ _)))
+
 /-- Both stage conclusions on the same family. A successful pure
 computation may receive arbitrary heaps encoded by the source arguments. -/
 theorem workers_stages (entry : p.entryFunc < p.funcs.length) (src : ∀ d ∈ p.funcs, Worker d) :
@@ -144,13 +166,6 @@ theorem workers_stages (entry : p.entryFunc < p.funcs.length) (src : ∀ d ∈ p
   apply owned_of_sound
   refine Production.table_sound ?_ run
   intro d hd
-  obtain ⟨clean,ok⟩ := wf.1.2 d hd
-  have finish (prog : Ownership.Program d.body) := (prog.structured wf.2.single ok).check clean
-  cases src d hd with
-  | simple h => exact h.check _
-  | literal => exact finish (.ret _)
-  | select => exact finish (.branch (.ret _) (.ret _))
-  | binary => exact finish (.bind (.prim _ _ _) (.ret _))
-  | transfer => exact finish (.join (.ret _) (.branch (.jump _ _) (.jump _ _)))
+  exact (src d hd).check wf hd
 
 end Sinter.Assurance.Lowering
