@@ -293,19 +293,27 @@ pass the ordinary launch and symbol checks before adding the new
 segments. The initial frame has no caller at process entry. -/
 def writeWithDebug (cfg : Launch) (code : ByteArray) (xs : Symbols)
     (m : Ir.SinterModule) (wit : X64.X64ModWitness) (heap : Bool)
-    (sources : Sources := {}) (runtime := 0) : Option ByteArray := do
+    (sources : Sources := {}) (runtime := 0) (jobs := 1) : Option ByteArray := do
   let original ← writeWithSymbols cfg code xs
   let stub ← startBytes cfg
   guard (startOff+stub.length ≤ codeOff)
   let (ps,rows) ← DwarfUnwind.layout m wit code xs heap (cfg.arity != 0)
-    (base+codeOff) sources runtime
+    (base+codeOff) sources runtime jobs
   let root : Procedure := ⟨base+startOff,stub.length,⟨#[7,16]⟩⟩
   packageDebug original code stub (#[root] ++ ps) rows
 
+theorem writeWithDebug_serial (cfg : Launch) (code : ByteArray) (xs : Symbols)
+    (m : Ir.SinterModule) (wit : X64.X64ModWitness) (heap : Bool)
+    (sources : Sources) (runtime jobs : Nat) :
+    writeWithDebug cfg code xs m wit heap sources runtime jobs =
+    writeWithDebug cfg code xs m wit heap sources runtime := by
+  unfold writeWithDebug
+  rw [DwarfUnwind.layout_serial m wit code xs heap (cfg.arity != 0) (base+codeOff) sources runtime jobs]
+
 theorem writeWithDebug_certified {cfg : Launch} {code img : ByteArray} {xs : Symbols}
     {m : Ir.SinterModule} {wit : X64.X64ModWitness} {heap : Bool}
-    {sources : Sources} {runtime : Nat}
-    (h : writeWithDebug cfg code xs m wit heap sources runtime = some img) :
+    {sources : Sources} {runtime jobs : Nat}
+    (h : writeWithDebug cfg code xs m wit heap sources runtime jobs = some img) :
     img.extract codeOff (codeOff+code.size) = code ∧
     ∃ stub original eh body ps t rows line, startBytes cfg = some stub ∧
       img.extract startOff (startOff+stub.length) = ByteArray.mk ⟨stub⟩ ∧
@@ -319,6 +327,7 @@ theorem writeWithDebug_certified {cfg : Launch} {code img : ByteArray} {xs : Sym
       debugLine rows = some line ∧ img.extract (lineOff img) (lineOff img+line.size) = line ∧
       img.extract eh (eh+t.header.size) = t.header ∧
       img.extract (eh+frameOff ps.size) (eh+frameOff ps.size+t.frames.size) = t.frames := by
+  rw [writeWithDebug_serial] at h
   simp only [writeWithDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
   obtain ⟨orig,plain,stub,start,_,_,⟨ps,rows⟩,layoutEq,pack⟩ := h
   simp only [packageDebug, Option.bind_eq_bind, Option.bind_eq_some_iff] at pack

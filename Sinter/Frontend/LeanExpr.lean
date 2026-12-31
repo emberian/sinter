@@ -442,27 +442,6 @@ structure ErasedUnit where
   needsRuntime : Bool
   usedPartial : Bool
 
-/-- A closed leaf cannot consult the current worker table, install a
-helper, or observe another procedure's ABI. Its only output indices
-are locally numbered variables and joins. -/
-structure ErasedLeaf where
-  entry : CompiledFnEntry
-  decl : AnfFunDecl
-  vars : Nat
-  joins : Nat
-  depth : Nat
-  needsRuntime : Bool
-  usedPartial : Bool
-
-/-- Even when a worker depends on its callers, erasing its telescope
-and preparing its kernel body depend only on the immutable input. -/
-structure WorkerHead where
-  binds : List LocalBind
-  vars : Nat
-  body : KExpr
-  result : RepTy
-  leaf : Option ErasedLeaf := none
-
 /-- A suspended pure kernel body. The caller already knows the erasure
 mask and ABI. Keep the original binders so resumption uses the same slots. -/
 structure SuspendedWorker where
@@ -472,10 +451,6 @@ structure SuspendedWorker where
 
 structure EraseUnits where
   pending : Option (Std.HashMap Nat SuspendedWorker) := none
-  heads : NameMap WorkerHead := {}
-  isolating : Bool := false
-  prepared : Nat := 0
-  independent : Nat := 0
   symbols : InternTable := {}
   seed : Std.HashMap Nat ErasedUnit := {}
   produced : Std.HashMap Nat ErasedUnit := {}
@@ -671,10 +646,6 @@ private def coldPanic (s : EraseSt) (n : KName) : Bool :=
 def lookupCompiledFn? (nm : KName) (key : List (Nat × KExpr) := []) :
     EraseM (Option CompiledFnEntry) := do
   let s ← get
-  -- Speculation stops at the first possible dependency, including
-  -- recursive calls and specializations. Only the ordered pass can
-  -- observe existing workers or allocate new global procedure IDs.
-  if s.units.isolating && !s.outFuncs.isEmpty then throw .fuelExhausted
   match s.fnIndex with
   | none => return s.fnTable.find? (fun e => e.constName == nm && e.staticArgs == key)
   | some table =>
@@ -4255,58 +4226,6 @@ private def peelTopLambdas (env : CompileEnv) (ctx : List KExpr) (ty : KExpr) : 
   | core => return ([], core, storageRep env ty)
 
 mutual
-private def rebase (b j : Nat) : AnfExp → AnfExp
-  | .ret a => .ret (Inline.atom b a)
-  | .letVal x r e rep => .letVal (b+x) (Inline.rhs b r) (rebase b j e) rep
-  | .dup x e => .dup (b+x) (rebase b j e)
-  | .drop x e => .drop (b+x) (rebase b j e)
-  | .dropReuse x e => .dropReuse (b+x) (rebase b j e)
-  | .reset x y n ps e => .reset (b+x) (b+y) n (ps.map (b+·)) (rebase b j e)
-  | .cases x as d => .cases (b+x) (rebaseAlts b j as)
-      (match d with | some e => some (rebase b j e) | none => none)
-  | .ifScalar c l r => .ifScalar (Inline.atom b c) (rebase b j l) (rebase b j r)
-  | .jp i ps l r => .jp (j+i) (ps.map (b+·)) (rebase b j l) (rebase b j r)
-  | .jmp i xs => .jmp (j+i) (xs.map (Inline.atom b))
-  | .tailCall i xs => .tailCall i (xs.map (Inline.atom b))
-private def rebaseAlts (b j : Nat) : List AnfAlt → List AnfAlt
-  | [] => []
-  | .mk t sc xs e :: rest =>
-    .mk t sc (xs.map (b+·)) (rebase b j e) :: rebaseAlts b j rest
-end
-
-/-- Commit in demand order. The two cursors are prefix sums over
-previously committed workers, including any lifted lambdas. -/
-private def commitLeaf (u : ErasedLeaf) : EraseM Nat := do
-  let s ← get
-  let i := s.outFuncs.size
-  let b := s.nextVar - 1
-  let d := u.decl
-  let slots := d.signature.slots.map fun (x,r,t) => (b+x,r,t)
-  let shifted := {d with
-    body := rebase b s.nextSynth d.body
-    signature := {d.signature with slots}
-    params := d.params.map fun (x,m) => (b+x,m)
-    nextFreshId := b + d.nextFreshId}
-  set {s.register {u.entry with anfIdx := i} with
-    outFuncs := s.outFuncs.push shifted
-    nextVar := s.nextVar + u.vars
-    nextSynth := s.nextSynth + u.joins
-    needsRuntime := s.needsRuntime || u.needsRuntime
-    containsPartialDefs := s.containsPartialDefs || u.usedPartial
-    units := {s.units with independent := s.units.independent + 1}}
-  return i
-
-private def instantiateHead (h : WorkerHead) : EraseM (List LocalBind × KExpr × RepTy) := do
-  let b := (← get).nextVar - 1
-  modify fun s => {s with
-    nextVar := s.nextVar + h.vars
-    units := {s.units with prepared := s.units.prepared + 1}}
-  let binds := h.binds.map fun
-    | .erased => LocalBind.erased
-    | .runtime x => .runtime {x with var := b + x.var}
-  return (binds,h.body,h.result)
-
-mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
 def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
@@ -5787,14 +5706,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       modify fun s => { s.register entry with outFuncs := s.outFuncs.push decl }
       return ← commitWorker request startVar fIdx
     let env := (← get).env
-    let heads := (← get).units.heads
-    let head := if staticArgs.isEmpty && ext?.isNone then heads.find? nm else none
-    if let some u := head.bind (·.leaf) then
-      if u.depth ≤ fuel' && (← get).smallBounds == some [] && (← get).byteRanges.isEmpty then
-        return ← commitLeaf u
-    let (paramBinds, bodyCore, result) ← match head with
-      | some h => instantiateHead h
-      | none => peelTopLambdas env [] ty (env.prepareBody ty val)
+    let (paramBinds, bodyCore, result) ← peelTopLambdas env [] ty (env.prepareBody ty val)
     let params := paramBinds.filterMap fun | .runtime x => some x | .erased => none
     let compParamVars := params.map (·.var)
     let eraseMask := paramBinds.map fun | .runtime _ => false | .erased => true
@@ -6246,40 +6158,6 @@ def compileKernelBinToMachSsa (bin : ByteArray) (entryConst : KName)
   | .ok m      => .ok m
   | .error err => .error (reprStr err)
 
-/-- The isolated run is advisory. An exception, a new function slot,
-a changed array policy or a request for a preceding worker leaves the
-body for the ordered eraser. No failure escapes from a dead declaration. -/
-private def prepareWorker (initial : EraseSt) (budget : Nat) (info : SymbolInfo) :
-    Option (KName × WorkerHead) := do
-  let some (.defn nm us ty val none) := info.decl | none
-  let env := initial.env
-  let body := env.prepareBody ty val
-  let ((binds,core,result),after) ← (EraseM.peelTopLambdas env [] ty body).run initial |>.toOption
-  let head : WorkerHead := {binds, vars := after.nextVar - 1, body := core, result}
-  let isolated := {initial with units := {
-      isolating := true, remaining := budget
-      heads := ({} : NameMap WorkerHead).insert nm head}}
-  let leaf : Option ErasedLeaf := do
-    let (_,s) ← (EraseM.ensureDefCompiled budget nm us ty val none).run isolated |>.toOption
-    let #[decl] := s.outFuncs | none
-    let [entry] := s.fnTable | none
-    guard (entry.anfIdx == 0 && entry.constName == nm && s.loops.isEmpty &&
-      s.arrays == initial.arrays && (Inline.edges decl.body).isEmpty)
-    return ErasedLeaf.mk entry decl (s.nextVar - 1) s.nextSynth (budget - 1 - s.units.remaining)
-      s.needsRuntime s.containsPartialDefs
-  return (nm,{head with leaf})
-
-private def prepareWorkers (schedule : UnitLower.Schedule) (initial : EraseSt) (fuel : Nat) :
-    NameMap WorkerHead := Id.run do
-  unless initial.process && initial.units.symbols.names.isEmpty do return {}
-  let some syms := initial.env.symbols | return {}
-  if syms.values.size < 256 then return {}
-  let rows := schedule.map (prepareWorker initial (min fuel 256)) syms.values.toList
-  return rows.foldl (init := NameMap.reserve syms.values.size) fun m row =>
-    match row with
-    | some (nm,h) => m.insert nm h
-    | none => m
-
 /-- Erase all exports together, compiling a reachable declaration only once. -/
 def eraseRecording (units : EraseUnits) (env : CompileEnv) (entries : List (String × KName)) (fuel : Nat)
     (hasRuntime allowPartial : Bool) (operational : OpLookup) (csimpMap : List (KName × KName))
@@ -6313,15 +6191,11 @@ def eraseRecording (units : EraseUnits) (env : CompileEnv) (entries : List (Stri
     | some (.defn _ _ ty ..) => scalarInterface env ty
     | _ => false
   let initial : EraseSt := {
-    units := {units with
-      heads := {}, isolating := false, prepared := 0, independent := 0
-      remaining := if units.symbols.names.isEmpty then 0 else fuel}
+    units := {units with remaining := if units.symbols.names.isEmpty then 0 else fuel}
     env, csimpMap := indexAliases csimpMap, allowPartial, operational, world := true, process
     wideNames := some {}
     arrays := {enabled := hasRuntime && !process
                blocked := if privateArrays then [] else [.mkSimple "Nat"]} }
-  let heads := prepareWorkers schedule initial fuel
-  let initial := {initial with units := {initial.units with heads}}
   let (exports, first) ← act.run initial
   -- A later worker may expose a generic operation on an earlier array.
   -- Replay from the same roots with those layouts excluded before RC.
@@ -6332,7 +6206,7 @@ def eraseRecording (units : EraseUnits) (env : CompileEnv) (entries : List (Stri
   if st.needsRuntime && !hasRuntime then throw .runtimeRequired
   let firstIdx := match anfExports.head? with | some (_, i) => i | none => 0
   let pureMod   : AnfModule := { funcs := schedule.map AnfFunDecl.closeSlots st.outFuncs.toList, entryFunc := firstIdx }
-  return (pureMod, anfExports, st.containsPartialDefs, {st.units with heads := {}})
+  return (pureMod, anfExports, st.containsPartialDefs, st.units)
 
 def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel : Nat)
     (hasRuntime allowPartial : Bool) (operational : OpLookup) (csimpMap : List (KName × KName))

@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Object.NativePorts
+import Sinter.Core.ParallelMap
 
 /-! Linux AMD64 unwind data. Every offset in the search table is relative
 to its first byte. Pointers in the CIE/FDE stream use a different base,
@@ -393,19 +394,24 @@ private def portCFI (m : SinterModule) (idx : Nat) (argv heap : Bool)
 /-- One range per physical procedure, irrespective of the number of
 logical aliases. The earliest declaration is its representative. -/
 def layout (m : SinterModule) (wit : X64ModWitness) (code : ByteArray)
-    (xs : Symbols) (heap argv : Bool) (addr : Nat) (sources : Sources) (runtime : Nat) :
-    Option (Array Procedure × Array LineRow) := do
+    (xs : Symbols) (heap argv : Bool) (addr : Nat) (sources : Sources) (runtime : Nat)
+    (jobs := 1) : Option (Array Procedure × Array LineRow) := do
   guard (xs.size == m.funcs.size && wit.funcs.size == xs.size && validRanges xs addr code.size)
   let order := (wit.funcs.map (·.entryOff)).zipIdx.qsort fun a b =>
     a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
-  let mut ps := #[]
-  let mut rows := #[]
+  let mut ranges := #[]
   let mut last := 0
   for (start,i) in order do
     let (name,off,len) ← xs[i]?
     guard (off.toNat == start)
     if start < last then continue
-    let stop := start + len.toNat
+    ranges := ranges.push (start,i,name,len.toNat)
+    last := start + len.toNat
+  -- Select representatives before splitting the work. Frame construction
+  -- depends only on the original module and this physical address range.
+  let frame : Nat × Nat × String × Nat → Option (Procedure × LineRow) := fun range => do
+    let (start,i,name,len) := range
+    let stop := start + len
     let fw ← wit.funcs[i]?
     let f ← m.funcs[i]?
     let mut w : Writer := {pc := start}
@@ -422,9 +428,20 @@ def layout (m : SinterModule) (wit : X64ModWitness) (code : ByteArray)
         (if name.startsWith "nat_" || name.startsWith "int_" then "Sinter/Runtime/BigNat.lean"
           else "Sinter/Runtime/Allocator.lean",i+1)
       else ("Sinter/Frontend/LeanExpr.lean",i-runtime+1)
-    ps := ps.push (⟨addr+start,len.toNat,w.buf.bytes⟩ : Procedure)
-    rows := rows.push (⟨addr+start,len.toNat,source.1,source.2⟩ : LineRow)
-    last := stop
+    return ((⟨addr+start,len,w.buf.bytes⟩ : Procedure),(⟨addr+start,len,source.1,source.2⟩ : LineRow))
+  let results := Core.ParallelScc.stripedMap jobs frame ranges.toList
+  let mut ps := Array.emptyWithCapacity ranges.size
+  let mut rows := Array.emptyWithCapacity ranges.size
+  for item in results do
+    let (p,r) ← item
+    ps := ps.push p
+    rows := rows.push r
   return (ps,rows)
+
+theorem layout_serial (m : SinterModule) (wit : X64ModWitness) (code : ByteArray)
+    (xs : Symbols) (heap argv : Bool) (addr : Nat) (sources : Sources) (runtime jobs : Nat) :
+    layout m wit code xs heap argv addr sources runtime jobs =
+    layout m wit code xs heap argv addr sources runtime := by
+  simp only [layout, Core.ParallelScc.stripedMap_eq]
 
 end Sinter.Object.DwarfUnwind

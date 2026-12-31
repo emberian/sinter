@@ -602,7 +602,7 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
                             mul := x64Wit.funcs[mul]!.entryOff
                             profileHeap := opts.profileHeap }
       let some img := writeWithDebug cfg x64Code xs mod x64Wit src.isRight opts.sources
-          (linked.map (·.rtCount) |>.getD 0)
+          (linked.map (·.rtCount) |>.getD 0) (opts.rowJobs mod.funcs.size)
         | IO.eprintln "sinterc: invalid standalone layout"; return 1
       saveExecutable path img
       unless opts.quiet do IO.println s!"{label} {path} ({img.size} B, static x86-64, {arity} arguments)"
@@ -938,7 +938,7 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let checked ← phaseTime opts "backend.checkX64" emitted
   let cfg := config fun i => layout.funcs[i]!.entryOff
   let xs := DebugSym.procedures mod (layout.funcs.map (·.entryOff)) code.size
-  let image := if imports.isEmpty then writeWithDebug cfg code xs mod layout pin.isSome opts.sources p.rtCount
+  let image := if imports.isEmpty then writeWithDebug cfg code xs mod layout pin.isSome opts.sources p.rtCount jobs
     else Elf64Dynamic.writeDynamicElf64Exe cfg code (imports.map (·.2.symbol)) opts.linkLibs
   let some img := image | do
     IO.eprintln "sinterc: invalid process layout"
@@ -1171,7 +1171,7 @@ private def compileIndexed (env : KEnv) (entrySpecs : List (String × KName)) (r
           (rt.size > Sinter.Perceus.runtimeTransferIdx.toNat) partialOK opIndex rules process discover =
           .ok (anf,names,used,record) := by simpa only [erasure.property] using he
       if opts.profile then
-        IO.eprintln s!"ERASURE prepared={record.prepared} independent={record.independent}"
+        IO.eprintln s!"ERASURE workers={anf.funcs.length} exports={names.length}"
       let erased ← phaseTime opts "LeanExpr->ANF" ready
       let result ← optimizeNative opts anf names
       let optimized := result.val

@@ -39,7 +39,8 @@ cp "$bank" "$out/original"
 client=("${common[@]}" "$out/Client.olean" --jobs 8 "${catargs[@]}")
 "$cli" "${client[@]}" -o "$out/cached" 2>"$out/cached.log"
 grep -E '^STDLIB hits=[1-9][0-9]* ' "$out/cached.log"
-grep -E '^ERASURE prepared=[0-9]+ independent=[1-9][0-9]*$' "$out/cached.log"
+grep -E '^ERASURE workers=[1-9][0-9]* exports=1$' "$out/raw.log" > "$out/erased"
+grep -Fx -f "$out/erased" "$out/cached.log"
 cmp "$out/raw" "$out/cached"
 cmp "$bank" "$out/original"
 [[ $("$out/cached" 13 7 13) == $'33\n2' ]]
