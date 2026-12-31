@@ -54,8 +54,9 @@ target sinter_usage.o pkg : FilePath := do
   let src ← inputTextFile (pkg.dir / "host" / "sinter_usage.c")
   let usage ← inputTextFile (pkg.dir / "Sinter" / "CliUsage.txt")
   let deps := src.zipWith (fun path _ => path) usage
-  buildO (pkg.buildDir / "c" / "sinter_usage.o") deps #[] #["-std=c23", "-O2", "-fPIC"]
-    ((← getLeanSysroot) / "bin" / "leanc") getLeanTrace
+  let sysroot ← getLeanSysroot
+  buildO (pkg.buildDir / "c" / "sinter_usage.o") deps #["-isystem", (sysroot / "include" / "clang").toString]
+    #["--sysroot=/", "-std=c23", "-O2", "-fPIC"] (sysroot / "bin" / "clang") getLeanTrace
 
 target sinter_leaf.o pkg : FilePath := do
   let src ← inputTextFile (pkg.dir / "host" / "sinter_leaf.c")
@@ -71,6 +72,10 @@ lean_exe «sinterc» where
   root := `Sinter.Cli
   moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o] else #[]
   moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
+
+/-- Keep the Lean IR reader and its compiler dependencies out of sinterc. -/
+lean_exe «sinter-ir-plugin» where
+  root := `Sinter.IrPlugin
 
 lean_exe «sinter-emit-tables» where
   root := `tests.decision_tree

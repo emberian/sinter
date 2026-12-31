@@ -18,7 +18,7 @@ test -r "$hooks/src/kernel/sinter_bool.h"
 grep -q sinter::before_region_free "$hooks/src/library/module.cpp"
 grep -q lean_register_sinter_meta_v2 "$hooks/src/library/ir_interpreter.cpp"
 providers="$PWD/.lake/build"
-if [[ ! -x $providers/bin/sinterc || ! -r $providers/lib/libsinter_meta_jit.so ]]; then
+if [[ ! -x $providers/bin/sinterc || ! -x $providers/bin/sinter-ir-plugin || ! -r $providers/lib/libsinter_meta_jit.so ]]; then
     # Build from a private source tree. The compiler imports an ELF loader
     # and links the native library from the same Trjitt revision.
     work=$(mktemp -d)
@@ -45,7 +45,7 @@ EOF
     (
         cd "$work"
         sha256sum -c inputs.sha256
-        "$stock/bin/lake" build sinterc libsinter_meta_jit
+        "$stock/bin/lake" build sinterc sinter-ir-plugin libsinter_meta_jit
     )
     providers="$work/.lake/build"
 fi
@@ -54,7 +54,7 @@ mkdir "$1"
 root=$(realpath "$1")
 mkdir "$root/bin" "$root/obj"
 mkdir -p "$root/providers/bin"
-cp "$providers/bin/sinterc" "$root/providers/bin/"
+cp "$providers/bin/sinterc" "$providers/bin/sinter-ir-plugin" "$root/providers/bin/"
 # Give the executable a private lib/lean without writing through a symlink
 # into the release. Install the matching plugin next to the release libraries.
 mkdir -p "$root/lib/lean"

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Linux host compiler only. Share the exact usage text with Sinter.Cli.
-extern char *getenv(const char *);
-extern int puts(const char *);
-extern int strcmp(const char *, const char *);
+#define _POSIX_C_SOURCE 200809L
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 static const char usage[] = {
 #embed "../Sinter/CliUsage.txt" suffix(,)
@@ -14,6 +17,24 @@ extern int sinter_run_leaf(const char *hex);
 extern int __real_main(int argc, char **argv);
 
 int __wrap_main(int argc, char **argv) {
+    // Resolve relative to the actual binary even when Lake uses a symlink.
+    // Replace the process before starting a second Lean task manager.
+    if (argc > 1 && !strcmp(argv[1], "compile-ir")) {
+        char path[PATH_MAX + sizeof "sinter-ir-plugin"];
+        ssize_t n = readlink("/proc/self/exe", path, PATH_MAX);
+        if (n <= 0 || n == PATH_MAX) {
+            fputs("sinterc: cannot resolve executable path\n", stderr);
+            return 1;
+        }
+        path[n] = 0;
+        char *base = strrchr(path, '/');
+        if (!base) return 1;
+        strcpy(base + 1, "sinter-ir-plugin");
+        argv[1] = path;
+        execv(path, argv + 1);
+        perror(path);
+        return 1;
+    }
     if ((argc == 2 && (!strcmp(argv[1], "decide-worker") || !strcmp(argv[1], "decide-pair-worker"))) ||
         (argc == 4 && !strcmp(argv[1], "decide-daemon") && !strcmp(argv[2], "--socket")))
         return sinter_worker(argc, argv);
