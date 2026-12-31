@@ -75,22 +75,38 @@ private def disjoint (env : KEnv) : NbeVal → NbeVal → Bool
     c != d && (dataHead? env c us xs).any fun f => dataHead? env d vs ys == some f
   | _, _ => false
 
-/-- Compare the two readbacks once. Only disjoint rigid values justify a
-negative answer. Distinct neutrals, closures and suspended work are undecided. -/
+-- Compare suspended arguments only after establishing congruence of their
+-- heads. This keeps type parameters, indices and neutral identities intact.
+private def congruent? {env : KEnv} (ev : OpenNbe.Eval env) (depth : Nat) (lhs rhs : KExpr) :
+    Option (PLift (CicDefEq env lhs rhs)) :=
+  if h : lhs = rhs then some ⟨h ▸ .refl⟩ else
+  match depth, lhs, rhs with
+  | k+1, .app f x, .app g y => do
+    let hf ← congruent? ev k f g
+    if h : x = y then return ⟨.app hf.down (h ▸ .refl)⟩
+    let a := ev x
+    let b := ev y
+    let h ← congruent? ev k (reifyNbe a.val) (reifyNbe b.val)
+    return ⟨.app hf.down (.trans a.sound (.trans h.down (.symm b.sound)))⟩
+  | _, _, _ => none
+
+/-- An equal answer requires a derivation between the readbacks. Distinct
+neutrals, closures and suspended work are undecided. -/
 def compareValues (env : KEnv) (fuel : Nat) (lhs rhs : KExpr) : Option Bool :=
   let a := openNbe env fuel lhs
   let b := openNbe env fuel rhs
-  if reifyNbe a = reifyNbe b then some true
+  if (congruent? (OpenNbe.eval env fuel) (min fuel 1024) (reifyNbe a) (reifyNbe b)).isSome then some true
   else if disjoint env a b then some false
   else none
 
 theorem compareValues_sound (env : KEnv) (fuel : Nat) (lhs rhs : KExpr)
     (h : compareValues env fuel lhs rhs = some true) : CicDefEq env lhs rhs := by
-  apply openNbeEq_sound env fuel
   unfold compareValues at h
   dsimp only at h
   split at h
-  · exact decide_eq_true ‹_›
+  · obtain ⟨p, _⟩ := Option.isSome_iff_exists.mp ‹_›
+    exact .trans (openNbe_defEq_sound env fuel lhs)
+      (.trans p.down (.symm (openNbe_defEq_sound env fuel rhs)))
   · split at h <;> contradiction
 
 end Sinter.Jit.OpenDecision

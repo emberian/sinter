@@ -65,10 +65,115 @@ private def evalPrim (ev : Eval env) (op : Prim) (x y : KExpr) : Result env (bin
       exact step
     .via eq (match op with
       | .add => ⟨.inl (.nat (a + b)), .add⟩
+      | .sub => ⟨.inl (.nat (a - b)), .sub⟩
+      | .mul => ⟨.inl (.nat (a * b)), .mul⟩
+      | .div => ⟨.inl (.nat (a / b)), .div⟩
+      | .mod => ⟨.inl (.nat (a % b)), .mod⟩
       | .beq => ⟨.inl (.scalar (Nat.beq a b)), .beq⟩
       | .ble => ⟨.inl (.scalar (Nat.ble a b)), .ble⟩)
+  | _, .inl (.nat 0) =>
+    if ho : op = .add then
+      ⟨l.val, by subst op; rw [hr] at step; exact .trans step .addZero⟩
+    else delay l.val (.left op (reifyNbe r.val)) step
   | .inl _, _ => delay r.val (.right op (reifyNbe l.val)) step
   | _, _ => delay l.val (.left op (reifyNbe r.val)) step
+
+private def evalSucc (ev : Eval env) (x : KExpr) : Result env (succ x) :=
+  let r := ev x
+  match h : r.val with
+  | .inl (.nat n) =>
+    ⟨.inl (.nat (n+1)), by
+      have eq := r.sound
+      rw [h] at eq
+      exact .trans (.app .refl eq) .succLit⟩
+  | _ => delay r.val (.recursor (.const (.mkStr2 "Nat" "succ") [])) (.app .refl r.sound)
+
+private theorem natStepLit {u m z s n} :
+    CicDefEq env (natElim u m z s (nat (n+1)))
+      (.app (.app s (nat n)) (natElim u m z s (nat n))) :=
+  .trans (.app .refl (.symm .succLit)) .natStep
+
+-- Keep a scalar accumulator instead of building a tower of suspended
+-- recursive calls. A growing neutral or constructor returns to lazy iota.
+private def iterNat (ev : Eval env) (u : KLevel) (m z s : KExpr) (i : Nat)
+    (r : Result env (natElim u m z s (nat i))) :
+    (n : Nat) → Option (Result env (natElim u m z s (nat (i+n))))
+  | 0 => some r
+  | n+1 =>
+    match r.val with
+    | .inl (.nat _) | .inl (.scalar _) | .inr (.head (.fvar _)) =>
+      let next : Result env (natElim u m z s (nat (i+1))) :=
+        .via (.trans natStepLit (.app .refl r.sound)) (ev (.app (.app s (nat i)) (reifyNbe r.val)))
+      by
+        change Option (Result env (natElim u m z s (nat (i+n).succ)))
+        rw [← Nat.succ_add]
+        exact iterNat ev u m z s (i+1) next n
+    | _ => none
+
+private def evalNatRec (fuel : Nat) (ev : Eval env) (u : KLevel) (m z s x : KExpr) :
+    Result env (natElim u m z s x) :=
+  let r := ev x
+  let step : CicDefEq env (natElim u m z s x) (natElim u m z s (reifyNbe r.val)) :=
+    .app .refl r.sound
+  match h : reifyNbe r.val with
+  | .lit (.natVal 0) => .via (by rw [h] at step; exact .trans step .natBase) (ev z)
+  | .lit (.natVal (n+1)) =>
+    let loop := if n ≥ 32 && n < 4 * fuel then iterNat ev u m z s 0 (.via .natBase (ev z)) (n+1)
+      else none
+    match loop with
+    | some acc => .via (by rw [h] at step; rw [Nat.zero_add]; exact step) acc
+    | none => .via (by rw [h] at step; exact .trans step natStepLit)
+        (ev (.app (.app s (nat n)) (natElim u m z s (nat n))))
+  | .app (.const (.str (.str .anonymous "Nat") "succ") []) i =>
+    .via (by rw [h] at step; exact .trans step .natStep)
+      (ev (.app (.app s i) (natElim u m z s i)))
+  | _ => delay r.val (.recursor
+      (.app (.app (.app (.const (.mkStr2 "Nat" "rec") [u]) m) z) s)) step
+
+-- A view contains just the demanded constructor. Mapping suspends the
+-- element and the tail, so length never forces the mapping function.
+private inductive ListView (env : KEnv) (u : KLevel) (xs : KExpr) where
+  | empty (a : KExpr) (h : CicDefEq env xs (nil u a))
+  | cell (a x tail : KExpr) (h : CicDefEq env xs (cons u a x tail))
+  | stuck (r : Result env xs)
+
+private def viewList (ev : Eval env) (u : KLevel) (xs : KExpr) : ListView env u xs :=
+  let r := ev xs
+  match h : reifyNbe r.val with
+  | .app (.const (.str (.str .anonymous "List") "nil") [v]) a =>
+    if hv : v = u then .empty a (by subst v; exact r.readback h) else .stuck r
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [v]) a) x) tail =>
+    if hv : v = u then .cell a x tail (by subst v; exact r.readback h) else .stuck r
+  | _ => .stuck r
+
+private def evalLen (ev : Eval env) (u : KLevel) (a xs : KExpr) :
+    Result env (listLen u a xs) :=
+  match viewList ev u xs with
+  | .empty _ h => ⟨.inl (.nat 0), .trans (.app .refl h) .lenNil⟩
+  | .cell _ _ tail h => .via (.trans (.app .refl h) .lenCons) (evalSucc ev (listLen u a tail))
+  | .stuck r => delay r.val (.recursor (.app (.const (.mkStr2 "List" "length") [u]) a))
+      (.app .refl r.sound)
+
+private def evalMap (ev : Eval env) (u v : KLevel) (a b f xs : KExpr) :
+    Result env (listMap u v a b f xs) :=
+  match viewList ev u xs with
+  | .empty _ h =>
+    ⟨.inl (.ctor 0 (.mkStr2 "List" "nil") [v] [b]), .trans (.app .refl h) .mapNil⟩
+  | .cell _ x tail h =>
+    ⟨.inl (.ctor 1 (.mkStr2 "List" "cons") [v] [b,.app f x,listMap u v a b f tail]),
+      .trans (.app .refl h) .mapCons⟩
+  | .stuck r => delay r.val (.recursor
+      (.app (.app (.app (.const (.mkStr2 "List" "map") [u,v]) a) b) f)) (.app .refl r.sound)
+
+private def evalFold (ev : Eval env) (u v : KLevel) (a b f z xs : KExpr) :
+    Result env (listFold u v a b f z xs) :=
+  match viewList ev v xs with
+  | .empty _ h => .via (.trans (.app .refl h) .foldNil) (ev z)
+  | .cell _ x tail h => .via (.trans (.app .refl h) .foldCons)
+      (ev (listFold u v a b f (.app (.app f z) x) tail))
+  | .stuck r => delay r.val (.recursor
+      (.app (.app (.app (.app (.const (.mkStr2 "List" "foldl") [u,v]) a) b) f) z))
+      (.app .refl r.sound)
 
 private def evalCases (ev : Eval env) (k : Elim) (u : KLevel) (m x f t : KExpr) :
     Result env (cases k u m x f t) :=
@@ -89,39 +194,20 @@ private def evalCases (ev : Eval env) (k : Elim) (u : KLevel) (m x f t : KExpr) 
 
 private def evalAppend (ev : Eval env) (u : KLevel) (a xs ys : KExpr) :
     Result env (append u a xs ys) :=
-  let r := ev xs
-  let step : CicDefEq env (append u a xs ys) (append u a (reifyNbe r.val) ys) :=
-    .binary r.sound .refl
-  let stuck := fun _ : Unit => delay r.val (.append u a ys) step
-  match h : reifyNbe r.val with
-  | .app (.const (.str (.str .anonymous "List") "nil") [v]) b =>
-    if hv : v = u then
-      .via (by subst v; rw [h] at step; exact .trans step .appendNil) (ev ys)
-    else stuck ()
-  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [v]) b) x) tail =>
-    if hv : v = u then
-      ⟨.inl (.ctor 1 (.mkStr2 "List" "cons") [u] [b,x,append u a tail ys]),
-        by subst v; rw [h] at step; exact .trans step .appendCons⟩
-    else stuck ()
-  | _ => stuck ()
+  match viewList ev u xs with
+  | .empty _ h => .via (.trans (.binary h .refl) .appendNil) (ev ys)
+  | .cell b x tail h =>
+    ⟨.inl (.ctor 1 (.mkStr2 "List" "cons") [u] [b,x,append u a tail ys]),
+      .trans (.binary h .refl) .appendCons⟩
+  | .stuck r => delay r.val (.append u a ys) (.binary r.sound .refl)
 
 private def evalAll (ev : Eval env) (u : KLevel) (a xs p : KExpr) :
     Result env (all u a xs p) :=
-  let r := ev xs
-  let step : CicDefEq env (all u a xs p) (all u a (reifyNbe r.val) p) :=
-    .binary r.sound .refl
-  let stuck := fun _ : Unit => delay r.val (.all u a p) step
-  match h : reifyNbe r.val with
-  | .app (.const (.str (.str .anonymous "List") "nil") [v]) _ =>
-    if hv : v = u then
-      ⟨.inl (.scalar true), by subst v; rw [h] at step; exact .trans step .allNil⟩
-    else stuck ()
-  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [v]) _) x) tail =>
-    if hv : v = u then
-      .via (by subst v; rw [h] at step; exact .trans step .allCons)
-        (evalAnd ev (.app p x) (all u a tail p))
-    else stuck ()
-  | _ => stuck ()
+  match viewList ev u xs with
+  | .empty _ h => ⟨.inl (.scalar true), .trans (.binary h .refl) .allNil⟩
+  | .cell _ x tail h =>
+    .via (.trans (.binary h .refl) .allCons) (evalAnd ev (.app p x) (all u a tail p))
+  | .stuck r => delay r.val (.all u a p) (.binary r.sound .refl)
 
 private def evalFn (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
   let r := ev f
@@ -131,7 +217,11 @@ private def evalFn (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
       have eq := r.sound
       rw [h] at eq
       exact .trans (.app eq .refl) .beta) (ev (substBVar0 0 x body))
-  | _ => delay r.val (.app x) (.app r.sound .refl)
+  | _ =>
+    -- Delta, beta or projection may expose a partially applied recursor.
+    let g := reifyNbe r.val
+    if g != f then .via (.app r.sound .refl) (ev (.app g x))
+    else delay r.val (.app x) (.app r.sound .refl)
 
 private def evalApp (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
   match h : recHead? env f with
@@ -182,7 +272,7 @@ private def ctor? (env : KEnv) (e : KExpr) : Option (Result env e) :=
       exact .refl⟩
   | _ => none
 
-private def step (ev : Eval env) : Eval env
+private def step (fuel : Nat) (ev : Eval env) : Eval env
   | .fvar n => ⟨.inr (.head (.fvar n)), .refl⟩
   | .lit (.natVal x) => ⟨.inl (.nat x), .refl⟩
   | .lam n a b => ⟨.inl (.closure n a b), .refl⟩
@@ -191,6 +281,20 @@ private def step (ev : Eval env) : Eval env
   | .const (.str (.str .anonymous "Bool") "true") [] => ⟨.inl (.scalar true), .refl⟩
   | .const (.str (.str .anonymous "Bool") "false") [] => ⟨.inl (.scalar false), .refl⟩
   | .app (.app (.const (.str (.str .anonymous "Bool") "and") []) x) y => evalAnd ev x y
+  | .const (.str (.str .anonymous "Nat") "zero") [] => ⟨.inl (.nat 0), .zero⟩
+  | .app (.const (.str (.str .anonymous "Nat") "succ") []) x => evalSucc ev x
+  | .app (.app (.const (.str (.str .anonymous "Nat") "sub") []) x) y => evalPrim ev .sub x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "mul") []) x) y => evalPrim ev .mul x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "div") []) x) y => evalPrim ev .div x y
+  | .app (.app (.const (.str (.str .anonymous "Nat") "mod") []) x) y => evalPrim ev .mod x y
+  | .app (.app (.app (.app (.const (.str (.str .anonymous "Nat") "rec") [u]) m) z) s) x =>
+    evalNatRec fuel ev u m z s x
+  | .app (.app (.const (.str (.str .anonymous "List") "length") [u]) a) xs =>
+    evalLen ev u a xs
+  | .app (.app (.app (.app (.const (.str (.str .anonymous "List") "map") [u,v]) a) b) f) xs =>
+    evalMap ev u v a b f xs
+  | .app (.app (.app (.app (.app (.const (.str (.str .anonymous "List") "foldl") [u,v])
+      a) b) f) z) xs => evalFold ev u v a b f z xs
   | .app (.app (.const (.str (.str .anonymous "Nat") "add") []) x) y => evalPrim ev .add x y
   | .app (.app (.const (.str (.str .anonymous "Nat") "beq") []) x) y => evalPrim ev .beq x y
   | .app (.app (.const (.str (.str .anonymous "Nat") "ble") []) x) y => evalPrim ev .ble x y
@@ -308,7 +412,7 @@ end NatPrefix
 
 def evalCore (env : KEnv) : Nat → Eval env
   | 0 => blocked env
-  | k+1 => step (evalCore env k)
+  | k+1 => step k (evalCore env k)
 
 namespace NatPrefix
 
@@ -319,7 +423,7 @@ private def expose (env : KEnv) : Nat → Eval env
   | k+1 => fun e =>
     match e.getAppFnArgs.1 with
     | .const (.str (.str .anonymous "List") "append") _ => blocked env e
-    | _ => step (expose env k) e
+    | _ => step k (expose env k) e
 
 structure Values (env : KEnv) (e : KExpr) where
   data : List Nat

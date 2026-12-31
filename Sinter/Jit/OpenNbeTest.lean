@@ -95,6 +95,45 @@ def aliasEnv : KEnv := { decls := [
 #tooth beta_delta_zeta : reifyNbe (openNbe aliasEnv 12
   (.letE .anonymous ty (nat 6) (.app (.const (.mkSimple "plusOne") []) (.bvar 0)))) = nat 7
 
+def partialRecEnv : KEnv :=
+  let f := KExpr.app (.app (.const boxRec.name [.succ .zero]) (.lam .anonymous boxType ty))
+    (.lam .anonymous ty (.bvar 0))
+  { decls := .defn (.mkSimple "unpack") [] (.forallE .anonymous boxType ty) f none :: boxEnv.decls }
+
+#tooth exposed_rec : reifyNbe (openNbe partialRecEnv 24
+  (.app (.const (.mkSimple "unpack") []) boxed)) = x
+
+def nbin (op : String) (a b : KExpr) := KExpr.app (.app (.const (.mkStr2 "Nat" op) []) a) b
+def succN (e : KExpr) := KExpr.app (.const (.mkStr2 "Nat" "succ") []) e
+def natRec (e : KExpr) :=
+  KExpr.mkApps (.const (.mkStr2 "Nat" "rec") [.succ .zero])
+    [.lam .anonymous ty ty, x, .lam .anonymous ty (.lam .anonymous ty (bin .add (.bvar 0) (nat 0))), e]
+def mapN (xs : KExpr) :=
+  KExpr.mkApps (.const (.mkStr2 "List" "map") [.zero,.zero])
+    [ty, ty, .const (.mkStr2 "Nat" "succ") [], xs]
+def lenN (xs : KExpr) := KExpr.mkApps (.const (.mkStr2 "List" "length") [.zero]) [ty, xs]
+def sumN (xs : KExpr) :=
+  KExpr.mkApps (.const (.mkStr2 "List" "foldl") [.zero,.zero])
+    [ty, ty, Prim.add.head, nat 0, xs]
+
+#tooth natOps :
+  norm (nbin "sub" (nat 5) (nat 8)) = nat 0 ∧
+  norm (nbin "mul" (nat (2^64)) (nat 7)) = nat (2^64 * 7) ∧
+  norm (nbin "div" (nat 37) (nat 5)) = nat 7 ∧
+  norm (nbin "mod" (nat 37) (nat 5)) = nat 2 ∧
+  norm (nbin "div" (nat 37) (nat 0)) = nat 0 ∧
+  norm (nbin "mod" (nat 37) (nat 0)) = nat 37
+#tooth natNeutral : norm (nbin "sub" x (nat 9)) = nbin "sub" x (nat 9)
+#tooth recNat : norm (natRec (nat 3)) = x ∧ norm (natRec y) = natRec y
+#tooth iteratedNat : norm (natRec (nat 40)) = x
+#tooth mapped : norm (mapN (cons .zero ty (nat 5) x)) =
+  cons .zero ty (succN (nat 5)) (mapN x)
+#tooth mappedLength : norm (lenN (mapN (quoteList [4,5,6]))) = nat 3
+#tooth folded : norm (sumN (mapN (quoteList [4,5,6]))) = nat 18
+#tooth openLength : norm (lenN (cons .zero ty (nat 5) x)) = succN (lenN x)
+#tooth deepProjection : reifyNbe (openNbe boxEnv 20
+  (.proj box 0 (.app (.lam .anonymous ty (.app (.const mkBox []) (.bvar 0))) x))) = x
+
 def rhs (lo i : Nat) : KExpr := all .zero ty (.fvar (idName i)) (predicate lo)
 def eqTwo := KExpr.lam .anonymous ty (bin .beq (.bvar 0) (nat 2))
 def general (xs : List Nat) := all .zero ty (append .zero ty (quoteList xs) x) eqTwo
@@ -188,6 +227,12 @@ run_cmd do
     kernelCheck boolTy e (norm e)
   kernelCheck boolTy (andThen (bool false) x) (bool true) false
   kernelCheck boolTy (branch x) (cases .casesBool (.succ .zero) boolMotive x (nat 4) (nat 4)) false
+  for e in [natRec (nat 3), nbin "sub" (nat 5) (nat 8), nbin "mul" (nat 50) (nat 7),
+            nbin "div" (nat 37) (nat 0), nbin "mod" (nat 37) (nat 0)] do
+    kernelCheck ty e (norm e)
+  for e in [mapN (cons .zero ty (nat 5) x), lenN (cons .zero ty (nat 5) x),
+            sumN (mapN (quoteList [4,5,6]))] do
+    kernelCheck listTy e (norm e)
   kernelCheck ty (bin .add x (bin .add (nat 2) (nat 4))) (bin .add x (nat 6))
 
 /-! A tree-walking WHNF reference for exactly the benchmark grammar.

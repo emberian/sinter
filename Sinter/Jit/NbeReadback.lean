@@ -32,10 +32,15 @@ def cases (kind : Elim) (u : KLevel) (m x f t : KExpr) : KExpr :=
   | .casesBool => .app (.app (.app (.app (.const (.mkStr2 "Bool" "casesOn") [u]) m) x) f) t
 
 inductive Prim where
-  | add | beq | ble
+  | add | sub | mul | div | mod | beq | ble
+  deriving DecidableEq
 
 def Prim.head : Prim → KExpr
   | .add => .const (.mkStr2 "Nat" "add") []
+  | .sub => .const (.mkStr2 "Nat" "sub") []
+  | .mul => .const (.mkStr2 "Nat" "mul") []
+  | .div => .const (.mkStr2 "Nat" "div") []
+  | .mod => .const (.mkStr2 "Nat" "mod") []
   | .beq => .const (.mkStr2 "Nat" "beq") []
   | .ble => .const (.mkStr2 "Nat" "ble") []
 
@@ -48,6 +53,16 @@ def append (u : KLevel) (a xs ys : KExpr) : KExpr :=
   .app (.app (.app (.const (.mkStr2 "List" "append") [u]) a) xs) ys
 def all (u : KLevel) (a xs p : KExpr) : KExpr :=
   .app (.app (.app (.const (.mkStr2 "List" "all") [u]) a) xs) p
+
+def succ (x : KExpr) := KExpr.app (.const (.mkStr2 "Nat" "succ") []) x
+def natElim (u : KLevel) (m z s x : KExpr) : KExpr :=
+  .app (.app (.app (.app (.const (.mkStr2 "Nat" "rec") [u]) m) z) s) x
+def listLen (u : KLevel) (a xs : KExpr) : KExpr :=
+  .app (.app (.const (.mkStr2 "List" "length") [u]) a) xs
+def listMap (u v : KLevel) (a b f xs : KExpr) : KExpr :=
+  .app (.app (.app (.app (.const (.mkStr2 "List" "map") [u,v]) a) b) f) xs
+def listFold (u v : KLevel) (a b f z xs : KExpr) : KExpr :=
+  .app (.app (.app (.app (.app (.const (.mkStr2 "List" "foldl") [u,v]) a) b) f) z) xs
 
 /-- In an exported recursor the major follows all indices. We keep the
 original partial application so readback retains even the erased arguments. -/
@@ -82,7 +97,7 @@ end Term
 open Term
 
 /-- Equational closure of beta, zeta, transparent delta, structure projection,
-Bool iota, literal computation and the defining equations of List.append/all.
+iota, literal computation and the defining equations of the list operations.
 The Init names refer to their standard declarations, never executable overrides.
 The two list parameters can be convertible without being syntactically identical. -/
 inductive CicDefEq (env : KEnv) : KExpr → KExpr → Prop where
@@ -107,6 +122,25 @@ inductive CicDefEq (env : KEnv) : KExpr → KExpr → Prop where
       (cases .recBool (.succ .zero)
         (.lam .anonymous (.const (.mkSimple "Bool") []) (.const (.mkSimple "Bool") []))
         x (bool false) y)
+  | zero : CicDefEq env (.const (.mkStr2 "Nat" "zero") []) (nat 0)
+  | succLit {n} : CicDefEq env (succ (nat n)) (nat (n+1))
+  | natBase {u m z s} : CicDefEq env (natElim u m z s (nat 0)) z
+  | natStep {u m z s i} : CicDefEq env (natElim u m z s (succ i))
+      (.app (.app s i) (natElim u m z s i))
+  | addZero {x} : CicDefEq env (bin .add x (nat 0)) x
+  | sub {x y} : CicDefEq env (bin .sub (nat x) (nat y)) (nat (x - y))
+  | mul {x y} : CicDefEq env (bin .mul (nat x) (nat y)) (nat (x * y))
+  | div {x y} : CicDefEq env (bin .div (nat x) (nat y)) (nat (x / y))
+  | mod {x y} : CicDefEq env (bin .mod (nat x) (nat y)) (nat (x % y))
+  | lenNil {u a b} : CicDefEq env (listLen u a (nil u b)) (nat 0)
+  | lenCons {u a b x xs} :
+      CicDefEq env (listLen u a (cons u b x xs)) (succ (listLen u a xs))
+  | mapNil {u v a b c f} : CicDefEq env (listMap u v a b f (nil u c)) (nil v b)
+  | mapCons {u v a b c f x xs} : CicDefEq env (listMap u v a b f (cons u c x xs))
+      (cons v b (.app f x) (listMap u v a b f xs))
+  | foldNil {u v a b c f z} : CicDefEq env (listFold u v a b f z (nil v c)) z
+  | foldCons {u v a b c f z x xs} : CicDefEq env (listFold u v a b f z (cons v c x xs))
+      (listFold u v a b f (.app (.app f z) x) xs)
   | add {x y} : CicDefEq env (bin .add (nat x) (nat y)) (nat (x + y))
   | beq {x y} : CicDefEq env (bin .beq (nat x) (nat y)) (bool (Nat.beq x y))
   | ble {x y} : CicDefEq env (bin .ble (nat x) (nat y)) (bool (Nat.ble x y))

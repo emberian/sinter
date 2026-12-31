@@ -43,6 +43,16 @@ def compareHeads (u : KLevel) (fuel : Nat) :=
 #tooth exhausted : compareHeads (.succ .zero) 0 = none
 #tooth distinct_locals : OpenDecision.compareValues {} 8 (localId 1) (localId 2) = none
 
+def someNat (n : KExpr) : KExpr :=
+  .app (.app (.const (.mkStr2 "Option" "some") [.zero]) OpenNbe.NatPrefix.ty) n
+
+#tooth suspended_arg : OpenDecision.compareValues {} 8
+  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = some true
+#tooth suspended_distinct : OpenDecision.compareValues {} 8
+  (someNat (localId 1)) (someNat (localId 2)) = none
+#tooth suspended_no_fuel : OpenDecision.compareValues {} 0
+  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = none
+
 def write (dir : System.FilePath) (file : String) (lhs rhs : KExpr)
     (ds : List KDecl := []) (tag : String := "_sinterKernelOpen") : IO Unit := do
   let root := KDecl.defn (.mkSimple tag) [] lhs rhs none
