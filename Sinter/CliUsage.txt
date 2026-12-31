@@ -19,6 +19,11 @@ Usage:
     Print pure Lean for an integer leaf function. Offsets are relative to the code section.
     The sbpf target uses v3. Memory arguments are arena offsets. Loops take explicit fuel.
     Raw inputs default to x86_64. ELF64 and Mach-O64 supply the architecture.
+  sinterc compile-mod <Mod.olean> [--deps <dep.sinter.rmeta|dep.sinter.o> ...] [--thinlto]
+                      [--target x86_64|arm64] -o <Mod.sinter.o>
+    Write native procedures and a standalone .sinter.rmeta interface. --thinlto enables small imported unfoldings.
+  sinterc link-mods <Mod.sinter.o> ... --entry <Decl> -o <app>
+    Link reachable procedures and the runtime into a static Linux x86-64 executable.
   sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl> ...] --out-dir <dir> [--name <stem>]
                         [--plugin] [--allow-partial] [--profile] [--fip-stats] [--no-runtime] [--fuel <N>]
     (Omitting --entry exports all computable definitions declared in the final .olean module.)
@@ -41,7 +46,8 @@ Usage:
     Write inline PCLMULQDQ and PMULL bodies and their physical vector indices.
     Ports in order are a b c d symbol 0x86 scratch0 scratch1 scratch2 scratch3.
     Matrix entries update in place. Both bodies fall through.
-  sinterc batch <jobs-file>|--stdin  (one compile-olean command or JSON argv array per line)
+  sinterc batch <jobs-file>|--stdin  (one command or JSON argv array per line)
+    Accepts compile-olean, compile-mod and link-mods. Each job replies OK with elapsed microseconds or ERR with its status.
   sinterc daemon <project.olean> ... [--entry <name> ...]  (Linux x86-64, trusted inputs)
     stdin: PING | INSPECT name | PATCH_DECL name delta | ADD_RULE mask | RUN name [args] | CHECK | QUIT
   --catalog <path> | --cache-catalog | --no-catalog selects the toolchain index.

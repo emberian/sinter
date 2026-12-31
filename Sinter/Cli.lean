@@ -23,6 +23,7 @@ import Sinter.Jit.Decision
 import Sinter.Jit.OpenDecision
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
+import Sinter.Object.ThinLink
 import Sinter.Object.DarwinPort
 import Sinter.Object.MachO64Host
 import Sinter.Splice.EulerEmit
@@ -1625,6 +1626,10 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
       IO.eprintln s!"sinterc: missing or unrecognized subcommand\n\n{usageText}"
       return 2
 
+private def moduleJob (link : Bool) (args : List String) (quiet := false) :=
+  Sinter.Object.ThinLink.cli link args (discoverModuleEntries · false)
+    entryAbiOfType parseKName saveExecutable quiet
+
 private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
   let catalog ← IO.mkRef {}
   let jobs ← IO.mkRef []
@@ -1640,9 +1645,11 @@ private def runBatch (input : IO.FS.Stream) : IO UInt32 := do
     if line.isEmpty then continue
     let rc ← try
       match jobArgs line with
+      | .ok ("compile-mod" :: rest) => moduleJob false rest true
+      | .ok ("link-mods" :: rest) => moduleJob true rest true
       | .ok args@("compile-olean" :: _) => runJob catalog args (some jobs) (some store) (replay := some replay)
       | .ok _ => do
-        IO.eprintln "sinterc: batch expects compile-olean jobs"
+        IO.eprintln "sinterc: batch expects compile-olean, compile-mod or link-mods jobs"
         pure 2
       | .error err => do
         IO.eprintln s!"sinterc: {err}"
@@ -1961,6 +1968,8 @@ def runCli (args : List String) : IO UInt32 := do
   | "cone-xray" :: rest =>
     ConeXray.cli rest (discoverModuleEntries · false)
       (fun env n => (entryAbi env n).any (·.2.isIO))
+  | "compile-mod" :: rest => moduleJob false rest
+  | "link-mods" :: rest => moduleJob true rest
   | "profile-run" :: rest => profileRun rest
   | "decide" :: rest => decideCli rest
   -- Linux host entry points are in host/sinter_worker.c.
