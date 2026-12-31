@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.DischargedStages
+import Sinter.Assurance.Pointwise
 import Sinter.Assurance.NativeX64Load
 import Sinter.Core.DeltaCompiler
 import Sinter.Core.IsleTile
@@ -198,6 +199,91 @@ theorem Built.install {m : SinterModule} {b : Images} {fmt : ElfFormat}
   exact ⟨wf,X64.emitModuleX64_sound built.x,Arm64.emitModuleArm64_sound built.a,
     elf.1,elf.2,containers.darwin built.mach⟩
 
+theorem Source.compiled {src : Source} {env : KEnv} {entry : KName} {p rc : AnfModule}
+    (read : src.read entry = some env) (compile : src.compile entry = some (p,rc)) :
+    compileKernelToAnf env entry = .ok (p,rc) := by
+  rw [Source.compile,read] at compile
+  change (compileKernelToAnf env entry).toOption = some (p,rc) at compile
+  have compiled : compileKernelToAnf env entry = .ok (p,rc) := by
+    cases h : compileKernelToAnf env entry <;> rw [h] at compile
+    · cases compile
+    · exact congrArg Except.ok (Option.some.inj compile)
+  exact compiled
+
+/-- The observable part of a delivery through optimized SSA, independent
+of the two machine simulations. -/
+structure Executed (p rc : AnfModule) (c : Call) (r : Run) : Prop where
+  args : r.args = c.words
+  world : r.initial = c.world
+  reply : ∃ v rv h, Represents p.funcs c.event.reply v ∧
+    (∃ k, evalPureModule k p c.values = some v) ∧ Owned rc c.values v rv h ∧
+    ClosedRcInv h {owned := [(0,rv)]} ∧ r.decoded rv h
+  safe : r.safe (linked rc)
+  before : r.exec (linked rc)
+  after : r.exec (optimized rc)
+
+theorem Executed.of_safe {p rc : AnfModule} {c : Call} {r : Run} {v rv h k}
+    (rep : Represents p.funcs c.event.reply v)
+    (run : evalPureModule k p c.values = some v)
+    (owned : Owned rc c.values v rv h)
+    (args : r.args = c.words) (world : r.initial = c.world)
+    (safe : r.safe (linked rc)) (decoded : r.decoded rv h) :
+    Executed p rc c r := by
+  have raw := Run.exec_of_safe safe
+  exact ⟨args,world,⟨v,rv,h,rep,⟨k,run⟩,owned,owned.exactCounts.ownership,decoded⟩,safe,raw,
+    (middle_equivalence Runtime.runtimeFuncs.size (linked rc) _ _ _).1 _ raw⟩
+
+theorem Executed.deliver {p rc : AnfModule} {b : Images} {fmt : ElfFormat} {c : Call} {r : Run}
+    (run : Executed p rc c r) (built : Built (optimized rc) b fmt)
+    (wf : checkModuleWf (optimized rc) = true)
+    (isolated : LogicalRelation.Isolated c.world.views) (placed : c.placed b)
+    (x86 : X64UniversalIsaSound) (arm : Arm64UniversalIsaSound) :
+    Delivered p rc b c r := by
+  obtain ⟨args,world,reply,safe,raw,after⟩ := run
+  unfold Run.exec at raw after
+  rw [args,world] at raw after
+  obtain ⟨px,pa⟩ := placed
+  obtain ⟨sx,_,ex⟩ := x86.simulate wf built.x built.mapping isolated px after
+  obtain ⟨sa,_,ea⟩ := arm.simulate wf built.a (.file built.aEntry built.mach) isolated pa after
+  exact ⟨args,world,reply,safe,raw,after,
+    by rw [built.xEntry]; exact ⟨sx,ex⟩,
+    by rw [built.aEntry]; exact ⟨sa,ea⟩⟩
+
+/-- The backends cannot select new heaps, budgets or replies. -/
+theorem Replay.deliver {p rc : AnfModule} {b : Images} {fmt : ElfFormat}
+    {calls : List Call} {runs : List Run}
+    (trace : Replay (Executed p rc) calls runs) (built : Built (optimized rc) b fmt)
+    (wf : checkModuleWf (optimized rc) = true)
+    (isolated : ∀ c ∈ calls, LogicalRelation.Isolated c.world.views)
+    (placed : ∀ c ∈ calls, c.placed b)
+    (x86 : X64UniversalIsaSound) (arm : Arm64UniversalIsaSound) :
+    Replay (Delivered p rc b) calls runs := by
+  induction trace with
+  | nil => exact .nil
+  | cons h _ ih =>
+    exact .cons (h.deliver built wf (isolated _ (.head _)) (placed _ (.head _)) x86 arm)
+      (ih (fun c hc => isolated c (.tail _ hc)) (fun c hc => placed c (.tail _ hc)))
+
+theorem Erasure.Realized.execute {env entry p rc}
+    (source : Erasure.Realized env entry p rc)
+    (rcSafe : PerceusRcHeapSound) (lower : AnfToSsaLoweringSound)
+    (heap : AllocatorRuntimeHeapSound) (abi : ScalarABI p) (capacity : TableFits rc)
+    (calls : List Call) (valid : ∀ c ∈ calls, c.valid env entry p)
+    (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values) :
+    checkModuleWf (optimized rc) = true ∧ ∃ runs, Replay (Executed p rc) calls runs := by
+  obtain ⟨scope,rfl,erase⟩ := source
+  have wf : PureWf p := ⟨scope,abi⟩
+  obtain ⟨check,simulate⟩ := lowering_and_heap_iff.mp ⟨lower,heap⟩
+  refine ⟨(middleEnd.preserve Runtime.runtimeFuncs.size (check p wf capacity)).1,replay_map ?_⟩
+  intro c hc
+  obtain ⟨event,input,packed⟩ := valid c hc
+  obtain ⟨v,rep,k,pureRun⟩ := erase _ _ event input
+  obtain ⟨rv,h,own⟩ := rcSafe.insert scope abi.resultSources pureRun
+  obtain ⟨bound,stable⟩ := own.stable
+  obtain ⟨r,args,world,safe,dec⟩ := simulate wf capacity (ranges c hc)
+    (stable bound (Nat.le_refl _)) packed
+  exact ⟨r,Executed.of_safe rep pureRun own args world safe dec⟩
+
 /-- Six explicit, still-open proofs. The linked table must fit once
 per installation, as must the user signatures. Narrow operations and
 physical placement depend on the call. -/
@@ -214,36 +300,13 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
     (placed : ∀ c ∈ calls, c.placed b) :
     Installation (optimized rc) b fmt ∧
       ∃ runs, Replay (Delivered p rc b) calls runs := by
-  rw [Source.compile,read] at compile
-  change (compileKernelToAnf env entry).toOption = some (p,rc) at compile
-  have compiled : compileKernelToAnf env entry = .ok (p,rc) := by
-    cases h : compileKernelToAnf env entry <;> rw [h] at compile
-    · cases compile
-    · exact congrArg Except.ok (Option.some.inj compile)
-  obtain ⟨scope,rfl,erase⟩ := front.erase cone compiled
-  have wf : PureWf p := ⟨scope,abi⟩
-  obtain ⟨mid,equiv⟩ := middleEnd.preserve Runtime.runtimeFuncs.size (lower.wf p wf capacity)
-  refine ⟨built.install mid,replay_map ?_⟩
+  have entryProof := front.erase cone (Source.compiled read compile)
+  obtain ⟨wf,runs,trace⟩ := Erasure.Realized.execute entryProof rcSafe lower heap abi capacity
+    calls valid ranges
+  refine ⟨built.install wf,runs,trace.deliver built wf ?_ placed x86 arm⟩
   intro c hc
-  obtain ⟨source,input,packed⟩ := valid c hc
-  obtain ⟨v,rep,k,pureRun⟩ := erase _ _ source input
-  obtain ⟨rv,h,own⟩ := rcSafe.insert scope (ScalarABI.resultSources abi) pureRun
-  obtain ⟨bound,stable⟩ := own.stable
-  have run := stable bound (Nat.le_refl _)
-  obtain ⟨r,args,world,exec⟩ := lower.lower wf capacity (ranges c hc) run packed
-  obtain ⟨safe,dec⟩ := heap.heap r wf capacity (ranges c hc) run (by rw [args,world]; exact packed) exec
-  have raw := exec
-  unfold Run.exec at raw
-  rw [args,world] at raw
-  have after := (equiv _ _ _).1 _ raw
-  obtain ⟨_,_,physical,_⟩ := packed.packed
-  have isolated := physical.valid.spatial
-  obtain ⟨px,pa⟩ := placed c hc
-  obtain ⟨sx,_,ex⟩ := x86.simulate mid built.x built.mapping isolated px after
-  obtain ⟨sa,_,ea⟩ := arm.simulate mid built.a (.file built.aEntry built.mach) isolated pa after
-  exact ⟨r,args,world,⟨v,rv,h,rep,⟨k,pureRun⟩,own,own.exactCounts.ownership,dec⟩,safe,raw,after,
-    by rw [built.xEntry]; exact ⟨sx,ex⟩,
-    by rw [built.aEntry]; exact ⟨sa,ea⟩⟩
+  obtain ⟨_,_,im,_⟩ := (valid c hc).2.2.packed
+  exact im.valid.spatial
 
 /-! ## Reflected kernel admission and the streaming compiler -/
 
