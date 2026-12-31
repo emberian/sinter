@@ -133,7 +133,7 @@ set_option maxHeartbeats 2000000 in
 /-- #tooth. A changed entry byte misses the stub even if the text is
     untouched. The witness checks the writer's actual process branch. -/
 theorem tooth_process_entry :
-    let cfg : Launch := ⟨1,.io true,0,1,2,0,0,some ⟨3,4,5,6⟩⟩
+    let cfg : Launch := ⟨1,.io true,0,1,2,0,0,some ⟨3,4,5,6⟩,false⟩
     let code := ByteArray.mk ⟨List.replicate 7 0xc3⟩
     let img := (writeStandaloneElf64Exe cfg code).getD ByteArray.empty
     let entry := fun bs => (ElfHeader.read (rdByteList bs)).entry

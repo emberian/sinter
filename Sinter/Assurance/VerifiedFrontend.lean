@@ -103,4 +103,20 @@ theorem production_data :
     runFrontend (call (.mkStr2 "String" "utf8ByteSize") [] [.lit (.strVal "aβ🌒")]) false =
       some 7 := by decide +kernel
 
+private def closureCall (dom : KExpr) : KExpr :=
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let ty := KExpr.forallE .anonymous dom (.forallE .anonymous nat nat)
+  let fn := KExpr.lam .anonymous dom (.lam .anonymous nat (.bvar 0))
+  .letE .anonymous ty fn (KExpr.mkApps (.bvar 0)
+    [.const (.mkStr2 "True" "intro") [], .lit (.natVal 73)])
+
+set_option maxRecDepth 32768 in
+/-- #tooth. The export omits True.intro. A lifted proof lambda still
+    consumes a dummy slot before the live Nat. Forcing the same missing
+    name at a computational domain must continue to fail. -/
+theorem tooth_closure_proof_slot :
+    runFrontend (closureCall (.const (.mkSimple "True") [])) false = some 73 ∧
+    runFrontend (closureCall (.const (.mkSimple "Nat") [])) false = none := by
+  decide +kernel
+
 end Sinter.Assurance

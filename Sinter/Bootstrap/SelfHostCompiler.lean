@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.OleanPlugin
 import Sinter.Frontend.Dictionary
+import Sinter.Frontend.Modular
 import Sinter.Object.DebugSym
 import Sinter.Runtime.Allocator
 
@@ -74,18 +75,49 @@ abbrev compilerInputs := Dictionary.compilerInputs
     program. Use the same fuel for both sides of the bootstrap gate. -/
 def compilerFuel : Nat := 4096
 
-private def compile (env : KEnv) (spec : ByteArray) (partialOK : Bool)
-    (ops : OperationalBodies) : ByteArray := Id.run do
-  let some names := String.fromUTF8? spec | return .empty
+private def prepare (env : KEnv) (spec : ByteArray) (partialOK : Bool)
+    (ops : OperationalBodies) : Option (Perceus.AnfModule × Specialize.Exports × Bool) := do
+  let names ← String.fromUTF8? spec
   let entries := (names.splitOn "\n").map Cli.parseEntrySpec
-  let .ok (view, opIndex, rules) := compilerInputs env partialOK partialOK ops | return .empty
-  let .ok (anf, names, used) := eraseEntriesWith view entries compilerFuel true partialOK opIndex rules
-    | return .empty
-  let (opt, exports) := Specialize.optimizeEntries anf names
-  let artifact := lowerEntries opt exports used runtimeFuncs compilerFuel
+  let (view, opIndex, rules) ← (compilerInputs env partialOK partialOK ops).toOption
+  (eraseEntriesWith view entries compilerFuel true partialOK opIndex rules).toOption
+
+private def assemble (used : Bool) (opt : Perceus.AnfModule × Specialize.Exports) : Option ByteArray :=
+  let artifact := lowerEntries opt.1 opt.2 used runtimeFuncs compilerFuel
   -- The self-hosting ABI exports the entire runtime, including host-only byte operations.
   let mod := checkedMiddleEndFrom runtimeFuncs.size artifact.ssa
-  return (checkedElf? mod (runtimeExports ++ artifact.exports)).getD .empty
+  checkedElf? mod (runtimeExports ++ artifact.exports)
+
+/-- Pure session interface for hosts compiling successive entry sets.
+    Return the new worker bank only after successful ELF construction. -/
+def compileResident (bank : Core.ModularSpec.DirectBank) (env : KEnv) (spec : ByteArray)
+    (partialOK : Bool) (ops : OperationalBodies) :
+    Option (Core.ModularSpec.DirectBank × ByteArray) :=
+  match prepare env spec partialOK ops with
+  | none => none
+  | some (anf,names,used) =>
+    let result := Core.ModularSpec.optimize bank anf names
+    (assemble used result.1.val).map (result.2.1,·)
+
+/-- The byte ABI cannot return a session. Erase its unused state and
+    specialize the same worker driver with the cold resolver. -/
+def compile (env : KEnv) (spec : ByteArray) (partialOK : Bool)
+    (ops : OperationalBodies) : ByteArray :=
+  match prepare env spec partialOK ops with
+  | none => .empty
+  | some (anf,names,used) => (assemble used (Specialize.optimizeEntries anf names)).getD .empty
+
+theorem compileResident_eq (bank : Core.ModularSpec.DirectBank) (env : KEnv)
+    (spec : ByteArray) (partialOK : Bool) (ops : OperationalBodies) :
+    ((compileResident bank env spec partialOK ops).map Prod.snd).getD .empty =
+      compile env spec partialOK ops := by
+  unfold compileResident compile
+  cases prepare env spec partialOK ops with
+  | none => rfl
+  | some a =>
+    obtain ⟨anf,names,used⟩ := a
+    simp only [(Core.ModularSpec.optimize bank anf names).1.property]
+    cases assemble used (Specialize.optimizeEntries anf names) <;> rfl
 
 def sinterCompileKEnvBinToElf64 (kenvSlab entryNameBytes : ByteArray) : ByteArray :=
   match decodeKEnvBin kenvSlab with

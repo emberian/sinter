@@ -211,21 +211,65 @@ def infer (a : AnfArena) (s : Flow) (i : Nat) (n : Row) : Reach :=
     | _ => some Top
   | _ => some Top
 
+-- Read only the discriminator and low lane. Keep an exact path for
+-- abstract pools larger than the address space of a machine word.
+private def wideVar (pool : Pool) (start k : Nat) : Option Nat :=
+  let j := start + 3*k
+  if pool[j]?.getD 0 = 0 then some (pool[j+1]?.getD 0).toNat else none
+
+@[inline] private def poolVar (pool : Pool) (start k : Nat) : Option Nat :=
+  if pool.size < 2^64 then
+    let j := start.toUInt64 + 3*k.toUInt64
+    if pool[j.toNat]?.getD 0 = 0 then some (pool[(j+1).toNat]?.getD 0).toNat else none
+  else wideVar pool start k
+
+-- Complete triples only. Even the last low lane fits without wrapping.
+private theorem poolVar_eq (pool : Pool) (start stop k : Nat)
+    (bound : stop ≤ pool.size) (hk : k < (stop - start) / 3) :
+    poolVar pool start k = wideVar pool start k := by
+  unfold poolVar
+  split
+  · rename_i small
+    have j : (start.toUInt64 + 3*k.toUInt64).toNat = start + 3*k := by
+      simp only [UInt64.toNat_add,UInt64.toNat_mul,Nat.toUInt64_eq,UInt64.toNat_ofNat',
+        show (3:UInt64).toNat = 3 by rfl]
+      omega
+    have next : (start.toUInt64 + 3*k.toUInt64 + 1).toNat = start + 3*k+1 := by
+      rw [UInt64.toNat_add,j,show (1:UInt64).toNat = 1 by rfl,Nat.mod_eq_of_lt (by omega)]
+    simp only [next,j,wideVar]
+  · rfl
+
+private def bindVars (pool : Pool) (start skip : Nat) : Nat → Flow → Flow
+  | 0, s => s
+  | k+1, s =>
+    if k < skip then s else
+    let s := match poolVar pool start k with
+      | some x => s.write x {fact := some Top}
+      | none => s
+    bindVars pool start skip k s
+
+-- Every binder writes the same barrier and duplicate joins are ambiguous
+-- in either order. Descend through the column indices without materializing
+-- a Row (or copying the operand slice) for every instruction.
+private def indexRows (a : AnfArena) : Nat → Flow → Flow
+  | 0, s => s
+  | i+1, s => Id.run do
+    let op := a.ops[i]?.getD .nil
+    unless op == .jp || op == .arm || op == .reset do return indexRows a i s
+    let mut s := s
+    if op == .jp then
+      let x := (AnfArena.low (a.data[i]?.getD 0)).toNat
+      let dest := if s.joins.contains x then 0xffffffff else i.toUInt32
+      s := {s with joins := s.joins.insert x dest}
+    let start := a.start i
+    let count := (a.ends[i]?.getD 0 - start) / 3
+    return indexRows a i (bindVars a.pool start (if op == .reset then 1 else 0) count s)
+
 /-- Rebinding barriers include arm and loop parameters, even when the
 incoming path is as yet unreachable. Duplicate join IDs are ambiguous. -/
-def index (a : AnfArena) : Flow := Id.run do
+def index (a : AnfArena) : Flow :=
   let cap := a.size * 2 + a.pool.size / 3
-  let mut s : Flow := {vars := Array.replicate cap {}}
-  for i in [:a.size] do
-    let n := a.row i
-    if n.op == .jp then
-      let dest := if s.joins.contains n.x then 0xffffffff else i.toUInt32
-      s := {s with joins := s.joins.insert n.x dest}
-    if n.op == .jp || n.op == .arm || n.op == .reset then
-      for k in [(if n.op == .reset then 1 else 0):n.count] do
-        if let .var x := n.arg k then
-          s := s.write x {fact := some Top}
-  return s
+  indexRows a a.size {vars := Array.replicate cap {}}
 
 @[inline] def edge (a : AnfArena) (s : Flow) (n : Row) : Flow := Id.run do
   let some j := s.joins.get? n.x | return s.useAll n
@@ -244,23 +288,34 @@ def projectUse (s : Flow) (n : Row) (obj : AnfAtom) (i : Nat) : Flow :=
   else s.use obj (FieldsDemanded (1 <<< i.toUInt64) 0)
     (c.consumes || c.demand == EscapesWhole)
 
+-- The inner reduction is commutative. A live field beyond the mask
+-- or a malformed binder makes the whole scrutinee escape.
+private def armFields (pool : Pool) (s : Flow) (start : Nat) :
+    Nat → UInt64 → Bool → Option (UInt64 × Bool)
+  | 0, mask, used => some (mask,used)
+  | j+1, mask, used => do
+    let p ← poolVar pool start j
+    let c := s.atVar p
+    if c.demand == Dead then return ← armFields pool s start j mask used
+    guard (j < 64)
+    armFields pool s start j (mask ||| (1 <<< j.toUInt64))
+      (used || c.consumes || c.demand == EscapesWhole)
+
+private def caseFields (a : AnfArena) (s : Flow) :
+    Nat → NodeId → UInt64 → Bool → Option (UInt64 × Bool)
+  | 0, _, _, _ => none
+  | k+1, i, mask, used => do
+    if a.ops[i.toNat]? != some .arm then return (mask,used)
+    let (m,u) ← armFields a.pool s (a.start i.toNat) (a.countAt i) mask used
+    caseFields a s k (a.children i).2 m u
+
 /-- A match borrows just the tag if all bound fields are dead. A
 consuming use of a field disqualifies the scrutinee for borrowing. -/
-def caseUse (a : AnfArena) (s : Flow) (x : Nat) : Nat → NodeId → UInt64 → Bool → Flow
-  | 0, _, _, _ => s.note x EscapesWhole true
-  | k+1, i, mask, used => Id.run do
-    if a.ops[i.toNat]? != some .arm then
-      return s.note x (if mask == 0 then UsedAsTagOnly else FieldsDemanded mask 0) used
-    let mut m := mask
-    let mut consumed := used
-    for j in [:a.countAt i] do
-      let some (.var p) := a.argAt i j | return s.note x EscapesWhole true
-      let c := s.atVar p
-      if c.demand != Dead then
-        if j ≥ 64 then return s.note x EscapesWhole true
-        m := m ||| (1 <<< j.toUInt64)
-        consumed := consumed || c.consumes || c.demand == EscapesWhole
-    return caseUse a s x k (a.children i).2 m consumed
+def caseUse (a : AnfArena) (s : Flow) (x fuel : Nat) (i : NodeId) (mask : UInt64)
+    (used : Bool) : Flow :=
+  match caseFields a s fuel i mask used with
+  | none => s.note x EscapesWhole true
+  | some (m,u) => s.note x (if m == 0 then UsedAsTagOnly else FieldsDemanded m 0) u
 
 def transfer (a : AnfArena) (i : Nat) (s : Flow) : Flow := Id.run do
   let n := a.row i

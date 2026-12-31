@@ -135,6 +135,23 @@ private def demo := buildProc "packed_example" 1 do
   enterBlock bad
   endTrap 7
 
+open AllocBuildM in
+private def dynamicPort := buildProc "dynamic" 1 do
+  let entry ← reserveBlock [.i64]
+  enterBlock entry
+  let arg := entry.params[0]!
+  endRet (← callI64 runtimeProcessIdx [arg,arg,arg])
+
+#guard
+  let port := runtimeProcessIdx.toNat
+  let m : SinterModule := {funcs := #[demo], entryFunc := 0}
+  let dynamic := {m with funcs := #[dynamicPort]}
+  let full := X64Asm.linuxPort
+  full.isSome && X64Asm.slicePort 0x3fffffff == full &&
+    (X64Asm.linuxPortFor m port true).any (fun code => full.any (code.length < ·.length)) &&
+    (Opt.RuntimeSlice.processSelectors dynamic port false).isNone &&
+    X64Asm.linuxPortFor dynamic port false == full
+
 def sampleLinux : Option (ByteArray × DebugSym.Symbols) := do
   let port ← X64Asm.linuxPort
   let m : SinterModule := {funcs := processRuntime.push demo, entryFunc := processRuntime.size.toUInt16}

@@ -427,8 +427,29 @@ private def conventions (ds : Array AnfFunDecl) : List (List Nat) := Id.run do
           graph := graph.modify j (i :: ·)
   return (Inline.components graph).filter fun xs => xs.any fun i => ds[i]!.signature.returns.isSome
 
-/-- First open Except.ok / Option.some (value,state), then try the
-    state itself on either arm, including both EStateM.Result exits. -/
+/-- Open products in either arm of a binary sum, including both ForInStep
+    exits. Revisit the same index after a splice, since the first child
+    can itself be a product. A failed attempt advances past one leaf.
+    Each success consumes at least one more physical return word. -/
+private def openProducts (start : Family) (tag : UInt16) : Family := Id.run do
+  let mut family := start
+  -- The leading field of an ordinary product is often a reusable
+  -- container returned alongside a result. Keep its shell unless a
+  -- discriminant establishes a sum convention for this family.
+  let sum := tag != 0 || start.members.any fun (_,d) =>
+    d.signature.returns.any (·.tagged)
+  let mut index := if sum then 0 else 1
+  for _ in List.range (2 * (ReturnABI.width + 1)) do
+    let room := family.members.any fun (_,d) =>
+      d.signature.returns.any fun s => s.arms.any fun a =>
+        a.tag == tag && index < a.size - a.raw &&
+          a.size < ReturnABI.width + (if s.tagged then 0 else 1)
+    unless room do break
+    match attempt family tag index with
+    | some next => family := next
+    | none => index := index + 1
+  return family
+
 def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false) :
     Option AnfModule := do
   if !m.funcs.any (·.signature.returns.isSome) then return m
@@ -437,12 +458,7 @@ def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false)
   let mut decoders := Array.replicate ds.size none
   for ids in conventions ds do
     let members := ids.map fun i => (i,ds[i]!)
-    let mut family : Family := {members}
-    for (tag,index) in [(1,0),(0,1),(1,1)] do
-      let relevant := family.members.any fun (_,d) =>
-        d.signature.returns.any fun s =>
-          s.arms.any fun a => a.tag == tag && a.size == index + 1 && a.raw == 0
-      if relevant then family := (attempt family tag index).getD family
+    let mut family := openProducts (openProducts {members} 0) 1
     -- A unary constructor inside an arbitrary product does not imply
     -- a monadic action. Distributing it can destroy a reusable shell.
     if members.any (fun (_,d) => d.signature.returns.any fun s => s.boxedEntry.any isRefWorker) then

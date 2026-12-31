@@ -66,6 +66,117 @@ for shared in [False, True]:
             assert heap[child//8] & 0xffffffff == int(shared)
 print("PASS reads across updates, retained elements, empty, unique and shared pop")
 
+for shared in [False, True]:
+    arena()
+    first, second = alloc(5, 1, 15), alloc(8, 1, 21)
+    parent = alloc(2, 2, first, second)
+    if shared:
+        call("mach_dup_val", parent)
+    out = call("updateChild", parent)
+    updated, sibling = heap[out//8+1:out//8+3]
+    assert (updated != first) == shared and sibling == second
+    assert heap[updated//8:updated//8+2] == [hdr(1, 6, 1), 15]
+    assert heap[second//8] == hdr(1+shared, 8, 1)
+    if shared:
+        assert heap[parent//8:parent//8+3] == [hdr(1, 2, 2), first, second]
+        assert heap[first//8] == hdr(1, 5, 1)
+print("PASS early sibling projection frees the child for reset and preserves aliases")
+
+
+for name in ["readTwice", "shadowPayload"]:
+    for shared in [False, True]:
+        arena()
+        child = alloc(5, 1, 17)
+        parent = alloc(2, 2, child, 1)
+        if shared:
+            call("mach_dup_val", parent)
+        updated = call(name, parent)
+        assert heap[updated//8:updated//8+2] == [hdr(1, 6, 1), 17]
+        if shared:
+            assert updated != child and heap[child//8] == hdr(1, 5, 1)
+        elif name == "readTwice":
+            assert updated == child
+for flag in [1, 3]:
+    arena()
+    child = alloc(5, 1, flag)
+    parent = alloc(2, 2, child, 1)
+    out = call("conditionalChild", parent)
+    assert out == (child if flag == 3 else parent)
+    assert heap[child//8] == hdr(1, 6 if flag == 3 else 5, 1)
+    assert heap[child//8+1] == flag
+arena()
+payload = alloc(4, 1, 9)
+before = heap[3]
+assert call("passSum", 3, payload) == payload and heap[3] == before
+assert call("passSum", 1, 33) == 19
+print("PASS repeated match, shadowed payload and allocation-free sum join")
+
+
+def buffer(capacity, *values):
+    p = call("mach_array_alloc", capacity)
+    heap[p//8+1] = len(values)
+    heap[p//8+3:p//8+3+len(values)] = values
+    return p
+
+
+for mode in ["unique", "outer", "inner", "duplicate", "growth", "immutable"]:
+    arena()
+    row = buffer(1 if mode == "growth" else 4, 9)
+    other = row if mode == "duplicate" else 1
+    table = buffer(2, other, row)
+    if mode == "outer":
+        call("mach_dup_val", table)
+    if mode in ("inner", "duplicate"):
+        call("mach_dup_val", row)
+    if mode == "immutable":
+        # Promotion requires every scanned child to be immutable first.
+        for p in (row, table):
+            call("mach_promote_shared_rc0", p)
+            assert heap[p//8] == hdr(0, 0xfffd, 0)
+    before = heap[3]
+    result = call("pushRow", table, 3)
+    updated = heap[result//8+4]
+    assert (result != table) == (mode in ("outer", "immutable")), mode
+    assert (updated == row) == (mode == "unique"), mode
+    assert heap[result//8+3] == other and heap[updated//8+1] == 2
+    assert heap[updated//8+3:updated//8+5] == [9, 13]
+    if mode == "unique":
+        assert heap[3] == before
+    if mode in ("outer", "immutable"):
+        assert heap[table//8+4] == row
+    if mode not in ("unique", "growth"):
+        assert heap[row//8+1] == 1 and heap[row//8+3] == 9
+print("PASS nested push, unique, snapshots, duplicated row, growth and immutable parent")
+
+for mode in ["distinct", "equal", "alias"]:
+    arena()
+    row = buffer(4, 9)
+    sibling = row if mode == "alias" else buffer(4, 7, 5)
+    if mode == "alias":
+        call("mach_dup_val", row)
+    table = buffer(2, row, sibling)
+    out = call("readSibling", table, 1 if mode == "equal" else 3)
+    expected = 5 if mode == "distinct" else 3
+    assert heap[out//8+1:out//8+3] == [expected, table]
+    result = heap[table//8+3]
+    assert (result == row) == (mode == "distinct"), mode
+    assert heap[result//8+3:result//8+5] == [9, expected]
+    assert heap[table//8+4] == sibling
+print("PASS sibling read across update, equal indices and aliased rows")
+
+arena()
+row = buffer(4, 9)
+table = buffer(2, row, 1)
+assert call("writeElsewhere", table) == table and heap[table//8+3] == row
+assert heap[row//8+1] == 1 and heap[heap[table//8+4]//8+1] == 2
+arena()
+row = buffer(4, 9)
+table = buffer(1, row)
+pair = call("keepLength", table)
+assert heap[pair//8+1:pair//8+3] == [3, table]  # old length, tagged
+assert heap[heap[table//8+3]//8+1] == 2
+print("PASS distinct destination index and earlier live read")
+
 # The removed edge must reach the SATB log during concurrent marking.
 arena()
 a = call("mach_array_alloc", 1)

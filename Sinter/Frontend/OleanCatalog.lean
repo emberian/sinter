@@ -13,6 +13,8 @@ structure CatalogOptions where
   libList : Option String := none
   profile : Bool := false
   fastPanic : Bool := false
+  compileRules : Bool := true
+  workers : Nat := 1
 
 namespace OleanCatalog
 

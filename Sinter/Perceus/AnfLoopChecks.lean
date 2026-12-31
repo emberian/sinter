@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Perceus.Anf
+import Sinter.Core.NatScalar
+import Sinter.Perceus.TaggedWord
 
 /-! Correctness of the literal divider and regression checks for native RC lowering. -/
 set_option autoImplicit false
@@ -8,8 +9,8 @@ set_option warningAsError true
 namespace Sinter.Perceus.AnfLoopChecks
 open Sinter.Ir LowerM
 
-private theorem reciprocal_floor (x d m w : Nat) (hx : x < 2^64) (hd : 0 < d)
-    (hw : 0 < w) (lo : 2^64 * w ≤ d * m) (hi : d * m < 2^64 * w + w) :
+private theorem reciprocal_floor (x d m w err : Nat) (budget : x * err < 2^64 * w) (hd : 0 < d)
+    (lo : 2^64 * w ≤ d * m) (hi : d * m < 2^64 * w + err) :
     x * m / (2^64 * w) = x / d := by
   apply Nat.div_eq_of_lt_le
   · calc
@@ -19,13 +20,21 @@ private theorem reciprocal_floor (x d m w : Nat) (hx : x < 2^64) (hd : 0 < d)
   · apply Nat.lt_of_mul_lt_mul_right (a := d)
     calc
       x * m * d = x * (d * m) := by ac_rfl
-      _ ≤ x * (2^64 * w + w) := Nat.mul_le_mul_left _ (Nat.le_of_lt hi)
-      _ = x * (2^64 * w) + x * w := Nat.mul_add ..
-      _ < x * (2^64 * w) + 2^64 * w := Nat.add_lt_add_left (Nat.mul_lt_mul_of_pos_right hx hw) _
+      _ ≤ x * (2^64 * w + err) := Nat.mul_le_mul_left _ (Nat.le_of_lt hi)
+      _ = x * (2^64 * w) + x * err := Nat.mul_add ..
+      _ < x * (2^64 * w) + 2^64 * w := Nat.add_lt_add_left budget _
       _ = (x + 1) * (2^64 * w) := (Nat.succ_mul ..).symm
       _ ≤ (d * (x / d + 1)) * (2^64 * w) :=
         Nat.mul_le_mul_right _ (Nat.lt_mul_div_succ x hd)
       _ = _ := by ac_rfl
+
+private theorem remainder_eq (x d : UInt64) : x - x / d * d = x % d := by
+  have hx := x.toNat_lt
+  have bound := Nat.div_mul_le_self x.toNat d.toNat
+  have prod : (x / d * d).toNat = x.toNat / d.toNat * d.toNat := by
+    rw [UInt64.toNat_mul, UInt64.toNat_div, Nat.mod_eq_of_lt (by omega)]
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_sub_of_le _ _ (by change (x / d * d).toNat ≤ x.toNat; omega), prod, UInt64.toNat_mod, Nat.mod_eq_sub_div_mul]
 
 /-- High multiply followed by the overflow-free average and shift.
     This covers the entire UInt64 range, including bit 63. -/
@@ -39,8 +48,8 @@ theorem reciprocal_correct (x d m : UInt64) (k : Nat)
   unfold validReciprocal at valid
   obtain ⟨hd,hk,lo,hi⟩ := of_decide_eq_true valid
   have hx := x.toNat_lt
-  have h := reciprocal_floor x.toNat _ _ _ hx hd
-    (Nat.mul_pos (by decide : 0 < 2) (Nat.two_pow_pos k)) lo hi
+  have h := reciprocal_floor x.toNat _ _ _ _
+    (Nat.mul_lt_mul_of_pos_right hx (Nat.mul_pos (by decide : 0 < 2) (Nat.two_pow_pos k))) hd lo hi
   rw [Nat.mul_add, Nat.mul_comm x.toNat (2^64), ← Nat.div_div_eq_div_mul,
       Nat.mul_add_div (by decide : 0 < 2^64), ← Nat.div_div_eq_div_mul] at h
   have high : x.toNat * m.toNat / 2^64 ≤ x.toNat := by
@@ -63,11 +72,7 @@ theorem reciprocal_correct (x d m : UInt64) (k : Nat)
     omega
   refine ⟨q, ?_⟩
   rw [q]
-  have bound := Nat.div_mul_le_self x.toNat d.toNat
-  have prod : (x / d * d).toNat = x.toNat / d.toNat * d.toNat := by
-    rw [UInt64.toNat_mul, UInt64.toNat_div, Nat.mod_eq_of_lt (by omega)]
-  apply UInt64.toNat_inj.mp
-  rw [UInt64.toNat_sub_of_le _ _ (by change (x / d * d).toNat ≤ x.toNat; omega), prod, UInt64.toNat_mod, Nat.mod_eq_sub_div_mul]
+  exact remainder_eq x d
 
 /-- Each step doubles the numerator, moving the quotient bit into q.
     The upper bound guarantees room for the final upward rounding. -/
@@ -129,6 +134,133 @@ private theorem bits_bound (d : UInt64) (n : Nat) (r q : UInt64)
           omega
         rw [← eq] at room ⊢
         exact ih _ _ (by omega) room
+
+/-- Specialization of the same long division to the upper half of a
+    product. The input bound pays for up to twice the rounding error. -/
+theorem narrow_correct (x d m : UInt64) (k : Nat) (small : x.toNat < 2^63)
+    (hit : Core.NatScalar.multiplier d k = some m) :
+    let hi := (evalWide .umulWide64 x m 0).2
+    let q := hi >>> k.toUInt64
+    q = x / d ∧ x - q * d = x % d := by
+  let h := (1 : UInt64) <<< k.toUInt64
+  by_cases hk : k < 64
+  case neg =>
+    simp [Core.NatScalar.multiplier,hk,guard] at hit
+    cases hit
+  by_cases bounds : h < d ∧ d - h < h
+  case neg =>
+    unfold h at bounds
+    simp [Core.NatScalar.multiplier,hk,guard,bounds] at hit
+    cases hit
+  have hm : reciprocalBits d 64 h 0 = m := by
+    unfold h at bounds ⊢
+    simpa [Core.NatScalar.multiplier,hk,guard,bounds.1,bounds.2] using hit
+  have shift : k.toUInt64.toNat % 64 = k := by
+    simp [Nat.toUInt64,UInt64.toNat_ofNat',Nat.mod_eq_of_lt hk,
+      Nat.mod_eq_of_lt (show k < 2^64 by omega)]
+  have hp : h.toNat = 2^k := by
+    unfold h
+    rw [UInt64.toNat_shiftLeft,shift,Nat.shiftLeft_eq,UInt64.toNat_one,Nat.one_mul,
+      Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hk)]
+  have hl := UInt64.lt_iff_toNat_lt.mp bounds.1
+  have hu := UInt64.lt_iff_toNat_lt.mp bounds.2
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_of_lt bounds.1)] at hu
+  have room : h.toNat * 2^64 ≤ (2^64-1)*d.toNat := by
+    have := d.toNat_lt
+    rw [Nat.sub_mul,Nat.one_mul]
+    omega
+  have cert := bits_bound d 64 h 0 hl (by simpa using room)
+  simp only [hm,UInt64.toNat_zero,Nat.zero_mul,Nat.zero_add,hp] at cert
+  rw [Nat.mul_comm (2^k) (2^64), Nat.mul_comm m.toNat d.toNat] at cert
+  have budget : x.toNat * (2 * 2^k) < 2^64 * 2^k := by
+    rw [← Nat.mul_assoc]
+    exact Nat.mul_lt_mul_of_pos_right (by omega) (Nat.two_pow_pos k)
+  have eq := reciprocal_floor x.toNat d.toNat m.toNat (2^k) _ budget
+    (by omega) cert.1 (by omega)
+  let u := (evalWide .umulWide64 x m 0).2
+  have high : u.toNat = x.toNat * m.toNat / 2^64 := by
+    change (UInt64.ofNat _).toNat = _
+    have bound : x.toNat * m.toNat / 2^64 ≤ x.toNat :=
+      Nat.le_of_mul_le_mul_right
+        (Nat.le_trans (Nat.div_mul_le_self ..) (Nat.mul_le_mul_left _ (Nat.le_of_lt m.toNat_lt)))
+        (by decide : 0 < 2^64)
+    rw [UInt64.toNat_ofNat',Nat.mod_eq_of_lt (by omega)]
+  have q : u >>> k.toUInt64 = x / d := by
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_div,UInt64.toNat_shiftRight,shift,Nat.shiftRight_eq_div_pow,high,
+      Nat.div_div_eq_div_mul,eq]
+  refine ⟨q,?_⟩
+  change x - (u >>> k.toUInt64) * d = _
+  rw [q,remainder_eq]
+
+/-- The two inputs are small independently. Their sum need not be a
+    small Nat. Only the residue crosses the tagged calling convention. -/
+theorem reduced_sum (x y d : UInt64) (a : x.toNat < 2^62) (b : y.toNat < 2^62)
+    (pos : 0 < d.toNat) (bound : d.toNat < 2^62) :
+    (x + y).toNat < 2^63 ∧
+    NumOp.addMod.evalSmall [x,y,d] = some ((x+y) % d) := by
+  have room : (x + y).toNat = x.toNat + y.toNat := by
+    rw [UInt64.toNat_add,Nat.mod_eq_of_lt (by omega)]
+  have small := Nat.lt_trans (Nat.mod_lt (x.toNat + y.toNat) pos) bound
+  refine ⟨by omega,?_⟩
+  simp only [NumOp.evalSmall,NumOp.arity,List.length_cons,List.length_nil,guard,
+    List.headD_cons,List.getElem?_cons_succ,List.getElem?_cons_zero,Option.getD_some]
+  simp [small,← UInt64.toNat_inj,UInt64.toNat_mod,room,Nat.toUInt64,UInt64.toNat_ofNat',
+    Nat.mod_eq_of_lt (show (x.toNat+y.toNat)%d.toNat < 2^64 by omega)]
+
+/-- The tagged predecessor is only observed on the positive edge. -/
+theorem countdown_word (x : UInt64) (small : x.toNat < 2^62) :
+    (1 < tagScalar x ↔ 0 < x.toNat) ∧
+    (0 < x.toNat → tagScalar x - 2 = tagScalar (x-1)) := by
+  constructor
+  · rw [UInt64.lt_iff_toNat_lt,tagged_nat,UInt64.toNat_one]
+    omega
+  · intro pos
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_sub,tagged_nat,tagged_nat,UInt64.toNat_sub,UInt64.toNat_one,
+      show (2 : UInt64).toNat = 2 from rfl]
+    omega
+
+/-- Equality with zero selects the opposite arm of the positive test. -/
+theorem flip_zero (x : Nat) :
+    (tagScalar (if x = 0 then 1 else 0) ^^^ 2) =
+      tagScalar (if 0 < x then 1 else 0) := by
+  cases x with
+  | zero => rfl
+  | succ n =>
+    rw [ite_eq_right (Nat.succ_ne_zero n),ite_eq_left (Nat.succ_pos n)]
+    rfl
+
+theorem compare_words (x y : UInt64) (a : x.toNat < 2^62) (b : y.toNat < 2^62) :
+    evalCmp .ult false (tagScalar x) (tagScalar y) = evalCmp .ult false x y ∧
+    evalCmp .ule false (tagScalar x) (tagScalar y) = evalCmp .ule false x y ∧
+    evalCmp .eq false (tagScalar x) (tagScalar y) = evalCmp .eq false x y := by
+  obtain ⟨he,hl,hu⟩ := tagged_order x y (by omega) (by omega)
+  simp [evalCmp,he,hl,hu]
+
+theorem compare_runtime (b : Bool) :
+    let r : UInt64 := if b then 1 else 0
+    evalCmp .ult false 1 (tagScalar r) = r ∧ evalCmp .ule false 3 (tagScalar r) = r ∧
+    evalCmp .eq false 3 (tagScalar r) = r := by
+  cases b <;> exact ⟨rfl,rfl,rfl⟩
+
+theorem tagged_remainder (x d : UInt64) (k : Nat) (h : pow2Shift? d = some k)
+    (bound : d.toNat < 2^62) :
+    tagScalar x &&& (2^(k+1)-1 : Nat).toUInt64 = tagScalar (x % d) := by
+  rw [(pow2_div_mod x d k h).2]
+  have e : d.toNat = 2^k := by
+    simp only [pow2Shift?] at h
+    split at h
+    · rename_i ok
+      cases h
+      exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).2
+    · contradiction
+  have mask : (2^(k+1)-1 : Nat).toUInt64 = tagScalar (d-1) := by
+    apply UInt64.toNat_inj.mp
+    rw [Nat.toUInt64,UInt64.toNat_ofNat',Nat.pow_succ,tagged_nat,UInt64.toNat_sub,UInt64.toNat_one]
+    have := Nat.two_pow_pos k
+    omega
+  rw [mask,(tagged_bits x (d-1)).1]
 
 /-- The multiplier computed using only machine words satisfies the same
     integer inequalities as the original unbounded specification. -/

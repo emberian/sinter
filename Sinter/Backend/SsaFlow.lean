@@ -59,6 +59,28 @@ structure Tree where
   idom : Array UInt32
   order : Array UInt32
 
+/-- One operand stream shared by the two targets and all coloring trials.
+    Each slot has two adjacent ranges, reads then writes. The last offset
+    doubles as the beginning of the next slot. Use the supplied slices
+    even if they are noncontiguous in the source instruction slab. -/
+structure Operands where
+  blocks : Array Nat := #[]
+  offsets : Array Nat := #[0]
+  regs : Array VReg := #[]
+  deriving Inhabited
+
+@[inline] def Operands.reads (a : Operands) (pc : Nat) := a.offsets[2*pc]!
+@[inline] def Operands.writes (a : Operands) (pc : Nat) := a.offsets[2*pc+1]!
+
+private def Operands.startBlock (a : Operands) : Operands :=
+  { a with blocks := a.blocks.push (a.offsets.size / 2) }
+
+private def Operands.append (a : Operands) (uses defs : List VReg) : Operands :=
+  let rs := uses.foldl Array.push a.regs
+  let split := rs.size
+  let rs := defs.foldl Array.push rs
+  ⟨a.blocks,(a.offsets.push split).push rs.size,rs⟩
+
 structure GraphData extends Tree where
   bodies : Array (List SinterSlot)
   params : RegRows
@@ -67,6 +89,7 @@ structure GraphData extends Tree where
   defs : Array UInt32
   used : Array Bool
   partners : RegRows
+  operands : Operands
 
 structure FlowFlat extends GraphData where
   width : Nat
@@ -97,8 +120,11 @@ private def link (a : RegRows) (x y : VReg) : RegRows :=
 
 private def edge (fn : SinterFunc) (ps a : RegRows) (b o : UInt16) (c : UInt8) :=
   let targets := ps[b.toNat]?.getD #[]
-  ((fn.getArgs o c).getD []).zipIdx.foldl (fun acc (x,i) =>
-    if h : i < targets.size then link acc x targets[i] else acc) a
+  Id.run do
+    let mut acc := a
+    for x in (fn.getArgs o c).getD [], y in targets do
+      acc := link acc x y
+    return acc
 
 /-- Iterative DFS. Finish events give reverse postorder without a
 recursive call per successor on the native stack. -/
@@ -333,12 +359,12 @@ def buildTree (pred succ : Array (List Nat)) : Tree := Id.run do
   -- Order unreachable components in reverse postorder (starting from roots
   -- with no predecessors first, then any remaining cyclic components) so
   -- every defining block precedes blocks it dominates even when unreachable.
-  for b in List.range n do
+  for b in [:n] do
     if !seenAll[b]! && pred[b]!.isEmpty then
       let (s', r') := dfs succ fuel [(b,false)] seenAll []
       seenAll := s'
       restRpo := restRpo ++ r'
-  for b in List.range n do
+  for b in [:n] do
     if !seenAll[b]! then
       let (s', r') := dfs succ fuel [(b,false)] seenAll []
       seenAll := s'
@@ -348,53 +374,75 @@ def buildTree (pred succ : Array (List Nat)) : Tree := Id.run do
 
 @[inline] def dominators (flow : FlowFlat) : Tree := flow.toTree
 
+-- The block walk owns the operand stream and both liveness matrices.
+-- Keep graph edges and solver state out of the per-instruction loop.
+private structure Facts (width : Nat) where
+  defs : Array UInt32
+  used : Array Bool
+  partners : RegRows
+  operands : Operands
+  uses : Matrix width
+  kills : Matrix width
+
+private def scanBody {width : Nat} (fn : SinterFunc) (params : RegRows) (b : Nat)
+    (body : List SinterSlot) (facts : Facts width) : Facts width := Id.run do
+  let nr := facts.defs.size
+  let site := b.toUInt32
+  let mut defs := facts.defs
+  let mut used := facts.used
+  let mut partners := facts.partners
+  let mut operands := facts.operands.startBlock
+  let mut kill := BitSet.empty width
+  let mut use := BitSet.empty width
+  for r in params[b]! do
+    if r.toNat < nr then
+      defs := defs.set! r.toNat site
+      kill := kill.insert r
+  for sl in body do
+    let ds := slotDefs sl
+    let us := slotUses fn sl
+    operands := operands.append us ds
+    for r in ds do
+      if r.toNat < nr then
+        defs := defs.set! r.toNat site
+        kill := kill.insert r
+    for r in us do
+      if r.toNat < nr then
+        use := use.insert r
+        used := used.set! r.toNat true
+    partners := match sl with
+      | .mov _ x y => link partners x y
+      | .br t o c _ => edge fn params partners t o c
+      | .brCond _ t o c f p k _ => edge fn params (edge fn params partners t o c) f p k
+      | _ => partners
+  return ⟨defs,used,partners,operands,facts.uses.push use,facts.kills.push kill⟩
+
 private def analyzeBy (step : Transfer) (fn : SinterFunc) (bodies : Array (List SinterSlot)) : FlowFlat := Id.run do
   let nb := fn.blocks.size
   let nr := fn.numRegs.toNat
   let width := (nr+63)/64
   let params := fn.blocks.map fun b => ((fn.getArgs b.paramsOff b.paramsCnt).getD []).toArray
-  let mut defs := Array.replicate nr nb.toUInt32
-  let mut uses : Matrix width := Array.emptyWithCapacity nb
-  -- SSA assigns each register once. Record its kill in the same block
-  -- walk as its definition site, without a second pass over all registers.
-  let mut kills : Matrix width := Array.emptyWithCapacity nb
-  let mut used := Array.replicate nr false
-  let mut partners : RegRows := Array.replicate nr #[]
+  let count := min fn.numOps.toNat (fn.opsSlab.size / 16)
+  let operands : Operands := ⟨Array.emptyWithCapacity (nb+1),
+    (Array.emptyWithCapacity (2*count+1)).push 0, Array.emptyWithCapacity (3*count)⟩
+  let mut facts : Facts width := ⟨Array.replicate nr nb.toUInt32,Array.replicate nr false,
+    Array.replicate nr #[],operands,Array.emptyWithCapacity nb,Array.emptyWithCapacity nb⟩
   let mut pred : Array (List Nat) := Array.replicate nb []
-  let mut succ := #[]
+  let mut succ := Array.emptyWithCapacity nb
   let mut forward := true
-  for b in List.range nb do
-    let mut kill := BitSet.empty width
-    let mut use := BitSet.empty width
-    let es := successors fn nb bodies[b]!
+  for b in [:nb] do
+    let body := bodies[b]!
+    let es := successors fn nb body
     succ := succ.push es
     for t in es do
       if t ≤ b then forward := false
       pred := pred.set! t (b :: pred[t]!)
-    for r in params[b]! do
-      if r.toNat < nr then
-        defs := defs.set! r.toNat b.toUInt32
-        kill := kill.insert r
-    for sl in bodies[b]! do
-      for r in slotDefs sl do
-        if r.toNat < nr then
-          defs := defs.set! r.toNat b.toUInt32
-          kill := kill.insert r
-      for r in slotUses fn sl do
-        if r.toNat < nr then
-          use := use.insert r
-          used := used.set! r.toNat true
-      partners := match sl with
-        | .mov _ x y => link partners x y
-        | .br t o c _ => edge fn params partners t o c
-        | .brCond _ t o c f p k _ => edge fn params (edge fn params partners t o c) f p k
-        | _ => partners
-    uses := uses.push use
-    kills := kills.push kill
-  let w := solveGraph @step pred succ uses kills forward
+    facts := scanBody fn params b body facts
+  let w := solveGraph @step pred succ facts.uses facts.kills forward
   have bound : width ≤ 1024 := Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul (by decide : 0 < 64)).mpr
     (Nat.lt_trans (Nat.add_lt_add_right fn.numRegs.toNat_lt 63) (by decide)))
-  return ⟨⟨buildTree pred succ,bodies,params,pred,succ,defs,used,partners⟩,width,bound,w.ins,w.outs⟩
+  return ⟨⟨buildTree pred succ,bodies,params,pred,succ,facts.defs,facts.used,
+    facts.partners,facts.operands.startBlock⟩,width,bound,w.ins,w.outs⟩
 
 def analyzeWithSlices := analyzeBy @transferExec
 def analyzeReference := analyzeBy @transfer

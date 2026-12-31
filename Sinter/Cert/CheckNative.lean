@@ -1,5 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Std.Data.HashSet.Lemmas
+import Sinter.Core.ParallelMap
+import Sinter.Cert.ReplayLayout
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
 
@@ -545,6 +547,268 @@ private theorem checkHeapArm64_fast : @checkHeapArm64 = @checkHeapArm64Fast := b
     rw [ModuleReplay.wf_eq] at h
     have hw : checkModuleWf p.ir = false := by simpa using h
     simp [checkHeapArm64, hw]
+
+/-! ## Independent native replay and ordered publication -/
+
+namespace Replay
+open Sinter.Core.ParallelScc
+
+abbrev Row := Nat → Option Piece
+
+abbrev Rows (n : Nat) (row : Row) :=
+  {xs : List (Option Piece) // xs = (List.range n).map row}
+
+def collect (workers n : Nat) (row : Row) : Rows n row :=
+  ⟨taskMap workers row (List.range n),taskMap_eq ..⟩
+
+def guarded (ok : Nat → Bool) (render : Row) : Row :=
+  fun i => if ok i then render i else none
+
+private theorem joined (heap : Bool) (ok : Nat → Bool) (render : Row)
+    (step : NativeLayout → Nat → Option NativeLayout)
+    (same : ∀ l i, publish heap l (render i) = step l i)
+    (xs : List Nat) (l : NativeLayout) :
+    ((xs.map (guarded ok render)).foldlM (publish heap) l) =
+      if xs.all ok then xs.foldlM step l else none := by
+  induction xs generalizing l with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.map_cons,List.foldlM_cons,List.all_cons,List.foldlM_cons]
+    unfold guarded at *
+    cases h : ok x with
+    | false => rfl
+    | true =>
+      simp only [ite_true,Bool.true_and,same]
+      cases step l x with
+      | none => simp
+      | some t => exact ih t
+
+def verify (heap : Bool) (n : Nat) (code : ByteArray) (table : Array ObserveEntry)
+    (row : Row) (eval : Rows n row) : Bool :=
+  checkLayout (assemble heap eval.val) code table
+
+private theorem verify_eq (heap : Bool) (n : Nat) (code : ByteArray)
+    (table : Array ObserveEntry) (ok : Nat → Bool) (render : Row)
+    (step : NativeLayout → Nat → Option NativeLayout)
+    (same : ∀ l i, publish heap l (render i) = step l i)
+    (eval : Rows n (guarded ok render)) :
+    verify heap n code table (guarded ok render) eval =
+      ((List.range n).all ok && checkLayout ((List.range n).foldlM step {}) code table) := by
+  rw [verify,eval.property,assemble_eq,joined heap ok render step same]
+  cases (List.range n).all ok <;> rfl
+
+
+def renderX64 (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (os : Array Nat) (w : X64ModWitness) (i : Nat) : Option Piece := do
+  let fn ← m.funcs[i]?
+  let fw ← w.funcs[i]?
+  let part ← stepX64Cached os c.fetch heap m w {cursor := fw.entryOff} i
+  return ⟨fw.entryOff,fn.arity,fw.blkOffs,part⟩
+
+private theorem renderX64_eq (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (os : Array Nat) (w : X64ModWitness) (l : NativeLayout) (i : Nat) :
+    publish heap l (renderX64 m c heap os w i) = stepX64Cached os c.fetch heap m w l i := by
+  unfold publish renderX64
+  cases hf : m.funcs[i]? with
+  | none => simp only [stepX64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_none]
+  | some fn =>
+    cases hw : w.funcs[i]? with
+    | none => simp only [stepX64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some,
+        Option.bind_none]
+    | some fw =>
+      simp only [stepX64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some]
+      cases (guard (fw.shortFlags.size == fn.blocks.size) : Option Unit) with
+      | none => rfl
+      | some u =>
+        simp only [Option.bind_some,Option.bind_assoc,Option.pure_def]
+        exact place_eq heap fn _ l _
+
+def rowsX64 (m : SinterModule) (c : ModuleReplay m) (heap : Bool) (w : X64ModWitness) : Row :=
+  guarded (fun i =>
+    let fn := m.funcs[i]!
+    checkStorage fn w.funcs[i]!.alloc (if heap then 9 else 10) 12 (c.fetch i fn))
+    (renderX64 m c heap (offsetsX64 heap m w) w)
+
+theorem rowsX64_eq (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (code : ByteArray) (w : X64ModWitness)
+    (xs : Rows m.funcs.size (rowsX64 m c heap w)) :
+    verify heap m.funcs.size code w.observeTable (rowsX64 m c heap w) xs =
+      (checkPlans m c (fun i => w.funcs[i]!.alloc) (if heap then 9 else 10) 12 &&
+       checkLayout ((List.range m.funcs.size).foldlM
+         (stepX64Cached (offsetsX64 heap m w) c.fetch heap m w) {}) code w.observeTable) :=
+  verify_eq _ _ _ _ _ _ _ (renderX64_eq m c heap _ w) xs
+
+def renderArm64 (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (os : Array Nat) (w : Arm64ModWitness) (i : Nat) : Option Piece := do
+  let fn ← m.funcs[i]?
+  let fw ← w.funcs[i]?
+  let part ← stepArm64Cached os c.fetch heap m w {cursor := fw.entryOff} i
+  return ⟨fw.entryOff,fn.arity,fw.blkOffs,part⟩
+
+private theorem renderArm64_eq (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (os : Array Nat) (w : Arm64ModWitness) (l : NativeLayout) (i : Nat) :
+    publish heap l (renderArm64 m c heap os w i) = stepArm64Cached os c.fetch heap m w l i := by
+  unfold publish renderArm64
+  cases hf : m.funcs[i]? with
+  | none => simp only [stepArm64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_none]
+  | some fn =>
+    cases hw : w.funcs[i]? with
+    | none => simp only [stepArm64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some,
+        Option.bind_none]
+    | some fw =>
+      simp only [stepArm64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some]
+      cases (guard (Arm64.entryValid fw.alloc (entryFormals fn)) : Option Unit) with
+      | none => rfl
+      | some u =>
+        simp only [Option.bind_some,Option.bind_assoc,Option.pure_def]
+        exact place_eq heap fn _ l _
+
+def rowsArm64 (m : SinterModule) (c : ModuleReplay m) (heap : Bool) (w : Arm64ModWitness) : Row :=
+  guarded (fun i =>
+    let fn := m.funcs[i]!
+    checkStorage fn w.funcs[i]!.alloc 16 16 (c.fetch i fn))
+    (renderArm64 m c heap (offsetsArm64 heap m w) w)
+
+theorem rowsArm64_eq (m : SinterModule) (c : ModuleReplay m) (heap : Bool)
+    (code : ByteArray) (w : Arm64ModWitness)
+    (xs : Rows m.funcs.size (rowsArm64 m c heap w)) :
+    verify heap m.funcs.size code w.observeTable (rowsArm64 m c heap w) xs =
+      (checkPlans m c (fun i => w.funcs[i]!.alloc) 16 16 &&
+       checkLayout ((List.range m.funcs.size).foldlM
+         (stepArm64Cached (offsetsArm64 heap m w) c.fetch heap m w) {}) code w.observeTable) :=
+  verify_eq _ _ _ _ _ _ _ (renderArm64_eq m c heap _ w) xs
+
+end Replay
+
+def checkNativeModuleX64Rows (m : SinterModule) (c : ModuleReplay m)
+    (_wf : checkModuleWf m = true) (code : ByteArray) (w : X64ModWitness)
+    (rows : Unit → Replay.Rows m.funcs.size (Replay.rowsX64 m c false w)) : Bool :=
+  w.funcs.size == m.funcs.size &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+    Replay.verify false m.funcs.size code w.observeTable (Replay.rowsX64 m c false w) (rows ())
+
+theorem checkNativeModuleX64Rows_eq (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : X64ModWitness)
+    (rows : Unit → Replay.Rows m.funcs.size (Replay.rowsX64 m c false w)) :
+    checkNativeModuleX64Rows m c wf code w rows = checkNativeModuleX64 m code w := by
+  rw [← checkNativeModuleX64Prepared_eq m c wf,checkNativeModuleX64Rows,Replay.rowsX64_eq]
+  rfl
+
+def checkNativeModuleX64PreparedParallel (workers : Nat) (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : X64ModWitness) : Bool :=
+  checkNativeModuleX64Rows m c wf code w fun _ => Replay.collect workers _ _
+
+theorem checkNativeModuleX64PreparedParallel_eq (workers : Nat) (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : X64ModWitness) :
+    checkNativeModuleX64PreparedParallel workers m c wf code w = checkNativeModuleX64 m code w :=
+  checkNativeModuleX64Rows_eq ..
+
+def checkNativeModuleX64Parallel (workers : Nat) (m : SinterModule)
+    (code : ByteArray) (w : X64ModWitness) : Bool :=
+  let c := prepareReplay m
+  if h : c.wf then checkNativeModuleX64PreparedParallel workers m c (c.wf_eq.symm.trans h) code w
+  else false
+
+theorem checkNativeModuleX64Parallel_eq (workers : Nat) (m : SinterModule)
+    (code : ByteArray) (w : X64ModWitness) :
+    checkNativeModuleX64Parallel workers m code w = checkNativeModuleX64 m code w := by
+  unfold checkNativeModuleX64Parallel
+  dsimp only
+  split
+  · exact checkNativeModuleX64PreparedParallel_eq ..
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf m = false := by simpa using h
+    simp [checkNativeModuleX64, hw]
+
+def checkHeapX64Rows (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (_wf : checkModuleWf p.ir = true) (code : ByteArray) (w : X64ModWitness)
+    (rows : Unit → Replay.Rows p.ir.funcs.size (Replay.rowsX64 p.ir c true w)) : Bool :=
+  w.funcs.size == p.ir.funcs.size && code.size < 2147483648 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
+    (w.funcs.toList.all (fun fw => Core.preservesPin false fw.alloc) &&
+     Replay.verify true p.ir.funcs.size code w.observeTable (Replay.rowsX64 p.ir c true w) (rows ()))
+
+theorem checkHeapX64Rows_eq (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : X64ModWitness)
+    (rows : Unit → Replay.Rows p.ir.funcs.size (Replay.rowsX64 p.ir c true w)) :
+    checkHeapX64Rows p c wf code w rows = checkHeapX64 p code w := by
+  rw [← checkHeapX64Prepared_eq p c wf,checkHeapX64Rows,Replay.rowsX64_eq]
+  simp only [checkHeapX64Prepared,Bool.and_assoc,ite_true]
+
+def checkHeapX64PreparedParallel (workers : Nat) (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : X64ModWitness) : Bool :=
+  checkHeapX64Rows p c wf code w fun _ => Replay.collect workers _ _
+
+theorem checkHeapX64PreparedParallel_eq (workers : Nat) (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : X64ModWitness) :
+    checkHeapX64PreparedParallel workers p c wf code w = checkHeapX64 p code w :=
+  checkHeapX64Rows_eq ..
+
+def checkNativeModuleArm64Rows (m : SinterModule) (c : ModuleReplay m)
+    (_wf : checkModuleWf m = true) (code : ByteArray) (w : Arm64ModWitness)
+    (rows : Unit → Replay.Rows m.funcs.size (Replay.rowsArm64 m c false w)) : Bool :=
+  w.funcs.size == m.funcs.size && code.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
+    Replay.verify false m.funcs.size code w.observeTable (Replay.rowsArm64 m c false w) (rows ())
+
+theorem checkNativeModuleArm64Rows_eq (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : Arm64ModWitness)
+    (rows : Unit → Replay.Rows m.funcs.size (Replay.rowsArm64 m c false w)) :
+    checkNativeModuleArm64Rows m c wf code w rows = checkNativeModuleArm64 m code w := by
+  rw [← checkNativeModuleArm64Prepared_eq m c wf,checkNativeModuleArm64Rows,Replay.rowsArm64_eq]
+  rfl
+
+def checkNativeModuleArm64PreparedParallel (workers : Nat) (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  checkNativeModuleArm64Rows m c wf code w fun _ => Replay.collect workers _ _
+
+theorem checkNativeModuleArm64PreparedParallel_eq (workers : Nat) (m : SinterModule) (c : ModuleReplay m)
+    (wf : checkModuleWf m = true) (code : ByteArray) (w : Arm64ModWitness) :
+    checkNativeModuleArm64PreparedParallel workers m c wf code w = checkNativeModuleArm64 m code w :=
+  checkNativeModuleArm64Rows_eq ..
+
+def checkNativeModuleArm64Parallel (workers : Nat) (m : SinterModule)
+    (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  let c := prepareReplay m
+  if h : c.wf then checkNativeModuleArm64PreparedParallel workers m c (c.wf_eq.symm.trans h) code w
+  else false
+
+theorem checkNativeModuleArm64Parallel_eq (workers : Nat) (m : SinterModule)
+    (code : ByteArray) (w : Arm64ModWitness) :
+    checkNativeModuleArm64Parallel workers m code w = checkNativeModuleArm64 m code w := by
+  unfold checkNativeModuleArm64Parallel
+  dsimp only
+  split
+  · exact checkNativeModuleArm64PreparedParallel_eq ..
+  · rename_i h
+    rw [ModuleReplay.wf_eq] at h
+    have hw : checkModuleWf m = false := by simpa using h
+    simp [checkNativeModuleArm64, hw]
+
+def checkHeapArm64Rows (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (_wf : checkModuleWf p.ir = true) (code : ByteArray) (w : Arm64ModWitness)
+    (rows : Unit → Replay.Rows p.ir.funcs.size (Replay.rowsArm64 p.ir c true w)) : Bool :=
+  w.funcs.size == p.ir.funcs.size && code.size < 134217728 && code.size % 4 == 0 &&
+    w.observeTable.toList.all (fun oe => oe.nativeOff.toNat ≤ code.size && oe.nativeOff.toNat % 4 == 0) &&
+    (w.funcs.toList.all (fun fw => Core.preservesPin true fw.alloc) &&
+     Replay.verify true p.ir.funcs.size code w.observeTable (Replay.rowsArm64 p.ir c true w) (rows ()))
+
+theorem checkHeapArm64Rows_eq (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : Arm64ModWitness)
+    (rows : Unit → Replay.Rows p.ir.funcs.size (Replay.rowsArm64 p.ir c true w)) :
+    checkHeapArm64Rows p c wf code w rows = checkHeapArm64 p code w := by
+  rw [← checkHeapArm64Prepared_eq p c wf,checkHeapArm64Rows,Replay.rowsArm64_eq]
+  simp only [checkHeapArm64Prepared,Bool.and_assoc]
+
+def checkHeapArm64PreparedParallel (workers : Nat) (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : Arm64ModWitness) : Bool :=
+  checkHeapArm64Rows p c wf code w fun _ => Replay.collect workers _ _
+
+theorem checkHeapArm64PreparedParallel_eq (workers : Nat) (p : Perceus.HeapProgram) (c : ModuleReplay p.ir)
+    (wf : checkModuleWf p.ir = true) (code : ByteArray) (w : Arm64ModWitness) :
+    checkHeapArm64PreparedParallel workers p c wf code w = checkHeapArm64 p code w :=
+  checkHeapArm64Rows_eq ..
 
 /-! ## Structural soundness -/
 

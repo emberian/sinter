@@ -57,11 +57,19 @@ def validRanges (xs : Symbols) (addr size : Nat) : Bool := Id.run do
 
 private def tables (mach : Bool) (xs : Symbols) (addr size : Nat)
     (initialNames : ByteArray := ByteArray.empty.push 0) : Option (ByteArray × ByteArray) := do
-  guard (validRanges xs addr size && xs.size < 2^32)
+  guard (validRanges xs addr size && xs.size < 2^32 && initialNames.size < 2^32)
   let mut rows := (CodeBuf.empty (24 * (1+xs.size))).zeros (if mach then 0 else 24)
   let mut names : CodeBuf := {bytes := initialNames}
+  -- Instantiations often share a source name. Preserve all symbol
+  -- records but let their string indices refer to the same UTF-8 bytes.
+  let mut indices : Std.HashMap String UInt32 := {}
   for (name,off,len) in xs do
-    rows := rows.pushU32LE names.size.toUInt32
+    let index := indices.getD name names.size.toUInt32
+    if index.toNat == names.size then
+      indices := indices.insert name index
+      names := (names.put name.toUTF8).push8 0
+      guard (names.size < 2^32)
+    rows := rows.pushU32LE index
     let pc := (addr + off.toNat).toUInt64
     if mach then
       -- N_SECT, section one. Keep private procedures out of dyld exports.
@@ -69,8 +77,6 @@ private def tables (mach : Bool) (xs : Symbols) (addr size : Nat)
     else
       -- STB_GLOBAL | STT_FUNC, default visibility, shndx = .text
       rows := rows.push2 18 0 |>.pushU16LE 1 |>.pushU64LE pc |>.pushU64LE len
-    names := (names.put name.toUTF8).push8 0
-    guard (names.size < 2^32)
   return (rows.bytes, names.bytes)
 
 private def shdr (b : CodeBuf) (name kind flags addr off size link info alignment stride : Nat) :=

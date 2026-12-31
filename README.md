@@ -68,23 +68,30 @@ target sinterAll pkg : Array FilePath :=
 
 Sinter auto-discovers `main` (`IO Unit` or `IO UInt32`, with an optional `List String` parameter for `argv`). On Linux x86-64, `.lake/build/bin/my-app` is a freestanding static ELF64 binary (`0 DT_NEEDED`, no `libc`, no `libleanshared`, no `mimalloc`, and no `clang` or system `ld` invoked). On macOS Apple Silicon (`--target arm64 --exe`), Sinter emits an ad-hoc SHA-256 signed `MH_EXECUTE` Mach-O64 binary.
 
-### 3. Drop-In `lean4-sinter` (`v4.37.1`) Toolchain — Accelerate `lean`, `lake build`, and `leanchecker` Across Unmodified Projects
+### 3. Build an existing project with `lake +sinter build`
 
-Pair Sinter with the companion [**`lean4-sinter`**](https://github.com/emberian/lean4/tree/lean4-sinter-v4.37.1) (`v4.37.1`) fork to accelerate kernel Boolean/open-term `is_def_eq` reductions (`by decide`, `rfl`) and `1..16`-argument `MetaM` / `TermElabM` / `TacticM` metaprograms across unmodified Lean 4 packages with zero `native_decide` axioms:
+On Linux x86-64, install stock Lean v4.37.1 with elan and check out the [matching Lean fork](https://github.com/emberian/lean4/tree/lean4-sinter-v4.37.1). In this Sinter checkout, point `LEAN_SRC` at the fork and adjust the libc++ headers path for your system. Choose a new installation directory.
 
 ```sh
-# 1. Build sinterc and the in-process metaprogram JIT plugin (Linux x86-64):
 lake build sinterc libsinter_meta_jit
-
-# 2. Relink a v4.37.1 toolchain directory against lean4-sinter's kernel & IR interpreter hooks:
 LEAN_SRC=/path/to/lean4-sinter \
 LIBCXX_HEADERS=/usr/lib/llvm-19/include/c++/v1 \
-  bash host/build-lean4-sinter.sh "$HOME/.toolchains/lean4-sinter"
-
-# 3. Register with elan and use as a drop-in toolchain anywhere:
-elan toolchain link lean4-sinter "$HOME/.toolchains/lean4-sinter"
-lake +lean4-sinter build
+  bash host/build-lean4-sinter.sh "$HOME/.toolchains/sinter"
+elan toolchain link sinter "$HOME/.toolchains/sinter"
 ```
+
+From a Lean project compatible with v4.37.1, run
+
+```sh
+lake +sinter build
+lean +sinter MyProof.lean
+```
+
+The alias overrides the toolchain for one command. Leave the project's `lean-toolchain`, Lake configuration and source files unchanged. Keep the stock release installed because the new toolchain shares its headers, libraries and standard library modules.
+
+Lake passes the root and imported `.olean` files of eligible `lean_exe` targets directly to `sinterc`. A successful build produces a static ELF in `.lake/build/bin` without compiling module C files or invoking a linker. Interpreter support and custom link inputs use the usual native build. If Sinter declines an executable, Lake automatically runs the usual build and shows the reason with `lake +sinter -v build`. Set `LAKE_SINTER_BACKEND=off` to disable direct executable compilation.
+
+The installed Lean also compiles hot metaprograms and tactics on demand. **Kernel trust.** The installed `lean` accepts successful worker replies for eligible conversions. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
 
 ---
 
@@ -147,7 +154,7 @@ Sweeping 46 unchanged community Lean 4 repositories across parsers, regex engine
 - **Demand-Keyed Modular Stencils (`ModularSpec`)**:
   - Dual-ISA `Std.HashMap` library rebuilds in **`0.968 ms` (`968 µs` warm)** and **`17.4 ms` across edited imports** (`18.0 KB` ELF + `18.3 KB` Mach-O); 500-declaration polymorphic call tree compiles in **`13.21 ms` cold** and **`288 µs` incremental**.
 - **`lean4-sinter` (`v4.37.1`) Drop-In Kernel & Metaprogram Acceleration**:
-  - **Closed Boolean Kernel `decide`**: `Sinter/Runtime/FixedPrefix.lean` **`90.08 s → 1.98 s` (`45.49×` faster, `97 / 97` hits)**; `IndexSweep` **`28.46×` faster / `7.46×` less RAM**; `Paged` **`24.78×` faster / `7.81×` less RAM`**; DeepMind `formal-conjectures` `Erdos1141Prop 1722` proved in **`7.72 s` (`1.55 GB` RSS, standard axioms only)** under `LEAN_SINTER_TRUST_WORKER=1` where stock `decide +kernel` hits OOM (`> 2.66 GB`).
+  - **Closed Boolean Kernel `decide`**: `Sinter/Runtime/FixedPrefix.lean` **`90.08 s → 1.98 s` (`45.49×` faster, `97 / 97` hits)**; `IndexSweep` **`28.46×` faster / `7.46×` less RAM**; `Paged` **`24.78×` faster / `7.81×` less RAM`**; DeepMind `formal-conjectures` `Erdos1141Prop 1722` proved in **`7.72 s` (`1.55 GB` RSS, standard axioms only)** with worker settlement where stock `decide +kernel` hits OOM (`> 2.66 GB`).
   - **Open-Term Dependent Conversion (`OpenNbe`)**: **`2.91×–3.32×` faster** on 2,048-element open prefix tables with trailing free variables (`16 / 16` outputs replayed by stock `leanchecker`).
   - **Zero-Tax Lazy `1..16`-Argument `MetaM` / `TermElabM` / `TacticM` JIT**: **`0` `dlopen`s** on cold Mathlib proof files (`0.99×–1.03×` stock time), auto-activating on call #4 to deliver **`6.05×` faster** CNF SAT elaboration, **`3.86×` faster** 48-round stateful `Lean.Expr` rewriting (`ST.Ref` + closures), and **`2.12×–2.87×` faster** 9-slot `TacticM`/`TermElabM` proof-certificate search (`0` RC leaks across `274 / 274` finalizers, bit-identical `.olean` SHA-256s).
 

@@ -570,6 +570,31 @@ def FlatShape.wide : FlatShape → Bool
   | .leaf w => w
   | .node .. => false
 
+/-- In physical order, mark which join arguments need a full word.
+    Generic one-word boxes contribute only their payload here. -/
+def FlatShape.lanes : FlatShape → List Bool
+  | .leaf w => [w]
+  | .node _ _ fields => fields.flatMap FlatShape.lanes
+
+/-- A scalar interface cannot import an array or expose one to another
+    compilation unit. Keep higher-order and polymorphic exports out. -/
+def scalarInterface (env : CompileEnv) (ty : KExpr) : Bool :=
+  (stripForalls ty :: binderTypes ty).all fun t =>
+    let t := typeHead env 12 t
+    t == .const (.mkSimple "Nat") [] || (inferRepTy env t).raw
+
+/-- An exact natural may be a pointer. Only accept literal words whose
+    canonical representation is immediate. -/
+def smallNatural : AnfAtom → Bool
+  | .scalar n => n < 2^62
+  | _ => false
+
+theorem smallNatural_bound {a : AnfAtom} (h : smallNatural a = true) :
+    ∃ n : UInt64, a = .scalar n ∧ n < 2^62 := by
+  cases a with
+  | var => contradiction
+  | scalar n => exact ⟨n,rfl,of_decide_eq_true h⟩
+
 private def shape? (env : CompileEnv) : Nat → KExpr → Option FlatShape
   | 0, _ => none
   | fuel+1, t => do

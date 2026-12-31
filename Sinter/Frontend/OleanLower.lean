@@ -75,6 +75,37 @@ private def stripHistory (count depth : Nat) : KExpr → Option KExpr
       (← stripHistory count (depth+1) b)
   | e => some e
 
+private def uses (i : Nat) : KExpr → Bool
+  | .bvar j => i == j
+  | .lam _ t b | .forallE _ t b => uses i t || uses (i+1) b
+  | .letE _ t v b => uses i t || uses i v || uses (i+1) b
+  | .app f a => uses i f || uses i a
+  | .proj _ _ a => uses i a
+  | _ => false
+
+/-- A second discriminant can leave the history argument *outside* a
+    stuck match. Commute application to this variable into both arms.
+    Do not duplicate arbitrary arguments, or discard dependencies on the
+    matched value. The ordinary history check still visits both arms. -/
+private def exposeHistory (depth : Nat) : Nat → KExpr → KExpr
+  | 0, e => e
+  | fuel+1, .lam n t b => .lam n t (exposeHistory (depth+1) fuel b)
+  | fuel+1, e => Id.run do
+    let (head, [.lam x t mot, k, z, .lam i ty s, .bvar j]) := e.getAppFnArgs | return e
+    let .const name _ := head | return e
+    unless name == .mkStr2 "Nat" "casesOn" && j == depth do return e
+    let (fn,args) := mot.getAppFnArgs
+    let .forallE _ dom result := betaApps fn args | return e
+    unless extractHeadConst? dom == some (.mkStr2 "Nat" "below") &&
+        !uses 0 dom && !uses 0 result do return e
+    let motive := KExpr.lam x t (substBVar0 0 (.sort .zero) result)
+    let apply := fun d (arm : KExpr) =>
+      let (f,as) := arm.getAppFnArgs
+      betaApps f (as ++ [.bvar d])
+    let zero := exposeHistory depth fuel (apply depth z)
+    let succ := exposeHistory (depth+1) fuel (apply (depth+1) s)
+    return KExpr.mkApps head [motive,k,zero,.lam i ty succ]
+
 private def minor? (env : CompileEnv) (fields ihs : Nat) : KExpr → Option KExpr
   | .lam n t b => do
     if fields > 0 then return .lam n t (← minor? env (fields-1) ihs b)
@@ -86,7 +117,9 @@ private def minor? (env : CompileEnv) (fields ihs : Nat) : KExpr → Option KExp
     guard (fields == 0)
     let (result, _) ← pair? e
     let body := reduceMatch env 16 result
-    stripHistory ihs 0 body
+    if let some stripped := stripHistory ihs 0 body then return stripped
+    guard (ihs == 1)
+    stripHistory 1 0 (exposeHistory 0 16 body)
 
 /-- Use the actual `brecOn.go` minors. A different layout, mutual or indexed
     recursion, or a deeper course-of-values access keeps the original term. -/
@@ -127,14 +160,6 @@ private def literals : KExpr → KExpr
   | .letE n t v b => .letE n t (literals v) (literals b)
   | .proj n i e => .proj n i (literals e)
   | e => e
-
-private def uses (i : Nat) : KExpr → Bool
-  | .bvar j => i == j
-  | .lam _ t b | .forallE _ t b => uses i t || uses (i+1) b
-  | .letE _ t v b => uses i t || uses i v || uses (i+1) b
-  | .app f a => uses i f || uses i a
-  | .proj _ _ a => uses i a
-  | _ => false
 
 /-- A sparse list matcher is a recursor with an unused induction
     hypothesis. Remove just that binder, including under the fallback

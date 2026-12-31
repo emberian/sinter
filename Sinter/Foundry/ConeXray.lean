@@ -2,10 +2,11 @@
 import Sinter.Bootstrap.SelfHostCompiler
 import Sinter.Backend.DeclCache
 import Sinter.Foundry.GlassBox
-import Sinter.Cert.ResidentReplay
+import Sinter.Cert.ParallelProcess
+import Sinter.Cert.ReplayPlans
 import Sinter.Object.DarwinPort
 
-/-! Single-process, serial profiling of the native compilation pipeline.
+/-! Single-process profiling with optional parallel certificate replay.
 Cursor reads alternate with demand decisions. Keep their clocks disjoint.
 Reconstruct each caller's edges with resolved headers and a fresh visited
 set so a shared expression cannot hide a shorter path from another root. -/
@@ -57,7 +58,6 @@ private def record (out : Stages) (name : String) (ns decls : Nat)
 
 private structure ReadRow where
   slot : Cursor.Slot
-  unique : Bool
   proofBody : Bool
   dc : DecodedConstant
   plans : List ConePrune.Plan
@@ -74,11 +74,11 @@ private def observer (ref : IO.Ref Trace) : Cursor.Observer (ExceptT OleanDecode
   beforeRead := do
     let now ← IO.monoNanosNow
     ref.modify fun t => {t with pruneNs := t.pruneNs + (now - t.last), last := now}
-  afterRead := fun slot unique proofBody dc plans => do
+  afterRead := fun slot _ proofBody dc plans => do
     let now ← IO.monoNanosNow
     ref.modify fun t =>
       let ns := now - t.last
-      {t with readNs := t.readNs + ns, rows := t.rows.push ⟨slot,unique,proofBody,dc,plans,ns⟩}
+      {t with readNs := t.readNs + ns, rows := t.rows.push ⟨slot,proofBody,dc,plans,ns⟩}
     let last ← IO.monoNanosNow
     ref.modify fun t => {t with last}
   complete := fun w => do
@@ -113,15 +113,17 @@ private def moduleName (file : String) : String :=
 
 /-- BFS uses a reversed, shared list for each path. Mark on insertion,
 including all roots before walking the first of them. -/
-private def shortest (roots : List KName) (edges : Edges) : Std.HashMap KName (List KName) := Id.run do
-  let mut paths : Std.HashMap KName (List KName) := {}
+private def shortest (roots : List KName) (edges : Edges) (edgeCount : Nat) :
+    Std.HashMap KName (Nat × List KName) := Id.run do
+  let mut paths : Std.HashMap KName (Nat × List KName) := {}
   let mut queue := roots.toArray
-  for r in roots do paths := paths.insert r [r]
-  for i in [:edges.size + roots.length + edges.fold (fun n _ ds => n + ds.length) 0] do
+  for r in roots do paths := paths.insert r (1,[r])
+  for i in [:roots.length + edgeCount] do
     let some p := queue[i]? | break
+    let (depth,path) := paths.getD p (0,[])
     for n in edges.getD p [] do
       unless paths.contains n do
-        paths := paths.insert n (n :: paths.getD p [])
+        paths := paths.insert n (depth+1,n :: path)
         queue := queue.push n
   return paths
 
@@ -139,25 +141,29 @@ private def diagnose (forest : OleanForest) (files : Array String) (roots : List
   let mut prop : Names := {}
   let mut cold : Names := {}
   let mut polymorphic : Std.HashMap String Unit := {}
-  let mut totals : Std.HashMap Nat (Names × Nat) := {}
+  let mut totals : Std.HashMap Nat (Nat × Nat) := {}
+  let mut members : Std.HashMap (Nat × KName) Unit := {}
   for r in t.rows do
     let i := r.slot.fileIdx.toNat
     let some f := forest.files[i]? | continue
     let n := r.dc.name
     seen := seen.insert n ()
-    let (names,ns) := totals.getD i ({},0)
-    totals := totals.insert i (names.insert n (),ns + r.ns)
+    let (count,ns) := totals.getD i (0,0)
+    let fresh := !members.contains (i,n)
+    if fresh then members := members.insert (i,n) ()
+    totals := totals.insert i (if fresh then count+1 else count,ns + r.ns)
     match r.dc with
     | .defnInfo d .. | .opaqueInfo d .. =>
       if poly d then polymorphic := polymorphic.insert d.name.toString ()
     | _ => pure ()
-    let extra := forest.edges.getD n []
+    -- Registering the same header again here copies the entire shared
+    -- map once per declaration. Only the caller's visit state is local.
     let initial : ConePrune.Walk := {headers := t.headers}
-    let refs := (r.dc.references r.plans i r.unique (fun _ => false) initial f.externs (!extra.isEmpty)).1
+    let isCold := t.headers[n]?.any fun h => h.cold && h.mask.size > 3
+    let refs := (r.dc.visitRefs r.plans i (fun _ => false) initial isCold).1
     let all := (r.plans.foldl (fun w p => ConePrune.audit i p w) ({} : ConePrune.Walk)).refs
-    let isCold := (t.headers[n]?.any (·.cold)) && (ColdPanic.arity? n).any (· > 3)
     let uncold := if isCold then
-      (r.dc.references r.plans i r.unique (fun _ => false) initial f.externs true).1 else refs
+      (r.dc.visitRefs r.plans i (fun _ => false) initial false).1 else refs
     for dep in all do prop := prop.insert dep ()
     if isCold then
       for dep in uncold do cold := cold.insert dep ()
@@ -171,22 +177,24 @@ private def diagnose (forest : OleanForest) (files : Array String) (roots : List
     | _ => false
   let coldCount := cold.fold (fun k n _ => if removed n then k+1 else k) 0
   let propCount := prop.fold (fun k n _ => if !cold.contains n && removed n then k+1 else k) 0
-  let paths := shortest roots graph
+  let edgeCount := graph.fold (fun k _ ds => k + ds.length) 0
+  let paths := shortest roots graph edgeCount
+  let mut best : Std.HashMap Nat (Nat × List KName) := {}
+  for ((i,n),_) in members do
+    let some (depth,path) := paths[n]? | continue
+    if let some (d,prev) := best[i]? then
+      if depth > d || (depth == d && n.toString ≥ (prev.headD n).toString) then continue
+    best := best.insert i (depth,path)
   let mut clusters := []
-  for (i,(names,ns)) in totals do
-    let mut best : List KName := []
-    for (n,_) in names do
-      if let some path := paths[n]? then
-        if best.isEmpty || path.length < best.length ||
-            (path.length == best.length && n.toString < (best.headD n).toString) then best := path
-    let file := moduleName files[i]!
-    if !best.isEmpty then clusters := Cluster.mk file names.size ns best.reverse :: clusters
+  for (i,(count,ns)) in totals do
+    let some (_,path) := best[i]? | continue
+    clusters := Cluster.mk (moduleName files[i]!) count ns path.reverse :: clusters
   let sorted := clusters.mergeSort fun a b =>
     a.count > b.count || (a.count == b.count && a.file ≤ b.file)
   let libs := sorted.filter fun c => c.file.startsWith "Init." || c.file.startsWith "Std."
   return {
     clusters := (if libs.isEmpty then sorted else libs).take 15, polymorphic
-    prop := propCount, cold := coldCount, edges := graph.fold (fun k _ ds => k + ds.length) 0}
+    prop := propCount, cold := coldCount, edges := edgeCount}
 
 private def readCone (out : Stages) (paths : List String) (entries : List (String × KName))
     (discover : List DecodedConstVal → List KName) :
@@ -296,7 +304,7 @@ private structure Ports where
   linux : List UInt8
   darwin : List UInt8
 
-private def native (out : Stages) (p : HeapProgram) (policy : FoldPolicy) (decls : Nat)
+private def native (jobs : Nat) (out : Stages) (p : HeapProgram) (policy : FoldPolicy) (decls : Nat)
     (ports : Option Ports) : IO Native := do
   let m := p.ir
   let count := m.funcs.size
@@ -309,11 +317,15 @@ private def native (out : Stages) (p : HeapProgram) (policy : FoldPolicy) (decls
   let some decoded := data.rows.mapM (fun row => row.2.native)
     | throw (IO.userError "unsupported native slot")
   record out "NativePrepare" ((← IO.monoNanosNow)-start) decls count ops (slabBytes m)
+  let xPlans := Replay.forX64 m data wf 0 true
+  let aPlans := Replay.forArm64 m data wf 0
   let mut plans := #[]
   let mut spills := 0
   let mut allocNs := 0
-  for f in m.funcs, d in decoded do
-    let ((x,a),elapsed) ← measure fun _ => (X64.allocateDecl f d true,Arm64.allocateDecl f d ports.isNone)
+  for i in [:count] do
+    let ((some x,some a),elapsed) ← measure (fun _ =>
+      (Replay.supplied xPlans i,Replay.supplied aPlans i))
+      | throw (IO.userError "missing native plan")
     spills := spills + spillBytes x + spillBytes a
     allocNs := allocNs + elapsed
     plans := plans.push (x,a,elapsed)
@@ -352,9 +364,13 @@ private def native (out : Stages) (p : HeapProgram) (policy : FoldPolicy) (decls
   record out "Arm64" (aNs+aLink) decls count ops ab.size
   let (ok,replayNs) ← measure fun _ =>
     match ports with
-    | none => checkHeapX64Prepared p data wf xb xw && checkHeapArm64Prepared p data wf ab aw
-    | some port => checkHeapProcessX64 p wf port.index port.linux xb xw &&
-        checkNativeModuleProcessArm64 m wf port.index port.darwin ab aw
+    | none =>
+      checkHeapX64Rows p data wf xb xw (fun _ =>
+        Replay.collectWith jobs count (Replay.plannedX64 m data true xw xPlans)) &&
+      checkHeapArm64Rows p data wf ab aw (fun _ =>
+        Replay.collectWith jobs count (Replay.plannedArm64 m data true aw aPlans))
+    | some port => ParallelProcess.checkHeap jobs p wf port.index port.linux xb xw &&
+        ParallelProcess.checkArm64 jobs m wf port.index port.darwin ab aw
   unless ok do throw (IO.userError "native certificate replay failed")
   record out "Replay" replayNs decls count ops (xb.size + ab.size)
   let xSizes := Object.DebugSym.procedures m (xw.funcs.map (·.entryOff)) xb.size
@@ -414,7 +430,7 @@ private def frontend (out : Stages) (env : KEnv) (ops : OperationalBodies)
       have compiled := indexed (plan := plan) (rt := rt) hi he
       return (⟨artifact,compiled⟩,fanout details ws,names.length)
 
-private def backend (out : Stages) (artifact : ExecutableArtifact) (n size : Nat)
+private def backend (jobs : Nat) (out : Stages) (artifact : ExecutableArtifact) (n size : Nat)
     (roots : List Nat) (process : Bool)
     (origin : ∀ {p : Opt.RuntimeSlice}, Opt.pruneUnreachableRuntime size roots artifact.ssa = some p →
       HeapOrigin (checkedMiddleEndFrom p.rtCount p.ir)) : IO Native := do
@@ -433,13 +449,14 @@ private def backend (out : Stages) (artifact : ExecutableArtifact) (n size : Nat
     | throw (IO.userError "missing export after runtime link")
   let ports ← if process then do
       let some i := slice.relocate? runtimeProcessIdx.toNat | throw (IO.userError "missing process port")
-      let some linux := Object.NativePorts.X64Asm.linuxPort | throw (IO.userError "missing Linux port")
+      let some linux := Object.NativePorts.X64Asm.linuxPortFor m i (exported.any fun e => m.funcs[e]!.arity != 0)
+        | throw (IO.userError "missing Linux port")
       let some darwin := Object.NativePorts.Darwin.processPort | throw (IO.userError "missing Darwin port")
       pure (some (Ports.mk i linux darwin))
     else pure none
-  native out program ⟨slice.rtCount,exported⟩ n ports
+  native jobs out program ⟨slice.rtCount,exported⟩ n ports
 
-private def compile (out : Stages) (cone : DecodedCone) (entries : List (String × KName))
+private def compile (jobs : Nat) (out : Stages) (cone : DecodedCone) (entries : List (String × KName))
     (allowPartial auto process : Bool) (fuel : Nat) (details : Diagnosis) :
     IO (Native × List (String × Nat) × Nat × Nat) := do
   let n := cone.kenv.decls.length
@@ -450,14 +467,14 @@ private def compile (out : Stages) (cone : DecodedCone) (entries : List (String 
         | _ => false)}
     let (checked,rank,exports) ← frontend out cone.kenv ops entries processRuntime {} true false true fuel details
     let roots := [runtimeProcessIdx,ArrayLayout.alloc,ArrayLayout.prepare,procAllocIdx,
-      procDropLazyIdx,procDrainDropsIdx,NumLayout.index .add,NumLayout.index .mul].map UInt16.toNat
-    let image ← backend out checked.val n processRuntime.size roots true
+      procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
+    let image ← backend jobs out checked.val n processRuntime.size roots true
       (fun h => .process (.indexed checked.property) h)
     return (image,rank,exports,anfCount checked.val.managed)
   let (checked,rank,exports) ← frontend out cone.kenv cone.operational entries runtimeFuncs {}
     allowPartial auto false fuel details
   let roots := [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
-  let image ← backend out checked.val n runtimeFuncs.size roots false (fun h => .indexed checked.property h)
+  let image ← backend jobs out checked.val n runtimeFuncs.size roots false (fun h => .indexed checked.property h)
   return (image,rank,exports,anfCount checked.val.managed)
 
 private structure Args where
@@ -467,6 +484,7 @@ private structure Args where
   allowPartial : Bool := false
   json : Bool := false
   fuel : Nat := 512
+  jobs : Option Nat := none
 
 private def parse : List String → Args → Except String Args
   | [], a => if a.inputs.isEmpty then .error "expected at least one .olean file"
@@ -480,6 +498,11 @@ private def parse : List String → Args → Except String Args
   | "--lib-list" :: p :: xs, a =>
     if p.startsWith "-" || a.manifest.isSome then .error "expected a single manifest"
     else parse xs {a with manifest := some p}
+  | "--jobs" :: j :: xs, a =>
+    if a.jobs.isSome then .error "duplicate --jobs" else
+    match j.toNat? with
+    | some (n+1) => parse xs {a with jobs := some (min 64 (n+1))}
+    | _ => .error "expected a positive replay worker count"
   | "--fuel" :: f :: xs, a =>
     match f.toNat? with
     | none => .error "expected natural fuel"
@@ -506,14 +529,14 @@ private def run (args : Args) (discover : List DecodedConstVal → List KName)
   let process := match entries with
     | [(_,name)] => isProcess cone.kenv name
     | _ => false
-  let (image,rank,exported,rcOps) ← compile out cone entries args.allowPartial args.entries.isEmpty process args.fuel d
+  let (image,rank,exported,rcOps) ← compile (args.jobs.getD 1) out cone entries args.allowPartial args.entries.isEmpty process args.fuel d
   let elapsed := (← IO.monoNanosNow) - start
   let stages := (← out.get).toList
   let roots := entries.map (fun e => e.2.toString)
   if args.json then
     IO.println (obj [
       ("schema",quote "sinter.cone-xray.v1"),("elapsedUs",toString (elapsed/1000)),
-      ("process",toString process),("inputs",toString paths.length),("entries",arr (roots.map quote)),("exported",toString exported),
+      ("replayJobs",toString (args.jobs.getD 1)),("process",toString process),("inputs",toString paths.length),("entries",arr (roots.map quote)),("exported",toString exported),
       ("indexed",toString cone.indexed),("demanded",toString cone.decoded),
       ("kernelDeclarations",toString cone.kenv.decls.length),("managedOps",toString rcOps),
       ("pruned",obj [("prop",toString d.prop),("coldPanic",toString d.cold),

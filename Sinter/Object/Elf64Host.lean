@@ -134,22 +134,27 @@ def rdByte (img : ByteArray) (i : Nat) : BitVec 8 :=
 def rdByteDirect (img : ByteArray) (i : Nat) : BitVec 8 :=
   if h : i < img.size then img[i].toBitVec else 0#8
 
-theorem rdByte_direct : @rdByte = @rdByteDirect := by
+@[csimp] theorem rdByte_direct : @rdByte = @rdByteDirect := by
+  -- Avoid the choice-dependent generic optional-index lemmas in a compiler rewrite.
   funext img i
-  have aux (bs : List UInt8) :
-      rdByteList bs i = (bs[i]?.getD 0).toBitVec := by
-    rw [← List.head?_drop]
-    unfold rdByteList
-    cases bs.drop i <;> rfl
-  rw [rdByte, aux, Array.getElem?_toList]
-  unfold rdByteDirect
-  split
-  · rename_i h
-    rw [Array.getElem?_eq_getElem (show i < img.data.size from h)]
-    rfl
-  · rename_i h
-    rw [Array.getElem?_eq_none (show img.data.size ≤ i from Nat.le_of_not_gt h)]
-    rfl
+  have aux (bs : List UInt8) (n : Nat) :
+      rdByteList bs n = if h : n < bs.length then bs[n].toBitVec else 0#8 := by
+    induction bs generalizing n with
+    | nil =>
+      cases n <;> rfl
+    | cons b bs ih =>
+      cases n with
+      | zero => rfl
+      | succ n =>
+        change rdByteList bs n = _
+        rw [ih]
+        split
+        · rename_i h
+          rw [dite_eq_left (show n + 1 < (b :: bs).length from Nat.succ_lt_succ h)]
+          rfl
+        · rename_i h
+          rw [dite_eq_right (show ¬n + 1 < (b :: bs).length from fun hs => h (Nat.lt_of_succ_lt_succ hs))]
+  exact aux img.data.toList i
 
 -- ELF virtual reads near the dynamic table would each traverse >8 KiB
 -- of padding. Share prefixes in 256-byte chunks during kernel reduction.

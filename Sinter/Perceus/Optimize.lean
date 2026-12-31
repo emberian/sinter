@@ -505,6 +505,7 @@ structure Config where
   layout : SourceLayout
   choose : Key → Bool
   recursive : Option Nat := none
+  callerArity : Nat := 0
 
 structure Frame where
   id : Nat
@@ -713,14 +714,51 @@ private def openArgs (literals : Bool) (depth : Nat) (xs : List Sym) :=
   let perm := vs.map fun x => Sym.ref (words.idxOf x)
   (ps.map (Sym.subst perm),words)
 
+/-- A callback with one capture can be replaced by that capture in the
+    same argument position. Keep all other arguments, including erased
+    arguments, in place. This also works for a wide tail loop whose ordinary
+    ABI would no longer fit if specialization removed its constant slots. -/
+private def captureArgs (xs : List Sym) : List Sym × List Sym :=
+  (xs.zipIdx.map fun (x,i) => match x with
+    | .pap g ar [_] => .pap g ar [.ref i]
+    | _ => .ref i,
+   xs.map fun x => match x with
+    | .pap _ _ [v] => v
+    | _ => x)
+
+/-- A continuation can re-enter a loop through a different declaration.
+    Keep counters dynamic on higher-order edges too, or each index consumes
+    another worker until the loop falls back to the generic ABI. -/
+private def callbackArgs (c : Config) (f : Nat) (xs : List Sym) :=
+  let literals := c.recursive != some f && !xs.any (fun x => x matches .pap ..)
+  let (ps,vs) := openArgs literals c.depth xs
+  if xs.length > 5 && xs.any (fun x => x matches .pap _ _ [_]) &&
+      !c.choose ⟨f,ps,vs.length⟩ then captureArgs xs
+  else (ps,vs)
+
+-- The index changes between trips through a continuation. The worker
+-- must keep taking the current index, even when the first one is known.
+example :
+    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let key := fun i => callbackArgs c 1 [.pap 2 2 [.ref 0],.lit i]
+    (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 0,.lit 8] := by decide +kernel
+
+-- A six-argument loop with two equal actuals cannot shrink to five
+-- arguments and then tail-call its generic entry. Keep the slots distinct.
+example :
+    let c : Config := ⟨[],true,3,{},fun w => w.arity == 6,some 0,6⟩
+    let xs : List Sym := [.pap 2 2 [.ref 0],.ref 1,.ref 2,.ref 3,.ref 4,.ref 4]
+    let (ps,vs) := callbackArgs c 1 xs
+    ps = [.pap 2 2 [.ref 0],.ref 1,.ref 2,.ref 3,.ref 4,.ref 5] ∧
+      ps.map (Sym.subst vs) = xs := by decide +kernel
+
 def edge (c : Config) (t : Cursor) (f : Nat) (xs : List Sym)
     (tail : Bool := false) : Option (Edge c t f xs) := do
-  -- Generalize counters on a specialized back edge, keeping the
-  -- constructor shape without unrolling a fresh key for every literal.
-  let (ps,vs) := if c.abi then openArgs (c.recursive != some f) c.depth xs
-    else workerArgs tail c.depth t.layout xs
+  let (ps,vs) := if c.abi then callbackArgs c f xs else workerArgs tail c.depth t.layout xs
   let w : Key := ⟨f,ps,vs.length⟩
-  if ha : c.abi = true ∧ (w = plain f xs.length ∨ c.choose w = false) then
+  -- A tail call may only reuse stack arguments already supplied by its caller.
+  let fitsStack := !tail || vs.length ≤ max 5 c.callerArity
+  if ha : c.abi = true ∧ (w = plain f xs.length ∨ fitsStack = false ∨ c.choose w = false) then
     let a ← materializeArgs true t.slots t.next xs
     return ⟨a.next,a.wrap,fun _ => f,a.args,[],a.le,by
       intro src os idx i ρ σ calls h
@@ -1541,7 +1579,12 @@ def drive (c : Config) (fuseCases : Bool) (tries : Nat) : Nat → Visit c
             (incoming c j k (bindFields s 0 ps) u).isEmpty then
           (do
             let a ← go {t with frame := some ⟨j,ps,s,u⟩, pinned := j::t.pinned} s e
-            guard (!useCase || Inline.size (a.out Key.fn) ≤ Inline.size u + Inline.size e + 4)
+            -- Resuming a join once per arm can multiply its entire
+            -- continuation. Keep the shared join when the residual
+            -- tree no longer fits, even outside case fusion.
+            let residual := Inline.size (a.out Key.fn)
+            guard (residual ≤ Inline.bodyLimit &&
+              (!useCase || residual ≤ Inline.size u + Inline.size e + 4))
             return deferJoin j ps hj a) <|> shared ()
         else shared ()
       else none
@@ -1621,7 +1664,7 @@ structure Worker (ds : Table) (abi : Bool) (d : AnfFunDecl) (w : Key) where
   out : Index → AnfFunDecl
   keys : List Key
   arity : ∀ idx, (out idx).params.length = w.arity
-  ok : ∀ {src os idx i}, Oracle ⟨ds,abi,0,{},fun _ => false,none⟩ src os idx i keys → ∀ vs, w.arity = vs.length →
+  ok : ∀ {src os idx i}, Oracle ⟨ds,abi,0,{},fun _ => false,none,0⟩ src os idx i keys → ∀ vs, w.arity = vs.length →
     Rel i (E src (PureEnv.bindMany [] (d.params.map Prod.fst) (w.actual vs)) [] d.body)
       (E os (PureEnv.bindMany [] ((out idx).params.map Prod.fst) vs) [] (out idx).body)
 
@@ -1635,11 +1678,21 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
     | _ => pure ()
   if hs : inScopeArgs w.arity w.pattern then
     let c : Config := ⟨ds,abi,l.depth,.ofLayout d.layout,choose,
-      if w = plain w.fn w.arity then none else some w.fn⟩
+      (if w = plain w.fn w.arity then none else some w.fn),w.arity⟩
     -- Explore deeper joins when the input fits the worker budget. On
     -- large modules a failed guess can duplicate its entire continuation.
     let tries := if (ds.drop l.maxWorkers).isEmpty then 8 else 3
-    let a ← drive c l.fuseCases tries l.budget (initial ds d w) (bind [] (d.params.map Prod.fst) w.pattern) d.body
+    -- Depth fuel restarts at sibling arms. Bound their combined
+    -- expansion, retrying with shared joins before declining a worker.
+    -- Large source bodies may still shrink or retain their original size.
+    let run := fun n => drive c l.fuseCases n l.budget (initial ds d w)
+      (bind [] (d.params.map Prod.fst) w.pattern) d.body
+    let a ← run tries
+    let fits := fun cost => cost ≤ Inline.bodyLimit || cost ≤ Inline.size d.body
+    let a ← if fits (Inline.size (a.out Key.fn)) then some a else do
+      let shared ← run 0
+      guard (fits (Inline.size (shared.out Key.fn)))
+      pure shared
     let out := fun idx => {d with
       name := if w = plain w.fn w.arity then d.name else d.name ++ "_spec_" ++ toString (idx w)
       body := a.out idx
@@ -1788,19 +1841,44 @@ structure Collected (ds : Table) (todo : List Key) (acc : List (Item ds)) where
 def ready (todo : List Key) (acc : List (Item ds)) :=
   ∀ a ∈ acc, ∀ w ∈ a.code.keys, pending todo acc w
 
-def collect (ds : Table) (l : Limits) : Nat → (todo : List Key) → (acc : List (Item ds)) →
-    ready todo acc → Option (Collected ds todo acc)
-  | _,[],acc,h => some ⟨acc.reverse,by
+/-- A trace without table reads can be transported to any caller. The
+    equation covers the complete symbolic driver, including failure. -/
+abbrev Direct (l : Limits) (d : AnfFunDecl) (w : Key) :=
+  {a // worker [] false l d w = some a}
+
+structure DirectRow (l : Limits) where
+  decl : AnfFunDecl
+  key : Key
+  trace : Direct l decl key
+
+abbrev Resolve (l : Limits) := (d : AnfFunDecl) → (w : Key) → Option (Direct l d w)
+
+def traceDirect (l : Limits) : Resolve l := fun d w => (worker [] false l d w).attach
+
+private def importDirect (ds : Table) {l : Limits} {d : AnfFunDecl} {w : Key}
+    (a : Direct l d w) : Worker ds false d w :=
+  ⟨a.val.out,a.val.keys,a.val.arity,fun h => a.val.ok ⟨h.1,by simp [Present],h.2.2⟩⟩
+
+private def collectWith (ds : Table) (l : Limits) (resolve : Resolve l) (small : Bool) :
+    Nat → (todo : List Key) → (acc : List (Item ds)) →
+    ready todo acc → Option (Collected ds todo acc × List (DirectRow l))
+  | _,[],acc,h => some (⟨acc.reverse,by
       intro a ha w hw
       simpa [pending] using h a (by simpa using ha) w hw,
-      by intro w hw; simpa [pending] using hw⟩
+      by intro w hw; simpa [pending] using hw⟩,[])
   | 0,_::_,_,_ => none
   | k+1,w::todo,acc,h =>
     match hd : ds[w.fn]? with
     | none => none
     | some d => do
       if hl : d.params.length = w.pattern.length then
-        let code ← worker ds false l d w
+        -- Keep the original search depth and the full table for PAP
+        -- layouts, saturation and curried factories.
+        let (code,row) ← if small && !LowerM.expHasApplyN d.body &&
+            w.pattern.all (fun x => x matches .ref .. | .lit ..) then do
+          let t ← resolve d w
+          pure (importDirect ds t, some (DirectRow.mk d w t))
+        else do pure (← worker ds false l d w, none)
         let a : Item ds := ⟨w,d,hd,hl,code⟩
         let next := code.keys.foldl (extend (w :: acc.map Item.key)) todo
         have keep : ∀ x, pending (w::todo) acc x ∨ x ∈ code.keys → pending next (a::acc) x := by
@@ -1810,14 +1888,19 @@ def collect (ds : Table) (l : Limits) : Nat → (todo : List Key) → (acc : Lis
           simp only [pending,List.mem_cons] at hx
           simp only [List.mem_cons]
           grind
-        let r ← collect ds l k next (a::acc) (by
+        let (r,rows) ← collectWith ds l resolve small k next (a::acc) (by
           intro b hb x hx
           apply keep
           rcases List.mem_cons.mp hb with rfl|hb
           · exact .inr hx
           · exact .inl (h _ hb _ hx))
-        return ⟨r.items,r.closed,fun x hx => r.covers _ (keep x (.inl hx))⟩
+        return (⟨r.items,r.closed,fun x hx => r.covers _ (keep x (.inl hx))⟩,
+          match row with | some t => t :: rows | none => rows)
       else none
+
+def collect (ds : Table) (l : Limits) (k : Nat) (todo : List Key) (acc : List (Item ds))
+    (h : ready todo acc) : Option (Collected ds todo acc) :=
+  (collectWith ds l (traceDirect l) (ds.length ≤ l.maxWorkers) k todo acc h).map Prod.fst
 
 structure Bundle (m : AnfModule) where
   out : AnfModule
@@ -1825,7 +1908,8 @@ structure Bundle (m : AnfModule) where
   sound : ∀ args v, (∃ i, evalPureModule i m args = some v) ↔
     (∃ j, evalPureModule j out args = some v)
 
-def build (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) := do
+def buildWith (m : AnfModule) (roots : List Nat) (l : Limits) (resolve : Resolve l) :
+    Option (Bundle m × List (DirectRow l)) := do
   match hd : m.funcs[m.entryFunc]? with
   | none => none
   | some d =>
@@ -1834,9 +1918,13 @@ def build (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) :=
       let a ← m.funcs[i]?
       return plain i a.params.length
     let todo := (root :: seeds).eraseDups
-    let r ← collect m.funcs l l.maxWorkers todo [] (by simp [ready])
+    let (r,rows) ← collectWith m.funcs l resolve (m.funcs.length ≤ l.maxWorkers)
+      l.maxWorkers todo [] (by simp [ready])
     have hw := r.covers root (.inl (by simp [todo]))
-    return ⟨⟨table r.items,position r.items root⟩,r.items.map Item.key,entry_sound r.closed _ _ hd hw⟩
+    return (⟨⟨table r.items,position r.items root⟩,r.items.map Item.key,entry_sound r.closed _ _ hd hw⟩,rows)
+
+def build (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) :=
+  (buildWith m roots l (traceDirect l)).map Prod.fst
 
 /-! Hybrid linking. Discovery may stop at any depth or worker budget. Final
 emission only redirects edges to keys that were actually admitted. All
@@ -2166,6 +2254,13 @@ theorem reduceAdapters_sound (products : Bool) (l : Limits) (xs : List PureVal) 
       refine Iff.trans ?_ (simplify_sound _ _ _ _)
       exact Inline.sweep_sound _ _ _ _ _
 
+/-- Permit a small stack argument area when removing a closure dispatch.
+    Data-only workers retain the usual register limit. -/
+private def callbackLimit := 12
+
+private def callbackKey (w : Key) : Bool :=
+  w.arity ≤ 5 || w.pattern.any (fun x => x matches .pap ..)
+
 /-- Inlining can turn a call returning a closure into a new direct
 edge, or expose the product carried on the next iteration. Use the
 remaining suffix budget for these original targets. Do not respecialize
@@ -2175,12 +2270,12 @@ private def closeAdapters {m : AnfModule} (b : Bundle m) (l : Limits) : Bundle m
   let out := reduceAdapters true b.out l rounds
   have ok := fun xs v => (b.sound xs v).trans (reduceAdapters_sound true l xs v rounds b.out)
   let available := l.maxWorkers - (b.keys.length - m.funcs.length)
-  let pick := fun (w : Key) => w.fn < m.funcs.length && !b.keys.contains w &&
+  let pick := fun (w : Key) => w.fn < m.funcs.length && callbackKey w && !b.keys.contains w &&
     (w.pattern.any (fun x => x matches .pap ..) ||
       (w.pattern.any (fun x => x matches .box ..) &&
        out.funcs[w.fn]?.any fun d => (Inline.edges d.body).contains w.fn))
   if available == 0 || rounds == 0 then ⟨out,b.keys,ok⟩ else
-  match Hybrid.build? out {l with maxWorkers := available} pick with
+  match Hybrid.build? out {l with maxWorkers := available} pick callbackLimit with
   | none => ⟨out,b.keys,ok⟩
   | some next =>
     ⟨next.out,b.keys ++ next.keys.drop out.funcs.length,
@@ -2195,8 +2290,8 @@ def openBundle (m : AnfModule) (l : Limits) : Bundle m :=
     Iff.trans (b := ∃ i, evalPureModule i exposed xs = some v)
       (by exact Inline.sweep_sound plan m.funcs m.entryFunc xs v)
       ((simplify_sound exposed l xs v).trans (reduceAdapters_sound false l xs v l.inlineDepth _))
-  let deep := {l with depth := l.depth * 3}
-  match Hybrid.build? ready deep with
+  let deep := {l with depth := l.depth * 3, fuseCases := true}
+  match Hybrid.build? ready deep callbackKey callbackLimit with
   | some b =>
     let final := closeAdapters b deep
     ⟨final.out,final.keys,fun xs v => (before xs v).trans (final.sound xs v)⟩

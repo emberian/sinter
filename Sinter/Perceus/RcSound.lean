@@ -2075,13 +2075,14 @@ structure Join where
   id : Nat
   args : Vars
   cap : Vars
+  back : Bool
   deriving Inhabited
 
 abbrev Joins := List Join
 
 def reserved (js : Joins) : Vars := js.flatMap (·.cap)
 def capture (o : Vars) (js : Joins) (xs : Vars) (body : AnfExp) :=
-  o.filter fun x => !xs.contains x && (expMentionsVar x body || (reserved js).contains x)
+  o.filter fun x => !xs.contains x && ((LiveInfo.build body).free.contains x || (reserved js).contains x)
 
 def Ctx.clear (c : Ctx) : Ctx := { c with loans := [] }
 def Ctx.push (c : Ctx) (x : Nat) := { c with owned := x :: c.owned }
@@ -2125,8 +2126,10 @@ def eraseRhs : AnfRhs → AnfRhs
 def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .atom a => c.take a
   | .prim _ a b => if c.peek a && c.peek b then some c else none
-  | .ctorBox _ as | .mkPap _ _ as => c.takeAll as
-  | .applyN fn as => c.takeAll (fn :: as)
+  | .ctorBox _ as | .mkPap _ _ as | .papData _ _ _ as | .mkArray as => c.takeAll as
+  | .applyN fn as | .dispatch _ fn as => c.takeAll (fn :: as)
+  | .runtimeCall (.numeric _) as => c.takeAll as
+  | .runtimeCall (.natLiteral _) [] | .runtimeCall (.literal _) [] => some c
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
     if reuseFits k as.length then d.takeAll as else none
   | .directCall i as => c.callTo D i as
@@ -2138,7 +2141,7 @@ def joinCtx (b : Vars) (j : Join) : Ctx :=
 def checkJump (c : Ctx) (js : Joins) (i : Nat) (as : List AnfAtom) : Bool :=
   (js.find? (fun j => j.id == i)).any fun j =>
     decide (j.args.length = as.length) &&
-    (c.takeAll as).any fun d => decide (d.owned = j.cap ∧ d.reuse = [])
+    (c.takeAll as).any fun d => decide (d.owned.Perm j.cap ∧ d.reuse = [])
 
 abbrev Next := Joins → Ctx → AnfExp → AnfExp → Bool
 
@@ -2171,7 +2174,7 @@ def checkAlts (go : Next) (js : Joins) (c : Ctx) (x : Nat) (hasDefault : Bool) :
     List AnfAlt → List AnfAlt → Bool
   | [], [] => true
   | .mk t sc xs b :: ps, .mk u s ys d :: rs =>
-    decide (t = u ∧ sc = s ∧ xs = ys ∧ (hasDefault = true → sc = true)) &&
+    decide (t = u ∧ sc = s ∧ xs = ys) &&
     checkArm go js c x sc xs b d && checkAlts go js c x hasDefault ps rs
   | _, _ => false
 
@@ -2218,9 +2221,10 @@ def checkStep (D : Decls) (go : Next) (js : Joins) (c : Ctx) (p : AnfExp) :
     | _ => false
   | .jp i xs d b => match p with
     | .jp j ys f e =>
-      let l : Join := ⟨i, xs, capture c.owned js xs f⟩
+      let cap := capture c.owned js xs f
+      let l : Join := ⟨i, xs, cap, cap.isEmpty || jumpsTo i f⟩
       decide (j = i ∧ ys = xs ∧ i ∉ js.map Join.id) && c.fresh js xs &&
-        go (l :: js) (joinCtx c.borrowed l) f d && go (l :: js) c.clear e b
+        go (if l.back then l :: js else js) (joinCtx c.borrowed l) f d && go (l :: js) c.clear e b
     | _ => false
   | .jmp i as => match p with
     | .jmp j bs => decide (j = i ∧ bs = as) && checkJump c js i as
@@ -3166,6 +3170,108 @@ private theorem callSound {i : Nat} {pd : AnfFunDecl}
   obtain ⟨v,g,hg,rel,bg,fg⟩ := go mc bc ev
   exact ⟨rd,ce,z,hr,by rwa [← hp],lz,v,g,hg,rel,bg,fg.right,mz.move fg (lz.loans.trans lo)⟩
 
+private theorem scalarFields {α : Type} (xs : List α) (word : α → UInt64) (g : RcHeap) :
+    ValRelList g (xs.map fun x => .scalar (word x)) (xs.map fun x => .scalar (word x)) ∧
+    refs (xs.map fun x => .scalar (word x)) = 0 := by
+  induction xs with
+  | nil => exact ⟨.nil,rfl⟩
+  | cons x xs ih =>
+    exact ⟨.cons (.scalar _) ih.1,by rw [List.map_cons,refsCons,ih.2,cZero]; rfl⟩
+
+private def pureWord : PureVal → Option UInt64
+  | .scalar x => some x
+  | _ => none
+
+private def rcWord : RcVal → Option UInt64
+  | .scalar x => some x
+  | _ => none
+
+private theorem scalarInputs {words : List UInt64} (rel : ValRelList h vs ps)
+    (ok : ps.mapM pureWord = some words) : vs.mapM rcWord = some words ∧ refs vs = 0 := by
+  induction ps generalizing vs words with
+  | nil => cases rel; exact ⟨ok,rfl⟩
+  | cons p ps ih =>
+    cases rel with
+    | cons hv ht =>
+      cases hv <;> simp only [List.mapM_cons,pureWord,Option.bind_eq_bind,Option.bind_some,
+        Option.bind_none] at ok <;> try contradiction
+      cases eq : ps.mapM pureWord with
+      | none => rw [eq] at ok; contradiction
+      | some ws =>
+        obtain ⟨mapped,empty⟩ := ih ht eq
+        rw [eq] at ok
+        cases ok
+        exact ⟨by simp [List.mapM_cons,rcWord,mapped],by rw [refsCons,empty,cZero]; rfl⟩
+
+private theorem numericSound {op : NumOp} {as : List AnfAtom} (m : Match h R pe s c e)
+    (b : Bank h R T e) (hc : c.takeAll as = some d)
+    (ev : evalPureRhs (n+1) D pe (.runtimeCall (.numeric op) as) = some pv) :
+    RhsResult E (.runtimeCall (.numeric op) as) h e pe s c d R T pv := by
+  obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll hc
+  simp only [evalPureRhs,hps] at ev
+  change (do let ws ← ps.mapM pureWord; return PureVal.scalar (← op.evalSmall ws)) = some pv at ev
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ev
+  obtain ⟨ws,ok,v,answer,rfl⟩ := ev
+  obtain ⟨mapped,empty⟩ := scalarInputs hrel ok
+  unfold Bank at b
+  rw [w,empty,zCount,← q] at b
+  refine ⟨.scalar v,h,z,⟨1,?_⟩,.scalar v,?_,.refl,mz,l⟩
+  · rintro (_|k) hk
+    · omega
+    change (do
+      let (vs,rest) ← e.consumeAtoms as
+      let some xs := vs.mapM rcWord | .error .typeMismatch
+      let some r := op.evalSmall xs | .error .typeMismatch
+      .ok (RcVal.scalar r,h,rest) : Except RcFault _) = _
+    simp [tc,Bind.bind,Except.bind,mapped,answer]
+  · change Balanced _ (0 + _) _; rwa [zCount]
+
+private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R pe s c e)
+    (b : Bank h R T e) (hc : checkRhs D c (.runtimeCall op as) = some d)
+    (ev : evalPureRhs (n+1) D pe (.runtimeCall op as) = some pv) :
+    RhsResult E (.runtimeCall op as) h e pe s c d R T pv := by
+  unfold Bank at b
+  cases op
+  case numeric => exact numericSound m b hc ev
+  all_goals cases as <;> simp only [checkRhs] at hc <;> try contradiction
+  · rename_i x
+    cases hc
+    change some (PureVal.nat x) = some pv at ev
+    cases ev
+    unfold PureVal.nat
+    cases enc : NatPayload.encode x with
+    | small w =>
+      refine ⟨_,h,e,⟨1,?_⟩,.scalar w,?_,.refl,m,.refl⟩
+      · rintro (_|k) hk
+        · omega
+        simp [evalRcRhs,enc]
+      · change Balanced _ (0 + _) _; rwa [zCount]
+    | boxed ds =>
+      let pl := ObjPayload.ctor bigNatObjTag (ds.map RcVal.scalar)
+      have fields := scalarFields ds id (h.allocFresh pl).2
+      have noRefs : refs pl.childVals = 0 := fields.2
+      obtain ⟨bg,kg⟩ := allocate (pl := pl) (R := owns e + R) (T := tickets e.reuses + T)
+        (h := h) (by rwa [noRefs,zCount])
+      refine ⟨_,_,e,⟨1,?_⟩,.ctor (by decide) (getCell_allocFresh_self h pl)
+        fields.1,bg,fun _ _ hr _ => kg _ _ hr,m.keep kg,.refl⟩
+      rintro (_|k) hk
+      · omega
+      simp [evalRcRhs,enc,pl,RcHeap.allocFresh]
+  · rename_i bs
+    cases hc
+    change some (PureVal.array (bs.map fun x => .scalar x.toUInt64)) = some pv at ev
+    cases ev
+    let pl := ObjPayload.array (bs.map fun x => .scalar x.toUInt64)
+    have fields := scalarFields bs (·.toUInt64) (h.allocFresh pl).2
+    have noRefs : refs pl.childVals = 0 := fields.2
+    obtain ⟨bg,kg⟩ := allocate (pl := pl) (R := owns e + R) (T := tickets e.reuses + T)
+      (h := h) (by rwa [noRefs,zCount])
+    refine ⟨_,_,e,⟨1,?_⟩,.array (by decide) (getCell_allocFresh_self h pl)
+      fields.1,bg,fun _ _ hr _ => kg _ _ hr,m.keep kg,.refl⟩
+    rintro (_|k) hk
+    · omega
+    rfl
+
 theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h R pe s c e)
     (b : Bank h R T e) (lo : c.loans = []) (hc : checkRhs D c rhs = some d)
     (ev : evalPureRhs (n+1) D pe (eraseRhs rhs) = some pv) :
@@ -3199,6 +3305,17 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
       · omega
       simp [evalRcRhs,ta,tb,Bind.bind,Except.bind]
     · change Balanced _ (0 + _) _; rwa [zCount]
+  | runtimeCall op as => exact runtimeSound m b hc ev
+  | mkArray as =>
+    obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
+    simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv
+    rw [w,assocC,← q] at b
+    obtain ⟨bg,kg⟩ := allocate (pl := .array vs) (R := owns z + R) b
+    refine ⟨_,_,z,⟨1,?_⟩,.array (by decide) (getCell_allocFresh_self _ _)
+      (hrel.map_rel (fun hv => kg _ _ hv)),bg,fun _ _ hr _ => kg _ _ hr,mz.keep kg,l⟩
+    rintro (_|k) hk
+    · omega
+    simp [evalRcRhs,tc,Bind.bind,Except.bind,RcHeap.allocFresh]
   | ctorBox t as =>
     obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
     simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv
@@ -3237,6 +3354,22 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
     refine ⟨_,_,_,hg.step ?_,hv,bg,fg,mz,l⟩
     intro k hk
     simp [evalRcRhs,hr,tc,hk,Bind.bind,Except.bind]
+  | papData label targets ar as =>
+    obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
+    simp only [eraseRhs,evalPureRhs,hps] at ev
+    split at ev <;> try contradiction
+    rename_i i count entry
+    split at ev <;> try contradiction
+    rename_i len
+    cases ev
+    rw [w,assocC,← q] at b
+    obtain ⟨bg,kg⟩ := allocate (pl := .pap i ar vs) (R := owns z + R) b
+    refine ⟨_,_,z,⟨1,?_⟩,.pap (by decide) (getCell_allocFresh_self _ _)
+      (hrel.map_rel (fun hv => kg _ _ hv)),bg,fun _ _ hr _ => kg _ _ hr,mz.keep kg,l⟩
+    rintro (_|k) hk
+    · omega
+    simp [evalRcRhs,entry,eq_of_beq len,tc,Bind.bind,Except.bind,RcHeap.allocFresh]
+    rfl
   | mkPap i ar as =>
     obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
     simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv
@@ -3247,7 +3380,7 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
     rintro (_|k) hk
     · omega
     simp [evalRcRhs,tc,Bind.bind,Except.bind,RcHeap.allocFresh]
-  | applyN fn as =>
+  | applyN fn as | dispatch _ fn as =>
     simp only [checkRhs,Ctx.takeAll,Option.bind_eq_some_iff] at hc
     obtain ⟨u,hf,hs⟩ := hc
     obtain ⟨y,f,tf,my,wf,qf,lf,ef,rf⟩ := m.take hf
@@ -3278,7 +3411,7 @@ def JOk (D : Decls) (b : Vars) (pe : PureEnv) (pj : List PureJp) (rj : List RcJp
       pp.params = j.args ∧ rr.params = j.args ∧
       Agrees b (j::rest) pp.declEnv pe ∧ j.args.Nodup ∧
       (∀ x ∈ j.args, x ∉ b ∧ x ∉ reserved (j::rest)) ∧
-      checkAt D k (j::rest) (joinCtx b j) pp.jpBody rr.jpBody = true) ∧
+      checkAt D k (if j.back then j::rest else rest) (joinCtx b j) pp.jpBody rr.jpBody = true) ∧
     JOk D b pe pj rj rest
 
 variable {b : Vars} {j : Join}
@@ -3323,7 +3456,7 @@ theorem JOk.find {i : Nat} (ok : JOk D b pe pj rj js)
       pp.params = j.args ∧ rr.params = j.args ∧
       Agrees b (j::rest) pp.declEnv pe ∧ j.args.Nodup ∧
       (∀ x ∈ j.args, x ∉ b ∧ x ∉ reserved (j::rest)) ∧
-      checkAt D k (j::rest) (joinCtx b j) pp.jpBody rr.jpBody = true ∧
+      checkAt D k (if j.back then j::rest else rest) (joinCtx b j) pp.jpBody rr.jpBody = true ∧
       JOk D b pe pj rj (j::rest) := by
   induction js with
   | nil => contradiction
@@ -3356,9 +3489,16 @@ private theorem jumpSound {i : Nat} (ih : ∀ k, Sim D E n k)
   simp only [evalPureExp,hp,hps,pa,len,len',beq_self_eq_true,↓reduceIte] at ev
   have same : Match h R pp.declEnv s
       { owned := j.cap, borrowed := c.borrowed } z := by
-    have eq : d.clear = ({ owned := j.cap, borrowed := c.borrowed } : Ctx) := by
-      simp [Ctx.clear,ho,ht,l.bor]
-    have mm := mz.clear; rw [eq] at mm
+    have mm : Match h R pe s {owned := j.cap, borrowed := c.borrowed} z := by
+      obtain ⟨xs,perm,eq⟩ := mz.own
+      refine ⟨⟨xs,perm.trans ho,eq⟩,by rw [← ht]; exact mz.tok,?_,?_,?_⟩
+      · intro x hx
+        exact mz.loan x (.inl (l.bor.symm ▸ hx.resolve_right (by simp)))
+      · intro x hx
+        exact mz.pin x (l.bor.symm ▸ hx)
+      · intro x hx
+        apply mz.den
+        exact hx.elim (fun u => .inl (ho.mem_iff.mpr u)) (fun u => .inr (.inl (l.bor.symm ▸ u.resolve_right (by simp))))
     apply mm.relabel
     intro x hx; simp [Readable] at hx
     exact ag x (hx.elim (fun hm => .inr ((protect _).mpr (.inl hm))) Or.inl)
@@ -3372,7 +3512,13 @@ private theorem jumpSound {i : Nat} (ih : ∀ k, Sim D E n k)
     unfold Bank at *
     rw [manyCounts z ((len.trans len').trans rel.length_eq.symm),bindOwnedMany_reuses,q,← w]
     exact bank
-  obtain ⟨v,g,run,hv,bg,fg⟩ := ih k hc m' bn (ok''.bindMany fresh ps) ev
+  have saved := ok''.bindMany fresh ps
+  have ready : JOk D c.borrowed (pp.declEnv.bindMany j.args ps) pj rj
+      (if j.back then j::rest else rest) := by
+    split
+    · exact saved
+    · rw [JOk] at saved; exact saved.2
+  obtain ⟨v,g,run,hv,bg,fg⟩ := ih k hc m' bn ready ev
   refine ⟨_,_,run.step ?_,hv,bg,fg⟩
   intro k hk
   simp [evalRcExp,hr,ra,len,tc,Bind.bind,Except.bind,hk]
@@ -3524,23 +3670,8 @@ private theorem tailSound {i : Nat} (calls : Calls D E n)
 
 /-! ## Match selection and payload transfer
 
-For a PAP or an array the reference evaluator skips boxed alternatives, but the
-heap evaluator faults on the first boxed tag test. We therefore allow default
-arms with scalar tests only. Without a default, source success already implies
-that a matching scalar or constructor was found.
+A live non-constructor skips every boxed alternative in both machines.
 -/
-private theorem noMatch {w : PureVal} (hn : ∀ n, w ≠ .scalar n)
-    (hc : ∀ t xs, w ≠ .ctor t xs) (alts : List AnfAlt) :
-    findMatchingPureAlt w alts = none := by
-  induction alts with
-  | nil => rfl
-  | cons b bs ih =>
-    rcases b with ⟨_,sc,_,_⟩
-    cases w with
-    | ctor t xs => exact (hc t xs rfl).elim
-    | scalar n => exact (hn n rfl).elim
-    | _ => cases sc <;> exact ih
-
 private theorem selection {go : Next} {has : Bool} {alts bs : List AnfAlt} {w : PureVal}
     (ck : checkAlts go js c x has alts bs = true) (hr : ValRel h v w) :
     match findMatchingPureAlt w alts with
@@ -3560,7 +3691,7 @@ private theorem selection {go : Next} {has : Bool} {alts bs : List AnfAlt} {w : 
       rcases b with ⟨u,s,ys,d⟩
       rcases alt with ⟨t,sc,xs,p⟩
       simp only [checkAlts, Bool.and_eq_true,decide_eq_true_eq] at ck
-      obtain ⟨⟨⟨rfl,rfl,rfl,cond⟩,arm⟩,tail⟩ := ck
+      obtain ⟨⟨⟨rfl,rfl,rfl⟩,arm⟩,tail⟩ := ck
       specialize ih tail
       cases hr with
       | scalar j =>
@@ -3585,12 +3716,13 @@ private theorem selection {go : Next} {has : Bool} {alts bs : List AnfAlt} {w : 
             exact ⟨false,d,vs,rfl,arm,beq_iff_eq.mp (Bool.and_eq_true_iff.mp hit).2,hf,
               .inr ⟨a,n,tag,rfl,he⟩,fun _ => ⟨_,rfl⟩⟩
           · simp only [hit]; exact ih
-      | pap | array =>
+      | pap hn he _ | array hn he _ =>
         cases sc with
         | true => exact ih
         | false =>
-          rw [noMatch (by simp) (by simp)]
-          intro hh; have := cond hh; contradiction
+          simp only [findMatchingPureAlt,findMatchingRcAlt,he,
+            beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hn),Bool.false_eq_true,↓reduceIte]
+          exact ih
 
 private theorem Match.underLoans {xs : Vars} (m : Match h R pe s c e)
     (hn : ∀ x ∈ xs, x ∉ c.borrowed) (vs : List RcVal) :
@@ -3777,12 +3909,14 @@ private theorem jpSound {k i : Nat} {xs : Vars} {f d : AnfExp}
     (ih : Sim D E n k) (m : Match h R pe s c e) (bank : Bank h R T e)
     (ok : JOk D c.borrowed pe pj rj js) (hn : i ∉ js.map Join.id)
     (fresh : c.fresh js xs = true)
-    (ck : let l : Join := ⟨i,xs,capture c.owned js xs f⟩
-          checkAt D k (l :: js) (joinCtx c.borrowed l) f d = true ∧
+    (ck : let cap := capture c.owned js xs f
+          let l : Join := ⟨i,xs,cap,cap.isEmpty || jumpsTo i f⟩
+          checkAt D k (if l.back then l :: js else js) (joinCtx c.borrowed l) f d = true ∧
           checkAt D k (l :: js) c.clear p r = true)
     (ev : evalPureExp (n+1) D pe pj (.jp i xs f p) = some pv) :
     Result E rj (.jp i xs d r) h e R T pv := by
-  let j : Join := ⟨i,xs,capture c.owned js xs f⟩
+  let cap := capture c.owned js xs f
+  let j : Join := ⟨i,xs,cap,cap.isEmpty || jumpsTo i f⟩
   let pp : PureJp := ⟨i,xs,pe,f⟩
   let rr : RcJp := ⟨i,xs,d⟩
   simp only [Ctx.fresh,decide_eq_true_eq] at fresh

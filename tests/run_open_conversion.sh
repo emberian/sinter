@@ -27,12 +27,12 @@ def query(files, expected):
     data = b''.join(str(len(f)).encode() + b'\n' + f for f in frames)
     reply = subprocess.check_output([worker, 'decide-worker'], input=data, timeout=15)
     assert reply == b''.join(b'R2' + bytes([c]) + b'\n' for c in expected), (files, reply)
-query('first delta local mismatch delta', b'===?')
-query('first first', b'=?')
-query('first closed', b'=?')
+query('first delta local mismatch delta', b'===?=')
+query('first first delta', b'=!')
+query('first closed', b'=!')
 query('local other', b'=?')
 for name in ('loose', 'bad', 'missing', 'delta'):
-    query(name, b'?')
+    query(name, b'!')
 PY
 negative() {
     local engine=$1 log=$2

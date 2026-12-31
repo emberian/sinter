@@ -30,17 +30,19 @@ structure Key where
   labels : List Nat
   deriving DecidableEq, Hashable
 
-def normalize (owner : Nat) (b : CodeBuf) (labels : List Nat) : Option Key := do
+def normalizedRefs (owner : Nat) (b : CodeBuf) (labels : List Nat)
+    (target : Nat → Nat := id) : Option (List Patch) := do
   guard (b.obs.isEmpty && b.size > 0 && labels.all (· < b.size))
+  let labelCount := labels.length
   let mut stop := 0
-  let mut refs := #[]
+  let mut refs := Array.emptyWithCapacity b.fixups.size
   for f in b.fixups do
     guard (stop ≤ f.offset && f.offset + 4 ≤ b.size)
     stop := f.offset + 4
     let dst ← match f.target with
-      | .func i => pure (Ref.call i)
+      | .func i => pure (Ref.call (target i))
       | .block i j => do
-        guard (i == owner && j < labels.length)
+        guard (i == owner && j < labelCount)
         pure (.localBlock j)
     let k ← match f.kind with
       | .rel32 => pure Kind.rel32
@@ -52,7 +54,48 @@ def normalize (owner : Nat) (b : CodeBuf) (labels : List Nat) : Option Key := do
         guard (op &&& 0x03ffffff == 0)
         pure (.imm26 op)
     refs := refs.push (Patch.mk f.offset dst k)
-  return ⟨b.bytes.data.toList,refs.toList,labels⟩
+  return refs.toList
+
+/-- Each row names the earliest procedure with the same bytes, local
+layout, calling convention, observations and relocation sites. Callees
+are kept separately, in relocation order. Split a class whenever any
+callee lands in a different class, including across forward and cyclic
+edges. Never publish a partition that is still changing. -/
+def refineCalls (shapes : Array Nat) (calls : Array (List Nat)) : Array Nat := Id.run do
+  let mut owners := shapes
+  -- Bound the cost for long chains of nearly identical procedures.
+  -- Only mismatches need a new key or an entry in the split table.
+  for _ in [:8] do
+    let mut next := owners
+    let mut split : Std.HashMap (Nat × List Nat) Nat := {}
+    for i in [:owners.size] do
+      let rep := owners[i]!
+      if rep == i then continue
+      let target := fun j => owners[j]?.getD j
+      let ids := calls[i]!.map target
+      if ids == calls[rep]!.map target then continue
+      let key := (rep,ids)
+      if let some j := split[key]? then
+        next := next.set! i j
+      else
+        split := split.insert key i
+        next := next.set! i i
+    if split.isEmpty then return owners
+    owners := next
+  -- Conservative fallback. Only self references and already proven
+  -- aliases can change a key here. Forward targets retain their IDs.
+  let mut exact := Array.emptyWithCapacity shapes.size
+  let mut seen : Std.HashMap (Nat × List Nat) Nat := {}
+  for i in [:shapes.size] do
+    let ids := calls[i]!.map fun j => if i == j then 0 else 1 + exact[j]?.getD j
+    let key := (shapes[i]!,ids)
+    let rep := seen.getD key i
+    if rep == i then seen := seen.insert key i
+    exact := exact.push rep
+  return exact
+
+def normalize (owner : Nat) (b : CodeBuf) (labels : List Nat) : Option Key := do
+  return ⟨b.bytes.data.toList,← normalizedRefs owner b labels,labels⟩
 
 def Patch.place (pc owner : Nat) (f : Patch) : Fixup :=
   ⟨pc + f.offset,

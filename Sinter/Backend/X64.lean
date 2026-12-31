@@ -1216,8 +1216,44 @@ def heapEntry (arity : UInt8) : Encoding :=
   encPush r15 ++ encMov64rr r15 rdi ++ encLoad64Disp r11 rdi 0 ++ stack ++
     encCallRel32 done.length ++ done
 
-def heapTargets (m : SinterModule) (entries : Array Nat) :=
-  (entries.toList.zip m.funcs.toList).map (fun (pc,fn) => pc + (heapEntry fn.arity).length) |>.toArray
+-- Heap entry has a 16-byte fixed portion. Extra arguments contribute
+-- one load and push each, an optional alignment push, and stack cleanup.
+-- At fifteen extra words both displacements require the long form.
+@[inline] private def bridgeBytes (arity : UInt8) : UInt64 :=
+  if arity ≤ 5 then 16 else
+  let n := arity.toUInt64 - 5
+  let pad := n &&& 1
+  if n < 15 then 20 + pad + 6*n else 23 + pad + 9*n
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 1500000 in
+private theorem bridgeSizes : ∀ i : Fin 256,
+    (bridgeBytes i.val.toUInt8).toNat = (heapEntry i.val.toUInt8).length ∧
+    (bridgeBytes i.val.toUInt8).toNat < 2^63 := by
+  decide +kernel
+
+@[inline] private def heapTarget (pc : Nat) (arity : UInt8) : Nat :=
+  let len := bridgeBytes arity
+  if pc < 2^63 then (pc.toUInt64 + len).toNat else pc + len.toNat
+
+private theorem heapTarget_eq (pc : Nat) (arity : UInt8) :
+    heapTarget pc arity = pc + (heapEntry arity).length := by
+  have h := bridgeSizes ⟨arity.toNat,arity.toNat_lt⟩
+  change (bridgeBytes arity.toNat.toUInt8).toNat = (heapEntry arity.toNat.toUInt8).length ∧
+    (bridgeBytes arity.toNat.toUInt8).toNat < 2^63 at h
+  simp at h
+  rw [← h.1,heapTarget]
+  split
+  · rw [UInt64.toNat_add,Nat.toUInt64_eq,UInt64.toNat_ofNat']
+    omega
+  · rfl
+
+def heapTargets (m : SinterModule) (entries : Array Nat) := Id.run do
+  let count := min entries.size m.funcs.size
+  let mut targets := Array.emptyWithCapacity count
+  for i in [:count] do
+    targets := targets.push (heapTarget entries[i]! m.funcs[i]!.arity)
+  return targets
 
 def heapPrologue (fn : SinterFunc) (plan : AllocPlan) : Encoding :=
   heapEntry fn.arity ++ if (flow fn plan true).delayed.isSome then Encoding.nil else (frame fn plan true).1
@@ -1329,6 +1365,21 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
     | .fpSimd _ d .. =>
       if heap && info.atReg d == .fpLoaded then some Encoding.nil
       else normal (pc + setup.length) sl
+    | .wide .umulWide64 lo hi a b _ =>
+      -- MUL overwrites both RAX and RDX. There is no carry input.
+      let (pre,r) := gprInput plan b rcx
+      some (loadVRegInto plan a rax ++ pre ++
+        Encoding.three (rex true false false (r ≥ 8)) 0xF7 (modrm 3 4 r) ++
+        storeFromIntoVReg plan rax lo ++ storeFromIntoVReg plan rdx hi)
+    | .aluImm .mul64 d a n =>
+      if plan.locOf d == .erased then some Encoding.nil else
+      let (pre,r) := gprInput plan a rax
+      let (dst,wb) := gprOutput plan d
+      let imm := (Int32.ofBitVec n.toBitVec).toInt
+      let short := fitsDisp8 imm
+      let op := Encoding.three (rex true (dst ≥ 8) false (r ≥ 8))
+        (if short then 0x6B else 0x69) (modrm 3 dst r)
+      some (pre ++ op ++ (if short then Encoding.one n.toUInt8 else disp32Bytes imm) ++ wb)
     | .cmp cc is32 d a b =>
       match info.atReg d with
       | .omit => some Encoding.nil
@@ -1371,8 +1422,10 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
       | .copy => some (copyGpr plan plan a d)
       | .consumed | .omit | .flags .. => some Encoding.nil
       | _ => match op, n, plan.locOf a, plan.locOf d with
-        | .sub64, 1, .physGpr s, .physGpr dst =>
-          some (encLeaDisp (physGprOf dst) (physGprOf s) (-1))
+        | .sub64, k, .physGpr s, .physGpr dst =>
+          -- Negating INT32_MIN cannot be represented by a signed disp32.
+          if k == 0x80000000 || (s == dst && k != 1) then normal (pc + setup.length) sl
+          else some (encLeaDisp (physGprOf dst) (physGprOf s) (-(Int32.ofBitVec k.toBitVec).toInt))
         | _, _, _, _ => normal (pc + setup.length) sl
     | .alu .and64 d a b =>
       if info.atReg d == .flags .ne none then
@@ -1491,7 +1544,7 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
     -- to this entry alongside every other forward or backward target.
     if let some (i, bytes) := port then
       if i == fi then
-        targets := targets.push (if heap then entry + (heapEntry fn.arity).length else entry)
+        targets := targets.push (if heap then heapTarget entry fn.arity else entry)
         funcs := funcs.push ⟨p.plan, entry, #[], #[]⟩
         blocks := blocks.push #[]
         buf := bytes.write buf

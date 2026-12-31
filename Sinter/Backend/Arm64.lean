@@ -1380,6 +1380,19 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
       | .omit => some Encoding.nil
       | .result => some (encMovImm64 x0 n)
       | _ => normal (pc + setup.length) sl
+    | .wide .umulWide64 lo hi a b _ =>
+      let (lhs,x) := gprInput plan a x13
+      let (rhs,y) := gprInput plan b x14
+      let high := fun dst => Encoding.word ((0x9BC07C00 : UInt32) |||
+        (rField y <<< 16) ||| (rField x <<< 5) ||| rField dst)
+      if plan.locOf lo == .erased then
+        let (dst,wb) := gprOutput plan hi
+        some (lhs ++ rhs ++ high dst ++ wb)
+      else
+        -- A result can alias a dying input. Read both products before
+        -- writing either allocated destination.
+        some (lhs ++ rhs ++ Encoding.word (encMulReg true x0 x y) ++ high x15 ++
+          storeFromIntoVReg plan x0 lo ++ storeFromIntoVReg plan x15 hi)
     | .cmp cc is32 d a b =>
       match info.atReg d with
       | .zeroBranch .. | .omit => some Encoding.nil
@@ -1430,6 +1443,9 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
           | .add64 | .sub64 =>
             if n < 4096 then some (Encoding.word (encAddSubImm true (op == .sub64) dst src n))
             else normal (pc + setup.length) sl
+          | .mul64 =>
+            let imm := UInt64.ofBitVec (n.toBitVec.signExtend 64)
+            some (encMovImm64 x14 imm ++ Encoding.word (encMulReg true dst src x14))
           | .shl64 | .lshr64 =>
             -- UBFM aliases LSL and LSR. Mask the shift just as LSLV/LSRV do.
             let k := n &&& 63

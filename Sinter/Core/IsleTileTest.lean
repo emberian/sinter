@@ -264,7 +264,25 @@ private def observedFold (change : Bool) (policy : FoldPolicy) :
   return #[out.buf.size] ++ out.funcs ++ out.targets ++ out.blocks.flatten ++
     out.buf.obs.map (·.nativeOff.toNat)
 
--- Exercise the streaming implementation with the runtime hash table.
+-- Two callers precede their callees. Keeping the second leaf public
+-- must split both the leaf class and the corresponding caller class.
+private def forwardFold (policy : FoldPolicy) : Option (Array Nat × List UInt8) := do
+  let b : CodeBuf := ⟨(worker 2).bytes ++ (worker 3).bytes ++ leaf.bytes ++ leaf.bytes,
+    #[⟨1,.func 2,.rel32⟩,⟨7,.func 3,.rel32⟩],#[]⟩
+  let pcs := #[0,6,12,15]
+  let image : NativeImage Nat := ⟨b,pcs,pcs,pcs.map (fun i => #[i])⟩
+  let m : SinterModule := {funcs := Array.replicate 4 sampleValidFunc, entryFunc := 0}
+  let out ← image.foldIdenticalProcs m policy id (fun _ pc _ => pc)
+  let linked ← out.buf.resolve out.targets out.blocks
+  return (out.funcs,linked.bytes.data.toList)
+
+#guard
+  forwardFold {} == some (#[0,0,6,6],[0xe8,1,0,0,0,0xc3,0x31,0xc0,0xc3]) &&
+    (forwardFold {exports := [3]}).map Prod.fst == some #[0,6,12,15] &&
+    Layout.refineCalls #[0,0,2,2] #[[2],[3],[0],[1]] == #[0,0,2,2] &&
+    Layout.refineCalls #[0,0,2,2,4,5] #[[2],[3],[4],[5],[],[]] == #[0,1,2,3,4,5]
+
+-- Exercise the production implementation with the runtime hash table.
 #guard
   observedFold false {} = some #[3,0,0,0,0,0,0,0,0] ∧
   observedFold true {} = some #[6,0,3,0,3,0,3,0,3] ∧

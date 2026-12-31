@@ -2,6 +2,7 @@
 import Sinter.Assurance.Arm64Compare
 import Sinter.Assurance.Arm64Entry
 import Sinter.Assurance.Arm64Alu
+import Sinter.Assurance.Arm64Graph
 import Sinter.Assurance.Arm64Stack
 import Sinter.Assurance.Arm64Source
 import Sinter.Assurance.Arm64Branches
@@ -131,4 +132,50 @@ theorem recursive_call {s : ArmState} {b : Nat} {fs : List CallFrame} {x : UInt6
   · exact ⟨rfl,rfl,rfl,rfl,by omega,al,saved.link.trans lr,saved.table.trans table,
       inv.keep saved.older⟩
 
+namespace ArmGraph
+open Body
+
+theorem loadArgs (args : List (UInt64 × Nat)) (s : ArmState) :
+    let t := args.foldl (fun u (v,i) => write_gpr 64 (BitVec.ofNat 5 (i+1)) v.toBitVec u) s
+    t.program = s.program ∧ read_err t = read_err s := by
+  induction args generalizing s with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons a as ih =>
+    obtain ⟨v,i⟩ := a
+    rw [List.foldl_cons]
+    with_unfolding_all exact ih (write_gpr 64 (BitVec.ofNat 5 (i+1)) v.toBitVec s)
+
+/-- Reuse the public entry mapping and the actual selected witness row
+for every frameless path whose incoming locations match the ABI. -/
+theorem module_path {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64ModWitness}
+    {fn : SinterFunc} {p : AllocPlan} {G : Sites} {b : SinterBlock} {params : List VReg}
+    {args : List UInt64} {ar : Array ArenaView} {n : Nat} {t : ExecState}
+    (checked : checkNativeModuleArm64 m code w = true)
+    (atFn : m.funcs[m.entryFunc.toNat]? = some fn) (first : fn.blocks[0]? = some b)
+    (formals : fn.getArgs b.paramsOff b.paramsCnt = some params) (len : params.length = args.length)
+    (plan : p = w.funcs[m.entryFunc.toNat]!.alloc) (word : ∀ v, (p.locOf v).isSimd = false)
+    (spills : p.numSpills = 0) (frameless : Arm64.spills p = false)
+    (address : G.addr ⟨0,b.startOp⟩ = w.funcs[m.entryFunc.toNat]!.entryOff)
+    (incoming : ArmLive p (armModuleCallEntry m code w args ar)
+      (start m fn b params args ar).regs (G.live ⟨0,b.startOp⟩))
+    (path : Path m (Covered (armModuleCallEntry m code w args ar) fn p G) n
+      (start m fn b params args ar) t) :
+    (∀ fuel, evalModule (fuel+n) m args ar = runSteps fuel m t) ∧
+    let s := armModuleCallEntry m code w args ar
+    Arm64Reach s fun u => AtSite s fn p 0 G m.entryFunc t u ∧ u.program = Scalar.armImage code := by
+  let s := armModuleCallEntry m code w args ar
+  have init := loadArgs (args.take 7).zipIdx (set_program ArmState.default (Scalar.armImage code))
+  have image : s.program = Scalar.armImage code := by with_unfolding_all exact init.1
+  have ok : read_err s = .None := by with_unfolding_all exact init.2
+  have frame : ArmMoves.Frame p 0 s (G.addr ⟨0,b.startOp⟩) s := by
+    rw [address]
+    refine ⟨ok,(armModuleCallEntry_registers ..).1,rfl,?_,?_,rfl,fun _ _ => rfl⟩
+    · with_unfolding_all rfl
+    · intro h; rw [frameless] at h; contradiction
+  exact ⟨Path.entry atFn first formals len path,
+    path_checked checked image atFn plan word
+      (fun i hi => by rw [spills] at hi; exact (Nat.not_lt_zero i.toNat hi).elim)
+      (by decide) path ⟨rfl,start_size ..,frame,incoming⟩⟩
+
+end ArmGraph
 end Sinter.Assurance

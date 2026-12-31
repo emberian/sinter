@@ -25,10 +25,25 @@ def lookup (xs : List Bool) := spin xs[0]!
 example : lookup [true] = true := rfl
 example : lookup [false] = false := rfl
 
--- #tooth. The worker must die with no answer. The logical default is false.
+-- #tooth. Decline both queries and keep the table for the next lookup.
 example : lookup [] = false := rfl
 example : spin (panicCore "reached") = false := rfl
 example : lookup [true] = true := rfl
+
+-- #tooth. Compare a shared UTF-8 prefix, an embedded zero and a computed string.
+example : spin (decide ("λ\x00界" = "λ\x00世")) = false := rfl
+example : spin (decide ("λ\x00界" = String.ofList ['λ', '\x00', '界'])) = true := rfl
+
+-- #tooth. The shift count wraps modulo 64. Compare the resulting word
+-- through a projection, including truncation in both word sizes.
+example : spin (Nat.beq (((UInt64.ofNat (2^64 + 3)) <<< 127) >>> 127).toNat 1 &&
+    decide (UInt16.ofNat 65539 = 3)) = true := rfl
+
+-- #tooth. Keep the actual BEq dictionary, its argument order and the
+-- short circuit at the first match. The default equality would fail.
+def directed : BEq Nat := ⟨fun x y => Nat.ble (x+1) y⟩
+example : spin (@List.elem Nat directed 3 [4,5,panicCore "unreachable"]) = true := rfl
+example : spin ((([3,1,2] : List UInt16).filter (· != 1)).getLast? == some 3) = false := rfl
 
 -- #tooth. The Subtype is opaque. Both allowed widths give the same bit.
 example : spin (Nat.beq (Nat.mul System.Platform.numBits 0) 0) = true := rfl

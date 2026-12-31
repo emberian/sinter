@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.AlgebraicAnalysis
+import Sinter.Core.NatScalar
 import Sinter.Perceus.TmcAndLayout
 
 /-! Select a representation at a recursive join, after ownership
@@ -679,12 +680,25 @@ def boundedFuse : PrefixLowering := fun e => do
     sealAllocatedBlock (.br id 0 0 s.liveTok)
     startAllocatedBlock id [] rs tok off count
     emitObs
-  Scalar.fuse e
+  -- Seed the literal pool before the first split, so pooled registers
+  -- dominate both continuations even for a comparison at function entry.
+  let (e,cond) ← Scalar.fuse e
+  if cond.isSome then return (e,cond)
+  let rest ← match ← NatScalar.digits? e with
+    | some tail => pure (some tail)
+    | none => NatScalar.residue? e
+  let tail := rest.getD e
+  if let some split ← NatScalar.countdown? tail then return split
+  if let some split ← NatScalar.comparison? tail then return split
+  if rest.isSome then return ← Scalar.fuse tail
+  return (tail,none)
 
-def lowerWithOrigins (a : CallTable) (c : LowerContext) (d : AnfFunDecl) :
+def lowerForHeap (profileHeap : Bool) (a : CallTable) (c : LowerContext) (d : AnfFunDecl) :
     LoopOrigins × SinterFunc × ClosedTable :=
   lowerOneWithOrigins boundedFuse Tmc.eligible a c
-    (if c.runtimeSize > ByteOp.prepare.toNat then prepare c.self d else d) lowerJoin
+    (if c.runtimeSize > ByteOp.prepare.toNat then prepare c.self d else d) lowerJoin profileHeap
+
+def lowerWithOrigins := lowerForHeap false
 
 def lower (a : CallTable) (c : LowerContext) (d : AnfFunDecl) : SinterFunc × ClosedTable :=
   (lowerWithOrigins a c d).2

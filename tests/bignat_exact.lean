@@ -16,6 +16,23 @@ def exactArithmetic (x y : Nat) : Nat × Nat :=
 def exactFused (x y m : Nat) : Nat × Nat :=
   (Nat.mod (Nat.mul x y) m, Nat.mod (Nat.add x y) m)
 
+/-- The sum of two immediates may itself require promotion. Exercise
+    moduli on both sides of the signed immediate limit. -/
+def exactLiteral (x y : Nat) : Nat × Nat :=
+  (Nat.mod (Nat.add x y) 17, Nat.mod (Nat.add x y) 4611686018427387903)
+
+def exactDigits (x : Nat) : Nat × Nat :=
+  (Nat.div x 64, Nat.mod (Nat.div x 4) 16)
+
+def exactPred (x : Nat) : Nat :=
+  if Nat.blt 0 x then Nat.sub x 1 else 42
+
+def exactPredReuse (x : Nat) : Nat × Nat :=
+  if Nat.beq x 0 then (0, 42) else (Nat.sub x 1, x)
+
+def exactResidue (x : Nat) : Nat :=
+  if Nat.beq (Nat.mod x 128) 3 then 41 else 42
+
 def exactBits (x i : Nat) : Nat × Nat :=
   (if Nat.testBit x i then Nat.land x (Nat.shiftLeft 1 i) else 0,
    Nat.lor x (Nat.shiftLeft 1 i))

@@ -125,7 +125,7 @@ def Sound (m : AnfModule) (args : List PureVal) (p : PureVal) :=
   ∃ v h, Eventually (fun k => evalRcModule k (perceusCompileModule m) args = .ok (v,h)) ∧
     ValRel h v p ∧ Exact h v ∧ RcHeapSimulates [(0,p)] {owned := [(0,v)]} [0] [] h
 
-private theorem finish {m : AnfModule} {args : List PureVal} {p : PureVal} {fuel : Nat}
+theorem finish {m : AnfModule} {args : List PureVal} {p : PureVal} {fuel : Nat}
     (compiled : checkPerceusModule m (perceusCompileModule m) = true)
     (run : evalPureModule fuel m args = some p) : Sound m args p := by
   obtain ⟨v,h,n,ev,r,b⟩ := checkPerceusModule_balanced compiled run
@@ -527,7 +527,7 @@ private theorem Route.linear {os bs : Vars} {p : AnfExp}
       exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr
         ⟨Bool.and_eq_true_iff.mpr ⟨by simp,look⟩,hl⟩,hr⟩
 
-private theorem ownerFilter (params : Params) :
+theorem ownerFilter (params : Params) :
     (params.filterMap fun (v,m) => match m with
       | .owned => some v | .borrowed => none) = (formal params).owned ∧
     (formal params).owned.Sublist (params.map Prod.fst) := by
@@ -539,7 +539,7 @@ private theorem ownerFilter (params : Params) :
     · exact ⟨congrArg (i :: ·) ih.1,.cons_cons _ ih.2⟩
     · exact ⟨ih.1,.cons _ ih.2⟩
 
-private theorem formalPlain (ps : Params) :
+theorem formalPlain (ps : Params) :
     formal ps = {owned := (formal ps).owned,borrowed := (formal ps).borrowed} := by
   have hr := formalReuse ps
   have hl := formalLoans ps
@@ -567,6 +567,11 @@ private theorem declarations (xs : Decls) (ok : ∀ d ∈ xs, Supported ds d) :
       have uniq := sub.nodup nd
       rw [← eq] at b uniq ⊢
       exact b.linear uniq ds _ _ _ (Nat.le_max_right _ _) _ (Nat.le_refl _)
+
+theorem Supported.check {d : AnfFunDecl} (src : Supported ds d) :
+    checkDecl ds d (perceusCompileDecl ds d) = true := by
+  have one := declarations [d] (ds := ds) (by simpa using src)
+  simpa [checkDecls] using one
 
 /-- Calls can be recursive. No condition mentions an RC expression,
 validation outcome, target evaluation, or the success of a recursive call. -/
@@ -738,26 +743,45 @@ theorem compile_budget (ds : DeclLookup) (d : AnfFunDecl) (erase : Bool) (n k : 
     exact (elab_stable erase ds _ extra).1 e (Nat.le_max_right _ _) js facts os fresh info
   simp only [compileDeclWith,stable]
 
-/-- A boxed arm may hide a different live parameter in the raw
-untyped syntax. The RC evaluator keeps that hidden root. -/
+/-- A boxed arm hides a different live parameter in the raw syntax. -/
 def shadow : AnfModule :=
   ⟨[{name := "shadow", params := [(0,.owned),(1,.owned)]
      body := .cases 0 [.mk 1 false [1] (.ret (.var 1))] none}],0⟩
 
-/-- #tooth. Successful pure evaluation of arbitrary ANF does not imply
-balanced ownership. No RC annotation occurs in this source. -/
+/-- The old output, with no release between case selection and reset. -/
+def shadowBefore : AnfModule :=
+  ⟨[{name := "shadow", params := [(0,.owned),(1,.owned)]
+     body := .cases 0 [.mk 1 false [1] (.reset 2 0 1 [1] (.dropReuse 2 (.ret (.var 1))))] none}],0⟩
+
+set_option maxRecDepth 8192 in
+/-- #tooth. The original arm returned the right scalar but orphaned a
+box. The current elaborator releases the hidden root before resetting. -/
 theorem tooth_shadow :
     let args := [PureVal.ctor 1 [.scalar 42],.ctor 2 []]
-    evalPureModule 4 shadow args = some (.scalar 42) ∧ ¬ Sound shadow args (.scalar 42) := by
-  refine ⟨rfl,?_⟩
-  rintro ⟨v,h,⟨n,run⟩,_,out,_⟩
-  have got := run (n+5) (by omega)
-  have expected : evalRcModule (n+5) (perceusCompileModule shadow)
-      [.ctor 1 [.scalar 42],.ctor 2 []] =
-      .ok (.scalar 42,{cells := #[.live 1 (.ctor 2 []),.free],freshAllocs := 2,freeCount := 1}) := rfl
-  cases got.symm.trans expected
-  have leak : (1 : Nat) = 0 := out.counts 0
-  contradiction
+    let leaked : RcHeap := {cells := #[.live 1 (.ctor 2 []),.free],freshAllocs := 2,freeCount := 1}
+    evalPureModule 4 shadow args = some (.scalar 42) ∧
+    (∀ n, evalRcModule (n+4) shadowBefore args = .ok (.scalar 42,leaked)) ∧
+    ¬ Exact leaked (.scalar 42) ∧ Sound shadow args (.scalar 42) := by
+  refine ⟨rfl,fun _ => rfl,fun out => ?_,?_⟩
+  · have leak : (1 : Nat) = 0 := out.counts 0
+    contradiction
+  let g : RcHeap := {cells := #[.free,.free],freshAllocs := 2,freeCount := 2}
+  have free (i : Nat) : g.getCell i = .free := by
+    rcases i with _|_|i
+    · rfl
+    · rfl
+    · exact getCell_out_of_bounds g (by change ¬ i+2 < 2; omega)
+  have bank : Balanced g (ref (.scalar 42)) (tickets []) := by
+    refine ⟨fun i => ?_,fun i _ _ h => ?_,fun i j => ?_,fun _ _ i _ _ h => ?_⟩
+    · rw [free]; rfl
+    · rw [free] at h; contradiction
+    · rw [free]; rfl
+    · rw [free] at h; contradiction
+  refine ⟨_,g,⟨5,?_⟩,.scalar 42,bank.exact,.result (.scalar _) bank⟩
+  intro k hk
+  obtain ⟨n,rfl⟩ := Nat.exists_eq_add_of_le hk
+  rw [Nat.add_comm]
+  rfl
 
 /-! ## Recursive trees and higher-order callers -/
 

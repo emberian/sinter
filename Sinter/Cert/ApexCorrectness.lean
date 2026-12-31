@@ -38,7 +38,7 @@ open Sinter.Ir Sinter.Backend Sinter.Frontend Sinter.Perceus Sinter.Object
 open Sinter.Vat Sinter.Ui
 open CertifiedDualIsaArtifact
 
-private theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
+theorem frontendStages (env : KEnv) (entry : KName) (opt rc : AnfModule)
     (he : compileKernelToAnf env entry = .ok (opt, rc)) :
     ∃ rules p, verifyAllCsimps env = .ok rules ∧ eraseCone env entry rules = .ok p ∧
       opt = (Frontend.Specialize.compileAnf (erasedAnf p)).1 ∧

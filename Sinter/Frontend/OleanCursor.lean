@@ -841,39 +841,41 @@ namespace Cursor
 private structure Selected where
   cache : Cache := emptyCache
   splitCache : SplitCache := {}
-  decls : List (Nat × Constant) := []
+  -- An audit can replace a previously decoded signature by slot ID.
+  decls : Std.HashMap Nat Constant := {}
 
 private def demand (f : File) (p : UInt64) (s : Selected) (id : Nat) (proofBody : Bool) :
     Result (Constant × List ConePrune.Plan × Selected) := do
   -- Drop the old structure before entering the decoder. Retaining it
   -- for a record update would keep a second reference to every memo.
   let ⟨cache, splitCache, decls⟩ := s
-  let decls := if proofBody then decls.filter (·.1 != id) else decls
   if f.v.more.isEmpty then
     let (dc,m) ← if proofBody then (decodeConstantInfo f.v.pub f.v.fuel p).run cache
       else pullCursorConstant f.v.pub f.v.fuel p cache
     let (refs,m) := takeRefs m
-    return (dc,refs,⟨m,splitCache,(id,dc)::decls⟩)
+    return (dc,refs,⟨m,splitCache,decls.insert id dc⟩)
   let (dc,m) ← (decodeSplitInfo f.v f.v.fuel p proofBody).run splitCache
-  return (dc,m.refs,⟨cache,{m with refs := []},(id,dc)::decls⟩)
+  return (dc,m.refs,⟨cache,{m with refs := []},decls.insert id dc⟩)
 
 private structure Work where
   seen : Std.HashMap KName Unit := {}
-  todo : List KName := []
+  -- Promotion pushes a new request. Skip the stale signature request
+  -- when popped, without rescanning the pending stack at each promotion.
+  todo : List (KName × Bool) := []
   proofs : Std.HashMap KName Unit := {}
   walk : ConePrune.Walk := {}
   audit : ConePrune.Walk := {}
 
 private def enqueue (q : Work) (names : List KName) : Work :=
   names.foldl (init := q) fun q n =>
-    if q.seen.contains n then q else {q with seen := q.seen.insert n (), todo := n::q.todo}
+    if q.seen.contains n then q else {q with seen := q.seen.insert n (), todo := (n,false)::q.todo}
 
 /-- A name may already have been visited for its type. Upgrade that one
 row when an applicable rewrite, possibly in a sibling file, requests it. -/
 private def promote (q : Work) (names : List KName) : Work :=
   names.foldl (init := q) fun q n =>
     if q.proofs.contains n then q else
-      { q with proofs := q.proofs.insert n (), todo := n :: q.todo.filter (· != n) }
+      { q with proofs := q.proofs.insert n (), todo := (n,true) :: q.todo }
 
 -- Prevent the optimizer from sinking the removal past the decoder call.
 @[noinline] private def detach (a : Array Selected) (i : Nat) : Option (Selected × Array Selected) := do
@@ -898,13 +900,15 @@ structure Observer (m : Type → Type) [Monad m] where
     let mut q := q
     let mut selected := selected
     let mut found := false
-    for n in q.todo do
+    for (n,audit) in q.todo do
       q := {q with todo := q.todo.tail}
+      if !audit && q.proofs.contains n then continue
       let ids ← liftExcept (forest.lookup n)
       let extra := forest.edges.getD n []
       if ids.isEmpty && extra.isEmpty then continue
       q := enqueue q extra
       if compileRules then q := promote q (forest.witnesses.getD n [])
+      let unique := ids.length == 1
       for id in ids do
         let some row := forest.constDir.atId id | throwThe OleanDecodeError (.invalidArray id.toNat)
         let i := row.fileIdx.toNat
@@ -914,13 +918,13 @@ structure Observer (m : Type → Type) [Monad m] where
         let auditBody := q.proofs.contains n
         observer.beforeRead
         let (dc,plans,s) ← liftExcept (demand f p s id.toNat auditBody)
-        observer.afterRead row (ids.length == 1) auditBody dc plans
+        observer.afterRead row unique auditBody dc plans
         let name := DecodedConstant.name dc
         if name != n then throwThe OleanDecodeError (.wrongConstantName n name)
         let mayLoad := fun n => match forest.lookup n with
           | .ok [] => false
           | _ => true
-        let (refs,w) := dc.references plans i (ids.length == 1) mayLoad q.walk f.externs (!extra.isEmpty)
+        let (refs,w) := dc.references plans i unique mayLoad q.walk f.externs (!extra.isEmpty)
         q := enqueue {q with walk := w} refs
         if q.proofs.contains n then
           let (deps,audit) := dc.auditRefs plans i q.audit
@@ -950,8 +954,8 @@ proof of a reachable rewrite and passes it to the ordinary rule verifier. -/
   let mut count := 0
   let mut mods : List DecodedOleanModule := []
   for f in forest.files, s in selected do
-    count := count + s.decls.length
-    let ds := (s.decls.mergeSort fun a b => a.1 ≤ b.1).map Prod.snd
+    count := count + s.decls.size
+    let ds := (s.decls.toList.mergeSort fun a b => a.1 ≤ b.1).map Prod.snd
     let m := finishModule f.v.pub f.isModule f.names.count ds f.externs []
       (f.overrides.filter fun e => q.seen.contains e.1)
     let tags := f.directives.filter fun t => q.seen.contains t.head

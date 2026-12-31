@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.X64Cycle
+import Sinter.Assurance.X64CycleCheck
 import Sinter.Assurance.X64Saves
 import Sinter.Assurance.X64WordSlots
-import Sinter.Assurance.X64Body
+import Sinter.Assurance.X64Control
 import Sinter.Assurance.X64FrameRead
 import Sinter.Assurance.X64Spill
 import Sinter.Assurance.X64Entry
@@ -114,4 +115,47 @@ theorem recursive_witness (o : Oracle) :
   exact ⟨by decide +kernel,ev,image,w,ok,X64.emitModuleX64_sound ok,
     emitModuleX64_multifunc_simulates_zellic ok o (by decide) ev⟩
 
+namespace Body
+open X64Stack
+
+def rootContext (code : ByteArray) (abi : FrameSpec) (protectedWords : List Addr) : Context :=
+  ⟨code,abi,[0x100],BitVec.ofNat 64 (CallImage.table code),none,protectedWords⟩
+
+/-- A frameless procedure whose incoming arguments are already in the
+allocated locations. The return word, descriptor register and code
+mapping come from the public module entry itself. -/
+theorem module_path {m : SinterModule} {fn : SinterFunc} {code : ByteArray} {w : X64.X64ModWitness}
+    {p : AllocPlan} {G : Sites} {args : List UInt64} {ar : Array ArenaView}
+    {b : SinterBlock} {params : List VReg} {n : Nat} {t : ExecState}
+    {abi : FrameSpec} {protectedWords : List Addr}
+    (checked : checkNativeModuleX64 m code w = true)
+    (atFn : m.funcs[m.entryFunc.toNat]? = some fn) (first : fn.blocks[0]? = some b)
+    (formals : fn.getArgs b.paramsOff b.paramsCnt = some params) (len : params.length = args.length)
+    (plan : p = w.funcs[m.entryFunc.toNat]!.alloc) (spills : p.numSpills = 0)
+    (address : G.addr ⟨0,b.startOp⟩ =
+      BitVec.ofNat 64 (0x20000 + w.funcs[m.entryFunc.toNat]!.entryOff))
+    (incoming : X64Live p (x64ModuleCallEntry m code w args ar)
+      (start m fn b params args ar).regs (G.live ⟨0,b.startOp⟩))
+    (path : Path m (Covered (rootContext code abi protectedWords) fn p G) n
+      (start m fn b params args ar) t) (o : Oracle) :
+    (∀ fuel, evalModule (fuel+n) m args ar = runSteps fuel m t) ∧
+    ∃ steps s k, runX64Steps prof o steps (x64ModuleCallEntry m code w args ar) 0 = some (s,k) ∧
+      s.cpu.rip = G.addr (point t) ∧ s.cpu.gpr.rsp = 0x11ff8 ∧
+      Inv (rootContext code abi protectedWords) p (G.live (point t)) t s ∧
+      ∀ a ∈ protectedWords, word s.proc.mm.mem a =
+        word (x64ModuleCallEntry m code w args ar).proc.mm.mem a := by
+  let s := x64ModuleCallEntry m code w args ar
+  have init := X64MachineInv.entry m code w args ar
+  have no (i : UInt16) (h : i < p.numSpills) : False := by rw [spills] at h; exact Nat.not_lt_zero i.toNat h
+  have frame : Frame p.numSpills s :=
+    ⟨init.world.tf,init.world.ac,init.world.priv,fun i hi => (no i hi).elim,
+     fun i hi => (no i hi).elim,fun i hi => (no i hi).elim⟩
+  have h : AtSite (rootContext code abi protectedWords) fn p G m.entryFunc
+      (start m fn b params args ar) (s,0) :=
+    ⟨rfl,start_size ..,init.rip.trans address.symm,init.world,frame,incoming,.root,init.stack,
+      rfl,by intros; contradiction,fun i hi => (no i hi).elim⟩
+  obtain ⟨⟨u,k⟩,⟨⟨steps,run⟩,sp,_,words⟩,out⟩ := path_checked checked atFn plan path h o
+  exact ⟨Path.entry atFn first formals len path,steps,u,k,run,out.rip,sp,out.inv,words⟩
+
+end Body
 end Sinter.Assurance

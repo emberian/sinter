@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Linux x86-64 release relink. Run from Sinter after building sinterc and
+# libsinter_meta_jit. LEAN_SRC points to the matching Lean fork.
+# Register the resulting directory with elan toolchain link sinter <dir>.
+# Retain the stock release. Its headers, libraries and oleans are shared.
+set -euo pipefail
+[[ $(uname -sm) == "Linux x86_64" ]] || exit 2
+: "${LEAN_SRC:?set LEAN_SRC to the Lean v4.37.1 source root}"
+: "${LIBCXX_HEADERS:?set LIBCXX_HEADERS to the libc++ include/c++/v1 directory}"
+: "${1:?pass a new toolchain directory}"
+stock=$(lean --print-prefix)
+revision=$("$stock/bin/lean" --githash)
+[[ $revision == 6be762c4573d467cf3159beda61a8e74cc269a36 ]]
+src=$(realpath "$LEAN_SRC")
+hooks=$(realpath "${SINTER_HOOK_SRC:-$src}")
+test -r "$hooks/src/kernel/sinter_bool.h"
+grep -q sinter::before_region_free "$hooks/src/library/module.cpp"
+grep -q lean_register_sinter_meta_v2 "$hooks/src/library/ir_interpreter.cpp"
+providers=$(realpath .lake/build)
+test -x "$providers/bin/sinterc"
+test -r "$providers/lib/libsinter_meta_jit.so"
+mkdir -p "$(dirname "$1")"
+mkdir "$1"
+root=$(realpath "$1")
+mkdir "$root/bin" "$root/obj"
+mkdir -p "$root/providers/bin"
+cp "$providers/bin/sinterc" "$root/providers/bin/"
+# Give the executable a private lib/lean without writing through a symlink
+# into the release. Install the matching plugin next to the release libraries.
+mkdir -p "$root/lib/lean"
+for item in "$stock"/lib/* "$stock"/lib/lean/*; do
+    path=${item#"$stock/"}
+    case $path in
+        lib/lean|lib/lean/libsinter_meta_jit.so|lib/lean/libLake.a|lib/lean/libLake_shared.so) continue ;;
+    esac
+    ln -s "$item" "$root/$path"
+done
+cp "$providers/lib/libsinter_meta_jit.so" "$root/lib/lean/"
+for item in include src share; do
+    if [[ -d $stock/$item ]]; then ln -s "$stock/$item" "$root/$item"; fi
+done
+for item in "$stock"/bin/*; do
+    case ${item##*/} in
+        lean|leanchecker|lake) ;;
+        *) ln -s "$item" "$root/bin/" ;;
+    esac
+done
+# Replace just the executable facet in a private copy of the release archive.
+# Rebuild the shared library as well, since LakeMain loads it at startup.
+lib="$root/lib/lean"
+obj="$root/obj"
+"$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/Executable.c" "$hooks/src/lake/Lake/Build/Executable.lean"
+"$stock/bin/lean" -R "$src/src/lake" -c "$obj/LakeMain.c" "$src/src/lake/LakeMain.lean"
+"$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Executable.c" -o "$obj/Executable.c.o.export"
+"$stock/bin/leanc" -O3 -DNDEBUG -c "$obj/LakeMain.c" -o "$obj/LakeMain.o"
+cp "$stock/lib/lean/libLake.a" "$lib/"
+"$stock/bin/llvm-ar" rs "$lib/libLake.a" "$obj/Executable.c.o.export"
+shared=(-lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared)
+"$stock/bin/leanc" -shared -o "$lib/libLake_shared.so" \
+    -Wl,--whole-archive "$lib/libLake.a" -Wl,--no-whole-archive "$stock/lib/lean/libLeanExport.a" \
+    -Wl,-z,defs -Wl,-soname=libLake_shared.so -Wl,-rpath,'$ORIGIN/..:$ORIGIN' "${shared[@]}"
+"$stock/bin/leanc" -o "$root/bin/lake" "$obj/LakeMain.o" "$lib/libLake_shared.so" \
+    "${shared[@]}" -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN/../lib/lean'
+
+# Index immutable release paths once. Project oleans stay outside this catalog.
+find "$stock"/lib/lean/{Init,Std,Lean,Lake}{,.olean} -name '*.olean' | LC_ALL=C sort > "$lib/sinter-oleans.txt"
+echo 'def main : IO Unit := IO.println "sinter"' > "$obj/Smoke.lean"
+"$stock/bin/lean" -R "$obj" -o "$obj/Smoke.olean" "$obj/Smoke.lean"
+"$root/providers/bin/sinterc" compile-olean --lib-list "$lib/sinter-oleans.txt" "$obj/Smoke.olean" \
+    --catalog "$lib/sinter-catalog.bin" --allow-partial --jobs "${LEAN_NUM_THREADS:-4}" --exe -o "$obj/smoke"
+test "$("$obj/smoke")" = sinter
+
+printf '#define LEAN_GITHASH "%s"\n' "$revision" > "$root/obj/githash.h"
+cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
+     -isystem "$LIBCXX_HEADERS" -I"$stock/include" -I"$hooks/src" -I"$src/src"
+     -I"$root/obj" -ffunction-sections -fdata-sections)
+"${cxx[@]}" -c "$src/src/shell/lean.cpp" -o "$root/obj/main.o"
+"${cxx[@]}" -c "$src/src/util/shell.cpp" -o "$root/obj/shell.o"
+"${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
+# Match the Linux release's .olean flags, version check and mapping policy.
+"${cxx[@]}" -DLEAN_USE_GMP -DLEAN_CHECK_OLEAN_VERSION -DLEAN_MMAP \
+    -c "$hooks/src/library/module.cpp" -o "$root/obj/module.o"
+"${cxx[@]}" -c "$hooks/src/library/ir_interpreter.cpp" -o "$root/obj/interpreter.o"
+# Lean's release sysroot predates glibc's C23 symbol. The checker reads
+# decimal configuration values, so base-2 prefix handling is immaterial.
+objcopy --redefine-sym __isoc23_strtoull=strtoull "$root/obj/checker.o"
+link_lean_tool() {
+    "$stock/bin/leanc" --sysroot=/ "$@" "$root/obj/checker.o" "$root/obj/interpreter.o" "$root/obj/module.o" \
+        -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
+}
+link_lean_tool -o "$root/bin/lean4-sinter" "$root/obj/main.o" "$root/obj/shell.o"
+# The release leanchecker loads the stock kernel from libleanshared.so.
+# Compile its own main and provide the worker path before kernel initialization.
+"$stock/bin/lean" -R "$src/src" -c "$root/obj/LeanChecker.c" "$src/src/LeanChecker.lean"
+cat > "$root/obj/worker_path.cpp" <<'EOF'
+#include <cstdlib>
+__attribute__((constructor)) static void set_worker_path(void) {
+    setenv("LEAN_SINTER_WORKER", DEFAULT_SINTER_WORKER, 0);
+    // Full import replay includes many inexpensive Init reductions. Avoid
+    // compiling these before reaching the target's larger computations.
+    setenv("LEAN_SINTER_FUEL", "65536", 0);
+}
+EOF
+"$stock/bin/leanc" --sysroot=/ -O3 -c "$root/obj/LeanChecker.c" -o "$root/obj/LeanChecker.o"
+"${cxx[@]}" "-DDEFAULT_SINTER_WORKER=\"$root/providers/bin/sinterc\"" \
+    -c "$root/obj/worker_path.cpp" -o "$root/obj/worker_path.o"
+link_lean_tool -o "$root/bin/leanchecker" "$root/obj/LeanChecker.o" "$root/obj/worker_path.o"
+cat > "$root/bin/lean" <<'EOF'
+#!/bin/sh
+set -eu
+bin=${0%/*}
+: "${LEAN_SINTER_WORKER:=$bin/../providers/bin/sinterc}"
+: "${LEAN_SINTER_TRUST_WORKER:=1}"
+export LEAN_SINTER_WORKER LEAN_SINTER_TRUST_WORKER
+exec "$bin/lean4-sinter" "$@"
+EOF
+chmod +x "$root/bin/lean"
+test "$("$root/bin/lean" --githash)" = "$revision"
+test "$("$root/bin/lean" --print-prefix)" = "$root"
+"$root/bin/lean" --version
+"$root/bin/lake" --version
+"$root/bin/leanchecker" --verbose --fresh Init.Prelude
+printf 'elan toolchain link sinter %q\nlake +sinter build\n' "$root"

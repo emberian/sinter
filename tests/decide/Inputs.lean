@@ -8,6 +8,14 @@ def liarImpl : Bool := true
 def throughLiar : Bool := Bool.not liar
 @[extern "sinter_untrusted"] def external : Bool := true
 def usesExternal : Bool := external
+@[extern "sinter_opaque"] opaque externalOpaque : Bool
+def usesExternalOpaque : Bool := externalOpaque
+theorem witness : True := True.intro
+def keep (_ : True) (b : Bool) : Bool := b
+def throughProof : Bool := keep witness false
+def dependent : Bool :=
+  @dite Bool True (Decidable.isTrue witness) (fun _ => true) (fun _ => false)
+def throughLet : Bool := let _h : True := witness; true
 axiom uncertain : Bool
 noncomputable def usesAxiom : Bool := uncertain
 opaque sealed : Bool := true
@@ -19,6 +27,11 @@ end Reflection
 
 -- Raw kernel literals leave the arithmetic visible in a minimal export.
 namespace Reflection
+def power : Bool :=
+  Nat.beq (Nat.pow (nat_lit 2) (nat_lit 3)) (nat_lit 8)
+def absolute : Bool :=
+  Nat.beq (Int.natAbs (Int.negSucc (nat_lit 2))) (nat_lit 3)
+
 def carry : Bool :=
   Nat.beq (Nat.add (nat_lit 9223372036854775808) (nat_lit 9223372036854775808))
     (nat_lit 18446744073709551616)

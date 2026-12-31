@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Assurance.RcPath
 import Sinter.Object.DarwinPort
 import Sinter.Cert.ApexCorrectness
 import Sinter.Cert.HeapInjection
@@ -58,6 +59,10 @@ inductive Arguments (ds : List AnfFunDecl) : List BoundaryValue → List PureVal
       Arguments ds (x :: xs) (v :: vs)
 end
 
+/-- The scalar signed runtime operation accepts both endpoints of the
+negative half and excludes the positive power of two. -/
+def Erasure.Fits (i : Int) := -(2^61) ≤ i ∧ i < 2^61
+
 /-- Additional mathematical reduction rules for kernel bodies over large
 values. Variables range over arbitrary data, including functional values.
 The separate CIC rule below handles general higher-order applications. -/
@@ -76,6 +81,7 @@ inductive MathEval (env : KEnv) : List BoundaryValue → KExpr → BoundaryValue
   | mul {ρ l r a b} : MathEval env ρ l (.nat a) → MathEval env ρ r (.nat b) →
       MathEval env ρ (.app (.app (.const (.mkStr2 "Nat" "mul") []) l) r) (.nat (a*b))
   | signed {ρ l r a b} : MathEval env ρ l (.int a) → MathEval env ρ r (.int b) →
+      Erasure.Fits a → Erasure.Fits b → Erasure.Fits (a+b) →
       MathEval env ρ (.app (.app (.const (.mkStr2 "Int" "add") []) l) r) (.int (a+b))
 
 inductive Invoke (env : KEnv) : List BoundaryValue → KExpr → List BoundaryValue → BoundaryValue → Prop where
@@ -88,9 +94,32 @@ structure Event where
   args : List BoundaryValue
   reply : BoundaryValue
 
-/-- Skip proof/type arguments according to the source telescope. -/
-def runtimeArgs (mask : Mask) (xs : List CicVal) :=
-  (mask.zip xs).filterMap fun (erased,v) => if erased then none else some (BoundaryValue.core v)
+/-- The mask and values are in binder order. Only the call boundary drops
+zero-quantity slots. Source evaluation still sees the entire telescope. -/
+def liveArgs {α : Type} (wrap : α → BoundaryValue) (mask : Mask) (xs : List α) :=
+  (mask.zip xs).filterMap fun (erased,v) => if erased then none else some (wrap v)
+
+def runtimeArgs := liveArgs BoundaryValue.core
+
+/-- Use exactly the lambda classifier and context extension of readExpr.
+The extended evaluator also accepts bodies outside the decoder's language,
+including string literals, so inspecting binders must not decode the body. -/
+def invokeMask (env : KEnv) (ctx : List Binder) : KExpr → Mask
+  | .lam _ ty body =>
+    let x := binder env ctx ty
+    x.zero :: invokeMask env (x :: ctx) body
+  | _ => []
+
+/-- Every consumed lambda contributes exactly one bit. Thus zip cannot
+silently discard a live suffix, even for a dependent telescope. -/
+theorem Invoke.mask_length {env ρ body xs v} (call : Invoke env ρ body xs v)
+    (ctx : List Binder) : (invokeMask env ctx body).length = xs.length := by
+  induction call generalizing ctx with
+  | done ev => cases ev <;> rfl
+  | bind _ ih => simp only [invokeMask,List.length_cons,ih]
+
+def mathArgs (env : KEnv) (body : KExpr) (xs : List BoundaryValue) :=
+  liveArgs id (invokeMask env [] body) xs
 
 inductive CicSemantics (env : KEnv) (entry : KName) : Event → Prop where
   | kernel {fuel xs v us fn} :
@@ -98,7 +127,7 @@ inductive CicSemantics (env : KEnv) (entry : KName) : Event → Prop where
       evalCicApp fuel env entry xs us = some v →
       CicSemantics env entry ⟨runtimeArgs fn.mask xs, .core v⟩
   | math {ps ty body xs v} : env.findDecl? entry = some (.defn entry ps ty body none) →
-      Invoke env [] body xs v → CicSemantics env entry ⟨xs,v⟩
+      Invoke env [] body xs v → CicSemantics env entry ⟨mathArgs env body xs,v⟩
 
 /- Source scoping is independent of RC insertion and all SSA validators. -/
 namespace Syntax
@@ -134,7 +163,7 @@ def body (p : AnfModule) (Γ : Scope) (js : Joins) : AnfExp → Bool
   | .tailCall i xs => arity p i xs.length && xs.all (atom Γ)
   | .letVal x r b _ => rhs p Γ r && body p (x::Γ) js b
   | .ifScalar c a b => atom Γ c && body p Γ js a && body p Γ js b
-  | .jp j ps a b => decide ps.Nodup && body p (ps++Γ) js a &&
+  | .jp j ps a b => decide ps.Nodup && body p (ps++Γ) ((j,ps.length)::js) a &&
       body p Γ ((j,ps.length)::js) b
   | .cases x as d => Γ.contains x && arms p Γ js as && match d with
       | none => true
@@ -146,14 +175,58 @@ def arms (p : AnfModule) (Γ : Scope) (js : Joins) : List AnfAlt → Bool
 end
 end Syntax
 
-def PureWf (p : AnfModule) : Prop :=
+def PureScope (p : AnfModule) : Prop :=
   p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
     (d.params.map Prod.fst).Nodup ∧ Syntax.body p (d.params.map Prod.fst) [] d.body = true
+
+/-- A scanned value can carry either an aligned pointer or an immediate.
+A raw word, vector, floating register or local scratch pointer has a
+different calling convention. -/
+def taggedSlot : SlotRep → Bool
+  | .tagged63 | .scannedPtr _ => true
+  | _ => false
+
+/-- One public result and one tagged word per formal. Apply to every
+procedure, including non-entry workers. The scalar lowerer also rejects
+vector locals and encodes the parameter count in one byte. -/
+def scalarDecl (d : AnfFunDecl) : Bool :=
+  taggedSlot d.signature.result && d.signature.returns.isNone &&
+    d.paramReps.all taggedSlot && decide (d.params.length ≤ 255) &&
+    !d.layout.slots.any (fun (_,rep,_) => rep == .v128)
+
+def ScalarABI (p : AnfModule) := p.funcs.all scalarDecl = true
+
+/-- Erasure and ownership concern lexical scope even for programs that
+require another ABI. The SSA stages additionally need scalar signatures. -/
+def PureWf (p : AnfModule) := PureScope p ∧ ScalarABI p
+
+namespace Lowering
+
+/-- A narrow primitive reads unsigned payloads and produces another
+payload. Check the RC words before the tag shift can discard their high
+bit. Wide locals and signed runtime operations have their own encodings. -/
+def Point.inRange : Point → Prop
+  | .exp _ e _ (.letVal _ (.prim op a b) _ rep) _ =>
+    rep.wide = false → ∀ x y, e.peekAtom a = .ok (.scalar x) →
+      e.peekAtom b = .ok (.scalar y) →
+      x.toNat < 2^63 ∧ y.toNat < 2^63 ∧ (evalAnfPrim op x y).toNat < 2^63
+  | _ => True
+
+/-- The bound applies along the actual source path, including calls,
+joins, and dead intermediate results. It makes no claim about SSA. -/
+def InRange (ds : List AnfFunDecl) (start : Point) :=
+  ∀ q, Walk (Edge ds) start q → q.inRange
+
+def TaggedSteps (rc : AnfModule) (xs : List PureVal) :=
+  ∀ d, rc.funcs[rc.entryFunc]? = some d → d.params.length = xs.length →
+    InRange rc.funcs (initial rc xs d)
+
+end Lowering
 
 structure FrontendCicErasureSound : Prop where
   erase : ∀ {env entry p rc}, ConePure env entry →
     compileKernelToAnf env entry = .ok (p,rc) →
-    PureWf p ∧ rc = perceusCompileModule p ∧
+    PureScope p ∧ rc = perceusCompileModule p ∧
       ∀ e xs, CicSemantics env entry e → Arguments p.funcs e.args xs →
         ∃ v, Represents p.funcs e.reply v ∧ ∃ fuel, evalPureModule fuel p xs = some v
 
@@ -166,7 +239,7 @@ structure Owned (rc : AnfModule) (xs : List PureVal) (v : PureVal)
   exactCounts : Exact h r
 
 structure PerceusRcHeapSound : Prop where
-  insert : ∀ {p xs v k}, PureWf p → evalPureModule k p xs = some v →
+  insert : ∀ {p xs v k}, PureScope p → evalPureModule k p xs = some v →
     ∃ r h, Owned (perceusCompileModule p) xs v r h
 
 abbrev Arenas := Array ArenaView
@@ -221,9 +294,17 @@ structure Physical (h : RcHeap) (ρ : HeapInjection.Injection) (w : World) : Pro
   cells : ∀ a n pl, h.getCell a = .live n pl →
     ∃ b, w.At (ρ a) b ∧ w.rc (ρ a) b = n ∧ Payload w (ρ a) ρ b pl
 
-def PackedArgs (xs : List PureVal) (args : AbiWords) (w : World) : Prop :=
+def PackedImage (xs : List PureVal) (args : AbiWords) (w : World) : Prop :=
   let (vs,h) := encodeArgs {} xs
   ∃ ρ, Physical h ρ w ∧ EncodedList w ρ vs args
+
+/-- The limit must occupy a full control word within the declared arena,
+not merely in the padding of its backing storage. -/
+def HeapLimit (w : World) :=
+  16 ≤ w.heap.byteLen.toNat ∧ Ir.Slab.baReadU64LE w.heap.bytes 8 = w.heap.byteLen
+
+def PackedArgs (xs : List PureVal) (args : AbiWords) (w : World) :=
+  HeapLimit w ∧ PackedImage xs args w
 
 /-- The public heap and worklist retain their address extents. Guest
 memory is framed byte-for-byte on this pure path, including on failure. -/
@@ -244,10 +325,10 @@ def Result.outcome (mem : Arenas) (log : List ObserveSnap) : Result → StepOutc
 
 /-- An observed trap code alone cannot establish a clean failure. Require
 an execution prefix entering an allocator's failure block. In buildAlloc
-the edge from block 7 is the failed retry after draining deferred drops.
+the edge from block 10 to 20 is the failed retry after the final drain.
 The other edge into that block is a bad layout, which is excluded. -/
 def OomEdge (s t : ExecState) :=
-  (s.funcId = Runtime.procAllocIdx ∧ s.blkId = 7 ∧ t.funcId = s.funcId ∧ t.blkId = 18) ∨
+  (s.funcId = Runtime.procAllocIdx ∧ s.blkId = 10 ∧ t.funcId = s.funcId ∧ t.blkId = 20) ∨
   (s.funcId = ArrayLayout.alloc ∧ t.funcId = s.funcId) ∨
   (s.funcId = ByteOp.idx .reserve ∧ t.funcId = s.funcId)
 
@@ -271,15 +352,17 @@ structure Run where
 def Run.exec (r : Run) (m : SinterModule) :=
   evalModule r.fuel m r.args r.initial.views = some (r.result.outcome r.final r.log)
 
-def Run.safe (r : Run) (m : SinterModule) : Prop :=
+def Run.safeWith (r : Run) (m : SinterModule) (edge : ExecState → ExecState → Prop) : Prop :=
   ∃ start, LogicalRelation.start (CompositionalLink.closedEnv m) m.entryFunc r.args #[]
     r.initial.views = some start ∧
     match r.result with
     | .answer n => ∃ k s, k < r.fuel ∧ SafeSteps m r.initial.views k start s ∧
         stepState m s = some (.returned n r.final r.log)
     | .outOfMemory => ∃ k s t, k+1 < r.fuel ∧ SafeSteps m r.initial.views k start s ∧
-        stepState m s = some (.next t) ∧ OomEdge s t ∧
+        stepState m s = some (.next t) ∧ edge s t ∧
         stepState m t = some (.trapped 10 r.final r.log)
+
+def Run.safe (r : Run) (m : SinterModule) := r.safeWith m OomEdge
 
 def Run.decoded (r : Run) (v : RcVal) (h : RcHeap) : Prop :=
   Preserved r.initial.views r.final ∧
@@ -288,14 +371,22 @@ def Run.decoded (r : Run) (v : RcVal) (h : RcHeap) : Prop :=
     | .answer n => ∃ ρ, Physical h ρ w ∧ EncodedWord w ρ v n
     | .outOfMemory => (Ir.Slab.baReadU64LE w.heap.bytes 8) = w.heap.byteLen
 
+/-- Count the entire linked table, including runtime and generated workers.
+Overflow is signalled by the empty table, which also satisfies the upper bound. -/
+def TableFits (rc : AnfModule) : Prop :=
+  0 < (linked rc).funcs.size ∧ (linked rc).funcs.size ≤ 65535
+
 structure AnfToSsaLoweringSound : Prop where
-  wf : ∀ p, PureWf p → checkModuleWf (linked (perceusCompileModule p)) = true
-  lower : ∀ {p xs v h k args w}, PureWf p →
+  wf : ∀ p, PureWf p → TableFits (perceusCompileModule p) →
+    checkModuleWf (linked (perceusCompileModule p)) = true
+  lower : ∀ {p xs v h k args w}, PureWf p → TableFits (perceusCompileModule p) →
+    Lowering.TaggedSteps (perceusCompileModule p) xs →
     evalRcModule k (perceusCompileModule p) xs = .ok (v,h) → PackedArgs xs args w →
     ∃ r : Run, r.args = args ∧ r.initial = w ∧ r.exec (linked (perceusCompileModule p))
 
 structure AllocatorRuntimeHeapSound : Prop where
-  heap : ∀ {p xs v h k} (r : Run), PureWf p →
+  heap : ∀ {p xs v h k} (r : Run), PureWf p → TableFits (perceusCompileModule p) →
+    Lowering.TaggedSteps (perceusCompileModule p) xs →
     evalRcModule k (perceusCompileModule p) xs = .ok (v,h) →
     PackedArgs xs r.args r.initial → r.exec (linked (perceusCompileModule p)) →
     r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h
@@ -405,6 +496,54 @@ def ARead (s : ArmState) : ReadByte := fun a => read_mem_bytes 1 a s
 def xBase := base + codeOff
 def aBase := NativePorts.Darwin.base + NativePorts.Darwin.codeOff + NativePorts.Darwin.userOff
 
+namespace Placement
+
+/-- A half-open physical byte interval. Zero-length tables and argument
+areas occupy no addresses, including inside another interval. -/
+structure Span where
+  start : Nat
+  bytes : Nat
+
+def Span.apart (a b : Span) :=
+  a.bytes = 0 ∨ b.bytes = 0 ∨ a.start + a.bytes ≤ b.start ∨ b.start + b.bytes ≤ a.start
+
+def Span.clear (a : Span) (vs : Arenas) :=
+  a.start + a.bytes ≤ 2^64 ∧ ∀ (i : Nat) (v : ArenaView), vs[i]? = some v →
+    a.apart ⟨v.basePtr.toNat,v.bytes.size⟩
+
+/-- File and text may coincide or nest. Each must be separate from the
+descriptor table, the caller's stack and every byte of every arena.
+Isolated accounts for the remaining pairs of arenas. -/
+structure Separated (vs : Arenas) (file text table stack : Span) : Prop where
+  image : file.clear vs
+  code : text.clear vs
+  descriptors : table.clear vs
+  window : stack.clear vs
+  imageTable : file.apart table
+  imageStack : file.apart stack
+  codeTable : text.apart table
+  codeStack : text.apart stack
+  tableStack : table.apart stack
+
+/-- The caller reserves space below SP. Above it are the incoming words,
+including the x86 return address. The reservation is independent of the
+monitor's budget, which remains universally quantified. -/
+def layout (origin textBase : Nat) (img code : ByteArray) (vs : Arenas)
+    (reserve incoming : Nat) (table sp : BitVec 64) :=
+  reserve ≤ sp.toNat ∧
+  Separated vs ⟨origin,img.size⟩ ⟨textBase,code.size⟩ ⟨table.toNat,32 * vs.size⟩
+    ⟨sp.toNat - reserve,reserve + 8 * incoming⟩
+
+def x64 (origin : Nat) (img code : ByteArray) (args : AbiWords) (vs : Arenas)
+    (reserve : Nat) (table sp : BitVec 64) :=
+  sp.toNat % 16 = 8 ∧ layout origin xBase img code vs reserve (1 + (args.length - 5)) table sp
+
+def arm64 (origin : Nat) (img code : ByteArray) (args : AbiWords) (vs : Arenas)
+    (reserve : Nat) (table sp : BitVec 64) :=
+  sp.toNat % 16 = 0 ∧ layout origin aBase img code vs reserve (args.length - 7) table sp
+
+end Placement
+
 def XEntry (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords) (vs : Arenas)
     (s : ZellicX86.State) :=
   let r := s.cpu.gpr
@@ -460,9 +599,9 @@ def profile : ZellicX86.Profile :=
 /-- Replay a closed call from the entry inside the executable mapping.
 The arbitrary cursor and quiet oracle still determine all choices inside
 instructions. Memory observations must admit a FIFO/locked replay. -/
-def XExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
-    (vs : Arenas) (o : StepOutcome) :=
-  ∃ s, XEntry origin img code entry args vs s ∧
+def XExecutionFrom (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+    (vs : Arenas) (o : StepOutcome) (s : ZellicX86.State) :=
+  XEntry origin img code entry args vs s ∧
   ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor budget,
     ∃ n, ∃ states : Nat → ZellicX86.State, ∃ events, ∃ g : Memory.ImmExec (Fin events),
       states 0 = s ∧
@@ -475,9 +614,13 @@ def XExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWo
       Projection g n (fun k => XRead (states k)) ∧
       Nonempty (Memory.TsoMachine.Replay g)
 
-def AExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+def XExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
     (vs : Arenas) (o : StepOutcome) :=
-  ∃ s, AEntry origin img code entry args vs s ∧ ∀ budget,
+  ∃ s, XExecutionFrom origin img code entry args vs o s
+
+def AExecutionFrom (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+    (vs : Arenas) (o : StepOutcome) (s : ArmState) :=
+  AEntry origin img code entry args vs s ∧ ∀ budget,
     ∃ n events, ∃ g : Memory.ImmExec (Fin events),
       (∀ k ≤ n, let t := _root_.run k s
         read_err t = .None ∧ ¬ StackLimit (read_gpr 64 31 s) (read_gpr 64 31 t) budget ∧
@@ -487,6 +630,10 @@ def AExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWo
          StackLimit (read_gpr 64 31 s) (read_gpr 64 31 (_root_.run (n+1) s)) budget)) ∧
       Projection g n (fun k => ARead (_root_.run k s)) ∧
       Memory.ArmV8Consistent g ∧ Memory.Arm.Compiled g
+
+def AExecution (origin : Nat) (img code : ByteArray) (entry : Nat) (args : AbiWords)
+    (vs : Arenas) (o : StepOutcome) :=
+  ∃ s, AExecutionFrom origin img code entry args vs o s
 
 /-- A raw mapping is available for every emission, including procedures
 whose signatures exceed the CLI argument limit. A file-backed mapping
@@ -505,14 +652,22 @@ inductive AMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop
 structure X64UniversalIsaSound : Prop where
   simulate : ∀ {m code w}, checkModuleWf m = true → X64.emitModuleX64 m = some (code,w) →
     ∀ {origin img}, XMapping code w.funcs[m.entryFunc.toNat]!.entryOff origin img →
-      ∀ {args vs k o}, Isolated vs → evalModule k m args vs = some o →
-        XExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o
+      ∀ {args vs k o reserve}, Isolated vs →
+        (∃ table sp, Placement.x64 origin img code args vs reserve table sp) →
+        evalModule k m args vs = some o →
+        ∃ s : ZellicX86.State,
+          Placement.x64 origin img code args vs reserve s.cpu.gpr.rdi s.cpu.gpr.rsp ∧
+          XExecutionFrom origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o s
 
 structure Arm64UniversalIsaSound : Prop where
   simulate : ∀ {m code w}, checkModuleWf m = true → Arm64.emitModuleArm64 m = some (code,w) →
     ∀ {origin img}, AMapping code w.funcs[m.entryFunc.toNat]!.entryOff origin img →
-      ∀ {args vs k o}, Isolated vs → evalModule k m args vs = some o →
-        AExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o
+      ∀ {args vs k o reserve}, Isolated vs →
+        (∃ table sp, Placement.arm64 origin img code args vs reserve table sp) →
+        evalModule k m args vs = some o →
+        ∃ s : ArmState,
+          Placement.arm64 origin img code args vs reserve (read_gpr 64 0 s) (read_gpr 64 31 s) ∧
+          AExecutionFrom origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o s
 
 /- These are Lean classes. Register the open contracts after generating
 their projections so each projection takes an explicit proof argument.

@@ -54,6 +54,45 @@ private theorem index_mem (n : Nat) {ps : Phases} {row : List VReg} {r : VReg}
     · exact .inl (mem _ (.inr ⟨rfl,hm⟩))
     · exact .inr later
 
+private theorem fresh_bit (prefs : Array RegLoc) {row : List VReg} {r : VReg}
+    (mem : r ∈ row) {seen : UInt64} (ok : distinctBits prefs row seen = true) :
+    seen ||| colorBit (prefs[r.toNat]?.getD .erased) ≠ seen := by
+  induction row generalizing seen with
+  | nil => contradiction
+  | cons x xs ih =>
+    rw [distinctBits, Bool.and_eq_true] at ok
+    rcases List.mem_cons.mp mem with rfl | tail
+    · exact bne_iff_ne.mp ok.1
+    · intro e
+      apply ih tail ok.2
+      rw [UInt64.or_assoc,UInt64.or_comm (colorBit _),← UInt64.or_assoc,e]
+
+-- Distinctness is only a sufficient condition. Repeated bits, including
+-- false positives from large stack slots, go through the full check.
+private theorem conflict_mem {p : Pool} {ps : Phases} {row : List VReg} {r s : VReg}
+    (hp : row ∈ ps) (hr : r ∈ row) (hs : s ∈ row) (ne : r ≠ s)
+    (same : pref p r = pref p s) : row ∈ conflicts p.prefs ps := by
+  refine List.mem_filter.mpr ⟨hp,?_⟩
+  suffices aux : ∀ seen, distinctBits p.prefs row seen ≠ true by
+    simp [Bool.eq_false_iff.mpr (aux 0)]
+  clear hp
+  induction row with
+  | nil => contradiction
+  | cons x xs ih =>
+    intro seen ok
+    rw [distinctBits,Bool.and_eq_true] at ok
+    unfold pref at same
+    rcases List.mem_cons.mp hr with rfl | a
+    · have b := (List.mem_cons.mp hs).resolve_left (Ne.symm ne)
+      apply fresh_bit _ b ok.2
+      rw [same,UInt64.or_assoc]
+      simp
+    rcases List.mem_cons.mp hs with rfl | b
+    · apply fresh_bit _ a ok.2
+      rw [same,UInt64.or_assoc]
+      simp
+    exact ih a b _ ok.2
+
 private theorem reserve (n k : UInt16) : base n k + n.toNat < 65536 := by
   have h : n.toNat < 65536 := n.toNat_lt
   unfold base
@@ -86,7 +125,8 @@ private theorem choices (p : Pool) (r : VReg) (ty : ValTy) :
 
 private theorem disjoint {p : Pool} {r s : VReg} {a b : ValTy} {row : List VReg}
     (hr : r.toNat < p.n.toNat) (hs : s.toNat < p.n.toNat)
-    (ir : row ∈ p.groups[r.toNat]?.getD []) (is' : row ∈ p.groups[s.toNat]?.getD [])
+    (ir : pref p r = pref p s → row ∈ p.groups[r.toNat]?.getD [])
+    (is' : pref p r = pref p s → row ∈ p.groups[s.toNat]?.getD [])
     (mr : r ∈ row) (ms : s ∈ row) (ne : r ≠ s)
     (live : home p r a ≠ .erased) : home p r a ≠ home p s b := by
   intro eq
@@ -99,8 +139,8 @@ private theorem disjoint {p : Pool} {r s : VReg} {a b : ValTy} {row : List VReg}
     rcases choices p s b with d | ⟨d,k,w⟩ | d | d <;>
     try contradiction
   · have same := e.symm.trans (eq.trans d)
-    have x := List.all_eq_true.mp (List.all_eq_true.mp t row ir) s ms
-    have y := List.all_eq_true.mp (List.all_eq_true.mp w row is') r mr
+    have x := List.all_eq_true.mp (List.all_eq_true.mp t row (ir same)) s ms
+    have y := List.all_eq_true.mp (List.all_eq_true.mp w row (is' same)) r mr
     simp [same] at x y
     exact ne (UInt16.le_antisymm x y)
   all_goals
@@ -116,7 +156,7 @@ private theorem at_reg (fn : SinterFunc) (obs : List Obs) (p : Pool) (r : VReg)
   simp [plan, lt]
 
 private theorem phase_ok (fn : SinterFunc) (obs : List Obs) (p : Pool)
-    (n : p.n = fn.numRegs) (ps : Phases) (idx : p.groups = index fn.numRegs.toNat ps)
+    (n : p.n = fn.numRegs) (ps : Phases) (idx : p.groups = index fn.numRegs.toNat (conflicts p.prefs ps))
     (row : List VReg) (hp : row ∈ ps) (nd : row.Nodup) :
     noDupLocs (row.map (fun r => (plan fn obs p).locs[r.toNat]?.getD .erased)) = true := by
   let f := fun r : VReg => (plan fn obs p).locs[r.toNat]?.getD .erased
@@ -134,7 +174,8 @@ private theorem phase_ok (fn : SinterFunc) (obs : List Obs) (p : Pool)
     rw [at_reg _ _ _ _ hr,at_reg _ _ _ _ hs] at eq
     rw [at_reg _ _ _ _ hr] at live
     exact disjoint (p := p) (n.symm ▸ hr) (n.symm ▸ hs)
-      (idx.symm ▸ index_mem _ hp a hr) (idx.symm ▸ index_mem _ hp b hs) a b hne live eq
+      (fun same => idx.symm ▸ index_mem _ (conflict_mem hp a b hne same) a hr)
+      (fun same => idx.symm ▸ index_mem _ (conflict_mem hp a b hne same) b hs) a b hne live eq
   change noDupLocs (row.map f) = true
   clear hp
   induction row with
@@ -212,7 +253,7 @@ private theorem scan_ok (fn : SinterFunc) (f : VReg → RegLoc) (xs : List Sinte
 
 private theorem block_ok (fn : SinterFunc) (obs : List Obs) (p : Pool)
     (n : p.n = fn.numRegs) (ins : List RegSet) (blocks : List Liveness.Flow)
-    (idx : p.groups = index fn.numRegs.toNat (blocks.flatMap (phases fn ins))) :
+    (idx : p.groups = index fn.numRegs.toNat (conflicts p.prefs (blocks.flatMap (phases fn ins)))) :
     let f := fun r : VReg => (plan fn obs p).locs[r.toNat]?.getD .erased
     (blocks.all fun b =>
       let t := b.slots.reverse.foldl (scan fn f) (liveOut ins b,true)
@@ -374,7 +415,8 @@ private theorem allocated (fn : SinterFunc) {mods : Array SinterFunc}
         let p := pool fn ng nv g v k w prefs
         let obs := (replayData fn).points.obs
         let q := plan fn obs p
-        have idx : p.groups = index fn.numRegs.toNat ((flows fn slices).flatMap (phases fn ins)) := by
+        have idx : p.groups = index fn.numRegs.toNat
+            (conflicts p.prefs ((flows fn slices).flatMap (phases fn ins))) := by
           simp only [p,pool,hs,Option.getD_some,hi]
         have gp : p.gp.toNat ≤ ng := cap_le ng g
         have fp : p.fp.toNat ≤ nv := cap_le nv v

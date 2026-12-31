@@ -962,6 +962,7 @@ structure Binder where
   zero : Bool
   propFamily : Bool
   domains : Mask
+  ty : KExpr
 
 def endsInSort : KExpr → Option KLevel
   | .sort u => some u
@@ -985,7 +986,7 @@ def namedProp (env : KEnv) (n : KName) (us : List KLevel) : Bool :=
 def zeroType (env : KEnv) (ctx : List Binder) : KExpr → Bool
   | .sort _ => true
   | .forallE _ a b =>
-    zeroType env (⟨false, propFamily a, []⟩ :: ctx) b
+    zeroType env (⟨false, propFamily a, [], a⟩ :: ctx) b
   | .app f _ => zeroType env ctx f
   | .bvar i => (ctx[i]?).any Binder.propFamily
   | .const n us => namedProp env n us
@@ -994,11 +995,46 @@ def zeroType (env : KEnv) (ctx : List Binder) : KExpr → Bool
 def domains (env : KEnv) (ctx : List Binder) : KExpr → Mask
   | .forallE _ a b =>
     let z := zeroType env ctx a
-    z :: domains env (⟨z, propFamily a, []⟩ :: ctx) b
+    z :: domains env (⟨z, propFamily a, [], a⟩ :: ctx) b
   | _ => []
 
 def binder (env : KEnv) (ctx : List Binder) (ty : KExpr) : Binder :=
-  ⟨zeroType env ctx ty, propFamily ty, domains env ctx ty⟩
+  ⟨zeroType env ctx ty, propFamily ty, domains env ctx ty, ty⟩
+
+/-- A proof of a bound predicate must supply its entire telescope.
+A proposition or a type family is itself a type, not a proof. -/
+def proofDomain (env : CompileEnv) (ctx : List KExpr) : KExpr → Bool
+  | .forallE _ a b => proofDomain env (a :: ctx) b
+  | e =>
+    match e.getAppFnArgs with
+    | (.bvar i, args) => ctx[i]?.any fun t =>
+      codomainIsAlwaysSortZero t && (binderTypes t).length == args.length
+    | (.const _ (_ :: _), _) =>
+      -- A polymorphic type former such as autoParam can return Prop
+      -- at this instantiation, even when its generic result is Sort u.
+      match TypedCore.inferType? env [] (ctx[·]?) e with
+      | some (.sort u) => u.isAlwaysZero
+      | _ => isPropProofType env e
+    | _ => isPropProofType env e
+
+/-- Recover the next domain from a dependent eliminator's instantiated
+motive. A projected function in a recursive table can have no visible
+telescope. In that case require a proof-typed operand and let reduction
+check the actual closure. A known non-function never takes another slot. -/
+def resultProofSlot (env : CompileEnv) (ctx : List KExpr) (f a : KExpr) : Bool := Id.run do
+  let infer := TypedCore.inferType? env [] (ctx[·]?)
+  if let some t := infer f then
+    let .forallE _ d _ := TypedCore.typeHead env 12 t | return false
+    return proofDomain env ctx d
+  let (.proj .., _) := f.getAppFnArgs | return false
+  return (infer a).any (proofDomain env ctx)
+
+/-- Open terms may call through locals and dependent match results whose
+masks are unavailable. Public closed applications use the exported mask.
+Reduction checks the recovered quantity against the actual closure. -/
+private def openProofSlot (env : KEnv) : List Binder → Mask → KExpr → KExpr → Bool
+  | [], _, _, _ => false
+  | ctx, ms, f, a => ms.isEmpty && resultProofSlot env (ctx.map Binder.ty) f a
 
 /-- Canonicalize binder annotations only. Variables are already de Bruijn indices. -/
 def alpha : KExpr → KExpr
@@ -1060,10 +1096,14 @@ def project (env : KEnv) (n : KName) (i : Nat) (obj : Term) : Except EraseError 
   let some c := TypedCore.structureCtor? env n | throw (.badLayout n)
   let fs := ((telescope env [] c.type).drop c.numParams).take c.numFields
   let some x := fs[i]? | throw (.badLayout n)
-  -- A projection carries no universe arguments. Reject layouts whose
-  -- field offsets can change when a level parameter becomes zero.
+  -- A projection carries no universe arguments. For structures such
+  -- as PProd in Nat.brecOn, a zero universe can erase a field. Use a
+  -- source index only after checking that *every* field is present.
   let zeros := c.levelParams.map fun _ => KLevel.zero
-  unless fs.map Binder.zero == fieldMask env c zeros do throw (.badLayout n)
+  if fs.map Binder.zero != fieldMask env c zeros then
+    unless fs.length == c.numFields && !fs.any Binder.zero do throw (.badLayout n)
+    let read := Term.split 0 0 c.numFields (.proj i (.var 0)) .stuck
+    return ⟨.app false (.lam false read) obj, x.domains⟩
   if x.zero then return ⟨.erased, []⟩
   return ⟨.proj (((fs.take i).map Binder.zero).count false) obj, x.domains⟩
 
@@ -1131,6 +1171,11 @@ def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
     | none => resolve n us
   | .app f a => do
     let fn ← readExpr env resolve self ctx f
+    -- An erased slot has no runtime operand. Its proof may be absent
+    -- from a public export. The mask comes from the decoded callee.
+    if fn.mask.headD false then return fn.call ⟨.erased, []⟩
+    if openProofSlot env ctx fn.mask f a then
+      return ⟨.app true fn.term .erased, []⟩
     let arg ← readExpr env resolve self ctx a
     return fn.call arg
   | .lam _ ty b => do
@@ -1139,7 +1184,8 @@ def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
     return ⟨.lam x.zero body.term, x.zero :: body.mask⟩
   | .letE _ ty a b => do
     let x := binder env ctx ty
-    let val ← readExpr env resolve self ctx a
+    let val ← if x.zero then pure (Source.mk .erased x.domains)
+      else readExpr env resolve self ctx a
     let body ← readExpr env resolve self ({ x with domains := val.mask } :: ctx) b
     return ⟨.app x.zero (.lam x.zero body.term) val.term, body.mask⟩
   | .proj n i a => do
@@ -1247,7 +1293,13 @@ def intrinsic (env : KEnv) (resolve : Resolve) (n : KName) (us : List KLevel) :
   if let some op := prim? n then
     unless us.isEmpty do throw (.badLevels n)
     return eta [false, false] (.prim op)
-  if n == .mkStr2 "Nat" "rec" && (env.findRec? n).isNone then
+  -- Natural literals and successors use the unbounded Nat representation.
+  -- The kernel recursor must consume that representation even when its
+  -- inductive block is present. A generic constructor split cannot do so.
+  if n == .mkStr2 "Nat" "zero" then
+    unless us.isEmpty do throw (.badLevels n)
+    return ⟨.nat 0, []⟩
+  if n == .mkStr2 "Nat" "rec" then
     unless us.length == 1 do throw (.badLevels n)
     return eta [true,false,false,false] (.natLoop 0)
   if n == .mkStr2 "Nat" "casesOn" && (env.findRec? n).isNone then
@@ -1611,13 +1663,25 @@ theorem Inputs.frame (h : Inputs env es ms ρ vs) : Frame ds ms.reverse ρ vs :=
   | live _ d _ _ _ ih => simpa using Frame.push ih (Datum.related d)
 
 theorem decode_app {f a : KExpr} {r : Source} (h : decode env (.app f a) = .ok r) :
-    ∃ fn arg, decode env f = .ok fn ∧ decode env a = .ok arg ∧ r = fn.call arg := by
+    ∃ fn arg, decode env f = .ok fn ∧
+      (fn.mask.headD false = false → decode env a = .ok arg) ∧ r = fn.call arg := by
   change (do
     let fn ← decode env f
+    if fn.mask.headD false then return fn.call ⟨.erased, []⟩
     let arg ← decode env a
     pure (fn.call arg) : Except EraseError Source) = .ok r at h
-  cases hf : decode env f <;> cases ha : decode env a <;> rw [hf, ha] at h <;>
-    first | contradiction | cases h; exact ⟨_, _, rfl, rfl, rfl⟩
+  cases hf : decode env f with
+  | error => rw [hf] at h; contradiction
+  | ok fn =>
+    rw [hf] at h
+    simp only [Bind.bind, Except.bind, pure, Except.pure] at h
+    split at h
+    · rename_i erased
+      cases h
+      exact ⟨fn, _, rfl, fun live => by rw [live] at erased; contradiction, rfl⟩
+    · cases ha : decode env a <;> rw [ha] at h <;> try contradiction
+      cases h
+      exact ⟨fn, _, rfl, fun _ => rfl, rfl⟩
 
 theorem mkApps_snoc (e a : KExpr) (es : List KExpr) :
     e.mkApps (es ++ [a]) = .app (e.mkApps es) a := by
@@ -1668,7 +1732,7 @@ theorem Inputs.wrap {e : KExpr} {fn g : Source} {rest : Mask}
     | succ fuel =>
       obtain ⟨b, σ, y, he, hy, hb⟩ := app_inv ev
       unfold evalCic at ha
-      rw [hx] at ha
+      rw [hx (by simp [h1])] at ha
       have eq : y = d.source := reduce_unique (t := x.term) (k := fuel) (n := k) (ρ := []) hy ha
       subst y
       rw [reduce]

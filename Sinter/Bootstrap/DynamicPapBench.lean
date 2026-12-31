@@ -87,8 +87,12 @@ private theorem dynamicPapWf : checkModuleWf dynamicPapSsaMod = true := by
     Sinter.Runtime.allocatorRuntime_wf]
   · rw [Sinter.Runtime.checkSuffix, Bool.and_eq_true]
     refine ⟨by decide +kernel, ?_⟩
-    iterate 6
+    iterate 4
       refine Sinter.Runtime.checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+    -- Release the kernel liveness cache before checking dominance for
+    -- the larger entry body and both generated dispatchers.
+    check_dispatch_proc
+    check_dispatch_proc
     check_proc_rows rows
     decide +kernel
   · witness_refl

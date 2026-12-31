@@ -194,6 +194,22 @@ private def scalarArity : KExpr → Option Nat
   | .forallE _ t b => if t == natType then (scalarArity b).map (·+1) else none
   | t => if t == natType then some 0 else none
 
+private structure SavedEdit (l : Layout) where
+  id : Nat
+  fn : SinterFunc
+  text : Text
+  valid : text = emitRow l id fn
+
+/-- Cache the actual rule-selected SSA. A matching selector by itself
+    cannot justify reuse after another edit or rule insertion. -/
+private def editText (l : Layout) (old : Option (SavedEdit l)) (id : Nat) (f : SinterFunc) :
+    {t // t = emitRow l id f} := Id.run do
+  if let some r := old then
+    if hi : r.id = id then
+      if hf : Sinter.Opt.Dce.exactFuncEq r.fn f then
+        return ⟨r.text,by rw [← hi,← Sinter.Opt.Dce.exactFuncEq_eq hf]; exact r.valid⟩
+  return ⟨_,rfl⟩
+
 structure Project where
   forest : OleanForest
   view : CompileEnv
@@ -204,6 +220,8 @@ structure Project where
   symbols : Std.HashMap String Nat
   components : Sinter.Core.ParallelScc.Condensation
   runtime : Nat
+  traces : IO.Ref Sinter.Core.ModularSpec.DirectBank
+  private edits : IO.Ref (Std.HashMap UInt64 (SavedEdit layout))
 
 private def makeLayout (m : SinterModule) : Layout := Id.run do
   let mut pc := 0
@@ -225,6 +243,22 @@ private def lower (calls : LowerM.CallTable) (i : Nat) (d : AnfFunDecl) : Sinter
     ⟨false,[],Sinter.Runtime.runtimeFuncs.size,8192,none,i,none,none,none⟩
   (Sinter.Core.NatLoopUnswitch.lower calls c (UnitLower.rc calls 4096 d)).1
 
+/-- Specialize a leaf in isolation. No ordinal in the mutable call table
+    may be eliminated, captured, renumbered or replaced by an inline body. -/
+private def leaf (bank : IO.Ref Sinter.Core.ModularSpec.DirectBank) (d : AnfFunDecl) :
+    IO AnfFunDecl := do
+  unless (Sinter.Core.ParallelScc.calls #[d])[0]!.isEmpty && !LowerM.expHasApplyN d.body do
+    return d
+  let some lib := Sinter.Core.ModularSpec.prepareLibrary #[d] | return d
+  let s : Sinter.Core.ModularSpec.Session none lib := {direct := ← bank.get}
+  let w := Sinter.Perceus.Specialize.plain 0 d.params.length
+  let some t := s.resolveDirect d w | return d
+  unless t.val.keys.isEmpty do return d
+  let out := (t.val.out Sinter.Perceus.Specialize.Key.fn).closeSlots
+  unless LowerM.CallABI.ofDecl out == LowerM.CallABI.ofDecl d do return d
+  bank.set (s.publishDirect [⟨d,w,t⟩] false).1
+  return out
+
 private def load (paths : List String) (entries : List KName) (noCsimp : Bool) : IO (Project × State) := do
   let mut inputs := #[]
   for p in paths do inputs := inputs.push (← cursorInput p false)
@@ -245,7 +279,9 @@ private def load (paths : List String) (entries : List KName) (noCsimp : Bool) :
   let rt := Sinter.Runtime.runtimeFuncs.size
   -- Freeze any higher-order dispatcher and its targets at startup. The
   -- user slots precede those helpers and retain their original ordinals.
-  let rc := {anf with funcs := anf.funcs.map (UnitLower.rc calls 4096)}
+  let traces ← IO.mkRef {}
+  let ds ← anf.funcs.mapM (leaf traces)
+  let rc := {anf with funcs := ds.map (UnitLower.rc calls 4096)}
   let m := (LowerM.lowerModuleWith () (fun _ a c d =>
     ((),Sinter.Core.NatLoopUnswitch.lower a
       {c with enabled := false, table := [], drop := none} d)) rc Sinter.Runtime.runtimeFuncs 8192).2
@@ -261,7 +297,7 @@ private def load (paths : List String) (entries : List KName) (noCsimp : Bool) :
   for (name,i) in exports do
     if i ≥ rows.size then throw (IO.userError "invalid export")
     symbols := Std.HashMap.insert symbols name i
-  let project : Project := ⟨forest,view,ops,rules,calls,layout,symbols,components,rt⟩
+  let project : Project := ⟨forest,view,ops,rules,calls,layout,symbols,components,rt,traces,← IO.mkRef {}⟩
   return (project,cold layout {rows})
 
 private def definition (p : Project) (name : String) : IO (Nat × KName × KExpr) := do
@@ -359,7 +395,7 @@ private def patchDecl (p : Project) (name spec : String) : IO Command := do
   unless j == i && st.outFuncs.size == i+1 && !LowerM.modHasApplyN ⟨[decl],0⟩ &&
       LowerM.CallABI.ofDecl decl == LowerM.CallABI.ofDecl p.calls.stubs[i]! do
     throw (IO.userError "replacement requires a different call table or ABI")
-  let f := lower p.calls i decl
+  let f := lower p.calls i (← leaf p.traces decl)
   -- The initial SCCs remain a valid compilation order, even when an
   -- edit cuts an edge. New cycles must stay inside one component.
   unless (edges f).all (fun target => p.components.rank[target]?.any (· ≤ p.components.rank[id]!)) do
@@ -407,6 +443,25 @@ private def parseRun (p : Project) (words : List String) : IO (Option Invoke) :=
   unless xs.length == arity && xs.all (· < 2^63) do throw (IO.userError "invalid Nat arguments")
   return some (p.layout.offsets[p.runtime+i]!,xs)
 
+/-- The update log and the resulting graph satisfy the same equation
+    as an uncached edit, including the relocated bytes. -/
+private def residentStep (p : Project) (s : State) (cmd : Command) :
+    IO {v // v = step p.layout s cmd} := do
+  match hc : cmd with
+  | .addRule _ => return ⟨_,rfl⟩
+  | .patchDecl i r =>
+    if h : i < s.graph.rows.size then
+      let f := if s.graph.rules.any (hit · (summary r.fn)) then Sinter.Core.prepareNative r.fn else r.fn
+      let key := mixHash (hash r.id) (hash f.opsSlab)
+      let t := editText p.layout (← p.edits.get)[key]? r.id f
+      p.edits.modify fun old =>
+        (if old.size ≥ 4096 then {} else old).insert key ⟨r.id,f,t.val,t.property⟩
+      let ws := [(i,t.val)]
+      let next := State.mk (edit s.graph (.patchDecl i r)) (s.cams.setIfInBounds i (summary r.fn))
+        (ws.foldl write s.text)
+      return ⟨(next,ws),by simp only [hc,next,ws,step,writes,h,↓reduceIte,t.property,render,f]⟩
+    else return ⟨_,rfl⟩
+
 private def handle (w : Worker) (p : Project) (s : State) (words : List String) : IO (State × String) := do
   match words with
   | ["PING"] => return (s,"PONG")
@@ -433,7 +488,7 @@ private def handle (w : Worker) (p : Project) (s : State) (words : List String) 
         pure (Command.addRule m.toUInt64,rest)
       | _ => throw (IO.userError "unknown command")
     let run ← parseRun p more
-    let (next,ws) := step p.layout s cmd
+    let (next,ws) := (← residentStep p s cmd).val
     let result ← publish w p (ws.map fun (i,t) => (p.runtime+i,t)) run
     return (next,s!"dirty={ws.length} result={result}")
 

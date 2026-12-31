@@ -8,6 +8,7 @@ import ZellicX86.Spec.Linux.Exec
 import Trjitt.Tactics.ZellicX86Sim
 import Trjitt.Tactics.LnsymSim
 set_option autoImplicit false
+set_option Elab.async false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend ZellicX86
 

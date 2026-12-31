@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.Assurance.BodyControl
 import Sinter.Assurance.X64Paths
 import Sinter.Assurance.X64Source
 import Sinter.Assurance.X64Branch
@@ -52,11 +53,12 @@ private def choose (st : ExecState) (nz : Bool) : Option StepOutcome :=
     | _, _ => none
   else none
 
-theorem tick (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSnap)
-    (nz : x ≠ 0) (fuel : Nat) :
-    runSteps (fuel+5) program (header init x y a b ar sn) =
-      runSteps fuel program (header init (x-1) (y+3) (x-1) (y+3) ar
-        (record (header init x y a b ar sn))) := by
+theorem iteration (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSnap)
+    (nz : x ≠ 0) {P : Point → Prop}
+    (obsSite : P ⟨1,2⟩) (condSite : P ⟨1,3⟩) (decSite : P ⟨2,4⟩) (addSite : P ⟨2,5⟩)
+    (backSite : P ⟨2,6⟩) :
+    Body.Path program P 5 (header init x y a b ar sn)
+      (header init (x-1) (y+3) (x-1) (y+3) ar (record (header init x y a b ar sn))) := by
   let st := header init x y a b ar sn
   let u := {st with pc := 3,snaps := record st}
   have obs : stepState program st = some (.next u) := by rw [← indexedStep_eq]; rfl
@@ -65,10 +67,6 @@ theorem tick (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSn
     change choose u (x != 0) = _
     rw [show (x != 0) = true by simp [nz]]
     rfl
-  rw [runSteps,obs]
-  change runSteps (fuel+4) program u = _
-  rw [runSteps,br]
-  change runSteps (fuel+3) program {u with blkId := 2,pc := 4} = _
   let u1 := {u with blkId := 2,pc := 5,regs := #[init,0,0,x,y,0,0,x-1,b,0]}
   let u2 := {u with blkId := 2,pc := 6,regs := #[init,0,0,x,y,0,0,x-1,y+3,0]}
   have dec : stepState program {u with blkId := 2,pc := 4} = some (.next u1) := by
@@ -84,11 +82,15 @@ theorem tick (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSn
       rfl (by change 2 < 4; decide) (by
         rw [← SinterFunc.slotReader_eq,← SinterFunc.indexedReader_eq]; rfl) rfl rfl rfl]
     rfl
-  rw [runSteps,dec]
-  change runSteps (fuel+2) program u1 = _
-  rw [runSteps,add]
-  change runSteps (fuel+1) program u2 = _
-  rw [runSteps,jump]
+  exact .next obsSite obs (.next condSite br (.next decSite dec
+    (.next addSite add (.next backSite jump (.stop _)))))
+
+theorem tick (init x y a b : UInt64) (ar : Array ArenaView) (sn : List ObserveSnap)
+    (nz : x ≠ 0) (fuel : Nat) :
+    runSteps (fuel+5) program (header init x y a b ar sn) =
+      runSteps fuel program (header init (x-1) (y+3) (x-1) (y+3) ar
+        (record (header init x y a b ar sn))) := by
+  exact (iteration init x y a b ar sn nz (P := fun _ => True) trivial trivial trivial trivial trivial).resume fuel
 
 end Cycle
 end Sinter.Assurance

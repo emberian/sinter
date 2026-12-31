@@ -195,38 +195,67 @@ theorem mem_sdiff (a b : BitSet n) (r : VReg) : r ∈ a.sdiff b ↔ r ∈ a ∧ 
   · decide
 
 variable {α : Type}
-@[specialize] private def foldWord (f : α → Nat → α) : Nat → UInt64 → α → α
+private def foldWordSpec (f : α → Nat → α) : Nat → UInt64 → α → α
   | 0, _, z => z
-  | k+1, w, z => if w = 0 then z else foldWord f k (blsr w) (f z (ctz w))
+  | k+1, w, z => if w = 0 then z else foldWordSpec f k (blsr w) (f z (ctz w))
+
+-- Both offsets are residues in the register domain. Move the word
+-- base out of the inner loop and perform the addition at that width.
+@[specialize] private def foldWord (f : α → VReg → α) (base : VReg) : Nat → UInt64 → α → α
+  | 0, _, z => z
+  | k+1, w, z => if w = 0 then z else
+    foldWord f base k (blsr w) (f z ((ctz w).toUInt16 + base))
+
+private theorem foldWord_eq (f : α → VReg → α) (base k : Nat) (w : UInt64) (z : α) :
+    foldWord f base.toUInt16 k w z =
+      foldWordSpec (fun acc i => f acc (i + base).toUInt16) k w z := by
+  induction k generalizing w z with
+  | zero => rfl
+  | succ k ih =>
+    rw [foldWord,foldWordSpec]
+    split
+    · rfl
+    rw [ih]
+    simp only [Nat.toUInt16_eq,UInt16.ofNat_add]
+
+@[inline] private def wordBase (j : Nat) : VReg := 64 * j.toUInt16
+
+omit [Ops] in
+private theorem wordBase_eq (j : Nat) : wordBase j = (64*j).toUInt16 := by
+  exact (UInt16.ofNat_mul 64 j).symm
 
 -- Pass ownership of the accumulator through both loops. Recursing
 -- underneath foldWord keeps a borrowed reference to the initial value,
 -- forcing a copy of a dense table on the first update in each row.
 @[specialize] private def foldWords (a : BitSet n) (f : α → VReg → α) :
-    (k j : Nat) → j+k = n → α → α
-  | 0, _, _, z => z
-  | k+1, j, h, z =>
-    have hj : j < n := h ▸ Nat.lt_add_of_pos_right (Nat.zero_lt_succ k)
-    let next := foldWord (fun acc i => f acc (i + 64*j).toUInt16) 64 (a.word j hj) z
-    foldWords a f k (j+1) ((Nat.succ_add j k).trans h) next
+    (k : Nat) → k ≤ n → α → α
+  | 0, _, z => z
+  | k+1, h, z =>
+    -- Derive the ascending index from the remaining length. Only the
+    -- register base wraps, never the word index into the backing array.
+    let j := n - 1 - k
+    have hj : j < n := Nat.lt_of_le_of_lt (Nat.sub_le ..)
+      (Nat.sub_lt (Nat.zero_lt_of_lt (show k < n from h)) (by decide))
+    let next := foldWord f (wordBase j) 64 (a.word j hj) z
+    foldWords a f k (Nat.le_of_lt h) next
 
 /-- Ascending register order. One zero test per word and one CTZ/BLSR
 pair per live register. The 16-bit register domain spans at most 1024 words. -/
 @[inline] def foldSetBits (a : BitSet n) (f : α → VReg → α) (z : α) : α :=
-  foldWords a f n 0 (Nat.zero_add _) z
+  foldWords a f n (Nat.le_refl _) z
 
 -- Visit high bits first for MIN tie breaking. Non-tail recursion is
 -- confined to one word, so its depth is at most 64.
-@[specialize] private def reverseWord (f : α → VReg → α) (base : Nat) :
+@[specialize] private def reverseWord (f : α → VReg → α) (base : VReg) :
     Nat → UInt64 → α → α
   | 0, _, z => z
   | k+1, w, z => if w = 0 then z else
-    f (reverseWord f base k (blsr w) z) (base + ctz w).toUInt16
+    f (reverseWord f base k (blsr w) z) (base + (ctz w).toUInt16)
 
 @[specialize] private def reverseWords (a : BitSet n) (f : α → VReg → α) :
     (k : Nat) → k ≤ n → α → α
   | 0, _, z => z
-  | k+1, h, z => reverseWords a f k (Nat.le_of_lt h) (reverseWord f (64*k) 64 (a.word k h) z)
+  | k+1, h, z => reverseWords a f k (Nat.le_of_lt h) (reverseWord f (wordBase k) 64 (a.word k h) z)
 
 @[inline] def foldSetBitsDesc (a : BitSet n) (f : α → VReg → α) (z : α) : α :=
   reverseWords a f n (Nat.le_refl _) z
@@ -234,12 +263,12 @@ pair per live register. The 16-bit register domain spans at most 1024 words. -/
 private theorem foldWord_iff (f : α → Nat → α) (P : α → Prop) (Q : Nat → Prop)
     (step : ∀ z i, P (f z i) ↔ P z ∨ Q i) (w : UInt64) (z : α) (k : Nat)
     (fuel : ∀ i < 64, bit w.toNat i = true → 64 ≤ i + k) :
-    P (foldWord f k w z) ↔ P z ∨ ∃ i < 64, bit w.toNat i = true ∧ Q i := by
+    P (foldWordSpec f k w z) ↔ P z ∨ ∃ i < 64, bit w.toNat i = true ∧ Q i := by
   induction k generalizing w z with
   | zero =>
     exact ⟨Or.inl, fun h => h.elim id fun ⟨i,lt,b,_⟩ => (Nat.not_lt_of_le (fuel i lt b) lt).elim⟩
   | succ k ih =>
-    rw [foldWord]
+    rw [foldWordSpec]
     split
     · subst w
       simp only [show (0 : UInt64).toNat = 0 by rfl,zero_bit,Bool.false_eq_true,
@@ -264,15 +293,18 @@ private theorem foldWord_iff (f : α → Nat → α) (P : α → Prop) (Q : Nat 
 
 private theorem foldWords_iff (a : BitSet n) (f : α → VReg → α) (z : α)
     (P : α → Prop) (Q : VReg → Prop) (step : ∀ z r, P (f z r) ↔ P z ∨ Q r)
-    (k start : Nat) (h : start+k = n) :
-    P (foldWords a f k start h z) ↔ P z ∨ ∃ j, ∃ hj : j < n, start ≤ j ∧ ∃ i < 64,
+    (k start : Nat) (h : start+k = n) (hk : k ≤ n) :
+    P (foldWords a f k hk z) ↔ P z ∨ ∃ j, ∃ hj : j < n, start ≤ j ∧ ∃ i < 64,
       bit (a.word j hj).toNat i = true ∧ Q (i + 64*j).toUInt16 := by
   induction k generalizing start z with
   | zero =>
     exact ⟨Or.inl,fun p => p.elim id fun ⟨_,hj,ge,_⟩ => (Nat.not_lt_of_le (h ▸ ge) hj).elim⟩
   | succ k ih =>
     have hs : start < n := h ▸ Nat.lt_add_of_pos_right (Nat.zero_lt_succ k)
-    rw [foldWords,ih,foldWord_iff _ P (fun i => Q (i + 64*start).toUInt16)
+    have pos : n - 1 - k = start := by
+      rw [← h,Nat.add_succ,Nat.succ_sub_one,Nat.add_sub_cancel]
+    simp only [foldWords,pos,wordBase_eq]
+    rw [ih (start := start + 1) (h := (Nat.succ_add start k).trans h),foldWord_eq,foldWord_iff _ P (fun i => Q (i + 64*start).toUInt16)
       (fun z _ => step z _) _ _ _ (fun i _ _ => Nat.le_add_left _ i)]
     constructor
     · rintro ((p|q)|⟨j,hj,ge,q⟩)
@@ -288,7 +320,7 @@ private theorem foldWords_iff (a : BitSet n) (f : α → VReg → α) (z : α)
 theorem foldSetBits_iff (a : BitSet n) (width : n ≤ 1024) (f : α → VReg → α) (z : α)
     (P : α → Prop) (Q : VReg → Prop) (step : ∀ z r, P (f z r) ↔ P z ∨ Q r) :
     P (a.foldSetBits f z) ↔ P z ∨ ∃ r ∈ a, Q r := by
-  rw [foldSetBits,foldWords_iff a f z P Q step]
+  rw [foldSetBits,foldWords_iff a f z P Q step n 0 (Nat.zero_add _)]
   simp only [Nat.zero_le,true_and]
   refine or_congr Iff.rfl ⟨?_,?_⟩
   · rintro ⟨j,hj,i,hi,b,q⟩

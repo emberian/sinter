@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Run after lake build sinterc on Linux x86-64."""
 import ctypes as c
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,17 +13,26 @@ src = Path(__file__).with_suffix(".lean").resolve()
 root = src.parents[1]
 os.environ["LEAN_NUM_THREADS"] = "2"
 tools = Path(command(["lean", "--print-prefix"], root)[1]) / "bin"
-with TemporaryDirectory(dir=root / ".lake") as tmp:
+with TemporaryDirectory(dir=os.getenv("TMPDIR") or root / ".lake") as tmp:
     work = Path(tmp)
     (work / "Probe.lean").write_bytes(src.read_bytes())
     command([tools / "lean", "-o", "Probe.olean", "Probe.lean"], work)
     libdir, deps = closure(tools, work, ("Init",))
     entries = [s.split()[1] for s in src.read_text().splitlines() if s.startswith("def raw")]
-    _, log = command([root / ".lake/build/bin/sinterc", "compile-olean", "--target", "all",
+    compiler = Path(os.getenv("SINTERC", root / ".lake/build/bin/sinterc")).resolve()
+    _, log = command([compiler, "compile-olean", "--target", "all",
                       *(libdir / p for p in deps), "Probe.olean", "--allow-partial",
                       *(arg for e in entries for arg in ("--entry", e + "=" + e)),
                       "--out-dir", ".", "--name", "probe", "--profile"], work)
     assert log.count("CERTIFIED ") == 2, log
+    for name, n, answer, flat in (("literalRows", 9, 11, True),
+                                  ("dynamicRows", 2**80+23, 2**80+23, False)):
+        args = [*(libdir / p for p in deps), "Probe.olean", "--entry", name]
+        _, data = command([compiler, "inspect", *args, "--json"], work)
+        sites = [site for f in json.loads(data)["functions"] for site in f["sites"]]
+        assert any("RuntimeOp.flat" in site["detail"] for site in sites) == flat, name
+        command([compiler, "compile-olean", *args, "--exe", "--verify", "-o", name], work)
+        assert int(command([work / name, str(n)], work)[1]) == answer
     lib = c.CDLL(str(work / "libprobe.so"))
 
 word = c.c_uint64
@@ -141,4 +151,22 @@ grown = call("rawByteGrow", a, 253)
 assert at(a+8) == 1 and at(grown+8) == 2
 assert heap[grown+24:grown+26] == bytes([171, 253])
 release(a, b, grown, leaf)
+# One raw array allocation, no per-element pairs or step constructors.
+for n, stop in [(0, 0), (1, 1), (127, 0), (128, 17), (1024, 1025)]:
+    assert call("rawExcept", 2*n+1) == 2*(3*n+3 if n <= 9 else 130)+1
+    assert call("rawOption", 2*n+1) == 2*(3*n+3 if n <= 9 else 0)+1
+    call("mach_drain_drops", 1000000)
+    allocs = at(24)
+    a = call("rawLoop", 2*n+1, 2*stop+1)
+    m = min(n, stop)
+    check(a, 2, 1, [m*(m+1)//2, 1+m*(m+1)])
+    assert at(24) == allocs+1, (n, stop, at(24)-allocs)
+    assert release(a) == 1
+    u, v, w = 1, 2, 3
+    for i in range(n):
+        u, v, w = u+v, v+w, w+i
+    for fn in ("rawFold", "rawRecord"):
+        allocs = at(24)
+        assert call(fn, 2*n+1) == u+v+w
+        assert at(24) == allocs, (fn, n, at(24)-allocs)
 print("PASS raw words, float pairs, nested products, eight-word growth, aliases, bounds and drops")

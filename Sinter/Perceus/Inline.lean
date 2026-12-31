@@ -1050,11 +1050,18 @@ def copy (rows : Rows ds) (plan : Plan) : Nat → Bool → Visit ds
 
 def root : Site := ⟨0,none,[],[],[]⟩
 
+/-- The depth limit alone admits exponentially many case arms. Bound
+the whole residual tree across successive sweeps, counting join formals
+and pattern fields too. The allowance of a particular plan can be smaller. -/
+def bodyLimit : Nat := 256
+
 def visitFrom (rows : Rows ds) (a : Plan) (d : AnfFunDecl) :
     Option (Code ds root (d.params.map Prod.fst) d.body) := do
+  let before := size d.body
+  guard (before < bodyLimit)
   let st : Meta := ⟨ceilingDecl d,d.layout⟩
   let out ← copy rows a 256 true root (d.params.map Prod.fst) st a.hot d.body
-  guard (depth out.exp < 231 && size out.exp ≤ size d.body + a.growth)
+  guard (depth out.exp < 231 && size out.exp ≤ min bodyLimit (before + a.growth))
   return out
 
 def changeFrom (rows : Rows ds) (a : Plan) (d : AnfFunDecl) : AnfFunDecl :=

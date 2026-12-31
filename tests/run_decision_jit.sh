@@ -24,8 +24,9 @@ def query(names, expected):
     return log
 log = query(["full", "delta"], b"R21\nR20\n")
 assert log.count("sinter: lazy compiled=") == 2 and "decls=4097" in log
-log = query(["compact", "again", "bad", "again"], b"R20\nR21\nR2?\n")
-assert re.findall(r"graph compiled=(\d+)", log) == ["13", "2"]
-query(["compact", "duplicate"], b"R20\nR2?\n")
+log = query(["compact", "again", "bad", "retained", "again"], b"R20\nR21\nR2?\nR20\nR21\n")
+assert re.findall(r"graph compiled=(\d+)", log) == ["13", "2", "1", "2"]
+assert "unsupported decision operand" in log and "refused lazy JIT publication" not in log
+query(["compact", "duplicate", "again"], b"R20\nR2!\n")
 print("PASS large typed and compact deltas, lazy arms, refusal and duplicate rejection")
 PY

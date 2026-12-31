@@ -231,6 +231,9 @@ private def consume : AnfExp → M AnfExp
 private def finish (e : AnfExp) : M (AnfExp × Option VReg) := do
   let s ← get
   let cond ← match e with
+    -- An immediate guard has never crossed a tagged ABI boundary.
+    -- Test the source word directly, including bit 63.
+    | .ifScalar (.scalar n) _ _ => do pure (some (← constant n))
     | .ifScalar a _ _ => do pure (some (← operand true (← read a)))
     | _ => pure none
   let live (x : Nat) := match e with

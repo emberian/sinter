@@ -72,7 +72,18 @@ def main (args : List String) : IO Unit := do
     | throw (IO.userError "scalar fixture decode failed")
   let bin := encodeKEnvBin (OleanLower.prepare m.kenv)
   IO.FS.writeBinFile s!"{dir}/scalar.sinterkv" bin
-  check "libscalar.so" (sinterCompileKEnvBinToElf64 bin (← read "scalar.spec"))
+  let scalarSpec ← read "scalar.spec"
+  check "libscalar.so" (sinterCompileKEnvBinToElf64 bin scalarSpec)
+  let .ok env := decodeKEnvBin bin | throw (IO.userError "scalar KEnv decode failed")
+  let some (bank,cold) := compileResident {} env scalarSpec false {}
+    | throw (IO.userError "resident compiler rejected scalar input")
+  unless bank.graph.isSome do throw (IO.userError "missing closed worker graph")
+  let some (_,warm) := compileResident bank env scalarSpec false {}
+    | throw (IO.userError "resident compiler rejected scalar replay")
+  check "libscalar.so" cold
+  check "libscalar.so" warm
+  if (compileResident bank env "missingEntry".toUTF8 false {}).isSome then
+    throw (IO.userError "resident compiler accepted a missing root")
   unless (sinterCompileKEnvBinToElf64 .empty spec).isEmpty &&
          (sinterCompileBundleToElf64 (obj.extract 0 3) spec).isEmpty &&
          (sinterCompileOleanToElf64 (obj.extract 0 104) spec).isEmpty do

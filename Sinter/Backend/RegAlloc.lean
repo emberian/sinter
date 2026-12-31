@@ -936,78 +936,116 @@ private def paint (cfg : Config) (s : Colors) (r : VReg) (reuse : RegLoc) : Colo
     | .erased => s
   s.mark loc true
 
--- Distinguish read and write phases. Compute last uses in a single
--- reverse walk, using the block index as a generation stamp.
-private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors := Id.run do
-  let flow := cfg.flow
-  let mut s : Colors := { locs := Array.replicate fn.numRegs.toNat .erased }
-  for id in tree.order do
-    let b := id.toNat
-    s := { s with int := {}, vec := {} }
-    s := (flow.liveIn b).foldSetBits (fun a r => a.mark a.locs[r.toNat]! true) s
-    -- Borrow the exit row. Only the first local last-use copies its
-    -- words, and untouched exits need no enumeration or scratch clear.
-    let mut seen := flow.liveOut b
-    let mut body := []
-    for sl in flow.bodies[b]!.reverse do
-      let mut kills := []
-      for r in slotUses fn sl do
-        if r.toNat < fn.numRegs.toNat && !seen.mem r then
-          seen := seen.insert r
-          kills := r :: kills
-      -- SSE scalar arithmetic is destructive in its left operand. Reuse
-      -- that operand on last use without exchanging the two NaN payloads.
-      let preferred := match sl with
-        | .fpSimd _ _ a .. => if kills.contains a then [a] else []
-        | _ => []
-      body := (kills,preferred,slotDefs sl) :: body
-    -- Take available incoming colors before unhinted parameters can
-    -- occupy them. Parameters are simultaneous, including dead ones.
-    let mut later := []
-    for r in flow.params[b]! do
-      let free := (flow.partners[r.toNat]?.getD #[]).any fun x =>
-        let l := s.locs[x.toNat]!
-        hint l.isSimd (~~~(if l.isSimd then s.vec.phys else s.int.phys)) l != 0
-      if free then s := paint cfg s r .erased else later := r :: later
-    -- Use reverse parameter order on ties, as in the ABI trace witnesses.
-    for r in later do s := paint cfg s r .erased
-    for r in flow.params[b]! do
-      if r.toNat < fn.numRegs.toNat && !seen.mem r then s := s.mark s.locs[r.toNat]! false
-    for (kills,preferred,defs) in body do
-      let mut dying := RegLoc.erased
-      let mut latest := 0
-      for r in kills do
+-- The last local read of a register owns its kill, unless the value
+-- leaves the block. Operand offsets are unique across all blocks, even
+-- when dominator order differs from layout order. Zero means unseen.
+private def markReads {width : Nat} (a : Operands) (out : Sinter.Refine.BitSet width) (pc : Nat)
+    (last : Array Nat) : Array Nat := Id.run do
+  let mut last := last
+  for i in [a.reads pc:a.writes pc] do
+    let r := a.regs[i]!
+    if h : r.toNat < last.size then
+      if !out.mem r then last := last.set r.toNat (i+1)
+  return last
+
+private def lastReads (flow : FlowFlat) (b : Nat) (last : Array Nat) : Array Nat := Id.run do
+  let a := flow.operands
+  let out := flow.liveOut b
+  let mut last := last
+  for pc in [a.blocks[b]!:a.blocks[b+1]!] do last := markReads a out pc last
+  return last
+
+private def freePartner (cfg : Config) (s : Colors) (r : VReg) : Bool := Id.run do
+  for x in cfg.flow.partners[r.toNat]?.getD #[] do
+    let l := s.locs[x.toNat]!
+    if hint l.isSimd (~~~(if l.isSimd then s.vec.phys else s.int.phys)) l != 0 then return true
+  return false
+
+-- Take available incoming colors first. Parameters are simultaneous,
+-- including dead ones. Paint the deferred ties in reverse ABI order.
+private def paintParams (cfg : Config) (b : Nat) (last : Array Nat)
+    (s : Colors) (later : Array VReg) : Colors × Array VReg := Id.run do
+  let params := cfg.flow.params[b]!
+  let mut s := s
+  let mut later := later
+  for r in params do
+    if freePartner cfg s r then s := paint cfg s r .erased else later := later.push r
+  for _ in [:later.size] do
+    s := paint cfg s later.back! .erased
+    later := later.pop
+  let a := cfg.flow.operands
+  let lo := a.reads a.blocks[b]!
+  let hi := a.reads a.blocks[b+1]!
+  let out := cfg.flow.liveOut b
+  for r in params do
+    if h : r.toNat < last.size then
+      let endPos := last[r.toNat]
+      if !(lo < endPos && endPos ≤ hi) && !out.mem r then
+        s := s.mark s.locs[r.toNat]! false
+  return (s,later)
+
+private def paintSlot (cfg : Config) (last : Array Nat) (s : Colors)
+    (pc : Nat) (sl : SinterSlot) : Colors := Id.run do
+  let a := cfg.flow.operands
+  let mut s := s
+  let mut dying := RegLoc.erased
+  let mut latest := 0
+  -- Prefer the highest dying name. SSE scalar operations must instead
+  -- reuse their left operand when possible, preserving NaN payload order.
+  let left := match sl with | .fpSimd _ _ x .. => x | _ => noReg
+  for i in [a.reads pc:a.writes pc] do
+    let r := a.regs[i]!
+    if h : r.toNat < last.size then
+      if last[r.toNat] == i+1 then
         let l := s.locs[r.toNat]!
         s := s.mark l false
-        if r.toNat >= latest then
+        let rank := if r == left then last.size else r.toNat
+        if rank >= latest then
+          latest := rank
           dying := l
-          latest := r.toNat
-      for a in preferred do dying := s.locs[a.toNat]!
-      for d in defs do
-        if cfg.flow.used[d.toNat]?.getD false then s := paint cfg s d dying
+  for i in [a.writes pc:a.reads (pc+1)] do
+    let d := a.regs[i]!
+    if cfg.flow.used[d.toNat]?.getD false then s := paint cfg s d dying
   return s
+
+private def paintBody (cfg : Config) (b : Nat) (last : Array Nat) (s : Colors) : Colors := Id.run do
+  let mut s := s
+  let mut pc := cfg.flow.operands.blocks[b]!
+  for sl in cfg.flow.bodies[b]! do
+    s := paintSlot cfg last s pc sl
+    pc := pc + 1
+  return s
+
+private structure Coloring where
+  colors : Colors
+  last : Array Nat
+  later : Array VReg
+
+private def paintBlock (cfg : Config) (work : Coloring) (id : UInt32) : Coloring :=
+  let b := id.toNat
+  let s := { work.colors with int := {}, vec := {} }
+  let s := (cfg.flow.liveIn b).foldSetBits (fun a r => a.mark a.locs[r.toNat]! true) s
+  let last := lastReads cfg.flow b work.last
+  let (start,scratch) := paintParams cfg b last s work.later
+  ⟨paintBody cfg b last start,last,scratch⟩
+
+private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors :=
+  let nr := fn.numRegs.toNat
+  let init : Coloring := ⟨{ locs := Array.replicate nr .erased },
+    Array.replicate nr 0,Array.emptyWithCapacity (min nr 16)⟩
+  (tree.order.foldl (paintBlock cfg) init).colors
 
 -- A MIN miss in one arm can be expensive if the same unsplit
 -- name is read often in another arm. Compare the two legal colorings
 -- by counting actual frame accesses, without building a conflict graph.
-def blockWeights (depth : Array Nat) : Array Nat := (depth.toList.map (fun d => 8 ^ d)).toArray
-
-private def frameCost (fn : SinterFunc) (flow : FlowFlat) (weights : Array Nat) (c : Colors) : Nat := Id.run do
-  let mut cost := 0
-  for (body, weight) in flow.bodies.toList.zip weights.toList do
-    for s in body do
-      for r in slotUses fn s ++ slotDefs s do
-        match c.locs[r.toNat]? with
-        | some (.spill _) | some (.spill128 _) => cost := cost + weight
-        | _ => pure ()
-  return cost
+def blockWeights (depth : Array Nat) : Array Nat := depth.map (fun d => 8 ^ d)
 
 -- A permutation of whole colors preserves interference and coalescing. Rank
 -- colors by the weighted number of calls they cross, not their first use in
 -- dominator order. Equal costs leave the original ABI preferences intact.
 private def preferSaved (c : Colors) (saved : List UInt8) (freq : Array Nat) : Colors := Id.run do
   let mut costs := Array.replicate c.gprs 0
-  for (l,i) in c.locs.toList.zipIdx do
+  for l in c.locs, i in [:c.locs.size] do
     if let .physGpr p := l then costs := costs.modify p.toNat (· + freq[i]!)
   let pool := (List.range c.gprs).map Nat.toUInt8
   let safe := List.MergeSort.Internal.mergeSortTR₂ (pool.filter saved.contains) fun x y => costs[x.toNat]! <= costs[y.toNat]!
@@ -1027,42 +1065,101 @@ private def preferSaved (c : Colors) (saved : List UInt8) (freq : Array Nat) : C
 -- displace many short-lived operands. Try spilling the least frequently
 -- accessed value per occupied instruction at each pressure peak. Recolor
 -- from scratch so changing an earlier decision cannot invalidate a sibling.
-private def pressureHomes (fn : SinterFunc) (flow : FlowFlat) (ng : Nat)
-    (weights : Array Nat) : Array Bool := Id.run do
-  let nr := fn.numRegs.toNat
-  let mut refs := Array.replicate nr 0
-  let mut spans := Array.replicate nr 0
-  let mut peaks := []
-  for (body,b) in flow.bodies.toList.zipIdx do
-    let mut live := (flow.liveOut b).foldSetBits (fun a r => if Sinter.Opt.Min.gpr fn r then a.push r else a) #[]
-    for s in body.reverse do
-      let defs := slotDefs s
-      let uses := slotUses fn s
-      for r in uses ++ defs do refs := refs.modify r.toNat (· + weights[b]!)
-      for r in defs do live := live.erase r
-      for r in uses do
-        if Sinter.Opt.Min.gpr fn r && !live.contains r then live := live.push r
-      if live.size > ng then
-        for r in live do spans := spans.modify r.toNat (· + 1)
-        peaks := live :: peaks
-  let mut cold := Array.replicate nr false
-  for peak in peaks do
-    let mut active := peak.filter fun r => !cold[r.toNat]!
-    for _ in List.range (active.size - ng) do
-      -- Newest first on ties, without reversing a snapshot per slot.
-      let victim := active.foldr (init := active.back?.getD noReg) fun y x =>
-        if refs[x.toNat]! * spans[y.toNat]! <= refs[y.toNat]! * spans[x.toNat]! then x else y
-      cold := cold.set! victim.toNat true
-      active := active.erase victim
+private structure Pressure where
+  refs : Array Nat
+  spans : Array Nat
+  peaks : Array (Array VReg) := #[]
+
+private def liveBefore (fn : SinterFunc) (a : Operands) (pc : Nat)
+    (live : Array VReg) : Array VReg := Id.run do
+  let mut live := live
+  for i in [a.writes pc:a.reads (pc+1)] do live := live.erase a.regs[i]!
+  for i in [a.reads pc:a.writes pc] do
+    let r := a.regs[i]!
+    if Sinter.Opt.Min.gpr fn r && !live.contains r then live := live.push r
+  return live
+
+private def countPeak (p : Pressure) (live : Array VReg) (weight : Nat) : Pressure := Id.run do
+  -- Weight the capacity freed as well as the uses lost. An outer
+  -- value occupying a register throughout a hot loop can displace
+  -- many more reads than one spanning an equally long exit path.
+  let mut spans := p.spans
+  for r in live do spans := spans.set! r.toNat (spans[r.toNat]! + weight)
+  return { p with spans, peaks := p.peaks.push live }
+
+private def countBlock (fn : SinterFunc) (flow : FlowFlat) (ng weight b : Nat)
+    (p : Pressure) : Pressure := Id.run do
+  let a := flow.operands
+  let start := a.blocks[b]!
+  let stop := a.blocks[b+1]!
+  let mut refs := p.refs
+  -- A spilled block argument also needs a write on entry. Charge it
+  -- at the header frequency, including updates on loop back edges.
+  for x in flow.params[b]! do
+    if h : x.toNat < refs.size then refs := refs.set x.toNat (refs[x.toNat] + weight)
+  for i in [a.reads start:a.reads stop] do
+    let r := a.regs[i]!.toNat
+    if h : r < refs.size then refs := refs.set r (refs[r] + weight)
+  let mut p := { p with refs }
+  let mut live := (flow.liveOut b).foldSetBits
+    (fun a r => if Sinter.Opt.Min.gpr fn r then a.push r else a) #[]
+  for j in [:stop-start] do
+    live := liveBefore fn a (stop-1-j) live
+    if live.size > ng then p := countPeak p live weight
+  return p
+
+private def spillPeak (refs spans : Array Nat) (ng : Nat) (cold : Array Bool)
+    (peak : Array VReg) : Array Bool := Id.run do
+  let mut cold := cold
+  let mut active := peak.filter fun r => !cold[r.toNat]!
+  for _ in [:active.size - ng] do
+    -- Newest first on ties, without reversing a snapshot per slot.
+    let victim := active.foldr (init := active.back?.getD noReg) fun y x =>
+      if refs[x.toNat]! * spans[y.toNat]! <= refs[y.toNat]! * spans[x.toNat]! then x else y
+    cold := cold.set! victim.toNat true
+    active := active.erase victim
   return cold
 
-private def traffic (fn : SinterFunc) (flow : FlowFlat) (weights freq : Array Nat)
-    (saved : List UInt8) (c : Colors) : Nat := Id.run do
-  let mut cost := frameCost fn flow weights c
-  for (l,i) in c.locs.toList.zipIdx do
-    if let .physGpr p := l then
-      if !saved.contains p then cost := cost + 2 * freq[i]!
-  return cost
+private def pressure (fn : SinterFunc) (flow : FlowFlat) (ng : Nat)
+    (weights : Array Nat) : Pressure := Id.run do
+  let nr := fn.numRegs.toNat
+  let mut p : Pressure := { refs := Array.replicate nr 0, spans := Array.replicate nr 0 }
+  for b in [:flow.bodies.size] do p := countBlock fn flow ng weights[b]! b p
+  return p
+
+private def Pressure.homes (p : Pressure) (ng : Nat) (refs : Array Nat) : Array Bool :=
+  p.peaks.foldr (fun peak cold => spillPeak refs p.spans ng cold peak) (Array.replicate refs.size false)
+
+-- A volatile color incurs both a save and a reload at each live-through
+-- call. Estimate the *additional* traffic of evicting that value. The
+-- following recoloring may move other values between banks, so accept
+-- the trial only after computing the cost of its actual assignments.
+private def volatileCost (saved : List UInt8) (freq : Array Nat) (i : Nat) : RegLoc → Nat
+  | .physGpr p => if saved.contains p then 0 else 2 * freq[i]!
+  | _ => 0
+
+private def evictionCosts (refs freq : Array Nat) (saved : List UInt8) (c : Colors) :
+    Array Nat := Id.run do
+  let mut costs := refs
+  for l in c.locs, i in [:c.locs.size] do
+    let credit := volatileCost saved freq i l
+    if credit != 0 then costs := costs.set! i (refs[i]! - credit)
+  return costs
+
+-- Reuse the weighted read/write histogram across trials instead of
+-- rescanning the entire operand stream for every coloring. Break ties
+-- by the number of distinct stack-assigned values.
+private def traffic (refs freq : Array Nat) (saved : List UInt8) (c : Colors) :
+    Nat × Nat := Id.run do
+  let mut cost := 0
+  let mut count := 0
+  for l in c.locs, i in [:c.locs.size] do
+    match l with
+    | .spill _ | .spill128 _ =>
+      cost := cost + refs[i]!
+      count := count + 1
+    | _ => cost := cost + volatileCost saved freq i l
+  return (cost,count)
 
 /-! Tree traversal, coalescing and loop costs determine preferences. Allocate
 from those preferences using simultaneous live ranges as constraints. A phase
@@ -1088,6 +1185,27 @@ def link (a : Index) (rs : List VReg) : Index :=
 
 def index (n : Nat) (ps : Phases) : Index :=
   ps.foldl link (Array.replicate n [])
+
+-- A phase whose preferences occupy distinct bits cannot constrain
+-- priority. Larger banks may collide modulo 64. Such rows still use
+-- the exact index, so the bit assignment need not be injective.
+@[inline] def colorBit (l : RegLoc) : UInt64 :=
+  let n : UInt64 := match l with
+    | .physGpr i => i.toUInt64
+    | .physSimd i => 16 + i.toUInt64
+    | .spill i => 32 + i.toUInt64
+    | .spill128 i => 56 + i.toUInt64
+    | .erased => 63
+  1 <<< n
+
+def distinctBits (prefs : Array RegLoc) : List VReg → UInt64 → Bool
+  | [], _ => true
+  | r :: rs, seen =>
+    let next := seen ||| colorBit (prefs[r.toNat]?.getD .erased)
+    next != seen && distinctBits prefs rs next
+
+def conflicts (prefs : Array RegLoc) (ps : Phases) : Phases :=
+  ps.filter fun rs => !distinctBits prefs rs 0
 
 def vector (t : ValTy) := t == .f32 || t == .f64 || t == .v128
 
@@ -1152,7 +1270,7 @@ def pool (fn : SinterFunc) (ng nv : Nat) (g v : UInt8) (k w : UInt16)
   let ins := (inputs blocks).getD []
   let ps := blocks.flatMap (phases fn ins)
   ⟨fn.numRegs, cap ng g, cap nv v, k, w, prefs,
-    (fn.decodeAllSlots.getD []).flatMap (slotUses fn), index fn.numRegs.toNat ps⟩
+    (fn.decodeAllSlots.getD []).flatMap (slotUses fn), index fn.numRegs.toNat (conflicts prefs ps)⟩
 
 end Homes
 
@@ -1173,19 +1291,27 @@ private def preferences (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng n
     let mut freq := Array.replicate fn.numRegs.toNat 0
     if !pts.calls.isEmpty then
       let mut sites := Array.replicate fn.numRegs.toNat 0
-      for (body,b) in flow.bodies.toList.zipIdx do
+      for body in flow.bodies, b in [:flow.bodies.size] do
         for sl in body do
           if let .call _ _ tok .. := sl then sites := sites.setIfInBounds tok.toNat weights[b]!
       for (tok,rs) in pts.calls do
         for r in rs do freq := freq.modify r.toNat (· + sites[tok.toNat]?.getD 0)
       c := preferSaved c saved freq
     if c.spills != 0 then
-      let minPlan := Sinter.Opt.Min.planUsing ls fn flow tree ng ng true
-      let mut best := traffic fn flow weights freq saved c
-      for homes in [minPlan.cold, pressureHomes fn flow ng weights] do
+      let cold := Sinter.Opt.Min.coldHomes ls fn flow tree ng
+      let p := pressure fn flow ng weights
+      let density := p.homes ng p.refs
+      let mut trials := if cold == density then [cold] else [cold,density]
+      if !pts.calls.isEmpty then
+        let net := evictionCosts p.refs freq saved c
+        if net != p.refs then
+          let adjusted := p.homes ng net
+          if !trials.contains adjusted then trials := trials ++ [adjusted]
+      let mut best := traffic p.refs freq saved c
+      for homes in trials do
         let trial := preferSaved (color fn tree {cfg with cold := homes}) saved freq
-        let cost := traffic fn flow weights freq saved trial
-        if cost < best then
+        let cost := traffic p.refs freq saved trial
+        if cost.1 < best.1 || (cost.1 == best.1 && cost.2 < best.2) then
           c := trial
           best := cost
   return c

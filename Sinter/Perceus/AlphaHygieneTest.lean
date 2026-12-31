@@ -19,21 +19,20 @@ def released : RcHeap :=
 def repaired := freshenModule Production.shadow
 
 set_option maxRecDepth 8192 in
-/-- #tooth. The scalar result conceals an orphan at address zero. -/
+/-- #tooth. Even a raw reset now releases both boxes. The checker
+still requires distinct binders, so the frontend freshens the source. -/
 theorem tooth_shadow :
     NoShadowDecl Production.shadow.funcs[0]! = false ∧
     accepted Production.shadow = false ∧
     evalPureModule 4 Production.shadow inputs = some (.scalar 42) ∧
-    ¬ Production.Sound Production.shadow inputs (.scalar 42) ∧
-    (∀ n, evalRcModule (n+4) (perceusCompileModule Production.shadow) inputs =
-      .ok (.scalar 42,leaked)) ∧
-    ¬ Exact leaked (.scalar 42) := by
-  refine ⟨?_, rfl, Production.tooth_shadow.1, Production.tooth_shadow.2, fun _ => rfl, fun bad => ?_⟩
-  · simp [Production.shadow, NoShadowDecl, AlphaHygiene.markAll, AlphaHygiene.mark,
-      AlphaHygiene.scan, AlphaHygiene.scanArms, BitSet.contains_insert, BitSet.contains_empty]
-  have h := bad.free_of_scalar 0
-  change HeapCell.live 1 (.ctor 2 []) = .free at h
-  contradiction
+    (∀ n, evalRcModule (n+4) Production.shadowBefore inputs = .ok (.scalar 42,leaked)) ∧
+    ¬ Exact leaked (.scalar 42) ∧ Production.Sound Production.shadow inputs (.scalar 42) ∧
+    (∀ n, evalRcModule (n+5) (perceusCompileModule Production.shadow) inputs =
+      .ok (.scalar 42,released)) := by
+  obtain ⟨pureRun,old,leak,now⟩ := Production.tooth_shadow
+  refine ⟨?_, rfl, pureRun, old, leak, now, fun _ => rfl⟩
+  simp [Production.shadow, NoShadowDecl, AlphaHygiene.markAll, AlphaHygiene.mark,
+    AlphaHygiene.scan, AlphaHygiene.scanArms, BitSet.contains_insert, BitSet.contains_empty]
 
 set_option maxRecDepth 8192 in
 theorem repaired_accepted : accepted repaired = true := rfl

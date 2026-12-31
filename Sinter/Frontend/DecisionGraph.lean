@@ -24,8 +24,8 @@ inductive Term where
   | bind (value body : Term)
   | proj (i : Nat) (obj : Term)
   | erased
-  | trap
-  deriving Inhabited
+  | str (s : String)
+  deriving Inhabited, BEq, Hashable
 
 structure Row where
   id : Nat
@@ -95,7 +95,7 @@ private def lower (t : InternTable) (hs : Headers) : Nat → KExpr → Except St
     | .letE _ _ v b => return .bind (← lower t hs k v) (← lower t hs k b)
     | .proj _ i obj => return .proj i (← lower t hs k obj)
     | .sort .. | .forallE .. => return .erased
-    | .lit (.strVal _) => return .trap
+    | .lit (.strVal s) => return .str s
     | .fvar _ => throw "free variable"
 
 private def recRow (t : InternTable) (hs : Headers) (r : KRecVal) : Except String Row := do

@@ -135,25 +135,35 @@ structure Store where
   ssaHits : Nat := 0
   origins : Array LoopOrigins := #[]
 
+/-- The CLI supplies maps proved equal to the sequential ones before
+using the lowering result as a heap origin. -/
+structure Schedule where
+  map : {α β : Type} → (α → β) → List α → List β := fun {_ _} => List.map
+
+private def rcRow (old : Store) (keep : String → Bool) (a : CallTable)
+    (budget : AnfFunDecl → Nat) (item : AnfFunDecl × Nat) : Option RC × Bool × AnfFunDecl :=
+  let (d,i) := item
+  let fuel := budget d
+  if !keep d.name then (none,false,rc a fuel d) else
+  let hit := old.rcRows[i]?.join.bind (·.get? a fuel d)
+  let result := match hit with
+    | some saved => saved
+    | none => ⟨rc a fuel d,rfl⟩
+  (some ⟨d,fuel,a,result.val,result.property⟩,hit.isSome,result.val)
+
 def compileRC (old : Store) (keep : String → Bool) (ds : List AnfFunDecl)
-    (budget : AnfFunDecl → Nat) : Store × List AnfFunDecl := Id.run do
+    (budget : AnfFunDecl → Nat) (schedule : Schedule := {}) : Store × List AnfFunDecl := Id.run do
   let a := (shareTable old.rcRows (CallTable.make ds)).val
+  if !ds.any (fun d => keep d.name) then
+    let out := schedule.map (fun d => rc a (budget d) d) ds
+    return ({rcRows := Array.replicate ds.length none},out)
   let mut rows := #[]
   let mut hits := 0
   let mut out := #[]
-  for d in ds do
-    let fuel := budget d
-    unless keep d.name do
-      out := out.push (rc a fuel d)
-      rows := rows.push none
-      continue
-    let hit := old.rcRows[rows.size]?.join.bind (·.get? a fuel d)
-    if hit.isSome then hits := hits+1
-    let result := match hit with
-      | some saved => saved
-      | none => ⟨rc a fuel d,rfl⟩
-    out := out.push result.val
-    rows := rows.push (some (⟨d,fuel,a,result.val,result.property⟩ : RC))
+  for (row,hit,d) in schedule.map (rcRow old keep a budget) ds.zipIdx do
+    rows := rows.push row
+    if hit then hits := hits+1
+    out := out.push d
   return ({rcRows := rows, rcHits := hits},out.toList)
 
 def step (old : Store) (keep : String → Bool) (next : Store) (a : CallTable)
@@ -170,5 +180,57 @@ def step (old : Store) (keep : String → Bool) (next : Store) (a : CallTable)
   else
     let (os,out) := Sinter.Core.NatLoopUnswitch.lowerWithOrigins a c d
     ({next with ssaRows := next.ssaRows.push none, origins := next.origins.push os},out)
+
+-- Before the pool fills, only a literal or a box/array with no variable
+-- fields can start a new chain of closed children in this procedure.
+mutual
+private def mayIntern : AnfExp → Bool
+  | .letVal _ (.runtimeCall (.natLiteral _) _) _ _ => true
+  | .letVal _ (.ctorBox _ xs) b _ | .letVal _ (.mkArray xs) b _ =>
+    (!xs.isEmpty && xs.all (fun | .scalar _ => true | _ => false)) || mayIntern b
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => mayIntern b
+  | .ifScalar _ a b | .jp _ _ a b => mayIntern a || mayIntern b
+  | .cases _ as d => armsMayIntern as || (match d with | some b => mayIntern b | none => false)
+  | _ => false
+private def armsMayIntern : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => mayIntern b || armsMayIntern as
+end
+
+private abbrev Output := Store × SinterFunc × ClosedTable
+
+/-- Assign the exact incoming constant pool to each row in source order.
+Only potential publishers need to run during planning. Once full the
+pool is immutable. Validate every prediction at commit so that a new
+kind of literal cannot give a later row a stale address or cache key. -/
+def lowerRows (schedule : Schedule) (old : Store) : LowerRows Store :=
+  fun run initial calls context ds => Id.run do
+    let calls := (shareTable old.ssaRows calls).val
+    let mut table : ClosedTable := []
+    let mut full := false
+    let mut jobs : Array (LowerContext × AnfFunDecl × Option Output) := #[]
+    for (d,i) in ds do
+      let c := context table d i
+      if !full && c.enabled && c.runtimeSize > runtimeTransferIdx.toNat && mayIntern d.body then
+        let out := run {} calls c d
+        table := out.2.2
+        full := decide (table.length ≥ closedCapacity)
+        jobs := jobs.push (c,d,some out)
+      else
+        jobs := jobs.push (c,d,none)
+    let work := fun (item : LowerContext × AnfFunDecl × Option Output) =>
+      let (c,d,ready) := item
+      (c,d,match ready with | some out => out | none => run {} calls c d)
+    let mut st := initial
+    let mut fs := []
+    let mut actual : ClosedTable := []
+    for (c,d,out) in schedule.map work jobs.toList do
+      let (row,fn,next) := if withPtrEq c.table actual (fun _ => decide (c.table = actual))
+          (by rintro rfl; simp) then out else run {} calls {c with table := actual} d
+      actual := next
+      st := {st with ssaRows := st.ssaRows ++ row.ssaRows, ssaHits := st.ssaHits + row.ssaHits,
+                     origins := st.origins ++ row.origins}
+      fs := fn :: fs
+    return (st,fs,actual)
 
 end Sinter.Frontend.UnitLower

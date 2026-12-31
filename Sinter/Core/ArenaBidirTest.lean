@@ -65,6 +65,26 @@ def tree (e : AnfExp) : Option AnfExp := do
   let (i,a) ← optimize e
   unpackExp a i
 
+private def barrierChecks : Bool := Id.run do
+  let mut a := ({} : AnfArena).push {op := .nil}
+  a := a.push {op := .jp, x := 5, args := #[0,1000000,0]}
+  a := a.push {op := .jp, x := 5}
+  a := a.push {op := .reset, args := #[0,3,0,0,4,0]}
+  let fields := Array.range 65 |>.flatMap fun j => #[0,(j+10).toUInt32,0]
+  a := a.push {op := .arm, args := fields, r := 0}
+  let s := Bidir.index a
+  unless s.joins.get? 5 == some 0xffffffff && (s.atVar 1000000).fact == some .Top &&
+      (s.atVar 3).fact == none && (s.atVar 4).fact == some .Top do return false
+  let s := s.note 73 .UsedAsTagOnly false
+  let c := (Bidir.caseUse a s 2 a.size 4 0 false).atVar 2
+  unless c.demand == .FieldsDemanded 0x8000000000000000 0 && c.borrow do return false
+  let escaped := fun a s i => ((Bidir.caseUse a s 2 6 i 0 false).atVar 2).demand == .EscapesWhole
+  return escaped a (s.note 74 .UsedAsTagOnly false) 4 &&
+    escaped (a.push {op := .arm, args := #[1,2,3]}) s 5 &&
+    escaped (a.push {op := .arm, r := 5}) s 5
+
+#guard barrierChecks
+
 def checks : Bool := Id.run do
   -- Exercise the declaration adapter with sparse global worker IDs.
   let body := AnfExp.letVal 1000000 (.ctorBox 7 [.scalar 4,.scalar 42])

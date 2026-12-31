@@ -344,4 +344,21 @@ theorem forged_slot :
     out.funcs.length = 3 ∧ word out [.scalar 15,.pap 3 1 []] = none ∧
     word out [.scalar 15,.pap 2 2 [.scalar 0]] = some 42 := by decide +kernel
 
+/-- Two copies each fit the callee and growth budgets. The wide join
+already consumes most of the caller's total budget. Retain both call
+boundaries there, and still expand the same pair in a small caller. -/
+private def pair (width : Nat) : AnfFunDecl :=
+  { name := "branch", params := [(0,.owned)]
+    body := .jp 1 ((List.range width).map (· + 2)) (.ret (.scalar 0))
+      (.ifScalar (.var 0) (.tailCall 1 [.var 0]) (.tailCall 1 [.scalar 3])) }
+
+set_option maxRecDepth 32768 in
+theorem aggregate_growth :
+    let rhs := AnfRhs.prim .add (.var 0) (.scalar 1)
+    let plus := {inc with signature := {}, body := .letVal 1 rhs (.ret (.var 1))}
+    let plan : Inline.Plan := {cost := fun _ _ => 16, hot := false, growth := 768}
+    let expand := fun n => Inline.visit [pair n,plus] plan (pair n)
+    Inline.size (pair 250).body = 255 ∧ (expand 250).isNone = true ∧
+      (expand 2).any (fun a => (Inline.edges a.exp).isEmpty) = true := by decide +kernel
+
 end Sinter.Perceus.InlineTest

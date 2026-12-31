@@ -299,12 +299,19 @@ def producers (ds : Table) : List (Nat × Inline.Plan) :=
 
 private def limits : Specialize.Limits := {fuseCases := true}
 
-def expose : Nat → AnfModule → AnfModule
+abbrev DeclMap := (AnfFunDecl → AnfFunDecl) → List AnfFunDecl → List AnfFunDecl
+
+private def simplifyWith (map : DeclMap) (m : AnfModule) :=
+  {m with funcs := map (Specialize.simplifyDecl m.funcs limits) m.funcs}
+
+def exposeWith (map : DeclMap) : Nat → AnfModule → AnfModule
   | 0,m => m
   | k+1,m =>
     let todo := producers m.funcs
     if todo.isEmpty then m else
-      expose k (Specialize.simplify {m with funcs := Inline.sweep m.funcs todo} limits)
+      exposeWith map k (simplifyWith map {m with funcs := Inline.sweep m.funcs todo})
+
+abbrev expose := exposeWith List.map
 
 theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
@@ -312,7 +319,7 @@ theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVa
   induction k generalizing m with
   | zero => rfl
   | succ k ih =>
-    rw [expose]
+    rw [expose,exposeWith]
     dsimp only
     split
     · rfl
@@ -321,13 +328,55 @@ theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVa
 
 /-- Preserve the closed producer before CPR replaces its case by saved
 lanes. Further specialization operates on the existing procedure table. -/
-def prepare (m : AnfModule) := expose 6 (Specialize.simplify (LoopInvariant.run m) limits)
+def prepareWith (map : DeclMap) (m : AnfModule) :=
+  exposeWith map 6 (simplifyWith map (LoopInvariant.run m))
+
+def prepare := prepareWith List.map
 
 theorem prepare_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
     (∃ i, evalPureModule i (prepare m) args = some v) :=
   (LoopInvariant.sound m args v).trans
     ((Specialize.simplify_sound _ limits args v).trans (expose_sound _ _ _ _))
+
+/-- Call arity can leave a saturated tail call inside a lexical join.
+Count occurrences, including PAPs, before choosing any targets. Walk
+callees first so a chain is charged at its actual residual size. -/
+private def liftedPlan (ds : Table) (roots : List Nat) : List (Nat × Inline.Plan) := Id.run do
+  let table := ds.toArray
+  let graph := table.map (Inline.edges ·.body)
+  let mut uses := Array.replicate table.size 0
+  for es in graph do
+    for f in es do
+      if f < uses.size then uses := uses.modify f (· + 1)
+  let groups := Inline.components graph
+  let mut targets := Array.replicate table.size false
+  for group in groups do
+    let [f] := group | continue
+    if uses[f]! != 1 || roots.contains f || graph[f]!.contains f then continue
+    let d := table[f]!
+    if d.name.startsWith "_lam_" && Inline.size d.body + d.params.length ≤ 64 then
+      targets := targets.set! f true
+  return groups.flatten.filterMap fun i => Id.run do
+    let refs := graph[i]!
+    unless refs.any (fun f => targets[f]?.getD false) do return none
+    let escapes := Inline.refs true table[i]!.body
+    let direct := refs.filter fun f => targets[f]?.getD false && !escapes.contains f
+    if direct.isEmpty then return none
+    return some (i,{cost := fun _ f => if direct.contains f then 64 else 0, hot := false})
+
+/-- Use the inliner's checked renaming and return join. A straight
+spine can substitute the result directly. The ordinary depth, aggregate
+growth and absolute body limits apply even to single-use workers. -/
+def contifyLifted (m : AnfModule) (exports : List Nat) : AnfModule :=
+  let plan := liftedPlan m.funcs (m.entryFunc :: exports)
+  {m with funcs := Inline.sweep m.funcs plan}
+
+theorem contifyLifted_sound (m : AnfModule) (exports : List Nat) (f : Nat)
+    (args : List PureVal) (v : PureVal) :
+    (∃ i, C m.funcs f args i = some v) ↔
+    (∃ i, C (contifyLifted m exports).funcs f args i = some v) :=
+  Inline.sweep_sound _ _ _ _ _
 
 private def makesRecord := anyRhs fun
   | .ctorBox 0 (_::_::_) => true
@@ -402,7 +451,9 @@ private def observesIdentity := anyRhs fun
   | .runtimeCall (.ref .ptrEq) _ => true
   | _ => false
 
-def run (m : AnfModule) := (pipeline (!m.funcs.any (observesIdentity ·.body))).run m
+def passFor (m : AnfModule) := pipeline (!m.funcs.any (observesIdentity ·.body))
+
+def run (m : AnfModule) := (passFor m).run m
 
 theorem sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔

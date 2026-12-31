@@ -75,8 +75,89 @@ private def arrays : List AnfFunDecl :=
     body := .letVal 0 (.ctorBox 3 [.scalar 9]) <|
       .letVal 1 (.mkArray [.var 0,.scalar 4]) (.ret (.var 1))}]
 
+-- Late projection in an exhaustive arm. Only the first child needs a
+-- reset. Its sibling must survive both the fast and shared-parent paths.
+private def updateChild : AnfFunDecl :=
+  let arm := AnfExp.letVal 4 (.ctorBox 6 [.var 3]) <|
+    .letVal 5 (.projField 0 1) <|
+    .letVal 6 (.ctorBox 2 [.var 4,.var 5]) (.ret (.var 6))
+  {name := "updateChild", params := [(0,.owned)]
+   body := .letVal 1 (.projField 0 0) (.cases 1 [.mk 5 false [3] arm] none)}
+
+private def readTwice (shadow : Bool) : AnfFunDecl :=
+  let exit := AnfExp.letVal 7 (.ctorBox 6 [.var 6]) (.ret (.var 7))
+  let again := AnfExp.letVal 4 (.projField 0 0) <|
+    .cases 4 [.mk 5 false [5] (.jmp 8 [.var 5])] none
+  let arm := AnfExp.jp 8 [6] exit
+    (if shadow then .letVal 3 (.atom (.scalar 999)) again else again)
+  {name := if shadow then "shadowPayload" else "readTwice", params := [(0,.owned)]
+   body := .letVal 1 (.projField 0 0) (.cases 1 [.mk 5 false [3] arm] none)}
+
+-- Only the selected branch can consume the child. The other branch
+-- still returns the original parent with its original edge.
+private def conditionalChild : AnfFunDecl :=
+  let exit := AnfExp.letVal 7 (.ctorBox 6 [.var 6]) (.ret (.var 7))
+  let use := AnfExp.jp 8 [6] exit <|
+    .letVal 8 (.atom (.scalar 0)) <|
+    .letVal 4 (.projField 0 0) <|
+    .cases 4 [.mk 5 false [5] (.jmp 8 [.var 5])] none
+  {name := "conditionalChild", params := [(0,.owned)]
+   body := .letVal 1 (.projField 0 0) <|
+     .cases 1 [.mk 5 false [3] (.ifScalar (.var 3) use (.ret (.var 0)))] none}
+
+private def passSum : AnfFunDecl :=
+  let branch := AnfExp.cases 2 [.mk 0 true [] (.jmp 2 [.scalar 9]),
+    .mk 1 false [3] (.jmp 2 [.var 3])] none
+  let use := AnfExp.jp 2 [4] (.ret (.var 4)) branch
+  {name := "passSum", params := [(0,.owned),(1,.owned)]
+   body := .jp 1 [2] use (.ifScalar (.var 0)
+     (.letVal 5 (.ctorBox 1 [.var 1]) (.jmp 1 [.var 5])) (.jmp 1 [.scalar 0]))}
+
+private def nested : List AnfFunDecl :=
+  [{name := "pushRow", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.arrayGet 0 (.var 1)) <|
+      .letVal 3 (.arrayPushCow 2 (.scalar 6)) <|
+      .letVal 4 (.arraySetCow 0 (.var 1) (.var 3)) (.ret (.var 4))},
+   {name := "keepLength", params := [(0,.owned)]
+    body := .letVal 1 (.arrayGet 0 (.scalar 0)) <|
+      .letVal 2 (.arrayGet 0 (.scalar 0)) <|
+      .letVal 3 (.arrayPushCow 2 (.scalar 6)) <|
+      .letVal 4 (.arrayLen 1) <|
+      .letVal 5 (.arraySetCow 0 (.scalar 0) (.var 3)) <|
+      .letVal 6 (.ctorBox 0 [.var 4,.var 5]) (.ret (.var 6))},
+   {name := "readSibling", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.arrayGet 0 (.scalar 0)) <|
+      .letVal 3 (.arrayGet 0 (.var 1)) <|
+      .letVal 4 (.arrayLen 3) <|
+      .letVal 5 (.arrayPushCow 2 (.var 4)) <|
+      .letVal 6 (.arrayGet 0 (.var 1)) <|
+      .letVal 7 (.arraySetCow 0 (.scalar 0) (.var 5)) <|
+      .letVal 8 (.arrayLen 6) <|
+      .letVal 9 (.ctorBox 0 [.var 8,.var 7]) (.ret (.var 9))},
+   {name := "writeElsewhere", params := [(0,.owned)]
+    body := .letVal 1 (.arrayGet 0 (.scalar 0)) <|
+      .letVal 2 (.arrayPushCow 1 (.scalar 6)) <|
+      .letVal 3 (.arraySetCow 0 (.scalar 1) (.var 2)) (.ret (.var 3))}]
+
+-- Evaluate the scheduled declaration itself. Count the clear, inner
+-- push and restore. A shared outer array must preserve its entire row.
+private def runNested (owners : Nat) (old : UInt64) :=
+  let d := perceusCompileDecl [] nested[0]! 32 true
+  evalRcExp 32 [] {cells := #[.live 1 (.array [.scalar old]), .live owners (.array [.ptr 0])]}
+    {owned := [(0,.ptr 1),(1,.scalar 0)]} [] d.body
+
+set_option maxRecDepth 16384 in
+example (old : UInt64) :
+    runNested 1 old = .ok (.ptr 1, {cells := #[
+      .live 1 (.array [.scalar old,.scalar 6]), .live 1 (.array [.ptr 0])], reuseHits := 3}) ∧
+    runNested 2 old = .ok (.ptr 2, {freshAllocs := 2, reuseHits := 1, cells := #[
+      .live 1 (.array [.scalar old]), .live 1 (.array [.ptr 0]),
+      .live 1 (.array [.ptr 3]), .live 1 (.array [.scalar old,.scalar 6])]}) := by
+  exact ⟨rfl,rfl⟩
+
 private def src : AnfModule :=
-  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target,pushRecord] ++ arrays,0⟩
+  ⟨[grow,shrink,consume,spine,baseCase,reader,temporary false,temporary true,target,pushRecord,
+    updateChild,readTwice false,readTwice true,conditionalChild,passSum] ++ arrays ++ nested,0⟩
 
 private def rc := perceusCompileModule src true
 

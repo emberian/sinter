@@ -8,7 +8,7 @@ dir=build/bignat
 root=$(LEAN_NUM_THREADS=2 lean --print-prefix)
 lib=$root/lib/lean/Init
 compiler=${SINTERC:-.lake/build/bin/sinterc}
-for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactFused exactBits exactEq exactCompare exactOps exactSignedOrd exactFloat exactFloatLiteral; do
+for entry in exactFactorial fieldTest fieldModulus exactArithmetic exactAlias exactShift exactSigned exactIntProd exactWord exactFused exactLiteral exactDigits exactPred exactPredReuse exactResidue exactBits exactEq exactCompare exactOps exactSignedOrd exactFloat exactFloatLiteral; do
   "$compiler" compile-olean "$lib/Prelude.olean" "$dir/Exact.olean" --entry "$entry" --exe -o "$dir/$entry" || exit 1
 done
 "$compiler" compile-olean "$lib/Prelude.olean" "$lib/Data/SInt/Basic.olean" "$dir/Exact.olean" \
@@ -54,6 +54,12 @@ check('fieldModulus',want=P)
 check('fieldTest',7,want=(1<<128)+77)
 rng=random.Random(4255)
 pairs=[(0,0),(0,1),(6,3),(2**62-1,1),(2**62,2**62-1),(2**61,2**61-1),(2**128,0),(2**255-19,19),(2**256-1,2**128-1),(2**128,2**128)]+[(rng.getrandbits(rng.randrange(1,650)),rng.getrandbits(rng.randrange(1,400))) for _ in range(25)]
+for x,y in pairs + [(2**62-1,2**62-1),(2**62,3),(2**130+3,2**130+3),(3,7)]:
+    check('exactLiteral',x,y,want=((x+y)%17,(x+y)%(2**62-1)))
+    check('exactDigits',x,want=(x//64,x//4%16))
+    check('exactPred',x,want=x-1 if x else 42)
+    check('exactPredReuse',x,want=(x-1,x) if x else (0,42))
+    check('exactResidue',x,want=41 if x%128==3 else 42)
 for x,y in pairs:
     check('exactArithmetic',x,y,want=divmod(x,y) if y else (0,x))
     check('exactAlias',x,want=(2*x,x))

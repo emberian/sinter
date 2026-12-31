@@ -12,17 +12,25 @@ structure Accepted {W : Type} (check : ByteArray → W → Bool) where
   witness : W
   accepted : check code witness = true
 
-def replayOnce {W : Type} (check : ByteArray → W → Bool) :
+abbrev ReplayCheck {W : Type} (check : ByteArray → W → Bool) :=
+  (code : ByteArray) → (w : W) → IO {v : Bool // v = check code w}
+
+def replayOnceUsing {W : Type} (check : ByteArray → W → Bool) (run : ReplayCheck check) :
     IO ((code : ByteArray) → W → IO (Option { w // check code w = true })) := do
   let previous ← IO.mkRef (none : Option (Accepted check))
   return fun code w => do
     if let some old ← previous.get then
       if eq : code == old.code then
         return some ⟨old.witness, by rw [beq_iff_eq.mp eq]; exact old.accepted⟩
-    if ok : check code w then
+    let result ← run code w
+    if hit : result.val then
+      have ok := result.property.symm.trans hit
       previous.set (some ⟨code,w,ok⟩)
       return some ⟨w,ok⟩
     return none
+
+def replayOnce {W : Type} (check : ByteArray → W → Bool) :=
+  replayOnceUsing check fun code w => pure ⟨check code w,rfl⟩
 
 open Sinter.Ir Sinter.Backend
 

@@ -2305,20 +2305,39 @@ def extractFunc := proc "bytes_extract" .extract fun xs => do
 def appendFunc := proc "bytes_append" .append fun xs => do
   endRet (← invoke .copy [xs[0]!,xs[1]!,← constI64 0,← size xs[0]!,← size xs[1]!])
 
+/-- Compare the initialized prefix only. The main loop starts at offset
+    zero and stops at the largest multiple of eight at most `n`. Neither
+    operand needs a terminator or initialized capacity padding. -/
 def equalFunc := proc "bytes_equal" .equal fun xs => do
-  let n ← size xs[0]!
-  let loop ← reserveBlock [.i64]
-  let step ← reserveBlock
+  let a := xs[0]!
+  let b := xs[1]!
+  let lengths ← reserveBlock
+  let words ← reserveBlock [.i64]
+  let word ← reserveBlock
+  let bytes ← reserveBlock [.i64]
+  let byte ← reserveBlock
   let no ← reserveBlock
   let yes ← reserveBlock
-  endBrCond (← cmp .eq n (← size xs[1]!)) loop [← constI64 0] no []
-  enterBlock loop
+  endBrCond (← cmp .eq a b) yes [] lengths []
+  enterBlock lengths
+  let n ← size a
+  let stop ← aluI .and64 n 0xfffffffffffffff8
+  endBrCond (← cmp .eq n (← size b)) words [← constI64 0] no []
+  enterBlock words
   obs 95
-  let i := loop.params[0]!
-  endBrCond (← cmp .ult i n) step [] yes []
-  enterBlock step
-  let eq ← cmp .eq (← byteAt xs[0]! i) (← byteAt xs[1]! i)
-  endBrCond eq loop [← aluI .add64 i 1] no []
+  let i := words.params[0]!
+  endBrCond (← cmp .ult i stop) word [] bytes [i]
+  enterBlock word
+  let x ← load64 0 (← alu .add64 a i) ArrayLayout.dataOff
+  let y ← load64 0 (← alu .add64 b i) ArrayLayout.dataOff
+  endBrCond (← cmp .eq x y) words [← aluI .add64 i 8] no []
+  enterBlock bytes
+  obs 95
+  let j := bytes.params[0]!
+  endBrCond (← cmp .ult j n) byte [] yes []
+  enterBlock byte
+  let eq ← cmp .eq (← byteAt a j) (← byteAt b j)
+  endBrCond eq bytes [← aluI .add64 j 1] no []
   enterBlock no
   endRet (← constI64 0)
   enterBlock yes

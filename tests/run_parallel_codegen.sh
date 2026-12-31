@@ -48,8 +48,16 @@ for jobs in 1 16; do
   [[ $("$dir/tree" 8) == 4608 ]]
   "$cli" compile-olean --lib-list "$out/libs" "$out/io.olean" --entry main --jobs "$jobs" \
     --allow-partial --fuel 4096 --exe --verify --target x86_64 -o "$dir/io"
+  # Compare the uncached sequential walk with a newly indexed parallel walk.
+  for isa in x86_64 arm64; do
+    opts=(--no-catalog)
+    if [[ $jobs == 16 ]]; then opts=(--catalog "$dir/$isa.bin"); fi
+    "$cli" compile-olean --lib-list "$out/libs" "$out/io.olean" --entry main --jobs "$jobs" \
+      --no-csimp --allow-partial --fuel 4096 --exe --verify --target "$isa" "${opts[@]}" -o "$dir/io-$isa"
+    if [[ $jobs == 16 ]]; then test -s "$dir/$isa.bin"; fi
+  done
 done
-for file in lib{spliced,fresh}.{so,dylib} tree io; do
+for file in lib{spliced,fresh}.{so,dylib} tree io io-x86_64 io-arm64; do
   cmp "$out/1/$file" "$out/16/$file"
   sha256sum "$out/"{1,16}"/$file"
 done

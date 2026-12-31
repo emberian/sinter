@@ -13,13 +13,22 @@ export LEAN_PATH="$PWD/.lake/build/lib/lean:$p/lib/lean" LEAN_NUM_THREADS=4
 unset LEAN_SINTER_TRACE LEAN_SINTER_WORKER LEAN_SINTER_FUEL
 lean -DwarningAsError=true -o "$out/Inputs.olean" tests/decide/Inputs.lean
 decide() { "$sinterc" decide "$out/Inputs.olean" --entry "Reflection.$1" --expected "$2"; }
-for entry in yes nested throughLiar wide carry; do decide "$entry" true; done
-for entry in no liar wrapped; do decide "$entry" false; done
-"$sinterc" decide "$p/lib/lean/Init/Prelude.olean" "$out/Inputs.olean" --entry Reflection.nested --expected true
-# When the declaration is supplied, its extern attribute takes precedence.
-if "$sinterc" decide "$p/lib/lean/Init/Prelude.olean" "$out/Inputs.olean" --entry Reflection.wide >"$out/ext" 2>&1; then exit 1; fi
-grep -q 'unregisteredExtern Nat.' "$out/ext"
-for entry in yes usesExternal usesOpaque usesAxiom choice takesArg number missing; do
+for entry in yes nested throughLiar external usesExternal throughLet wide carry; do decide "$entry" true; done
+for entry in no liar throughProof wrapped; do decide "$entry" false; done
+# The result of the Bool eliminator in dite still takes a proof.
+for entry in nested dependent; do
+  "$sinterc" decide "$p/lib/lean/Init/Prelude.olean" "$out/Inputs.olean" --entry "Reflection.$entry" --expected true
+done
+# Supply the actual recursive definitions, with their code generation
+# annotations, as well as the constructors used by Int.natAbs.
+for entry in power absolute; do
+  "$sinterc" decide "$p/lib/lean/Init/Prelude.olean" "$p/lib/lean/Init/Data/Int/Basic.olean" \
+    "$out/Inputs.olean" --entry "Reflection.$entry" --expected true
+done
+# A fallback value for an opaque extern is never a logical body.
+if "$sinterc" decide "$out/Inputs.olean" --entry Reflection.usesExternalOpaque >"$out/ext" 2>&1; then exit 1; fi
+grep -q 'bodylessOpaque Reflection.externalOpaque' "$out/ext"
+for entry in yes usesOpaque usesAxiom choice takesArg number missing; do
   if decide "$entry" false >"$out/log" 2>&1; then echo "unexpected success: $entry" >&2; exit 1; fi
   grep -Fq "sinterc decide:" "$out/log"
 done
@@ -30,7 +39,7 @@ for bad in 6a0258c3 6a0358c390 6a0358595a83f8030f44d15258c3 6a035859c3; do
 done
 # A malformed slab cannot authorize execution. A truncated frame is EOF.
 { printf '48\n'; head -c48 /dev/zero; } | "$sinterc" decide-worker > "$out/replies"
-diff -u <(printf 'R2?\n') "$out/replies"
+diff -u <(printf 'R2!\n') "$out/replies"
 printf '48\nMACHKENV' | "$sinterc" decide-worker > "$out/replies"
 [[ ! -s "$out/replies" ]]
 check_kernel_errors() {
@@ -78,8 +87,11 @@ grep -Fq 'depends on axioms: [propext, Classical.choice, Quot.sound]' "$out/Proo
 grep -Eq 'sinter: graph .*bits=1' "$out/ProofRelevance"
 [[ $(grep -c 'sinter: fallback' "$out/ProofRelevance") == 2 ]]
 [[ $(grep -c 'sinter: graph trap' "$out/ProofRelevance") == 2 ]]
-[[ $(grep -c 'sinter: native .*bool=1' "$out/ProofRelevance") == 5 ]]
-[[ $(grep -c 'sinter: native .*bool=0' "$out/ProofRelevance") == 1 ]]
+[[ $(grep -c 'sinter: native .*bool=1' "$out/ProofRelevance") == 8 ]]
+[[ $(grep -c 'sinter: native .*bool=0' "$out/ProofRelevance") == 3 ]]
+[[ $(grep -c 'worker declined query, retained table' "$out/ProofRelevance") == 2 ]]
+# The first request following both refusals reuses the prior lookup.
+awk '/worker declined query/ {n++} n==2 && /sinter: send/ {ok=($0 ~ /decls=0 /); exit} END {exit !ok}' "$out/ProofRelevance"
 for side in left right; do
   for bit in 0 1; do grep -q "budget side=$side want=$bit" "$out/BoolTree"; done
 done

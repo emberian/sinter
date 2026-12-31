@@ -3,6 +3,7 @@ import Sinter.Object.DebugSym
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
 import Sinter.Perceus.ByteLayout
+import Sinter.Runtime.FlightLayout
 import Sinter.Object.Sha256
 
 /-! Freestanding process code. Text arguments are packed UTF-8 byte
@@ -42,6 +43,7 @@ structure Launch where
   add : Nat
   mul : Nat
   process : Option ProcessLayout := none
+  profileHeap : Bool := false
   deriving Repr
 
 def Launch.targets (c : Launch) : List Nat :=
@@ -82,7 +84,7 @@ inductive Label where
   | ordinary | copyPart | inspect | readLink | linkEnd | splice | pushLink
   | canonical
   | parsed | invalid | slowDigit | advance | flush | boxed | quotient | column | sendDigits
-  | released | exit | fault | sentinel
+  | released | exit | fault | recordHeap | recordWrite | recordDone | sentinel
   deriving DecidableEq, Repr
 
 abbrev Block := Label × List Encoding
@@ -566,6 +568,51 @@ def portText (p : Array UInt32 × ByteArray) : List UInt8 :=
 
 def linuxPort := linkedPort.map portText
 
+-- Compute the transitive closure of symbolic jumps, calls and implicit
+-- fallthroughs once. Only a near JMP, RET or UD2 rules out fallthrough.
+private def portEdges : Array (List Nat) := Id.run do
+  let mut edges := Array.replicate Label.sentinel.ctorIdx []
+  let mut next := []
+  for (l,insns) in blocks.reverse do
+    let mut deps := next
+    if let some last := insns.getLast? then
+      match last.view with
+      | [0xe9,_,_,_,_] | [0xc3] | [0x0f,0x0b] => deps := []
+      | _ => pure ()
+    for e in insns do
+      for f in (e.write (CodeBuf.empty e.length)).fixups do
+        if let .func i := f.target then deps := i :: deps
+    edges := edges.set! l.ctorIdx deps
+    next := [l.ctorIdx]
+  return edges
+
+/-- Preserve the original selector numbers, including aliases of a
+shared handler. Relink in the original block order to keep fallthroughs. -/
+def slicePort (mask : UInt64) : Option (List UInt8) := do
+  guard (selectors.length ≤ 64)
+  let active := selectors.zipIdx.filter fun (_,i) => mask &&& (1 <<< i.toUInt64) != 0
+  let mut live := Array.replicate portEdges.size false
+  let mut todo := #[]
+  for (l,_) in active do
+    unless live[l.ctorIdx]! do
+      live := live.set! l.ctorIdx true
+      todo := todo.push l.ctorIdx
+  for cursor in [:portEdges.size] do
+    let some i := todo[cursor]? | break
+    for j in portEdges[i]! do
+      unless live[j]! do
+        live := live.set! j true
+        todo := todo.push j
+  let dispatch := active.flatMap fun (l,i) => [cmpI32 rsi i,je l]
+  let body := blocks.filter fun (l,_) => live[l.ctorIdx]!
+  let text ← assemble ((.start,prologue ++ dispatch ++ [encUd2]) :: body)
+  return text.data.toList
+
+def linuxPortFor (m : Ir.SinterModule) (port : Nat) (argv : Bool) : Option (List UInt8) :=
+  match Opt.RuntimeSlice.processSelectors m port argv with
+  | some mask => slicePort mask <|> linuxPort
+  | none => linuxPort
+
 open Elf64Exe
 
 private def mapAnon (n prot : UInt64) : List Encoding :=
@@ -578,6 +625,22 @@ private def arena (off : Int) (n : UInt64) : List Encoding :=
 
 private def pc (off : Nat) := imm rax (base + codeOff + off).toUInt64
 private def invoke (off : Nat) := pc off ++ callReg rax
+
+/-- Arrive only after the final drain, with the heap in rax and the
+target status in rdi. CLOCK_PROCESS_CPUTIME_ID measures the child alone.
+The fixed frame fits in one pipe write. Retry short writes and EINTR. -/
+private def flightExit (cfg : Launch) : List Block :=
+  if !cfg.profileHeap then [] else [
+    (.recordHeap, [mov r12 rdi, lea rbx (atReg rax Runtime.Flight.base.toNat),
+      imm rdx Runtime.Flight.magic, store rbx rdx 0,
+      load rdx rax 24, store rbx rdx 160,
+      imm rax 228, imm rdi 2, lea rsi (atReg rbx 8), syscall,
+      mov rsi rbx, imm rdx Runtime.Flight.frameSize.toUInt64, imm rdi 2]),
+    (.recordWrite, [imm rax 1, syscall, cmpI rax (-4), je .recordWrite,
+      testR rax rax, jle .recordDone, addR rsi rax, subR rdx rax, jne .recordWrite]),
+    (.recordDone, [mov rdi r12, jmp .exit])]
+
+private def finish (cfg : Launch) := jmp (if cfg.profileHeap then .recordHeap else .exit)
 
 /-- Preserve the original argc/argv while switching to a guarded stack.
 Transfer the owned argument list to the entry, then drop the IO result
@@ -603,11 +666,11 @@ def start (cfg : Launch) : Option ByteArray := do
   let run := [mov rdi rsp, invoke cfg.entry, mov rsi rax, load rdx rsp 0, addR rdx rax,
     imm r12 1, cmpShort (atReg rdx 4) 0, jne .released] ++
     (if unit then [imm r12 0] else [load r12 rdx 8, shr r12 1])
-  assemble [
+  assemble ([
     (.start,setup ++ saveEnv ++ table ++ args ++ run),
     (.released,[mov rdi rsp, invoke cfg.drop, mov rdi rsp, imm rsi (-1), invoke cfg.drain,
-      load rax rsp 0, cmpMem (atReg rax 16) 0, jne .fault, mov rdi r12, jmp .exit]),
-    (.fault,[imm rdi 1]), (.exit,[imm rax 231, syscall, encUd2])]
+      load rax rsp 0, cmpMem (atReg rax 16) 0, jne .fault, mov rdi r12, finish cfg]),
+    (.fault,[imm rdi 1]), (.exit,[imm rax 231, syscall, encUd2])] ++ flightExit cfg)
 
 -- Decimal CLI arguments remain tagged throughout. The promoting slow
 -- path transfers the accumulator to the ordinary consuming ABI.
@@ -676,9 +739,9 @@ def numericStart (cfg : Launch) : Option ByteArray := do
     arena 32 33554432 ++ [imm r13 0]
   let run := [mov rdi rsp] ++ loads ++ [invoke cfg.entry,mov r12 rax,load rbx rsp 0]
   let release := [mov rdi rsp,mov rsi r12,invoke cfg.drop,mov rdi rsp,imm rsi (-1),
-    invoke cfg.drain,load rax rsp 0,cmpMem (atReg rax 16) 0,jne .fault,imm rdi 0,jmp .exit]
+    invoke cfg.drain,load rax rsp 0,cmpMem (atReg rax 16) 0,jne .fault,imm rdi 0,finish cfg]
   assemble ([(.start,init)] ++ parseArgs cfg ++ [(.argv,run)] ++ showResult cfg.output ++
-    [(.released,release)] ++ formatters)
+    [(.released,release)] ++ formatters ++ flightExit cfg)
 
 end X64Asm
 

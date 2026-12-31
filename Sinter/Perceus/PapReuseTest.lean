@@ -113,17 +113,19 @@ private theorem checked_iff (m : SinterModule) (fuel work : Nat) (post : Result 
       post (evalModulePredecoded fuel m [] (mkFreshHeapArenas 2048 work)) = true := by
   rw [checked, checkModuleWf_eq_fast, checkSuffix_eq _ runtimeFuncs_wf m hp, Bool.and_eq_true]
 
--- Check each generated procedure separately. In particular, the dispatcher
--- and the execution trace need independent kernel reduction caches.
-local macro "replay_pap " n:num : tactic =>
+-- Check the ordinary procedures first, then split each dispatcher into
+-- separate slice and dominance checks to bound the kernel reduction cache.
+local macro "replay_pap " ordinary:num dispatchers:num : tactic =>
   `(tactic| (
     rw [checkModuleWf_eq_fast, checkSuffix_eq runtimeFuncs runtimeFuncs_wf, eval_runtime]
     · rw [Bool.and_eq_true]
       refine ⟨?_, by as_aux_lemma => decide +kernel⟩
       rw [checkSuffix, Bool.and_eq_true]
       refine ⟨by decide +kernel, ?_⟩
-      iterate $n
+      iterate $ordinary
         refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
+      iterate $dispatchers
+        check_dispatch_proc
       decide +kernel
     all_goals witness_refl))
 
@@ -141,7 +143,7 @@ theorem saturated :
       | some (rv,h :: _) => rv == tagScalar 21 && word h 24 == 2
       | _ => false := by
   dsimp only
-  replay_pap 5
+  replay_pap 3 2
 
 private def recycle (oldTag : UInt16) : Bool :=
   let d := { reuse with
@@ -163,7 +165,7 @@ set_option maxHeartbeats 6400000 in
 Both executions consume a unique shell and return one live object. -/
 theorem tooth_crossTag : recycle 9 && recycle 8 := by
   apply Bool.and_eq_true_iff.mpr
-  constructor <;> dsimp only [recycle, checked] <;> replay_pap 1
+  constructor <;> dsimp only [recycle, checked] <;> replay_pap 1 0
 
 /-- #tooth. Duplicate binder `[2, 2]` in `reset` must still store slot 0 when
     reusing `[.var 2, .var 2]` (not leave old slot 0 intact!). -/
@@ -264,9 +266,9 @@ theorem tooth_reuse_dup_and_split :
     dupBinderReuse = true ∧ crossSplitReuse = true := by
   constructor
   · dsimp only [dupBinderReuse, checked]
-    replay_pap 1
+    replay_pap 1 0
   · dsimp only [crossSplitReuse, checked]
-    replay_pap 1
+    replay_pap 1 0
 
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 12000000 in

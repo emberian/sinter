@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RuntimeCache
-import Sinter.Core.ParallelScc
+import Sinter.Frontend.Modular
 import Sinter.Frontend.ResidentMiddle
 import Sinter.Frontend.OleanGraph
 
@@ -31,9 +31,9 @@ private def word (b : CodeBuf) (n : Nat) := b.pushU32LE n.toUInt32
 private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 
 -- Partition both lookup routes and exact signatures by template revision.
--- ARM revision 5 replaces CSINC and indexed transfers. Keep x64 hits.
+-- Identical SSA can have different stack homes after a change to spill costs.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi5" else "sinter-4.37.1-abi4"
+  if arm then "sinter-4.37.1-abi8" else "sinter-4.37.1-abi7"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -226,6 +226,8 @@ private structure LocalPiece where
   stencil : Stencil
 
 structure Store where
+  direct : Sinter.Core.ModularSpec.DirectBank := {}
+  routes : Std.HashMap String Sinter.Core.ModularSpec.Address := {}
   middle : Sinter.Frontend.ResidentMiddle.Store := {}
   private plans : Std.HashMap DeclConeHash Resident := {}
   private localPieces : Std.HashMap UInt64 LocalPiece := {}
@@ -236,10 +238,13 @@ and the entire selected ordinal vector, including aliases. -/
 def begin (session : Option (IO.Ref Store × LibraryUnits)) : IO Dictionary.UnitPlan := do
   let some (ref,lib) := session | return {}
   let some cone := lib.closed | return {}
+  -- Lowering rows prove equality against the complete input declaration,
+  -- call table and context. Keep project siblings here too. Only names
+  -- from the immutable manifest can become persistent native units.
   if let some prev := (← ref.get).plans[cone.digest]? then
     if prev.witness.manifest == cone.manifest && prev.witness.slots == cone.slots then
-      return {prev.plan with keep := lib.names.contains}
-  return {symbols := cone.symbols, keep := lib.names.contains}
+      return {prev.plan with keep := fun _ => true}
+  return {symbols := cone.symbols, keep := fun _ => true}
 
 def commit (session : Option (IO.Ref Store × LibraryUnits)) (record : EraseUnits)
     (lower : LowerStore) {symbols : InternTable} (origin : Dictionary.Recorded symbols record.produced)
@@ -470,15 +475,19 @@ private def decode (arm : Bool) (k : UnitKey) (bs : ByteArray) : Option Entry :=
   return ⟨k.signature,summary,t,true⟩
 
 private def stencil (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
-    (d : DecodedFunc) (port : Option (List UInt8)) : Option Stencil := do
+    (d : DecodedFunc) (port : Option (List UInt8)) (plan : Option AllocPlan := none) : Option Stencil := do
   if arm then
     let t ← match port with
       | some text => Arm64.portTemplate heap m f d text
-      | none => Arm64.declTemplate heap m f d
+      | none => match plan with
+        | some p => Arm64.plannedTemplate heap m f d p
+        | none => Arm64.declTemplate heap m f d
     return ⟨t.buf,(t.witness.alloc,#[]),t.target,t.blocks⟩
   let t ← match port with
     | some text => X64.portTemplate heap m f d text
-    | none => X64.declTemplate heap m f d
+    | none => match plan with
+      | some p => X64.plannedTemplate heap m f d p
+      | none => X64.declTemplate heap m f d
   return ⟨t.buf,(t.witness.alloc,t.witness.shortFlags),t.target,t.blocks⟩
 
 private def generate (arm heap : Bool) (m : SinterModule) (f : SinterFunc)
@@ -508,11 +517,12 @@ private def remember (job : Job) (id : UInt64 × UInt64) (e : Entry) : IO Unit :
     {s with entries := entries.insert id e}
 
 private def lookup (job : Job) (arm : Bool) (k : UnitKey) (id : UInt64 × UInt64)
-    (path : String) : IO (Option (Stencil × Bool)) := do
+    (path : Option String) : IO (Option (Stencil × Bool)) := do
   if let some e := (← job.store.get).entries[id]? then
     if e.signature == k.signature && e.summary.abi == k.summary.abi && !(job.fast && e.fromDisk) then
       return some (e.stencil,false)
   if job.fast then return none
+  let some path := path | return none
   try
     unless ← System.FilePath.pathExists path do return none
     let some e := decode arm k (← IO.FS.readBinFile path) | return none
@@ -564,7 +574,7 @@ private def bindRefs (m : SinterModule) (rt : Nat) (ids : Array (Option DeclCone
 private inductive Request where
   | hit (piece : Piece)
   | localMiss (f : SinterFunc) (data : ReplayData)
-  | unitMiss (f : SinterFunc) (data : ReplayData) (key : UnitKey) (id : DeclConeHash) (path : String)
+  | unitMiss (f : SinterFunc) (data : ReplayData) (key : UnitKey) (id : DeclConeHash) (path : Option String)
 
 private def Request.run (arm heap : Bool) (m : SinterModule) : Request → Option Piece
   | .hit p => some p
@@ -611,6 +621,9 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
     ids := ids.push route
   let mut hits := 0
   let mut localHits := 0
+  let mut modularHits := 0
+  let mut modularMisses := 0
+  let routes := (← job.store.get).routes
   let mut disk := 0
   -- Look up entries before launching tasks. Workers only see immutable
   -- inputs and never race to publish a disk unit or update an IO.Ref.
@@ -628,6 +641,23 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
           requests := requests.push (.hit ⟨t,some k.callees⟩)
         else
           requests := requests.push (.unitMiss f data k id path)
+        continue
+    -- A project worker may move when the library or another root changes.
+    -- Check the normalized SSA, retained callee facts and ABI, then rebind
+    -- every symbolic fixup. These proposals never go to the disk catalog.
+    if let some address := routes[f.name]? then
+      let key := do
+        let d ← job.summaries[i]?
+        guard (d.name == f.name && d.params.length == f.arity.toNat)
+        unitKey m f (summarize d) (← data.slots) heap arm
+      if let some k := key then
+        let id := (mixHash address.1 (hash (arm,heap)),hash address.2)
+        if let some (t,_) ← lookup job arm k id none then
+          modularHits := modularHits + 1
+          requests := requests.push (.hit ⟨t,some k.callees⟩)
+        else
+          modularMisses := modularMisses + 1
+          requests := requests.push (.unitMiss f data k id none)
         continue
     if let some t ← lookupLocal job arm heap m f then
       localHits := localHits + 1
@@ -648,6 +678,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
     | .unitMiss _ _ k id path =>
       let e := Entry.mk k.signature k.summary piece.stencil false
       remember job id e
+      let some path := path | continue
       if !job.fast then
         try
           if misses == 0 then IO.FS.createDirAll dir
@@ -656,7 +687,9 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
           if job.profile then IO.eprintln s!"CMX write failed {err}"
       misses := misses + 1
   if job.profile then
-    IO.eprintln s!"CMX hits={hits} disk={disk} misses={misses} fresh={rows.size-hits-misses-localHits} local={localHits}"
+    IO.eprintln s!"CMX hits={hits} disk={disk} misses={misses} fresh={rows.size-hits-misses-localHits-modularHits} local={localHits}"
+    if !routes.isEmpty then
+      IO.eprintln s!"MODULAR nativeHits={modularHits} nativeMisses={modularMisses}"
   return some pieces
 
 private def splice {W} (seed : NativeImage W) (pieces : Array Piece)
@@ -725,7 +758,8 @@ def linkPlannedArm64 (m : SinterModule) (policy : FoldPolicy)
 runtime, call indices, heap bridges, folding policy and observation
 tables are fixed before scheduling the procedure templates. -/
 private def compilePieces (workers : Nat) (arm heap : Bool) (m : SinterModule)
-    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
+    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8))
+    (plans : Nat → Option AllocPlan) :
     Option (Array Piece) := do
   guard (start + ds.size == m.funcs.size)
   let order ← Sinter.Core.ParallelScc.nativeOrder start ds
@@ -733,34 +767,85 @@ private def compilePieces (workers : Nat) (arm heap : Bool) (m : SinterModule)
     let f ← m.funcs[start+i]?
     let d ← ds[i]?
     let replacement := port.bind fun (k,text) => if k == start+i then some text else none
-    return ⟨← stencil arm heap m f d replacement,none⟩
+    return ⟨← stencil arm heap m f d replacement (plans (start+i)),none⟩
 
 private theorem compilePieces_eq (workers : Nat) (arm heap : Bool) (m : SinterModule)
-    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
-    compilePieces workers arm heap m start ds port = compilePieces 1 arm heap m start ds port := by
+    (start : Nat) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8))
+    (plans : Nat → Option AllocPlan) :
+    compilePieces workers arm heap m start ds port plans = compilePieces 1 arm heap m start ds port plans := by
   simp only [compilePieces,Sinter.Core.ParallelScc.orderedMap_eq workers]
+
+def emitX64Planned (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none)
+    (plans : Nat → Option AllocPlan := fun _ => none) :
+    Option (ByteArray × X64.X64ModWitness) := do
+  let pieces ← compilePieces workers false heap m seed.funcs.size ds port plans
+  linkX64 m heap seed policy pieces
+
+def emitArm64Planned (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none)
+    (plans : Nat → Option AllocPlan := fun _ => none) :
+    Option (ByteArray × Arm64.Arm64ModWitness) := do
+  let pieces ← compilePieces workers true heap m seed.funcs.size ds port plans
+  linkArm64 m heap seed policy pieces
+
+theorem emitX64Planned_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8))
+    (plans : Nat → Option AllocPlan := fun _ => none) :
+    emitX64Planned workers m heap seed policy ds port plans = emitX64Planned 1 m heap seed policy ds port plans := by
+  simp only [emitX64Planned,compilePieces_eq workers]
+
+theorem emitArm64Planned_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
+    (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8))
+    (plans : Nat → Option AllocPlan := fun _ => none) :
+    emitArm64Planned workers m heap seed policy ds port plans = emitArm64Planned 1 m heap seed policy ds port plans := by
+  simp only [emitArm64Planned,compilePieces_eq workers]
 
 def emitX64 (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
     (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none) :
-    Option (ByteArray × X64.X64ModWitness) := do
-  let pieces ← compilePieces workers false heap m seed.funcs.size ds port
-  linkX64 m heap seed policy pieces
+    Option (ByteArray × X64.X64ModWitness) :=
+  emitX64Planned workers m heap seed policy ds port
 
 def emitArm64 (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
     (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8) := none) :
-    Option (ByteArray × Arm64.Arm64ModWitness) := do
-  let pieces ← compilePieces workers true heap m seed.funcs.size ds port
-  linkArm64 m heap seed policy pieces
+    Option (ByteArray × Arm64.Arm64ModWitness) :=
+  emitArm64Planned workers m heap seed policy ds port
 
 theorem emitX64_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
     (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
     emitX64 workers m heap seed policy ds port = emitX64 1 m heap seed policy ds port := by
-  simp only [emitX64,compilePieces_eq workers]
+  exact emitX64Planned_eq ..
 
 theorem emitArm64_eq (workers : Nat) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64.Arm64FuncWitness)
     (policy : FoldPolicy) (ds : Array DecodedFunc) (port : Option (Nat × List UInt8)) :
     emitArm64 workers m heap seed policy ds port = emitArm64 1 m heap seed policy ds port := by
-  simp only [emitArm64,compilePieces_eq workers]
+  exact emitArm64Planned_eq ..
+
+/-- A prepared batch job captures a single immutable module, ABI, target
+    and runtime boundary. Retain only unlinked stencils. Rebuild every
+    relocation, observation and witness against the current runtime seed. -/
+private def residentEmitter {W R : Type} (job : Job) (m : SinterModule) (arm heap : Bool)
+    (policy : FoldPolicy) (link : NativeImage W → FoldPolicy → Array Piece → Option R) :
+    IO (NativeImage W → IO (Option R)) := do
+  let saved ← IO.mkRef (none : Option (Array Piece))
+  return fun seed => do
+    unless seed.funcs.size == policy.fixed do return none
+    let pieces ← match ← saved.get with
+      | some xs => do
+        if job.profile then IO.eprintln s!"CMX prepared={xs.size}"
+        pure (some xs)
+      | none => do
+        let xs ← prepare job arm heap m policy.fixed
+        saved.set xs
+        pure xs
+    let some xs := pieces | return none
+    return link seed policy xs
+
+def preparedX64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy) :=
+  residentEmitter job m false heap policy (linkX64 m heap)
+
+def preparedArm64 (job : Job) (m : SinterModule) (heap : Bool) (policy : FoldPolicy) :=
+  residentEmitter job m true heap policy (linkArm64 m heap)
 
 def x64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage X64.X64FuncWitness)
     (policy : FoldPolicy := {}) :

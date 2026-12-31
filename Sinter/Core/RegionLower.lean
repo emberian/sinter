@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.RegionBuild
 import Sinter.Opt.SsaDce
+import Sinter.Opt.SsaRemat
 import Sinter.Backend.RegAlloc
 
 /-! Native lowering after the observation layout has been fixed. The low
@@ -313,7 +314,7 @@ private def scheduleBlocks (f : SinterFunc) (bs : Array RegionLower.Slots) : Reg
 
 /-- Before publishing observation PCs, materialize the structured control
 edits and then emit the scheduled scalar slots of every resulting block.
-No slot count changes until the existing pre-publication DCE pass. -/
+Split call-crossing constants here, while block offsets can still change. -/
 def buildNative (f : SinterFunc) : SinterFunc :=
   let g := if f.blocks.size < 2 || f.blocks.size > 4096 || f.regTypes.toList.contains .v128
     then f else
@@ -322,7 +323,11 @@ def buildNative (f : SinterFunc) : SinterFunc :=
       lowerRegion f (optimize f.numRegs.toNat (liftFunc f) false)
   match g.blockSlices with
   | none => g
-  | some bs => RegionLower.pack g (scheduleBlocks g bs)
+  | some bs =>
+    let ss := scheduleBlocks g bs
+    match Remat.schedule? g ss with
+    | some out => out
+    | none => RegionLower.pack g ss
 
 def prepareNative (f : SinterFunc) := Opt.Dce.beforePublish (buildNative f)
 

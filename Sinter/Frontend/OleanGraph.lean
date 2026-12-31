@@ -1191,7 +1191,8 @@ private def stringImplementation? (n : KName) (sym : String) : Option KName := d
     return .str (.mkStr3 "String" "Pos" "Raw") method
   | _, _ => none
 
-private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64) :
+private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr : UInt64)
+    (compileRules := true) :
     OleanM (List (KName × String) × List KCsimpRule × List (KName × KName) × List RuleTag) := do
   let extPairs ← liftOlean (r.readArray entriesArrPtr)
   let mut externs := []
@@ -1206,7 +1207,7 @@ private def decodeModuleEntries (r : OleanRegion) (maxFuel : Nat) (entriesArrPtr
     let items := fun _ : Unit => do liftOlean (r.readArray (← liftOlean (r.ctorObjPtr pair 1)))
     if nm == KName.mkStr2 "Lean" "externAttr" then
       externs := externs ++ (← decodeExternAttrItemsAux r maxFuel (← items ()) [])
-    else if nm == KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext" then
+    else if compileRules && nm == KName.str (KName.mkStr3 "Lean" "Compiler" "CSimp") "ext" then
       rules := rules ++ (← decodeCsimpItemsAux r maxFuel (← items ()) [])
     else if nm == KName.mkStr3 "Lean" "Compiler" "implementedByAttr" then
       impl := impl ++ (← decodeOverrides r maxFuel (← items ()) [])
@@ -1542,12 +1543,15 @@ private structure ConeFile where
   content : UInt64 := 0
 
 private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
-    (publicRules : Option (List KCsimpRule) := none) :
+    (publicRules : Option (List KCsimpRule) := none) (logical := false) :
     OleanM (ConeFile × ConeIndex) := do
   let fuel := r.bin.size / 8
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
   let (isMod, names, ptrs) ← moduleArrays r root
-  let (exts, rules, impl, tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
+  let (exts, rules, impl, tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4)) publicRules.isNone
+  -- Drop code generation attributes before assembly. In particular an
+  -- opaque extern's fallback must never become a transparent definition.
+  let (exts,impl,tags) := if logical then ([],[],[]) else (exts,impl,tags)
   -- Automatic executable lookup retains public rewrite visibility.
   -- A private rewrite requires an explicit proof-bearing input.
   let rules := publicRules.getD rules
@@ -1593,6 +1597,25 @@ def DecodedConstant.relevance : DecodedConstant → ConePrune.Header
   | .recInfo d => ConePrune.header d.type
   | .axiomInfo d | .quotInfo d .. => ConePrune.header d.type
 
+/-- Visit one caller after its header is installed. A diagnostic replay
+can share the final header table and start with a fresh visited set. -/
+def DecodedConstant.visitRefs (dc : DecodedConstant) (plans : List ConePrune.Plan)
+    (file : Nat) (mayLoad : KName → Bool) (w : ConePrune.Walk) (wrapper : Bool) :
+    List KName × ConePrune.Walk :=
+  -- Keep type references, and make the formatter body conditional on
+  -- the exact panic → panicCore chain. Audits always see the original.
+  let (plans,w) := match plans with
+    | v::ts =>
+      if wrapper then
+        let panic := KName.mkSimple "panic"
+        (ts,ConePrune.visit mayLoad file v (.cold panic) {w with refs := panic :: w.refs})
+      else (plans,w)
+    | _ => (plans,w)
+  let w := match dc with
+    | .thmSignature .. | .thmInfo .. => w
+    | _ => plans.foldl (fun w p => ConePrune.visit mayLoad file p .live w) w
+  (w.refs,{w with refs := []})
+
 /-- A signature is sufficient to erase a theorem application. In audit
 mode follow the complete type and value of every checked definition. -/
 def DecodedConstant.references (dc : DecodedConstant) (plans : List ConePrune.Plan)
@@ -1614,19 +1637,7 @@ def DecodedConstant.references (dc : DecodedConstant) (plans : List ConePrune.Pl
       else .cold (.mkSimple "panic")
     {h with cold, mask := if w.fastPanic then h.mask.setIfInBounds (h.mask.size-1) g else h.mask}
   let w := ConePrune.register mayLoad w dc.name h
-  -- Keep type references, and make the formatter body conditional on
-  -- the exact panic → panicCore chain. Audits always see the original.
-  let (plans,w) := match plans with
-    | v::ts =>
-      if cold && h.mask.size > 3 then
-        let panic := KName.mkSimple "panic"
-        (ts,ConePrune.visit mayLoad file v (.cold panic) {w with refs := panic :: w.refs})
-      else (plans,w)
-    | _ => (plans,w)
-  let w := match dc with
-    | .thmSignature .. | .thmInfo .. => w
-    | _ => plans.foldl (fun w p => ConePrune.visit mayLoad file p .live w) w
-  (w.refs,{w with refs := []})
+  dc.visitRefs plans file mayLoad w (cold && h.mask.size > 3)
 
 def DecodedConstant.auditRefs (dc : DecodedConstant) (plans : List ConePrune.Plan)
     (file : Nat) (w : ConePrune.Walk) : List KName × ConePrune.Walk :=
@@ -1813,36 +1824,45 @@ private structure Source where
   isMod : Bool
   rules : List KCsimpRule
 
-private def catalog (path : String) (r : OleanRegion) (i : Nat) (routes : Routes) :
-    OleanM (Routes × Source) := do
+/-- A route may overapproximate visible rewrites. Deciding whether the
+proof survived export is deferred until the carrier is actually opened. -/
+private def catalog (path : String) (r : OleanRegion) (compileRules : Bool) :
+    OleanM (Array UInt64 × Source) := do
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
-  let (isMod, names, ptrs) ← moduleArrays r root
-  if !isMod then return (routes,⟨path,r,names.length,false,[]⟩)
-  let fuel := r.bin.size / 8
-  let (_,rules,impl,tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4))
-  let witnesses := rules.map fun rule => (routeHash rule.proofThm,rule.proofThm)
-  let mut stripped : Names := .small []
-  let mut routes := routes
-  for p in names, ci in ptrs do
+  let (isMod, names, _) ← moduleArrays r root
+  if !isMod then return (#[],⟨path,r,names.length,false,[]⟩)
+  let (_,rules,impl,tags) ← decodeModuleEntries r (r.bin.size / 8)
+    (← liftOlean (r.ctorObjPtr root 4)) compileRules
+  let mut keys := Array.emptyWithCapacity names.length
+  for p in names do
     let c ← liftOlean (r.readCtor p "Name")
     if c.hdr.other != 2 || c.scalarLen < 8 || !(c.hdr.tag == 1 || c.hdr.tag == 2) then
       throw (.unexpectedTag c.off c.hdr.tag "Name.str or Name.num")
     if h : c.off + 32 ≤ r.bin.size then
+      keys := keys.push (r.rdU64LeSafe (c.off + 24) h)
+    else throw (.truncatedObject c.off (c.off+32) r.bin.size)
+  for n in rules.map (·.srcConst) ++ impl.map Prod.fst ++ tags.map (·.head) do
+    keys := keys.push (routeHash n)
+  return (keys,⟨path,r,names.length,true,rules⟩)
+
+private def exportedRules (src : Source) : OleanM (List KCsimpRule) := do
+  if src.rules.isEmpty then return []
+  let r := src.pub
+  let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
+  let (_,names,ptrs) ← moduleArrays r root
+  let witnesses := src.rules.map fun rule => (routeHash rule.proofThm,rule.proofThm)
+  let mut stripped : Names := .small []
+  for p in names, ci in ptrs do
+    let c ← liftOlean (r.readCtor p "Name")
+    if h : c.off + 32 ≤ r.bin.size then
       let key := r.rdU64LeSafe (c.off + 24) h
-      routes := routes.insert key (i :: routes.getD key [])
       if witnesses.any (·.1 == key) then
-        let n ← decodeName r fuel .empty p
+        let n ← decodeName r (r.bin.size / 8) .empty p
         if witnesses.contains (key,n) then
           let info ← liftOlean (r.readCtor ci "ConstantInfo")
           if info.hdr.tag == 0 then stripped := stripped.insert n ()
     else throw (.truncatedObject c.off (c.off+32) r.bin.size)
-  -- Preserve the public module policy of assembleKEnv. Recovering a
-  -- theorem for erasure does not by itself enable a stripped rewrite.
-  let visible := rules.filter fun rule => !stripped.contains rule.proofThm
-  for n in visible.map (·.srcConst) ++ impl.map Prod.fst ++ tags.map (·.head) do
-    let key := routeHash n
-    routes := routes.insert key (i :: routes.getD key [])
-  return (routes,⟨path,r,names.length,true,visible⟩)
+  return src.rules.filter fun rule => !stripped.contains rule.proofThm
 
 /-- Private names carry the module prefix before the first numeric
     component. Resolve only against paths already supplied by the caller. -/
@@ -1873,21 +1893,50 @@ private def readPublic (path : String) (snapshot : Option ByteArray := none) : I
     throw (IO.userError s!"{path}: truncatedPayload")
   return ⟨bin,hdr,directByte,[]⟩
 
-private def readSource (path : String) (i : Nat) (routes : Routes)
-    (snapshot : Option ByteArray := none) : IO (Routes × Source) := do
+private def readSource (path : String) (compileRules : Bool)
+    (snapshot : Option ByteArray := none) : IO (Array UInt64 × Source) := do
   let r ← readPublic path snapshot
-  let ((next,src),_) ← checked path ((catalog path r i routes).run {})
-  return (next,src)
+  return (← checked path ((catalog path r compileRules).run {})).1
 
-private def buildIndex (paths : Array String) : IO OleanCatalog.Index := do
-  let mut indexed := 0
+private structure PublicRow where
+  keys : Array UInt64
+  count : Nat
+  flag : UInt8
+  source : Option Source
+
+/-- Workers only own public bytes. Drop toolchain buffers before the
+join, then insert routes in manifest order, including duplicate hashes. -/
+private def scanPublic (paths : Array String) (workers : Nat) (retain compileRules : Bool)
+    (snapshots : Array ByteArray := #[]) : IO (Array PublicRow) := do
+  let scan := fun (lo hi : Nat) => do
+    let mut rows := #[]
+    for i in [lo:hi] do
+      let (keys,src) ← readSource paths[i]! compileRules snapshots[i]?
+      let flag := if !src.isMod then 0 else if src.rules.isEmpty then 1 else 2
+      rows := rows.push (PublicRow.mk keys src.count flag (if retain then some src else none))
+    pure rows
+  let n := min (min 64 workers) (paths.size / 16)
+  if n ≤ 1 then return ← scan 0 paths.size
+  let mut tasks := #[]
+  for j in [:n] do
+    tasks := tasks.push (← IO.asTask (scan (j * paths.size / n) ((j+1) * paths.size / n))
+      (prio := .dedicated))
+  let mut rows := #[]
+  for task in tasks do rows := rows ++ (← IO.ofExcept task.get)
+  return rows
+
+private def addRoutes (routes : Routes) (i : Nat) (keys : Array UInt64) : Routes :=
+  keys.foldl (fun m k => m.insert k (i :: m.getD k [])) routes
+
+private def buildIndex (paths : Array String) (workers : Nat) : IO OleanCatalog.Index := do
+  -- Disk routes serve jobs with either rewrite policy.
+  let rows ← scanPublic paths workers false true
+  let indexed := rows.foldl (fun n r => n + r.count) 0
   let mut flags := ByteArray.emptyWithCapacity paths.size
-  let mut routes : Routes := {}
-  for path in paths, i in [:paths.size] do
-    let (next, src) ← readSource path i routes
-    routes := next
-    indexed := indexed + src.count
-    flags := flags.push (if !src.isMod then 0 else if src.rules.isEmpty then 1 else 2)
+  let mut routes : Routes := Std.HashMap.emptyWithCapacity indexed
+  for row in rows, i in [:paths.size] do
+    routes := addRoutes routes i row.keys
+    flags := flags.push row.flag
   return OleanCatalog.pack paths indexed flags routes
 
 private def getIndex (paths : Array String) (opts : CatalogOptions) : IO (OleanCatalog.Index × String × ByteArray) := do
@@ -1901,7 +1950,7 @@ private def getIndex (paths : Array String) (opts : CatalogOptions) : IO (OleanC
     -- Never overwrite an unrelated file passed by mistake.
     unless bytes.isEmpty || bytes.extract 0 8 == "SINTCAT1".toUTF8 do
       throw (IO.userError s!"{path}: invalid catalog magic")
-  let idx ← buildIndex paths
+  let idx ← buildIndex paths opts.workers
   if opts.profile then IO.eprintln s!"CATALOG built {paths.size}"
   try OleanCatalog.publish path (OleanCatalog.encode header idx)
   catch err =>
@@ -1974,6 +2023,7 @@ private def Imports.merge (imports : Imports) (project : Array ConeFile) (indexe
                      implementedBy := shared.operational.implementedBy ++ fresh.operational.implementedBy } }
 
 private structure Library where
+  compileRules : Bool
   key : Option String
   manifest : Option (String × String)
   directory : String
@@ -1996,7 +2046,7 @@ private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptio
   let manifest ← opts.libList.mapM fun path => do pure (path, ← OleanCatalog.stamp path)
   if manifest.isSome && opts.enabled != some false then
     for lib in (← ref.get).libraries do
-      if lib.key == opts.path && lib.manifest == manifest then return (some lib, inputs)
+      if lib.compileRules == opts.compileRules && lib.key == opts.path && lib.manifest == manifest then return (some lib, inputs)
   let (paths, rest) ← match opts.libList with
     | some path => do
       let paths := ((← IO.FS.lines path).filter (!·.isEmpty))
@@ -2010,15 +2060,16 @@ private def libraryFor (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptio
   if paths.isEmpty || opts.enabled == some false || paths.size > 65535 then
     return (none, paths.toList ++ rest)
   for lib in (← ref.get).libraries do
-    if lib.key == opts.path && lib.manifest == manifest && lib.index.paths == paths then
+    if lib.compileRules == opts.compileRules && lib.key == opts.path && lib.manifest == manifest && lib.index.paths == paths then
       return (some lib,rest)
   let (index,path,header) ← getIndex paths opts
   let eager := (List.range paths.size).filter fun i => index.flags[i]! == 0
-  let lib : Library := ⟨opts.path,manifest,path ++ ".units",header,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef [], ← IO.mkRef {}⟩
+  let lib : Library := ⟨opts.compileRules,opts.path,manifest,path ++ ".units",header,index,eager,← IO.mkRef (Array.replicate paths.size none), ← IO.mkRef [], ← IO.mkRef {}⟩
   ref.modify fun s => { libraries := lib :: s.libraries.take 3 }
   return (some lib,rest)
 
-private def openSource (src : Source) (explicit : Bool) (file : Nat) (idx : ConeIndex) :
+private def openSource (src : Source) (explicit compileRules : Bool) (file : Nat) (idx : ConeIndex)
+    (logical := false) :
     IO (ConeFile × ConeIndex × Nat) := do
   let path := src.path
   let r ← if explicit || (src.isMod && (← hasCompanions path)) then do
@@ -2027,8 +2078,10 @@ private def openSource (src : Source) (explicit : Bool) (file : Nat) (idx : Cone
       checked path (companionRegion src.pub.bin server priv)
     else pure src.pub
   let initial : DecodeCache := ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
-  let visible := if r.parts.isEmpty || explicit then none else some src.rules
-  let ((f,next),cache) ← checked path ((indexModule r file idx visible).run initial)
+  let visible ← if !compileRules then pure (some []) else
+    if r.parts.isEmpty || explicit then pure none
+    else do pure (some (← checked path ((exportedRules src).run {})).1)
+  let ((f,next),cache) ← checked path ((indexModule r file idx visible logical).run initial)
   return ({ f with cache },next,if r.parts.isEmpty then 0 else 2)
 
 /-- Share a closure across distinct projects when the same library
@@ -2098,7 +2151,12 @@ private def immutableUnits (lib : Library) (imports : Array ConeFile)
     project index. Selections, proof visibility and DAG state are job-local. -/
 def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     (inputs required : List String) (roots : List KName)
-    (snapshots : Array ByteArray := #[]) : IO DecodedCone := do
+    (snapshots : Array ByteArray := #[]) (logical := false) : IO DecodedCone := do
+  let start ← IO.monoNanosNow
+  -- A logical cone must not reuse an executable catalog or its headers.
+  let opts := if logical then
+      {opts with enabled := some false, compileRules := false, fastPanic := false}
+    else opts
   let (lib, localPaths) ← libraryFor ref opts inputs
   let paths := lib.map (·.index.paths) |>.getD #[]
   let mut routes : Routes := {}
@@ -2106,19 +2164,21 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   let mut load := (lib.map (·.eager)).getD []
   let mut indexed := (lib.map (·.index.indexed)).getD 0
   let mut reads := 0
-  let useSnapshots := !snapshots.isEmpty && localPaths.length == snapshots.size
+  let snapshots := if localPaths.length == snapshots.size then snapshots else #[]
   if !required.isEmpty then
     for path in paths, i in [:paths.size] do
       if required.contains path then load := i :: load
-  for path in localPaths do
+  let rows ← scanPublic localPaths.toArray opts.workers true opts.compileRules snapshots
+  for row in rows do
     let i := paths.size + sources.size
-    let snapshot := if useSnapshots then snapshots[sources.size]? else none
-    let (next,src) ← readSource path i routes snapshot
+    let some src := row.source | throw (IO.userError "missing public module")
     reads := reads + 1
-    routes := next
+    routes := addRoutes routes i row.keys
     indexed := indexed + src.count
-    if !src.isMod || required.contains path then load := i :: load
+    if !src.isMod || required.contains src.path then load := i :: load
     sources := sources.push src
+  if opts.profile then IO.eprintln s!"PROFILE publicIndex {(← IO.monoNanosNow) - start} ns"
+  let mut companionPairs := 0
   let mut files : Array ConeFile := #[]
   let mut idx : ConeIndex := {}
   let mut loaded : Std.HashMap Nat Unit := {}
@@ -2150,9 +2210,10 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
           | none => do
             -- Only carriers need another public witness visibility check.
             let flag := lib.index.flags[i]!
-            let src ← if flag == 2 then Prod.snd <$> readSource path i {}
-              else do pure (Source.mk path (← readPublic path) 0 (flag == 1) [])
-            let (raw,part,extra) ← openSource src explicit 0 {}
+            let src ← if flag == 2 && opts.compileRules then Prod.snd <$> readSource path true
+              else do pure (Source.mk path (← readPublic path) 0 (flag != 0) [])
+            let (raw,part,extra) ← openSource src explicit opts.compileRules 0 {}
+            companionPairs := companionPairs + extra / 2
             let f := {raw with content := hash raw.region.bin}
             reads := reads + 1 + extra
             unless explicit do lib.loaded.modify (·.set! i (some (f,part)))
@@ -2162,7 +2223,8 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
         files := files.push { f with order := i }
       else
         let some src := sources[i-paths.size]? | throw (IO.userError "missing module")
-        let (f,next,extra) ← openSource src (required.contains src.path) files.size idx
+        let (f,next,extra) ← openSource src (required.contains src.path) opts.compileRules files.size idx logical
+        companionPairs := companionPairs + extra / 2
         reads := reads + extra
         files := files.push { f with order := i }
         idx := next
@@ -2210,7 +2272,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
           let project := (List.MergeSort.Internal.mergeSortTR₂ files.toList (fun a b => a.order ≤ b.order)).toArray
           return { hit.merge project indexed with inputCount := count }
         boundary := some (key,files.foldl (fun k f => k + f.selected.length) 0)
-  if opts.profile then IO.eprintln s!"CONE inputs={count} modules={files.size} reads={reads}"
+  if opts.profile then IO.eprintln s!"CONE inputs={count} modules={files.size} reads={reads} companionPairs={companionPairs}"
   let selected := (List.MergeSort.Internal.mergeSortTR₂ files.toList (fun a b => a.order ≤ b.order)).toArray
   if let some lib := lib then
     if deferred then

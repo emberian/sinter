@@ -132,6 +132,8 @@ import Sinter.Foundry.Doctor
 import Sinter.Foundry.DoctorTest
 import Sinter.Foundry.ExoNative
 import Sinter.Foundry.ExoSchedule
+import Sinter.Foundry.FlightRecorder
+import Sinter.Foundry.FlightRecorderTest
 import Sinter.Foundry.FoundryBench
 import Sinter.Foundry.FutamuraSpecialize
 import Sinter.Foundry.GlassBox
@@ -234,6 +236,8 @@ import Sinter.Opt.PruneRuntime
 import Sinter.Opt.SsaDce
 import Sinter.Opt.SsaDceTest
 import Sinter.Opt.SsaMin
+import Sinter.Opt.SsaRemat
+import Sinter.Opt.SsaRematTest
 import Sinter.Perceus.Anf
 import Sinter.Perceus.AlphaHygiene
 import Sinter.Perceus.AnfLoopChecks

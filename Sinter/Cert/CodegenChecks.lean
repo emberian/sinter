@@ -26,6 +26,25 @@ private def rotate : SinterFunc :=
     #[{ startOp := 0, endOp := 1, paramsOff := 0, paramsCnt := 4, tokParam := 4 }]
     #[.ret .i64 0 4] #[0,1,2,3]
 
+/-- The short IMUL sign-extends its last byte. Check both boundaries,
+    high registers in both REX fields, and a high product whose destination
+    reuses a dying input. -/
+theorem product_templates :
+    let x := bank 8 #[.physGpr 6,.physGpr 7,.erased,.physGpr 6]
+    let a := bank 2 #[.physGpr 0,.physGpr 1,.erased,.physGpr 0]
+    let mul := fun n => (X64.bodyTemplate true #[] rotate x #[] {} 0
+      (.aluImm .mul64 1 0 n)).map Encoding.view
+    let hi := SinterSlot.wide .umulWide64 2 3 0 1 noReg
+    mul 127 = some [0x4d,0x6b,0xc8,127] ∧
+    mul 128 = some [0x4d,0x69,0xc8,128,0,0,0] ∧
+    mul 0xffffff80 = some [0x4d,0x6b,0xc8,128] ∧
+    mul 0xffffff7f = some [0x4d,0x69,0xc8,127,255,255,255] ∧
+    (X64.bodyTemplate true #[] rotate x #[] {} 0 hi).map Encoding.view =
+      some ((X64.encMov64rr X64.rax X64.r8).view ++ [0x49,0xf7,0xe1] ++
+        (X64.encMov64rr X64.r8 X64.rdx).view) ∧
+    (Arm64.bodyTemplate true #[] rotate a #[] {} 0 hi).map Encoding.view =
+      some [0x21,0x7c,0xc2,0x9b] := by decide +kernel
+
 /-- The RSI/R8 and X1/X2 cycles require one register temporary each. -/
 theorem register_cycles :
     let x := bank 7 #[.physGpr 6,.erased,.erased,.physGpr 4,.erased]

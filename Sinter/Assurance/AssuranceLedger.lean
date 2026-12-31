@@ -2,6 +2,26 @@
 import Sinter.Assurance.AllocatorRefinement
 import Sinter.Assurance.AnfSsaUniversalSim
 import Sinter.Assurance.Arm64UniversalSim
+import Sinter.Assurance.FrontendLiterals
+import Sinter.Assurance.FrontendPayloads
+import Sinter.Assurance.FrontendPrograms
+import Sinter.Assurance.FrontendScope
+import Sinter.Assurance.LinkedOwnership
+import Sinter.Assurance.LoweringControl
+import Sinter.Assurance.LoweringHeap
+import Sinter.Assurance.LoweringWitness
+import Sinter.Assurance.NativeCalls
+import Sinter.Assurance.NativePlacement
+import Sinter.Assurance.NativeWitness
+import Sinter.Assurance.NativeX64Witness
+import Sinter.Assurance.OwnershipWitness
+import Sinter.Assurance.PhysicalCow
+import Sinter.Assurance.PhysicalDrain
+import Sinter.Assurance.PhysicalFailure
+import Sinter.Assurance.PhysicalPressure
+import Sinter.Assurance.PhysicalReserve
+import Sinter.Assurance.PhysicalTrace
+import Sinter.Assurance.ShadowReset
 import Sinter.Assurance.VerifiedFrontend
 import Sinter.Assurance.WholeSystemSpec
 import Sinter.Assurance.X64UniversalSim
@@ -72,31 +92,164 @@ structure Evidence where
 
 def evidence (contract : Lean.Name) : Evidence :=
   if contract == ``FrontendCicErasureSound then
-    ⟨#[``production_int, ``production_data, ``int_negative], #[``tooth_int_cases_heap_tag]⟩
+    ⟨#[``frontend_hygiene, ``frontend_owned, ``frontend_control_owned, ``Literal.natural, ``Literal.utf8,
+       ``production_int, ``production_data, ``int_negative,
+       ``Erasure.distinct, ``Erasure.parameters, ``Erasure.entry_of_run, ``Erasure.scoped_iff,
+       ``Erasure.fresh_arity, ``Erasure.Renames.rhs_scope, ``Erasure.Renames.body_scope,
+       ``Erasure.Renames.arms_scope, ``Erasure.fresh_scope, ``Erasure.freshen_wf,
+       ``Erasure.runtime_frame, ``Erasure.kernel_spine, ``Erasure.nat_rep, ``Erasure.nat_unique,
+       ``Erasure.Binary.eval, ``Erasure.Emits.source, ``Erasure.Emits.scope, ``Erasure.Emits.simulate,
+       ``Invoke.mask_length, ``Erasure.dependent_mask, ``Erasure.invoke_body, ``Erasure.argument_length, ``Erasure.argument_reads,
+       ``Erasure.math_spine, ``Erasure.workers_wf, ``Erasure.production_math,
+       ``Erasure.append_argument, ``Erasure.read_argument, ``Erasure.replace_argument,
+       ``Erasure.Production.programs, ``Erasure.Production.pack_some, ``Erasure.Production.cases_some,
+       ``Erasure.Production.cases_none, ``Erasure.Production.utf8_size,
+       ``Erasure.Production.array_push, ``Erasure.Payload.rep, ``Erasure.Payloads.args,
+       ``Erasure.array_read, ``Erasure.array_write, ``Erasure.Production.utf8,
+       ``Erasure.Production.push, ``Erasure.Production.compute, ``Erasure.Production.signed,
+       ``Erasure.Production.nat_cases, ``Erasure.Production.recursor],
+     #[``tooth_int_cases_heap_tag,
+       ``Erasure.tooth_recursive_join, ``Erasure.join_obstruction, ``Erasure.tooth_erased_arity, ``Erasure.arity_obstruction,
+       ``Erasure.Production.tooth_signed_overflow, ``Erasure.Production.signed_obstruction,
+       ``tooth_closure_proof_slot]⟩
   else if contract == ``PerceusRcHeapSound then
-    ⟨#[``Sinter.Perceus.Production.module_sound, ``Sinter.Perceus.Production.compile_budget,
+    ⟨#[``freshen_control_owned, ``control_owned, ``OwnershipExample.structured, ``OwnershipExample.three_paths,
+       ``Sinter.Perceus.Production.fold_lt, ``Sinter.Perceus.Production.scan_more,
+       ``Sinter.Perceus.Production.arms_more, ``Sinter.Perceus.Production.Ready.join,
+       ``Sinter.Perceus.Production.Ready.reindex, ``Sinter.Perceus.Production.Ready.of_perm,
+       ``Sinter.Perceus.Production.retained_sub, ``Sinter.Perceus.Production.head_eq,
+       ``Sinter.Perceus.Production.head_supply, ``Sinter.Perceus.Production.splitFields,
+       ``Sinter.Perceus.Production.letCore, ``Sinter.Perceus.Production.arity_find,
+       ``OwnershipExample.pair,
+       ``OwnershipExample.two_loans, ``Sinter.Perceus.Production.loanStep,
+       ``Sinter.Perceus.Production.Plan.loanCredits, ``Sinter.Perceus.Production.Plan.loanDups,
+       ``Sinter.Perceus.Production.Plan.arrangeLoan,
+       ``Sinter.Perceus.Production.freshen_control, ``Sinter.Perceus.Production.structured_sound,
+       ``Sinter.Perceus.Production.Structured.check, ``Sinter.Perceus.Production.Control.linear,
+       ``Sinter.Perceus.Production.Loan.linear, ``Sinter.Perceus.Production.Branches.linear,
+       ``Sinter.Perceus.Production.Arm.linear, ``Sinter.Perceus.Production.Ready.new,
+       ``Sinter.Perceus.Production.Ready.advance, ``Sinter.Perceus.Production.Ready.bind,
+       ``Sinter.Perceus.Production.Ready.sub, ``Sinter.Perceus.Production.Ready.extend,
+       ``Sinter.Perceus.Production.Tracks.empty, ``Sinter.Perceus.Production.Tracks.push,
+       ``Sinter.Perceus.Production.Tracks.captures_perm, ``Sinter.Perceus.Production.additions,
+       ``Sinter.Perceus.Production.supply, ``Sinter.Perceus.Production.join_step,
+       ``Sinter.Perceus.Production.jump_step, ``Sinter.Perceus.Production.modes_mem,
+       ``Sinter.Perceus.Production.modes_transfer, ``Sinter.Perceus.Production.direct_step,
+       ``Sinter.Perceus.Production.tail_step, ``Sinter.Perceus.Production.terminal_ok,
+       ``Sinter.Perceus.Production.project_step, ``Sinter.Perceus.Production.return_loan,
+       ``Sinter.Perceus.Production.retain_fields, ``Sinter.Perceus.Production.base_perm,
+       ``Sinter.Perceus.Production.loan_ok, ``Sinter.Perceus.Production.reset_ok,
+       ``Sinter.Perceus.Production.rebuild_step, ``Sinter.Perceus.Production.cancel_step,
+       ``Sinter.Perceus.Production.DefaultArm.structured, ``Sinter.Perceus.Production.table_sound,
+       ``Sinter.Perceus.Production.marks, ``Sinter.Perceus.Production.formalNames,
+       ``Sinter.Perceus.Production.retStep, ``Sinter.Perceus.Production.letStep,
+       ``Sinter.Perceus.Production.emitted, ``Sinter.Perceus.Production.Op.check,
+       ``Sinter.Perceus.Production.Op.live, ``Sinter.Perceus.Production.peek,
+       ``Sinter.Perceus.Production.Plan.arrange, ``Sinter.Perceus.Production.Plan.credits,
+       ``Sinter.Perceus.Production.Plan.singleCount, ``Sinter.Perceus.Production.Plan.drops,
+       ``Sinter.Perceus.Production.Plan.dups, ``Sinter.Perceus.Production.Plan.transfer,
+       ``freshen_owned, ``insert_owned, ``owned_of_checked, ``Sinter.Perceus.RcSound.evalRcModule_prefix,
+       ``Sinter.Perceus.Production.Flow.elab, ``Sinter.Perceus.Production.freshen_sound,
+       ``Sinter.Perceus.Production.module_sound, ``Sinter.Perceus.Production.compile_budget,
        ``Sinter.Perceus.Production.cutoff_repaired],
-     #[``Sinter.Perceus.Production.tooth_shadow, ``Sinter.Perceus.Production.tooth_fixed_budget]⟩
+     #[``Sinter.Perceus.Production.DefaultArm.tooth_nonconstructor, ``OwnershipExample.tooth_capture_order,
+       ``Literal.tooth_literals, ``Sinter.Perceus.Production.tooth_shadow,
+       ``Sinter.Perceus.Production.tooth_fixed_budget]⟩
   else if contract == ``AnfToSsaLoweringSound then
-    ⟨#[``Sinter.Perceus.AnfSsa.dispatch_join, ``Sinter.Perceus.AnfSsa.pap_run,
+    ⟨#[``linked_layout, ``linked_wf_suffix, ``linked_entry, ``linked_capacity,
+       ``Lowering.published, ``Lowering.linked_at, ``Lowering.release_wf, ``Lowering.suffix,
+       ``Lowering.simple_single, ``Lowering.simple_table, ``Lowering.decompose, ``Lowering.module_path,
+       ``Lowering.Simulation.lower, ``Lowering.Between.simulation, ``Lowering.Between.primitive,
+       ``Lowering.Between.call, ``Lowering.Between.tail, ``Lowering.Between.jump,
+       ``Lowering.Between.allocate, ``Lowering.Between.reuse, ``Lowering.Between.project,
+       ``Lowering.Between.retain, ``Lowering.Between.invoke, ``Lowering.Between.saturate,
+       ``Lowering.array_size, ``Lowering.Between.arrayLen, ``Lowering.follow_segment,
+       ``Lowering.Count.wf, ``Lowering.Count.lower, ``Lowering.Count.terminates, ``Lowering.Count.executes,
+       ``ReturnRoot.wf, ``ReturnRoot.lower, ``Sinter.Perceus.AnfSsa.dispatch_join, ``Sinter.Perceus.AnfSsa.pap_run,
        ``Sinter.Perceus.AnfSsa.reuse_run, ``Sinter.Perceus.AnfSsa.tmc_run],
-     #[``Sinter.Perceus.AnfSsa.tooth_rc_overflow]⟩
+     #[``tooth_table_capacity, ``overflow_sentinel, ``lowering_capacity_obstruction,
+       ``Lowering.tooth_vector, ``Lowering.bounded_wf_obstruction, ``Lowering.tooth_guard,
+       ``Lowering.tooth_carry, ``Lowering.checked_execution_obstruction,
+       ``Sinter.Perceus.AnfSsa.tooth_shadow_register, ``Sinter.Perceus.AnfSsa.tooth_rc_overflow]⟩
   else if contract == ``AllocatorRuntimeHeapSound then
-    ⟨#[``Allocator.alloc_refines, ``Allocator.retain_release, ``Allocator.Example.last_slot],
-     #[``Allocator.capacity_trap, ``Allocator.Example.no_slot]⟩
+    ⟨#[``Run.exec_of_safe, ``ReturnRoot.lower, ``Allocator.alloc_refines,
+       ``Allocator.retain_release, ``Allocator.Example.last_slot,
+       ``Preserved.refl, ``Preserved.trans, ``HeapSim.Shape.refl, ``HeapSim.Shape.trans,
+       ``HeapSim.Shape.write, ``HeapSim.Shape.replace, ``HeapSim.arena_update,
+       ``HeapSim.capacity, ``HeapSim.unmasked, ``HeapSim.Same.trans, ``HeapSim.Same.read,
+       ``HeapSim.byte_get, ``HeapSim.Same.byte, ``HeapSim.byteAt, ``HeapSim.read_byte,
+       ``HeapSim.stored_of_reads, ``HeapSim.Same.stored, ``HeapSim.Covers.bounds,
+       ``HeapSim.encoded_frame, ``HeapSim.BodyFrame.buffer, ``HeapSim.BodyFrame.words,
+       ``HeapSim.encoded_length, ``HeapSim.BodyFrame.payload, ``HeapSim.header_read,
+       ``HeapSim.header_add, ``HeapSim.separate, ``HeapSim.reframe, ``HeapSim.Intact.refl,
+       ``HeapSim.Intact.write, ``HeapSim.Intact.physical, ``HeapSim.recount_physical,
+       ``HeapSim.retain, ``HeapSim.release, ``HeapSim.Slot.fresh, ``HeapSim.at_publish,
+       ``HeapSim.incoming_publish, ``HeapSim.Slot.one, ``HeapSim.Slot.old_rc,
+       ``HeapSim.Slot.heap, ``HeapSim.Slot.physical, ``HeapSim.Fresh.insert,
+       ``HeapSim.words_away, ``HeapSim.Slot.write, ``HeapSim.Slot.stored,
+       ``HeapSim.installed_eq, ``HeapSim.Fixed.payload, ``HeapSim.install_fixed,
+       ``HeapSim.lease_pop, ``HeapSim.lease_refill, ``HeapSim.Issued.alloc,
+       ``HeapSim.reuseCtor, ``HeapSim.remove_cell, ``HeapSim.incoming_perm,
+       ``HeapSim.remove_rc, ``HeapSim.remove_heap, ``HeapSim.remove_physical,
+       ``HeapSim.work_frame, ``HeapSim.enqueue, ``HeapSim.Drain.leaf_path,
+       ``HeapSim.Drain.leaf, ``HeapSim.put_size, ``HeapSim.put_frame, ``HeapSim.put_read,
+       ``HeapSim.Data.shape, ``HeapSim.Data.store_away, ``HeapSim.Data.away,
+       ``HeapSim.Data.prefix_read, ``HeapSim.Data.image, ``HeapSim.Data.word_data,
+       ``HeapSim.Data.payload_init, ``HeapSim.Data.allocate, ``HeapSim.Data.unique,
+       ``HeapSim.Data.copy, ``SafeSteps.last, ``SafeSteps.rebase, ``SafeSteps.append,
+       ``HeapSim.shape_store, ``HeapSim.private_step, ``HeapSim.prefix_sound,
+       ``HeapSim.returned_steps, ``HeapSim.eval_steps, ``HeapSim.successful,
+       ``HeapSim.invoke_safe, ``HeapSim.Reserve.array_path, ``HeapSim.Reserve.nat_path,
+       ``HeapSim.Reserve.bytes_path, ``HeapSim.Reserve.call, ``HeapSim.Reserve.offset,
+       ``HeapSim.Reserve.local_store, ``HeapSim.Reserve.initialized,
+       ``HeapSim.Reserve.Header.physical, ``HeapSim.Reserve.run, ``HeapSim.Cow.bytes_ext,
+       ``HeapSim.Cow.write_back, ``HeapSim.Cow.word_path, ``HeapSim.Cow.byte_path,
+       ``HeapSim.Cow.call, ``HeapSim.Cow.same_store, ``HeapSim.Cow.run,
+       ``HeapSim.Chain.sound, ``HeapSim.Chain.answer, ``HeapSim.Chain.failure,
+       ``HeapSim.Pair.driver_path, ``HeapSim.Pair.run, ``HeapSim.limit_word,
+       ``HeapSim.trap_log, ``HeapSim.exhausted, ``HeapSim.reserve_failure,
+       ``HeapSim.Pressure.compact, ``HeapSim.Pressure.regular, ``HeapSim.Pressure.walk_sound,
+       ``HeapSim.Pressure.checked, ``HeapSim.Pressure.replay,
+       ``HeapSim.Pressure.exhausted_prefix, ``HeapSim.Pressure.continues,
+       ``HeapSim.Pressure.predecessor],
+     #[``Allocator.capacity_trap, ``Allocator.Example.no_slot,
+       ``HeapSim.Boundary.packed, ``HeapSim.Boundary.reserve_trap, ``HeapSim.Boundary.missing_limit,
+       ``HeapSim.Pressure.rejected, ``HeapSim.Pressure.no_safe]⟩
   else if contract == ``X64UniversalIsaSound then
-    ⟨#[``emitModuleX64_multifunc_simulates_zellic, ``Cycle.cyclic_simulates,
+    ⟨#[``Body.module_path, ``Body.path_checked, ``Body.path_linearScan, ``Body.path_allocated, ``Body.site_step,
+       ``Body.Arc.run, ``Body.Exit.run, ``Body.test_edge, ``Body.Progress.refl, ``Body.Progress.trans,
+       ``Body.Inv.restrict, ``Body.program_inv, ``Body.allocated_slot, ``Body.simulates_emitBodySlot,
+       ``Body.Inv.control, ``Body.control_progress, ``Cycle.pins_of_writes, ``Cycle.header_cert,
+       ``Cycle.cond_cert, ``Cycle.dec_cert, ``Cycle.add_cert, ``Cycle.back_cert,
+       ``Cycle.iteration, ``Cycle.checked_iteration,
+       ``Body.Transfer.jump, ``Body.Transfer.models, ``Body.conditional_source, ``Body.Path.lift,
+       ``Body.Path.resume, ``Body.Path.entry, ``Body.start_size,
+       ``Native.x64_of_emission, ``XExecution.of_run, ``XExecution.of_path,
+       ``Native.Move.invoke, ``Native.Move.ret, ``Native.Move.tail, ``Native.Chain.keep,
+       ``Native.framed, ``Native.monitor, ``ByteTrace.projection,
+       ``ByteTrace.Changes.reconstruct, ``Recorded.x86, ``Native.Leaf.identity_execution,
+       ``Native.X.call, ``Native.X.ret, ``Native.X.tail,
+       ``emitModuleX64_multifunc_simulates_zellic, ``Cycle.cyclic_simulates,
        ``Example.selected_returns, ``Example.sixth_returns, ``Example.eight_returns,
        ``Example.compare_returns, ``Example.byte_returns, ``Example.word_returns,
        ``Example.second_view_entry],
-     #[``Example.stack_mutation, ``Example.mutations]⟩
+     #[``Placement.overlay_excluded, ``Placement.x64_collision, ``Example.stack_mutation, ``Example.mutations]⟩
   else if contract == ``Arm64UniversalIsaSound then
-    ⟨#[``loop_simulates_arm, ``count_simulates_arm, ``Compare.body,
+    ⟨#[``ArmGraph.module_path, ``ArmGraph.path_checked, ``ArmGraph.site_step, ``ArmGraph.Arc.run,
+       ``ArmGraph.resetFrame, ``ArmGraph.composeFrame, ``ArmGraph.arithmetic, ``ArmGraph.loadArgs,
+       ``ArmGraph.test_edge, ``ArmGraph.frame_bounds,
+       ``Body.Transfer.jump, ``Body.Transfer.models, ``Body.conditional_source, ``Body.Path.lift,
+       ``Body.Path.resume, ``Body.Path.entry, ``Body.start_size,
+       ``Native.arm64_of_emission, ``AExecution.of_run, ``AExecution.of_path,
+       ``Native.Move.invoke, ``Native.Move.ret, ``Native.Move.tail, ``Native.Chain.keep,
+       ``Native.framed, ``Native.monitor, ``ByteTrace.projection, ``Recorded.arm64,
+       ``Native.Example.count_execution, ``Native.A.save, ``Native.A.transfer, ``Native.A.ret,
+       ``loop_simulates_arm, ``count_simulates_arm, ``Compare.body,
        ``Examples.selected_returns, ``Examples.sixth_returns, ``Examples.eight_returns,
        ``Examples.compare_returns, ``Examples.all_comparisons, ``Examples.byte_returns, ``Examples.word_returns,
        ``Examples.second_view_returns, ``Examples.masked_widths, ``Examples.vector_transfer,
        ``Examples.indexed_heap_word, ``Examples.retain_paths],
-     #[``Sinter.Cert.IsaSimulation.ArmLimit.no_return]⟩
+     #[``Placement.overlay_excluded, ``Placement.arm64_collision, ``Sinter.Cert.IsaSimulation.ArmLimit.no_return]⟩
   else if contract == ``apex_streaming_delta_daemon_and_reflection_sound then
     ⟨#[``Sinter.Daemon.liveDaemon_batch_equiv, ``Sinter.Cert.sinter_decide_sound,
        ``Sinter.Cert.sinter_decide_anf], #[]⟩
@@ -117,6 +270,47 @@ local macro "#tooth " id:ident " : " t:term " := " prf:term : command =>
 
 set_option maxRecDepth 65536
 set_option maxHeartbeats 1800000
+
+open Erasure in
+#tooth recursive_join :
+    (∃ p rc, compileKernelToAnf digitsEnv digitsName = .ok (p,rc) ∧ PureWf p ∧
+      evalPureModule 128 p [.scalar 4] = some (.scalar 10123)) ∧
+    ¬ (∀ {env name p rc}, ConePure env name →
+      compileKernelToAnf env name = .ok (p,rc) → Nonrecursive.wf p) := by
+  obtain ⟨_,p,rc,compiled,run,wf,_⟩ := tooth_recursive_join
+  exact ⟨⟨p,rc,compiled,wf,run⟩,join_obstruction⟩
+
+open Erasure in
+#tooth erased_telescope :
+    CicSemantics ignoreType ignoreName ⟨[],.core (.nat 42)⟩ ∧
+    CicSemantics ignoreType ignoreName ⟨[],.nat 42⟩ ∧ ¬ UnmaskedSimulation := by
+  obtain ⟨_,_,kernel,math,_⟩ := tooth_erased_arity
+  exact ⟨kernel,math,arity_obstruction⟩
+
+#tooth procedure_table :
+    TableFits ReturnRoot.rc ∧ ¬ TableFits (perceusCompileModule (manyReturns 65536)) ∧
+    ¬ (∀ p, PureWf p → checkModuleWf (linked (perceusCompileModule p)) = true) := by
+  refine ⟨TableFits.of_wf ReturnRoot.wf,?_,lowering_capacity_obstruction⟩
+  rw [TableFits,overflow_sentinel 65536 (by decide)]
+  simp
+
+open Placement in
+#tooth native_placement :
+    (∃ vs : Arenas, LogicalRelation.Isolated vs ∧ 0 < vs.size ∧
+      x64 xBase ⟨#[0xc3]⟩ ⟨#[0xc3]⟩ [1,2,3,4,5,6] vs 4096 4128 0x11ff8 ∧
+      arm64 aBase ⟨#[0xc0,3,0x5f,0xd6]⟩ ⟨#[0xc0,3,0x5f,0xd6]⟩ [1,2,3,4,5,6,7,8]
+        vs 4096 4128 0x20000) ∧
+    ¬ UnplacedX64 ∧ ¬ UnplacedArm64 :=
+  ⟨⟨_,separated_calls.1,by decide,separated_calls.2⟩,x64_collision,arm64_collision⟩
+
+open Lowering Scalar.Checks in
+#tooth scalar_guard :
+    let n := 0x8000000000000000
+    ∀ k ≥ 12, returnedWord (evalModule k (image (guardProgram n)) [] #[]) = some (tagScalar 42) ∧
+      returnedWord (evalModule k (image (guardProgram (Scalar.payload n))) [] #[]) =
+        some (tagScalar 7) := by
+  obtain ⟨good,bad⟩ := tooth_guard.2.2.2 #[]
+  exact fun _ le => ⟨eval_stable good le,eval_stable bad le⟩
 
 #tooth byte_change :
     ∃ a, compileMachKEnvToCertifiedNative apexSlab apexEntry = .ok a ∧
@@ -238,7 +432,7 @@ theorem scalar_input (x : UInt64) (hx : x.toNat < 2^63) :
 
 def twiceCall (x : UInt64) : Call :=
   ⟨⟨[.core (.scalar x)],.core (.scalar (x+x))⟩,[.scalar x],[tagScalar x],
-    LogicalRelation.Example.localHeap⟩
+    LogicalRelation.Example.localHeap,4096,4096⟩
 
 open Functional.Twice in
 theorem two_calls (p : AnfModule) :
@@ -341,7 +535,7 @@ theorem multiblock :
 /-- A producer of the actual file-backed premise. This fixture exercises
 packaging only. Stand-in launch slots are never called by this SSA loop. -/
 def loopImages :=
-  let cfg : Elf64Exe.Launch := ⟨1,.scalar,0,0,0,0,0,none⟩
+  let cfg : Elf64Exe.Launch := ⟨1,.scalar,0,0,0,0,0,none,false⟩
   buildImages sampleTailLoopModule cfg cfg #[] #[]
 
 /-- The same multi-block run can be submitted to both universal classes
@@ -367,7 +561,7 @@ theorem raw_mappings :
 
 open Elf64Exe in
 theorem static_image :
-    let launch : Launch := ⟨1,.scalar,0,4,4,4,4,none⟩
+    let launch : Launch := ⟨1,.scalar,0,4,4,4,4,none,false⟩
     let code := ByteArray.mk #[0x48,0x89,0xf0,0xc3,0xc3]
     ∃ img, writeStandaloneElf64Exe launch code = some img ∧ ElfLayout img code launch := by
   intro launch code

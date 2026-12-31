@@ -109,4 +109,45 @@ theorem tooth_stack_growth :
     stackFits ⟨[tail 5 1,tail 8 0],0⟩ = false ∧
     stackFits ⟨[tail 5 1,tail 8 2,tail 8 1],0⟩ = true := by decide +kernel
 
+private def stepArm (t : UInt16) (left : Bool) : AnfExp :=
+  let inner := if left then [AnfAtom.scalar 2,.scalar 3] else [.scalar 3,.scalar 5]
+  let outer := if left then [AnfAtom.var 1,.scalar 5] else [.scalar 2,.var 1]
+  .letVal 1 (.ctorBox 0 inner) <|
+  .letVal 2 (.ctorBox 0 outer) <|
+  .letVal 3 (.ctorBox t [.var 2]) (.ret (.var 3))
+
+private def stepModule (done yieldStep : AnfExp) : AnfModule :=
+  let consumer : AnfFunDecl := {
+    name := "consume", params := [(0,.owned)]
+    body := .letVal 1 (.directCall 1 [.var 0]) <|
+      .cases 1 [.mk 0 false [2] (.ret (.var 2)), .mk 1 false [3] (.ret (.var 3))] none }
+  let worker : AnfFunDecl := {
+    name := "step", params := [(0,.owned)]
+    body := .ifScalar (.var 0) done yieldStep }
+  ⟨[consumer,worker],0⟩
+
+private def physicalStep (m : AnfModule) : Option AnfFunDecl := do
+  let out ← lowerResults? (CprUnbox.run m 32)
+  out.funcs[2]?
+
+/-- Both exits have three payload words, with different product trees.
+    Check the worker operands in order, including the left child of done. -/
+theorem step_both_exits :
+    (match physicalStep (stepModule (stepArm 0 true) (stepArm 1 false)) with
+    | some d =>
+      match d.body with
+      | .ifScalar _
+          (.letVal _ (.returnFields 0 [.scalar 2,.scalar 3,.scalar 5]) _ _)
+          (.letVal _ (.returnFields 1 [.scalar 2,.scalar 3,.scalar 5]) _ _) =>
+        d.signature.returns.any fun s => s.tagged && s.words == 3
+      | _ => false
+    | none => false) = true := by decide +kernel
+
+/-- #tooth The two producers of the same arm disagree about the left
+    child. Only the shared outer pair may be opened. -/
+theorem step_mixed_children :
+    (physicalStep (stepModule (stepArm 1 true) (stepArm 1 false))).any
+      (fun d => d.signature.returns.any fun s => s.arms.all fun a => a.size == 2) = true := by
+  decide +kernel
+
 end Sinter.Core.MonadUnboxTest

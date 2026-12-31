@@ -78,6 +78,26 @@ theorem spillAcrossPeak :
     rw [evalModule_eq_indexed]
     decide +kernel
 
+-- The two reads at slot zero must both see the later read at slot one.
+-- Killing the first occurrence or reversing the entry tie changes the
+-- eviction list or forces a reload in the next slot.
+private def repeated := SinterFunc.ofSlots "repeated" 2 .i64
+  #[.i64,.i64,.tok,.i64,.i64,.i64] #[⟨0,4,0,2,2⟩]
+  #[.alu .add64 3 0 0, .alu .add64 4 3 0, .alu .add64 5 4 1,
+    .ret .i64 5 2] #[0,1]
+
+set_option maxRecDepth 131072 in
+theorem repeated_operand_plan :
+    let f := analyze repeated
+    let p := Min.plan repeated f f.toTree 2 2 true
+    f.operands.regs = #[0,0,3,3,0,4,4,1,5,5] ∧
+    f.operands.offsets = #[0,2,3,5,6,8,9,10,10] ∧
+    p.entry = #[#[(1,2),(0,0)]] ∧
+    p.steps[0]!.map (fun s => (s.evict,s.load)) = [([1],[]),([],[]),([],[]),([],[])] ∧
+    p.cold = #[false,true,false,false,false,false] ∧
+    Min.coldHomes (Min.loops f f.toTree) repeated f f.toTree 2 = p.cold ∧
+    checkAllocNonAliasing repeated (linearScanAlloc repeated 2) 2 = true := by decide +kernel
+
 -- The countdown is the farthest of three entry arguments. It
 -- reloads on the edge to the header and stays resident on the latch.
 private def countdown := SinterFunc.ofSlots "countdown" 3 .i64
@@ -180,7 +200,7 @@ theorem leafUsesCallerSavedZeroPushes :
     (X64.emitPrologue sampleFinalizeFunc p9).view == [] := by decide +kernel
 
 private def graph (pred succ : Array (List Nat)) : FlowFlat :=
-  ⟨⟨buildTree pred succ,#[],#[],pred,succ,#[],#[],#[]⟩,0,by decide,#[],#[]⟩
+  ⟨⟨buildTree pred succ,#[],#[],pred,succ,#[],#[],#[],{}⟩,0,by decide,#[],#[]⟩
 
 /-- Three nested loops. The innermost loop has two latches, which must
     not be counted as two independent levels of nesting. Block 8 is dead. -/

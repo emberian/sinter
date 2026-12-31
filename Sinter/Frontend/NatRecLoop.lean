@@ -77,4 +77,33 @@ theorem digits_constant_stack :
     exact ⟨_,by assumption,frames h.1.1.1.1.1.2⟩
   all_goals cases h
 
+private def descendingEnv : KEnv :=
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let state := KExpr.forallE .anonymous nat nat
+  let times := KExpr.mkApps (.const (.mkStr2 "Nat" "mul") []) [.bvar 0,.lit (.natVal 10)]
+  let add := KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [times,.bvar 2]
+  let step := KExpr.lam .anonymous nat
+    (.lam .anonymous state (.lam .anonymous nat (.app (.bvar 1) add)))
+  let body := KExpr.mkApps (.const (.mkStr2 "Nat" "rec") [.succ .zero])
+    [.lam .anonymous nat state,.lam .anonymous nat (.bvar 0),step,.bvar 0,.lit (.natVal 1)]
+  { decls := [.defn entry [] state (.lam .anonymous nat body) none] }
+
+/- #tooth A saturated function-valued IH visits predecessors in reverse
+    order. Check both interpreters, the zero case and the emitted call table. -/
+set_option maxHeartbeats 2000000 in
+set_option maxRecDepth 65536 in
+theorem descending_loop :
+    (match compileKernelToAnf descendingEnv entry, compileKernelToMachSsa descendingEnv entry with
+    | .ok (code,_), .ok m =>
+      let run := fun n expected =>
+        evalPureModule 128 code [.scalar n] == some (.scalar expected) &&
+        match evalModule 512 m [tagScalar n] #[] with
+        | some (.returned x _ _) => x == tagScalar expected
+        | _ => false
+      checkModuleWf m && m.funcs.size == 1 && callFree m && run 0 1 && run 4 13210
+    | _, _ => false) = true := by
+  simp only [evalModule_eq_indexed, checkModuleWf_eq_fast, callFree,
+    ← SinterFunc.slotReader_eq, ← SinterFunc.indexedReader_eq]
+  decide +kernel
+
 end Sinter.Frontend.NatRecLoop

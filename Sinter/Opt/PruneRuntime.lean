@@ -482,6 +482,29 @@ def callSites (f : SinterFunc) : Option (List (Nat × SinterSlot)) := do
     | _ => pure ()
   return sites
 
+/-- A process call is emitted immediately after its selector constant.
+Check the actual SSA after optimization, including tail calls. No fact
+survives a block boundary. Unknown selectors require the full port. -/
+def processSelectors (m : SinterModule) (port : Nat) (argv : Bool) : Option UInt64 := do
+  let mut mask : UInt64 := if argv then (1 : UInt64) <<< 8 else 0
+  for f in m.funcs do
+    let mut prev : Option (VReg × UInt64) := none
+    for slot in ← f.decodeAllSlots do
+      match slot with
+      | .call _ _ _ c off cnt _ | .tailCall c off cnt _ =>
+        if c.toNat == port then
+          -- In well-formed SSA the last slot of a block is a terminator,
+          -- so a preceding const64 necessarily belongs to this block.
+          let some (r,v) := prev | none
+          let arg :: _ ← f.getArgs off cnt | none
+          guard (r == arg && v < 64)
+          mask := mask ||| (1 <<< v)
+      | _ => pure ()
+      prev := match slot with
+        | .const64 .i64 r v => some (r,v)
+        | _ => none
+  return mask
+
 /-- Seed all user procedures, including externally visible helpers and
     closure dispatchers. Only walk runtime bodies reached by a direct call
     or explicitly required by a host/launcher. Mark on enqueue so recursive
@@ -492,9 +515,13 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
   let size := src.funcs.size
   guard (size ≤ 65535 && rtCount ≤ size && src.entryFunc.toNat < size)
   let mut live := Array.replicate size false
-  let mut todo := #[]
-  for i in src.entryFunc.toNat :: (roots ++ (List.range size).drop rtCount) do
+  let mut todo := Array.emptyWithCapacity size
+  for i in src.entryFunc.toNat :: roots do
     guard (i < size)
+    unless live[i]! do
+      live := live.set! i true
+      todo := todo.push i
+  for i in [rtCount:size] do
     unless live[i]! do
       live := live.set! i true
       todo := todo.push i
@@ -514,17 +541,19 @@ private def propose (rtCount : Nat) (roots : List Nat) (src : SinterModule)
       | _ => none
     calls := calls.set! i sites
   let mut newIds := Array.replicate size (65535 : UInt16)
-  let mut oldIds := #[]
+  let mut oldIds := Array.emptyWithCapacity todo.size
   let mut kept := 0
   for i in [:size] do
     if live[i]! then
       newIds := newIds.set! i oldIds.size.toUInt16
       oldIds := oldIds.push i.toUInt16
       if i < rtCount then kept := kept + 1
-  let mut fs := #[]
+  let mut fs := Array.emptyWithCapacity oldIds.size
   for id in oldIds do
     let f := src.funcs[id.toNat]!
-    if calls[id.toNat]!.isEmpty then
+    if calls[id.toNat]!.all (fun (_,s) => match s with
+        | .call _ _ _ c .. | .tailCall c .. => newIds[c.toNat]! == c
+        | _ => false) then
       fs := fs.push f
       continue
     -- Repack only a byte-exact canonical stream. Foreign layouts or

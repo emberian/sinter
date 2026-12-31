@@ -94,7 +94,9 @@ private theorem header_fields (rd : Nat → ZellicX86.Byte) (entryOff : UInt64)
     leNat rd 32 8 = 64 ∧ leNat rd 54 2 = 56 ∧ leNat rd 56 2 = 5
   rw [read 16 2 (by decide), read 18 2 (by decide), read 32 8 (by decide),
       read 54 2 (by decide), read 56 2 (by decide), header_bytes]
-  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  -- Drop the symbolic entry bytes before reducing the five closed fields.
+  simp only [leNat,rdByteList,List.drop,ET_DYN,EM_X86_64]
+  decide +kernel
 
 /-- Universal theorem: `writeHostElf64So` always writes `e_type = ET_DYN (3)` and `e_machine = EM_X86_64 (62)`. -/
 theorem writeHostElf64So_type_machine (exports : List ElfExport) (code rodata : ByteArray) :
@@ -274,6 +276,13 @@ private theorem decoded (cfg : Launch) (ok : decodes cfg = true) :
     rw [decodeAllStub_eq _ _ _ 0 (Nat.zero_le _), List.drop_zero, Nat.sub_zero]
     rw [h] at ok
     exact ok
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 4000000 in
+theorem profiled_launch_decodes :
+    decodes {sampleLaunch with profileHeap := true} = true ∧
+    decodes {sampleLaunch with profileHeap := true, output := .io false, arity := 1, process := some ⟨0,1,2,3⟩} = true := by
+  constructor <;> as_aux_lemma => decide +kernel
 
 set_option maxRecDepth 65536 in
 set_option maxHeartbeats 4000000 in

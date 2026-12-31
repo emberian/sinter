@@ -184,6 +184,92 @@ private theorem preserve {len : Nat} {st' : ExecState} {after : List VReg}
   · intro a ha
     exact post.other a (fun i r e => (inv.area i (lim _ _ e)).2.2 a ha)
 
+/-- A program can implement an SSA assignment or the simultaneous
+substitution on a block edge. Only live outputs need a denotation. -/
+def realizes (p : AllocPlan) (before after : List VReg) (u : X.Program) (σ : Subst) : Bool :=
+  let ini := initial p before
+  let g := fun r => ini (.inl r)
+  let z := fun i => ini (.inr i)
+  after.all fun v =>
+    match place p v with
+    | none => false
+    | some (.inl r) => denotes (u.regs g z r) (σ v)
+    | some (.inr i) => denotes (u.cells g z i) (σ v)
+
+theorem program_inv {after : List VReg} {st' : ExecState}
+    (alloc : checkAllocNonAliasing fn p 10 = true) (inv : Inv ctx p live st s)
+    (same : st'.frames = st.frames) (models : Models (rdReg st.regs) σ st'.regs)
+    (verified : realizes p live after u σ = true) (safe : pins ctx u)
+    (ok : u.ok p.numSpills = true) (fetch : BytesAt prof.feat s s.cpu.rip u.bytes)
+    (o : Oracle) (k : Nat) :
+    ∃ t j, Reach o (s,k) (t,j) ∧ t.cpu.rip = s.cpu.rip.add u.bytes.length ∧
+      t.cpu.gpr.rsp = s.cpu.gpr.rsp ∧ t.cpu.gpr.rbp = s.cpu.gpr.rbp ∧
+      Inv ctx p after st' t ∧
+      ∀ a ∈ ctx.protectedWords, word t.proc.mm.mem a = word s.proc.mm.mem a := by
+  have args : Agree p live s (rdReg st.regs) :=
+    fun v hv _ ha => Option.some.inj ((loc_read alloc s ha).symm.trans (inv.liveRegs v hv))
+  let ini := initial p live
+  have hg : Holds (rdReg st.regs) (fun r => ini (.inl r)) (file s) :=
+    fun r => args.initial (.inl r)
+  have hz : Tracks (rdReg st.regs) (fun i => ini (.inr i)) s :=
+    fun i => args.initial (.inr i)
+  obtain ⟨⟨t,j⟩,⟨steps,run⟩,post,g,z,fx⟩ := runProgramEffects o k u inv.frame hg hz ok fetch
+  refine ⟨t,j,⟨steps,run⟩,post.pc,post.sp,post.bp,preserve inv same post fx safe ok ?_⟩
+  intro v hv
+  have valid := List.all_eq_true.mp verified v hv
+  cases ha : place p v with
+  | none => rw [ha] at valid; contradiction
+  | some a =>
+    rw [loc_read alloc t ha]
+    change some _ = some (rdReg st'.regs v)
+    rw [models v]
+    rw [ha] at valid
+    cases a with
+    | inl r =>
+      obtain ⟨e,he,vEq⟩ := denotes_sound (rdReg st.regs) valid
+      exact congrArg some ((g r e he).trans vEq)
+    | inr i =>
+      obtain ⟨e,he,vEq⟩ := denotes_sound (rdReg st.regs) valid
+      exact congrArg some ((z i e he).trans vEq)
+
+/-- A static description is checked once, independently of registers, arena
+    contents, the call stack, oracle, and cursor. -/
+theorem allocated_slot {offs : Array Nat} {cur : Nat} {bs : List UInt8}
+    (alloc : checkAllocNonAliasing fn p 10 = true)
+    (atFn : m.funcs[st.funcId.toNat]? = some fn) (blk : st.blkId.toNat < fn.blocks.size)
+    (slot : fn.getSlot? st.pc.toNat = some sl) (sz : st.regs.size = fn.numRegs.toNat)
+    (sc : scalar sl = true) (cert : supports fn p offs cur ⟨st.blkId,st.pc⟩ sl live = true)
+    (safe : pins ctx (describe p sl)) (emit : bodyView (X64.emitBodySlot? fn p offs) cur sl = some bs)
+    (inv : Inv ctx p (slotUses fn sl ++ live) st s)
+    (fetch : BytesAt prof.feat s s.cpu.rip (bs.map UInt8.toBitVec)) (o : Oracle) (k : Nat) :
+    ∃ st' steps t j, stepState m st = some (.next st') ∧ st'.funcId = st.funcId ∧
+      st'.blkId = st.blkId ∧ st'.pc = st.pc+1 ∧ st'.frames = st.frames ∧ st'.arenas = st.arenas ∧
+      st'.regs.size = fn.numRegs.toNat ∧ runX64Steps prof o steps s k = some (t,j) ∧
+      t.cpu.rip = s.cpu.rip.add bs.length ∧ t.cpu.gpr.rsp = s.cpu.gpr.rsp ∧ t.cpu.gpr.rbp = s.cpu.gpr.rbp ∧
+      Inv ctx p (outputs sl live) st' t ∧
+      ∀ a ∈ ctx.protectedWords, word t.proc.mm.mem a = word s.proc.mm.mem a := by
+  obtain ⟨cert,placed⟩ := Bool.and_eq_true_iff.mp cert
+  unfold checkBodySlot at cert
+  simp only [Bool.and_eq_true,decide_eq_true_eq,emit,Option.map_some,Option.some.injEq] at cert
+  obtain ⟨⟨⟨_,ok⟩,eq⟩,out⟩ := cert
+  rw [eq] at fetch
+  split at out <;> try contradiction
+  rename_i pt σ tg
+  obtain ⟨st',step,funEq,bEq,pcEq,same,arenas,size,models⟩ := source atFn blk slot sz sc tg
+  have verified : realizes p (slotUses fn sl ++ live) (outputs sl live) (describe p sl) σ = true := by
+    apply List.all_eq_true.mpr
+    intro v hv
+    have valid := List.all_eq_true.mp out v hv
+    obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (List.all_eq_true.mp placed v hv)
+    rw [ha] at valid
+    rw [ha]
+    cases a <;> exact valid
+  obtain ⟨t,j,⟨steps,run⟩,pc,sp,bp,last⟩ :=
+    program_inv alloc inv same models verified safe ok fetch o k
+  have len : bs.length = (describe p sl).bytes.length := by rw [← eq,List.length_map]
+  exact ⟨st',steps,t,j,step,funEq,bEq,pcEq,same,arenas,size.trans sz,run,by rw [len]; exact pc,
+    sp,bp,last⟩
+
 /-- A static description is checked once, independently of registers, arena
     contents, the call stack, oracle, and cursor. -/
 theorem simulates_emitBodySlot {offs : Array Nat} {cur : Nat} {bs : List UInt8}
@@ -202,39 +288,7 @@ theorem simulates_emitBodySlot {offs : Array Nat} {cur : Nat} {bs : List UInt8}
       ∀ a ∈ ctx.protectedWords, word t.proc.mm.mem a = word s.proc.mm.mem a := by
   have alloc : checkAllocNonAliasing fn p 10 = true := by
     rw [plan]; exact RegAlloc.linearScanAlloc_nonAliasing fn wf _ _ _
-  obtain ⟨cert,placed⟩ := Bool.and_eq_true_iff.mp cert
-  unfold checkBodySlot at cert
-  simp only [Bool.and_eq_true,decide_eq_true_eq,emit,Option.map_some,Option.some.injEq] at cert
-  obtain ⟨⟨⟨_,ok⟩,eq⟩,out⟩ := cert
-  rw [eq] at fetch
-  split at out <;> try contradiction
-  rename_i pt σ tg
-  obtain ⟨st',step,funEq,bEq,pcEq,same,arenas,size,models⟩ := source atFn blk slot sz sc tg
-  have args : Agree p (slotUses fn sl ++ live) s (rdReg st.regs) :=
-    fun v hv _ ha => Option.some.inj ((loc_read alloc s ha).symm.trans (inv.liveRegs v hv))
-  let ini := initial p (slotUses fn sl ++ live)
-  have hg : Holds (rdReg st.regs) (fun r => ini (.inl r)) (file s) :=
-    fun r => args.initial (.inl r)
-  have hz : Tracks (rdReg st.regs) (fun i => ini (.inr i)) s :=
-    fun i => args.initial (.inr i)
-  obtain ⟨⟨t,j⟩,⟨steps,run⟩,post,g,z,fx⟩ := runProgramEffects o k _ inv.frame hg hz ok fetch
-  have len : bs.length = (describe p sl).bytes.length := by rw [← eq,List.length_map]
-  refine ⟨st',steps,t,j,step,funEq,bEq,pcEq,same,arenas,size.trans sz,run,by rw [len]; exact post.pc,
-    post.sp,post.bp,preserve inv same post fx safe ok ?_⟩
-  intro v hv
-  obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (List.all_eq_true.mp placed v hv)
-  rw [loc_read alloc t ha]
-  change some _ = some (rdReg st'.regs v)
-  rw [models v]
-  have valid := List.all_eq_true.mp out v hv
-  rw [ha] at valid
-  cases a with
-  | inl r =>
-    obtain ⟨e,he,vEq⟩ := denotes_sound (rdReg st.regs) valid
-    exact congrArg some ((g r e he).trans vEq)
-  | inr i =>
-    obtain ⟨e,he,vEq⟩ := denotes_sound (rdReg st.regs) valid
-    exact congrArg some ((z i e he).trans vEq)
+  exact allocated_slot alloc atFn blk slot sz sc cert safe emit inv fetch o k
 
 end Body
 end Sinter.Assurance

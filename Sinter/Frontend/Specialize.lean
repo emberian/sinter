@@ -22,9 +22,8 @@ open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
 abbrev Exports := List (String × Nat)
 
 /-- Closed worker tables share plain keys across repeated exports. -/
-private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l : Limits) :
+private def remap? (m : AnfModule) (exports : Exports) (bundle : Bundle m) :
     Option (Bundle m × Exports) := do
-  let bundle ← bundle? m roots l
   let ws := bundle.keys
   let remapped ← exports.mapM fun (name,i) => do
     let d ← m.funcs[i]?
@@ -35,7 +34,7 @@ private def together? (m : AnfModule) (exports : Exports) (roots : List Nat) (l 
 
 def selectBundle (m : AnfModule) (exports : Exports) (l : Limits) :
     Bundle m × Exports :=
-  match together? m exports (m.entryFunc :: exports.map Prod.snd) l with
+  match (bundle? m (m.entryFunc :: exports.map Prod.snd) l).bind (remap? m exports) with
   | some pair => pair
   | none =>
     if l.maxWorkers ≤ exports.length + 1 then
@@ -61,6 +60,21 @@ def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
   let (workers, names) := specializeEntries m exports l
   (finish workers l, names)
+
+/-- Resume the ordinary optimizer after a successful closed build. A
+    caller must supply the defining equation for this exact source and
+    export order. The equality also covers the final worker numbering. -/
+def resumeClosed (m : AnfModule) (exports : Exports) (l : Limits)
+    (b : Bundle (specConstr (upliftLists m)))
+    (hb : build (specConstr (upliftLists m))
+      ((specConstr (upliftLists m)).entryFunc :: exports.map Prod.snd) l = some b) :
+    Option {r // r = optimizeEntries m exports l} := do
+  match h : remap? _ exports b with
+  | none => none
+  | some (bundle,names) =>
+    let workers := inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify bundle.out))
+    return ⟨(finish workers l,names),by
+      simp only [optimizeEntries,specializeEntries,selectBundle,bundle?,hb,Option.bind_some,h] <;> rfl⟩
 
 /-- The first component is precisely the pure program used for RC. -/
 def compileAnf (m : AnfModule) (l : Limits := {}) : AnfModule × AnfModule :=

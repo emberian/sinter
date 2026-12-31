@@ -33,34 +33,56 @@ private def collect (pred : Array (List Nat)) (stamp : Nat) :
     if seen[b]! == stamp then collect pred stamp n bs seen acc else
     collect pred stamp n (pred[b]! ++ bs) (seen.set! b stamp) (b :: acc)
 
+private structure LoopGraph where
+  tree : TreeScan.Tree
+  ranks : Array UInt32
+  pred : Array (List Nat)
+  succ : Array (List Nat)
+  ancestorFuel : Nat
+  collectFuel : Nat
+
+-- Keep predecessor order without rebuilding the predicate at each header.
+private def backEdges (g : LoopGraph) (h : Nat) : List Nat → List Nat → List Nat
+  | [], acc => acc.reverse
+  | b :: bs, acc =>
+    let latch := g.ranks[b]! >= g.ranks[h]! && ancestor g.tree.idom h g.ancestorFuel b
+    backEdges g h bs (if latch then b :: acc else acc)
+
+private def addExits (inside : Array Nat) (stamp : Nat) : List Nat → List Nat → List Nat
+  | [], acc => acc
+  | q :: qs, acc => addExits inside stamp qs (if inside[q]! == stamp then acc else q :: acc)
+
+private def markBody (g : LoopGraph) (inside : Array Nat) (stamp : Nat) :
+    List Nat → Array Nat → Array (List Nat) → Array Nat × Array (List Nat)
+  | [], depth, exits => (depth,exits)
+  | b :: bs, depth, exits =>
+    let depth := depth.set! b (depth[b]! + 1)
+    let more := addExits inside stamp g.succ[b]! exits[b]!
+    markBody g inside stamp bs depth (exits.set! b more)
+
+-- The remaining length is a unique generation even for repeated headers.
+-- Walk in RPO so the order of exits of nested loops stays unchanged.
+private def visitHeads (g : LoopGraph) : Nat → Array Nat → Loops → Loops
+  | 0, _, ls => ls
+  | k+1, marks, ls =>
+    let h := g.tree.rpo[g.tree.rpo.size - 1 - k]!.toNat
+    if g.tree.idom[h]!.toNat >= g.succ.size then visitHeads g k marks ls else
+    let latches := backEdges g h g.pred[h]! []
+    if latches.isEmpty then visitHeads g k marks ls else
+    let (inside,body) := collect g.pred k g.collectFuel latches (marks.set! h k) [h]
+    let (depth,exits) := markBody g inside k body ls.depth ls.exits
+    visitHeads g k inside ⟨ls.heads.set! h true,exits,depth⟩
+
 def loops (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree) : Loops := Id.run do
   let nb := flow.succ.size
-  let mut depth := Array.replicate nb 0
-  let mut heads := Array.replicate nb false
-  let mut exits := Array.replicate nb ([] : List Nat)
   let mut ranks := Array.replicate nb nb.toUInt32
   for b in tree.rpo, i in [:tree.rpo.size] do
     ranks := ranks.set! b.toNat i.toUInt32
   -- Do not pull unreachable predecessors into a reachable natural loop.
   let pred := flow.pred.map fun ps => ps.filter fun b => tree.idom[b]!.toNat < nb
-  -- Nat generations never wrap, even for repeated headers.
-  let mut marks := Array.replicate nb 0
-  let mut stamp := 0
-  for block in tree.rpo do
-    let h := block.toNat
-    if tree.idom[h]!.toNat >= nb then continue
-    let latches := pred[h]!.filter fun b =>
-      ranks[b]! >= ranks[h]! && ancestor tree.idom h (nb+1) b
-    if !latches.isEmpty then
-      heads := heads.set! h true
-      stamp := stamp + 1
-      let (inside,body) := collect pred stamp (4*nb) latches (marks.set! h stamp) [h]
-      marks := inside
-      for b in body do
-        depth := depth.modify b (· + 1)
-        for q in flow.succ[b]! do
-          if marks[q]! != stamp then exits := exits.set! b (q :: exits[b]!)
-  return ⟨heads,exits,depth⟩
+  let g := LoopGraph.mk tree ranks pred flow.succ (nb+1) (4*nb)
+  return visitHeads g tree.rpo.size (Array.replicate nb tree.rpo.size)
+    ⟨Array.replicate nb false,Array.replicate nb [],Array.replicate nb 0⟩
 
 /-- The key is the row-major offset. In the dense representation 0xffffffff
 denotes infinity, with an escape for exact costs above the inline range.
@@ -144,6 +166,28 @@ private def solve (choose : Best) (nr : Nat) (flow : TreeScan.FlowFlat) (rpo : A
       (ins,outs,changed)
     if changed then solve choose nr flow rpo localUse k (ins,outs) else (ins,outs)
 
+private def seedReads {w : Nat} (a : TreeScan.Operands) (base nr start pc : Nat)
+    (through : BitSet w) (first : Table) : BitSet w × Table := Id.run do
+  let mut through := through
+  let mut first := first
+  for i in [a.reads pc:a.writes pc] do
+    let x := a.regs[i]!
+    if x.toNat < nr && through.mem x then
+      first := first.put (base+x.toNat) (pc-start)
+      through := through.erase x
+  return (through,first)
+
+private def seedBlock (flow : TreeScan.FlowFlat) (nr b : Nat) (edges : List (Nat × Nat))
+    (first : Table) : BlockUse flow.width × Table := Id.run do
+  let a := flow.operands
+  let start := a.blocks[b]!
+  let stop := a.blocks[b+1]!
+  let base := b*nr
+  let mut state := (flow.liveIn b,first)
+  for pc in [start:stop] do
+    state := seedReads a base nr start pc state.1 state.2
+  return (⟨state.1,stop-start,edges⟩,state.2)
+
 private def distancesWith (choose : Best) (fn : SinterFunc) (flow : TreeScan.FlowFlat)
     (tree : TreeScan.Tree) (ls : Loops) : MinFlat := Id.run do
   let nb := flow.ins.size
@@ -151,18 +195,12 @@ private def distancesWith (choose : Best) (fn : SinterFunc) (flow : TreeScan.Flo
   let mut localUse : Array (BlockUse flow.width) := Array.emptyWithCapacity nb
   let mut first := Table.empty (nb*nr)
   let mut exits := Array.replicate nb nb
-  for b in List.range nb do
-    let mut pc := 0
-    let mut through := (flow.liveIn b)
-    for sl in flow.bodies[b]! do
-      for x in slotUses fn sl do
-        if x.toNat < nr && through.mem x then
-          first := first.put (b*nr+x.toNat) pc
-          through := through.erase x
-      pc := pc + 1
+  for b in [:nb] do
     for q in ls.exits[b]! do exits := exits.set! q b
     let edges := flow.succ[b]!.map fun q => (q, if exits[q]! == b then penalty else 0)
-    localUse := localUse.push ⟨through,pc,edges⟩
+    let (row,seeded) := seedBlock flow nr b edges first
+    localUse := localUse.push row
+    first := seeded
   let (ins,outs) := solve choose nr flow tree.rpo localUse (nb+1) (first,Table.empty (nb*nr))
   return ⟨ins,outs,ls⟩
 
@@ -176,35 +214,52 @@ theorem distances_eq : distancesReference = distances := by
   unfold distancesReference distances
   rw [best_eq]
 
-/-- Distances within the block are stored as absolute positions. No
-decrement of the resident set is needed when advancing the cursor. -/
-structure Event where
-  slot : SinterSlot
-  after : Array (VReg × Option Nat)
+-- Positions are one-based so that zero can denote infinity without
+-- boxing an Option or truncating an exact cost. A block stamp makes the
+-- two register tables reusable without a full clear on every edge.
+private structure NextUses where
+  stamp : Array Nat
+  first : Array Nat
+  after : Array Nat
 
-def events {width : Nat} (fn : SinterFunc) (body : List SinterSlot) (live : BitSet width)
-    (out : Nat → Option Nat)
-    (scratch : Array (Option (Nat × Nat))) (b : Nat) :
-    List Event × Array (Option (Nat × Nat)) := Id.run do
-  let mut pc := body.length
-  let base := b * fn.numRegs.toNat
-  let mut rest := live.foldSetBits (fun a x =>
+@[inline] private def NextUses.put (s : NextUses) (b i pos : Nat) : NextUses :=
+  { s with stamp := s.stamp.set! i b, first := s.first.set! i pos }
+
+@[inline] private def NextUses.get (s : NextUses) (b i : Nat) : Nat :=
+  if s.stamp[i]? == some b then s.first[i]! else 0
+
+-- Read the future of every operand before changing any of the uses.
+-- In particular, duplicate operands in a single slot see the same time.
+private def scanSlot (a : TreeScan.Operands) (b pc pos : Nat) (s : NextUses) : NextUses := Id.run do
+  let low := a.reads pc
+  let mut s := s
+  for i in [low:a.reads (pc+1)] do
+    let d := s.get b a.regs[i]!.toNat
+    s := { s with after := s.after.set! i d }
+  for i in [low:a.writes pc] do
+    let r := a.regs[i]!.toNat
+    if r < s.first.size then s := s.put b r pos
+  return s
+
+private def scanUses (a : TreeScan.Operands) (b : Nat) (s : NextUses) : NextUses := Id.run do
+  let start := a.blocks[b]!
+  let len := a.blocks[b+1]! - start
+  let mut s := s
+  for j in [:len] do
+    let pos := len-j
+    s := scanSlot a b (start+pos-1) pos s
+  return s
+
+private def nextUses (flow : TreeScan.FlowFlat) (b : Nat) (out : Nat → Option Nat)
+    (s : NextUses) : NextUses :=
+  let a := flow.operands
+  let len := a.blocks[b+1]! - a.blocks[b]!
+  let base := b * s.first.size
+  let seeded := (flow.liveOut b).foldSetBits (fun row x =>
     match out (base+x.toNat) with
-    | some d => a.set! x.toNat (some (b,pc+d))
-    | none => a) scratch
-  let mut result := []
-  for sl in body.reverse do
-    pc := pc - 1
-    let mut after := []
-    let uses := slotUses fn sl
-    for r in uses ++ slotDefs sl do
-      if r.toNat < rest.size then
-        let next := rest[r.toNat]!.bind fun (block,d) => if block == b then some d else none
-        after := (r,next) :: after
-    for r in uses do
-      if r.toNat < rest.size then rest := rest.set! r.toNat (some (b,pc))
-    result := (⟨sl,after.toArray⟩ : Event) :: result
-  return (result,rest)
+    | some d => row.put b x.toNat (len+d+1)
+    | none => row) s
+  scanUses a b seeded
 
 def gpr (fn : SinterFunc) (r : VReg) : Bool :=
   match fn.regTypes[r.toNat]? with
@@ -216,46 +271,57 @@ abbrev Slots := Array (VReg × Nat)
 def entryUse (xs : Slots) (x : VReg) : Option Nat :=
   xs.findSome? fun p => if p.1 == x then some p.2 else none
 
--- Oldest first. Removing a name preserves the order of every other
--- resident, including the tie-break at calls. Membership is indexed by
--- register number and independent of the register budget.
+-- Parallel arrays keep the register and distance immediate. The byte
+-- map filters misses without searching. Preserve oldest-first order on
+-- removal, including when two residents have equal next-use distances.
 private structure Resident where
-  entries : Array (VReg × Nat)
-  present : Array Bool
+  names : Array VReg
+  times : Array Nat
+  present : ByteArray
 
-private def Resident.reset (w : Resident) :=
-  w.entries.foldl (fun a (r,_) => a.set! r.toNat false) w.present
+private def Resident.empty (k : Nat) (present : ByteArray) : Resident :=
+  let cap := min present.size (k+1)
+  ⟨Array.emptyWithCapacity cap,Array.emptyWithCapacity cap,present⟩
+
+private def Resident.reset (w : Resident) : ByteArray :=
+  w.names.foldl (fun a r => a.set! r.toNat 0) w.present
+
+private def Resident.entries (w : Resident) : Slots := Id.run do
+  let mut xs := Array.emptyWithCapacity w.names.size
+  for r in w.names, d in w.times do xs := xs.push (r,d)
+  return xs
 
 @[inline] private def Resident.has (w : Resident) (r : VReg) :=
-  w.present[r.toNat]?.getD false
+  w.present[r.toNat]?.getD 0 != 0
 
-private def Resident.remove (w : Resident) (r : VReg) : Resident :=
-  if !w.has r then w else
-  let i := w.entries.findIdx (·.1 == r)
-  ⟨w.entries.eraseIdxIfInBounds i, w.present.set! r.toNat false⟩
+private def Resident.erase (w : Resident) (i : Nat) : Resident :=
+  let r := w.names[i]!
+  ⟨w.names.eraseIdxIfInBounds i, w.times.eraseIdxIfInBounds i, w.present.set! r.toNat 0⟩
 
 private def Resident.touch (w : Resident) (r : VReg) (d : Nat) : Resident :=
-  let w := w.remove r
-  ⟨w.entries.push (r,d), w.present.set! r.toNat true⟩
+  let w := if w.has r then w.erase (w.names.idxOf r) else w
+  ⟨w.names.push r, w.times.push d, w.present.set! r.toNat 1⟩
+
+private def Resident.farthest (w : Resident) : Nat := Id.run do
+  let mut best := 0
+  for i in [1:w.times.size] do
+    if w.times[i]! >= w.times[best]! then best := i
+  return best
 
 private def Resident.admit (w : Resident) (k : Nat) (r : VReg) (d : Nat) : Resident × Option VReg :=
   let w := w.touch r d
-  if w.entries.size ≤ k then (w,none) else
-  let victim := w.entries.foldl (fun a b => if b.2 ≥ a.2 then b else a) (r,d)
-  (w.remove victim.1,some victim.1)
+  if w.names.size ≤ k then (w,none) else
+  let i := w.farthest
+  let victim := w.names[i]!
+  (w.erase i,some victim)
 
-private def Resident.update (w : Resident) (xs : Array (VReg × Option Nat)) : Resident :=
-  xs.foldl (init := w) fun a (r,d) =>
-    if !a.has r then a else
-    match d with | some j => a.touch r j | none => a.remove r
-
-private def afterUse (e : Event) (r : VReg) := e.after.toList.lookup r
-private def afterUseExec (e : Event) (r : VReg) :=
-  e.after.findSome? fun p => if r == p.1 then some p.2 else none
+private abbrev Lookup := Array Nat → Nat → Nat
+private def afterUse : Lookup := fun xs i => xs.toList[i]?.getD 0
+private def afterUseExec : Lookup := fun xs i => xs[i]?.getD 0
 
 private theorem afterUse_eq : afterUse = afterUseExec := by
-  funext e r
-  simp only [afterUse, afterUseExec, List.lookup_eq_findSome?, Array.findSome?_toList]
+  funext xs i
+  simp only [afterUse,afterUseExec,Array.getElem?_toList]
 
 /-- Changes made by the two LIMIT operations (before operand reads
 and before result writes). The operations are kept separate so a dying
@@ -272,90 +338,185 @@ structure Plan where
   entry : Array Slots
   depth : Array Nat
 
-private def planWith (out : Nat → Option Nat) (lookup : Event → VReg → Option (Option Nat))
-    (ls : Loops) (fn : SinterFunc) (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree)
-    (k : Nat) (callLimit : Nat) (fixedHomes : Bool) : Plan := Id.run do
-  let mut scratch := Array.replicate fn.numRegs.toNat false
-  let nr := fn.numRegs.toNat
-  let nb := fn.blocks.size
-  let mut rest := Array.replicate nr none
-  let mut cold := Array.replicate nr false
-  let mut steps := Array.replicate nb []
-  let mut entries : Array Slots := Array.replicate nb #[]
-  let mut ends := Array.replicate nb (BitSet.empty flow.width)
-  for id in tree.rpo do
-    let b := id.toNat
-    let (events,first) := events fn flow.bodies[b]! (flow.liveOut b) out rest b
-    rest := first
-    let header := ls.heads[b]!
-    let incoming := flow.pred[b]!
-    -- Preserve the previous tie order. Common entries arrive in ABI then
-    -- descending register order. Deferred candidates compete in reverse.
-    let consider := fun ((common,pending) : Slots × Slots) (x : VReg) =>
-      if gpr fn x && !(fixedHomes && cold[x.toNat]!) then
-        match first[x.toNat]! with
-        | some (block,d) =>
-          if block != b then (common,pending)
-          else if common.size < k && !header && !incoming.isEmpty &&
-              incoming.all (fun p => (TreeScan.liveRow ends p).mem x) then (common.push (x,d),pending)
-          else (common,pending.push (x,d))
-        | none => (common,pending)
-      else (common,pending)
-    let init := flow.params[b]!.foldl consider (#[],#[])
-    let (common,pending) := (flow.liveIn b).foldSetBitsDesc consider init
-    let room := k - common.size
-    let mut w : Resident := ⟨#[],scratch⟩
-    for (x,d) in pending.reverse do
-      let (ws,victim) := w.admit room x d
-      w := ws
-      if let some r := victim then cold := cold.set! r.toNat true
-    for (x,d) in common do w := w.touch x d
-    entries := entries.set! b w.entries
-    let mut ops := []
-    let mut pc := 0
-    for e in events do
-      let mut evict := []
-      let mut load := []
-      for r in slotUses fn e.slot do
-        if gpr fn r && !(fixedHomes && cold[r.toNat]!) && !w.has r then
-          let (ws,victim) := w.admit k r pc
-          w := ws
-          load := r :: load
-          if let some x := victim then
-            evict := x :: evict
-            cold := cold.set! x.toNat true
-      w := w.update e.after
-      if let .call .. := e.slot then
-        if w.entries.size > callLimit then
-          let mut kept : Resident := ⟨#[],w.reset⟩
-          for (x,d) in w.entries.reverse do
-            let (ws,out) := kept.admit callLimit x d
-            kept := ws
-            if let some y := out then
-              evict := y :: evict
-              cold := cold.set! y.toNat true
-          w := kept
-      for r in slotDefs e.slot do
-        if gpr fn r then
-          if let some (some d) := lookup e r then
-            let (ws,victim) := w.admit k r d
-            w := ws
-            if let some x := victim then
-              evict := x :: evict
-              cold := cold.set! x.toNat true
-      ops := (⟨e.slot,evict,load⟩ : Step) :: ops
-      pc := pc + 1
-    steps := steps.set! b ops.reverse
-    scratch := w.reset
-    ends := ends.set! b (w.entries.foldl (fun a p => a.insert p.1) (BitSet.empty flow.width))
-  return ⟨steps,cold,entries,ls.depth⟩
+private structure Policy where
+  fn : SinterFunc
+  flow : TreeScan.FlowFlat
+  k : Nat
+  limit : Nat
+  fixed : Bool
+  record : Bool
+  lookup : Lookup
 
-def planFrom (next : MinFlat) := planWith next.outs.get afterUseExec next.loops
+private structure Work where
+  w : Resident
+  cold : Array Bool
+  evict : List VReg := []
+  load : List VReg := []
 
-def planReference (out : Nat → Option Nat) := planWith out afterUse
+private def Work.admit (s : Work) (k : Nat) (r : VReg) (d : Nat) (record : Bool) : Work :=
+  let (w,victim) := s.w.admit k r d
+  match victim with
+  | none => { s with w }
+  | some x =>
+    { s with w, cold := s.cold.set! x.toNat true,
+             evict := if record then x :: s.evict else s.evict }
+
+private def unanimous {width : Nat} (ends : Array (BitSet width)) (incoming : List Nat)
+    (x : VReg) : Bool := Id.run do
+  if incoming.isEmpty then return false
+  for p in incoming do
+    if !(TreeScan.liveRow ends p).mem x then return false
+  return true
+
+-- Common entries arrive in ABI then descending register order. Keep
+-- the register names only, since next-use costs are indexed directly.
+private structure Candidates where
+  names : Array VReg
+  common : Array VReg
+  pending : Array VReg
+
+private def selectEntry (p : Policy) (b : Nat) (header : Bool) (ends : Array (BitSet p.flow.width))
+    (next : NextUses) (cold : Array Bool) (buf : Candidates) : Candidates := Id.run do
+  let names := p.flow.params[b]!.foldl Array.push (buf.names.shrink 0)
+  let names := (p.flow.liveIn b).foldSetBitsDesc Array.push names
+  let mut common := buf.common.shrink 0
+  let mut pending := buf.pending.shrink 0
+  for x in names do
+    if gpr p.fn x && !(p.fixed && cold[x.toNat]!) && next.get b x.toNat != 0 then
+      if common.size < p.k && !header && unanimous ends p.flow.pred[b]! x then
+        common := common.push x
+      else pending := pending.push x
+  return ⟨names,common,pending⟩
+
+private def enterBlock (p : Policy) (next : NextUses) (buf : Candidates) (s : Work) : Work := Id.run do
+  let room := p.k - buf.common.size
+  let mut s := s
+  for i in [:buf.pending.size] do
+    let x := buf.pending[buf.pending.size-1-i]!
+    s := s.admit room x (next.first[x.toNat]! - 1) false
+  for x in buf.common do
+    s := { s with w := s.w.touch x (next.first[x.toNat]! - 1) }
+  return s
+
+private def limitCall (p : Policy) (s : Work) : Work := Id.run do
+  if s.w.names.size ≤ p.limit then return s
+  let names := s.w.names
+  let times := s.w.times
+  let mut s := { s with w := Resident.empty p.k s.w.reset }
+  for i in [:names.size] do
+    let j := names.size-1-i
+    s := s.admit p.limit names[j]! times[j]! p.record
+  return s
+
+-- Use the distance recorded at the exact operand index. The original
+-- reverse update order matters when two last uses tie at the next call.
+private def advance (a : TreeScan.Operands) (after : Array Nat) (pc : Nat) (w : Resident) :
+    Resident := Id.run do
+  let mut w := w
+  let stop := a.reads (pc+1)
+  for j in [:stop - a.reads pc] do
+    let i := stop-1-j
+    let r := a.regs[i]!
+    if w.has r then
+      let d := after[i]!
+      w := if d == 0 then w.erase (w.names.idxOf r) else w.touch r (d-1)
+  return w
+
+private def readArgs (p : Policy) (pc pos : Nat) (s : Work) : Work := Id.run do
+  let a := p.flow.operands
+  let mut s := s
+  for i in [a.reads pc:a.writes pc] do
+    let r := a.regs[i]!
+    if gpr p.fn r && !(p.fixed && s.cold[r.toNat]!) && !s.w.has r then
+      s := s.admit p.k r pos p.record
+      if p.record then s := { s with load := r :: s.load }
+  return s
+
+private def writeResults (p : Policy) (after : Array Nat) (pc : Nat) (s : Work) : Work := Id.run do
+  let a := p.flow.operands
+  let mut s := s
+  for i in [a.writes pc:a.reads (pc+1)] do
+    let r := a.regs[i]!
+    if gpr p.fn r then
+      let d := p.lookup after i
+      if d != 0 then s := s.admit p.k r (d-1) p.record
+  return s
+
+private def walk (p : Policy) (b : Nat) (after : Array Nat) (s : Work) : Work × List Step := Id.run do
+  let start := p.flow.operands.blocks[b]!
+  let mut s := s
+  let mut ops := []
+  let mut pc := start
+  for sl in p.flow.bodies[b]! do
+    s := readArgs p pc (pc-start) s
+    s := { s with w := advance p.flow.operands after pc s.w }
+    if let .call .. := sl then s := limitCall p s
+    s := writeResults p after pc s
+    if p.record then
+      ops := (⟨sl,s.evict,s.load⟩ : Step) :: ops
+      s := { s with evict := [], load := [] }
+    pc := pc + 1
+  return (s,ops.reverse)
+
+private def leaveBlock (s : Work) : Work :=
+  let present := s.w.reset
+  { s with w := ⟨s.w.names.shrink 0,s.w.times.shrink 0,present⟩ }
+
+private structure Planner (width : Nat) where
+  next : NextUses
+  work : Work
+  candidates : Candidates
+  steps : Array (List Step)
+  entries : Array Slots
+  ends : Array (BitSet width)
+
+private def planBlock (p : Policy) (out : Nat → Option Nat) (ls : Loops)
+    (state : Planner p.flow.width) (id : UInt32) : Planner p.flow.width :=
+  let b := id.toNat
+  let next := nextUses p.flow b out state.next
+  let buf := selectEntry p b ls.heads[b]! state.ends next state.work.cold state.candidates
+  let start := enterBlock p next buf state.work
+  let entries := if p.record then state.entries.set! b start.w.entries else state.entries
+  let (done,ops) := walk p b next.after start
+  let steps := if p.record then state.steps.set! b ops else state.steps
+  let live := done.w.names.foldl BitSet.insert (BitSet.empty p.flow.width)
+  ⟨next,leaveBlock done,buf,steps,entries,state.ends.set! b live⟩
+
+private def planWith (out : Nat → Option Nat) (ls : Loops) (tree : TreeScan.Tree) (p : Policy) :
+    Plan :=
+  let nr := p.fn.numRegs.toNat
+  let nb := p.fn.blocks.size
+  let next : NextUses := ⟨Array.replicate nr nb,Array.replicate nr 0,
+    Array.replicate p.flow.operands.regs.size 0⟩
+  let s : Work := { w := Resident.empty p.k (ByteArray.mk (Array.replicate nr 0)),
+                    cold := Array.replicate nr false }
+  let cap := min nr (p.k+1)
+  let buf : Candidates := ⟨Array.emptyWithCapacity cap,Array.emptyWithCapacity cap,
+    Array.emptyWithCapacity cap⟩
+  let rows := if p.record then nb else 0
+  let init : Planner p.flow.width := ⟨next,s,buf,Array.replicate rows [],
+    Array.replicate rows #[],Array.replicate nb (BitSet.empty p.flow.width)⟩
+  let result := tree.rpo.foldl (planBlock p out ls) init
+  ⟨result.steps,result.work.cold,result.entries,ls.depth⟩
+
+def planFrom (next : MinFlat) (fn : SinterFunc) (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree)
+    (k limit : Nat) (fixed : Bool) :=
+  planWith next.outs.get next.loops tree ⟨fn,flow,k,limit,fixed,true,afterUseExec⟩
+
+def planReference (out : Nat → Option Nat) (ls : Loops) (fn : SinterFunc) (flow : TreeScan.FlowFlat)
+    (tree : TreeScan.Tree) (k limit : Nat) (fixed : Bool) :=
+  planWith out ls tree ⟨fn,flow,k,limit,fixed,true,afterUse⟩
 
 theorem planFrom_eq (next : MinFlat) : planReference next.outs.get next.loops = planFrom next := by
+  funext fn flow tree k limit fixed
   rw [planReference,planFrom,afterUse_eq]
+
+/-- Register coloring only needs fixed homes. Skip the per-instruction
+    load/eviction trace and entry snapshots in this mode. -/
+def coldHomes (ls : Loops) (fn : SinterFunc) (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree)
+    (k : Nat) : Array Bool :=
+  let next := distancesWith bestExec fn flow tree ls
+  (planWith next.outs.get ls tree ⟨fn,flow,k,k,true,false,afterUseExec⟩).cold
 
 def planUsing (ls : Loops) (fn : SinterFunc) (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree)
     (k callLimit : Nat) (fixedHomes : Bool := false) : Plan :=

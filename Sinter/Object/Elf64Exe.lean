@@ -204,7 +204,7 @@ theorem writeWithSymbols_certified {cfg : Launch} {code img : ByteArray} {xs : D
 open Sinter.Backend X64 in
 private def sampleCode : ByteArray :=
   (encRet.write ((encMov64ri rax 85).write (CodeBuf.empty 6))).bytes
-def sampleLaunch : Launch := ⟨0,.scalar,0,5,5,5,5,none⟩
+def sampleLaunch : Launch := ⟨0,.scalar,0,5,5,5,5,none,false⟩
 private def fixture : ByteArray :=
   (writeStandaloneElf64Exe sampleLaunch sampleCode).getD ByteArray.empty
 

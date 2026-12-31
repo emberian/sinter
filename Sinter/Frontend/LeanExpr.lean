@@ -7,6 +7,7 @@ import Sinter.Frontend.UnitLower
 import Sinter.Frontend.KernelBinary
 import Sinter.Frontend.ConePrune
 import Sinter.Frontend.World
+import Sinter.Frontend.NatTail
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.RecordUpdate
 import Sinter.Perceus.Structured
@@ -345,6 +346,11 @@ private def implementation? (env : CompileEnv) (ops : OpLookup) (n : KName) :
   if let .str (.str .anonymous "Array") method := n then
     if ["forIn'", "modifyM", "mapM", "mapFinIdxM"].contains method then
       if let some (.defn ..) := env.findDecl? n then return none
+  -- Init's attachWithImpl casts the container unchanged. Sinter keeps
+  -- the Subtype constructor, so its val projection needs the wrapper
+  -- built by the logical definition even in operational mode.
+  if let .str (.str .anonymous owner) "attachWith" := n then
+    if ["Option", "List", "Array", "Vector"].contains owner then return none
   let recName := KName.str n "_unsafe_rec"
   -- Only accept a generated companion from the separately decoded bodies.
   -- Native computed-field overrides project an extra cached field out
@@ -1516,6 +1522,15 @@ private def coerce (op : Coercion) (a : AnfAtom)
       modify fun s => recordSlot s dst (.rawWord 64) true
       return .letVal dst (unboxRhs obj) (← k (.var dst))
 
+/-- A polymorphic worker retains its ABI slot when an actual type is
+    a proposition. Use the instantiated domain to erase its witness
+    (including operational lcProof), leaving untyped arguments live. -/
+private def eraseProofActuals (env : CompileEnv) : List Slot → List KExpr → List KExpr
+  | s :: ss, a :: as =>
+    (if (s.value matches .erased) && isPropProofType env s.ty then .sort .zero else a) ::
+      eraseProofActuals env ss as
+  | _, as => as
+
 private def storeArgs : List Slot → List AnfAtom → (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
   | s :: ss, a :: rest, k =>
     coerce s.store a fun x => storeArgs ss rest fun xs => k (x :: xs)
@@ -1552,18 +1567,17 @@ private def isToken (ty : KExpr) : Bool :=
   | .const n _ => n == .mkStr2 "IO" "RealWorld" || n.toString == "ST.Internal.Void"
   | _ => false
 
-/-- A method projected out of a dictionary can take implicit types,
-    predicates and a final state token. Filter those arguments before
-    visiting their bodies. Their dependencies may already be erased. -/
-private def worldActuals (env : CompileEnv) : KExpr → List KExpr → List KExpr
+/-- Mirror the lambda case of lowerExprCps. World lowering omits type
+    and token binders. Other erased binders still occupy a closure slot,
+    but visiting their actuals can demand declarations pruned as proofs.
+    Instantiate the next domain with the original argument in either case. -/
+private def closureActuals (env : CompileEnv) (world : Bool) : KExpr → List KExpr → List KExpr
   | t, a::args =>
     match typeHead env 12 t with
     | .forallE _ dom cod =>
-      let rest := worldActuals env (substBVar0 0 a cod) args
-      if isToken dom || isTypeOrMotiveFormer dom then rest
-      -- Lifted proof lambdas still receive a dummy argument. Keep that
-      -- slot for partial applications without compiling the proof term.
-      else if isPropProofType env dom then .sort .zero :: rest
+      let rest := closureActuals env world (substBVar0 0 a cod) args
+      if world && (isToken dom || isTypeOrMotiveFormer dom) then rest
+      else if isErasedParamType env dom then .sort .zero :: rest
       else a :: rest
     | _ => a :: args
   | _, [] => []
@@ -1576,9 +1590,8 @@ private def applyClosure
     (fn : AnfAtom) (ty : Option KExpr) (args : List KExpr)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let env := (← get).env
-  let actuals := if (← get).world then
-      (ty.map fun t => worldActuals env t args).getD args
-    else args
+  let world := (← get).world
+  let actuals := (ty.map fun t => closureActuals env world t args).getD args
   if actuals.isEmpty then return ← k fn
   lower actuals fun xs => do
     let some t := ty | bindRhs (.applyN fn xs) k
@@ -1586,9 +1599,17 @@ private def applyClosure
     -- closure. Its declared slot still expects a box, even when the
     -- optimizer turns this application into a direct call.
     let (slots, result) := callSlots env t t args
-    let runtime := if (← get).world then
+    let runtime := if world then
         slots.filter fun s => !isToken s.ty && !isTypeOrMotiveFormer s.ty
       else slots
+    -- A concrete callback can still target a polymorphic worker, e.g.
+    -- Array.push at UInt16. Pass narrow words as tagged immediates.
+    -- A typed target recovers the raw bits with takeWord, while a
+    -- generic target can store the argument directly in a scanned slot.
+    let runtime := runtime.map fun s =>
+      match s.storage with
+      | .uint _ | .f32 => {s with storage := .anyBoxed}
+      | _ => s
     storeArgs runtime xs fun ys => do
       let dst ← freshVar
       if result.storage.wide then modify fun s => recordSlot s dst (slotRep result.storage)
@@ -1625,7 +1646,7 @@ private def closedAt (depth : Nat) : KExpr → Bool
 /-- Select a single representation throughout the export cone. Keep the
     generic ABI for an unresolved element, and for types whose arrays
     also cross a scanned byte conversion boundary. -/
-private def arrayShape (elem : KExpr) : EraseM (Option FlatShape) := do
+private def arrayShape (elem : KExpr) (smallWrites : Bool) : EraseM (Option FlatShape) := do
   let st ← get
   unless st.arrays.enabled do return none
   let ty := typeHead st.env 12 elem
@@ -1633,7 +1654,15 @@ private def arrayShape (elem : KExpr) : EraseM (Option FlatShape) := do
     modify fun s => {s with arrays := {s.arrays with generic := true}}
     return none
   if st.arrays.blocked.contains n then return none
-  let some shape := flatShape? st.env ty | do
+  -- A Nat buffer is private to scalar exports. Any dynamic store or
+  -- untyped conversion invalidates the whole choice, including earlier
+  -- reads and constructors, via the export-cone replay in eraseRecording.
+  let nat := n == .mkSimple "Nat"
+  if nat && !smallWrites then
+    modify fun s => {s with arrays := s.arrays.exclude n}
+    return none
+  let candidate := if nat then some (FlatShape.leaf false) else flatShape? st.env ty
+  let some shape := candidate | do
     -- A partially instantiated product may share its head with a
     -- concrete instantiation elsewhere in this cone.
     if !closedAt 0 ty && (structureCtor? st.env n).isSome then
@@ -1645,22 +1674,26 @@ private def arrayShape (elem : KExpr) : EraseM (Option FlatShape) := do
 
 /-- Visit leaves in physical order. Constructor bindings are ordinary
     pure ANF, so case fusion can remove every nonescaping shell. -/
-private def flatRead (stride : Nat) (arr idx : AnfAtom) (fallback : Option UInt64) :
+private def packFlat (read : Nat → Bool → (AnfAtom → EraseM AnfExp) → EraseM AnfExp) :
     Nat → FlatShape → Nat → (AnfAtom → EraseM AnfExp) → EraseM AnfExp
   | 0, _, _, _ => throw .fuelExhausted
   | fuel+1, shape, col, k => do
+    let .node _ raw fields := shape | read col shape.wide k
     let v ← freshVar
-    let .node _ raw fields := shape | do
-      if shape.wide then markWide v
-      return .letVal v (.runtimeCall (.flat stride (.read col fallback)) [arr,idx]) (← k (.var v))
     if raw > 255 then throw (.rawLayoutOverflow raw)
     if raw != 0 then
       modify fun s => recordSlot s v (.scannedPtr raw.toUInt8)
     let finish : Nat → List AnfAtom → EraseM AnfExp := fun _ xs => do
       return AnfExp.letVal v (.ctorBox 0 xs.reverse) (← k (.var v))
     let build := fields.foldr (fun child next i xs =>
-      flatRead stride arr idx fallback fuel child i fun x => next (i + child.words) (x :: xs)) finish
+      packFlat read fuel child i fun x => next (i + child.words) (x :: xs)) finish
     build col []
+
+private def flatRead (stride : Nat) (arr idx : AnfAtom) (fallback : Option UInt64) :=
+  packFlat fun col wide k => do
+    let v ← freshVar
+    if wide then markWide v
+    return .letVal v (.runtimeCall (.flat stride (.read col fallback)) [arr,idx]) (← k (.var v))
 
 /-- The inverse traversal projects through generic boxes only at the
     boundary. Projecting a known constructor forwards its original atoms. -/
@@ -1712,7 +1745,7 @@ private def flatListLoop (shape : FlatShape) (toList : Bool) (args : List AnfAto
 private def arrayLiteral (elem : KExpr) (vs : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let env := (← get).env
-  let some shape ← arrayShape elem |
+  let some shape ← arrayShape elem (vs.all smallNatural) |
     storeArgs (vs.map fun _ => scanned env elem) vs fun xs => bindRhs (.mkArray xs) k
   let finish := fun xs => bindRhs (.runtimeCall (.flat shape.words .literal) xs) k
   let build := vs.foldr (fun x next xs =>
@@ -1722,7 +1755,11 @@ private def arrayLiteral (elem : KExpr) (vs : List AnfAtom)
 def emitArrayBuiltin (elem : KExpr) (prim : BuiltinPrim) (xs : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) (fallback : Option UInt64 := none) : EraseM AnfExp := do
   if (prim matches .arraySize) || (prim matches .runtime _) then return ← emitBuiltinCall prim xs k
-  if let some shape ← arrayShape elem then
+  let smallWrites := match prim, xs with
+    | .arrayGet, _ | .arrayEmpty, _ | .arrayReserve, _ | .arraySwap, _ | .arrayToList, _ => true
+    | .arrayReplicate, [_,x] | .arrayPush, [_,x] | .arraySet, [_,_,x] => smallNatural x
+    | _, _ => false
+  if let some shape ← arrayShape elem smallWrites then
     let emit := fun op args => bindRhs (.runtimeCall (.flat shape.words op) args) k
     match prim, xs with
     | .arrayGet, [a,i] => return ← flatRead shape.words a i fallback 10 shape 0 k
@@ -2608,12 +2645,17 @@ private def iteration? (dict xs : KExpr) : Option Iteration := do
 
 /-- Require the actual standard dictionaries before replacing a traversal
     by joins. A custom ForIn instance may change the traversal order. -/
-private def standardIteration? (m dict xs : KExpr) : Option Iteration := do
+private def standardIteration? (m dict xs : KExpr) (stateMonad : Option KExpr := none) :
+    Option Iteration := do
   let (.const inst _, args) := dict.getAppFnArgs | none
-  let standard := fun (t : KExpr) => match m,t with
-    | .const (.mkSimple "Id") _, .const (.mkStr2 "Id" "instMonad") _
-    | .const (.mkSimple "Option") _, .const (.mkSimple "instMonadOption") _ => true
-    | _, _ => false
+  let standard := fun (t : KExpr) => match stateMonad with
+    | some inst => t == inst
+    | none => match m,t with
+      | .const (.mkSimple "Id") _, .const (.mkStr2 "Id" "instMonad") _
+      | .const (.mkSimple "Option") _, .const (.mkSimple "instMonadOption") _ => true
+      | .app (.const (.mkSimple "Except") _) err, .app (.const (.mkStr2 "Except" "instMonad") _) e =>
+        err == e
+      | _, _ => false
   if inst == .mkStr2 "Lean" "instForInLoopUnitOfMonad" then
     let [ty,d] := args | none
     guard (ty == m && standard d && headName xs == "Lean.Loop.mk")
@@ -2630,39 +2672,61 @@ private def standardIteration? (m dict xs : KExpr) : Option Iteration := do
     return .array xs true
   guard (inst == .mkSimple "instForInOfForIn'")
   let [ty,_,_,_,inner] := args | none
-  if let (.const n _, [_,monad,d]) := inner.getAppFnArgs then
-    guard (ty == m && monad == m && standard d)
-    if n == .mkStr2 "Array" "instForIn'InferInstanceMembershipOfMonad" then return .array xs false
-    if n == .mkStr2 "List" "instForIn'InferInstanceMembershipOfMonad" then return .list xs
+  if let (.const n _, [a,b,d]) := inner.getAppFnArgs then
+    guard (ty == m && standard d)
+    -- List quantifies the monad before the element, Array after it.
+    if n == .mkStr2 "Array" "instForIn'InferInstanceMembershipOfMonad" && b == m then
+      return .array xs false
+    if n == .mkStr2 "List" "instForIn'InferInstanceMembershipOfMonad" && a == m then
+      return .list xs
   let (.const n _, [monad,d]) := inner.getAppFnArgs | none
   guard (ty == m && monad == m && standard d &&
     n == .str (.mkStr3 "Std" "Legacy" "Range") "instForIn'NatInferInstanceMembershipOfMonad")
   iteration? dict xs
 
-/-- A product node has two scanned fields. Only its leaves can require
-    a conversion between the field representation and a join argument. -/
+/-- Look through the standard iterator dictionary to its monad argument.
+    Type aliases can hide StateT, but custom implementations of either
+    layer must still go through the ordinary method call. -/
+private def stateIteration? (env : CompileEnv) (m dict xs : KExpr) :
+    Option (Iteration × KExpr × Bool) := do
+  let owner ← if headName dict == "instForInOfForIn'" then dict.getAppFnArgs.2.getLast?
+    else some dict
+  let monad ← owner.getAppFnArgs.2.getLast?
+  let (.const inst _, [ty, .const base _, .const impl _]) := monad.getAppFnArgs | none
+  guard (inst == .mkStr2 "StateT" "instMonad" && !isErasedParamType env ty)
+  let optional := base == .mkSimple "Option" && impl == .mkSimple "instMonadOption"
+  guard (optional || (base == .mkSimple "Id" && impl == .mkStr2 "Id" "instMonad"))
+  return (← standardIteration? m dict xs (some monad),ty,optional)
+
+/-- Generic products have two scanned fields. Other fixed-size records
+    use exactly the same physical order as typed array rows. -/
 private inductive LoopShape where
   | leaf (slot : Slot)
   | pair (left right : LoopShape)
+  | record (shape : FlatShape)
 
-private def loopShape (env : CompileEnv) : Nat → KExpr → LoopShape
+private def loopShape (env : CompileEnv) (records : Bool) : Nat → KExpr → LoopShape
   | 0, ty => .leaf (scanned env ty)
-  | n+1, ty =>
-    match (typeHead env 12 ty).getAppFnArgs with
-    | (.const name _, [l,r]) =>
+  | n+1, ty => Id.run do
+    if let (.const name _, [l,r]) := (typeHead env 12 ty).getAppFnArgs then
       if name == .mkSimple "MProd" || name == .mkSimple "Prod" then
-        .pair (loopShape env n l) (loopShape env n r)
-      else .leaf (scanned env ty)
-    | _ => .leaf (scanned env ty)
+        return .pair (loopShape env records n l) (loopShape env records n r)
+      if name == .mkSimple "Sigma" then
+        if let .lam _ _ t := r then
+          if closedAt 0 t then return .pair (loopShape env records n l) (loopShape env records n t)
+    if records then
+      if let some shape@(.node ..) := flatShape? env ty then return .record shape
+    return .leaf (scanned env ty)
 
-private def LoopShape.leaves : LoopShape → List Slot
-  | .leaf s => [s]
+private def LoopShape.leaves : LoopShape → List Bool
+  | .leaf s => [s.value.wide]
   | .pair l r => l.leaves ++ r.leaves
+  | .record shape => shape.lanes
 
-private def loopParams (slots : List Slot) : EraseM (List AnfVar) :=
-  slots.mapM fun s => do
+private def loopParams (wide : List Bool) : EraseM (List AnfVar) :=
+  wide.mapM fun w => do
     let v ← freshVar
-    if s.value.wide then markWide v
+    if w then markWide v
     return v
 
 /-- Reconstitute the value only for consumers that actually observe a
@@ -2672,6 +2736,10 @@ private def packState : LoopShape → Bool → List AnfVar →
     (AnfAtom → EraseM AnfExp) → EraseM AnfExp
   | .leaf s, boxed, [v], k =>
     if boxed then coerce s.store (.var v) k else k (.var v)
+  | .record shape, _, vs, k =>
+    packFlat (fun i _ next => do
+      let some v := vs[i]? | throw (.illFormedRecursor .anonymous)
+      next (.var v)) 10 shape 0 k
   | .pair l r, _, vs, k =>
     let n := l.leaves.length
     packState l true (vs.take n) fun a =>
@@ -2682,6 +2750,7 @@ private def unpackState : LoopShape → Bool → AnfAtom →
     (List AnfAtom → EraseM AnfExp) → EraseM AnfExp
   | .leaf s, boxed, a, k =>
     if boxed then coerce s.load a fun v => k [v] else k [a]
+  | .record shape, _, a, k => flatFields 10 shape a k
   | .pair l r, _, a, k => atomToVar a fun v => do
     let x ← freshVar
     let y ← freshVar
@@ -2750,28 +2819,95 @@ private def boundVar? (locals : List LocalBind) (fvars : List (KName × Binding)
   | .fvar x => (lookupFVarBind fvars x).map (·.var)
   | _ => none
 
+private def lowerTailEdge (visit : KExpr → (AnfAtom → EraseM AnfExp) → EraseM AnfExp)
+    (jump : List KExpr → EraseM AnfExp) (finish : AnfAtom → EraseM AnfExp) :
+    NatTail.Edge → EraseM AnfExp
+  | .next xs => jump xs
+  | .done e => visit e finish
+  | .branch test yes no => visit test fun c => do
+    let a ← lowerTailEdge visit jump finish yes
+    let b ← lowerTailEdge visit jump finish no
+    return .ifScalar c a b
+
+/-- A saturated tail use of a function-valued IH is a descending loop.
+    Build no intermediate functions. Use the same product convention on
+    the initial edge, every recursive call and the zero minor. -/
+private def lowerNatTail (lower : LowerExpr) (locals : List LocalBind)
+    (fvars : List (KName × Binding)) (plan : NatTail.Plan) (major : KExpr)
+    (extra : List KExpr) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let env := (← get).env
+  let shapes := plan.types.map (loopShape env true 12)
+  let shapes := if (shapes.flatMap LoopShape.leaves).length ≤ 12 then shapes
+    else plan.types.map fun t => LoopShape.leaf (scanned env t)
+  let loop ← freshSynthId
+  let count ← freshVar
+  let pred ← freshVar
+  let test ← freshVar
+  let groups ← shapes.mapM fun shape => loopParams shape.leaves
+  let params := groups.flatten
+  let jump := fun ctx i (args : List KExpr) =>
+    let build := (shapes.zip args).foldr (fun (shape,e) next vs =>
+      lower ctx fvars e fun a => unpackState shape false a fun xs => next (vs ++ xs))
+      (fun vs => pure (AnfExp.jmp loop (i :: vs)))
+    build []
+  let enter := ((shapes.zip groups).zip plan.types).foldr (fun ((shape,vs),ty) next binds =>
+    packState shape false vs fun a => atomToVar a fun v =>
+      next (LocalBind.runtime (bindVar env v ty) :: binds)) fun binds => do
+        let index := bindVar env pred (.const (.mkSimple "Nat") [])
+        let ctx := binds ++ .erased :: .runtime index :: locals
+        let step ← lowerTailEdge (lower ctx fvars) (jump ctx (.var pred)) k plan.step
+        let zero ← lower (binds ++ locals) fvars plan.zero k
+        return (Assurance.natRule (.var count) test pred step zero).code
+  let body ← enter []
+  let entry ← lower locals fvars major fun n => jump locals n extra
+  let out := AnfExp.jp loop (count :: params) body entry
+  if params.length == extra.length then return out
+  reduceLoop none 4096 [] out
+
 private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : List (KName × Binding))
     (fallible fold : Bool) (it : Iteration) (itemTy stateTy initial f : KExpr) (k : AnfAtom → EraseM AnfExp)
-    (optional := false) : EraseM AnfExp := do
+    (optional := false) (thread : Option (KExpr × KExpr) := none)
+    (exceptResult := false) : EraseM AnfExp := do
   let visit := lower locals fvars
   let env := (← get).env
-  -- One UInt8 counts all edge arguments, including the byte offset.
-  let limit := match it with | .chars _ => 254 | _ => 12
-  let shape := loopShape env limit stateTy
+  -- The standard list iterator consumes the range in ascending order.
+  let it : Iteration := match it with
+    | .list xs =>
+      match xs.getAppFnArgs with
+      | (.const (.mkStr2 "List" "range") _, [n]) => .range (.lit (.natVal 0)) n (.lit (.natVal 1)) false
+      | _ => it
+    | _ => it
+  -- StateT carries an additional state word alongside the accumulator.
+  -- Keep it last on the entry edge, back edges and both normal exits.
+  let extra := thread.toList.map fun (ty,_) => scanned env ty
+  let limit := (match it with | .chars _ => 254 | _ => 12) - extra.length
+  let shape := loopShape env true limit stateTy
+  -- A flat array callback also has the row, source, length and index
+  -- live. If opening records would exceed the loop budget, preserve
+  -- reusable record shells and still split the surrounding tuples.
+  let live := match it with
+    | .array _ false => 3 + ((flatShape? env itemTy).map FlatShape.words).getD 1
+    | _ => 0
+  let shape := if shape.leaves.length + live ≤ limit then shape
+    else loopShape env false limit stateTy
   let shape := if shape.leaves.length ≤ limit then shape else .leaf (scanned env stateTy)
   let slots := shape.leaves
   let exitId ← freshSynthId
-  let out ← loopParams slots
+  let out ← loopParams (slots ++ extra.map (·.value.wide))
   let resultId ← freshSynthId
   let finish := fun v => pure (AnfExp.jmp resultId [v])
-  let exit ← packState shape (fallible || optional) out fun a =>
-    if optional then bindRhs (.ctorBox 1 [a]) finish
+  let success := fun a =>
+    if optional || exceptResult then bindRhs (.ctorBox 1 [a]) finish
     else if fallible then result true a finish else k a
+  let exit ← packState shape (fallible || optional || exceptResult || thread.isSome) (out.take slots.length) fun a =>
+    match extra, out.drop slots.length with
+    | [slot], [v] => coerce slot.store (.var v) fun b => bindRhs (.ctorBox 0 [a,b]) success
+    | _, _ => success a
   let exit ← if slots.length > 1 then reduceLoop none 4096 [] exit else pure exit
   let build := fun (start stop stride source : AnfAtom) (init : List AnfAtom) (fast : Bool) => do
     let loopId ← freshSynthId
     let index ← freshVar
-    let state ← loopParams slots
+    let state ← loopParams (slots ++ extra.map (·.value.wide))
     let element ← match it with | .range .. | .loop => pure index | _ => freshVar
     let tail ← freshVar
     let width ← freshVar
@@ -2787,27 +2923,42 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
         bindRhs add jump
       | .list .. => jump (.var tail)
       | .loop => jump (.scalar 0)
-    let dispatch := fun a =>
+    let stepResult := fun a (suffix : List AnfAtom) =>
       if fold then unpackState shape false a advance
-      else twoArms a (fun b => unpackState shape true b fun vs => pure (.jmp exitId vs))
-        (fun b => unpackState shape true b advance)
+      else twoArms a (fun b => unpackState shape true b fun vs => pure (.jmp exitId (vs ++ suffix)))
+        (fun b => unpackState shape true b fun vs => advance (vs ++ suffix))
+    let dispatch : AnfAtom → EraseM AnfExp := fun a =>
+      match extra with
+      | [slot] => atomToVar a fun pair => do
+        let step ← freshVar
+        let next ← freshVar
+        let arm ← coerce slot.load (.var next) fun b => stepResult (.var step) [b]
+        return .cases pair [.mk 0 false [step,next] arm] none
+      | _ => stepResult a []
     let edge := fun a =>
       if optional then atomToVar a fun v => do
         let x ← freshVar
         return .cases v [.mk 0 true [] (← finish (.scalar 0)),
           .mk 1 false [x] (← dispatch (.var x))] none
+      else if exceptResult then
+        twoArms a (fun err => bindRhs (.ctorBox 0 [err]) finish) dispatch
       else if fallible then twoArms a dispatch (fun err => bindRhs (World.pack true err) finish)
       else dispatch a
     let stepWith := fun (item : Binding) => do
       -- A unary jump is transparent to joinBranches and recursor lowering.
       -- Install the step continuation only at the actual producing edges.
       let target ← freshSynthId
-      let step ← packState shape false state fun a => atomToVar a fun v => do
+      let step ← packState shape false (state.take slots.length) fun a => atomToVar a fun v => do
         let x := KName.mkSimple s!"_item_{element}"
         let z := KName.mkSimple s!"_state_{v}"
         let args := if fold then [KExpr.fvar z,.fvar x] else [.fvar x,.fvar z]
-        lower locals ((x,item)::(z,bindVar env v stateTy)::fvars) (betaApps f args)
-          fun r => pure (.jmp target [r])
+        let bindings := (x,item)::(z,bindVar env v stateTy)::fvars
+        let yieldStep : AnfAtom → EraseM AnfExp := fun r => pure (.jmp target [r])
+        if let some (ty,_) := thread then
+          let w := state.getLast!
+          let name := KName.mkSimple s!"_thread_{w}"
+          lower locals ((name,bindVar env w ty)::bindings) (betaApps f (args ++ [.fvar name])) yieldStep
+        else lower locals bindings (betaApps f args) yieldStep
       reduceLoop (some (target,edge)) 4096 [] step
     let step ← match it with
       | .chars _ => do
@@ -2843,8 +2994,12 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
           else .runtimeCall (.numeric (if incl then .le else .lt)) [.var index,stop]
         bindRhs test fun c => pure (.ifScalar c step done)
     return AnfExp.jp loopId (index :: state) body (.jmp loopId (start :: init))
+  let initializeLoop := fun b (next : List AnfAtom → EraseM AnfExp) => unpackState shape false b fun vs =>
+    match thread with
+    | some (_,input) => visit input fun a => next (vs ++ [a])
+    | none => next vs
   let invoke := fun start stop stride source => visit initial fun b =>
-    unpackState shape false b fun init => do
+    initializeLoop b fun init => do
       let version := build start stop stride source init
       -- A unit-stride strict traversal of an actual slab cannot outgrow
       -- its length. Leave one exact loop for join lowering, avoiding the
@@ -2892,7 +3047,7 @@ private def forInWorker (lower : LowerExpr) (locals : List LocalBind) (fvars : L
     | .range lo hi stride _ => visit lo fun a => visit hi fun b => visit stride fun c => invoke a b c (.scalar 0)
   let body ← if slots.length > 1 then reduceLoop none 4096 [] body else pure body
   let loop := AnfExp.jp exitId out exit body
-  if !fallible && !optional then return loop
+  if !fallible && !optional && !exceptResult then return loop
   let v ← freshVar
   let rest ← k (.var v)
   -- Option.bind immediately consumes the wrapper. Only the exit join
@@ -3393,7 +3548,7 @@ private def stepContinuation : KExpr → Bool
   | t =>
     let (h,as) := t.getAppFnArgs
     headName h == "ForInStep" ||
-      (["Option","Id"].contains (headName h) && as.any (fun a => headName a == "ForInStep"))
+      (["Option","Except","Id"].contains (headName h) && as.any (fun a => headName a == "ForInStep"))
 
 /-- Closed natural constants, including transparent declarations and
     arithmetic on literals. Do not evaluate arbitrary dictionary code. -/
@@ -3838,6 +3993,10 @@ def lower? (env : CompileEnv) (s : String) (args : List KExpr)
 
 end Bits
 
+-- Capture the build toolchain at elaboration. Otherwise the self-hosted
+-- eraser would itself have to call the Lean version metadata externs.
+local macro "sinterToolchainVersion%" : term => return Lean.Syntax.mkStrLit Lean.versionString
+
 mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
 def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr →
@@ -3970,6 +4129,12 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       match head with
       | .const rawNm _ =>
         let nm ← resolveCsimp rawNm
+        -- Preserve the saturated fold until range fusion has seen its
+        -- producer. Respect any explicit replacement of the combinator.
+        if rawNm == .mkStr2 "List" "foldl" && nm == .str rawNm "_unsafe_rec" then
+          if let [_,_,_,_,xs] := args then
+            if headName xs == "List.range" then
+              return ← lowerConstApp fuel locals fvars rawNm args k
         lowerConstApp fuel locals fvars nm args k
       | .lam name ty body =>
         -- Substituting a nested application into several uses of a raw
@@ -4015,7 +4180,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- Version metadata describes the Lean toolchain used to compile
     -- Sinter. Standalone programs have no Lean shared library to query.
     if process && nm == .mkStr2 "Lean" "versionString" && args.isEmpty then
-      return ← lowerExprCps fuel' locals fvars (.lit (.strVal Lean.versionString)) k
+      return ← lowerExprCps fuel' locals fvars (.lit (.strVal sinterToolchainVersion%)) k
     -- A partially applied FilePath.mk (e.g. searchPaths.map FilePath.mk)
     -- must use the same unboxed string as the saturated process ABI.
     if process && args.isEmpty && (s == "System.FilePath.mk" || s == "System.FilePath.toString") then
@@ -4064,6 +4229,15 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         return ← action
     if s == "Nat.rec" && args.length >= 4 then
       let major := args[3]!
+      if let some p := NatTail.plan? env args[0]! args[1]! args[2]! (args.length - 4) then
+        match p with
+        | .loop plan =>
+          if plan.types.all (closedAt 0) then
+            return ← lowerNatTail (lowerExprCps fuel') locals fvars plan major (args.drop 4) k
+        | .direct types =>
+          if types.all (closedAt 0) then
+            return ← lowerFixpoint fuel' locals fvars (.const (.mkSimple "Nat") [])
+              args[0]! args[2]! (some (args[1]!,types)) (args.drop 3) k
       return ← lowerNatRecFixpoint fuel' locals fvars (betaApps args[0]! [major])
         args[1]! args[2]! major (args.drop 4) k
     match code with
@@ -4157,6 +4331,11 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- A full left fold is the same typed traversal with the state
     -- argument first and no early-exit constructor. Leave bounded
     -- subranges on the general path.
+    | .listFoldl =>
+      if let [stateTy,itemTy,f,init,xs] := args then
+        if headName xs == "List.range" && (loopShape env true 12 stateTy).leaves.length > 1 then
+          return ← forInWorker (lowerExprCps fuel') locals fvars false true (.list xs)
+            itemTy stateTy init f k
     | .stringFoldl =>
       if let [stateTy,f,init,xs] := args then
         return ← forInWorker (lowerExprCps fuel') locals fvars false true (.chars xs)
@@ -4181,11 +4360,25 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               (betaApps (liftBVar 0 2 f) [.bvar 1,.sort .zero,.bvar 0]))
             return ← forInWorker (lowerExprCps fuel') locals fvars false false it itemTy stateTy init step k
     | .forInForIn =>
+      if let [m,_,itemTy,dict,stateTy,xs,init,f@(.lam ..),input] := args then
+        if (← get).allowPartial then
+          if let some (it,ty,optional) := stateIteration? env m dict xs then
+            let supported ← match it with
+              | .loop => do
+                let name := KName.mkSimple "repeatM"
+                let some impl := (← get).operational.implementedBy name | pure false
+                pure ((← resolveCsimp name) == .str impl "_unsafe_rec")
+              | _ => pure true
+            if supported then
+              return ← forInWorker (lowerExprCps fuel') locals fvars false false it itemTy stateTy
+                init f k optional (some (ty,input))
       if let [m,_,itemTy,dict,stateTy,xs,init,f] := args then
         let optional := headName m == "Option"
+        let exceptResult := headName m == "Except"
         let worker := fun est it =>
-          forInWorker (lowerExprCps fuel') locals fvars est false it itemTy stateTy init f k optional
-        if headName m == "Id" || optional then
+          forInWorker (lowerExprCps fuel') locals fvars est false it itemTy stateTy init f k
+            optional none exceptResult
+        if headName m == "Id" || optional || exceptResult then
           if let some it := standardIteration? m dict xs then
             if let .chars .. := it then return ← worker false it
             if optional && !(← get).allowPartial then pure ()
@@ -4676,12 +4869,12 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     | .accRec | .accNdrec =>
       match args with
       | αTy :: _r :: mot :: introFn :: aArg :: _accPf :: extra =>
-        return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
+        return ← lowerFixpoint fuel' locals fvars αTy mot introFn none (aArg :: extra) k
       | _ => return ← k (.scalar 0)
     | .accRecOn =>
       match args with
       | αTy :: _r :: mot :: aArg :: _accPf :: introFn :: extra =>
-        return ← lowerAccRecFixpoint fuel' locals fvars αTy mot introFn (aArg :: extra) k
+        return ← lowerFixpoint fuel' locals fvars αTy mot introFn none (aArg :: extra) k
       | _ => return ← k (.scalar 0)
     | .eqRec | .eqNdrec =>
       match args with
@@ -4777,8 +4970,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         return ← k (.scalar 0)
       let fieldExprs := args.drop cv.numParams
       let ctorMask := (ctorErasureMask env [] cv.type).drop cv.numParams
+      -- A generic field can become a proof only after the constructor
+      -- parameters are supplied (for example PLift.up applied to Prop).
+      -- Preserve the field index and storage ABI in either case.
+      let slots := fieldSlots env cv args
       let erasedFieldExprs := (List.range fieldExprs.length).map fun i =>
-        if ctorMask[i]?.getD false then KExpr.sort .zero else fieldExprs[i]!
+        if ctorMask[i]?.getD false || slots[i]?.any (fun s => isPropProofType env s.ty)
+        then KExpr.sort .zero else fieldExprs[i]!
       let missing := cv.numParams + cv.numFields - args.length
       if missing > 0 then
         -- Eta-expand as one PAP. Evaluate supplied fields once in their
@@ -4788,7 +4986,6 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           let sid ← freshSynthId
           let arity := captured.length + missing
           let params ← (List.range arity).mapM (fun _ => freshVar)
-          let slots := fieldSlots env cv args
           let missingParams := cv.numParams - args.length
           let fields := params.drop missingParams
           let saved ← swapLayout (signatureFor
@@ -4807,7 +5004,6 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         if cv.numFields == 0 then
           return ← k (Assurance.nullaryAtom cv)
         else
-          let slots := fieldSlots env cv args
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun atoms =>
             storeArgs slots atoms fun fields => bindConstructor cv fields k
     -- Both Nat.fold and its tail-recursive replacement visit [0,n)
@@ -4873,7 +5069,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       let (params, result) := callSlots env entry.declTy entry.declTy (args.take entry.eraseMask.length)
       let slots := (entry.eraseMask.zip params).filterMap fun (er,t) => if er then none else some t
       let extra := compArgs.drop entry.compArity
-      return ← lowerExprListCps fuel' locals fvars (compArgs.take entry.compArity) fun atoms =>
+      let actuals := compArgs.take entry.compArity
+      let actuals := if (← get).allowPartial then eraseProofActuals env slots actuals else actuals
+      return ← lowerExprListCps fuel' locals fvars actuals fun atoms =>
         storeArgs slots atoms fun actuals => do
           if compArgs.length < entry.compArity then
             return ← bindRhs (.mkPap entry.anfIdx entry.compArity actuals) k
@@ -4908,31 +5106,39 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     | some (.auxRec rv) =>
       lowerGeneralRec fuel' locals fvars rv args k
 
-def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr → KExpr → KExpr → List KExpr →
-    (AnfAtom → EraseM AnfExp) → EraseM AnfExp
-  | 0, _, _, _, _, _, _, _ => throw .fuelExhausted
-  | fuel' + 1, locals, fvars, αTy, mot, introFn, callArgs, k => do
+/-- Lift either an accessibility minor or a saturated Nat recurrence.
+    For Nat the zero minor can capture variables independently of the
+    step. Register the worker before lowering either branch. -/
+def lowerFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr → KExpr → KExpr →
+    Option (KExpr × List KExpr) → List KExpr → (AnfAtom → EraseM AnfExp) → EraseM AnfExp
+  | 0, _, _, _, _, _, _, _, _ => throw .fuelExhausted
+  | fuel' + 1, locals, fvars, αTy, mot, introFn, natBase, callArgs, k => do
     observeFuel fuel'
     let env := (← get).env
     let sid ← freshSynthId
-    let allLocalCaps := collectCapturedLocals 0 locals fvars introFn
+    let minors := introFn :: natBase.toList.map Prod.fst
+    let allLocalCaps := minors.flatMap (collectCapturedLocals 0 locals fvars)
     let rawCaps := dedupCaptures allLocalCaps
-    let fvarCaps := dedupFVarCaptures (collectCapturedFVars fvars introFn)
+    let fvarCaps := dedupFVarCaptures (minors.flatMap (collectCapturedFVars fvars))
     let capVars ← rawCaps.mapM (fun _ => freshVar)
     let fvarCapVars ← fvarCaps.mapM (fun _ => freshVar)
     let xVar ← freshVar
     let extraCount := callArgs.length - 1
     let extraVars ← (List.range extraCount).mapM (fun _ => freshVar)
     let fixFnIdx := (← get).outFuncs.size
-    let fixName := KName.mkSimple s!"_acc_fix_const_{sid}"
+    let stem := if natBase.isSome then "_nat_fix" else "_acc_fix"
+    let fixName := KName.mkSimple s!"{stem}_const_{sid}"
     let allParamVars := capVars ++ fvarCapVars ++ [xVar] ++ extraVars
     let capBindings := renameBindings (rawCaps.map Prod.snd) capVars
     let fvarBindings := renameBindings (fvarCaps.map Prod.snd) fvarCapVars
-    let extras := bindingsFor env locals fvars extraVars callArgs.tail
+    let extras := match natBase with
+      | none => bindingsFor env locals fvars extraVars callArgs.tail
+      | some (_,types) => (extraVars.zip types).map fun (v,t) => bindVar env v t
     let x := bindVar env xVar αTy
-    let result := resultType env (betaApps mot [callArgs.head!, .sort .zero]) callArgs.tail
+    let indices := if natBase.isSome then [callArgs.head!] else [callArgs.head!, .sort .zero]
+    let result := resultType env (betaApps mot indices) callArgs.tail
     let placeholder : AnfFunDecl := {
-      name := s!"_acc_fix_{sid}"
+      name := s!"{stem}_{sid}"
       params := allParamVars.map (·, .owned)
       signature := signatureFor (capBindings ++ fvarBindings ++ [x] ++ extras) (inferRepTy env result)
       body := .ret (.scalar 0) }
@@ -4941,12 +5147,7 @@ def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × Binding) →
     let capNms := (List.range capVars.length).map fun i => KName.mkSimple s!"_acc_c_{sid}_{i}"
     let fvarCapNms := fvarCaps.map Prod.fst
     let capExprs := (capNms ++ fvarCapNms).map KExpr.fvar
-    -- Use a non-erased domain for `y` so `ihExpr` never erases `y` if left unreduced.
-    let yDom := if isErasedParamType env αTy then KExpr.const (.mkSimple "Nat") [] else αTy
-    let ihExpr : KExpr :=
-      .lam (KName.mkSimple "y") yDom
-        (.lam (KName.mkSimple "hy") (.sort .zero)
-          (KExpr.mkApps (.const fixName []) (capExprs ++ [.bvar 1])))
+    let self := KExpr.mkApps (.const fixName []) capExprs
     let fixEntry : CompiledFnEntry := {
       constName := fixName
       anfIdx    := fixFnIdx
@@ -4956,8 +5157,19 @@ def lowerAccRecFixpoint : Nat → List LocalBind → List (KName × Binding) →
     let liftedLocals := buildLiftedLocals allLocalCaps rawCaps capVars
     let fixFVars :=
       (capNms.zip capBindings) ++ (fvarCapNms.zip fvarBindings) ++ [(xNm, x)] ++ (extraNms.zip extras)
-    let expandedBody := betaApps introFn
-      ([.fvar xNm, .sort .zero, ihExpr] ++ extraNms.map KExpr.fvar)
+    let state := extraNms.map KExpr.fvar
+    let expandedBody := match natBase with
+      | some (zero,_) =>
+        -- The IH is a partial application only in the source term. Every
+        -- occurrence already supplies all state arguments on its spine.
+        let succ := KExpr.lam .anonymous αTy
+          (betaApps (liftBVar 0 1 introFn) [.bvar 0, .app self (.bvar 0)])
+        KExpr.mkApps (.const (.mkStr2 "Nat" "casesOn") []) ([mot,.fvar xNm,zero,succ] ++ state)
+      | none =>
+        let dom := if isErasedParamType env αTy then KExpr.const (.mkSimple "Nat") [] else αTy
+        let ih := KExpr.lam (.mkSimple "y") dom
+          (.lam (.mkSimple "hy") (.sort .zero) (.app self (.bvar 1)))
+        betaApps introFn ([.fvar xNm, .sort .zero, ih] ++ state)
     let saved ← swapLayout placeholder.layout
     let rawAnfBody ← lowerExprCps fuel' liftedLocals fixFVars expandedBody (fun a => pure (.ret a))
     let optAnfBody := promoteSelfTailCall fixFnIdx rawAnfBody
@@ -5650,11 +5862,16 @@ def eraseRecording (units : EraseUnits) (env : CompileEnv) (entries : List (Stri
       if !hasRuntime && (← get).needsRuntime then throw .runtimeRequired
       pure (some result)
     catch _ => pure none
+  let privateArrays := !discover && csimpMap.isEmpty && entries.all fun (_,n) =>
+    match env.findDecl? n with
+    | some (.defn _ _ ty ..) => scalarInterface env ty
+    | _ => false
   let initial : EraseSt := {
     units := {units with remaining := if units.symbols.names.isEmpty then 0 else fuel}
     env, csimpMap := indexAliases csimpMap, allowPartial, operational, world := true, process
     wideNames := some {}
-    arrays := {enabled := hasRuntime && !process} }
+    arrays := {enabled := hasRuntime && !process
+               blocked := if privateArrays then [] else [.mkSimple "Nat"]} }
   let (exports, first) ← act.run initial
   -- A later worker may expose a generic operation on an earlier array.
   -- Replay from the same roots with those layouts excluded before RC.
@@ -5675,7 +5892,8 @@ def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel
   return (m,es,used)
 
 def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
-    (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false) : ExecutableArtifact × LowerStore :=
+    (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false)
+    (profileHeap := false) (schedule : UnitLower.Schedule := {}) : ExecutableArtifact × LowerStore :=
   -- Expanding a single source operation into word operations can make
   -- the ANF spine much deeper than the input. Budget the actual tree,
   -- including ownership operations inserted before SSA construction.
@@ -5684,9 +5902,14 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- A closed producer or case continuation is still visible here.
   -- After specializing it, put the renamed slots on the residual lets
   -- before defunctionalization and CPR choose their worker ABIs.
-  let opt := Structured.prepare opt
+  let opt := Structured.prepareWith schedule.map opt
+  let opt := Structured.contifyLifted opt (exports.map Prod.snd)
   let opt := if ownEntry then (Structured.unpackState opt).out else opt
-  let opt := {opt with funcs := opt.funcs.map AnfFunDecl.closeSlots}
+  -- Inlining can remove the last reference to a helper. Compact again
+  -- while private closure slots can still be checked and before dispatch
+  -- tables freeze the ordinals. Keep all external roots and aliases.
+  let (opt,exports) := pruneUnreachableAnf opt exports
+  let opt := {opt with funcs := schedule.map AnfFunDecl.closeSlots opt.funcs}
   let (prepared,firstOrder) := if runtimeFuncs.size > runtimeTransferIdx.toNat then
       let plan := Defunc.prepare? opt (exports.map Prod.snd) (max 256 fuel)
       let base := (plan.map Defunc.lower).getD opt
@@ -5695,23 +5918,34 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- Optimize the actual worker ABIs, including the legalized CPR adapters.
   -- Freshen after the last worker rewrite. Each declaration has its own
   -- counter, so editing one body leaves unrelated cache keys unchanged.
-  let optimized := freshenModule (Structured.run prepared)
+  let pass := Structured.passFor prepared
+  let optimized := {prepared with funcs := schedule.map
+    (fun d => freshenDecl {d with body := pass.edit d}) prepared.funcs}
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
-  let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs fun d =>
-    max (max 256 fuel) (Inline.depth d.body + 1)
+  let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs
+    (fun d => max (max 256 fuel) (Inline.depth d.body + 1)) schedule
   let budget := ds.foldl (fun n d => max n (2 * Inline.depth d.body + 1)) (max 512 (2 * fuel))
   let rcMod := Structured.finishRC { borrowed with funcs := ds } (runtimeFuncs.size ≥ 7)
-  let (st,mSsa) := LowerM.lowerModuleWith st (UnitLower.step old.toStore keep) rcMod runtimeFuncs budget Scalar.fuse
+  -- Instrumented rows carry additional effects and must never enter the unit cache.
+  let step := if profileHeap then fun (next : UnitLower.Store) a c d =>
+      let (os,out) := Sinter.Core.NatLoopUnswitch.lowerForHeap true a c d
+      ({next with origins := next.origins.push os},out)
+    else UnitLower.step old.toStore keep
+  let (st,mSsa) := LowerM.lowerModuleWith st step rcMod runtimeFuncs budget Scalar.fuse
     (fun t os => {t with origins := t.origins.push os})
+    (UnitLower.lowerRows schedule old.toStore) schedule.map
   let mSsa := if structured then mSsa else
-    Sinter.Opt.mapFrom runtimeFuncs.size Sinter.Core.prepareNative mSsa
+    let fs := mSsa.funcs.toList
+    {mSsa with funcs := (fs.take runtimeFuncs.size ++
+      schedule.map Sinter.Core.prepareNative (fs.drop runtimeFuncs.size)).toArray}
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
   (⟨mSsa, machExports, used, borrowed.funcs, rcMod.funcs, st.origins⟩,{toStore := st, rounds, borrowHits, prunedSize})
 
 def lowerEntries (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
-    (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false) : ExecutableArtifact :=
-  (lowerUnits {} (fun _ => false) opt exports used runtimeFuncs fuel ownEntry structured).1
+    (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false)
+    (profileHeap := false) : ExecutableArtifact :=
+  (lowerUnits {} (fun _ => false) opt exports used runtimeFuncs fuel ownEntry structured profileHeap).1
 
 /-- Joint erasure and specialization, before ownership and SSA lowering. -/
 def prepareExecutableEntries (env : KEnv) (entries : List (String × KName))

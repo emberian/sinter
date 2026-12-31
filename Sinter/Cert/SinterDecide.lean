@@ -22,22 +22,69 @@ def refs : KExpr → List KName
   | .proj n _ e => n :: refs e
   | _ => []
 
-def recRefs (r : KRecVal) :=
-  r.all ++ refs r.type ++ r.rules.flatMap fun q => q.ctor :: refs q.rhs
+/-- Kernel exports carry optional code generation metadata. Only a
+transparent definition has a body we can use in place of that metadata.
+The ordinary scope, dependency and rewrite checks still apply. -/
+def logicalDecl : KDecl → KDecl
+  | .defn n ps ty body _ => .defn n ps ty body none
+  | d => d
+
+def logicalEnv (env : KEnv) : KEnv :=
+  {env with decls := env.decls.map logicalDecl}
+
+theorem logicalDef (n : KName) (ps : List KName) (ty v : KExpr) (sym : Option String) :
+    logicalDecl (.defn n ps ty v sym) = .defn n ps ty v none := rfl
+
+/-- Keep proposition types, and prune only values in known proof slots.
+Use the original telescope for ordinary arguments, including proofs of
+bound predicates, and the instantiated result for dependent applications. -/
+private def proofSlots (env : CompileEnv) (ctx : List KExpr) : KExpr → List Bool
+  | .forallE _ d b => CicErasureSim.proofDomain env ctx d :: proofSlots env (d :: ctx) b
+  | _ => []
+
+private def liveRefs (env : CompileEnv) (ctx : List KExpr) : KExpr → List KName × List Bool
+  | .const n us =>
+    let ty := TypedCore.inferType? env [] (fun _ => none) (.const n us)
+    ([n], (ty.map (proofSlots env [])).getD [])
+  | .bvar i => ([], (ctx[i]?.map (proofSlots env (ctx.drop (i+1)))).getD [])
+  | .app f a =>
+    let (names, slots) := liveRefs env ctx f
+    let skip := match slots with
+      | z :: _ => z
+      | [] => CicErasureSim.resultProofSlot env ctx f a
+    let more := if skip then [] else (liveRefs env ctx a).1
+    (names ++ more, slots.drop 1)
+  | .lam _ a b | .forallE _ a b =>
+    ((liveRefs env ctx a).1 ++ (liveRefs env (a :: ctx) b).1, [])
+  | .letE _ t v b =>
+    let more := if CicErasureSim.proofDomain env ctx t then [] else (liveRefs env ctx v).1
+    ((liveRefs env ctx t).1 ++ more ++ (liveRefs env (t :: ctx) b).1, [])
+  | .proj n _ e => (n :: (liveRefs env ctx e).1, [])
+  | _ => ([], [])
+
+/-- Never prune a rewrite audit or a worker quotation. -/
+def dependencies (env : KEnv) (prune : Bool) : KExpr → List KName :=
+  if prune && env.csimpRules.isEmpty then
+    let indexed := CompileEnv.indexed env
+    fun e => (liveRefs indexed [] e).1
+  else refs
+
+def recRefs (r : KRecVal) (collect : KExpr → List KName := refs) :=
+  r.all ++ collect r.type ++ r.rules.flatMap fun q => q.ctor :: collect q.rhs
 
 /-- A partial export may omit precisely these intrinsic names. A supplied
     declaration always takes precedence, including an extern or an axiom. -/
 def intrinsic (n : KName) : Bool :=
   [KName.mkSimple "Bool", .mkStr2 "Bool" "true", .mkStr2 "Bool" "false",
     .mkStr2 "Bool" "rec", .mkStr2 "Bool" "not", .mkStr2 "Bool" "and", .mkStr2 "Bool" "or",
-    .mkSimple "Nat", .mkStr2 "Nat" "succ", .mkStr2 "Nat" "beq",
+    .mkSimple "Nat", .mkStr2 "Nat" "zero", .mkStr2 "Nat" "succ", .mkStr2 "Nat" "beq",
     .mkStr2 "Nat" "shiftLeft", .mkStr2 "Nat" "shiftRight", .mkStr2 "Nat" "land",
     .mkStr2 "Nat" "lor", .mkStr2 "Nat" "xor", .mkStr2 "Nat" "mod", .mkStr2 "Nat" "div",
     .mkStr2 "Nat" "rec", .mkStr2 "Nat" "casesOn",
     .mkSimple "Eq", .mkStr2 "Eq" "refl", .mkSimple "True", .mkSimple "False"].contains n ||
     (CicErasureSim.natPrim? n).isSome
 
-def edges (env : KEnv) (n : KName) : Except EraseError (List KName) := do
+def edges (env : KEnv) (n : KName) (collect : KExpr → List KName := refs) : Except EraseError (List KName) := do
   if n == .mkStr2 "Classical" "choice" then throw (.noncomputableChoice n)
   match env.findDecl? n with
   | none => if intrinsic n then return [] else throw (.unknownConstant n)
@@ -47,23 +94,23 @@ def edges (env : KEnv) (n : KName) : Except EraseError (List KName) := do
   | some (.defn _ ps t v none) | some (.thm _ ps t v) =>
     unless CicErasureSim.wellScoped ps 0 t && CicErasureSim.wellScoped ps 0 v do
       throw (.invalidDirective n "open declaration")
-    return refs t ++ refs v
-  | some (.quotDecl _ _ t _) => return refs t
-  | some (.auxRec r) => return recRefs r
+    return collect t ++ collect v
+  | some (.quotDecl _ _ t _) => return collect t
+  | some (.auxRec r) => return recRefs r collect
   | some (.indBlock ts cs rs) =>
-    return ts.flatMap (fun t => refs t.type ++ t.all ++ t.ctors) ++
-      cs.flatMap (fun c => c.induct :: refs c.type) ++ rs.flatMap recRefs
+    return ts.flatMap (fun t => collect t.type ++ t.all ++ t.ctors) ++
+      cs.flatMap (fun c => c.induct :: collect c.type) ++ rs.flatMap (recRefs · collect)
 
 /-- Keep the original body, all targets, and the witnesses themselves in
     the worklist. In particular an inductive block is not a trusted leaf. -/
-def visit (env : KEnv) : Nat → List KName → List KName → Except EraseError (List KName)
+def visit (env : KEnv) (collect : KExpr → List KName) : Nat → List KName → List KName → Except EraseError (List KName)
   | _, seen, [] => .ok seen
   | 0, _, _::_ => .error .fuelExhausted
   | k+1, seen, n::todo => do
-    if seen.contains n then visit env k seen todo else
-      let more ← edges env n
+    if seen.contains n then visit env collect k seen todo else
+      let more ← edges env n collect
       let rules := env.csimpRules.filter (·.srcConst == n)
-      visit env k (n::seen) (rules.flatMap (fun r => [r.targetConst,r.proofThm]) ++ more ++ todo)
+      visit env collect k (n::seen) (rules.flatMap (fun r => [r.targetConst,r.proofThm]) ++ more ++ todo)
 
 end ConePure
 
@@ -76,31 +123,36 @@ structure VerifiedCone where
 /-- The KEnv format excludes operational overrides. Verify the theorem
     shape and its dependencies, then replay the supported reflexivity
     fragment. Unchecked rewrite statements cannot authorize substitutions. -/
-def checkConePure (env : KEnv) (goal : KName) : Except EraseError VerifiedCone := do
+def checkConePure (env : KEnv) (goal : KName) (prune := false) : Except EraseError VerifiedCone := do
   let some (.defn _ [] t _ _) := env.findDecl? goal
     | throw (.invalidDirective goal "expected a monomorphic definition")
   unless t == ConePure.boolTy do throw (.invalidDirective goal "expected Bool")
   unless decide (env.decls.flatMap CicErasureSim.declaredNames).Nodup do
     throw (.invalidDirective goal "duplicate name")
-  let seen ← ConePure.visit env 131072 [] [goal]
+  let seen ← ConePure.visit env (ConePure.dependencies env prune) 131072 [] [goal]
   let _ ← verifyAllCsimps env
   unless CicErasureSim.checkRules env do
     throw (.invalidDirective goal "unsupported equality proof")
   return ⟨env,goal,seen⟩
 
+/-- Normalize only the decision input. The strict checker remains available
+for worker frames and complete proof audits. -/
+def checkDecisionCone (env : KEnv) (goal : KName) : Except EraseError VerifiedCone :=
+  checkConePure (ConePure.logicalEnv env) goal true
+
 namespace ConePure
 
 /-- A finite certificate of closure. Every vertex passed its local check,
     and all dependencies and both rewrite edges are vertices as well. -/
-def ClosedAt (env : KEnv) (vertices : List KName) (n : KName) : Prop :=
-  ∃ deps, edges env n = .ok deps ∧ (∀ m ∈ deps, m ∈ vertices) ∧
+def ClosedAt (env : KEnv) (collect : KExpr → List KName) (vertices : List KName) (n : KName) : Prop :=
+  ∃ deps, edges env n collect = .ok deps ∧ (∀ m ∈ deps, m ∈ vertices) ∧
     ∀ r ∈ env.csimpRules, r.srcConst = n →
       r.targetConst ∈ vertices ∧ r.proofThm ∈ vertices
 
-theorem visit_sound {env : KEnv} {seen todo out : List KName} {fuel : Nat}
-    (h : visit env fuel seen todo = .ok out) :
+theorem visit_sound {env : KEnv} {collect : KExpr → List KName} {seen todo out : List KName} {fuel : Nat}
+    (h : visit env collect fuel seen todo = .ok out) :
     (∀ n ∈ seen, n ∈ out) ∧ (∀ n ∈ todo, n ∈ out) ∧
-      ∀ n ∈ out, n ∉ seen → ClosedAt env out n := by
+      ∀ n ∈ out, n ∉ seen → ClosedAt env collect out n := by
   induction fuel generalizing seen todo with
   | zero =>
     cases todo with
@@ -115,7 +167,7 @@ theorem visit_sound {env : KEnv} {seen todo out : List KName} {fuel : Nat}
       · rename_i hn
         obtain ⟨s,t,c⟩ := ih h
         exact ⟨s,by simpa using And.intro (s n (List.contains_iff_mem.mp hn)) t,c⟩
-      · cases he : edges env n with
+      · cases he : edges env n collect with
         | error e => rw [he] at h; contradiction
         | ok deps =>
           rw [he] at h
@@ -138,8 +190,8 @@ theorem visit_sound {env : KEnv} {seen todo out : List KName} {fuel : Nat}
               exact ⟨add _ (by simp), add _ (by simp)⟩
             · exact c m hm (by simp [fresh,e])
 
-theorem closed_def {env : KEnv} {names : List KName} {n d : KName} {ps : List KName}
-    {ty body : KExpr} {symbol : Option String} (ok : ClosedAt env names n)
+theorem closed_def {env : KEnv} {collect : KExpr → List KName} {names : List KName} {n d : KName} {ps : List KName}
+    {ty body : KExpr} {symbol : Option String} (ok : ClosedAt env collect names n)
     (hd : env.findDecl? n = some (.defn d ps ty body symbol)) :
     symbol = none ∧ CicErasureSim.wellScoped ps 0 body = true := by
   obtain ⟨_,pass,_⟩ := ok
@@ -152,12 +204,12 @@ theorem closed_def {env : KEnv} {names : List KName} {n d : KName} {ps : List KN
 
 end ConePure
 
-theorem checkConePure_sound {env : KEnv} {goal : KName} {c : VerifiedCone}
-    (h : checkConePure env goal = .ok c) :
+theorem checkConePure_sound {prune : Bool} {env : KEnv} {goal : KName} {c : VerifiedCone}
+    (h : checkConePure env goal prune = .ok c) :
     c.env = env ∧ c.goal = goal ∧ goal ∈ c.visited ∧
     (∃ d v, env.findDecl? goal = some (.defn d [] ConePure.boolTy v none) ∧
       CicErasureSim.wellScoped [] 0 v = true) ∧
-    (∀ n ∈ c.visited, ConePure.ClosedAt env c.visited n) ∧
+    (∀ n ∈ c.visited, ConePure.ClosedAt env (ConePure.dependencies env prune) c.visited n) ∧
     (∃ rules, verifyAllCsimps env = .ok rules) ∧
     CicErasureSim.checkRules env = true ∧ CicErasureSim.VerifiedCsimpEnv env := by
   unfold checkConePure at h
@@ -259,17 +311,25 @@ theorem verified {c : VerifiedCone} {a : Artifact} {b : Bool}
 
 end BoolLeaf
 
+/-- A closed call outside the Boolean templates may still reduce in the
+source semantics. The same independent replay checks its tag. -/
+private def BoolLeaf.candidate (c : VerifiedCone) : Option BoolLeaf.Code := do
+  if let some code := BoolLeaf.generate c.env 4096 (.const c.goal []) BoolLeaf.finishCode then
+    return code
+  let b ← BoolLeaf.asBool (BoolLeaf.source c)
+  return BoolLeaf.push b ++ BoolLeaf.finishCode
+
 def sinterCompileDecide (c : VerifiedCone) : Option BoolLeaf.Artifact := do
-  let code ← BoolLeaf.generate c.env 4096 (.const c.goal []) BoolLeaf.finishCode
+  let code ← BoolLeaf.candidate c
   let a : BoolLeaf.Artifact := ⟨code⟩
   guard (BoolLeaf.verify c a)
   return a
 
 /-- Successful reflection is an evaluation of the original, unredirected
     goal. The execution premise concerns only the RX bytes and return tag. -/
-theorem sinter_decide_sound {env : KEnv} {goal : KName} {cone : VerifiedCone}
+theorem sinter_decide_sound {env : KEnv} {goal : KName} {prune : Bool} {cone : VerifiedCone}
     {art : BoolLeaf.Artifact} {b : Bool}
-    (pureCone : checkConePure env goal = .ok cone)
+    (pureCone : checkConePure env goal prune = .ok cone)
     (compiled : sinterCompileDecide cone = some art)
     (run : BoolLeaf.execute art.code [] = some (tagBool b)) :
     CicErasureSim.evalCic 16384 env [] (.const goal []) = some (BoolLeaf.value b) := by
@@ -284,6 +344,16 @@ theorem sinter_decide_sound {env : KEnv} {goal : KName} {cone : VerifiedCone}
     unfold BoolLeaf.source at ev
     rwa [hc.1,hc.2.1] at ev
 
+/-- Standalone reflection, including inputs that carry code generation
+attributes. The source is the original body in the logical environment. -/
+theorem sinter_decide_logical_sound {env : KEnv} {goal : KName} {cone : VerifiedCone}
+    {art : BoolLeaf.Artifact} {b : Bool}
+    (checked : checkDecisionCone env goal = .ok cone)
+    (compiled : sinterCompileDecide cone = some art)
+    (run : BoolLeaf.execute art.code [] = some (tagBool b)) :
+    CicErasureSim.evalCic 16384 (ConePure.logicalEnv env) [] (.const goal []) =
+      some (BoolLeaf.value b) :=
+  sinter_decide_sound (env := ConePure.logicalEnv env) (prune := true) checked compiled run
 
 namespace BoolLeaf
 
@@ -329,9 +399,9 @@ theorem execute_x86 {cs : Code} {s : List UInt64} {w : UInt64}
 
 end BoolLeaf
 
-theorem sinter_decide_x86_sound {env : KEnv} {goal : KName} {cone : VerifiedCone}
+theorem sinter_decide_x86_sound {env : KEnv} {goal : KName} {prune : Bool} {cone : VerifiedCone}
     {art : BoolLeaf.Artifact} {b : Bool} {a c d : UInt64} {z : Bool}
-    (pureCone : checkConePure env goal = .ok cone)
+    (pureCone : checkConePure env goal prune = .ok cone)
     (compiled : sinterCompileDecide cone = some art)
     (run : BoolLeaf.x86 art.code [] a c d z = some (tagBool b)) :
     CicErasureSim.evalCic 16384 env [] (.const goal []) = some (BoolLeaf.value b) := by
@@ -352,9 +422,9 @@ open Sinter.Perceus
 open CicErasureSim in
 /-- The same observation survives the proved erasure, at the actual entry
     and with the emitted function table. No ANF execution premise. -/
-theorem sinter_decide_anf {env : KEnv} {goal : KName} {cone : VerifiedCone}
+theorem sinter_decide_anf {env : KEnv} {goal : KName} {prune : Bool} {cone : VerifiedCone}
     {art : BoolLeaf.Artifact} {b : Bool}
-    (pureCone : checkConePure env goal = .ok cone)
+    (pureCone : checkConePure env goal prune = .ok cone)
     (compiled : sinterCompileDecide cone = some art)
     (run : BoolLeaf.execute art.code [] = some (tagBool b)) :
     ∃ m fuel, eraseCicToAnf env [] goal = .ok m ∧
@@ -405,7 +475,7 @@ theorem tooth_cone_rejections :
     (checkConePure (test (.fvar bad)) goal).toOption.isSome = false ∧
     (checkConePure (test (.proj bad 0 (lit true)) [.axiomDecl bad [] boolTy]) goal).toOption.isSome = false ∧
     (checkConePure (test (.const bad []) [.opaqueDecl bad [] boolTy (some (lit true))]) goal).toOption.isSome = false ∧
-    (checkConePure (test (.const bad []) [.defn bad [] boolTy (lit true) (some "lie")]) goal).toOption.isSome = false ∧
+    (checkDecisionCone (test (.const bad []) [.defn bad [] boolTy (.bvar 0) (some "lie")]) goal).toOption.isSome = false ∧
     (checkConePure (test (.const bad [])) goal).toOption.isSome = false ∧
     (checkConePure (test (.const (.mkStr2 "Classical" "choice") [])) goal).toOption.isSome = false :=
   ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
@@ -414,6 +484,58 @@ def yes := test (.app (.const (.mkStr2 "Bool" "not") []) (lit false))
 
 def checked (env : KEnv) : Option Artifact :=
   (checkConePure env goal).toOption.bind sinterCompileDecide
+
+private def reflected (env : KEnv) : Option UInt64 := do
+  let c ← (checkDecisionCone env goal).toOption
+  let art ← sinterCompileDecide c
+  execute art.code []
+
+private def tagged (value : KExpr) : KEnv :=
+  ⟨[.defn goal [] boolTy (.const other []) (some "entry"),
+    .defn other [] boolTy value (some "implementation")], []⟩
+
+theorem tooth_logical_body :
+    reflected (tagged (lit true)) = some 3 ∧ reflected (tagged (lit false)) = some 1 ∧
+    checkDecisionCone (tagged (.const bad [])) goal = .error (.unknownConstant bad) ∧
+    checkDecisionCone {tagged (.const bad []) with
+      decls := .axiomDecl bad [] boolTy :: (tagged (.const bad [])).decls} goal =
+        .error (.customAxiom bad) := ⟨rfl,rfl,rfl,rfl⟩
+
+private def proofCall (ty : KExpr) : KEnv :=
+  test (.app (.const other []) (.const bad []))
+    [.defn other [] (.forallE .anonymous ty boolTy) (.lam .anonymous ty (lit false)),
+     .axiomDecl bad [] ty]
+
+-- A universe-polymorphic type alias is proof-valued only at level zero.
+private def wrappedDomain (l : KLevel) (t : KExpr) : KEnv :=
+  let u := KName.mkSimple "u"
+  let ty := KExpr.sort (.param u)
+  let wrap := KDecl.defn theoremName [u] (.forallE .anonymous ty ty) (.lam .anonymous ty (.bvar 0))
+  let env := proofCall (.app (.const theoremName [l]) t)
+  {env with decls := wrap :: env.decls}
+
+#guard reflected (wrappedDomain .zero (.const (.mkSimple "True") [])) == some 1
+#guard (checkDecisionCone (wrappedDomain (.succ .zero) boolTy) goal).toOption.isNone
+
+-- An unknown projected telescope cannot turn a data operand into a proof.
+#guard
+  let f := KExpr.proj other 0 (.bvar 0)
+  let slot := fun t => CicErasureSim.resultProofSlot (proofCall t) [boolTy] f (.const bad [])
+  slot (.const (.mkSimple "True") []) && !slot boolTy && !slot (.sort .zero)
+#guard (CicErasureSim.reduce 4 [] (.app true (.lam false (.nat 0)) .erased)).isNone
+
+-- The same name in a live slot, or in an extra argument following an
+-- erased slot, must still be resolved. A proposition itself stays live.
+#guard reflected (proofCall (.const (.mkSimple "True") [])) == some 1
+#guard (checkDecisionCone (proofCall boolTy) goal).toOption.isNone
+#guard (checkDecisionCone (proofCall (.sort .zero)) goal).toOption.isNone
+#guard (checkDecisionCone smuggle goal).toOption.isNone
+#guard
+  let ty := KExpr.const (.mkSimple "True") []
+  let call := KExpr.mkApps (.const other []) [.const bad [], .const bad []]
+  let env := test call [.defn other [] (.forallE .anonymous ty boolTy)
+    (.lam .anonymous ty (lit false)), .axiomDecl bad [] ty]
+  (checkDecisionCone env goal).toOption.isNone
 
 /-- #tooth. Mutation of the immediate reverses the result. A different
     CMOV, stack underflow, and extra bytes after RET are all refused. -/

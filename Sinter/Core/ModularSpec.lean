@@ -552,16 +552,33 @@ structure SavedBatch (tc : Toolchain) (lib : Library) where
   batch : Batch
   valid : freshBatch tc lib imports = some batch
 
-structure Session (tc : Toolchain) (lib : Library) where
+/-- Table-dependent workers (notably curried dictionary methods) can
+    travel together only with the exact source and root order. -/
+structure ClosedGraph where
+  source : AnfModule
+  roots : List Nat
+  bundle : Specialize.Bundle source
+  valid : Specialize.build source roots {} = some bundle
+  routes : Std.HashMap String Address
+
+/-- A deferred session leaves the target open until after the production
+    ownership, runtime slicing and region passes. Retain proof-carrying
+    symbolic workers so that the final linker can use either native ABI. -/
+structure DirectBank where
+  rows : Std.HashMap Address (DirectRow {}) := {}
+  graph : Option ClosedGraph := none
+
+structure Session (tc : Option Toolchain) (lib : Library) where
   cache : Cache := {}
-  batches : Std.HashMap Imports (SavedBatch tc lib) := {}
+  batches : Std.HashMap Imports (tc.elim Empty (fun t => SavedBatch t lib)) := {}
+  direct : DirectBank := {}
 
 variable {tc : Toolchain} {lib : Library}
 
 private abbrev Resolver (tc : Toolchain) (lib : Library) :=
   (imports : Imports) → Option {b // freshBatch tc lib imports = some b}
 
-private def Session.resolve (s : Session tc lib) : Resolver tc lib := fun imports => do
+private def Session.resolve (s : Session (some tc) lib) : Resolver tc lib := fun imports => do
   if let some row := s.batches[imports]? then
     if h : row.imports = imports then return ⟨row.batch,h ▸ row.valid⟩
   let b := closeCone schedule (reuse s.cache.workers sameRequest) (reuse s.cache.native sameNative)
@@ -576,7 +593,7 @@ private theorem checked_cast {a b : Option O} (h : a = b) :
   cases h
   rfl
 
-private theorem Session.resolve_eq (s : Session tc lib) :
+private theorem Session.resolve_eq (s : Session (some tc) lib) :
     s.resolve = fun imports => checked (freshBatch tc lib imports) := by
   funext imports
   unfold resolve
@@ -616,7 +633,7 @@ private def entryWith (jobs : Schedule) (spec : Service specialize) (emit : Serv
   let piece ← install tc emit entry summary sites deps (#[entry] ++ batch.exports)
   return ⟨← finish tc (batch.push piece) entry, some ⟨imports,batch,valid⟩⟩
 
-def Session.compile (s : Session tc lib) (d : AnfFunDecl) :=
+def Session.compile (s : Session (some tc) lib) (d : AnfFunDecl) :=
   entryWith schedule (reuse s.cache.workers sameRequest) (reuse s.cache.native sameNative) tc lib s.resolve d
 
 def wholeConeEntry (tc : Toolchain) (lib : Library) (d : AnfFunDecl) :=
@@ -624,12 +641,12 @@ def wholeConeEntry (tc : Toolchain) (lib : Library) (d : AnfFunDecl) :=
 
 /-- The fast path can skip the entire imported graph. The reference runs
 all traces and emits all stencils on every entry, with no stores. -/
-theorem Session.compile_eq_wholeCone (s : Session tc lib) (d : AnfFunDecl) :
+theorem Session.compile_eq_wholeCone (s : Session (some tc) lib) (d : AnfFunDecl) :
     s.compile d = wholeConeEntry tc lib d := by
   unfold compile wholeConeEntry
   rw [schedule_eq, reuse_eq, reuse_eq, resolve_eq]
 
-def Session.commit (s : Session tc lib) (result : EntryBuild tc lib) : Session tc lib :=
+def Session.commit (s : Session (some tc) lib) (result : EntryBuild tc lib) : Session (some tc) lib :=
   match result.saved with
   | none => {s with cache := s.cache.commit result.build}
   | some batch =>
@@ -640,6 +657,6 @@ def Session.commit (s : Session tc lib) (result : EntryBuild tc lib) : Session t
           workers := s.cache.workers.insert w.address w
           native := s.cache.native.insert n.address n }}
       | _, _ => s
-    else ⟨s.cache.commit result.build, s.batches.insert batch.imports batch⟩
+    else {s with cache := s.cache.commit result.build, batches := s.batches.insert batch.imports batch}
 
 end Sinter.Core.ModularSpec

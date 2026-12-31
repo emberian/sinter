@@ -7,21 +7,48 @@ declarations continue in the interpreter.
 
 ## Build and run
 
-Use the Lean v4.37.1 release toolchain to build the provider. The shared
-runtime test supplies the host API and runs with stock Lean.
+Use the v4.37.1 release toolchain to build Sinter. Set `LEAN_SRC` to the
+matching Lean source tree with the Sinter hooks and `LIBCXX_HEADERS` to
+the libc++ `include/c++/v1` directory. Choose a new toolchain directory.
 
 ```sh
-lake build Sinter.Jit.MetaClosuresRefTest libsinter_meta_jit
-bash tests/meta_jit/shared.sh
+stock=$(lean --print-prefix)
+lake build Sinter.Jit.MetaClosuresRefTest libsinter_meta_jit sinterc
+toolchain=$PWD/.lake/lean4-sinter
+bash host/build-lean4-sinter.sh "$toolchain"
+(cd tests/meta_jit && "$toolchain/bin/lake" build)
 ```
 
-For the differential checks, set `LEAN_SINTER` to a Lean v4.37.1 executable
-with the matching v2 interpreter hook and put `strace` on PATH.
+The installer copies the plugin into the new toolchain's private
+`lib/lean`. The interpreter counts calls in C++. On the fourth call to
+a function with 1–16 parameters it looks for
+`../lib/lean/libsinter_meta_jit.so` relative to the executable and creates
+a compilation context. A missing library leaves execution interpreted.
+
+Automatic discovery starts in interpreters entered through a local
+declaration or a direct import. This keeps short callbacks from transitive
+imports, including linters, from starting the JIT. All callees of an
+eligible entry can compile. An already registered provider or an explicit
+library path enables the same fourth-call threshold for all entries.
+
+* Set `LEAN_SINTER_META_LIB` to an absolute path to select a different
+  provider. This replaces default discovery.
+* Set `LEAN_SINTER_DISABLE=1` to disable the metaprogram JIT, including
+  explicitly registered providers. The interpreter also respects
+  `-Dinterpreter.prefer_native=false`.
+* Set `SINTER_META_TRACE=1` for per-interpreter hit and fallback counts,
+  or `SINTER_META_TRACE=abi` to include raw entry arities. Counts measure
+  interpreter transitions. Linked calls and internal recursion stay native.
+
+## Differential checks
+
+From the Sinter workspace, with the paths above and `strace` on PATH, run
 
 ```sh
-python3 tests/meta_jit/bench.py --stock "$(lean --print-prefix)/bin/lean" \
-  --patched "$LEAN_SINTER" --plugin "$PWD/.lake/build/lib/libsinter_meta_jit.so" \
-  --proof-only --runs 10
+python3 tests/meta_jit/lazy.py "$toolchain/bin/lean4-sinter"
+bash tests/meta_jit/shared.sh
+python3 tests/meta_jit/bench.py --stock "$stock/bin/lean" \
+  --patched "$toolchain/bin/lean4-sinter" --proof-only --runs 10
 ```
 
 The runner builds the tactic dependencies once with stock Lean and no native

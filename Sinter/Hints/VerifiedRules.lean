@@ -291,7 +291,7 @@ def applyVerifiedRule (p : RulePhase) (r : VerifiedExprRule env) (e : KExpr) :
 namespace VerifiedRules
 
 /-- A partial value represented by its graph. Distinguish decode failure
-from a well-formed divergent expression, even at erased argument sites. -/
+from a well-formed divergent expression at live argument sites. -/
 structure Meaning where
   mask : Mask
   yields : CicVal → Prop
@@ -313,8 +313,9 @@ def observe (d : Den) := d.map Meaning.yields
 calling convention is irrelevant. The function's is essential. -/
 def call (f : Den) (a : Option (CicVal → Prop)) : Den := do
   let g ← f
-  let arg ← a
   let z := g.mask.headD false
+  -- The reader skips erased operands. Their graph is never consulted.
+  let arg ← a <|> if z then some (fun _ => False) else none
   return ⟨g.mask.drop 1, fun v => ∃ b σ x,
     g.yields (.closure z b σ) ∧ (if z then x = .erasedTypeOrProp else arg x) ∧
     succeeds (x :: σ) b v⟩
@@ -357,13 +358,23 @@ theorem denote_app (E : KEnv) (ρ : List CicVal) (f a : KExpr) :
   cases readExpr E (resolveBase E) none [] f with
   | error => rfl
   | ok fn =>
-    cases readExpr E (resolveBase E) none [] a with
-    | error => rfl
-    | ok arg =>
-      change some (meaning ρ (fn.call arg)) = some _
-      apply congrArg some
-      apply congrArg (Meaning.mk (fn.mask.drop 1))
-      exact funext fun v => propext (succeeds_app ρ _ _ _ v)
+    cases hz : fn.mask.headD false with
+    | false =>
+      cases readExpr E (resolveBase E) none [] a with
+      | error =>
+        simp at hz
+        simp [call,observe,meaning,hz,Except.bind,Bind.bind,Except.toOption]
+        rfl
+      | ok arg =>
+        simp only [Except.bind,Bind.bind,hz,Bool.false_eq_true,ite_false]
+        apply congrArg some
+        apply congrArg (Meaning.mk (fn.mask.drop 1))
+        exact funext fun v => propext (succeeds_app ρ _ _ _ v)
+    | true =>
+      simp at hz
+      cases readExpr E (resolveBase E) none [] a <;>
+        simp [call,observe,meaning,hz,Except.bind,Bind.bind,Except.toOption,Source.call,
+          Pure.pure,Except.pure,funext_iff,succeeds_app]
 
 /-- Interpret templates in an arbitrary valuation of semantic slots.
 No compiler functions, syntax substitution or matcher in the law. -/

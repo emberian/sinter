@@ -51,5 +51,8 @@ def main (args : List String) : IO Unit := do
   write dir "delta" false (.const (name 0) []) []
   write dir "compact" true (chain false 11) (boolRec :: library)
   write dir "again" true (chain true 1) []
-  write dir "bad" true (.const (.mkSimple "panicCore") []) []
+  -- Even a declined query can introduce a valid dependency.
+  write dir "bad" true (.const (.mkSimple "panicCore") [])
+    [.defn (name 4096) [] ty (.const (name 0) []) none]
+  write dir "retained" true (.const (name 4096) []) []
   write dir "duplicate" true (.const (name 0) []) [boolBlock]

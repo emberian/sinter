@@ -35,6 +35,13 @@ theorem boundaries :
       ((a.sdiff b).erase 64).foldSetBits Array.push #[] == #[63] &&
       !(BitSet.empty 0).mem 0 := by decide +kernel
 
+-- A full word at the end of the register domain exercises every
+-- trailing-zero position and the conversion of the last base offset.
+#guard
+  let xs := (Array.range 64).map fun i => (65472 + i).toUInt16
+  let a := BitSet.pack 1024 xs.toList
+  a.foldSetBits Array.push #[] == xs && a.foldSetBitsDesc Array.push #[] == xs.reverse
+
 theorem finiteEscape :
     let a := (Min.Table.empty 3).put 0 0xfffffffd
     let b := (a.put 1 0xfffffffe).put 1 0xffffffff

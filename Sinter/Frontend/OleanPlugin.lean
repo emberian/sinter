@@ -10,14 +10,14 @@ set_option autoImplicit false
 namespace Sinter.Frontend.OleanPlugin
 open Sinter.Perceus Sinter.Ir Sinter.Backend Sinter.Cert
 
-def cursorInput (path : String) (explicit : Bool) (snapshot : Option ByteArray := none) :
-    IO Cursor.Input := do
+def cursorInput (path : String) (explicit : Bool) (snapshot : Option ByteArray := none)
+    (compileRules := true) : IO Cursor.Input := do
   let bin ← match snapshot with
     | some b => pure b
     | none => IO.FS.readBinFile path
   if explicit || (← hasCompanions path) then
     let siblings := #[← IO.FS.readBinFile (path ++ ".server"), ← IO.FS.readBinFile (path ++ ".private")]
-    let publicRules ← if explicit then pure none else
+    let publicRules ← if !compileRules then pure (some []) else if explicit then pure none else
       match visibleRules bin with
       | .ok rules => pure (some rules)
       | .error e => throw (IO.userError e.describe)
@@ -29,12 +29,11 @@ Ordinary jobs can index the supplied buffers directly. -/
 def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     (inputs required : List String) (roots : List KName) (snapshots : Array ByteArray) :
     IO DecodedCone := do
-  -- Preserve automatic catalog reuse for large toolchain prefixes. Its
-  -- slot walker and the forest share Cursor.pullCursorConstant.
-  let auto := inputs.length > 16 && inputs.head?.any isToolchain
-  -- Private rewrite witnesses require transitive theorem bodies. The
-  -- signature-only cursor path is sufficient for ordinary public inputs.
-  if !required.isEmpty || opts.enabled.getD auto || opts.libList.isSome then
+  -- Large jobs use the same public routing and on-demand companions
+  -- even when persistence is disabled. Small standalone buffers can
+  -- still use the packed cursor without a routing pass.
+  if inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
+      opts.enabled == some true || opts.libList.isSome then
     return ← decodeOleanConeLazy ref opts inputs required roots snapshots
   let mut bins := #[]
   for path in inputs do
