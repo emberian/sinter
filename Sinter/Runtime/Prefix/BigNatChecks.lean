@@ -57,6 +57,10 @@ theorem signed_wf :
 
 theorem modular_wf :
     (SSA.funcs.toList.drop 37).all (WfFast.check runtimeFuncs.toList) = true := by
+  -- Reduce the exact ordered rows without evaluating a hash table in the kernel.
+  delta WfFast.check WfFast.checkSlices Liveness.valid Liveness.inputs
+  rw [show Liveness.solveLive = Liveness.solveList from funext fun b => funext fun n => funext fun s =>
+    Liveness.solveLive_eq b n s]
   iterate 4
     refine checkParts _ _ 2 (by as_aux_lemma => decide +kernel) ?_
   decide +kernel
