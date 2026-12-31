@@ -123,7 +123,9 @@ private def splitAtDepth (literals fields : Bool) : Nat → Nat → List Sym →
       let i := n + vs.length
       match x with
       | .box t fs =>
-        let (p, v) := splitAtDepth fields fields k i fs
+        -- A loop can pack a changing index into a product. Preserve
+        -- the literal policy until entering a captured environment.
+        let (p, v) := splitAtDepth literals fields k i fs
         (.box t p :: ps, vs ++ v)
       | .pap f ar cs =>
         let (p, v) := splitAtDepth fields fields k i cs
@@ -781,6 +783,13 @@ example :
     let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
     let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.lit i,.ref 3]
     (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.ref 1,.ref 0] ∧
+    (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
+
+-- Boxing a changing counter must not generate a worker per iteration.
+example :
+    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.box 0 [.lit i,.ref 3]]
+    (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.box 0 [.ref 1,.ref 0]] ∧
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
 
 -- A six-argument loop with two equal actuals cannot shrink to five
