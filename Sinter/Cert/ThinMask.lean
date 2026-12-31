@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.ThinLinkSound
-import Sinter.Perceus.TaggedWord
+import Sinter.Cert.TaggedEnter
 
 /-! A linked natural-number mask contains a call to the boxed arithmetic
 runtime. The tagged boundary makes the other branch sufficient, without
@@ -128,20 +128,6 @@ def api (id : UInt16) (name : String) (mask : UInt64) (helper : UInt16) : Interf
 
 variable {id helper : UInt16} {name : String} {mask : UInt64} {C : Language}
 
-private theorem value {x : UInt64} {n W} (small : x.toNat < 2^63) :
-    ValRel C n .tagged63 (.scalar x) (tagScalar x) W := by
-  rw [ValRel]
-  exact fun _ _ => ⟨⟨x,rfl,small,rfl⟩,fun _ _ => ⟨⟨x,rfl,small,rfl⟩,trivial⟩⟩
-
-private theorem no_ticket {W : World} (ok : HeapOK W) (x : UInt64) :
-    ticket .tagged63 (tagScalar x) W = empty := by
-  have outside : ¬ W.Local (tagScalar x) := by
-    rintro ⟨b,h,_⟩
-    have align := (ok.bounds _ _ h).2.1
-    rw [tagged_nat] at align
-    omega
-  simp [ticket,outside]
-
 private theorem source (fuel : Nat) (x : UInt64) :
     (spec id name mask).source fuel [.scalar x] =
       if 5 < fuel then some (.scalar (x &&& mask)) else none := by
@@ -184,8 +170,8 @@ theorem verified (C : Language) (fits : immediate mask = tagScalar mask) :
   split
   · change W.views = W.views ∧ plus F.kept (ticket .tagged63 (tagScalar (x &&& mask)) W) = W.owners ∧
       TT _ .tagged63 F W W (.scalar (x &&& mask)) (tagScalar (x &&& mask))
-    rw [no_ticket args.heap]
-    refine ⟨rfl,args.transfer, return_tt (value ?_) (.stop _ args.heap args.frame)⟩
+    rw [tagged_ticket args.heap]
+    refine ⟨rfl,args.transfer, return_tt (tagged_value ?_) (.stop _ args.heap args.frame)⟩
     rw [UInt64.toNat_and]
     exact Nat.lt_of_le_of_lt Nat.and_le_left small
   · trivial
@@ -236,16 +222,6 @@ def certify (abi : ThinLink.EntryABI) (inputs : List ByteArray) (entry : Sinter.
       some ⟨i,fun C => check_sound C link accepted⟩
     else none
 
-private theorem observe {credit x y F W U}
-    (h : TT (ValRel C credit) .tagged63 F W U (.scalar x) y) : y = tagScalar x := by
-  let K := fun v : PureVal => ∃ z, v = .scalar z ∧ tagScalar z = tagScalar x
-  have test : ContRel C credit .tagged63 F W K (fun _ w => w = tagScalar x) := by
-    intro V _ v w hv
-    rw [ValRel] at hv
-    obtain ⟨z,rfl,_,rfl⟩ := (hv V (future_refl V)).1
-    simp [K]
-  exact (h _ _ test).mp ⟨_,rfl,rfl⟩
-
 /-- A concrete entry observation for every unboxed input on every valid
 heap. The private frame retains all original roots throughout the call. -/
 theorem answer {abi inputs entry i} {W : World} (C : Language)
@@ -260,8 +236,8 @@ theorem answer {abi inputs entry i} {W : World} (C : Language)
   have args : Enter (ValRel D (0+(n+6))) (spec i.ir.entryFunc name mask).params
       [.scalar x] [tagScalar x] F W := by
     refine ⟨ok,⟨fun _ => Nat.le_refl _,fun _ => Nat.zero_le _⟩,
-      .cons (value small) .nil,rfl,?_⟩
-    simp [spec,charge,no_ticket ok,F,plus,empty,Fits]
+      .cons (tagged_value small) .nil,rfl,?_⟩
+    simp [spec,charge,tagged_ticket ok,F,plus,empty,Fits]
   obtain ⟨_,U,out,_,_,ev,post,heap,keep,_⟩ :=
     (check_sound C link accepted).execution (n+6) 0 _ _ _ _ args
   change evalModule (n+6) i.ir [tagScalar x] W.views = out at ev
@@ -270,7 +246,7 @@ theorem answer {abi inputs entry i} {W : World} (C : Language)
   | none | some (.next _) | some (.trapped ..) => contradiction
   | some (.returned y views snaps) =>
     obtain ⟨rfl,_,tt⟩ := post
-    have result := observe tt
+    have result := observe_tagged tt
     subst y
     exact ⟨_,_,ev,heap,keep⟩
 
