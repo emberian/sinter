@@ -57,11 +57,11 @@ theorem selected_returns (o : Oracle) :
 /-- The original sixth-argument branch must take the zero arm. TEST
     requests an undefined AF bit, but the branch only inspects ZF. -/
 theorem sixth_returns (o : Oracle) :
-    X64Result o sixM [0,0,0,0,0,0] #[] 3 10 42 :=
+    X64Result o sixM [0,0,0,0,0,0] #[] 3 6 42 :=
   result (by decide +kernel) rfl (by run_refl)
 
 theorem eight_returns (o : Oracle) :
-    eightM.entryFunc = 1 ∧ X64Result o eightM eightArgs #[Examples.arena] 3 15 42 :=
+    eightM.entryFunc = 1 ∧ X64Result o eightM eightArgs #[Examples.arena] 3 7 42 :=
   ⟨rfl,result (by decide +kernel) rfl (by run_refl)⟩
 
 theorem compare_returns (o : Oracle) :
