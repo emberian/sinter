@@ -19,24 +19,31 @@ bash host/build-lean4-sinter.sh "$toolchain"
 (cd tests/meta_jit && "$toolchain/bin/lake" build)
 ```
 
-The installer copies the plugin into the new toolchain's private
-`lib/lean`. The interpreter counts calls in C++. On the fourth call to
-a function with 1–16 parameters it looks for
-`../lib/lean/libsinter_meta_jit.so` relative to the executable and creates
-a compilation context. A missing library leaves execution interpreted.
+The interpreter counts calls in C++ before looking for
+`../lib/lean/libsinter_meta_jit.so` relative to the executable. A missing
+library leaves execution interpreted. Local IR uses a four-call threshold.
+For persistent IR the threshold is four calls under a local or directly
+imported entry and 24 under a transitive entry. Calls accumulate across
+commands and threads for the same imported IR object.
 
-Automatic discovery starts in interpreters entered through a local
-declaration or a direct import. This keeps short callbacks from transitive
-imports, including linters, from starting the JIT. All callees of an
-eligible entry can compile. An already registered provider or an explicit
-library path enables the same fourth-call threshold for all entries.
+Automatic discovery skips import processing and callbacks with an
+`initFn`, `Linter` or `TacticAnalysis` name component. Even short commands can
+make an imported helper hot. To start the provider, an imported worker must
+also meet one of the following conditions.
+
+* All its arguments are scalars.
+* It reaches four calls in one interpreter under a local or direct entry.
+* The interpreter has counted 1,024 eligible imported calls or completed
+  interpreters have accumulated 4,096 such calls in this cache generation.
+
+Once the provider is loaded, the extra startup checks no longer apply.
 
 * Set `LEAN_SINTER_META_LIB` to an absolute path to select a different
-  provider. This replaces default discovery.
+  provider. This replaces default discovery and uses four calls for all entries.
 * Set `LEAN_SINTER_DISABLE=1` to disable the metaprogram JIT, including
   explicitly registered providers. The interpreter also respects
   `-Dinterpreter.prefer_native=false`.
-* Set `SINTER_META_TRACE=1` for per-interpreter hit and fallback counts,
+* Set `SINTER_META_TRACE=1` for publication events and per-interpreter hit and fallback counts,
   or `SINTER_META_TRACE=abi` to include raw entry arities. Counts measure
   interpreter transitions. Linked calls and internal recursion stay native.
 
@@ -85,18 +92,29 @@ stock relink produced by `relink.sh lean-control` in a v4.37.1 source tree.
 
 ## Calling conventions and lifetime
 
-The v2 provider returns both an owning adapter and a raw entry in a single
+The v3 provider lets the interpreter pin executable pages independently
+of the compiler's IR table. Threads share imported entries through a
+process cache with a thread-local lookup table. Local IR and its code stay
+in the interpreter that compiled them. Freeing compacted regions retires
+the shared cache and discards its IR before unmapping. Active interpreters
+and escaped closures retain the code they need.
+
+The v2 interface returns both an owning adapter and a raw entry in a single
 compilation. Raw entries reserve RDI for the arena table and use five
 integer registers plus stack words for IR values. Interpreter slots pass
 directly with the IR's ownership conventions. The boxed adapter and Lean C
 imports use six registers plus stack words. The adapter unboxes scalars,
 then releases borrowed arguments and heap scalar boxes after the raw call.
-A v1 host or provider can still use the boxed interface.
+A v1 host or provider can still use the boxed interface. Earlier providers
+retain per-interpreter code ownership.
 
 Groups of up to 128 functions and 512 KiB of code share one immutable
 executable image. Direct calls can also link to earlier images. Native
-imports resolve Lean-mangled functions in the process. Unresolved symbols,
-data references and ambiguous interior world tokens cause fallback.
+imports use IR signatures to resolve standard C externs and Lean-mangled
+functions in the process. Standard C externs omit erased and void slots.
+Generated Lean functions omit only void slots. Unresolved symbols and data
+references still cause fallback. Hosts without signature lookup also
+decline ambiguous interior world tokens.
 
 Partial applications transfer their captures to a Lean closure with two
 additional fixed slots for an owning entry and a pin on the executable

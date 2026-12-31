@@ -164,8 +164,11 @@ def run(args, wd):
     jit, trace = traced('jit', 'RandomCases')
     require(stock == jit and reference == (wd / 'RandomCases.olean').read_bytes(), 'oracle mismatch')
     print('RandomCases', digest('RandomCases'), flush=True)
+    # Once models links accepts, that call stays inside the native image.
     for name in ['accepts', 'models']:
-        require(trace.count(f'Circuit.{name} native hits=') == 64, trace)
+        require(trace.count(f'Circuit.{name} published\n') == 1, trace)
+    require_native(trace, ['Circuit.accepts', 'Circuit.models'])
+    require(trace.count('Circuit.models native hits=') == 64, trace)
     (wd / 'BadCount.lean').write_text('import Checker\n#models offByOne : 12 [(1,0), (0,2)] = 1025\n')
     stock, _ = traced('stock', 'BadCount', success=False)
     jit, _ = traced('jit', 'BadCount', success=False)

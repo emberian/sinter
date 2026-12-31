@@ -40,8 +40,22 @@ assert not opens and '[sinter-meta]' not in trace
 opens, trace = probe(5, LEAN_SINTER_META_LIB='/nonexistent/' + provider)
 assert len(opens) == 1 and 'ENOENT' in opens[0] and ' native hits=' not in trace
 
-# A command from a transitive import should not start the JIT. The same
-# command imported directly, or with an explicit provider, should.
+# Both externs omit the erased type argument. One consumes the array,
+# the other borrows it and returns a tagged size.
+with tempfile.TemporaryDirectory() as tmp:
+    Path(tmp, 'ArrayProbe.lean').write_text('''
+@[noinline] def pushedSize (xs : Array Nat) (n : Nat) := (xs.push n).size
+#eval show IO Unit from do
+  for i in [:10] do
+    IO.println (pushedSize #[i, i] i)
+''')
+    run = subprocess.run([exe, '-j1', 'ArrayProbe.lean'], cwd=tmp, env=env,
+                         check=True, capture_output=True, text=True)
+    assert run.stdout.split() == ['3'] * 10, run
+    assert 'pushedSize native hits=7' in run.stderr, run
+
+# Each command starts a fresh interpreter. Imported IR must keep both
+# its call counter and its native target across those boundaries.
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     (path / 'Command.lean').write_text('''import Lean.Elab.Command
@@ -56,15 +70,38 @@ elab "#four " n:num : command => do
     for name in ('Command', 'Bridge'):
         subprocess.run([exe, '-j1', '-o', name + '.olean', name + '.lean'], cwd=tmp,
                        env=dict(env, LEAN_SINTER_DISABLE='1'), check=True)
-    for name, override in [('Bridge', False), ('Command', False), ('Bridge', True)]:
-        (path / 'Use.lean').write_text(f'import {name}\n#four 7\n')
+    for name, override, repeats in [('Bridge', False, 5), ('Bridge', False, 6),
+                                    ('Bridge', False, 10), ('Command', False, 3),
+                                    ('Bridge', True, 1)]:
+        (path / 'Use.lean').write_text(f'import {name}\n' + '#four 7\n' * repeats)
         opts = env.copy()
         if override:
             opts['LEAN_SINTER_META_LIB'] = str(exe.parent.parent / 'lib/lean' / provider)
         run = subprocess.run(['strace', '-qq', '-f', '-e', 'openat', '-o', 'log',
                               exe, '-j1', 'Use.lean'], cwd=tmp, env=opts,
                              check=True, capture_output=True, text=True)
-        assert run.stdout.strip() == '11', run
-        enabled = override or name == 'Command'
-        assert (path / 'log').read_text().count(provider) == int(enabled), run
-        assert ('step native hits=1' in run.stderr) == enabled, run
+        assert run.stdout.split() == ['11'] * repeats, run
+        threshold = 4 if override or name == 'Command' else 24
+        hits = max(0, repeats * 4 - threshold + 1)
+        assert (path / 'log').read_text().count(provider) == int(hits > 0), run
+        counts = re.findall(r'\[sinter-meta\] step native hits=(\d+)', run.stderr)
+        assert sum(map(int, counts)) == hits, run
+        assert run.stderr.count('[sinter-meta] step published\n') == int(hits > 0), run
+
+    # Free a separate import while the command environment is still live.
+    # Reusing the original declaration address must start a fresh generation.
+    (path / 'Reload.lean').write_text('''import Command
+import Lean.Environment
+unsafe def reload : IO Unit :=
+  Lean.withImportModules #[{ module := `Init.Prelude }] {} fun _ => pure ()
+#four 7
+#four 7
+#eval reload
+#four 7
+#four 7
+''')
+    run = subprocess.run([exe, '-j1', 'Reload.lean'], cwd=tmp, env=env,
+                         check=True, capture_output=True, text=True)
+    assert run.stdout.split() == ['11'] * 4, run
+    assert run.stderr.count('[sinter-meta] step published\n') == 2, run
+    assert re.findall(r'step native hits=(\d+)', run.stderr) == ['1', '4'] * 2, run
