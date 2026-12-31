@@ -41,6 +41,10 @@ Usage:
   defaults to LEAN_NUM_THREADS when set. Use --jobs 1 for serial compilation.
   --no-csimp uses original definitions without installing any @[csimp] rewrites.
   --fresh-runtime bypasses native templates for comparison.
+  sinterc doctor <in1.olean> [in2.olean ...] [--entry <Decl> ...] [--top <N>] [--json]
+    Rank static heap and performance findings across reachable declarations.
+    Defaults to 20 results and computable definitions in the last input.
+    Scores assume eight visits per loop. Use --json for structured evidence.
   sinterc inspect <in1.olean> [in2.olean ...] [--entry <Decl> ...] --json
     Report managed ANF sites, slab balances and checked x86-64 and ARM64 layouts.
   --enforce-fip <fn,...>  --enforce-zero-alloc <fn,...>  --enforce-no-pap <fn,...>

@@ -128,6 +128,8 @@ import Sinter.Elab.ScheduleCore
 import Sinter.Foundry.Artifacts
 import Sinter.Foundry.CrcCode
 import Sinter.Foundry.CrcNative
+import Sinter.Foundry.Doctor
+import Sinter.Foundry.DoctorTest
 import Sinter.Foundry.ExoNative
 import Sinter.Foundry.ExoSchedule
 import Sinter.Foundry.FoundryBench
@@ -195,6 +197,7 @@ import Sinter.Jit.Decision
 import Sinter.Jit.LazyStubJit
 import Sinter.Jit.MetaAbiBridge
 import Sinter.Jit.MetaClosuresRef
+import Sinter.Jit.OpenDecision
 import Sinter.Jit.OpenNbe
 import Sinter.MegaGhidra.AlgebraicCleanAndRepIso
 import Sinter.MegaGhidra.CfgStructuring

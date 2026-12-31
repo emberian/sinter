@@ -17,7 +17,14 @@ typedef uint64_t (*unary_fn)(arena *, uint64_t);
 
 #if defined(__linux__) && defined(__x86_64__)
 static int execute(lean_object *image) {
-    if (lean_obj_tag(image) == 1) return lean_unbox(lean_ctor_get(image, 0));
+    // Only DecisionImage.equal (the nullary constructor) can acknowledge
+    // an open conversion. A compiled Bool cannot produce this response.
+    if (lean_is_scalar(image)) return lean_unbox(image) == 2 ? 2 : -1;
+    if (lean_obj_tag(image) == 1) {
+        size_t bit = lean_unbox(lean_ctor_get(image, 0));
+        return bit < 2 ? (int)bit : -1;
+    }
+    if (lean_obj_tag(image) != 0) return -1;
     lean_object *bytes = lean_ctor_get(image, 0);
     size_t n = lean_sarray_size(bytes), pc = lean_unbox(lean_ctor_get(image, 1));
     uint64_t arg = lean_unbox(lean_ctor_get(image, 2));
@@ -64,7 +71,7 @@ static lean_object *serve(int argc, char **argv) {
         if (!lean_is_scalar(opt)) {
             lean_object *pair = lean_ctor_get(opt, 0);
             bit = execute(lean_ctor_get(pair, 1));
-            if (bit == 0 || bit == 1) {
+            if (bit >= 0 && bit <= 2) {
                 lean_object *next = lean_ctor_get(pair, 0);
                 lean_inc(next);
                 state = lean_alloc_ctor(1, 1, 0);
@@ -72,7 +79,8 @@ static lean_object *serve(int argc, char **argv) {
             } else bit = -1;
         }
         lean_dec(r);
-        if (puts(bit < 0 ? "R2?" : bit ? "R21" : "R20") < 0 || fflush(stdout) || bit < 0) break;
+        const char *reply = bit == 2 ? "R2=" : bit == 1 ? "R21" : bit == 0 ? "R20" : "R2?";
+        if (puts(reply) < 0 || fflush(stdout) || bit < 0) break;
     }
     lean_dec(state);
     return lean_io_result_mk_ok(lean_box(0));

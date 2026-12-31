@@ -105,6 +105,25 @@ def general (xs : List Nat) := all .zero ty (append .zero ty (quoteList xs) x) e
 #tooth open_predicate :
   norm (all .zero ty (cons .zero ty (nat 4) x) y) = andThen (.app y (nat 4)) (all .zero ty x y)
 #tooth different_suffix : openNbeEq {} 8 (source [4,5,6] 1 (tailVar 0)) (rhs 1 1) = false
+#tooth unequal_tails :
+  (checkDefEq {} 8 (append .zero ty (quoteList [4,5,6]) x)
+    (append .zero ty (quoteList [4,5,6]) y)).isSome = false
+#tooth unequal_sums :
+  (checkDefEq {} 8 (bin .add x (nat 0)) (bin .add x (nat 1))).isSome = false
+#tooth unequal_levels :
+  (checkDefEq {} 8 (.const box [.param (idName 0)]) (.const box [.param (idName 1)])).isSome = false
+
+def namedTable : KName := .mkSimple "table"
+def tableEnv : KEnv := {decls := [.defn namedTable [] (.app (.const (.mkSimple "List") [.zero]) ty)
+  (quoteList [4,5,6,7,8,9]) none]}
+def tableQuery := all .zero ty (append .zero ty (.const namedTable []) x) (predicate 1)
+
+-- Too little fuel for the generic loop. A successful query requires staging.
+#tooth staged_table :
+  (NatPrefix.elaborated? tableEnv 4 tableQuery).isSome = true ∧
+  (checkDefEq tableEnv 4 tableQuery (rhs 1 0)).isSome = true ∧
+  (checkDefEq tableEnv 4 tableQuery (rhs 1 1)).isSome = false
+
 #tooth specialized_failure : norm (source [9,8,0,7] 1 (tailVar 0)) = bool false
 
 def checkPrefix64 : List Nat := List.range' 1 64

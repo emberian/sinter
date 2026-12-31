@@ -72,12 +72,23 @@ compares the result of a small x86-64 program with the CIC evaluator.
 Unsupported terms and mismatches exit with an error. Omit `--expected`
 to print either result.
 
-The separate `decide-worker` protocol is for an opt-in Lean kernel
-extension. It accepts trusted kernel exports and executes native code.
-Enabling it adds the compiler and worker to the kernel's trust boundary.
-The ordinary `decide` command works with stock Lean. To run
-`tests/run_sinter_decide_gate.sh`, set `LEAN_SINTER` to the absolute path
-of a Lean 4.37.1 build with support for the decision graph protocol.
+The ordinary `decide` command works with stock Lean. On Linux x86-64,
+the Lean 4.37.1 kernel extension can also start a resident `decide-worker`.
+Set `LEAN_SINTER_WORKER` to the absolute path of `sinterc`. By default the
+kernel rechecks the result. Setting `LEAN_SINTER_TRUST_WORKER=1` lets a
+positive answer skip that check and adds the worker, quotation, transport
+and native compiler to the trusted computing base.
+
+For open conversions the kernel sends both operands with the original
+local identifiers and universe levels. The worker uses a separate
+declaration table and compares the two `OpenNbe` readbacks. Only identical
+readbacks yield `R2=`. A mismatch, unsupported dependency or malformed
+response leaves conversion to Lean. Set `LEAN_SINTER_TRACE=1` to see
+hits, refusals and replays.
+
+To test both paths, build `sinterc` and set `LEAN_SINTER` to the patched
+executable. Run `tests/run_sinter_decide_gate.sh` for closed decisions
+and `tests/run_open_conversion.sh` for open conversion and stock replay.
 
 ### Runtime exports
 

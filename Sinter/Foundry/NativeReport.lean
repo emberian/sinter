@@ -16,7 +16,7 @@ private def isVector : SinterSlot → Bool
   | .sliceLoad .w128 .. | .sliceStore .w128 .. | .mov .v128 .. | .select .v128 .. => true
   | _ => false
 
-private def dominates (f : TreeScan.FlowFlat) (h b : Nat) : Bool := Id.run do
+private def dominates (f : TreeScan.Tree) (h b : Nat) : Bool := Id.run do
   let mut i := b
   for _ in [:f.idom.size] do
     if i == h then return true
@@ -25,17 +25,33 @@ private def dominates (f : TreeScan.FlowFlat) (h b : Nat) : Bool := Id.run do
     i := j.toNat
   return false
 
-private def naturalLoop (f : TreeScan.FlowFlat) (header : Nat) (tails : List Nat) : List Nat := Id.run do
-  let mut seen := (Array.replicate f.pred.size false).set! header true
+private def naturalLoop (f : TreeScan.Tree) (pred : Array (List Nat)) (header : Nat) (tails : List Nat) : List Nat := Id.run do
+  let mut seen := (Array.replicate pred.size false).set! header true
   let mut todo := tails.filter (· != header) |>.toArray
   for i in todo do seen := seen.set! i true
-  for i in [:f.pred.size] do
+  for i in [:pred.size] do
     if i >= todo.size then break
-    for p in f.pred[todo[i]!]! do
+    for p in pred[todo[i]!]! do
+      if f.idom[p]!.toNat >= pred.size then continue
       unless seen[p]! do
         seen := seen.set! p true
         todo := todo.push p
   return header :: todo.toList
+
+structure NaturalLoop where
+  header : Nat
+  latches : List Nat
+  blocks : List Nat
+  deriving Inhabited
+
+/-- Merge all dominated back edges to a reachable header. Also used on
+the smaller graph of ANF continuations, before runtime expansion. -/
+def naturalLoops (tree : TreeScan.Tree) (pred : Array (List Nat)) : List NaturalLoop :=
+  (List.range pred.size).filterMap fun h => do
+    guard (tree.idom[h]!.toNat < pred.size)
+    let tails := (pred[h]!.filter (dominates tree h)).eraseDups
+    guard (!tails.isEmpty)
+    return ⟨h,tails,naturalLoop tree pred h tails⟩
 
 structure Layout where
   size : Nat
@@ -44,45 +60,92 @@ structure Layout where
   plan : AllocPlan
   deriving Inhabited
 
-private def Layout.details (l : Layout) (blocks : List Nat) (regs : List VReg) (whole : Bool) :=
+structure Call where
+  block : Nat
+  pc : Nat
+  target : Nat
+  deriving Inhabited
+
+structure Pressure where
+  peak : Nat
+  peakBlock : Nat
+  vectors : Nat
+  regs : List VReg
+  defs : List VReg
+  uses : List VReg
+  calls : List Call
+  deriving Inhabited
+
+structure Spills where
+  count : Nat
+  slots : Nat
+  stores : Nat
+  reloads : Nat
+  deriving Inhabited
+
+private def spilled : RegLoc → Bool
+  | .spill _ | .spill128 _ => true
+  | _ => false
+
+/-- Count distinct homes separately from references to stack-assigned
+operands. The latter are static costs before machine copy coalescing. -/
+def Pressure.spills (p : Pressure) (plan : AllocPlan) (whole : Bool) : Spills :=
+  let locs := if whole then plan.locs.toList else p.regs.map plan.locOf
+  let stack := locs.filter spilled
+  let refs := fun (xs : List VReg) => xs.countP (spilled ∘ plan.locOf)
+  ⟨stack.length, stack.eraseDups.length, refs p.defs, refs p.uses⟩
+
+private def Layout.details (l : Layout) (blocks : List Nat) (p : Pressure) (whole : Bool) :=
   let bytes := if whole then l.size else blocks.foldl (fun n b =>
     n + ((l.blocks[b+1]?.getD (l.entry+l.size)) - l.blocks[b]!)) 0
-  let locs := if whole then l.plan.locs.toList else regs.map l.plan.locOf
-  let spills := locs.filter fun | .spill _ | .spill128 _ => true | _ => false
-  obj [("bytes",toString bytes),("spillCount",toString spills.length),
-       ("spillSlots",toString spills.eraseDups.length)]
+  let s := p.spills l.plan whole
+  obj [("bytes",toString bytes),("spillCount",toString s.count),("spillSlots",toString s.slots)]
 
-/-- Pressure counts simultaneously live SSA values, across both banks.
-Use the allocator's live-out sets, including loop carried values. -/
-private def metrics (m : SinterModule) (fn : SinterFunc) (f : TreeScan.FlowFlat)
-    (x a : Layout) (bs : List Nat) (whole : Bool) : List (String × String) := Id.run do
+/-- Count simultaneously live SSA values across both banks, starting
+with the allocator's live-out sets, including loop carried values. -/
+def pressure (fn : SinterFunc) (f : TreeScan.FlowFlat) (bs : List Nat) (whole : Bool) : Pressure := Id.run do
   let mut peak := 0
+  let mut peakBlock := 0
+  let mut defs := []
+  let mut uses := []
   let mut vectors := 0
   let mut regs := #[]
   let mut calls := #[]
   for b in bs do
     let mut live := (f.liveOut b).foldSetBits (fun vs r => vs.push r) #[]
-    peak := max peak live.size
-    regs := regs ++ live ++ f.params[b]!
+    if live.size > peak then
+      peak := live.size
+      peakBlock := b
+    if !whole then regs := regs ++ live ++ f.params[b]!
+    defs := f.params[b]!.toList ++ defs
     let mut pc := fn.blocks[b]!.endOp.toNat
     for op in f.bodies[b]!.reverse do
       pc := pc - 1
       if isVector op then vectors := vectors + 1
       match op with
       | .call _ _ _ i .. | .tailCall i .. =>
-        calls := calls.push (obj [("block",toString b),("pc",toString pc),
-          ("target",quote (m.funcs[i.toNat]?.map (·.name) |>.getD "?"))])
+        calls := calls.push ⟨b,pc,i.toNat⟩
       | _ => pure ()
       for r in slotDefs op do
         live := live.erase r
-        regs := regs.push r
+        defs := r :: defs
       for r in slotUses fn op do
         if !live.contains r then live := live.push r
-        regs := regs.push r
-      peak := max peak live.size
-  let used := if whole then [] else regs.toList.eraseDups
-  return [("registerPressurePeak",toString peak),("simdV128Ops",toString vectors),
-          ("x86_64",x.details bs used whole),("arm64",a.details bs used whole),("calls",arr calls.toList)]
+        uses := r :: uses
+      if live.size > peak then
+        peak := live.size
+        peakBlock := b
+  let used := if whole then [] else (regs.toList ++ defs ++ uses).eraseDups
+  return ⟨peak,peakBlock,vectors,used,defs,uses,calls.toList⟩
+
+private def metrics (m : SinterModule) (fn : SinterFunc) (f : TreeScan.FlowFlat)
+    (x a : Layout) (bs : List Nat) (whole : Bool) : List (String × String) :=
+  let p := pressure fn f bs whole
+  let calls := p.calls.map fun c =>
+    obj [("block",toString c.block),("pc",toString c.pc),
+         ("target",quote (m.funcs[c.target]?.map (·.name) |>.getD "?"))]
+  [("registerPressurePeak",toString p.peak),("simdV128Ops",toString p.vectors),
+   ("x86_64",x.details bs p whole),("arm64",a.details bs p whole),("calls",arr calls)]
 
 private def native (m : SinterModule) (fn : SinterFunc) (x a : Layout)
     (origin : UInt32 → List (String × String)) := Id.run do
@@ -90,10 +153,7 @@ private def native (m : SinterModule) (fn : SinterFunc) (x a : Layout)
   let blocks := List.range fn.blocks.size
   let mut count := 0
   let mut loops := #[]
-  for h in blocks do
-    let tails := (f.pred[h]!.filter (dominates f h)).eraseDups
-    if tails.isEmpty then continue
-    let bs := naturalLoop f h tails
+  for ⟨h,tails,bs⟩ in naturalLoops f.toTree f.pred do
     let trace := f.bodies[h]!.findSome? fun
       | .observePt id _ => some (("observeId",toString id) :: origin id)
       | _ => none

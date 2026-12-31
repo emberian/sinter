@@ -7,13 +7,15 @@ lake build Sinter.Jit.OpenNbe Sinter.Jit.OpenNbeTest sinter-check-env
 .lake/build/bin/sinter-check-env Sinter.Jit.OpenNbeTest
 cli=${SINTERC:-.lake/build/bin/sinterc}
 if [[ ! -x $cli ]]; then lake build sinterc; fi
-out=$(mktemp -d .lake/open-nbe-XXXXXXXX)
+out=$(mktemp -d "${TMPDIR:-.lake}/open-nbe-XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 lib=.lake/build/lib/lean/Sinter
 lake env lean --run tests/real_apps_bench/Imports.lean Sinter.Jit.OpenNbe > "$out/imports"
 grep -v '/Sinter/' "$out/imports" > "$out/init"
 mapfile -t sinter < <(grep '/Sinter/' "$out/imports")
-"$cli" compile-olean --lib-list "$out/init" "${sinter[@]}" "$lib/Jit/OpenNbeTest.olean" \
+# The entry includes both the generic evaluator and elaborated prefix
+# staging. This bounds compiler recursion, independently of evaluator fuel.
+"$cli" compile-olean --fuel 4096 --lib-list "$out/init" "${sinter[@]}" "$lib/Jit/OpenNbeTest.olean" \
   --entry Sinter.Jit.OpenNbeTest.nativeBench --target x86_64 --exe --verify -o "$out/bench"
 readelf -h "$out/bench" | grep 'Machine:.*X86-64'
 python3 - "$out/bench" <<'PY'

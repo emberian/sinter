@@ -33,6 +33,9 @@ private def delay (v : NbeVal) (frame : Frame)
     (h : CicDefEq env e (frame.plug (reifyNbe v))) : Result env e :=
   ⟨suspend v frame, by rw [reify_suspend]; exact h⟩
 
+private theorem Result.readback (r : Result env e) (h : reifyNbe r.val = e') :
+    CicDefEq env e e' := h ▸ r.sound
+
 private theorem Result.scalar {b : Bool} (r : Result env e)
     (h : r.val = .inl (.scalar b)) : CicDefEq env e (bool b) := by
   have hr := r.sound
@@ -307,13 +310,90 @@ def evalCore (env : KEnv) : Nat → Eval env
   | 0 => blocked env
   | k+1 => step (evalCore env k)
 
+namespace NatPrefix
+
+/-- Stop at the actual List.append application. In particular, seeing
+HAppend.hAppend alone says nothing about the selected instance. -/
+private def expose (env : KEnv) : Nat → Eval env
+  | 0 => blocked env
+  | k+1 => fun e =>
+    match e.getAppFnArgs.1 with
+    | .const (.str (.str .anonymous "List") "append") _ => blocked env e
+    | _ => step (expose env k) e
+
+structure Values (env : KEnv) (e : KExpr) where
+  data : List Nat
+  sound : CicDefEq env e (quoteList data)
+
+/-- The spine can be a transparent constant. List notation can contain
+OfNat projections instead of raw literals. Require a derivation for every
+element that is not already a literal. -/
+private def values? (ev : Eval env) : (e : KExpr) → Option (Values env e)
+  | .app (.const (.str (.str .anonymous "List") "nil") [.zero]) (.const (.str .anonymous "Nat") []) =>
+    some ⟨[], .refl⟩
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "cons") [.zero])
+        (.const (.str .anonymous "Nat") [])) x) xs => do
+    let v := ev x
+    match h : reifyNbe v.val with
+    | .lit (.natVal n) =>
+      let rest ← values? ev xs
+      have hx : CicDefEq env x (nat n) := v.readback h
+      return ⟨n :: rest.data, .binary hx rest.sound⟩
+    | _ => none
+  | _ => none
+
+private def decode? (ev : Eval env) (xs : KExpr) : Option (Values env xs) := do
+  let r := ev xs
+  match compile? (reifyNbe r.val) with
+  | some p => return ⟨p.data, by rw [p.quoted]; exact r.sound⟩
+  | none =>
+    let p ← values? ev (reifyNbe r.val)
+    return ⟨p.data, .trans r.sound p.sound⟩
+
+private def staged? (ev : Eval env) (fuel : Nat) (list : KExpr) (lo : Nat) :
+    Option (Result env (all .zero ty list (predicate lo))) := do
+  let r := expose env fuel list
+  match h : reifyNbe r.val with
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "append") [.zero])
+      (.const (.str .anonymous "Nat") [])) xs) (.fvar n) =>
+    let p ← decode? ev xs
+    have he : CicDefEq env list (append .zero ty xs (.fvar n)) := r.readback h
+    let tail := Neutral.head (.fvar n)
+    have hs : CicDefEq env list (append .zero ty (quoteList p.data) tail.read) :=
+      .trans he (.binary p.sound .refl)
+    return ⟨run lo tail p.data, .trans (.binary hs .refl) (run_sound env lo tail p.data)⟩
+  | _ => none
+
+/-- Normalize the bound on both sides, including the residual predicate
+on a rigid suffix. No change to the predicate is inferred from its type. -/
+def elaborated? (env : KEnv) (fuel : Nat) : (e : KExpr) → Option (Result env e)
+  | .app (.app (.app (.const (.str (.str .anonymous "List") "all") [.zero])
+      (.const (.str .anonymous "Nat") [])) xs)
+      (.app (.const (.str (.str .anonymous "Nat") "ble") []) bound) => do
+    let ev := evalCore env fuel
+    let r := ev bound
+    match h : reifyNbe r.val with
+    | .lit (.natVal lo) =>
+      have hb : CicDefEq env bound (nat lo) := r.readback h
+      let q ← match xs with
+        | .fvar _ => some (blocked env (all .zero ty xs (predicate lo)))
+        | _ => staged? ev fuel xs lo
+      return .via (.binary .refl (.app .refl hb)) q
+    | _ => none
+  | _ => none
+
+end NatPrefix
+
 /-- Try staging once per query. Retrying a failed decode on every recursive
 tail would scan a prefix with one non-literal at its end quadratically. -/
 def eval (env : KEnv) (fuel : Nat) (e : KExpr) : Result env e :=
   if fuel == 0 then blocked env e else
   match NatPrefix.specialize? env e with
   | some r => r
-  | none => evalCore env fuel e
+  | none =>
+    match NatPrefix.elaborated? env fuel e with
+    | some r => r
+    | none => evalCore env fuel e
 
 end OpenNbe
 
@@ -333,5 +413,11 @@ theorem openNbeEq_sound (env : KEnv) (fuel : Nat) (x y : KExpr)
   have hx := openNbe_defEq_sound env fuel x
   rw [of_decide_eq_true h] at hx
   exact .trans hx (.symm (openNbe_defEq_sound env fuel y))
+
+/-- The worker can only produce a witness for a positive comparison.
+The proof erases during native compilation. A miss is inconclusive. -/
+def OpenNbe.checkDefEq (env : KEnv) (fuel : Nat) (x y : KExpr) :
+    Option (PLift (CicDefEq env x y)) :=
+  if h : openNbeEq env fuel x y then some ⟨openNbeEq_sound env fuel x y h⟩ else none
 
 end Sinter.Jit

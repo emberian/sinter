@@ -1,6 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.BatchArgs
-import Sinter.Foundry.NativeReport
+import Sinter.Foundry.Doctor
 import Sinter.Daemon.LiveDeltaServer
 import Sinter.Lift
 import Sinter.Foundry.CrcCode
@@ -15,6 +15,7 @@ import Sinter.Runtime.Allocator
 import Sinter.Cert.ResidentReplay
 import Sinter.Cert.SinterDecide
 import Sinter.Jit.Decision
+import Sinter.Jit.OpenDecision
 import Sinter.Object.Elf64Host
 import Sinter.Object.Elf64Exe
 import Sinter.Object.DarwinPort
@@ -119,6 +120,7 @@ private structure CliOpts where
   profile : Bool := false
   fipStats : Bool := false
   inspectCode : Bool := false
+  doctorTop : Option Nat := none
   json : Bool := false
   requests : List (String × GlassBox.Contract) := []
   tags : List (String × GlassBox.Contract) := []
@@ -157,6 +159,14 @@ private def contractList (c : GlassBox.Contract) (text : String) :
 
 private def parseArgs : List String → CliOpts → Except String CliOpts
   | [], opts => .ok { opts with inputs := opts.inputs.reverse }
+  | "doctor" :: rest, opts =>
+    if !opts.mode.isEmpty then .error "unexpected doctor"
+    else parseArgs rest {opts with mode := "compile-olean", inspectCode := true, doctorTop := some 20, quiet := true}
+  | "--top" :: n :: rest, opts => do
+    unless opts.doctorTop.isSome do throw "--top requires doctor"
+    let some count := n.toNat? | throw "--top expects a natural number"
+    parseArgs rest {opts with doctorTop := some count}
+  | ["--top"], _ => .error "--top expects a natural number"
   | "inspect" :: rest, opts =>
     if !opts.mode.isEmpty then .error "unexpected inspect"
     else parseArgs rest {opts with mode := "compile-olean", inspectCode := true, quiet := true}
@@ -186,7 +196,8 @@ private def parseArgs : List String → CliOpts → Except String CliOpts
       .error "--private-olean requires compile-olean and a file path"
     else parseArgs rest { opts with inputs := path :: opts.inputs, privateInputs := path :: opts.privateInputs }
   | "--entry" :: e :: rest, opts =>
-    parseArgs rest { opts with entries := opts.entries ++ [e] }
+    if opts.doctorTop.isSome && (e.isEmpty || e.startsWith "--") then .error "--entry expects a declaration"
+    else parseArgs rest { opts with entries := opts.entries ++ [e] }
   | "--wasm-large-memory" :: rest, opts => parseArgs rest { opts with wasmLargeMemory := true }
   | "--exe" :: rest, opts => parseArgs rest { opts with exe := true }
   | "-o" :: path :: rest, opts =>
@@ -459,8 +470,11 @@ private def emitNativeModule (src : SinterModule ⊕ Sinter.Perceus.HeapProgram)
     unless emit.replayX.val x xw && emit.replayA.val a aw do
       IO.eprintln "sinterc: inspection failed native certificate replay"
       return 1
-    IO.println (GlassBox.report mod ((linked.map (·.rtCount)).getD 0)
-      artifact.summaries artifact.managed x.size xw a.size aw artifact.origins)
+    let rt := (linked.map (·.rtCount)).getD 0
+    if let some top := opts.doctorTop then
+      IO.println (Doctor.report artifact mod rt xw aw top opts.json)
+    else
+      IO.println (GlassBox.report mod rt artifact.summaries artifact.managed x.size xw a.size aw artifact.origins)
     return 0
   let target := opts.target.getD .all
   let label := if opts.fast then "FAST" else "CERTIFIED"
@@ -690,7 +704,7 @@ private def launchRoots : List UInt16 :=
 
 private def runtimeRoots (opts : CliOpts) : List Nat :=
   if opts.fullRuntime then List.range runtimeFuncs.size
-  else if opts.exe then launchRoots.map UInt16.toNat
+  else if opts.exe || opts.launch.isSome then launchRoots.map UInt16.toNat
   else [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
 
 /-- Keep the existing symbols for all retained runtime procedures. User
@@ -706,7 +720,6 @@ private def linkedExports (p : Sinter.Opt.RuntimeSlice) (users : List (String ×
 private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowered : Nat)
     (origin : Option (PLift (Sinter.Perceus.ProcessInput artifact)) := none) : IO UInt32 := do
   let some (arity,output) := opts.launch | return 2
-  let some path := opts.output | return 2
   let [(_,idx)] := artifact.exports | return 2
   let used := artifact.containsPartialDefs
   let raw := artifact.ssa
@@ -741,6 +754,26 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let config := fun (pc : Nat → Nat) =>
     let process : ProcessLayout := ⟨pc port,pc arrayAlloc,pc arrayPrepare,pc alloc⟩
     Launch.mk arity output (pc entry) (pc drop) (pc drain) (pc add) (pc mul) (some process)
+  -- For a process entry, replay both actual ports without packaging or
+  -- running an executable. Keep the same heap pin as normal emission.
+  if let some top := opts.doctorTop then
+    let some ds := mod.funcs.mapM decodeNative | return 1
+    let some linux := NativePorts.X64Asm.linuxPort | return 1
+    let some darwin := NativePorts.Darwin.processPort | return 1
+    let jobs := opts.workers.getD 1
+    let some (x,xw) := DeclCache.emitX64 jobs mod pin.isSome {} ⟨p.rtCount,[entry]⟩ ds (some (port,linux))
+      | IO.eprintln "sinterc: x86-64 process emission failed"; return 1
+    let ok := match pin with
+      | none => checkNativeModuleProcessX64 mod wf port linux x xw
+      | some h => checkHeapProcessX64 ⟨mod,h.down⟩ wf port linux x xw
+    let some (a,aw) := DeclCache.emitArm64 jobs mod false {} {} ds (some (port,darwin))
+      | IO.eprintln "sinterc: ARM64 process emission failed"; return 1
+    unless ok && checkNativeModuleProcessArm64 mod wf port darwin a aw do
+      IO.eprintln "sinterc: doctor failed process certificate replay"
+      return 1
+    IO.println (Doctor.report artifact mod p.rtCount xw aw top opts.json)
+    return 0
+  let some path := opts.output | return 2
   if opts.target == some .arm64 then
     let some bytes := NativePorts.Darwin.processPort | return 1
     let some ds := mod.funcs.mapM decodeNative | return 1
@@ -824,6 +857,9 @@ private def enforce (opts : CliOpts) (artifact : ExecutableArtifact) : IO Bool :
 
 private def emitEmpty (opts : CliOpts) : IO UInt32 := do
   unless ← enforce opts ⟨Sinter.Runtime.allocatorModule,[],false,[],[],#[]⟩ do return 1
+  if let some top := opts.doctorTop then
+    IO.println (Doctor.render [] 0 false top opts.json)
+    return 0
   if opts.inspectCode then
     IO.println "{\"schema\":\"sinter.inspect.v1\",\"functions\":[],\"support\":[],\"x86_64Bytes\":0,\"arm64Bytes\":0}"
     return 0
@@ -966,7 +1002,9 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
   else
     let rawEntrySpecs := opts.entries.map parseEntrySpec
     let mut opts := opts
-    if opts.exe then
+    let doctorIO := opts.doctorTop.isSome && rawEntrySpecs.length == 1 &&
+      rawEntrySpecs.any (fun (_,n) => (entryAbi env n).any (·.2.isIO))
+    if opts.exe || doctorIO then
       let [(_, name)] := rawEntrySpecs | return 2
       let some abi := entryAbi env name | do
         IO.eprintln "sinterc: --exe expects an IO entry with optional List String, or a supported Nat entry"
@@ -1145,9 +1183,9 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
       return 2
     if opts.profile && opts.mode == "compile-olean" && !opts.wasm then
       IO.eprintln s!"PROFILE backend.jobs {opts.workers.getD 1}"
-    if opts.inspectCode != opts.json || (opts.inspectCode && (opts.fast || opts.exe || opts.wasm ||
+    if (opts.doctorTop.isNone && opts.inspectCode != opts.json) || (opts.inspectCode && (opts.fast || opts.exe || opts.wasm ||
         opts.pluginMode || opts.fipStats || opts.incremental || opts.target.isSome || opts.trustedHeap || jobs.isSome)) then
-      IO.eprintln "sinterc: expected standalone inspect <inputs...> --json with dual native replay"
+      IO.eprintln "sinterc: expected standalone doctor or inspect --json with dual native replay"
       return 2
     if !opts.requests.isEmpty && (opts.mode != "compile-olean" || opts.pluginMode) then
       IO.eprintln "sinterc: contracts require standalone compile-olean or inspect"
@@ -1415,10 +1453,12 @@ private structure DecisionSession where
   plan : Dictionary.UnitPlan := {}
   unary : Option (KName × ByteArray × Nat) := none
   library : Option Jit.Decision.Library := none
+  conversion : Option Jit.OpenDecision.Session := none
 
 private inductive DecisionImage where
   | ssa (bytes : ByteArray) (pc arg : Nat)
   | executed (bit : Nat)
+  | equal
 
 /-- Compile an application of a monomorphic Nat predicate as a call to
     its actual entry. Only raw Nat literals fitting Sinter's tagged ABI
@@ -1493,12 +1533,22 @@ private def compileDecision (old : Option DecisionSession) (bytes : ByteArray) (
     IO (Option (DecisionSession × DecisionImage)) := do
   try
     let delta ← IO.ofExcept (decodeKEnvBin bytes)
-    let root@(.defn goal [] _ body none) :: more := delta.decls | return none
+    let root@(.defn goal [] ty body none) :: more := delta.decls | return none
+    unless delta.csimpRules.isEmpty do return none
+    let pair := goal == .mkSimple "_sinterKernelOpen"
+    if old.any (fun s => s.conversion.isSome != pair) then return none
     let compact := goal == .mkSimple "_sinterKernelGraph"
-    unless (compact || goal == .mkSimple "_sinterKernelGoal") && delta.csimpRules.isEmpty do return none
+    unless pair || compact || goal == .mkSimple "_sinterKernelGoal" do return none
     let prev ← match old with
       | some s => pure s
       | none => pure ({decls := [], store := ← IO.mkRef {}} : DecisionSession)
+    if pair then
+      -- The envelope carries lhs and rhs in its two expression slots.
+      let session ← IO.ofExcept (Jit.OpenDecision.extend (prev.conversion.getD {}) more ty body)
+      let proof := Jit.OpenNbe.checkDefEq session.env 1024 ty body
+      if trace then IO.eprintln s!"sinter: open readback={proof.isSome} delta={more.length}"
+      let some _ := proof | return none
+      return some ({prev with conversion := some session}, .equal)
     unless (root matches .defn _ [] (.const (.str .anonymous "Bool") []) _ none) do return none
     let decls := more ++ prev.decls
     if compact || prev.library.isSome || DecisionGraph.useGraph more body then
