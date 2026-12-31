@@ -115,6 +115,18 @@ The serial run used seven alternating pairs and included startup. Rotating the s
 
 In an earlier size comparison (IP51), stripped binaries were smaller on all 46 workloads. The median ratio was 0.00575×, about 1/174 of the reference size. In IP66, the installed compiler achieved a 3.93× geometric mean speedup for the backend and link, or 1.81× including the frontend. IP75 separately measured a geometric mean speedup of **2.230×** for eleven direct backend builds. The corresponding clean Lake builds were slightly slower than stock (**0.978×** speedup).
 
+### Unchanged builds and edits
+
+The [Lake compiler server](https://github.com/emberian/lean4-sinter/commit/c4b485dab77a8423d3043415e53dba14a1a00bb1) now waits for a compile request before initializing Lean. Lake can also finish between progress updates. On three small Zoo projects these changes cut the median time for an ordinary up-to-date build roughly in half.
+
+| Project | Clean (ms) | Up to date (ms) | Main edit (ms) |
+|---|---:|---:|---:|
+| lasm | 1,132 → 1,031 | 320 → 165 | 779 → 800 |
+| mojo-grimoire | 1,125 → 1,060 | 321 → 161 | 781 → 707 |
+| theseus | 1,776 → 1,468 | 323 → 162 | 824 → 769 |
+
+Each row compares the same IP70 release before and after the two changes, with four Lean threads. Four alternating pairs each ran a clean build, three unchanged builds and one build after adding a declaration to Main. The module files, executable bytes and test output matched within each pair. Clean and edited builds varied more than unchanged builds. These runs used the whole-program backend.
+
 ### Cold con-leche builds
 
 The **roughly 19 s** cold build of `olean-compare` from `leanprover/con-leche` used a new compiler process starting from 2,670 compiled inputs, with no project compilation cache. Filesystem caches were left in place. IP75 requested 16 workers and included native certificate replay, packaging and writing the executable. The recorded `leanc -O3` reference from generated C took 175.34 s.
@@ -152,11 +164,15 @@ An ABI-compatible change to `Base` normally needs a new provider object and a re
 
 In the [IP82 fixture](tests/run_module_objects.sh), a resident eight-module rebuild from existing `.olean` files took a median of 16.438 ms versus 18.766 ms for whole-program compilation. Fresh processes reversed the result, at 49.067 versus 43.479 ms. Whole-program compilation also won on the smaller fixture.
 
+The [Lake module facet](https://github.com/emberian/lean4-sinter/commit/deba14bfcadd2dd572e53c1b631709ad61496f79) caches `.sinter.o` files. Request one with `lake +sinter build +Name:sinter.o`. Lake falls back to whole-program compilation if the interfaces lack required definitions. In [IP96](IP96_REPORT.md), a fresh CLI rebuild of a small caller of a precompiled con-leche bundle took 7.85 s versus 21.26 s for the whole program. Editing the bundle root reversed the result, at 52.08 s versus 23.22 s. These timings start from compiled Lean modules.
+
+Keep the original executable for deployment. GNU `strip --strip-all` changed the text address and broke both tested Zoo executables in IP96. The size harness now strips a separate copy.
+
 ### Automatic vectorization
 
 The [autovectorizer](Sinter/Core/AutoVectorize.lean) packs independent adjacent operations and lowers contiguous counted maps to pairs with a scalar tail on x86-64, AArch64 and Wasm. It preserves ordered reductions. Arbitrary recursive loops need to reach the counted-map representation before they can use whole-loop vectorization.
 
-IP83’s x86-64 flat-add loop ran **about 1.89× faster** on even and odd input lengths (about 1.81× on repeat). Across 42 programs, geometric mean wall time was essentially flat (+0.05%). **`mandelbrot` took 21.6% longer**, with a 1.202× paired time ratio on a second CPU. The selector packs a legal multiply pair whose outputs immediately return to scalar registers. It does not estimate the cost of packing and extraction. All 84 x86-64 digests and 58 Wasm results matched.
+IP83’s x86-64 flat-add loop ran about 1.89× faster, but a pair of scalar multiplies in `mandelbrot` took extra shuffles and slowed the program by about 20%. The [revised selector](https://github.com/emberian/sinter/commit/53d66dc459a3c6ea4e8420bc23e0f70388fcd742) accounts for packing costs and avoids speculative pairs inside recurrences. On the matched IP83 inputs, the resulting `mandelbrot` libraries matched the scalar control byte for byte. Flat add kept its vector instructions and ran **1.83× faster** on both odd and even lengths. All 84 native outputs and 58 Wasm cases matched their references.
 
 [Flat product arrays](Sinter/Core/FlatStructArray.lean), [register allocation](Sinter/Backend/RegAlloc.lean) and [hot/cold block placement](Sinter/Opt/CodeLayout.lean) also have workload-specific effects. IP76’s varying-row probe eliminated 250,000 allocations, while the eight named corpus and Zoo programs produced unchanged executables. IP78 cut x86-64 spill counts but increased AArch64 spills on `myers_diff_patch`. IP85’s layout pass shortened loop spans but increased total x86-64 code size. `lasm` and `lean4-parseit` slowed down in both Zoo runs.
 
@@ -176,7 +192,7 @@ In [IP88](https://github.com/emberian/sinter/commit/e70df9b), the new provider *
 
 The [IP97 measurements](tests/meta_jit/README.md#ip97-measurements) showed that SSA reduced allocator spill slots by 93.2% at the same native coverage, but all eight median process times increased. Much of the extra time on Ring and Slope went into compiling groups the JIT ultimately refused. [Resolving host imports first](tests/meta_jit/README.md#resolving-host-imports-before-native-compilation) reduced median process time by **29–62% on four Mathlib files** relative to that SSA provider. On the four smaller tests, changes ranged from −1.8% to +2.2%. All measured module files matched stock Lean byte for byte.
 
-For the reverse direction, `compile-olean --lean-abi-so` exports a supported function to the host Lean runtime. The adapter copies object payloads across the boundary. IP74’s [ABI tests](tests/run_lean_abi.sh) passed, but all four timed workloads were slower than stock. The adapter and linker sit outside the certificate for the Sinter body.
+For the reverse direction, `compile-olean --lean-abi-so` exports a supported function to the host Lean runtime. The [adapter](host/sinter_lean_abi.c) reuses an arena per thread and can borrow compatible read-only buffers. Other inputs may require conversion. IP94’s [ABI tests](tests/run_lean_abi.sh) passed. The warmed Nat identity call fell from 13.6 µs to 27 ns, but all eight measured kernels still ran slower than stock. The adapter and linker sit outside the certificate for the Sinter body.
 
 ### Debugging and asynchronous I/O
 
