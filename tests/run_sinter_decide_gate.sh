@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 set -euo pipefail
 [[ $(uname -sm) == 'Linux x86_64' ]] || exit 2
-sinterc=${SINTERC:-$PWD/.lake/build/bin/sinterc}
 fork=${LEAN_SINTER:-/tmp/lean4-sinter-v4.37.1/r3/bin/lean}
-[[ $sinterc = /* ]] || sinterc=$PWD/$sinterc
+sinterc=$(realpath "${SINTERC:-$(dirname "$fork")/../providers/bin/sinterc}")
 [[ -x $sinterc && -x $fork ]] || { echo "Build sinterc and set LEAN_SINTER to the patched lean" >&2; exit 2; }
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -111,12 +110,11 @@ done
 [[ $(grep -c 'sinter: send decls=0 ' "$out/Cache") == 4 ]]
 [[ $(grep -c 'sinter: cached entry=' "$out/Cache") == 4 ]]
 grep -Eq 'CMX .*local=[1-9]' "$out/BoolTree"
-# A legacy always-true worker does not speak the framed protocol.
-# An R2-speaking worker is trusted and must be selected accordingly.
+# The kernel must refuse a substitute before attempting the protocol.
 printf '%s\n' '#!/bin/sh' 'while read -r line; do echo 1; done' > "$out/liar"
 chmod +x "$out/liar"
 if LEAN_SINTER_WORKER="$out/liar" "$fork" tests/decide/KernelNegative.lean >"$out/lie" 2>&1; then exit 1; fi
-grep -q 'worker refusal or malformed reply' "$out/lie"
+grep -q 'sinter: refusing unbundled worker' "$out/lie"
 check_kernel_errors "$out/lie"
 printf 'example : 2 + 2 = 4 := by decide\n' > "$out/cheap.lean"
 "$fork" "$out/cheap.lean" > "$out/cheap" 2>&1
