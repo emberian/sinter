@@ -34,7 +34,7 @@ private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 -- Partition both lookup routes and exact signatures by template revision.
 -- Physical layout and the associated observation order are part of the ABI.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi16" else "sinter-4.37.1-abi15"
+  if arm then "sinter-4.37.1-abi18" else "sinter-4.37.1-abi17"
 
 private def putKey (b : CodeBuf) (id : DeclConeHash) :=
   (b.pushU64LE id.1).pushU64LE id.2

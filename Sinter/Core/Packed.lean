@@ -165,14 +165,57 @@ private def candidate : SinterSlot → Option (Op × Lane)
 
 /-- Replay the proposal against both complete slots, including unused
 fields. A future change in the proposer cannot widen the proof boundary. -/
-def select? (a b : SinterSlot) : Option Pair := do
+def recognize? (a b : SinterSlot) : Option Pair := do
   let (op,l) ← candidate a
   let (k,h) ← candidate b
   let p := Pair.mk op l h
   if op == k && p.independent && op.slot l == a && op.slot h == b then some p else none
 
-theorem select_ok {a b : SinterSlot} {p : Pair} (e : select? a b = some p) :
+/-- Straight-line instruction estimates (scalar pair, packed pair), assuming
+register inputs and distinct result homes. A repeated operand vector needs
+only one gather. Both native templates immediately extract both results.
+Only canonical FP saves a second NaN check. Count its ordered path on x86
+and the branchless mask, constant, broadcast, select and copy on ARM. -/
+def Pair.cost (p : Pair) (arm : Bool) : Nat × Nat :=
+  let gathers := if p.lo.x == p.lo.y && p.hi.x == p.hi.y then 1 else 2
+  let canonical := p.op.floating && !p.op.raw
+  let check := if canonical then (if arm then 5 else 4) else 0
+  -- ARM raw FP has three-address scalar operations. Canonical FP uses
+  -- two input copies and one output copy. SSE uses a destructive lhs.
+  let copies := if !p.op.floating then 0 else if arm then (if canonical then 3 else 0) else 1
+  let scalar := 2 * (copies + 1 + check)
+  -- ZIP1 or MOV + PUNPCK. Integer inputs also cross register banks.
+  let gather := (if arm then 1 else 2) + (if p.op.floating then 0 else if arm then 2 else 1)
+  let extract := if arm then (if p.op.floating then 2 else 4) else 3
+  (scalar, gathers * gather + 1 + check + extract)
+
+/-- Do not spend the savings on an operand used in opposite lanes, or
+pack an in-place recurrence. Dependencies between the two slots are
+checked separately by recognition. Leave ties scalar. -/
+def Pair.profitable (p : Pair) (arm : Bool) : Bool :=
+  let fresh := fun (l : Lane) => l.dst != l.x && l.dst != l.y
+  let (scalar,vector) := p.cost arm
+  fresh p.lo && fresh p.hi && p.lo.x != p.hi.y && p.lo.y != p.hi.x && vector < scalar
+
+/-- Use the more conservative SSE estimate for target-independent regions.
+Filtering can only narrow the set of replayed proposals. -/
+def select? (a b : SinterSlot) (arm := false) : Option Pair :=
+  (recognize? a b).filter (·.profitable arm)
+
+/-- Strict savings in the model, independently of the semantic proof. -/
+theorem select_cheaper {a b : SinterSlot} {p : Pair} {arm : Bool}
+    (e : select? a b arm = some p) : (p.cost arm).2 < (p.cost arm).1 := by
+  have h : p.profitable arm := (Option.filter_eq_some_iff.mp e).2
+  unfold Pair.profitable at h
+  cases hc : p.cost arm with
+  | mk scalar vector =>
+    rw [hc] at h
+    simp only [Bool.and_eq_true,decide_eq_true_eq] at h
+    exact h.2
+
+theorem select_ok {a b : SinterSlot} {p : Pair} {arm : Bool} (e : select? a b arm = some p) :
     p.independent ∧ p.op.slot p.lo = a ∧ p.op.slot p.hi = b := by
+  have e := (Option.filter_eq_some_iff.mp e).1
   obtain ⟨⟨op,l⟩,_,h⟩ := Option.bind_eq_some_iff.mp e
   obtain ⟨⟨k,r⟩,_,e⟩ := Option.bind_eq_some_iff.mp h
   dsimp only at e

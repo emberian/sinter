@@ -839,13 +839,27 @@ private def pairWord? (p : AllocPlan) (a b : SinterSlot) : Option (VReg × VReg 
   let .physGpr _ := p.locOf y | none
   return (first,second,other)
 
+/-- Every cycle through i has an edge from a block ≥ i to one ≤ i.
+Compute the minimum target of each suffix once. This conservative test
+also covers irreducible loops and table branches, independent of layout. -/
+private def mayRepeat (fn : SinterFunc) (blocks : Array (List SinterSlot)) : Array Bool := Id.run do
+  let mut mask := Array.replicate blocks.size false
+  let mut target := blocks.size
+  for j in [:blocks.size] do
+    let i := blocks.size - 1 - j
+    for t in TreeScan.successors fn blocks.size blocks[i]! do
+      target := min target t
+    mask := mask.set! i (target ≤ i)
+  return mask
+
 /-- Reserve disjoint windows, longest first. Restrict substitution to
     unique definitions and require a single use of every interior value.
     Earlier memory, tag, return and conditional plans take precedence. -/
 private def windows (fn : SinterFunc) (arch : Core.Isle.Arch) (blocks : Array (List SinterSlot))
     (vs : Array BranchValue) (defs : Array Nat) (once : VReg → Bool) : Windows := Id.run do
   let mut ws := Array.replicate vs.size WindowOp.keep
-  for block in blocks do
+  let repeated := Thunk.mk fun _ => mayRepeat fn blocks
+  for block in blocks, i in [:blocks.size] do
     let mut rest := block
     for first in block do
       rest := rest.tail
@@ -885,7 +899,8 @@ private def windows (fn : SinterFunc) (arch : Core.Isle.Arch) (blocks : Array (L
       match sl with
       | .alu .. | .fpSimd .. => pure ()
       | _ => continue
-      let some p := Core.Packed.select? sl rhs | continue
+      let some p := Core.Packed.select? sl rhs (decide (arch = .arm64)) | continue
+      if repeated.get[i]! then continue
       let free := fun (r : VReg) => defs[r.toNat]? == some 1 &&
         vs[r.toNat]? == some .ordinary &&
         match ws[r.toNat]? with | some .keep => true | _ => false

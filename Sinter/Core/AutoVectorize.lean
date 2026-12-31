@@ -106,14 +106,27 @@ private theorem associate (x : Result) (u v : Run) :
   match x with
   | none | some (_, .returned ..) | some (_, .trapped ..) | some (_, .next _) => rfl
 
+/-- Pair recognition cannot see a dependence through a loop parameter.
+Inside a loop allow only counted maps, whose independent iterations are
+already established by the counted schedule. -/
+def loopContext : Analysis Bool where
+  Holds _ _ _ := True
+  post inside _ := inside
+  invariant _ _ := true
+  enter inside _ := inside
+  post_ok _ _ := trivial
+  initial _ _ := trivial
+  inductiveStep _ _ := trivial
+  enter_ok _ _ := trivial
+
 /-- A lifted block is right-associated. Keep the entire continuation
 outside the pack, even when it terminates the current block. -/
-def schedule : RegionPass trivialAnalysis where
-  rule _
-    | .seq a (.seq b rest) => (adjacent? a b).map fun p => .seq (.packed p) rest
-    | .seq a b => (adjacent? a b).map SRegion.packed
-    | .counted l => Sinter.Foundry.ExoSchedule.simd (.counted l)
-    | _ => none
+def schedule : RegionPass loopContext where
+  rule
+    | false, .seq a (.seq b rest) => (adjacent? a b).map fun p => .seq (.packed p) rest
+    | false, .seq a b => (adjacent? a b).map SRegion.packed
+    | _, .counted l => Sinter.Foundry.ExoSchedule.simd (.counted l)
+    | _, _ => none
   sound := by
     intro _ ρ s r r' h _ m n
     split at h
@@ -131,11 +144,11 @@ end Packed
 /-- Strip-mine scalar counted maps by two and pack adjacent arithmetic
 in one bottom-up traversal. The scalar tail executes exactly n % 2 times. -/
 def autoVectorizeRegion (r : SRegion) : SRegion :=
-  Packed.schedule.visit () r
+  Packed.schedule.visit false r
 
 theorem autoVectorize_sound (m : SinterModule) (r : SRegion) (ρ : Cache) (n : Nat)
     (s : ExecState) :
     evalRegion m ρ (autoVectorizeRegion r) n s = evalRegion m ρ r n s := by
-  exact Packed.schedule.visit_sound m r () ρ n s trivial
+  exact Packed.schedule.visit_sound m r false ρ n s trivial
 
 end Sinter.Core
