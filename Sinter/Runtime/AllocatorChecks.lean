@@ -212,8 +212,8 @@ theorem packed_refill_budget :
       .br 5 16 0 63] ∧
     blockOps f 5 = [.call .i64 64 65 procDrainRemoteIdx 16 1 8,
       .sliceLoad .w64 true 66 0 56 65 0, .brCond 66 15 17 1 6 18 0 65] ∧
-    (blockOps f 16).getLast? = some (.br 17 28 3 162) ∧
-    f.getArgs 28 3 = some [146,161,21] := by decide +kernel
+    (blockOps f 16).getLast? = some (.br 17 28 3 163) ∧
+    f.getArgs 28 3 = some [147,162,21] := by decide +kernel
 
 /-- For each of the allocation, ownership and mark words, flushing
     after an inline return clears exactly the old reservations and the
