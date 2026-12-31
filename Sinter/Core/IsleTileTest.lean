@@ -230,6 +230,37 @@ private def emitted (arm : Bool) (slots : List SinterSlot) : Option (List UInt8)
   let body := emit true none #[] sampleValidFunc regs #[] info Encoding.nil
   return (← slots.mapM fun s => (body 0 s).map Encoding.view).flatten
 
+#tooth scaledArithmetic :
+  emitted false [.aluImm .shl64 2 1 3,.alu .add64 3 0 2,.aluImm .add64 4 3 24] =
+    some [0x4c,0x8d,0x64,0xf3,24] ∧
+  emitted true [.aluImm .shl64 2 1 3,.alu .sub64 3 0 2] = some (bytesA [0xcb050c24]) ∧
+  emitted true [.alu .mul64 3 1 2,.alu .add64 4 3 0] = some (bytesA [0x9b0304a2]) ∧
+  emitted true [.alu .mul64 3 1 2,.alu .sub64 4 0 3] = some (bytesA [0x9b0384a2])
+
+private def masked : List SinterSlot :=
+  [.aluImm .and64 2 0 255,.const64 .i64 3 0,.cmp .ne false 4 2 3]
+
+#tooth maskedValue :
+  emitted true masked = some (bytesA [0xf2401c3f] ++ (Arm64.encCset64 2 .ne).view) ∧
+  emitted true [.aluImm .lshr64 2 1 3,.aluImm .and64 3 2 255] = some (bytesA [0xd34328a4]) ∧
+  emitted false [.const64 .i64 2 0xffffffffffffffff,.cmp .slt false 3 0 2] =
+    some ([0x48,0x83,0xfb,0xff] ++ (X64.encSetccInto 14 12).view)
+
+#tooth maskedBranch :
+  let info := selected true (masked ++ [.brCond 4 1 0 0 2 0 0 5])
+  info.atReg 4 = .flags .ne (some 0) ∧
+  (Arm64.bodyWithFrame true none #[] sampleValidFunc regs #[] info Encoding.nil 0
+    (.cmp .ne false 4 2 3)).map Encoding.view = some (bytesA [0xf2401c3f])
+
+#tooth refuseFusion :
+  let shift := SinterSlot.aluImm .shl64 2 1 3
+  let add := SinterSlot.alu .add64 3 0 2
+  let keep := fun ss => match windowOp (selected false ss).xWindows shift with
+    | .keep => true | _ => false
+  keep [shift,add,.ret .i64 2 5] = true ∧
+  keep [shift,.observePt 0 5,add] = true ∧
+  cmpImm .x64 false 0x80000000 = false ∧ cmpImm .arm64 false 4096 = false
+
 #tooth productionSib :
   emitted false (words 0) = some [0x49,0x8d,0x04,0x1b,0x4c,0x8b,0x64,0xf0,24] ∧
   (selected false (words 1)).atReg 3 = .ordinary ∧

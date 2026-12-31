@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.MemCap
 import Sinter.Core.IsleCodec
+import Sinter.Core.IsleFusion
 import Sinter.Cert.CfgX86Cmp
 
 /-! Certified, fixed-register instruction selection. Match complete windows
@@ -414,6 +415,14 @@ theorem tripleStep {s : State} (tf : s.cpu.rflags.tf = false)
       simp [BitVec.toNat_mul,BitVec.toNat_shiftLeft,Nat.shiftLeft_eq]
     simp [eq] <;> rfl
 
+/-- The register-parametric LEA emitter specializes to the instruction
+    stepped above, including the no-displacement ModRM choice. -/
+theorem scaledLeaStep {s : State} (tf : s.cpu.rflags.tf = false)
+    (bs : AtX s ((X64.scaledLea 2 2 2 1 0).view.map UInt8.toBitVec)) :
+    X.Update s ((X64.scaledLea 2 2 2 1 0).view.map UInt8.toBitVec) rdx
+      (s.cpu.gpr.rdx + (s.cpu.gpr.rdx <<< 1)) :=
+  tripleStep tf bs
+
 def divSpecX (s : State) (w : Bool) (t : State) :=
   t.proc = s.proc ∧ t.cpu.rip = s.cpu.rip.add (divX w).length ∧
   (if w then t.cpu.gpr.rcx else t.cpu.gpr.rdx) = divValue w s.cpu.gpr.rax
@@ -460,6 +469,32 @@ def shrA : ArmInst := .DPR (.Add_sub_shifted_reg
   {sf := 1,op := 0,S := 0,shift := 1,Rm := 2,imm6 := 33,Rn := 31,Rd := 2})
 def subA : ArmInst := .DPR (.Add_sub_shifted_reg
   {sf := 1,op := 1,S := 0,shift := 0,Rm := 13,imm6 := 0,Rn := 1,Rd := 2})
+
+theorem shiftedStep {s : ArmState} (bs : AtA s [Arm64.shiftedWord false 13 1 3 3]) :
+    gpr (runA s [Arm64.shiftedWord false 13 1 3 3]) 13#5 =
+      gpr s 1#5 + (gpr s 3#5 <<< 3) := by
+  rw [lastA (i := addA 1 3 3) bs rfl]
+  simp [gpr,addA,exec_inst,state_simp_rules,minimal_theory,bitvec_rules] <;> rfl
+
+def accumulateA (sub : Bool) : ArmInst := .DPR (.Data_processing_three_source
+  {sf := 1,op54 := 0,op31 := 0,Rm := 3,o0 := if sub then 1 else 0,Ra := 1,Rn := 2,Rd := 4})
+
+theorem multiplyDecode (sub : Bool) :
+    decode_raw_inst (Arm64.multiplyWord sub 4 1 2 3).toBitVec = some (accumulateA sub) := by
+  cases sub <;> rfl
+
+theorem multiplyStep {s : ArmState} (bs : AtA s [Arm64.multiplyWord false 4 1 2 3]) :
+    gpr (runA s [Arm64.multiplyWord false 4 1 2 3]) 4#5 =
+      gpr s 1#5 + gpr s 2#5 * gpr s 3#5 := by
+  rw [lastA bs (multiplyDecode false)]
+  simp [gpr,accumulateA,exec_inst,state_simp_rules,minimal_theory,bitvec_rules] <;> rfl
+
+/-- The imported three-source executor decodes MSUB but reports it
+    unimplemented. Its word-level refinement is covered by Fusion.sound. -/
+theorem msub_unimplemented {s : ArmState} (bs : AtA s [Arm64.multiplyWord true 4 1 2 3]) :
+    read_err (runA s [Arm64.multiplyWord true 4 1 2 3]) ≠ .None := by
+  rw [lastA bs (multiplyDecode true)]
+  simp [accumulateA,exec_inst,DPR.exec_data_processing_three_source,state_simp_rules]
 
 def divSpecA (s : ArmState) (w : Bool) (t : ArmState) :=
   read_err t = .None ∧ t.mem = s.mem ∧ read_pc t = read_pc s + (if w then 24 else 16) ∧
