@@ -60,6 +60,11 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     functions = ''.join(f'@[noinline] def helper{i} (n : Nat) := n + {i}\n' for i in range(72))
+    # A many-slot helper must still become native after sustained work.
+    chain = ' + '.join(['n'] + [str(i) for i in range(1, 41)])
+    functions += f'''@[noinline] partial def largeStep (n k : Nat) : Nat :=
+  if k == 0 then n else largeStep ({chain}) (k-1)
+'''
     (path / 'Wide.lean').write_text(functions + '''
 @[noinline] def scalarStep (n : UInt64) := n + 1
 @[noinline] partial def objectStep (n k : Nat) : Nat :=
@@ -75,6 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
   IO.println (objectStep n 1021)
 #eval objectStep 7 0
 #eval objectStep 8 0
+#eval largeStep 0 1023
+#eval largeStep 0 65535
 ''')
     for override in [False, True]:
         opts = dict(env, LEAN_PATH='.')
@@ -82,10 +89,13 @@ with tempfile.TemporaryDirectory() as tmp:
             opts['LEAN_SINTER_META_LIB'] = str(exe.parent.parent / 'lib/lean' / provider)
         run = subprocess.run([exe, '-j1', 'Use.lean'], cwd=tmp, env=opts,
                              check=True, capture_output=True, text=True)
-        assert run.stdout.split() == ['2560', '3577', '7', '8'], run
+        assert run.stdout.split() == ['2560', '3577', '7', '8',
+                                      str(820 * 1023), str(820 * 65535)], run
         assert 'scalarStep native hits=1\n' in run.stderr, run
         counts = re.findall(r'\[sinter-meta\] objectStep native hits=(\d+)', run.stderr)
         assert counts == ['1'] * (3 if override else 2), run
+        counts = re.findall(r'\[sinter-meta\] largeStep native hits=(\d+)', run.stderr)
+        assert counts == ['1'] * (2 if override else 1), run
 
 # Each command starts a fresh interpreter. Imported IR must keep both
 # its call counter and its native target across those boundaries.

@@ -140,6 +140,7 @@ def run(args, wd):
             'interpreter primitive mismatch')
     jit, trace = traced('jit', 'Checks')
     require(stock == jit and 'probe ' in jit and expected == digest('Checks'), 'ABI mismatch')
+    require_native(trace, ['Probe.intOps', 'Probe.fromMagnitude', 'Probe.compareEntries'])
     print('Checks', expected, flush=True)
     for name in ['five', 'size', 'choose', 'narrow', 'mul32', 'first._redArg',
                  'atIndex._redArg', 'pair', 'larger', 'bump', 'viaClosure']:
@@ -176,7 +177,13 @@ def run(args, wd):
     for name in ['accepts', 'models']:
         require(trace.count(f'Circuit.{name} published\n') == 1, trace)
     require_native(trace, ['Circuit.accepts', 'Circuit.models'])
-    require(trace.count('Circuit.models native hits=') == 64, trace)
+    # Once the command itself is native, it reaches models by a linked
+    # call. Count the single interpreter transition for each of the 64
+    # commands, excluding nested helpers and specialized loop bodies.
+    entries = re.findall(
+        r'^\[sinter-meta\] (?:Circuit\.models|Circuit\.[^. ]*___elabRules_Circuit_command'
+        r'#models[^. ]*(?:\._boxed)?) native hits=(\d+)$', trace, re.MULTILINE)
+    require(entries == ['1'] * 64, trace)
     (wd / 'BadCount.lean').write_text('import Checker\n#models offByOne : 12 [(1,0), (0,2)] = 1025\n')
     stock, _ = traced('stock', 'BadCount', success=False)
     jit, _ = traced('jit', 'BadCount', success=False)

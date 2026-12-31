@@ -355,6 +355,32 @@ static lean_object *make_runtime(void) {
     ADD("Nat.decEq", lean_nat_dec_eq);
     ADD("Nat.decLt", lean_nat_dec_lt);
     ADD("Nat.decLe", lean_nat_dec_le);
+    // Standard C externs whose implementations are inline in lean.h.
+    // Keep the exact C names for signature lookup and cache relocation.
+#define INLINE_EXTERN(fn) ADD(#fn, fn)
+    INLINE_EXTERN(lean_int_dec_eq);
+    INLINE_EXTERN(lean_int_dec_le);
+    INLINE_EXTERN(lean_int_dec_lt);
+    INLINE_EXTERN(lean_int_dec_nonneg);
+    INLINE_EXTERN(lean_int_add);
+    INLINE_EXTERN(lean_int_sub);
+    INLINE_EXTERN(lean_int_mul);
+    INLINE_EXTERN(lean_int_neg);
+    INLINE_EXTERN(lean_int_ediv);
+    INLINE_EXTERN(lean_int_emod);
+    INLINE_EXTERN(lean_int_div);
+    INLINE_EXTERN(lean_int_mod);
+    INLINE_EXTERN(lean_nat_to_int);
+    INLINE_EXTERN(lean_int_neg_succ_of_nat);
+    INLINE_EXTERN(lean_nat_abs);
+    INLINE_EXTERN(lean_nat_dec_eq);
+    INLINE_EXTERN(lean_nat_dec_le);
+    INLINE_EXTERN(lean_nat_div);
+    INLINE_EXTERN(lean_nat_mod);
+    INLINE_EXTERN(lean_mk_empty_array_with_capacity);
+    INLINE_EXTERN(lean_string_dec_eq);
+    INLINE_EXTERN(lean_uint64_mix_hash);
+#undef INLINE_EXTERN
 #undef ADD
     lean_mark_persistent(a);
     return a;

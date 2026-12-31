@@ -78,6 +78,22 @@ def checks : IO Unit := do
     for y in cases do
       IO.println (natOps x y)
 
+-- Exercise the same inline C externs used by signed tactic comparisons.
+-- Reuse each input after arithmetic, including both division conventions.
+@[noinline] def intOps (x y : Int) :=
+  (x + y, x - y, x * y, -x, x / y, x % y, x.tdiv y, x.tmod y,
+   x.natAbs, decide (x < y), decide (x ≤ y), decide (x = y))
+
+@[noinline] def fromMagnitude (n d : Nat) :=
+  (Int.ofNat n, Int.negSucc n, n / d, n % d, mixHash n.toUInt64 d.toUInt64)
+
+#eval show IO Unit from do
+  let cases : List Int := [0, 1, -1, 7, -11, 2^31-1, -(2^31), 2^31, -(2^31)-1, 2^130, -(2^130)]
+  for x in cases do
+    for y in cases do
+      IO.println (intOps x y)
+      IO.println (fromMagnitude x.natAbs y.natAbs)
+
 -- Check equality through embedded NULs, then reuse the borrowed values.
 @[noinline] def compareEntries (xs : @& Array String) (x y : @& String) :=
   (xs.size, decide (x = y))

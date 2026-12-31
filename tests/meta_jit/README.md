@@ -30,9 +30,12 @@ across commands and threads for the same imported IR object.
 
 A tactic can visit hundreds of imported helpers only a handful of times
 each. Once the shared cache contains more than 64 declarations, the default
-threshold rises to 1,024 calls for imported helpers with a non-scalar argument
-or no arguments. Helpers with only scalar arguments keep the initial
-threshold. Call counts carry over, and compiled code stays available.
+threshold rises for imported helpers with a non-scalar argument or no
+arguments. It is the square of the IR frame size in variable slots, bounded
+between 1,024 and 65,536 calls. This lets large generated functions run
+longer in the interpreter before paying for native allocation and replay.
+Helpers with only scalar arguments keep the initial threshold. Call counts
+carry over, and compiled code stays available.
 This policy lasts until the cache is retired.
 
 Automatic discovery skips import processing and callbacks with an
@@ -76,7 +79,8 @@ stock-first and JIT-first in fresh processes, including startup, elaboration,
 checking and serialization. The disabled mode provides an untimed control.
 
 Disabling the JIT still runs the fork's interpreter. It dispatches common
-Nat operations, string equality and array size directly to Lean's runtime.
+Nat and Int operations, string equality, array size and indexed reads
+directly to Lean's runtime.
 The ABI probe compares both modes with stock on large naturals and borrowed
 strings containing embedded NULs. The lazy-loading test also switches
 between environments with different definitions of the same constant.
@@ -106,6 +110,9 @@ stock relink produced by `relink.sh lean-control` in a v4.37.1 source tree.
   `Expr` tree in `StateRefT Nat BaseIO` and verifies counts and sums.
 * `Tally.lean` checks the expansion of the imported `tally!` macro against
   31,999,996,000,000. The macro sums the first eight million natural numbers.
+* `Checks.lean` exercises signed comparisons, promotion, both Euclidean and
+  truncating division, and conversion between Nat and Int. It includes
+  divisors of zero and values on both sides of the immediate range.
 * Untimed probes cover every arity, overflow, a 16-word rotating tail
   call, mutual recursion, closures escaping across commands, references,
   randomized CNFs and a deliberately failing diagnostic.
