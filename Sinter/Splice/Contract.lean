@@ -551,15 +551,37 @@ def checkPreconds (ctx : FactCtx) (sliceArgs : List SliceRef) (reqs : List Preco
     decide (req.sliceParamIdx < sliceArgs.length) &&
     hasFact ctx sliceArgs[req.sliceParamIdx]! req.inv
 
-/-- Kill every fact in `ctx` that is NOT provably byte-disjoint from mutated slice `mutRef`. -/
+/-- Invalidate by the bytes read by the fact, not the capacity of its
+    reference. An empty read or write cannot conflict. -/
+def killRange (layout : ArenaLayout) (ctx : FactCtx) (off len : Nat) : FactCtx :=
+  ctx.filter fun (r, inv) =>
+    match r.absOffset? layout with
+    | none => false
+    | some start => decide (inv.footprintBytes = 0 ∨ len = 0) ||
+        disjointIntervals start inv.footprintBytes off len
+
+/-- Exact survival criterion in terms of shared absolute byte indices.
+    This accounts for aliases with different origins and lengths. -/
+theorem mem_killRange {layout : ArenaLayout} {ctx : FactCtx} {off len : Nat}
+    {r : SliceRef} {inv : SliceInvariant} {start : Nat}
+    (resolved : r.absOffset? layout = some start) :
+    (r,inv) ∈ killRange layout ctx off len ↔ (r,inv) ∈ ctx ∧
+      ∀ i, start ≤ i → i < start + inv.footprintBytes → i < off ∨ off + len ≤ i := by
+  simp only [killRange,List.mem_filter,resolved,Bool.or_eq_true,disjointIntervals,decide_eq_true_eq]
+  apply and_congr_right
+  intro _
+  constructor
+  · intro h i lo hi; omega
+  · intro h
+    have a := h start
+    have b := h off
+    omega
+
+/-- An unresolved mutation has no proven frame. -/
 def killOverlapping (layout : ArenaLayout) (ctx : FactCtx) (mutRef : SliceRef) : FactCtx :=
   match mutRef.absOffset? layout with
   | none => []
-  | some mutOff =>
-    ctx.filter fun (r, _) =>
-      match r.absOffset? layout with
-      | none => false
-      | some rOff => disjointIntervals rOff r.byteLen mutOff mutRef.byteLen
+  | some mutOff => killRange layout ctx mutOff mutRef.byteLen
 
 /-- Intersect two branch `FactCtx`s at a control-flow join (`ite`). -/
 def intersect (ctxA ctxB : FactCtx) : FactCtx :=
@@ -596,6 +618,16 @@ theorem checkPreconds_sound {layout : ArenaLayout} {ctx : FactCtx}
   obtain ⟨absOff, habs, hfp, hden⟩ := hasFact_sound hctx hhas
   exact ⟨hlt, absOff, habs, hfp, hden⟩
 
+theorem killRange_sound {layout : ArenaLayout} {ctx : FactCtx}
+    {off len : Nat} {b1 b2 : ByteArray} (hsz : b2.size = b1.size)
+    (hframe : ∀ i, (i < off ∨ off + len ≤ i) → b2.get! i = b1.get! i)
+    (hctx : holds layout ctx b1) : holds layout (killRange layout ctx off len) b2 := by
+  intro r inv mem
+  obtain ⟨start,get,fit,den⟩ := hctx r inv (List.mem_filter.mp mem).1
+  have outside := ((mem_killRange get).mp mem).2
+  exact ⟨start,get,fit,SliceInvariant.denote_frame_outside hsz
+    (fun i lo hi => hframe i (outside i lo hi)) den⟩
+
 /-- **Mutation Invalidation Soundness:**
     Whenever `arenaBytes'` mutates only bytes inside `[mutOff, mutOff + mutRef.byteLen)`,
     `killOverlapping` preserves `FactCtx.holds` on `arenaBytes'`! -/
@@ -606,21 +638,8 @@ theorem killOverlapping_sound {layout : ArenaLayout} {ctx : FactCtx}
     (hframe : ∀ idx, (idx < mutOff ∨ mutOff + mutRef.byteLen ≤ idx) → b2.get! idx = b1.get! idx)
     (hctx : holds layout ctx b1) :
     holds layout (killOverlapping layout ctx mutRef) b2 := by
-  unfold killOverlapping
-  rw [hmut]
-  intro ref inv hmem
-  obtain ⟨hmemOrig, hkeep⟩ := List.mem_filter.mp hmem
-  obtain ⟨rOff, hrOff, hfp, hden1⟩ := hctx ref inv hmemOrig
-  dsimp only at hkeep
-  rw [hrOff] at hkeep
-  unfold disjointIntervals at hkeep
-  simp only [decide_eq_true_eq] at hkeep
-  refine ⟨rOff, hrOff, hfp, SliceInvariant.denote_frame_outside hsz ?_ hden1⟩
-  intro idx hlo hhi
-  apply hframe
-  rcases hkeep with hleft | hright
-  · left; omega
-  · right; omega
+  rw [killOverlapping,hmut]
+  exact killRange_sound hsz hframe hctx
 
 theorem intersect_sound_left {layout : ArenaLayout} {ctxA ctxB : FactCtx} {b : ByteArray}
     (hA : holds layout ctxA b) :

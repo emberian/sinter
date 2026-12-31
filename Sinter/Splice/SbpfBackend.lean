@@ -1626,6 +1626,66 @@ private def emitAllSlicePtrs : List (Reg × Nat) → List Reg → List Insn
 private def slotLenOf (is : List Insn) : Nat :=
   (insnsToSlots is).length
 
+/-- Transfer facts across the concrete store used by the pure interpreter. -/
+theorem FactCtx.store_sound {layout : ArenaLayout} {ctx : FactCtx} {b : ByteArray}
+    (valid : FactCtx.holds layout ctx b) (off : Nat) (w : MemWidth) (value : UInt64) :
+    FactCtx.holds layout (FactCtx.killRange layout ctx off w.bytes.toNat)
+      (writeBytesLE b off w value) :=
+  FactCtx.killRange_sound (writeBytesLE_size ..)
+    (fun _ => writeBytesLE_get!_outside b off w value) valid
+
+/-- Only the declared writable prefix of each mutable argument is exposed
+    to the region, even if its caller supplies a larger reference. -/
+def FactCtx.killMutable (layout : ArenaLayout) (ctx : FactCtx)
+    (sp : SbpfSplice) (offs : List Nat) : FactCtx :=
+  (List.range sp.sliceParams.length).foldl (init := ctx) fun acc k =>
+    let p := sp.sliceParams[k]!
+    if p.mode.isMutable then FactCtx.killRange layout acc offs[k]! p.byteLen else acc
+
+/-- Apply the same frame as the instruction auditor to all mutable
+    parameters simultaneously, including in-place aliases. -/
+theorem FactCtx.killMutable_sound {layout : ArenaLayout} {ctx : FactCtx}
+    {sp : SbpfSplice} {offs : List Nat} {b b' : ByteArray} (valid : FactCtx.holds layout ctx b)
+    (size : b'.size = b.size)
+    (frame : ∀ i, OutsideMutSlices sp offs i → b'.get! i = b.get! i) :
+    FactCtx.holds layout (FactCtx.killMutable layout ctx sp offs) b' := by
+  intro ref inv mem
+  let step := fun (acc : FactCtx) (k : Nat) =>
+    let p := sp.sliceParams[k]!
+    if p.mode.isMutable then FactCtx.killRange layout acc offs[k]! p.byteLen else acc
+  have kept (ks : List Nat) (base : FactCtx) (h : (ref,inv) ∈ ks.foldl step base) :
+      (ref,inv) ∈ base ∧ ∀ k ∈ ks, (ref,inv) ∈ step base k := by
+    induction ks generalizing base with
+    | nil => exact ⟨h,by simp⟩
+    | cons k ks ih =>
+      obtain ⟨here,tail⟩ := ih (step base k) h
+      have sub : step base k ⊆ base := by
+        unfold step
+        dsimp only
+        split
+        · exact fun _ h => (List.mem_filter.mp h).1
+        · exact List.Subset.refl _
+      refine ⟨sub here,?_⟩
+      intro j hj
+      rcases List.mem_cons.mp hj with rfl | hj
+      · exact here
+      have later := tail j hj
+      simp only [step,FactCtx.killRange] at later ⊢
+      by_cases changeIt : sp.sliceParams[j]!.mode.isMutable = true
+      · simp only [changeIt,↓reduceIte,List.mem_filter] at later ⊢
+        exact ⟨sub later.1,later.2⟩
+      · simp only [changeIt] at later ⊢
+        exact sub later
+  obtain ⟨orig,all⟩ := kept (List.range sp.sliceParams.length) ctx mem
+  obtain ⟨start,get,fit,den⟩ := valid ref inv orig
+  refine ⟨start,get,fit,SliceInvariant.denote_frame_outside size ?_ den⟩
+  intro i lo hi
+  apply frame
+  intro k hk ho mutable
+  have present := all k (List.mem_range.mpr hk)
+  simp only [step,getElem!_pos sp.sliceParams k hk,getElem!_pos offs k ho,mutable,↓reduceIte] at present
+  exact ((FactCtx.mem_killRange get).mp present).2 i lo hi
+
 /-- Compile & weave one `ContractStm` into position-independent `sBPFv3` instructions,
     threading `FactCtx` and rolling up exact `ResourceBound`. -/
 def compileStmSbpf (prog : ContractProg) (alloc : ContractVarAlloc)
@@ -1678,7 +1738,7 @@ def compileStmSbpf (prog : ContractProg) (alloc : ContractVarAlloc)
     unless subOff + w.bytes.toNat ≤ ref.byteLen && base + subOff < 32768 do
       throw (.sliceBoundsViolation "storeSlice offset out of bounds")
     let ins := emitLoadVar alloc 1 src ++ [.stx w 9 1 (Int16.ofNat (base + subOff))]
-    let ctx' := FactCtx.killOverlapping prog.layout ctx ref
+    let ctx' := FactCtx.killRange prog.layout ctx (base + subOff) w.bytes.toNat
     return (ins, ctx', { cuBound := ins.length, stackBytes := baseStack })
   | .must errCode cond lhs rhs =>
     checkV lhs
@@ -1718,7 +1778,7 @@ def compileStmSbpf (prog : ContractProg) (alloc : ContractVarAlloc)
        .alu64Reg .add 1 2,
        .alu64Imm .mod 1 (Int32.ofNat BB_PRIME),
        .stx .b4 9 1 (Int16.ofNat (dOff + 4 * i))]
-    let ctxKilled := FactCtx.killOverlapping prog.layout ctx dstRef
+    let ctxKilled := FactCtx.killRange prog.layout ctx dOff 20
     let ctx' := (dstRef, .canonicalBbLimbs 5) :: ctxKilled
     return (ins, ctx', { cuBound := ins.length, stackBytes := baseStack })
   | .ite cond lhs rhs thenBr elseBr =>
@@ -1763,10 +1823,7 @@ def compileStmSbpf (prog : ContractProg) (alloc : ContractVarAlloc)
     let bodyInsns := sp.emitBody binding
     let marshalOut := (valOuts.zip binding.outRegs).flatMap fun (v, r) => emitStoreVar alloc v r
     let woven := marshalIn ++ setupPtrs ++ bodyInsns ++ marshalOut
-    let ctxKilled := (List.range sp.sliceParams.length).foldl (init := ctx) fun acc k =>
-      if (sp.sliceParams[k]!).mode.isMutable then
-        FactCtx.killOverlapping prog.layout acc sliceArgs[k]!
-      else acc
+    let ctxKilled := FactCtx.killMutable prog.layout ctx sp offs
     let ctxPost := sp.postconds.foldl (init := ctxKilled) fun acc post =>
       let r := sliceArgs[post.sliceParamIdx]!
       if FactCtx.hasFact acc r post.inv then acc else (r, post.inv) :: acc
