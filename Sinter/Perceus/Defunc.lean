@@ -43,11 +43,13 @@ private structure Flow where
 
 private abbrev Scan := StateT Flow Option
 
-private def link (a b : Node) : Scan Unit := do
-  let p := (← get).parents
-  let x := root p a
-  let y := root p b
-  if x != y then modify fun s => {s with parents := p.insert x y}
+-- Compute both roots inside the update. Holding the previous forest in
+-- the update closure forces a copy of the hash table on every union.
+private def link (a b : Node) : Scan Unit :=
+  modify fun s =>
+    let x := root s.parents a
+    let y := root s.parents b
+    if x == y then s else {s with parents := s.parents.insert x y}
 
 private def ordinary (x : Node) : Scan Unit :=
   modify fun s => {s with ordinary := x :: s.ordinary}

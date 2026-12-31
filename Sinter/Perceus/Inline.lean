@@ -1275,12 +1275,57 @@ theorem sweep_signature (todo : List (Nat × Plan)) (ds : Table) (g : Nat) :
       · unfold change changeFrom; split <;> rfl
       · rfl
 
+/-- Look for short projection adapters on a loop back edge. A lifted
+    continuation may first permute the arguments, then pass the boxes
+    to a second procedure that opens them. Exposing both calls lets the
+    ordinary projection and dead-binding rules remove the round trip. -/
+private def relay : AnfExp → Option (Nat × List AnfAtom)
+  | .tailCall f args => some (f,args)
+  | .letVal x (.directCall f args) (.ret (.var y)) _ =>
+    if x == y then some (f,args) else none
+  | _ => none
+
+mutual
+-- Before slot closure the layout may still live on the signature.
+-- Consult it only for a unary box at a call, without rebuilding the tree.
+private def boxedExits (l : FieldLayout) : AnfExp → List Nat
+  | .letVal x (.ctorBox _ [_]) b rep =>
+    match relay b with
+    | some (f,args) =>
+      let slot := if rep == .scannedPtr 0 then l.rep x else rep
+      if slot == .scannedPtr 1 && args.contains (.var x) then [f] else []
+    | none => boxedExits l b
+  | .letVal _ _ b _ => boxedExits l b
+  | .ifScalar _ a b | .jp _ _ a b => boxedExits l a ++ boxedExits l b
+  | .cases _ as fb => boxedArms l as ++ (match fb with | some e => boxedExits l e | none => [])
+  | _ => []
+private def boxedArms (l : FieldLayout) : List AnfAlt → List Nat
+  | [] => []
+  | .mk _ _ _ e :: es => boxedExits l e ++ boxedArms l es
+end
+
+/-- Only expand toward the original loop, never through its header.
+    Both steps use the checked copier and its absolute body limit.
+    Leave recursive edges in the general small-function schedule alone. -/
+def adapterPlan (ds : Table) : List (Nat × Plan) :=
+  let table := ds.toArray
+  ds.zipIdx.flatMap fun (d,i) => Id.run do
+    let [f] := boxedExits d.signature d.body | return []
+    let some first := table[f]? | return []
+    let g := ((relay first.body).map Prod.fst).getD f
+    let some target := table[g]? | return []
+    if i == f || i == g || !(target.body matches .letVal _ (.projField ..) ..) ||
+        size target.body > 12 || edges target.body != [i] then return []
+    let step (j : Nat) : Nat × Plan :=
+      (i, {cost := fun _ k => if k == j then 20 else 0, hot := true, growth := 24})
+    return if f == g then [step g] else [step f, step g]
+
 end Sinter.Perceus.Inline
 
 namespace Sinter.Perceus
 
 def inlineSmallFuncs (m : AnfModule) : AnfModule :=
-  {m with funcs := Inline.sweep m.funcs (Inline.schedule m.funcs)}
+  {m with funcs := Inline.sweep m.funcs (Inline.schedule m.funcs ++ Inline.adapterPlan m.funcs)}
 
 theorem inlineSmallFuncs_sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔

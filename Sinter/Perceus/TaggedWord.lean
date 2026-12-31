@@ -86,6 +86,28 @@ theorem pow2_div_mod (x d : UInt64) (k : Nat) (h : pow2Shift? d = some k) :
       exact (Nat.and_two_pow_sub_one_eq_mod _ _).symm
   · contradiction
 
+/-- The tagged multiply-remainder fast path may discard the high word
+    even when the product overflows. Its exact residue fits a small Nat. -/
+theorem pow2_product_mod (x y d : UInt64) (k : Nat) (h : pow2Shift? d = some k)
+    (small : k ≤ 62) :
+    let r := (x * y) &&& (2^k - 1 : Nat).toUInt64
+    r.toNat = x.toNat * y.toNat % d.toNat ∧ r.toNat < 2^62 ∧
+    (tagScalar r).toNat = 2 * (x.toNat * y.toNat % d.toNat) + 1 := by
+  have eq : d.toNat = 2^k := by
+    simp only [pow2Shift?] at h
+    split at h
+    · rename_i ok
+      cases h
+      exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).2
+    · contradiction
+  have upper := Nat.pow_le_pow_right (by decide : 0 < 2) small
+  have fits := Nat.mod_lt (x.toNat * y.toNat) (Nat.two_pow_pos k)
+  dsimp only
+  rw [tagged_nat, UInt64.toNat_and, UInt64.toNat_mul, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+    Nat.mod_eq_of_lt (show 2^k - 1 < 2^64 by omega), Nat.and_two_pow_sub_one_eq_mod,
+    Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 (show k ≤ 64 by omega)), eq]
+  omega
+
 /-- #tooth. A carry through the tag, saturation, and the highest legal
     shift exercise the boundary cases. Reject zero and a near power. -/
 theorem tooth_tagged_boundaries :

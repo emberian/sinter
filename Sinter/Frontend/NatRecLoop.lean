@@ -106,4 +106,35 @@ theorem descending_loop :
     ← SinterFunc.slotReader_eq, ← SinterFunc.indexedReader_eq]
   decide +kernel
 
+/-- The base alone captures the first argument. The two calls in the
+    successor arm supply different state, under a non-tail addition. -/
+private def branchingEnv : KEnv :=
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let state := KExpr.forallE .anonymous nat nat
+  let add := fun a b => KExpr.mkApps (.const (.mkStr2 "Nat" "add") []) [a,b]
+  let next := add (.bvar 0) (.lit (.natVal 1))
+  let branch := add (.app (.bvar 1) (.bvar 0)) (.app (.bvar 1) next)
+  let step := KExpr.lam .anonymous nat (.lam .anonymous state (.lam .anonymous nat branch))
+  let zero := KExpr.lam .anonymous nat (add (.bvar 2) (.bvar 0))
+  let body := KExpr.mkApps (.const (.mkStr2 "Nat" "rec") [.succ .zero])
+    [.lam .anonymous nat state,zero,step,.bvar 0,.lit (.natVal 3)]
+  { decls := [.defn entry [] (.forallE .anonymous nat state)
+      (.lam .anonymous nat (.lam .anonymous nat body)) none] }
+
+/-- #tooth Inspect erasure before inlining can obscure the calling
+    convention. Both calls must target the same three-parameter worker.
+    Reusing the first result or losing the capture changes 36. -/
+private def branchingCheck : Bool := Id.run do
+  let .ok (m,_,_) := eraseEntriesWith branchingEnv [("entry",entry)] 64 false false {} []
+    | return false
+  let [_,worker] := m.funcs | return false
+  let run := fun n expected =>
+    evalPureModule 32 m [.scalar 5,.scalar n] == some (.scalar expected)
+  return worker.params.length == 3 && (Inline.edges worker.body).count 1 == 2 &&
+    run 0 8 && run 2 36
+
+set_option maxHeartbeats 2000000 in
+set_option maxRecDepth 65536 in
+theorem direct_predecessor : branchingCheck = true := by decide +kernel
+
 end Sinter.Frontend.NatRecLoop

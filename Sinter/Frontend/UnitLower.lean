@@ -186,6 +186,7 @@ def step (old : Store) (keep : String → Bool) (next : Store) (a : CallTable)
 mutual
 private def mayIntern : AnfExp → Bool
   | .letVal _ (.runtimeCall (.natLiteral _) _) _ _ => true
+  | .letVal _ (.runtimeCall (.literal (_::_)) []) _ _ => true
   | .letVal _ (.ctorBox _ xs) b _ | .letVal _ (.mkArray xs) b _ =>
     (!xs.isEmpty && xs.all (fun | .scalar _ => true | _ => false)) || mayIntern b
   | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => mayIntern b

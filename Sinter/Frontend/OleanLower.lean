@@ -199,6 +199,32 @@ theorem tooth_history :
     stripHistory 1 1 (.proj pprod 0 (.proj pprod 1 (.bvar 1))) = none := by
   decide +kernel
 
+/-- Applying the matcher result to the history before either branch is
+    selected agrees with applying the selected branch to that history. -/
+theorem cases_apply {β : Nat → Type} {α : Type} (zero : α → β 0)
+    (succ : (k : Nat) → α → β (k+1)) (n : Nat) (a : α) :
+    Nat.casesOn (motive := fun k => α → β k) n zero succ a =
+      Nat.casesOn (motive := β) n (zero a) (fun i => succ i a) := by
+  cases n <;> rfl
+
+/-- #tooth A successor arm binds another predecessor before receiving
+    the pair. Keep that binder distinct and reject an older result even
+    when only one of the arms inspects the history. -/
+theorem tooth_match_history :
+    let nat := KExpr.const (.mkSimple "Nat") []
+    let below := KExpr.const (.mkStr2 "Nat" "below") []
+    let mot := KExpr.lam .anonymous nat (.forallE .anonymous below nat)
+    let cases := KExpr.const (.mkStr2 "Nat" "casesOn") []
+    let zero := KExpr.lit (.natVal 0)
+    let test := fun v => stripHistory 1 0 (exposeHistory 0 8 (.lam .anonymous nat
+      (KExpr.mkApps cases [mot,.bvar 0,.lam .anonymous below zero,
+        .lam .anonymous nat (.lam .anonymous below (.app v (.bvar 1))),.bvar 1])))
+    test (.proj pprod 0 (.bvar 0)) = some (.lam .anonymous nat
+      (KExpr.mkApps cases [.lam .anonymous nat nat,.bvar 0,zero,
+        .lam .anonymous nat (.app (.bvar 2) (.bvar 0))])) ∧
+    test (.proj pprod 0 (.proj pprod 1 (.bvar 0))) = none ∧
+    test (.bvar 0) = none := by decide +kernel
+
 /-- #tooth. Only the matching, standard dictionary can be eliminated. -/
 theorem tooth_literal_dictionary :
     let mk := fun (inst : String) (n : Nat) =>

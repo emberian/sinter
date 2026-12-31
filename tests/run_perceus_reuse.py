@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the linked lowerer on Linux x86-64 after building sinterc."""
 import ctypes as C
+from itertools import product
 from pathlib import Path
 import subprocess
 
@@ -119,7 +120,8 @@ def buffer(capacity, *values):
     return p
 
 
-for mode in ["unique", "outer", "inner", "duplicate", "growth", "immutable"]:
+for name, mode in product(["pushRow", "pushRowDefault"],
+                          ["unique", "outer", "inner", "duplicate", "growth", "immutable"]):
     arena()
     row = buffer(1 if mode == "growth" else 4, 9)
     other = row if mode == "duplicate" else 1
@@ -134,7 +136,7 @@ for mode in ["unique", "outer", "inner", "duplicate", "growth", "immutable"]:
             call("mach_promote_shared_rc0", p)
             assert heap[p//8] == hdr(0, 0xfffd, 0)
     before = heap[3]
-    result = call("pushRow", table, 3)
+    result = call(name, table, 3)
     updated = heap[result//8+4]
     assert (result != table) == (mode in ("outer", "immutable")), mode
     assert (updated == row) == (mode == "unique"), mode
@@ -147,6 +149,48 @@ for mode in ["unique", "outer", "inner", "duplicate", "growth", "immutable"]:
     if mode not in ("unique", "growth"):
         assert heap[row//8+1] == 1 and heap[row//8+3] == 9
 print("PASS nested push, unique, snapshots, duplicated row, growth and immutable parent")
+
+for size, index in [(0, 0), (1, 1), (1, 1 << 61)]:
+    arena()
+    table = buffer(1, *([17] * size))
+    call("mach_dup_val", table)
+    old = heap[table//8:table//8+4]
+    pair = call("readDefault", table, 2*index+1)
+    assert heap[pair//8+1:pair//8+3] == [47, table]
+    assert heap[table//8:table//8+4] == old
+print("PASS default result, unchanged out-of-bounds shared array")
+
+arena()
+p = call("blankBytes")
+start = p
+for c in "aZ_7x":
+    p = call("pushCodepoint", p, 2*ord(c)+1)
+assert p == start
+call("mach_dup_val", p)
+q = call("pushCodepoint", p, 2*ord("b")+1)
+assert q != p and heap[p//8+1] == 5
+for c in "é水🎵":
+    q = call("pushCodepoint", q, 2*ord(c)+1)
+bs = "aZ_7xbé水🎵".encode()
+assert heap[q//8+1] == len(bs) and C.string_at(C.addressof(heap)+q+24, len(bs)) == bs
+print("PASS ASCII capacity, shared string and UTF-8 growth")
+
+arena()
+for x, y in [(0, 0), (2**62-1, 2**62-1), (2**49+23, 2**45+71)]:
+    assert call("lowProduct", 2*x+1, 2*y+1) == 2*((x*y) % 2**62)+1
+assert call("largeProduct") == 103
+print("PASS low product bits across overflow and boxed fallback")
+
+for size in (4096, 1 << 20):
+    arena(size)
+    for x in [1, 17, 2**63-1, call("boxedNat")]:
+        call("mach_dup_val", x)
+        before = heap[3]
+        assert call("zeroOffsets", x) == x and heap[3] == before
+        assert call("fromZero", x) == 1
+        if not x & 1:
+            assert heap[x//8] & 0xffffffff == (1 if size == 4096 else 0)
+print("PASS zero offsets transfer tagged and boxed naturals, asymmetric subtraction")
 
 for mode in ["distinct", "equal", "alias"]:
     arena()

@@ -88,4 +88,105 @@ theorem tooth_packed_alias :
   constructor <;> unfold runBytes <;> dsimp only <;>
     rw [eval_ready _ _ (by decide +kernel)] <;> decide +kernel
 
+/-- All eight lanes participate in a successful word comparison,
+    including high bytes, embedded zeroes and UTF-8 continuation bytes. -/
+theorem equal_word_iff (x y : UInt64) :
+    evalCmp .eq false x y = 1 ↔
+    ∀ i : Fin 8, (x.toBitVec >>> (8*i.val)).setWidth 8 =
+      (y.toBitVec >>> (8*i.val)).setWidth 8 := by
+  simp only [evalCmp, Bool.false_eq_true, ite_false]
+  constructor
+  · intro h
+    have : x = y := by simpa using h
+    subst y
+    exact fun _ => rfl
+  · intro h
+    have same : x = y := by
+      apply UInt64.toBitVec_inj.mp
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have lane := congrArg (fun w : BitVec 8 => w.getLsbD (i % 8)) (h ⟨i/8,by omega⟩)
+      simpa only [BitVec.getLsbD_setWidth, decide_eq_true (show i % 8 < 8 by omega),
+        Bool.true_and, BitVec.getLsbD_ushiftRight, show 8*(i/8) + i%8 = i by omega,
+        show i%8 + 8*(i/8) = i by omega] using lane
+    simp [same]
+
+open Sinter.Ir.Slab in
+private def compareBytes (x y : String) : Option UInt64 := do
+  let a := (mkFreshHeapArenas 256 64)[0]!
+  let buf := fun (s : String) (pad : UInt8) =>
+    let bs := s.toUTF8
+    let hdr := baWriteU64LE (Array.replicate 24 0 |> ByteArray.mk) 8 bs.size.toUInt64
+    hdr ++ bs ++ ByteArray.mk (Array.replicate (40-bs.size) pad)
+  let bytes := a.bytes.extract 0 128 ++ buf x 0x55 ++ buf y 0xaa
+  let m : SinterModule := {funcs := #[runtimeFuncs[ByteOp.equal.idx.toNat]!], entryFunc := 0}
+  let .returned result .. ← evalIndexed 256 m [128,192] #[{a with bytes}] | none
+  return result
+
+/-- #tooth Exercise the linked procedure with unequal padding, both sides
+    of a word boundary, an early mismatch and a mismatch after a full word. -/
+theorem packed_equality :
+    compareBytes "" "" = some 1 ∧ compareBytes "abc" "abcd" = some 0 ∧
+    compareBytes "1234567" "1234567" = some 1 ∧
+    compareBytes "12345678" "12345679" = some 0 ∧
+    compareBytes "1234567λ" "1234567λ" = some 1 ∧
+    compareBytes "1234567λ" "1234567μ" = some 0 ∧
+    compareBytes "X2345678abcdefgh" "12345678abcdefgh" = some 0 ∧
+    compareBytes "12345678abcdefgh" "12345678abcdefgh" = some 1 := by
+  refine ⟨?_,?_,?_,?_,?_,?_,?_,?_⟩ <;> decide +kernel
+
+/-- The entire header, length, capacity and raw payload must fit in a
+    single reserved row. The last storage word is rounded up. -/
+theorem packed_row_bounds (i n : Nat) (hi : i < 113) (hn : n ≤ 48) :
+    staticOffset i + 24 + 8 * ((n+7)/8) ≤ staticOffset (i+1) ∧
+    staticOffset (i+1) ≤ 24576 := by
+  have h := staticOffset_bounds i hi
+  omega
+
+/-- #tooth Two strings with identical zero-padded words but different
+    lengths require distinct rows. A repeated literal gets the first
+    address, and a closed parent may publish both children. -/
+theorem packed_rows :
+    let lit := fun bs => AnfRhs.runtimeCall (.literal bs) []
+    let d : AnfFunDecl := {
+      name := "literals", params := []
+      body := .letVal 0 (lit [97]) <| .letVal 1 (lit [97,0]) <| .letVal 2 (lit [97]) <|
+        .letVal 3 (.ctorBox 0 [.var 2,.var 1]) (.ret (.var 3)) }
+    let rows := fun enabled => (LowerM.lowerWithConstants enabled [] (ByteOp.prepare.toNat+1) d).2
+    let hdr := packObjHdr 0 byteArrayTag 0
+    rows true = [([packObjHdr 0 0 2,16384,16456],16528),
+      ([hdr,2,2,97],16456),([hdr,1,1,97],16384)] ∧ rows false = [] := by
+  decide +kernel
+
+private def loadLiteral (bs : List UInt8) (heap : Array ArenaView) (mutate := false) :
+    Option (UInt64 × Array ArenaView) := do
+  let ret := if mutate then AnfExp.letVal 1
+      (.runtimeCall (.bytes .set) [.var 0,.scalar 0,.scalar 0x2a]) (.ret (.var 1))
+    else .ret (.var 0)
+  let d : AnfFunDecl := {
+    name := "literal", params := []
+    body := .letVal 0 (.runtimeCall (.literal bs) []) ret }
+  let m := lowerAnfToSinterModule ⟨[d],0⟩ runtimeFuncs
+  let .returned p a _ ← evalIndexed 4096 m [] heap | none
+  return (p,a)
+
+/-- Replay a full row across images, including mutation of an unaliased
+    reference to a constant. A conflicting row, a compact arena, and a
+    49-byte input must each fall back to dynamic allocation. -/
+private def replayLiterals : Option Bool := do
+  let input := "abcdefgh12345678abcdefgh12345678abcdefgh12345678".toUTF8.toList
+  let (p,a) ← loadLiteral input (mkFreshHeapArenas 131072 512)
+  let (q,b) ← loadLiteral input a
+  let (r,c) ← loadLiteral input b true
+  let (s,d) ← loadLiteral [0xff] c
+  let (t,e) ← loadLiteral [0xff] (mkFreshHeapArenas 4096 512)
+  let (u,f) ← loadLiteral (input ++ [1]) (mkFreshHeapArenas 131072 512)
+  let data := fun (h : Array ArenaView) (v : UInt64) (i : Nat) =>
+    h[0]!.bytes[v.toNat+24+i]!
+  return p == 16384 && q == p && r != p && s != p && t < 4096 && u != p &&
+    data d p 0 == 97 && data d p 47 == 56 && data d r 0 == 42 &&
+    data d s 0 == 255 && data e t 0 == 255 && data f u 48 == 1
+
+#guard replayLiterals == some true
+
 end Sinter.Runtime

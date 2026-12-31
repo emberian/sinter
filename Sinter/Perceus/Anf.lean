@@ -2508,6 +2508,15 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
     let body ← scheduleReads ds k
     let normal := AnfExp.letVal v rhs body rep
     match rhs with
+    | .atom (.scalar 0) =>
+      -- Preserve the input's ownership on a zero offset. In particular,
+      -- adding zero to a boxed natural needs no temporary arithmetic owner.
+      if let .letVal x (.runtimeCall (.numeric op) [a,b]) rest t := body then
+        if (op == .add || op == .sub) && b == .var v then
+          return .letVal v rhs (.letVal x (.atom a) rest t) rep
+        if op == .add && a == .var v then
+          return .letVal v rhs (.letVal x (.atom b) rest t) rep
+      return normal
     | .projField p i =>
       if p != v then
         if let some (x,j,t,rest) := pullSibling p body then
@@ -3721,6 +3730,7 @@ private inductive ClosedKind where
   | ctor
   | magnitude
   | array (size : VReg)
+  | bytes (size : VReg) (length : UInt64)
 
 /-- Publish the header last. Do not overwrite an occupied row, including
     a row left by a different image in the same arena. A compact heap
@@ -3744,6 +3754,11 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
       if xs.length > 6 then return none
       let size := xs.length.toUInt64
       pure (packObjHdr 0 arrayObjTag 0, size :: size :: words, n :: n :: regs)
+    | .bytes n len => do
+      -- A row has room for two length words and six raw words. Keep
+      -- the exact byte count in both the comparison key and the header.
+      if xs.length > 6 then return none
+      pure (packObjHdr 0 byteArrayTag 0, len :: len :: words, n :: n :: regs)
   let key := hdr :: payload
   let address ← match pool.table.lookup key with
     | some p => pure p
@@ -3790,6 +3805,7 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
   let fresh ← match kind with
     | .magnitude => emitCallSlot NumLayout.alloc [regs[0]!]
     | .array n => emitCallSlot ArrayLayout.alloc [n]
+    | .bytes n _ => emitCallSlot ByteOp.reserve.idx [n]
     | .ctor => do emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord xs.length raw)]
   storeFields fresh fields
   jump done [fresh]
@@ -4153,6 +4169,16 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
   | .literal bs, [] =>
     if (← get).baseFuncs <= ByteOp.prepare.toNat then return ← emitCallSlot noReg []
     let n ← emitConst bs.length.toUInt64
+    -- Nonempty byte literals and their enclosing constructor trees can
+    -- share the same immutable rows. Leave empty builders unique.
+    let packed := fun (rest : List UInt8) =>
+      (rest.take 8).foldr (fun b (w : UInt64) => b.toUInt64 ||| (w <<< 8)) 0
+    let offsets := List.range ((bs.length + 7) / 8)
+    if !bs.isEmpty && bs.length ≤ 48 && (← get).closed.enabled then
+      let words := offsets.map fun i => packed (bs.drop (8*i))
+      let regs ← words.mapM emitConst
+      if let some p ← emitClosed? byteArrayTag words.length (words.map AnfAtom.scalar)
+          regs (.bytes n bs.length.toUInt64) then return p
     -- Header, length and capacity already occupy three words of a
     -- four-word slab. Use its last word for the first bytes of an
     -- empty builder, avoiding a grow and a release on the first push.
@@ -4160,10 +4186,8 @@ private def emitRuntimeCall (op : RuntimeOp) (args : List AnfAtom) (rawResult :=
     let p ← emitCallSlot ByteOp.reserve.idx [cap]
     -- Allocations round the backing store to whole words. Only the last
     -- store can touch padding, never another allocation.
-    let _ ← (List.range ((bs.length + 7) / 8)).foldlM (init := bs) fun rest i => do
-      let chunk := rest.take 8
-      let w := chunk.foldr (fun b w => b.toUInt64 ||| (w <<< 8)) 0
-      emitHeapStore p (← emitConst w) (ArrayLayout.dataOff + (8*i).toUInt32)
+    let _ ← offsets.foldlM (init := bs) fun rest i => do
+      emitHeapStore p (← emitConst (packed rest)) (ArrayLayout.dataOff + (8*i).toUInt32)
       pure (rest.drop 8)
     emitHeapStore p n ArrayLayout.sizeOff
     return p

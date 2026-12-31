@@ -361,4 +361,34 @@ theorem aggregate_growth :
     Inline.size (pair 250).body = 255 ∧ (expand 250).isNone = true ∧
       (expand 2).any (fun a => (Inline.edges a.exp).isEmpty) = true := by decide +kernel
 
+/-- A loop passes a word through a boxed continuation and a forwarding
+    adapter. The resulting self edge must still pass all 64 bits. -/
+private def viaBox (callee : Nat) : AnfModule :=
+  let loop : AnfFunDecl := {
+    name := "loop", params := [(0,.owned),(1,.owned)]
+    signature := (FieldLayout.words [0] true).bind 2 (.scannedPtr 1)
+    body := .ifScalar (.var 1)
+      (.letVal 2 (.ctorBox 0 [.var 0])
+        (.letVal 3 (.directCall 1 [.var 2]) (.ret (.var 3)) (.rawWord 64)))
+      (.ret (.var 0)) }
+  let pass : AnfFunDecl := {
+    name := "pass", params := [(0,.owned)], signature := .words [] true
+    body := .letVal 1 (.directCall 2 [.var 0]) (.ret (.var 1)) (.rawWord 64) }
+  let step : AnfFunDecl := {
+    name := "step", params := [(0,.owned)], signature := .words [] true
+    body := .letVal 1 (.projField 0 0)
+      (.tailCall callee [.var 1,.scalar 0]) (.rawWord 64) }
+  ⟨[loop,pass,step],0⟩
+
+set_option maxRecDepth 16384 in
+theorem boxed_back_edge :
+    let m := viaBox 0
+    let out := inlineSmallFuncs m
+    (Inline.adapterPlan m.funcs).length = 2 ∧
+    (Inline.adapterPlan (m.funcs.map AnfFunDecl.closeSlots)).length = 2 ∧
+    Inline.edges out.funcs[0]!.body = [0] ∧
+    (Inline.adapterPlan (viaBox 1).funcs).isEmpty = true ∧
+    word out [.scalar 0x8000000000000001,.scalar 1] = some 0x8000000000000001 := by
+  decide +kernel
+
 end Sinter.Perceus.InlineTest

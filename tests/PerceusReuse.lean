@@ -113,11 +113,45 @@ private def passSum : AnfFunDecl :=
    body := .jp 1 [2] use (.ifScalar (.var 0)
      (.letVal 5 (.ctorBox 1 [.var 1]) (.jmp 1 [.var 5])) (.jmp 1 [.scalar 0]))}
 
+private def pushRow (fallback : Option UInt64) : AnfFunDecl :=
+  {name := if fallback.isSome then "pushRowDefault" else "pushRow"
+   params := [(0,.owned),(1,.owned)]
+   body := .letVal 2 (.arrayGet 0 (.var 1) fallback) <|
+     .letVal 3 (.arrayPushCow 2 (.scalar 6)) <|
+     .letVal 4 (.arraySetCow 0 (.var 1) (.var 3)) (.ret (.var 4))}
+
 private def nested : List AnfFunDecl :=
-  [{name := "pushRow", params := [(0,.owned),(1,.owned)]
-    body := .letVal 2 (.arrayGet 0 (.var 1)) <|
-      .letVal 3 (.arrayPushCow 2 (.scalar 6)) <|
-      .letVal 4 (.arraySetCow 0 (.var 1) (.var 3)) (.ret (.var 4))},
+  [pushRow none, pushRow (some 0),
+   -- The callee at index 8 returns its first argument. Observe that
+   -- result even when the restoring set has no slot to write.
+   {name := "readDefault", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.arrayGet 0 (.var 1) (some 23)) <|
+      .letVal 3 (.directCall 8 [.var 2,.scalar 0]) <|
+      .letVal 4 (.arraySetCow 0 (.var 1) (.var 3)) <|
+      .letVal 5 (.ctorBox 0 [.var 3,.var 4]) (.ret (.var 5))},
+   {name := "pushCodepoint", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.runtimeCall (.bytes .pushChar) [.var 0,.var 1]) (.ret (.var 2))},
+   {name := "blankBytes", params := []
+    body := .letVal 0 (.runtimeCall (.literal []) []) (.ret (.var 0))},
+   {name := "lowProduct", params := [(0,.owned),(1,.owned)]
+    body := .letVal 2 (.runtimeCall (.numeric .mulModBarrett)
+      [.var 0,.var 1,.scalar (2^62),.scalar 4,.scalar 0]) (.ret (.var 2))},
+   {name := "largeProduct", params := []
+    body := .letVal 0 (.runtimeCall (.natLiteral (2^80 + 17)) []) <|
+      .letVal 1 (.runtimeCall (.numeric .mulModBarrett)
+        [.var 0,.scalar 3,.scalar (2^32),.scalar (2^32),.scalar 0]) (.ret (.var 1))},
+   {name := "boxedNat", params := []
+    body := .letVal 0 (.runtimeCall (.natLiteral (2^80 + 17)) []) (.ret (.var 0))},
+   {name := "zeroOffsets", params := [(0,.owned)]
+    body := .letVal 1 (.atom (.scalar 0)) <|
+      .letVal 2 (.runtimeCall (.numeric .add) [.var 1,.var 0]) <|
+      .letVal 3 (.atom (.scalar 0)) <|
+      .letVal 4 (.runtimeCall (.numeric .add) [.var 2,.var 3]) <|
+      .letVal 5 (.atom (.scalar 0)) <|
+      .letVal 6 (.runtimeCall (.numeric .sub) [.var 4,.var 5]) (.ret (.var 6))},
+   {name := "fromZero", params := [(0,.owned)]
+    body := .letVal 1 (.atom (.scalar 0)) <|
+      .letVal 2 (.runtimeCall (.numeric .sub) [.var 1,.var 0]) (.ret (.var 2))},
    {name := "keepLength", params := [(0,.owned)]
     body := .letVal 1 (.arrayGet 0 (.scalar 0)) <|
       .letVal 2 (.arrayGet 0 (.scalar 0)) <|
