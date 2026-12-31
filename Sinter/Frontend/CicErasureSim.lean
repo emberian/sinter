@@ -1053,6 +1053,117 @@ def alpha : KExpr → KExpr
   | .proj n i a => .proj n i (alpha a)
   | t => t
 
+private def equalityRecursor (rv : KRecVal) : Bool := Id.run do
+  let [⟨ctor,0,.lam _ _ (.lam _ _ (.lam _ _ (.lam _ _ (.bvar 0))))⟩] := rv.rules | return false
+  return rv.name == .mkStr2 "Eq" "rec" && rv.k && rv.all == [.mkSimple "Eq"] &&
+    ctor == .mkStr2 "Eq" "refl" && rv.numParams == 2 && rv.numIndices == 1 &&
+    rv.numMotives == 1 && rv.numMinors == 1 && rv.levelParams.length == 2
+
+private def constantMotive : KExpr → Bool
+  | .lam _ _ (.lam _ _ body) =>
+    let apply := fun x => substBVar0 0 x (substBVar0 0 x body)
+    apply (.sort .zero) == apply (.sort (.succ .zero))
+  | _ => false
+
+-- Logical models for the two permitted values of the opaque Init
+-- platform primitive. The subtype proof is an erased argument.
+private def natTy := KExpr.const (.mkSimple "Nat") []
+private def unitTy := KExpr.const (.mkSimple "Unit") []
+private def widthPred : KExpr :=
+  let eq := fun n =>
+    let x := KExpr.lit (.natVal n)
+    let numeral := KExpr.mkApps (.const (.mkStr2 "OfNat" "ofNat") [.zero])
+      [natTy,x,.app (.const (.mkSimple "instOfNatNat") []) x]
+    KExpr.mkApps (.const (.mkSimple "Eq") [.succ .zero]) [natTy,.bvar 0,numeral]
+  .lam .anonymous natTy (KExpr.mkApps (.const (.mkSimple "Or") []) [eq 32,eq 64])
+
+def widthType := KExpr.forallE .anonymous unitTy
+  (KExpr.mkApps (.const (.mkSimple "Subtype") [.succ .zero]) [natTy,widthPred])
+
+def widthBody (bits : Nat) := KExpr.lam .anonymous unitTy
+  (KExpr.mkApps (.const (.mkStr2 "Subtype" "mk") [.succ .zero])
+    [natTy,widthPred,.lit (.natVal bits),.sort .zero])
+
+-- A closed USize round trip need not unfold Nat.modCore at 2^64.
+-- Match the Init wrappers (including the BitVec dictionary) before
+-- evaluating. Other definitions and open operands keep their own bodies.
+private def wordLiteral (env : KEnv) (arg : KExpr) : Option Nat := do
+  let bits := KName.mkStr3 "System" "Platform" "getNumBits"
+  let some (.defn _ [] ty body none) := env.findDecl? bits | none
+  guard (alpha ty == widthType)
+  let w ← [32,64].find? fun w => body == widthBody w
+  let nat := natTy
+  let word := KExpr.const (.mkSimple "USize") []
+  let width := KExpr.const (.mkStr3 "System" "Platform" "numBits") []
+  let vec := KExpr.app (.const (.mkSimple "BitVec") []) width
+  let pack := KExpr.app (.const (.mkStr2 "USize" "ofBitVec") [])
+  let unpack := fun i => KExpr.app (.const (.mkStr2 "USize" "toBitVec") []) (.bvar i)
+  let matchesDef : String → KExpr → Bool := fun (op : String) (rhs : KExpr) =>
+    match env.findDecl? (.mkStr2 "USize" op) with
+    | some (.defn _ [] _ v none) => alpha v == rhs
+    | _ => false
+  guard (matchesDef "toNat" (.lam .anonymous word
+    (KExpr.mkApps (.const (.mkStr2 "BitVec" "toNat") []) [width,unpack 0])))
+  guard (matchesDef "ofNat" (.lam .anonymous nat
+    (pack (KExpr.mkApps (.const (.mkStr2 "BitVec" "ofNat") []) [width,.bvar 0]))))
+  let bound := 2^w
+  let rec go : Nat → KExpr → Option Nat
+    | 0, _ => none
+    | k+1, e => do
+      match e.getAppFnArgs with
+      | (.const n [], [x]) =>
+        guard (n == .mkStr2 "USize" "ofNat")
+        match x.getAppFnArgs with
+        | (.lit (.natVal v), []) => return v % bound
+        | (.const f [.zero], [ty,.lit (.natVal v),.app (.const inst []) (.lit (.natVal v'))]) =>
+          guard (f == .mkStr2 "OfNat" "ofNat" && ty == nat && inst == .mkSimple "instOfNatNat" && v == v')
+          return v % bound
+        | _ => none
+      | (.const (.str (.str .anonymous "USize") op) [], [a,b]) =>
+        let (cls,fn) ← match op with
+          | "add" => some ("Add","hAdd")
+          | "sub" => some ("Sub","hSub")
+          | "mul" => some ("Mul","hMul")
+          | _ => none
+        let dictionary := KExpr.mkApps (.const (.mkSimple ("instH" ++ cls)) [.zero])
+          [vec,.app (.const (.mkStr2 "BitVec" ("inst" ++ cls)) []) width]
+        let rhs := KExpr.mkApps (.const (.mkStr2 ("H" ++ cls) fn) [.zero,.zero,.zero])
+          [vec,vec,vec,dictionary,unpack 1,unpack 0]
+        guard (matchesDef op (.lam .anonymous word (.lam .anonymous word (pack rhs))))
+        let x ← go k a
+        let y ← go k b
+        return (if op == "add" then x+y else if op == "sub" then x+bound-y else x*y) % bound
+      | _ => none
+  go 128 arg
+
+-- Normalize inside definitions, preserving the compositional application
+-- rule for external arguments and the independently checked entry mask.
+private def simplifyBody (env : KEnv) : KExpr → KExpr
+  | .app f a =>
+    let f := simplifyBody env f
+    let a := simplifyBody env a
+    match f, a with
+    | .const (.str (.str .anonymous "USize") "toNat") [], _ =>
+      match wordLiteral env a with
+      | some x => .lit (.natVal x)
+      | none => .app f a
+    | .app (.app (.app (.app (.app (.const n us) _) lhs) motive) minor) rhs, _ =>
+      if n == .mkStr2 "Eq" "rec" && us.length == 2 &&
+          (lhs == rhs || constantMotive motive) && (env.findRec? n).any equalityRecursor then
+        minor
+      else .app f a
+    | .app (.const n []) (.lit (.strVal x)), .lit (.strVal y) =>
+      if n == .mkStr3 "String" "Internal" "append" && (env.findDecl? n).any (fun
+          | .defn _ [] _ (.const target []) none => target == .mkStr2 "String" "append"
+          | _ => false) then
+        .lit (.strVal (x.append y))
+      else .app f a
+    | _, _ => .app f a
+  | .lam n t b => .lam n t (simplifyBody env b)
+  | .letE n t a b => .letE n t (simplifyBody env a) (simplifyBody env b)
+  | .proj n i a => .proj n i (simplifyBody env a)
+  | e => e
+
 /-- Only transparent definitions without external implementations can be
 substituted. Keeping the refusal reasons in lookup prevents name overrides
 of even the primitive operations by an axiom or opaque declaration. -/
@@ -1069,7 +1180,7 @@ def lookup (env : KEnv) (n : KName) : Global :=
   | some (.axiomDecl ..) => .refuse (.axiomDecl n)
   | some (.opaqueDecl ..) => .refuse (.opaqueDecl n)
   | some (.defn _ _ _ _ (some sym)) => .refuse (.unverifiedExtern n sym)
-  | some (.defn _ ps ty body none) => .delta ps ty (alpha body)
+  | some (.defn _ ps ty body none) => .delta ps ty (simplifyBody ⟨env.decls,[]⟩ (alpha body))
   | some (.thm ..) => .proof
   | _ => .intrinsic n
 
@@ -1106,11 +1217,14 @@ def project (env : KEnv) (n : KName) (i : Nat) (obj : Term) : Except EraseError 
   let some x := fs[i]? | throw (.badLayout n)
   -- A projection carries no universe arguments. For structures such
   -- as PProd in Nat.brecOn, a zero universe can erase a field. Use a
-  -- source index only after checking that *every* field is present.
+  -- dense index only if the object retains every potentially live
+  -- field. Fixed proof fields (e.g. Subtype.property) take no slots.
   let zeros := c.levelParams.map fun _ => KLevel.zero
   if fs.map Binder.zero != fieldMask env c zeros then
-    unless fs.length == c.numFields && !fs.any Binder.zero do throw (.badLayout n)
-    let read := Term.split 0 0 c.numFields (.proj i (.var 0)) .stuck
+    unless fs.length == c.numFields && !x.zero do throw (.badLayout n)
+    let count := (fs.map Binder.zero).count false
+    let index := ((fs.take i).map Binder.zero).count false
+    let read := Term.split 0 0 count (.proj index (.var 0)) .stuck
     return ⟨.app false (.lam false read) obj, x.domains⟩
   if x.zero then return ⟨.erased, []⟩
   return ⟨.proj (((fs.take i).map Binder.zero).count false) obj, x.domains⟩
@@ -1160,13 +1274,23 @@ theorem normalized_projection_eval {env : KEnv} {n : KName} {i : Nat}
   intro fs b hb live
   exact denseFields_get denote hb live (by simpa only [List.getElem?_drop] using hx)
 
+-- Use the same dense constructor fields as projections and recursors.
+-- The validity and bounds proofs occupy no slots.
+private def stringLiteral (s : String) : Term :=
+  let box := fun (params : Nat) (x : Term) => Term.app false (.lam false (.pack 0 params [0])) x
+  let bytes := s.toUTF8.data.foldr (init := Term.pack 0 1 []) fun b tail =>
+    let byte := box 0 (box 1 (box 1 (.nat b.toNat)))
+    .app false (.app false (.lam false (.lam false (.pack 1 1 [1,0]))) byte) tail
+  box 0 (box 0 (box 1 bytes))
+
 /-- Decode expression structure independently of the depth of delta unfolding.
 Recursive occurrences in recursor equations denote the recursor itself.
 A let is a strict single beta redex. -/
 def readExpr (env : KEnv) (resolve : Resolve) (self : Option SelfRef)
     (ctx : List Binder) : KExpr → Except EraseError Source
   | .bvar i => .ok ⟨.var i, (ctx[i]?.map Binder.domains).getD []⟩
-  | .fvar _ | .lit (.strVal _) => .error .unsupported
+  | .fvar _ => .error .unsupported
+  | .lit (.strVal s) => .ok ⟨stringLiteral s, []⟩
   | .lit (.natVal n) => .ok ⟨.nat n, []⟩
   | .forallE .. | .sort _ => .ok ⟨.erased, []⟩
   | .const n us =>
@@ -1259,7 +1383,14 @@ def recSource (env : KEnv) (resolve : Resolve) (rv : KRecVal)
   let u := rv.levelParams.zip us
   let ms := domains env [] (rv.type.instLevels u)
   let pre := rv.numParams + rv.numMotives + rv.numMinors
-  unless ms.length == pre + rv.numIndices + 1 && ms.getLast? == some false do
+  unless ms.length == pre + rv.numIndices + 1 do throw (.badLayout rv.name)
+  if ms.getLast? == some true then
+    -- An impossible branch is representable but cannot return data.
+    -- Only a transport-free application above can bypass the stuck term.
+    if equalityRecursor rv || (rv.name == .mkStr2 "False" "rec" &&
+        rv.all == [.mkSimple "False"] && rv.rules.isEmpty && rv.numMinors == 0 &&
+        rv.numParams == 0 && rv.numIndices == 0 && rv.numMotives == 1 &&
+        ms == [true,true]) then return eta ms .stuck
     throw (.badLayout rv.name)
   let mut body := Term.stuck
   for rule in rv.rules.reverse do
@@ -1761,6 +1892,29 @@ def typeU : KExpr := .sort (.succ U)
 def lam (ty b : KExpr) : KExpr := .lam .anonymous ty b
 def piE (ty b : KExpr) : KExpr := .forallE .anonymous ty b
 def constE (n : KName) : KExpr := .const n []
+
+-- Both inputs of the motive must disappear. Reject a changed recursor
+-- equation even when the transport itself would be constant.
+#guard
+  let eqName := KName.mkStr2 "Eq" "rec"
+  let rule : KRecRule := ⟨.mkStr2 "Eq" "refl",0,lam typeU (lam nat (lam typeU (lam nat (.bvar 0))))⟩
+  let rv : KRecVal := ⟨eqName,[u,.mkSimple "v"],typeU,[.mkSimple "Eq"],2,1,1,1,[rule],true⟩
+  let run := fun (r : KRecVal) (v : KExpr) =>
+    let motive := lam nat (lam (.sort .zero) v)
+    let call := KExpr.mkApps (.const eqName [one,one]) [nat,num 0,motive,num 17,num 1,.bvar 0]
+    simplifyBody ⟨[.auxRec r],[]⟩ call == num 17
+  run rv nat && !run rv (.bvar 0) && !run rv (.bvar 1) && !run {rv with rules := []} nat
+
+-- Decoding a dormant False eliminator succeeds. Trying to execute it
+-- without an inhabitant cannot yield a value of the requested type.
+#guard
+  let n := KName.mkSimple "False"
+  let f := KName.mkStr2 "False" "rec"
+  let rv : KRecVal := ⟨f,[u],piE (piE (constE n) (.sort U)) (piE (constE n) nat),[n],0,0,1,0,[],false⟩
+  let env : KEnv := ⟨[.indBlock [⟨n,[],.sort .zero,[n],[],0,0,false,0⟩] [] [rv]],[]⟩
+  let e := KExpr.mkApps (.const f [one]) [lam (constE n) nat,.bvar 0]
+  (decode env e).toOption.isSome && (evalCic 32 env [] e).isNone
+
 def pairName : KName := .mkSimple "Pair"
 def pair : KExpr := constE pairName
 def pairMk : KName := .mkStr2 "Pair" "mk"

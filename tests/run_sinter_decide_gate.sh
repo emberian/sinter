@@ -43,7 +43,7 @@ printf '48\nMACHKENV' | "$sinterc" decide-worker > "$out/replies"
 [[ ! -s "$out/replies" ]]
 check_kernel_errors() {
   local name
-  for name in mustFail rejectDecideFalse rejectImpl rejectChoice rejectAxiom; do
+  for name in mustFail rejectDecideFalse rejectImpl rejectChoice rejectAxiom rejectOpaqueAppend; do
     grep -Fq "(kernel) declaration type mismatch, '$name'" "$1"
   done
 }
@@ -98,7 +98,7 @@ grep -q 'native .*bool=1' "$out/BoolTree"
 grep -q 'native .*bool=0' "$out/BoolTree"
 grep -q 'native .*bool=0' "$out/wrong"
 [[ $(grep -c 'sinter: native .*bool=0' "$out/wrong") -ge 2 ]]
-for reason in Classical.choice assumedBit; do grep -Fq "sinter: rejected $reason" "$out/wrong"; done
+for reason in Classical.choice assumedBit String.Internal.append; do grep -Fq "sinter: rejected $reason" "$out/wrong"; done
 grep -Eq 'sinter: rejected sorry[[:alpha:]]+' "$out/blocked"
 for reason in hiddenBit arbitraryBit; do grep -Fq "sinter: rejected $reason" "$out/blocked"; done
 [[ $(grep -c 'sinter: native .*bool=0' "$out/blocked") == 2 ]]

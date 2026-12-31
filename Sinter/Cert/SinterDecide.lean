@@ -22,11 +22,21 @@ def refs : KExpr → List KName
   | .proj n _ e => n :: refs e
   | _ => []
 
-/-- Kernel exports carry optional code generation metadata. Only a
-transparent definition has a body we can use in place of that metadata.
-The ordinary scope, dependency and rewrite checks still apply. -/
+def platformBits := KName.mkStr3 "System" "Platform" "getNumBits"
+def internalAppend := KName.mkStr3 "String" "Internal" "append"
+
+private def strTy := KExpr.const (.mkSimple "String") []
+/-- Check the complete Init types before substituting the pure operations.
+The external symbol and the opaque fallback body are never executed. -/
 def logicalDecl : KDecl → KDecl
   | .defn n ps ty body _ => .defn n ps ty body none
+  | d@(.opaqueDecl n [] ty _) =>
+    if n == internalAppend && CicErasureSim.alpha ty ==
+        .forallE .anonymous strTy (.forallE .anonymous strTy strTy) then
+      .defn n [] ty (.const (.mkStr2 "String" "append") []) none
+    else if n == platformBits && CicErasureSim.alpha ty == CicErasureSim.widthType then
+      .defn n [] ty (CicErasureSim.widthBody 64) none
+    else d
   | d => d
 
 def logicalEnv (env : KEnv) : KEnv :=
@@ -81,6 +91,8 @@ def intrinsic (n : KName) : Bool :=
     .mkStr2 "Nat" "shiftLeft", .mkStr2 "Nat" "shiftRight", .mkStr2 "Nat" "land",
     .mkStr2 "Nat" "lor", .mkStr2 "Nat" "xor", .mkStr2 "Nat" "mod", .mkStr2 "Nat" "div",
     .mkStr2 "Nat" "rec", .mkStr2 "Nat" "casesOn",
+    .mkStr2 "String" "append", .mkSimple "String",
+    internalAppend,
     .mkSimple "Eq", .mkStr2 "Eq" "refl", .mkSimple "True", .mkSimple "False"].contains n ||
     (CicErasureSim.natPrim? n).isSome
 
@@ -314,6 +326,16 @@ end BoolLeaf
 /-- A closed call outside the Boolean templates may still reduce in the
 source semantics. The same independent replay checks its tag. -/
 private def BoolLeaf.candidate (c : VerifiedCone) : Option BoolLeaf.Code := do
+  if c.visited.contains ConePure.platformBits || c.visited.contains (.mkStr2 "USize" "toNat") then
+    let other := c.env.decls.map fun
+      | d@(.defn n [] ty v none) =>
+        if n == ConePure.platformBits && v == CicErasureSim.widthBody 64 then
+          .defn n [] ty (CicErasureSim.widthBody 32) none
+        else d
+      | d => d
+    let b ← BoolLeaf.asBool (BoolLeaf.source c)
+    guard (BoolLeaf.asBool (BoolLeaf.source {c with env := {c.env with decls := other}}) == some b)
+    return BoolLeaf.push b ++ BoolLeaf.finishCode
   if let some code := BoolLeaf.generate c.env 4096 (.const c.goal []) BoolLeaf.finishCode then
     return code
   let b ← BoolLeaf.asBool (BoolLeaf.source c)
@@ -505,6 +527,18 @@ private def proofCall (ty : KExpr) : KEnv :=
   test (.app (.const other []) (.const bad []))
     [.defn other [] (.forallE .anonymous ty boolTy) (.lam .anonymous ty (lit false)),
      .axiomDecl bad [] ty]
+
+-- Opaque fallback bodies cannot supply a bit or override the Init types.
+#guard
+  let call := KExpr.mkApps (.const internalAppend []) [.lit (.strVal "λ"),.lit (.strVal "界")]
+  let ty := KExpr.forallE .anonymous strTy (.forallE .anonymous strTy strTy)
+  let env := test (.letE .anonymous strTy call (lit true))
+    [.opaqueDecl internalAppend [] ty none]
+  reflected env == some 3 && (checkConePure env goal).toOption.isNone
+#guard
+  let fake := fun n => test (.const n []) [.opaqueDecl n [] boolTy (some (lit true))]
+  (checkDecisionCone (fake internalAppend) goal).toOption.isNone &&
+    (checkDecisionCone (fake platformBits) goal).toOption.isNone
 
 -- A universe-polymorphic type alias is proof-valued only at level zero.
 private def wrappedDomain (l : KLevel) (t : KExpr) : KEnv :=

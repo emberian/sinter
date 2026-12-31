@@ -180,6 +180,25 @@ private def kernelSmoke : IO Unit := do
     check ((← s.compiled) == r.table.compiled) "KEnv misses"
     IO.println s!"PASS KEnv compiled={(← s.compiled).length}/{p.size}"
 
+open Frontend in
+private def primitiveSmoke : IO Unit := do
+  let goal := KName.mkSimple "testPrimitive"
+  let call := fun n => KExpr.mkApps (.const n [])
+  let word := fun x => call (.mkStr2 "USize" "ofNat") [.lit (.natVal x)]
+  let sum := call (.mkStr2 "USize" "add") [word 18,word 24]
+  let toNat := call (.mkStr2 "USize" "toNat") [sum]
+  let str := call (.mkStr3 "String" "Internal" "append") [.lit (.strVal "λ\x00"),.lit (.strVal "界")]
+  let eq := fun a b => call (.mkStr2 "Nat" "beq") [a,.lit (.natVal b)]
+  let checkGoal := fun body expected label => do
+    let env : KEnv := {decls := [.defn goal [] (.const (.mkSimple "Bool") []) body none]}
+    let p ← IO.ofExcept (Program.ofKEnv env goal)
+    Native.withSession p false fun s => do check ((← s.invoke []) == expected) label
+  checkGoal (eq toNat 42) 3 "USize sum"
+  checkGoal (eq toNat 43) 1 "USize comparison"
+  checkGoal (call (.mkStr2 "String" "beq") [str,.lit (.strVal "λ\x00界")]) 3 "UTF-8 append"
+  checkGoal (call (.mkStr2 "String" "beq") [str,.lit (.strVal "λ\x00世")]) 1 "UTF-8 suffix"
+  IO.println "PASS KEnv USize and UTF-8 primitives"
+
 private def median (xs : Array Nat) : Nat := xs.qsort (· < ·) |>.getD (xs.size / 2) 0
 
 private def sample (m : AnfModule) (preload : Bool) : IO Unit := do
@@ -219,6 +238,7 @@ def run (args : List String) : IO Unit := do
   smoke
   abiSmoke
   kernelSmoke
+  primitiveSmoke
   match args with
   | [] => pure ()
   | ["--bench",n] =>

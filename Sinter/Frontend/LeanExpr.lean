@@ -4171,6 +4171,20 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let s := nm.toString
     let code := constOp s
     let process := (← get).process
+    -- A kernel quotation retains a terminal marker in place of the
+    -- formatting arguments of a panic. Never fabricate its result.
+    if ((ColdPanic.arity? nm).isSome || nm == .mkSimple "lcUnreachable") &&
+        args.isEmpty && (env.findDecl? nm).isNone then
+      return ColdPanic.trap (← freshVar)
+    if nm == .mkStr2 "False" "rec" && args.length ≥ 2 then
+      return ColdPanic.trap (← freshVar)
+    if nm == .mkStr3 "String" "Internal" "append" && args.length == 2 then
+      return ← lowerExprListCps fuel' locals fvars args fun xs =>
+        emitBuiltinCall (.runtime (.bytes .append)) xs k
+    if nm == .mkStr3 "System" "Platform" "getNumBits" then
+      if let [unit] := args then
+        return ← lowerExprCps fuel' locals fvars unit fun _ =>
+          bindRhs (.ctorBox 0 [.scalar 64,.scalar 0]) k
     -- A saturated cold call is terminal, including an over-application.
     -- A partial application must still allocate an ordinary closure.
     let fastPanic := (← get).operational.fastPanic

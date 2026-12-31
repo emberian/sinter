@@ -45,12 +45,14 @@ private def propFamily : KExpr → Bool
   | .sort u => u.isAlwaysZero
   | _ => false
 
+private def graphOnly : List KName :=
+  [.mkSimple "panic", .mkSimple "panicCore", .mkSimple "panicWithPos",
+   .mkSimple "panicWithPosWithDecl", .mkSimple "lcUnreachable", ConePure.platformBits]
+
 private def intrinsics : List KName :=
-  [.mkStr2 "Nat" "shiftLeft", .mkStr2 "Nat" "shiftRight", .mkStr2 "Nat" "land",
+  [KName.mkStr2 "Nat" "shiftLeft", .mkStr2 "Nat" "shiftRight", .mkStr2 "Nat" "land",
    .mkStr2 "Nat" "lor", .mkStr2 "Nat" "xor", .mkStr2 "Nat" "mod", .mkStr2 "Nat" "div",
-   .mkSimple "panic", .mkSimple "panicCore", .mkSimple "panicWithPos",
-   .mkSimple "panicWithPosWithDecl", .mkSimple "lcUnreachable",
-   .mkStr3 "System" "Platform" "getNumBits"]
+   ConePure.internalAppend] ++ graphOnly
 
 def forbidden (n : KName) : Bool :=
   let s := n.toString
@@ -168,6 +170,6 @@ def prepare (old : InternTable) (delta : List KDecl) (body : KExpr) :
 
 def useGraph (delta : List KDecl) (body : KExpr) : Bool :=
     (body :: delta.filterMap (fun | .defn _ _ _ v _ => some v | _ => none)).any fun e =>
-      (ConePure.refs e).any fun n => (intrinsics.drop 7).contains n
+      (ConePure.refs e).any fun n => graphOnly.contains n
 
 end Sinter.Frontend.DecisionGraph

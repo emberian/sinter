@@ -20,7 +20,12 @@ structure Library where
 
 private def arity? : String → Option Nat
   | "Nat.succ" | "System.Platform.getNumBits" | "UInt16.toNat" | "UInt64.toNat"
-  | "UInt64.ofNat" => some 1
+  | "UInt64.ofNat" | "USize.toNat" | "USize.ofNat" | "Nat.toUSize"
+  | "USize.neg" | "USize.complement" => some 1
+  | "String.Internal.append"
+  | "USize.add" | "USize.sub" | "USize.mul" | "USize.div" | "USize.mod"
+  | "USize.land" | "USize.lor" | "USize.xor" | "USize.shiftLeft" | "USize.shiftRight"
+  | "USize.decEq" | "USize.decLt" | "USize.decLe"
   | "UInt16.decEq" | "UInt64.shiftRight" | "UInt64.shiftLeft"
   | "List.length" | "List.getLast?" | "Nat.add" | "Nat.sub" | "Nat.mul" | "Nat.div" | "Nat.mod"
   | "Nat.pow" | "Nat.gcd" | "Nat.beq" | "Nat.ble" | "Nat.land" | "Nat.lor"
@@ -45,7 +50,9 @@ def extend (old : Library) (delta : List KDecl) (body : KExpr) :
     rows := rows.push row
   unless rows.size == symbols.names.size do throw "incomplete decision table"
   let bits := KName.mkStr3 "System" "Platform" "getNumBits"
-  let widths := old.widths || (Cert.ConePure.refs body).contains bits || delta.any fun d =>
+  let widths := old.widths || more.any (fun r =>
+    r.name.startsWith "USize." || r.name == "Nat.toUSize") ||
+    (Cert.ConePure.refs body).contains bits || delta.any fun d =>
     match d with
     | .defn _ _ _ e _ => (Cert.ConePure.refs e).contains bits
     | .auxRec r => (Cert.ConePure.recRefs r).contains bits
@@ -189,6 +196,54 @@ private def stringValue (c : Context) (s : String) : Option Value := do
   let data := Thunk.pure (Value.head arr #[z,bytes])
   return .head str #[Thunk.pure (.head ba #[data]),z]
 
+private def string? (s : Cell) : Option String := do
+  let .head str #[b,_] := read s | none
+  let .head ba #[a] := read b | none
+  let .head arr #[_,xs] := read a | none
+  guard (str.kind == 1 && ba.kind == 1 && arr.kind == 1 &&
+    str.name == "String.ofByteArray" && ba.name == "ByteArray.mk" && arr.name == "Array.mk")
+  let mut bytes := ByteArray.empty
+  let mut rest := xs
+  for _ in [:16777216] do
+    let .head r args := read rest | none
+    guard (r.kind == 1)
+    if r.name == "List.nil" && args.size == 1 then return ← String.fromUTF8? bytes
+    guard (r.name == "List.cons" && args.size == 3)
+    bytes := bytes.push (← word? "UInt8.ofBitVec" 256 args[1]!).toUInt8
+    rest := args[2]!
+  none
+
+-- Keep the two platform interpretations independent, including overflow,
+-- zero divisors and shift counts at or above the word width.
+private def usize (c : Context) (op : String) (xs : Cells) : Option Value := do
+  let w ← c.width
+  let bound := 2^w
+  let make ← wordBuilder c "USize" w
+  let wrap := fun n : Nat => make (n % bound)
+  if op == "USize.ofNat" || op == "Nat.toUSize" then return wrap (← num? xs[0]!)
+  let x ← word? "USize.ofBitVec" bound xs[0]!
+  if op == "USize.toNat" then return .nat x
+  if op == "USize.neg" then return wrap (bound - x)
+  if op == "USize.complement" then return make (bound - 1 - x)
+  let y ← word? "USize.ofBitVec" bound (← xs[1]?)
+  match op with
+  | "USize.add" => return wrap (x + y)
+  | "USize.sub" => return wrap (x + bound - y)
+  | "USize.mul" => return wrap (x * y)
+  | "USize.div" => return make (x / y)
+  | "USize.mod" => return make (x % y)
+  | "USize.land" => return make (x &&& y)
+  | "USize.lor" => return make (x ||| y)
+  | "USize.xor" => return make (x ^^^ y)
+  | "USize.shiftLeft" => return wrap (x <<< (y % w))
+  | "USize.shiftRight" => return make (x >>> (y % w))
+  | "USize.decEq" | "USize.decLt" | "USize.decLe" =>
+    let intro ← c.ctor (.mkStr2 "Decidable" "intro") 1 3
+    let z := Thunk.pure Value.erased
+    let t : Test := ⟨op != "USize.decEq", if op == "USize.decLt" then x+1 else x, y⟩
+    return .head intro #[z,Thunk.pure (.test t),z]
+  | _ => none
+
 private abbrev Apply := Value → Cells → Value
 private abbrev Eval := Term → Cells → Value
 
@@ -245,7 +300,10 @@ private def scanList (c : Context) (apply : Apply) (op : String) (args : Cells) 
   none
 
 private def prim (c : Context) (apply : Apply) (op : String) (xs : Cells) : Option Value := do
+  if op.startsWith "USize." || op == "Nat.toUSize" then return ← usize c op xs
   match op with
+  | "String.Internal.append" =>
+    stringValue c (String.append (← string? xs[0]!) (← string? xs[1]!))
   | "Nat.succ" => return .nat ((← num? xs[0]!) + 1)
   | "UInt16.toNat" => return .nat (← word? "UInt16.ofBitVec" 65536 xs[0]!)
   | "UInt16.decEq" =>
@@ -307,6 +365,31 @@ private def iota (c : Context) (eval : Eval) (apply : Apply) (r : Row) (xs : Cel
     guard (ctor.kind == 1 && (← c.lib.rows[ctor.induct]?).kind == 4)
     return run rhs (Array.replicate (ctor.arity-ctor.params) (Thunk.mk fun _ => .erased))
   | _ => none
+
+-- Exercise the real constructor layouts, including the erased proof
+-- fields and both interpretations of an overflowing machine word.
+private def primitiveTest (bits : Nat) : Option (Nat × String) := do
+  let mut symbols : InternTable := {}
+  let mut rows := #[]
+  for (ty,ctor,params,arity) in [("Fin","mk",1,3),("BitVec","ofFin",1,2),
+      ("USize","ofBitVec",0,1),("UInt8","ofBitVec",0,1),("List","nil",1,1),
+      ("List","cons",1,3),("Array","mk",1,2),("ByteArray","mk",0,1),("String","ofByteArray",0,2)] do
+    let n := KName.mkStr2 ty ctor
+    let (id,t) := symbols.intern n
+    symbols := t
+    rows := rows.push ({id := id.toNat, name := n.toString, kind := 1, params, arity} : Row)
+  let c : Context := {lib := {symbols,rows},width := some bits}
+  let call := prim c (fun _ _ => .refused)
+  let make ← wordBuilder c "USize" bits
+  let sum ← call "USize.add" #[Thunk.pure (make (2^32-1)),Thunk.pure (make 1)]
+  let .nat n ← call "USize.toNat" #[Thunk.pure sum] | none
+  let a ← stringValue c "λ\x00"
+  let b ← stringValue c "界"
+  let s ← call "String.Internal.append" #[Thunk.pure a,Thunk.pure b]
+  return (n,← string? (Thunk.pure s))
+
+#guard primitiveTest 32 == some (0,"λ\x00界")
+#guard primitiveTest 64 == some (4294967296,"λ\x00界")
 
 private def enter (c : Context) (eval : Eval) (apply : Apply) (v : Value) (xs : Cells) :
     Value := Id.run do

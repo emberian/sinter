@@ -29,3 +29,8 @@ theorem rejectDecideFalse : decide False = true := by unchecked_refl
 theorem rejectImpl : (wrapped% logicalBit) = true := by unchecked_refl
 theorem rejectChoice : (wrapped% chosenBit) = true := by unchecked_refl
 theorem rejectAxiom : (wrapped% assumedBit) = true := by unchecked_refl
+
+-- Runtime concatenation has no definitional reduction for this opaque
+-- Init declaration. A correct native string must not authorize rfl.
+theorem rejectOpaqueAppend :
+    (wrapped% (decide (String.Internal.append "λ" "é" = "λé"))) = true := by unchecked_refl
