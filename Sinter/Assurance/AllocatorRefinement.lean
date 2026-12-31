@@ -104,7 +104,7 @@ theorem capacity_trap (h w : ArenaView) (tag layout : UInt64)
     have stop : compactAvailable h = false := by
       simp [compactAvailable,full,vacant,evalCmp,ne,fits]
     exact replayObs (compactOOMTrace h w tag layout)
-      ⟨first,miss,idle,quiet,miss,sm,stop,dr,miss,trivial⟩
+      ⟨first,miss,idle,quiet,miss,sm,stop,dr,rfl,miss,trivial⟩
   · have sm : (small h != 0) = false := by simp [small,evalCmp,compact]
     have big : (32768 : UInt64) ≤ limit h := by
       rw [UInt64.le_iff_toNat_le]
@@ -113,7 +113,7 @@ theorem capacity_trap (h w : ArenaView) (tag layout : UInt64)
       change 32768 ≤ (limit h).toNat
       omega
     refine replayObs (regularOOMTrace h w tag layout)
-      ⟨first,miss,idle,quiet,miss,sm,?_,?_,?_,rfl,dr,miss,trivial⟩
+      ⟨first,miss,idle,quiet,miss,sm,?_,?_,?_,rfl,dr,rfl,miss,trivial⟩
     · simp [evalCmp,fits,big]
     · rw [pool]; rfl
     · rw [full]

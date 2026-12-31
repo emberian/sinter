@@ -24,6 +24,7 @@ def exhausted (h w : ArenaView) (l : UInt64) (compact : Bool) :=
   (depth h w != 0) = false ∧ (remote h w != 0) = false ∧ (segment h w l != 0) = false ∧
   (small h != 0) = compact ∧
   (if compact then compactAvailable h = false ∧ draining h w = false ∧
+    (evalCmp .eq false 64 IncineratorGc.allOnes != 0) = false ∧
     (segment h w l != 0) = false ∧ True else
     let old := atomicRead h 0 offBumpPtr
     let base := (old + 32767) &&& IncineratorGc.segBaseMask
@@ -34,15 +35,16 @@ def exhausted (h w : ArenaView) (l : UInt64) (compact : Bool) :=
     (((evalCmp .uge false old heapDataStart &&& evalCmp .uge false base old) &&&
       (evalCmp .ult false old stop &&& evalCmp .ule false stop (limit h))) != 0) = false ∧
     ((0 : UInt64) != 0) = false ∧ draining h w = false ∧
+    (evalCmp .eq false 64 IncineratorGc.allOnes != 0) = false ∧
     (segment h w l != 0) = false ∧ True)
 
 theorem compactOOMTrace :
-    trace procAllocIdx [t,l] h w [true,false,false,false,false,true,false,false,false] =
+    trace procAllocIdx [t,l] h w [true,false,false,false,false,true,false,false,false,false] =
       (exhausted h w l true, .trap 10 #[h,w]) := by path_refl
 
 theorem regularOOMTrace :
     trace procAllocIdx [t,l] h w
-      [true,false,false,false,false,false,true,true,false,false,false,false] =
+      [true,false,false,false,false,false,true,true,false,false,false,false,false] =
       (exhausted h w l false, .trap 10 #[h,w]) := by path_refl
 
 end Sinter.Assurance.Allocator
