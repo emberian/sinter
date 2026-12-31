@@ -134,7 +134,13 @@ import Sinter.Core.MonadUnbox
 import Sinter.Core.MonadUnboxTest
 import Sinter.Core.NatLoopUnswitch
 import Sinter.Core.Observation
+import Sinter.Core.ObservationCrossing
+import Sinter.Core.ObservationDispatch
+import Sinter.Core.ObservationFanout
+import Sinter.Core.ObservationFeedback
 import Sinter.Core.ObservationFold
+import Sinter.Core.ObservationSideInfo
+import Sinter.Core.ObservationWorld
 import Sinter.Core.OmniTower
 import Sinter.Core.OmniTowerTest
 import Sinter.Core.ParallelScc
@@ -217,6 +223,7 @@ import Sinter.Frontend.World
 import Sinter.Gpu.AtomicBins
 import Sinter.Gpu.BinObservation
 import Sinter.Gpu.SpirvAtomics
+import Sinter.Gpu.TilePlan
 import Sinter.Gpu.VulkanHostApi
 import Sinter.Gpu.VulkanModel
 import Sinter.Hints.AeRules

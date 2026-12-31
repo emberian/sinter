@@ -7,7 +7,8 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean}"
 mkdir -p "$out/tests/observations"
-for unit in tests/observations/{Producer,Client} tests/{Observation,ObservationFold,StreamObservation} tests/observations/Bins; do
+for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
+    tests/StreamObservation tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
-echo 'PASS observable continuations, source footprints, recursive folds, ANF fusion and ordered bins'
+echo 'PASS observation contracts, dispatch, feedback, history, fusion and tile plans'
