@@ -137,6 +137,27 @@ refuse link Edit Thin invalid
 refuse "$compiler" link-mods Middle.sinter.o Driver.sinter.o --entry Driver.run -o invalid
 refuse "$compiler" link-mods Base.sinter.o Base.sinter.o --entry Base.scale -o invalid
 refuse "$compiler" link-mods Base.sinter.o --entry Missing -o invalid
+# Bundle upstream definitions into one checked library, then compile a
+# consumer from its interface alone. Replacing the library must change
+# the result even when the consumer stays byte-identical.
+for m in Base Edit; do
+  echo "$m.olean" > imports
+  "$compiler" compile-mod Middle.olean --bundle imports --entry Middle.shift -o "$m-lib.sinter.o"
+done
+"$compiler" compile-mod Driver.olean --deps Base-lib.sinter.rmeta -o client.sinter.o
+for m in Base Edit; do
+  "$compiler" link-mods "$m-lib.sinter.o" client.sinter.o --entry Driver.run -o bundled
+  test "$(./bundled 17)" = "$(./whole"$m" 17)"
+done
+bundle=("$compiler" compile-mod Middle.olean --bundle imports -o invalid.sinter.o)
+refuse "${bundle[@]}"
+refuse "${bundle[@]}" --entry Base.scale
+refuse "${bundle[@]}" --entry Middle.shift --deps Base.sinter.o
+refuse "${bundle[@]}" --entry Middle.shift --thinlto
+cp imports invalid.sinter.rmeta
+refuse "$compiler" compile-mod Middle.olean --entry Middle.shift --bundle invalid.sinter.rmeta -o invalid.sinter.o
+cmp imports invalid.sinter.rmeta
+test ! -e invalid.sinter.o
 cat > Main.lean <<'EOF'
 namespace Main
 def main : IO UInt32 := pure 42

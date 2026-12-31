@@ -46,6 +46,26 @@ private def trap (arity : Nat) : SinterFunc :=
   SinterFunc.ofSlots "" arity.toUInt8 .i64 ((Array.replicate arity ValTy.i64).push .tok)
     #[⟨0,1,0,arity.toUInt8,arity.toUInt16⟩] #[.trap 255] args
 
+private def prepareProcedures (m : SinterModule) (first : Nat) : SinterModule :=
+  -- Pin layout before external callees acquire their final names and
+  -- addresses. Replay must use exactly the order chosen for the stencil.
+  let locals := (m.funcs.extract first m.funcs.size).map fun f =>
+    let f := Core.prepareNative f
+    if f.blocks.size ≤ 1 || !f.nativeOrder.isEmpty then f else
+      let slowCalls := Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps f.blockSlices)
+      Opt.CodeLayout.layoutFunc f (some {slowCalls})
+  {m with funcs := m.funcs.extract 0 first ++ locals}
+
+private def emitProcedures (isa : ISA) (m : SinterModule) (start : Nat) :
+    Except String (List Procedure) := do
+  let localFns := m.funcs.toList.drop start
+  let rows := stripedMap (min 4 localFns.length) (compileProcedure isa m) localFns
+  let mut out := #[]
+  for p in rows, f in localFns do
+    let some p := p | throw s!"procedure failed native verification: {f.name}"
+    out := out.push p
+  return out.toList
+
 -- Reserve one fixed slot for the process port even for numeric modules.
 -- All helper IDs are thus stable across independently compiled objects.
 private def lower (imports : Nat) (ds : List AnfFunDecl) : SinterModule :=
@@ -57,14 +77,7 @@ private def lower (imports : Nat) (ds : List AnfFunDecl) : SinterModule :=
     else ((),Core.NatLoopUnswitch.lower a c d)
   let m := (LowerM.lowerModuleWith () step ⟨rc,imports⟩ processRuntime 8192).2
   let first := processRuntime.size + imports
-  -- Pin layout before external callees acquire their final names and
-  -- addresses. Replay must use exactly the order chosen for the stencil.
-  let locals := (m.funcs.extract first m.funcs.size).map fun f =>
-    let f := Core.prepareNative f
-    if f.blocks.size ≤ 1 || !f.nativeOrder.isEmpty then f else
-      let slowCalls := Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps f.blockSlices)
-      Opt.CodeLayout.layoutFunc f (some {slowCalls})
-  {m with funcs := m.funcs.extract 0 first ++ locals}
+  prepareProcedures m first
 
 def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
     (env : KEnv) (ops : OperationalBodies) (roots : List KName) (entryABI : EntryABI) :
@@ -103,13 +116,30 @@ def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
     let row := buildExport name (i-n) entry d
     unless i ≥ n && (readExport row).isSome do throw s!"invalid export {name}"
     return row
-  let localFns := m.funcs.toList.drop start
-  let rows := stripedMap (min 4 localFns.length) (compileProcedure isa m) localFns
-  let mut out := #[]
-  for p in rows, f in localFns do
-    let some p := p | throw s!"procedure failed native verification: {f.name}"
-    out := out.push p
-  return ⟨⟨isa,exported⟩,symbols,out.toList⟩
+  let ps ← emitProcedures isa m start
+  return ⟨⟨isa,exported⟩,symbols,ps⟩
+
+-- Compile a closed library entry with the ordinary whole-program eraser.
+-- A caller needs only its signature, even when internal definitions need
+-- type declarations or reductions that are absent from module interfaces.
+private def compileBundle (isa : ISA) (env : KEnv) (ops : OperationalBodies)
+    (entry : KName) (entryABI : EntryABI) (partialOK : Bool) : Except String ModuleObject := do
+  let some (.defn _ [] ty ..) := env.findDecl? entry | throw "missing monomorphic entry"
+  let some (arity,out) := entryABI ty | throw "unsupported bundled entry type"
+  let a ← (Dictionary.lowerIndexed env [(entry.toString,entry)] processRuntime 2048
+    partialOK ops (process := out.isIO)).mapError reprStr
+  let [(_,slot)] := a.exports | throw "missing bundled export"
+  let start := processRuntime.size
+  let some d := a.summaries[slot-start]? | throw "missing bundled signature"
+  unless slot ≥ start && d.params.length == arity do throw "bundled entry arity changed"
+  let signature : CompiledFnEntry := {
+    constName := entry, anfIdx := slot-start, compArity := arity
+    eraseMask := List.replicate arity false, declTy := ty }
+  let row := buildExport entry (slot-start) signature d
+  unless (readExport row).isSome do throw "invalid bundled interface"
+  let m := prepareProcedures a.ssa start
+  let ps ← emitProcedures isa m start
+  return ⟨⟨isa,[row]⟩,[],ps⟩
 
 private abbrev Key := Nat × Nat
 private abbrev Definitions := Std.HashMap KName (Key × ExportView)
@@ -122,7 +152,7 @@ private structure UnitFile where
   deriving Inhabited
 
 private def loadUnit (raw : ByteArray) : Option UnitFile := do
-  let o ← decodeModuleObject raw
+  let o ← decodeForLink raw
   guard (o.interface.isa == .x64 && processRuntime.size + o.imports.length + o.procedures.length ≤ 65535)
   let es ← o.interface.exports.mapM readExport
   guard (es.all fun h => h.row.slot < o.procedures.length)
@@ -341,8 +371,25 @@ def Image.native (i : Image) : Bool :=
     if h : checkModuleWf i.ir then ParallelProcess.checkX64 4 i.ir h slot port i.code i.witness
     else false
 
+-- The process path needs a proof of well-formedness for the relocated
+-- module. Use the same parallel array checker as compile-olean.
+private def Image.replay (i : Image) : Bool :=
+  match i.port with
+  | none => checkNativeModuleX64Parallel 4 i.ir i.code i.witness
+  | some (slot,port) =>
+    if h : ParallelProcess.wellFormed 4 i.ir then
+      let wf := (ParallelProcess.wellFormed_eq 4 i.ir).symm.trans h
+      ParallelProcess.checkX64 4 i.ir wf slot port i.code i.witness
+    else false
+
+private theorem Image.replay_eq (i : Image) : i.replay = i.native := by
+  unfold replay native
+  split
+  · rfl
+  · by_cases h : checkModuleWf i.ir = true <;> simp [ParallelProcess.wellFormed_eq, h]
+
 def Image.valid (i : Image) : Bool :=
-  i.native && i.calls.all (Call.valid i.code) &&
+  i.replay && i.calls.all (Call.valid i.code) &&
   i.witness.funcs.toList.all (·.entryOff < i.code.size) && checkLaunch i.launch i.code i.elf
 
 def linkMods (entryABI : EntryABI) (inputs : List ByteArray) (entry : KName) : Option Image :=
@@ -359,7 +406,7 @@ theorem linkMods_certified {abi inputs entry i} (h : linkMods abi inputs entry =
     ∀ c ∈ i.calls, c.field + 4 ≤ i.code.size ∧ c.target < i.code.size ∧
       (c.field : Int) + 4 + (CodeBuf.readU32LE i.code c.field).toInt32.toInt = c.target := by
   have valid := (Option.filter_eq_some_iff.mp h).2
-  simp only [Image.valid,Bool.and_eq_true,List.all_eq_true,Call.valid,
+  simp only [Image.valid,Image.replay_eq,Bool.and_eq_true,List.all_eq_true,Call.valid,
     decide_eq_true_eq,beq_iff_eq,and_assoc] at valid
   obtain ⟨native,calls,targets,launch⟩ := valid
   obtain ⟨hdr,_,text,bounds,_⟩ := checkLaunch_sound _ _ _ launch
@@ -373,13 +420,19 @@ private structure Options where
   thin : Bool := false
   isa : ISA := .x64
   inDeps : Bool := false
+  bundle : Option String := none
+  partialOK : Bool := false
 
 private def parse (link : Bool) : List String → Options → Option Options
   | [], o => some {o with files := o.files.reverse, deps := o.deps.reverse}
   | "-o" :: p :: xs, o =>
     if o.output.isSome || p.startsWith "-" then none else parse link xs {o with output := some p}
   | "--entry" :: n :: xs, o =>
-    if !link || o.entry.isSome then none else parse link xs {o with entry := some n}
+    if n.startsWith "-" || o.entry.isSome then none else parse link xs {o with entry := some n}
+  | "--bundle" :: p :: xs, o =>
+    if link || p.startsWith "-" || o.bundle.isSome then none else parse link xs {o with bundle := some p}
+  | "--allow-partial" :: xs, o =>
+    if link then none else parse link xs {o with partialOK := true}
   | "--target" :: t :: xs, o => do
     guard (!link)
     let isa ← match t with
@@ -409,20 +462,34 @@ private def loadHeader (path : String) : IO Interface :=
     return i
 
 private def compileFile (discover : List DecodedConstVal → List KName) (abi : EntryABI)
-    (src output : String) (opts : Options) (quiet : Bool) : IO Unit := do
+    (name : String → KName) (src output : String) (opts : Options) (quiet : Bool) : IO Unit := do
   unless output.endsWith ".sinter.o" do throw (IO.userError "expected -o <Mod.sinter.o>")
   let sidecar := (output.dropEnd 1).toString ++ "rmeta"
   if opts.deps.contains output || opts.deps.contains sidecar then
     throw (IO.userError "output would overwrite an input interface")
+  if opts.bundle == some output || opts.bundle == some sidecar then
+    throw (IO.userError "output would overwrite the bundle manifest")
   let deps ← opts.deps.mapM loadHeader
   let input ← cursorInput src false
   let .ok defs := Cursor.discover input | throw (IO.userError s!"cannot read module {src}")
-  let roots := discover defs
-  if roots.isEmpty then throw (IO.userError "no exportable definitions")
-  let (cone,tags) ← compileCone (← IO.mkRef {}) {} [src] [] roots #[] (some (src,input))
-  unless tags.isEmpty do throw (IO.userError "module contains contracts requiring whole-program checks")
-  let o ← IO.ofExcept (compileModule opts.isa opts.thin deps cone.kenv cone.operational roots abi)
-  let bytes := encodeModuleObject o
+  let entries := discover defs
+  let o ← match opts.bundle, opts.entry with
+    | some manifest, some entry => do
+      let root := name entry
+      unless entries.contains root do throw (IO.userError "entry not exported by source module")
+      let libs := (← IO.FS.lines manifest).toList.filter (!·.isEmpty)
+      unless libs.all (·.endsWith ".olean") && !libs.contains src do
+        throw (IO.userError "expected upstream .olean paths")
+      let (cone,tags) ← compileCone (← IO.mkRef {}) {enabled := some false,workers := 4}
+        (libs ++ [src]) [] [root] #[] (some (src,input))
+      unless tags.isEmpty do throw (IO.userError "bundle contains contracts requiring whole-program checks")
+      IO.ofExcept (compileBundle opts.isa cone.kenv cone.operational root abi opts.partialOK)
+    | _, _ => do
+      if entries.isEmpty then throw (IO.userError "no exportable definitions")
+      let (cone,tags) ← compileCone (← IO.mkRef {}) {} [src] [] entries #[] (some (src,input))
+      unless tags.isEmpty do throw (IO.userError "module contains contracts requiring whole-program checks")
+      IO.ofExcept (compileModule opts.isa opts.thin deps cone.kenv cone.operational entries abi)
+  let bytes := if opts.bundle.isSome then encodeClosed o.interface o.procedures else encodeModuleObject o
   IO.FS.writeBinFile output bytes
   IO.FS.writeBinFile sidecar o.interface.encode
   unless quiet do IO.println s!"SINTMOD1 {output} ({o.interface.exports.length} exports, {o.procedures.length} procedures, {bytes.size} B)"
@@ -431,7 +498,7 @@ def cli (link : Bool) (args : List String) (discover : List DecodedConstVal → 
     (abi : EntryABI) (name : String → KName) (save : String → ByteArray → IO Unit) (quiet := false) :
     IO UInt32 := do
   let usage := if link then "sinterc link-mods <files.sinter.o ...> --entry <Decl> -o <app>"
-    else "sinterc compile-mod <Mod.olean> [--deps <interfaces ...>] [--thinlto] [--target x86_64|arm64] -o <Mod.sinter.o>"
+    else "sinterc compile-mod <Mod.olean> [--deps <interfaces ...> [--thinlto] | --bundle <manifest> --entry <Decl> [--allow-partial]] [--target x86_64|arm64] -o <Mod.sinter.o>"
   if !quiet && (args == ["--help"] || args == ["-h"]) then IO.println usage; return 0
   let some opts := parse link args {} | IO.eprintln usage; return 2
   let some out := opts.output | IO.eprintln usage; return 2
@@ -447,7 +514,10 @@ def cli (link : Bool) (args : List String) (discover : List DecodedConstVal → 
       unless quiet do IO.println s!"LINKED {out} ({i.elf.size} B, static x86-64, {i.ir.funcs.size} procedures, {i.calls.length} relocations)"
     else
       let [src] := opts.files | IO.eprintln usage; return 2
-      compileFile discover abi src out opts quiet
+      if opts.bundle.isSome != opts.entry.isSome || (opts.partialOK && opts.bundle.isNone) ||
+          (opts.bundle.isSome && (opts.thin || !opts.deps.isEmpty)) then
+        IO.eprintln usage; return 2
+      compileFile discover abi name src out opts quiet
     return 0
   catch e =>
     IO.eprintln s!"sinterc: {e}"

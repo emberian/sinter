@@ -22,6 +22,10 @@ Usage:
   sinterc compile-mod <Mod.olean> [--deps <dep.sinter.rmeta|dep.sinter.o> ...] [--thinlto]
                       [--target x86_64|arm64] -o <Mod.sinter.o>
     Write native procedures and a standalone .sinter.rmeta interface. --thinlto enables small imported unfoldings.
+  sinterc compile-mod <Mod.olean> --bundle <manifest> --entry <Decl> [--allow-partial]
+                      [--target x86_64|arm64] -o <Library.sinter.o>
+    Prepare a closed provider with one exported entry. List upstream .olean files one per line.
+    Rebuild it when any input changes. Consumers use --deps Library.sinter.o as usual.
   sinterc link-mods <Mod.sinter.o> ... --entry <Decl> -o <app>
     Link reachable procedures and the runtime into a static Linux x86-64 executable.
   sinterc compile-olean <in1.olean> [in2.olean ...] [--entry <Decl> ...] --out-dir <dir> [--name <stem>]

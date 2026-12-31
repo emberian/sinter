@@ -293,6 +293,75 @@ def decodeModuleObject (b : ByteArray) : Option ModuleObject := do
   let ((imports,ps),[]) ← (body i).get t | none
   return ⟨i,imports,ps⟩
 
+namespace ModuleObject
+
+-- Closed units can have tens of megabytes of evidence. Retain the
+-- SINTMOD1 byte layout but materialize only one record as a list.
+private def compact {α : Type} (c : Codec α) (x : α) : ByteArray := ⟨(c.put x).toArray⟩
+
+def encodeClosed (i : Interface) (ps : List Procedure) : ByteArray := Id.run do
+  let hdr := i.encode
+  let tag := Sha256.sha256 hdr
+  let mut payload := (compact Codec.nat 0) ++ compact Codec.nat ps.length
+  for p in ps do
+    payload := payload ++ compact Codec.nat p.text.size ++ p.text
+    payload := payload ++ compact (Codec.list relocation) p.reloc
+    payload := payload ++ compact Codec.nat p.certificate.size ++ p.certificate
+  return hdr ++ tag ++ compact Codec.nat payload.size ++ Sha256.sha256 (tag ++ payload) ++ payload
+
+private def field {α : Type} (bs : ByteArray) (off : Nat) (c : Codec α) (maxBytes := 17) :
+    Option (α × Nat) := do
+  let bytes := bs.extract off (off + maxBytes)
+  let (x,t) ← c.get bytes.data.toList
+  return (x,off + bytes.size - t.length)
+
+private def blobAt (bs : ByteArray) (off : Nat) : Option (ByteArray × Nat) := do
+  let (n,lo) ← field bs off Codec.nat
+  guard (lo + n ≤ bs.size)
+  return (bs.extract lo (lo+n),lo+n)
+
+private def procedureAt (bs : ByteArray) (off : Nat) : Option (Procedure × Nat) := do
+  let (text,next) ← blobAt bs off
+  let (count,start) ← field bs next Codec.nat
+  guard (count ≤ text.size / 4)
+  let mut offset := start
+  let mut relocs := #[]
+  for _ in [:count] do
+    let (r,hi) ← field bs offset relocation 35
+    relocs := relocs.push r
+    offset := hi
+  let (evidence,stop) ← blobAt bs offset
+  return (⟨text,relocs.toList,evidence⟩,stop)
+
+-- Untrusted sizes and offsets need at most eight bytes of magnitude,
+-- each with its continuation marker, and a terminator. A relocation has
+-- two such fields and a one-byte kind.
+def decodeForLink (bs : ByteArray) : Option ModuleObject := do
+  let n ← interfaceSize (bs.extract 0 24)
+  guard (n + 65 ≤ bs.size)
+  let (size,start) ← field bs (n+32) Codec.nat
+  guard (start + 32 + size == bs.size)
+  let (imports,pos) ← field bs (start+32) Codec.nat
+  if imports != 0 then return ← decodeModuleObject bs
+  let hdr := bs.extract 0 n
+  let i ← readInterface hdr
+  guard (i.encode == hdr)
+  let tag := Sha256.sha256 hdr
+  guard (bs.extract n (n+32) == tag)
+  guard (bs.extract start (start+32) == Sha256.sha256 (tag ++ bs.extract (start+32) bs.size))
+  let (count,first) ← field bs pos Codec.nat
+  guard (count + Runtime.processRuntime.size ≤ 65535)
+  let mut offset := first
+  let mut ps := #[]
+  for _ in [:count] do
+    let (p,hi) ← procedureAt bs offset
+    ps := ps.push p
+    offset := hi
+  guard (offset == bs.size)
+  return ⟨i,[],ps.toList⟩
+
+end ModuleObject
+
 theorem decodeModuleObject_encode (o : ModuleObject) :
     decodeModuleObject (encodeModuleObject o) = some o := by
   have h := (body o.interface).law (o.imports,o.procedures) []

@@ -29,6 +29,7 @@ import statistics
 import subprocess as sp
 import sys
 import tarfile
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -393,11 +394,17 @@ def compile_one(args, directory, backend, modules):
         cmd = ["leanc", "-O3", "-DNDEBUG", "-o", exe, *(u+".c" for u in units)]
     log, link = run(cmd, directory)
     (directory / (backend+".log")).write_text(log)
-    # A sectionless static ELF needs no symbol stripping.
+    # Measure stripping on a disposable copy. GNU strip can move .text in
+    # the static executable. Hash and run the exact image the compiler wrote.
+    size = exe.stat().st_size
+    stripped = size
     if ".symtab" in run(["readelf", "-SW", exe], directory)[0]:
-        run(["strip", "--strip-all", exe], directory)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            copy = Path(tmp).resolve() / "stripped"
+            run(["strip", "--strip-all", "-o", copy, exe], directory)
+            stripped = copy.stat().st_size
     return dict(frontend_ms=elapsed, backend_ms=link, total_ms=elapsed+link,
-                stripped_bytes=exe.stat().st_size, sha256=digest(exe))
+                executable_bytes=size, stripped_bytes=stripped, sha256=digest(exe))
 
 
 def common(modules):
