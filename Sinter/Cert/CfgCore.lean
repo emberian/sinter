@@ -459,9 +459,104 @@ def checkNode (a : ISA I) (code : ByteArray) (g : Graph I) (fn : SinterFunc) (n 
 
 def arity (m : SinterModule) := (entryFormals m.funcs[m.entryFunc.toNat]!).length
 
-theorem arity_eq {m : SinterModule} {args vs k out}
-    (ev : evalModule k m args vs = some out) : arity m = args.length := by
-  unfold evalModule at ev
+/-- The same entry as evalModule with the high words supplied by a
+preceding tail transfer. The caller may have materialized the zeroes. -/
+def invoke (fuel : Nat) (m : SinterModule) (args : List UInt64) (vs : Array ArenaView)
+    (hi : Array UInt64) (snaps : List ObserveSnap := []) : Option StepOutcome :=
+  if hf : m.entryFunc.toNat < m.funcs.size then
+    let fn := m.funcs[m.entryFunc.toNat]
+    if hb : 0 < fn.blocks.size then
+      let b := fn.blocks[0]
+      match fn.getArgs b.paramsOff b.paramsCnt with
+      | some fs =>
+        if fs.length == args.length then
+          runSteps fuel m {
+            funcId := m.entryFunc,blkId := 0,pc := b.startOp,frames := [],
+            snaps,arenas := vs,regsHi := hi,
+            regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args}
+        else none
+      | none => none
+    else none
+  else none
+
+theorem invoke_entry {fuel m args vs} : invoke fuel m args vs #[] = evalModule fuel m args vs := rfl
+
+theorem invoke_zero {m args vs hi snaps} : invoke 0 m args vs hi snaps = none := by
+  unfold invoke
+  repeat' first | rfl | split | dsimp only
+
+/-- A unary relay neither changes nor captures the argument. -/
+def forward (fn : SinterFunc) : Option UInt16 := do
+  guard (fn.numRegs == 2 && decide (fn.blocks[0]? = some ⟨0,1,0,1,1⟩) &&
+    fn.getArgs 0 1 == some [0])
+  let .tailCall target 0 1 1 ← fn.getSlot? 0 | none
+  return target
+
+theorem reroot (m : SinterModule) (target : UInt16) (k : Nat) (st : ExecState) :
+    runSteps k m st = runSteps k {m with entryFunc := target} st := by
+  induction k generalizing st with
+  | zero => rfl
+  | succ k ih =>
+    have eq : stepState m st = stepState {m with entryFunc := target} st := rfl
+    rw [runSteps,runSteps,eq]
+    split <;> first | rfl | exact ih _
+
+theorem invoke_forward {m : SinterModule} {args vs hi fuel fn target out snaps}
+    (row : m.funcs[m.entryFunc.toNat]? = some fn) (check : forward fn = some target)
+    (arityTarget : arity {m with entryFunc := target} = 1)
+    (ev : invoke (fuel+1) m args vs hi snaps = some out) :
+    args.length = 1 ∧ ∃ hi', invoke fuel {m with entryFunc := target} args vs hi' snaps = some out := by
+  unfold forward at check
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def] at check
+  obtain ⟨_,g,sl,slot,h⟩ := check
+  split at h <;> try contradiction
+  cases h
+  simp only [guard,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at g
+  split at g <;> try contradiction
+  rename_i ok
+  obtain ⟨⟨regs,b⟩,formals⟩ := ok
+  obtain ⟨hf,atFn⟩ := Array.getElem?_eq_some_iff.mp row
+  obtain ⟨hb,atB⟩ := Array.getElem?_eq_some_iff.mp b
+  unfold invoke at ev
+  simp only [dite_eq_left hf,atFn,dite_eq_left hb,atB,formals,regs] at ev
+  split at ev <;> try contradiction
+  rename_i len
+  have one : args.length = 1 := (beq_iff_eq.mp len).symm
+  refine ⟨one,?_⟩
+  obtain ⟨x,rfl⟩ := List.length_eq_one_iff.mp one
+  let st : ExecState := ⟨m.entryFunc,0,0,#[x,0],hi,[],vs,snaps⟩
+  change runSteps (fuel+1) m st = _ at ev
+  rw [runSteps] at ev
+  unfold stepState stepWith at ev
+  simp only [st,dite_eq_left hf,atFn,show (0 : UInt16).toNat = 0 from rfl,dite_eq_left hb,
+    show (0 : UInt32).toNat = 0 from rfl,slot,formals] at ev
+  have hc : target.toNat < m.funcs.size := by
+    apply Classical.byContradiction; intro hn
+    rw [dite_eq_right hn] at ev; contradiction
+  rw [dite_eq_left hc] at ev
+  have hcb : 0 < m.funcs[target.toNat].blocks.size := by
+    apply Classical.byContradiction; intro hn
+    rw [dite_eq_right hn] at ev; contradiction
+  rw [dite_eq_left hcb] at ev
+  cases formal : m.funcs[target.toNat].getArgs m.funcs[target.toNat].blocks[0].paramsOff
+      m.funcs[target.toNat].blocks[0].paramsCnt with
+  | none => rw [formal] at ev; contradiction
+  | some ys =>
+    rw [formal] at ev
+    change (entryFormals m.funcs[target.toNat]!).length = 1 at arityTarget
+    rw [getElem!_pos m.funcs _ hc,entryFormals,ite_eq_left hcb,
+      getElem!_pos m.funcs[target.toNat].blocks 0 hcb,formal] at arityTarget
+    change ys.length = 1 at arityTarget
+    refine ⟨bindParamsHi m.funcs[target.toNat].numRegs.toNat
+      (Array.replicate m.funcs[target.toNat].numRegs.toNat 0) ys ([0].map (rdReg hi)),?_⟩
+    simp only [invoke,dite_eq_left hc,dite_eq_left hcb,formal,arityTarget,List.length_singleton,
+      beq_self_eq_true,↓reduceIte]
+    rw [← reroot]
+    exact ev
+
+theorem invoke_arity {m : SinterModule} {args vs k out hi snaps}
+    (ev : invoke k m args vs hi snaps = some out) : arity m = args.length := by
+  unfold invoke at ev
   split at ev <;> try contradiction
   rename_i hf
   dsimp only at ev
@@ -473,6 +568,10 @@ theorem arity_eq {m : SinterModule} {args vs k out}
   rename_i len
   rw [arity,getElem!_pos m.funcs _ hf,entryFormals,ite_eq_left hb,getElem!_pos m.funcs[m.entryFunc.toNat].blocks 0 hb,eq]
   exact beq_iff_eq.mp len
+
+theorem arity_eq {m : SinterModule} {args vs k out}
+    (ev : evalModule k m args vs = some out) : arity m = args.length :=
+  invoke_arity (hi := #[]) (snaps := []) (by rw [invoke_entry]; exact ev)
 
 /-- Live inputs of each slot, in execution order, for graph inference. -/
 def liveSets (fn : SinterFunc) (b : Liveness.Flow) (ins : List RegSet) :=
@@ -614,13 +713,13 @@ private theorem emptyModels (ρ : Values) (n : Nat) :
 
 /-- Start at a checked intermediate register bank, e.g. after a
 machine-specific prologue whose steps have already been proved. -/
-theorem simulate_at (M : Semantics a code S) {limit : Nat}
+theorem simulate_invoked (M : Semantics a code S) {limit : Nat}
     {g : Graph I} {m : SinterModule} {entry : Cursor} {initial : S}
     (ok : supportedCfgFragmentAt limit a code g m entry = true)
     {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
     (start : args.length ≤ limit → M.ready initial entry.addr ∧
       Holds (fun r => args[r.toNat]?.getD 0) entry.bank (M.file initial))
-    (ev : evalModule fuel m args ar = some out) :
+    {hi : Array UInt64} {snaps : List ObserveSnap} (ev : invoke fuel m args ar hi snaps = some out) :
     ∃ v sn t, out = .returned v ar sn ∧ M.reach initial t ∧ M.final t v := by
   unfold supportedCfgFragmentAt at ok
   split at ok <;> try contradiction
@@ -635,7 +734,7 @@ theorem simulate_at (M : Semantics a code S) {limit : Nat}
   obtain ⟨⟨⟨small,arity⟩,bounds⟩,n,hn,hmatch⟩ := ok
   obtain ⟨h0,hfn⟩ := Array.getElem?_eq_some_iff.mp hm
   obtain ⟨h1,heq⟩ := Array.getElem?_eq_some_iff.mp hb
-  unfold evalModule at ev
+  unfold invoke at ev
   simp only [dite_eq_left h0,hfn,dite_eq_left h1,
     heq,hf] at ev
   split at ev <;> try contradiction
@@ -656,10 +755,20 @@ theorem simulate_at (M : Semantics a code S) {limit : Nat}
   have epos := congrArg Point.block ep
   have epc := congrArg Point.pc ep
   obtain ⟨v,sn,t,done,rt,ht⟩ := simulate_steps M hm (List.all_eq_true.mp hall) hn
-    (st := { funcId := m.entryFunc, blkId := 0, pc := b.startOp, frames := [], snaps := [], arenas := ar,
-             regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
+    (st := { funcId := m.entryFunc, blkId := 0, pc := b.startOp, frames := [], snaps, arenas := ar,
+             regsHi := hi, regs := bindParams (Array.replicate fn.numRegs.toNat 0) fs args })
     ⟨rfl,epos,epc,rfl,hbind.1.trans (by simp)⟩ (ea ▸ hs) ga ev
   exact ⟨v,sn,_,done,M.trans rs rt,ht⟩
+
+theorem simulate_at (M : Semantics a code S) {limit : Nat}
+    {g : Graph I} {m : SinterModule} {entry : Cursor} {initial : S}
+    (ok : supportedCfgFragmentAt limit a code g m entry = true)
+    {args : List UInt64} {fuel : Nat} {ar : Array ArenaView} {out : StepOutcome}
+    (start : args.length ≤ limit → M.ready initial entry.addr ∧
+      Holds (fun r => args[r.toNat]?.getD 0) entry.bank (M.file initial))
+    (ev : evalModule fuel m args ar = some out) :
+    ∃ v sn t, out = .returned v ar sn ∧ M.reach initial t ∧ M.final t v :=
+  simulate_invoked M ok start (hi := #[]) (snaps := []) (by rw [invoke_entry]; exact ev)
 
 theorem simulate_from_with (M : Semantics a code S) {limit : Nat}
     (start : ∀ args : List UInt64, args.length ≤ limit → M.ready (M.entry args) a.base ∧
