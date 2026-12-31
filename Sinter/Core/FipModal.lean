@@ -8,16 +8,7 @@ set_option autoImplicit false
 namespace Sinter.Core
 open Perceus Perceus.CallArity
 
-inductive FIPGrade where
-  | zero | uniq | lin | linExact | omega | bot
-  deriving BEq, DecidableEq, Repr, Inhabited
-
 namespace FIPGrade
-
-def add : FIPGrade → FIPGrade → FIPGrade
-  | .zero, b | b, .zero => b
-  | .lin, .lin | .lin, .omega | .omega, .lin | .omega, .omega => .omega
-  | _,_ => .bot
 
 def mul : FIPGrade → FIPGrade → FIPGrade
   | .zero,_ | _,.zero => .zero
@@ -375,6 +366,43 @@ theorem analyzeFip_zero_net (d : AnfFunDecl) (h : (analyzeFip d).isFip)
     (path : Prefix i (costs (owned d) none d.body) released allocated) :
     allocated ≤ released := by
   simpa using path.bound (analyzeFip_sound d h)
+
+/-- A traced allocation supplies no release credit in any slab class.
+    In particular, a repeated projection never makes an owned reset
+    available, even when all the fields are immediate. -/
+theorem traced_no_credit {s : VarBits} {x : AnfVar} {tag : UInt16}
+    {fs : List AnfAtom} {b : AnfExp}
+    (ok : LowerM.Trace.eligible s x (.ctorBox tag fs) b = true)
+    (balance : CreditVec) (c : SlabClass) :
+    LowerM.Trace.grade x b = .omega ∧
+    (Resource.mk (LowerM.Trace.grade x b) balance).release c = none := by
+  simp only [LowerM.Trace.eligible, Bool.and_eq_true] at ok
+  have g := ok.2
+  cases h : LowerM.Trace.grade x b <;> rw [h] at g <;> first | exact ⟨rfl,rfl⟩ | contradiction
+
+/-- The ANF gate never accepts an unknown child, even as one field
+    among several known scalars. -/
+theorem traced_fields {s : VarBits} {x : AnfVar} {tag : UInt16}
+    {fs : List AnfAtom} {b : AnfExp}
+    (ok : LowerM.Trace.eligible s x (.ctorBox tag fs) b = true)
+    {y : AnfVar} (field : AnfAtom.var y ∈ fs) : s.contains y = true := by
+  simp only [LowerM.Trace.eligible, Bool.and_eq_true, List.all_eq_true] at ok
+  exact ok.1.2 _ field
+
+/-- A reset in either arm, a counted child, a captured pointer, or a
+    reentrant call with a live continuation must veto the fast path. -/
+theorem traced_eligibility_checks :
+    let box := AnfRhs.ctorBox 3 [.scalar 5]
+    let read := AnfExp.letVal 2 (.projField 1 0) (.drop 1 (.ret (.var 2)))
+    let test := LowerM.Trace.eligible {} 1
+    test box (.dup 1 (.drop 1 read)) = true ∧
+    test box (.ifScalar (.var 0) read (.reset 3 1 1 [2] (.ret (.var 2)))) = false ∧
+    test (.ctorBox 3 [.scalar 5,.var 4]) read = false ∧
+    test box (.dup 1 (.drop 1 (.ret (.var 1)))) = false ∧
+    test box (.letVal 3 (.directCall 4 []) read) = false ∧
+    test box (.dup 1 (.letVal 2 (.projField 1 0)
+      (.letVal 3 (.directCall 4 []) (.drop 1 (.ret (.var 2)))))) = true ∧
+    test (.reuseCtor 2 3 [.scalar 5]) read = false := by decide +kernel
 
 namespace PartialEscape
 open GaloisFixpoint.Demand

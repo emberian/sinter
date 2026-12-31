@@ -46,6 +46,22 @@ flat 64-bit register/word `SinterSSA`:
 
 set_option autoImplicit false
 
+namespace Sinter.Core
+/-- Shared demand lattice for ownership lowering and FIP certificates. -/
+inductive FIPGrade where
+  | zero | uniq | lin | linExact | omega | bot
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+namespace FIPGrade
+
+def add : FIPGrade → FIPGrade → FIPGrade
+  | .zero, b | b, .zero => b
+  | .lin, .lin | .lin, .omega | .omega, .lin | .omega, .omega => .omega
+  | _,_ => .bot
+
+end FIPGrade
+end Sinter.Core
+
 namespace Sinter.Perceus
 
 open Sinter.Ir.Slab
@@ -2693,6 +2709,7 @@ def runtimeSweepIdx      : UInt16 := ArrayLayout.get + 2
 def runtimePerformIdx    : UInt16 := ArrayLayout.get + 3
 def runtimeTransferIdx   : UInt16 := ArrayLayout.get + 4
 def runtimeSatbLogIdx    : UInt16 := 20
+def runtimeIncinTickIdx  : UInt16 := 31
 def runtimeProcessIdx    : UInt16 := ByteOp.prepare + 1
 
 /-- Tagged scalar metadata word stored at `[clos + 8]` of a `closureObjTag` PAP heap object:
@@ -2932,6 +2949,8 @@ structure LowerSt where
   localRowReg : Option VReg := none
   /-- SSA register identity survives shadowing. Only these edges need releases. -/
   frameBoxes : List (VReg × List UInt32) := []
+  /-- Defining registers of local, unowned leaves. -/
+  traced : List (AnfVar × VReg) := []
   results : List (VReg × List VReg) := []
   failure? : Option String := none
   /-- Result register to (owner, untagged length). SSA identities are
@@ -2955,16 +2974,16 @@ instance : Monad LowerM where
   pure a := ⟨fun s => (a, s)⟩
   bind m f := ⟨fun s =>
     match m.run s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩) =>
-      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, traced, results, err, lengths⟩) =>
+      (f a).run ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, traced, results, err, lengths⟩⟩
 
 instance : MonadStateOf LowerSt LowerM where
   get := ⟨fun s => (s, s)⟩
   set s' := ⟨fun _ => ((), s')⟩
   modifyGet f := ⟨fun s =>
     match f s with
-    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩) =>
-      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, results, err, lengths⟩)⟩
+    | (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, traced, results, err, lengths⟩) =>
+      (a, ⟨rt, bl, sl, ar, cb, cs, po, pc, tp, lt, vm, jm, no, origins, bf, profileHeap, pool, ap, a2, a3, rf, ly, wa, tc, ds, loop, fp, fc, cp, dropFn, lr, boxes, traced, results, err, lengths⟩)⟩
 
 namespace LowerM
 
@@ -3413,12 +3432,13 @@ private def loadFieldsWithOrig (sr : VReg) (vars : List AnfVar) (body : AnfExp) 
     LowerM (List VReg × List (AnfVar × VReg)) := do
   let l := (← get).layout
   let raw := l.rawReads
+  let leaf := (← get).traced.any fun (_,r) => r == sr
   let mut scanned := []
   let mut orig := []
   for (v,i) in vars.zipIdx do
     if expMentionsVar v body then
       let fr ← readField sr v i
-      bindAnfVar v fr
+      bindAnfVar v fr leaf
       if !raw.contains v then scanned := fr :: scanned
       let retagged := raw.contains v && !l.wide.contains v
       orig := (v, if retagged then noReg else fr) :: orig
@@ -3466,6 +3486,8 @@ private def acquireHeap (ptr : VReg) (off : UInt32) : LowerM VReg := do
 private def freeLocalShell (p row : VReg) : LowerM Unit := do
   let localSlot ← reserve
   let check ← reserve
+  let epoch ← reserve
+  let inspect ← reserve
   let push ← reserve
   let slow ← reserve
   let done ← reserve
@@ -3491,9 +3513,17 @@ private def freeLocalShell (p row : VReg) : LowerM Unit := do
   let addr ← alu .add64 seg (← aluImm .lshr64 cursor 3)
   let bit ← alu .shl64 (← emitConst 1) slot
   let owned ← emitHeapLoad addr 256
-  let marks ← acquireHeap addr 512
-  let allow ← alu .and64 owned (← alu .xor64 marks (← emitConst 0xffffffffffffffff))
-  branch (← alu .and64 bit allow) push slow
+  branch (← alu .and64 bit owned) epoch slow
+  enter epoch
+  -- Promotion clears ownership before publication. Only a handshake
+  -- enables marking. Its sequence goes odd before the phase changes,
+  -- and the marker cannot pass the owner's acknowledgement here.
+  let z ← emitConst 0
+  let seq ← acquireHeap z 200
+  let phase ← acquireHeap z 128
+  branch (← alu .or64 seq phase) inspect push
+  enter inspect
+  branch (← alu .and64 bit (← acquireHeap addr 512)) slow push
   enter push
   if (← get).profileHeap then
     let _ ← emitCallSlot Runtime.Flight.freeIdx [shift,p]
@@ -4640,6 +4670,105 @@ def frameEligible (ds : Array AnfFunDecl) (x : AnfVar) (rhs : AnfRhs) (body : An
       !atomTouchesVar x a || (mode == .borrowed && !d.layout.wide.contains p &&
         localUses p false (fun _ _ => false) d.body)) body
 
+/-! The grade calculation lives at the ANF boundary, below the Core
+    passes which use it to prove the credit rules. Only a known scalar
+    field can be forgotten without releasing a child. In particular a
+    borrowed buffer is still a pointer and must not pass this gate. -/
+namespace Trace
+
+open Sinter.Core
+
+private def demand (used : Bool) : FIPGrade := if used then .lin else .zero
+
+mutual
+/-- A local reader can inspect the tag and project fields. Reject every
+    publication, reset, captured join and call with a live continuation.
+    A call can run another mutator allocation with its own root map. -/
+private def uses (rc : Bool) (x : AnfVar) : AnfExp → FIPGrade
+  | .letVal y r b _ =>
+    if x == y then .bot else
+    let read := rhsTouchesVar x r
+    match r with
+    | .projField .. | .runtimeCall .objectTag _ => (demand read).add (uses rc x b)
+    | .directCall .. | .dispatch .. | .applyN .. | .runtimeCall (.process _) _ =>
+      if read || uses false x b != .zero then .bot else .zero
+    | _ => if read then .bot else uses rc x b
+  | .dup v b | .drop v b => (demand (rc && x == v)).add (uses rc x b)
+  | .reset t v _ ys b =>
+    if x == t || x == v || ys.contains x then .bot else uses rc x b
+  | .dropReuse t b => if x == t then .bot else uses rc x b
+  | .ifScalar c l r =>
+    if atomTouchesVar x c then .bot else (uses rc x l).add (uses rc x r)
+  | .cases v as d =>
+    (demand (v == x)).add ((arms rc x as).add (match d with
+      | none => .zero | some b => uses rc x b))
+  | e => if expMentionsVar x e then .bot else .zero
+
+private def arms (rc : Bool) (x : AnfVar) : List AnfAlt → FIPGrade
+  | [] => .zero
+  | .mk _ _ ps b :: rest =>
+    if ps.contains x then .bot else (uses rc x b).add (arms rc x rest)
+end
+
+/-- RC operations count towards the cost of sharing. After selection
+    they disappear, so they contribute nothing to safepoint liveness. -/
+def grade (x : AnfVar) (b : AnfExp) : FIPGrade := uses true x b
+
+def eligible (scalars : VarBits) (x : AnfVar) (r : AnfRhs) (b : AnfExp) : Bool :=
+  match r with
+  | .ctorBox tag fs =>
+    tag < handleObjTag && !fs.isEmpty && fs.length ≤ 6 &&
+    fs.all (fun | .scalar _ => true | .var v => scalars.contains v) &&
+    grade x b == .omega
+  | _ => false
+
+/-- Match the defining register as well as the source name. Sibling
+    alternatives restore their own bindings and cannot inherit a root. -/
+def known (s : LowerSt) (x : AnfVar) : Bool :=
+  (s.bindings.lookup x).any fun r => s.traced.contains (x,r)
+
+/-- Only the slow edge is a safepoint. A second live predecessor would
+    exceed the one-root ABI, so keep the new allocation counted there. -/
+private def roots (s : LowerSt) (b : AnfExp) : List VReg :=
+  s.traced.filterMap fun (x,r) =>
+    if s.bindings.lookup x == some r && uses false x b != .zero then some r else none
+
+def plan (s : LowerSt) (x : AnfVar) (r : AnfRhs) (b : AnfExp) : Option VReg := do
+  guard (s.baseFuncs > runtimeIncinTickIdx.toNat && !s.profileHeap && s.tmc.isNone &&
+    s.closed.enabled && eligible s.bindings.scalars x r b)
+  match roots s b with
+  | [] => return noReg
+  | [p] => return p
+  | _ => none
+
+end Trace
+
+/-- The lease consists of contiguous, unowned 64-byte slots. Even a
+    virgin allocation publishes only the final header, with zero RC.
+    The slow edge hands the collector the sole possible live root. -/
+private def traceBox (dst : AnfVar) (tag : UInt16) (raw : Nat) (regs : List VReg)
+    (root : VReg) : LowerM VReg := do
+  let z ← emitConst 0
+  let row ← getLocalRow z
+  let head ← emitHeapLoad row 240
+  let limit ← emitHeapLoad row 248
+  let bump ← reserve
+  let refill ← reserve
+  let done ← reserve true
+  branch (← cmp .ult head limit) bump refill
+  enter bump
+  emitHeapStore row (← aluImm .add64 head 64) 240
+  jump done [head]
+  enter refill
+  jump done [← emitCallSlot runtimeIncinTickIdx [if root == noReg then z else root]]
+  enter done
+  let p := done.regs[0]!
+  incrementCounter row 24
+  storeFields p regs
+  emitHeapStore p (← emitConst (packSplitObjHdr 0 tag (regs.length - raw).toUInt8 raw.toUInt8)) 0
+  modify fun s => {s with traced := (dst,p) :: s.traced}
+  return p
+
 private def frameRow (row : VReg) : LowerM VReg := do
   aluImm .add64 (← aluImm .lshr64 row 1) frameBase
 
@@ -4713,7 +4842,8 @@ private def invalidResult (msg : String) : LowerM VReg := do
   return noReg
 
 def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
-    (privateShell : Bool := false) (storage : Option SlotRep := none) : LowerM VReg := do
+    (privateShell : Bool := false) (storage : Option SlotRep := none)
+    (traceRoot : Option VReg := none) : LowerM VReg := do
   let layout := (← get).layout
   let rep := storage.getD (layout.rep dst)
   let wide := rep.wide
@@ -4753,6 +4883,8 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
     if !hasRuntime then return ← emitConst (tagScalar tag.toUInt64)
     if let .reuseCtor reuseVar .. := rhs then
       return ← emitReuse (← resolveAtom (.var reuseVar)) tag fields fRegs raw
+    if let some root := traceRoot then
+      return ← traceBox dst tag raw fRegs root
     if rep == .localScratchPtr && raw ≤ fields.length then return ← frameBox tag raw fields fRegs
     if !privateShell then
       if let some ptr ← emitClosed? tag raw fields fRegs then return ptr
@@ -5345,7 +5477,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
           emitDup item
           return ← lowerExpAux fuel' hasRuntime b fuse
       if let .letVal x (.projField p 0) (.dup u (.drop q b)) _ := rest then
-        let framed := (st.bindings.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
+        let framed := Trace.known st p || (st.bindings.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
         if x == u && p == q && p != x && !framed && !st.layout.rawReads.contains x then
           let ptr ← resolveAtom (.var p)
           let l ← readField ptr x 0
@@ -5355,7 +5487,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       if let some (p,x,y,b) := pairRead? rest then
         let layout := (← get).layout
         let st ← get
-        let framed := (st.bindings.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
+        let framed := Trace.known st p || (st.bindings.lookup p).any fun r => (st.frameBoxes.lookup r).isSome
         if !framed && !layout.rawReads.contains x && !layout.rawReads.contains y then
           let ptr ← resolveAtom (.var p)
           let l ← readField ptr x 0
@@ -5406,16 +5538,21 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
       -- Preserve the original raw tail for the scratch and fallback headers.
       let storage := if localBox then SlotRep.localScratchPtr
                      else if rep == .localScratchPtr then .scannedPtr 0 else rep
+      let traceRoot := if hasRuntime then Trace.plan before dst rhs body else none
       let r ← lowerRhs hasRuntime rhs dst (storage := if hasRuntime then some storage else none)
+        (traceRoot := traceRoot)
       let st ← get
-      bindAnfVar dst r (rcFreeRhs (indexDecls st.decls) st.bindings.scalars rhs)
+      let field := match rhs with
+        | .projField x _ => Trace.known before x
+        | _ => false
+      bindAnfVar dst r (field || rcFreeRhs (indexDecls st.decls) st.bindings.scalars rhs)
       lowerExpAux fuel' hasRuntime body fuse
     | .dup v body =>
-      if hasRuntime && !(← get).bindings.scalars.contains v then
+      if hasRuntime && !(← get).bindings.scalars.contains v && !Trace.known (← get) v then
         emitDup (← resolveAtom (.var v))
       lowerExpAux fuel' hasRuntime body fuse
     | .drop v body =>
-      if hasRuntime && !(← get).bindings.scalars.contains v then
+      if hasRuntime && !(← get).bindings.scalars.contains v && !Trace.known (← get) v then
         let p ← resolveAtom (.var v)
         match (← get).frameBoxes.lookup p with
         | some edges => releaseFrame p edges
