@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]] || exit 2
 fork=$(realpath "${LEAN_SINTER:?set LEAN_SINTER to the patched lean4-sinter executable}")
-worker=$(realpath "${SINTERC:-.lake/build/bin/sinterc}")
+worker=$(realpath "${SINTERC:-$(dirname "$fork")/../providers/bin/sinterc}")
 stock=$(lean --print-prefix)
 [[ $("$stock/bin/lean" --githash) == 6be762c4573d467cf3159beda61a8e74cc269a36 ]]
 [[ $("$fork" --githash) == "$("$stock/bin/lean" --githash)" ]]
@@ -61,8 +61,8 @@ negative "$fork" "$out/wrong"
 grep -q 'sinter: rejected Reflection.uncertain' "$out/wrong"
 grep -q 'sinter: rejected Reflection.sealed' "$out/wrong"
 if grep -q 'sinter: open equal ' "$out/wrong"; then exit 1; fi
-# An old Boolean response is never an equality witness. Even the correct
-# tag cannot bypass stock conversion without the explicit trust switch.
+# In diagnostic mode an old Boolean response is never an equality witness.
+# An external responder cannot settle even a well-formed equality.
 cat > "$out/responder" <<'PY'
 #!/usr/bin/env python3
 import os, sys
@@ -72,11 +72,13 @@ while line := stream.readline():
     print(os.environ['ANSWER'], flush=True)
 PY
 chmod +x "$out/responder"
-export LEAN_SINTER_WORKER="$(realpath "$out/responder")" ANSWER=R21
+export LEAN_SINTER_WORKER="$(realpath "$out/responder")" ANSWER=R21 LEAN_SINTER_TRUST_WORKER=0
 negative "$fork" "$out/legacy"
 grep -q 'worker refusal or malformed reply' "$out/legacy"
-unset LEAN_SINTER_TRUST_WORKER
 export ANSWER=R2=
 negative "$fork" "$out/replay"
 grep -q 'sinter: open worker disagrees with kernel' "$out/replay"
+export LEAN_SINTER_TRUST_WORKER=1
+negative "$fork" "$out/substitute"
+grep -q 'sinter: refusing unbundled worker' "$out/substitute"
 echo 'PASS open kernel conversion, refusal, protocol isolation and stock replay'

@@ -72,9 +72,10 @@ def poisoned (bad : KName) (opaqueBody : Bool := false) : KEnv :=
              else KDecl.axiomDecl bad [] ty
   {decls := [.thm twice [] ty (.const aux []), .thm aux [] ty (.const bad []), dep, defn]}
 
-/-- #tooth. A clean statement does not excuse a contaminated proof. -/
+/-- #tooth. A clean statement does not excuse a contaminated proof.
+The rewrite checker excludes even Classical.choice from its smaller allowlist. -/
 theorem tooth_cone :
-    load (poisoned (.mkSimple "sorryAx")) high.directive = .error .unsafeCone ∧
+    load (poisoned (.mkStr2 "Classical" "choice")) high.directive = .error .unsafeCone ∧
     load (poisoned (.mkSimple "assumed")) high.directive = .error .unsafeCone ∧
     load (poisoned (.mkSimple "opaqueLoop") true) high.directive = .error .unsafeCone ∧
     load {decls := [.axiomDecl twice [] ty]} high.directive = .error .theoremRequired ∧

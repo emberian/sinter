@@ -983,11 +983,18 @@ def namedProp (env : KEnv) (n : KName) (us : List KLevel) : Bool :=
     | some it => propFamily (it.type.instLevels (it.levelParams.zip us))
     | none => false
 
+/-- Type aliases such as outParam can hide the telescope of a bound
+predicate. Only unfold a transparent head in type position. -/
+private def binderType (env : CompileEnv) (t : KExpr) : KExpr :=
+  match t with
+  | .app .. | .letE .. => TypedCore.typeHead env 4 t
+  | _ => t
+
 def zeroType (env : KEnv) (ctx : List Binder) : KExpr → Bool
   | .sort _ => true
-  | .forallE _ a b =>
-    zeroType env (⟨false, propFamily a, [], a⟩ :: ctx) b
-  | .app f _ => zeroType env ctx f
+  | .forallE _ a b | .letE _ a _ b =>
+    zeroType env (⟨false, propFamily (binderType env a), [], a⟩ :: ctx) b
+  | e@(.app f _) => zeroType env ctx f || isTypeOrMotiveFormer (binderType env e)
   | .bvar i => (ctx[i]?).any Binder.propFamily
   | .const n us => namedProp env n us
   | _ => false
@@ -995,20 +1002,21 @@ def zeroType (env : KEnv) (ctx : List Binder) : KExpr → Bool
 def domains (env : KEnv) (ctx : List Binder) : KExpr → Mask
   | .forallE _ a b =>
     let z := zeroType env ctx a
-    z :: domains env (⟨z, propFamily a, [], a⟩ :: ctx) b
+    z :: domains env (⟨z, propFamily (binderType env a), [], a⟩ :: ctx) b
   | _ => []
 
 def binder (env : KEnv) (ctx : List Binder) (ty : KExpr) : Binder :=
-  ⟨zeroType env ctx ty, propFamily ty, domains env ctx ty, ty⟩
+  ⟨zeroType env ctx ty, propFamily (binderType env ty), domains env ctx ty, ty⟩
 
 /-- A proof of a bound predicate must supply its entire telescope.
 A proposition or a type family is itself a type, not a proof. -/
 def proofDomain (env : CompileEnv) (ctx : List KExpr) : KExpr → Bool
-  | .forallE _ a b => proofDomain env (a :: ctx) b
+  | .forallE _ a b | .letE _ a _ b => proofDomain env (a :: ctx) b
   | e =>
     match e.getAppFnArgs with
     | (.bvar i, args) => ctx[i]?.any fun t =>
-      codomainIsAlwaysSortZero t && (binderTypes t).length == args.length
+      let ty := binderType env t
+      codomainIsAlwaysSortZero ty && (binderTypes ty).length == args.length
     | (.const _ (_ :: _), _) =>
       -- A polymorphic type former such as autoParam can return Prop
       -- at this instantiation, even when its generic result is Sort u.

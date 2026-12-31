@@ -10,7 +10,7 @@ checker="$root/bin/leanchecker"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-unset LEAN_SINTER_WORKER LEAN_SINTER_TRACE LEAN_SINTER_TRUST_WORKER
+unset LEAN_SINTER_WORKER LEAN_SINTER_TRACE LEAN_SINTER_TRUST_WORKER LEAN_SINTER_RECHECK
 export LEAN_SYSROOT="$stock" LEAN_PATH="$PWD" LEAN_NUM_THREADS=1
 # Force a worker query even on this small prelude-only fixture.
 export LEAN_SINTER_FUEL=512
@@ -25,11 +25,13 @@ cat > Count.lean <<'EOF'
 prelude
 import Init.Prelude
 noncomputable def countDown : Nat → Bool := Nat.rec true (fun _ prev => prev)
+noncomputable def countFalse : Nat → Bool := Nat.rec false (fun _ prev => prev)
 EOF
 cat > Valid.lean <<'EOF'
 prelude
 import Count
 theorem countOk : Eq (countDown 1100) true := Eq.refl true
+theorem countNo : Eq (countFalse 1100) false := Eq.refl false
 EOF
 cat > Forge.lean <<'EOF'
 import Lean
@@ -55,6 +57,7 @@ for trust in 0 1; do
     LEAN_SINTER_TRUST_WORKER=$trust LEAN_SINTER_TRACE=1 "$checker" --fresh -v Valid > good 2>&1
     grep -Fx 'replaying Valid with --fresh' good
     grep -E '^sinter: native worker_us=[0-9]+ bool=1$' good
+    grep -E '^sinter: native worker_us=[0-9]+ bool=0$' good
 done
 
 reject() {
@@ -79,10 +82,17 @@ for size in sys.stdin.buffer:
     print(os.environ['TEST_REPLY'], flush=True)
 EOF
 chmod +x stub
-reject missing env LEAN_SINTER_WORKER="$PWD/missing" LEAN_SINTER_TRACE=1 "$checker"
-grep -Fx 'sinter: fallback' missing.out
-reject malformed env LEAN_SINTER_WORKER="$PWD/stub" TEST_REPLY=R2? LEAN_SINTER_TRACE=1 LEAN_SINTER_TRUST_WORKER=1 "$checker"
-grep -Fx 'sinter: fallback' malformed.out
-reject wrong env LEAN_SINTER_WORKER="$PWD/stub" TEST_REPLY=R20 LEAN_SINTER_TRACE=1 "$checker"
-grep -Fx 'sinter: worker disagrees with kernel' wrong.out
-echo 'PASS fresh replay, forged declaration, missing worker, malformed reply and wrong prediction'
+# A substitute executable cannot settle even a well-formed Boolean response.
+reject wrong env LEAN_SINTER_WORKER="$PWD/stub" TEST_REPLY=R20 LEAN_SINTER_TRACE=1 LEAN_SINTER_TRUST_WORKER=1 "$checker"
+grep -Fx 'sinter: refusing unbundled worker' wrong.out
+reject missing env LEAN_SINTER_WORKER="$PWD/missing" LEAN_SINTER_TRUST_WORKER=1 "$checker"
+
+# Exercise the trusted transport too. Use a private installation for the stub.
+mkdir -p tool/bin tool/providers/bin
+cp "$checker" tool/bin/leanchecker
+cp stub tool/providers/bin/sinterc
+for reply in 'R2?' 'R2!' 'R2=' 'R2x' 'R20extra' $'R20\nR21'; do
+    reject malformed env LEAN_SINTER_WORKER="$PWD/tool/providers/bin/sinterc" TEST_REPLY="$reply" LEAN_SINTER_TRACE=1 LEAN_SINTER_TRUST_WORKER=1 "$PWD/tool/bin/leanchecker"
+    grep -Fx 'sinter: fallback' malformed.out
+done
+echo 'PASS fresh replay, both Boolean values, forged declaration, substitution and malformed replies'

@@ -517,6 +517,19 @@ private def wrappedDomain (l : KLevel) (t : KExpr) : KEnv :=
 #guard reflected (wrappedDomain .zero (.const (.mkSimple "True") [])) == some 1
 #guard (checkDecisionCone (wrappedDomain (.succ .zero) boolTy) goal).toOption.isNone
 
+-- Type-level lets can hide proofs. A wrapped predicate must be saturated.
+#guard reflected (proofCall (.letE .anonymous boolTy (lit true) (.const (.mkSimple "True") []))) ==
+  some 1
+#guard (checkDecisionCone (proofCall (.letE .anonymous boolTy (lit true) boolTy)) goal).toOption.isNone
+#guard
+  let level := KLevel.succ .zero
+  let pred := KExpr.forallE .anonymous boolTy (.sort .zero)
+  let env := wrappedDomain level pred
+  let ty := KExpr.app (.const theoremName [level]) pred
+  let slot := CicErasureSim.proofDomain env [ty]
+  slot (.app (.bvar 0) (lit true)) && !slot (.bvar 0) &&
+    !slot (.app (.app (.bvar 0) (lit true)) (lit true))
+
 -- An unknown projected telescope cannot turn a data operand into a proof.
 #guard
   let f := KExpr.proj other 0 (.bvar 0)

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean
+import Lean.Elab.Tactic.Basic
 import Sinter.Ir.WfFast
 import Sinter.Runtime.Allocator
 open Lean Elab Sinter.Ir Sinter.Runtime

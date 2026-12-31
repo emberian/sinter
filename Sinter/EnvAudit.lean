@@ -9,7 +9,7 @@ every `Sinter` module and executable root in the compiled `Lean.Environment`—e
 per-theorem `#*_verify_axioms` boilerplate:
 
 1. **`axiom.illegal` (`P0`)**: Every declaration's transitive `collectAxioms` cone must be a subset
-   of `{propext, Classical.choice, Quot.sound}` (`0 sorryAx`, `0 Lean.ofReduceBool`,
+   of `{propext, Classical.choice, Quot.sound}` (no admitted proofs, `0 Lean.ofReduceBool`,
    `0 Lean.ofReduceNat`, `0 Lean.trustCompiler`, `0` custom `axiom` declarations).
 2. **`tcb.extern` (`P0`)**: Zero `@[extern]` bindings permitted anywhere in `Sinter`.
 3. **`tcb.implemented_by` (`P0`)**: Zero user `@[implemented_by]` overrides permitted anywhere in

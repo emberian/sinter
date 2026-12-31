@@ -41,7 +41,7 @@ example : spin (Nat.beq (((UInt64.ofNat (2^64 + 3)) <<< 127) >>> 127).toNat 1 &&
 
 -- #tooth. Keep the actual BEq dictionary, its argument order and the
 -- short circuit at the first match. The default equality would fail.
-def directed : BEq Nat := ⟨fun x y => Nat.ble (x+1) y⟩
+@[instance_reducible] def directed : BEq Nat := ⟨fun x y => Nat.ble (x+1) y⟩
 example : spin (@List.elem Nat directed 3 [4,5,panicCore "unreachable"]) = true := rfl
 example : spin ((([3,1,2] : List UInt16).filter (· != 1)).getLast? == some 3) = false := rfl
 
