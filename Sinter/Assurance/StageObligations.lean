@@ -907,6 +907,8 @@ whose signatures exceed the CLI argument limit. A file-backed mapping
 additionally relates the exact executable to that same emission. -/
 inductive XMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop where
   | raw : XMapping code entry xBase code
+  | static {cfg : Launch} {img} : cfg.entry = entry →
+      writeStandaloneElf64Exe cfg code = some img → XMapping code entry base img
   | file {cfg : Launch} {names img} : cfg.entry = entry →
       writeWithSymbols cfg code names = some img → XMapping code entry base img
   | debug {cfg : Launch} {names img m wit heap sources runtime} : cfg.entry = entry →

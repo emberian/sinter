@@ -134,6 +134,18 @@ theorem text (h : L.Placed) (m : XMapping L.code L.entry L.origin L.img) :
   intro code entry origin img mapped' file'
   cases mapped' with
   | raw => exact file'
+  | static _ emitted =>
+    obtain ⟨⟨start,pad,_,header,extent,bytes⟩,_,_⟩ := writeStandaloneElf64Exe_sound _ _ _ emitted
+    intro i b hi
+    have byteAt (a : ByteArray) (k : Nat) : a[k]? = a.data[k]? := by
+      rw [getElem?_def,getElem?_def]; rfl
+    have got : img.data.toList[codeOff+i]? = some b := by
+      rw [bytes,List.getElem?_append_right]
+      · simp only [List.length_append,List.length_replicate,header,extent,Nat.add_sub_cancel_left]
+        simpa only [Array.getElem?_toList,← byteAt] using hi
+      · simp only [List.length_append,List.length_replicate,header,extent]; omega
+    have byte : img[codeOff+i]? = some b := by simpa only [Array.getElem?_toList,← byteAt] using got
+    simpa only [xBase,Nat.add_assoc] using file' _ _ byte
   | file _ emitted =>
     have launch := (writeWithSymbols_certified emitted).1
     have payload := (checkLaunch_sound _ _ _ launch).2.2.1
