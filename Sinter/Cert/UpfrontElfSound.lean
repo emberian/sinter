@@ -129,7 +129,7 @@ private theorem fixedFields (n : Nat) (tail : List UInt8) :
   · exact field_const [6, 0, 0, 0] (by bytes_rfl) (by decide +kernel)
   · exact field_const [0, 0, 0, 0, 0, 0, 0, 0] (by bytes_rfl) (by decide +kernel)
   · exact field_const [0, 0, 0, 0, 0, 0, 0, 0] (by bytes_rfl) (by decide +kernel)
-  · exact field_const [176, 0, 64, 0, 0, 0, 0, 0] (by bytes_rfl) (by decide +kernel)
+  · exact field_const (u64Bytes (base + startOff).toUInt64) (by bytes_rfl) (by decide +kernel)
 
 private theorem header_ok (img : ByteArray) (n : Nat) (tail : List UInt8)
     (pos : codeOff < n) (limit : base + n ≤ 2^32) (len : img.size = n)

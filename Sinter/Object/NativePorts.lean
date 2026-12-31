@@ -13,7 +13,9 @@ set_option autoImplicit false
 namespace Sinter.Object.Elf64Exe
 
 def base : Nat := 0x400000
-def startOff : Nat := 64 + 2 * 56
+-- Reserve the largest program header table even in the two-header image.
+-- Adding unwind information must leave the launch PC and .text fixed.
+def startOff : Nat := 64 + 4 * 56
 def codeOff : Nat := 4096
 def stackType : Nat := 0x6474e551
 

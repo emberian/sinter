@@ -16,7 +16,8 @@ def exeHeader (size : Nat) : List UInt8 :=
   u64Bytes 64 ++ u64Bytes 0 ++ u32Bytes 0 ++ u16Bytes 64 ++ u16Bytes 56 ++
   u16Bytes 2 ++ List.replicate 6 0 ++
   phdrBytes 1 5 0 base.toUInt64 size.toUInt64 size.toUInt64 4096 ++
-  phdrBytes stackType.toUInt32 6 0 0 0 0 16
+  phdrBytes stackType.toUInt32 6 0 0 0 0 16 ++
+  List.replicate (2 * 56) 0
 
 /-- Only this two-record layout is admitted. In particular no third record
     can request an interpreter or dynamic relocation. -/
@@ -203,9 +204,10 @@ open Sinter.Backend DebugSym DwarfUnwind
 
 def gnuEhFrame : UInt32 := 0x6474e550
 
--- Keep e_entry, every absolute startup address and the entire native
--- payload fixed. Four program headers fit at the end of the page gap.
-def debugPhOff := codeOff - 4*56
+-- GNU strip lays the program headers immediately after the ELF header.
+-- Keep all four records there, outside .text, so that rebuilding the
+-- section directory cannot shift the stub out from under e_entry.
+def debugPhOff := 64
 
 private def segments (limit eh hdrLen frameEnd : Nat) : ByteArray :=
   let b := phdr (CodeBuf.empty 224) 1 5 0 base.toUInt64 limit.toUInt64 limit.toUInt64 4096
@@ -235,11 +237,10 @@ private def extend (original : ByteArray) (limit eh : Nat) (t : Tables) (line : 
     base + sh + 640 < 2^32)
   let ph := segments limit eh t.header.size lines
   let head : CodeBuf := {bytes := original.extract 0 64}
-  let head := head.patchU32LE 32 debugPhOff.toUInt32 |>.patchU32LE 40 sh.toUInt32
+  let head := head.patchU32LE 40 sh.toUInt32
     |>.patchU32LE 56 (4 + 64*65536) |>.patchU32LE 60 (10 + 4*65536)
-  let b := (CodeBuf.empty (sh+640)).put head.bytes |>.padTo startOff
-    |>.put (original.extract startOff debugPhOff) |>.put ph
-    |>.put (original.extract codeOff names) |>.put labels |>.padTo eh
+  let b := (CodeBuf.empty (sh+640)).put head.bytes |>.put ph
+    |>.put (original.extract startOff names) |>.put labels |>.padTo eh
     |>.put t.header |>.padTo frame |>.put t.frames |>.put line
     |>.put info |>.put debugAbbrev |>.padTo sh
     |>.put (original.extract dir (dir+256))
@@ -257,12 +258,12 @@ def debugBounds (img original code : ByteArray) (eh : Nat) (t : Tables) : Bool :
   let sh := u64 img 40
   let sym := u64 original (u64 original 40+128+24)
   let names := u64 original (u64 original 40+256+24)
-  img.extract 0 32 == original.extract 0 32 && img.extract 48 56 == original.extract 48 56 &&
+  img.extract 0 40 == original.extract 0 40 && img.extract 48 56 == original.extract 48 56 &&
   sh+640 == img.size && u64 img 24 == base+startOff && u64 img 32 == debugPhOff &&
   u32 img 56 == 4 + 64*65536 && u32 img 60 == 10 + 4*65536 &&
   eh % 4096 == 0 && limit ≤ eh && stop ≤ sh &&
-  img.extract debugPhOff codeOff == segments limit eh t.header.size stop &&
-  img.extract startOff debugPhOff == original.extract startOff debugPhOff &&
+  img.extract debugPhOff startOff == segments limit eh t.header.size stop &&
+  img.extract startOff codeOff == original.extract startOff codeOff &&
   img.extract sh (sh+256) == original.extract (u64 original 40) (u64 original 40+256) &&
   img.extract sym names == original.extract sym names &&
   u64 img (sh+320+24) == eh && u64 img (sh+320+32) == t.header.size &&
@@ -295,7 +296,7 @@ def writeWithDebug (cfg : Launch) (code : ByteArray) (xs : Symbols)
     (sources : Sources := {}) (runtime := 0) : Option ByteArray := do
   let original ← writeWithSymbols cfg code xs
   let stub ← startBytes cfg
-  guard (startOff+stub.length ≤ debugPhOff)
+  guard (startOff+stub.length ≤ codeOff)
   let (ps,rows) ← DwarfUnwind.layout m wit code xs heap (cfg.arity != 0)
     (base+codeOff) sources runtime
   let root : Procedure := ⟨base+startOff,stub.length,⟨#[7,16]⟩⟩

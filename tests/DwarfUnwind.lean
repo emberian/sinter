@@ -88,6 +88,24 @@ private def checkPlacement : IO Unit := do
       (DwarfUnwind.emit 0x402000 ps).isSome) "missing RBP frame"
   IO.println "PASS regular and delayed frame placement"
 
+-- GNU strip rewrites the program header table at offset 64. If the table
+-- overlaps .text, it can move the stub without moving the entry address.
+private def checkStrip (img : ByteArray) (limit : Nat) : IO Unit := do
+  unless System.Platform.isLinux && System.Platform.target.startsWith "x86_64" do return
+  IO.FS.withTempDir fun dir => do
+    let exe := dir / "tree"
+    let stripped := dir / "tree.stripped"
+    IO.FS.writeBinFile exe img
+    IO.setAccessRights exe {user := {read := true,write := true,execution := true}}
+    let _ ← IO.Process.run {cmd := "strip", args := #["--strip-all","-o",stripped.toString,exe.toString]}
+    let copy ← IO.FS.readBinFile stripped
+    require (copy.size < img.size && DebugSym.u64 copy 24 == base + startOff &&
+      copy.extract startOff limit == img.extract startOff limit) "strip changed launch or payload"
+    for path in [exe,stripped] do
+      let out ← IO.Process.run {cmd := path.toString}
+      require (out == "16777216\n") s!"unexpected result from {path}: {out}"
+    IO.println "PASS original and stripped recursive ELF"
+
 def main (args : List String) : IO Unit := do
   checkTables
   checkPlacement
@@ -113,6 +131,7 @@ def main (args : List String) : IO Unit := do
   let ph := DebugSym.u64 img 32
   require (DebugSym.u32 img (ph+168) == gnuEhFrame.toNat &&
     img.extract codeOff (codeOff+code.size) == code) "program header or code changed"
+  checkStrip img (codeOff+code.size)
   if let path :: _ := args then IO.FS.writeBinFile path img
   if let _ :: probe :: _ := args then
     IO.FS.writeBinFile probe ((encStackAlloc bytes).write .empty).bytes

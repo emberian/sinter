@@ -93,9 +93,10 @@ theorem process_entry (cfg : Launch) (code img : ByteArray)
   have fixed : img.data.toList.take 64 = front := by
     let n := (codeOff + code.size).toUInt64
     have full : img.data.toList = front ++ phdrBytes 1 5 0 base.toUInt64 n n 4096 ++
-        phdrBytes stackType.toUInt32 6 0 0 0 0 16 ++ stub ++ List.replicate pad 0 ++ code.data.toList :=
+        phdrBytes stackType.toUInt32 6 0 0 0 0 16 ++ List.replicate (2 * 56) 0 ++
+        stub ++ List.replicate pad 0 ++ code.data.toList :=
       bytes
-    rw [full, List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc]
+    simp only [full, List.append_assoc]
     exact List.take_left' (by rfl)
   have read (i : Nat) (hi : i < 64) : rdByte img i = rdByteList front i := by
     unfold rdByte rdByteList
