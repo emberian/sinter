@@ -28,23 +28,64 @@ theorem distinct {ps : List Nat} {s t : BitSet} (ok : markAll ps s = some t) :
       · exact Bool.eq_false_iff.mpr h
       · exact (free y hy).2
 
+private theorem formals {d : AnfFunDecl} (ok : NoShadowDecl d = true) :
+    (d.params.map Prod.fst).Nodup := by
+  unfold NoShadowDecl at ok
+  cases h : markAll (d.params.map Prod.fst) {} with
+  | none => rw [h] at ok; cases ok
+  | some _ => exact (distinct h).1
+
+mutual
+private theorem raw_body {p : AnfModule} {Γ : Syntax.Scope} {js : Syntax.Joins} (e : AnfExp)
+    (h : Syntax.body p Γ js e = true) : Syntax.body p Γ js e false = true := by
+  cases e with
+  | letVal _ _ b _ =>
+    rw [Syntax.body,Bool.and_eq_true] at h ⊢
+    exact ⟨h.1,raw_body b h.2⟩
+  | ifScalar _ a b =>
+    simp only [Syntax.body,Bool.and_eq_true] at h ⊢
+    exact ⟨⟨h.1.1,raw_body a h.1.2⟩,raw_body b h.2⟩
+  | jp _ _ a b =>
+    simp only [Syntax.body,Bool.and_eq_true] at h ⊢
+    exact ⟨⟨⟨rfl,h.1.1.2⟩,raw_body a h.1.2⟩,raw_body b h.2⟩
+  | cases _ as d =>
+    cases d with
+    | none =>
+      simp only [Syntax.body,Bool.and_true,Bool.and_eq_true] at h ⊢
+      exact ⟨h.1,raw_arms as h.2⟩
+    | some b =>
+      simp only [Syntax.body,Bool.and_eq_true] at h ⊢
+      exact ⟨⟨h.1.1,raw_arms as h.1.2⟩,raw_body b h.2⟩
+  | _ => exact h
+private theorem raw_arms {p : AnfModule} {Γ : Syntax.Scope} {js : Syntax.Joins} (as : List AnfAlt)
+    (h : Syntax.arms p Γ js as = true) : Syntax.arms p Γ js as false = true := by
+  match as with
+  | [] => rfl
+  | .mk _ _ _ a :: bs =>
+    simp only [Syntax.arms,Bool.and_eq_true] at h ⊢
+    exact ⟨⟨h.1.1,raw_body a h.1.2⟩,raw_arms bs h.2⟩
+end
+
+/-- The post-freshening check implies every original lexical condition. -/
+theorem lexical {p : AnfModule} (scope : PureScope p) : LexicalScope p :=
+  ⟨scope.1,fun d hd => ⟨formals (scope.2 d hd).1,raw_body _ (scope.2 d hd).2⟩⟩
+
+/-- The production frontend runs the same freshener as the ownership pass. -/
+theorem hygienic {env : KEnv} {entry : KName} {p rc : AnfModule}
+    (compiled : compileKernelToAnf env entry = .ok (p,rc)) :
+    ∀ d ∈ p.funcs, NoShadowDecl d = true := by
+  obtain ⟨_,_,_,_,hp,_⟩ := frontendStages env entry p rc compiled
+  rw [hp]
+  unfold Frontend.Specialize.compileAnf
+  exact freshenModule_noShadow _
+
 /-- All formals are distinct, including those of nested and specialized workers.
 There is no typing, input, scope check or execution premise. -/
 theorem parameters {env : KEnv} {entry : KName} {p rc : AnfModule}
     (compiled : compileKernelToAnf env entry = .ok (p,rc)) :
     rc = perceusCompileModule p ∧ ∀ d ∈ p.funcs, (d.params.map Prod.fst).Nodup := by
-  obtain ⟨_,_,_,_,hp,hr⟩ := frontendStages env entry p rc compiled
-  refine ⟨hr,?_⟩
-  have clean : ∀ d ∈ p.funcs, NoShadowDecl d = true := by
-    rw [hp]
-    unfold Frontend.Specialize.compileAnf
-    exact freshenModule_noShadow _
-  intro d hd
-  have ok := clean d hd
-  unfold NoShadowDecl at ok
-  cases h : markAll (d.params.map Prod.fst) {} with
-  | none => rw [h] at ok; cases ok
-  | some _ => exact (distinct h).1
+  obtain ⟨_,_,_,_,_,hr⟩ := frontendStages env entry p rc compiled
+  exact ⟨hr,fun d hd => formals (hygienic compiled d hd)⟩
 
 /-- A terminating invocation certifies the entry and the *exact* arity,
 even when other procedures are unreachable. -/
@@ -66,7 +107,7 @@ theorem scoped_iff {env : KEnv} {entry : KName} {p rc : AnfModule}
     (compiled : compileKernelToAnf env entry = .ok (p,rc)) :
     PureScope p ↔ p.entryFunc < p.funcs.length ∧ bodies p = true := by
   refine ⟨fun h => ⟨h.1,List.all_eq_true.mpr fun d hd => (h.2 d hd).2⟩,?_⟩
-  exact fun h => ⟨h.1,fun d hd => ⟨(parameters compiled).2 d hd,List.all_eq_true.mp h.2 d hd⟩⟩
+  exact fun h => ⟨h.1,fun d hd => ⟨hygienic compiled d hd,List.all_eq_true.mp h.2 d hd⟩⟩
 
 /-- Where both semantics apply, the consumed lambda telescope has the
 same mask as the corresponding prefix of the decoded function. -/
@@ -121,7 +162,7 @@ def body (p : AnfModule) (Γ : Syntax.Scope) (js : Syntax.Joins) : AnfExp → Bo
   | .tailCall i xs => Syntax.arity p i xs.length && xs.all (Syntax.atom Γ)
   | .letVal x r b _ => Syntax.rhs p Γ r && body p (x::Γ) js b
   | .ifScalar c a b => Syntax.atom Γ c && body p Γ js a && body p Γ js b
-  | .jp j ps a b => decide ps.Nodup && body p (ps++Γ) js a &&
+  | .jp j ps a b => (js.lookup j).isNone && decide ps.Nodup && body p (ps++Γ) js a &&
       body p Γ ((j,ps.length)::js) b
   | .cases x as d => Γ.contains x && arms p Γ js as && match d with
       | none => true
@@ -137,7 +178,7 @@ def allBodies (p : AnfModule) :=
 
 def wf (p : AnfModule) :=
   p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
-    (d.params.map Prod.fst).Nodup ∧ body p (d.params.map Prod.fst) [] d.body = true
+    NoShadowDecl d = true ∧ body p (d.params.map Prod.fst) [] d.body = true
 
 end Nonrecursive
 

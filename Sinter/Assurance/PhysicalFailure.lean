@@ -185,7 +185,9 @@ theorem missing_limit : ¬ UnformattedHeap := by
     refine ⟨⟨by decide,?_⟩,rfl⟩
     intro d mem
     simp [source] at mem
-    subst d; exact ⟨.nil,rfl⟩
+    subst d
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,BitSet.contains_empty]
   have eval : Perceus.RcSound.evalRcModule 16 rc [] = .ok (.ptr 0,result) := by path_refl
   obtain ⟨log,exec⟩ := trap_log reserve_trap
   let r : Run := ⟨[],blank,64,blank.views,log,.outOfMemory⟩

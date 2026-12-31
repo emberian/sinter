@@ -119,12 +119,13 @@ theorem release_wf (tail : List SinterFunc) :
 
 /-- Only generated dispatchers remain beyond the source declarations
 and the separately verified release worker. -/
-theorem suffix (p : AnfModule) (entry : p.entryFunc < p.funcs.length)
+theorem suffix_at (p : AnfModule) (entry : p.entryFunc < p.funcs.length)
     (ok : (linked p).funcs ≠ #[])
     (user : ∀ i d f, p.funcs[i]? = some d → Emits p (d,i) f →
+      ((linked p).funcs.toList.drop runtimeFuncs.size)[i]? = some f →
       WfFast.check (linked p).funcs.toList f = true)
     (dispatcher : modHasApplyN p = true →
-      ∀ f ∈ (linked p).funcs.toList.drop (runtimeFuncs.size + p.funcs.length),
+      ∀ f ∈ (linked p).funcs.toList.drop (runtimeFuncs.size + p.funcs.length), f ≠ release →
         WfFast.check (linked p).funcs.toList f = true) :
     checkModuleWf (linked p) = true := by
   rcases linked_layout p with ⟨empty,_⟩ | ⟨_,_,_,hit⟩
@@ -144,10 +145,16 @@ theorem suffix (p : AnfModule) (entry : p.entryFunc < p.funcs.length)
       (by simp [List.getElem?_zipIdx,src])
     rw [List.getElem?_eq_getElem hi,fi] at gi
     cases gi
-    exact user _ _ _ src em
-  · cases h : modHasApplyN p with
+    apply user _ _ _ src em
+    rw [eq,List.append_assoc,List.append_assoc,
+      ← Array.length_toList (xs := runtimeFuncs),List.drop_left,
+      List.getElem?_append_left hi,List.getElem?_eq_getElem hi,fi]
+  · by_cases rel : f = release
+    · rw [rel,eq,List.append_assoc,List.append_assoc]
+      exact release_wf _
+    cases h : modHasApplyN p with
     | true =>
-      apply dispatcher h f
+      refine dispatcher h f ?_ rel
       rw [eq, List.append_assoc (runtimeFuncs.toList ++ fs), ← len,
         ← Array.length_toList (xs := runtimeFuncs), ← List.length_append,List.drop_left]
       exact mem
@@ -155,10 +162,18 @@ theorem suffix (p : AnfModule) (entry : p.entryFunc < p.funcs.length)
       rw [no h,List.append_nil] at mem
       rcases aux with rfl | rfl
       · contradiction
-      simp only [List.mem_singleton] at mem
-      rw [mem,eq,List.append_assoc,List.append_assoc]
-      exact release_wf _
+      exact (rel (List.mem_singleton.mp mem)).elim
 
+theorem suffix (p : AnfModule) (entry : p.entryFunc < p.funcs.length)
+    (ok : (linked p).funcs ≠ #[])
+    (user : ∀ i d f, p.funcs[i]? = some d → Emits p (d,i) f →
+      WfFast.check (linked p).funcs.toList f = true)
+    (dispatcher : modHasApplyN p = true →
+      ∀ f ∈ (linked p).funcs.toList.drop (runtimeFuncs.size + p.funcs.length),
+        WfFast.check (linked p).funcs.toList f = true) :
+    checkModuleWf (linked p) = true :=
+  suffix_at p entry ok (fun i d f hd em _ => user i d f hd em)
+    (fun app f hf _ => dispatcher app f hf)
 
 /-- A source-only family. Declarations can be mixed in any order and
 the entry need not be first. The last form transfers a block argument. -/

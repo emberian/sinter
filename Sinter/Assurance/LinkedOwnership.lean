@@ -66,7 +66,7 @@ theorem tooth_table_capacity (n : Nat) (big : 65535 < n) :
   constructor
   · refine ⟨⟨by simp [manyReturns]; omega,fun d hd => ?_⟩,List.all_eq_true.mpr ?_⟩
     · obtain ⟨_,rfl⟩ := List.mem_replicate.mp hd
-      exact ⟨.nil,rfl⟩
+      exact ⟨rfl,rfl⟩
     · intro d hd
       obtain ⟨_,rfl⟩ := List.mem_replicate.mp hd
       rfl

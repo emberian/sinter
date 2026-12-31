@@ -156,27 +156,102 @@ def rhs (p : AnfModule) (Γ : Scope) : AnfRhs → Bool
   | .reuseCtor .. => false
 
 mutual
-def body (p : AnfModule) (Γ : Scope) (js : Joins) : AnfExp → Bool
+def body (p : AnfModule) (Γ : Scope) (js : Joins) (e : AnfExp) (strict := true) : Bool :=
+  match e with
   | .ret a => atom Γ a
   | .jmp i xs => js.lookup i == some xs.length && xs.all (atom Γ)
   | .tailCall i xs => arity p i xs.length && xs.all (atom Γ)
-  | .letVal x r b _ => rhs p Γ r && body p (x::Γ) js b
-  | .ifScalar c a b => atom Γ c && body p Γ js a && body p Γ js b
-  | .jp j ps a b => decide ps.Nodup && body p (ps++Γ) ((j,ps.length)::js) a &&
-      body p Γ ((j,ps.length)::js) b
-  | .cases x as d => Γ.contains x && arms p Γ js as && match d with
+  | .letVal x r b _ => rhs p Γ r && body p (x::Γ) js b strict
+  | .ifScalar c a b => atom Γ c && body p Γ js a strict && body p Γ js b strict
+  | .jp j ps a b => (!strict || (js.lookup j).isNone) && decide ps.Nodup &&
+      body p (ps++Γ) ((j,ps.length)::js) a strict &&
+      body p Γ ((j,ps.length)::js) b strict
+  | .cases x as d => Γ.contains x && arms p Γ js as strict && match d with
       | none => true
-      | some b => body p Γ js b
+      | some b => body p Γ js b strict
   | _ => false
-def arms (p : AnfModule) (Γ : Scope) (js : Joins) : List AnfAlt → Bool
+def arms (p : AnfModule) (Γ : Scope) (js : Joins) (as : List AnfAlt) (strict := true) : Bool :=
+  match as with
   | [] => true
-  | .mk _ _ ps b :: bs => decide ps.Nodup && body p (ps++Γ) js b && arms p Γ js bs
+  | .mk _ _ ps b :: bs => decide ps.Nodup && body p (ps++Γ) js b strict && arms p Γ js bs strict
+end
+
+/-- Only a direct call to a multiple-result worker introduces a snapshot
+whose lanes can be read. The scalar pass has no such slots. Track their
+names separately from ordinary owners. NoShadowDecl makes this environment
+unambiguous, including in join bodies and case arms. -/
+def resultBinder (worker : Nat → Bool) (slots : Scope) (x : AnfVar) : AnfRhs → Scope
+  | .directCall i _ => if worker i then x :: slots else slots
+  | _ => slots
+
+/-- The malformed-call path emits the reserved procedure index. In
+particular a table size bound cannot make a missing operand valid. -/
+def runtimeShape (n : Nat) : RuntimeOp → Bool
+  | .numeric op => n == op.arity
+  | .scalarFp op => n == op.arity
+  | .bytes op => n == op.abi.2.length
+  | .process _ => n ≤ 2
+  | .literal _ => n == 0
+  | .natLiteral _ => true
+  | .atomicLoadU64 | .atomicFenceSeqCst | .natLow | .objectTag | .arrayPop
+  | .ref .new | .ref .get | .ref .take | .promoteShared | .recvLinear => n == 1
+  | .atomicStoreU64 | .atomicFetchAddU64 | .atomicFetchOrU64 | .exactNat _ | .natEq | .ref _ => n == 2
+  | .atomicCasU64 | .sendLinear => n == 3
+  | .perform => n == 4
+  | .flat k op => 1 ≤ k && k ≤ 8 && match op with
+    | .reserve => n == 1
+    | .literal => n % k == 0
+    | .replicate | .push => n == k + 1
+    | .set => n == k + 2
+    | .swap => n == 3
+    | .read field _ => field < k && n == 2
+
+def resultOp (scalar : Bool) (slots : Scope) : AnfRhs → Bool
+  | .runtimeCall op xs => !scalar || runtimeShape xs.length op
+  | .readResult x .. => slots.contains x
+  | .returnFields .. | .papData .. | .dispatch .. => !scalar
+  | _ => true
+
+/-- The RC pass never releases an aggregate snapshot. A call whose
+result is discarded cannot use the worker convention. -/
+def resultUsed (worker : Nat → Bool) (x : AnfVar) (b : AnfExp) : AnfRhs → Bool
+  | .directCall i _ => !worker i || expMentionsVar x b
+  | _ => true
+
+mutual
+def results (scalar : Bool) (worker : Nat → Bool) (slots : Scope) : AnfExp → Bool
+  | .letVal x r b _ => resultOp scalar slots r && resultUsed worker x b r &&
+      results scalar worker (resultBinder worker slots x r) b
+  | .jp _ ps a b => (!scalar || decide (ps.length ≤ 255)) &&
+      results scalar worker slots a && results scalar worker slots b
+  | .ifScalar _ a b => results scalar worker slots a && results scalar worker slots b
+  | .cases _ as d => resultArms scalar worker slots as && match d with
+      | none => true
+      | some b => results scalar worker slots b
+  | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => results scalar worker slots b
+  | _ => true
+def resultArms (scalar : Bool) (worker : Nat → Bool) (slots : Scope) : List AnfAlt → Bool
+  | [] => true
+  | .mk _ _ _ b :: bs => results scalar worker slots b && resultArms scalar worker slots bs
 end
 end Syntax
 
+/-- Scope before alpha conversion and without the live-label check.
+Kept for the necessity proofs and raw-source theorems. -/
+def LexicalScope (p : AnfModule) : Prop :=
+  p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
+    (d.params.map Prod.fst).Nodup ∧ Syntax.body p (d.params.map Prod.fst) [] d.body false = true
+
+/-- The frontend freshens value names before insertion. Labels are not
+renamed, so a new join must also be fresh among its lexical ancestors.
+Self-jumps in the step and continuation are still in scope. -/
 def PureScope (p : AnfModule) : Prop :=
   p.entryFunc < p.funcs.length ∧ ∀ d ∈ p.funcs,
-    (d.params.map Prod.fst).Nodup ∧ Syntax.body p (d.params.map Prod.fst) [] d.body = true
+    NoShadowDecl d = true ∧ Syntax.body p (d.params.map Prod.fst) [] d.body = true
+
+def ResultSources (p : AnfModule) : Prop :=
+  ∀ d ∈ p.funcs, Syntax.results false (fun i => p.funcs[i]?.any fun w =>
+    w.signature.returns.isSome) [] d.body = true
 
 /-- A scanned value can carry either an aligned pointer or an immediate.
 A raw word, vector, floating register or local scratch pointer has a
@@ -188,12 +263,77 @@ def taggedSlot : SlotRep → Bool
 /-- One public result and one tagged word per formal. Apply to every
 procedure, including non-entry workers. The scalar lowerer also rejects
 vector locals and encodes the parameter count in one byte. -/
-def scalarDecl (d : AnfFunDecl) : Bool :=
+def scalarSignature (d : AnfFunDecl) : Bool :=
   taggedSlot d.signature.result && d.signature.returns.isNone &&
     d.paramReps.all taggedSlot && decide (d.params.length ≤ 255) &&
     !d.layout.slots.any (fun (_,rep,_) => rep == .v128)
 
+/-- A scalar interface has no result lanes. Closure data and dispatch
+pseudo-operations must have been expanded, and every join needs a
+representable block parameter count. -/
+def scalarDecl (d : AnfFunDecl) : Bool :=
+  scalarSignature d && Syntax.results true (fun _ => false) [] d.body
+
 def ScalarABI (p : AnfModule) := p.funcs.all scalarDecl = true
+
+namespace Syntax
+
+mutual
+theorem results_of_scalar (e : AnfExp)
+    (ok : results true (fun _ => false) [] e = true) : results false (fun _ => false) [] e = true := by
+  cases e with
+  | letVal x r b rep =>
+    rw [results,Bool.and_eq_true] at ok ⊢
+    have nil : resultBinder (fun _ => false) [] x r = [] := by cases r <;> rfl
+    rw [nil] at ok ⊢
+    obtain ⟨allowed,used⟩ := Bool.and_eq_true_iff.mp ok.1
+    refine ⟨Bool.and_eq_true_iff.mpr ⟨?_,used⟩,results_of_scalar b ok.2⟩
+    cases r <;> first | rfl | contradiction
+  | jp _ _ a b =>
+    simp only [results,Bool.and_eq_true] at ok ⊢
+    exact ⟨⟨rfl,results_of_scalar a ok.1.2⟩,results_of_scalar b ok.2⟩
+  | ifScalar _ a b =>
+    rw [results,Bool.and_eq_true] at ok ⊢
+    exact ⟨results_of_scalar a ok.1, results_of_scalar b ok.2⟩
+  | cases _ as d =>
+    cases d with
+    | none =>
+      simp only [results,Bool.and_true] at ok ⊢
+      exact arms_of_scalar as ok
+    | some b =>
+      simp only [results,Bool.and_eq_true] at ok ⊢
+      exact ⟨arms_of_scalar as ok.1,results_of_scalar b ok.2⟩
+  | dup _ b | drop _ b | dropReuse _ b | reset _ _ _ _ b => exact results_of_scalar b ok
+  | _ => rfl
+
+theorem arms_of_scalar (as : List AnfAlt)
+    (ok : resultArms true (fun _ => false) [] as = true) : resultArms false (fun _ => false) [] as = true := by
+  match as with
+  | [] => rfl
+  | .mk _ _ _ b :: bs =>
+    rw [resultArms,Bool.and_eq_true] at ok ⊢
+    exact ⟨results_of_scalar b ok.1, arms_of_scalar bs ok.2⟩
+end
+end Syntax
+
+theorem ScalarABI.single {p : AnfModule} (abi : ScalarABI p) (d) (hd : d ∈ p.funcs) :
+    d.signature.returns = none := by
+  have ok := List.all_eq_true.mp abi d hd
+  simp only [scalarDecl,scalarSignature,Bool.and_eq_true,Option.isNone_iff_eq_none] at ok
+  exact ok.1.1.1.1.2
+
+/-- No extra admission check at the apex. The scalar ABI already rules
+out the reads for which ownership needs a multiple-result producer. -/
+theorem ScalarABI.resultSources {p : AnfModule} (abi : ScalarABI p) : ResultSources p := by
+  have ordinary : (fun i : Nat => p.funcs[i]?.any fun d => d.signature.returns.isSome) =
+      (fun _ => false) := by
+    funext i
+    cases h : p.funcs[i]? with
+    | none => rfl
+    | some d => simp [abi.single d (List.mem_of_getElem? h)]
+  intro d hd
+  rw [ordinary]
+  exact Syntax.results_of_scalar _ (Bool.and_eq_true_iff.mp (List.all_eq_true.mp abi d hd)).2
 
 /-- Erasure and ownership concern lexical scope even for programs that
 require another ABI. The SSA stages additionally need scalar signatures. -/
@@ -238,7 +378,7 @@ structure Owned (rc : AnfModule) (xs : List PureVal) (v : PureVal)
   exactCounts : Exact h r
 
 structure PerceusRcHeapSound : Prop where
-  insert : ∀ {p xs v k}, PureScope p → evalPureModule k p xs = some v →
+  insert : ∀ {p xs v k}, PureScope p → ResultSources p → evalPureModule k p xs = some v →
     ∃ r h, Owned (perceusCompileModule p) xs v r h
 
 abbrev Arenas := Array ArenaView

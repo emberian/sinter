@@ -16,11 +16,11 @@ open Ir Perceus Perceus.RcSound Cert Cert.LogicalRelation
 /-- A let binding can declare a vector local, so the signature check
 depends on the body and stays a premise. -/
 theorem single_wf {b : AnfExp} (scope : Syntax.body (single b) [] [] b = true)
-    (abi : ScalarABI (single b)) : PureWf (single b) := by
+    (clean : NoShadowExp {} b = true) (abi : ScalarABI (single b)) : PureWf (single b) := by
   refine ⟨⟨Nat.zero_lt_succ _,?_⟩,abi⟩
   intro d hd
   obtain rfl := List.mem_singleton.mp hd
-  exact ⟨.nil,scope⟩
+  exact ⟨clean,scope⟩
 
 /-- An odd ABI word cannot be a raw box, even if the decoder is allowed
 to choose an entirely different logical world for the returned bytes. -/
@@ -49,7 +49,7 @@ theorem valid (x : UInt64) :
     checkModuleWf (code x) = true := by
   have check : checkModuleWf (code x) = true := by
     rw [code,image,linked_wf_suffix]; witness_refl
-  refine ⟨single_wf rfl rfl,TableFits.of_wf check,?_,rfl,check⟩
+  refine ⟨single_wf rfl rfl rfl,TableFits.of_wf check,?_,rfl,check⟩
   intro d hd _
   obtain rfl := Option.some.inj hd
   exact InRange.ret

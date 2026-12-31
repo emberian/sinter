@@ -64,7 +64,9 @@ set_option maxHeartbeats 2000000
 theorem pure_wf : PureWf source := by
   refine ⟨⟨by decide,fun d hd => ?_⟩,rfl⟩
   simp only [source,List.mem_cons,List.not_mem_nil,or_false] at hd
-  rcases hd with rfl | rfl | rfl <;> exact ⟨by decide,rfl⟩
+  rcases hd with rfl | rfl | rfl <;> refine ⟨?_,rfl⟩ <;>
+      simp [unary,main,dec,route,NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,
+        AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty,BitSet.contains_insert]
 
 theorem wf : checkModuleWf code = true := by
   rw [code,linked_wf_suffix]; witness_refl

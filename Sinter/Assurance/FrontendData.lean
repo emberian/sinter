@@ -21,7 +21,7 @@ def Worker (env : KEnv) (m : AnfModule) (d : AnfFunDecl) :=
 theorem workers_wf (compiled : compileKernelToAnf env name = .ok (p,rc))
     (workers : ∀ d ∈ p.funcs, Worker env p d) {d : AnfFunDecl}
     (entry : p.funcs[p.entryFunc]? = some d) : PureScope p := by
-  refine ⟨(List.getElem?_eq_some_iff.mp entry).choose,fun w hw => ⟨(parameters compiled).2 w hw,?_⟩⟩
+  refine ⟨(List.getElem?_eq_some_iff.mp entry).choose,fun w hw => ⟨hygienic compiled w hw,?_⟩⟩
   obtain ⟨_,_,_,_,_,_,plan,eq⟩ := workers w hw
   rw [eq]
   exact plan.scope.2.2 _ (by rw [Syntax.body]; exact plan.scope.2.1)

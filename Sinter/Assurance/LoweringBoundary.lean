@@ -1,7 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.LoweringLiteral
+import Sinter.Assurance.StageDomains
 
-/-! Check each field against the current domain. In particular, a
+/-! Keep the signature-only counterexample and check execution
+against the repaired scalar domain. A
 successful RC path, a valid linked procedure and a formatted arena can
 coexist with a non-resource trap or an undecodable return. -/
 set_option autoImplicit false
@@ -19,14 +21,24 @@ namespace Boundary
 The lowerer requires a multi-result signature for this instruction. -/
 def snapshot := single (.letVal 0 (.returnFields 0 [.scalar 42]) (.ret (.var 0)))
 
-theorem tooth_snapshot :
-    PureWf snapshot ∧ TableFits (perceusCompileModule snapshot) ∧
+local macro "#tooth " id:ident " : " t:term " := " prf:term : command =>
+  `(theorem $id : $t := $prf)
+
+#tooth tooth_snapshot :
+    SignatureOnly snapshot ∧ ¬ PureWf snapshot ∧ TableFits (perceusCompileModule snapshot) ∧
     TaggedSteps (perceusCompileModule snapshot) [] ∧
     evalRcModule 8 (perceusCompileModule snapshot) [] =
       .ok (.ptr 0,{cells := #[.live 1 (.ctor 0 [.scalar 42])]}) ∧
     checkModuleWf (image snapshot) = false ∧
     ∀ n args vs, evalModule n (image snapshot) args vs = none := by
-  refine ⟨single_wf rfl rfl,by unfold TableFits; decide +kernel,?_,rfl,?_,?_⟩
+  refine ⟨⟨⟨Nat.zero_lt_succ _,?_⟩,rfl⟩,?_,by unfold TableFits; decide +kernel,?_,rfl,?_,?_⟩
+  · intro d hd
+    obtain rfl := List.mem_singleton.mp hd
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.scan,AlphaHygiene.mark,BitSet.contains_empty]
+  · intro wf
+    exact Domain.no_return_fields wf (d := snapshot.funcs[0]) (List.mem_cons_self ..)
+      (x := 0) (t := 0) (xs := [.scalar 42]) (b := .ret (.var 0)) (rep := .scannedPtr 0) .here
   · intro d hd _
     obtain rfl := Option.some.inj hd
     exact InRange.bind rfl trivial (fun _ _ => InRange.ret)
@@ -35,9 +47,9 @@ theorem tooth_snapshot :
     rw [evalModule_eq_indexed]; witness_refl
 
 theorem wf_obstruction :
-    ¬ (∀ p, PureWf p → TableFits (perceusCompileModule p) → checkModuleWf (image p) = true) := by
+    ¬ (∀ p, SignatureOnly p → TableFits (perceusCompileModule p) → checkModuleWf (image p) = true) := by
   intro check
-  obtain ⟨wf,fit,_,_,bad,_⟩ := tooth_snapshot
+  obtain ⟨wf,_,fit,_,_,bad,_⟩ := tooth_snapshot
   exact Bool.noConfusion ((check _ wf fit).symm.trans bad)
 
 /-- Inserting one let binding between the literal and the guard changes
@@ -83,16 +95,17 @@ private theorem guard_trap (vs : Arenas) :
     Allocator.observe (evalModule 24 (image boundGuard) [] vs) = .trap 96 vs := by
   rw [evalModule_eq_indexed]; witness_refl
 
-/-- The validated image takes the missing-case trap. Determinism rules
+/- The validated image takes the missing-case trap. Determinism rules
 out a different result at any other fuel, on every initial memory. -/
-theorem tooth_bound_guard :
+#tooth tooth_bound_guard :
     PureWf boundGuard ∧ TableFits (perceusCompileModule boundGuard) ∧
     TaggedSteps (perceusCompileModule boundGuard) [] ∧
     evalRcModule 16 (perceusCompileModule boundGuard) [] = .ok (.scalar 42,{}) ∧
     checkModuleWf (image boundGuard) = true ∧
     (∀ vs, Allocator.observe (evalModule 24 (image boundGuard) [] vs) = .trap 96 vs) ∧
     ∀ r : Run, r.args = [] → ¬r.exec (image boundGuard) :=
-  ⟨single_wf rfl rfl,TableFits.of_wf guard_valid,guard_range,rfl,guard_valid,guard_trap,
+  ⟨single_wf rfl (by simp [NoShadowExp,AlphaHygiene.scan,AlphaHygiene.mark,
+       AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty]) rfl,TableFits.of_wf guard_valid,guard_range,rfl,guard_valid,guard_trap,
     fun _ args => trap_excludes (n := 24) (by rw [args]; exact guard_trap _) (by decide)⟩
 
 /-- Even adding successful validation to the dynamic field would not
@@ -110,12 +123,12 @@ theorem lower_obstruction :
   exact bad r args exec
 
 theorem not_lowering : ¬ AnfToSsaLoweringSound :=
-  fun sound => wf_obstruction sound.wf
+  fun sound => lower_obstruction fun wf fit range run args _ => sound.lower wf fit range run args
 
-/-- A returned literal has no primitive on its path, so the range
+/- A returned literal has no primitive on its path, so the range
 premise holds at any width. The run is safe and its word is odd, which
 no decoding world can read as a box of the full-width source value. -/
-theorem tooth_wide_literal :
+#tooth tooth_wide_literal :
     let x : UInt64 := 0x8000000000000000
     let r := Literal.output x HeapSim.Boundary.ready
     PureWf (Literal.source x) ∧ TableFits (perceusCompileModule (Literal.source x)) ∧

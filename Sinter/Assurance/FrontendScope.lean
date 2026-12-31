@@ -90,7 +90,7 @@ theorem Renames.body_scope {s : State} {Γ Δ : Syntax.Scope} {js : Syntax.Joins
     exact ⟨⟨r.read h.1.1,body_scope a r h.1.2⟩,body_scope b (r.after (visit_done a s)) h.2⟩
   | jp j ps a b =>
     simp only [Syntax.body,visit,enter_length,Bool.and_eq_true,decide_eq_true_eq] at h ⊢
-    exact ⟨⟨entered s ps,body_scope a (r.many ps) h.1.2⟩,
+    exact ⟨⟨⟨h.1.1.1,entered s ps⟩,body_scope a (r.many ps) h.1.2⟩,
       body_scope b (r.after (Done.scope ps (visit_done a _))) h.2⟩
   | cases x as d =>
     cases d with
@@ -119,11 +119,12 @@ theorem fresh_scope (valid : m.entryFunc < m.funcs.length) (validBodies : bodies
   refine ⟨by simpa [freshenModule] using valid,?_⟩
   intro d hd
   obtain ⟨w,hw,rfl⟩ := List.mem_map.mp hd
+  refine ⟨freshenDecl_noShadow _,?_⟩
   rw [formal_names]
   have base : Renames (State.start w) [] [] := by simp [Renames]
   have ren := base.many (w.params.map Prod.fst)
   rw [List.append_nil,List.append_nil] at ren
-  exact ⟨entered _ _,Renames.body_scope w.body ren (List.all_eq_true.mp validBodies w hw)⟩
+  exact Renames.body_scope w.body ren (List.all_eq_true.mp validBodies w hw)
 
 theorem freshen_wf (h : PureScope m) : PureScope (freshenModule m) :=
   fresh_scope h.1 (List.all_eq_true.mpr fun w hw => (h.2 w hw).2)

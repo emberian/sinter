@@ -30,7 +30,9 @@ theorem simple_stages {p : AnfModule} (entry : p.entryFunc < p.funcs.length)
       checkModuleWf (linked (perceusCompileModule p)) = true) := by
   refine ⟨⟨⟨entry,?_⟩,List.all_eq_true.mpr ?_⟩,?_,?_,TableFits.of_wf⟩
   · intro d hd
-    cases shapes d hd <;> exact ⟨by simp,rfl⟩
+    cases shapes d hd <;> refine ⟨?_,rfl⟩ <;>
+      simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,
+        AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty,BitSet.contains_insert]
   · intro d hd
     cases shapes d hd <;> rfl
   · intro xs v k run

@@ -44,16 +44,16 @@ theorem control_owned {m : AnfModule} {xs : List PureVal} {v : PureVal} {k : Nat
     ∃ r h, Owned (perceusCompileModule m) xs v r h :=
   owned_of_sound (structured_sound src clean run)
 
-private theorem atom_scope {Γ : Syntax.Scope} {a : AnfAtom} {i : AnfVar}
+theorem atom_scope {Γ : Syntax.Scope} {a : AnfAtom} {i : AnfVar}
     (ok : Syntax.atom Γ a = true) (use : atomTouchesVar i a = true) : i ∈ Γ := by
   cases a <;> simp_all [Syntax.atom,atomTouchesVar]
 
-private theorem atoms_scope {Γ : Syntax.Scope} {xs : List AnfAtom} {i : AnfVar}
+theorem atoms_scope {Γ : Syntax.Scope} {xs : List AnfAtom} {i : AnfVar}
     (ok : xs.all (Syntax.atom Γ) = true) (use : xs.any (atomTouchesVar i) = true) : i ∈ Γ := by
   obtain ⟨a,m,h⟩ := List.any_eq_true.mp use
   exact atom_scope (List.all_eq_true.mp ok a m) h
 
-private theorem rhs_scope {m : AnfModule} {Γ : Syntax.Scope} {r : AnfRhs}
+theorem rhs_scope {m : AnfModule} {Γ : Syntax.Scope} {r : AnfRhs}
     {as : List AnfAtom} {i : AnfVar} (op : Op r as) (ok : Syntax.rhs m Γ r = true)
     (use : rhsTouchesVar i r = true) : i ∈ Γ := by
   cases op <;> simp only [Syntax.rhs,rhsTouchesVar,Bool.and_eq_true,Bool.or_eq_true] at ok use
@@ -69,8 +69,8 @@ private theorem rhs_scope {m : AnfModule} {Γ : Syntax.Scope} {r : AnfRhs}
   · contradiction
   · contradiction
 
-private theorem flow_scope {m : AnfModule} {Γ : Syntax.Scope} {e : AnfExp} {i : AnfVar}
-    (src : Flow e) (ok : Syntax.body m Γ [] e = true)
+private theorem flow_scope {strict : Bool} {m : AnfModule} {Γ : Syntax.Scope} {e : AnfExp} {i : AnfVar}
+    (src : Flow e) (ok : Syntax.body m Γ [] e strict = true)
     (use : expMentionsVar i e = true) : i ∈ Γ := by
   induction src generalizing Γ with
   | ret => exact atom_scope ok use
@@ -89,7 +89,7 @@ private theorem flow_scope {m : AnfModule} {Γ : Syntax.Scope} {e : AnfExp} {i :
 /-- The raw module can contain shadowing. Its source evaluation is
 preserved at identical fuel before the compiler generates any RC code. -/
 theorem freshen_owned {m : AnfModule} {xs : List PureVal} {v : PureVal} {k : Nat}
-    (wf : PureScope m) (flow : ∀ d ∈ m.funcs, Flow d.body)
+    (wf : LexicalScope m) (flow : ∀ d ∈ m.funcs, Flow d.body)
     (run : evalPureModule k m xs = some v) :
     ∃ r h, Owned (perceusCompileModule (freshenModule m)) xs v r h := by
   apply owned_of_sound
@@ -98,13 +98,13 @@ theorem freshen_owned {m : AnfModule} {xs : List PureVal} {v : PureVal} {k : Nat
 /-- No target validation or target evaluation is required. Existing
 direct-call, tree and join proofs can supply other declarations. -/
 theorem insert_owned {m : AnfModule} {xs : List PureVal} {v : PureVal} {k : Nat}
-    (wf : PureScope m) (clean : ∀ d ∈ m.funcs, NoShadowDecl d = true)
+    (wf : PureScope m)
     (flow : ∀ d ∈ m.funcs, Supported m.funcs d ∨ Flow d.body)
     (run : evalPureModule k m xs = some v) :
     ∃ r h, Owned (perceusCompileModule m) xs v r h := by
   apply owned_of_sound
   refine covered_sound (fun d hd => (flow d hd).imp_right fun src => ?_) run
-  exact ⟨⟨src,fun _ => flow_scope src (wf.2 d hd).2⟩,clean d hd⟩
+  exact ⟨⟨src,fun _ => flow_scope src (wf.2 d hd).2⟩,(wf.2 d hd).1⟩
 
 namespace Literal
 
@@ -168,10 +168,10 @@ theorem frontend_owned {env : KEnv} {entry : KName} {p rc : AnfModule}
     (wf : PureScope p) (flow : ∀ d ∈ p.funcs, Supported p.funcs d ∨ Flow d.body) :
     ∃ rules st, verifyAllCsimps env = .ok rules ∧ eraseCone env entry rules = .ok st ∧
       ∀ xs v k, evalPureModule k (erasedAnf st) xs = some v → ∃ r h, Owned rc xs v r h := by
-  obtain ⟨rfl,clean,rules,st,hv,he,eq⟩ := frontend_hygiene compiled
+  obtain ⟨rfl,_,rules,st,hv,he,eq⟩ := frontend_hygiene compiled
   refine ⟨rules,st,hv,he,fun xs v k run => ?_⟩
   obtain ⟨_,pureRun⟩ := (eq xs v).mp ⟨k,run⟩
-  exact insert_owned wf clean flow pureRun
+  exact insert_owned wf flow pureRun
 
 theorem frontend_control_owned {env : KEnv} {entry : KName} {p rc : AnfModule}
     (compiled : compileKernelToAnf env entry = .ok (p,rc))

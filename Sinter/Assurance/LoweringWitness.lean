@@ -30,7 +30,7 @@ theorem tooth_vector :
   refine ⟨⟨by decide +kernel,?_⟩,rfl,by witness_refl,by decide +kernel,by witness_refl,?_⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
-    exact ⟨.nil,rfl⟩
+    exact ⟨rfl,rfl⟩
   · rw [image,linked_wf_suffix]; witness_refl
 
 def guardProgram (n : UInt64) :=
@@ -50,7 +50,7 @@ theorem tooth_guard :
   refine ⟨⟨⟨by decide +kernel,?_⟩,rfl⟩,rfl,?_,?_⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
-    exact ⟨.nil,rfl⟩
+    exact ⟨rfl,rfl⟩
   · rw [image,linked_wf_suffix]; witness_refl
   · intro vs
     rw [evalModule_eq_indexed]
@@ -136,7 +136,9 @@ theorem tooth_carry :
   refine ⟨⟨⟨by decide +kernel,?_⟩,rfl⟩,?_,by decide +kernel,rfl,packed_nil ok limit,?_⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
-    exact ⟨.nil,rfl⟩
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,
+      AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty]
   · rw [image,linked_wf_suffix]; witness_refl
   · intro r args
     exact trap_excludes (n := 24) (by rw [args]; exact carry_bad _)

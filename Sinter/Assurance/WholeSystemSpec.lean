@@ -156,7 +156,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
   intro c hc
   obtain ⟨source,input,packed⟩ := valid c hc
   obtain ⟨v,rep,k,pureRun⟩ := erase _ _ source input
-  obtain ⟨rv,h,own⟩ := rcSafe.insert scope pureRun
+  obtain ⟨rv,h,own⟩ := rcSafe.insert scope (ScalarABI.resultSources abi) pureRun
   obtain ⟨bound,stable⟩ := own.stable
   have run := stable bound (Nat.le_refl _)
   obtain ⟨r,args,world,exec⟩ := lower.lower wf capacity (ranges c hc) run packed

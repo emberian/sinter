@@ -154,8 +154,9 @@ theorem ProjectionBody.production (src : ProjectionBody env entry l r)
   obtain ⟨owned,nd⟩ := parameters compiled
   have unique := nd d (List.mem_of_getElem? atEntry)
   refine ⟨⟨(List.getElem?_eq_some_iff.mp atEntry).choose,fun w hw => ?_⟩,owned,?_⟩
-  · rw [only w hw,ret]
-    exact ⟨unique,by simpa [Syntax.body,Syntax.atom] using List.mem_of_getElem? slot⟩
+  · refine ⟨hygienic compiled w hw,?_⟩
+    rw [only w hw,ret]
+    simpa [Syntax.body,Syntax.atom] using List.mem_of_getElem? slot
   intro e vs event args
   obtain ⟨len,index⟩ := src.event event
   have size := arity.trans len.symm

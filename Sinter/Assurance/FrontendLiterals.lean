@@ -27,12 +27,8 @@ private theorem body {b : AnfExp} (src : Flow b) (ok : Syntax.body (wrap b) [] [
     refine ⟨Nat.zero_lt_succ _,fun d hd => ?_⟩
     simp only [wrap,List.mem_singleton] at hd
     subst d
-    exact ⟨.nil,ok⟩
-  refine ⟨wf,insert_owned wf ?_ ?_ run⟩
-  · intro d hd
-    simp only [wrap,List.mem_singleton] at hd
-    subst d
-    exact clean
+    exact ⟨clean,ok⟩
+  refine ⟨wf,insert_owned wf ?_ run⟩
   · intro d hd
     simp only [wrap,List.mem_singleton] at hd
     subst d

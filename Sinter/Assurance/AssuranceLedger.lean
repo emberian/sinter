@@ -11,11 +11,13 @@ import Sinter.Assurance.LoweringBoundary
 import Sinter.Assurance.LoweringControl
 import Sinter.Assurance.LoweringEncoding
 import Sinter.Assurance.LoweringHeap
+import Sinter.Assurance.LoweringScope
 import Sinter.Assurance.LoweringWitness
 import Sinter.Assurance.NativeCalls
 import Sinter.Assurance.NativePlacement
 import Sinter.Assurance.NativeWitness
 import Sinter.Assurance.NativeX64Witness
+import Sinter.Assurance.OwnershipBoundary
 import Sinter.Assurance.OwnershipWitness
 import Sinter.Assurance.PhysicalCow
 import Sinter.Assurance.PhysicalDrain
@@ -25,6 +27,7 @@ import Sinter.Assurance.PhysicalReserve
 import Sinter.Assurance.PhysicalTrace
 import Sinter.Assurance.ScalarStages
 import Sinter.Assurance.ShadowReset
+import Sinter.Assurance.StageDomains
 import Sinter.Assurance.VerifiedFrontend
 import Sinter.Assurance.WholeSystemSpec
 import Sinter.Assurance.X64UniversalSim
@@ -221,12 +224,28 @@ open HeapSim HeapSim.Pressure Allocator.Example in
   have empty : Allocator.exhausted w.heap work 0 true := by unfold Allocator.exhausted w; decide +kernel
   exact ⟨Lowering.packed_nil ok limit,safe_failure ok limit rfl 37 empty⟩
 
+open OwnershipBoundary in
+#tooth scoped_names :
+    (∃ r h, Owned (perceusCompileModule (freshenModule hidden)) fieldArgs (.scalar 7) r h) ∧
+    ¬ (∀ {p xs v k}, LexicalScope p → evalPureModule k p xs = some v →
+      ∃ r h, Owned (perceusCompileModule p) xs v r h) ∧
+    ¬ (∀ {p xs v k}, LexicalScope p → (∀ d ∈ p.funcs, NoShadowDecl d = true) →
+      evalPureModule k p xs = some v → ∃ r h, Owned (perceusCompileModule p) xs v r h) :=
+  ⟨tooth_domains.2.2.2.2.2,hidden_owner_obstruction,repeated_label_obstruction⟩
+
+open Lowering in
+#tooth scalar_results :
+    PureWf (Lowering.Literal.source 42) ∧ checkModuleWf (image (Lowering.Literal.source 42)) = true ∧
+    ¬ PureWf Boundary.snapshot ∧
+    ¬ (∀ p, SignatureOnly p → TableFits (perceusCompileModule p) → checkModuleWf (image p) = true) :=
+  ⟨(Lowering.Literal.valid 42).1,(Lowering.Literal.valid 42).2.2.2.2,Boundary.tooth_snapshot.2.1,Boundary.wf_obstruction⟩
+
 def evidence (contract : Lean.Name) : Evidence :=
   if contract == ``FrontendCicErasureSound then
     ⟨#[``Erasure.invoke_mask_prefix, ``Erasure.masked_core, ``Erasure.Production.sum_fits,
        ``frontend_hygiene, ``frontend_owned, ``frontend_control_owned, ``Literal.natural, ``Literal.utf8,
        ``production_int, ``production_data, ``int_negative,
-       ``Erasure.distinct, ``Erasure.parameters, ``Erasure.entry_of_run, ``Erasure.scoped_iff,
+       ``Erasure.lexical, ``Erasure.hygienic, ``Erasure.distinct, ``Erasure.parameters, ``Erasure.entry_of_run, ``Erasure.scoped_iff,
        ``Erasure.fresh_arity, ``Erasure.Renames.rhs_scope, ``Erasure.Renames.body_scope,
        ``Erasure.Renames.arms_scope, ``Erasure.fresh_scope, ``Erasure.freshen_wf,
        ``Erasure.runtime_frame, ``Erasure.kernel_spine, ``Erasure.nat_rep, ``Erasure.nat_unique,
@@ -290,12 +309,23 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``freshen_owned, ``insert_owned, ``owned_of_checked, ``Sinter.Perceus.RcSound.evalRcModule_prefix,
        ``Sinter.Perceus.Production.Flow.elab, ``Sinter.Perceus.Production.freshen_sound,
        ``Sinter.Perceus.Production.module_sound, ``Sinter.Perceus.Production.compile_budget,
-       ``Sinter.Perceus.Production.cutoff_repaired],
+       ``Sinter.Perceus.Production.cutoff_repaired, ``ScalarABI.single, ``ScalarABI.resultSources,
+       ``Ownership.Program.structured, ``Ownership.insert, ``Ownership.insert_scalar,
+       ``OwnershipBoundary.freshen_insert, ``OwnershipBoundary.insert_remaining,
+       ``OwnershipBoundary.unique, ``OwnershipBoundary.no_fault, ``OwnershipBoundary.owned_iff],
      #[``Sinter.Perceus.Production.DefaultArm.tooth_nonconstructor, ``OwnershipExample.tooth_capture_order,
        ``Literal.tooth_literals, ``Sinter.Perceus.Production.tooth_shadow,
-       ``Sinter.Perceus.Production.tooth_fixed_budget]⟩
+       ``Sinter.Perceus.Production.tooth_fixed_budget, ``scoped_names, ``OwnershipBoundary.tooth_domains,
+       ``OwnershipBoundary.tooth_hidden_owner, ``OwnershipBoundary.hidden_owner_obstruction,
+       ``OwnershipBoundary.tooth_repeated_label, ``OwnershipBoundary.repeated_label_obstruction,
+       ``OwnershipBoundary.tooth_result_lane, ``OwnershipBoundary.result_lane_obstruction,
+       ``OwnershipBoundary.tooth_declared_shape, ``OwnershipBoundary.tooth_low,
+       ``OwnershipBoundary.tooth_reserve, ``OwnershipBoundary.reserve_obstruction]⟩
   else if contract == ``AnfToSsaLoweringSound then
     ⟨#[``Run.entered, ``TableFits.of_wf, ``Sinter.Perceus.AnfSsa.table_layout, ``Lowering.Simple.check,
+       ``Lowering.suffix_at, ``Lowering.signature_only, ``Lowering.Domain.nested, ``Lowering.Domain.join_count,
+       ``Lowering.Domain.header_count, ``Lowering.Domain.no_return_fields, ``Lowering.Worker.wf,
+       ``Lowering.workers_domain, ``Lowering.wf_remaining, ``Lowering.workers_wf, ``Lowering.workers_stages,
        ``Lowering.simple_stages, ``Lowering.addition_range, ``Lowering.Count.physical, ``ReturnRoot.stages,
        ``Lowering.Count.pure_wf, ``Lowering.Between.bind, ``Lowering.Walk.append, ``Lowering.InRange.step,
        ``Lowering.InRange.ret, ``Lowering.InRange.drop, ``Lowering.InRange.bind, ``Lowering.Segment.run,
@@ -320,6 +350,9 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``tooth_table_capacity, ``overflow_sentinel, ``lowering_capacity_obstruction,
        ``Lowering.tooth_vector, ``Lowering.bounded_wf_obstruction, ``Lowering.tooth_guard,
        ``Lowering.tooth_carry, ``Lowering.checked_execution_obstruction,
+       ``scalar_results, ``Lowering.Domain.tooth_join, ``Lowering.Domain.tooth_header,
+       ``Lowering.Domain.tooth_read, ``Lowering.Domain.tooth_packet,
+       ``Lowering.Domain.tooth_dispatch, ``Lowering.Domain.tooth_runtime_arity, ``Lowering.Domain.tooth_flat_field,
        ``Lowering.Boundary.tooth_snapshot, ``Lowering.Boundary.wf_obstruction,
        ``Lowering.Boundary.tooth_bound_guard, ``Lowering.Boundary.lower_obstruction,
        ``Lowering.Boundary.not_lowering,
@@ -592,8 +625,11 @@ theorem runtime_executions :
   refine ⟨?_,⟨_,_,r,h,bound,eval,stable,value,counts,_,rc,rfl⟩,
     Tmc.mapSsa_wf,tmc_list_map_constant_stack_witness⟩
   · refine ⟨?_,rfl⟩
-    simp [PureScope,pureRbModule,pureRbInsertDecl]
-    decide +kernel
+    refine ⟨by decide +kernel,fun d hd => ?_⟩
+    obtain rfl := List.mem_singleton.mp hd
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,
+      pureRbInsertDecl,AlphaHygiene.scanArms,AlphaHygiene.scanDefault,BitSet.contains_empty,BitSet.contains_insert]
 
 /-- One concrete call through the premises of both lowering and physical
 heap safety. This argument takes the nonzero branch of a two-way split. -/
@@ -610,8 +646,11 @@ theorem linked_call :
       r.result = .answer (tagScalar 7) ∧ r.exec (linked (perceusCompileModule choose)) := by
   refine ⟨?_,rfl,scalar_input _ (by decide),⟨{},rfl⟩,?run⟩
   · refine ⟨?_,rfl⟩
-    simp [PureScope,choose]
-    decide +kernel
+    refine ⟨by decide +kernel,fun d hd => ?_⟩
+    obtain rfl := List.mem_singleton.mp hd
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.mark,AlphaHygiene.scan,
+      BitSet.contains_empty]
   case run =>
     let m := linked (perceusCompileModule choose)
     have ok : (match evalModule 24 m [tagScalar 7] ready.views with

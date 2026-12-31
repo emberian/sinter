@@ -146,7 +146,8 @@ theorem valid :
   refine ⟨⟨⟨by decide,?_⟩,rfl⟩,TableFits.of_wf check,?_,rfl,check⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
-    exact ⟨by decide,rfl⟩
+    refine ⟨?_,rfl⟩
+    simp [NoShadowDecl,AlphaHygiene.markAll,AlphaHygiene.scan,AlphaHygiene.mark,BitSet.contains_empty]
   · intro d hd _
     obtain rfl := Option.some.inj hd
     show InRange _ (.exp _ _ [] (.ifScalar (.var 0) (.drop 0 (.ret (.scalar 42)))
@@ -166,9 +167,12 @@ private theorem boxed_obs :
       some (tagScalar 42) := by
   rw [code,evalModule_eq_indexed]; witness_refl
 
-/-- #tooth. The tagged word takes the source arm. The boxed word for the
+local macro "#tooth " id:ident " : " t:term " := " prf:term : command =>
+  `(theorem $id : $t := $prf)
+
+/- The tagged word takes the source arm. The boxed word for the
 same value returns the other literal, on a safe run that releases the box. -/
-theorem tooth_boxed_guard :
+#tooth tooth_boxed_guard :
     Scalar.Checks.returnedWord (evalModule 64 code [tagScalar 0] world.views) =
       some (tagScalar 7) ∧
     ∃ r : Run, r.args = [128] ∧ r.initial = world ∧ r.result = .answer (tagScalar 42) ∧
