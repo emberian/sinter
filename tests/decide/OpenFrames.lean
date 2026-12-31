@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Frontend.KernelBinary
 import Sinter.Jit.OpenDecision
-import Lean.Elab.Command
 
 open Sinter.Frontend Sinter.Jit
 
@@ -17,17 +16,14 @@ def badName := KName.mkSimple "assumption"
 def bad : KDecl := .axiomDecl badName [] (.sort .zero)
 def hidden : KExpr := .letE .anonymous (.sort .zero) (.const badName []) (localId 0)
 
-local macro "#tooth " name:ident " : " prop:term : command =>
-  `(theorem $name : $prop := by decide +kernel)
-
 -- A hypothetical slab entry, never installed as a Lean declaration.
-#tooth discarded_assumption :
-  (OpenDecision.extend {} [bad] hidden (localId 0)).toOption.isSome = false
-#tooth loose_root :
-  (OpenDecision.extend {} [] (.bvar 0) (.bvar 0)).toOption.isSome = false
-#tooth escaped_local :
+theorem discarded_assumption :
+  (OpenDecision.extend {} [bad] hidden (localId 0)).toOption.isSome = false := by decide +kernel
+theorem loose_root :
+  (OpenDecision.extend {} [] (.bvar 0) (.bvar 0)).toOption.isSome = false := by decide +kernel
+theorem escaped_local :
   (OpenDecision.extend {} [.defn aliasName [] (.sort .zero) (localId 0) none]
-    (localId 0) (localId 0)).toOption.isSome = false
+    (localId 0) (localId 0)).toOption.isSome = false := by decide +kernel
 
 def two (u : KLevel) : KEnv :=
   let t := KName.mkSimple "Two"
@@ -38,20 +34,20 @@ def two (u : KLevel) : KEnv :=
 def compareHeads (u : KLevel) (fuel : Nat) :=
   OpenDecision.compareValues (two u) fuel (.const (.mkSimple "left") []) (.const (.mkSimple "right") [])
 
-#tooth different_data : compareHeads (.succ .zero) 8 = some false
-#tooth proof_constructors : compareHeads (.imax (.succ .zero) .zero) 8 = none
-#tooth exhausted : compareHeads (.succ .zero) 0 = none
-#tooth distinct_locals : OpenDecision.compareValues {} 8 (localId 1) (localId 2) = none
+theorem different_data : compareHeads (.succ .zero) 8 = some false := by decide +kernel
+theorem proof_constructors : compareHeads (.imax (.succ .zero) .zero) 8 = none := by decide +kernel
+theorem exhausted : compareHeads (.succ .zero) 0 = none := by decide +kernel
+theorem distinct_locals : OpenDecision.compareValues {} 8 (localId 1) (localId 2) = none := by decide +kernel
 
 def someNat (n : KExpr) : KExpr :=
   .app (.app (.const (.mkStr2 "Option" "some") [.zero]) OpenNbe.NatPrefix.ty) n
 
-#tooth suspended_arg : OpenDecision.compareValues {} 8
-  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = some true
-#tooth suspended_distinct : OpenDecision.compareValues {} 8
-  (someNat (localId 1)) (someNat (localId 2)) = none
-#tooth suspended_no_fuel : OpenDecision.compareValues {} 0
-  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = none
+theorem suspended_arg : OpenDecision.compareValues {} 8
+  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = some true := by decide +kernel
+theorem suspended_distinct : OpenDecision.compareValues {} 8
+  (someNat (localId 1)) (someNat (localId 2)) = none := by decide +kernel
+theorem suspended_no_fuel : OpenDecision.compareValues {} 0
+  (someNat (Term.bin .mul (Term.nat 3) (Term.nat 4))) (someNat (Term.nat 12)) = none := by decide +kernel
 
 def write (dir : System.FilePath) (file : String) (lhs rhs : KExpr)
     (ds : List KDecl := []) (tag : String := "_sinterKernelOpen") : IO Unit := do
