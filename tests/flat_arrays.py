@@ -5,6 +5,7 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
 from bench_corpus.run_corpus import closure, command
@@ -26,13 +27,24 @@ with TemporaryDirectory(dir=os.getenv("TMPDIR") or root / ".lake") as tmp:
                       "--out-dir", ".", "--name", "probe", "--profile"], work)
     assert log.count("CERTIFIED ") == 2, log
     for name, n, answer, flat in (("literalRows", 9, 11, True),
-                                  ("dynamicRows", 2**80+23, 2**80+23, False)):
+                                  ("dynamicRows", 2**80+23, 2**80+23, False),
+                                  ("closedPairs", 65536, 98304, True)):
         args = [*(libdir / p for p in deps), "Probe.olean", "--entry", name]
+        if name == "closedPairs":
+            args.append("--allow-partial")
         _, data = command([compiler, "inspect", *args, "--json"], work)
         sites = [site for f in json.loads(data)["functions"] for site in f["sites"]]
         assert any("RuntimeOp.flat" in site["detail"] for site in sites) == flat, name
         command([compiler, "compile-olean", *args, "--exe", "--verify", "-o", name], work)
         assert int(command([work / name, str(n)], work)[1]) == answer
+        if name == "closedPairs":
+            assert not any("ctorBox" in site["detail"] for site in sites)
+            profile = subprocess.run([compiler, "profile-run", *args, "--json", "--", str(n)],
+                                     cwd=work, capture_output=True, check=True, timeout=120)
+            assert int(profile.stdout) == answer
+            alloc = json.loads(profile.stderr)["heap"]
+            assert alloc["allocatedCells"] == 1 and alloc["allocatedBytes"] == 24+16*n, alloc
+            assert alloc["residualBytes"] == 0, alloc
     lib = c.CDLL(str(work / "libprobe.so"))
 
 word = c.c_uint64

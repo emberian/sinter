@@ -555,3 +555,111 @@ theorem one_shot_join :
     kept (withHelper (.tailCall 1 [.var 0])) [] && kept (withHelper full) []
 
 end Sinter.Perceus.Structured.Test
+
+namespace Sinter.Perceus.Structured.Test.ArrayRows
+open Sinter.Core
+
+private def entry (b : AnfExp) : AnfFunDecl :=
+  {name := "entry", params := [(0,.owned)], body := b}
+
+private def make (k : Nat) (last : AnfAtom) (tail : AnfExp) : AnfExp :=
+  .letVal 1 (.arrayReserve (.scalar 8))
+    (.letVal 2 (.ctorBox 0 (List.replicate (k-1) (.scalar 3) ++ [last]))
+      (.letVal 3 (.arrayPushCow 1 (.var 2)) tail))
+
+private def read (k : Nat) (fallback : Option UInt64 := none) :=
+  AnfExp.letVal 4 (.arrayGet 3 (.var 0) fallback)
+    (.letVal 5 (.projField 4 (k-1)) (.ret (.var 5)))
+
+private def localRow (k : Nat) (last : AnfAtom := .scalar 42) (d : Option UInt64 := none) :=
+  AnfModule.mk [entry (make k last (read k d))] 0
+
+private def converted (m : AnfModule) (k : Nat) : Bool :=
+  match m.funcs[0]!.body with
+  | .letVal _ (.runtimeCall (.flat w .reserve) _)
+      (.letVal _ (.runtimeCall (.flat p .push) (_::fs))
+        (.letVal _ (.runtimeCall (.flat r (.read j none)) _) _ _) _) _ =>
+    w == k && p == k && r == k && fs.length == k && j+1 == k
+  | _ => false
+
+#guard (List.range 8).all fun j =>
+  let m := FlatArrayRep.transform (localRow (j+1))
+  converted m (j+1) && evalPureModule 32 m [.scalar 0] == some (.scalar 42) &&
+    (evalPureModule 32 m [.scalar 1]).isNone
+
+#guard converted (run (localRow 2)) 2
+#guard converted (contifyLifted (localRow 8) []) 8
+
+private def unchanged (m : AnfModule) : Bool :=
+  match (FlatArrayRep.transform m).funcs[0]!.body with
+  | .letVal _ (.arrayReserve _) _ _ => true
+  | _ => false
+
+#guard unchanged (localRow 9) && unchanged (localRow 2 (.var 0)) &&
+  unchanged (localRow 2 (.scalar 42) (some 7)) &&
+  unchanged ⟨[entry (make 2 (.scalar 42) (.ret (.var 3)))],0⟩ &&
+  unchanged ⟨[entry (make 2 (.scalar 42) (.letVal 4 (.arrayGet 3 (.scalar 0)) (.ret (.var 4))))],0⟩ &&
+  unchanged ⟨[entry (make 2 (.scalar 42) (read 3))],0⟩
+
+private def worker : AnfFunDecl :=
+  {name := "worker",params := [(0,.owned),(1,.owned)]
+   body := .ifScalar (.var 1)
+     (.letVal 2 (.ctorBox 0 [.scalar 20,.scalar 22])
+       (.letVal 3 (.arrayPushCow 0 (.var 2)) (.tailCall 1 [.var 3,.scalar 0])))
+     (.ret (.var 0))}
+
+private def across : AnfModule :=
+  ⟨[entry (.letVal 1 (.mkArray [])
+    (.letVal 2 (.directCall 1 [.var 1,.scalar 1])
+      (.jp 0 [3]
+        (.letVal 4 (.arrayGet 3 (.scalar 0))
+          (.letVal 5 (.projField 4 1)
+            (.letVal 6 (.projField 4 0)
+              (.letVal 7 (.prim .add (.var 5) (.var 6)) (.ret (.var 7)))))) (.jmp 0 [.var 2])))),
+    worker],0⟩
+
+#guard
+  let m := contifyLifted across []
+  (Specialize.count m).box == 0 && evalPureModule 64 m [.scalar 0] == some (.scalar 42) &&
+    (Specialize.count (contifyLifted across [1])).box == 1
+
+private def edited : AnfModule :=
+  ⟨[entry (.letVal 1 (.ctorBox 0 [.scalar 11,.scalar 12])
+    (.letVal 2 (.ctorBox 0 [.scalar 41,.scalar 42])
+      (.letVal 3 (.mkArray [.var 1,.var 2])
+        (.letVal 4 (.arraySwapCow 3 (.scalar 0) (.scalar 1))
+          (.letVal 5 (.arraySetCow 4 (.var 0) (.var 1))
+            (.letVal 6 (.arrayGet 5 (.scalar 0))
+              (.letVal 7 (.projField 6 1) (.ret (.var 7)))))))))],0⟩
+
+#guard
+  let m := FlatArrayRep.transform edited
+  (Specialize.count m).box == 0 && evalPureModule 32 m [.scalar 0] == some (.scalar 12) &&
+    evalPureModule 32 m [.scalar 3] == some (.scalar 42)
+
+private def repeated (r : SlotRep) : AnfModule :=
+  let d := entry (.letVal 1 (.ctorBox 0 [.var 0,.scalar 22])
+    (.letVal 2 (.atom (.var 1))
+      (.letVal 3 (.arrayReplicate (.scalar 5) (.var 2))
+        (.letVal 4 (.atom (.var 3))
+          (.letVal 5 (.arrayLen 4)
+            (.letVal 6 (.arrayGet 4 (.scalar 4))
+              (.letVal 7 (.projField 6 0) (.ret (.var 7)) r)))))))
+  ⟨[{d with signature := {slots := [(0,r,false)], result := r}}],0⟩
+
+#guard [SlotRep.rawWord 64, .f64, .tagged63].all fun r =>
+  let m := FlatArrayRep.transform (repeated r)
+  let u := if r.wide then 0xfff8000000000042 else 42
+  (Specialize.count m).box == 0 && evalPureModule 32 m [.scalar u] == some (.scalar u)
+
+#guard
+  let mixed := make 2 (.scalar 42)
+    (.letVal 4 (.ctorBox 0 [.scalar 1])
+      (.letVal 5 (.arrayPushCow 3 (.var 4))
+        (.letVal 6 (.arrayLen 5) (.ret (.var 6)))))
+  let identity := make 2 (.scalar 42)
+    (.letVal 4 (.runtimeCall (.ref .ptrEq) [.var 2,.var 2])
+      (.letVal 5 (.arrayLen 3) (.ret (.var 5))))
+  unchanged ⟨[entry mixed],0⟩ && unchanged ⟨[entry identity],0⟩
+
+end Sinter.Perceus.Structured.Test.ArrayRows

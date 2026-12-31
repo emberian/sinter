@@ -129,3 +129,12 @@ def literalRows (n : Nat) : Nat :=
 def dynamicRows (n : Nat) : Nat :=
   let a := Array.replicate 1 7
   (a.setIfInBounds 0 n)[0]?.getD 0
+
+-- Nat prevents the type-directed flat layout. In this closed loop the
+-- only Nat field is an immediate, and the other column varies per row.
+private partial def fillPairs (n : Nat) (a : Array (UInt32 × Nat)) : Array (UInt32 × Nat) :=
+  if n = 0 then a else fillPairs (n-1) (a.push (n.toUInt32,22))
+
+def closedPairs (n : Nat) : Nat :=
+  let a := fillPairs n (Array.mkEmpty n)
+  a[n/2]!.1.toNat + a.size

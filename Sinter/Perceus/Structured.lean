@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.FipModal
+import Sinter.Core.FlatStructArray
 import Sinter.Core.LoopInvariant
 import Sinter.Core.SlottedEgglog
 
@@ -113,23 +114,6 @@ def simplify : Pass.Rule
 /-! Dead pure bindings. The support is collected on the way back up so a
     chain of unused producers disappears in the same pass. -/
 def discard (Γ : FactCtx) : ∀ r, Option (PLift (Pass.Total Γ r))
-  | .atom a =>
-    if h : (av a).all (fun x => (Γ.lookup x).isSome) then
-      some ⟨by
-        intro ds ρ hg
-        cases a with
-        | scalar u => exact ⟨.scalar u,fun _ => rfl⟩
-        | var y =>
-          obtain ⟨v,hv⟩ := Pass.bound hg h y (by simp [av])
-          exact ⟨v,fun _ => hv⟩⟩
-    else none
-  | .ctorBox t as =>
-    if h : (fv as).all (fun x => (Γ.lookup x).isSome) then
-      some ⟨by
-        intro ds ρ hg
-        obtain ⟨vs,hv,_⟩ := available (as := as) (Pass.bound hg h) (fun _ hx => hx)
-        exact ⟨.ctor t vs,by intro; simp [evalPureRhs,hv]⟩⟩
-    else none
   | .mkPap f ar as =>
     if h : (fv as).all (fun x => (Γ.lookup x).isSome) then
       some ⟨by
@@ -154,7 +138,7 @@ def discard (Γ : FactCtx) : ∀ r, Option (PLift (Pass.Total Γ r))
         exact ⟨vs[i],by intro; simp [evalPureRhs,hy,hi]⟩⟩
       else none
     | _ => none
-  | _ => none
+  | r => FlatArrayRep.discard Γ r
 
 /-! Fuse a strict constructor producer with its immediate eliminator.
     This includes the success continuation of an inlined Option.bind. -/
@@ -370,13 +354,15 @@ spine can substitute the result directly. The ordinary depth, aggregate
 growth and absolute body limits apply even to single-use workers. -/
 def contifyLifted (m : AnfModule) (exports : List Nat) : AnfModule :=
   let plan := liftedPlan m.funcs (m.entryFunc :: exports)
-  {m with funcs := Inline.sweep m.funcs plan}
+  FlatArrayRep.transform {m with funcs := Inline.sweep m.funcs plan} exports
 
 theorem contifyLifted_sound (m : AnfModule) (exports : List Nat) (f : Nat)
     (args : List PureVal) (v : PureVal) :
     (∃ i, C m.funcs f args i = some v) ↔
     (∃ i, C (contifyLifted m exports).funcs f args i = some v) :=
-  Inline.sweep_sound _ _ _ _ _
+  (Inline.sweep_sound (liftedPlan m.funcs (m.entryFunc :: exports)) m.funcs f args v).trans
+    (FlatArrayRep.sound {m with
+      funcs := Inline.sweep m.funcs (liftedPlan m.funcs (m.entryFunc :: exports))} exports f args v)
 
 private def makesRecord := anyRhs fun
   | .ctorBox 0 (_::_::_) => true
@@ -453,11 +439,15 @@ private def observesIdentity := anyRhs fun
 
 def passFor (m : AnfModule) := pipeline (!m.funcs.any (observesIdentity ·.body))
 
-def run (m : AnfModule) := (passFor m).run m
+def run (m : AnfModule) :=
+  let ready := FlatArrayRep.transform m
+  (passFor ready).run ready
 
 theorem sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
-    (∃ i, evalPureModule i (run m) args = some v) := (pipeline _).sound m args v
+    (∃ i, evalPureModule i (run m) args = some v) :=
+  (FlatArrayRep.sound m [] m.entryFunc args v).trans
+    ((passFor (FlatArrayRep.transform m)).sound (FlatArrayRep.transform m) args v)
 
 /-- Native RC insertion can surround a raw load with a redundant parent
 retain and release. Restrict cancellation to adjacent operations. -/
