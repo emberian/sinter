@@ -254,6 +254,103 @@ set_option maxRecDepth 131072 in
 set_option maxHeartbeats 12000000 in
 private theorem image_eq : multiPapModule = image := by witness_refl
 
+-- The mixed entry has a large control-flow graph. Check each quoted
+-- intermediate by kernel conversion so the reduction cache can be
+-- released before the next part of the same well-formedness check.
+section
+set_option maxRecDepth 131072
+set_option maxHeartbeats 12000000
+open Sinter.Backend
+
+private def entryFn := image.funcs[runtimeFuncs.size + 3]!
+private def windows : Array (List SinterSlot) := (WfFast.slices entryFn entryFn.decodeAllSlots).getD #[]
+
+local elab "pap_calls" : term => do
+  let calls := (TreeScan.points entryFn (TreeScan.analyzeWithSlices entryFn windows)).calls
+  return Lean.toExpr calls
+
+private def liveCalls : List (VReg × Array VReg) := pap_calls
+
+private theorem calls_eq :
+    (TreeScan.points entryFn (TreeScan.analyzeWithSlices entryFn windows)).calls = liveCalls := by
+  witness_refl
+
+private theorem live_ok : Liveness.valid entryFn windows = true := by
+  simp only [Liveness.valid, calls_eq, Liveness.inputs, Liveness.solveLive_eq]
+  decide +kernel
+
+-- Reconstruct the candidate local definitions. The kernel compares these
+-- with the fold inside computeDomDefsFromSlices before using them.
+private abbrev State := List VReg × List (List VReg)
+private abbrev step : State → Nat → Option State :=
+    fun (allDefs, localRev) bi =>
+      let blk := entryFn.blocks[bi]!
+      let bSlots := windows[bi]!
+      match blockLocalNonTokDefsSlice entryFn blk bSlots with
+      | none => none
+      | some ldefs =>
+        if allDefs.contains blk.tokParam || ldefs.contains blk.tokParam then none else
+        match addUniqueRegs ldefs (blk.tokParam :: allDefs) with
+        | none => none
+        | some seen1 =>
+          match addBlockTokAndGuardDefsSlice bSlots seen1 with
+          | none => none
+          | some seen2 => some (seen2, ldefs :: localRev)
+
+local elab "pap_rows" : term =>
+  return Lean.toExpr ((List.range entryFn.blocks.size).foldlM step ([],[]))
+
+private def rows : Option State := pap_rows
+
+-- Keep predecessor lookup separate from the dominance fixed point.
+local elab "pap_ins" : term =>
+  return Lean.toExpr (computeDomDefsFromSlices entryFn windows)
+
+private def ins : Option (Array (List VReg)) := pap_ins
+
+local elab "pap_preds" : term =>
+  return Lean.toExpr (blockPredsFromSlices entryFn entryFn.blocks.size windows)
+
+private def preds : Array (List Nat) := pap_preds
+
+private theorem pred_eq : blockPredsFromSlices entryFn entryFn.blocks.size windows = preds := by
+  witness_refl
+
+private theorem dom_eq : computeDomDefsFromSlices entryFn windows = ins := by
+  unfold computeDomDefsFromSlices
+  dsimp only
+  generalize hu : List.foldlM (m := Option) (s := List VReg × List (List VReg)) _ _ (List.range entryFn.blocks.size) = u
+  have e : u = rows := by
+    rw [← hu]
+    as_aux_lemma => witness_refl
+  rw [e, pred_eq]
+  simp only [domFixLoop_eq]
+  as_aux_lemma => witness_refl
+
+private theorem entry_ok : WfFast.check image.funcs.toList entryFn = true := by
+  have slices : WfFast.slices entryFn entryFn.decodeAllSlots = some windows := by
+    as_aux_lemma => witness_refl
+  rw [WfFast.check, slices]
+  simp only [WfFast.checkSlices, Bool.and_eq_true, dom_eq]
+  refine ⟨?_,⟨⟨?_,?_⟩,?_⟩⟩
+  · as_aux_lemma => decide +kernel
+  · as_aux_lemma => decide +kernel
+  · exact live_ok
+  · as_aux_lemma => decide +kernel
+
+private theorem checkedHead (fs mods : List SinterFunc)
+    (ok : WfFast.check mods (fs.headD default) = true)
+    (next : fs.tail.all (WfFast.check mods) = true) :
+    fs.all (WfFast.check mods) = true := by
+  cases fs with
+  | nil => rfl
+  | cons f fs =>
+    simp only [List.headD_cons, List.tail_cons] at *
+    rw [List.all_cons,ok,next]
+    rfl
+
+end
+
 private def multiPapMixedAndOverUnder : Bool :=
   checked multiPapModule 5000 128 fun result =>
     match result with
@@ -282,7 +379,7 @@ theorem tooth_multi_pap_mixed_over_under :
     refine ⟨by decide +kernel, ?_⟩
     iterate 3
       refine checkParts _ _ 1 (by as_aux_lemma => decide +kernel) ?_
-    check_dispatch_proc
+    refine checkedHead _ _ entry_ok ?_
     check_dispatch_proc
     decide +kernel
   · rw [eval_runtime]

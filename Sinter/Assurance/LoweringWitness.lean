@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.LoweringSuffix
 import Sinter.Assurance.LoweringSteps
-import Sinter.Cert.OpenWorldLink
+import Sinter.Assurance.PhysicalFailure
 
 /-! Distinguish the input grammar, physical limits, and the observable
 contract. A wrong return word alone would still satisfy Run.exec. -/
@@ -23,7 +23,7 @@ def image (p : AnfModule) := linked (perceusCompileModule p)
 /-- #tooth. Even with a nonempty representable table and a successful
 RC evaluation, the scalar calling convention rejects a vector result. -/
 theorem tooth_vector :
-    PureWf vector ∧ evalRcModule 1 (perceusCompileModule vector) [] = .ok (.scalar 0,{}) ∧
+    PureScope vector ∧ evalRcModule 1 (perceusCompileModule vector) [] = .ok (.scalar 0,{}) ∧
     (image vector).funcs.size = runtimeFuncs.size + 1 ∧ (image vector).funcs.size ≤ 65535 ∧
     WfFast.check (image vector).funcs.toList (image vector).funcs[runtimeFuncs.size]! = false ∧
     checkModuleWf (image vector) = false := by
@@ -47,7 +47,7 @@ theorem tooth_guard :
       Scalar.Checks.returnedWord (evalModule 12 (image (guardProgram (Scalar.payload n))) [] vs)
         = some (tagScalar 7) := by
   dsimp only
-  refine ⟨⟨by decide +kernel,?_⟩,rfl,?_,?_⟩
+  refine ⟨⟨⟨by decide +kernel,?_⟩,rfl⟩,rfl,?_,?_⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
     exact ⟨.nil,rfl⟩
@@ -90,7 +90,17 @@ private theorem stableModule {m : SinterModule} {args : AbiWords} {vs : Arenas}
   rw [ite_eq_left argsLen]
   exact stable run extra
 
-theorem packed_nil {w : World} (ok : HeapOK w) : PackedArgs [] [] w := by
+/-- Different budgets cannot change a completed result or its memory
+and observation trace. -/
+theorem same_outcome {m : SinterModule} {args : AbiWords} {vs : Arenas}
+    {a b : StepOutcome} {n k : Nat} (one : evalModule n m args vs = some a)
+    (two : evalModule k m args vs = some b) : a = b := by
+  have same := stableModule one k
+  rw [Nat.add_comm,stableModule two] at same
+  exact (Option.some.inj same).symm
+
+theorem packed_nil {w : World} (ok : HeapOK w) (limit : HeapLimit w) : PackedArgs [] [] w := by
+  refine ⟨limit,?_⟩
   have free (a : Nat) : ({} : RcHeap).getCell a = .free := getCell_out_of_bounds _ (by simp)
   change ∃ ρ, Physical {} ρ w ∧ EncodedList w ρ [] []
   exact ⟨fun _ => 0,⟨ok,fun i _ busy => False.elim (busy (free i)),
@@ -108,9 +118,7 @@ private theorem trap_excludes {m : SinterModule} {n : Nat} {r : Run}
   | none => rw [e] at bad; contradiction
   | some o =>
     rw [e] at bad
-    have same := stableModule e r.fuel
-    rw [Nat.add_comm,stableModule exec] at same
-    rw [← Option.some.inj same] at bad
+    rw [same_outcome e exec] at bad
     cases result : r.result <;> rw [result] at bad <;> contradiction
 
 private theorem carry_bad (vs : Arenas) :
@@ -122,9 +130,10 @@ takes the other arm. Trap 96 cannot witness either allowed Result. -/
 theorem tooth_carry :
     PureWf carry ∧ checkModuleWf (image carry) = true ∧ (image carry).funcs.size ≤ 65535 ∧
     evalRcModule 16 (perceusCompileModule carry) [] = .ok (.scalar 42,{}) ∧
-    PackedArgs [] [] Example.localHeap ∧
+    PackedArgs [] [] HeapSim.Boundary.ready ∧
     ∀ r : Run, r.args = [] → ¬r.exec (image carry) := by
-  refine ⟨⟨by decide +kernel,?_⟩,?_,by decide +kernel,rfl,packed_nil Example.borrow_ok.1,?_⟩
+  obtain ⟨ok,limit⟩ := HeapSim.Boundary.ready_ok
+  refine ⟨⟨⟨by decide +kernel,?_⟩,rfl⟩,?_,by decide +kernel,rfl,packed_nil ok limit,?_⟩
   · intro d hd
     obtain rfl := List.mem_singleton.mp hd
     exact ⟨.nil,rfl⟩
@@ -132,9 +141,18 @@ theorem tooth_carry :
   · intro r args
     exact trap_excludes (n := 24) (by rw [args]; exact carry_bad _)
 
+/-- The discarded carry occurs at entry. Inspecting just the eventual
+reply (42) or the table size would miss it. -/
+theorem carry_out_of_range : ¬ TaggedSteps (perceusCompileModule carry) [] := by
+  intro range
+  have first := range _ rfl rfl _ .refl
+  have bound : (0x8000000000000000 : UInt64).toNat < 2^63 :=
+    (first rfl _ _ rfl rfl).2.2
+  exact Nat.lt_irrefl _ bound
+
 /-- Even excluding the overflow sentinel explicitly does not suffice. -/
 theorem bounded_wf_obstruction :
-    ¬ (∀ p, PureWf p → runtimeFuncs.size + p.funcs.length ≤ (image p).funcs.size →
+    ¬ (∀ p, PureScope p → runtimeFuncs.size + p.funcs.length ≤ (image p).funcs.size →
       (image p).funcs.size ≤ 65535 → checkModuleWf (image p) = true) := by
   intro accept
   obtain ⟨wf,_,size,fit,_,bad⟩ := tooth_vector

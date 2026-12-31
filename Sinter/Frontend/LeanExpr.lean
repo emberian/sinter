@@ -5919,8 +5919,8 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- Freshen after the last worker rewrite. Each declaration has its own
   -- counter, so editing one body leaves unrelated cache keys unchanged.
   let pass := Structured.passFor prepared
-  let optimized := {prepared with funcs := schedule.map
-    (fun d => freshenDecl {d with body := pass.edit d}) prepared.funcs}
+  let optimized := {prepared with
+    funcs := schedule.map (fun d => freshenDecl {d with body := pass.edit d}) prepared.funcs}
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
   let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs

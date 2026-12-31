@@ -10,12 +10,14 @@ open Sinter.Backend Sinter.Ir Sinter.Object.DebugSym
 #print axioms Sinter.Frontend.Specialize.resumeClosed
 #print axioms Sinter.Bootstrap.compileResident_eq
 
-/-- Two self calls followed by two calls to their respective owners. -/
-private def sample (policy : FoldPolicy) : Option (NativeImage Nat) := do
+/-- Two self calls followed by two transfers to their respective owners.
+    Tail jumps keep the callers distinct from the self-recursive pair. -/
+private def sample (policy : FoldPolicy) (tailCalls := true) : Option (NativeImage Nat) := do
   let offsets := #[0,5,10,15]
   let mut buf := CodeBuf.empty 20
-  for target in [0,1,0,1] do
-    buf := { (buf.push8 232).zeros 4 with
+  let transfer : UInt8 := if tailCalls then 233 else 232
+  for (target, opcode) in [(0,232),(1,232),(0,transfer),(1,transfer)] do
+    buf := { (buf.push8 opcode).zeros 4 with
       fixups := buf.fixups.push ⟨buf.size+1,.func target,.rel32⟩ }
   let img := NativeImage.mk buf offsets offsets (offsets.map (fun i => #[i]))
   let m : SinterModule := {funcs := Array.replicate 4 default, entryFunc := 0}
@@ -75,6 +77,10 @@ def main : IO Unit := do
   unless folded.targets == #[0,0,5,5] && folded.buf.size == 10 &&
       u32 folded.buf.bytes 1 == 2^32-5 && u32 folded.buf.bytes 6 == 2^32-10 do
     throw (IO.userError "recursive or transitive alias lost")
+  let some same := sample {} false | throw (IO.userError "uniform fold failed")
+  unless same.targets == #[0,0,0,0] && same.buf.size == 5 &&
+      u32 same.buf.bytes 1 == 2^32-5 do
+    throw (IO.userError "equivalent recursive calls did not share one body")
   for policy in [FoldPolicy.mk 1 [], FoldPolicy.mk 0 [1]] do
     let some kept := sample policy | throw (IO.userError "protected fold failed")
     unless kept.targets == #[0,5,10,15] do throw (IO.userError "protected alias")

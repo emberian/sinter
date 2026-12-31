@@ -101,6 +101,8 @@ def UnboundedSimulation :=
 
 theorem sum_fits {env ρ l r i} (ev : MathEval env ρ (op2 "Int" "add" l r) (.int i)) :
     Fits i := by
+  change MathEval env ρ (.app (.app (.const (.mkStr2 "Int" "add") []) l) r) (.int i) at ev
+  generalize eq : KName.mkStr2 "Int" "add" = n at ev
   cases ev with
   | signed _ _ _ _ fit => exact fit
 

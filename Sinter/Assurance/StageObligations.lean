@@ -59,8 +59,7 @@ inductive Arguments (ds : List AnfFunDecl) : List BoundaryValue → List PureVal
       Arguments ds (x :: xs) (v :: vs)
 end
 
-/-- The scalar signed runtime operation accepts both endpoints of the
-negative half and excludes the positive power of two. -/
+/-- Range of each input and result of the scalar signed runtime operation. -/
 def Erasure.Fits (i : Int) := -(2^61) ≤ i ∧ i < 2^61
 
 /-- Additional mathematical reduction rules for kernel bodies over large
@@ -398,6 +397,11 @@ def Equivalence (m n : SinterModule) : Prop :=
 class MiddleEndRegionSound : Prop where
   region : ∀ m r cache k (s : ExecState), Core.evalRegion m cache (Core.elaborateRegion s.regs.size r) k s =
     Core.evalRegion m cache r k s
+  /-- Before compaction even fuel exhaustion agrees with the structured evaluator. -/
+  lower : ∀ start k m args mem, evalModule k (Core.RegionLower.lowerFrom start m) args mem =
+    Core.evalFunc k m args mem
+  /-- Evaluation preservation does not depend on a successful validator. -/
+  equivalent : ∀ start m, Equivalence m (checkedMiddleEndFrom start m)
   preserve : ∀ {m} start, checkModuleWf m = true →
     checkModuleWf (checkedMiddleEndFrom start m) = true ∧ Equivalence m (checkedMiddleEndFrom start m)
   wasm : ∀ {raw entry m}, Wasm.compileWasmBinary raw entry = some m →
@@ -414,7 +418,9 @@ def ElfLayout (img code : ByteArray) (cfg : Launch) :=
   (readPhdrs rd h.phoff h.phnum).map Phdr.type = [PT_LOAD,stackType] ∧
   p.flags = 5 ∧ p.offset = 0 ∧ p.filesz = img.size ∧ p.memsz = img.size ∧
   p.vaddr + startOff = h.entry ∧ h.entry < p.vaddr + p.filesz ∧
-  img.extract codeOff img.size = code ∧
+  img.extract codeOff img.size = code ∧ cfg.arity ≤ 5 ∧
+  (∃ stub, startBytes cfg = some stub ∧
+    img.extract startOff (startOff + stub.length) = ByteArray.mk ⟨stub⟩) ∧
   ∀ off ∈ cfg.targets, base + codeOff + off < base + img.size ∧ base + codeOff + off < 2^32
 
 def ElfSymbols (img : ByteArray) (count : Nat) :=
@@ -433,6 +439,7 @@ def MachLayout (img : ByteArray) :=
   u32 img 792 = 29 ∧ u32 img 796 = 16 ∧
   u32 img 536 + 16*u32 img 540 = u32 img 544 ∧ u32 img 544 + u32 img 548 ≤ u32 img 800 ∧
   u32 img 800 % 16 = 0 ∧ u32 img 800 + u32 img 804 = img.size ∧
+  u32 img 800 + 128 + 32 * big img (u32 img 800 + 52) = img.size ∧
   ∃ body : ByteArray, ∃ header : List UInt8, body.size = u32 img 800 ∧ header.length = 128 ∧
     img.data.toList = body.data.toList ++ header ++ digestBytes body
 

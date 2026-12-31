@@ -226,7 +226,7 @@ def lowerRows (schedule : Schedule) (old : Store) : LowerRows Store :=
     let mut actual : ClosedTable := []
     for (c,d,out) in schedule.map work jobs.toList do
       let (row,fn,next) := if withPtrEq c.table actual (fun _ => decide (c.table = actual))
-          (by rintro rfl; simp) then out else run {} calls {c with table := actual} d
+          (by intro h; exact decide_eq_true h) then out else run {} calls {c with table := actual} d
       actual := next
       st := {st with ssaRows := st.ssaRows ++ row.ssaRows, ssaHits := st.ssaHits + row.ssaHits,
                      origins := st.origins ++ row.origins}

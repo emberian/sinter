@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.PhysicalReplay
+import Sinter.Assurance.PhysicalFailure
 import Sinter.Assurance.PhysicalRetry
 
 /-! Turn the recorded failure path into SafeSteps. Determinism fixes the
@@ -81,10 +81,16 @@ theorem exhausted_prefix {w : World} {u : ArenaView} {small : Bool} {layout : UI
   · exact replay (p := path false) iso (Nat.le_refl _) same (regular w.heap u tag layout) empty
   · exact replay (p := path true) iso (Nat.le_refl _) same (compact w.heap u tag layout) empty
 
-/-- The resource branch in the assembled allocator fails the stage test. -/
+/-- Mutation of the retry edge before refill gained a drain. -/
+def staleEdge (s t : ExecState) :=
+  (s.funcId = procAllocIdx ∧ s.blkId = 7 ∧ t.funcId = s.funcId ∧ t.blkId = 18) ∨
+  (s.funcId = Perceus.ArrayLayout.alloc ∧ t.funcId = s.funcId) ∨
+  (s.funcId = Perceus.ByteOp.idx .reserve ∧ t.funcId = s.funcId)
+
+
 theorem rejected {t u : ExecState} (fn : t.funcId = procAllocIdx) (blk : t.blkId = 10) :
-    ¬ OomEdge t u := by
-  rw [OomEdge,fn,blk]
+    ¬ staleEdge t u := by
+  rw [staleEdge,fn,blk]
   rintro (⟨_,e,_⟩|⟨e,_⟩|⟨e,_⟩) <;> revert e <;> decide
 
 variable {m : SinterModule} {s t u v x : ExecState} {a b c d : Arenas} {i j : Nat}
@@ -129,16 +135,34 @@ theorem no_safe {w : World} {u : ArenaView} {small : Bool} {layout : UInt64}
     (ok : HeapOK w) (views : w.views = #[w.heap,u]) (tag : UInt64)
     (empty : Allocator.exhausted w.heap u layout small) (log : List ObserveSnap) :
     let run : Run := ⟨[tag,layout],w,256,w.views,log,.outOfMemory⟩
-    ¬ run.safe code := by
+    ¬ run.safeWith code staleEdge := by
   obtain ⟨s,entry,_,k,t,y,_,_,steps,edge,fn,blk,_,_,trap⟩ :=
     exhausted_prefix ok views tag empty
   intro run bad
-  dsimp only [Run.safe,run] at bad
+  dsimp only [Run.safeWith,run] at bad
   obtain ⟨s',init,j,v,x,_,other,next,oom,halt⟩ := bad
   have eq : s = s' := Option.some.inj (entry.symm.trans init)
   subst s'
   have same := predecessor steps other edge next trap halt
   subst v
   exact rejected fn blk oom
+
+/-- Both compact and regular exhaustion execute, frame and decode at
+the same budget. The prefix fixes the actual final log. -/
+theorem safe_failure {w : World} {u : ArenaView} {small : Bool} {layout : UInt64}
+    (ok : HeapOK w) (limit : HeapLimit w) (views : w.views = #[w.heap,u]) (tag : UInt64)
+    (empty : Allocator.exhausted w.heap u layout small) :
+    ∃ log, let run : Run := ⟨[tag,layout],w,256,w.views,log,.outOfMemory⟩
+           run.exec code ∧ run.safe code ∧ (∀ v h, run.decoded v h) ∧
+             ¬ run.safeWith code staleEdge := by
+  obtain ⟨s,entry,same,k,t,y,log,lt,steps,edge,fn,blk,dest,last,trap⟩ :=
+    exhausted_prefix ok views tag empty
+  rw [same] at steps
+  let r : Run := ⟨[tag,layout],w,256,w.views,log,.outOfMemory⟩
+  have safe : r.safe code :=
+    ⟨s,entry,k,t,y,Nat.succ_lt_succ lt,steps,edge,
+      .inl ⟨fn,blk,dest.trans fn.symm,last⟩,trap⟩
+  exact ⟨log,Run.exec_of_safe safe,safe,fun _ _ =>
+    ⟨Preserved.refl ok.spatial,w,rfl,ok,limit.2⟩,no_safe ok views tag empty log⟩
 
 end Sinter.Assurance.HeapSim.Pressure

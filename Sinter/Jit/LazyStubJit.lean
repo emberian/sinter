@@ -118,6 +118,9 @@ theorem eager_ofAnf {m : AnfModule} {fuel : Nat} {p : Program}
       (if 0 + fs.2.size + (#[] : Array SinterFunc).size > 65535 then
         (((),{funcs := #[], entryFunc := noReg}) : Unit × SinterModule)
        else ((),{funcs := #[] ++ fs.2 ++ #[], entryFunc := (0 + m.entryFunc).toUInt16})).2 := by
+    -- The bare planner maps the lowerer before accumulating its rows.
+    -- Fuse that traversal to compare the suspended and eager procedures.
+    simp only [lowerAnfToSinterModule, LowerM.lowerModuleWith, List.foldl_map]
     rfl
   rw [cold]
   simp [fs,collect_eq,Nat.not_lt.mpr bound.1,eager,List.mapIdx_toArray,List.mapIdx_eq_zipIdx_map,

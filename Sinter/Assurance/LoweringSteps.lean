@@ -26,17 +26,17 @@ theorem InRange.step {ds p} (here : Point.inRange p)
   | step edge tail => exact more _ edge q tail
 
 theorem InRange.ret {ds h e js a} : InRange ds (.exp h e js (.ret a) []) := by
-  apply step trivial
+  refine step (by trivial) ?_
   intro q edge
   cases edge
-  apply step trivial
+  refine step (by trivial) ?_
   intro _ edge
   cases edge
 
 theorem InRange.drop {ds h e js x b}
     (cont : ∀ g rest, InRange ds (.exp g rest js b [])) :
     InRange ds (.exp h e js (.drop x b) []) := by
-  apply step trivial
+  refine step (by trivial) ?_
   intro _ edge
   cases edge
   exact cont _ _

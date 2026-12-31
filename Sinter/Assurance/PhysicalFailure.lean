@@ -1,8 +1,9 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.PhysicalReplay
+import Sinter.Assurance.LoweringSteps
 
 /-! Resource traps. The heap limit is a separate formatting invariant.
-The stage's PackedArgs alone permits zeroed control words on a nonempty view. -/
+A physical image alone permits zeroed control words on a nonempty view. -/
 set_option autoImplicit false
 set_option warningAsError true
 set_option maxRecDepth 131072
@@ -12,13 +13,22 @@ open Ir Ir.Slab Perceus Cert Cert.LogicalRelation Sinter.Runtime
 open Allocator (procedure observe)
 variable {w : World} {h : RcHeap} {ρ : HeapInjection.Injection}
 
-theorem limit_word (ok : HeapOK w) (fit : 16 ≤ w.heap.byteLen.toNat)
-    (formatted : Allocator.limit w.heap = w.heap.byteLen) :
-    baReadU64LE w.heap.bytes 8 = w.heap.byteLen := by
+theorem limit_iff (ok : HeapOK w) (fit : 16 ≤ w.heap.byteLen.toNat) :
+    Allocator.limit w.heap = w.heap.byteLen ↔ baReadU64LE w.heap.bytes 8 = w.heap.byteLen := by
   have slab : HeapInjection.Slab w.heap w.heap.byteLen.toNat :=
     ⟨(ok.spatial 0 _ ok.arena).1,ok.mask,Nat.le_refl _⟩
   have off : w.heap.maskedOff 0 offHeapLimit = 8 := slab.address (x := 0) (d := offHeapLimit) fit
-  simpa only [Allocator.limit,Allocator.rd,ArenaView.readMasked,off] using formatted
+  simp only [Allocator.limit,Allocator.rd,ArenaView.readMasked,off]
+
+theorem limit_word (ok : HeapOK w) (fit : 16 ≤ w.heap.byteLen.toNat)
+    (formatted : Allocator.limit w.heap = w.heap.byteLen) :
+    baReadU64LE w.heap.bytes 8 = w.heap.byteLen :=
+  (limit_iff ok fit).mp formatted
+
+theorem packed_limit {xs args} (pack : PackedArgs xs args w) :
+    Allocator.limit w.heap = w.heap.byteLen := by
+  obtain ⟨⟨fit,word⟩,_,im,_⟩ := pack
+  exact (limit_iff im.valid fit).mpr word
 
 theorem trap_log {o : Option StepOutcome} {vs} (trap : observe o = .trap 10 vs) :
     ∃ log, o = some (.trapped 10 vs log) := by
@@ -81,7 +91,7 @@ namespace Boundary
 def view : ArenaView := ⟨4096,255,256,⟨Array.replicate 272 0⟩⟩
 def blank : World := ⟨[],empty,{heap := {},participants := 0},view,#[view]⟩
 
-theorem packed : PackedArgs [] [] blank := by
+theorem packed : PackedImage [] [] blank := by
   have ok : HeapOK blank := by
     refine ⟨rfl,⟨8,rfl⟩,?_,fun _ h => False.elim (Nat.lt_irrefl _ h),
       ?_,by simp [blank],?_,?_,?_,?_,?_,?_,?_⟩
@@ -101,6 +111,45 @@ theorem packed : PackedArgs [] [] blank := by
   · intro i j a; simp [RcHeap.getCell] at a
   · intro i n pl a; simp [RcHeap.getCell] at a
 
+/-- Two disjoint arenas with no logical cells. The control bytes may
+describe either a fresh arena or an exhausted allocator. -/
+def pair (v u : ArenaView) : World := ⟨[],empty,{heap := {},participants := 0},v,#[v,u]⟩
+
+theorem pair_ok {v u : ArenaView} {n : Nat}
+    (mask : v.maskPow2Minus1.toNat = 2^n - 1)
+    (geometry : v.wf = true ∧ u.wf = true ∧ v.basePtr.toNat + v.bytes.size ≤ u.basePtr.toNat ∧
+      u.basePtr.toNat + u.bytes.size ≤ 2^64) : HeapOK (pair v u) := by
+  refine ⟨rfl,⟨n,mask⟩,?_,fun _ h => False.elim (Nat.lt_irrefl _ h),
+    ?_,by simp [pair],?_,?_,?_,?_,?_,?_,?_⟩
+  · obtain ⟨hv,hu,dis,cap⟩ := geometry
+    intro i a h
+    obtain ⟨lt,rfl⟩ := getElem?_eq_some_iff.mp h
+    change i < 2 at lt
+    have which : i = 0 ∨ i = 1 := by omega
+    rcases which with rfl|rfl
+    · refine ⟨hv,Nat.le_trans dis (by omega),?_⟩
+      intro j b hj ne
+      obtain ⟨lt,rfl⟩ := getElem?_eq_some_iff.mp hj
+      change j < 2 at lt
+      obtain rfl : j = 1 := by omega
+      exact .inl dis
+    · refine ⟨hu,cap,?_⟩
+      intro j b hj ne
+      obtain ⟨lt,rfl⟩ := getElem?_eq_some_iff.mp hj
+      change j < 2 at lt
+      obtain rfl : j = 0 := by omega
+      exact .inr dis
+  all_goals simp [World.At,pair]
+
+def ready := pair (mkFreshHeapArenas 256 64)[0]! (mkFreshHeapArenas 256 64)[1]!
+
+theorem ready_ok : HeapOK ready ∧ HeapLimit ready := by
+  exact ⟨pair_ok (n := 8) rfl (by decide +kernel),by unfold HeapLimit; decide +kernel⟩
+
+theorem unformatted : ¬ PackedArgs [] [] blank := by
+  intro p
+  exact (by decide +kernel : baReadU64LE view.bytes 8 ≠ view.byteLen) p.1.2
+
 def source : AnfModule :=
   ⟨[{name := "reserve",params := [],body :=
       .letVal 0 (.arrayReserve (.scalar 1024)) (.ret (.var 0))}],0⟩
@@ -112,13 +161,28 @@ theorem reserve_trap :
   rw [evalModule_eq_indexed]
   path_refl
 
+/-- Restore only the old packing rule. Keep the table, signature and
+intermediate bounds as well as both required postconditions. -/
+def UnformattedHeap :=
+  ∀ {p xs v h k} (r : Run), PureWf p → TableFits (perceusCompileModule p) →
+    Lowering.TaggedSteps (perceusCompileModule p) xs →
+    Perceus.RcSound.evalRcModule k (perceusCompileModule p) xs = .ok (v,h) →
+    PackedImage xs r.args r.initial → r.exec (linked (perceusCompileModule p)) →
+    r.safe (linked (perceusCompileModule p)) ∧ r.decoded v h
+
+theorem reserve_range : Lowering.TaggedSteps rc [] := by
+  intro d hd _
+  obtain rfl := Option.some.inj hd
+  refine Lowering.InRange.bind (by rfl) (by trivial) ?_
+  exact fun _ _ => Lowering.InRange.ret
+
 /-- The source evaluates successfully. The linked array-size guard rejects
 the request on this isolated view. Any decoding world must use that same
 arena zero, so it cannot repair the missing limit word. -/
-theorem missing_limit : ¬ AllocatorRuntimeHeapSound := by
+theorem missing_limit : ¬ UnformattedHeap := by
   intro sound
   have wf : PureWf source := by
-    refine ⟨by decide,?_⟩
+    refine ⟨⟨by decide,?_⟩,rfl⟩
     intro d mem
     simp [source] at mem
     subst d; exact ⟨.nil,rfl⟩
@@ -126,7 +190,7 @@ theorem missing_limit : ¬ AllocatorRuntimeHeapSound := by
   obtain ⟨log,exec⟩ := trap_log reserve_trap
   let r : Run := ⟨[],blank,64,blank.views,log,.outOfMemory⟩
   have fits : TableFits rc := by unfold TableFits; decide +kernel
-  obtain ⟨_,_,z,views,ok,word⟩ := sound.heap r wf fits eval packed exec
+  obtain ⟨_,_,z,views,ok,word⟩ := sound r wf fits reserve_range eval packed exec
   change z.views = blank.views at views
   have exactView := ok.arena
   rw [views] at exactView
