@@ -596,6 +596,8 @@ def NumOp.evalPayload (op : NumOp) (xs : List NatPayload) : Option NatPayload :=
   | .sub, [a,b] => return .encode (a.decode - b.decode)
   | .mul, [a,b] => return .encode (a.decode * b.decode)
   | .eq, [a,b] => return .small (if a.decode = b.decode then 1 else 0)
+  | .lt, [a,b] => return .small (if a.decode < b.decode then 1 else 0)
+  | .le, [a,b] => return .small (if a.decode ≤ b.decode then 1 else 0)
   | .low, [a] => return .small a.decode.toUInt64
   | _, _ =>
     let ws ← xs.mapM fun | .small w => some w | _ => none
@@ -662,6 +664,18 @@ theorem RuntimeOp.numeric_arithmetic (op : NatArith) (a b : Nat) :
 theorem RuntimeOp.numeric_eq (a b : Nat) :
     (numeric .eq).evalPure (some [.nat a,.nat b]) =
       some (.scalar (if a = b then 1 else 0)) := by
+  simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NumOp.evalPayload,
+    NatPayload.roundtrip] <;> rfl
+
+theorem RuntimeOp.numeric_lt (a b : Nat) :
+    (numeric .lt).evalPure (some [.nat a,.nat b]) =
+      some (.scalar (if a < b then 1 else 0)) := by
+  simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NumOp.evalPayload,
+    NatPayload.roundtrip] <;> rfl
+
+theorem RuntimeOp.numeric_le (a b : Nat) :
+    (numeric .le).evalPure (some [.nat a,.nat b]) =
+      some (.scalar (if a ≤ b then 1 else 0)) := by
   simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NumOp.evalPayload,
     NatPayload.roundtrip] <;> rfl
 

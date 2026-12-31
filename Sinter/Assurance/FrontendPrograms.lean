@@ -144,37 +144,20 @@ private def predCode : AnfExp :=
       (.letVal 4 (.runtimeCall (.numeric .sub) [.var 0,.scalar 1]) (.ret (.var 4)))
       (.ret (.scalar 3)))
 
-private theorem pred_step (ds : Table) (w v : UInt64)
-    (lt : (RuntimeOp.numeric .lt).evalPure (some [.scalar 0,.scalar w]) = some (.scalar 1))
-    (sub : (RuntimeOp.numeric .sub).evalPure (some [.scalar w,.scalar 1]) = some (.scalar v)) :
-    evalPureExp 4 ds [(0,.scalar w)] [] predCode = some (.scalar v) := by
-  simp [predCode,evalPureExp,evalPureRhs,evalPureAtoms,evalPureAtom,PureEnv.bind,PureEnv.lookup?,lt,sub]
-
-private theorem pred_succ (n : Nat) (h : n+1 < 2^62) :
+private theorem pred_succ (n : Nat) :
     evalPureModule 4 (output predEnv) [.nat (n+1)] = some (.nat n) := by
   have code (w : PureVal) : evalPureModule 4 (output predEnv) [w] =
       evalPureExp 4 (output predEnv).funcs [(0,w)] [] predCode := by witness_refl
-  have eq (k : Nat) (hk : k < 2^62) : PureVal.nat k = .scalar k.toUInt64 := by
-    simp [PureVal.nat,NatPayload.encode,Runtime.BigNat.limit,hk,PureVal.ofPayload]
-  have word : (n+1) % 18446744073709551616 = n+1 := Nat.mod_eq_of_lt (by omega)
-  have run : evalPureExp 4 (output predEnv).funcs [(0,.scalar (n+1).toUInt64)] [] predCode =
-      some (.scalar n.toUInt64) := by
-    apply pred_step
-    · simp [RuntimeOp.evalPure,PureVal.payload?,NumOp.evalPayload,PureVal.ofPayload,
-        NumOp.evalSmall,NumOp.arity,guard,word]
-    · have sub := RuntimeOp.numeric_arithmetic .sub (n+1) 1
-      change (RuntimeOp.numeric .sub).evalPure (some [.nat (n+1),.nat 1]) = some (.nat n) at sub
-      rw [eq _ h,eq n (by omega)] at sub
-      exact sub
-  have step (ds : Table) (run : evalPureExp 4 ds [(0,.scalar (n+1).toUInt64)] [] predCode =
-      some (.scalar n.toUInt64)) : evalPureExp 4 ds [(0,.nat (n+1))] [] predCode = some (.nat n) := by
-    rw [eq _ h,eq n (by omega)]
-    exact run
-  exact (code _).trans (step _ run)
+  have lt : (RuntimeOp.numeric .lt).evalPure (some [.scalar 0,.nat (n+1)]) = some (.scalar 1) :=
+    (RuntimeOp.numeric_lt 0 (n+1)).trans (by rw [ite_eq_left (Nat.zero_lt_succ _)])
+  have sub : (RuntimeOp.numeric .sub).evalPure (some [.nat (n+1),.scalar 1]) = some (.nat n) :=
+    RuntimeOp.numeric_arithmetic .sub (n+1) 1
+  rw [code]
+  simp [predCode,evalPureExp,evalPureRhs,evalPureAtoms,evalPureAtom,PureEnv.bind,PureEnv.lookup?,lt,sub]
 
 /-- The two cases consume the same single runtime argument. The
 successor payload occupies the predecessor slot of the selected arm. -/
-theorem nat_cases (n : Nat) (small : n < 2^62) :
+theorem nat_cases (n : Nat) :
     let r := if n = 0 then 3 else n-1
     CicSemantics predEnv root ⟨[.core (.nat n)],.core (.nat r)⟩ ∧
     Arguments (output predEnv).funcs [.core (.nat n)] [.nat n] ∧
@@ -186,7 +169,7 @@ theorem nat_cases (n : Nat) (small : n < 2^62) :
   · cases n <;> witness_refl
   · cases n with
     | zero => witness_refl
-    | succ n => exact pred_succ n small
+    | succ n => exact pred_succ n
 
 /-- The recursive join passes scope and simulates the source recursor
 at this input with the same argument ABI. -/
