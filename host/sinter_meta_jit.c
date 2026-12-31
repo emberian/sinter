@@ -22,10 +22,17 @@ struct sinter_meta_api_v2 {
     struct sinter_meta_api_v1 boxed;
     void *(*compile_pair)(void *, b_lean_obj_arg, void **);
 };
+struct sinter_meta_api_v3 {
+    struct sinter_meta_api_v2 pair;
+    lean_obj_res (*pin)(void *);
+};
+extern void lean_register_sinter_meta_v3(const struct sinter_meta_api_v3 *) __attribute__((weak));
 extern void lean_register_sinter_meta_v2(const struct sinter_meta_api_v2 *) __attribute__((weak));
 extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __attribute__((weak));
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
-extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t);
+extern lean_obj_res lean_sinter_meta_signature(lean_obj_arg) __attribute__((weak));
+extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t,
+                                     lean_obj_arg);
 
 static uint64_t tag(lean_object *x) { return lean_obj_tag(x); }
 // The IR asks for the complement of exclusivity, including MT and persistent objects.
@@ -44,7 +51,8 @@ static lean_object *pair(lean_object *key, uintptr_t ptr) {
 
 // A generated closure may cross threads, escape through a ref or outlive
 // its creating interpreter. One MT Lean external owns all linked pages.
-// The table of IR declarations belongs only to the interpreter.
+// Only the compiler context owns IR declarations. A generation can keep
+// its executable pages alive after all region-backed IR has been released.
 enum { MAX_IMAGES = 512, MAX_MISSES = 512, MAX_CODE_BYTES = 512 * 1024 };
 struct image { void *base; size_t bytes; };
 struct arena {
@@ -144,6 +152,12 @@ static obj resolve(obj name) {
     return lean_box_uint64((uintptr_t)address);
 }
 
+static obj signature(obj name) {
+    if (lean_sinter_meta_signature) return lean_sinter_meta_signature(name);
+    lean_dec(name);
+    return lean_box(0);
+}
+
 static lean_object *runtime;
 static lean_object *make_runtime(void) {
     lean_object *a = lean_mk_empty_array();
@@ -169,6 +183,13 @@ static lean_object *make_runtime(void) {
     ADD("Array.usize", lean_array_size);
     ADD("Array.uget", lean_array_uget);
     ADD("Array.ugetBorrowed", lean_array_uget_borrowed);
+    // Inline externs have no ELF function symbol.
+    ADD("lean_array_get_size", lean_array_get_size);
+    ADD("lean_array_get", lean_array_get);
+    ADD("lean_array_get_borrowed", lean_array_get_borrowed);
+    ADD("lean_array_fget", lean_array_fget);
+    ADD("lean_array_fget_borrowed", lean_array_fget_borrowed);
+    ADD("lean_array_uset", lean_array_uset);
     ADD("USize.ofNat", lean_usize_of_nat);
     ADD("USize.toNat", lean_usize_to_nat);
     ADD("UInt64.ofNat", lean_uint64_of_nat);
@@ -226,7 +247,8 @@ static void *compile_pair(void *state, b_lean_obj_arg decl, void **raw) {
     lean_inc(ctx->imports);
     lean_inc(runtime);
     obj lookup = lean_alloc_closure((void *)resolve, 1, 0);
-    obj result = sinter_meta_emit(decl, ctx->imports, runtime, lookup, (uintptr_t)arena);
+    obj find = lean_alloc_closure((void *)signature, 1, 0);
+    obj result = sinter_meta_emit(decl, ctx->imports, runtime, lookup, (uintptr_t)arena, find);
     if (lean_is_scalar(result)) {
         remember(ctx, decl, 0, 0);
         return NULL;
@@ -260,17 +282,25 @@ static void *compile(void *state, b_lean_obj_arg decl) {
     return compile_pair(state, decl, &raw);
 }
 
-static const struct sinter_meta_api_v2 provider = {{create, compile, destroy}, compile_pair};
+static lean_obj_res pin(void *state) {
+    struct context *ctx = state;
+    lean_inc(ctx->arena->token);
+    return ctx->arena->token;
+}
+
+static const struct sinter_meta_api_v3 provider = {{{create, compile, destroy}, compile_pair}, pin};
 
 LEAN_EXPORT lean_obj_res initialize_sinter_meta_jit(uint8_t builtin) {
     lean_object *r = initialize_sinter_Sinter_Jit_MetaAbiBridge(builtin);
-    if (lean_io_result_is_ok(r) && (lean_register_sinter_meta_v2 || lean_register_sinter_meta_v1)) {
+    if (lean_io_result_is_ok(r) && (lean_register_sinter_meta_v3 || lean_register_sinter_meta_v2 ||
+                                    lean_register_sinter_meta_v1)) {
         if (!runtime) {
             arena_class = lean_register_external_class(release_arena, visit_arena);
             runtime = make_runtime();
         }
-        if (lean_register_sinter_meta_v2) lean_register_sinter_meta_v2(&provider);
-        else lean_register_sinter_meta_v1(&provider.boxed);
+        if (lean_register_sinter_meta_v3) lean_register_sinter_meta_v3(&provider);
+        else if (lean_register_sinter_meta_v2) lean_register_sinter_meta_v2(&provider.pair);
+        else lean_register_sinter_meta_v1(&provider.pair.boxed);
     }
     return r;
 }

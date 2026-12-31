@@ -21,6 +21,7 @@ private structure Context extends LocalFn where
   deps : Imports
   rt : Runtime
   resolve : Resolve
+  signature : FunId → Option Decl
   arena : UInt64
   slots : Nat
   voids : List VarId
@@ -248,14 +249,31 @@ private def narrowResult (ty : IRType) : Emit Unit := do
   | .uint32 => emit (encMov32rr rax rax)
   | _ => pure ()
 
-/-- Use the mangled *raw* function for direct applications. Its ownership
-    matches the IR, even when a separate owning wrapper exists. Zero-argument
-    references can be data or lazy constants and must never be called. -/
+/-- Match the C emitter. Standard externs omit both erased and void slots,
+    Lean functions omit only void slots. Use the IR signature to distinguish
+    the two, even if an erased type argument occurs in the middle of a call. -/
+private def importedCall (c : Context) (ty : IRType) (d : Decl) (ys : Array Arg) : Emit Unit := do
+  guard (d.params.size == ys.size && wordType d.resultType && d.params.all (wordType ·.ty))
+  let ext := match d with
+    | .extern _ _ _ data => Lean.getExternEntryFor data `c
+    | _ => none
+  let (symbol, foreign) ← match ext with
+    | some (.standard _ symbol) => pure (symbol, true)
+    | none | some .opaque => pure (d.name.mangle, false)
+    | _ => failure
+  let addr := if let some (_, p) := c.rt.find? (·.1 == symbol) then p else c.resolve symbol
+  guard (addr != 0)
+  let args := (d.params.zip ys).filterMap fun (p, a) =>
+    if p.ty.isVoid || (foreign && p.ty.isErased) then none else some a
+  withArgs c true args (callAt addr)
+  narrowResult ty
+
+/-- Zero-argument references can be data or lazy constants. Never call them. -/
 private def nativeCall (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
   guard (!ys.isEmpty && ys.size ≤ maxParams)
-  -- Raw Lean C functions omit void parameters. The resolver gives us no signature
-  -- for a native import, so reject ambiguous interior world tokens. A
-  -- trailing dummy word is harmless on SysV. Boxed functions keep all slots.
+  if let some d := c.signature f then return ← importedCall c ty d ys
+  -- Older hosts have no signature lookup. Reject ambiguous interior world
+  -- tokens. A trailing dummy word is harmless on SysV.
   if (unwrapped? f).isNone then
     for h : i in [:ys.size] do
       if i + 1 < ys.size then
@@ -456,20 +474,21 @@ private def generate (c : Context) (b : FnBody) : Emit Unit := do
   body c [] b 256
 
 private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : Resolve)
-    (arena : UInt64) : Emit Nat := do
+    (arena : UInt64) (signature : FunId → Option Decl) : Emit Nat := do
   let root ← enqueue d
   for i in [:maxFunctions] do
     let some l := (← get).group[i]? | break
     let .fdecl _ _ _ b info := l.fn | failure
     let voids := addVoids l.fn.params []
-    generate ⟨l, deps, rt, resolve, arena, info.maxVar, voids⟩ b
+    generate ⟨l, deps, rt, resolve, signature, arena, info.maxVar, voids⟩ b
   return root.raw
 
 /-- Publish only a complete group. The root's owning entry starts at zero. -/
 @[export sinter_meta_emit]
 def compile (d : Decl) (deps : Imports) (rt : Runtime)
-    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0) : Option (ByteArray × Nat) := do
-  let (raw, out) ← (generateGroup d deps rt resolve arena).run {}
+    (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0)
+    (signature : FunId → Option Decl := fun _ => none) : Option (ByteArray × Nat) := do
+  let (raw, out) ← (generateGroup d deps rt resolve arena signature).run {}
   guard (out.buf.size ≤ maxCodeBytes)
   let resolved ← out.buf.resolve out.labels #[]
   return (resolved.bytes, out.labels[raw]!)
