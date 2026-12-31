@@ -198,8 +198,20 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 # The client forwards the job before loading any Lean libraries.
 "${CXX:-clang++}" -std=c++20 -O2 -DLEAN_SINTER_CLIENT "$hooks/src/util/shell.cpp" -o "$root/bin/lean-sinter-client"
 "${cxx[@]}" -DLEAN_SINTER_ZYGOTE -c "$hooks/src/util/shell.cpp" -o "$obj/shell.o"
-"$stock/bin/lean" -R "$hooks/src" -c "$obj/Frontend.c" "$hooks/src/Lean/Elab/Frontend.lean"
-"$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Frontend.c" -o "$obj/Frontend.o"
+# Compile the frontend against the matching import code. Keep the installed
+# release oleans intact and link these two overrides only into the compiler.
+(
+    cd "$obj"
+    "$stock/bin/lean" -R "$hooks/src" -o Environment.olean -c Environment.c "$hooks/src/Lean/Environment.lean"
+    cat > Frontend.setup.json <<'EOF'
+{"name":"Lean.Elab.Frontend","isModule":true,"dynlibs":[],"plugins":[],"options":{},
+ "importArts":{"Lean.Environment":[["Environment.olean"],["Environment.ir.sig","Environment.ir"]]}}
+EOF
+    "$stock/bin/lean" --setup Frontend.setup.json -c Frontend.c "$hooks/src/Lean/Elab/Frontend.lean"
+    for mod in Environment Frontend; do
+        "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$mod.c" -o "$mod.o"
+    done
+)
 "${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
 "${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
 "${cxx[@]}" -c "$hooks/src/kernel/instantiate.cpp" -o "$obj/instantiate.o"
@@ -240,7 +252,7 @@ link_lean_tool() {
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 # Resolve the elaborator overrides before searching libLean.a.
-link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/Frontend.o" \
+link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/Frontend.o" "$obj/Environment.o" \
     -Wl,--wrap=initialize_libuv,--wrap=lean_compacted_region_read "$obj/WHNF.o" "$obj/ExprDefEq.o" \
     "$obj/DiscrTree.o" "$obj/SynthInstance.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
