@@ -1,5 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Frontend.LeanExpr
+import Sinter.Assurance.FrontendMasked
+import Sinter.Assurance.FrontendNatRange
 
 /-! Integration checks at the actual CPS boundary. These also exercise
 name lookup, the two distinct major positions, beta application, and the

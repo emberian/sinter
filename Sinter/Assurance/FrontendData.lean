@@ -98,7 +98,7 @@ def accepts (E : KEnv) : Bool :=
 def Accepted (E : KEnv) :=
   PureWf (output E) ∧ compileKernelToAnf E root = .ok (output E,perceusCompileModule (output E))
 
-private theorem accept {E : KEnv} (ok : accepts E = true) : Accepted E := by
+theorem accept {E : KEnv} (ok : accepts E = true) : Accepted E := by
   simp only [accepts,Bool.and_eq_true,decide_eq_true_eq] at ok
   have success := ok.1.1.1
   cases h : compileKernelToAnf E root with
