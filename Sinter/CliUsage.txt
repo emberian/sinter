@@ -47,8 +47,9 @@ Usage:
   --catalog <path> | --cache-catalog | --no-catalog selects the toolchain index.
   --lib-list <path> prepends an immutable toolchain path list, one file per line.
   --write-stdlib-cache <path> records verified x86-64 templates from --lib-list.
-  Use with --exe --verify. A catalog named sinter-catalog.bin automatically
-  probes sinter-stdlib.cache in its directory. --no-catalog disables both.
+  Use with --exe --verify and a .x64.stencils suffix to include runtime code.
+  Beside sinter-catalog.bin the compiler prefers sinter-stdlib.x64.stencils,
+  then sinter-stdlib.cache. --no-catalog disables the index and both archives.
   --incremental reuses unchanged batch library inputs supplied with --lib-list.
   --jobs N selects up to 64 native workers for compile-olean. The Linux host
   defaults to LEAN_NUM_THREADS when set. Use --jobs 1 for serial compilation.

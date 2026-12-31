@@ -141,13 +141,53 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{set.size} {values.sum} {names.length} {(values.toArray.qsort (· < ·)).toList}"
     let json := Lean.Json.mkObj (counts.toList.map fun (s,n) => (s,Lean.toJson n))
     IO.println json.compress
+
+-- Keep the environment/olean boundary explicit. A standalone reader can
+-- inspect the file with no loaded kernel environment.
+def inspectImports (env : Option Lean.Environment) (names : List Lean.Name) : Nat :=
+  match env with
+  | none => names.length
+  | some e =>
+    names.foldl (fun n name => n + ((e.getModuleIdx? name).getD default).toNat)
+      (e.imports.size + e.allImportedModuleNames.size)
+
+def archiveMain (args : List String) : IO Unit := do
+  main args
+  let mut buf := ByteArray.empty
+  let mut tree : Std.TreeMap String Nat := {}
+  for a in args do
+    let bs := a.toUTF8
+    buf := buf ++ bs.extract 0 bs.size
+    tree := tree.insert a (tree.getD a 0 + bs.size)
+    let path : System.FilePath := a
+    IO.println (Lean.OLeanLevel.adjustFileName path .private)
+    IO.println (Lean.OLeanLevel.adjustFileName path .server)
+  IO.println (buf.data.foldl (fun n b => (n * 31 + b.toNat) % 1000003) 0)
+  IO.println (tree.toList.map (·.2)).sum
+  if let "read" :: path :: _ := args then
+    let data ← IO.FS.readBinFile path
+    let names := args.map Lean.Name.mkSimple
+    let mut index : Std.HashMap Lean.Name Nat := {}
+    for (name,i) in names.zipIdx do
+      index := index.insert name (data[i]?.getD 0).toNat
+    IO.println (index.toList.map (·.2)).sum
+    IO.println (inspectImports none names)
 LEAN
 "$stock/bin/lean" -R "$obj" -o "$obj/Smoke.olean" "$obj/Smoke.lean"
 smoke=("$root/providers/bin/sinterc" compile-olean --lib-list "$lib/sinter-oleans.txt" "$obj/Smoke.olean"
     --catalog "$lib/sinter-catalog.bin" --allow-partial --jobs "${LEAN_NUM_THREADS:-4}" --fuel 2048 --exe --verify)
 "${smoke[@]}" --write-stdlib-cache "$lib/sinter-stdlib.cache" -o "$obj/smoke"
 test "$("$obj/smoke")" = sinter
-"${smoke[@]}" -o "$obj/smoke-replayed"
+# Use a second entry point so the read-only pass must rebind calls
+# to a different program layout. Keep the legacy bank for older clients.
+"${smoke[@]}" --entry archiveMain --write-stdlib-cache "$lib/sinter-stdlib.x64.stencils" -o "$obj/reader"
+"$obj/reader" read "$obj/Smoke.olean" 7 13 7 > "$obj/reader.out"
+test "$(tail -n1 "$obj/reader.out")" = 5
+"${smoke[@]}" --profile -o "$obj/smoke-replayed" 2> "$obj/replay.log" || {
+    cat "$obj/replay.log" >&2
+    exit 1
+}
+grep -Eq '^STDLIB hits=[1-9]' "$obj/replay.log"
 cmp "$obj/smoke" "$obj/smoke-replayed"
 
 printf '#define LEAN_GITHASH "%s"\n' "$revision" > "$root/obj/githash.h"

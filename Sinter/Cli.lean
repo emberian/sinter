@@ -875,15 +875,16 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     return rc
   let policy : FoldPolicy := ⟨p.rtCount,[entry]⟩
   let some text := NativePorts.X64Asm.linuxPortFor mod port (arity != 0) | return 1
-  let image ← DeclCache.processX64 jobs mod policy port text pin (opts.withSummaries artifact).cache
-  let some (code,layout) := image | do
+  let image ← DeclCache.processX64WithPlans jobs mod policy port text pin
+    (opts.withSummaries artifact).cache opts.profile
+  let some ((code,layout),known) := image | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
   let emitted ← phaseTime opts "backend.emitX64" ready
   let ok := match pin with
     | none => opts.fast || ParallelProcess.checkX64 jobs mod wf port text code layout
     | some h => if opts.fast then layout.funcs.all (fun fw => Core.preservesPin false fw.alloc)
-      else ParallelProcess.checkHeap jobs ⟨mod,h.down⟩ wf port text code layout
+      else EmitX64.check jobs ⟨mod,h.down⟩ wf known port text code layout
   unless ok do
     IO.eprintln "sinterc: rejected process machine code"
     return 1
@@ -1012,12 +1013,77 @@ private def runtimeRows {src : SinterModule} {p : Sinter.Opt.RuntimeSlice} {root
     have eq := Sinter.Opt.Dce.exactFuncEq_eq (List.all_eq_true.mp h _ (List.mem_range.mpr hi))
     simpa [getElem!_pos,hi,hj] using eq) link (prepared_prefix out)
 
+section
+open Sinter.Perceus Sinter.Core.ParallelScc
+
+-- Each successful edit can affect later lookups. Only skip the
+-- sequential fold if every probe against the initial table refused.
+private def unchanged (ds : List AnfFunDecl) (i : Nat) :=
+  (Uplift.append? ds i <|> Uplift.fuse? ds i <|> Uplift.scan? ds i).isNone
+
+private theorem unchanged_fold (ds : List AnfFunDecl) (is : List Nat)
+    (ok : is.all (unchanged ds)) : is.foldl Uplift.visit ds = ds := by
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+    obtain ⟨no,rest⟩ := Bool.and_eq_true_iff.mp ok
+    have eq : Uplift.visit ds i = ds := by
+      unfold unchanged at no
+      rw [Uplift.visit,Option.isNone_iff_eq_none.mp no]
+      rfl
+    rw [List.foldl_cons,eq]
+    exact ih rest
+
+private def upliftParallel (jobs : Nat) (m : AnfModule) : {r // r = upliftLists m} :=
+  let ids := List.range m.funcs.length
+  if h : (stripedMap jobs (unchanged m.funcs) ids).all id then
+    ⟨m, by
+      rw [stripedMap_eq,List.all_map] at h
+      rw [upliftLists, unchanged_fold m.funcs ids h]
+    ⟩
+  else ⟨upliftLists m,rfl⟩
+
+private def cleanRows (jobs : Nat) (m : AnfModule) : AnfModule :=
+  let width := m.funcs.foldl (fun n d => max n d.params.length) 0
+  {m with funcs := stripedMap jobs (fun d =>
+    let d := {d with body := Sinter.Core.bidirPass.edit d}
+    DecisionTree.decl {d with
+      body := CallArity.decl d
+      nextFreshId := if width > 5 then d.nextFreshId + width else d.nextFreshId}) m.funcs}
+
+private theorem cleanRows_eq (jobs : Nat) (m : AnfModule) :
+    cleanRows jobs m = optimizeDecisionTrees (callArityExitify (Sinter.Core.bidirPass.run m)) := by
+  simp only [cleanRows,stripedMap_eq,optimizeDecisionTrees,callArityExitify,
+    Sinter.Core.VerifiedAnfPass.run,CallArity.edited,List.map_map,List.foldl_map,Function.comp_def]
+  rfl
+
+private def optimizeLarge (jobs : Nat) (anf : AnfModule) (names : Specialize.Exports) :
+    Sinter.Core.ModularSpec.Optimized anf names :=
+  let up := upliftParallel jobs anf
+  let selected := Specialize.selectBundle (specConstr up.val) names {}
+  let workers := inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify selected.1.out))
+  let simple := {workers with
+    funcs := stripedMap jobs (Sinter.Perceus.Specialize.simplifyDecl workers.funcs {}) workers.funcs}
+  ⟨(cleanRows jobs (eliminateAbsentParams simple),selected.2), by
+    simp only [cleanRows_eq,simple,stripedMap_eq,workers,selected,Specialize.optimizeEntries,
+      Specialize.specializeEntries,Specialize.finish,Sinter.Perceus.Specialize.simplify]
+    rw [up.property]
+  ⟩
+end
+
 /-- Only completed closed builds publish traces. A rejected graph uses
     the ordinary optimizer and clears the current native routing hints. -/
 private def optimizeNative (opts : CliOpts) (anf : Sinter.Perceus.AnfModule)
     (names : Specialize.Exports) : IO (Sinter.Core.ModularSpec.Optimized anf names) := do
   if opts.mode != "compile-olean" || opts.wasm || opts.noRuntime || opts.freshRuntime then
     return ⟨Specialize.optimizeEntries anf names,rfl⟩
+  -- The closed builder rejects this size before consulting its graph.
+  -- Keep the resident path responsible for clearing its routing hints.
+  let workers := opts.rowJobs anf.funcs.length
+  if workers > 1 && opts.units.isNone &&
+      anf.funcs.length > ({} : Sinter.Perceus.Specialize.Limits).maxWorkers then
+    if opts.profile then IO.eprintln s!"MODULAR parallel={workers}"
+    return optimizeLarge workers anf names
   let old ← match opts.units with
     | some (ref,_) => do pure (← ref.get).direct
     | none => pure {}
