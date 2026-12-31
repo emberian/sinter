@@ -78,11 +78,12 @@ done
 # Build the inline Lean ABI helpers once. Plugin builds only link the used sections.
 "$stock/bin/leanc" -O3 -DNDEBUG -ffunction-sections -fvisibility=hidden -fPIC \
     -c host/sinter_plugin.c -o "$root/providers/sinter_plugin.o"
-# Replace the module and executable facets in a private copy of the release archive.
+# Replace the build runner and facets in a private copy of the release archive.
 # Rebuild the shared library as well, since LakeMain loads it at startup.
 lib="$root/lib/lean"
 obj="$root/obj"
-for facet in Executable Module; do
+lake_units=(Executable Module Run)
+for facet in "${lake_units[@]}"; do
     "$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/$facet.c" "$hooks/src/lake/Lake/Build/$facet.lean"
     "$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/$facet.c" -o "$obj/$facet.c.o.export"
 done
@@ -94,7 +95,7 @@ cp "$stock/lib/lean/libLake.a" "$lib/"
     cd "$obj"
     ar="$stock/bin/llvm-ar"
     archive="$lib/libLake.a"
-    for facet in Executable Module; do
+    for facet in "${lake_units[@]}"; do
         member=$facet.c.o.export
         mkdir "$facet"
         count=$("$ar" t "$archive" | grep -Fxc "$member")
@@ -107,7 +108,7 @@ cp "$stock/lib/lean/libLake.a" "$lib/"
         done
         ((i <= count)) || exit 1
     done
-    "$ar" qs "$archive" Executable.c.o.export Module.c.o.export
+    "$ar" qs "$archive" "${lake_units[@]/%/.c.o.export}"
 )
 shared=(-lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared)
 "$stock/bin/leanc" -shared -o "$lib/libLake_shared.so" \
