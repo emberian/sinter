@@ -162,6 +162,9 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 "${cxx[@]}" -c "$hooks/src/kernel/type_checker.cpp" -o "$root/obj/checker.o"
 "${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
 "${cxx[@]}" -c "$hooks/src/kernel/instantiate.cpp" -o "$obj/instantiate.o"
+"${cxx[@]}" -c "$hooks/src/kernel/abstract.cpp" -o "$obj/abstract.o"
+"${cxx[@]}" -c "$hooks/src/library/instantiate_mvars.cpp" -o "$obj/instantiate_mvars.o"
+"${cxx[@]}" -c "$hooks/src/library/dynlib.cpp" -o "$obj/dynlib.o"
 # Keep Replay ahead of the release archive in both statically linked tools.
 "$stock/bin/lean" -R "$hooks/src" -o "$obj/Replay.olean" -c "$obj/Replay.c" "$hooks/src/Lean/Replay.lean"
 "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Replay.c" -o "$obj/Replay.o"
@@ -188,7 +191,8 @@ EOF
 objcopy --redefine-sym __isoc23_strtoull=strtoull "$root/obj/checker.o"
 link_lean_tool() {
     "$stock/bin/leanc" --sysroot=/ "$@" "$obj/Replay.o" "$obj/checker.o" "$obj/environment.o" \
-        "$obj/instantiate.o" "$obj/interpreter.o" "$obj/module.o" \
+        "$obj/instantiate.o" "$obj/abstract.o" "$obj/instantiate_mvars.o" \
+        "$obj/dynlib.o" "$obj/interpreter.o" "$obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 # Resolve lean_whnf and lean_is_expr_def_eq before searching libLean.a.

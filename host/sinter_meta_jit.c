@@ -56,6 +56,7 @@ extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __at
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
 extern lean_obj_res lean_sinter_meta_signature(lean_obj_arg) __attribute__((weak));
 extern b_lean_obj_res lean_sinter_meta_init_global(b_lean_obj_arg) __attribute__((weak));
+extern const Elf64_Sym *lean_sinter_main_symbol(const char *, const void *) __attribute__((weak));
 extern lean_obj_res sinter_meta_empty_imports(size_t);
 extern lean_obj_res sinter_meta_remember(lean_obj_arg, lean_obj_arg, uint64_t, uint64_t, size_t);
 extern lean_obj_res sinter_meta_inputs(lean_obj_arg, lean_obj_arg, lean_obj_arg);
@@ -224,12 +225,17 @@ static obj closure(struct arena *arena, uintptr_t code, unsigned arity, unsigned
     return f;
 }
 
-// dladdr1 scans the executable's large dynamic symbol table. Cache its
-// validation by address for this context, still doing dlsym for each name.
+// Keep dlsym authoritative for interposition. The executable can validate
+// its own exports by name. Cache expensive loader lookups for other images.
 // As with the generated calls, providers must stay loaded for the arena.
 static void *checked_symbol(struct context *ctx, const char *name, unsigned type, size_t size) {
     void *address = dlsym(RTLD_DEFAULT, name);
     if (!address) return NULL;
+    if (lean_sinter_main_symbol) {
+        const Elf64_Sym *sym = lean_sinter_main_symbol(name, address);
+        if (sym)
+            return ELF64_ST_TYPE(sym->st_info) == type && (!size || sym->st_size == size) ? address : NULL;
+    }
     size_t index = ((uintptr_t)address >> 4) % (sizeof(ctx->symbols) / sizeof(*ctx->symbols));
     struct symbol *entry = &ctx->symbols[index];
     if (entry->address != address) {
