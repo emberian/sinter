@@ -262,3 +262,56 @@ LEAN_EXPORT lean_obj_res sinter_test_rc(obj shared, obj test_tag, obj bump, obj 
     puts("inline tags, RC, reset, reuse and discarded tokens passed");
     return lean_io_result_mk_ok(lean_box(0));
 }
+
+// Supply the same optional signature lookup used by the interpreter.
+static obj active_signature;
+LEAN_EXPORT obj lean_sinter_meta_signature(obj name) {
+    bool found = active_signature && lean_name_eq(name, lean_ctor_get(active_signature, 0));
+    lean_dec(name);
+    if (!found) return lean_box(0);
+    obj some = lean_alloc_ctor(1, 1, 0);
+    lean_inc(active_signature);
+    lean_ctor_set(some, 0, active_signature);
+    return some;
+}
+
+LEAN_EXPORT double l_mixedDouble(uint64_t a, double b, uint64_t c, float d,
+        uint64_t e, double f, uint64_t g, float h, uint64_t i, double j,
+        uint64_t k, float l, double m, float n, uint64_t o, double p) {
+    if (a != 1 || b != 2.5 || c != 3 || d != -4.5f || e != 5 || f != 6.5 ||
+        g != 7 || h != 8.5f || i != 9 || j != 10.5 || k != 11 || l != 12.5f ||
+        m != 13.5 || n != 14.5f || o != UINT64_MAX || p != -16.5) abort();
+    return p + d;
+}
+
+LEAN_EXPORT float l_mixedSingle(float x) { return x; }
+
+LEAN_EXPORT obj sinter_test_mixed(obj wide, obj target, obj narrow, obj single) {
+    void *ctx = api->boxed.create(), *raw;
+    if (!ctx || api->boxed.compile(ctx, wide)) abort();
+    active_signature = target;
+    void *boxed = api->boxed.compile(ctx, wide);
+    if (!boxed) abort();
+    obj args[] = {lean_box_uint64(1), lean_box_float(2.5), lean_box_uint64(3),
+        lean_box_float32(-4.5f), lean_box_uint64(5), lean_box_float(6.5),
+        lean_box_uint64(7), lean_box_float32(8.5f), lean_box_uint64(9),
+        lean_box_float(10.5), lean_box_uint64(11), lean_box_float32(12.5f),
+        lean_box_float(13.5), lean_box_float32(14.5f), lean_box_uint64(UINT64_MAX),
+        lean_box_float(-16.5)};
+    obj out = lean_apply_n(lean_alloc_closure(boxed, 16, 0), 16, args);
+    if (lean_unbox_float(out) != -21.0) abort();
+    lean_dec(out);
+    active_signature = single;
+    if (!api->compile_pair(ctx, narrow, &raw) || !raw) abort();
+    uint64_t (*roundtrip)(void *, uint64_t) = raw;
+    if (roundtrip(NULL, 0xffffffff7fc01234ULL) != 0x7fc01234 ||
+        roundtrip(NULL, 0x80000000) != 0x80000000) abort();
+    active_signature = NULL;
+    lean_dec(wide);
+    lean_dec(target);
+    lean_dec(narrow);
+    lean_dec(single);
+    api->boxed.destroy(ctx);
+    puts("mixed integer and SSE overflow, signed zero and NaN payload passed");
+    return lean_io_result_mk_ok(lean_box(0));
+}

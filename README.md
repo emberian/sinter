@@ -170,9 +170,11 @@ sinterc compile-olean Demo.olean --exe --allow-ffi --link-lib m -o demo
 
 ### Lean IR and native plugins
 
-The [IR lifter](Sinter/Frontend/LeanIrToAnf.lean) translates Lean’s explicit reference-count operations directly to SSA. A token orders effects so the compiler can reuse the optimizer without inserting ownership operations again. The Linux JIT and module compiler select this path for eligible functions and retain the compatibility emitter for unsupported shapes. The simulation theorem covers a functional fragment with scalar operations, branches, joins and returns. Host calls, heap semantics and native linking remain outside it.
+The [IR lifter](Sinter/Frontend/LeanIrToAnf.lean) translates Lean’s explicit reference-count operations directly to SSA. A token orders effects so the compiler can reuse the optimizer without inserting ownership operations again. The Linux metaprogram JIT and module plugin compiler use this path for all supported declarations. Raw calls carry up to 16 words, including floating-point bits. SysV adapters handle integer registers, SSE registers and stack arguments. The interpreter handles declarations the JIT declines. The simulation theorem covers a functional fragment with scalar operations, branches, joins and returns. Host calls, heap semantics and native linking remain outside it.
 
 In [IP88](https://github.com/emberian/sinter/commit/e70df9b), the new provider **increased** median process time by **25.1% on Module, 23.4% on Rewrite and 7.0% on Tally** relative to the previous provider. Calls for field reads and small natural-number operations remain in hot loops. Warm execution also regressed. The measured `.olean` outputs matched stock. AArch64 checks used emulation.
+
+The [IP97 measurements](tests/meta_jit/README.md#ip97-measurements) cover the full SSA provider on four metaprogram tests and four Mathlib files. Native coverage held steady and allocator spill slots fell by 93.2%. All eight median process times increased. Every measured `.olean` matched stock.
 
 For the reverse direction, `compile-olean --lean-abi-so` exports a supported function to the host Lean runtime. The adapter copies object payloads across the boundary. IP74’s [ABI tests](tests/run_lean_abi.sh) passed, but all four timed workloads were slower than stock. The adapter and linker sit outside the certificate for the Sinter body.
 

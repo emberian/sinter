@@ -81,13 +81,20 @@ def IrType.scalar : IrType → Bool
   | .uint8 | .uint16 | .uint32 | .uint64 | .usize => true
   | _ => false
 
+-- Floats travel through the interpreter, joins and raw calls as IEEE bits.
+-- Keep them distinct from integer scalars for arithmetic and case selection.
+def IrType.floating (t : IrType) := t == .float || t == .float32
+
+private def heapBox (t : IrType) := t == .uint64 || t == .usize || t.floating
+
 private def word : IrType → Bool
-  | .float | .float32 | .struct .. | .union .. => false
+  | .struct .. | .union .. => false
   | _ => true
 
 /-- The ABI of each import is a raw module call. Arguments are ordered
-left-to-right. The mask distinguishes erased arguments from actual words
-with value 1. Calls, including reads of mutable headers, advance the token. -/
+left-to-right. Direct calls carry the source type at each use site, including
+world tokens, with none for an erased operand. Closure arguments are boxed.
+Calls, including reads of mutable headers, advance the token. -/
 inductive Import where
   | tag
   | read (offset : Nat) (ty : IrType)
@@ -99,7 +106,7 @@ inductive Import where
   | shared
   | box (ty : IrType)
   | literal (s : String)
-  | fap (name : Lean.Name) (ty : IrType) (erased : Array Bool) (voids : List Nat)
+  | fap (name : Lean.Name) (ty : IrType) (args : Array (Option IrType))
   | pap (name : Lean.Name) (erased : Array Bool)
   | ap (erased : Array Bool)
   deriving Inhabited, BEq
@@ -108,7 +115,7 @@ def Import.arity : Import → Nat
   | .write .. => 2
   | .ctor i r => i.size + (if r.isSome then 1 else 0)
   | .literal .. => 0
-  | .fap _ _ a _ | .pap _ a => a.size
+  | .fap _ _ a | .pap _ a => a.size
   | .ap a => a.size + 1
   | _ => 1
 
@@ -137,7 +144,7 @@ private structure Build where
   args : Array VReg := #[]
   imports : Array Import := #[]
   token : VReg := 0
-  voids : List Nat := []
+  sourceTypes : Array IrType
   labels : Labels := []
   pending : Array (Nat × Nat) := #[]
 
@@ -160,8 +167,8 @@ private def start (ps : Array IrParam) : Emit UInt16 := do
   guard ((← get).blocks.size < 65535)
   modifyGet fun s =>
     let b := SinterBlock.mk s.code.size.toUInt32 0 off ps.size.toUInt8 t
-    let voids := ps.foldl (fun vs p => if p.ty == .void then p.x :: vs else vs) s.voids
-    (s.blocks.size.toUInt16, {s with token := t, blocks := s.blocks.push b, voids})
+    let sourceTypes := ps.foldl (fun ts p => ts.set! p.x p.ty) s.sourceTypes
+    (s.blocks.size.toUInt16, {s with token := t, blocks := s.blocks.push b, sourceTypes})
 
 private def close (op : SinterSlot) : Emit Unit := do
   emit op
@@ -204,7 +211,12 @@ private def cmp : String → Option CmpCond
 /-- The one-instruction fragment. Keep the source operand order even
 for commutative primitives, so replay does not need an equivalence oracle. -/
 def primitive (ty : IrType) : IrExpr → Option Sinter.Core.Expr
-  | .lit (.num n) => if ty.scalar then some (.lit .i64 n.toUInt64) else none
+  | .lit (.num n) =>
+    if ty.scalar then some (.lit .i64 n.toUInt64)
+    else match ty with
+      | .float => some (.lit .i64 n.toFloat.toBits)
+      | .float32 => some (.lit .i64 n.toFloat32.toBits.toUInt64)
+      | _ => none
   | .fap (.str base op) #[.var x, .var y] => do
     guard (base == `UInt64 || base == `USize)
     if let some cc := cmp op then return .cmp cc false (reg x) (reg y)
@@ -244,30 +256,27 @@ private def expression (name : Lean.Name) (bound : Nat) (d : VReg) (ty : IrType)
         if let #[a] := xs then
           if op == "complement" then return ← emit (.alu .xor64 d a (← literal (2^w-1).toUInt64))
           if op == "neg" then
-            guard (w == 64)
-            return ← emit (.alu .sub64 d (← literal 0) a)
-    -- Older hosts may lack a C signature. Keep the one-based positions
-    -- of world tokens so the linker can reject ambiguous interior slots.
-    let vs := (← get).voids
-    let mut voids := []
-    for a in ys, i in [:ys.size] do
-      if let .var x := a then
-        if vs.contains x then voids := (i+1) :: voids
-    invoke d (.fap f ty (mask ys) voids) xs
+            let r ← if w == 64 then pure d else fresh
+            emit (.alu .sub64 r (← literal 0) a)
+            if w != 64 then emit (.alu .and64 d r (← literal (2^w-1).toUInt64))
+            return
+    let ts := (← get).sourceTypes
+    let args := ys.map fun | .erased => none | .var x => ts[x]?
+    invoke d (.fap f ty args) xs
   | .pap f ys => invoke d (.pap f (mask ys)) (← ys.mapM (arg bound))
   | .ap x ys => invoke d (.ap (mask ys)) (#[← read x] ++ (← ys.mapM (arg bound)))
   | .proj i x | .uproj i x => invoke d (.read (8+8*i) ty) #[← read x]
   | .sproj i off x => invoke d (.read (8+8*i+off) ty) #[← read x]
   | .box t x =>
-    guard t.scalar
-    if t == .uint64 || t == .usize then invoke d (.box t) #[← read x]
+    guard (t.scalar || t.floating)
+    if heapBox t then invoke d (.box t) #[← read x]
     else
       let r ← fresh
       emit (.aluImm .shl64 r (← read x) 1)
       emit (.aluImm .or64 d r 1)
   | .unbox x =>
-    guard ty.scalar
-    if ty == .uint64 || ty == .usize then invoke d (.read 8 ty) #[← read x]
+    guard (ty.scalar || ty.floating)
+    if heapBox ty then invoke d (.read 8 ty) #[← read x]
     else emit (.aluImm .lshr64 d (← read x) 1)
   | .isShared x => invoke d .shared #[← read x]
   | .reset n x => invoke d (.reset n) #[← read x]
@@ -302,7 +311,7 @@ private def lower (name : Lean.Name) (limit : Nat) (scope : List Nat)
           emit (.observePt s.code.size.toUInt32 s.token)
           return ← close (.br 0 off ys.size.toUInt8 s.token)
     expression name limit (reg x) ty e
-    if ty == .void then modify fun s => {s with voids := x :: s.voids}
+    modify fun s => {s with sourceTypes := s.sourceTypes.set! x ty}
     next k
   | .jdecl j ps v k =>
     guard (validParams limit ps && !scope.contains j)
@@ -318,7 +327,7 @@ private def lower (name : Lean.Name) (limit : Nat) (scope : List Nat)
     close (.br 0 off ys.size.toUInt8 (← get).token)
   | .ret a => close (.ret .i64 (← arg limit a) (← get).token)
   | .case _ x ty alts =>
-    guard (word ty && !alts.isEmpty && alts.length ≤ 256)
+    guard (word ty && !ty.floating && !alts.isEmpty && alts.length ≤ 256)
     let mut r ← read x
     unless ty.scalar do
       let t ← fresh
@@ -356,7 +365,7 @@ private def lower (name : Lean.Name) (limit : Nat) (scope : List Nat)
     invoke (← fresh) (.write (8+8*i) .usize) #[← read x, ← read y]
     next k
   | .sset x i off y ty k =>
-    guard (ty.scalar && ty != .usize)
+    guard ((ty.scalar || ty.floating) && ty != .usize)
     invoke (← fresh) (.write (8+8*i+off) ty) #[← read x, ← read y]
     next k
   | .unreachable => failure
@@ -382,7 +391,8 @@ def translate : IrDecl → Option Lifted
   | .extern .. => none
   | .fdecl name ps ty b limit => do
     guard (limit ≤ 4096)
-    return (← (build name ps ty b limit).run {types := Array.replicate limit .i64}).1
+    let init : Build := {types := Array.replicate limit .i64, sourceTypes := Array.replicate (limit+1) .void}
+    return (← (build name ps ty b limit).run init).1
 
 /-- Use the same pre-publication structured pass as native compilation,
 then the fixed-layout region pass and published SSA dead-code elimination. -/
@@ -421,6 +431,8 @@ inductive WordOp (x y : UInt64) : String → UInt64 → Prop where
 
 inductive Evaluates (ρ : Env) (ty : IrType) : IrExpr → UInt64 → Prop where
   | num {n : Nat} (scalar : ty.scalar = true) : Evaluates ρ ty (.lit (.num n)) n.toUInt64
+  | double {n : Nat} (ht : ty = .float) : Evaluates ρ ty (.lit (.num n)) n.toFloat.toBits
+  | single {n : Nat} (ht : ty = .float32) : Evaluates ρ ty (.lit (.num n)) n.toFloat32.toBits.toUInt64
   | binary {base op x y r} (width : base = `UInt64 ∨ base = `USize)
       (value : WordOp (rdReg ρ (reg x)) (rdReg ρ (reg y)) op r) :
       Evaluates ρ ty (.fap (.str base op) #[.var x,.var y]) r
@@ -430,8 +442,13 @@ private theorem select_word {ρ ty e v} (h : Evaluates ρ ty e v) :
   cases h with
   | @num n scalar =>
     refine ⟨.lit .i64 n.toUInt64,?_,rfl⟩
-    change (if ty.scalar then some (Sinter.Core.Expr.lit .i64 n.toUInt64) else none) = _
-    exact ite_eq_left scalar
+    cases ty <;> simp only [IrType.scalar, Bool.false_eq_true] at scalar <;> rfl
+  | @double n ht =>
+    subst ty
+    exact ⟨.lit .i64 n.toFloat.toBits,rfl,rfl⟩
+  | @single n ht =>
+    subst ty
+    exact ⟨.lit .i64 n.toFloat32.toBits.toUInt64,rfl,rfl⟩
   | binary width value =>
     rcases width with rfl | rfl <;> cases value <;> exact ⟨_,rfl,rfl⟩
 

@@ -28,3 +28,9 @@ name = "SubsetTactic"
 
 [[lean_lib]]
 name = "Subset"
+
+[[lean_lib]]
+name = "NatMacro"
+
+[[lean_lib]]
+name = "Tally"

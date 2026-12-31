@@ -84,38 +84,59 @@ private def frame (n : Nat) :=
   #[] #[("alloc", 1)]).isSome
 #guard (compile (probe (.reset 256 ⟨1⟩)) #[] #[("reset", 1), ("decRefCold", 2)]).isNone
 
--- The five most frequent sources are x2..x6, even though x1 arrives first.
--- They live across alloc, and the caller's values must be restored in reverse.
-private def hot : Option ByteArray := do
+-- With one import both linkers place its target immediately after the
+-- checked body. Verify the published raw bytes after ENDBR64, including
+-- the incoming sixth argument and the eleven-word constructor call.
+private def matchesBody (d : Decl) (rt : Runtime) : Bool := Id.run do
+  let some l := Unified.lift d | return false
+  let some img := Unified.emitX64 l | return false
+  let some (bytes, off) := compile d #[] rt | return false
+  return img.imports.size ≤ 1 && img.bodyBytes > 0 &&
+    bytes.extract (off+4) (off+4+img.bodyBytes) == img.text.extract 0 img.bodyBytes
+
+#guard Id.run do
   let ps := (Array.range 6).map fun i => Param.mk ⟨i+1⟩ false .object
   let args := ps.map fun p => Arg.var p.x
   let fields := args ++ args.extract 1 6
   let b := FnBody.vdecl ⟨7⟩ .object (.ctor ⟨`node, 0, fields.size, 0, 0⟩ fields)
     (.ret (.var ⟨7⟩))
-  let (bytes, off) ← compile (.fdecl `hot ps .object b {maxVar := 7, maxJp := 0})
-    #[] #[("alloc", 1)]
-  return bytes.extract off bytes.size
+  return matchesBody (.fdecl `hot ps .object b {maxVar := 7, maxJp := 0}) #[("alloc", 1)]
 
-#guard hot.any fun bytes =>
-  bytes.extract 8 17 == ⟨#[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]⟩ &&
-  bytes.extract 21 28 == ⟨#[0x48, 0x89, 0x75, 0xd0, 0x48, 0x89, 0xd3]⟩ &&
-  bytes.extract (bytes.size - 11) bytes.size ==
-    ⟨#[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc9, 0xc3]⟩
-
--- The temporary in a chain of consecutive uses stays in RAX. Only the
--- incoming parameter needs a saved register, and the chain has no spills.
-private def linear : Option ByteArray := do
+private def linear : Decl :=
   let b := FnBody.vdecl ⟨2⟩ .uint16 (.fap `UInt16.neg #[ref])
     (.vdecl ⟨3⟩ .uint16 (.fap `UInt16.neg #[value]) (.ret (.var ⟨3⟩)))
-  let (bytes, off) ← compile (.fdecl `linear #[⟨⟨1⟩, false, .uint16⟩] .uint16 b
-    { maxVar := 3, maxJp := 0 }) #[] #[]
-  return bytes.extract off bytes.size
+  .fdecl `linear #[⟨⟨1⟩, false, .uint16⟩] .uint16 b { maxVar := 3, maxJp := 0 }
 
-#guard linear.any fun bytes =>
-  bytes.extract 8 13 == ⟨#[0x53, 0x48, 0x83, 0xec, 8]⟩ &&
-  !(Array.range bytes.size).any fun i =>
-    bytes.extract i (i+3) == ⟨#[0x48, 0x8b, 0x45]⟩ ||
-    bytes.extract i (i+3) == ⟨#[0x48, 0x89, 0x45]⟩
+#guard matchesBody linear #[] &&
+  ((Unified.lift linear >>= Unified.emitX64).any fun img => img.spills == 0 && img.imports.isEmpty)
+
+-- Each arm can bind x2. A use in a sibling without its own binding must fail.
+private def flag (n : Nat) := FnBody.vdecl ⟨2⟩ .uint8 (.lit (.num n)) (.ret value)
+private def arms (other : FnBody) : Decl :=
+  .fdecl `arms #[⟨⟨1⟩, false, .uint8⟩] .uint8
+    (.case `Bool ⟨1⟩ .uint8 #[.ctor ⟨`false, 0, 0, 0, 0⟩ (flag 1), .default other])
+    {maxVar := 2, maxJp := 0}
+
+#guard (Unified.lift (arms (flag 0))).isSome
+#guard (Unified.lift (arms (.ret value))).isNone
+
+-- Integer results alone do not authorize an untyped C call. Float32 and
+-- Float64 consume different widths even when assigned the same XMM slot.
+private def fpCall (arg result : IRType) : Decl :=
+  .fdecl `caller #[⟨⟨1⟩,false,arg⟩] result
+    (.vdecl ⟨2⟩ result (.fap `callee #[ref]) (.ret value)) {maxVar := 2, maxJp := 0}
+
+private def fpLink (arg result : IRType) (sig : Option (IRType × IRType)) :=
+  let lookup := fun (_ : FunId) => sig.map fun (a,r) =>
+    Decl.fdecl `callee #[⟨⟨1⟩,false,a⟩] r .unreachable {maxVar := 1, maxJp := 0}
+  compile (fpCall arg result) #[] #[("box64", 1),("box32bits", 2),("decRefCold", 3)]
+    (fun _ => 4) 0 lookup
+
+#guard (fpLink .float .uint8 none).isNone
+#guard (fpLink .float .uint8 (some (.float,.uint8))).isSome
+#guard (fpLink .float .uint8 (some (.float32,.uint8))).isNone
+#guard (fpLink .float .float (some (.float,.float32))).isNone
+#guard (fpLink .float32 .float (some (.float32,.float))).isSome
 
 -- Each link passes all 16 words. The chain fits only if both the function
 -- and code limits have been raised. One further declaration must fail.

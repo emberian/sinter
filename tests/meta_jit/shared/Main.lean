@@ -16,6 +16,26 @@ open Lean.IR
 @[extern "sinter_test_payload"] opaque runPayload
   (pack readDouble readSingle literal global : Decl) : IO Unit
 
+@[extern "sinter_test_mixed"] opaque runMixed
+  (wide target narrow single : Decl) : IO Unit
+
+-- Argument 15 is the first integer overflow word. Argument 16 is the
+-- ninth SSE value. Both start out as word slots in the interpreter ABI.
+private def checkMixed : IO Unit := do
+  let types : Array IRType := #[.uint64,.float,.uint64,.float32,.uint64,.float,
+    .uint64,.float32,.uint64,.float,.uint64,.float32,.float,.float32,.uint64,.float]
+  let ps := types.mapIdx fun i t => Param.mk ⟨i+1⟩ false t
+  let stub := fun name args ty => Decl.fdecl name args ty .unreachable
+    { maxVar := args.size, maxJp := 0 }
+  let caller := fun name (d : Decl) =>
+    let x : VarId := ⟨d.params.size+1⟩
+    Decl.fdecl name d.params d.resultType
+      (.vdecl x d.resultType (.fap d.name (d.params.map fun p => .var p.x)) (.ret (.var x)))
+      { maxVar := x.idx, maxJp := 0 }
+  let target := stub `mixedDouble ps .float
+  let single := stub `mixedSingle #[⟨⟨1⟩,false,.float32⟩] .float32
+  runMixed (caller `wide target) target (caller `narrow single) single
+
 @[extern "sinter_test_rc"] opaque runRC
   (shared testTag bump drop replace discard : Decl) : IO Unit
 
@@ -88,6 +108,7 @@ def main : IO Unit := do
   let words := (Array.range 16).map fun i => Param.mk ⟨i+1⟩ false .uint64
   runBoxes (.fdecl `lastWord words .uint64 (.ret (.var ⟨16⟩)) { maxVar := 16, maxJp := 0 })
   checkPayload
+  checkMixed
   checkRC
   for n in [1:17] do checkEscape n
   IO.println "shared symbol, escaped closures and reference counts passed"

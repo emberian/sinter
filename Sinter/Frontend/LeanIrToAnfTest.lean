@@ -86,7 +86,7 @@ private def recycle : IrFnBody :=
 -- World-token positions in the call can differ from source variable IDs.
 #guard (liftIrToSsa (.fdecl `world #[param 1,⟨2,false,.void⟩] .uint64
     (.vdecl 3 .uint64 (.fap `externFn #[.var 2,.var 1,.erased]) (.ret (.var 3))) 3)).any
-  fun l => l.imports == #[.fap `externFn .uint64 #[false,false,true] [1]] && native l
+  fun l => l.imports == #[.fap `externFn .uint64 #[some .void,some .uint64,none]] && native l
 
 #guard (lift (.jmp 7 #[])).isNone
 #guard (lift (.ret (.var 0))).isNone
@@ -94,6 +94,24 @@ private def recycle : IrFnBody :=
 #guard (lift (.jdecl 1 #[param 3] (.ret (.var 3)) (.jmp 1 #[]))).isNone
 #guard (lift (.vdecl 3 .uint64 (.fap `UInt64.add #[.var 1,.var 4]) (.ret (.var 3)))).isNone
 #guard (lift (.case `Bool 1 .uint8 [])).isNone
-#guard (lift (.vdecl 3 .float (.lit (.num 1)) (.ret (.var 3)))).isNone
+#guard (lift (.vdecl 3 .float (.lit (.num 1)) (.ret (.var 3)))).any fun l =>
+  returns l.native [0,0] 0x3ff0000000000000 && native l
+#guard (lift (.vdecl 3 .float32 (.lit (.num 3)) (.ret (.var 3)))).any fun l =>
+  returns l.native [0,0] 0x40400000 && native l
+
+-- The last stack word becomes a join parameter. Its type must reach the
+-- C signature check even though the raw register only contains bits.
+private def wide := (Array.range 16).map fun i =>
+  IrParam.mk (i+1) false (if i == 15 then .float32 else .uint64)
+private def forward : IrFnBody :=
+  .jdecl 1 #[⟨17,false,.float32⟩]
+    (.vdecl 18 .float (.fap `convert #[.var 17,.var 6]) (.ret (.var 18)))
+    (.jmp 1 #[.var 16])
+#guard (liftIrToSsa (.fdecl `wide wide .float forward 18)).any fun l =>
+  l.imports == #[.fap `convert .float #[some .float32,some .uint64]] && native l
+#guard (liftIrToSsa (.fdecl `bits wide .float32 (.ret (.var 16)) 16)).any fun l =>
+  returns l.native (List.replicate 15 0 ++ [0x7fc01234]) 0x7fc01234 && native l
+#guard (lift (.vdecl 3 .uint16 (.fap `UInt16.neg #[.var 1]) (.ret (.var 3)))).any fun l =>
+  returns l.native [1,0] 65535 && native l
 
 end Sinter.Frontend.LambdaRcIr.Tests

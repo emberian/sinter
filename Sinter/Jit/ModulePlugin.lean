@@ -40,6 +40,8 @@ private def initializer (t : Text) (name : String) (phase : Nat)
   return {t with code := t.code.push2 0x5b 0xc3}
 
 private def cType : IR.IRType → Option String
+  | .float => some "double"
+  | .float32 => some "float"
   | .uint8 => some "uint8_t"
   | .uint16 => some "uint16_t"
   | .uint32 => some "uint32_t"
@@ -95,7 +97,7 @@ private def emit (ds : Array IR.Decl) (stem pre abi : String) (split : Bool) : O
     guard (prototypes.contains (← prototype d name))
     t := {t with defs := t.defs.push (name, ← offsets[i]?)}
   for (off, op) in calls do
-    guard (["tag", "drop", "del", "inc", "alloc", "isShared", "box64", "Nat.add", "Nat.sub",
+    guard (["drop", "del", "inc", "alloc", "box64", "box32bits", "Nat.add", "Nat.sub",
       "Nat.mul", "Nat.decEq", "Nat.decLt", "Nat.decLe"].contains op)
     t := {t with calls := t.calls.push (off, "sinter_" ++ op.replace "." "_")}
   objectFile (← addInitializers t stem split lines)

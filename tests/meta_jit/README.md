@@ -1,9 +1,11 @@
 # Sinter metaprogram JIT
 
 On Linux x86-64 the Lean v4.37.1 interpreter hook compiles hot λRC functions
-with 0–16 word parameters, including the implicit context, state and world
-parameters of Lean metaprograms. The plugin is optional. Unsupported
-declarations continue in the interpreter.
+with 0–16 parameters, including the implicit context, state and world
+parameters of Lean metaprograms. The provider lifts each declaration to
+Sinter SSA, runs the native optimizer and checks the x86-64 image before
+linking host operations. The plugin is optional. Unsupported declarations
+continue in the interpreter.
 
 ## Build and run
 
@@ -67,8 +69,8 @@ stock-first and JIT-first in fresh processes, including startup, elaboration,
 checking and serialization. The disabled mode provides an untimed control.
 
 Omit `--proof-only` for the full suite, including timings for the disabled
-mode, model counter and rewriter. Use `--runs 0` for differential checks
-alone. Optional arguments include `--plugin PATH` for the library override,
+mode, model counter, rewriter and tally macro. Use `--runs 0` for differential
+checks alone. Optional arguments include `--plugin PATH` for the library override,
 `--baseline-plugin PATH` for an older provider, and `--control PATH` for a
 stock relink produced by `relink.sh lean-control` in a v4.37.1 source tree.
 
@@ -87,6 +89,8 @@ stock relink produced by `relink.sh lean-control` in a v4.37.1 source tree.
 * `Module.lean` counts models of a 22-variable CNF and emits a checked
   declaration. `Rewrite.lean` renames loose bound variables in a shared
   `Expr` tree in `StateRefT Nat BaseIO` and verifies counts and sums.
+* `Tally.lean` checks the expansion of the imported `tally!` macro against
+  31,999,996,000,000. The macro sums the first eight million natural numbers.
 * Untimed probes cover every arity, overflow, a 16-word rotating tail
   call, mutual recursion, closures escaping across commands, references,
   randomized CNFs and a deliberately failing diagnostic.
@@ -104,10 +108,14 @@ The v2 interface returns both an owning adapter and a raw entry in a single
 compilation. Raw entries reserve RDI for the arena table and use five
 integer registers plus stack words for IR values. Interpreter slots pass
 directly with the IR's ownership conventions. Raw entries carry floating
-point bits in word slots. The boxed adapter uses six integer registers plus
-stack words. C imports also use the eight SysV SSE argument registers when
-the IR signature requires them. The adapter unboxes scalars,
-then releases borrowed arguments and heap scalar boxes after the raw call.
+point bits in word slots, including stack arguments, joins and raw results.
+Raw calls use the integer calling convention for these bit patterns.
+The boxed adapter uses six integer registers plus stack words. C imports
+also use the eight SysV SSE argument registers when the IR signature
+requires them. Integer and SSE overflow arguments share one stack area in
+source order. A Float32 or Float result returns in XMM0. The same assignment
+applies to module plugin exports. The boxed adapter unboxes scalars, then
+releases borrowed arguments and heap scalar boxes after the raw call.
 A v1 host or provider can still use the boxed interface. Earlier providers
 retain per-interpreter code ownership.
 
@@ -133,4 +141,40 @@ pages. Lean passes a vector for total arities above 16, hence the special
 stubs for 15 and 16 user arguments. Permanent host code drops the pin
 after the entry returns. The shared-runtime test counts external
 finalizers, checks heap scalar ownership and verifies that escaped code
-stays mapped until the last closure call returns.
+stays mapped until the last closure call returns. It also calls an external
+function with seven integer and nine floating-point arguments and checks
+that signed zero and a NaN payload survive a Float32 round trip.
+
+## IP97 measurements
+
+The SSA provider and the pre-SSA emitter at `be86510` reached the same
+native coverage on all eight inputs. SSA used 633 allocator spill slots
+across 2,916 emitted bodies, down from 9,273. **All eight median wall times
+increased.** Each primary and split `.olean` matched stock Lean byte for byte.
+
+| Input | Native / traced (both) | Coverage (both) | Spills old → SSA | Old (s) | SSA (s) | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Module | 3 / 3 | 100.00% | 115 → 3 | 0.3513 | 0.4293 | +22.2% |
+| Rewrite | 6 / 7 | 85.71% | 13 → 0 | 0.4119 | 0.5128 | +24.5% |
+| Subset | 2 / 4 | 50.00% | 97 → 8 | 0.3295 | 0.4228 | +28.3% |
+| Tally | 1 / 1 | 100.00% | 1 → 0 | 0.2625 | 0.2985 | +13.7% |
+| Ring | 653 / 1,138 | 57.38% | 2,623 → 178 | 2.0573 | 6.8885 | +234.8% |
+| Colon | 400 / 819 | 48.84% | 868 → 15 | 2.7805 | 4.0759 | +46.6% |
+| Slope | 476 / 861 | 55.28% | 2,359 → 243 | 3.0822 | 9.7712 | +217.0% |
+| Rify | 626 / 1,170 | 53.50% | 3,197 → 186 | 1.6352 | 5.7937 | +254.3% |
+
+Coverage counts distinct native names divided by all native and fallback
+names in the interpreter trace for each file. Linked calls and recursion
+stay inside native code. Spill counts include every body of a published
+image, excluding saved registers, adapters and ABI argument areas. Separate
+counter builds measured stack homes in the old emitter and allocation
+witness spill slots in SSA with disk caching disabled.
+
+Times are median elapsed seconds for four fresh processes per provider
+on a shared Linux x86-64 host. Provider order alternated. Both libraries
+used the same Sinter dependencies at `be86510` and the same Lean 4.37.1
+interpreter with `-j1`, `LEAN_SINTER_WORKER=off`, explicit library selection
+and separate warmed disk caches. Timed processes ran without tracing.
+The Mathlib files at `58f6e1ab` were `MathlibTest.Tactic.Ring.Ring`,
+`Mathlib.RingTheory.Ideal.Colon`, `Mathlib.Analysis.Convex.Slope` and
+`MathlibTest.Tactic.Rify`.

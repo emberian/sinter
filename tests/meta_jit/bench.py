@@ -21,6 +21,7 @@ PROOFS = {
 }
 WORKLOADS = {
     **PROOFS,
+    'Tally': ('', ['tally']),
     'Module': ('21 clauses, 4194304 assignments, 23 models', ['Circuit.accepts', 'Circuit.models']),
     'Rewrite': ('48 rounds, 3145728 renamed bvars, sum 103154712576',
                 ['Rewriter.' + name for name in ['build', 'walk', 'sum', 'pass', 'shift', 'shift._boxed']]),
@@ -112,7 +113,7 @@ def run(args, wd):
                               + suffix + r'\n', trace), f'{name} did not run natively\n{trace}')
 
     # Share exactly the same stock-built, IR-only dependencies across all modes.
-    for module in ['Checker', 'Closures', 'Rewriter', 'ProofBuilder', 'SubsetTactic']:
+    for module in ['Checker', 'Closures', 'Rewriter', 'ProofBuilder', 'SubsetTactic', 'NatMacro']:
         traced('stock', module)
         print(module, digest(module), flush=True)
     for module in ['GoalChecks', 'Arities']:
