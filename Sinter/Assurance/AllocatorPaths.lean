@@ -166,4 +166,61 @@ theorem resetLeafTrace :
        unique (rd h x) = true ∧ scanned (rd h x) = false ∧ True,
        .ok x #[detach h w x,w]) := by path_refl
 
+/-- Exact four-slot suffix before block numbering. Even words reach the
+original callee and odd words jump over it to the common continuation. -/
+theorem outlined_code (s : LowerSt) (callee : UInt16) (v : VReg) :
+    let out := ((LowerM.outlinedRetain callee v).run s).2
+    let next := s.blocks.size.toUInt16
+    let slow := (s.blocks.size + 1).toUInt16
+    let tok := (s.regs.size + 1).toUInt16
+    let cond := (s.regs.size + 2).toUInt16
+    let dst := (s.regs.size + 3).toUInt16
+    let result := (s.regs.size + 4).toUInt16
+    out.argWords.rev = (v,false) :: s.argWords.rev ∧
+    out.ops.rev =
+      .br next (s.argWords.size+1).toUInt16 0 result ::
+      .call .i64 dst result callee s.argWords.size.toUInt16 1 tok ::
+      .brCond cond next 0 0 slow 0 0 s.liveTok ::
+      .aluImm .and64 cond v 1 :: s.ops.rev := by
+  dsimp only
+  constructor
+  · path_refl
+  have push := Array.size_push (xs := s.blocks)
+    (v := { startOp := 0, endOp := 0, paramsOff := s.argWords.size.toUInt16,
+            paramsCnt := 0, tokParam := s.regs.size.toUInt16 })
+  have p1 := Array.size_push (xs := s.regs) (v := ValTy.tok)
+  have p2 := Array.size_push (xs := s.regs.push .tok) (v := ValTy.tok)
+  have p3 := Array.size_push (xs := (s.regs.push .tok).push .tok) (v := ValTy.i64)
+  have p4 := Array.size_push (xs := ((s.regs.push .tok).push .tok).push .i64) (v := ValTy.i64)
+  rw [p1] at p2
+  rw [p2] at p3
+  rw [p3] at p4
+  rw [← push,← p4,← p3,← p2,← p1]
+  path_refl
+
+private theorem stickyScalar :
+    Path.run 256 (procedure procStickyDupIdx) [x] #[h,w] [true] =
+      (skip x = true ∧ True, some (.returned x #[h,w] [])) := by path_refl
+
+/-- On every word accepted by the low-bit guard, both possible retain
+helpers return the original word with the exact same arenas and no
+observations. The caller discards the result register. -/
+theorem outlined_scalar (odd : (x &&& 1 != 0) = true) :
+    invoke procDupIdx [x] h w = some (.returned x #[h,w] []) ∧
+    invoke procStickyDupIdx [x] h w = some (.returned x #[h,w] []) := by
+  have s : skip x = true := by
+    have low : x &&& 1 = 1 := by
+      simp only [bne_iff_ne] at odd
+      have bound : (x &&& 1).toNat ≤ 1 := by
+        rw [UInt64.toNat_and]
+        exact Nat.and_le_right
+      have nz : (x &&& 1).toNat ≠ 0 := fun e => odd (UInt64.toNat_inj.mp e)
+      apply UInt64.toNat_inj.mp
+      change (x &&& 1).toNat = 1
+      omega
+    simp only [skip, low, evalCmp, Bool.false_eq_true, ↓reduceIte]
+    split <;> rfl
+  exact ⟨replay (dupScalar h w x) ⟨s,trivial⟩,
+    replay (stickyScalar h w x) ⟨s,trivial⟩⟩
+
 end Sinter.Assurance.Allocator

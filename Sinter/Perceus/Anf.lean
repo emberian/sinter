@@ -3497,12 +3497,24 @@ private def enterBox (v : VReg) (done : Edge) : LowerM Unit := do
   branch (← cmp .ult v (← emitConst 128)) done box
   enter box
 
+/-- Keep the immediate test in the caller. Only the even path enters
+the shared retain helper, including the checks for sentinels, traced
+cells, promotion, and overflow. -/
+def outlinedRetain (callee : UInt16) (v : VReg) : LowerM Unit := do
+  let done ← reserve
+  let slow ← reserve
+  branch (← aluImm .and64 v 1) done slow
+  enter slow
+  let _ ← emitCallSlot callee [v]
+  jump done
+  enter done
+
 private def emitDup (v : VReg) : LowerM Unit := do
   -- The counted retain, including the overflow check, already exists
   -- in the runtime. Share it in functions with repeated RC sequences.
   if (← get).dropFn.isSome && !(← get).layout.hasFloat then
     let retain := if (← get).baseFuncs > runtimeStickyDupIdx.toNat then runtimeStickyDupIdx else runtimeDupIdx
-    let _ ← emitCallSlot retain [v]
+    outlinedRetain retain v
     return
   let done ← reserve
   enterBox v done
