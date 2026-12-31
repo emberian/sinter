@@ -139,7 +139,7 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
 "${cxx[@]}" -c "$hooks/src/kernel/environment.cpp" -o "$root/obj/environment.o"
 "${cxx[@]}" -c "$hooks/src/kernel/instantiate.cpp" -o "$obj/instantiate.o"
 # Keep Replay ahead of the release archive in both statically linked tools.
-"$stock/bin/lean" -R "$hooks/src" -c "$obj/Replay.c" "$hooks/src/Lean/Replay.lean"
+"$stock/bin/lean" -R "$hooks/src" -o "$obj/Replay.olean" -c "$obj/Replay.c" "$hooks/src/Lean/Replay.lean"
 "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Replay.c" -o "$obj/Replay.o"
 # ExprDefEq needs the new WHNF helpers at compile time. Override just this
 # import for code generation, leaving the installed release oleans intact.
@@ -172,7 +172,15 @@ link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/Fr
     -Wl,--wrap=initialize_libuv,--wrap=lean_compacted_region_read "$obj/WHNF.o" "$obj/ExprDefEq.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
 # Compile its own main and provide the worker path before kernel initialization.
-"$stock/bin/lean" -R "$hooks/src" -c "$obj/LeanChecker.c" "$hooks/src/LeanChecker.lean"
+(
+    cd "$obj"
+    # LeanChecker is a non-module import, so supply all three olean parts.
+    cat > LeanChecker.setup.json <<'EOF'
+{"name":"LeanChecker","isModule":false,"dynlibs":[],"plugins":[],"options":{},
+ "importArts":{"Lean.Replay":[["Replay.olean","Replay.olean.server","Replay.olean.private"],["Replay.ir.sig","Replay.ir"]]}}
+EOF
+    "$stock/bin/lean" --setup LeanChecker.setup.json -c LeanChecker.c "$hooks/src/LeanChecker.lean"
+)
 cat > "$root/obj/worker_path.cpp" <<'EOF'
 #include <cstdlib>
 __attribute__((constructor)) static void set_worker_path(void) {
