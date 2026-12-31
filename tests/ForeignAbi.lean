@@ -5,6 +5,7 @@
 @[extern "getpid"] opaque cPid : IO UInt32
 @[extern "strlen"] opaque cLength (s : @& String) : USize
 @[extern "my_add"] opaque myAdd (a b : UInt64) : UInt64
+@[extern "my_count"] opaque countCalls : IO UInt64
 @[extern "my_mix"] opaque myMix (a : UInt8) (x : Float32) (b : UInt16)
     (bytes : @& ByteArray) (y : Float) (s : @& String) : IO Float32
 @[extern "my_flip"] opaque myFlip (a : Bool) : Bool
@@ -18,7 +19,16 @@
 
 def unsupported (n : Nat) : Nat := (badType n).toNat
 def pureEntry (n : Nat) : Nat := n + 1
+def pureIO : IO Unit := IO.println (42 : Nat)
 def numeric (n : Nat) : Nat := (myAdd n.toUInt64 2).toNat
+
+def refillLoop : Nat → UInt64 → UInt64
+  | 0, x => x
+  | k+1, x => refillLoop k (myAdd x 1)
+
+def refill : IO Unit := do
+  IO.println (refillLoop 10000 0).toNat
+  IO.println (← countCalls).toNat
 
 def widths : IO Unit := do
   saveWord 0xf1234567

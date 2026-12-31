@@ -11,7 +11,9 @@ lean -o "$src" tests/ForeignAbi.lean
 cc -std=c11 -fPIC -shared -x c -o "$out/libmyffi.so" - <<'C'
 #include <stdbool.h>
 #include <stdint.h>
-uint64_t my_add(uint64_t x, uint64_t y) { return x + y; }
+static uint64_t calls;
+uint64_t my_add(uint64_t x, uint64_t y) { ++calls; return x + y; }
+uint64_t my_count(void) { return calls; }
 bool my_flip(bool x) { return !x; }
 static uint32_t word;
 void save_word(uint32_t x) { word = x; }
@@ -41,8 +43,13 @@ if compile --entry unsupported --allow-ffi -o "$out/refused" 2>"$out/reason"; th
 grep -q unregisteredExtern "$out/reason"
 compile --entry pureEntry --allow-ffi --link-lib m -o "$out/static"
 test "$("$out/static" 41)" = 42
-readelf -ldW "$out/static" > "$out/headers"
-if grep -Eq 'INTERP|DYNAMIC|NEEDED' "$out/headers"; then exit 1; fi
+compile --entry pureIO --allow-ffi --link-lib m -o "$out/pureIO"
+test "$("$out/pureIO")" = 42
+for file in static pureIO; do
+  readelf -hldW "$out/$file" > "$out/headers"
+  grep -Eq 'Type: +EXEC' "$out/headers"
+  if grep -Eq 'INTERP|DYNAMIC|NEEDED' "$out/headers"; then exit 1; fi
+done
 args=(--allow-ffi --link-lib m --link-lib "$out/libmyffi.so")
 compile --entry numeric "${args[@]}" -o "$out/num"
 test "$("$out/num" 40)" = 42
@@ -50,6 +57,7 @@ compile --entry widths "${args[@]}" -o "$out/widths"
 test "$("$out/widths")" = "$(printf '%d\n255\n65535\n0\n8' 0xf1234567)"
 compile --entry main "${args[@]}" -o "$out/main"
 compile --entry main "${args[@]}" --profile-heap -o "$out/profile"
+compile --entry refill "${args[@]}" --profile-heap -o "$out/refill"
 readelf -lWdrS "$out/main" > "$out/headers"
 grep -q 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2' "$out/headers"
 grep -q 'GNU_RELRO' "$out/headers"
@@ -62,12 +70,13 @@ for sym in sin cos hypot getpid strlen my_add my_mix my_flip my_many; do
 done
 python3 - "$out" <<'PY'
 import os, struct, subprocess, sys
-for name in ("main", "profile"):
+for name in ("main", "profile", "refill"):
     p = subprocess.Popen([os.path.join(sys.argv[1], name)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = p.communicate(timeout=20)
     print(name, p.pid, p.returncode, out, flush=True)
     assert p.returncode == 0
-    assert out == f"0\n1\n5\n{p.pid}\n8\n42\n1\n25\nabcλ\n1\n204\n".encode()
+    expected = f"0\n1\n5\n{p.pid}\n8\n42\n1\n25\nabcλ\n1\n204\n".encode()
+    assert out == (b"10000\n10000\n" if name == "refill" else expected)
     if name == "main":
         assert not err
     else:
@@ -75,6 +84,8 @@ for name in ("main", "profile"):
         live, cells, peak, _, total, allocated, freed, released = struct.unpack_from("<8Q", err, 832)
         print("peak live bytes", peak, "allocated bytes", total, "residual bytes", live)
         assert 0 < peak <= 2048 and live == cells == 0 and allocated == freed and released == total
+        if name == "refill":
+            assert allocated >= 10000 and total > 2048
 PY
 
 # Exercise the companion Lake change when its toolchain is installed.
