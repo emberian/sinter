@@ -91,12 +91,12 @@ theorem Plan.emits (plan : Plan E Γ c e t f a Δ) (ev : MathEval E ρ e v) :
       | mul x y => exact .binary (i x) (j y) (.mul _ _) fresh
       | _ => simp [KName.mkStr2] at eq
 
-private def view : CicVal → BoundaryValue
+def view : CicVal → BoundaryValue
   | .nat n => .nat n
   | .string s => .string s
   | x => .core x
 
-private theorem view_iff {x : CicVal} {w : PureVal} {ds : List AnfFunDecl} :
+theorem view_iff {x : CicVal} {w : PureVal} {ds : List AnfFunDecl} :
     Represents ds (view x) w ↔ Represents ds (.core x) w := by
   cases x with
   | nat n =>
@@ -143,7 +143,7 @@ private theorem op_inv {x y : Term} {σ : List CicVal} {v : CicVal} {k : Nat} {o
         cases a <;> cases b <;> simp [reduce] at r
         exact ⟨_,_,_,_,left,right,r.symm⟩
 
-private theorem Plan.math (plan : Plan E Γ c e t f a Δ) {σ : List CicVal} {w : CicVal}
+theorem Plan.math (plan : Plan E Γ c e t f a Δ) {σ : List CicVal} {w : CicVal}
     {k : Nat} (ev : reduce k σ t = some w) : MathEval E (σ.map view) e (view w) := by
   induction plan generalizing σ w k with
   | var index sc =>
@@ -173,7 +173,7 @@ private theorem Plan.math (plan : Plan E Γ c e t f a Δ) {σ : List CicVal} {w 
     · exact .add (i x) (j y)
     · exact .mul (i x) (j y)
 
-private theorem live_eq {α : Type} (wrap : α → BoundaryValue) (xs : List α) :
+theorem live_eq {α : Type} (wrap : α → BoundaryValue) (xs : List α) :
     liveArgs wrap (List.replicate xs.length false) xs = xs.map wrap := by
   induction xs with
   | nil => rfl
@@ -181,7 +181,7 @@ private theorem live_eq {α : Type} (wrap : α → BoundaryValue) (xs : List α)
     rw [List.length_cons,List.replicate_succ]
     exact congrArg (List.cons (wrap x)) ih
 
-private theorem view_args {ds : List AnfFunDecl} {xs : List CicVal} {vs : List PureVal}
+theorem view_args {ds : List AnfFunDecl} {xs : List CicVal} {vs : List PureVal}
     (h : Arguments ds (xs.map BoundaryValue.core) vs) : Arguments ds (xs.map view) vs := by
   induction xs generalizing vs with
   | nil => cases h; exact .nil
@@ -189,7 +189,7 @@ private theorem view_args {ds : List AnfFunDecl} {xs : List CicVal} {vs : List P
     cases h with
     | cons x tail => exact .cons (view_iff.mpr x) (ih tail)
 
-private theorem consume {n k i : Nat} {xs σ : List CicVal} {g w : CicVal}
+theorem consume {n k i : Nat} {xs σ : List CicVal} {g w : CicVal}
     (len : n = xs.length)
     (head : reduce i σ ((List.replicate n false).foldr Term.lam t) = some g)
     (app : applyArgs k g xs = some w) :
@@ -273,6 +273,41 @@ structure NaturalProgram (E : KEnv) (entry : KName) (p : AnfModule) : Prop where
     d.body = f (.ret a) ∧
     ∀ w ∈ p.funcs, w = d ∨ Syntax.body p (w.params.map Prod.fst) [] w.body = true
 
+/-- The entry point can be any worker of the final table. -/
+theorem Plan.runMath {p : AnfModule} {d : AnfFunDecl} {xs : List BoundaryValue} {vs v}
+    (plan : Plan E (d.params.map Prod.fst) ((d.params.map Prod.fst).map AnfAtom.var).reverse e t f a Δ)
+    (atEntry : p.funcs[p.entryFunc]? = some d) (nd : (d.params.map Prod.fst).Nodup)
+    (code : d.body = f (.ret a)) (len : d.params.length = xs.length)
+    (ev : MathEval E xs.reverse e v) (args : Arguments p.funcs xs vs) :
+    ∃ w, Represents p.funcs v w ∧ ∃ k, evalPureModule k p vs = some w := by
+  have count : (d.params.map Prod.fst).length = xs.length := by simpa using len
+  have reads := argument_reads (ρ := []) args nd count
+  rw [context,reverse_zip (by rw [List.length_map,count])] at reads
+  obtain ⟨σ,w,_,rep,read,cont⟩ := (plan.emits (m := p) ev).simulate reads
+  have ret : Returns p σ (.ret a) w := by
+    refine ⟨1,?_⟩
+    intro k hk
+    cases k with
+    | zero => contradiction
+    | succ => exact read
+  obtain ⟨k,hk⟩ := cont _ _ ret
+  refine ⟨w,rep,k,?_⟩
+  rw [evalPureModule,atEntry]
+  simpa only [len,argument_length args,beq_self_eq_true,↓reduceIte,code] using hk k (Nat.le_refl k)
+
+/-- Apply the same worker proof to decoded terms in a captured environment. -/
+theorem Plan.runKernel {p : AnfModule} {d : AnfFunDecl} {xs : List CicVal} {vs v fuel}
+    (plan : Plan E (d.params.map Prod.fst) ((d.params.map Prod.fst).map AnfAtom.var).reverse e t f a Δ)
+    (atEntry : p.funcs[p.entryFunc]? = some d) (nd : (d.params.map Prod.fst).Nodup)
+    (code : d.body = f (.ret a)) (len : d.params.length = xs.length)
+    (ev : reduce fuel xs.reverse t = some v) (args : Arguments p.funcs (xs.map BoundaryValue.core) vs) :
+    ∃ w, Related p.funcs v w ∧ ∃ k, evalPureModule k p vs = some w := by
+  have eval := plan.math ev
+  rw [List.map_reverse] at eval
+  obtain ⟨w,rep,ok⟩ := plan.runMath atEntry nd code (by rw [List.length_map,len]) eval (view_args args)
+  cases view_iff.mp rep with
+  | core r => exact ⟨w,r,ok⟩
+
 theorem NaturalProgram.realized {entry : KName} {p rc : AnfModule}
     (src : NaturalProgram E entry p)
     (compiled : compileKernelToAnf E entry = .ok (p,rc)) :
@@ -286,24 +321,7 @@ theorem NaturalProgram.realized {entry : KName} {p rc : AnfModule}
       exact (plan.scope p).2.2 _ (by rw [Syntax.body]; exact (plan.scope p).2.1)
     · exact ok
   obtain ⟨owned,unique⟩ := parameters compiled
-  have run : ∀ {xs vs v}, d.params.length = List.length xs →
-      MathEval E xs.reverse e v → Arguments p.funcs xs vs →
-      ∃ w, Represents p.funcs v w ∧ ∃ k, evalPureModule k p vs = some w := by
-    intro xs vs v len ev args
-    have count : (d.params.map Prod.fst).length = xs.length := by simpa using len
-    have reads := argument_reads (ρ := []) args (unique d (List.mem_of_getElem? atEntry)) count
-    rw [context,reverse_zip (by rw [List.length_map,count])] at reads
-    obtain ⟨σ,w,_,rep,read,cont⟩ := (plan.emits (m := p) ev).simulate reads
-    have ret : Returns p σ (.ret a) w := by
-      refine ⟨1,?_⟩
-      intro k hk
-      cases k with
-      | zero => contradiction
-      | succ => exact read
-    obtain ⟨k,hk⟩ := cont _ _ ret
-    refine ⟨w,rep,k,?_⟩
-    rw [evalPureModule,atEntry]
-    simpa only [len,argument_length args,beq_self_eq_true,↓reduceIte,code] using hk k (Nat.le_refl k)
+  have nd := unique d (List.mem_of_getElem? atEntry)
   refine ⟨scope,owned,?_⟩
   intro ev vs srcEv args
   cases srcEv with
@@ -319,12 +337,10 @@ theorem NaturalProgram.realized {entry : KName} {p rc : AnfModule}
     | succ fuel =>
       obtain ⟨k,ev⟩ := consume (t := t) (σ := []) (i := fuel) len h r
       rw [List.append_nil] at ev
-      have eval := plan.math ev
-      rw [List.map_reverse] at eval
       change Arguments p.funcs (runtimeArgs (List.replicate d.params.length false) xs) vs at args
       rw [runtimeArgs,len,live_eq] at args
-      obtain ⟨w,rep,ok⟩ := run (by rw [List.length_map,len]) eval (view_args args)
-      exact ⟨w,view_iff.mp rep,ok⟩
+      obtain ⟨w,rep,ok⟩ := plan.runKernel atEntry nd code len ev args
+      exact ⟨w,.core rep,ok⟩
   | @math ps ty body xs v decl call =>
     obtain ⟨mask,strip⟩ := math _ _ _ decl
     have len := call.mask_length []
@@ -337,7 +353,7 @@ theorem NaturalProgram.realized {entry : KName} {p rc : AnfModule}
     rw [mathArgs,← mathSlots_live (invokeMask E [] body) xs] at args
     generalize mathSlots (invokeMask E [] body) xs = ys at *
     rw [mask,len,live_eq,List.map_id] at args
-    exact run len eval args
+    exact plan.runMath atEntry nd code len eval args
 
 /-- The worker relation supplies the hypotheses of the RC insertion
 theorem. Other procedures can use the ordinary ownership proof rules. -/
