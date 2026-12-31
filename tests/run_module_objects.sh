@@ -76,6 +76,13 @@ cmp app reversed
 for m in Base Edit; do
   "$compiler" compile-olean "$m.olean" Middle.olean Driver.olean --entry Driver.run --exe -o "whole$m"
 done
+cat > Main.lean <<'EOF'
+namespace Main
+def main : IO UInt32 := pure 42
+end Main
+EOF
+"$toolchain/bin/lean" -o Main.olean Main.lean
+"$compiler" compile-mod Main.olean -o Main.sinter.o
 python3 - <<'PY'
 import hashlib, pathlib, subprocess
 def result(p,x):
@@ -92,47 +99,65 @@ for k,b in dict(short=data[:-1],suffix=data+b"x",badheader=data[:8]+bytes([data[
                 badcode=data[:-1]+bytes([data[-1]^1])).items():
     pathlib.Path(k+".sinter.o").write_bytes(b)
 
-# Change the first instruction of every provider procedure, keeping all
-# relocations, evidence and framing intact. The checksum must still pass.
-raw = bytearray(data)
-tag = hashlib.sha256(header).digest()
-assert raw[len(header):len(header)+32] == tag
-pos = len(header)+32
-def nat():
-    global pos
-    low, shift = 0, 0
-    while raw[pos] == 255:
-        low |= raw[pos+1] << shift
-        pos += 2
-        shift += 8
-    pos += 1
-    return low | raw[pos-1] << shift
-length = nat()
-digest = pos
-pos += 32
-assert pos+length == len(raw)
-def checksum():
-    return hashlib.sha256(tag+raw[digest+32:]).digest()
-assert raw[digest:digest+32] == checksum()
-assert nat() == 0  # no symbolic imports
-for _ in range(nat()):
-    n = nat()
-    assert n > 0
-    raw[pos] ^= 1
-    pos += n
+# Also exercise process replay. Reseal each corrupted object so its body
+# checksum passes, and require independent rejection of text and evidence.
+def corrupt(name):
+    raw = bytearray(pathlib.Path(name+".sinter.o").read_bytes())
+    header = pathlib.Path(name+".sinter.rmeta").read_bytes()
+    tag = hashlib.sha256(header).digest()
+    assert raw[len(header):len(header)+32] == tag
+    pos = len(header)+32
+    def nat():
+        nonlocal pos
+        low, shift = 0, 0
+        while raw[pos] == 255:
+            low |= raw[pos+1] << shift
+            pos += 2
+            shift += 8
+        pos += 1
+        return low | raw[pos-1] << shift
+    length = nat()
+    digest = pos
+    pos += 32
+    assert pos+length == len(raw)
+    def checksum(data):
+        return hashlib.sha256(tag+data[digest+32:]).digest()
+    assert raw[digest:digest+32] == checksum(raw)
+    assert nat() == 0  # no symbolic imports
+    evidence = raw.copy()
     for _ in range(nat()):
-        nat(), nat(), nat()  # offset, kind, target
-    n = nat()
-    pos += n
-assert pos == len(raw)
-raw[digest:digest+32] = checksum()
-pathlib.Path("mismatch.sinter.o").write_bytes(raw)
+        n = nat()
+        assert n > 0
+        start = pos
+        pos += n
+        fields = set()
+        for _ in range(nat()):
+            off, kind, target = nat(), nat(), nat()
+            fields.update(range(off-1,off+4))  # keep opcode and rel32 valid
+        raw[start+next(i for i in range(n) if i not in fields)] ^= 1
+        n = nat()
+        end = pos+n
+        size = nat()
+        pos += size+2  # name, arity, return type
+        # Claim an empty instruction slab while retaining all its bytes.
+        assert pos < end and raw[pos] != 0
+        evidence[pos] = 0
+        pos = end
+    assert pos == len(raw)
+    for suffix, obj in [("Mismatch",raw),("Slab",evidence)]:
+        obj[digest:digest+32] = checksum(obj)
+        pathlib.Path(name+suffix+".sinter.o").write_bytes(obj)
+corrupt("Base")
+corrupt("Main")
 PY
 refuse() {
   if "$@" >out.log 2>&1; then echo "unexpected success: $*" >&2; exit 1; fi
   test ! -e invalid
 }
-for bad in short suffix badheader badcode mismatch Other Arm; do refuse link "$bad" Middle invalid; done
+for bad in short suffix badheader badcode BaseMismatch BaseSlab Other Arm; do
+  refuse link "$bad" Middle invalid
+  grep -q "link failed" out.log
+done
 refuse link Edit Thin invalid
 refuse "$compiler" link-mods Middle.sinter.o Driver.sinter.o --entry Driver.run -o invalid
 refuse "$compiler" link-mods Base.sinter.o Base.sinter.o --entry Base.scale -o invalid
@@ -158,17 +183,14 @@ cp imports invalid.sinter.rmeta
 refuse "$compiler" compile-mod Middle.olean --entry Middle.shift --bundle invalid.sinter.rmeta -o invalid.sinter.o
 cmp imports invalid.sinter.rmeta
 test ! -e invalid.sinter.o
-cat > Main.lean <<'EOF'
-namespace Main
-def main : IO UInt32 := pure 42
-end Main
-EOF
-"$toolchain/bin/lean" -o Main.olean Main.lean
-"$compiler" compile-mod Main.olean -o Main.sinter.o
 "$compiler" link-mods Main.sinter.o --entry Main.main -o ioapp
 status=0
 ./ioapp || status=$?
 test "$status" = 42
+for bad in MainMismatch MainSlab; do
+  refuse "$compiler" link-mods "$bad.sinter.o" --entry Main.main -o invalid
+  grep -q "link failed" out.log
+done
 echo "module objects: parity and negative checks passed"
 if [[ ${BENCH:-0} == 1 ]]; then
   python3 - "$compiler" "$toolchain/bin/lean" <<'PY'

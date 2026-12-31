@@ -264,6 +264,18 @@ private structure Placed where
   witness : X64.X64FuncWitness
   obs : Array ObserveEntry
 
+/-- Attach the builder's decode certificate to the relocated slab. The
+object owns its extension words and count, so retain those fields even
+for noncanonical inputs that need the ordinary byte decoder. -/
+private def relocatedFunc (f : SinterFunc) (slots : List SinterSlot) : SinterFunc :=
+  let ss := slots.toArray
+  let bytes := SinterFunc.encodeOps slots
+  let decoded : SinterFunc.Decode f.numOps bytes f.opExt :=
+    if h : ss.size.toUInt32 = f.numOps ∧ SinterSlot.extensions ss = f.opExt then
+      h.1 ▸ SinterFunc.fromSlots ss bytes f.opExt (by simp [ss,bytes]) h.2
+    else .raw
+  {f with opsSlab := bytes, decoded}
+
 /-- Relocate the *witness* independently of the code. Missing call slots
 are errors, including an SSA call with a deleted machine relocation. -/
 private def place (g : Graph) (rt : Opt.RuntimeSlice) (piece : Node × Nat) : Option Placed := do
@@ -283,7 +295,7 @@ private def place (g : Graph) (rt : Opt.RuntimeSlice) (piece : Node × Nat) : Op
       let j ← map[id.toNat]?
       return Opt.RuntimeSlice.rename (fun _ => j) op
     | _ => return op
-  let fn := {f with opsSlab := SinterFunc.encodeOps relocated, decoded := .raw}
+  let fn := relocatedFunc f relocated
   let w : X64.X64FuncWitness := ⟨e.plan,pc,e.blocks.map (pc + ·),e.flags⟩
   let order := Opt.CodeLayout.checked f.blocks.size f.nativeOrder
   let obs ← ((placedObservations e.plan order).zip e.points).mapM fun ((id,b,i,regs),off) => do

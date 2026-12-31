@@ -438,11 +438,11 @@ open Codec
 
 private def blockCode := pair nat (pair nat (pair nat (pair byte nat)))
 private def obsCode := pair word (pair nat (pair word (list nat)))
-private def functionCode := pair byte (pair byte (pair bytes (pair bytes (pair bytes
-    (pair (list blockCode) bytes)))))
+private def blocksCode := pair (list blockCode) bytes
+private def functionCode := pair byte (pair byte (pair bytes (pair bytes (pair bytes blocksCode))))
 private def allocCode := pair byte (pair byte (pair nat (pair nat (pair (list nat) (list obsCode)))))
-private def evidenceCode := pair string <|
-  pair functionCode (pair allocCode (pair (list nat) (pair (list byte) (list nat))))
+private def planCode := pair allocCode (pair (list nat) (pair (list byte) (list nat)))
+private def evidenceCode := pair string (pair functionCode planCode)
 
 private def location : RegLoc → Nat
   | .erased => 0
@@ -476,9 +476,17 @@ def encode (e : Evidence) : ByteArray :=
   ⟨(data ++ (Codec.list nat).put f.nativeOrder.toList).toArray⟩
 
 def decode (bs : ByteArray) : Option Evidence := do
-  let ((name,ir,alloc,pcs,flags,points),tail) ← evidenceCode.get bs.data.toList
+  -- Read the contiguous instruction, extension and argument slabs directly.
+  -- Only the smaller structured suffix needs a byte list for its codecs.
+  let (raw,i) ← blobAt bs 0
+  let name ← String.fromUTF8? raw
+  let ((arity,ret),i) ← field bs i (pair byte byte) 2
+  let (ops,i) ← blobAt bs i
+  let (ext,i) ← blobAt bs i
+  let (args,i) ← blobAt bs i
+  let ((blocks,types),tail) ← blocksCode.get (bs.extract i bs.size).data.toList
+  let ((alloc,pcs,flags,points),tail) ← planCode.get tail
   let (order,[]) ← (Codec.list nat).get tail | none
-  let (arity,ret,ops,ext,args,blocks,types) := ir
   let (g,s,lo,hi,locs,live) := alloc
   let nativeOrder := order.toArray
   guard ((order.isEmpty && blocks.length ≤ 1) ||

@@ -27,44 +27,16 @@ theorem decode_eq (jobs : Nat) (m : SinterModule) :
 
 private abbrev Publish := NativeLayout → Option NativeLayout
 
-/-- Only the first copy consumes space. An alias must match a whole
-earlier body, including all block boundaries and its live maps. -/
-private def place (fn : SinterFunc) (entry : Nat) (offsets : Array Nat)
-    (part start : NativeLayout) : Option NativeLayout := do
-  if entry == start.cursor then
-    let bodies := ReplayedBody.mk entry fn.arity offsets part.obsRev part.text :: start.bodies
-    return { cursor := part.cursor, text := start.text ++ part.text,
-             obsRev := part.obsRev ++ start.obsRev, bodies }
-  guard (decide (entry < start.cursor))
-  let ⟨_,arity,labels,points,text⟩ ← start.bodies.find? (·.entry == entry)
-  guard (arity == fn.arity && labels == offsets && points == part.obsRev && text == part.text)
-  return {start with obsRev := part.obsRev ++ start.obsRev}
-
-private theorem private_eq (fn : SinterFunc) (t : Templates) (l : NativeLayout)
-    (windows : Option (Array (List SinterSlot))) :
-    (layoutPrivate fn t {cursor := t.entry} windows).bind
-      (fun part => place fn t.entry t.offsets part l) = layoutPrivate fn t l windows := by
-  unfold layoutPrivate
-  cases layoutFunc fn t {cursor := t.entry} windows with
-  | none => rfl
-  | some part =>
-    have empty : ByteArray.empty ++ part.text = part.text := by
-      apply ByteArray.ext
-      simp
-    simp only [Option.bind_eq_bind,Option.bind_some,beq_self_eq_true,ite_true,
-      empty,List.append_nil]
-    rfl
-
-private theorem step_eq (os : Array Nat) (m : SinterModule) (w : X64.X64ModWitness)
+private theorem step_eq (heap : Bool) (os : Array Nat) (m : SinterModule) (w : X64.X64ModWitness)
     (l : NativeLayout) (i : Nat) (fn : SinterFunc) (fw : X64.X64FuncWitness)
     (hf : m.funcs[i]? = some fn) (hw : w.funcs[i]? = some fw) :
-    (stepX64Cached os (fun _ _ => replayData fn) true m w {cursor := fw.entryOff} i).bind
-      (fun part => place fn fw.entryOff fw.blkOffs part l) =
-      stepX64Cached os (fun _ => replayData) true m w l i := by
+    (stepX64Cached os (fun _ _ => replayData fn) heap m w {cursor := fw.entryOff} i).bind
+      (fun part => Replay.place heap l ⟨fw.entryOff,fn.arity,fw.blkOffs,part⟩) =
+      stepX64Cached os (fun _ => replayData) heap m w l i := by
   simp only [stepX64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some,ite_true]
   cases (guard (fw.shortFlags.size == fn.blocks.size) : Option Unit) with
   | none => rfl
-  | some u => exact private_eq ..
+  | some u => exact Replay.place_eq heap fn _ l _
 
 /-- The worker shares one independently decoded row between the allocation
 check and instruction replay. A rejected row cannot publish any bytes. -/
@@ -82,7 +54,7 @@ private def prepare (os : Array Nat) (m : SinterModule) (w : X64.X64ModWitness)
   let data := replayData fn
   guard (checkStorage fn fw.alloc 9 12 data)
   let part ← stepX64Cached os (fun _ _ => data) true m w {cursor := fw.entryOff} i
-  return place fn fw.entryOff fw.blkOffs part
+  return fun l => Replay.place true l ⟨fw.entryOff,fn.arity,fw.blkOffs,part⟩
 
 private def publish (l : NativeLayout) (job : Option Publish) := job.bind (· l)
 
@@ -113,7 +85,7 @@ private theorem publish_eq (os : Array Nat) (m : SinterModule) (w : X64.X64ModWi
         simp only [Option.bind_some]
         split
         · rfl
-        · rw [← step_eq os m w l i fn fw hf hw]
+        · rw [← step_eq true os m w l i fn fw hf hw]
           simp only [Option.bind_assoc]
           rfl
 
@@ -132,13 +104,13 @@ theorem checkHeap_eq (jobs : Nat) (p : Perceus.HeapProgram) (wf : checkModuleWf 
   simp only [checkHeap,stripedMap_eq,List.foldlM_map,publish_eq]
   rfl
 
-/- Plain layouts thread the cursor through the instruction walk. Compute
-the live sets and validate every allocation in parallel, then reuse each
-checked row in the original ordered walk. -/
+/- Replay at the claimed absolute entry on the worker that already has
+the live sets. Publication checks that the preceding text ends exactly
+at that entry, then appends the bytes and observations in order. -/
 private abbrev Step := (Nat → SinterFunc → ReplayData) → NativeLayout → Nat → Option NativeLayout
 
 private def plain {α : Type} (m : SinterModule) (rows : Array α)
-    (entry : α → Nat) (plan : α → AllocPlan) (ng nv : Nat) (step : Step)
+    (entry : α → Nat) (offsets : α → Array Nat) (plan : α → AllocPlan) (ng nv : Nat) (step : Step)
     (port : Nat) (text : List UInt8) (i : Nat) : Option Publish := do
   let fn ← m.funcs[i]?
   let fw ← rows[i]?
@@ -148,14 +120,17 @@ private def plain {α : Type} (m : SinterModule) (rows : Array α)
       return {l with cursor := l.cursor + text.length, text := l.text ++ ⟨text.toArray⟩}
   let data := replayData fn
   guard (checkStorage fn (plan fw) ng nv data)
-  return fun l => step (fun _ _ => data) l i
+  let part ← step (fun _ _ => data) {cursor := entry fw} i
+  return fun l => Replay.place false l ⟨entry fw,fn.arity,offsets fw,part⟩
 
 private theorem plain_eq {α : Type} (m : SinterModule) (rows : Array α)
-    (entry : α → Nat) (plan : α → AllocPlan) (ng nv : Nat) (step : Step)
+    (entry : α → Nat) (offsets : α → Array Nat) (plan : α → AllocPlan) (ng nv : Nat) (step : Step)
     (port : Nat) (text : List UInt8) (l : NativeLayout) (i : Nat)
-    (same : ∀ fn, m.funcs[i]? = some fn →
-      step (fun _ _ => replayData fn) l i = step (fun _ => replayData) l i) :
-    publish l (plain m rows entry plan ng nv step port text i) = (do
+    (same : ∀ fn fw, m.funcs[i]? = some fn → rows[i]? = some fw →
+      (step (fun _ _ => replayData fn) {cursor := entry fw} i).bind
+        (fun part => Replay.place false l ⟨entry fw,fn.arity,offsets fw,part⟩) =
+        step (fun _ => replayData) l i) :
+    publish l (plain m rows entry offsets plan ng nv step port text i) = (do
       let fn ← m.funcs[i]?
       let fw ← rows[i]?
       if i == port then
@@ -167,13 +142,13 @@ private theorem plain_eq {α : Type} (m : SinterModule) (rows : Array α)
   cases hf : m.funcs[i]? with
   | none => rfl
   | some fn =>
-    cases rows[i]? with
+    cases hw : rows[i]? with
     | none => rfl
     | some fw =>
       simp only [Option.bind_eq_bind,Option.bind_some]
       split
       · rfl
-      · rw [← same fn hf]
+      · rw [← same fn fw hf hw]
         simp only [Option.bind_assoc]
         rfl
 
@@ -181,7 +156,7 @@ def checkX64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8)
     (code : ByteArray) (w : X64.X64ModWitness) : Bool :=
   let os := offsetsX64 false m w
-  let job := plain m w.funcs (·.entryOff) (·.alloc) 10 12
+  let job := plain m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 10 12
     (fun fetch => stepX64Cached os fetch false m w) port text
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
@@ -191,9 +166,9 @@ theorem checkX64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = true
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : X64.X64ModWitness) :
     checkX64 jobs m wf port text code w = checkNativeModuleProcessX64 m wf port text code w := by
   have eq := fun (l : NativeLayout) (i : Nat) =>
-    plain_eq m w.funcs (·.entryOff) (·.alloc) 10 12
+    plain_eq m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 10 12
       (fun fetch => stepX64Cached (offsetsX64 false m w) fetch false m w) port text l i
-      (by intro fn hf; simp only [stepX64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_some])
+      (step_eq false _ m w l i)
   simp only [checkX64,stripedMap_eq,List.foldlM_map,eq]
   rfl
 
@@ -201,7 +176,7 @@ def checkArm64 (jobs : Nat) (m : SinterModule) (_wf : checkModuleWf m = true)
     (port : Nat) (text : List UInt8)
     (code : ByteArray) (w : Arm64.Arm64ModWitness) : Bool :=
   let os := offsetsArm64 false m w
-  let job := plain m w.funcs (·.entryOff) (·.alloc) 16 16
+  let job := plain m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 16 16
     (fun fetch => stepArm64Cached os fetch false m w) port text
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty && text.length % 4 == 0 &&
   w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
@@ -211,9 +186,14 @@ theorem checkArm64_eq (jobs : Nat) (m : SinterModule) (wf : checkModuleWf m = tr
     (port : Nat) (text : List UInt8) (code : ByteArray) (w : Arm64.Arm64ModWitness) :
     checkArm64 jobs m wf port text code w = checkNativeModuleProcessArm64 m wf port text code w := by
   have eq := fun (l : NativeLayout) (i : Nat) =>
-    plain_eq m w.funcs (·.entryOff) (·.alloc) 16 16
+    plain_eq m w.funcs (·.entryOff) (·.blkOffs) (·.alloc) 16 16
       (fun fetch => stepArm64Cached (offsetsArm64 false m w) fetch false m w) port text l i
-      (by intro fn hf; simp only [stepArm64Cached,withReplay,hf,Option.bind_eq_bind,Option.bind_some])
+      (by
+        intro fn fw hf hw
+        simp only [stepArm64Cached,withReplay,hf,hw,Option.bind_eq_bind,Option.bind_some]
+        cases (guard (Arm64.entryValid fw.alloc (entryFormals fn)) : Option Unit) with
+        | none => rfl
+        | some u => exact Replay.place_eq false fn _ l _)
   simp only [checkArm64,stripedMap_eq,List.foldlM_map,eq]
   rfl
 
