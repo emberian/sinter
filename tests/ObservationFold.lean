@@ -146,4 +146,33 @@ theorem no_share (i : Nat) :
       change [Event.observe i] = [Event.observe i, Event.observe i] at h
       cases h
 
+
+private def append : Tree Nat → Tree Nat → Tree Nat
+  | .leaf x, t => .fork (.leaf x) t
+  | .fork l r, t => .fork l (append r t)
+
+private def reassociate : Fold Nat (Tree Nat) := ⟨.leaf,append⟩
+private def evaluate : Fold Nat Nat := ⟨id,Nat.sub⟩
+
+private theorem assoc (x y z : Tree Nat) :
+    reassociate.fork (reassociate.fork x y) z =
+      reassociate.fork x (reassociate.fork y z) := by
+  change append (append x y) z = append x (append y z)
+  induction x with
+  | leaf => rfl
+  | fork l r _ ih => simp [append,ih]
+
+-- The original evaluates to 4, but the reassociated tree evaluates to 6.
+-- Evaluating the transformed result would silently change the first client.
+theorem bracketing :
+    let t := Tree.fork (.fork (.leaf 9) (.leaf 4)) (.leaf 1)
+    let out := reassociate.withSuffix evaluate t none
+    out.1 = t.fold reassociate ∧ out.2 = 4 ∧ out.1.fold evaluate = 6 := by decide +kernel
+
+example (n : Nat) :
+    Answers (sample n).materialize
+      (fun t => (reassociate.extend (t.fold reassociate),t.fold evaluate))
+      ((sample n).run (reassociate.suffix.both evaluate)) :=
+  (sample n).suffix reassociate evaluate assoc
+
 end Sinter.Core.Observation.FoldTest

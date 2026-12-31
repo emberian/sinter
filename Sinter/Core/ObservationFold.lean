@@ -135,4 +135,64 @@ theorem retain (p : Producer E A) (a : Fold A X) :
   p.fusion ((Fold.Hom.refl _).pair (Tree.fold_hom a))
 
 end Producer
+
+/-! ## Passing a right context
+
+A client may need a transformed tree alongside a summary of the original.
+For the first answer each subtree acts on a suffix. Only the operation
+used to concatenate subtrees needs to associate. The second answer can
+depend on the precise original bracketing.
+-/
+namespace Fold
+
+def extend (a : Fold A X) (x : X) : Option X → X
+  | none => x
+  | some suffix => a.fork x suffix
+
+def suffix (a : Fold A X) : Fold A (Option X → X) where
+  leaf v := a.extend (a.leaf v)
+  fork l r s := l (some (r s))
+
+theorem suffix_hom (a : Fold A X)
+    (assoc : ∀ x y z, a.fork (a.fork x y) z = a.fork x (a.fork y z)) :
+    Hom a a.suffix a.extend where
+  leaf _ := rfl
+  fork x y := by
+    funext s
+    cases s with
+    | none => rfl
+    | some z => exact assoc x y z
+
+/-- A pure worker can thread the suffix directly, avoiding the function
+    carrier. Its right-to-left evaluation order is specific to pure trees. -/
+def withSuffix (a : Fold A X) (b : Fold A Y) : Tree A → Option X → X × Y
+  | .leaf v,s => (a.extend (a.leaf v) s, b.leaf v)
+  | .fork l r,s =>
+    let right := withSuffix a b r s
+    let left := withSuffix a b l (some right.1)
+    (left.1,b.fork left.2 right.2)
+
+theorem withSuffix_eq (a : Fold A X) (b : Fold A Y)
+    (assoc : ∀ x y z, a.fork (a.fork x y) z = a.fork x (a.fork y z))
+    (t : Tree A) (s : Option X) :
+    a.withSuffix b t s = (a.extend (t.fold a) s, t.fold b) := by
+  induction t generalizing s with
+  | leaf => rfl
+  | fork l r il ir =>
+    simp only [withSuffix,ir,il,Tree.fold]
+    cases s with
+    | none => rfl
+    | some z => exact Prod.ext (assoc _ _ _).symm rfl
+
+end Fold
+
+/-- For an effectful producer collect an action on the suffix instead.
+    This preserves the original traversal and lets the client provide its
+    suffix after the producer has finished. -/
+theorem Producer.suffix (p : Producer E A) (a : Fold A X) (b : Fold A Y)
+    (assoc : ∀ x y z, a.fork (a.fork x y) z = a.fork x (a.fork y z)) :
+    Answers p.materialize (fun t => (a.extend (t.fold a), t.fold b))
+      (p.run (a.suffix.both b)) :=
+  p.fusion (((Tree.fold_hom a).comp (a.suffix_hom assoc)).pair (Tree.fold_hom b))
+
 end Sinter.Core.Observation
