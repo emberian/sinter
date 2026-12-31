@@ -75,7 +75,7 @@ theorem Between.project {st : ExecState}
 
 open Cert.LogicalRelation
 
-/-- Both physical array representations carry the logical length at
+/-- All physical array representations carry the logical length at
 offset eight. The capacity proof discharges the mask and word-width
 obligations, even for a byte buffer. -/
 theorem array_size {w : World} {ρ : HeapInjection.Injection} {a n : Nat} {xs : List RcVal}
@@ -93,7 +93,7 @@ theorem array_size {w : World} {ρ : HeapInjection.Injection} {a n : Nat} {xs : 
     simp only [ArenaView.readMasked, slab.address fit]
     rw [← len]
     exact UInt64.ofNat_toNat.symm
-  rcases pl with ⟨_,buf,_⟩ | ⟨_,buf,_⟩ <;> exact size buf
+  rcases pl with ⟨_,buf,_⟩ | ⟨_,buf,_⟩ | ⟨rfl,_,_,_,_,_,_,buf,_⟩ <;> exact size buf
 
 /-- Execute a raw length read in any linked function, leaving the
 caller, guest data and high register bank outside the destination intact. -/
