@@ -1631,6 +1631,7 @@ private structure DecisionSession where
   plan : Dictionary.UnitPlan := {}
   unary : Option (KName × ByteArray × Nat) := none
   library : Option Jit.Decision.Library := none
+  demand : Option (Jit.LazyStubJit.Native.DemandSession × Std.HashSet KName) := none
   conversion : Option Jit.OpenDecision.Session := none
 
 private inductive DecisionImage where
@@ -1763,21 +1764,31 @@ private def compileDecision (cache : Option DecisionCache) (old : Option Decisio
         return (admitted,.executed bit.toNat)
     let start ← IO.monoNanosNow
     let env : KEnv := ⟨root :: decls,[]⟩
+    -- Only reuse a child on this connection with an unchanged declaration
+    -- table. Every referenced name must already have passed the complete
+    -- purity walk, including its type, recursor rules and transitive cone.
+    -- The previous synthetic root is never an admitted dependency.
+    if more.isEmpty then
+      if let some (child,seen) := prev.demand then
+        if CicErasureSim.wellScoped [] 0 body && (ConePure.refs body).all seen.contains then
+          let admitted : DecisionSession := {decls, store := prev.store}
+          return ← tryDecision admitted trace do
+            let tag ← child.invoke trace (some (goal,body))
+            return (prev,.executed (tag >>> 1).toNat)
     let cone ← IO.ofExcept ((checkConePure env goal).mapError describeFailure)
     -- Standalone scheduler and mutable-memory intrinsics are ineligible.
     if cone.visited.any DecisionGraph.forbidden then return none
-    -- Full telescopes permit the ordinary kernel frontend. Compile only
-    -- entered SSA bodies and keep the source for later deltas.
     if lazySSA then
       let admitted : DecisionSession := {decls,store := prev.store}
       return ← tryDecision admitted trace do
-        let p ← IO.ofExcept (Jit.LazyStubJit.Program.ofKEnv env goal 4096)
-        let tag ← Jit.LazyStubJit.Native.withSession p false fun s => do
-          let tag ← s.invoke []
-          if trace then IO.eprintln s!"sinter: lazy compiled={(← s.compiled).length}/{p.size} decls={decls.length}"
-          return tag
-        unless tag == 1 || tag == 3 do throw (IO.userError "invalid decision result")
-        return (admitted,.executed (tag >>> 1).toNat)
+        let checked ← IO.monoNanosNow
+        let p ← IO.ofExcept (Jit.LazyStubJit.Program.ofKEnvLazy env goal 4096)
+        if trace then
+          IO.eprintln s!"sinter: demand decls={decls.length} initial={p.size} check_us={(checked-start)/1000} prepare_us={((← IO.monoNanosNow)-checked)/1000}"
+        let child ← Jit.LazyStubJit.Native.startDemand p
+        let tag ← child.invoke trace
+        let seen := (Std.HashSet.ofList cone.visited).erase goal
+        return ({admitted with demand := some (child,seen)},.executed (tag >>> 1).toNat)
     let mut session := prev
     unless more.isEmpty do
       -- New names may affect optional lookups. Invalidate source caches,

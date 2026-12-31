@@ -461,7 +461,15 @@ structure WorkerHead where
   result : RepTy
   leaf : Option ErasedLeaf := none
 
+/-- A suspended pure kernel body. The caller already knows the erasure
+mask and ABI. Keep the original binders so resumption uses the same slots. -/
+structure SuspendedWorker where
+  name : KName
+  binds : List LocalBind
+  body : KExpr
+
 structure EraseUnits where
+  pending : Option (Std.HashMap Nat SuspendedWorker) := none
   heads : NameMap WorkerHead := {}
   isolating : Bool := false
   prepared : Nat := 0
@@ -5143,7 +5151,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- Resolve the operational target before forming the key. A worker
     -- is shared only by calls with the same closed values in the same slots.
     let mut key : List (Nat × KExpr) := []
-    if (← get).allowPartial && !args.isEmpty && (ColdPanic.arity? nm).isNone then
+    -- Closed callbacks may also be specialized at a demand boundary.
+    -- No operational overrides or partial definitions are enabled there.
+    if ((← get).allowPartial || (← get).units.pending.isSome) &&
+        !args.isEmpty && (ColdPanic.arity? nm).isNone then
       if let some (.defn _ us ty v none) := info.decl then
         let (fixed,t,b) := specializeValues env (← get).arrays.enabled 0 args ty v
         -- Recursive CPS code can create a different closed continuation
@@ -5550,6 +5561,12 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       compArity := compParamVars.length
       staticArgs
       declTy    := ty }
+    if let some pending := (← get).units.pending then
+      let pending := pending.insert fIdx ⟨nm,paramBinds,bodyCore⟩
+      modify fun s => {s.register entry with
+        outFuncs := s.outFuncs.push placeholder
+        units := {s.units with pending := some pending}}
+      return fIdx
     let active := (← get).active
     modify fun s => { s.register entry with active := nm :: active, outFuncs := s.outFuncs.push placeholder }
     let saved ← swapLayout placeholder.layout
@@ -5601,6 +5618,39 @@ end
 def ensureDefCompiled (fuel : Nat) (nm : KName) (us : List KName) (ty val : KExpr)
     (ext : Option String) : EraseM Nat :=
   ensureWorker fuel nm us ty val ext []
+
+/-- Install a fresh nullary decision root without entering its synthetic
+name into the persistent worker index. Calls in its body reserve headers. -/
+def decisionRoot (fuel : Nat) (name : KName) (body : KExpr) : EraseM Nat := do
+  let i := (← get).outFuncs.size
+  let d : AnfFunDecl := {name := name.toString, params := [], body := .ret (.scalar 0)}
+  modify fun s => {s with outFuncs := s.outFuncs.push d}
+  let saved ← swapLayout
+  let b ← lowerExprCps fuel [] [] body (fun a => pure (.ret a))
+  let signature ← swapLayout saved
+  modify fun s => {s with
+    outFuncs := s.outFuncs.set! i {d with body := b, signature, nextFreshId := s.nextVar + 16}}
+  return i
+
+/-- Resume just one pure definition. Recursors and lifted lambdas made
+by this body already have ANF, but still await RC and SSA. A failure
+discards the whole transition, including any newly reserved headers. -/
+def forceWorker (fuel i : Nat) : EraseM Unit := do
+  let some pending := (← get).units.pending | throw .fuelExhausted
+  let some w := pending[i]? | return
+  let some d := (← get).outFuncs[i]? | throw .fuelExhausted
+  modify fun s => {s with active := [w.name], units := {s.units with pending := some (pending.erase i)}}
+  let saved ← swapLayout d.layout
+  let body ← if let some (op,args) := correction? (← get).env w.body then
+      lowerExprListCps fuel w.binds.reverse [] args fun atoms =>
+        number op atoms (fun a => pure (.ret a))
+    else lowerExprCps fuel w.binds.reverse [] w.body (fun a => pure (.ret a))
+  let signature ← swapLayout saved
+  let ready := {d with body := promoteSelfTailCall i body, signature}
+  unless LowerM.CallABI.ofDecl ready == LowerM.CallABI.ofDecl d do
+    throw (.invalidDirective w.name "changed suspended call signature")
+  modify fun s => {s with
+    active := [], outFuncs := s.outFuncs.set! i {ready with nextFreshId := s.nextVar + 16}}
 
 end EraseM
 

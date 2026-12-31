@@ -192,6 +192,33 @@ theorem stencil_spec {m : SinterModule} {f : SinterFunc} {s : Stencil}
 
 end Program
 
+/-- A closed Boolean export and its monotonically numbered source table.
+The synthetic root is never visible to library definitions. The generic
+array layout is fixed for the life of the program, since a future caller
+cannot undo an already published packed layout. -/
+structure KernelProgram where
+  private state : Frontend.EraseSt
+  private entry : Nat
+  private fuel : Nat
+
+def KernelProgram.size (p : KernelProgram) := p.state.outFuncs.size
+
+private def reserveRoot (s : Frontend.EraseSt) (name : Frontend.KName)
+    (body : Frontend.KExpr) (fuel : Nat) : Except String KernelProgram := do
+  let (i,s) ← ((Frontend.EraseM.decisionRoot fuel name body).run s).mapError reprStr
+  return ⟨s,i,fuel⟩
+
+/-- Prepare just the closed root. Only the telescopes of direct callees
+are opened. Their bodies stay suspended until the child's first call. -/
+def Program.ofKEnvLazy (env : Frontend.KEnv) (entry : Frontend.KName) (fuel := 512) :
+    Except String KernelProgram := do
+  let .defn n [] (.const (.str .anonymous "Bool") []) body none :: ds := env.decls
+    | throw "expected a closed Boolean root"
+  unless n == entry && env.csimpRules.isEmpty do throw "invalid lazy decision envelope"
+  let view := Frontend.CompileEnv.indexed ⟨ds,[]⟩
+  reserveRoot {env := view, world := true, wideNames := some {}, units := {pending := some {}}}
+    n body fuel
+
 /-- A negative native result is cached too. SSA evaluation remains total
 on malformed and non-native inputs, and native publication fails closed. -/
 structure Entry (p : Program) where
@@ -675,7 +702,7 @@ theorem publish_verified {d : Destinations p} {t : JitTable p} {i pc : Nat} {r :
   exact ⟨s,l,emitted,source,wf,cache,alloc,layout,bytes,stop,obs⟩
 
 private inductive Label where
-  | boot | miss | init | command | invoke | again | publish | read | write | stop | fail
+  | boot | miss | init | command | invoke | again | publish | read | write | stop | fail | apply
 
 private def rel (l : Label) := Encoding.fix (.func l.ctorIdx) .rel32
 private def jump (l : Label) := Encoding.one 0xe9 ++ rel l
@@ -696,16 +723,31 @@ private def viewHeader (off addr : Nat) : List Encoding :=
   [imm rax addr.toUInt64, store rbp rax off, imm rcx (arenaSize - 1).toUInt64,
    store rbp rcx (off+8 : Nat), imm rcx arenaSize.toUInt64, store rbp rcx (off+16 : Nat)]
 
+-- Two disjoint ranges share the native miss protocol. Ordinary calls
+-- target the growing ABI prefix. A PAP selects a checked unary adapter
+-- for its own target, even if that target was unknown at the first apply.
+private def adapterBase : Nat := 8192
+private def applySlot := Runtime.runtimeFuncs.size
+private def releaseSlot := applySlot + 1
+private def userBase := releaseSlot + 1
+
+-- Drop all heap pages between independent decisions. Only the RX code,
+-- jump table and protocol cursor survive. Restore both allocator words.
+private def resetHeap : List Encoding :=
+  [imm rax 28, imm rdi limit.toUInt64, imm rsi (2*arenaSize).toUInt64, imm rdx 4,
+   syscall, testR rax rax, failIf 5, imm rax limit.toUInt64, imm rcx 128, store rax rcx 0,
+   imm rcx arenaSize.toUInt64, store rax rcx 8]
+
 /-- Requests and responses are little-endian word pairs (index, pc) and
 (index, length), followed by the linked bytes. -2 denotes invocation /
 completion. Nonnegative commands preload a slot for the eager baseline.
 All GPRs that the miss handler uses are saved. No SIMD register or
 stack argument is touched. The final jump reuses the original return PC. -/
-private def blocks (n entry : Nat) : List (Label × List Encoding) :=
+private def blocks (n entry : Nat) (growing : Bool) : List (Label × List Encoding) :=
   let saved := [rbp,rcx,rdx,rsi,rdi,r8,r9,r10,r11,r12,r13,r14]
   let slot := indexed rbp r12 4096 3
   [(.boot,[jump .init]),
-   (.miss, saved.map encPush ++
+   (.miss, (if growing then [cmpI rax applySlot, branch 4 .apply] else []) ++ saved.map encPush ++
      [imm rbp stateBase.toUInt64, mov r12 rax, store rbp r12 0, load rax rbp 16,
       store rbp rax 8, reply, call .publish, loadAt rax slot] ++
       saved.reverse.map encPop ++ [Encoding.two 0xff 0xe0]),
@@ -722,8 +764,8 @@ private def blocks (n entry : Nat) : List (Label × List Encoding) :=
    (.command, [readAt 24 8, load r12 rbp 24, cmpI r12 (-1), branch 4 .stop,
       cmpI r12 (-2), branch 4 .invoke, call .publish, jump .command]),
    (.invoke, [readAt 32 48, load rbx rbp 32, testR rbx rbx, failIf 4]),
-   (.again, [lea rdi (atReg rbp 128), load rsi rbp 40, load rdx rbp 48, load rcx rbp 56,
-      load r8 rbp 64, load r9 rbp 72, imm rax (stubPC entry).toUInt64, callReg rax,
+   (.again, (if growing then resetHeap else []) ++ [lea rdi (atReg rbp 128), load rsi rbp 40, load rdx rbp 48, load rcx rbp 56,
+      load r8 rbp 64, load r9 rbp 72, (if growing then load rax rbp 40 else imm rax (stubPC entry).toUInt64), callReg rax,
       decR rbx, branch 5 .again, store rbp rax 8, imm rax (-2), store rbp rax 0,
       reply, jump .command]),
    (.publish, [cmpI r12 n, failIf 3, loadAt rax slot, cmpI rax missPC, failIf 5,
@@ -736,13 +778,21 @@ private def blocks (n entry : Nat) : List (Label × List Encoding) :=
       store rbp r14 16, encRet]),
    (.read,transfer false), (.write,transfer true),
    (.stop,[imm rdi 0,imm rax 60,syscall,encUd2]),
-   (.fail,[imm rdi 1,imm rax 60,syscall,encUd2])]
+   (.fail,[imm rdi 1,imm rax 60,syscall,encUd2]),
+   (.apply, if !growing then [] else
+     -- Keep the closure and argument in RSI and RDX. As in stub, the
+     -- indirect jump leaves the requested slot number in EAX on a miss.
+     [cmpI rsi 128, failIf 2, cmpI rsi (arenaSize - 16), failIf 7,
+      mov rax rsi, encGrp1Imm true 4 rax 7, failIf 5, load rax rsi (limit + 8),
+      encShiftImm true 5 rax 1, encGrp1Imm true 4 rax 65535,
+      cmpI rax adapterBase, failIf 3, addI rax adapterBase,
+      Encoding.three 0xff 0x24 0xc5 ++ disp32Bytes slotsBase])]
 
-def worker (n entry : Nat) : Option ByteArray := do
+private def workerImage (n entry : Nat) (growing : Bool) : Option ByteArray := do
   guard (n ≤ 65535 && entry < n)
   let mut offsets := #[]
   let mut text := CodeBuf.empty codeOff
-  for (l,insns) in blocks n entry do
+  for (l,insns) in blocks n entry growing do
     guard (l.ctorIdx == offsets.size)
     offsets := offsets.push text.size
     for ins in insns do text := ins.write text
@@ -756,6 +806,8 @@ def worker (n entry : Nat) : Option ByteArray := do
   for i in [:n] do b := stub i b
   guard (b.size == size && checkStandaloneElf64Exe b.bytes)
   return b.bytes
+
+def worker (n entry : Nat) : Option ByteArray := workerImage n entry false
 
 private def packet (a b : UInt64) := ((CodeBuf.empty 16).pushU64LE a).pushU64LE b
 
@@ -915,6 +967,143 @@ def withSession {α : Type} (p : Program) (preload : Bool) (use : Session p → 
     let status ← child.wait
     unless status == 0 do throw (IO.userError s!"lazy JIT worker exited with status {status}")
     return result
+
+/- Growing source tables for closed decisions. No procedure index is recycled
+and no published code is patched a second time. A new declaration table
+requires a new child. -/
+private def releaseFunc : SinterFunc :=
+  LowerM.lowerAnfDecl Runtime.runtimeFuncs {
+    name := "__sinter_release", params := [(0,.owned)], body := .drop 0 (.ret (.scalar 0)) }
+
+private def runtimeHeaders :=
+  let apply := Program.header {
+    name := "__sinter_apply_1", params := [(0,.owned),(1,.owned)], body := .ret (.scalar 0)}
+  (Runtime.runtimeFuncs.push apply).push releaseFunc
+
+-- Use the ordinary checked unary dispatcher with exactly one target.
+-- The marker is used only to select its ordinal in buildApply1Func.
+private def adapter (i : Nat) (d : AnfFunDecl) : SinterFunc :=
+  let marker := {d with body := .letVal 0 (.mkPap i d.params.length []) (.ret (.var 0))}
+  LowerM.buildApply1Func userBase (List.replicate i {marker with body := .ret (.scalar 0)} ++ [marker])
+
+private def lowerSlot (p : KernelProgram) (slot : Nat) :
+    Except String (KernelProgram × SinterFunc) := do
+  if slot < applySlot then return (p,Runtime.runtimeFuncs[slot]!)
+  if slot == releaseSlot then return (p,releaseFunc)
+  if slot >= adapterBase then
+    let i := slot - adapterBase
+    let some d := p.state.outFuncs[i]? | throw "unreserved closure"
+    unless 0 < d.params.length && d.params.length ≤ 255 do throw "invalid closure arity"
+    return (p,adapter i d)
+  unless slot >= userBase do throw "invalid demand slot"
+  let i := slot - userBase
+  let (_,s) ← ((Frontend.EraseM.forceWorker p.fuel i).run p.state).mapError reprStr
+  let some d := s.outFuncs[i]? | throw "unreserved procedure"
+  unless userBase + s.outFuncs.size <= adapterBase do throw "decision slot limit"
+  let calls := LowerM.CallTable.make s.outFuncs.toList
+  -- Never hand a suspended placeholder to an inliner. The empty table
+  -- makes simplification local, including beta reduction of known PAPs.
+  let localDecl := Specialize.simplifyDecl [] {depth := 0} d.closeSlots
+  let ready := freshenDecl localDecl.closeSlots
+  unless LowerM.CallABI.ofDecl ready == LowerM.CallABI.ofDecl d do throw "changed call signature"
+  let rc := Frontend.UnitLower.rc calls (max p.fuel (Inline.depth ready.body + 1)) ready
+  let context : LowerM.LowerContext :=
+    ⟨false,[],userBase,p.fuel,some applySlot.toUInt16,i,none,none,some releaseSlot.toUInt16⟩
+  let f := (Core.NatLoopUnswitch.lower calls context rc).1
+  return ({p with state := s},f)
+
+private def emitSlot (p : KernelProgram) (slot pc : Nat) (f : SinterFunc) :
+    Except String ByteArray := do
+  let headers := runtimeHeaders ++ p.state.outFuncs.map Program.header
+  let abi : SinterModule := {funcs := headers, entryFunc := (p.entry + userBase).toUInt16}
+  let some sig := headers[if slot >= adapterBase then applySlot else slot]?
+    | throw "invalid procedure"
+  unless sig.arity == f.arity && sig.retTy == f.retTy do throw s!"invalid ABI for {f.name}"
+  let some code := Program.stencil abi (Core.prepareNative f)
+    | throw s!"refused demand stencil for {f.name}"
+  let some bytes := checkedLink (destinations (Program.ofModule abi)) pc code
+    | throw s!"refused demand replay for {f.name}"
+  return bytes
+
+private structure DemandCursor where
+  program : KernelProgram
+  nextPC : Nat := firstText
+  loaded : Std.HashSet Nat := {}
+
+/-- The sole writable handle belongs to this connection. Dropping it on
+EOF or an error terminates the reader. The waiter owns no write end. -/
+structure DemandSession where
+  private input : IO.FS.Handle
+  private output : IO.FS.Handle
+  private cursor : IO.Ref (Option DemandCursor)
+  private status : Task (Except IO.Error UInt32)
+
+def DemandSession.compiledCount (s : DemandSession) : IO Nat := do
+  let some c ← s.cursor.get | throw (IO.userError "closed demand session")
+  return c.loaded.size
+
+private def demandImage := workerImage (adapterBase * 2) 0 true
+
+def startDemand (p : KernelProgram) : IO DemandSession := do
+  unless System.Platform.isLinux && System.Platform.target.startsWith "x86_64" do
+    throw (IO.userError "native lazy JIT requires Linux x86-64")
+  let some elf := demandImage | throw (IO.userError "invalid demand worker")
+  IO.FS.withTempDir fun dir => do
+    let path := dir / "worker"
+    IO.FS.writeBinFile path elf
+    let _ ← IO.Process.run {cmd := "chmod",args := #["700",path.toString]}
+    let child ← IO.Process.spawn {cmd := path.toString, stdin := .piped, stdout := .piped}
+    let (input,child) ← child.takeStdin
+    let state ← IO.mkRef (some ({program := p} : DemandCursor))
+    let status ← IO.asTask child.wait .dedicated
+    return ⟨input,child.stdout,state,status⟩
+
+/-- A miss consumes the cursor. Resume it only after the checked text is
+sent. On failure the suspended child and all its slots are discarded. -/
+def DemandSession.invoke (s : DemandSession) (trace := false)
+    (root : Option (Frontend.KName × Frontend.KExpr) := none) : IO UInt64 := do
+  let some c ← s.cursor.swap none | throw (IO.userError "closed demand session")
+  let start ← IO.monoNanosNow
+  let mut p := c.program
+  if let some (name,body) := root then
+    p ← IO.ofExcept (reserveRoot p.state name body p.fuel)
+  let entry := userBase + p.entry
+  unless userBase + p.size <= adapterBase && entry < userBase + p.size do
+    throw (IO.userError "decision slot limit")
+  let mut b := (packet (-2) 1).pushU64LE (stubPC entry).toUInt64
+  for _ in [:4] do b := b.pushU64LE 0
+  s.input.write b.bytes
+  s.input.flush
+  let mut nextPC := c.nextPC
+  let mut loaded := c.loaded
+  let mut last := ""
+  let verbose := (← IO.getEnv "LEAN_SINTER_TRACE_SLOTS").isSome
+  for _ in [:2*adapterBase+1] do
+    let (id,x) ← try receive s.output catch ex =>
+      let status ← IO.ofExcept ((← IO.wait s.status).mapError toString)
+      throw (IO.userError s!"{ex} after {last}, child status {status}")
+    if id == -2 then
+      unless x == 1 || x == 3 do throw (IO.userError "invalid decision result")
+      if trace then
+        IO.eprintln s!"sinter: demand compiled={loaded.size - c.loaded.size} resident={loaded.size} slots={p.size} elapsed_us={((← IO.monoNanosNow)-start)/1000}"
+      s.cursor.set (some ⟨p,nextPC,loaded⟩)
+      return x
+    let i := id.toNat
+    unless x.toNat == nextPC && i < 2*adapterBase && !loaded.contains i do
+      throw (IO.userError "invalid demand miss")
+    let before ← IO.monoNanosNow
+    let (next,f) ← IO.ofExcept (lowerSlot p i)
+    let lowered ← IO.monoNanosNow
+    let bytes ← IO.ofExcept (emitSlot next i nextPC f)
+    if verbose then
+      IO.eprintln s!"sinter: slot={i} {f.name} ops={f.numOps} lower_us={(lowered-before)/1000} emit_us={((← IO.monoNanosNow)-lowered)/1000}"
+    last := f.name
+    s.input.write ((packet id bytes.size.toUInt64).put bytes).bytes
+    s.input.flush
+    p := next
+    nextPC := nextPC + (bytes.size + 4095) / 4096 * 4096
+    loaded := loaded.insert i
+  throw (IO.userError "too many demand misses")
 
 end Native
 end Sinter.Jit.LazyStubJit

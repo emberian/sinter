@@ -181,6 +181,43 @@ private def kernelSmoke : IO Unit := do
     IO.println s!"PASS KEnv compiled={(← s.compiled).length}/{p.size}"
 
 open Frontend in
+/-- The unavailable dependency is one step behind the cold stub. The
+planner and the first two roots must never attempt to erase that body.
+The last root reaches it and must invalidate the suspended session. -/
+private def demandSmoke : IO Unit := do
+  let nat := KExpr.const (.mkSimple "Nat") []
+  let bool := KExpr.const (.mkSimple "Bool") []
+  let pred := KExpr.forallE .anonymous nat bool
+  let goal := KName.mkSimple "decision"
+  let hot := KName.mkSimple "hot"
+  let cold := KName.mkSimple "cold"
+  let call := fun n x => KExpr.app (.const n []) (.lit (.natVal x))
+  let body := KExpr.mkApps (.const (.mkStr2 "Bool" "or") []) [call hot 1, call cold 1]
+  let eq := KExpr.mkApps (.const (.mkStr2 "Nat" "beq") []) [.bvar 0,.lit (.natVal 1)]
+  let bad := KExpr.app (.const (.mkSimple "missing") []) (.bvar 0)
+  let env : KEnv := {decls := [
+    .defn goal [] bool body none, .defn hot [] pred (.lam .anonymous nat eq) none,
+    .defn cold [] pred (.lam .anonymous nat bad) none]}
+  let p ← IO.ofExcept (Program.ofKEnvLazy env goal)
+  check (p.size == 3) "demand header reservation"
+  let s ← Native.startDemand p
+  check ((← s.invoke) == 3) "short circuit"
+  let count ← s.compiledCount
+  check ((← s.invoke false (some (goal,call hot 2))) == 1) "fresh decision root"
+  check ((← s.compiledCount) == count + 1) "recompiled library"
+  let refused ← try
+    let _ ← s.invoke false (some (goal,call cold 1))
+    pure false
+  catch e => pure (e.toString.contains "unknownConstant")
+  check refused "did not force the cold body"
+  let closed ← try
+    let _ ← s.invoke
+    pure false
+  catch e => pure (e.toString.contains "closed demand session")
+  check closed "failed session reused"
+  IO.println "PASS cold kernel body, fresh root, resident native code and refusal"
+
+open Frontend in
 private def primitiveSmoke : IO Unit := do
   let goal := KName.mkSimple "testPrimitive"
   let call := fun n => KExpr.mkApps (.const n [])
@@ -238,6 +275,7 @@ def run (args : List String) : IO Unit := do
   smoke
   abiSmoke
   kernelSmoke
+  demandSmoke
   primitiveSmoke
   match args with
   | [] => pure ()
