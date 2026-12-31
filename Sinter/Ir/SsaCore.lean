@@ -965,6 +965,10 @@ structure SinterFunc where
   blocks    : Array SinterBlock
   regTypes  : Array ValTy
   decoded   : SinterFunc.Decode numOps opsSlab opExt := .raw
+  /-- Physical position → logical block ID. Empty requests automatic placement.
+      Consumers validate the permutation before using it. Source PCs, table words
+      and observation IDs always refer to the logical CFG. -/
+  nativeOrder : Array Nat := #[]
   deriving Inhabited
 
 namespace SinterFunc

@@ -70,7 +70,7 @@ theorem layout (fn : SinterFunc) (t : Templates) (before start : NativeLayout)
     bind fun last hl => ?_
   have eq := same slices hs xs (Array.mem_of_getElem? hx)
   refine mapped (l := lift before) ?_ ?_
-  · refine walk (lift before) _ (cur,first) ?_
+  · refine walk (lift before) _ (cur,blk.startOp.toNat) ?_
     rintro ⟨l,pc⟩ sl hsl
     have eb := (eq sl (List.mem_of_mem_take hsl)).1
     refine bind fun _ _ => ?_

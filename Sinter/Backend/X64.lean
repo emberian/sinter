@@ -1063,7 +1063,7 @@ Replay instead supplies the complete offsets and the two witnessed widths.
 The skip over a move sequence is local and its size is known immediately. -/
 private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
     (offs : Array Nat) (pc : Nat) (term : SinterSlot) (fi : Nat)
-    (widths : Option (Bool × Bool)) : Encoding × Bool × Bool :=
+    (widths : Option (Bool × Bool)) (rank : Array Nat := #[]) : Encoding × Bool × Bool :=
   let moves := fun (t o : UInt16) (n : UInt8) =>
     let formals := if h : t.toNat < fn.blocks.size then
       (fn.getArgs fn.blocks[t.toNat].paramsOff fn.blocks[t.toNat].paramsCnt).getD [] else []
@@ -1071,7 +1071,7 @@ private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi 
   let jump := fun (t : UInt16) (start : Nat) (cc : Option UInt8) (second fall : Bool)
       (moveSize : Nat) =>
     if fall && info.falls bi t then (Encoding.nil, widths.isSome) else
-    let dest := offs[t.toNat]?
+    let dest := offs[rank[t.toNat]?.getD t.toNat]?
     let guardSize := fun (n : Nat) =>
       if moveSize == 0 then 0 else if fitsDisp8 (moveSize + n : Nat) then 2 else 6
     let shortDisp : Int := (dest.getD 0 : Nat) - (Int.ofNat (start + guardSize 2 + moveSize + 2))
@@ -1562,16 +1562,16 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
 /-- Start from conservative near branches. Shrinking a local jump never
     increases the distance across it. Check both final displacements while
     writing, and again during replay. Only lengths survive the sizing pass. -/
-private def relax (fn : SinterFunc) (p : PreparedFunc) (start : Nat)
+private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.Plan) (start : Nat)
     (body : Nat → SinterSlot → Option Encoding) :
     Option (Array Nat × Array (Bool × Bool)) := do
-  let mut old := #[]
-  let mut ends := #[]
+  let mut old := Array.replicate p.blocks.size 0
+  let mut ends := Array.replicate p.blocks.size (0,0)
   let mut pc := start
   let layout := frameLayout fn p.plan true p.usesTable p.hasCalls
-  for bi in [:p.blocks.size] do
+  for bi in order.ids.toList do
     let slots ← p.blocks[bi]?
-    old := old.push pc
+    old := old.set! bi pc
     for j in [:slots.size-1] do
       let sl ← slots[j]?
       if let .observePt .. := sl then continue
@@ -1580,12 +1580,12 @@ private def relax (fn : SinterFunc) (p : PreparedFunc) (start : Nat)
     let bytes ← match term with
       | .br .. | .brCond .. => some (branch fn p.plan p.info bi #[] pc term 0 none).1
       | _ => emitTermSlot? fn p.plan #[] #[] pc false false term bi p.info true p.teardown layout (some 0)
-    ends := ends.push (pc,bytes.length)
+    ends := ends.set! bi (pc,bytes.length)
     pc := pc + bytes.length
-  let mut widths := #[]
+  let mut widths := Array.replicate p.blocks.size (false,false)
   let mut offsets := #[]
   let mut saved := 0
-  for bi in [:p.blocks.size] do
+  for bi in order.ids.toList do
     offsets := offsets.push ((← old[bi]?) - saved)
     let (atTerm,n) ← ends[bi]?
     let term ← (← p.blocks[bi]?).back?
@@ -1594,9 +1594,9 @@ private def relax (fn : SinterFunc) (p : PreparedFunc) (start : Nat)
       let (bytes,a,b) := branch fn p.plan p.info bi old atTerm term 0 none
       guard (bytes.length ≤ n)
       saved := saved + (n - bytes.length)
-      widths := widths.push (a,b)
-    | _ => widths := widths.push (false,false)
-  return (offsets,widths)
+      widths := widths.set! bi (a,b)
+    | _ => pure ()
+  return (order.labels offsets,widths)
 
 /-- Internal heap calls enter after the public bridge. Observations use
     absolute PCs after branch relaxation. -/
@@ -1632,16 +1632,19 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
     if heap then
       buf := (heapEntry fn.arity).write buf
     targets := targets.push buf.size
+    let order := Opt.CodeLayout.placement fn p.flow p.points
+      (Opt.CodeLayout.slowCalls callees (Opt.CodeLayout.deps (some p.flow.bodies)))
+    let p := {p with info := Cert.placedInfo fn order p.info}
     if p.info.delayed.isNone then
       buf := p.setup.write buf
     let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
-    let (destinations,widths) ← if heap && p.blocks.size > 1 then relax fn p buf.size body
+    let (destinations,widths) ← if heap && p.blocks.size > 1 then relax fn p order buf.size body
       else some (#[],#[])
-    let mut points := p.plan.liveAtObs
+    let mut points := Cert.placedObservations p.plan order
     let mut offsets := Array.emptyWithCapacity p.blocks.size
     let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
-    let mut flags := Array.emptyWithCapacity p.blocks.size
-    for bi in List.range p.blocks.size do
+    let mut flags := Array.replicate p.blocks.size (false,false)
+    for bi in order.ids.toList do
       let slots ← p.blocks[bi]?
       if !destinations.isEmpty then guard (destinations[bi]? == some buf.size)
       offsets := offsets.push buf.size
@@ -1661,20 +1664,19 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
       match term with
       | .br .. | .brCond .. =>
         let (bytes,s1,s2) ← match widths[bi]? with
-          | none => some (branch fn p.plan p.info bi offsets buf.size term fi none)
+          | none => some (branch fn p.plan p.info bi offsets buf.size term fi none order.rank)
           | some (a,b) => do
             let (bytes,ok1,ok2) := branchBytes fn p.plan p.info bi destinations buf.size a b term
             guard (ok1 && ok2)
             pure (bytes,a,b)
         buf := bytes.write buf
-        flags := flags.push (s1,s2)
+        flags := flags.set! bi (s1,s2)
       | _ =>
-        let bytes ← emitTermSlot? fn p.plan #[] offsets buf.size false false term bi p.info heap
+        let bytes ← emitTermSlot? fn p.plan #[] #[] buf.size false false term bi p.info heap
           p.teardown layout (some fi)
         buf := bytes.write buf
-        flags := flags.push (false,false)
-    -- Known backward destinations are within this function. Inter-function
-    -- displacements and all forward fields are checked by resolve.
+    -- All fixups and certificates are keyed by logical block ID.
+    offsets := order.labels offsets
     guard (buf.size - entry ≤ 2147483648)
     funcs := funcs.push ⟨p.plan, entry, offsets, flags⟩
     blocks := blocks.push offsets
@@ -1804,6 +1806,8 @@ def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat
     let a := fw.alloc
     let table := data.table
     let calls := data.calls
+    let order := Opt.CodeLayout.placement fn data.flow data.points
+      (Opt.CodeLayout.slowCalls ir (Opt.CodeLayout.deps data.slices))
     let live := indexCallLive fn.numRegs.toNat data.points.calls
     let info := if heap then
         branchInfoWith fn (X64.incoming fn a).isEmpty
@@ -1811,13 +1815,14 @@ def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat
       else if fn.blocks.size == 1 then ({} : BranchInfo) else
       branchInfoWith fn (heap && (X64.incoming fn a).isEmpty) (data.slices.getD #[])
     let (info,live) := info.splitCalls heap fn (data.slices.getD #[]) a [4,5,6,7,8,9] live
+    let info := placedInfo fn order info
     let frame := X64.replayFrame fn a heap table calls
     guard (fw.shortFlags.size == fn.blocks.size)
     let prologue := if heap then X64.heapEntry fn.arity ++
         (if info.delayed.isSome then Encoding.nil else frame.1.1)
       else frame.1.1
     (if heap then layoutPrivate else @layoutFunc) fn {
-      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
+      order, plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
       prologue
       body := X64.bodyWithFrame heap (some ir) live fn a offsets info frame.1.1
       term := fun bi off sl => do
@@ -1854,18 +1859,22 @@ open Sinter.Ir Sinter.Backend Sinter.Cert
 def plans (m : SinterModule) : Array AllocPlan :=
   (m.funcs.toList.map (fun f => linearScanAlloc f 10 12)).toArray
 
-def sizing (fn : SinterFunc) (p : AllocPlan) (d : DecodedFunc) : Sizing :=
-  let info := branchInfoWith fn false d.flow.bodies
+private def sizingWith (m : SinterModule) (fn : SinterFunc) (p : AllocPlan) (d : DecodedFunc) : Sizing :=
+  let order := Opt.CodeLayout.placement fn d.flow d.points
+    (Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps (some d.flow.bodies)))
+  let info := placedInfo fn order (branchInfoWith fn false d.flow.bodies)
   let frame := replayFrame fn p false d.usesTable d.hasCalls
-  { setup := frame.1.1.length
+  { order, setup := frame.1.1.length
     body := bodyWithFrame false none d.callLiveByTok fn p #[] info frame.1.1
     term := fun bi offsets pc sl => do
       match sl with
-      | .br .. | .brCond .. => return branch fn p info bi offsets pc sl 0 none
+      | .br .. | .brCond .. => return branch fn p info bi offsets pc sl 0 none order.rank
       | _ =>
-        let bytes ← emitTermSlot? fn p #[] offsets pc false false sl bi info false
+        let bytes ← emitTermSlot? fn p #[] #[] pc false false sl bi info false
           frame.1.2 frame.2 (some 0)
         return (bytes,false,false) }
+
+def sizing := sizingWith {funcs := #[], entryFunc := 0}
 
 def witnesses (m : SinterModule) (ps : Array AllocPlan) (rows : Array AddressRow) :
     Array X64FuncWitness :=
@@ -1875,7 +1884,7 @@ def witnesses (m : SinterModule) (ps : Array AllocPlan) (rows : Array AddressRow
 
 def emitOrdinary (m : SinterModule) : Option (ByteArray × X64ModWitness) := do
   let ps := plans m
-  let rows ← measure m ps sizing 2147483647
+  let rows ← measure m ps (sizingWith m) 2147483647
   let fs := witnesses m ps rows
   let l ← layoutX64 m ⟨fs,#[]⟩
   return (l.text, ⟨fs,l.obsRev.reverse.toArray⟩)

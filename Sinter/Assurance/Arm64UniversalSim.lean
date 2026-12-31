@@ -80,7 +80,7 @@ theorem br_of_emission {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64Mod
     (slotList : slices[bi]? = some slots) (last : slots.getLast? = some (.br tgt off cnt tok))
     (lookup : fn.blocks[tgt.toNat]? = some block) (actual : fn.getArgs off cnt = some xs)
     (formal : fn.getArgs block.paramsOff block.paramsCnt = some ys)
-    (ordinary : (Layout.info fn).redirect tgt = tgt) (label : fw.blkOffs[tgt.toNat]? = some dest)
+    (ordinary : (Layout.info m fn).redirect tgt = tgt) (label : fw.blkOffs[tgt.toNat]? = some dest)
     (bound : ScalarLocs fw.alloc fb) (small : fb ≤ 4080) :
     ∃ pc, ∀ (rs : Array UInt64) (live : List VReg) (s : ArmState),
       s.program = Scalar.armImage code →
@@ -88,7 +88,7 @@ theorem br_of_emission {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64Mod
       ArmLive fw.alloc s rs (xs ++ live.filter fun v => !ys.contains v) →
       ArmMoves.Frame fw.alloc fb s pc s →
       Control.Target (pc + (Arm64.emitParallelMoves fw.alloc fw.alloc xs ys).length)
-        dest ((Layout.info fn).falls bi tgt) →
+        dest ((Layout.info m fn).falls bi tgt) →
       Arm64Reach s fun u => ArmMoves.Frame fw.alloc fb s dest u ∧
         ArmLive fw.alloc u (bindParams rs ys (xs.map (rdReg rs))) live := by
   let init := set_program ArmState.default (Scalar.armImage code)

@@ -1213,11 +1213,11 @@ private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
       bis.foldlM (init := (cur, first)) (fun (cur, first) bi => do
         let blk ← fn.blocks[bi]?
         let offset ← t.offsets[bi]?
-        guard (offset == cur.cursor && blk.startOp.toNat == first)
+        guard (offset == cur.cursor && blk.startOp.toNat == sourceStart fn bi)
         let slots ← slices[bi]?
         let term ← slots.getLast?
         let (body, _) ← (slots.take (slots.length - 1)).foldlM
-            (init := (cur, first)) fun (l, pc) sl => do
+            (init := (cur, blk.startOp.toNat)) fun (l, pc) sl => do
           guard (slotSupportedNative sl)
           let bytes ← t.body l.cursor sl
           guard (bytes.length % t.alignment == 0)
@@ -1235,7 +1235,7 @@ private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
         guard (slotSupportedNative term)
         let endBytes ← t.term bi body.cursor term
         guard (endBytes.length % t.alignment == 0)
-        pure (body.push endBytes, blk.endOp.toNat)) = some (out, stop) →
+        pure (body.push endBytes, if bi+1 == fn.blocks.size then blk.endOp.toNat else first)) = some (out, stop) →
       ∃ bs, out.bytes = cur.bytes ++ bs ∧ out.cursor = cur.cursor + bs.length
   | [], cur, _, out, _, h => by
     simp only [List.foldlM_nil, Option.pure_def, Option.some.injEq, Prod.mk.injEq] at h
@@ -1250,7 +1250,7 @@ private theorem layoutFunc_blocks_append (fn : SinterFunc) (t : Templates)
     obtain ⟨bsRest, hOutBytes, hOutCur⟩ :=
       layoutFunc_blocks_append fn t slices rest (bodyLay.push endBytes) nextFirst out stop hRest
     obtain ⟨bodyBytes, _, hBodyBytes, hBodyCur⟩ :=
-      layoutFunc_body_step t bi (sls.take (sls.length - 1)) cur first bodyLay pcEnd hBody
+      layoutFunc_body_step t bi (sls.take (sls.length - 1)) cur blk.startOp.toNat bodyLay pcEnd hBody
     refine ⟨bodyBytes ++ endBytes.view ++ bsRest, ?_, ?_⟩
     · rw [hOutBytes, NativeLayout.bytes_push, hBodyBytes]
       simp [List.append_assoc]
@@ -1269,7 +1269,7 @@ private theorem layoutFunc_append (fn : SinterFunc) (t : Templates) (start out :
   have hG' := opt_guard_eq_some hG
   simp only [Bool.and_eq_true, beq_iff_eq] at hG'
   obtain ⟨bsBlk, hMidBytes, hMidCur⟩ :=
-    layoutFunc_blocks_append fn t slices (List.range fn.blocks.size) (start.push t.prologue) 0 mid stop hFold
+    layoutFunc_blocks_append fn t slices (t.order.visit fn.blocks.size) (start.push t.prologue) 0 mid stop hFold
   refine ⟨hG'.1.1.1, t.prologue.view ++ bsBlk, ?_, ?_⟩
   · rw [hMidBytes, NativeLayout.bytes_push, List.append_assoc]
   · rw [hMidCur]; dsimp [NativeLayout.push]; rw [List.length_append, Encoding.view_length, Nat.add_assoc]
@@ -1315,7 +1315,7 @@ private theorem layoutFunc_singleBlock (fn : SinterFunc) (t : Templates) (start 
   obtain ⟨⟨⟨hCurEq, hEntAl⟩, hProAl⟩, _⟩ := hG'
   rw [hSlices] at hSl
   cases hSl
-  rw [hBlks] at hFold
+  rw [hBlks, Opt.CodeLayout.Plan.visit, ite_eq_left (Or.inl (Nat.le_refl 1))] at hFold
   simp only [List.range_succ, List.range_zero, List.nil_append,
              List.foldlM_cons, List.foldlM_nil, Option.bind_eq_bind,
              Option.bind_eq_some_iff, Option.pure_def] at hFold
@@ -1330,7 +1330,7 @@ private theorem layoutFunc_singleBlock (fn : SinterFunc) (t : Templates) (start 
   have hTake : (bodySlots ++ [term]).take ((bodySlots ++ [term]).length - 1) = bodySlots := by simp
   rw [hTake] at hBody
   obtain ⟨bodyBytes, hEmitBody, hBodyBytes, hBodyCur⟩ :=
-    layoutFunc_body_step t 0 bodySlots (start.push t.prologue) 0 bodyLay pcEnd hBody
+    layoutFunc_body_step t 0 bodySlots (start.push t.prologue) blk.startOp.toNat bodyLay pcEnd hBody
   have hStartProCur : (start.push t.prologue).cursor = t.entry + t.prologue.length := by
     dsimp [NativeLayout.push]; rw [hCurEq]
   rw [hStartProCur] at hEmitBody hBodyCur
@@ -1405,10 +1405,13 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
     let fn ← ir.funcs[i]?
     let fw ← w.funcs[i]?
     let a := fw.alloc
-    let info := X64.flow fn a false
+    let data := replayData fn
+    let order := Opt.CodeLayout.placement fn data.flow data.points
+      (Opt.CodeLayout.slowCalls ir (Opt.CodeLayout.deps fn.blockSlices))
+    let info := placedInfo fn order (X64.flow fn a false)
     guard (fw.shortFlags.size == fn.blocks.size)
     layoutFunc fn {
-      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
+      order, plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 1
       prologue := X64.emitPrologue fn a, body := X64.bodyTemplate false (callLiveTable fn) fn a offsets info
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
@@ -1440,7 +1443,7 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
   obtain ⟨hCurEq, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hPostBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCurEq hEmitBody hTermOpt hPostBytes
-  simp only [X64.bodyTemplate, X64.bodyWithFrame, X64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [X64.bodyTemplate, X64.bodyWithFrame, X64.flow, branchInfo, placedInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   simp only [Option.bind_eq_some_iff] at hTermOpt
   obtain ⟨⟨s1, s2⟩, _, _, _, hTermSome⟩ := hTermOpt
@@ -1487,10 +1490,13 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
     let fn ← ir.funcs[i]?
     let fw ← w.funcs[i]?
     let a := fw.alloc
-    let info := Arm64.flow fn a false
+    let data := replayData fn
+    let order := Opt.CodeLayout.placement fn data.flow data.points
+      (Opt.CodeLayout.slowCalls ir (Opt.CodeLayout.deps fn.blockSlices))
+    let info := placedInfo fn order (Arm64.flow fn a false)
     guard (Arm64.entryValid a (entryFormals fn))
     layoutFunc fn {
-      plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
+      order, plan := a, entry := fw.entryOff, offsets := fw.blkOffs, alignment := 4
       prologue := Arm64.emitPrologue fn a, body := Arm64.bodyTemplate false (callLiveTable fn) fn a offsets info
       term := fun bi off sl => Arm64.emitTermSlot? fn a offsets fw.blkOffs off sl bi info false
       physical := fun
@@ -1519,7 +1525,7 @@ theorem layoutArm64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w 
   obtain ⟨hCurEq, hEntAl, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hPostBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[fi] _ lPre lPost bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCurEq hEntAl hProAl hEmitBody hTermOpt hTermAl hPostBytes
-  simp only [Arm64.bodyTemplate, Arm64.bodyWithFrame, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [Arm64.bodyTemplate, Arm64.bodyWithFrame, Arm64.flow, branchInfo, placedInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   refine ⟨lPre.bytes, bodyBytes, termBytes.view, post, ?_, hEntAl, hProAl, hEmitBody, hSupTerm, congrArg (Option.map Encoding.view) hTermOpt, by simpa using hTermAl, ?_⟩
   · rw [hPreLen0, hCurEq]
@@ -1570,7 +1576,7 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
   obtain ⟨hCur0, _, _, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, _, hOutBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCur0 hEmitBody hTermOpt hOutBytes
-  simp only [X64.bodyWithFrame, X64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [X64.bodyWithFrame, X64.flow, branchInfo, placedInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
   have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
@@ -1634,7 +1640,7 @@ theorem layoutArm64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w :
   obtain ⟨hCur0, _, hProAl, bodyBytes, termBytes, hEmitBody, hSupTerm, hTermOpt, hTermAl, hOutBytes, _⟩ :=
     layoutFunc_singleBlock ir.funcs[0]! _ {} l bodySlots term hLf hBlks hDec hStart hEnd hLen
   dsimp only at hCur0 hProAl hEmitBody hTermOpt hTermAl hOutBytes
-  simp only [Arm64.bodyWithFrame, Arm64.flow, branchInfo, hBlks, beq_self_eq_true,
+  simp only [Arm64.bodyWithFrame, Arm64.flow, branchInfo, placedInfo, hBlks, beq_self_eq_true,
     Bool.false_eq_true, ↓reduceIte] at hEmitBody hTermOpt
   have hEnt0 : w.funcs[0]!.entryOff = 0 := hCur0.symm
   have hOffsEq : (w.funcs.toList.map (·.entryOff)).toArray = #[0] := by
@@ -1708,6 +1714,47 @@ theorem tooth_native_table :
        !checkNativeModuleArm64 (tableModule 2 1) a wa &&
        !checkNativeModuleX64 (tableModule 3 2) x wx &&
        !checkNativeModuleArm64 (tableModule 3 2) a wa
+     | _, _ => false) = true := by decide +kernel
+
+private def splitGuard : SinterModule :=
+  ⟨#[SinterFunc.ofSlots "splitGuard" 1 .i64 #[.i64,.tok,.tok,.tok]
+    #[⟨0,1,0,1,1⟩, ⟨1,3,0,0,2⟩, ⟨3,5,0,0,3⟩]
+    #[.brCond 0 2 0 0 1 0 0 1, .observePt 8 2, .trap 17,
+      .observePt 9 3, .ret .i64 0 3] #[0]],0,.empty⟩
+
+private def splitRows (bs : Array Nat) (obs : Array ObserveEntry) (guardBytes : Nat) :=
+  bs[2]! == bs[0]! + guardBytes && bs[2]! < bs[1]! &&
+  (obs.toList.map fun e => (e.blockId.toNat,e.opIdx.toNat,e.nativeOff.toNat)) ==
+    [(2,3,bs[2]!),(1,1,bs[1]!)]
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 2500000 in
+/-- True falls through after just TEST/JZ or CBZ. The two observation
+rows move with the code but retain the source labels and source PCs.
+Substituting source-order offsets for the physical ones is rejected. -/
+theorem tooth_split_guard :
+    (match X64.emitModuleX64 splitGuard, Arm64.emitModuleArm64 splitGuard with
+     | some (x,wx), some (a,wa) =>
+       let fx := wx.funcs[0]!
+       let fa := wa.funcs[0]!
+       let swap := fun (b : Array Nat) => #[b[0]!,b[2]!,b[1]!]
+       splitRows fx.blkOffs wx.observeTable 9 && splitRows fa.blkOffs wa.observeTable 4 &&
+       checkNativeModuleX64 splitGuard x wx && checkNativeModuleArm64 splitGuard a wa &&
+       !checkNativeModuleX64 splitGuard x {wx with funcs := #[{fx with blkOffs := swap fx.blkOffs}]} &&
+       !checkNativeModuleArm64 splitGuard a {wa with funcs := #[{fa with blkOffs := swap fa.blkOffs}]}
+     | _, _ => false) = true := by decide +kernel
+
+set_option maxRecDepth 131072 in
+/-- A zero counter moves case 1 after the default. Both jump-table
+encoders relocate the entry through the logical label row. -/
+theorem profiled_table :
+    (let m := Opt.CodeLayout.layoutModule (tableModule 1 2) fun _ => some {hits := #[4,0,4]}
+     match X64.emitModuleX64 m, Arm64.emitModuleArm64 m with
+     | some (x,wx), some (a,wa) =>
+       let xb := wx.funcs[0]!.blkOffs
+       let ab := wa.funcs[0]!.blkOffs
+       xb[2]! < xb[1]! && ab[2]! < ab[1]! &&
+       checkNativeModuleX64 m x wx && checkNativeModuleArm64 m a wa
      | _, _ => false) = true := by decide +kernel
 
 /-! ## Allocation and observation refusal tests -/

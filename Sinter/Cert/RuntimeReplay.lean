@@ -8,9 +8,7 @@ set_option autoImplicit false
 namespace Sinter.Cert.Replay
 open Sinter.Ir Sinter.Backend Sinter.Backend.X64 Sinter.Backend.Arm64
 
-private def callee : SinterSlot → Option UInt16
-  | .call _ _ _ id .. | .tailCall id .. => some id
-  | _ => none
+open Opt.CodeLayout (callee deps slowCalls)
 
 private def Same (m n : SinterModule) (a b : Array Nat) (sl : SinterSlot) : Prop :=
   ∀ i, callee sl = some i → a[i.toNat]? = b[i.toNat]? ∧ isRetain m i = isRetain n i
@@ -171,11 +169,8 @@ private theorem termArm64_eq (m n : SinterModule) (a b : Array Nat) (sl : Sinter
 
 end
 
-private def deps (windows : Option (Array (List SinterSlot))) : List UInt16 :=
-  (windows.getD #[]).toList.flatMap fun xs => xs.filterMap callee
-
 private def targets (m : SinterModule) (os : Array Nat) (ids : List UInt16) :=
-  ids.map fun i => (os[i.toNat]?, isRetain m i)
+  (ids.map fun i => (os[i.toNat]?, isRetain m i), slowCalls m ids)
 
 private theorem sameOfTargets {m n : SinterModule} {a b : Array Nat}
     {windows : Option (Array (List SinterSlot))}
@@ -184,7 +179,7 @@ private theorem sameOfTargets {m n : SinterModule} {a b : Array Nat}
   rintro slices rfl xs hx sl hs i hi
   have mem : i ∈ deps (some slices) := List.mem_flatMap.mpr
     ⟨xs,by simpa using hx,List.mem_filterMap.mpr ⟨sl,hs,hi⟩⟩
-  exact Prod.mk.inj (List.map_inj_left.mp h i mem)
+  exact Prod.mk.inj (List.map_inj_left.mp (Prod.mk.inj h).1 i mem)
 
 private theorem linkedAux (heap : Bool) (fn : SinterFunc) (t : Templates)
     (windows : Option (Array (List SinterSlot)))
@@ -240,6 +235,7 @@ def targetX64 : Target X64ModWitness X64FuncWitness where
   transfer := by
     intro m n c d heap w v i j fn fw hm hn hw hv h
     have same := sameOfTargets h
+    have sameCold := (Prod.mk.inj h).2
     obtain ⟨mi,emi⟩ := Array.getElem_of_getElem? hm
     obtain ⟨nj,enj⟩ := Array.getElem_of_getElem? hn
     obtain ⟨wi,ewi⟩ := Array.getElem_of_getElem? hw
@@ -249,7 +245,7 @@ def targetX64 : Target X64ModWitness X64FuncWitness where
     generalize (if heap then 9 else 10 : Nat) = ng
     split
     · simp only [renderX64,stepX64Cached,withReplay,hm,hn,hw,hv,Option.bind_eq_bind,
-        Option.bind_some,c.fetch_eq hm,d.fetch_eq hn]
+        Option.bind_some,c.fetch_eq hm,d.fetch_eq hn,sameCold]
       cases (guard (fw.shortFlags.size == fn.blocks.size) : Option Unit) with
       | none => rfl
       | some u =>
@@ -271,6 +267,7 @@ def targetArm64 : Target Arm64ModWitness Arm64FuncWitness where
   transfer := by
     intro m n c d heap w v i j fn fw hm hn hw hv h
     have same := sameOfTargets h
+    have sameCold := (Prod.mk.inj h).2
     obtain ⟨mi,emi⟩ := Array.getElem_of_getElem? hm
     obtain ⟨nj,enj⟩ := Array.getElem_of_getElem? hn
     obtain ⟨wi,ewi⟩ := Array.getElem_of_getElem? hw
@@ -279,7 +276,7 @@ def targetArm64 : Target Arm64ModWitness Arm64FuncWitness where
       getElem!_pos w.funcs i wi,getElem!_pos v.funcs j vj,emi,enj,ewi,evj,c.fetch_eq hm,d.fetch_eq hn]
     split
     · simp only [renderArm64,stepArm64Cached,withReplay,hm,hn,hw,hv,Option.bind_eq_bind,
-        Option.bind_some,c.fetch_eq hm,d.fetch_eq hn]
+        Option.bind_some,c.fetch_eq hm,d.fetch_eq hn,sameCold]
       cases (guard (Arm64.entryValid fw.alloc (entryFormals fn)) : Option Unit) with
       | none => rfl
       | some u =>
@@ -305,7 +302,7 @@ structure CheckedRow (t : Target W F) where
   fn : SinterFunc
   fw : F
   ids : List UInt16
-  dests : List (Option Nat × Bool)
+  dests : List (Option Nat × Bool) × List UInt16
   result : Piece
   valid : ∀ (m : SinterModule) (c : ModuleReplay m) (w : W) (i : Nat),
     m.funcs[i]? = some fn → (t.funcs w)[i]? = some fw →

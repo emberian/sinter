@@ -95,9 +95,9 @@ def Pressure.spills (p : Pressure) (plan : AllocPlan) (whole : Bool) : Spills :=
   let refs := fun (xs : List VReg) => xs.countP (spilled ∘ plan.locOf)
   ⟨stack.length, stack.eraseDups.length, refs p.defs, refs p.uses⟩
 
-private def Layout.details (l : Layout) (blocks : List Nat) (p : Pressure) (whole : Bool) :=
+private def Layout.details (l : Layout) (next : Array Nat) (blocks : List Nat) (p : Pressure) (whole : Bool) :=
   let bytes := if whole then l.size else blocks.foldl (fun n b =>
-    n + ((l.blocks[b+1]?.getD (l.entry+l.size)) - l.blocks[b]!)) 0
+    n + ((l.blocks[next[b]!]?.getD (l.entry+l.size)) - l.blocks[b]!)) 0
   let s := p.spills l.plan whole
   obj [("bytes",toString bytes),("spillCount",toString s.count),("spillSlots",toString s.slots)]
 
@@ -139,18 +139,20 @@ def pressure (fn : SinterFunc) (f : TreeScan.FlowFlat) (bs : List Nat) (whole : 
   return ⟨peak,peakBlock,vectors,used,defs,uses,calls.toList⟩
 
 private def metrics (m : SinterModule) (fn : SinterFunc) (f : TreeScan.FlowFlat)
-    (x a : Layout) (bs : List Nat) (whole : Bool) : List (String × String) :=
+    (x a : Layout) (next : Array Nat) (bs : List Nat) (whole : Bool) : List (String × String) :=
   let p := pressure fn f bs whole
   let calls := p.calls.map fun c =>
     obj [("block",toString c.block),("pc",toString c.pc),
          ("target",quote (m.funcs[c.target]?.map (·.name) |>.getD "?"))]
   [("registerPressurePeak",toString p.peak),("simdV128Ops",toString p.vectors),
-   ("x86_64",x.details bs p whole),("arm64",a.details bs p whole),("calls",arr calls)]
+   ("x86_64",x.details next bs p whole),("arm64",a.details next bs p whole),("calls",arr calls)]
 
 private def native (m : SinterModule) (fn : SinterFunc) (x a : Layout)
     (origin : UInt32 → List (String × String)) := Id.run do
   let f := TreeScan.analyze fn
   let blocks := List.range fn.blocks.size
+  let next := (Opt.CodeLayout.placement fn f (TreeScan.points fn f)
+    (Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps fn.blockSlices))).next
   let mut count := 0
   let mut loops := #[]
   for ⟨h,tails,bs⟩ in naturalLoops f.toTree f.pred do
@@ -159,8 +161,8 @@ private def native (m : SinterModule) (fn : SinterFunc) (x a : Layout)
       | _ => none
     count := count + tails.length
     loops := loops.push (obj ([("header",toString h),("latches",nums tails),("blocks",nums bs),
-      ("backEdges",toString tails.length)] ++ trace.getD [] ++ metrics m fn f x a bs false))
-  return [("backEdges",toString count),("loops",arr loops.toList)] ++ metrics m fn f x a blocks true
+      ("backEdges",toString tails.length)] ++ trace.getD [] ++ metrics m fn f x a next bs false))
+  return [("backEdges",toString count),("loops",arr loops.toList)] ++ metrics m fn f x a next blocks true
 
 private def summary (d r : AnfFunDecl) (p : Path) :=
   let ss := sites p r.body

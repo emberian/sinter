@@ -606,6 +606,9 @@ structure BranchInfo where
   delayed : Option VReg := none
   -- Removed singleton trap blocks map to the last bounds failure.
   pads : Array (Option UInt16) := #[]
+  -- Logical label of the physical successor. Missing only on the
+  -- standalone templates that still use source order.
+  nextBlock : Array Nat := #[]
   deriving Inhabited
 
 def BranchInfo.atReg (b : BranchInfo) (r : VReg) :=
@@ -615,6 +618,7 @@ def BranchInfo.redirect (b : BranchInfo) (t : UInt16) : UInt16 :=
   ((b.pads[t.toNat]?).join).getD t
 
 def BranchInfo.falls (b : BranchInfo) (bi : Nat) (t : UInt16) : Bool :=
+  if let some next := b.nextBlock[bi]? then t.toNat == next else
   t.toNat == bi + 1 || (t.toNat == bi + 2 && (b.pads[bi+1]?).join.isSome)
 
 /-- Only unconditional trap blocks with no arguments, effects or observations

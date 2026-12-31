@@ -268,7 +268,8 @@ def exactFuncEq (f g : SinterFunc) : Bool :=
     decide (f.opExt.toList = g.opExt.toList) && f.name == g.name && f.numRegs == g.numRegs && f.arity == g.arity &&
     f.retTy == g.retTy && f.numOps == g.numOps &&
     byteArrayEq f.opsSlab g.opsSlab && byteArrayEq f.argsSlab g.argsSlab &&
-    decide (f.blocks.toList = g.blocks.toList) && decide (f.regTypes.toList = g.regTypes.toList)) (by
+    decide (f.blocks.toList = g.blocks.toList) && decide (f.regTypes.toList = g.regTypes.toList) &&
+    decide (f.nativeOrder.toList = g.nativeOrder.toList)) (by
     rintro rfl
     simp [byteArrayEq_refl])
 
@@ -279,15 +280,16 @@ theorem exactFuncEq_refl (f : SinterFunc) : exactFuncEq f f = true := by
 theorem exactFuncEq_eq {f g : SinterFunc} (h : exactFuncEq f g = true) : f = g := by
   unfold exactFuncEq withPtrEq at h
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hext, hn⟩, hr⟩, ha⟩, hrt⟩, ho⟩, hops⟩, hargs⟩, hb⟩, ht⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hext, hn⟩, hr⟩, ha⟩, hrt⟩, ho⟩, hops⟩, hargs⟩, hb⟩, ht⟩, order⟩ := h
+  have eo := Array.ext' order
   have eext := Array.ext' hext
   have eops := byteArrayEq_eq hops
   have eargs := byteArrayEq_eq hargs
   have eb := Array.ext' hb
   have et := Array.ext' ht
   cases f; cases g
-  simp only at eext hn hr ha hrt ho eops eargs eb et
-  subst eext hn hr ha hrt ho eops eargs eb et
+  simp only at eext hn hr ha hrt ho eops eargs eb et eo
+  subst eext hn hr ha hrt ho eops eargs eb et eo
   congr 1
   exact Subsingleton.elim _ _
 

@@ -103,7 +103,8 @@ private def validDecls (c : OpenComponent) : Bool :=
 private def sameFn (f g : SinterFunc) : Bool :=
   decide (f.name = g.name ∧ f.arity = g.arity ∧ f.numRegs = g.numRegs ∧
     f.numOps = g.numOps ∧ f.retTy = g.retTy ∧ f.opsSlab.data = g.opsSlab.data ∧ f.opExt = g.opExt ∧
-    f.argsSlab.data = g.argsSlab.data ∧ f.blocks = g.blocks ∧ f.regTypes = g.regTypes)
+    f.argsSlab.data = g.argsSlab.data ∧ f.blocks = g.blocks ∧ f.regTypes = g.regTypes ∧
+    f.nativeOrder = g.nativeOrder)
 
 private def installed (m : SinterModule) (d : ExternSig × SinterFunc) : Bool :=
   (m.funcs[d.1.slot.toNat]?).any fun f => sameFn f d.2 && hasABI d.1 f
@@ -545,7 +546,7 @@ theorem body_at {c : OpenComponent} {e : Environment} (h : Admissible c e)
       rcases g with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
       rcases f with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
       simp only at hi
-      obtain ⟨⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩,_⟩ := hi
+      obtain ⟨⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩,_⟩ := hi
       congr 1
       exact Subsingleton.elim _ _
     rw [heq]

@@ -1,10 +1,61 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RegAlloc
+import Sinter.Opt.CodeLayout
 
 /-! Shared layout for ordinary native emission and replay of external witnesses. -/
 set_option autoImplicit false
 namespace Sinter.Cert
 open Sinter.Ir Sinter.Backend
+
+/-- A delayed frame assumes that only the entry and its leaf return
+precede block 2. Otherwise a linear unwind table could describe framed
+code as unframed. Restore the regular result home and prologue together. -/
+private def placedFrame (order : Opt.CodeLayout.Plan) (info : BranchInfo) :=
+  if info.delayed.isNone || (order.ids[1]? == some 1 && order.ids[2]? == some 2)
+  then info else
+    {info with delayed := none, values := info.values.map fun
+      | .result => .ordinary
+      | v => v}
+
+/-- The same successor relation drives inversion and jump elision in
+sizing, code production and witness replay. -/
+def placedInfo (fn : SinterFunc) (order : Opt.CodeLayout.Plan) (info : BranchInfo) :=
+  if fn.blocks.size == 1 then info else {placedFrame order info with nextBlock := order.next}
+
+/-- The predicate used by both branch encoders recognizes exactly the
+physical successor, including the true arm of an inverted guard. -/
+theorem placedInfo_falls (fn : SinterFunc) (order : Opt.CodeLayout.Plan) (info : BranchInfo)
+    (size : order.size = fn.blocks.size) (i : Nat) (hi : i+1 < order.size)
+    (t : UInt16) :
+    (placedInfo fn order info).falls order.ids[i]! t = true ↔
+      order.ids[i+1]? = some t.toNat := by
+  have many : ¬fn.blocks.size = 1 := by omega
+  have lt : i+1 < order.ids.size := by rw [order.sizes.1]; exact hi
+  simp only [placedInfo,beq_iff_eq,many,↓reduceIte,BranchInfo.falls,order.adjacent i hi,
+    getElem?_pos order.ids (i+1) lt,Option.some.injEq]
+  exact eq_comm
+
+/-- The common guard orientation used by both encoders. Inverting a
+test preserves the selected destination *and* its entire parallel move
+sequence. If either arm follows, the final jump is redundant. -/
+theorem orient_guard (info : BranchInfo) (bi : Nat) (test : Bool) (t f : UInt16)
+    (tm fm : Encoding) :
+    let flip := info.falls bi t || (!tm.isEmpty && fm.isEmpty && !info.falls bi f)
+    let (a, am, b, bm) := if flip then (f,fm,t,tm) else (t,tm,f,fm)
+    (if (if flip then !test else test) then (a,am) else (b,bm)) =
+      (if test then (t,tm) else (f,fm)) ∧
+    info.falls bi b = (info.falls bi t || info.falls bi f) := by
+  cases ht : info.falls bi t <;> cases hf : info.falls bi f <;>
+    cases tm.isEmpty <;> cases fm.isEmpty <;>
+    simp only [ht,hf,Bool.not_false,Bool.not_true,Bool.true_and,Bool.false_and,
+      Bool.true_or,Bool.false_or,Bool.false_eq_true,↓reduceIte,Opt.CodeLayout.invert,
+      true_and]
+
+/-- Sort the allocation rows by physical position, retaining source PC
+order within each block. Observation maps keep their original labels. -/
+def placedObservations (plan : AllocPlan) (order : Opt.CodeLayout.Plan) :=
+  Opt.CodeLayout.stableSort plan.liveAtObs fun (_,a,_,_) (_,b,_,_) =>
+    order.position a.toNat ≤ order.position b.toNat
 
 structure ReplayedBody where
   entry : Nat
@@ -36,6 +87,12 @@ structure Templates where
   body : Nat → SinterSlot → Option Encoding
   term : Nat → Nat → SinterSlot → Option Encoding
   physical : RegLoc → PhysLoc
+  order : Opt.CodeLayout.Plan := Opt.CodeLayout.identity 0
+
+/-- Check source coverage in logical coordinates independently of the
+order in which native bytes are appended. -/
+def sourceStart (fn : SinterFunc) (bi : Nat) : Nat :=
+  if bi == 0 then 0 else fn.blocks[bi-1]!.endOp.toNat
 
 def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout)
     (windows := fn.blockSlices) :
@@ -43,15 +100,15 @@ def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout)
   guard (start.cursor == t.entry && t.entry % t.alignment == 0 &&
     t.prologue.length % t.alignment == 0 && t.offsets.size == fn.blocks.size)
   let slices ← windows
-  let (out, stop) ← (List.range fn.blocks.size).foldlM
+  let (out, stop) ← (t.order.visit fn.blocks.size).foldlM
       (init := (start.push t.prologue, 0)) fun (cur, first) bi => do
     let blk ← fn.blocks[bi]?
     let offset ← t.offsets[bi]?
-    guard (offset == cur.cursor && blk.startOp.toNat == first)
+    guard (offset == cur.cursor && blk.startOp.toNat == sourceStart fn bi)
     let slots ← slices[bi]?
     let term ← slots.getLast?
     let (body, _) ← (slots.take (slots.length - 1)).foldlM
-        (init := (cur, first)) fun (l, pc) sl => do
+        (init := (cur, blk.startOp.toNat)) fun (l, pc) sl => do
       guard (slotSupportedNative sl)
       let bytes ← t.body l.cursor sl
       guard (bytes.length % t.alignment == 0)
@@ -70,7 +127,7 @@ def layoutFunc (fn : SinterFunc) (t : Templates) (start : NativeLayout)
     guard (slotSupportedNative term)
     let endBytes ← t.term bi body.cursor term
     guard (endBytes.length % t.alignment == 0)
-    pure (body.push endBytes, blk.endOp.toNat)
+    pure (body.push endBytes, if bi+1 == fn.blocks.size then blk.endOp.toNat else first)
   guard (stop == fn.numOps.toNat)
   pure out
 
@@ -112,6 +169,7 @@ structure AddressRow where
   deriving Inhabited
 
 structure Sizing where
+  order : Opt.CodeLayout.Plan := Opt.CodeLayout.identity 0
   setup : Nat
   body : Nat → SinterSlot → Option Encoding
   term : Nat → Array Nat → Nat → SinterSlot → Option (Encoding × Bool × Bool)
@@ -128,9 +186,9 @@ def measure (m : SinterModule) (plans : Array AllocPlan)
     let t := size fn plan data
     let entry := pc
     pc := pc + t.setup
-    let mut offsets := #[]
-    let mut widths := #[]
-    for bi in List.range data.blocks.size do
+    let mut offsets := Array.emptyWithCapacity data.blocks.size
+    let mut widths := Array.replicate data.blocks.size (false,false)
+    for bi in t.order.visit data.blocks.size do
       offsets := offsets.push pc
       let slots ← data.blocks[bi]?
       for k in List.range (slots.size - 1) do
@@ -138,9 +196,10 @@ def measure (m : SinterModule) (plans : Array AllocPlan)
         pc := pc + bytes.length
       let (bytes,a,b) ← t.term bi offsets pc (← slots.back?)
       pc := pc + bytes.length
-      widths := widths.push (a,b)
+      widths := widths.set! bi (a,b)
     guard (pc ≤ limit)
-    rows := rows.push ⟨entry,offsets,widths⟩
+    let labels := if t.order.size == offsets.size then t.order.labels offsets else offsets
+    rows := rows.push ⟨entry,labels,widths⟩
   return rows
 
 end Sinter.Cert

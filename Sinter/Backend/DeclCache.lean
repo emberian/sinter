@@ -34,7 +34,7 @@ private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 -- Partition both lookup routes and exact signatures by template revision.
 -- Identical scalar SSA can now select a packed instruction window.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi12" else "sinter-4.37.1-abi11"
+  if arm then "sinter-4.37.1-abi14" else "sinter-4.37.1-abi13"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -123,6 +123,8 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
   b := b.put abi
   b := word b f.regTypes.size
   for t in f.regTypes do b := b.push8 t.code
+  b := word b f.nativeOrder.size
+  for label in f.nativeOrder do b := word b label
   b := word b f.blocks.size
   for t in f.blocks do
     b := ((((b.pushU32LE t.startOp).pushU32LE t.endOp).pushU16LE t.paramsOff).push8 t.paramsCnt).pushU16LE t.tokParam

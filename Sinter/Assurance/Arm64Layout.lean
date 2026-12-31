@@ -79,7 +79,7 @@ def Function (s : ArmState) (fn : SinterFunc) (t : Templates) (windows : Option 
     (pc stop : Nat) :=
   pc = t.entry ∧ ArmBytesAt s pc t.prologue.view ∧
     ∃ slices, windows = some slices ∧ Chain (Block s t slices)
-      (pc+t.prologue.length) (List.range fn.blocks.size) stop
+      (pc+t.prologue.length) (t.order.visit fn.blocks.size) stop
 
 private theorem function (s : ArmState) {fn : SinterFunc} {t : Templates} {l out : NativeLayout}
     {windows : Option (Array (List SinterSlot))}
@@ -93,7 +93,7 @@ private theorem function (s : ArmState) {fn : SinterFunc} {t : Templates} {l out
   simp only [Bool.and_eq_true,beq_iff_eq] at h0
   obtain ⟨v0,pro⟩ := push s h t.prologue h0.1.2
   suffices Valid mid ∧ (Loaded s mid → Loaded s (l.push t.prologue) ∧
-      Chain (Block s t slices) (l.push t.prologue).cursor (List.range fn.blocks.size) mid.cursor) by
+      Chain (Block s t slices) (l.push t.prologue).cursor (t.order.visit fn.blocks.size) mid.cursor) by
     refine ⟨this.1,fun img => ?_⟩
     obtain ⟨body,chain⟩ := this.2 img
     obtain ⟨earlier,bs⟩ := pro body
@@ -134,9 +134,12 @@ private theorem function (s : ArmState) {fn : SinterFunc} {t : Templates} {l out
   obtain ⟨earlier,chain⟩ := bodyOk.2 pre
   exact ⟨earlier,off.trans (congrArg some eq),slots,term,_,e,sl,ht,chain,em,termBytes,rfl⟩
 
-def info (fn : SinterFunc) :=
-  if fn.blocks.size == 1 then ({} : BranchInfo)
-  else branchInfoWith fn false ((replayData fn).slices.getD #[])
+def info (m : SinterModule) (fn : SinterFunc) :=
+  let data := replayData fn
+  let order := Opt.CodeLayout.placement fn data.flow data.points
+    (Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps data.slices))
+  placedInfo fn order (if fn.blocks.size == 1 then ({} : BranchInfo)
+    else branchInfoWith fn false (data.slices.getD #[]))
 
 def Image (s : ArmState) (m : SinterModule) (w : Arm64.Arm64ModWitness) (pc fi stop : Nat) :=
   ∃ fn fw t, m.funcs[fi]? = some fn ∧ w.funcs[fi]? = some fw ∧
@@ -146,9 +149,9 @@ def Image (s : ArmState) (m : SinterModule) (w : Arm64.Arm64ModWitness) (pc fi s
     let setup := Arm64.frameSetup fn fw.alloc false data.table data.calls
     let live := indexCallLive fn.numRegs.toNat data.points.calls
     t.prologue = setup ++ Arm64.incoming fn fw.alloc false data.table data.calls ∧
-    t.body = Arm64.bodyWithFrame false (some m) live fn fw.alloc (offsetsArm64 false m w) (info fn) setup ∧
+    t.body = Arm64.bodyWithFrame false (some m) live fn fw.alloc (offsetsArm64 false m w) (info m fn) setup ∧
     t.term = fun bi pos sl => Arm64.emitTermSlot? fn fw.alloc (offsetsArm64 false m w) fw.blkOffs
-      pos sl bi (info fn) false (Arm64.emitFrameTeardown fn fw.alloc false data.table data.calls)
+      pos sl bi (info m fn) false (Arm64.emitFrameTeardown fn fw.alloc false data.table data.calls)
       none data.table data.calls
 
 /-- Extract the actual prologues and every optimized slot and terminator
@@ -193,7 +196,7 @@ theorem term {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64ModWitness}
     ∃ start pc e, fw.blkOffs[bi]? = some start ∧
       (let data := replayData fn
        Arm64.emitTermSlot? fn fw.alloc (offsetsArm64 false m w) fw.blkOffs pc sl bi
-         (info fn) false (Arm64.emitFrameTeardown fn fw.alloc false data.table data.calls)
+         (info m fn) false (Arm64.emitFrameTeardown fn fw.alloc false data.table data.calls)
          none data.table data.calls = some e) ∧ ArmBytesAt s pc e.view := by
   obtain ⟨_,_,f,a,t,hf,ha,⟨_,_,ss,hss,chain⟩,_,labels,_,_,_,endCode⟩ :=
     (of_emission em size s program).atMember
@@ -205,7 +208,7 @@ theorem term {m : SinterModule} {code : ByteArray} {w : Arm64.Arm64ModWitness}
   change fn.blockSlices = some ss at hss
   have := Option.some.inj (hss.symm.trans blocks)
   subst ss
-  obtain ⟨start,_,pos,xs,op,pc,e,hxs,hop,_,emit,bs,_⟩ := chain.atMember (List.mem_range.mpr lt)
+  obtain ⟨start,_,pos,xs,op,pc,e,hxs,hop,_,emit,bs,_⟩ := chain.atMember (t.order.visits lt)
   have := Option.some.inj (hxs.symm.trans slotList)
   subst xs
   have := Option.some.inj (hop.symm.trans last)
