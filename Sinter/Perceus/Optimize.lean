@@ -114,21 +114,25 @@ private def selectStatic (s : Env) (v : Sym) (d : Option AnfExp) : List AnfAlt �
       else selectStatic s v d rest
     | _, _ => selectStatic s v d rest
 
-def splitArgs (literals : Bool) : Nat → Nat → List Sym → List Sym × List Sym
+/-- A loop index can change while constants inside a captured environment
+    stay fixed. Decide separately which of these to put in a worker key. -/
+private def splitAtDepth (literals fields : Bool) : Nat → Nat → List Sym → List Sym × List Sym
   | 0, n, xs => ((List.range xs.length).map (fun i => .ref (n+i)), xs)
   | k+1, n, xs =>
     let (rev, args) := xs.foldl (init := (([] : List Sym), ([] : List Sym))) fun (ps, vs) x =>
       let i := n + vs.length
       match x with
       | .box t fs =>
-        let (p, v) := splitArgs literals k i fs
+        let (p, v) := splitAtDepth fields fields k i fs
         (.box t p :: ps, vs ++ v)
       | .pap f ar cs =>
-        let (p, v) := splitArgs literals k i cs
+        let (p, v) := splitAtDepth fields fields k i cs
         (.pap f ar p :: ps, vs ++ v)
       | .lit z => if literals && z < 2^62 then (x :: ps, vs) else (.ref i :: ps, vs ++ [x])
       | _ => (.ref i :: ps, vs ++ [x])
     (rev.reverse, args)
+
+def splitArgs (literals : Bool) := splitAtDepth literals literals
 
 mutual
 def inScope (n : Nat) : Sym → Bool
@@ -532,6 +536,19 @@ def mark (out : FieldLayout) (src : SourceLayout) (x y : Nat) : FieldLayout :=
 def Cursor.add (t : Cursor) (l : SourceLayout) (x : Nat) : Cursor :=
   ⟨t.next::t.slots,t.next+1,t.labels,mark t.layout l x t.next,t.frame,t.pinned⟩
 
+/-- Erasure uses a word OR with zero to move a raw word into a tagged
+    slot before generic application. Keep that fact for the direct call
+    check. An arbitrary scanned argument could instead be a heap box. -/
+private def Cursor.addResult (t : Cursor) (l : SourceLayout) (x : Nat) (r : AnfRhs) : Cursor :=
+  let u := t.add l x
+  let layout := match r with
+    | .prim .bitOr (.var y) (.scalar 0) =>
+      if l.wide.contains y && l.rep x == .scannedPtr 0 && !l.wide.contains x then
+        t.layout.bind t.next .tagged63
+      else u.layout
+    | _ => u.layout
+  {u with layout}
+
 def Cursor.many (t : Cursor) (l : SourceLayout) : Vars → Cursor
   | [] => t
   | x::xs => (t.add l x).many l xs
@@ -671,6 +688,15 @@ structure Edge (c : Config) (t : Cursor) (f : Nat) (xs : List Sym) where
     Raw constructor payloads stay opaque in 'known'. -/
 private def workerArgs (tail : Bool) (depth : Nat) (layout : FieldLayout) (xs : List Sym) :
     List Sym × List Sym := Id.run do
+  -- A short constructor spine can fit entirely in registers once its
+  -- literal fields disappear. Look through a captured spine too. Leave
+  -- mixed single products to the physical field ordering below.
+  if depth > 0 && xs.any (fun x => match x with
+      | .box _ fs | .pap _ _ fs => fs.any (fun y => y matches .box ..)
+      | _ => false) then
+    let (ps,vs) := splitArgs true (4 * depth) 0 xs
+    if vs.length ≤ 5 && !vs.any (fun a => a matches .box .. | .pap ..) then
+      return (ps,vs)
   -- Retain as many layers as fit the five user argument registers. A
   -- growing tail edge beyond these registers would require a real call.
   let (ps,vs) := ((List.range depth).reverse.findSome? fun k =>
@@ -706,8 +732,8 @@ private def workerArgs (tail : Bool) (depth : Nat) (layout : FieldLayout) (xs : 
 /-- A closure and its continuation often capture the same environment.
 Share identical dynamic words between them. The substitution equation at
 the call site checks that every repeated occurrence is reconstructed. -/
-private def openArgs (literals : Bool) (depth : Nat) (xs : List Sym) :=
-  let (ps,vs) := splitArgs literals depth 0 xs
+private def openArgs (literals fields : Bool) (depth : Nat) (xs : List Sym) :=
+  let (ps,vs) := splitAtDepth literals fields depth 0 xs
   if vs.length ≤ 1 || !(ps.any (fun x => x matches .pap .. | .box ..)) then (ps,vs) else
   let words := vs.eraseDups
   if words.length == vs.length then (ps,vs) else
@@ -730,8 +756,14 @@ private def captureArgs (xs : List Sym) : List Sym × List Sym :=
     Keep counters dynamic on higher-order edges too, or each index consumes
     another worker until the loop falls back to the generic ABI. -/
 private def callbackArgs (c : Config) (f : Nat) (xs : List Sym) :=
-  let literals := c.recursive != some f && !xs.any (fun x => x matches .pap ..)
-  let (ps,vs) := openArgs literals c.depth xs
+  let callback := xs.any (fun x => x matches .pap ..)
+  -- A fully static spine includes its nullary terminator. Stop
+  -- unfolding as soon as a leaf is dynamic or exceeds the depth.
+  let literals := !callback && (c.recursive != some f ||
+    (!xs.any (fun x => x matches .ref ..) &&
+     (xs.any (fun x => x matches .box ..) || c.ds[f]?.any (fun d => d.body matches .cases ..)) &&
+     (splitArgs true c.depth 0 xs).2.isEmpty))
+  let (ps,vs) := openArgs literals (literals || callback) c.depth xs
   if xs.length > 5 && xs.any (fun x => x matches .pap _ _ [_]) &&
       !c.choose ⟨f,ps,vs.length⟩ then captureArgs xs
   else (ps,vs)
@@ -742,6 +774,14 @@ example :
     let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
     let key := fun i => callbackArgs c 1 [.pap 2 2 [.ref 0],.lit i]
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 0,.lit 8] := by decide +kernel
+
+-- The captured discriminator must survive even when it initially
+-- equals the changing index. Only the environment word is shared.
+example :
+    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.lit i,.ref 3]
+    (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.ref 1,.ref 0] ∧
+    (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
 
 -- A six-argument loop with two equal actuals cannot shrink to five
 -- arguments and then tail-call its generic entry. Keep the slots distinct.
@@ -987,18 +1027,30 @@ private def saturate (ds : Table) : Nat → ∀ (f ar : Nat) (cs vs : List Sym),
     else none
 
 /-- The generic PAP dispatcher boxes full-width arguments and unboxes
-its result. A typed direct call may bypass those conversions only when
-the scalar layouts agree. -/
+    its result. -/
 private def wideWord (l : FieldLayout) : Sym → Bool
   | .ref x => l.wide.contains x
   | .lit z => z ≥ 0x8000000000000000
   | _ => false
 
+/-- For a known immediate, direct argument lowering and the scalar
+    branch of the generic word decoder perform the same shift. Preserve
+    the boxed path for unknown inputs and the full-width result check. -/
+private def narrowArg (l : FieldLayout) (rep : SlotRep) (a : Sym) : Bool :=
+  match rep with
+  | .rawWord bits => bits ≤ 32 && match a with
+    | .ref x => l.scalarParams.contains x
+    | .lit z => z < 0x8000000000000000
+    | _ => false
+  | _ => false
+
 private def sameABI (ds : Table) (l : FieldLayout) (dstWide : Bool) (f : Nat)
     (xs : List Sym) : Bool :=
   ds[f]?.any fun d =>
-    d.layout.wideResult == dstWide && d.params.length == xs.length &&
-      (d.params.zip xs).all fun ((x,_),a) => d.layout.wide.contains x == wideWord l a
+    let layout := d.layout
+    layout.wideResult == dstWide && d.params.length == xs.length &&
+      (d.params.zip xs).all fun ((x,_),a) =>
+        layout.wide.contains x == wideWord l a || narrowArg l (layout.rep x) a
 
 def action (c : Config) (t : Cursor) (s : Env) (dst : Nat) (r : AnfRhs) : Option (Action c t s r) :=
   match r with
@@ -1055,7 +1107,7 @@ theorem liveStable (h : Stable ρ n s) (le : n ≤ m) (v : PureVal) :
   rw [ht m (by omega),h _ he,h τ (fun i hi => (ht i (by omega)).trans (he i hi))]
 
 def emitAction {rep : SlotRep} (x : Nat) (a : Action c t s r)
-    (child : Trace c ((t.bump a.next).add c.layout x) ((x,.ref a.next)::s) e) :
+    (child : Trace c ((t.bump a.next).addResult c.layout x r) ((x,.ref a.next)::s) e) :
     Trace c t s (.letVal x r e rep) :=
   ⟨fun idx => a.emit idx (child.out idx),child.state,a.keys ++ child.keys,
     Nat.le_trans a.le (Nat.le_trans (Nat.le_succ _) child.le),by
@@ -1520,7 +1572,7 @@ def drive (c : Config) (fuseCases : Bool) (tries : Nat) : Nat → Visit c
         else none
       | none =>
         let a ← action c t s x r
-        return emitAction x a (← go ((t.bump a.next).add c.layout x) ((x,.ref a.next)::s) e)
+        return emitAction x a (← go ((t.bump a.next).addResult c.layout x r) ((x,.ref a.next)::s) e)
     | .tailCall f args => do
       match ha : atoms s args with
       | none => none
@@ -1908,6 +1960,53 @@ structure Bundle (m : AnfModule) where
   sound : ∀ args v, (∃ i, evalPureModule i m args = some v) ↔
     (∃ j, evalPureModule j out args = some v)
 
+mutual
+private def returnsBox : AnfExp → Bool
+  | .letVal x (.ctorBox ..) (.ret (.var y)) _ => x == y
+  | .letVal _ _ b _ => returnsBox b
+  | .jp _ _ a b | .ifScalar _ a b => returnsBox a || returnsBox b
+  | .cases _ as d => returnsBoxes as || (match d with | none => false | some b => returnsBox b)
+  | _ => false
+private def returnsBoxes : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => returnsBox b || returnsBoxes as
+end
+
+/-- Expose a returned constructor to an immediate case split. The
+    consumer may recurse on one of its fields. Look up the scrutinee's
+    actual argument, since a different parameter can carry the result. -/
+private def producerConsumer (ds : Array AnfFunDecl) : AnfExp → Option (Nat × Nat)
+  | .letVal x (.directCall f _) b _ =>
+    (do
+      let .letVal _ (.directCall g args) .. := b | none
+      let p ← ds[f]?
+      let c ← ds[g]?
+      let .cases y .. := c.body | none
+      guard (args[(c.params.map Prod.fst).idxOf y]? == some (.var x))
+      guard (returnsBox p.body && f != g)
+      return (f,g)) <|> producerConsumer ds b
+  | .letVal _ _ e _ => producerConsumer ds e
+  | _ => none
+
+/-- Copy both sides together, then allow one more layer for a nested
+    product. Each copy uses the normal body and growth bounds. Worker
+    indices and export signatures are unchanged. -/
+private def fuseProducts {m : AnfModule} (l : Limits) (b : Bundle m) : Bundle m :=
+  if l.inlineDepth == 0 then b else
+  let ds := b.out.funcs.toArray
+  let plan := b.out.funcs.zipIdx.filterMap fun (d,i) => do
+    let (f,g) ← producerConsumer ds d.body
+    guard (i != f && i != g)
+    return (i, ({cost := fun _ j => if j == f || j == g then 36 else 0, hot := false} : Inline.Plan))
+  if plan.isEmpty then b else
+  let plan := if l.inlineDepth > 1 then plan ++ plan else plan
+  let out : AnfModule := ⟨Inline.sweep b.out.funcs plan,b.out.entryFunc⟩
+  let l := {l with fuseCases := true}
+  ⟨simplify out l,b.keys,fun args v => (b.sound args v).trans
+    (Iff.trans (b := ∃ i, evalPureModule i out args = some v)
+      (by exact Inline.sweep_sound plan b.out.funcs b.out.entryFunc args v)
+      (simplify_sound out l args v))⟩
+
 def buildWith (m : AnfModule) (roots : List Nat) (l : Limits) (resolve : Resolve l) :
     Option (Bundle m × List (DirectRow l)) := do
   match hd : m.funcs[m.entryFunc]? with
@@ -1921,7 +2020,8 @@ def buildWith (m : AnfModule) (roots : List Nat) (l : Limits) (resolve : Resolve
     let (r,rows) ← collectWith m.funcs l resolve (m.funcs.length ≤ l.maxWorkers)
       l.maxWorkers todo [] (by simp [ready])
     have hw := r.covers root (.inl (by simp [todo]))
-    return (⟨⟨table r.items,position r.items root⟩,r.items.map Item.key,entry_sound r.closed _ _ hd hw⟩,rows)
+    let b : Bundle m := ⟨⟨table r.items,position r.items root⟩,r.items.map Item.key,entry_sound r.closed _ _ hd hw⟩
+    return (fuseProducts l b,rows)
 
 def build (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) :=
   (buildWith m roots l (traceDirect l)).map Prod.fst
@@ -2182,18 +2282,6 @@ private def wrapper : AnfExp → Bool
   | .ret _ => true
   | _ => false
 
-mutual
-private def returnsBox : AnfExp → Bool
-  | .letVal x (.ctorBox ..) (.ret (.var y)) _ => x == y
-  | .letVal _ _ b _ => returnsBox b
-  | .jp _ _ a b | .ifScalar _ a b => returnsBox a || returnsBox b
-  | .cases _ as d => returnsBoxes as || (match d with | none => false | some b => returnsBox b)
-  | _ => false
-private def returnsBoxes : List AnfAlt → Bool
-  | [] => false
-  | .mk _ _ _ b :: as => returnsBox b || returnsBoxes as
-end
-
 /- For several large factories in a single caller the aggregate
 growth guard may reject the whole sweep. Fuse one immediately applied
 result at a time so each small expansion can stand on its own. -/
@@ -2261,25 +2349,54 @@ private def callbackLimit := 12
 private def callbackKey (w : Key) : Bool :=
   w.arity ≤ 5 || w.pattern.any (fun x => x matches .pap ..)
 
-/-- Inlining can turn a call returning a closure into a new direct
-edge, or expose the product carried on the next iteration. Use the
-remaining suffix budget for these original targets. Do not respecialize
-generated workers or register the same pattern twice. -/
+/-- Inlining can expose a method inside a dictionary or a product on
+    the next iteration. Spend the remaining budget on original targets.
+    Revisit a generated case worker only when its input is now entirely
+    static, including the final nullary constructor of a spine. -/
 private def closeAdapters {m : AnfModule} (b : Bundle m) (l : Limits) : Bundle m :=
   let rounds := 2 * l.inlineDepth
   let out := reduceAdapters true b.out l rounds
   have ok := fun xs v => (b.sound xs v).trans (reduceAdapters_sound true l xs v rounds b.out)
   let available := l.maxWorkers - (b.keys.length - m.funcs.length)
-  let pick := fun (w : Key) => w.fn < m.funcs.length && callbackKey w && !b.keys.contains w &&
-    (w.pattern.any (fun x => x matches .pap ..) ||
-      (w.pattern.any (fun x => x matches .box ..) &&
-       out.funcs[w.fn]?.any fun d => (Inline.edges d.body).contains w.fn))
+  let pick := fun (w : Key) =>
+    if w.fn ≥ m.funcs.length then
+      w.arity == 0 && out.funcs[w.fn]?.any fun d => match d.body with
+        | .cases x .. => match w.pattern[(d.params.map Prod.fst).idxOf x]? with
+          | some (.box ..) | some (.lit _) => true
+          | _ => false
+        | _ => false
+    else callbackKey w && !b.keys.contains w &&
+      (w.pattern.any (fun x => match x with
+        | .pap .. => true
+        | .box _ fs => fs.any (fun a => a matches .pap ..)
+        | _ => false) ||
+        (w.pattern.any (fun x => x matches .box ..) &&
+         out.funcs[w.fn]?.any fun d => (Inline.edges d.body).contains w.fn))
   if available == 0 || rounds == 0 then ⟨out,b.keys,ok⟩ else
   match Hybrid.build? out {l with maxWorkers := available} pick callbackLimit with
   | none => ⟨out,b.keys,ok⟩
   | some next =>
-    ⟨next.out,b.keys ++ next.keys.drop out.funcs.length,
-      fun xs v => (ok xs v).trans (next.sound xs v)⟩
+    let added := next.keys.drop out.funcs.length
+    let steps := if added.any (·.fn ≥ m.funcs.length) then min 2 l.inlineDepth else 0
+    -- For a short recursive constructor copy, expose one more cell
+    -- before reducing the new adapters. A second expansion keeps too
+    -- many fields live across the recursive call.
+    let copies := if steps == 0 then [] else next.out.funcs.zipIdx.filterMap fun (d,i) => do
+      let .cases .. := d.body | none
+      guard (Inline.size d.body ≤ 9 && returnsBox d.body && Inline.edges d.body == [i])
+      return (i, ({cost := fun _ j => if j == i then 18 else 0, hot := true} : Inline.Plan))
+    let exposed : AnfModule := ⟨Inline.sweep next.out.funcs copies,next.out.entryFunc⟩
+    -- Keep the public worker table indexed by the original declarations.
+    let source := fun (w : Key) =>
+      if w.fn < m.funcs.length then w else
+      match b.keys[w.fn]? with
+      | some parent => ⟨parent.fn,parent.pattern.map (Sym.subst w.pattern),w.arity⟩
+      | none => w
+    ⟨reduceAdapters true exposed l steps,b.keys ++ added.map source,
+      fun xs v => (ok xs v).trans ((next.sound xs v).trans
+        (Iff.trans (b := ∃ i, evalPureModule i exposed xs = some v)
+          (by exact Inline.sweep_sound copies next.out.funcs next.out.entryFunc xs v)
+          (reduceAdapters_sound true l xs v steps exposed)))⟩
 
 def openBundle (m : AnfModule) (l : Limits) : Bundle m :=
   let plan := if l.inlineDepth == 0 then [] else exposePlan m.funcs
@@ -2426,6 +2543,27 @@ local instance (x : Option PureVal) (z : UInt64) : Decidable (x = some (.scalar 
     cases v with
     | scalar y => exact decidable_of_iff (y = z) (by simp)
     | _ => exact isFalse (by simp)
+
+/-- A curried step consumes a narrow word via a polymorphic caller.
+    An unknown scanned argument still needs the generic decoder. -/
+private def byteStep (tag : Bool) : AnfModule :=
+  let call := AnfExp.letVal 2 (.mkPap 1 1 [])
+    (.letVal 3 (.applyN (.var 2) [.scalar 2,.var (if tag then 1 else 0)]) (.ret (.var 3)))
+  ⟨[{name := "step", params := [(0,.owned)]
+     signature := if tag then .words [0] else {}
+     body := if tag then .letVal 1 (.prim .bitOr (.var 0) (.scalar 0)) call else call},
+    {name := "partial", params := [(0,.owned)]
+     body := .letVal 1 (.mkPap 2 2 [.var 0]) (.ret (.var 1))},
+    {name := "add", params := [(0,.owned),(1,.owned)]
+     signature := {slots := [(1,.rawWord 8,false)]}
+     body := .letVal 2 (.prim .add (.var 0) (.var 1)) (.ret (.var 2))}],0⟩
+
+set_option maxRecDepth 8192 in
+example :
+    let out := simplify (byteStep true)
+    countExp out.funcs[0]!.body {} = ⟨0,0,0,1⟩ ∧
+    (count (simplify (byteStep false))).apply = 1 ∧
+    evalPureModule 32 out [.scalar 40] = some (.scalar 42) := by decide +kernel
 
 example : evalPureModule 32 dictBench [.scalar 15] = some (.scalar 42) := by decide +kernel
 
