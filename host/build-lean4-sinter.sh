@@ -75,16 +75,40 @@ for item in "$stock"/bin/*; do
         *) ln -s "$item" "$root/bin/" ;;
     esac
 done
-# Replace just the executable facet in a private copy of the release archive.
+# Build the inline Lean ABI helpers once. Plugin builds only link the used sections.
+"$stock/bin/leanc" -O3 -DNDEBUG -ffunction-sections -fvisibility=hidden -fPIC \
+    -c host/sinter_plugin.c -o "$root/providers/sinter_plugin.o"
+# Replace the module and executable facets in a private copy of the release archive.
 # Rebuild the shared library as well, since LakeMain loads it at startup.
 lib="$root/lib/lean"
 obj="$root/obj"
-"$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/Executable.c" "$hooks/src/lake/Lake/Build/Executable.lean"
+for facet in Executable Module; do
+    "$stock/bin/lean" -R "$hooks/src/lake" -c "$obj/$facet.c" "$hooks/src/lake/Lake/Build/$facet.lean"
+    "$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/$facet.c" -o "$obj/$facet.c.o.export"
+done
 "$stock/bin/lean" -R "$src/src/lake" -c "$obj/LakeMain.c" "$src/src/lake/LakeMain.lean"
-"$stock/bin/leanc" -O3 -DNDEBUG -DLEAN_EXPORTING -c "$obj/Executable.c" -o "$obj/Executable.c.o.export"
 "$stock/bin/leanc" -O3 -DNDEBUG -c "$obj/LakeMain.c" -o "$obj/LakeMain.o"
 cp "$stock/lib/lean/libLake.a" "$lib/"
-"$stock/bin/llvm-ar" rs "$lib/libLake.a" "$obj/Executable.c.o.export"
+# Multiple Lake namespaces can have a Module.c.o.export. Select by initializer.
+(
+    cd "$obj"
+    ar="$stock/bin/llvm-ar"
+    archive="$lib/libLake.a"
+    for facet in Executable Module; do
+        member=$facet.c.o.export
+        mkdir "$facet"
+        count=$("$ar" t "$archive" | grep -Fxc "$member")
+        for ((i=1; i<=count; ++i)); do
+            (cd "$facet"; "$ar" xN "$i" "$archive" "$member")
+            if nm --defined-only "$facet/$member" | grep -E " T initialize_Lake_Build_${facet}$" >/dev/null; then
+                "$ar" dN "$i" "$archive" "$member"
+                break
+            fi
+        done
+        ((i <= count)) || exit 1
+    done
+    "$ar" qs "$archive" Executable.c.o.export Module.c.o.export
+)
 shared=(-lInit_shared -lleanshared_3 -lleanshared_2 -lleanshared_1 -lleanshared)
 "$stock/bin/leanc" -shared -o "$lib/libLake_shared.so" \
     -Wl,--whole-archive "$lib/libLake.a" -Wl,--no-whole-archive "$stock/lib/lean/libLeanExport.a" \
