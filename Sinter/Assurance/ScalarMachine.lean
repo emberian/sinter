@@ -17,9 +17,13 @@ structure Cursor where
 def Cursor.write (c : Cursor) (r : VReg) (x : UInt64) : Cursor :=
   ⟨c.block,c.pc+1,wrReg c.regs r x⟩
 
+def Cursor.stateAt (c : Cursor) (id : UInt16) (vs : Arenas) (fs : List CallFrame)
+    (hi : Array UInt64) (log : List ObserveSnap) : ExecState :=
+  ⟨id,c.block,c.pc,c.regs,hi,fs,vs,log⟩
+
 def Cursor.state (c : Cursor) (m : SinterModule) (vs : Arenas)
     (hi : Array UInt64) (log : List ObserveSnap) : ExecState :=
-  ⟨m.entryFunc,c.block,c.pc,c.regs,hi,[],vs,log⟩
+  c.stateAt m.entryFunc vs [] hi log
 
 def Slot (f : SinterFunc) (c : Cursor) (i : SinterSlot) :=
   f.indexedReader c.pc.toNat = some i
@@ -82,15 +86,15 @@ theorem Update.bound (u : Update f c i d) (h : c.block.toNat < f.blocks.size) :
   | _ => exact h
 
 set_option maxHeartbeats 1500000 in
-theorem Update.step (row : m.funcs[m.entryFunc.toNat]? = some f)
+theorem Update.stepAt {id : UInt16} (row : m.funcs[id.toNat]? = some f)
     (block : c.block.toNat < f.blocks.size) (atOp : Slot f c i) (u : Update f c i d)
-    (hi log) : ∃ hi' log', stepState m (c.state m vs hi log) =
-      some (.next (d.state m vs hi' log')) := by
+    (fs hi log) : ∃ hi' log', stepState m (c.stateAt id vs fs hi log) =
+      some (.next (d.stateAt id vs fs hi' log')) := by
   obtain ⟨bound,row⟩ := Array.getElem?_eq_some_iff.mp row
   subst f
   unfold Slot at atOp
   rw [← indexedStep_eq]
-  unfold Cursor.state indexedStep stepWith
+  unfold Cursor.stateAt indexedStep stepWith
   dsimp only
   simp only [bound,block,atOp,↓reduceDIte]
   cases u with
@@ -110,6 +114,12 @@ theorem Update.step (row : m.funcs[m.entryFunc.toNat]? = some f)
       obtain ⟨lt,rfl⟩ := Array.getElem?_eq_some_iff.mp dest
       simp [h,lt,actuals,params]
 
+theorem Update.step (row : m.funcs[m.entryFunc.toNat]? = some f)
+    (block : c.block.toNat < f.blocks.size) (atOp : Slot f c i) (u : Update f c i d)
+    (hi log) : ∃ hi' log', stepState m (c.state m vs hi log) =
+      some (.next (d.state m vs hi' log')) :=
+  u.stepAt row block atOp [] hi log
+
 theorem Reaches.prepend (row : m.funcs[m.entryFunc.toNat]? = some f)
     (block : c.block.toNat < f.blocks.size) (atOp : Slot f c i) (u : Update f c i d)
     (frame : Preserved vs vs) (tail : Reaches m vs d x) : Reaches m vs c x := by
@@ -127,7 +137,7 @@ theorem Reaches.ret {ty r tok} (row : m.funcs[m.entryFunc.toNat]? = some f)
   subst f
   unfold Slot at atOp
   rw [← indexedStep_eq]
-  unfold Cursor.state indexedStep stepWith
+  unfold Cursor.state Cursor.stateAt indexedStep stepWith
   dsimp only
   simp only [bound,block,atOp,↓reduceDIte,word]
 
