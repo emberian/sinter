@@ -14,7 +14,7 @@ variable {h g : RcHeap} {ρ : Injection} {w t : World} {v u : ArenaView}
   {p q : UInt64} {b c : LogicalRelation.Block} {a n : Nat} {pl : ObjPayload}
 
 def hdr (b : LogicalRelation.Block) (n : Nat) :=
-  packSplitObjHdr n.toUInt32 b.tag b.scan.length.toUInt8 b.raw.length.toUInt8
+  packSplitObjHdr n.toUInt32 b.tag b.scan.length.toUInt8 b.headerRaw
 
 theorem header_read (ok : HeapOK w) (atP : w.At p b) :
     rd w.heap p = hdr b (w.rc p b) := by
@@ -27,8 +27,8 @@ theorem header_add (b : LogicalRelation.Block) (room : n+1 < 2^32) :
     hdr b n + 1 = hdr b (n+1) := by
   have form (k : Nat) (hk : k < 2^32) :
       (hdr b k).toNat = k + b.tag.toNat * 2^32 +
-        (packCounts b.scan.length.toUInt8 b.raw.length.toUInt8).toNat * 2^48 := by
-    let layout := packCounts b.scan.length.toUInt8 b.raw.length.toUInt8
+        (packCounts b.scan.length.toUInt8 b.headerRaw).toNat * 2^48 := by
+    let layout := packCounts b.scan.length.toUInt8 b.headerRaw
     have lim := layout.toNat_lt
     have tag := b.tag.toNat_lt
     change (packObjHdr k.toUInt32 b.tag layout).toNat = k + _ + layout.toNat * _

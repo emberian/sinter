@@ -75,6 +75,8 @@ structure Block where
   raw : List UInt64
   slot : Option Nat := none
   rank : Nat := 0
+  /-- Width in words of a row in a dynamic raw array. -/
+  stride : UInt8 := 0
 
 def Block.fields (b : Block) := b.scan ++ b.raw
 def Block.bytes (b : Block) := 8 * (1 + b.fields.length)
@@ -94,8 +96,14 @@ def World.incoming (W : World) (p : UInt64) :=
 def World.rc (W : World) (p : UInt64) (b : Block) : Nat :=
   if b.slot.isSome then 0 else W.owners p + W.incoming p
 
+/-- Only a raw array with no static fields uses its high count byte for a stride. -/
+def Block.headerRaw (b : Block) :=
+  if b.raw.isEmpty && b.scan.isEmpty then
+    if b.stride == 0 then 0 else if b.tag == rawArrayObjTag then b.stride else 0
+  else b.raw.length.toUInt8
+
 def Block.words (b : Block) (rc : Nat) :=
-  packSplitObjHdr rc.toUInt32 b.tag b.scan.length.toUInt8 b.raw.length.toUInt8 :: b.fields
+  packSplitObjHdr rc.toUInt32 b.tag b.scan.length.toUInt8 b.headerRaw :: b.fields
 
 /-- Byte and word views of the same little-endian record. The byte clause
 also covers unaligned foreign reads and the header, including its count. -/
@@ -773,7 +781,7 @@ theorem unbox_bits {kind : Wide} (ok : HeapOK W)
   obtain ⟨y, b, eq, atW, _, scan, raw⟩ := (h W (future_refl W)).1
   cases eq
   have img := ok.image w b atW
-  simp only [Block.words, Block.fields, scan, raw, List.nil_append] at img
+  simp only [Block.words, Block.fields, Block.headerRaw, scan, raw, List.nil_append] at img
   have hdr := (img 0 _ rfl).1
   simp only [Nat.mul_zero, Nat.add_zero] at hdr
   rw [hdr]

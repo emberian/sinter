@@ -455,6 +455,14 @@ def Buffer (w : World) (p : UInt64) (b : LogicalRelation.Block) (len stride : Na
     len ≤ cap ∧ stop ≤ w.heap.byteLen.toNat ∧
     ∀ q c, w.At q c → p < q → stop ≤ q.toNat
 
+/-- Raw rows have no per-row pointer or header. Length and capacity count rows,
+while the high byte counts words per row. Every initialized word is untagged. -/
+def RawBuffer (w : World) (p : UInt64) (b : LogicalRelation.Block)
+    (k : Nat) (rows : List AbiWords) :=
+  b.tag = rawArrayObjTag ∧ b.stride = k.toUInt8 ∧ 1 ≤ k ∧ k ≤ 8 ∧
+  (∀ row ∈ rows, row.length = k) ∧ Buffer w p b rows.length (k*8) ∧
+  Stored w.heap (p+24) rows.flatten
+
 def PayloadWith (w : World) (p : UInt64) (encode : List RcVal → AbiWords → Prop)
     (b : LogicalRelation.Block) : ObjPayload → Prop
   | .ctor t fs => b.tag = t ∧
@@ -470,7 +478,8 @@ def PayloadWith (w : World) (p : UInt64) (encode : List RcVal → AbiWords → P
         ∃ words, encode vs words ∧ Stored w.heap (p+24) words) ∨
       (b.tag = byteArrayTag ∧ Buffer w p b vs.length 1 ∧
         ∀ i v, vs[i]? = some v → ∃ x : UInt8, v = .scalar x.toUInt64 ∧
-          w.heap.bytes[p.toNat+24+i]? = some x)
+          w.heap.bytes[p.toNat+24+i]? = some x) ∨
+      (vs = [] ∧ ∃ k, RawBuffer w p b k [])
 
 abbrev Payload (w : World) (p : UInt64) (ρ : HeapInjection.Injection) :=
   PayloadWith w p (EncodedList w ρ)

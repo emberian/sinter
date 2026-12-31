@@ -85,7 +85,7 @@ def stride : Data → Nat
   | .bytes _ => 1
   | _ => 8
 
-def block (d : Data) : LogicalRelation.Block := ⟨d.tag,[],[],none,0⟩
+def block (d : Data) : LogicalRelation.Block := {tag := d.tag, scan := [], raw := []}
 
 def span (d : Data) (cap : Nat) := 24 + cap*d.stride
 
@@ -191,7 +191,7 @@ theorem payload_init (good : d.valid w σ) (size : d.len ≤ cap) (sh : Shape w.
     rw [ite_eq_left good]
     exact ⟨ws,rfl,buf,by rw [atHeap]; exact word_data size rfl rfl (fun _ _ => rfl) room bound⟩
   | bytes xs =>
-    refine .inr ⟨rfl,by rw [List.length_map]; exact buf,?_⟩
+    refine .inr (.inl ⟨rfl,by rw [List.length_map]; exact buf,?_⟩)
     intro i x hx
     rw [List.getElem?_map] at hx
     obtain ⟨y,hy,rfl⟩ := Option.map_eq_some_iff.mp hx

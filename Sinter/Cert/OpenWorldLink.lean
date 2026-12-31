@@ -403,7 +403,7 @@ theorem dispatch_sound (C : Language) :
 /-! ## A nonempty physical heap and an end-to-end client observation -/
 
 def bits : UInt64 := 0x800000000000002a
-def box (slot : Option Nat) : Block := ⟨0, [], [bits], slot, 0⟩
+def box (slot : Option Nat) : Block := {tag := 0, scan := [], raw := [bits], slot}
 
 def view (slot : Option Nat) : ArenaView :=
   ⟨0x100000,255,256,ByteArray.mk (Array.replicate 128 0 ++
@@ -771,7 +771,8 @@ def papLang : Language :=
 
 def papTy := Ty.arrow .word64 .word64
 def papVal := PureVal.pap 0 1 []
-def papBlock : Block := ⟨closureObjTag,[packPapMeta 0 1 0],[],some 0,0⟩
+def papBlock : Block :=
+  {tag := closureObjTag, scan := [packPapMeta 0 1 0], raw := [], slot := some 0}
 
 private theorem pap_tick (x : UInt64) (vs : Array ArenaView) :
     papLang.machine.tick ⟨0,0,0,#[128,x,0],#[],[],vs,[]⟩ = some (.returned x vs []) := by

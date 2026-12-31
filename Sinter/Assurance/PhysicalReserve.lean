@@ -169,7 +169,7 @@ theorem Header.physical (im : Physical h ρ w)
   refine slot.physical im width edges head.frame img (fr.insert _) ?_
   cases k with
   | array => exact .inl ⟨rfl,buf,[],trivial,fun i y e => by simp at e⟩
-  | bytes => exact .inr ⟨rfl,buf,fun i y e => by simp at e⟩
+  | bytes => exact .inr (.inl ⟨rfl,buf,fun i y e => by simp at e⟩)
   | nat =>
     refine ⟨rfl,?_⟩
     rw [ite_eq_left (Or.inl rfl)]

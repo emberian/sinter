@@ -167,7 +167,8 @@ def stop (w : World) (p : UInt64) (stride : Nat) :=
 
 def Dynamic (b : LogicalRelation.Block) (stride : Nat) :=
   (stride = 8 ∧ (b.tag = arrayObjTag ∨ b.tag = bigNatObjTag ∨ b.tag = bigNegObjTag)) ∨
-  (stride = 1 ∧ b.tag = byteArrayTag)
+  (stride = 1 ∧ b.tag = byteArrayTag) ∨
+  (∃ k : Nat, stride = k*8 ∧ b.tag = rawArrayObjTag ∧ b.stride = k.toUInt8 ∧ 1 ≤ k ∧ k ≤ 8)
 
 def Covers (w : World) (p : UInt64) (b : LogicalRelation.Block) (hi : Nat) :=
   hi = p.toNat + b.bytes ∨
@@ -222,19 +223,39 @@ theorem BodyFrame.buffer {n s} (f : BodyFrame w t p b) (d : Dynamic b s)
     f.shape.len]
   exact ⟨buf.1,buf.2.1,buf.2.2.1,buf.2.2.2.1,f.room _ cov⟩
 
-theorem BodyFrame.words {n xs} (ok : HeapOK w) (f : BodyFrame w t p b)
-    (d : Dynamic b 8) (buf : Buffer w p b n 8) (len : List.length xs = n)
+theorem BodyFrame.wordsWithin {n s xs} (ok : HeapOK w) (f : BodyFrame w t p b)
+    (d : Dynamic b s) (buf : Buffer w p b n s) (len : 8*List.length xs ≤ n*s)
     (st : Stored w.heap (p+24) xs) : Stored t.heap (p+24) xs := by
   have fit := buf.2.2.2.1
-  have le := buf.2.2.1
+  have le := Nat.mul_le_mul_right s buf.2.2.1
   have cap := capacity ok
   have lt := w.heap.byteLen.toNat_lt
   have add : (p+24).toNat = p.toNat+24 := by
     rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by change p.toNat + 24 < 2^64; omega)
-  apply (f.data (stop w p 8) (.inr ⟨n,8,d,buf,rfl⟩)).stored f.shape _ _ _ st
+  apply (f.data (stop w p s) (.inr ⟨n,s,d,buf,rfl⟩)).stored f.shape _ _ _ st
   · rw [add]; omega
-  · rw [add,len]; unfold stop; omega
+  · rw [add]; unfold stop; omega
   · unfold stop; omega
+
+theorem BodyFrame.words {n xs} (ok : HeapOK w) (f : BodyFrame w t p b)
+    (d : Dynamic b 8) (buf : Buffer w p b n 8) (len : List.length xs = n)
+    (st : Stored w.heap (p+24) xs) : Stored t.heap (p+24) xs :=
+  f.wordsWithin ok d buf (by omega) st
+
+theorem row_length {rows : List AbiWords} {k : Nat} (width : ∀ row ∈ rows, row.length = k) :
+    rows.flatten.length = rows.length*k := by
+  induction rows with
+  | nil => simp
+  | cons row rows ih =>
+    rw [List.flatten_cons,List.length_append,width _ (List.mem_cons_self ..),
+      ih (fun y hy => width y (List.mem_cons_of_mem _ hy)),List.length_cons,Nat.succ_mul,Nat.add_comm]
+
+theorem BodyFrame.raw {k rows} (ok : HeapOK w) (f : BodyFrame w t p b)
+    (raw : RawBuffer w p b k rows) : RawBuffer t p b k rows := by
+  obtain ⟨tag,stride,lo,hi,width,buf,st⟩ := raw
+  have d : Dynamic b (k*8) := .inr (.inr ⟨k,rfl,tag,stride,lo,hi⟩)
+  refine ⟨tag,stride,lo,hi,width,f.buffer d buf,f.wordsWithin ok d buf ?_ st⟩
+  rw [row_length width,Nat.mul_comm 8,Nat.mul_assoc]; exact Nat.le_refl _
 
 theorem encoded_length {xs ys} (enc : EncodedList w ρ xs ys) : ys.length = xs.length := by
   induction xs generalizing ys with
@@ -262,12 +283,12 @@ theorem BodyFrame.payload {pl} (ok : HeapOK w) (f : BodyFrame w t p b)
     obtain ⟨a,g,k,l,ws,e,enc⟩ := old
     exact ⟨a,g,k,l,ws,e,encoded_frame f.boxes ptr enc⟩
   | array vs =>
-    rcases old with ⟨tag,buf,ws,enc,st⟩ | ⟨tag,buf,bytes⟩
+    rcases old with ⟨tag,buf,ws,enc,st⟩ | ⟨tag,buf,bytes⟩ | ⟨empty,k,raw⟩
     · have d : Dynamic b 8 := .inl ⟨rfl,.inl tag⟩
       exact .inl ⟨tag,f.buffer d buf,ws,encoded_frame f.boxes ptr enc,
         f.words ok d buf (encoded_length enc) st⟩
-    · have d : Dynamic b 1 := .inr ⟨rfl,tag⟩
-      refine .inr ⟨tag,f.buffer d buf,?_⟩
+    · have d : Dynamic b 1 := .inr (.inl ⟨rfl,tag⟩)
+      refine .inr (.inl ⟨tag,f.buffer d buf,?_⟩)
       intro i v hv
       obtain ⟨x,rfl,byte⟩ := bytes i v hv
       have := (List.getElem?_eq_some_iff.mp hv).choose
@@ -277,6 +298,7 @@ theorem BodyFrame.payload {pl} (ok : HeapOK w) (f : BodyFrame w t p b)
       have keep := f.data (stop w p 1) (.inr ⟨_,_,d,buf,rfl⟩)
       exact ⟨x,rfl,(keep.byte f.shape (by omega) (by unfold stop; omega)
         (by unfold stop; omega)).trans byte⟩
+    · exact .inr (.inr ⟨empty,k,f.raw ok raw⟩)
 
 end HeapSim
 end Sinter.Assurance

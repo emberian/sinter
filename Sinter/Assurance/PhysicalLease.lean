@@ -46,7 +46,7 @@ theorem Slot.stored (slot : Slot w p n) (ok : HeapOK w) (sh : Shape w.heap v)
   exact fun _ _ hx => HeapInjection.storeWords_read bound hx
 
 def layout (b : LogicalRelation.Block) :=
-  (packCounts b.scan.length.toUInt8 b.raw.length.toUInt8).toUInt64
+  (packCounts b.scan.length.toUInt8 b.headerRaw).toUInt64
 
 theorem installed_eq (b : LogicalRelation.Block) :
     installed b.tag.toUInt64 (layout b) = hdr b 1 := by
