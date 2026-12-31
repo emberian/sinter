@@ -158,6 +158,8 @@ abbrev ByteReader := ByteArray → Nat → UInt8
 structure OleanRegion where
   bin : ByteArray
   hdr : OleanV4Header
+  /-- Reader for a single file, including the packed kernel specification.
+      Companion regions use the concatenated bytes directly. -/
   reader : ByteReader := directByte
   /-- For module-system inputs, the address windows of all three files
       paired with their starting offsets in the concatenated buffer. -/
@@ -228,8 +230,12 @@ private theorem packed_byte (bs : List UInt8) (i : Nat) (h : i < bs.length) :
 private def packedRead : ByteReader := fun b off =>
   if off < b.size then (pack b.data.toList / 256 ^ off).toUInt8 else 0
 
-@[inline] def rdU8Safe (r : OleanRegion) (off : Nat) (_h : off < r.bin.size) : UInt8 :=
-  r.reader r.bin off
+@[inline] def rdU8Safe (r : OleanRegion) (off : Nat) (h : off < r.bin.size) : UInt8 :=
+  if r.parts.isEmpty then r.reader r.bin off else r.bin[off]
+
+theorem rdU8Safe_direct (r : OleanRegion) (off : Nat) (h : off < r.bin.size)
+    (reader : r.reader = directByte) : r.rdU8Safe off h = r.reader r.bin off := by
+  simp [rdU8Safe,reader,directByte,h]
 
 private theorem rdU8Safe_eq : directByte = packedRead := by
   funext b off
@@ -1510,23 +1516,53 @@ private structure Slot where
   ordinal : Nat
   ptr : UInt64
 
+-- Keep file-local tables for the resident library. During one demand walk,
+-- route each exact name to the modules that mention it, newest first.
+private structure Imported where
+  isEmpty : Bool := true
+  slots : Std.HashMap KName (List Slot) := {}
+  edges : Std.HashMap KName (List KName) := {}
+
 private structure ConeIndex where
   slots : Table (List Slot) := .small []
   edges : Table (List KName) := .small []
   budget : Nat := 0
-  imported : List (Nat × Table (List Slot) × Table (List KName)) := []
+  imported : Imported := {}
+
+-- Small association lists can contain shadowed rows. Take just the first
+-- binding, exactly as Table.lookup does.
+@[specialize] private def Table.foldVisible {α β} (t : Table α) (init : β)
+    (step : β → KName → α → β) : β := Id.run do
+  let mut out := init
+  match t with
+  | .small rows =>
+    let mut seen := []
+    for (n,v) in rows do
+      if seen.contains n then continue
+      seen := n :: seen
+      out := step out n v
+  | .large m =>
+    for n in m.ids.names, v in m.values do out := step out n v
+  return out
+
+private def Imported.add (acc : Imported) (file : Nat) (part : ConeIndex) : Imported :=
+  let slots := part.slots.foldVisible acc.slots fun m n rows =>
+    m.insert n (rows.map (fun s => {s with file}) ++ m.getD n [])
+  let edges := part.edges.foldVisible acc.edges fun m n deps =>
+    m.insert n (deps ++ m.getD n [])
+  ⟨false,slots,edges⟩
 
 private def ConeIndex.contains (idx : ConeIndex) (n : KName) : Bool :=
   idx.slots.contains n || idx.edges.contains n ||
-    idx.imported.any fun (_,slots,edges) => slots.contains n || edges.contains n
+    (!idx.imported.isEmpty && (idx.imported.slots.contains n || idx.imported.edges.contains n))
 
 private def ConeIndex.findSlots (idx : ConeIndex) (n : KName) : List Slot :=
-  idx.imported.foldr (init := (idx.slots.lookup n).getD []) fun (file,slots,_) acc =>
-    ((slots.lookup n).getD []).map (fun slot => { slot with file }) ++ acc
+  let localRows := (idx.slots.lookup n).getD []
+  if idx.imported.isEmpty then localRows else idx.imported.slots.getD n [] ++ localRows
 
 private def ConeIndex.findEdges (idx : ConeIndex) (n : KName) : List KName :=
-  idx.imported.foldr (init := (idx.edges.lookup n).getD []) fun (_,_,edges) acc =>
-    (edges.lookup n).getD [] ++ acc
+  let localRows := (idx.edges.lookup n).getD []
+  if idx.imported.isEmpty then localRows else idx.imported.edges.getD n [] ++ localRows
 
 private structure ConeFile where
   region : OleanRegion
@@ -2203,18 +2239,26 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   let mut q : Demand := { pending := roots, walk := {fastPanic := opts.fastPanic} }
   let count := paths.size + sources.size
   let mut boundary : Option (Boundary × Nat) := none
+  -- Once a private suffix has been routed, all matching manifest paths
+  -- have been loaded. Keep duplicate requests within the same round so
+  -- they retain their original precedence over other routes.
+  let mut routed : Std.HashMap String Unit := {}
   let mut deferred := false
   for round in [:count+1] do
+    let prior := routed
     for n in q.pending do
       let owner := match n with | .str p "_unsafe_rec" => p | _ => n
       let key := routeHash owner
       for i in routes.getD key [] ++ (lib.map (·.index.lookup key)).getD [] do
         if !loaded.contains i then load := i :: load
       if let some suffix := privateModule? owner then
+        if prior.contains suffix then continue
+        routed := routed.insert suffix ()
+        let tailPath := "/" ++ suffix
         for i in [:count] do
           if loaded.contains i then continue
           let path := if i < paths.size then paths[i]! else (sources[i-paths.size]?).map (·.path) |>.getD ""
-          if path == suffix || path.endsWith ("/" ++ suffix) then load := i :: load
+          if path == suffix || path.endsWith tailPath then load := i :: load
     if load.isEmpty then break
     for i in load do
       if loaded.contains i then continue
@@ -2237,7 +2281,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
             unless explicit do lib.loaded.modify (·.set! i (some (f,part)))
             pure (f,part)
         idx := { idx with budget := idx.budget + part.budget
-                          imported := (files.size,part.slots,part.edges) :: idx.imported }
+                          imported := idx.imported.add files.size part }
         files := files.push { f with order := i }
       else
         let some src := sources[i-paths.size]? | throw (IO.userError "missing module")
@@ -2253,11 +2297,11 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     -- on disk. A failed route or a hash collision must eventually fall
     -- back to ordinary demand, including for missing builtin signatures.
     let mayLoad := fun n =>
-      if idx.slots.contains n || idx.imported.any (fun (_,slots,_) => slots.contains n) then true
+      if idx.slots.contains n || idx.imported.slots.contains n then true
       else
         let key := routeHash n
         (routes.getD key [] ++ (lib.map (·.index.lookup key)).getD []).any (fun i => !loaded.contains i) ||
-        (privateModule? n).any (fun suffix => (List.range count).any fun i =>
+        (privateModule? n).any (fun suffix => !routed.contains suffix && (List.range count).any fun i =>
           if loaded.contains i then false else
           let path := if i < paths.size then paths[i]! else (sources[i-paths.size]?).map (·.path) |>.getD ""
           path == suffix || path.endsWith ("/" ++ suffix))
@@ -2307,7 +2351,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
       -- project expression or declaring a hit on unresolved arguments.
       let project := (files.extract 0 sources.size).map fun f =>
         {f with selected := [], dependencies := []}
-      let localIdx := {idx with imported := []}
+      let localIdx := {idx with imported := {}}
       let ready := enqueue localIdx {walk := {headers := masks}} roots
       let mayLoad := fun n => localIdx.slots.contains n ||
         !(lib.index.lookup (routeHash n)).isEmpty || (privateModule? n).isSome
