@@ -298,8 +298,7 @@ def ScalarFp.opcode : ScalarFp → FpSimdOp
   | .fma32 => .f32FmaRaw
   | .fma64 => .f64FmaRaw
 
-/-- Runtime calls consume owned arguments. The scalar interpreters can
-    also evaluate numeric calls whose inputs and result fit their domain. -/
+/-- Runtime calls consume owned arguments, including boxed natural numbers. -/
 inductive RuntimeOp where
   | promoteShared | sendLinear | recvLinear | perform
   | atomicLoadU64 | atomicStoreU64 | atomicCasU64 | atomicFetchAddU64 | atomicFetchOrU64 | atomicFenceSeqCst
@@ -572,20 +571,33 @@ def PureVal.limbs? : List PureVal → Option Runtime.BigNat.Limbs
   | .scalar w :: xs => (limbs? xs).map (w :: ·)
   | _ => none
 
-def PureVal.nat? : PureVal → Option Nat
-  | .scalar w => some w.toNat
+def PureVal.payload? : PureVal → Option NatPayload
+  | .scalar w => some (.small w)
   | .ctor tag xs =>
-    if tag == bigNatObjTag then (limbs? xs).map Runtime.BigNat.toNat else none
+    if tag == bigNatObjTag then (limbs? xs).map NatPayload.boxed else none
   | _ => none
 
-theorem PureVal.nat_roundtrip (n : Nat) : (nat n).nat? = some n := by
+def PureVal.nat? (v : PureVal) : Option Nat := v.payload?.map NatPayload.decode
+
+theorem PureVal.payload_roundtrip (p : NatPayload) : (ofPayload p).payload? = some p := by
   have h (ds : Runtime.BigNat.Limbs) : limbs? (ds.map PureVal.scalar) = some ds := by
     induction ds <;> simp_all [limbs?]
-  unfold nat
-  generalize he : NatPayload.encode n = a
-  have e := NatPayload.roundtrip n
-  rw [he] at e
-  cases a <;> simp [ofPayload,nat?,h,← e,NatPayload.decode]
+  cases p <;> simp [ofPayload,payload?,h]
+
+theorem PureVal.nat_roundtrip (n : Nat) : (nat n).nat? = some n := by
+  simp [nat?,nat,payload_roundtrip,NatPayload.roundtrip]
+
+/-- Use the same representation boundary as Nat literals. Compute before
+    encoding so the carry out of a machine word is preserved. Other
+    primitives retain their scalar domains and arity checks. -/
+def NumOp.evalPayload (op : NumOp) (xs : List NatPayload) : Option NatPayload := do
+  match op, xs with
+  | .add, [a,b] => return .encode (a.decode + b.decode)
+  | .sub, [a,b] => return .encode (a.decode - b.decode)
+  | .mul, [a,b] => return .encode (a.decode * b.decode)
+  | _, _ =>
+    let ws ← xs.mapM fun | .small w => some w | _ => none
+    return .small (← op.evalSmall ws)
 
 def RuntimeOp.evalExact (op : NatArith) (x y : PureVal) : Option PureVal := do
   return .nat (Runtime.BigNat.toNat (op.limbs (← x.nat?) (← y.nat?)))
@@ -638,8 +650,8 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
   | .natEq, [x,y] => evalNatEq x y
   | .natLow, [x] => return .scalar (← x.nat?).toUInt64
   | .numeric num, xs =>
-    let words ← xs.mapM fun | .scalar x => some x | _ => none
-    return .scalar (← num.evalSmall words)
+    let inputs ← xs.mapM PureVal.payload?
+    return .ofPayload (← num.evalPayload inputs)
   | .scalarFp fp, xs =>
     let ws ← xs.mapM fun | .scalar x => some x | _ => none
     return .scalar (← fp.eval ws)
@@ -648,6 +660,11 @@ def RuntimeOp.evalPure (op : RuntimeOp) (args : Option (List PureVal)) : Option 
   | .arrayPop, [.array xs] => some (.array xs.dropLast)
   | .flat k op, xs => if 1 ≤ k ∧ k ≤ 8 then FlatOp.eval k op xs else none
   | _, _ => none
+
+theorem RuntimeOp.numeric_arithmetic (op : NatArith) (a b : Nat) :
+    (numeric op.numOp).evalPure (some [.nat a,.nat b]) = some (.nat (op.compute a b)) := by
+  cases op <;> simp [evalPure,PureVal.nat,PureVal.payload_roundtrip,NatArith.numOp,
+    NumOp.evalPayload,NatPayload.roundtrip,NatArith.compute]
 
 /-- Lexical join-point closure in the pure evaluator. -/
 structure PureJp where
@@ -939,6 +956,25 @@ def allocFresh (h : RcHeap) (payload : ObjPayload) : HeapAddr × RcHeap :=
   (addr, { h with
     cells := h.cells.push (.live 1 payload)
     freshAllocs := h.freshAllocs + 1 })
+
+def limbs? : List RcVal → Option Runtime.BigNat.Limbs
+  | [] => some []
+  | .scalar w :: xs => (limbs? xs).map (w :: ·)
+  | _ => none
+
+def payload? (h : RcHeap) : RcVal → Option NatPayload
+  | .scalar w => some (.small w)
+  | .ptr a =>
+    match h.getCell a with
+    | .live _ (.ctor tag xs) =>
+      if tag == bigNatObjTag then (limbs? xs).map NatPayload.boxed else none
+    | _ => none
+
+def storePayload (h : RcHeap) : NatPayload → RcVal × RcHeap
+  | .small w => (.scalar w,h)
+  | .boxed ds =>
+    let (a,g) := h.allocFresh (.ctor bigNatObjTag (ds.map RcVal.scalar))
+    (.ptr a,g)
 
 /-- Increment RC (`dup`): scalar is a no-op; pointer must be `live rc` with `rc ≥ 1`. -/
 def dupVal (h : RcHeap) : RcVal → Except RcFault RcHeap
@@ -1267,11 +1303,8 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
       let (a,g) := h.allocFresh (.array (bs.map fun b => .scalar b.toUInt64))
       .ok (.ptr a,g,env)
     | .runtimeCall (.natLiteral n) [] =>
-      match NatPayload.encode n with
-      | .small x => .ok (.scalar x,h,env)
-      | .boxed ds =>
-        let (a,g) := h.allocFresh (.ctor bigNatObjTag (ds.map RcVal.scalar))
-        .ok (.ptr a,g,env)
+      let (v,g) := h.storePayload (.encode n)
+      .ok (v,g,env)
     | .runtimeCall (.ref op) args => do
       let (vs,rest) ← env.consumeAtoms args
       let (out,after) ← h.evalRef fuel' op vs
@@ -1290,9 +1323,12 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
     | .runtimeCall kind args => do
       let .numeric op := kind | .error .typeMismatch
       let (vs,env') ← env.consumeAtoms args
-      let some xs := vs.mapM (fun | .scalar x => some x | _ => none) | .error .typeMismatch
-      let some r := op.evalSmall xs | .error .typeMismatch
-      .ok (.scalar r, h, env')
+      let some xs := vs.mapM h.payload? | .error .typeMismatch
+      let some r := op.evalPayload xs | .error .typeMismatch
+      -- Read both operands before releasing either one. They may alias.
+      let after ← h.dropVals fuel' vs
+      let (v,g) := after.storePayload r
+      .ok (v,g,env')
     | .atom a => do
       let (v, env') ← env.consumeAtom a
       .ok (v, h, env')

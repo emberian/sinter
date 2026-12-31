@@ -3178,85 +3178,82 @@ private theorem scalarFields {α : Type} (xs : List α) (word : α → UInt64) (
   | cons x xs ih =>
     exact ⟨.cons (.scalar _) ih.1,by rw [List.map_cons,refsCons,ih.2,cZero]; rfl⟩
 
-private def pureWord : PureVal → Option UInt64
-  | .scalar x => some x
-  | _ => none
-
-private def rcWord : RcVal → Option UInt64
-  | .scalar x => some x
-  | _ => none
-
-private theorem scalarInputs {words : List UInt64} (rel : ValRelList h vs ps)
-    (ok : ps.mapM pureWord = some words) : vs.mapM rcWord = some words ∧ refs vs = 0 := by
-  induction ps generalizing vs words with
-  | nil => cases rel; exact ⟨ok,rfl⟩
+private theorem numericLimbs (rel : ValRelList h vs ps) :
+    RcHeap.limbs? vs = PureVal.limbs? ps := by
+  induction ps generalizing vs with
+  | nil => cases rel; rfl
   | cons p ps ih =>
     cases rel with
     | cons hv ht =>
-      cases hv <;> simp only [List.mapM_cons,pureWord,Option.bind_eq_bind,Option.bind_some,
-        Option.bind_none] at ok <;> try contradiction
-      cases eq : ps.mapM pureWord with
-      | none => rw [eq] at ok; contradiction
-      | some ws =>
-        obtain ⟨mapped,empty⟩ := ih ht eq
-        rw [eq] at ok
-        cases ok
-        exact ⟨by simp [List.mapM_cons,rcWord,mapped],by rw [refsCons,empty,cZero]; rfl⟩
+      cases hv <;> simp [RcHeap.limbs?,PureVal.limbs?,ih ht]
+
+private theorem numericInput (rel : ValRel h v pv) : h.payload? v = pv.payload? := by
+  cases rel with
+  | scalar => rfl
+  | ctor _ live fs => simp [RcHeap.payload?,PureVal.payload?,live,numericLimbs fs]
+  | array _ live _ | pap _ live _ => simp [RcHeap.payload?,PureVal.payload?,live]
+
+private theorem numericInputs (rel : ValRelList h vs ps) :
+    vs.mapM h.payload? = ps.mapM PureVal.payload? := by
+  induction ps generalizing vs with
+  | nil => cases rel; rfl
+  | cons p ps ih =>
+    cases rel with
+    | cons hv ht => rw [List.mapM_cons,List.mapM_cons,numericInput hv,ih ht]
+
+/-- Literals and numeric results use the same fresh, unscanned magnitude. -/
+private theorem storePayloadSound (b : Balanced h R T) (p : NatPayload) :
+    ∃ v g, h.storePayload p = (v,g) ∧ ValRel g v (.ofPayload p) ∧
+      Balanced g (ref v + R) T ∧ Keeps h g := by
+  cases p with
+  | small w =>
+    refine ⟨.scalar w,h,rfl,.scalar w,?_,fun _ _ hr => hr⟩
+    change Balanced _ (0 + _) _
+    rwa [zCount]
+  | boxed ds =>
+    let pl := ObjPayload.ctor bigNatObjTag (ds.map RcVal.scalar)
+    have fields := scalarFields ds id (h.allocFresh pl).2
+    have noRefs : refs pl.childVals = 0 := fields.2
+    obtain ⟨bg,kg⟩ := allocate (pl := pl) (R := R) (T := T) (h := h) (by rwa [noRefs,zCount])
+    exact ⟨_,_,rfl,.ctor (by decide) (getCell_allocFresh_self h pl) fields.1,bg,kg⟩
 
 private theorem numericSound {op : NumOp} {as : List AnfAtom} (m : Match h R pe s c e)
-    (b : Bank h R T e) (hc : c.takeAll as = some d)
+    (b : Bank h R T e) (lo : c.loans = []) (hc : c.takeAll as = some d)
     (ev : evalPureRhs (n+1) D pe (.runtimeCall (.numeric op) as) = some pv) :
     RhsResult E (.runtimeCall (.numeric op) as) h e pe s c d R T pv := by
   obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll hc
   simp only [evalPureRhs,hps] at ev
-  change (do let ws ← ps.mapM pureWord; return PureVal.scalar (← op.evalSmall ws)) = some pv at ev
+  change (do let xs ← ps.mapM PureVal.payload?
+             return PureVal.ofPayload (← op.evalPayload xs)) = some pv at ev
   simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ev
-  obtain ⟨ws,ok,v,answer,rfl⟩ := ev
-  obtain ⟨mapped,empty⟩ := scalarInputs hrel ok
+  obtain ⟨xs,ok,out,answer,rfl⟩ := ev
+  have mapped := (numericInputs hrel).trans ok
   unfold Bank at b
-  rw [w,empty,zCount,← q] at b
-  refine ⟨.scalar v,h,z,⟨1,?_⟩,.scalar v,?_,.refl,mz,l⟩
-  · rintro (_|k) hk
-    · omega
-    change (do
-      let (vs,rest) ← e.consumeAtoms as
-      let some xs := vs.mapM rcWord | .error .typeMismatch
-      let some r := op.evalSmall xs | .error .typeMismatch
-      .ok (RcVal.scalar r,h,rest) : Except RcFault _) = _
-    simp [tc,Bind.bind,Except.bind,mapped,answer]
-  · change Balanced _ (0 + _) _; rwa [zCount]
+  rw [w,assocC,← q] at b
+  obtain ⟨j,drops,bj,fj⟩ := dropList b hrel (fun p _ => dropSound p)
+  obtain ⟨v,g,store,rel,bg,kg⟩ := storePayloadSound bj out
+  refine ⟨v,g,z,drops.step ?_,rel,bg,fun _ _ hr pin => kg _ _ (fj.right _ _ hr pin),
+    (mz.move fj (l.loans.trans lo)).keep kg,l⟩
+  intro k hk
+  simp [evalRcRhs,tc,Bind.bind,Except.bind,mapped,answer,hk,store]
 
 private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R pe s c e)
-    (b : Bank h R T e) (hc : checkRhs D c (.runtimeCall op as) = some d)
+    (b : Bank h R T e) (lo : c.loans = []) (hc : checkRhs D c (.runtimeCall op as) = some d)
     (ev : evalPureRhs (n+1) D pe (.runtimeCall op as) = some pv) :
     RhsResult E (.runtimeCall op as) h e pe s c d R T pv := by
   unfold Bank at b
   cases op
-  case numeric => exact numericSound m b hc ev
+  case numeric => exact numericSound m b lo hc ev
   all_goals cases as <;> simp only [checkRhs] at hc <;> try contradiction
   · rename_i x
     cases hc
     change some (PureVal.nat x) = some pv at ev
     cases ev
-    unfold PureVal.nat
-    cases enc : NatPayload.encode x with
-    | small w =>
-      refine ⟨_,h,e,⟨1,?_⟩,.scalar w,?_,.refl,m,.refl⟩
-      · rintro (_|k) hk
-        · omega
-        simp [evalRcRhs,enc]
-      · change Balanced _ (0 + _) _; rwa [zCount]
-    | boxed ds =>
-      let pl := ObjPayload.ctor bigNatObjTag (ds.map RcVal.scalar)
-      have fields := scalarFields ds id (h.allocFresh pl).2
-      have noRefs : refs pl.childVals = 0 := fields.2
-      obtain ⟨bg,kg⟩ := allocate (pl := pl) (R := owns e + R) (T := tickets e.reuses + T)
-        (h := h) (by rwa [noRefs,zCount])
-      refine ⟨_,_,e,⟨1,?_⟩,.ctor (by decide) (getCell_allocFresh_self h pl)
-        fields.1,bg,fun _ _ hr _ => kg _ _ hr,m.keep kg,.refl⟩
-      rintro (_|k) hk
-      · omega
-      simp [evalRcRhs,enc,pl,RcHeap.allocFresh]
+    obtain ⟨v,g,store,rel,bg,kg⟩ := storePayloadSound b (.encode x)
+    refine ⟨v,g,e,⟨1,?_⟩,rel,bg,fun _ _ hr _ => kg _ _ hr,m.keep kg,.refl⟩
+    rintro (_|k) hk
+    · omega
+    simp [evalRcRhs,store]
   · rename_i bs
     cases hc
     change some (PureVal.array (bs.map fun x => .scalar x.toUInt64)) = some pv at ev
@@ -3305,7 +3302,7 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
       · omega
       simp [evalRcRhs,ta,tb,Bind.bind,Except.bind]
     · change Balanced _ (0 + _) _; rwa [zCount]
-  | runtimeCall op as => exact runtimeSound m b hc ev
+  | runtimeCall op as => exact runtimeSound m b lo hc ev
   | mkArray as =>
     obtain ⟨z,vs,ps,tc,mz,w,q,l,hps,hrel,_⟩ := m.takeAll (as := as) hc
     simp only [eraseRhs,evalPureRhs,hps,Option.map_some,Option.some.injEq] at ev; subst pv

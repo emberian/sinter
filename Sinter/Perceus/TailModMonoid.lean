@@ -47,10 +47,13 @@ def Plan.seed (c : Plan) : UInt64 := if c.natAdd then 0 else c.unit
 def Plan.apply (c : Plan) (a b : AnfAtom) : AnfRhs :=
   if c.natAdd then .runtimeCall (.numeric .add) [a,b] else .prim c.op a b
 
-def Plan.calc (c : Plan) (a b : UInt64) : Option UInt64 :=
-  if c.natAdd then
-    if a.toNat + b.toNat < 2^62 then some (a.toNat + b.toNat).toUInt64 else none
-  else some (evalAnfPrim c.op a b)
+def word? : PureVal → Option UInt64
+  | .scalar w => some w
+  | _ => none
+
+def Plan.calc (c : Plan) (a b : PureVal) : Option PureVal := do
+  if c.natAdd then return .nat ((← a.nat?) + (← b.nat?))
+  else return .scalar (evalAnfPrim c.op (← word? a) (← word? b))
 
 def Plan.temp (c : Plan) := c.acc + 1
 
@@ -205,18 +208,14 @@ theorem bind {fw : Bool} {x y : Option PureVal} (h : Dir fw x y)
     | none => simp [Dir]
     | some v => rw [show y = some v from h v rfl]; exact k v
 
-def act (c : Plan) (a : UInt64) : PureVal → Option PureVal
-  | .scalar b => (c.calc a b).map PureVal.scalar
-  | _ => none
+def post (c : Plan) (acc : Option PureVal) (x : Option PureVal) :=
+  match acc with | none => x | some a => x.bind (c.calc a)
 
-def post (c : Plan) (acc : Option UInt64) (x : Option PureVal) :=
-  match acc with | none => x | some a => x.bind (act c a)
-
-def Fits (c : Plan) (acc : Option UInt64) (ρ σ : PureEnv) :=
+def Fits (c : Plan) (acc : Option PureVal) (ρ σ : PureEnv) :=
   (∀ x, x < c.acc → ρ.lookup? x = σ.lookup? x) ∧
-  (∀ a, acc = some a → σ.lookup? c.acc = some (.scalar a))
+  (∀ a, acc = some a → σ.lookup? c.acc = some a)
 
-variable {c : Plan} {acc : Option UInt64} {ρ σ : PureEnv} {ds os : Table} {fw : Bool}
+variable {c : Plan} {acc : Option PureVal} {ρ σ : PureEnv} {ds os : Table} {fw : Bool}
 
 theorem lookup_bind (ρ : PureEnv) (x y : Nat) (v : PureVal) :
     (ρ.bind x v).lookup? y = if x = y then some v else ρ.lookup? y := by
@@ -257,7 +256,7 @@ theorem Fits.temp (h : Fits c acc ρ σ) (v : PureVal) : Fits c acc ρ (σ.bind 
   · intro a ha; rw [lookup_bind,ite_eq_right (by unfold Plan.temp; omega),h.2 a ha]
 
 theorem Fits.front (h : Fits c acc ρ σ) :
-    evalPureAtom σ (TailModMonoid.front c acc.isSome) = some (.scalar (acc.getD c.seed)) := by
+    evalPureAtom σ (TailModMonoid.front c acc.isSome) = some (acc.getD (.scalar c.seed)) := by
   cases acc with
   | none => rfl
   | some a => exact h.2 a rfl
@@ -283,7 +282,7 @@ theorem tail (ds : Table) (i f : Nat) (ρ : PureEnv) (xs : List AnfAtom) (js : L
 structure Calls (c : Plan) (ds os : Table) (fw : Bool) (i j : Nat) : Prop where
   orig : ∀ f, f < c.worker → ∀ vs, Dir fw (invoke ds i f vs) (invoke os j f vs)
   worker : ∀ a vs, Dir fw (post c (some a) (invoke ds i c.self vs))
-    (invoke os j c.worker (.scalar a :: vs))
+    (invoke os j c.worker (a :: vs))
 
 variable {i j : Nat}
 
@@ -413,60 +412,50 @@ theorem unchanged (calls : Calls c ds os fw i j) (rhs : RhsOk c ds os fw i j)
     repeat' first | exact ih _ _ _ ok jp | exact same _ _ | split
 
 def combine (c : Plan) (a : Option PureVal) (x : Option PureVal) :=
-  match a with | some (.scalar y) => x.bind (act c y) | _ => none
+  match a with | some y => x.bind (c.calc y) | none => none
 
-/-- Associating the checked small interpreter must preserve failure.
-    A failed partial sum cannot become smaller after another addition. -/
-theorem calc_assoc (law : unit? c.op = some c.unit) (acc : Option UInt64) (b x : UInt64) :
-    ((c.calc b x).bind fun v => match acc with | none => some v | some a => c.calc a v) =
-    ((c.calc (acc.getD c.seed) b).bind fun v => c.calc v x) := by
-  cases hn : c.natAdd
-  · cases acc <;> simp [Plan.calc,Plan.seed,hn,(laws law b 0 0).1,(laws law _ _ _).2]
-  · cases acc with
-    | none =>
-      have hb := b.toNat_lt
-      by_cases h : b.toNat < 2^62
-      · simp [Plan.calc,Plan.seed,hn,h]
-      · simp [Plan.calc,Plan.seed,hn,h,show ¬ b.toNat + x.toNat < 2^62 by omega]
-    | some a =>
-      simp only [Plan.calc,hn,ite_true,Option.getD_some]
-      by_cases h : b.toNat + x.toNat < 2^62 <;>
-        by_cases k : a.toNat + b.toNat < 2^62 <;>
-        simp only [h,k,↓reduceIte,Option.bind_some,Option.bind_none, Nat.toUInt64_eq,
-          UInt64.toNat_ofNat']
-      all_goals
-        try rw [Nat.mod_eq_of_lt (show b.toNat + x.toNat < 2^64 by omega)]
-        try rw [Nat.mod_eq_of_lt (show a.toNat + b.toNat < 2^64 by omega)]
-        first | rw [ite_eq_right (by omega)] | rw [Nat.add_assoc] | rfl
-
-theorem combine_assoc (law : unit? c.op = some c.unit) (acc : Option UInt64)
-    (b : UInt64) (x : Option PureVal) :
-    post c acc (combine c (some (.scalar b)) x) =
-    ((c.calc (acc.getD c.seed) b).bind fun v => post c (some v) x) := by
+/-- A tagged accumulator may cross the immediate boundary on either
+    association. Decoding the intermediate result recovers the full sum. -/
+theorem combine_assoc (law : unit? c.op = some c.unit) (acc : Option PureVal)
+    (b : PureVal) (x : Option PureVal) :
+    post c acc (combine c (some b) x) =
+    ((c.calc (acc.getD (.scalar c.seed)) b).bind fun v => post c (some v) x) := by
   cases x with
   | none => cases acc <;> simp [combine,post]
-  | some v =>
-    cases v with
-    | scalar x =>
-      have eq := congrArg (Option.map PureVal.scalar) (calc_assoc law acc b x)
-      cases h : c.calc b x <;> cases k : c.calc (acc.getD c.seed) b <;>
-        rw [h,k] at eq <;> cases acc <;> simp only [combine,post,act,h,Option.bind_some,Option.bind_none,Option.map_some,Option.map_none] at eq ⊢ <;> exact eq
-    | _ => cases acc <;> simp [combine,post,act]
+  | some x =>
+    cases hn : c.natAdd
+    · have scalar (w : UInt64) : word? (.scalar w) = some w := rfl
+      have left (w : UInt64) := (laws law w 0 0).1
+      have assoc (u v w : UInt64) := (laws law u v w).2
+      cases acc with
+      | none =>
+        cases hb : word? b <;> cases hx : word? x <;>
+          simp [combine,post,Plan.calc,Plan.seed,hn,hb,hx,scalar,left]
+      | some a =>
+        cases ha : word? a <;> cases hb : word? b <;> cases hx : word? x <;>
+          simp [combine,post,Plan.calc,hn,ha,hb,hx,scalar,assoc]
+    · cases acc with
+      | none =>
+        have zero : (PureVal.scalar 0).nat? = some 0 := rfl
+        cases hb : b.nat? <;> cases hx : x.nat? <;>
+          simp [combine,post,Plan.calc,Plan.seed,hn,hb,hx,zero,PureVal.nat_roundtrip]
+      | some a =>
+        cases ha : a.nat? <;> cases hb : b.nat? <;> cases hx : x.nat? <;>
+          simp [combine,post,Plan.calc,hn,ha,hb,hx,PureVal.nat_roundtrip,Nat.add_assoc]
 
 theorem apply_eval (c : Plan) (ds : Table) (i : Nat) (ρ : PureEnv) (a b : AnfAtom) :
     evalPureRhs (i+1) ds ρ (c.apply a b) = combine c (evalPureAtom ρ a) (evalPureAtom ρ b) := by
   cases hn : c.natAdd <;> simp only [Plan.apply,hn,Bool.false_eq_true,↓reduceIte,
     evalPureRhs,evalPureAtoms]
-  all_goals
-    cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
+  · cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
     all_goals
       first | (rename_i x y; cases x <;> cases y) | (rename_i x; cases x)
-      all_goals first | rfl | (simp only [combine,Option.bind_some,act,Plan.calc,hn,↓reduceIte]; try rfl)
-  all_goals
+      all_goals simp [combine,Plan.calc,hn,word?]
+  · cases evalPureAtom ρ a <;> cases evalPureAtom ρ b <;> try rfl
     rename_i x y
-    change ((if x.toNat+y.toNat < 2^62 then some (x.toNat+y.toNat).toUInt64 else none).bind
-      fun v => some (PureVal.scalar v)) = _
-    split <;> rfl
+    cases hx : x.payload? <;> cases hy : y.payload? <;>
+      simp [RuntimeOp.evalPure,combine,Plan.calc,hn,PureVal.nat?,hx,hy,
+        NumOp.evalPayload,PureVal.nat]
 
 theorem readVar (ρ : PureEnv) (x : Nat) : evalPureAtom ρ (.var x) = ρ.lookup? x := rfl
 
@@ -499,21 +488,19 @@ theorem dstStep (h : Fits c acc ρ σ) (os : Table) (j : Nat) {a : AnfAtom} {xs 
     (ha : small c a = true) (hs : xs.all (small c) = true) :
     evalPureExp (j+2) os σ [] (backedge c acc.isSome a xs) =
       match evalPureAtom ρ a with
-      | some (.scalar b) =>
-        (c.calc (acc.getD c.seed) b).bind fun v =>
-          (evalPureAtoms ρ xs).bind fun vs => invoke os j c.worker (.scalar v :: vs)
-      | _ => none := by
+      | some b =>
+        (c.calc (acc.getD (.scalar c.seed)) b).bind fun v =>
+          (evalPureAtoms ρ xs).bind fun vs => invoke os j c.worker (v :: vs)
+      | none => none := by
   rw [backedge,evalPureExp,apply_eval,h.front,← h.atom ha]
   cases evalPureAtom ρ a with
   | none => rfl
-  | some x =>
-    cases x <;> try rfl
-    rename_i b
-    simp only [combine,Option.bind_some,act]
-    cases hv : c.calc (acc.getD c.seed) b with
+  | some b =>
+    simp only [combine,Option.bind_some]
+    cases hv : c.calc (acc.getD (.scalar c.seed)) b with
     | none => rfl
     | some v =>
-      simp only [Option.map_some]
+      dsimp only
       rw [tail,direct,evalPureAtoms,← (h.temp _).args hs]
       simp only [evalPureAtom,lookup_bind,ite_true]
       cases evalPureAtoms ρ xs <;> rfl
@@ -531,15 +518,13 @@ theorem swap_step (law : unit? c.op = some c.unit) (i y : Nat) (ρ : PureEnv)
     | succ i =>
       rw [apply_eval,apply_eval]
       have symm (x y : Option PureVal) : combine c x y = combine c y x := by
-        cases x with
-        | none => cases y with
-          | none => rfl
-          | some v => cases v <;> rfl
-        | some v =>
-          cases y with
-          | none => cases v <;> rfl
-          | some w =>
-            cases v <;> cases w <;> first | rfl | simp [combine, act, Plan.calc, Nat.add_comm, commutative law]
+        cases x <;> cases y <;> try rfl
+        rename_i v w
+        cases hn : c.natAdd
+        · cases hv : word? v <;> cases hw : word? w <;>
+            simp [combine, Plan.calc, hn, hv, hw, commutative law]
+        · cases hv : v.nat? <;> cases hw : w.nat? <;>
+            simp [combine, Plan.calc, hn, hv, hw, Nat.add_comm]
       rw [symm (evalPureAtom ρ b)]
 
 theorem site_ok {r : Nat} {xs : List AnfAtom} {e : AnfExp}
@@ -592,12 +577,10 @@ theorem recurse (law : unit? c.op = some c.unit) (calls : Calls c ds os fw i j)
   rw [hget,srcStep _ _ _ _ _ _ _ hr,dstStep h os j ha hxs]
   cases evalPureAtom ρ a with
   | none => cases acc <;> exact same _ _
-  | some x =>
-    cases x <;> try (cases acc <;> exact same _ _)
+  | some b =>
     rw [combine_assoc law]
-    rename_i b
     dsimp only
-    cases c.calc (acc.getD c.seed) b <;> try exact same _ _
+    cases c.calc (acc.getD (.scalar c.seed)) b <;> try exact same _ _
     cases evalPureAtoms ρ xs with
     | none => exact same _ _
     | some vs => exact calls.worker _ vs
@@ -625,7 +608,7 @@ theorem edited {n : Nat} (law : unit? c.op = some c.unit)
       | zero => cases fw <;> simp [Enough,Dir,evalPureExp,evalPureRhs] at limit ⊢
       | succ j =>
         simp only [Option.isSome_some,ite_true,evalPureExp,apply_eval,readVar,fit.2 z rfl,combine,post]
-        cases (evalPureAtom σ a).bind (act c z) <;>
+        cases (evalPureAtom σ a).bind (c.calc z) <;>
           simp [evalPureExp,evalPureAtom,lookup_bind] <;> exact same _ _
   case letVal x r e rep =>
     rw [valid] at ok
@@ -736,10 +719,10 @@ theorem Extension.run (h : Extension c ds os d)
     rw [invoke_some h.atSelf,invoke_some hw]
     simp only [lowered,ite_true,List.length_cons,beq_iff_eq,Nat.succ.injEq,List.map_cons]
     split
-    · have init : Fits c (some a) [] [(c.acc,.scalar a)] := by
+    · have init : Fits c (some a) [] [(c.acc,a)] := by
         constructor
         · intro x hx
-          change _ = PureEnv.lookup? (PureEnv.bind [] c.acc (.scalar a)) x
+          change _ = PureEnv.lookup? (PureEnv.bind [] c.acc a) x
           rw [lookup_bind,ite_eq_right (by omega)]
         · intro b he
           cases he
@@ -750,7 +733,7 @@ theorem Extension.run (h : Extension c ds os d)
 def Sim (c : Plan) (ds os : Table) (fw : Bool) (i j : Nat) :=
   Calls c ds os fw i j ∧ SafeExp c ds os fw i j ∧ RhsOk c ds os fw i j ∧ Edit c ds os fw i j
 
-theorem post_none (c : Plan) (a : Option UInt64) : post c a none = none := by cases a <;> rfl
+theorem post_none (c : Plan) (a : Option PureVal) : post c a none = none := by cases a <;> rfl
 
 theorem zero_left (c : Plan) (ds os : Table) (j : Nat) : Sim c ds os true 0 j := by
   refine ⟨⟨?_,?_⟩,?_,⟨?_,?_⟩,?_⟩ <;> intros <;>

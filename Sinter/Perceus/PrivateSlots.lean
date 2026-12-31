@@ -304,14 +304,15 @@ theorem fail (n b) : Result n b none none := ⟨rfl,by simp⟩
 theorem scalar (n b z) : Result n b (some (.scalar z)) (some (.scalar z)) :=
   ⟨rfl,by intro v h _; cases h; constructor⟩
 
-theorem clean_nat (x : Nat) : Clean n (.nat x) := by
-  unfold PureVal.nat
-  cases NatPayload.encode x with
+theorem clean_payload (x : NatPayload) : Clean n (.ofPayload x) := by
+  cases x with
   | small => constructor
   | boxed ds =>
     apply Clean.ctor
     simp only [List.mem_map]
     rintro _ ⟨_,_,rfl⟩; constructor
+
+theorem clean_nat (x : Nat) : Clean n (.nat x) := clean_payload _
 
 theorem All.get (h : All n xs) {i : Nat} (hv : xs[i]? = some v) : Clean n v :=
   h v (List.mem_of_getElem? hv)
@@ -389,7 +390,7 @@ theorem runtime (op : RuntimeOp) (arg : Option (List PureVal)) (hv : op.evalPure
     cases hv; constructor
   · simp only [Option.bind_eq_some_iff] at hv
     obtain ⟨_,_,_,_,hv⟩ := hv
-    cases hv; constructor
+    cases hv; exact clean_payload _
   · simp only [Option.bind_eq_some_iff] at hv
     obtain ⟨_,_,_,_,hv⟩ := hv
     cases hv; constructor

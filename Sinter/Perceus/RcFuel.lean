@@ -108,6 +108,7 @@ theorem evaluators (ds : Decls) (n k : Nat) :
         | exact exp ..
         | exact app ..
         | exact evalRef ..
+        | exact drops ..
         | exact cascade ..
         | apply seq
         | intro x
