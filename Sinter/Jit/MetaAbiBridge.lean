@@ -6,7 +6,7 @@ set_option autoImplicit false
 namespace Sinter.Jit.MetaAbiBridge
 open Lean.IR Sinter.Backend Sinter.Backend.X64
 
-/-! Compile well-typed Lean λRC IR. Raw calls use the Sinter register ABI,
+/-! Compile well-typed Lean λRC IR. Raw calls use the Sinter module ABI,
 boxed entries the owning Lean closure ABI. A group is linked in a single
 W^X image. Edges out of it go to earlier images or native functions. -/
 
@@ -102,20 +102,43 @@ private def cArg : Nat → PReg
   | 0 => rdi
   | i+1 => abiArgReg i
 
+-- Raw module calls reserve RDI for the arena table. Boxed and C calls
+-- start in RDI. After PUSH RBP the first incoming stack word is at RBP+16.
+private def regCount (boxed : Bool) := if boxed then 6 else 5
+
+private def argReg (boxed : Bool) (i : Nat) :=
+  if boxed then cArg i else abiArgReg i
+
+private def incoming (boxed : Bool) (i : Nat) : Emit Unit := do
+  if i < regCount boxed then save (i+1) (argReg boxed i)
+  else
+    emit (encLoad64Disp rax rbp (Int.ofNat (16 + 8*(i - regCount boxed))))
+    save (i+1) rax
+
+/-- Reserve aligned outgoing words, with padding above the last argument. -/
+private def withStack (words : Nat) (k : Emit Unit) : Emit Unit := do
+  let bytes := Int.ofNat ((words+1)/2*16)
+  if bytes != 0 then emit (encGrp1Imm true 5 rsp bytes)
+  k
+  if bytes != 0 then emit (encGrp1Imm true 0 rsp bytes)
+
 /-- Preserve the original owned arguments until the raw call completes. Borrowed
     objects can alias the result, and the raw IR already contains its own RC ops. -/
 private def adapter (c : Context) : Emit Unit := do
   let ps := c.fn.params
   enter (ps.size + 1)
-  for i in [:ps.size] do save (i+1) (cArg i)
-  for h : i in [:ps.size] do
-    let p := ps[i]
-    guard (wordType p.ty && !(p.ty.isScalar && p.borrow))
-    readSlot rax (i+1)
-    if p.ty.isScalar then unboxRax p.ty
-    emit (encMov64rr (abiArgReg i) rax)
-  emit (encMov64ri rdi 0)
-  branch (Encoding.one 0xe8) c.raw
+  for i in [:ps.size] do incoming true i
+  let regs := regCount false
+  withStack (ps.size - regs) do
+    for h : i in [:ps.size] do
+      let p := ps[i]
+      guard (wordType p.ty && !(p.ty.isScalar && p.borrow))
+      readSlot rax (i+1)
+      if p.ty.isScalar then unboxRax p.ty
+      if i < regs then emit (encMov64rr (abiArgReg i) rax)
+      else emit (encStore64Disp rsp rax (Int.ofNat (8*(i-regs))))
+    emit (encMov64ri rdi 0)
+    branch (Encoding.one 0xe8) c.raw
   save (ps.size+1) rax
   for h : i in [:ps.size] do
     if ps[i].borrow || wide ps[i].ty then
@@ -148,7 +171,7 @@ private def alu (op : String) (binary : Bool) : Option Encoding := do
 private def enqueue (d : Decl) : Emit LocalFn := do
   let .fdecl _ ps ty _ info := d | failure
   guard (wordType ty && !ps.isEmpty && ps.size ≤ maxParams && ps.size ≤ info.maxVar &&
-    info.maxVar ≤ 256 && info.sorryDep?.isNone && (← get).group.size < 16)
+    info.maxVar ≤ 256 && info.sorryDep?.isNone && (← get).group.size < maxFunctions)
   let l : LocalFn := ⟨d, ← fresh, ← fresh, ← fresh⟩
   modify fun s => { s with group := s.group.push l }
   return l
@@ -172,14 +195,20 @@ private def lookup (c : Context) (f : FunId) : Emit (Option Entry) := do
 /-- Stack storage for an argument vector or the overflow arguments of a
     SysV call. RBP-relative source slots stay valid across the adjustment. -/
 private def withVector (c : Context) (ys : Array Arg) (k : Emit Unit) : Emit Unit := do
-  let bytes := Int.ofNat ((ys.size+1)/2*16)
-  if bytes != 0 then
-    emit (encGrp1Imm true 5 rsp bytes)
+  withStack ys.size do
     for h : i in [:ys.size] do
       argument c rax ys[i]
       emit (encStore64Disp rsp rax (Int.ofNat (8*i)))
-  k
-  if bytes != 0 then emit (encGrp1Imm true 0 rsp bytes)
+    k
+
+/-- Keep all sources in their frame slots until the last register and
+    stack argument has been read. This also stages parallel loop copies. -/
+private def withArgs (c : Context) (boxed : Bool) (ys : Array Arg) (k : Emit Unit) : Emit Unit := do
+  let regs := regCount boxed
+  withVector c (ys.extract regs ys.size) do
+    for h : i in [:ys.size] do
+      if i < regs then argument c (argReg boxed i) ys[i]
+    k
 
 /-- The IR has already boxed the captures and inserted RC operations.
     The host adds a lifetime token for the entire linked code arena. -/
@@ -223,8 +252,8 @@ private def narrowResult (ty : IRType) : Emit Unit := do
     matches the IR, even when a separate owning wrapper exists. Zero-argument
     references can be data or lazy constants and must never be called. -/
 private def nativeCall (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
-  guard (!ys.isEmpty && ys.size ≤ 16)
-  -- Raw Lean C functions omit void parameters. V1 gives us no signature
+  guard (!ys.isEmpty && ys.size ≤ maxParams)
+  -- Raw Lean C functions omit void parameters. The resolver gives us no signature
   -- for a native import, so reject ambiguous interior world tokens. A
   -- trailing dummy word is harmless on SysV. Boxed functions keep all slots.
   if (unwrapped? f).isNone then
@@ -234,19 +263,16 @@ private def nativeCall (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) 
         guard (!c.voids.contains x)
   let addr := c.resolve f.mangle
   guard (addr != 0)
-  withVector c (ys.extract 6 ys.size) do
-    for h : i in [:ys.size] do
-      if i < 6 then argument c (cArg i) ys[i]
-    callAt addr
+  withArgs c true ys (callAt addr)
   narrowResult ty
 
 private def direct (c : Context) (target : Entry) (boxed : Bool) (ys : Array Arg) : Emit Unit := do
   guard (ys.size == target.arity && ys.size ≤ maxParams)
-  for h : i in [:ys.size] do argument c (if boxed then cArg i else abiArgReg i) ys[i]
-  if !boxed then emit (encMov64ri rdi 0)
-  match target with
-  | .localFn l => branch (Encoding.one 0xe8) (if boxed then l.boxed else l.raw)
-  | .published _ raw adapter => callAt (if boxed then adapter else raw)
+  withArgs c boxed ys do
+    if !boxed then emit (encMov64ri rdi 0)
+    match target with
+    | .localFn l => branch (Encoding.one 0xe8) (if boxed then l.boxed else l.raw)
+    | .published _ raw adapter => callAt (if boxed then adapter else raw)
 
 private def applyFn (c : Context) (ty : IRType) (f : FunId) (ys : Array Arg) : Emit Unit := do
   guard (!ys.isEmpty)
@@ -328,6 +354,9 @@ private def expression (c : Context) (ty : IRType) (e : Expr) : Emit Unit := do
       for h : j in [:ys.size] do
         argument c rcx ys[j]
         emit (encStore64Disp rax rcx (Int.ofNat (8+8*j)))
+  | .isShared x =>
+    argument c rdi (.var x)
+    runtimeCall c "isShared"
   | .proj i x | .uproj i x => field c x (8*i) ty
   | .sproj i off x => field c x (8*i+off) ty
   | .box t x => argument c rax (.var x); boxRax c t
@@ -342,10 +371,13 @@ private abbrev Joins := List (JoinPointId × Nat × Array Param)
 /-- Read all sources before overwriting any destination (including cycles). -/
 private def jump (c : Context) (label : Nat) (ps : Array Param) (ys : Array Arg) : Emit Unit := do
   guard (ys.size == ps.size && ys.size ≤ maxParams)
-  for h : i in [:ys.size] do argument c (abiArgReg i) ys[i]
-  for h : i in [:ps.size] do
-    guard (wordType ps[i].ty && 0 < ps[i].x.idx && ps[i].x.idx ≤ c.slots)
-    save ps[i].x.idx (abiArgReg i)
+  withArgs c false ys do
+    for h : i in [:ps.size] do
+      guard (wordType ps[i].ty && 0 < ps[i].x.idx && ps[i].x.idx ≤ c.slots)
+      if i < regCount false then save ps[i].x.idx (abiArgReg i)
+      else
+        emit (encLoad64Disp rax rsp (Int.ofNat (8*(i - regCount false))))
+        save ps[i].x.idx rax
   branch (Encoding.one 0xe9) label
 
 private def addVoids (ps : Array Param) (acc : List VarId) :=
@@ -353,7 +385,7 @@ private def addVoids (ps : Array Param) (acc : List VarId) :=
 
 private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit Unit := do
   let fuel+1 := fuel | failure
-  guard ((← get).buf.size ≤ 65536)
+  guard ((← get).buf.size ≤ maxCodeBytes)
   match b with
   | .vdecl x ty e k =>
     guard (wordType ty && 0 < x.idx && x.idx ≤ c.slots)
@@ -365,6 +397,18 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
     expression c ty e
     save x.idx rax
     body (if ty.isVoid then { c with voids := x :: c.voids } else c) joins k fuel
+  | .set x i a k =>
+    -- λRC has already moved the old field out of the exclusive constructor.
+    guard (i < 256)
+    argument c rax (.var x)
+    argument c rcx a
+    emit (encStore64Disp rax rcx (Int.ofNat (8+8*i)))
+    body c joins k fuel
+  | .del x k =>
+    -- Discard an unused reuse token without releasing moved fields again.
+    argument c rdi (.var x)
+    runtimeCall c "del"
+    body c joins k fuel
   | .inc x n _ _ k | .dec x n _ _ k =>
     argument c rdi (.var x)
     rc c (if b matches .inc .. then "inc" else "drop") n
@@ -407,14 +451,14 @@ private def generate (c : Context) (b : FnBody) : Emit Unit := do
   let ps := c.fn.params
   for h : i in [:ps.size] do
     guard (ps[i].x.idx == i+1)
-    save (i+1) (abiArgReg i)
+    incoming false i
   bindLabel c.loop
   body c [] b 256
 
 private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : Resolve)
     (arena : UInt64) : Emit Nat := do
   let root ← enqueue d
-  for i in [:16] do
+  for i in [:maxFunctions] do
     let some l := (← get).group[i]? | break
     let .fdecl _ _ _ b info := l.fn | failure
     let voids := addVoids l.fn.params []
@@ -426,7 +470,7 @@ private def generateGroup (d : Decl) (deps : Imports) (rt : Runtime) (resolve : 
 def compile (d : Decl) (deps : Imports) (rt : Runtime)
     (resolve : Resolve := fun _ => 0) (arena : UInt64 := 0) : Option (ByteArray × Nat) := do
   let (raw, out) ← (generateGroup d deps rt resolve arena).run {}
-  guard (out.buf.size ≤ 65536)
+  guard (out.buf.size ≤ maxCodeBytes)
   let resolved ← out.buf.resolve out.labels #[]
   return (resolved.bytes, out.labels[raw]!)
 

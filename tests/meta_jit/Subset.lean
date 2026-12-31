@@ -1,0 +1,11 @@
+/- SPDX-License-Identifier: AGPL-3.0-only -/
+import SubsetTactic
+
+open Subset
+
+set_option maxHeartbeats 0 in
+theorem selectWeights : CanSum
+    [39911953, 12213982, 3291982, 80460549, 42170471, 57874414, 51893350, 72147208,
+     49060663, 18488964, 26769422, 36887396, 60669655, 2889244, 30667375, 84236539,
+     62073489, 4324166, 15213625, 12512402, 67872758, 57538998] 449594743 := by
+  subset_sum

@@ -24,6 +24,11 @@ namespace Probe
 partial def swapLoop (left right k : UInt64) : UInt64 :=
   if k == 0 then left else swapLoop right left (k - 1)
 
+-- The last stack slot is the countdown. All fifteen data words cross
+-- register/stack boundaries in a cycle before the value returns to the front.
+partial def wideLoop (a b c d e f g h i j k l m n o steps : UInt64) : UInt64 :=
+  if steps == 0 then a else wideLoop b c d e f g h i j k l m n o a (steps - 1)
+
 def checks : IO Unit := do
   let counter ← IO.mkRef 0
   let xs : Array UInt64 := #[0, 18446744073709551615, 1, 42, 12345678, 65536, 88, 11]
@@ -54,6 +59,9 @@ def checks : IO Unit := do
     bump counter
   unless (← counter.get) == 96 do throw <| IO.userError "state"
   unless swapLoop 3 7 20001 == 7 do throw <| IO.userError "parallel copy"
+  for i in [:15] do
+    unless wideLoop 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 (3000 + i.toUInt64) == i.toUInt64 + 1 do
+      throw <| IO.userError "wide parallel copy"
   unless acc == 65334214448820184985589890849889636760366 do throw <| IO.userError "checksum"
   IO.println s!"probe {acc}"
 

@@ -1,5 +1,6 @@
 name = "MetaJitBench"
 precompileModules = false
+defaultTargets = ["Proof", "Addition", "GoalChecks", "Subset"]
 
 [[lean_lib]]
 name = "Checker"
@@ -9,3 +10,21 @@ name = "Closures"
 
 [[lean_lib]]
 name = "Rewriter"
+
+[[lean_lib]]
+name = "ProofBuilder"
+
+[[lean_lib]]
+name = "Proof"
+
+[[lean_lib]]
+name = "Addition"
+
+[[lean_lib]]
+name = "GoalChecks"
+
+[[lean_lib]]
+name = "SubsetTactic"
+
+[[lean_lib]]
+name = "Subset"

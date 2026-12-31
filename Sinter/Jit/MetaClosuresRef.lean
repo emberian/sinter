@@ -15,7 +15,9 @@ abbrev Runtime := Array (String × UInt64)
     Zero means unavailable. No extra FFI dependency for ordinary Sinter users. -/
 abbrev Resolve := String → UInt64
 
-def maxParams := 5
+def maxParams := 16
+def maxFunctions := 128
+def maxCodeBytes := 512 * 1024
 
 /-- Lean 4.37.1 retains the world token in IR and the boxed ABI. Only the
     value arguments reach these C externs. Ref.set uses swap and drops the old

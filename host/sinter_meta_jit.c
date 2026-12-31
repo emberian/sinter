@@ -16,11 +16,20 @@ struct sinter_meta_api_v1 {
     void *(*compile)(void *, b_lean_obj_arg);
     void (*destroy)(void *);
 };
+// compile_pair returns the owning adapter and writes the borrowed/raw
+// module entry. A v1 host can still request just the owning adapter.
+struct sinter_meta_api_v2 {
+    struct sinter_meta_api_v1 boxed;
+    void *(*compile_pair)(void *, b_lean_obj_arg, void **);
+};
+extern void lean_register_sinter_meta_v2(const struct sinter_meta_api_v2 *) __attribute__((weak));
 extern void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *) __attribute__((weak));
 extern lean_obj_res initialize_sinter_Sinter_Jit_MetaAbiBridge(uint8_t);
 extern lean_obj_res sinter_meta_emit(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg, uint64_t);
 
 static uint64_t tag(lean_object *x) { return lean_obj_tag(x); }
+// The IR asks for the complement of exclusivity, including MT and persistent objects.
+static uint64_t is_shared(lean_object *x) { return !lean_is_exclusive(x); }
 static void drop(lean_object *x, size_t n) { while (n--) lean_dec(x); }
 static lean_object *alloc(unsigned tag, unsigned n, unsigned bytes) {
     return lean_alloc_ctor(tag, n, bytes);
@@ -36,7 +45,7 @@ static lean_object *pair(lean_object *key, uintptr_t ptr) {
 // A generated closure may cross threads, escape through a ref or outlive
 // its creating interpreter. One MT Lean external owns all linked pages.
 // The table of IR declarations belongs only to the interpreter.
-enum { MAX_IMAGES = 64, MAX_MISSES = 128 };
+enum { MAX_IMAGES = 512, MAX_MISSES = 512, MAX_CODE_BYTES = 512 * 1024 };
 struct image { void *base; size_t bytes; };
 struct arena {
     lean_object *token; // weak back-pointer, live whenever this code is running
@@ -76,11 +85,42 @@ STUB(2, (obj a, obj b), (a, b))
 STUB(3, (obj a, obj b, obj c), (a, b, c))
 STUB(4, (obj a, obj b, obj c, obj d), (a, b, c, d))
 STUB(5, (obj a, obj b, obj c, obj d, obj e), (a, b, c, d, e))
+STUB(6, (obj a, obj b, obj c, obj d, obj e, obj f), (a, b, c, d, e, f))
+STUB(7, (obj a, obj b, obj c, obj d, obj e, obj f, obj g), (a, b, c, d, e, f, g))
+STUB(8, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h), (a, b, c, d, e, f, g, h))
+STUB(9, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i), (a, b, c, d, e, f, g, h, i))
+STUB(10, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i, obj j), (a, b, c, d, e, f, g, h, i, j))
+STUB(11, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i, obj j, obj k), (a, b, c, d, e, f, g, h, i, j, k))
+STUB(12, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i, obj j, obj k, obj l), (a, b, c, d, e, f, g, h, i, j, k, l))
+STUB(13, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i, obj j, obj k, obj l, obj m), (a, b, c, d, e, f, g, h, i, j, k, l, m))
+STUB(14, (obj a, obj b, obj c, obj d, obj e, obj f, obj g, obj h, obj i, obj j, obj k, obj l, obj m, obj n), (a, b, c, d, e, f, g, h, i, j, k, l, m, n))
 #undef STUB
 #undef UNPACK
 
+// Lean passes one vector once the two fixed slots bring the *total*
+// arity above 16. The adapter itself still expects 15 or 16 SysV words.
+_Static_assert(LEAN_CLOSURE_MAX_ARGS == 16, "unexpected Lean closure ABI");
+#define FIRST_15(a) a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], \
+                    a[10], a[11], a[12], a[13], a[14], a[15], a[16]
+static obj stub15(obj *a) {
+    typedef obj (*fn)(obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj);
+    obj result = ((fn)lean_unbox(a[1]))(FIRST_15(a));
+    lean_dec(a[0]);
+    return result;
+}
+static obj stub16(obj *a) {
+    typedef obj (*fn)(obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj);
+    obj result = ((fn)lean_unbox(a[1]))(FIRST_15(a), a[17]);
+    lean_dec(a[0]);
+    return result;
+}
+#undef FIRST_15
+
 static obj closure(struct arena *arena, uintptr_t code, unsigned arity, unsigned n, obj *args) {
-    static void *const stubs[] = {NULL, stub1, stub2, stub3, stub4, stub5};
+    static void *const stubs[] = {
+        NULL, stub1, stub2, stub3, stub4, stub5, stub6, stub7, stub8,
+        stub9, stub10, stub11, stub12, stub13, stub14, stub15, stub16
+    };
     obj f = lean_alloc_closure(stubs[arity], arity + 2, n + 2);
     lean_inc(arena->token);
     lean_closure_set(f, 0, arena->token);
@@ -110,6 +150,8 @@ static lean_object *make_runtime(void) {
 #define ADD(key, fn) a = lean_array_push(a, pair(lean_mk_string(key), (uintptr_t)(fn)))
     ADD("tag", tag);
     ADD("drop", drop);
+    ADD("del", lean_del_object);
+    ADD("isShared", is_shared);
     ADD("inc", lean_inc_n);
     ADD("alloc", alloc);
     ADD("closure", closure);
@@ -175,7 +217,8 @@ static void remember(struct context *ctx, obj decl, uintptr_t raw, uintptr_t box
                           : lean_array_uset(ctx->imports, i, entry);
 }
 
-static void *compile(void *state, b_lean_obj_arg decl) {
+static void *compile_pair(void *state, b_lean_obj_arg decl, void **raw) {
+    *raw = NULL;
     struct context *ctx = state;
     struct arena *arena = ctx->arena;
     if (arena->count == MAX_IMAGES) return NULL;
@@ -192,7 +235,7 @@ static void *compile(void *state, b_lean_obj_arg decl) {
     lean_object *code = lean_ctor_get(out, 0);
     size_t n = lean_sarray_size(code);
     size_t body = lean_unbox(lean_ctor_get(out, 1));
-    if (!body || body >= n || n > 65536) { lean_dec(result); return NULL; }
+    if (!body || body >= n || n > MAX_CODE_BYTES) { lean_dec(result); return NULL; }
 
     char *base = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) { lean_dec(result); return NULL; }
@@ -207,20 +250,27 @@ static void *compile(void *state, b_lean_obj_arg decl) {
     unsigned a, b, c, d;
     __cpuid(0, a, b, c, d);
     arena->images[arena->count++] = (struct image){base, n};
-    remember(ctx, decl, (uintptr_t)(base + body), (uintptr_t)base);
+    *raw = base + body;
+    remember(ctx, decl, (uintptr_t)*raw, (uintptr_t)base);
     return base;
 }
 
-static const struct sinter_meta_api_v1 provider = {create, compile, destroy};
+static void *compile(void *state, b_lean_obj_arg decl) {
+    void *raw;
+    return compile_pair(state, decl, &raw);
+}
+
+static const struct sinter_meta_api_v2 provider = {{create, compile, destroy}, compile_pair};
 
 LEAN_EXPORT lean_obj_res initialize_sinter_meta_jit(uint8_t builtin) {
     lean_object *r = initialize_sinter_Sinter_Jit_MetaAbiBridge(builtin);
-    if (lean_io_result_is_ok(r) && lean_register_sinter_meta_v1) {
+    if (lean_io_result_is_ok(r) && (lean_register_sinter_meta_v2 || lean_register_sinter_meta_v1)) {
         if (!runtime) {
             arena_class = lean_register_external_class(release_arena, visit_arena);
             runtime = make_runtime();
         }
-        lean_register_sinter_meta_v1(&provider);
+        if (lean_register_sinter_meta_v2) lean_register_sinter_meta_v2(&provider);
+        else lean_register_sinter_meta_v1(&provider.boxed);
     }
     return r;
 }

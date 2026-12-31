@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include <lean/lean.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,15 +14,18 @@ struct sinter_meta_api_v1 {
     void *(*compile)(void *, b_lean_obj_arg);
     void (*destroy)(void *);
 };
-static const struct sinter_meta_api_v1 *api;
-LEAN_EXPORT void lean_register_sinter_meta_v1(const struct sinter_meta_api_v1 *a) { api = a; }
+struct sinter_meta_api_v2 {
+    struct sinter_meta_api_v1 boxed;
+    void *(*compile_pair)(void *, b_lean_obj_arg, void **);
+};
+static const struct sinter_meta_api_v2 *api;
+LEAN_EXPORT void lean_register_sinter_meta_v2(const struct sinter_meta_api_v2 *a) { api = a; }
 extern lean_obj_res initialize_sinter_meta_jit(uint8_t);
 
 static void count_drop(void *data) { ++*(unsigned *)data; }
 static void visit(void *data, b_lean_obj_arg f) { (void)data; (void)f; }
 
-LEAN_EXPORT lean_obj_res sinter_test_shared(lean_obj_arg app, lean_obj_arg pick,
-        lean_obj_arg capture, lean_obj_arg x, lean_obj_arg y) {
+LEAN_EXPORT lean_obj_res sinter_test_shared(lean_obj_arg app, lean_obj_arg x, lean_obj_arg y) {
     Dl_info info;
     if (!dladdr(dlsym(RTLD_DEFAULT, "l_Lean_Expr_app___override"), &info) ||
         !strstr(info.dli_fname, "libleanshared")) abort();
@@ -29,32 +34,102 @@ LEAN_EXPORT lean_obj_res sinter_test_shared(lean_obj_arg app, lean_obj_arg pick,
     if (!lean_io_result_is_ok(r)) return r;
     lean_dec(r);
     if (!api) abort();
-    void *ctx = api->create();
+    void *ctx = api->boxed.create();
     if (!ctx) abort();
-    lean_object *(*fn)(lean_object *, lean_object *) = api->compile(ctx, app);
-    if (!fn || !api->compile(ctx, pick)) abort();
-    lean_object *(*make)(lean_object *) = api->compile(ctx, capture);
-    if (!make) abort();
+    lean_object *(*fn)(lean_object *, lean_object *) = api->boxed.compile(ctx, app);
+    if (!fn) abort();
     lean_dec(app);
-    lean_dec(pick);
-    lean_dec(capture);
     lean_object *out = fn(x, y);
+    api->boxed.destroy(ctx);
+    return lean_io_result_mk_ok(out);
+}
 
-    unsigned captures = 0, args = 0;
-    lean_external_class *cls = lean_register_external_class(count_drop, visit);
-    lean_object *v = lean_alloc_external(cls, &captures);
-    lean_object *f = make(v);
-    api->destroy(ctx);
+typedef lean_object *obj;
+static lean_external_class *cls;
 
-    // First call shares the closure. The last consumes the final code pin.
+// Keep one owner of each heap scalar box. After the owning adapter returns
+// they must all be exclusive, including the values passed on the stack.
+LEAN_EXPORT lean_obj_res sinter_test_boxes(lean_obj_arg pick) {
+    void *ctx = api->boxed.create();
+    if (!ctx) abort();
+    void *boxed = api->boxed.compile(ctx, pick);
+    if (!boxed) abort();
+    lean_dec(pick);
+    obj a[16];
+    for (unsigned i = 0; i < 16; ++i) {
+        a[i] = lean_box_uint64(UINT64_MAX - i);
+        lean_inc(a[i]);
+    }
+    obj result = lean_apply_n(lean_alloc_closure(boxed, 16, 0), 16, a);
+    if (lean_unbox_uint64(result) != UINT64_MAX - 15) abort();
+    lean_dec(result);
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!lean_is_exclusive(a[i])) abort();
+        lean_dec(a[i]);
+    }
+    api->boxed.destroy(ctx);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+// A raw call borrows every object. Only the last slot gains an extra owner.
+static void check_raw(void *raw) {
+    typedef obj (*fn)(void *, obj, obj, obj, obj, obj, obj, obj, obj,
+                      obj, obj, obj, obj, obj, obj, obj, obj);
+    unsigned drops[16] = {0};
+    obj a[16];
+    for (unsigned i = 0; i < 16; ++i) a[i] = lean_alloc_external(cls, &drops[i]);
+    obj result = ((fn)raw)(NULL, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                          a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (result != a[15]) abort();
+    for (unsigned i = 0; i < 16; ++i) {
+        if (drops[i]) abort();
+        lean_dec(a[i]);
+        if (drops[i] != (i < 15)) abort();
+    }
+    lean_dec(result);
+    if (drops[15] != 1) abort();
+}
+
+LEAN_EXPORT lean_obj_res sinter_test_escape(size_t n, size_t selected, lean_obj_arg pick,
+        lean_obj_arg forward, lean_obj_arg capture) {
+    if (!cls) cls = lean_register_external_class(count_drop, visit);
+    void *ctx = api->boxed.create(), *raw = NULL;
+    if (!ctx) abort();
+    void *page = api->compile_pair(ctx, pick, &raw);
+    if (!page || !raw) abort();
+    if (n == 16) check_raw(raw);
+    if (!api->boxed.compile(ctx, forward)) abort();
+    obj (*make)(obj) = api->boxed.compile(ctx, capture);
+    if (!make) abort();
+    lean_dec(pick);
+    lean_dec(forward);
+    lean_dec(capture);
+
+    unsigned captures = 0, drops[16] = {0};
+    obj v = lean_alloc_external(cls, &captures);
+    obj f = make(v);
+    api->boxed.destroy(ctx);
+    unsigned char resident;
+    if (mincore(page, 1, &resident) != 0) abort();
+    size_t fixed = n > 1;
+    if (captures != !fixed) abort();
+
+    // The first call shares the closure. The last consumes its final code pin.
     lean_inc(f);
-    for (unsigned i = 1; i <= 2; ++i) {
-        lean_object *result = lean_apply_4(f, lean_alloc_external(cls, &args),
-            lean_alloc_external(cls, &args), lean_alloc_external(cls, &args),
-            lean_alloc_external(cls, &args));
-        if (result != v || captures != 0 || args != 4*i) abort();
+    for (unsigned call = 1; call <= 2; ++call) {
+        obj a[16];
+        for (size_t j = fixed; j < n; ++j) a[j] = lean_alloc_external(cls, &drops[j]);
+        obj expected = selected < fixed ? v : a[selected];
+        obj result = lean_apply_n(f, n - fixed, a + fixed);
+        if (result != expected) abort();
+        for (size_t j = fixed; j < n; ++j)
+            if (drops[j] != call - (j == selected)) abort();
+        if (fixed && captures != (call == 2 && selected >= fixed)) abort();
         lean_dec(result);
+        for (size_t j = fixed; j < n; ++j) if (drops[j] != call) abort();
     }
     if (captures != 1) abort();
-    return lean_io_result_mk_ok(out);
+    if (mincore(page, 1, &resident) != -1 || errno != ENOMEM) abort();
+    printf("arity=%zu captures=%u supplied=%zu raw=%u\n", n, captures, 2*(n-fixed), n == 16 ? 16 : 0);
+    return lean_io_result_mk_ok(lean_box(0));
 }

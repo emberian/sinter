@@ -54,4 +54,31 @@ private def apply (n : Nat) :=
 #guard (compile (probe (.fap `constant #[])) #[] #[] (fun _ => 7)).isNone
 #guard (compile (probe (.fap `ambiguous #[.erased, value])) #[] #[] (fun _ => 7)).isNone
 
+private def signature (n : Nat) : Array Param :=
+  (Array.range n).map fun i => ⟨⟨i+1⟩, false, .uint64⟩
+
+private def scalar (n : Nat) :=
+  compile (.fdecl `test (signature n) .uint64 (.ret (.var ⟨1⟩))
+    { maxVar := n, maxJp := 0 }) #[] #[("box64", 1), ("drop", 2)]
+
+#guard (scalar 0).isNone && (scalar 17).isNone
+#guard (Array.range 16).all fun i => (scalar (i+1)).isSome
+
+-- Each link passes all 16 words. The chain fits only if both the function
+-- and code limits have been raised. One further declaration must fail.
+private def chain (n : Nat) : Option Nat := do
+  let name := fun i => Lean.Name.num `link i
+  let ps := signature 16
+  let args := ps.map fun p => Arg.var p.x
+  let link := fun i => Decl.fdecl (name i) ps .uint64
+    (if i+1 == n then .ret (.var ⟨16⟩) else
+      .vdecl ⟨17⟩ .uint64 (.fap (name (i+1)) args) (.ret (.var ⟨17⟩)))
+    { maxVar := 17, maxJp := 0 }
+  let deps := (Array.range (n-1)).map fun i => (link (i+1), 0, 0)
+  let (bytes, _) ← compile (link 0) deps #[("box64", 1), ("drop", 2)]
+  return bytes.size
+
+#guard (chain 128).any fun n => 65536 < n && n ≤ 512 * 1024
+#guard (chain 129).isNone
+
 end Sinter.Jit.MetaAbiBridge.Tests
