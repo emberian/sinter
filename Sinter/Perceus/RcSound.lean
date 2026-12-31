@@ -2131,8 +2131,8 @@ def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .runtimeCall (.numeric _) as => c.takeAll as
   | .runtimeCall (.natLiteral _) [] | .runtimeCall (.literal _) [] => some c
   | .arrayReserve cap => if c.peek cap then some c else none
-  | .runtimeCall (.flat k .reserve) [cap] =>
-    if 1 ≤ k ∧ k ≤ 8 ∧ c.peek cap then some c else none
+  | .runtimeCall (.flat k op) as =>
+    if (1 ≤ k ∧ k ≤ 8) ∧ as.all c.peek then c.takeAll (op.ownedArgs as) else none
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
     if reuseFits k as.length then d.takeAll as else none
   | .directCall i as => c.callTo D i as
@@ -3259,6 +3259,308 @@ private theorem reserveSound {cap : AnfAtom} (m : Match h R pe s c e) (b : Bank 
   simp [evalRcRhs,RcHeap.reserveArray,rc,Bind.bind,Except.bind,RcHeap.allocFresh]
   rfl
 
+private theorem projectRel {i : Nat} (hr : ValRelList h vs ps) (hp : ps[i]? = some pv) :
+    ∃ r, vs[i]? = some r ∧ ValRel h r pv := by
+  induction vs generalizing i ps with
+  | nil => cases hr; simp at hp
+  | cons v vs ih =>
+    cases hr with
+    | cons hv ht =>
+      cases i with
+      | zero => simp at hp; subst pv; exact ⟨_,rfl,hv⟩
+      | succ i => exact ih ht hp
+
+/- Existing rows and packed fields may point into arbitrary shared
+   graphs. Retain every new edge before releasing the input array. -/
+inductive RowRel (h : RcHeap) : RcRow → PureVal → Prop where
+  | keep {v : RcVal} {p : PureVal} : ValRel h v p → RowRel h (.keep v) p
+  | pack {xs : List RcVal} {ps : List PureVal} : ValRelList h xs ps → RowRel h (.pack xs) (.ctor 0 ps)
+
+inductive RowsRel (h : RcHeap) : List RcRow → List PureVal → Prop where
+  | nil : RowsRel h [] []
+  | cons {r : RcRow} {p : PureVal} {rs : List RcRow} {ps : List PureVal} : RowRel h r p → RowsRel h rs ps → RowsRel h (r::rs) (p::ps)
+
+inductive FlatRel (h : RcHeap) : RcFlat → PureVal → Prop where
+  | field {v : RcVal} {p : PureVal} : ValRel h v p → FlatRel h (.field v) p
+  | array {rs : List RcRow} {ps : List PureVal} : RowsRel h rs ps → FlatRel h (.array rs) (.array ps)
+
+theorem RowsRel.keep (hr : ValRelList h vs ps) : RowsRel h (vs.map RcRow.keep) ps := by
+  induction vs generalizing ps with
+  | nil => cases hr; exact .nil
+  | cons x xs ih =>
+    cases hr with
+    | cons hv ht => exact .cons (.keep hv) (ih ht)
+
+theorem RowsRel.append {rs ss qs} (a : RowsRel h rs ps) (b : RowsRel h ss qs) :
+    RowsRel h (rs ++ ss) (ps ++ qs) := by
+  induction a with
+  | nil => exact b
+  | cons hv _ ih => exact .cons hv ih
+
+theorem RowsRel.set {rs r p} (a : RowsRel h rs ps) (i : Nat) (b : RowRel h r p) :
+    RowsRel h (rs.set i r) (ps.set i p) := by
+  induction a generalizing i with
+  | nil => cases i <;> exact .nil
+  | cons hv ht ih =>
+    cases i
+    · exact .cons b ht
+    · exact .cons hv (ih _)
+
+theorem RowsRel.group (k n : Nat) (hr : ValRelList h vs ps) :
+    RowsRel h (RcRow.group k n vs) (flatRows k n ps) := by
+  induction n generalizing vs ps with
+  | zero => exact .nil
+  | succ n ih =>
+    obtain ⟨l,r⟩ := relSplit k hr
+    exact .cons (.pack l) (ih r)
+
+theorem RowsRel.replicate (n : Nat) (hr : ValRelList h vs ps) :
+    RowsRel h (List.replicate n (.pack vs)) (List.replicate n (.ctor 0 ps)) := by
+  induction n with
+  | zero => exact .nil
+  | succ n ih =>
+    rw [List.replicate_succ,List.replicate_succ]
+    exact .cons (.pack hr) ih
+
+theorem RowRel.move {r} (hr : RowRel h r pv) (kg : Keeps h g) : RowRel g r pv := by
+  cases hr with
+  | keep x => exact .keep (kg _ _ x)
+  | pack xs => exact .pack (xs.map_rel fun x => kg _ _ x)
+
+theorem retainRow {r} (b : Balanced h R T) (hr : RowRel h r pv) :
+    ∃ v g, h.retainRow r = .ok (v,g) ∧ ValRel g v pv ∧ Balanced g (ref v + R) T ∧ Keeps h g := by
+  cases hr with
+  | keep hv =>
+    obtain ⟨g,dup,bg,kg⟩ := duplicate b hv
+    exact ⟨_,g,by rw [RcHeap.retainRow,dup]; rfl,kg _ _ hv,bg,kg⟩
+  | @pack xs qs fields =>
+    obtain ⟨j,dup,bj,kj⟩ := duplicateMany b fields
+    obtain ⟨bg,kg⟩ := allocate (pl := .ctor 0 xs) (R := R) bj
+    exact ⟨_,_,by rw [RcHeap.retainRow,dup]; rfl,
+      .ctor (by decide) (getCell_allocFresh_self _ _)
+        (fields.map_rel (fun hv => kg _ _ (kj _ _ hv))),bg,fun _ _ hv => kg _ _ (kj _ _ hv)⟩
+
+theorem retainRows {rs} (b : Balanced h R T) (hr : RowsRel h rs ps) :
+    ∃ vs g, h.retainRows rs = .ok (vs,g) ∧ ValRelList g vs ps ∧
+      Balanced g (refs vs + R) T ∧ Keeps h g := by
+  induction hr generalizing R with
+  | nil => exact ⟨[],h,rfl,.nil,by change Balanced _ (0 + _) _; rwa [zCount],fun _ _ hv => hv⟩
+  | cons head _ ih =>
+    obtain ⟨vs,j,tail,rel,bj,kj⟩ := ih b
+    obtain ⟨v,g,step,hv,bg,kg⟩ := retainRow bj (head.move kj)
+    refine ⟨v::vs,g,?_,.cons hv (rel.map_rel fun x => kg _ _ x),?_,fun _ _ x => kg _ _ (kj _ _ x)⟩
+    · rw [RcHeap.retainRows,tail]
+      simp [Bind.bind,Except.bind,step]
+      rfl
+    · rwa [refsCons,assocC]
+
+theorem retainFlat {plan} (b : Balanced h R T) (hr : FlatRel h plan pv) :
+    ∃ v g, h.retainFlat plan = .ok (v,g) ∧ ValRel g v pv ∧ Balanced g (ref v + R) T ∧ Keeps h g := by
+  cases hr with
+  | field hv =>
+    obtain ⟨g,dup,bg,kg⟩ := duplicate b hv
+    exact ⟨_,g,by rw [RcHeap.retainFlat,dup]; rfl,kg _ _ hv,bg,kg⟩
+  | array rows =>
+    obtain ⟨vs,j,dup,rel,bj,kj⟩ := retainRows b rows
+    obtain ⟨bg,kg⟩ := allocate (pl := .array vs) (R := R) bj
+    exact ⟨_,_,by rw [RcHeap.retainFlat,dup]; rfl,
+      .array (by decide) (getCell_allocFresh_self _ _) (rel.map_rel (fun x => kg _ _ x)),
+      bg,fun _ _ x => kg _ _ (kj _ _ x)⟩
+
+private theorem missingField {i : Nat} (hr : ValRelList h vs ps) (miss : ps[i]? = none) :
+    vs[i]? = none := by
+  rw [List.getElem?_eq_none_iff,hr.length_eq]
+  exact List.getElem?_eq_none_iff.mp miss
+
+private theorem swapPlan {a n i j} (live : h.getCell a = .live n (.array vs))
+    (rows : ValRelList h vs ps) (k : Nat)
+    (ev : FlatOp.eval k .swap [.array ps,.scalar i,.scalar j] = some pv) :
+    ∃ plan, h.flatPlan k .swap [.ptr a,.scalar i,.scalar j] = some plan ∧ FlatRel h plan pv := by
+  rw [FlatOp.eval] at ev
+  simp only [RcHeap.flatPlan,live]
+  cases hi : ps[i.toNat]? with
+  | none =>
+    rw [hi] at ev
+    cases ev
+    rw [missingField rows hi]
+    exact ⟨_,rfl,.array (.keep rows)⟩
+  | some x =>
+    obtain ⟨vx,hx,rx⟩ := projectRel rows hi
+    rw [hi] at ev
+    rw [hx]
+    cases hj : ps[j.toNat]? with
+    | none =>
+      rw [hj] at ev
+      cases ev
+      rw [missingField rows hj]
+      exact ⟨_,rfl,.array (.keep rows)⟩
+    | some y =>
+      obtain ⟨vy,hy,ry⟩ := projectRel rows hj
+      rw [hj] at ev
+      cases ev
+      rw [hy]
+      refine ⟨_,rfl,.array ?_⟩
+      simp only [List.map_set]
+      exact ((RowsRel.keep rows).set _ (.keep ry)).set _ (.keep rx)
+
+private theorem readPlan {a n i j d} (live : h.getCell a = .live n (.array vs))
+    (rows : ValRelList h vs ps) (k : Nat)
+    (ev : FlatOp.eval k (.read j d) [.array ps,.scalar i] = some pv) :
+    ∃ plan, h.flatPlan k (.read j d) [.ptr a,.scalar i] = some plan ∧ FlatRel h plan pv := by
+  rw [FlatOp.eval] at ev
+  simp only [RcHeap.flatPlan,live]
+  cases hi : ps[i.toNat]? with
+  | none =>
+    rw [hi] at ev
+    rw [missingField rows hi]
+    cases d <;> cases ev
+    exact ⟨_,rfl,.field (.scalar _)⟩
+  | some x =>
+    rw [hi] at ev
+    cases x <;> try contradiction
+    obtain ⟨vx,hx,rx⟩ := projectRel rows hi
+    cases rx with
+    | ctor _ cell fields =>
+      obtain ⟨v,hit,hv⟩ := projectRel fields ev
+      rw [hx]
+      simp only [cell,hit]
+      exact ⟨_,rfl,.field hv⟩
+
+theorem flatPlan {k : Nat} {op : FlatOp} (hr : ValRelList h vs ps)
+    (ev : FlatOp.eval k op ps = some pv) :
+    ∃ plan, h.flatPlan k op vs = some plan ∧ FlatRel h plan pv := by
+  cases op with
+  | reserve =>
+    rcases ps with _|⟨p,tail⟩ <;> try contradiction
+    cases p <;> try contradiction
+    cases tail <;> try contradiction
+    cases ev
+    cases hr with
+    | cons x xs => cases x; cases xs; exact ⟨_,rfl,.array .nil⟩
+  | literal =>
+    rw [FlatOp.eval] at ev
+    split at ev <;> try contradiction
+    rename_i ok
+    cases ev
+    rw [RcHeap.flatPlan,hr.length_eq,ite_eq_left ok]
+    exact ⟨_,rfl,.array (.group _ _ hr)⟩
+  | replicate =>
+    rcases ps with _|⟨p,xs⟩ <;> try contradiction
+    cases p <;> try contradiction
+    rw [FlatOp.eval] at ev
+    split at ev <;> try contradiction
+    rename_i len
+    cases ev
+    cases hr with
+    | cons x fields =>
+      cases x
+      rw [RcHeap.flatPlan,fields.length_eq,ite_eq_left len]
+      exact ⟨_,rfl,.array (.replicate _ fields)⟩
+  | push =>
+    rcases ps with _|⟨p,xs⟩ <;> try contradiction
+    cases p <;> try contradiction
+    rw [FlatOp.eval] at ev
+    split at ev <;> try contradiction
+    rename_i len
+    cases ev
+    cases hr with
+    | cons arr fields =>
+      cases arr with
+      | array _ live rows =>
+        simp only [RcHeap.flatPlan,live,fields.length_eq,len,↓reduceIte]
+        exact ⟨_,rfl,.array ((RowsRel.keep rows).append (.cons (.pack fields) .nil))⟩
+  | set =>
+    rcases ps with _|⟨p,tail⟩ <;> try contradiction
+    cases p <;> try contradiction
+    rcases tail with _|⟨i,xs⟩ <;> try contradiction
+    cases i <;> try contradiction
+    rw [FlatOp.eval] at ev
+    split at ev <;> try contradiction
+    rename_i len
+    cases ev
+    cases hr with
+    | cons arr tail =>
+      cases arr with
+      | array _ live rows =>
+        cases tail with
+        | cons idx fields =>
+          cases idx
+          simp only [RcHeap.flatPlan,live,fields.length_eq,len,↓reduceIte]
+          refine ⟨_,rfl,.array ?_⟩
+          split
+          · exact (RowsRel.keep rows).set _ (.pack fields)
+          · rename_i miss
+            rw [List.set_eq_of_length_le (by rw [List.length_map,rows.length_eq]; exact Nat.le_of_not_gt miss)]
+            exact .keep rows
+  | swap =>
+    rcases ps with _|⟨p,tail⟩ <;> try contradiction
+    cases p <;> try contradiction
+    rcases tail with _|⟨i,xs⟩ <;> try contradiction
+    cases i <;> try contradiction
+    rcases xs with _|⟨j,rest⟩ <;> try contradiction
+    cases j <;> try contradiction
+    cases rest <;> try contradiction
+    cases hr with
+    | cons arr tail =>
+      cases arr with
+      | array _ live rows =>
+        cases tail with
+        | cons u rest =>
+          cases rest with
+          | cons w emp => cases u; cases w; cases emp; exact swapPlan live rows k ev
+  | read j d =>
+    rcases ps with _|⟨p,tail⟩ <;> try contradiction
+    cases p <;> try contradiction
+    rcases tail with _|⟨i,xs⟩ <;> try contradiction
+    cases i <;> try contradiction
+    cases xs <;> try contradiction
+    cases hr with
+    | cons arr tail =>
+      cases arr with
+      | array _ live rows =>
+        cases tail with
+        | cons u emp => cases u; cases emp; exact readPlan live rows k ev
+
+private theorem Match.readAll {as : List AnfAtom} (m : Match h R pe s c e)
+    (ok : as.all c.peek = true) :
+    ∃ vs ps, as.mapM e.peekAtom = .ok vs ∧ evalPureAtoms pe as = some ps ∧ ValRelList h vs ps := by
+  induction as with
+  | nil => exact ⟨[],[],rfl,rfl,.nil⟩
+  | cons a as ih =>
+    rw [List.all_cons,Bool.and_eq_true] at ok
+    obtain ⟨hit,_,p,src,hr⟩ := m.read ok.1
+    obtain ⟨vs,ps,peek,ev,rel⟩ := ih ok.2
+    refine ⟨_::vs,p::ps,?_,?_,.cons hr rel⟩
+    · rw [List.mapM_cons,hit]
+      simp [Bind.bind,Except.bind,peek]
+      rfl
+    · rw [evalPureAtoms,src,ev]
+
+theorem flatSound {k : Nat} {op : FlatOp} {as : List AnfAtom} (m : Match h R pe s c e)
+    (b : Bank h R T e) (lo : c.loans = [])
+    (hc : checkRhs D c (.runtimeCall (.flat k op) as) = some d)
+    (ev : evalPureRhs (n+1) D pe (.runtimeCall (.flat k op) as) = some pv) :
+    RhsResult E (.runtimeCall (.flat k op) as) h e pe s c d R T pv := by
+  rw [checkRhs] at hc
+  split at hc <;> try contradiction
+  rename_i ok
+  obtain ⟨vs,ps,peek,src,rel⟩ := m.readAll ok.2
+  simp only [evalPureRhs,src,RuntimeOp.evalPure,Option.bind_eq_bind,Option.bind_some,ite_eq_left ok.1] at ev
+  obtain ⟨plan,ready,planned⟩ := flatPlan rel ev
+  obtain ⟨z,old,qs,take,mz,w,q,l,_,hold,_⟩ := m.takeAll hc
+  unfold Bank at b
+  rw [w,assocC,← q] at b
+  obtain ⟨v,j,store,hv,bj,kj⟩ := retainFlat b planned
+  rw [flipC] at bj
+  obtain ⟨g,drops,bg,fg⟩ := dropList bj (hold.map_rel fun x => kj _ _ x) (fun p _ => dropSound p)
+  refine ⟨v,g,z,drops.step ?_,fg.left _ _ hv (pinRef v),bg,
+    fun _ _ x pin => fg.right.right _ _ (kj _ _ x) pin,
+    (mz.keep kj).move fg.right (l.loans.trans lo),l⟩
+  intro fuel release
+  rw [evalRcRhs,ite_eq_left ok.1]
+  simp [Bind.bind,Except.bind,peek,ready,take,store,release]
+  rfl
+
 private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R pe s c e)
     (b : Bank h R T e) (lo : c.loans = []) (hc : checkRhs D c (.runtimeCall op as) = some d)
     (ev : evalPureRhs (n+1) D pe (.runtimeCall op as) = some pv) :
@@ -3266,27 +3568,7 @@ private theorem runtimeSound {op : RuntimeOp} {as : List AnfAtom} (m : Match h R
   unfold Bank at b
   cases op
   case numeric => exact numericSound m b lo hc ev
-  case flat k op =>
-    cases op <;> try contradiction
-    cases as with
-    | nil => contradiction
-    | cons cap xs =>
-      cases xs <;> try contradiction
-      simp only [checkRhs] at hc
-      split at hc <;> try contradiction
-      rename_i valid
-      cases hc
-      have width : 1 ≤ k ∧ k ≤ 8 := ⟨valid.1,valid.2.1⟩
-      have src : evalPureRhs (n+1) D pe (.arrayReserve cap) = some pv := by
-        rw [← ev]
-        cases he : evalPureAtom pe cap with
-        | none => simp [evalPureRhs,evalPureAtoms,he,RuntimeOp.evalPure]
-        | some v => cases v <;> simp [evalPureRhs,evalPureAtoms,he,RuntimeOp.evalPure,width,FlatOp.eval]
-      obtain ⟨v,g,z,⟨bound,run⟩,post⟩ := reserveSound (E := E) m b valid.2.2 src
-      refine ⟨v,g,z,⟨bound,?_⟩,post⟩
-      intro fuel le
-      rw [← run fuel le]
-      cases fuel <;> simp [evalRcRhs,width]
+  case flat => exact flatSound m b lo hc ev
   all_goals cases as <;> simp only [checkRhs] at hc <;> try contradiction
   · rename_i x
     cases hc
@@ -3616,17 +3898,6 @@ private theorem freeStep {k t : Nat} (ih : Sim D E n k)
   apply resultPre (fun _ _ hw _ => kj _ _ hw) (ih ck (mz.keep kj) bj oj ev)
   intro k v g hg
   simp [evalRcExp,tc,hd,Bind.bind,Except.bind,hg]
-
-private theorem projectRel {i : Nat} (hr : ValRelList h vs ps) (hp : ps[i]? = some pv) :
-    ∃ r, vs[i]? = some r ∧ ValRel h r pv := by
-  induction vs generalizing i ps with
-  | nil => cases hr; simp at hp
-  | cons v vs ih =>
-    cases hr with
-    | cons hv ht =>
-      cases i with
-      | zero => simp at hp; subst pv; exact ⟨_,rfl,hv⟩
-      | succ i => exact ih ht hp
 
 private theorem projection {i y : Nat} (m : Match h R pe s c e)
     (ha : c.peek (.var y) = true)

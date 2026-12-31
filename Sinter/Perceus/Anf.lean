@@ -1244,6 +1244,74 @@ theorem tooth_ref_heap :
     h.evalRef 8 .put [.ptr 1,.scalar 0] = .error .typeMismatch :=
   ⟨rfl,rfl,rfl,(by intro h; cases h),rfl⟩
 
+/-- Flat updates transfer just the old array. All fields, including the
+    indices, are read before the transfer, so even aliases remain valid. -/
+def FlatOp.ownedArgs (op : FlatOp) (as : List AnfAtom) :=
+  as.take (if op.consumes then 1 else 0)
+
+/-- A logical row either shares an old value or groups borrowed columns.
+    Only the reference interpreter materializes these row constructors.
+    The native slab stores their words inline. -/
+inductive RcRow where
+  | keep (v : RcVal)
+  | pack (vs : List RcVal)
+
+inductive RcFlat where
+  | field (v : RcVal)
+  | array (rows : List RcRow)
+
+def RcRow.group (k : Nat) : Nat → List RcVal → List RcRow
+  | 0, _ => []
+  | n+1, xs => .pack (xs.take k) :: group k n (xs.drop k)
+
+def RcHeap.flatPlan (h : RcHeap) (k : Nat) : FlatOp → List RcVal → Option RcFlat
+  | .reserve, [.scalar _] => some (.array [])
+  | .literal, xs =>
+    if xs.length % k = 0 then some (.array (RcRow.group k (xs.length / k) xs)) else none
+  | .replicate, .scalar n :: xs =>
+    if xs.length = k then some (.array (List.replicate n.toNat (.pack xs))) else none
+  | .push, .ptr a :: xs => do
+    let .live _ (.array rows) := h.getCell a | none
+    if xs.length = k then some (.array (rows.map RcRow.keep ++ [.pack xs])) else none
+  | .set, .ptr a :: .scalar i :: xs => do
+    let .live _ (.array rows) := h.getCell a | none
+    if xs.length = k then some (.array ((rows.map RcRow.keep).set i.toNat (.pack xs))) else none
+  | .swap, [.ptr a,.scalar i,.scalar j] => do
+    let .live _ (.array rows) := h.getCell a | none
+    let swapped := match rows[i.toNat]?, rows[j.toNat]? with
+      | some x, some y => (rows.set i.toNat y).set j.toNat x
+      | _, _ => rows
+    some (.array (swapped.map RcRow.keep))
+  | .read j d, [.ptr a,.scalar i] => do
+    let .live _ (.array rows) := h.getCell a | none
+    match rows[i.toNat]? with
+    | some (.ptr p) =>
+      let .live _ (.ctor _ xs) := h.getCell p | none
+      return .field (← xs[j]?)
+    | none => return .field (.scalar (← d))
+    | _ => none
+  | _, _ => none
+
+def RcHeap.retainRow (h : RcHeap) : RcRow → Except RcFault (RcVal × RcHeap)
+  | .keep v => do return (v,← h.dupVal v)
+  | .pack vs => do
+    let (a,g) := (← h.dupVals vs).allocFresh (.ctor 0 vs)
+    return (.ptr a,g)
+
+def RcHeap.retainRows (h : RcHeap) : List RcRow → Except RcFault (List RcVal × RcHeap)
+  | [] => .ok ([],h)
+  | r :: rs => do
+    let (xs,g) ← h.retainRows rs
+    let (x,j) ← g.retainRow r
+    return (x :: xs,j)
+
+def RcHeap.retainFlat (h : RcHeap) : RcFlat → Except RcFault (RcVal × RcHeap)
+  | .field v => do return (v,← h.dupVal v)
+  | .array rows => do
+    let (vs,g) ← h.retainRows rows
+    let (a,j) := g.allocFresh (.array vs)
+    return (.ptr a,j)
+
 /-- Both array layouts borrow the capacity and own only the initialized
     prefix. Reserving space starts with one live shell and no children. -/
 def RcHeap.reserveArray (h : RcHeap) (env : RcEnv) (cap : AnfAtom) :
@@ -1317,8 +1385,15 @@ def evalRcRhs (fuel : Nat) (decls : List AnfFunDecl) (h : RcHeap) (env : RcEnv) 
     | .runtimeCall (.natLiteral n) [] =>
       let (v,g) := h.storePayload (.encode n)
       .ok (v,g,env)
-    | .runtimeCall (.flat k .reserve) [cap] =>
-      if 1 ≤ k ∧ k ≤ 8 then h.reserveArray env cap else .error .typeMismatch
+    | .runtimeCall (.flat k op) args =>
+      if 1 ≤ k ∧ k ≤ 8 then do
+        let vs ← args.mapM env.peekAtom
+        let some plan := h.flatPlan k op vs | throw .typeMismatch
+        let (old,rest) ← env.consumeAtoms (op.ownedArgs args)
+        let (out,g) ← h.retainFlat plan
+        let after ← g.dropVals fuel' old
+        return (out,after,rest)
+      else .error .typeMismatch
     | .runtimeCall (.ref op) args => do
       let (vs,rest) ← env.consumeAtoms args
       let (out,after) ← h.evalRef fuel' op vs
@@ -2276,8 +2351,9 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
         | .atom (.var x) => ([x], [])
         | .runtimeCall .objectTag fs => ([],fs.filterMap atomVarOpt)
         | .runtimeCall (.flat _ op) fs =>
-          let n := if op.consumes then 1 else 0
-          ((fs.take n).filterMap atomVarOpt, (fs.drop n).filterMap atomVarOpt)
+          -- Borrowed operands are resolved before the array transfer.
+          -- rhsTouchesVar keeps them alive through this instruction.
+          ((op.ownedArgs fs).filterMap atomVarOpt, [])
         | .runtimeCall (.bytes op) fs =>
           let n := if op.consumes then 1 else 0
           ((fs.take n).filterMap atomVarOpt, (fs.drop n).filterMap atomVarOpt)

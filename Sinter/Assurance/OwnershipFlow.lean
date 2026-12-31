@@ -22,7 +22,10 @@ inductive Op : AnfRhs → List AnfAtom → Prop where
   | nat (n) : Op (.runtimeCall (.natLiteral n) []) []
   | bytes (bs) : Op (.runtimeCall (.literal bs) []) []
   | reserve (cap) : Op (.arrayReserve cap) []
-  | flatReserve (k cap) (width : 1 ≤ k ∧ k ≤ 8) : Op (.runtimeCall (.flat k .reserve) [cap]) []
+  | flat (k op args) (width : 1 ≤ k ∧ k ≤ 8) : Op (.runtimeCall (.flat k op) args) (op.ownedArgs args)
+
+theorem Op.flatReserve (k cap) (width : 1 ≤ k ∧ k ≤ 8) :
+    Op (.runtimeCall (.flat k .reserve) [cap]) [] := .flat _ _ _ width
 
 variable {D : Decls} {bs os : Vars} {r : AnfRhs} {as : List AnfAtom} {x : AnfVar}
   {p b : AnfExp} {rep : SlotRep}
@@ -36,7 +39,8 @@ theorem Op.touch (op : Op r as) {i : AnfVar} (h : i ∈ vars as) : rhsTouchesVar
     have hit (xs : List AnfAtom) (g : AnfAtom.var i ∈ xs) : xs.any (atomTouchesVar i) = true :=
       List.any_eq_true.mpr ⟨_,g,by simp [atomTouchesVar]⟩
     have t := hit as ha
-    cases op <;> simp [rhsTouchesVar] at t ⊢ <;> exact t
+    cases op <;> simp [rhsTouchesVar] at t ⊢ <;>
+      first | exact t | exact List.any_eq_true.mp (hit _ (List.mem_of_mem_take ha))
 
 theorem peek {a : AnfAtom} {ls : Vars} {ts : List (Nat × Nat)}
     (h : ∀ i, atomTouchesVar i a = true → i ∈ os ∨ i ∈ bs) :
@@ -66,10 +70,12 @@ theorem Op.check {ts : List (Nat × Nat)} (op : Op r as) {zs : Vars}
     have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs) read
     rw [checkRhs,pa]
     exact t
-  | flatReserve k a width =>
-    have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs)
-      (fun i hi => read i (by simp [rhsTouchesVar,hi]))
-    rw [checkRhs,ite_eq_left ⟨width.1,width.2,pa⟩]
+  | flat k op args width =>
+    have pa : args.all (Ctx.peek {owned := zs,borrowed := bs,reuse := ts}) = true := by
+      apply List.all_eq_true.mpr
+      intro a ha
+      exact peek (fun i hi => read i (List.any_eq_true.mpr ⟨a,ha,hi⟩))
+    rw [checkRhs,ite_eq_left ⟨width,pa⟩]
     exact t
   | _ => exact t
 
@@ -97,10 +103,6 @@ theorem emitted (J : JoinEnv) (op : Op r as) (fresh : x ∉ os) (D : Decls) (n f
   have no (g l : AnfVar → Bool) : ((os.filter g).filter l).contains x = false := by
     simp [fresh]
   have fl (xs : Vars) : xs.filter (fun _ => true) = xs := List.filter_eq_self.mpr (by simp)
-  have borrowed (a : AnfAtom) (i : Nat) :
-      ([a].filterMap atomVarOpt).contains i = [a].any (atomTouchesVar i) := by
-    apply Bool.eq_iff_iff.mpr
-    cases a <;> simp [atomVarOpt,atomTouchesVar]
   cases op
   case' move a => cases a
   all_goals
@@ -108,11 +110,7 @@ theorem emitted (J : JoinEnv) (op : Op r as) (fresh : x ∉ os) (D : Decls) (n f
       List.head?_cons,Option.getD_some,List.partition_eq_filter_filter,Bool.false_and,
       Bool.not_false,Bool.true_and,Bool.false_or,Bool.and_false,List.contains_nil,no,fl,Bool.false_eq_true,
       Bool.and_true,Option.isSome_none,Option.any_none,↓reduceIte]
-    first | exact ⟨_,rfl⟩
-          | simp only [FlatOp.consumes,↓reduceIte,List.drop_zero,List.take_zero,
-              List.filterMap_nil,List.contains_nil,borrowed,rhsTouchesVar,Bool.not_false,
-              Bool.true_and,Bool.and_self,Bool.or_self,no,Bool.false_eq_true]
-            exact ⟨_,rfl⟩
+    exact ⟨_,rfl⟩
 
 theorem letCore {J : JoinEnv} {js : Joins} {ts : List (Nat × Nat)} (op : Op r as)
     (fresh : x ∉ os ∧ x ∉ bs) (free : x ∉ reserved js) (disjoint : x ∉ vars as)
@@ -211,7 +209,7 @@ theorem Op.live {s : VarBits} (op : Op r as) (ok : s.Valid) :
   | apply f xs | dispatch _ f xs => exact atoms_live (f::xs) ok
   | nat | bytes => exact ⟨ok,fun _ => rfl⟩
   | reserve cap => exact atom_live cap ok
-  | flatReserve _ cap _ => exact atoms_live [cap] ok
+  | flat _ _ args _ => exact atoms_live args ok
 
 theorem retStep {J : JoinEnv} {js : Joins} {a : AnfAtom} (nd : os.Nodup)
     (read : ∀ i, atomTouchesVar i a = true → i ∈ os ∨ i ∈ bs)
