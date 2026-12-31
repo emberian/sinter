@@ -384,7 +384,8 @@ EOF
     # These overrides use only stock imports, including the serialized trie and cache types.
     "$stock/bin/lean" -R "$hooks/src" -c DiscrTree.c "$hooks/src/Lean/Meta/DiscrTree/Main.lean"
     "$stock/bin/lean" -R "$hooks/src" -c SynthInstance.c "$hooks/src/Lean/Meta/SynthInstance.lean"
-    for mod in WHNF ExprDefEq DiscrTree SynthInstance; do
+    "$stock/bin/lean" -R "$hooks/src" -c CompilerM.c "$hooks/src/Lean/Compiler/IR/CompilerM.lean"
+    for mod in WHNF ExprDefEq DiscrTree SynthInstance CompilerM; do
         "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$mod.c" -o "$mod.o"
     done
 )
@@ -398,7 +399,7 @@ objcopy --redefine-sym __isoc23_strtoull=strtoull "$root/obj/checker.o"
 link_lean_tool() {
     "$stock/bin/leanc" --sysroot=/ "$@" "$obj/Replay.o" "$obj/checker.o" "$obj/environment.o" \
         "$obj/instantiate.o" "$obj/abstract.o" "$obj/instantiate_mvars.o" \
-        "$obj/dynlib.o" "$obj/interpreter.o" "$obj/module.o" \
+        "$obj/dynlib.o" "$obj/interpreter.o" "$obj/CompilerM.o" "$obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
 # Resolve the elaborator overrides before searching libLean.a.

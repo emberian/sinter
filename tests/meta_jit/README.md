@@ -75,6 +75,14 @@ processes. Timed samples run without tracing. The proof timings alternate
 stock-first and JIT-first in fresh processes, including startup, elaboration,
 checking and serialization. The disabled mode provides an untimed control.
 
+Disabling the JIT still runs the fork's interpreter. It dispatches common
+Nat operations, string equality and array size directly to Lean's runtime.
+The ABI probe compares both modes with stock on large naturals and borrowed
+strings containing embedded NULs. The lazy-loading test also switches
+between environments with different definitions of the same constant.
+Only array positions survive those switches as lookup hints. Each lookup
+checks the current declaration name.
+
 Omit `--proof-only` for the full suite, including timings for the disabled
 mode, model counter, rewriter and tally macro. Use `--runs 0` for differential
 checks alone. Optional arguments include `--plugin PATH` for the library override,

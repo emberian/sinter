@@ -133,6 +133,11 @@ def run(args, wd):
         print(trace.strip(), flush=True)
     stock, _ = traced('stock', 'Checks')
     expected = digest('Checks')
+    # Exercise the interpreter's direct primitives for every operand pair,
+    # including inputs that would normally reach a compiled entry.
+    plain, stderr = traced('disabled', 'Checks')
+    require(stock == plain and expected == digest('Checks') and '[sinter-meta]' not in stderr,
+            'interpreter primitive mismatch')
     jit, trace = traced('jit', 'Checks')
     require(stock == jit and 'probe ' in jit and expected == digest('Checks'), 'ABI mismatch')
     print('Checks', expected, flush=True)

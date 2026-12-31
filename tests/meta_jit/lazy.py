@@ -139,6 +139,29 @@ unsafe def reload : IO Unit :=
     assert run.stderr.count('[sinter-meta] step published\n') == 2, run
     assert re.findall(r'step native hits=(\d+)', run.stderr) == ['1', '4'] * 2, run
 
+# Load new definitions under the same name, both at the original index
+# and in a larger table. No declaration may escape its environment.
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    opts = dict(env, LEAN_PATH='.', LEAN_SINTER_DISABLE='1')
+    for name, padding, result in [('First', 0, 37), ('Other', 0, 54), ('Next', 128, 91)]:
+        defs = ''.join(f'def pad{i} : Nat := {i}\n' for i in range(padding))
+        (path / f'{name}.lean').write_text(defs + f'def changed : Nat := {result}\n')
+        subprocess.run([exe, '-j1', '-o', name + '.olean', name + '.lean'], cwd=tmp,
+                       env=opts, check=True)
+    (path / 'Switch.lean').write_text('''import Lean.Environment
+open Lean
+unsafe def readChanged (mod : Name) : IO Unit :=
+  withImportModules #[{module := mod, isMeta := true}] {} fun env => do
+    let n ← IO.ofExcept (env.evalConst Nat {} `changed)
+    IO.println n
+#eval do
+  for m in [`First, `Other, `Next, `Next, `First] do readChanged m
+''')
+    run = subprocess.run([exe, '-j1', 'Switch.lean'], cwd=tmp, env=opts,
+                         capture_output=True, text=True)
+    assert run.returncode == 0 and run.stdout.split() == ['37', '54', '91', '91', '37'], run
+
 # Exercise real closed quotations and initialized module state. The floating
 # point conversions must honor the runtime's canonical NaN representation.
 with tempfile.TemporaryDirectory() as tmp:

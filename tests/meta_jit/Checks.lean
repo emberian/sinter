@@ -78,6 +78,16 @@ def checks : IO Unit := do
     for y in cases do
       IO.println (natOps x y)
 
+-- Check equality through embedded NULs, then reuse the borrowed values.
+@[noinline] def compareEntries (xs : @& Array String) (x y : @& String) :=
+  (xs.size, decide (x = y))
+
+#eval show IO Unit from do
+  let xs := #["", "α\x00β", "α\x00γ", "α\x00β"]
+  for x in xs do
+    for y in xs do
+      IO.println (compareEntries xs x y, x.utf8ByteSize, y.utf8ByteSize)
+
 end Probe
 
 #models emptyModels : 4 [] = 16
