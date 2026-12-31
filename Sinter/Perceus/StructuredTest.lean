@@ -475,6 +475,29 @@ private def openedProduct : AnfModule :=
     let args := [PureVal.scalar c,.ctor 0 ((List.range 12).map fun i => .scalar i.toUInt64)]
     evalPureModule 64 m args == some (.scalar (if c == 0 then 11 else 0))
 
+-- A parser-like worker returns a boxed success or a boxed error after
+-- calling a helper. Opening its caller's case can remove either shell.
+private def checkedResult (unboxedError : Bool) : AnfModule :=
+  let params := [(0,BorrowMode.owned)]
+  let consumer := AnfExp.letVal 1 (.directCall 1 [.var 0])
+    (.cases 1 [.mk 0 false [2,3] (.ret (.var 3)),
+      .mk 1 false [4] (.ret (.var 4))] none)
+  let error := if unboxedError then AnfExp.ret (.scalar 1)
+    else .letVal 3 (.ctorBox 1 [.scalar 37]) (.ret (.var 3))
+  let producer := AnfExp.letVal 1 (.directCall 2 [.var 0]) <|
+    .ifScalar (.var 0) (.letVal 2 (.ctorBox 0 [.var 0,.var 1]) (.ret (.var 2))) error
+  ⟨[{name := "consume",params,body := consumer},
+    {name := "parse",params,body := producer},
+    {name := "advance",params,body := .letVal 1 (.prim .add (.var 0) (.scalar 1)) (.ret (.var 1))}],0⟩
+
+#guard
+  let src := checkedResult false
+  let dst := prepare src
+  constructed src.funcs[1]!.body &&
+    !(constructed (checkedResult true).funcs[1]!.body) &&
+    Specialize.rcMeasure src 0 == some (37,1) && Specialize.rcMeasure dst 0 == some (37,0) &&
+    Specialize.rcMeasure src 41 == some (42,1) && Specialize.rcMeasure dst 41 == some (42,0)
+
 -- A raw copy can disappear only when its source has the same ABI.
 private def copySlot (src : SlotRep) : AnfExp :=
   let d : AnfFunDecl := {

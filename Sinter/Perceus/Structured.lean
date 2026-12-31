@@ -185,14 +185,95 @@ private def hasFlat := anyRhs fun
   | .runtimeCall (.flat ..) _ => true
   | _ => false
 
-/-- Require a product on every exit. An exhaustive record match adds
-one operation. Its field binders are aliases, charged separately by
-the inliner's absolute size and growth limits. -/
-private def productSize : AnfExp → Option Nat
-  | .letVal x (.ctorBox ..) (.ret (.var y)) _ => if x == y then some 2 else none
-  | .letVal _ _ b _ | .cases _ [.mk _ false _ b] none => (productSize b).map (· + 1)
-  | .ifScalar _ l r => do return 1 + (← productSize l) + (← productSize r)
-  | _ => none
+/-- Look through helper calls, nested matches and join points. Opening a
+producer with scalar exits can duplicate a continuation without removing
+any allocation on those exits. Require a constructed value on every return. -/
+private def returnsLocal (x : Nat) : AnfRhs → AnfExp → Bool
+  | .ctorBox .., .ret (.var y) => x == y
+  | _, _ => false
+
+mutual
+def constructed : AnfExp → Bool
+  | .letVal x r b _ => returnsLocal x r b || constructed b
+  | .ifScalar _ a b | .jp _ _ a b => constructed a && constructed b
+  | .jmp .. => true
+  | .cases _ as d => constructedArms as && d.all constructed
+  | _ => false
+def constructedArms : List AnfAlt → Bool
+  | [] => true
+  | .mk _ _ _ e :: as => constructed e && constructedArms as
+end
+
+private theorem selected_constructed {as : List AnfAlt} {v : PureVal} {xs vs b}
+    (all : constructedArms as = true) (hit : findMatchingPureAlt v as = some (xs,vs,b)) :
+    constructed b = true := by
+  induction as with
+  | nil => contradiction
+  | cons a as ih =>
+    obtain ⟨t,sc,ps,e⟩ := a
+    rw [constructedArms, Bool.and_eq_true] at all
+    cases sc <;> cases v <;> simp only [findMatchingPureAlt] at hit <;> try exact ih all.2 hit
+    all_goals
+      split at hit
+      · cases hit; exact all.1
+      · exact ih all.2 hit
+
+/-- A jump inherits the property from its actual destination. This also
+covers recursive joins at arbitrary fuel, without assuming termination. -/
+theorem constructed_result {ds : Table} {e : AnfExp} {ρ : PureEnv} {js : Stack}
+    {n : Nat} {v : PureVal}
+    (ok : constructed e = true) (stack : ∀ j ∈ js, constructed j.jpBody = true)
+    (run : evalPureExp n ds ρ js e = some v) :
+    ∃ t xs, v = .ctor t xs := by
+  induction n generalizing e ρ js with
+  | zero => contradiction
+  | succ n ih =>
+    cases e <;> simp only [constructed,Bool.false_eq_true,Bool.and_eq_true,Bool.or_eq_true] at ok
+    case letVal x r b rep =>
+      rw [evalPureExp] at run
+      split at run <;> try contradiction
+      rcases ok with localRet | later
+      · unfold returnsLocal at localRet
+        split at localRet <;> try contradiction
+        rename_i t xs y hw
+        have eq := eq_of_beq localRet
+        subst y
+        cases n with
+        | zero => contradiction
+        | succ n =>
+          rw [evalPureRhs] at hw
+          obtain ⟨fields,_,rfl⟩ := Option.map_eq_some_iff.mp hw
+          simp only [evalPureExp,evalPureAtom,lookup,ite_true,Option.some.injEq] at run
+          exact ⟨_,_,run.symm⟩
+      · exact ih later stack run
+    case ifScalar =>
+      rw [evalPureExp] at run
+      split at run <;> try contradiction
+      split at run
+      · exact ih ok.1 stack run
+      · exact ih ok.2 stack run
+    case jp =>
+      rw [evalPureExp] at run
+      apply ih ok.2 _ run
+      intro j hj
+      rcases List.mem_cons.mp hj with rfl | hj
+      · exact ok.1
+      · exact stack j hj
+    case jmp =>
+      rw [evalPureExp] at run
+      split at run <;> try contradiction
+      rename_i j vs hit _
+      split at run <;> try contradiction
+      exact ih (stack j (List.mem_of_find?_eq_some hit)) stack run
+    case cases =>
+      rw [evalPureExp.eq_def] at run
+      dsimp only at run
+      split at run <;> try contradiction
+      split at run
+      · rename_i xs vs b hit
+        exact ih (selected_constructed ok.1 hit) stack run
+      · split at run <;> try contradiction
+        exact ih (by simpa using ok.2) stack run
 
 mutual
 private def adjacent : AnfExp → List Nat
@@ -254,18 +335,27 @@ private def consumes (flat : Bool) (g : Nat) (d : AnfFunDecl) (heads : List Spec
 
 def producers (ds : Table) : List (Nat × Inline.Plan) :=
   let table := ds.toArray
+  -- Calls and captures both count as edges. Do not open a cycle just
+  -- because an intermediate helper hides the recursive call.
+  let graph := table.map (Inline.edges ·.body)
+  let recursive := VarBits.ofList <| (Inline.components graph).flatMap fun
+    | [f] => if graph[f]!.contains f then [f] else []
+    | group => group
   ds.zipIdx.filterMap fun (d,i) =>
     let near := adjacent d.body
     let flat := hasFlat d.body
     let maxSize := if flat then 160 else 72
+    -- A case can remove several nested shells, unlike a projection.
+    -- Leave the inliner's whole-body bound and growth check in force.
+    let caseSize := max maxSize 96
     let sites := (SpecConstr.scan 0 [] d.body).calls
     let active := sites.filterMap fun (g,hs) => do
       let callee ← table[g]?
       let size := Inline.size callee.body
-      guard (i != g && size ≤ maxSize)
-      let product := near.contains g && (productSize callee.body).any (· ≤ 30) &&
-        (Inline.edges callee.body).isEmpty
-      guard (product || consumes flat g callee hs || (size ≤ 5 && factory callee.body))
+      guard (i != g && size ≤ caseSize)
+      let product := near.contains g && !recursive.contains g && constructed callee.body
+      guard (product || (size ≤ maxSize && consumes flat g callee hs) ||
+        (size ≤ 5 && factory callee.body))
       return g
     if active.isEmpty then none else
       -- Recursive dispatch can consume a whole tree of known constructors.
@@ -277,8 +367,8 @@ def producers (ds : Table) : List (Nat × Inline.Plan) :=
       let growth := if dispatch || flat then
           min (if flat then 190 else 768) (144 + 24 * (Specialize.count ⟨[d],0⟩).box)
         else 144
-      let cost := maxSize + 16
-      some (i,{cost := fun _ g => if active.contains g then cost else 0,
+      let cost := fun g => (if near.contains g then caseSize else maxSize) + 16
+      some (i,{cost := fun _ g => if active.contains g then cost g else 0,
                hot := false, growth})
 
 private def limits : Specialize.Limits := {fuseCases := true}
@@ -297,9 +387,9 @@ def exposeWith (map : DeclMap) : Nat → AnfModule → AnfModule
 
 abbrev expose := exposeWith List.map
 
-theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVal) :
-    (∃ i, evalPureModule i m args = some v) ↔
-    (∃ i, evalPureModule i (expose k m) args = some v) := by
+theorem expose_calls (k : Nat) (m : AnfModule) (f : Nat) (args : List PureVal) (v : PureVal) :
+    (∃ i, C m.funcs f args i = some v) ↔
+    (∃ i, C (expose k m).funcs f args i = some v) := by
   induction k generalizing m with
   | zero => rfl
   | succ k ih =>
@@ -307,8 +397,27 @@ theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVa
     dsimp only
     split
     · rfl
-    · exact (Inline.sweep_sound _ m.funcs m.entryFunc args v).trans
-        ((Specialize.simplify_sound _ limits args v).trans (ih _))
+    · let ds := Inline.sweep m.funcs (producers m.funcs)
+      exact (Inline.sweep_sound (producers m.funcs) m.funcs f args v).trans
+        ((Specialize.simplify_sound ⟨ds,f⟩ limits args v).trans
+          (ih (simplifyWith List.map {m with funcs := ds})))
+
+private theorem expose_entry (k : Nat) (m : AnfModule) : (expose k m).entryFunc = m.entryFunc := by
+  induction k generalizing m with
+  | zero => rfl
+  | succ k ih =>
+    rw [expose,exposeWith]
+    dsimp only
+    split
+    · rfl
+    · exact ih _
+
+theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m args = some v) ↔
+    (∃ i, evalPureModule i (expose k m) args = some v) := by
+  have h := expose_calls k m m.entryFunc args v
+  conv at h => rhs; rw [← expose_entry k m]
+  exact h
 
 /-- Preserve the closed producer before CPR replaces its case by saved
 lanes. Further specialization operates on the existing procedure table. -/
@@ -363,6 +472,18 @@ theorem contifyLifted_sound (m : AnfModule) (exports : List Nat) (f : Nat)
   (Inline.sweep_sound (liftedPlan m.funcs (m.entryFunc :: exports)) m.funcs f args v).trans
     (FlatArrayRep.sound {m with
       funcs := Inline.sweep m.funcs (liftedPlan m.funcs (m.entryFunc :: exports))} exports f args v)
+
+/-- The two passes used together before ownership preserve every callable
+ordinal, including exports other than the designated entry. The caller
+may supply any pure values and observe any terminating result. -/
+theorem prepare_contify_calls (m : AnfModule) (exports : List Nat) (f : Nat)
+    (args : List PureVal) (v : PureVal) :
+    (∃ i, C m.funcs f args i = some v) ↔
+    (∃ i, C (contifyLifted (prepare m) exports).funcs f args i = some v) :=
+  (LoopInvariant.sound ⟨m.funcs,f⟩ args v).trans
+    ((Specialize.simplify_sound ⟨(LoopInvariant.run m).funcs,f⟩ limits args v).trans
+      ((expose_calls 6 (simplifyWith List.map (LoopInvariant.run m)) f args v).trans
+        (contifyLifted_sound (prepare m) exports f args v)))
 
 private def makesRecord := anyRhs fun
   | .ctorBox 0 (_::_::_) => true
