@@ -16,12 +16,12 @@ open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Loader RegGraph
 
 def pc (entry : Nat) : Addr := BitVec.ofNat 64 (xBase + entry)
 
-private def save (code : ByteArray) (p : Addr) : Bool :=
+def save (code : ByteArray) (p : Addr) : Bool :=
   bytes code p (Trjitt.Emit.X64Encoder.push64 r15) &&
   bytes code (p.add 2) (mov64rr r15 rdi) &&
   bytes code ((p.add 2).add 3) (mov64rr rdi r15)
 
-private def afterSave (p : Addr) := ((p.add 2).add 3).add 3
+def afterSave (p : Addr) := ((p.add 2).add 3).add 3
 
 def tail (code : ByteArray) (entry target : Nat) : Bool :=
   let p := pc entry
@@ -34,12 +34,12 @@ def tail (code : ByteArray) (entry target : Nat) : Bool :=
 
 variable {L : Layout} {target : Nat}
 
-private def savedRegs (g : Gprs) :=
+def savedRegs (g : Gprs) :=
   let g := g.set rsp (g.rsp - 8)
   let g := g.set r15 (g.get rdi)
   g.set rdi (g.get r15)
 
-private theorem save_ok {p : Addr} (g : Gprs)
+theorem save_ok {p : Addr} (g : Gprs)
     (ok : save L.code p = true) (iso : LogicalRelation.Isolated L.vs)
     (room : 8 ≤ L.reserve) :
     Block L p g [0x100] (afterSave p) (savedRegs g) [g.r15,0x100] := by
@@ -106,39 +106,13 @@ theorem execute_tail {m : SinterModule} {graph : Graph Ins} {fuel hi snaps out}
       keep r13 (by decide),keep r14 (by decide),keep r15 (by decide)⟩ sn _ post.live o quiet k
   exact ⟨last,(pre.trans path).trans stop,exit⟩
 
-private def relay (fn : SinterFunc) : Option UInt16 :=
-  forward fn <|> observedForward fn
-
-private theorem relay_source {m : SinterModule} {args vs fuel fn dest out}
-    (row : m.funcs[m.entryFunc.toNat]? = some fn)
-    (ok : relay fn = some dest) (arityTarget : arity {m with entryFunc := dest} = 1)
-    (ev : evalModule fuel m args vs = some out) :
-    ∃ k hi snaps, invoke k {m with entryFunc := dest} args vs hi snaps = some out := by
-  rw [← invoke_entry] at ev
-  cases fuel with
-  | zero => rw [invoke_zero] at ev; contradiction
-  | succ fuel =>
-    cases h : forward fn with
-    | some j =>
-      have e : j = dest := Option.some.inj (by simpa [relay,h] using ok)
-      subst j
-      obtain ⟨_,hi,run⟩ := invoke_forward row h arityTarget ev
-      exact ⟨fuel,hi,[],run⟩
-    | none =>
-      have e : observedForward fn = some dest := by simpa [relay,h] using ok
-      cases fuel with
-      | zero => rw [invoke_observedForward_one row e] at ev; contradiction
-      | succ fuel =>
-        obtain ⟨_,hi,sn,run⟩ := invoke_observedForward row e arityTarget ev
-        exact ⟨fuel,hi,sn,run⟩
-
 /-- The selected caller forwards a single argument through a resolved
 near jump. The callee may implement any checked scalar control graph. -/
 def validate (m : SinterModule) (code : ByteArray) (w : X64.X64ModWitness) : Bool :=
   match m.funcs[m.entryFunc.toNat]? with
   | none => false
   | some fn =>
-    match relay fn with
+    match relayTarget fn with
     | none => false
     | some dest =>
       let target := {m with entryFunc := dest}
@@ -164,7 +138,8 @@ theorem validate_sound {m code w origin img args vs k out reserve table sp}
   rename_i dest jump
   simp only [Bool.and_eq_true,beq_iff_eq] at ok
   obtain ⟨⟨⟨_,arityTarget⟩,wrapper⟩,body⟩ := ok
-  obtain ⟨fuel,hi,sn,run⟩ := relay_source row jump arityTarget ev
+  rw [← invoke_entry] at ev
+  obtain ⟨_,fuel,hi,sn,run⟩ := invoke_relay row jump arityTarget ev
   unfold RegGraph.validate at body
   cases hg : inferGraph {m with entryFunc := dest} w with
   | none => rw [hg] at body; contradiction
