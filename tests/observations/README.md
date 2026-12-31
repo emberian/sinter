@@ -81,6 +81,60 @@ graphs cannot be used to attribute a disappearing request to a rewrite.
 Verify the resulting worker, its machine code, its dynamic reach and its
 effect on the whole program separately.
 
+## Synthesize a representation from an observation
+
+```lean
+import Sinter.Elab.ObservationFinite
+
+def valid (n : Nat) : Bool :=
+  [10,11,12,13,14,15,16,17,18,19,2000000].contains n && ![12,14].contains n
+
+def priceIfValid (n : Nat) := if valid n then 8 else 3
+
+synthesize_observations_for priceIfValid
+#print valid_finite
+#print axioms valid_finite_correct
+```
+
+The opt-in command walks the entry’s definition dependencies before
+erasure. It considers up to 512 project definitions, skips existing csimp
+replacements, and reports how many candidates it tried and installed.
+Use `synthesize_observation valid as fastValid` instead to request one
+particular replacement with diagnostics on unsupported inputs. For a
+separate compilation unit, import the original program into a module
+containing the command and include that module and
+`Sinter/Core/ObservationFinite.olean` in the compiler inputs. The module
+containing the command supplies the proof and the generated function.
+
+The initial fragment is a monomorphic `Nat → Bool` question, optionally
+preceded by a nullary enumeration of up to 16 constructors. Each branch
+combines closed Nat list membership, Boolean constants, conjunction,
+disjunction and negation. Each must contain a membership observation.
+Custom equality is accepted only when the resulting function is
+definitionally equal to the reflected question with ordinary Nat equality.
+
+1. Derive a default answer and a finite superset of inputs where it
+   might change. Evaluate the **combined** question on that support.
+   Drop duplicates, holes and cancellations before choosing any encoding.
+2. [Search](../../Sinter/Elab/ObservationFinite.lean) the sorted exceptions
+   by dynamic programming. A single equality costs one unit and a guarded
+   64-bit mask costs four. These are heuristic weights. Huge gaps between
+   keys need no padding. The current budget is 256 source entries and 16
+   output blocks per branch.
+3. [Validate](../../Sinter/Core/ObservationFinite.lean) agreement on the
+   union of the source and target supports. An extra set bit between
+   source entries must fail. A single theorem covers the infinite
+   complement. Lean checks the resulting equality on the original
+   definition and emitted expression before csimp registration.
+
+The search has no global profitability guarantee or profile feedback.
+It cannot yet handle open sets, general recursion or an arbitrary Bool
+program. [Controls](../ObservationFinite.lean) exercise true and false
+defaults, sparse and dense mixtures, cancellation, unexpected equality
+instances, invalid layouts, and repeated discovery. The native gate
+compares rule selection, executable contents and outputs with csimp
+disabled and enabled.
+
 ## Which contract to use
 
 [Observation.lean](../../Sinter/Core/Observation.lean) defines the common
@@ -211,7 +265,7 @@ Run on a configured Lean build host from the repository root.
 ```sh
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
-  Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationPlanner,Schedule}
+  Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule}
 lake env bash tests/run_observation_contracts.sh
 ```
 

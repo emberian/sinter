@@ -138,6 +138,7 @@ import Sinter.Core.ObservationCrossing
 import Sinter.Core.ObservationDispatch
 import Sinter.Core.ObservationFanout
 import Sinter.Core.ObservationFeedback
+import Sinter.Core.ObservationFinite
 import Sinter.Core.ObservationFold
 import Sinter.Core.ObservationSideInfo
 import Sinter.Core.ObservationWorld
@@ -170,6 +171,7 @@ import Sinter.Elab.Cone
 import Sinter.Elab.Contracts
 import Sinter.Elab.Inspect
 import Sinter.Elab.LiveBench
+import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationPlanner
 import Sinter.Elab.Rules
 import Sinter.Elab.RulesTest
