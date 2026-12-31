@@ -617,18 +617,47 @@ def destinations (p : Program) : Destinations p :=
 theorem Destinations.at_slot (d : Destinations p) (i : Nat) (h : i < p.size) :
     d.pcs[i]? = some (stubPC i) := by simp [d.exactPC,h]
 
-def replay (d : Destinations p) (pc : Nat) (s : Program.Stencil) : Option Cert.NativeLayout :=
+-- The emitter schedules cold calls using the whole ABI. A singleton
+-- replay loses the callee names, so recompute that placement before
+-- narrowing to one function. No body besides the requested one is forced.
+def replayOrder (abi : SinterModule) (fn : SinterFunc) (data : ReplayData) : Array Nat :=
+  if fn.blocks.size ≤ 1 || !fn.nativeOrder.isEmpty then fn.nativeOrder else
+    let slow := Opt.CodeLayout.slowCalls abi (Opt.CodeLayout.deps data.slices)
+    (Opt.CodeLayout.placement fn data.flow data.points slow).ids
+
+private def replayWith (d : Destinations p) (pc : Nat) (s : Program.Stencil)
+    (data : ReplayData) : Option Cert.NativeLayout :=
+  let fn := {s.ssa with nativeOrder := replayOrder p.abi s.ssa data}
   let w := { s.native.witness with entryOff := pc, blkOffs := s.native.blocks.map (pc + ·) }
-  Cert.stepX64Cached d.pcs (fun _ => replayData) false
-    {funcs := #[s.ssa],entryFunc := 0} ⟨#[w],#[]⟩ {cursor := pc} 0
+  Cert.stepX64Cached d.pcs (fun _ _ => data) false
+    {funcs := #[fn],entryFunc := 0} ⟨#[w],#[]⟩ {cursor := pc} 0
+
+def replay (d : Destinations p) (pc : Nat) (s : Program.Stencil) : Option Cert.NativeLayout :=
+  replayWith d pc s (replayData s.ssa)
+
+/-- Sharing the allocation check's decoded slices and liveness data gives
+the same result as decoding the placed procedure again from scratch. -/
+theorem replay_eq (d : Destinations p) (pc : Nat) (s : Program.Stencil) :
+    let fn := {s.ssa with nativeOrder := replayOrder p.abi s.ssa (replayData s.ssa)}
+    let w := {s.native.witness with entryOff := pc, blkOffs := s.native.blocks.map (pc + ·)}
+    replay d pc s = Cert.stepX64Cached d.pcs (fun _ => replayData) false
+      {funcs := #[fn],entryFunc := 0} ⟨#[w],#[]⟩ {cursor := pc} 0 := by
+  intro fn w
+  have data : replayData fn = replayData s.ssa := by rfl
+  have singleton : #[fn][0]? = some fn := by rfl
+  change Cert.stepX64Cached d.pcs (fun _ _ => replayData s.ssa) false
+    {funcs := #[fn],entryFunc := 0} ⟨#[w],#[]⟩ {cursor := pc} 0 = _
+  simp only [Cert.stepX64Cached, Cert.withReplay, singleton, Option.bind_eq_bind,
+    Option.bind_some, data]
 
 def observations (pc : Nat) (s : Program.Stencil) :=
   s.native.buf.obs.toList.map fun o => {o with nativeOff := (pc + o.nativeOff.toNat).toUInt32}
 
 def checkedLink (d : Destinations p) (pc : Nat) (s : Program.Stencil) : Option ByteArray := do
   let bytes ← link p.size pc s.native.buf
-  guard (Cert.checkAllocNonAliasing s.ssa s.native.witness.alloc 10 12)
-  let layout ← replay d pc s
+  let data := replayData s.ssa
+  guard (Cert.checkStorage s.ssa s.native.witness.alloc 10 12 data)
+  let layout ← replayWith d pc s data
   guard (layout.cursor == pc + bytes.size && layout.text == bytes &&
     decide (layout.obsRev.reverse = observations pc s))
   return bytes

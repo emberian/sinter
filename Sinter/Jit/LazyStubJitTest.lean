@@ -11,6 +11,7 @@ open Sinter.Ir Sinter.Perceus Sinter.Jit.LazyStubJit
 #print axioms lazyJit_eq_eagerEval
 #print axioms lazyJit_anf
 #print axioms Program.stencil_eq
+#print axioms Native.replay_eq
 #print axioms Native.checkedLink_ok
 #print axioms Native.publish_ok
 #print axioms Native.publish_verified
@@ -139,6 +140,13 @@ private def abiSmoke : IO Unit := do
     check (first.any (· < Runtime.runtimeFuncs.size) && first.length < hp.size) s!"expected a runtime call, got {first}"
     check ((← s.invoke [tagScalar 41]) == tagScalar 41 && (← s.compiled) == first) "warm boxed projection"
     IO.println s!"PASS five register arguments, stack argument, boxed projection compiled={first.length}/{hp.size}"
+  -- The two bodies call cold allocator helpers. Recompute their block
+  -- order with those names in scope, then reject a shifted block witness.
+  for i in [Runtime.runtimeFuncs.size:hp.size] do
+    let some s := (compile hp i).code | throw (IO.userError "missing runtime stencil")
+    let link := Native.checkedLink (Native.destinations hp) Native.firstText
+    let shifted := {s.native with blocks := s.native.blocks.map (· + 1)}
+    check ((link s).isSome && (link {s with native := shifted}).isNone) "runtime block layout"
 
 def smoke : IO Unit := do
   check (Native.publish (.empty witness) 2 Native.firstText).isNone "published a malformed function"
