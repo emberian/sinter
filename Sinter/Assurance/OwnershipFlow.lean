@@ -21,6 +21,7 @@ inductive Op : AnfRhs → List AnfAtom → Prop where
   | numeric (op as) : Op (.runtimeCall (.numeric op) as) as
   | nat (n) : Op (.runtimeCall (.natLiteral n) []) []
   | bytes (bs) : Op (.runtimeCall (.literal bs) []) []
+  | length (x) : Op (.arrayLen x) []
   | reserve (cap) : Op (.arrayReserve cap) []
   | flat (k op args) (width : 1 ≤ k ∧ k ≤ 8) : Op (.runtimeCall (.flat k op) args) (op.ownedArgs args)
 
@@ -65,6 +66,10 @@ theorem Op.check {ts : List (Nat × Nat)} (op : Op r as) {zs : Vars}
     have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs) (fun i hi => read i (by simp [rhsTouchesVar,hi]))
     have pb := peek (ls := []) (ts := ts) (a := b) (os := zs) (bs := bs) (fun i hi => read i (by simp [rhsTouchesVar,hi]))
     rw [checkRhs,pa,pb]
+    exact t
+  | length x =>
+    have pa := peek (ls := []) (ts := ts) (a := .var x) (os := zs) (bs := bs) read
+    rw [checkRhs,pa]
     exact t
   | reserve a =>
     have pa := peek (ls := []) (ts := ts) (a := a) (os := zs) (bs := bs) read
@@ -208,6 +213,7 @@ theorem Op.live {s : VarBits} (op : Op r as) (ok : s.Valid) :
   | ctor | array | pap | data | numeric => exact atoms_live as ok
   | apply f xs | dispatch _ f xs => exact atoms_live (f::xs) ok
   | nat | bytes => exact ⟨ok,fun _ => rfl⟩
+  | length x => exact atom_live (.var x) ok
   | reserve cap => exact atom_live cap ok
   | flat _ _ args _ => exact atoms_live args ok
 

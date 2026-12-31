@@ -2131,6 +2131,7 @@ def checkRhs (D : Decls) (c : Ctx) : AnfRhs → Option Ctx
   | .runtimeCall (.numeric _) as => c.takeAll as
   | .runtimeCall (.natLiteral _) [] | .runtimeCall (.literal _) [] => some c
   | .arrayReserve cap => if c.peek cap then some c else none
+  | .arrayLen x => if c.peek (.var x) then some c else none
   | .runtimeCall (.flat k op) as =>
     if (1 ≤ k ∧ k ≤ 8) ∧ as.all c.peek then c.takeAll (op.ownedArgs as) else none
   | .reuseCtor r _ as => (c.release r).bind fun (k,d) =>
@@ -3628,6 +3629,25 @@ theorem rhsSound {rhs : AnfRhs} (calls : ∀ m ≤ n, Calls D E m) (m : Match h 
       simp [evalRcRhs,ta,tb,Bind.bind,Except.bind]
     · change Balanced _ (0 + _) _; rwa [zCount]
   | runtimeCall op as => exact runtimeSound m b lo hc ev
+  | arrayLen x =>
+    simp only [checkRhs,Ctx.peek,decide_eq_true_eq] at hc
+    split at hc <;> try contradiction
+    rename_i hit
+    cases hc
+    have read : Readable c x := hit.imp_right Or.inl
+    obtain ⟨p,src,rel⟩ := m.den x read
+    have rc := m.peekVar read
+    simp only [eraseRhs,evalPureRhs,src] at ev
+    cases p <;> try contradiction
+    cases ev
+    generalize s x = v at rc rel
+    cases rel with
+    | array pos live rows =>
+      refine ⟨_,h,e,⟨1,?_⟩,.scalar _,?_,.refl,m,.refl⟩
+      · rintro (_|j) hj
+        · omega
+        simp [evalRcRhs,rc,live,Nat.ne_of_gt pos,rows.length_eq]
+      · change Balanced _ (0 + _) _; rwa [zCount]
   | arrayReserve cap =>
     simp only [checkRhs] at hc
     split at hc <;> try contradiction

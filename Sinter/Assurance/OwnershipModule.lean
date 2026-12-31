@@ -45,6 +45,7 @@ private theorem Op.renamed {r as} (op : Op r as) (s : State) :
   | apply f xs | dispatch _ f xs => exact atoms_src s (f::xs) i hi
   | ctor | array | pap | data | numeric => exact atoms_src s as i hi
   | nat | bytes => contradiction
+  | length x => exact atom_src s (.var x) i hi
   | reserve cap => exact atom_src s cap i hi
   | flat _ _ args _ => exact atoms_src s args i hi
 

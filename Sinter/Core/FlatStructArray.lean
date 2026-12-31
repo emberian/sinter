@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Std.Data.TreeSet.Basic
 import Sinter.Core.RepIso
 import Sinter.Perceus.ArrayLayout
 import Sinter.Perceus.AlphaHygiene
@@ -777,18 +778,24 @@ private def reader (Γ : FactCtx) (hk : FlatStride k) (x a : Nat) (i : AnfAtom)
     inputs, escaping carriers and unsupported observations forbid a whole
     connected component, including its other incoming branches. -/
 private abbrev Port := Nat × Option Nat
+-- Ordered keys keep component selection independent of host hashing and
+-- machine word size. Compare local slots only within a single procedure.
+local instance : Ord Port where
+  compare a b := match compare a.1 b.1 with
+    | .eq => compare a.2 b.2
+    | ord => ord
 private abbrev Width := {k : Nat // FlatStride k}
-private abbrev Selection := Std.HashMap Port Width
+private abbrev Selection := Std.TreeMap Port Width
 private abbrev TableInfo := Array AnfFunDecl
 private abbrev Labels := List (Nat × Vars)
 
 private structure Graph where
-  adj : Std.HashMap Port (List Port) := {}
-  blocked : Std.HashSet Port := {}
-  exclude : Std.HashSet Nat := {}
-  origins : Std.HashSet Port := {}
+  adj : Std.TreeMap Port (List Port) := {}
+  blocked : Std.TreeSet Port := {}
+  exclude : Std.TreeSet Nat := {}
+  origins : Std.TreeSet Port := {}
   fixed : Selection := {}
-  need : Std.HashMap Port Nat := {}
+  need : Std.TreeMap Port Nat := {}
   dynamic : Bool := false
   identity : Bool := false
 
@@ -892,8 +899,8 @@ private def note (ds : TableInfo) (f : Nat) (Γ : FactCtx) (x : Nat) (r : AnfRhs
     | .runtimeCall (.ref .ptrEq) _ => modify fun g => {g with identity := true}
     | _ => pure ()
 
-private def component (g : Graph) : Nat → List Port → Std.HashSet Port → List Port →
-    Option (Std.HashSet Port × List Port)
+private def component (g : Graph) : Nat → List Port → Std.TreeSet Port → List Port →
+    Option (Std.TreeSet Port × List Port)
   | _, [], seen, acc => some (seen,acc)
   | 0, _, _, _ => none
   | n+1, p :: ps, seen, acc =>
@@ -903,9 +910,9 @@ private def component (g : Graph) : Nat → List Port → Std.HashSet Port → L
 private def choose (g : Graph) : Selection := Id.run do
   if g.identity || g.fixed.isEmpty then return {}
   let mut out : Selection := {}
-  let mut seen : Std.HashSet Port := {}
+  let mut seen : Std.TreeSet Port := {}
   -- At most one pop per directed edge, plus the starting node.
-  let budget := g.adj.fold (fun n _ ns => n + ns.length) 1
+  let budget := g.adj.foldl (fun n _ ns => n + ns.length) 1
   for (root,k) in g.fixed do
     if seen.contains root then continue
     let some (next,ps) := component g budget [root] seen [] | return {}

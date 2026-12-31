@@ -68,6 +68,7 @@ theorem rhs_scope {m : AnfModule} {Γ : Syntax.Scope} {r : AnfRhs}
   · exact atoms_scope ok use
   · contradiction
   · contradiction
+  · exact atom_scope (a := .var _) ok use
   · exact atom_scope ok use
   · exact atoms_scope ok use
 
