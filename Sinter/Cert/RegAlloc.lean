@@ -67,14 +67,36 @@ private theorem fresh_bit (prefs : Array RegLoc) {row : List VReg} {r : VReg}
       apply ih tail ok.2
       rw [UInt64.or_assoc,UInt64.or_comm (colorBit _),← UInt64.or_assoc,e]
 
--- Distinctness is only a sufficient condition. Repeated bits, including
--- false positives from large stack slots, go through the full check.
+private theorem peers_mem {p : Pool} {r s : VReg} (same : pref p r = pref p s)
+    (k : Nat) {row : List VReg} (hr : r ∈ row) (hs : s ∈ row) :
+    ∃ xs ∈ splitPeers p.prefs k row, r ∈ xs ∧ s ∈ xs := by
+  induction k generalizing row with
+  | zero => exact ⟨row,by simp [splitPeers],hr,hs⟩
+  | succ k ih =>
+    rw [splitPeers]
+    split
+    · exact ⟨row,by simp,hr,hs⟩
+    · let test := fun a => laneBit k (pref p a)
+      have eq : test r = test s := congrArg (laneBit k) same
+      change ∃ xs ∈ splitPeers p.prefs k (row.partition test).1 ++
+        splitPeers p.prefs k (row.partition test).2, r ∈ xs ∧ s ∈ xs
+      rw [List.partition_eq_filter_filter]
+      cases h : test s with
+      | true =>
+        obtain ⟨xs,mem,a,b⟩ := ih (List.mem_filter.mpr ⟨hr,eq.trans h⟩) (List.mem_filter.mpr ⟨hs,h⟩)
+        exact ⟨xs,List.mem_append_left _ mem,a,b⟩
+      | false =>
+        obtain ⟨xs,mem,a,b⟩ := ih (row := row.filter fun x => !test x)
+          (by simp [hr,eq,h]) (by simp [hs,h])
+        exact ⟨xs,List.mem_append_right _ mem,a,b⟩
+
 private theorem conflict_mem {p : Pool} {ps : Phases} {row : List VReg} {r s : VReg}
     (hp : row ∈ ps) (hr : r ∈ row) (hs : s ∈ row) (ne : r ≠ s)
-    (same : pref p r = pref p s) : row ∈ conflicts p.prefs ps := by
-  refine List.mem_filter.mpr ⟨hp,?_⟩
+    (same : pref p r = pref p s) : ∃ xs ∈ conflicts p.prefs ps, r ∈ xs ∧ s ∈ xs := by
   suffices aux : ∀ seen, distinctBits p.prefs row seen ≠ true by
-    simp [Bool.eq_false_iff.mpr (aux 0)]
+    obtain ⟨xs,mem,a,b⟩ := peers_mem same 5 hr hs
+    refine ⟨xs,List.mem_flatMap.mpr ⟨row,hp,?_⟩,a,b⟩
+    simp only [if_neg (aux 0),mem]
   clear hp
   induction row with
   | nil => contradiction
@@ -173,9 +195,13 @@ private theorem phase_ok (fn : SinterFunc) (obs : List Obs) (p : Pool)
     unfold f at eq live
     rw [at_reg _ _ _ _ hr,at_reg _ _ _ _ hs] at eq
     rw [at_reg _ _ _ _ hr] at live
-    exact disjoint (p := p) (n.symm ▸ hr) (n.symm ▸ hs)
-      (fun same => idx.symm ▸ index_mem _ (conflict_mem hp a b hne same) a hr)
-      (fun same => idx.symm ▸ index_mem _ (conflict_mem hp a b hne same) b hs) a b hne live eq
+    by_cases same : pref p r = pref p s
+    · obtain ⟨xs,mem,mr,ms⟩ := conflict_mem hp a b hne same
+      exact disjoint (p := p) (n.symm ▸ hr) (n.symm ▸ hs)
+        (fun _ => idx.symm ▸ index_mem _ mem mr hr)
+        (fun _ => idx.symm ▸ index_mem _ mem ms hs) mr ms hne live eq
+    · exact disjoint (p := p) (n.symm ▸ hr) (n.symm ▸ hs)
+        (fun h => (same h).elim) (fun h => (same h).elim) a b hne live eq
   change noDupLocs (row.map f) = true
   clear hp
   induction row with

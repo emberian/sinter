@@ -1204,8 +1204,26 @@ def distinctBits (prefs : Array RegLoc) : List VReg → UInt64 → Bool
     let next := seen ||| colorBit (prefs[r.toNat]?.getD .erased)
     next != seen && distinctBits prefs rs next
 
+/-- A collision in the 64-bit summary used to make every register
+scan the entire row. Split wide rows by low bits of the preference.
+Equal preferences always follow the same branch. The final comparison
+in priority still uses the complete location, including the bank. -/
+@[inline] def laneBit (n : Nat) (l : RegLoc) : Bool :=
+  let i := match l with
+    | .physGpr i | .physSimd i => i.toUInt16
+    | .spill i | .spill128 i => i
+    | .erased => 0
+  (i &&& (1 <<< n.toUInt16)) != 0
+
+def splitPeers (prefs : Array RegLoc) : Nat → List VReg → Phases
+  | 0, rs => [rs]
+  | k+1, rs =>
+    if rs.length ≤ 8 then [rs] else
+    let halves := rs.partition fun r => laneBit k (prefs[r.toNat]?.getD .erased)
+    splitPeers prefs k halves.1 ++ splitPeers prefs k halves.2
+
 def conflicts (prefs : Array RegLoc) (ps : Phases) : Phases :=
-  ps.filter fun rs => !distinctBits prefs rs 0
+  ps.flatMap fun rs => if distinctBits prefs rs 0 then [] else splitPeers prefs 5 rs
 
 def vector (t : ValTy) := t == .f32 || t == .f64 || t == .v128
 

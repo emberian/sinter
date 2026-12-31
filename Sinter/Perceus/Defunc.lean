@@ -34,6 +34,7 @@ private structure App where
 private structure Flow where
   parents : Forest := {}
   ranks : Std.HashMap Node Nat := {}
+  moved : List Node := []
   fields : List (Node × Nat × Option Node) := []
   labels : List (Node × Label) := []
   captures : List (Node × List Node) := []
@@ -56,8 +57,9 @@ private def link (a b : Node) : Scan Unit :=
     -- so a root of rank r represents at least 2^r distinct nodes.
     let rx := s.ranks.getD x 0
     let ry := s.ranks.getD y 0
-    if rx > ry then {s with parents := s.parents.insert y x}
+    if rx > ry then {s with parents := s.parents.insert y x, moved := y :: s.moved}
     else {s with parents := s.parents.insert x y
+                 moved := x :: s.moved
                  ranks := if rx == ry then s.ranks.insert y (ry+1) else s.ranks}
 
 private def ordinary (x : Node) : Scan Unit :=
@@ -160,20 +162,43 @@ private def groups (s : Flow) : Groups := Id.run do
     if !ks.contains k then out := out.insert id (k :: ks)
   return out
 
+private abbrev Fields := List (Node × Nat × Option Node)
+private abbrev Slots := Std.HashMap (Node × Nat) (Option Node)
+private abbrev Keys := Std.HashMap Node (List Nat)
+
+/-- Only a class that lost its root can contribute new field equations.
+Each slot already represents all the values assigned to it before the
+merge. A scalar in a mixed slot has already marked that class ordinary.
+Keep the original field edges separately for the escape analysis. -/
+private def relocate (moved : List Node) (slots : Slots) (keys : Keys) : Fields := Id.run do
+  let mut out := []
+  for x in moved do
+    for i in keys.getD x [] do
+      out := (x,i,slots.getD (x,i) none) :: out
+  return out
+
 /-- Resolve field aliases and the remaining arguments of dynamic calls
     together. Every changing round joins two previously separate classes. -/
-private def close (ds : Array AnfFunDecl) : Nat → Scan Unit
-  | 0 => failure
-  | fuel+1 => do
+private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys → Scan Unit
+  | 0, _, _, _ => failure
+  | fuel+1, pending, slots, keys => do
     let s ← get
+    set {s with moved := []}
     let find := root s.parents
-    let mut table : Std.HashMap (Node × Nat) (Option Node) := {}
-    for (x,i,y) in s.fields do
-      let key := (find x,i)
-      if let some other := table[key]? then
-        if let some a := other then assign a y
-        else if let some b := y then ordinary b
-      table := table.insert key (y.or (table[key]?).join)
+    let mut table := slots
+    let mut indices := keys
+    for (x,i,y) in pending do
+      let owner := find x
+      let key := (owner,i)
+      match table[key]? with
+      | some (some a) => assign a y
+      | some none =>
+        if let some b := y then
+          ordinary b
+          table := table.insert key y
+      | none =>
+        table := table.insert key y
+        indices := indices.insert owner (i :: indices.getD owner [])
     let sets := groups s
     -- Calls of the same arity and scalar mask constrain the same set
     -- of formals. Connect the first call to all matching workers and
@@ -198,7 +223,9 @@ private def close (ds : Array AnfFunDecl) : Nat → Scan Unit
             apply (g,n)
             pivot := some (g,n)
         pivots := pivots.insert key pivot
-    if (← get).parents.size != s.parents.size then close ds fuel
+    let moved := (← get).moved
+    unless moved.isEmpty do
+      close ds fuel (relocate moved table indices) table indices
 
 private def flood (es : List (Node × Node)) : Nat → Std.HashSet Node → Option (Std.HashSet Node)
   | 0, _ => none
@@ -306,7 +333,7 @@ private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option Slo
     for (d,f) in m.funcs.zipIdx do
       if f == m.entryFunc || exports.contains f then expose (.result f :: formals f d)
       scan ds f d.layout fuel d.body
-    close ds 128
+    close ds 128 (← get).fields {} {}
   let (_,s) ← act.run {}
   let chosen ← select ds s
   guard (!chosen.isEmpty)
