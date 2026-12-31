@@ -6217,6 +6217,18 @@ def eraseEntriesWith (env : CompileEnv) (entries : List (String × KName)) (fuel
   let (m,es,used,_) ← eraseRecording {} env entries fuel hasRuntime allowPartial operational csimpMap process discover
   return (m,es,used)
 
+/-- After adapter lowering, a surviving result worker may have moved
+    independently of its boxing adapter. Relocate the reference only if
+    its target survived. The arm layout still describes the same worker. -/
+def compactAnnotations (plan : Prune.Plan) (ds : List AnfFunDecl) : List AnfFunDecl :=
+  (Prune.table plan ds).map fun d =>
+    match d.signature.returns with
+    | some shape =>
+      let boxedEntry := shape.boxedEntry.bind fun i =>
+        if plan.has i then some (plan.slot i) else none
+      {d with signature := {d.signature with returns := some {shape with boxedEntry}}}
+    | none => d
+
 /-- An open apply can prevent ANF compaction even after losing the last
 call to a lifted helper. At SSA the PAP tags are already data. Keep the
 entire runtime, dispatchers, exports and every referenced ANF slot, then
@@ -6242,8 +6254,8 @@ private def compactLifted? (schedule : UnitLower.Schedule) (rt : Nat)
   let slots := (p.newIds.extract rt (rt+n)).map fun i => i.toNat - rt
   let plan : Prune.Plan := ⟨ids,slots⟩
   guard (ids.all fun i => i < n && plan.has i)
-  return {a with ssa := p.ir, exports, summaries := Prune.table plan a.summaries,
-                 managed := Prune.table plan a.managed, origins := ids.map fun i => a.origins[i]!}
+  return {a with ssa := p.ir, exports, summaries := compactAnnotations plan a.summaries,
+                 managed := compactAnnotations plan a.managed, origins := ids.map fun i => a.origins[i]!}
 
 -- Keep the module-wide identity scan out of the row closure. The native
 -- compiler can otherwise sink passFor into every call to the edit.

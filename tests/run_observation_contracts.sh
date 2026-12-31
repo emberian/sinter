@@ -8,7 +8,7 @@ trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean}"
 mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
-    tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit} \
+    tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit,Adapter} \
     tests/StreamObservation tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
