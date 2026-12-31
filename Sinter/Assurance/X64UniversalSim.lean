@@ -10,9 +10,16 @@ import Sinter.Assurance.X64Entry
 import Sinter.Assurance.X64Recursive
 import Sinter.Assurance.X64Source
 import Sinter.Assurance.X64Branch
+import Sinter.Assurance.NativeX64Boundary
+import Sinter.Assurance.NativeX64Adjust
+import Sinter.Assurance.NativeX64Recursive
 
 /-! The inductive paths cover Example.recursive and Cycle.program.
-    X64Entry covers procedure selection and the incoming argument page. -/
+    X64Entry covers procedure selection and the incoming argument page.
+    Native.CheckedCall.simulation runs at the public mapping address with
+    an explicit loader, a relative stack and arbitrary monitor budget.
+    Native.Recursion.simulation lifts the recursive example below to
+    that contract with 16 bytes per nested call and 8 for the base. -/
 
 set_option autoImplicit false
 set_option maxRecDepth 32768

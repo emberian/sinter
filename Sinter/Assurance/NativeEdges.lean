@@ -128,7 +128,7 @@ theorem pushed {pc v : Addr} {p : Profile}
 
 /-- Decode in the public execution profile, including the between-step
     request and the cursor consumed by the instruction itself. -/
-private theorem process {P : State → Prop} {i : Decode.Inst} {bs : List Byte}
+theorem process {P : State → Prop} {i : Decode.Inst} {bs : List Byte}
     (quiet : IsaSimulation.X86.Quiet profile o) (cursor : Nat)
     (tf : s.cpu.rflags.tf = false) (bytes : BytesAt profile.feat s s.cpu.rip bs)
     (dec : ∀ fetch, FetchMatches fetch bs → Decode.decode profile.feat fetch = .ok i)
@@ -153,7 +153,7 @@ def Accessible (s : State) (ea : Addr) (acc : Access) :=
   ∀ i, i < 8 → (ea.add i).canonical profile.feat.la57 = true ∧
     s.proc.mm.mem.check profile.feat s.cpu.pkru acc (ea.add i) = none
 
-private theorem access_ok (s : State) (ea : Addr) (acc : Access)
+theorem access_ok (s : State) (ea : Addr) (acc : Access)
     (ac : s.cpu.rflags.ac = false) (perm : Accessible s ea acc) :
     checkAccess profile.feat s ⟨ea,true⟩ acc 8 = Pure.pure none := by
   have checked (addrs : List Addr)

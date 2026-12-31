@@ -199,6 +199,20 @@ theorem arm64_of_emission {code w origin img args s}
   obtain ⟨t,path,out⟩ := (localProof (Arm64.emitModuleArm64_sound em)).run ev
   exact AExecution.of_path loaded path out
 
+/-- The same state supplies placement, arguments, the monitored path and
+the exit relation. This also keeps placement when the image is an ELF. -/
+theorem x64_from_emission {code w origin img args s}
+    (em : X64.emitModuleX64 m = some (code,w))
+    (loaded : XEntry origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs s)
+    (localProof : checkNativeModuleX64 m code w = true →
+      ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
+      Entry (x86 oracle) m args vs (s,cursor) (fun t => XExit s t.1))
+    (ev : evalModule fuel m args vs = some o) :
+    XExecutionFrom origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o s := by
+  apply XExecutionFrom.of_path loaded
+  intro oracle quiet cursor
+  exact (localProof (X64.emitModuleX64_sound em) oracle quiet cursor).run ev
+
 theorem x64_of_emission {code w origin img args s}
     (em : X64.emitModuleX64 m = some (code,w))
     (loaded : XEntry origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs s)
@@ -206,9 +220,7 @@ theorem x64_of_emission {code w origin img args s}
       ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
       Entry (x86 oracle) m args vs (s,cursor) (fun t => XExit s t.1))
     (ev : evalModule fuel m args vs = some o) :
-    XExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o := by
-  apply XExecution.of_path loaded
-  intro oracle quiet cursor
-  exact (localProof (X64.emitModuleX64_sound em) oracle quiet cursor).run ev
+    XExecution origin img code w.funcs[m.entryFunc.toNat]!.entryOff args vs o :=
+  ⟨s,x64_from_emission em loaded localProof ev⟩
 
 end Sinter.Assurance.Native

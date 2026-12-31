@@ -217,15 +217,15 @@ theorem AExecution.of_path {origin img code entry args vs o s t}
   · rw [tr.arm_run l (by omega)]
     exact exit
 
-theorem XExecution.of_run {origin img code entry args vs o s}
+theorem XExecutionFrom.of_run {origin img code entry args vs o s}
     (start : XEntry origin img code entry args vs s)
     (run : ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
       ∃ l, ∃ f : Nat → ZellicX86.State, f 0 = s ∧
         (∀ k ≤ l, ∃ j, ZellicX86.run profile oracle k s cursor = (.running (f k),[],j)) ∧
         (∀ k < l, Footprint (x86 oracle) vs s.cpu.gpr.rsp (f k,0) (f (k+1),0)) ∧
         XExit s (f l) o) :
-    XExecution origin img code entry args vs o := by
-  refine ⟨s,start,fun oracle quiet cursor budget => ?_⟩
+    XExecutionFrom origin img code entry args vs o s := by
+  refine ⟨start,fun oracle quiet cursor budget => ?_⟩
   obtain ⟨l,f,rfl,exec,writes,exit⟩ := run oracle quiet cursor
   obtain ⟨n,bound,fits,last⟩ := monitor (fun k => (f k).cpu.gpr.rsp) l budget
   obtain ⟨_,g,proj,replay,_⟩ := ByteTrace.projection (fun k => XRead (f k)) n
@@ -240,12 +240,12 @@ theorem XExecution.of_run {origin img code entry args vs o s}
     · obtain ⟨j,step⟩ := exec _ lt
       exact .inr ⟨_,j,step,fail⟩
 
-theorem XExecution.of_path {origin img code entry args vs o s}
+theorem XExecutionFrom.of_path {origin img code entry args vs o s}
     (start : XEntry origin img code entry args vs s)
     (paths : ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
       ∃ t, Path (x86 oracle) vs s.cpu.gpr.rsp (s,cursor) t ∧ XExit s t.1 o) :
-    XExecution origin img code entry args vs o := by
-  apply XExecution.of_run start
+    XExecutionFrom origin img code entry args vs o s := by
+  apply XExecutionFrom.of_run start
   intro oracle quiet cursor
   obtain ⟨t,p,exit⟩ := paths oracle quiet cursor
   obtain ⟨n,f,init,rfl,tr⟩ := p.trace
@@ -254,5 +254,22 @@ theorem XExecution.of_path {origin img code entry args vs o s}
   have run := tr.x86_run k hk
   rw [init] at run
   exact ⟨_,run⟩
+
+theorem XExecution.of_run {origin img code entry args vs o s}
+    (start : XEntry origin img code entry args vs s)
+    (run : ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
+      ∃ l, ∃ f : Nat → ZellicX86.State, f 0 = s ∧
+        (∀ k ≤ l, ∃ j, ZellicX86.run profile oracle k s cursor = (.running (f k),[],j)) ∧
+        (∀ k < l, Footprint (x86 oracle) vs s.cpu.gpr.rsp (f k,0) (f (k+1),0)) ∧
+        XExit s (f l) o) :
+    XExecution origin img code entry args vs o :=
+  ⟨s,XExecutionFrom.of_run start run⟩
+
+theorem XExecution.of_path {origin img code entry args vs o s}
+    (start : XEntry origin img code entry args vs s)
+    (paths : ∀ oracle, IsaSimulation.X86.Quiet profile oracle → ∀ cursor,
+      ∃ t, Path (x86 oracle) vs s.cpu.gpr.rsp (s,cursor) t ∧ XExit s t.1 o) :
+    XExecution origin img code entry args vs o :=
+  ⟨s,XExecutionFrom.of_path start paths⟩
 
 end Sinter.Assurance
