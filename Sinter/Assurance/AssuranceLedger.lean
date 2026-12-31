@@ -472,7 +472,8 @@ def evidence (contract : Lean.Name) : Evidence :=
        ``Core.RegionLower.middle_forward, ``Core.RegionLower.middle_eval,
        ``checkedMiddleEndFrom_wf, ``apex_wasm_binary_all_inputs], #[]⟩
   else if contract == ``ContainerLoaderSound then
-    ⟨#[``elf_layout, ``mach_layout, ``Elf64Exe.checkLaunch_sound, ``NativePorts.mach_signature_extent,
+    ⟨#[``elf_layout, ``elf_debug_layout, ``Built.install, ``Built.loaded,
+       ``mach_layout, ``Elf64Exe.checkLaunch_sound, ``NativePorts.mach_signature_extent,
        ``NativePorts.mach_signed, ``NativePorts.Darwin.executable_image], #[]⟩
   else if contract == ``apex_streaming_delta_daemon_and_reflection_sound then
     ⟨#[``Sinter.Daemon.liveDaemon_batch_equiv, ``Sinter.Cert.sinter_decide_sound,

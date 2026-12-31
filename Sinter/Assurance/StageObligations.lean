@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.RcPath
+import Sinter.Assurance.ElfDebug
 import Sinter.Object.DarwinPort
 import Sinter.Cert.ApexCorrectness
 import Sinter.Cert.HeapInjection
@@ -633,12 +634,6 @@ def ElfLayout (img code : ByteArray) (cfg : Launch) :=
     img.extract startOff (startOff + stub.length) = ByteArray.mk ⟨stub⟩) ∧
   ∀ off ∈ cfg.targets, base + codeOff + off < base + img.size ∧ base + codeOff + off < 2^32
 
-def ElfSymbols (img : ByteArray) (count : Nat) :=
-  let sym := u64 img (u64 img 40 + 128 + 24)
-  let str := u64 img (u64 img 40 + 192 + 24)
-  u64 img 40 + 320 = img.size ∧ sym + 24*(count+1) = str ∧
-    ∀ i < count, sym + 24*(i+1) + 24 ≤ str ∧ str ≤ img.size
-
 open NativePorts.Darwin in
 def MachLayout (img : ByteArray) :=
   u32 img 0 = 0xfeedfacf ∧ u32 img 4 = 0x0100000c ∧ u32 img 12 = 2 ∧
@@ -656,6 +651,9 @@ def MachLayout (img : ByteArray) :=
 class ContainerLoaderSound : Prop where
   elf : ∀ {cfg code img xs}, writeWithSymbols cfg code xs = some img →
     ElfLayout (img.extract 0 (codeOff+code.size)) code cfg ∧ ElfSymbols img (xs.size+1)
+  elfDebug : ∀ {cfg code img xs m wit heap sources runtime},
+    writeWithDebug cfg code xs m wit heap sources runtime = some img →
+    ElfDebugLayout img code cfg xs m wit heap sources runtime ∧ ElfSymbols img (xs.size+1) 10
   static : ∀ {cfg code img}, writeStandaloneElf64Exe cfg code = some img →
     ElfLayout img code cfg ∧ img.size = codeOff + code.size ∧
       ∃ stub pad, startBytes cfg = some stub ∧ startOff + stub.length + pad = codeOff ∧
@@ -859,6 +857,9 @@ inductive XMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop
   | raw : XMapping code entry xBase code
   | file {cfg : Launch} {names img} : cfg.entry = entry →
       writeWithSymbols cfg code names = some img → XMapping code entry base img
+  | debug {cfg : Launch} {names img m wit heap sources runtime} : cfg.entry = entry →
+      writeWithDebug cfg code names m wit heap sources runtime = some img →
+      XMapping code entry base img
 
 inductive AMapping (code : ByteArray) (entry : Nat) : Nat → ByteArray → Prop where
   | raw : AMapping code entry aBase code

@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.DischargedStages
+import Sinter.Assurance.NativeX64Load
 import Sinter.Core.DeltaCompiler
 import Sinter.Core.IsleTile
 import Sinter.Lift
@@ -44,28 +45,81 @@ structure Images where
   aNames : DebugSym.Symbols
   mach : ByteArray
 
-structure Built (m : SinterModule) (b : Images) : Prop where
+/-- Both writers use the same native code and witness. The CLI supplies
+the heap convention, source map and runtime prefix for its debug file. -/
+inductive ElfFormat where
+  | symbols
+  | debug (heap : Bool) (sources : DebugSym.Sources) (runtime : Nat)
+
+def ElfFormat.write (fmt : ElfFormat) (cfg : Elf64Exe.Launch) (code : ByteArray)
+    (xs : DebugSym.Symbols) (m : SinterModule) (wit : X64.X64ModWitness) :=
+  match fmt with
+  | .symbols => Elf64Exe.writeWithSymbols cfg code xs
+  | .debug heap sources runtime => Elf64Exe.writeWithDebug cfg code xs m wit heap sources runtime
+
+structure Built (m : SinterModule) (b : Images) (fmt : ElfFormat := .symbols) : Prop where
   x : X64.emitModuleX64 m = some (b.xCode,b.xWitness)
   xEntry : b.xCfg.entry = b.xWitness.funcs[m.entryFunc.toNat]!.entryOff
-  elf : Elf64Exe.writeWithSymbols b.xCfg b.xCode b.xNames = some b.elf
+  elf : fmt.write b.xCfg b.xCode b.xNames m b.xWitness = some b.elf
   a : Arm64.emitModuleArm64 m = some (b.aCode,b.aWitness)
   aEntry : b.aCfg.entry = b.aWitness.funcs[m.entryFunc.toNat]!.entryOff
   mach : NativePorts.Darwin.executable b.aCfg b.aCode b.aNames = some b.mach
 
 /-- Run both emitters and both executable writers once. A successful
 result carries the equations consumed by the trace theorem. -/
-def buildImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
-    (xNames aNames : DebugSym.Symbols) : Option {b // Built m b} :=
+private def packageImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
+    (names : X64.X64ModWitness → Nat → DebugSym.Symbols) (aNames : DebugSym.Symbols)
+    (fmt : ElfFormat) : Option {b // Built m b fmt} :=
   match hx : X64.emitModuleX64 m, ha : Arm64.emitModuleArm64 m with
   | some (x,wx), some (a,wa) =>
     let xc := {xCfg with entry := wx.funcs[m.entryFunc.toNat]!.entryOff}
     let ac := {aCfg with entry := wa.funcs[m.entryFunc.toNat]!.entryOff}
-    match he : Elf64Exe.writeWithSymbols xc x xNames,
+    let xNames := names wx x.size
+    match he : fmt.write xc x xNames m wx,
           hm : NativePorts.Darwin.executable ac a aNames with
     | some elf, some mach =>
       some ⟨⟨x,wx,xc,xNames,elf,a,wa,ac,aNames,mach⟩,hx,rfl,he,ha,rfl,hm⟩
     | _, _ => none
   | _, _ => none
+
+def buildImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
+    (xNames aNames : DebugSym.Symbols) : Option {b // Built m b} :=
+  packageImages m xCfg aCfg (fun _ _ => xNames) aNames .symbols
+
+/-- Compute the procedure names from the emitted offsets as in the
+freestanding Linux CLI, retaining the final file for every invocation. -/
+def buildDebugImages (m : SinterModule) (xCfg aCfg : Elf64Exe.Launch)
+    (aNames : DebugSym.Symbols) (heap : Bool) (sources : DebugSym.Sources := {}) (runtime := 0) :
+    Option {b // Built m b (.debug heap sources runtime)} :=
+  packageImages m xCfg aCfg (fun w => DebugSym.procedures m (w.funcs.map (·.entryOff)))
+    aNames (.debug heap sources runtime)
+
+theorem Built.mapping {m : SinterModule} {b : Images} {fmt : ElfFormat} (built : Built m b fmt) :
+    XMapping b.xCode b.xWitness.funcs[m.entryFunc.toNat]!.entryOff Elf64Exe.base b.elf := by
+  cases fmt with
+  | symbols => exact .file built.xEntry built.elf
+  | debug => exact .debug built.xEntry built.elf
+
+/-- Construct the SysV state from this exact file and the caller's placement.
+The writer checks every launch target, including the native entry, so this
+does not require a separate instruction pointer bound. -/
+theorem Built.loaded {m : SinterModule} {b : Images} {fmt : ElfFormat} (built : Built m b fmt)
+    {args : AbiWords} {vs : Arenas} {reserve table sp}
+    (placed : Placement.x64 Elf64Exe.base b.elf b.xCode args vs reserve table sp)
+    (iso : LogicalRelation.Isolated vs) :
+    ∃ s : ZellicX86.State, s.cpu.gpr.rdi = table ∧ s.cpu.gpr.rsp = sp ∧
+      XEntry Elf64Exe.base b.elf b.xCode b.xCfg.entry args vs s := by
+  have target : b.xCfg.entry ∈ b.xCfg.targets := by simp [Elf64Exe.Launch.targets]
+  have bound : xBase + b.xCfg.entry < 2^32 := by
+    cases fmt with
+    | symbols =>
+      have ok := (Elf64Exe.writeWithSymbols_certified built.elf).1
+      exact ((Elf64Exe.checkLaunch_sound _ _ _ ok).2.2.2.1 _ target).2
+    | debug => exact ((containers.elfDebug built.elf).1.targets _ target).2
+  let l : Native.Loader.Layout := ⟨Elf64Exe.base,b.elf,b.xCode,b.xCfg.entry,args,vs,reserve,table,sp⟩
+  have mapping := built.mapping
+  rw [← built.xEntry] at mapping
+  exact ⟨l.state,rfl,rfl,(l.loaded placed mapping iso (Nat.lt_trans bound (by decide))).2⟩
 
 structure Call where
   event : Event
@@ -117,13 +171,32 @@ theorem replay_map {α β : Type} {rel : α → β → Prop} {xs : List α}
     obtain ⟨ys,hys⟩ := ih fun z hz => f z (.tail _ hz)
     exact ⟨_,.cons hy hys⟩
 
-structure Installation (m : SinterModule) (b : Images) : Prop where
+def ElfFormat.layout (fmt : ElfFormat) (m : SinterModule) (b : Images) : Prop :=
+  match fmt with
+  | .symbols => ElfLayout (b.elf.extract 0 (Elf64Exe.codeOff+b.xCode.size)) b.xCode b.xCfg
+  | .debug heap sources runtime =>
+    ElfDebugLayout b.elf b.xCode b.xCfg b.xNames m b.xWitness heap sources runtime
+
+def ElfFormat.sections : ElfFormat → Nat
+  | .symbols => 5
+  | .debug .. => 10
+
+structure Installation (m : SinterModule) (b : Images) (fmt : ElfFormat := .symbols) : Prop where
   wf : checkModuleWf m = true
   xChecked : checkNativeModuleX64 m b.xCode b.xWitness = true
   armChecked : checkNativeModuleArm64 m b.aCode b.aWitness = true
-  xLayout : ElfLayout (b.elf.extract 0 (Elf64Exe.codeOff+b.xCode.size)) b.xCode b.xCfg
-  names : ElfSymbols b.elf (b.xNames.size+1)
+  xLayout : fmt.layout m b
+  names : ElfSymbols b.elf (b.xNames.size+1) fmt.sections
   aLayout : MachLayout b.mach
+
+theorem Built.install {m : SinterModule} {b : Images} {fmt : ElfFormat}
+    (built : Built m b fmt) (wf : checkModuleWf m = true) : Installation m b fmt := by
+  have elf : fmt.layout m b ∧ ElfSymbols b.elf (b.xNames.size+1) fmt.sections := by
+    cases fmt with
+    | symbols => exact containers.elf built.elf
+    | debug => exact containers.elfDebug built.elf
+  exact ⟨wf,X64.emitModuleX64_sound built.x,Arm64.emitModuleArm64_sound built.a,
+    elf.1,elf.2,containers.darwin built.mach⟩
 
 /-- Six explicit, still-open proofs. The linked table must fit once
 per installation, as must the user signatures. Narrow operations and
@@ -134,12 +207,12 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
     (x86 : X64UniversalIsaSound) (arm : Arm64UniversalIsaSound)
     {src : Source} {env : KEnv} {entry : KName} {p rc : AnfModule} {b : Images}
     (read : src.read entry = some env) (cone : ConePure env entry)
-    (compile : src.compile entry = some (p,rc)) (built : Built (optimized rc) b)
+    {fmt : ElfFormat} (compile : src.compile entry = some (p,rc)) (built : Built (optimized rc) b fmt)
     (abi : ScalarABI p) (capacity : TableFits rc)
     (calls : List Call) (valid : ∀ c ∈ calls, c.valid env entry p)
     (ranges : ∀ c ∈ calls, Lowering.ScalarSteps rc c.values)
     (placed : ∀ c ∈ calls, c.placed b) :
-    Installation (optimized rc) b ∧
+    Installation (optimized rc) b fmt ∧
       ∃ runs, Replay (Delivered p rc b) calls runs := by
   rw [Source.compile,read] at compile
   change (compileKernelToAnf env entry).toOption = some (p,rc) at compile
@@ -150,9 +223,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
   obtain ⟨scope,rfl,erase⟩ := front.erase cone compiled
   have wf : PureWf p := ⟨scope,abi⟩
   obtain ⟨mid,equiv⟩ := middleEnd.preserve Runtime.runtimeFuncs.size (lower.wf p wf capacity)
-  obtain ⟨elf,syms⟩ := containers.elf built.elf
-  refine ⟨⟨mid,X64.emitModuleX64_sound built.x,Arm64.emitModuleArm64_sound built.a,
-    elf,syms,containers.darwin built.mach⟩,replay_map ?_⟩
+  refine ⟨built.install mid,replay_map ?_⟩
   intro c hc
   obtain ⟨source,input,packed⟩ := valid c hc
   obtain ⟨v,rep,k,pureRun⟩ := erase _ _ source input
@@ -168,7 +239,7 @@ theorem apex_olean_to_dual_silicon_whole_system_sound
   obtain ⟨_,_,physical,_⟩ := packed.packed
   have isolated := physical.valid.spatial
   obtain ⟨px,pa⟩ := placed c hc
-  obtain ⟨sx,_,ex⟩ := x86.simulate mid built.x (.file built.xEntry built.elf) isolated px after
+  obtain ⟨sx,_,ex⟩ := x86.simulate mid built.x built.mapping isolated px after
   obtain ⟨sa,_,ea⟩ := arm.simulate mid built.a (.file built.aEntry built.mach) isolated pa after
   exact ⟨r,args,world,⟨v,rv,h,rep,⟨k,pureRun⟩,own,own.exactCounts.ownership,dec⟩,safe,raw,after,
     by rw [built.xEntry]; exact ⟨sx,ex⟩,

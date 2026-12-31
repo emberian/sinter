@@ -77,6 +77,7 @@ theorem mach_layout {code img : ByteArray} {xs : Symbols} {entry : Nat}
 
 instance containers : ContainerLoaderSound where
   elf := elf_layout
+  elfDebug := elf_debug_layout
   static h := by
     obtain ⟨⟨stub,pad,ok,_,len,bytes⟩,sz,_⟩ := writeStandaloneElf64Exe_sound _ _ _ h
     exact ⟨launch_layout (writeStandaloneElf64Exe_certified _ _ _ h),sz,stub,pad,ok,len,bytes⟩

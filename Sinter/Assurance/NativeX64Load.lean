@@ -171,6 +171,11 @@ theorem text (h : L.Placed) (m : XMapping L.code L.entry L.origin L.img) :
     rw [← payload] at hi
     have got := extract_byte (extract_byte hi)
     simpa only [Nat.zero_add,xBase,Nat.add_assoc] using file' _ _ got
+  | debug _ emitted =>
+    have payload := (writeWithDebug_certified emitted).1
+    intro i b hi
+    rw [← payload] at hi
+    simpa only [xBase,Nat.add_assoc] using file' _ _ (extract_byte hi)
 
 theorem contents (h : L.Placed) (iso : LogicalRelation.Isolated L.vs) :
     Contents (XRead L.state) L.vs := by
