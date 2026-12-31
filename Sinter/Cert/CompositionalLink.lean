@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.CheckNative
+import Sinter.Opt.SsaDce
 import Sinter.Runtime.RuntimeWf
 import Sinter.Perceus.RcSound
 import Sinter.Vat.MicroVat
@@ -99,15 +100,31 @@ private def validDecls (c : OpenComponent) : Bool :=
   c.defs.all fun (s, f) =>
     hasABI s f && f.decodeAllSlots.any (·.all (legalOp c s f))
 
-/-- Check the actual bytes, block headers and type tables at the assigned slot. -/
-private def sameFn (f g : SinterFunc) : Bool :=
-  decide (f.name = g.name ∧ f.arity = g.arity ∧ f.numRegs = g.numRegs ∧
-    f.numOps = g.numOps ∧ f.retTy = g.retTy ∧ f.opsSlab.data = g.opsSlab.data ∧ f.opExt = g.opExt ∧
-    f.argsSlab.data = g.argsSlab.data ∧ f.blocks = g.blocks ∧ f.regTypes = g.regTypes ∧
-    f.nativeOrder = g.nativeOrder)
-
 private def installed (m : SinterModule) (d : ExternSig × SinterFunc) : Bool :=
-  (m.funcs[d.1.slot.toNat]?).any fun f => sameFn f d.2 && hasABI d.1 f
+  (m.funcs[d.1.slot.toNat]?).any fun f => Opt.Dce.exactFuncEq f d.2 && hasABI d.1 f
+
+private theorem installed_iff {m : SinterModule} {d : ExternSig × SinterFunc} :
+    installed m d = true ↔
+      m.funcs[d.1.slot.toNat]? = some d.2 ∧ hasABI d.1 d.2 = true := by
+  unfold installed
+  cases h : m.funcs[d.1.slot.toNat]? with
+  | none => simp
+  | some f =>
+    have same : Opt.Dce.exactFuncEq f d.2 = true ↔ f = d.2 :=
+      ⟨Opt.Dce.exactFuncEq_eq, fun eq => eq ▸ Opt.Dce.exactFuncEq_refl _⟩
+    simp only [Option.any, Bool.and_eq_true, same, Option.some.injEq]
+    by_cases eq : f = d.2 <;> simp [eq]
+
+/-- Compare just the definitions of a component against their physical
+slots. Other rows, the data segment and the entry point belong to the
+larger image and need not agree with the stubbed image of the component. -/
+def matchesRows (m : SinterModule) (c : OpenComponent) : Bool :=
+  c.defs.all (installed m)
+
+theorem matchesRows_iff {m : SinterModule} {c : OpenComponent} :
+    matchesRows m c = true ↔
+      ∀ d ∈ c.defs, m.funcs[d.1.slot.toNat]? = some d.2 ∧ hasABI d.1 d.2 = true := by
+  simp only [matchesRows, List.all_eq_true, installed_iff]
 
 def wellFormed (c : OpenComponent) : Bool :=
   validDecls c && decide (c.exports.map ExternSig.slot).Nodup &&
@@ -462,13 +479,7 @@ theorem sample_open_handler (f : UInt64 → UInt64) (x : UInt64) (vs : Array Are
 private theorem supplied {c : OpenComponent} {e : Environment} (h : Admissible c e)
     (s : ExternSig) (hs : s ∈ c.exports) : Provides e.code s := by
   obtain ⟨d, hd, rfl⟩ := List.mem_map.mp hs
-  have hi := (h.localCode d hd).1
-  unfold installed at hi
-  cases hf : e.code.funcs[d.1.slot.toNat]? with
-  | none => simp [hf] at hi
-  | some f =>
-    simp [hf] at hi
-    exact ⟨f, hf, hi.2⟩
+  exact ⟨d.2, installed_iff.mp (h.localCode d hd).1⟩
 
 private theorem restrictEnv {a b : OpenComponent} {e : Environment}
     (h : Admissible (merge a b) e) : Admissible a e ∧ Admissible b e := by
@@ -535,21 +546,7 @@ theorem body_at {c : OpenComponent} {e : Environment} (h : Admissible c e)
     (s : ExternSig) (f : SinterFunc) (hd : (s, f) ∈ c.defs) :
     e.code.funcs[s.slot.toNat]? = some f ∧ e.handlers s.slot = none := by
   obtain ⟨hi, hn⟩ := h.localCode (s, f) hd
-  refine ⟨?_, hn⟩
-  unfold installed at hi
-  dsimp only at hi
-  cases hg : e.code.funcs[s.slot.toNat]? with
-  | none => simp [hg] at hi
-  | some g =>
-    simp [hg, sameFn] at hi
-    have heq : g = f := by
-      rcases g with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
-      rcases f with ⟨_, _, _, _, _, ⟨_⟩, _, ⟨_⟩, _, _⟩
-      simp only at hi
-      obtain ⟨⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩,_⟩ := hi
-      congr 1
-      exact Subsingleton.elim _ _
-    rw [heq]
+  exact ⟨(installed_iff.mp hi).1, hn⟩
 
 def validateContract : Contract :=
   ⟨validateSig, fun k xs vs result =>

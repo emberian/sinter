@@ -84,6 +84,21 @@ theorem Verified.close_calls {m : SinterModule} (ok : Verified C A)
     exact body_at adm s f hd
   exact ok.bodies _ installed fuel (by simp [none])
 
+/-- An all-fuel call proof for the chosen physical slot suffices for
+external execution. The final image may also contain unrelated code. -/
+theorem Linked.of_calls {m : SinterModule} {s : BoundarySig} (abi : ABIValid s)
+    (calls : ∀ fuel, Calls { C with machine := closedEnv m } fuel s) :
+    Linked { C with machine := closedEnv m } m s := by
+  refine ⟨abi, ?_⟩
+  intro fuel credit vs xs F W args
+  obtain ⟨st,U,out,init,trace,post⟩ :=
+    calls fuel credit vs xs F W #[] args
+  have path := trace.path
+  refine ⟨st, U, out, init, trace, ?_, post, path.summary.2.2.1, path.summary.2.2.2.2,
+    fun _ _ _ a i => path.survives a i⟩
+  rw [← eval_closed, eval_start, init]
+  exact trace.run
+
 /-- A verified interface can be sealed directly, including a singleton. -/
 theorem Verified.close {m : SinterModule} (ok : Verified C A)
     (close : closeComponent A.component = .ok m) :
@@ -92,15 +107,7 @@ theorem Verified.close {m : SinterModule} (ok : Verified C A)
   obtain ⟨_,entry,adm⟩ := seal_sound close
   refine ⟨adm.wf, entry, ?_⟩
   intro s hs
-  refine ⟨ok.abi s hs, ?_⟩
-  intro fuel credit vs xs F W args
-  obtain ⟨st,U,out,init,trace,post⟩ :=
-    ok.close_calls close fuel s hs credit vs xs F W #[] args
-  have path := trace.path
-  refine ⟨st, U, out, init, trace, ?_, post, path.summary.2.2.1, path.summary.2.2.2.2,
-    fun _ _ _ a i => path.survives a i⟩
-  rw [← eval_closed, eval_start, init]
-  exact trace.run
+  exact .of_calls (C := C) (ok.abi s hs) (fun fuel => ok.close_calls close fuel s hs)
 
 /-! ## Iterated linking -/
 
