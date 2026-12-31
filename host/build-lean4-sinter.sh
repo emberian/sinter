@@ -178,7 +178,10 @@ cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++
  "importArts":{"Lean.Meta.WHNF":[["WHNF.olean"],["WHNF.ir.sig","WHNF.ir"]]}}
 EOF
     "$stock/bin/lean" --setup ExprDefEq.setup.json -c ExprDefEq.c "$hooks/src/Lean/Meta/ExprDefEq.lean"
-    for mod in WHNF ExprDefEq; do
+    # These overrides use only stock imports, including the serialized trie and cache types.
+    "$stock/bin/lean" -R "$hooks/src" -c DiscrTree.c "$hooks/src/Lean/Meta/DiscrTree/Main.lean"
+    "$stock/bin/lean" -R "$hooks/src" -c SynthInstance.c "$hooks/src/Lean/Meta/SynthInstance.lean"
+    for mod in WHNF ExprDefEq DiscrTree SynthInstance; do
         "$stock/bin/leanc" --sysroot=/ -O3 -DNDEBUG -DLEAN_EXPORTING -c "$mod.c" -o "$mod.o"
     done
 )
@@ -195,9 +198,10 @@ link_lean_tool() {
         "$obj/dynlib.o" "$obj/interpreter.o" "$obj/module.o" \
         -Wl,--export-dynamic -Wl,--start-group -lLean "$lib/libLake.a" -lLeanExport -lStd -lInit -lleancpp -lleanrt -Wl,--end-group
 }
-# Resolve lean_whnf and lean_is_expr_def_eq before searching libLean.a.
+# Resolve the elaborator overrides before searching libLean.a.
 link_lean_tool -o "$root/bin/lean4-sinter" "$obj/main.o" "$obj/shell.o" "$obj/Frontend.o" \
-    -Wl,--wrap=initialize_libuv,--wrap=lean_compacted_region_read "$obj/WHNF.o" "$obj/ExprDefEq.o"
+    -Wl,--wrap=initialize_libuv,--wrap=lean_compacted_region_read "$obj/WHNF.o" "$obj/ExprDefEq.o" \
+    "$obj/DiscrTree.o" "$obj/SynthInstance.o"
 # The release leanchecker loads the stock kernel from libleanshared.so.
 # Compile its own main and provide the worker path before kernel initialization.
 (
