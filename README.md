@@ -70,15 +70,16 @@ Sinter auto-discovers `main` (`IO Unit` or `IO UInt32`, with an optional `List S
 
 ### 3. Build an existing project with `lake +sinter build`
 
-On Linux x86-64, install stock Lean v4.37.1 with elan and check out the [matching Lean fork](https://github.com/emberian/lean4/tree/lean4-sinter-v4.37.1). In this Sinter checkout, point `LEAN_SRC` at the fork and adjust the libc++ headers path for your system. Choose a new installation directory.
+On Linux x86-64, install stock Lean v4.37.1 with elan and check out the [matching Lean fork](https://github.com/emberian/lean4-sinter/tree/lean4-sinter-v4.37.1). In this Sinter checkout, point `LEAN_SRC` at the fork and adjust the libc++ headers path for your system. Choose a new installation directory.
 
 ```sh
-lake build sinterc libsinter_meta_jit
 LEAN_SRC=/path/to/lean4-sinter \
 LIBCXX_HEADERS=/usr/lib/llvm-19/include/c++/v1 \
   bash host/build-lean4-sinter.sh "$HOME/.toolchains/sinter"
 elan toolchain link sinter "$HOME/.toolchains/sinter"
 ```
+
+The installer needs Clang, libc++ headers, a C compiler and GNU binutils. It reuses `sinterc` and `libsinter_meta_jit.so` from `.lake/build` if both exist. Otherwise it builds them in a temporary directory, using `curl` and `sha256sum` to fetch and verify the ELF loader and native library sources from [Trjitt](https://github.com/emberian/trjitt/tree/d4705351543bee11a0c889a69591e6e75f63a284). For an offline installation, set `SINTER_TRJITT_SRC` to a checkout of that revision.
 
 From a Lean project compatible with v4.37.1, run
 
@@ -91,7 +92,9 @@ The alias overrides the toolchain for one command. Leave the project's `lean-too
 
 Lake passes the root and imported `.olean` files of eligible `lean_exe` targets directly to `sinterc`. A successful build produces a static ELF in `.lake/build/bin` without compiling module C files or invoking a linker. Interpreter support and custom link inputs use the usual native build. If Sinter declines an executable, Lake automatically runs the usual build and shows the reason with `lake +sinter -v build`. Set `LAKE_SINTER_BACKEND=off` to disable direct executable compilation.
 
-The installed Lean also compiles hot metaprograms and tactics on demand. **Kernel trust.** The installed `lean` accepts successful worker replies for eligible conversions. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
+The installed Lean also compiles hot metaprograms and tactics on demand.
+
+**Kernel trust.** The installed `lean` accepts successful replies from its bundled `providers/bin/sinterc` for eligible conversions. A different compiler selected through `LEAN_SINTER_WORKER` can build executables but cannot settle kernel conversions. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
 
 ---
 
@@ -153,10 +156,10 @@ Sweeping 46 unchanged community Lean 4 repositories across parsers, regex engine
   - `142.9 µs` median (`188.1 µs` p99) across `255,221` indexed `con-leche` declarations.
 - **Demand-Keyed Modular Stencils (`ModularSpec`)**:
   - Dual-ISA `Std.HashMap` library rebuilds in **`0.968 ms` (`968 µs` warm)** and **`17.4 ms` across edited imports** (`18.0 KB` ELF + `18.3 KB` Mach-O); 500-declaration polymorphic call tree compiles in **`13.21 ms` cold** and **`288 µs` incremental**.
-- **`lean4-sinter` (`v4.37.1`) Drop-In Kernel & Metaprogram Acceleration**:
-  - **Closed Boolean Kernel `decide`**: `Sinter/Runtime/FixedPrefix.lean` **`90.08 s → 1.98 s` (`45.49×` faster, `97 / 97` hits)**; `IndexSweep` **`28.46×` faster / `7.46×` less RAM**; `Paged` **`24.78×` faster / `7.81×` less RAM`**; DeepMind `formal-conjectures` `Erdos1141Prop 1722` proved in **`7.72 s` (`1.55 GB` RSS, standard axioms only)** with worker settlement where stock `decide +kernel` hits OOM (`> 2.66 GB`).
-  - **Open-Term Dependent Conversion (`OpenNbe`)**: **`2.91×–3.32×` faster** on 2,048-element open prefix tables with trailing free variables (`16 / 16` outputs replayed by stock `leanchecker`).
-  - **Zero-Tax Lazy `1..16`-Argument `MetaM` / `TermElabM` / `TacticM` JIT**: **`0` `dlopen`s** on cold Mathlib proof files (`0.99×–1.03×` stock time), auto-activating on call #4 to deliver **`6.05×` faster** CNF SAT elaboration, **`3.86×` faster** 48-round stateful `Lean.Expr` rewriting (`ST.Ref` + closures), and **`2.12×–2.87×` faster** 9-slot `TacticM`/`TermElabM` proof-certificate search (`0` RC leaks across `274 / 274` finalizers, bit-identical `.olean` SHA-256s).
+- **`lake +sinter build` on Linux x86-64** with stock Lean v4.37.1 and `sinterc` identified by SHA-256 prefix `b7c4383392734878`. Times are medians of three runs on a shared machine except for the two proof comparisons, each measured once per toolchain.
+  - The unmodified eight-module Lake `examples/deps/bar` package built in 1.45 s with Sinter and 1.66 s with stock. The static executable used 26,736 bytes on disk and 2,056 KiB peak RSS, down from 6,102,432 bytes and 8,476 KiB. A process trace confirmed one `sinterc` call and zero C compiler or linker calls.
+  - The `tests/meta_jit` modules `Module`, `Rewrite` and `Subset` ran 5.58×, 3.40× and 1.75× faster with dependencies built. The clean default build took 1.75 s with Sinter and 1.94 s with stock.
+  - The clean 40-module `+Sinter.Runtime.FixedPrefix` build took 73.97 s with Sinter and 131.65 s with stock. All 40 `.olean` files matched. Running the [original 97-check module](https://github.com/emberian/sinter/blob/68137031681278cabb2db3410957f54d79a5f259/Sinter/Runtime/FixedPrefix.lean) with dependencies built took 9.46 s with Sinter and 92.77 s with stock (9.81×).
 
 ---
 

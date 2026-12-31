@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Linux x86-64 release relink. Run from Sinter after building sinterc and
-# libsinter_meta_jit. LEAN_SRC points to the matching Lean fork.
+# Linux x86-64 release relink. Run from the Sinter checkout.
+# LEAN_SRC points to the matching Lean fork.
 # Register the resulting directory with elan toolchain link sinter <dir>.
 # Retain the stock release. Its headers, libraries and oleans are shared.
 set -euo pipefail
@@ -17,9 +17,38 @@ hooks=$(realpath "${SINTER_HOOK_SRC:-$src}")
 test -r "$hooks/src/kernel/sinter_bool.h"
 grep -q sinter::before_region_free "$hooks/src/library/module.cpp"
 grep -q lean_register_sinter_meta_v2 "$hooks/src/library/ir_interpreter.cpp"
-providers=$(realpath .lake/build)
-test -x "$providers/bin/sinterc"
-test -r "$providers/lib/libsinter_meta_jit.so"
+providers="$PWD/.lake/build"
+if [[ ! -x $providers/bin/sinterc || ! -r $providers/lib/libsinter_meta_jit.so ]]; then
+    # Build from a private source tree. The compiler imports an ELF loader
+    # and links the native library from the same Trjitt revision.
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cp -R Sinter host lakefile.lean lean-toolchain "$work/"
+    upstream=d4705351543bee11a0c889a69591e6e75f63a284
+    mkdir "$work/Trjitt" "$work/ffi" "$work/include"
+    cat > "$work/inputs.sha256" <<'EOF'
+bd94a4ee7664712f3edac54d4364b810025aff67f25d943523a6f45fea4d7b7d  Trjitt/ElfReloc.lean
+d0483ea609b72c94c42660e50bcf9993127f9af81771be02a35507185d0aef0b  ffi/trjitt_inline.h
+921dffef95507ad26dcb3f52d5eaf018349682af992a12345fe994f6525baca9  ffi/trjitt_ffi.c
+dfd6660db3261d4e14ac15a2ccd60901312ea3ae7fa14290f5e36c3e180cb80d  ffi/fast_mem.h
+42e7db684b2ae1bfbfba5d4ea3c03a8dd8b943700954449f58e4b32ee4e1bd02  include/lean_svm_jit.h
+9040c6c295c5fbe16f9e1dcde6448d6ed46781015023a9eace062fcd3dfcd1bb  include/trjitt_host.h
+24ea325a56f220d4981ff1aa308b4e254889dbea8f73f4eb4a767cfe254b5a66  include/trjitt_wx_internal.h
+EOF
+    while read -r _ file; do
+        if [[ -n ${SINTER_TRJITT_SRC:-} ]]; then
+            cp "$SINTER_TRJITT_SRC/$file" "$work/$file"
+        else
+            curl -fsSL "https://raw.githubusercontent.com/emberian/trjitt/$upstream/$file" -o "$work/$file"
+        fi
+    done < "$work/inputs.sha256"
+    (
+        cd "$work"
+        sha256sum -c inputs.sha256
+        "$stock/bin/lake" build sinterc libsinter_meta_jit
+    )
+    providers="$work/.lake/build"
+fi
 mkdir -p "$(dirname "$1")"
 mkdir "$1"
 root=$(realpath "$1")
@@ -97,6 +126,7 @@ cat > "$root/obj/worker_path.cpp" <<'EOF'
 #include <cstdlib>
 __attribute__((constructor)) static void set_worker_path(void) {
     setenv("LEAN_SINTER_WORKER", DEFAULT_SINTER_WORKER, 0);
+    setenv("LEAN_SINTER_TRUST_WORKER", "0", 0);
     // Full import replay includes many inexpensive Init reductions. Avoid
     // compiling these before reaching the target's larger computations.
     setenv("LEAN_SINTER_FUEL", "65536", 0);
