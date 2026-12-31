@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Jit.MetaCacheKey
-import Sinter.Backend.X64Encoding
+import Sinter.Cert.CheckNative
+import Sinter.Frontend.LeanIrToAnf
 
 set_option autoImplicit false
 namespace Sinter.Jit.MetaAbiBridge
@@ -9,6 +10,116 @@ open Lean.IR Sinter.Backend Sinter.Backend.X64
 /-! Compile well-typed Lean λRC IR. Raw calls use the Sinter module ABI,
 boxed entries the owning Lean closure ABI. A group is linked in a single
 W^X image. Edges out of it go to earlier images or native functions. -/
+
+namespace Unified
+open Sinter.Frontend.LambdaRcIr
+
+-- Names are already Init values. Preserve numerical components and
+-- borrowing, including the world token still present in raw calls.
+private def ty : IRType → Option IrType
+  | .uint8 => some .uint8 | .uint16 => some .uint16 | .uint32 => some .uint32
+  | .uint64 => some .uint64 | .usize => some .usize | .void => some .void
+  | .tobject => some .tobject | .object => some .object | .tagged => some .tagged
+  | .erased => some .erased | .float => some .float | .float32 => some .float32
+  | .struct .. | .union .. => none
+
+private def param (p : Param) : Option IrParam := do return ⟨p.x.idx,p.borrow,← ty p.ty⟩
+private def arg : Arg → IrArg | .var x => .var x.idx | .erased => .erased
+private def ctor (i : CtorInfo) : IrCtor := ⟨i.name,i.cidx,i.size,i.usize,i.ssize⟩
+
+private def expr : Expr → Option IrExpr
+  | .ctor i a => some (.ctor (ctor i) (a.map arg))
+  | .reset n x => some (.reset n x.idx)
+  | .reuse x i u a => some (.reuse x.idx (ctor i) u (a.map arg))
+  | .proj i x => some (.proj i x.idx) | .uproj i x => some (.uproj i x.idx)
+  | .sproj i o x => some (.sproj i o x.idx)
+  | .fap f a => some (.fap f (a.map arg)) | .pap f a => some (.pap f (a.map arg))
+  | .ap x a => some (.ap x.idx (a.map arg))
+  | .box t x => do return .box (← ty t) x.idx
+  | .unbox x => some (.unbox x.idx) | .isShared x => some (.isShared x.idx)
+  | .lit (.num n) => some (.lit (.num n)) | .lit (.str s) => some (.lit (.str s))
+
+private def body (b : FnBody) (fuel : Nat) : Option IrFnBody := do
+  let fuel+1 := fuel | failure
+  let go := fun k => body k fuel
+  match b with
+  | .vdecl x t e k => return .vdecl x.idx (← ty t) (← expr e) (← go k)
+  | .jdecl j ps v k => return .jdecl j.idx (← ps.mapM param) (← go v) (← go k)
+  | .jmp j a => return .jmp j.idx (a.map arg)
+  | .case n x t as =>
+    guard (as.size ≤ 256)
+    return .case n x.idx (← ty t) (← as.toList.mapM fun
+      | .ctor i v => do return (some (ctor i),← go v)
+      | .default v => do return (none,← go v))
+  | .ret a => return .ret (arg a)
+  | .inc x n c p k => return .inc x.idx n c p (← go k)
+  | .dec x n c p k => return .dec x.idx n c p (← go k)
+  | .del x k => return .del x.idx (← go k)
+  | .set x i a k => return .set x.idx i (arg a) (← go k)
+  | .uset x i y k => return .uset x.idx i y.idx (← go k)
+  | .sset x i o y t k => return .sset x.idx i o y.idx (← ty t) (← go k)
+  | .setTag x n k => return .setTag x.idx n (← go k)
+  | .unreachable => return .unreachable
+
+def ofDecl : Decl → Option IrDecl
+  | .extern f ps t _ => do return .extern f (← ps.mapM param) (← ty t)
+  | .fdecl f ps t b i => do
+    guard (i.sorryDep?.isNone && i.maxVar ≤ 4096 && ps.size ≤ maxParams)
+    return .fdecl f (← ps.mapM param) (← ty t) (← body b 4096) i.maxVar
+
+def lift (d : Decl) : Option Lifted := ofDecl d >>= liftIrToSsa
+
+/-- A relocatable raw function. The first ABI parameter points at a
+dense table of raw host entries in import order. No process addresses
+are embedded. Body size excludes the import tail jumps. -/
+structure Image where
+  text : ByteArray
+  bodyBytes : Nat
+  spills : Nat
+  imports : Array Import
+
+private def x64 (l : Lifted) (m : Sinter.Ir.SinterModule) :
+    Option (ByteArray × X64ModWitness × Nat) := do
+  let (code,w) ← X64.emitModuleX64 m
+  guard (Sinter.Cert.checkNativeModuleX64 m code w && w.funcs.size == l.imports.size+1)
+  return (code,w,(w.funcs[1]?.map (·.entryOff)).getD code.size)
+
+/-- Keep the ordinary allocator and branch layout. Only the call target
+table changes when linking the host suffix. -/
+private def linkX64 (m : Sinter.Ir.SinterModule) (w : X64ModWitness) (size : Nat)
+    (targets : Array Nat) : Option ByteArray := do
+  let layout ← Sinter.Cert.stepX64Cached (#[0] ++ targets) (fun _ => replayData) false m w {} 0
+  guard (layout.text.size == size)
+  return layout.text
+
+def emitX64 (l : Lifted) : Option Image := do
+  let m := l.native
+  let (_,w,size) ← x64 l m
+  let mut targets := #[]
+  let mut buf := CodeBuf.empty
+  for i in [:l.imports.size] do
+    targets := targets.push (size + buf.size)
+    -- jmp [rdi + 8*i]
+    buf := (Encoding.one 0xff ++ memBaseDisp 4 rdi (8*i : Nat)).emit buf
+  return ⟨(← linkX64 m w size targets) ++ buf.bytes,size,w.funcs[0]!.alloc.numSpills.toNat,l.imports⟩
+
+def emitArm64 (l : Lifted) : Option Image := do
+  let m := l.native
+  let (code,w) ← Arm64.emitModuleArm64 m
+  guard (Sinter.Cert.checkNativeModuleArm64 m code w && w.funcs.size == l.imports.size+1 &&
+    l.imports.size ≤ 4096)
+  let size := (w.funcs[1]?.map (·.entryOff)).getD code.size
+  let mut targets := #[0]
+  let mut buf := CodeBuf.empty
+  for i in [:l.imports.size] do
+    targets := targets.push (size + buf.size)
+    -- ldr x16, [x0, #8*i] / br x16
+    buf := (buf.pushU32LE (Arm64.encLdr64UOff 16 0 (8*i))).pushU32LE 0xd61f0200
+  let layout ← Sinter.Cert.stepArm64Cached targets (fun _ => replayData) false m w {} 0
+  guard (layout.text.size == size)
+  return ⟨layout.text ++ buf.bytes,size,w.funcs[0]!.alloc.numSpills.toNat,l.imports⟩
+
+end Unified
 
 /-- Per-image resources, obtained only while compiling. The host copies
     literals and owns lazy cells independently of the source IR. -/
@@ -247,7 +358,7 @@ private def isShared : Encoding :=
 /-- RDI holds the object. A single aligned 32-bit read distinguishes ST,
     persistent and MT counts. Only positive counts can be written locally.
     The runtime handles sticky counts, atomic updates and final release. -/
-private def rc (c : Context) (inc : Bool) (n : Nat) : Emit Unit := do
+private def rc (c : Context) (inc : Bool) (n : Nat) (heap := false) : Emit Unit := do
   guard (n ≤ 1024)
   if n == 0 then return
   if !inc && n != 1 then
@@ -255,7 +366,7 @@ private def rc (c : Context) (inc : Bool) (n : Nat) : Emit Unit := do
     return ← runtimeCall c "drop"
   let done ← fresh
   let cold ← fresh
-  branch (testScalar ++ Encoding.two 0x0f 0x85) done
+  unless heap do branch (testScalar ++ Encoding.two 0x0f 0x85) done
   emit (Encoding.two 0x8b 7) -- mov eax,[rdi]
   if inc then
     branch (Encoding.four 0x85 0xc0 0x0f 0x8e) cold -- test eax,eax / jle
@@ -850,7 +961,7 @@ private def body (c : Context) (joins : Joins) (b : FnBody) (fuel : Nat) : Emit 
   | .ret a => argument c rax a; finish
   | _ => failure
 
-private def generate (c : Context) (b : FnBody) : Emit Unit := do
+private def legacy (c : Context) (b : FnBody) : Emit Unit := do
   let some frame := allocate b c.slots | failure
   let plugin := (← get).plugin
   bindLabel c.boxed
@@ -869,6 +980,148 @@ private def generate (c : Context) (b : FnBody) : Emit Unit := do
       save (i+1) rax
   bindLabel c.loop
   body c [] b 4096
+
+namespace Unified
+open Sinter.Frontend.LambdaRcIr
+
+private def runtimeType : IrType → Option IRType
+  | .uint8 => some .uint8 | .uint16 => some .uint16 | .uint32 => some .uint32
+  | .uint64 => some .uint64 | .usize => some .usize | .void => some .void
+  | .tobject => some .tobject | .object => some .object | .tagged => some .tagged
+  | .erased => some .erased | _ => none
+
+private def importArgs (mask : Array Bool) (first := 1) : Array Arg :=
+  mask.mapIdx fun i erased => if erased then .erased else .var ⟨i+first⟩
+
+/-- Small leaf adapters consume raw ABI registers directly. The slow
+path can call a C function and must realign the stack on entry. -/
+private def hostEntry (c : Context) (op : Import) : Emit Unit := do
+  match op with
+  | .tag => emit (encMov64rr rax rsi ++ objectTag ++ encRet)
+  | .read off ty =>
+    guard (8 ≤ off && off < 65544)
+    let t ← runtimeType ty
+    if width t == 8 then emit (encLoad64Disp rax rsi off ++ encRet)
+    else
+      emit (encMov64rr rax rsi)
+      loadWord t off
+      emit encRet
+  | .write off ty =>
+    guard (off < 65544)
+    let inst := match width (← runtimeType ty) with
+      | 1 => Encoding.one 0x88
+      | 2 => Encoding.two 0x66 0x89
+      | 4 => Encoding.one 0x89
+      | _ => Encoding.two 0x48 0x89
+    emit (inst ++ memBaseDisp rdx rsi off ++ encRet)
+  | .shared => emit (encMov64rr rdi rsi ++ isShared ++ encRet)
+  | .rc inc n _ _ =>
+    -- test sil,1 / jz heap / ret. Tagged Nats never need a frame.
+    emit (Encoding.four 0x40 0xf6 0xc6 1 ++ Encoding.three 0x74 1 0xc3)
+    emit (encPush rcx ++ encMov64rr rdi rsi)
+    rc c inc n true
+    emit (encPop rcx ++ encRet)
+  | .ap mask =>
+    if mask.isEmpty || mask.size > 4 || (← get).plugin then return ← framed
+    let some key := applyTarget mask.size | failure
+    let some (_,addr) := c.rt.find? (·.1 == key) | failure
+    guard (addr != 0)
+    -- Shift one register left to discard the leading table argument.
+    for i in [:op.arity] do emit (encMov64rr (cArg i) (abiArgReg i))
+    address rax addr
+    emit (Encoding.two 0xff 0xe0)
+  | .fap f t _ _ =>
+    -- A raw callee already expects exactly this argument layout. Leave
+    -- overflow words and the caller's return address in their places.
+    if c.cell == 0 && op.arity > 0 && !(← get).plugin then
+      if let some target ← lookup c f then
+        guard (target.arity == op.arity && op.arity ≤ maxParams)
+        match target with
+        | .localFn l => return ← branch (Encoding.one 0xe9) l.raw
+        | .published _ raw _ =>
+          address rax raw
+          return ← emit (Encoding.two 0xff 0xe0)
+    if [`Nat.add,`Nat.sub,`Nat.mul,`Nat.decEq,`Nat.decLt,`Nat.decLe].contains f then
+      guard (op.arity == 2)
+      emit (encPush rcx ++ encMov64rr rdi rsi ++ encMov64rr rsi rdx)
+      natOp c (← runtimeType t) f
+      emit (encPop rcx ++ encRet)
+    else framed
+  | _ => framed
+where
+  -- Materialize only the arguments of this operation. This also preserves
+  -- captured values through allocation and makes parallel C moves safe.
+  framed : Emit Unit := do
+    let n := op.arity
+    let ctx := {c with slots := n, voids := [], floats := []}
+    enter {words := n}
+    for i in [:n] do incoming false i
+    match op with
+    | .fap f t mask voids =>
+      applyFn {ctx with voids := voids.map VarId.mk} (← runtimeType t) f (importArgs mask)
+    | .pap f mask => pap ctx f (importArgs mask)
+    | .ap mask => ap ctx ⟨1⟩ (importArgs mask 2)
+    | .ctor i reuse =>
+      let info : CtorInfo := ⟨i.name,i.cidx,i.size,i.usize,i.ssize⟩
+      let first := if reuse.isSome then 2 else 1
+      constructor ctx info (importArgs (Array.replicate i.size false) first)
+        (reuse.map fun u => (⟨1⟩,u))
+    | .reset k => reset ctx k ⟨1⟩
+    | .del => readSlot rdi 1; runtimeCall ctx "del"
+    | .box t => readSlot rax 1; boxRax ctx (← runtimeType t)
+    | .literal s => expression ctx .object (.lit (.str s))
+    | _ => failure
+    finish
+
+private structure Prepared where
+  ir : Sinter.Ir.SinterModule
+  imports : Array Import
+  witness : X64ModWitness
+  size : Nat
+
+private def prepare (d : Decl) : Option Prepared := do
+  let l ← lift d
+  let m := l.native
+  let (_,w,size) ← x64 l m
+  return ⟨m,l.imports,w,size⟩
+
+/-- An exported plugin receives SysV arguments in RDI..R8. Shift right
+before entering the raw function and zero-extend narrow inputs. -/
+private def pluginEntry (ps : Array Param) : Emit Unit := do
+  guard (ps.size ≤ 5)
+  for i in (List.range ps.size).reverse do
+    emit (encMov64rr rax (cArg i))
+    narrowResult ps[i]!.ty
+    emit (encMov64rr (abiArgReg i) rax)
+  emit (encMov64ri rdi 0)
+
+private def publish (c : Context) (p : Prepared) : Emit Unit := do
+  let plugin := (← get).plugin
+  bindLabel c.boxed
+  unless plugin do adapter c
+  bindLabel c.raw
+  emit (Encoding.four 0xf3 0x0f 0x1e 0xfa)
+  if plugin then pluginEntry c.fn.params
+  let start := (← get).buf.size
+  guard (start + p.size ≤ maxCodeBytes)
+  modify fun s => {s with buf := s.buf.zeros p.size}
+  let mut targets := #[]
+  for op in p.imports do
+    targets := targets.push ((← get).buf.size - start)
+    hostEntry c op
+    guard ((← get).buf.size ≤ maxCodeBytes)
+  let some text := linkX64 p.ir p.witness p.size targets | failure
+  modify fun s => {s with buf := {s.buf with bytes := text.copySlice 0 s.buf.bytes start p.size}}
+
+end Unified
+
+/-- A host operation is linked only once. Fall back before acquiring
+resources if the declaration is outside the raw word ABI. -/
+private def generate (c : Context) (b : FnBody) : Emit Unit := do
+  if c.fn.params.size ≤ 5 then
+    if let some p := Unified.prepare c.fn then
+      return ← Unified.publish c p
+  legacy c b
 
 private def generateGroup (d : Decl) (deps : Cache.ImportIndex) (rt : Runtime) (resolve : Resolve)
     (arena : UInt64) (signature : FunId → Option Decl) (resource : Resource → UInt64) : Emit Nat := do
