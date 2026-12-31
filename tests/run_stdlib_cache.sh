@@ -59,4 +59,55 @@ if "$cli" "${client[@]}" --fast --write-stdlib-cache "$out/rejected" -o "$out/fa
   exit 1
 fi
 test ! -e "$out/rejected"
+# The installer writes the native archive separately. A second project
+# changes the final addresses and the order of the reachable procedures.
+archive="$out/sinter-stdlib.x64.stencils"
+"$cli" "${common[@]}" "$out/Seed.olean" --jobs 8 "${catargs[@]}" \
+  --write-stdlib-cache "$archive" -o "$out/native-seed"
+cmp "$out/seed" "$out/native-seed"
+cp "$archive" "$out/archive-original"
+"$cli" "${client[@]}" -o "$out/native" 2>"$out/native.log"
+grep -E '^STDLIB hits=[1-9][0-9]* .*fixed=[1-9][0-9]* bytes=[1-9]' "$out/native.log"
+cmp "$out/raw" "$out/native"
+cmp "$archive" "$out/archive-original"
+"$out/other" "${client[@]}" -o "$out/mismatch" 2>"$out/mismatch.log"
+grep -Fx 'STDLIB compiler mismatch' "$out/mismatch.log"
+cmp "$out/raw" "$out/mismatch"
+# Mutate the first instruction of every stencil and recompute both
+# checksums. A well-formed container cannot stand in for native replay.
+cat > "$out/Mutate.lean" <<'LEAN'
+def u32 (b : ByteArray) (pos : Nat) : Nat :=
+  (List.range 4).foldr (fun i n => b[pos+i]!.toNat + 256*n) 0
+
+def rechecksum (b : ByteArray) (start stop : Nat) : ByteArray := Id.run do
+  let h := hash (b.extract start (stop-8))
+  let mut b := b
+  for j in [:8] do b := b.set! (stop-8+j) (h >>> (8*j).toUInt64).toUInt8
+  return b
+
+def main (args : List String) : IO Unit := do
+  let path := args.head!
+  let mut b ← IO.FS.readBinFile path
+  let mut i := 16
+  while i < b.size-8 do
+    let base := i+20
+    let stop := base + u32 b (i+16)
+    let summary := base+12 + u32 b (base+8)
+    let code := summary+8 + u32 b summary
+    b := b.set! code (b[code]! ^^^ 1)
+    b := rechecksum b base stop
+    i := stop
+  IO.FS.writeBinFile path (rechecksum b 0 b.size)
+LEAN
+lean --run "$out/Mutate.lean" "$archive"
+if "$cli" "${client[@]}" -o "$out/forged" 2>"$out/forged.log"; then
+  echo 'accepted modified machine text' >&2
+  exit 1
+fi
+grep -F 'rejected process machine code' "$out/forged.log"
+test ! -e "$out/forged"
+truncate -s 64 "$archive"
+"$cli" "${client[@]}" -o "$out/short" 2>"$out/short.log"
+grep -F 'STDLIB loaded=0 ' "$out/short.log"
+cmp "$out/raw" "$out/short"
 echo 'Verified cross-project toolchain cache and cold fallbacks'

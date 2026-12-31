@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Backend.RuntimeCache
+import Sinter.Backend.EmitX64
 import Sinter.Frontend.Modular
 import Sinter.Frontend.ResidentMiddle
 import Sinter.Frontend.OleanGraph
@@ -114,7 +115,7 @@ private structure UnitKey where
   summary : Summary
 
 private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : List SinterSlot)
-    (heap arm : Bool) : Option UnitKey := do
+    (heap arm : Bool) (imports : Option (Nat × Array AnfFunDecl) := none) : Option UnitKey := do
   let mut b := blob (CodeBuf.empty |>.put (compilerTag arm).toUTF8 |>.push8 heap.toUInt8 |>.push8 arm.toUInt8)
     f.name.toUTF8
   b := ((b.push8 f.arity).push8 f.retTy.code).pushU16LE f.numRegs
@@ -137,6 +138,17 @@ private def unitKey (m : SinterModule) (f : SinterFunc) (s : Summary) (slots : L
       if i == calls.size then
         calls := calls.push id.toNat
         b := ((blob b target.name.toUTF8).push8 target.arity).push8 (isRetain m id).toUInt8
+        if let some (rt,ds) := imports then
+          -- Rebind only the ordinal. Include the exported ABI of each
+          -- distinct callee, also when the concrete call instruction is
+          -- unchanged by an ownership or return-representation change.
+          b := b.push8 target.retTy.code
+          if id.toNat < rt then
+            b := b.push8 0
+          else
+            let d ← ds[id.toNat-rt]?
+            guard (d.name == target.name && d.params.length == target.arity.toNat)
+            b := blob (b.push8 1) (summarize d).abi
       let x := (Opt.RuntimeSlice.rename (fun _ => i.toUInt16) sl).encodeSlot.1
       guard (16 * pc + 8 ≤ f.opsSlab.size)
       ops := (ops.patchU32LE (16*pc) x.toUInt32).patchU32LE (16*pc+4) (x >>> 32).toUInt32
@@ -231,6 +243,8 @@ callee metadata and final native replay. -/
 private structure StdlibBank where
   compiler : UInt64
   writing : Bool
+  native : Bool := false
+  image : Option (Task (Except IO.Error UInt64)) := none
   rows : Std.HashMap (UInt64 × UInt64) ByteArray := {}
   names : Std.HashSet UInt64 := {}
 
@@ -238,11 +252,12 @@ private def read64 (b : ByteArray) (pos : Nat) : UInt64 :=
   (CodeBuf.readU32LE b pos).toUInt64 ||| ((CodeBuf.readU32LE b (pos+4)).toUInt64 <<< 32)
 
 private def readBank (b : ByteArray) : Option StdlibBank := do
-  guard (b.size ≥ 24 && b.extract 0 8 == "SINTLIB1".toUTF8)
+  let native := b.extract 0 8 == "SINTX641".toUTF8
+  guard (b.size ≥ 24 && (native || b.extract 0 8 == "SINTLIB1".toUTF8))
   let stop := b.size - 8
   guard (hash (b.extract 0 stop) == read64 b stop)
   let mut pos := 16
-  let mut bank : StdlibBank := {compiler := read64 b 8, writing := false}
+  let mut bank : StdlibBank := {compiler := read64 b 8, writing := false, native}
   for _ in [:stop / 20] do
     if pos == stop then break
     guard (pos+20 ≤ stop)
@@ -268,13 +283,26 @@ structure Store where
 /-- The compiler executable itself partitions toolchain builds. A bad
 header or incomplete file leaves the ordinary compiler available. -/
 def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store)) := do
-  if !write && !(← System.FilePath.pathExists path) then return none
   let start ← IO.monoNanosNow
+  let file := System.FilePath.mk path
+  let archive := file.withFileName "sinter-stdlib.x64.stencils"
+  let useArchive := !write && file.fileName == some "sinter-stdlib.cache" &&
+    (← archive.pathExists)
+  if !write && !useArchive && !(← file.pathExists) then return none
   let bank ← if write then do
       let compiler := hash (← IO.FS.readBinFile (← IO.appPath))
-      pure (some (StdlibBank.mk compiler true {} {}))
+      pure (some ({compiler, writing := true, native := path.endsWith ".x64.stencils"} : StdlibBank))
     else
-      try pure (readBank (← IO.FS.readBinFile path))
+      try
+        let some b := readBank (← IO.FS.readBinFile (if useArchive then archive else file))
+          | pure none
+        if useArchive && !b.native then pure none
+        else if b.native then
+          -- Hash the compiler alongside erasure. Join before using any
+          -- displacement, witness or byte from the installation.
+          let t ← IO.asTask (do return hash (← IO.FS.readBinFile (← IO.appPath)))
+          pure (some {b with image := some t})
+        else pure (some b)
       catch _ => pure none
   if profile then
     IO.eprintln s!"STDLIB loaded={(bank.map (·.rows.size)).getD 0} ns={(← IO.monoNanosNow)-start}"
@@ -285,7 +313,8 @@ def openStdlib (path : String) (write profile : Bool) : IO (Option (IO.Ref Store
 def publishStdlib (ref : IO.Ref Store) (path : String) : IO Unit := do
   let some bank := (← ref.get).bank | throw (IO.userError "missing stdlib builder")
   unless bank.writing && !bank.rows.isEmpty do throw (IO.userError "no verified stdlib templates")
-  let mut b := (CodeBuf.empty 4096 |>.put "SINTLIB1".toUTF8).pushU64LE bank.compiler
+  let magic := if bank.native then "SINTX641" else "SINTLIB1"
+  let mut b := (CodeBuf.empty 4096 |>.put magic.toUTF8).pushU64LE bank.compiler
   for (key,row) in bank.rows do b := blob (putKey b key) row
   OleanCatalog.publish path (b.pushU64LE (hash b.bytes)).bytes
   IO.eprintln s!"STDLIB published={bank.rows.size}"
@@ -643,6 +672,7 @@ private def Request.run (arm heap : Bool) (m : SinterModule) : Request → Optio
 private structure UnitResult where
   piece : Piece
   hit : Bool := false
+  issued : Option EmitX64.Allocation := none
   record : Option ((UInt64 × UInt64) × ByteArray) := none
 
 /-- Resolve a template by exact local SSA and ABI. Movable call sites
@@ -656,12 +686,21 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
   let replacement := port.bind fun (k,text) => if k == i then some text else none
   let key := do
     let (bank,units,summaries) ← library
-    guard (rt ≤ i && replacement.isNone && units.names.contains f.name)
+    guard (replacement.isNone && (!bank.native || !arm))
     let name := hash f.name
     guard (bank.writing || bank.names.contains name)
-    let d ← summaries[i-rt]?
-    guard (d.name == f.name && d.params.length == f.arity.toNat)
-    let k ← unitKey m f (summarize d) (← data.slots) heap arm
+    let summary ← if i < rt then do
+        -- Fixed process runtime procedures have SSA signatures only.
+        -- The selected port depends on the image and never enters the bank.
+        guard (bank.native && heap && port.isSome)
+        pure (DeclUnitSummary.mk [] {} none)
+      else do
+        guard (units.names.contains f.name)
+        let d ← summaries[i-rt]?
+        guard (d.name == f.name && d.params.length == f.arity.toNat)
+        pure (summarize d)
+    let k ← unitKey m f summary (← data.slots) heap arm
+      (if bank.native then some (rt,summaries) else none)
     return (bank,k,(name,k.digest.1))
   if let some (bank,k,id) := key then
     if let some b := bank.rows[id]? then
@@ -669,13 +708,16 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
         return {piece := ⟨e.stencil,some k.callees⟩, hit := true}
   -- Keep liveness, allocation and encoding on the same worker. The
   -- large decoded graph never has to cross the task boundary.
-  let t ← stencil arm heap m f (← data.native) replacement
+  let issued := if heap && !arm && port.isSome && replacement.isNone then
+      some (EmitX64.allocate f data rfl)
+    else none
+  let t ← stencil arm heap m f (← data.native) replacement (issued.map (·.plan))
   let record := do
     let (bank,k,id) ← key
     guard bank.writing
     let row ← symbolic t k
     return (id,← encode ⟨k.signature,k.summary,row,false⟩)
-  return {piece := ⟨t,none⟩, record}
+  return {piece := ⟨t,none⟩, issued, record}
 
 private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
     (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :=
@@ -690,7 +732,7 @@ private theorem compileRows_eq (workers : Nat) (m : SinterModule) (arm heap : Bo
   simp only [compileRows,Sinter.Core.ParallelScc.stripedMap_eq]
 
 private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : SinterModule)
-    (start rt : Nat) (port : Option (Nat × List UInt8)) : IO (Option (Array Piece)) := do
+    (start rt : Nat) (port : Option (Nat × List UInt8)) : IO (Option (Array UnitResult)) := do
   let some rows := compileRows job.workers m arm heap start rt port (some (bank,job.units,job.summaries))
     | return none
   -- A small program often has no candidates. Delay reading the entire
@@ -698,20 +740,24 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
   -- On a mismatch discard every tentative hit before resolving symbols.
   if rows.any (·.hit) then
     let valid ← try
-        pure (bank.compiler == hash (← IO.FS.readBinFile (← IO.appPath)))
+        match bank.image with
+        | some t => pure (t.get.toOption == some bank.compiler)
+        | none => pure (bank.compiler == hash (← IO.FS.readBinFile (← IO.appPath)))
       catch _ => pure false
     unless valid do
       if job.profile then IO.eprintln "STDLIB compiler mismatch"
-      return (compileRows job.workers m arm heap start rt port none).map fun fresh =>
-        fresh.map (·.piece)
+      return compileRows job.workers m arm heap start rt port none
   if bank.writing then
     let mut entries := bank.rows
     for row in rows do
       if let some (id,bytes) := row.record then entries := entries.insert id bytes
     job.store.modify fun s => {s with bank := some {bank with rows := entries}}
   if job.profile then
-    IO.eprintln s!"STDLIB hits={rows.toList.countP (·.hit)} procedures={rows.size}"
-  return some (rows.map (·.piece))
+    let saved := rows.foldl (fun n r => if r.hit then n + r.piece.stencil.buf.size else n) 0
+    let total := rows.foldl (fun n r => n + r.piece.stencil.buf.size) 0
+    let fixed := (rows.extract 0 (rt-start)).toList.countP (·.hit)
+    IO.eprintln s!"STDLIB hits={rows.toList.countP (·.hit)} procedures={rows.size} fixed={fixed} bytes={saved}/{total}"
+  return some rows
 
 /-- Each miss is emitted as a single procedure with local branches
     resolved. Flow and register allocation are lazy even for disk hits. -/
@@ -719,7 +765,7 @@ private def prepare (job : Job) (arm heap : Bool) (m : SinterModule) (rt : Nat) 
     IO (Option (Array Piece)) := do
   if !job.fast then
     if let some bank := (← job.store.get).bank then
-      return ← prepareBank job bank arm heap m rt rt none
+      return (← prepareBank job bank arm heap m rt rt none).map fun rows => rows.map (·.piece)
   let mut keys := #[]
   let mut rows := #[]
   for i in [rt:m.funcs.size] do
@@ -1006,23 +1052,34 @@ def arm64 (job : Job) (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64
 /-- Fresh process images can include the port in the same striped pass
 as runtime and user procedures. A toolchain hit skips allocation and
 encoding, then takes the very same linker and replay path. -/
-def processX64 (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
+def processX64WithPlans (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
     (port : Nat) (text : List UInt8) (origin : Option (PLift (Sinter.Perceus.HeapOrigin m)))
-    (cache : Option Job) : IO (Option (ByteArray × X64.X64ModWitness)) := do
+    (cache : Option Job) (profile : Bool) :
+    IO (Option ((ByteArray × X64.X64ModWitness) × EmitX64.Allocations)) := do
   let heap := origin.isSome
   let replacement := some (port,text)
-  let pieces ← match cache with
+  let start ← IO.monoNanosNow
+  let rows ← match cache with
     | some job => do
       if let some bank := (← job.store.get).bank then
         if !job.fast then prepareBank job bank false heap m 0 policy.fixed replacement
         else return none
       else
         let some seed := X64.processPrefix m policy.fixed port text origin | return none
-        return ← x64 job m heap seed policy
-    | none => pure ((compileRows workers m false heap 0 policy.fixed replacement none).map
-        fun rows => rows.map (·.piece))
-  let some pieces := pieces | return none
-  return linkX64 m heap {} policy pieces
+        return (← x64 job m heap seed policy).map (·, #[])
+    | none => pure (compileRows workers m false heap 0 policy.fixed replacement none)
+  let some rows := rows | return none
+  let emitted ← IO.monoNanosNow
+  let image := linkX64 m heap {} policy (rows.map (·.piece))
+  if profile then
+    IO.eprintln s!"PROFILE x64.procedures {emitted-start} ns"
+    IO.eprintln s!"PROFILE x64.link {(← IO.monoNanosNow)-emitted} ns"
+  return image.map (·,rows.map (·.issued))
+
+def processX64 (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
+    (port : Nat) (text : List UInt8) (origin : Option (PLift (Sinter.Perceus.HeapOrigin m)))
+    (cache : Option Job) : IO (Option (ByteArray × X64.X64ModWitness)) := do
+  return (← processX64WithPlans workers m policy port text origin cache (cache.any (·.profile))).map Prod.fst
 
 def processArm64 (workers : Nat) (m : SinterModule) (port : Nat) (text : List UInt8) :
     Option (ByteArray × Arm64.Arm64ModWitness) := do
