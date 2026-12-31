@@ -42,13 +42,14 @@ def ready :=
   (evalCmp .eq false (rd h s offOwnerDomain <<< 8) (domainRow u) != 0) = true ∧
   ((if same != 0 then rd h s offLease else 0) != 0) = true ∧
   ((bits &&& bit v u) != 0) = true ∧
-  ((evalCmp .ult false 1 1 &&& evalCmp .ugt false (depth (finish v u) u) 0) != 0) = false ∧ True
+  ((evalCmp .ult false 1 1 &&& evalCmp .ugt false (depth (finish v u) u) 0) != 0) = false ∧
+  (evalCmp .eq false 1 IncineratorGc.allOnes != 0) = false ∧ True
 
 set_option maxRecDepth 131072
 set_option maxHeartbeats 4000000
 
 theorem leaf_path :
-    Allocator.trace procDrainDropsIdx [1] v u [true,false,false,true,true,true,false] =
+    Allocator.trace procDrainDropsIdx [1] v u [true,false,false,true,true,true,false,false] =
       (ready v u,.ok 1 #[finish v u,u]) := by path_refl
 
 theorem leaf {w : World} {h : RcHeap} {ρ : HeapInjection.Injection}

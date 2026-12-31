@@ -18,8 +18,8 @@ inductive Step where
   | retain | release | store | clear
   deriving Repr, DecidableEq
 
-/-- This is also the program expanded by the SSA emitter. The result
-    of get, swap and take is the word loaded before executing the steps. -/
+/-- Logical ownership actions. The SSA emitter saves the old word first
+    and publishes a replacement before releasing the saved edge. -/
 def steps : RefOp → List Step
   | .get => [.retain]
   | .set => [.release, .store]
@@ -56,6 +56,18 @@ theorem set_conserves (p old new outside : Nat) :
   congr 2
   omega
 
+/-- Deletion logging must see the live old word. Updating the slot
+    before releasing that saved word gives the same final count,
+    including when the two values alias. -/
+theorem publish_then_release (p old new outside : Nat) :
+    let total := outside + edge p old + edge p new
+    run p new (steps .set) ⟨old,total⟩ =
+      some ⟨new, total - edge p old⟩ := by
+  dsimp only
+  rw [set_conserves]
+  congr 2
+  omega
+
 theorem transfer_conserves (p old new outside : Nat) :
     run p new (steps .swap) ⟨old, outside + edge p old + edge p new⟩ =
       some ⟨new, outside + edge p new + edge p old⟩ ∧
@@ -77,6 +89,72 @@ theorem tooth_ref_ownership :
     run 128 128 (steps .take ++ steps .put) ⟨160,1⟩ = some ⟨128,1⟩ ∧
     run 128 128 [.clear,.release] ⟨160,1⟩ ≠ some ⟨128,1⟩ := by decide +kernel
 
+end RefOp
+
+/-- Promote on the retain that would create the 64th owner. -/
+def stickyRc : UInt64 := 64
+def runtimeStickyDupIdx : UInt16 := 32
+
+/-- Aligned references plus two select the cycle collector at a tick. -/
+def refTickTag : UInt64 := 2
+
+namespace RefOp
+
+/-- A trial removes just the edges originating inside the discovered
+    subgraph. The worklist adds back exactly the edges from live sources.
+    Counts include multiplicity, even for repeated elements of an array. -/
+def residual (rc internal : Nat) := rc - internal
+
+theorem trial_conserves (outside live dead : Nat) :
+    residual (outside + live + dead) (live + dead) + live = outside + live := by
+  unfold residual
+  omega
+
+theorem trial_collects_iff (outside live dead : Nat) :
+    residual (outside + live + dead) (live + dead) + live = 0 ↔
+      outside = 0 ∧ live = 0 := by
+  rw [trial_conserves]
+  omega
+
+/-- The restore pass starts with every positive residual. Each scanned
+    edge from a restored node makes its destination live. Thus no path
+    from a register, a deferred drop or an outside heap cell can be lost. -/
+inductive Reach (root : Nat → Prop) (arc : Nat → Nat → Prop) : Nat → Prop
+  | start {x} : root x → Reach root arc x
+  | step {x y} : Reach root arc x → arc x y → Reach root arc y
+
+theorem trial_preserves_reachable {root : Nat → Prop} {arc : Nat → Nat → Prop}
+    {after : Nat → Nat} (seed : ∀ x, root x → 0 < after x)
+    (scan : ∀ x y, 0 < after x → arc x y → 0 < after y)
+    {x} (path : Reach root arc x) : 0 < after x := by
+  induction path with
+  | start h => exact seed _ h
+  | step _ e ih => exact scan _ _ ih e
+
+theorem promote_preserves_layout (rc : UInt32) (tag : UInt16) (scan raw : UInt8) :
+    let h := packSplitObjHdr rc tag scan raw &&& 0xffffffff00000000
+    unpackObjRc h = 0 ∧ unpackObjTag h = tag ∧
+    unpackObjNumScanFields h = scan ∧ unpackObjNumRawWords h = raw := by
+  have clear : packSplitObjHdr rc tag scan raw &&& 0xffffffff00000000 =
+      packSplitObjHdr 0 tag scan raw := by
+    unfold packSplitObjHdr packObjHdr
+    apply UInt64.toBitVec_inj.mp
+    simp only [UInt64.toBitVec_and, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft,
+      UInt32.toBitVec_toUInt64, UInt16.toBitVec_toUInt64]
+    rw [show (0xffffffff00000000 : UInt64).toBitVec = (~~~(0#64)) <<< 32 from rfl]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.shiftLeft_eq',
+      BitVec.getLsbD_shiftLeft, BitVec.getLsbD_not, BitVec.getLsbD_zero,
+      BitVec.getLsbD_setWidth, show ((32 : UInt64).toBitVec % 64).toNat = 32 from rfl,
+      show ((48 : UInt64).toBitVec % 64).toNat = 48 from rfl]
+    by_cases h : i < 32
+    · simp [h, show ¬32 ≤ i by omega, show ¬48 ≤ i by omega]
+    · rw [BitVec.getLsbD_of_ge rc.toBitVec i (by omega)]
+      simp [hi, show 32 ≤ i by omega, show i - 32 < 64 by omega]
+  rw [clear]
+  obtain ⟨a,b,c,d,_⟩ := unpack_packSplitObjHdr 0 tag scan raw
+  exact ⟨a,b,c,d⟩
 
 end RefOp
 end Sinter.Perceus

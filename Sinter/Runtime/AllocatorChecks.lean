@@ -11,7 +11,10 @@ open Sinter.Ir Sinter.Ir.Slab
     distinct call indices. Neither kind of magnitude is a scanned cell. -/
 theorem extended_runtime_layout :
     procReturnPoolIdx + 1 = procIncinTickIdx ∧
-    procIncinTickIdx + 1 = Perceus.NumLayout.len ∧
+    procIncinTickIdx + 1 = procStickyDupIdx ∧
+    procStickyDupIdx + 1 = procDiscoverIdx ∧ procDiscoverIdx + 1 = procTrialIdx ∧
+    procTrialIdx + 1 = procRefTickIdx ∧ procRefTickIdx + 1 = Perceus.NumLayout.len ∧
+    (runtimeFuncs[procStickyDupIdx.toNat]?).map (·.name) = some "mach_dup_val" ∧
     (runtimeFuncs[procIncinTickIdx.toNat]?).map (·.name) = some "mach_incin_tick" ∧
     Perceus.ByteOp.first.toNat = Perceus.NumLayout.count ∧
     runtimeFuncs.size = Perceus.runtimeProcessIdx.toNat ∧
@@ -52,7 +55,7 @@ def readOnly (blocks : List (List SinterSlot)) (mem : UInt64 → UInt64) :
 /-- Include block and entry metadata in the decoding check. An edge
     escaping this three-block prefix cannot make the proof succeed. -/
 def window (dup : Bool) : List (List SinterSlot) :=
-  let fn := runtimeFuncs[(if dup then procDupIdx else procDropLazyIdx).toNat]!
+  let fn := runtimeFuncs[(if dup then procStickyDupIdx else procDropLazyIdx).toNat]!
   let b := fn.blocks[0]!
   if fn.getArgs b.paramsOff b.paramsCnt == some [0] &&
       fn.blocks[1]!.paramsCnt == 0 && fn.blocks[2]!.paramsCnt == 0 then
@@ -341,6 +344,7 @@ private def sharedSample (idx : UInt16) : Option (UInt64 × Bool) := do
 set_option maxRecDepth 65536 in
 theorem shared_interpreter :
     sharedSample procDupIdx = some (128,true) ∧
+    sharedSample procStickyDupIdx = some (128,true) ∧
     sharedSample procDropLazyIdx = some (0,true) := by decide +kernel
 
 /-- #tooth. Promoting an object whose scanned child still has a local RC (`rc > 0`)
@@ -367,6 +371,54 @@ set_option maxRecDepth 131072 in
 set_option maxHeartbeats 6400000 in
 theorem tooth_promote_refuses_local_child :
     promoteGuardTrial = some (1, 0, 0) := by decide +kernel
+
+/-- Compact segment with 64-byte slots. Build the words once so kernel
+    evaluation need not replay a series of byte-array updates. -/
+private def graphFixture (mask : UInt64) (payload : List UInt64) : ArenaView :=
+  let v := (mkFreshHeapArenas 2048 128)[0]!
+  let pad := fun n => List.replicate n (0 : UInt64)
+  let words := [2048,2048] ++ pad 30 ++ [mask] ++ pad 31 ++ [mask] ++ pad 65 ++
+    [6,0,12,1024] ++ pad 26 ++ payload ++ pad (98 - payload.length)
+  { v with bytes := ByteArray.mk ⟨words.flatMap wordBytes⟩ }
+
+/-- The transition is on the low word only. The second field is a raw
+    address and must remain invisible to transitive publication. -/
+private def stickyTrial (count : UInt32) : Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let v := mkFreshHeapArenas 2048 128
+  let h := graphFixture 7 ([packSplitHdr count 9 1 1,1344,1408] ++ List.replicate 5 0 ++
+    [packHdr 1 7 0] ++ List.replicate 7 0 ++ [packHdr 1 8 0])
+  let (_,heap :: _) ← evalModulePredecoded 1500 {allocatorModule with entryFunc := procStickyDupIdx}
+    [1280] #[h,v[1]!] | none
+  let after := { h with bytes := ByteArray.mk ⟨heap⟩ }
+  let read := fun p => after.readMasked .w64 true p 0
+  return (read 1280, read 1344, read 1408, read 512)
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 6400000 in
+theorem sticky_threshold :
+    stickyTrial 62 = some (packSplitHdr 63 9 1 1, packHdr 1 7 0, packHdr 1 8 0, 7) ∧
+    stickyTrial 63 = some (packSplitHdr 0 9 1 1, packHdr 0 7 0, packHdr 1 8 0, 4) :=
+  by constructor <;> as_aux_lemma => decide +kernel
+
+/-- Replay the actual trial on a cell and its closure. A single extra
+    owner of the cell must keep both counts and ownership bits intact.
+    Without that owner both slots must be available to the SIMD sweep. -/
+private def refTrial (count : UInt32) : Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let v := mkFreshHeapArenas 2048 128
+  let h := graphFixture 3 ([packHdr count Perceus.refObjTag 1,1344] ++ List.replicate 6 0 ++
+    [packHdr 1 Perceus.closureObjTag 2,3,1280])
+  let w := (v[1]!.writeMasked .w64 48 0 1280).writeMasked .w64 64 0 1344
+  let (dead,heap :: _) ← evalModulePredecoded 1500 {allocatorModule with entryFunc := procTrialIdx}
+    [48,80] #[h,w] | none
+  let after := { h with bytes := ByteArray.mk ⟨heap⟩ }
+  return (dead, after.readMasked .w32 true 1280 0, after.readMasked .w32 true 1344 0,
+    after.readMasked .w64 true 512 0)
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 6400000 in
+theorem ref_cycle_roots :
+    refTrial 2 = some (0,2,1,3) ∧ refTrial 1 = some (2,0,0,0) := by
+  constructor <;> as_aux_lemma => decide +kernel
 
 /-- #tooth. Huge overflowing capacities passed to `mach_array_alloc` must trap cleanly
     (code 10) without wrapping `bytes` or `stop` and without mutating `offBumpPtr`. -/

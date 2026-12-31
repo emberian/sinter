@@ -804,7 +804,7 @@ private def runtimeRoots (opts : CliOpts) : List Nat :=
   if opts.fullRuntime then List.range runtimeFuncs.size
   else if opts.leanAbiSo then [Sinter.Perceus.ArrayLayout.alloc.toNat]
   else if opts.exe || opts.launch.isSome then (launchRoots opts).map UInt16.toNat
-  else [procAllocIdx,procDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
+  else [procAllocIdx,procStickyDupIdx,procDropLazyIdx,procDrainDropsIdx].map UInt16.toNat
 
 /-- Both relocation and the inverse call-site check use the ordered
 schedule. Expose the original linker equation to every heap proof. -/

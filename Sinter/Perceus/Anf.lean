@@ -2693,7 +2693,7 @@ def orderFields {α : Type} [Inhabited α] (raw : List Bool) (xs : List α) : Li
 /-! ## 6. Lowering `ANF-Perceus` to `SinterSSA` (`lowerAnfToSinterModule`) -/
 
 /-- Runtime procedure indices in a lowered `SinterModule` (matching `Sinter.Runtime.Allocator.runtimeFuncs`):
-    `0 = mach_alloc_obj`, `1 = mach_dup_val`, `2 = mach_drop_lazy`, `3 = mach_reset_obj`,
+    `0 = mach_alloc_obj`, `1 = mach_dup_local`, `2 = mach_drop_lazy`, `3 = mach_reset_obj`,
     `4 = mach_reuse_or_alloc`, `5 = mach_free_shell`, `6 = mach_drain_drops`.
     User ANF procedures start at index `runtimeBaseFuncs` (`runtimeFuncs.size` when linked,
     or `0` in standalone scalar/unboxed lowering). -/
@@ -2709,6 +2709,7 @@ def runtimeSweepIdx      : UInt16 := ArrayLayout.get + 2
 def runtimePerformIdx    : UInt16 := ArrayLayout.get + 3
 def runtimeTransferIdx   : UInt16 := ArrayLayout.get + 4
 def runtimeSatbLogIdx    : UInt16 := 20
+def runtimeBarrierIdx    : UInt16 := 21
 def runtimeIncinTickIdx  : UInt16 := 31
 def runtimeProcessIdx    : UInt16 := ByteOp.prepare + 1
 
@@ -3364,7 +3365,8 @@ private def emitDup (v : VReg) : LowerM Unit := do
   -- The counted retain, including the overflow check, already exists
   -- in the runtime. Share it in functions with repeated RC sequences.
   if (← get).dropFn.isSome && !(← get).layout.hasFloat then
-    let _ ← emitCallSlot runtimeDupIdx [v]
+    let retain := if (← get).baseFuncs > runtimeStickyDupIdx.toNat then runtimeStickyDupIdx else runtimeDupIdx
+    let _ ← emitCallSlot retain [v]
     return
   let done ← reserve
   enterBox v done
@@ -3383,6 +3385,11 @@ private def emitDup (v : VReg) : LowerM Unit := do
   sealAllocatedBlock (.trap 11)
   enter inc
   emitHeapStore v next 0
+  if (← get).baseFuncs > runtimeStickyDupIdx.toNat then
+    let promote ← reserve
+    branch (← cmp .uge next (← emitConst stickyRc) true) promote done
+    enter promote
+    let _ ← emitCallSlot runtimePromoteIdx [v]
   jump done
   enter done
 
@@ -4038,14 +4045,27 @@ private def emitRef (op : RefOp) (args : List VReg) : LowerM VReg := do
     enter invalid
     sealAllocatedBlock (.trap 12)
     enter valid
-  for step in op.steps do
+  -- Log the old edge before releasing its owner. A last release
+  -- would otherwise look like a traced RC-zero object to the marker.
+  let barrier := op != .new && (← get).baseFuncs > runtimeBarrierIdx.toNat
+  let write (v : VReg) : LowerM Unit := do
+    if barrier then
+      discard <| emitCallSlot runtimeBarrierIdx [← aluImm .add64 cell 8,v]
+    else emitHeapStore cell v 8
+  for step in op.steps.reverse do
     match step with
     | .retain => emitDup old
     | .release => discard <| emitCallSlot runtimeDropIdx [old]
-    | .store => emitHeapStore cell new 8
-    | .clear => emitHeapStore cell zero 8
+    | .store => write new
+    | .clear => write zero
   if op == .new then return cell
   let _ ← emitCallSlot runtimeDropIdx [cell]
+  if (op == .set || op == .swap || op == .put) && (← get).baseFuncs > runtimeStickyDupIdx.toNat then
+    let done ← reserve
+    enterBox new done
+    let _ ← emitCallSlot runtimeIncinTickIdx [← aluImm .add64 cell refTickTag.toUInt32]
+    jump done
+    enter done
   return if op == .set || op == .put then unit else old
 
 private def emitProcess (op : ProcessOp) (args : List VReg) : LowerM VReg := do
