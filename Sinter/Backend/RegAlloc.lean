@@ -588,7 +588,16 @@ def windowOp (ws : Windows) (s : SinterSlot) : WindowOp :=
     ws[d.toNat]?.getD .keep
   | _ => .keep
 
+/-- A live-through volatile can stay on the caller's stack after one
+call until a later call returns. Tokens identify the two boundaries.
+The permanent home (and hence the observation map) is unchanged. -/
+structure CallCuts where
+  save : List UInt8 := []
+  reload : List UInt8 := []
+  deriving Inhabited
+
 structure BranchInfo where
+  cuts : Array CallCuts := #[]
   xWindows : Windows := #[]
   aWindows : Windows := #[]
   values : Array BranchValue := #[]
@@ -657,6 +666,111 @@ theorem liveColors_mem (plan : AllocPlan) (rs : Array VReg) (loc : UInt8 → Reg
     p ∈ liveColors plan rs loc bank ↔ p ∈ bank ∧ ∃ r ∈ rs, plan.locOf r = loc p := by
   simp [liveColors,Array.mem_iff_getElem]
   exact fun _ => ⟨fun ⟨i,hi,h⟩ => ⟨_,⟨i,hi,rfl⟩,h⟩,fun ⟨_,⟨i,hi,rfl⟩,h⟩ => ⟨i,hi,h⟩⟩
+
+namespace CallCuts
+
+/-- A split has a single save before the first clobber and a single
+reload after the second. The intervening computation, including the
+second argument setup, must not read the parked colors. -/
+def restore {α : Type} (ks : List UInt8) (old new : UInt8 → α) : UInt8 → α :=
+  fun k => if ks.contains k then old k else new k
+
+theorem shared_save {α : Type} (ks : List UInt8) (first second : (UInt8 → α) → UInt8 → α)
+    (unread : ∀ x y, (∀ k, k ∉ ks → x k = y k) →
+      ∀ k, k ∉ ks → second x k = second y k) (s : UInt8 → α) :
+    let t := restore ks s (first s)
+    restore ks t (second t) = restore ks s (second (first s)) := by
+  intro t
+  funext k
+  by_cases h : k ∈ ks
+  · simp [restore,t,h]
+  · have eq := unread t (first s) (by intro i hi; simp [t,restore,hi]) k h
+    simpa [restore,h] using eq
+
+private def across (p : AllocPlan) (bank : List UInt8) (rs : Array VReg) :=
+  liveColors p rs .physGpr bank
+
+private def untouched (p : AllocPlan) (fn : SinterFunc) (sl : SinterSlot) (ks : List UInt8) :=
+  let operands := slotUses fn sl ++ slotDefs sl
+  ks.filter fun k => !operands.any fun r => p.locOf r == .physGpr k
+
+theorem untouched_iff (p : AllocPlan) (fn : SinterFunc) (sl : SinterSlot)
+    (ks : List UInt8) (k : UInt8) :
+    k ∈ untouched p fn sl ks ↔ k ∈ ks ∧
+      ∀ r ∈ slotUses fn sl ++ slotDefs sl, p.locOf r ≠ .physGpr k := by
+  simp only [untouched,List.mem_filter,Bool.not_eq_true',List.any_eq_false,beq_iff_eq,ne_eq]
+
+private def remove (p : AllocPlan) (ks : List UInt8) (rs : Array VReg) :=
+  rs.filter fun r => match p.locOf r with
+    | .physGpr k => !ks.contains k
+    | _ => true
+
+-- The ordinary call emitter will still save every other live color.
+-- SIMD registers are in a separate bank with a separate save protocol.
+theorem remaining (p : AllocPlan) (ks bank : List UInt8) (rs : Array VReg) (k : UInt8) :
+    k ∈ liveColors p (remove p ks rs) .physGpr bank ↔
+      k ∈ liveColors p rs .physGpr bank ∧ k ∉ ks := by
+  simp only [liveColors_mem, remove, Array.mem_filter]
+  constructor
+  · rintro ⟨hb,r,⟨hr,keep⟩,e⟩
+    exact ⟨⟨hb,r,hr,e⟩,by simpa [e] using keep⟩
+  · rintro ⟨⟨hb,r,hr,e⟩,hk⟩
+    exact ⟨hb,r,⟨hr,by simp [e,hk]⟩,e⟩
+
+-- Count pairs of stack words, including ABI alignment padding.
+private def pairs (n : Nat) := (n+1)/2
+
+/-- Split only within a basic block. A branch or observation always
+ends the search. Neither the intervening slots nor the second call may
+read a parked color. In particular, check the entire argument slab,
+including outgoing stack arguments. Never change the canonical live
+rows shared with the verifier or the other ISA. -/
+def plan (fn : SinterFunc) (blocks : Array (List SinterSlot)) (p : AllocPlan)
+    (bank : List UInt8) (live : TreeScan.RegRows) : Array CallCuts × TreeScan.RegRows := Id.run do
+  if live.isEmpty then return (#[], live)
+  let mut cuts : Array CallCuts := #[]
+  let mut rows := live
+  let mut seen := ByteArray.mk (Array.replicate live.size 0)
+  for body in blocks do
+    let mut prev := noReg
+    let mut pending : List UInt8 := []
+    let mut count := 0
+    for sl in body do
+      if let .observePt .. := sl then
+        pending := []
+        continue
+      if !pending.isEmpty then
+        pending := untouched p fn sl pending
+      let .call _ _ tok .. := sl | continue
+      let some rs := live[tok.toNat]? | return (#[],live)
+      -- A repeated token would make the transfer ambiguous.
+      if seen[tok.toNat]! != 0 then return (#[],live)
+      seen := seen.set! tok.toNat 1
+      let next := across p bank rs
+      let common := pending.filter next.contains
+      let n := common.length
+      if n > 0 && pairs n + pairs (count-n) + pairs (next.length-n) <
+          pairs count + pairs next.length then
+        if cuts.isEmpty then cuts := Array.replicate live.size {}
+        cuts := cuts.set! prev.toNat {save := common}
+        cuts := cuts.set! tok.toNat {reload := common}
+        rows := (rows.modify prev.toNat (remove p common)).modify tok.toNat (remove p common)
+        pending := []
+      else
+        prev := tok
+        pending := next
+        count := next.length
+  return (cuts,rows)
+
+end CallCuts
+
+def BranchInfo.splitCalls (info : BranchInfo) (heap : Bool) (fn : SinterFunc)
+    (blocks : Array (List SinterSlot)) (p : AllocPlan) (bank : List UInt8)
+    (live : TreeScan.RegRows) : BranchInfo × TreeScan.RegRows :=
+  if heap then
+    let (cuts,rows) := CallCuts.plan fn blocks p bank live
+    ({info with cuts},rows)
+  else (info,live)
 
 def savedGprs (plan : AllocPlan) (bank : List UInt8) : List UInt8 :=
   bank.filter fun i => i < plan.numPhysUsed && plan.locs.contains (.physGpr i)
@@ -1026,14 +1140,15 @@ private def freePartner (cfg : Config) (s : Colors) (r : VReg) : Bool := Id.run 
     if hint l.isSimd (~~~(if l.isSimd then s.vec.phys else s.int.phys)) l != 0 then return true
   return false
 
--- Take available incoming colors first. Parameters are simultaneous,
--- including dead ones. Paint the deferred ties in reverse ABI order.
+-- Entry writes are simultaneous. The emitters skip unused formals.
+-- Take free partner colors first and break ties in reverse ABI order.
 private def paintParams (cfg : Config) (b : Nat) (last : Array Nat)
     (s : Colors) (later : Array VReg) : Colors × Array VReg := Id.run do
   let params := cfg.flow.params[b]!
   let mut s := s
   let mut later := later
   for r in params do
+    if !cfg.flow.used[r.toNat]?.getD false then continue
     if freePartner cfg s r then s := paint cfg s r .erased else later := later.push r
   for _ in [:later.size] do
     s := paint cfg s later.back! .erased
@@ -1100,9 +1215,7 @@ private def color (fn : SinterFunc) (tree : Tree) (cfg : Config) : Colors :=
     Array.replicate nr 0,Array.emptyWithCapacity (min nr 16)⟩
   (tree.order.foldl (paintBlock cfg) init).colors
 
--- A MIN miss in one arm can be expensive if the same unsplit
--- name is read often in another arm. Compare the two legal colorings
--- by counting actual frame accesses, without building a conflict graph.
+-- Diagnostic and copy weights use the same depth convention as doctor.
 def blockWeights (depth : Array Nat) : Array Nat := depth.map (fun d => 8 ^ d)
 
 -- A permutation of whole colors preserves interference and coalescing. Rank
@@ -1211,9 +1324,11 @@ private def evictionCosts (refs freq : Array Nat) (saved : List UInt8) (c : Colo
     if credit != 0 then costs := costs.set! i (refs[i]! - credit)
   return costs
 
--- Reuse the weighted read/write histogram across trials instead of
--- rescanning the entire operand stream for every coloring. Break ties
--- by the number of distinct stack-assigned values.
+-- A stack home carries a static charge below the cost of one inner
+-- loop reference. Include it both when packing and when comparing trials.
+private def homeCost : Nat := 8
+
+-- Reuse the weighted read/write histogram across coloring trials.
 private def traffic (refs freq : Array Nat) (saved : List UInt8) (c : Colors) :
     Nat × Nat := Id.run do
   let mut cost := 0
@@ -1221,7 +1336,7 @@ private def traffic (refs freq : Array Nat) (saved : List UInt8) (c : Colors) :
   for l in c.locs, i in [:c.locs.size] do
     match l with
     | .spill _ | .spill128 _ =>
-      cost := cost + refs[i]!
+      cost := cost + refs[i]! + homeCost
       count := count + 1
     | _ => cost := cost + volatileCost saved freq i l
   return (cost,count)
@@ -1357,34 +1472,90 @@ def pool (fn : SinterFunc) (ng nv : Nat) (g v : UInt8) (k w : UInt16)
 
 end Homes
 
+-- The first pass can see only partners already visited in dominator
+-- order. Revisit the other direction too, including latch to header and
+-- late predecessor to join. Charge lost copies, not just the one won.
+private def copyCost (flow : FlowFlat) (weights freq : Array Nat) (saved : List UInt8)
+    (ls : Array RegLoc) (i : Nat) (l : RegLoc) : Nat := Id.run do
+  let mut cost := volatileCost saved freq i l
+  let weight := weights[flow.defs[i]!.toNat]?.getD 1
+  for r in flow.partners[i]! do
+    if ls[r.toNat]! != l then
+      cost := cost + min weight (weights[flow.defs[r.toNat]!.toNat]?.getD 1)
+  return cost
+
+private def coalesce (flow : FlowFlat) (depth : Thunk Sinter.Opt.Min.Loops)
+    (freq : Array Nat) (saved : List UInt8) (c : Colors) : Colors := Id.run do
+  let mut pending := #[]
+  let mut wanted := Array.replicate c.locs.size false
+  for ps in flow.partners, i in [:flow.partners.size] do
+    if ps.isEmpty then continue
+    let a := c.locs[i]!
+    if hint a.isSimd 0xffffffff a == 0 then continue
+    if ps.any (fun y =>
+        let b := c.locs[y.toNat]!
+        a != b && hint a.isSimd 0xffffffff b != 0) then
+      pending := pending.push i
+      wanted := wanted.set! i true
+  if pending.isEmpty then return c
+  let edges := Sinter.Opt.Min.copyInterference flow wanted
+  let weights := blockWeights depth.get.depth
+  let mut ls := c.locs
+  for i in pending do
+    let old := ls[i]!
+    let mut best := old
+    let mut cost := copyCost flow weights freq saved ls i old
+    for r in flow.partners[i]! do
+      let new := ls[r.toNat]!
+      if new == old || hint old.isSimd 0xffffffff new == 0 then continue
+      if edges[i]!.any (fun y => ls[y.toNat]! == new) then continue
+      let alt := copyCost flow weights freq saved ls i new
+      if alt < cost then
+        cost := alt
+        best := new
+    if best != old then ls := ls.set! i best
+  return {c with locs := ls}
+
+-- A call block on just one side of a fork may return to the same
+-- loop as the bypass. Count its saves at the enclosing frequency.
+-- Keep full weight for the header and for a mandatory call on a latch.
+private def callWeight (f : FlowFlat) (ls : Sinter.Opt.Min.Loops)
+    (weights : Array Nat) (b : Nat) : Nat :=
+  let w := weights[b]!
+  if w == 1 || ls.heads[b]! then w else
+  match f.pred[b]!,f.succ[b]! with
+  | [p],[join] =>
+    if f.succ[p]!.contains join then w / 10 else w
+  | _,_ => w
+
 private def preferences (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng nv : Nat)
     (saved : List UInt8) : Colors := Id.run do
-  let tree := pts.schedule.get.tree
+  let sched := pts.schedule.get
   let mut cross := Array.replicate fn.numRegs.toNat false
   for (_,rs) in pts.calls do
     for r in rs do
       if r.toNat < cross.size then cross := cross.set! r.toNat true
   let mask := saved.foldl (fun a p => if p < 32 then a ||| bit p else a) 0
   let cfg : Config := ⟨flow,fn.regTypes,cross,full ng,full nv,mask,#[]⟩
-  let mut c := color fn tree cfg
-  -- One call with no spills already has an optimal saved-bank assignment.
-  if ng > 0 && (c.spills != 0 || pts.calls.length > 1) then
-    let ls := pts.schedule.get.loops.get
-    let weights := blockWeights ls.depth
-    let mut freq := Array.replicate fn.numRegs.toNat 0
+  let mut c := color fn sched.tree cfg
+  let mut freq := Array.replicate fn.numRegs.toNat 0
+  if ng > 0 && (c.spills != 0 || !pts.calls.isEmpty) then
+    let ls := sched.loops.get
+    let weights := ls.depth.map (fun d => 10 ^ d)
     if !pts.calls.isEmpty then
       let mut sites := Array.replicate fn.numRegs.toNat 0
       for body in flow.bodies, b in [:flow.bodies.size] do
         for sl in body do
-          if let .call _ _ tok .. := sl then sites := sites.setIfInBounds tok.toNat weights[b]!
+          if let .call _ _ tok .. := sl then
+            sites := sites.setIfInBounds tok.toNat (callWeight flow ls weights b)
       for (tok,rs) in pts.calls do
         for r in rs do freq := freq.modify r.toNat (· + sites[tok.toNat]?.getD 0)
-      c := preferSaved c saved freq
+      if pts.calls.length > 1 then c := preferSaved c saved freq
     if c.spills != 0 then
-      let cold := Sinter.Opt.Min.coldHomes ls fn flow tree ng
       let p := pressure fn flow ng weights
       let density := p.homes ng p.refs
-      let mut trials := if cold == density then [cold] else [cold,density]
+      let packed := Sinter.Opt.Min.pressureHomes p.peaks ng p.refs homeCost
+      let mut trials := if packed == density then [density] else [density,packed]
       if !pts.calls.isEmpty then
         let net := evictionCosts p.refs freq saved c
         if net != p.refs then
@@ -1392,12 +1563,12 @@ private def preferences (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng n
           if !trials.contains adjusted then trials := trials ++ [adjusted]
       let mut best := traffic p.refs freq saved c
       for homes in trials do
-        let trial := preferSaved (color fn tree {cfg with cold := homes}) saved freq
+        let trial := preferSaved (color fn sched.tree {cfg with cold := homes}) saved freq
         let cost := traffic p.refs freq saved trial
         if cost.1 < best.1 || (cost.1 == best.1 && cost.2 < best.2) then
           c := trial
           best := cost
-  return c
+  return coalesce flow sched.loops freq saved c
 
 def allocateWith (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng nv : Nat)
     (saved : List UInt8) : AllocPlan :=
@@ -1649,5 +1820,38 @@ theorem regalloc_prefers_callee_saved_across_call :
     (match pA.locOf 1, pA.locOf 0 with
      | .physGpr c, .physGpr l => 12 ≤ c && l < 12
      | _, _ => false) := by decide +kernel
+
+-- A value used by the second call is not eligible, even if that value
+-- survives both calls. An observation needs all canonical homes back.
+set_option maxRecDepth 32768 in
+theorem callCuts_barriers :
+    let p : AllocPlan := {
+      numPhysUsed := 6, numSpills := 0, liveAtObs := [],
+      locs := #[.physGpr 4,.physGpr 5,.erased,.erased,.erased,.erased,.erased]}
+    let a := SinterSlot.call .i64 3 4 0 0 0 2
+    let b := SinterSlot.call .i64 5 6 0 0 0 4
+    let live := indexCallLive 7 [(4,#[0,1]),(6,#[0,1])]
+    let run := fun xs => CallCuts.plan sampleCallAndMovFunc #[xs] p [4,5] live
+    let (cuts,inner) := run [a,b]
+    cuts[4]!.save == [4,5] && cuts[6]!.reload == [4,5] &&
+      inner[4]!.isEmpty && inner[6]!.isEmpty &&
+      (run [a,.observePt 0 4,b]).1.isEmpty &&
+      (run [a,.call .i64 5 6 0 0 2 4]).1.isEmpty := by decide +kernel
+
+-- A dying source was originally given a volatile register, while
+-- the result of the move needs a saved register. The backward pass
+-- can change the source too. A later read of the source forbids this.
+private def copyAcrossCall (arg : VReg) :=
+  SinterFunc.ofSlots "copy_across_call" 1 .i64
+    #[.i64,.tok,.i64,.i64,.tok,.i64] #[⟨0,4,0,1,1⟩]
+    #[.mov .i64 2 0, .call .i64 3 4 0 1 1 1, .alu .add64 5 2 3,
+      .ret .i64 5 4] #[0,arg]
+
+set_option maxRecDepth 32768 in
+theorem coalesce_before_call :
+    let dying := linearScanAlloc (copyAcrossCall 2) 10
+    let live := linearScanAlloc (copyAcrossCall 0) 10
+    dying.locOf 0 == dying.locOf 2 && dying.locOf 2 == .physGpr 0 &&
+      live.locOf 0 != live.locOf 2 := by decide +kernel
 
 end Sinter.Backend

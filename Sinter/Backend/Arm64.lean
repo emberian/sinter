@@ -1401,6 +1401,13 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
     let setup := if delayed then delayedSetup else Encoding.nil
+    let (setup,reload) := match sl with
+      | .call _ _ tok .. =>
+        match info.cuts[tok.toNat]? with
+        | some c =>
+          (setup ++ (emitCallerSavesList c.save).1, (emitCallerSavesList c.reload).2)
+        | none => (setup,Encoding.nil)
+      | _ => (setup,Encoding.nil)
     match windowOp info.aWindows sl with
     | .skip => return setup
     | .emit f => return setup ++ (← fuse plan info f)
@@ -1526,7 +1533,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         | _ => normal (pc + setup.length) sl
       | _, _, _ => normal (pc + setup.length) sl
     | _ => normal (pc + setup.length) sl
-    return setup ++ bytes
+    return setup ++ bytes ++ reload
 
 def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
@@ -1541,7 +1548,8 @@ private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool)
   let teardown := emitFrameTeardown fn plan heap d.usesTable d.hasCalls
   let info := branchInfoWith fn (heap && (incoming fn plan heap d.usesTable d.hasCalls).isEmpty) d.flow.bodies
     (if heap then some (true,plan) else none)
-  { toDecodedFunc := d, plan, info, setup, teardown }
+  let (info,rows) := info.splitCalls heap fn d.flow.bodies plan ((List.range 12).map Nat.toUInt8) d.callLiveByTok
+  { toDecodedFunc := {d with callLiveByTok := rows}, plan, info, setup, teardown }
 
 def physical (a : AllocPlan) : RegLoc → PhysLoc
   | .physGpr p => .gpr (physGprOf p)
@@ -1713,6 +1721,7 @@ def offsetsArm64 (heap : Bool) (ir : SinterModule) (w : Arm64ModWitness) : Array
           (data.slices.getD #[]) (some (true,a))
       else if fn.blocks.size == 1 then ({} : BranchInfo) else
       branchInfoWith fn (heap && (Arm64.incoming fn a false table calls).isEmpty) (data.slices.getD #[])
+    let (info,live) := info.splitCalls heap fn (data.slices.getD #[]) a ((List.range 12).map Nat.toUInt8) live
     let setup := Arm64.frameSetup fn a heap table calls
     let teardown := Arm64.emitFrameTeardown fn a heap table calls
     guard (Arm64.entryValid a (entryFormals fn))

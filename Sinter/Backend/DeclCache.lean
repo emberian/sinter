@@ -34,7 +34,7 @@ private def blob (b : CodeBuf) (bs : ByteArray) := (word b bs.size).put bs
 -- Partition both lookup routes and exact signatures by template revision.
 -- Identical SSA can have different stack homes after a change to spill costs.
 private def compilerTag (arm : Bool) :=
-  if arm then "sinter-4.37.1-abi8" else "sinter-4.37.1-abi7"
+  if arm then "sinter-4.37.1-abi10" else "sinter-4.37.1-abi9"
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit

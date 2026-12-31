@@ -527,4 +527,82 @@ def plan (fn : SinterFunc) (flow : TreeScan.FlowFlat) (tree : TreeScan.Tree)
     (k callLimit : Nat) (fixedHomes : Bool := false) : Plan :=
   planUsing (loops flow tree) fn flow tree k callLimit fixedHomes
 
+/-- Index the pressure points a name occupies, including points in
+different arms of a branch. Only oversubscribed rows matter. An empty
+column therefore never needs a home on the stack. -/
+private def columns (n : Nat) (peaks : Array (Array VReg)) :
+    Array (List Nat) × Array Nat := Id.run do
+  let mut rows := Array.replicate n []
+  let mut lengths := Array.replicate n 0
+  for peak in peaks, j in [:peaks.size] do
+    for r in peak do
+      rows := rows.modify r.toNat (j :: ·)
+      lengths := lengths.modify r.toNat (· + 1)
+  return (rows,lengths)
+
+/-- Reserve the densest live ranges first. Charge a fixed cost per
+stack home in addition to the loop-weighted references. Length counts
+instructions under pressure, without multiplying by loop frequency a
+second time. The same assignment must fit every arm on which it lives.
+Once a row is full all later candidates in that row must go to memory,
+so no final eviction can be redundant. Ties prefer the older name. -/
+def pressureHomes (peaks : Array (Array VReg)) (k : Nat) (refs : Array Nat)
+    (setup : Nat) : Array Bool := Id.run do
+  let (rows,lengths) := columns refs.size peaks
+  let names := (List.range refs.size).filter fun i => lengths[i]! != 0
+  let before : Nat → Nat → Bool := fun i j =>
+    (refs[i]! + setup) * lengths[j]! >= (refs[j]! + setup) * lengths[i]!
+  let order := if names.length ≤ 16 then
+      (names.toArray.insertionSort fun i j => !before j i).toList
+    else List.MergeSort.Internal.mergeSortTR₂ names before
+  let mut room := Array.replicate peaks.size k
+  let mut cold := Array.replicate refs.size false
+  for i in order do
+    let points := rows[i]!
+    if points.any (fun j => room[j]! == 0) then
+      cold := cold.set! i true
+    else
+      for j in points do room := room.set! j (room[j]! - 1)
+  return cold
+
+-- One outer live-through frees both peaks. The loop-carried names
+-- occupy one each, but both are read on every trip around the loop.
+set_option maxRecDepth 32768 in
+theorem pressureHomes_crossing :
+    pressureHomes #[#[0,1],#[0,2]] 1 #[2,10,10] 8 = #[true,false,false] := by
+  decide +kernel
+
+-- Only the endpoints of unresolved copies need adjacency lists. In SSA
+-- a definition interferes with the other live values at its write phase.
+-- Add both directions: an earlier definition can be the cheaper end of a
+-- back edge to recolor. A dying read belongs only to the preceding phase.
+private def connect (wanted : Array Bool) (edges : TreeScan.RegRows)
+    (live : Array VReg) (r : VReg) : TreeScan.RegRows := Id.run do
+  let mut edges := edges
+  let keep := wanted[r.toNat]?.getD false
+  for s in live do
+    if r == s then continue
+    if keep then edges := edges.modify r.toNat (·.push s)
+    if wanted[s.toNat]?.getD false then edges := edges.modify s.toNat (·.push r)
+  return edges
+
+def copyInterference (f : TreeScan.FlowFlat) (wanted : Array Bool) : TreeScan.RegRows := Id.run do
+  let a := f.operands
+  let mut edges := Array.replicate wanted.size #[]
+  for b in [:f.bodies.size] do
+    let mut live := (f.liveOut b).foldSetBits Array.push #[]
+    let stop := a.blocks[b+1]!
+    for j in [:stop - a.blocks[b]!] do
+      let pc := stop-1-j
+      -- All stored results (including both halves of a wide multiply)
+      -- are simultaneous. Dead results have no location.
+      for i in [a.writes pc:a.reads (pc+1)] do
+        edges := connect wanted edges live a.regs[i]!
+      for i in [a.writes pc:a.reads (pc+1)] do live := live.erase a.regs[i]!
+      for i in [a.reads pc:a.writes pc] do
+        let r := a.regs[i]!
+        if !live.contains r then live := live.push r
+    for r in f.params[b]! do edges := connect wanted edges live r
+  return edges
+
 end Sinter.Opt.Min

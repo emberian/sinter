@@ -1380,6 +1380,14 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
   fun pc sl => do
     let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
     let setup := if delayed then delayedSetup else Encoding.nil
+    let (setup,reload) := match sl with
+      | .call _ _ tok .. =>
+        match info.cuts[tok.toNat]? with
+        | some c =>
+          (setup ++ (callerSavesList c.save).encode encPush,
+            (callerSavesList c.reload).reverse.encode encPop)
+        | none => (setup,Encoding.nil)
+      | _ => (setup,Encoding.nil)
     match windowOp info.xWindows sl with
     | .skip => return setup
     | .emit f => return setup ++ (← fuse plan info f)
@@ -1498,7 +1506,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         some ((Encoding.four (rex true (dst ≥ 8) (idx ≥ 8) (base ≥ 8)) 0x8D (modrm (if disp then 1 else 0) dst 4) (sib 0 idx base)) ++ if disp then (Encoding.one 0) else Encoding.nil)
       | _, _, _ => normal (pc + setup.length) sl
     | _ => normal (pc + setup.length) sl
-    return setup ++ bytes
+    return setup ++ bytes ++ reload
 
 def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
@@ -1512,7 +1520,8 @@ private def prepare (fn : SinterFunc) (d : DecodedFunc) (heap : Bool)
   let (setup, teardown) := frame fn plan heap d.usesTable d.hasCalls
   let info := branchInfoWith fn (heap && (incoming fn plan).isEmpty) d.flow.bodies
     (if heap then some (false,plan) else none)
-  { toDecodedFunc := d, plan, info, setup, teardown }
+  let (info,rows) := info.splitCalls heap fn d.flow.bodies plan [4,5,6,7,8,9] d.callLiveByTok
+  { toDecodedFunc := {d with callLiveByTok := rows}, plan, info, setup, teardown }
 
 def physical (a : AllocPlan) : RegLoc → PhysLoc
   | .physGpr p => .gpr (physGprOf p)
@@ -1772,6 +1781,7 @@ def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat
           (data.slices.getD #[]) (some (false,a))
       else if fn.blocks.size == 1 then ({} : BranchInfo) else
       branchInfoWith fn (heap && (X64.incoming fn a).isEmpty) (data.slices.getD #[])
+    let (info,live) := info.splitCalls heap fn (data.slices.getD #[]) a [4,5,6,7,8,9] live
     let frame := X64.replayFrame fn a heap table calls
     guard (fw.shortFlags.size == fn.blocks.size)
     let prologue := if heap then X64.heapEntry fn.arity ++
