@@ -32,14 +32,14 @@ structure Ready (L : Layout) (s : State) (pc : Addr) : Prop where
 
 variable {L : Layout} {s t : State} {o : Oracle} {k : Nat} {pc q : Addr} {f : Gprs}
 
-private theorem onePath (quiet : IsaSimulation.X86.Quiet profile o)
+theorem onePath (quiet : IsaSimulation.X86.Quiet profile o)
     (one : OneAt profile s (fun t => StateAt s t q f)) :
     ∃ t j, Native.Path (x86 o) L.vs L.sp (s,k) (t,j) ∧ StateAt s t q f := by
   obtain ⟨t,j,next,post⟩ := IsaSimulation.X86.process_step one quiet k
   have eq : XRead t = XRead s := by unfold XRead; rw [post.proc_eq]
   exact ⟨t,j,.one trivial next (.pure eq) trivial,post⟩
 
-private theorem Ready.next (h : Ready L s pc) (post : StateAt s t q f)
+theorem Ready.next (h : Ready L s pc) (post : StateAt s t q f)
     (sp : f.rsp = s.cpu.gpr.rsp) (same : ∀ r ∈ saved, f.get r = s.cpu.gpr.get r) :
     Ready L t q := by
   refine ⟨?_,fun r hr => ?_⟩
@@ -130,6 +130,12 @@ private theorem initial (placed : L.Placed) (mapped : XMapping L.code L.entry L.
   change (r,x) ∈ ([(6,0),(2,1),(1,2),(8,3),(9,4)] : List (Reg × VReg)) at mem
   simp only [List.mem_cons,List.not_mem_nil,or_false,Prod.mk.injEq] at mem
   rcases mem with (⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩|⟨rfl,rfl⟩) <;> rfl
+
+theorem initial_state (placed : L.Placed) (mapped : XMapping L.code L.entry L.origin L.img)
+    (iso : LogicalRelation.Isolated L.vs) (can : Canonical L) :
+    Ready L L.state (arch L.entry).base ∧
+    Cfg.Holds (fun r => L.args[r.toNat]?.getD 0) (arch L.entry).args (file L.state) :=
+  initial placed mapped iso can L.args
 
 def machine (L : Layout) (placed : L.Placed) (mapped : XMapping L.code L.entry L.origin L.img)
     (iso : LogicalRelation.Isolated L.vs) (can : Canonical L)

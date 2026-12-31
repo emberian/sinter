@@ -47,6 +47,36 @@ theorem Native.Loader.canonical_low {sp : Addr} (low : sp.toNat + 8 ≤ 2^47)
   rw [z]
   rfl
 
+/-- An actual process stop at the first transition precludes every
+monitored return. Zero steps cannot consume the caller's return word. -/
+theorem Native.stopped_no_return {s : State} {origin img code entry args vs value mem sn reason}
+    (fault : ((ZellicX86.step profile s).runStream Cert.quietOracle 0).1 = .stopped reason) :
+    ¬ XExecutionFrom origin img code entry args vs (.returned value mem sn) s := by
+  rintro ⟨_,run⟩
+  obtain ⟨n,states,_,_,start,steps,last,_⟩ := run Cert.quietOracle (fun _ => rfl) 0 (2^64)
+  have blocked : ∀ k t j, ZellicX86.run profile Cert.quietOracle (k+1) s 0 ≠
+      (.running t,[],j) := by
+    intro k t j step
+    cases e : (ZellicX86.step profile s).runStream Cert.quietOracle 0 with
+    | mk r cursor =>
+      rw [e] at fault
+      change r = _ at fault
+      subst r
+      rw [ZellicX86.run,e] at step
+      cases step
+  cases n with
+  | zero =>
+    rcases last with exit | ⟨t,j,step,_⟩
+    · rw [start] at exit
+      have wrong := exit.2.2.1
+      have he := congrArg (fun a => a - s.cpu.gpr.rsp) wrong
+      rw [BitVec.sub_self,BitVec.add_comm,BitVec.add_sub_cancel] at he
+      contradiction
+    · exact blocked 0 t j step
+  | succ k =>
+    obtain ⟨j,step,_⟩ := steps (k+1) (Nat.le_refl _)
+    exact blocked k _ j step
+
 namespace Native.CheckedCall
 open Sinter.Ir Sinter.Cert ZellicX86 Loader Cfg.X Trjitt.Tactics.ZellicX86Sim
 open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
@@ -134,30 +164,7 @@ theorem no_execution {s : State} (tf : s.cpu.rflags.tf = false) (ac : s.cpu.rfla
     (bus : (s.proc.sighand Signal.SIGBUS).disp = .default) (sp : s.cpu.gpr.rsp = highSP)
     (fetch : BytesAt profile.feat s s.cpu.rip (Trjitt.Emit.X64Encoder.push64 r15)) :
     ¬ XExecutionFrom xBase text text 0 [1] views (.returned 1 views []) s := by
-  rintro ⟨_,run⟩
-  obtain ⟨n,states,_,_,start,steps,last,_⟩ := run quietOracle (fun _ => rfl) 0 (2^64)
-  have fault := stack_fault (o := quietOracle) (fun _ => rfl) 0 tf ac bus sp fetch
-  have blocked : ∀ k t j, ZellicX86.run profile quietOracle (k+1) s 0 ≠
-      (.running t,[],j) := by
-    intro k t j step
-    cases e : (ZellicX86.step profile s).runStream quietOracle 0 with
-    | mk r cursor =>
-      rw [e] at fault
-      change r = _ at fault
-      subst r
-      rw [ZellicX86.run,e] at step
-      cases step
-  cases n with
-  | zero =>
-    rcases last with exit | ⟨t,j,step,_⟩
-    · rw [start] at exit
-      have wrong := exit.2.2.1
-      rw [sp] at wrong
-      exact (by decide +kernel : highSP ≠ highSP + 8) wrong
-    · exact blocked 0 t j step
-  | succ k =>
-    obtain ⟨j,step,_⟩ := steps (k+1) (Nat.le_refl _)
-    exact blocked k _ j step
+  exact stopped_no_return (stack_fault (o := quietOracle) (fun _ => rfl) 0 tf ac bus sp fetch)
 
 private theorem fetch_high (table : Addr) (h : (high table).Placed) :
     BytesAt profile.feat (high table).state (high table).state.cpu.rip

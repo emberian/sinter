@@ -1,8 +1,8 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Assurance.NativeX64Scalar
+import Sinter.Assurance.NativeX64Incoming
 import Sinter.Assurance.NativeX64Boundary
 
-/-! Discharge the register-only control-flow family of the x86 contract.
+/-! Discharge the scalar control-flow family of the x86 contract.
 The graph is checked once, before choosing arguments, arenas, placement,
 source fuel, oracle, or monitor budget. -/
 set_option autoImplicit false
@@ -36,26 +36,34 @@ theorem returnSlot_iff {sp : Addr} (align : sp.toNat % 16 = 8) :
   rw [eq]
   exact can
 
+theorem incoming {m : SinterModule} {code entry ts g origin img args vs k out reserve table sp}
+    (ok : Incoming.check m code entry ts g = true)
+    (mapped : XMapping code entry origin img) (iso : LogicalRelation.Isolated vs)
+    (placed : Placement.x64 origin img code args vs reserve table sp)
+    (slot : ReturnSlot sp) (reads : Incoming.Inputs sp ts)
+    (ev : evalModule k m args vs = some out) :
+    ∃ s : State, Placement.x64 origin img code args vs reserve s.cpu.gpr.rdi s.cpu.gpr.rsp ∧
+      XExecutionFrom origin img code entry args vs out s := by
+  let L : Loader.Layout := ⟨origin,img,code,entry,args,vs,0,table,sp⟩
+  exact ⟨L.state,placed,Incoming.execution (L := L) ok (placed.shrink (Nat.zero_le _))
+    mapped iso slot reads ev⟩
+
 theorem simulation {m : SinterModule} {code entry g origin img args vs k out reserve table sp}
     (ok : check m code entry g = true)
     (mapped : XMapping code entry origin img) (iso : LogicalRelation.Isolated vs)
     (placed : Placement.x64 origin img code args vs reserve table sp)
     (slot : ReturnSlot sp) (ev : evalModule k m args vs = some out) :
     ∃ s : State, Placement.x64 origin img code args vs reserve s.cpu.gpr.rdi s.cpu.gpr.rsp ∧
-      XExecutionFrom origin img code entry args vs out s := by
-  obtain ⟨lt,graph⟩ := Bool.and_eq_true_iff.mp ok
-  have offset : entry < code.size := of_decide_eq_true lt
-  have bound : xBase + code.size ≤ 2^64 := placed.2.2.code.1
-  let L : Loader.Layout := ⟨origin,img,code,entry,args,vs,0,table,sp⟩
-  exact ⟨L.state,placed,execution (L := L) graph (placed.shrink (Nat.zero_le _))
-    mapped iso slot (by change xBase + entry < 2^64; omega) ev⟩
+      XExecutionFrom origin img code entry args vs out s :=
+  incoming (ts := []) (g := g) ok mapped iso placed slot (by simp [Incoming.Inputs]) ev
 
 /-- A decidable, input-independent graph certificate with a usable return
 slot, or an immediate UD2 exit, which needs no stack access. -/
 def Covered (m : SinterModule) (code : ByteArray) (entry origin : Nat)
     (img : ByteArray) (args : AbiWords) (vs : Arenas) (reserve : Nat) (out : StepOutcome) :=
-  ((∃ g, check m code entry g = true) ∧
-    ∃ table sp, Placement.x64 origin img code args vs reserve table sp ∧ ReturnSlot sp) ∨
+  (∃ ts g, Incoming.check m code entry ts g = true ∧
+    ∃ table sp, Placement.x64 origin img code args vs reserve table sp ∧ ReturnSlot sp ∧
+      Incoming.Inputs sp ts) ∨
   (code[entry]? = some 0x0f ∧ code[entry+1]? = some 0x0b ∧ ∃ n sn, out = .trapped n vs sn)
 
 theorem Covered.run {m code entry origin img args vs k out reserve}
@@ -65,8 +73,8 @@ theorem Covered.run {m code entry origin img args vs k out reserve}
     (ev : evalModule k m args vs = some out) :
     ∃ s : State, Placement.x64 origin img code args vs reserve s.cpu.gpr.rdi s.cpu.gpr.rsp ∧
       XExecutionFrom origin img code entry args vs out s := by
-  rcases done with ⟨⟨g,ok⟩,table,sp,h,slot⟩ | ⟨first,next,n,sn,rfl⟩
-  · exact simulation ok mapped iso h slot ev
+  rcases done with ⟨ts,g,ok,table,sp,h,slot,reads⟩ | ⟨first,next,n,sn,rfl⟩
+  · exact incoming ok mapped iso h slot reads ev
   · exact Loader.entry_trap mapped iso place first next
 
 end Native.RegGraph
