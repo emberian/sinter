@@ -1398,7 +1398,7 @@ theorem layoutX64_singleBlock_slice {ir : SinterModule} {code : ByteArray} {w : 
   obtain ⟨_, hSz, _, _, _⟩ := checkNativeModuleX64_sound ir code w hcert
   obtain ⟨l, hLay, hCodeBytes, _, _⟩ := checkNativeModuleX64_partition hcert
   unfold layoutX64 layoutX64Step stepX64With stepX64Cached offsetsX64 withReplay at hLay
-  simp only [replaySlices] at hLay
+  simp only [replaySlices,replayTermX64_eq] at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   let offsets := (w.funcs.toList.map (·.entryOff)).toArray
   let step : NativeLayout → Nat → Option NativeLayout := fun l i => do
@@ -1561,7 +1561,7 @@ theorem layoutX64_singleFunc_exact {ir : SinterModule} {code : ByteArray} {w : X
   have h0Lt : 0 < ir.funcs.size := by omega
   have hW0Lt : 0 < w.funcs.size := by omega
   unfold layoutX64 layoutX64Step stepX64With stepX64Cached offsetsX64 withReplay at hLay
-  simp only [replaySlices] at hLay
+  simp only [replaySlices,replayTermX64_eq] at hLay
   simp only [Bool.false_eq_true, ↓reduceIte] at hLay
   rw [hSz1] at hLay
   simp only [List.range_succ, List.range_zero, List.nil_append, List.foldlM_cons, List.foldlM_nil,

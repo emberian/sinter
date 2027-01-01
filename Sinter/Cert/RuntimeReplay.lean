@@ -257,7 +257,7 @@ def targetX64 : Target X64ModWitness X64FuncWitness where
         have hit := same slices hs xs hx sl hsl
         refine ⟨bodyX64_eq _ _ _ _ _ hit _ _ _ _ _ _,?_⟩
         intro bi pc
-        simp only [termX64_eq m n _ _ sl hit]
+        simp only [replayTermX64_eq,termX64_eq m n _ _ sl hit]
     · rfl
 
 def targetArm64 : Target Arm64ModWitness Arm64FuncWitness where

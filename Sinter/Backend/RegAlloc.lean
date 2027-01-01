@@ -1456,6 +1456,20 @@ def base (n k : UInt16) : Nat :=
 
 def cap (n : Nat) (k : UInt8) : UInt8 := if k.toNat ≤ n then k else 0
 
+-- The operand list may be much longer than the register file. Fold
+-- into the same width-indexed mask used by the structural checker.
+-- This also keeps concrete allocation witnesses reducible in the kernel.
+private def usedMask (n : UInt16) (xs : List VReg) :=
+  xs.foldr (fun r row => WfFast.insert row r) (WfFast.empty ((n.toNat + 63) / 64))
+
+private theorem has_usedMask (n : UInt16) (xs : List VReg) :
+    WfFast.has (usedMask n xs) = xs.contains := by
+  rw [← WfFast.has_bits ((n.toNat + 63) / 64)]
+  congr 1
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => rw [usedMask,List.foldr_cons,← usedMask,ih,WfFast.bits]
+
 structure Pool where
   n : UInt16
   gp : UInt8
@@ -1464,8 +1478,8 @@ structure Pool where
   wide : UInt16
   prefs : Array RegLoc
   uses : List VReg
-  used : Thunk (Std.HashSet VReg)
-  used_eq : used.get.contains = uses.contains
+  used : Thunk (WfFast.RegMask ((n.toNat + 63) / 64))
+  used_eq : WfFast.has used.get = uses.contains
   groups : Index
 
 def pref (p : Pool) (r : VReg) := p.prefs[r.toNat]?.getD .erased
@@ -1483,7 +1497,7 @@ def priority (p : Pool) (r : VReg) : Bool :=
 
 def home (p : Pool) (r : VReg) (ty : ValTy) : RegLoc :=
   let l := pref p r
-  if ty == .tok || ty == .shapeGuard || (l == .erased && !p.used.get.contains r) then .erased
+  if ty == .tok || ty == .shapeGuard || (l == .erased && !WfFast.has p.used.get r) then .erased
   else if inPool p l && l.isSimd == vector ty && priority p r then l
   else if vector ty then .spill128 (base p.n p.wide + r.toNat).toUInt16
   else .spill (base p.n p.stack + r.toNat).toUInt16
@@ -1514,9 +1528,7 @@ def poolFrom (fn : SinterFunc) (solution : Liveness.Solution) (slots : Option (L
   -- the first such request instead of rescanning each operand per register.
   let uses := (slots.getD []).flatMap (slotUses fn)
   ⟨fn.numRegs, cap ng g, cap nv v, k, w, prefs, uses,
-    Thunk.mk (fun _ => Std.HashSet.ofList uses), by
-      funext r
-      exact Std.HashSet.contains_ofList,
+    Thunk.mk (fun _ => usedMask fn.numRegs uses), has_usedMask fn.numRegs uses,
     index fn.numRegs.toNat (conflicts prefs ps)⟩
 
 def pool (fn : SinterFunc) :=

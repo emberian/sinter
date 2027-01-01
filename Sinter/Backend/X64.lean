@@ -1058,16 +1058,64 @@ private def tagWord (dst src : PReg) : Encoding :=
   Encoding.four (rex true (dst ≥ 8) (src ≥ 8) (src ≥ 8)) 0x8d
     (modrm 1 dst 4) (sib 0 src src) ++ Encoding.one 1
 
-/-- When emitting, only the prefix through the current block is known.
-Replay instead supplies the complete offsets and the two witnessed widths.
-The skip over a move sequence is local and its size is known immediately. -/
-private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
-    (offs : Array Nat) (pc : Nat) (term : SinterSlot) (fi : Nat)
-    (widths : Option (Bool × Bool)) (rank : Array Nat := #[]) : Encoding × Bool × Bool :=
+-- Block arguments and condition selection depend on the allocated CFG.
+-- The jump displacements and their admissible widths depend on placement.
+private inductive Edges where
+  | single (target : UInt16) (moves : Encoding)
+  | pair (head : Encoding) (first : UInt16) (left : Encoding)
+      (last : UInt16) (right : Encoding) (cc : UInt8)
+  | other
+
+private def planEdges (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo)
+    (bi : Nat) (term : SinterSlot) : Edges :=
   let moves := fun (t o : UInt16) (n : UInt8) =>
     let formals := if h : t.toNat < fn.blocks.size then
       (fn.getArgs fn.blocks[t.toNat].paramsOff fn.blocks[t.toNat].paramsCnt).getD [] else []
     emitParallelMoves plan plan ((fn.getArgs o n).getD []) formals
+  match term with
+  | .br t o n _ => .single (info.redirect t) (moves t o n)
+  | .brCond c t toff tn f foff fnn _ =>
+    let tm := moves t toff tn
+    let fm := moves f foff fnn
+    let t := info.redirect t
+    let f := info.redirect f
+    let (head, cc) := match info.atReg c with
+      | .flags cond _ => (Encoding.nil, x64CondCode cond)
+      | _ =>
+        let (pre, r) := gprInput plan c rcx
+        (pre ++ encBinRr true 0x85 r r, x64CondCode .ne)
+    let flip := info.falls bi t || (!tm.isEmpty && fm.isEmpty && !info.falls bi f)
+    if flip then .pair head f fm t tm (cc ^^^ 1) else .pair head t tm f fm cc
+  | _ => .other
+
+/-- A branch plan can travel across the two sizing passes and final placement.
+    Keep the origin explicit so a stale row cannot select a different move
+    schedule. The independent replay constructs its own plan. -/
+private structure SavedEdges (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) where
+  block : Nat
+  term : SinterSlot
+  edges : Edges
+  valid : edges = planEdges fn plan info block term
+
+private def getEdges {fn : SinterFunc} {plan : AllocPlan} {info : BranchInfo}
+    (cache : Array (Option (SavedEdges fn plan info))) (bi : Nat) (term : SinterSlot) :
+    { p : Edges // p = planEdges fn plan info bi term } :=
+  let fresh := fun _ : Unit => (⟨planEdges fn plan info bi term,rfl⟩ :
+    {p // p = planEdges fn plan info bi term})
+  match cache[bi]?.join with
+  | none => fresh ()
+  | some row =>
+    let same := withPtrEq row.term term (fun _ => decide (row.term = term))
+      (by intro h; exact decide_eq_true h)
+    if h : row.block == bi && same then
+      ⟨row.edges,by
+        simp only [same,withPtrEq, Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at h
+        rw [row.valid,h.1,h.2]⟩
+    else fresh ()
+
+private def placeEdges (info : BranchInfo) (bi : Nat) (offs : Array Nat) (pc : Nat)
+    (edges : Edges) (fi : Nat) (widths : Option (Bool × Bool))
+    (rank : Array Nat := #[]) : Encoding × Bool × Bool :=
   let jump := fun (t : UInt16) (start : Nat) (cc : Option UInt8) (second fall : Bool)
       (moveSize : Nat) =>
     if fall && info.falls bi t then (Encoding.nil, widths.isSome) else
@@ -1094,24 +1142,12 @@ private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi 
         op ++ field
     (bytes, if widths.isSome then !short || fits else short)
   let unused := fun (second : Bool) => widths.any fun (a,b) => !(if second then b else a)
-  match term with
-  | .br t o n _ =>
-    let m := moves t o n
-    let (j, s) := jump (info.redirect t) (pc + m.length) none false true 0
+  match edges with
+  | .single target m =>
+    let (j,s) := jump target (pc + m.length) none false true 0
     (m ++ j, s, unused true)
-  | .brCond c t toff tn f foff fnn _ =>
-    let tm := moves t toff tn
-    let fm := moves f foff fnn
-    let t := info.redirect t
-    let f := info.redirect f
-    let (head, cc) := match info.atReg c with
-      | .flags cond _ => (Encoding.nil, x64CondCode cond)
-      | _ =>
-        let (pre, r) := gprInput plan c rcx
-        (pre ++ encBinRr true 0x85 r r, x64CondCode .ne)
+  | .pair head a am b bm code =>
     let base := pc + head.length
-    let flip := info.falls bi t || (!tm.isEmpty && fm.isEmpty && !info.falls bi f)
-    let (a, am, b, bm, code) := if flip then (f,fm,t,tm,cc ^^^ 1) else (t,tm,f,fm,cc)
     let (first,s1) := if am.isEmpty then jump a base (some code) false false 0 else
       let (j,s) := jump a base none false false am.length
       let skip : Int := (am.length + j.length : Nat)
@@ -1119,6 +1155,14 @@ private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi 
     let (last,s2) := jump b (base + first.length + bm.length) none true true 0
     (head ++ first ++ bm ++ last, s1, s2)
   | _ => (Encoding.nil, unused false, unused true)
+
+/-- When emitting, only the prefix through the current block is known.
+Replay instead supplies the complete offsets and the two witnessed widths.
+The skip over a move sequence is local and its size is known immediately. -/
+private def branch (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
+    (offs : Array Nat) (pc : Nat) (term : SinterSlot) (fi : Nat)
+    (widths : Option (Bool × Bool)) (rank : Array Nat := #[]) : Encoding × Bool × Bool :=
+  placeEdges info bi offs pc (planEdges fn plan info bi term) fi widths rank
 
 def branchBytes (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (bi : Nat)
     (offs : Array Nat) (pc : Nat) (s1 s2 : Bool) (term : SinterSlot) :=
@@ -1623,11 +1667,13 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
     their final PCs. A large function re-encodes only the uncached suffix. -/
 private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.Plan) (start : Nat)
     (layout : Bool × List PReg × Bool × Nat) (body : SinterSlot → Option Encoding) :
-    Option (Array Nat × Array (Bool × Bool) × Array (Residual body)) := do
+    Option (Array Nat × Array (Bool × Bool) × Array (Residual body) ×
+      Array (Option (SavedEdges fn p.plan p.info))) := do
   let mut old := Array.replicate p.blocks.size 0
   let mut ends := Array.replicate p.blocks.size (0,0)
   let mut pc := start
   let mut prepared : Array (Residual body) := #[]
+  let mut edges := Array.replicate (min p.blocks.size 2048) none
   for bi in order.ids.toList do
     let slots ← p.blocks[bi]?
     old := old.set! bi pc
@@ -1641,7 +1687,12 @@ private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.P
         prepared := prepared.push ⟨sl,bytes,h⟩
     let term ← slots.back?
     let bytes ← match term with
-      | .br .. | .brCond .. => some (branch fn p.plan p.info bi #[] pc term 0 none).1
+      | .br .. | .brCond .. => do
+        let e := planEdges fn p.plan p.info bi term
+        let size := (placeEdges p.info bi #[] pc e 0 none).1
+        if pc + size.length - start ≤ 65536 then
+          edges := edges.setIfInBounds bi (some ⟨bi,term,e,rfl⟩)
+        pure size
       | _ => emitTermSlot? fn p.plan #[] #[] pc false false term bi p.info true p.teardown layout (some 0)
     ends := ends.set! bi (pc,bytes.length)
     pc := pc + bytes.length
@@ -1654,12 +1705,13 @@ private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.P
     let term ← (← p.blocks[bi]?).back?
     match term with
     | .br .. | .brCond .. =>
-      let (bytes,a,b) := branch fn p.plan p.info bi old atTerm term 0 none
+      let e := (getEdges edges bi term).val
+      let (bytes,a,b) := placeEdges p.info bi old atTerm e 0 none
       guard (bytes.length ≤ n)
       saved := saved + (n - bytes.length)
       widths := widths.set! bi (a,b)
     | _ => pure ()
-  return (order.labels offsets,widths,prepared)
+  return (order.labels offsets,widths,prepared,edges)
 
 /-- Internal heap calls enter after the public bridge. Observations use
     absolute PCs after branch relaxation. -/
@@ -1702,8 +1754,8 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
       buf := p.setup.write buf
     let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
     let body := (prepareBody heap (some callees) p.callLiveByTok fn p.plan p.info p.setup).val
-    let (destinations,widths,prepared) ← if heap && p.blocks.size > 1 then relax fn p order buf.size layout body
-      else some (#[],#[],#[])
+    let (destinations,widths,prepared,edges) ← if heap && p.blocks.size > 1 then relax fn p order buf.size layout body
+      else some (#[],#[],#[],#[])
     let mut nextWriter := 0
     let mut points := Cert.placedObservations p.plan order
     let mut offsets := Array.emptyWithCapacity p.blocks.size
@@ -1731,7 +1783,8 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
         let (bytes,s1,s2) ← match widths[bi]? with
           | none => some (branch fn p.plan p.info bi offsets buf.size term fi none order.rank)
           | some (a,b) => do
-            let (bytes,ok1,ok2) := branchBytes fn p.plan p.info bi destinations buf.size a b term
+            let e := (getEdges edges bi term).val
+            let (bytes,ok1,ok2) := placeEdges p.info bi destinations buf.size e 0 (some (a,b))
             guard (ok1 && ok2)
             pure (bytes,a,b)
         buf := bytes.write buf
@@ -1859,6 +1912,30 @@ def shortValidX64 (fn : SinterFunc) (fw : X64FuncWitness)
     X64.branchBytes fn fw.alloc info bi fw.blkOffs afterBodyOff s1 s2 term
   first && second
 
+/-- Replay a branch only once. The first component is usable exactly
+    when the two displacement checks on that same encoding pass. All
+    other terminators still reject either stray short-jump flag. -/
+def replayTermX64 (fn : SinterFunc) (fw : X64FuncWitness) (info : BranchInfo)
+    (offsets : Array Nat) (bi pc : Nat) (s1 s2 : Bool) (sl : SinterSlot)
+    (heap : Bool) (teardown : Encoding) (layout : Bool × List PReg × Bool × Nat) :
+    Option Encoding := do
+  match sl with
+  | .br .. | .brCond .. =>
+    let result := branchBytes fn fw.alloc info bi fw.blkOffs pc s1 s2 sl
+    guard (result.2.1 && result.2.2)
+    return result.1
+  | _ =>
+    guard (!s1 && !s2)
+    emitTermSlot? fn fw.alloc offsets fw.blkOffs pc s1 s2 sl bi info heap teardown layout
+
+theorem replayTermX64_eq (fn : SinterFunc) (fw : X64FuncWitness) (info : BranchInfo)
+    (offsets : Array Nat) (bi pc : Nat) (s1 s2 : Bool) (sl : SinterSlot)
+    (heap : Bool) (teardown : Encoding) (layout : Bool × List PReg × Bool × Nat) :
+    replayTermX64 fn fw info offsets bi pc s1 s2 sl heap teardown layout =
+      (do guard (shortValidX64 fn fw info bi pc s1 s2 sl)
+          emitTermSlot? fn fw.alloc offsets fw.blkOffs pc s1 s2 sl bi info heap teardown layout) := by
+  cases sl <;> rfl
+
 def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat :=
   let entries := (w.funcs.toList.map (·.entryOff)).toArray
   if heap then X64.heapTargets ir entries else entries
@@ -1892,8 +1969,7 @@ def offsetsX64 (heap : Bool) (ir : SinterModule) (w : X64ModWitness) : Array Nat
       body := X64.bodyWithFrame heap (some ir) live fn a offsets info frame.1.1
       term := fun bi off sl => do
         let (s1, s2) ← fw.shortFlags[bi]?
-        guard (shortValidX64 fn fw info bi off s1 s2 sl)
-        X64.emitTermSlot? fn a offsets fw.blkOffs off s1 s2 sl bi info heap frame.1.2 frame.2
+        replayTermX64 fn fw info offsets bi off s1 s2 sl heap frame.1.2 frame.2
       physical := fun
         | .physGpr p => .gpr (X64.physGprOf p)
         | .physSimd p => .simd (X64.physSimdOf p)
