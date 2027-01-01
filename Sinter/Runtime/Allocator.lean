@@ -913,15 +913,78 @@ private def buildLocalFree (profileHeap : Bool) : SinterFunc :=
 
 def localFreeShellFunc : SinterFunc := buildLocalFree false
 
+namespace AllocBuildM
+
+/-- Return through the owner's active lease without calling the generic
+    release routine. Keep the slot for an open-word check on a miss. -/
+private def tryLease (seg ptr cZero : VReg) (bCheck bReturn bFree : BlkHandle)
+    (profileHeap : Bool) : AllocBuildM VReg := do
+  let lease ← load64 0 seg offLease
+  let cursor ← load64 0 seg offCursor
+  let slot ← slotOf seg ptr
+  -- Only the head can have a nonempty lease. A dedicated extent has
+  -- no lease. Retired heads need the ordinary relink on first free.
+  let same ← cmp .ult (← alu .sub64 slot cursor) (← constI64 64)
+  endBrCond (← sel same lease cZero) bCheck [] bFree []
+  enterBlock bCheck
+  let addr ← alu .add64 seg (← aluI .lshr64 cursor 3)
+  let bit ← alu .shl64 (← constI64 1) slot
+  let owned ← load64 0 addr offOwned
+  let marks ← acquire 0 addr offMarks
+  let privateBits ← alu .and64 owned (← negateBits marks)
+  endBrCond (← alu .and64 privateBits bit) bReturn [] bFree []
+  enterBlock bReturn
+  if profileHeap then
+    let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
+  -- Both maps still reserve the word. Root scan and sweep flush the
+  -- remainder before enumerating live slots, just as for a fresh claim.
+  store64 0 seg (← alu .or64 lease bit) offLease
+  return slot
+
+private def tryOpen (seg slot : VReg) (bOpened bSlow : BlkHandle) : AllocBuildM VReg := do
+  -- On a lease miss, a batch often returns many adjacent slots to
+  -- the same word. Once that word is open, neither summary changes.
+  -- Retired segments and dedicated extents have no open word.
+  -- A word with a live lease is also full in the summary. A
+  -- lease in a different word requires no change to the cursor.
+  let word ← aluI .lshr64 slot 6
+  let available ← load64 0 seg offNonFullSummary
+  endBrCond (← alu .and64 available (← alu .shl64 (← constI64 1) word)) bOpened [] bSlow []
+  return word
+
+private def clearOpen (seg ptr word slot : VReg) (bOpened bClear bSlow : BlkHandle)
+    (profileHeap : Bool) : AllocBuildM Unit := do
+  enterBlock bOpened
+  let addr ← alu .add64 seg (← aluI .shl64 word 3)
+  let bit ← alu .shl64 (← constI64 1) slot
+  let owned ← load64 0 addr offOwned
+  let marks ← acquire 0 addr offMarks
+  let privateBits ← alu .and64 owned (← negateBits marks)
+  endBrCond (← alu .and64 privateBits bit) bClear [] bSlow []
+  enterBlock bClear
+  if profileHeap then
+    let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
+  let keep ← negateBits bit
+  clearBits addr keep 0
+  store64 0 addr (← alu .and64 owned keep) offOwned
+
+end AllocBuildM
+
 open AllocBuildM in
 /-- Only the owner edits its allocation map. The last remote reference
     has already dropped the children, so its first payload word is free
     for the link. Only an empty-to-nonempty push schedules the segment. -/
-def freeShellFunc : SinterFunc :=
+private def buildFreeShell (profileHeap : Bool) : SinterFunc :=
   buildProc "mach_free_shell" 1 do
     let entry ← reserveBlock [.i64]
     let inspect ← reserveBlock
     let localFree ← reserveBlock
+    let check ← reserveBlock
+    let push ← reserveBlock
+    let openWord ← reserveBlock
+    let opened ← reserveBlock
+    let clear ← reserveBlock
+    let slow ← reserveBlock
     let retry ← reserveBlock
     let next ← reserveBlock
     let notify ← reserveBlock
@@ -937,6 +1000,13 @@ def freeShellFunc : SinterFunc :=
     let target ← row owner
     endBrCond (← cmp .eq owner (← domain z)) localFree [] retry []
     enterBlock localFree
+    let slot ← tryLease seg ptr z check push openWord profileHeap
+    endRet z
+    enterBlock openWord
+    let word ← tryOpen seg slot opened slow
+    clearOpen seg ptr word slot opened clear slow profileHeap
+    endRet z
+    enterBlock slow
     endTailCall procLocalFreeIdx [ptr]
     enterBlock retry
     obs 153
@@ -954,6 +1024,8 @@ def freeShellFunc : SinterFunc :=
     endBrCond (← cmp .eq ready seen) done [] notify []
     enterBlock done
     endRet z
+
+def freeShellFunc := buildFreeShell false
 
 open AllocBuildM in
 /-- Batch detach avoids reading a potentially recycled next pointer in
@@ -1122,26 +1194,7 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     let ownerRow ← row (← load64 0 seg offOwnerDomain)
     endBrCond (← cmp .eq ownerRow baseRow) bLocal [] bRemote []
     enterBlock bLocal
-    let lease ← load64 0 seg offLease
-    let cursor ← load64 0 seg offCursor
-    let slot ← slotOf seg ptr
-    -- Only the head can have a nonempty lease. A dedicated extent has
-    -- no lease. Retired heads need the ordinary relink on first free.
-    let same ← cmp .ult (← alu .sub64 slot cursor) (← constI64 64)
-    endBrCond (← sel same lease cZero) bCheck [] bFree []
-    enterBlock bCheck
-    let addr ← alu .add64 seg (← aluI .lshr64 cursor 3)
-    let bit ← alu .shl64 (← constI64 1) slot
-    let owned ← load64 0 addr offOwned
-    let marks ← acquire 0 addr offMarks
-    let privateBits ← alu .and64 owned (← negateBits marks)
-    endBrCond (← alu .and64 privateBits bit) bReturn [] bFree []
-    enterBlock bReturn
-    if profileHeap then
-      let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
-    -- Both maps still reserve the word. Root scan and sweep flush the
-    -- remainder before enumerating live slots, just as for a fresh claim.
-    store64 0 seg (← alu .or64 lease bit) offLease
+    let slot ← tryLease seg ptr cZero bCheck bReturn bFree profileHeap
     endBr bCount
     let bOpened ← reserveBlock
     let bClear ← reserveBlock
@@ -1156,14 +1209,7 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
       let steps1  ← aluI .add64 steps 1
       endBr bOuterHdr [steps1]
     enterBlock bFree
-    -- On a lease miss, a batch often returns many adjacent slots to
-    -- the same word. Once that word is open, neither summary changes.
-    -- Retired segments and dedicated extents have no open word.
-    -- A word with a live lease is also full in the summary. A
-    -- lease in a different word requires no change to the cursor.
-    let word ← aluI .lshr64 slot 6
-    let available ← load64 0 seg offNonFullSummary
-    endBrCond (← alu .and64 available (← alu .shl64 (← constI64 1) word)) bOpened [] bSlow []
+    let word ← tryOpen seg slot bOpened bSlow
     enterBlock bRemote
     let _ ← callI64 procFreeShellIdx [ptr]
     endBr bCount
@@ -1176,19 +1222,7 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     let collect ← reserveBlock
     let ret ← reserveBlock
     endBrCond (← cmp .eq maxSteps (← constI64 IncineratorGc.allOnes)) collect [] ret []
-    enterBlock bOpened
-    let addr ← alu .add64 seg (← aluI .shl64 word 3)
-    let bit ← alu .shl64 (← constI64 1) slot
-    let owned ← load64 0 addr offOwned
-    let marks ← acquire 0 addr offMarks
-    let privateBits ← alu .and64 owned (← negateBits marks)
-    endBrCond (← alu .and64 privateBits bit) bClear [] bSlow []
-    enterBlock bClear
-    if profileHeap then
-      let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
-    let keep ← negateBits bit
-    clearBits addr keep 0
-    store64 0 addr (← alu .and64 owned keep) offOwned
+    clearOpen seg ptr word slot bOpened bClear bSlow profileHeap
     endBr bAfter
     enterBlock bSlow
     let _ ← callI64 procLocalFreeIdx [ptr]
@@ -3076,8 +3110,13 @@ def fromListFunc (chars : Bool) := proc (if chars then "string_mk" else "list_ar
     (if chars then .ofList else .listArray) fun xs => do
   let loop ← reserveBlock [.i64,.i64]
   let step ← reserveBlock
+  let text ← if chars then do pure (some (← reserveBlock, ← reserveBlock)) else pure none
   let done ← reserveBlock
-  let start ← callI64 (if chars then ByteOp.reserve.idx else ArrayLayout.alloc) [← constI64 0]
+  -- The first character needs one to four bytes. Start a nonempty
+  -- string at the same eight-byte capacity as its first growth.
+  let cap ← if chars then do sel (← aluI .and64 xs[0]! 1) (← constI64 0) (← constI64 8)
+    else constI64 0
+  let start ← callI64 (if chars then ByteOp.reserve.idx else ArrayLayout.alloc) [cap]
   endBr loop [xs[0]!,start]
   enterBlock loop
   obs 91
@@ -3086,8 +3125,20 @@ def fromListFunc (chars : Bool) := proc (if chars then "string_mk" else "list_ar
   endBrCond (← aluI .and64 node 1) done [] step []
   enterBlock step
   let hd ← load64 0 node 8
-  let next ← if chars then do invoke .pushChar [acc,← aluI .lshr64 hd 1]
-    else do callI64 ArrayLayout.push [acc,← callI64 procStickyDupIdx [hd]]
+  let next ← if let some (write, push) := text then do
+    -- The accumulator is private until done. Only a multibyte scalar
+    -- or a full buffer needs the ordinary UTF-8 encoder and COW path.
+    let c ← aluI .lshr64 hd 1
+    let n ← size acc
+    let fits ← cmp .ult n (← load64 0 acc ArrayLayout.capOff)
+    endBrCond (← alu .and64 fits (← cmp .ult c (← constI64 128))) write [] push []
+    enterBlock write
+    put acc n c
+    resize acc (← aluI .add64 n 1)
+    endBr loop [← load64 0 node 16,acc]
+    enterBlock push
+    invoke .pushChar [acc,c]
+  else do callI64 ArrayLayout.push [acc,← callI64 procStickyDupIdx [hd]]
   endBr loop [← load64 0 node 16,next]
   enterBlock done
   endRet acc
@@ -3295,6 +3346,7 @@ def flightRuntime (process : Bool) : Array SinterFunc :=
     |>.set! procAllocIdx.toNat (buildAlloc true)
     |>.set! procDropLazyIdx.toNat (buildDrop process true)
     |>.set! procReuseAllocIdx.toNat (buildReuse true)
+    |>.set! procFreeShellIdx.toNat (buildFreeShell true)
     |>.set! procLocalFreeIdx.toNat (buildLocalFree true)
     |>.set! procDrainDropsIdx.toNat (buildDrain AllocBuildM.scanBound true)
     |>.set! Perceus.ArrayLayout.alloc.toNat (buildArrayAlloc process true)

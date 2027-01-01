@@ -668,6 +668,127 @@ private def stopEdge (id : UInt16) : SinterModule :=
     AllocBuildM.endTrap 45
   {allocatorModule with funcs := runtimeFuncs.set! id.toNat trap}
 
+/-- Leases start at a multiple of 64 slots. The unsigned range test in
+    tryLease is precisely the word comparison in the general releaser,
+    including a slot below the cursor where subtraction wraps around. -/
+theorem lease_word_guard (slot cursor : UInt64) (aligned : cursor.toNat % 64 = 0) :
+    evalCmp .ult false (slot - cursor) 64 = 1 ↔ slot >>> 6 = cursor >>> 6 := by
+  have cmp : evalCmp .ult false (slot - cursor) 64 = 1 ↔ slot - cursor < 64 := by simp [evalCmp]
+  rw [cmp, UInt64.lt_iff_toNat_lt, UInt64.toNat_sub, ← UInt64.toNat_inj (a := slot >>> 6),
+    UInt64.toNat_shiftRight, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+    Nat.shiftRight_eq_div_pow]
+  change ((2^64 - cursor.toNat + slot.toNat) % 2^64 < 64) ↔ slot.toNat / 64 = cursor.toNat / 64
+  have hc : cursor.toNat < 2^64 := cursor.toNat_lt
+  have hs : slot.toNat < 2^64 := slot.toNat_lt
+  by_cases h : slot.toNat < cursor.toNat
+  · rw [Nat.mod_eq_of_lt (show 2^64 - cursor.toNat + slot.toNat < 2^64 by omega)]
+    omega
+  · rw [show 2^64 - cursor.toNat + slot.toNat = (slot.toNat - cursor.toNat) + 2^64 by omega,
+      Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    omega
+
+/-- A private single-byte append does not wrap its length, and storing
+    the low byte preserves the entire scalar. -/
+theorem private_ascii_fits (n cap c : UInt64)
+    (room : evalCmp .ult false n cap = 1) (ascii : evalCmp .ult false c 128 = 1) :
+    (n + 1).toNat = n.toNat + 1 ∧ n + 1 ≤ cap ∧ c.toUInt8.toUInt64 = c := by
+  simp [evalCmp] at room ascii
+  have hc : cap.toNat < 2^64 := cap.toNat_lt
+  rw [UInt64.lt_iff_toNat_lt] at room ascii
+  change c.toNat < 128 at ascii
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega),
+      ← UInt64.toNat_inj, UInt8.toNat_toUInt64, UInt64.toNat_toUInt8]
+  omega
+
+set_option maxRecDepth 65536 in
+/-- Pin both guards in the emitted implementation. Only the successful
+    edge may write the scalar directly and advance the initialized size. -/
+theorem packed_private_ascii :
+    let f := runtimeFuncs[Perceus.ByteOp.ofList.idx.toNat]!
+    blockOps f 2 = [.sliceLoad .w64 true 16 0 2 5 8, .aluImm .lshr64 17 16 1,
+      .sliceLoad .w64 true 18 0 3 5 8, .sliceLoad .w64 true 19 0 3 5 16, .cmp .ult false 20 18 19,
+      .const64 .i64 21 128, .cmp .ult false 22 17 21, .alu .and64 23 20 22,
+      .brCond 23 3 6 0 4 6 0 5] ∧
+    blockOps f 3 = [.alu .add64 24 3 18, .sliceStore .w8 25 0 24 17 6 24,
+      .aluImm .add64 26 18 1, .sliceStore .w64 27 0 3 26 25 8,
+      .sliceLoad .w64 true 28 0 2 27 16, .br 1 6 2 27] ∧
+    blockOps f 4 = [.call .i64 29 30 Perceus.ByteOp.pushChar.idx 8 2 7,
+      .sliceLoad .w64 true 31 0 2 30 16, .br 1 10 2 30] ∧
+    f.getArgs 6 6 = some [28,3,3,17,31,29] := by decide +kernel
+
+-- Replay resident local slots against the complete generic release.
+-- Replacing the cold entry with a trap also distinguishes a real hit
+-- from silently delegating every release to the old implementation.
+private def shellTrial (lease : UInt64) (available marked owned : Bool)
+    (remote := false) : Option Bool := do
+  let a := leasedFixture
+  let bits := if available then IncineratorGc.allOnes - 2 else IncineratorGc.allOnes
+  let h := (a[0]!.writeMasked .w64 256 0 bits).writeMasked .w64 256 offOwned
+    (if owned then bits else bits-1)
+  let h := h.writeMasked .w64 256 offMarks (if marked then 1 else 0)
+  let h := h.writeMasked .w64 256 offSummary (if available then fullSummary-1 else fullSummary)
+  let h := h.writeMasked .w64 256 offNonFullSummary (if available then 1 else 0)
+  let h := h.writeMasked .w64 256 offLease lease
+  let w := a[1]!.writeMasked .w64 0 0 (if remote then 1 else 0)
+  let m := { stopEdge procLocalFreeIdx with entryFunc := procFreeShellIdx }
+  match evalIndexed 200 m [1280] #[h,w] with
+  | some (.trapped 45 _ _) => return false
+  | some (.returned 0 out _) =>
+    if remote then
+      let read := out[0]!.readMasked .w64 true
+      return read 0 offRemote == 256 && read 256 offXthreadFree == 1280 &&
+        read 256 offLease == lease && read 256 offOwned == bits
+    let generic := { allocatorModule with entryFunc := procLocalFreeIdx }
+    let some (.returned 0 ref _) := evalIndexed 200 generic [1280] #[h,w] | none
+    return ref[0]!.bytes == out[0]!.bytes
+  | _ => none
+
+#guard shellTrial 2 false false true == some true
+#guard shellTrial 0 true false true == some true
+#guard shellTrial 0 false false true == some false
+#guard shellTrial 2 false true true == some false
+#guard shellTrial 0 true true true == some false
+#guard shellTrial 2 false false false == some false
+#guard shellTrial 2 false false true true == some true
+
+-- Lay a borrowed spine outside the first compact slots. A sentinel on
+-- the push procedure rejects fallback on an all-ASCII string that fits.
+private def stringTrial (s : String) (cap allocations : UInt64) (stopPush := false) : Bool := Id.run do
+  let a := mkFreshHeapArenas 4096 64
+  let mut h := a[0]!
+  let mut p : UInt64 := 1
+  let mut next : UInt64 := 3072
+  for c in s.toList.reverse do
+    h := h.writeMasked .w64 next 0 (packHdr 1 1 2)
+    h := h.writeMasked .w64 next 8 (2*c.toNat.toUInt64 + 1)
+    h := h.writeMasked .w64 next 16 p
+    p := next
+    next := next+24
+  let trap := AllocBuildM.buildProc "no_push" 2 do
+    let entry ← AllocBuildM.reserveBlock [.i64,.i64]
+    AllocBuildM.enterBlock entry
+    AllocBuildM.endTrap 45
+  let m := if stopPush then {allocatorModule with funcs := runtimeFuncs.set! Perceus.ByteOp.pushChar.idx.toNat trap}
+    else allocatorModule
+  let some (.returned dst out _) := evalIndexed 6000 {m with entryFunc := Perceus.ByteOp.ofList.idx}
+    [p] #[h,a[1]!] | return false
+  let read := out[0]!.readMasked .w64 true
+  let start := dst.toNat + 24
+  return read dst 0 == packHdr 1 Perceus.byteArrayTag 0 && read 0 offAllocCount == allocations &&
+    read dst 8 == s.toUTF8.size.toUInt64 && read dst 16 == cap &&
+    out[0]!.bytes.extract start (start+s.toUTF8.size) == s.toUTF8 &&
+    out[0]!.bytes.extract 3072 next.toNat == h.bytes.extract 3072 next.toNat
+
+#guard stringTrial "" 0 1 true
+#guard stringTrial "a" 8 1 true
+#guard stringTrial "abcdefgh" 8 1 true
+#guard stringTrial "abcdefghi" 16 2
+#guard stringTrial "λab水x" 8 1
+#guard stringTrial "abcdefg🌲z" 16 2
+#guard stringTrial "abcλ" 8 1
+#guard !stringTrial "abcλ" 8 1 true
+#guard !stringTrial "abcdefghi" 16 2 true
+
 -- A bounded drain releases two references to one child, alongside
 -- both a small unboxed value and a tagged scalar. Fixed and dynamic
 -- scanning must both stop before the next queued node.

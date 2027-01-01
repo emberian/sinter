@@ -45,7 +45,8 @@ theorem mailbox :
       .cas .acqRel 2 64, .rmw .xchg64 .acqRel 2 64] := by decide +kernel
 
 theorem lists :
-    ops procFreeShellIdx = some [.load .acquire 0 offXthreadFree, .cas .acqRel 0 offXthreadFree,
+    ops procFreeShellIdx = some [.load .acquire 0 offMarks, .load .acquire 0 offMarks,
+      .load .acquire 0 offXthreadFree, .cas .acqRel 0 offXthreadFree,
       .load .acquire 0 offRemote, .cas .acqRel 0 offRemote] ∧
     ops procDrainRemoteIdx = some [.load .acquire 0 offRemote, .rmw .xchg64 .acqRel 0 offRemote,
       .rmw .xchg64 .acqRel 0 offXthreadFree] ∧
