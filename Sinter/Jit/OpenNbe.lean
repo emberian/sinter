@@ -479,8 +479,11 @@ def elaborated? (env : KEnv) (fuel : Nat) : (e : KExpr) → Option (Result env e
     match h : reifyNbe r.val with
     | .lit (.natVal lo) =>
       have hb : CicDefEq env bound (nat lo) := r.readback h
-      let q ← match xs with
-        | .fvar _ => some (blocked env (all .zero ty xs (predicate lo)))
+      -- Preserve the demand when the compact prefix result is reopened.
+      -- Treating the entire application as blocked loses its rigid head.
+      let q ← match hx : xs with
+        | .fvar n => some ⟨.inr (.push (.head (.fvar n)) (.all .zero ty (predicate lo))),
+            by rw [hx]; exact .refl⟩
         | _ => staged? ev fuel xs lo
       return .via (.binary .refl (.app .refl hb)) q
     | _ => none

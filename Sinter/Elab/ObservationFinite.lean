@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.ObservationFinite
+import Sinter.Elab.ObservationAbduction
 import Sinter.Elab.ObservationRecurrence
 
 /-! Synthesize a pure source observation from the behavior of its entire
@@ -127,6 +128,6 @@ elab "synthesize_observation " source:ident " as " target:ident : command =>
   strategy.named source target
 
 elab "synthesize_observations_for " entry:ident : command =>
-  ObservationSynthesis.discoverWith (fun env names => [ObservationRecurrence.indexedStrategy env names, strategy]) entry
+  ObservationSynthesis.discoverWith (fun env names => [ObservationAbduction.strategy, ObservationRecurrence.indexedStrategy env names, strategy]) entry
 
 end Sinter.Elab.ObservationFinite

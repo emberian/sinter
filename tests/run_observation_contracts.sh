@@ -9,6 +9,8 @@ export LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean}"
 mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Finite,Fold,Recurrence,Resume,Array,Branch,Affine,SideInfo,World} \
     tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit,Adapter} \
+    tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
+    tests/Observation{Discharge,Abduction,DispatchSearch} tests/Open{Resume,Query} \
     tests/StreamObservation tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done

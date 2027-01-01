@@ -4,6 +4,10 @@ A producer returns a value. Its caller may need only a question answered
 about that value. A pass can change the representation if it can deliver
 that answer with the required effects for every admitted continuation.
 
+[Conditional search and live inspection](Search.md) covers durable
+theorems, caller-specific proof obligations, session queries and
+backwards reasoning about suspended OpenNbe eliminations.
+
 ## Inspect and challenge the optimizer
 
 Use the commands in a Lean file with Sinter on the import path.
@@ -341,7 +345,8 @@ Run on a configured Lean build host from the repository root.
 ```sh
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
-  Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule}
+  Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule} \
+  Sinter.Core.{ObservationDifference,ObservationResume} Sinter.Jit.OpenQuery
 lake env bash tests/run_observation_contracts.sh
 ```
 
