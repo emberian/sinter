@@ -11,11 +11,12 @@ for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dis
     tests/Observation{Graph,Flow,Paths,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Narrow,Order,Dictionary,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
     tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Tuning,Split,Sharing,Prepared,PreparedAuto,Bank,Index,Replace,ConditionalOwner,Residual,Combinations,Lookup,Concat,Runs,Propagation,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
-    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation,Conversion,Family} \
+    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation,Conversion,Family,Transport} \
     tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
-    tests/Observation{Sort,Unique,Parse} tests/{Contify,OleanView} \
+    tests/Observation{Sort,Unique,Parse} tests/{Contify,OleanView,OwnedWorker,DefuncIndex,SparseRec} tests/ObservationEta \
     tests/PreparedLayout tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 lean -DwarningAsError=true --run tests/ReplayFlow.lean
+lean -DwarningAsError=true --run tests/SlabWriter.lean
 echo 'PASS observation contracts, planner, audit, dispatch, feedback, history, fusion and tile plans'

@@ -330,6 +330,7 @@ import Sinter.Jit.OpenFrontier
 import Sinter.Jit.OpenHoles
 import Sinter.Jit.OpenInvalidation
 import Sinter.Jit.OpenNbe
+import Sinter.Jit.OpenSpine
 import Sinter.Jit.OpenNetwork
 import Sinter.Jit.OpenPattern
 import Sinter.Jit.OpenQuery
@@ -402,6 +403,7 @@ import Sinter.Perceus.ObservationForward
 import Sinter.Perceus.ObservationGraph
 import Sinter.Perceus.ObservationNarrow
 import Sinter.Perceus.ObservationDictionary
+import Sinter.Perceus.ObservationEta
 import Sinter.Perceus.ObservationOrder
 import Sinter.Perceus.ObservationPathAnswers
 import Sinter.Perceus.ObservationPaths

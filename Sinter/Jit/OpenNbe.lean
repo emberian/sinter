@@ -232,17 +232,36 @@ private def evalApp (ev : Eval env) (f x : KExpr) : Result env (.app f x) :=
     | some body => .via (.trans (.app .refl r.sound) (.iota h rule)) (ev body)
     | none => delay r.val (.recursor f) (.app .refl r.sound)
 
-private def evalConst (ev : Eval env) (c : KName) (us : List KLevel) :
-    Result env (.const c us) :=
-  let stuck := blocked env (.const c us)
+private theorem noParams (u : KLevel) : u.substParams [] = u := by
+  induction u <;> simp [KLevel.substParams, *]
+
+private theorem noLevels (e : KExpr) : e.instLevels [] = e := by
+  have same : KLevel.substParams [] = id := funext noParams
+  induction e <;> simp [KExpr.instLevels, same, *]
+
+structure Body (env : KEnv) (c : KName) (us : List KLevel) where
+  value : KExpr
+  sound : CicDefEq env (.const c us) value
+
+/-- Monomorphic declarations reuse their existing kernel syntax. Walking
+    the body for an empty substitution would also rebuild ignored data. -/
+def body? (env : KEnv) (c : KName) (us : List KLevel) : Option (Body env c us) := do
   match h : env.findDecl? c with
   | some (.defn d ps ty b none) =>
     if hd : d = c then
       if hu : ps.length = us.length then
-        .via (.delta (ty := ty) (by subst d; exact h) hu) (ev (b.instLevels (ps.zip us)))
-      else stuck
-    else stuck
-  | _ => stuck
+        have eq : CicDefEq env (.const c us) (b.instLevels (ps.zip us)) :=
+          .delta (ty := ty) (by subst d; exact h) hu
+        if hm : ps = [] then return ⟨b,by simpa only [hm, List.zip_nil_left, noLevels] using eq⟩
+        return ⟨_,eq⟩
+    none
+  | _ => none
+
+private def evalConst (ev : Eval env) (c : KName) (us : List KLevel) :
+    Result env (.const c us) :=
+  match body? env c us with
+  | some b => .via b.sound (ev b.value)
+  | none => blocked env (.const c us)
 
 private def evalProj (ev : Eval env) (s : KName) (i : Nat) (x : KExpr) :
     Result env (.proj s i x) :=
@@ -501,12 +520,12 @@ namespace NatPrefix
 
 /-- Stop at the actual List.append application. In particular, seeing
 HAppend.hAppend alone says nothing about the selected instance. -/
-private def expose (env : KEnv) : Nat → Eval env
+def exposeAppend (env : KEnv) : Nat → Eval env
   | 0 => blocked env
   | k+1 => fun e =>
     match e.getAppFnArgs.1 with
     | .const (.str (.str .anonymous "List") "append") _ => blocked env e
-    | _ => step k (expose env k) e
+    | _ => step k (exposeAppend env k) e
 
 structure Values (env : KEnv) (e : KExpr) where
   data : List Nat
@@ -553,7 +572,7 @@ private def Memo.answer (m : Memo env) (lo : Nat) (tail : Neutral) :
 private def staged? (ev : Eval env) (fuel : Nat) (list : KExpr) (lo : Nat)
     (retain : Bool) (memo : Option (Memo env)) :
     Option (Result env (all .zero ty list (predicate lo)) × Option (Memo env)) := do
-  let r := expose env fuel list
+  let r := exposeAppend env fuel list
   match h : reifyNbe r.val with
   | .app (.app (.app (.const (.str (.str .anonymous "List") "append") [.zero])
       (.const (.str .anonymous "Nat") [])) xs) (.fvar n) =>

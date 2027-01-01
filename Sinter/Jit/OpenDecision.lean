@@ -2,6 +2,7 @@
 import Sinter.Cert.SinterDecide
 import Sinter.Refine.InternTable
 import Sinter.Jit.OpenResume
+import Sinter.Jit.OpenSpine
 
 /-! Exact conversion frames have their own declaration table. Only the two
 ephemeral operands can contain free variables or ambient universe parameters.
@@ -101,6 +102,10 @@ private def congruent? {env : KEnv} (fuel : Nat) (depth : Nat) (lhs rhs : KExpr)
     if h : x = y then return ⟨by subst y; exact (Frame.app x).congr hf.down, hf.last⟩
     if let some arg := hf.last.bind (·.replay? x y) then
       return ⟨.app hf.down arg.down, hf.last⟩
+    if let some arg := OpenNbe.Spine.prove? env fuel x y then
+      let last : Option (Prior env) :=
+        if share then some ⟨⟨x,y,arg.down⟩,hf.last.bind (·.memo)⟩ else none
+      return ⟨.app hf.down arg.down, last⟩
     let (a,m) := OpenNbe.evalWithMemo env fuel share (hf.last.bind (·.memo)) x
     let (b,m) := OpenNbe.evalWithMemo env fuel share m y
     let h ← congruent? (env := env) fuel k (reifyNbe a.val) (reifyNbe b.val) false
@@ -108,9 +113,11 @@ private def congruent? {env : KEnv} (fuel : Nat) (depth : Nat) (lhs rhs : KExpr)
     return ⟨.app hf.down arg, if share then some ⟨⟨x, y, arg⟩,m⟩ else none⟩
   | _, _, _ => none
 
-/-- An equal answer requires a derivation between the readbacks. Distinct
-neutrals, closures and suspended work are undecided. -/
+/-- A positive answer requires a source conversion, either directly or
+through readbacks. An inconclusive segment comparison falls through to
+ordinary evaluation. Distinct neutrals remain undecided. -/
 def compareValues (env : KEnv) (fuel : Nat) (lhs rhs : KExpr) : Option Bool :=
+  if (OpenNbe.Spine.prove? env fuel lhs rhs).isSome then some true else
   let a := openNbe env fuel lhs
   let b := openNbe env fuel rhs
   if (congruent? (env := env) fuel (min fuel 1024) (reifyNbe a) (reifyNbe b)).isSome then some true
@@ -120,6 +127,9 @@ def compareValues (env : KEnv) (fuel : Nat) (lhs rhs : KExpr) : Option Bool :=
 theorem compareValues_sound (env : KEnv) (fuel : Nat) (lhs rhs : KExpr)
     (h : compareValues env fuel lhs rhs = some true) : CicDefEq env lhs rhs := by
   unfold compareValues at h
+  split at h
+  · obtain ⟨p, _⟩ := Option.isSome_iff_exists.mp ‹_›
+    exact p.down
   dsimp only at h
   split at h
   · obtain ⟨p, _⟩ := Option.isSome_iff_exists.mp ‹_›
