@@ -124,6 +124,23 @@ These can overlap, for example `publicIndex` is part of `decodeOlean`.
 Use `buildMs` for the whole subprocess. The extra baseline work counts
 toward total elapsed time. Leave comparison off for throughput benchmarks.
 
+For indexed compilation, `counts` also records how the eraser handled
+requests with fixed arguments. The same counters appear on the
+`SPECIALIZE` line of `sinterc --profile`.
+
+| Counter | What happened to the requested worker |
+|---|---|
+| `workerBuilds` | The compiler requested a specialized signature and body. |
+| `workerReuses` | An exact worker key already existed in this compilation. |
+| `workerImports` | A matching saved erasure unit supplied the worker. |
+| `workerDeferrals` | The compiler retained the generic call during active recursion. |
+
+The [worker request](../../Sinter/Frontend/WorkerRequest.lean) checks the
+binder spine first. Only fresh builds need the full substitution. A reuse
+count measures avoided substitutions, not their cost. For example, compare
+the `LeanExpr->ANF` phase, the final text and execution on the same input
+before crediting a change to specialization.
+
 ### Compare fresh compilation with stock Lean
 
 From a source root, supply the entry, a test input and the application's

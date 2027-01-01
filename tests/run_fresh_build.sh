@@ -121,6 +121,9 @@ app=(. tests.observations.Dispatch --entry Dispatch.run --brief --compare-native
 [[ $(timeout 10 "$d/selected" 3) == 178 ]]
 grep -q '"comparison":{[^}]*"sameText":false' "$d/yes"
 [[ $(grep -o '"workers":[1-9]' "$d/yes" | wc -l) == 2 ]]
+for count in workerBuilds workerReuses workerImports workerDeferrals; do
+  [[ $(grep -o "\"$count\":[0-9]" "$d/yes" | wc -l) == 2 ]]
+done
 [[ $(grep -o '"lowered":[1-9]' "$d/yes" | wc -l) == 2 ]]
 [[ $(grep -o '"backend.prepare":[1-9]' "$d/yes" | wc -l) == 2 ]]
 "$builder" "${app[@]}" --attempts 0 --report "$d/no" -o "$d/unchanged"

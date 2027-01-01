@@ -18,6 +18,7 @@ import Sinter.Perceus.Prune
 import Sinter.Core.MonadUnbox
 import Sinter.Perceus.Defunc
 import Sinter.Frontend.Specialize
+import Sinter.Frontend.WorkerRequest
 import Sinter.Perceus.UnboxContify
 import Sinter.Core.RegionMiddle
 import Sinter.Opt.PruneRuntime
@@ -410,7 +411,7 @@ structure WorkerIndex where
   workers : NameMap (List CompiledFnEntry) := {}
   projections : NameMap ProjectionLayout := {}
 
-/-- Static arguments have already been selected by specializeValues. The
+/-- Static arguments have already been selected by the worker request. The
 exact pattern, including universe levels, guards against hash collisions.
 Function slots and synthetic names must agree. The variable cursor is
 local to each closed declaration and is accounted for separately. -/
@@ -460,6 +461,11 @@ structure EraseUnits where
   hits : Nat := 0
   missed : Nat := 0
   remaining : Nat := 0
+  /-- Outcomes for nonempty static keys, scoped to this erasure. -/
+  workerBuilds : Nat := 0
+  workerReuses : Nat := 0
+  workerImports : Nat := 0
+  workerDeferrals : Nat := 0
 
 deriving instance Hashable for KLevel
 deriving instance Hashable for KLit
@@ -2228,21 +2234,17 @@ private def hasEffectActual (env : CompileEnv) (formers : List Bool) :
     hasEffectActual env ((former && closedAt 0 a)::formers) rest ty
   | _, _ => false
 
-/-- Beta-specialization of closed callbacks, type parameters and
-    concrete dictionaries. Keep a dummy type binder for each removed parameter, so
-    the existing erasure mask applies unchanged to the original call. -/
-private def specializeValues (env methods : CompileEnv) (arrays effect : Bool) (i : Nat) :
-    List KExpr → KExpr → KExpr → List (Nat × KExpr) × KExpr × KExpr
-  | a :: args, .forallE n dom ty, .lam m t body =>
-    let dict := closedAt 0 a && (extractHeadConst? dom).any fun c =>
+/-- The worker request has already established that the argument is closed.
+    Only array element selection needs to inspect the rest of the type. -/
+private def staticArgument (env methods : CompileEnv) (arrays effect : Bool) :
+    WorkerRequest.Policy := fun dom tail a =>
+    let dict := (extractHeadConst? dom).any fun c =>
       (concreteWith? effect methods c a).isSome && (structureCtor? env c).any fun cv =>
         (fieldTypes cv).any (fun t => !(binderTypes t).isEmpty) || (effect && methodRecord env cv)
-    let elem := arrays && isTypeOrMotiveFormer dom && arrayParam 0 ty &&
-      closedAt 0 a && (flatShape? env a).isSome
-    let former := effect && isTypeOrMotiveFormer dom &&
-      closedAt 0 a && projectionBudget a 128 != 0
-    let fixed : Bool := former || elem || dict || match a with
-      | .lam .. => !isErasedParamType env dom && closedAt 0 a
+    let elem := arrays && isTypeOrMotiveFormer dom && (flatShape? env a).isSome && arrayParam 0 (tail ())
+    let former := effect && isTypeOrMotiveFormer dom && projectionBudget a 128 != 0
+    former || elem || dict || match a with
+      | .lam .. => !isErasedParamType env dom
       -- Substitute a full-word type into the telescope and body together.
       -- The worker key must distinguish different instantiations of the
       -- same callback, including recursive calls through erased parameters.
@@ -2253,14 +2255,6 @@ private def specializeValues (env methods : CompileEnv) (arrays effect : Bool) (
           (name == .mkSimple "instInhabitedUInt32" &&
             extractHeadConst? dom == some (.mkSimple "Inhabited"))
       | _ => false
-    if fixed then
-      let (key,ty',b') := specializeValues env methods arrays effect (i+1) args
-        (fixArgument a ty) (fixArgument a body)
-      ((i,a) :: key, .forallE n (.sort .zero) ty', .lam m (.sort .zero) b')
-    else
-      let (key,ty',b') := specializeValues env methods arrays effect (i+1) args ty body
-      (key, .forallE n dom ty', .lam m t b')
-  | _, ty, b => ([],ty,b)
 
 /-- #tooth. Reject a callback closing over a local or an opened field. -/
 theorem tooth_callback_capture :
@@ -5713,8 +5707,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     -- its applied method would hide a call from processCallbacks. Only
     -- open process methods that expose a function for a later argument.
     let st ← get
-    let expandMethods := (!process || st.allowPartial) &&
-      env.symbols.any (fun t => t.values.size ≤ 2048)
+    let expandMethods := (!process || st.allowPartial) && env.symbols.isSome
     let methods := st.methods
     if !st.allowPartial || expandMethods then
       let app := KExpr.mkApps (.const nm []) args
@@ -5732,23 +5725,28 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
           return ← lowerConstApp fuel' locals fvars (← resolveCsimp target) args k
     -- Resolve the operational target before forming the key. A worker
     -- is shared only by calls with the same closed values in the same slots.
-    let mut key : List (Nat × KExpr) := []
+    let mut selected : Option CompiledFnEntry := none
     -- Closed callbacks may also be specialized at a demand boundary.
     -- No operational overrides or partial definitions are enabled there.
-    if ((← get).allowPartial || (← get).units.pending.isSome) &&
+    if (st.allowPartial || st.units.pending.isSome) &&
         !args.isEmpty && (ColdPanic.arity? nm).isNone then
       if let some (.defn _ us ty v none) := info.decl then
         let effect := expandMethods && hasEffectActual methods [] args ty
-        let (fixed,t,b) := specializeValues env methods st.arrays.enabled effect 0 args ty v
+        let request := WorkerRequest.deferred (staticArgument env methods st.arrays.enabled effect)
+        let ⟨slots,read⟩ := request.issue ⟨args,ty,v⟩
+        let fixed := WorkerRequest.key slots 0
         -- Recursive CPS code can create a different closed continuation
         -- at each call. Reuse an exact hit, but never start a fresh
         -- specialization of a declaration already being lowered.
         if !fixed.isEmpty then
-          if (← lookupCompiledFn? nm fixed).isSome then
-            key := fixed
-          else if !(← get).active.contains nm then
-            let _ ← ensureWorker fuel' nm us t b none fixed
-            key := fixed
+          if let some hit ← lookupCompiledFn? nm fixed then
+            modify fun s => {s with units := {s.units with workerReuses := s.units.workerReuses + 1}}
+            selected := some hit
+          else if st.active.contains nm then
+            modify fun s => {s with units := {s.units with workerDeferrals := s.units.workerDeferrals + 1}}
+          else
+            let _ ← ensureRequested fuel' nm us read none fixed
+            selected ← lookupCompiledFn? nm fixed
     -- Structure accessors are often ordinary unary definitions, even
     -- when general specialization declines a mixed raw/scanned layout.
     -- Only expose a saturated projection of the last argument. All earlier
@@ -5769,7 +5767,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
                     atomToVar a fun obj =>
                       bindProjection name obj i (coerce field.load · k)
             return ← lowerExprCps fuel' locals fvars (.proj name i args.getLast!) k
-    if let some entry := ← lookupCompiledFn? nm key then
+    let entry ← match selected with
+      | some e => pure (some e)
+      | none => lookupCompiledFn? nm []
+    if let some entry := entry then
       let compArgs := filterCompArgs entry.eraseMask args
       let (params, result) := callSlots env entry.declTy entry.declTy (args.take entry.eraseMask.length)
       let slots := (entry.eraseMask.zip params).filterMap fun (er,t) => if er then none else some t
@@ -5806,10 +5807,10 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     | some (.opaqueDecl opNm _ _ none) =>
       throw (.bodylessOpaque opNm)
     | some (.opaqueDecl opNm lps ty (some val)) =>
-      let _ ← ensureWorker fuel' opNm lps ty val none []
+      let _ ← ensureRequested fuel' opNm lps (WorkerRequest.original ty val) none []
       lowerConstApp fuel' locals fvars opNm args k
     | some (.defn defNm lps ty val ext?) =>
-      let _ ← ensureWorker fuel' defNm lps ty val ext? []
+      let _ ← ensureRequested fuel' defNm lps (WorkerRequest.original ty val) ext? []
       lowerConstApp fuel' locals fvars defNm args k
     | some (.auxRec rv) =>
       lowerGeneralRec fuel' locals fvars rv args k
@@ -6084,10 +6085,10 @@ def lowerGeneralRec : Nat → List LocalBind → List (KName × Binding) → KRe
       let capAtoms := (rawCaps.map fun (_, v) => AnfAtom.var v.var) ++ (fvarCaps.map fun (_, v) => AnfAtom.var v.var)
       bindRhs (.directCall recFnIdx (capAtoms ++ callAtoms)) k
 
-def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option String →
+private def ensureRequested : Nat → KName → List KName → (WorkerRequest.Part → KExpr) → Option String →
     List (Nat × KExpr) → EraseM Nat
-  | 0, _, _, _, _, _, _ => throw .fuelExhausted
-  | fuel' + 1, nm, _lps, ty, val, ext?, staticArgs => do
+  | 0, _, _, _, _, _ => throw .fuelExhausted
+  | fuel' + 1, nm, _lps, read, ext?, staticArgs => do
     observeFuel fuel'
     if let some existing := ← lookupCompiledFn? nm staticArgs then
       return existing.anfIdx
@@ -6104,7 +6105,15 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       if let some u := (← get).units.seed[key.first]? then
         if u.requiredFuel ≤ key.fuel && {key with fuel := u.key.fuel} == u.key then
           observeFuel (key.fuel - u.requiredFuel)
+          unless staticArgs.isEmpty do
+            modify fun s => {s with units := {s.units with workerImports := s.units.workerImports + 1}}
           return ← importWorker u
+    -- An exact local hit, recursive deferral or imported unit needs
+    -- neither substitution. Keep both reads behind those decisions.
+    unless staticArgs.isEmpty do
+      modify fun s => {s with units := {s.units with workerBuilds := s.units.workerBuilds + 1}}
+    let ty := read .signature
+    let val := read .body
     -- When an IO primitive is passed as a value, use its saturated
     -- lowering inside the wrapper too (notably the structured EIO error).
     if (← get).process then
@@ -6114,7 +6123,7 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
             let op := if sym == "lean_io_getenv" then KName.mkStr2 "IO" "getEnv"
               else .str (.mkStr2 "IO" "FS") "realPath"
             let wrapper := KExpr.lam x dom (.app (.const op []) (.bvar 0))
-            return ← ensureWorker fuel' nm _lps ty wrapper none staticArgs
+            return ← ensureRequested fuel' nm _lps (WorkerRequest.original ty wrapper) none staticArgs
     -- The exposed string traversal returns a default for invalid byte
     -- positions. It cannot implement the C wrapper's requested trap.
     let requireTrap := (← get).operational.fastPanic
@@ -6237,6 +6246,10 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       outFuncs := s.outFuncs.set! fIdx { placeholder with signature := layout, body := anfBody, nextFreshId := nextFresh } }
     return ← commitWorker request startVar fIdx
 end
+
+def ensureWorker (fuel : Nat) (nm : KName) (us : List KName) (ty val : KExpr)
+    (ext : Option String) (fixed : List (Nat × KExpr)) : EraseM Nat :=
+  ensureRequested fuel nm us (WorkerRequest.original ty val) ext fixed
 
 def ensureDefCompiled (fuel : Nat) (nm : KName) (us : List KName) (ty val : KExpr)
     (ext : Option String) : EraseM Nat :=

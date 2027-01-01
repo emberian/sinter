@@ -103,10 +103,11 @@ def profileFields (log : String) : Json := Id.run do
       if let (some a,some b,some c) := (n.toNat?,r.toNat?,l.toNat?) then
         counts := counts.setObjVal! "anfSlots" (toJson a)
           |>.setObjVal! "reachable" (toJson b) |>.setObjVal! "lowered" (toJson c)
-    | "ERASURE" :: fields | "CONE" :: fields =>
+    | "ERASURE" :: fields | "CONE" :: fields | "SPECIALIZE" :: fields =>
       for field in fields do
         let [name,num] := field.splitOn "=" | continue
-        if ["workers","exports","inputs","modules","reads","companionPairs"].contains name then
+        if ["workers","exports","inputs","modules","reads","companionPairs",
+            "workerBuilds","workerReuses","workerImports","workerDeferrals"].contains name then
           if let some n := num.toNat? then counts := counts.setObjVal! name (toJson n)
     | _ => pure ()
   return Json.mkObj [("phasesNs",phases),("counts",counts)]

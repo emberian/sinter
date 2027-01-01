@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.OmniTower
+import Sinter.Core.Deferred
 
 /-!
 An observation is the part of a producer's result exposed to the next
@@ -166,22 +167,10 @@ def through (a : Plan source f) {u : X → OmniTree E B} {v : A → OmniTree E C
 
 end Plan
 
-/-- The client sees the early answer and then chooses a question, possibly
-    through an effectful interaction. The implementation must fix one
-    retained value before that choice. The type of legal questions can
-    depend on what the client was told. -/
-structure Deferred {V : Type} (early : X → V) (Question : V → Type)
-    (want : (x : X) → Question (early x) → A) (Saved : Type) where
-  save : X → Saved
-  read : (v : V) → Saved → Question v → A
-  correct : ∀ x q, read (early x) (save x) q = want x q
-
 namespace Deferred
 
 variable {V Saved : Type} {early : X → V} {Question : V → Type}
   {want : (x : X) → Question (early x) → A}
-
-def pack (d : Deferred early Question want Saved) (x : X) := (early x, d.save x)
 
 /-- A plan for the early delivery and the private residual suffices for
     every legal later choice. Keep the original chooser and continuation,

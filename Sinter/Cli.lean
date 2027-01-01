@@ -1175,6 +1175,7 @@ private def compileIndexed (env : KEnv) (entrySpecs : List (String × KName)) (r
           .ok (anf,names,used,record) := by simpa only [erasure.property] using he
       if opts.profile then
         IO.eprintln s!"ERASURE workers={anf.funcs.length} exports={names.length}"
+        IO.eprintln s!"SPECIALIZE workerBuilds={record.workerBuilds} workerReuses={record.workerReuses} workerImports={record.workerImports} workerDeferrals={record.workerDeferrals}"
       let erased ← phaseTime opts "LeanExpr->ANF" ready
       let result ← optimizeNative opts anf names
       let optimized := result.val
