@@ -81,6 +81,7 @@ private def two : AnfModule := ⟨[
 def bump (x : Nat) := x + 1
 def twice (x : Nat) := bump (bump x)
 #sinter_requests twice
+#sinter_orders twice
 #sinter_schedule twice do
   observe
   capture

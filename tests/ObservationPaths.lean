@@ -146,4 +146,55 @@ private def chain (n : Nat) : ObservationFlow.Problem :=
   (lookup v.val Demand.depth).single? == some (List.range Demand.depth).reverse &&
   (lookup v.val (Demand.depth+1)).whole
 
+-- A whole field supplies every deeper question, and its own tag. A
+-- tag never answers a value or the tag of even its immediate child.
+private def subtree : Demand := {paths := [[2]]}
+private def redundant : Demand :=
+  {paths := [[2,0],[2,3,4],[2],[2]],tags := [[2,3],[2],[2,0,7]]}
+private def independent : Demand :=
+  {paths := [[9],[2,0],[2],[9,1]],tags := [[3],[],[3],[9],[],[3,3]]}
+
+#guard redundant.below subtree && subtree.below redundant
+#guard redundant.normalize == subtree && redundant.normalize.single? == some [2]
+#guard independent.normalize == ⟨[[2],[9]],[[],[3],[3,3]]⟩
+#guard !(Demand.below ⟨[],[[]]⟩ subtree) && !(Demand.below subtree ⟨[],[[2]]⟩) &&
+  !(Demand.below ⟨[],[[2,1]]⟩ ⟨[],[[2]]⟩)
+#guard subtree.merge ⟨[[2,0,0,0,0,0,0]],[[2,3]]⟩ == subtree
+#guard (Demand.merge ⟨[[2,0,0,0,0,0,0]],[[2,3]]⟩ subtree) == subtree
+#guard (Demand.pull (.embed 2) redundant).normalize == .all
+
+-- A back edge asks for successively deeper suffixes of an existing
+-- subtree. This cycle stabilizes immediately without widening.
+private def coveredCycle : ObservationFlow.Problem :=
+  {size := 2,seeds := #[(0,.all)],arcs := #[⟨0,1,.project 2⟩,⟨1,1,.project 2⟩]}
+
+#guard check coveredCycle #[.all,subtree] && check coveredCycle #[.all,redundant]
+#guard !check coveredCycle #[.all,⟨[[2,2]],[[2]]⟩]
+#guard (solveProblem? coveredCycle).any fun v => lookup v.val 1 == subtree
+
+-- More than sixteen distinct descendants pass through separate edges.
+-- Keeping each spelling would widen the recipient to whole.
+private def many : ObservationFlow.Problem :=
+  let n := Demand.width+1
+  {size := n+2, seeds := #[(0,.all)], arcs := (Array.range n).foldl
+    (init := #[⟨0,1,.project 2⟩]) fun es i =>
+      es.push ⟨0,i+2,.project i⟩ |>.push ⟨i+2,1,.project 2⟩}
+
+#guard (solveProblem? many).any fun v =>
+  lookup v.val 1 == subtree && v.val.all fun d => d.normalize == d
+#guard (solveBounded? many 0).any fun v => v.val.all (·.whole)
+#guard (solveBounded? {many with size := 1} 0).isNone
+
+-- Observe the whole inner pair, its tag and a child from a single call.
+private def overlap : AnfModule := {funcs := [
+  fn [0,1,2] <| .letVal 3 ask
+    (.letVal 4 (.projField 3 0)
+      (.letVal 5 (.projField 4 1)
+        (.letVal 6 (.readResult 4 none false)
+          (.letVal 7 (.ctorBox 0 [.var 4,.var 5,.var 6]) (.ret (.var 7)))))), produce]}
+
+#guard (infer? overlap).any fun s =>
+  (s.call 0).single? == some [0] && (s.formal 0 2).dead &&
+  (s.formal 0 0).whole && (s.formal 0 1).whole
+
 end Sinter.Perceus.ObservationPaths.Tests

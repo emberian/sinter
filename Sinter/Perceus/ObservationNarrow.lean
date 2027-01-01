@@ -6,8 +6,8 @@ import Sinter.Perceus.ObservationSearch
 /-!
 Expose small boxed producers at callers with finite result questions.
 The path solver distinguishes occurrences, including multiple questions
-under one outer field. Exposure is coarser: the inliner expands a target
-throughout one caller. A whole use in that caller vetoes that target.
+under one outer field. A whole sibling or an unrelated reader call in
+the same function triggers a selective traversal of the original row.
 
 Every function may be an external root. Leave the producer and its ABI
 available. Commit a batch only after checking the closed residual callers
@@ -18,6 +18,132 @@ the heuristic, worklist and cost estimate.
 set_option autoImplicit false
 namespace Sinter.Perceus.ObservationNarrow
 open ObservationVirtual (Site)
+
+/-!
+A call list follows ObservationGraph's declaration-local preorder, including
+tail calls, join steps before bodies, and case alternatives before default.
+Consume exactly that list, checking callee IDs even on unselected edges.
+Do not advance the list when copying a callee. Its calls belong to a
+different declaration.
+
+The list is a search hint. All changes still carry Inline.Code for the
+original expression, including the copied branches and joins between
+selected occurrences. The ordinary unmasked path uses Inline.sweep.
+-/
+namespace AtCall
+open Inline CallArity
+
+abbrev Mask := List (Nat × Bool)
+
+private def next? (todo : Mask) (f : Nat) : Option (Bool × Mask) := do
+  let (g,selected)::rest := todo | none
+  guard (g == f)
+  return (selected,rest)
+
+private abbrev Walk (ds : Table) :=
+  ∀ (c : Inline.Site) (s : Vars) (_st : Meta) (_todo : Mask) (e : AnfExp),
+    Option (Code ds c s e × Mask)
+
+variable {ds : Table}
+
+private def arms (go : Walk ds) (c : Inline.Site) (s : Vars) (st : Meta) (todo : Mask)
+    (as : List AnfAlt) (d : Option AnfExp) : Option (Arms ds c s as d × Mask) :=
+  match as with
+  | [] => match d with
+    | none => some (⟨[],none,st,by intro _ _ _ _ _ _ _ _ _; exact Rel.const _ _⟩,todo)
+    | some e => do
+      let (a,next) ← go c s st todo e
+      return (⟨[],some a.exp,a.state,by intro _ _ _ _ _ _ _ h _; exact a.ok h⟩,next)
+  | .mk t sc ps e :: as => do
+    let (a,next) ← go c (ps++s) st todo e
+    let (b,last) ← arms go c s a.state next as d
+    return (armCode t sc ps a b,last)
+
+private def limits : Inline.Plan := {cost := fun _ _ => 40,hot := false,growth := 128}
+
+private def walk (rows : Rows ds) : Nat → Walk ds
+  | 0, _, _, _, _, _ => none
+  | k+1,c,s,st,todo,e =>
+    let go := walk rows k
+    match e with
+    | .letVal x r b _ =>
+      if h : ∀ y ∈ reads r, y ∈ s then do
+        let (selected,todo) ← match r with
+          | .directCall f _ => next? todo f
+          | _ => some (false,todo)
+        let (t,rest) ← go c (x::s) st todo b
+        if selected then
+          let a ← expand rows limits (copy rows limits k false) false x r h t
+          return (a,rest)
+        else return (letCode x r h t,rest)
+      else none
+    | .ifScalar a u b =>
+      if h : ∀ x ∈ av a, x ∈ s then do
+        let (l,next) ← go c s st todo u
+        let (r,last) ← go c s l.state next b
+        return (ifCode a h l r,last)
+      else none
+    | .cases x as d =>
+      if h : x ∈ s then do
+        let (t,rest) ← arms go c s st todo as d
+        return (caseCode x h t,rest)
+      else none
+    | .jp j ps u b =>
+      if h : j ∉ c.labels.map Prod.fst ∧ c.base+j ∉ c.pins then do
+        let (l,next) ← go (c.push j) (ps++s) st todo u
+        let (r,last) ← go (c.push j) s l.state next b
+        return (joinCode j ps h.1 h.2 l r,last)
+      else none
+    | .tailCall f xs => do
+      let (selected,next) ← next? todo f
+      return (← copy rows limits (k+1) selected c s st false (.tailCall f xs),next)
+    | e => do return (← copy rows limits (k+1) false c s st false e,todo)
+
+private def expose? (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) :
+    Option (Code ds root (d.params.map Prod.fst) d.body) := do
+  let mask ← pick d.name
+  let before := size d.body
+  guard (before < bodyLimit)
+  let (t,[]) ← walk rows 256 root (d.params.map Prod.fst) ⟨ceilingDecl d,d.layout⟩ mask d.body
+    | none
+  guard (depth t.exp < 231 && size t.exp ≤ min bodyLimit (before + limits.growth))
+  return t
+
+private def change (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) : AnfFunDecl :=
+  match expose? rows pick d with
+  | none => d
+  | some t =>
+    let bound := ({d with body := t.exp, signature := {}} : AnfFunDecl).layout.slots
+    let slots := t.state.layout.slots.filter fun s => (bound.lookup s.1).isNone
+    {d with body := t.exp, nextFreshId := t.state.next, signature := {d.signature with slots}}
+
+private theorem correct (rows : Rows ds) (pick : String → Option Mask) :
+    Correct ds (ds.map (change rows pick)) := by
+  intro n w b f xs
+  unfold C evalPureModule
+  rw [List.getElem?_map]
+  cases ds[f]? with
+  | none => exact Rel.const _ _
+  | some d =>
+    simp only [Option.map_some,change]
+    cases expose? rows pick d with
+    | none =>
+      by_cases len : d.params.length = xs.length
+      · simp [len]; exact b _ _ _
+      · simp [len]; exact Rel.const _ _
+    | some t =>
+      by_cases len : d.params.length = xs.length
+      · simp [len]; exact code_ok (vs := xs) w t (by simp [len])
+      · simp [len]; exact Rel.const _ _
+
+def step (m : AnfModule) (todo : List (String × Mask)) : Specialize.Bundle m :=
+  if todo.isEmpty then ⟨m,[],fun _ _ => Iff.rfl⟩ else
+    let rows : Rows m.funcs := ⟨m.funcs.toArray,by simp⟩
+    let pick := fun n => todo.lookup n
+    ⟨⟨m.funcs.map (change rows pick),m.entryFunc⟩,[],fun xs v =>
+      equivalent (fun n => (simulation (correct rows pick) n).2.1 m.entryFunc xs) v⟩
+
+end AtCall
 
 /-- Require a concrete boxed return. A sum may have another arm with
     an immediate value, and different arms can have different shapes. -/
@@ -96,12 +222,10 @@ private def priority (d : ObservationPaths.Demand) : Nat :=
   else if d.paths.any (·.length > 1) || d.tags.any (!·.isEmpty) then 2
   else 1
 
-/-- A projection may live inside a separate function. Expose its body
-    together with the builder when all calls to that reader in this row
-    consume the selected results. Count occurrences by graph call ID,
-    so passing one result twice does not pay for an unrelated call. -/
+/-- Record reader occurrences reached from the selected builders.
+    Repeated arguments in one call still charge only one expansion. -/
 private def readers (s : ObservationPaths.Solution) (boxed : Array Bool)
-    (ds : Array AnfFunDecl) (i : Nat) (ids : List Nat) : List Nat := Id.run do
+    (ds : Array AnfFunDecl) (i : Nat) (ids : List Nat) : List (Nat × Nat) := Id.run do
   let mut calls := #[]
   for id in ids do
     let some c := s.graph.calls[id]? | continue
@@ -114,33 +238,41 @@ private def readers (s : ObservationPaths.Solution) (boxed : Array Bool)
       if g == i || boxed[g]?.getD true || calls.contains (j,g) then continue
       calls := calls.push (j,g)
   if calls.isEmpty then return []
-  let edges := Inline.edges ds[i]!.body
-  let targets := calls.toList.map Prod.snd
-  return (targets.eraseDups.filter fun j =>
-    edges.count j == targets.count j && ds[j]?.any fun d =>
-      d.signature.returns.isNone && Inline.size d.body + d.params.length ≤ 40 &&
+  let targets := ((calls.toList.map Prod.snd).eraseDups.filter fun j =>
+    ds[j]?.any fun d => d.signature.returns.isNone && Inline.size d.body + d.params.length ≤ 40 &&
       !(Inline.edges d.body).contains j).take 2
+  return calls.toList.filter (fun (_,g) => targets.contains g)
 
-def sites (m : AnfModule) : List Site := Id.run do
+/-- The mask spans every direct or tail occurrence in one original row. -/
+structure Selection where
+  site : Site
+  name : String
+  mask : AtCall.Mask
+  deriving Repr, Inhabited
+
+/-- Most rows still use the whole-target fast path. -/
+def Selection.mixed (a : Selection) : Bool :=
+  a.mask.any fun (g,selected) => !selected && a.site.2.2.contains g
+
+def selections (m : AnfModule) : List Selection := Id.run do
   let some boxed := prepare? m | return []
   let some s := ObservationPaths.infer? m (List.range boxed.size) | return []
   let ds := m.funcs.toArray
   let mut wants := Array.replicate boxed.size ([] : List (Nat × Nat × Nat))
-  let mut blocked := Array.replicate boxed.size ([] : List Nat)
+  let mut calls := Array.replicate boxed.size ([] : List Nat)
   for h : i in [:s.graph.calls.size] do
     let c := s.graph.calls[i]
+    calls := calls.modify c.caller (i :: ·)
     if c.callee == c.caller || !boxed[c.callee]?.getD false then continue
     let rank := priority (s.call i)
     if c.result.isSome && rank > 0 then
       wants := wants.modify c.caller ((rank,c.callee,i) :: ·)
-    else
-      blocked := blocked.modify c.caller (c.callee :: ·)
-  let mut buckets := Array.replicate 4 ([] : List Site)
+  let mut buckets := Array.replicate 4 ([] : List Selection)
   for d in m.funcs, i in [:boxed.size] do
     if wants[i]!.isEmpty || d.signature.returns.isSome then continue
     let size := Inline.size d.body
     if size > 230 || wants[i]!.length > 32 then continue
-    let ready := wants[i]!.filter (fun (_,j,_) => !blocked[i]!.contains j)
+    let ready := wants[i]!
     let best := ready.foldl (fun n (r,_) => max n r) 0
     if best == 0 || buckets[best]!.length ≥ 24 then continue
     -- ObservationVirtual.step selects simplification by declaration name.
@@ -148,57 +280,145 @@ def sites (m : AnfModule) : List Site := Id.run do
     if (m.funcs.countP (·.name == d.name)) != 1 then continue
     let choices := ready.filter (·.1 == best)
     let ts := (choices.map (·.2.1)).eraseDups.take 4
-    let ids := choices.filterMap fun (_,j,k) => if ts.contains j then some k else none
+    let ids := ready.filterMap fun (_,j,k) => if ts.contains j then some k else none
     let extra := if best ≥ 2 then readers s boxed ds i ids else []
-    buckets := buckets.modify best ((i,size,ts ++ extra) :: ·)
+    let selected := ids ++ extra.map Prod.fst
+    let mask := calls[i]!.reverse.map fun k => (s.graph.calls[k]!.callee,selected.contains k)
+    let site := (i,size,ts ++ (extra.map Prod.snd).eraseDups)
+    buckets := buckets.modify best (⟨site,d.name,mask⟩ :: ·)
   return (buckets[3]!.reverse ++ buckets[2]!.reverse ++ buckets[1]!.reverse).take 24
 
-/-- The displaced boxed callees must disappear. Allow a caller's
-    unrelated allocations but no extra allocation sites, constructors
-    or direct edges. Count a producer's own runtime primitives separately
-    from the ANF calls being eliminated. -/
+def sites (m : AnfModule) : List Site := (selections m).map Selection.site
+
+/-- A shared return continuation can be copied into mutually exclusive
+    arms. Recognize only an acyclic tree with one constructor per path,
+    returned immediately with the same tag and arity on every arm.
+    Refuse extra constructors, jumps and unrecognized exits. -/
+private def exitShell : Nat → AnfExp → Option (UInt16 × Nat)
+  | 0, _ => none
+  | k+1, e =>
+    match e with
+    | .letVal x (.ctorBox t fields) (.ret (.var y)) _ =>
+      if x == y then some (t,fields.length) else none
+    | .letVal _ (.ctorBox ..) _ _ => none
+    | .letVal _ _ b _ => exitShell k b
+    | .ifScalar _ l r => do
+      let shell ← exitShell k l
+      guard (exitShell k r == some shell)
+      return shell
+    | .cases _ (.mk _ _ _ b :: arms) d => do
+      let shell ← exitShell k b
+      guard (arms.all fun (.mk _ _ _ u) => exitShell k u == some shell)
+      guard (d.all fun u => exitShell k u == some shell)
+      return shell
+    | _ => none
+
+/-- Every targeted builder must lose a call. Keep the static allocation
+    bound, allowing a retained builder and narrow siblings to share one
+    return constructor dynamically even when it moved into branches. -/
 def useful (m out : AnfModule) (site : Site) : Bool := Id.run do
   let (i,n,ts) := site
   let some before := m.funcs[i]? | return false
   let some after := out.funcs[i]? | return false
   let edges := Inline.edges before.body
   let builders := ts.filter fun j => m.funcs[j]?.any producer
-  let lost := edges.countP builders.contains
-  if Inline.size after.body > n + 32 * min 2 lost then return false
   let residual := Inline.edges after.body
-  if lost == 0 || residual.any ts.contains || residual.length + lost > edges.length then return false
+  let lost := edges.countP builders.contains - residual.countP builders.contains
+  if lost == 0 || residual.length + lost > edges.length then return false
+  if builders.any (fun g => edges.count g ≤ residual.count g) then return false
+  if Inline.size after.body > n + 32 * min 2 lost then return false
   let prior := ObservationSearch.measure [before]
   let cost := ObservationSearch.measure [after]
-  return cost.alloc ≤ prior.alloc &&
-    (Specialize.count ⟨[after],0⟩).box ≤ (Specialize.count ⟨[before],0⟩).box
+  let oldBoxes := (Specialize.count ⟨[before],0⟩).box
+  let newBoxes := (Specialize.count ⟨[after],0⟩).box
+  if newBoxes ≤ oldBoxes then return cost.alloc ≤ prior.alloc
+  if !residual.any builders.contains || newBoxes > 8 ||
+      cost.alloc - newBoxes > prior.alloc - oldBoxes then return false
+  let some shell := exitShell 256 before.body | return false
+  return exitShell 256 after.body == some shell
+
+/-- Count residual edges, including PAP references. A mixed row must
+    retain exactly as many edges as its unselected occurrences require. -/
+def Selection.accounted (a : Selection) (m out : AnfModule) : Bool := Id.run do
+  let (i,_,targets) := a.site
+  let some before := m.funcs[i]? | return false
+  let some after := out.funcs[i]? | return false
+  let edges := Inline.edges before.body
+  let residual := Inline.edges after.body
+  return targets.all fun g =>
+    let removed := a.mask.count (g,true)
+    let kept := a.mask.count (g,false)
+    removed > 0 && kept ≤ residual.count g && edges.count g == residual.count g + removed
 
 structure Plan (m : AnfModule) where
   out : AnfModule
   proposed : List Site
   accepted : List Site
+  edits : List Selection
+  exactSites : accepted = edits.map Selection.site
+  accounted : edits.all (fun p => p.accounted m out) = true
   productive : accepted.all (useful m out) = true
   sound : ∀ xs v, (∃ i, evalPureModule i m xs = some v) ↔
     (∃ j, evalPureModule j out xs = some v)
 
-private def skip (m : AnfModule) (proposed : List Site) : Plan m :=
-  ⟨m,proposed,[],rfl,fun _ _ => Iff.rfl⟩
+/-- Both sides of the edge budget survive a retry. Every targeted
+    builder or reader lost exactly the selected count. The residual
+    count covers all unselected occurrences and may also include PAPs. -/
+theorem Plan.edge_balance {m : AnfModule} (p : Plan m) {a : Selection}
+    (installed : a ∈ p.edits) (g : Nat) (target : g ∈ a.site.2.2) :
+    ∃ before after,
+      m.funcs[a.site.1]? = some before ∧ p.out.funcs[a.site.1]? = some after ∧
+      0 < a.mask.count (g,true) ∧
+      a.mask.count (g,false) ≤ (Inline.edges after.body).count g ∧
+      (Inline.edges before.body).count g =
+        (Inline.edges after.body).count g + a.mask.count (g,true) := by
+  have h := List.all_eq_true.mp p.accounted a installed
+  rcases a with ⟨⟨i,n,ts⟩,name,mask⟩
+  cases hm : m.funcs[i]? with
+  | none => simp [Selection.accounted,hm] at h
+  | some before =>
+    cases ho : p.out.funcs[i]? with
+    | none => simp [Selection.accounted,hm,ho] at h
+    | some after =>
+      simp [Selection.accounted,hm,ho] at h
+      obtain ⟨⟨lost,kept⟩,balance⟩ := h g target
+      exact ⟨before,after,rfl,rfl,by simpa using lost,kept,balance⟩
 
-/-- Retry at most once after removing disappointing rows. Recompute
-    against the original table and recheck the new residual as a unit. -/
-private def trial (m : AnfModule) (proposed active : List Site) : Nat → Plan m
+private def skip (m : AnfModule) (proposed : List Site) : Plan m :=
+  ⟨m,proposed,[],[],rfl,rfl,rfl,fun _ _ => Iff.rfl⟩
+
+/-- Retry once after removing disappointing rows. Recompute against
+    the original table and recheck the new residual as a unit. A masked
+    row has already exposed its chosen occurrences. Give the ordinary
+    simplifier that caller with an empty inline target set. -/
+private def trial (m : AnfModule) (proposed : List Site) (active : List Selection) :
+    Nat → Plan m
   | 0 => skip m proposed
   | k+1 =>
     if active.isEmpty then skip m proposed else
-    let b := ObservationVirtual.step m active
+    let mixed := active.filter Selection.mixed
+    let a := AtCall.step m (mixed.map fun p => (p.name,p.mask))
+    let targets := active.map fun p =>
+      if p.mixed then (p.site.1,p.site.2.1,[]) else p.site
+    let b := ObservationVirtual.step a.out targets
     let out := ObservationVirtual.close b.out
-    if h : active.all (useful m out) then
-      ⟨out,proposed,active,h,fun xs v =>
-        (b.sound xs v).trans (ObservationVirtual.close_sound _ xs v)⟩
-    else trial m proposed (active.filter (useful m out)) k
+    let passes := fun p : Selection => p.accounted m out && useful m out p.site
+    if h : active.all passes then
+      ⟨out,proposed,active.map Selection.site,active,rfl,by
+        simp only [List.all_eq_true,passes,Bool.and_eq_true] at h
+        exact List.all_eq_true.mpr fun p mp => (h p mp).1,
+      by
+        simp only [List.all_eq_true,passes,Bool.and_eq_true] at h
+        exact List.all_eq_true.mpr fun _ mem => by
+          obtain ⟨p,mp,rfl⟩ := List.mem_map.mp mem
+          exact (h p mp).2,
+        fun xs v => (a.sound xs v).trans
+          ((b.sound xs v).trans (ObservationVirtual.close_sound _ xs v))⟩
+    else trial m proposed (active.filter passes) k
 
 def plan (m : AnfModule) : Plan m :=
-  let todo := sites m
-  trial m todo todo 2
+  let todo := selections m
+  trial m (todo.map Selection.site) todo 2
 
 def run (m : AnfModule) := (plan m).out
 

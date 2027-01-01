@@ -77,3 +77,15 @@ private def callback : AnfFunDecl :=
           {source with funcs := source.funcs.set 0 {step with body := .ret (.var 0)}}).isNone
 
 end ObservationStateTest
+
+namespace ObservationStateTest
+open Sinter.Perceus Sinter.Core.MonadUnbox
+private def sampled := ObservationOrder.explore competing passes orderBudget
+-- The exact same step is available at the root and unavailable after
+-- the local transformation. Distinguish this from a skipped trial.
+#guard sampled.available 0 0 == some true
+#guard Id.run do
+  let some i := sampled.nodes.findIdx? (·.order == [1]) | return false
+  return sampled.change 0 i 0 == some .lost &&
+    (ObservationOrder.explore competing passes 3).change 0 i 0 == none
+end ObservationStateTest

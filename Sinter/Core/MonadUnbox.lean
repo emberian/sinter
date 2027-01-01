@@ -6,6 +6,8 @@ import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationVirtual
 import Sinter.Perceus.ObservationNarrow
 import Sinter.Perceus.ObservationState
+import Sinter.Perceus.ObservationOrder
+import Sinter.Perceus.ObservationDictionary
 
 /-! Scalar replacement before ownership inference. The input is closed-slot
     Join-ANF. A ref is usable only through a checked operation or a direct
@@ -671,30 +673,49 @@ def compactResults? (workers : AnfModule) (ref : Nat → Bool) : Option AnfModul
   guard (validPacket out)
   return out
 
-/-- Both rules may consume the same step call. Give a verified scalar
-    loop first refusal. Local elimination can hide the step and leave
-    the recursive state boxed on every iteration. -/
-def selectObservation (m : AnfModule) : Specialize.Bundle m :=
-  match ObservationState.plan? closedIndependent stackFits m with
-  | some b => b
-  | none =>
-    let p := ObservationNarrow.plan m
-    -- This in-place plan adds no function or parameter. Every new
-    -- tail cycle crosses an edited row. Check the entire component
-    -- containing each edit, including unchanged members.
-    let touched := p.accepted.map Prod.fst
-    if touched.isEmpty || !stackFitsFor p.out touched.contains then ⟨m,[],fun _ _ => Iff.rfl⟩
-    else ⟨p.out,[],p.sound⟩
+/-- A new tail cycle introduced by the in-place narrow pass must cross
+    an edited caller. Check that entire component, preserving other ABIs. -/
+private def narrow? (m : AnfModule) : Option (Specialize.Bundle m) := do
+  let p := ObservationNarrow.plan m
+  let touched := p.accepted.map Prod.fst
+  guard (!touched.isEmpty && stackFitsFor p.out touched.contains)
+  return ⟨p.out,[],p.sound⟩
 
-def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
-  let (base,ref) := prepare m
-  let base := ObservationFoldWorker.run base
-  -- Expose the consumers while constructor fields are still available.
-  let base := ObservationVirtual.run base
-  let base := (selectObservation base).out
+private def dictionary? (m : AnfModule) : Option (Specialize.Bundle m) := do
+  let p := ObservationDictionary.plan m
+  guard (!p.accepted.isEmpty && stackFitsFor p.out p.accepted.contains)
+  return ⟨p.out,[],p.sound⟩
+
+/-- Enough trials for all single rules and all ordered pairs. Refusals
+    may leave room for a three-rule continuation as well. -/
+def orderBudget := 9
+
+def passes : Array ObservationOrder.Pass := #[
+  ⟨"state",ObservationState.plan? closedIndependent stackFits⟩,
+  ⟨"narrow",narrow?⟩,⟨"dictionary",dictionary?⟩]
+
+/-- Complete constructed-result lowering on each surviving program.
+    A call that disappeared may already have consumed an unboxed result
+    under this continuation. Keep that counterfactual as a competitor. -/
+def finishResults (ref : Nat → Bool) (fuel : Nat) (base : AnfModule) : AnfModule :=
   let workers := CprUnbox.run base fuel
   match compactResults? workers ref with
   | some d => d
   | none => (lowerResults? workers ref <|> CprUnbox.lower? workers).getD base
+
+def selectObservation (m : AnfModule) : Specialize.Bundle m :=
+  (ObservationOrder.choose (ObservationOrder.explore m passes orderBudget)
+    (finishResults (fun _ => false) 512) ObservationOrder.footprint).winner.node.plan
+
+def beforeOrders (m : AnfModule) : AnfModule × (Nat → Bool) :=
+  let (base,ref) := prepare m
+  let base := ObservationFoldWorker.run base
+  (ObservationVirtual.run base,ref)
+
+def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
+  let (base,ref) := beforeOrders m
+  let t := ObservationOrder.explore base passes orderBudget
+  let c := ObservationOrder.choose t (finishResults ref fuel) ObservationOrder.footprint
+  c.winner.value
 
 end Sinter.Core.MonadUnbox

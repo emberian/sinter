@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Elab.Inspect
+import Sinter.Core.MonadUnbox
 import Sinter.Perceus.ObservationForward
 import Sinter.Perceus.ObservationAudit
 import Sinter.Perceus.ObservationPaths
@@ -65,6 +66,35 @@ elab "#sinter_requests " id:ident : command => do
 
 private def costLine (c : ObservationSearch.Cost) : String :=
   s!"{c.calls} calls, {c.alloc} allocations, {c.code} nodes, {c.pressure} peak live names"
+
+/-- Price the same continuation and edits as the ordinary ANF planner.
+    The input is an inspection snapshot, with its own root and table. -/
+def showOrders (m : AnfModule) (budget := Sinter.Core.MonadUnbox.orderBudget) : String := Id.run do
+  let (base,ref) := Sinter.Core.MonadUnbox.beforeOrders m
+  let passes := Sinter.Core.MonadUnbox.passes
+  let t := ObservationOrder.explore base passes budget
+  let c := ObservationOrder.choose t (Sinter.Core.MonadUnbox.finishResults ref 512)
+    ObservationOrder.footprint
+  let label := fun i => (passes[i]?.map (·.label)).getD "?"
+  let route := fun (xs : List Nat) =>
+    if xs.isEmpty then "original" else String.intercalate " → " (xs.map label)
+  let mut lines := #[s!"{t.attempts.size} attempts, truncated={t.truncated}, selected {route c.winner.node.order}"]
+  for h : i in [:t.nodes.size] do
+    let p := t.nodes[i]
+    let cost := if i == 0 then c.baseline else c.trace[i-1]?.bind (·.cost)
+    let score := cost.map (fun x => s!" · weighted cost {ObservationSearch.Policy.speed.weights.score x}")
+    let mut delta := ""
+    for j in [:passes.size] do
+      match t.change 0 i j with
+      | some .lost => delta := delta ++ s!" · lost {label j}"
+      | some .enabled => delta := delta ++ s!" · enabled {label j}"
+      | _ => pure ()
+    lines := lines.push s!"  {route p.order}{score.getD ""}{delta}"
+  return String.intercalate "\n" lines.toList
+
+elab "#sinter_orders " id:ident : command => do
+  let i ← reflectInput id
+  logInfo m!"{i.name}\n{showOrders i.raw}"
 
 private def auditLines (m : AnfModule) (stage : String) : String := Id.run do
   let a := ObservationAudit.inspect m
