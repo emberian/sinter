@@ -1,7 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.SinterDecide
 import Sinter.Refine.InternTable
-import Sinter.Jit.OpenNbe
+import Sinter.Jit.OpenResume
 
 /-! Exact conversion frames have their own declaration table. Only the two
 ephemeral operands can contain free variables or ambient universe parameters.
@@ -75,19 +75,33 @@ private def disjoint (env : KEnv) : NbeVal → NbeVal → Bool
     c != d && (dataHead? env c us xs).any fun f => dataHead? env d vs ys == some f
   | _, _ => false
 
+-- Keep only the last successful argument conversion on this spine.
+private structure Compared (env : KEnv) (lhs rhs : KExpr) where
+  down : CicDefEq env lhs rhs
+  last : Option (OpenNbe.Solved env)
+
 -- Compare suspended arguments only after establishing congruence of their
--- heads. This keeps type parameters, indices and neutral identities intact.
-private def congruent? {env : KEnv} (ev : OpenNbe.Eval env) (depth : Nat) (lhs rhs : KExpr) :
-    Option (PLift (CicDefEq env lhs rhs)) :=
-  if h : lhs = rhs then some ⟨h ▸ .refl⟩ else
+-- heads. Carry a solved pair outward only when another argument can use it.
+private def congruent? {env : KEnv} (ev : OpenNbe.Eval env) (depth : Nat) (lhs rhs : KExpr)
+    (share : Bool := false) : Option (Compared env lhs rhs) :=
+  if h : lhs = rhs then some ⟨h ▸ .refl, none⟩ else
   match depth, lhs, rhs with
+  | k+1, .proj s i x, .proj t j y => do
+    if hs : s = t then
+      if hi : i = j then
+        let inner ← congruent? ev k x y share
+        return ⟨by subst t; subst j; exact (Frame.proj s i).congr inner.down, inner.last⟩
+    none
   | k+1, .app f x, .app g y => do
-    let hf ← congruent? ev k f g
-    if h : x = y then return ⟨.app hf.down (h ▸ .refl)⟩
+    let hf ← congruent? ev k f g true
+    if h : x = y then return ⟨by subst y; exact (Frame.app x).congr hf.down, hf.last⟩
+    if let some arg := hf.last.bind (·.replay? x y) then
+      return ⟨.app hf.down arg.down, hf.last⟩
     let a := ev x
     let b := ev y
-    let h ← congruent? ev k (reifyNbe a.val) (reifyNbe b.val)
-    return ⟨.app hf.down (.trans a.sound (.trans h.down (.symm b.sound)))⟩
+    let h ← congruent? ev k (reifyNbe a.val) (reifyNbe b.val) false
+    let arg : CicDefEq env x y := .trans a.sound (.trans h.down (.symm b.sound))
+    return ⟨.app hf.down arg, if share then some ⟨x, y, arg⟩ else none⟩
   | _, _, _ => none
 
 /-- An equal answer requires a derivation between the readbacks. Distinct

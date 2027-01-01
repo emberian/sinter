@@ -49,6 +49,20 @@ theorem plug_congr (fs : Frames) (h : CicDefEq env x y) :
   | nil => exact h
   | cons f fs ih => exact ih (f.congr h)
 
+/-- A solved conversion can be replayed under the same environment after
+checking both complete operands. Shared by the frontier and the pair worker. -/
+structure Solved (env : KEnv) where
+  lhs : KExpr
+  rhs : KExpr
+  sound : CicDefEq env lhs rhs
+
+@[inline] def Solved.replay? (p : Solved env) (x y : KExpr) :
+    Option (PLift (CicDefEq env x y)) := do
+  if hx : p.lhs = x then
+    if hy : p.rhs = y then
+      return ⟨by rw [←hx, ←hy]; exact p.sound⟩
+  none
+
 def subject (head : Head) := (Neutral.head head).read
 
 structure Task (env : KEnv) (source : KExpr) where

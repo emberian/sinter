@@ -121,6 +121,23 @@ private def minor? (env : CompileEnv) (fields ihs : Nat) : KExpr → Option KExp
     guard (ihs == 1)
     stripHistory 1 0 (exposeHistory 0 16 body)
 
+/-- A rebuilt client can supply a fresh step to Nat.brecOn. Its name
+    need not end in the equation compiler's conventional "_f". Expose
+    one closed, monomorphic kernel definition in the step position only.
+    The ordinary minor and history checks still decide whether to use
+    the unfolding. A failed specialization keeps the original application. -/
+private def exposeNatStep (env : CompileEnv) (ind : KName) (step : KExpr) : KExpr := Id.run do
+  unless ind == .mkSimple "Nat" do return step
+  let .const n [] := step | return step
+  let some (.defn _ [] signature v none) := env.findDecl? n | return step
+  -- Simplification may unfold below inside the lambda annotations but
+  -- the checked declaration keeps the original type of the step.
+  let .forallE _ (.const ty []) (.forallE _ hist _) := signature | return step
+  let .lam _ _ (.lam ..) := v | return step
+  let (.const below _, [_, .bvar 0]) := hist.getAppFnArgs | return step
+  unless ty == ind && below == .str ind "below" do return step
+  return v
+
 /-- Use the actual `brecOn.go` minors. A different layout, mutual or indexed
     recursion, or a deeper course-of-values access keeps the original term. -/
 private def specialize? (env : CompileEnv) (e : KExpr) : Option KExpr := do
@@ -129,6 +146,7 @@ private def specialize? (env : CompileEnv) (e : KExpr) : Option KExpr := do
   guard (iv.numIndices == 0 && iv.all == [ind] && iv.numNested == 0)
   let params := actuals.take iv.numParams
   let motive :: major :: step :: extra := actuals.drop iv.numParams | none
+  let step := exposeNatStep env ind step
   let wrapper ← body? env (.str ind "brecOn")
   let .proj p 0 call := betaApps wrapper (params ++ [motive,major,step]) | none
   guard (p == pprod)

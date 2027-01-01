@@ -49,11 +49,9 @@ variable {env : KEnv} {branch : Network env} {src dst : KExpr}
     the selected derivation with no dependency on hash computation. -/
 def discharge? (r : Frontier.Report env src dst) (q : Question) (h : q.Holds env) :
     Option (PLift (CicDefEq env src dst)) := do
+  let solved : Solved env := ⟨q.need, q.expected, h⟩
   for d in r.pending do
-    if a : q.need = d.need then
-      if b : q.expected = d.expected then
-        have p : CicDefEq env d.need d.expected := by rw [← a,← b]; exact h
-        return ⟨d.close p⟩
+    if let some p := solved.replay? d.need d.expected then return ⟨d.close p.down⟩
   none
 
 private structure Cell (env : KEnv) where
