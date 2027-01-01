@@ -56,7 +56,7 @@ private def collect (roots : Array Expr) : MetaM SimpTheorems := do
   let mut laws : SimpTheorems := {}
   for n in [``next, ``bind, ``pure, ``Functor.map,``HOrElse.hOrElse,``OrElse.orElse,``Iter.toIterM,
         ``IterM.toIter,``Id.run,``IterM.Step.toPure,``IterStep.mapIterator] do
-    laws ← laws.addDeclToUnfold n
+    laws := laws.addDeclToUnfoldCore n
   for n in [``Iter.step_eq,``Shrink.inflate_deflate,``eq_self,``dite_true,``dite_false,
         ``Bool.false_eq_true,``ite_true,``ite_false] do
     laws ← laws.addConst n
@@ -81,7 +81,7 @@ private def collect (roots : Array Expr) : MetaM SimpTheorems := do
           laws ← laws.addConst eq
           found := true
       if found then continue
-    laws ← laws.addDeclToUnfold n
+    laws := laws.addDeclToUnfoldCore n
     if d.type.getForallBody.isAppOf ``Iterator then continue
     todo := todo ++ d.value.getUsedConstants
   return laws
@@ -216,7 +216,12 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
     if k.hasFVar || k.hasLooseBVars then return (proof,none)
     return (proof, ← observing? (mkAppM ``handle #[k]))
   if pf.hasFVar || pf.hasMVar || pf.hasLooseBVars then throwError "open certificate"
-  check pf
+  -- This derivation is closed. Run the kernel checker directly before
+  -- using it as a simplifier rule. Publication still checks the final link.
+  match Kernel.check (← getEnv) {} pf with
+  | .ok _ => pure ()
+  | .error .interrupted => throwInterruptException
+  | .error ex => throwError "invalid parser proof {ex.toMessageData (← getOptions)}"
   let mut rules : SimpTheorems := {}
   let id := Origin.other `derived
   rules ← rules.add id #[] pf

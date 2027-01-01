@@ -1,7 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Lean.Meta.Constructions.CtorIdx
+import Lean.Compiler.LCNF.Util
 import Sinter.Elab.ObservationOptions
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationConcat
+import Sinter.Elab.ObservationLowercase
 import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationBank
 import Sinter.Elab.ObservationOwnership
@@ -105,6 +108,77 @@ private def project (env : Environment) (n : Name) : Bool := Id.run do
     if [`Init,`Lean,`Std].contains m.getRoot then return false
   return true
 
+private def stripLams? : Nat → Expr → Option Expr
+  | 0, body => some body
+  | n+1, .lam _ _ body _ => stripLams? n body
+  | _, _ => none
+
+/-- Recognize Lean's generated tag reader only when both sides have the
+    expected code. A protected name and matching signatures alone do not
+    establish that the logical alternatives return constructor ordinals. -/
+private def generatedTag (env : Environment) (n impl : Name) : Bool := Id.run do
+  let some ind := isCtorIdxCore? env n | return false
+  unless ind.numCtors > 1 && !ind.isUnsafe && !Compiler.LCNF.isRuntimeBuiltinType ind.name &&
+      impl == n.str "_impl" && isProtected env n && isProtected env impl &&
+      env.getModuleIdxFor? ind.name == env.getModuleIdxFor? n &&
+      env.getModuleIdxFor? n == env.getModuleIdxFor? impl do return false
+  let some (.defnInfo src) := env.find? n | return false
+  let some (.defnInfo dst) := env.find? impl | return false
+  unless src.safety == .safe && dst.safety == .unsafe && src.type == dst.type &&
+      src.levelParams == ind.levelParams && dst.levelParams == ind.levelParams do return false
+  let .sort level := ind.type.getForallBody | return false
+  let levels := ind.levelParams.map mkLevelParam
+  let arity := ind.numParams + ind.numIndices
+  let vars := (Array.range arity).map fun i => mkBVar (arity-i)
+  let ty := mkAppN (mkConst ind.name levels) vars
+  let some fast := stripLams? (arity+1) dst.value | return false
+  unless fast == mkApp2 (mkConst ``getObjTagNat [level]) ty (mkBVar 0) do return false
+  let some body := stripLams? (arity+1) src.value | return false
+  let cases := mkCasesOnName ind.name
+  unless isCasesOnRecursor env cases && body.getAppFn == mkConst cases (.one::levels) do return false
+  let args := body.getAppArgs
+  unless args.size == arity+2+ind.numCtors &&
+      args[:ind.numParams].toArray == vars[:ind.numParams].toArray &&
+      args[ind.numParams+1:arity+1].toArray == vars[ind.numParams:].toArray &&
+      args[arity+1]? == some (mkBVar 0) do return false
+  let some motive := args[ind.numParams]? | return false
+  unless stripLams? (ind.numIndices+1) motive == some (mkConst ``Nat) do return false
+  for ctor in ind.ctors, i in [:ind.numCtors] do
+    let some (.ctorInfo cv) := env.find? ctor | return false
+    let some alt := args[arity+2+i]? | return false
+    unless cv.induct == ind.name && cv.cidx == i &&
+        stripLams? cv.numFields alt == some (mkRawNatLit i) do return false
+  return true
+
+/-- Kernel equality need not relate executable overrides. Check the whole
+    project cone, including helpers a successful outer cut could hide.
+    Toolchain modules remain the same trust boundary as discovery. -/
+private def overrideBlocker? (env : Environment) (root : Name) : Option (Name × String) := Id.run do
+  let mut todo := #[root]
+  let mut seen : NameSet := {}
+  let mut i := 0
+  let cs := Compiler.CSimp.ext.getState env
+  while i < todo.size do
+    if todo.size > 65536 then return some (root, "implementation dependency budget exhausted")
+    let n := todo[i]!
+    i := i + 1
+    if seen.contains n then continue
+    seen := seen.insert n
+    if !project env n then continue
+    if let some impl := Compiler.getImplementedBy? env n then
+      unless generatedTag env n impl do return some (n,s!"implemented_by {impl}")
+      todo := todo.push impl
+    if isExtern env n then return some (n,"extern implementation")
+    if let some rule := cs.map.find? n then todo := todo.push rule.toDeclName
+    let companion := Name.str n "_unsafe_rec"
+    if env.contains companion then todo := todo.push companion
+    match env.find? n with
+    | some (.defnInfo d) => todo := todo ++ d.value.getUsedConstants
+    | some (.opaqueInfo d) => todo := todo ++ d.value.getUsedConstants
+    | none => return some (n,"unavailable implementation dependency")
+    | _ => pure ()
+  return none
+
 /-- Match a registered equation outside of a finite decision too.
     Its kernel-checked concrete link remains subject to the original
     entry's axiom budget. -/
@@ -152,12 +226,43 @@ private def abduct (d : DefinitionVal) (inbox : Inbox)
     inbox.set (some o)
     throwError "missing premises {o.missing.toList}"
 
+/-- Optional necessary head occurrences. The empty list means no assumptions.
+    A hit always goes through the complete strategy-specific candidate check.
+    Names are collected once per definition, including partial applications. -/
+private structure Route extends Strategy where
+  heads : List Name := []
+
+private def route (s : Strategy) (heads : List Name := []) : Route :=
+  {toStrategy := s, heads}
+
+private def Route.matches? (s : Route) (names : Array Name) (env : Environment)
+    (d : DefinitionVal) : Bool :=
+  (s.heads.isEmpty || s.heads.any names.contains) && s.candidate env d
+
 /-- Context-independent local laws that can also fire in the remaining
     call graph of an already checked replacement. -/
-private def residualStrategies :=
-  [ObservationLookup.strategy, ObservationIndex.strategy, ObservationUnique.strategy, ObservationSort.strategy,
-    ObservationReplace.strategy, ObservationOwnership.strategy,
-    ObservationConcat.strategy, ObservationPrepared.strategy, ObservationRuns.strategy]
+private def residualStrategies := [
+  route ObservationLookup.strategy [``String.Pos.Raw.get,``String.Pos.Raw.get!,``String.Pos.Raw.get?],
+  route ObservationIndex.strategy [``ForIn.forIn,``List.foldl,``List.foldr,``Array.foldl,``Array.foldr,
+                                  ``List.map,``List.filterMap],
+  route ObservationUnique.strategy [``List.mergeSort],
+  route ObservationSort.strategy [``List.mergeSort],
+  route ObservationReplace.strategy [``String.replace],
+  route ObservationOwnership.strategy,
+  route ObservationConcat.strategy [``String.foldl,``String.foldr,``String.toList],
+  route ObservationLowercase.strategy [``String.map,``String.toLower,``String.toUpper],
+  route ObservationPrepared.strategy, route ObservationRuns.strategy]
+
+private def localStrategies := residualStrategies ++ [
+  route ObservationParse.strategy [``String.ofList],
+  route ObservationMappedRange.strategy [``List.range],
+  route ObservationIterator.strategy [``Std.Iter.fold,``Std.Iter.length,``Array.range],
+  route ObservationGuard.strategy [``Nat.mod,``HMod.hMod],
+  route ObservationBounded.strategy [``Nat.log2],
+  route ObservationDigits.strategy, route ObservationBytes.roundTripStrategy,
+  route ObservationBytes.strategy [``List.foldl,``ByteArray.foldl],
+  route ObservationShape.strategy, route ObservationConstructors.strategy,
+  route ObservationRegion.strategy]
 
 private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     (limit : Limits) : Array (String × Action) := Id.run do
@@ -191,9 +296,8 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
-  for g in residualStrategies ++ [ObservationParse.strategy, ObservationMappedRange.strategy, ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
-      ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy, ObservationConstructors.strategy, ObservationRegion.strategy] do
-    if g.candidate env d then
+  for g in localStrategies do
+    if g.matches? names env d then
       out := out.push (g.suffix,fun dst => do
         let (v,h) ← g.plan d
         publish d dst v h)
@@ -249,7 +353,7 @@ private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVa
   let mut r := r
   if limit.blockWidth > 0 && !r.truncated && !limit.skip.contains "block" then
     for d in candidates do
-      if r.trials.size ≥ limit.attempts then break
+      if r.trials.size ≥ limit.attempts then return {r with truncated := true}
       let target := dst ++ `block
       let note ← IO.mkRef ""
       let changes ← IO.mkRef #[]
@@ -267,7 +371,8 @@ private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVa
           loop := some (← note.get), cuts := ← changes.get,
           beforeLoop := if limit.explore then r.cuts else #[]}
   if !limit.skip.contains "memo" && !r.truncated && limit.cuts > 0 && r.cuts.isEmpty &&
-      !candidates.isEmpty && r.trials.size < limit.attempts then
+      !candidates.isEmpty then
+    if r.trials.size ≥ limit.attempts then return {r with truncated := true}
     let used ← IO.mkRef none
     let t ← attempt candidates[0]! dst "memo" fun goal => do
       used.set (some (← ObservationReduce.optimizeWithReceipt r.entry goal))
@@ -419,17 +524,17 @@ private def uncover (env : Environment) (dst : Name) (limit : Limits) (seen : Na
     residual trial remains usable on its own if the outer cut is undone.
     Refused composition keeps the already checked outer implementation. -/
 private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
-    (r : Result) : MetaM (Result × Name) := do
+    (r : Result) : MetaM (Result × Name × Bool) := do
+  if limit.skip.contains "_compose" then return (r,target,false)
   let remaining := limit.cuts - (r.cuts.size + r.inner + 1)
-  if remaining == 0 || limit.skip.contains "_compose" ||
-      r.trials.size + 2 > limit.attempts then return (r,target)
   let env ← getEnv
-  let .defnInfo outer ← getConstInfo target | return (r,target)
+  let .defnInfo outer ← getConstInfo target | return (r,target,false)
   let mut todo := outer.value.getUsedConstants
   let mut seen : NameSet := ({} : NameSet).insert d.name
   let mut r := r
   let mut cursor := 0
   let mut cuts := #[]
+  let mut stopped := false
   -- Bound unsuccessful scans too. Never traverse the entire import graph.
   let stop := min limit.definitions (r.visited + 48)
   while cursor < todo.size && r.visited < stop &&
@@ -444,9 +549,12 @@ private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
     unless body.safety == .safe && body.levelParams.isEmpty do continue
     if ((Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
     let mut replaced := false
+    let names := body.value.getUsedConstants
     for law in residualStrategies do
-      if r.trials.size + 2 > limit.attempts then break
-      if limit.skip.contains law.suffix || !law.candidate env body then continue
+      if limit.skip.contains law.suffix || !law.matches? names env body then continue
+      if r.trials.size + 2 > limit.attempts then
+        stopped := true
+        break
       let sub := (dst ++ `cut).appendAfter (toString r.trials.size)
       let t ← attempt body sub law.suffix fun x => do
         let (v,h) ← law.plan body
@@ -457,8 +565,16 @@ private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
         if let .defnInfo next ← getConstInfo sub then todo := todo ++ next.value.getUsedConstants
         replaced := true
         break
-    unless replaced do todo := todo ++ body.value.getUsedConstants
-  if cuts.isEmpty then return (r,target)
+    unless replaced do todo := todo ++ names
+  -- A checked cut can still leave project definitions unvisited. The last
+  -- attempt must be reserved for composing the proofs. Ignore remaining
+  -- builtins and repeats, which could never extend this search.
+  for i in [cursor:todo.size] do
+    let n := todo[i]!
+    if !seen.contains n && project env n && (env.find? n).any (· matches .defnInfo _) then
+      stopped := true
+      break
+  if cuts.isEmpty then return (r,target,stopped)
   let name := target.appendAfter "_refined"
   let child := name ++ `body
   let t ← attempt d name "_compose" fun x => do
@@ -467,8 +583,8 @@ private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
     publish d x (mkConst child) proof
   let trial := {t with components := #[target] ++ cuts.map (·.2.1)}
   r := {r with trials := r.trials.push trial}
-  if t.candidate.isNone then return (r,target)
-  return ({r with inner := r.inner + cuts.size},name)
+  if t.candidate.isNone then return (r,target,stopped)
+  return ({r with inner := r.inner + cuts.size},name,stopped)
 
 
 private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Result := do
@@ -479,6 +595,7 @@ private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Res
   let mut seen : NameSet := {}
   let mut cursor := 0
   let mut pending : Array DefinitionVal := #[]
+  let mut residualStopped := false
   let enabled := limit.wakeups > 0 && !limit.skip.contains "_wake" &&
     ObservationLibrary.count env .offer > 0
   let mut parents : Parents := {}
@@ -503,7 +620,8 @@ private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Res
     if let some (_,target) := best then
       if deeper then
         for dep in d.value.getUsedConstants do frontier := frontier.push (dep,n)
-      let (more,final) ← refineCut d target dst limit r
+      let (more,final,stopped) ← refineCut d target dst limit r
+      residualStopped := residualStopped || stopped
       r := {more with cuts := more.cuts.push (n,final,final.appendAfter "_link")}
     else
       let deps := d.value.getUsedConstants
@@ -515,6 +633,8 @@ private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Res
   r := {r with truncated := r.truncated || cursor < todo.size}
   r ← propagate env dst limit parents seeds r
   r ← loops dst limit pending r
+  -- A local residual limit must not suppress a still-affordable loop trial.
+  r := {r with truncated := r.truncated || residualStopped}
   if r.loop.isNone then
     if r.cuts.isEmpty then return r
     let (kept,refused) ← ObservationRelink.relinkSupported root dst r.cuts
@@ -528,9 +648,15 @@ private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Res
     congruence cannot be checked, leave no usable partial candidate. -/
 def optimize (root dst : Name) (limit : Limits := {}) (deeper : Bool := false) : MetaM Result := do
   let start ← IO.monoNanosNow
+  if let some why := overrideBlocker? (← getEnv) root then
+    return {entry := root, selected := root, refused := #[why], elapsedUs := ((← IO.monoNanosNow)-start)/1000}
   let saved ← saveState
   try
     let r ← withOptions (fun opts => Elab.async.set opts false) do visit root dst limit deeper
+    if r.selected != root then
+      if let some why := overrideBlocker? (← getEnv) r.selected then
+        saved.restore
+        return {entry := root, selected := root, refused := #[why], elapsedUs := ((← IO.monoNanosNow)-start)/1000}
     return {r with elapsedUs := ((← IO.monoNanosNow)-start)/1000}
   catch ex =>
     saved.restore
@@ -547,11 +673,22 @@ end Sinter.Elab.ObservationAuto
 namespace Sinter.Elab.ObservationAuto
 open Lean Meta
 
-/-- Collect the original imports and any additional computational
-    dependencies introduced by the replacement. Do not require the
-    native compiler to decode the entire metaprogramming framework. -/
-private def modules (env : Environment) (app selected : Name) : CoreM (Array String) := do
-  let mut wanted : NameSet := ({} : NameSet).insert app
+/-- A module index is stable for this planning invocation. Keep paths local
+    to this manifest because the next project can use a different search
+    path, visibility level or version of the same module. -/
+private abbrev Paths := IO.Ref (Array (Option String))
+
+private def paths (env : Environment) : CoreM Paths :=
+  IO.mkRef (Array.replicate env.header.moduleNames.size none)
+
+/-- Select the original imports and additional computational dependencies.
+    Imported modules are in topological order, so one reverse pass suffices.
+    Resolve paths only on demand, sharing resolutions across candidates. -/
+private def modules (cache : Paths) (env : Environment) (app selected : Name) :
+    CoreM (Array String) := do
+  let names := env.header.moduleNames
+  let some top := env.getModuleIdx? app | throwError "missing application module {app}"
+  let mut wanted := (Array.replicate names.size false).set! top.toNat true
   let mut seen : NameSet := {}
   let mut todo := #[selected]
   let mut i := 0
@@ -561,17 +698,26 @@ private def modules (env : Environment) (app selected : Name) : CoreM (Array Str
     if seen.contains n then continue
     seen := seen.insert n
     if let some idx := env.getModuleIdxFor? n then
-      wanted := wanted.insert env.header.moduleNames[idx.toNat]!
+      wanted := wanted.set! idx.toNat true
     else if let some (.defnInfo d) := env.find? n then
       todo := todo ++ d.value.getUsedConstants ++ d.type.getUsedConstants
-  let names := env.header.moduleNames
   for j in [:names.size] do
     let idx := names.size - 1 - j
-    if wanted.contains names[idx]! then
-      for dep in env.header.moduleData[idx]!.imports do wanted := wanted.insert dep.module
+    if wanted[idx]! then
+      for dep in env.header.moduleData[idx]!.imports do
+        if let some k := env.getModuleIdx? dep.module then
+          wanted := wanted.set! k.toNat true
   let mut files := #[]
-  for name in names do
-    if wanted.contains name then files := files.push (← findOLean name).toString
+  let mut resolved ← cache.get
+  for j in [:names.size] do
+    if wanted[j]! then
+      if let some path := resolved[j]! then
+        files := files.push path
+      else
+        let path := (← findOLean names[j]!).toString
+        resolved := resolved.set! j (some path)
+        files := files.push path
+  cache.set resolved
   return files
 
 /-- An edit is relative to the final selected cut, even when a block
@@ -685,6 +831,8 @@ def relinkEdits (r : Result) (dst : Name) (edits : Array Edit) : MetaM Unit := d
         throwError "nothing to revert at {e.source}"
       cuts := kept
   ObservationRelink.relink r.entry dst cuts
+  if let some (n,why) := overrideBlocker? (← getEnv) dst then
+    throwError "cannot relink through {n} · {why}"
 
 structure Variant where
   edits : Array Edit
@@ -720,6 +868,9 @@ theorem switch_eq (f left right : Nat → Nat) (threshold : Nat)
 def Manifest.switch (m : Manifest) (app left right : Name) (threshold : Nat) :
     MetaM (Name × Array String) := do
   let root := m.plan.entry
+  for entry in [root,left,right] do
+    if let some (n,why) := overrideBlocker? (← getEnv) entry then
+      throwError "cannot switch through {n} · {why}"
   let .defnInfo d ← getConstInfo root | throwError "expected a definition"
   let witness := fun (n : Name) => do
     if n == root then return ← mkEqRefl (mkConst root)
@@ -732,16 +883,17 @@ def Manifest.switch (m : Manifest) (app left right : Name) (threshold : Nat) :
   let some (_,_,value) := (← inferType proof).eq? | throwError "expected a dispatcher equation"
   let target := m.plan.selected.appendAfter "_dispatch"
   publish d target value proof
-  return (target,← modules (← getEnv) app target)
+  let env ← getEnv
+  return (target,← modules (← paths env) env app target)
 
-private def variants (app : Name) (r : Result) (budget maxCuts : Nat) : MetaM (Array Variant) := do
+private def variants (cache : Paths) (app : Name) (r : Result) (budget maxCuts : Nat) : MetaM (Array Variant) := do
   let mut out := #[]
   for edits in proposals r budget maxCuts do
     let dst := r.selected.appendAfter s!"_alt{out.size}"
     let saved ← saveState
     try
       relinkEdits r dst edits
-      let files ← modules (← getEnv) app dst
+      let files ← modules cache (← getEnv) app dst
       out := out.push ⟨edits,.ok (dst,files)⟩
     catch ex =>
       saved.restore
@@ -758,8 +910,11 @@ def manifest (app root dst : Name) (limit : Limits := {})
   unless (env.getModuleIdx? app).isSome do throwError "missing application module {app}"
   unless env.contains root do throwError "unknown entry {root}"
   let r ← optimize root dst limit (alternatives > 0 && limit.explore)
-  let choices ← variants app r alternatives limit.cuts
-  return ⟨r,← modules (← getEnv) app r.selected,← modules env app root,choices⟩
+  let cache ← paths env
+  let choices ← variants cache app r alternatives limit.cuts
+  let original ← modules cache env app root
+  let selected ← if r.selected == root then pure original else modules cache (← getEnv) app r.selected
+  return ⟨r,selected,original,choices⟩
 
 def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {})
     (alternatives : Nat := 0) : MetaM Unit := do

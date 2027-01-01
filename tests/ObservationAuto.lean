@@ -42,3 +42,28 @@ optimize_observations client as mapped
 example : client = mapped := mapped_link
 
 end AutoTest
+
+namespace AutoTest
+-- The head screen is allowed to save work only on impossible routes.
+-- Sorting and deduplicating compete here. Their different helper modules
+-- must be discovered independently, even when paths are shared.
+def distinct (xs : List Nat) := (xs.mergeSort (· ≤ ·)).eraseDups
+
+open Lean Meta Elab Command Sinter.Elab.ObservationAuto in
+run_cmd liftTermElabM do
+  let m ← manifest `Init ``distinct `AutoTest.indexed {explore := true} 4
+  for tag in ["_sort", "_unique"] do
+    unless m.plan.trials.any (fun t => t.strategy == tag && t.candidate.isSome) do
+      throwError "missing eligible proposal {tag}"
+  let mut inputs := #[m.inputs]
+  for v in m.alternatives do
+    if let .ok (_,files) := v.linked then inputs := inputs.push files
+  unless inputs.size ≥ 2 do throwError "expected two reachable implementations"
+  for name in [`Sinter.Core.ObservationSort, `Sinter.Core.ObservationUnique] do
+    let path := (← findOLean name).toString
+    if m.originalInputs.contains path || !inputs.any (·.contains path) then
+      throwError "wrong helper dependencies for {name}"
+  for files in inputs do
+    unless files.toList.eraseDups.length == files.size do throwError "duplicate compiler input"
+
+end AutoTest

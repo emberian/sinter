@@ -293,6 +293,8 @@ private def controls (p : Session) (caps alt : Json) : IO (Json × Json) := do
   check (.arr limits) (limits.all (·.f "truncated" == Json.bool true) && !limits[3]!.has "jointOnly")
   let (absent,_) ← intervene p caps "looped" #[variants[2]!] full
   check absent[1]! (!absent[1]!.has "controls" && !absent[1]!.has "jointOnly")
+  let (partialRows,_) ← intervene p caps "looped" variants (json% {"attempts":48})
+  check partialRows[3]! (!partialRows[3]!.has "controls" && !partialRows[3]!.has "jointOnly")
   let (same,_) ← intervene p caps "priced" #[json% {},json% {"prefer":"_absent"}] full
   check (.arr same) ((same.extract 1 same.size).all fun r => (r.a "lost").isEmpty && (r.a "gained").isEmpty)
   let (other,choices) ← intervene p caps "priced" #[json% {"prefer":$(alt.s "strategy")}] full
@@ -317,7 +319,59 @@ private def controls (p : Session) (caps alt : Json) : IO (Json × Json) := do
     p.reject (named "intervene" "priced" bad) code
   return (rows[3]!,joint)
 
-private def modules := #["PlanFixture","tests.observations.WakeClient","tests.observations.Difference"]
+private def modules := #["PlanFixture","tests.observations.WakeClient","tests.observations.Difference",
+  "tests.ObservationResidual"]
+
+-- Two cuts retain independent uses of one helper. A set keyed only by
+-- helper name and strategy spuriously calls this a joint-only effect.
+private def residualControls (p : Session) (caps : Json) : IO Json := do
+  let short ← plan p "ResidualTest.charge" (json% {"attempts":2})
+  check short (short.s "status" == "selected" && short.f "truncated" == Json.bool true)
+  let pair ← plan p "ResidualTest.both"
+  let owners := (pair.a "winners").filterMap fun t =>
+    if t.s "source" == "ResidualTest.letter" then some (t.s "exposedBy") else none
+  check pair (pair.n "cuts" == 2 && (pair.f "counts").n "winners" == 6 &&
+    (pair.a "winners").size == 6 && owners.size == 2 &&
+    owners.contains "ResidualTest.charge" && owners.contains "ResidualTest.otherCharge")
+  let (rows,terms) ← intervene p caps "ResidualTest.both" #[
+    json% {"skip":["law/ResidualTest.law"]}, json% {"skip":["law/ResidualTest.otherLaw"]},
+    json% {"skip":["law/ResidualTest.law","law/ResidualTest.otherLaw"]}]
+  check (.arr rows) ((rows[0]!.a "active").size == 6 &&
+    rows[3]!.f "controls" == (json% [1,2]) && (rows[3]!.a "jointOnly").isEmpty)
+  for (i,owner) in [(1,"ResidualTest.charge"),(2,"ResidualTest.otherCharge")] do
+    let lost := (rows[i]!.a "lost").map fun k => terms[idx k]!
+    let helpers := lost.filter (·.s "source" == "ResidualTest.letter")
+    check (.arr lost) (helpers.size == 1 && helpers[0]!.s "exposedBy" == owner)
+  return pair
+
+private def budgetControls (p : Session) (caps : Json) : IO Json := do
+  let off ← plan p "seeded" (json% {"wakeups":0})
+  check off (off.s "status" == "refused" && (off.a "replayFlags").contains (.str "--wakeups=0"))
+  let (rows,terms) ← intervene p caps "seeded" #[json% {},json% {"wakeups":1}] (json% {"wakeups":0})
+  check (.arr rows) ((rows[1]!.a "gained").isEmpty && rows[1]!.s "status" == "refused" &&
+    active rows terms 2 "seeded" "retained" "_wake")
+  let width ← plan p "looped" (json% {"blockWidth":8,"wakeups":0,"detail":true,"attempts":48})
+  check width ((width.s "loop").startsWith "block width 8," &&
+    (width.a "replayFlags").contains (.str "--block-width=8"))
+  -- Stop immediately before the final loop trial. Disabling blocks on
+  -- purpose must leave the same local winner without claiming a cutoff.
+  let budget := width.n "attempts" - 1
+  let limited ← plan p "looped" (json% {"attempts":$(budget),"blockWidth":8,"wakeups":0})
+  let disabled ← plan p "looped" (json% {"attempts":$(budget),"blockWidth":0,"wakeups":0})
+  check limited (limited.f "truncated" == Json.bool true && limited.s "status" == "selected" &&
+    disabled.f "truncated" == Json.bool false && limited.a "winners" == disabled.a "winners")
+  -- Changing another parameter invalidates an otherwise matching singleton.
+  for varied in [json% {"blockWidth":0}, json% {"wakeups":1}] do
+    let (mixed,_) ← intervene p caps "looped" #[
+      varied.setObjVal! "skip" (json% ["block"]), json% {"skip":["_guard"]},
+      json% {"skip":["block","_guard"]}] (json% {"attempts":48,"explore":true})
+    check mixed[3]! (!mixed[3]!.has "controls" && !mixed[3]!.has "jointOnly")
+  for (opts,code) in [(json% {"wakeups":4097},"wakeups"), (json% {"wakeups":-1},"wakeups"),
+      (json% {"blockWidth":1},"blockWidth"), (json% {"blockWidth":65},"blockWidth"),
+      (json% {"blockWidth":false},"blockWidth")] do
+    p.reject (named "plan" "looped" opts) code
+    p.reject (named "intervene" "looped" (json% {"variants":[{},$(opts)]})) code
+  return width
 
 -- Repeat a non-default choice in a fresh process. Compare the implementations
 -- linked into the reported entry, rather than every candidate generated.
@@ -329,16 +383,23 @@ private def replay (report : System.FilePath) (recipe : Json) (expected : Array 
       (modules.extract 1 modules.size).flatMap (fun m => #["--laws",m]) ++ flags ++
       #["--plan-only","--report",report.toString] }
   unless out.exitCode == 0 do throw <| IO.userError (out.stderr ++ out.stdout)
-  let fresh := (← IO.ofExcept (Json.parse (← IO.FS.readFile report))).f "plan"
+  let result ← IO.ofExcept (Json.parse (← IO.FS.readFile report))
+  let fresh := result.f "plan"
+  check fresh (fresh.f "truncated" == recipe.f "truncated")
+  let search := result.f "search"
+  for (key,flag) in [("wakeups","--wakeups="),("blockWidth","--block-width=")] do
+    if flags.any (·.startsWith flag) then check search (flags.contains (flag ++ toString (search.n key)))
   if recipe.has "selected" then check fresh (fresh.f "selected" == recipe.f "selected")
   let targets := (fresh.a "cuts").map fun c =>
     ((c.getArrVal? 1).toOption.get!.getArrVal? 0).toOption.get!
-  let linked := (fresh.a "trials").filter (fun t => targets.contains (t.f "candidate"))
-  let key := fun (t : Json) => (t.f "source", t.f "strategy", t.f "score")
+  let direct := (fresh.a "trials").filter (fun t => targets.contains (t.f "candidate"))
+  let parts := direct.flatMap (·.a "components")
+  let linked := direct ++ (fresh.a "trials").filter (fun t => parts.contains (t.f "candidate"))
+  let key := fun (t : Json) => (t.f "source", t.f "strategy", t.f "score", t.getObjValD "exposedBy")
   check fresh (linked.map key == expected.map key)
 
 private def planSuite (root : System.FilePath) : IO Unit := do
-  let ((preferred,jointPlan,joint,times),startup) ← withSession modules fun p => do
+  let ((preferred,jointPlan,joint,pair,width,times),startup) ← withSession modules fun p => do
     let caps ← p.ok (json% {"id":77,"op":"capabilities"})
     check caps ((caps.f "operations").has "plan" && (caps.f "operations").has "intervene" &&
       caps.n "defaultPlanAttempts" == 12 && caps.n "maxPlanAttempts" == 96)
@@ -371,6 +432,8 @@ private def planSuite (root : System.FilePath) : IO Unit := do
     check live (live.compress.utf8ByteSize < 2048 && (live.a "winners").any fun t =>
       t.s "strategy" == "_wake" && t.s "suppliedBy" == "twoPushes")
     let (jointPlan,joint) ← controls p caps alt
+    let pair ← residualControls p caps
+    let width ← budgetControls p caps
 
     -- No temporary entry, link or trial escapes. Cached and fresh inspections agree.
     let after ← plan p "seeded"
@@ -399,9 +462,11 @@ private def planSuite (root : System.FilePath) : IO Unit := do
       times := times.push ((← IO.monoNanosNow) - t)
       check sample (sample.a "winners" == initial.a "winners" &&
         sample.a "alternatives" == (initial.a "alternatives").take 2)
-    return (preferred,jointPlan,joint,times)
+    return (preferred,jointPlan,joint,pair,width,times)
   replay (root / "preferred.json") preferred (preferred.a "winners")
   replay (root / "joint.json") jointPlan #[joint]
+  replay (root / "residual.json") pair (pair.a "winners")
+  replay (root / "width.json") width (width.a "winners")
   IO.println s!"PASS snapshot optimizer, interventions, branch controls and fresh replay, startup {ms startup}, median of 10 full explore requests {ms (median times)}"
 
 def main (args : List String) : IO Unit := do

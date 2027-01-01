@@ -51,7 +51,10 @@ private def equations (src : DefinitionVal) : MetaM SimpTheorems := do
       todo := todo ++ d.value.getUsedConstants
       if d.type.getForallBody.isConstOf ``Nat || container d.type.getForallBody ||
           d.type.getForallBody.isConstOf ``Bool then
-        thms ← thms.addDeclToUnfold name
+        -- A nonrecursive wrapper can be exposed by conversion without
+        -- generating equation declarations for every candidate.
+        if ← isRecursiveDefinition name then thms ← thms.addDeclToUnfold name
+        else thms := thms.addDeclToUnfoldCore name
   return thms
 
 private def bound (e : Expr) : MetaM Unit := do

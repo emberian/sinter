@@ -8,6 +8,7 @@ trap 'rm -r "$out"' EXIT
 export LEAN_NUM_THREADS=2
 export LEAN_PATH="$out:${SINTER_LIB_DIR:-$PWD/.lake/build/lib/lean}${LEAN_PATH:+:$LEAN_PATH}"
 mkdir -p "$out/tests/observations"
+lean -DwarningAsError=true -o "$out/tests/ObservationResidual.olean" tests/ObservationResidual.lean
 for unit in Difference WakeClient; do
   lean -DwarningAsError=true -o "$out/tests/observations/$unit.olean" "tests/observations/$unit.lean"
 done

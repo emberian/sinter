@@ -142,7 +142,7 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let ctx ← Simp.mkContext (config := {maxSteps := 4000, zeta := false, zetaDelta := false})
     (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
   let (r,stats) ← Meta.simp exposed ctx
-  let out ← tables r.expr
+  let out ← if (r.expr.find? (·.isAppOf ``getElem)).isSome then tables r.expr else pure {expr := r.expr}
   unless stats.usedTheorems.toArray.any (fun t => thms.isLemma t) || out.proof?.isSome do
     throwError "no concatenation, character-list conversion or table consumed"
   return (out.expr,← mkEqTrans (← r.getProof) (← out.getProof))

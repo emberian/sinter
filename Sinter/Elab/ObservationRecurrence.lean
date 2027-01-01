@@ -224,16 +224,23 @@ private def containsLoop (e : Expr) := (e.find? isLoop).isSome
 
 /-- Open a named producer once, only at a saturated call. Do not unfold
     arbitrary recursion or let a source-level search consume its own output. -/
-private def classify (env : Environment) (n : Name) : Option Nat := do
+private def classify (env : Environment) (n : Name) (requested : Option Nat := none) : Option Nat := do
   let some (.defnInfo d) := env.find? n | none
+  let arity := d.type.getForallArity
+  -- The expression walk visits every partial application of the head.
+  -- Only inspect the producer body once all its arguments are present.
+  guard (requested.all (· == arity))
   guard (d.safety == .safe && (containsLoop d.value ||
     (d.type.getForallBody.isAppOf ``List && (d.value.find? stage).isSome)))
-  return d.type.getForallArity
+  return arity
 
-private abbrev Lookup := Name → Option Nat
+private abbrev Lookup := Name → Nat → Bool
+
+private def direct (env : Environment) : Lookup := fun n arity =>
+  (classify env n (some arity)).isSome
 
 private def producer (lookup : Lookup) (e : Expr) : Bool :=
-  e.getAppFn.constName?.any fun n => lookup n == some e.getAppNumArgs
+  e.getAppFn.constName?.any fun n => lookup n e.getAppNumArgs
 
 private partial def strip (e : Expr) : Expr :=
   if e.isLambda then strip e.bindingBody! else e
@@ -352,10 +359,10 @@ private def planWith (lookup : Lookup) (d : DefinitionVal) : MetaM (Expr × Expr
     for x in xs.reverse do proof ← mkFunExt (← mkLambdaFVars #[x] proof)
     return (← mkLambdaFVars xs value,proof)
 
-def candidate (env : Environment) := candidateWith (classify env)
+def candidate (env : Environment) := candidateWith (direct env)
 
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
-  planWith (classify (← getEnv)) d
+  planWith (direct (← getEnv)) d
 
 def strategy : ObservationSynthesis.Strategy := ⟨"_recurrence",candidate,plan⟩
 
@@ -366,7 +373,7 @@ def indexedStrategy (env : Environment) (names : NameSet) : ObservationSynthesis
   for n in names do
     if let some k := classify env n then
       arities := arities.insert n k
-  let lookup := arities.find?
+  let lookup : Lookup := fun n arity => arities.find? n == some arity
   return ⟨"_recurrence",fun _ => candidateWith lookup,planWith lookup⟩
 
 elab "synthesize_recurrence " source:ident " as " target:ident : command =>

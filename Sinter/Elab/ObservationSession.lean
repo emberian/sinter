@@ -75,7 +75,10 @@ private def short (s : String) (size : Nat) : String :=
 private def planRow (t : ObservationAuto.Trial) : Json :=
   Json.mkObj <| [("source",toJson (short t.source.toString 96)),
     ("strategy",toJson (short t.strategy 256)),("score",toJson t.score)] ++
-    t.suppliedBy.toList.map (fun n => ("suppliedBy",toJson (short n.toString 96)))
+    t.suppliedBy.toList.map (fun n => ("suppliedBy",toJson (short n.toString 96))) ++
+    t.exposedBy.toList.map (fun n => ("exposedBy",toJson (short n.toString 96)))
+
+private def defaults : ObservationAuto.Limits := {attempts := defaultPlanAttempts}
 
 private def planStatus (r : ObservationAuto.Result) : String :=
   if r.link.isSome then "selected" else if r.truncated then "truncated"
@@ -84,6 +87,8 @@ private def planStatus (r : ObservationAuto.Result) : String :=
 
 private def flags (r : ObservationAuto.Result) (l : ObservationAuto.Limits) : List String :=
   ["--entry",r.entry.toString,"--attempts",toString l.attempts] ++
+    (if l.blockWidth == defaults.blockWidth then [] else [s!"--block-width={l.blockWidth}"]) ++
+    (if l.wakeups == defaults.wakeups then [] else [s!"--wakeups={l.wakeups}"]) ++
     l.skip.map (fun t => "--skip=" ++ t) ++
     l.prefer.toList.map (fun t => "--prefer=" ++ t) ++
     (if l.explore then ["--explore"] else [])
@@ -98,6 +103,9 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
   let direct := r.trials.filter fun t => t.candidate.any selected.contains
   let inside := direct.flatMap (·.components)
   let winners := direct ++ r.trials.filter (fun t => t.candidate.any inside.contains)
+  -- One composed cut already needs three rows (composition, original
+  -- strategy, residual helper). Detail shows every winner within the budget.
+  let visible := if detail then winners else winners.take 6
   let rejected := r.refused.map Prod.fst
   let other := r.trials.filter fun t =>
     t.candidate.isSome && !t.candidate.any selected.contains && !t.candidate.any inside.contains &&
@@ -123,10 +131,11 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
     ("selected",toJson r.selected),("truncated",toJson r.truncated),
     ("visited",toJson r.visited),("attempts",toJson r.trials.size),
     ("cuts",toJson r.cuts.size),("elapsedUs",toJson r.elapsedUs),
-    ("winners",.arr ((winners.take rows).map planRow)),
+    ("winners",.arr (visible.map planRow)),
     ("alternatives",.arr ((ranked.take rows).map planRow)),
     ("missing",.arr needs),("refused",.arr refused),("failed",.arr failed),
-    ("counts",Json.mkObj [("alternatives",toJson ranked.size),("missing",toJson pending.size),
+    ("counts",Json.mkObj [("winners",toJson winners.size),
+      ("alternatives",toJson ranked.size),("missing",toJson pending.size),
       ("refused",toJson r.refused.size),("failed",toJson errors.size)]),
     ("replayFlags",toJson replay)]
   if detail then
@@ -138,13 +147,18 @@ private def validTag (tag : String) : Bool :=
   !tag.isEmpty && tag.utf8ByteSize ≤ 256 &&
   tag.toList.all (fun c => c.toNat ≥ 32)
 
-private def limitsFor (j : Json) (attemptsDefault := defaultPlanAttempts)
-    (exploreDefault := false) : Except (String × String) ObservationAuto.Limits := do
+private def limitsFor (j : Json) (base := defaults) : Except (String × String) ObservationAuto.Limits := do
   let get := fun (key : String) (d : Json) => (j.getObjVal? key).toOption.getD d
-  let .ok attempts := (get "attempts" (toJson attemptsDefault)).getNat?
+  let .ok attempts := (get "attempts" (toJson base.attempts)).getNat?
     | throw ("attempts", "Expected a natural attempt budget")
   if attempts > maxPlanAttempts then throw ("attempts", s!"Maximum {maxPlanAttempts} attempts")
-  let .ok explore := (get "explore" (.bool exploreDefault)).getBool?
+  let .ok wakeups := (get "wakeups" (toJson base.wakeups)).getNat?
+    | throw ("wakeups", "Expected a natural wakeup budget")
+  if wakeups > 4096 then throw ("wakeups", "Expected 0..4096 wakeups")
+  let .ok blockWidth := (get "blockWidth" (toJson base.blockWidth)).getNat?
+    | throw ("blockWidth", "Expected a natural block width")
+  if blockWidth == 1 || blockWidth > 64 then throw ("blockWidth", "Expected 0 or 2..64")
+  let .ok explore := (get "explore" (.bool base.explore)).getBool?
     | throw ("explore", "Expected a boolean")
   let .ok skip := fromJson? (α := List String) (get "skip" (.arr #[]))
     | throw ("skip", "Expected an array of strategy tags")
@@ -154,7 +168,7 @@ private def limitsFor (j : Json) (attemptsDefault := defaultPlanAttempts)
     let .ok tag := x.getStr? | throw ("prefer", "Expected a strategy tag")
     if !validTag tag then throw ("prefer", "Invalid strategy tag")
     prefer := some tag
-  return {attempts,skip,explore,prefer}
+  return {attempts,skip,explore,prefer,wakeups,blockWidth}
 
 /-- The optimizer may extend its environment with temporary declarations.
     Discard the entire CoreM/MetaM state, including those declarations,
@@ -194,6 +208,9 @@ private structure Contribution where
   strategy : String := ""
   score : Option Nat := none
   suppliedBy : Option Name := none
+  /-- Two cuts can optimize the same helper independently. Removing one
+      such occurrence must not look like an effect requiring both skips. -/
+  exposedBy : Option Name := none
   facts : Array String := #[]
   deriving BEq, Inhabited
 
@@ -206,7 +223,7 @@ private def contributions (r : ObservationAuto.Result) : Array Contribution := I
       for part in (trial.map (·.components)).getD #[] do
         if let some t := r.trials.find? (·.candidate == some part) then
           out := out.push {source := t.source,kind := stage,strategy := t.strategy,
-                           score := t.score,suppliedBy := t.suppliedBy}
+                           score := t.score,suppliedBy := t.suppliedBy,exposedBy := t.exposedBy}
       let tag := (trial.map (·.strategy)).getD ""
       let loop := if tag == "block" || tag == "memo" then r.loop.toList.toArray else #[]
       out := out.push {
@@ -225,6 +242,7 @@ private def Contribution.json (c : Contribution) (detail : Bool) : Json := Id.ru
   let mut kv := [("source",toJson (short c.source.toString 128)),("kind",toJson c.kind)]
   if !c.strategy.isEmpty then kv := ("strategy",toJson (short c.strategy 256)) :: kv
   if let some n := c.suppliedBy then kv := ("suppliedBy",toJson (short n.toString 128)) :: kv
+  if let some n := c.exposedBy then kv := ("exposedBy",toJson (short n.toString 128)) :: kv
   if let some n := c.score then kv := ("score",toJson n) :: kv
   unless c.facts.isEmpty do
     let size := if detail then 3 else 1
@@ -242,11 +260,13 @@ private structure Experiment where
     measured. A budget cutoff could itself explain a changed choice. -/
 private def controls? (runs : Array Experiment) (r : Experiment) : Option (Nat × Nat) := do
   let [a,b] := r.limits.skip | none
-  guard (a != b && r.limits.prefer.isNone && r.limits.explore == runs[0]!.limits.explore)
-  guard (!r.result.truncated && !runs[0]!.result.truncated)
+  let base := runs[0]!.limits
+  let controlled := fun (x : Experiment) =>
+    x.limits.prefer.isNone && !x.result.truncated && x.limits.explore == base.explore &&
+    x.limits.wakeups == base.wakeups && x.limits.blockWidth == base.blockWidth
+  guard (a != b && controlled r && !runs[0]!.result.truncated)
   let single := fun (tag : String) => runs.findIdx? fun x =>
-    x.limits.skip == [tag] && x.limits.prefer.isNone &&
-    x.limits.explore == r.limits.explore && !x.result.truncated
+    x.limits.skip == [tag] && controlled x
   return (← single a, ← single b)
 
 private def comparison (runs : Array Experiment) (detail : Bool) : Json := Id.run do
@@ -271,7 +291,7 @@ private def comparison (runs : Array Experiment) (detail : Bool) : Json := Id.ru
     let mut lost := #[]
     let mut gained := #[]
     let mut joint := #[]
-    let controls := if table.size < all.size then none else controls? runs r
+    let controls := if partialHistory || table.size < all.size then none else controls? runs r
     for c in table, j in [:table.size] do
       let before := base.effects.contains c
       if before == r.effects.contains c then continue
@@ -315,9 +335,9 @@ private def intervene (env : Environment) (j id : Json) (name : Name) : IO Json 
   let mut limits := #[base]
   for v in variants do
     let .ok obj := v.getObj? | return failure id "variants" "Expected an intervention object"
-    unless obj.toList.all (fun p => ["skip","prefer","explore"].contains p.1) do
-      return failure id "variants" "Only skip, prefer and explore can vary"
-    match limitsFor v base.attempts base.explore with
+    unless obj.toList.all (fun p => ["skip","prefer","explore","wakeups","blockWidth"].contains p.1) do
+      return failure id "variants" "Only skip, prefer, explore, wakeups and blockWidth can vary"
+    match limitsFor v base with
     | .ok l => limits := limits.push l
     | .error (k,msg) => return failure id k msg
   let mut runs := #[]
@@ -331,8 +351,8 @@ private def intervene (env : Environment) (j id : Json) (name : Name) : IO Json 
 private def capabilities (env : Environment) : Json :=
   Json.mkObj [("operations",Json.mkObj [
     ("inspect","name, optional budget 0..4096 (default 128) and cache boolean"),
-    ("plan","name, optional attempts, skip, prefer, explore and detail"),
-    ("intervene","name, variants of skip/prefer/explore, optional attempts, explore and detail"),
+    ("plan","name, optional attempts, skip, prefer, explore, wakeups (0..4096), blockWidth (0 or 2..64) and detail"),
+    ("intervene","name, variants of skip/prefer/explore/wakeups/blockWidth, optional attempts, explore, wakeups, blockWidth and detail"),
     ("batch","items of inspect requests, changes relative to the first item"),
     ("rules","name of a head, optional offset and limit, offers then supplies"),
     ("rule","name of a registered theorem, includes declared type"),
@@ -352,8 +372,8 @@ private def leaf (env : Environment) (memo : IO.Ref Cache) (j : Json)
   if batchItem && op != "inspect" then return failure id "request" "Batch items must be inspect requests"
   let options ← match op with
     | "inspect" => pure ["name","budget","cache"]
-    | "plan" => pure ["name","attempts","skip","prefer","explore","detail"]
-    | "intervene" => pure ["name","variants","attempts","explore","detail"]
+    | "plan" => pure ["name","attempts","skip","prefer","explore","detail","wakeups","blockWidth"]
+    | "intervene" => pure ["name","variants","attempts","explore","detail","wakeups","blockWidth"]
     | "rules" => pure ["name","offset","limit"]
     | "rule" => pure ["name"]
     | "capabilities" => pure []
