@@ -117,3 +117,27 @@ private def rejects (body : AnfExp) := !(build ⟨[decl [0] body],0⟩).valid
 #guard rejects (.dropReuse 0 (.ret (.var 0)))
 
 end Sinter.Perceus.ObservationGraph.Test
+
+namespace Sinter.Perceus.ObservationGraph.Test
+
+-- A wide table exercises both mutable indices. Formals are allocated
+-- before bodies. Every row then introduces a fresh join parameter, a
+-- call result, and two incoming jumps. IDs must remain global while the
+-- ANF variable names are intentionally identical across declarations.
+private def batch (n : Nat) : Graph :=
+  let client := decl [0] (.jp 7 [1]
+    (.ifScalar (.var 1) (.jmp 7 [.var 1]) (.ret (.var 1)))
+    (.letVal 2 (.directCall 0 [.var 0]) (.jmp 7 [.var 2])))
+  build ⟨decl [0] (.ret (.var 0)) :: List.replicate n client,0⟩
+
+#guard
+  let n := 512
+  let g := batch n
+  g.valid && g.bindings.size == 1+3*n && g.joins.size == n &&
+    g.incoming[0]! == Array.range n &&
+    (List.range n).all fun i =>
+      roles g (i+1) == #[.call i 0] &&
+      roles g (n+1+2*i) == #[.branch,.jump (2*i) 0,.returned] &&
+      roles g (n+2+2*i) == #[.jump (2*i+1) 0] &&
+      g.joins[i]!.incoming == #[2*i,2*i+1]
+end Sinter.Perceus.ObservationGraph.Test

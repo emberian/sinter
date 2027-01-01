@@ -180,13 +180,25 @@ private def bindMany (s : Scope) (site : Nat) (l : FieldLayout) (vars : List Nat
     ids := ids.push id
   return ({s with values := vs},ids)
 
+/-- Consume the field array independently of its parent. Inlining the
+    bounds branch of Array.modify into a record update can retain the
+    owner until both branches rejoin, forcing a full copy on each use. -/
+@[noinline] private def addUse (bs : Array Binding) (id : Nat) (u : Use) :=
+  bs.modify id fun b => {b with uses := b.uses.push u}
+
+-- Check the arity before updating the incoming list. A later read of
+-- the previous join table would keep the entire buffer shared.
+@[noinline] private def addIncoming (js : Array Join) (target id arity : Nat) :
+    Bool × Array Join :=
+  let ok := js[target]?.any (·.params.size == arity)
+  (ok,js.modify target fun j => {j with incoming := j.incoming.push id})
+
 private def resolve (s : Scope) (site : Nat) (role : Role) (a : AnfAtom) (token : Bool) : Build Arg := do
   match a with
   | .scalar n => return .literal n
   | .var x =>
     let some id := (if token then s.tokens else s.values)[x]? | invalid; return .free x
-    modify fun g => {g with bindings := g.bindings.modify id fun b =>
-      {b with uses := b.uses.push ⟨site,s.region,role⟩}}
+    modify fun g => {g with bindings := addUse g.bindings id ⟨site,s.region,role⟩}
     return .value id
 
 private def use (s : Scope) (site : Nat) (role : Role) (a : AnfAtom) (token := false) : Build Arg := do
@@ -219,10 +231,12 @@ private def jump (s : Scope) (site label : Nat) (as : List AnfAtom) : Build Unit
   let mut args := #[]
   for a in as do
     args := args.push (← use s site (.jump id args.size) a)
-  modify fun g => {g with
-    jumps := g.jumps.push ⟨s.owner,site,s.region,target,args⟩
-    valid := g.valid && g.joins[target]?.any (·.params.size == args.size)
-    joins := g.joins.modify target fun j => {j with incoming := j.incoming.push id}}
+  modify fun g =>
+    let (ok, joins) := addIncoming g.joins target id args.size
+    {g with
+      jumps := g.jumps.push ⟨s.owner,site,s.region,target,args⟩
+      valid := g.valid && ok
+      joins}
 
 private def recordRhs (s : Scope) (site dst : Nat) (forward : Bool) (r : AnfRhs) : Build Unit := do
   let one := fun a => discard <| use s site .other a
