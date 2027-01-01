@@ -1593,6 +1593,106 @@ private def isToken (ty : KExpr) : Bool :=
   | .const n _ => n == .mkStr2 "IO" "RealWorld" || n.toString == "ST.Internal.Void"
   | _ => false
 
+/-- The closure protocol omits these binders in world mode. Every
+    other binder consumes one argument, even if its value erases. -/
+private def omitClosureArg (world : Bool) (dom : KExpr) : Bool :=
+  world && (isToken dom || isTypeOrMotiveFormer dom)
+
+private inductive ForwardSlot where
+  | pass (value : RepTy) -- present in both calling conventions
+  | discard   -- the closure still accepts the proof slot
+  | zero      -- a generic worker slot instantiated to a type or token
+
+/-- Compare the named worker's mask against the closure protocol after
+    instantiating the supplied arguments. A type or token omitted by
+    both sides contributes no slot. -/
+private def forwardingMask (env : CompileEnv) (world : Bool) :
+    List Bool → KExpr → Option (List ForwardSlot × RepTy)
+  | [], ty => some ([], storageRep env ty)
+  | erased :: rest, ty => do
+    let .forallE _ dom cod := typeHead env 12 ty | none
+    let (tail,out) ← forwardingMask env world rest cod
+    if omitClosureArg world dom then
+      return ((if erased then tail else .zero :: tail),out)
+    return ((if erased then .discard else .pass (storageRep env dom)) :: tail,out)
+
+/-- Compare the unfilled slots against the target's direct parameter
+    layout. Captures have already been coerced by storeArgs. -/
+private def needsForwarding (layout : FieldLayout) :
+    List (AnfVar × BorrowMode) → List ForwardSlot → Bool
+  | _, [] => false
+  | (x,_) :: xs, .pass rep :: rest =>
+      (rep.wide && !(layout.rep x).wide) || needsForwarding layout xs rest
+  | _, _ => true
+
+/-- Retain the ordinary PAP unless a closure position differs from its
+    worker's direct ABI. In particular a dependent recursor motive
+    can return a function of (value, proof, index) while its worker
+    takes just (value, index). Capture the already evaluated operands
+    exactly once. The target can be a recursive placeholder, so depend
+    only on its declared parameter and result layouts, never its body. -/
+private def closureAdapter? (entry : CompiledFnEntry) (remaining : List Bool)
+    (ty : KExpr) (captured : List AnfAtom) (k : AnfAtom → EraseM AnfExp) :
+    EraseM (Option AnfExp) := do
+  let st ← get
+  let some (mask,out) := forwardingMask st.env st.world remaining ty |
+    -- A worker without an exposed telescope (e.g. a synthesized
+    -- recursor) may already be in the ordinary physical calling convention.
+    if remaining.contains true then
+      throw (.invalidDirective entry.constName "cannot reconstruct partial application telescope")
+    else return none
+  let some target := st.outFuncs[entry.anfIdx]? | throw (.unknownConstant entry.constName)
+  let adaptOut := out.wide && !target.signature.result.wide
+  unless adaptOut || needsForwarding target.signature (target.params.drop captured.length) mask do
+    return none
+  let arity := captured.length + mask.countP (fun e => !(e matches .zero))
+  if arity > 255 then throw (.rawLayoutOverflow arity)
+  unless target.params.length == entry.compArity && target.signature.returns.isNone &&
+      captured.length + mask.countP (fun e => !(e matches .discard)) == entry.compArity do
+    throw (.invalidDirective entry.constName "inconsistent partial application layout")
+  -- Instantiating a generic slot to a type can eliminate the last
+  -- argument. A saturated PAP has no future caller to trigger execution.
+  if arity == captured.length then
+    let args := captured ++ List.replicate mask.length (.scalar 0)
+    return some (← bindRhs (.directCall entry.anfIdx args) fun r =>
+      coerce (if adaptOut then coerceRep .anyBoxed out else .identity) r k)
+  if st.outFuncs.size ≥ 65535 then throw (.invalidDirective entry.constName "PAP target index overflow")
+  let mut params := #[]
+  let mut forwarded := #[]
+  -- A formerly abstract field may now be raw. The closure accepts
+  -- its concrete representation, but forwards boxed values to a
+  -- polymorphic target and converts the result back at the boundary.
+  let mut layout : FieldLayout := {
+    result := if adaptOut then slotRep out else target.signature.result }
+  let mut stores : Array Slot := #[]
+  for pos in List.replicate captured.length (ForwardSlot.pass .anyBoxed) ++ mask do
+    match pos with
+    | .zero =>
+      forwarded := forwarded.push (AnfAtom.scalar 0)
+      stores := stores.push default
+    | .discard => params := params.push (← freshVar, BorrowMode.owned)
+    | .pass rep =>
+      let (x,mode) := target.params[forwarded.size]!
+      let v ← freshVar
+      let declared := target.signature.rep x
+      let adapt := rep.wide && !declared.wide
+      layout := layout.bind v (if adapt then slotRep rep else declared)
+      params := params.push (v,mode)
+      forwarded := forwarded.push (AnfAtom.var v)
+      stores := stores.push (if adapt then ⟨.anyBoxed,.sort .zero,rep⟩ else default)
+  let saved ← swapLayout layout
+  let body ← storeArgs stores.toList forwarded.toList fun args => do
+    if !adaptOut then return .tailCall entry.anfIdx args
+    bindRhs (.directCall entry.anfIdx args) fun r =>
+      coerce (coerceRep .anyBoxed out) r fun x => pure (.ret x)
+  let signature ← swapLayout saved
+  let sid ← freshSynthId
+  let adapter : AnfFunDecl := {
+    name := s!"_lam_{sid}", origin := ← reserveLift "closureABI"
+    params := params.toList, signature, nextFreshId := (← get).nextVar, body }
+  modify fun s => {s with outFuncs := s.outFuncs.push adapter}
+  return some (← bindRhs (.mkPap st.outFuncs.size arity captured) k)
+
 /-- Mirror the lambda case of lowerExprCps. World lowering omits type
     and token binders. Other erased binders still occupy a closure slot,
     but visiting their actuals can demand declarations pruned as proofs.
@@ -1602,7 +1702,7 @@ private def closureActuals (env : CompileEnv) (world : Bool) : KExpr → List KE
     match typeHead env 12 t with
     | .forallE _ dom cod =>
       let rest := closureActuals env world (substBVar0 0 a cod) args
-      if world && (isToken dom || isTypeOrMotiveFormer dom) then rest
+      if omitClosureArg world dom then rest
       else if isErasedParamType env dom then .sort .zero :: rest
       else a :: rest
     | _ => a :: args
@@ -4318,7 +4418,7 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
           atomToVar sAtom fun sVar =>
             bindProjection structNm sVar idx (coerce ((field.map Slot.load).getD .identity) · k)
     | .lam _ domTy bodyExpr =>
-      if (← get).world && (isToken domTy || isTypeOrMotiveFormer domTy) then
+      if omitClosureArg (← get).world domTy then
         return ← lowerExprCps fuel (.erased::locals) fvars bodyExpr k
       -- Lift computational (or erased-parameter) lambda into a top-level `AnfFunDecl` + `mkPap`!
       let sid ← freshSynthId
@@ -5336,6 +5436,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       let actuals := if (← get).allowPartial then eraseProofActuals env slots actuals else actuals
       return ← lowerExprListCps fuel' locals fvars actuals fun atoms =>
         storeArgs slots atoms fun actuals => do
+          if let remaining@(_ :: _) := entry.eraseMask.drop args.length then
+            if let some body ← closureAdapter? entry remaining result.ty actuals k then
+              return body
           if compArgs.length < entry.compArity then
             return ← bindRhs (.mkPap entry.anfIdx entry.compArity actuals) k
           if !extra.isEmpty then
