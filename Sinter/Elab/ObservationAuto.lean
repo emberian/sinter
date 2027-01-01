@@ -1,4 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Elab.ObservationLookup
+import Sinter.Elab.ObservationConcat
+import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationMappedRange
 import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationFactor
@@ -77,6 +80,9 @@ structure Trial where
   candidate : Option Name := none
   score : Option Nat := none
   suppliedBy : Option Name := none
+  /-- Cut whose removal exposes this otherwise unvisited definition. -/
+  exposedBy : Option Name := none
+  components : Array Name := #[]
   needs : Array String := #[]
   deriving ToJson, Inhabited
 
@@ -86,6 +92,7 @@ structure Result where
   link : Option Name := none
   axioms : Array Name := #[]
   visited : Nat := 0
+  inner : Nat := 0
   truncated : Bool := false
   trials : Array Trial := #[]
   cuts : Array (Name × Name × Name) := #[]
@@ -150,6 +157,11 @@ private def abduct (d : DefinitionVal) (inbox : Inbox)
     inbox.set (some o)
     throwError "missing premises {o.missing.toList}"
 
+/-- Context-independent local laws that can also fire in the remaining
+    call graph of an already checked replacement. -/
+private def residualStrategies :=
+  [ObservationLookup.strategy, ObservationConcat.strategy, ObservationRuns.strategy]
+
 private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     (limit : Limits) : Array (String × Action) := Id.run do
   let mut out := #[]
@@ -177,7 +189,7 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
-  for g in [ObservationMappedRange.strategy,ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
+  for g in residualStrategies ++ [ObservationMappedRange.strategy,ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
       ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy, ObservationConstructors.strategy, ObservationRegion.strategy] do
     if g.candidate env d then
       out := out.push (g.suffix,fun dst => do
@@ -236,7 +248,7 @@ private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVa
       let t ← attempt d target "block" fun goal => do
         let (src,p) ← ObservationBlock.plan d r.cuts goal limit.blockWidth
         let keep := r.cuts.filter (fun change => change.1 != src)
-        if keep.size ≥ limit.cuts then throwError "no remaining cuts"
+        if keep.size + r.inner ≥ limit.cuts then throwError "no remaining cuts"
         let cuts := keep.push (d.name,goal,goal.appendAfter "_link")
         ObservationRelink.relink r.entry dst cuts
         note.set s!"block width {limit.blockWidth}, period {p}"
@@ -310,7 +322,7 @@ private def propagate (env : Environment) (dst : Name) (limit : Limits)
     cursor := cursor + 1
     for n in (parents.find? offer.head).getD #[] do
       if n == offer.head || blocked.contains n || !visible parents r n then continue
-      if count ≥ limit.wakeups || r.trials.size ≥ limit.attempts || r.cuts.size ≥ limit.cuts then
+      if count ≥ limit.wakeups || r.trials.size ≥ limit.attempts || r.cuts.size + r.inner ≥ limit.cuts then
         return {r with truncated := true}
       let some (.defnInfo d) := env.find? n | continue
       let inbox ← IO.mkRef none
@@ -331,7 +343,127 @@ private def propagate (env : Environment) (dst : Name) (limit : Limits)
           todo := todo.push next
   return r
 
-private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
+private def site (env : Environment) (d : DefinitionVal) (dst : Name) (limit : Limits)
+    (inbox : Inbox) (exposedBy : Option Name) (r : Result) :
+    MetaM (Result × Option (Nat × Name)) := do
+  let mut r := r
+  let mut best : Option (Nat × Name) := none
+  let mut preferred := false
+  -- Retain the diagnostic even when caller propagation is disabled.
+  inbox.set none
+  for (tag,act) in routes env d inbox limit do
+    -- A surviving helper may already have been checked while composing
+    -- its caller. Reuse that exact local trial when opening the caller.
+    if exposedBy.isSome && r.trials.any (fun t => t.source == d.name &&
+        t.strategy == tag && t.exposedBy == exposedBy && t.candidate.isSome) then continue
+    if r.trials.size ≥ limit.attempts then
+      r := {r with truncated := true}
+      break
+    if !limit.explore && best.isSome &&
+        ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
+    let target := (dst ++ `cut).appendAfter (toString r.trials.size)
+    let trial ← attempt d target tag act
+    let trial ← if tag == "_abduced" then do
+        let pendingOffer ← inbox.get
+        pure {trial with needs := (pendingOffer.map (·.missing)).getD #[]}
+      else pure trial
+    r := {r with trials := r.trials.push {trial with exposedBy}}
+    if let some cost := trial.score then
+      if !preferred && best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
+      if limit.prefer == some tag then
+        preferred := true
+        best := some (cost,target)
+      -- A complete finite observation has no producer left. Avoid
+      -- rebuilding the same table through another law pack.
+      if !limit.explore && (preferred || tag.startsWith "factor") then break
+  return (r,best)
+
+/-- Resume the same search below the first cut after the primary plan is
+    settled. Spend only its leftover definition and trial budgets. Shared
+    dependencies need one path proving how to expose them, not every path.
+    Do not recursively restart propagation or the loop planner. -/
+private def uncover (env : Environment) (dst : Name) (limit : Limits) (seen : NameSet)
+    (frontier : Array (Name × Name)) (r : Result) : MetaM Result := do
+  let mut r := r
+  let mut todo := frontier
+  let mut seen := seen
+  let mut cursor := 0
+  let inbox ← IO.mkRef none
+  while cursor < todo.size do
+    let (n,owner) := todo[cursor]!
+    cursor := cursor+1
+    if seen.contains n then continue
+    seen := seen.insert n
+    unless project env n do continue
+    let some (.defnInfo d) := env.find? n | continue
+    if r.visited ≥ limit.definitions || r.trials.size ≥ limit.attempts then
+      return {r with truncated := true}
+    r := {r with visited := r.visited+1}
+    unless d.safety == .safe && d.levelParams.isEmpty do continue
+    if ((Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
+    let (next,_) ← site env d dst limit inbox (some owner) r
+    r := next
+    for dep in d.value.getUsedConstants do todo := todo.push (dep,owner)
+  return r
+
+/-- Continue inside a *replacement*, which can retain expensive calls.
+    Charge discovery and the enclosing proof to the same budgets. A
+    residual trial remains usable on its own if the outer cut is undone.
+    Refused composition keeps the already checked outer implementation. -/
+private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
+    (r : Result) : MetaM (Result × Name) := do
+  let remaining := limit.cuts - (r.cuts.size + r.inner + 1)
+  if remaining == 0 || limit.skip.contains "_compose" ||
+      r.trials.size + 2 > limit.attempts then return (r,target)
+  let env ← getEnv
+  let .defnInfo outer ← getConstInfo target | return (r,target)
+  let mut todo := outer.value.getUsedConstants
+  let mut seen : NameSet := ({} : NameSet).insert d.name
+  let mut r := r
+  let mut cursor := 0
+  let mut cuts := #[]
+  -- Bound unsuccessful scans too. Never traverse the entire import graph.
+  let stop := min limit.definitions (r.visited + 48)
+  while cursor < todo.size && r.visited < stop &&
+      r.trials.size + 2 ≤ limit.attempts && cuts.size < remaining do
+    let n := todo[cursor]!
+    cursor := cursor + 1
+    if seen.contains n then continue
+    seen := seen.insert n
+    unless project env n do continue
+    let some (.defnInfo body) := env.find? n | continue
+    r := {r with visited := r.visited+1}
+    unless body.safety == .safe && body.levelParams.isEmpty do continue
+    if ((Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
+    let mut replaced := false
+    for law in residualStrategies do
+      if r.trials.size + 2 > limit.attempts then break
+      if limit.skip.contains law.suffix || !law.candidate env body then continue
+      let sub := (dst ++ `cut).appendAfter (toString r.trials.size)
+      let t ← attempt body sub law.suffix fun x => do
+        let (v,h) ← law.plan body
+        publish body x v h
+      r := {r with trials := r.trials.push {t with exposedBy := some d.name}}
+      if t.candidate.isSome then
+        cuts := cuts.push (n,sub,sub.appendAfter "_link")
+        replaced := true
+        break
+    unless replaced do todo := todo ++ body.value.getUsedConstants
+  if cuts.isEmpty then return (r,target)
+  let name := target.appendAfter "_refined"
+  let child := name ++ `body
+  let t ← attempt d name "_compose" fun x => do
+    ObservationRelink.relink target child cuts
+    let proof ← mkEqTrans (mkConst (target.appendAfter "_link")) (mkConst (child.appendAfter "_link"))
+    publish d x (mkConst child) proof
+  let trial := {t with components := #[target] ++ cuts.map (·.2.1)}
+  r := {r with trials := r.trials.push trial}
+  if t.candidate.isNone then return (r,target)
+  return ({r with inner := r.inner + cuts.size},name)
+
+
+private def visit (root dst : Name) (limit : Limits) (deeper : Bool) : MetaM Result := do
+  let mut frontier := #[]
   let env ← getEnv
   let mut r : Result := {entry := root, selected := root}
   let mut todo := #[root]
@@ -344,7 +476,7 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
   let mut seeds := #[]
   let inbox ← IO.mkRef none
   while cursor < todo.size && r.visited < limit.definitions && r.trials.size < limit.attempts &&
-      r.cuts.size < limit.cuts do
+      r.cuts.size + r.inner < limit.cuts do
     let n := todo[cursor]!
     cursor := cursor+1
     if seen.contains n then continue
@@ -357,33 +489,13 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     if d.type.getForallArity == 2 && d.type.getForallBody.isConstOf ``Nat &&
         (d.value.find? (·.isConstOf ``Nat.brecOn)).isSome then
       pending := pending.push d
-    let mut best : Option (Nat × Name) := none
-    let mut preferred := false
-    -- Retain the diagnostic even when caller propagation is disabled.
-    inbox.set none
-    for (tag,act) in routes env d inbox limit do
-      if r.trials.size ≥ limit.attempts then
-        r := {r with truncated := true}
-        break
-      if !limit.explore && best.isSome &&
-          ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
-      let target := (dst ++ `cut).appendAfter (toString r.trials.size)
-      let trial ← attempt d target tag act
-      let trial ← if tag == "_abduced" then do
-          let pendingOffer ← inbox.get
-          pure {trial with needs := (pendingOffer.map (·.missing)).getD #[]}
-        else pure trial
-      r := {r with trials := r.trials.push trial}
-      if let some cost := trial.score then
-        if !preferred && best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
-        if limit.prefer == some tag then
-          preferred := true
-          best := some (cost,target)
-        -- A complete finite observation has no producer left. Avoid
-        -- rebuilding the same table through another law pack.
-        if !limit.explore && (preferred || tag.startsWith "factor") then break
+    let (next,best) ← site env d dst limit inbox none r
+    r := next
     if let some (_,target) := best then
-      r := {r with cuts := r.cuts.push (n,target,target.appendAfter "_link")}
+      if deeper then
+        for dep in d.value.getUsedConstants do frontier := frontier.push (dep,n)
+      let (more,final) ← refineCut d target dst limit r
+      r := {more with cuts := more.cuts.push (n,final,final.appendAfter "_link")}
     else
       let deps := d.value.getUsedConstants
       todo := todo ++ deps
@@ -399,16 +511,17 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     let (kept,refused) ← ObservationRelink.relinkSupported root dst r.cuts
     r := {r with cuts := kept, refused}
     if kept.isEmpty then return r
+  if !frontier.isEmpty then r ← uncover env dst limit seen frontier r
   let link := dst.appendAfter "_link"
   return {r with selected := dst, link := some link, axioms := ← collectAxioms link}
 
 /-- All speculative state is scoped to the command. If the final
     congruence cannot be checked, leave no usable partial candidate. -/
-def optimize (root dst : Name) (limit : Limits := {}) : MetaM Result := do
+def optimize (root dst : Name) (limit : Limits := {}) (deeper : Bool := false) : MetaM Result := do
   let start ← IO.monoNanosNow
   let saved ← saveState
   try
-    let r ← withOptions (fun opts => Elab.async.set opts false) do visit root dst limit
+    let r ← withOptions (fun opts => Elab.async.set opts false) do visit root dst limit deeper
     return {r with elapsedUs := ((← IO.monoNanosNow)-start)/1000}
   catch ex =>
     saved.restore
@@ -452,47 +565,168 @@ private def modules (env : Environment) (app selected : Name) : CoreM (Array Str
     if wanted.contains name then files := files.push (← findOLean name).toString
   return files
 
-/-- Vary one selected cut at a time, preserving its siblings. Reuse local
-    proofs from this traversal but require a new whole-entry theorem. -/
-private def variants (app : Name) (r : Result) (budget : Nat) : MetaM (Array Json) := do
-  if budget == 0 || r.link.isNone then return #[]
-  let mut out := #[]
-  let baseline := if r.beforeLoop.isEmpty then r.cuts else r.beforeLoop
+/-- An edit is relative to the final selected cut, even when a block
+    subsumes a local winner. A revert leaves the original source intact.
+    Scores are the local trial's syntactic costs, never summed as an
+    estimate of the complete entry's performance. -/
+structure Edit where
+  source : Name
+  strategy : String
+  candidate : Option Name := none
+  score : Option Nat := none
+  deriving ToJson, Inhabited, BEq
+
+private abbrev Moves := Array (Array Edit)
+
+private def undo (n : Name) : Edit := {source := n, strategy := "revert"}
+
+/-- Head of each distinct source first. A replacement hidden behind
+    another cut travels with the edit needed to expose it. -/
+private def moves (r : Result) (bound : Nat) : Moves × Moves := Id.run do
+  let active := r.cuts.map Prod.fst
+  let blocked := r.beforeLoop.map Prod.fst
+  let block := active.find? (!blocked.contains ·)
+  let mut seen : NameSet := {}
+  let mut heads : Moves := #[]
+  let mut others : Moves := #[]
   for t in r.trials do
-    if out.size ≥ budget then break
     let some alt := t.candidate | continue
-    let some i := baseline.findIdx? (·.1 == t.source) | continue
     if r.cuts.any (·.2.1 == alt) then continue
-    let cuts := baseline.set! i (t.source,alt,alt.appendAfter "_link")
+    let mut move : Array Edit := #[{source := t.source, strategy := t.strategy,
+                                     candidate := some alt, score := t.score}]
+    let owner := t.exposedBy.getD t.source
+    if t.exposedBy.isSome && active.contains owner then
+      move := move.push (undo owner)
+    else if blocked.contains owner && !active.contains owner then
+      if let some loop := block then move := move.push (undo loop)
+    if seen.contains t.source then
+      if others.size < bound then others := others.push move
+    else
+      seen := seen.insert t.source
+      heads := heads.push move
+      if heads.size == bound then break
+  return (heads,others)
+
+private def combine (xs ys : Array Edit) : Option (Array Edit) := do
+  let mut out := xs
+  for e in ys do
+    if let some old := out.find? (·.source == e.source) then
+      guard (old == e)
+    else
+      out := out.push e
+  return out
+
+private def offer (r : Result) (bound maxCuts : Nat) (out : Moves) (edits : Array Edit) : Moves :=
+  Id.run do
+    if out.size ≥ bound || edits.isEmpty then return out
+    let kept := r.cuts.filter fun c => !edits.any (·.source == c.1)
+    let count := kept.size + (edits.filter (·.candidate.isSome)).size
+    -- The unmodified program is already timed as a separate control.
+    if count == 0 || count > maxCuts then return out
+    if out.any (fun xs => xs.size == edits.size && xs.all edits.contains) then return out
+    return out.push edits
+
+/-- Bounded proposals, still requiring strict relinking. Interleave
+    individual competitors, growing joint substitutions and omissions,
+    neighboring choices of different ranks, and mixed substitutions with
+    omissions. No product enumeration. For budget b we retain at most 2b
+    local competitors and b omissions and try at most 4b proposals before
+    checking ≤ b links. -/
+def proposals (r : Result) (budget : Nat) (maxCuts : Nat := 16) : Array (Array Edit) := Id.run do
+  let b := min budget 8
+  if b == 0 || r.link.isNone then return #[]
+  let (heads,others) := moves r b
+  let singles := heads ++ others
+  let drops := (r.cuts.take b).map fun c => #[undo c.1]
+  let joint := if heads.size ≥ 2 then heads else drops
+  let mut growing := joint[0]?.getD #[]
+  let mut out := #[]
+  for i in [:b] do
+    if out.size ≥ b then break
+    if let some move := singles[i]? then out := offer r b maxCuts out move
+    if let some step := joint[i+1]? then
+      if let some next := combine growing step then
+        growing := next
+        out := offer r b maxCuts out next
+    else if let some pair := (do combine (← singles[i]?) (← singles[i+1]?)) then
+      out := offer r b maxCuts out pair
+    if let some drop := drops[i]? then out := offer r b maxCuts out drop
+    if i > 0 && !singles.isEmpty && !drops.isEmpty then
+      if let some mixed := combine singles[(i-1)%singles.size]! drops[i%drops.size]! then
+        out := offer r b maxCuts out mixed
+  return out
+
+/-- Rebuild from the original graph in the environment of this result.
+    Dropping unsupported changes would test a different proposal. -/
+def relinkEdits (r : Result) (dst : Name) (edits : Array Edit) : MetaM Unit := do
+  let mut cuts := r.cuts
+  let mut seen : NameSet := {}
+  if edits.isEmpty then throwError "no edits to relink"
+  for e in edits do
+    if seen.contains e.source then throwError "conflicting edits at {e.source}"
+    seen := seen.insert e.source
+    let kept := cuts.filter (·.1 != e.source)
+    if let some alt := e.candidate then
+      unless r.trials.any (fun t => t.source == e.source && t.strategy == e.strategy &&
+          t.candidate == some alt && t.reason.isNone) do
+        throwError "no such local trial for {e.source}"
+      cuts := kept.push (e.source,alt,alt.appendAfter "_link")
+    else
+      unless e.strategy == "revert" && kept.size < cuts.size do
+        throwError "nothing to revert at {e.source}"
+      cuts := kept
+  ObservationRelink.relink r.entry dst cuts
+
+structure Variant where
+  edits : Array Edit
+  linked : Except String (Name × Array String)
+
+instance : ToJson Variant where
+  toJson v :=
+    let t := v.edits[0]!
+    let fields := [("source",toJson t.source),("strategy",toJson t.strategy),
+                   ("score",toJson t.score),("edits",toJson v.edits)]
+    match v.linked with
+    | .ok (dst,files) => Json.mkObj <| fields ++ [("entry",toJson dst),("inputs",toJson files),
+        ("link",toJson (dst.appendAfter "_link"))]
+    | .error msg => Json.mkObj <| fields ++ [("refused",toJson msg)]
+
+structure Manifest where
+  plan : Result
+  inputs : Array String
+  originalInputs : Array String
+  alternatives : Array Variant
+  deriving ToJson
+
+private def variants (app : Name) (r : Result) (budget maxCuts : Nat) : MetaM (Array Variant) := do
+  let mut out := #[]
+  for edits in proposals r budget maxCuts do
     let dst := r.selected.appendAfter s!"_alt{out.size}"
-    let fields := [("source",toJson t.source),("strategy",toJson t.strategy),("score",toJson t.score)]
     let saved ← saveState
     try
-      ObservationRelink.relink r.entry dst cuts
+      relinkEdits r dst edits
       let files ← modules (← getEnv) app dst
-      out := out.push (Json.mkObj <| fields ++ [("entry",toJson dst),("inputs",toJson files),
-        ("link",toJson (dst.appendAfter "_link"))])
+      out := out.push ⟨edits,.ok (dst,files)⟩
     catch ex =>
       saved.restore
       if let .internal .. := ex then throw ex
       if ex.isRuntime then throw ex
-      out := out.push (Json.mkObj <| fields ++
-        [("refused",toJson ((← ex.toMessageData.toString).take 240).toString)])
+      out := out.push ⟨edits,.error ((← ex.toMessageData.toString).take 240).toString⟩
   return out
 
-/-- Used by tools/sinter_optimize.py. The manifest is emitted only
+/-- Used by tools/SinterOptimize.lean. The manifest is emitted only
     after the proposed link passes the kernel. -/
-def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {})
-    (alternatives : Nat := 0) : MetaM Unit := do
+def manifest (app root dst : Name) (limit : Limits := {})
+    (alternatives : Nat := 0) : MetaM Manifest := do
   let env ← getEnv
   unless (env.getModuleIdx? app).isSome do throwError "missing application module {app}"
   unless env.contains root do throwError "unknown entry {root}"
-  let r ← optimize root dst limit
-  let choices ← variants app r (min alternatives 8)
-  let data := Json.mkObj [
-    ("alternatives",toJson choices),
-    ("plan",toJson r), ("inputs",toJson (← modules (← getEnv) app r.selected)),
-    ("originalInputs",toJson (← modules env app root))]
-  IO.FS.writeFile report data.compress
+  let r ← optimize root dst limit (alternatives > 0 && limit.explore)
+  let choices ← variants app r alternatives limit.cuts
+  return ⟨r,← modules (← getEnv) app r.selected,← modules env app root,choices⟩
+
+def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {})
+    (alternatives : Nat := 0) : MetaM Unit := do
+  IO.FS.writeFile report (toJson (← manifest app root dst limit alternatives)).compress
 
 end Sinter.Elab.ObservationAuto

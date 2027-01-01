@@ -46,7 +46,10 @@ private def stage (f r b : Expr) (m w p : Nat) (law : Expr)
 
 private def table (f r b : Expr) (m w p : Nat) (law : Expr) : MetaM (Expr × Expr) := do
   let mut k := w
-  while k > 8 && k % 2 == 0 do k := k / 2
+  -- When a residual call still performs a fold, tabulate one step
+  -- first. Repeated doubling only reduces the previous small table.
+  let base := if (f.find? fun t => t.isConstOf ``List.foldl || t.isConstOf ``Array.foldl).isSome then 1 else 8
+  while k > base && k % 2 == 0 do k := k / 2
   let mut prev ← stage f r b m k p law none
   while k < w do
     k := 2*k
