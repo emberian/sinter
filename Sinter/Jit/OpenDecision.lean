@@ -75,33 +75,37 @@ private def disjoint (env : KEnv) : NbeVal → NbeVal → Bool
     c != d && (dataHead? env c us xs).any fun f => dataHead? env d vs ys == some f
   | _, _ => false
 
--- Keep only the last successful argument conversion on this spine.
+private structure Prior (env : KEnv) extends OpenNbe.Solved env where
+  memo : Option (OpenNbe.NatPrefix.Memo env)
+
+-- Reuse exact pairs first. If another argument asks a different question
+-- of the same named prefix, keep one preparation local to this spine.
 private structure Compared (env : KEnv) (lhs rhs : KExpr) where
   down : CicDefEq env lhs rhs
-  last : Option (OpenNbe.Solved env)
+  last : Option (Prior env)
 
 -- Compare suspended arguments only after establishing congruence of their
 -- heads. Carry a solved pair outward only when another argument can use it.
-private def congruent? {env : KEnv} (ev : OpenNbe.Eval env) (depth : Nat) (lhs rhs : KExpr)
+private def congruent? {env : KEnv} (fuel : Nat) (depth : Nat) (lhs rhs : KExpr)
     (share : Bool := false) : Option (Compared env lhs rhs) :=
   if h : lhs = rhs then some ⟨h ▸ .refl, none⟩ else
   match depth, lhs, rhs with
   | k+1, .proj s i x, .proj t j y => do
     if hs : s = t then
       if hi : i = j then
-        let inner ← congruent? ev k x y share
+        let inner ← congruent? (env := env) fuel k x y share
         return ⟨by subst t; subst j; exact (Frame.proj s i).congr inner.down, inner.last⟩
     none
   | k+1, .app f x, .app g y => do
-    let hf ← congruent? ev k f g true
+    let hf ← congruent? (env := env) fuel k f g true
     if h : x = y then return ⟨by subst y; exact (Frame.app x).congr hf.down, hf.last⟩
     if let some arg := hf.last.bind (·.replay? x y) then
       return ⟨.app hf.down arg.down, hf.last⟩
-    let a := ev x
-    let b := ev y
-    let h ← congruent? ev k (reifyNbe a.val) (reifyNbe b.val) false
+    let (a,m) := OpenNbe.evalWithMemo env fuel share (hf.last.bind (·.memo)) x
+    let (b,m) := OpenNbe.evalWithMemo env fuel share m y
+    let h ← congruent? (env := env) fuel k (reifyNbe a.val) (reifyNbe b.val) false
     let arg : CicDefEq env x y := .trans a.sound (.trans h.down (.symm b.sound))
-    return ⟨.app hf.down arg, if share then some ⟨x, y, arg⟩ else none⟩
+    return ⟨.app hf.down arg, if share then some ⟨⟨x, y, arg⟩,m⟩ else none⟩
   | _, _, _ => none
 
 /-- An equal answer requires a derivation between the readbacks. Distinct
@@ -109,7 +113,7 @@ neutrals, closures and suspended work are undecided. -/
 def compareValues (env : KEnv) (fuel : Nat) (lhs rhs : KExpr) : Option Bool :=
   let a := openNbe env fuel lhs
   let b := openNbe env fuel rhs
-  if (congruent? (OpenNbe.eval env fuel) (min fuel 1024) (reifyNbe a) (reifyNbe b)).isSome then some true
+  if (congruent? (env := env) fuel (min fuel 1024) (reifyNbe a) (reifyNbe b)).isSome then some true
   else if disjoint env a b then some false
   else none
 

@@ -112,47 +112,69 @@ def Family.constant (p : Family env I src) (v : KExpr)
 
 namespace NatPrefix
 
-private theorem staged (lo : Nat) (xs : List Nat) (tail : Neutral) :
-    run lo tail xs = if xs.all (Nat.ble lo) then
-      .inr (.push tail (.all .zero ty (predicate lo))) else .inl (.scalar false) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-    cases h : Nat.ble lo x <;> simp [run, h, ih]
-
-/-- Inspect a fixed prefix once. No applied query scans that prefix,
-    even when successive calls supply different tails. -/
-def prepare (env : KEnv) (lo : Nat) (xs : List Nat) :
+private def familyOfTest (env : KEnv) (lo : Nat) (xs : List Nat) (ok : Bool)
+    (checked : ok = xs.all (Nat.ble lo)) :
     Family env KExpr (fun e => source xs lo (.head (.blocked e))) :=
-  if h : xs.all (Nat.ble lo) then
+  if h : ok then
     ⟨fun e => all .zero ty e (predicate lo), fun e => by
-      have ok := run_sound env lo (.head (.blocked e)) xs
-      rw [staged,ite_eq_left h] at ok
-      exact ok⟩
+      have proof := run_sound env lo (.head (.blocked e)) xs
+      rw [staged, ← checked, ite_eq_left h] at proof
+      exact proof⟩
   else
     ⟨fun _ => bool false, fun e => by
-      have ok := run_sound env lo (.head (.blocked e)) xs
-      rw [staged,ite_eq_right h] at ok
-      exact ok⟩
+      have proof := run_sound env lo (.head (.blocked e)) xs
+      rw [staged, ← checked, ite_eq_right h] at proof
+      exact proof⟩
 
-/-- Compute the dependency at the same static prefix test as prepare.
-    A rejecting prefix determines the answer for every future suffix.
-    A passing prefix retains exactly the suffix key. -/
-def schedule (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat) :
-    Family.Support (prepare env lo xs) :=
-  if h : xs.all (Nat.ble lo) then
+private def supportOfTest (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat)
+    (ok : Bool) (checked : ok = xs.all (Nat.ble lo)) :
+    Family.Support (familyOfTest env lo xs ok checked) :=
+  if h : ok then
     { keys := [suffix]
       project := fun e => [e]
       read := fun vs => all .zero ty (vs.headD default) (predicate lo)
-      enough := fun _ => by rw [prepare, dite_eq_left h]; rfl }
+      enough := fun _ => by rw [familyOfTest, dite_eq_left h]; rfl }
   else
-    (prepare env lo xs).constant (bool false) (fun _ => by rw [prepare, dite_eq_right h])
+    (familyOfTest env lo xs ok checked).constant (bool false)
+      (fun _ => by rw [familyOfTest, dite_eq_right h])
+
+/-- With just one known threshold, stop at the first failure. -/
+def prepare (env : KEnv) (lo : Nat) (xs : List Nat) :
+    Family env KExpr (fun e => source xs lo (.head (.blocked e))) :=
+  familyOfTest env lo xs (xs.all (Nat.ble lo)) rfl
+
+def schedule (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat) :
+    Family.Support (prepare env lo xs) :=
+  supportOfTest env lo xs suffix (xs.all (Nat.ble lo)) rfl
 
 theorem schedule_keys (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat) :
     (schedule env lo xs suffix).keys =
       if xs.all (Nat.ble lo) then [suffix] else [] := by
-  unfold schedule
+  unfold schedule supportOfTest
   split <;> rfl
+
+namespace Prepared
+variable {xs : List Nat}
+
+/-- Choose a threshold after preparation. The tail remains open. -/
+def family (p : Prepared xs) (env : KEnv) (lo : Nat) :
+    Family env KExpr (fun e => source xs lo (.head (.blocked e))) :=
+  familyOfTest env lo xs (p.passes lo) (p.passes_eq lo)
+
+/-- Zero still retains the tail when the prefix passes. A proof by list
+induction that every natural is nonnegative would not convert a neutral. -/
+def schedule (p : Prepared xs) (env : KEnv) (lo suffix : Nat) :
+    Family.Support (p.family env lo) :=
+  supportOfTest env lo xs suffix (p.passes lo) (p.passes_eq lo)
+
+theorem schedule_keys (p : Prepared xs) (env : KEnv) (lo suffix : Nat) :
+    (p.schedule env lo suffix).keys =
+      if xs.all (Nat.ble lo) then [suffix] else [] := by
+  unfold schedule supportOfTest
+  rw [← p.passes_eq]
+  split <;> rfl
+
+end Prepared
 
 end NatPrefix
 end Sinter.Jit.OpenNbe

@@ -377,6 +377,89 @@ theorem run_all (lo : Nat) (tail : Neutral) (xs : List Nat) :
     | false => exact .inr ⟨by simp [run, h], fun ys => by simp [h]⟩
     | true => simpa only [run, h, ite_true, List.cons_append, List.all_cons, Bool.true_and] using ih
 
+/-- A threshold has not been chosen yet. The empty list has no finite
+minimum, so its prefix passes every threshold. The input index and the
+certificate erase, leaving only an optional natural. -/
+structure Prepared (xs : List Nat) where
+  bound : Option Nat
+  exactBound : bound = xs.min?
+
+def prepareMany (xs : List Nat) : Prepared xs := ⟨xs.min?, rfl⟩
+
+private def finish (ok : Bool) (lo : Nat) (tail : Neutral) : NbeVal :=
+  if ok then .inr (.push tail (.all .zero ty (predicate lo))) else .inl (.scalar false)
+
+theorem staged (lo : Nat) (xs : List Nat) (tail : Neutral) :
+    run lo tail xs = if xs.all (Nat.ble lo) then
+      .inr (.push tail (.all .zero ty (predicate lo))) else .inl (.scalar false) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    cases h : Nat.ble lo x <;> simp [run, h, ih]
+
+namespace Prepared
+
+variable {xs ys : List Nat}
+
+def passes (p : Prepared xs) (lo : Nat) : Bool := p.bound.all (Nat.ble lo)
+
+theorem passes_eq (p : Prepared xs) (lo : Nat) :
+    p.passes lo = xs.all (Nat.ble lo) := by
+  unfold passes
+  rw [p.exactBound]
+  cases h : xs.min? with
+  | none => simp [List.min?_eq_none_iff.mp h]
+  | some m =>
+    apply Bool.eq_iff_iff.mpr
+    simp only [Option.all, Nat.ble_eq, List.all_eq_true]
+    exact List.le_min?_iff h
+
+/-- Standard Lean lists, independent of the evaluator or its conversion
+judgment. No future tail can affect a rejecting prefix. -/
+theorem answers (p : Prepared xs) (lo : Nat) (tail : List Nat) :
+    (xs ++ tail).all (Nat.ble lo) = (p.passes lo && tail.all (Nat.ble lo)) := by
+  rw [List.all_append, p.passes_eq]
+
+/-- Equal summaries are necessary and sufficient for all future tests.
+Even the empty tail distinguishes different bounds. -/
+theorem complete (p : Prepared xs) (q : Prepared ys) :
+    p.bound = q.bound ↔ ∀ lo tail, (xs ++ tail).all (Nat.ble lo) =
+      (ys ++ tail).all (Nat.ble lo) := by
+  constructor
+  · intro eq lo tail
+    rw [p.answers, q.answers, passes, passes, eq]
+  · intro h
+    have same (lo : Nat) : p.bound.all (Nat.ble lo) = q.bound.all (Nat.ble lo) := by
+      simpa only [p.answers, q.answers, passes, List.all_nil, Bool.and_true] using h lo []
+    cases hp : p.bound <;> cases hq : q.bound
+    · rfl
+    · rename_i b
+      have le := same (b+1)
+      simp [hp, hq, Option.all, Nat.ble_eq, Nat.not_succ_le_self] at le
+    · rename_i a
+      have le := same (a+1)
+      simp [hp, hq, Option.all, Nat.ble_eq, Nat.not_succ_le_self] at le
+    · rename_i a b
+      have ab := same a
+      have ba := same b
+      simp [hp, hq, Option.all, Nat.ble_self_eq_true, Nat.ble_eq] at ab ba
+      exact congrArg some (Nat.le_antisymm ab ba)
+
+def result (p : Prepared xs) (lo : Nat) (tail : Neutral) : NbeVal :=
+  finish (p.passes lo) lo tail
+
+theorem result_eq (p : Prepared xs) (lo : Nat) (tail : Neutral) :
+    p.result lo tail = run lo tail xs := by
+  rw [result, p.passes_eq, staged]
+  rfl
+
+theorem sound (p : Prepared xs) (env : KEnv) (lo : Nat) (tail : Neutral) :
+    CicDefEq env (source xs lo tail) (reifyNbe (p.result lo tail)) := by
+  rw [p.result_eq]
+  exact run_sound env lo tail xs
+
+end Prepared
+
 /-- Pair the reusable predicate loop input with its source expression. -/
 structure Plan (e : KExpr) where
   data : List Nat
@@ -454,23 +537,47 @@ private def decode? (ev : Eval env) (xs : KExpr) : Option (Values env xs) := do
     let p ← values? ev (reifyNbe r.val)
     return ⟨p.data, .trans r.sound p.sound⟩
 
-private def staged? (ev : Eval env) (fuel : Nat) (list : KExpr) (lo : Nat) :
-    Option (Result env (all .zero ty list (predicate lo))) := do
+/-- One named prefix in this comparison. Retain the quoted expression and
+the minimum only. The decoded list is existential in the erased proof. -/
+structure Memo (env : KEnv) where
+  key : KExpr
+  bound : Option Nat
+  checked : ∃ ns, CicDefEq env key (quoteList ns) ∧ bound = ns.min?
+
+private def Memo.answer (m : Memo env) (lo : Nat) (tail : Neutral) :
+    Result env (all .zero ty (append .zero ty m.key tail.read) (predicate lo)) :=
+  ⟨finish (m.bound.all (Nat.ble lo)) lo tail, by
+    obtain ⟨ns, h, eq⟩ := m.checked
+    exact .trans (.binary (.binary h .refl) .refl) ((Prepared.mk m.bound eq).sound env lo tail)⟩
+
+private def staged? (ev : Eval env) (fuel : Nat) (list : KExpr) (lo : Nat)
+    (retain : Bool) (memo : Option (Memo env)) :
+    Option (Result env (all .zero ty list (predicate lo)) × Option (Memo env)) := do
   let r := expose env fuel list
   match h : reifyNbe r.val with
   | .app (.app (.app (.const (.str (.str .anonymous "List") "append") [.zero])
       (.const (.str .anonymous "Nat") [])) xs) (.fvar n) =>
-    let p ← decode? ev xs
     have he : CicDefEq env list (append .zero ty xs (.fvar n)) := r.readback h
     let tail := Neutral.head (.fvar n)
+    if let some m := memo then
+      if same : xs = m.key then
+        return (.via (.binary (he.trans (.binary (same ▸ .refl) .refl)) .refl)
+          (m.answer lo tail), memo)
+    let p ← decode? ev xs
+    -- Only name lookups can avoid a structural walk over the prefix.
+    if retain && (xs matches .const ..) then
+      let a := prepareMany p.data
+      let m : Memo env := ⟨xs,a.bound,p.data,p.sound,a.exactBound⟩
+      return (.via (.binary he .refl) (m.answer lo tail),some m)
     have hs : CicDefEq env list (append .zero ty (quoteList p.data) tail.read) :=
       .trans he (.binary p.sound .refl)
-    return ⟨run lo tail p.data, .trans (.binary hs .refl) (run_sound env lo tail p.data)⟩
+    return (⟨run lo tail p.data, .trans (.binary hs .refl) (run_sound env lo tail p.data)⟩,memo)
   | _ => none
 
 /-- Normalize the bound on both sides, including the residual predicate
 on a rigid suffix. No change to the predicate is inferred from its type. -/
-def elaborated? (env : KEnv) (fuel : Nat) : (e : KExpr) → Option (Result env e)
+private def withMemo? (env : KEnv) (fuel : Nat) (retain : Bool) (memo : Option (Memo env)) :
+    (e : KExpr) → Option (Result env e × Option (Memo env))
   | .app (.app (.app (.const (.str (.str .anonymous "List") "all") [.zero])
       (.const (.str .anonymous "Nat") [])) xs)
       (.app (.const (.str (.str .anonymous "Nat") "ble") []) bound) => do
@@ -481,26 +588,36 @@ def elaborated? (env : KEnv) (fuel : Nat) : (e : KExpr) → Option (Result env e
       have hb : CicDefEq env bound (nat lo) := r.readback h
       -- Preserve the demand when the compact prefix result is reopened.
       -- Treating the entire application as blocked loses its rigid head.
-      let q ← match hx : xs with
-        | .fvar n => some ⟨.inr (.push (.head (.fvar n)) (.all .zero ty (predicate lo))),
-            by rw [hx]; exact .refl⟩
-        | _ => staged? ev fuel xs lo
-      return .via (.binary .refl (.app .refl hb)) q
+      let (q,m) ← match hx : xs with
+        | .fvar n => some (⟨.inr (.push (.head (.fvar n)) (.all .zero ty (predicate lo))),
+            by rw [hx]; exact .refl⟩,memo)
+        | _ => staged? ev fuel xs lo retain memo
+      return (.via (.binary .refl (.app .refl hb)) q,m)
     | _ => none
   | _ => none
 
+def elaborated? (env : KEnv) (fuel : Nat) (e : KExpr) : Option (Result env e) :=
+  (withMemo? env fuel false none e).map Prod.fst
+
 end NatPrefix
+
+/-- The pair worker threads a single preparation along one spine. The
+one-shot evaluator retains nothing and uses the short-circuit loop. -/
+@[inline] def evalWithMemo (env : KEnv) (fuel : Nat) (retain : Bool)
+    (memo : Option (NatPrefix.Memo env)) (e : KExpr) :
+    Result env e × Option (NatPrefix.Memo env) :=
+  if fuel == 0 then (blocked env e, memo) else
+  match NatPrefix.specialize? env e with
+  | some r => (r,memo)
+  | none =>
+    match NatPrefix.withMemo? env fuel retain memo e with
+    | some r => r
+    | none => (evalCore env fuel e,memo)
 
 /-- Try staging once per query. Retrying a failed decode on every recursive
 tail would scan a prefix with one non-literal at its end quadratically. -/
 def eval (env : KEnv) (fuel : Nat) (e : KExpr) : Result env e :=
-  if fuel == 0 then blocked env e else
-  match NatPrefix.specialize? env e with
-  | some r => r
-  | none =>
-    match NatPrefix.elaborated? env fuel e with
-    | some r => r
-    | none => evalCore env fuel e
+  (evalWithMemo env fuel false none e).1
 
 end OpenNbe
 
