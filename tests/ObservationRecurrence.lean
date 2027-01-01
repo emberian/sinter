@@ -141,3 +141,32 @@ run_cmd do
       !(body.appFn!.appFn!.appArg!.find? (·.isConstOf ``List.foldl)).isSome do
     throwError "nested the shared fold under a callback"
 end SharingTest
+
+namespace DeferredTest
+open Lean Meta Elab Command Sinter.Elab
+-- A terminal reverse cannot be computed from the previous reverse by
+-- consing at the front. Its input is still available in the live state.
+def accumulate (xs : List Nat) :=
+  let state := xs.foldl (fun (s : List Nat × Nat × List Nat) x =>
+    if x > 0 then (x :: s.1, s.2.1 + 1, (x+1) :: s.2.2) else s) ([],0,[])
+  (state.1.reverse,state.2.1)
+
+def both (xs : List Nat) :=
+  let state := xs.foldl (fun (s : List Nat × Nat) x =>
+    if x > 0 then (x :: s.1, s.2 + 1) else s) ([],0)
+  (state.1.reverse,state.2)
+
+synthesize_recurrence accumulate as deferReverse
+example : accumulate = deferReverse := deferReverse_correct
+#guard deferReverse [0,4,1,9,0] == ([4,1,9],3)
+
+run_cmd liftTermElabM do
+  let .defnInfo d ← getConstInfo ``deferReverse | throwError "missing replacement"
+  let .letE _ _ loop result _ := d.value.bindingBody! | throwError "missing shared loop"
+  if (loop.find? (·.isConstOf ``List.reverse)).isSome ||
+      (result.find? (·.isConstOf ``List.reverse)).isNone then
+    throwError "reverse moved into the hot loop"
+  let .defnInfo pair ← getConstInfo ``both | throwError "missing test"
+  if (← observing? (ObservationRecurrence.plan pair)).isSome then
+    throwError "a permutation alone is not a smaller state"
+end DeferredTest

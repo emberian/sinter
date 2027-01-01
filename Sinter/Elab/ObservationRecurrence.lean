@@ -98,6 +98,36 @@ private def factor (s : Expr) (qs vs : Array Expr) (e : Expr) : MetaM Expr := do
   if uses s body then throwError "summary still needs original state in {body}"
   return body
 
+/-- A final observation need not occur in every transition. If a
+    retained projection supplies all its inputs, perform it once on exit.
+    Keep any coordinate independently demanded by another transition,
+    including counts that can be maintained without scanning the input. -/
+private def deferTerminal (s : Expr) (qs : Array Expr)
+    (edges : Array (Array Expr)) (initial : Nat) : MetaM (Array Expr × Nat) := do
+  let fields ← qs.filterM (path s)
+  let mut live := #[]
+  let mut terminal := 0
+  for i in [:qs.size] do
+    let q := qs[i]!
+    if i < initial && !fields.contains q then
+      let residual := q.replace fun e => if fields.contains e then some (.bvar 0) else none
+      if !(uses s residual) && !(edges.zipIdx.any fun (deps,j) => j != i && deps.contains q) then
+        trace[Sinter.observation] "reconstruct on exit · {q}"
+        continue
+    live := live.push q
+    if i < initial then terminal := terminal+1
+  return (live, terminal)
+
+/-- Recovering every field of a product in another order still carries
+    the complete state. This test is bounded by the coordinate budget. -/
+private def covers (qs : Array Expr) (s : Expr) : Nat → MetaM Bool
+  | 0 => pure false
+  | fuel+1 => do
+    if ← qs.anyM (fun q => isDefEq q s) then return true
+    unless (← inferType s).isAppOfArity ``Prod 2 do return false
+    unless ← covers qs (← mkAppM ``Prod.fst #[s]) fuel do return false
+    covers qs (← mkAppM ``Prod.snd #[s]) fuel
+
 /-- Discover new questions only on the frontier. No per-turn unfolding
     past an already represented question. Reject a request for the entire
     state rather than accidentally retaining the original computation. -/
@@ -105,6 +135,7 @@ private def close (ctx : Simp.Context) (s x update finish : Expr) :
     MetaM (Array Expr × Nat) := do
   let mut qs := (← demands s finish).toList.eraseDups.toArray
   let initial := qs.size
+  let mut edges := #[]
   if qs.isEmpty then throwError "no state observation"
   let mut i := 0
   while i < qs.size do
@@ -112,11 +143,13 @@ private def close (ctx : Simp.Context) (s x update finish : Expr) :
     let q := qs[i]!
     if q == s then throwError "a turn requires the entire source state"
     let r ← normalize ctx (q.replaceFVar s update)
-    for field in ← demands s r.expr do
+    let deps ← demands s r.expr
+    edges := edges.push deps
+    for field in deps do
       if uses x field then throwError "observation depends on a future input"
       unless qs.contains field do qs := qs.push field
     i := i+1
-  return (qs,initial)
+  deferTerminal s qs edges initial
 
 /-- Late physical choice. Keep algebraic rules available until after
     closing the state, then avoid a stack frame per remaining turn. -/
@@ -156,7 +189,8 @@ private def compile (ctx : Simp.Context) (body loop : Expr) : MetaM (Expr × Exp
       let update := (← unfoldDefinition? update).getD update.headBeta
       let (qs,initial) ← close ctx s x update answer.expr
       let summary ← pack qs
-      if ← isDefEq s summary then throwError "summary reconstructs the whole state"
+      if (← isDefEq s summary) || ((← qs.allM (path s)) && (← covers qs s 16)) then
+        throwError "summary reconstructs the whole state"
       let save ← mkLambdaFVars #[s] summary
       let turn ← normalize ctx (summary.replaceFVar s update)
       let start ← normalize ctx (summary.replaceFVar s seed)

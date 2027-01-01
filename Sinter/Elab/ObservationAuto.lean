@@ -4,6 +4,8 @@ import Sinter.Elab.ObservationFactor
 import Sinter.Elab.ObservationAbstract
 import Sinter.Elab.ObservationRelink
 import Sinter.Elab.ObservationGuard
+import Sinter.Elab.ObservationConstructors
+import Sinter.Elab.ObservationIterator
 import Sinter.Elab.ObservationSpine
 import Sinter.Elab.ObservationBounded
 import Sinter.Elab.ObservationBlock
@@ -133,8 +135,8 @@ private def routes (env : Environment) (d : DefinitionVal) : Array (String × Ac
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
-  for g in [ObservationGuard.strategy, ObservationBounded.strategy,
-      ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy] do
+  for g in [ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
+      ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy, ObservationConstructors.strategy] do
     if g.candidate env d then
       out := out.push (g.suffix,fun dst => do
         let (v,h) ← g.plan d
@@ -234,7 +236,7 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     let mut best : Option (Nat × Name) := none
     for (tag,act) in routes env d do
       if r.trials.size ≥ limit.attempts then break
-      if best.isSome && ["_roundTrip","_bytes","_bounded","_shape"].contains tag then continue
+      if best.isSome && ["_roundTrip","_bytes","_bounded","_shape","_constructors"].contains tag then continue
       let target := (dst ++ `cut).appendAfter (toString r.trials.size)
       let trial ← attempt d target tag act
       r := {r with trials := r.trials.push trial}
