@@ -55,24 +55,24 @@ private def keys (e : Expr) : MetaM (Array Key) := do
     can connect several groups. Taking their LCM removes unreachable
     tuples, e.g. x % 8 and x % 12 have just 24 joint cases. Splitting
     coprime periods separately keeps the existing nested decisions. -/
-private def periods (indices : Array Key) : MetaM (Array Key) := do
+def periods (indices : Array Key) (limit : Nat := 32) : MetaM (Array Key) := do
   let mut groups : Array Key := #[]
   for key in indices do
     let (linked,rest) := groups.partition fun g =>
       g.input == key.input && Nat.gcd g.width key.width > 1
     let width := linked.foldl (fun w g => Nat.lcm w g.width) key.width
-    if width > 32 then throwError "joint selector period exceeds 32 cases"
+    if width > limit then throwError "joint selector period {width} exceeds {limit} cases"
     let term := if width == key.width then key.term
       else mkApp2 (mkConst ``Nat.mod) key.input (mkNatLit width)
     groups := rest.push {key with term, width}
-  if groups.foldl (fun n g => n * g.width) 1 > 32 then
-    throwError "selector product exceeds 32 cases"
+  if groups.foldl (fun n g => n * g.width) 1 > limit then
+    throwError "selector product exceeds {limit} cases"
   return groups.qsort (·.width < ·.width)
 
 /-- Use divisibility to project the chosen period onto each original
     selector. The proof checks the proposed refinement for symbolic x
     independently of the algorithm that proposed it. -/
-private def projectTo (body : Expr) (indices needed : Array Key) :
+def projectTo (body : Expr) (indices needed : Array Key) :
     MetaM (Expr × Expr) := do
   let mut cur := body
   let mut proof ← mkEqRefl body

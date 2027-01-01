@@ -146,6 +146,16 @@ equality. Unsupported dependent uses can force a group of proposals to
 be declined together. These are recorded in `plan.refused`. An invalid
 proof still stops compilation.
 
+### Allocation and representation
+
+[Ownership and reclamation](Runtime.md) links specific symptoms to
+passes and regression tests. [Mapped ranges](../../Sinter/Elab/ObservationMappedRange.lean)
+fuse single-use intermediate lists without splitting their tuple consumer.
+[Constructor regions](../../Sinter/Elab/ObservationRegion.lean) specialize
+bounded builders and reduce their observations to scalar operations.
+The guard planner computes the joint period before simplifying a
+callback, so dependent modular questions can share a smaller table.
+
 ### Native passes
 
 Ordinary native lowering also specializes some functions without source

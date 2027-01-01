@@ -88,3 +88,21 @@ example : nested = nested_guard := nested_guard_correct
 run_cmd ObservationSynthesis.discover [strategy] (mkIdent ``deep)
 example : deep = deep_guard := deep_guard_correct
 end GuardTest
+
+namespace GuardTest
+open Lean Meta Elab Command Sinter.Elab ObservationGuard
+
+-- The rectangular table would have 216 cells. The 36 reachable ones
+-- also exceed the basic selector limit, but fit in a guard family.
+def coupled (x : Nat) := if x%12 == 3 then x%18+8 else x%18
+run_cmd ObservationSynthesis.discover [strategy] (mkIdent ``coupled)
+example : coupled = coupled_guard := coupled_guard_correct
+#guard (List.range 150).all fun n => coupled n == coupled_guard n
+
+-- Projection across different inputs is invalid, even when the
+-- two moduli have a common factor.
+def independent (x y : Nat) := if x%12 == 3 then y%18+8 else y%18
+run_cmd liftTermElabM do
+  let .defnInfo d ← getConstInfo ``independent | failure
+  if (← observing? (plan d)).isSome then throwError "combined independent residues"
+end GuardTest

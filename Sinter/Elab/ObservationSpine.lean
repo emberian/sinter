@@ -26,19 +26,26 @@ private def system (env : Environment) (n : Name) : Bool :=
   (env.getModuleIdxFor? n).any fun i =>
     [`Init,`Lean,`Std].contains env.header.moduleNames[i.toNat]!.getRoot
 
+-- Exposing a product merely because one field contains a query can
+-- duplicate a shared traversal under projections of the other fields.
+-- Keep the product boundary and discover eligible callees independently.
+private def observerType (ty : Expr) : Bool :=
+  ty.isConstOf ``Nat || ty.isConstOf ``Bool || ty.isAppOf ``Option
+
 private def wrapper? (env : Environment) (n : Name) : Option Nat := do
   guard (!system env n)
   let some (.defnInfo d) := env.find? n | none
   guard (d.safety == .safe && d.value.approxDepth < 48)
-  guard ((d.type.getForallBody.isAppOf ``List && (d.value.find? stage).isSome) ||
-         (d.value.find? query).isSome)
+  let ty := d.type.getForallBody
+  guard ((ty.isAppOf ``List && (d.value.find? stage).isSome) ||
+         (observerType ty && (d.value.find? query).isSome))
   let arity := d.type.getForallArity
   guard (arity > 0 && arity ≤ 8)
   return arity
 
 def candidate (env : Environment) (d : DefinitionVal) : Bool :=
   let ty := d.type.getForallBody
-  (ty.isConstOf ``Nat || ty.isConstOf ``Bool || ty.isAppOf ``Option) &&
+  observerType ty &&
     ((d.value.find? query).isSome ||
      d.value.getUsedConstants.any fun n => (wrapper? env n).isSome)
 
@@ -46,7 +53,7 @@ def candidate (env : Environment) (d : DefinitionVal) : Bool :=
     at the boundary, as well as visible partial or opaque project
     helpers, debug hooks, panics and IO. These conservative checks do
     not constitute a general effect system. -/
-private def screen (env : Environment) (d : DefinitionVal) : MetaM Unit := do
+def screen (env : Environment) (d : DefinitionVal) : MetaM Unit := do
   forallTelescope d.type fun xs _ => do
     for x in xs do
       if (← whnf (← inferType x)).isForall then

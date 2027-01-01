@@ -148,6 +148,7 @@ import Sinter.Core.ObservationFeedback
 import Sinter.Core.ObservationFinite
 import Sinter.Core.ObservationFold
 import Sinter.Core.ObservationIterator
+import Sinter.Core.ObservationMappedRange
 import Sinter.Core.ObservationParser
 import Sinter.Core.ObservationRecurrence
 import Sinter.Core.ObservationReduce
@@ -200,10 +201,12 @@ import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationGuard
 import Sinter.Elab.ObservationIterator
 import Sinter.Elab.ObservationLibrary
+import Sinter.Elab.ObservationMappedRange
 import Sinter.Elab.ObservationPeriod
 import Sinter.Elab.ObservationPlanner
 import Sinter.Elab.ObservationRecurrence
 import Sinter.Elab.ObservationReduce
+import Sinter.Elab.ObservationRegion
 import Sinter.Elab.ObservationRelink
 import Sinter.Elab.ObservationSelector
 import Sinter.Elab.ObservationSession

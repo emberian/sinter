@@ -92,3 +92,24 @@ run_cmd do
     if (d.value.find? fun e => [``List.range,``List.filter,``List.replicate,``List.map,``List.flatMap].any e.isConstOf).isSome then
       throwError "retained list stage in {n}"
 end SpineTest
+
+namespace SpineBoundary
+open Lean Sinter.Elab
+
+def hits (xs : List Nat) := (xs.filter (fun i => i % 3 == 0)).length
+def both (xs : List Nat) : List Nat × Nat :=
+  let kept := xs.filter (fun i => hits [i, i+1, i+2] > 0)
+  (kept, kept.length)
+def project (xs : List Nat) :=
+  match both xs with
+  | (ys, n) => if n == 0 then 0 else ys.sum + n
+
+run_cmd do
+  let env ← getEnv
+  let .defnInfo caller ← getConstInfo ``project | throwError "missing caller"
+  if ObservationSpine.candidate env caller then
+    throwError "exposed shared product as a scalar observer"
+  let .defnInfo observer ← getConstInfo ``hits | throwError "missing observer"
+  unless ObservationSpine.candidate env observer do
+    throwError "lost the scalar observer inside the product"
+end SpineBoundary

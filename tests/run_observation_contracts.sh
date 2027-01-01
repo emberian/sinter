@@ -12,7 +12,7 @@ for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dis
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
     tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
     tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation} \
-    tests/Observation{Iterator,Constructors,State} tests/{EffectMethods,DominanceRows} \
+    tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
     tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done

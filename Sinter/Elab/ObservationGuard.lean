@@ -26,14 +26,9 @@ def candidate (_ : Environment) (d : DefinitionVal) : Bool :=
   d.levelParams.isEmpty && d.type.getForallBody.isConstOf ``Nat &&
     (d.value.find? mod?).isSome
 
-private structure Axis where
-  term : Expr
-  param : Expr
-  size : Nat
-
 /-- Expose an input under addition or multiplication. Only the proof
     obtained by simplifying the resulting callback may justify this. -/
-private def expose (body : Expr) : MetaM (Expr × Expr × Array Axis) := do
+private def expose (body : Expr) : MetaM (Expr × Expr × Array Key) := do
   let oc ← IO.mkRef (#[] : Array Expr)
   let count ← IO.mkRef 0
   body.forEach fun e => do
@@ -43,7 +38,7 @@ private def expose (body : Expr) : MetaM (Expr × Expr × Array Axis) := do
   if (← oc.get).size > 12 then throwError "too many modular positions"
   let mut hidden := #[]
   let mut bindings := #[]
-  let mut axes : Array Axis := #[]
+  let mut axes : Array Key := #[]
   for t in ← oc.get do
     let some width ← getNatValue? t.appArg! | continue
     if width < 2 || width > 128 then continue
@@ -59,12 +54,15 @@ private def expose (body : Expr) : MetaM (Expr × Expr × Array Axis) := do
       continue
     if !axes.any (fun k => k.term == key) then axes := axes.push ⟨key,x,width⟩
     if a != x then
-      hidden := hidden.push key
+      hidden := hidden.push x
       -- This is a subterm under binders. Substitution that first
       -- abstracts the free parameter could capture the nearby index.
       let rhs := mkApp2 t.appFn!.appFn! (a.replace fun t => if t == x then some key else none) t.appArg!
       bindings := bindings.push (t,rhs)
   if axes.isEmpty || axes.size > 5 then throwError "unsupported guard family"
+  -- Compute the size of the reachable joint family before simplifying
+  -- any callback. Shared periods use the same proof as selectors.
+  let needed ← periods axes 128
   let mut cur := body
   let mut pf ← mkEqRefl body
   unless bindings.isEmpty do
@@ -77,28 +75,11 @@ private def expose (body : Expr) : MetaM (Expr × Expr × Array Axis) := do
     let (r,_) ← Meta.simp cur ctx
     unless ← isDefEq r.expr body do throwError "guard did not preserve the original callback"
     pf ← mkEqSymm (← r.getProof)
-  let mut chosen := #[]
-  let mut n := 1
-  axes := axes.qsort (·.size > ·.size)
-  for k in axes do
-    let some b := axes.find? (fun a => k.param == a.param && k.size < a.size && a.size % k.size == 0)
-      | do
-        n := n*k.size
-        if n > 128 then throwError "guard family exceeds 128 cases"
-        chosen := chosen.push k
-        continue
-    let m := mkNatLit k.size
-    let big := mkNatLit b.size
-    let dvd := mkApp3 (mkConst ``Nat.dvd_of_mod_eq_zero) m big (← mkEqRefl (mkNatLit 0))
-    let eq := mkApp4 (mkConst ``Nat.mod_mod_of_dvd) m big k.param dvd
-    let use := fun v => cur.replace fun t => if t == k.term then some v else none
-    let ctx ← withLocalDeclD `slot (mkConst ``Nat) fun i => mkLambdaFVars #[i] (use i)
-    pf ← mkEqTrans pf (← mkCongrArg ctx (← mkEqSymm eq))
-    cur := use (mkApp2 (mkConst ``Nat.mod) b.term m)
+  let (reduced,eq) ← projectTo cur axes needed
   -- Specialize a captured guard first. Often it determines whether
   -- the enclosing computation even observes the remaining arguments.
-  let priority := fun (k : Axis) => (if hidden.contains k.term then 0 else 128) + k.size
-  return (cur,pf,chosen.qsort (fun a b => priority a < priority b))
+  let priority := fun (k : Key) => (if hidden.contains k.input then 0 else 128) + k.width
+  return (reduced,← mkEqTrans pf eq,needed.qsort (fun a b => priority a < priority b))
 
 private structure Run where
   start : Nat
@@ -204,20 +185,20 @@ def dispatch (x : Expr) (values : Array Expr) (limit : Nat := 24) : MetaM Expr :
   let rows ← runs x values limit
   tree x rows 0 rows.size (if limit > 24 then 8 else 6)
 
-private def split (body : Expr) : List Axis → MetaM (Expr × Expr)
+private def split (body : Expr) : List Key → MetaM (Expr × Expr)
   | [] => literal body
   | k::ks => withLocalDeclD `residue (mkConst ``Nat) fun x => do
     let gen := body.replace fun t => if t == k.term then some x else none
     let mut values := #[]
     let mut pf := mkConst ``True.intro
-    for i in [:k.size] do
+    for i in [:k.width] do
       let (v,h) ← split (gen.replaceFVar x (mkNatLit i)) ks
       values := values.push v
       pf ← mkAppM ``And.intro #[pf,h]
     let out ← dispatch x values
     let src ← mkLambdaFVars #[x] gen
     let dst ← mkLambdaFVars #[x] out
-    let proof := mkAppN (mkConst ``onMod) #[src,dst,mkNatLit (k.size-1),k.param,pf]
+    let proof := mkAppN (mkConst ``onMod) #[src,dst,mkNatLit (k.width-1),k.input,pf]
     let value := if !out.containsFVar x.fvarId! then out else
       Expr.letE `residue (mkConst ``Nat) k.term (out.abstract #[x]) false
     return (value,proof)
