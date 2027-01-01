@@ -17,7 +17,7 @@ structure Allocation where
   valid : ∀ {mods}, checkFuncWf mods fn = true → checkAllocNonAliasing fn plan 9 12 = true
 
 def allocate (fn : SinterFunc) (d : ReplayData) (hd : d = replayData fn) : Allocation :=
-  ⟨fn, TreeScan.allocateWith fn d.flow d.points 9 12 [0,1,2,3], by
+  ⟨fn, d.allocate fn 9 12 [0,1,2,3], by
     intro mods wf
     rw [hd]
     exact RegAlloc.linearScanAlloc_nonAliasing fn wf 9 12 [0,1,2,3]⟩

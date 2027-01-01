@@ -22,7 +22,7 @@ def plans (m : SinterModule) (c : ModuleReplay m) (wf : checkModuleWf m = true)
     guard (start ≤ i)
     let some ⟨fn,hf⟩ := m.funcs[i]?.attach | none
     let d := c.fetch i fn
-    let p := TreeScan.allocateWith fn d.flow d.points ng nv saved
+    let p := d.allocate fn ng nv saved
     return ⟨fn,p,by
       have valid := List.all_eq_true.mp (Bool.and_eq_true_iff.mp wf).2 fn
         (by simpa using Array.mem_of_getElem? hf)

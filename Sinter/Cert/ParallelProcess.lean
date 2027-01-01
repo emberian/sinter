@@ -271,7 +271,7 @@ private theorem wf_same {a b : SinterModule} (fn : SinterFunc)
     checkFuncWf a.funcs fn = checkFuncWf b.funcs fn := by
   rw [← checkArray_eq,← checkArray_eq]
   have eq : slices fn fn.decodeAllSlots = fn.blockSlices := slices_eq ..
-  simp only [checkArray,checkSlicesAt,eq]
+  simp only [checkArray,checkSlicesAt,checkSlicesUsing,eq]
   cases hs : fn.blockSlices with
   | none => rfl
   | some ss =>

@@ -397,6 +397,7 @@ private theorem typed (fn : SinterFunc) (obs : List Obs) (p : Pool)
   simp only [read,write,at_reg _ _ _ _ lt,loc,Array.getElem?_eq_getElem someTy,Option.getD_some]
   generalize fn.regTypes[r.toNat] = ty
   unfold home
+  rw [p.used_eq]
   dsimp only
   split
   next h =>
@@ -443,7 +444,7 @@ private theorem allocated (fn : SinterFunc) {mods : Array SinterFunc}
         let q := plan fn obs p
         have idx : p.groups = index fn.numRegs.toNat
             (conflicts p.prefs ((flows fn slices).flatMap (phases fn ins))) := by
-          simp only [p,pool,hs,Option.getD_some,hi]
+          simp only [p,pool,poolFrom,solveSlices,hs,Option.getD_some,hi]
         have gp : p.gp.toNat ≤ ng := cap_le ng g
         have fp : p.fp.toNat ≤ nv := cap_le nv v
         have good := bounds fn obs p rfl ng nv gp fp
@@ -460,7 +461,7 @@ private theorem allocated (fn : SinterFunc) {mods : Array SinterFunc}
           refine Bool.and_eq_true_iff.mpr ⟨List.all_eq_true.mpr ?_, List.all_eq_true.mpr ?_⟩
           · intro r hu
             apply (typed fn obs p sz r (of_decide_eq_true (List.all_eq_true.mp b.1 r hu))).2
-            simp only [p,pool,hd,Option.getD_some]
+            simp only [p,pool,poolFrom,hd,Option.getD_some]
             exact List.mem_flatMap.mpr ⟨sl,hsl,hu⟩
           · intro r hu
             exact (typed fn obs p sz r (of_decide_eq_true (List.all_eq_true.mp b.2 r hu))).1
@@ -517,7 +518,7 @@ open Sinter.Ir Sinter.Cert TreeScan.Homes
 theorem linearScanAlloc_nonAliasing (fn : SinterFunc) {mods : Array SinterFunc}
     (wf : checkFuncWf mods fn = true) (ng nv : Nat) (calleeSaved : List UInt8) :
     checkAllocNonAliasing fn (linearScanAlloc fn ng nv calleeSaved) ng nv = true := by
-  unfold linearScanAlloc TreeScan.allocate TreeScan.allocateWith
+  unfold linearScanAlloc TreeScan.allocate TreeScan.allocateWith TreeScan.allocateFrom
   dsimp only
   apply allocated fn wf
 

@@ -1464,6 +1464,8 @@ structure Pool where
   wide : UInt16
   prefs : Array RegLoc
   uses : List VReg
+  used : Thunk (Std.HashSet VReg)
+  used_eq : used.get.contains = uses.contains
   groups : Index
 
 def pref (p : Pool) (r : VReg) := p.prefs[r.toNat]?.getD .erased
@@ -1481,7 +1483,7 @@ def priority (p : Pool) (r : VReg) : Bool :=
 
 def home (p : Pool) (r : VReg) (ty : ValTy) : RegLoc :=
   let l := pref p r
-  if ty == .tok || ty == .shapeGuard || (l == .erased && !p.uses.contains r) then .erased
+  if ty == .tok || ty == .shapeGuard || (l == .erased && !p.used.get.contains r) then .erased
   else if inPool p l && l.isSimd == vector ty && priority p r then l
   else if vector ty then .spill128 (base p.n p.wide + r.toNat).toUInt16
   else .spill (base p.n p.stack + r.toNat).toUInt16
@@ -1504,13 +1506,21 @@ def plan (fn : SinterFunc) (obs : List Obs) (p : Pool) : AllocPlan :=
     (id,b,pc,rs.map fun r => (r,a[r.toNat]?.getD .erased))
   ⟨p.gp,p.fp,extent false xs,extent true xs,a,rows⟩
 
-def pool (fn : SinterFunc) (ng nv : Nat) (g v : UInt8) (k w : UInt16)
+def poolFrom (fn : SinterFunc) (solution : Liveness.Solution) (slots : Option (List SinterSlot))
+    (ng nv : Nat) (g v : UInt8) (k w : UInt16)
     (prefs : Array RegLoc) : Pool :=
-  let blocks := flows fn (fn.blockSlices.getD #[])
-  let ins := (inputs blocks).getD []
-  let ps := blocks.flatMap (phases fn ins)
-  ⟨fn.numRegs, cap ng g, cap nv v, k, w, prefs,
-    (fn.decodeAllSlots.getD []).flatMap (slotUses fn), index fn.numRegs.toNat (conflicts prefs ps)⟩
+  let ps := solution.blocks.flatMap (phases fn (solution.ins.getD []))
+  -- Only an erased preference needs this observation. Index all uses at
+  -- the first such request instead of rescanning each operand per register.
+  let uses := (slots.getD []).flatMap (slotUses fn)
+  ⟨fn.numRegs, cap ng g, cap nv v, k, w, prefs, uses,
+    Thunk.mk (fun _ => Std.HashSet.ofList uses), by
+      funext r
+      exact Std.HashSet.contains_ofList,
+    index fn.numRegs.toNat (conflicts prefs ps)⟩
+
+def pool (fn : SinterFunc) :=
+  poolFrom fn (solveSlices fn (fn.blockSlices.getD #[])) fn.decodeAllSlots
 
 end Homes
 
@@ -1612,11 +1622,15 @@ private def preferences (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng n
           best := cost
   return coalesce flow sched.loops freq saved c
 
-def allocateWith (fn : SinterFunc) (flow : FlowFlat) (pts : Points) (ng nv : Nat)
+def allocateFrom (fn : SinterFunc) (solution : Liveness.Solution) (slots : Option (List SinterSlot))
+    (flow : FlowFlat) (pts : Points) (ng nv : Nat)
     (saved : List UInt8) : AllocPlan :=
   let c := preferences fn flow pts ng nv saved
-  Homes.plan fn pts.obs (Homes.pool fn ng nv c.gprs.toUInt8 c.simds.toUInt8
+  Homes.plan fn pts.obs (Homes.poolFrom fn solution slots ng nv c.gprs.toUInt8 c.simds.toUInt8
     c.spills.toUInt16 c.wide.toUInt16 c.locs)
+
+def allocateWith (fn : SinterFunc) :=
+  allocateFrom fn (Liveness.solveSlices fn (fn.blockSlices.getD #[])) fn.decodeAllSlots
 
 def allocate (fn : SinterFunc) (ng nv : Nat) (saved : List UInt8) : AllocPlan :=
   let flow := analyze fn
@@ -1641,12 +1655,13 @@ def callLiveTable (fn : SinterFunc) := indexCallLive fn.numRegs.toNat (TreeScan.
 structure ReplayData where
   slots : Option (List SinterSlot)
   slices : Option (Array (List SinterSlot))
-  analysis : Thunk (TreeScan.FlowFlat × TreeScan.Points)
+  analysis : Thunk (TreeScan.FlowFlat × TreeScan.Points) × Thunk Liveness.Solution
   table : Bool
   calls : Bool
 
-def ReplayData.flow (d : ReplayData) := d.analysis.get.1
-def ReplayData.points (d : ReplayData) := d.analysis.get.2
+def ReplayData.flow (d : ReplayData) := d.analysis.1.get.1
+def ReplayData.points (d : ReplayData) := d.analysis.1.get.2
+def ReplayData.solution (d : ReplayData) := d.analysis.2.get
 
 def replayData (fn : SinterFunc) : ReplayData :=
   let slots := fn.decodeAllSlots
@@ -1655,8 +1670,17 @@ def replayData (fn : SinterFunc) : ReplayData :=
   let analysis := Thunk.mk fun _ =>
     let flow := TreeScan.analyzeWithSlices fn (slices.getD (Array.replicate fn.blocks.size []))
     (flow, TreeScan.points fn flow)
-  ⟨slots, slices, analysis, (slots.getD []).any slotUsesTable,
+  -- Keep the solver independent of TreeScan. Only force either result
+  -- after structural validation reaches it, then share it with allocation.
+  let solve := Thunk.mk fun _ => Liveness.solveSlices fn (slices.getD #[])
+  ⟨slots, slices, (analysis, solve), (slots.getD []).any slotUsesTable,
     (slots.getD []).any fun | .call .. => true | _ => false⟩
+
+def ReplayData.allocate (d : ReplayData) (fn : SinterFunc) :=
+  TreeScan.allocateFrom fn d.solution d.slots d.flow d.points
+
+theorem replay_allocate_eq (fn : SinterFunc) :
+    (replayData fn).allocate fn = TreeScan.allocate fn := rfl
 
 def ReplayData.native (d : ReplayData) : Option DecodedFunc := do
   let slots ← d.slots
@@ -1681,19 +1705,37 @@ def prepareReplay (m : SinterModule) : ModuleReplay m :=
 namespace ModuleReplay
 variable {m : SinterModule}
 
+/-- Keep the emitter's row lazy until the structural guards and the
+    independent liveness solver have succeeded. The row must belong to
+    this exact input function, a fact discharged by ModuleReplay.valid. -/
+private def verifyRow (mods : Array SinterFunc) (f : SinterFunc) (d : ReplayData) : Bool :=
+  WfFast.checkSlicesUsing (fun i => mods[i]?) f (f.opsSlab.size == 16 * f.numOps.toNat)
+    d.slices fun _ => Liveness.checkSolution f d.solution d.slots d.calls (fun _ => d.points.calls)
+
+private theorem verifyRow_eq (mods : Array SinterFunc) (f : SinterFunc) :
+    verifyRow mods f (replayData f) = WfFast.replay mods f (replayData f).slices := by
+  simp only [verifyRow,WfFast.replay,WfFast.checkSlicesAt,WfFast.checkSlicesUsing,replayData,
+    ReplayData.points,ReplayData.solution]
+  cases h : f.slicesFrom f.decodeAllSlots with
+  | none => rfl
+  | some ss =>
+    simp only [Option.getD_some]
+    rw [← Liveness.validateReplay_eq f ss]
+    rfl
+
 -- Share the module table across all checks of the uncached suffix.
 def wf (c : ModuleReplay m) : Bool :=
   m.entryFunc.toNat < m.funcs.size &&
     (c.rows.toList.drop c.certified).all fun (f,d) =>
-      WfFast.replay m.funcs f d.slices
+      verifyRow m.funcs f d
 
 theorem wf_eq (c : ModuleReplay m) : c.wf = checkModuleWf m := by
   have e := c.prefixWf
-  simp only [wf, ← WfFast.checkFuncSlices_eq_replay, checkModuleWf]
+  simp only [wf,checkModuleWf]
   conv => rhs; arg 2; arg 1; rw [← List.take_append_drop c.certified m.funcs.toList]
   rw [List.all_append,e,Bool.true_and]
   simp only [c.valid,Array.toList_map,← List.map_drop,List.all_map,Function.comp_def,
-    replayData]
+    verifyRow_eq, ← WfFast.checkFuncSlices_eq_replay]
   rfl
 
 def native (c : ModuleReplay m) : Option (Array DecodedFunc) :=

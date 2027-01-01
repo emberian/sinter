@@ -61,12 +61,12 @@ namespace Planning
 
 -- Keep forcing on the valid-module side of the well-formedness test.
 private def pin (r : SinterFunc × ReplayData) : SinterFunc × ReplayData :=
-  let a := r.2.analysis.get
-  (r.1, { r.2 with analysis := Thunk.mk fun _ => a })
+  let a := r.2.analysis.1.get
+  (r.1, { r.2 with analysis := (Thunk.mk fun _ => a,r.2.analysis.2) })
 
 private theorem pin_eq : pin = id := by
   funext r
-  obtain ⟨f,slots,slices,a,table,calls⟩ := r
+  obtain ⟨f,slots,slices,⟨a,s⟩,table,calls⟩ := r
   have h : (Thunk.mk fun _ => a.get) = a := Thunk.ext rfl
   simp only [pin,h,id_eq]
 
@@ -75,7 +75,7 @@ private def materialize {m : SinterModule} (c : ModuleReplay m) : ModuleReplay m
 
 private def plans {m : SinterModule} (c : ModuleReplay m) : Array AllocPlan :=
   c.rows.map fun (f,d) =>
-    TreeScan.allocateWith f d.flow d.points 10 12 (defaultCalleeSavedGprs 10)
+    d.allocate f 10 12 (defaultCalleeSavedGprs 10)
 
 private theorem plans_eq (m : SinterModule) (c : ModuleReplay m) : plans c = X64.plans m := by
   simp only [plans,c.valid,Array.map_map,X64.plans,← Array.toList_map,Array.toArray_toList]

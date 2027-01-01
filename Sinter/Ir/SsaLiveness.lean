@@ -602,6 +602,41 @@ def checkCallRows (fn : SinterFunc) (blocks : List Flow) (ins : List RegSet)
       (joinRegs across (slotUses fn sl), ok && agrees)
     ok
 
+private def isCall : SinterSlot → Bool
+  | .call .. => true
+  | _ => false
+
+-- A block without a call cannot change the check result. Its transfer
+-- still participates in the independent live-in solution for all blocks.
+private def callsOnly (fn : SinterFunc) (blocks : List Flow) (ins : List RegSet)
+    (rows : TreeScan.RegRows) : Bool :=
+  blocks.all fun b => !b.slots.any isCall || checkCallRows fn [b] ins rows
+
+private theorem callsOnly_eq (fn : SinterFunc) (blocks : List Flow) (ins : List RegSet)
+    (rows : TreeScan.RegRows) : callsOnly fn blocks ins rows = checkCallRows fn blocks ins rows := by
+  have skip (xs : List SinterSlot) (state : RegSet × Bool)
+      (step : RegSet × Bool → SinterSlot → RegSet × Bool)
+      (no : ∀ x ∈ xs, isCall x = false)
+      (ok : ∀ s x, isCall x = false → (step s x).2 = s.2) :
+      (xs.foldl step state).2 = state.2 := by
+    induction xs generalizing state with
+    | nil => rfl
+    | cons x xs ih =>
+      rw [List.foldl_cons,ih _ (fun y hy => no y (List.mem_cons_of_mem _ hy))]
+      exact ok _ _ (no x (List.mem_cons_self ..))
+  unfold callsOnly checkCallRows
+  congr 1
+  funext b
+  simp only [List.all_cons,List.all_nil,Bool.and_true]
+  cases hc : b.slots.any isCall with
+  | true => rfl
+  | false =>
+    have no : ∀ x ∈ b.slots.reverse, isCall x = false := by simpa using hc
+    rw [skip _ _ _ no]
+    · rfl
+    intro s x off
+    cases x <;> simp [isCall] at off ⊢
+
 def flows (fn : SinterFunc) (slices : Array (List SinterSlot)) :=
   (fn.blocks.toList.zip slices.toList).map fun (b, sls) => flowOf fn b sls
 
@@ -621,5 +656,39 @@ def valid (fn : SinterFunc) (slices : Array (List SinterSlot)) : Bool :=
       !checkCallRows fn blocks ins
         (indexCallLive fn.numRegs.toNat (TreeScan.points fn (TreeScan.analyzeWithSlices fn slices)).calls))
   | _, _ => false
+
+/-- The independent solver's result, including failure. Its input blocks
+    are also the allocator's phase boundaries. -/
+structure Solution where
+  blocks : List Flow
+  ins : Option (List RegSet)
+
+def solveSlices (fn : SinterFunc) (slices : Array (List SinterSlot)) : Solution :=
+  let bs := flows fn slices
+  ⟨bs, inputs bs⟩
+
+def checkSolution (fn : SinterFunc) (solution : Solution)
+    (decoded : Option (List SinterSlot)) (hasCalls : Bool)
+    (calls : Unit → List (VReg × Array VReg)) : Bool :=
+  match decoded, solution.ins with
+  | some slots, some ins =>
+    let bound (r : VReg) := decide (r.toNat < fn.numRegs.toNat)
+    slots.all (fun sl => (slotUses fn sl).all bound && (slotDefs sl).all bound) &&
+    !(hasCalls && !callsOnly fn solution.blocks ins (indexCallLive fn.numRegs.toNat (calls ())))
+  | _, _ => false
+
+/-- Replay may supply the same decoded slots and candidate call rows
+    it will later use for allocation. Preserve the complete reference
+    scan, including bounds for slots outside block windows. -/
+def validateReplay (fn : SinterFunc) (slices : Array (List SinterSlot)) :=
+  checkSolution fn (solveSlices fn slices)
+
+theorem validateReplay_eq (fn : SinterFunc) (slices : Array (List SinterSlot)) :
+    validateReplay fn slices fn.decodeAllSlots
+      ((fn.decodeAllSlots.getD []).any fun | .call .. => true | _ => false)
+      (fun _ => (TreeScan.points fn (TreeScan.analyzeWithSlices fn slices)).calls) =
+      valid fn slices := by
+  simp only [validateReplay,solveSlices,checkSolution,valid,callsOnly_eq]
+  cases fn.decodeAllSlots <;> cases inputs (flows fn slices) <;> rfl
 
 end Sinter.Ir.Liveness

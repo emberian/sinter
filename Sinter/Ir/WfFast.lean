@@ -731,8 +731,8 @@ private theorem dom_eq (f : SinterFunc) (ss : Array (List SinterSlot)) :
     | some _ => rfl
     | none => exact congrArg some ((Dom.masks w).solve_eq ..)
 
-def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : Bool)
-    (bodies : Option (Array (List SinterSlot))) : Bool :=
+def checkSlicesUsing (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : Bool)
+    (bodies : Option (Array (List SinterSlot))) (live : Array (List SinterSlot) → Bool) : Bool :=
   f.blocks.size > 0 &&
   f.regTypes.size == f.numRegs.toNat &&
   (f.opExt.isEmpty || f.opExt.size == f.numOps.toNat) &&
@@ -741,12 +741,16 @@ def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : 
   | none => false
   | some ss =>
     let t := nativeTables f
-    checkObserveBoundedSlices f ss && Liveness.valid f ss &&
+    checkObserveBoundedSlices f ss && live ss &&
     match dom ((f.numRegs.toNat + 63) / 64) f ss t with
     | none => false
     | some ins =>
       (List.range f.blocks.size).all fun i =>
         block mods f t i f.blocks[i]! ss[i]! ins[i]!
+
+def checkSlicesAt (mods : Nat → Option SinterFunc) (f : SinterFunc) (sizeOk : Bool)
+    (bodies : Option (Array (List SinterSlot))) : Bool :=
+  checkSlicesUsing mods f sizeOk bodies (Liveness.valid f)
 
 /-- Kernel proofs have a concrete list prefix and may have an opaque
 suffix. Use ordered dominance and balanced table lookups there. The
@@ -774,7 +778,7 @@ private theorem checkSlicesAt_eq (mods : List SinterFunc) (f : SinterFunc)
   cases bs with
   | none => rfl
   | some ss =>
-    simp only [checkSlicesAt, checkSlices, ← tables_eq, dom_eq]
+    simp only [checkSlicesAt, checkSlicesUsing, checkSlices, ← tables_eq, dom_eq]
     cases computeDomDefsFromSlices f ss <;> simp only [Option.map_some, Option.map_none, pack_get]
 
 theorem checkSlices_eq (mods : Array SinterFunc) (f : SinterFunc)
@@ -795,7 +799,7 @@ theorem check_eq (mods : Array SinterFunc) : check mods.toList = checkFuncWf mod
   cases h : f.decodeAllSlots with
   | none =>
     have e : f.slicesFrom none = none := by unfold SinterFunc.slicesFrom; split <;> rfl
-    simp [e, checkSlices, checkSlicesAt]
+    simp [e, checkSlices, checkSlicesAt,checkSlicesUsing]
   | some xs =>
     have size : f.opsSlab.size = 16 * f.numOps.toNat :=
       SinterFunc.decoded_length _ _ _ (f.decode_spec.symm.trans h)
