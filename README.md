@@ -294,8 +294,17 @@ This opt-in path checks a Lean equality for the new entry before passing
 it to Sinter. Ordinary `compile-olean` does not run the source search.
 
 ```sh
-lake build Sinter.Elab.ObservationDriver Sinter.Elab.ObservationSession sinterc
-lake env lean --run tools/SinterOptimize.lean App --entry run -o app --report plan.json
+lake build sinterc sinter-optimize sinter-build
+lake env .lake/build/bin/sinter-optimize App --entry run -o app --report plan.json
+```
+
+For a [fresh source build](tests/observations/README.md#build-from-source),
+give the source directory and a module name. The launcher follows local
+imports and records frontend timings alongside the optimization report.
+
+```sh
+lake env .lake/build/bin/sinter-build . tests.observations.Dispatch \
+  --entry Dispatch.run -o app --report plan.json
 ```
 
 `batch --stdin` accepts one command or JSON argument array per line. Use `--incremental` for unchanged library inputs. The live daemon accepts `PING`, `INSPECT`, `PATCH_DECL`, `ADD_RULE`, `RUN`, `CHECK` and `QUIT` for trusted projects.

@@ -355,7 +355,18 @@ Unknown readers conservatively require the whole argument. The pass
 replays the selected call ordinals against the original module.
 `ObservationNarrow.inspect` reports the work spent and refusals.
 `planWith` can select a specific set of callers to investigate omissions
-from the default ranking.
+from the default ranking. The default search reserves part of a crowded
+queue for distinct producers that expose a constructor without nested
+calls, partial applications or dynamic dispatch. The downstream order
+planner may still prefer another candidate. Check its selected order
+before attributing any executable change to a successful local trial.
+
+[Record reconstruction](../../Sinter/Perceus/ObservationEta.lean)
+uses the fields of a boxed match to recognize rebuilding the same
+constructor. It leaves the match in place, so malformed inputs still
+reach the same fallback. The proof equates pure evaluation at the
+same fuel. [Regression tests](../ObservationEta.lean) also check the effect
+on ownership inference.
 [Dictionary projection](../../Sinter/Perceus/ObservationDictionary.lean)
 uses local evidence on large programs. Closed nullary builders can
 expand on a straight path without creating a join. If simplifying a
@@ -387,6 +398,14 @@ An empty prefix has a distinct summary. Each query still checks the
 actual tail and the conversion evidence. A passing threshold can leave
 an open tail stuck even when a source-level proposition about it is
 provable. See [family tests](../OpenFamily.lean).
+
+[OpenSpine](../../Sinter/Jit/OpenSpine.lean) transports a known constructor
+count and the exact unresolved suffix through maps and appends. Both
+`List.length` and a left fold with a literal initial count and an explicit
+successor step can consume this evidence. Payload functions can stay
+unevaluated. Matching counts alone cannot discharge distinct open tails.
+The worker falls back to ordinary conversion when the segment derivation
+cannot establish equality. See [positive and negative cases](../OpenTransport.lean).
 
 [OpenNbe](../../Sinter/Jit/OpenNbe.lean) already separates a concrete
 answer from a neutral with pending eliminations. In particular a positive

@@ -34,6 +34,37 @@ The report sets `compiledEntry` to null in that case.
 The same arguments work with `lake env lean --run tools/SinterOptimize.lean`.
 The native launcher avoids elaborating the tool itself on each invocation.
 
+## Build from source
+
+On Linux x86-64, run the [source launcher](../../tools/SinterBuild.lean)
+on a trusted project. Supply the source root and the module containing
+the entry. Source files can execute arbitrary elaborators and initializers.
+
+```sh
+lake build sinterc sinter-build
+lake env .lake/build/bin/sinter-build . tests.observations.Dispatch \
+  --entry Dispatch.run -o app --report plan.json
+./app 180003
+```
+
+This command builds every reachable local source module afresh and
+resolves external dependencies on the Lean search path. It expects the
+ordinary directory layout for dotted module names. Projects requiring
+Lake-specific plugins, setup files or custom build steps can use
+`sinter-optimize` with their own prebuilt modules.
+
+The launcher shares identical import prefixes within this invocation.
+Every file receives a separate environment. A module-system dependency
+group runs in its own process so the legacy importer can map the
+private views of its libraries independently. The launcher may defer
+interpreter code generation for the last legacy file when there are no
+extra law modules. Pass `--full-ir` immediately after the module name to
+disable that optimization. Dependencies and initialization still need
+executable code. All local oleans are temporary, so their paths in the
+report expire at exit. The report retains `source.modules` with the
+per-file import, elaboration and serialization times, `source.totalMs`
+and `source.plannerLoadMs`. The overall `totalMs` includes these phases.
+
 ### Compare fresh compilation with stock Lean
 
 From a source root, supply the entry, a test input and the application's
@@ -41,21 +72,33 @@ modules in dependency order. The last module must provide a standalone
 `main` whose output matches the one-argument Sinter entry.
 
 ```sh
-lake env lean --run tests/BenchFresh.lean --explore Dispatch.run 180003 tests.observations.Dispatch
+lake build sinterc sinter-optimize sinter-build
+lake env lean --run tests/BenchFresh.lean --source --explore Dispatch.run 180003 tests.observations.Dispatch
 ```
 
-[BenchFresh](../BenchFresh.lean) alternates build order across three
+[BenchFresh](../BenchFresh.lean) rotates build order across three
 rounds in fresh directories. Each round emits a JSON record. Compare
 `directMs` (verified compilation from oleans, no catalog) with
 `stock.buildMs` (all generated C units through `leanc -O3 -DNDEBUG`
-and link). Compare `auto.totalMs` with `stock.totalMs` for the complete
-build from Lean source. The automatic clock includes search, native
+and link). Compare `source.totalMs` with `stock.totalMs` for the complete
+build from Lean source. The `--source` flag adds this measurement to the
+separate-process workflow measured by `auto.totalMs`. Both include search, native
 verification and linking. The direct backend clock excludes source
-processing and planning. All three outputs must agree at 0, 1, 17 and the
+processing and planning. All outputs must agree at 0, 1, 17 and the
 specified input. Output checks are outside the clocks. This harness
 assumes a Linux host with `timeout`, trusted sources, and all application
 dependencies supplied as source. Pass `--allow-partial` for the operational
-path. Use `SINTER_OPTIMIZE` and `SINTERC` to override the launcher and compiler.
+path. Use `SINTER_BUILD`, `SINTER_OPTIMIZE` and `SINTERC` to override the tools.
+
+For runtime differences that may depend on executable placement, compare
+the original files with three independent, byte-checked copies of each.
+[BenchCopies](../BenchCopies.lean) measures six fresh processes per file,
+alternates launch order, and checks both output streams. It needs GNU
+`cp`, `cc` and an executable temporary directory.
+
+```sh
+lake env lean --run tests/BenchCopies.lean 180003 ./stock ./app
+```
 
 ### Optimize in the elaborator
 

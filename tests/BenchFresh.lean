@@ -31,13 +31,37 @@ private def stage (base : FilePath) (names : List String) : IO (Array String) :=
 private def ms (t u : Nat) : Float := (u-t).toFloat / 1000000
 
 private def trial (round : Nat) (entry app : String) (n : Nat) (names : List String)
-    (planner compiler : FilePath) (flags : Array String) : IO Unit := IO.FS.withTempDir fun tmp => do
+    (planner compiler : FilePath) (builder : Option FilePath) (flags : Array String) :
+    IO Unit := IO.FS.withTempDir fun tmp => do
   let tmp ← IO.FS.realPath tmp
   let stock := tmp / "stock"
   let auto := tmp / "auto"
   let direct := tmp / "direct"
+  let source := tmp / "source"
   let mut timings := Json.mkObj [("round",toJson round)]
-  for stockBuild in [round % 2 == 1, round % 2 == 0] do
+  -- Rotate the three independent source builds so each goes first once.
+  let modes := if builder.isSome then #["stock","auto","source"] else #["stock","auto"]
+  for i in [:modes.size] do
+    let tag := modes[(i + round - 1) % modes.size]!
+    if let some binary := builder.filter (fun _ => tag == "source") then
+      let src := tmp / "sources"
+      discard <| stage src names
+      let start ← IO.monoNanosNow
+      run src binary.toString (#[".",app,"--entry",entry,"--sinterc",compiler.toString,
+        "--jobs","2","--brief","--report","plan.json","-o",source.toString] ++ flags)
+        ((← IO.getEnv "LEAN_PATH").getD "")
+      let total := ms start (← IO.monoNanosNow)
+      let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (src / "plan.json")))
+      let info ← IO.ofExcept (j.getObjVal? "source")
+      let units ← IO.ofExcept (info.getObjValAs? (Array Json) "modules")
+      let actual ← units.mapM fun u => IO.ofExcept (u.getObjValAs? String "module")
+      unless actual.size == names.length && names.all actual.contains do
+        throw (IO.userError s!"source closure differs from stock inputs: {actual}")
+      timings := timings.setObjVal! tag <| Json.mkObj [("totalMs",toJson total),
+        ("frontend",info),("compiledEntry",j.getObjValD "compiledEntry"),
+        ("stagesMs",j.getObjValD "stagesMs")]
+      continue
+    let stockBuild := tag == "stock"
     let dir := tmp / (if stockBuild then "c" else "olean")
     let units ← stage dir names
     let path := dir.toString
@@ -53,7 +77,6 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
       run dir planner.toString (#[app,"--entry",entry,"--sinterc",compiler.toString,
         "--jobs","2","--brief","--report","plan.json","-o",auto.toString] ++ flags) full
     let finish ← IO.monoNanosNow
-    let tag := if stockBuild then "stock" else "auto"
     timings := timings.setObjVal! tag <| Json.mkObj [("sourceMs",toJson (ms start mid)),
       ("buildMs",toJson (ms mid finish)),("totalMs",toJson (ms start finish))]
   -- Time the ordinary backend independently, with precisely the original
@@ -74,7 +97,7 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
     let invoke := fun (bin : FilePath) =>
       IO.Process.binOutput {cmd := "timeout", args := #["30",bin.toString,toString input]}
     let reference ← invoke stock
-    for exe in [direct,auto] do
+    for exe in (if builder.isSome then [direct,auto,source] else [direct,auto]) do
       let r ← invoke exe
       unless reference.exitCode == 0 && r.exitCode == 0 && r.stdout == reference.stdout &&
           r.stderr == reference.stderr do
@@ -84,11 +107,15 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
   IO.println (timings.setObjVal! "directMs" (toJson directMs)).compress
 
 def main (args : List String) : IO Unit := do
+  let builder ← if args.contains "--source" then
+      some <$> IO.FS.realPath ((← IO.getEnv "SINTER_BUILD").getD ".lake/build/bin/sinter-build")
+    else pure none
+  let args := args.filter (· != "--source")
   let (flags,args) := args.partition (fun x => x == "--allow-partial" || x == "--explore")
   let entry :: count :: names := args
-    | throw (IO.userError "usage: BenchFresh.lean [--allow-partial] [--explore] ENTRY N [DEP ...] APP")
+    | throw (IO.userError "usage: BenchFresh.lean [--source] [--allow-partial] [--explore] ENTRY N [DEP ...] APP")
   let some app := names.getLast? | throw (IO.userError "missing application module")
   let some n := count.toNat? | throw (IO.userError "expected a natural number")
   let planner ← IO.FS.realPath ((← IO.getEnv "SINTER_OPTIMIZE").getD ".lake/build/bin/sinter-optimize")
   let compiler ← IO.FS.realPath ((← IO.getEnv "SINTERC").getD ".lake/build/bin/sinterc")
-  for i in [1:4] do trial i entry app n names planner compiler flags.toArray
+  for i in [1:4] do trial i entry app n names planner compiler builder flags.toArray
