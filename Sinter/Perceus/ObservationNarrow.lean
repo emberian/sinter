@@ -464,6 +464,74 @@ private def Island.probe (a : Island) (ds : Array AnfFunDecl) :
   let mask := a.calls.toList.zipIdx.map fun ((g,_),k) => (g,selected.contains k)
   return some (best,⟨(root,Inline.size d.body,ts ++ extra.reverse),d.name,mask⟩)
 
+/-- A producer with no nested ANF call, PAP or dynamic application
+    can often collapse to its selected fields in one exposure. Use a
+    separate share of the proposal budget for this hypothesis. -/
+private structure Opportunity where
+  caller : Nat
+  target : Nat
+  cost : Nat
+  uses : Nat
+
+private def before (a b : Opportunity) : Bool :=
+  a.cost * b.uses ≤ b.cost * a.uses
+
+private def opportunity (ds : Array AnfFunDecl) (i size : Nat) (edges : List Nat) :
+    Option Opportunity := Id.run do
+  let mut best := none
+  for g in edges.eraseDups do
+    if g == i then continue
+    let some f := ds[g]? | continue
+    if !producer f then continue
+    let c := Specialize.count ⟨[f],0⟩
+    if c.calls != 0 || c.apply != 0 || c.pap != 0 then continue
+    let count := edges.count g
+    let offer : Opportunity := ⟨i,g,size + Inline.size f.body * count,count⟩
+    if best.all (fun b => !before b offer) then best := some offer
+  return best
+
+/-- Preserve the first half of a congested queue. For the remaining
+    slots take one inexpensive caller per producer before repeats,
+    ranking by syntax exposed per potentially displaced call. Fall
+    back to the original order for unfilled slots. Preserve relative
+    order on replay since inlining can observe earlier row edits. -/
+private def diverse {α : Type} (limit : Nat) (xs : List α)
+    (row : α → Nat) (probe : α → Option Opportunity) : List α := Id.run do
+  if xs.length ≤ limit || limit ≤ 1 then return xs.take limit
+  let keep := (limit+1)/2
+  let rest := xs.drop keep
+  let sorted := (rest.filterMap probe).mergeSort before
+  let mut seen : Std.HashSet Nat := {}
+  let mut chosen : Std.HashSet Nat := {}
+  let mut repeated := []
+  for p in sorted do
+    if chosen.size == limit-keep then break
+    if seen.contains p.target then repeated := p.caller::repeated
+    else
+      seen := seen.insert p.target
+      chosen := chosen.insert p.caller
+  for i in repeated.reverse do
+    if chosen.size == limit-keep then break
+    chosen := chosen.insert i
+  for x in rest do
+    if chosen.size == limit-keep then break
+    chosen := chosen.insert (row x)
+  return xs.take keep ++ rest.filter (fun x => chosen.contains (row x))
+
+private def rootBudget (ds : Array AnfFunDecl) (limits : Limits) (xs : List Nat) :=
+  diverse limits.maxRoots xs id fun i => do
+    let d ← ds[i]?
+    discard <| weight? limits.islandUnits d
+    let size := Inline.size d.body
+    guard (size ≤ 230)
+    let edges := (ordinals 230 d.body).filterMap (fun (g,direct) => if direct then some g else none)
+    opportunity ds i size edges
+
+private def exposureBudget (ds : Array AnfFunDecl) (xs : List Selection) :=
+  diverse 24 xs (·.site.1) fun p =>
+    let edges := p.mask.filterMap fun (g,selected) => if selected then some g else none
+    opportunity ds p.site.1 p.site.2.1 edges
+
 /-- Search an optional caller frontier. A whole-table search does one
     shallow prefilter pass. Only actual proposals need name collision
     checks against the other declarations. -/
@@ -475,16 +543,23 @@ def inspect (m : AnfModule) (limits : Limits := {}) (roots : Option (Array Nat) 
   let mut report : Inspection := {}
   let mut ranked := Array.replicate 4 ([] : List Selection)
   let mut names : Std.HashMap String Nat := {}
+  let mut eligible := []
   for k in [:roots.elim ds.size Array.size] do
-    if report.attempts ≥ limits.maxRoots || report.units ≥ limits.maxUnits then
-      report := {report with limited := true}
-      break
     let i := roots.elim k (fun rs => rs[k]!)
     report := {report with scanned := report.scanned + 1}
     let some d := ds[i]? | do
       report := {report with invalid := report.invalid + 1}
       continue
     if d.signature.returns.isSome || (scan ds i 230 230 d.body).isSome then continue
+    eligible := i::eligible
+  if eligible.length > limits.maxRoots then report := {report with limited := true}
+  let front := if roots.isSome then eligible.reverse.take limits.maxRoots else
+    rootBudget ds limits eligible.reverse
+  for i in front do
+    if report.units ≥ limits.maxUnits then
+      report := {report with limited := true}
+      break
+    let d := ds[i]!
     report := {report with attempts := report.attempts + 1}
     let room := min limits.islandUnits (limits.maxUnits-report.units)
     let some a := island? ds i d limits room | do
@@ -506,7 +581,7 @@ def inspect (m : AnfModule) (limits : Limits := {}) (roots : Option (Array Nat) 
   for d in ds do
     if let some n := names[d.name]? then names := names.insert d.name (n+1)
   let ordered := ranked[3]!.reverse ++ ranked[2]!.reverse ++ ranked[1]!.reverse
-  return {report with selected := (ordered.filter fun p => names[p.name]? == some 1).take 24}
+  return {report with selected := exposureBudget ds (ordered.filter fun p => names[p.name]? == some 1)}
 
 def selections (m : AnfModule) : List Selection := (inspect m).selected
 

@@ -70,6 +70,28 @@ def twice (k : Slots → Slots → Slots) (s : Slots) :=
   | none => s
   | some (_,next) => k next next
 
+def projected (o : Option (Nat × Nat)) (s : Slots) : Slots :=
+  if (o.map Prod.snd).getD 3 < s.tally then s else
+  match consume s with
+  | none => s
+  | some (_,next) => next
+
+-- When the plan has to expose a recursive kernel step, leave the read
+-- observer as a separate operation so it cannot claim the update's shell.
+def guarded (o : Option (Nat × Nat)) : Nat → Slots → Slots
+  | 0, s => s
+  | fuel+1, s =>
+    if (o.map Prod.snd).getD 3 < s.tally then s else
+    match consume s with
+    | none => s
+    | some (_,next) => guarded o fuel next
+
+def computed (o : Option (Nat × Nat)) (s : Slots) : Slots :=
+  if (o.map (fun p => p.1 * p.2)).getD 3 < s.tally then s else
+  match consume s with
+  | none => s
+  | some (_,next) => next
+
 private def checkPlan (src dst : Name) : MetaM Unit := do
   let .defnInfo d ← getConstInfo src | throwError "expected source"
   let (value,proof) ← ObservationOwnership.plan d
@@ -84,6 +106,14 @@ run_cmd liftTermElabM do
   checkPlan ``step `ConditionalOwnerTest.direct
   checkPlan ``report `ConditionalOwnerTest.send
   checkPlan ``loop `ConditionalOwnerTest.advance
+  checkPlan ``projected `ConditionalOwnerTest.field
+  checkPlan ``guarded `ConditionalOwnerTest.guardedStep
+  checkPlan ``computed `ConditionalOwnerTest.expr
+  for (n,keep) in [(`ConditionalOwnerTest.field,false),(`ConditionalOwnerTest.expr,true),
+                   (`ConditionalOwnerTest.guardedStep,true)] do
+    let .defnInfo d ← getConstInfo n | throwError "missing observation"
+    unless (d.value.find? (·.isConstOf ``Option.map)).isSome == keep do
+      throwError "unexpected optional observer in {n}"
   for n in [``snapshot,``constantFailure,``different,``twice] do
     let .defnInfo d ← getConstInfo n | throwError "missing control"
     unless ObservationOwnership.candidate (← getEnv) d do throwError "missed control {n}"
@@ -105,4 +135,5 @@ example : (advance 100 3 ⟨#[some 4,some 5,none],0,0⟩).tally = 9 := rfl
 #guard (snapshot ⟨#[some 7],0,19⟩).1.buf == #[some 7]
 #guard (snapshot ⟨#[some 7],0,19⟩).2.buf == #[none]
 #print axioms Sinter.Core.Observation.Ownership.transport
+#print axioms Sinter.Core.Observation.Ownership.decideMap
 end ConditionalOwnerTest

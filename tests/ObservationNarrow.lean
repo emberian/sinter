@@ -314,4 +314,56 @@ private def giant : AnfFunDecl :=
   return q.solved == 1 && q.readers == 0 && q.boundaries == 2 &&
     q.selected.map Selection.mask == [[(2,false),(2,true)]]
 
+
+-- Many nested projections on one producer should neither exclude a
+-- later cheap producer nor be displaced entirely by a diversity pass.
+-- The second family has only an outer-field client. Give it a distinct
+-- name and put both the producer and its client after the busy prefix.
+private def crowded (n : Nat) : AnfModule :=
+  let first := row "first" (reader 0)
+  let many := (List.range n).map fun i => row ("repeat" ++ toString i) (reader (i%2))
+  let simple := row "simple" <| .letVal 1 (.ctorBox 0 [.var 0,.scalar 53]) (.ret (.var 1))
+  let last := row "last" <| .letVal 1 (.directCall (n+2) [.var 0])
+    (.letVal 2 (.projField 1 1) (.ret (.var 2)))
+  ⟨[first,producer] ++ many ++ [simple,last],n+3⟩
+
+#guard Id.run do
+  let input := crowded 150
+  let q := inspect input
+  let t := plan input
+  return q.attempts == 128 && q.limited && q.selected.length == 24 &&
+    t.accepted.length == 24 && (t.accepted.map Prod.fst).contains input.entryFunc &&
+    (t.accepted.map Prod.fst).contains 0 &&
+    Specialize.rcMeasure input 29 == some (53,1) &&
+    Specialize.rcMeasure t.out 29 == some (53,0) &&
+    runRc t.out 0 29 == some (29,0)
+
+-- No saturation of the analysis budget here. The independent 24-site
+-- emission choice must also escape the prefix of identical targets.
+#guard Id.run do
+  let input := crowded 31
+  let q := inspect input
+  return q.attempts == 33 && !q.limited && q.selected.length == 24 &&
+    (q.selected.map (·.site.1)).contains input.entryFunc
+
+-- All reads here have exactly the same path. The late builder has two
+-- exits and costs more to expose. Sorting only by size would exclude it.
+#guard Id.run do
+  let pair := fun x => AnfExp.letVal 1 (.ctorBox 0 [x,.scalar 0]) (.ret (.var 1))
+  let first := row "cheap" (pair (.var 0))
+  let later := row "branch" (.ifScalar (.var 0) (pair (.scalar 23)) (pair (.scalar 42)))
+  let read := fun n target => row ("read" ++ toString n) <|
+    .letVal 1 (.directCall target [.var 0]) (.letVal 2 (.projField 1 0) (.ret (.var 2)))
+  let input : AnfModule := ⟨[first,later] ++ (List.range 34).map (fun n => read n 0) ++ [read 34 1],36⟩
+  let t := plan input
+  return t.accepted.length == 24 && t.accepted.any (fun s => s.1 == 36 && s.2.2 == [1]) &&
+    runRc t.out 36 1 == some (23,0) && runRc t.out 36 0 == some (42,0)
+
+-- Explicit caller frontiers remain in the requested order. A small
+-- frontier with exactly one slot should run the caller the user asked for.
+#guard Id.run do
+  let input := crowded 150
+  let ask := fun a b => (inspect input {maxRoots := 1} (some #[a,b])).selected.map (·.site.1)
+  return ask 0 input.entryFunc == [0] && ask input.entryFunc 0 == [input.entryFunc]
+
 end Sinter.Perceus.ObservationNarrow.Tests

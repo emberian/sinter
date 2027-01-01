@@ -504,6 +504,44 @@ def SourceLayout.rep (l : SourceLayout) (x : AnfVar) : SlotRep :=
 def SourceLayout.rawCount (l : SourceLayout) (x : AnfVar) :=
   ((l.slots.get x none).map fun p => p.1.rawCount).getD 0
 
+/-- A worker can return its argument directly on a guard and take apart
+that same record on the recursive edge. If it updates a contained array
+and feeds the rebuilt record straight back, splitting the edge would
+discard an available reuse token and allocate the record on loop exit.
+Recognize that boundary from the caller alone, including in sparse
+modular requests where the callee table is deliberately incomplete. -/
+private def recycles (f arg owner : Nat) : Nat → Vars → Option Nat → AnfExp → Bool
+  | 0,_,_,_ => false
+  | n+1,fields,slot,e =>
+    let go := recycles f arg owner n
+    match e with
+    | .cases x [.mk 0 false ps b] none =>
+      if x == owner && ps.length ≥ 2 then go ps none b else go fields slot b
+    | .cases _ as d =>
+      as.any (fun (.mk _ _ _ b) => go fields slot b) || d.any (go fields slot)
+    | .letVal v (.arraySetCow a ..) b _ =>
+      go fields (if fields.contains a then some v else slot) b
+    | .letVal v (.ctorBox 0 fs) (.tailCall g args) _ =>
+      f == g && args[arg]? == some (.var v) && fs.length == fields.length &&
+        slot.any (fun x => fs.contains (.var x))
+    | .letVal _ _ b _ => go fields slot b
+    | .ifScalar _ l r | .jp _ _ l r => go fields slot l || go fields slot r
+    | _ => false
+
+private def recycleAt (f : Nat) (d : AnfFunDecl) : Option (Nat × Nat) := do
+  -- Only a direct guard returning the incoming state. Other flows may
+  -- have observers that can take the fields without rebuilding a record.
+  let rec exit : Nat → AnfExp → Option Nat
+    | 0,_ => none
+    | n+1, .letVal _ _ b _ => exit n b
+    | n+1, .ifScalar _ l r | n+1, .jp _ _ l r => exit n l <|> exit n r
+    | _, .ret (.var x) => some x
+    | _, _ => none
+  let x ← exit 32 d.body
+  let i := (d.params.map Prod.fst).idxOf x
+  guard (i < d.params.length && recycles f i x 64 [] none d.body)
+  return (f,i)
+
 structure Config where
   ds : Table
   abi : Bool
@@ -512,6 +550,8 @@ structure Config where
   choose : Key → Bool
   recursive : Option Nat := none
   callerArity : Nat := 0
+  -- Target and argument whose updated record can reuse the incoming shell.
+  recycle : Option (Nat × Nat) := none
 
 structure Frame where
   id : Nat
@@ -780,21 +820,21 @@ private def callbackArgs (c : Config) (f : Nat) (xs : List Sym) :=
 -- The index changes between trips through a continuation. The worker
 -- must keep taking the current index, even when the first one is known.
 example :
-    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2,none⟩
     let key := fun i => callbackArgs c 1 [.pap 2 2 [.ref 0],.lit i]
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 0,.lit 8] := by decide +kernel
 
 -- The captured discriminator must survive even when it initially
 -- equals the changing index. Only the environment word is shared.
 example :
-    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2⟩
+    let c : Config := ⟨[],true,3,{},fun _ => true,some 0,2,none⟩
     let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.lit i,.ref 3]
     (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.ref 1,.ref 0] ∧
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
 
 -- Boxing a changing counter must not generate a worker per iteration.
 example :
-    let c : Config := ⟨[],true,3,{},fun w => w.arity == 2,some 0,2⟩
+    let c : Config := ⟨[],true,3,{},fun w => w.arity == 2,some 0,2,none⟩
     let key := fun i => callbackArgs c 1 [.pap 2 3 [.lit 7,.ref 3],.box 0 [.lit i,.ref 3]]
     (key 7).1 = [.pap 2 3 [.lit 7,.ref 0],.box 0 [.ref 1,.ref 0]] ∧
     (key 7).1 = (key 8).1 ∧ (key 8).2 = [.ref 3,.lit 8] := by decide +kernel
@@ -802,7 +842,7 @@ example :
 -- A six-argument loop with two equal actuals cannot shrink to five
 -- arguments and then tail-call its generic entry. Keep the slots distinct.
 example :
-    let c : Config := ⟨[],true,3,{},fun w => w.arity == 6,some 0,6⟩
+    let c : Config := ⟨[],true,3,{},fun w => w.arity == 6,some 0,6,none⟩
     let xs : List Sym := [.pap 2 2 [.ref 0],.ref 1,.ref 2,.ref 3,.ref 4,.ref 4]
     let (ps,vs) := callbackArgs c 1 xs
     ps = [.pap 2 2 [.ref 0],.ref 1,.ref 2,.ref 3,.ref 4,.ref 5] ∧
@@ -810,7 +850,16 @@ example :
 
 def edge (c : Config) (t : Cursor) (f : Nat) (xs : List Sym)
     (tail : Bool := false) : Option (Edge c t f xs) := do
-  let (ps,vs) := if c.abi then callbackArgs c f xs else workerArgs tail c.depth t.layout xs
+  -- Preserve only a single dynamic product. A static or higher-order
+  -- argument can unlock substantially more specialization downstream.
+  let keep := tail && c.recycle.any fun (g,i) => g == f &&
+    xs[i]?.any (fun x => x matches .box 0 (_::_::_)) &&
+    xs.zipIdx.all fun (x,j) => match x with
+      | .ref _ => true
+      | .box _ fs => i == j && fs.all (· matches .ref _)
+      | _ => false
+  let (ps,vs) := if keep then (inputs xs.length,xs)
+    else if c.abi then callbackArgs c f xs else workerArgs tail c.depth t.layout xs
   let w : Key := ⟨f,ps,vs.length⟩
   -- A tail call may only reuse stack arguments already supplied by its caller.
   let fitsStack := !tail || vs.length ≤ max 5 c.callerArity
@@ -1732,7 +1781,7 @@ structure Worker (ds : Table) (abi : Bool) (d : AnfFunDecl) (w : Key) where
   out : Index → AnfFunDecl
   keys : List Key
   arity : ∀ idx, (out idx).params.length = w.arity
-  ok : ∀ {src os idx i}, Oracle ⟨ds,abi,0,{},fun _ => false,none,0⟩ src os idx i keys → ∀ vs, w.arity = vs.length →
+  ok : ∀ {src os idx i}, Oracle ⟨ds,abi,0,{},fun _ => false,none,0,none⟩ src os idx i keys → ∀ vs, w.arity = vs.length →
     Rel i (E src (PureEnv.bindMany [] (d.params.map Prod.fst) (w.actual vs)) [] d.body)
       (E os (PureEnv.bindMany [] ((out idx).params.map Prod.fst) vs) [] (out idx).body)
 
@@ -1774,7 +1823,7 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
     | _ => pure ()
   if hs : inScopeArgs w.arity w.pattern then
     let c : Config := ⟨ds,abi,l.depth,.ofLayout d.layout,choose,
-      (if w = plain w.fn w.arity then none else some w.fn),w.arity⟩
+      (if w = plain w.fn w.arity then none else some w.fn),w.arity,recycleAt w.fn d⟩
     -- Explore deeper joins when the input fits the worker budget. On
     -- large modules a failed guess can duplicate its entire continuation.
     let tries := if (ds.drop l.maxWorkers).isEmpty then 8 else 3

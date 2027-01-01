@@ -191,16 +191,38 @@ private def route (e : Expr) : MetaM (Expr × Expr) := do
   known (← inferType proof) (← mkEq e (alt q))
   return (alt q,proof)
 
+/-- Decisions around the update often map a field out of an optional
+read and immediately ask for a fallback. Expose its two continuations
+before worker selection. Only ordinary projections occur on this path. -/
+private def observe? (env : Environment) (e : Expr) : MetaM (Option (Expr × Expr)) := do
+  unless e.isAppOfArity ``Option.getD 3 do return none
+  let mapped := e.appFn!.appArg!
+  unless mapped.isAppOfArity ``Option.map 4 do return none
+  let f := mapped.appFn!.appArg!
+  let some name := f.getAppFn.constName? | return none
+  let some info := env.getProjectionFnInfo? name | return none
+  unless f.getAppNumArgs == info.numParams && ObservationSynthesis.ordinary env name do return none
+  if hasSite env e then return none
+  let h ← mkAppM ``Sinter.Core.Observation.Ownership.decideMap #[f,mapped.appArg!,e.appArg!]
+  let some (_,_,rhs) := (← inferType h).eq? | return none
+  return some (rhs,h)
+
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d do throwError "no consuming option update"
   let source := d.value.replace fun e => do
     let step ← step? env e
     return mkApp e.appFn! step
+  -- Opening a recursive kernel step also exposes a shell that can be
+  -- reused by its recursive edge. Keep the preceding optional observer
+  -- separate there: a shared payload can otherwise take that reuse site.
+  let direct := source == d.value
   let hits ← IO.mkRef 0
   let ctx ← Simp.mkContext (config := {maxSteps := 4000,zeta := false,zetaDelta := false,iota := false})
     (congrTheorems := ← getSimpCongrTheorems)
   let (r,_) ← Simp.main source ctx (methods := {pre := fun e => do
+    if direct then
+      if let some (v,h) ← observe? env e then return .done {expr := v, proof? := some h}
     unless matchesSite env e && (← hits.get) < 8 do return .continue
     let (v,h) ← withTransparency .all (route e)
     hits.modify (· + 1)

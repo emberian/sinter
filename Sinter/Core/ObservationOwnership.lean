@@ -19,4 +19,11 @@ theorem transport {α β σ : Type} (consume : Option β → σ)
       (@Option.casesOn α (fun _ => σ) read (consume none) (fun x => consume (some (update x)))) := by
   by_cases h : stop <;> cases read <;> simp [h]
 
+universe u v
+
+/-- Pass a projected optional result directly to the consumer, including the fallback. -/
+theorem decideMap {α : Type u} {β : Type v} (f : α → β) (o : Option α) (d : β) :
+    (o.map f).getD d = @Option.casesOn α (fun _ => β) o d f := by
+  cases o <;> rfl
+
 end Sinter.Core.Observation.Ownership

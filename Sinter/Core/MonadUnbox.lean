@@ -4,6 +4,7 @@ import Sinter.Assurance.WorkerResults
 import Sinter.Perceus.CprUnbox
 import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationVirtual
+import Sinter.Perceus.ObservationEta
 import Sinter.Perceus.ObservationNarrow
 import Sinter.Perceus.ObservationState
 import Sinter.Perceus.ObservationOrder
@@ -710,7 +711,7 @@ def selectObservation (m : AnfModule) : Specialize.Bundle m :=
 def beforeOrders (m : AnfModule) : AnfModule × (Nat → Bool) :=
   let (base,ref) := prepare m
   let base := ObservationFoldWorker.run base
-  (ObservationVirtual.run base,ref)
+  (ObservationEta.run (ObservationVirtual.run base),ref)
 
 def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let (base,ref) := beforeOrders m
