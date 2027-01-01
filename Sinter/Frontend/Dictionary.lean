@@ -304,14 +304,12 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
     -- A state action is eligible only if all methods used to justify
     -- fusion keep their kernel implementations in this compilation.
     let redirects := indexAliases rules
-    let allowed := fun (n : KName) => ops.directives.isEmpty &&
-      (redirects.find? n).isNone && (opIndex.implementedBy n).isNone &&
-      !opIndex.hasBody n && !opIndex.hasBody (.str n "_unsafe_rec") &&
-      !(ops.foreignSlots.any fun p => p.1 == n)
+    let allowed := fun n => ops.directives.isEmpty && opIndex.keepsBody redirects n
     let cache := OleanLower.StateBind.table kernel allowed env.decls
     let normalize := OleanLower.prepareIndexed kernel allowed cache
     let prepare := fun ty v => exposeState kernel 64 ty (normalize v)
-    view := {index with prepareBody := prepare, reduceApp? := Dictionary.reduce? kernel}
+    let methods := kernel.methodView opIndex redirects
+    view := {index with prepareBody := prepare, reduceApp? := Dictionary.reduce? methods}
     unless ops.directives.isEmpty do
       let c ← certifiedRules env ops.directives
       view := {view with prepareBody := fun ty v => prepare ty (rewriteBody c v)}

@@ -1348,9 +1348,11 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
       | some prepared =>
         if opts.fast && opts.allowPartial && !process && !opts.freshRuntime && ops.directives.isEmpty then
           let v := prepared.get
-          let view := { v.executable with
-            prepareBody := Dictionary.prepare v.kernel, reduceApp? := Dictionary.reduce? v.kernel }
-          (verifyAllCsimps env).map fun rules => (view,v.operations,rules)
+          (verifyAllCsimps env).map fun rules =>
+            let methods := v.kernel.methodView v.operations (indexAliases rules)
+            let view := { v.executable with
+              prepareBody := Dictionary.prepare v.kernel, reduceApp? := Dictionary.reduce? methods }
+            (view,v.operations,rules)
         else Bootstrap.compilerInputs env allowPartial true ops
       | none => Bootstrap.compilerInputs env allowPartial (opts.mode == "compile-olean") ops
     let .ok (view, opIndex, csimps) := validation | do

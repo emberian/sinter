@@ -497,6 +497,9 @@ structure EraseSt where
   byteRanges : List (AnfVar × AnfVar) := []
   units : EraseUnits := {}
 
+private def EraseSt.methods (s : EraseSt) : CompileEnv :=
+  s.env.methodView s.operational s.csimpMap
+
 private def indexWorker (entry : CompiledFnEntry) (t : WorkerIndex) : WorkerIndex :=
   let m := t.workers
   let (i,ids) := m.ids.intern entry.constName
@@ -1846,17 +1849,6 @@ private def buildLiftedLocals (allCaps uniqueCaps : List (Nat × Binding))
       | none     => .erased
     | none => .erased
 
-/-- Specialize only syntactically closed values. Named locals introduced
-    by a recursor minor are captures too, independent of binder depth. -/
-private def closedAt (depth : Nat) : KExpr → Bool
-  | .bvar i => i < depth
-  | .fvar _ => false
-  | .app f a => closedAt depth f && closedAt depth a
-  | .lam _ t b | .forallE _ t b => closedAt depth t && closedAt (depth+1) b
-  | .letE _ t v b => closedAt depth t && closedAt depth v && closedAt (depth+1) b
-  | .proj _ _ x => closedAt depth x
-  | _ => true
-
 /-- Select a single representation throughout the export cone. Keep the
     generic ABI for an unresolved element, and for types whose arrays
     also cross a scanned byte conversion boundary. -/
@@ -2239,11 +2231,11 @@ private def hasEffectActual (env : CompileEnv) (formers : List Bool) :
 /-- Beta-specialization of closed callbacks, type parameters and
     concrete dictionaries. Keep a dummy type binder for each removed parameter, so
     the existing erasure mask applies unchanged to the original call. -/
-private def specializeValues (env : CompileEnv) (arrays effect : Bool) (i : Nat) :
+private def specializeValues (env methods : CompileEnv) (arrays effect : Bool) (i : Nat) :
     List KExpr → KExpr → KExpr → List (Nat × KExpr) × KExpr × KExpr
   | a :: args, .forallE n dom ty, .lam m t body =>
     let dict := closedAt 0 a && (extractHeadConst? dom).any fun c =>
-      (concreteWith? effect env c a).isSome && (structureCtor? env c).any fun cv =>
+      (concreteWith? effect methods c a).isSome && (structureCtor? env c).any fun cv =>
         (fieldTypes cv).any (fun t => !(binderTypes t).isEmpty) || (effect && methodRecord env cv)
     let elem := arrays && isTypeOrMotiveFormer dom && arrayParam 0 ty &&
       closedAt 0 a && (flatShape? env a).isSome
@@ -2262,11 +2254,11 @@ private def specializeValues (env : CompileEnv) (arrays effect : Bool) (i : Nat)
             extractHeadConst? dom == some (.mkSimple "Inhabited"))
       | _ => false
     if fixed then
-      let replace := fun e => liftBVar 0 1 (substBVar0 0 a e)
-      let (key,ty',b') := specializeValues env arrays effect (i+1) args (replace ty) (replace body)
+      let (key,ty',b') := specializeValues env methods arrays effect (i+1) args
+        (fixArgument a ty) (fixArgument a body)
       ((i,a) :: key, .forallE n (.sort .zero) ty', .lam m (.sort .zero) b')
     else
-      let (key,ty',b') := specializeValues env arrays effect (i+1) args ty body
+      let (key,ty',b') := specializeValues env methods arrays effect (i+1) args ty body
       (key, .forallE n dom ty', .lam m t b')
   | _, ty, b => ([],ty,b)
 
@@ -4619,8 +4611,9 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
       else if isPropInductive env structNm then
         k (.scalar 0)
       else
-        if let some e := reduceProjection? env expr then
-          return ← lowerExprCps fuel locals fvars (normalizeCore env 16 e) k
+        let methods := (← get).methods
+        if let some e := reduceProjection? methods expr then
+          return ← lowerExprCps fuel locals fvars (normalizeCore methods 16 e) k
         let field := (typeOf? env locals fvars structExpr).bind
           (projectionSlot? env structNm idx structExpr)
         lowerExprCps fuel locals fvars structExpr fun sAtom =>
@@ -4712,8 +4705,9 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
         lowerExprCps fuel locals fvars (betaApps head args) k
       | _ =>
         if let .proj .. := head then
-          if let some e := reduceProjection? env expr then
-            return ← lowerExprCps fuel locals fvars (normalizeCore env 16 e) k
+          let methods := (← get).methods
+          if let some e := reduceProjection? methods expr then
+            return ← lowerExprCps fuel locals fvars (normalizeCore methods 16 e) k
         lowerExprCps fuel locals fvars head fun fnAtom =>
           applyClosure (lowerExprListCps fuel locals fvars) fnAtom (typeOf? env locals fvars head) args k
 
@@ -5250,8 +5244,9 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     if let some (op,xs) := standardOp? s args then
       -- Sparse exports may omit the primitive dictionary definitions.
       -- Prefer the actual projected implementation whenever available.
-      if let some e := reduceProjection? env (KExpr.mkApps (.const nm []) args) then
-        let reduced := normalizeCore env 12 e
+      let methods := (← get).methods
+      if let some e := reduceProjection? methods (KExpr.mkApps (.const nm []) args) then
+        let reduced := normalizeCore methods 12 e
         let (h,ys) := reduced.getAppFnArgs
         if let .const n _ := h then
           if let some prim := lookupBuiltinByName? n then
@@ -5714,18 +5709,19 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         return ← lowerNatRecFixpoint fuel' locals fvars ty init step n [] k
     if let some rv := info.recursor then
       return ← lowerGeneralRec fuel' locals fvars rv args k
-    -- Kernel exports without an operational preparation hook use the same
-    -- structural reducer, including when a method has trailing arguments.
-    -- Large inherited records get a second projection attempt in the
-    -- pure optimizer. Process callbacks have a separate scoped expansion
-    -- after erasure, so preserve their smaller method boundaries.
-    -- Substitution can repeatedly expand the same method family across
-    -- many callers. Bound that extra work to small definition cones.
-    -- Large cones retain the original erasure and projection policy.
-    let expandMethods := !process && env.symbols.any (fun t => t.values.size ≤ 2048)
-    if !(← get).allowPartial || expandMethods then
-      if let some e := reduceProjectionWith? expandMethods env (KExpr.mkApps (.const nm []) args) then
-        return ← lowerExprCps fuel' locals fvars (normalizeCore env 16 e) k
+    -- Specialization can retain a closed dictionary even where expanding
+    -- its applied method would hide a call from processCallbacks. Only
+    -- open process methods that expose a function for a later argument.
+    let st ← get
+    let expandMethods := (!process || st.allowPartial) &&
+      env.symbols.any (fun t => t.values.size ≤ 2048)
+    let methods := st.methods
+    if !st.allowPartial || expandMethods then
+      let app := KExpr.mkApps (.const nm []) args
+      let projected := if process && expandMethods then methodClosure? methods app
+        else reduceProjectionWith? expandMethods methods app
+      if let some e := projected then
+        return ← lowerExprCps fuel' locals fvars (normalizeCore methods 16 e) k
     -- Apply a transparent alias to its original arguments *before* erasure.
     -- In particular liftM aliases the MonadLiftT projection. Its dictionary
     -- is the first runtime argument, while the projected method can itself
@@ -5742,7 +5738,8 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     if ((← get).allowPartial || (← get).units.pending.isSome) &&
         !args.isEmpty && (ColdPanic.arity? nm).isNone then
       if let some (.defn _ us ty v none) := info.decl then
-        let (fixed,t,b) := specializeValues env (← get).arrays.enabled (expandMethods && hasEffectActual env [] args ty) 0 args ty v
+        let effect := expandMethods && hasEffectActual methods [] args ty
+        let (fixed,t,b) := specializeValues env methods st.arrays.enabled effect 0 args ty v
         -- Recursive CPS code can create a different closed continuation
         -- at each call. Reuse an exact hit, but never start a fresh
         -- specialization of a declaration already being lowered.

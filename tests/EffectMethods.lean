@@ -48,6 +48,24 @@ private def concrete (owner : KName) (body : KExpr) :=
 #guard (concrete data (box data (tree 2))).isSome
 #guard (concrete parent (methods 10)).isNone
 
+-- The same inherited method can be passed on or applied immediately.
+private def send (d : KExpr) := KExpr.proj parent 0 (.proj child 0 d)
+private def view (ops : OpLookup := {}) (aliases : AliasIndex := .empty) :=
+  (env child (methods 10)).methodView ops aliases
+
+#guard methodClosure? (view {}) (send (ref inst)) == some (.lam .anonymous nat (tree 10))
+#guard (methodClosure? (view {}) (.app (send (ref inst)) (.bvar 0))).isNone
+#guard (methodClosure? (view {}) (send (box child
+  (box parent (.lam .anonymous nat (.bvar 1)))))).isNone
+#guard (methodClosure? (view {}) (send (box child
+  (box parent (.lam .anonymous nat (.fvar inst)))))).isNone
+#guard (methodClosure? (view {} (.single inst child)) (send (ref inst))).isNone
+#guard (methodClosure? (view {implementedBy := fun n => if n == inst then some child else none})
+  (send (ref inst))).isNone
+#guard (methodClosure? (view {hasBody := (· == inst.str "_unsafe_rec")}) (send (ref inst))).isNone
+#guard (methodClosure? (view {foreignSlots := [(inst,0)]}) (send (ref inst))).isNone
+#guard (methodClosure? (view {} (.single data child)) (send (ref inst))).isSome
+
 -- Closed instances must remain distinct in the worker key. The
 -- dynamic instance must retain its captured value at runtime.
 structure Ops (m : Type → Type) where
@@ -66,22 +84,8 @@ def sample (n : Nat) :=
   run left n + 3 * run right n + 5 * run localOps 1
 #guard (List.range 100).all fun n => sample n == 9*n+51
 
-end EffectMethods
-
-namespace EffectMethods
-open Sinter.Frontend
-
-private theorem removeDummy (e value : KExpr) (depth : Nat) :
-    substBVar0 depth value (liftBVar depth 1 e) = e := by
-  induction e generalizing depth <;> simp only [liftBVar, substBVar0, *]
-  case bvar i =>
-    by_cases le : depth ≤ i
-    · have ne : i+1 ≠ depth := by omega
-      have lt : i+1 > depth := by omega
-      simp [le, substBVar0, ne, lt]
-    · have ne : i ≠ depth := by omega
-      have lt : ¬ i > depth := by omega
-      simp [le, substBVar0, ne, lt]
+def process (args : List String) : IO Unit :=
+  IO.println (sample ((args.headD "0").toNat!))
 
 -- The exact single-slot operation in specializeValues. The check is
 -- syntactic, including beneath lambdas and lets. The compiler still
@@ -89,6 +93,6 @@ private theorem removeDummy (e value : KExpr) (depth : Nat) :
 theorem staticSlot (n : KName) (ty body actual placeholder : KExpr) :
     betaApps (.lam n (.sort .zero) (liftBVar 0 1 (substBVar0 0 actual body))) [placeholder] =
       betaApps (.lam n ty body) [actual] := by
-  exact removeDummy (substBVar0 0 actual body) placeholder 0
+  exact fixArgument_beta n ty body actual placeholder
 
 end EffectMethods

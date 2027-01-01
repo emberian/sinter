@@ -216,6 +216,25 @@ private def betaAux : List KExpr → KExpr → List KExpr → KExpr
 
 def betaApps (fn : KExpr) (args : List KExpr) : KExpr := betaAux args fn []
 
+/-- Keep a dummy erased binder after substituting a fixed worker argument.
+    The other parameters retain their original indices. -/
+def fixArgument (actual body : KExpr) := liftBVar 0 1 (substBVar0 0 actual body)
+
+private theorem removeDummy (e value : KExpr) (depth : Nat) :
+    substBVar0 depth value (liftBVar depth 1 e) = e := by
+  induction e generalizing depth <;> simp only [liftBVar, substBVar0, *]
+  case bvar i =>
+    by_cases le : depth ≤ i
+    · have ne : i+1 ≠ depth := by omega
+      have lt : i+1 > depth := by omega
+      simp [le, substBVar0, ne, lt]
+    · simp [le, substBVar0, show i ≠ depth by omega, show ¬ i > depth by omega]
+
+theorem fixArgument_beta (n : KName) (ty body actual placeholder : KExpr) :
+    betaApps (.lam n (.sort .zero) (fixArgument actual body)) [placeholder] =
+      betaApps (.lam n ty body) [actual] :=
+  removeDummy (substBVar0 0 actual body) placeholder 0
+
 theorem tooth_beta_prefix :
     let l := KExpr.lam .anonymous (.sort .zero)
     let e := l (l (l (.app (.app (.bvar 2) (.bvar 1)) (.bvar 3))))
@@ -408,7 +427,8 @@ private def accessor : KExpr → Bool
   | .proj .. => true
   | _ => false
 
-def reduceProjectionWith? (wide : Bool) (env : CompileEnv) (e : KExpr) : Option KExpr := do
+private def projection? (env : CompileEnv) (e : KExpr) :
+    Option (KName × Nat × KExpr × List KExpr) := do
   let (head,args) := e.getAppFnArgs
   let (p,extra) ← match head with
     | .proj .. => some (head,args)
@@ -419,8 +439,55 @@ def reduceProjectionWith? (wide : Bool) (env : CompileEnv) (e : KExpr) : Option 
       pure (betaApps b args).getAppFnArgs
     | _ => none
   let .proj owner i obj := p | none
+  return (owner,i,obj,extra)
+
+private def project? (wide : Bool) (env : CompileEnv)
+    (owner : KName) (i : Nat) (obj : KExpr) (extra : List KExpr) : Option KExpr := do
   let field ← normalizeProj? env owner i (← expose? wide env 32 obj)
   return betaApps field extra
+
+def reduceProjectionWith? (wide : Bool) (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  let (owner,i,obj,extra) ← projection? env e
+  project? wide env owner i obj extra
+
+/-- Named locals introduced by a recursor minor are captures too,
+    independent of binder depth. -/
+def closedAt (depth : Nat) : KExpr → Bool
+  | .bvar i => i < depth
+  | .fvar _ => false
+  | .app f a => closedAt depth f && closedAt depth a
+  | .lam _ t b | .forallE _ t b => closedAt depth t && closedAt (depth+1) b
+  | .letE _ t v b => closedAt depth t && closedAt depth v && closedAt (depth+1) b
+  | .proj _ _ x => closedAt depth x
+  | _ => true
+
+/-- Only expose a method when projection and application leave a function
+    for the continuation. A fully applied computation keeps its call boundary. -/
+def methodClosure? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+  let (owner,i,obj,extra) ← projection? env e
+  if closedAt 0 obj && (structureCtor? env owner).any (methodRecord env) then
+    match project? true env owner i obj extra with
+    | some fn@(.lam ..) => some fn
+    | _ => none
+  else none
+
+theorem methodClosure_projects {env : CompileEnv} {e fn : KExpr}
+    (h : methodClosure? env e = some fn) :
+    reduceProjectionWith? true env e = some fn ∧ ∃ n t b, fn = .lam n t b := by
+  unfold methodClosure? at h
+  unfold reduceProjectionWith?
+  cases hp : projection? env e with
+  | none => simp [hp] at h
+  | some p =>
+    obtain ⟨owner,i,obj,extra⟩ := p
+    by_cases ok : closedAt 0 obj = true ∧ (structureCtor? env owner).any (methodRecord env) = true
+    case neg => simp [hp,ok] at h
+    cases hq : project? true env owner i obj extra with
+    | none => simp [hp,hq,ok] at h
+    | some f =>
+      cases f <;> simp [hp,hq,ok] at h
+      subst fn
+      simp [hq]
 
 def reduceProjection? (env : CompileEnv) (e : KExpr) : Option KExpr :=
   reduceProjectionWith? false env e

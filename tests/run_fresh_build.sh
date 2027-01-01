@@ -7,6 +7,29 @@ builder=${SINTER_BUILD:-.lake/build/bin/sinter-build}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 mkdir -p "$d/src"
+# Closed dictionaries can specialize independently. Captured arguments and
+# an operational replacement must survive under the same process entry.
+cat >"$d/src/Methods.lean" <<'LEAN'
+structure ReaderOps (m : Type → Type) where
+  lift : Nat → m Nat
+structure Methods (m : Type → Type) extends ReaderOps m
+abbrev ReaderN (α : Type) := Nat → α
+def readWith {m : Type → Type} (ops : Methods m) (x : Nat) := ops.lift x
+def left : Methods ReaderN := ⟨⟨fun x y => x + 2*y⟩⟩
+def right : Methods ReaderN := ⟨⟨fun x y => 3*x + y⟩⟩
+@[implemented_by right] def installed : Methods ReaderN := left
+def main (args : List String) : IO Unit := do
+  let n := (args.headD "0").toNat!
+  let captured : Methods ReaderN := ⟨⟨fun x y => x+y+n⟩⟩
+  let f := readWith left n
+  let g := readWith installed n
+  let h := readWith captured n
+  IO.println (f 5 + 7 * g 3 + 11 * h 1)
+LEAN
+"$builder" "$d/src" Methods --entry main --allow-partial --attempts 0 --brief -o "$d/methods"
+for n in 0 1 17 1000; do
+  [[ $(timeout 10 "$d/methods" "$n") == $((44*n+42)) ]]
+done
 cat >"$d/src/Leaf.lean" <<'LEAN'
 def leaf (n : Nat) := n + 3
 initialize leafState : IO.Ref Nat ← IO.mkRef (leaf 4)

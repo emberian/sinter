@@ -112,6 +112,19 @@ def AliasIndex.find? (idx : AliasIndex) (n : KName) : Option KName :=
   | .single src dst => if src == n then some dst else none
   | .many table => table.find? n
 
+/-- The kernel body can justify opening this definition only if the
+    executable lookup does not redirect it or supply its own body. -/
+def OpLookup.keepsBody (ops : OpLookup) (aliases : AliasIndex) (n : KName) : Bool :=
+  (aliases.find? n).isNone && (ops.implementedBy n).isNone &&
+  !ops.hasBody n && !ops.hasBody (.str n "_unsafe_rec") &&
+  !(ops.foreignSlots.any fun p => p.1 == n)
+
+/-- Only used for inspecting methods. All runtime calls still use the
+    original environment, including its operational implementations. -/
+def CompileEnv.methodView (env : CompileEnv) (ops : OpLookup) (aliases : AliasIndex) : CompileEnv :=
+  { env with symbols := none, findDecl? := fun n =>
+      if ops.keepsBody aliases n then env.findDecl? n else none }
+
 /-- Reverse insertion preserves the first hit of ordered rewrite tables. -/
 def indexAliases (rules : List (KName × KName)) : AliasIndex :=
   match rules with
