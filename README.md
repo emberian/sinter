@@ -2,9 +2,40 @@
 
 Sinter is a compiler written in Lean 4. It reads Lean `.olean` files and emits native x86-64, AArch64 or WebAssembly code. On Linux x86-64 it can produce a freestanding static executable directly, without generating C or running a system linker. Programs that call foreign libraries use a [dynamic executable](#calling-c-from-lean) instead.
 
-Use the [Lean fork](https://github.com/emberian/lean4-sinter/tree/lean4-sinter-v4.37.1) to build an existing project, add a [Lake facet](#add-a-lake-facet) to choose targets explicitly, or use [`sinterc`](#compiler-commands) directly. See the [measurements](#linux-measurements) for build, execution and proof-checking results.
+Start with [`sinter-build`](#compile-a-lean-source-file) for a fresh build from source. For an existing Lake project, use the [Lean fork](#install-the-lean-toolchain-on-linux-x86-64) or add a [Lake facet](#add-a-lake-facet). For prebuilt modules and other targets, see [compiler commands](#compiler-commands) and [measurements](#linux-measurements).
 
 > **Kernel trust.** The fork’s `lean` and `leanchecker` trust successful conversion answers from the bundled `providers/bin/sinterc`. The worker, code generator and native code it runs are part of the trusted base. Set `LEAN_SINTER_WORKER=off` to disable worker reduction. For an independent check, replay the built modules with stock Lean. [Verification scope](#verification-scope) describes what the compiler checks.
+
+## Compile a Lean source file
+
+On Linux x86-64 with stock Lean v4.37.1, a C compiler, GNU coreutils and
+`curl`, run this from the repository root. The [preparation script](host/prepare-source.sh)
+downloads seven pinned [Trjitt inputs](host/trjitt-inputs.sha256) for the
+compiler and verifies their checksums. For an offline build, set
+`SINTER_TRJITT_SRC` to a local [checkout of the pinned revision](https://github.com/emberian/trjitt/tree/d4705351543bee11a0c889a69591e6e75f63a284).
+
+```sh
+bash host/prepare-source.sh
+lake build sinter-build sinterc
+lake env .lake/build/bin/sinter-build . tests.observations.Dispatch \
+  --entry Dispatch.run -o app --report plan.json
+./app 3
+# 178
+```
+
+Here `.` is the source root, `tests.observations.Dispatch` names
+[the file](tests/observations/Dispatch.lean), and `Dispatch.run` is the
+`Nat → Nat` function to compile. The launcher follows local imports, looks
+for verified replacements and checks the emitted code. `plan.json` records
+the entry it compiled, the proposals it tried and where the build spent time.
+Only build trusted sources. Lean can execute code during elaboration and
+initialization.
+
+Use `--plan-only --report plan.json` in place of `-o app --report plan.json`
+to inspect the optimizer's choices. Add `--compare-native` to an executable
+build to compare the original and selected machine code and see compiler
+phase times for both. See the [source build guide](tests/observations/README.md#build-from-source)
+for import handling, project limitations and fresh comparisons with stock Lean.
 
 ## Install the Lean toolchain on Linux x86-64
 
@@ -254,9 +285,10 @@ differential testing independently of the performance packs.
 
 ## Compiler commands
 
-On Linux x86-64, build the compiler and put the local binaries on your path.
+On Linux x86-64, prepare the standalone inputs, build the compiler and put the local binaries on your path.
 
 ```sh
+bash host/prepare-source.sh
 lake build sinterc sinter-ir-plugin libsinter_meta_jit
 export PATH="$PWD/.lake/build/bin:$PATH"
 ```
@@ -294,17 +326,8 @@ This opt-in path checks a Lean equality for the new entry before passing
 it to Sinter. Ordinary `compile-olean` does not run the source search.
 
 ```sh
-lake build sinterc sinter-optimize sinter-build
+lake build sinterc sinter-optimize
 lake env .lake/build/bin/sinter-optimize App --entry run -o app --report plan.json
-```
-
-For a [fresh source build](tests/observations/README.md#build-from-source),
-give the source directory and a module name. The launcher follows local
-imports and records frontend timings alongside the optimization report.
-
-```sh
-lake env .lake/build/bin/sinter-build . tests.observations.Dispatch \
-  --entry Dispatch.run -o app --report plan.json
 ```
 
 `batch --stdin` accepts one command or JSON argument array per line. Use `--incremental` for unchanged library inputs. The live daemon accepts `PING`, `INSPECT`, `PATCH_DECL`, `ADD_RULE`, `RUN`, `CHECK` and `QUIT` for trusted projects.
@@ -332,6 +355,12 @@ For [interactive optimization](tests/observations/Search.md#from-a-live-question
 lake build Sinter sinter-check-env
 .lake/build/bin/sinter-check-env
 ```
+
+To exercise the Stage 0 compiler, native ELF builder and fixture checks
+on Linux x86-64 with Python 3 available for the test harness, run
+`bash tests/run_self_bootstrap_gate.sh --preflight`.
+This checks the compiled import graph used by the fixtures. The full
+gate also builds the proof modules and requires Stage 2 byte equality.
 
 The [environment auditor](Sinter/EnvAudit.lean) checks built modules for proof dependencies outside `propext`, `Classical.choice` and `Quot.sound`, foreign bindings and implementation overrides. IP88’s full library audit covered **107,491 declarations, including 49,725 theorems, across 489 modules with zero P0 findings**. These counts describe that build. IP66 also recorded a build above the 3.0 GB memory target and could not identify the peak child.
 

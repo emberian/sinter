@@ -214,17 +214,26 @@ implementation first.
 {"op":"plan","name":"Dispatch.run"}
 {"op":"plan","name":"Dispatch.run","explore":true,"skip":["block"],"detail":true}
 {"op":"plan","name":"Dispatch.run","prefer":"_recurrence","skip":["block"]}
+{"op":"plan","name":"Dispatch.run","attempts":12,"blockWidth":8,"wakeups":0}
 {"op":"intervene","name":"Dispatch.run","attempts":32,"explore":true,"variants":[{"skip":["block"]},{"skip":["_guard"]},{"skip":["block","_guard"]}]}
 ```
 
 The session spends up to 12 attempts by default, with a maximum of 96.
-It discards temporary declarations after each request. `winners` refers
-to cuts surviving the entry link. `alternatives` reports locally checked
+Use `wakeups` (0–4,096) and `blockWidth` (0 or 2–64) to control caller
+retries and block search. Intervention variants inherit these controls
+and `explore` unless overridden. Keep these values fixed across the
+controls when comparing joint effects.
+
+The session discards temporary declarations after each request.
+`winners` includes components of the cuts surviving the entry link.
+The short reply shows up to six. `exposedBy` distinguishes a helper
+exposed by two separate cuts. `alternatives` reports locally checked
 terms. Their scores estimate source expression cost. The counts include
 rows omitted from the short reply. `missing` gives the first unresolved
 premise for each displayed conditional offer. `detail` expands the
 sample and includes the entry theorem and its axioms. A truncated result
-can already contain a working implementation.
+can already contain a working implementation. The flag also covers
+residual definitions left unvisited and loop trials skipped for budget.
 
 Pass `replayFlags` as argv items to `lean --run tools/SinterOptimize.lean` after the
 module name. Keep the same imports, including extra law modules via
