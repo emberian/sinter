@@ -4787,6 +4787,14 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
             return ← lowerFixpoint fuel' locals fvars α mot intro none [x] k
     if s == "Nat.rec" && args.length >= 4 then
       let major := args[3]!
+      -- Sparse matchers use a function-valued Nat.rec and immediately
+      -- supply a default continuation. Building every predecessor's
+      -- discarded closure makes a repeated case split quadratic.
+      let extra := args.drop 4
+      if let some arm := Assurance.natCaseStep? (omitClosureArg (← get).world)
+          args[1]! args[2]! extra then
+        let term := Assurance.elimExpr "Nat" .cases [] args[0]! major args[1]! arm extra
+        return ← lowerExprCps fuel' locals fvars term k
       if let some p := NatTail.plan? env args[0]! args[1]! args[2]! (args.length - 4) then
         match p with
         | .loop plan =>

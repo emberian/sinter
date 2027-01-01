@@ -165,4 +165,64 @@ def foldRule (l : Loop) :
         refine .branch (b := decide (i < n)) (lookup_bind _ _ _) ?_
         simpa only [Loop.frame,testEnv,lt,decide_true,↓reduceIte] using H.next i lt
 
+/-- A sparse case split constructs an alternative continuation for
+    each predecessor, without inspecting its IH. Only discard delayed
+    values: the zero arm, successor result and final argument must all
+    be genuine lambdas under the current erasure policy. -/
+def natCaseStep? (skipped : KExpr → Bool) (zero step : KExpr) (extra : List KExpr) :
+    Option KExpr :=
+  match zero, step, extra with
+  | .lam _ zty _, .lam p pty (.lam _ _ (body@(.lam _ sty _))), [.lam _ aty _] =>
+    if skipped zty || skipped sty || skipped aty then none else
+      -- Inverse weakening checks the whole body, including domains
+      -- and nested binders. No free occurrence of the IH can survive.
+      let arm := substBVar0 0 (.sort .zero) body
+      if liftBVar 0 1 arm = body then some (.lam p pty arm) else none
+  | _, _, _ => none
+
+private theorem undoWeakening (depth : Nat) (value e : KExpr) :
+    substBVar0 depth value (liftBVar depth 1 e) = e := by
+  induction e generalizing depth with
+  | bvar i =>
+    by_cases h : depth ≤ i
+    · have hn : i + 1 ≠ depth := by omega
+      simp [liftBVar,substBVar0,h,show i + 1 > depth by omega,hn]
+    · simp [liftBVar,substBVar0,h,show i ≠ depth by omega,show ¬ i > depth by omega]
+  | _ => simp_all only [liftBVar,substBVar0]
+
+/-- Supply an arbitrary recursive result under the predecessor binder. -/
+def supplyIH (step ih : KExpr) : KExpr :=
+  match step with
+  | .lam p pt (.lam _ _ body) => .lam p pt (substBVar0 0 ih body)
+  | _ => step
+
+theorem natCaseStep?_sound {skipped : KExpr → Bool} {zero step reduced : KExpr} {extra}
+    (ok : natCaseStep? skipped zero step extra = some reduced) (ih : KExpr) :
+    supplyIH step ih = reduced := by
+  unfold natCaseStep? at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  dsimp only at ok
+  split at ok <;> try contradiction
+  rename_i h
+  cases Option.some.inj ok
+  unfold supplyIH
+  simp only
+  congr 1
+  exact (congrArg (substBVar0 0 ih) h).symm.trans (undoWeakening _ _ _)
+
+/-- For every interpretation of a predecessor minor and every encoding
+    of the IH, the checked step makes the dependent fold a single case.
+    This also covers function-valued motives with a delayed default. -/
+theorem natCaseStep?_rec.{u} {skipped : KExpr → Bool} {zero step reduced : KExpr} {extra}
+    (ok : natCaseStep? skipped zero step extra = some reduced)
+    {motive : Nat → Sort u} (base : motive 0)
+    (encode : ∀ i, motive i → KExpr) (arm : KExpr → ∀ i, motive (i+1)) (n : Nat) :
+    Nat.rec (motive := motive) base
+      (fun i ih => arm (supplyIH step (encode i ih)) i) n =
+      Nat.casesOn (motive := motive) n base (arm reduced) := by
+  cases n with
+  | zero => rfl
+  | succ n => simp only [natCaseStep?_sound ok]
+
 end Sinter.Assurance
