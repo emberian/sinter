@@ -279,32 +279,38 @@ private def parents (bs : Array Flow) : Parents :=
 private def wake (p : Parents) (ds : Changes) : List Nat :=
   (Std.HashSet.ofList (ds.flatMap fun d => p[d.1]?.getD [])).toList
 
-private def changes (bs : Array Flow) (a : Array RegSet) (todo : List Nat) : Changes :=
+@[specialize] private def collectChanges {α : Type} (step : Array RegSet → α → RegSet)
+    (bs : Array α) (a : Array RegSet) (todo : List Nat) : Changes :=
   todo.filterMap fun i => do
     let b ← bs[i]?
     let old := a[i]?.getD []
-    let new := transfer a b
+    let new := step a b
     if withPtrEq new old (fun _ => new == old) (by intro h; simp [h]) then none
     else some (i,new)
+
+private abbrev changes := collectChanges transfer
 
 private def install (a : Array RegSet) (ds : Changes) :=
   ds.foldl (fun t d => t.setIfInBounds d.1 d.2) a
 
-private def iterate (bs : Array Flow) (p : Parents) :
+@[specialize] private def iterate {α : Type} (step : Array RegSet → α → RegSet) (bs : Array α) (p : Parents) :
     Nat → Array RegSet → List Nat → Option (List RegSet)
   | 0,_,_ => none
   | n+1,a,todo =>
-    let ds := changes bs a todo
+    let ds := collectChanges step bs a todo
     if ds.all (fun d => sameRows d.2 (a[d.1]?.getD [])) then some a.toList
-    else iterate bs p n (install a ds) (wake p ds)
+    else iterate step bs p n (install a ds) (wake p ds)
 
-private def solveSparse (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
+@[specialize] private def sparseWith {α : Type} (step : Array RegSet → α → RegSet)
+    (plan : Array Flow → Array α) (blocks : List Flow) : Nat → List RegSet → Option (List RegSet)
   | 0,_ => none
   | n+1,ins =>
     let next := blocks.map (transfer ins.toArray)
     if (next.zip ins).all (fun (r,old) => sameRows r old)
     then some ins
-    else iterate blocks.toArray (parents blocks.toArray) n next.toArray (List.range blocks.length)
+    else iterate step (plan blocks.toArray) (parents blocks.toArray) n next.toArray (List.range blocks.length)
+
+private abbrev solveSparse := sparseWith transfer id
 
 private theorem parents_mem (bs : Array Flow) {i j : Nat} {b : Flow}
     (hi : bs[i]? = some b) (hj : j ∈ b.succs) (lt : j < bs.size) :
@@ -338,7 +344,7 @@ private theorem changes_mem {bs : Array Flow} {a : Array RegSet} {todo : List Na
     (cov : Covers bs a todo) (i : Nat) (x : RegSet) :
     (i,x) ∈ changes bs a todo ↔
     ∃ b, bs[i]? = some b ∧ transfer a b = x ∧ x ≠ a[i]?.getD [] := by
-  rw [changes,List.mem_filterMap]
+  rw [changes,collectChanges,List.mem_filterMap]
   constructor
   · rintro ⟨j,_,h⟩
     cases e : bs[j]? with
@@ -436,7 +442,7 @@ private theorem stable_iff {bs : Array Flow} {a : Array RegSet} {todo : List Nat
 
 private theorem iterate_eq (bs : Array Flow) (n : Nat) (a : Array RegSet) (todo : List Nat)
     (size : a.size = bs.size) (cov : Covers bs a todo) :
-    iterate bs (parents bs) n a todo = solveList bs.toList n a.toList := by
+    iterate transfer bs (parents bs) n a todo = solveList bs.toList n a.toList := by
   induction n generalizing a todo with
   | zero => rfl
   | succ n ih =>
@@ -451,12 +457,12 @@ private theorem solveSparse_eq (bs : List Flow) (n : Nat) (ins : List RegSet) :
   cases n with
   | zero => rfl
   | succ n =>
-    rw [solveSparse,solveList]
-    dsimp only
+    rw [solveSparse,sparseWith,solveList]
+    dsimp only [id_eq]
     rw [iterate_eq _ _ _ _ (by simp) (by
       intro i b h _
       simpa using (Array.getElem?_eq_some_iff.mp h).choose)]
-    simp only [transfer_eq,List.toList_toArray,sameRows,membership_eq]
+    simp only [transfer_eq,sameRows,membership_eq]
 
 -- One successor makes the first union a reversal when the live row is
 -- distinct. The second union reverses it back, excluding the current
@@ -492,7 +498,7 @@ private theorem join_distinct (xs ys : RegSet) (nd : ys.Nodup) :
       apply List.filter_congr
       intro r hr
       have ne : r ≠ y := by rintro rfl; exact (List.nodup_cons.mp nd).1 hr
-      simp [ne,Ne.symm ne]
+      simp [ne]
     have e := ih (y::xs) rest
     rw [skip] at e
     simpa [h,joinRegs,List.reverse_cons] using e
@@ -540,6 +546,126 @@ private theorem nodupTransfer (a : Array RegSet) (b : Flow) (ok : b.uses.Nodup) 
   simp only [transfer_eq]
   exact join_nodup _ ok _
 
+-- Keep the two static exclusion sets together. They are attached to a
+-- block once, independently of how often its successors wake it up.
+private structure Prepared where
+  block : Flow
+  blocked : Membership
+
+private def prepare (b : Flow) : Prepared :=
+  let xs := b.defs ++ b.uses
+  let blocked := if lowRegs xs then Membership.dense (WfFast.bits 16 xs)
+    else Membership.sparse (Std.HashSet.ofList xs)
+  ⟨b,blocked⟩
+
+private theorem blocked_eq (b : Flow) (x : VReg) :
+    (prepare b).blocked.has x = (b.defs.contains x || b.uses.contains x) := by
+  simp only [prepare]
+  split
+  · simp [Membership.has,WfFast.has_bits]
+  · simp [Membership.has]
+
+private def keep (denied : Membership) (xs tail : RegSet) :=
+  xs.foldr (fun r acc => if denied.has r then acc else r :: acc) tail
+
+private theorem keep_eq (b : Flow) (xs tail : RegSet) :
+    keep (prepare b).blocked xs tail = retain b.defs b.uses tail xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [keep, List.foldr_cons, blocked_eq, retain] at *
+    rw [ih]
+
+-- Successor rows are duplicate-free after the initial transfer.
+-- Stable union puts the first row before fresh entries in the second.
+-- Preserve exactly that order and the original order of local uses.
+private def applyPlan (a : Array RegSet) (p : Prepared) : RegSet :=
+  match p.block.succs with
+  | [] => p.block.uses
+  | [i] => keep p.blocked (a[i]?.getD []) p.block.uses
+  | [i,j] =>
+    let x := a[i]?.getD []
+    let y := a[j]?.getD []
+    let seen := membership x
+    let extra := y.foldr (fun r acc =>
+      if seen.has r || p.blocked.has r then acc else r :: acc) p.block.uses
+    keep p.blocked x extra
+  | _ => transfer a p.block
+
+private theorem second_eq (b : Flow) (x y : RegSet) :
+    y.foldr (fun r acc =>
+      if (membership x).has r || (prepare b).blocked.has r then acc else r :: acc) b.uses =
+    retain b.defs b.uses b.uses (y.filter fun r => !x.contains r) := by
+  induction y with
+  | nil => rfl
+  | cons r ys ih =>
+    rw [List.foldr_cons,ih,membership_eq,blocked_eq,List.filter_cons]
+    cases x.contains r <;> simp [retain]
+
+private theorem applyPlan_eq (a : Array RegSet) (ok : ∀ xs ∈ a, xs.Nodup) (b : Flow) :
+    applyPlan a (prepare b) = transfer a b := by
+  have block : (prepare b).block = b := rfl
+  unfold applyPlan
+  split
+  next h =>
+    change b.succs = _ at h
+    rw [← narrow_eq a ok]
+    simp only [narrow,h,block]
+  next h =>
+    change b.succs = _ at h
+    rw [← narrow_eq a ok,keep_eq]
+    simp only [narrow,h,block]
+  next h =>
+    change b.succs = _ at h
+    rw [← narrow_eq a ok,keep_eq]
+    simp only [narrow,h,block,second_eq]
+  · rfl
+
+private theorem preparedChanges_eq (bs : Array Flow) (a : Array RegSet) (todo : List Nat)
+    (rows : ∀ xs ∈ a, xs.Nodup) :
+    collectChanges applyPlan (bs.map prepare) a todo = changes bs a todo := by
+  unfold changes collectChanges
+  congr 1
+  funext i
+  rw [Array.getElem?_map]
+  cases bs[i]? <;> simp [applyPlan_eq a rows]
+
+-- Installation is extensionally equal to updating every block, so
+-- every new successor row is distinct. Incoming seeds need not be.
+private theorem runPrepared_eq (bs : Array Flow) (uses : ∀ b ∈ bs, b.uses.Nodup)
+    (n : Nat) (a : Array RegSet) (todo : List Nat)
+    (size : a.size = bs.size) (cov : Covers bs a todo) (rows : ∀ xs ∈ a, xs.Nodup) :
+    iterate applyPlan (bs.map prepare) (parents bs) n a todo = iterate transfer bs (parents bs) n a todo := by
+  induction n generalizing a todo with
+  | zero => rfl
+  | succ n ih =>
+    rw [iterate,iterate,preparedChanges_eq bs a todo rows]
+    dsimp only
+    rw [install_eq size cov]
+    have next : ∀ xs ∈ bs.map (transfer a), xs.Nodup := by
+      intro xs hx
+      obtain ⟨b,h,rfl⟩ := Array.mem_map.mp hx
+      exact nodupTransfer _ _ (uses b h)
+    rw [ih _ _ (by simp) (wake_covers size cov) next]
+
+private abbrev solvePrepared := sparseWith applyPlan (Array.map prepare)
+
+private theorem solvePrepared_eq (bs : List Flow) (uses : ∀ b ∈ bs, b.uses.Nodup)
+    (fuel : Nat) (ins : List RegSet) :
+    solvePrepared bs fuel ins = solveSparse bs fuel ins := by
+  cases fuel with
+  | zero => rfl
+  | succ n =>
+    rw [solvePrepared,solveSparse,sparseWith,sparseWith]
+    dsimp only [id_eq]
+    rw [runPrepared_eq _ (by simpa using uses) _ _ _ (by simp) (by
+      intro i b h _
+      simpa using (Array.getElem?_eq_some_iff.mp h).choose) (by
+      simp only [List.mem_toArray]
+      intro xs hx
+      obtain ⟨b,h,rfl⟩ := List.mem_map.mp hx
+      exact nodupTransfer _ _ (uses b h))]
+
 private def solveNarrow (bs : List Flow) : Nat → List RegSet → Option (List RegSet)
   | 0,_ => none
   | k+1,a =>
@@ -574,6 +700,7 @@ without changing the order of rows, convergence predicate, or fuel. -/
 def solveLive (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :=
   if blocks.length ≤ 128 && blocks.all (fun b => (b.defs.drop 32).isEmpty && (b.uses.drop 32).isEmpty)
     then if simple blocks ins then solveNarrow blocks fuel ins else solveList blocks fuel ins
+    else if blocks.all (fun b => decide b.uses.Nodup) then solvePrepared blocks fuel ins
     else solveSparse blocks fuel ins
 
 theorem solveLive_eq (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :
@@ -585,7 +712,11 @@ theorem solveLive_eq (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :
       simp [simple,List.all_eq_true] at h
       exact narrow_ok _ _ _ (fun xs hx => (h.2 xs hx).2) h.1
     · rfl
-  · exact solveSparse_eq _ _ _
+  · split
+    next h =>
+      simp [List.all_eq_true] at h
+      exact (solvePrepared_eq _ h _ _).trans (solveSparse_eq ..)
+    · exact solveSparse_eq ..
 
 -- Independently reconstruct the live-through set at each call PC. The
 -- output token indexes the emitter's cache. The result is born after the

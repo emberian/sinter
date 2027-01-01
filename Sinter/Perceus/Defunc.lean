@@ -155,13 +155,73 @@ private def scan (ds : Array AnfFunDecl) (f : Nat) (layout : FieldLayout) :
 
 private abbrev Groups := Std.HashMap Node (List Label)
 
-private def groups (s : Flow) : Groups := Id.run do
-  let mut out : Groups := {}
-  for (x,k) in s.labels do
-    let id := root s.parents x
-    let ks := out[id]?.getD []
-    if !ks.contains k then out := out.insert id (k :: ks)
-  return out
+-- The label order is observable in the generated dispatch. Keep that
+-- order, using a separate index for first-insertion tests. In particular,
+-- do not enumerate the index to assign constructor tags.
+private abbrev Seen := Std.HashSet (Node × Label)
+
+private def add (key : Node) (k : Label) (s : Groups × Seen) : Groups × Seen :=
+  let (g,seen) := s
+  let (hit,seen) := seen.containsThenInsert (key,k)
+  let out := if hit then g else g.insert key (k :: g.getD key [])
+  (out,seen)
+
+private def groups (s : Flow) : Groups :=
+  (s.labels.foldl (fun acc (x,k) => add (root s.parents x) k acc) (∅,∅)).1
+
+private instance : LawfulBEq Node where
+  rfl := by intro x; cases x <;> simp [BEq.beq, instBEqNode.beq]
+  eq_of_beq := by
+    intro x y h
+    cases x <;> cases y <;> simp [BEq.beq, instBEqNode.beq] at h <;> simp_all
+
+private def Agrees (s : Groups × Seen) : Prop :=
+  ∀ x k, (x,k) ∈ s.2 ↔ k ∈ s.1.getD x []
+
+private theorem add_agrees (s : Groups × Seen) (h : Agrees s) (key : Node) (k : Label) :
+    Agrees (add key k s) := by
+  rcases s with ⟨g,seen⟩
+  intro x l
+  simp only [add, Std.HashSet.containsThenInsert_fst, Std.HashSet.containsThenInsert_snd,
+    Std.HashSet.mem_insert, beq_iff_eq, Prod.mk.injEq]
+  specialize h x l
+  simp only at h
+  split
+  · next hit =>
+      rw [← h]
+      have had := Std.HashSet.contains_iff_mem.mp hit
+      exact or_iff_right_of_imp (by rintro ⟨rfl,rfl⟩; exact had)
+  · rw [Std.HashMap.getD_insert]
+    by_cases eq : key = x
+    · subst key
+      simp [h, eq_comm]
+    · simp [eq,h]
+
+/-- The index permits skipping a scan, but never changes the order
+    of first occurrences. A dispatch tag is an index in this list. -/
+private theorem groups_order (s : Flow) (seed : Groups × Seen) (h : Agrees seed) :
+    (s.labels.foldl (fun acc (x,k) => add (root s.parents x) k acc) seed).1 = s.labels.foldl (fun (out : Groups) (x,k) =>
+      let key := root s.parents x
+      let ks := out.getD key []
+      if ks.contains k then out else out.insert key (k :: ks)) seed.1 := by
+  induction s.labels generalizing seed with
+  | nil => rfl
+  | cons a as ih =>
+    obtain ⟨x,k⟩ := a
+    simp only [List.foldl_cons]
+    rw [ih _ (add_agrees _ h _ _)]
+    rcases seed with ⟨g,seen⟩
+    have hit := h (root s.parents x) k
+    simp only at hit
+    simp only [add,Std.HashSet.containsThenInsert_fst,Std.HashSet.contains_iff_mem,hit,
+      List.contains_iff_mem]
+
+private theorem groups_spec (s : Flow) :
+    groups s = s.labels.foldl (fun (out : Groups) (x,k) =>
+      let key := root s.parents x
+      let ks := out.getD key []
+      if ks.contains k then out else out.insert key (k :: ks)) ∅ :=
+  groups_order s (∅,∅) (by intro _ _; simp)
 
 private abbrev Fields := List (Node × Nat × Option Node)
 private abbrev Slots := Std.HashMap (Node × Nat) (Option Node)
@@ -178,11 +238,89 @@ private def relocate (moved : List Node) (slots : Slots) (keys : Keys) : Fields 
       out := (x,i,slots.getD (x,i) none) :: out
   return out
 
+/-- A class only needs work when it gains a new connection. Retain
+    uncalled labels and unresolved calls so a later merge can pair them. -/
+private structure Bucket where
+  labels : List Label := []
+  apps : List App := []
+
+/-- Given the internal equations, the two products traversed by
+    `merge` below suffice, even if labels occur in both buckets.
+    A relation can impose different obligations for each arity. -/
+private theorem merge_coverage (old now : Bucket) (R : Label → App → Prop)
+    (left : ∀ k ∈ old.labels, ∀ a ∈ old.apps, R k a)
+    (right : ∀ k ∈ now.labels, ∀ a ∈ now.apps, R k a) :
+    (∀ k ∈ old.labels ++ now.labels, ∀ a ∈ old.apps ++ now.apps, R k a) ↔
+    (∀ k ∈ old.labels, ∀ a ∈ now.apps, R k a) ∧
+    (∀ k ∈ now.labels, ∀ a ∈ old.apps, R k a) := by
+  simp only [List.mem_append]
+  constructor
+  · exact fun all => ⟨fun k hk a ha => all k (.inl hk) a (.inr ha),
+                       fun k hk a ha => all k (.inr hk) a (.inl ha)⟩
+  · rintro ⟨toRight,toLeft⟩ k (hk|hk) a (ha|ha)
+    · exact left k hk a ha
+    · exact toRight k hk a ha
+    · exact toLeft k hk a ha
+    · exact right k hk a ha
+
+private abbrev Index := Std.HashMap Node Bucket
+
+/-- Every matching call must agree with every matching worker. Each
+    argument which is a variable (and the result) can use one common
+    representative for subsequent calls of the same shape. Scalar
+    positions carry no value node, hence the mask is part of the key. -/
+private def pair (ds : Array AnfFunDecl) (labels : List Label) (calls : List App) :
+    Scan Unit := do
+  if labels.isEmpty || calls.isEmpty then return
+  let mut pivots : Std.HashMap (List Bool) (Option Label) := {}
+  for a in calls do
+    let mask := a.args.map fun | .var _ => true | .scalar _ => false
+    let apply := fun (g,n) => do
+      connect a.fn ((formals g ds[g]!).drop n) a.args
+      link (.localVar a.fn a.dst) (.result g)
+    match pivots[mask]? with
+    | some (some pivot) => apply pivot
+    | some none => pure ()
+    | none =>
+      let mut pivot := none
+      for (g,n) in labels do
+        if n + a.args.length == ds[g]!.params.length then
+          apply (g,n)
+          pivot := some (g,n)
+      pivots := pivots.insert mask pivot
+
+private def initial (s : Flow) : Index := Id.run do
+  let mut index : Index := {}
+  for (x,ks) in groups s do index := index.insert x {labels := ks}
+  for a in s.calls do
+    let x := root s.parents a.clos
+    let b := index.getD x {}
+    index := index.insert x {b with apps := a :: b.apps}
+  return index
+
+/-- Move each losing bucket directly to its final root for this round.
+    Internal pairs have already been visited. Only pairs crossing the
+    merge can introduce new equations. New unions enter the next round,
+    just like the field equations. -/
+private def merge (ds : Array AnfFunDecl) (parents : Forest) (moved : List Node)
+    (index : Index) : Scan Index := do
+  let mut pending := index
+  for x in moved do
+    let some old := pending[x]? | continue
+    let y := root parents x
+    pending := pending.erase x
+    if let some now := pending[y]? then
+      pair ds old.labels now.apps
+      pair ds now.labels old.apps
+      pending := pending.insert y ⟨old.labels ++ now.labels, old.apps ++ now.apps⟩
+    else pending := pending.insert y old
+  return pending
+
 /-- Resolve field aliases and the remaining arguments of dynamic calls
     together. Every changing round joins two previously separate classes. -/
-private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys → Scan Unit
-  | 0, _, _, _ => failure
-  | fuel+1, pending, slots, keys => do
+private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys → Option Index → Scan Unit
+  | 0, _, _, _, _ => failure
+  | fuel+1, pending, slots, keys, previous => do
     let s ← get
     set {s with moved := []}
     let find := root s.parents
@@ -200,33 +338,15 @@ private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys �
       | none =>
         table := table.insert key y
         indices := indices.insert owner (i :: indices.getD owner [])
-    let sets := groups s
-    -- Calls of the same arity and scalar mask constrain the same set
-    -- of formals. Connect the first call to all matching workers and
-    -- subsequent calls to one of them. Each variable and the result
-    -- are then in the same classes as in the full Cartesian product.
-    -- A scalar carries no node, so its position must agree as well.
-    let mut pivots : Std.HashMap (Node × List Bool) (Option Label) := {}
-    for a in s.calls do
-      let cls := find a.clos
-      let mask := a.args.map fun | .var _ => true | .scalar _ => false
-      let key := (cls,mask)
-      let apply := fun (g,n) => do
-        connect a.fn ((formals g ds[g]!).drop n) a.args
-        link (.localVar a.fn a.dst) (.result g)
-      match pivots[key]? with
-      | some (some pivot) => apply pivot
-      | some none => pure ()
-      | none =>
-        let mut pivot := none
-        for (g,n) in sets[cls]?.getD [] do
-          if n + a.args.length == ds[g]!.params.length then
-            apply (g,n)
-            pivot := some (g,n)
-        pivots := pivots.insert key pivot
+    let index ← match previous with
+      | none => do
+        let index := initial s
+        for (_,b) in index do pair ds b.labels b.apps
+        pure index
+      | some index => merge ds s.parents s.moved index
     let moved := (← get).moved
     unless moved.isEmpty do
-      close ds fuel (relocate moved table indices) table indices
+      close ds fuel (relocate moved table indices) table indices (some index)
 
 private def flood (es : List (Node × Node)) : Nat → Std.HashSet Node → Option (Std.HashSet Node)
   | 0, _ => none
@@ -334,7 +454,7 @@ private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option Slo
     for (d,f) in m.funcs.zipIdx do
       if f == m.entryFunc || exports.contains f then expose (.result f :: formals f d)
       scan ds f d.layout fuel d.body
-    close ds 128 (← get).fields {} {}
+    close ds 128 (← get).fields {} {} none
   let (_,s) ← act.run {}
   let chosen ← select ds s
   guard (!chosen.isEmpty)

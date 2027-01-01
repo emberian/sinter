@@ -38,5 +38,32 @@ private def family (i : Nat) :=
 #guard (List.range 24).all family
 #guard agrees diamond [[1,1], [1,2,1,3], [3,2]]
 #guard agrees diamond [(List.range 44).map Nat.toUInt16, [], []]
+
+-- Force the sparse path. Both widely separated identifiers and two
+-- distinct registers with the same low bits survive the indexed joins.
+private def sparse : List Flow :=
+  let wide := ((List.range 34).map fun i => (64*i).toUInt16) ++ [65535]
+  [row [17] [3,64] [1,2], row wide [] [], row [64,1,65535,2,3] [] []] ++
+    List.replicate 127 (row [] [] [])
+
+private def sparseSeed : List RegSet := List.replicate sparse.length []
+
+#guard solveLive sparse 2 sparseSeed == none
+#guard solveLive sparse 3 sparseSeed == solveList sparse 3 sparseSeed
+#guard ((solveLive sparse 3 sparseSeed).bind List.head?) ==
+  some (((List.range 34).filterMap fun i =>
+    if i == 1 then none else some (64*i).toUInt16) ++ [65535,1,2,17])
+
+-- Malformed seeds are legal arguments to the specification, including
+-- missing successor rows, duplicates, and out-of-range successor indices.
+private def sparseInputs (rows : List RegSet) : Bool :=
+  let cycle := [row [14,21] [1,2] [1],row [65535,15] [9] [0,2],
+    row [14] [15] [3,17,900]] ++ sparse
+  let duplicates := row [1,1] [3] [0,1] :: sparse
+  (List.range 8).all fun fuel =>
+    [cycle,duplicates].all fun bs => solveLive bs fuel rows == solveList bs fuel rows
+
+#guard sparseInputs [[],[7,7,63,65535],[]]
+#guard sparseInputs sparseSeed
 #print axioms Sinter.Ir.Liveness.solveLive_eq
 end NarrowLiveness

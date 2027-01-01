@@ -1164,9 +1164,6 @@ theorem blockSlices_eq_windows : @blockSlicesList = @blockSlices := by
   funext fn
   simp only [blockSlicesList,blockSlices,slicesFrom,slicesList_eq_windows,ite_self]
 
-private def u16LeBytes (w : UInt16) : List UInt8 :=
-  [(w &&& 0xFF).toUInt8, ((w >>> 8) &&& 0xFF).toUInt8]
-
 private theorem word_roundtrip (w : UInt64) :
     w.toUInt8.toUInt64 |||
     ((w >>> 8).toUInt8.toUInt64 <<< 8) |||
@@ -1217,12 +1214,79 @@ def fromSlots (ss : Array SinterSlot) (b : ByteArray) (ext : Array UInt64)
     (hb : encodeOps ss.toList = b) (he : SinterSlot.extensions ss = ext) :
     Decode ss.size.toUInt32 b ext :=
   if h : ss.size.toUInt32.toNat = ss.size then
-    ⟨fun _ => some (ss.toList, true), by
+    -- All reads of a published function share the same immutable list.
+    let answer := some (ss.toList, true)
+    ⟨fun _ => answer, by
+      dsimp only [answer]
       subst b ext
       unfold inspectSlots
       rw [h, ← Array.length_toList (xs := ss), decode_encode ss.toList _ 0 (ext_correct ss)]
       simp⟩
   else .raw
+
+-- The kernel can reduce a structural list of bytes. Native construction
+-- instead writes both words directly into the final, unshared slab.
+-- Quantifying over the encoder isolates this equality from the instruction
+-- definitions, including the assumptions used by their decoding proofs.
+private def packWords (encode : SinterSlot → UInt64 × UInt64) (slots : Array SinterSlot) : ByteArray :=
+  ⟨⟨slots.toList.foldr (init := []) fun s tail =>
+    let (lo,hi) := encode s
+    prependWord lo (prependWord hi tail)⟩⟩
+
+@[inline] private def pushWord (bytes : ByteArray) (w : UInt64) : ByteArray :=
+  bytes.push w.toUInt8 |>.push (w >>> 8).toUInt8 |>.push (w >>> 16).toUInt8
+    |>.push (w >>> 24).toUInt8 |>.push (w >>> 32).toUInt8 |>.push (w >>> 40).toUInt8
+    |>.push (w >>> 48).toUInt8 |>.push (w >>> 56).toUInt8
+
+@[inline] private def writeSlot (encode : SinterSlot → UInt64 × UInt64)
+    (bytes : ByteArray) (s : SinterSlot) : ByteArray :=
+  let (lo,hi) := encode s
+  pushWord (pushWord bytes lo) hi
+
+@[inline] private def writeWords (encode : SinterSlot → UInt64 × UInt64)
+    (slots : Array SinterSlot) : ByteArray :=
+  slots.foldl (writeSlot encode) (ByteArray.emptyWithCapacity (16 * slots.size))
+
+@[csimp] theorem packWords_direct : @packWords = @writeWords := by
+  funext enc slots
+  have aux (xs : List SinterSlot) (bs : ByteArray) :
+      (xs.foldl (writeSlot enc) bs).data.toList =
+        bs.data.toList ++ (packWords enc ⟨xs⟩).data.toList := by
+    induction xs generalizing bs with
+    | nil => simp [packWords]
+    | cons s xs ih =>
+      rw [List.foldl_cons, ih]
+      simp only [writeSlot, pushWord, ByteArray.data_push, Array.toList_push, packWords,
+        List.foldr_cons, prependWord, List.append_assoc, List.cons_append, List.nil_append]
+  apply ByteArray.ext
+  apply Array.ext'
+  rw [writeWords, ← Array.foldl_toList, aux]
+  rfl
+
+private def packArgs (lo hi : VReg → UInt8) (args : Array VReg) : ByteArray :=
+  ⟨⟨args.toList.flatMap fun w => [lo w,hi w]⟩⟩
+
+-- Keep the consumer ABI of ofSlots. A direct Array.foldl here infers a
+-- borrowed last argument, which changes the convention at every caller.
+@[inline] private def writeArgs (lo hi : VReg → UInt8) (args : Array VReg) : ByteArray :=
+  args.toList.foldl (fun bs w => (bs.push (lo w)).push (hi w))
+    (ByteArray.emptyWithCapacity (2 * args.size))
+
+@[csimp] theorem packArgs_direct : @packArgs = @writeArgs := by
+  funext lo hi args
+  have aux (xs : List VReg) (bs : ByteArray) :
+      (xs.foldl (fun b w => (b.push (lo w)).push (hi w)) bs).data.toList =
+        bs.data.toList ++ xs.flatMap (fun w => [lo w,hi w]) := by
+    induction xs generalizing bs with
+    | nil => simp
+    | cons s xs ih =>
+      rw [List.foldl_cons, ih]
+      simp only [ByteArray.data_push, Array.toList_push, List.flatMap_cons,
+        List.append_assoc, List.cons_append, List.nil_append]
+  apply ByteArray.ext
+  apply Array.ext'
+  rw [writeArgs, aux]
+  rfl
 
 /-- Build a `SinterFunc` from structured `Array SinterSlot` into packed slabs in $O(N)$ structural `List`
     concatenation (Tomar `2611.00373` kernel-WHNF discipline: zero quadratic `ByteArray.push`/`set!`
@@ -1230,8 +1294,7 @@ def fromSlots (ss : Array SinterSlot) (b : ByteArray) (ext : Array UInt64)
 def ofSlots (name : String) (arity : UInt8) (retTy : ValTy)
     (regTypes : Array ValTy) (blocks : Array SinterBlock)
     (slots : Array SinterSlot) (args : Array VReg) : SinterFunc :=
-  let argsList := args.toList.flatMap u16LeBytes
-  let ops := encodeOps slots.toList
+  let ops := packWords SinterSlot.encodeSlot slots
   let ext := SinterSlot.extensions slots
   { name
     numRegs  := regTypes.size.toUInt16
@@ -1241,7 +1304,7 @@ def ofSlots (name : String) (arity : UInt8) (retTy : ValTy)
     opExt    := ext
     opsSlab  := ops
     decoded  := fromSlots slots ops ext rfl rfl
-    argsSlab := ByteArray.mk { toList := argsList }
+    argsSlab := packArgs (fun w => (w &&& 0xFF).toUInt8) (fun w => ((w >>> 8) &&& 0xFF).toUInt8) args
     blocks
     regTypes }
 
