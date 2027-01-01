@@ -356,13 +356,13 @@ theorem ValRel.congr_live {h h' : RcHeap}
     ∀ {v : RcVal} {pv : PureVal}, ValRel h v pv → ValRel h' v pv
   | _, _, .scalar n => .scalar n
   | _, _, .ctor hrc hcell hf =>
-    let ⟨rc', hrc', hcell'⟩ := hpres _ _ _ hrc hcell
+    let ⟨_, hrc', hcell'⟩ := hpres _ _ _ hrc hcell
     .ctor hrc' hcell' (ValRelList.congr_live hpres hf)
   | _, _, .pap hrc hcell hf =>
-    let ⟨rc', hrc', hcell'⟩ := hpres _ _ _ hrc hcell
+    let ⟨_, hrc', hcell'⟩ := hpres _ _ _ hrc hcell
     .pap hrc' hcell' (ValRelList.congr_live hpres hf)
   | _, _, .array hrc hcell hf =>
-    let ⟨rc', hrc', hcell'⟩ := hpres _ _ _ hrc hcell
+    let ⟨_, hrc', hcell'⟩ := hpres _ _ _ hrc hcell
     .array hrc' hcell' (ValRelList.congr_live hpres hf)
 
 theorem ValRelList.congr_live {h h' : RcHeap}
@@ -2048,8 +2048,9 @@ theorem dropSound (p : PureVal) : DropSpec p := by
 
 /-! ## Linear contexts and structural comparison
 
-A transient loan is readable by the initial sequence of duplications only.
-Every other step expires it. Stable borrows are pinned outside the activation.
+A transient loan may be duplicated after earlier duplications and pure
+branch decisions. Any consuming step expires it. The branch condition must
+itself be owned or stably borrowed. Stable borrows are pinned outside the activation.
 -/
 abbrev Vars := List AnfVar
 abbrev Params := List (AnfVar × BorrowMode)
@@ -2214,7 +2215,10 @@ def checkStep (D : Decls) (go : Next) (js : Joins) (c : Ctx) (p : AnfExp) :
     | _ => false
   | .ifScalar a l r => match p with
     | .ifScalar u m n => decide (u = a) && c.peek a &&
-      go js c.clear m l && go js c.clear n r
+      -- Selecting an arm only peeks at the condition. No owner has
+      -- moved and no heap cell has changed, so projected fields remain
+      -- available for a branch-local dup. Consuming steps still clear.
+      go js c m l && go js c n r
     | _ => false
   | .cases x alts d => match p with
     | .cases y bs f => decide (y = x) && c.peek (.var x) &&
@@ -4271,8 +4275,8 @@ private theorem jpSound {k i : Nat} {xs : Vars} {f d : AnfExp}
 
 private theorem ifSound {k : Nat} {l r a b : AnfExp} (ih : Sim D E n k)
     (m : Match h R pe s c e) (bank : Bank h R T e) (ok : JOk D c.borrowed pe pj rj js)
-    (hx : c.peek u = true) (hl : checkAt D k js c.clear a l = true)
-    (hr : checkAt D k js c.clear b r = true)
+    (hx : c.peek u = true) (hl : checkAt D k js c a l = true)
+    (hr : checkAt D k js c b r = true)
     (ev : evalPureExp (n+1) D pe pj (.ifScalar u a b) = some pv) :
     Result E rj (.ifScalar u l r) h e R T pv := by
   obtain ⟨he,_,w,hw,hv⟩ := m.read hx
@@ -4283,10 +4287,10 @@ private theorem ifSound {k : Nat} {l r a b : AnfExp} (ih : Sim D E n k)
   dsimp only at ev
   split at ev
   · rename_i ha
-    apply resultPre Frame.refl (ih hl m.clear bank ok ev)
+    apply resultPre Frame.refl (ih hl m bank ok ev)
     intro k v g hg; simp only [evalRcExp,he,Bind.bind,Except.bind,ha,↓reduceIte]; exact hg
   · rename_i ha
-    apply resultPre Frame.refl (ih hr m.clear bank ok ev)
+    apply resultPre Frame.refl (ih hr m bank ok ev)
     intro k v g hg; simp only [evalRcExp,he,Bind.bind,Except.bind,ha]; exact hg
 
 private theorem retSound (m : Match h R pe s c e) (bank : Bank h R T e)

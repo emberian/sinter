@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.RepIso
 import Sinter.Perceus.CprUnbox
+import Sinter.Perceus.ObservationFoldWorker
+import Sinter.Perceus.ObservationVirtual
 
 /-! Scalar replacement before ownership inference. The input is closed-slot
     Join-ANF. A ref is usable only through a checked operation or a direct
@@ -571,6 +573,9 @@ private def prepare (m : AnfModule) : AnfModule × (Nat → Bool) :=
 
 def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let (base,ref) := prepare m
+  let base := ObservationFoldWorker.run base
+  -- Expose the consumers while constructor fields are still available.
+  let base := ObservationVirtual.run base
   let workers := CprUnbox.run base fuel
   (lowerResults? workers ref <|> CprUnbox.lower? workers).getD base
 

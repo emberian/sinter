@@ -12,6 +12,7 @@ import Sinter.Frontend.World
 import Sinter.Frontend.NatTail
 import Sinter.Perceus.TmcAndLayout
 import Sinter.Perceus.RecordUpdate
+import Sinter.Perceus.ObservationProject
 import Sinter.Perceus.Structured
 import Sinter.Perceus.Prune
 import Sinter.Core.MonadUnbox
@@ -6056,10 +6057,35 @@ theorem continuation_consumes_payload :
     let b := AnfExp.letVal 4 (.applyN (.var 0) [.var 3]) (.ret (.var 4))
     (ownedUses #[] [] (.cases 1 [.mk 0 false [3] b] none)).contains 1 = true := rfl
 
+/-- A closed read-only case expression can keep its scrutinee on loan.
+    Perceus duplicates the one selected field at its eventual return.
+    Consuming an entire box before knowing which edge is selected can
+    acquire every sibling and then release all but one. Allow only
+    primitive tests and numeric operations before returning a field,
+    the original scrutinee, or an immediate. Keep prior ABI constraints. -/
+private def selectsOnly (parent : Nat) (fields : List Nat) : AnfExp → Bool
+  | .ret (.var x) => x == parent || fields.contains x
+  | .ret (.scalar _) => true
+  | .letVal x (.runtimeCall (.numeric _) _) b _ | .letVal x (.prim ..) b _ =>
+    x != parent && !fields.contains x && selectsOnly parent fields b
+  | .ifScalar _ t e => selectsOnly parent fields t && selectsOnly parent fields e
+  | _ => false
+
+private def choiceParent? : AnfExp → Option Nat
+  | .cases x arms none => do
+    guard (arms.all fun | .mk _ _ vs b => selectsOnly x vs b)
+    let fieldChoices := arms.foldl (fun n arm => match arm with
+      | .mk _ false vs b => n + (vs.filter (fun v => expMentionsVar v b)).length
+      | _ => n) 0
+    guard (1 < fieldChoices)
+    return x
+  | _ => none
+
 def promoteOwned (table : Array AnfFunDecl) (d : AnfFunDecl) : AnfFunDecl :=
   let uses := ownedUses table d.layout.rawReads d.body
+  let loan := choiceParent? d.body
   {d with params := d.params.map fun (v,mode) =>
-    (v, if mode == .owned || uses.contains v then .owned else .borrowed)}
+    (v, if mode == .owned || (loan != some v && uses.contains v) then .owned else .borrowed)}
 
 private def promoteStub (a : LowerM.CallTable) (_ : Unit) (d : AnfFunDecl) :=
   promoteOwned a.stubs d
@@ -6402,13 +6428,58 @@ private def compactLifted? (schedule : UnitLower.Schedule) (rt : Nat)
     (edit : AnfFunDecl → AnfExp) (ds : List AnfFunDecl) :=
   schedule.map (fun d => freshenDecl {d with body := edit d}) ds
 
+/-- A process receives data, unlike an open library which may receive
+    a callback naming an arbitrary slot. No new slots are exposed to
+    library callers. The proof is about pure ANF evaluation on the
+    admitted inputs, independently of native process effects. -/
+structure ProcessPlan (m : AnfModule) where
+  out : AnfModule
+  sound : ∀ xs, Structured.processArgs xs → ∀ v,
+    (∃ i, evalPureModule i m xs = some v) ↔ (∃ i, evalPureModule i out xs = some v)
+
+private def processRound? (m : AnfModule) (l : Sinter.Perceus.Specialize.Limits) :
+    Option (ProcessPlan m) := do
+  -- Leave ordinary specializations alone. An argv element passed into
+  -- an indirect fold is enough to defeat the open-ABI analysis globally.
+  guard (PrivateSlots.infer id m.funcs m.entryFunc 32 (Array.replicate m.funcs.length [])).isNone
+  let pick := fun (w : Sinter.Perceus.Specialize.Key) =>
+    w.arity ≤ 5 || w.pattern.any (fun x => x matches .pap ..)
+  if safe : PrivateSlots.dataSafe m.funcs then
+    match hd : m.funcs[m.entryFunc]? with
+    | none => none
+    | some _ =>
+      let b ← Sinter.Perceus.Specialize.Hybrid.buildFor? m l pick Structured.processArgs
+        (fun extra xs hx => PrivateSlots.independentData safe hd extra xs (hx _)) 12
+      return ⟨b.out,b.sound⟩
+  else none
+
+/-- Give a single owned process root a second opportunity to specialize
+    calls exposed by its callback workers. Charge both rounds against one
+    worker budget. All unsuccessful checks keep the prior implementation. -/
+def processCallbacks (m : AnfModule) (exports : List (String × Nat)) (ownEntry : Bool) :
+    ProcessPlan m := Id.run do
+  let original : ProcessPlan m := ⟨m,fun _ _ _ => Iff.rfl⟩
+  unless ownEntry do return original
+  let [(_,root)] := exports | return original
+  unless root == m.entryFunc && m.funcs[root]?.any (·.params.length == 1) do return original
+  let l : Sinter.Perceus.Specialize.Limits := {depth := 9, fuseCases := true}
+  let some first := processRound? m l | return original
+  let ready := Sinter.Perceus.Specialize.reduceAdapters true first.out l l.inlineDepth
+  let ok := fun xs hx v => (first.sound xs hx v).trans
+    (Sinter.Perceus.Specialize.reduceAdapters_sound true l xs v l.inlineDepth first.out)
+  let remaining := l.maxWorkers - (ready.funcs.length - m.funcs.length)
+  let some next := processRound? ready {l with maxWorkers := remaining} | return ⟨ready,ok⟩
+  return ⟨next.out,fun xs hx v => (ok xs hx v).trans (next.sound xs hx v)⟩
+
 def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (exports : List (String × Nat)) (used : Bool)
     (runtimeFuncs : Array SinterFunc) (fuel : Nat) (ownEntry := false) (structured := false)
     (profileHeap := false) (schedule : UnitLower.Schedule := {}) : ExecutableArtifact × LowerStore :=
   -- Expanding a single source operation into word operations can make
   -- the ANF spine much deeper than the input. Budget the actual tree,
   -- including ownership operations inserted before SSA construction.
+  let opt := (processCallbacks opt exports ownEntry).out
   let (opt,exports) := pruneUnreachableAnf opt exports
+  let opt := ObservationProject.run opt
   let prunedSize := opt.funcs.length
   -- A closed producer or case continuation is still visible here.
   -- After specializing it, put the renamed slots on the residual lets
