@@ -1,0 +1,268 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Elab.ObservationFinite
+import Sinter.Elab.ObservationFactor
+import Sinter.Elab.ObservationAbstract
+import Sinter.Elab.ObservationRelink
+import Sinter.Elab.ObservationGuard
+import Sinter.Elab.ObservationSpine
+
+/-!
+# Entry-driven observation synthesis
+
+Discover a cut of the reachable definition graph. Rebuild callers by
+congruence, deriving a theorem about the user's entry. A miss leaves
+the entry untouched. This does not use csimp to publish the local links.
+-/
+set_option autoImplicit false
+namespace Sinter.Elab.ObservationAuto
+open Lean Meta Elab Command ObservationSynthesis
+
+private structure Pack where
+  head : Name
+  laws : Array Name
+  deriving Inhabited
+
+private initialize packs : SimpleScopedEnvExtension Pack (Array Pack) ←
+  registerSimpleScopedEnvExtension {initial := #[], addEntry := Array.push}
+
+/-- The left head of the first theorem indexes a family of simplification
+    laws. Later equations can concern an intermediate observation. -/
+elab "register_observation_laws " "[" laws:ident,* "]" : command => do
+  let mut names := #[]
+  for id in laws.getElems do
+    let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
+    unless (← getConstInfo n).isTheorem do throwError "expected a theorem {n}"
+    for ax in ← collectAxioms n do
+      unless [``propext,``Quot.sound,``Classical.choice].contains ax do
+        throwError "unsupported axiom {ax}"
+    names := names.push n
+  unless 0 < names.size && names.size ≤ 32 do throwError "expected 1–32 laws"
+  let head ← liftTermElabM <| forallTelescope (← getConstInfo names[0]!).type fun _ ty => do
+    let some (_,lhs,_) := ty.eq? | throwError "expected a transport equation"
+    let some n := lhs.getAppFn.constName? | throwError "expected a named operation"
+    return n
+  packs.add ⟨head,names⟩ .global
+
+structure Limits where
+  definitions : Nat := 512
+  attempts : Nat := 96
+  cuts : Nat := 16
+  deriving Inhabited
+
+structure Trial where
+  source : Name
+  strategy : String
+  elapsedUs : Nat
+  reason : Option String
+  candidate : Option Name := none
+  score : Option Nat := none
+  deriving ToJson, Inhabited
+
+structure Result where
+  entry : Name
+  selected : Name
+  link : Option Name := none
+  axioms : Array Name := #[]
+  visited : Nat := 0
+  truncated : Bool := false
+  trials : Array Trial := #[]
+  cuts : Array (Name × Name × Name) := #[]
+  elapsedUs : Nat := 0
+  deriving ToJson, Inhabited
+
+private def project (env : Environment) (n : Name) : Bool := Id.run do
+  if let some i := env.getModuleIdxFor? n then
+    let m := env.header.moduleNames[i.toNat]!
+    if [`Init,`Lean,`Std].contains m.getRoot then return false
+  return true
+
+/-- Match a registered equation outside of a finite decision too.
+    Its kernel-checked concrete link remains subject to the original
+    entry's axiom budget. -/
+private def simplify (d : DefinitionVal) (p : Pack) : MetaM (Expr × Expr) := do
+  let mut thms : SimpTheorems := {}
+  for law in p.laws do thms ← thms.addConst law
+  let ctx ← Simp.mkContext (config := {maxSteps := 3000})
+    (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+  let (r,stats) ← Meta.simp d.value ctx
+  unless stats.usedTheorems.toArray.any (fun id => match id with | .decl n .. => n == p.laws[0]! | _ => false) do
+    throwError "head equation did not match"
+  if r.expr == d.value then throwError "unchanged"
+  return (r.expr,← r.getProof)
+
+private def publish (d : DefinitionVal) (dst : Name) (v h : Expr) : MetaM Unit := do
+  if v == d.value then throwError "unchanged"
+  let inherited := (← collectAxioms d.name).contains ``Classical.choice
+  addDecl (.defnDecl {name := dst, type := d.type, value := v, levelParams := [], hints := .abbrev, safety := .safe})
+  let link := dst.appendAfter "_link"
+  let type ← mkEq (mkConst d.name) (mkConst dst)
+  addDecl (.thmDecl {name := link, levelParams := [], type, value := h})
+  for ax in ← collectAxioms link do
+    unless ax == ``propext || ax == ``Quot.sound || (inherited && ax == ``Classical.choice) do
+      throwError "rejected axiom {ax}"
+
+private abbrev Action := Name → MetaM Unit
+
+private def routes (env : Environment) (d : DefinitionVal) : Array (String × Action) := Id.run do
+  let mut out := #[]
+  let names := d.value.getUsedConstants
+  let available := ((packs.getState env).filter fun p => names.contains p.head).take 8
+  let strategies := [ObservationAbduction.strategy, ObservationSpine.strategy, ObservationRecurrence.strategy,
+    ObservationFinite.strategy]
+  for t in strategies do
+    if t.candidate env d then
+      out := out.push (t.suffix, fun dst => do
+        let (v,h) ← t.plan d
+        if (← collectAxioms d.name).contains ``Classical.choice then
+          ObservationAbstract.replay d.name dst v h
+        else publish d dst v h)
+  if ObservationSelector.candidate env d then
+    out := out.push ("factor",fun dst => ObservationFactor.factor d.name dst)
+    for p in available do
+      out := out.push (s!"factor/{p.laws[0]!}",fun dst => ObservationFactor.factor d.name dst p.laws)
+  for p in available do
+    out := out.push (s!"law/{p.laws[0]!}",fun dst => do
+      let (v,h) ← simplify d p
+      publish d dst v h)
+  let g := ObservationGuard.strategy
+  if g.candidate env d then
+    out := out.push (g.suffix,fun dst => do
+      let (v,h) ← g.plan d
+      publish d dst v h)
+  return out
+
+/-- A syntactic ranking, independent of proof size. Penalize remaining
+    project calls and count branch and traversal sites. This deliberately
+    makes no claim about native costs, cache behavior or path frequency. -/
+private def score (target : Name) : MetaM Nat := do
+  let .defnInfo d ← getConstInfo target | throwError "missing alternative {target}"
+  let env ← getEnv
+  let cost ← IO.mkRef (0 : Nat)
+  d.value.forEach fun e => do
+    if e.isApp then cost.modify (· + 1)
+    if e.isAppOfArity ``ite 5 then cost.modify (· + 4)
+    if let .const n _ := e then
+      if project env n && (env.find? n).any (fun info => info matches .defnInfo _) then
+        cost.modify (· + 128)
+      else if [``List.foldl,``List.foldr,``List.map,``List.filter,``List.length,
+          ``List.reverse,``List.range,``Array.foldl].contains n then
+        cost.modify (· + 64)
+  cost.get
+
+private def attempt (d : DefinitionVal) (dst : Name) (strategy : String) (act : Action) :
+    MetaM Trial := do
+  let start ← IO.monoNanosNow
+  let saved ← saveState
+  let reason ← try
+    ObservationSelector.bounded (act dst)
+    pure none
+  catch ex =>
+    saved.restore
+    if let .internal .. := ex then throw ex
+    if ex.isRuntime then throw ex
+    pure (some ((← ex.toMessageData.toString).take 240).toString)
+  let rank ← if reason.isNone then some <$> score dst else pure none
+  return {source := d.name, strategy, elapsedUs := ((← IO.monoNanosNow)-start)/1000,
+          reason, candidate := rank.map (fun _ => dst), score := rank}
+
+private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
+  let env ← getEnv
+  let mut r : Result := {entry := root, selected := root}
+  let mut todo := #[root]
+  let mut seen : NameSet := {}
+  let mut cursor := 0
+  while cursor < todo.size && r.visited < limit.definitions && r.trials.size < limit.attempts &&
+      r.cuts.size < limit.cuts do
+    let n := todo[cursor]!
+    cursor := cursor+1
+    if seen.contains n then continue
+    seen := seen.insert n
+    unless project env n do continue
+    let some (.defnInfo d) := env.find? n | continue
+    r := {r with visited := r.visited+1}
+    unless d.safety == .safe && d.levelParams.isEmpty do continue
+    if ((Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
+    let mut best : Option (Nat × Name) := none
+    for (tag,act) in routes env d do
+      if r.trials.size ≥ limit.attempts then break
+      let target := (dst ++ `cut).appendAfter (toString r.trials.size)
+      let trial ← attempt d target tag act
+      r := {r with trials := r.trials.push trial}
+      if let some cost := trial.score then
+        if best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
+        -- A complete finite observation has no producer left. Avoid
+        -- rebuilding the same table through another law pack.
+        if tag.startsWith "factor" then break
+    if let some (_,target) := best then
+      r := {r with cuts := r.cuts.push (n,target,target.appendAfter "_link")}
+    else
+      todo := todo ++ d.value.getUsedConstants
+  r := {r with truncated := cursor < todo.size}
+  if r.cuts.isEmpty then return r
+  ObservationRelink.relink root dst r.cuts
+  let link := dst.appendAfter "_link"
+  return {r with selected := dst, link := some link, axioms := ← collectAxioms link}
+
+/-- All speculative state is scoped to the command. If the final
+    congruence cannot be checked, leave no usable partial candidate. -/
+def optimize (root dst : Name) (limit : Limits := {}) : MetaM Result := do
+  let start ← IO.monoNanosNow
+  let saved ← saveState
+  try
+    let r ← withOptions (fun opts => Elab.async.set opts false) do visit root dst limit
+    return {r with elapsedUs := ((← IO.monoNanosNow)-start)/1000}
+  catch ex =>
+    saved.restore
+    throw ex
+
+elab "optimize_observations " src:ident " as " dst:ident : command => do
+  let root ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo src
+  let target := (← getCurrNamespace) ++ dst.getId
+  let r ← liftTermElabM do optimize root target
+  logInfo m!"{root} · {r.visited} definitions, {r.trials.size} attempts, {r.cuts.size} changes · {r.selected} · {r.elapsedUs} μs"
+
+end Sinter.Elab.ObservationAuto
+
+namespace Sinter.Elab.ObservationAuto
+open Lean Meta
+
+/-- Collect the original imports and any additional computational
+    dependencies introduced by the replacement. Do not require the
+    native compiler to decode the entire metaprogramming framework. -/
+private def modules (env : Environment) (app selected : Name) : CoreM (Array String) := do
+  let mut wanted : NameSet := ({} : NameSet).insert app
+  let mut seen : NameSet := {}
+  let mut todo := #[selected]
+  let mut i := 0
+  while i < todo.size do
+    let n := todo[i]!
+    i := i+1
+    if seen.contains n then continue
+    seen := seen.insert n
+    if let some idx := env.getModuleIdxFor? n then
+      wanted := wanted.insert env.header.moduleNames[idx.toNat]!
+    else if let some (.defnInfo d) := env.find? n then
+      todo := todo ++ d.value.getUsedConstants ++ d.type.getUsedConstants
+  let names := env.header.moduleNames
+  for j in [:names.size] do
+    let idx := names.size - 1 - j
+    if wanted.contains names[idx]! then
+      for dep in env.header.moduleData[idx]!.imports do wanted := wanted.insert dep.module
+  let mut files := #[]
+  for name in names do
+    if wanted.contains name then files := files.push (← findOLean name).toString
+  return files
+
+/-- Used by tools/sinter_optimize.py. The manifest is emitted only
+    after the proposed link passes the kernel. -/
+def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {}) : MetaM Unit := do
+  let env ← getEnv
+  unless (env.getModuleIdx? app).isSome do throwError "missing application module {app}"
+  unless env.contains root do throwError "unknown entry {root}"
+  let r ← optimize root dst limit
+  let data := Json.mkObj [
+    ("plan",toJson r), ("inputs",toJson (← modules (← getEnv) app r.selected)),
+    ("originalInputs",toJson (← modules env app root))]
+  IO.FS.writeFile report data.compress
+
+end Sinter.Elab.ObservationAuto

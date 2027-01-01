@@ -10,9 +10,9 @@ mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Finite,Fold,Recurrence,Resume,Array,Branch,Affine,SideInfo,World} \
     tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
-    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser} \
+    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Project,FoldWorker} \
     tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation} \
-    tests/StreamObservation tests/observations/{Bins,TilePlan}; do
+    tests/{BorrowSelector,ProcessCallbacks,StreamObservation} tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 echo 'PASS observation contracts, planner, audit, dispatch, feedback, history, fusion and tile plans'
