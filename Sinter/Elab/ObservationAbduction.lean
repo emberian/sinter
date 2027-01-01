@@ -130,9 +130,23 @@ private def certify (st : Search) (body site thm rhs : Expr) (name : Name)
     return {st with left,best := some r}
 termination_by missing.size - hs.size
 
-private def attempt (st : Search) (body site : Expr) (name : Name) : MetaM Search := do
-  let thm ← mkConstWithFreshMVarLevels name
-  let (args,_,type) ← forallMetaTelescope (← inferType thm)
+/-- Local transport law, never inserted in the persistent registry. The
+    telescope binds caller arguments first, then the open hypotheses. -/
+structure LocalOffer where
+  head : Name
+  arity : Nat
+  law : Expr
+  proof : Expr
+  missing : Array String
+  deriving Inhabited
+
+private def attempt (extra : Option LocalOffer) (st : Search) (body site : Expr) (name : Name) : MetaM Search := do
+  let (thm,ty) ← match extra with
+    | none => do
+      let thm ← mkConstWithFreshMVarLevels name
+      pure (thm,← inferType thm)
+    | some o => pure (o.proof,o.law)
+  let (args,_,type) ← forallMetaTelescope ty
   let some (_,lhs,rhs) := type.consumeMData.eq? | return st
   unless ← withReducible (isDefEq lhs site) do return st
   let st := {st with matched := st.matched+1}
@@ -184,7 +198,7 @@ private def children (e : Expr) (rest : List Expr) :=
 /-- One budget for syntax visits, indexed alternatives, proof search
     and conditional replay. Never store a unification assignment in
     the library. Rewriting does not evaluate a branch or unfold a call. -/
-private def scan (body : Expr) (budget : Nat) : MetaM Search := do
+private def scan (extra : Option LocalOffer) (body : Expr) (budget : Nat) : MetaM Search := do
   let mut todo := [body]
   let mut seen : ExprSet := {}
   let mut st : Search := {left := budget}
@@ -199,11 +213,14 @@ private def scan (body : Expr) (budget : Nat) : MetaM Search := do
     todo := children e todo
     if e.hasLooseBVars || e.isMData then continue
     let some head := head? e | continue
-    for name in offersAt env head e.getAppNumArgs do
+    let rules := match extra with
+      | none => offersAt env head e.getAppNumArgs
+      | some o => if o.head == head && o.arity == e.getAppNumArgs then #[head] else #[]
+    for name in rules do
       if st.left == 0 then return {st with exhausted := true}
       st := {st with left := st.left-1,attempts := st.attempts+1}
       let current := st
-      st ← withoutModifyingState <| withNewMCtxDepth <| attempt current body e name
+      st ← withoutModifyingState <| withNewMCtxDepth <| attempt extra current body e name
       if st.exhausted || st.best.any (·.missing.isEmpty) then return st
   return st
 
@@ -211,8 +228,8 @@ private def scan (body : Expr) (budget : Nat) : MetaM Search := do
     the original guard with ite_congr, preserving its Decidable instance.
     Local facts never enter the environment or escape into code. If no
     arm solves, try ordinary unconditional search with the remaining budget. -/
-private def scopedScan (body : Expr) (budget : Nat) : MetaM Search := do
-  if !body.isAppOfArity ``ite 5 then return ← scan body budget
+private def scopedScan (extra : Option LocalOffer) (body : Expr) (budget : Nat) : MetaM Search := do
+  if !body.isAppOfArity ``ite 5 then return ← scan extra body budget
   let a := body.getAppArgs
   let yes := a[1]!
   let no := mkApp (mkConst ``Not) yes
@@ -222,7 +239,7 @@ private def scopedScan (body : Expr) (budget : Nat) : MetaM Search := do
     let fact := if i == 3 then yes else no
     let remaining := st.left-1
     let arm ← withLocalDeclD `guard fact fun h => do
-      let trial ← scan a[i]! remaining
+      let trial ← scan extra a[i]! remaining
       let skip := {trial with best := none}
       let some r := trial.best | return skip
       unless !trial.exhausted && r.missing.isEmpty &&
@@ -246,30 +263,30 @@ private def scopedScan (body : Expr) (budget : Nat) : MetaM Search := do
       attempts := st.attempts + arm.attempts, matched := st.matched + arm.matched,
       refuted := st.refuted + arm.refuted}
     if st.exhausted || st.best.isSome then return st
-  let rest ← scan body st.left
+  let rest ← scan extra body st.left
   return {rest with
     visited := rest.visited + st.visited, attempts := rest.attempts + st.attempts,
     matched := rest.matched + st.matched, refuted := rest.refuted + st.refuted}
 
-private def limited (body : Expr) (budget : Nat) : MetaM Search := do
+private def limited (extra : Option LocalOffer) (body : Expr) (budget : Nat) : MetaM Search := do
   let used := (← IO.getNumHeartbeats) - (← getInitHeartbeats)
   let limit ← getMaxHeartbeats
   let localLimit := used + 5000000
   let cap := if limit == 0 then localLimit else min limit localLimit
   tryCatchRuntimeEx (controlAt CoreM fun run =>
-    withReader (fun (ctx : Core.Context) => {ctx with maxHeartbeats := cap}) (run (scopedScan body budget)))
+    withReader (fun (ctx : Core.Context) => {ctx with maxHeartbeats := cap}) (run (scopedScan extra body budget)))
     fun ex => do
       if ex.isMaxHeartbeat || ex.isMaxRecDepth then return {left := 0, exhausted := true}
       throw ex
 
 private def run {α : Type} (d : DefinitionVal) (budget : Nat)
-    (k : Array Expr → Search → MetaM α) : MetaM α := do
+    (k : Array Expr → Search → MetaM α) (extra : Option LocalOffer := none) : MetaM α := do
   unless d.safety == .safe && d.levelParams.isEmpty do
     throwError "expected a safe monomorphic definition"
   if budget > 4096 then throwError "budget exceeds 4096"
   forallTelescope d.type fun xs _ => do
     let body := (mkAppN d.value xs).headBeta
-    let s ← limited body budget
+    let s ← limited extra body budget
     k xs s
 
 private def display (e : Expr) : MetaM String := do
@@ -290,14 +307,31 @@ def inspect (name : Name) (budget : Nat := 128) : MetaM Json := do
         ("guards",toJson (← r.guards.mapM display)),("missing",toJson (← r.missing.mapM display)),("supplies",toJson (r.used.map Name.toString))]
     return Json.mkObj fields
 
-def plan (d : DefinitionVal) (budget : Nat := 128) : MetaM (Expr × Expr) :=
-  run d budget fun xs st => do
+/-- Construct either a closed implementation or a checked implication on the
+    caller's original argument telescope. No helper declaration is minted.
+    Output terms mentioning locals or holes are ineligible for another site. -/
+def project (d : DefinitionVal) (extra : Option LocalOffer := none) (budget : Nat := 128) :
+    MetaM (LocalOffer ⊕ (Expr × Expr)) :=
+  run d budget (fun xs st => do
     if st.exhausted then throwError "search budget exhausted"
     let some r := st.best | throwError "no applicable offer ({st.refuted} refuted)"
-    unless r.missing.isEmpty do throwError "missing premises {r.missing.toList}"
-    let mut eq := r.proof
-    for x in xs.reverse do eq ← mkFunExt (← mkLambdaFVars #[x] eq)
-    return (← mkLambdaFVars xs r.residual,eq)
+    if r.missing.isEmpty then
+      let mut eq := r.proof
+      for x in xs.reverse do eq ← mkFunExt (← mkLambdaFVars #[x] eq)
+      return .inr (← mkLambdaFVars xs r.residual,eq)
+    let eq ← mkEq (mkAppN (mkConst d.name) xs) r.residual
+    let ty ← mkForallFVars xs (r.missing.foldr (fun c b => .forallE `need c b .default) eq)
+    let pf ← mkLambdaFVars xs r.proof
+    unless !ty.hasFVar && !pf.hasFVar && !ty.hasMVar && !pf.hasMVar &&
+        !ty.hasLooseBVars && !pf.hasLooseBVars do throwError "unscoped local offer"
+    check pf
+    unless ← isDefEq (← inferType pf) ty do throwError "unexpected local offer type"
+    return .inl ⟨d.name,xs.size,ty,pf,← r.missing.mapM display⟩) extra
+
+def plan (d : DefinitionVal) (budget : Nat := 128) : MetaM (Expr × Expr) := do
+  match ← project d none budget with
+  | .inl o => throwError "missing premises {o.missing.toList}"
+  | .inr p => return p
 
 def strategy : ObservationSynthesis.Strategy :=
   ⟨"_abduced", fun env d => count env .offer > 0 &&

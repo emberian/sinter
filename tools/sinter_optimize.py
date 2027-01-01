@@ -49,7 +49,7 @@ open Lean Elab Command Sinter.Elab in
 run_cmd liftTermElabM do
   let some file ← IO.getEnv "SINTER_PLAN" | throwError "missing report location"
   ObservationAuto.build "{args.module}".toName "{args.entry}".toName
-    `sinterOptimized file {{attempts := {args.attempts}, blockWidth := {args.block_width}}}
+    `sinterOptimized file {{attempts := {args.attempts}, wakeups := {args.wakeups}, blockWidth := {args.block_width}}}
 """)
         env = dict(os.environ, SINTER_PLAN=str(report))
         stages = {}
@@ -134,6 +134,8 @@ def main():
                         help="additional built module with registered equations, repeatable")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--attempts", type=int, default=96)
+    parser.add_argument("--wakeups", type=int, default=32,
+                        help="bound retries of callers within --attempts, zero disables retries")
     parser.add_argument("--block-width", type=int, default=64,
                         help="transitions per block (2–64), or 0 to disable skipping")
     parser.add_argument("--jobs", type=int, default=2)
@@ -147,6 +149,8 @@ def main():
     parser.add_argument("--require-change", action="store_true",
                         help="fail rather than returning the original executable")
     args = parser.parse_args()
+    if not 0 <= args.wakeups <= 4096:
+        parser.error("--wakeups must be between 0 and 4096")
     if args.link_lib and not args.allow_ffi:
         parser.error("--link-lib requires --allow-ffi")
     if args.block_width != 0 and not (2 <= args.block_width <= 64):

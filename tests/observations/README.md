@@ -47,7 +47,9 @@ project definitions with at most 96 attempts and 16 selected changes.
 It stops descending at a selected definition. It tries alternative
 implementations at the same site, stopping after a complete finite
 factorization. Remaining calls and traversals incur a static penalty.
-The ranking is a heuristic. A lower score does not guarantee a faster
+[Caller retries](Search.md#let-a-caller-supply-the-missing-premise)
+can revisit an earlier definition when a callee yields a conditional
+proof. They use the same attempt budget. The ranking is a heuristic. A lower score does not guarantee a faster
 executable. [Relinking](../../Sinter/Elab/ObservationRelink.lean)
 abstracts changed callees, applies congruence, and rebuilds affected
 callers including structural recursion helpers. The root must be safe and

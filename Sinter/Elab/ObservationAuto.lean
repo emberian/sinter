@@ -58,6 +58,9 @@ structure Limits where
   attempts : Nat := 96
   cuts : Nat := 16
   blockWidth : Nat := 64
+  /-- Calls awakened by a checked conditional residual. All wakeups
+      are also charged to the ordinary attempt and cut budgets. -/
+  wakeups : Nat := 32
   deriving Inhabited
 
 structure Trial where
@@ -67,6 +70,8 @@ structure Trial where
   reason : Option String
   candidate : Option Name := none
   score : Option Nat := none
+  suppliedBy : Option Name := none
+  needs : Array String := #[]
   deriving ToJson, Inhabited
 
 structure Result where
@@ -116,19 +121,39 @@ private def publish (d : DefinitionVal) (dst : Name) (v h : Expr) : MetaM Unit :
 
 private abbrev Action := Name → MetaM Unit
 
-private def routes (env : Environment) (d : DefinitionVal) : Array (String × Action) := Id.run do
+private def promote (d : DefinitionVal) (dst : Name) (v h : Expr) : MetaM Unit := do
+  if (← collectAxioms d.name).contains ``Classical.choice then
+    ObservationAbstract.replay d.name dst v h
+  else publish d dst v h
+
+private abbrev Inbox := IO.Ref (Option ObservationAbduction.LocalOffer)
+
+/-- The conditional theorem lives only in this invocation. Attempt rolls
+    back speculative environment changes. The inbox holds only closed
+    expressions over the original declarations. -/
+private def abduct (d : DefinitionVal) (inbox : Inbox)
+    (via : Option ObservationAbduction.LocalOffer) (dst : Name) : MetaM Unit := do
+  match ← ObservationAbduction.project d via with
+  | .inr (v,h) => promote d dst v h
+  | .inl o =>
+    for ax in ← collectAxioms d.name do
+      unless [``propext,``Quot.sound].contains ax do throwError "conditional source depends on {ax}"
+    inbox.set (some o)
+    throwError "missing premises {o.missing.toList}"
+
+private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox) : Array (String × Action) := Id.run do
   let mut out := #[]
   let names := d.value.getUsedConstants
   let available := ((packs.getState env).filter fun p => names.contains p.head).take 8
-  let strategies := [ObservationAbduction.strategy, ObservationSpine.strategy, ObservationRecurrence.strategy,
+  if ObservationAbduction.strategy.candidate env d then
+    out := out.push ("_abduced",abduct d inbox none)
+  let strategies := [ObservationSpine.strategy, ObservationRecurrence.strategy,
     ObservationFinite.strategy]
   for t in strategies do
     if t.candidate env d then
       out := out.push (t.suffix, fun dst => do
         let (v,h) ← t.plan d
-        if (← collectAxioms d.name).contains ``Classical.choice then
-          ObservationAbstract.replay d.name dst v h
-        else publish d dst v h)
+        promote d dst v h)
   if ObservationSelector.candidate env d then
     out := out.push ("factor",fun dst => ObservationFactor.factor d.name dst)
     for p in available do
@@ -214,6 +239,77 @@ private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVa
     r := {r with trials := r.trials.push t}
   return r
 
+private abbrev Parents := NameMap (Array Name)
+
+/-- Mark every ancestor of an existing cut. Replacing one of these
+    callers could strand an independently selected descendant. -/
+private def protectCuts (parents : Parents) (blocked : NameSet) (roots : Array Name) : NameSet := Id.run do
+  let mut todo := roots
+  let mut blocked := blocked
+  let mut cursor := 0
+  while cursor < todo.size do
+    let n := todo[cursor]!
+    cursor := cursor + 1
+    if blocked.contains n then continue
+    blocked := blocked.insert n
+    todo := todo ++ (parents.find? n).getD #[]
+  return blocked
+
+/-- Earlier wakeups can hide a pending site. Keep an independently
+    reachable sibling, and never submit unreachable cuts to the relinker. -/
+private def visible (parents : Parents) (r : Result) (n : Name) : Bool := Id.run do
+  let mut seen := r.cuts.foldl (fun (s : NameSet) row => s.insert row.1) {}
+  let mut todo := #[n]
+  let mut cursor := 0
+  while cursor < todo.size do
+    let name := todo[cursor]!
+    cursor := cursor + 1
+    if seen.contains name then continue
+    if name == r.entry then return true
+    seen := seen.insert name
+    todo := todo ++ (parents.find? name).getD #[]
+  return false
+
+/-- One conditional summary per source. Wake only its direct callers.
+    A conditional result can itself travel one level further. No new
+    declaration or environment entry is necessary until a caller solves
+    the whole conjunction. -/
+private def propagate (env : Environment) (dst : Name) (limit : Limits)
+    (parents : Parents) (seeds : Array ObservationAbduction.LocalOffer) (r : Result) :
+    MetaM Result := do
+  if seeds.isEmpty || limit.wakeups == 0 then return r
+  let mut blocked := protectCuts parents {} (r.cuts.map Prod.fst)
+  let mut known := seeds.foldl (fun (s : NameSet) o => s.insert o.head) {}
+  let mut todo := seeds
+  let mut cursor := 0
+  let mut count := 0
+  let mut r := r
+  while cursor < todo.size do
+    let offer := todo[cursor]!
+    cursor := cursor + 1
+    for n in (parents.find? offer.head).getD #[] do
+      if n == offer.head || blocked.contains n || !visible parents r n then continue
+      if count ≥ limit.wakeups || r.trials.size ≥ limit.attempts || r.cuts.size ≥ limit.cuts then
+        return {r with truncated := true}
+      let some (.defnInfo d) := env.find? n | continue
+      let inbox ← IO.mkRef none
+      let target := (dst ++ `cut).appendAfter (toString r.trials.size)
+      let trial ← attempt d target "_wake" (abduct d inbox (some offer))
+      let produced ← inbox.get
+      let trial := {trial with
+        suppliedBy := some offer.head,
+        needs := (produced.map (·.missing)).getD #[]}
+      r := {r with trials := r.trials.push trial}
+      count := count+1
+      if trial.score.isSome then
+        r := {r with cuts := r.cuts.push (n,target,target.appendAfter "_link")}
+        blocked := protectCuts parents blocked #[n]
+      else if let some next := produced then
+        if !known.contains n then
+          known := known.insert n
+          todo := todo.push next
+  return r
+
 private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
   let env ← getEnv
   let mut r : Result := {entry := root, selected := root}
@@ -221,6 +317,10 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
   let mut seen : NameSet := {}
   let mut cursor := 0
   let mut pending : Array DefinitionVal := #[]
+  let enabled := limit.wakeups > 0 && ObservationLibrary.count env .offer > 0
+  let mut parents : Parents := {}
+  let mut seeds := #[]
+  let inbox ← IO.mkRef none
   while cursor < todo.size && r.visited < limit.definitions && r.trials.size < limit.attempts &&
       r.cuts.size < limit.cuts do
     let n := todo[cursor]!
@@ -236,11 +336,17 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
         (d.value.find? (·.isConstOf ``Nat.brecOn)).isSome then
       pending := pending.push d
     let mut best : Option (Nat × Name) := none
-    for (tag,act) in routes env d do
+    -- Retain the diagnostic even when caller propagation is disabled.
+    inbox.set none
+    for (tag,act) in routes env d inbox do
       if r.trials.size ≥ limit.attempts then break
       if best.isSome && ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
       let target := (dst ++ `cut).appendAfter (toString r.trials.size)
       let trial ← attempt d target tag act
+      let trial ← if tag == "_abduced" then do
+          let pendingOffer ← inbox.get
+          pure {trial with needs := (pendingOffer.map (·.missing)).getD #[]}
+        else pure trial
       r := {r with trials := r.trials.push trial}
       if let some cost := trial.score then
         if best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
@@ -250,8 +356,14 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     if let some (_,target) := best then
       r := {r with cuts := r.cuts.push (n,target,target.appendAfter "_link")}
     else
-      todo := todo ++ d.value.getUsedConstants
+      let deps := d.value.getUsedConstants
+      todo := todo ++ deps
+      if enabled then
+        if let some o ← inbox.get then seeds := seeds.push o
+        for dep in deps do
+          parents := parents.insert dep (((parents.find? dep).getD #[]).push n)
   r := {r with truncated := cursor < todo.size}
+  r ← propagate env dst limit parents seeds r
   r ← loops dst limit pending r
   if r.loop.isNone then
     if r.cuts.isEmpty then return r

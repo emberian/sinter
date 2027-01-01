@@ -97,6 +97,45 @@ wins. Conditional alternatives prefer fewer missing premises. Neither
 rule measures profitability. The explicit conditional export command
 registers a theorem in the library, never an unconditional csimp rule.
 
+## Let a caller supply the missing premise
+
+The [entry planner](../../Sinter/Elab/ObservationAuto.lean) can use a
+conditional equation without a separate derivation command. Suppose a
+library offers a cheaper implementation of `resume s n` under `Fits s`.
+A helper first pushes twice and then resumes. A second function calls
+the helper on a fresh seed. Only the second function knows the starting
+state.
+
+1. Import the [offer and supply rules](Difference.lean). They describe
+   `resume`, `push` and `seed`. There is no rule for the helper.
+2. When a premise remains open, search constructs an implication over the
+   helper's arguments. It checks scope and type and keeps that proof in
+   memory for this planning request.
+3. The planner retries direct callers already seen during discovery.
+   The seed rule can close the remaining condition. A caller that still
+   lacks evidence can propagate its own condition to the next caller.
+4. The ordinary publication and relinking checks must accept a closed
+   result. A sibling taking an arbitrary state can keep the original
+   implementation. The temporary implications never enter the global
+   rule or csimp tables.
+
+In a JSON plan, `needs` lists remaining premises and `suppliedBy` identifies
+the callee that triggered a `_wake` trial. The expressions in the report
+are for inspection. Proof terms stay within the elaborator. Use
+`--wakeups 0` to compare the same imports with caller retries disabled.
+By default up to 32 caller retries share the overall 96-attempt budget.
+A compiler invocation can set a lower total with `--attempts`. The
+planner retains one conditional result per source, protects earlier
+cuts and skips callers hidden by a selected replacement. This policy
+can miss a better combination. Conditional propagation conservatively
+requires a source without axioms beyond propext and Quot.sound.
+
+See the [Lean regressions](../ObservationPropagation.lean) and
+[paired executable gate](../run_observation_auto.sh). A module imported
+through `--laws` can register offers and supplies or simplification
+equations. Only the former participate in this search. The independent
+read-only inspection command still answers one local query.
+
 ## A read-only loop for tools
 
 Start a single-snapshot worker from the project root after compiling
@@ -216,6 +255,28 @@ same predicate. The old snapshot remains unresolved. Passing and failing
 suffixes solve opposite queries. A rigid suffix leaves pending questions.
 A third client stays asleep. A cycle with no external input stops consuming
 turns. Rejected orientation does not imply that no solution exists.
+
+### Only subscribe to necessary inputs
+
+`Family.Support` supplies a list of slot keys, a projection of any full
+input onto those keys, and a residual reader. Its proof must recover the
+family's residual for **every** input. The reader and its support can be
+extended with fixed outer frames.
+
+For a lower bound of 1, the fixed prefix `[5,0,7]` already makes
+`List.all` false. A job made from
+`(NatPrefix.schedule {} 1 [5,0,7] 9).job (bool false)` can run even
+before slot 9 is declared. The prefix `[5,7]` still needs slot 9.
+The original `Job.one` always requests its slot. No guess about the
+unknown tail is necessary.
+
+Use `Network.supported?` to lift an answer back to the original
+question. `Certificate.lift?` checks the keys, the question at the actual
+values and the target. The `sound` theorem covers every completion agreeing
+on those values. The `uniform` theorem handles the empty projection.
+[Evidence replay](../OpenEvidence.lean) can supply the same certificate.
+This API does not change the kernel worker protocol or automatically
+compute a minimum support for arbitrary programs.
 
 ### Operational limits on reuse
 

@@ -10,7 +10,7 @@ mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Finite,Fold,Recurrence,Resume,Array,Branch,Affine,SideInfo,World} \
     tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
-    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
+    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Propagation,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
     tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation} \
     tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
     tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do

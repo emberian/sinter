@@ -39,3 +39,30 @@ for n in (0, 1, 17, 1204, 19561):
         assert int(subprocess.check_output([d/k,str(n)],timeout=15)) == want
 print("PASS automatic discovery, relink, native selection, miss and preserved output on refusal")
 PY
+
+# Both plans import exactly the same rules. Only the ability to retry
+# the previously visited caller changes.
+for unit in Difference WakeClient; do
+  lean -DwarningAsError=true -o "$out/tests/observations/$unit.olean" "tests/observations/$unit.lean"
+done
+wake=(python3 tools/sinter_optimize.py tests.observations.WakeClient --entry seeded
+      --laws tests.observations.Difference)
+"${wake[@]}" --wakeups 0 --report "$out/once.json" -o "$out/once"
+"${wake[@]}" --require-change --report "$out/retry.json" -o "$out/retry"
+python3 - "$out" <<'PY'
+import json, math, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+before, after = [json.loads((root/(k+'.json')).read_text()) for k in ('once','retry')]
+assert before['compiledEntry'] == 'seeded' and not before['plan']['cuts']
+assert after['compiledEntry'] == 'sinterOptimized'
+assert any(t['needs'] and t['source']=='twoPushes' for t in before['plan']['trials'])
+assert any(t['suppliedBy']=='twoPushes' and t['candidate'] for t in after['plan']['trials'])
+for n in (0,1,2,19,113,10000,100000):
+    for k in ('once','retry'):
+        actual = subprocess.check_output([root/k,str(n)], timeout=12)
+        assert actual == f'{16+math.comb(n+7,3)}\n'.encode(), (k,n,actual)
+for k in ('once','retry'):
+    subprocess.run(['objcopy','-O','binary','-j','.text',root/k,root/(k+'.text')],check=True)
+assert (root/'once.text').read_bytes() != (root/'retry.text').read_bytes()
+print('PASS discharged conditional law in caller and changed native code')
+PY
