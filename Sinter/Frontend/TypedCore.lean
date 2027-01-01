@@ -245,10 +245,28 @@ def projectionBudget : KExpr → Nat → Nat
   | .proj _ _ e, n+1 => projectionBudget e n
   | _, n+1 => n
 
-private def transparent? (env : CompileEnv) (n : KName) (us : List KLevel) :
+/-- A method record can store operations in a parent class as well
+    as directly in its constructor. Only inspect one parent layer. -/
+def methodRecord (env : CompileEnv) (ctor : KCtorVal) : Bool :=
+  let fields := fun (c : KCtorVal) => (binderTypes c.type).drop c.numParams |>.take c.numFields
+  let method := fun (e : KExpr) => e matches .forallE ..
+  (fields ctor).any fun ty => method ty || (extractHeadConst? ty).any fun n =>
+    (structureCtor? env n).any fun parent => (fields parent).any method
+
+private def methodLiteral (env : CompileEnv) : Nat → KExpr → Bool
+  | 0, _ => false
+  | n+1, .lam _ _ body => methodLiteral env n body
+  | _, e => Id.run do
+    let (.const name _,xs) := e.getAppFnArgs | return false
+    let some c := env.findCtor? name | return false
+    return xs.length == c.numParams + c.numFields &&
+      (structureCtor? env c.induct).isSome && methodRecord env c
+
+private def transparent? (wide : Bool) (env : CompileEnv) (n : KName) (us : List KLevel) :
     Option (KExpr × KExpr) := do
   let some (.defn _ ps ty body none) := env.findDecl? n | none
-  guard (projectionBudget body 2048 != 0)
+  guard (projectionBudget body 2048 != 0 ||
+    (wide && projectionBudget body 8192 != 0 && methodLiteral env 16 body))
   if us.isEmpty then return (ty,body)
   let σ := ps.zip us
   return (ty.instLevels σ, body.instLevels σ)
@@ -299,32 +317,35 @@ def resultType (env : CompileEnv) : KExpr → List KExpr → KExpr
 /-- Expose only the object demanded by a projection. A method can itself
 be a dictionary projection. Do not visit discarded fields or unfold the
 selected implementation once the projection is discharged. -/
-private def expose? (env : CompileEnv) : Nat → KExpr → Option KExpr
+private def expose? (wide : Bool) (env : CompileEnv) : Nat → KExpr → Option KExpr
   | 0, _ => none
   | k+1, e => do
     let (f,xs) := e.getAppFnArgs
     match f with
     | .lam .. =>
       guard (!xs.isEmpty)
-      expose? env k (betaApps f xs)
-    | .letE _ _ v b => expose? env k (betaApps (substBVar0 0 v b) xs)
+      expose? wide env k (betaApps f xs)
+    | .letE _ _ v b => expose? wide env k (betaApps (substBVar0 0 v b) xs)
     | .proj n i obj =>
-      let field ← normalizeProj? env n i (← expose? env k obj)
-      expose? env k (betaApps field xs)
+      let field ← normalizeProj? env n i (← expose? wide env k obj)
+      expose? wide env k (betaApps field xs)
     | .const n us =>
       if (env.findCtor? n).isSome then return e
-      let (ty,v) ← transparent? env n us
+      let (ty,v) ← transparent? wide env n us
       let .const owner _ := (resultType env ty xs).getAppFnArgs.1 | none
       guard (structureCtor? env owner).isSome
-      expose? env k (betaApps v xs)
+      expose? wide env k (betaApps v xs)
     | _ => none
 
-def concrete? (env : CompileEnv) (owner : KName) (obj : KExpr) : Option KExpr := do
+def concreteWith? (wide : Bool) (env : CompileEnv) (owner : KName) (obj : KExpr) : Option KExpr := do
   let cv ← structureCtor? env owner
-  let e ← expose? env 32 obj
+  let e ← expose? wide env 32 obj
   let (.const c _, xs) := e.getAppFnArgs | none
   guard (c == cv.name && xs.length == cv.numParams + cv.numFields)
   return e
+
+def concrete? (env : CompileEnv) (owner : KName) (obj : KExpr) : Option KExpr :=
+  concreteWith? false env owner obj
 
 /-- Recognize projection definitions by their body, independent of the
 class name, number of parameters or naming convention for the method. -/
@@ -333,7 +354,7 @@ private def accessor : KExpr → Bool
   | .proj .. => true
   | _ => false
 
-def reduceProjection? (env : CompileEnv) (e : KExpr) : Option KExpr := do
+def reduceProjectionWith? (wide : Bool) (env : CompileEnv) (e : KExpr) : Option KExpr := do
   let (head,args) := e.getAppFnArgs
   let (p,extra) ← match head with
     | .proj .. => some (head,args)
@@ -344,8 +365,11 @@ def reduceProjection? (env : CompileEnv) (e : KExpr) : Option KExpr := do
       pure (betaApps b args).getAppFnArgs
     | _ => none
   let .proj owner i obj := p | none
-  let field ← normalizeProj? env owner i (← expose? env 32 obj)
+  let field ← normalizeProj? env owner i (← expose? wide env 32 obj)
   return betaApps field extra
+
+def reduceProjection? (env : CompileEnv) (e : KExpr) : Option KExpr :=
+  reduceProjectionWith? false env e
 
 /-- Head normalization is demand driven. Lowering re-enters this function
 at each use, preserving let sharing in the untouched subexpressions. -/

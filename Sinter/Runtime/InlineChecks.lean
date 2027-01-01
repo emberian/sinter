@@ -83,6 +83,55 @@ where
 
 theorem cold_warm_retire : twoSlots = some true := by decide +kernel
 
+/-- The short miss path can never retire a segment. A nonzero
+    remainder witnesses both an input bit and a surviving reservation. -/
+theorem miss_preserves_lease (m : UInt64) (h : m &&& (m-1) ≠ 0) :
+    (popFreeBitBlsr m).2 ≠ 0 ∧ bit m (ctz64 m) = true ∧
+    bit (popFreeBitBlsr m).2 (ctz64 m) = false := by
+  have nz : m ≠ 0 := by
+    intro hz
+    exact h (by rw [hz, UInt64.zero_and])
+  obtain ⟨hit,cleared,_⟩ := blsr_clears_ctz_and_preserves_others m nz
+  exact ⟨h,hit,cleared⟩
+
+private def missFn := lowerAnfDecl runtimeFuncs {
+  name := "miss", params := [(0,.owned)]
+  body := .reset 1 0 2 [2,3]
+    (.letVal 4 (.reuseCtor 1 9 [.var 2,.scalar 17]) (.ret (.var 4))) }
+
+/-- A compact fixture for the large-heap row and stride. Replace the
+    allocator with a trap after lowering, so a cold allocation fails.
+    The shared source contributes its first field, which the
+    fresh shell needs even though the reuse hit can skip that store. -/
+private def missTrial (rc : UInt32) (lease limit : UInt64) :
+    Option Bool := do
+  let trap := AllocBuildM.buildProc "unexpected_alloc" 2 do
+    let entry ← AllocBuildM.reserveBlock [.i64,.i64]
+    AllocBuildM.enterBlock entry
+    AllocBuildM.endTrap 42
+  let m : SinterModule := ⟨#[trap,missFn],1,.empty⟩
+  let a := mkFreshHeapArenas 2048 64
+  let words : List UInt64 :=
+    [2048,limit] ++ List.replicate 5 0 ++ [256] ++ List.replicate 120 0 ++
+    [fullSummary,0,5,0,24,1024,lease] ++ List.replicate 25 0 ++
+    [packSplitObjHdr rc 7 2 0,tagScalar 11,tagScalar 41] ++ List.replicate 93 0
+  let bytes := words.flatMap fun word =>
+    (List.range 8).map fun i => (word >>> (8*i).toUInt64).toUInt8
+  let h := { a[0]! with bytes := ⟨⟨bytes⟩⟩ }
+  let (p,b :: _) ← evalModulePredecoded 512 m [1280] #[h,a[1]!] | none
+  let r := fun (x : UInt64) (i : UInt32) =>
+    ((b.drop (x.toNat+i.toNat)).take 8).foldr (fun byte (n : UInt64) => (n <<< 8) ||| byte.toUInt64) (0 : UInt64)
+  let unique := rc == 1
+  return p == (if unique then 1280 else 1312) &&
+    r 256 offLease == (if unique then 6 else 4) && r 0 24 == (if unique then 0 else 1) &&
+    r 1280 0 == packSplitObjHdr 1 (if unique then 9 else 7) 2 0 &&
+    r p 0 == packSplitObjHdr 1 9 2 0 && r p 8 == tagScalar 11 && r p 16 == tagScalar 17
+
+theorem tooth_short_miss :
+    missTrial 2 6 65536 = some true ∧ missTrial 1 6 65536 = some true ∧
+    missTrial 2 2 65536 = none ∧ missTrial 2 0 65536 = none ∧ missTrial 2 6 2048 = none := by
+  refine ⟨?_,?_,?_,?_,?_⟩ <;> as_aux_lemma => decide +kernel
+
 private def literal : AnfFunDecl :=
   { name := "literal", params := [],
     body := .letVal 0 (.ctorBox 1 [.scalar 42])

@@ -215,6 +215,10 @@ inductive ProcessOp where
   | createDir | createDirAll | removeFile | metadata | symlinkMetadata | pathExists | isDir | readDir
   | closeHandle | getpid | rename | chmod | getEnv | realPath
   | foreign (slot : Nat)
+  /-- Local ownership observation. The emitter uses the ordinary write
+      port only on the nonexclusive branch, returning the second argument
+      with its original ownership. No new launcher operation is required. -/
+  | traceIfShared
   deriving DecidableEq, Repr, Inhabited
 
 def ProcessOp.code : ProcessOp → UInt8
@@ -249,6 +253,7 @@ def ProcessOp.code : ProcessOp → UInt8
   | .getEnv => 28
   | .realPath => 29
   | .foreign _ => 64
+  | .traceIfShared => 30  -- internal only, never sent to a port
 
 /-- Builtin selectors fit the port mask. An import uses a distinct
 full-width selector and a single owned argument packet. -/
@@ -3939,6 +3944,16 @@ private def unchanged (orig : List (AnfVar × VReg)) (i : Nat) (a : AnfAtom) (r 
   | .var v => r != noReg && orig[i]? == some (v,r)
   | _ => false
 
+/-- A local pop owns one slot in the segment's physical class. Charge
+    it exactly once, including on a failed reuse, before installing the
+    destination tag and split scan/raw counts. -/
+private def installFresh (tag : UInt16) (n raw : Nat) (row seg ptr : VReg) : LowerM Unit := do
+  incrementCounter row 24
+  if (← get).profileHeap then
+    let _ ← emitCallSlot Runtime.Flight.allocIdx
+      [← emitHeapLoad seg 784, ← emitConst tag.toUInt64, ← emitConst n.toUInt64]
+  emitHeapStore ptr (← emitConst (reuseHeader tag n raw)) 0
+
 /-- Pop from the head of the same size class as mach_alloc_obj. A compact
     heap pools the first three classes at stride 64. Never speculate a
     lease load through a null head. The cursor already contains word*64.
@@ -3989,11 +4004,44 @@ private def emitAlloc (tag : UInt16) (n raw : Nat) : LowerM VReg := do
   emitHeapStore head (← emitHeapLoad seg 824) 0
   jump install
   enter install
-  incrementCounter localRow 24
-  if (← get).profileHeap then
-    let _ ← emitCallSlot Runtime.Flight.allocIdx
-      [← emitHeapLoad seg 784, ← emitConst tag.toUInt64, ← emitConst n.toUInt64]
-  emitHeapStore ptr (← emitConst (packSplitObjHdr 1 tag (n - raw).toUInt8 raw.toUInt8)) 0
+  installFresh tag n raw localRow seg ptr
+  jump done [ptr]
+  enter slow
+  let fallback ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+  jump done [fallback]
+  enter done
+  return done.regs[0]!
+
+/-- A null ticket in a shared branch cannot use the old shell. Try a
+    local lease with at least two free slots before entering the general
+    allocator. The last slot can retire a page, and a compact heap pools
+    the smallest classes, so both cases go to the normal slow path. -/
+private def emitFreshAfterMiss (tag : UInt16) (n raw : Nat) : LowerM VReg := do
+  let slowAlloc := emitCallSlot runtimeAllocIdx
+  if n == 0 || n > 3 || raw > n || (← get).baseFuncs ≤ runtimeTransferIdx.toNat then
+    return ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+  let z ← emitConst 0
+  let row ← getLocalRow z
+  let large ← reserve
+  let inspect ← reserve
+  let pop ← reserve
+  let slow ← reserve
+  let done ← reserve true
+  branch (← cmp .ult (← emitHeapLoad z 8) (← emitConst 65536)) slow large
+  enter large
+  let shift := 4 + n.log2
+  let seg ← emitHeapLoad row (16 + 8 * shift).toUInt32
+  branch seg inspect slow
+  enter inspect
+  let m ← emitHeapLoad seg 816
+  let rest ← alu .blsr64 m m
+  branch rest pop slow
+  enter pop
+  let bit ← alu .ctz64 m m
+  emitHeapStore seg rest 816
+  let slot ← alu .or64 (← emitHeapLoad seg 776) bit
+  let ptr ← alu .add64 (← aluImm .add64 seg 1024) (← aluImm .shl64 slot shift.toUInt32)
+  installFresh tag n raw row seg ptr
   jump done [ptr]
   enter slow
   let fallback ← slowAlloc [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
@@ -4010,8 +4058,8 @@ private def emitReuse (token : VReg) (tag : UInt16) (args : List AnfAtom)
   let n := fields.length
   if layoutWord n raw > 65535 then
     return ← emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst 65536]
-  -- Limit code growth to unary wrappers around a direct self call in
-  -- a procedure with a self-tail loop. The ticket may still succeed.
+  -- Unary wrappers of a direct self-call can use the complete pop,
+  -- including the last slot. Other misses only get the short path.
   let st ← get
   let returned := match st.ops.rev.head?, fields with
     | some (.call .i64 dst _ callee ..), [r] =>
@@ -4040,10 +4088,7 @@ private def emitReuse (token : VReg) (tag : UInt16) (args : List AnfAtom)
   jump done [token]
   enter slow
   recordEvent .reuseMisses
-  -- A missing ticket can still use the local lease. emitAlloc retains
-  -- the runtime fallback for exhausted leases and small runtimes.
-  let ptr ← if returned && raw == 0 then emitAlloc tag n raw else
-    emitCallSlot runtimeAllocIdx [← emitConst tag.toUInt64, ← emitConst (layoutWord n raw)]
+  let ptr ← if returned && raw == 0 then emitAlloc tag n raw else emitFreshAfterMiss tag n raw
   let indexed := (args.zip fields).zipIdx
   indexed.forM fun ((a,r),i) => do
     if unchanged orig i a r then emitHeapStore ptr r (8 * (i+1)).toUInt32
@@ -4334,6 +4379,21 @@ private def emitRef (op : RefOp) (args : List VReg) : LowerM VReg := do
 private def emitProcess (op : ProcessOp) (args : List VReg) : LowerM VReg := do
   if (← get).baseFuncs ≤ runtimeProcessIdx.toNat || args.length > 2 then
     return ← emitCallSlot noReg []
+  -- The pure lowering must reject every process operation before
+  -- inspecting the selector, including when that selector is symbolic.
+  if let .traceIfShared := op then
+    let [label,val] := args | return ← emitCallSlot noReg []
+    let done ← reserve
+    let shared ← reserve
+    enterBox val done
+    branch (← cmp .eq (← emitHeapLoad val 0) (← emitConst 1) true) done shared
+    enter shared
+    let _ ← emitCallSlot runtimeProcessIdx
+      [← emitConst ProcessOp.write.selector,← emitConst (tagScalar 2),label]
+    jump done
+    enter done
+    emitDrop label
+    return val
   let z ← emitConst erasedScalarWord
   let v ← emitCallSlot runtimeProcessIdx
     [← emitConst op.selector, args.headD z, args[1]?.getD z]
@@ -4688,6 +4748,13 @@ private def flatDisp (field : Nat) := ArrayLayout.dataOff + (8 * field).toUInt32
 private def storeFlat (base : VReg) (vs : List VReg) : LowerM Unit :=
   vs.zipIdx.forM fun (v,j) => emitHeapStore base v (flatDisp j)
 
+private def swapFlatWords (stride : Nat) (p q : VReg) : LowerM Unit := do
+  for j in [:stride] do
+    let u ← emitHeapLoad p (flatDisp j)
+    let v ← emitHeapLoad q (flatDisp j)
+    emitHeapStore p v (flatDisp j)
+    emitHeapStore q u (flatDisp j)
+
 /-- Shared arrays are prepared before any payload access. A failed set
     or swap keeps its input, matching mach_array_set and mach_array_swap. -/
 private def updateFlat (stride : Nat) (op : FlatOp) (a i : VReg) (vs : List VReg) :
@@ -4723,11 +4790,7 @@ private def updateFlat (stride : Nat) (op : FlatOp) (a i : VReg) (vs : List VReg
   let p ← flatSlot dst (if push then n else i) stride
   if swap then
     let q ← flatSlot dst vs[0]! stride
-    for j in [:stride] do
-      let u ← emitHeapLoad p (flatDisp j)
-      let v ← emitHeapLoad q (flatDisp j)
-      emitHeapStore p v (flatDisp j)
-      emitHeapStore q u (flatDisp j)
+    swapFlatWords stride p q
   else
     storeFlat p vs
     if push then emitHeapStore dst (← aluImm .add64 n 1) ArrayLayout.sizeOff
@@ -5617,6 +5680,80 @@ private def takeFields (p x : VReg) (y : Option VReg) : LowerM Unit := do
   jump done
   enter done
 
+private structure WrappedSwap where
+  stride : Nat
+  tag : UInt16
+  padding : Option UInt64
+  left : AnfAtom
+  right : AnfAtom
+
+/-- Match the entire continuation, including the return. The surrounding
+    rule already checked the projection, its retain and the parent's last
+    drop. An omitted sibling must be an immediate of the same value. -/
+private def wrappedSwap? (p x : AnfVar) : AnfExp → Option WrappedSwap
+  | .letVal y (.runtimeCall (.flat stride .swap) [.var use,i,j])
+      (.letVal z (.ctorBox tag args) (.ret (.var r)) (.scannedPtr 0)) (.scannedPtr 0) => do
+    guard (x == use && z == r && tag < rawArrayObjTag && 0 < stride && stride ≤ 8)
+    guard (![i,j].any (fun b => atomTouchesVar x b || atomTouchesVar p b))
+    let .var first :: tail := args | none
+    guard (first == y)
+    match tail with
+    | [] => some ⟨stride,tag,none,i,j⟩
+    | [.scalar v] => some ⟨stride,tag,some v,i,j⟩
+    | _ => none
+  | _ => none
+
+/-- A borrowed index is never consumed by the flat operation. A pending
+    drop of an owned index, a reassigned array, or an arbitrary sibling
+    would make direct return unsound. -/
+theorem tooth_wrappedSwap :
+    let after := fun use i args ret =>
+      AnfExp.letVal 3 (.runtimeCall (.flat 1 .swap) [.var use, i, .scalar 1])
+        (.letVal 4 (.ctorBox 0 args) ret)
+    let row := [AnfAtom.var 3,.scalar 0]
+    let done := AnfExp.ret (.var 4)
+    (wrappedSwap? 0 1 (after 1 (.var 2) row done)).isSome ∧
+    (wrappedSwap? 0 1 (after 1 (.var 0) row done)).isNone ∧
+    (wrappedSwap? 0 1 (after 2 (.var 2) row done)).isNone ∧
+    (wrappedSwap? 0 1 (after 1 (.var 2) [.var 3,.var 2] done)).isNone ∧
+    (wrappedSwap? 0 1 (after 1 (.var 2) row (.drop 2 done))).isNone := by
+  decide +kernel
+
+/-- A single-buffer record can be returned in place when both it and its
+    raw array are unique. Compare entire headers, including tag, scan and
+    raw widths. The specialized path changes no RC, header or pointer edge.
+    A failed guard enters the original retain, drop, swap and rebox path. -/
+private def tryWrappedSwap (s : WrappedSwap) (ptr a : VReg) : LowerM Unit := do
+  let shape ← reserve
+  let slow ← reserve
+  let count := if s.padding.isSome then 2 else 1
+  branch (← cmp .eq (← emitHeapLoad ptr 0) (← emitConst (reuseHeader s.tag count 0))) shape slow
+  enter shape
+  if let some v := s.padding then
+    let payload ← reserve
+    branch (← cmp .eq (← emitHeapLoad ptr 16) (← emitConst (tagScalar v))) payload slow
+    enter payload
+  -- The projection already loaded the field. As for enterBox on a
+  -- retain, only a heap pointer may be used for a header read here.
+  enterBox a slow
+  let exclusive ← reserve
+  branch (← cmp .eq (← emitHeapLoad a 0) (← emitConst (rawArrayHeader s.stride))) exclusive slow
+  enter exclusive
+  let u ← resolveIndex s.left
+  let v ← resolveIndex s.right
+  let size ← emitHeapLoad a ArrayLayout.sizeOff
+  let write ← reserve
+  let done ← reserve
+  branch (← alu .and64 (← cmp .ult u size) (← cmp .ult v size)) write done
+  enter write
+  let left ← flatSlot a u s.stride
+  let right ← flatSlot a v s.stride
+  swapFlatWords s.stride left right
+  jump done
+  enter done
+  sealAllocatedBlock (.ret .i64 ptr (← get).liveTok)
+  enter slow
+
 private def pairRead? : AnfExp → Option (Nat × Nat × Nat × AnfExp)
   | .letVal x (.projField p 0) (.dup x' (.letVal y (.projField q 1) (.dup y' (.drop z b)) _)) _ =>
     if x == x' && y == y' && p == q && p == z && p != x && p != y && x != y
@@ -5769,6 +5906,8 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
           let ptr ← resolveAtom (.var p)
           let l ← readField ptr x 0
           bindAnfVar x l
+          if st.tmc.isNone && !st.profileHeap && st.layout.returns.isNone && !st.layout.wideResult then
+            if let some swap := wrappedSwap? p x b then tryWrappedSwap swap ptr l
           takeFields ptr l none
           return ← lowerExpAux fuel' hasRuntime b fuse
       if let some (p,x,y,b) := pairRead? rest then

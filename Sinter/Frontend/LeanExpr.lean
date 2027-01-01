@@ -2132,17 +2132,34 @@ private def arrayParam (i : Nat) : KExpr → Bool
   | .app f a => arrayParam i f || arrayParam i a
   | _ => false
 
+/-- A concrete method record indexed by a higher-kinded parameter can
+    close a second method call after inlining. Mark that parameter in
+    de Bruijn order. Ordinary motives do not request this treatment. -/
+private def hasEffectActual (env : CompileEnv) (formers : List Bool) :
+    List KExpr → KExpr → Bool
+  | a::rest, .forallE _ dom ty =>
+    let former := dom matches .forallE _ (.sort _) (.sort _)
+    let (head,args) := if formers.contains true then dom.getAppFnArgs else (dom,[])
+    let hit := args.any fun | .bvar i => formers[i]?.getD false | _ => false
+    (hit && closedAt 0 a && (extractHeadConst? head).any fun owner =>
+      (structureCtor? env owner).any (methodRecord env) && (concreteWith? true env owner a).isSome) ||
+    hasEffectActual env ((former && closedAt 0 a)::formers) rest ty
+  | _, _ => false
+
 /-- Beta-specialization of closed callbacks, type parameters and
     concrete dictionaries. Keep a dummy type binder for each removed parameter, so
     the existing erasure mask applies unchanged to the original call. -/
-private def specializeValues (env : CompileEnv) (arrays : Bool) (i : Nat) :
+private def specializeValues (env : CompileEnv) (arrays effect : Bool) (i : Nat) :
     List KExpr → KExpr → KExpr → List (Nat × KExpr) × KExpr × KExpr
   | a :: args, .forallE n dom ty, .lam m t body =>
     let dict := closedAt 0 a && (extractHeadConst? dom).any fun c =>
-      (concrete? env c a).isSome && ((structureCtor? env c).map fieldTypes |>.getD []).any (fun t => !(binderTypes t).isEmpty)
+      (concreteWith? effect env c a).isSome && (structureCtor? env c).any fun cv =>
+        (fieldTypes cv).any (fun t => !(binderTypes t).isEmpty) || (effect && methodRecord env cv)
     let elem := arrays && isTypeOrMotiveFormer dom && arrayParam 0 ty &&
       closedAt 0 a && (flatShape? env a).isSome
-    let fixed : Bool := elem || dict || match a with
+    let former := effect && isTypeOrMotiveFormer dom &&
+      closedAt 0 a && projectionBudget a 128 != 0
+    let fixed : Bool := former || elem || dict || match a with
       | .lam .. => !isErasedParamType env dom && closedAt 0 a
       -- Substitute a full-word type into the telescope and body together.
       -- The worker key must distinguish different instantiations of the
@@ -2156,10 +2173,10 @@ private def specializeValues (env : CompileEnv) (arrays : Bool) (i : Nat) :
       | _ => false
     if fixed then
       let replace := fun e => liftBVar 0 1 (substBVar0 0 a e)
-      let (key,ty',b') := specializeValues env arrays (i+1) args (replace ty) (replace body)
+      let (key,ty',b') := specializeValues env arrays effect (i+1) args (replace ty) (replace body)
       ((i,a) :: key, .forallE n (.sort .zero) ty', .lam m (.sort .zero) b')
     else
-      let (key,ty',b') := specializeValues env arrays (i+1) args ty body
+      let (key,ty',b') := specializeValues env arrays effect (i+1) args ty body
       (key, .forallE n dom ty', .lam m t b')
   | _, ty, b => ([],ty,b)
 
@@ -4544,6 +4561,50 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let s := nm.toString
     let code := constOp s
     let process := (← get).process
+    -- Match the extern as well as its declaration. The string is a
+    -- borrowed C string on the reference side. Unsupported arguments
+    -- must retain the ordinary unregistered-extern failure.
+    if nm == .mkSimple "dbgTraceIfShared" && process then
+      if let some (.defn _ _ _ _ (some "lean_dbg_trace_if_shared")) := env.findDecl? nm then
+        if let [ty,.lit (.strVal text),v] := args then
+          if closedAt 0 ty && !(storageRep env ty).wide then
+            let label := "shared RC " ++ (text.splitOn "\x00").headD "" ++ "\n"
+            return ← lowerExprCps fuel' locals fvars v fun atom =>
+              bindRhs (.runtimeCall (.literal label.toUTF8.toList) []) fun msg =>
+                processCall .traceIfShared [msg,atom] k
+    -- Only the pure, homogeneous maps with closed representations and
+    -- visible functions can transfer a slot this way. Clear the original
+    -- reference before invoking the callback, then fill the same cell.
+    -- The normal copy-on-write check protects every retained alias.
+    if process && (s == "Array.map" || s == "Array.mapIdx" || s == "Array.mapFinIdx") &&
+        (env.findDecl? nm).any (fun | .defn .. => true | _ => false) then
+      if let [α,β,a,b] := args then
+        let fin := s == "Array.mapFinIdx"
+        let (arr,fn) := if fin then (a,b) else (b,a)
+        if α == β && closedAt 0 α && !(storageRep env α).wide &&
+            (fn matches .lam ..) && (← arrayShape α false).isNone then
+          return ← lowerExprCps fuel' locals fvars arr fun init =>
+            emitBuiltinCall .arraySize [init] fun size => do
+              let j ← freshSynthId
+              let i ← freshVar
+              let xs ← freshVar
+              let finish ← k (.var xs)
+              let body ← number .lt [.var i,size] fun ok => do
+                let step ← emitArrayBuiltin α .arrayGet [.var xs,.var i] fun elt =>
+                  atomToVar elt fun x =>
+                    emitBuiltinCall .arraySet [.var xs,.var i,.scalar 0] fun cleared => do
+                      let elemKey := KName.mkSimple s!"_element_{x}"
+                      let idxKey := KName.mkSimple s!"_index_{i}"
+                      let scope := (elemKey,bindVar env x α) ::
+                        (idxKey,bindVar env i (.const (.mkSimple "Nat") [])) :: fvars
+                      let actuals := if fin then [KExpr.fvar idxKey,.fvar elemKey,.sort .zero]
+                        else if s == "Array.mapIdx" then [.fvar idxKey,.fvar elemKey] else [.fvar elemKey]
+                      lowerExprCps fuel' locals scope (betaApps fn actuals) fun v =>
+                        emitArrayBuiltin α .arraySet [cleared,.var i,v] fun updated =>
+                          number .add [.var i,.scalar 1] fun ix =>
+                            pure (.jmp j [ix,updated])
+                return .ifScalar ok step finish
+              return .jp j [i,xs] body (.jmp j [.scalar 0,init])
     -- A kernel quotation retains a terminal marker in place of the
     -- formatting arguments of a panic. Never fabricate its result.
     if ((ColdPanic.arity? nm).isSome || nm == .mkSimple "lcUnreachable") &&
@@ -4633,6 +4694,15 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
               args[0]! args[2]! (some (args[1]!,types)) (args.drop 3) k
       return ← lowerNatRecFixpoint fuel' locals fvars (betaApps args[0]! [major])
         args[1]! args[2]! major (args.drop 4) k
+    -- Full pure folds use the existing byte iterator, with the
+    -- accumulator before the current byte. Leave arbitrary callback
+    -- expressions and subranges on the general path.
+    if nm == .mkStr2 "ByteArray" "foldl" then
+      if let [stateTy,f@(.lam _ _ (.lam ..)),init,xs,start,stop] := args then
+        if let (.const size _, [source]) := stop.getAppFnArgs then
+          if Lists.number? start == some 0 && size == .mkStr2 "ByteArray" "size" && source == xs then
+            return ← forInWorker (lowerExprCps fuel') locals fvars false true (.array xs true)
+              (.const (.mkSimple "UInt8") []) stateTy init f k
     match code with
     -- Match before dictionary reduction turns the lookup into Array.get!.
     | .getElemOptGetElemBang =>
@@ -5414,8 +5484,15 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       return ← lowerGeneralRec fuel' locals fvars rv args k
     -- Kernel exports without an operational preparation hook use the same
     -- structural reducer, including when a method has trailing arguments.
-    if !(← get).allowPartial then
-      if let some e := reduceProjection? env (KExpr.mkApps (.const nm []) args) then
+    -- Large inherited records get a second projection attempt in the
+    -- pure optimizer. Process callbacks have a separate scoped expansion
+    -- after erasure, so preserve their smaller method boundaries.
+    -- Substitution can repeatedly expand the same method family across
+    -- many callers. Bound that extra work to small definition cones.
+    -- Large cones retain the original erasure and projection policy.
+    let expandMethods := !process && env.symbols.any (fun t => t.values.size ≤ 2048)
+    if !(← get).allowPartial || expandMethods then
+      if let some e := reduceProjectionWith? expandMethods env (KExpr.mkApps (.const nm []) args) then
         return ← lowerExprCps fuel' locals fvars (normalizeCore env 16 e) k
     -- Apply a transparent alias to its original arguments *before* erasure.
     -- In particular liftM aliases the MonadLiftT projection. Its dictionary
@@ -5433,7 +5510,7 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     if ((← get).allowPartial || (← get).units.pending.isSome) &&
         !args.isEmpty && (ColdPanic.arity? nm).isNone then
       if let some (.defn _ us ty v none) := info.decl then
-        let (fixed,t,b) := specializeValues env (← get).arrays.enabled 0 args ty v
+        let (fixed,t,b) := specializeValues env (← get).arrays.enabled (expandMethods && hasEffectActual env [] args ty) 0 args ty v
         -- Recursive CPS code can create a different closed continuation
         -- at each call. Reuse an exact hit, but never start a fresh
         -- specialization of a declaration already being lowered.

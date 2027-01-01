@@ -4,6 +4,7 @@ import Sinter.Assurance.WorkerResults
 import Sinter.Perceus.CprUnbox
 import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationVirtual
+import Sinter.Perceus.ObservationState
 
 /-! Scalar replacement before ownership inference. The input is closed-slot
     Join-ANF. A ref is usable only through a checked operation or a direct
@@ -509,7 +510,7 @@ def stackFits (m : AnfModule) : Bool :=
 /-- A closed call table cannot invoke an input PAP. This is also true
     when it forwards arbitrary input fields to a return or to a join,
     which the general higher-order taint analysis conservatively refuses. -/
-private theorem closedIndependent (m : AnfModule) (entry : m.entryFunc < m.funcs.length)
+theorem closedIndependent (m : AnfModule) (entry : m.entryFunc < m.funcs.length)
     (safe : SpecConstr.ClosedTable m.funcs) : Specialize.Hybrid.Independent m := by
   intro extra xs
   let ds := m.funcs
@@ -672,6 +673,7 @@ def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let base := ObservationFoldWorker.run base
   -- Expose the consumers while constructor fields are still available.
   let base := ObservationVirtual.run base
+  let base := ObservationState.run closedIndependent stackFits base
   let workers := CprUnbox.run base fuel
   match compactResults? workers ref with
   | some d => d

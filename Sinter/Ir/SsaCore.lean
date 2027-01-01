@@ -1692,48 +1692,93 @@ def masks (w : Nat) : Algebra (RegMask w) where
   filter := bits_filter w
   sound _ _ h := of_decide_eq_true h
 
--- Only the first predecessor supplies the order. Materialize its
--- filtered subsequence on demand, preserving repeated occurrences.
-private structure Ordered (w : Nat) where
-  mask : RegMask w
-  order : Thunk (List VReg)
-  exactMask : mask = bits w order.get
+-- Build only the membership index with a tail-recursive pass. The
+-- reverse list occurs in the proof, never in generated code.
+private def indexOf (w : Nat) (ys : List VReg) : RegMask w :=
+  ys.foldl insert (empty w)
 
-private def ordered (w : Nat) (xs : List VReg) : Ordered w := ⟨bits w xs,Thunk.mk fun _ => xs,rfl⟩
-private instance (w : Nat) : Inhabited (Ordered w) := ⟨ordered w []⟩
+private theorem has_indexOf (w : Nat) (ys : List VReg) :
+    has (indexOf w ys) = ys.contains := by
+  have h (xs : List VReg) : bits w xs = xs.foldr (fun x m => insert m x) (empty w) := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih => rw [bits,List.foldr_cons,ih]
+  have idx : indexOf w ys = bits w ys.reverse := by
+    rw [h,List.foldr_eq_foldl_reverse,List.reverse_reverse]
+    rfl
+  rw [idx,has_bits]
+  funext x
+  exact List.contains_reverse
 
-private def lists (w : Nat) : Algebra (Ordered w) where
-  encode := ordered w
-  join a b := ⟨union a.mask b.mask,Thunk.mk fun _ => a.order.get ++ b.order.get, by
-    change _ = bits w (_ ++ _)
-    rw [bits_append,a.exactMask,b.exactMask]⟩
-  meet a b := ⟨inter a.mask b.mask,Thunk.mk fun _ => a.order.get.filter (has b.mask), by
-    change _ = bits w (a.order.get.filter (has b.mask))
-    rw [a.exactMask,b.exactMask,has_bits,bits_filter]⟩
-  -- A cycle can keep changing multiplicities after all masks stabilize.
-  -- The ordered projection must honor the remaining specification fuel.
-  same _ _ := false
+/-- A node adds definitions to the front of its inherited row. At
+    a merge, a shared suffix already satisfies every membership test.
+    Preserve its order and duplicates and test the new prefix separately.
+    For large unrelated rows build only the second operand's index. -/
+def meetRows (w : Nat) (xs ys : List VReg) : List VReg :=
+  if (xs.drop 7).isEmpty || (ys.drop 7).isEmpty then xs.filter ys.contains
+  else
+    let nx := xs.length
+    let ny := ys.length
+    let extra := nx - ny
+    if ny ≥ nx && (ys.drop (ny - nx) == xs) then xs
+    else if extra ≤ 8 && (xs.drop extra == ys) then
+      (xs.take extra).filter ys.contains ++ ys
+    else if nx ≤ 64 || ny ≤ 16 then xs.filter ys.contains
+    else
+      let width := ys.foldl (fun a r => max a (r.toNat / 64 + 1)) w
+      let index := indexOf width ys
+      xs.filter (has index)
+
+theorem meetRows_eq (w : Nat) (xs ys : List VReg) :
+    meetRows w xs ys = xs.filter ys.contains := by
+  unfold meetRows
+  split
+  · rfl
+  · dsimp only
+    split
+    next h =>
+      have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+      apply Eq.symm
+      apply List.filter_eq_self.mpr
+      intro x hx
+      rw [List.contains_iff_mem]
+      rw [← eq] at hx
+      exact List.mem_of_mem_drop hx
+    · split
+      next h =>
+        have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+        have every : ys.filter ys.contains = ys :=
+          List.filter_eq_self.mpr (fun _ hx => List.contains_iff_mem.mpr hx)
+        conv => rhs; rw [← List.take_append_drop (xs.length - ys.length) xs]
+        rw [List.filter_append,eq,every]
+      · split
+        · rfl
+        · simp only [has_indexOf]
+
+/-- Set convergence is insufficient for this consumer. Compare complete
+    rows, retaining order and multiplicity in the convergence decision. -/
+private def lists (w : Nat) : Algebra (List VReg) where
+  encode := id
+  join := List.append
+  meet := meetRows w
+  same a b := a == b
   nil := rfl
-  append _ _ := by simp only [ordered,bits_append]; rfl
-  filter _ _ := by simp only [ordered,bits_filter,has_bits]; rfl
-  sound _ _ h := Bool.false_ne_true h |>.elim
+  append _ _ := rfl
+  filter a b := (meetRows_eq w a b).symm
+  sound _ _ := beq_iff_eq.mp
 
 def orderedSolve (w n : Nat) (ps : Array (List Nat)) (ds : Rows) (fuel : Nat) (ins outs : Rows) : Rows :=
-  let A := lists w
-  ((A.solve n ps (A.pack ds) fuel (A.pack ins) (A.pack outs)).toList.map (·.order.get)).toArray
+  (lists w).solve n ps ds fuel ins outs
 
 theorem orderedSolve_eq (w n : Nat) (ps : Array (List Nat)) (ds : Rows) (fuel : Nat) (ins outs : Rows) :
     orderedSolve w n ps ds fuel ins outs = domFixLoopSpec n ps ds fuel ins outs := by
-  simp only [orderedSolve,Algebra.solve_eq]
-  simp [Algebra.pack,lists,ordered,Function.comp_def,Thunk.get]
+  simpa [orderedSolve,Algebra.pack,lists] using (lists w).solve_eq n ps ds fuel ins outs
 
 end Dom
 
 def domFixLoop (n : Nat) (ps : Array (List Nat)) (ds : Dom.Rows)
     (fuel : Nat) (ins outs : Dom.Rows) : Dom.Rows :=
-  let width := fun (rows : Dom.Rows) => rows.toList.foldl
-    (fun a xs => xs.foldl (fun b r => max b (r.toNat / 64 + 1)) a) 0
-  Dom.orderedSolve (max (width ds) (width outs)) n ps ds fuel ins outs
+  Dom.orderedSolve 0 n ps ds fuel ins outs
 
 theorem domFixLoop_eq (n : Nat) (ps : Array (List Nat)) (ds : Dom.Rows)
     (fuel : Nat) (ins outs : Dom.Rows) :

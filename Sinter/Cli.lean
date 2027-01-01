@@ -1260,7 +1260,15 @@ private def runCompileKEnv (env : KEnv) (opts : CliOpts) (ops : OperationalBodie
     let ops := {ops with foreignSlots := ForeignAbi.bindings table}
     if !table.isEmpty then
       opts := {opts with foreignTable := table, units := none, stdlib := none}
-    let process := opts.launch.any (·.2.isIO) || !table.isEmpty
+    -- The standalone numeric ABI also admits the process launcher.
+    -- Only look in the decoded entry cone, never all imports.
+    let requestsTrace := fun (decls : List KDecl) => decls.any fun
+      | .defn n _ _ _ (some "lean_dbg_trace_if_shared") => n == .mkSimple "dbgTraceIfShared"
+      | _ => false
+    let traces := opts.mode == "compile-olean" && opts.exe && opts.allowPartial &&
+      opts.target == some .x86_64 && !opts.noRuntime &&
+      (requestsTrace env.decls || requestsTrace ops.bodies)
+    let process := opts.launch.any (·.2.isIO) || !table.isEmpty || traces
     let rt := if opts.noRuntime then #[] else Sinter.Runtime.runtimeFuncs
     let entrySpecs := rawEntrySpecs
     let discover := opts.autoEntries && !opts.exe
