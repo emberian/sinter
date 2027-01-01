@@ -255,3 +255,70 @@ worker can erase a proof argument whose position the closure must still
 consume. A generic worker can also expect a box where its specialized
 caller passes a full-width word. The native checks exercise both
 directions of the conversion across an indirect call.
+
+### Sharing evidence between suspended clients
+
+[OpenEvidence](../../Sinter/Jit/OpenEvidence.lean) indexes ordered pairs of
+expressions in one environment and one immutable network snapshot.
+Use `subscribe?` for an existing job with a frontier or `attach?` for a
+standalone report. A client can request further exploration with `resume?`.
+`supply?` accepts a proof of the exact requested conversion. `probe?` can
+try to construct that proof. `propagate n` processes at most n arrivals.
+An answer to one client's request may become evidence for a second
+client. Cyclic subscriptions need an outside fact.
+
+Each root retains its own proof of how a sufficient premise answers
+its question. `certificate?` checks the original family, arguments and
+job against the network. Hashes accelerate lookup. They have no role in
+the proof. The [tests](../OpenEvidence.lean) deliberately collide two
+different terms and independently replay a chain in the kernel.
+
+## Separating the local theorem from the concrete link
+
+These two commands create explicit implementations and ordinary Lean
+theorems. Neither installs a replacement. The distinction matters even
+when `#sinter_axiom_path` locates a forbidden dependency several modules
+away. A link to the original program may still use `Classical.choice`.
+It does not gain permission to serve as a Sinter compiler rule.
+
+```lean
+import Sinter.Elab.ObservationFactor
+
+def price (x n : Nat) :=
+  let chosen := if x % 2 == 0 then some (n+1) else none
+  chosen.getD 7
+
+factor_observation price as quotePrice
+#check quotePrice_transport
+#check quotePrice_link
+```
+
+[Factoring](../../Sinter/Elab/ObservationFactor.lean) derives a statement
+that applies to any producer `p` with `p 0 = n+1` and `p 1 = 7`. It proves
+`p (x % 2) = quotePrice x n`. Nothing is required at 2 or above.
+`quotePrice_link` names the original implementation and instantiates the
+transport theorem. The generated code and transport theorem must pass
+the constructive axiom check. Concrete equations can be supplied with
+`using [lemma₁, lemma₂]`. Only the link may inherit choice, and only if the
+source already depends on it. See [the alternate producer and refusal
+tests](../ObservationFactor.lean).
+
+Within the finite selector fragment, equal specialized requests share
+one concrete answer. The planner tries each selector first, ranking
+the resulting trees by the number of remaining tests and bindings.
+The order can change without asking the producer again. The generated
+tests use ordinary Nat Boolean equality even inside a client with a
+custom local instance. This is a bounded heuristic.
+
+[Proof abstraction](../../Sinter/Elab/ObservationAbstract.lean) takes
+a different route. With `abstract_observation tariff as dispatch`, it
+opens the source's transparent definitions and projects class fields.
+It turns inherited theorem references into explicit proof parameters.
+`dispatch_local` must be valid for every choice of those proofs.
+`dispatch_link` supplies the originals. The target may itself inherit
+choice in this mode. Inspect it separately before choosing a runtime
+path. A new use of choice in the proposed proof cannot be hidden behind
+the source's dependencies. Choice-bearing inductive signatures can
+prevent abstraction. [Adversarial controls](../ObservationAbstract.lean)
+exercise these boundaries and instantiate the same local theorem with
+a constructive witness.

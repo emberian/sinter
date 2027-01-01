@@ -132,6 +132,7 @@ import Sinter.Core.MemCap
 import Sinter.Core.ModularSpec
 import Sinter.Core.MonadUnbox
 import Sinter.Core.MonadUnboxTest
+import Sinter.Core.NatFix
 import Sinter.Core.NatLoopUnswitch
 import Sinter.Core.Observation
 import Sinter.Core.ObservationAffine
@@ -144,6 +145,7 @@ import Sinter.Core.ObservationFanout
 import Sinter.Core.ObservationFeedback
 import Sinter.Core.ObservationFinite
 import Sinter.Core.ObservationFold
+import Sinter.Core.ObservationParser
 import Sinter.Core.ObservationRecurrence
 import Sinter.Core.ObservationResume
 import Sinter.Core.ObservationSelector
@@ -179,8 +181,10 @@ import Sinter.Elab.Contracts
 import Sinter.Elab.Inspect
 import Sinter.Elab.LiveBench
 import Sinter.Elab.ObservationAbduction
+import Sinter.Elab.ObservationAbstract
 import Sinter.Elab.ObservationAffine
 import Sinter.Elab.ObservationDischarge
+import Sinter.Elab.ObservationFactor
 import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationLibrary
 import Sinter.Elab.ObservationPlanner
@@ -272,6 +276,7 @@ import Sinter.Jit.MetaClosuresRef
 import Sinter.Jit.OpenBoolean
 import Sinter.Jit.OpenDeadline
 import Sinter.Jit.OpenDecision
+import Sinter.Jit.OpenEvidence
 import Sinter.Jit.OpenFrontier
 import Sinter.Jit.OpenHoles
 import Sinter.Jit.OpenInvalidation

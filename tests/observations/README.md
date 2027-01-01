@@ -231,9 +231,13 @@ which can cost temporary storage.
 The selector strategy specializes decisions such as `x % 4` while
 retaining arbitrary natural input values in the leaves. The
 [selector fixture](../ObservationSelector.lean) covers repeated keys,
-noncommuting updates, independent selectors and large payloads. If one
-modulus divides another on the same dividend, the finer decision can
-supply both. Treating independent inputs as correlated would be unsound.
+noncommuting updates, independent selectors and large payloads. Selectors on the same syntactic dividend that share factors can use
+one common period. For example, `x % 8` and `x % 12` have 24 reachable
+pairs. The other 72 pairs need no proof. Independent inputs remain
+separate, as do coprime periods. For a supported two-axis layout,
+`trial_selector_layouts f as plan` compares the flat and nested
+implementations without installing either. Both use the same reachable
+cases. A smaller proof need not mean a shallower decision tree.
 
 The current search allows up to eight distinct selectors and 32 joint
 cases after coalescing. It recognizes standard Nat remainder with a
@@ -271,6 +275,43 @@ replacement. Compare them with the original on the actual workload.
 An explicit client can call its preferred implementation. Ordinary
 entry discovery still stops at the first checked strategy. The strategy
 order is abduction, recurrence, finite predicates, then selectors.
+
+## Parser observations and the staged ParseIt bridge
+
+The [parser laws](../../Sinter/Core/ObservationParser.lean) factor a
+common prefix through ordered choice and fuse predicates on the next
+token. A client observing merged errors can distinguish one failure
+from two. `Full.factor_iff` gives the condition on reachable failures.
+`Full.factor_exact` retains the correct merged error even when that
+condition fails. [Counterexamples and automatic synthesis](../ObservationParser.lean)
+also show when a later read still needs the cursor.
+
+For the upstream ParseIt example, pass the directory containing
+`Driver.olean`, `Subject.olean`, the ParseIt modules and `imports.txt`
+from the lean4-parseit case of `tests/community_zoo.py`.
+
+```sh
+lake env bash tests/run_observation_parseit.sh "$zoo/lean4-parseit"
+```
+
+* [ParseLaws](parseit/ParseLaws.lean) exposes the character iterator's
+  actual step. [Fusion](parseit/Fusion.lean) proves equality of the full
+  shared-prefix parser for this iterator and its trivial error type.
+* [Dispatch](parseit/Dispatch.lean) uses two general laws under
+  `factor_observation` to generate the benchmark step. It proves equality
+  of the entire loop on arbitrary counts and initial states.
+* [Dynamic](parseit/Dynamic.lean) compares four strategies on dynamic
+  UTF-8 inputs. [Batch](parseit/Batch.lean) reuses a pool of inputs.
+* [Ascii](parseit/Ascii.lean) proves that two byte reads suffice for an
+  arbitrary UTF-8 input when all three expected tokens fit in one byte.
+  It includes a counterexample for a multibyte token.
+
+The runner uses ordinary partial-definition mode for the upstream
+parser and dynamic variants, and strict mode for the generated dispatch
+and the ASCII byte client. It checks outputs and the status of the
+strict images. No csimp rule is installed. The bridge relies on the
+private next-token equation of the staged revision and may need updating
+when ParseIt changes.
 
 ## Which contract to use
 
