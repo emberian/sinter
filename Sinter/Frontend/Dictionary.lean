@@ -301,7 +301,14 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
     {erasedTheorems := ops.erasedTheorems, fastPanic := ops.fastPanic})
   let mut view := index
   if olean then
-    let prepare := Dictionary.prepare kernel
+    -- A state action is eligible only if all methods used to justify
+    -- fusion keep their kernel implementations in this compilation.
+    let redirects := indexAliases rules
+    let allowed := fun (n : KName) => ops.directives.isEmpty &&
+      (redirects.find? n).isNone && (opIndex.implementedBy n).isNone &&
+      !opIndex.hasBody n && !opIndex.hasBody (.str n "_unsafe_rec") &&
+      !(ops.foreignSlots.any fun p => p.1 == n)
+    let prepare := fun ty v => exposeState kernel 64 ty (OleanLower.prepareWith kernel allowed v)
     view := {index with prepareBody := prepare, reduceApp? := Dictionary.reduce? kernel}
     unless ops.directives.isEmpty do
       let c ← certifiedRules env ops.directives

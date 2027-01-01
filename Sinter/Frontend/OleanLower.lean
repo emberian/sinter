@@ -163,9 +163,93 @@ private def specialize? (env : CompileEnv) (e : KExpr) : Option KExpr := do
     minor? env cv.numFields 0 minor
   return KExpr.mkApps (.const recName us) (params ++ motive :: minors ++ major :: extra)
 
+namespace StateBind
+open TypedCore
+
+private def prodTy := KName.mkSimple "Prod"
+
+/-- Inspect the actual closed Monad instance. Only its literal Bind
+    field is eligible. In particular, a type name, a two-field result
+    and a function-valued record do not suffice to identify the law. -/
+private def view? (env : CompileEnv) (allowed : KName → Bool)
+    (cls carrier : KName) (levels : List KLevel) (dict : KExpr) :
+    Option (KName × KExpr) := do
+  let (.const proj _, [.const m [], .const inst []]) := dict.getAppFnArgs | none
+  guard (proj == .mkStr2 "Monad" "toBind" && m == carrier)
+  guard ([cls,proj,inst].all allowed)
+  let record ← structureCtor? env carrier
+  guard (record.numParams == 1 && record.numFields == 1)
+  let some (.defn _ [] _ instanceBody none) := env.findDecl? inst | none
+  let field ← normalizeProj? env (.mkSimple "Monad") 1 instanceBody
+  let bind ← normalizeProj? env (.mkSimple "Bind") 0 field
+  let method ← reduceProjectionWith? true env (KExpr.mkApps (.const cls levels) [.const carrier [],dict])
+  guard (method == bind)
+  -- In the step body the binders are state, continuation, action,
+  -- output type, input type (innermost first).
+  let .lam _ (.sort (.succ .zero)) (.lam _ (.sort (.succ .zero)) (.lam _ _ (.lam _ _ result))) := method | none
+  let (.const ctor [], [.bvar 2,.lam _ state body]) := result.getAppFnArgs | none
+  guard (ctor == record.name)
+  let .const sigma [] := state | none
+  let cv ← structureCtor? env sigma
+  let some iv := env.findIndType? sigma | none
+  guard (iv.type == .sort (.succ .zero))
+  guard (iv.numIndices == 0 && iv.numNested == 0 && iv.all == [sigma] &&
+    cv.numParams == 0 && cv.numFields ≤ 64)
+  let (matcher,[.bvar 4,motive,first,cont]) := body.getAppFnArgs | none
+  let .const branch _ := matcher | none
+  let (.const run [], [.bvar 4,.bvar 2,.bvar 0]) := first.getAppFnArgs | none
+  let some (.defn _ [] _ (.lam _ _ (.lam _ _ (.proj owner 0 (.bvar 0)))) none) := env.findDecl? run | none
+  guard (owner == carrier && [branch,run,.str prodTy "casesOn",.str sigma "casesOn"].all allowed)
+  -- The instance is closed. Fresh distinct variables stand for the
+  -- result and every state field. Reducing the matcher on this general
+  -- constructor must yield exactly k x applied to that very state.
+  let x := KExpr.bvar 5
+  let st := KExpr.mkApps (.const cv.name []) ((List.range cv.numFields).map fun i => .bvar (6+i))
+  let p := KExpr.mkApps (.const (.str prodTy "mk") []) [.bvar 4,state,x,st]
+  let view := {env with findDecl? := fun n => if allowed n then env.findDecl? n else none}
+  let got := reduceMatch view 16 (KExpr.mkApps matcher [.bvar 4,motive,p,cont])
+  let want := KExpr.mkApps (.const run []) [.bvar 3,.app (.bvar 1) x,st]
+  guard (got == want)
+  return (ctor,state)
+
+/-- Consume the next action once. Only contract a projection of a literal
+    one-field constructor containing a lambda. Preserve the action let
+    introduced by a preceding fusion, even when the lambda ignores it. -/
+private def runAction (env : CompileEnv) (carrier : KName) (b next seed : KExpr) : KExpr := Id.run do
+  if let .letE n ty action tail := next then
+    if let some (.lam t arg body) := normalizeProj? env carrier 0 tail then
+      return .letE n ty action (.letE t arg (liftBVar 0 1 seed) body)
+  if let some (.lam t arg body) := normalizeProj? env carrier 0 next then
+    return .letE t arg seed body
+  return .letE .anonymous (.app (.const carrier []) b) next
+    (.app (.proj carrier 0 (.bvar 0)) (liftBVar 0 1 seed))
+
+def fuse? (env : CompileEnv) (allowed : KName → Bool) (e : KExpr) : Option KExpr := do
+  let .app (.app (.app (.app (.app (.app (.const cls levels) (.const carrier [])) dict) a) b) action) (.lam n _ next) := e | none
+  guard (cls == .mkStr2 "Bind" "bind")
+  let supported := fun (ty : KExpr) => match storageRep env ty with
+    | .word64 | .f64 | .f32 | .erased => false
+    | _ => true
+  guard (supported a && supported b)
+  let (ctor,state) ← view? env allowed cls carrier levels dict
+  -- Evaluate the input action outside the new function. A repeated
+  -- run shares the original action, and each state pair is read once.
+  let pairTy := KExpr.mkApps (.const prodTy [.zero,.zero]) [liftBVar 0 2 a,state]
+  let input := KExpr.app (.proj carrier 0 (.bvar 1)) (.bvar 0)
+  -- The continuation keeps its own result binder. Its outer variables
+  -- move past three new binders for the action, state, and pair.
+  let seed := KExpr.proj prodTy 1 (.bvar 1)
+  let rest := runAction env carrier (liftBVar 0 4 b) (liftBVar 1 3 next) seed
+  let out := KExpr.letE n (liftBVar 0 3 a) (.proj prodTy 0 (.bvar 0)) rest
+  let run := KExpr.lam .anonymous state (.letE .anonymous pairTy input out)
+  return .letE .anonymous (.app (.const carrier []) a) action
+    (KExpr.mkApps (.const ctor []) [liftBVar 0 1 b,run])
+
+end StateBind
+
 /-- The canonical Nat literal dictionary is a single-field wrapper around
     the literal. Custom `OfNat` instances must keep their own behavior. -/
-private def literals : KExpr → KExpr
+private def literals (env : CompileEnv) (allowed : KName → Bool) : KExpr → KExpr
   | .app f a =>
     match f, a with
     | .app (.app (.const ofNat _) (.const ty _)) (.lit (.natVal n)),
@@ -173,10 +257,12 @@ private def literals : KExpr → KExpr
       if ofNat == .mkStr2 "OfNat" "ofNat" && ty == .mkSimple "Nat" &&
           inst == .mkSimple "instOfNatNat" && n == m then .lit (.natVal n)
       else .app f a
-    | _, _ => .app (literals f) (literals a)
-  | .lam n t b => .lam n t (literals b)
-  | .letE n t v b => .letE n t (literals v) (literals b)
-  | .proj n i e => .proj n i (literals e)
+    | _, _ =>
+      let e := KExpr.app (literals env allowed f) (literals env allowed a)
+      (StateBind.fuse? env allowed e).getD e
+  | .lam n t b => .lam n t (literals env allowed b)
+  | .letE n t v b => .letE n t (literals env allowed v) (literals env allowed b)
+  | .proj n i e => .proj n i (literals env allowed e)
   | e => e
 
 /-- A sparse list matcher is a recursor with an unused induction
@@ -196,9 +282,11 @@ theorem tooth_list_ih :
     (listCases? [t,t,t,mk 2,t]).isSome = true ∧ listCases? [t,t,t,mk 1,t] = none :=
   ⟨rfl,rfl⟩
 
-def prepareBody (env : CompileEnv) : KExpr → KExpr
-  | .lam n t b => .lam n t (prepareBody env b)
-  | e => literals ((specialize? env e).getD e)
+def prepareWith (env : CompileEnv) (allowed : KName → Bool) : KExpr → KExpr
+  | .lam n t b => .lam n t (prepareWith env allowed b)
+  | e => literals env allowed ((specialize? env e).getD e)
+
+def prepareBody (env : CompileEnv) := prepareWith env (fun _ => false)
 
 /-- Compatibility path for plugin compilation. The standalone compiler
     prepares individual workers on demand. -/
@@ -249,9 +337,9 @@ theorem tooth_literal_dictionary :
       KExpr.mkApps (.const (.mkStr2 "OfNat" "ofNat") [])
         [.const (.mkSimple "Nat") [], .lit (.natVal 3),
          .app (.const (.mkSimple inst) []) (.lit (.natVal n))]
-    literals (mk "instOfNatNat" 3) = .lit (.natVal 3) ∧
-    literals (mk "custom" 3) = mk "custom" 3 ∧
-    literals (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
+    literals {} (fun _ => false) (mk "instOfNatNat" 3) = .lit (.natVal 3) ∧
+    literals {} (fun _ => false) (mk "custom" 3) = mk "custom" 3 ∧
+    literals {} (fun _ => false) (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
   decide +kernel
 
 end Sinter.Frontend.OleanLower
