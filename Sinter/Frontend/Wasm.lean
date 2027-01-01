@@ -1114,6 +1114,46 @@ inductive WasmFlow where
   | tailTo  (calleeIdx : Nat) (args : List WasmVal) (store : WasmStore)
   | trapped (code : UInt32) (store : WasmStore)
 
+/-- Wasm signed remainder returns zero at MIN % -1. The SSA remainder
+    instruction traps on that pair, as does signed division. Replace
+    -1 by 1 for remainder only, leaving zero untouched. The comparison
+    has exactly the instruction's operand width. -/
+def wasmRhs (op : AluOp) (b : UInt64) : UInt64 :=
+  match op with
+  | .srem32 => if b.toUInt32 == 0xffffffff then 1 else b
+  | .srem64 => if b == 0xffffffffffffffff then 1 else b
+  | _ => b
+
+theorem wasmRhs_select (small : Bool) (b : UInt64) :
+    let flag := evalCmp .eq small b 0xffffffffffffffff
+    (if flag != 0 then flag else b) = wasmRhs (if small then .srem32 else .srem64) b := by
+  have m : (0xffffffffffffffff : UInt64).toUInt32 = 0xffffffff := rfl
+  cases small
+  · cases h : b == 0xffffffffffffffff <;> simp only [evalCmp,wasmRhs,h] <;> rfl
+  · cases h : b.toUInt32 == 0xffffffff <;> simp only [evalCmp,wasmRhs,m,h] <;> rfl
+
+theorem rem64_spec (a b : UInt64) :
+    evalAlu .srem64 a (wasmRhs .srem64 b) =
+      if b == 0 then none else some (UInt64.ofBitVec (a.toBitVec.srem b.toBitVec)) := by
+  by_cases h : b = 0xffffffffffffffff
+  · subst b
+    have rem (x : BitVec 64) : x.srem 0xffffffffffffffff#64 = 0#64 := by
+      have sign : (0xffffffffffffffff#64).msb = true := rfl
+      cases ha : x.msb <;> simp [BitVec.srem_eq,ha,sign]
+    simp [wasmRhs,evalAlu,rem]
+  · simp [wasmRhs,evalAlu,h]
+
+theorem rem32_spec (a b : UInt64) :
+    evalAlu .srem32 a (wasmRhs .srem32 b) =
+      if b.toUInt32 == 0 then none else
+        some (UInt32.ofBitVec (a.toUInt32.toBitVec.srem b.toUInt32.toBitVec)).toUInt64 := by
+  by_cases h : b.toUInt32 = 0xffffffff
+  · have rem (x : BitVec 32) : x.srem 0xffffffff#32 = 0#32 := by
+      have sign : (0xffffffff#32).msb = true := rfl
+      cases ha : x.msb <;> simp [BitVec.srem_eq,ha,sign]
+    simp [wasmRhs,evalAlu,h,rem]
+  · simp [wasmRhs,evalAlu,h]
+
 /-- Non-recursive single-instruction reference semantics for all atomic Wasm 2.0 + `simd128` + `tail-call`
     operations (O(1) kernel WHNF reduction with `0` `WellFounded.fix`). -/
 def evalWasmAtomic (wm : WasmModule) (fnRet : Option WasmTy)
@@ -1256,7 +1296,7 @@ def evalWasmAtomic (wm : WasmModule) (fnRet : Option WasmTy)
   | .intBin _ op =>
     match stk with
     | b :: a :: rest =>
-      match evalAlu op a.lo b.lo with
+      match evalAlu op a.lo (wasmRhs op b.lo) with
       | some r => some (.normal ({ lo := r } :: rest) locs store)
       | none   => some (.trapped 1 store)
     | _ => none
@@ -2071,6 +2111,15 @@ private def lowerAtomicInstr (wm : WasmModule) (fnRet : Option WasmTy)
   | .intBin is64 op =>
     let ((b, _), s1) := popV st0
     let ((a, _), s2) := popV s1
+    -- The comparison itself supplies 1 on the exceptional path.
+    let (b,s2) := if op == .srem32 || op == .srem64 then
+        let (negOne,t) := allocReg .i64 s2
+        let t := pushSlot (.const64 .i64 negOne 0xffffffffffffffff) t
+        let (flag,t) := allocReg .i64 t
+        let t := pushSlot (.cmp .eq (op == .srem32) flag b negOne) t
+        let (safe,t) := allocReg .i64 t
+        (safe,pushSlot (.select .i64 safe flag flag b) t)
+      else (b,s2)
     let (dst, s3) := allocReg .i64 s2
     match s3.reachable, s3.curSlots.getLast? with
     | true, some (.const64 .i64 cb imm64) =>
@@ -2500,8 +2549,8 @@ def RegHoldsVal (st : ExecState) (r : VReg) (v : WasmVal) : Prop :=
 /-- **Theorem 5 (`compileWasm_simulates`: `WasmSem ↔ SinterSSA` Step & Trap/NaN/SIMD/Tail-Call Simulation)**:
     Proves exact semantic simulation across all four core execution classes of `WasmSem` and `SinterSSA`:
     1. **Integer ALU + Division/Overflow Traps (`intBin`)**: `evalWasmOne` and `stepState (.alu op dst r1 r2)`
-       both trap with code `1` when `evalAlu op v1.lo v2.lo = none` (`div_u 0`, `div_s 0`, `INT_MIN / -1`)
-       and both produce the identical 64-bit word `r` when `evalAlu op v1.lo v2.lo = some r`!
+       agree after preparing the divisor with `wasmRhs_select` for signed remainder.
+       Division by zero and signed division overflow still trap.
     2. **IEEE-754 Canonical-NaN / Signed-Zero FP & 128-Bit `v128` `simd128` (`fpSimdBin`)**:
        `evalWasmOne` and `stepState (.fpSimd op.code dst r1 r2 noReg imm)` evaluate through the single-source
        `evalFpSimdCode` semantics, agreeing bit-for-bit on both low and high 64-bit lanes `(lo, hi)`!
@@ -2520,14 +2569,14 @@ theorem compileWasm_simulates
     (∀ (is64 : Bool) (op : AluOp) (dst r1 r2 : VReg) (v1 v2 : WasmVal)
        (fnRet : Option WasmTy) (stkTail locs : List WasmVal) (store : WasmStore)
        (hr1 : r1.toNat < st.regs.size) (hr2 : r2.toNat < st.regs.size) (_hdst : dst.toNat < st.regs.size),
-       st.regs[r1.toNat]'hr1 = v1.lo → st.regs[r2.toNat]'hr2 = v2.lo →
+       st.regs[r1.toNat]'hr1 = v1.lo → st.regs[r2.toNat]'hr2 = wasmRhs op v2.lo →
        mm.funcs[st.funcId.toNat].getSlot? st.pc.toNat = some (.alu op dst r1 r2) →
-       ((∃ res, evalAlu op v1.lo v2.lo = some res ∧
+       ((∃ res, evalAlu op v1.lo (wasmRhs op v2.lo) = some res ∧
            evalWasmOne wm 1 fnRet (v2 :: v1 :: stkTail) locs store (.intBin is64 op) =
              some (.normal ({ lo := res } :: stkTail) locs store) ∧
            ∃ st', stepState mm st = some (.next st') ∧
              (if h : dst.toNat < st'.regs.size then st'.regs[dst.toNat] else 0) = res) ∨
-        (evalAlu op v1.lo v2.lo = none ∧
+        (evalAlu op v1.lo (wasmRhs op v2.lo) = none ∧
            evalWasmOne wm 1 fnRet (v2 :: v1 :: stkTail) locs store (.intBin is64 op) =
              some (.trapped 1 store) ∧
            stepState mm st = some (.trapped 1 st.arenas st.snaps)))) ∧
@@ -2550,8 +2599,8 @@ theorem compileWasm_simulates
   · -- Part (A): Integer ALU & division/overflow trap agreement
     intro is64 op dst r1 r2 v1 v2 fnRet stkTail locs store hr1 hr2 hdst hv1 hv2 hslot
     have hrd1 : (if h : r1.toNat < st.regs.size then st.regs[r1.toNat] else 0) = v1.lo := by simp [hr1, hv1]
-    have hrd2 : (if h : r2.toNat < st.regs.size then st.regs[r2.toNat] else 0) = v2.lo := by simp [hr2, hv2]
-    cases hEv : evalAlu op v1.lo v2.lo with
+    have hrd2 : (if h : r2.toNat < st.regs.size then st.regs[r2.toNat] else 0) = wasmRhs op v2.lo := by simp [hr2, hv2]
+    cases hEv : evalAlu op v1.lo (wasmRhs op v2.lo) with
     | some res =>
       left
       refine ⟨res, rfl, ?_, ?_⟩

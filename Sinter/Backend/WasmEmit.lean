@@ -127,8 +127,13 @@ def wide (c : Context) (op : WideOp) (q r : VReg) (x y z : Code) : Code × Code 
       [.intCmp true .uge, .intBin false .or32, .ifElse none take [],
        .localGet c.pc, .i32Const 1, .intBin false .sub32, .localTee c.pc, .brIf 0]
     -- Save the dispatcher's program counter across the private loop.
-    let run := x ++ [c.set q, .localGet c.pc, .i32Const 64, .localSet c.pc,
+    let full := x ++ [c.set q, .localGet c.pc, .i32Const 64, .localSet c.pc,
       .loop none body, .localSet c.pc]
+    -- A zero upper limb needs no bit-serial division. Keep both results
+    -- on the operand stack until the last input read. The outer test
+    -- proves the divisor is nonzero on either successful path.
+    let single := bin .udiv64 x y ++ bin .urem64 x y ++ [c.set r, c.set q]
+    let run := [c.get r, .intEqz true, .ifElse none single full]
     (z ++ [c.set r, c.get r] ++ y ++ [.intCmp true .ult,
       .ifElse none run [.i64Const 0xffffffffffffffff, c.set q], c.get q], [c.get r])
   | .umulWide64 | .smulWide64 =>
