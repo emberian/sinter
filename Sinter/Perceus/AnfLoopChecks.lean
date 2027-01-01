@@ -208,6 +208,19 @@ theorem reduced_sum (x y d : UInt64) (a : x.toNat < 2^62) (b : y.toNat < 2^62)
   simp [small,← UInt64.toNat_inj,UInt64.toNat_mod,room,Nat.toUInt64,UInt64.toNat_ofNat',
     Nat.mod_eq_of_lt (show (x.toNat+y.toNat)%d.toNat < 2^64 by omega)]
 
+/-- Literal addMod may consume two small operands whose sum would have
+    required promotion. The tagged addition is decoded before reduction.
+    This is the arithmetic used on the successful tag-test edge. -/
+theorem tagged_sum_remainder (x y d : UInt64) (a : x.toNat < 2^62) (b : y.toNat < 2^62)
+    (pos : 0 < d.toNat) (bound : d.toNat < 2^62) :
+    let raw := untagScalar (tagScalar x - 1 + tagScalar y)
+    raw.toNat = x.toNat + y.toNat ∧
+    NumOp.addMod.evalSmall [x,y,d] = some (raw % d) := by
+  obtain ⟨room, val⟩ := reduced_sum x y d a b pos bound
+  dsimp only
+  rw [tagged_add, untagScalar_tagScalar _ room]
+  exact ⟨by rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)], val⟩
+
 /-- The tagged predecessor is only observed on the positive edge. -/
 theorem countdown_word (x : UInt64) (small : x.toNat < 2^62) :
     (1 < tagScalar x ↔ 0 < x.toNat) ∧

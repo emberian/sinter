@@ -133,7 +133,8 @@ private def scan (ds : Array AnfFunDecl) (f : Nat) (layout : FieldLayout) :
         connect f ((formals g d).take xs.length) xs
         -- Ordinary constructors can only scan tagged captures.
         if xs.any (fun | .var y => layout.wide.contains y | _ => false) ||
-            (d.params.take xs.length).any (fun p => d.layout.wide.contains p.1) then
+            d.signature.wideResult || d.signature.returns.isSome ||
+            d.params.any (fun p => d.layout.wide.contains p.1) then
           ordinary z
         modify fun s => {s with
           labels := (z,g,xs.length)::s.labels

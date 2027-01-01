@@ -2798,6 +2798,94 @@ private def restoreSlot (ds : DeclLookup) (a : AnfVar) (i : AnfAtom)
     return .letVal v rhs (← restoreSlot ds a i row hole peer (updated || uses) b) rep
   | _ => none
 
+/-- A use of an immutable record's original size must not pin the
+    record over an update of its contained array. Reuse the size, not
+    the extracted array. Stop when either name is rebound. -/
+private def reuseSize (p slot saved : AnfVar) : Nat → AnfExp → AnfExp
+  | 0,e => e
+  | n+1,e =>
+    let go := reuseSize p slot saved n
+    match e with
+    | .letVal v r b t =>
+      if v == p || v == saved then e else
+      match r,b with
+      | .projField q i, .letVal x (.arrayLen y) k u =>
+        if q == p && i == slot && y == v && x != saved && x != p && x != v &&
+            t == .scannedPtr 0 && !u.wide && !expMentionsVar v k then
+          .letVal x (.atom (.var saved)) (go k) u
+        else .letVal v r (go b) t
+      | .ctorBox ..,_ | .projField ..,_ | .atom ..,_ | .prim ..,_ | .arrayLen ..,_
+      | .arraySetCow ..,_ | .arraySwapCow ..,_ | .arrayPushCow ..,_
+      | .runtimeCall .arrayPop _,_ | .runtimeCall (.numeric _) _,_ =>
+        .letVal v r (go b) t
+      | _,_ => e
+    | .ifScalar c l r => .ifScalar c (go l) (go r)
+    | _ => e
+
+/-- A consumption followed immediately by independent packet dispatch
+    need not retain the original value for every arm. Keep the call in
+    every arm after its own (borrowed) tag and ordered lane transfers. -/
+private def sinkPacketCall (snapshot x : Nat) (args : List AnfAtom)
+    (bind : AnfExp → AnfExp) : Nat → AnfExp → Option AnfExp
+  | 0,_ => none
+  | n+1, .letVal y r@(.readResult z (some _) _) k t => do
+    guard (z == snapshot && x != y && y != snapshot && !args.any (atomTouchesVar y))
+    return .letVal y r (← sinkPacketCall snapshot x args bind n k) t
+  | _, e => some (bind e)
+
+private def dispatchAfter? (ds : DeclLookup) (fresh x f : Nat) (args : List AnfAtom)
+    (rep : SlotRep) : AnfExp → Option AnfExp
+  | .letVal t (.readResult z none false) (.cases u arms none) tagRep => do
+    guard (u == t && x != t && x != z && z != t && arms.length == 2)
+    guard (!args.any (atomTouchesVar t) && !args.any (atomTouchesVar z))
+    let d ← ds f
+    guard (d.signature.returns.isNone && !d.signature.wideResult && !rep.wide && d.params.length == args.length)
+    let possible := (d.params.zip args).any fun
+      | ((_, .owned),.var a) => a != x &&
+          arms.any (fun (.mk _ _ _ b) => expMentionsVar a b && !expMentionsVar x b) &&
+          arms.any (fun (.mk _ _ _ b) => !expMentionsVar a b && expMentionsVar x b)
+      | _ => false
+    guard possible
+    let bs ← arms.mapM fun (.mk tag scalar ps b) => do
+      guard (scalar && ps.isEmpty)
+      -- Preserve globally distinct binder names across sibling arms.
+      let dst := if expMentionsVar x b then x else fresh
+      return AnfAlt.mk tag scalar ps (← sinkPacketCall z x args
+        (fun tail => .letVal dst (.directCall f args) tail rep) (ReturnABI.width+1) b)
+    return .letVal t (.readResult z none false) (.cases u bs none) tagRep
+  | _ => none
+
+-- The earlier field must be identical and both binders still in scope.
+theorem tooth_reuseSize :
+    let ask := fun i next => AnfExp.letVal 5 (.projField 0 i) (.letVal 6 (.arrayLen 5) next)
+    let ret := AnfExp.ret (.var 6)
+    let hit := ask 1 ret
+    reuseSize 0 1 2 8 hit = .letVal 6 (.atom (.var 2)) ret ∧
+    reuseSize 0 0 2 8 hit = hit ∧
+    reuseSize 0 1 2 8 (ask 1 (.ret (.var 5))) = ask 1 (.ret (.var 5)) ∧
+    reuseSize 0 1 2 8 (.letVal 2 (.atom (.scalar 0)) hit) = .letVal 2 (.atom (.scalar 0)) hit ∧
+    reuseSize 0 1 2 8 (.letVal 0 (.atom (.scalar 0)) hit) = .letVal 0 (.atom (.scalar 0)) hit :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+-- Every branch retains the call. The dead result has a fresh binder.
+theorem tooth_dispatchAfter :
+    let ds : DeclLookup := fun _ => some {
+      name := "change", params := [(0,.owned)], body := .ret (.var 0)}
+    let x := AnfExp.ret (.var 4)
+    let y := AnfExp.ret (.var 0)
+    let branches := fun src l r => AnfExp.letVal 5 (.readResult src none false)
+      (.cases 5 [.mk 0 true [] l,.mk 1 true [] r] none) .tagged63
+    let transfer := fun dst body => AnfExp.letVal dst (.directCall 1 [.var 0]) body
+    let read := fun v body => AnfExp.letVal v (.readResult 3 (some 0) false) body
+    let act := dispatchAfter? ds 8 4 1 [.var 0] (.scannedPtr 0)
+    act (branches 3 y (read 6 x)) =
+      some (branches 3 (transfer 8 y) (read 6 (transfer 4 x))) ∧
+    act (branches 3 x x) = none ∧
+    act (branches 3 y (read 4 x)) = none ∧
+    act (branches 3 y (read 0 x)) = none ∧
+    act (branches 4 y x) = none :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩
+
 mutual
 /-- Schedule before liveness. In particular the temporary set consumes
     the original array, so a prior borrow of this slot cannot survive the
@@ -2807,6 +2895,12 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
     let body ← scheduleReads ds k
     let normal := AnfExp.letVal v rhs body rep
     match rhs with
+    | .directCall f args =>
+      let fresh ← get
+      if let some scheduled := dispatchAfter? ds fresh v f args rep body then
+        set (fresh + 1)
+        return scheduled
+      return normal
     | .atom (.scalar 0) =>
       -- Preserve the input's ownership on a zero offset. In particular,
       -- adding zero to a boxed natural needs no temporary arithmetic owner.
@@ -2818,6 +2912,9 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
       return normal
     | .projField p i =>
       if p != v then
+        if let .letVal x (.arrayLen a) b t := body then
+          if a == v && x != p && x != v && rep == .scannedPtr 0 && !t.wide then
+            return .letVal v rhs (.letVal x (.arrayLen a) (reuseSize p i x 64 b) t) rep
         if let some (x,j,t,rest) := pullSibling p body then
           if x != v && i != j then
             return .letVal v rhs (.letVal x (.projField p j) rest t) rep
@@ -3614,12 +3711,42 @@ def outlinedRetain (callee : UInt16) (v : VReg) : LowerM Unit := do
   jump done
   enter done
 
+/-- Only expand shared RC checks near the start of an SSA row. Large
+    rows already outline repetitive cleanup, so bound the additional
+    code and keep the original calls once this budget is consumed. -/
+private def inlineCount (s : LowerSt) : Bool :=
+  s.regs.size < 1024 && !s.layout.hasFloat
+
+/-- A middle-range count can be changed without entering the runtime.
+    The guard (rc - 1) < stickyRc - 2 uses the low 32 bits. Counts 0
+    and stickyRc - 1 take the cold path, preserving tracing and promotion.
+    Drops with rc ≤ 1 still go to the original release helper. -/
+private def localCount (retain : Bool) (callee : UInt16) (v : VReg) : LowerM Unit := do
+  let done ← reserve
+  enterBox v done
+  let hdr ← emitHeapLoad v 0
+  let hot ← reserve
+  let slow ← reserve
+  let below ← aluImm .sub64 hdr 1
+  if retain then
+    branch (← cmp .ult below (← emitConst (stickyRc - 2)) true) hot slow
+  else
+    branch (← cmp .ugt hdr (← emitConst 1) true) hot slow
+  enter hot
+  let next ← if retain then aluImm .add64 hdr 1 else pure below
+  emitHeapStore v next 0
+  jump done
+  enter slow
+  let _ ← emitCallSlot callee [v]
+  jump done
+  enter done
+
 private def emitDup (v : VReg) : LowerM Unit := do
   -- The counted retain, including the overflow check, already exists
   -- in the runtime. Share it in functions with repeated RC sequences.
   if (← get).dropFn.isSome && !(← get).layout.hasFloat then
     let retain := if (← get).baseFuncs > runtimeStickyDupIdx.toNat then runtimeStickyDupIdx else runtimeDupIdx
-    outlinedRetain retain v
+    if inlineCount (← get) then localCount true retain v else outlinedRetain retain v
     return
   let done ← reserve
   enterBox v done
@@ -3648,7 +3775,8 @@ private def emitDup (v : VReg) : LowerM Unit := do
 
 private def emitDrop (v : VReg) : LowerM Unit := do
   if let some f := (← get).dropFn then
-    let _ ← emitCallSlot f [v]
+    if inlineCount (← get) then localCount false f v
+    else discard <| emitCallSlot f [v]
     return
   let done ← reserve
   enterBox v done
@@ -4238,6 +4366,17 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom)
       emitSlot (.wide .umulWide64 lo hi (← aluImm .lshr64 a 1) (← aluImm .lshr64 b 1) noReg)
       let overflow ← alu .or64 hi (← aluImm .lshr64 lo 62)
       pure (← emitTag lo, ← alu .and64 both (← cmp .eq overflow (← emitConst 0)))
+    | .addMod => do
+      -- Each tagged natural has at most 62 payload bits. The sum fits
+      -- in an unsigned word even when it would normally need boxing.
+      -- A nonzero small literal modulus makes the result immediate.
+      let [_,_,.scalar d] := args | return ← fallback ()
+      if d == 0 || args.any (fun x => match x with
+          | .scalar n => n ≥ 2^62
+          | .var _ => false) then return ← fallback ()
+      let sum ← emitTaggedPrim .add a b
+      let value ← emitConstDiv true (← aluImm .lshr64 sum 1) d
+      pure (← emitTag value,both)
     | .mulModBarrett => do
       -- The low k bits of a product depend only on the low k bits
       -- of the low word. A residue below 2^62 needs no allocation.

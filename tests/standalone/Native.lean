@@ -52,7 +52,7 @@ def octets (n : Nat) : Array UInt8 := Array.replicate n (UInt8.ofNat 65)
 def wrongArg (p : Nat × Nat) : Nat := p.1
 def wrongResult (n : Nat) : Float := Float.ofNat n
 
--- Canonicalizing either operation would discard the low payload bits.
+-- Stock Lean canonicalizes NaNs at the public bit-conversion boundary.
 def floatPayload (n : Nat) : Nat :=
   let x := Float.ofBits (UInt64.add 0x7ff8000000000000 (UInt64.ofNat n))
   (UInt64.land (Float.sqrt (x + 1)).toBits 65535).toNat

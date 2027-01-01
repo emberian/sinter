@@ -333,6 +333,27 @@ private def consumes (flat : Bool) (g : Nat) (d : AnfFunDecl) (heads : List Spec
        (Inline.size d.body ≤ 16 && applies d.body))
   | _ => false
 
+/-- Look for an immediate call result passed to a loop on both its
+    initial and recursive edges. A case on the state can be several
+    steps away. The existing spine checker still checks all jumps. -/
+private def sent (j : Nat) : Nat → AnfExp → List Nat
+  | 0, _ => []
+  | _+1, .letVal x (.directCall g _) (.jmp k xs) _ =>
+    if j == k && xs.contains (.var x) then [g] else []
+  | n+1, .letVal _ _ b _ => sent j n b
+  | n+1, .ifScalar _ a b => sent j n a ++ sent j n b
+  | n+1, .cases _ as d =>
+    as.flatMap (fun (.mk _ _ _ e) => sent j n e) ++ d.toList.flatMap (sent j n)
+  | _, _ => []
+
+private def loopProducers : AnfExp → List Nat
+  | .jp j (_::_::_) body start =>
+    let back := sent j 12 body
+    if back.isEmpty then [] else
+      let init := sent j 12 start
+      if init.isEmpty then [] else back ++ init
+  | _ => []
+
 def producers (ds : Table) : List (Nat × Inline.Plan) :=
   let table := ds.toArray
   -- Calls and captures both count as edges. Do not open a cycle just
@@ -342,6 +363,7 @@ def producers (ds : Table) : List (Nat × Inline.Plan) :=
     | [f] => if graph[f]!.contains f then [f] else []
     | group => group
   ds.zipIdx.filterMap fun (d,i) =>
+    let loop := loopProducers d.body
     let near := adjacent d.body
     let flat := hasFlat d.body
     let maxSize := if flat then 160 else 72
@@ -353,7 +375,8 @@ def producers (ds : Table) : List (Nat × Inline.Plan) :=
       let callee ← table[g]?
       let size := Inline.size callee.body
       guard (i != g && size ≤ caseSize)
-      let product := near.contains g && !recursive.contains g && constructed callee.body
+      let product := (near.contains g || (size ≤ 24 && loop.contains g)) &&
+        !recursive.contains g && constructed callee.body
       guard (product || (size ≤ maxSize && consumes flat g callee hs) ||
         (size ≤ 5 && factory callee.body))
       return g
@@ -383,7 +406,11 @@ def exposeWith (map : DeclMap) : Nat → AnfModule → AnfModule
   | k+1,m =>
     let todo := producers m.funcs
     if todo.isEmpty then m else
-      exposeWith map k (simplifyWith map {m with funcs := Inline.sweep m.funcs todo})
+      let first := simplifyWith map {m with funcs := Inline.sweep m.funcs todo}
+      -- The first simplification exposes the constructor at an inner
+      -- result join. One more look can flatten the outer loop header.
+      let revisit := m.funcs.any fun d => !(loopProducers d.body).isEmpty
+      exposeWith map k (if revisit then simplifyWith map first else first)
 
 abbrev expose := exposeWith List.map
 
@@ -398,9 +425,13 @@ theorem expose_calls (k : Nat) (m : AnfModule) (f : Nat) (args : List PureVal) (
     split
     · rfl
     · let ds := Inline.sweep m.funcs (producers m.funcs)
-      exact (Inline.sweep_sound (producers m.funcs) m.funcs f args v).trans
-        ((Specialize.simplify_sound ⟨ds,f⟩ limits args v).trans
-          (ih (simplifyWith List.map {m with funcs := ds})))
+      let first := simplifyWith List.map {m with funcs := ds}
+      refine (Inline.sweep_sound (producers m.funcs) m.funcs f args v).trans ?_
+      refine (Specialize.simplify_sound ⟨ds,f⟩ limits args v).trans ?_
+      split
+      · exact (Specialize.simplify_sound ⟨first.funcs,f⟩ limits args v).trans
+          (ih (simplifyWith List.map first))
+      · exact ih first
 
 private theorem expose_entry (k : Nat) (m : AnfModule) : (expose k m).entryFunc = m.entryFunc := by
   induction k generalizing m with
@@ -410,7 +441,7 @@ private theorem expose_entry (k : Nat) (m : AnfModule) : (expose k m).entryFunc 
     dsimp only
     split
     · rfl
-    · exact ih _
+    · split <;> exact ih _
 
 theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
@@ -558,7 +589,30 @@ private def observesIdentity := anyRhs fun
   | .runtimeCall (.ref .ptrEq) _ => true
   | _ => false
 
-def passFor (m : AnfModule) := pipeline (!m.funcs.any (observesIdentity ·.body))
+/-- Calling a known closure directly bypasses the generic word
+    conversions in the dispatcher. A pure ANF equality does not
+    certify that these calls use the same physical representation. -/
+private def directABI (table : Array AnfFunDecl) (Γ : FactCtx) : AnfExp → Bool
+  | .letVal _ (.applyN (.var x) xs) _ result => Id.run do
+    let some (.knownPap f _ cs) := Γ.lookup x | return false
+    let some d := table[f]? | return false
+    if d.signature.returns.isSome || result.wide != d.signature.result.wide then return false
+    let args := cs.toList ++ xs
+    if args.length != d.params.length then return false
+    return (d.params.zip args).all fun ((p,_),arg) =>
+      match arg with
+      | .var v => (d.signature.rep p).wide == (Γ.layout.rep v).wide
+      | .scalar w => (d.signature.rep p).wide || w < 0x8000000000000000
+  | _ => true
+
+private def basicWithABI (table : Array AnfFunDecl) : VerifiedAnfPass :=
+  let checked : Pass.Rule := fun Γ e => if directABI table Γ e then rule Γ e else none
+  Pass.build {pre := Pass.repeatRule checked 8, demand := true, discard}
+
+def passFor (m : AnfModule) :=
+  let b := basicWithABI m.funcs.toArray
+  b >>> supercompileJoins >>> virtualizePartialEscape >>>
+    SlottedEgglog.pipeline (!m.funcs.any (observesIdentity ·.body)) >>> b
 
 def run (m : AnfModule) :=
   let ready := FlatArrayRep.transform m

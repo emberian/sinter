@@ -1097,15 +1097,18 @@ private def upliftParallel (jobs : Nat) (m : AnfModule) : {r // r = upliftLists 
 
 private def cleanRows (jobs : Nat) (m : AnfModule) : AnfModule :=
   let width := m.funcs.foldl (fun n d => max n d.params.length) 0
+  let raw := Specialize.guards m
+  let arena := Specialize.guarded raw Sinter.Core.bidirPass
+  let arity := Specialize.guarded raw ⟨CallArity.decl,CallArity.decl_ok⟩
   {m with funcs := stripedMap jobs (fun d =>
-    let d := {d with body := Sinter.Core.bidirPass.edit d}
+    let d := {d with body := arena.edit d}
     DecisionTree.decl {d with
-      body := CallArity.decl d
+      body := arity.edit d
       nextFreshId := if width > 5 then d.nextFreshId + width else d.nextFreshId}) m.funcs}
 
 private theorem cleanRows_eq (jobs : Nat) (m : AnfModule) :
-    cleanRows jobs m = optimizeDecisionTrees (callArityExitify (Sinter.Core.bidirPass.run m)) := by
-  simp only [cleanRows,stripedMap_eq,optimizeDecisionTrees,callArityExitify,
+    cleanRows jobs m = optimizeDecisionTrees (Specialize.safeSweep m) := by
+  simp only [cleanRows,stripedMap_eq,optimizeDecisionTrees,Specialize.safeSweep,
     Sinter.Core.VerifiedAnfPass.run,CallArity.edited,List.map_map,List.foldl_map,Function.comp_def]
   rfl
 

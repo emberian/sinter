@@ -49,12 +49,62 @@ def specializeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
   let (bundle,names) := selectBundle m exports l
   (inlineSmallFuncs (tailModMonoid (UnboxContify.unboxContify bundle.out)),names)
 
+mutual
+private def protectedPap (raw : Array Bool) : AnfExp → Bool
+  | .letVal _ (.mkPap f _ _) b _ => raw[f]?.getD true || protectedPap raw b
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => protectedPap raw b
+  | .ifScalar _ l r | .jp _ _ l r => protectedPap raw l || protectedPap raw r
+  | .cases _ as d => protectedArms raw as || d.any (protectedPap raw)
+  | _ => false
+private def protectedArms (raw : Array Bool) : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => protectedPap raw b || protectedArms raw as
+end
+
+/-- Saturation in the arena and exit passes assumes generic storage
+    on both ends. A boxed caller can capture a concrete worker with
+    unboxed parameters or an unboxed result. Keep its dispatcher. -/
+def guarded (raw : Array Bool) (pass : Core.VerifiedAnfPass) : Core.VerifiedAnfPass where
+  edit d := if protectedPap raw d.body then d.body else pass.edit d
+  ok := by
+    intro d xs len ds
+    dsimp only
+    split
+    · exact Core.Pass.refl _ _ _ _
+    · exact pass.ok d xs len ds
+
+def guards (m : AnfModule) := m.funcs.toArray.map fun d =>
+  d.signature.result.wide || d.signature.returns.isSome ||
+  d.params.any (fun p => (d.signature.rep p.1).wide)
+
+def safeSweep (m : AnfModule) : AnfModule :=
+  let raw := guards m
+  let a := (guarded raw Core.bidirPass).run m
+  let b := guarded raw ⟨CallArity.decl, CallArity.decl_ok⟩
+  {a with funcs := CallArity.edited a.funcs b.edit}
+
+private theorem safeSweep_sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :
+    (∃ i, evalPureModule i m xs = some v) ↔
+    (∃ j, evalPureModule j (safeSweep m) xs = some v) := by
+  let raw := guards m
+  let a := (guarded raw Core.bidirPass).run m
+  let b := guarded raw ⟨CallArity.decl, CallArity.decl_ok⟩
+  refine ((guarded raw Core.bidirPass).sound m xs v).trans ?_
+  have run (n : Nat) := (CallArity.transfer b.ok a.funcs n).2.1 a.entryFunc xs
+  constructor
+  · rintro ⟨i,h⟩
+    obtain ⟨j,hj⟩ := (run (i+1)).1 i (by omega) v h
+    exact ⟨j,hj j (Nat.le_refl _)⟩
+  · rintro ⟨i,h⟩
+    obtain ⟨j,hj⟩ := (run (i+1)).2 i (by omega) v h
+    exact ⟨j,hj j (Nat.le_refl _)⟩
+
 def finish (m : AnfModule) (l : Limits) : AnfModule :=
   let m := simplify m l
   let m := eliminateAbsentParams m
   -- Loop-carried PAPs and exit floating need the loop invariant pass.
   -- The arena sweep handles local products, tags and saturated PAPs.
-  optimizeDecisionTrees (callArityExitify (Core.bidirPass.run m))
+  optimizeDecisionTrees (safeSweep m)
 
 def optimizeEntries (m : AnfModule) (exports : Exports) (l : Limits := {}) :
     AnfModule × Exports :=
@@ -102,8 +152,7 @@ theorem optimizeEntries_sound (m : AnfModule) (exports : Exports) (l : Limits)
     (∃ f, evalPureModule f m xs = some v) ↔
     (∃ g, evalPureModule g (optimizeEntries m exports l).1 xs = some v) := by
   simp only [optimizeEntries, specializeEntries, finish, optimizeDecisionTrees_sound]
-  refine Iff.trans ?_ (callArityExitify_sound _ xs v)
-  refine Iff.trans ?_ (Core.bidirPass.sound _ xs v)
+  refine Iff.trans ?_ (safeSweep_sound _ xs v)
   simp only [eliminateAbsentParams_sound]
   exact (upliftLists_sound m xs v).trans <|
     (specConstr_sound _ xs v).trans <|

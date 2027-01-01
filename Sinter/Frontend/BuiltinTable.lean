@@ -534,7 +534,11 @@ private def leanBodies : Core.IntrinsicTable.Static String := ⟨#[
    ("Int32.toInt64","lean_int32_to_int64")],
   [("Int64.ofNat","lean_int64_of_nat"),
    ("Int16.toInt64","lean_int16_to_int64")],
-  [("String.Pos.Raw.set","lean_string_utf8_set"),
+  -- Both valid and out-of-bounds results follow Lean's exposed list
+  -- traversal. Invalid-position panic messages from the C wrapper are
+  -- outside the value-level semantics of this fallback.
+  [("String.Pos.Raw.get!","lean_string_utf8_get_bang"),
+   ("String.Pos.Raw.set","lean_string_utf8_set"),
    ("ByteArray.validateUTF8","lean_string_validate_utf8"),
    ("String.Pos.next","lean_string_utf8_next_fast"),
    ("Thunk.get","lean_thunk_get_own"),

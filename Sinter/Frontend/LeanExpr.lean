@@ -1064,6 +1064,46 @@ private def joinBranches (wide : Bool) (k : AnfAtom → EraseM AnfExp)
   let body ← visit fun a => pure (.jmp j [a])
   return .jp j [result] rest body
 
+/-- In a valid String an in-bounds raw offset is either a leading
+    byte or a continuation byte. A continuation has the same semantics
+    as an offset past the end: get returns the default character and
+    next advances one byte. Compare arbitrary Nat offsets before reading.
+    Preserve big-Nat addition for the past-end case. -/
+private def rawPosition (advance : Bool) (s p : AnfAtom) (k : AnfAtom → EraseM AnfExp) :
+    EraseM AnfExp :=
+  atomToVar s fun str => atomToVar p fun pos =>
+  bindRhs (.projField pos 0) fun index =>
+  bindRhs (.arrayLen str) fun len =>
+  joinBranches false k fun done => do
+    let fallback := AnfAtom.scalar (default : Char).toNat.toUInt64
+    let pack := fun j => bindRhs (.ctorBox 0 [j]) done
+    let past ← if advance then number .add [index,.scalar 1] pack else done fallback
+    let hit ← bindRhs (.runtimeCall (.bytes .get) [s,index]) fun lead => do
+      let test := fun bound (yes no : EraseM AnfExp) =>
+        bindRhs (.prim .lt lead (.scalar bound)) fun c => do
+          return .ifScalar c (← yes) (← no)
+      if advance then
+        let next := fun n => bindRhs (.prim .add index (.scalar n)) pack
+        test 192 (next 1) (test 224 (next 2) (test 240 (next 3) (next 4)))
+      else
+        test 128 (done lead) (test 192 (done fallback) (decodeUtf8At s index done))
+    number .lt [index,len] fun ok => pure (.ifScalar ok hit past)
+
+/-- A valid raw position identifies a leading byte or the exact end of
+    a valid UTF-8 string. Check even an arbitrary-precision index before
+    the byte read. -/
+private def rawValid (s p : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
+  atomToVar s fun str => atomToVar p fun pos =>
+  bindRhs (.projField pos 0) fun index =>
+  bindRhs (.arrayLen str) fun len =>
+  joinBranches false k fun done => do
+    let past ← number .eq [index,len] done
+    let hit ← bindRhs (.runtimeCall (.bytes .get) [s,index]) fun lead =>
+      bindRhs (.prim .bitAnd lead (.scalar 192)) fun bits =>
+      bindRhs (.prim .eq bits (.scalar 128)) fun cont =>
+        bindRhs (.prim .eq cont (.scalar 0)) done
+    number .lt [index,len] fun ok => pure (.ifScalar ok hit past)
+
 /-- Round a binary significand to nearest, breaking exact ties toward
     the even retained bit. Shift counts here range from 29 to 53. -/
 private def roundShift (x shift : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp :=
@@ -1299,6 +1339,35 @@ private def scalarFp (op : ScalarFp) (xs : List AnfAtom)
 private def magnitudeMask (single : Bool) : UInt64 :=
   if single then 0x7fffffff else 0x7fffffffffffffff
 
+/-- Peel decimal digits with exact quotient and remainder. Consing them
+    least-significant first produces a forward UTF-8 spine without mutating
+    a shared magnitude. The word formatter is only used for small inputs. -/
+private def decimalNat (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
+  let process := (← get).process
+  let key := 2
+  let i := ((← get).loops.lookup key).getD (← get).outFuncs.size
+  if i == (← get).outFuncs.size then
+    let digits : AnfFunDecl := {
+      name := "_decimal_digits", params := [(0,.owned),(1,.owned)], nextFreshId := 8
+      body := .letVal 2 (.runtimeCall (.numeric .mod) [.var 0,.scalar 10]) <|
+        .letVal 3 (.prim .add (.var 2) (.scalar 48)) <|
+        .letVal 4 (.ctorBox 1 [.var 3,.var 1]) <|
+        .letVal 5 (.runtimeCall (.numeric .div) [.var 0,.scalar 10]) <|
+        .ifScalar (.var 5) (.tailCall (i+1) [.var 5,.var 4]) (.ret (.var 4)) }
+    let small : RuntimeOp := if process then .process .decimal else .bytes .reprNat
+    let large : AnfExp := .letVal 4 (.runtimeCall (.bytes .ofList) [.var 3]) (.ret (.var 4))
+    let worker : AnfFunDecl := {
+      name := "_decimal_nat", params := [(0,.owned)], nextFreshId := 8
+      body := .letVal 1 (.runtimeCall (.numeric .le) [.var 0,.scalar (2^62-1)]) <|
+        .ifScalar (.var 1)
+          (.letVal 2 (.runtimeCall small [.var 0]) (.ret (.var 2)))
+          (.letVal 3 (.directCall (i+1) [.var 0,.scalar 0]) large) }
+    modify fun st => { st with
+      outFuncs := (st.outFuncs.push worker).push digits
+      needsRuntime := true
+      loops := (key,i) :: st.loops }
+  bindRhs (.directCall i [a]) k
+
 def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) (typedArray : Bool := false) : EraseM AnfExp := do
   if !typedArray && (← get).arrays.enabled then
@@ -1341,7 +1410,10 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
   | .cos, [a] => trig true a k
   | .strCmp, [a,b] => compareString a b false k
   | .strLt, [a,b] => compareString a b true k
-  | .reprSize, [a] => number .fromWord [a] fun n => bindRhs (.runtimeCall (.bytes .reprNat) [n]) k
+  -- A natural above the tagged range is a pointer, even at a numeric
+  -- entry. Route typeclass and builtin calls through the same size test.
+  | .reprSize, [a] => number .fromWord [a] fun n => decimalNat n k
+  | .runtime (.bytes .reprNat), [a] => decimalNat a k
   | .intToNat, [a] =>
     number .ilt [a,.scalar 0] fun neg => do
       return .ifScalar neg (← k (.scalar 0)) (← number .abs [a] k)
@@ -1465,7 +1537,22 @@ def emitBuiltinCall (prim : BuiltinPrim) (compAtoms : List AnfAtom)
     let mask := if bits == 8 then AnfPrimOp.mask8 else if bits == 16 then .mask16 else .mask32
     lowWord a fun x => widePrim mask x (.scalar 0) k
   | .u64OfNat, [a] => lowWord a fun x => widePrim .add x (.scalar 0) k
-  | .floatBits, [a] => widePrim .add a (.scalar 0) k
+  | .floatBits, [a] =>
+    -- Both Float bit conversions identify every NaN with the positive
+    -- quiet NaN. Clearing the sign gives a magnitude strictly above
+    -- infinity exactly for NaNs. Select with a mask to retain one copy
+    -- of the continuation even when several conversions are nested.
+    let qnan : UInt64 := 0x7ff8000000000000
+    let inf : UInt64 := 0x7ff0000000000000
+    let magnitude : UInt64 := 0x7fffffffffffffff
+    if let .scalar x := a then
+      return ← widePrim .add (.scalar (if (x &&& magnitude) > inf then qnan else x)) (.scalar 0) k
+    widePrim .bitAnd a (.scalar magnitude) fun abs =>
+    widePrim .lt (.scalar inf) abs fun nan =>
+    widePrim .sub64 (.scalar 0) nan fun mask =>
+    widePrim .bitXor a (.scalar qnan) fun delta =>
+    widePrim .bitAnd delta mask fun chosen =>
+    widePrim .bitXor a chosen k
   | .u64And, [a, b]                   => bindRhs (Assurance.Rules.wordLand a b).rhs k
   | .u64Or,  [a, b]                   => bindRhs (Assurance.Rules.wordLor a b).rhs k
   | .u64Xor, [a, b]                   => bindRhs (Assurance.Rules.wordXor a b).rhs k
@@ -1840,23 +1927,26 @@ private def flatFields : Nat → FlatShape → AnfAtom → (List AnfAtom → Era
 
 /-- Lists keep their generic element ABI. Generate a typed conversion
     loop so a list boundary alone does not force scanned array storage. -/
-private def flatListLoop (shape : FlatShape) (toList : Bool) (args : List AnfAtom)
+private def flatListLoop (elem : KExpr) (shape : FlatShape) (toList : Bool) (args : List AnfAtom)
     (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
   let id := (← get).outFuncs.size
   let a ← freshVar
   let b ← freshVar
   let c ← freshVar
+  -- Lists tag small words and box full-width words. The flattened
+  -- array representation alone cannot distinguish those boundaries.
+  let slot := scanned (← get).env elem
   let saved ← swapLayout (.scalars (if toList then [b] else []))
   let body ← if toList then do
       bindRhs (.prim .eq (.var b) (.scalar 0)) fun done => do
         let step ← bindRhs (.prim .sub (.var b) (.scalar 1)) fun i =>
           flatRead shape.words (.var a) i none 10 shape 0 fun x =>
-            coerce (if shape.wide then .boxWord else .identity) x fun hd =>
+            coerce slot.store x fun hd =>
               bindRhs (.ctorBox 1 [hd,.var c]) fun tail => pure (.tailCall id [.var a,i,tail])
         return AnfExp.ifScalar done (.ret (.var c)) step
     else do
       let tail ← freshVar
-      let step ← coerce (if shape.wide then .unboxWord else .identity) (.var c) fun x =>
+      let step ← coerce slot.load (.var c) fun x =>
         flatFields 10 shape x fun vs =>
           bindRhs (.runtimeCall (.flat shape.words .push) (.var b :: vs)) fun dst =>
             pure (.tailCall id [.var tail,dst])
@@ -1898,10 +1988,10 @@ def emitArrayBuiltin (elem : KExpr) (prim : BuiltinPrim) (xs : List AnfAtom)
     | .arraySwap, [a,i,j] => return ← emit .swap [a,i,j]
     | .listToArray, [ls] =>
       return ← bindRhs (.runtimeCall (.flat shape.words .reserve) [.scalar 0]) fun a =>
-        flatListLoop shape false [ls,a] k
-    | .listToArrayAux, [ls,a] => return ← flatListLoop shape false [ls,a] k
+        flatListLoop elem shape false [ls,a] k
+    | .listToArrayAux, [ls,a] => return ← flatListLoop elem shape false [ls,a] k
     | .arrayToList, [a] =>
-      return ← emitBuiltinCall .arraySize [a] fun n => flatListLoop shape true [a,n,.scalar 0] k
+      return ← emitBuiltinCall .arraySize [a] fun n => flatListLoop elem shape true [a,n,.scalar 0] k
     | _, _ => throw .fuelExhausted
   match prim, xs with
   | .arrayGet, [a,i] =>
@@ -2742,35 +2832,6 @@ private def processCall (op : ProcessOp) (xs : List AnfAtom) (k : AnfAtom → Er
   modify fun st => { st with needsRuntime := true }
   unless (← get).process do throw .processRequired
   bindRhs (.runtimeCall (.process op) xs) k
-
-/-- Peel decimal digits with exact quotient and remainder. Consing them
-    least-significant first produces a forward UTF-8 spine without mutating
-    a shared magnitude. The word formatter is only used for small inputs. -/
-private def decimalNat (a : AnfAtom) (k : AnfAtom → EraseM AnfExp) : EraseM AnfExp := do
-  let process := (← get).process
-  let key := 2
-  let i := ((← get).loops.lookup key).getD (← get).outFuncs.size
-  if i == (← get).outFuncs.size then
-    let digits : AnfFunDecl := {
-      name := "_decimal_digits", params := [(0,.owned),(1,.owned)], nextFreshId := 8
-      body := .letVal 2 (.runtimeCall (.numeric .mod) [.var 0,.scalar 10]) <|
-        .letVal 3 (.prim .add (.var 2) (.scalar 48)) <|
-        .letVal 4 (.ctorBox 1 [.var 3,.var 1]) <|
-        .letVal 5 (.runtimeCall (.numeric .div) [.var 0,.scalar 10]) <|
-        .ifScalar (.var 5) (.tailCall (i+1) [.var 5,.var 4]) (.ret (.var 4)) }
-    let small : RuntimeOp := if process then .process .decimal else .bytes .reprNat
-    let large : AnfExp := .letVal 4 (.runtimeCall (.bytes .ofList) [.var 3]) (.ret (.var 4))
-    let worker : AnfFunDecl := {
-      name := "_decimal_nat", params := [(0,.owned)], nextFreshId := 8
-      body := .letVal 1 (.runtimeCall (.numeric .le) [.var 0,.scalar (2^62-1)]) <|
-        .ifScalar (.var 1)
-          (.letVal 2 (.runtimeCall small [.var 0]) (.ret (.var 2)))
-          (.letVal 3 (.directCall (i+1) [.var 0,.scalar 0]) large) }
-    modify fun st => { st with
-      outFuncs := (st.outFuncs.push worker).push digits
-      needsRuntime := true
-      loops := (key,i) :: st.loops }
-  bindRhs (.directCall i [a]) k
 
 /-- Short inputs fit in the port's checked accumulator. For longer
     strings consume one packed byte at a time through the numeric ABI. -/
@@ -3841,6 +3902,35 @@ private def natBinary? (e : KExpr) : Option (NumOp × KExpr × KExpr) := do
     | _ => none
   return (num,a,b)
 
+/-- Discard array construction only for closed literal string elements.
+    In particular, computing a size must not discard an element producer
+    with an effect or a diverging call. -/
+private def constantStrings? (env : CompileEnv) (ty xs : KExpr) :
+    Option (KName × List String) := do
+  guard (ty == .const (.mkSimple "String") [])
+  let (.const name []) := xs | none
+  let some (.defn _ [] _ body none) := env.findDecl? name | none
+  let (.const ctor _, [t,list]) := body.getAppFnArgs | none
+  guard (ctor == .mkStr2 "List" "toArray" && t == ty && projectionBudget list 512 != 0)
+  let items ← listLiteral? [] false list
+  guard (!items.isEmpty && items.length ≤ 64)
+  let texts ← items.mapM fun | .lit (.strVal v) => some v | _ => none
+  return (name,texts)
+
+private def literalIndex? (dict : KExpr) (ty : KExpr) : Option Bool := do
+  let instNat := fun (x : KExpr) => match x.getAppFnArgs with
+    | (.const n _,[t]) => n == .mkStr2 "Array" "instGetElemNatLtSize" && t == ty
+    | _ => false
+  if instNat dict then return false
+  let (.const inst _,[_,t,_,_,sub]) := dict.getAppFnArgs | none
+  guard (inst == .mkStr2 "Fin" "instGetElemFinVal" && t == ty && instNat sub)
+  return true
+
+private def unchangedStrings (st : EraseSt) (table head : KName) :=
+  [table, head, .mkStr2 "List" "toArray", .mkStr2 "Array" "size",
+   .mkStr2 "Array" "instGetElemNatLtSize", .mkStr2 "Fin" "instGetElemFinVal"].all fun n =>
+    (st.csimpMap.find? n).isNone && (st.operational.implementedBy n).isNone
+
 /-- A closed literal array read at `i % xs.size` cannot miss. Evaluate
     the index once and materialize only the selected string. Restrict the
     rewrite to standard dictionaries, transparent literal definitions and
@@ -3854,12 +3944,7 @@ private def stringTable? (env : CompileEnv) (args : List KExpr) :
   let (.mod,n,size) ← natBinary? i | none
   let (.const op _, [ty,ys]) := size.getAppFnArgs | none
   guard (op == .mkStr2 "Array" "size" && ty == elem && ys == xs)
-  let some (.defn _ [] _ body none) := env.findDecl? name | none
-  let (.const ctor _, [t,list]) := body.getAppFnArgs | none
-  guard (ctor == .mkStr2 "List" "toArray" && t == elem && projectionBudget list 512 != 0)
-  let items ← listLiteral? [] false list
-  guard (!items.isEmpty && items.length ≤ 64)
-  let texts ← items.mapM fun | .lit (.strVal v) => some v | _ => none
+  let (_,texts) ← constantStrings? env elem xs
   return (name,n,texts)
 
 private def selectString (i : AnfAtom) (next : AnfAtom → EraseM AnfExp) :
@@ -4561,6 +4646,25 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     let s := nm.toString
     let code := constOp s
     let process := (← get).process
+    if nm == .mkStr2 "Array" "size" then
+      if let [ty,xs] := args then
+        if let some (table,ss) := constantStrings? env ty xs then
+          if unchangedStrings (← get) table nm then
+            return ← k (.scalar ss.length.toUInt64)
+    -- Standard GetElem consumes an in-range proof, so a modulo or
+    -- default is unnecessary. A Fin still carries a single payload.
+    if nm == .mkStr2 "GetElem" "getElem" then
+      if let [_,_,ty,_,dict,xs,index,_] := args then
+        if let some fin := literalIndex? dict ty then
+          if let some (table,ss) := constantStrings? env ty xs then
+            if unchangedStrings (← get) table nm then
+              modify fun st => {st with needsRuntime := true}
+              return ← lowerExprCps fuel' locals fvars index fun a => do
+                let read := fun v => joinBranches false k fun next => selectString v next 6 0 ss
+                if fin then
+                  atomToVar a fun f => bindProjection (.mkSimple "Fin") f 0 read
+                else read a
+
     -- Match the extern as well as its declaration. The string is a
     -- borrowed C string on the reference side. Unsupported arguments
     -- must retain the ordinary unregistered-extern failure.
@@ -4860,6 +4964,17 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     if (← get).world && (process || !(s.startsWith "String." || code == .hAppendHAppend || code == .toStringToString)) then
       if let some action := lowerWorld? (lowerExprCps fuel') locals fvars s args k then
         return ← action
+    if (← get).allowPartial && !process then
+      if nm == .mkStr3 "String" "Internal" "contains" && args.length == 2 then
+        return ← lowerExprListCps fuel' locals fvars args fun atoms =>
+          containsChar atoms[0]! atoms[1]! k
+      if let .str (.str (.str (.str .anonymous "String") "Pos") "Raw") op := nm then
+        if op == "isValid" && args.length == 2 then
+          return ← lowerExprListCps fuel' locals fvars args fun atoms =>
+            rawValid atoms[0]! atoms[1]! k
+        if (op == "get" || op == "next") && args.length == 2 then
+          return ← lowerExprListCps fuel' locals fvars args fun atoms =>
+            rawPosition (op == "next") atoms[0]! atoms[1]! k
     if process && (code == .stringGetUtf8Byte || code == .stringGetUTF8Byte) then
       if let a :: i :: _ := args then
         return ← lowerExprCps fuel' locals fvars a fun v => atomToVar v fun x =>
@@ -5432,6 +5547,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     | _ => pure ()
     let info := env.symbol nm
     if let some cv := info.ctor then
+      -- Int uses the numeric ABI. An unsaturated constructor must take
+      -- the same lowering path as its application, never a generic ctorBox.
+      if args.isEmpty && cv.induct == .mkSimple "Int" &&
+          (nm == .mkStr2 "Int" "ofNat" || nm == .mkStr2 "Int" "negSucc") then
+        return ← lowerExprCps fuel' locals fvars
+          (.lam (.mkSimple "n") (.const (.mkSimple "Nat") [])
+            (.app (.const nm []) (.bvar 0))) k
       if isPropInductive env cv.induct then
         return ← k (.scalar 0)
       let fieldExprs := args.drop cv.numParams
@@ -5886,7 +6008,11 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
               else .str (.mkStr2 "IO" "FS") "realPath"
             let wrapper := KExpr.lam x dom (.app (.const op []) (.bvar 0))
             return ← ensureWorker fuel' nm _lps ty wrapper none staticArgs
-    if let some sym := ext?.filter (fun sym => !useLeanBody nm sym) then
+    -- The exposed string traversal returns a default for invalid byte
+    -- positions. It cannot implement the C wrapper's requested trap.
+    let requireTrap := (← get).operational.fastPanic
+    if let some sym := ext?.filter (fun sym => !useLeanBody nm sym ||
+        (requireTrap && sym == "lean_string_utf8_get_bang")) then
       if let some slot := (← get).operational.foreignSlots.lookup nm then
         if (← get).process && _lps.isEmpty && ForeignAbi.eligible nm sym then
           let some sig := ForeignAbi.signature sym ty | throw (.unregisteredExtern nm sym)
@@ -6160,6 +6286,110 @@ private def choiceParent? : AnfExp → Option Nat
     guard (1 < fieldChoices)
     return x
   | _ => none
+
+namespace TraversalLoan
+
+/- A top-level join often repeats the complete function after one list
+or tree step. Join arguments currently transfer ownership. A self-tail
+call can instead reborrow the next cursor from the original caller,
+including across arbitrarily many iterations. -/
+
+private structure Route where
+  self : Nat
+  label : Nat
+  cursor : AnfVar
+  params : List (AnfVar × BorrowMode)
+
+/-- Every borrowed argument on a back edge is either invariant or a
+    direct field of the borrowed cursor. A computed key can still change
+    if it is passed by ownership. In particular, no fresh local owner
+    needs to be kept across a back edge, which would break tail recursion. -/
+private def Route.follows (r : Route) (fields : List AnfVar) (xs : List AnfAtom) : Bool :=
+  r.params.length == xs.length && (r.params.zip xs).all fun ((x,mode),a) =>
+    if x == r.cursor then (atomVarOpt a).any fields.contains
+    else mode == .owned || a == .var x
+
+mutual
+private def expose (r : Route) (fields : List AnfVar) : AnfExp → Option AnfExp
+  | .letVal x rhs b rep => do
+    let ok : Bool := match rhs with
+      | .runtimeCall (.numeric _) _ | .prim .. | .projField .. | .returnFields ..
+      | .readResult .. | .ctorBox .. | .directCall .. => true
+      | _ => false
+    guard ok
+    return .letVal x rhs (← expose r fields b) rep
+  | .cases x arms none => do return .cases x (← exposeArms r fields arms) none
+  | .ifScalar c a b => do return .ifScalar c (← expose r fields a) (← expose r fields b)
+  | .jmp k xs => do
+    guard (k == r.label && r.follows fields xs)
+    return .tailCall r.self xs
+  | .ret a => some (.ret a)
+  | _ => none
+private def exposeArms (r : Route) (fields : List AnfVar) : List AnfAlt → Option (List AnfAlt)
+  | [] => some []
+  | .mk t a vs b :: rest => do
+    return .mk t a vs (← expose r fields b) :: (← exposeArms r fields rest)
+end
+
+mutual
+/-- A traversal that consumes the entire spine can release each cell as
+    it goes. Keep that behavior unless a populated cursor also admits an
+    early exit, where sharing with the original owner may pay off. -/
+private def canStop : AnfExp → Bool
+  | .letVal _ _ k _ => canStop k
+  | .ifScalar _ l r => canStop l || canStop r
+  | .cases _ arms none => canStopArms arms
+  | .ret _ => true
+  | _ => false
+private def canStopArms : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: rest => canStop b || canStopArms rest
+end
+
+/-- Require exact equality of the two normalized declarations, including
+    operands, branch order and representations. NoShadowDecl plus the
+    capture check excludes a recursive join referring back to a fixed
+    outer parameter. Rebuilding the loop preserves the other modes. -/
+def recover? (d : AnfFunDecl) (self : Nat) : Option AnfFunDecl := do
+  let .jp j ps loop entry := d.body | none
+  let .cases .. := entry | none
+  let .cases .. := loop | none
+  guard (ps.length == d.params.length && ps.length ≤ 16)
+  guard (Inline.size entry ≤ 320 && Inline.size loop ≤ 320)
+  guard (jumpsTo j loop && jumpsTo j entry && NoShadowDecl d)
+  guard (!d.params.any fun q => expMentionsVar q.1 loop)
+  let layout := d.layout
+  guard (layout.wide.isEmpty && layout.rawReads.isEmpty && layout.rawCounts.isEmpty)
+  let f := freshenDecl {d with body := entry}
+  let g := freshenDecl {d with body := loop, params := ps.zip (d.params.map Prod.snd)}
+  let _ ← UnitLower.sameDecl f g
+  let .cases v arms none := f.body | none
+  guard (f.params.any (·.1 == v) && f.signature.rep v == .scannedPtr 0)
+  guard (arms.any fun | .mk _ false fs b => fs.length ≥ 2 && canStop b | _ => false)
+  let r : Route := ⟨self,j,v,f.params⟩
+  let branches ← arms.mapM fun | .mk tag scalar fs b => do
+    guard (!scalar || fs.isEmpty)
+    return AnfAlt.mk tag scalar fs (← expose r fs b)
+  return {f with
+    body := .cases v branches none
+    params := f.params.map fun (x,m) => (x,if x == v then .borrowed else m)}
+
+/-- After mode inference but before RC insertion, so ordinary argument
+    handling pins the owner through a call and retains any escaping field.
+    Preserve mandatory entry ownership and all defunctionalization seeds. -/
+def run (original m : AnfModule) (keepOwned own : Bool) : AnfModule :=
+  let initial := original.funcs.toArray
+  {m with funcs := m.funcs.zipIdx.map fun (d,i) => Id.run do
+    if own && i == m.entryFunc then return d
+    let some worker := recover? d i | return d
+    if keepOwned then
+      let some seed := initial[i]? | return d
+      if seed.params.length != worker.params.length then return d
+      if (seed.params.zip worker.params).any (fun ((_,m),(_,n)) =>
+        m == .owned && n == .borrowed) then return d
+    return worker}
+
+end TraversalLoan
 
 def promoteOwned (table : Array AnfFunDecl) (d : AnfFunDecl) : AnfFunDecl :=
   let uses := ownedUses table d.layout.rawReads d.body
@@ -6584,6 +6814,7 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
     funcs := editRows schedule (Structured.passFor prepared).edit prepared.funcs}
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
+  let borrowed := TraversalLoan.run optimized borrowed firstOrder (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
   let (st,ds) := UnitLower.compileRC old.toStore keep borrowed.funcs
     (fun d => max (max 256 fuel) (Inline.depth d.body + 1)) schedule
   let budget := ds.foldl (fun n d => max n (2 * Inline.depth d.body + 1)) (max 512 (2 * fuel))

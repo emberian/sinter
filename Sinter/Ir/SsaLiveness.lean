@@ -220,25 +220,26 @@ private def transfer (a : Array RegSet) (b : Flow) :=
   let used := membership b.uses
   out.foldl (fun rs r => if defined.has r || used.has r then rs else r :: rs) b.uses
 
+private theorem join_nodup (xs : RegSet) (h : xs.Nodup) (ys : RegSet) : (joinRegs xs ys).Nodup := by
+  induction ys generalizing xs with
+  | nil => exact h
+  | cons y ys ih =>
+    apply ih
+    dsimp only
+    split
+    · exact h
+    next hy => exact List.nodup_cons.mpr ⟨by simpa using hy,h⟩
+
 private theorem transfer_eq (a : Array RegSet) :
     transfer a = fun b =>
       let out := b.succs.foldl (fun acc i => joinRegs acc (a[i]?.getD [])) []
       joinRegs b.uses (out.filter fun r => !b.defs.contains r) := by
   funext b
-  have nd (xs : RegSet) (h : xs.Nodup) (ys : RegSet) : (joinRegs xs ys).Nodup := by
-    induction ys generalizing xs with
-    | nil => exact h
-    | cons y ys ih =>
-      apply ih
-      dsimp only
-      split
-      · exact h
-      next hy => exact List.nodup_cons.mpr ⟨by simpa using hy,h⟩
   have distinct (rows : List RegSet) (acc : RegSet) (h : acc.Nodup) :
       (rows.foldl joinRegs acc).Nodup := by
     induction rows generalizing acc with
     | nil => exact h
-    | cons r rows ih => exact ih _ (nd _ h r)
+    | cons r rows ih => exact ih _ (join_nodup _ h r)
   have fuse (out rs : RegSet) (h : out.Nodup)
       (eq : ∀ r ∈ out, rs.contains r = b.uses.contains r) :
       out.foldl (fun xs r => if b.defs.contains r || b.uses.contains r then xs else r :: xs) rs =
@@ -457,17 +458,133 @@ private theorem solveSparse_eq (bs : List Flow) (n : Nat) (ins : List RegSet) :
       simpa using (Array.getElem?_eq_some_iff.mp h).choose)]
     simp only [transfer_eq,List.toList_toArray,sameRows,membership_eq]
 
+-- One successor makes the first union a reversal when the live row is
+-- distinct. The second union reverses it back, excluding the current
+-- block's definitions and uses. Fuse both operations without constructing
+-- either intermediate list. For two successors, append only the fresh
+-- registers from the second row, in their original order, before the
+-- local uses. A larger fan-out takes the ordinary merge path.
+private def retain (defs uses tail : RegSet) : RegSet → RegSet
+  | [] => tail
+  | x :: xs =>
+    if defs.contains x || uses.contains x then retain defs uses tail xs
+    else x :: retain defs uses tail xs
+
+private theorem retain_eq (defs uses tail xs : RegSet) :
+    retain defs uses tail xs = xs.reverse.foldl
+      (fun rs r => if defs.contains r || uses.contains r then rs else r :: rs) tail := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [retain,List.reverse_cons,List.foldl_append,List.foldl_cons,List.foldl_nil,ih]
+
+private theorem join_distinct (xs ys : RegSet) (nd : ys.Nodup) :
+    joinRegs xs ys = (ys.filter fun r => !xs.contains r).reverse ++ xs := by
+  induction ys generalizing xs with
+  | nil => rfl
+  | cons y ys ih =>
+    rw [joinRegs,List.foldl_cons,List.filter_cons]
+    have rest := (List.nodup_cons.mp nd).2
+    by_cases h : y ∈ xs
+    · simpa [h,joinRegs] using ih xs rest
+    have skip : (ys.filter fun r => !(y::xs).contains r) =
+        (ys.filter fun r => !xs.contains r) := by
+      apply List.filter_congr
+      intro r hr
+      have ne : r ≠ y := by rintro rfl; exact (List.nodup_cons.mp nd).1 hr
+      simp [ne,Ne.symm ne]
+    have e := ih (y::xs) rest
+    rw [skip] at e
+    simpa [h,joinRegs,List.reverse_cons] using e
+
+private theorem join_empty (xs : RegSet) (nd : xs.Nodup) : joinRegs [] xs = xs.reverse := by
+  have all : (xs.filter fun r => !([].contains r)) = xs :=
+    List.filter_eq_self.mpr (by simp)
+  rw [join_distinct _ _ nd,all,List.append_nil]
+
+private def narrow (a : Array RegSet) (b : Flow) : RegSet :=
+  match b.succs with
+  | [] => b.uses
+  | [j] => retain b.defs b.uses b.uses (a[j]?.getD [])
+  | [i,j] =>
+    let x := a[i]?.getD []
+    let y := a[j]?.getD []
+    let extra := y.filter fun r => !x.contains r
+    retain b.defs b.uses (retain b.defs b.uses b.uses extra) x
+  | _ =>
+    let out := b.succs.foldl (fun acc i => joinRegs acc (a[i]?.getD [])) []
+    out.foldl (fun rs r => if b.defs.contains r || b.uses.contains r then rs else r :: rs) b.uses
+
+private theorem narrow_eq (a : Array RegSet) (ok : ∀ xs ∈ a, xs.Nodup) :
+    narrow a = transfer a := by
+  funext b
+  simp only [narrow,transfer,merge_eq,membership_eq,List.foldl_map]
+  have nd (j : Nat) : (a[j]?.getD []).Nodup := by
+    cases hj : a[j]? with
+    | none => exact .nil
+    | some xs =>
+      obtain ⟨lt,rfl⟩ := Array.getElem?_eq_some_iff.mp hj
+      exact ok _ (Array.getElem_mem lt)
+  split
+  next h => rw [h]; rfl
+  next j h =>
+    simp only [h,List.foldl_cons,List.foldl_nil,join_empty _ (nd j),retain_eq]
+  next i j h =>
+    simp only [h,List.foldl_cons,List.foldl_nil,join_empty _ (nd i),retain_eq]
+    rw [join_distinct _ _ (nd j),List.foldl_append]
+    simp only [List.contains_reverse]
+  · rfl
+
+private theorem nodupTransfer (a : Array RegSet) (b : Flow) (ok : b.uses.Nodup) :
+    (transfer a b).Nodup := by
+  simp only [transfer_eq]
+  exact join_nodup _ ok _
+
+private def solveNarrow (bs : List Flow) : Nat → List RegSet → Option (List RegSet)
+  | 0,_ => none
+  | k+1,a =>
+    let next := bs.map (narrow a.toArray)
+    if (next.zip a).all (fun (n, old) => n.length == old.length && n.all old.contains)
+    then some a else solveNarrow bs k next
+
+private theorem narrow_ok (bs : List Flow) (fuel : Nat) (a : List RegSet)
+    (rows : ∀ xs ∈ a, xs.Nodup) (uses : ∀ b ∈ bs, b.uses.Nodup) :
+    solveNarrow bs fuel a = solveList bs fuel a := by
+  induction fuel generalizing a with
+  | zero => rfl
+  | succ k ih =>
+    have ok : ∀ xs ∈ a.toArray, xs.Nodup := by simpa using rows
+    have ihStep := ih (bs.map (transfer a.toArray)) (by
+      intro xs mem
+      obtain ⟨b,inB,rfl⟩ := List.mem_map.mp mem
+      exact nodupTransfer _ _ (uses b inB))
+    rw [solveNarrow,solveList]
+    simp only [narrow_eq _ ok,ihStep]
+    simp only [transfer_eq]
+
+-- Only the seeds and local uses need checking. Every subsequent
+-- output row is a union into local uses, so it is distinct by induction.
+-- Bound the seed check even for malformed external inputs.
+private def simple (bs : List Flow) (a : List RegSet) :=
+  bs.all (fun b => decide b.uses.Nodup) &&
+    a.all (fun xs => (xs.drop 32).isEmpty && decide xs.Nodup)
+
 /-- Keep small reductions simple. The large-graph solver propagates changes
 without changing the order of rows, convergence predicate, or fuel. -/
 def solveLive (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :=
   if blocks.length ≤ 128 && blocks.all (fun b => (b.defs.drop 32).isEmpty && (b.uses.drop 32).isEmpty)
-    then solveList blocks fuel ins else solveSparse blocks fuel ins
+    then if simple blocks ins then solveNarrow blocks fuel ins else solveList blocks fuel ins
+    else solveSparse blocks fuel ins
 
 theorem solveLive_eq (blocks : List Flow) (fuel : Nat) (ins : List RegSet) :
     solveLive blocks fuel ins = solveList blocks fuel ins := by
   unfold solveLive
   split
-  · rfl
+  · split
+    next h =>
+      simp [simple,List.all_eq_true] at h
+      exact narrow_ok _ _ _ (fun xs hx => (h.2 xs hx).2) h.1
+    · rfl
   · exact solveSparse_eq _ _ _
 
 -- Independently reconstruct the live-through set at each call PC. The

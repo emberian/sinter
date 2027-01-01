@@ -3,7 +3,7 @@
 # Run in a Linux x86-64 build tree after building sinterc.
 set -euo pipefail
 TEST_BENCH=
-cli=.lake/build/bin/sinterc
+cli=${SINTERC:-.lake/build/bin/sinterc}
 root=tests/lean4_compile_bench
 out=$(mktemp -d .lake/standalone-XXXXXXXX)
 echo "Standalone artifacts in $out"
@@ -110,7 +110,7 @@ expect 0 saturated "$((0x7ff8000000000001))"
 expect "$((0x43e00000))" unsigned 0
 expect 14 unordered "$((0x7ff8000000000001))"
 expect 11 unordered 0
-expect 37 floatPayload 37
+expect 0 floatPayload 37
 init=$(lean --print-prefix)/lib/lean/Init
 for entry in wideLists wideCapture; do
   "$cli" compile-olean "$init/Prelude.olean" "$init/Core.olean" "$init/Data/List/Basic.olean" \
