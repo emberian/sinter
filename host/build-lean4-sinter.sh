@@ -19,12 +19,13 @@ grep -q sinter::before_region_free "$hooks/src/library/module.cpp"
 grep -q lean_register_sinter_meta_v2 "$hooks/src/library/ir_interpreter.cpp"
 providers="$PWD/.lake/build"
 if [[ ! -x $providers/bin/sinterc || ! -x $providers/bin/sinter-ir-plugin ||
+      ! -x $providers/bin/sinter-optimize || ! -r $providers/lib/lean/Sinter/Elab/ObservationDriver.olean ||
       ! -r $providers/bin/sinter_lean_abi.o || ! -r $providers/lib/libsinter_meta_jit.so ]]; then
     # Build from a private source tree. The compiler imports an ELF loader
     # and links the native library from the same Trjitt revision.
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
-    cp -R Sinter host lakefile.lean lean-toolchain "$work/"
+    cp -R Sinter tools host lakefile.lean lean-toolchain "$work/"
     (
         if [[ -n ${SINTER_TRJITT_SRC:-} ]]; then
             SINTER_TRJITT_SRC=$(realpath "$SINTER_TRJITT_SRC")
@@ -32,7 +33,7 @@ if [[ ! -x $providers/bin/sinterc || ! -x $providers/bin/sinter-ir-plugin ||
         fi
         cd "$work"
         bash host/prepare-source.sh
-        "$stock/bin/lake" build sinterc sinter-ir-plugin sinter_lean_abi.o libsinter_meta_jit
+        "$stock/bin/lake" build sinterc sinter-optimize sinter-ir-plugin sinter_lean_abi.o libsinter_meta_jit
     )
     providers="$work/.lake/build"
 fi
@@ -41,7 +42,24 @@ mkdir "$1"
 root=$(realpath "$1")
 mkdir "$root/bin" "$root/obj"
 mkdir -p "$root/providers/bin"
-cp "$providers/bin/sinterc" "$providers/bin/sinter-ir-plugin" "$providers/bin/sinter_lean_abi.o" "$root/providers/bin/"
+cp "$providers/bin/sinterc" "$providers/bin/sinter-ir-plugin" "$providers/bin/sinter_lean_abi.o" \
+   "$providers/bin/sinter-optimize" "$root/providers/bin/"
+# The optimizer executes its Lean driver from module artifacts. Keep these
+# private to the provider so ordinary projects never import them by accident.
+planner="$root/providers/lib/lean"
+mkdir -p "$planner"
+LEAN_PATH= "$stock/bin/lean" --run host/PlannerModules.lean "$providers/lib/lean" > "$root/obj/planner-files"
+grep -q '^./Sinter/Elab/ObservationDriver.olean$' "$root/obj/planner-files"
+while IFS= read -r file; do
+    mkdir -p "$planner/$(dirname "$file")"
+    for ext in olean olean.server olean.private ir.sig ir; do
+        part=${file%.olean}.$ext
+        if [[ -f $providers/lib/lean/$part ]]; then
+            cp "$providers/lib/lean/$part" "$planner/$part"
+        fi
+    done
+done < "$root/obj/planner-files"
+(cd "$planner"; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$root/providers/planner.sha256"
 # Give the executable a private lib/lean without writing through a symlink
 # into the release. Install the matching plugin next to the release libraries.
 mkdir -p "$root/lib/lean"
@@ -124,7 +142,7 @@ find "$stock"/lib/lean/{Init,Std,Lean,Lake}{,.olean} -name '*.olean' | LC_ALL=C 
 cat > "$obj/Smoke.lean" <<'LEAN'
 import Lean
 
-def main (args : List String) : IO Unit := do
+def runSmoke (args : List String) : IO Unit := do
   if args.isEmpty then
     IO.println "sinter"
   else
@@ -274,8 +292,13 @@ def inspectText (args : List String) : String :=
   let path := group.foldl (fun t s => t ++ "." ++ s) ""
   reprStr (good, path, found.map ByteArray.size, filtered.toList, head == suffix)
 
+-- Both entry points use the lifted text workers in different call layouts.
+def main (args : List String) : IO Unit := do
+  runSmoke args
+  if !args.isEmpty then IO.println (inspectText args)
+
 def archiveMain (args : List String) : IO Unit := do
-  main args
+  runSmoke args
   IO.println (collectIndex args)
   IO.println (describeIndex args)
   IO.println (inspectNames args).sum
@@ -323,8 +346,14 @@ test "$(tail -n1 "$obj/reader.out")" = 5
     cat "$obj/replay.log" >&2
     exit 1
 }
-grep -Eq '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9].* specialized=[1-9].* relocated=[1-9]' "$obj/replay.log"
+grep -Eq '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9].* specialized=[1-9].* relocated=[1-9]' "$obj/replay.log" || {
+    cat "$obj/replay.log" >&2
+    exit 1
+}
 cmp "$obj/smoke" "$obj/smoke-replayed"
+"$obj/smoke" read 7 13 7 > "$obj/plain.out"
+"$obj/smoke-replayed" read 7 13 7 > "$obj/replayed.out"
+cmp "$obj/plain.out" "$obj/replayed.out"
 
 printf '#define LEAN_GITHASH "%s"\n' "$revision" > "$root/obj/githash.h"
 cxx=("${CXX:-clang++}" -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -nostdinc++

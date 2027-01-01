@@ -58,7 +58,11 @@ lean +sinter MyProof.lean
 lake +sinter env leanchecker --fresh MyProject.Root
 ```
 
-For eligible `lean_exe` targets, Lake passes the root and imported `.olean` files to `sinterc`. It defers C generation where possible and can build eligible `Module:dynlib` plugins from Lean IR. Plugins use C metadata and a linker. Unsupported targets fall back to `leanc`. Use `lake +sinter -v build` to see the selected path or `LAKE_SINTER_BACKEND=off` to use the standard builders. The [fork README](https://github.com/emberian/lean4-sinter/blob/lean4-sinter-v4.37.1/README.md) covers import checkpoints, the shared decision worker and JIT controls.
+For eligible `lean_exe` targets, the matching fork and installer run the same observation planner as `sinter-build --explore` on the project's compiled modules, with `main` as the entry. A checked replacement goes through `sinterc --verify`. Planning costs time even on a miss. It does not run the resulting program. Use trusted projects as with ordinary Lean elaboration.
+
+Run `lake +sinter -v build` to see the selected strategy or the reason for declining. If the planner cannot use exactly Lake's project inputs, finds project initializers, or produces no usable replacement, Lake continues with the existing Sinter object and whole-program routes, then `leanc` if needed. A custom worker keeps its own build path. Use `LAKE_SINTER_PLANNER=off` to skip search or `LAKE_SINTER_BACKEND=off` to use the standard builders. Reinstall the toolchain to pick up both the Lake change and the private planner modules.
+
+Lake defers C generation where possible and can build eligible `Module:dynlib` plugins from Lean IR. Plugins use C metadata and a linker. The [fork README](https://github.com/emberian/lean4-sinter/blob/lean4-sinter-v4.37.1/README.md) covers import checkpoints, the shared decision worker and JIT controls.
 
 ## Add a Lake facet
 

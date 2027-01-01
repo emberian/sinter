@@ -8,12 +8,14 @@ out=$(mktemp -d .lake/toolchain-cache-XXXXXXXX)
 echo "Artifacts in $out"
 lib=$(lean --print-prefix)/lib/lean
 find "$lib"/{Init,Std,Lean,Lake}{,.olean} -name '*.olean' | LC_ALL=C sort > "$out/libs"
+# Keep the text branch in both roots to exercise library call relocation.
 cat > "$out/Seed.lean" <<'LEAN'
 import Lean
 def main (args : List String) : IO Unit := do
   let names := args.map Lean.Name.mkSimple
   let set := names.foldl (fun s n => s.insert n) ({} : Std.HashSet Lean.Name)
   IO.println set.size
+  if args.contains "show" then IO.println (reprStr (args, args == args.reverse))
 LEAN
 cat > "$out/Client.lean" <<'LEAN'
 import Lean
@@ -22,6 +24,7 @@ def main (args : List String) : IO Unit := do
   let names := args.map Lean.Name.mkSimple
   let set := names.foldl (fun s n => s.insert n) ({} : Std.HashSet Lean.Name)
   IO.println set.size
+  if args.contains "show" then IO.println (reprStr (args, args == args.reverse))
 LEAN
 for f in Seed Client; do
   lean -R "$out" -o "$out/$f.olean" "$out/$f.lean"
@@ -73,6 +76,9 @@ grep -E '^STDLIB hits=[1-9][0-9]* .*fixed=[1-9][0-9]* bytes=[1-9]' "$out/native.
 # do not demonstrate that generated names and specializations rebind.
 grep -E '^STDLIB manifest=[1-9][0-9]*/[0-9]+ lifted=[1-9][0-9]*/[0-9]+ specialized=[1-9].* relocated=[1-9]' "$out/native.log"
 cmp "$out/raw" "$out/native"
+"$out/raw" show 13 7 13 > "$out/raw.out"
+"$out/native" show 13 7 13 > "$out/native.out"
+cmp "$out/raw.out" "$out/native.out"
 cmp "$archive" "$out/archive-original"
 "$out/other" "${client[@]}" -o "$out/mismatch" 2>"$out/mismatch.log"
 grep -Fx 'STDLIB compiler mismatch' "$out/mismatch.log"
