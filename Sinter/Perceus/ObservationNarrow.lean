@@ -61,10 +61,69 @@ private def arms (go : Walk ds) (c : Inline.Site) (s : Vars) (st : Meta) (todo :
 
 private def limits : Inline.Plan := {cost := fun _ _ => 40,hot := false,growth := 128}
 
-private def walk (rows : Rows ds) : Nat → Walk ds
+/-- An ordinary returning spine pays for the call step with its first
+    parameter move. A nullary producer has no such move. Bind a fresh,
+    unused scalar instead. This gives the same guarded simulation, and
+    the ordinary substitution pass removes the scalar without introducing
+    a join between the dictionary and its consumers. -/
+private def closedSpine {c : Inline.Site} {s : Vars} {e : AnfExp} {rep : SlotRep}
+    {f x b : Nat} {d : AnfFunDecl} (root : c.dest = none)
+    (hd : ds[f]? = some d) (empty : d.params = [])
+    (low : ∀ z ∈ s, c.base+z < b) (st : Meta)
+    (body : Spine ds (b+1) [] d.body) (rest : Code ds c (x::s) e) :
+    Code ds c s (.letVal x (.directCall f []) e rep) :=
+  ⟨.letVal b (.atom (.scalar 0)) (body.emit (c.base+x) rest.exp),st,by
+    intro os n ρ σ js ks p h
+    have hp := h.2.2.2.1 root
+    subst p
+    rw [seqDone,eLet,rDirect,eTail,evalPureAtoms,Option.elim,
+      callBody ds f d hd [] (by simp [empty]),laterSeq]
+    apply Rel.left
+    cases n with
+    | zero => exact Rel.zero ..
+    | succ n =>
+      rw [eLet,show R os σ (.atom (.scalar 0)) = later (now (some (.scalar 0))) by
+        funext i; cases i <;> rfl]
+      apply Rel.step
+      apply Rel.symm
+      apply gated (v := .scalar 0) _ rfl
+      apply Rel.symm
+      rw [empty]
+      apply body.ok (h.1.down (by omega))
+      · simp [Renamed]
+      intro τ ht v
+      have ren : Renamed c.base s ρ τ := by
+        intro y hy
+        obtain ⟨z,hz,he⟩ := h.2.1 y hy
+        have bound := low y hy
+        refine ⟨z,hz,?_⟩
+        rw [ht _ (by omega),lookup,ite_eq_right (by omega)]
+        exact he
+      have run := rest.ok (ρ := ρ.bind x v) (σ := τ.bind (c.base+x) v)
+        ⟨h.1,ren.add x v,h.2.2.1,by rw [root]; exact doneReturns⟩
+      rw [seqDone] at run
+      exact shiftRel run (i := 1) (m := n) (by omega)⟩
+
+private def expandClosed? {c : Inline.Site} {s : Vars} {e : AnfExp} {rep : SlotRep}
+    (rows : Rows ds) (x : Nat) (r : AnfRhs) (rest : Code ds c (x::s) e) :
+    Option (Code ds c s (.letVal x r e rep)) :=
+  match r with
+  | .directCall f [] => do
+    let st := rest.state
+    match hd : rows.data[f]? with
+    | none => none
+    | some d =>
+      guard (eligible limits false f d st && d.layout.wideResult == st.layout.wide.contains (c.base+x))
+      if h : c.dest = none ∧ d.params = [] ∧ ∀ z ∈ s, c.base+z < st.next then
+        let a ← spine ds (st.next+1) [] d.body
+        return closedSpine h.1 (rows.hit hd) h.2.1 h.2.2 (room d st (st.next+1)) a rest
+      else none
+  | _ => none
+
+private def walk (straight : Bool) (rows : Rows ds) : Nat → Walk ds
   | 0, _, _, _, _, _ => none
   | k+1,c,s,st,todo,e =>
-    let go := walk rows k
+    let go := walk straight rows k
     match e with
     | .letVal x r b _ =>
       if h : ∀ y ∈ reads r, y ∈ s then do
@@ -73,7 +132,8 @@ private def walk (rows : Rows ds) : Nat → Walk ds
           | _ => some (false,todo)
         let (t,rest) ← go c (x::s) st todo b
         if selected then
-          let a ← expand rows limits (copy rows limits k false) false x r h t
+          let a ← (if straight then expandClosed? rows x r t else none) <|>
+            expand rows limits (copy rows limits k false) false x r h t
           return (a,rest)
         else return (letCode x r h t,rest)
       else none
@@ -99,26 +159,26 @@ private def walk (rows : Rows ds) : Nat → Walk ds
       return (← copy rows limits (k+1) selected c s st false (.tailCall f xs),next)
     | e => do return (← copy rows limits (k+1) false c s st false e,todo)
 
-private def expose? (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) :
+private def expose? (straight : Bool) (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) :
     Option (Code ds root (d.params.map Prod.fst) d.body) := do
   let mask ← pick d.name
   let before := size d.body
   guard (before < bodyLimit)
-  let (t,[]) ← walk rows 256 root (d.params.map Prod.fst) ⟨ceilingDecl d,d.layout⟩ mask d.body
+  let (t,[]) ← walk straight rows 256 root (d.params.map Prod.fst) ⟨ceilingDecl d,d.layout⟩ mask d.body
     | none
   guard (depth t.exp < 231 && size t.exp ≤ min bodyLimit (before + limits.growth))
   return t
 
-private def change (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) : AnfFunDecl :=
-  match expose? rows pick d with
+private def change (straight : Bool) (rows : Rows ds) (pick : String → Option Mask) (d : AnfFunDecl) : AnfFunDecl :=
+  match expose? straight rows pick d with
   | none => d
   | some t =>
     let bound := ({d with body := t.exp, signature := {}} : AnfFunDecl).layout.slots
     let slots := t.state.layout.slots.filter fun s => (bound.lookup s.1).isNone
     {d with body := t.exp, nextFreshId := t.state.next, signature := {d.signature with slots}}
 
-private theorem correct (rows : Rows ds) (pick : String → Option Mask) :
-    Correct ds (ds.map (change rows pick)) := by
+private theorem correct (straight : Bool) (rows : Rows ds) (pick : String → Option Mask) :
+    Correct ds (ds.map (change straight rows pick)) := by
   intro n w b f xs
   unfold C evalPureModule
   rw [List.getElem?_map]
@@ -126,7 +186,7 @@ private theorem correct (rows : Rows ds) (pick : String → Option Mask) :
   | none => exact Rel.const _ _
   | some d =>
     simp only [Option.map_some,change]
-    cases expose? rows pick d with
+    cases expose? straight rows pick d with
     | none =>
       by_cases len : d.params.length = xs.length
       · simp [len]; exact b _ _ _
@@ -136,12 +196,17 @@ private theorem correct (rows : Rows ds) (pick : String → Option Mask) :
       · simp [len]; exact code_ok (vs := xs) w t (by simp [len])
       · simp [len]; exact Rel.const _ _
 
-def step (m : AnfModule) (todo : List (String × Mask)) : Specialize.Bundle m :=
+private def stepWith (straight : Bool) (m : AnfModule) (todo : List (String × Mask)) : Specialize.Bundle m :=
   if todo.isEmpty then ⟨m,[],fun _ _ => Iff.rfl⟩ else
     let rows : Rows m.funcs := ⟨m.funcs.toArray,by simp⟩
     let pick := fun n => todo.lookup n
-    ⟨⟨m.funcs.map (change rows pick),m.entryFunc⟩,[],fun xs v =>
-      equivalent (fun n => (simulation (correct rows pick) n).2.1 m.entryFunc xs) v⟩
+    ⟨⟨m.funcs.map (change straight rows pick),m.entryFunc⟩,[],fun xs v =>
+      equivalent (fun n => (simulation (correct straight rows pick) n).2.1 m.entryFunc xs) v⟩
+
+def step := stepWith false
+
+/-- Prefer straight substitution for closed nullary producers. -/
+def stepClosed := stepWith true
 
 end AtCall
 

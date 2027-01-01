@@ -133,19 +133,57 @@ structure Plan (m : AnfModule) where
 private def skip (m : AnfModule) (tried : List Nat := []) : Plan m :=
   ⟨m,tried,[],0,fun _ _ => Iff.rfl⟩
 
+private def expose (m : AnfModule) (hs : List Hint) : Specialize.Bundle m :=
+  let a := ObservationNarrow.AtCall.stepClosed m (hs.map fun h => (h.name,h.mask))
+  let b := ObservationVirtual.step a.out (hs.map fun h => (h.caller,h.size,[]))
+  ⟨ObservationVirtual.close b.out,[],fun xs v =>
+    (a.sound xs v).trans ((b.sound xs v).trans (ObservationVirtual.close_sound _ xs v))⟩
+
+/-- Split selected occurrences, preserving the original call order,
+    including unrelated calls and tail calls. Never split the row itself. -/
+private def half (front : Bool) (h : Hint) : Hint := Id.run do
+  let cut := (h.chosen.length+1)/2
+  let mut i := 0
+  let mut chosen := []
+  let mut mask := []
+  for (g,edit) in h.mask do
+    let take := edit && (decide (i < cut) == front)
+    if edit then i := i+1
+    if take then chosen := g::chosen
+    mask := (g,take)::mask
+  return {h with chosen,mask := mask.reverse}
+
+/-- Batch all failed rows together. A smaller edit can preserve a shared
+    continuation which disappeared when every call was exposed. Try the
+    larger half first, then the other half only on a miss. This costs at
+    most two extra probes per wave, independent of the number of sites. -/
+private def salvage (m : AnfModule) (failed : List Hint) : List Hint := Id.run do
+  let many := failed.filter (·.chosen.length > 1)
+  if many.isEmpty then return []
+  let ds := m.funcs.toArray
+  let left := many.map (half true)
+  let preview := (expose m left).out.funcs.toArray
+  let (ok,miss) := (many.zip left).partition fun (_,h) => useful ds preview h
+  let paid := ok.map Prod.snd
+  if miss.isEmpty then return paid
+  let right := miss.map fun (h,_) => half false h
+  let fallback := expose m right
+  return paid ++ right.filter (useful ds fallback.out.funcs.toArray)
+
+/-- Probes only nominate masks. Recheck the final batch against the
+    source and drop any newly unproductive rows before committing. -/
 private def trial (m : AnfModule) (tried : List Nat) (hs : List Hint) :
     Nat → Plan m
   | 0 => skip m tried
   | k+1 =>
     if hs.isEmpty then skip m tried else
-    let a := ObservationNarrow.AtCall.step m (hs.map fun h => (h.name,h.mask))
-    let b := ObservationVirtual.step a.out (hs.map fun h => (h.caller,h.size,[]))
-    let out := ObservationVirtual.close b.out
-    let paid := hs.filter (useful m.funcs.toArray out.funcs.toArray)
-    if paid.length == hs.length then
-      ⟨out,tried,hs.map Hint.caller,(hs.map (·.chosen.length)).sum,fun xs v =>
-        (a.sound xs v).trans ((b.sound xs v).trans (ObservationVirtual.close_sound _ xs v))⟩
-    else trial m tried paid k
+    let a := expose m hs
+    let (paid,failed) := hs.partition (useful m.funcs.toArray a.out.funcs.toArray)
+    if failed.isEmpty then
+      ⟨a.out,tried,hs.map Hint.caller,(hs.map (·.chosen.length)).sum,a.sound⟩
+    else
+      let extra := if k == 2 then salvage m failed else []
+      trial m tried (paid ++ extra) k
 
 /-- Large users can contain many reads of the same dictionary. Each
     wave stays below the checked inliner's original growth limit. Rebuild
@@ -155,7 +193,7 @@ private def waves (targets : Index) (m : AnfModule) (ids : List Nat) : Nat → P
   | k+1 =>
     let ds := m.funcs.toArray
     let hs := ids.filterMap fun i => ds[i]?.bind (hint? targets i)
-    let a := trial m (hs.map Hint.caller) hs 2
+    let a := trial m (hs.map Hint.caller) hs 3
     if a.accepted.isEmpty then a else
     let b := waves targets a.out a.accepted k
     ⟨b.out,a.proposed,a.accepted,a.removed+b.removed,fun xs v => (a.sound xs v).trans (b.sound xs v)⟩

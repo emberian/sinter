@@ -82,6 +82,53 @@ private def big (count padding : Nat) : AnfModule :=
 private def client (body : AnfExp) : AnfModule :=
   {m with funcs := m.funcs.set 0 {caller with body}}
 
+/-- Keep an existing lexical join on each level. A shared input can
+    enter either branch, so the simplifier cannot discard the joins. -/
+private def surround : Nat → AnfExp → AnfExp
+  | 0,b => b
+  | n+1,b =>
+    let j := n+100
+    .jp j [] (surround n b) (.ifScalar (.var 0) (.jmp j []) (.jmp j []))
+
+private def read (n : Nat) (repeatMethod : Bool) : AnfExp :=
+  let method := AnfAtom.var (n+3)
+  let use := if repeatMethod then AnfRhs.ctorBox 0 (List.replicate 4 method)
+             else AnfRhs.applyN method [.var 0]
+  .letVal n (.directCall 1 []) (
+    .letVal (n+1) (.projField n 0) (
+    .letVal (n+2) (.projField (n+1) 1) (
+    .letVal (n+3) (.projField (n+2) 0) (
+    .letVal (n+4) use (.ret (.var (n+4)))))))
+
+-- The existing three-join budget is exhausted. The regular inliner
+-- removes the call but leaves a fully materialized dictionary behind.
+-- Straight expansion exposes the saturated method without adding a join.
+#guard Id.run do
+  let src := client (surround 3 (read 1 false))
+  let input := {src with funcs := src.funcs ++ List.replicate 400 (row "unused" 1 (.ret (.var 0)))}
+  let opened := (ObservationNarrow.AtCall.step input [("client",[(1,true)])]).out
+  let old := ObservationVirtual.close (ObservationVirtual.step opened [(0,15,[])]).out
+  let t := plan input
+  return (Specialize.count ⟨[old.funcs[0]!],0⟩).box == 8 &&
+    Specialize.rcMeasure old 17 == some (17,17) &&
+    t.removed == 1 && Inline.edges t.out.funcs[0]!.body == [2] &&
+    Specialize.rcMeasure t.out 17 == some (17,0)
+
+-- A method escaping four times would be materialized four times. In
+-- either order keep the original dictionary there and specialize the
+-- other occurrence. Reject the optimistic all-at-once alternative.
+#guard [true,false].all fun badFirst => Id.run do
+  let input := client (.ifScalar (.var 0) (read 1 badFirst) (read 10 (!badFirst)))
+  let opened := (ObservationNarrow.AtCall.stepClosed input [("client",[(1,true),(1,true)])]).out
+  let all := ObservationVirtual.close (ObservationVirtual.step opened [(0,13,[])]).out
+  let t := plan input
+  let hot := if badFirst then 0 else 17
+  return (Specialize.count ⟨[all.funcs[0]!],0⟩).pap == 4 &&
+    t.removed == 1 && (Inline.edges t.out.funcs[0]!.body).count 1 == 1 &&
+    Specialize.rcMeasure input hot == some (hot,17) &&
+    Specialize.rcMeasure t.out hot == some (hot,0) &&
+    [0,17].all fun x => evalPureModule 128 input [.scalar x] == evalPureModule 128 t.out [.scalar x]
+
 -- A whole dictionary escapes in one branch. A three-step projection
 -- selects an uncaptured method in the other.
 private def proj (last : Nat) : AnfExp :=
