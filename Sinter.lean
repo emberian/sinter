@@ -205,6 +205,9 @@ import Sinter.Elab.ObservationDriver
 import Sinter.Elab.ObservationMeter
 import Sinter.Elab.ObservationTuning
 import Sinter.Elab.ObservationConcat
+import Sinter.Elab.ObservationLowercase
+import Sinter.Core.CountedArray
+import Sinter.Elab.CountedArray
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationPrepared
