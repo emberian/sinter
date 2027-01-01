@@ -187,6 +187,96 @@ runs ordinary Lean module initializers. Only load trusted modules.
 The launcher uses Unix pipes and limits lines to 8192 bytes. Close
 stdin to exit and restart after changing imports.
 
+## From a live question to a measured executable
+
+The session and the build tool share [one entry planner](../../Sinter/Elab/ObservationAuto.lean).
+For example, build the [dispatch fixture](Dispatch.lean) and open a session on it.
+
+```sh
+lake build Sinter.Elab.ObservationSession Sinter.Core.ObservationDifference sinterc
+lake env lean -o tests/observations/Dispatch.olean tests/observations/Dispatch.lean
+LEAN_PATH=. lake env python3 tools/observation_session.py tests.observations.Dispatch
+```
+
+Send one line at a time. The first request lets the planner choose.
+The second asks what other implementations of the price computation
+survive if the enclosing loop stays intact. The third tries a particular
+implementation first.
+
+```json
+{"op":"plan","name":"Dispatch.run"}
+{"op":"plan","name":"Dispatch.run","explore":true,"skip":["block"],"detail":true}
+{"op":"plan","name":"Dispatch.run","prefer":"_recurrence","skip":["block"]}
+```
+
+The session spends up to 12 attempts by default, with a maximum of 96.
+It discards temporary declarations after each request. `winners` refers
+to cuts surviving the entry link. `alternatives` reports locally checked
+terms. Their scores estimate source expression cost. The counts include
+rows omitted from the short reply. `missing` gives the first unresolved
+premise for each displayed conditional offer. `detail` expands the
+sample and includes the entry theorem and its axioms. A truncated result
+can already contain a working implementation.
+
+Pass `replayFlags` as argv items to `tools/sinter_optimize.py` after the
+module name. Keep the same imports, including extra law modules via
+`--laws`. Each build checks the proofs anew. The flags express a search
+policy, so changing the environment can change the winning plan.
+Use `--brief` to get a single JSON summary on success.
+
+```sh
+LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatch \
+  --entry Dispatch.run --attempts 12 --skip block --prefer _recurrence \
+  --brief --report forced.json -o forced
+LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatch \
+  --entry Dispatch.run --tune 180000 --brief --report tuned.json -o tuned
+```
+
+* The ordinary entry search keeps its early exits. `--explore` compares
+  further proposals within the same budget, including flat and nested
+  selector layouts. `--prefer TAG` prioritizes an applicable local strategy.
+  If it fails, search continues. `--skip TAG` excludes that exact strategy,
+  even when preferred. Later `block` or `memo` stages can subsume a local
+  choice. Skip those stages to isolate a change.
+* **Only tune trusted, deterministic, standalone Nat programs.** Tuning runs
+  the executables locally on Linux x86-64. It requires GNU objcopy and
+  accepts up to 16 natural inputs via repeated `--tune N`. It enables
+  exploration. With a checked source replacement, the tool builds the
+  original, the automatic plan and up to four further linked variants
+  (`--alternatives 0` through `8`). Each additional variant changes one
+  cut, using the saved pre-loop cuts when comparing a block rewrite.
+  Every generated entry gets its own Lean equality theorem. Native
+  compilation checks each image with `--verify`. Rejected links and
+  compiler refusals are recorded. The full report separates the planner's
+  `plan.selected` from the emitted `compiledEntry`.
+* Six alternating rounds measure total child CPU per input list, including
+  process startup. A timeout (15 seconds per invocation), failed execution
+  or stdout/stderr disagreement stops installation. Identical instruction
+  streams are still tested, but only the first of each participates in
+  selection. `sameTextAs` compares exact bytes of the ELF `.text` section.
+  It says nothing about equality of data sections. Lowest median wins,
+  including the original unless `--require-change` requires distinct code.
+  These are workload-specific samples. Small differences can be noise.
+  The [native test](../run_observation_steer.sh) separately checks stock Lean.
+
+### Nested observations in ordinary compilation
+
+`#sinter_requests` displays paths with one-based field numbers and
+`.tag` for a constructor test. The internal [path solver](../../Sinter/Perceus/ObservationPaths.lean)
+uses zero-based indices. It checks propagation across the original graph,
+including back edges, after widening above six fields deep or sixteen
+questions per vertex. The [continuation theorem](../../Sinter/Perceus/ObservationPathAnswers.lean)
+requires a worker that already satisfies the chosen subtree contract.
+
+The [native pass](../../Sinter/Perceus/ObservationNarrow.lean) tries small
+builders and their immediate readers together. It preserves all public
+entries and refuses mixed whole/partial uses of one target within a caller.
+The inliner and simplifier supply a pure ANF equivalence proof. A separate
+cost check rejects residual calls to the targets or increased allocation
+sites. This is a static filter. An existing scalar loop plan has priority,
+since removing a step call can destroy the evidence for that plan.
+`#sinter_schedule` also accepts `narrow` as an explicit ANF step.
+
 ## OpenNbe as a second search interface
 
 [OpenNbe](../../Sinter/Jit/OpenNbe.lean) already separates a concrete
@@ -300,7 +390,7 @@ compute a minimum support for arbitrary programs.
 
 ## Verification
 
-Run `tests/run_abduction.sh` after building sinterc on Linux x86-64.
+Run `tests/run_abduction.sh` after building sinterc, Sinter.Core.ObservationDifference and Sinter.Elab.ObservationSession on Linux x86-64.
 It builds the library and clients in separate processes, checks that a
 conditional theorem becomes a rule only in the eligible caller, compares
 both strict native executables to a closed oracle and exercises the

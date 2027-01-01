@@ -293,10 +293,12 @@ def strategy : ObservationSynthesis.Strategy := ⟨"_selector",candidate,plan⟩
 elab "synthesize_selector " source:ident " as " target:ident : command =>
   strategy.named source target
 
-/-- Compare independently checked layouts without installing either. -/
-elab "trial_selector_layouts " source:ident " as " target:ident : command =>
-  ObservationSynthesis.trials (fun _ _ => [
+/-- Use the same independently checked layouts in named trials and entry search. -/
+def layouts : List ObservationSynthesis.Strategy := [
     ⟨"_flat",candidate,fun d => bounded (propose .flat d)⟩,
-    ⟨"_nested",candidate,fun d => bounded (propose .nested d)⟩]) source target
+    ⟨"_nested",candidate,fun d => bounded (propose .nested d)⟩]
+
+elab "trial_selector_layouts " source:ident " as " target:ident : command =>
+  ObservationSynthesis.trials (fun _ _ => layouts) source target
 
 end Sinter.Elab.ObservationSelector

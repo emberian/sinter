@@ -61,6 +61,12 @@ structure Limits where
   /-- Calls awakened by a checked conditional residual. All wakeups
       are also charged to the ordinary attempt and cut budgets. -/
   wakeups : Nat := 32
+  /-- Compare additional implementations even after an early success. -/
+  explore : Bool := false
+  /-- Exact strategy names from the trial log. Skipping takes precedence. -/
+  skip : List String := []
+  /-- Try a local strategy first and keep it if it succeeds. -/
+  prefer : Option String := none
   deriving Inhabited
 
 structure Trial where
@@ -83,6 +89,9 @@ structure Result where
   truncated : Bool := false
   trials : Array Trial := #[]
   cuts : Array (Name × Name × Name) := #[]
+  /-- A loop transformation can subsume a selected callee. Retain its
+      competitors while comparing whole-entry implementations. -/
+  beforeLoop : Array (Name × Name × Name) := #[]
   refused : Array (Name × String) := #[]
   loop : Option String := none
   elapsedUs : Nat := 0
@@ -141,7 +150,8 @@ private def abduct (d : DefinitionVal) (inbox : Inbox)
     inbox.set (some o)
     throwError "missing premises {o.missing.toList}"
 
-private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox) : Array (String × Action) := Id.run do
+private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
+    (limit : Limits) : Array (String × Action) := Id.run do
   let mut out := #[]
   let names := d.value.getUsedConstants
   let available := ((packs.getState env).filter fun p => names.contains p.head).take 8
@@ -158,6 +168,11 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox) : Arr
     out := out.push ("factor",fun dst => ObservationFactor.factor d.name dst)
     for p in available do
       out := out.push (s!"factor/{p.laws[0]!}",fun dst => ObservationFactor.factor d.name dst p.laws)
+    for t in ObservationSelector.layouts do
+      if limit.explore || limit.prefer == some t.suffix then
+        out := out.push (t.suffix,fun dst => do
+          let (v,h) ← t.plan d
+          promote d dst v h)
   for p in available do
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
@@ -168,7 +183,9 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox) : Arr
       out := out.push (g.suffix,fun dst => do
         let (v,h) ← g.plan d
         publish d dst v h)
-  return out
+  let kept := out.filter fun (tag,_) => !limit.skip.contains tag
+  let some first := limit.prefer | return kept
+  return kept.filter (·.1 == first) ++ kept.filter (·.1 != first)
 
 /-- A syntactic ranking, independent of proof size. Penalize remaining
     project calls and count branch and traversal sites. This deliberately
@@ -210,7 +227,7 @@ private def attempt (d : DefinitionVal) (dst : Name) (strategy : String) (act : 
 private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVal)
     (r : Result) : MetaM Result := do
   let mut r := r
-  if limit.blockWidth > 0 && !r.truncated then
+  if limit.blockWidth > 0 && !r.truncated && !limit.skip.contains "block" then
     for d in candidates do
       if r.trials.size ≥ limit.attempts then break
       let target := dst ++ `block
@@ -225,8 +242,12 @@ private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVa
         note.set s!"block width {limit.blockWidth}, period {p}"
         changes.set cuts
       r := {r with trials := r.trials.push t}
-      if t.reason.isNone then return {r with loop := some (← note.get), cuts := ← changes.get}
-  if !r.truncated && limit.cuts > 0 && r.cuts.isEmpty && !candidates.isEmpty && r.trials.size < limit.attempts then
+      if t.reason.isNone then
+        return {r with
+          loop := some (← note.get), cuts := ← changes.get,
+          beforeLoop := if limit.explore then r.cuts else #[]}
+  if !limit.skip.contains "memo" && !r.truncated && limit.cuts > 0 && r.cuts.isEmpty &&
+      !candidates.isEmpty && r.trials.size < limit.attempts then
     let used ← IO.mkRef none
     let t ← attempt candidates[0]! dst "memo" fun goal => do
       used.set (some (← ObservationReduce.optimizeWithReceipt r.entry goal))
@@ -317,7 +338,8 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
   let mut seen : NameSet := {}
   let mut cursor := 0
   let mut pending : Array DefinitionVal := #[]
-  let enabled := limit.wakeups > 0 && ObservationLibrary.count env .offer > 0
+  let enabled := limit.wakeups > 0 && !limit.skip.contains "_wake" &&
+    ObservationLibrary.count env .offer > 0
   let mut parents : Parents := {}
   let mut seeds := #[]
   let inbox ← IO.mkRef none
@@ -336,11 +358,15 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
         (d.value.find? (·.isConstOf ``Nat.brecOn)).isSome then
       pending := pending.push d
     let mut best : Option (Nat × Name) := none
+    let mut preferred := false
     -- Retain the diagnostic even when caller propagation is disabled.
     inbox.set none
-    for (tag,act) in routes env d inbox do
-      if r.trials.size ≥ limit.attempts then break
-      if best.isSome && ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
+    for (tag,act) in routes env d inbox limit do
+      if r.trials.size ≥ limit.attempts then
+        r := {r with truncated := true}
+        break
+      if !limit.explore && best.isSome &&
+          ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
       let target := (dst ++ `cut).appendAfter (toString r.trials.size)
       let trial ← attempt d target tag act
       let trial ← if tag == "_abduced" then do
@@ -349,10 +375,13 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
         else pure trial
       r := {r with trials := r.trials.push trial}
       if let some cost := trial.score then
-        if best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
+        if !preferred && best.all (fun (prev,_) => cost < prev) then best := some (cost,target)
+        if limit.prefer == some tag then
+          preferred := true
+          best := some (cost,target)
         -- A complete finite observation has no producer left. Avoid
         -- rebuilding the same table through another law pack.
-        if tag.startsWith "factor" then break
+        if !limit.explore && (preferred || tag.startsWith "factor") then break
     if let some (_,target) := best then
       r := {r with cuts := r.cuts.push (n,target,target.appendAfter "_link")}
     else
@@ -362,7 +391,7 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
         if let some o ← inbox.get then seeds := seeds.push o
         for dep in deps do
           parents := parents.insert dep (((parents.find? dep).getD #[]).push n)
-  r := {r with truncated := cursor < todo.size}
+  r := {r with truncated := r.truncated || cursor < todo.size}
   r ← propagate env dst limit parents seeds r
   r ← loops dst limit pending r
   if r.loop.isNone then
@@ -423,14 +452,45 @@ private def modules (env : Environment) (app selected : Name) : CoreM (Array Str
     if wanted.contains name then files := files.push (← findOLean name).toString
   return files
 
+/-- Vary one selected cut at a time, preserving its siblings. Reuse local
+    proofs from this traversal but require a new whole-entry theorem. -/
+private def variants (app : Name) (r : Result) (budget : Nat) : MetaM (Array Json) := do
+  if budget == 0 || r.link.isNone then return #[]
+  let mut out := #[]
+  let baseline := if r.beforeLoop.isEmpty then r.cuts else r.beforeLoop
+  for t in r.trials do
+    if out.size ≥ budget then break
+    let some alt := t.candidate | continue
+    let some i := baseline.findIdx? (·.1 == t.source) | continue
+    if r.cuts.any (·.2.1 == alt) then continue
+    let cuts := baseline.set! i (t.source,alt,alt.appendAfter "_link")
+    let dst := r.selected.appendAfter s!"_alt{out.size}"
+    let fields := [("source",toJson t.source),("strategy",toJson t.strategy),("score",toJson t.score)]
+    let saved ← saveState
+    try
+      ObservationRelink.relink r.entry dst cuts
+      let files ← modules (← getEnv) app dst
+      out := out.push (Json.mkObj <| fields ++ [("entry",toJson dst),("inputs",toJson files),
+        ("link",toJson (dst.appendAfter "_link"))])
+    catch ex =>
+      saved.restore
+      if let .internal .. := ex then throw ex
+      if ex.isRuntime then throw ex
+      out := out.push (Json.mkObj <| fields ++
+        [("refused",toJson ((← ex.toMessageData.toString).take 240).toString)])
+  return out
+
 /-- Used by tools/sinter_optimize.py. The manifest is emitted only
     after the proposed link passes the kernel. -/
-def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {}) : MetaM Unit := do
+def build (app root dst : Name) (report : System.FilePath) (limit : Limits := {})
+    (alternatives : Nat := 0) : MetaM Unit := do
   let env ← getEnv
   unless (env.getModuleIdx? app).isSome do throwError "missing application module {app}"
   unless env.contains root do throwError "unknown entry {root}"
   let r ← optimize root dst limit
+  let choices ← variants app r (min alternatives 8)
   let data := Json.mkObj [
+    ("alternatives",toJson choices),
     ("plan",toJson r), ("inputs",toJson (← modules (← getEnv) app r.selected)),
     ("originalInputs",toJson (← modules env app root))]
   IO.FS.writeFile report data.compress

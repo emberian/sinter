@@ -15,6 +15,20 @@ Discover operations and inspect the checked rule library with
 A rules page lists offers then supplies, separately sorted by theorem name.
 The rule command includes the full type of a registered theorem.
 
+Run the checked optimizer in a disposable copy of the snapshot with
+{"op":"plan","name":"Demo.bill","attempts":12,"explore":true,"detail":true}
+{"op":"plan","name":"Demo.bill","skip":["_wake"],"prefer":"_recurrence"}
+Use 0 to 96 attempts (default 12). Up to eight exact strategy tags can
+be skipped. Skipping wins over preference. An unavailable preference
+falls back to normal selection. Explore compares additional strategies.
+A plan cannot publish changes or emit native code and always bypasses
+the response cache. Winners are retained cuts. Alternatives are ranked
+by static score. Missing premises refer to individual trials, even if
+a caller later discharged them. Diagnostics are sampled. Use detail for
+more rows and the provisional entry link. For a fresh CLI comparison,
+pass replayFlags as individual arguments to tools/sinter_optimize.py
+with the same application and law modules plus the desired output flags.
+
 Compare up to 32 inspections with
 {"op":"batch","items":[{"name":"Demo.bill"},{"name":"Demo.bill","budget":1}]}
 The result contains ordered items and changedFields relative to the first

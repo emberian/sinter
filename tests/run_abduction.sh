@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Linux x86-64, after building sinterc. Stage each module in its own process.
+# Linux x86-64. Build sinterc, Sinter.Core.ObservationDifference and Sinter.Elab.ObservationSession first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -sm)" == "Linux x86_64" ]] || exit 2
 compiler=${SINTERC:-.lake/build/bin/sinterc}
 out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
-export LEAN_NUM_THREADS=2 LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean}"
-mkdir -p "$out"/{Sinter/Core,Sinter/Elab,tests/observations}
-for unit in Sinter/Elab/Observation{Synthesis,Library,Discharge,Abduction,Session} \
-    Sinter/Core/ObservationDifference tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
+lib=${SINTER_LIB_DIR:-$PWD/.lake/build/lib/lean}
+export LEAN_NUM_THREADS=2 LEAN_PATH="$out:$lib${LEAN_PATH:+:$LEAN_PATH}"
+mkdir -p "$out"/tests/observations
+for unit in tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
     tests/Observation{Discharge,Tabling,Abduction}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 lean --run tests/real_apps_bench/Imports.lean >"$out/init"
-args=(--lib-list "$out/init" "$out/Sinter/Core/ObservationDifference.olean"
+args=(--lib-list "$out/init" "$lib/Sinter/Core/ObservationDifference.olean"
       "$out"/tests/observations/{Difference,Derived,Consumer}.olean
       --entry resumeEntry --no-catalog --jobs 2 --exe --verify)
 "$compiler" compile-olean "${args[@]}" -o "$out/fast" >"$out/fast.log"
