@@ -62,3 +62,26 @@ private def code := NatPrefix.prepare {} 1 (List.replicate 1024 7)
   reifyNbe (p.supply 16 (quoteList [0])).val == nat 2
 
 end Sinter.Jit.OpenQueryTest
+
+namespace Sinter.Jit.OpenQueryTest
+open Frontend Term OpenNbe NatPrefix
+
+-- A prefix exactly at the threshold still needs the suffix. An empty
+-- prefix must not imply all of an unknown suffix either.
+#guard (schedule {} 3 [] 8).keys == [8] &&
+  (schedule {} 3 [7,3] 8).keys == [8] && (schedule {} 3 [7,2] 8).keys == []
+
+-- A user-defined binary source needs only its second argument.
+private def binary (x : KExpr × KExpr) := andThen x.2 (andThen (bool false) x.1)
+private def family : Family {} (KExpr × KExpr) binary :=
+  ⟨fun x => andThen x.2 (bool false),fun _ => .binary .refl .andFalse⟩
+private def rightOnly : Family.Support family where
+  keys := [3]
+  project x := [x.2]
+  read xs := andThen (xs.headD default) (bool false)
+  enough _ := rfl
+
+example (x y v : KExpr) : family.residual (x,v) = family.residual (y,v) :=
+  rightOnly.agree rfl
+
+end Sinter.Jit.OpenQueryTest

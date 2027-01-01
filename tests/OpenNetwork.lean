@@ -124,3 +124,88 @@ end Sinter.Jit.NetworkTest
 
 #guard Sinter.Jit.NetworkTest.answer 10 == 1 && Sinter.Jit.NetworkTest.answer 11 == 2 &&
   Sinter.Jit.NetworkTest.answer 12 == 0 && Sinter.Jit.NetworkTest.answer 13 == 0
+
+namespace Sinter.Jit.NetworkTest
+open Frontend Term OpenNbe NatPrefix
+
+private def reject := schedule {} 1 [5,0,7] 9
+private def pass := schedule {} 1 [5,7] 9
+
+-- The original unprojected job asks for the suffix even when the
+-- known prefix already determines the result. A checked cut does not.
+private def residuals : Option (Network {}) := do
+  let s ← Network.submit? {} (reject.job (bool false))
+  guard (s.submit? (pass.job (bool true))).isNone
+  let t ← s.declare? 9
+  let t ← t.submit? (pass.job (bool true))
+  let t ← t.submit? (pass.job (bool false))
+  let t ← t.submit? (Job.one (prepare {} 1 [5,0,7]) 9 (bool false))
+  return t.run 32
+
+#guard residuals.any fun s =>
+  s.turns == 1 && s.ready.isEmpty && s.watchers 9 == [1,2,3] &&
+  (s.store.value? 9).isNone && (s.supported? 0 reject (bool false)).isSome &&
+  (s.supported? 0 reject (bool true)).isNone && (s.supported? 0 pass (bool false)).isNone &&
+  s.status? 1 == some .waiting && s.status? 2 == some .waiting &&
+  s.status? 3 == some .waiting
+
+private def early := (residuals.get (by decide +kernel)).supported? 0 reject (bool false)
+theorem everySuffix (tail : KExpr) :
+    CicDefEq {} (source [5,0,7] 1 (.head (.blocked tail))) (bool false) :=
+  (early.get (by decide +kernel)).uniform rfl (fun _ => rfl) tail
+
+-- Siblings solve opposite live clients. Neither reruns the early result.
+private def splitCheck (xs : List Nat) (win lose : Nat) (answer : Bool) : Bool :=
+  (residuals.bind (·.set? 9 (quoteList xs))).any fun t =>
+    let u := t.run 32
+    u.turns == 4 && (u.watchers 9).isEmpty &&
+    (u.supported? 0 reject (bool false)).isSome &&
+    (u.supported? win pass (bool answer)).isSome && (u.certificate? lose).isNone &&
+    (u.certificate? 3).isSome
+
+#guard splitCheck [4] 1 2 true
+#guard splitCheck [0] 2 1 false
+
+-- A live input at a different key, or a different residual with the
+-- same keys and answer, cannot be substituted for the registered job.
+#guard (residuals.bind (·.set? 9 (quoteList [4]))).any fun s =>
+  let t := s.run 32
+  (t.supported? 1 (schedule {} 1 [5] 8) (bool true)).isNone &&
+  (t.supported? 1 (schedule {} 2 [5] 9) (bool true)).isNone
+
+-- Extension retains exactly the same support through the outer frames.
+private def extra := reject.extend
+  [.cases .casesBool (.succ .zero) motive (nat 2) (nat 8),.left .add (nat 3)]
+#guard (Network.submit? {} (extra.job (nat 5))).any fun s =>
+  let t := s.run 1
+  (t.supported? 0 extra (nat 5)).isSome && (t.store.allowed? 9).isNone
+
+end Sinter.Jit.NetworkTest
+
+namespace Sinter.Jit.NetworkTest
+open Frontend Term OpenNbe NatPrefix
+
+-- One early answer per pair. Only the live member subscribes, and
+-- assignments on sibling snapshots cannot contaminate another run.
+private def fanout (n : Nat) : Option Nat := do
+  let mut s ← Network.declare? {} 9
+  let stop := schedule {} 1 [5,0,7] 9
+  let live := schedule {} 1 [5,7] 9
+  for _ in [:n] do
+    s ← s.submit? (stop.job (bool false))
+    s ← s.submit? (live.job (bool true))
+  let cut := s.run (2*n)
+  guard (cut.turns == n && (cut.watchers 9).length == n && cut.ready.isEmpty)
+  let l := (← cut.set? 9 (quoteList [1])).run (2*n)
+  let r := (← cut.set? 9 (quoteList [0])).run (2*n)
+  guard (l.turns == 2*n && r.turns == 2*n && (cut.store.value? 9).isNone)
+  for i in [:n] do
+    guard ((cut.supported? (2*i) stop (bool false)).isSome)
+    guard ((cut.supported? (2*i+1) live (bool true)).isNone)
+    guard ((l.supported? (2*i+1) live (bool true)).isSome)
+    guard ((r.supported? (2*i+1) live (bool true)).isNone)
+  return cut.turns
+
+def supportBench (n : Nat) := (fanout n).getD (n+1)
+#guard supportBench 8 == 8
+end Sinter.Jit.NetworkTest

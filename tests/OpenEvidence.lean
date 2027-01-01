@@ -135,3 +135,24 @@ theorem replay : CicDefEq {} chained.need chained.expected :=
 
 #print axioms replay
 end Sinter.Jit.OpenEvidenceTest
+
+namespace Sinter.Jit.OpenEvidenceTest
+open Frontend Term OpenNbe Evidence
+
+-- The projected job is still subject to independent evidence checks.
+-- No question about its unobserved input is allocated.
+private def staticAll := NatPrefix.schedule {} 1 [5,0] 17
+private def board : Option (Network {}) := do
+  let s ← Network.submit? {} (staticAll.job (bool false))
+  return s.run 1
+
+#guard board.any fun s =>
+  (s.store.allowed? 17).isNone &&
+  (({} : Table s).subscribe? 0).any fun t =>
+    t.questions == 1 && t.answered == 1 &&
+    (t.certificate? 0).any fun c =>
+      (c.lift? staticAll (bool false)).isSome &&
+      (c.lift? staticAll (bool true)).isNone &&
+      (c.lift? (NatPrefix.schedule {} 1 [5] 17) (bool false)).isNone
+
+end Sinter.Jit.OpenEvidenceTest

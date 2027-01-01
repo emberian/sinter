@@ -29,6 +29,16 @@ def Job.one {src : KExpr → KExpr} (p : Family env KExpr src) (id : Nat)
   program := ⟨fun xs => p.residual (xs.headD default),fun xs => p.correct (xs.headD default)⟩
   target
 
+/-- Submit the smaller residual as an ordinary conversion job. Its
+    pointwise answer is lifted by Network.Certificate.lift? below.
+    An empty support needs no declaration or fabricated slot value. -/
+def Family.Support.job {I : Type} {src : I → KExpr} {p : Family env I src}
+    (a : Family.Support p) (target : KExpr) : Job env where
+  inputs := a.keys
+  source := a.read
+  program := ⟨a.read, fun _ => .refl⟩
+  target
+
 def Job.arguments (j : Job env) (s : Holes.Store) : Option (List KExpr) :=
   j.inputs.mapM s.value?
 
@@ -229,6 +239,61 @@ def certificate? (s : Network env) (id : Nat) : Option (Certificate s id) :=
       if ok : p.report.status = .solved then
         return ⟨slot,h,p.values,valid,p.sound ok⟩
     none
+
+section
+variable {I : Type} {src : I → KExpr} {p : Family env I src}
+    {s : Network env} {id : Nat}
+
+/-- A checked residual certificate plus its applicability conditions.
+    Every completion agreeing on the observed slots has the same answer.
+    The original network certificate still checks the full declared
+    arguments of the submitted job in this exact snapshot. -/
+structure Supported (a : Family.Support p) (s : Network env) (id : Nat)
+    (target : KExpr) where
+  base : Certificate s id
+  keys : base.slot.job.inputs = a.keys
+  question : base.slot.job.source base.values = a.read base.values
+  answer : base.slot.job.target = target
+
+theorem Supported.current {a : Family.Support p} {target : KExpr}
+    (c : Supported a s id target) : a.keys.mapM s.store.value? = some c.base.values := by
+  rw [← c.keys]
+  exact c.base.current
+
+theorem Supported.sound {a : Family.Support p} {target : KExpr}
+    (c : Supported a s id target) (i : I) (matchInputs : a.project i = c.base.values) :
+    CicDefEq env (src i) target := by
+  apply CicDefEq.trans (p.correct i)
+  rw [a.enough, matchInputs]
+  have proof := c.base.proof
+  rw [c.question, c.answer] at proof
+  exact proof
+
+/-- A nullary residual can certify all completions at once. In
+    particular this does not choose an arbitrary value for a live slot. -/
+theorem Supported.uniform {a : Family.Support p} {target : KExpr}
+    (c : Supported a s id target) (keys : a.keys = [])
+    (independent : ∀ i, a.project i = []) (i : I) : CicDefEq env (src i) target := by
+  have eq := c.current
+  rw [keys] at eq
+  have nil : [] = c.base.values := Option.some.inj eq
+  exact c.sound i ((independent i).trans nil)
+
+/-- Works for a locally evaluated or independently shared certificate.
+    A coincident ordinal, equal arity, or another target cannot suffice. -/
+def Certificate.lift? (c : Certificate s id) (a : Family.Support p) (target : KExpr) :
+    Option (Supported a s id target) := do
+  if k : c.slot.job.inputs = a.keys then
+    if t : c.slot.job.target = target then
+      if q : c.slot.job.source c.values = a.read c.values then return ⟨c,k,q,t⟩
+  none
+
+def supported? (s : Network env) (id : Nat) (a : Family.Support p) (target : KExpr) :
+    Option (Supported a s id target) := do
+  let c ← s.certificate? id
+  c.lift? a target
+
+end
 
 end Network
 end Sinter.Jit.OpenNbe

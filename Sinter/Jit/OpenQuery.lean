@@ -68,6 +68,48 @@ def Family.extend (p : Family env I src) (outer : Frames) :
 def Family.supply (p : Family env I src) (fuel : Nat) (i : I) : Result env (src i) :=
   .via (p.correct i) (eval env fuel (p.residual i))
 
+/-- A checked dependency cut. Only the ordered keys and the residual
+    reader are needed by the scheduler. The caller may retain an input
+    of an arbitrary type, provided its projection matches the actual
+    values of those keys. No independence is inferred by sampling. -/
+structure Family.Support (p : Family env I src) where
+  keys : List Nat
+  project : I → List KExpr
+  read : List KExpr → KExpr
+  enough : ∀ i, p.residual i = read (project i)
+
+namespace Family.Support
+variable {p : Family env I src}
+
+theorem agree (a : Support p) {i j : I} (same : a.project i = a.project j) :
+    p.residual i = p.residual j := by
+  rw [a.enough i, a.enough j, same]
+
+/-- Additional outer frames are fixed independently of the input. -/
+def extend (a : Support p) (outer : Frames) : Support (p.extend outer) where
+  keys := a.keys
+  project := a.project
+  read vs := plug outer (a.read vs)
+  enough i := congrArg (plug outer) (a.enough i)
+
+end Family.Support
+
+/-- Ordinary unary clients keep the original slot. -/
+def Family.live {f : KExpr → KExpr} (p : Family env KExpr f) (id : Nat) :
+    Family.Support p where
+  keys := [id]
+  project x := [x]
+  read xs := p.residual (xs.headD default)
+  enough _ := rfl
+
+/-- Discard all dependencies only with a proof for every possible input. -/
+def Family.constant (p : Family env I src) (v : KExpr)
+    (h : ∀ i, p.residual i = v) : Family.Support p where
+  keys := []
+  project _ := []
+  read _ := v
+  enough := h
+
 namespace NatPrefix
 
 private theorem staged (lo : Nat) (xs : List Nat) (tail : Neutral) :
@@ -92,6 +134,25 @@ def prepare (env : KEnv) (lo : Nat) (xs : List Nat) :
       have ok := run_sound env lo (.head (.blocked e)) xs
       rw [staged,ite_eq_right h] at ok
       exact ok⟩
+
+/-- Compute the dependency at the same static prefix test as prepare.
+    A rejecting prefix determines the answer for every future suffix.
+    A passing prefix retains exactly the suffix key. -/
+def schedule (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat) :
+    Family.Support (prepare env lo xs) :=
+  if h : xs.all (Nat.ble lo) then
+    { keys := [suffix]
+      project := fun e => [e]
+      read := fun vs => all .zero ty (vs.headD default) (predicate lo)
+      enough := fun _ => by rw [prepare, dite_eq_left h]; rfl }
+  else
+    (prepare env lo xs).constant (bool false) (fun _ => by rw [prepare, dite_eq_right h])
+
+theorem schedule_keys (env : KEnv) (lo : Nat) (xs : List Nat) (suffix : Nat) :
+    (schedule env lo xs suffix).keys =
+      if xs.all (Nat.ble lo) then [suffix] else [] := by
+  unfold schedule
+  split <;> rfl
 
 end NatPrefix
 end Sinter.Jit.OpenNbe
