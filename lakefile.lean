@@ -67,6 +67,10 @@ target sinter_worker.o pkg : FilePath := do
   let inc := (← getLeanSysroot) / "include"
   buildO (pkg.buildDir / "c" / "sinter_worker.o") src #["-I", inc.toString] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
 
+target sinter_live.o pkg : FilePath := do
+  let src ← inputTextFile (pkg.dir / "host" / "sinter_live.c")
+  buildO (pkg.buildDir / "c" / "sinter_live.o") src #[] #["-O2", "-fPIC", "-Wall", "-Wextra"] "cc" getLeanTrace
+
 /-- The ABI helper travels with the compiler. Only generated plugins link it. -/
 target sinter_lean_abi.o pkg : FilePath := do
   let src ← inputTextFile (pkg.dir / "host" / "sinter_lean_abi.c")
@@ -77,7 +81,7 @@ target sinter_lean_abi.o pkg : FilePath := do
 lean_exe «sinterc» where
   needs := if System.Platform.isLinux then #[sinter_lean_abi.o] else #[]
   root := `Sinter.Cli
-  moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o] else #[]
+  moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o, sinter_live.o] else #[]
   moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
 
 /-- Keep the Lean IR reader and its compiler dependencies out of sinterc. -/
@@ -252,7 +256,7 @@ lean_exe «trjitt-emit-direct-rdna2» where
 lean_exe «trjitt-slot-spec» where
   root := `Trjitt.SlotSpecMain
 
-/-- Writes and checks the C headers of the kernels (`scripts/kernel_c.py`). -/
+/-- Writes and checks the C headers of the kernels. -/
 lean_exe «trjitt-kernel-c» where
   root := `Trjitt.KernelCMain
 

@@ -8,7 +8,8 @@ cli=${SINTERC:-.lake/build/bin/sinterc}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export LEAN_NUM_THREADS=2
-export LEAN_PATH="$out:$PWD/.lake/build/lib/lean${LEAN_PATH:+:$LEAN_PATH}"
+lib=${SINTER_LIB_DIR:-$PWD/.lake/build/lib/lean}
+export LEAN_PATH="$out:$lib${LEAN_PATH:+:$LEAN_PATH}"
 mkdir -p "$out/tests/observations"
 src=tests/observations/SpineClients
 plans=tests/observations/SpineAuto
@@ -23,16 +24,4 @@ for entry in {tally,first,nested,codes}{,Fast}; do
     -o "$out/$entry" | tee "$out/$entry.log"
   grep -q 'containsPartialDefs=false' "$out/$entry.log"
 done
-python3 - "$out" <<'PY'
-import pathlib, subprocess, sys
-root = pathlib.Path(sys.argv[1])
-for n in (0, 1, 2, 3, 4, 9, 10, 12, 23, 32, 64, 113, 176, 177, 178, 179, 1001, 2749, 17455, 500000):
-    cases = dict(codes=n, first=177 if n>177 else 5,
-                 nested=(n//5)*10+(n%5)*(n%5-1)//2, tally=(n+2)//3)
-    for name, want in cases.items():
-        for cmd in ([root/'stock',name], [root/name], [root/(name+'Fast')]):
-            got = subprocess.check_output([*cmd,str(n)],timeout=20)
-            if got != f'{want}\n'.encode():
-                raise SystemExit(f'{cmd} at {n} produced {got!r}, expected {want}')
-print('PASS list spine discovery, strict images and stock Lean on four clients')
-PY
+lean -DwarningAsError=true --run tests/ObservationKernelsGate.lean spines "$out"

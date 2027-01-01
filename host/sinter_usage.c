@@ -13,10 +13,12 @@ static const char usage[] = {
 };
 
 extern int sinter_worker(int, char **);
+extern int sinter_live_worker(void);
 extern int sinter_run_leaf(const char *hex);
 extern int __real_main(int argc, char **argv);
 
 int __wrap_main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--sinter-live-worker")) return sinter_live_worker();
     // Resolve relative to the actual binary even when Lake uses a symlink.
     // Replace the process before starting a second Lean task manager.
     if (argc > 1 && !strcmp(argv[1], "compile-ir")) {

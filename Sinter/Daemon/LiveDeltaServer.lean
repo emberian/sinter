@@ -408,21 +408,38 @@ private structure Worker where
 
 private abbrev Invoke := Nat × List Nat
 
+/-- Send the fixed boundaries once. Subsequent frames identify a row
+    by ordinal, and the child checks each write against that row's span. -/
+private def sendLayout (w : Worker) (l : Layout) : IO Unit := do
+  let mut b := (CodeBuf.empty 256).pushU32LE l.offsets.size.toUInt32
+  for pc in l.offsets do b := b.pushU32LE pc.toUInt32
+  w.input.write (b.pushU32LE l.limit.toUInt32).bytes
+  w.input.flush
+
+private def readResult (line : String) : IO String := do
+  let s := line.trimAscii.toString
+  if s.isEmpty then throw (IO.userError "native worker terminated")
+  unless s.startsWith "B " do return s
+  let mut n := 0
+  for word in (s.drop 2).toString.splitOn " " do
+    let limb ← requireSome word.toNat? "invalid native Nat limb"
+    if limb ≥ 2^64 then throw (IO.userError "native Nat limb overflow")
+    n := n * 2^64 + limb
+  return toString n
+
 private def publish (w : Worker) (p : Project) (updates : List Update)
     (invoke : Option Invoke := none) (check := false) : IO String := do
   let mut buf := ((CodeBuf.empty 256).pushU32LE (if check then 2 else 1)).pushU32LE updates.length.toUInt32
-  let (pc,args) := invoke.getD (0xffffffff,[])
-  buf := buf.pushU32LE pc.toUInt32
+  let (id,args) := invoke.getD (0xffffffff,[])
+  buf := buf.pushU32LE id.toUInt32
   for i in [:5] do buf := buf.pushU64LE (2 * (args[i]?.getD 0).toUInt64 + 1)
   for (i,text) in updates do
     let row ← requireSome text s!"native compilation failed for {p.layout.abi.funcs[i]!.name}"
     let bytes := row.bytes
-    buf := ((buf.pushU32LE p.layout.offsets[i]!.toUInt32).pushU32LE bytes.size.toUInt32).put bytes
+    buf := ((buf.pushU32LE i.toUInt32).pushU32LE bytes.size.toUInt32).put bytes
   w.input.write buf.bytes
   w.input.flush
-  let response ← w.output.getLine
-  if response.isEmpty then throw (IO.userError "native worker terminated")
-  return response.trimAscii.toString
+  readResult (← w.output.getLine)
 
 private def fullImage (p : Project) (s : State) : List Update := Id.run do
   let mut out := #[]
@@ -441,7 +458,7 @@ private def parseRun (p : Project) (words : List String) : IO (Option Invoke) :=
     throw (IO.userError "unsupported RUN ABI")
   let xs ← requireSome (args.mapM String.toNat?) "invalid argument"
   unless xs.length == arity && xs.all (· < 2^63) do throw (IO.userError "invalid Nat arguments")
-  return some (p.layout.offsets[p.runtime+i]!,xs)
+  return some (p.runtime+i,xs)
 
 /-- The update log and the resulting graph satisfy the same equation
     as an uncached edit, including the relocated bytes. -/
@@ -493,6 +510,7 @@ private def handle (w : Worker) (p : Project) (s : State) (words : List String) 
     return (next,s!"dirty={ws.length} result={result}")
 
 private def serve (w : Worker) (p : Project) (initial : State) : IO Unit := do
+  sendLayout w p.layout
   let _ ← publish w p (fullImage p initial)
   let input ← IO.getStdin
   let output ← IO.getStdout
@@ -526,7 +544,7 @@ def run (args : List String) : IO UInt32 := do
     let (ps,ns) ← arguments (args.filter (· != "--no-csimp")) [] []
     let (p,s) ← load ps ns (args.contains "--no-csimp")
     let child ← IO.Process.spawn {
-      cmd := "python3", args := #["-I","-u","-c",include_str "native_worker.py",toString p.layout.limit]
+      cmd := (← IO.appPath).toString, args := #["--sinter-live-worker"]
       stdin := .piped, stdout := .piped }
     let (input,child) ← child.takeStdin
     serve ⟨input,child.stdout⟩ p s

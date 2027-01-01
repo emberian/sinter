@@ -18,18 +18,4 @@ for entry in launch quick bySeven high wide; do
     -o "$out/$entry" | tee "$out/$entry.log"
   grep -q 'containsPartialDefs=false' "$out/$entry.log"
 done
-python3 - "$out" <<'PY'
-import subprocess, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-for n in (0,1,2,3,12,31,63,64,65,126,127,128,129,1999,2003,5000,31991,100000):
-    a,b = (n*71+1999)%2003, 2**80+19
-    for i in reversed(range(n)):
-        a = (a + (4 if (a+i*2)%3 == 0 else 1) + 2) % 2003
-        b = (b + (4 if b%3 == 0 else 1)) % 2003
-    for cmd, expected in (("launch",a),("quick",a),("bySeven",a),("high",b),("wide",b)):
-        result = int(subprocess.check_output([root/cmd,str(n)],timeout=15))
-        if result != expected:
-            raise SystemExit(f"{cmd} n={n} got {result}, expected {expected}")
-print("PASS block decisions, strict images, wraparound and large seeds")
-PY
+lean -DwarningAsError=true --run tests/ObservationKernelsGate.lean blocks "$out"

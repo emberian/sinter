@@ -25,7 +25,7 @@ later, a C toolchain and GNU binutils. Run from the Sinter checkout. Use
 trusted sources and modules. The harness invokes Lean and runs compiled code.
 
 ```sh
-lake build sinterc Sinter.Elab.ObservationAuto Sinter.Core.ObservationParser
+lake build sinterc Sinter.Elab.ObservationDriver Sinter.Core.ObservationParser
 lake env python3 tests/wide/run.py --pack mixed --output .lake/wide-mixed
 ```
 
@@ -99,8 +99,13 @@ in `results.csv` are empty for clients without a matching project.
 
 ## Interpret the reports
 
-* `stock` is the same source built with `leanc -O3 -DNDEBUG`. `ordinary`
-  uses the Sinter entry driver with zero source search attempts. `auto`
+* `stock` runs Lean's compiler through C emission with `lean -c`, then
+  builds the generated C with `leanc -O3 -DNDEBUG`. On the Linux x86-64
+  Lean 4.37.1 benchmark toolchain this invokes Clang/LLVM 23.1.3 and
+  LLD. Check `leanc -### -O3 -DNDEBUG Work.c -o stock` in a staged case
+  if using another toolchain or a `LEAN_CC` override. The comparison
+  includes Lean's own optimization passes and runtime.
+* `ordinary` uses the Sinter entry driver with zero source search attempts. `auto`
   enables automatic search. Both use `--allow-partial --verify`. The
   ordinary compiler still applies its own native optimizations.
 * A fresh process checks zero, one, the smoke input, one third of the

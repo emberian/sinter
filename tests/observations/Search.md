@@ -274,8 +274,7 @@ The [meter](../../Sinter/Elab/ObservationMeter.lean) uses a small
 [Selection](../../Sinter/Elab/ObservationTuning.lean) compares the middle
 two samples as integers. `choose_spec` proves the result minimizes this
 quantity among eligible rows. This theorem assumes the supplied rows.
-It says nothing about measurement accuracy or future inputs. The two
-older Python entry points forward to the Lean commands for compatibility.
+It says nothing about measurement accuracy or future inputs.
 
 ### Nested observations in ordinary compilation
 

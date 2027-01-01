@@ -1,6 +1,8 @@
 # Editing a resident native graph
 
-Use a Linux x86-64 build of `sinterc` with Python 3 installed. Pass the
+Use a Linux x86-64 build of `sinterc`. It starts a separate copy of
+itself to run the compiled code. The child receives fixed slot boundaries
+at startup and checks each update against its assigned slot. Pass the
 project's import closure in dependency order, with the application last.
 For example, for a file declaring `def bump (x : Nat) := Nat.add x 1` run
 
