@@ -86,21 +86,43 @@ private theorem altered_wf (tail : List SinterFunc) :
   rw [check,altered,Array.toList_set!]
   exact replace _ _ (by witness_refl) _ _ (runtimeFuncs_wf tail)
 
+-- The mutant differs in a single procedure. Its well-formedness check
+-- already certifies successful decoding, so interpreter replay can use
+-- that proof for the whole program instead of decoding the runtime again.
+private theorem ready_of_wf {m : SinterModule} (ok : checkModuleWf m = true) :
+    ready m.funcs.toList = true := by
+  rw [checkModuleWf_eq_fast, checkModuleWfFast, Bool.and_eq_true,
+      WfFast.checkArray_eq, ← WfFast.check_eq] at ok
+  apply List.all_eq_true.mpr
+  intro f hf
+  have h := List.all_eq_true.mp ok.2 f hf
+  unfold WfFast.check at h
+  cases e : f.decodeAllSlots with
+  | some => rfl
+  | none => simp [e, WfFast.slices, WfFast.checkSlices] at h
+
+private def destructiveModule :=
+  {cowModule with funcs := cowModule.funcs.set! ArrayLayout.prepare.toNat destructive}
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 5000000 in
+private theorem destructive_wf : checkModuleWf destructiveModule = true := by
+  rw [checkModuleWf_eq_fast, checkSuffix_eq altered altered_wf _ (by witness_refl),
+      checkSuffix, Bool.and_eq_true]
+  refine ⟨by decide +kernel, ?_⟩
+  check_next_proc
+  decide +kernel
+
 set_option maxRecDepth 131072 in
 set_option maxHeartbeats 5000000 in
 theorem tooth_array_ssa_refuses_destructive_update :
     let m := { cowModule with funcs := cowModule.funcs.set! ArrayLayout.prepare.toNat destructive }
     checkModuleWf m = true ∧ inspectCow m = false := by
-  dsimp only
-  constructor
-  · rw [checkModuleWf_eq_fast, checkSuffix_eq altered altered_wf _ (by witness_refl),
-        checkSuffix, Bool.and_eq_true]
-    refine ⟨by decide +kernel, ?_⟩
-    check_next_proc
-    decide +kernel
-  · unfold inspectCow
-    rw [eval_ready _ _ (by decide +kernel)]
-    decide +kernel
+  refine ⟨destructive_wf, ?_⟩
+  change inspectCow destructiveModule = false
+  unfold inspectCow
+  rw [eval_ready _ _ (ready_of_wf destructive_wf)]
+  decide +kernel
 
 /-- The alternate dynamic scan is impossible for any nonempty raw
     suffix, even for an object whose tag equals the reserved array tag. -/

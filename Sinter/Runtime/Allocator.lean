@@ -990,13 +990,13 @@ def drainRemoteFunc : SinterFunc :=
     endRet z
 
 open AllocBuildM in
-/-- `proc 6` — `mach_drain_drops(maxSteps) -> stepsDone`:
-    Bounded-budget worklist drain loop! While `steps < maxSteps` and `workHead > 0`:
-    pops `ptr := Arena1[(workHead - 1) * 8]` (`workHead := workHead - 1`), reads
-    `scan := (Arena0[ptr] >>> 48) &&& 255`, loops `i = 0 .. scan - 1` (with `ObservePt`)
-    calling `proc 2` (`mach_drop_lazy`) on each boxed child. Recycle the shell
-    into the active lease or return it to its owner, increment `dropSteps`
-    (`Arena0[40]`) and `steps`, and returns `steps` (`steps ≤ maxSteps`). -/
+/-- Drain at most `maxSteps` nodes from the domain's private worklist.
+    Scan fixed fields or a scanned array's initialized elements in order.
+    Each observed iteration carries a remaining count and the address one
+    word before the next child. Ordinary local releases use the domain
+    row already selected on entry. The general drop handles collection,
+    process finalizers and worklist overflow. Return one unit of work for
+    each recycled shell, independently of its number of children. -/
 def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : SinterFunc :=
   buildProc "mach_drain_drops" 1 do
     let bEntry    ← reserveBlock [.i64]
@@ -1004,10 +1004,17 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     let bPopNode  ← reserveBlock []
     let bUnscanned ← reserveBlock
     let bArray    ← reserveBlock
-    let bInnerHdr ← reserveBlock [.i64,.i64,.i64]
+    let bInnerHdr ← reserveBlock [.i64,.i64]
     let bInnerBdy ← reserveBlock []
     let bPointer  ← reserveBlock []
     let bLog      ← reserveBlock
+    let bProbe    ← reserveBlock
+    let bHeader   ← reserveBlock
+    let bTest     ← reserveBlock
+    let bDec      ← reserveBlock
+    let bLast     ← reserveBlock
+    let bRoom     ← reserveBlock
+    let bPush     ← reserveBlock
     let bDrop     ← reserveBlock
     let bRecycle  ← reserveBlock
     let bLocal    ← reserveBlock
@@ -1040,7 +1047,7 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     let ptr     ← load64 worklistViewId wOff Perceus.ReturnABI.dropBase
     let hdr     ← load64 heapViewId ptr 0
     let fixed ← bound hdr
-    endBrCond fixed bInnerHdr [cZero,fixed,ptr] bUnscanned []
+    endBrCond fixed bInnerHdr [fixed,ptr] bUnscanned []
     enterBlock bUnscanned
     -- A zero fixed count includes arrays. Only the exact dynamic header
     -- may read a size. Scalar shells and byte buffers skip the scan.
@@ -1049,30 +1056,60 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     enterBlock bArray
     let size ← load64 heapViewId ptr Perceus.ArrayLayout.sizeOff
     let base ← aluI .add64 ptr (Perceus.ArrayLayout.dataOff - 8)
-    endBr bInnerHdr [cZero,size,base]
+    endBr bInnerHdr [size,base]
 
     enterBlock bInnerHdr
-    let childIdx := bInnerHdr.params[0]!
-    let scan := bInnerHdr.params[1]!
-    let payload := bInnerHdr.params[2]!
+    let count := bInnerHdr.params[0]!
+    let payload := bInnerHdr.params[1]!
     obs 61
-    let moreChild ← cmp .ult childIdx scan
-    endBrCond moreChild bInnerBdy [] bRecycle []
-
+    endBrCond count bInnerBdy [] bRecycle []
     enterBlock bInnerBdy
-    let slotOff  ← alu .add64 payload (← aluI .shl64 childIdx 3)
-    let childVal ← load64 heapViewId slotOff 8
-    let nextIdx  ← aluI .add64 childIdx 1
+    let childVal ← load64 heapViewId payload 8
+    let remaining ← aluI .sub64 count 1
+    let nextPayload ← aluI .add64 payload 8
     -- Tagged immediates cannot be candidates for either operation.
-    endBrCond (← aluI .and64 childVal 1) bInnerHdr [nextIdx,scan,payload] bPointer []
+    endBrCond (← aluI .and64 childVal 1) bInnerHdr [remaining,nextPayload] bPointer []
     enterBlock bPointer
-    endBrCond (← acquire 0 cZero offGcPhase) bLog [] bDrop []
+    -- The scan already filtered odd values. Reuse its private domain
+    -- row across sibling releases. During collection, log the outgoing
+    -- edge before taking the original release path.
+    endBrCond (← acquire 0 cZero offGcPhase) bLog [] bProbe []
     enterBlock bLog
     let _ ← callI64 procSatbLogIdx [childVal]
     endBr bDrop
+    enterBlock bProbe
+    endBrCond (← cmp .ult childVal (← constI64 heapDataStart))
+      bInnerHdr [remaining,nextPayload] bHeader []
+    enterBlock bHeader
+    let childHdr ← load64 heapViewId childVal
+    endBrCond (← cmp .eq childHdr cZero true)
+      bInnerHdr [remaining,nextPayload] bTest []
+    enterBlock bTest
+    endBrCond (← cmp .eq childHdr (← constI64 1) true) bLast [] bDec []
+    enterBlock bDec
+    store64 heapViewId childVal (← aluI .sub64 childHdr 1)
+    endBr bInnerHdr [remaining,nextPayload]
+    enterBlock bLast
+    -- Process builds finalize handles exactly once on the generic
+    -- path. Full worklists retain the same pre-write overflow trap.
+    let handle ← constI64 (packSplitHdr 1 Perceus.handleObjTag 1 2)
+    endBrCond (← cmp .eq childHdr handle) bDrop [] bRoom []
+    enterBlock bRoom
+    let head ← load64 heapViewId baseRow offWorkHead
+    let cap ← aluI .lshr64 (← viewSize worklistViewId) 3
+    let room ← cmp .ult (← aluI .add64 head (Perceus.ReturnABI.dropBase / 8)) cap
+    endBrCond room bPush [] bDrop []
+    enterBlock bPush
+    store64 heapViewId childVal (← aluI .sub64 childHdr 1)
+    store64 worklistViewId (← aluI .shl64 head 3) childVal Perceus.ReturnABI.dropBase
+    let depth ← aluI .add64 head 1
+    store64 heapViewId baseRow depth offWorkHead
+    if profileHeap then
+      let _ ← callI64 Flight.queueIdx [depth]
+    endBr bInnerHdr [remaining,nextPayload]
     enterBlock bDrop
     let _ ← callI64 procDropLazyIdx [childVal]
-    endBr bInnerHdr [nextIdx,scan,payload]
+    endBr bInnerHdr [remaining,nextPayload]
 
     enterBlock bRecycle
     -- The work stack contains only last references. Check the owner
@@ -2534,6 +2571,9 @@ private def buildArrayPrepare (profileHeap : Bool) : SinterFunc :=
     let loop ← reserveBlock [.i64]
     let copy ← reserveBlock []
     let retain ← reserveBlock []
+    let peek ← reserveBlock
+    let inc ← reserveBlock
+    let slow ← reserveBlock
     let write ← reserveBlock []
     let finish ← reserveBlock []
     let free ← reserveBlock []
@@ -2583,8 +2623,22 @@ private def buildArrayPrepare (profileHeap : Bool) : SinterFunc :=
     let v ← load64 0 (← alu .add64 a off) ArrayLayout.dataOff
     endBrCond (← alu .or64 moveWords (← aluI .and64 v 1)) write [] retain []
     enterBlock retain
+    -- Shared scanned arrays own one incoming edge per element. Odd
+    -- words and raw moves were excluded above. Fast-path the exact
+    -- local interval, keeping zero counts, promotion and overflow on
+    -- the checked retain implementation.
+    endBrCond (← cmp .ult v (← constI64 heapDataStart)) write [] peek []
+    enterBlock peek
+    let child ← load64 0 v
+    let below ← aluI .sub64 child 1
+    let ordinary ← cmp .ult below (← constI64 (stickyRc - 2)) true
+    endBrCond ordinary inc [] slow []
+    enterBlock inc
+    store64 0 v (← aluI .add64 child 1)
+    endBr write
+    enterBlock slow
     let _ ← callI64 procStickyDupIdx [v]
-    endBr write []
+    endBr write
     enterBlock write
     store64 0 (← alu .add64 dst off) v ArrayLayout.dataOff
     endBr loop [← aluI .add64 i 1]

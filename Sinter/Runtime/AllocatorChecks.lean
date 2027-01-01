@@ -237,21 +237,21 @@ set_option maxRecDepth 65536 in
 /-- Only an owned, unmarked slot may return by a single lease store. -/
 theorem packed_lease_return :
     let d := runtimeFuncs[procDrainDropsIdx.toNat]!
-    blockOps d 12 = [.aluImm .lshr64 73 63 3, .alu .add64 74 58 73, .const64 .i64 75 1,
-      .alu .shl64 76 75 68, .sliceLoad .w64 true 77 0 74 17 offOwned,
-      .atomicLoad64 78 79 .acquire 0 74 17 offMarks, .const64 .i64 80 IncineratorGc.allOnes,
-      .alu .xor64 81 78 80, .alu .and64 82 77 81, .alu .and64 83 82 76,
-      .brCond 83 13 20 0 14 20 0 79] ∧
-    blockOps d 13 = [.alu .or64 84 62 76, .sliceStore .w64 85 0 58 84 18 offLease,
-      .br 16 20 0 85] := by decide +kernel
+    blockOps d 19 = [.aluImm .lshr64 98 88 3, .alu .add64 99 83 98, .const64 .i64 100 1,
+      .alu .shl64 101 100 93, .sliceLoad .w64 true 102 0 99 23 offOwned,
+      .atomicLoad64 103 104 .acquire 0 99 23 offMarks, .const64 .i64 105 IncineratorGc.allOnes,
+      .alu .xor64 106 103 105, .alu .and64 107 102 106, .alu .and64 108 107 101,
+      .brCond 108 20 23 0 21 23 0 104] ∧
+    blockOps d 20 = [.alu .or64 109 87 101, .sliceStore .w64 110 0 83 109 24 offLease,
+      .br 23 23 0 110] := by decide +kernel
 
 set_option maxRecDepth 65536 in
 /-- A shared reset drains up to 64 items on a nonempty worklist.
     Both paths reload the header before testing the reference count.
-    In both scans, the low count byte bounds the branch to the only
-    child load. The argument slab passes the loaded word to lazy drop.
-    Only the reserved zero-layout array tag selects the dynamic count.
-    Both back edges preserve the count. Tagged children bypass both calls. -/
+    Reset uses a fixed field count. Drain chooses the fixed count or the
+    initialized length of a scanned array, and advances by one word per
+    iteration. All its continuations carry the same decremented count.
+    Tagged children bypass logging and release in the drain. -/
 theorem packed_scan_loops :
     let r := runtimeFuncs[procResetIdx.toNat]!
     let d := runtimeFuncs[procDrainDropsIdx.toNat]!
@@ -273,22 +273,75 @@ theorem packed_scan_loops :
       .sliceLoad .w64 true 51 0 50 15 8,.call .i64 52 53 procSatbLogIdx 14 1 15,
       .call .i64 54 55 procDropLazyIdx 15 1 53,
       .aluImm .add64 56 12 1,.br 7 16 2 55] ∧
-    (blockOps d 2).drop 3 = [.sliceLoad .w64 true 34 1 33 32 Perceus.ReturnABI.dropBase,
-      .sliceLoad .w64 true 35 0 34 32 0, .aluImm .lshr64 36 35 48,
-      .aluImm .and64 37 36 255, .brCond 37 5 6 3 3 9 0 32] ∧
-    blockOps d 3 = [.aluImm .lshr64 38 35 32, .const64 .i64 39 65533,
-      .cmp .eq false 40 38 39, .brCond 40 4 9 0 10 9 0 5] ∧
-    blockOps d 4 = [.sliceLoad .w64 true 41 0 34 6 8, .aluImm .add64 42 34 16, .br 5 9 3 6] ∧
-    d.getArgs 6 14 = some [23,37,34,23,41,42,47,8,9,46,46,47,8,9] ∧
-    d.getArgs d.blocks[5]!.paramsOff d.blocks[5]!.paramsCnt = some [7,8,9] ∧
-    blockOps d 5 = [.observePt 61 10,.cmp .ult false 43 7 8,.brCond 43 6 12 0 10 12 0 10] ∧
-    blockOps d 6 = [.aluImm .shl64 44 7 3, .alu .add64 45 9 44,
-      .sliceLoad .w64 true 46 0 45 11 8, .aluImm .add64 47 7 1, .aluImm .and64 48 46 1,
-      .brCond 48 5 12 3 7 15 0 11] ∧
-    blockOps d 7 = [.atomicLoad64 49 50 .acquire 0 23 12 offGcPhase,
-      .brCond 49 8 15 0 9 15 0 50] ∧
-    blockOps d 8 = [.call .i64 51 52 procSatbLogIdx 15 1 13, .br 9 16 0 52] ∧
-    blockOps d 9 = [.call .i64 53 54 procDropLazyIdx 16 1 14, .br 5 17 3 54] := by decide +kernel
+    (blockOps d 2).drop 3 = [.sliceLoad .w64 true 40 1 39 38 Perceus.ReturnABI.dropBase,
+      .sliceLoad .w64 true 41 0 40 38 0, .aluImm .lshr64 42 41 48,
+      .aluImm .and64 43 42 255, .brCond 43 5 5 2 3 7 0 38] ∧
+    blockOps d 3 = [.aluImm .lshr64 44 41 32, .const64 .i64 45 65533,
+      .cmp .eq false 46 44 45, .brCond 46 4 7 0 17 7 0 5] ∧
+    blockOps d 4 = [.sliceLoad .w64 true 47 0 40 6 8, .aluImm .add64 48 40 16, .br 5 7 2 6] ∧
+    d.getArgs 5 18 = some [43,40,47,48,50,51,49,50,51,50,51,50,51,50,51,49,50,51] ∧
+    d.getArgs d.blocks[5]!.paramsOff d.blocks[5]!.paramsCnt = some [7,8] ∧
+    blockOps d 5 = [.observePt 61 9,.brCond 7 6 9 0 17 9 0 9] ∧
+    blockOps d 6 = [.sliceLoad .w64 true 49 0 8 10 8, .aluImm .sub64 50 7 1,
+      .aluImm .add64 51 8 8, .aluImm .and64 52 49 1, .brCond 52 5 9 2 7 11 0 10] ∧
+    blockOps d 7 = [.atomicLoad64 53 54 .acquire 0 29 11 offGcPhase,
+      .brCond 53 8 11 0 9 11 0 54] ∧
+    blockOps d 8 = [.call .i64 55 56 procSatbLogIdx 11 1 12, .br 16 12 0 56] ∧
+    blockOps d 16 = [.call .i64 78 79 procDropLazyIdx 20 1 20, .br 5 21 2 79] := by decide +kernel
+
+set_option maxRecDepth 65536 in
+/-- The common child path guards small words and zero low counts.
+    Handle finalization and worklist overflow both reach the original
+    lazy drop before any store to the last child's header. -/
+theorem packed_child_release :
+    let d := runtimeFuncs[procDrainDropsIdx.toNat]!
+    blockOps d 9 = [.const64 .i64 57 heapDataStart,.cmp .ult false 58 49 57,
+      .brCond 58 5 12 2 10 14 0 13] ∧
+    blockOps d 10 = [.sliceLoad .w64 true 59 0 49 14 0,.cmp .eq true 60 59 29,
+      .brCond 60 5 14 2 11 16 0 14] ∧
+    blockOps d 11 = [.const64 .i64 61 1,.cmp .eq true 62 59 61,.brCond 62 13 16 0 12 16 0 15] ∧
+    blockOps d 12 = [.aluImm .sub64 63 59 1,.sliceStore .w64 64 0 49 63 16 0,.br 5 16 2 64] ∧
+    blockOps d 13 = [.const64 .i64 65 (packSplitHdr 1 Perceus.handleObjTag 1 2),
+      .cmp .eq false 66 59 65,.brCond 66 16 18 0 14 18 0 17] ∧
+    blockOps d 14 = [.sliceLoad .w64 true 67 0 32 18 offWorkHead,.viewLen 68 1 18,
+      .aluImm .lshr64 69 68 3,.aluImm .add64 70 67 (Perceus.ReturnABI.dropBase / 8),
+      .cmp .ult false 71 70 69,.brCond 71 15 18 0 16 18 0 18] ∧
+    blockOps d 15 = [.aluImm .sub64 72 59 1,.sliceStore .w64 73 0 49 72 19 0,
+      .aluImm .shl64 74 67 3,.sliceStore .w64 75 1 74 49 73 Perceus.ReturnABI.dropBase,
+      .aluImm .add64 76 67 1,.sliceStore .w64 77 0 32 76 75 offWorkHead,
+      .br 5 18 2 77] := by decide +kernel
+
+set_option maxRecDepth 65536 in
+theorem packed_element_retain :
+    let d := runtimeFuncs[Perceus.ArrayLayout.prepare.toNat]!
+    blockOps d 7 = [.const64 .i64 70 heapDataStart,.cmp .ult false 71 67 70,
+      .brCond 71 11 6 0 8 6 0 10] ∧
+    blockOps d 8 = [.sliceLoad .w64 true 72 0 67 11 0,.aluImm .sub64 73 72 1,
+      .const64 .i64 74 (Perceus.stickyRc - 2),.cmp .ult true 75 73 74,
+      .brCond 75 9 6 0 10 6 0 11] ∧
+    blockOps d 9 = [.aluImm .add64 76 72 1,.sliceStore .w64 77 0 67 76 12 0,.br 11 6 0 77] ∧
+    blockOps d 10 = [.call .i64 78 79 procStickyDupIdx 6 1 13,.br 11 7 0 79] ∧
+    d.getArgs 6 1 = some [67] := by decide +kernel
+
+/-- Exactly the private, non-promoting counts take the inline increment,
+    even when the constructor tag and layout occupy upper bits. -/
+theorem local_element_interval (x : UInt64) :
+    (evalCmp .ult true (x - 1) (Perceus.stickyRc - 2) != 0) = true ↔
+      0 < x.toUInt32 ∧ x.toUInt32 < 63 := by
+  have test : (evalCmp .ult true (x - 1) (Perceus.stickyRc - 2) != 0) = true ↔
+      (x - 1).toUInt32 < 62 := by
+    change ((if decide ((x - 1).toUInt32 < 62) then (1 : UInt64) else 0) != 0) = true ↔ _
+    split <;> simp_all
+  rw [test, UInt64.toUInt32_sub]
+  change x.toUInt32 - 1 < 62 ↔ _
+  generalize x.toUInt32 = c
+  by_cases h : c = 0
+  · subst c; decide
+  have pos : 0 < c.toNat := Nat.pos_of_ne_zero (fun hz => h (UInt32.toNat_inj.mp hz))
+  have one : 1 ≤ c := UInt32.le_iff_toNat_le.mpr pos
+  simp only [UInt32.lt_iff_toNat_lt, UInt32.toNat_sub_of_le _ _ one]
+  change c.toNat - 1 < 62 ↔ 0 < c.toNat ∧ c.toNat < 63
+  omega
 
 /-- #tooth A blocked third allocation can only succeed if a pending last
     drop is available. Neither the two-slot capacity nor the worklist
@@ -550,5 +603,75 @@ theorem tooth_open_word :
     openWordTrial true true true = none ∧ openWordTrial false false true = none ∧
     openWordTrial false true false = none := by
   refine ⟨?_,?_,?_,?_⟩ <;> decide +kernel
+
+
+/-- Trap if the fast case unexpectedly takes the generic path. Conversely
+    a last-reference handle and an active SATB phase must still reach it. -/
+private def stopEdge (id : UInt16) : SinterModule :=
+  let trap := AllocBuildM.buildProc "no_fallback" 1 do
+    let entry ← AllocBuildM.reserveBlock [.i64]
+    AllocBuildM.enterBlock entry
+    AllocBuildM.endTrap 45
+  {allocatorModule with funcs := runtimeFuncs.set! id.toNat trap}
+
+-- A bounded drain releases two references to one child, alongside
+-- both a small unboxed value and a tagged scalar. Fixed and dynamic
+-- scanning must both stop before the next queued node.
+private def childTrial (dynamic : Bool) (child : UInt64) (logging := false) :
+    Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let parent := if dynamic then [packHdr 0 Perceus.arrayObjTag 0,4,4] else [packHdr 0 8 4]
+  let body := parent ++ [3,0,1344,1344]
+  let h := graphFixture 7 (body ++ List.replicate (8-body.length) 0 ++ [child])
+  let h := (h.writeMasked .w64 256 offLease 4).writeMasked .w64 0 offWorkHead 1
+  let h := h.writeMasked .w64 0 offGcPhase (if logging then 1 else 0)
+  let work := (mkFreshHeapArenas 2048 128)[1]!
+  let w := work.writeMasked .w64 0 Perceus.ReturnABI.dropBase 1280
+  let m := stopEdge (if logging then procSatbLogIdx else procDropLazyIdx)
+  let some (.returned steps a _) := evalIndexed 400 m [1] #[h,w] | none
+  return (steps, a[0]!.readMasked .w64 true 1344 0,
+    a[0]!.readMasked .w64 true 0 offWorkHead, a[1]!.readMasked .w64 true 0 Perceus.ReturnABI.dropBase)
+
+-- A shared two-element source. Two ordinary retains must fit even
+-- when they alias. A raw payload must never be interpreted as pointers.
+private def cloneTrial (raw : Bool) (count : UInt32) :
+    Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let tag := if raw then packSplitHdr 2 Perceus.rawArrayObjTag 0 1 else packHdr 2 Perceus.arrayObjTag 0
+  let h := graphFixture 7 ([tag,2,2,1344,1344] ++ List.replicate 3 0 ++ [packHdr count 7 0])
+  let h := (h.writeMasked .w64 256 offLease 4).writeMasked .w64 0 64 256
+  let m := {stopEdge procStickyDupIdx with entryFunc := Perceus.ArrayLayout.prepare}
+  let some (.returned p a _) := evalIndexed 600 m [1280,0] #[h,(mkFreshHeapArenas 2048 128)[1]!] | none
+  return (a[0]!.readMasked .w32 true 1280 0, a[0]!.readMasked .w64 true 1344 0,
+    a[0]!.readMasked .w64 true p 24, a[0]!.readMasked .w64 true p 32)
+
+-- Three last references compete for two slots. The third must still
+-- be live when lazy drop reports overflow. The first two remain queued
+-- in field order.
+private def childOverflow : Bool := Id.run do
+  let leaf := packHdr 1 7 0
+  let cells := [packHdr 0 8 3,1344,1408,1472] ++ List.replicate 4 0 ++
+    [leaf] ++ List.replicate 7 0 ++ [leaf] ++ List.replicate 7 0 ++ [leaf]
+  let h := (graphFixture 31 cells).writeMasked .w64 0 offWorkHead 1
+  let w := (mkFreshHeapArenas 2048 64)[1]!.writeMasked .w64 0 Perceus.ReturnABI.dropBase 1280
+  let some (.trapped 12 a _) := evalIndexed 400 allocatorModule [1] #[h,w] | return false
+  return a[0]!.readMasked .w64 true 0 offWorkHead == 2 &&
+    a[0]!.readMasked .w64 true 1344 0 == packHdr 0 7 0 &&
+    a[0]!.readMasked .w64 true 1408 0 == packHdr 0 7 0 &&
+    a[0]!.readMasked .w64 true 1472 0 == leaf &&
+    a[1]!.readMasked .w64 true 0 Perceus.ReturnABI.dropBase == 1344 &&
+    a[1]!.readMasked .w64 true 0 (Perceus.ReturnABI.dropBase + 8) == 1408
+
+#guard childOverflow
+
+#guard childTrial false (packHdr 2 7 0) == some (1,packHdr 0 7 0,1,1344)
+#guard childTrial true (packHdr 2 7 0) == some (1,packHdr 0 7 0,1,1344)
+#guard childTrial true (packHdr 0 7 0) == some (1,packHdr 0 7 0,0,1280)
+#guard childTrial true (packHdr 3 7 0) == some (1,packHdr 1 7 0,0,1280)
+#guard (childTrial false (packSplitHdr 2 Perceus.handleObjTag 1 2)).isNone
+#guard (childTrial false (packHdr 2 7 0) true).isNone
+#guard cloneTrial false 61 == some (1,packHdr 63 7 0,1344,1344)
+#guard (cloneTrial false 62).isNone
+#guard cloneTrial true 61 == some (1,packHdr 61 7 0,1344,1344)
+#guard (cloneTrial false 0).isNone
+#guard (cloneTrial false 0xffffffff).isNone
 
 end Sinter.Runtime
