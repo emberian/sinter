@@ -4941,10 +4941,13 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
     if code == .maxCall || code == .minCall then
       if let [.const ty _,.const inst _,a,b] := args then
         let takeMax := code == .maxCall
-        if ty == .mkSimple "Int" && inst == .mkStr2 "Int" (if takeMax then "instMax" else "instMin") then
+        let isInt := ty == .mkSimple "Int" && inst == .mkStr2 "Int" (if takeMax then "instMax" else "instMin")
+        let isNat := ty == .mkSimple "Nat" &&
+          inst == (if takeMax then .mkStr2 "Nat" "instMax" else .mkSimple "instMinNat")
+        if isNat || isInt then
           return ← lowerExprCps fuel' locals fvars a fun x =>
             lowerExprCps fuel' locals fvars b fun y =>
-            number .ile [x,y] fun le =>
+            number (if isNat then .le else .ile) [x,y] fun le =>
             joinBranches false k fun next => do
               let left ← next x
               let right ← next y

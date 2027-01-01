@@ -1,6 +1,7 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Core.AlgebraicAnalysis
 import Sinter.Core.NatScalar
+import Sinter.Core.NatRange
 import Sinter.Perceus.TmcAndLayout
 
 /-! Select a representation at a recursive join, after ownership
@@ -766,7 +767,9 @@ def boundedFuse : PrefixLowering := fun e => do
 def lowerForHeap (profileHeap : Bool) (a : CallTable) (c : LowerContext) (d : AnfFunDecl) :
     LoopOrigins × SinterFunc × ClosedTable :=
   lowerOneWithOrigins boundedFuse Tmc.eligible a c
-    (if c.runtimeSize > ByteOp.prepare.toNat then prepare c.self d else d) lowerJoin profileHeap
+    (if c.runtimeSize > ByteOp.prepare.toNat then prepare c.self d else d) (fun j ps b e => do
+      if ← NatRange.lower boundedFuse j ps b e then return true
+      lowerJoin j ps b e) profileHeap
 
 def lowerWithOrigins := lowerForHeap false
 

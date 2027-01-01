@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.RepIso
+import Sinter.Assurance.WorkerResults
 import Sinter.Perceus.CprUnbox
 import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationVirtual
@@ -322,11 +323,11 @@ private def forget (env : Products) (xs : List Nat) : Products :=
 
 /-- Only open a product when the same constructor and width are proved
     available at every producer. Never infer a shape from a projection. -/
-private def expand (tag : UInt16) (index : Nat) (splitSum : Bool) :
-    Nat → Products → AnfExp → StateT (Option Nat) Option AnfExp
+private def expand (compact : Bool) (tag : UInt16) (index : Nat) (splitSum : Bool) :
+    Nat → Products → AnfExp → StateT (Option CprUnbox.Expansion) Option AnfExp
   | 0,_,_ => failure
   | fuel+1,env,e => do
-    let go := expand tag index splitSum fuel
+    let go := expand compact tag index splitSum fuel
     match e with
     | .letVal x (.returnFields t xs) b rep =>
       if t != tag then return e
@@ -335,14 +336,16 @@ private def expand (tag : UInt16) (index : Nat) (splitSum : Bool) :
       if splitSum then
         let [a] := fs | failure
         guard (inner ≤ 1)
-        set (some 1)
         return .letVal x (.returnFields inner (a::xs.tail)) b .tagged63
-      guard (inner == 0)
-      guard (fs.length >= 2 && fs.length ≤ ReturnABI.width)
-      let width := (← get).getD fs.length
-      let some words := (RepIso.ctor 0 width).splice (xs.take index) fs (xs.drop (index+1))
-        | failure
-      set (some width)
+      guard (inner ≤ 1 && !fs.isEmpty && fs.length ≤ ReturnABI.width)
+      guard (compact || (inner == 0 && fs.length ≥ 2))
+      let pattern := CprUnbox.patternFor compact fs
+      let step : CprUnbox.Expansion := ⟨tag,index,inner,pattern⟩
+      if let some old ← get then guard (old == step)
+      let live := CprUnbox.keptFields compact fs
+      let words := xs.take index ++ live ++ xs.drop (index+1)
+      guard (!words.isEmpty)
+      set (some step)
       return .letVal x (.returnFields t words) b rep
     | .letVal x rhs b rep =>
       let next := forget env [x]
@@ -381,12 +384,11 @@ private structure Family where
   steps : List CprUnbox.Expansion := []
   splitSum : Bool := false
 
-private def attempt (family : Family) (tag : UInt16) (index : Nat) : Option Family := do
-  let visit : StateT (Option Nat) Option (List (Nat × AnfFunDecl)) := family.members.mapM fun (i,d) => do
-    let body ← expand tag index false (Inline.depth d.body + 1) [] d.body
+private def attempt (compact : Bool) (family : Family) (tag : UInt16) (index : Nat) : Option Family := do
+  let visit : StateT (Option CprUnbox.Expansion) Option (List (Nat × AnfFunDecl)) := family.members.mapM fun (i,d) => do
+    let body ← expand compact tag index false (Inline.depth d.body + 1) [] d.body
     return (i,{d with body})
-  let (members,some width) ← visit.run none | none
-  let step : CprUnbox.Expansion := ⟨tag,index,width⟩
+  let (members,some step) ← visit.run none | none
   let members ← members.mapM fun (i,d) => do
     let s ← d.signature.returns
     let shape ← widen s step
@@ -402,7 +404,7 @@ private def distribute (family : Family) : Option Family := do
     let [a] := s.arms | none
     guard (!s.tagged && a.tag == 0 && a.raw == 0 &&
       2 ≤ a.size && a.size ≤ ReturnABI.width)
-    let (body,_) ← (expand 0 0 true (Inline.depth d.body+1) [] d.body).run none
+    let (body,_) ← (expand false 0 0 true (Inline.depth d.body+1) [] d.body).run none
     let shape := {s with arms := [a,{a with tag := 1}],tagged := true,words := a.size}
     return (i,{d with body,signature := {d.signature with returns := some shape,result := .tagged63}})
   return {family with members,splitSum := true}
@@ -433,8 +435,8 @@ private def conventions (ds : Array AnfFunDecl) : List (List Nat) := Id.run do
 /-- Open products in either arm of a binary sum, including both ForInStep
     exits. Revisit the same index after a splice, since the first child
     can itself be a product. A failed attempt advances past one leaf.
-    Each success consumes at least one more physical return word. -/
-private def openProducts (start : Family) (tag : UInt16) : Family := Id.run do
+    Compact steps can shrink or preserve width, so bound the walk explicitly. -/
+private def openProducts (compact : Bool) (start : Family) (tag : UInt16) : Family := Id.run do
   let mut family := start
   -- The leading field of an ordinary product is often a reusable
   -- container returned alongside a result. Keep its shell unless a
@@ -446,22 +448,39 @@ private def openProducts (start : Family) (tag : UInt16) : Family := Id.run do
     let room := family.members.any fun (_,d) =>
       d.signature.returns.any fun s => s.arms.any fun a =>
         a.tag == tag && index < a.size - a.raw &&
-          a.size < ReturnABI.width + (if s.tagged then 0 else 1)
+          (compact || a.size < ReturnABI.width + (if s.tagged then 0 else 1))
     unless room do break
-    match attempt family tag index with
+    match attempt compact family tag index with
     | some next => family := next
     | none => index := index + 1
   return family
 
-def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false) :
-    Option AnfModule := do
-  if !m.funcs.any (·.signature.returns.isSome) then return m
+private structure Layout where
+  members : List Nat
+  steps : List CprUnbox.Expansion
+  deriving Repr
+
+private def planResults? (allow : Nat → Bool) (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false) :
+    Option (AnfModule × List Layout) := do
+  if !m.funcs.any (·.signature.returns.isSome) then return (m,[])
+  let mut changes := []
   let ds := m.funcs.toArray
   let mut out := ds
   let mut decoders := Array.replicate ds.size none
   for ids in conventions ds do
     let members := ids.map fun i => (i,ds[i]!)
-    let mut family := openProducts (openProducts {members} 0) 1
+    let ordinary := openProducts false (openProducts false {members} 0) 1
+    let mut family := ordinary
+    if ids.length == 1 && ids.any allow then
+      let mut candidate : Family := {members}
+      for tag in [0,1] do
+        for _ in List.range ReturnABI.width do
+          let next := openProducts true candidate tag
+          if next.steps.length == candidate.steps.length then break
+          candidate := next
+      if candidate.steps.length > ordinary.steps.length then
+        changes := ⟨ids,candidate.steps⟩ :: changes
+        family := candidate
     -- A unary constructor inside an arbitrary product does not imply
     -- a monadic action. Distributing it can destroy a reusable shell.
     if members.any (fun (_,d) => d.signature.returns.any fun s => s.boxedEntry.any isRefWorker) then
@@ -471,7 +490,11 @@ def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false)
         let s ← ds[i]!.signature.returns
         decoders := decoders.set! i (some (CprUnbox.Decoder.mk s family.splitSum family.steps))
         out := out.set! i d
-  CprUnbox.lowerWith? {m with funcs := out.toList} decoders
+  return (← CprUnbox.lowerWith? {m with funcs := out.toList} decoders, changes)
+
+def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false) :
+    Option AnfModule :=
+  (planResults? (fun _ => false) m isRefWorker).map Prod.fst
 
 /-- A call can grow the incoming stack area once at the wrapper. Inside a
     tail cycle, every edge must fit the slots already supplied by the caller.
@@ -571,12 +594,87 @@ private def prepare (m : AnfModule) : AnfModule × (Nat → Bool) :=
   let ref := fun i => start < stop && (isRef i || keys[i]?.any (fun w => isRef w.fn))
   ({b.out with funcs := b.out.funcs.map AnfFunDecl.closeSlots},ref)
 
+/-- Snapshot provenance and destination consistency before alpha renaming. -/
+private def packetSources (ds : Array AnfFunDecl) (dst : Option ResultShape) : Nat → List Nat → List Nat → AnfExp → Bool
+  | 0,_,_,_ => false
+  | n+1,slots,labels,e =>
+    let go := packetSources ds dst n
+    let worker := fun i => ds[i]?.any (·.signature.returns.isSome)
+    let remove := fun (ps : List Nat) => slots.filter fun x => !ps.contains x
+    match e with
+    | .letVal x rhs b rep =>
+      if slots.contains x then false else
+      let rest := slots
+      match rhs with
+      | .mkPap f _ _ => !worker f && go rest labels b
+      | .papData _ targets .. => !targets.any (worker ·.1) && go rest labels b
+      | .dispatch .. | .applyN .. => false
+      | .returnFields .. => dst.isSome && (b matches .ret (.var _))
+      | .directCall f args =>
+        if !ds[f]?.any (fun d => d.params.length == args.length) then false
+        else if worker f then expMentionsVar x b && go (x::rest) labels b
+        else go rest labels b
+      | .readResult y i raw =>
+        x != y && slots.contains y && (rep.wide == raw) && (!raw || i.isSome) && go rest labels b
+      | _ => go rest labels b
+    | .jp j ps a b => !labels.contains j &&
+        go (remove ps) (j::labels) a && go slots (j::labels) b
+    | .ifScalar _ a b => go slots labels a && go slots labels b
+    | .cases _ alts fb =>
+      alts.all (fun (.mk _ _ ps b) => go (remove ps) labels b) && fb.all (go slots labels)
+    | .tailCall f args =>
+      (worker f == dst.isSome) && ds[f]?.any (fun d => d.params.length == args.length)
+    | .ret _ | .jmp .. => true
+    | _ => false
+
+private def validResult (m : AnfModule) (ds : Array AnfFunDecl) (d : AnfFunDecl) : Bool :=
+    packetSources ds d.signature.returns (Inline.depth d.body + 1) [] [] d.body &&
+    Assurance.WorkerResults.check m d && d.signature.returns.all fun s =>
+      s.words ≤ ReturnABI.width && d.signature.result == s.primary && s.arms.all fun a =>
+        a.size ≤ s.words + (if s.tagged then 0 else 1) &&
+        !(a.fields.take (a.size - a.raw)).any SlotRep.wide
+
+private def validResults (m : AnfModule) : Bool :=
+  let ds := m.funcs.toArray
+  ds.size ≤ 65535 && m.funcs.all (validResult m ds)
+
+def validPacket (m : AnfModule) : Bool :=
+  m.funcs[m.entryFunc]?.any (·.signature.returns.isNone) && validResults m && stackFits m
+
+/-- Change one non-forwarding private tagged worker. Every outer ABI is
+    preserved. Decode through the same reconstruction steps before
+    simplifying direct consumers. Decline incompatible or open tables. -/
+def compactResults? (workers : AnfModule) (ref : Nat → Bool) : Option AnfModule := do
+  let ds := workers.funcs.toArray
+  let allow := fun i => ds[i]?.any fun d =>
+    (forwards d.body).isEmpty &&
+    d.signature.returns.any fun s => s.tagged && s.boxedEntry.any (fun j => !ref j) &&
+      s.arms.all (fun a => a.fields.all (· == .scannedPtr 0))
+  guard ((List.range ds.size).any allow)
+  let (result,[layout]) ← planResults? allow workers ref | none
+  let [g] := layout.members | none
+  let base ← ds[g]?
+  let shape ← base.signature.returns
+  let wrapper ← shape.boxedEntry
+  guard (g != workers.entryFunc && wrapper != g && wrapper < ds.size)
+  guard (layout.steps.any fun e => e.pattern.any Option.isSome)
+  let touched := fun (d : AnfFunDecl) => (Inline.edges d.body).contains g
+  guard (result.funcs.zipIdx.any fun (d,i) => i != wrapper && touched d)
+  let fs := result.funcs.map fun d =>
+    if !touched d then d
+    else (Specialize.simplifyDecl result.funcs {depth := 10, fuseCases := true} d).closeSlots
+  let out := {result with funcs := fs}
+  guard (validPacket out)
+  return out
+
 def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let (base,ref) := prepare m
   let base := ObservationFoldWorker.run base
   -- Expose the consumers while constructor fields are still available.
   let base := ObservationVirtual.run base
   let workers := CprUnbox.run base fuel
-  (lowerResults? workers ref <|> CprUnbox.lower? workers).getD base
+  match compactResults? workers ref with
+  | some d => d
+  | none => (lowerResults? workers ref <|> CprUnbox.lower? workers).getD base
 
 end Sinter.Core.MonadUnbox

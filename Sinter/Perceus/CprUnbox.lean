@@ -86,8 +86,84 @@ private def fresh : Edit Nat := do
 structure Expansion where
   tag : UInt16
   index : Nat
-  width : Nat
+  inner : UInt16
+  pattern : List (Option UInt64)
   deriving DecidableEq, Inhabited, Repr
+
+def Expansion.width (e : Expansion) := e.pattern.countP Option.isNone
+
+def restore : List (Option UInt64) → List AnfAtom → Option (List AnfAtom)
+  | [], [] => some []
+  | some n::ps, xs => return .scalar n :: (← restore ps xs)
+  | none::ps, x::xs => return x :: (← restore ps xs)
+  | _, _ => none
+
+def patternFor (compact : Bool) (fs : List AnfAtom) :=
+  fs.map fun | .scalar n => if compact then some n else none | _ => none
+
+def keptFields (compact : Bool) (fs : List AnfAtom) :=
+  fs.filter fun | .scalar _ => !compact | _ => true
+
+theorem width_kept (compact : Bool) (fs : List AnfAtom) :
+    (patternFor compact fs).countP Option.isNone = (keptFields compact fs).length := by
+  induction fs with
+  | nil => rfl
+  | cons a fs ih =>
+    cases a <;> cases compact <;> simp [patternFor,keptFields] at ih ⊢ <;> omega
+
+private theorem restore_map (compact : Bool) (src dst : PureEnv) (fs actual : List AnfAtom)
+    (h : actual.map (evalPureAtom dst) = (keptFields compact fs).map (evalPureAtom src)) :
+    ∃ out, restore (patternFor compact fs) actual = some out ∧
+      out.map (evalPureAtom dst) = fs.map (evalPureAtom src) := by
+  induction fs generalizing actual with
+  | nil =>
+    simp [keptFields] at h
+    subst actual
+    exact ⟨[],rfl,rfl⟩
+  | cons a fs ih =>
+    by_cases live : (match a with | .scalar _ => !compact | _ => true) = true
+    · have pat : patternFor compact (a :: fs) = none :: patternFor compact fs := by
+        cases a <;> cases compact <;> first | rfl | contradiction
+      have kept : keptFields compact (a :: fs) = a :: keptFields compact fs := by
+        cases a <;> cases compact <;> first | rfl | contradiction
+      rw [kept,List.map_cons] at h
+      cases actual with
+      | nil => contradiction
+      | cons y ys =>
+        simp only [List.map_cons,List.cons.injEq] at h
+        obtain ⟨out,ho,eq⟩ := ih ys h.2
+        exact ⟨y::out,by simp [pat,restore,ho],by simp [eq,h.1]⟩
+    · cases a with
+      | var => contradiction
+      | scalar x =>
+        cases compact with
+        | false => contradiction
+        | true =>
+          obtain ⟨out,ho,eq⟩ := ih actual h
+          exact ⟨.scalar x::out,by change restore (some x :: patternFor true fs) actual = _; simp [restore,ho],
+            by simp [eq,evalPureAtom]⟩
+
+private theorem eval_map (src dst : PureEnv) (xs ys : List AnfAtom)
+    (h : ys.map (evalPureAtom dst) = xs.map (evalPureAtom src)) :
+    evalPureAtoms dst ys = evalPureAtoms src xs := by
+  induction xs generalizing ys with
+  | nil => simp at h; subst ys; rfl
+  | cons x xs ih =>
+    cases ys with
+    | nil => contradiction
+    | cons y ys =>
+      simp only [List.map_cons,List.cons.injEq] at h
+      rw [evalPureAtoms,evalPureAtoms,h.1,ih ys h.2]
+
+/-- The actual decoder recovers the original logical fields, even when
+    the caller binds every transported value under a fresh name. The
+    premise demands exact ordered values, not just matching arity. -/
+theorem restore_eval (compact : Bool) (src dst : PureEnv) (fs actual : List AnfAtom)
+    (h : actual.map (evalPureAtom dst) = (keptFields compact fs).map (evalPureAtom src)) :
+    ∃ out, restore (patternFor compact fs) actual = some out ∧
+      evalPureAtoms dst out = evalPureAtoms src fs := by
+  obtain ⟨out,ho,eq⟩ := restore_map compact src dst fs actual h
+  exact ⟨out,ho,eval_map src dst fs out eq⟩
 
 structure Decoder where
   logical : ResultShape
@@ -115,11 +191,12 @@ private def unpack (r : Saved) (a : Arm) (xs : List Nat) (b : AnfExp) : Edit Anf
     if step.tag == a.tag then
       let i := step.index
       let some x := ids[i]? | failure
-      guard (i < fields.length - a.raw && step.width > 0)
+      guard (i < fields.length - a.raw)
       let vs ← (List.range step.width).mapM fun _ => fresh
       ids := ids.take i ++ vs ++ ids.drop (i+1)
       fields := fields.take i ++ List.replicate step.width (.scannedPtr 0) ++ fields.drop (i+1)
-      out := .letVal x (.ctorBox 0 (vs.map AnfAtom.var)) out
+      let some args := restore step.pattern (vs.map AnfAtom.var) | failure
+      out := .letVal x (.ctorBox step.inner args) out
   let mut discriminant := none
   if r.splitSum then
     -- A StateRefT worker returns (action result, final state). Distribute
