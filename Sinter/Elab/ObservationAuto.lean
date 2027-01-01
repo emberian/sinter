@@ -5,6 +5,12 @@ import Sinter.Elab.ObservationAbstract
 import Sinter.Elab.ObservationRelink
 import Sinter.Elab.ObservationGuard
 import Sinter.Elab.ObservationSpine
+import Sinter.Elab.ObservationBounded
+import Sinter.Elab.ObservationBlock
+import Sinter.Elab.ObservationDigits
+import Sinter.Elab.ObservationBytes
+import Sinter.Elab.ObservationShape
+import Sinter.Elab.ObservationReduce
 
 /-!
 # Entry-driven observation synthesis
@@ -47,6 +53,7 @@ structure Limits where
   definitions : Nat := 512
   attempts : Nat := 96
   cuts : Nat := 16
+  blockWidth : Nat := 64
   deriving Inhabited
 
 structure Trial where
@@ -67,6 +74,8 @@ structure Result where
   truncated : Bool := false
   trials : Array Trial := #[]
   cuts : Array (Name × Name × Name) := #[]
+  refused : Array (Name × String) := #[]
+  loop : Option String := none
   elapsedUs : Nat := 0
   deriving ToJson, Inhabited
 
@@ -124,11 +133,12 @@ private def routes (env : Environment) (d : DefinitionVal) : Array (String × Ac
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
-  let g := ObservationGuard.strategy
-  if g.candidate env d then
-    out := out.push (g.suffix,fun dst => do
-      let (v,h) ← g.plan d
-      publish d dst v h)
+  for g in [ObservationGuard.strategy, ObservationBounded.strategy,
+      ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy] do
+    if g.candidate env d then
+      out := out.push (g.suffix,fun dst => do
+        let (v,h) ← g.plan d
+        publish d dst v h)
   return out
 
 /-- A syntactic ranking, independent of proof size. Penalize remaining
@@ -145,7 +155,7 @@ private def score (target : Name) : MetaM Nat := do
       if project env n && (env.find? n).any (fun info => info matches .defnInfo _) then
         cost.modify (· + 128)
       else if [``List.foldl,``List.foldr,``List.map,``List.filter,``List.length,
-          ``List.reverse,``List.range,``Array.foldl].contains n then
+          ``List.reverse,``List.range,``Array.foldl,``Nat.testBit].contains n then
         cost.modify (· + 64)
   cost.get
 
@@ -165,12 +175,48 @@ private def attempt (d : DefinitionVal) (dst : Name) (strategy : String) (act : 
   return {source := d.name, strategy, elapsedUs := ((← IO.monoNanosNow)-start)/1000,
           reason, candidate := rank.map (fun _ => dst), score := rank}
 
+/-- A solved callee can expose a stronger optimization in an earlier
+    caller. Keep the original plan available if acceleration fails.
+    A first-use cache is tried only when no ordinary proposal succeeded. -/
+private def loops (dst : Name) (limit : Limits) (candidates : Array DefinitionVal)
+    (r : Result) : MetaM Result := do
+  let mut r := r
+  if limit.blockWidth > 0 && !r.truncated then
+    for d in candidates do
+      if r.trials.size ≥ limit.attempts then break
+      let target := dst ++ `block
+      let note ← IO.mkRef ""
+      let changes ← IO.mkRef #[]
+      let t ← attempt d target "block" fun goal => do
+        let (src,p) ← ObservationBlock.plan d r.cuts goal limit.blockWidth
+        let keep := r.cuts.filter (fun change => change.1 != src)
+        if keep.size ≥ limit.cuts then throwError "no remaining cuts"
+        let cuts := keep.push (d.name,goal,goal.appendAfter "_link")
+        ObservationRelink.relink r.entry dst cuts
+        note.set s!"block width {limit.blockWidth}, period {p}"
+        changes.set cuts
+      r := {r with trials := r.trials.push t}
+      if t.reason.isNone then return {r with loop := some (← note.get), cuts := ← changes.get}
+  if !r.truncated && limit.cuts > 0 && r.cuts.isEmpty && !candidates.isEmpty && r.trials.size < limit.attempts then
+    let used ← IO.mkRef none
+    let t ← attempt candidates[0]! dst "memo" fun goal => do
+      used.set (some (← ObservationReduce.optimizeWithReceipt r.entry goal))
+    if let some (n,width) ← used.get then
+      let target := dst ++ `cached
+      let t := {t with source := n, candidate := some target}
+      return {r with
+        trials := r.trials.push t, loop := some s!"memo width {width}",
+        cuts := #[(n,target,target.appendAfter "_link")]}
+    r := {r with trials := r.trials.push t}
+  return r
+
 private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
   let env ← getEnv
   let mut r : Result := {entry := root, selected := root}
   let mut todo := #[root]
   let mut seen : NameSet := {}
   let mut cursor := 0
+  let mut pending : Array DefinitionVal := #[]
   while cursor < todo.size && r.visited < limit.definitions && r.trials.size < limit.attempts &&
       r.cuts.size < limit.cuts do
     let n := todo[cursor]!
@@ -182,9 +228,13 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     r := {r with visited := r.visited+1}
     unless d.safety == .safe && d.levelParams.isEmpty do continue
     if ((Compiler.CSimp.ext.getState env).map.find? n).isSome then continue
+    if d.type.getForallArity == 2 && d.type.getForallBody.isConstOf ``Nat &&
+        (d.value.find? (·.isConstOf ``Nat.brecOn)).isSome then
+      pending := pending.push d
     let mut best : Option (Nat × Name) := none
     for (tag,act) in routes env d do
       if r.trials.size ≥ limit.attempts then break
+      if best.isSome && ["_roundTrip","_bytes","_bounded","_shape"].contains tag then continue
       let target := (dst ++ `cut).appendAfter (toString r.trials.size)
       let trial ← attempt d target tag act
       r := {r with trials := r.trials.push trial}
@@ -198,8 +248,12 @@ private def visit (root dst : Name) (limit : Limits) : MetaM Result := do
     else
       todo := todo ++ d.value.getUsedConstants
   r := {r with truncated := cursor < todo.size}
-  if r.cuts.isEmpty then return r
-  ObservationRelink.relink root dst r.cuts
+  r ← loops dst limit pending r
+  if r.loop.isNone then
+    if r.cuts.isEmpty then return r
+    let (kept,refused) ← ObservationRelink.relinkSupported root dst r.cuts
+    r := {r with cuts := kept, refused}
+    if kept.isEmpty then return r
   let link := dst.appendAfter "_link"
   return {r with selected := dst, link := some link, axioms := ← collectAxioms link}
 

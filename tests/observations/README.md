@@ -87,6 +87,47 @@ length, emptiness and head requests into pure producer pipelines,
 including short-circuit searches and variable-size flat maps. Tests
 exercise closed wrappers and unsupported callbacks.
 
+### From single observations to repeated transitions
+
+A checked scalar implementation may expose structure in its caller.
+[Period inference](../../Sinter/Elab/ObservationPeriod.lean) proves that
+the caller can use a residue of the state, including cases involving
+a quotient, an offset or a constant multiplier. The argument is about
+all natural inputs. An uncovered use prevents this step.
+
+For a countdown whose next state is a nonnegative increment followed
+by reduction modulo a fixed cap, the [block planner](../../Sinter/Elab/ObservationBlock.lean)
+can tabulate the cumulative advance over multiple iterations. The
+[transition law](../../Sinter/Core/ObservationBlock.lean) accounts for
+the change in the counter and the state at every step. The implementation
+checks the final unreduced value against the cap. Below the cap,
+monotonicity rules out any intervening wrap. Otherwise it runs the original
+steps for that block. A wrap can change which question is asked next.
+Reducing an unchecked block total only once would be incorrect.
+
+The default block size is 64. Use `--block-width 0` to turn off this
+strategy, or a width from 2 through 64 to compare plans. A power of two
+allows the compiler to reuse the previous proof when doubling the
+block size. The table has at most 128 entries. An estimated advance
+of a quarter of the cap or more at any entry declines the plan.
+
+For finite questions that resist reduction, [first-use memoization](../../Sinter/Elab/ObservationReduce.lean)
+can retain the answers requested during this invocation. It recognizes
+strict occurrences and never precomputes an unrequested case.
+[The trace theorem](../../Sinter/Core/ObservationReduce.lean) bounds the
+number of misses even if each answer affects the next question.
+`plan.loop` distinguishes the two techniques.
+
+Other strategies include [known-shape data](../../Sinter/Elab/ObservationShape.lean),
+[byte folds and read-back](../../Sinter/Elab/ObservationBytes.lean),
+[digit reconstruction](../../Sinter/Elab/ObservationDigits.lean) and
+[bit-length thresholds](../../Sinter/Elab/ObservationBounded.lean).
+These strategies require checked equations for the particular body.
+The relinker transports named proof arguments along a changed callee's
+equality. Unsupported dependent uses can force a group of proposals to
+be declined together. These are recorded in `plan.refused`. An invalid
+proof still stops compilation.
+
 ### Native passes
 
 Ordinary native lowering also specializes some functions without source
@@ -541,12 +582,15 @@ lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideIn
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
   Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule} \
   Sinter.Core.{ObservationDifference,ObservationResume,ObservationParser} \
-  Sinter.Elab.ObservationAuto Sinter.Perceus.Observation{FoldWorker,Project} Sinter.Perceus.RcSound Sinter.Frontend.LeanExpr \
+  Sinter.Elab.ObservationAuto Sinter.Core.NatRange Sinter.Perceus.Observation{FoldWorker,Project} Sinter.Perceus.RcSound Sinter.Frontend.LeanExpr \
   Sinter.Jit.Open{Query,Boolean,Decision,Network,Evidence,Deadline,Invalidation}
 lake env bash tests/run_observation_contracts.sh
 lake build sinterc
 lake env bash tests/run_observation_auto.sh
 lake env bash tests/run_observation_spines.sh
+lake env bash tests/run_observation_blocks.sh
+lake env bash tests/run_nat_range.sh
+lake env bash tests/run_nat_extrema.sh
 ```
 
 The separate native source-splice check is `tests/run_observations.sh`

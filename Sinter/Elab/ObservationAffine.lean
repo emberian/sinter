@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean
+import Lean.Meta.AppBuilder
+import Lean.Meta.Transform
 import Sinter.Core.ObservationAffine
 
 /-! Recover an affine function of an arbitrary base from an expanded

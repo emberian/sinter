@@ -89,3 +89,58 @@ run_cmd liftTermElabM do
     expectFailure #[(``intermediate,``finalValue,`badLink)] "forbidden axiom rogue"
 
 end RelinkTest
+
+namespace RelinkTest
+open Lean Meta Elab Command Sinter.Elab.ObservationRelink
+
+-- As in a certified assembly pass, the slot and its certificate must
+-- change together. The certificate can be transported as a whole.
+theorem valid (n : Nat) : initial n = n+1 := congrFun fold_ok n
+def assemble (n a : Nat) (_ : a = n+1) : Nat := a + 2
+def certified (n : Nat) := assemble n (initial n) (valid n)
+
+run_cmd liftTermElabM do
+  relink ``certified `RelinkTest.fastCertified #[(``initial,``intermediate,``fold_ok)]
+  let refs ← references `RelinkTest.fastCertified
+  unless refs.contains ``intermediate && refs.contains ``Eq.mp do
+    throwError "missing transported certificate"
+example : certified = fastCertified := fastCertified_link
+example : fastCertified 14 = 17 := rfl
+
+-- A dependent data value is not a proof. Refuse that substitution and
+-- retry the independent alternative from the original state.
+def payload (n : Nat) : Fin (initial n) := ⟨0,by simp [initial]⟩
+def inspect (n : Nat) (x : Fin n) : Nat := x.val
+def blocked (n : Nat) := inspect (initial n) (payload n)
+def mixed (x : Nat) := blocked x + intermediate x
+
+run_cmd liftTermElabM do
+  let bad := (``initial,``intermediate,``fold_ok)
+  let good := (``intermediate,``finalValue,``increment_ok)
+  let strictRefused ← try
+    relink ``blocked `RelinkTest.strictBad #[bad]
+    pure false
+  catch ex =>
+    unless (← ex.toMessageData.toString).contains "requires transport" do throw ex
+    pure true
+  unless strictRefused && !(← getEnv).contains `RelinkTest.strictBad do
+    throwError "strict relink silently dropped an edit"
+  let (empty,blockedCuts) ← relinkSupported ``blocked `RelinkTest.absent #[bad]
+  unless empty.isEmpty && blockedCuts.size == 1 && !(← getEnv).contains `RelinkTest.absent do
+    throwError "unsupported replacement leaked an entry"
+  let (accepted,failures) ← relinkSupported ``mixed `RelinkTest.onlyOne #[bad,good]
+  unless accepted == #[good] && failures.map Prod.fst == #[``initial] do
+    throwError "wrong retry set {failures}"
+  let refs ← references `RelinkTest.onlyOne
+  unless refs.contains ``blocked && refs.contains ``finalValue do
+    throwError "missed surviving change"
+  let invalid ← try
+    discard <| relinkSupported ``mixed `RelinkTest.invalid #[bad,(``intermediate,``finalValue,``extra)]
+    pure false
+  catch ex =>
+    unless (← ex.toMessageData.toString).contains "forbidden axiom" do throw ex
+    pure true
+  unless invalid do throwError "retry policy swallowed a rejected link"
+example : mixed = onlyOne := onlyOne_link
+
+end RelinkTest

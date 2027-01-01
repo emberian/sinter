@@ -13,7 +13,7 @@ export LEAN_NUM_THREADS=2
 lib=${SINTER_LIB_DIR:-$PWD/.lake/build/lib/lean}
 export LEAN_PATH="$out:$p:$lib${LEAN_PATH:+:$LEAN_PATH}"
 mods=("$p"/ParseIt/{Prelude,Error,Basic,Combinators}.olean "$p"/{Subject,Driver}.olean
-      "$lib"/Sinter/Core/Observation{Parser,Selector}.olean)
+      "$lib"/Sinter/Core/Observation{Parser,Selector,Block,Reduce}.olean)
 for m in ParseLaws Fusion Slice Workload AutoLaws AutoDynamic Dispatch AutoClient Dynamic Batch Ascii; do
   lean -DwarningAsError=true -o "$out/$m.olean" "tests/observations/parseit/$m.lean"
   mods+=("$out/$m.olean")

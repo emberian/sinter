@@ -49,7 +49,7 @@ open Lean Elab Command Sinter.Elab in
 run_cmd liftTermElabM do
   let some file ← IO.getEnv "SINTER_PLAN" | throwError "missing report location"
   ObservationAuto.build "{args.module}".toName "{args.entry}".toName
-    `sinterOptimized file {{attempts := {args.attempts}}}
+    `sinterOptimized file {{attempts := {args.attempts}, blockWidth := {args.block_width}}}
 """)
         env = dict(os.environ, SINTER_PLAN=str(report))
         stages = {}
@@ -129,6 +129,8 @@ def main():
                         help="additional built module with registered equations, repeatable")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--attempts", type=int, default=96)
+    parser.add_argument("--block-width", type=int, default=64,
+                        help="transitions per block (2–64), or 0 to disable skipping")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--lean", default="lean")
     parser.add_argument("--sinterc")
@@ -136,6 +138,8 @@ def main():
     parser.add_argument("--require-change", action="store_true",
                         help="fail rather than returning the original executable")
     args = parser.parse_args()
+    if args.block_width != 0 and not (2 <= args.block_width <= 64):
+        parser.error("expected a block width of 0 or 2–64")
     if args.plan_only and not args.report:
         parser.error("--plan-only requires --report")
     if not (0 <= args.attempts <= 4096 and args.jobs > 0):

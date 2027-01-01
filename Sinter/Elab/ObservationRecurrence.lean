@@ -209,10 +209,14 @@ private def candidateWith (lookup : Lookup) (d : DefinitionVal) : Bool :=
     (d.value.find? fun e => e.isApp && producer lookup e).isSome)
 
 private def expose (lookup : Lookup) (e : Expr) : MetaM Expr := do
-  Meta.transform e (post := fun a => do
-    if a.isApp && producer lookup a then
-      if let some body ← unfoldDefinition? a then return .done body.headBeta
-    return .done a)
+  -- A call in a callback executes at a different frequency. Opening it
+  -- can move an invariant producer into every turn of an inner loop.
+  -- The callee is still independently eligible for discovery.
+  Meta.transform e (pre := fun a => return if a.isLambda then .done a else .continue)
+    (post := fun a => do
+      if a.isApp && producer lookup a then
+        if let some body ← unfoldDefinition? a then return .done body.headBeta
+      return .done a)
 
 /-- Count only directly nested, strict Nat operations. A second use of
     a parent need not charge its children twice. Never float an operation
@@ -244,6 +248,7 @@ private def share (e : Expr) : MetaM Expr := do
   bindShared e ((a.ordered.filter a.reused.contains).take 32).toList
 
 private def inside (d : DefinitionVal) (body : Expr) : MetaM (Expr × Expr) := do
+    let original := body
     let body ← zetaReduce body (zetaDelta := false)
     let found ← IO.mkRef (#[] : Array Expr)
     body.forEach fun e => do
@@ -262,7 +267,12 @@ private def inside (d : DefinitionVal) (body : Expr) : MetaM (Expr × Expr) := d
     -- A consumer can already have its best state representation and
     -- still consume an unnecessarily materialized input stream.
     if chosen.isNone then
-      let (r,stats) ← Meta.simp body ctx
+      -- Projection above explicitly shares its result. Input transport
+      -- constructs no such binding, so preserve the source lets even
+      -- across binders. Inlining a shared producer here can turn one
+      -- table construction into a construction per element.
+      let keep ← ctx.setConfig {ctx.config with zeta := false, zetaDelta := false}
+      let (r,stats) ← Meta.simp original keep
       let fired := [``indexed,``List.foldl_map,``List.foldr_map,``List.foldl_filter,
         ``List.foldr_filter,``List.foldl_reverse,``List.foldr_reverse,
         ``List.foldl_add_const,``List.foldr_add_const,``repeatAdd]

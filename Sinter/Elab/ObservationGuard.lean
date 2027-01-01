@@ -126,7 +126,7 @@ private def counter? (x : Expr) (ys : Array Nat) : Option Expr := do
       return mkApp2 (mkConst ``Nat.mod) aff (mkNatLit modulus)
   return aff
 
-private def runs (x : Expr) (values : Array Expr) : MetaM (Array Run) := do
+private def runs (x : Expr) (values : Array Expr) (limit : Nat := 24) : MetaM (Array Run) := do
   let mut groups := #[]
   let mut i := 0
   for _ in [:values.size] do
@@ -156,7 +156,7 @@ private def runs (x : Expr) (values : Array Expr) : MetaM (Array Run) := do
             j := i+1
     groups := groups.push (Run.mk i values[i]!)
     i := j
-  if groups.size > 24 then throwError "irregular table"
+  if groups.size > limit then throwError "irregular table"
   return groups
 
 private def tree (x : Expr) (rows : Array Run) (lo hi : Nat) : Nat → MetaM Expr
@@ -191,7 +191,7 @@ private def columns? (x : Expr) (ys : Array Nat) : Option (Nat × Array Expr) :=
     if cells.size == d then return (d,cells)
   none
 
-private def dispatch (x : Expr) (values : Array Expr) : MetaM Expr := do
+def dispatch (x : Expr) (values : Array Expr) (limit : Nat := 24) : MetaM Expr := do
   let ys ← values.filterMapM getNatValue?
   if values.size >= 16 && ys.size == values.size then
     if let some v := counter? x ys then return v
@@ -201,8 +201,8 @@ private def dispatch (x : Expr) (values : Array Expr) : MetaM Expr := do
         let out ← tree col rows 0 rows.size 6
         if !out.containsFVar col.fvarId! then return out
         return Expr.letE `column (mkConst ``Nat) (mkApp2 (mkConst ``Nat.mod) x (mkNatLit d)) (out.abstract #[col]) false
-  let rows ← runs x values
-  tree x rows 0 rows.size 6
+  let rows ← runs x values limit
+  tree x rows 0 rows.size (if limit > 24 then 8 else 6)
 
 private def split (body : Expr) : List Axis → MetaM (Expr × Expr)
   | [] => literal body

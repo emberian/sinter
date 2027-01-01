@@ -1,5 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean
+import Lean.Elab.BuiltinEvalCommand
+import Lean.Elab.Deriving
+import Lean.Meta.Check
+import Lean.Util.CollectAxioms
+import Lean.Util.Heartbeats
 
 /-!
 Conditional implementations and the facts that can make them applicable.

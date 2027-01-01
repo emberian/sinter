@@ -1,5 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean
+import Lean.Compiler.CSimpAttr
+import Lean.Elab.BuiltinEvalCommand
+import Lean.Meta.Tactic.Simp
+import Lean.Meta.Tactic.Simp.BuiltinSimprocs
+import Lean.Util.CollectAxioms
 
 /-!
 # Pure source observation splices

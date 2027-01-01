@@ -1,5 +1,11 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean
+import Lean.Compiler.CSimpAttr
+import Lean.Elab.BuiltinEvalCommand
+import Lean.Elab.Deriving
+import Lean.Meta.Tactic.Simp
+import Lean.Meta.Tactic.Simp.BuiltinSimprocs
+import Lean.Util.CollectAxioms
+import Lean.Util.Heartbeats
 
 /-! Shared source discovery and certification for observation strategies.
 A strategy proposes a typed replacement and equality proof. Rejection in

@@ -108,3 +108,36 @@ synthesize_observations_for reversedEntry
 run_cmd do
   unless ((Lean.Compiler.CSimp.ext.getState (← Lean.getEnv)).map.find? ``reversedEntry).isNone do
     throwError "unexpected introduction of a right fold"
+
+namespace SharingTest
+-- The callee can fuse its own input, but the outer loop must not open
+-- it under a callback just to discover an unrelated inner fusion.
+def worker (k : Nat) := ((List.range k).map Nat.succ).foldl (· + ·) 0
+def outer (n : Nat) := (List.range n).foldl (fun s i => s + worker i) 0
+
+-- A local fusion that succeeds must keep a shared fold outside the loop
+-- that consumes it. Projecting all the folds is unnecessary here.
+def sharedInput (xs : List Nat) :=
+  let total := (xs.map Nat.succ).foldl (fun s i => (s + i) % 7) 0
+  xs.foldl (fun s i => (s + i * total) % 19) total
+
+open Lean Meta Elab Command Sinter.Elab in
+run_cmd liftTermElabM do
+  let .defnInfo caller ← getConstInfo ``outer | throwError "missing caller"
+  if (← observing? (ObservationRecurrence.plan caller)).isSome then
+    throwError "opened an unrelated worker under the outer callback"
+  let .defnInfo child ← getConstInfo ``worker | throwError "missing worker"
+  let (fused,_) ← ObservationRecurrence.plan child
+  if (fused.find? (·.isConstOf ``List.map)).isSome then
+    throwError "independent producer fusion declined"
+
+synthesize_recurrence sharedInput as sharedOutput
+example : sharedInput = sharedOutput := sharedOutput_correct
+open Lean in
+run_cmd do
+  let .defnInfo d ← getConstInfo ``sharedOutput | throwError "missing shared output"
+  let .letE _ _ value body _ := d.value.bindingBody! | throwError "lost the shared fold"
+  unless value.isAppOf ``List.foldl && body.isAppOf ``List.foldl &&
+      !(body.appFn!.appFn!.appArg!.find? (·.isConstOf ``List.foldl)).isSome do
+    throwError "nested the shared fold under a callback"
+end SharingTest
