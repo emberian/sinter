@@ -10,16 +10,17 @@ backwards reasoning about suspended OpenNbe eliminations.
 
 ## Compile an existing entry
 
-Build `sinterc`, `Sinter.Elab.ObservationDriver` and the application first.
-On Linux x86-64, with the application on the Lean search path, run this
-from the Sinter repository.
+Build the application first. On Linux x86-64, with the application on
+the Lean search path, run these commands from the Sinter repository.
 
 ```sh
-lake env lean --run tools/SinterOptimize.lean MyApp --entry MyApp.run -o app --report plan.json
+lake build sinterc sinter-optimize
+lake env .lake/build/bin/sinter-optimize MyApp --entry MyApp.run -o app --report plan.json
 ```
 
-The [driver](../../tools/SinterOptimize.lean) imports trusted built
-modules, derives a new entry when possible and runs `sinterc` with
+The [driver](../../tools/SinterOptimize.lean) imports the planner and
+trusted application modules together, derives a new entry when possible
+and runs `sinterc` with
 `--verify`. Add `--allow-partial` for programs that need Sinter's operational
 path. A search miss uses the original entry. A failed native build of a
 candidate retries the original with the same flags. `--require-change`
@@ -30,6 +31,33 @@ static scores, selected cuts, the root theorem and its axiom dependencies,
 the actual entry compiled, and separate discovery and build timings. Use `--plan-only --report plan.json`
 in place of `-o app` to inspect the same search without a native build.
 The report sets `compiledEntry` to null in that case.
+The same arguments work with `lake env lean --run tools/SinterOptimize.lean`.
+The native launcher avoids elaborating the tool itself on each invocation.
+
+### Compare fresh compilation with stock Lean
+
+From a source root, supply the entry, a test input and the application's
+modules in dependency order. The last module must provide a standalone
+`main` whose output matches the one-argument Sinter entry.
+
+```sh
+lake env lean --run tests/BenchFresh.lean --explore Dispatch.run 180003 tests.observations.Dispatch
+```
+
+[BenchFresh](../BenchFresh.lean) alternates build order across three
+rounds in fresh directories. Each round emits a JSON record. Compare
+`directMs` (verified compilation from oleans, no catalog) with
+`stock.buildMs` (all generated C units through `leanc -O3 -DNDEBUG`
+and link). Compare `auto.totalMs` with `stock.totalMs` for the complete
+build from Lean source. The automatic clock includes search, native
+verification and linking. The direct backend clock excludes source
+processing and planning. All three outputs must agree at 0, 1, 17 and the
+specified input. Output checks are outside the clocks. This harness
+assumes a Linux host with `timeout`, trusted sources, and all application
+dependencies supplied as source. Pass `--allow-partial` for the operational
+path. Use `SINTER_OPTIMIZE` and `SINTERC` to override the launcher and compiler.
+
+### Optimize in the elaborator
 
 The command is also available inside a Lean module.
 
@@ -64,6 +92,9 @@ Several local strategies target the point where work becomes necessary.
 | Tag | Opportunity | Boundary |
 |---|---|---|
 | [`_index`](../../Sinter/Elab/ObservationIndex.lean) | Convert a captured list to an array once for changing indices. | All uses must admit replacement. Out-of-range reads retain the original fallback. |
+| [`_unique`](../../Sinter/Elab/ObservationUnique.lean) | Use the proof of ascending order to remove adjacent duplicates in one pass. | Requires the standard Nat sort and equality operations. |
+| [`_sort`](../../Sinter/Elab/ObservationSort.lean) | Try a bounded stable insertion pass before merge sort. | Ascending Nat keys or their projections. Exhausting the budget resumes the original sort on its original input. |
+| [`_parse`](../../Sinter/Elab/ObservationParse.lean) | Replace a character traversal observed at its terminal continuation by a cursor walk. | Checks the actual parser's empty, exhaustion, hit and mismatch equations, plus reset for ordered alternatives. |
 | [`_replace`](../../Sinter/Elab/ObservationReplace.lean) | Specialize singleton string patterns and fuse compatible substitutions. | Checks the actual searcher and replacement rules, including Unicode. |
 | [`_ownership`](../../Sinter/Elab/ObservationOwnership.lean) | Pull a caller's choice through a conditional buffer update. | Both failure paths retain their original answers. The native ownership pass still decides whether storage can be reused. |
 | [`_streamRuns`](../../Sinter/Elab/ObservationPrepared.lean) | Fold adjacent runs of a mapped range even when the initial seed is the number of runs. | Requires a checked producer and modular affine update. |

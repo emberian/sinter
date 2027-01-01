@@ -143,7 +143,8 @@ Start a single-snapshot worker from the project root after compiling
 declarations to inspect.
 
 ```sh
-lake env lean --run tools/ObservationSession.lean MyProject.Queries
+lake build sinter-observe
+lake env .lake/build/bin/sinter-observe MyProject.Queries
 ```
 
 The ready line includes protocol version 1. Write one JSON object per
@@ -291,10 +292,16 @@ previous answer.
 * The [family rule](../../Sinter/Elab/ObservationBank.lean) tries to prove
   that the query selects a generator class and a stopping point. One pass
   per class computes the answer for every prefix, including the empty
-  prefix. A let outside the callback retains this table. The bounds are
-  64 classes, length 1,024 and 8,192 cells in total. The generated
-  size guard switches at eight iterations per class, a heuristic. Use
-  `--skip _bank` to investigate the direct plan.
+  prefix. The bounds are 64 classes, length 1,024 and 8,192 cells in
+  total. The planner compares the transitions and writes needed to
+  prepare the table with the lengths of the requested prefixes. It
+  first checks lower and upper bounds. For queries independent of the
+  state, the remaining test sums lengths until preparation is covered
+  or the batch ends. For state-dependent queries, the direct scan
+  accounts for work as it runs and may switch once for the remaining
+  calls. A hidden or unrecognized query can prevent discovery. This
+  model counts structural work and can mispredict elapsed time.
+  Use `--skip _bank` to investigate the direct plan.
 * The [proofs](../../Sinter/Core/ObservationPrepared.lean) justify all
   legal stopping points independently of the choice of query. The
   implementation currently discovers these patterns in a limited
@@ -343,6 +350,12 @@ The [native pass](../../Sinter/Perceus/ObservationNarrow.lean) tries small
 builders and their immediate readers together. It selects individual
 calls, even when another call to the same producer in the same function
 needs the entire result. It checks residual edge counts and limits growth.
+Each proposal uses a graph local to a caller and its direct readers.
+Unknown readers conservatively require the whole argument. The pass
+replays the selected call ordinals against the original module.
+`ObservationNarrow.inspect` reports the work spent and refusals.
+`planWith` can select a specific set of callers to investigate omissions
+from the default ranking.
 [Dictionary projection](../../Sinter/Perceus/ObservationDictionary.lean)
 uses local evidence on large programs. Closed nullary builders can
 expand on a straight path without creating a join. If simplifying a
