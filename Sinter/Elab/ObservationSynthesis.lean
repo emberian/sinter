@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Lean.Compiler.CSimpAttr
+import Lean.Compiler.ExternAttr
+import Lean.Compiler.ImplementedByAttr
 import Lean.Elab.BuiltinEvalCommand
 import Lean.Elab.Deriving
 import Lean.Meta.Tactic.Simp
@@ -16,6 +18,12 @@ namespace Sinter.Elab.ObservationSynthesis
 open Lean Meta Elab Command
 
 initialize registerTraceClass `Sinter.observation
+
+/-- A source equation alone cannot justify bypassing an operational
+    replacement. Strategies that unfold an application check this first. -/
+def ordinary (env : Environment) (n : Name) : Bool :=
+  !isExtern env n && (Compiler.getImplementedBy? env n).isNone &&
+    ((Compiler.CSimp.ext.getState env).map.find? n).isNone
 
 /-- Explain one dependency of a rejected source. Follow only declarations
     which Lean reports as depending on the requested axiom. Imported

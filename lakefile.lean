@@ -97,6 +97,29 @@ lean_exe «sinter-ir-plugin» where
 lean_exe «sinter-emit-tables» where
   root := `tests.decision_tree
 
+-- The hosts import the planner together with the user's modules at run
+-- time. Require the corresponding oleans without natively linking their
+-- transitive imports into each executable.
+target sinter_planner pkg : FilePath := do
+  let some mod := pkg.findModule? `Sinter.Elab.ObservationDriver
+    | error "missing observation driver"
+  mod.olean.fetch
+
+target sinter_session pkg : FilePath := do
+  let some mod := pkg.findModule? `Sinter.Elab.ObservationSession
+    | error "missing observation session"
+  mod.olean.fetch
+
+lean_exe «sinter-optimize» where
+  root := `tools.SinterOptimize
+  needs := #[sinter_planner]
+  supportInterpreter := true
+
+lean_exe «sinter-observe» where
+  root := `tools.ObservationSession
+  needs := #[sinter_session]
+  supportInterpreter := true
+
 lean_exe «sinter-self-check» where
   root := `tests.SelfCompilerCheck
 

@@ -19,10 +19,14 @@ private def nat := mkConst ``Nat
 private theorem residueBound (x n : Nat) : x % (n+1) ≤ n :=
   Nat.le_of_lt_succ (Nat.mod_lt _ (Nat.succ_pos _))
 
-private theorem dispatch (source scan prepared n threshold : Nat)
+private theorem dispatch (source scan prepared : Nat) (cost : Nat → Nat) (lo hi debt n : Nat)
+    (bounds : ∀ i, lo ≤ cost i ∧ cost i ≤ hi)
     (a : source = scan) (b : source = prepared) :
-    source = if n < threshold then scan else prepared := by
-  split <;> assumption
+    source = if worth cost lo hi debt n then prepared else scan := by
+  have ok := worth_eq cost lo hi debt n bounds
+  by_cases h : debt ≤ ((List.range n).map cost).sum
+  · rw [ite_eq_left (ok.mpr h), b]
+  · rw [ite_eq_right (mt ok.mp h), a]
 
 private def op? (e : Expr) (over builtin : Name) : MetaM (Option (Expr × Expr)) := do
   unless e.isAppOfArity over 6 || e.isAppOfArity builtin 2 do return none
@@ -60,6 +64,38 @@ private def maxPrefix (s : ObservationPrepared.Stream) : MetaM (Nat × Expr) := 
   let pf := mkAppN (mkConst ``bucketCount_bound)
     #[s.n,w,mkNatLit hi,mkNatLit (lo+1),h,l,mkApp (mkConst ``Nat.succ_pos) (mkNatLit lo)]
   return (cap,pf)
+
+/-- For a lower endpoint, divide the smallest length by the largest
+    width, still counting the last partial bucket. A missing upper
+    bound on width only prevents the long-batch shortcut. -/
+private def minPrefix (s : ObservationPrepared.Stream) : MetaM (Nat × Expr) := do
+  let (low,h) ← bound false 6 s.n
+  let some w := s.width | return (low,h)
+  let upper ← try some <$> bound true 6 w catch ex =>
+    if ex.isRuntime then throw ex
+    if let .internal .. := ex then throw ex
+    pure none
+  let some (hi,p) := upper | return (0,mkApp (mkConst ``Nat.zero_le) s.extent)
+  let (lo+1,l) ← bound false 6 w | throwError "bucket width may vanish"
+  let pos ← mkAppM ``Nat.lt_of_lt_of_le #[mkApp (mkConst ``Nat.succ_pos) (mkNatLit lo),l]
+  let proof := mkAppN (mkConst ``bucketCount_bound) #[mkNatLit low,mkNatLit hi,s.n,w,h,p,pos]
+  return (bucketCount low hi,proof)
+
+private def arithmetic? (e : Expr) : MetaM (Option (Expr × Expr)) := do
+  for (op,name) in [(``HAdd.hAdd,``Nat.add),(``HMul.hMul,``Nat.mul),(``HSub.hSub,``Nat.sub),
+                     (``HDiv.hDiv,``Nat.div),(``HMod.hMod,``Nat.mod)] do
+    if let some args ← op? e op name then return some args
+  return none
+
+/-- A modulus can hide an arbitrarily expensive numerator. Do not
+    evaluate such a computation twice merely to estimate its cost. -/
+private def cheap : Nat → Expr → MetaM Bool
+  | 0,_ => return false
+  | fuel+1,e => do
+    if e.hasLooseBVars then return false
+    if e.isFVar || (← getNatValue? e).isSome then return true
+    let some (a,b) ← arithmetic? e | return false
+    return (← cheap fuel a) && (← cheap fuel b)
 
 /-- Preparing every prefix can evaluate otherwise unrequested entries.
     Permit only total scalar arithmetic on the two coordinates. -/
@@ -119,6 +155,10 @@ private structure Family where
   slowEq : Expr
   classes : Nat
   last : Nat
+  first : Nat
+  extent : Expr
+  lower : Expr
+  upper : Expr
   deriving Inhabited
 
 private def prepare (d : DefinitionVal) : MetaM Family :=
@@ -128,6 +168,9 @@ private def prepare (d : DefinitionVal) : MetaM Family :=
     let some m ← getNatValue? s.m | throwError "dynamic digest modulus"
     unless b < 2^32 && 0 < m && m < 2^32 do throwError "digest word budget"
     let (cap,fits) ← maxPrefix s
+    let (low,le) ← minPrefix s
+    unless (← cheap 6 s.n) && (← cheap 6 (s.width.getD (mkNatLit 1))) do
+      throwError "cannot meter a non-scalar extent"
     let (classes,id,eq) ← classify x s.g
     if cap < 2 || cap > 1024 || classes*(cap+1) > 8192 then throwError "prefix table size"
     let g ← mkLambdaFVars #[x] s.g
@@ -144,7 +187,8 @@ private def prepare (d : DefinitionVal) : MetaM Family :=
     let fast ← withLocalDeclD `table (← inferType tbl) fun t =>
       mkLambdaFVars #[t,x] (mkApp3 (mkConst ``lookup) t id s.extent)
     return ⟨tbl,fast,← mkLambdaFVars #[x] s.value,fastEq,
-      ← mkFunExt (← mkLambdaFVars #[x] s.proof),classes,cap⟩
+      ← mkFunExt (← mkLambdaFVars #[x] s.proof),classes,cap,low,
+      ← mkLambdaFVars #[x] s.extent,← mkLambdaFVars #[x] le,← mkLambdaFVars #[x] fits⟩
 
 private def unary (d : DefinitionVal) : Bool :=
   d.safety == .safe && d.levelParams.isEmpty && d.type.isForall &&
@@ -175,9 +219,85 @@ private def step? (n body : Expr) : MetaM (Option Expr) := do
   if body.isAppOfArity ``Nat.repeat 4 && a[2]! == n then return some a[1]!
   return none
 
-/-- Derive the producer's equations once, then transport through
-    every use in the actual caller. The row table is bound outside
-    the callback, inside the long-batch arm. -/
+/-- Count only strict, scalar calls. An occurrence under a branch or
+    a thunk cannot pay a guaranteed part of the preparation cost. A let
+    contributes its RHS once however many times its value is read. -/
+private def requests (q : Name) : Nat → Expr → MetaM (Array Expr)
+  | 0, _ => return #[]
+  | fuel+1,e => do
+    let e := e.consumeMData
+    if e.isAppOfArity q 1 then
+      if ← cheap 6 e.appArg! then return #[e.appArg!]
+      return #[]
+    if let .letE _ _ v b _ := e then
+      -- Follow scalar aliases in the meter only. Never substitute a
+      -- query here, even when its result is itself used as an index.
+      let rest := if ← cheap 6 v then b.instantiate1 v else b
+      return (← requests q fuel v) ++ (← requests q fuel rest)
+    if let some (a,b) ← arithmetic? e then
+      return (← requests q fuel a) ++ (← requests q fuel b)
+    return #[]
+
+private def replace (q : DefinitionVal) (body : Expr) : MetaM Expr :=
+  withLocalDeclD `ask q.type fun f =>
+    mkLambdaFVars #[f] (body.replace fun x => if x.isConstOf q.name then some f else none)
+
+private def ready (a : Family) (ctx : Expr) : MetaM Expr := do
+  withLetDecl `table (← inferType a.table) a.table fun t =>
+    mkLetFVars #[t] (mkApp ctx (mkApp a.fast t).headBeta).headBeta
+
+/-- Put every supported caller in (state, chronological position) order.
+    For a right fold the query sees the original descending index. -/
+private def turn (body step n h i : Expr) : Expr × Name :=
+  if body.isAppOf ``Nat.repeat then ((mkApp step h).headBeta,``repeated)
+  else if body.isAppOf ``List.foldr then
+    let j := mkApp2 (mkConst ``Nat.sub) (mkApp2 (mkConst ``Nat.sub) n (mkNatLit 1)) i
+    ((mkApp2 step j h).headBeta,``backward)
+  else ((mkApp2 step h i).headBeta,if body.isAppOf ``Array.foldl then ``arrayForward else ``forward)
+
+private def selectPlan (q : DefinitionVal) (a : Family) (body step n : Expr) : MetaM Expr :=
+  withLocalDeclD `state nat fun s => withLocalDeclD `index nat fun i => do
+    let (next,law) := turn body step n s i
+    let args ← requests q.name 8 next
+    let some x := args[0]? | throwError "no strict scalar query to amortize"
+    let debt := preparationWork a.classes a.last
+    let lo := args.size * a.first
+    let hi := args.size * a.last
+    let mut cost := (mkApp a.extent x).headBeta
+    let mut lower := (mkApp a.lower x).headBeta
+    let mut upper := (mkApp a.upper x).headBeta
+    for y in args[1...*] do
+      cost := mkApp2 (mkConst ``Nat.add) cost (mkApp a.extent y).headBeta
+      lower ← mkAppM ``Nat.add_le_add #[lower,(mkApp a.lower y).headBeta]
+      upper ← mkAppM ``Nat.add_le_add #[upper,(mkApp a.upper y).headBeta]
+    let adaptive := cost.containsFVar s.fvarId!
+    let mode := if adaptive then "online" else "extent pretest"
+    logInfo m!"{q.name} · {a.classes} rows × {a.last+1} prefixes, {debt} work, {lo}–{hi} per step ({mode})"
+    if adaptive then
+      let f ← mkLambdaFVars #[s,i] next
+      let ctx ← replace q f
+      let build ← withLocalDeclD `u (mkConst ``Unit) fun u => do
+        mkLambdaFVars #[u] (← ready a ctx)
+      let z := body.getAppArgs[3]!
+      let proof := mkAppN (mkConst ``schedule_eq) #[f,(mkApp ctx a.slow).headBeta,build,
+        ← mkLambdaFVars #[s,i] cost,n,z,mkNatLit debt,mkNatLit lo,mkNatLit hi,
+        ← mkCongrArg ctx a.slowEq,← mkCongrArg ctx a.fastEq]
+      return ← mkEqTrans (mkApp3 (mkConst law) step n z) proof
+    let ctx ← replace q body
+    -- A repeated constant question (including an empty prefix) never
+    -- needs the linear pretest, even if the producer has a wide range.
+    let (minCost,maxCost,lowProof,highProof) ← if cost.containsFVar i.fvarId! then
+        pure (mkNatLit lo,mkNatLit hi,lower,upper)
+      else do
+        let h := mkApp (mkConst ``Nat.le_refl) cost
+        pure (cost,cost,h,h)
+    let bounds ← mkLambdaFVars #[i] (← mkAppM ``And.intro #[lowProof,highProof])
+    return mkAppN (mkConst ``dispatch) #[body,(mkApp ctx a.slow).headBeta,← ready a ctx,
+      ← mkLambdaFVars #[i] cost,minCost,maxCost,mkNatLit debt,n,bounds,
+      ← mkCongrArg ctx a.slowEq,← mkCongrArg ctx a.fastEq]
+
+/-- Both policies derive the producer equations once. Keep the table
+    outside the repeated step and under the selected preparation arm. -/
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d do throwError "no shared producer"
@@ -186,21 +306,8 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
     let some step ← step? n body | throwError "no matching loop bound"
     let some q := step.getUsedConstants.findSome? (producer? env) | throwError "no prepared call"
     ObservationSpine.screen env d
-    let a ← prepare q
-    let ctx ← withLocalDeclD `ask q.type fun f =>
-      mkLambdaFVars #[f] (body.replace fun x => if x.isConstOf q.name then some f else none)
-    let direct := (mkApp ctx a.slow).headBeta
-    let shared ← withLetDecl `table (← inferType a.table) a.table fun t =>
-      mkLetFVars #[t] (mkApp ctx (mkApp a.fast t).headBeta).headBeta
-    -- Allow several visits per row to amortize storing unused suffixes.
-    -- This cost heuristic has no bearing on correctness of either arm.
-    let threshold := mkNatLit (8*a.classes)
-    let h := mkAppN (mkConst ``dispatch) #[body,direct,shared,n,threshold,
-      ← mkCongrArg ctx a.slowEq,← mkCongrArg ctx a.fastEq]
-    -- Obtain the test from its proof so that a user-defined order on
-    -- Nat cannot silently alter the threshold at the use site.
+    let h ← selectPlan q (← prepare q) body step n
     let some (_,_,value) := (← inferType h).eq? | throwError "missing dispatch equation"
-    logInfo m!"{q.name} · {a.classes} rows × {a.last+1} prefixes, prepare from {8*a.classes} iterations"
     return (← mkLambdaFVars #[n] value,← mkFunExt (← mkLambdaFVars #[n] h))
 
 def strategy : ObservationSynthesis.Strategy := ⟨"_bank",candidate,plan⟩

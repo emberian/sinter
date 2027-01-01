@@ -1,6 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean.Compiler.ImplementedByAttr
-import Lean.Compiler.ExternAttr
 import Sinter.Core.ObservationLookup
 import Sinter.Elab.ObservationSynthesis
 
@@ -18,10 +16,6 @@ private def rule? : Name → Option (Name × Name)
   | _ => none
 
 -- Kernel reduction of an alias need not describe an external runtime table.
-private def ordinary (env : Environment) (n : Name) : Bool :=
-  !isExtern env n && (Compiler.getImplementedBy? env n).isNone &&
-    ((Compiler.CSimp.ext.getState env).map.find? n).isNone
-
 private def literal? (env : Environment) : Nat → Expr → Option String
   | 0, _ => none
   | depth+1, e => do
@@ -31,7 +25,7 @@ private def literal? (env : Environment) : Nat → Expr → Option String
       return s
     | .const n [] =>
       let some (.defnInfo d) := env.find? n | none
-      guard (d.safety == .safe && d.levelParams.isEmpty && ordinary env n && d.type.isConstOf ``String)
+      guard (d.safety == .safe && d.levelParams.isEmpty && ObservationSynthesis.ordinary env n && d.type.isConstOf ``String)
       literal? env depth d.value
     | _ => none
 
@@ -41,7 +35,7 @@ private def site (env : Environment) : Expr → Bool
 
 private def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
-  unless d.safety == .safe && d.levelParams.isEmpty && ordinary env d.name do
+  unless d.safety == .safe && d.levelParams.isEmpty && ObservationSynthesis.ordinary env d.name do
     throwError "expected ordinary monomorphic definition"
   let mut value := d.value
   let mut proof := none
@@ -70,6 +64,6 @@ private def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
 
 def strategy : ObservationSynthesis.Strategy :=
   ⟨"_lookup", fun env d => d.safety == .safe && d.levelParams.isEmpty &&
-    (d.value.find? (site env)).isSome && ordinary env d.name, plan⟩
+    (d.value.find? (site env)).isSome && ObservationSynthesis.ordinary env d.name, plan⟩
 
 end Sinter.Elab.ObservationLookup

@@ -31,18 +31,14 @@ structure Prepared where
   manifest : ObservationAuto.Manifest
   dispatch : Name → Name → Nat → IO (Name × Array String)
 
-/-- Plan in a fresh module. The trusted host calls
-    `Lean.enableInitializersExecution` before each invocation because
-    `withImporting` resets the flag. Load serially from a single build.
-    Omit the output module for a report only. -/
-def prepare (app root : Name) (laws : Array Name)
+/-- Use a finalized import snapshot. It must describe the exact application
+    and requested law set, with no local declarations. -/
+def prepareIn (env : Environment) (app root : Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
     (alternatives : Nat) : IO Prepared := do
-  let opts := ({} : Options).setBool `Elab.async false
-    |>.set `maxHeartbeats 1600000 |>.set `maxRecDepth 8192
-  let env ← IO.withStdout (← IO.getStderr) (load app laws opts)
   let ctx : Core.Context := {
-    fileName := "<SinterPlan>", fileMap := default, options := opts, maxRecDepth := 8192}
+    fileName := "<SinterPlan>", fileMap := default, options := ObservationDriver.options,
+    maxRecDepth := 8192}
   let run := ObservationAuto.manifest app root `sinterOptimized limit alternatives
   let (result, state, _) ← run.toIO ctx {env := env.setMainModule `SinterPlan}
   for msg in state.messages.toList do
@@ -56,6 +52,15 @@ def prepare (app root : Name) (laws : Array Name)
       if msg.severity == .error then throw (IO.userError (← msg.toString))
     writeModule next.env path
     return variant⟩
+
+/-- The repeated-call API needs a fresh environment per law set. The
+    trusted host calls `Lean.enableInitializersExecution` before each
+    invocation. Load serially from a single build. -/
+def prepare (app root : Name) (laws : Array Name)
+    (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
+    (alternatives : Nat) : IO Prepared := do
+  let env ← IO.withStdout (← IO.getStderr) (load app laws ObservationDriver.options)
+  prepareIn env app root olean limit alternatives
 
 def plan (app root : Name) (laws : Array Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)

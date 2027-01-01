@@ -1,10 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Elab.ObservationOptions
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationConcat
 import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationBank
 import Sinter.Elab.ObservationOwnership
 import Sinter.Elab.ObservationIndex
+import Sinter.Elab.ObservationUnique
+import Sinter.Elab.ObservationSort
+import Sinter.Elab.ObservationParse
 import Sinter.Elab.ObservationReplace
 import Sinter.Elab.ObservationSharing
 import Sinter.Elab.ObservationMappedRange
@@ -61,21 +65,6 @@ elab "register_observation_laws " "[" laws:ident,* "]" : command => do
     return n
   packs.add ⟨head,names⟩ .global
 
-structure Limits where
-  definitions : Nat := 512
-  attempts : Nat := 96
-  cuts : Nat := 16
-  blockWidth : Nat := 64
-  /-- Calls awakened by a checked conditional residual. All wakeups
-      are also charged to the ordinary attempt and cut budgets. -/
-  wakeups : Nat := 32
-  /-- Compare additional implementations even after an early success. -/
-  explore : Bool := false
-  /-- Exact strategy names from the trial log. Skipping takes precedence. -/
-  skip : List String := []
-  /-- Try a local strategy first and keep it if it succeeds. -/
-  prefer : Option String := none
-  deriving Inhabited
 
 structure Trial where
   source : Name
@@ -166,7 +155,8 @@ private def abduct (d : DefinitionVal) (inbox : Inbox)
 /-- Context-independent local laws that can also fire in the remaining
     call graph of an already checked replacement. -/
 private def residualStrategies :=
-  [ObservationLookup.strategy, ObservationIndex.strategy, ObservationReplace.strategy, ObservationOwnership.strategy,
+  [ObservationLookup.strategy, ObservationIndex.strategy, ObservationUnique.strategy, ObservationSort.strategy,
+    ObservationReplace.strategy, ObservationOwnership.strategy,
     ObservationConcat.strategy, ObservationPrepared.strategy, ObservationRuns.strategy]
 
 private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
@@ -201,7 +191,7 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     out := out.push (s!"law/{p.laws[0]!}",fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
-  for g in residualStrategies ++ [ObservationMappedRange.strategy,ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
+  for g in residualStrategies ++ [ObservationParse.strategy, ObservationMappedRange.strategy, ObservationIterator.strategy, ObservationGuard.strategy, ObservationBounded.strategy,
       ObservationDigits.strategy, ObservationBytes.roundTripStrategy, ObservationBytes.strategy, ObservationShape.strategy, ObservationConstructors.strategy, ObservationRegion.strategy] do
     if g.candidate env d then
       out := out.push (g.suffix,fun dst => do

@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean.Compiler.ImplementedByAttr
-import Lean.Compiler.ExternAttr
 import Sinter.Core.ObservationConcat
+import Sinter.Elab.ObservationSynthesis
 import Sinter.Elab.ObservationSpine
 import Sinter.Elab.ObservationGuard
 
@@ -29,13 +28,9 @@ def candidate (_ : Environment) (d : DefinitionVal) : Bool :=
     (d.value.find? client).isSome
 
 -- Exposing a logical body would bypass its runtime replacement.
-private def ordinary (env : Environment) (n : Name) : Bool :=
-  !isExtern env n && (Compiler.getImplementedBy? env n).isNone &&
-    ((Compiler.CSimp.ext.getState env).map.find? n).isNone
-
 private def wrapper (env : Environment) (e : Expr) : Bool := Id.run do
   let some n := e.getAppFn.constName? | return false
-  unless ordinary env n do return false
+  unless ObservationSynthesis.ordinary env n do return false
   if let some i := env.getModuleIdxFor? n then
     if [`Init,`Lean,`Std].contains env.header.moduleNames[i.toNat]!.getRoot then return false
   let some (.defnInfo d) := env.find? n | return false
@@ -65,7 +60,7 @@ private def expose (env : Environment) (e : Expr) : MetaM Expr := do
 
 private def strings? (env : Environment) (t : Expr) : Option (Array String) := do
   let some n := t.constName? | none
-  guard (ordinary env n)
+  guard (ObservationSynthesis.ordinary env n)
   let some (.defnInfo d) := env.find? n | none
   guard (d.safety == .safe && d.levelParams.isEmpty && d.value.isAppOfArity ``List.toArray 2)
   let mut e := d.value.appArg!
@@ -138,7 +133,7 @@ private def tables (v : Expr) : MetaM Simp.Result := do
 
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
-  unless candidate env d && ordinary env d.name do throwError "expected a string fold"
+  unless candidate env d && ObservationSynthesis.ordinary env d.name do throwError "expected a string fold"
   ObservationSpine.screen env d
   let exposed ← expose env d.value
   let mut thms : SimpTheorems := {}

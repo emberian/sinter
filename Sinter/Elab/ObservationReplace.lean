@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Core.ObservationReplace
 import Sinter.Elab.ObservationSynthesis
-import Lean.Compiler.ImplementedByAttr
-import Lean.Compiler.ExternAttr
 
 /-! Specialize singleton string patterns without interpreting the receiver.
 Check the actual searcher against the law, then fuse adjacent operations
@@ -21,9 +19,7 @@ private def site (e : Expr) : Bool := Id.run do
 
 private def candidate (env : Environment) (d : DefinitionVal) : Bool :=
   d.safety == .safe && d.levelParams.isEmpty && d.value.approxDepth ≤ 128 &&
-    (d.value.find? site).isSome && !isExtern env d.name &&
-    (Compiler.getImplementedBy? env d.name).isNone &&
-    ((Compiler.CSimp.ext.getState env).map.find? d.name).isNone
+    (d.value.find? site).isSome && ObservationSynthesis.ordinary env d.name
 
 private def transport (value op input rule : Expr) : MetaM (Expr × Expr) := do
   let some (_,_,rhs) := (← inferType rule).eq? | unreachable!

@@ -1,6 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Lean.Compiler.ExternAttr
-import Lean.Compiler.ImplementedByAttr
 import Sinter.Core.ObservationOwnership
 import Sinter.Elab.ObservationSynthesis
 
@@ -26,9 +24,7 @@ private def writes (e : Expr) : Bool :=
   ].contains t.constName!).isSome
 
 private def ordinary (env : Environment) (d : DefinitionVal) : Bool :=
-  d.safety == .safe && !isExtern env d.name &&
-    (Compiler.getImplementedBy? env d.name).isNone &&
-    ((Compiler.CSimp.ext.getState env).map.find? d.name).isNone
+  d.safety == .safe && ObservationSynthesis.ordinary env d.name
 
 private def transition (env : Environment) (a : Expr) : Bool := Id.run do
   if !a.isApp then return false

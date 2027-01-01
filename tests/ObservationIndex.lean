@@ -20,10 +20,34 @@ def residual (xs keys : List Nat) := (xs.reverse, keys.map fun i => xs[i]!)
 def changing (rows : List (List Nat)) := rows.map fun row => row[row.length - 1]!
 def vector (xs : Array Nat) (keys : List Nat) := keys.map fun i => xs[i]!
 
+def nth {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n+1 => nth xs n
+
+def fromReader (xs : List Char) (keys : List Nat) :=
+  keys.map fun i => nth xs i
+
+def fromOption (xs : List String) (keys : Array Nat) :=
+  keys.foldl (fun n i => if (xs[i]?).isSome then n + 1 else n) 0
+
+def wrong : List Nat → Nat → Option Nat
+  | [], _ => none
+  | _ :: _, 0 => none
+  | _ :: xs, n+1 => wrong xs n
+
+@[implemented_by wrong] def disguised : List Nat → Nat → Option Nat
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n+1 => disguised xs n
+
+def wrongClient (xs keys : List Nat) := keys.map fun i => wrong xs i
+def disguisedClient (xs keys : List Nat) := keys.map fun i => disguised xs i
+
 open Lean Meta Elab Command Sinter.Core.Observation Sinter.Elab in
 run_cmd liftTermElabM do
   let g := ObservationIndex.strategy
-  for name in [``captured,``parameter] do
+  for name in [``captured,``parameter,``fromReader,``fromOption] do
     let .defnInfo d ← getConstInfo name | failure
     unless g.candidate (← getEnv) d do throwError "missed {name}"
     let (v,h) ← g.plan d
@@ -33,7 +57,8 @@ run_cmd liftTermElabM do
       | .letE _ t a b _ => count t + count a + count b
       | .proj _ _ t | .mdata _ t => count t
       | _ => if e.isConstOf ``List.toArray then 1 else 0
-    unless count v == 1 && (v.find? (·.isConstOf ``Index.read)).isSome do
+    let op := if name == ``fromReader || name == ``fromOption then ``Index.read? else ``Index.read
+    unless count v == 1 && (v.find? (·.isConstOf op)).isSome do
       throwError "expected exactly one array conversion in {name}"
     if (v.find? fun e => e.isConstOf ``GetElem?.getElem! || e.isConstOf ``List.length).isSome then
       throwError "list reader survived in {name}"
@@ -47,7 +72,7 @@ run_cmd liftTermElabM do
     for ax in ← collectAxioms link do
       unless ax == ``propext || ax == ``Quot.sound || (← collectAxioms name).contains ax do
         throwError "unexpected axiom {ax}"
-  for name in [``once,``fixedKey,``residual,``changing,``vector] do
+  for name in [``once,``fixedKey,``residual,``changing,``vector,``wrongClient,``disguisedClient] do
     let .defnInfo d ← getConstInfo name | failure
     if (← observing? (g.plan d)).isSome then throwError "unexpected table in {name}"
 
@@ -61,4 +86,9 @@ example (xs : List Nat) (i : Nat) (miss : xs.length ≤ i) :
 #guard capturedFast [1,2,3] #[0,1,2,3] == 36
 #guard capturedFast [] #[1,2] == 0
 #guard parameterFast 1 ["abc","λ","ββ"] [0,1,1] == 5
+example : fromReader = fromReaderFast := fromReaderLink
+example : fromOption = fromOptionFast := fromOptionLink
+#guard fromReaderFast ['a','β'] [0,1,2,2^80] == [some 'a',some 'β',none,none]
+#guard fromReaderFast [] [0] == [none]
+#guard fromOptionFast ["hi","λ"] #[1,2,0,2^80] == 2
 end IndexTest

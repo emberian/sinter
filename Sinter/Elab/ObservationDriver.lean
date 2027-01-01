@@ -11,94 +11,6 @@ set_option autoImplicit false
 namespace Sinter.Elab.ObservationDriver
 open Lean System ObservationTuning
 
-structure Config where
-  app : Name := .anonymous
-  entry : Name := .anonymous
-  laws : Array Name := #[]
-  out : Option FilePath := none
-  report : Option FilePath := none
-  planOnly : Bool := false
-  brief : Bool := false
-  limit : ObservationAuto.Limits := {}
-  jobs : Nat := 2
-  tune : Array Nat := #[]
-  split : Bool := false
-  alternatives : Nat := 4
-  allowPartial : Bool := false
-  allowFfi : Bool := false
-  libs : Array String := #[]
-  requireChange : Bool := false
-  compiler : Option String := none
-
-private def decl (s : String) : Except String Name := do
-  unless (s.splitOn ".").all (fun p => p.toList.head?.any (fun c => c.isAlpha || c == '_') &&
-      p.toList.all (fun c => c.isAlphanum || c == '_' || c.toNat == 39)) do
-    throw s!"expected a dotted declaration name, received {s}"
-  return s.toName
-
-private def tag (s : String) : Except String String := do
-  unless !s.isEmpty && s.utf8ByteSize ≤ 256 && s.toList.all (·.toNat ≥ 32) do
-    throw "invalid strategy tag"
-  return s
-
-private def arg (c : Config) (key value : String) : Except String Config := do
-  let nat : Unit → Except String Nat := fun _ => match value.toNat? with
-    | some n => .ok n
-    | none => .error s!"expected a natural number after {key}"
-  match key with
-  | "--entry" => return {c with entry := ← decl value}
-  | "--laws" => return {c with laws := c.laws.push (← decl value)}
-  | "-o" | "--output" => return {c with out := some value}
-  | "--report" => return {c with report := some value}
-  | "--sinterc" => return {c with compiler := some value}
-  | "--link-lib" => return {c with libs := c.libs.push value}
-  | "--skip" => return {c with limit.skip := c.limit.skip ++ [← tag value]}
-  | "--prefer" => return {c with limit.prefer := some (← tag value)}
-  | "--attempts" => return {c with limit.attempts := ← nat ()}
-  | "--wakeups" => return {c with limit.wakeups := ← nat ()}
-  | "--block-width" => return {c with limit.blockWidth := ← nat ()}
-  | "--alternatives" => return {c with alternatives := ← nat ()}
-  | "--jobs" => return {c with jobs := ← nat ()}
-  | "--tune" => return {c with tune := c.tune.push (← nat ()), limit.explore := true}
-  | _ => throw s!"unknown option {key}"
-
-def parse (args : List String) : Except String Config := do
-  let mut c : Config := {}
-  let mut pending := none
-  for a in args do
-    if let some key := pending then
-      c ← arg c key a
-      pending := none
-      continue
-    match a with
-    | "--explore" => c := {c with limit.explore := true}
-    | "--tune-split" => c := {c with split := true}
-    | "--require-change" => c := {c with requireChange := true}
-    | "--allow-partial" => c := {c with allowPartial := true}
-    | "--allow-ffi" => c := {c with allowFfi := true}
-    | "--brief" => c := {c with brief := true}
-    | "--plan-only" => c := {c with planOnly := true}
-    | _ =>
-      if a.startsWith "-" then
-        match a.splitOn "=" with
-        | k :: v :: vs => c ← arg c k (String.intercalate "=" (v::vs))
-        | _ => pending := some a
-      else if c.app.isAnonymous then c := {c with app := ← decl a}
-      else throw s!"unexpected argument {a}"
-  if let some key := pending then throw s!"missing value after {key}"
-  if c.app.isAnonymous || c.entry.isAnonymous then throw "expected MODULE --entry NAME"
-  if c.out.isSome == c.planOnly || (c.planOnly && c.report.isNone) then
-    throw "choose -o FILE or --plan-only --report FILE"
-  if c.jobs == 0 || c.limit.attempts > 4096 || c.limit.wakeups > 4096 ||
-      c.alternatives > 8 || c.limit.blockWidth == 1 || c.limit.blockWidth > 64 then
-    throw "expected positive jobs, 0–4096 attempts and wakeups, 0–8 alternatives and block width 0 or 2–64"
-  if !c.allowFfi && !c.libs.isEmpty then throw "--link-lib requires --allow-ffi"
-  if !c.tune.isEmpty && (c.planOnly || c.allowFfi || c.tune.size > 16) then
-    throw "tuning requires a standalone executable and up to 16 inputs"
-  if c.split && c.tune.toList.eraseDups.length < 2 then
-    throw "--tune-split requires at least two distinct --tune inputs"
-  return c
-
 private def get (j : Json) (key : String) := (j.getObjVal? key).toOption.getD .null
 private def array (j : Json) (key : String) := ((get j key).getArr?).toOption.getD #[]
 private def string (j : Json) (key : String) := ((get j key).getStr?).toOption.getD ""
@@ -111,9 +23,8 @@ private def absolute (p : FilePath) : IO FilePath := do
   let some name := p.fileName | throw (IO.userError s!"expected file name {p}")
   return (← IO.FS.realPath dir) / name
 
-private def native (c : Config) (work : FilePath) (entry : String)
+private def native (c : Config) (work lib : FilePath) (entry : String)
     (inputs : Array String) (generated : Bool) (dest : FilePath) : IO IO.Process.Output := do
-  let lib := (← findSysroot) / "lib" / "lean"
   let (libs,files) := inputs.partition (·.startsWith (lib.toString ++ "/"))
   let catalog := work / "imports.txt"
   IO.FS.writeFile catalog (String.join (libs.toList.map (· ++ "\n")))
@@ -205,10 +116,11 @@ private def emit (c : Config) (dir : FilePath) (prepared : ObservationBuild.Prep
   let changed := chosen != original
   if !changed && c.requireChange then throw (IO.userError "search produced no checked replacement")
   if c.planOnly then return none
+  let lib := (← findSysroot) / "lib" / "lean"
   let build := fun (entry : String) (args : Array String) (stage : String) => do
     let started ← IO.monoNanosNow
     let dest := dir / stage
-    let r ← native c dir entry args (entry != original) dest
+    let r ← native c dir lib entry args (entry != original) dest
     let time ← ms started
     stages.modify (·.setObjVal! stage time)
     if r.exitCode != 0 then
@@ -280,8 +192,8 @@ private def workspace (parent : FilePath) (stamp : Nat) : IO FilePath := do
       unless ← p.pathExists do throw e
   throw (IO.userError "could not allocate a private staging directory")
 
-def run (c : Config) : IO Unit := do
-  let started ← IO.monoNanosNow
+private def execute (c : Config) (started : Nat)
+    (prepare : Option FilePath → Nat → IO ObservationBuild.Prepared) : IO Unit := do
   let report ← c.report.mapM absolute
   let dest ← c.out.mapM absolute
   if dest == report then throw (IO.userError "choose different report and executable paths")
@@ -290,8 +202,7 @@ def run (c : Config) : IO Unit := do
   let dir ← if c.planOnly then pure parent else workspace parent started
   try
     let olean := if c.planOnly then none else some (dir / "SinterPlan.olean")
-    let prepared ← ObservationBuild.prepare c.app c.entry c.laws olean c.limit
-      (if c.tune.isEmpty then 0 else c.alternatives)
+    let prepared ← prepare olean (if c.tune.isEmpty then 0 else c.alternatives)
     let stages ← IO.mkRef (Json.mkObj [("elaborate",← ms started)])
     let r := toJson prepared.manifest
     let search := Json.mkObj [("attempts",toJson c.limit.attempts),("wakeups",toJson c.limit.wakeups),
@@ -312,5 +223,12 @@ def run (c : Config) : IO Unit := do
     save selected c.brief
   finally
     unless c.planOnly do IO.FS.removeDirAll dir
+
+def run (c : Config) : IO Unit := do
+  execute c (← IO.monoNanosNow) fun file =>
+    ObservationBuild.prepare c.app c.entry c.laws file c.limit
+
+def runLoaded : Host := fun env c started =>
+  execute c started fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
 
 end Sinter.Elab.ObservationDriver

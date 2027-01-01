@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Sinter.Elab.ObservationDriver
+import Sinter.Elab.ObservationOptions
 open Sinter.Elab.ObservationDriver
 
 private def help := r#"Usage: lean --run tools/SinterOptimize.lean MODULE --entry NAME (-o FILE | --plan-only --report FILE)
@@ -29,10 +29,16 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.println help
     return 0
   try
+    let started ← IO.monoNanosNow
     let c ← IO.ofExcept (parse args)
+    Lean.initSearchPath (← Lean.findSysroot)
     -- Only the host opts in to executing the trusted modules' initializers.
     Lean.enableInitializersExecution
-    run c
+    let env ← IO.withStdout (← IO.getStderr)
+      (Lean.importModules (importsFor c.app c.laws) options (loadExts := true))
+    let launch ← IO.ofExcept (env.evalConstCheck Host {}
+      `Sinter.Elab.ObservationDriver.Host `Sinter.Elab.ObservationDriver.runLoaded).run
+    launch env c started
     return 0
   catch e =>
     IO.eprintln s!"optimization failed · {e}"

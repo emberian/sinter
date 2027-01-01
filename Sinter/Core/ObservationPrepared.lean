@@ -361,4 +361,156 @@ theorem lookup_eq (b m : Nat) (family : Nat → Nat → Nat) (classes maxLen row
     simp only [id_eq] at atRow
     simp only [lookup, bank, atRow, Option.getD_some, (row_eq b m (family row) maxLen).2 len fits]
 
+/-! ## Deciding when to share a traversal -/
+
+/-- A row takes one transition per bucket and publishes one answer per
+    stopping point, including zero. The units are structural work, not
+    elapsed time. Caller work common to both arms cancels. -/
+def preparationWork (classes bound : Nat) := classes * (bound + (bound+1))
+
+/-- Pay down a budget from the actual sequence of prefix lengths.
+    The decision stops as soon as the accumulated work pays for the bank. -/
+def coversWork (cost : Nat → Nat) : Nat → Nat → Nat → Bool
+  | 0, _, debt => debt == 0
+  | k+1, i, debt =>
+    let c := cost i
+    if debt ≤ c then true else coversWork cost k (i+1) (debt-c)
+
+theorem coversWork_eq (cost : Nat → Nat) (n i debt : Nat) :
+    coversWork cost n i debt = true ↔
+      debt ≤ ((List.range' i n).map cost).sum := by
+  induction n generalizing i debt with
+  | zero =>
+    change (debt == 0) = true ↔ debt ≤ 0
+    cases debt with
+    | zero => exact iff_of_true rfl (Nat.zero_le 0)
+    | succ k => exact iff_of_false Bool.false_ne_true (Nat.not_succ_le_zero k)
+  | succ k ih =>
+    rw [coversWork,List.range'_succ,List.map_cons,List.sum_cons]
+    dsimp only
+    split
+    · rename_i h
+      exact iff_of_true rfl (Nat.le_add_right_of_le h)
+    · rw [ih,Nat.sub_le_iff_le_add,Nat.add_comm]
+
+/-- Short and long batches bypass even the extent scan. In the middle
+    only the scalar cost is evaluated, never the queried generator. -/
+def worth (cost : Nat → Nat) (lo hi debt n : Nat) : Bool :=
+  if n*hi < debt then false else if debt ≤ n*lo then true else coversWork cost n 0 debt
+
+theorem worth_eq (cost : Nat → Nat) (lo hi debt n : Nat)
+    (bounds : ∀ i, lo ≤ cost i ∧ cost i ≤ hi) :
+    worth cost lo hi debt n = true ↔ debt ≤ ((List.range n).map cost).sum := by
+  have aux (k i : Nat) : k*lo ≤ ((List.range' i k).map cost).sum ∧
+      ((List.range' i k).map cost).sum ≤ k*hi := by
+    induction k generalizing i with
+    | zero =>
+      change 0 * lo ≤ 0 ∧ 0 ≤ 0 * hi
+      rw [Nat.zero_mul]
+      exact ⟨Nat.zero_le _, Nat.zero_le _⟩
+    | succ k ih =>
+      rw [List.range'_succ,List.map_cons,List.sum_cons,Nat.succ_mul,Nat.succ_mul,
+        Nat.add_comm (k*lo),Nat.add_comm (k*hi)]
+      exact ⟨Nat.add_le_add (bounds i).1 (ih _).1,Nat.add_le_add (bounds i).2 (ih _).2⟩
+  rw [List.range_eq_range',worth]
+  split
+  · rename_i h
+    exact iff_of_false (by decide) (Nat.not_le_of_lt (Nat.lt_of_le_of_lt (aux n 0).2 h))
+  split
+  · rename_i h
+    exact iff_of_true rfl (Nat.le_trans h (aux n 0).1)
+  exact coversWork_eq ..
+
+/-! When a query depends on an earlier answer, discovering its extent
+    in advance could require running the entire client. Carry a debt
+    through the direct prefix instead. Once paid, build exactly once
+    and consume the suffix with the same state and next index. -/
+
+abbrev Turn := Nat → Nat → Nat
+
+def finish (f : Turn) : Nat → Nat → Nat → Nat
+  | 0, _, s => s
+  | k+1, i, s => finish f k (i+1) (f s i)
+
+def online (direct : Turn) (build : Unit → Turn) (cost : Turn) (budget hi : Nat) :
+    Nat → Nat → Nat → Nat → Nat
+  | 0, _, s, _ => s
+  | k+1, i, s, debt =>
+    if debt == 0 then
+      -- Don't pay for a table when even the largest remaining
+      -- requests could not pay it back.
+      let use := if (k+1)*hi < budget then direct else build ()
+      finish use (k+1) i s
+    else online direct build cost budget hi k (i+1) (direct s i) (debt-cost s i)
+
+private theorem online_eq (f direct : Turn) (build : Unit → Turn) (cost : Turn)
+    (budget hi n z debt : Nat)
+    (a : f = direct) (b : f = build ()) :
+    finish f n 0 z = online direct build cost budget hi n 0 z debt := by
+  suffices ∀ i, finish f n i z = online direct build cost budget hi n i z debt from this 0
+  subst direct
+  induction n generalizing z debt with
+  | zero => intro i; rfl
+  | succ k ih =>
+    intro i
+    rw [online]
+    split
+    · rw [← b]; simp
+    · rw [finish,ih]
+
+/-- A guaranteed short or long batch need not meter any turns. In the
+    uncertain case, account for work actually encountered, without
+    replaying a prior answer or predicting the next state. -/
+def schedule (direct : Turn) (build : Unit → Turn) (cost : Turn) (n z debt lo hi : Nat) :=
+  if n*hi < debt then finish direct n 0 z
+  else if debt ≤ n*lo then finish (build ()) n 0 z
+  else online direct build cost debt hi n 0 z debt
+
+theorem schedule_eq (f direct : Turn) (build : Unit → Turn) (cost : Turn) (n z debt lo hi : Nat)
+    (a : f = direct) (b : f = build ()) :
+    finish f n 0 z = schedule direct build cost n z debt lo hi := by
+  unfold schedule
+  split
+  · rw [a]
+  split
+  · rw [b]
+  exact online_eq _ _ _ _ _ _ _ _ _ a b
+
+private theorem finish_eq (f : Turn) (n i z : Nat) :
+    finish f n i z = (List.range' i n).foldl f z := by
+  induction n generalizing i z with
+  | zero => rfl
+  | succ n ih => rw [finish,ih,List.range'_succ,List.foldl_cons]
+
+theorem forward (f : Turn) (n z : Nat) :
+    (List.range n).foldl f z = finish f n 0 z := by rw [finish_eq,List.range_eq_range']
+
+theorem arrayForward (f : Turn) (n z : Nat) :
+    (Array.range n).foldl f z = finish f n 0 z := by
+  rw [← Array.foldl_toList,rangeList,forward]
+
+theorem backward (f : Turn) (n z : Nat) :
+    (List.range n).foldr f z = finish (fun s i => f (n-1-i) s) n 0 z := by
+  suffices ∀ k i, k+i = n → (List.range k).foldr f z =
+      finish (fun s j => f (n-1-j) s) k i z from this n 0 rfl
+  intro k
+  induction k generalizing z with
+  | zero => intros; rfl
+  | succ k ih =>
+    intro i hi
+    have e : n-1-i = k := by rw [← hi,Nat.succ_add,Nat.succ_sub_one,Nat.add_sub_cancel]
+    rw [List.range_succ,List.foldr_append,List.foldr_cons,List.foldr_nil,finish,e,ih]
+    exact (Nat.succ_add k i).symm.trans hi
+
+theorem repeated (f : Nat → Nat) (n z : Nat) :
+    Nat.repeat f n z = finish (fun s _ => f s) n 0 z := by
+  have commute (k s : Nat) : f (Nat.repeat f k s) = Nat.repeat f k (f s) := by
+    induction k with
+    | zero => rfl
+    | succ k ih => exact congrArg f ih
+  suffices ∀ i, Nat.repeat f n z = finish (fun s _ => f s) n i z from this 0
+  induction n generalizing z with
+  | zero => intro i; rfl
+  | succ k ih => intro i; rw [Nat.repeat,commute,finish,ih]
+
 end Sinter.Core.Observation.Prepared
