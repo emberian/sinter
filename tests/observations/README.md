@@ -8,6 +8,100 @@ that answer with the required effects for every admitted continuation.
 theorems, caller-specific proof obligations, session queries and
 backwards reasoning about suspended OpenNbe eliminations.
 
+## Compile an existing entry
+
+Build `sinterc`, `Sinter.Elab.ObservationAuto` and the application first.
+On Linux x86-64, with the application on the Lean search path, run this
+from the Sinter repository.
+
+```sh
+lake env python3 tools/sinter_optimize.py MyApp --entry MyApp.run -o app --report plan.json
+```
+
+The [driver](../../tools/sinter_optimize.py) imports trusted built
+modules, derives a new entry when possible and runs `sinterc` with
+`--verify`. Add `--allow-partial` for programs that need Sinter's operational
+path. A search miss uses the original entry. A failed native build of a
+candidate retries the original with the same flags. `--require-change`
+disallows either fallback. An elaboration or link error is reported as an
+error. The output is replaced only on success. `--attempts 0` is a
+useful control. The report records `plan.trials`, rejection reasons,
+static scores, selected cuts, the root theorem and its axiom dependencies,
+the actual entry compiled, and separate discovery and build timings. Use `--plan-only --report plan.json`
+in place of `-o app` to inspect the same search without a native build.
+The report sets `compiledEntry` to null in that case.
+
+The command is also available inside a Lean module.
+
+```lean
+import Sinter.Elab.ObservationAuto
+
+def cost (n : Nat) := ((List.range n).map Nat.succ).reverse.length
+def invoice (n : Nat) := cost n + 11
+optimize_observations invoice as fast
+example : invoice = fast := fast_link
+```
+
+The [planner](../../Sinter/Elab/ObservationAuto.lean) follows up to 512
+project definitions with at most 96 attempts and 16 selected changes.
+It stops descending at a selected definition. It tries alternative
+implementations at the same site, stopping after a complete finite
+factorization. Remaining calls and traversals incur a static penalty.
+The ranking is a heuristic. A lower score does not guarantee a faster
+executable. [Relinking](../../Sinter/Elab/ObservationRelink.lean)
+abstracts changed callees, applies congruence, and rebuilds affected
+callers including structural recursion helpers. The root must be safe and
+monomorphic. Opaque or polymorphic intermediate bodies can stop the walk.
+On a miss the Lean command creates no declarations. Generated recursive
+callers target Sinter's olean reader and may lack code for stock `#eval`.
+
+This path selects an explicit entry with an ordinary checked theorem.
+It does not register a csimp override. If the root depends on
+`Classical.choice`, its concrete link can inherit that axiom. The link
+concerns Lean values. Claims about execution additionally require the
+usual purity, termination and native ABI assumptions. Use the ordinary
+compiler for programs whose observable behavior depends on tracing,
+foreign effects or evaluation of discarded partial computations.
+
+### Adding knowledge once
+
+Import an equation module with `--laws MyApp.Laws`, or import it in
+the compilation module. In the equation module use
+`register_observation_laws [expose, step]`. The head of the first
+equation indexes the entire group. An applicable group can answer a
+finite case or simplify a call on arbitrary inputs. For example the
+[parser rules](parseit/AutoLaws.lean) and [slice rule](parseit/AutoDynamic.lean)
+do not import the benchmark loop. Their proofs are written by hand.
+The optimizer chooses applications and checks the resulting program.
+A program generator can use the trial report to propose such lemmas
+in a new Lean module. No language model or external service runs during
+compilation.
+
+[Bounded guards](../../Sinter/Elab/ObservationGuard.lean) handle
+families such as `fun i => (i+x)%7` using a proved modular rewrite.
+Search is limited to five axes and 128 joint rows. Each emitted affine
+run or decision is checked at every covered row, including exceptional
+inputs. This is separate from the 32-case selector strategy.
+[List observations](../../Sinter/Elab/ObservationSpine.lean) propagate
+length, emptiness and head requests into pure producer pipelines,
+including short-circuit searches and variable-size flat maps. Tests
+exercise closed wrappers and unsupported callbacks.
+
+### Native passes
+
+Ordinary native lowering also specializes some functions without source
+search. The [projection pass](../../Sinter/Perceus/ObservationProject.lean)
+can remove recursive persistent updates from answer-only clients while
+keeping full-result calls. [Fold workers](../../Sinter/Perceus/ObservationFoldWorker.lean)
+push a raw scalar fold into an adjacent recursive constructor where
+the calling convention and use checks permit it. The virtual pass then
+exposes additional field uses before result layouts are chosen.
+The [frontend](../../Sinter/Frontend/LeanExpr.lean) can retain loans
+through read-only field choices and specialize callbacks using a
+single owned process entry's data-only arguments. These passes have
+different proof coverage. Local interpreter laws and a valid native
+image do not prove the entire optimizer correct.
+
 ## Inspect and challenge the optimizer
 
 Use the commands in a Lean file with Sinter on the import path.
@@ -272,8 +366,8 @@ example : plan_recurrence = plan_selector :=
 [Trials](../ObservationChoices.lean) build one proposal per successful
 strategy, including proofs and named functions, without installing a
 replacement. Compare them with the original on the actual workload.
-An explicit client can call its preferred implementation. Ordinary
-entry discovery still stops at the first checked strategy. The strategy
+An explicit client can call its preferred implementation. The older
+`synthesize_observations_for` command still stops at the first checked strategy. The strategy
 order is abduction, recurrence, finite predicates, then selectors.
 
 ## Parser observations and the staged ParseIt bridge
@@ -297,9 +391,11 @@ lake env bash tests/run_observation_parseit.sh "$zoo/lean4-parseit"
 * [ParseLaws](parseit/ParseLaws.lean) exposes the character iterator's
   actual step. [Fusion](parseit/Fusion.lean) proves equality of the full
   shared-prefix parser for this iterator and its trivial error type.
-* [Dispatch](parseit/Dispatch.lean) uses two general laws under
-  `factor_observation` to generate the benchmark step. It proves equality
-  of the entire loop on arbitrary counts and initial states.
+* [Dispatch](parseit/Dispatch.lean) imports the rule pack
+  and requests only the original entry. The generated link covers
+  every input count. [AutoClient](parseit/AutoClient.lean) requests
+  dynamic and pooled entries before importing any hand-optimized
+  comparison programs.
 * [Dynamic](parseit/Dynamic.lean) compares four strategies on dynamic
   UTF-8 inputs. [Batch](parseit/Batch.lean) reuses a pool of inputs.
 * [Ascii](parseit/Ascii.lean) proves that two byte reads suffice for an
@@ -444,9 +540,13 @@ Run on a configured Lean build host from the repository root.
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
   Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule} \
-  Sinter.Core.{ObservationDifference,ObservationResume} \
-  Sinter.Jit.Open{Query,Boolean,Decision,Network,Deadline,Invalidation}
+  Sinter.Core.{ObservationDifference,ObservationResume,ObservationParser} \
+  Sinter.Elab.ObservationAuto Sinter.Perceus.Observation{FoldWorker,Project} Sinter.Perceus.RcSound Sinter.Frontend.LeanExpr \
+  Sinter.Jit.Open{Query,Boolean,Decision,Network,Evidence,Deadline,Invalidation}
 lake env bash tests/run_observation_contracts.sh
+lake build sinterc
+lake env bash tests/run_observation_auto.sh
+lake env bash tests/run_observation_spines.sh
 ```
 
 The separate native source-splice check is `tests/run_observations.sh`

@@ -264,6 +264,17 @@ sinterc decompile 4885ff7407b801000000eb05b802000000c3 --arch x86_64
 sinterc decompile '2f10000000000000 3700000010270000 9500000000000000' --arch sbpf
 ```
 
+To ask the optimizer to discover replacements and rebuild callers from a
+trusted module that is already on the Lean search path, use the
+[entry-driven compiler](tests/observations/README.md#compile-an-existing-entry).
+This opt-in path checks a Lean equality for the new entry before passing
+it to Sinter. Ordinary `compile-olean` does not run the source search.
+
+```sh
+lake build Sinter.Elab.ObservationAuto sinterc
+lake env python3 tools/sinter_optimize.py App --entry run -o app --report plan.json
+```
+
 `batch --stdin` accepts one command or JSON argument array per line. Use `--incremental` for unchanged library inputs. The live daemon accepts `PING`, `INSPECT`, `PATCH_DECL`, `ADD_RULE`, `RUN`, `CHECK` and `QUIT` for trusted projects.
 
 ### Inspect a build or profile a program

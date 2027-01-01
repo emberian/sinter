@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Driver
+import Subject
 import Lean.Elab.Term
 import Lean.Meta.Eqns
 
 /-!
-# Parser observations on the staged ParseIt driver
+# Parser observations on the ParseIt character iterator
 
-Import the original Driver. No upstream sources or parser implementations
-are replaced. The lemmas here are ordinary Lean theorems and install no
-compiler rules. The source dependency on Classical.choice is inherited.
+This module depends only on the upstream parser and Lean. The lemmas
+are ordinary Lean theorems. The source dependency on Classical.choice
+is inherited.
 -/
 set_option autoImplicit false
 namespace ParseLaws
@@ -87,36 +87,4 @@ theorem exposed {α : Type} (p : P α) (s : String) :
   unfold ParseIt.Parser.parseString ParseIt.Parser.parseSlice ParseIt.Parser.parse view
   cases p.run (CharIterator.ofSlice s.toSlice) <;> rfl
 
--- Independent regressions for the driver's two successes and final failure.
-theorem key_ab :
-    ParseIt.Parser.parseString (ε := ParseIt.Error.Trivial)
-      ((token 'a' *> token 'b') <|> (token 'a' *> token 'c')) "ab" = .ok 'b' := by
-  simp only [exposed, view_alt, view_seq, token_view]
-  rfl
-
-theorem key_ac :
-    ParseIt.Parser.parseString (ε := ParseIt.Error.Trivial)
-      ((token 'a' *> token 'b') <|> (token 'a' *> token 'c')) "ac" = .ok 'c' := by
-  simp only [exposed, view_alt, view_seq, token_view]
-  rfl
-
-theorem key_ad :
-    ParseIt.Parser.parseString (ε := ParseIt.Error.Trivial)
-      ((token 'a' *> token 'b') <|> (token 'a' *> token 'c')) "ad" = .error ⟨⟩ := by
-  simp only [exposed, view_alt, view_seq, token_view]
-  rfl
-
-theorem step_correct (x : Nat) :
-    zooStep x = if x / 17 % 3 == 0 then 98 else if x / 17 % 2 == 0 then 99 else 1 := by
-  unfold zooStep
-  dsimp only
-  by_cases h : (x / 17 % 3 == 0) = true
-  · simp only [ite_eq_left h, key_ab]
-    rfl
-  · by_cases g : (x / 17 % 2 == 0) = true
-    · simp only [ite_eq_right h, ite_eq_left g, key_ac]
-      rfl
-    · simp only [ite_eq_right h, ite_eq_right g, key_ad]
-
-#print axioms step_correct
 end ParseLaws

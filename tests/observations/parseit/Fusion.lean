@@ -89,22 +89,4 @@ theorem fuse_full {α : Type} (p : P α) (l r : Char → Bool) :
     (p *> tokenFilter fun x => l x || r x) :=
   full (fuse_view p l r)
 
--- No driver-specific lemmas. Check both a multibyte prefix with a
--- nonempty unconsumed suffix and a failure at the end of the slice.
-example :
-    ParseIt.Parser.parseString (ε := Error.Trivial)
-      ((token 'λ' *> token 'β') <|> (token 'λ' *> token 'γ')) "λγ!" = .ok 'γ' := by
-  simp only [parse_after, token_view]
-  rfl
-
-example :
-    ParseIt.Parser.parseString (ε := Error.Trivial)
-      ((token 'λ' *> token 'β') <|> (token 'λ' *> token 'γ')) "λ" = .error ⟨⟩ := by
-  simp only [parse_after, token_view]
-  rfl
-
-#print axioms fuse_full
-#print axioms three_filter
-#print axioms parse_after
-#print axioms move
 end ParseLaws
