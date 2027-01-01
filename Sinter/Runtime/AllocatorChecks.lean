@@ -457,4 +457,98 @@ set_option maxRecDepth 65536 in
 set_option maxHeartbeats 2000000 in
 theorem native_block_order : runtimeFuncs.toList.all coversSlab = true := by decide +kernel
 
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 3000000 in
+/-- Process and profiled drains must also satisfy the native observation
+    checker. Even acyclic edges to earlier-numbered blocks count. -/
+theorem drain_observation_bound :
+    checkObserveBounded processRuntime[procDrainDropsIdx.toNat]! = true ∧
+    checkObserveBounded (flightRuntime true)[procDrainDropsIdx.toNat]! = true := by
+  constructor <;> decide +kernel
+
+private theorem one_at_word (w i : Nat) (hw : w < 32) (hi : i < 64) :
+    (((1 : UInt64) <<< w.toUInt64).toBitVec.getLsbD i) = decide (i = w) := by
+  have hs : (w.toUInt64.toBitVec % 64).toNat = w := by
+    change w.toUInt64.toNat % 64 = w
+    rw [show w.toUInt64.toNat = w from UInt64.toNat_ofNat_of_lt'
+      (by unfold UInt64.size; omega),Nat.mod_eq_of_lt (by omega)]
+  rw [UInt64.toBitVec_shiftLeft,BitVec.shiftLeft_eq',hs,BitVec.getLsbD_shiftLeft]
+  change (decide (i < 64) && !decide (i < w) && (1#64).getLsbD (i - w)) = _
+  rcases Nat.lt_trichotomy i w with h | h | h
+  · simp [hi,h,Nat.ne_of_lt h]
+  · subst i; simp [hi]
+  · simp [hi, Nat.not_lt.mpr (Nat.le_of_lt h), Nat.ne_of_gt h, Nat.ne_of_gt (Nat.sub_pos_of_lt h)]
+
+/-- A hit in the cached inverse summary makes the regular summary
+    update an identity. A retired segment cannot satisfy this guard. -/
+theorem open_word_summary (s : UInt64) (w : Nat) (hw : w < 32)
+    (openWord : ((s ^^^ fullSummary) &&& (1 <<< w.toUInt64)) ≠ 0) :
+    s &&& ~~~(1 <<< w.toUInt64) = s ∧ s ≠ fullSummary := by
+  have inv : s ≠ fullSummary := by
+    intro h
+    exact openWord (by rw [h,UInt64.xor_self, UInt64.zero_and])
+  suffices clear : s.toBitVec.getLsbD w = false by
+    refine ⟨?_,inv⟩
+    apply UInt64.toBitVec_inj.mp
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [UInt64.toBitVec_and,BitVec.getLsbD_and,UInt64.toBitVec_not,BitVec.getLsbD_not,
+        one_at_word w i hw hi]
+    by_cases h : i = w
+    · subst i; simp [clear]
+    simp [h,hi]
+  have full : fullSummary.toBitVec.getLsbD w = true := by
+    change (4294967295#64).getLsbD w = true
+    have h : w ∈ List.range 32 := List.mem_range.mpr hw
+    exact (show ∀ j ∈ List.range 32, (4294967295#64).getLsbD j = true by decide +kernel) w h
+  cases h : s.toBitVec.getLsbD w with
+  | false => rfl
+  | true =>
+    apply False.elim
+    apply openWord
+    apply UInt64.toBitVec_inj.mp
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [UInt64.toBitVec_and,BitVec.getLsbD_and,UInt64.toBitVec_xor,BitVec.getLsbD_xor,
+        one_at_word w i hw hi]
+    by_cases he : i = w
+    · subst i; simp [h,full]
+    simp [he]
+
+/-- In an already open word, draining one queued shell clears exactly
+    the owned and allocation bits. Replace the slow release by a trap,
+    so the witness also checks which path was taken. A marked slot, a
+    slot without ownership, or a closed word still needs the slow path. -/
+private def openWordTrial (marked owned available : Bool) : Option Bool := do
+  let a := leasedFixture
+  let bits := if available then IncineratorGc.allOnes - 2 else IncineratorGc.allOnes
+  let h := (a[0]!.writeMasked .w64 256 0 bits).writeMasked .w64 256 offOwned
+    (if owned then bits else bits-1)
+  let h := h.writeMasked .w64 256 offMarks (if marked then 1 else 0)
+  let h := h.writeMasked .w64 256 offSummary (if available then fullSummary - 1 else fullSummary)
+  let h := h.writeMasked .w64 256 offNonFullSummary (if available then 1 else 0)
+  let h := (h.writeMasked .w64 256 offLease 0).writeMasked .w64 0 offWorkHead 1
+  let w := a[1]!.writeMasked .w64 0 Perceus.ReturnABI.dropBase 1280
+  let trap := AllocBuildM.buildProc "no_slow_release" 1 do
+    let entry ← AllocBuildM.reserveBlock [.i64]
+    AllocBuildM.enterBlock entry
+    AllocBuildM.endTrap 45
+  let funcs := (Array.replicate (procLocalFreeIdx.toNat + 1) trap).set! procDrainDropsIdx.toNat
+    runtimeFuncs[procDrainDropsIdx.toNat]!
+  let (r,b :: _) ← evalModulePredecoded 256 {allocatorModule with funcs} [1] #[h,w] | none
+  let after := { h with bytes := ByteArray.mk ⟨b⟩ }
+  return r == 1 && after.readMasked .w64 true 256 0 == bits-1 &&
+    after.readMasked .w64 true 256 offOwned == bits-1 &&
+    after.readMasked .w64 true 0 offWorkHead == 0 && after.readMasked .w64 true 0 offDropSteps == 1 &&
+    after.readMasked .w64 true 256 offSummary == fullSummary-1 &&
+    after.readMasked .w64 true 256 offNonFullSummary == 1
+
+set_option maxRecDepth 131072 in
+set_option maxHeartbeats 12000000 in
+theorem tooth_open_word :
+    openWordTrial false true true = some true ∧
+    openWordTrial true true true = none ∧ openWordTrial false false true = none ∧
+    openWordTrial false true false = none := by
+  refine ⟨?_,?_,?_,?_⟩ <;> decide +kernel
+
 end Sinter.Runtime

@@ -1102,18 +1102,32 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     -- remainder before enumerating live slots, just as for a fresh claim.
     store64 0 seg (← alu .or64 lease bit) offLease
     endBr bCount
+    let bOpened ← reserveBlock
+    let bClear ← reserveBlock
+    let bSlow ← reserveBlock
+    let bAfter ← reserveBlock
+    -- Each cold exit falls into a local count block. Reusing the
+    -- earlier bCount here would introduce an unobserved back edge.
+    let countStep : AllocBuildM Unit := do
+      let oldDrp  ← load64 heapViewId baseRow offDropSteps
+      let newDrp  ← aluI .add64 oldDrp 1
+      store64 heapViewId baseRow newDrp offDropSteps
+      let steps1  ← aluI .add64 steps 1
+      endBr bOuterHdr [steps1]
     enterBlock bFree
-    let _ ← callI64 procLocalFreeIdx [ptr]
-    endBr bCount
+    -- On a lease miss, a batch often returns many adjacent slots to
+    -- the same word. Once that word is open, neither summary changes.
+    -- Retired segments and dedicated extents have no open word.
+    -- A word with a live lease is also full in the summary. A
+    -- lease in a different word requires no change to the cursor.
+    let word ← aluI .lshr64 slot 6
+    let available ← load64 0 seg offNonFullSummary
+    endBrCond (← alu .and64 available (← alu .shl64 (← constI64 1) word)) bOpened [] bSlow []
     enterBlock bRemote
     let _ ← callI64 procFreeShellIdx [ptr]
     endBr bCount
     enterBlock bCount
-    let oldDrp  ← load64 heapViewId baseRow offDropSteps
-    let newDrp  ← aluI .add64 oldDrp 1
-    store64 heapViewId baseRow newDrp offDropSteps
-    let steps1  ← aluI .add64 steps 1
-    endBr bOuterHdr [steps1]
+    countStep
 
     enterBlock bDone
     -- Only the host's unlimited drain is a final safepoint. Keep all
@@ -1121,6 +1135,25 @@ def buildDrain (bound : VReg → AllocBuildM VReg) (profileHeap := false) : Sint
     let collect ← reserveBlock
     let ret ← reserveBlock
     endBrCond (← cmp .eq maxSteps (← constI64 IncineratorGc.allOnes)) collect [] ret []
+    enterBlock bOpened
+    let addr ← alu .add64 seg (← aluI .shl64 word 3)
+    let bit ← alu .shl64 (← constI64 1) slot
+    let owned ← load64 0 addr offOwned
+    let marks ← acquire 0 addr offMarks
+    let privateBits ← alu .and64 owned (← negateBits marks)
+    endBrCond (← alu .and64 privateBits bit) bClear [] bSlow []
+    enterBlock bClear
+    if profileHeap then
+      let _ ← callI64 Flight.freeIdx [← load64 0 seg offShift,ptr]
+    let keep ← negateBits bit
+    clearBits addr keep 0
+    store64 0 addr (← alu .and64 owned keep) offOwned
+    endBr bAfter
+    enterBlock bSlow
+    let _ ← callI64 procLocalFreeIdx [ptr]
+    endBr bAfter
+    enterBlock bAfter
+    countStep
     enterBlock collect
     let _ ← callI64 procIncinTickIdx [← constI64 Perceus.refTickTag]
     endBr ret []
