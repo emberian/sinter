@@ -529,8 +529,21 @@ private def readU64ListAux (r : OleanRegion) (baseOff : Nat) :
     let w := r.rdU64LeSafe (baseOff + 8 * rem) (by omega)
     readU64ListAux r baseOff rem (by omega) (w :: acc)
 
-/-- Decode a `LeanArray` (`tag == 246`) with full `Nat`-precision overflow & truncation checks. -/
-def readArray (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (List UInt64) := do
+/-- Bounds-checked view of one array in a compacted region. Its length
+    and individual words can be observed without constructing a list. -/
+structure WordView (r : OleanRegion) where
+  start : Nat
+  size : Nat
+  bound : start + 8 * size ≤ r.bin.size
+
+@[inline] def WordView.get {r : OleanRegion} (v : WordView r) (i : Nat) (h : i < v.size) :=
+  r.rdU64LeSafe (v.start + 8*i) (by have := v.bound; omega)
+
+def WordView.toList {r : OleanRegion} (v : WordView r) : List UInt64 :=
+  readU64ListAux r v.start v.size v.bound []
+
+/-- Validate both object extent and capacity before returning a view. -/
+def arrayView (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (WordView r) := do
   let (off, hdr) ← r.readObjHdr p
   if hdr.tag != 246 then
     throw (.unexpectedTag off hdr.tag "LeanArray")
@@ -541,11 +554,53 @@ def readArray (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (List UIn
     if sz.toNat > cap.toNat then
       throw (.invalidArray off)
     if hPay : off + 24 + 8 * sz.toNat ≤ r.objectEnd off then
-      return readU64ListAux r (off + 24) sz.toNat (by omega) []
+      return ⟨off + 24, sz.toNat, by omega⟩
     else
       throw (.invalidArray off)
   else
     throw (.invalidArray off)
+
+def readArray (r : OleanRegion) (p : UInt64) : Except OleanDecodeError (List UInt64) := do
+  return (← r.arrayView p).toList
+
+private theorem readU64List_eq (r : OleanRegion) (b n : Nat)
+    (h : b + 8*n ≤ r.bin.size) (acc : List UInt64) :
+    readU64ListAux r b n h acc = readU64ListAux r b n h [] ++ acc := by
+  induction n generalizing acc with
+  | zero => rfl
+  | succ n ih =>
+    simp only [readU64ListAux]
+    rw [ih _ (_ :: acc), ih _ [_], List.append_assoc]
+    rfl
+
+theorem WordView.length {r : OleanRegion} (v : WordView r) : v.toList.length = v.size := by
+  obtain ⟨b,n,h⟩ := v
+  change (readU64ListAux r b n h []).length = n
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [readU64ListAux,readU64List_eq]
+    simp [ih]
+
+theorem WordView.get_eq {r : OleanRegion} (v : WordView r) (i : Nat) (hi : i < v.size) :
+    v.toList[i]? = some (v.get i hi) := by
+  obtain ⟨b,n,h⟩ := v
+  change i < n at hi
+  change (readU64ListAux r b n h [])[i]? = some (r.rdU64LeSafe (b+8*i) (by omega))
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    have hb : b+8*n ≤ r.bin.size := by omega
+    have len : (readU64ListAux r b n hb []).length = n :=
+      WordView.length (r := r) ⟨b,n,hb⟩
+    rw [readU64ListAux,readU64List_eq]
+    by_cases hl : i < n
+    · rw [List.getElem?_append_left (by omega)]
+      exact ih hb hl
+    · have : i = n := by omega
+      subst i
+      rw [List.getElem?_append_right (by omega),len,Nat.sub_self]
+      rfl
 
 private def copySliceAux (r : OleanRegion) (start : Nat) :
     (rem : Nat) → (h : start + rem ≤ r.bin.size) → List UInt8 → List UInt8
@@ -1355,8 +1410,14 @@ structure DecodedOleanModule where
   operational : OperationalBodies := {}
   deriving Repr
 
+private structure ModuleArrays (r : OleanRegion) where
+  isMod : Bool
+  names : r.WordView
+  infos : r.WordView
+  same : names.size = infos.size
+
 private def moduleArrays (region : OleanRegion)
-    (root : OleanRegion.CompactCtor) : OleanM (Bool × List UInt64 × List UInt64) := do
+    (root : OleanRegion.CompactCtor) : OleanM (ModuleArrays region) := do
   if root.hdr.tag != 0 then
     throw (.unexpectedTag root.off root.hdr.tag "ModuleData")
   if root.hdr.other != 7 then
@@ -1364,11 +1425,10 @@ private def moduleArrays (region : OleanRegion)
   if root.scalarLen < 1 then
     throw (.badScalarSize root.off root.scalarLen 1 "ModuleData")
   let isMod := (← liftOlean (region.ctorScalarByte root 0)) != 0
-  let cnPtrs ← liftOlean (region.readArray (← liftOlean (region.ctorObjPtr root 1)))
-  let ciPtrs ← liftOlean (region.readArray (← liftOlean (region.ctorObjPtr root 2)))
-  if cnPtrs.length != ciPtrs.length then
-    throw (.constCountMismatch cnPtrs.length ciPtrs.length)
-  return (isMod, cnPtrs, ciPtrs)
+  let cn ← liftOlean (region.arrayView (← liftOlean (region.ctorObjPtr root 1)))
+  let ci ← liftOlean (region.arrayView (← liftOlean (region.ctorObjPtr root 2)))
+  if h : cn.size = ci.size then return ⟨isMod, cn, ci, h⟩
+  else throw (.constCountMismatch cn.size ci.size)
 
 def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
     (consts : List DecodedConstant) (externs : List (KName × String))
@@ -1396,10 +1456,10 @@ def finishModule (region : OleanRegion) (isMod : Bool) (count : Nat)
 
 private def decodeModuleAfterRoot (region : OleanRegion) (maxFuel : Nat)
     (root : OleanRegion.CompactCtor) : OleanM DecodedOleanModule := do
-  let (isMod, _, ciPtrs) ← moduleArrays region root
-  let consts ← decodeConstListAux region maxFuel ciPtrs []
+  let ⟨isMod, _, ciPtrs,_⟩ ← moduleArrays region root
+  let consts ← decodeConstListAux region maxFuel ciPtrs.toList []
   let (externs, csimps, implementedBy, tags) ← decodeModuleEntries region maxFuel (← liftOlean (region.ctorObjPtr root 4))
-  return finishModule region isMod ciPtrs.length consts externs csimps implementedBy (directives := tags)
+  return finishModule region isMod ciPtrs.size consts externs csimps implementedBy (directives := tags)
 
 /-- Decode a complete `.olean` v4 binary into `DecodedOleanModule` with proved bounds safety,
     linear-time DAG memoization, and immediate cycle refusal. -/
@@ -1584,7 +1644,7 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     OleanM (ConeFile × ConeIndex) := do
   let fuel := r.bin.size / 8
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
-  let (isMod, names, ptrs) ← moduleArrays r root
+  let ⟨isMod, names, ptrs, same⟩ ← moduleArrays r root
   let (exts, rules, impl, tags) ← decodeModuleEntries r fuel (← liftOlean (r.ctorObjPtr root 4)) publicRules.isNone
   -- Drop code generation attributes before assembly. In particular an
   -- opaque extern's fallback must never become a transparent definition.
@@ -1592,13 +1652,13 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
   -- Automatic executable lookup retains public rewrite visibility.
   -- A private rewrite requires an explicit proof-bearing input.
   let rules := publicRules.getD rules
-  let mut slots := if file == 0 && names.length > 8 then
-    Table.large (.reserve names.length) else idx.slots
-  let mut ordinal := 0
-  for np in names, p in ptrs do
+  let mut slots := if file == 0 && names.size > 8 then
+    Table.large (.reserve names.size) else idx.slots
+  for h : ordinal in [:names.size] do
+    let np := names.get ordinal h.upper
+    let p := ptrs.get ordinal (by rw [← same]; exact h.upper)
     let n ← decodeName r fuel .empty np
     slots := slots.prepend n ⟨file, ordinal, p⟩
-    ordinal := ordinal + 1
   let mut edges := idx.edges
   for tag in tags do
     edges := edges.insert tag.head (tag.name :: (edges.lookup tag.head).getD [])
@@ -1607,8 +1667,8 @@ private def indexModule (r : OleanRegion) (file : Nat) (idx : ConeIndex)
     edges := edges.insert n (rule.targetConst :: rule.proofThm :: (edges.lookup n).getD [])
   for (n, target) in impl do
     edges := edges.insert n (target :: (edges.lookup n).getD [])
-  return (⟨r, isMod, ordinal, exts, rules, impl, tags, {}, [], file, [], 0, ""⟩,
-    ⟨slots, edges, idx.budget + ordinal + rules.length + impl.length + tags.length, idx.imported⟩)
+  return (⟨r, isMod, names.size, exts, rules, impl, tags, {}, [], file, [], 0, ""⟩,
+    ⟨slots, edges, idx.budget + names.size + rules.length + impl.length + tags.length, idx.imported⟩)
 
 def DecodedConstant.name : DecodedConstant → KName
   | .axiomInfo d | .thmSignature d | .defnInfo d .. | .thmInfo d .. | .opaqueInfo d .. | .quotInfo d .. => d.name
@@ -1870,12 +1930,13 @@ proof survived export is deferred until the carrier is actually opened. -/
 private def catalog (path : String) (r : OleanRegion) (compileRules : Bool) :
     OleanM (Array UInt64 × Source) := do
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
-  let (isMod, names, _) ← moduleArrays r root
-  if !isMod then return (#[],⟨path,r,names.length,false,[]⟩)
+  let ⟨isMod, names, _,_⟩ ← moduleArrays r root
+  if !isMod then return (#[],⟨path,r,names.size,false,[]⟩)
   let (_,rules,impl,tags) ← decodeModuleEntries r (r.bin.size / 8)
     (← liftOlean (r.ctorObjPtr root 4)) compileRules
-  let mut keys := Array.emptyWithCapacity names.length
-  for p in names do
+  let mut keys := Array.emptyWithCapacity names.size
+  for h : i in [:names.size] do
+    let p := names.get i h.upper
     let c ← liftOlean (r.readCtor p "Name")
     if c.hdr.other != 2 || c.scalarLen < 8 || !(c.hdr.tag == 1 || c.hdr.tag == 2) then
       throw (.unexpectedTag c.off c.hdr.tag "Name.str or Name.num")
@@ -1884,23 +1945,24 @@ private def catalog (path : String) (r : OleanRegion) (compileRules : Bool) :
     else throw (.truncatedObject c.off (c.off+32) r.bin.size)
   for n in rules.map (·.srcConst) ++ impl.map Prod.fst ++ tags.map (·.head) do
     keys := keys.push (routeHash n)
-  return (keys,⟨path,r,names.length,true,rules⟩)
+  return (keys,⟨path,r,names.size,true,rules⟩)
 
 private def exportedRules (src : Source) : OleanM (List KCsimpRule) := do
   if src.rules.isEmpty then return []
   let r := src.pub
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
-  let (_,names,ptrs) ← moduleArrays r root
+  let ⟨_,names,ptrs,same⟩ ← moduleArrays r root
   let witnesses := src.rules.map fun rule => (routeHash rule.proofThm,rule.proofThm)
   let mut stripped : Names := .small []
-  for p in names, ci in ptrs do
+  for valid : i in [:names.size] do
+    let p := names.get i valid.upper
     let c ← liftOlean (r.readCtor p "Name")
     if h : c.off + 32 ≤ r.bin.size then
       let key := r.rdU64LeSafe (c.off + 24) h
       if witnesses.any (·.1 == key) then
         let n ← decodeName r (r.bin.size / 8) .empty p
         if witnesses.contains (key,n) then
-          let info ← liftOlean (r.readCtor ci "ConstantInfo")
+          let info ← liftOlean (r.readCtor (ptrs.get i (by rw [← same]; exact valid.upper)) "ConstantInfo")
           if info.hdr.tag == 0 then stripped := stripped.insert n ()
     else throw (.truncatedObject c.off (c.off+32) r.bin.size)
   return src.rules.filter fun rule => !stripped.contains rule.proofThm
@@ -2213,7 +2275,6 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     else opts
   let (lib, localPaths) ← libraryFor ref opts inputs
   let paths := lib.map (·.index.paths) |>.getD #[]
-  let mut routes : Routes := {}
   let mut sources : Array Source := #[]
   let mut load := (lib.map (·.eager)).getD []
   let mut indexed := (lib.map (·.index.indexed)).getD 0
@@ -2223,6 +2284,10 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     for path in paths, i in [:paths.size] do
       if required.contains path then load := i :: load
   let rows ← scanPublic localPaths.toArray opts.workers true opts.compileRules snapshots project
+  -- Use the observed route counts, including rewrite heads. A fresh
+  -- import can contribute the entire toolchain in this batch.
+  let capacity := rows.foldl (fun n row => n + row.keys.size) 0
+  let mut routes : Routes := Std.HashMap.emptyWithCapacity capacity
   for row in rows do
     let i := paths.size + sources.size
     let some src := row.source | throw (IO.userError "missing public module")
