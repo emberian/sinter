@@ -1,7 +1,11 @@
 # Wide compiler benchmarks
 
-Run the entire collection with [run.py](run.py). All workloads are available for
-optimization, profiling and regression testing. Add a case to a pack's
+Use [run.py](run.py) for paired performance measurements. For broader
+compiler compatibility, see [the 2,451-repository source collection and
+757 generated native probes](Census.md).
+
+All workloads are available for optimization, profiling and regression testing.
+Add a case to a pack's
 `CASES` mapping and the default run picks it up. Each case exposes a pure
 `bench : Nat → Nat` with deterministic data generation, an input size and
 an observable result. There is no shared benchmark recurrence around the code.
@@ -12,6 +16,7 @@ an observable result. There is no shared benchmark recurrence around the code.
 | [Mixed workloads](mixed.py) | 16 | Streams, mutable algorithms, data structures, interpreters and persistent history. [Small-input oracles](mixed_reference.py) are independent Python implementations. |
 | [Lean upstream](upstream.py) | 16 | Pinned Lean 4.37.1 examples with scalar adapters, including iterators, persistent maps, vectors and compiler examples. See [oracles](upstream_reference.py). |
 | [Sinter internals](compiler.py) | 10 | Real [SSA and control-flow](compiler/SSA.lean) and [ANF, ownership and lowering](compiler/ANF.lean) operations on generated inputs. Includes constructing the IR and reading the results. |
+| [External projects](projects/) | 24 | [Algorithms and numerics](projects/data.py), [puzzles and simulations](projects/puzzle.py) and [text processing](projects/text.py). The 20 projects contribute 36 unmodified files. |
 
 ## Run
 
@@ -44,7 +49,9 @@ lake env python3 tests/wide/run.py --upstream-json /tmp/wide-upstream.json \
   --zoo .lake/community-zoo --output .lake/wide --rounds 6
 ```
 
-Omit `--pack` for all programs, or repeat it to debug specific packs.
+Omit `--pack` for every configured pack. Without `--projects` this
+uses the original 62. Supply a verified source directory to add all 24
+project workloads. Use `--case` and `--pack` repeatedly for focused runs.
 `--jobs` controls parallel builds. Timing is serial within one invocation.
 Use `--cpu N` to pin timed processes to an available CPU. The default
 `--phase both` builds, checks, measures and writes reports. Separate
@@ -54,6 +61,23 @@ runner records failures and exits nonzero when a case fails. Inspect
 `results.csv` even after a nonzero exit. The matrix benchmark includes
 `dbgTraceIfShared`. The [sharing gate](../run_trace_shared.sh) also
 exercises live aliases that must print a diagnostic.
+
+### Stage the external projects
+
+```sh
+python3 tests/wide/stage_projects.py --list
+python3 tests/wide/stage_projects.py --fetch .lake/project-sources
+python3 tests/wide/stage_projects.py --verify .lake/project-sources
+lake env python3 tests/wide/run.py --pack projects --projects .lake/project-sources \
+  --allow-ffi --output .lake/wide-projects
+```
+
+The runner compiles the pinned dependency files in order. Each workload
+gets a separate module directory. Ray shading uses the upstream
+`Float.pow` through libm. The explicit `--allow-ffi` applies only to cases
+that declare a library, currently just that one. It trusts the specified
+C prototypes. Without the flag, the unresolved external remains visible
+in the results. The other 23 clients require no shared library opt-in.
 
 ### Supply a library's theorems
 
@@ -132,3 +156,19 @@ profiled input. It attributes each executed guest instruction once to
 a native symbol and checks the sum against Callgrind's total. The CSV
 reports full-input CPU deficits next to the smaller profiling count.
 A symbol's instruction share need not equal its elapsed-time share.
+
+### Representation regressions
+
+Run the [word and constructor controls](../run_representation_checks.sh)
+and [raw position controls](../run_raw_positions.sh) with `lake env bash`.
+They check list and array boundaries, partial application of Int constructors,
+decimal conversion beyond the tagged range, canonical NaN bit conversions,
+UTF-8 positions and custom array indexing dictionaries. The
+[wide callback gate](../run_wide_callback.sh) compares actual process
+outputs across worker counts. The [array snapshot gate](../run_array_snapshot.sh)
+checks ownership and aliasing across branch dispatch.
+
+The ordinary `String.Pos.Raw.get!` fallback uses Lean's exposed traversal.
+Invalid positions yield the kernel default. The stock C wrapper may also
+print a panic diagnostic. The fallback declines the explicit
+`--fast-panic` path. Valid offsets are the intended application domain.

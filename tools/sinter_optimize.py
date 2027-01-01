@@ -70,6 +70,7 @@ run_cmd liftTermElabM do
 
         def save(compiled=None):
             data.update(compiledEntry=compiled, allowPartial=args.allow_partial, stagesMs=stages,
+                        allowFfi=args.allow_ffi, linkLibs=args.link_lib,
                         totalMs=round(1000 * (time.perf_counter() - started), 3))
             if args.report:
                 args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +99,10 @@ run_cmd liftTermElabM do
                    "--exe", "--verify", "--no-catalog", "--jobs", str(args.jobs), "-o", executable]
             if args.allow_partial:
                 cmd.append("--allow-partial")
+            if args.allow_ffi:
+                cmd.append("--allow-ffi")
+                for library in args.link_lib:
+                    cmd.extend(["--link-lib", library])
             execute("native" if generated else "original", cmd)
 
         try:
@@ -135,9 +140,15 @@ def main():
     parser.add_argument("--lean", default="lean")
     parser.add_argument("--sinterc")
     parser.add_argument("--allow-partial", action="store_true")
+    parser.add_argument("--allow-ffi", action="store_true",
+                        help="trust extern prototypes and enable native linking")
+    parser.add_argument("--link-lib", action="append", default=[],
+                        help="shared library for --allow-ffi, repeatable")
     parser.add_argument("--require-change", action="store_true",
                         help="fail rather than returning the original executable")
     args = parser.parse_args()
+    if args.link_lib and not args.allow_ffi:
+        parser.error("--link-lib requires --allow-ffi")
     if args.block_width != 0 and not (2 <= args.block_width <= 64):
         parser.error("expected a block width of 0 or 2–64")
     if args.plan_only and not args.report:

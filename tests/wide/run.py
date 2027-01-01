@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(1, str(HERE.parent))
-PACKS = ('community', 'compiler', 'mixed', 'upstream')
+PACKS = ('community', 'compiler', 'mixed', 'upstream', 'projects')
 MAIN = """
 def main (args : List String) : IO Unit := do
   IO.println (bench (args.headD "0").toNat!)
@@ -72,9 +72,40 @@ def invoke(cmd, directory, env, log, timeout):
     return (time.perf_counter() - start) * 1000
 
 
-def inputs(work, case, env, args):
+def project_sources(case):
+    if 'repo' not in case:
+        return {}
+    from projects import pins
+    return pins(case)
+
+
+def project_objects(work, case, env, args, command):
+    from projects import checked, path_for
+    if not args.projects:
+        raise ValueError('projects needs --projects pointing to the verified sources')
+    # Isolate equal module names across projects. Never put the checkout
+    # on LEAN_PATH or load any of its build tools or prebuilt artifacts.
+    tag = digest(json.dumps(project_sources(case)).encode())
+    local = work / tag
+    objects = []
+    for i, unit in enumerate(case['units']):
+        data = checked(args.projects/path_for(case, unit), case['digest'][unit])
+        src = local / (unit+'.lean')
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(data)
+        obj = src.with_suffix('.c')
+        command('dependency-'+str(i), [args.lean, '-R', local, '-Dcompiler.postponeCompile=false',
+                '-o', src.with_suffix('.olean'), '-c', obj, src], dict(env, LEAN_PATH=str(local)))
+        objects.append(obj)
+    env['LEAN_PATH'] = str(local) + os.pathsep + env['LEAN_PATH']
+    return objects
+
+
+def inputs(work, case, env, args, command):
     """Prepare the same Lean source for stock and all Sinter paths."""
     (work / 'Work.lean').write_text(case['source'] + '\n' + MAIN)
+    if 'repo' in case:
+        return project_objects(work, case, env, args, command)
     objects = []
     if project := case.get('project'):
         if not args.zoo:
@@ -98,8 +129,13 @@ def build(item):
                source=digest(case['source'].encode()), build_ms={}, errors={}, images={})
     if 'expected' in case:
         row['expected'] = case['expected']
-    if 'project' in case:
+    if 'repo' in case:
+        row.update(project=case['repo'], pins=project_sources(case))
+    elif 'project' in case:
         row['project'] = case['project']
+
+    libraries_for_case = case.get('link_libs', []) if args.allow_ffi else []
+    row['link_libs'] = libraries_for_case
 
     def command(stage, cmd, context=env):
         row['build_ms'][stage] = invoke(cmd, work, context, stage+'.log', args.build_timeout)
@@ -122,8 +158,8 @@ def build(item):
         row['images'][label] = dict(bytes=path.stat().st_size, sha=digest(path.read_bytes()))
 
     try:
-        objects = inputs(work, case, env, args)
-        row['imports'] = {str(p.name): digest(p.with_suffix('.olean').read_bytes()) for p in objects}
+        objects = inputs(work, case, env, args, command)
+        row['imports'] = {(str(p.relative_to(work)) if 'repo' in case else p.name): digest(p.with_suffix('.olean').read_bytes()) for p in objects}
         command('front', [args.lean, '-Dcompiler.postponeCompile=false', '-o', 'Work.olean',
                           '-c', 'Work.c', 'Work.lean'])
     except Exception as exc:
@@ -141,7 +177,7 @@ def build(item):
             row['errors']['stock'] = str(exc)
         if not args.stock_only:
             variants = [('ordinary', ['--attempts', '0']), ('auto', [])]
-            modules = args.packs.get(case.get('project'))
+            modules = args.packs.get(row.get('project'))
             if modules:
                 variants.append(('auto_laws', ['--laws', modules[-1]]))
             for label, extra in variants:
@@ -151,6 +187,10 @@ def build(item):
                            'Work', '--entry', 'bench', '--allow-partial',
                            '--lean', args.lean, '--sinterc', args.sinterc,
                            '--report', report, *extra, '-o', label]
+                    if libraries_for_case:
+                        cmd.append('--allow-ffi')
+                        for library in libraries_for_case:
+                            cmd.extend(['--link-lib',library])
                     if label == 'auto_laws':
                         with tempfile.TemporaryDirectory(dir=work) as target:
                             command(label, cmd, libraries(modules, Path(target)))
@@ -203,6 +243,8 @@ def measure(item):
     pack, name, case, args = item
     work = args.output / pack / name
     row = json.loads((work/'build.json').read_text())
+    if row.get('pins', {}) != project_sources(case):
+        raise ValueError(f'stale pinned modules for {name}')
     if (row['source'],row['n'],row['small']) != (digest(case['source'].encode()),case['n'],case.get('small',17)):
         raise ValueError(f'stale input {name}')
     if 'expected' in case:
@@ -325,6 +367,10 @@ def main():
     ap.add_argument('--phase', choices=('build','measure','both','report'), default='both')
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--zoo', type=Path)
+    ap.add_argument('--allow-ffi', action='store_true',
+                    help='trust typed externs on cases explicitly declaring shared libraries')
+    ap.add_argument('--projects', type=Path, help='verified sources from stage_projects.py')
+    ap.add_argument('--case', action='append', help='restrict to a case name, repeatable')
     ap.add_argument('--laws', type=Path, help='JSON mapping projects to ordered Lean law modules')
     ap.add_argument('--upstream-json', type=Path)
     ap.add_argument('--lean', default='lean')
@@ -353,14 +399,22 @@ def main():
                 for seq in args.packs.values()):
             ap.error('expected a project map with nonempty lists of simple law module names')
     items=[]
-    for pack in dict.fromkeys(args.pack or PACKS):
+    selection = args.pack or [p for p in PACKS if p != 'projects' or args.projects]
+    for pack in dict.fromkeys(selection):
         cases=load_pack(pack,args)
         items.extend((pack,n,cases[n],args) for n in sorted(cases))
+    if args.case:
+        wanted = set(args.case)
+        items = [i for i in items if i[1] in wanted]
+        missing = wanted - {i[1] for i in items}
+        if missing:
+            ap.error(f'unknown cases in selected packs {sorted(missing)}')
     if args.phase == 'report':
         rows = []
         for pack,name,case,_ in items:
             row = json.loads((args.output/pack/name/'result.json').read_text())
-            if (row['source'],row['n']) != (digest(case['source'].encode()),case['n']):
+            if (row.get('pins', {}) != project_sources(case) or
+                    (row['source'],row['n']) != (digest(case['source'].encode()),case['n'])):
                 raise ValueError(f'stale measurements for {name}')
             rows.append(row)
         summary(rows,args.output)
