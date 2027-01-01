@@ -24,9 +24,6 @@ structure Answer where
 private def miss (goal : Expr) (n : Nat) (exhausted := false) : Answer :=
   {remaining := n, missing := #[goal], exhausted}
 
-private def success (proof : Expr) (remaining : Nat) : Answer :=
-  {proof := some proof, remaining}
-
 /-- A candidate may instantiate its own fresh variables only. Any
     evidence escaping the sandbox must be fully instantiated. -/
 private def isolated {α : Type} (act : MetaM (Option α)) : MetaM (Option α) :=
@@ -51,95 +48,7 @@ private def closedDecision (goal : Expr) : MetaM (Option Expr) := isolated do
   check pf
   return some pf
 
-private def joinMissing (a b : Array Expr) :=
-  b.foldl (fun xs x => if xs.contains x then xs else xs.push x) a
-
-/-- Cycles block this particular derivation. An independent provider
-    can still solve the same goal. Do not prefer circular explanations. -/
-private def better (path : List Expr) (best : Option Answer) (trial : Answer) : Option Answer :=
-  if trial.missing.isEmpty || trial.missing.any path.contains then best else
-    match best with
-    | none => some trial
-    | some prev =>
-      if trial.missing.size < prev.missing.size then some trial else best
-
 private abbrev Recur := Expr → Nat → MetaM Answer
-
-/-- Match the conclusion first. Recurse only on ground premises. A
-    provider with an unconstrained variable is not a license to guess. -/
-private def applyProvider (recur : Recur) (goal : Expr) (name : Name)
-    (budget : Nat) : MetaM (Option Answer) := withoutModifyingState <| withNewMCtxDepth do
-  let thm ← mkConstWithFreshMVarLevels name
-  let (args,_,conclusion) ← forallMetaTelescope (← inferType thm)
-  unless ← withReducible (isDefEq conclusion goal) do return none
-  let mut pending := #[]
-  for arg in args do
-    if ← arg.mvarId!.isAssigned then continue
-    let premise ← instantiateMVars (← inferType arg)
-    if premise.hasMVar || !(← isProp premise) then return none
-    pending := pending.push (arg,premise)
-  let mut out : Answer := {remaining := budget, used := #[name]}
-  for (arg,premise) in pending do
-    let ans ← recur premise out.remaining
-    out := {out with
-      remaining := ans.remaining, used := out.used ++ ans.used, reused := out.reused + ans.reused
-      missing := joinMissing out.missing ans.missing, exhausted := ans.exhausted}
-    -- A prefix of a conjunction is not a sufficient condition.
-    if ans.exhausted then return some (miss goal out.remaining true)
-    if let some pf := ans.proof then arg.mvarId!.assign pf
-  if !out.missing.isEmpty then return some out
-  let pf ← instantiateMVars (mkAppN thm args)
-  if pf.hasMVar then return some (miss goal out.remaining)
-  unless ← isDefEq (← inferType pf) goal do return some (miss goal out.remaining)
-  return some {out with proof := some pf}
-
-private def search (goal : Expr) (budget : Nat) (path : List Expr) (recur : Recur) :
-    MetaM Answer := do
-  if budget == 0 then return miss goal 0 true
-  let mut left := budget - 1
-  if path.contains goal then return miss goal left
-  let head := ObservationLibrary.head? goal
-  for h in ← getLCtx do
-    if h.isImplementationDetail || h.type.hasMVar then continue
-    unless ← isProp h.type do continue
-    if left == 0 then return miss goal 0 true
-    left := left - 1
-    if h.type == goal || (← isDefEq h.type goal) then
-      return success h.toExpr left
-  if let some (_,x,y) ← matchEq? goal then
-    if left == 0 then return miss goal 0 true
-    left := left - 1
-    if ← isDefEq x y then return success (← mkEqRefl x) left
-  let mut best := none
-  if let some key := head then
-    for name in ObservationLibrary.supplies (← getEnv) key do
-      if left == 0 then return {best.getD (miss goal 0) with remaining := 0, exhausted := true}
-      left := left - 1
-      if let some ans ← applyProvider recur goal name left then
-        left := ans.remaining
-        if ans.proof.isSome then return ans
-        if ans.exhausted then
-          return {best.getD ans with remaining := left, exhausted := true}
-        best := better (goal :: path) best ans
-  if !goal.hasFVar then
-    if left == 0 then return {best.getD (miss goal 0) with remaining := 0, exhausted := true}
-    left := left - 1
-    if let some pf ← closedDecision goal then return success pf left
-  return {(best.getD (miss goal left)) with remaining := left}
-
-/-- Only successful, fully instantiated subproofs are reusable within
-    this one local context. Retain the proof DAG, without recursively
-    copying the trace at each hit. A hit still costs one visit. -/
-private def bounded (memo : IO.Ref (Std.HashMap Expr Expr)) : Nat → List Expr → Recur
-  | 0, _, goal, budget => pure (miss goal budget true)
-  | depth+1, path, goal, budget => do
-    if budget == 0 then return miss goal 0 true
-    if let some pf := (← memo.get)[goal]? then
-      return {proof := some pf, remaining := budget-1, reused := 1}
-    let out ← search goal budget path (bounded memo depth (goal :: path))
-    if let some pf := out.proof then
-      if !pf.hasMVar && !pf.hasLooseBVars then memo.modify (·.insert goal pf)
-    return out
 
 private def capHeartbeats {α : Type} (n : Nat) (x : MetaM α) : MetaM α :=
   controlAt CoreM fun run =>
@@ -149,7 +58,7 @@ private def capHeartbeats {α : Type} (n : Nat) (x : MetaM α) : MetaM α :=
     failures). Independent depth and heartbeat caps protect against
     growing terms, expensive definitional equality and closed decisions.
     The caller may share a budget across sites by threading remaining. -/
-def solve (goal : Expr) (budget : Nat) : MetaM Answer := do
+private def protect (goal : Expr) (budget : Nat) (act : Recur) : MetaM Answer := do
   let goal ← instantiateMVars goal
   if goal.hasMVar || goal.hasLooseBVars then return {remaining := budget}
   let used := (← IO.getNumHeartbeats) - (← getInitHeartbeats)
@@ -159,7 +68,7 @@ def solve (goal : Expr) (budget : Nat) : MetaM Answer := do
   withoutModifyingState <| withNewMCtxDepth <| tryCatchRuntimeEx
     (capHeartbeats cap do
       if !(← isProp goal) then return {remaining := budget}
-      let out ← bounded (← IO.mkRef {}) 32 [] goal budget
+      let out ← act goal budget
       if let some pf := out.proof then
         if pf.hasMVar || pf.hasLooseBVars then return miss goal out.remaining
         check pf
@@ -168,5 +77,285 @@ def solve (goal : Expr) (budget : Nat) : MetaM Answer := do
     fun ex => do
       if ex.isMaxHeartbeat || ex.isMaxRecDepth then return miss goal 0 true
       throw ex
+
+/-! ## Tabled resolution of ground propositions
+
+Demand drives expansion. A table cell is scheduled exactly once and holds
+all rules waiting for it. Each successful cell fires once. Cycles without
+a seed cannot fire. The table lives for one call, so local hypotheses,
+universe assignments and temporary alternatives never cross that call.
+There are no answer substitutions to enumerate in this fragment.
+-/
+
+namespace Tabled
+
+/-- Public diagnostics count the whole search, including dead alternatives.
+    The Answer.used trace counts only the chosen proof or conditional route. -/
+structure Stats where
+  goals : Nat := 0
+  waits : Nat := 0
+  wakes : Nat := 0
+  lets : Nat := 0
+  deriving Repr, Inhabited
+
+/-- Left entries are ground arguments. Right entries request the proof
+    for a ground premise. No fresh metavariable may enter the table. -/
+private structure Rule where
+  name : Name
+  fn : Expr
+  args : Array (Expr ⊕ Expr)
+  needs : Array Expr
+  deriving Inhabited
+
+private def matchRule (goal : Expr) (name : Name) : MetaM (Option Rule) := isolated do
+  let thm ← mkConstWithFreshMVarLevels name
+  let (params,_,target) ← forallMetaTelescope (← inferType thm)
+  unless ← withReducible (isDefEq target goal) do return none
+  let fn ← instantiateMVars thm
+  if fn.hasMVar then return none
+  let mut args := #[]
+  let mut needs := #[]
+  for x in params do
+    if ← x.mvarId!.isAssigned then
+      let v ← instantiateMVars x
+      if v.hasMVar then return none
+      args := args.push (.inl v)
+    else
+      let p ← instantiateMVars (← inferType x)
+      if p.hasMVar || !(← isProp p) then return none
+      args := args.push (.inr p)
+      needs := needs.push p
+  return some ⟨name,fn,args,needs⟩
+
+private inductive Evidence where
+  | requested
+  | fact (proof : Expr)
+  | via (rule : Rule)
+  deriving Inhabited
+
+private structure Cell where
+  answer : Option Evidence := none
+  waits : Array Nat := #[]
+  branched : Bool := false
+  deriving Inhabited
+
+private structure Wait where
+  parent : Expr
+  rule : Rule
+  left : Nat
+  deriving Inhabited
+
+private structure Chart where
+  left : Nat
+  cells : Std.HashMap Expr Cell := {}
+  /-- FIFO queues of demanded and answered subgoals respectively. -/
+  demanded : Array (Expr × Nat) := #[]
+  answers : Array Expr := #[]
+  cursor : Nat := 0
+  continuations : Array Wait := #[]
+  cutoff : Bool := false
+  reused : Nat := 0
+  stats : Stats := {}
+  deriving Inhabited
+
+private abbrev M := StateT Chart MetaM
+
+private def spend : M Bool := do
+  if (← get).left == 0 then
+    modify fun s => {s with cutoff := true}
+    return false
+  modify fun s => {s with left := s.left-1}
+  return true
+
+private def cell (p : Expr) : M Cell := do
+  return (← get).cells.getD p {}
+
+private def edit (p : Expr) (f : Cell → Cell) : M Unit :=
+  modify fun s => {s with cells := s.cells.modify p f}
+
+private def demand (p : Expr) (depth : Nat) : M Bool := do
+  unless ← spend do return false
+  if (← get).cells.contains p then
+    modify fun s => {s with reused := s.reused+1}
+  else
+    modify fun s => {s with
+      cells := s.cells.insert p {}
+      demanded := s.demanded.push (p,depth)
+      stats := {s.stats with goals := s.stats.goals+1}}
+  return true
+
+private def answer (p : Expr) (ev : Evidence) : M Unit := do
+  if (← cell p).answer.isSome then return
+  edit p fun c => {c with answer := some ev}
+  modify fun s => {s with answers := s.answers.push p}
+
+/-- Every edge prepaid one visit on insertion. A waiting conjunction
+    decrements once per occurrence, including repeated premises. -/
+private def propagate : M Unit := do
+  while (← get).cursor < (← get).answers.size do
+    let s ← get
+    let p := s.answers[s.cursor]!
+    modify fun t => {t with cursor := t.cursor+1}
+    for i in (← cell p).waits do
+      let w := (← get).continuations[i]!
+      if (← cell w.parent).answer.isSome then continue
+      modify fun t => {t with
+        continuations := t.continuations.modify i (fun v => {v with left := v.left-1})
+        stats := {t.stats with wakes := t.stats.wakes+1}}
+      if w.left == 1 then answer w.parent (.via w.rule)
+
+private def subscribe (p : Expr) (depth : Nat) (r : Rule) : M Unit := do
+  let mut missing := #[]
+  for sub in r.needs do
+    unless ← demand sub (depth+1) do return
+    if (← cell sub).answer.isNone then missing := missing.push sub
+  if missing.isEmpty then
+    answer p (.via r)
+    return
+  let i := (← get).continuations.size
+  modify fun s => {s with
+    continuations := s.continuations.push ⟨p,r,missing.size⟩
+    stats := {s.stats with waits := s.stats.waits + missing.size}}
+  edit p fun c => {c with branched := true}
+  for sub in missing do edit sub fun c => {c with waits := c.waits.push i}
+
+private def expand (p : Expr) (depth : Nat) : M Unit := do
+  if depth ≥ 32 then
+    modify fun s => {s with cutoff := true}
+    return
+  for h in ← getLCtx do
+    if h.isImplementationDetail || h.type.hasMVar then continue
+    unless ← isProp h.type do continue
+    unless ← spend do return
+    if h.type == p || (← isDefEq h.type p) then
+      answer p (.fact h.toExpr)
+      return
+  if let some (_,x,y) ← matchEq? p then
+    unless ← spend do return
+    if ← isDefEq x y then
+      answer p (.fact (← mkEqRefl x))
+      return
+  if let some key := ObservationLibrary.head? p then
+    for name in ObservationLibrary.supplies (← getEnv) key do
+      unless ← spend do return
+      if let some rule ← matchRule p name then
+        subscribe p depth rule
+        if (← cell p).answer.isSome then return
+
+private def saturate (root : Expr) : M Unit := do
+  unless ← demand root 0 do return
+  let mut i := 0
+  while i < (← get).demanded.size do
+    let (p,k) := (← get).demanded[i]!
+    i := i+1
+    expand p k
+    propagate
+    if (← cell root).answer.isSome then return
+    if (← get).cutoff && (← get).left == 0 then return
+  -- Delay expensive closed decisions until cheap positive inference
+  -- quiesces. Start with leaves, letting their proofs wake parents.
+  for (p,_) in (← get).demanded.reverse do
+    if p.hasFVar || (← cell p).answer.isSome then continue
+    unless ← spend do return
+    if let some pf ← closedDecision p then
+      answer p (.fact pf)
+      propagate
+      if (← cell root).answer.isSome then return
+
+
+private structure Route where
+  seen : ExprSet
+  used : Array Name
+  missing : Array Expr
+
+/-- Record each chosen cell once. Never expand a shared proof tree
+    to extract a trace, even when the route is conditional. -/
+private def route (s : Chart) (root : Expr) : Option Route := do
+  let mut missing := #[]
+  let mut used := #[]
+  let mut seen : ExprSet := {}
+  let mut todo := [root]
+  while !todo.isEmpty do
+    let p::rest := todo | break
+    todo := rest
+    if seen.contains p then continue
+    seen := seen.insert p
+    let ev ← (← s.cells[p]?).answer
+    match ev with
+    | .requested => missing := missing.push p
+    | .via r =>
+      used := used.push r.name
+      todo := r.needs.toList ++ todo
+    | .fact _ => pure ()
+  return ⟨seen,used,missing⟩
+
+/-- Dependency order is the order of publication. Each non-root
+    proof gets one let binding. Never install a hypothetical leaf. -/
+private def certificate (s : Chart) (root : Expr) : Option (Expr × Array Name × Nat) := do
+  let selected ← route s root
+  let mut slots : Std.HashMap Expr Nat := {}
+  let mut bindings : Array (Expr × Expr) := #[]
+  for p in s.answers do
+    unless selected.seen.contains p do continue
+    let ev ← (← s.cells[p]?).answer
+    let term ← match ev with
+      | .requested => none
+      | .fact pf => pure pf
+      | .via r => do
+        let args ← r.args.mapM fun a => do
+          match a with
+          | .inl x => pure x
+          | .inr sub =>
+            let j ← slots[sub]?
+            pure (mkBVar (bindings.size - j - 1))
+        pure (mkAppN r.fn args)
+    if p == root then
+      let pf := bindings.foldr (fun (ty,v) b => Expr.letE `evidence ty v b false) term
+      return (pf,selected.used,bindings.size)
+    slots := slots.insert p bindings.size
+    bindings := bindings.push (p,term)
+  none
+
+/-- Propagate hypothetical leaves in a private copy of a quiescent
+    chart. This reuses the waiting graph to recover even a condition
+    behind a recursive component. Prefer open facts to closed blockers
+    (including False). No circular route can fire without a leaf.
+    A conditional answer is replayed under precisely these hypotheses
+    by ObservationAbduction before it can become a theorem. -/
+private def explain (root : Expr) : M Answer := do
+  let s ← get
+  if s.cutoff then return miss root s.left true
+  for openFirst in [true,false] do
+    for (p,_) in s.demanded do
+      if p.hasFVar != openFirst then continue
+      let c ← cell p
+      unless c.branched || c.answer.isSome do answer p .requested
+    propagate
+    if let some r := route (← get) root then
+      unless r.missing.isEmpty do
+        return {remaining := s.left, used := r.used, missing := r.missing}
+  return miss root s.left
+
+private def result (root : Expr) (budget : Nat) (stats : IO.Ref Stats) : MetaM Answer := do
+  let (_,s) ← (saturate root).run {left := budget}
+  stats.set s.stats
+  let some (proof,used,n) := certificate s root | return (← (explain root).run s).1
+  stats.set {s.stats with lets := n}
+  return {remaining := s.left, proof := some proof, used, reused := s.reused}
+
+end Tabled
+
+/-- One unit per demanded goal occurrence, including reused ones, plus
+    one per attempted local, provider, equality or decision edge. A wait
+    reserves its eventual wake when the premise is demanded. -/
+def solveTabledWithStats (goal : Expr) (budget : Nat) : MetaM (Answer × Tabled.Stats) := do
+  let stats ← IO.mkRef ({} : Tabled.Stats)
+  let a ← protect goal budget fun g left => Tabled.result g left stats
+  return (a,← stats.get)
+
+def solveTabled (goal : Expr) (budget : Nat) : MetaM Answer := do
+  return (← solveTabledWithStats goal budget).1
+
+def solve (goal : Expr) (budget : Nat) : MetaM Answer := solveTabled goal budget
 
 end Sinter.Elab.ObservationDischarge

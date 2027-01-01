@@ -102,7 +102,18 @@ synthesize_observations_for priceIfValid
 
 The opt-in command walks the entry’s definition dependencies before
 erasure. It considers up to 512 project definitions, skips existing csimp
-replacements, and reports how many candidates it tried and installed.
+replacements, and separates installed rules from proposals blocked by
+the source axiom policy and attempts that produced no replacement.
+Use `set_option trace.Sinter.observation true` to see individual
+strategy refusals. A blocked proposal hasn't passed publication checks.
+For a source rejected because of `Classical.choice`, inspect one chain
+with `#sinter_axiom_path myFunction to Classical.choice`. The diagnostic
+uses Lean's transitive axiom summaries and searches visible declarations
+for up to 65,536 dependency edges. An imported summary can report a
+dependency whose path is hidden. A path describes dependencies of the
+declaration, including its type and proofs. It does not imply that
+execution reaches those declarations.
+
 Use `synthesize_observation valid as fastValid` instead to request one
 particular replacement with diagnostics on unsupported inputs. For a
 separate compilation unit, import the original program into a module
@@ -214,6 +225,52 @@ including a large untaken branch. A newly introduced right fold can use
 linear stack. The input-only route declines that case. Counted residuals
 use tail recursion and projected right folds use a reversed left fold,
 which can cost temporary storage.
+
+## Finite decisions with dynamic payloads
+
+The selector strategy specializes decisions such as `x % 4` while
+retaining arbitrary natural input values in the leaves. The
+[selector fixture](../ObservationSelector.lean) covers repeated keys,
+noncommuting updates, independent selectors and large payloads. If one
+modulus divides another on the same dividend, the finer decision can
+supply both. Treating independent inputs as correlated would be unsound.
+
+The current search allows up to eight distinct selectors and 32 joint
+cases after coalescing. It recognizes standard Nat remainder with a
+literal modulus from 2 to 32 inside a Nat client containing a conditional,
+list constructor or list fold. The dividend can be an argument or a
+quotient of an argument by a positive constant, such as `(x / 10) % 10`.
+Moving an arbitrary function call ahead of a branch could introduce
+expensive work on an untaken path. It accepts branches reducible
+to literals or inputs plus limited offsets. Each case must pass kernel
+conversion and the assembled theorem must pass the ordinary csimp check.
+See [proof scheme](../../Sinter/Core/ObservationSelector.lean) and
+[generator](../../Sinter/Elab/ObservationSelector.lean).
+
+Use `synthesize_selector f as fast` for a named proposal or
+`synthesize_observations_for entry` for ordinary discovery. When
+investigating the search space, keep distinct implementations even if
+they solve the same proof goal.
+
+```lean
+import Sinter.Elab.ObservationFinite
+
+def priced (x : Nat) :=
+  (([3,2,7,1] : List Nat).zipIdx (x % 4)).foldl (fun a p => a + p.2 * p.1) 0
+
+trial_observations priced as plan
+#print plan_selector
+#print plan_recurrence
+example : plan_recurrence = plan_selector :=
+  plan_recurrence_correct.symm.trans plan_selector_correct
+```
+
+[Trials](../ObservationChoices.lean) build one proposal per successful
+strategy, including proofs and named functions, without installing a
+replacement. Compare them with the original on the actual workload.
+An explicit client can call its preferred implementation. Ordinary
+entry discovery still stops at the first checked strategy. The strategy
+order is abduction, recurrence, finite predicates, then selectors.
 
 ## Which contract to use
 
@@ -346,7 +403,8 @@ Run on a configured Lean build host from the repository root.
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
   Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule} \
-  Sinter.Core.{ObservationDifference,ObservationResume} Sinter.Jit.OpenQuery
+  Sinter.Core.{ObservationDifference,ObservationResume} \
+  Sinter.Jit.Open{Query,Boolean,Decision,Network,Deadline,Invalidation}
 lake env bash tests/run_observation_contracts.sh
 ```
 

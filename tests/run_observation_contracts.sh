@@ -10,7 +10,8 @@ mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Finite,Fold,Recurrence,Resume,Array,Branch,Affine,SideInfo,World} \
     tests/Observation{Graph,Flow,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
-    tests/Observation{Discharge,Abduction,DispatchSearch} tests/Open{Resume,Query} \
+    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices} \
+    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Deadline,Invalidation} \
     tests/StreamObservation tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done

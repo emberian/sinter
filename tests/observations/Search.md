@@ -62,6 +62,7 @@ The general search procedure makes no claim of finding weakest conditions.
 |---|---|
 | solved | Search constructed a proof for this caller. Publication separately checks the generated definition and theorem. |
 | conditional | One route works under the reported conjunction. Its satisfiability and cost remain separate questions. |
+| refuted | Every matched route had a provably false closed premise. This says nothing about other implementations of the function. |
 | exhausted | The structural, proof-depth or reduction budget was insufficient. Any partial diagnostics are advisory. |
 | no_match | No route in the supported fragment succeeded. Other implementations may exist. |
 
@@ -74,14 +75,17 @@ These bounds are not hard real-time guarantees. In particular pretty
 printing, parsing imports, publication and kernel checking are separate
 costs. The entry walker can start a separate query for each candidate.
 
-[Discharge](../../Sinter/Elab/ObservationDischarge.lean) uses fresh theorem
-metavariables, a fixed caller context and a per-solve table of completed
-subproofs. A table hit costs a visit. A cycle alone cannot justify a
-proof. Unknowns, failed alternatives and exhausted searches are not
-memoized as negative facts. Unconstrained non-proof parameters and
-dependent premises with outstanding metavariables decline. This is
-bounded backward chaining with successful-subgoal memoization. It does
-not implement general recursive tabling or completeness.
+[Discharge](../../Sinter/Elab/ObservationDischarge.lean) maintains a
+per-solve table of fully instantiated propositions in one local context.
+A provider waits on all its prerequisites. When the last one acquires
+evidence, it can wake the parent. Recursive consumers can subscribe to
+an unfinished goal. A cycle without a base fact supplies no proof.
+A separate pass over the waiting graph finds potential missing facts.
+Only the winning proof is reconstructed, with explicit lets for shared
+subproofs. Temporary theorem assignments never enter the table.
+See [cycle, diamond and late fact tests](../ObservationTabling.lean).
+The current implementation has no enumeration of general higher-order
+answer substitutions. Unknowns and exhaustion are inconclusive.
 
 [Abduction](../../Sinter/Elab/ObservationAbduction.lean) can lift a matched
 application into its consumer by congruence. It checks the top-level
@@ -95,28 +99,54 @@ registers a theorem in the library, never an unconditional csimp rule.
 
 ## A read-only loop for tools
 
-After compiling trusted project modules and `Sinter.Elab.ObservationSession`,
-start a single-snapshot worker from the project root.
+Start a single-snapshot worker from the project root after compiling
+`Sinter.Elab.ObservationSession` and a trusted module containing the
+declarations to inspect.
 
 ```sh
 lake env python3 tools/observation_session.py MyProject.Queries
 ```
 
 The ready line includes protocol version 1. Write one JSON object per
-line, with a fully qualified declaration name and optional id and budget.
+line on stdin. The original inspect request still works. Use fully
+qualified names. The id and budget are optional.
 
 ```json
 {"id":1,"name":"Demo.bill","budget":128}
+{"op":"capabilities"}
+{"op":"rules","name":"Demo.fee","offset":0,"limit":16}
+{"op":"rule","name":"Demo.below"}
+{"op":"batch","items":[{"name":"Demo.bill"},{"name":"Demo.bill","budget":1}]}
 ```
 
-Each success has an id, ok=true and a result object. Inspect status,
-attempts, visited and spent first. A route adds the selected site,
-offer, instantiated premises, local guards, residual, missing facts and
-supply trace. Text fields describe expressions for inspection only.
-The worker takes no source input and cannot publish rewrites. Close stdin
-to exit. Restart after changing imports. Startup runs ordinary Lean module
-initializers. Only load trusted modules. The launcher uses Unix pipes
-and bounds lines at 8192 bytes.
+A success has an id, `ok=true`, a cache disposition and a result.
+An inspection reports status, attempts, visits and spent budget.
+A route adds the site, offer, premises, local guards, residual, missing
+facts and supply trace. Expression text is for display only.
+
+* `capabilities` lists the supported operations, limits and library totals.
+* `rules` pages the rules indexed by one head, offers then supplies,
+  each sorted by theorem name. Use the returned `next` offset until null.
+  Each page contains up to 64 entries.
+* `rule` returns the full declared type and registrations for one theorem.
+* `batch` accepts 1–32 inspect requests with independent budgets and ids.
+  The result contains ordered `items` and a parallel `changedFields` array.
+  Each list names result fields that differ from the **first** item.
+  Null means the comparison includes an error. On the next batch, adjust
+  one item to rerun just that search while its peers remain cached.
+
+One process retains up to 128 completed inspections in FIFO order.
+Matching uses the entire JSON object except id, including explicit
+defaults. `cache=hit` replays the original result and work counters.
+`cache=miss` reports fresh search and insertion. `cache=bypass` covers
+queries with `"cache":false`, exhaustion, results over 32 KiB and
+non-inspection operations. Errors are never cached. The cache contains
+no metavariable assignments or live proof state.
+
+The worker accepts no source input and cannot install rules. Startup
+runs ordinary Lean module initializers. Only load trusted modules.
+The launcher uses Unix pipes and limits lines to 8192 bytes. Close
+stdin to exit and restart after changing imports.
 
 ## OpenNbe as a second search interface
 
@@ -151,6 +181,62 @@ a Lean equality theorem approved for csimp. OpenNbe gives an internal
 `CicDefEq` derivation. It is not a way to bypass the source checker.
 No new constructor has been added to serialized kernel syntax.
 
+### From a demand to a network
+
+[OpenFrontier](../../Sinter/Jit/OpenFrontier.lean) interleaves attempts
+to answer a goal with the remaining cuts and the generated subgoals.
+A report can be resumed with more turns. The turn count is additive up
+to the configured ceilings. These are alternative sufficient goals,
+whereas a source rule's premises form a conjunction. Merging equivalent
+goals here does not imply that their implementations cost the same.
+
+[OpenHoles](../../Sinter/Jit/OpenHoles.lean) keeps assignable slots
+outside KExpr. An assignment can mention only the declaration's
+allowed free variables. At another occurrence, an explicit substitution
+permits weakening and renaming under binders. [OpenPattern](../../Sinter/Jit/OpenPattern.lean)
+checks an inverse for distinct local arguments. A successful inversion
+reconstructs the right side at that occurrence. Scope and syntactic
+agreement alone cannot establish typing, conversion or ownership.
+
+[OpenNetwork](../../Sinter/Jit/OpenNetwork.lean) stores immutable snapshots.
+Declare inputs with `declare?`, submit an oriented equation with `submitEq`
+and a conversion client with `submit?`, provide an input with `set?`, and
+give `run` a turn budget. Each query uses a uniformly certified family.
+The network wakes just the jobs registered on changed keys. A ready
+conversion gets one turn before rejoining the FIFO. An assignment can
+also wake an equation which in turn wakes further clients. Keep an
+earlier network value to explore another branch. An assignment receipt
+checks both current sides. A conversion certificate checks the job and
+current arguments before composing its original family law with the
+answer proof. A certificate is indexed by its snapshot.
+
+The [integration test](../OpenNetwork.lean) consumes a known prefix of
+1,024 elements, binds one slot via another and feeds two clients of the
+same predicate. The old snapshot remains unresolved. Passing and failing
+suffixes solve opposite queries. A rigid suffix leaves pending questions.
+A third client stays asleep. A cycle with no external input stops consuming
+turns. Rejected orientation does not imply that no solution exists.
+
+### Operational limits on reuse
+
+* [OpenDeadline](../../Sinter/Jit/OpenDeadline.lean) separates a receipt
+  for a past question from permission to act at the current point. It
+  requires an actual machine run, a still-authorized observation, trace
+  silence and a grade within the limit. Search turns are not machine
+  time. A remembered answer cannot undo a successful advance. This is
+  a proof interface, not an atomic commit protocol.
+* [OpenInvalidation](../../Sinter/Jit/OpenInvalidation.lean) uses a
+  separate instance of the [same subscription index](../../Sinter/Jit/OpenWake.lean)
+  for prior observations. The keys are possible starting addresses of
+  overlapping eight-byte writes. A window with width w may need w+7 keys.
+  It requires complete write information in one arena. The
+  [regression](../OpenInvalidation.lean) distinguishes current bytes from
+  a saved historical value. No automatic runtime write barrier is installed.
+* [OpenBoolean](../../Sinter/Jit/OpenBoolean.lean) handles a positive
+  conversion to either Boolean constructor with one left normalization.
+  An unknown stays unknown, even when comparison to true failed.
+  This API does not change the external Lean worker protocol.
+
 ## Verification
 
 Run `tests/run_abduction.sh` after building sinterc on Linux x86-64.
@@ -159,3 +245,13 @@ conditional theorem becomes a rule only in the eligible caller, compares
 both strict native executables to a closed oracle and exercises the
 interactive protocol. The wider `tests/run_observation_contracts.sh`
 includes the OpenNbe tests and entry-driven strategy composition.
+
+After building `Sinter.Jit.OpenNetwork` and `sinterc`, run
+`lake env bash tests/run_open_network.sh` on Linux x86-64. It builds
+and runs the scheduler with Sinter itself. It exercises concrete and
+unresolved clients, rollback and dynamic cut selection. It also compiles
+[dependent and polymorphic callbacks](../PartialProof.lean). A named
+worker can erase a proof argument whose position the closure must still
+consume. A generic worker can also expect a box where its specialized
+caller passes a full-width word. The native checks exercise both
+directions of the conversion across an indirect call.

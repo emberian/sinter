@@ -10,8 +10,8 @@ trap 'rm -r "$out"' EXIT
 export LEAN_NUM_THREADS=2
 export LEAN_PATH="$out:$PWD/.lake/build/lib/lean${LEAN_PATH:+:$LEAN_PATH}"
 mkdir -p "$out"/{Sinter/Core,Sinter/Elab,tests/observations}
-for unit in Sinter/Core/Observation{Finite,Recurrence,Branch,Array,Affine} Sinter/Elab/Observation{,Synthesis,Library,Discharge,Abduction,Affine,Recurrence,Finite} \
-    tests/Observation{Finite,Recurrence,Branch,Array,Affine} tests/observations/{Producer,Client,Alternatives}; do
+for unit in Sinter/Core/Observation{Finite,Recurrence,Branch,Array,Affine,Selector} Sinter/Elab/Observation{,Synthesis,Library,Discharge,Abduction,Affine,Recurrence,Selector,Finite} \
+    tests/Observation{Finite,Recurrence,Branch,Array,Affine,Selector,Choices} tests/observations/{Producer,Client,Alternatives}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 LEAN_PATH="$PWD/.lake/build/lib/lean" lean -DwarningAsError=true tests/ProofBudget.lean
@@ -44,6 +44,13 @@ for entry in recurrenceEntry pairedEntry guardedEntry branchEntry arrayEntry aff
   "$compiler" compile-olean "${loop[@]}" --no-csimp -o "$out/$entry.orig" >"$out/$entry.orig.log"
   grep -q '1 csimps' "$out/$entry.log"
   grep -q '0 csimps' "$out/$entry.orig.log"
+  grep -q 'containsPartialDefs=false' "$out/$entry.log"
+done
+for entry in chooseIndex chooseCases; do
+  "$compiler" compile-olean --lib-list "$out/init" \
+    "$out"/Sinter/Core/Observation{Affine,Selector,Recurrence}.olean \
+    "$out"/tests/ObservationChoices.olean --entry "$entry" --no-catalog --jobs 2 --exe --verify \
+    -o "$out/$entry" >"$out/$entry.log"
   grep -q 'containsPartialDefs=false' "$out/$entry.log"
 done
 python3 - "$out" <<'PY'
@@ -82,5 +89,7 @@ for n in range(13):
     for i in range(1, n+1):
         a, b = 10*a+i, 3*b+i
     assert run('pairedEntry', n) == run('pairedEntry.orig', n) == a+b
+for n in (0, 1, 2, 3, 4, 1023, 2**40+2):
+    assert run('chooseIndex', n) == run('chooseCases', n) == n%4*13+19
 print('PASS observation laws, frame, footprint selection, recurrences and native clients')
 PY

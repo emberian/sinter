@@ -24,14 +24,74 @@ structure Search where
   left : Nat
   visited : Nat := 0
   attempts : Nat := 0
+  matched : Nat := 0
+  refuted : Nat := 0
   best : Option Route := none
   exhausted : Bool := false
 
 def Search.status (s : Search) : String :=
   if s.exhausted then "exhausted" else
   match s.best with
-  | none => "no_match"
+  | none => if s.refuted > 0 && s.refuted == s.matched then "refuted" else "no_match"
   | some r => if r.missing.isEmpty then "solved" else "conditional"
+
+/-- A negative result is about a particular closed premise. Try direct
+    decidability and one transparent defining equation, under the scan's
+    heartbeat cap. Any missing instance or stuck reduction is inconclusive. -/
+private def disproved (p : Expr) : MetaM Bool := withoutModifyingState do
+  if p.hasFVar || p.hasMVar || p.hasLooseBVars then return false
+  try
+    let test (q : Expr) : MetaM Bool := do
+      let neg := mkApp (mkConst ``Not) q
+      let dec ← mkDecide neg
+      unless ← isDefEq dec (mkConst ``Bool.true) do return false
+      let pf ← instantiateMVars (← mkDecideProof neg)
+      if pf.hasMVar || pf.hasFVar then return false
+      check pf
+      isDefEq (← inferType pf) (mkApp (mkConst ``Not) p)
+    if let some answer ← observing? (test p) then return answer
+    let some body ← unfoldDefinition? p | return false
+    test body
+  catch ex =>
+    if ex.isRuntime then throw ex
+    if let .internal .. := ex then throw ex
+    return false
+
+/-- Keep a nontrivial call argument shared at the original call site.
+    Restrict this pass to a bounded strict application tree. Decline to
+    move computations across delayed branches, binders or existing lets. -/
+private def repeatArg (arg rhs : Expr) : MetaM Bool := do
+  let mut todo := [rhs]
+  let mut hit := false
+  let env ← getEnv
+  for _ in [:256] do
+    let t::rest := todo | return false
+    todo := rest
+    if t == arg then
+      if hit then return true
+      hit := true
+      continue
+    match t with
+    | .app f x =>
+      if let some c := t.getAppFn.constName? then
+        if [``ite,``dite,``Bool.and,``Bool.or].contains c ||
+            (env.find? c).any (· matches .recInfo ..) || (← isMatcher c) then continue
+      todo := f :: x :: todo
+    | .mdata _ v | .proj _ _ v => todo := v :: todo
+    | _ => pure ()
+  return false
+
+private def shareArgs (args : List Expr) (rhs : Expr) : MetaM Expr := do
+  match args with
+  | [] => return rhs
+  | arg::rest =>
+    if !arg.isApp then return ← shareArgs rest rhs
+    if ← repeatArg arg rhs then
+      unless (← isType arg) || (← isProof arg) do
+        return ← withLetDecl `shared (← inferType arg) arg fun x => do
+          let body := rhs.replace (fun t => if t == arg then some x else none)
+          mkLetFVars #[x] (← shareArgs rest body)
+    shareArgs rest rhs
 
 private def liftSite (body site rhs proof : Expr) : MetaM (Expr × Expr) := do
   if body == site then return (rhs,proof)
@@ -58,6 +118,8 @@ private def certify (st : Search) (body site thm rhs : Expr) (name : Name)
       arg.mvarId!.assign pf
     let pf ← instantiateMVars (mkAppN thm args)
     if pf.hasMVar then return {st with left}
+    let rhs ← shareArgs (site.getAppArgs.take 16).toList rhs
+    unless ← isDefEq (← inferType pf) (← mkEq site rhs) do return {st with left}
     let (out,eq) ← liftSite body site rhs pf
     let closed ← mkLambdaFVars hs eq
     if out.hasMVar || closed.hasMVar || hs.any (fun x => out.containsFVar x.fvarId!) then
@@ -73,6 +135,7 @@ private def attempt (st : Search) (body site : Expr) (name : Name) : MetaM Searc
   let (args,_,type) ← forallMetaTelescope (← inferType thm)
   let some (_,lhs,rhs) := type.consumeMData.eq? | return st
   unless ← withReducible (isDefEq lhs site) do return st
+  let st := {st with matched := st.matched+1}
   let rhs ← instantiateMVars rhs
   if rhs.hasMVar || rhs == site then return st
   let mut left := st.left
@@ -93,7 +156,21 @@ private def attempt (st : Search) (body site : Expr) (name : Name) : MetaM Searc
     else
       if ans.missing.isEmpty then return {st with left}
       holes := holes.push (arg,premise)
-      for e in ans.missing do
+      -- Refuting a supplier's hypothesis cannot refute the goal it
+      -- would establish. In that case request the original premise.
+      if !premise.hasFVar then
+        if left == 0 then return {st with left,exhausted := true}
+        left := left-1
+        if ← disproved premise then return {st with left,refuted := st.refuted+1}
+      let mut leaves := ans.missing
+      for e in leaves do
+        if e == premise || e.hasFVar then continue
+        if left == 0 then return {st with left,exhausted := true}
+        left := left-1
+        if ← disproved e then
+          leaves := #[premise]
+          break
+      for e in leaves do
         unless needed.contains e do needed := needed.push e
   certify {st with left} body site thm rhs name args holes goals needed used
 
@@ -166,10 +243,13 @@ private def scopedScan (body : Expr) (budget : Nat) : MetaM Search := do
       return {trial with best := some {r with residual := rhs, proof := pf, guards := #[fact]}}
     st := {arm with
       visited := st.visited + arm.visited + 1,
-      attempts := st.attempts + arm.attempts}
+      attempts := st.attempts + arm.attempts, matched := st.matched + arm.matched,
+      refuted := st.refuted + arm.refuted}
     if st.exhausted || st.best.isSome then return st
   let rest ← scan body st.left
-  return {rest with visited := rest.visited + st.visited, attempts := rest.attempts + st.attempts}
+  return {rest with
+    visited := rest.visited + st.visited, attempts := rest.attempts + st.attempts,
+    matched := rest.matched + st.matched, refuted := rest.refuted + st.refuted}
 
 private def limited (body : Expr) (budget : Nat) : MetaM Search := do
   let used := (← IO.getNumHeartbeats) - (← getInitHeartbeats)
@@ -202,6 +282,7 @@ def inspect (name : Name) (budget : Nat := 128) : MetaM Json := do
   run d budget fun _ st => do
     let mut fields := [("source",toJson name.toString),("status",toJson st.status),
       ("budget",toJson budget),("spent",toJson (budget-st.left)),
+      ("matched",toJson st.matched),("refuted",toJson st.refuted),
       ("visited",toJson st.visited),("attempts",toJson st.attempts)]
     if let some r := st.best then
       fields := fields ++ [("offer",toJson r.rule.toString),("site",toJson (← display r.site)),
@@ -212,7 +293,7 @@ def inspect (name : Name) (budget : Nat := 128) : MetaM Json := do
 def plan (d : DefinitionVal) (budget : Nat := 128) : MetaM (Expr × Expr) :=
   run d budget fun xs st => do
     if st.exhausted then throwError "search budget exhausted"
-    let some r := st.best | throwError "no applicable offer"
+    let some r := st.best | throwError "no applicable offer ({st.refuted} refuted)"
     unless r.missing.isEmpty do throwError "missing premises {r.missing.toList}"
     let mut eq := r.proof
     for x in xs.reverse do eq ← mkFunExt (← mkLambdaFVars #[x] eq)
@@ -243,7 +324,7 @@ elab "abduce_observation " source:ident " as " target:ident : command => do
     let .defnInfo d ← getConstInfo src | throwError "expected a definition"
     run d 128 fun xs st => do
       if st.exhausted then throwError "search budget exhausted"
-      let some r := st.best | throwError "no applicable offer"
+      let some r := st.best | throwError "no applicable offer ({st.refuted} refuted)"
       if r.missing.isEmpty then throwError "already solved, use synthesize_abductively"
       let value ← mkLambdaFVars xs r.residual
       let proof ← mkLambdaFVars xs r.proof

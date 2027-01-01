@@ -7,6 +7,25 @@
 After the ready line, send UTF-8 lines up to 8192 bytes, including newline.
 {"id":1,"name":"Project.price","budget":128}
 The budget is optional (0 to 4096). Names must be fully qualified. EOF exits.
+
+Discover operations and inspect the checked rule library with
+{"op":"capabilities"}
+{"op":"rules","name":"Demo.fee","offset":0,"limit":16}
+{"op":"rule","name":"Demo.below"}
+A rules page lists offers then supplies, separately sorted by theorem name.
+The rule command includes the full type of a registered theorem.
+
+Compare up to 32 inspections with
+{"op":"batch","items":[{"name":"Demo.bill"},{"name":"Demo.bill","budget":1}]}
+The result contains ordered items and changedFields relative to the first
+item. A null diff denotes an error in either member of that comparison.
+Each item has its own budget and may carry a new id.
+
+The session reuses up to 128 completed inspect results in FIFO order.
+The cache key is the exact JSON object except id (including any explicit
+defaults). A successful reply reports cache=hit, miss or bypass. Exhausted
+and oversized (>32 KiB) results bypass reuse. Set "cache":false to bypass
+reuse on a query. A cache hit replays original work counters unchanged.
 Only import modules you trust. Imports have normal Lean initializer semantics.
 Start a new session to pick up changes to the modules on disk. This launcher
 uses the normal Lean frontend with dedicated Unix standard-stream pipes.

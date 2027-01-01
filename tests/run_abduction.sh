@@ -11,7 +11,7 @@ export LEAN_NUM_THREADS=2 LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean
 mkdir -p "$out"/{Sinter/Core,Sinter/Elab,tests/observations}
 for unit in Sinter/Elab/Observation{Synthesis,Library,Discharge,Abduction,Session} \
     Sinter/Core/ObservationDifference tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
-    tests/Observation{Discharge,Abduction}; do
+    tests/Observation{Discharge,Tabling,Abduction}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 lean --run tests/real_apps_bench/Imports.lean >"$out/init"

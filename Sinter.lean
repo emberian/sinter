@@ -146,6 +146,7 @@ import Sinter.Core.ObservationFinite
 import Sinter.Core.ObservationFold
 import Sinter.Core.ObservationRecurrence
 import Sinter.Core.ObservationResume
+import Sinter.Core.ObservationSelector
 import Sinter.Core.ObservationSideInfo
 import Sinter.Core.ObservationWorld
 import Sinter.Core.OmniTower
@@ -184,6 +185,7 @@ import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationLibrary
 import Sinter.Elab.ObservationPlanner
 import Sinter.Elab.ObservationRecurrence
+import Sinter.Elab.ObservationSelector
 import Sinter.Elab.ObservationSession
 import Sinter.Elab.ObservationSynthesis
 import Sinter.Elab.Rules
@@ -267,10 +269,18 @@ import Sinter.Jit.Decision
 import Sinter.Jit.LazyStubJit
 import Sinter.Jit.MetaAbiBridge
 import Sinter.Jit.MetaClosuresRef
+import Sinter.Jit.OpenBoolean
+import Sinter.Jit.OpenDeadline
 import Sinter.Jit.OpenDecision
+import Sinter.Jit.OpenFrontier
+import Sinter.Jit.OpenHoles
+import Sinter.Jit.OpenInvalidation
 import Sinter.Jit.OpenNbe
+import Sinter.Jit.OpenNetwork
+import Sinter.Jit.OpenPattern
 import Sinter.Jit.OpenQuery
 import Sinter.Jit.OpenResume
+import Sinter.Jit.OpenWake
 import Sinter.MegaGhidra.AlgebraicCleanAndRepIso
 import Sinter.MegaGhidra.CfgStructuring
 import Sinter.MegaGhidra.CounterexampleOracle
