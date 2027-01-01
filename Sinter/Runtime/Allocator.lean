@@ -167,6 +167,13 @@ private def row (id : VReg) : AllocBuildM VReg := aluI .shl64 id 8
 
 private def localRow (z : VReg) : AllocBuildM VReg := do row (← domain z)
 
+-- Class shift of a header followed by n payload words.
+private def slotShift (n small : VReg) : AllocBuildM VReg := do
+  let positive ← aluI .or64 n 1
+  let normal ← alu .sub64 (← constI64 67) (← alu .clz64 positive positive)
+  let six ← constI64 6
+  sel (← alu .and64 small (← cmp .ult normal six)) six normal
+
 private def classHead (shift base : VReg) : AllocBuildM VReg := do
   alu .add64 base (← aluI .add64 (← aluI .shl64 shift 3) 16)
 
@@ -411,10 +418,7 @@ private def buildAlloc (profileHeap : Bool) : SinterFunc :=
     let n ← totalFields layout
     let len ← load64 heapViewId z offHeapLimit
     let small ← cmp .ult len (← constI64 65536)
-    let positive ← aluI .or64 n 1
-    let normal ← alu .sub64 (← constI64 67) (← alu .clz64 positive positive)
-    let six ← constI64 6
-    let shift ← sel (← alu .and64 small (← cmp .ult normal six)) six normal
+    let shift ← slotShift n small
     let owner ← domain z
     let localBase ← row owner
     let head ← classHead shift localBase
@@ -2468,6 +2472,44 @@ def domainChannelTransferFunc : SinterFunc :=
     enterBlock fail
     endRet (← sel op empty packet)
 
+namespace AllocBuildM
+
+private structure LeasePath where
+  inspect : BlkHandle
+  claim : BlkHandle
+  retry : BlkHandle
+  ready : BlkHandle
+
+private def reserveLease : AllocBuildM LeasePath := do
+  return ⟨← reserveBlock,← reserveBlock,← reserveBlock,← reserveBlock [.i64]⟩
+
+/-- Take only a non-final lease slot. The owner row and size class are
+    known at the allocation site. An empty or final lease may require
+    collection, refill or retirement, so leave it to the normal allocator.
+    The caller supplies the header before making the object observable. -/
+private def claimLease (c : LeasePath) (row head shift : VReg)
+    (slow : AllocBuildM VReg) : AllocBuildM VReg := do
+  let seg ← load64 0 head
+  endBrCond seg c.inspect [] c.retry []
+  enterBlock c.inspect
+  let lease ← load64 0 seg offLease
+  let rest ← alu .blsr64 lease lease
+  endBrCond rest c.claim [] c.retry []
+  enterBlock c.claim
+  let bit ← alu .ctz64 lease lease
+  let slot ← alu .or64 (← load64 0 seg offCursor) bit
+  let start ← alu .add64 seg (← load64 0 seg offPayload)
+  let ptr ← alu .add64 start (← alu .shl64 slot shift)
+  store64 0 seg rest offLease
+  store64 0 row (← aluI .add64 (← load64 0 row offAllocCount) 1) offAllocCount
+  endBr c.ready [ptr]
+  enterBlock c.retry
+  endBr c.ready [← slow]
+  enterBlock c.ready
+  return c.ready.params[0]!
+
+end AllocBuildM
+
 open AllocBuildM Perceus in
 /-- A dynamic array uses a reserved tag and two zero count bytes. Its
     size and capacity are scalars. Only its initialized elements are
@@ -2480,6 +2522,7 @@ private def buildArrayAlloc (process : Bool) (profileHeap := false) : SinterFunc
     let entry ← reserveBlock [.i64]
     let maintenance ← if process then do pure (some (← reserveBlock, ← reserveBlock)) else pure none
     let small ← reserveBlock
+    let path ← if profileHeap then pure none else some <$> reserveLease
     let check ← reserveBlock
     let large ← reserveBlock
     let loop ← reserveBlock [.i64]
@@ -2499,11 +2542,20 @@ private def buildArrayAlloc (process : Bool) (profileHeap := false) : SinterFunc
     endBrCond (← cmp .ule cap (← constI64 508)) small [] check []
 
     enterBlock small
-    -- Encode a physical word count for the ordinary size router.
+    -- The cold allocator takes a split physical word count. A warm
+    -- lease needs only its size class. Both paths install the header
+    -- in the common initialization block.
     let n ← aluI .add64 cap 2
-    let lo ← sel (← cmp .ult n (← constI64 255)) n (← constI64 255)
-    let layout ← alu .or64 lo (← aluI .shl64 (← alu .sub64 n lo) 8)
-    let ptr ← callI64 procAllocIdx [← constI64 arrayObjTag.toUInt64, layout]
+    let slow : AllocBuildM VReg := do
+      let lo ← sel (← cmp .ult n (← constI64 255)) n (← constI64 255)
+      let layout ← alu .or64 lo (← aluI .shl64 (← alu .sub64 n lo) 8)
+      callI64 procAllocIdx [← constI64 arrayObjTag.toUInt64, layout]
+    let ptr ← match path with
+      | none => slow
+      | some site => do
+        let base ← localRow z
+        let shift ← slotShift n (← cmp .ult (← load64 0 z offHeapLimit) (← constI64 65536))
+        claimLease site base (← classHead shift base) shift slow
     endBr init [ptr]
 
     enterBlock check
@@ -3113,18 +3165,28 @@ def lengthFunc := proc "string_length" .length fun xs => do
 /-- Walk UTF-8 backwards so that constructing a list needs no reversal.
     Reject lone or excess continuations, overlong encodings, surrogates
     and code points outside the Unicode range. -/
-private def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list"
+private def decodeFunc (op : ByteOp) (profileHeap := false) := proc (if op == .toList then "string_list"
     else "utf8_valid") op fun xs => do
   let loop ← reserveBlock [.i64,.i64,.i64,.i64]
   let read ← reserveBlock
+  let ascii ← reserveBlock
+  let high ← reserveBlock
   let cont ← reserveBlock
   let lead ← reserveBlock
-  let accept ← reserveBlock
+  let accept ← reserveBlock [.i64]
+  let path ← if op == .toList && !profileHeap then some <$> reserveLease else pure none
   let finish ← reserveBlock
   let fail ← reserveBlock
   let done ← reserveBlock
   let z ← constI64 0
   let one ← constI64 1
+  -- The domain and two-field class stay fixed. Hoist the head address
+  -- only. A slow allocation can retire or replace the segment itself.
+  let lease ← path.mapM fun c => do
+    let row ← localRow z
+    let small ← cmp .ult (← load64 0 z offHeapLimit) (← constI64 65536)
+    let shift ← sel small (← constI64 6) (← constI64 5)
+    return (c,row,← classHead shift row,shift)
   endBr loop [← size xs[0]!,if op == .toList then one else z,z,z]
   enterBlock loop
   obs 93
@@ -3136,23 +3198,35 @@ private def decodeFunc (op : ByteOp) := proc (if op == .toList then "string_list
   enterBlock read
   let prev ← aluI .sub64 i 1
   let b ← byteAt xs[0]! prev
-  endBrCond (← cmp .eq (← aluI .and64 b 192) (← constI64 128)) cont [] lead []
+  endBrCond (← cmp .ult b (← constI64 128)) ascii [] high []
+  enterBlock ascii
+  -- A pending continuation still needs a multibyte leading byte.
+  endBrCond shift fail [] accept [b]
+  enterBlock high
+  endBrCond (← cmp .ult b (← constI64 192)) cont [] lead []
   enterBlock cont
   let more ← alu .or64 bits (← alu .shl64 (← aluI .and64 b 63) shift)
   endBrCond (← cmp .ult shift (← constI64 18)) loop [prev,acc,more,← aluI .add64 shift 6] fail []
   enterBlock lead
-  let ascii ← cmp .ult b (← constI64 128)
   let two ← cmp .ult b (← constI64 224)
   let three ← cmp .ult b (← constI64 240)
-  let expected ← sel ascii z (← sel two (← constI64 6) (← sel three (← constI64 12) (← constI64 18)))
-  let minVal ← sel ascii z (← sel two (← constI64 128) (← sel three (← constI64 2048) (← constI64 65536)))
-  let mask ← sel ascii (← constI64 127) (← sel two (← constI64 31) (← sel three (← constI64 15) (← constI64 7)))
+  let expected ← sel two (← constI64 6) (← sel three (← constI64 12) (← constI64 18))
+  let minVal ← sel two (← constI64 128) (← sel three (← constI64 2048) (← constI64 65536))
+  let mask ← sel two (← constI64 31) (← sel three (← constI64 15) (← constI64 7))
   let c ← alu .or64 bits (← alu .shl64 (← alu .and64 b mask) shift)
   let ok ← alu .and64 (← cmp .eq expected shift) (← cmp .ule b (← constI64 244))
   let valid ← alu .and64 (← cmp .uge c minVal) (← scalarValid c)
-  endBrCond (← alu .and64 ok valid) accept [] fail []
+  endBrCond (← alu .and64 ok valid) accept [c] fail []
   enterBlock accept
-  let next ← if op == .toList then do cons (← tagged c) acc else pure z
+  let next ← if op == .toList then do
+    let hd ← tagged accept.params[0]!
+    let some (site,row,head,shape) := lease | cons hd acc
+    let cell ← claimLease site row head shape (do callI64 procAllocIdx [← constI64 1,← constI64 2])
+    store64 0 cell (← constI64 (packObjHdr 1 1 2))
+    store64 0 cell hd 8
+    store64 0 cell acc 16
+    pure cell
+  else pure z
   endBr loop [prev,next,z,z]
   enterBlock finish
   endBrCond shift fail [] done []
@@ -3225,6 +3299,7 @@ def flightRuntime (process : Bool) : Array SinterFunc :=
     |>.set! procDrainDropsIdx.toNat (buildDrain AllocBuildM.scanBound true)
     |>.set! Perceus.ArrayLayout.alloc.toNat (buildArrayAlloc process true)
     |>.set! Perceus.ArrayLayout.prepare.toNat (buildArrayPrepare true)
+    |>.set! Perceus.ByteOp.toList.idx.toNat (Packed.decodeFunc .toList true)
 
 def runtimeExports : List (String × Nat) :=
   runtimeFuncs.toList.zipIdx.map fun (f,i) => (f.name,i)

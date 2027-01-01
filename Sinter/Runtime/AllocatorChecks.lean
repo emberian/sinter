@@ -103,6 +103,60 @@ private def leasedFixture : Array ArenaView :=
     List.replicate 121 0
   #[{ h with bytes := ByteArray.mk ⟨ws.flatMap wordBytes⟩ }, (mkFreshHeapArenas 64 64)[1]!]
 
+set_option maxRecDepth 65536 in
+/-- The direct class calculation agrees with the generic allocator's
+    split layout for every capacity accepted by the small array branch.
+    The ordinary two-field cons occupies a 32-byte slot. -/
+theorem lease_class_inputs :
+    (∀ cap : Fin 509, let n := cap.val.toUInt64 + 2
+                       let lo := if n < 255 then n else 255
+                       let layout := lo ||| ((n - lo) <<< 8)
+                       (layout &&& (255 : UInt64)) + (layout >>> 8) = n) ∧
+    (do let bits ← evalAlu .clz64 3 3
+        evalAlu .sub64 67 bits) = some 5 := by
+  constructor <;> decide +kernel
+
+-- Make the generic allocator fail. A non-final lease must still produce
+-- the right object. A final pop must delegate retirement to the allocator.
+private def leaseTrial (op : UInt16) (payload size lease : UInt64)
+    (profile := false) : Option (List UInt64) := do
+  let a := leasedFixture
+  let src : UInt64 := 1536
+  let h := a[0]!.writeMasked .w64 src 0 (packHdr 1 Perceus.byteArrayTag 0)
+  let h := (h.writeMasked .w64 src 8 size).writeMasked .w64 src 16 8
+  let h := (h.writeMasked .w64 src 24 payload).writeMasked .w64 256 offLease lease
+  let trap := AllocBuildM.buildProc "generic_alloc" 2 do
+    let entry ← AllocBuildM.reserveBlock [.i64,.i64]
+    AllocBuildM.enterBlock entry
+    AllocBuildM.endTrap 45
+  let rt := if profile then flightRuntime false else runtimeFuncs
+  let m := { allocatorModule with funcs := rt.set! procAllocIdx.toNat trap, entryFunc := op }
+  let arg := if op == Perceus.ArrayLayout.alloc then size else src
+  match evalIndexed 320 m [arg] #[h,a[1]!] with
+  | some (.trapped reason _ _) => return [reason.toUInt64]
+  | some (.returned p out _) =>
+    if op == Perceus.ByteOp.valid.idx then return [p]
+    let read := out[0]!.readMasked .w64 true
+    return [p, read p 0, read p 8, read p 16, read 256 offLease, read 0 offAllocCount, read 0 64]
+  | _ => none
+
+#guard leaseTrial Perceus.ByteOp.toList.idx 65 1 3 == some [1280,packHdr 1 1 2,131,1,2,1,256]
+#guard leaseTrial Perceus.ByteOp.toList.idx 0xbbce 2 3 == some [1280,packHdr 1 1 2,1911,1,2,1,256]
+#guard leaseTrial Perceus.ArrayLayout.alloc 0 5 3 == some [1280,packHdr 1 Perceus.arrayObjTag 0,0,5,2,1,256]
+#guard leaseTrial Perceus.ByteOp.toList.idx 65 1 2 == some [45]
+#guard leaseTrial Perceus.ArrayLayout.alloc 0 5 1 == some [45]
+#guard leaseTrial Perceus.ByteOp.toList.idx 65 1 3 true == some [45]
+#guard leaseTrial Perceus.ArrayLayout.alloc 0 5 3 true == some [45]
+
+-- A pending continuation cannot be discharged by ASCII. Check an
+-- overlong, a surrogate and both sides of the Unicode upper bound too.
+#guard leaseTrial Perceus.ByteOp.toList.idx 0x8041 2 3 == some [11]
+#guard leaseTrial Perceus.ByteOp.valid.idx 0x8041 2 3 == some [0]
+#guard leaseTrial Perceus.ByteOp.valid.idx 0x80c0 2 3 == some [0]
+#guard leaseTrial Perceus.ByteOp.valid.idx 0x80a0ed 3 3 == some [0]
+#guard leaseTrial Perceus.ByteOp.valid.idx 0xbfbf8ff441 5 3 == some [1]
+#guard leaseTrial Perceus.ByteOp.valid.idx 0x808090f4 4 3 == some [0]
+
 set_option maxHeartbeats 6400000 in
 set_option maxRecDepth 65536 in
 /-- Inhabited concrete equivalence witness confirming `evalModulePredecoded` and `Sinter.Ir.evalModule`
