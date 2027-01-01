@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Run on x86-64 Linux. Only the file driver and native test hosts use cc.
+# Run on x86-64 Linux. --preflight exercises the native fixtures and Stage 0.
+# The default also checks the proof modules and requires a Stage 2 fixed point.
 set -euo pipefail
 [[ $(uname -sm) == 'Linux x86_64' ]] || exit 2
 ulimit -c 0
 ulimit -s 262144
 export LEAN_NUM_THREADS=${LEAN_NUM_THREADS:-2}
+preflight=false
+if [[ ${1:-} == --preflight ]]; then preflight=true; shift; fi
+if (( $# > 1 )) || [[ ${1:-} == -* ]]; then
+  echo "usage: $0 [--preflight] [output-directory]" >&2
+  exit 2
+fi
 out=${1:-build/self-bootstrap}
 mkdir -p "$out"
-lake build sinterc sinter-self-check Sinter.Runtime.ByteChecks Sinter.Frontend.ExecutableChecks
+build_targets=(sinterc sinter-self-check)
+if ! $preflight; then build_targets+=(Sinter.Runtime.ByteChecks Sinter.Frontend.ExecutableChecks); fi
+lake build "${build_targets[@]}"
 cli=.lake/build/bin/sinterc
 p="$(lean --print-prefix)/lib/lean"
 r=.lake/build/lib/lean
@@ -60,6 +69,18 @@ compile() {
   while IFS= read -r spec || [[ -n $spec ]]; do entries+=(--entry "$spec"); done <"$out/$stem.spec"
   timed "$stem" "$cli" compile-olean "$@" --sandbox-heap --full-runtime --target x86_64 --fuel 4096 --allow-partial "${entries[@]}" --name "$stem" --out-dir "$out"
   elf "$out/lib$stem.so"
+}
+
+# Follow the import tables of the actual compiled modules in postorder.
+# Keep the explicit companion-file policy below for Init and Std.
+project_modules() {
+  local root=$1 path
+  LEAN_PATH="$r:$out" lean --run tests/real_apps_bench/Imports.lean "$root" |
+    while IFS= read -r path; do
+      case $path in
+        "$r"/Sinter/*.olean) printf '%s\n' "$path" ;;
+      esac
+    done
 }
 
 # Forcing the same captured thunk twice must terminate even when Init.Core
@@ -184,9 +205,9 @@ libraries=(
 # the complete compiler. This control must pass independently of Stage 1.
 lake env lean -o "$out/compiler_header.olean" tests/compiler_header.lean
 printf 'header=compilerHeader\nroundtrip=roundTripHeader\ncount=countConstants\naudit=checkImage\nmach_codebuf=editBuffer\nmultiplier=multiplier' >"$out/header.spec"
-compile header "$out/compiler_header.olean" "$r/Sinter/Object/Elf64Host.olean" \
-  "$r"/Sinter/Frontend/{OleanGraph,KernelAst,KernelBinary,OperationalBodies,CompileEnv}.olean \
-  "$r"/Sinter/{Backend/CodeBuf,Perceus/Anf,Refine/InternTable}.olean "${libraries[@]}"
+project_modules compiler_header > "$out/header.modules"
+mapfile -t header_modules < "$out/header.modules"
+compile header "${libraries[@]}" "${header_modules[@]}" "$out/compiler_header.olean"
 python3 tests/packed_runtime.py "$out/libheader.so" codebuf
 python3 - "$out" <<'PY'
 import pathlib, subprocess, sys
@@ -225,7 +246,13 @@ if pathlib.Path(sys.argv[2]).read_bytes() != header:
 PYEND
 done
 
-mapfile -t compiler_modules < <(python3 tests/compiler_cone.py Sinter.Bootstrap.SelfHostCompiler)
+if $preflight; then
+  echo 'Bootstrap preflight passed (Stage 0 fixtures and native ELF builder only).'
+  exit 0
+fi
+project_modules Sinter.Bootstrap.SelfHostCompiler > "$out/compiler.modules"
+mapfile -t compiler_modules < "$out/compiler.modules"
+[[ ${compiler_modules[-1]} == "$r/Sinter/Bootstrap/SelfHostCompiler.olean" ]]
 cone=(
   "${libraries[@]}"
   "$p"/Init/{SizeOf,Tactics}.olean

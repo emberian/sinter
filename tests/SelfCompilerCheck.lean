@@ -1,6 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Bootstrap.SelfHostCompiler
-import Sinter.Runtime.AllocatorProofs
 
 /-! Exercise the pure entry points in Stage 0 independently of native
     self-compilation. The generated KEnv comes from an actual olean. -/
@@ -36,7 +35,10 @@ private def dispatcherTest : Sinter.Ir.SinterModule :=
 def main (args : List String) : IO Unit := do
   let [dir, preludeFile] := args | throw (IO.userError "expected fixture directory and Prelude.olean")
   let d := dispatcherTest
-  let some (r, _) := evalModulePredecoded 8000 d [tagScalar 7] (mkFreshHeapArenas 4096 128)
+  -- Exercise the ordinary interpreter and still reject undecodable dead procedures.
+  unless d.funcs.all (·.decodeAllSlots.isSome) do
+    throw (IO.userError "invalid dispatcher procedure")
+  let some (.returned r _ _) := Sinter.Ir.evalModule 8000 d [tagScalar 7] (mkFreshHeapArenas 4096 128)
     | throw (IO.userError "dispatch evaluation failed")
   unless r == tagScalar 70 do throw (IO.userError "dispatch crossed the wrong leaf")
   let some so := checkedElf? d (runtimeExports ++ [("bench",d.entryFunc.toNat)])
