@@ -126,13 +126,27 @@ private def replace? (d : DefinitionVal) (dep : Name) (edge : Edge)
       let proof ← mkEqRec motive (← mkEqRefl oldBody) eq
       return some (actual,proof)
 
-private partial def visit (env : Environment) (root dst : Name) (changes : Changes)
+private partial def visit (inside : Bool) (env : Environment) (root dst : Name) (changes : Changes)
     (n : Name) (depth : Nat) : M Unit := do
   if (← get).seen.contains n then return
   if depth > 128 || (← get).seen.size ≥ 4096 then
     throwError "relink · caller traversal limit"
   modify fun s => {s with seen := s.seen.insert n}
   if let some edge := changes.find? n then
+    -- A replacement can keep a shared callee. Redirect its uses as
+    -- well as the uses reached through unmodified siblings. Mark the
+    -- source seen first so an explicit fallback cannot expand forever.
+    if inside then
+      visit inside env root dst changes edge.target (depth+1)
+      if (← get).refused.isSome then return
+      if let some t := (← get).results.find? edge.target then
+        let witness := (dst ++ n).appendAfter "_via"
+        let ty ← mkEq (mkConst n) (mkConst t.target)
+        let proof ← mkEqTrans (mkConst edge.witness) (mkConst t.witness)
+        addDecl (.thmDecl {name := witness,levelParams := [],type := ty,value := proof})
+        let e := {t with witness, sources := t.sources ++ edge.sources}
+        modify fun s => {s with used := s.used.insert n,results := s.results.insert n e}
+        return
     modify fun s => {s with used := s.used.insert n,results := s.results.insert n edge}
     return
   let some (.defnInfo d) := env.find? n | return
@@ -141,7 +155,7 @@ private partial def visit (env : Environment) (root dst : Name) (changes : Chang
   let mut prior : Subst := {}
   let mut sources : NameSet := {}
   for dep in d.value.getUsedConstants do
-    visit env root dst changes dep (depth+1)
+    visit inside env root dst changes dep (depth+1)
     if (← get).refused.isSome then return
     let some edge := (← get).results.find? dep | continue
     let some (updated,h) ← replace? d dep edge prior | do
@@ -165,7 +179,7 @@ private partial def visit (env : Environment) (root dst : Name) (changes : Chang
     are cuts in the original graph. Every supplied cut must be reached.
     A rejected branch leaves no generated callers in the environment.
     This command never registers a csimp rule. -/
-private def attempt (root dst : Name) (changes : Array (Name × Name × Name)) :
+private def attempt (root dst : Name) (changes : Array (Name × Name × Name)) (inside := false) :
     MetaM (Option (NameSet × String)) := do
   if changes.isEmpty then throwError "relink · empty replacement set"
   let d ← definition root
@@ -179,14 +193,15 @@ private def attempt (root dst : Name) (changes : Array (Name × Name × Name)) :
   let saved ← saveState
   try
     withOptions (fun opts => Elab.async.set opts false) do
-      let (_,s) ← (visit env root dst cuts root 0).run {}
+      let (_,s) ← (visit inside env root dst cuts root 0).run {}
       if s.refused.isSome then
         saved.restore
         return s.refused
       for (src,_,_) in changes do
         unless s.used.contains src && s.results.contains root do
           throwError "relink · unreached change {src} from {root}"
-      if let some e := cuts.find? root then
+      if cuts.contains root then
+        let some e := s.results.find? root | throwError "missing root link"
         discard <| publish d dst (mkConst e.target) (mkConst e.witness)
       discard <| audit dst inherited
       discard <| audit (dst.appendAfter "_link") inherited
@@ -199,6 +214,11 @@ private def attempt (root dst : Name) (changes : Array (Name × Name × Name)) :
 /-- Require every caller in the supplied cut to be transportable. -/
 def relink (root dst : Name) (changes : Array (Name × Name × Name)) : MetaM Unit := do
   if let some (_,why) ← attempt root dst changes then throwError "relink · {why}"
+
+/-- Follow dependencies of selected implementations. Every requested
+    change must be reached through the resulting graph. -/
+def relinkInside (root dst : Name) (changes : Array (Name × Name × Name)) : MetaM Unit := do
+  if let some (_,why) ← attempt root dst changes true then throwError "relink · {why}"
 
 /-- Remove the sources of a blocked edge and retry against the original
     environment. Validation errors and kernel declaration failures remain

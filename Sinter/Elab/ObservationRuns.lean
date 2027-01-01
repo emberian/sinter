@@ -21,7 +21,7 @@ def candidate (env : Environment) (d : DefinitionVal) : Bool :=
 
 /-- Elaborate exactly the three premises of ofListFold. Kernel conversion
     may refuse an opaque body or a slightly different update function. -/
-private def recover (source : Expr) : MetaM (Expr × Expr) := do
+def recover (source : Expr) : MetaM (Expr × Expr) := do
   let mut pf ← mkAppM ``ofListFold #[source]
   for _ in [:3] do
     let .forallE _ premise .. ← inferType pf | throwError "expected a run equation"

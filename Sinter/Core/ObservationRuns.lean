@@ -26,6 +26,15 @@ def compress (xs : Array α) : Array α :=
       (first,(Array.emptyWithCapacity xs.size).push first) 1).2
   else #[]
 
+/-- Follow the actual suffix loop. This avoids an intermediate extract
+    and its classical indexing proofs in both run transformations. -/
+theorem foldTail {γ β : Type u} (x : γ) (l : List γ) (f : β → γ → β) (init : β) :
+    (Array.mk (x::l)).foldl f init 1 = l.foldl f init := by
+  unfold Array.foldl Array.foldlM
+  simp only [Nat.le_refl, ↓reduceDIte]
+  rw [Array.foldlM_toList.aux (by exact Nat.le_refl _), List.foldl_eq_foldlM]
+  rfl
+
 /-- Only the nontrivial branch demands a fold. Its tail is arbitrary.
     The producer may have separate empty and singleton fast paths. -/
 theorem ofListFold (src : Array α → Array α)
@@ -39,13 +48,9 @@ theorem ofListFold (src : Array α → Array α)
   · exact empty
   rw [compress,dite_eq_left (by simp)]
   dsimp only
-  rw [Array.foldl_eq_foldl_extract, ← Array.foldl_toList, Array.toList_extract]
+  rw [foldTail]
   cases xs with
   | nil => exact one x
-  | cons y ys =>
-    have e : (x::y::ys).extract 1 (Array.mk (x::y::ys)).size = y::ys :=
-      (List.drop_eq_extract (l := x::y::ys) (k := 1)).symm
-    rw [e]
-    exact many x y ys
+  | cons y ys => exact many x y ys
 
 end Sinter.Core.Observation.Runs

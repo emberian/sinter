@@ -2,6 +2,11 @@
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationConcat
 import Sinter.Elab.ObservationRuns
+import Sinter.Elab.ObservationBank
+import Sinter.Elab.ObservationOwnership
+import Sinter.Elab.ObservationIndex
+import Sinter.Elab.ObservationReplace
+import Sinter.Elab.ObservationSharing
 import Sinter.Elab.ObservationMappedRange
 import Sinter.Elab.ObservationFinite
 import Sinter.Elab.ObservationFactor
@@ -79,6 +84,7 @@ structure Trial where
   reason : Option String
   candidate : Option Name := none
   score : Option Nat := none
+  sharing : Option ObservationSharing.Report := none
   suppliedBy : Option Name := none
   /-- Cut whose removal exposes this otherwise unvisited definition. -/
   exposedBy : Option Name := none
@@ -160,13 +166,19 @@ private def abduct (d : DefinitionVal) (inbox : Inbox)
 /-- Context-independent local laws that can also fire in the remaining
     call graph of an already checked replacement. -/
 private def residualStrategies :=
-  [ObservationLookup.strategy, ObservationConcat.strategy, ObservationRuns.strategy]
+  [ObservationLookup.strategy, ObservationIndex.strategy, ObservationReplace.strategy, ObservationOwnership.strategy,
+    ObservationConcat.strategy, ObservationPrepared.strategy, ObservationRuns.strategy]
 
 private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     (limit : Limits) : Array (String × Action) := Id.run do
   let mut out := #[]
   let names := d.value.getUsedConstants
   let available := ((packs.getState env).filter fun p => names.contains p.head).take 8
+  let bank := ObservationBank.strategy
+  if bank.candidate env d then
+    out := out.push (bank.suffix,fun dst => do
+      let (v,h) ← bank.plan d
+      publish d dst v h)
   if ObservationAbduction.strategy.candidate env d then
     out := out.push ("_abduced",abduct d inbox none)
   let strategies := [ObservationSpine.strategy, ObservationRecurrence.strategy,
@@ -213,7 +225,7 @@ private def score (target : Name) : MetaM Nat := do
       if project env n && (env.find? n).any (fun info => info matches .defnInfo _) then
         cost.modify (· + 128)
       else if [``List.foldl,``List.foldr,``List.map,``List.filter,``List.length,
-          ``List.reverse,``List.range,``Array.foldl,``Nat.testBit].contains n then
+          ``List.reverse,``List.range,``Array.foldl,``Array.map,``Array.range,``Nat.testBit].contains n then
         cost.modify (· + 64)
   cost.get
 
@@ -229,9 +241,15 @@ private def attempt (d : DefinitionVal) (dst : Name) (strategy : String) (act : 
     if let .internal .. := ex then throw ex
     if ex.isRuntime then throw ex
     pure (some ((← ex.toMessageData.toString).take 240).toString)
-  let rank ← if reason.isNone then some <$> score dst else pure none
+  let sharing ← if reason.isNone then do
+      let .defnInfo result ← getConstInfo dst | throwError "missing alternative {dst}"
+      pure (ObservationSharing.analyze d.value result.value)
+    else pure none
+  let rank ← if reason.isNone then
+      pure (some ((← score dst) + (sharing.map (·.penalty)).getD 0))
+    else pure none
   return {source := d.name, strategy, elapsedUs := ((← IO.monoNanosNow)-start)/1000,
-          reason, candidate := rank.map (fun _ => dst), score := rank}
+          reason, candidate := rank.map (fun _ => dst), score := rank, sharing}
 
 /-- A solved callee can expose a stronger optimization in an earlier
     caller. Keep the original plan available if acceleration fails.
@@ -446,6 +464,7 @@ private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
       r := {r with trials := r.trials.push {t with exposedBy := some d.name}}
       if t.candidate.isSome then
         cuts := cuts.push (n,sub,sub.appendAfter "_link")
+        if let .defnInfo next ← getConstInfo sub then todo := todo ++ next.value.getUsedConstants
         replaced := true
         break
     unless replaced do todo := todo ++ body.value.getUsedConstants
@@ -453,7 +472,7 @@ private def refineCut (d : DefinitionVal) (target dst : Name) (limit : Limits)
   let name := target.appendAfter "_refined"
   let child := name ++ `body
   let t ← attempt d name "_compose" fun x => do
-    ObservationRelink.relink target child cuts
+    ObservationRelink.relinkInside target child cuts
     let proof ← mkEqTrans (mkConst (target.appendAfter "_link")) (mkConst (child.appendAfter "_link"))
     publish d x (mkConst child) proof
   let trial := {t with components := #[target] ++ cuts.map (·.2.1)}
@@ -697,6 +716,33 @@ structure Manifest where
   originalInputs : Array String
   alternatives : Array Variant
   deriving ToJson
+
+/-- No cost prediction enters this theorem. Both branches must implement
+    the same entry at every input, even outside the measured range. -/
+theorem switch_eq (f left right : Nat → Nat) (threshold : Nat)
+    (hl : f = left) (hr : f = right) :
+    f = fun x => if x < threshold then left x else right x := by
+  rw [← hl, ← hr]
+  simp
+
+/-- Reuse already checked entry links in the current module. An arbitrary
+    name from the timing log cannot be used as an implementation. -/
+def Manifest.switch (m : Manifest) (app left right : Name) (threshold : Nat) :
+    MetaM (Name × Array String) := do
+  let root := m.plan.entry
+  let .defnInfo d ← getConstInfo root | throwError "expected a definition"
+  let witness := fun (n : Name) => do
+    if n == root then return ← mkEqRefl (mkConst root)
+    unless (m.plan.selected == n && m.plan.link.isSome) ||
+        m.alternatives.any (fun v => v.linked.toOption.any (·.1 == n)) do
+      throwError "unlinked implementation {n}"
+    return mkConst (n.appendAfter "_link")
+  let proof := mkAppN (mkConst ``switch_eq) #[mkConst root,mkConst left,mkConst right,
+    mkNatLit threshold,← witness left,← witness right]
+  let some (_,_,value) := (← inferType proof).eq? | throwError "expected a dispatcher equation"
+  let target := m.plan.selected.appendAfter "_dispatch"
+  publish d target value proof
+  return (target,← modules (← getEnv) app target)
 
 private def variants (app : Name) (r : Result) (budget maxCuts : Nat) : MetaM (Array Variant) := do
   let mut out := #[]

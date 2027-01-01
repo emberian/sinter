@@ -144,3 +144,25 @@ run_cmd liftTermElabM do
 example : mixed = onlyOne := onlyOne_link
 
 end RelinkTest
+
+namespace RelinkTest
+open Lean Meta Elab Command Sinter.Elab.ObservationRelink
+-- A fanout reaches the same leaf both directly and through a changed
+-- implementation. Ordinary simultaneous replacement deliberately stops
+-- at the first cut. Residual composition follows both arms.
+def retained (x : Nat) := intermediate x
+def useBoth (x : Nat) := initial x + intermediate x
+theorem retained_ok : initial = retained := fold_ok
+run_cmd liftTermElabM do
+  let edits := #[(``initial,``retained,``retained_ok),(``intermediate,``finalValue,``increment_ok)]
+  relinkInside ``useBoth `RelinkTest.deep edits
+  let .defnInfo d ← getConstInfo `RelinkTest.deep | throwError "missing rebuilt entry"
+  let deps := d.value.getUsedConstants
+  unless deps.contains ``finalValue && !deps.contains ``retained &&
+      !deps.contains ``initial && !deps.contains ``intermediate do
+    throwError "left a stale sibling {deps}"
+  relinkInside ``initial `RelinkTest.deepRoot edits
+
+example : useBoth = deep := deep_link
+example : initial = deepRoot := deepRoot_link
+end RelinkTest
