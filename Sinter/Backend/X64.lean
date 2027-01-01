@@ -1537,6 +1537,63 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes ++ reload
 
+-- With no target table, even direct calls emit a future rel32 patch.
+-- Its PC comes from the destination CodeBuf when the writer is run.
+private theorem unresolvedPosition (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan) :
+    emitBodyWith? heap live fn plan #[] = fun _ => emitBodyWith? heap live fn plan #[] 0 := by
+  funext pc sl
+  cases sl with
+  | call _ _ _ id _ _ _ =>
+    conv => lhs; whnf
+    conv => rhs; whnf
+    simp only [Array.getElem?_empty]
+  | _ => rfl
+
+/-- Unlinked body writers are independent of position. Equality includes
+    the write action and all fixups, as well as failure. The same image,
+    frame and allocation are required on both sides. -/
+theorem bodyWithFrame_position_independent (heap : Bool) (image : Option SinterModule)
+    (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
+    (info : BranchInfo) (setup : Encoding) (before after : Nat) :
+    bodyWithFrame heap image live fn plan #[] info setup before =
+      bodyWithFrame heap image live fn plan #[] info setup after := by
+  unfold bodyWithFrame emitBodySlotWith? heapBodySlotWith?
+  rw [unresolvedPosition false, unresolvedPosition true]
+  split <;> cases heap <;> rfl
+
+/-- A suspended write for an unresolved body slot, valid at every final
+    PC. No resolved target or terminator is admitted here. -/
+def prepareBody (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows)
+    (fn : SinterFunc) (plan : AllocPlan) (info : BranchInfo) (setup : Encoding) :
+    { body : SinterSlot → Option Encoding //
+      ∀ pc, body = bodyWithFrame heap image live fn plan #[] info setup pc } :=
+  ⟨bodyWithFrame heap image live fn plan #[] info setup 0,
+    bodyWithFrame_position_independent heap image live fn plan info setup 0⟩
+
+-- A residual carries the exact slot it was prepared for. The hit check
+-- normally compares pointers into the same decoded block. A missed or
+-- reordered slot falls back to fresh preparation with identical semantics.
+private structure Residual (body : SinterSlot → Option Encoding) where
+  slot : SinterSlot
+  bytes : Encoding
+  valid : body slot = some bytes
+
+@[inline] private def reuse (body : SinterSlot → Option Encoding)
+    (saved : Array (Residual body)) (i : Nat) (sl : SinterSlot) :
+    { result : Option Encoding // result = body sl } :=
+  match saved[i]? with
+  | none => ⟨body sl,rfl⟩
+  | some r =>
+    let same := withPtrEq r.slot sl (fun _ => decide (r.slot = sl)) (by
+      intro h
+      exact decide_eq_true h)
+    if h : same then
+      ⟨some r.bytes,by
+        simp only [same,withPtrEq,decide_eq_true_eq] at h
+        rw [← h]
+        exact r.valid.symm⟩
+    else ⟨body sl,rfl⟩
+
 def bodyTemplate (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) :=
   bodyWithFrame heap none live fn plan offs info ((frame fn plan heap).1)
@@ -1561,21 +1618,27 @@ def physical (a : AllocPlan) : RegLoc → PhysLoc
 
 /-- Start from conservative near branches. Shrinking a local jump never
     increases the distance across it. Check both final displacements while
-    writing, and again during replay. Only lengths survive the sizing pass. -/
+    writing, and again during replay. Retain a bounded prefix of unlinked
+    writers in physical order. Block count and source order do not determine
+    their final PCs. A large function re-encodes only the uncached suffix. -/
 private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.Plan) (start : Nat)
-    (body : Nat → SinterSlot → Option Encoding) :
-    Option (Array Nat × Array (Bool × Bool)) := do
+    (layout : Bool × List PReg × Bool × Nat) (body : SinterSlot → Option Encoding) :
+    Option (Array Nat × Array (Bool × Bool) × Array (Residual body)) := do
   let mut old := Array.replicate p.blocks.size 0
   let mut ends := Array.replicate p.blocks.size (0,0)
   let mut pc := start
-  let layout := frameLayout fn p.plan true p.usesTable p.hasCalls
+  let mut prepared : Array (Residual body) := #[]
   for bi in order.ids.toList do
     let slots ← p.blocks[bi]?
     old := old.set! bi pc
     for j in [:slots.size-1] do
       let sl ← slots[j]?
       if let .observePt .. := sl then continue
-      pc := pc + (← body pc sl).length
+      let some ⟨bytes,h⟩ := (body sl).attach | none
+      pc := pc + bytes.length
+      -- Both counters are monotone. Skipping a writer ends the prefix.
+      if prepared.size < 2048 && pc - start ≤ 65536 then
+        prepared := prepared.push ⟨sl,bytes,h⟩
     let term ← slots.back?
     let bytes ← match term with
       | .br .. | .brCond .. => some (branch fn p.plan p.info bi #[] pc term 0 none).1
@@ -1596,7 +1659,7 @@ private def relax (fn : SinterFunc) (p : PreparedFunc) (order : Opt.CodeLayout.P
       saved := saved + (n - bytes.length)
       widths := widths.set! bi (a,b)
     | _ => pure ()
-  return (order.labels offsets,widths)
+  return (order.labels offsets,widths,prepared)
 
 /-- Internal heap calls enter after the public bridge. Observations use
     absolute PCs after branch relaxation. -/
@@ -1637,12 +1700,13 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
     let p := {p with info := Cert.placedInfo fn order p.info}
     if p.info.delayed.isNone then
       buf := p.setup.write buf
-    let body := bodyWithFrame heap (some callees) p.callLiveByTok fn p.plan #[] p.info p.setup
-    let (destinations,widths) ← if heap && p.blocks.size > 1 then relax fn p order buf.size body
-      else some (#[],#[])
+    let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
+    let body := (prepareBody heap (some callees) p.callLiveByTok fn p.plan p.info p.setup).val
+    let (destinations,widths,prepared) ← if heap && p.blocks.size > 1 then relax fn p order buf.size layout body
+      else some (#[],#[],#[])
+    let mut nextWriter := 0
     let mut points := Cert.placedObservations p.plan order
     let mut offsets := Array.emptyWithCapacity p.blocks.size
-    let layout := frameLayout fn p.plan heap p.usesTable p.hasCalls
     let mut flags := Array.replicate p.blocks.size (false,false)
     for bi in order.ids.toList do
       let slots ← p.blocks[bi]?
@@ -1658,7 +1722,8 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
           obs := obs.push row
           points := rest
         else
-          let bytes ← body buf.size sl
+          let bytes ← (reuse body prepared nextWriter sl).val
+          nextWriter := nextWriter + 1
           buf := bytes.write buf
       let term ← slots.back?
       match term with
