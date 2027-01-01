@@ -53,6 +53,22 @@ trial checks the new body against the original and records the constituent
 proofs. A failure leaves the first replacement available. Use `--skip
 _compose` for a control. Tuning can also reopen the original dependencies
 and try removing a winning change to make room for another.
+[Preparation and dispatch](Search.md#prepare-once-for-a-family-of-questions)
+shows how to share work across an enclosing loop and compare implementations
+at multiple input sizes. The planner can follow retained calls through a
+replacement, rebuilding the proof on that path as well. This matters when
+two callers reach the same helper but only one caller was rewritten.
+
+Several local strategies target the point where work becomes necessary.
+
+| Tag | Opportunity | Boundary |
+|---|---|---|
+| [`_index`](../../Sinter/Elab/ObservationIndex.lean) | Convert a captured list to an array once for changing indices. | All uses must admit replacement. Out-of-range reads retain the original fallback. |
+| [`_replace`](../../Sinter/Elab/ObservationReplace.lean) | Specialize singleton string patterns and fuse compatible substitutions. | Checks the actual searcher and replacement rules, including Unicode. |
+| [`_ownership`](../../Sinter/Elab/ObservationOwnership.lean) | Pull a caller's choice through a conditional buffer update. | Both failure paths retain their original answers. The native ownership pass still decides whether storage can be reused. |
+| [`_streamRuns`](../../Sinter/Elab/ObservationPrepared.lean) | Fold adjacent runs of a mapped range even when the initial seed is the number of runs. | Requires a checked producer and modular affine update. |
+| [`_bank`](../../Sinter/Elab/ObservationBank.lean) | Share a bounded family of prefix answers across calls. | Requires a proved class index and upper bound. Small batches can use the direct scan. |
+
 [Caller retries](Search.md#let-a-caller-supply-the-missing-premise)
 can revisit an earlier definition when a callee yields a conditional
 proof. They use the same attempt budget. The ranking is a heuristic. A lower score does not guarantee a faster

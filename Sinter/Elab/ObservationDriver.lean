@@ -2,6 +2,7 @@
 import Sinter.Elab.ObservationBuild
 import Sinter.Elab.ObservationMeter
 import Sinter.Elab.ObservationTuning
+import Sinter.Elab.ObservationSplit
 
 /-! One source search, one module containing the checked implementations,
     and a choice among their native images. Keep the output private until
@@ -21,6 +22,7 @@ structure Config where
   limit : ObservationAuto.Limits := {}
   jobs : Nat := 2
   tune : Array Nat := #[]
+  split : Bool := false
   alternatives : Nat := 4
   allowPartial : Bool := false
   allowFfi : Bool := false
@@ -70,6 +72,7 @@ def parse (args : List String) : Except String Config := do
       continue
     match a with
     | "--explore" => c := {c with limit.explore := true}
+    | "--tune-split" => c := {c with split := true}
     | "--require-change" => c := {c with requireChange := true}
     | "--allow-partial" => c := {c with allowPartial := true}
     | "--allow-ffi" => c := {c with allowFfi := true}
@@ -92,6 +95,8 @@ def parse (args : List String) : Except String Config := do
   if !c.allowFfi && !c.libs.isEmpty then throw "--link-lib requires --allow-ffi"
   if !c.tune.isEmpty && (c.planOnly || c.allowFfi || c.tune.size > 16) then
     throw "tuning requires a standalone executable and up to 16 inputs"
+  if c.split && c.tune.toList.eraseDups.length < 2 then
+    throw "--tune-split requires at least two distinct --tune inputs"
   return c
 
 private def get (j : Json) (key : String) := (j.getObjVal? key).toOption.getD .null
@@ -140,11 +145,15 @@ private def summary (data : Json) : Json := Id.run do
   let images := rows.map fun row =>
     let alt := (array data "alternatives").find? fun v => get v "entry" == get row "entry"
     let edits := (array (alt.getD .null) "edits").map (get · "strategy")
-    Json.mkObj [("entry",get row "entry"),("edits",.arr edits),("cpuMs",get row "medianMs"),
-      ("bytes",get row "textBytes"),("sameTextAs",get row "sameTextAs")]
-  return Json.mkObj [("selected",get p "selected"),("compiled",get data "compiledEntry"),
+    let worst := get row "worstBasisPoints"
+    Json.mkObj <| [("entry",get row "entry"),("edits",.arr edits),("cpuMs",get row "medianMs"),
+      ("bytes",get row "textBytes"),("sameTextAs",get row "sameTextAs")] ++
+      (if worst == .null then [] else [("worstBasisPoints",worst)])
+  let dispatch := get (get data "tuning") "dispatch"
+  return Json.mkObj <| [("selected",get p "selected"),("compiled",get data "compiledEntry"),
     ("trials",toJson trials.size),("truncated",get p "truncated"),("cuts",toJson cuts.size),
-    ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)]
+    ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)] ++
+    (if dispatch == .null then [] else [("dispatch",dispatch)])
 
 private def ms (start : Nat) : IO Json := do
   return toJson (((← IO.monoNanosNow) - start).toFloat / 1000000)
@@ -166,19 +175,31 @@ private structure Image where
 
 /-- Return the path of the actual measured representative. Enforce
     byte and sample checks before making a candidate visible to callers. -/
-private def compete (images : Array Image) (c : Config) : IO (Image × Array Json) := do
+private def compete (images : Array Image) (c : Config) :
+    IO (Image × Array Json × Option ObservationSplit.Split) := do
   let code ← images.mapM fun img => do
     let some b := text? (← IO.FS.readBinFile img.path)
       | throw (IO.userError s!"invalid text section for {img.entry}")
     pure b
-  let samples ← ObservationMeter.measure (images.map (·.path)) c.tune
+  let runs ← ObservationMeter.detailed (images.map (·.path)) c.tune
+  let samples := runs.map fun trials => trials.map (·.foldl (· + ·) 0)
   let rows ← IO.ofExcept (summarize (images.map (·.entry)) code samples)
+  let times ← IO.ofExcept (runs.mapM (ObservationSplit.medians c.tune))
+  let details := rows.map fun r =>
+    r.json.setObjVal! "perInputMs" (toJson (times[r.index]!.map (fun t => t.toFloat / 2000)))
+  if c.split then
+    let outcome ← IO.ofExcept (ObservationSplit.decide c.tune rows times c.requireChange)
+    let ratios ← IO.ofExcept (ObservationSplit.ratios rows times c.tune.size)
+    let details := details.mapIdx fun i row =>
+      row.setObjVal! "worstBasisPoints" (toJson (ratios[i]!.foldl max 0))
+    return (images[outcome.best]!,details,outcome.proposal)
   let some winner := choose rows c.requireChange
     | throw (IO.userError "no replacement changed the original .text section")
-  return (images[winner.index]!,rows.map Row.json)
+  return (images[winner.index]!,details,none)
 
-private def emit (c : Config) (dir : FilePath) (record : ObservationAuto.Manifest)
+private def emit (c : Config) (dir : FilePath) (prepared : ObservationBuild.Prepared)
     (data : IO.Ref Json) (stages : IO.Ref Json) : IO (Option Image) := do
+  let record := prepared.manifest
   let chosen := record.plan.selected.toString
   let original := c.entry.toString
   let changed := chosen != original
@@ -216,11 +237,48 @@ private def emit (c : Config) (dir : FilePath) (record : ObservationAuto.Manifes
     let (img,code) ← build entry opts[i].2 s!"native{i}"
     if let some r := img then images := images.push r
     else declined := declined.setObjVal! entry (toJson code.toNat)
-  let tuning := Json.mkObj [("inputs",toJson c.tune),("declined",declined)]
+  let tuning := Json.mkObj [("inputs",toJson c.tune),("declined",declined),
+    ("objective",if c.split then "worstRelative" else "total")]
   data.modify (·.setObjVal! "tuning" tuning)
-  let (result,rows) ← compete images c
-  data.modify (·.setObjVal! "tuning" (tuning.setObjVal! "results" (.arr rows)))
+  let (result,rows,proposal) ← compete images c
+  let initial := tuning.setObjVal! "results" (.arr rows)
+  data.modify (·.setObjVal! "tuning" initial)
+  if let some s := proposal then
+    let l := images[s.left]!.entry
+    let r := images[s.right]!.entry
+    let route := Json.mkObj [("below",toJson s.below),("left",toJson l),("right",toJson r)]
+    let extra ← try
+      let (entry,files) ← prepared.dispatch l.toName r.toName s.below
+      let (some image,_) ← build entry.toString files "split"
+        | throw (IO.userError "native compilation declined the dispatcher")
+      pure (Except.ok image)
+    catch ex => pure (Except.error ex.toString)
+    match extra with
+    | .error why =>
+      let diag := route.setObjVal! "refused" (toJson (why.take 240).toString)
+      data.modify (·.setObjVal! "tuning" (initial.setObjVal! "dispatch" diag))
+    | .ok image =>
+      -- A hypothetical crossover never authorizes installing an image.
+      -- Remeasure the entire panel, including both arms and the fallback.
+      let (winner,actual,_) ← compete (images.push image) c
+      let diag := route.setObjVal! "entry" (toJson image.entry)
+      let final := tuning.setObjVal! "dispatch" diag |>.setObjVal! "screen" (.arr rows)
+        |>.setObjVal! "results" (.arr actual)
+      data.modify (·.setObjVal! "tuning" final)
+      return some winner
   return some result
+
+/-- Parallel builds can start on the same clock tick. Only clean up a
+    directory whose exclusive creation succeeded for this invocation. -/
+private def workspace (parent : FilePath) (stamp : Nat) : IO FilePath := do
+  for suffix in [:64] do
+    let p := parent / s!".sinter-plan-{stamp}-{suffix}"
+    try
+      IO.FS.createDir p
+      return p
+    catch e =>
+      unless ← p.pathExists do throw e
+  throw (IO.userError "could not allocate a private staging directory")
 
 def run (c : Config) : IO Unit := do
   let started ← IO.monoNanosNow
@@ -228,14 +286,14 @@ def run (c : Config) : IO Unit := do
   let dest ← c.out.mapM absolute
   if dest == report then throw (IO.userError "choose different report and executable paths")
   let target := dest.getD (report.getD ".")
-  let dir := target.parent.getD "." / s!".sinter-plan-{started}"
-  IO.FS.createDir dir
+  let parent := target.parent.getD "."
+  let dir ← if c.planOnly then pure parent else workspace parent started
   try
     let olean := if c.planOnly then none else some (dir / "SinterPlan.olean")
-    let manifest ← ObservationBuild.plan c.app c.entry c.laws olean c.limit
+    let prepared ← ObservationBuild.prepare c.app c.entry c.laws olean c.limit
       (if c.tune.isEmpty then 0 else c.alternatives)
     let stages ← IO.mkRef (Json.mkObj [("elaborate",← ms started)])
-    let r := toJson manifest
+    let r := toJson prepared.manifest
     let search := Json.mkObj [("attempts",toJson c.limit.attempts),("wakeups",toJson c.limit.wakeups),
       ("blockWidth",toJson c.limit.blockWidth),("explore",toJson c.limit.explore),
       ("skip",toJson c.limit.skip),("prefer",toJson c.limit.prefer)]
@@ -246,13 +304,13 @@ def run (c : Config) : IO Unit := do
         |>.setObjVal! "compiledEntry" (toJson (choice.map (·.entry)))
         |>.setObjVal! "totalMs" (← ms started)
       publish result report brief
-    let selected ← try emit c dir manifest data stages catch ex =>
+    let selected ← try emit c dir prepared data stages catch ex =>
       data.modify (·.setObjVal! "error" (toJson ex.toString))
       if report.isSome then save none false
       throw ex
     if let some image := selected then IO.FS.rename image.path target
     save selected c.brief
   finally
-    IO.FS.removeDirAll dir
+    unless c.planOnly do IO.FS.removeDirAll dir
 
 end Sinter.Elab.ObservationDriver

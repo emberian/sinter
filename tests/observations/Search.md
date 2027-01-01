@@ -276,6 +276,58 @@ two samples as integers. `choose_spec` proves the result minimizes this
 quantity among eligible rows. This theorem assumes the supplied rows.
 It says nothing about measurement accuracy or future inputs.
 
+## Prepare once for a family of questions
+
+[Queries.lean](Queries.lean) is a standalone example. A generator produces
+repeated values, a consumer collapses adjacent runs and a final fold uses
+the output length as its initial state. The next query can depend on the
+previous answer.
+
+* The [stream rule](../../Sinter/Elab/ObservationPrepared.lean) carries
+  a run count and an affine map on the unknown starting value. At the end
+  it applies the map to the count. When the index only occurs through a
+  common quotient, the scan visits one element per bucket and still
+  checks for equal neighbors across bucket boundaries.
+* The [family rule](../../Sinter/Elab/ObservationBank.lean) tries to prove
+  that the query selects a generator class and a stopping point. One pass
+  per class computes the answer for every prefix, including the empty
+  prefix. A let outside the callback retains this table. The bounds are
+  64 classes, length 1,024 and 8,192 cells in total. The generated
+  size guard switches at eight iterations per class, a heuristic. Use
+  `--skip _bank` to investigate the direct plan.
+* The [proofs](../../Sinter/Core/ObservationPrepared.lean) justify all
+  legal stopping points independently of the choice of query. The
+  implementation currently discovers these patterns in a limited
+  arithmetic fragment under range folds and repetition.
+
+To try a measured alternative to the static schedule, build the tools
+as above and supply input sizes that exercise different amounts of work.
+
+```sh
+lake env lean -o tests/observations/Queries.olean tests/observations/Queries.lean
+LEAN_PATH=. lake env lean --run tools/SinterOptimize.lean tests.observations.Queries \
+  --entry Queries.queryLoop --tune 16 --tune 260 --tune 4096 --tune-split \
+  --brief --report profile.json -o measured
+```
+
+Ordinary `--tune` minimizes median total CPU. With `--tune-split`, each
+distinct instruction stream is compared with the fastest measured
+Sinter implementation at **each** input. The objective minimizes the
+worst such ratio. `worstBasisPoints` is 10,000 for parity, using integer
+division with a half-microsecond floor. The original participates unless
+`--require-change` excludes it from selection.
+
+If using different implementations on either side of one threshold could
+improve that objective, the [tuner](../../Sinter/Elab/ObservationSplit.lean)
+estimates a crossover between adjacent measured sizes. It interpolates
+when the two costs reverse and otherwise uses the midpoint. Both branches
+must have links to the same Nat → Nat entry for all inputs. The planner
+checks the combined theorem, compiles the switch and times the whole panel
+again. The report keeps the initial screen, the proposed switch and the
+actual measurements. A refused switch leaves the first panel intact.
+No performance bound follows for other inputs. This mode can take
+substantially longer than a single build. [Native gate](../run_observation_split.sh).
+
 ### Nested observations in ordinary compilation
 
 `#sinter_requests` displays paths with one-based field numbers and
@@ -292,7 +344,10 @@ builders and their immediate readers together. It selects individual
 calls, even when another call to the same producer in the same function
 needs the entire result. It checks residual edge counts and limits growth.
 [Dictionary projection](../../Sinter/Perceus/ObservationDictionary.lean)
-uses the same checked emitter with local evidence on large programs.
+uses local evidence on large programs. Closed nullary builders can
+expand on a straight path without creating a join. If simplifying a
+batch would leave extra allocations, a bounded retry can retain a
+successful subset of that caller's reads.
 
 `#sinter_orders f` shows the search on a reflected snapshot. The
 [order planner](../../Sinter/Perceus/ObservationOrder.lean) tries state
@@ -305,8 +360,20 @@ the exact artifact that was scored. The proof covers pure ANF equivalence
 before this continuation and can transport an independently supplied
 downstream correctness theorem.
 `#sinter_schedule` also accepts `narrow` as an explicit ANF step.
+Source trials include a separate [sharing analysis](../../Sinter/Elab/ObservationSharing.lean)
+for newly duplicated calls, work moved inside a callback and uses of
+an old array after an update. This is a bounded ranking signal. Later
+optimizations can remove costs that it reports.
 
 ## OpenNbe as a second search interface
+
+For a family of `List.all` lower-bound tests on the same named prefix,
+the [conversion worker](../../Sinter/Jit/OpenDecision.lean) can share
+the minimum across different thresholds within a comparison spine.
+An empty prefix has a distinct summary. Each query still checks the
+actual tail and the conversion evidence. A passing threshold can leave
+an open tail stuck even when a source-level proposition about it is
+provable. See [family tests](../OpenFamily.lean).
 
 [OpenNbe](../../Sinter/Jit/OpenNbe.lean) already separates a concrete
 answer from a neutral with pending eliminations. In particular a positive

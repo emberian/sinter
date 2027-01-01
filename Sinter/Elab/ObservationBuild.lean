@@ -27,13 +27,17 @@ private def load (app : Name) (laws : Array Name) (opts : Options) : IO Environm
     let (_,state) ← (importModulesCore extra).run base
     finalizeImport state (core ++ extra) opts (leakEnv := false) (loadExts := true)
 
+structure Prepared where
+  manifest : ObservationAuto.Manifest
+  dispatch : Name → Name → Nat → IO (Name × Array String)
+
 /-- Plan in a fresh module. The trusted host calls
     `Lean.enableInitializersExecution` before each invocation because
     `withImporting` resets the flag. Load serially from a single build.
     Omit the output module for a report only. -/
-def plan (app root : Name) (laws : Array Name)
+def prepare (app root : Name) (laws : Array Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
-    (alternatives : Nat) : IO ObservationAuto.Manifest := do
+    (alternatives : Nat) : IO Prepared := do
   let opts := ({} : Options).setBool `Elab.async false
     |>.set `maxHeartbeats 1600000 |>.set `maxRecDepth 8192
   let env ← IO.withStdout (← IO.getStderr) (load app laws opts)
@@ -44,6 +48,18 @@ def plan (app root : Name) (laws : Array Name)
   for msg in state.messages.toList do
     if msg.severity == .error then throw <| IO.userError (← msg.toString)
   if let some path := olean then writeModule state.env path
-  return result
+  return ⟨result,fun left right threshold => do
+    let some path := olean | throw (IO.userError "dispatch requires a compiled module")
+    let switch := result.switch app left right threshold
+    let (variant, next, _) ← switch.toIO ctx {env := state.env}
+    for msg in next.messages.toList do
+      if msg.severity == .error then throw (IO.userError (← msg.toString))
+    writeModule next.env path
+    return variant⟩
+
+def plan (app root : Name) (laws : Array Name)
+    (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
+    (alternatives : Nat) : IO ObservationAuto.Manifest :=
+  return (← prepare app root laws olean limit alternatives).manifest
 
 end Sinter.Elab.ObservationBuild

@@ -12,6 +12,8 @@ private def help := r#"Usage: lean --run tools/SinterOptimize.lean MODULE --entr
   --block-width N     Set block width (2–64, 0 disables)
   --tune N            Run trusted standalone programs on N and select by CPU time
                       Repeat with up to 16 inputs. Requires cc and Linux.
+  --tune-split        Minimize worst relative cost over distinct inputs.
+                      Compile and retest one crossover if predicted useful.
   --alternatives N    Bound additional linked variants (0–8, default 4)
   --require-change    Require a replacement, and different .text when tuning
   --report FILE       Write the full plan and measurement record

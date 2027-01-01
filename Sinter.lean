@@ -145,6 +145,10 @@ import Sinter.Core.ObservationDifference
 import Sinter.Core.ObservationConcat
 import Sinter.Core.ObservationLookup
 import Sinter.Core.ObservationRuns
+import Sinter.Core.ObservationPrepared
+import Sinter.Core.ObservationOwnership
+import Sinter.Core.ObservationIndex
+import Sinter.Core.ObservationReplace
 import Sinter.Core.ObservationDispatch
 import Sinter.Core.ObservationFanout
 import Sinter.Core.ObservationFeedback
@@ -200,6 +204,13 @@ import Sinter.Elab.ObservationTuning
 import Sinter.Elab.ObservationConcat
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationRuns
+import Sinter.Elab.ObservationPrepared
+import Sinter.Elab.ObservationBank
+import Sinter.Elab.ObservationOwnership
+import Sinter.Elab.ObservationIndex
+import Sinter.Elab.ObservationReplace
+import Sinter.Elab.ObservationSharing
+import Sinter.Elab.ObservationSplit
 import Sinter.Elab.ObservationBlock
 import Sinter.Elab.ObservationBounded
 import Sinter.Elab.ObservationBytes

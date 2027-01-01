@@ -21,7 +21,7 @@ private def compileHelper (dir : System.FilePath) : IO System.FilePath := do
     microseconds over all inputs. Every invocation runs in a fresh process
     with a 15-second deadline. Repeated inputs, including those for the first
     executable, must reproduce the same bytes on each output stream. -/
-def measure (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Array Nat)) := do
+def detailed (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Array (Array Nat))) := do
   if paths.isEmpty || inputs.isEmpty then
     throw (IO.userError "native measurement requires executables and inputs")
   if paths.any (fun p => p.toString.isEmpty || p.toString.contains (Char.ofNat 0)) then
@@ -31,12 +31,12 @@ def measure (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Ar
     let out := dir / "stdout"
     let err := dir / "stderr"
     let mut expected : Std.HashMap Nat (ByteArray × ByteArray) := {}
-    let mut samples : Array (Array Nat) := Array.replicate paths.size #[]
+    let mut samples : Array (Array (Array Nat)) := Array.replicate paths.size #[]
     for round in [:6] do
       for i in [:paths.size] do
         let j := if round % 2 == 0 then i else paths.size - 1 - i
         let path := paths[j]!
-        let mut total := 0
+        let mut sample := #[]
         for n in inputs do
           let result ← IO.Process.output {
             cmd := helper.toString
@@ -45,7 +45,7 @@ def measure (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Ar
             throw (IO.userError s!"native execution failed for {path} at {n} ({result.stderr.trimAscii})")
           let some us := result.stdout.trimAscii.toString.toNat?
             | throw (IO.userError "invalid CPU time from native meter")
-          total := total + us
+          sample := sample.push us
           let stdout ← IO.FS.readBinFile out
           let stderr ← IO.FS.readBinFile err
           match expected[n]? with
@@ -55,7 +55,10 @@ def measure (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Ar
               throw (IO.userError s!"native stdout disagreement for {path} at {n}")
             if b != stderr then
               throw (IO.userError s!"native stderr disagreement for {path} at {n}")
-        samples := samples.modify j (·.push total)
+        samples := samples.modify j (·.push sample)
     return samples
+
+def measure (paths : Array System.FilePath) (inputs : Array Nat) : IO (Array (Array Nat)) := do
+  return (← detailed paths inputs).map fun trials => trials.map (·.foldl (· + ·) 0)
 
 end Sinter.Elab.ObservationMeter
