@@ -20,11 +20,13 @@
                           SYM #name ":\n.incbin \"" #name ARCH "\"\n")
 LOAD(scalar);
 LOAD(mixed);
+LOAD(paired);
 LOAD(wide);
 typedef uint64_t Word;
 typedef struct { Word *base; Word mask, size, reserved; } Arena;
 extern Word scalar(Arena *, Word);
 extern Word mixed(Arena *, Word);
+extern Word paired(Arena *, Word);
 extern Word wide(Arena *);
 
 static Word tag(Word n) { return 2 * n + 1; }
@@ -43,6 +45,13 @@ int main(void) {
     assert(scalar(&a, UINT64_MAX) == tag(99));
     assert(mixed(&a, UINT64_MAX) == tag(99));
     puts("PASS 33 native table dispatches");
+    assert(paired(&a, tag(1)) == tag(11));
+    assert(paired(&a, tag(4)) == tag(41));
+    for (Word i = 2; i <= 3; ++i) {
+        bytes[16] = 1 | (i << 32) | (UINT64_C(1) << 48);
+        assert(paired(&a, 128) == tag(i == 2 ? 21 : 31));
+    }
+    puts("PASS four exhaustive mixed-tag branches");
     assert(wide(&a) == tag(10 + 1 + 8));
     puts("PASS ten-argument direct call and tail permutation");
 }

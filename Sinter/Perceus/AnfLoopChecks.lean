@@ -9,6 +9,15 @@ set_option warningAsError true
 namespace Sinter.Perceus.AnfLoopChecks
 open Sinter.Ir LowerM
 
+/-- #tooth. A zero target is a value, oversized keys still use the supplied
+    association list and a later duplicate cannot change either answer. -/
+theorem dense_lookup :
+    let rows := [(1,0),(9,2),(1,4),(9,7)]
+    let idx := DenseIndex.ofList 3 rows
+    idx.lookup 0 = none ∧ idx.lookup 1 = some 0 ∧ idx.lookup 3 = none ∧
+      idx.lookup 9 = some 2 ∧ (DenseIndex.ofList 0 rows).lookup 1 = some 0 := by
+  decide +kernel
+
 private theorem reciprocal_floor (x d m w err : Nat) (budget : x * err < 2^64 * w) (hd : 0 < d)
     (lo : 2^64 * w ≤ d * m) (hi : d * m < 2^64 * w + err) :
     x * m / (2^64 * w) = x / d := by

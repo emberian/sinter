@@ -705,8 +705,8 @@ def finishResults (ref : Nat → Bool) (fuel : Nat) (base : AnfModule) : AnfModu
   | none => (lowerResults? workers ref <|> CprUnbox.lower? workers).getD base
 
 def selectObservation (m : AnfModule) : Specialize.Bundle m :=
-  (ObservationOrder.choose (ObservationOrder.explore m passes orderBudget)
-    (finishResults (fun _ => false) 512) ObservationOrder.footprint).winner.node.plan
+  (ObservationOrder.chooseAnf (ObservationOrder.explore m passes orderBudget)
+    (finishResults (fun _ => false) 512)).winner.node.plan
 
 def beforeOrders (m : AnfModule) : AnfModule × (Nat → Bool) :=
   let (base,ref) := prepare m
@@ -716,7 +716,7 @@ def beforeOrders (m : AnfModule) : AnfModule × (Nat → Bool) :=
 def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let (base,ref) := beforeOrders m
   let t := ObservationOrder.explore base passes orderBudget
-  let c := ObservationOrder.choose t (finishResults ref fuel) ObservationOrder.footprint
+  let c := ObservationOrder.chooseAnf t (finishResults ref fuel)
   c.winner.value
 
 end Sinter.Core.MonadUnbox

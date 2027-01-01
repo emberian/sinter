@@ -86,11 +86,11 @@ private def connect (f : Nat) (ps : List Node) (args : List AnfAtom) : Scan Unit
   guard (ps.length == args.length)
   for (x,a) in ps.zip args do assign x (node f a)
 
-private def scan (ds : Array AnfFunDecl) (f : Nat) (layout : FieldLayout) :
+private def scan (ds : Array AnfFunDecl) (layouts : Array FieldLayout) (f : Nat) :
     Nat → AnfExp → Scan Unit
   | 0, _ => failure
   | fuel+1, e => do
-    let go := scan ds f layout fuel
+    let go := scan ds layouts f fuel
     let v := Node.localVar f
     let call := fun (z : Node) (g : Nat) (xs : List AnfAtom) => do
       let some d := ds[g]? | failure
@@ -132,9 +132,9 @@ private def scan (ds : Array AnfFunDecl) (f : Nat) (layout : FieldLayout) :
         guard (ar == d.params.length && xs.length < ar)
         connect f ((formals g d).take xs.length) xs
         -- Ordinary constructors can only scan tagged captures.
-        if xs.any (fun | .var y => layout.wide.contains y | _ => false) ||
+        if xs.any (fun | .var y => layouts[f]!.wide.contains y | _ => false) ||
             d.signature.wideResult || d.signature.returns.isSome ||
-            d.params.any (fun p => d.layout.wide.contains p.1) then
+            d.params.any (fun p => layouts[g]!.wide.contains p.1) then
           ordinary z
         modify fun s => {s with
           labels := (z,g,xs.length)::s.labels
@@ -355,7 +355,7 @@ private def flood (es : List (Node × Node)) : Nat → Std.HashSet Node → Opti
     if more.size == seen.size then return seen
     flood es fuel more
 
-private def select (ds : Array AnfFunDecl) (s : Flow) : Option Groups := do
+private def select (ds : Array AnfFunDecl) (layouts : Array FieldLayout) (s : Flow) : Option Groups := do
   let find := root s.parents
   let sets := groups s
   let bad := (s.ordinary ++ s.exposed).map find
@@ -368,7 +368,7 @@ private def select (ds : Array AnfFunDecl) (s : Flow) : Option Groups := do
     let ks := sets[key]?.getD []
     if ks.isEmpty || ks.any (fun (g,n) =>
         n + a.args.length != ds[g]!.params.length ||
-        ds[g]!.layout.wideResult || ds[a.fn]!.layout.wide.contains a.dst) then
+        layouts[g]!.wideResult || layouts[a.fn]!.wide.contains a.dst) then
       openValues := key :: openValues
     for x in Node.localVar a.fn a.dst :: a.args.filterMap (node a.fn) do
       edges := (key,find x)::edges
@@ -450,13 +450,15 @@ private def carriers (s : Flow) (chosen : Groups) : Std.HashSet Node := Id.run d
 private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option SlotRewrite.Plan := do
   guard (LowerM.modHasApplyN m)
   let ds := m.funcs.toArray
+  -- Capture and result checks share the same layout across call sites.
+  let layouts := ds.map AnfFunDecl.layout
   let act : Scan Unit := do
     for (d,f) in m.funcs.zipIdx do
       if f == m.entryFunc || exports.contains f then expose (.result f :: formals f d)
-      scan ds f d.layout fuel d.body
+      scan ds layouts f fuel d.body
     close ds 128 (← get).fields {} {} none
   let (_,s) ← act.run {}
-  let chosen ← select ds s
+  let chosen ← select ds layouts s
   guard (!chosen.isEmpty)
   let consumed := carriers s chosen
   return {rule := fun f _ =>
@@ -465,7 +467,7 @@ private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option Slo
      next := max s.next (Inline.ceilingDecl d)
      mode := fun x _ =>
        let owns := consumed.contains (.localVar f x) &&
-         !d.layout.wide.contains x && !d.layout.scalarParams.contains x
+         !layouts[f]!.wide.contains x && !layouts[f]!.scalarParams.contains x
        if owns then .owned else .borrowed}}
 
 def prepare? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option AnfModule :=

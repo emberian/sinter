@@ -477,6 +477,51 @@ def AnfFunDecl.layout (d : AnfFunDecl) : FieldLayout := slotsOf d.body d.signatu
 
 def AnfFunDecl.paramReps (d : AnfFunDecl) := d.params.map fun p => d.signature.rep p.1
 
+/-- Repeated lookups in a dense domain. A missing key remains distinct
+    from zero. Preserve the first duplicate and keep the reference lookup
+    outside the domain, even for malformed or sparse input tables. -/
+private def denseRows {α : Type} (width : Nat) (rows : List (Nat × α)) :
+    Array (Option α) :=
+  rows.foldr (fun (k,v) a => a.setIfInBounds k (some v)) (Array.replicate width none)
+
+-- A concrete value prevents eta expansion from rebuilding the array
+-- inside each consumer's lookup loop.
+structure DenseIndex (α : Type) where
+  private mk ::
+  entries : Array (Option α)
+  fallback : List (Nat × α)
+
+def DenseIndex.ofList {α : Type} (width : Nat) (rows : List (Nat × α)) : DenseIndex α :=
+  ⟨denseRows width rows, rows⟩
+
+@[inline] def DenseIndex.lookup {α : Type} (index : DenseIndex α) (k : Nat) : Option α :=
+  match index.entries[k]? with
+  | some value => value
+  | none => index.fallback.lookup k
+
+private theorem denseRows_size {α : Type} (width : Nat) (rows : List (Nat × α)) :
+    (denseRows width rows).size = width := by
+  induction rows with
+  | nil => simp [denseRows]
+  | cons p xs ih =>
+    simp only [denseRows,List.foldr_cons,Array.size_setIfInBounds] at ih ⊢
+    exact ih
+
+theorem DenseIndex.lookup_ofList {α : Type} (width : Nat) (rows : List (Nat × α)) (k : Nat) :
+    (ofList width rows).lookup k = rows.lookup k := by
+  simp only [lookup,ofList]
+  induction rows with
+  | nil => by_cases h : k < width <;> simp [denseRows, Array.getElem?_replicate, h]
+  | cons p rows ih =>
+    rcases p with ⟨j,v⟩
+    rw [show denseRows width ((j,v)::rows) =
+          (denseRows width rows).setIfInBounds j (some v) from rfl,
+        Array.getElem?_setIfInBounds, denseRows_size, List.lookup_cons]
+    by_cases e : j = k
+    · subst j; by_cases h : k < width <;> simp [h]
+    · have ne : (k == j) = false := by simpa using Ne.symm e
+      simpa only [e,ne,ite_false] using ih
+
 -- During CPS erasure the continuation runs before its let is built.
 -- Move the inferred representation onto the binder when closing the
 -- declaration. Only parameter, join and alternative entries survive.
@@ -5694,8 +5739,13 @@ theorem tooth_table_construction :
 
 /-- Mixed representations use disjoint even (boxed) and odd (immediate) keys.
     This keeps the default correct even on a tag of the opposite representation. -/
-private def denseKeys (alts : List AnfAlt) : Option (Bool × Bool × Nat × Nat × List Nat) := do
+private def denseKeys (alts : List AnfAlt) (hasDefault : Bool) : Option (Bool × Bool × Nat × Nat × List Nat) := do
   guard (alts.length ≥ 4)
+  -- On an exhaustive two-by-two split the mandatory representation
+  -- test already selects a pair. Each side needs just one direct
+  -- comparison. Keep the table when an explicit miss edge is required.
+  if !hasDefault && alts.length == 4 then
+    guard (alts.countP (fun | .mk _ scalar _ _ => scalar) != 2)
   let sc := alts.any fun | .mk _ s _ _ => s
   let bx := alts.any fun | .mk _ s _ _ => !s
   let keys := alts.map fun
@@ -6397,7 +6447,7 @@ private def lowerBoxedByTag (fuel : Nat) (hasRuntime : Bool) (sr tagR : VReg)
     - Tests `isScalar := (sr &&& 1)` at most ONCE;
     - Dispatches scalar arms with `0` memory loads;
     - Loads `hdrR := [sr + 0]; tagR := (hdrR >>> 32) &&& 0xFFFF` at most ONCE across all boxed arms,
-      using a bounds-checked table for dense switches with at least four arms. -/
+      using a bounds-checked table for dense switches unless a pair of direct tests suffices. -/
 private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
     (alts : List AnfAlt) (def? : Option AnfExp)
     (fuse : BlockLowering) : LowerM Unit := do
@@ -6433,7 +6483,7 @@ private def lowerAltsChain (fuel : Nat) (hasRuntime : Bool) (sr : VReg)
         | some d => lowerExpAux fuel' hasRuntime d fuse
         | none   => sealAllocatedBlock (.trap 96)
     | _ =>
-      if let some (sc,bx,lo,width,keys) := denseKeys alts then
+      if let some (sc,bx,lo,width,keys) := denseKeys alts def?.isSome then
         let saved ← saveScope
         let miss ← reserve
         let key ← dispatchKey sr sc bx def?.isSome miss
@@ -6566,13 +6616,8 @@ private def canonicalizeFuncBlocks (st : LowerSt) :
     -- between direct edges and all relocated jump-table words.
     -- Build concrete data outside the function value. Eta expansion of
     -- an if returning closures would rebuild the permutation per edge.
-    let remapList := if small then numbered.map fun ((i,_),j) => (i,j.toUInt16) else []
-    let inverse := if small then #[] else
-      numbered.foldl (init := Array.replicate blocks.size (0 : UInt16))
-        fun ids ((i,_),j) => ids.set! i j.toUInt16
-    let mapBlk (b : UInt16) : UInt16 :=
-      if small then (remapList.lookup b.toNat).getD b
-      else inverse[b.toNat]?.getD b
+    let remap := DenseIndex.ofList blocks.size (numbered.map fun ((i,_),j) => (i,j.toUInt16))
+    let mapBlk (b : UInt16) : UInt16 := (remap.lookup b.toNat).getD b
     let newBlocks := (sorted.map Prod.snd).toArray
     let newSlots := (slots.toList.map fun sl =>
       match sl with

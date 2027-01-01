@@ -408,10 +408,11 @@ def lowerWith? (m : AnfModule) (decoders : Array (Option Decoder)) : Option AnfM
     let shape ← d.signature.returns
     let i ← shape.boxedEntry
     return (i,g,shape)
+  let index := DenseIndex.ofList ds.size adapters
   let funcs ← m.funcs.zipIdx.mapM fun (d,i) => do
     let base := Inline.ceilingDecl d
     let fuel := 8 * Inline.depth d.body + 1
-    let edit := match adapters.lookup i with
+    let edit := match index.lookup i with
       | some (g,s) => wrap decoders d g s
       | none => lowerExp ds decoders d.signature.returns fuel d.body
     let (body,st) ← edit.run ⟨base,base,d.layout⟩
