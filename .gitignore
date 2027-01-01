@@ -15,3 +15,12 @@ vat-artifacts/
 Sinter/Bootstrap/SbpfCert.lean
 Sinter/Bootstrap/WasmCert.lean
 Sinter/Bootstrap/PerceusCert.lean
+
+# Pinned dependencies installed by host/prepare-source.sh
+/Trjitt/ElfReloc.lean
+/ffi/trjitt_inline.h
+/ffi/trjitt_ffi.c
+/ffi/fast_mem.h
+/include/lean_svm_jit.h
+/include/trjitt_host.h
+/include/trjitt_wx_internal.h

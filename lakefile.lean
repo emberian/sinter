@@ -24,7 +24,6 @@ lean_lib «Tactics» where
 lean_lib «Specs» where
 lean_lib «Arm» where
 lean_lib «ZellicX86» where
-lean_lib «Trjitt» where
 lean_lib «Sinter» where
 lean_lib «SinterTools» where
   roots := #[`tools.SinterTerminal]
@@ -325,7 +324,14 @@ target trjitt_ffi.o pkg : FilePath := do
       "-isystem", "/usr/include", "-isystem", "/usr/include/x86_64-linux-gnu"]
     buildO oFile depJob (weakArgs ++ sysArgs) (#["-fPIC"] ++ ltoArgs) clang getLeanTrace
 
-extern_lib libtrjitt_ffi pkg := do
+-- Trjitt.ElfReloc needs the native byte-array allocator. An extern_lib
+-- attaches the archive to every executable in this package and its
+-- dependents, ruling out the Sinter worker even for pure Lean modules.
+-- Scope the object to the library whose imports actually require it.
+lean_lib «Trjitt» where
+  moreLinkObjs := #[trjitt_ffi.o]
+
+target libtrjitt_ffi pkg : FilePath := do
   let ffiO ← trjitt_ffi.o.fetch
   let name := nameToStaticLib "trjitt_ffi"
   buildStaticLib (pkg.staticLibDir / name) #[ffiO]
