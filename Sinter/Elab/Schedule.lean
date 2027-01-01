@@ -14,6 +14,7 @@ syntax &"specialize" "(" &"budget" ":=" num ")" : sinterStep
 syntax &"observe" : sinterStep
 syntax &"capture" : sinterStep
 syntax &"virtualize" : sinterStep
+syntax &"narrow" : sinterStep
 syntax &"unbox_contify" : sinterStep
 syntax &"infer_borrows" : sinterStep
 syntax &"elab_perceus" : sinterStep
@@ -41,6 +42,7 @@ private def parseStep (s : TSyntax `sinterStep) : CommandElabM (List ScheduleSte
   | `(sinterStep| observe) => return [.observe]
   | `(sinterStep| capture) => return [.capture]
   | `(sinterStep| virtualize) => return [.virtualize]
+  | `(sinterStep| narrow) => return [.narrow]
   | `(sinterStep| unbox_contify) => return [.unboxContify]
   | `(sinterStep| infer_borrows) => return [.inferBorrows]
   | `(sinterStep| elab_perceus) => return [.elabPerceus]

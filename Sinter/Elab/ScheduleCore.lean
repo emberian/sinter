@@ -3,6 +3,7 @@ import Sinter.Frontend.OleanPlugin
 import Sinter.Perceus.RcSound
 import Sinter.Perceus.Scalar
 import Sinter.Perceus.ObservationOptimize
+import Sinter.Perceus.ObservationNarrow
 import Sinter.Runtime.Allocator
 
 /-! A closed instruction set for interactive compilation. All passes consume the actual
@@ -83,6 +84,7 @@ inductive ScheduleStep where
   | observe
   | capture
   | virtualize
+  | narrow
   | unboxContify
   | inferBorrows
   | elabPerceus
@@ -100,6 +102,7 @@ def ScheduleStep.label : ScheduleStep → String
   | .observe => "observe"
   | .capture => "capture"
   | .virtualize => "virtualize"
+  | .narrow => "narrow"
   | .unboxContify => "unbox_contify"
   | .inferBorrows => "infer_borrows"
   | .elabPerceus => "elab_perceus"
@@ -247,6 +250,9 @@ def prepare (s : Prepared src) : ScheduleStep → Except String (Prepared src)
   | .virtualize =>
     .ok ⟨ObservationVirtual.run s.anf, fun xs v =>
       (s.same xs v).trans (ObservationVirtual.sound _ _ _)⟩
+  | .narrow =>
+    let p := ObservationNarrow.plan s.anf
+    .ok ⟨p.out,fun xs v => (s.same xs v).trans (p.sound xs v)⟩
   | .observe =>
     .ok ⟨ObservationOptimize.run s.anf, fun xs v =>
       (s.same xs v).trans (ObservationOptimize.sound _ _ _ _)⟩
@@ -319,7 +325,7 @@ def Stage.image : Stage src → Except String (Image src)
 images, so subsequent emission cannot change the register allocation. -/
 def advance (s : Stage src) (step : ScheduleStep) : Except String (Stage src) := do
   match step with
-  | .specialize _ | .observe | .capture | .virtualize | .unboxContify | .inferBorrows =>
+  | .specialize _ | .observe | .capture | .virtualize | .narrow | .unboxContify | .inferBorrows =>
     let .pureAnf p := s | throw "ANF already elaborated"
     return .pureAnf (← prepare p step)
   | .elabPerceus =>

@@ -39,6 +39,18 @@ private def after := run source
 -- Make the optimization an assertion. Equality alone would also hold
 -- if the planner never succeeded.
 #guard after.funcs.length > source.funcs.length && stackFits after
+-- A disposable wrapper lets local simplification break even on boxes.
+-- Both plans remove the step. Only one makes the loop scalar.
+private def competing : AnfModule :=
+  let d := {loop with nextFreshId := 11, body := .letVal 10 (.ctorBox 1 [.var 0]) loop.body}
+  ⟨[step,d,start],2⟩
+
+#guard !(ObservationNarrow.plan competing).accepted.isEmpty
+#guard !(selectObservation competing).keys.isEmpty
+#guard (ObservationState.plan? closedIndependent stackFits
+  (ObservationNarrow.run competing)).isNone
+#guard (selectObservation source).out.funcs.length == after.funcs.length
+#guard !(selectObservation source).keys.isEmpty
 #guard (after.funcs.take 3).map (·.params) == source.funcs.map (·.params)
 #guard (List.range 9).all fun n =>
   let args := [PureVal.scalar 3,PureVal.scalar n.toUInt64]

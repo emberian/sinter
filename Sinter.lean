@@ -372,6 +372,9 @@ import Sinter.Perceus.ObservationFlow
 import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationForward
 import Sinter.Perceus.ObservationGraph
+import Sinter.Perceus.ObservationNarrow
+import Sinter.Perceus.ObservationPathAnswers
+import Sinter.Perceus.ObservationPaths
 import Sinter.Perceus.ObservationLink
 import Sinter.Perceus.ObservationOptimize
 import Sinter.Perceus.ObservationOwnership

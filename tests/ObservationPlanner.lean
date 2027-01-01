@@ -47,6 +47,14 @@ private def shadow : AnfModule := ⟨[
 
 #guard (analyze shadow).requests.size == 2 && ((analyze shadow).find? 0 1 1 [.var 0]).isNone
 
+private def deep : AnfModule := ⟨[
+  row [0] (.letVal 1 (.directCall 1 [.var 0])
+    (.letVal 2 (.projField 1 0)
+      (.letVal 3 (.projField 2 1) (.ret (.var 3))))),
+  row [0] (.ret (.var 0))],0⟩
+
+#guard (Elab.showRequests deep).contains "paths .1.2, aggregate .1.2"
+
 private def two : AnfModule := ⟨[
   row [0] (.letVal 1 (.directCall 1 [.var 0])
     (.letVal 2 (.directCall 2 [.var 0]) (.tailCall 3 [.var 1,.var 2]))),
@@ -77,6 +85,7 @@ def twice (x : Nat) := bump (bump x)
   observe
   capture
   virtualize
+  narrow
   perceus_borrows
   lower_ssa
   emit_certified

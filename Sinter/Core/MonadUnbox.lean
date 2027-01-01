@@ -4,6 +4,7 @@ import Sinter.Assurance.WorkerResults
 import Sinter.Perceus.CprUnbox
 import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationVirtual
+import Sinter.Perceus.ObservationNarrow
 import Sinter.Perceus.ObservationState
 
 /-! Scalar replacement before ownership inference. The input is closed-slot
@@ -500,12 +501,14 @@ def lowerResults? (m : AnfModule) (isRefWorker : Nat → Bool := fun _ => false)
 /-- A call can grow the incoming stack area once at the wrapper. Inside a
     tail cycle, every edge must fit the slots already supplied by the caller.
     This also checks trips through an unspecialized member of the SCC. -/
-def stackFits (m : AnfModule) : Bool :=
+private def stackFitsFor (m : AnfModule) (changed : Nat → Bool) : Bool :=
   let ds := m.funcs.toArray
   let g := ds.map fun d => forwards d.body
   (Inline.components g).all fun ids =>
-    ids.all fun i => g[i]!.all fun j =>
+    !ids.any changed || ids.all fun i => g[i]!.all fun j =>
       !ids.contains j || ds[j]!.params.length ≤ max 5 ds[i]!.params.length
+
+def stackFits (m : AnfModule) : Bool := stackFitsFor m (fun _ => true)
 
 /-- A closed call table cannot invoke an input PAP. This is also true
     when it forwards arbitrary input fields to a return or to a join,
@@ -668,12 +671,27 @@ def compactResults? (workers : AnfModule) (ref : Nat → Bool) : Option AnfModul
   guard (validPacket out)
   return out
 
+/-- Both rules may consume the same step call. Give a verified scalar
+    loop first refusal. Local elimination can hide the step and leave
+    the recursive state boxed on every iteration. -/
+def selectObservation (m : AnfModule) : Specialize.Bundle m :=
+  match ObservationState.plan? closedIndependent stackFits m with
+  | some b => b
+  | none =>
+    let p := ObservationNarrow.plan m
+    -- This in-place plan adds no function or parameter. Every new
+    -- tail cycle crosses an edited row. Check the entire component
+    -- containing each edit, including unchanged members.
+    let touched := p.accepted.map Prod.fst
+    if touched.isEmpty || !stackFitsFor p.out touched.contains then ⟨m,[],fun _ _ => Iff.rfl⟩
+    else ⟨p.out,[],p.sound⟩
+
 def run (m : AnfModule) (fuel : Nat := 512) : AnfModule :=
   let (base,ref) := prepare m
   let base := ObservationFoldWorker.run base
   -- Expose the consumers while constructor fields are still available.
   let base := ObservationVirtual.run base
-  let base := ObservationState.run closedIndependent stackFits base
+  let base := (selectObservation base).out
   let workers := CprUnbox.run base fuel
   match compactResults? workers ref with
   | some d => d

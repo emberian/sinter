@@ -2,6 +2,7 @@
 import Sinter.Elab.Inspect
 import Sinter.Perceus.ObservationForward
 import Sinter.Perceus.ObservationAudit
+import Sinter.Perceus.ObservationPaths
 
 /-! Inspect observation requests on the actual erased expression, before
 specialization. Show the reason for a fallback as well as positive matches. -/
@@ -13,12 +14,18 @@ private def demandText (d : ObservationFlow.Demand) : String :=
   if d.whole then "whole" else if d.dead then "dead"
   else (if d.tag then "tag+" else "") ++ "mask=" ++ toString d.fields
 
+private def pathText (d : ObservationPaths.Demand) : String :=
+  if d.whole then "whole" else if d.dead then "dead" else
+  let path := fun (xs : List Nat) => String.join (xs.map fun i => s!".{i+1}")
+  String.intercalate "+" (d.paths.map path ++ d.tags.map (fun p => path p ++ ".tag"))
+
 def showRequests (m : AnfModule) : String := Id.run do
   let a := ObservationPlanner.analyze m
+  let paths := ObservationPaths.solve? a.graph
   let ds := m.funcs.toArray
   let name := fun i : Nat => (ds[i]?.map (·.name)).getD s!"#{i}"
   let forward := a.flow.any fun s => s.forward?.isSome
-  let mut lines := #[s!"{a.requests.size} bound calls, demand checked={a.flow.isSome}, forward checked={forward}"]
+  let mut lines := #[s!"{a.requests.size} bound calls, demand checked={a.flow.isSome}, forward checked={forward}, paths checked={paths.isSome}"]
   for r in a.requests do
     let d := a.demand r
     let shape := match r.route with
@@ -33,8 +40,14 @@ def showRequests (m : AnfModule) : String := Id.run do
         else if q.trace.isEmpty then "no tree rule"
         else if q.trace.all (·.rejected.isSome) then "validation failed" else "keep by cost"
       else "inspect only"
+    let detail := match paths with
+      | none => ""
+      | some s =>
+        let here := s.call r.call
+        if here.whole || here.dead then "" else
+          s!"  paths {pathText here}, aggregate {pathText (s.result r.key.producer)}"
     lines := lines.push <| s!"{name r.caller}@{r.site} {name r.key.producer} → [{observers}]" ++
-      s!"  {shape}  here {demandText d.here}, aggregate {demandText d.publicResult}  {verdict}"
+      s!"  {shape}  here {demandText d.here}, aggregate {demandText d.publicResult}{detail}  {verdict}"
   let groups := a.cuts ds
   for h : i in [:groups.size] do
     let xs := groups[i]
