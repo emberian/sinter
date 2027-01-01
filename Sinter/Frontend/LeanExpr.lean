@@ -4312,6 +4312,33 @@ end Bits
 -- eraser would itself have to call the Lean version metadata externs.
 local macro "sinterToolchainVersion%" : term => return Lean.Syntax.mkStrLit Lean.versionString
 
+/-- WellFounded.Nat.fix unfolds to an eager Nat.rec over the measure.
+    By Sinter.Core.NatFix.correct its observable recursive argument is
+    exactly the predecessor function of the accessibility worker.
+    Keep the identity measure, constant boxed/tagged motive and a
+    visible step only. No user-supplied measure is discarded. -/
+private def natWF? (env : CompileEnv) (α motive measure body : KExpr) :
+    Option (KExpr × KExpr) := do
+  guard (α == .const (.mkSimple "Nat") [])
+  let .lam _ _ (.bvar 0) := measure | none
+  let .lam _ _ result := motive | none
+  guard (closedAt 0 result)
+  let rep := storageRep env result
+  guard (!rep.wide && !(rep matches .arrow .. | .erased))
+  let .lam x t step@(.lam ..) := body | none
+  let mot := KExpr.lam x α (.lam .anonymous (.sort .zero) result)
+  let intro := KExpr.lam x t (.lam .anonymous (.sort .zero) (liftBVar 0 1 step))
+  return (mot,intro)
+
+/-- Lean emits a function-valued application for a declaration defined
+    by well-founded recursion. Expose its final binder in the worker ABI. -/
+private def etaNatWF (env : CompileEnv) : KExpr → KExpr
+  | .lam n t b => .lam n t (etaNatWF env b)
+  | e => Id.run do
+    let (.const name _, [α,m,h,f]) := e.getAppFnArgs | return e
+    unless name == .mkStr3 "WellFounded" "Nat" "fix" && (natWF? env α m h f).isSome do return e
+    return .lam .anonymous α (.app (liftBVar 0 1 e) (.bvar 0))
+
 -- An eta-expanded state argument can be hidden behind a type alias.
 -- Derive the ABI and erasure mask from the same binders that enter scope.
 private def peelTopLambdas (env : CompileEnv) (ctx : List KExpr) (ty : KExpr) : KExpr →
@@ -4587,6 +4614,11 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
       if let some action := Bits.lower? env s args (lowerExprCps fuel' locals fvars)
           (lowerExprListCps fuel' locals fvars) k then
         return ← action
+    if nm == .mkStr3 "WellFounded" "Nat" "fix" && !(← get).allowPartial then
+      if let [α,m,h,f,x] := args then
+        if let some (mot,intro) := natWF? env α m h f then
+          if let some (.defn ..) := env.findDecl? nm then
+            return ← lowerFixpoint fuel' locals fvars α mot intro none [x] k
     if s == "Nat.rec" && args.length >= 4 then
       let major := args[3]!
       if let some p := NatTail.plan? env args[0]! args[1]! args[2]! (args.length - 4) then
@@ -5535,8 +5567,10 @@ def lowerFixpoint : Nat → List LocalBind → List (KName × Binding) → KExpr
         KExpr.mkApps (.const (.mkStr2 "Nat" "casesOn") []) ([mot,.fvar xNm,zero,succ] ++ state)
       | none =>
         let dom := if isErasedParamType env αTy then KExpr.const (.mkSimple "Nat") [] else αTy
+        -- A higher-order step may pass its IH to a closure. Keep its
+        -- erased proof position even when world mode omits type slots.
         let ih := KExpr.lam (.mkSimple "y") dom
-          (.lam (.mkSimple "hy") (.sort .zero) (.app self (.bvar 1)))
+          (.lam (.mkSimple "hy") (.const (.mkSimple "True") []) (.app self (.bvar 1)))
         betaApps introFn ([.fvar xNm, .sort .zero, ih] ++ state)
     let saved ← swapLayout placeholder.layout
     let rawAnfBody ← lowerExprCps fuel' liftedLocals fixFVars expandedBody (fun a => pure (.ret a))
@@ -5811,7 +5845,9 @@ def ensureWorker : Nat → KName → List KName → KExpr → KExpr → Option S
       modify fun s => { s.register entry with outFuncs := s.outFuncs.push decl }
       return ← commitWorker request startVar fIdx
     let env := (← get).env
-    let (paramBinds, bodyCore, result) ← peelTopLambdas env [] ty (env.prepareBody ty val)
+    let prepared := env.prepareBody ty val
+    let prepared := if (← get).allowPartial then prepared else etaNatWF env prepared
+    let (paramBinds, bodyCore, result) ← peelTopLambdas env [] ty prepared
     let params := paramBinds.filterMap fun | .runtime x => some x | .erased => none
     let compParamVars := params.map (·.var)
     let eraseMask := paramBinds.map fun | .runtime _ => false | .erased => true
