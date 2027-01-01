@@ -147,19 +147,18 @@ private def alternatives (x : KExpr) : (fs : Frames) →
     [offer x (.right .add a) fs h (nat 0) a .addZero]
   | _, _ => []
 
-private def focus (x : KExpr) (fs : Frames) (cut : CicDefEq env source (plug fs x)) :
-    Nat → List (Offer env source)
-  | 0 => alternatives x fs cut
-  | i+1 =>
-    match fs with
-    | [] => []
-    | f::rest => focus (f.plug x) rest cut i
-
 /-- Ask about a larger subterm by passing over inner eliminations.
     In particular, a guard can be observed without solving its operands.
-    At most two offers are generated at one cut. The set is incomplete. -/
+    Keep the certificate outside the loop over frames. The hot cut at
+    zero needs neither a split nor an application of the inner context. -/
 def Task.offers (t : Task env source) (skip : Nat := 0) : List (Offer env source) :=
-  focus (subject t.head) t.frames t.sound skip
+  if skip == 0 then alternatives (subject t.head) t.frames t.sound
+  else
+    let inner := t.frames.take skip
+    let outer := t.frames.drop skip
+    alternatives (plug inner (subject t.head)) outer (by
+      rw [← plug_append, List.take_append_drop]
+      exact t.sound)
 
 end OpenNbe
 end Sinter.Jit
