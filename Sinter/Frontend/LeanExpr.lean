@@ -4457,6 +4457,85 @@ private def peelTopLambdas (env : CompileEnv) (ctx : List KExpr) (ty : KExpr) : 
     return (x :: xs, e, r)
   | core => return ([], core, storageRep env ty)
 
+namespace SharedBound
+
+/-- The final argument is open over one array that was evaluated earlier
+in the same strict argument list. Replaying this let binding must recover
+the original argument spine, including all untouched arguments. -/
+structure Plan (input : KExpr) (args : List KExpr) where
+  before : List KExpr
+  ty : KExpr
+  body : KExpr
+  replay : before ++ [substBVar0 0 input body] = args
+
+private def size? : KExpr → Option (KExpr × KExpr)
+  | .app (.app (.const name us) ty) _ =>
+    if name == .mkStr2 "Array" "size" then
+      some (.app (.const (.mkSimple "Array") us) ty,
+        .app (.app (.const name us) (liftBVar 0 1 ty)) (.bvar 0))
+    else none
+  | .app (.const name us) _ =>
+    if name == .mkStr2 "ByteArray" "size" then
+      some (.const (.mkSimple "ByteArray") [],.app (.const name us) (.bvar 0))
+    else none
+  | _ => none
+
+private def bound? (stop : KExpr) : Option (KExpr × KExpr) := do
+  if let some p := size? stop then return p
+  let .app (.app sub n) offset := stop | none
+  let some name := extractHeadConst? sub | none
+  guard (name == .mkStr2 "Nat" "sub" || name == .mkStr2 "HSub" "hSub")
+  let (ty,b) ← size? n
+  return (ty,.app (.app (liftBVar 0 1 sub) b) (liftBVar 0 1 offset))
+
+private def capture? (input : KExpr) (pre : List KExpr) (stop : KExpr) :
+    Option (Plan input (pre ++ [stop])) := do
+  let (ty,body) ← bound? stop
+  if h : substBVar0 0 input body = stop then
+    some ⟨pre,ty,body,congrArg (fun x => pre ++ [x]) h⟩
+  else none
+
+/-- Handle default bounds after a source, start and optional comparator.
+    The caller already skips arrays that are just local variables. -/
+def plan? (input : KExpr) : (args : List KExpr) → Option (Plan input args)
+  | [stop] => capture? input [] stop
+  | [x,stop] => capture? input [x] stop
+  | [x,y,stop] => capture? input [x,y] stop
+  | _ => none
+
+end SharedBound
+
+/-- Every step yields the next state and failure short-circuits the
+    iteration. The direct character loop implements the same contract. -/
+theorem charFold_eq {m : Type → Type} [Monad m] [LawfulMonad m] {α : Type}
+    (step : α → Char → m α) (init : α) (s : String) :
+    s.toList.foldlM step init = ForIn.forIn s init
+      (fun c a => ForInStep.yield <$> step a c) := by
+  rw [String.forIn_eq_forIn_toList]
+  have h := List.forIn_yield_eq_foldlM (l := s.toList)
+    (fun c a => step a c) (fun _ _ x => x) init
+  have same : (fun a c => (fun x => x) <$> step a c) = step := by funext; simp
+  rw [same] at h
+  exact h.symm
+
+/-- Only the standard Except operation, a named string value and a
+    callback already in value form can enter direct iteration. -/
+def charFold? (env : CompileEnv) (args : List KExpr) :
+    Option (KExpr × KExpr × KExpr × KExpr) := do
+  let [m,inst,ty,elem,f,z,.app (.const toList _) xs] := args | none
+  guard (toList == .mkStr2 "String" "toList" && elem == .const (.mkSimple "Char") [])
+  guard (xs matches .bvar .. | .fvar ..)
+  let .app (.const except _) err := m | none
+  let .app (.const dict _) err' := inst | none
+  guard (except == .mkSimple "Except" && dict == .mkStr2 "Except" "instMonad" && err == err')
+  guard (closedAt 0 ty && !(storageRep env ty).wide && !isErasedParamType env ty)
+  match f with
+  | .lam _ _ (.lam ..) => pure ()
+  | .const n _ =>
+    let some (.defn _ _ _ (.lam _ _ (.lam ..)) none) := env.findDecl? n | none
+  | _ => none
+  return (ty,f,z,xs)
+
 mutual
 /-- CPS lowering of a Lean 4 kernel expression `KExpr` into `ANF-Perceus` -/
 def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr →
@@ -4605,6 +4684,17 @@ def lowerExprCps : Nat → List LocalBind → List (KName × Binding) → KExpr 
             if let .const target _ := fn then
               return ← lowerConstApp fuel locals fvars (← resolveCsimp target) [x,y] k
             return ← lowerExprCps fuel locals fvars (.app (.app fn x) y) k
+        -- charFold_eq keeps both the callback order and the first error.
+        if rawNm == .mkStr2 "List" "foldlM" &&
+            (nm == rawNm || nm == .str rawNm "_unsafe_rec") then
+          if let some (ty,f,z,xs) := charFold? env args then
+            let source := KName.mkStr2 "String" "toList"
+            let dict := KName.mkStr2 "Except" "instMonad"
+            let st ← get
+            if !st.process && st.operational.foreignSlots.isEmpty &&
+                (← resolveCsimp source) == source && (← resolveCsimp dict) == dict then
+              return ← forInWorker (lowerExprCps fuel) locals fvars false true
+                (.chars xs) (.const (.mkSimple "Char") []) ty z f k false none true
         -- Preserve the saturated fold until range fusion has seen its
         -- producer. Respect any explicit replacement of the combinator.
         if rawNm == .mkStr2 "List" "foldl" && nm == .str rawNm "_unsafe_rec" then
@@ -4632,7 +4722,19 @@ def lowerExprListCps : Nat → List LocalBind → List (KName × Binding) → Li
   | _, _, _, [], k => k []
   | 0, _, _, _ :: _, _ => throw .fuelExhausted
   | fuel + 1, locals, fvars, e :: es, k =>
-    lowerExprCps fuel locals fvars e fun a =>
+    lowerExprCps fuel locals fvars e fun a => do
+      -- An elaborated default stop can repeat the entire array producer.
+      -- Keep the size observation in its original argument position.
+      -- Process calls and foreign code can observe repeated evaluation.
+      if let .var v := a then
+        if e matches .app .. | .proj .. then
+          let st ← get
+          if !st.process && st.operational.foreignSlots.isEmpty then
+            if let some plan := SharedBound.plan? e es then
+              let scope := .runtime (bindVar st.env v plan.ty) :: locals
+              return ← lowerExprListCps fuel locals fvars plan.before fun pre =>
+                lowerExprCps fuel scope fvars plan.body fun stop =>
+                  k (a :: pre ++ [stop])
       lowerExprListCps fuel locals fvars es fun as =>
         k (a :: as)
 
@@ -6208,6 +6310,16 @@ private def ownedCall (ds : Array AnfFunDecl) (f : Nat) (xs : List AnfAtom) : Li
     | ((_,.owned),.var x) => some x
     | _ => none
 
+/-- A projected number consumed immediately can be lent from the
+    caller. Perceus still retains the numeric argument at its use, so
+    a boxed natural takes the ordinary owning fallback. Do not extend
+    the field loan across another binding or into a continuation. -/
+private def numericLoan (x : Nat) : AnfExp → Bool
+  | .letVal y (.runtimeCall (.numeric op) args) body _ =>
+    op != .fromWord && args.length == op.arity && args.contains (.var x) &&
+      (x == y || !expMentionsVar x body)
+  | _ => false
+
 private def ownedRhs (ds : Array AnfFunDecl) : AnfRhs → List Nat
   | .atom a | .arrayReplicate _ a => ownedAtoms [a]
   | .runtimeCall .objectTag _ => []
@@ -6234,7 +6346,8 @@ private def ownedUses (ds : Array AnfFunDecl) (rawReads : List AnfVar) : AnfExp 
     let rest := ownedUses ds rawReads b
     let outer := rest.filter (· != v)
     match rhs with
-    | .projField obj _ => if rest.contains v && !rawReads.contains v then obj :: outer else outer
+    | .projField obj _ =>
+      if rest.contains v && !rawReads.contains v && !numericLoan v b then obj :: outer else outer
     | _ => ownedRhs ds rhs ++ outer
   | .ifScalar _ t f => ownedUses ds rawReads t ++ ownedUses ds rawReads f
   | .jp _ ps j b => (ownedUses ds rawReads j).filter (fun x => !ps.contains x) ++ ownedUses ds rawReads b
