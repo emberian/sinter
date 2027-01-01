@@ -9,7 +9,7 @@ set_option autoImplicit false
 namespace Sinter.Elab.ObservationSelector
 open Lean Meta Elab Command Sinter.Core.Observation.Selector
 
-private structure Key where
+structure Key where
   term : Expr
   input : Expr
   width : Nat
@@ -51,24 +51,36 @@ private def keys (e : Expr) : MetaM (Array Key) := do
   if out.isEmpty then throwError "no bounded Nat selector"
   return out.qsort (·.width < ·.width)
 
-/-- If one selector determines another, specialize their common
-    refinement once. E.g. x % 10 determines x % 2, but x % 3 does not.
-    Rewriting the smaller selector before case generation avoids
-    unreachable combinations, with a proof for symbolic x. -/
-private def coalesce (body : Expr) (indices : Array Key) :
-    MetaM (Expr × Array Key × Expr) := do
+/-- For each dividend, keep pairwise coprime periods. A new modulus
+    can connect several groups. Taking their LCM removes unreachable
+    tuples, e.g. x % 8 and x % 12 have just 24 joint cases. Splitting
+    coprime periods separately keeps the existing nested decisions. -/
+private def periods (indices : Array Key) : MetaM (Array Key) := do
+  let mut groups : Array Key := #[]
+  for key in indices do
+    let (linked,rest) := groups.partition fun g =>
+      g.input == key.input && Nat.gcd g.width key.width > 1
+    let width := linked.foldl (fun w g => Nat.lcm w g.width) key.width
+    if width > 32 then throwError "joint selector period exceeds 32 cases"
+    let term := if width == key.width then key.term
+      else mkApp2 (mkConst ``Nat.mod) key.input (mkNatLit width)
+    groups := rest.push {key with term, width}
+  if groups.foldl (fun n g => n * g.width) 1 > 32 then
+    throwError "selector product exceeds 32 cases"
+  return groups.qsort (·.width < ·.width)
+
+/-- Use divisibility to project the chosen period onto each original
+    selector. The proof checks the proposed refinement for symbolic x
+    independently of the algorithm that proposed it. -/
+private def projectTo (body : Expr) (indices needed : Array Key) :
+    MetaM (Expr × Expr) := do
   let mut cur := body
   let mut proof ← mkEqRefl body
-  let mut needed := #[]
-  let mut size := 1
   for key in indices do
-    let some other := indices.find? (fun t =>
-        t.input == key.input && t.width > key.width && t.width % key.width == 0)
-      | do
-        size := size * key.width
-        if size > 32 then throwError "selector product exceeds 32 cases"
-        needed := needed.push key
-        continue
+    let some other := needed.find? (fun t =>
+        t.input == key.input && t.width % key.width == 0)
+      | throwError "uncovered selector"
+    if key.term == other.term then continue
     let m := mkNatLit key.width
     let n := mkNatLit other.width
     let dvd := mkApp3 (mkConst ``Nat.dvd_of_mod_eq_zero) m n (← mkEqRefl (mkNatLit 0))
@@ -77,7 +89,13 @@ private def coalesce (body : Expr) (indices : Array Key) :
     let ctx ← withLocalDeclD `slot (mkConst ``Nat) fun i => mkLambdaFVars #[i] (use i)
     proof ← mkEqTrans proof (← mkCongrArg ctx (← mkEqSymm eq))
     cur := use (mkApp2 (mkConst ``Nat.mod) other.term m)
-  return (cur,needed,proof)
+  return (cur,proof)
+
+private def coalesce (body : Expr) (indices : Array Key) :
+    MetaM (Expr × Array Key × Expr) := do
+  let needed ← periods indices
+  let (reduced,proof) ← projectTo body indices needed
+  return (reduced,needed,proof)
 
 private def plus (e : Expr) (n : Nat) :=
   if n == 0 then e else mkApp2 (mkConst ``Nat.add) e (mkNatLit n)
@@ -105,7 +123,7 @@ private def payload (e : Expr) : MetaM Expr := do
     else break
   throwError "branch retains a nontrivial payload headed by {w.getAppFn}"
 
-private def pick (i : Expr) (rows : Array Expr) : MetaM Expr := do
+private def pick (boolEq : Bool) (i : Expr) (rows : Array Expr) : MetaM Expr := do
   let freq := fun (x : Expr) => rows.foldl (fun n y => if x == y then n+1 else n) (0 : Nat)
   let common := rows.foldl (fun x y => if freq y > freq x then y else x) rows[0]!
   -- Sorted runs can avoid multiple independent equality tests.
@@ -121,44 +139,132 @@ private def pick (i : Expr) (rows : Array Expr) : MetaM Expr := do
   let mut result := common
   for (v,j) in rows.toList.zipIdx.reverse do
     if v == common then continue
-    let test ← mkEq i (mkNatLit j)
+    let test ← if boolEq then
+        -- The discriminator uses ordinary Nat equality, even under
+        -- a client's local BEq instance.
+        let nat := mkConst ``Nat
+        let inst := mkApp2 (mkConst ``instBEqOfDecidableEq [0]) nat (mkConst ``instDecidableEqNat)
+        let eq := mkApp4 (mkConst ``BEq.beq [0]) nat inst i (mkNatLit j)
+        mkEq eq (mkConst ``Bool.true)
+      else mkEq i (mkNatLit j)
     result ← mkAppM ``ite #[test,v,result]
   return result
 
-private def split (body : Expr) : List Key → MetaM (Expr × Expr)
-  | [] => do
-    let out ← payload body
-    match Kernel.isDefEq (← getEnv) (← getLCtx) body out with
-    | .ok true => pure ()
-    | .error .interrupted => throwInterruptException
-    | _ => throwError "branch failed conversion"
-    return (out,← mkEqRefl out)
+/-- Discharge one concrete leaf by conversion. -/
+def literal (body : Expr) : MetaM (Expr × Expr) := do
+  let out ← payload body
+  match Kernel.isDefEq (← getEnv) (← getLCtx) body out with
+  | .ok true => return (out,← mkEqRefl out)
+  | .error .interrupted => throwInterruptException
+  | _ => throwError "branch failed conversion"
+
+private def bindDecision (i term value : Expr) :=
+  if !value.containsFVar i.fvarId! then value
+  else Expr.letE `selector (mkConst ``Nat) term (value.abstract #[i]) false
+
+/-- Estimate the longest branch path. A second remainder must save at
+    least two tests before we prefer it. This is a heuristic only. -/
+private def depth : Expr → Nat
+  | .letE _ _ _ body _ => depth body
+  | e@(.app (.app _ a) b) =>
+    if e.isAppOfArity ``ite 5 then 1 + max (depth a) (depth b) else 0
+  | _ => 0
+
+/-- Reindex the compact rows without evaluating any extra source terms.
+    Unreachable pairs take the first reachable answer in their row.
+    Both axes can read the original dividend at runtime. -/
+private def nested (boolEq : Bool) (a b : Key) (rows : Array Expr) : MetaM Expr := do
+  withLocalDeclD `outer (mkConst ``Nat) fun i =>
+    withLocalDeclD `inner (mkConst ``Nat) fun j => do
+      let mut outer := #[]
+      for u in [:a.width] do
+        let mut inner := Array.replicate b.width rows[u]!
+        for k in [:rows.size] do
+          if k % a.width != u then continue
+          inner := inner.set! (k % b.width) rows[k]!
+        outer := outer.push (bindDecision j b.term (← pick boolEq j inner))
+      return bindDecision i a.term (← pick boolEq i outer)
+
+private inductive Layout where
+  | auto | flat | nested
+  deriving BEq
+
+private structure Axes where
+  a : Key
+  b : Key
+  force : Bool
+
+/-- Only consider two-axis alternatives fitting the original budget.
+    The output is a layout choice. The proof always covers the joint
+    image once, including when the original Cartesian product is larger. -/
+private def axes? (layout : Layout) (raw needed : Array Key) : Option Axes := do
+  guard (layout != .flat && needed.size == 1)
+  let some period := needed[0]? | none
+  for a in raw do
+    for b in raw do
+      if a.width < b.width && b.width < period.width && a.width * b.width ≤ 32 &&
+          Nat.lcm a.width b.width == period.width then
+        return ⟨a,b,layout == .nested⟩
+  none
+
+private def splitUsing (boolEq : Bool) (axes : Option Axes) (leaf : Expr → MetaM (Expr × Expr))
+    (body : Expr) : List Key → MetaM (Expr × Expr)
+  | [] => leaf body
   | key :: rest => withLocalDeclD `selector (mkConst ``Nat) fun i => do
     let gen := body.replace fun t => if t == key.term then some i else none
     let mut rows := #[]
     let mut proof := mkConst ``True.intro
     for k in [:key.width] do
-      let (v,h) ← split (gen.replaceFVar i (mkNatLit k)) rest
+      let (v,h) ← splitUsing boolEq none leaf (gen.replaceFVar i (mkNatLit k)) rest
       rows := rows.push v
       proof ← mkAppM ``And.intro #[proof,h]
-    let answer ← pick i rows
+    let answer ← pick boolEq i rows
     let src ← mkLambdaFVars #[i] gen
-    let dst ← mkLambdaFVars #[i] answer
-    let h := mkAppN (mkConst ``onMod) #[src,dst,mkNatLit (key.width-1),key.input,proof]
-    let out := if !answer.containsFVar i.fvarId! then answer else Expr.letE `selector (mkConst ``Nat) key.term (answer.abstract #[i]) false
-    return (out,h)
+    let finish := fun value => do
+      let dst ← mkLambdaFVars #[i] value
+      pure (mkAppN (mkConst ``onMod) #[src,dst,mkNatLit (key.width-1),key.input,proof])
+    if let some p := axes then
+      let tree ← nested boolEq p.a p.b rows
+      if p.force || depth tree + 1 < depth answer then
+        -- Prove the tree correct at each joint residue, then remove
+        -- the redundant common reduction by divisibility.
+        let (reduced,eq) ← projectTo tree #[p.a,p.b] #[key]
+        let rhs := reduced.replace fun t => if t == key.term then some i else none
+        return (tree,← mkEqTrans (← finish rhs) (← mkEqSymm eq))
+    return (bindDecision i key.term answer,← finish answer)
 
-private def propose (d : DefinitionVal) : MetaM (Expr × Expr) := do
+/-- Construct the decision tree and its proof together. A leaf can
+    also be answered by a premise about an abstract producer. -/
+def splitWith (leaf : Expr → MetaM (Expr × Expr)) (body : Expr) (indices : List Key) :=
+  splitUsing false none leaf body indices
+
+/-- The same contract using Boolean equality for point decisions.
+    Each selected answer is still checked by the kernel at its index. -/
+def splitBoolWith (leaf : Expr → MetaM (Expr × Expr)) (body : Expr) (indices : List Key) :=
+  splitUsing true none leaf body indices
+
+private def extract (d : DefinitionVal) (xs : Array Expr) : MetaM (Expr × Array Key) := do
   unless d.levelParams.isEmpty && candidate (← getEnv) d do
     throwError "expected a monomorphic Nat observation with a list or conditional and bounded selector"
+  let body ← zetaReduce (mkAppN d.value xs).headBeta
+  let nodes ← IO.mkRef (0 : Nat)
+  body.forEach fun _ => do
+    nodes.modify (· + 1)
+    if (← nodes.get) > 1024 then throwError "selector source exceeds 1024 distinct subexpressions"
+  return (body,← keys body)
+
+/-- Reduce redundant selectors before constructing a concrete or parametric plan. -/
+def prepare (d : DefinitionVal) (xs : Array Expr) : MetaM (Expr × Array Key × Expr) := do
+  let (body,raw) ← extract d xs
+  coalesce body raw
+
+private def propose (layout : Layout) (d : DefinitionVal) : MetaM (Expr × Expr) := do
   forallTelescope d.type fun xs _ => do
-    let body ← zetaReduce (mkAppN d.value xs).headBeta
-    let nodes ← IO.mkRef (0 : Nat)
-    body.forEach fun _ => do
-      nodes.modify (· + 1)
-      if (← nodes.get) > 1024 then throwError "selector source exceeds 1024 distinct subexpressions"
-    let (reduced,indices,equal) ← coalesce body (← keys body)
-    let (value,h) ← split reduced indices.toList
+    let (body,raw) ← extract d xs
+    let (reduced,indices,equal) ← coalesce body raw
+    let axes := axes? layout raw indices
+    if layout == .nested && axes.isNone then throwError "no alternate selector layout"
+    let (value,h) ← splitUsing false axes literal reduced indices.toList
     let mut proof ← mkEqTrans equal h
     for x in xs.reverse do proof ← mkFunExt (← mkLambdaFVars #[x] proof)
     logInfo m!"symbolic selector widths {indices.toList.map Key.width}"
@@ -167,22 +273,30 @@ private def propose (d : DefinitionVal) : MetaM (Expr × Expr) := do
 /-- Limit the proposal independently of the surrounding elaborator.
     Kernel checking of the published theorem still runs under the
     command's own budget. -/
-def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
+def bounded {α : Type} (proposal : MetaM α) : MetaM α := do
   let used := (← IO.getNumHeartbeats) - (← getInitHeartbeats)
   let limit ← getMaxHeartbeats
   let bound := used + 50000000
   let cap := if limit == 0 then bound else min limit bound
   tryCatchRuntimeEx
     (controlAt CoreM fun run =>
-      withReader (fun (ctx : Core.Context) => {ctx with maxHeartbeats := cap}) (run (propose d)))
+      withReader (fun (ctx : Core.Context) => {ctx with maxHeartbeats := cap}) (run proposal))
     fun ex => do
       if ex.isMaxHeartbeat || ex.isMaxRecDepth then
         throwError "selector reduction budget exhausted"
       throw ex
 
+def plan (d : DefinitionVal) := bounded (propose .auto d)
+
 def strategy : ObservationSynthesis.Strategy := ⟨"_selector",candidate,plan⟩
 
 elab "synthesize_selector " source:ident " as " target:ident : command =>
   strategy.named source target
+
+/-- Compare independently checked layouts without installing either. -/
+elab "trial_selector_layouts " source:ident " as " target:ident : command =>
+  ObservationSynthesis.trials (fun _ _ => [
+    ⟨"_flat",candidate,fun d => bounded (propose .flat d)⟩,
+    ⟨"_nested",candidate,fun d => bounded (propose .nested d)⟩]) source target
 
 end Sinter.Elab.ObservationSelector

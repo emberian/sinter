@@ -33,9 +33,36 @@ synthesize_selector correlated as smaller
 example : correlated = smaller := smaller_correct
 #guard (List.range 65).all fun x => smaller x 9 == 9 + x%8 + x%16
 
+-- The 24 reachable pairs agree modulo four. The other 72 pairs would
+-- force a payload outside the fragment. No runtime decision survives.
+def agree (x n m : Nat) :=
+  if (x%8)%4 == (x%12)%4 then n else m+n
+synthesize_selector agree as projected
+example : agree = projected := projected_correct
+example (x n m : Nat) : projected x n m = n := rfl
+
+-- The final modulus connects two previously coprime groups.
+def connected (x : Nat) :=
+  let q := x / 17
+  ([q%3,q%4,q%6] : List Nat).foldl (fun s i => 10*s+i) 0
+synthesize_selector connected as encoded
+example : connected = encoded := encoded_correct
+#guard ((List.range 409) ++ [2^83+17]).all fun x => encoded x == connected x
+
+open Lean Meta Elab Command in
+run_cmd liftTermElabM do
+  for (name,expected) in [(``overwrite,[3,4]),(``agree,[24]),(``connected,[12])] do
+    let .defnInfo d ← getConstInfo name | throwError "missing example"
+    forallTelescope d.type fun xs _ => do
+      let (_,indices,_) ← ObservationSelector.prepare d xs
+      unless indices.toList.map (·.width) == expected do
+        throwError "unexpected period grouping for {name}"
+
 -- The same moduli on independent inputs cannot be coalesced.
 def wide (x y : Nat) : Nat :=
   ([x%8,y%16] : List Nat).foldl (· + ·) 0
+-- The reachable image itself exceeds the budget here (36 cells).
+def tooLong (x : Nat) := ([x%4,x%6,x%9] : List Nat).foldl (· + ·) 0
 def dynamic (x m : Nat) := (([1,2,3] : List Nat).drop (x%m)).head?.getD 0
 def openPayload (i x y : Nat) := (([x+y,7] : List Nat).drop (i%2)).head?.getD 0
 def boundSelector (xs : List Nat) :=
@@ -43,7 +70,7 @@ def boundSelector (xs : List Nat) :=
 
 open Lean in
 run_cmd do
-  for name in [``wide,``dynamic,``openPayload,``boundSelector] do
+  for name in [``wide,``tooLong,``dynamic,``openPayload,``boundSelector] do
     ObservationSynthesis.discover [ObservationSelector.strategy] (mkIdent name)
     if ((Compiler.CSimp.ext.getState (← getEnv)).map.find? name).isSome then
       throwError "unexpected selector replacement for {name}"
@@ -103,4 +130,46 @@ run_cmd do
   ObservationSynthesis.discover [ObservationSelector.strategy] (mkIdent ``guarded)
   if ((Compiler.CSimp.ext.getState (← getEnv)).map.find? ``guarded).isSome then
     throwError "diagnostic must not admit the rule"
+end SelectorTest
+
+namespace SelectorTest
+-- The same twelve answers can be dispatched by a single residue or
+-- by two shallower decisions. Trial generation installs neither.
+def joint (x : Nat) := ([x%4,x%6] : List Nat).foldl (fun s i => 10*s+i) 0
+trial_selector_layouts joint as layout
+example : layout_nested = layout_flat :=
+  layout_nested_correct.symm.trans layout_flat_correct
+open Lean in
+run_cmd do
+  if ((Compiler.CSimp.ext.getState (← getEnv)).map.find? ``joint).isSome then
+    throwError "unrequested rule"
+  let .defnInfo a ← getConstInfo ``layout_nested | throwError "missing nested plan"
+  let .defnInfo b ← getConstInfo ``layout_flat | throwError "missing flat plan"
+  if a.value == b.value then throwError "expected distinct layouts"
+synthesize_selector joint as favored
+example : favored = layout_nested := rfl
+#guard (List.range 48).all fun x => favored x == 10 * (x % 4) + x % 6
+
+-- When the common period already occurs in the source, the projected
+-- proof must use that exact occurrence, including the overloaded mod.
+def explicitPeriod (x : Nat) := ([x%4,x%6,x%12] : List Nat).foldl (fun s i => 10*s+i) 0
+trial_selector_layouts explicitPeriod as fixed
+example : fixed_nested = fixed_flat :=
+  fixed_nested_correct.symm.trans fixed_flat_correct
+end SelectorTest
+
+namespace SelectorTest
+-- The Boolean dispatcher retains the same symbolic source agreement.
+local instance : BEq Nat := ⟨fun _ _ => true⟩
+open Lean Meta Elab Command Sinter.Elab.ObservationSelector in
+run_cmd liftTermElabM do
+  let .defnInfo d ← getConstInfo ``atKey | throwError "missing selector"
+  forallTelescope d.type fun xs _ => do
+    let (src,ks,_) ← prepare d xs
+    let (value,h) ← splitBoolWith literal src ks.toList
+    unless (value.find? (·.isAppOf ``BEq.beq)).isSome do
+      throwError "expected Boolean point test"
+    check h
+    unless ← isDefEq (← inferType h) (← mkEq src value) do
+      throwError "Boolean selector proof mismatch"
 end SelectorTest

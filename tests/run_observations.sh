@@ -10,8 +10,8 @@ trap 'rm -r "$out"' EXIT
 export LEAN_NUM_THREADS=2
 export LEAN_PATH="$out:$PWD/.lake/build/lib/lean${LEAN_PATH:+:$LEAN_PATH}"
 mkdir -p "$out"/{Sinter/Core,Sinter/Elab,tests/observations}
-for unit in Sinter/Core/Observation{Finite,Recurrence,Branch,Array,Affine,Selector} Sinter/Elab/Observation{,Synthesis,Library,Discharge,Abduction,Affine,Recurrence,Selector,Finite} \
-    tests/Observation{Finite,Recurrence,Branch,Array,Affine,Selector,Choices} tests/observations/{Producer,Client,Alternatives}; do
+for unit in Sinter/Core/Observation{Finite,Recurrence,Branch,Array,Affine,Selector} Sinter/Elab/Observation{,Synthesis,Library,Discharge,Abduction,Affine,Recurrence,Selector,Factor,Abstract,Finite} \
+    tests/Observation{Finite,Recurrence,Branch,Array,Affine,Selector,Choices,Factor,Abstract} tests/observations/{Producer,Client,Alternatives}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 LEAN_PATH="$PWD/.lake/build/lib/lean" lean -DwarningAsError=true tests/ProofBudget.lean
