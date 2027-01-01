@@ -174,15 +174,18 @@ structure Sizing where
   body : Nat → SinterSlot → Option Encoding
   term : Nat → Array Nat → Nat → SinterSlot → Option (Encoding × Bool × Bool)
 
-def measure (m : SinterModule) (plans : Array AllocPlan)
+/-- Width computation from a row reader. Serial callers can keep the
+    ordinary decoder, while a checked module exposes its shared rows. -/
+def measureRows (count : Nat) (read : Nat → Option (SinterFunc × ReplayData))
+    (plans : Array AllocPlan)
     (size : SinterFunc → AllocPlan → DecodedFunc → Sizing) (limit : Nat) :
     Option (Array AddressRow) := do
   let mut rows := #[]
   let mut pc := 0
-  for i in List.range m.funcs.size do
-    let fn ← m.funcs[i]?
+  for i in List.range count do
+    let (fn, row) ← read i
     let plan ← plans[i]?
-    let data ← decodeNative fn
+    let data ← row.native
     let t := size fn plan data
     let entry := pc
     pc := pc + t.setup
@@ -201,5 +204,19 @@ def measure (m : SinterModule) (plans : Array AllocPlan)
     let labels := if t.order.size == offsets.size then t.order.labels offsets else offsets
     rows := rows.push ⟨entry,labels,widths⟩
   return rows
+
+def measure (m : SinterModule) (plans : Array AllocPlan)
+    (size : SinterFunc → AllocPlan → DecodedFunc → Sizing) (limit : Nat) :
+    Option (Array AddressRow) :=
+  measureRows m.funcs.size (fun i => m.funcs[i]?.map fun f => (f,replayData f))
+    plans size limit
+
+theorem measureRows_eq (m : SinterModule) (c : ModuleReplay m) :
+    measureRows m.funcs.size (fun i => c.rows[i]?) = measure m := by
+  have read : (fun i : Nat => c.rows[i]?) = (fun i => m.funcs[i]?.map fun f => (f,replayData f)) := by
+    funext i
+    simp only [c.valid, Array.getElem?_map]
+  rw [read]
+  rfl
 
 end Sinter.Cert

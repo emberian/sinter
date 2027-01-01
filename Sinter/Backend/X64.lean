@@ -1859,7 +1859,8 @@ open Sinter.Ir Sinter.Backend Sinter.Cert
 def plans (m : SinterModule) : Array AllocPlan :=
   (m.funcs.toList.map (fun f => linearScanAlloc f 10 12)).toArray
 
-private def sizingWith (m : SinterModule) (fn : SinterFunc) (p : AllocPlan) (d : DecodedFunc) : Sizing :=
+/-- Use the same branch order and frame sizes in ordinary and bootstrap emission. -/
+def sizingWith (m : SinterModule) (fn : SinterFunc) (p : AllocPlan) (d : DecodedFunc) : Sizing :=
   let order := Opt.CodeLayout.placement fn d.flow d.points
     (Opt.CodeLayout.slowCalls m (Opt.CodeLayout.deps (some d.flow.bodies)))
   let info := placedInfo fn order (branchInfoWith fn false d.flow.bodies)
