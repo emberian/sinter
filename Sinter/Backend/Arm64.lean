@@ -1412,6 +1412,58 @@ def emitPacked (plan : AllocPlan) (p : Core.Packed.Pair) : Encoding :=
     (if p.op.floating && !p.op.raw then emitCanonNanArm64 true else Encoding.nil) ++
     extract p.lo.dst 0 ++ extract p.hi.dst 1
 
+/-- Three-register operations can overwrite a dying input. A W destination
+    also performs the required zero extension, even for a shift by zero. -/
+private def allocatedBinary (op : AluOp) (dst lhs rhs : AReg) : Option UInt32 :=
+  match op with
+  | .add64 | .add32 => some (encAddReg (op == .add64) dst lhs rhs)
+  | .sub64 | .sub32 => some (encSubReg (op == .sub64) dst lhs rhs)
+  | .and64 | .and32 => some (encAndReg (op == .and64) dst lhs rhs)
+  | .or64 | .or32 => some (encOrrReg (op == .or64) dst lhs rhs)
+  | .xor64 | .xor32 => some (encEorReg (op == .xor64) dst lhs rhs)
+  | .mul64 | .mul32 => some (encMulReg (op == .mul64) dst lhs rhs)
+  | .shl64 | .shl32 => some (encShiftVar (op == .shl64) 0x2000 dst lhs rhs)
+  | .lshr64 | .lshr32 => some (encShiftVar (op == .lshr64) 0x2400 dst lhs rhs)
+  | .ashr64 | .ashr32 => some (encShiftVar (op == .ashr64) 0x2800 dst lhs rhs)
+  | _ => none
+
+/-- SSA immediates are sign-extended from 32 bits. Negative add/sub can
+    reverse the operation, including for multiples of 4096. Use the
+    architectural shifted immediate only for an exact 12-bit payload.
+    The ordinary scalar graph checker recognizes the original ADD/SUB
+    literal and register patterns. Restrict new immediate aliases to
+    the heap path until that checker can recover them. -/
+private def allocatedImmediate (heap : Bool) (op : AluOp) (dst src : AReg) (n : UInt32) : Option Encoding := do
+  match op with
+  | .add64 | .sub64 | .add32 | .sub32 =>
+    let wide := op == .add64 || op == .sub64
+    let neg := n ≥ 0x80000000
+    let sub := (op == .sub64 || op == .sub32) != decide neg
+    let mag := if neg then 0 - n else n
+    if mag < 4096 && (heap || (wide && !decide neg)) then
+      return Encoding.word (encAddSubImm wide sub dst src mag)
+    if heap && mag < 0x1000000 && (mag &&& 4095) == 0 then
+      return Encoding.word (encAddSubImm wide sub dst src (mag >>> 12) ||| 0x00400000)
+  | .shl64 | .shl32 | .lshr64 | .lshr32 | .ashr64 | .ashr32 =>
+    -- UBFM and SBFM aliases. Mask counts as in LSLV, LSRV and ASRV.
+    let wide := op == .shl64 || op == .lshr64 || op == .ashr64
+    let left := op == .shl64 || op == .shl32
+    let signed := op == .ashr64 || op == .ashr32
+    let mask : UInt32 := if wide then 63 else 31
+    let k := n &&& mask
+    let rot := if left then (0 - k) &&& mask else k
+    let last := if left then mask - k else mask
+    let base : UInt32 := if wide then 0x93400000 else 0x13000000
+    let opc := if signed then base else base ||| 0x40000000
+    if heap || (wide && !signed) then
+      return Encoding.word (opc ||| (rot <<< 16) ||| (last <<< 10) ||| (rField src <<< 5) ||| rField dst)
+  | .or64 =>
+    if n == 1 then return Encoding.word ((0xB2400000 : UInt32) ||| (rField src <<< 5) ||| rField dst)
+  | _ => pure ()
+  let word ← allocatedBinary op dst src x14
+  let imm := UInt64.ofBitVec (n.toBitVec.signExtend 64)
+  return encMovImm64 x14 imm ++ Encoding.word word
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1513,26 +1565,7 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
       | .omit | .flags .. => some Encoding.nil
       | _ => match plan.locOf a, plan.locOf d with
         | .physGpr ra, .physGpr rd =>
-          let src := physGprOf ra
-          let dst := physGprOf rd
-          let regs := (rField src <<< 5) ||| rField dst
-          match op with
-          | .add64 | .sub64 =>
-            if n < 4096 then some (Encoding.word (encAddSubImm true (op == .sub64) dst src n))
-            else normal (pc + setup.length) sl
-          | .mul64 =>
-            let imm := UInt64.ofBitVec (n.toBitVec.signExtend 64)
-            some (encMovImm64 x14 imm ++ Encoding.word (encMulReg true dst src x14))
-          | .shl64 | .lshr64 =>
-            -- UBFM aliases LSL and LSR. Mask the shift just as LSLV/LSRV do.
-            let k := n &&& 63
-            let rot := if op == .shl64 then (64 - k) &&& 63 else k
-            let last := if op == .shl64 then 63 - k else 63
-            some (Encoding.word ((0xD3400000 : UInt32) ||| (rot <<< 16) ||| (last <<< 10) ||| regs))
-          | .or64 =>
-            if n == 1 then some (Encoding.word ((0xB2400000 : UInt32) ||| regs))
-            else normal (pc + setup.length) sl
-          | _ => normal (pc + setup.length) sl
+          allocatedImmediate heap op (physGprOf rd) (physGprOf ra) n <|> normal (pc + setup.length) sl
         | _, _ => normal (pc + setup.length) sl
     | .select .i64 d _ a b =>
       match info.atReg d with
@@ -1551,15 +1584,8 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
       else
       match plan.locOf a, plan.locOf b, plan.locOf d with
       | .physGpr ra, .physGpr rb, .physGpr rd =>
-        let bin := fun (enc : Bool → AReg → AReg → AReg → UInt32) =>
-          some (Encoding.word (enc true (physGprOf rd) (physGprOf ra) (physGprOf rb)))
-        match op with
-        | .add64 => bin encAddReg
-        | .sub64 => bin encSubReg
-        | .and64 => bin encAndReg
-        | .or64 => bin encOrrReg
-        | .xor64 => bin encEorReg
-        | _ => normal (pc + setup.length) sl
+        (allocatedBinary op (physGprOf rd) (physGprOf ra) (physGprOf rb)).map Encoding.word <|>
+          normal (pc + setup.length) sl
       | _, _, _ => normal (pc + setup.length) sl
     | _ => normal (pc + setup.length) sl
     return setup ++ bytes ++ reload
