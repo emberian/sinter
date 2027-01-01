@@ -142,6 +142,9 @@ import Sinter.Core.ObservationBlock
 import Sinter.Core.ObservationBranch
 import Sinter.Core.ObservationCrossing
 import Sinter.Core.ObservationDifference
+import Sinter.Core.ObservationConcat
+import Sinter.Core.ObservationLookup
+import Sinter.Core.ObservationRuns
 import Sinter.Core.ObservationDispatch
 import Sinter.Core.ObservationFanout
 import Sinter.Core.ObservationFeedback
@@ -190,6 +193,13 @@ import Sinter.Elab.ObservationAbduction
 import Sinter.Elab.ObservationAbstract
 import Sinter.Elab.ObservationAffine
 import Sinter.Elab.ObservationAuto
+import Sinter.Elab.ObservationBuild
+import Sinter.Elab.ObservationDriver
+import Sinter.Elab.ObservationMeter
+import Sinter.Elab.ObservationTuning
+import Sinter.Elab.ObservationConcat
+import Sinter.Elab.ObservationLookup
+import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationBlock
 import Sinter.Elab.ObservationBounded
 import Sinter.Elab.ObservationBytes
@@ -373,6 +383,8 @@ import Sinter.Perceus.ObservationFoldWorker
 import Sinter.Perceus.ObservationForward
 import Sinter.Perceus.ObservationGraph
 import Sinter.Perceus.ObservationNarrow
+import Sinter.Perceus.ObservationDictionary
+import Sinter.Perceus.ObservationOrder
 import Sinter.Perceus.ObservationPathAnswers
 import Sinter.Perceus.ObservationPaths
 import Sinter.Perceus.ObservationLink

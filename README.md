@@ -294,8 +294,8 @@ This opt-in path checks a Lean equality for the new entry before passing
 it to Sinter. Ordinary `compile-olean` does not run the source search.
 
 ```sh
-lake build Sinter.Elab.ObservationAuto sinterc
-lake env python3 tools/sinter_optimize.py App --entry run -o app --report plan.json
+lake build Sinter.Elab.ObservationDriver Sinter.Elab.ObservationSession sinterc
+lake env lean --run tools/SinterOptimize.lean App --entry run -o app --report plan.json
 ```
 
 `batch --stdin` accepts one command or JSON argument array per line. Use `--incremental` for unchanged library inputs. The live daemon accepts `PING`, `INSPECT`, `PATCH_DECL`, `ADD_RULE`, `RUN`, `CHECK` and `QUIT` for trusted projects.
@@ -315,7 +315,7 @@ sinterc inspect MyMod.olean --enforce-zero-alloc hotLoop --enforce-fip step --js
 
 Import [`Sinter.Elab.Contracts`](Sinter/Elab/Contracts.lean) for `@[sinter_zero_alloc]`, `@[sinter_fip]` and `@[sinter_no_pap]`. [`Sinter.Elab.LiveBench`](Sinter/Elab/LiveBench.lean) provides `#sinter_xray`, `#sinter_why_alloc`, `#sinter_asm`, `#sinter_rules`, `#sinter_schedule` and `#sinter_eval_native`.
 
-For [interactive optimization](tests/observations/Search.md#from-a-live-question-to-a-measured-executable), send a `plan` query to [the live session](tools/observation_session.py). It runs the entry planner in an isolated Lean environment and returns choices, missing premises and flags for [the build tool](tools/sinter_optimize.py). Use `--brief` for a JSON summary. For trusted standalone programs, `--tune N` runs checked variants on input `N` and selects by measured CPU time.
+For [interactive optimization](tests/observations/Search.md#from-a-live-question-to-a-measured-executable), send a `plan` query to [the live session](tools/ObservationSession.lean). It runs the entry planner in an isolated Lean environment and returns choices, missing premises and flags for [the build tool](tools/SinterOptimize.lean). Use `--brief` for a JSON summary. For trusted standalone programs, `--tune N` runs checked variants on input `N` and selects by measured CPU time.
 
 ## Verification scope
 

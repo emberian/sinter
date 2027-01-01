@@ -10,15 +10,15 @@ backwards reasoning about suspended OpenNbe eliminations.
 
 ## Compile an existing entry
 
-Build `sinterc`, `Sinter.Elab.ObservationAuto` and the application first.
+Build `sinterc`, `Sinter.Elab.ObservationDriver` and the application first.
 On Linux x86-64, with the application on the Lean search path, run this
 from the Sinter repository.
 
 ```sh
-lake env python3 tools/sinter_optimize.py MyApp --entry MyApp.run -o app --report plan.json
+lake env lean --run tools/SinterOptimize.lean MyApp --entry MyApp.run -o app --report plan.json
 ```
 
-The [driver](../../tools/sinter_optimize.py) imports trusted built
+The [driver](../../tools/SinterOptimize.lean) imports trusted built
 modules, derives a new entry when possible and runs `sinterc` with
 `--verify`. Add `--allow-partial` for programs that need Sinter's operational
 path. A search miss uses the original entry. A failed native build of a
@@ -44,9 +44,15 @@ example : invoice = fast := fast_link
 
 The [planner](../../Sinter/Elab/ObservationAuto.lean) follows up to 512
 project definitions with at most 96 attempts and 16 selected changes.
-It stops descending at a selected definition. It tries alternative
-implementations at the same site, stopping after a complete finite
-factorization. Remaining calls and traversals incur a static penalty.
+After a local replacement it follows the *remaining* callees for up to
+48 more definitions within those bounds. This can expose [literal
+character lookups](../../Sinter/Elab/ObservationLookup.lean), [folds over
+concatenations](../../Sinter/Elab/ObservationConcat.lean) or [adjacent
+run compression](../../Sinter/Elab/ObservationRuns.lean). The `_compose`
+trial checks the new body against the original and records the constituent
+proofs. A failure leaves the first replacement available. Use `--skip
+_compose` for a control. Tuning can also reopen the original dependencies
+and try removing a winning change to make room for another.
 [Caller retries](Search.md#let-a-caller-supply-the-missing-premise)
 can revisit an earlier definition when a callee yields a conditional
 proof. They use the same attempt budget. The ranking is a heuristic. A lower score does not guarantee a faster

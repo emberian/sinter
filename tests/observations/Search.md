@@ -143,7 +143,7 @@ Start a single-snapshot worker from the project root after compiling
 declarations to inspect.
 
 ```sh
-lake env python3 tools/observation_session.py MyProject.Queries
+lake env lean --run tools/ObservationSession.lean MyProject.Queries
 ```
 
 The ready line includes protocol version 1. Write one JSON object per
@@ -164,6 +164,12 @@ A route adds the site, offer, premises, local guards, residual, missing
 facts and supply trace. Expression text is for display only.
 
 * `capabilities` lists the supported operations, limits and library totals.
+* `intervene` compares a baseline with one to six variants. Each starts
+  from the same imported environment. The sum of the attempt budgets
+  across all plans is limited to 192. The reply uses indices into a shared
+  contribution table to show what each intervention lost or gained.
+  Include both single omissions and their combination to isolate changes
+  unique to the pair. Incomplete comparisons omit that attribution.
 * `rules` pages the rules indexed by one head, offers then supplies,
   each sorted by theorem name. Use the returned `next` offset until null.
   Each page contains up to 64 entries.
@@ -193,9 +199,9 @@ The session and the build tool share [one entry planner](../../Sinter/Elab/Obser
 For example, build the [dispatch fixture](Dispatch.lean) and open a session on it.
 
 ```sh
-lake build Sinter.Elab.ObservationSession Sinter.Core.ObservationDifference sinterc
+lake build Sinter.Elab.ObservationDriver Sinter.Elab.ObservationSession Sinter.Core.ObservationDifference sinterc
 lake env lean -o tests/observations/Dispatch.olean tests/observations/Dispatch.lean
-LEAN_PATH=. lake env python3 tools/observation_session.py tests.observations.Dispatch
+LEAN_PATH=. lake env lean --run tools/ObservationSession.lean tests.observations.Dispatch
 ```
 
 Send one line at a time. The first request lets the planner choose.
@@ -207,6 +213,7 @@ implementation first.
 {"op":"plan","name":"Dispatch.run"}
 {"op":"plan","name":"Dispatch.run","explore":true,"skip":["block"],"detail":true}
 {"op":"plan","name":"Dispatch.run","prefer":"_recurrence","skip":["block"]}
+{"op":"intervene","name":"Dispatch.run","attempts":32,"explore":true,"variants":[{"skip":["block"]},{"skip":["_guard"]},{"skip":["block","_guard"]}]}
 ```
 
 The session spends up to 12 attempts by default, with a maximum of 96.
@@ -218,17 +225,17 @@ premise for each displayed conditional offer. `detail` expands the
 sample and includes the entry theorem and its axioms. A truncated result
 can already contain a working implementation.
 
-Pass `replayFlags` as argv items to `tools/sinter_optimize.py` after the
+Pass `replayFlags` as argv items to `lean --run tools/SinterOptimize.lean` after the
 module name. Keep the same imports, including extra law modules via
 `--laws`. Each build checks the proofs anew. The flags express a search
 policy, so changing the environment can change the winning plan.
 Use `--brief` to get a single JSON summary on success.
 
 ```sh
-LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatch \
+LEAN_PATH=. lake env lean --run tools/SinterOptimize.lean tests.observations.Dispatch \
   --entry Dispatch.run --attempts 12 --skip block --prefer _recurrence \
   --brief --report forced.json -o forced
-LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatch \
+LEAN_PATH=. lake env lean --run tools/SinterOptimize.lean tests.observations.Dispatch \
   --entry Dispatch.run --tune 180000 --brief --report tuned.json -o tuned
 ```
 
@@ -239,12 +246,13 @@ LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatc
   even when preferred. Later `block` or `memo` stages can subsume a local
   choice. Skip those stages to isolate a change.
 * **Only tune trusted, deterministic, standalone Nat programs.** Tuning runs
-  the executables locally on Linux x86-64. It requires GNU objcopy and
+  the executables locally on Linux x86-64. It requires `cc`, executable temporary storage and
   accepts up to 16 natural inputs via repeated `--tune N`. It enables
   exploration. With a checked source replacement, the tool builds the
   original, the automatic plan and up to four further linked variants
-  (`--alternatives 0` through `8`). Each additional variant changes one
-  cut, using the saved pre-loop cuts when comparing a block rewrite.
+  (`--alternatives 0` through `8`). A variant can change several cuts,
+  revert one to expose a hidden callee, or compare with a plan from
+  before a loop rewrite. The report lists all edits per variant.
   Every generated entry gets its own Lean equality theorem. Native
   compilation checks each image with `--verify`. Rejected links and
   compiler refusals are recorded. The full report separates the planner's
@@ -259,22 +267,44 @@ LEAN_PATH=. lake env python3 tools/sinter_optimize.py tests.observations.Dispatc
   These are workload-specific samples. Small differences can be noise.
   The [native test](../run_observation_steer.sh) separately checks stock Lean.
 
+The [Lean driver](../../Sinter/Elab/ObservationDriver.lean) receives the
+planner's typed manifest directly and writes the generated Lean module.
+The [meter](../../Sinter/Elab/ObservationMeter.lean) uses a small
+[host helper](../../host/sinter_meter.c) for per-child `wait4` measurements.
+[Selection](../../Sinter/Elab/ObservationTuning.lean) compares the middle
+two samples as integers. `choose_spec` proves the result minimizes this
+quantity among eligible rows. This theorem assumes the supplied rows.
+It says nothing about measurement accuracy or future inputs. The two
+older Python entry points forward to the Lean commands for compatibility.
+
 ### Nested observations in ordinary compilation
 
 `#sinter_requests` displays paths with one-based field numbers and
 `.tag` for a constructor test. The internal [path solver](../../Sinter/Perceus/ObservationPaths.lean)
-uses zero-based indices. It checks propagation across the original graph,
-including back edges, after widening above six fields deep or sixteen
-questions per vertex. The [continuation theorem](../../Sinter/Perceus/ObservationPathAnswers.lean)
+uses zero-based indices. A whole subtree covers all its descendants,
+including their tags. Only irredundant questions count toward the limit
+of sixteen per vertex. The solver checks propagation across the original
+graph, including back edges, after widening above six fields deep or
+exceeding this limit. The [continuation theorem](../../Sinter/Perceus/ObservationPathAnswers.lean)
 requires a worker that already satisfies the chosen subtree contract.
 
 The [native pass](../../Sinter/Perceus/ObservationNarrow.lean) tries small
-builders and their immediate readers together. It preserves all public
-entries and refuses mixed whole/partial uses of one target within a caller.
-The inliner and simplifier supply a pure ANF equivalence proof. A separate
-cost check rejects residual calls to the targets or increased allocation
-sites. This is a static filter. An existing scalar loop plan has priority,
-since removing a step call can destroy the evidence for that plan.
+builders and their immediate readers together. It selects individual
+calls, even when another call to the same producer in the same function
+needs the entire result. It checks residual edge counts and limits growth.
+[Dictionary projection](../../Sinter/Perceus/ObservationDictionary.lean)
+uses the same checked emitter with local evidence on large programs.
+
+`#sinter_orders f` shows the search on a reflected snapshot. The
+[order planner](../../Sinter/Perceus/ObservationOrder.lean) tries state
+specialization, narrowing and dictionary projection in different orders
+with nine attempts. It distinguishes lost or enabled transformations
+from untried ones. Ranking uses the reachable static footprint after
+constructed-result lowering. It weights incoming uses and work downstream
+of cycles. This heuristic can mispredict speed. The retained result is
+the exact artifact that was scored. The proof covers pure ANF equivalence
+before this continuation and can transport an independently supplied
+downstream correctness theorem.
 `#sinter_schedule` also accepts `narrow` as an explicit ANF step.
 
 ## OpenNbe as a second search interface

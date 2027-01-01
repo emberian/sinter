@@ -183,9 +183,9 @@ def build(item):
             for label, extra in variants:
                 try:
                     report = label+'.json'
-                    cmd = [sys.executable, ROOT/'tools/sinter_optimize.py',
+                    cmd = [args.lean, '--run', ROOT/'tools/SinterOptimize.lean',
                            'Work', '--entry', 'bench', '--allow-partial',
-                           '--lean', args.lean, '--sinterc', args.sinterc,
+                           '--sinterc', args.sinterc,
                            '--report', report, *extra, '-o', label]
                     if libraries_for_case:
                         cmd.append('--allow-ffi')

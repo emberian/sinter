@@ -35,7 +35,7 @@ def send(proc, **obj):
 
 def compare(proc):
     caps = send(proc, op="capabilities")["result"]
-    assert set(caps["operations"]) == {"inspect", "rules", "rule", "batch", "capabilities", "plan"}
+    assert set(caps["operations"]) == {"inspect", "rules", "rule", "batch", "capabilities", "plan", "intervene"}
     assert caps["offers"] >= 3 and caps["supplies"] >= 4
     page = send(proc, op="rules", name="Reuse.Valid", limit=1)["result"]
     assert page["offers"] == 0 and page["supplies"] == 2 and page["next"] == 1

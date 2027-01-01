@@ -8,10 +8,10 @@ trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out:${LEAN_PATH:-$PWD/.lake/build/lib/lean}"
 mkdir -p "$out/tests/observations"
 for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dispatch,Fanout,Feedback,Finite,Fold,Recurrence,Resume,Array,Branch,Affine,SideInfo,World} \
-    tests/Observation{Graph,Flow,Paths,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Narrow,Planner,Audit,Adapter} \
+    tests/Observation{Graph,Flow,Paths,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Narrow,Order,Dictionary,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
-    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Propagation,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
-    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation} \
+    tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Tuning,Residual,Combinations,Lookup,Concat,Runs,Propagation,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
+    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation,Conversion} \
     tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
     tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"

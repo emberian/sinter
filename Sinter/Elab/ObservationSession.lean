@@ -77,6 +77,17 @@ private def planRow (t : ObservationAuto.Trial) : Json :=
     ("strategy",toJson (short t.strategy 256)),("score",toJson t.score)] ++
     t.suppliedBy.toList.map (fun n => ("suppliedBy",toJson (short n.toString 96)))
 
+private def planStatus (r : ObservationAuto.Result) : String :=
+  if r.link.isSome then "selected" else if r.truncated then "truncated"
+  else if !r.refused.isEmpty || r.trials.any (!·.needs.isEmpty) then "refused"
+  else if r.trials.any (·.reason.isSome) then "failed" else "no_match"
+
+private def flags (r : ObservationAuto.Result) (l : ObservationAuto.Limits) : List String :=
+  ["--entry",r.entry.toString,"--attempts",toString l.attempts] ++
+    l.skip.map (fun t => "--skip=" ++ t) ++
+    l.prefer.toList.map (fun t => "--prefer=" ++ t) ++
+    (if l.explore then ["--explore"] else [])
+
 /-- Keep plan replies bounded even when most attempts fail. The cuts
     retained after relinking decide which trials won. Failed trials and
     relink refusals are independent of the output's selected status. -/
@@ -84,10 +95,12 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
     (detail : Bool) : Json := Id.run do
   let rows := if detail then 8 else 2
   let selected := r.cuts.map fun (_,target,_) => target
-  let winners := r.trials.filter fun t => t.candidate.any selected.contains
+  let direct := r.trials.filter fun t => t.candidate.any selected.contains
+  let inside := direct.flatMap (·.components)
+  let winners := direct ++ r.trials.filter (fun t => t.candidate.any inside.contains)
   let rejected := r.refused.map Prod.fst
   let other := r.trials.filter fun t =>
-    t.candidate.isSome && !t.candidate.any selected.contains &&
+    t.candidate.isSome && !t.candidate.any selected.contains && !t.candidate.any inside.contains &&
     !rejected.contains t.source && t.reason.isNone
   let ranked := other.qsort (fun a b =>
     match a.score, b.score with
@@ -96,9 +109,7 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
     | _, _ => false)
   let pending := r.trials.filter (!·.needs.isEmpty)
   let errors := r.trials.filter fun t => t.reason.isSome && t.needs.isEmpty
-  let status := if r.link.isSome then "selected" else if r.truncated then "truncated"
-    else if !r.refused.isEmpty || !pending.isEmpty then "refused"
-    else if !errors.isEmpty then "failed" else "no_match"
+  let status := planStatus r
   let needs := (pending.take rows).map fun t =>
     Json.mkObj [("source",toJson (short t.source.toString 96)),
       ("premise",toJson (short t.needs[0]! 144)),("count",toJson t.needs.size)]
@@ -107,10 +118,7 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
   let failed := (errors.take (if detail then 4 else 1)).map fun t =>
     Json.mkObj [("source",toJson (short t.source.toString 96)),
       ("strategy",toJson (short t.strategy 256)),("reason",toJson (short (t.reason.getD "") 144))]
-  let flags := ["--entry",r.entry.toString,"--attempts",toString l.attempts] ++
-    l.skip.map (fun t => "--skip=" ++ t) ++
-    l.prefer.toList.map (fun t => "--prefer=" ++ t) ++
-    (if l.explore then ["--explore"] else [])
+  let replay := flags r l
   let mut fields := [("status",toJson status),("entry",toJson r.entry),
     ("selected",toJson r.selected),("truncated",toJson r.truncated),
     ("visited",toJson r.visited),("attempts",toJson r.trials.size),
@@ -120,7 +128,7 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
     ("missing",.arr needs),("refused",.arr refused),("failed",.arr failed),
     ("counts",Json.mkObj [("alternatives",toJson ranked.size),("missing",toJson pending.size),
       ("refused",toJson r.refused.size),("failed",toJson errors.size)]),
-    ("replayFlags",toJson flags)]
+    ("replayFlags",toJson replay)]
   if detail then
     fields := fields ++ [("link",toJson r.link),("loop",toJson r.loop),
       ("axioms",toJson r.axioms),("scored",toJson (r.trials.filter (·.score.isSome)).size)]
@@ -130,50 +138,207 @@ private def validTag (tag : String) : Bool :=
   !tag.isEmpty && tag.utf8ByteSize ≤ 256 &&
   tag.toList.all (fun c => c.toNat ≥ 32)
 
+private def limitsFor (j : Json) (attemptsDefault := defaultPlanAttempts)
+    (exploreDefault := false) : Except (String × String) ObservationAuto.Limits := do
+  let get := fun (key : String) (d : Json) => (j.getObjVal? key).toOption.getD d
+  let .ok attempts := (get "attempts" (toJson attemptsDefault)).getNat?
+    | throw ("attempts", "Expected a natural attempt budget")
+  if attempts > maxPlanAttempts then throw ("attempts", s!"Maximum {maxPlanAttempts} attempts")
+  let .ok explore := (get "explore" (.bool exploreDefault)).getBool?
+    | throw ("explore", "Expected a boolean")
+  let .ok skip := fromJson? (α := List String) (get "skip" (.arr #[]))
+    | throw ("skip", "Expected an array of strategy tags")
+  if skip.length > 8 || !skip.all validTag then throw ("skip", "Expected up to 8 strategy tags")
+  let mut prefer := none
+  if let .ok x := j.getObjVal? "prefer" then
+    let .ok tag := x.getStr? | throw ("prefer", "Expected a strategy tag")
+    if !validTag tag then throw ("prefer", "Invalid strategy tag")
+    prefer := some tag
+  return {attempts,skip,explore,prefer}
+
 /-- The optimizer may extend its environment with temporary declarations.
     Discard the entire CoreM/MetaM state, including those declarations,
-    after extracting a JSON sketch. No native compilation or file writes. -/
+    after extracting a planning result. No native compilation or file writes. -/
+private def runPlan (env : Environment) (name : Name) (limits : ObservationAuto.Limits) :
+    IO ObservationAuto.Result := do
+  let ctx : Core.Context := {
+    fileName := "<plan>", fileMap := default, maxRecDepth := 8192, maxHeartbeats := 1600000000}
+  let run : MetaM ObservationAuto.Result := do
+    let dst ← if env.contains `sinterOptimized || env.contains `sinterOptimized_link then
+      mkFreshUserName `sinterOptimized else pure `sinterOptimized
+    ObservationAuto.optimize name dst limits
+  let (result,_,_) ← run.toIO ctx {env}
+  return result
+
 private def plan (env : Environment) (j id : Json) (name : Name) : IO Json := do
   let some (.defnInfo _) := env.find? name
     | return failure id "entry" "Expected a definition"
-  let get := fun (key : String) (d : Json) => (j.getObjVal? key).toOption.getD d
-  let .ok attempts := (get "attempts" (toJson defaultPlanAttempts)).getNat?
-    | return failure id "attempts" "Expected a natural attempt budget"
-  if attempts > maxPlanAttempts then return failure id "attempts" s!"Maximum {maxPlanAttempts} attempts"
-  let .ok explore := (get "explore" (.bool false)).getBool?
-    | return failure id "explore" "Expected a boolean"
-  let .ok detail := (get "detail" (.bool false)).getBool?
+  let .ok detail := ((j.getObjVal? "detail").toOption.getD (.bool false)).getBool?
     | return failure id "detail" "Expected a boolean"
-  let .ok skip := fromJson? (α := List String) (get "skip" (.arr #[]))
-    | return failure id "skip" "Expected an array of strategy tags"
-  if skip.length > 8 || !skip.all validTag then return failure id "skip" "Expected up to 8 strategy tags"
-  let mut prefer := none
-  if let .ok x := j.getObjVal? "prefer" then
-    let .ok tag := x.getStr? | return failure id "prefer" "Expected a strategy tag"
-    if !validTag tag then return failure id "prefer" "Invalid strategy tag"
-    prefer := some tag
-  let limits : ObservationAuto.Limits := {attempts,skip,explore,prefer}
-  let ctx : Core.Context := {
-    fileName := "<plan>", fileMap := default, maxRecDepth := 8192, maxHeartbeats := 1600000000}
-  let run : MetaM Json := do
-    let dst ← if env.contains `sinterOptimized || env.contains `sinterOptimized_link then
-      mkFreshUserName `sinterOptimized else pure `sinterOptimized
-    let r ← ObservationAuto.optimize name dst limits
-    return sketch r limits detail
+  let limits ← match limitsFor j with
+    | .ok l => pure l
+    | .error (k,msg) => return failure id k msg
   try
-    let (result,_,_) ← run.toIO ctx {env}
-    return ok id result
+    return ok id (sketch (← runPlan env name limits) limits detail)
   catch e => return failure id "plan" (short e.toString 240)
+
+private def maxVariants := 6
+private def maxTotalAttempts := 192
+
+/-- Identity is independent of temporary declaration names and trial
+    order. Compare the complete contribution before clipping any text.
+    This describes planner decisions, not equality of emitted code. -/
+private structure Contribution where
+  source : Name
+  kind : String
+  strategy : String := ""
+  score : Option Nat := none
+  suppliedBy : Option Name := none
+  facts : Array String := #[]
+  deriving BEq, Inhabited
+
+private def contributions (r : ObservationAuto.Result) : Array Contribution := Id.run do
+  let mut out := #[]
+  for (stage,cuts) in [("retained",r.cuts),("subsumed",r.beforeLoop)] do
+    for (n,target,_) in cuts do
+      if stage == "subsumed" && r.cuts.any (·.2.1 == target) then continue
+      let trial := r.trials.find? (·.candidate == some target)
+      for part in (trial.map (·.components)).getD #[] do
+        if let some t := r.trials.find? (·.candidate == some part) then
+          out := out.push {source := t.source,kind := stage,strategy := t.strategy,
+                           score := t.score,suppliedBy := t.suppliedBy}
+      let tag := (trial.map (·.strategy)).getD ""
+      let loop := if tag == "block" || tag == "memo" then r.loop.toList.toArray else #[]
+      out := out.push {
+        source := n,kind := stage,strategy := tag,score := trial.bind (·.score),
+        suppliedBy := trial.bind (·.suppliedBy),facts := loop}
+  for (n,why) in r.refused do
+    out := out.push {source := n,kind := "refused",facts := #[why]}
+  for t in r.trials do
+    unless t.needs.isEmpty do
+      out := out.push {
+        source := t.source,kind := "missing",strategy := t.strategy,
+        suppliedBy := t.suppliedBy,facts := t.needs}
+  return out
+
+private def Contribution.json (c : Contribution) (detail : Bool) : Json := Id.run do
+  let mut kv := [("source",toJson (short c.source.toString 128)),("kind",toJson c.kind)]
+  if !c.strategy.isEmpty then kv := ("strategy",toJson (short c.strategy 256)) :: kv
+  if let some n := c.suppliedBy then kv := ("suppliedBy",toJson (short n.toString 128)) :: kv
+  if let some n := c.score then kv := ("score",toJson n) :: kv
+  unless c.facts.isEmpty do
+    let size := if detail then 3 else 1
+    kv := ("hints",toJson ((c.facts.take size).map (fun s => short s 144))) :: kv
+    if c.facts.size > size then kv := ("omittedHints",toJson (c.facts.size-size)) :: kv
+  return Json.mkObj kv
+
+private structure Experiment where
+  limits : ObservationAuto.Limits
+  result : ObservationAuto.Result
+  effects : Array Contribution
+  deriving Inhabited
+
+/-- Identify exact two-tag ablations whose singleton controls were also
+    measured. A budget cutoff could itself explain a changed choice. -/
+private def controls? (runs : Array Experiment) (r : Experiment) : Option (Nat × Nat) := do
+  let [a,b] := r.limits.skip | none
+  guard (a != b && r.limits.prefer.isNone && r.limits.explore == runs[0]!.limits.explore)
+  guard (!r.result.truncated && !runs[0]!.result.truncated)
+  let single := fun (tag : String) => runs.findIdx? fun x =>
+    x.limits.skip == [tag] && x.limits.prefer.isNone &&
+    x.limits.explore == r.limits.explore && !x.result.truncated
+  return (← single a, ← single b)
+
+private def comparison (runs : Array Experiment) (detail : Bool) : Json := Id.run do
+  let base := runs[0]!
+  -- beforeLoop only survives an exploration. Suppress that dimension
+  -- across the entire comparison if even one block lacks history.
+  let partialHistory := runs.any fun r => !r.limits.explore &&
+    r.effects.any (fun c => c.kind == "retained" && c.strategy == "block")
+  let mut all := #[]
+  for r in runs do
+    for c in r.effects do
+      if partialHistory && c.kind == "subsumed" then continue
+      unless all.contains c do all := all.push c
+  -- Show decisions before diagnostics if the response needs clipping.
+  let important := fun (c : Contribution) => c.kind == "retained" || c.kind == "subsumed"
+  let table := ((all.filter important) ++ all.filter (!important ·)).take (if detail then 64 else 24)
+  let mut plans := #[]
+  let mut total := 0
+  for r in runs, i in [:runs.size] do
+    let x := r.result
+    total := total + x.trials.size
+    let mut lost := #[]
+    let mut gained := #[]
+    let mut joint := #[]
+    let controls := if table.size < all.size then none else controls? runs r
+    for c in table, j in [:table.size] do
+      let before := base.effects.contains c
+      if before == r.effects.contains c then continue
+      if before then lost := lost.push j else gained := gained.push j
+      if let some (a,b) := controls then
+        if runs[a]!.effects.contains c == before && runs[b]!.effects.contains c == before then
+          joint := joint.push j
+    let mut kv := [("status",toJson (planStatus x)),("attempts",toJson x.trials.size),
+      ("cuts",toJson x.cuts.size),("truncated",toJson x.truncated),
+      ("failures",toJson (x.trials.filter fun t => t.reason.isSome && t.needs.isEmpty).size),
+      ("replayFlags",toJson (flags x r.limits))]
+    if i == 0 then
+      kv := ("active",toJson ((Array.range table.size).filter (fun j => base.effects.contains table[j]!))) :: kv
+    else
+      kv := ("lost",toJson lost) :: ("gained",toJson gained) :: kv
+    if let some (a,b) := controls then
+      kv := ("controls",toJson #[a,b]) :: ("jointOnly",toJson joint) :: kv
+    if detail then kv := ("visited",toJson x.visited) :: ("elapsedUs",toJson x.elapsedUs) :: kv
+    plans := plans.push (Json.mkObj kv)
+  return Json.mkObj [("entry",toJson base.result.entry),("attempts",toJson total),
+    ("reserved",toJson (runs.size * base.limits.attempts)),("plans",.arr plans),
+    ("partialHistory",toJson partialHistory),
+    ("contributions",.arr (table.map (·.json detail))),("omitted",toJson (all.size-table.size))]
+
+private def intervene (env : Environment) (j id : Json) (name : Name) : IO Json := do
+  let some (.defnInfo _) := env.find? name
+    | return failure id "entry" "Expected a definition"
+  let .ok variants := (field j "variants").getArr?
+    | return failure id "variants" "Expected an array of interventions"
+  if variants.isEmpty || variants.size > maxVariants then
+    return failure id "variants" s!"Expected 1..{maxVariants} interventions"
+  let .ok detail := ((j.getObjVal? "detail").toOption.getD (.bool false)).getBool?
+    | return failure id "detail" "Expected a boolean"
+  let base ← match limitsFor j with
+    | .ok l => pure l
+    | .error (k,msg) => return failure id k msg
+  if (variants.size + 1) * base.attempts > maxTotalAttempts then
+    return failure id "attempts" s!"Including baseline, at most {maxTotalAttempts} attempts"
+  -- Validate every request before starting any search. Each intervention
+  -- starts from the same baseline, never from the previous proposal.
+  let mut limits := #[base]
+  for v in variants do
+    let .ok obj := v.getObj? | return failure id "variants" "Expected an intervention object"
+    unless obj.toList.all (fun p => ["skip","prefer","explore"].contains p.1) do
+      return failure id "variants" "Only skip, prefer and explore can vary"
+    match limitsFor v base.attempts base.explore with
+    | .ok l => limits := limits.push l
+    | .error (k,msg) => return failure id k msg
+  let mut runs := #[]
+  for l in limits do
+    try
+      let r ← runPlan env name l
+      runs := runs.push (⟨l,r,contributions r⟩ : Experiment)
+    catch e => return failure id "plan" s!"Plan {runs.size} failed · {short e.toString 200}"
+  return ok id (comparison runs detail)
 
 private def capabilities (env : Environment) : Json :=
   Json.mkObj [("operations",Json.mkObj [
     ("inspect","name, optional budget 0..4096 (default 128) and cache boolean"),
     ("plan","name, optional attempts, skip, prefer, explore and detail"),
+    ("intervene","name, variants of skip/prefer/explore, optional attempts, explore and detail"),
     ("batch","items of inspect requests, changes relative to the first item"),
     ("rules","name of a head, optional offset and limit, offers then supplies"),
     ("rule","name of a registered theorem, includes declared type"),
     ("capabilities","session protocol and library totals")]),
     ("offers",toJson (count env .offer)),("supplies",toJson (count env .supply)),
+    ("maxVariants",toJson maxVariants),("maxTotalAttempts",toJson maxTotalAttempts),
     ("maxPlanAttempts",toJson maxPlanAttempts),("defaultPlanAttempts",toJson defaultPlanAttempts),
     ("maxBatch",toJson maxBatch),("maxRules",toJson maxRules),
     ("cacheEntries",toJson maxEntries),("maxResultBytes",toJson maxResultBytes)]
@@ -188,6 +353,7 @@ private def leaf (env : Environment) (memo : IO.Ref Cache) (j : Json)
   let options ← match op with
     | "inspect" => pure ["name","budget","cache"]
     | "plan" => pure ["name","attempts","skip","prefer","explore","detail"]
+    | "intervene" => pure ["name","variants","attempts","explore","detail"]
     | "rules" => pure ["name","offset","limit"]
     | "rule" => pure ["name"]
     | "capabilities" => pure []
@@ -201,6 +367,7 @@ private def leaf (env : Environment) (memo : IO.Ref Cache) (j : Json)
   let decl := name.toName
   unless env.contains decl do return failure id "unknown" s!"Unknown declaration {name}"
   if op == "plan" then return ← plan env j id decl
+  if op == "intervene" then return ← intervene env j id decl
   if op == "rules" then
     let .ok offset := (fields.get? "offset").getD (toJson 0) |>.getNat?
       | return failure id "offset" "Expected a natural offset"
@@ -252,28 +419,69 @@ private def request (env : Environment) (memo : IO.Ref Cache) (j : Json) : IO Js
     | _, _ => Json.null
   return ok id (Json.mkObj [("items",.arr rows),("changedFields",.arr changes)])
 
+private def maxLineBytes := 8192
+
+/-- Guard the parser before it expands exponents, constructs large numbers
+    or recurses over nested data. Strings (including escaped quotes) may
+    contain any of these characters. Json.parse checks the actual grammar. -/
+private def boundedIntegers (s : String) : Bool := Id.run do
+  let mut quoted := false
+  let mut escaped := false
+  let mut depth := 0
+  let mut digits := 0
+  for c in s do
+    if quoted then
+      if escaped then escaped := false
+      else if c == '\\' then escaped := true
+      else if c == '"' then quoted := false
+    else
+      if c == '.' || (digits != 0 && (c == 'e' || c == 'E')) then return false
+      digits := if c.isDigit then digits + 1 else 0
+      if digits > 4300 then return false
+      if c == '"' then quoted := true
+      if c == '[' || c == '{' then depth := depth + 1
+      if c == ']' || c == '}' then depth := depth - 1
+      if depth > 512 then return false
+  return true
+
+private def dispatch (env : Environment) (memo : IO.Ref Cache) (line : String) : IO Json := do
+  if boundedIntegers line then
+    if let .ok j := Json.parse line then return ← request env memo j
+  return failure .null "json" "Expected JSON with integer numbers"
+
 /-- One self-contained query. Untrusted source terms are never elaborated. -/
 def respond (env : Environment) (line : String) : IO Json := do
-  match Json.parse line with
-  | .error _ => return failure .null "json" "Invalid JSON"
-  | .ok j => request env (← IO.mkRef {}) j
+  dispatch env (← IO.mkRef {}) line
 
-/-- The command elaborator redirects ordinary stdin and stdout. Open the
-    launcher's two dedicated pipes explicitly. It bounds and decodes lines
-    before they reach this process and closes the write end to finish. -/
-def serve (env : Environment) : IO Unit := do
+/-- Named entry type for the standalone launcher's checked lookup. -/
+abbrev Server := Environment → IO Unit
+
+/-- Bound each line while reading, draining oversized input up to LF or EOF.
+    Read one byte at a time from buffered stdin so a short request on an
+    open pipe never waits for the next one. Preserve a final unterminated line. -/
+def serve : Server := fun env => do
+  let input ← IO.getStdin
+  let output ← IO.getStdout
   let memo ← IO.mkRef ({} : Cache)
-  IO.FS.withFile "/dev/stdin" .read fun input =>
-    IO.FS.withFile "/dev/stdout" .append fun output => do
-      output.putStrLn (Json.mkObj [("ready",true),("version",toJson 1)]).compress
-      output.flush
-      repeat
-        let line ← input.getLine
-        if line.isEmpty then break
-        let reply ← match Json.parse line with
-          | .ok j => request env memo j
-          | .error _ => pure (failure .null "json" "Invalid JSON")
-        output.putStrLn reply.compress
-        output.flush
+  output.putStrLn (Json.mkObj [("ready",true),("version",toJson 1)]).compress
+  output.flush
+  let mut line := ByteArray.empty
+  repeat
+    let chunk ← input.read 1
+    if chunk.isEmpty then
+      if line.isEmpty then break
+    else
+      let b := chunk[0]!
+      if line.size ≤ maxLineBytes then line := line.push b
+      if b != 10 then continue
+    let reply ←
+      if line.size > maxLineBytes then
+        pure <| failure .null "size" s!"Line exceeds {maxLineBytes} bytes including newline"
+      else if let some s := String.fromUTF8? line then dispatch env memo s
+      else pure <| failure .null "utf8" "Expected UTF-8"
+    output.putStrLn reply.compress
+    output.flush
+    if chunk.isEmpty then break
+    line := .empty
 
 end Sinter.Elab.ObservationSession

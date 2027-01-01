@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.Elab.ObservationAuto
+
+set_option autoImplicit false
+namespace Sinter.Elab.ObservationBuild
+open Lean
+
+-- Lean initializers can retain objects in the mapped module regions.
+-- Share the planner's immutable imports across calls, never a finalized
+-- environment carrying the application, its law tables or generated code.
+private initialize sharedImports : IO.Ref (Option ImportState) ← IO.mkRef none
+
+private def load (app : Name) (laws : Array Name) (opts : Options) : IO Environment := do
+  if (← searchPathRef.get).isEmpty then initSearchPath (← findSysroot)
+  -- Share the registration machinery only. Loading the entire optimizer
+  -- here would put its runtime helpers ahead of the app in native inputs.
+  let core : Array Import := #[{module := `Init}, {module := `Sinter.Elab.ObservationLibrary}]
+  let extra := ((#[app] ++ laws).push `Sinter.Elab.ObservationAuto).map fun n => {module := n : Import}
+  if extra.any (·.module.isAnonymous) then throw <| IO.userError "expected a named module"
+  withImporting do
+    let base ← match ← sharedImports.get with
+      | some base => pure base
+      | none => do
+        let (_,base) ← (importModulesCore core).run
+        sharedImports.set (some base)
+        pure base
+    let (_,state) ← (importModulesCore extra).run base
+    finalizeImport state (core ++ extra) opts (leakEnv := false) (loadExts := true)
+
+/-- Plan in a fresh module. The trusted host calls
+    `Lean.enableInitializersExecution` before each invocation because
+    `withImporting` resets the flag. Load serially from a single build.
+    Omit the output module for a report only. -/
+def plan (app root : Name) (laws : Array Name)
+    (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
+    (alternatives : Nat) : IO ObservationAuto.Manifest := do
+  let opts := ({} : Options).setBool `Elab.async false
+    |>.set `maxHeartbeats 1600000 |>.set `maxRecDepth 8192
+  let env ← IO.withStdout (← IO.getStderr) (load app laws opts)
+  let ctx : Core.Context := {
+    fileName := "<SinterPlan>", fileMap := default, options := opts, maxRecDepth := 8192}
+  let run := ObservationAuto.manifest app root `sinterOptimized limit alternatives
+  let (result, state, _) ← run.toIO ctx {env := env.setMainModule `SinterPlan}
+  for msg in state.messages.toList do
+    if msg.severity == .error then throw <| IO.userError (← msg.toString)
+  if let some path := olean then writeModule state.env path
+  return result
+
+end Sinter.Elab.ObservationBuild
