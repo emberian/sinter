@@ -87,6 +87,24 @@ length, emptiness and head requests into pure producer pipelines,
 including short-circuit searches and variable-size flat maps. Tests
 exercise closed wrappers and unsupported callbacks.
 
+[Finite iterator laws](../../Sinter/Core/ObservationIterator.lean) let
+the [planner](../../Sinter/Elab/ObservationIterator.lean) turn standard
+folds and lengths into numeric loops or array folds. Use
+`specialize_iterator src as dst` to try only that strategy. For a
+custom iterator, `using [myStream]` can expose its stream. The
+[tests](../ObservationIterator.lean) include a nonstandard loop that
+returns its seed and must be refused. For a materialized `Array.range`,
+the planner transports a function equality through the original body.
+Simplifying unrelated bindings can extend the lifetime of an array
+across a write and turn a linear loop into a quadratic one.
+
+[Constructor reduction](../../Sinter/Elab/ObservationConstructors.lean)
+evaluates a bounded scalar observation of a visible constructor while
+leaving inputs symbolic. For example, an interpreter applied to a known
+syntax tree can reduce to arithmetic on its dynamic operands. The kernel
+checks definitional equality. The pass leaves ordinary record projections
+to ownership analysis and declines opaque residuals and open callbacks.
+
 ### From single observations to repeated transitions
 
 A checked scalar implementation may expose structure in its caller.
@@ -142,6 +160,20 @@ through read-only field choices and specialize callbacks using a
 single owned process entry's data-only arguments. These passes have
 different proof coverage. Local interpreter laws and a valid native
 image do not prove the entire optimizer correct.
+
+The [state pass](../../Sinter/Perceus/ObservationState.lean) exposes
+a helper and specializes recursive calls on nested known constructors.
+The external entry keeps its original parameters. Its theorem relates
+successful pure ANF evaluations at arbitrary inputs. The
+[Sigma fixture](IteratorSigma.lean) illustrates a different obligation.
+Its original partial consumer needs a step law for a source-level
+closed form. Native specialization can still remove state allocation
+while running the actual loop.
+
+The [byte-fold](../run_byte_fold.sh), [wrapped swap](../run_wrapped_swap.sh)
+and [sharing](../run_trace_shared.sh) gates exercise the direct full-range
+byte loop, unique parent and buffer checks, and observable sharing labels.
+Run each with `lake env bash` on Linux x86-64 after building `sinterc`.
 
 ## Inspect and challenge the optimizer
 
@@ -308,6 +340,12 @@ the generated worker keeps a pair of numbers starting at `(seed, 0)`.
 It updates the pair to `(total + length + i, length + 1)`. No bound
 on the length of the input is needed for the proof.
 
+The recurrence planner records which questions each transition needs.
+A terminal view recoverable from retained fields can be deferred until
+exit when no other transition requires it. This keeps operations such
+as reversing a retained list out of the loop. A permutation of all
+the original fields is declined as a redundant representation.
+
 Use `synthesize_recurrence charge as fast` to request this strategy
 directly. Use `set_option trace.Sinter.observation true` to see misses
 during entry discovery. Both commands are opt-in. Native consumers must
@@ -439,6 +477,11 @@ lake env bash tests/run_observation_parseit.sh "$zoo/lean4-parseit"
   comparison programs.
 * [Dynamic](parseit/Dynamic.lean) compares four strategies on dynamic
   UTF-8 inputs. [Batch](parseit/Batch.lean) reuses a pool of inputs.
+* [Sequence](parseit/Sequence.lean) proves the prefix test for a token
+  list and the recovery behavior of ordered choice. Its
+  [rules](parseit/SequenceRules.lean) expose the result to downstream
+  folds. The [wide runner](../wide/README.md#supply-a-librarys-theorems)
+  measures the additional benefit of those hand-written lemmas.
 * [Ascii](parseit/Ascii.lean) proves that two byte reads suffice for an
   arbitrary UTF-8 input when all three expected tokens fit in one byte.
   It includes a counterexample for a multibyte token.

@@ -20,7 +20,7 @@ later, a C toolchain and GNU binutils. Run from the Sinter checkout. Use
 trusted sources and modules. The harness invokes Lean and runs compiled code.
 
 ```sh
-lake build sinterc Sinter.Elab.ObservationAuto
+lake build sinterc Sinter.Elab.ObservationAuto Sinter.Core.ObservationParser
 lake env python3 tests/wide/run.py --pack mixed --output .lake/wide-mixed
 ```
 
@@ -51,8 +51,27 @@ Use `--cpu N` to pin timed processes to an available CPU. The default
 `--phase build`, `--phase measure` and `--phase report` are also supported.
 Keep output directories separate for different compiler revisions. The
 runner records failures and exits nonzero when a case fails. Inspect
-`results.csv` even after a nonzero exit. An unsupported external such as
-`dbgTraceIfShared` stays in its original program.
+`results.csv` even after a nonzero exit. The matrix benchmark includes
+`dbgTraceIfShared`. The [sharing gate](../run_trace_shared.sh) also
+exercises live aliases that must print a diagnostic.
+
+### Supply a library's theorems
+
+To measure how much a library author can contribute, add a separate
+`auto_laws` executable for each client of a matching library.
+
+```sh
+lake env python3 tests/wide/run.py --pack community --zoo .lake/community-zoo \
+  --laws tests/observations/parseit/laws.json --output .lake/wide-library
+```
+
+The [manifest](../observations/parseit/laws.json) maps project names to
+simple Lean module names in build order. Place the trusted sources next to
+the manifest. The last module registers the rules. The runner builds the
+modules against the staged library, records their source hashes and build
+times, then imports the last module for the extra run only. The ordinary
+and automatic builds keep their original inputs. The additional columns
+in `results.csv` are empty for clients without a matching project.
 
 ## Interpret the reports
 
@@ -64,6 +83,7 @@ runner records failures and exits nonzero when a case fails. Inspect
   full input plus seven, the full input and the full input plus 13.
   Known smoke answers are checked before accepting stock as the reference.
   Each timed process must also return the exact reference result.
+  Both checks compare the entire stderr stream with stock using SHA-256.
 * Interleaved fresh runs include startup and teardown. Adjacent rounds
   reverse the order. Report CPU and wall time separately. Build logs and
   planner reports are kept per case. Native text digests distinguish a
@@ -78,6 +98,27 @@ runner records failures and exits nonzero when a case fails. Inspect
   whole-process results with library-only timers without marking the
   change of scope. A matching checksum is a regression check, not a
   general semantic proof.
+
+### Attribute gains and regressions
+
+`impact.csv` compares stock with automatic Sinter, ordinary with automatic
+Sinter, and automatic with the optional library run. It records the entry,
+cut count, compiler fallback, native text change and time saved per case.
+`every_round` reports a direction only when both CPU and wall move that way
+in every paired round. This describes the samples, without a significance
+claim. The console totals gains and losses for changed native text and shows
+the share of gross savings due to the two largest improvements. All cases
+remain in the ledger and the regular aggregate.
+
+```sh
+python3 tests/wide/impact.py .lake/wide --previous .lake/wide-before
+```
+
+This creates `revision-impact.csv` with separate comparisons per compiler
+mode. It marks changes to the source, imports recorded by the runner,
+stock machine code or reference answers. It checks stderr when both runs
+recorded it. Separate invocations have no paired round order. Use the same
+host and settings and rerun overlapping cases together for careful timing.
 
 ## Find where the time went
 

@@ -73,7 +73,7 @@ def invoke(cmd, directory, env, log, timeout):
 
 
 def inputs(work, case, env, args):
-    """Prepare the same Lean source for stock and both Sinter paths."""
+    """Prepare the same Lean source for stock and all Sinter paths."""
     (work / 'Work.lean').write_text(case['source'] + '\n' + MAIN)
     objects = []
     if project := case.get('project'):
@@ -101,8 +101,21 @@ def build(item):
     if 'project' in case:
         row['project'] = case['project']
 
-    def command(stage, cmd):
-        row['build_ms'][stage] = invoke(cmd, work, env, stage+'.log', args.build_timeout)
+    def command(stage, cmd, context=env):
+        row['build_ms'][stage] = invoke(cmd, work, context, stage+'.log', args.build_timeout)
+
+    def libraries(modules, target):
+        # Build independent, trusted library lemmas without the client on LEAN_PATH.
+        paths = [p for p in env['LEAN_PATH'].split(os.pathsep) if p and p != str(work)]
+        context = dict(env, LEAN_PATH=os.pathsep.join([str(target), *paths]))
+        sources = args.laws.parent
+        row['laws'] = {}
+        for mod in modules:
+            source = sources / (mod+'.lean')
+            row['laws'][mod] = digest(source.read_bytes())
+            command('law-'+mod, [args.lean, '-R', sources, '-DwarningAsError=true',
+                    '-o', target / (mod+'.olean'), source], context)
+        return dict(env, LEAN_PATH=os.pathsep.join([str(work),context['LEAN_PATH']]))
 
     def link(label):
         path = work / label
@@ -127,13 +140,22 @@ def build(item):
         except Exception as exc:
             row['errors']['stock'] = str(exc)
         if not args.stock_only:
-            for label, extra in [('ordinary', ['--attempts', '0']), ('auto', [])]:
+            variants = [('ordinary', ['--attempts', '0']), ('auto', [])]
+            modules = args.packs.get(case.get('project'))
+            if modules:
+                variants.append(('auto_laws', ['--laws', modules[-1]]))
+            for label, extra in variants:
                 try:
                     report = label+'.json'
-                    command(label, [sys.executable, ROOT/'tools/sinter_optimize.py',
-                                    'Work', '--entry', 'bench', '--allow-partial',
-                                    '--lean', args.lean, '--sinterc', args.sinterc,
-                                    '--report', report, *extra, '-o', label])
+                    cmd = [sys.executable, ROOT/'tools/sinter_optimize.py',
+                           'Work', '--entry', 'bench', '--allow-partial',
+                           '--lean', args.lean, '--sinterc', args.sinterc,
+                           '--report', report, *extra, '-o', label]
+                    if label == 'auto_laws':
+                        with tempfile.TemporaryDirectory(dir=work) as target:
+                            command(label, cmd, libraries(modules, Path(target)))
+                    else:
+                        command(label, cmd)
                     plan = json.loads((work / report).read_text())
                     link(label)
                     row['images'][label].update(entry=plan['compiledEntry'],
@@ -170,7 +192,11 @@ def execute(path, n, timeout):
             if proc.returncode or not re.fullmatch(rb'[0-9]+\n', raw):
                 err.seek(0)
                 raise ValueError(f'{path.name} at {n} exit {proc.returncode} stdout {raw!r} stderr {err.read(200)!r}')
-            return int(raw), [1000*(usage.ru_utime+usage.ru_stime), wall, usage.ru_maxrss]
+            err.seek(0)
+            diagnostics = hashlib.sha256()
+            for chunk in iter(lambda: err.read(65536), b''):
+                diagnostics.update(chunk)
+            return int(raw), diagnostics.hexdigest(), [1000*(usage.ru_utime+usage.ru_stime), wall, usage.ru_maxrss]
 
 
 def measure(item):
@@ -181,7 +207,7 @@ def measure(item):
         raise ValueError(f'stale input {name}')
     if 'expected' in case:
         row['expected'] = case['expected']
-    row.update(answers={}, samples={}, cpu_ms={}, wall_ms={}, cpu=args.cpu)
+    row.update(answers={}, diagnostics={}, samples={}, cpu_ms={}, wall_ms={}, cpu=args.cpu)
     sizes = list(dict.fromkeys([0, 1, row['small'], row['n']//3+7, row['n'], row['n']+13]))
     valid = []
     if 'stock' not in row['images']:
@@ -202,9 +228,12 @@ def measure(item):
                     raise ValueError('empty native text')
                 image['text'] = digest(text.read_bytes())
             for k in sizes:
-                value, _ = execute(work/label, k, args.timeout)
+                value, stderr, _ = execute(work/label, k, args.timeout)
                 if label == 'stock':
                     row['answers'][k] = value
+                    row['diagnostics'][k] = stderr
+                if stderr != row['diagnostics'][k]:
+                    raise ValueError(f'{label} at {k} stderr differs from stock')
                 want = row['answers'][k]
                 if k == row['small'] and 'expected' in row and want != row['expected']:
                     raise ValueError(f"independent oracle {row['expected']} disagrees with stock {want}")
@@ -228,8 +257,8 @@ def measure(item):
                 if label in row['errors']:
                     continue
                 try:
-                    value, sample = execute(work/label, row['n'], args.timeout)
-                    if value != row['answers'][row['n']]:
+                    value, stderr, sample = execute(work/label, row['n'], args.timeout)
+                    if value != row['answers'][row['n']] or stderr != row['diagnostics'][row['n']]:
                         raise ValueError('output changed during timing')
                     row['samples'][label].append(sample)
                 except Exception as exc:
@@ -249,10 +278,12 @@ def summary(rows, dest):
         writer = csv.writer(f)
         writer.writerow(['pack','id','family','n','stock_cpu_ms','ordinary_cpu_ms',
                          'auto_cpu_ms','stock_wall_ms','ordinary_wall_ms','auto_wall_ms',
-                         'auto_speedup','search_ms','entry','text_changed','failure','detail'])
+                         'auto_speedup','search_ms','entry','text_changed','failure','detail',
+                         'auto_laws_cpu_ms','auto_laws_wall_ms','laws_entry','laws_text_changed'])
         for r in rows:
             cpu,wall = r['cpu_ms'],r['wall_ms']
             image = r['images'].get('auto',{})
+            assisted = r['images'].get('auto_laws',{})
             keys = ('stock','ordinary','auto')
             ratio = cpu['stock']/cpu['auto'] if cpu.get('stock') and cpu.get('auto') else ''
             writer.writerow([r['pack'],r['case'],r['family'],r['n'],
@@ -260,7 +291,9 @@ def summary(rows, dest):
                 ratio,image.get('search_ms',''),image.get('entry',''),
                 image['text'] != r['images']['ordinary']['text']
                 if 'text' in image and 'text' in r['images'].get('ordinary',{}) else '',
-                ','.join(r['errors']),str(r['errors']) if r['errors'] else ''])
+                ','.join(r['errors']),str(r['errors']) if r['errors'] else '',
+                cpu.get('auto_laws',''), wall.get('auto_laws',''), assisted.get('entry',''),
+                assisted['text'] != image['text'] if 'text' in assisted and 'text' in image else ''])
     groups = list(dict.fromkeys(row['pack'] for row in rows))
     with (dest/'summary.csv').open('w', newline='') as out:
         stats = csv.writer(out)
@@ -278,6 +311,8 @@ def summary(rows, dest):
             stats.writerow([pack,len(members),stock,len(good),wins,changes,*sums,
                             sums[0]/sums[2] if good else '',statistics.geometric_mean(ratios) if good else ''])
             print(f'{pack} · {len(good)}/{len(members)} paired · {changes} changed · {wins} faster than stock')
+    from impact import write_impact
+    write_impact(rows, dest)
     for row in rows:
         if row['errors']:
             print('FAILED',row['pack'],row['case'],list(row['errors']))
@@ -290,6 +325,7 @@ def main():
     ap.add_argument('--phase', choices=('build','measure','both','report'), default='both')
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--zoo', type=Path)
+    ap.add_argument('--laws', type=Path, help='JSON mapping projects to ordered Lean law modules')
     ap.add_argument('--upstream-json', type=Path)
     ap.add_argument('--lean', default='lean')
     ap.add_argument('--leanc', default='leanc')
@@ -307,6 +343,15 @@ def main():
     args.output = args.output.resolve()
     args.output.mkdir(exist_ok=True, parents=True)
     args.overrides = json.loads(args.objects.read_text()) if args.objects else {}
+    args.packs = {}
+    if args.laws:
+        args.laws = args.laws.resolve()
+        args.packs = json.loads(args.laws.read_text())
+        if not isinstance(args.packs, dict) or not all(
+                isinstance(seq, list) and seq and all(isinstance(mod, str) and
+                    re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', mod) and mod != 'Work' for mod in seq)
+                for seq in args.packs.values()):
+            ap.error('expected a project map with nonempty lists of simple law module names')
     items=[]
     for pack in dict.fromkeys(args.pack or PACKS):
         cases=load_pack(pack,args)

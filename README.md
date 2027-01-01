@@ -233,8 +233,11 @@ For the reverse direction, `compile-olean --lean-abi-so` exports a supported fun
 
 The [wide suite](tests/wide/README.md) compares stock Lean, ordinary Sinter
 and automatic observation optimization on 62 programs. Its runner checks
-outputs, preserves failed cases in the ledger and can profile the largest
-CPU deficits. The compiler pack exercises Sinter's own analyses and
+outputs and diagnostics, preserves failed cases in the ledger and can
+profile the largest CPU deficits. Its impact report links selected
+rewrites to machine code changes and shows how much of the observed
+saving comes from the top two cases. An optional fourth run measures
+the effect of supplying library theorems. The compiler pack exercises Sinter's own analyses and
 lowering passes on generated IR. The community pack uses different
 clients of the libraries in `community_zoo.py`.
 
