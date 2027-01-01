@@ -118,6 +118,10 @@ def parse (args : List String) : Except String Config := do
 /-- A fresh CLI invocation owns its environment until process exit. -/
 abbrev Host := Environment → Config → Nat → IO Unit
 
+/-- The source host also supplies phase timings and the private build's
+    module inventory. -/
+abbrev SourceHost := Environment → Config → Nat → Json → IO Unit
+
 def importsFor (app : Name) (laws : Array Name) : Array Import :=
   (#[`Init, `Sinter.Elab.ObservationLibrary, app] ++ laws ++ #[`Sinter.Elab.ObservationDriver]).map
     fun n => {module := n}

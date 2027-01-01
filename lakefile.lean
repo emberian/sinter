@@ -26,6 +26,8 @@ lean_lib «Arm» where
 lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 lean_lib «Sinter» where
+lean_lib «SinterTools» where
+  roots := #[`tools.SinterTerminal]
 
 /-- In-process Lean IR compiler. Resolve Lean symbols from the running executable
     so a statically relinked Lean does not load a second runtime. -/
@@ -112,6 +114,11 @@ target sinter_session pkg : FilePath := do
 
 lean_exe «sinter-optimize» where
   root := `tools.SinterOptimize
+  needs := #[sinter_planner]
+  supportInterpreter := true
+
+lean_exe «sinter-build» where
+  root := `tools.SinterBuild
   needs := #[sinter_planner]
   supportInterpreter := true
 

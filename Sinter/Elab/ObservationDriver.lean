@@ -61,10 +61,12 @@ private def summary (data : Json) : Json := Id.run do
       ("bytes",get row "textBytes"),("sameTextAs",get row "sameTextAs")] ++
       (if worst == .null then [] else [("worstBasisPoints",worst)])
   let dispatch := get (get data "tuning") "dispatch"
+  let source := get data "source"
   return Json.mkObj <| [("selected",get p "selected"),("compiled",get data "compiledEntry"),
     ("trials",toJson trials.size),("truncated",get p "truncated"),("cuts",toJson cuts.size),
     ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)] ++
-    (if dispatch == .null then [] else [("dispatch",dispatch)])
+    (if dispatch == .null then [] else [("dispatch",dispatch)]) ++
+    (if source == .null then [] else [("sourceMs",get source "totalMs")])
 
 private def ms (start : Nat) : IO Json := do
   return toJson (((← IO.monoNanosNow) - start).toFloat / 1000000)
@@ -192,7 +194,7 @@ private def workspace (parent : FilePath) (stamp : Nat) : IO FilePath := do
       unless ← p.pathExists do throw e
   throw (IO.userError "could not allocate a private staging directory")
 
-private def execute (c : Config) (started : Nat)
+private def execute (c : Config) (started : Nat) (source : Option Json)
     (prepare : Option FilePath → Nat → IO ObservationBuild.Prepared) : IO Unit := do
   let report ← c.report.mapM absolute
   let dest ← c.out.mapM absolute
@@ -205,6 +207,7 @@ private def execute (c : Config) (started : Nat)
     let prepared ← prepare olean (if c.tune.isEmpty then 0 else c.alternatives)
     let stages ← IO.mkRef (Json.mkObj [("elaborate",← ms started)])
     let r := toJson prepared.manifest
+    let r := source.map (r.setObjVal! "source" ·) |>.getD r
     let search := Json.mkObj [("attempts",toJson c.limit.attempts),("wakeups",toJson c.limit.wakeups),
       ("blockWidth",toJson c.limit.blockWidth),("explore",toJson c.limit.explore),
       ("skip",toJson c.limit.skip),("prefer",toJson c.limit.prefer)]
@@ -225,10 +228,13 @@ private def execute (c : Config) (started : Nat)
     unless c.planOnly do IO.FS.removeDirAll dir
 
 def run (c : Config) : IO Unit := do
-  execute c (← IO.monoNanosNow) fun file =>
+  execute c (← IO.monoNanosNow) none fun file =>
     ObservationBuild.prepare c.app c.entry c.laws file c.limit
 
 def runLoaded : Host := fun env c started =>
-  execute c started fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
+  execute c started none fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
+
+def runSource : SourceHost := fun env c started trace =>
+  execute c started (some trace) fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
 
 end Sinter.Elab.ObservationDriver
