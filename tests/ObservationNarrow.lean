@@ -220,4 +220,98 @@ private def joined : AnfModule := ⟨[
     [(simultaneous,both),(three,arms),(joined,loop)].all fun (src,dst) =>
       evalPureModule 256 src [.scalar x] == evalPureModule 256 dst [.scalar x]
 
+
+-- Relocate the builder, reader and mixed caller beyond the former
+-- module limit. A second arm with the very same builder still escapes.
+-- The reader reaches a distinct call through a join and alias.
+private def distant (n : Nat) : AnfModule :=
+  let consume := row "take" (.letVal 1 (.projField 0 0)
+    (.letVal 2 (.projField 1 1) (.ret (.var 2))))
+  let body := AnfExp.letVal 1 (.directCall (n+1) [.var 0])
+    (.letVal 2 (.atom (.var 1)) (.jp 17 [3] (.tailCall n [.var 3]) (.jmp 17 [.var 2])))
+  let choose := row "choose" (.ifScalar (.var 0) body (.tailCall (n+1) [.var 0]))
+  ⟨List.replicate n (row "padding" (.ret (.var 0))) ++ [consume,producer,choose],n+2⟩
+
+#guard Id.run do
+  let input := distant 4978
+  let q := inspect input
+  let t := plan input
+  let some pick := q.selected.head? | return false
+  return q.solved == 1 && q.attempts == 1 && q.readers == 1 && q.boundaries == 1 &&
+    q.units == (inspect (distant 0)).units && q.units < 64 &&
+    pick.mask == [(4979,true),(4978,true),(4979,false)] &&
+    t.accepted == [pick.site] && pick.site.1 == 4980 &&
+    Inline.edges t.out.funcs[4980]!.body == [4979] &&
+    runRc input 4980 9 == some (17,2) && runRc t.out 4980 9 == some (17,0) &&
+    fresh t.out 4980 0 == some 2 &&
+    evalPureModule 128 t.out [.scalar 0] ==
+      some (.ctor 1 [.ctor 0 [.scalar 29,.scalar 0],.scalar 73])
+
+-- The budget can be directed at a caller already known to the planner.
+-- Opaque readers consume their arguments completely, even when they are
+-- otherwise pure and their result would have been a narrow demand.
+#guard Id.run do
+  let input := distant 4978
+  let q := inspect input {} (some #[4980])
+  let hidden := inspect input {readers := 0} (some #[4980])
+  let tiny := inspect input {islandUnits := 4} (some #[4980])
+  return q.scanned == 1 && q.selected.length == 1 &&
+    hidden.solved == 1 && hidden.boundaries == 2 && hidden.selected.isEmpty &&
+    tiny.solved == 0 && tiny.clipped == 1 && tiny.selected.isEmpty &&
+    (planWith input {targets := 1}).accepted.isEmpty &&
+    (inspect input {maxRoots := 0}).scanned == 0 &&
+    (inspect input {} (some #[0,1,4978,4979])).attempts == 0
+
+-- Unrelated operand volume cannot exhaust a caller's demand budget.
+private def giant : AnfFunDecl :=
+  row "giant" (.letVal 1 (.mkArray (List.replicate 270000 (.scalar 0))) (.ret (.var 1)))
+
+#guard Id.run do
+  let patched := {twice with funcs := twice.funcs ++ [giant]}
+  let q := inspect patched
+  return q.solved == 1 && q.units == (inspect twice).units &&
+    (plan patched).accepted == (plan twice).accepted &&
+    (inspect ⟨[giant,producer],0⟩).units == 0
+
+-- Cutting an unsupported call does not make its argument dead. Even
+-- if the substituted helper discards it, require enough information to
+-- answer arbitrary uses. Invalid arity cannot create a usable mask.
+#guard Id.run do
+  let read := row "read" <|
+    .letVal 1 (.directCall 1 [.var 0])
+      (.letVal 2 (.projField 1 0)
+      (.letVal 3 (.projField 2 0)
+      (.letVal 4 (.directCall 2 [.var 1])
+      (.letVal 5 (.ctorBox 7 [.var 3,.var 4]) (.ret (.var 5))))))
+  let input : AnfModule := ⟨[read,producer,row "ignore" (.ret (.scalar 0))],0⟩
+  let full := inspect input
+  let cut := inspect input {readers := 0}
+  -- The first observer always demands [0,0]. Only the second observer
+  -- changes. An accidentally dead boundary would keep the proposal.
+  return full.selected.length == 1 && cut.solved == 1 && cut.selected.isEmpty
+
+#guard Id.run do
+  let input := viaReader false
+  let broken := {input with funcs := input.funcs.set 2 {input.funcs[2]! with params := []}}
+  let report := inspect broken
+  let bounded := inspect clients {maxRoots := 1}
+  return report.invalid == 1 && report.selected.isEmpty &&
+    bounded.limited && bounded.solved == 1 && bounded.selected.length == 1 &&
+    (inspect input {maxUnits := 1}).selected.isEmpty
+
+-- The PAP reference is renumbered for graph construction but does not
+-- consume an ordinal. Its capture forces a separate result to stay whole.
+#guard Id.run do
+  let body := AnfExp.letVal 1 (.directCall 2 [.var 0])
+    (.letVal 2 (.mkPap 1 2 [.var 1])
+    (.letVal 3 (.directCall 2 [.var 0])
+    (.letVal 4 (.projField 3 0)
+    (.letVal 5 (.projField 4 1)
+    (.letVal 6 (.ctorBox 0 [.var 2,.var 5]) (.ret (.var 6)))))))
+  let f : AnfFunDecl := {name := "first",params := [(0,.owned),(1,.owned)],body := .ret (.var 0)}
+  let input : AnfModule := ⟨[row "hold" body,f,producer],0⟩
+  let q := inspect input
+  return q.solved == 1 && q.readers == 0 && q.boundaries == 2 &&
+    q.selected.map Selection.mask == [[(2,false),(2,true)]]
+
 end Sinter.Perceus.ObservationNarrow.Tests

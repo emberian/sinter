@@ -4332,6 +4332,11 @@ private def emitClosed? (tag : UInt16) (raw : Nat) (xs : List AnfAtom)
   modify fun s => { s with closed := { s.closed with children := (result,address) :: s.closed.children } }
   return some result
 
+private def numericFallback (retains : List AnfVar) (slow : UInt16) (rs : List VReg) : LowerM VReg := do
+  for v in retains do
+    if !(← get).bindings.scalars.contains v then emitDup (← resolveAtom (.var v))
+  emitCallSlot slow rs
+
 /-- Compute the candidate without touching memory. For add the tagged sum
     fits in 64 bits, and bit 63 decides promotion. A product needs both halves.
     The single branch takes the common edge straight to the value join. -/
@@ -4346,10 +4351,7 @@ private def emitNumeric (op : NumOp) (args : List AnfAtom)
   let slow := if linked then NumLayout.index op else noReg
   -- A successful tagged edge cannot observe a retain on either
   -- operand. Preserve order and multiplicity on every runtime edge.
-  let fallback : Unit → LowerM VReg := fun _ => do
-    for v in retains do
-      if !(← get).bindings.scalars.contains v then emitDup (← resolveAtom (.var v))
-    emitCallSlot slow rs
+  let fallback : Unit → LowerM VReg := fun _ => numericFallback retains slow rs
   let both ← aluImm .and64 (← if a == b then pure a else alu .and64 a b) 1
   let (val, ok) ← match op with
     | .add => do
@@ -5934,6 +5936,71 @@ def guardedNumeric? (e : AnfExp) :
     vs.all fun y => args.contains (.var y))
   return (vs,x,op,args,k)
 
+-- The guard for a numeric comparison makes RC on its two operands inert.
+-- No other effect may be skipped on the immediate edge.
+def choiceArm? (args : List AnfAtom) (j : Nat) : AnfExp → Option AnfAtom
+  | .dup v body | .drop v body =>
+    if args.contains (.var v) then choiceArm? args j body else none
+  | .jmp k [a] => if j == k && args.contains a then some a else none
+  | _ => none
+
+def choiceCmp? : NumOp → Option CmpCond
+  | .lt => some .ult
+  | .le => some .ule
+  | _ => none
+
+/-- #tooth. Both the RC effects and the target must be local to this choice. -/
+theorem tooth_choiceArm :
+    let args := [AnfAtom.var 1,.var 2]
+    let take := AnfExp.jmp 5 [.var 1]
+    choiceArm? args 5 (.dup 1 (.drop 2 take)) = some (.var 1) ∧
+    choiceArm? args 5 (.drop 3 take) = none ∧
+    choiceArm? args 5 (.dup 3 take) = none ∧
+    choiceArm? args 5 (.dropReuse 2 take) = none ∧
+    choiceArm? args 5 (.jmp 5 [.var 3]) = none ∧
+    choiceArm? args 6 take = none := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+-- Branch directly to the existing single-result join when both words
+-- are tagged. The cold edge still consumes the comparison arguments and
+-- enters the original arms with their exact retain and release sequences.
+private def tryNumericChoice (vs : List AnfVar) (x : AnfVar) (op : NumOp)
+    (args : List AnfAtom) (k : AnfExp) (lower : AnfExp → LowerM Unit) : LowerM Bool := do
+  let some cc := choiceCmp? op | return false
+  let [a,b] := args | return false
+  let .jp j [p] body (.ifScalar (.var cond) t f) := k | return false
+  if x != cond || args.contains (.var x) then return false
+  let some left := choiceArm? args j t | return false
+  let some right := choiceArm? args j f | return false
+  let layout := (← get).layout
+  if layout.wide.contains x || layout.wide.contains p || args.any (needsWord layout) ||
+      expMentionsVar x body then
+    return false
+  let ra ← resolveAtom a
+  let rb ← resolveAtom b
+  let both ← aluImm .and64 (← alu .and64 ra rb) 1
+  let pick := fun w => if w == a then ra else rb
+  let r ← freshVReg
+  emitSlot (.select .i64 r (← cmp cc ra rb) (pick left) (pick right))
+  let join ← reserve true
+  let cold ← reserve
+  let (off,cnt) ← pushArgRegs [r]
+  sealAllocatedBlock (.brCond both join.id off cnt cold.id 0 0 (← get).liveTok)
+  modify fun s => {s with jpBlkMap := (j,join.id,[(false,false)]) :: s.jpBlkMap}
+  let saved ← saveScope
+  enter cold
+  let c ← numericFallback vs (NumLayout.index op) [ra,rb]
+  bindAnfVar x c true
+  let branch := AnfExp.ifScalar (.var x) t f
+  lower branch
+  restoreScope saved
+  let st ← get
+  let known := joinScalarsWith (indexDecls st.decls) st.bindings.scalars j [p] body branch
+  startAllocatedBlock join.id [p] join.regs join.tok join.off join.cnt known
+  loopObs (.joinPoint j)
+  lower body
+  return true
+
 -- The dispatch tree consumes at most one partition per alternative,
 -- one leaf, and one call to the chain builder. Count the longest path
 -- even when sorting moves the deepest body to the last leaf.
@@ -6023,6 +6090,7 @@ private def lowerExpAux (fuel : Nat) (hasRuntime : Bool) (e : AnfExp)
             return ← lowerExpAux fuel' hasRuntime tail fuse
       if let some (vs,x,op,args,k) := guardedNumeric? rest then
         if (← get).baseFuncs >= NumLayout.count then
+          if ← tryNumericChoice vs x op args k (fun body => lowerExpAux fuel' hasRuntime body fuse) then return
           let r ← emitNumeric op args vs
           bindAnfVar x r op.rcFree
           return ← lowerExpAux fuel' hasRuntime k fuse

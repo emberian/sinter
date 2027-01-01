@@ -24,6 +24,44 @@ theorem tagged_order (x y : UInt64) (hx : x.toNat < 2^63) (hy : y.toNat < 2^63) 
   simp only [← UInt64.toNat_inj, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, tagged_nat]
   omega
 
+/-- The immediate comparison driving a choice has exactly the truth value
+    of the consuming Nat operation, including equality at either endpoint. -/
+theorem tagged_choice (op : NumOp) (cc : CmpCond) (hc : choiceCmp? op = some cc)
+    (x y : UInt64) (hx : x.toNat < 2^62) (hy : y.toNat < 2^62) :
+    (RuntimeOp.numeric op).evalPure (some [.nat x.toNat,.nat y.toNat]) =
+      some (.scalar (evalCmp cc false (tagScalar x) (tagScalar y))) := by
+  have ord := tagged_order x y (by omega) (by omega)
+  cases op <;> simp [choiceCmp?] at hc <;> subst cc
+  · rw [RuntimeOp.numeric_lt]
+    simp [evalCmp, ord.2.1, UInt64.lt_iff_toNat_lt]
+  · rw [RuntimeOp.numeric_le]
+    simp [evalCmp, ord.2.2, UInt64.le_iff_toNat_le]
+
+/-- No binder can change the incoming register assignment on a skipped arm.
+    The only permitted heap operations must leave the heap unchanged. -/
+def ChoiceArm (ρ : AnfVar → RcVal) (heap : RcHeap) (fuel j : Nat) (result : AnfAtom) :
+    AnfExp → Prop
+  | .dup v body => heap.dupVal (ρ v) = .ok heap ∧ ChoiceArm ρ heap fuel j result body
+  | .drop v body => heap.dropVal fuel (ρ v) = .ok heap ∧ ChoiceArm ρ heap fuel j result body
+  | .jmp k [a] => k = j ∧ a = result
+  | _ => False
+
+theorem choiceArm_sound (args : List AnfAtom) (ρ : AnfVar → RcVal)
+    (scalar : ∀ v, AnfAtom.var v ∈ args → ∃ w, ρ v = .scalar w)
+    (heap : RcHeap) (fuel j : Nat) (a : AnfAtom) (arm : AnfExp)
+    (picked : choiceArm? args j arm = some a) :
+    a ∈ args ∧ ChoiceArm ρ heap fuel j a arm := by
+  induction arm using choiceArm?.induct args j
+  all_goals simp [choiceArm?] at picked
+  all_goals simp_all [ChoiceArm]
+  case case1 | case3 =>
+    obtain ⟨w,hw⟩ := scalar _ picked.1
+    rw [hw]
+    cases fuel <;> rfl
+  case case6 =>
+    obtain ⟨⟨_,mem⟩,rfl⟩ := picked
+    contradiction
+
 theorem tagged_add (x y : UInt64) :
     tagScalar x - 1 + tagScalar y = tagScalar (x + y) := by
   apply UInt64.toNat_inj.mp

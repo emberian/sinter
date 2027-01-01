@@ -52,12 +52,14 @@ private def big (count padding : Nat) : AnfModule :=
     Specialize.rcMeasure t.out 17 == some (17,0)
 
 -- At the real insertion point the previous virtualizer has already
--- run. All thirteen reads survive it. The table is larger than the path
--- pass's budget, and one simultaneous expansion exceeds the size limit.
+-- run. All thirteen reads survive it. The path pass sees one caller
+-- island, but simultaneous expansion would exceed the inliner limit.
 #guard Id.run do
   let input := ObservationVirtual.run (big 13 4971)
   let t := plan input
-  return input.funcs.length == 4978 && (ObservationNarrow.sites input).isEmpty &&
+  let q := ObservationNarrow.inspect input
+  return input.funcs.length == 4978 && q.solved == 1 && q.readers == 0 &&
+    q.selected.map (·.site) == [(0,131,[1])] &&
     (Inline.edges input.funcs[0]!.body).count 1 == 13 &&
     Inline.size input.funcs[0]!.body == 131 && t.accepted == [0] && t.removed == 13 &&
     !(Inline.edges t.out.funcs[0]!.body).contains 1 &&

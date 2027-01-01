@@ -444,6 +444,31 @@ private def result (m : SinterModule) (xs : List UInt64) : Option UInt64 := do
   let .returned x _ _ ← evalModule 160 m xs #[] | none
   return x
 
+-- Only the generated function is linked for execution. Both
+-- orders of immediate inputs must bypass the runtime call.
+private def choiceResult (capture : Bool) (x y : UInt64) : Option (Bool × UInt64) := do
+  let k := if capture then AnfExp.drop 3 (.ret (.var 2)) else .ret (.var 3)
+  let arms := AnfExp.ifScalar (.var 2) (.drop 1 (.jmp 4 [.var 0])) (.drop 0 (.jmp 4 [.var 1]))
+  let f := lowerAnfDecl (Array.replicate NumLayout.count default) {
+    name := "choice", signature := .scalars [0,1] true, params := [(0,.owned),(1,.owned)]
+    body := .dup 1 (.dup 0 (.letVal 2 (.runtimeCall (.numeric .le) [.var 0,.var 1])
+      (.jp 4 [3] k arms))) }
+  let ops ← f.decodeAllSlots
+  let selected := (ops.zip (ops.drop 1)).any fun
+    | (.cmp .ule false c a b, .select .i64 _ cond t e) => c == cond && a == t && b == e
+    | _ => false
+  guard (ops.any fun | .call _ _ _ idx .. => idx == NumLayout.index .le | _ => false)
+  let out ← result {funcs := #[f],entryFunc := 0} [tagScalar x,tagScalar y]
+  return (selected,out)
+
+set_option maxRecDepth 32768 in
+set_option maxHeartbeats 3000000 in
+/-- #tooth. Keeping the Boolean alive in the continuation must prevent fusion. -/
+theorem choice_slots :
+    choiceResult false 3 42 = some (true,tagScalar 3) ∧
+    choiceResult false 42 3 = some (true,tagScalar 3) ∧
+    choiceResult true 42 3 = some (false,tagScalar 0) := by decide +kernel
+
 private def countdown : AnfModule :=
   ⟨[{ name := "countdown", params := [(0,.owned),(1,.borrowed)]
       body := .ifScalar (.var 0)

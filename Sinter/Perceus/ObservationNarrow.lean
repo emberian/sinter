@@ -223,60 +223,150 @@ private def returnsBox : Nat → AnfExp → Bool
       arms.any (fun (.mk _ _ _ b) => returnsBox k b) || other.any (returnsBox k)
     | _ => false
 
-/-- Bound operand occurrences too. A single constructor, call, or
-    dispatch table can be much larger than its contribution to Inline.size. -/
-private def operands : AnfRhs → Nat
+/-- Global limits apply to actual demand work. Local limits are
+    independent of the number and size of unrelated declarations. -/
+structure Limits where
+  maxRoots : Nat := 128
+  maxUnits : Nat := 131072
+  islandUnits : Nat := 4096
+  targets : Nat := 64
+  readers : Nat := 8
+  deriving Repr, Inhabited
+
+/-- Count nodes, formal parameters, pattern fields and actual operands.
+    Stop inside an oversized spine, arm list or constructor. PAP tables
+    and dispatch carry additional references not covered by Relocate.edit.
+    Treat such a reader as opaque and decline such a root. -/
+private def spend {α : Type} : Nat → List α → Option Nat
+  | n, [] => some n
+  | 0, _::_ => none
+  | n+1, _::xs => spend n xs
+
+private def operands (n : Nat) : AnfRhs → Option Nat
   | .ctorBox _ xs | .directCall _ xs | .mkArray xs | .runtimeCall _ xs
-  | .mkPap _ _ xs | .returnFields _ xs | .applyN _ xs | .reuseCtor _ _ xs => 1 + xs.length
-  | .papData _ ts _ xs | .dispatch ts _ xs => 1 + ts.length + xs.length
-  | _ => 3
+  | .mkPap _ _ xs | .returnFields _ xs | .applyN _ xs => spend n xs
+  | .papData .. | .dispatch .. | .reuseCtor .. => none
+  | _ => if n < 3 then none else some (n-3)
 
 mutual
-private def volume : AnfExp → Nat
-  | .letVal _ r b _ => 1 + operands r + volume b
-  | .ifScalar _ a b => 2 + volume a + volume b
-  | .jp _ ps a b => 1 + ps.length + volume a + volume b
-  | .cases _ arms d => 2 + armVolume arms + (match d with | some b => volume b | none => 0)
-  | .jmp _ xs | .tailCall _ xs => 1 + xs.length
-  | .ret _ => 2
-  | _ => 262145  -- RC-elaborated input is outside this pass.
-private def armVolume : List AnfAlt → Nat
-  | [] => 0
-  | .mk _ _ ps b :: rest => 1 + ps.length + volume b + armVolume rest
+private def spendBody (n : Nat) (e : AnfExp) : Option Nat := do
+  let n+1 := n | none
+  match e with
+  | .letVal _ r b _ => spendBody (← operands n r) b
+  | .ifScalar _ a b => spendBody (← spendBody n a) b
+  | .jp _ ps a b => spendBody (← spendBody (← spend n ps) a) b
+  | .cases _ arms d =>
+    let left ← spendArms n arms
+    match d with | some b => spendBody left b | none => some left
+  | .jmp _ xs | .tailCall _ xs => spend n xs
+  | .ret _ => some n
+  | _ => none
+private def spendArms (n : Nat) : List AnfAlt → Option Nat
+  | [] => some n
+  | .mk _ _ ps b :: rest => do spendArms (← spendBody (← spend n ps) b) rest
 end
 
+private def weight? (budget : Nat) (d : AnfFunDecl) : Option Nat := do
+  guard d.signature.returns.isNone
+  let n ← spend budget d.params
+  let n ← spend n d.signature.slots
+  let n ← spendBody n d.body
+  return budget - n
+
 private def producer (d : AnfFunDecl) : Bool :=
-  d.signature.returns.isNone && d.params.length ≤ 32 && returnsBox 40 d.body &&
+  d.signature.returns.isNone && (spend 32 d.params).isSome &&
+  (spendBody 2048 d.body).isSome && returnsBox 40 d.body &&
   Inline.size d.body + d.params.length ≤ 40 + Inline.moves d.body
 
-/-- A PAP or tail edge alone cannot trigger this pass. Stop on the first
-    direct result without allocating call lists for every declaration. -/
-private def callsBox (boxed : Array Bool) : Nat → AnfExp → Bool
-  | 0, _ => false
-  | k+1, e =>
-    let go := callsBox boxed k
+/-- Search a bounded prefix of the row, sharing the node allowance
+    across siblings. Stop at the first promising call (none). A PAP or
+    a forwarded result alone cannot benefit a local reader. -/
+private def scan (ds : Array AnfFunDecl) (i : Nat) : Nat → Nat → AnfExp → Option Nat
+  | 0, _, _ | _, 0, _ => some 0
+  | k+1, n+1, e =>
+    let go := scan ds i k
     match e with
-    | .letVal _ (.directCall f _) b _ => boxed[f]?.getD false || go b
-    | .letVal _ _ b _ => go b
-    | .ifScalar _ a b | .jp _ _ a b => go a || go b
-    | .cases _ arms other => arms.any (fun (.mk _ _ _ b) => go b) || other.any go
-    | _ => false
+    | .letVal _ _ (.ret _) _ => some (n-1)
+    | .letVal _ (.directCall f _) b _ =>
+      if f != i && ds[f]?.any producer then none else go n b
+    | .letVal _ _ b _ => go n b
+    | .ifScalar _ a b | .jp _ _ a b => do go (← go n a) b
+    | .cases _ arms other => do
+      let mut left := n
+      for .mk _ _ _ b in arms do
+        if left == 0 then return 0
+        left ← go left b
+      match other with | none => some left | some b => go left b
+    | _ => some n
 
-/-- Reject large tables and tables without a direct result from a boxed
-    producer before constructing lexical scopes or propagating demand. -/
-private def prepare? (m : AnfModule) : Option (Array Bool) := do
-  guard (m.funcs.length ≤ 4096)
-  let ds := m.funcs.toArray
-  let boxed := ds.map producer
-  guard (boxed.contains true)
-  let mut cost := 0
-  let mut hit := false
-  for d in ds do
-    cost := cost + 1 + d.params.length + d.signature.slots.length + volume d.body
-    guard (cost ≤ 262144)
-    unless hit do hit := callsBox boxed 230 d.body
-  guard hit
-  return boxed
+/-- A boundary consumes every argument. ObservationGraph assigns an
+    'other' use to each array element, which seeds whole demand even
+    for an unused result. These rows are analysis-only, never emitted. -/
+private def boundary (arity : Nat) : AnfFunDecl :=
+  let ps := List.range arity
+  { name := "", params := ps.map (·,.owned)
+    body := .letVal arity (.mkArray (ps.map .var)) (.ret (.scalar 0)) }
+
+/-- Each call keeps its original position and kind. PAP edges are
+    relocated but never counted as calls by either graph or visitor. -/
+private def ordinals : Nat → AnfExp → List (Nat × Bool)
+  | 0,_ => []
+  | n+1,e =>
+    let go := ordinals n
+    match e with
+    | .letVal _ (.directCall f _) b _ => (f,true)::go b
+    | .letVal _ _ b _ => go b
+    | .tailCall f _ => [(f,false)]
+    | .jp _ _ a b | .ifScalar _ a b => go a ++ go b
+    | .cases _ arms d => arms.flatMap (fun (.mk _ _ _ b) => go b) ++ d.toList.flatMap go
+    | _ => []
+
+private structure Island where
+  original : Array Nat
+  body : AnfModule
+  readers : List Nat
+  calls : Array (Nat × Bool)
+  units : Nat
+
+/-- The root has local number zero. Import only direct small readers,
+    with all their dependencies at conservative boundaries. Declarations
+    outside this set never have their ANF copied into the path graph. -/
+private def island? (ds : Array AnfFunDecl) (i : Nat) (d : AnfFunDecl)
+    (limits : Limits) (budget : Nat) : Option Island := do
+  let mut units ← weight? budget d
+  guard (Inline.size d.body ≤ 230)
+  let calls := (ordinals 230 d.body).toArray
+  let refs := (i :: Inline.edges d.body).eraseDups
+  guard (refs.length ≤ limits.targets + 1)
+  let mut ids := refs.toArray
+  let mut readers := []
+  for j in refs.tail do
+    if readers.length >= limits.readers then break
+    unless calls.any (·.1 == j) do continue
+    let f ← ds[j]?
+    let some charge := weight? (min 512 (budget - units)) f | continue
+    if Inline.size f.body + f.params.length > 40 || producer f then continue
+    let deps := Inline.edges f.body
+    if deps.contains j then continue
+    let new := deps.eraseDups.filter (fun k => !ids.contains k)
+    if ids.size + new.length > limits.targets + 1 then continue
+    ids := ids ++ new.toArray
+    units := units + charge
+    readers := j :: readers
+  let remap := ids.idxOf
+  let mut rows := #[]
+  for j in ids do
+    let f ← ds[j]?
+    if i == j || readers.contains j then
+      rows := rows.push {f with body := Relocate.edit remap f.body}
+    else
+      -- One parameter and one use per argument, two expression nodes.
+      let n ← spend 255 f.params
+      let ar := 255 - n
+      units := units + 2 + 2*ar
+      guard (units ≤ budget)
+      rows := rows.push (boundary ar)
+  return ⟨ids,⟨rows.toList,0⟩,readers,calls,units⟩
 
 /-- A nested singleton often survives outer-field simplification. Try it
     before exposing unrelated clients in the same body. Keep nested tag
@@ -286,27 +376,6 @@ private def priority (d : ObservationPaths.Demand) : Nat :=
   else if d.single?.any (·.length > 1) then 3
   else if d.paths.any (·.length > 1) || d.tags.any (!·.isEmpty) then 2
   else 1
-
-/-- Record reader occurrences reached from the selected builders.
-    Repeated arguments in one call still charge only one expansion. -/
-private def readers (s : ObservationPaths.Solution) (boxed : Array Bool)
-    (ds : Array AnfFunDecl) (i : Nat) (ids : List Nat) : List (Nat × Nat) := Id.run do
-  let mut calls := #[]
-  for id in ids do
-    let some c := s.graph.calls[id]? | continue
-    let some x := c.result | continue
-    let some b := s.graph.bindings[x]? | continue
-    for u in b.uses do
-      let .call j _ := u.role | continue
-      let some site := s.graph.calls[j]? | continue
-      let g := site.callee
-      if g == i || boxed[g]?.getD true || calls.contains (j,g) then continue
-      calls := calls.push (j,g)
-  if calls.isEmpty then return []
-  let targets := ((calls.toList.map Prod.snd).eraseDups.filter fun j =>
-    ds[j]?.any fun d => d.signature.returns.isNone && Inline.size d.body + d.params.length ≤ 40 &&
-      !(Inline.edges d.body).contains j).take 2
-  return calls.toList.filter (fun (_,g) => targets.contains g)
 
 /-- The mask spans every direct or tail occurrence in one original row. -/
 structure Selection where
@@ -319,39 +388,127 @@ structure Selection where
 def Selection.mixed (a : Selection) : Bool :=
   a.mask.any fun (g,selected) => !selected && a.site.2.2.contains g
 
-def selections (m : AnfModule) : List Selection := Id.run do
-  let some boxed := prepare? m | return []
-  let some s := ObservationPaths.infer? m (List.range boxed.size) | return []
+/-- Discovery counters are separate from the checked emitter. Units
+    include the synthetic boundary rows. A refused island yields no
+    partial occurrence mask. -/
+structure Inspection where
+  scanned : Nat := 0
+  attempts : Nat := 0
+  solved : Nat := 0
+  units : Nat := 0
+  readers : Nat := 0
+  boundaries : Nat := 0
+  clipped : Nat := 0
+  invalid : Nat := 0
+  limited : Bool := false
+  selected : List Selection := []
+  deriving Repr, Inhabited
+
+/-- Number local graph calls back into the source row, checking the
+    entire ordered sequence before allowing any of its suggestions.
+    The emitter independently rebuilds Inline.Code on the global table. -/
+private def Island.probe (a : Island) (ds : Array AnfFunDecl) :
+    Option (Option (Nat × Selection)) := do
+  let s ← ObservationPaths.infer? a.body (List.range a.original.size)
+  let root ← a.original[0]?
+  let d ← ds[root]?
+  let mut ready := []
+  for h : k in [:a.calls.size] do
+    let c ← s.graph.calls[k]?
+    let target ← a.original[c.callee]?
+    guard (c.caller == 0 && a.calls[k] == (target,c.result.isSome))
+    if c.result.isNone || target == root || !ds[target]?.any producer then continue
+    let rank := priority (s.call k)
+    if rank > 0 then ready := (rank,target,k) :: ready
+  guard (!(s.graph.calls[a.calls.size]?.any (·.caller == 0)))
+  if ready.isEmpty || ready.length > 32 then return none
+  let best := ready.foldl (fun n (r,_) => max n r) 0
+  let choices := ready.filter (·.1 == best)
+  let ts := (choices.map (·.2.1)).eraseDups.take 4
+  let ids := ready.filterMap fun (_,j,k) => if ts.contains j then some k else none
+  let mut selected := ids
+  let mut extra := []
+  if best ≥ 2 then
+    -- Follow transparent local aliases and join arguments. A reader
+    -- can be in the step preceding its incoming jump in graph order.
+    -- Queue each binding once, including on lexical back edges.
+    let mut todo := #[]
+    let mut seen : Std.HashSet Nat := {}
+    for id in ids do
+      let c ← s.graph.calls[id]?
+      let x ← c.result
+      todo := todo.push x
+      seen := seen.insert x
+    for k in [:s.graph.bindings.size] do
+      let some x := todo[k]? | break
+      let b ← s.graph.bindings[x]?
+      for u in b.uses do
+        let dst ← match u.role with
+          | .alias y => pure y
+          | .jump j i => do
+            let edge ← s.graph.jumps[j]?
+            let label ← s.graph.joins[edge.target]?
+            label.params[i]?
+          | .call j _ => do
+            let client ← s.graph.calls[j]?
+            guard (client.caller == 0 && j < a.calls.size)
+            let g ← a.original[client.callee]?
+            if a.readers.contains g && (extra.contains g || extra.length < 2) then
+              if !extra.contains g then extra := g :: extra
+              selected := j::selected
+            continue
+          | _ => do continue
+        if !seen.contains dst then
+          todo := todo.push dst
+          seen := seen.insert dst
+  let mask := a.calls.toList.zipIdx.map fun ((g,_),k) => (g,selected.contains k)
+  return some (best,⟨(root,Inline.size d.body,ts ++ extra.reverse),d.name,mask⟩)
+
+/-- Search an optional caller frontier. A whole-table search does one
+    shallow prefilter pass. Only actual proposals need name collision
+    checks against the other declarations. -/
+def inspect (m : AnfModule) (limits : Limits := {}) (roots : Option (Array Nat) := none) :
+    Inspection := Id.run do
+  if limits.maxRoots == 0 || limits.maxUnits == 0 then return {limited := true}
   let ds := m.funcs.toArray
-  let mut wants := Array.replicate boxed.size ([] : List (Nat × Nat × Nat))
-  let mut calls := Array.replicate boxed.size ([] : List Nat)
-  for h : i in [:s.graph.calls.size] do
-    let c := s.graph.calls[i]
-    calls := calls.modify c.caller (i :: ·)
-    if c.callee == c.caller || !boxed[c.callee]?.getD false then continue
-    let rank := priority (s.call i)
-    if c.result.isSome && rank > 0 then
-      wants := wants.modify c.caller ((rank,c.callee,i) :: ·)
-  let mut buckets := Array.replicate 4 ([] : List Selection)
-  for d in m.funcs, i in [:boxed.size] do
-    if wants[i]!.isEmpty || d.signature.returns.isSome then continue
-    let size := Inline.size d.body
-    if size > 230 || wants[i]!.length > 32 then continue
-    let ready := wants[i]!
-    let best := ready.foldl (fun n (r,_) => max n r) 0
-    if best == 0 || buckets[best]!.length ≥ 24 then continue
-    -- ObservationVirtual.step selects simplification by declaration name.
-    -- A collision could silently include another client in the batch.
-    if (m.funcs.countP (·.name == d.name)) != 1 then continue
-    let choices := ready.filter (·.1 == best)
-    let ts := (choices.map (·.2.1)).eraseDups.take 4
-    let ids := ready.filterMap fun (_,j,k) => if ts.contains j then some k else none
-    let extra := if best ≥ 2 then readers s boxed ds i ids else []
-    let selected := ids ++ extra.map Prod.fst
-    let mask := calls[i]!.reverse.map fun k => (s.graph.calls[k]!.callee,selected.contains k)
-    let site := (i,size,ts ++ (extra.map Prod.snd).eraseDups)
-    buckets := buckets.modify best (⟨site,d.name,mask⟩ :: ·)
-  return (buckets[3]!.reverse ++ buckets[2]!.reverse ++ buckets[1]!.reverse).take 24
+  if m.entryFunc ≥ ds.size then return {invalid := 1}
+  let mut report : Inspection := {}
+  let mut ranked := Array.replicate 4 ([] : List Selection)
+  let mut names : Std.HashMap String Nat := {}
+  for k in [:roots.elim ds.size Array.size] do
+    if report.attempts ≥ limits.maxRoots || report.units ≥ limits.maxUnits then
+      report := {report with limited := true}
+      break
+    let i := roots.elim k (fun rs => rs[k]!)
+    report := {report with scanned := report.scanned + 1}
+    let some d := ds[i]? | do
+      report := {report with invalid := report.invalid + 1}
+      continue
+    if d.signature.returns.isSome || (scan ds i 230 230 d.body).isSome then continue
+    report := {report with attempts := report.attempts + 1}
+    let room := min limits.islandUnits (limits.maxUnits-report.units)
+    let some a := island? ds i d limits room | do
+      report := {report with clipped := report.clipped + 1}
+      continue
+    report := {report with
+      units := report.units + a.units,
+      readers := report.readers + a.readers.length,
+      boundaries := report.boundaries + (a.original.size - a.readers.length - 1)}
+    let some found := a.probe ds | do
+      report := {report with invalid := report.invalid + 1}
+      continue
+    report := {report with solved := report.solved + 1}
+    let some (rank,p) := found | continue
+    if names.contains p.name then continue
+    names := names.insert p.name 0
+    ranked := ranked.modify rank (p :: ·)
+  if names.isEmpty then return report
+  for d in ds do
+    if let some n := names[d.name]? then names := names.insert d.name (n+1)
+  let ordered := ranked[3]!.reverse ++ ranked[2]!.reverse ++ ranked[1]!.reverse
+  return {report with selected := (ordered.filter fun p => names[p.name]? == some 1).take 24}
+
+def selections (m : AnfModule) : List Selection := (inspect m).selected
 
 def sites (m : AnfModule) : List Site := (selections m).map Selection.site
 
@@ -481,10 +638,11 @@ private def trial (m : AnfModule) (proposed : List Site) (active : List Selectio
           ((b.sound xs v).trans (ObservationVirtual.close_sound _ xs v))⟩
     else trial m proposed (active.filter passes) k
 
-def plan (m : AnfModule) : Plan m :=
-  let todo := selections m
+def planWith (m : AnfModule) (limits : Limits) (roots : Option (Array Nat) := none) : Plan m :=
+  let todo := (inspect m limits roots).selected
   trial m (todo.map Selection.site) todo 2
 
+def plan (m : AnfModule) : Plan m := planWith m {}
 def run (m : AnfModule) := (plan m).out
 
 theorem sound (m : AnfModule) (xs : List PureVal) (v : PureVal) :

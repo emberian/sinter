@@ -1816,15 +1816,28 @@ def simplifyDecl (ds : Table) (l : Limits) (d : AnfFunDecl) : AnfFunDecl :=
 def simplify (m : AnfModule) (l : Limits := {}) : AnfModule :=
   {m with funcs := m.funcs.map (simplifyDecl m.funcs l)}
 
-theorem simplifyCorrect (ds : Table) (l : Limits) :
-    Inline.Correct ds (ds.map (simplifyDecl ds l)) := by
+/-- Revisit only affected callers after a sparse transformation. The mask
+selects function ordinals. Skipped declarations keep their original bodies. -/
+def simplifyAt (ds : Table) (l : Limits) (selected : Nat → Bool) : Table :=
+  ds.mapIdx fun f d => if selected f then simplifyDecl ds l d else d
+
+theorem simplifyAtCorrect (ds : Table) (l : Limits) (selected : Nat → Bool) :
+    Inline.Correct ds (simplifyAt ds l selected) := by
   intro n h b f vs
   unfold C evalPureModule
-  rw [List.getElem?_map]
+  have atf : (simplifyAt ds l selected)[f]? =
+      ds[f]?.map (fun d => if selected f then simplifyDecl ds l d else d) :=
+    List.getElem?_mapIdx
+  rw [atf]
   cases ds[f]? with
   | none => exact Rel.const _ _
   | some d =>
-    simp only [Option.map_some,simplifyDecl]
+    by_cases hs : selected f = true
+    case neg =>
+      by_cases hl : d.params.length = vs.length
+      · simp [hs,hl]; exact b _ _ _
+      · simp [hs,hl]; exact Rel.const _ _
+    simp only [Option.map_some,hs,ite_true,simplifyDecl]
     cases worker ds true l d (plain 0 d.params.length) with
     | none =>
       by_cases hl : d.params.length = vs.length
@@ -1835,7 +1848,7 @@ theorem simplifyCorrect (ds : Table) (l : Limits) :
       · have ar : (a.out Key.fn).params.length = d.params.length := a.arity _
         by_cases hl : d.params.length = vs.length
         · simp only [hk,ite_true,ar,hl,beq_self_eq_true]
-          have run := a.ok (src := ds) (idx := Key.fn) (os := ds.map (simplifyDecl ds l)) (i := n)
+          have run := a.ok (src := ds) (idx := Key.fn) (os := simplifyAt ds l selected) (i := n)
             ⟨fun _ => h,fun _ _ h => h,by rw [List.isEmpty_iff.mp hk]; simp⟩ vs hl
           have he : (plain 0 d.params.length).actual vs = vs := by
             change (inputs d.params.length).map _ = _
@@ -1846,6 +1859,15 @@ theorem simplifyCorrect (ds : Table) (l : Limits) :
       · by_cases hl : d.params.length = vs.length
         · simp [hk,hl]; exact b _ _ _
         · simp [hk,hl]; exact Rel.const _ _
+
+theorem simplifyCorrect (ds : Table) (l : Limits) :
+    Inline.Correct ds (ds.map (simplifyDecl ds l)) := by
+  have all : simplifyAt ds l (fun _ => true) = ds.map (simplifyDecl ds l) := by
+    apply List.ext_getElem?
+    intro i
+    simp [simplifyAt]
+  rw [← all]
+  exact simplifyAtCorrect ds l _
 
 theorem simplify_sound (m : AnfModule) (l : Limits) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔

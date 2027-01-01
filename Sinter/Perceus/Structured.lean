@@ -489,20 +489,42 @@ private def liftedPlan (ds : Table) (roots : List Nat) : List (Nat × Inline.Pla
     if direct.isEmpty then return none
     return some (i,{cost := fun _ f => if direct.contains f then 64 else 0, hot := false})
 
-/-- Use the inliner's checked renaming and return join. A straight
-spine can substitute the result directly. The ordinary depth, aggregate
-growth and absolute body limits apply even to single-use workers. -/
+/-- Inlining a lifted function with branching exits inserts a fresh return
+join. A caller scrutinizing that result would now box values just to take
+them apart. Run the same case fusion as producer exposure on exactly the
+callers in the plan, before flat-array selection and CPR. -/
+private def closeLifted (m : AnfModule) (plan : List (Nat × Inline.Plan)) : AnfModule :=
+  match plan with
+  | [] => m
+  | _ :: _ =>
+    let selected := VarBits.ofList (plan.map Prod.fst)
+    let ds := Inline.sweep m.funcs plan
+    {m with funcs := Specialize.simplifyAt ds limits selected.contains}
+
+private theorem closeLifted_calls (m : AnfModule) (plan : List (Nat × Inline.Plan))
+    (f : Nat) (args : List PureVal) (v : PureVal) :
+    (∃ i, C m.funcs f args i = some v) ↔
+    (∃ i, C (closeLifted m plan).funcs f args i = some v) := by
+  cases plan with
+  | nil => rfl
+  | cons p ps =>
+    refine (Inline.sweep_sound (p::ps) m.funcs f args v).trans ?_
+    let selected := VarBits.ofList ((p::ps).map Prod.fst)
+    have ok := Specialize.simplifyAtCorrect (Inline.sweep m.funcs (p::ps)) limits selected.contains
+    exact Inline.equivalent (fun n => (Inline.simulation ok n).2.1 f args) v
+
+/-- Retain the inliner's checked renaming, return join, ordinary depth,
+aggregate growth and absolute body limits even for single-use workers. -/
 def contifyLifted (m : AnfModule) (exports : List Nat) : AnfModule :=
   let plan := liftedPlan m.funcs (m.entryFunc :: exports)
-  FlatArrayRep.transform {m with funcs := Inline.sweep m.funcs plan} exports
+  FlatArrayRep.transform (closeLifted m plan) exports
 
 theorem contifyLifted_sound (m : AnfModule) (exports : List Nat) (f : Nat)
     (args : List PureVal) (v : PureVal) :
     (∃ i, C m.funcs f args i = some v) ↔
     (∃ i, C (contifyLifted m exports).funcs f args i = some v) :=
-  (Inline.sweep_sound (liftedPlan m.funcs (m.entryFunc :: exports)) m.funcs f args v).trans
-    (FlatArrayRep.sound {m with
-      funcs := Inline.sweep m.funcs (liftedPlan m.funcs (m.entryFunc :: exports))} exports f args v)
+  (closeLifted_calls m (liftedPlan m.funcs (m.entryFunc :: exports)) f args v).trans
+    (FlatArrayRep.sound (closeLifted m (liftedPlan m.funcs (m.entryFunc :: exports))) exports f args v)
 
 /-- The two passes used together before ownership preserve every callable
 ordinal, including exports other than the designated entry. The caller
