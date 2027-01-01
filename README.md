@@ -229,6 +229,15 @@ For the reverse direction, `compile-olean --lean-abi-so` exports a supported fun
 - **Traced leaves (IP89).** A nonescaping constructor whose fields are known immediates can use a private traced segment without per-object retain and release. A focused two-leaf test dropped from 35.52 to 9.01 ms per million calls. The isolated corpus and Zoo tests had no managed calls to the refill helper. Their code-size savings came from sharing release code.
 - **Shared graphs and cycle GC (IP90).** At 64 owners, eligible immutable graphs can become traced. Reference writes and drains can trigger trial deletion of counted cycles. On the [`IO.Ref` regression](tests/IncineratorCycles.lean), peak RSS stayed at **2,120 KiB** from 100,000 to 500,000 discarded cycles. Stock rose from 10,692 to 32,736 KiB. Automatic trials require an idle domain-zero heap with at most one participant. Insufficient scratch space can defer collection. Concurrent collection needs the scheduler’s root set and synchronization. IP90 also exposed a separate bug in recursive `ST` callbacks. Closure lowering now restores the tag on a loop index held in a raw register. The [callback regression](tests/run_st_callbacks.sh) checks 500,000 cycles on a 256 KiB heap and exercises full-width `UInt64` captures.
 
+## Measure complete workloads
+
+The [wide suite](tests/wide/README.md) compares stock Lean, ordinary Sinter
+and automatic observation optimization on 62 programs. Its runner checks
+outputs, preserves failed cases in the ledger and can profile the largest
+CPU deficits. The compiler pack exercises Sinter's own analyses and
+lowering passes on generated IR. The community pack uses different
+clients of the libraries in `community_zoo.py`.
+
 ## Compiler commands
 
 On Linux x86-64, build the compiler and put the local binaries on your path.
