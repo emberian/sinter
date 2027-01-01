@@ -224,14 +224,61 @@ private def runAction (env : CompileEnv) (carrier : KName) (b next seed : KExpr)
   return .letE .anonymous (.app (.const carrier []) b) next
     (.app (.proj carrier 0 (.bvar 0)) (liftBVar 0 1 seed))
 
-def fuse? (env : CompileEnv) (allowed : KName → Bool) (e : KExpr) : Option KExpr := do
+private abbrev View := KName → KName → List KLevel → KExpr → Option (KName × KExpr)
+private def methodName := KName.mkStr2 "Bind" "bind"
+private def monomorphic : List KLevel := [.zero,.zero]
+
+/-- Closed instances carry the same state law at every use in this
+    compilation. Cache both success and failure. The deferred check
+    remains tied to the immutable environment and the active overrides. -/
+private structure Cached (env : CompileEnv) (allowed : KName → Bool) where
+  carrier : KName
+  dict : KExpr
+  law : Thunk (Option (KName × KExpr))
+  correct : law.get = view? env allowed methodName carrier monomorphic dict
+
+private def closed? (env : CompileEnv) (allowed : KName → Bool) (d : KDecl) :
+    Option (Cached env allowed) := do
+  let .defn inst [] (.app (.const c _) (.const m [])) _ none := d | none
+  guard (c == .mkSimple "Monad")
+  let dict := KExpr.mkApps (.const (.mkStr2 "Monad" "toBind") monomorphic)
+    [.const m [],.const inst []]
+  return ⟨m,dict,Thunk.mk fun _ => view? env allowed methodName m monomorphic dict,rfl⟩
+
+private def lookup (env : CompileEnv) (allowed : KName → Bool)
+    (cls carrier : KName) (levels : List KLevel) (dict : KExpr) :
+    List (Cached env allowed) → {r // r = view? env allowed cls carrier levels dict}
+  | [] => ⟨_,rfl⟩
+  | row :: rest =>
+    if h : cls = methodName ∧ carrier = row.carrier ∧ levels = monomorphic ∧ dict = row.dict then
+      ⟨row.law.get, by rw [h.1,h.2.1,h.2.2.1,h.2.2.2]; exact row.correct⟩
+    else lookup env allowed cls carrier levels dict rest
+
+/-- Keep the thunk in the compilation-specific environment. A curried
+    function returning a closure can be eta-expanded by code generation
+    and rebuild the entire instance table on every bind. -/
+structure Table (env : CompileEnv) (allowed : KName → Bool) where
+  private rows : Thunk (List (Cached env allowed))
+
+@[noinline] def table (env : CompileEnv) (allowed : KName → Bool) (decls : List KDecl) : Table env allowed :=
+  ⟨Thunk.mk fun _ => (decls.filterMap (closed? env allowed)).take 32⟩
+
+private def indexedView (env : CompileEnv) (allowed : KName → Bool) (cache : Table env allowed) : View :=
+  fun c m ls d => (lookup env allowed c m ls d cache.rows.get).val
+
+private theorem indexedView_eq (env : CompileEnv) (allowed : KName → Bool) (cache : Table env allowed) :
+    indexedView env allowed cache = view? env allowed := by
+  funext c m ls d
+  exact (lookup env allowed c m ls d _).property
+
+private def fuseBy (env : CompileEnv) (read : View) (e : KExpr) : Option KExpr := do
   let .app (.app (.app (.app (.app (.app (.const cls levels) (.const carrier [])) dict) a) b) action) (.lam n _ next) := e | none
   guard (cls == .mkStr2 "Bind" "bind")
   let supported := fun (ty : KExpr) => match storageRep env ty with
     | .word64 | .f64 | .f32 | .erased => false
     | _ => true
   guard (supported a && supported b)
-  let (ctor,state) ← view? env allowed cls carrier levels dict
+  let (ctor,state) ← read cls carrier levels dict
   -- Evaluate the input action outside the new function. A repeated
   -- run shares the original action, and each state pair is read once.
   let pairTy := KExpr.mkApps (.const prodTy [.zero,.zero]) [liftBVar 0 2 a,state]
@@ -245,11 +292,20 @@ def fuse? (env : CompileEnv) (allowed : KName → Bool) (e : KExpr) : Option KEx
   return .letE .anonymous (.app (.const carrier []) a) action
     (KExpr.mkApps (.const ctor []) [liftBVar 0 1 b,run])
 
+def fuse? (env : CompileEnv) (allowed : KName → Bool) := fuseBy env (view? env allowed)
+
+def indexed (env : CompileEnv) (allowed : KName → Bool) (cache : Table env allowed) :=
+  fuseBy env (indexedView env allowed cache)
+
+theorem indexed_eq (env : CompileEnv) (allowed : KName → Bool) (cache : Table env allowed) :
+    indexed env allowed cache = fuse? env allowed := by
+  rw [indexed,indexedView_eq]; rfl
+
 end StateBind
 
 /-- The canonical Nat literal dictionary is a single-field wrapper around
     the literal. Custom `OfNat` instances must keep their own behavior. -/
-private def literals (env : CompileEnv) (allowed : KName → Bool) : KExpr → KExpr
+private def literals (fuse : KExpr → Option KExpr) : KExpr → KExpr
   | .app f a =>
     match f, a with
     | .app (.app (.const ofNat _) (.const ty _)) (.lit (.natVal n)),
@@ -258,11 +314,11 @@ private def literals (env : CompileEnv) (allowed : KName → Bool) : KExpr → K
           inst == .mkSimple "instOfNatNat" && n == m then .lit (.natVal n)
       else .app f a
     | _, _ =>
-      let e := KExpr.app (literals env allowed f) (literals env allowed a)
-      (StateBind.fuse? env allowed e).getD e
-  | .lam n t b => .lam n t (literals env allowed b)
-  | .letE n t v b => .letE n t (literals env allowed v) (literals env allowed b)
-  | .proj n i e => .proj n i (literals env allowed e)
+      let e := KExpr.app (literals fuse f) (literals fuse a)
+      (fuse e).getD e
+  | .lam n t b => .lam n t (literals fuse b)
+  | .letE n t v b => .letE n t (literals fuse v) (literals fuse b)
+  | .proj n i e => .proj n i (literals fuse e)
   | e => e
 
 /-- A sparse list matcher is a recursor with an unused induction
@@ -282,9 +338,18 @@ theorem tooth_list_ih :
     (listCases? [t,t,t,mk 2,t]).isSome = true ∧ listCases? [t,t,t,mk 1,t] = none :=
   ⟨rfl,rfl⟩
 
-def prepareWith (env : CompileEnv) (allowed : KName → Bool) : KExpr → KExpr
-  | .lam n t b => .lam n t (prepareWith env allowed b)
-  | e => literals env allowed ((specialize? env e).getD e)
+private def prepareBy (env : CompileEnv) (fuse : KExpr → Option KExpr) : KExpr → KExpr
+  | .lam n t b => .lam n t (prepareBy env fuse b)
+  | e => literals fuse ((specialize? env e).getD e)
+
+def prepareWith (env : CompileEnv) (allowed : KName → Bool) := prepareBy env (StateBind.fuse? env allowed)
+
+def prepareIndexed (env : CompileEnv) (allowed : KName → Bool) (cache : StateBind.Table env allowed) :=
+  prepareBy env (StateBind.indexed env allowed cache)
+
+theorem prepareIndexed_eq (env : CompileEnv) (allowed : KName → Bool) (cache : StateBind.Table env allowed) :
+    prepareIndexed env allowed cache = prepareWith env allowed := by
+  rw [prepareIndexed,StateBind.indexed_eq]; rfl
 
 def prepareBody (env : CompileEnv) := prepareWith env (fun _ => false)
 
@@ -337,9 +402,9 @@ theorem tooth_literal_dictionary :
       KExpr.mkApps (.const (.mkStr2 "OfNat" "ofNat") [])
         [.const (.mkSimple "Nat") [], .lit (.natVal 3),
          .app (.const (.mkSimple inst) []) (.lit (.natVal n))]
-    literals {} (fun _ => false) (mk "instOfNatNat" 3) = .lit (.natVal 3) ∧
-    literals {} (fun _ => false) (mk "custom" 3) = mk "custom" 3 ∧
-    literals {} (fun _ => false) (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
+    literals (fun _ => none) (mk "instOfNatNat" 3) = .lit (.natVal 3) ∧
+    literals (fun _ => none) (mk "custom" 3) = mk "custom" 3 ∧
+    literals (fun _ => none) (mk "instOfNatNat" 4) = mk "instOfNatNat" 4 := by
   decide +kernel
 
 end Sinter.Frontend.OleanLower

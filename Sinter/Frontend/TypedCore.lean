@@ -144,6 +144,60 @@ private def substPrefix (args : Array KExpr) (depth : Nat) : KExpr → KExpr
   | .proj s i e => .proj s i (substPrefix args depth e)
   | e => e
 
+private theorem lift_zero (e : KExpr) (k : Nat) : liftBVar k 0 e = e := by
+  induction e generalizing k with
+  | bvar i => simp [liftBVar]
+  | _ => simp_all only [liftBVar]
+
+/-- Moving a term past the whole prefix and removing that prefix again
+    leaves exactly the lift past the surrounding d binders. -/
+private theorem prefix_lift (xs : Array KExpr) (e : KExpr) (d k : Nat) :
+    substPrefix xs (d+k) (liftBVar k (d+xs.size) e) = liftBVar k d e := by
+  induction e generalizing k with
+  | bvar i =>
+    by_cases hi : i ≥ k
+    · have other : xs[i+(d+xs.size)-(d+k)]? = none := getElem?_neg _ _ (by omega)
+      simp only [liftBVar,ite_eq_left hi,substPrefix,ite_eq_right (show ¬ i+(d+xs.size)<d+k by omega),other]
+      congr 1; omega
+    · simp [liftBVar,hi,substPrefix,show i < d+k by omega]
+  | _ => simp_all only [liftBVar,substPrefix,Nat.add_assoc]
+
+/-- Appending the outermost argument agrees with instantiating it
+    first, even when the argument itself contains open indices. -/
+private theorem prefix_push (xs : Array KExpr) (a e : KExpr) (d : Nat) :
+    substPrefix (xs.push a) d e = substPrefix xs d (substBVar0 (d+xs.size) a e) := by
+  induction e generalizing d with
+  | bvar i =>
+    by_cases hi : i < d
+    · simp [substPrefix,substBVar0,hi, show i ≠ d + xs.size by omega,
+        show ¬ i > d + xs.size by omega]
+    by_cases mid : i-d < xs.size
+    · simp [substPrefix,substBVar0,hi,mid,Array.getElem?_push,Nat.ne_of_lt mid,
+        show i ≠ d+xs.size by omega, show ¬ i > d+xs.size by omega]
+    by_cases heq : i = d+xs.size
+    · subst i
+      have h : (xs.push a)[d+xs.size-d]? = some a := by simp
+      have p := prefix_lift xs a d 0
+      rw [Nat.add_zero] at p
+      simp only [substPrefix,ite_eq_right hi,h,substBVar0,beq_iff_eq,ite_eq_left rfl]
+      have q (j : Nat) : (if j = 0 then a else liftBVar 0 j a) = liftBVar 0 j a := by
+        split
+        · subst j; rw [lift_zero]
+        · rfl
+      rw [q,q,ite_eq_left True.intro,p]
+    · have h₁ : (xs.push a)[i-d]? = none := getElem?_neg _ _ (by simp; omega)
+      have h₂ : xs[i-1-d]? = none := getElem?_neg _ _ (by omega)
+      simp only [substPrefix,ite_eq_right hi,h₁,substBVar0,beq_iff_eq,ite_eq_right heq,ite_eq_left (show i>d+xs.size by omega),
+        ite_eq_right (show ¬ i-1<d by omega),h₂,Array.size_push]
+      congr 1; omega
+  | _ => simp_all only [substPrefix,substBVar0, Nat.add_right_comm _ xs.size 1]
+
+private theorem prefix_empty (e : KExpr) (k : Nat) :
+    substPrefix #[] k e = e := by
+  induction e generalizing k with
+  | bvar i => simp [substPrefix]
+  | _ => simp_all only [substPrefix]
+
 private def applyPrefix (xs : List KExpr) (body : KExpr) : KExpr :=
   match xs with
   | [] => body
@@ -493,6 +547,84 @@ def fieldSlots (env : CompileEnv) (cv : KCtorVal) (params : List KExpr) : List S
   let skipped := cv.numParams - params.length
   ((fieldTypes cv).zip ((binderTypes ty).drop skipped)).map fun (d,t) => slot env d t
 
+private theorem binder_subst {ty field : KExpr} {i : Nat}
+    (h : (binderTypes ty)[i]? = some field) (k : Nat) (x : KExpr) :
+    (binderTypes (substBVar0 k x ty))[i]? = some (substBVar0 (k+i) x field) := by
+  induction i generalizing ty k with
+  | zero =>
+    cases ty <;> simp [binderTypes] at h
+    subst field; rfl
+  | succ i ih =>
+    cases ty <;> simp [binderTypes] at h
+    simpa [substBVar0,binderTypes, Nat.add_right_comm k 1 i, Nat.add_assoc] using ih h (k+1)
+
+/-- Jump directly to the requested domain. The outermost argument
+    instantiates its highest de Bruijn index. Earlier fields and
+    parameters retain their positions even underneath new binders. -/
+private theorem project_domain (env : CompileEnv) (args : List KExpr) (ty field : KExpr)
+    (h : (binderTypes ty)[args.length]? = some field) :
+    ∃ name rest, resultType env ty args = .forallE name (substPrefix args.reverse.toArray 0 field) rest := by
+  induction args generalizing ty field with
+  | nil =>
+    cases ty <;> simp [binderTypes] at h
+    subst field
+    rw [List.reverse_nil, show ([] : List KExpr).toArray = #[] by rfl, prefix_empty]
+    exact ⟨_, _, rfl⟩
+  | cons a args ih =>
+    cases ty <;> simp [binderTypes] at h
+    obtain ⟨n,b,eq⟩ := ih _ _ (binder_subst h 0 a)
+    refine ⟨n,b,?_⟩
+    rw [List.reverse_cons, ← List.push_toArray,prefix_push,List.size_toArray,List.length_reverse]
+    exact eq
+
+private def domainAt? : KExpr → Nat → Option KExpr
+  | .forallE _ d _, 0 => some d
+  | .forallE _ _ t, i+1 => domainAt? t i
+  | _, _ => none
+
+private theorem domainAt?_eq (ty : KExpr) (i : Nat) :
+    domainAt? ty i = (binderTypes ty)[i]? := by
+  induction i generalizing ty with
+  | zero => cases ty <;> rfl
+  | succ i ih => cases ty <;> simp [domainAt?, binderTypes, ih]
+
+/-- Compute just the field being projected. Its storage comes from the
+    raw constructor domain, while the use site needs the instantiated
+    domain. For partial telescopes retain the original reduction. -/
+def projectField? (env : CompileEnv) (ty : KExpr) (i : Nat) (args : List KExpr) : Option Slot := do
+  let d ← domainAt? ty i
+  if args.length == i then
+    return slot env d (substPrefix args.reverse.toArray 0 d)
+  let .forallE _ actual _ := resultType env ty args | none
+  return slot env d actual
+
+theorem projectField?_eq (env : CompileEnv) (ty : KExpr) (i : Nat) (args : List KExpr) :
+    projectField? env ty i args = (do
+      let d ← (binderTypes ty)[i]?
+      let .forallE _ actual _ := resultType env ty args | none
+      return slot env d actual) := by
+  unfold projectField?
+  rw [domainAt?_eq]
+  cases h : (binderTypes ty)[i]? with
+  | none => rfl
+  | some d =>
+    by_cases eq : args.length = i
+    · subst i
+      obtain ⟨n,b,hb⟩ := project_domain env args ty d h
+      simp [hb]
+    · simp [eq]
+
+theorem projectField?_constructor (env : CompileEnv) (cv : KCtorVal) (i : Nat)
+    (ok : i < cv.numFields) (args : List KExpr) :
+    projectField? env cv.type (cv.numParams+i) args = (do
+      let .forallE _ actual _ := resultType env cv.type args | none
+      return slot env (← (fieldTypes cv)[i]?) actual) := by
+  rw [projectField?_eq]
+  have h : (fieldTypes cv)[i]? = (binderTypes cv.type)[cv.numParams+i]? := by
+    simp [fieldTypes,List.getElem?_take,ok]
+  rw [h]
+  cases (binderTypes cv.type)[cv.numParams+i]? <;> cases resultType env cv.type args <;> rfl
+
 /-- Project the type telescope too. Later fields may depend on earlier
 ones, so substitute projections for those binders before inspecting it. -/
 def projectionSlot? (env : CompileEnv) (owner : KName) (i : Nat) (obj objTy : KExpr) :
@@ -506,8 +638,7 @@ def projectionSlot? (env : CompileEnv) (owner : KName) (i : Nat) (obj objTy : KE
       return scanned env (← params[i]?)
   guard (i < cv.numFields)
   let args := params.take cv.numParams ++ (List.range i).map (KExpr.proj owner · obj)
-  let .forallE _ t _ := resultType env cv.type args | none
-  return slot env (← (fieldTypes cv)[i]?) t
+  projectField? env cv.type (cv.numParams + i) args
 
 private def constType? (env : CompileEnv) (n : KName) (us : List KLevel) : Option KExpr := do
   let info := env.symbol n

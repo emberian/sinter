@@ -308,7 +308,9 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
       (redirects.find? n).isNone && (opIndex.implementedBy n).isNone &&
       !opIndex.hasBody n && !opIndex.hasBody (.str n "_unsafe_rec") &&
       !(ops.foreignSlots.any fun p => p.1 == n)
-    let prepare := fun ty v => exposeState kernel 64 ty (OleanLower.prepareWith kernel allowed v)
+    let cache := OleanLower.StateBind.table kernel allowed env.decls
+    let normalize := OleanLower.prepareIndexed kernel allowed cache
+    let prepare := fun ty v => exposeState kernel 64 ty (normalize v)
     view := {index with prepareBody := prepare, reduceApp? := Dictionary.reduce? kernel}
     unless ops.directives.isEmpty do
       let c ← certifiedRules env ops.directives
