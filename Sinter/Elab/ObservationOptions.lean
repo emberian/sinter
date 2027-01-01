@@ -44,6 +44,7 @@ structure Config where
   allowFfi : Bool := false
   libs : Array String := #[]
   requireChange : Bool := false
+  compareNative : Bool := false
   compiler : Option String := none
 
 private def decl (s : String) : Except String Name := do
@@ -93,6 +94,7 @@ def parse (args : List String) : Except String Config := do
     | "--allow-partial" => c := {c with allowPartial := true}
     | "--allow-ffi" => c := {c with allowFfi := true}
     | "--brief" => c := {c with brief := true}
+    | "--compare-native" => c := {c with compareNative := true}
     | "--plan-only" => c := {c with planOnly := true}
     | _ =>
       if a.startsWith "-" then
@@ -109,6 +111,7 @@ def parse (args : List String) : Except String Config := do
       c.alternatives > 8 || c.limit.blockWidth == 1 || c.limit.blockWidth > 64 then
     throw "expected positive jobs, 0–4096 attempts and wakeups, 0–8 alternatives and block width 0 or 2–64"
   if !c.allowFfi && !c.libs.isEmpty then throw "--link-lib requires --allow-ffi"
+  if c.compareNative && c.planOnly then throw "--compare-native requires native compilation"
   if !c.tune.isEmpty && (c.planOnly || c.allowFfi || c.tune.size > 16) then
     throw "tuning requires a standalone executable and up to 16 inputs"
   if c.split && c.tune.toList.eraseDups.length < 2 then
@@ -122,9 +125,11 @@ abbrev Host := Environment → Config → Nat → IO Unit
     module inventory. -/
 abbrev SourceHost := Environment → Config → Nat → Json → IO Unit
 
+def plannerPrefix : Array Import :=
+  #[{module := `Init}, {module := `Sinter.Elab.ObservationLibrary}]
+
 def importsFor (app : Name) (laws : Array Name) : Array Import :=
-  (#[`Init, `Sinter.Elab.ObservationLibrary, app] ++ laws ++ #[`Sinter.Elab.ObservationDriver]).map
-    fun n => {module := n}
+  plannerPrefix ++ (#[app] ++ laws ++ #[`Sinter.Elab.ObservationDriver]).map fun n => {module := n}
 
 def options : Options := ({} : Options).setBool `Elab.async false
   |>.set `maxHeartbeats 1600000 |>.set `maxRecDepth 8192

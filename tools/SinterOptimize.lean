@@ -15,7 +15,8 @@ private def help := r#"Usage: lean --run tools/SinterOptimize.lean MODULE --entr
   --tune-split        Minimize worst relative cost over distinct inputs.
                       Compile and retest one crossover if predicted useful.
   --alternatives N    Bound additional linked variants (0–8, default 4)
-  --require-change    Require a replacement, and different .text when tuning
+  --compare-native    Build the original too, report phases and compare .text
+  --require-change    Require a replacement and, with comparison or tuning, different .text
   --report FILE       Write the full plan and measurement record
   --brief             Print a compact JSON result on success
   --jobs N            Native compiler jobs (default 2)

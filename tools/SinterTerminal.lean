@@ -4,16 +4,74 @@ import Lean.Compiler.LCNF.ToDecl
 import Lean.Compiler.LCNF.Visibility
 import Lean.Compiler.InitAttr
 import Lean.Compiler.Options
+import Lean.Elab.Import
+import Lean.Parser.Module
 
 /-!
 A private application image for Sinter. The kernel and the Lean frontend
-still run on every declaration. Only the terminal module can dispense
-with interpreter code for ordinary runtime declarations. Lean does not
-resume postponed declarations across imports of legacy modules.
+still run on every declaration. Lean does not resume postponed declarations
+across legacy imports, so the scoped hook is limited to the terminal file.
+Eligible module-system dependencies can separately opt into the toolchain's
+own postponement of runtime code.
 -/
 set_option autoImplicit false
 namespace Sinter.Terminal
 open Lean Compiler LCNF
+
+def localPath (root : System.FilePath) (name : Name) (ext : String) : IO System.FilePath := do
+  if name.isAnonymous then throw (IO.userError "anonymous module")
+  for component in name.components do
+    let .str _ s := component | throw (IO.userError s!"invalid module {name}")
+    if s.isEmpty || s == "." || s == ".." || s.contains '/' || s.contains '\\' then
+      throw (IO.userError s!"invalid module {name}")
+  return modToFilePath root name ext
+
+/-- Number of local declaration names still postponed at the end of
+    this file. Imported groups do not enter this extension's state. -/
+def deferredCount (env : Environment) : Nat :=
+  (postponedCompileDeclsExt.getState env).size
+
+/-- A private build may use Lean's separate compilation mode for a
+    closed group of module-system imports. The consumer must be the
+    legacy terminal under the scoped hook below. No other legacy module
+    can consume the missing implementation IR.
+
+    This check disqualifies known interpreter uses, including initializers
+    that would run simply by importing the module. It cannot characterize
+    user macros generating new commands. Require explicit opt-in from
+    callers who know their sources do not execute imported runtime code.
+    A text match in a comment can conservatively select full compilation. -/
+def canDeferImports (root : System.FilePath) (app : Name) : IO Bool := do
+  let lib := (← findSysroot) / "lib" / "lean"
+  let mut work := #[app]
+  let mut seen : NameSet := {}
+  let mut cursor := 0
+  let mut found := false
+  while cursor < work.size do
+    let name := work[cursor]!
+    cursor := cursor+1
+    if seen.contains name then continue
+    seen := seen.insert name
+    let path ← localPath root name "lean"
+    if !(← path.pathExists) then
+      -- Treat an extension imported from the user's search path as opaque.
+      if name == app || ![`Init,`Std].contains name.getRoot then return false
+      unless (← findOLean name) == modToFilePath lib name "olean" do return false
+      continue
+    if name == `Init then return false
+    let src ← IO.FS.readFile path
+    let (stx,_,log) ← Parser.parseHeader (Parser.mkInputContext src path.toString)
+    let header : Elab.HeaderSyntax := stx
+    if log.hasErrors || header.isModule != (name != app) then return false
+    if ["#eval","#guard","#compile","native_decide","+native","run_cmd","run_tac",
+        "initialize","[init","[builtin_init","compiler.","elab_rules"].any (src.contains ·) then
+      return false
+    found := found || header.isModule
+    for imp in header.imports do
+      -- Every ordinary header includes an implicit meta import of Init.
+      if imp.importAll || (imp.isMeta && imp.module != `Init) then return false
+      work := work.push imp.module
+  return found
 
 private abbrev Backend := Array Name → Options → CoreM Unit
 

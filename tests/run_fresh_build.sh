@@ -38,6 +38,10 @@ for mode in default eager; do
   objcopy -j .text -O binary "$d/bin" "$d/$mode"
 done
 cmp "$d/default" "$d/eager"
+"$builder" "$d/src" Client --defer-imports "${common[@]}"
+[[ $(timeout 10 "$d/bin" 123) == 383 ]]
+grep -q '"requestedDeferral":true' "$d/plan.json"
+grep -q '"deferredDecls":0,[^}]*"module":"Leaf"' "$d/plan.json"
 refuse() {
   if "$builder" "$d/src" Client "${common[@]}" >"$d/result" 2>&1; then
     echo "unexpected success for $1" >&2
@@ -70,6 +74,17 @@ def entry (n : Nat) := twiceValue n
 LEAN
 "$builder" "$d/src" Client "${common[@]}"
 [[ $(timeout 10 "$d/bin" 123) == 131 ]]
+grep -Eq '"prefixMs":[1-9]|"prefixMs":0\.[0-9]*[1-9]' "$d/plan.json"
+objcopy -j .text -O binary "$d/bin" "$d/full"
+"$builder" "$d/src" Client --defer-imports --jobs 1 "${common[@]}"
+grep -q '"prefixMs":0[.,]' "$d/plan.json"
+grep -Eq '"deferredDecls":[1-9][0-9]*,[^}]*"module":"Math"' "$d/plan.json"
+objcopy -j .text -O binary "$d/bin" "$d/deferred"
+cmp "$d/full" "$d/deferred"
+echo '#eval twiceValue 5' >>"$d/src/Client.lean"
+"$builder" "$d/src" Client --defer-imports "${common[@]}"
+grep -q '"deferredDecls":0,[^}]*"module":"Math"' "$d/plan.json"
+[[ $(timeout 10 "$d/bin" 123) == 131 ]]
 echo 'public def bad := hiddenValue' >>"$d/src/Bridge.lean"
 if "$builder" "$d/src" Client "${common[@]}" >"$d/visibility" 2>&1; then
   echo 'module import exposed a private declaration' >&2
@@ -78,4 +93,31 @@ fi
 grep -q hiddenValue "$d/visibility"
 [[ $(timeout 10 "$d/bin" 123) == 131 ]]
 [[ -z $(find "$d/src" -name '*.olean*' -print -quit) ]]
+app=(. tests.observations.Dispatch --entry Dispatch.run --brief --compare-native)
+"$builder" "${app[@]}" --require-change --report "$d/yes" -o "$d/selected"
+[[ $(timeout 10 "$d/selected" 3) == 178 ]]
+grep -q '"comparison":{[^}]*"sameText":false' "$d/yes"
+[[ $(grep -o '"workers":[1-9]' "$d/yes" | wc -l) == 2 ]]
+[[ $(grep -o '"lowered":[1-9]' "$d/yes" | wc -l) == 2 ]]
+[[ $(grep -o '"backend.prepare":[1-9]' "$d/yes" | wc -l) == 2 ]]
+"$builder" "${app[@]}" --attempts 0 --report "$d/no" -o "$d/unchanged"
+grep -q '"comparison":{[^}]*"sameText":true' "$d/no"
+[[ $(grep -o '"workers":[1-9]' "$d/no" | wc -l) == 1 ]]
+# Give the driver two identical instruction streams under different entries.
+# A successful source rewrite must not satisfy the native change request.
+cat >"$d/same" <<'SH'
+#!/usr/bin/env bash
+set -eu
+while (($#)); do
+  if [[ $1 == -o ]]; then cp "$(dirname "$0")/unchanged" "$2"; exit 0; fi
+  shift
+done
+exit 1
+SH
+chmod +x "$d/same"
+cp "$d/selected" "$d/kept"
+if "$builder" "${app[@]}" --require-change --sinterc "$d/same" \
+    --report "$d/identical" -o "$d/selected" >"$d/log" 2>&1; then exit 1; fi
+grep -q 'did not change the original .text' "$d/log"
+cmp "$d/kept" "$d/selected"
 echo 'PASS fresh source imports, initializer, private build outputs and refusal controls'

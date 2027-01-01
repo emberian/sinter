@@ -33,6 +33,7 @@ private def native (c : Config) (work lib : FilePath) (entry : String)
   args := args ++ #["--entry",entry,"--exe","--verify","--no-catalog","--jobs",toString c.jobs,
                     "-o",dest.toString]
   if c.allowPartial then args := args.push "--allow-partial"
+  if c.compareNative then args := args.push "--profile"
   if c.allowFfi then
     args := args.push "--allow-ffi"
     for l in c.libs do args := args ++ #["--link-lib",l]
@@ -66,6 +67,7 @@ private def summary (data : Json) : Json := Id.run do
     ("trials",toJson trials.size),("truncated",get p "truncated"),("cuts",toJson cuts.size),
     ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)] ++
     (if dispatch == .null then [] else [("dispatch",dispatch)]) ++
+    (if get data "comparison" == .null then [] else [("comparison",get data "comparison")]) ++
     (if source == .null then [] else [("sourceMs",get source "totalMs")])
 
 private def ms (start : Nat) : IO Json := do
@@ -80,20 +82,45 @@ private def publish (data : Json) (report : Option FilePath) (brief : Bool) : IO
       IO.println s!"{string row "entry"} · {get row "medianMs"} ms CPU"
     let final := if get data "compiledEntry" == .null then string p "selected" else string data "compiledEntry"
     IO.println s!"{string p "entry"} → {final} · {(array p "trials").size} attempts · {get data "totalMs"} ms total"
+    if get data "comparison" != .null then IO.println (get data "comparison").compress
 
 private structure Image where
   entry : String
   path : FilePath
   deriving Inhabited
 
+/-- Decode optional diagnostics from the existing compiler profile stream.
+    Unknown or missing fields stay absent. They never authorize an image
+    or determine whether the machine code changed. -/
+def profileFields (log : String) : Json := Id.run do
+  let mut phases := Json.mkObj []
+  let mut counts := Json.mkObj []
+  for line in log.splitOn "\n" do
+    match line.splitOn " " with
+    | ["PROFILE",name,ns,"ns"] =>
+      if let some t := ns.toNat? then phases := phases.setObjVal! name (toJson t)
+    | ["PROFILE","ANF","slots",n,"->",r,"reachable","->",l,"lowered"] =>
+      if let (some a,some b,some c) := (n.toNat?,r.toNat?,l.toNat?) then
+        counts := counts.setObjVal! "anfSlots" (toJson a)
+          |>.setObjVal! "reachable" (toJson b) |>.setObjVal! "lowered" (toJson c)
+    | "ERASURE" :: fields | "CONE" :: fields =>
+      for field in fields do
+        let [name,num] := field.splitOn "=" | continue
+        if ["workers","exports","inputs","modules","reads","companionPairs"].contains name then
+          if let some n := num.toNat? then counts := counts.setObjVal! name (toJson n)
+    | _ => pure ()
+  return Json.mkObj [("phasesNs",phases),("counts",counts)]
+
+private def readText (img : Image) : IO ByteArray := do
+  let some b := text? (← IO.FS.readBinFile img.path)
+    | throw (IO.userError s!"invalid text section for {img.entry}")
+  return b
+
 /-- Return the path of the actual measured representative. Enforce
     byte and sample checks before making a candidate visible to callers. -/
 private def compete (images : Array Image) (c : Config) :
     IO (Image × Array Json × Option ObservationSplit.Split) := do
-  let code ← images.mapM fun img => do
-    let some b := text? (← IO.FS.readBinFile img.path)
-      | throw (IO.userError s!"invalid text section for {img.entry}")
-    pure b
+  let code ← images.mapM readText
   let runs ← ObservationMeter.detailed (images.map (·.path)) c.tune
   let samples := runs.map fun trials => trials.map (·.foldl (· + ·) 0)
   let rows ← IO.ofExcept (summarize (images.map (·.entry)) code samples)
@@ -119,12 +146,29 @@ private def emit (c : Config) (dir : FilePath) (prepared : ObservationBuild.Prep
   if !changed && c.requireChange then throw (IO.userError "search produced no checked replacement")
   if c.planOnly then return none
   let lib := (← findSysroot) / "lib" / "lean"
+  let baseline ← IO.mkRef (none : Option ByteArray)
   let build := fun (entry : String) (args : Array String) (stage : String) => do
     let started ← IO.monoNanosNow
     let dest := dir / stage
     let r ← native c dir lib entry args (entry != original) dest
     let time ← ms started
     stages.modify (·.setObjVal! stage time)
+    if c.compareNative then
+      let mut unchanged := false
+      let mut row := (profileFields r.stderr).setObjVal! "stage" (toJson stage)
+        |>.setObjVal! "entry" (toJson entry) |>.setObjVal! "exitCode" (toJson r.exitCode.toNat)
+        |>.setObjVal! "buildMs" time
+      if r.exitCode == 0 then
+        let bytes ← readText ⟨entry,dest⟩
+        if entry == original then baseline.set (some bytes)
+        let some ref ← baseline.get | throw (IO.userError "missing native comparison baseline")
+        unchanged := bytes == ref
+        row := row.setObjVal! "textBytes" (toJson bytes.size)
+          |>.setObjVal! "sameText" (toJson unchanged)
+      let record := row
+      data.modify fun d => d.setObjVal! "nativeBuilds" (.arr ((array d "nativeBuilds").push record))
+      if unchanged && c.requireChange && c.tune.isEmpty && entry != original then
+        throw (IO.userError "replacement did not change the original .text section")
     if r.exitCode != 0 then
       if c.brief then IO.eprintln ((r.stdout ++ r.stderr).takeEnd 1000).toString
       return (none,r.exitCode)
@@ -135,12 +179,14 @@ private def emit (c : Config) (dir : FilePath) (prepared : ObservationBuild.Prep
     pure img
   unless changed do return some (← base ())
   if c.tune.isEmpty then
+    let control ← if c.compareNative then some <$> base () else pure none
     let (img,code) ← build chosen record.inputs "native"
     if img.isSome then return img
     if c.requireChange then
       data.modify (·.setObjVal! "nativeError" (toJson code.toNat))
       throw (IO.userError "native compilation declined the selected entry")
     data.modify (·.setObjVal! "nativeFallback" (toJson code.toNat))
+    if control.isSome then return control
     return some (← base ())
   let mut images := #[← base ()]
   let mut declined := Json.mkObj []
@@ -217,6 +263,14 @@ private def execute (c : Config) (started : Nat) (source : Option Json)
       let result := (← data.get).setObjVal! "stagesMs" (← stages.get)
         |>.setObjVal! "compiledEntry" (toJson (choice.map (·.entry)))
         |>.setObjVal! "totalMs" (← ms started)
+      let mut result := result
+      if c.compareNative then
+        let rows := array result "nativeBuilds"
+        if let (some original,some image) := (rows[0]?,choice) then
+          if let some actual := rows.find? (fun r => string r "entry" == image.entry) then
+            result := result.setObjVal! "comparison" (Json.mkObj
+              [("originalBytes",get original "textBytes"),("selectedBytes",get actual "textBytes"),
+               ("sameText",get actual "sameText")])
       publish result report brief
     let selected ← try emit c dir prepared data stages catch ex =>
       data.modify (·.setObjVal! "error" (toJson ex.toString))
