@@ -11,7 +11,8 @@ for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dis
     tests/Observation{Graph,Flow,Paths,Forward,Recipe,Check,Link,Ownership,Search,Virtual,Narrow,Order,Dictionary,Planner,Audit,Adapter} \
     tests/observations/{Library,Difference,Derived,Consumer,Reuse} \
     tests/Observation{Discharge,Tabling,Abduction,DispatchSearch,Selector,Choices,Factor,Abstract,Parser,Guard,Relink,Spine,Auto,Tuning,Split,Sharing,Prepared,PreparedAuto,Bank,Index,Replace,ConditionalOwner,Residual,Combinations,Lookup,Concat,Runs,Propagation,Project,FoldWorker,Block,Bounded,Bytes,Digits,Period,Reduce,Shape} \
-    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation,Conversion,Family,Transport} \
+    tests/Open{Resume,Query,Boolean,Frontier,Holes,Pattern,Wake,Network,Evidence,Deadline,Invalidation,Conversion,Family,Transport,SpineBudget} \
+    tests/{ObservationStarvation,Arm64FrameBounds,DefuncClosure,MethodProjectionBudget,RefClosure} \
     tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{WorkerRequest,EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
     tests/Observation{Sort,Unique,Parse,Override,Lowercase} tests/{Contify,OleanView,OwnedWorker,DefuncIndex,SparseRec,SharedBound,NumericLoan,ProjectionSlots} tests/ObservationEta \
     tests/PreparedLayout tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do
@@ -20,4 +21,7 @@ done
 lean -DwarningAsError=true --run tests/ReplayFlow.lean
 lean -DwarningAsError=true --run tests/ReplayBranches.lean
 lean -DwarningAsError=true --run tests/SlabWriter.lean
+lean -DwarningAsError=true --run tests/AnfArgBounds.lean
+lean -DwarningAsError=true --run tests/RematBudget.lean
+lean -DwarningAsError=true --run tests/SpecializationBounds.lean
 echo 'PASS observation contracts, planner, audit, dispatch, feedback, history, fusion and tile plans'

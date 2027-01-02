@@ -97,52 +97,80 @@ private def peel {env : KEnv} {u : KLevel} {xs : KExpr} :
     else ⟨i,_,p⟩
   | _, i, p => ⟨i,_,p⟩
 
-/-- Expose transparent aliases and transport through map/append, splitting
-    the exposure budget at forks. An unavailable proof yields the exact
-    remaining syntax. -/
-def inspect (env : KEnv) (u : KLevel) : Nat → (xs : KExpr) → View env u xs
-  | 0, e => hold env u e
+/-- Budget for exposure of producers. A maximal syntactic constructor
+    run costs one visit, as before. Constructor payloads remain untouched.
+    This bounds visits, not the size of any term or its reduction cost. -/
+structure Visit (env : KEnv) (u : KLevel) (xs : KExpr) (budget : Nat)
+    extends View env u xs where
+  left : Nat
+  bound : left ≤ budget
+
+def Visit.spent (p : Visit env u xs n) := n - p.left
+
+/-- Only the remainder of the first traversal may fund the second. -/
+def Visit.join {v : KLevel} (p : Visit env u xs n) (q : Visit env u ys p.left)
+    (a : KExpr) (h : u = v) : Visit env u (append v a xs ys) (n+1) :=
+  ⟨⟨p.count + if p.rest.isNone then q.count else 0,
+     p.rest.elim q.rest (fun zs => some (append u a zs ys)),
+     by subst v; exact p.sound.join q.sound a⟩,
+   q.left,Nat.le_succ_of_le (Nat.le_trans q.bound p.bound)⟩
+
+theorem Visit.join_spent {v : KLevel} (p : Visit env u xs n) (q : Visit env u ys p.left)
+    (a : KExpr) (h : u = v) :
+    (p.join q a h).spent = 1 + p.spent + q.spent ∧ 1 + p.spent + q.spent ≤ n+1 := by
+  have := p.bound
+  have := q.bound
+  dsimp only [spent, join]
+  omega
+
+/-- Charge one visit to expose a node. At append the second branch may
+    use only what the first returned, and only when the first reached nil. -/
+def visit (env : KEnv) (u : KLevel) : (n : Nat) → (xs : KExpr) → Visit env u xs n
+  | 0, e => ⟨hold env u e,0,.refl⟩
   | k+1, .const c us =>
     match body? env c us with
-    | none => hold env u _
+    | none => ⟨hold env u _,k,Nat.le_succ k⟩
     | some b =>
-      let q := inspect env u k b.value
-      ⟨q.count,q.rest,.via b.sound q.sound⟩
+      let q := visit env u k b.value
+      ⟨⟨q.count,q.rest,.via b.sound q.sound⟩,q.left,Nat.le_succ_of_le q.bound⟩
   | k+1, (.app (.app (.app (.app
       (.const (.str (.str .anonymous "List") "map") [w,v]) a) b) f) zs) =>
     if h : u = v then
-      let q := inspect env w k zs
-      ⟨q.count, q.rest.map (listMap w v a b f),by subst v; exact q.sound.map u a b f⟩
-    else hold env u _
+      let q := visit env w k zs
+      ⟨⟨q.count, q.rest.map (listMap w v a b f),by subst v; exact q.sound.map u a b f⟩,
+       q.left,Nat.le_succ_of_le q.bound⟩
+    else ⟨hold env u _,k,Nat.le_succ k⟩
   | k+1, (.app (.app (.app (.const (.str (.str .anonymous "List") "append") [v]) a) l) r) =>
     if h : u = v then
-      let p := inspect env u (k/2) l
-      let q := if p.rest.isNone then inspect env u (k/2) r else hold env u r
-      ⟨p.count + if p.rest.isNone then q.count else 0,
-       p.rest.elim q.rest (fun zs => some (append u a zs r)),
-       by subst v; exact p.sound.join q.sound a⟩
-    else hold env u _
+      let p := visit env u k l
+      let q := if p.rest.isNone then visit env u p.left r else
+        (⟨hold env u r,p.left,.refl⟩ : Visit env u r p.left)
+      p.join q a h
+    else ⟨hold env u _,k,Nat.le_succ k⟩
   | k+1, e =>
-    -- Never assume the standard instance. Reuse the evaluator's
-    -- certificate that this application exposes a real List.append.
     match e.getAppFnArgs.1 with
     | .const (.str (.str .anonymous "HAppend") "hAppend") _ =>
+      -- This inner depth bound is independent of the number of visits.
+      -- A custom HAppend instance need not expose a List.append.
       let r := NatPrefix.exposeAppend env (min k 32) e
       match (reifyNbe r.val).getAppFnArgs.1 with
       | .const (.str (.str .anonymous "List") "append") _ =>
-        let q := inspect env u k (reifyNbe r.val)
-        ⟨q.count,q.rest,.via r.sound q.sound⟩
-      | _ => hold env u e
+        let q := visit env u k (reifyNbe r.val)
+        ⟨⟨q.count,q.rest,.via r.sound q.sound⟩,q.left,Nat.le_succ_of_le q.bound⟩
+      | _ => ⟨hold env u e,k,Nat.le_succ k⟩
     | _ =>
       let p := peel (env := env) (u := u) e 0 (.stop e)
       match h : p.rest with
       | some zs =>
-        if p.count == 0 then p else
-        let q := inspect env u k zs
-        ⟨p.count+q.count,q.rest,p.sound.more h q.sound⟩
-      | none => p
+        if p.count == 0 then ⟨p,k,Nat.le_succ k⟩ else
+        let q := visit env u k zs
+        ⟨⟨p.count+q.count,q.rest,p.sound.more h q.sound⟩,q.left,Nat.le_succ_of_le q.bound⟩
+      | none => ⟨p,k,Nat.le_succ k⟩
 termination_by k _ => k
-decreasing_by all_goals omega
+decreasing_by all_goals first | omega | exact Nat.lt_succ_of_le (Visit.bound _)
+
+def inspect (env : KEnv) (u : KLevel) (n : Nat) (xs : KExpr) : View env u xs :=
+  (visit env u n xs).toView
 
 /-- The count and its residual are the entire conversion key. At an
     open tail the residual includes the complete observer, including

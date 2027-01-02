@@ -102,17 +102,17 @@ private def read (n : Nat) (repeatMethod : Bool) : AnfExp :=
     .letVal (n+3) (.projField (n+2) 0) (
     .letVal (n+4) use (.ret (.var (n+4)))))))
 
--- The existing three-join budget is exhausted. The regular inliner
--- removes the call but leaves a fully materialized dictionary behind.
--- Straight expansion exposes the saturated method without adding a join.
-#guard Id.run do
-  let src := client (surround 3 (read 1 false))
+-- At three joins the ordinary pass can eliminate the dictionary even
+-- with 400 unused helpers. At the local speculation limit the dedicated
+-- dictionary pass must still expose the saturated method.
+#guard [3,8].all fun depth => Id.run do
+  let src := client (surround depth (read 1 false))
   let input := {src with funcs := src.funcs ++ List.replicate 400 (row "unused" 1 (.ret (.var 0)))}
   let opened := (ObservationNarrow.AtCall.step input [("client",[(1,true)])]).out
   let old := ObservationVirtual.close (ObservationVirtual.step opened [(0,15,[])]).out
   let t := plan input
-  return (Specialize.count ⟨[old.funcs[0]!],0⟩).box == 8 &&
-    Specialize.rcMeasure old 17 == some (17,17) &&
+  return (Specialize.count ⟨[old.funcs[0]!],0⟩).box == (if depth == 3 then 0 else 8) &&
+    Specialize.rcMeasure old 17 == some (17,if depth == 3 then 0 else 17) &&
     t.removed == 1 && Inline.edges t.out.funcs[0]!.body == [2] &&
     Specialize.rcMeasure t.out 17 == some (17,0)
 

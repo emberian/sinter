@@ -12,31 +12,57 @@ private def boundary : SinterSlot → Bool
   | .call .. => true
   | s => s.isTerminator
 
-/-- Use a distinct epoch after every call and on each side of every edge.
-Only rewrite literals that actually cross a boundary. In particular leave
-adjacent compare immediates and short straight-line code alone. -/
-private def candidates (f : SinterFunc) (ss : List SinterSlot) :
+-- The first use segment reuses the original name. Subsequent segments
+-- each need one new name, regardless of the number of uses in them.
+private structure Literal where
+  born : Nat
+  word : UInt64
+  last : Nat := 0
+  segments : Nat := 0
+
+/-- One use segment reuses the original name, even if it moves across
+    an edge. A single segment in the definition's epoch stays untouched.
+    A successful reservation accounts for every additional segment. -/
+private def Literal.reserve (l : Literal) (room : Nat) :
+    Option { left : Nat // left + (l.segments - 1) = room } :=
+  if l.segments == 0 || (l.segments == 1 && l.last == l.born) then none
+  else if h : l.segments - 1 ≤ room then some ⟨room - (l.segments - 1), Nat.sub_add_cancel h⟩
+  else none
+
+/-- Reserve names for whole literal lifetimes. Keeping a literal intact
+    leaves its definition and all its uses on the original register. -/
+private def candidates (f : SinterFunc) (ss : List SinterSlot) (room : Nat) :
     Option (Array (Option UInt64)) := Id.run do
   let mut epoch := 1
-  let mut defs := Array.replicate f.numRegs.toNat (0, (0 : UInt64))
-  -- A dominating block can appear *after* a use in layout order.
-  -- Collect every definition before deciding which ranges to split.
+  let mut defs := Array.replicate f.numRegs.toNat (none : Option Literal)
+  -- A dominating block can appear after a use in layout order.
   for s in ss do
-    if let .const64 ty d w := s then
+    if let .const64 ty d word := s then
       if ty matches .i8 | .i16 | .i32 | .i64 then
-        defs := defs.setIfInBounds d.toNat (epoch,w)
+        defs := defs.setIfInBounds d.toNat (some { born := epoch, word })
     if boundary s then epoch := epoch + 1
   if epoch ≤ 2 then return none
   epoch := 1
-  let mut split := Array.replicate f.numRegs.toNat (none : Option UInt64)
-  let mut changed := false
+  let mut crossed := false
   for s in ss do
     for x in slotUses f s do
-      let some (born,w) := defs[x.toNat]? | continue
-      if born != 0 && born != epoch then
-        split := split.set! x.toNat (some w)
-        changed := true
+      let some lit := defs[x.toNat]?.join | continue
+      if lit.last != epoch then
+        if lit.born != epoch then crossed := true
+        defs := defs.set! x.toNat (some {lit with last := epoch, segments := lit.segments + 1})
     if boundary s then epoch := epoch + 1
+  if !crossed then return none
+  let mut split := Array.replicate f.numRegs.toNat (none : Option UInt64)
+  let mut remaining := room
+  let mut changed := false
+  -- Stable register order. Skipping an expensive split must not exclude
+  -- a later cheap one or a zero-growth move after saturation.
+  for lit in defs, i in [:defs.size] do
+    let some l := lit | continue
+    let some left := l.reserve remaining | continue
+    remaining := left.val
+    split := split.set! i (some l.word)
+    changed := true
   return if changed then some split else none
 
 /-- The argument slab may alias another edge, a block's parameter list
@@ -91,11 +117,12 @@ private def rewrite (f : SinterFunc) (r : VReg → VReg) (a : ByteArray)
 
 /-- Keep the original name for the first use segment. Subsequent
 segments each get one fresh SSA name, even for repeated operands.
-Bail out as a unit on a slab limit, irregular layout or excessive growth. -/
+All slab and block layout checks still apply to the complete result. -/
 def schedule? (f : SinterFunc) (ss : List SinterSlot) : Option SinterFunc := do
   guard (f.numRegs != noReg && f.numRegs.toNat == f.regTypes.size && f.argsSlab.size % 2 == 0 &&
     !f.regTypes.contains .v128 && !f.regTypes.contains .shapeGuard)
-  let split ← candidates f ss
+  let limit := min 65535 (f.regTypes.size + 4 + f.numOps.toNat / 16)
+  let split ← candidates f ss (limit - f.regTypes.size)
   let mut names := Array.replicate split.size (0,noReg)
   let mut types := f.regTypes
   let mut args := f.argsSlab
@@ -105,7 +132,6 @@ def schedule? (f : SinterFunc) (ss : List SinterSlot) : Option SinterFunc := do
   let mut start := 0
   let mut pc := 0
   let mut first := 0
-  let limit := min 65535 (types.size + 4 + f.numOps.toNat / 16)
   for s in ss do
     pc := pc + 1
     if let .const64 _ d _ := s then

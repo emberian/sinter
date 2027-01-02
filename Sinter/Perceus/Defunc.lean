@@ -316,12 +316,24 @@ private def merge (ds : Array AnfFunDecl) (parents : Forest) (moved : List Node)
     else pending := pending.insert y old
   return pending
 
+/-- Each round that continues merges two distinct classes of potential
+    endpoints. A field equation uses only values in the scanned fields
+    (relocation only copies them). A call equation uses an actual and
+    formal, or a destination and result. Even with cyclic dataflow,
+    there are at most this many endpoint occurrences, counting each
+    formal and result once per declaration. Allow a final quiet round. -/
+private def closureBudget (ds : Array AnfFunDecl) (s : Flow) : Nat :=
+  let actuals := s.calls.foldl (fun n a => n + a.args.length + 1) 0
+  let targets := ds.foldl (fun n d => n + d.params.length + 1) 0
+  s.fields.length + actuals + targets + 1
+
 /-- Resolve field aliases and the remaining arguments of dynamic calls
     together. Every changing round joins two previously separate classes. -/
 private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys → Option Index → Scan Unit
   | 0, _, _, _, _ => failure
   | fuel+1, pending, slots, keys, previous => do
     let s ← get
+    let before := s.parents.size
     set {s with moved := []}
     let find := root s.parents
     let mut table := slots
@@ -346,6 +358,9 @@ private def close (ds : Array AnfFunDecl) : Nat → Fields → Slots → Keys �
       | some index => merge ds s.parents s.moved index
     let moved := (← get).moved
     unless moved.isEmpty do
+      -- A losing root acquires a parent exactly once. Never accept a
+      -- partial solution if that progress invariant is broken.
+      guard ((← get).parents.size > before)
       close ds fuel (relocate moved table indices) table indices (some index)
 
 private def flood (es : List (Node × Node)) : Nat → Std.HashSet Node → Option (Std.HashSet Node)
@@ -456,7 +471,8 @@ private def plan? (m : AnfModule) (exports : List Nat) (fuel : Nat) : Option Slo
     for (d,f) in m.funcs.zipIdx do
       if f == m.entryFunc || exports.contains f then expose (.result f :: formals f d)
       scan ds layouts f fuel d.body
-    close ds 128 (← get).fields {} {} none
+    let s ← get
+    close ds (closureBudget ds s) s.fields {} {} none
   let (_,s) ← act.run {}
   let chosen ← select ds layouts s
   guard (!chosen.isEmpty)

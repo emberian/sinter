@@ -1824,9 +1824,9 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
   if hs : inScopeArgs w.arity w.pattern then
     let c : Config := ⟨ds,abi,l.depth,.ofLayout d.layout,choose,
       (if w = plain w.fn w.arity then none else some w.fn),w.arity,recycleAt w.fn d⟩
-    -- Explore deeper joins when the input fits the worker budget. On
-    -- large modules a failed guess can duplicate its entire continuation.
-    let tries := if (ds.drop l.maxWorkers).isEmpty then 8 else 3
+    -- A speculative join may have to replay its continuation. Scale
+    -- the nesting allowance with the local driver and residual budgets.
+    let tries := (min l.budget Inline.bodyLimit).log2
     -- Depth fuel restarts at sibling arms. Bound their combined
     -- expansion, retrying with shared joins before declining a worker.
     -- Large source bodies may still shrink or retain their original size.
@@ -2560,13 +2560,18 @@ def openBundle (m : AnfModule) (l : Limits) : Bundle m :=
     ⟨final.out,final.keys,fun xs v => (before xs v).trans (final.sound xs v)⟩
   | none => ⟨ready,m.funcs.zipIdx.map (fun (d,i) => plain i d.params.length),before⟩
 
+/-- Multiple public names for one slot have one plain worker key. Keep
+    the open fallback's root charge consistent with the closed worklist. -/
+def rootsFit (roots : List Nat) (l : Limits) : Bool :=
+  roots.length < l.maxWorkers || roots.eraseDups.length < l.maxWorkers
+
 /-- Dynamic calls keep every original slot. A PAP supplied by an external
     caller may refer to any one of them, even a previously unreachable one. -/
 def bundle? (m : AnfModule) (roots : List Nat) (l : Limits) : Option (Bundle m) :=
   match build m roots l with
   | some b => some b
   | none => do
-    guard ((m.funcs.length ≤ l.maxWorkers || roots.length < l.maxWorkers) && m.entryFunc < m.funcs.length &&
+    guard ((m.funcs.length ≤ l.maxWorkers || rootsFit roots l) && m.entryFunc < m.funcs.length &&
       roots.all (· < m.funcs.length))
     return openBundle m l
 

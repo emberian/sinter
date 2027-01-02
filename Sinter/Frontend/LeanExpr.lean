@@ -6920,6 +6920,7 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- including ownership operations inserted before SSA construction.
   let opt := (processCallbacks opt exports ownEntry).out
   let (opt,exports) := pruneUnreachableAnf opt exports
+  let (opt,exports) := Specialize.collapseRelays opt.funcs.length opt exports
   let opt := ObservationProject.run opt
   let prunedSize := opt.funcs.length
   -- A closed producer or case continuation is still visible here.

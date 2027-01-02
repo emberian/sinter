@@ -21,6 +21,71 @@ open Sinter.Ir Sinter.Perceus Sinter.Perceus.Specialize
 
 abbrev Exports := List (String × Nat)
 
+/- A closed specialization can leave chains of plain forwarding workers
+   that the hybrid path already removed. Compress only matching call
+   conventions. The checked copier still decides whether to inline. -/
+private def relayPlan (ds : List AnfFunDecl) : List (Nat × Inline.Plan) := Id.run do
+  let rows := ds.toArray
+  let mut todo := []
+  for d in rows, i in [:rows.size] do
+    let .tailCall j xs := d.body | continue
+    if i == j || xs != d.params.map (fun p => AnfAtom.var p.1) then continue
+    let some g := rows[j]? | continue
+    unless g.body matches .tailCall .. | .ret .. do continue
+    if d.signature.returns.isSome || g.signature.returns.isSome ||
+        d.signature.result != g.signature.result || d.paramReps != g.paramReps ||
+        d.params.map Prod.snd != g.params.map Prod.snd then continue
+    let cost := g.params.length + 1
+    let plan : Inline.Plan := {
+      cost := fun _ f => if f == j then cost else 0
+      hot := false
+      growth := g.params.length }
+    todo := (i, plan) :: todo
+  return todo.reverse
+
+private def compress (m : AnfModule) (todo : List (Nat × Inline.Plan)) : AnfModule :=
+  let ds := Inline.sweep m.funcs todo
+  let changed := VarBits.ofList (todo.map Prod.fst)
+  {m with funcs := simplifyAt ds {} changed.contains}
+
+private theorem compress_ok (m : AnfModule) (todo : List (Nat × Inline.Plan))
+    (i : Nat) (xs : List PureVal) (v : PureVal) :
+    (∃ k, evalPureModule k {m with entryFunc := i} xs = some v) ↔
+    (∃ k, evalPureModule k {compress m todo with entryFunc := i} xs = some v) :=
+  (Inline.sweep_sound todo m.funcs i xs v).trans
+    (Inline.equivalent (fun n =>
+      (Inline.simulation (simplifyAtCorrect (Inline.sweep m.funcs todo) {}
+        (VarBits.ofList (todo.map Prod.fst)).contains) n).2.1 i xs) v)
+
+/-- Only continue while an independently checked prune retires slots.
+    Escaping closures can force the original table to remain in place. -/
+def collapseRelays : Nat → AnfModule → Exports → AnfModule × Exports
+  | 0,m,es => (m,es)
+  | n+1,m,es =>
+    let todo := relayPlan m.funcs
+    if todo.isEmpty then (m,es) else
+    let next := pruneUnreachableAnf (compress m todo) es
+    if next.1.funcs.length < m.funcs.length then collapseRelays n next.1 next.2 else (m,es)
+
+theorem collapseRelays_sound (n : Nat) (m : AnfModule) (es : Exports)
+    (xs : List PureVal) (v : PureVal) :
+    (∃ k, evalPureModule k m xs = some v) ↔
+    (∃ k, evalPureModule k (collapseRelays n m es).1 xs = some v) := by
+  induction n generalizing m es with
+  | zero => rfl
+  | succ n ih =>
+    rw [collapseRelays]
+    dsimp only
+    split
+    · rfl
+    split
+    · refine (compress_ok m (relayPlan m.funcs) m.entryFunc xs v).trans ?_
+      refine Iff.trans ?_ (ih _ _)
+      exact exists_congr fun k =>
+        iff_of_eq (congrArg (· = some v)
+          (pruneUnreachableAnf_sound (compress m (relayPlan m.funcs)) es xs k))
+    · rfl
+
 /-- Closed worker tables share plain keys across repeated exports. -/
 private def remap? (m : AnfModule) (exports : Exports) (bundle : Bundle m) :
     Option (Bundle m × Exports) := do
@@ -34,12 +99,12 @@ private def remap? (m : AnfModule) (exports : Exports) (bundle : Bundle m) :
 
 def selectBundle (m : AnfModule) (exports : Exports) (l : Limits) :
     Bundle m × Exports :=
-  match (bundle? m (m.entryFunc :: exports.map Prod.snd) l).bind (remap? m exports) with
+  let roots := m.entryFunc :: exports.map Prod.snd
+  match (bundle? m roots l).bind (remap? m exports) with
   | some pair => pair
   | none =>
-    if l.maxWorkers ≤ exports.length + 1 then
-      (⟨simplify m l,[],simplify_sound m l⟩,exports)
-    else (openBundle m l,exports)
+    if rootsFit roots l then (openBundle m l,exports)
+    else (⟨simplify m l,[],simplify_sound m l⟩,exports)
 
 /-- Keep the external ABI if dynamic application remains. In either mode
     simplify once more after exposing the callee's branches and closures. -/

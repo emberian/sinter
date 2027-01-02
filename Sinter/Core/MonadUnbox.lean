@@ -82,10 +82,19 @@ theorem transfer_evalRef (h : RcHeap) (fuel addr rc : Nat) (op : RefOp)
     all_goals obtain ⟨rfl,rfl⟩ := ok; simp [RcHeap.evalRef,live]
 
 private abbrev Key := Nat × Nat
+
+-- Keep discovery order in the array and use a kernel-reducible index
+-- to avoid a linear scan for every call.
+private def compareKey (x y : Key) : Ordering :=
+  match compare x.1 y.1 with
+  | .eq => compare x.2 y.2
+  | other => other
+
 private structure Build where
   next : Nat
   base : Nat
   keys : Array Key := #[]
+  positions : Std.TreeMap Key Nat compareKey := {}
 
 private abbrev Edit := StateT Build Option
 private def fresh : Edit Nat := do
@@ -97,11 +106,13 @@ private def fresh : Edit Nat := do
     one signature. Clone only reachable (function, ref position) pairs. -/
 private def target (g i : Nat) : Edit Nat := do
   let s ← get
-  let idx := s.keys.idxOf (g,i)
-  if idx == s.keys.size then
-    guard (s.base + idx < 65535)
-    set {s with keys := s.keys.push (g,i)}
-  return s.base + idx
+  let key := (g,i)
+  if let some idx := s.positions[key]? then return s.base + idx
+  let idx := s.keys.size
+  let slot := s.base + idx
+  guard (slot < 65535)
+  set {s with keys := s.keys.push key, positions := s.positions.insert key idx}
+  return slot
 
 private structure Scope where
   refs : List Nat
@@ -265,11 +276,11 @@ private structure Output where
   next : Nat
   extra : Array AnfFunDecl := #[]
 
-private def rewrite (ds : Array AnfFunDecl) :
+private def rewrite (ds : Array AnfFunDecl) (workerBudget : Nat) :
     Nat → AnfExp → StateM Output AnfExp
   | 0,e => pure e
   | fuel+1,e => do
-    let go := rewrite ds fuel
+    let go := rewrite ds workerBudget fuel
     match e with
     | .letVal x r b rep =>
       let b ← go b
@@ -278,7 +289,7 @@ private def rewrite (ds : Array AnfFunDecl) :
         let ctx : Scope := {refs := [x],value := some v}
         let build : Build := {next := state.next,base := ds.size + state.extra.size}
         if let some (body,st) := (privateBody (Inline.depth b + 1) ctx b).run build then
-          if let some extra := complete ds st #[] (ds.size * 8 + 1) then
+          if let some extra := complete ds st #[] workerBudget then
             set (Output.mk st.next (state.extra ++ extra))
             return body
       return .letVal x r b rep
@@ -306,11 +317,15 @@ end
 def promoteLocalRefs (m : AnfModule) : AnfModule := Id.run do
   if !m.funcs.any (allocates ·.body) then return m
   let ds := m.funcs.toArray
+  -- Each valid worker names a distinct (function, formal) pair. The
+  -- extra step observes the empty queue. Compute this bound once for
+  -- all allocations, even when a function allocates several cells.
+  let workerBudget := ds.foldl (fun n d => n + d.params.length) 1
   let mut extra := #[]
   let mut out := #[]
   for d in ds do
     if allocates d.body then
-      let (body,s) := (rewrite ds (Inline.depth d.body + 1) d.body).run
+      let (body,s) := (rewrite ds workerBudget (Inline.depth d.body + 1) d.body).run
         {next := Inline.ceilingDecl d,extra}
       extra := s.extra
       out := out.push {d with body,nextFreshId := s.next}
