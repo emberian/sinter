@@ -93,6 +93,9 @@ private def flags (r : ObservationAuto.Result) (l : ObservationAuto.Limits) : Li
     l.prefer.toList.map (fun t => "--prefer=" ++ t) ++
     (if l.explore then ["--explore"] else [])
 
+private def nextTrial (r : ObservationAuto.Result) : List (String × Json) :=
+  r.nextTrial.toList.map fun t => ("nextTrial",toJson t)
+
 /-- Keep plan replies bounded even when most attempts fail. The cuts
     retained after relinking decide which trials won. Failed trials and
     relink refusals are independent of the output's selected status. -/
@@ -141,7 +144,7 @@ private def sketch (r : ObservationAuto.Result) (l : ObservationAuto.Limits)
   if detail then
     fields := fields ++ [("link",toJson r.link),("loop",toJson r.loop),
       ("axioms",toJson r.axioms),("scored",toJson (r.trials.filter (·.score.isSome)).size)]
-  return Json.mkObj fields
+  return Json.mkObj (nextTrial r ++ fields)
 
 private def validTag (tag : String) : Bool :=
   !tag.isEmpty && tag.utf8ByteSize ≤ 256 &&
@@ -310,7 +313,7 @@ private def comparison (runs : Array Experiment) (detail : Bool) : Json := Id.ru
     if let some (a,b) := controls then
       kv := ("controls",toJson #[a,b]) :: ("jointOnly",toJson joint) :: kv
     if detail then kv := ("visited",toJson x.visited) :: ("elapsedUs",toJson x.elapsedUs) :: kv
-    plans := plans.push (Json.mkObj kv)
+    plans := plans.push (Json.mkObj (nextTrial x ++ kv))
   return Json.mkObj [("entry",toJson base.result.entry),("attempts",toJson total),
     ("reserved",toJson (runs.size * base.limits.attempts)),("plans",.arr plans),
     ("partialHistory",toJson partialHistory),

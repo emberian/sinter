@@ -47,8 +47,10 @@ private structure Pack where
   laws : Array Name
   deriving Inhabited
 
-private initialize packs : SimpleScopedEnvExtension Pack (Array Pack) ←
-  registerSimpleScopedEnvExtension {initial := #[], addEntry := Array.push}
+private initialize packs : SimpleScopedEnvExtension Pack (NameMap (Array Pack)) ←
+  registerSimpleScopedEnvExtension {
+    initial := {}
+    addEntry := fun index p => index.insert p.head (((index.find? p.head).getD #[]).push p) }
 
 /-- The left head of the first theorem indexes a family of simplification
     laws. Later equations can concern an intermediate observation. -/
@@ -84,6 +86,11 @@ structure Trial where
   needs : Array String := #[]
   deriving ToJson, Inhabited
 
+structure NextTrial where
+  source : Name
+  strategy : String
+  deriving ToJson, Inhabited, BEq
+
 structure Result where
   entry : Name
   selected : Name
@@ -92,6 +99,9 @@ structure Result where
   visited : Nat := 0
   inner : Nat := 0
   truncated : Bool := false
+  /-- First eligible local route stopped by the attempt budget, when
+      known. Deliberate early success and explicit skips are not cutoffs. -/
+  nextTrial : Option NextTrial := none
   trials : Array Trial := #[]
   cuts : Array (Name × Name × Name) := #[]
   /-- A loop transformation can subsume a selected callee. Retain its
@@ -264,11 +274,35 @@ private def localStrategies := residualStrategies ++ [
   route ObservationShape.strategy, route ObservationConstructors.strategy,
   route ObservationRegion.strategy]
 
+/-- Give each referenced head one turn before trying its siblings. Skip
+    and preference apply to exact tags, independently for factor and law.
+    Keep one route beyond the budget so site can report the cutoff. -/
+private def packRoutes (groups : Array (Array Pack)) (kind : String)
+    (limit : Limits) : Array (String × Pack) := Id.run do
+  let mut preferred := #[]
+  let mut rounds : Array (Array (String × Pack)) := #[]
+  let wanted := limit.prefer.filter (fun tag => tag.startsWith kind && !limit.skip.contains tag)
+  for group in groups do
+    let mut turn := 0
+    for p in group do
+      if turn > limit.attempts && wanted.isNone then break
+      let tag := kind ++ p.laws[0]!.toString
+      if limit.skip.contains tag then continue
+      if wanted == some tag then
+        preferred := preferred.push (tag,p)
+        continue
+      if turn > limit.attempts then continue
+      if turn == rounds.size then rounds := rounds.push #[]
+      rounds := rounds.modify turn (·.push (tag,p))
+      turn := turn + 1
+  return (preferred ++ rounds.flatten).take (limit.attempts + 1)
+
 private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
     (limit : Limits) : Array (String × Action) := Id.run do
   let mut out := #[]
   let names := d.value.getUsedConstants
-  let available := ((packs.getState env).filter fun p => names.contains p.head).take 8
+  let index := packs.getState env
+  let available := if index.isEmpty then #[] else names.filterMap index.find?
   let bank := ObservationBank.strategy
   if bank.candidate env d then
     out := out.push (bank.suffix,fun dst => do
@@ -285,15 +319,15 @@ private def routes (env : Environment) (d : DefinitionVal) (inbox : Inbox)
         promote d dst v h)
   if ObservationSelector.candidate env d then
     out := out.push ("factor",fun dst => ObservationFactor.factor d.name dst)
-    for p in available do
-      out := out.push (s!"factor/{p.laws[0]!}",fun dst => ObservationFactor.factor d.name dst p.laws)
+    for (tag,p) in packRoutes available "factor/" limit do
+      out := out.push (tag,fun dst => ObservationFactor.factor d.name dst p.laws)
     for t in ObservationSelector.layouts do
       if limit.explore || limit.prefer == some t.suffix then
         out := out.push (t.suffix,fun dst => do
           let (v,h) ← t.plan d
           promote d dst v h)
-  for p in available do
-    out := out.push (s!"law/{p.laws[0]!}",fun dst => do
+  for (tag,p) in packRoutes available "law/" limit do
+    out := out.push (tag,fun dst => do
       let (v,h) ← simplify d p
       publish d dst v h)
   for g in localStrategies do
@@ -469,11 +503,11 @@ private def site (env : Environment) (d : DefinitionVal) (dst : Name) (limit : L
     -- its caller. Reuse that exact local trial when opening the caller.
     if exposedBy.isSome && r.trials.any (fun t => t.source == d.name &&
         t.strategy == tag && t.exposedBy == exposedBy && t.candidate.isSome) then continue
-    if r.trials.size ≥ limit.attempts then
-      r := {r with truncated := true}
-      break
     if !limit.explore && best.isSome &&
         ["_roundTrip","_bytes","_bounded","_shape","_constructors","_region"].contains tag then continue
+    if r.trials.size ≥ limit.attempts then
+      r := {r with truncated := true, nextTrial := some ⟨d.name,tag⟩}
+      break
     let target := (dst ++ `cut).appendAfter (toString r.trials.size)
     let trial ← attempt d target tag act
     let trial ← if tag == "_abduced" then do

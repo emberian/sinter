@@ -161,16 +161,22 @@ private structure Family where
   upper : Expr
   deriving Inhabited
 
+/-- Common purity and size checks for evaluating a query. Storage
+    budgets are additional obligations for a materialized table. -/
+private def checkedStream (d : DefinitionVal) (x : Expr) : MetaM ObservationPrepared.Stream := do
+  let s ← ObservationPrepared.extract (mkApp d.value x).headBeta
+  let some b ← getNatValue? s.b | throwError "dynamic digest base"
+  let some m ← getNatValue? s.m | throwError "dynamic digest modulus"
+  unless b < 2^32 && 0 < m && m < 2^32 do throwError "digest word budget"
+  unless (← cheap 6 s.n) && (← cheap 6 (s.width.getD (mkNatLit 1))) do
+    throwError "cannot meter a non-scalar extent"
+  return s
+
 private def prepare (d : DefinitionVal) : MetaM Family :=
   withLocalDeclD `query nat fun x => do
-    let s ← ObservationPrepared.extract (mkApp d.value x).headBeta
-    let some b ← getNatValue? s.b | throwError "dynamic digest base"
-    let some m ← getNatValue? s.m | throwError "dynamic digest modulus"
-    unless b < 2^32 && 0 < m && m < 2^32 do throwError "digest word budget"
+    let s ← checkedStream d x
     let (cap,fits) ← maxPrefix s
     let (low,le) ← minPrefix s
-    unless (← cheap 6 s.n) && (← cheap 6 (s.width.getD (mkNatLit 1))) do
-      throwError "cannot meter a non-scalar extent"
     let (classes,id,eq) ← classify x s.g
     if cap < 2 || cap > 1024 || classes*(cap+1) > 8192 then throwError "prefix table size"
     let g ← mkLambdaFVars #[x] s.g
@@ -219,24 +225,69 @@ private def step? (n body : Expr) : MetaM (Option Expr) := do
   if body.isAppOfArity ``Nat.repeat 4 && a[2]! == n then return some a[1]!
   return none
 
-/-- Count only strict, scalar calls. An occurrence under a branch or
-    a thunk cannot pay a guaranteed part of the preparation cost. A let
-    contributes its RHS once however many times its value is read. -/
-private def requests (q : Name) : Nat → Expr → MetaM (Array Expr)
-  | 0, _ => return #[]
-  | fuel+1,e => do
-    let e := e.consumeMData
-    if e.isAppOfArity q 1 then
-      if ← cheap 6 e.appArg! then return #[e.appArg!]
-      return #[]
+/-- A discarded, fully applied query is not evidence for amortization.
+    Only erase a let after the caller passed the purity screen and the
+    producer itself decomposed into bounded, total scalar arithmetic.
+    The row cap is a storage restriction, irrelevant to this check. -/
+private def discardable (env : Environment) (v : Expr) : MetaM Bool := do
+  let .app (.const q []) arg := v | return false
+  let some d := producer? env q | return false
+  unless ← cheap 6 arg do return false
+  let ok ← observing? <| withLocalDeclD `query nat fun x => do
+    let s ← checkedStream d x
+    let (hi,_) ← bound true 6 s.n
+    unless hi ≤ 1024 do failure
+    withLocalDeclD `index nat fun i => do
+      unless (← bits x i 10 (← zetaReduce (mkApp s.g i).headBeta)) ≤ 64 do failure
+  return ok.isSome
+
+/-- A chain of aliases can separate the range binding from the fold.
+    Do not move the range into a callback, or copy it into the seed. -/
+private def soleRange (i : Nat) : Expr → Bool
+  | .letE _ ty v b _ => !ty.hasLooseBVar i && !v.hasLooseBVar i && soleRange (i+1) b
+  | .mdata _ e => soleRange i e
+  | e => (e.isAppOfArity ``List.foldl 5 || e.isAppOfArity ``List.foldr 5) &&
+         e.appArg! == .bvar i && !e.appFn!.hasLooseBVar i
+
+/-- Expose simple aliases without zeta-reducing a shared query. An
+    allocated range may be moved only to its sole immediate consumer. -/
+private def expose (env : Environment) (body : Expr) : MetaM Expr := do
+  let result ← Meta.transform body (pre := fun e => do
     if let .letE _ _ v b _ := e then
-      -- Follow scalar aliases in the meter only. Never substitute a
-      -- query here, even when its result is itself used as an index.
-      let rest := if ← cheap 6 v then b.instantiate1 v else b
-      return (← requests q fuel v) ++ (← requests q fuel rest)
-    if let some (a,b) ← arithmetic? e then
-      return (← requests q fuel a) ++ (← requests q fuel b)
-    return #[]
+      let rhs := v.consumeMData
+      if rhs.isFVar || rhs.constName?.any (fun n => (producer? env n).isSome) then
+        return .visit (b.instantiate1 rhs)
+      if rhs.isAppOfArity ``List.range 1 && soleRange 0 b then
+        return .visit (b.instantiate1 rhs)
+      if !b.hasLooseBVar 0 then
+        if ← discardable env rhs then return .visit (b.instantiate1 rhs)
+    return .continue)
+  unless ← isDefEq result body do throwError "caller exposure failed conversion"
+  return result
+
+/-- Charge total strict nodes rather than the longest association path.
+    The eight-level binary traversal used at most 255 nodes. A deep sum
+    may be cheap while a nested conditional must still be opaque. -/
+private def requests (env : Environment) (next : Expr) : MetaM (NameMap (Array Expr)) := do
+  let mut todo := [next]
+  let mut found : NameMap (Array Expr) := {}
+  for _ in [:255] do
+    let e :: rest := todo | return found
+    todo := rest
+    let e := e.consumeMData
+    if let .app (.const q []) arg := e then
+      if (producer? env q).isSome && (← cheap 6 arg) then
+        found := found.insert q ((found.find? q).getD #[] |>.push arg)
+      continue
+    if let .letE _ _ v b _ := e then
+      -- A non-scalar binding remains opaque. A query RHS is counted
+      -- exactly once even if several operations inspect the result.
+      let scope := if ← cheap 6 v then b.instantiate1 v else b
+      todo := v :: scope :: todo
+    else if let some (a,b) ← arithmetic? e then
+      todo := a :: b :: todo
+  unless todo.isEmpty do throwError "strict request budget exhausted"
+  return found
 
 private def replace (q : DefinitionVal) (body : Expr) : MetaM Expr :=
   withLocalDeclD `ask q.type fun f =>
@@ -255,10 +306,41 @@ private def turn (body step n h i : Expr) : Expr × Name :=
     ((mkApp2 step j h).headBeta,``backward)
   else ((mkApp2 step h i).headBeta,if body.isAppOf ``Array.foldl then ``arrayForward else ``forward)
 
-private def selectPlan (q : DefinitionVal) (a : Family) (body step n : Expr) : MetaM Expr :=
+/-- Compare guaranteed queried work per unit of preparation, using
+    the upper estimate for ties. The actual online/extent policy still
+    decides whether to prepare. Names only break exact cost ties. -/
+private def choose (env : Environment) (next : Expr) :
+    MetaM (DefinitionVal × Family × Array Expr) := do
+  let found ← requests env next
+  let mut best := none
+  let mut lo := 0
+  let mut hi := 0
+  let mut debt := 1
+  let mut declined := m!"no strict scalar query to amortize"
+  for (name,args) in found.toList do
+    let some d := producer? env name | continue
+    let some a ← try some <$> prepare d catch ex =>
+      if ex.isRuntime then throw ex
+      if let .internal .. := ex then throw ex
+      declined := ex.toMessageData
+      pure none
+      | continue
+    let cost := preparationWork a.classes a.last
+    let lower := args.size * a.first
+    let upper := args.size * a.last
+    if best.isNone || lower * debt > lo * cost ||
+        (lower * debt == lo * cost && upper * debt > hi * cost) then
+      best := some (d,a,args)
+      lo := lower
+      hi := upper
+      debt := cost
+  let some out := best | throwError declined
+  return out
+
+private def selectPlan (env : Environment) (body step n : Expr) : MetaM Expr :=
   withLocalDeclD `state nat fun s => withLocalDeclD `index nat fun i => do
     let (next,law) := turn body step n s i
-    let args ← requests q.name 8 next
+    let (q,a,args) ← choose env next
     let some x := args[0]? | throwError "no strict scalar query to amortize"
     let debt := preparationWork a.classes a.last
     let lo := args.size * a.first
@@ -302,11 +384,10 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d do throwError "no shared producer"
   withLocalDeclD `count nat fun n => do
-    let body := (mkApp d.value n).headBeta
-    let some step ← step? n body | throwError "no matching loop bound"
-    let some q := step.getUsedConstants.findSome? (producer? env) | throwError "no prepared call"
     ObservationSpine.screen env d
-    let h ← selectPlan q (← prepare q) body step n
+    let body ← expose env (mkApp d.value n).headBeta
+    let some step ← step? n body | throwError "no matching loop bound"
+    let h ← selectPlan env body step n
     let some (_,_,value) := (← inferType h).eq? | throwError "missing dispatch equation"
     return (← mkLambdaFVars #[n] value,← mkFunExt (← mkLambdaFVars #[n] h))
 

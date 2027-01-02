@@ -168,3 +168,76 @@ run_cmd liftTermElabM do
     unless ObservationBank.candidate (← getEnv) defn do throwError "failed to reach {name}"
     if (← observing? (ObservationBank.plan defn)).isSome then throwError "unexpected plan for {name}"
 end BankTest
+
+namespace BankTest
+open Lean Meta Elab Command Sinter.Elab Sinter.Core.Observation
+
+def aliases (n : Nat) :=
+  let count := n
+  let xs := List.range count
+  let f := chunks
+  xs.foldl (fun h i => h + f i) 0
+
+def deep (n : Nat) :=
+  (List.range n).foldl (fun h i => h + chunks i + 0 + 0 + 0 + 0 + 0 + 0 + 0) 0
+
+def discarded (n : Nat) :=
+  (List.range n).foldl (fun h i => let _unused := tooMany i; h + chunks i) 0
+
+def invalidFirst (n : Nat) := (List.range n).foldl (fun h i => h + tooMany i + chunks i) 0
+def invalidLast (n : Nat) := (List.range n).foldl (fun h i => h + chunks i + tooMany i) 0
+
+def denseFirst (n : Nat) := (List.range n).foldl (fun h i => h + dense i + chunks i) 0
+def denseLast (n : Nat) := (List.range n).foldl (fun h i => h + chunks i + dense i) 0
+
+def sharedRange (n : Nat) :=
+  let xs := List.range n
+  xs.foldl (fun h i => h + chunks i) xs.length
+
+def deadOnly (n : Nat) :=
+  (List.range n).foldl (fun h i => let _unused := dense i; h+i) 0
+
+-- Each width is determined by the selected producer. A live but
+-- unprepared sibling must survive. An unused one must not pay for a table.
+run_cmd liftTermElabM do
+  for (name,cap,other) in [(``aliases,7,none),(``deep,7,none),(``discarded,7,none),
+      (``invalidFirst,7,some ``tooMany),(``invalidLast,7,some ``tooMany),
+      (``denseFirst,20,some ``chunks),(``denseLast,20,some ``chunks)] do
+    let .defnInfo d ← getConstInfo name | failure
+    let (v,h) ← ObservationBank.plan d
+    let some table := v.find? (·.isAppOfArity ``Prepared.bank 5) | failure
+    unless tables v == 1 && (← getNatValue? table.appArg!) == some cap do
+      throwError "wrong table for {name}"
+    if let some sibling := other then
+      unless v.getUsedConstants.contains sibling do throwError "lost sibling {sibling}"
+    else if v.getUsedConstants.contains ``tooMany then
+      throwError "dead producer still evaluated"
+    let type ← mkEq (mkConst name) v
+    addDecl (.thmDecl {name := name.appendAfter "_checked",levelParams := [],type,value := h})
+  for name in [``sharedRange,``deadOnly] do
+    let .defnInfo d ← getConstInfo name | failure
+    if (← observing? (ObservationBank.plan d)).isSome then
+      throwError "copied range or charged unused query in {name}"
+
+end BankTest
+
+namespace BankTest
+open Lean Meta Elab Command Sinter.Elab
+
+-- A discarded call with a compound, unscreened argument stays strict.
+-- A conditional occurrence does not compete with a guaranteed one.
+def slowArg (i : Nat) := (List.range i).length
+def compound (n : Nat) :=
+  (List.range n).foldl (fun h i => let _unused := tooMany (slowArg i); h + chunks i) 0
+def conditional (n : Nat) :=
+  (List.range n).foldl (fun h i => (if i == 0 then dense i else h) + chunks i) 0
+
+run_cmd liftTermElabM do
+  for (name,kept) in [(``compound,``slowArg),(``conditional,``dense)] do
+    let .defnInfo d ← getConstInfo name | failure
+    let (v,h) ← ObservationBank.plan d
+    unless v.getUsedConstants.contains kept && !v.getUsedConstants.contains ``chunks do
+      throwError "wrong strictness at {name}"
+    let type ← mkEq (mkConst name) v
+    addDecl (.thmDecl {name := name.appendAfter "_checked",levelParams := [],type,value := h})
+end BankTest

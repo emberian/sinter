@@ -441,8 +441,54 @@ private def projection? (env : CompileEnv) (e : KExpr) :
   let .proj owner i obj := p | none
   return (owner,i,obj,extra)
 
+/-- Charge the constructor spine, without walking each argument. The
+    spine is visited once more by normalizeProj? to check saturation. -/
+private def spineBudget : KExpr → Nat → Nat
+  | _, 0 => 0
+  | .app f _, n+1 => spineBudget f n
+  | _, n+1 => n
+
+/-- A single projected method need not materialize the whole dictionary.
+    Keep this fast path local to closed, monomorphic literal records. Use
+    the caller's filtered environment, preserving operational overrides.
+    The constructor spine and chosen lambda share the existing wide
+    allowance. No argument to a computed record is evaluated here. -/
+def literalMethod? (env : CompileEnv) (owner : KName) (i : Nat) (obj : KExpr) : Option KExpr :=
+  match obj with
+  | .const n [] =>
+    match env.findDecl? n with
+    | some (.defn _ [] (.const ty []) body none) =>
+      let remaining := spineBudget body 8192
+      if ty != owner || remaining == 0 then none
+      else
+        match normalizeProj? env owner i body with
+        | some field@(.lam ..) =>
+          if projectionBudget field remaining != 0 then some field else none
+        | _ => none
+    | _ => none
+  | _ => none
+
+/-- The fast path returns precisely the projection of the checked
+    declaration body. It cannot invent a field from a partial record. -/
+theorem literalMethod_projects {env : CompileEnv} {owner : KName} {i : Nat} {obj field : KExpr}
+    (h : literalMethod? env owner i obj = some field) :
+    ∃ n name body, obj = .const n [] ∧
+      env.findDecl? n = some (.defn name [] (.const owner []) body none) ∧
+      normalizeProj? env owner i body = some field := by
+  unfold literalMethod? at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  dsimp only at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  simp_all
+  exact ⟨_,_,⟨rfl,rfl⟩,by assumption⟩
+
 private def project? (wide : Bool) (env : CompileEnv)
     (owner : KName) (i : Nat) (obj : KExpr) (extra : List KExpr) : Option KExpr := do
+  if wide then
+    if let some field := literalMethod? env owner i obj then return betaApps field extra
   let field ← normalizeProj? env owner i (← expose? wide env 32 obj)
   return betaApps field extra
 
