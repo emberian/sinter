@@ -104,4 +104,22 @@ theorem table (a : Array String) (b q : Nat) (f : Nat → Nat)
   · simp only [ite_eq_left hv,evaluate]
   · simp only [ite_eq_right hv,evaluate]
 
+/-- A concrete finite action lookup. The row equations check every
+    reachable index, including the zero code for an empty fragment. -/
+def packed (xs : Array Nat) (i : Nat) : Nat := xs[i]?.getD 0
+
+/-- Direct iteration keeps the step and its captures loop-invariant. -/
+def descend (advance : Nat → Nat → Nat) (n state : Nat) : Nat :=
+  Nat.rec (motive := fun _ => Nat → Nat) (fun x => x)
+    (fun i go s => go (advance i s)) n state
+
+theorem descend_eq (source advance : Nat → Nat → Nat)
+    (zero : ∀ z, source 0 z = z)
+    (step : ∀ i z, source (i+1) z = source i (advance i z)) :
+    source = descend advance := by
+  funext n z
+  induction n generalizing z with
+  | zero => exact zero z
+  | succ i ih => exact (step i z).trans (ih _)
+
 end Sinter.Core.Observation.Concat

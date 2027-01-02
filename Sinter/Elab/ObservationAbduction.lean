@@ -27,6 +27,9 @@ structure Search where
   matched : Nat := 0
   refuted : Nat := 0
   best : Option Route := none
+  /-- Other checked implications. The shortest missing list at one site
+      need not be the one a subsequent caller can prove. -/
+  alternatives : Array Route := #[]
   exhausted : Bool := false
 
 def Search.status (s : Search) : String :=
@@ -126,21 +129,29 @@ private def certify (st : Search) (body site thm rhs : Expr) (name : Name)
       return {st with left}
     check closed
     let r : Route := ⟨name,site,out,goals,missing,used,closed,#[]⟩
-    if st.best.any (fun prev => prev.missing.size ≤ missing.size) then return {st with left}
-    return {st with left,best := some r}
+    if missing.isEmpty then return {st with left,best := some r,alternatives := #[]}
+    let some prev := st.best | return {st with left,best := some r}
+    let (best,other) := if missing.size < prev.missing.size then (r,prev) else (prev,r)
+    return {st with left,best := some best,alternatives := st.alternatives.push other}
 termination_by missing.size - hs.size
 
-/-- Local transport law, never inserted in the persistent registry. The
-    telescope binds caller arguments first, then the open hypotheses. -/
-structure LocalOffer where
-  head : Name
-  arity : Nat
+/-- One checked implication, closed over the original arguments followed
+    by exactly the premises needed for this implementation. -/
+structure LocalLaw where
   law : Expr
   proof : Expr
-  missing : Array String
   deriving Inhabited
 
-private def attempt (extra : Option LocalOffer) (st : Search) (body site : Expr) (name : Name) : MetaM Search := do
+/-- The primary route supplies the existing diagnostic. Alternatives are
+    independent implications, never additional conjuncts or global rules. -/
+structure LocalOffer extends LocalLaw where
+  head : Name
+  arity : Nat
+  missing : Array String
+  alternatives : Array LocalLaw := #[]
+  deriving Inhabited
+
+private def attempt (extra : Option LocalLaw) (st : Search) (body site : Expr) (name : Name) : MetaM Search := do
   let (thm,ty) ← match extra with
     | none => do
       let thm ← mkConstWithFreshMVarLevels name
@@ -213,14 +224,22 @@ private def scan (extra : Option LocalOffer) (body : Expr) (budget : Nat) : Meta
     todo := children e todo
     if e.hasLooseBVars || e.isMData then continue
     let some head := head? e | continue
-    let rules := match extra with
-      | none => offersAt env head e.getAppNumArgs
-      | some o => if o.head == head && o.arity == e.getAppNumArgs then #[head] else #[]
-    for name in rules do
+    -- Index either source lazily. A short budget must not copy a whole
+    -- registry bucket or instantiate every possible local theorem.
+    let rules := if extra.isNone then offersAt env head e.getAppNumArgs else #[]
+    let count := match extra with
+      | none => rules.size
+      | some o => if o.head == head && o.arity == e.getAppNumArgs then 1 + o.alternatives.size else 0
+    for i in [:count] do
       if st.left == 0 then return {st with exhausted := true}
       st := {st with left := st.left-1,attempts := st.attempts+1}
       let current := st
-      st ← withoutModifyingState <| withNewMCtxDepth <| attempt extra current body e name
+      let (name,law) := match extra with
+        | none => (rules[i]!,none)
+        | some o => (head,some (if i == 0 then o.toLocalLaw else o.alternatives[i-1]!))
+      -- Each retry instantiates its own theorem in the actual calling
+      -- context. A refuted or stuck route cannot poison the next one.
+      st ← withoutModifyingState <| withNewMCtxDepth <| attempt law current body e name
       if st.exhausted || st.best.any (·.missing.isEmpty) then return st
   return st
 
@@ -240,7 +259,7 @@ private def scopedScan (extra : Option LocalOffer) (body : Expr) (budget : Nat) 
     let remaining := st.left-1
     let arm ← withLocalDeclD `guard fact fun h => do
       let trial ← scan extra a[i]! remaining
-      let skip := {trial with best := none}
+      let skip := {trial with best := none,alternatives := #[]}
       let some r := trial.best | return skip
       unless !trial.exhausted && r.missing.isEmpty &&
         !r.residual.containsFVar h.fvarId! do return skip
@@ -305,7 +324,21 @@ def inspect (name : Name) (budget : Nat := 128) : MetaM Json := do
       fields := fields ++ [("offer",toJson r.rule.toString),("site",toJson (← display r.site)),
         ("residual",toJson (← display r.residual)),("premises",toJson (← r.conditions.mapM display)),
         ("guards",toJson (← r.guards.mapM display)),("missing",toJson (← r.missing.mapM display)),("supplies",toJson (r.used.map Name.toString))]
+    unless st.alternatives.isEmpty do
+      let rows ← (st.alternatives.take 4).mapM fun r => do
+        return Json.mkObj [("offer",toJson r.rule),("missing",toJson (← r.missing.mapM display))]
+      fields := fields ++ [("alternatives",.arr rows),("alternativeCount",toJson st.alternatives.size)]
     return Json.mkObj fields
+
+private def closeLaw (d : DefinitionVal) (xs : Array Expr) (r : Route) : MetaM LocalLaw := do
+  let eq ← mkEq (mkAppN (mkConst d.name) xs) r.residual
+  let ty ← mkForallFVars xs (r.missing.foldr (fun c b => .forallE `need c b .default) eq)
+  let pf ← mkLambdaFVars xs r.proof
+  unless !ty.hasFVar && !pf.hasFVar && !ty.hasMVar && !pf.hasMVar &&
+      !ty.hasLooseBVars && !pf.hasLooseBVars do throwError "unscoped local offer"
+  check pf
+  unless ← isDefEq (← inferType pf) ty do throwError "unexpected local offer type"
+  return ⟨ty,pf⟩
 
 /-- Construct either a closed implementation or a checked implication on the
     caller's original argument telescope. No helper declaration is minted.
@@ -319,14 +352,11 @@ def project (d : DefinitionVal) (extra : Option LocalOffer := none) (budget : Na
       let mut eq := r.proof
       for x in xs.reverse do eq ← mkFunExt (← mkLambdaFVars #[x] eq)
       return .inr (← mkLambdaFVars xs r.residual,eq)
-    let eq ← mkEq (mkAppN (mkConst d.name) xs) r.residual
-    let ty ← mkForallFVars xs (r.missing.foldr (fun c b => .forallE `need c b .default) eq)
-    let pf ← mkLambdaFVars xs r.proof
-    unless !ty.hasFVar && !pf.hasFVar && !ty.hasMVar && !pf.hasMVar &&
-        !ty.hasLooseBVars && !pf.hasLooseBVars do throwError "unscoped local offer"
-    check pf
-    unless ← isDefEq (← inferType pf) ty do throwError "unexpected local offer type"
-    return .inl ⟨d.name,xs.size,ty,pf,← r.missing.mapM display⟩) extra
+    let primary ← closeLaw d xs r
+    let alternatives ← st.alternatives.mapM (closeLaw d xs)
+    return .inl {
+      toLocalLaw := primary, head := d.name, arity := xs.size
+      missing := ← r.missing.mapM display, alternatives }) extra
 
 def plan (d : DefinitionVal) (budget : Nat := 128) : MetaM (Expr × Expr) := do
   match ← project d none budget with

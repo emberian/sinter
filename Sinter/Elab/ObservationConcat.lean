@@ -78,7 +78,7 @@ private def strings? (env : Environment) (t : Expr) : Option (Array String) := d
 /-- Compile literal fragments once. The proposed tree maps the original
     index to a packed scale and offset. Zero encodes the identity action.
     Reusing a let-bound seed matters when the input is itself a fold. -/
-private def table? (e : Expr) : MetaM (Option Simp.Result) := do
+private def table? (indexed : Option (IO.Ref (Array Expr))) (e : Expr) : MetaM (Option Simp.Result) := do
   unless e.isAppOfArity ``String.foldl 4 do return none
   let #[α,step,z,text] := e.getAppArgs | return none
   unless α.isConstOf ``Nat && text.isAppOfArity ``getElem 8 do return none
@@ -110,6 +110,12 @@ private def table? (e : Expr) : MetaM (Option Simp.Result) := do
     let eq ← mkEqRefl (mkApp2 (mkConst ``decode) (mkNatLit q) (mkNatLit v))
     proof ← mkAppM ``And.intro #[proof,eq]
   let f ← withLocalDeclD `index (mkConst ``Nat) fun x => do
+    if let some store := indexed then
+      let data ← mkArrayLit (mkConst ``Nat) rows.toList
+      unless (← store.get).contains data do
+        if (← store.get).size ≥ 4 then throwError "action table budget"
+        store.modify (·.push data)
+      return mkApp (mkConst ``packed) data
     mkLambdaFVars #[x] (← ObservationGuard.dispatch x rows 32)
   let args := #[a,mkNatLit b,mkNatLit q,f,proof,i,mkNatLit m,z]
   let pf := mkAppN (mkConst ``table) args
@@ -124,11 +130,11 @@ private def table? (e : Expr) : MetaM (Option Simp.Result) := do
       mkLetFVars #[seed,slot] (.letE `action ty selected body false)
   return some {expr := out,proof? := some pf}
 
-private def tables (v : Expr) : MetaM Simp.Result := do
+private def tables (indexed : Option (IO.Ref (Array Expr))) (v : Expr) : MetaM Simp.Result := do
   let ctx ← Simp.mkContext (config := {maxSteps := 5000, zeta := false, zetaDelta := false})
     (congrTheorems := ← getSimpCongrTheorems)
   let (r,_) ← Simp.main v ctx (methods := {post := fun e => do
-    if let some result ← table? e then return .done result
+    if let some result ← table? indexed e then return .done result
     return .done {expr := e}})
   return r
 
@@ -197,7 +203,7 @@ private def project (v : Expr) : MetaM Simp.Result := do
     return .continue})
   return r
 
-def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
+private def transformClient (indexed : Option (IO.Ref (Array Expr))) (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d && ObservationSynthesis.ordinary env d.name do throwError "expected a string fold"
   ObservationSpine.screen env d
@@ -208,7 +214,7 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let ctx ← Simp.mkContext (config := {maxSteps := 4000, zeta := false, zetaDelta := false})
     (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
   let (r,stats) ← Meta.simp exposed ctx
-  let out ← if (r.expr.find? (·.isAppOf ``getElem)).isSome then tables r.expr else pure {expr := r.expr}
+  let out ← if (r.expr.find? (·.isAppOf ``getElem)).isSome then tables indexed r.expr else pure {expr := r.expr}
   unless stats.usedTheorems.toArray.any (fun t => thms.isLemma t) || out.proof?.isSome do
     throwError "no concatenation, character-list conversion or table consumed"
   -- Restrict this additional pass to actual table clients. An unsupported
@@ -221,5 +227,81 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
     else pure ({expr := out.expr} : Simp.Result)
   return (q.expr,← mkEqTrans (← mkEqTrans (← r.getProof) (← out.getProof)) (← q.getProof))
 
+private def nat := mkConst ``Nat
+
+/-- Recognize an equation-compiler natural recursion with one Nat state.
+    The actual successor and base equations are checked again below. -/
+private def minor? (env : Environment) (d : DefinitionVal) : Option DefinitionVal := do
+  guard (d.safety == .safe && d.levelParams.isEmpty && ObservationSynthesis.ordinary env d.name)
+  let .forallE _ t (.forallE _ u r _) _ := d.type | none
+  guard (t == nat && u == nat && r == nat)
+  let .lam _ _ (.lam _ _ body _) _ := d.value | none
+  guard (body.isAppOfArity ``Nat.brecOn 4)
+  let args := body.getAppArgs
+  guard (args[1]! == .bvar 1 && args[3]! == .bvar 0)
+  let .const name [] := args[2]! | none
+  guard (ObservationSynthesis.ordinary env name)
+  let some (.defnInfo k) := env.find? name | none
+  guard (candidate env k)
+  guard ((k.value.find? (·.isAppOfArity ``getElem 8)).isSome ||
+    k.value.getUsedConstants.any fun n =>
+      (env.find? n).any fun v => v.type.getForallBody.isConstOf ``String)
+  return k
+
+/-- Preserve the let bindings dominating the tail call. Refuse to
+    expose the history itself in the replacement transition. -/
+private def update (hist : Expr) : Expr → Option Expr
+  | .letE n t v b nd => return .letE n t v (← update hist b) nd
+  | .app (.proj ``PProd 0 x) a => if x == hist then some a else none
+  | _ => none
+
+private def transition (k : DefinitionVal) : MetaM Expr :=
+  withLocalDeclD `i nat fun i => withLocalDeclD `s nat fun s => do
+    let .lam _ ty _ _ := (mkApp k.value (mkApp (mkConst ``Nat.succ) i)).headBeta
+      | throwError "no natural recursion step"
+    withLocalDeclD `history ty fun hist => do
+      let arg := (mkApp3 k.value (mkApp (mkConst ``Nat.succ) i) hist s).headBeta
+      let some t ← withTransparency .all (reduceRecMatcher? arg)
+        | throwError "cannot expose successor arm"
+      let some b := update hist t.headBeta | throwError "no tail update"
+      if b.containsFVar hist.fvarId! then throwError "update observes additional history"
+      mkLambdaFVars #[i,s] b
+
+/-- Prepare the literal action tables outside a direct countdown.
+    Lifting through the original history-passing recursor would also
+    capture those tables in closures created at each step. -/
+def loopPlan (d : DefinitionVal) : MetaM (Expr × Expr) := do
+  let env ← getEnv
+  let some k := minor? env d | throwError "expected an ordinary Nat loop over fragments"
+  ObservationSpine.screen env d
+  let step ← transition k
+  let inputs ← IO.mkRef (#[] : Array Expr)
+  let (value,h) ← transformClient (some inputs) {d with value := step}
+  let tables ← inputs.get
+  if tables.isEmpty then throwError "no literal action table"
+  let base ← withLocalDeclD `z nat fun z => do mkLambdaFVars #[z] (← mkEqRefl z)
+  let succ ← withLocalDeclD `i nat fun i => withLocalDeclD `s nat fun s => do
+    mkLambdaFVars #[i,s] (← mkEqRefl (mkApp2 (mkConst d.name) i (mkApp2 step i s)))
+  let h1 := mkApp4 (mkConst ``descend_eq) (mkConst d.name) step base succ
+  match Kernel.check env (← getLCtx) h1 with
+  | .ok _ => pure ()
+  | .error .interrupted => throwInterruptException
+  | .error _ => throwError "source is not a countdown with the inferred update"
+  let proof ← mkEqTrans h1 (← mkCongrArg (mkConst ``descend) h)
+  let ty ← mkAppM ``Array #[nat]
+  let .defnInfo descent ← getConstInfo ``descend | failure
+  let out ← forallTelescope d.type fun xs _ => do
+    let mut cur := (mkAppN (mkApp descent.value value) xs).headBeta
+    for table in tables do
+      let tmp := cur
+      cur ← withLetDecl `actions ty table fun slot => do
+        mkLetFVars #[slot] (tmp.replace fun x => if x == table then some slot else none)
+    mkLambdaFVars xs cur
+  return (out,proof)
+
+def plan (d : DefinitionVal) : MetaM (Expr × Expr) := transformClient none d
 def strategy : ObservationSynthesis.Strategy := ⟨"_concat",candidate,plan⟩
+def loopStrategy : ObservationSynthesis.Strategy :=
+  ⟨"_concatLoop",fun env d => (minor? env d).isSome,loopPlan⟩
+
 end Sinter.Elab.ObservationConcat

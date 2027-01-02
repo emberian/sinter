@@ -183,6 +183,88 @@ private def literalTake? (env : CompileEnv) (args : List KExpr) : Option KExpr :
     app "Nat" "beq" [app "UInt8" "toNat" [byte],.lit (.natVal expected)]
   return .letE .anonymous (.const (.mkSimple "ByteArray") []) bytes test
 
+namespace SharedArray
+
+/-- A local variable may be the data under inspection. Do not invoke
+an unknown function supplied through the surrounding scope. -/
+private def direct : KExpr → Bool
+  | .app f a => (f matches .const .. | .app ..) && direct f && direct a
+  | .lam _ _ b => direct b
+  | .letE _ _ v b => direct v && direct b
+  | .proj _ _ x => direct x
+  | _ => true
+
+/-- Unlike trace hooks, an unrelated cast elsewhere in the library says
+nothing about this receiver. Check dependencies of the repeated input
+and include the executable implementation of every visited declaration. -/
+def independent (index : CompileEnv) (ops : OpLookup) (aliases : AliasIndex)
+    (input : KExpr) : Bool := Id.run do
+  let mut pending := (exprUsedConsts input).toArray
+  let mut seen : NameMap Unit := {}
+  let mut i := 0
+  while i < pending.size do
+    if pending.size > 8192 then return false
+    let n := pending[i]!
+    i := i+1
+    if (seen.find? n).isSome then continue
+    seen := seen.insert n ()
+    if n == .mkSimple "unsafeCast" then return false
+    if let some t := aliases.find? n then pending := pending.push t
+    if let some t := ops.implementedBy n then pending := pending.push t
+    let companion := KName.str n "_unsafe_rec"
+    if ops.hasBody companion then pending := pending.push companion
+    match index.findDecl? n with
+    | some (.defn _ _ _ v none) | some (.opaqueDecl _ _ _ (some v)) =>
+      pending := pending ++ (exprUsedConsts v).toArray
+    | _ => pure ()
+  return true
+
+
+/-- Sharing an evaluated receiver changes allocations and can change
+repeated debug and foreign observations. Check the whole loaded cone
+before enabling it, including operational bodies and explicit redirects. -/
+def allowed (env : CompileEnv) (ops : OpLookup) (aliases : AliasIndex) : Bool :=
+  ops.foreignSlots.isEmpty &&
+  ["dbgTrace","dbgTraceIfShared","dbgSleep","unsafeIO","unsafeBaseIO","unsafeEIO",
+    "unsafePerformIO","ptrEq","ptrAddrUnsafe","isExclusiveUnsafe"].all fun k =>
+      let n := KName.mkSimple k
+      (env.findDecl? n).isNone && ops.keepsBody aliases n
+
+
+structure Plan (nm : KName) (args : List KExpr) where
+  input : KExpr
+  ty : KExpr
+  body : KExpr
+  levels : List KLevel
+  replay : substBVar0 0 input body = KExpr.mkApps (.const nm levels) args
+
+def Plan.expr {nm args} (p : Plan nm args) :=
+  KExpr.letE .anonymous p.ty p.input p.body
+
+/-- Recover the receiver of a filter or sort in the generated default
+bound. A predicate must already be a lambda, and the duplicate producer
+must itself be a standard filter. Verify the entire call by substitution. -/
+def plan? (safe : KExpr → Bool) (env : CompileEnv) (nm : KName) (args : List KExpr) : Option (Plan nm args) := do
+  let filter := KName.mkStr2 "Array" "filter"
+  let sort := KName.mkStr2 "Array" "qsort"
+  guard (nm == filter || nm == sort)
+  let [elem,a,b,lo,stop] := args | none
+  let (xs,p) := if nm == filter then (b,a) else (a,b)
+  guard (p matches .lam ..)
+  let (.const producer us, [ty,.lam ..,_,_,_]) := xs.getAppFnArgs | none
+  guard (producer == filter && ty == elem)
+  guard ([nm,filter].all fun n => (env.findDecl? n).any (· matches .defn _ _ _ _ none))
+  let plan ← EraseM.SharedBound.plan? xs [lo,stop]
+  guard (direct xs && safe xs)
+  let bind := fun e => liftBVar 0 1 e
+  let ops := if nm == filter then [bind p,KExpr.bvar 0] else [KExpr.bvar 0,bind p]
+  let inner := KExpr.mkApps (.const nm us) ([bind elem] ++ ops ++ [bind lo,plan.body])
+  if replay : substBVar0 0 xs inner = KExpr.mkApps (.const nm us) args then
+    some ⟨xs,plan.ty,inner,us,replay⟩
+  else none
+
+end SharedArray
+
 /-- Specialize concrete dictionaries at the application, before erasure
     of the type and monad parameters. Unknown dictionaries fall through. -/
 def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr := do
@@ -402,7 +484,13 @@ def compilerInputs (env : KEnv) (partialOK olean : Bool) (ops : OperationalBodie
     let normalize := OleanLower.prepareIndexed kernel allowed cache
     let prepare := fun ty v => exposeState kernel 64 ty (normalize v)
     let methods := kernel.methodView opIndex redirects
-    view := {index with prepareBody := prepare, reduceApp? := Dictionary.reduce? methods}
+    let share := ops.directives.isEmpty && SharedArray.allowed index opIndex redirects
+    let safe := SharedArray.independent index opIndex redirects
+    let reduce := fun nm args =>
+      if share then
+        (SharedArray.plan? safe methods nm args).map SharedArray.Plan.expr <|> Dictionary.reduce? methods nm args
+      else Dictionary.reduce? methods nm args
+    view := {index with prepareBody := prepare, reduceApp? := reduce}
     unless ops.directives.isEmpty do
       let c ← certifiedRules env ops.directives
       view := {view with prepareBody := fun ty v => prepare ty (rewriteBody c v)}

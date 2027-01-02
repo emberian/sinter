@@ -56,3 +56,39 @@ open Sinter.Frontend.Dictionary.LiteralPrefix in
 #guard foldTests "𝄞".toUTF8 false (fun a b => a && b ())
   (fun i c => Nat.beq "".toUTF8[i]!.toNat c) == false
 end CLIOptimizationTest
+
+namespace SharedArrayTest
+open Sinter.Frontend Sinter.Frontend.Dictionary.SharedArray
+
+private def filterName := KName.mkStr2 "Array" "filter"
+private def sortName := KName.mkStr2 "Array" "qsort"
+private def testEnv : CompileEnv := CompileEnv.indexed {
+  decls := [filterName,sortName].map fun n => .defn n [] (.sort .zero) (.sort .zero) none }
+private def elem := KExpr.const (.mkSimple "Nat") []
+private def atZero := KExpr.lit (.natVal 0)
+private def size (a : KExpr) := KExpr.mkApps (.const (.mkStr2 "Array" "size") []) [elem,a]
+private def keep := KExpr.lam .anonymous elem (.const (.mkStr2 "Bool" "true") [])
+private def source (pred : KExpr := keep) :=
+  KExpr.mkApps (.const filterName [.zero]) [elem,pred,.bvar 0,atZero,size (.bvar 0)]
+private def use (a : KExpr) (stop : KExpr) :=
+  plan? (independent testEnv {} .empty) testEnv filterName [elem,keep,a,atZero,stop]
+
+#guard (use (source keep) (size (source keep))).isSome
+#guard (use (source keep) (size (.bvar 0))).isNone
+#guard (use (source keep) atZero).isNone
+#guard (use (.bvar 0) (size (.bvar 0))).isNone
+#guard (plan? (fun _ => false) testEnv filterName
+  [elem,keep,source keep,atZero,size (source keep)]).isNone
+#guard (plan? (fun _ => true) testEnv sortName
+  [elem,source keep,.lam .anonymous elem keep,atZero,
+   KExpr.mkApps (.const (.mkStr2 "Nat" "sub") []) [size (source keep),.lit (.natVal 1)]]).isSome
+#guard (let a := source (.lam .anonymous elem (.app (.bvar 1) (.bvar 0)))
+        (use a (size a)).isNone)
+#guard (let a := source (.lam .anonymous elem (.const (.mkSimple "unsafeCast") []))
+        (use a (size a)).isNone)
+#guard !allowed testEnv {foreignSlots := [(.anonymous,1)]} .empty
+#guard !allowed testEnv {} (.single (.mkSimple "dbgTraceIfShared") .anonymous)
+#guard !independent testEnv {} (.single (.mkSimple "alias") (.mkSimple "unsafeCast"))
+  (.const (.mkSimple "alias") [])
+
+end SharedArrayTest

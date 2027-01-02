@@ -260,6 +260,7 @@ private def residualStrategies := [
   route ObservationSort.strategy [``List.mergeSort],
   route ObservationReplace.strategy [``String.replace],
   route ObservationOwnership.strategy,
+  route ObservationConcat.loopStrategy [``Nat.brecOn],
   route ObservationConcat.strategy [``String.foldl,``String.foldr,``String.toList],
   route ObservationLowercase.strategy [``String.map,``String.toLower,``String.toUpper],
   route ObservationPrepared.strategy, route ObservationRuns.strategy]
