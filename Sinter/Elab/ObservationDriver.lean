@@ -254,7 +254,11 @@ private def execute (c : Config) (started : Nat) (source : Option Json)
     let olean := if c.planOnly then none else some (dir / "SinterPlan.olean")
     let prepared ← prepare olean (if c.tune.isEmpty then 0 else c.alternatives)
     let stages ← IO.mkRef (Json.mkObj [("elaborate",← ms started)])
-    let r := toJson prepared.manifest
+    -- Only the full report exposes the two import lists. Emission uses
+    -- the typed manifest, so a brief run never needs thousands of JSON
+    -- path values. Keep the original manifest for every compiler call.
+    let r := if report.isSome then toJson prepared.manifest else
+      toJson {prepared.manifest with inputs := #[], originalInputs := #[]}
     let r := source.map (r.setObjVal! "source" ·) |>.getD r
     let search := Json.mkObj [("attempts",toJson c.limit.attempts),("wakeups",toJson c.limit.wakeups),
       ("blockWidth",toJson c.limit.blockWidth),("explore",toJson c.limit.explore),
@@ -284,13 +288,15 @@ private def execute (c : Config) (started : Nat) (source : Option Json)
     unless c.planOnly do IO.FS.removeDirAll dir
 
 def run (c : Config) : IO Unit := do
-  execute c (← IO.monoNanosNow) none fun file =>
-    ObservationBuild.prepare c.app c.entry c.laws file c.limit
+  execute c (← IO.monoNanosNow) none fun file n =>
+    ObservationBuild.prepare c.app c.entry c.laws file c.limit n (writeOnMiss := false)
 
 def runLoaded : Host := fun env c started =>
-  execute c started none fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
+  execute c started none fun file n =>
+    ObservationBuild.prepareIn env c.app c.entry file c.limit n (writeOnMiss := false)
 
 def runSource : SourceHost := fun env c started trace =>
-  execute c started (some trace) fun file => ObservationBuild.prepareIn env c.app c.entry file c.limit
+  execute c started (some trace) fun file n =>
+    ObservationBuild.prepareIn env c.app c.entry file c.limit n (writeOnMiss := false)
 
 end Sinter.Elab.ObservationDriver

@@ -35,7 +35,7 @@ structure Prepared where
     and requested law set, with no local declarations. -/
 def prepareIn (env : Environment) (app root : Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
-    (alternatives : Nat) : IO Prepared := do
+    (alternatives : Nat) (writeOnMiss := true) : IO Prepared := do
   let ctx : Core.Context := {
     fileName := "<SinterPlan>", fileMap := default, options := ObservationDriver.options,
     maxRecDepth := 8192}
@@ -43,7 +43,10 @@ def prepareIn (env : Environment) (app root : Name)
   let (result, state, _) ← run.toIO ctx {env := env.setMainModule `SinterPlan}
   for msg in state.messages.toList do
     if msg.severity == .error then throw <| IO.userError (← msg.toString)
-  if let some path := olean then writeModule state.env path
+  -- Native fallback reads the original inputs directly. A caller that
+  -- requested an explicit module still receives one even on a miss.
+  if let some path := olean then
+    if writeOnMiss || result.plan.selected != root then writeModule state.env path
   return ⟨result,fun left right threshold => do
     let some path := olean | throw (IO.userError "dispatch requires a compiled module")
     let switch := result.switch app left right threshold
@@ -58,9 +61,9 @@ def prepareIn (env : Environment) (app root : Name)
     invocation. Load serially from a single build. -/
 def prepare (app root : Name) (laws : Array Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)
-    (alternatives : Nat) : IO Prepared := do
+    (alternatives : Nat) (writeOnMiss := true) : IO Prepared := do
   let env ← IO.withStdout (← IO.getStderr) (load app laws ObservationDriver.options)
-  prepareIn env app root olean limit alternatives
+  prepareIn env app root olean limit alternatives writeOnMiss
 
 def plan (app root : Name) (laws : Array Name)
     (olean : Option System.FilePath) (limit : ObservationAuto.Limits)

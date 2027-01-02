@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Linux x86-64. Build sinterc and Sinter.Elab.ObservationDriver first.
+# Linux x86-64. Build sinterc and sinter-optimize first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$(mktemp -d)

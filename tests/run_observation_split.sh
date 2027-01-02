@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Run under lake env after building Sinter.Elab.ObservationDriver and sinterc.
+# Run under lake env after building sinter-optimize and sinterc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]] || exit 2

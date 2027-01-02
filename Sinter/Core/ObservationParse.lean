@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
-import Std
 
 /-! Recognize a traversal by its effect on a terminal list observation.
     An instance supplies the cursor action and proofs of its local behaviour.

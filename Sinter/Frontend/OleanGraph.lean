@@ -189,8 +189,9 @@ theorem objectEnd_le_size (r : OleanRegion) (off : Nat) : r.objectEnd off ≤ r.
   · exact Nat.min_le_left _ _
 
 private def resolveOffset (r : OleanRegion) (p : UInt64) : Option Nat :=
-  let parts := if r.parts.isEmpty then [(r.hdr,0)] else r.parts
-  parts.findSome? fun (h, start) =>
+  if r.parts.isEmpty then
+    if checkCompactPtr r.hdr p then some (p.toNat - r.hdr.baseAddr.toNat) else none
+  else r.parts.findSome? fun (h, start) =>
     if checkCompactPtr h p then some (start + (p.toNat - h.baseAddr.toNat)) else none
 
 /-- Translate a persistent object pointer to a unique offset across the
@@ -263,7 +264,7 @@ private theorem rdU8Safe_eq : directByte = packedRead := by
   lo.toUInt64 ||| (hi.toUInt64 <<< 32)
 
 /-- Read and validate the 8-byte persistent `lean_object` header at a relocated pointer. -/
-def readObjHdr (r : OleanRegion) (p : UInt64) :
+@[inline] def readObjHdr (r : OleanRegion) (p : UInt64) :
     Except OleanDecodeError (Nat × CompactObjectHeader) := do
   let off ← r.relocatePtr p
   if h8 : off + 8 ≤ r.regionEnd then
@@ -763,6 +764,11 @@ structure DecodeCache where
   -- One dependency DAG per expression root, including memo hits.
   refs : List ConePrune.Plan := []
   deriving Inhabited
+
+/-- Fresh for each file, never shared between address spaces. The
+structural trie remains the default for kernel-reduced fixtures. -/
+@[inline] private def DecodeCache.forFile : DecodeCache :=
+  ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
 
 /-- Iota-strict state+error monad for `.olean` DAG decoding (`0` `StateT` WHNF blowup). -/
 structure OleanM (α : Type) where
@@ -1918,6 +1924,76 @@ def routeHash : KName → UInt64
 
 private abbrev Routes := Std.HashMap UInt64 (List Nat)
 
+/-- Public keys are routing hints. Preserve every occurrence, including
+duplicate declarations, in reverse insertion order. A chain cell stores
+the hash unboxed with its module ordinal and next link. -/
+private inductive RouteBucket where
+  | empty
+  | row (key : UInt64) (owner : Nat) (prev : RouteBucket)
+  deriving Inhabited
+
+private def RouteBucket.collect (key : UInt64) (acc : List Nat) : RouteBucket → List Nat
+  | .empty => acc.reverse
+  | .row k i next => collect key (if key == k then i :: acc else acc) next
+
+private abbrev ManifestRoutes := Array RouteBucket
+
+private def bucketOf (key : UInt64) (size : Nat) := key.toUInt32.toNat % size
+
+private def routeFiles (routes : ManifestRoutes) (key : UInt64) : List Nat :=
+  ((routes[bucketOf key routes.size]?).getD .empty).collect key []
+
+private def addOwner (routes : ManifestRoutes) (key : UInt64) (i : Nat) : ManifestRoutes :=
+  routes.modify (bucketOf key routes.size) (.row key i)
+
+private def addFiles (routes : ManifestRoutes) (i : Nat) (keys : Array UInt64) : ManifestRoutes :=
+  keys.foldl (fun m k => addOwner m k i) routes
+
+private theorem RouteBucket.collect_acc (b : RouteBucket) (key : UInt64) (acc : List Nat) :
+    b.collect key acc = acc.reverse ++ b.collect key [] := by
+  induction b generalizing acc with
+  | empty => simp [collect]
+  | row k i b ih =>
+    simp only [collect]
+    by_cases h : key == k
+    · simp only [h, ↓reduceIte]
+      rw [ih (i :: acc), ih [i]]
+      simp
+    · simp only [ite_eq_right h]
+      exact ih acc
+
+/-- A bucket collision changes no other result. A repeated identical
+key contributes the new owner even if that ordinal is already present. -/
+private theorem addOwner_lookup (routes : ManifestRoutes) (h : 0 < routes.size)
+    (key query : UInt64) (i : Nat) :
+    routeFiles (addOwner routes key i) query =
+      if query == key then i :: routeFiles routes query else routeFiles routes query := by
+  have hi : bucketOf query routes.size < routes.size := Nat.mod_lt _ h
+  simp only [routeFiles,addOwner,Array.size_modify,Array.getElem?_modify,
+    Array.getElem?_eq_getElem hi]
+  by_cases eq : query = key
+  · subst query
+    simp [RouteBucket.collect, RouteBucket.collect_acc _ _ [i]]
+  · have ne : (query == key) = false := by simp [eq]
+    split <;> simp [RouteBucket.collect,ne]
+
+
+/-- Routing after a complete file agrees with prepending its ordinal
+at every matching occurrence, including duplicate names. -/
+private theorem addFiles_lookup (routes : ManifestRoutes) (h : 0 < routes.size)
+    (query : UInt64) (i : Nat) (keys : Array UInt64) :
+    routeFiles (addFiles routes i keys) query =
+      keys.toList.foldl (fun owners k => if query == k then i :: owners else owners)
+        (routeFiles routes query) := by
+  unfold addFiles
+  rw [← Array.foldl_toList]
+  generalize keys.toList = ks
+  induction ks generalizing routes with
+  | nil => rfl
+  | cons k ks ih =>
+    simp only [List.foldl_cons]
+    rw [ih _ (by simpa [addOwner] using h), addOwner_lookup routes h k query i]
+
 private structure Source where
   path : String
   pub : OleanRegion
@@ -1927,8 +2003,9 @@ private structure Source where
 
 /-- A route may overapproximate visible rewrites. Deciding whether the
 proof survived export is deferred until the carrier is actually opened. -/
-private def catalog (path : String) (r : OleanRegion) (compileRules : Bool) :
+private def catalog (path : String) (bin : ByteArray) (hdr : OleanV4Header) (compileRules : Bool) :
     OleanM (Array UInt64 × Source) := do
+  let r : OleanRegion := ⟨bin,hdr,directByte,[]⟩
   let root ← liftOlean (r.readCtor r.hdr.rootObjectPtr "ModuleData")
   let ⟨isMod, names, _,_⟩ ← moduleArrays r root
   if !isMod then return (#[],⟨path,r,names.size,false,[]⟩)
@@ -1937,7 +2014,7 @@ private def catalog (path : String) (r : OleanRegion) (compileRules : Bool) :
   let mut keys := Array.emptyWithCapacity names.size
   for h : i in [:names.size] do
     let p := names.get i h.upper
-    let c ← liftOlean (r.readCtor p "Name")
+    let c ← liftOlean (inline <| r.readCtor p "Name")
     if c.hdr.other != 2 || c.scalarLen < 8 || !(c.hdr.tag == 1 || c.hdr.tag == 2) then
       throw (.unexpectedTag c.off c.hdr.tag "Name.str or Name.num")
     if h : c.off + 32 ≤ r.bin.size then
@@ -1956,7 +2033,7 @@ private def exportedRules (src : Source) : OleanM (List KCsimpRule) := do
   let mut stripped : Names := .small []
   for valid : i in [:names.size] do
     let p := names.get i valid.upper
-    let c ← liftOlean (r.readCtor p "Name")
+    let c ← liftOlean (inline <| r.readCtor p "Name")
     if h : c.off + 32 ≤ r.bin.size then
       let key := r.rdU64LeSafe (c.off + 24) h
       if witnesses.any (·.1 == key) then
@@ -1999,7 +2076,7 @@ private def readPublic (path : String) (snapshot : Option ByteArray := none) : I
 private def readSource (path : String) (compileRules : Bool)
     (snapshot : Option ByteArray := none) : IO (Array UInt64 × Source) := do
   let r ← readPublic path snapshot
-  return (← checked path ((catalog path r compileRules).run {})).1
+  return (← checked path ((catalog path r.bin r.hdr compileRules).run DecodeCache.forFile)).1
 
 /-- Project contract discovery and the cone walk share one snapshot.
 An empty array records the absence of companions at the time of the read. -/
@@ -2193,10 +2270,10 @@ private def openSource (src : Source) (explicit compileRules : Bool) (file : Nat
         let priv ← IO.FS.readBinFile (path ++ ".private")
         checked path (companionRegion src.pub.bin server priv)
       else pure src.pub
-  let initial : DecodeCache := ⟨.hashed {}, .hashed {}, .hashed {}, .hashed {}, []⟩
+  let initial := DecodeCache.forFile
   let visible ← if !compileRules then pure (some []) else
     if r.parts.isEmpty || explicit then pure none
-    else do pure (some (← checked path ((exportedRules src).run {})).1)
+    else do pure (some (← checked path ((exportedRules src).run DecodeCache.forFile)).1)
   let ((f,next),cache) ← checked path ((indexModule r file idx visible logical).run initial)
   return ({ f with cache, path },next,if r.parts.isEmpty then 0 else 2)
 
@@ -2287,12 +2364,13 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
   -- Use the observed route counts, including rewrite heads. A fresh
   -- import can contribute the entire toolchain in this batch.
   let capacity := rows.foldl (fun n row => n + row.keys.size) 0
-  let mut routes : Routes := Std.HashMap.emptyWithCapacity capacity
+  -- Roughly two entries per bucket. Keep one bucket for the empty manifest.
+  let mut routes : ManifestRoutes := Array.replicate (capacity / 2 + 1) .empty
   for row in rows do
     let i := paths.size + sources.size
     let some src := row.source | throw (IO.userError "missing public module")
     reads := reads + 1
-    routes := addRoutes routes i row.keys
+    routes := addFiles routes i row.keys
     indexed := indexed + src.count
     if !src.isMod || required.contains src.path then load := i :: load
     sources := sources.push src
@@ -2314,7 +2392,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
     for n in q.pending do
       let owner := match n with | .str p "_unsafe_rec" => p | _ => n
       let key := routeHash owner
-      for i in routes.getD key [] ++ (lib.map (·.index.lookup key)).getD [] do
+      for i in routeFiles routes key ++ (lib.map (·.index.lookup key)).getD [] do
         if !loaded.contains i then load := i :: load
       if let some suffix := privateModule? owner then
         if prior.contains suffix then continue
@@ -2365,7 +2443,7 @@ def decodeOleanConeLazy (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOpti
       if idx.slots.contains n || idx.imported.slots.contains n then true
       else
         let key := routeHash n
-        (routes.getD key [] ++ (lib.map (·.index.lookup key)).getD []).any (fun i => !loaded.contains i) ||
+        (routeFiles routes key ++ (lib.map (·.index.lookup key)).getD []).any (fun i => !loaded.contains i) ||
         (privateModule? n).any (fun suffix => !routed.contains suffix && (List.range count).any fun i =>
           if loaded.contains i then false else
           let path := if i < paths.size then paths[i]! else (sources[i-paths.size]?).map (·.path) |>.getD ""

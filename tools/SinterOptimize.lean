@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Elab.ObservationOptions
-import Lean.Compiler.InitAttr
+import tools.ObservationImports
 open Sinter.Elab.ObservationDriver
 open Lean System
 
@@ -34,7 +34,7 @@ private unsafe def lakeEnv (app : Name) (manifest : FilePath) : IO Environment :
   let mut expected : Std.HashSet String := {}
   for file in ← IO.FS.lines manifest do
     expected := expected.insert (← IO.FS.realPath file).toString
-  let core := ((← findSysroot) / "lib" / "lean").toString ++ "/"
+  let core := (← findSysroot) / "lib" / "lean"
   let some bin := (← IO.appPath).parent | throw (IO.userError "missing planner directory")
   let some provider := bin.parent | throw (IO.userError "missing planner installation")
   let library := provider / "lib" / "lean"
@@ -42,21 +42,7 @@ private unsafe def lakeEnv (app : Name) (manifest : FilePath) : IO Environment :
   let imports := importsFor app #[]
   withImporting do
     let (_,state) ← (importModulesCore imports).run
-    let preview ← finalizeImport state imports options (leakEnv := false) (loadExts := false)
-    let some owner := preview.getModuleIdxFor? `main | throw (IO.userError "no main")
-    unless preview.getModuleIdx? app == some owner do
-      throw (IO.userError "main is not defined by the executable module")
-    let initializers := getRegularInitAttrModIdxs preview
-    let mut remaining := expected
-    for mod in preview.header.moduleNames, i in [:preview.header.moduleNames.size] do
-      let path ← findOLean mod
-      if path.toString.startsWith core || path.toString.startsWith (library.toString ++ "/") then
-        continue
-      let key := (← IO.FS.realPath path).toString
-      unless remaining.contains key do throw (IO.userError s!"untracked planner input {path}")
-      remaining := remaining.erase key
-      if initializers.contains i then throw (IO.userError s!"project initializer in {mod}")
-    unless remaining.isEmpty do throw (IO.userError "planner input set differs from Lake")
+    Sinter.Tools.checkInputs state imports options app expected core library
     enableInitializersExecution
     finalizeImport state imports options (leakEnv := false) (loadExts := true)
 

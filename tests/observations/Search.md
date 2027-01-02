@@ -200,7 +200,7 @@ The session and the build tool share [one entry planner](../../Sinter/Elab/Obser
 For example, build the [dispatch fixture](Dispatch.lean) and open a session on it.
 
 ```sh
-lake build Sinter.Elab.ObservationDriver Sinter.Elab.ObservationSession Sinter.Core.ObservationDifference sinterc
+lake build sinter-optimize Sinter.Elab.ObservationSession Sinter.Core.ObservationDifference sinterc
 lake env lean -o tests/observations/Dispatch.olean tests/observations/Dispatch.lean
 LEAN_PATH=. lake env lean --run tools/ObservationSession.lean tests.observations.Dispatch
 ```

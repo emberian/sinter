@@ -26,7 +26,7 @@ lean_lib «Arm» where
 lean_lib «ZellicX86» where
 lean_lib «Sinter» where
 lean_lib «SinterTools» where
-  roots := #[`tools.SinterTerminal]
+  roots := #[`tools.SinterTerminal, `tools.ObservationImports]
 
 /-- In-process Lean IR compiler. Resolve Lean symbols from the running executable
     so a statically relinked Lean does not load a second runtime. -/
