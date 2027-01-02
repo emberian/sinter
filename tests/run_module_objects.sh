@@ -154,6 +154,48 @@ refuse() {
   if "$@" >out.log 2>&1; then echo "unexpected success: $*" >&2; exit 1; fi
   test ! -e invalid
 }
+# A signature and code for the logical body cannot implement the runtime
+# override. Lake otherwise accepts this object and never gets to the
+# operational whole-program route.
+cat > Override.lean <<'EOF'
+def real (x : Nat) := x + 42
+@[implemented_by real] def logical (x : Nat) := x + 1
+def client (x : Nat) := logical x
+def independent (x : Nat) := x + 99
+EOF
+"$toolchain/bin/lean" -o Override.olean Override.lean
+: > empty-imports
+refuse_override() {
+  refuse "$compiler" compile-mod Override.olean "$@" -o refused.sinter.o
+  grep -q 'implemented_by logical' out.log
+  test ! -e refused.sinter.o
+  test ! -e refused.sinter.rmeta
+}
+refuse_override
+refuse_override --thinlto
+for entry in logical client; do
+  refuse_override --bundle empty-imports --entry "$entry"
+  "$compiler" compile-mod Override.olean --bundle empty-imports --entry "$entry" \
+    --allow-partial -o "override-$entry.sinter.o"
+  "$compiler" link-mods "override-$entry.sinter.o" --entry "$entry" -o "override-$entry"
+  test "$("./override-$entry" 1)" = 43
+done
+# A closed bundle takes the chosen cone only, even in the same file.
+"$compiler" compile-mod Override.olean --bundle empty-imports --entry independent -o independent.sinter.o
+"$compiler" link-mods independent.sinter.o --entry independent -o independent
+test "$(./independent 1)" = 100
+# An ordinary recursive companion is not an explicit override.
+cat > Recursive.lean <<'EOF'
+def loop : Nat → Nat → Nat
+  | 0, s => s
+  | n+1, s => loop n (s+1)
+def run (n : Nat) := loop n 4
+EOF
+"$toolchain/bin/lean" -o Recursive.olean Recursive.lean
+echo "$toolchain/lib/lean/Init/Prelude.olean" > prelude-imports
+"$compiler" compile-mod Recursive.olean --bundle prelude-imports --entry run -o recursive.sinter.o
+"$compiler" link-mods recursive.sinter.o --entry run -o recursive
+test "$(./recursive 17)" = 21
 for bad in short suffix badheader badcode BaseMismatch BaseSlab Other Arm; do
   refuse link "$bad" Middle invalid
   grep -q "link failed" out.log

@@ -314,6 +314,17 @@ def frameBytes (numSpills : UInt16) (numSpill128 : UInt16 := 0) : Nat :=
   let base := if raw % 16 == 0 then raw else raw + 8
   base + 16 * s128.toNat
 
+/-- Check each assigned slot, including sparse plans supplied by alternative
+    allocators. X29-relative word accesses have 12 scaled bits. The low
+    half of a vector can also be read by a word load in `loadVRegInto`,
+    so its aligned start must fit the same range. The incoming/outgoing
+    argument area has a separate large-offset sequence in `stackWord`. -/
+def frameEncodable (plan : AllocPlan) : Bool :=
+  plan.locs.all fun
+    | .spill s => s < plan.numSpills && spillByteOff s < 32768
+    | .spill128 s => s < plan.numSpill128 && spill128ByteOff plan.numSpills s < 32768
+    | _ => true
+
 def loadVRegInto (plan : AllocPlan) (r : VReg) (dst : AReg) : Encoding :=
   match plan.locOf r with
   | .physGpr p  => encMov64 dst (physGprOf p)
@@ -493,7 +504,7 @@ def entryValid (plan : AllocPlan) (args : List VReg) : Bool :=
   let args := args.take 7
   let moves := entryMoves plan args
   let out := moves.foldl (transfer plan) (initialOrigins plan)
-  moves.length ≤ 14 && moves.all (fun m => m.1.toNat < 31) &&
+  frameEncodable plan && moves.length ≤ 14 && moves.all (fun m => m.1.toNat < 31) &&
     args.zipIdx.all fun (r,i) =>
       plan.locOf r == .erased || out.value r == some (BitVec.ofNat 5 (i+1))
 
@@ -1622,6 +1633,7 @@ private def emitImage (heap : Bool) (m : SinterModule) (decoded : Array DecodedF
   let nf := m.funcs.size
   let start := seed.funcs.size
   guard (decoded.size + start == nf)
+  guard (seed.funcs.all fun w => frameEncodable w.alloc)
   -- Reserve one buffer including the prefix. Writers record fixup PCs
   -- directly in module coordinates, including table displacements.
   let capacity := decoded.foldl (fun n d => n + d.blocks.foldl (fun k b => k + 16 * b.size) 32) seed.buf.size

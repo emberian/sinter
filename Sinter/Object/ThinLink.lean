@@ -79,9 +79,21 @@ private def lower (imports : Nat) (ds : List AnfFunDecl) : SinterModule :=
   let first := processRuntime.size + imports
   prepareProcedures m first
 
+/-- A strict object uses the logical environment. Its interface cannot tell
+    the linker to redirect a worker to a different implementation. The cone
+    reader has already restricted implemented_by to the selected exports
+    and their dependencies. Ordinary recursion companions need no such
+    redirect and do not by themselves prevent independent compilation. -/
+private def checkStrictInputs (ops : OperationalBodies) : Except String Unit := do
+  if let (src,dst) :: _ := ops.implementedBy then
+    throw s!"implemented_by {src} → {dst} requires operational compilation"
+  unless ops.foreignSlots.isEmpty do
+    throw "process-local foreign slots cannot be linked independently"
+
 def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
     (env : KEnv) (ops : OperationalBodies) (roots : List KName) (entryABI : EntryABI) :
     Except String ModuleObject := do
+  checkStrictInputs ops
   unless inputs.all (·.isa == isa) do throw "incompatible dependency target"
   let some imports := (inputs.flatMap (·.exports)).mapM readExport
     | throw "invalid dependency interface"
@@ -124,6 +136,7 @@ def compileModule (isa : ISA) (thin : Bool) (inputs : List Interface)
 -- type declarations or reductions that are absent from module interfaces.
 private def compileBundle (isa : ISA) (env : KEnv) (ops : OperationalBodies)
     (entry : KName) (entryABI : EntryABI) (partialOK : Bool) : Except String ModuleObject := do
+  unless partialOK do checkStrictInputs ops
   let some (.defn _ [] ty ..) := env.findDecl? entry | throw "missing monomorphic entry"
   let some (arity,out) := entryABI ty | throw "unsupported bundled entry type"
   let a ← (Dictionary.lowerIndexed env [(entry.toString,entry)] processRuntime 2048

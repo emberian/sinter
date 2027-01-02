@@ -1089,6 +1089,8 @@ private def linkArm64 (m : SinterModule) (heap : Bool) (seed : NativeImage Arm64
   let (bs,fs,obs) ← splice seed pieces m (if heap then some policy else none)
       (·.entryOff) (fun w pc bs => { w with entryOff := pc, blkOffs := bs }) fun t pc blocks =>
       ⟨t.witness.1,pc,blocks⟩
+  -- A resident template or runtime prefix may bypass fresh entry validation.
+  guard (fs.all fun w => Arm64.frameEncodable w.alloc)
   return (bs,⟨fs,obs⟩)
 
 

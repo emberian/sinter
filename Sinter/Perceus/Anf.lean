@@ -3399,9 +3399,14 @@ private def restoreScope (scope : Scope) : LowerM Unit :=
 
 def pushArgRegs (rs : List VReg) : LowerM (UInt16 × UInt8) := do
   let s ← get
-  let off := s.argWords.size.toUInt16
-  set (s.pushWords rs)
-  return (off, rs.length.toUInt8)
+  let n := rs.length
+  -- Keep the projected wire fields and record rejection separately.
+  -- A wrapped offset could otherwise name an earlier, valid argument row.
+  let err := if n > 255 then some "SSA argument count exceeds UInt8"
+    else if s.argWords.size > 65535 then some "SSA argument offset exceeds UInt16"
+    else s.failure?
+  set {s.pushWords rs with failure? := err}
+  return (s.argWords.size.toUInt16, n.toUInt8)
 
 def emitSlot (sl : SinterSlot) : LowerM Unit :=
   modify fun s => { s with ops := s.ops.push sl }
@@ -6627,6 +6632,21 @@ private def canonicalizeFuncBlocks (st : LowerSt) :
       | other => other).toArray
     (newBlocks, newSlots, st.args mapBlk)
 
+private def loweringError? (s : LowerSt) : Option String :=
+  if s.regs.size > 65535 then some "SSA register count exceeds UInt16"
+  else if s.blocks.size > 65536 then some "SSA block index exceeds UInt16"
+  else if s.ops.size > 0xffffffff then some "SSA instruction count exceeds UInt32"
+  else s.failure?
+
+-- The generated apply procedures write argument rows through the same
+-- encoder as user code and must refuse the same unrepresentable rows.
+private def finishApply (name : String) (arity : Nat) (st : LowerSt) : SinterFunc :=
+  if let some msg := loweringError? st then
+    SinterFunc.ofSlots (name ++ ": " ++ msg) 0 .i64 #[] #[] #[] #[]
+  else
+    let (blocks,slots,args) := canonicalizeFuncBlocks st
+    SinterFunc.ofSlots name arity.toUInt8 .i64 st.regTypes blocks slots args
+
 private abbrev PapTarget := AnfFunDecl × Nat
 
 /-- The arity check fixes the capture count for a whole group. Release
@@ -6739,9 +6759,7 @@ private def buildLeaf (base : Nat) (chunk : ApplyChunk) : SinterFunc :=
       let args ← takeCaptures chunk.arity clos uniq rs.tail
       dispatchCalls base idx args chunk.targets
   let (_,st) := act.run { baseFuncs := base }
-  let (blocks,slots,args) := canonicalizeFuncBlocks st
-  SinterFunc.ofSlots s!"__sinter_apply_leaf_{chunk.proc}" arity.toUInt8 .i64
-    st.regTypes blocks slots args
+  finishApply s!"__sinter_apply_leaf_{chunk.proc}" arity st
 
 private def emitApplyDispatch (base : Nat) (clos index arity uniq : VReg)
     (supplied : List VReg) (targets : List PapTarget) (chunks : List ApplyChunk) : LowerM Unit := do
@@ -6857,8 +6875,7 @@ private def buildUnary (baseFuncs : Nat) (cands : List PapTarget)
     let supplied := [arg]
     emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied cands chunks
   let (_, st) := act.run { baseFuncs }
-  let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st
-  SinterFunc.ofSlots "__sinter_apply_1" 2 .i64 st.regTypes cBlocks cSlots cArgs
+  finishApply "__sinter_apply_1" 2 st
 
 /-- The exact path transfers captures once. Other applications retain
     the unary semantics, including when the first result is a closure. -/
@@ -6886,8 +6903,7 @@ private def buildMulti (base k : Nat) (unary : UInt16)
     let cands := targets.filter fun (d,_) => k <= d.params.length
     emitApplyDispatch base clos index arity uniq args cands chunks
   let (_,st) := act.run { baseFuncs := base }
-  let (blocks,slots,args) := canonicalizeFuncBlocks st
-  SinterFunc.ofSlots ("__sinter_apply_" ++ toString k) (k+1).toUInt8 .i64 st.regTypes blocks slots args
+  finishApply ("__sinter_apply_" ++ toString k) (k+1) st
 
 private structure PapUses where
   targets : ByteArray := .empty
@@ -7030,7 +7046,7 @@ def lowerWithOrigins (enabled : Bool) (table : ClosedTable)
   let (_, st) := act.run { baseFuncs := runtimeSize, profileHeap, applyFnIdx, applyTwo, applyThree, wideArgs, decls, dropFn,
                             closed := { enabled, table },
                             layout := idx }
-  if let some msg := st.failure? then
+  if let some msg := loweringError? st then
     ([], SinterFunc.ofSlots (d.name ++ ": " ++ msg) 0 .i64 #[] #[] #[] #[], table)
   else
   let (cBlocks, cSlots, cArgs) := canonicalizeFuncBlocks st

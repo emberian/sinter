@@ -25,6 +25,23 @@ include structural checks and native regressions. These are different
 levels of assurance. A checked instruction stream also needs correct
 runtime and representation assumptions.
 
+## Native release capacity
+
+A single array can enqueue every distinct child before the next pop.
+The [native launchers](../../Sinter/Object/NativePorts.lean) reserve a
+1 GiB heap and a 512 MiB work view using demand-paged mappings. This
+changes the virtual address space required by a process. Physical use
+depends on which pages it touches. Allow additional address space for
+code, the stack and other mappings.
+
+The capacity argument assumes distinct pending shells occupying at least
+16 bytes each. Each queue entry uses eight bytes. The first 128 reserved
+heap bytes leave enough room for the 48-byte return area in the work view.
+The runtime retains its overflow trap for undersized or invalid views.
+The [fanout regression](../run_release_fanout.sh) checks process exit
+status as well as output for both shared and distinct children. These
+arena sizes apply to the native launchers. Wasm has its own memory layout.
+
 ## Counting work
 
 Use [the wide suite](../wide/README.md) to compare matched inputs and

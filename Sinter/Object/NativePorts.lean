@@ -3,6 +3,7 @@ import Sinter.Object.DebugSym
 import Sinter.Backend.X64
 import Sinter.Backend.Arm64
 import Sinter.Perceus.ByteLayout
+import Sinter.Perceus.ReturnABI
 import Sinter.Runtime.FlightLayout
 import Sinter.Object.Sha256
 
@@ -57,6 +58,20 @@ end Sinter.Object.Elf64Exe
 
 namespace Sinter.Object.NativePorts
 open Sinter.Backend DebugSym
+
+/-- Native launchers use anonymous, demand-paged mappings. The work view
+    needs space for one pointer per distinct minimum-sized allocation.
+    A single wide parent can enqueue all its children before another pop. -/
+def heapBytes : Nat := 2^30
+def workBytes : Nat := heapBytes / 2
+
+/-- Capacity for a well-formed queue of distinct shells. The heap's first
+    128 reserved bytes more than cover the work view's return-area prefix. -/
+theorem work_capacity (queued : Nat) (fits : 128 + 16 * queued ≤ heapBytes) :
+    Perceus.ReturnABI.dropBase.toNat + 8 * queued ≤ workBytes := by
+  have h : Perceus.ReturnABI.dropBase.toNat = 48 := by decide
+  unfold workBytes
+  omega
 
 namespace X64Asm
 open X64
@@ -668,6 +683,11 @@ private def arena (off : Int) (n : UInt64) : List Encoding :=
   mapAnon n 3 ++ [store rsp rax off, store rsp rsi (off+16), decR rsi, store rsp rsi (off+8),
     store rsp rdi (off+24)]
 
+private def initialArenas : List Encoding :=
+  arena 0 heapBytes.toUInt64 ++
+    [imm rsi 128, store rax rsi 0, imm rsi heapBytes.toUInt64, store rax rsi 8] ++
+    arena 32 workBytes.toUInt64
+
 private def pc (off : Nat) := imm rax (base + codeOff + off).toUInt64
 private def invoke (off : Nat) := pc off ++ callReg rax
 
@@ -699,8 +719,7 @@ def start (cfg : Launch) : Option ByteArray := do
   let setup := [mov r12 rsp] ++ mapAnon (stack+skip).toUInt64 0 ++
     [lea rdi (atReg rax skip), imm rsi stack.toUInt64, imm rdx 3, imm rax 10, syscall,
      testR rax rax, jne .fault, lea rsp (atReg rdi (stack-128))] ++
-    arena 0 1073741824 ++ [imm rsi 128, store rax rsi 0, imm rsi 1073741824, store rax rsi 8] ++
-    arena 32 33554432
+    initialArenas
   -- r12 still points to the initial stack. Skip argc, argv and its
   -- terminator. The borrowed vector stays valid for the process lifetime.
   let saveEnv := [load rax r12 0, lea rax (indexed r12 rax 16 3), store rsp rax 104]
@@ -780,8 +799,7 @@ def numericStart (cfg : Launch) : Option ByteArray := do
   let loads := ([rsi,rdx,rcx,r8,r9].take cfg.arity).zipIdx.map fun (r,i) =>
     load r rsp (64+8*i)
   let init := [mov r12 rsp,encStackAlloc 4224,cmpMem (atReg r12 0) (cfg.arity+1).toUInt8,jne .invalid] ++
-    arena 0 1073741824 ++ [imm rsi 128,store rax rsi 0,imm rsi 1073741824,store rax rsi 8] ++
-    arena 32 33554432 ++ [imm r13 0]
+    initialArenas ++ [imm r13 0]
   let run := [mov rdi rsp] ++ loads ++ [invoke cfg.entry,mov r12 rax,load rbx rsp 0]
   let release := [mov rdi rsp,mov rsi r12,invoke cfg.drop,mov rdi rsp,imm rsi (-1),
     invoke cfg.drain,load rax rsp 0,cmpMem (atReg rax 16) 0,jne .fault,imm rdi 0,finish cfg]
@@ -824,8 +842,8 @@ the arena table, argc, argv and envp. It returns an unboxed exit status. The six
 leaf stubs immediately preceding user code use the kernel register ABI. -/
 def startup (entry : Nat) : Option (ByteArray × Symbols) := do
   let setup := encMov64 20 0 ++ encMov64 21 1 ++ encMov64 22 2 ++ word (encAddSubImm true true xsp xsp 64) ++
-    mapArena 1073741824 0 ++ encMovImm64 2 128 ++ word (encStr64UOff 2 0 0) ++
-    word (encStr64UOff 1 0 8) ++ mapArena 33554432 32 ++
+    mapArena heapBytes.toUInt64 0 ++ encMovImm64 2 128 ++ word (encStr64UOff 2 0 0) ++
+    word (encStr64UOff 1 0 8) ++ mapArena workBytes.toUInt64 32 ++
     encMov64 0 xsp ++ encMov64 1 20 ++ encMov64 2 21 ++ encMov64 3 22 ++
     Encoding.fix (.func 1) (.imm26 (encBl 0)) ++ unixCall 1 ++ word encBrk
   let fail := encMovImm64 0 1 ++ unixCall 1 ++ word encBrk
