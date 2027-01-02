@@ -14,7 +14,8 @@ backwards reasoning about suspended OpenNbe eliminations.
 
 [Source observations at machine exits](Postconditions.md) explains
 forward and backward transport, the common-source requirement for
-multiple answers and the native projection example.
+multiple answers, changes of effect handler, the local storage sharing
+check and the native projection example.
 
 ## Compile an existing entry
 
@@ -151,6 +152,29 @@ count measures avoided substitutions, not their cost. For example, compare
 the `LeanExpr->ANF` phase, the final text and execution on the same input
 before crediting a change to specialization.
 
+### Learn which experiments deserve measurement first
+
+Collect one JSON summary per line from `sinter-optimize --brief --tune N`
+on trusted workloads. Use comparable CPU budgets and inputs. Run
+`lean --run tools/ObservationPriority.lean summaries.jsonl` on the build host.
+The [priority tool](../../tools/ObservationPriority.lean) compares each
+plan's original and selected images even when another image won tuning.
+It skips absent and byte-identical replacements.
+
+The tool learns a ranking by minimizing pairwise regret. Each pair represents
+a choice of which experiment to try first assuming equal experiment costs.
+Getting the order wrong costs the difference in CPU savings. Ties cost half
+that difference. The sum measures ranking errors across the input file.
+Repeated workloads contribute repeated comparisons.
+
+The first group can use counts available after planning, including the
+strategy tags in the brief report (up to eight). The second uses emitted
+text sizes. The collision count shows how often **all** scores available
+at that stage agree. Any ranking restricted to those scores incurs at
+least the reported tie loss under fair tie breaking. This can reveal a
+missing observation such as loop trip count. The result is an offline fit.
+It never authorizes a rewrite, skips a proof or overrides measured tuning.
+
 ### Compare fresh compilation with stock Lean
 
 From a source root, supply the entry, a test input and the application's
@@ -220,6 +244,7 @@ Several local strategies target the point where work becomes necessary.
 
 | Tag | Opportunity | Boundary |
 |---|---|---|
+| [`_context`](../../Sinter/Elab/ObservationContext.lean) | Specialize a question inside a tail loop using the fixed data supplied by the caller. | Bounded residue and Boolean decisions, with checked base and step equations. Leaves the changing state and iteration count dynamic. |
 | [`_index`](../../Sinter/Elab/ObservationIndex.lean) | Convert a captured list to an array once for changing indices. | All uses must admit replacement. Out-of-range reads retain the original fallback. |
 | [`_unique`](../../Sinter/Elab/ObservationUnique.lean) | Use the proof of ascending order to remove adjacent duplicates in one pass. | Requires the standard Nat sort and equality operations. |
 | [`_sort`](../../Sinter/Elab/ObservationSort.lean) | Try a bounded stable insertion pass before merge sort. | Ascending Nat keys or their projections. Exhausting the budget resumes the original sort on its original input. |
@@ -839,6 +864,7 @@ Run on a configured Lean build host from the repository root.
 
 ```sh
 lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideInfo,World} \
+  Sinter.Assurance.ShellObservation \
   Sinter.Perceus.StreamObservation Sinter.Gpu.TilePlan Sinter.Elab.Observation \
   Sinter.Perceus.Observation{Link,Ownership} Sinter.Elab.{ObservationFinite,ObservationPlanner,Schedule} \
   Sinter.Core.{ObservationDifference,ObservationResume,ObservationParser} \
