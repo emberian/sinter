@@ -4,6 +4,7 @@ import Sinter.Core.FlatStructArray
 import Sinter.Core.LoopInvariant
 import Sinter.Core.SlottedEgglog
 import Sinter.Perceus.ObservationFlow
+import Sinter.Perceus.ObservationOrder
 
 set_option autoImplicit false
 namespace Sinter.Perceus.Structured
@@ -364,6 +365,9 @@ def producers (ds : Table) : List (Nat × Inline.Plan) :=
     | [f] => if graph[f]!.contains f then [f] else []
     | group => group
   ds.zipIdx.filterMap fun (d,i) =>
+    -- The scan below only requests a target distinct from the caller.
+    -- Exclude leaves and pure self loops before building argument facts.
+    if !(graph[i]!.any (· != i)) then none else
     let loop := loopProducers d.body
     let near := adjacent d.body
     let flat := hasFlat d.body
@@ -402,16 +406,75 @@ abbrev DeclMap := (AnfFunDecl → AnfFunDecl) → List AnfFunDecl → List AnfFu
 private def simplifyWith (map : DeclMap) (m : AnfModule) :=
   {m with funcs := map (Specialize.simplifyDecl m.funcs limits) m.funcs}
 
+private def exposeRound (map : DeclMap) (m : AnfModule) (todo : List (Nat × Inline.Plan)) :=
+  let first := simplifyWith map {m with funcs := Inline.sweep m.funcs todo}
+  -- The first simplification exposes the constructor at an inner
+  -- result join. One more look can flatten the outer loop header.
+  let revisit := m.funcs.any fun d => !(loopProducers d.body).isEmpty
+  if revisit then simplifyWith map first else first
+
+private theorem round_entry (m : AnfModule) (todo : List (Nat × Inline.Plan)) :
+    (exposeRound List.map m todo).entryFunc = m.entryFunc := by
+  unfold exposeRound
+  dsimp only
+  split <;> rfl
+
+private theorem round_calls (m : AnfModule) (todo : List (Nat × Inline.Plan))
+    (f : Nat) (args : List PureVal) (v : PureVal) :
+    (∃ i, C m.funcs f args i = some v) ↔
+    (∃ i, C (exposeRound List.map m todo).funcs f args i = some v) := by
+  let ds := Inline.sweep m.funcs todo
+  let first := simplifyWith List.map {m with funcs := ds}
+  refine (Inline.sweep_sound todo m.funcs f args v).trans ?_
+  refine (Specialize.simplify_sound ⟨ds,f⟩ limits args v).trans ?_
+  unfold exposeRound
+  dsimp only
+  split
+  · exact Specialize.simplify_sound ⟨first.funcs,f⟩ limits args v
+  · rfl
+
 def exposeWith (map : DeclMap) : Nat → AnfModule → AnfModule
   | 0,m => m
   | k+1,m =>
     let todo := producers m.funcs
     if todo.isEmpty then m else
-      let first := simplifyWith map {m with funcs := Inline.sweep m.funcs todo}
-      -- The first simplification exposes the constructor at an inner
-      -- result join. One more look can flatten the outer loop header.
-      let revisit := m.funcs.any fun d => !(loopProducers d.body).isEmpty
-      exposeWith map k (if revisit then simplifyWith map first else first)
+      let next := exposeRound map m todo
+      -- A nonempty plan can keep proposing an inlining that the
+      -- growth check refuses. Only stop on exact module equality.
+      if k > 0 && (ObservationOrder.sameInput m next).isSome then m else exposeWith map k next
+
+/-- If the complete pass (including its optional revisit) is a fixed
+    point, every remaining iteration has exactly the same input. -/
+private theorem fixed (map : DeclMap) (m : AnfModule)
+    (eq : m = exposeRound map m (producers m.funcs)) (k : Nat) :
+    exposeWith map k m = m := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [exposeWith]
+    dsimp only
+    rw [← eq]
+    split
+    · rfl
+    · split
+      · rfl
+      · exact ih
+
+/-- The early exit computes exactly the original recurrence, including
+    binder IDs, signatures and origins, for any declaration scheduler. -/
+theorem exposeWith_succ (map : DeclMap) (m : AnfModule) (k : Nat) :
+    exposeWith map (k+1) m =
+      let todo := producers m.funcs
+      if todo.isEmpty then m else exposeWith map k (exposeRound map m todo) := by
+  rw [exposeWith]
+  dsimp only
+  split
+  · rfl
+  · split
+    · rename_i stop
+      obtain ⟨⟨eq⟩,_⟩ := Option.isSome_iff_exists.mp (Bool.and_eq_true_iff.mp stop).2
+      rw [← eq,fixed map m eq k]
+    · rfl
 
 abbrev expose := exposeWith List.map
 
@@ -421,28 +484,21 @@ theorem expose_calls (k : Nat) (m : AnfModule) (f : Nat) (args : List PureVal) (
   induction k generalizing m with
   | zero => rfl
   | succ k ih =>
-    rw [expose,exposeWith]
+    rw [expose,exposeWith_succ]
     dsimp only
     split
     · rfl
-    · let ds := Inline.sweep m.funcs (producers m.funcs)
-      let first := simplifyWith List.map {m with funcs := ds}
-      refine (Inline.sweep_sound (producers m.funcs) m.funcs f args v).trans ?_
-      refine (Specialize.simplify_sound ⟨ds,f⟩ limits args v).trans ?_
-      split
-      · exact (Specialize.simplify_sound ⟨first.funcs,f⟩ limits args v).trans
-          (ih (simplifyWith List.map first))
-      · exact ih first
+    · exact (round_calls m _ f args v).trans (ih _)
 
 private theorem expose_entry (k : Nat) (m : AnfModule) : (expose k m).entryFunc = m.entryFunc := by
   induction k generalizing m with
   | zero => rfl
   | succ k ih =>
-    rw [expose,exposeWith]
+    rw [expose,exposeWith_succ]
     dsimp only
     split
     · rfl
-    · split <;> exact ih _
+    · exact (ih _).trans (round_entry m _)
 
 theorem expose_sound (k : Nat) (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔

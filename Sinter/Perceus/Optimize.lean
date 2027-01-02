@@ -2201,8 +2201,26 @@ def explore (ds : Table) (l : Limits) (pick : Key → Bool) : Nat → List Key �
       let done := w::seen
       explore ds l pick k (a.code.keys.foldl (extend done) todo) done
 
+mutual
+/-- Only call sites can request additional keys during discovery. A
+    partial application can appear in the result of a leaf, so the
+    presence of a capture alone does not justify running the driver.
+    An indirect application may saturate through a chain of factories. -/
+def hasRequestSite : AnfExp → Bool
+  | .letVal _ (.directCall ..) .. | .letVal _ (.applyN ..) .. | .tailCall .. => true
+  | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b =>
+    hasRequestSite b
+  | .ifScalar _ l r | .jp _ _ l r => hasRequestSite l || hasRequestSite r
+  | .cases _ as fb => armRequestSite as || (match fb with | some e => hasRequestSite e | none => false)
+  | .ret _ | .jmp .. => false
+private def armRequestSite : List AnfAlt → Bool
+  | [] => false
+  | .mk _ _ _ b :: as => hasRequestSite b || armRequestSite as
+end
+
 private def discoverWith (ds : Table) (l : Limits) (pick : Key → Bool) : List Key :=
   let todo := ds.zipIdx.foldl (init := []) fun keys (d,f) =>
+    if !hasRequestSite d.body then keys else
     match worker ds true l d (plain f d.params.length) pick with
     | some a => a.keys.foldl (extend []) keys
     | none => keys

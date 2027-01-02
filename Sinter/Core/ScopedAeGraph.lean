@@ -144,6 +144,7 @@ The persistent maps share untouched paths between sibling blocks.
 A short branch can use a high register without copying the whole bank. -/
 structure Epoch where
   now : Nat
+  /-- Installed bindings can only mention registers strictly below this bound. -/
   bound : Nat
   changed : Std.TreeMap Nat Nat
 
@@ -187,21 +188,23 @@ theorem mem_write {a : Index} {i : Nat} {b c : Entry}
   · exact .inr ⟨j,hj⟩
 
 structure Scope where
+  /-- Physical register bound for admitting a new binding. -/
+  limit : Nat
   epoch : Epoch
   defs : Index := {}
   values : Index := {}
   calls : Nat := 0
 
-def initial (bound : Nat) : Scope := ⟨⟨0,min bound 65536,{}⟩,{},{},0⟩
+def initial (bound : Nat) : Scope := ⟨min bound 65536,⟨0,0,{}⟩,{},{},0⟩
 
 def Scope.contains (g : Scope) (b : Entry) :=
   g.defs.stores b ∨ g.values.stores b
 
 def Scope.Holds (g : Scope) (s : ExecState) :=
-  g.epoch.bound ≤ s.regs.size ∧ ∀ b, g.contains b → b.Ok g.epoch s
+  g.limit ≤ s.regs.size ∧ g.epoch.bound ≤ g.limit ∧ ∀ b, g.contains b → b.Ok g.epoch s
 
 def Scope.invalidate (g : Scope) (w : Foot) : Scope :=
-  if w.allRegs then initial g.epoch.bound
+  if w.allRegs then initial g.limit
   else {g with epoch := w.regs.foldl Epoch.bump g.epoch}
 
 def Scope.clobber (g : Scope) (w : Foot) : Scope :=
@@ -249,8 +252,10 @@ theorem clobber_ok (h : g.Holds s) (st : Stable w s t) : (g.clobber w).Holds t :
   rename_i ok
   let q := w.regs.foldl Epoch.bump g.epoch
   obtain ⟨sz,now,age⟩ := epoch_fold g.epoch w.regs
-  refine ⟨by change (w.regs.foldl Epoch.bump g.epoch).bound ≤ _; rw [sz,st.size]; exact h.1,fun b hb => ?_⟩
-  obtain ⟨le,safe,bound,val⟩ := h.2 b hb
+  refine ⟨by change g.limit ≤ _; rw [st.size]; exact h.1, ?_, fun b hb => ?_⟩
+  · change q.bound ≤ g.limit
+    exact sz.symm ▸ h.2.1
+  obtain ⟨le,safe,bound,val⟩ := h.2.2 b hb
   refine ⟨Nat.le_trans le now,safe,fun x hx => sz.symm ▸ bound x hx,?_⟩
   intro fresh
   have hf : ∀ x ∈ b.dst :: b.e.reads, q.age x ≤ b.stamp := by
@@ -284,7 +289,7 @@ theorem lookup_ok {a : Index} {i : Nat} {b : Entry} (h : g.Holds s)
     b.e.eval s = some (copyValue b.e s b.dst) := by
   obtain ⟨eq,fr⟩ := Option.filter_eq_some_iff.mp hit
   have mem : a.stores b := ⟨i,eq⟩
-  exact (h.2 b (by unfold Scope.contains; rcases ha with rfl|rfl <;> simp [mem])).2.2.2 fr
+  exact (h.2.2 b (by unfold Scope.contains; rcases ha with rfl|rfl <;> simp [mem])).2.2.2 fr
 
 def Scope.definition (g : Scope) (x : VReg) :=
   (g.lookup g.defs x.toNat).filter fun b => b.dst == x
@@ -310,12 +315,34 @@ theorem mem_remember {g : Scope} {b c : Entry} (h : (remember g b).stores c) :
   · exact .inr h
   · exact mem_write h
 
+/-- A write above the largest register mentioned by any
+    binding cannot invalidate a binding. The clock still advances, so a new
+    binding receives a stamp at least as new as every preceding write. -/
+private def supportBound : List VReg → Nat
+  | [] => 0
+  | x :: xs => max (x.toNat+1) (supportBound xs)
+
+private theorem in_support {x : VReg} {xs : List VReg} (h : x ∈ xs) :
+    x.toNat < supportBound xs := by
+  induction xs with
+  | nil => contradiction
+  | cons a as ih =>
+    rw [supportBound]
+    rcases List.mem_cons.mp h with rfl|h
+    · exact Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_max_left ..)
+    · exact Nat.lt_of_lt_of_le (ih h) (Nat.le_max_right ..)
+
+private theorem expand {b : Entry} {a : Epoch} {s : ExecState} (ok : b.Ok a s) (n : Nat) :
+    b.Ok {a with bound := max a.bound n} s :=
+  ⟨ok.1,ok.2.1,fun x h => Nat.lt_of_lt_of_le (ok.2.2.1 x h) (Nat.le_max_left ..),ok.2.2.2⟩
+
 def Scope.record (g : Scope) (d : VReg) (e : Expr) (id : EId) : Scope :=
   let q := g.clobber (writes d)
-  if e.safe && id != nullId && (writes d).keeps e &&
-      (d :: e.reads).all (fun x => x.toNat < q.epoch.bound) then
+  let used := supportBound (d :: e.reads)
+  if e.safe && id != nullId && (writes d).keeps e && used ≤ q.limit then
     let b := Entry.mk e d id q.epoch.now q.calls
-    {q with defs := q.defs.write d.toNat b, values := remember q b}
+    {q with epoch := {q.epoch with bound := max q.epoch.bound used}
+            defs := q.defs.write d.toNat b, values := remember q b}
   else q
 
 theorem readHiSelf {d : VReg} {n : Nat} (hd : d.toNat < n) (a : Array UInt64) (v : UInt64) :
@@ -337,25 +364,28 @@ theorem record_ok {d : VReg} {v : Value} (h : g.Holds s)
   dsimp only
   split <;> try exact hq
   rename_i ok
-  simp only [Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at ok
+  simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
+  let used := supportBound (d :: e.reads)
   have hd : d.toNat < s.regs.size :=
-    Nat.lt_of_lt_of_le (ok.2 d (.head _)) (by rw [← st.size]; exact hq.1)
-  have valid : (Entry.mk e d id q.epoch.now q.calls).Ok q.epoch (put s d v) := by
-    refine ⟨Nat.le_refl _,ok.1.1.1,ok.2,fun _ => ?_⟩
+    Nat.lt_of_lt_of_le (in_support (show d ∈ d :: e.reads from .head _))
+      (Nat.le_trans ok.2 (by rw [← st.size]; exact hq.1))
+  let grown := {q.epoch with bound := max q.epoch.bound used}
+  have valid : (Entry.mk e d id q.epoch.now q.calls).Ok grown (put s d v) := by
+    refine ⟨Nat.le_refl _,ok.1.1.1,fun _ hx => Nat.lt_of_lt_of_le (in_support hx) (Nat.le_max_right ..),fun _ => ?_⟩
     have hf := full_eval he
     change e.eval (put s d v) = some (copyValue e (put s d v) d)
     rw [st.expr ok.1.2,he]
     simp only [copyValue,put,readSelf hd,← hf]
     cases v with
     | mk l u => cases u <;> simp [readHiSelf hd]
-  refine ⟨hq.1,fun b hb => ?_⟩
+  refine ⟨hq.1, Nat.max_le.mpr ⟨hq.2.1,ok.2⟩, fun b hb => ?_⟩
   rcases hb with hb|hb
   · rcases mem_write hb with rfl|old
     · exact valid
-    · exact hq.2 _ (.inl old)
+    · exact expand (hq.2.2 _ (.inl old)) used
   · rcases mem_remember hb with rfl|old
     · exact valid
-    · exact hq.2 _ (.inr old)
+    · exact expand (hq.2.2 _ (.inr old)) used
 
 def sx (k : UInt32) := UInt64.ofBitVec (k.toBitVec.signExtend 64)
 
@@ -1122,7 +1152,9 @@ theorem sink_ok (a : Assign) (p : Nat) (ps : List Nat) (r : SRegion)
 
 structure Output where
   graph : PureSea
-  next : Scope
+  /-- Scope before any pending clobber. Consumers use `next`. -/
+  base : Scope
+  pending : Option SRegion := none
   frag : Frag
   requests : List Expr := []
   ranks : List Nat := []
@@ -1130,8 +1162,17 @@ structure Output where
   wishes : List (VReg × Nat) := []
   ranksByReg : Std.TreeMap Nat Nat := {}
 
+/-- Opaque regions invalidate every register in their footprint. Consumers
+    that use only the optimized fragment or requests need neither that
+    traversal nor the invalidated register map. Keep the original region
+    until a successor actually asks for its scope. -/
+@[inline] def Output.next (o : Output) : Scope :=
+  match o.pending with
+  | none => o.base
+  | some r => o.base.clobber (footprint r)
+
 def pack (g : Scope) (sea : PureSea) (r : SRegion) : Output :=
-  {graph := sea, next := g.clobber (footprint r), frag := opaqueFrag r}
+  {graph := sea, base := g, pending := some r, frag := opaqueFrag r}
 
 def request (allow : Expr → Bool) (a : Assign) : Assign × List Expr :=
   match a.src with
@@ -1152,7 +1193,7 @@ def one (g : Scope) (sea : PureSea) (allow : Expr → Bool) (d : VReg) (e : Expr
     let (b,es) := request allow a
     let wishes := (reads b).map fun r =>
       (r,((g.definition r).map fun en => (x.sea.info en.id).pressure).getD 1)
-    { graph := x.sea, next := g.record d x.expr x.id, frag := opaqueFrag (.step (.set b))
+    { graph := x.sea, base := g.record d x.expr x.id, frag := opaqueFrag (.step (.set b))
       requests := es, priority := (x.sea.info x.id).pressure, wishes }
   else pack g sea (scalar d e)
 
@@ -1177,13 +1218,13 @@ def append (a b : Output) : Output :=
     let result := sorted x p b
     let rest := b.ranksByReg.erase x.dst.toNat
     let wants := a.wishes.foldl (fun t (r,n) => want t r (n+p)) rest
-    {graph := b.graph, next := b.next, frag := result.2
+    {graph := b.graph, base := b.base, pending := b.pending, frag := result.2
      requests := a.requests ++ b.requests, ranks := result.1, ranksByReg := wants}
   | .step (.edge e) =>
-    {graph := b.graph, next := b.next, frag := edgeFrag e b.frag, requests := a.requests ++ b.requests}
+    {graph := b.graph, base := b.base, pending := b.pending, frag := edgeFrag e b.frag, requests := a.requests ++ b.requests}
   | .effect op =>
-    {graph := b.graph, next := b.next, frag := effectFrag op b.frag, requests := a.requests ++ b.requests}
-  | _ => {graph := b.graph, next := b.next, frag := opaqueFrag (.seq a.frag.code b.frag.code)
+    {graph := b.graph, base := b.base, pending := b.pending, frag := effectFrag op b.frag, requests := a.requests ++ b.requests}
+  | _ => {graph := b.graph, base := b.base, pending := b.pending, frag := opaqueFrag (.seq a.frag.code b.frag.code)
           requests := a.requests ++ b.requests}
 
 theorem append_ok (a b : Output) (m : SinterModule) (ρ : Cache) (n : Nat) (s : ExecState) :
@@ -1521,7 +1562,7 @@ def assemble (a : SRegion) (x y : Output) : Output :=
 forward tables. Release those references before descending so the next
 instruction can update the growing arrays in place. -/
 @[noinline] private def backward (x : Output) : Output :=
-  {x with graph := emptySea, next := initial 0}
+  {x with graph := emptySea, base := initial 0, pending := none}
 
 private theorem assemble_backward (a : SRegion) (x y : Output) :
     assemble a (backward x) y = assemble a x y := by

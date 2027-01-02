@@ -15,12 +15,14 @@ for unit in tests/observations/{Producer,Client} tests/Observation{,Crossing,Dis
     tests/{ObservationStarvation,Arm64FrameBounds,DefuncClosure,MethodProjectionBudget,RefClosure} \
     tests/observations/CallerRetry tests/ObservationCallerRetry \
     tests/{ShellObservation,ObservationCallSharing,SharingAdversary,SlotObservation,ArrayObservation,CLIOptimization,ObservationContext,ObservationConcatHangul,ObservationConcatLoop,FieldOrder} \
+    tests/{ProducerSearch,X64CallPreparation} \
     tests/Observation{Iterator,Constructors,State,MappedRange,Region} tests/{WorkerRequest,EffectMethods,DominanceRows,LocalCountTest,Backedge,LiteralTables,NarrowLiveness,RawGet,TraversalLoan} \
     tests/Observation{Sort,Unique,Parse,Override,Lowercase} tests/{Contify,OleanView,OwnedWorker,DefuncIndex,SparseRec,SharedBound,NumericLoan,ProjectionSlots} tests/ObservationEta \
     tests/PreparedLayout tests/{BorrowSelector,ProcessCallbacks,StreamObservation,NatRange,CompactResults} tests/observations/{Bins,TilePlan}; do
   lean -DwarningAsError=true -o "$out/$unit.olean" "$unit.lean"
 done
 lean -DwarningAsError=true --run tests/ReplayFlow.lean
+lean -DwarningAsError=true --run tests/ScopedEpoch.lean
 lean -DwarningAsError=true --run tests/ReplayBranches.lean
 lean -DwarningAsError=true --run tests/SlabWriter.lean
 lean -DwarningAsError=true --run tests/AnfArgBounds.lean
