@@ -654,20 +654,60 @@ private def basicWithABI (table : Array AnfFunDecl) : VerifiedAnfPass :=
   let checked : Pass.Rule := fun Γ e => if directABI table Γ e then rule Γ e else none
   Pass.build {pre := Pass.repeatRule checked 8, demand := true, discard}
 
-def passFor (m : AnfModule) :=
+/-- Binding numbers are local. Equal declaration names deliberately
+    intersect permissions, so duplicate worker names can only veto a merge. -/
+def shellKey (names : Array String) (b : ObservationGraph.Binding) :=
+  (names[b.owner]?.getD "", b.name)
+
+attribute [local instance] lexOrd
+
+abbrev ShellIndex := Std.TreeMap (String × Nat) Bool
+
+/-- Keep the shared index outside the per-declaration editor. -/
+@[noinline] def shellIndex (middle : AnfModule) : Thunk (Option ShellIndex) :=
+  Thunk.mk fun _ => do
+    let s ← ObservationFlow.solve? (ObservationGraph.forSharing middle)
+    return s.shellsBy (shellKey (middle.funcs.toArray.map (·.name)))
+
+def shellPolicy (index : Thunk (Option ShellIndex)) (d : AnfFunDecl) :
+    Option (AnfVar → Bool) :=
+  some fun x => index.get.any fun m => m[(d.name,x)]?.getD false
+
+private def beforeSharing (b : VerifiedAnfPass) :=
+  b >>> supercompileJoins >>> virtualizePartialEscape
+
+/-- A closed program with no identity operations needs no flow analysis.
+    Open clients can compare returned objects. In that case analyze the
+    precise table after specialization, and keep every return public.
+    Both native and reference paths use this scheduling decision. -/
+@[noinline] def plan (map : DeclMap) (m : AnfModule) (closed : Bool) :
+    AnfModule × VerifiedAnfPass :=
   let b := basicWithABI m.funcs.toArray
-  b >>> supercompileJoins >>> virtualizePartialEscape >>>
-    SlottedEgglog.pipelineWith (sharing m).permit >>> b
+  let first := beforeSharing b
+  let mode := sharing m
+  match mode, closed with
+  | .blocked, _ | .unrestricted, true =>
+    (m, first >>> SlottedEgglog.pipelineWith mode.permit >>> b)
+  | _, _ =>
+    let middle := {m with funcs := map (fun d => {d with body := first.edit d}) m.funcs}
+    (middle, SlottedEgglog.pipelineWith (shellPolicy (shellIndex middle)) >>> b)
 
 def run (m : AnfModule) :=
-  let ready := FlatArrayRep.transform m
-  (passFor ready).run ready
+  let (middle,last) := plan List.map (FlatArrayRep.transform m) false
+  last.run middle
 
 theorem sound (m : AnfModule) (args : List PureVal) (v : PureVal) :
     (∃ i, evalPureModule i m args = some v) ↔
-    (∃ i, evalPureModule i (run m) args = some v) :=
-  (FlatArrayRep.sound m [] m.entryFunc args v).trans
-    ((passFor (FlatArrayRep.transform m)).sound (FlatArrayRep.transform m) args v)
+    (∃ i, evalPureModule i (run m) args = some v) := by
+  apply (FlatArrayRep.sound m [] m.entryFunc args v).trans
+  let ready := FlatArrayRep.transform m
+  let first := beforeSharing (basicWithABI ready.funcs.toArray)
+  unfold run plan
+  dsimp only
+  split
+  · exact VerifiedAnfPass.sound _ _ _ _
+  · exact VerifiedAnfPass.sound _ _ _ _
+  · exact (first.sound ready args v).trans (VerifiedAnfPass.sound _ _ _ _)
 
 /-- Native RC insertion can surround a raw load with a redundant parent
 retain and release. Restrict cancellation to adjacent operations. -/

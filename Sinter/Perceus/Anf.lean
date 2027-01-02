@@ -2245,9 +2245,12 @@ def countVarOcc (x : AnfVar) (xs : List AnfVar) : Nat :=
 structure JoinEnv where
   targets : List (Nat × List AnfVar) := []
   captured : VarBits := {}
+  -- Native insertion permits a borrowed unary parameter only with a
+  -- closed producer and an observing target. A shadowed label hides it.
+  slotLoans : List Nat := []
 
 def JoinEnv.push (jps : JoinEnv) (j : Nat) (xs : List AnfVar) : JoinEnv :=
-  ⟨(j,xs) :: jps.targets, jps.captured.add xs⟩
+  ⟨(j,xs) :: jps.targets, jps.captured.add xs, jps.slotLoans.erase j⟩
 
 def liveWithJps (jps : JoinEnv) (live : LiveInfo) (v : AnfVar) : Bool :=
   jps.captured.contains v || live.free.contains v
@@ -2375,9 +2378,9 @@ def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp) :=
   canBorrowWith (fun i => ds[i]?) arr x (.build e) e
 
 /-- A projected field can stay on loan while the enclosing record is
-    pinned. Only inspect a straight pure read spine. A slot read yields
-    a second loan, which may cross a jump only after that jump takes
-    ownership of the result and keeps the record in its capture set. -/
+    pinned. Only inspect a straight pure read spine. A slot read may
+    feed a unary jump capturing the record. The jump acquires the
+    element unless its own continuation separately admits a loan. -/
 def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp → Bool
   | info, .letVal v r k _ =>
     v != parent && v != x && !jps.captured.contains x && liveWithJps jps info.first parent &&
@@ -2385,6 +2388,7 @@ def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp →
     (if info.first.free.contains x then
        let safe := match r with
          | .projField y _ => y != x
+         | .atom (.var y) => y != x
          | .arrayLen .. | .prim .. | .atom (.scalar _) => true
          | .runtimeCall (.numeric op) as => op != .fromWord && as.length == op.arity
          | _ => false
@@ -2402,6 +2406,62 @@ def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp →
            | _ => false
        | _ => false)
   | _,_ => false
+
+/-- Matching a slot without reading its fields needs the slot only
+    until dispatch. Keep the array alive through that dispatch. -/
+def slotTag (jps : JoinEnv) (a x : AnfVar) (info : LiveInfo) : AnfExp → Bool
+  | .cases y arms none =>
+    a != x && x == y && !jps.captured.contains x && liveWithJps jps info a &&
+      arms.all fun (.mk _ _ ps b) =>
+        !expMentionsVar x b && ps.all fun p =>
+          !jps.captured.contains p && !expMentionsVar p b
+  | _ => false
+
+/-- Every entry must supply either an immediate or an element of a
+    still captured array. Only cross straight read operations and
+    ordinary branches. No nested labels, effects or rebinding. -/
+def slotSource (j : Nat) (pinned : List Nat) : List Nat → AnfExp → Bool
+  | _, .jmp k [.scalar _] => k == j
+  | arrays, .ifScalar _ l r => slotSource j pinned arrays l && slotSource j pinned arrays r
+  | arrays, .letVal v r b _ =>
+    !pinned.contains v && !arrays.contains v &&
+    match r with
+    | .arrayGet a .. =>
+      arrays.contains a && (match b with | .jmp k [.var y] => k == j && y == v | _ => false)
+    | .projField x _ => slotSource j pinned (if pinned.contains x then v::arrays else arrays) b
+    | .runtimeCall (.numeric op) xs =>
+      op != .fromWord && op.arity == xs.length && slotSource j pinned arrays b
+    | .arrayLen .. | .prim .. | .atom _ => slotSource j pinned arrays b
+    | _ => false
+  | _,_ => false
+
+/-- Borrow across a join only through a non-recursive observation of a
+    field. A numeric call keeps its normal retain. A forwarding jump
+    takes ownership of the projected value before releasing the owner. -/
+def slotJoin (j : Nat) (caps ps : List Nat) (use body : AnfExp) : Bool := Id.run do
+  let [x] := ps | return false
+  let (view,forward) := match use with
+    | .jp k [w] cont view => (view,some (k,w,cont))
+    | _ => (use,none)
+  let .cases s [.mk _ true [] miss,.mk _ false [y] hit] none := view | return false
+  unless s == x && y != x && !expMentionsVar x miss && !expMentionsVar x hit do return false
+  let .letVal v (.projField z _) k _ := hit | return false
+  unless y == z && y != v && !expMentionsVar y k && !jumpsTo j use do return false
+  let owners := caps.filter fun p => p != y && p != v && match forward,k with
+    | none, .letVal w (.runtimeCall (.numeric op) xs) tail _ =>
+      w != p && w != v && op != .fromWord && xs.length == op.arity &&
+      xs.any (atomTouchesVar v) && !xs.any (atomTouchesVar p) &&
+      !expMentionsVar v tail && expMentionsVar p tail
+    | some (target,w,cont), .jmp label [.var arg] =>
+      target != j && label == target && w != p && arg == v &&
+      !expMentionsVar x cont && !expMentionsVar y cont && !expMentionsVar v cont &&
+      expMentionsVar p cont
+    | _,_ => false
+  return !owners.isEmpty && slotSource j owners owners body
+
+private def JoinEnv.permitsSlotLoan (jps : JoinEnv) : List Nat → Bool
+  | [x] => !jps.captured.contains x
+  | _ => false
 
 private def borrowRead (jps : JoinEnv) (dst : Nat)
     (rhs : AnfRhs) (body : AnfExp) (ds : DeclLookup) (info : LiveInfo) : Bool :=
@@ -2524,7 +2584,8 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
       (out, if hold.isEmpty then freshId else freshId + 1)
     | .jmp jpId args =>
       let jpCap := ((jps.targets.find? (fun j => j.1 == jpId)).map Prod.snd).getD []
-      let needed := (args.filterMap atomVarOpt ++ jpCap).filter needsRc
+      let moved := if eraseScalarRc && jps.slotLoans.contains jpId then [] else args.filterMap atomVarOpt
+      let needed := (moved ++ jpCap).filter needsRc
       let toDrop := ownedVars.filter (fun v => !needed.contains v)
       let e0 := prependDrops toDrop (.jmp jpId args)
       let e1 := (dedupVars needed).foldl (fun acc x =>
@@ -2540,6 +2601,7 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
         !borrowRead jps dst rhs body decls info.first &&
         !(eraseScalarRc && match rhs with
           | .projField obj _ => obj != dst && projectionLoan jps obj dst info.first body
+          | .arrayGet arr .. => slotTag jps arr dst info.first body
           | _ => false)
       let (kept,deadAfterBody) := ownedVars.partition (fun v => liveWithJps jps info.first v && v != dst)
       -- A worker call binds a snapshot. Only its individual field reads
@@ -2633,7 +2695,9 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
       let jpCap := ownedVars.filter fun v =>
         !params.contains v && liveWithJps jps info.first v
       let jps' := jps.push jpId jpCap
-      let jpOwned := params ++ jpCap
+      let lend := eraseScalarRc && jps.permitsSlotLoan params && slotJoin jpId jpCap params jpBody body
+      let jps' := if lend then {jps' with slotLoans := jpId :: jps'.slotLoans} else jps'
+      let jpOwned := if lend then jpCap else params ++ jpCap
       let jpScalars := (knownScalars.remove params).add (joinScalarsWith decls knownScalars jpId params jpBody body)
       -- The jump site transfers the captures into jpOwned. Once inside
       -- the join, keep them reserved for this target only if it can be
@@ -6786,7 +6850,7 @@ private def chunksFor (targets : List PapTarget) (first : Nat) (counts : List Na
         chunks := chunks.push (ApplyChunk.mk k xs (first + chunks.size) supplied)
   return chunks.toList
 
-private def buildLeaf (base : Nat) (chunk : ApplyChunk) : SinterFunc :=
+private def buildLeaf (base : Nat) (profileHeap : Bool) (chunk : ApplyChunk) : SinterFunc :=
   let arity := 1 + (if chunk.supplied == 0 then chunk.arity else chunk.supplied)
   let act : LowerM Unit := do
     let vs := List.range arity
@@ -6801,7 +6865,7 @@ private def buildLeaf (base : Nat) (chunk : ApplyChunk) : SinterFunc :=
       let uniq ← cmp .eq (← emitHeapLoad clos 0) (← emitConst 1) true
       let args ← takeCaptures chunk.arity clos uniq rs.tail
       dispatchCalls base idx args chunk.targets
-  let (_,st) := act.run { baseFuncs := base }
+  let (_,st) := act.run { baseFuncs := base, profileHeap }
   finishApply s!"__sinter_apply_leaf_{chunk.proc}" arity st
 
 private def emitApplyDispatch (base : Nat) (clos index arity uniq : VReg)
@@ -6837,7 +6901,7 @@ private def emitApplyDispatch (base : Nat) (clos index arity uniq : VReg)
       directly to the target procedure (`tailCall` for up to five owned parameters; `call` + post-call
       `drop` for borrowed params). -/
 private def buildUnary (baseFuncs : Nat) (cands : List PapTarget)
-    (chunks : List ApplyChunk := []) : SinterFunc :=
+    (chunks : List ApplyChunk := []) (profileHeap := false) : SinterFunc :=
   let act : LowerM Unit := do
     let (b0, pRegs, tokP, pOff, pCnt) ← allocBlockHeader [0, 1]
     startAllocatedBlock b0 [0, 1] pRegs tokP pOff pCnt
@@ -6917,13 +6981,13 @@ private def buildUnary (baseFuncs : Nat) (cands : List PapTarget)
     enter valid
     let supplied := [arg]
     emitApplyDispatch baseFuncs clos fIdxR arityR isUnique supplied cands chunks
-  let (_, st) := act.run { baseFuncs }
+  let (_, st) := act.run { baseFuncs, profileHeap }
   finishApply "__sinter_apply_1" 2 st
 
 /-- The exact path transfers captures once. Other applications retain
     the unary semantics, including when the first result is a closure. -/
 private def buildMulti (base k : Nat) (unary : UInt16)
-    (targets : List PapTarget) (chunks : List ApplyChunk) : SinterFunc :=
+    (targets : List PapTarget) (chunks : List ApplyChunk) (profileHeap : Bool) : SinterFunc :=
   let act : LowerM Unit := do
     let params := List.range (k+1)
     let (b,regs,t,o,c) ← allocBlockHeader params
@@ -6945,7 +7009,7 @@ private def buildMulti (base k : Nat) (unary : UInt16)
     let uniq ← cmp .eq (← emitHeapLoad clos 0) (← emitConst 1) true
     let cands := targets.filter fun (d,_) => k <= d.params.length
     emitApplyDispatch base clos index arity uniq args cands chunks
-  let (_,st) := act.run { baseFuncs := base }
+  let (_,st) := act.run { baseFuncs := base, profileHeap }
   finishApply ("__sinter_apply_" ++ toString k) (k+1) st
 
 private structure PapUses where
@@ -7198,6 +7262,7 @@ def lowerModuleWith {σ : Type} (state : σ)
         (st, fn :: fs, table'))
     (bareMap : ((AnfFunDecl × Nat) → LoopOrigins × SinterFunc × ClosedTable) →
         List (AnfFunDecl × Nat) → List (LoopOrigins × SinterFunc × ClosedTable) := List.map)
+    (profileHeap := false)
     : σ × SinterModule :=
   let hasRt := runtimeFuncs.size >= 7
   -- A drop expands to seven blocks, including the shallow drain. Share
@@ -7231,14 +7296,17 @@ def lowerModuleWith {σ : Type} (state : σ)
   let userFuncs := if !share then userFuncs else
     userFuncs.push (lowerAnfDecl runtimeFuncs {
       name := "__sinter_release", params := [(0,.owned)], body := .drop 0 (.ret (.scalar 0)) })
+  -- Apply dispatchers are generated outside the per-declaration step.
+  -- A raw result can need a fresh box even in a split dispatch leaf,
+  -- so every helper must inherit the caller’s heap profiling mode.
   let extraFuncs := if !needApply then #[] else
     let targets := papTargets m.funcs use
     let counts := [1] ++ (if use.two then [2] else []) ++ (if use.three then [3] else [])
     let chunks := chunksFor targets (unary.toNat + counts.length) counts
     let roots := counts.map fun k =>
-      if k == 1 then buildUnary runtimeFuncs.size targets chunks
-      else buildMulti runtimeFuncs.size k unary targets chunks
-    (roots ++ chunks.map (buildLeaf runtimeFuncs.size)).toArray
+      if k == 1 then buildUnary runtimeFuncs.size targets chunks profileHeap
+      else buildMulti runtimeFuncs.size k unary targets chunks profileHeap
+    (roots ++ chunks.map (buildLeaf runtimeFuncs.size profileHeap)).toArray
   -- Never silently wrap a callee index into a different procedure.
   if runtimeFuncs.size + userFuncs.size + extraFuncs.size > 65535 then
     (state,{ funcs := #[], entryFunc := noReg })

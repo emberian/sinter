@@ -352,9 +352,9 @@ theorem Control.linear {L J os b js seen out f n} (src : Control D bs L J os b)
         simp only [Bool.and_eq_true,decide_true]
         have more : f ≤ a1.2 := (supply D n).1 ..
         exact ⟨⟨⟨trivial,peek (fun v h => (read v h).imp_left perm.mem_iff.mpr)⟩,
-          left.linear tr ready hl lim.1 facts (by omega) zs perm [] k hk.1⟩,
+          left.linear tr ready hl lim.1 facts (by omega) zs perm ls k hk.1⟩,
           right.linear tr (ready.advance more (scan_more l hl)) hr
-            (Nat.lt_of_lt_of_le lim.2 more) facts (by omega) zs perm [] k hk.2⟩
+            (Nat.lt_of_lt_of_le lim.2 more) facts (by omega) zs perm ls k hk.2⟩
     | @jp _ _ _ i xs u b unused left right =>
       rw [scan,Option.bind_eq_some_iff] at clean
       obtain ⟨mid,h,hr⟩ := clean
@@ -543,9 +543,9 @@ theorem Pending.linear {L J os t w b u js seen out f n} (src : Pending D bs L J 
         simp only [Bool.and_eq_true,decide_true]
         have more : f ≤ a1.2 := (supply D n).1 ..
         exact ⟨⟨⟨trivial,peek (fun v h => (read v h).imp_left perm.mem_iff.mpr)⟩,
-          left.linear tr ready hl lim.1 facts (by omega) zs perm [] k hk.1⟩,
+          left.linear tr ready hl lim.1 facts (by omega) zs perm ls k hk.1⟩,
           right.linear tr (ready.advance more (scan_more l hl)) hr
-            (Nat.lt_of_lt_of_le lim.2 more) facts (by omega) zs perm [] k hk.2⟩
+            (Nat.lt_of_lt_of_le lim.2 more) facts (by omega) zs perm ls k hk.2⟩
 termination_by 4*n + 1
 decreasing_by all_goals omega
 

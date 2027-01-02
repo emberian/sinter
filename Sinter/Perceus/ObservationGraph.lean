@@ -143,6 +143,9 @@ private abbrev Build := StateM Graph
 
 private structure Scope where
   opaqueCalls : Bool := false
+  /-- A nested jump may re-enter a continuation with different bindings
+      in the RC machine. Lexical uses alone cannot justify merging them. -/
+  guardSharing : Bool := false
   owner : Nat
   region : Nat
   values : Std.TreeMap Nat Nat := {}
@@ -175,7 +178,7 @@ private def bindMany (s : Scope) (site : Nat) (l : FieldLayout) (vars : List Nat
   for x in vars do
     -- A repeated name in this simultaneous group is ambiguous. An older
     -- binding of x in an enclosing scope may be shadowed.
-    if vs[x]?.any (· >= first) then invalid
+    if vs[x]?.any (fun id => s.guardSharing || id >= first) then invalid
     let id ← define s site x (l.rep x) (kind ids.size)
     vs := vs.insert x id
     ids := ids.push id
@@ -251,7 +254,9 @@ private def recordRhs (s : Scope) (site dst : Nat) (forward : Bool) (r : AnfRhs)
   | .atom a => discard <| use s site (.alias dst) a
   | .prim _ a b => one a; one b
   | .projField y i => discard <| use s site (.proj i dst) (.var y)
-  | .readResult y i raw => discard <| use s site (.read i dst raw) (.var y)
+  | .readResult y i raw =>
+    -- Snapshot consumption requires unique ownership even for a tag read.
+    discard <| use s site (if s.guardSharing then .other else .read i dst raw) (.var y)
   | .ctorBox _ as | .returnFields _ as => mark as (.field · dst)
   | .reuseCtor t _ as =>
     discard <| use s site .other (.var t) true
@@ -297,6 +302,7 @@ private def visit (l : FieldLayout) : Nat → Scope → AnfExp → Build Unit
     | .tailCall g as => direct s site g as none true
     | .jmp j as => jump s site j as
     | .letVal x rhs b rep =>
+      if s.guardSharing && s.values.contains x then invalid
       let dst ← define s site x rep (.letVal rhs)
       modify fun g => {g with rhsDefs := g.rhsDefs.set! site (some dst)}
       let forwarded := match b with | .ret (.var y) => x == y | _ => false
@@ -306,8 +312,8 @@ private def visit (l : FieldLayout) : Nat → Scope → AnfExp → Build Unit
       -- LoopInvariant.shared reuses the header label for a closed inner loop.
       -- A jump keeps the current join stack. An exit to a different outer
       -- label could therefore re-enter its step with a shadowed target.
-      if s.labels.contains label && s.labels.toList.any (fun (k,_) =>
-          k != label && (jumpsTo k step || jumpsTo k body)) then invalid
+      if s.labels.contains label && (s.guardSharing || s.labels.toList.any (fun (k,_) =>
+          k != label && (jumpsTo k step || jumpsTo k body))) then invalid
       let id := (← get).joins.size
       let outer := {s with labels := s.labels.insert label id}
       let (inside,params) ← bindMany (← enter outer site (.joinStep id)) site l ps (.join id)
@@ -344,7 +350,7 @@ def isolated (d : AnfFunDecl) : Graph :=
   let go : Build Unit := do
     let site ← freshSite
     let region ← freshRegion ⟨0,site,none,.entry⟩
-    let (s,ps) ← bindMany {owner := 0,region,opaqueCalls := true}
+    let (s,ps) ← bindMany {owner := 0,region,opaqueCalls := true,guardSharing := true}
       site d.signature (d.params.map Prod.fst) .param
     modify fun g => {g with formals := #[ps], origins := #[d.origin]}
     visit d.signature (elabDepth d.body+1) s d.body
@@ -354,14 +360,14 @@ def isolated (d : AnfFunDecl) : Graph :=
     Supply all externally callable roots in addition to the module entry.
     valid checks lexical resolution and arity. Ownership and slot types are independent obligations.
     Clients relying on all incoming calls must handle dynamicCalls and exposed. -/
-def build (m : AnfModule) (exports : List Nat := []) : Graph :=
+private def buildWith (m : AnfModule) (exports : List Nat) (guardSharing : Bool) : Graph :=
   let go : Build Unit := do
     let mut scopes := #[]
     for d in m.funcs do
       let owner := scopes.size
       let site ← freshSite
       let region ← freshRegion ⟨owner,site,none,.entry⟩
-      let (s,ps) ← bindMany {owner,region} site d.signature (d.params.map Prod.fst) .param
+      let (s,ps) ← bindMany {owner,region,guardSharing} site d.signature (d.params.map Prod.fst) .param
       modify fun g => {g with formals := g.formals.push ps, origins := g.origins.push d.origin}
       scopes := scopes.push s
     expose m.entryFunc
@@ -370,6 +376,12 @@ def build (m : AnfModule) (exports : List Nat := []) : Graph :=
       if let some i := d.signature.returns.bind (·.boxedEntry) then expose i
       visit d.signature (elabDepth d.body+1) s d.body
   let size := m.funcs.length
-  (go.run {incoming := Array.replicate size #[], exposed := Array.replicate size false}).2
+  (go.run {incoming := Array.replicate size #[], exposed := Array.replicate size guardSharing}).2
+
+def build (m : AnfModule) (exports : List Nat := []) := buildWith m exports false
+
+/-- Account for direct argument uses across the table. Every return is
+    public, including unlisted exports. Decline ambiguous dynamic scopes. -/
+def forSharing (m : AnfModule) := buildWith m [] true
 
 end Sinter.Perceus.ObservationGraph

@@ -115,4 +115,52 @@ private def wrongStub : Bool := Id.run do
     !checkLaunch sampleLaunch code profiled && !checkLaunch cfg code plain
 
 #guard wrongStub
+
+/-! A generic application boxes the target's raw return word. The released
+partial application leaves a warm slot of that same class, so allocation
+takes the inline path in the dispatcher or its split leaf. -/
+namespace Apply
+
+private def program (arity targets : Nat) : AnfModule :=
+  let ids := List.range targets
+  let vs := List.range arity
+  let ds : List AnfFunDecl := ids.map fun i =>
+    { name := s!"word_{i}", params := vs.map (·,.owned)
+      signature := .words vs true, body := .ret (.var 0) }
+  let refs : List AnfFunDecl := ids.map fun i =>
+    { name := s!"publisher_{i}", params := []
+      body := .letVal 0 (.mkPap i arity []) (.ret (.var 0)) }
+  let run : AnfFunDecl := {
+    name := "run", params := []
+    body := .letVal 0 (.mkPap (targets-1) arity []) <|
+      .letVal 1 (.applyN (.var 0) (List.replicate arity (.scalar 7))) (.ret (.var 1)) }
+  ⟨ds ++ [run] ++ refs, targets⟩
+
+private def trial (arity targets : Nat) (profile helpers : Bool) :
+    Option (UInt64 × UInt64 × UInt64 × UInt64) := do
+  let rt := if profile then flightRuntime false else runtimeFuncs
+  let step : LowerM.LowerStep Unit := fun _ a c d =>
+    ((),(LowerM.lowerOneWithOrigins LowerM.noFusion (fun _ _ => false) a c d
+      (profileHeap := profile)).2)
+  let m := (LowerM.lowerModuleWith () step (program arity targets) rt (profileHeap := helpers)).2
+  let some (.returned p ars _) := evalIndexed 12000 m [] (mkFreshHeapArenas 131072) | none
+  let read := ars[0]!.readMasked .w64 true
+  return (read p 8, read 0 offAllocCount, read Flight.total.toUInt64 Flight.Field.allocatedCells.offset,
+    read Flight.total.toUInt64 Flight.Field.freedCells.offset)
+
+-- The result payload is seven. The allocator sees two boxes and only
+-- the original closure is freed. At 33 targets the decision tree splits
+-- into generated leaves. The negative control instruments only user code.
+private def exercise (arity targets : Nat) :=
+  trial arity targets true true == some (7,2,2,1) &&
+  trial arity targets true false == some (7,2,1,1) &&
+  trial arity targets false false == some (7,2,0,0)
+
+#guard exercise 1 1
+#guard exercise 2 1
+#guard exercise 3 1
+#guard exercise 1 33
+#guard exercise 2 33
+#guard exercise 3 33
+end Apply
 end Sinter.Foundry.FlightRecorderTest

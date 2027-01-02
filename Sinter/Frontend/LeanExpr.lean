@@ -4443,6 +4443,59 @@ private def peelTopLambdas (env : CompileEnv) (ctx : List KExpr) (ty : KExpr) : 
     return (x :: xs, e, r)
   | core => return ([], core, storageRep env ty)
 
+namespace FieldOrder
+
+/-- Swap the two strict arguments at an evaluation boundary. The second
+    application restores the constructor ABI, including erased slots. -/
+def exchange {α : Type} : Nat → List α → List α
+  | 0, x::y::xs => y::x::xs
+  | i+1, x::xs => x :: exchange i xs
+  | _, xs => xs
+
+theorem restore {α : Type} (i : Nat) (xs : List α) :
+    exchange i (exchange i xs) = xs := by
+  induction i generalizing xs with
+  | zero => match xs with | [] | [_] | _::_::_ => rfl
+  | succ i ih => cases xs <;> simp [exchange, ih]
+
+private def accessor : KExpr → Nat → Option (KName × Nat)
+  | .proj n i (.bvar 0), 0 => some (n,i)
+  | .lam _ _ b, k+1 => accessor b k
+  | _, _ => none
+
+/-- A saturated projection of a local value. The caller supplies the
+    filtered method view so an executable override cannot be floated. -/
+private def field? (env : CompileEnv) (owner : KName) (params : Nat) (e : KExpr) :
+    Option (Nat × Nat) := do
+  match e with
+  | .proj n i (.bvar x) => guard (n == owner); return (x,i)
+  | .app _ (.bvar x) =>
+    let (.const n _, args) := e.getAppFnArgs | none
+    guard (args.length == params+1)
+    -- A helper with the body of a projection can still evaluate extra
+    -- arguments. Never move a computed argument across another field.
+    guard (args.all fun a => a matches .bvar .. | .lit .. | .sort ..)
+    let some (.defn _ _ _ v none) := env.findDecl? n | none
+    let (ty,i) ← accessor v args.length
+    guard (ty == owner)
+    return (x,i)
+  | _ => none
+
+/-- Look for a record update followed by a sibling observation. Moving
+    the read ahead of the update can release the original parent before
+    a mutating call tests uniqueness of the updated field. -/
+def at? (env : CompileEnv) (owner : KName) (params : Nat) : List KExpr → Option Nat
+  | a::b::xs => do
+    if a matches .app .. then
+      if let some (src,j) := field? env owner params b then
+        if a.getAppFnArgs.2.any (fun arg =>
+            (field? env owner params arg).any fun (v,i) => v == src && i != j) then
+          return 0
+    return (← at? env owner params (b::xs))+1
+  | _ => none
+
+end FieldOrder
+
 namespace SharedBound
 
 /-- The final argument is open over one array that was evaluated earlier
@@ -5691,6 +5744,12 @@ def lowerConstApp : Nat → List LocalBind → List (KName × Binding) → KName
         if cv.numFields == 0 then
           return ← k (Assurance.nullaryAtom cv)
         else
+          if !process && erasedFieldExprs.length > 1 then
+            let st ← get
+            if st.operational.foreignSlots.isEmpty then
+              if let some i := FieldOrder.at? st.methods cv.induct cv.numParams erasedFieldExprs then
+                return ← lowerExprListCps fuel' locals fvars (FieldOrder.exchange i erasedFieldExprs) fun atoms =>
+                  storeArgs slots (FieldOrder.exchange i atoms) fun fields => bindConstructor cv fields k
           return ← lowerExprListCps fuel' locals fvars erasedFieldExprs fun atoms =>
             storeArgs slots atoms fun fields => bindConstructor cv fields k
     -- Both Nat.fold and its tail-recursive replacement visit [0,n)
@@ -6864,7 +6923,7 @@ private def compactLifted? (schedule : UnitLower.Schedule) (rt : Nat)
                  managed := compactAnnotations plan a.managed, origins := ids.map fun i => a.origins[i]!}
 
 -- Keep the module-wide identity scan out of the row closure. The native
--- compiler can otherwise sink passFor into every call to the edit.
+-- compiler can otherwise repeat the analysis for every call to the edit.
 @[noinline] private def editRows (schedule : UnitLower.Schedule)
     (edit : AnfFunDecl → AnfExp) (ds : List AnfFunDecl) :=
   schedule.map (fun d => freshenDecl {d with body := edit d}) ds
@@ -6942,8 +7001,9 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
   -- Optimize the actual worker ABIs, including the legalized CPR adapters.
   -- Freshen after the last worker rewrite. Each declaration has its own
   -- counter, so editing one body leaves unrelated cache keys unchanged.
-  let optimized := {prepared with
-    funcs := editRows schedule (Structured.passFor prepared).edit prepared.funcs}
+  let (middle,last) := Structured.plan schedule.map prepared
+    (ownEntry && exports.length == 1 && exports.head?.any (·.2 == prepared.entryFunc))
+  let optimized := {middle with funcs := editRows schedule last.edit middle.funcs}
   let (borrowed,rounds,borrowHits) := inferBorrowUnits old keep optimized firstOrder
     (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
   let borrowed := TraversalLoan.run optimized borrowed firstOrder (ownEntry && runtimeFuncs.size > runtimeTransferIdx.toNat)
@@ -6958,7 +7018,7 @@ def lowerUnits (old : LowerStore) (keep : String → Bool) (opt : AnfModule) (ex
     else UnitLower.step old.toStore keep
   let (st,mSsa) := LowerM.lowerModuleWith st step rcMod runtimeFuncs budget Scalar.fuse
     (fun t os => {t with origins := t.origins.push os})
-    (UnitLower.lowerRows schedule old.toStore) schedule.map
+    (UnitLower.lowerRows schedule old.toStore) schedule.map profileHeap
   let machExports := exports.map fun (sym, i) => (sym, runtimeFuncs.size + i)
   let raw : ExecutableArtifact := ⟨mSsa, machExports, used, borrowed.funcs, rcMod.funcs, st.origins⟩
   let out := if profileHeap then raw else (compactLifted? schedule runtimeFuncs.size raw).getD raw

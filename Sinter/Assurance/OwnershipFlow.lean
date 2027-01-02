@@ -370,10 +370,10 @@ theorem Flow.linear (src : Flow b) (nd : os.Nodup) (scope : Reads os bs b)
           (scope i (by simp [expMentionsVar,hi])).imp_left perm.mem_iff.mpr
         simp only [decide_true,read,Bool.true_and,Bool.and_eq_true]
         exact ⟨il nd (fun i hi => scope i (by simp [expMentionsVar,hi])) hl bound
-                 n f facts (by omega) zs perm [] k (show height left.1 ≤ k by omega),
+                 n f facts (by omega) zs perm loans k (show height left.1 ≤ k by omega),
                iu nd (fun i hi => scope i (by simp [expMentionsVar,hi])) hu
                  (fun i hi => sl.keeps hl i (bound i hi))
-                 n left.2 facts (by omega) zs perm [] k (show height right.1 ≤ k by omega)⟩
+                 n left.2 facts (by omega) zs perm loans k (show height right.1 ≤ k by omega)⟩
 
 theorem Flow.elab (src : Flow b) (nd : os.Nodup) (scope : Reads os bs b)
     {seen : BitSet} (clean : NoShadowExp seen b = true)

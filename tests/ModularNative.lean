@@ -124,6 +124,16 @@ private def liftedSlots : IO Unit := do
     (schedule := ⟨fun {_ _} => Sinter.Core.ParallelScc.stripedMap n⟩)
   let (a,cold) := build {} 1
   let (b,warm) := build cold 8
+  let (flight,profiled) := lowerUnits warm (fun _ => true) m [("entry",0),("make",2),("alias",2)]
+    false (Sinter.Runtime.flightRuntime false) 512 (profileHeap := true)
+  unless profiled.ssaRows.isEmpty && profiled.ssaHits == 0 &&
+      flight.ssa.funcs.any (fun f => f.name == "profile_alloc") do
+    throw (IO.userError "profiling reused or published ordinary SSA rows")
+  let (after,rebuilt) := build profiled 1
+  unless rebuilt.ssaHits == 0 && after.ssa.funcs.size == a.ssa.funcs.size &&
+      (after.ssa.funcs.zip a.ssa.funcs).all (fun (x,y) => Sinter.Opt.Dce.exactFuncEq x y) do
+    throw (IO.userError "profiling leaked into a subsequent ordinary lowering")
+  IO.println "PASS ordinary to profiled to ordinary with no SSA cache crossing"
   let names := ["entry","_lam_2","_lam_3"]
   unless cold.rcRows.size == 4 && warm.rcHits == 4 && warm.ssaHits == 4 &&
       a.summaries.map (·.name) == names && a.managed.map (·.name) == names && a.origins.size == 3 &&

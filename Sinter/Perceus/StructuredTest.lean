@@ -509,9 +509,8 @@ private def copySlot (src : SlotRep) : AnfExp :=
   | .ret (.var 0), .letVal 1 (.atom (.var 0)) (.ret (.var 1)) .f64 => true
   | _,_ => false
 
--- Two independently emitted copies of a captured dictionary. The
--- common spine can share the closure and its shell, unless identity
--- is observable anywhere in the procedure table.
+-- A closed process can share two equal dictionaries. An open producer
+-- returns both identities to a client which may compare them later.
 private def dictionaries (observe : Bool) : AnfModule :=
   let r := SlotRep.scannedPtr 0
   let body := if observe then
@@ -523,8 +522,12 @@ private def dictionaries (observe : Bool) : AnfModule :=
         (.letVal 4 (.ctorBox 0 [.var 3]) body r) r) r) r)
 
 #guard
-  let out := Specialize.count (run (dictionaries false))
+  let (middle,last) := plan List.map (dictionaries false) true
+  let out := Specialize.count (last.run middle)
   out.box == 2 && out.pap == 1
+#guard
+  let out := Specialize.count (run (dictionaries false))
+  out.box == 3 && out.pap == 2
 #guard
   let out := Specialize.count (run (dictionaries true))
   out.box == 2 && out.pap == 2

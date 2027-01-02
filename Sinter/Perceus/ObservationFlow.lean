@@ -295,25 +295,27 @@ theorem covers (s : Solution) {i : Nat} {d : Demand}
   Problem.covers s.checked path
 
 /-- All bindings of a name count, including shadowed uses. -/
-def observes (s : Solution) (x : AnfVar) (d : Demand) : Prop :=
-  ∃ (i : Nat) (b : Binding), s.graph.bindings[i]? = some b ∧ b.name = x ∧
+def observesBy {α : Type} (s : Solution) (key : Binding → α) (x : α) (d : Demand) : Prop :=
+  ∃ (i : Nat) (b : Binding), s.graph.bindings[i]? = some b ∧ key b = x ∧
     Requires (constraints s.graph) i d
 
-private def recordShell (s : Solution) (m : Std.TreeMap Nat Bool) (i : Nat) :=
+section
+variable {α : Type} [Ord α] (key : Binding → α)
+
+private def recordShell (s : Solution) (m : Std.TreeMap α Bool) (i : Nat) :=
   match s.graph.bindings[i]? with
   | none => m
-  | some b => m.insert b.name (m[b.name]?.getD true && !(lookup s.values i).whole)
+  | some b => m.insert (key b) (m[key b]?.getD true && !(lookup s.values i).whole)
 
 /-- Index all bindings once per body. Missing names are refused and
     one whole use blocks every shadowed binding of that name. -/
-def shells (s : Solution) :=
-  (List.range s.graph.bindings.size).foldl s.recordShell {}
+def shellsBy (s : Solution) :=
+  (List.range s.graph.bindings.size).foldl (s.recordShell key) {}
 
-def privateShell (s : Solution) (x : AnfVar) : Bool :=
-  (s.shells[x]?).getD false
+variable [Std.TransCmp (compare (α := α))] [Std.LawfulEqCmp (compare (α := α))]
 
-private theorem blocked (s : Solution) {x : Nat} (is : List Nat) (m : Std.TreeMap Nat Bool)
-    (h : m[x]? = some false) : (is.foldl s.recordShell m)[x]? = some false := by
+private theorem blocked (s : Solution) {x : α} (is : List Nat) (m : Std.TreeMap α Bool)
+    (h : m[x]? = some false) : (is.foldl (s.recordShell key) m)[x]? = some false := by
   induction is generalizing m with
   | nil => exact h
   | cons i is ih =>
@@ -322,34 +324,44 @@ private theorem blocked (s : Solution) {x : Nat} (is : List Nat) (m : Std.TreeMa
     split
     · exact h
     · next b _ =>
-      by_cases e : b.name = x <;>
+      by_cases e : key b = x <;>
         simp [Std.TreeMap.getElem?_insert, Std.LawfulEqCmp.compare_eq_iff_eq,e,h]
 
 private theorem whole_blocked (s : Solution) {i : Nat} {b : Binding}
     (atSite : s.graph.bindings[i]? = some b) (whole : (lookup s.values i).whole = true)
-    (is : List Nat) (m : Std.TreeMap Nat Bool) (mem : i ∈ is) :
-    (is.foldl s.recordShell m)[b.name]? = some false := by
+    (is : List Nat) (m : Std.TreeMap α Bool) (mem : i ∈ is) :
+    (is.foldl (s.recordShell key) m)[key b]? = some false := by
   induction is generalizing m with
   | nil => contradiction
   | cons j is ih =>
     rcases List.mem_cons.mp mem with rfl | later
     · rw [List.foldl_cons]
-      apply s.blocked is
+      apply s.blocked key is
       simp [recordShell,atSite,Std.TreeMap.getElem?_insert,whole]
     · exact ih _ later
 
-theorem privateShell_backward (s : Solution) {x : AnfVar} (ok : s.privateShell x = true) :
-    Core.Transport.backward s.observes (fun d => d.whole = false) x := by
+theorem shellsBy_backward (s : Solution) {x : α} (ok : ((s.shellsBy key)[x]?).getD false = true) :
+    Core.Transport.backward (s.observesBy key) (fun d => d.whole = false) x := by
   rintro d ⟨i,b,atSite,rfl,path⟩
   have hi := (Array.getElem?_eq_some_iff.mp atSite).choose
   have bound : (lookup s.values i).whole = false := by
     apply Bool.eq_false_iff.mpr
     intro whole
-    have denial : s.shells[b.name]? = some false :=
-      s.whole_blocked atSite whole _ _ (List.mem_range.mpr hi)
-    simp [privateShell,denial] at ok
+    have denial : (s.shellsBy key)[key b]? = some false :=
+      s.whole_blocked key atSite whole _ _ (List.mem_range.mpr hi)
+    simp [denial] at ok
   have eq := congrArg Demand.whole (s.covers path : d.merge (lookup s.values i) = _)
   simpa [Demand.merge,bound] using eq
+
+end
+
+def observes (s : Solution) := s.observesBy Binding.name
+def shells (s : Solution) := s.shellsBy Binding.name
+def privateShell (s : Solution) (x : AnfVar) := (s.shells[x]?).getD false
+
+theorem privateShell_backward (s : Solution) {x : AnfVar} (ok : s.privateShell x = true) :
+    Core.Transport.backward s.observes (fun d => d.whole = false) x :=
+  s.shellsBy_backward Binding.name ok
 
 theorem privateShell_forward (s : Solution) :
     ∀ d, Core.Transport.forward s.observes (fun x => s.privateShell x = true) d →

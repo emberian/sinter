@@ -84,4 +84,33 @@ theorem permitted_pair (d : AnfFunDecl) (x y : AnfVar)
     exact ⟨s,rfl,checked s x (Bool.and_eq_true_iff.mp permit).1,
       checked s y (Bool.and_eq_true_iff.mp permit).2⟩
 
+attribute [local instance] lexOrd
+
+/-- The whole-table permission discharges probes at one caller's name.
+    The callee's formal demands include every direct edge in this graph. -/
+noncomputable def visibleIn (s : Solution) (m : AnfModule) (name : String) (x : Nat) : Bool := by
+  classical
+  exact decide (∃ d, s.observesBy (Structured.shellKey (m.funcs.toArray.map (·.name)))
+    (name,x) d ∧ d.whole = true)
+
+private theorem checkedIn (s : Solution) (m : AnfModule) (name : String) (x : Nat)
+    (h : ((s.shellsBy (Structured.shellKey (m.funcs.toArray.map (·.name))))[(name,x)]?).getD false = true) :
+    silent (visibleIn s m name) x := by
+  apply (silent_iff ..).mpr
+  simp only [visibleIn,decide_eq_false_iff_not]
+  rintro ⟨d,path,whole⟩
+  exact Bool.noConfusion (whole.symm.trans (s.shellsBy_backward _ h d path))
+
+theorem permitted_across_calls (m : AnfModule) (d : AnfFunDecl) (x y : AnfVar)
+    (permit : (Structured.shellPolicy (Structured.shellIndex m) d).any
+      (fun allow => allow x && allow y) = true) :
+    ∃ s, solve? (ObservationGraph.forSharing m) = some s ∧
+      silent (visibleIn s m d.name) x ∧ silent (visibleIn s m d.name) y := by
+  cases h : solve? (ObservationGraph.forSharing m) with
+  | none => simp [Structured.shellPolicy,Structured.shellIndex,Thunk.get,h] at permit
+  | some s =>
+    simp [Structured.shellPolicy,Structured.shellIndex,Thunk.get,h] at permit
+    exact ⟨s,rfl,checkedIn s m d.name x (by simpa using permit.1),
+      checkedIn s m d.name y (by simpa using permit.2)⟩
+
 end Sinter.Assurance.ShellObservation
