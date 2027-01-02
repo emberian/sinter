@@ -14,7 +14,7 @@ backwards reasoning about suspended OpenNbe eliminations.
 
 [Source observations at machine exits](Postconditions.md) explains
 forward and backward transport, the common-source requirement for
-multiple answers, changes of effect handler, the local storage sharing
+multiple answers, changes of effect handler, the cross-call storage sharing
 check and the native projection example.
 
 ## Compile an existing entry
@@ -156,7 +156,7 @@ before crediting a change to specialization.
 
 Collect one JSON summary per line from `sinter-optimize --brief --tune N`
 on trusted workloads. Use comparable CPU budgets and inputs. Run
-`lean --run tools/ObservationPriority.lean summaries.jsonl` on the build host.
+`lean --run tools/ObservationPriority.lean summaries.jsonl --budget 3` on the build host.
 The [priority tool](../../tools/ObservationPriority.lean) compares each
 plan's original and selected images even when another image won tuning.
 It skips absent and byte-identical replacements.
@@ -165,14 +165,18 @@ The tool learns a ranking by minimizing pairwise regret. Each pair represents
 a choice of which experiment to try first assuming equal experiment costs.
 Getting the order wrong costs the difference in CPU savings. Ties cost half
 that difference. The sum measures ranking errors across the input file.
-Repeated workloads contribute repeated comparisons.
+Repeated workloads contribute repeated comparisons. The budget objective
+measures the gain missed when only the first K experiments can run. K
+defaults to one. It can favor a different ranking from the pairwise objective.
 
 The first group can use counts available after planning, including the
 strategy tags in the brief report (up to eight). The second uses emitted
-text sizes. The collision count shows how often **all** scores available
-at that stage agree. Any ranking restricted to those scores incurs at
-least the reported tie loss under fair tie breaking. This can reveal a
-missing observation such as loop trip count. The result is an offline fit.
+text sizes. When all records contain tuning inputs, the tool also compares
+workload features. A collision means **all** available scores agree. The
+best possible fit assigns one score to each such class, its mean measured
+gain. Ties are broken uniformly. Even classes with different means may
+overlap in their gains, so the minimum loss can exceed the loss from ties
+alone. The result is an offline fit.
 It never authorizes a rewrite, skips a proof or overrides measured tuning.
 
 ### Compare fresh compilation with stock Lean
@@ -245,6 +249,7 @@ Several local strategies target the point where work becomes necessary.
 | Tag | Opportunity | Boundary |
 |---|---|---|
 | [`_context`](../../Sinter/Elab/ObservationContext.lean) | Specialize a question inside a tail loop using the fixed data supplied by the caller. | Bounded residue and Boolean decisions, with checked base and step equations. Leaves the changing state and iteration count dynamic. |
+| [`_concatLoop`](../../Sinter/Elab/ObservationConcat.lean) | Prepare string-fold transitions outside a countdown, then apply them to the changing state. | Checked tail recursion and a bounded set of tables. An unsupported loop leaves the ordinary fold route available. |
 | [`_index`](../../Sinter/Elab/ObservationIndex.lean) | Convert a captured list to an array once for changing indices. | All uses must admit replacement. Out-of-range reads retain the original fallback. |
 | [`_unique`](../../Sinter/Elab/ObservationUnique.lean) | Use the proof of ascending order to remove adjacent duplicates in one pass. | Requires the standard Nat sort and equality operations. |
 | [`_sort`](../../Sinter/Elab/ObservationSort.lean) | Try a bounded stable insertion pass before merge sort. | Ascending Nat keys or their projections. Exhausting the budget resumes the original sort on its original input. |
@@ -256,8 +261,10 @@ Several local strategies target the point where work becomes necessary.
 | [`_bank`](../../Sinter/Elab/ObservationBank.lean) | Share a bounded family of prefix answers across calls. | Requires a proved class index and upper bound. Small batches can use the direct scan. |
 
 [Caller retries](Search.md#let-a-caller-supply-the-missing-premise)
-can revisit an earlier definition when a callee yields a conditional
-proof. They use the same attempt budget. The ranking is a heuristic. A lower score does not guarantee a faster
+can revisit an earlier definition when a callee yields conditional
+proofs. A caller can discharge a different premise from the one ranked
+first, even through a forwarding wrapper. The alternatives share the
+attempt budget. The ranking is a heuristic. A lower score does not guarantee a faster
 executable. [Relinking](../../Sinter/Elab/ObservationRelink.lean)
 abstracts changed callees, applies congruence, and rebuilds affected
 callers including structural recursion helpers. The root must be safe and

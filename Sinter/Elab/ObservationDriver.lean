@@ -66,6 +66,7 @@ private def summary (data : Json) : Json := Id.run do
   return Json.mkObj <| [("selected",get p "selected"),("compiled",get data "compiledEntry"),
     ("trials",toJson trials.size),("truncated",get p "truncated"),("cuts",toJson cuts.size),
     ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)] ++
+    (if rows.isEmpty then [] else [("inputs",get (get data "tuning") "inputs")]) ++
     (if dispatch == .null then [] else [("dispatch",dispatch)]) ++
     (if get data "comparison" == .null then [] else [("comparison",get data "comparison")]) ++
     (if source == .null then [] else [("sourceMs",get source "totalMs")])
