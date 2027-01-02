@@ -232,18 +232,19 @@ private def shareBranches (e : Expr) : MetaM Expr := do
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d do throwError "no shape"
-  let thms ← equations d
-  -- Preserve simplification evidence even for definitional steps.
-  -- Reconstructing a large symbolic remainder by conversion alone
-  -- can exhaust kernel recursion in the final congruence.
-  let ctx ← Simp.mkContext (config := {maxSteps := 2048, implicitDefEqProofs := false}) (simpTheorems := #[thms])
-    (congrTheorems := ← getSimpCongrTheorems)
   forallTelescope d.type fun xs _ => do
     unless xs.size > 0 && xs.size ≤ 8 do throwError "arity limit"
     for x in xs do
       unless (← inferType x).isConstOf ``Nat do throwError "expected natural input"
     let input := (mkAppN d.value xs).headBeta
     bound input
+    -- Generate recursive equations only after checking input eligibility.
+    let thms ← equations d
+    -- Preserve simplification evidence even for definitional steps.
+    -- Reconstructing a large symbolic remainder by conversion alone
+    -- can exhaust kernel recursion in the final congruence.
+    let ctx ← Simp.mkContext (config := {maxSteps := 2048, implicitDefEqProofs := false}) (simpTheorems := #[thms])
+      (congrTheorems := ← getSimpCongrTheorems)
     let (out,h) ← derive ctx input 3
     let out ← instances env out
     let (out,h2) ← pruneMod out

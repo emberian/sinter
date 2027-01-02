@@ -312,22 +312,55 @@ private def scheduleBlocks (f : SinterFunc) (bs : Array RegionLower.Slots) : Reg
     scopes := scopes.push (r.next,r.graph)
   return out.toList.flatten
 
-/-- Before publishing observation PCs, materialize the structured control
-edits and then emit the scheduled scalar slots of every resulting block.
-Split call-crossing constants here, while block offsets can still change. -/
-def buildNative (f : SinterFunc) : SinterFunc :=
-  let g := if f.blocks.size < 2 || f.blocks.size > 4096 || f.regTypes.toList.contains .v128
-    then f else
-      -- RegionBuild consumes preheader expressions and linear plans,
-      -- never the copy source of a scalar assignment at a join.
-      lowerRegion f (optimize f.numRegs.toNat (liftFunc f) false)
+private def scheduleNative (g : SinterFunc) (bs : Array RegionLower.Slots) : SinterFunc :=
+  let ss := scheduleBlocks g bs
+  match Remat.schedule? g ss with
+  | some out => out
+  | none => RegionLower.pack g ss
+
+private def reslice (g : SinterFunc) : SinterFunc :=
   match g.blockSlices with
   | none => g
+  | some bs => scheduleNative g bs
+
+private def blockLocal (f : SinterFunc) : Bool :=
+  f.blocks.size < 2 || f.blocks.size > 4096 || f.regTypes.toList.contains .v128
+
+/-- Query the lifted control structure for edits before scheduling the
+    entire region. Only a materialized edit needs new block boundaries. -/
+def buildNative (f : SinterFunc) : SinterFunc :=
+  match f.blockSlices with
+  | none => f
   | some bs =>
-    let ss := scheduleBlocks g bs
-    match Remat.schedule? g ss with
-    | some out => out
-    | none => RegionLower.pack g ss
+    if blockLocal f then scheduleNative f bs else
+    match RegionBuild.native? f bs (layout f bs) with
+    | some g => reslice g
+    | none => scheduleNative f bs
+
+/-- Unconditional pipeline used as the reference for edit discovery. -/
+def buildNativeReference (f : SinterFunc) : SinterFunc :=
+  reslice (if blockLocal f then f else lowerRegion f (optimize f.numRegs.toNat (liftFunc f) false))
+
+/-- Exact agreement with exhaustive structured optimization and scheduling,
+    including the original behavior on malformed or overlapping blocks. -/
+theorem buildNative_eq (f : SinterFunc) :
+    buildNative f = buildNativeReference f := by
+  unfold buildNativeReference
+  unfold buildNative
+  by_cases small : blockLocal f = true
+  · simp [small,reslice]
+  have big : f.blocks.size ≠ 1 := by
+    intro h
+    simp [blockLocal,h] at small
+  simp only [small,↓reduceIte,lowerRegion,beq_iff_eq,big,liftFunc]
+  cases h : f.blockSlices with
+  | none =>
+    rw [RegionBuild.malformed _ _ h]
+    simp [reslice,h]
+  | some bs =>
+    simp only [Option.map_some,Option.getD_some]
+    rw [← RegionBuild.native_eq _ _ _ h]
+    cases RegionBuild.native? f bs (layout f bs) <;> first | rfl | simp [reslice,h]
 
 def prepareNative (f : SinterFunc) := Opt.Dce.beforePublish (buildNative f)
 

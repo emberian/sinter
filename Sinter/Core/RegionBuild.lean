@@ -1,5 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
-import Sinter.Core.StructuredRegion
+import Sinter.Core.RegionDemand
 import Sinter.Ir.WfFast
 
 /-! Assign physical slot positions, block numbers and fresh SSA names before
@@ -104,12 +104,20 @@ private def diamond (f : SinterFunc) (pred : Array (List Nat)) (b base off : Nat
   guard (slots.length ≤ 2048)
   return ⟨remove,slots,ts.toArray,args.toArray⟩
 
+private def hasCall (xs : Array (List SinterSlot)) : Bool :=
+  xs.toList.any (fun ops => ops.any (fun | .call .. => true | _ => false))
+
+/-- A negative answer rules out both kinds of edits. Positive answers still
+    go through the original eligibility, geometry and independence checks. -/
+def requested (xs : Array (List SinterSlot)) (r : SRegion) : Bool :=
+  (RegionDemand.view (!hasCall xs) r).edit
+
 /-- Hoist only total computations available at the end of the entry block.
 In particular a view query in a zero-trip loop must stay latent. -/
 private def choose (f : SinterFunc) (xs : Array (List SinterSlot))
     (pred : Array (List Nat)) (items : List Expr) : List Expr :=
   if items.isEmpty || pred[0]! != [] ||
-      xs.toList.any (fun ops => ops.any (fun | .call .. => true | _ => false)) then [] else
+      hasCall xs then [] else
   let b := f.blocks[0]!
   let avail := (f.getArgs b.paramsOff b.paramsCnt).getD [] ++ xs[0]!.flatMap slotDefs
   let eligible := fun (e : Expr) => e.numbered && e.safe && e.reads.all avail.contains
@@ -187,5 +195,146 @@ def materialize (f : SinterFunc) (r : SRegion) : SinterFunc :=
   | _ =>
     if f.blocks.size > 4096 || f.argsSlab.size % 2 != 0 || f.argsSlab.size / 2 > 65535
     then f else ((WfFast.slices f f.decodeAllSlots).bind (construct f r)).getD f
+
+open RegionDemand
+
+private theorem body_exit {renameReg : VReg → VReg} {p : Linear} {ops : List SinterSlot} {e : Edge}
+    (ok : body renameReg p = some (ops,e)) :
+    (linear p).port = .edge e.target ∨ (linear p).port = .body e.target := by
+  induction p using body.induct generalizing ops e <;> rw [body] at ok <;>
+    try contradiction
+  case case1 => cases ok; exact .inl rfl
+  case case2 a p ih =>
+    cases hp : body renameReg p with
+    | none => rw [hp] at ok; contradiction
+    | some v =>
+      obtain ⟨xs,t⟩ := v
+      rw [hp] at ok; cases ok
+      right
+      rcases ih hp with h|h <;> simp [linear,sequence,atom,h,End.thenDo]
+  all_goals assumption
+
+private theorem arm_exit {pred : Array (List Nat)} {i : Nat} {p : Linear} {a : Arm}
+    (ok : arm pred i p = some a) :
+    (linear p).port = if a.via.isSome then .via a.dest else .edge a.dest := by
+  unfold arm at ok
+  split at ok
+  · cases ok; rfl
+  · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq] at ok
+    obtain ⟨_,_,⟨ops,e⟩,bodyOk,_,_,rfl⟩ := ok
+    rcases body_exit bodyOk with h|h <;> simp [linear,sequence,atom,h,End.thenDo]
+  · contradiction
+
+private def inactive (p : Choice) :=
+  (linear p.2.1).port.diamond (linear p.2.2).port = false
+
+private theorem no_diamond {c : VReg} {a b : Linear} (no : inactive (c,a,b))
+    (f : SinterFunc) (pred : Array (List Nat)) (i start off : Nat) (ops : List SinterSlot) :
+    diamond f pred i start off ops c a b = none := by
+  cases hit : diamond f pred i start off ops c a b with
+  | none => rfl
+  | some edit =>
+    unfold diamond at hit
+    split at hit <;> try contradiction
+    simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at hit
+    obtain ⟨l,_,r,_,_,_,x,ha,y,hb,_,guarded,_⟩ := hit
+    change (linear a).port.diamond (linear b).port = false at no
+    rw [arm_exit ha,arm_exit hb] at no
+    simp [guard] at guarded
+    cases hx : x.via <;> cases hy : y.via <;>
+      simp [hx,hy,End.diamond] at no guarded <;> grind
+
+private theorem choices_inactive (r : Linear) (no : (linear r).edit = false)
+    (qs : List Choice) (ok : ∀ q ∈ qs, inactive q) :
+    ∀ q ∈ choices r qs, inactive q := by
+  induction r generalizing qs with
+  | atom => exact ok
+  | append a b ia ib =>
+    simp only [linear,sequence,Bool.or_eq_false_iff] at no
+    exact ia no.1 _ (ib no.2 _ ok)
+  | select c a b ia ib =>
+    simp only [linear,branch,Bool.or_eq_false_iff] at no
+    rw [choices,List.forall_mem_cons]
+    exact ⟨no.2,ia no.1.1 _ (ib no.1.2 _ ok)⟩
+
+private def inactiveAll (h : Bool) (acc : List Expr × List Choice) :=
+  (h → acc.1 = []) ∧ ∀ q ∈ acc.2, inactive q
+
+private theorem collect_inactive {h : Bool} (r : SRegion) (no : RegionDemand.reads h r = false)
+    (acc : List Expr × List Choice) (ok : inactiveAll h acc) :
+    inactiveAll h (collect r acc) := by
+  induction r using RegionDemand.view.induct generalizing acc <;>
+    simp only [collect,RegionDemand.reads,Bool.or_eq_false_iff] at * <;> try exact ok
+  case case2 c => exact ⟨ok.1,choices_inactive _ no _ ok.2⟩
+  all_goals grind [inactiveAll]
+
+private theorem skip_all {σ : Type} (xs : List Choice) (start : σ)
+    (step : Choice → σ → Option (ForInStep σ))
+    (same : ∀ q ∈ xs, step q start = some (.yield start)) :
+    forIn xs start step = some start := by
+  induction xs with
+  | nil => rfl
+  | cons q qs ih =>
+    simp only [List.forIn_cons,same q (by simp),Option.bind_eq_bind,Option.bind_some]
+    exact ih (fun _ h => same _ (.tail _ h))
+
+
+private theorem construct_none (f : SinterFunc) (r : SRegion) (xs : Array (List SinterSlot))
+    (no : RegionDemand.reads (!hasCall xs) r = false) :
+    construct f r xs = none := by
+  obtain ⟨empty,quiet⟩ := collect_inactive r no ([],[]) (by simp [inactiveAll])
+  have es : choose f xs (blockPredsFromSlices f xs.size xs) (collect r ([],[])).1 = [] := by
+    unfold choose
+    by_cases hoist : (!hasCall xs) = true
+    · simp [empty hoist]
+    · simp at hoist
+      simp [hoist]
+  unfold construct
+  dsimp only
+  rw [es,skip_all]
+  · rfl
+  · rintro ⟨c,a,b⟩ mem
+    have e := no_diamond (quiet (c,a,b) mem)
+    dsimp only
+    split
+    · simp only [e]; rfl
+    · rfl
+
+private def attempt (f : SinterFunc) (xs : Array (List SinterSlot)) (r : SRegion) :=
+  if f.blocks.size > 4096 || f.argsSlab.size % 2 != 0 || f.argsSlab.size / 2 > 65535
+  then none else construct f r xs
+
+/-- The same block slices feed the eligibility test and materializer.
+    Dropping a rejected plan also lets the scheduler retain these slices. -/
+def native? (f : SinterFunc) (xs : Array (List SinterSlot)) (r : SRegion) :=
+  if requested xs r then attempt f xs (optimize f.numRegs.toNat r false)
+  else none
+
+private theorem attempt_eq (f : SinterFunc) (xs : Array (List SinterSlot)) (r : SRegion)
+    (ok : f.blockSlices = some xs) :
+    (attempt f xs r).getD f = materialize f r := by
+  have hs := (WfFast.slices_eq f f.decodeAllSlots).trans ok
+  have cfg : construct f .cfg xs = none := construct_none _ _ _ rfl
+  unfold attempt
+  cases r <;> simp only [materialize,hs,Option.bind_some,cfg] <;> split <;> rfl
+
+theorem native_eq (f : SinterFunc) (xs : Array (List SinterSlot)) (r : SRegion)
+    (ok : f.blockSlices = some xs) :
+    (native? f xs r).getD f = materialize f (optimize f.numRegs.toNat r false) := by
+  rw [← attempt_eq _ _ _ ok]
+  unfold native?
+  split
+  · rfl
+  next no =>
+    have quiet := no_edits (!hasCall xs) f.numRegs.toNat r (Bool.eq_false_iff.mpr no)
+    unfold attempt
+    rw [construct_none _ _ _ quiet]
+    simp
+
+theorem malformed (f : SinterFunc) (r : SRegion) (bad : f.blockSlices = none) :
+    materialize f r = f := by
+  have hs := (WfFast.slices_eq f f.decodeAllSlots).trans bad
+  cases r <;> simp [materialize,hs]
 
 end Sinter.Core.RegionBuild

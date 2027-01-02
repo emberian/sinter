@@ -1564,7 +1564,7 @@ instruction can update the growing arrays in place. -/
 @[noinline] private def backward (x : Output) : Output :=
   {x with graph := emptySea, base := initial 0, pending := none}
 
-private theorem assemble_backward (a : SRegion) (x y : Output) :
+theorem assemble_backward (a : SRegion) (x y : Output) :
     assemble a (backward x) y = assemble a x y := by
   unfold assemble
   split <;> simp only [backward, append]

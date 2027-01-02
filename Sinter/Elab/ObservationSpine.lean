@@ -16,11 +16,13 @@ private def query (e : Expr) : Bool :=
   e.isAppOfArity ``List.head? 2 || e.isAppOfArity ``List.countP 3 ||
   e.isAppOfArity ``List.any 3 || e.isAppOfArity ``List.all 3
 
+private def stageName (n : Name) : Bool :=
+  [``List.map,``List.filter,``List.filterMap,``List.reverse,``List.flatMap,
+   ``List.range,``List.range',``List.zipIdx,``List.mapIdx,``List.replicate,
+   ``List.append,``HAppend.hAppend].contains n
+
 private def stage (e : Expr) : Bool :=
-  e.isApp && e.getAppFn.constName?.any fun n =>
-    [``List.map,``List.filter,``List.filterMap,``List.reverse,``List.flatMap,
-     ``List.range,``List.range',``List.zipIdx,``List.mapIdx,``List.replicate,
-     ``List.append,``HAppend.hAppend].contains n
+  e.isApp && e.getAppFn.constName?.any stageName
 
 private def system (env : Environment) (n : Name) : Bool :=
   (env.getModuleIdxFor? n).any fun i =>
@@ -132,16 +134,37 @@ private def laws : List Name :=
    ``List.head?_map,``List.head?_filter,``List.head?_filterMap,``List.head?_reverse,
    ``List.any_filter,``List.any_map,``List.any_filterMap,``List.all_map,``List.all_filter]
 
+-- The first rewrite needs both a consumer and a producer. A producer
+-- in a separate top-level let value cannot reach a variable in the body
+-- because this simplification disables zeta and zetaDelta. Do this
+-- *after* exposure so single-use lets and wrapper calls still compose.
+-- Stay conservative inside a component, where beta, iota, or projection
+-- can connect the two even if they are not yet adjacent.
+private def possible : Expr → Bool
+  | .lam _ t b _ => possible t || possible b
+  | .letE _ t v b _ => possible t || possible v || possible b
+  | e => Id.run do
+    let consumer := fun (a : Expr) =>
+      query a || a.isAppOfArity ``List.find? 3 || a.isAppOfArity ``List.foldl 5
+    if (e.find? fun a => consumer a && !a.appArg!.isBVar).isSome then return true
+    -- Include heads used as values, before the arguments arrive.
+    let names := e.getUsedConstants
+    return names.any stageName && names.any fun n =>
+      [``List.length,``List.isEmpty,``List.head?,``List.countP,``List.any,``List.all,
+       ``List.find?,``List.foldl].contains n
+
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless d.levelParams.isEmpty && d.safety == .safe && candidate env d do
     throwError "expected a safe monomorphic list observer"
   screen env d
+  let exposed ← expose env d.value
+  unless possible exposed do
+    throwError "no spine observation transported"
   let mut thms : SimpTheorems := {}
   for n in laws do thms ← thms.addConst n
   let ctx ← Simp.mkContext (config := {maxSteps := 3000, zeta := false, zetaDelta := false})
     (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
-  let exposed ← expose env d.value
   let (r,stats) ← Meta.simp exposed ctx
   unless stats.usedTheorems.toArray.any (fun t => thms.isLemma t) do
     throwError "no spine observation transported"

@@ -704,8 +704,25 @@ theorem shared_save {α : Type} (ks : List UInt8) (first second : (UInt8 → α)
   · have eq := unread t (first s) (by intro i hi; simp [t,restore,hi]) k h
     simpa [restore,h] using eq
 
-private def across (p : AllocPlan) (bank : List UInt8) (rs : Array VReg) :=
-  liveColors p rs .physGpr bank
+-- Keep only membership while scanning between calls. Nat shifts preserve
+-- every UInt8 color, including values outside the machine register bank.
+-- Filtering the original bank at the boundary preserves its exact order.
+private def bit (k : UInt8) : Nat := 1 <<< k.toNat
+
+private def gprBit (p : AllocPlan) (r : VReg) : Nat :=
+  match p.locOf r with
+  | .physGpr k => bit k
+  | _ => 0
+
+private def across (p : AllocPlan) (vol : Nat) (rs : Array VReg) : Nat :=
+  vol &&& rs.foldl (fun m r => m ||| gprBit p r) 0
+
+private def killed (p : AllocPlan) (fn : SinterFunc) (sl : SinterSlot) : Nat :=
+  let reads := (slotUses fn sl).foldl (fun m r => m ||| gprBit p r) 0
+  (slotDefs sl).foldl (fun m r => m ||| gprBit p r) reads
+
+private def keep (bank : List UInt8) (bits : Nat) :=
+  bank.filter fun k => bits.testBit k.toNat
 
 private def untouched (p : AllocPlan) (fn : SinterFunc) (sl : SinterSlot) (ks : List UInt8) :=
   let operands := slotUses fn sl ++ slotDefs sl
@@ -721,6 +738,63 @@ private def remove (p : AllocPlan) (ks : List UInt8) (rs : Array VReg) :=
   rs.filter fun r => match p.locOf r with
     | .physGpr k => !ks.contains k
     | _ => true
+
+private theorem gprBit_at (p : AllocPlan) (r : VReg) (k : UInt8) :
+    (gprBit p r).testBit k.toNat = (p.locOf r == .physGpr k) := by
+  cases e : p.locOf r <;> apply Bool.eq_iff_iff.mpr <;>
+    simp [gprBit,e,bit,Nat.shiftLeft_eq,Nat.testBit_two_pow,UInt8.toNat_inj]
+
+private theorem gprs_at (p : AllocPlan) (xs : List VReg) (k : UInt8) (n : Nat) :
+    (xs.foldl (fun m r => m ||| gprBit p r) n).testBit k.toNat =
+      (n.testBit k.toNat || xs.any (fun r => p.locOf r == .physGpr k)) := by
+  induction xs generalizing n with
+  | nil => simp
+  | cons x xs ih => rw [List.foldl_cons,ih,Nat.testBit_or,gprBit_at,List.any_cons,Bool.or_assoc]
+
+private def volatile (bank : List UInt8) :=
+  bank.foldl (fun m k => m ||| bit k) 0
+
+private theorem volatile_at (bank : List UInt8) (k : UInt8) :
+    (volatile bank).testBit k.toNat = bank.contains k := by
+  have aux (xs : List UInt8) (n : Nat) :
+      (xs.foldl (fun m r => m ||| bit r) n).testBit k.toNat =
+        (n.testBit k.toNat || xs.contains k) := by
+    induction xs generalizing n with
+    | nil => simp
+    | cons x xs ih =>
+      rw [List.foldl_cons,ih,Nat.testBit_or,List.contains_cons,Bool.or_assoc]
+      have e : (bit x).testBit k.toNat = (k == x) := by
+        apply Bool.eq_iff_iff.mpr
+        simp [bit,Nat.shiftLeft_eq,Nat.testBit_two_pow,UInt8.toNat_inj] <;> exact eq_comm
+      rw [e]
+  simp [volatile,aux]
+
+private theorem across_eq (p : AllocPlan) (bank : List UInt8) (rs : Array VReg) :
+    keep bank (across p (volatile bank) rs) = liveColors p rs .physGpr bank := by
+  unfold keep liveColors
+  apply List.filter_congr
+  intro k hk
+  simp [across,Nat.testBit_and,volatile_at,hk,← Array.foldl_toList,gprs_at]
+
+private def pendingAfter (pending killed : Nat) :=
+  pending ^^^ (pending &&& killed)
+
+private theorem pendingAfter_eq (p : AllocPlan) (fn : SinterFunc) (sl : SinterSlot)
+    (bank : List UInt8) (pending : Nat) :
+    keep bank (pendingAfter pending (killed p fn sl)) = untouched p fn sl (keep bank pending) := by
+  simp only [keep,untouched,List.filter_filter]
+  apply List.filter_congr
+  intro k _
+  simp [pendingAfter,killed,Nat.testBit_xor,Nat.testBit_and,gprs_at]
+  cases pending.testBit k.toNat <;> simp
+
+private theorem common_eq (bank : List UInt8) (pending next : Nat) :
+    keep bank (pending &&& next) = (keep bank pending).filter (keep bank next).contains := by
+  simp only [keep,List.filter_filter]
+  apply List.filter_congr
+  intro k hk
+  apply Bool.eq_iff_iff.mpr
+  simp [Nat.testBit_and,hk,and_comm]
 
 -- The ordinary call emitter will still save every other live color.
 -- SIMD registers are in a separate bank with a separate save protocol.
@@ -748,37 +822,42 @@ def plan (fn : SinterFunc) (blocks : Array (List SinterSlot)) (p : AllocPlan)
   let mut cuts : Array CallCuts := #[]
   let mut rows := live
   let mut seen := ByteArray.mk (Array.replicate live.size 0)
+  let vol := volatile bank
   for body in blocks do
     let mut prev := noReg
-    let mut pending : List UInt8 := []
-    let mut count := 0
+    let mut pending := 0
+    -- The save cost depends on the original row, even after later
+    -- instructions have ruled out some of its registers.
+    let mut prior := 0
     for sl in body do
       if let .observePt .. := sl then
-        pending := []
+        pending := 0
         continue
-      if !pending.isEmpty then
-        pending := untouched p fn sl pending
+      if pending != 0 then
+        pending := pendingAfter pending (killed p fn sl)
       let .call _ _ tok .. := sl | continue
       let some rs := live[tok.toNat]? | return (#[],live)
-      -- A repeated token would make the transfer ambiguous.
+      -- A repeated token makes the transfer ambiguous.
       if seen[tok.toNat]! != 0 then return (#[],live)
       seen := seen.set! tok.toNat 1
-      let next := across p bank rs
-      let common := pending.filter next.contains
-      let n := common.length
-      if n > 0 && pairs n + pairs (count-n) + pairs (next.length-n) <
-          pairs count + pairs next.length then
-        if cuts.isEmpty then cuts := Array.replicate live.size {}
-        cuts := cuts.set! prev.toNat {save := common}
-        cuts := cuts.set! tok.toNat {reload := common}
-        rows := (rows.modify prev.toNat (remove p common)).modify tok.toNat (remove p common)
-        pending := []
-      else
-        prev := tok
-        pending := next
-        count := next.length
+      let next := across p vol rs
+      let shared := pending &&& next
+      if shared != 0 then
+        let common := keep bank shared
+        let n := common.length
+        let count := (keep bank prior).length
+        let after := (keep bank next).length
+        if pairs n + pairs (count-n) + pairs (after-n) < pairs count + pairs after then
+          if cuts.isEmpty then cuts := Array.replicate live.size {}
+          cuts := cuts.set! prev.toNat {save := common}
+          cuts := cuts.set! tok.toNat {reload := common}
+          rows := (rows.modify prev.toNat (remove p common)).modify tok.toNat (remove p common)
+          pending := 0
+          continue
+      prev := tok
+      pending := next
+      prior := next
   return (cuts,rows)
-
 end CallCuts
 
 def BranchInfo.splitCalls (info : BranchInfo) (heap : Bool) (fn : SinterFunc)
@@ -863,6 +942,74 @@ private def mayRepeat (fn : SinterFunc) (blocks : Array (List SinterSlot)) : Arr
     mask := mask.set! i (target ≤ i)
   return mask
 
+-- Reject impossible first pairs before allocating the candidate lists
+-- or invoking the full two- and three-slot selectors.
+private def fusionPrefix : SinterSlot → SinterSlot → Bool
+  | .aluImm .shl64 .., .alu .add64 .. | .aluImm .shl64 .., .alu .sub64 ..
+  | .alu .mul64 .., .alu .add64 .. | .alu .mul64 .., .alu .sub64 ..
+  | .aluImm .lshr64 .., .aluImm .and64 .. | .alu .add64 .., .aluImm .add64 ..
+  | .const64 .., .cmp .. | .aluImm .and64 .., .const64 .i64 _ 0
+  | .alu .and64 .., .const64 .i64 _ 0 => true
+  | _,_ => false
+
+private def nextWindow (arch : Core.Isle.Arch) (a b : SinterSlot) (tail : List SinterSlot) :=
+  if !fusionPrefix a b then none else
+  let longer := match tail with
+    | third :: _ => (Core.Isle.Fusion.rule arch).apply? [a,b,third]
+    | [] => none
+  longer.orElse fun _ => (Core.Isle.Fusion.rule arch).apply? [a,b]
+
+-- Every accepted fusion reconstructs a prefix passing the gate. This
+-- includes the noncommutative and swapped operand orderings.
+private theorem prefix_slots (f : Core.Isle.Fusion) :
+    (match f.slots with | a :: b :: _ => fusionPrefix a b | _ => false) = true := by
+  cases f with
+  | shift op _ _ _ _ _ disp => cases op <;> cases disp <;> rfl
+  | mac op _ _ _ _ _ => cases op <;> rfl
+  | test _ mask _ _ _ _ => cases mask <;> rfl
+  | _ => rfl
+
+private theorem nextWindow_eq (arch : Core.Isle.Arch) (a b : SinterSlot) (tail : List SinterSlot) :
+    nextWindow arch a b tail =
+      (match tail with
+        | third :: _ => (Core.Isle.Fusion.rule arch).apply? [a,b,third]
+        | [] => none).orElse fun _ => (Core.Isle.Fusion.rule arch).apply? [a,b] := by
+  unfold nextWindow
+  split
+  next miss =>
+    have reject (xs : List SinterSlot) :
+        (Core.Isle.Fusion.rule arch).apply? (a :: b :: xs) = none := by
+      cases e : (Core.Isle.Fusion.rule arch).apply? (a :: b :: xs) with
+      | none => rfl
+      | some f =>
+        have yes := prefix_slots f
+        rw [← Core.Isle.Fusion.replay e] at yes
+        change fusionPrefix a b = true at yes
+        simp [yes] at miss
+    cases tail <;> simp [reject]
+  rfl
+
+@[inline] private def packWindow (a b : SinterSlot) (arm : Bool) :=
+  if a matches .fpSimd .. then Core.Packed.select? a b arm else none
+
+-- Under the current cost model the integer gather and extract already
+-- cost more than two scalar ops. Make a change in that model force a
+-- review of the gate.
+private theorem packWindow_eq (a b : SinterSlot) (arm : Bool) :
+    packWindow a b arm = Core.Packed.select? a b arm := by
+  unfold packWindow
+  split
+  · rfl
+  next no =>
+    cases h : Core.Packed.select? a b arm with
+    | none => rfl
+    | some p =>
+      have cheap := Core.Packed.select_cheaper h
+      rw [← (Core.Packed.select_ok h).2.1] at no
+      have int : p.op.floating = false := by
+        cases op : p.op <;> first | rfl | (rw [op] at no; exact (no _ _ _ _ _ _ rfl).elim)
+      cases arm <;> simp [Core.Packed.Pair.cost,int] at cheap <;> split at cheap <;> omega
+
 /-- Reserve disjoint windows, longest first. Restrict substitution to
     unique definitions and require a single use of every interior value.
     Earlier memory, tag, return and conditional plans take precedence. -/
@@ -871,19 +1018,16 @@ private def windows (fn : SinterFunc) (arch : Core.Isle.Arch) (blocks : Array (L
   let mut ws := Array.replicate vs.size WindowOp.keep
   let repeated := Thunk.mk fun _ => mayRepeat fn blocks
   for block in blocks, i in [:blocks.size] do
+    -- Prepending candidates retains the right-to-left tie break. Reserve
+    -- their destinations only after the ordinary windows have won.
+    let mut packs : List Core.Packed.Pair := []
     let mut rest := block
     for first in block do
       rest := rest.tail
-      match first with
-      | .aluImm .shl64 .. | .aluImm .lshr64 .. | .aluImm .and64 ..
-      | .alu .and64 .. | .alu .mul64 .. | .alu .add64 .. | .const64 .. => pure ()
-      | _ => continue
       let second :: tail := rest | continue
-      let pair := [first,second]
-      let longer := match tail with
-        | third :: _ => (Core.Isle.Fusion.rule arch).apply? [first,second,third]
-        | [] => none
-      let some f := longer.orElse fun _ => (Core.Isle.Fusion.rule arch).apply? pair | continue
+      if let some p := packWindow first second (decide (arch = .arm64)) then
+        packs := p :: packs
+      let some f := nextWindow arch first second tail | continue
       let d :: temps := (f.slots.flatMap slotDefs).reverse | continue
       let free := fun (r : VReg) => defs[r.toNat]? == some 1 &&
         match ws[r.toNat]? with | some .keep => true | _ => false
@@ -902,15 +1046,7 @@ private def windows (fn : SinterFunc) (arch : Core.Isle.Arch) (blocks : Array (L
     -- The interpreter and native replay share Packed.select?. Reserve
     -- both destinations only after the ordinary instruction windows.
     -- Gather all sources at the first PC, before either home is reused.
-    let mut next := none
-    for sl in block.reverse do
-      let after := next
-      next := some sl
-      let some rhs := after | continue
-      match sl with
-      | .alu .. | .fpSimd .. => pure ()
-      | _ => continue
-      let some p := Core.Packed.select? sl rhs (decide (arch = .arm64)) | continue
+    for p in packs do
       if repeated.get[i]! then continue
       let free := fun (r : VReg) => defs[r.toNat]? == some 1 &&
         vs[r.toNat]? == some .ordinary &&
