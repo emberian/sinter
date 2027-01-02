@@ -4,9 +4,32 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 builder=${SINTER_BUILD:-.lake/build/bin/sinter-build}
+compiler=${SINTERC:-.lake/build/bin/sinterc}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 mkdir -p "$d/src"
+# The same source and plan must survive the typed in-process handoff,
+# a serial host without preloading, and an explicit worker override.
+cp tests/observations/Dispatch.lean "$d/src/Dispatch.lean"
+handoff=( "$d/src" Dispatch --entry Dispatch.run --explore --compare-native --brief )
+for mode in host serial worker; do
+  flags=()
+  case $mode in
+    host) flags=(--jobs 2);;
+    serial) flags=(--jobs 1);;
+    worker) flags=(--sinterc "$compiler");;
+  esac
+  env -u SINTERC "$builder" "${handoff[@]}" "${flags[@]}" --report "$d/$mode.json" -o "$d/$mode.exe"
+  test "$(timeout 10 "$d/$mode.exe" 3)" = 178
+  objcopy -j .text -O binary "$d/$mode.exe" "$d/$mode.text"
+done
+grep -q '"nativeHost":true' "$d/host.json"
+grep -q '"publicModules":[1-9]' "$d/host.json"
+grep -q '"nativeHost":true' "$d/serial.json"
+if grep -q '"publicModules":[1-9]' "$d/serial.json"; then exit 1; fi
+grep -q '"nativeHost":false' "$d/worker.json"
+cmp "$d/host.text" "$d/serial.text"
+cmp "$d/host.text" "$d/worker.text"
 # Closed dictionaries can specialize independently. Captured arguments and
 # an operational replacement must survive under the same process entry.
 cat >"$d/src/Methods.lean" <<'LEAN'

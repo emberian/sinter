@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import tools.NativeHost
 import Lean.Elab.Frontend
 import Lean.Compiler.Options
-import Sinter.Elab.ObservationOptions
 import tools.SinterTerminal
 
 /-! One invocation builds a trusted source closure, then runs the observation
@@ -19,6 +19,7 @@ private structure Build where
   hits : Nat := 0
   externalEdges : Nat := 0
   prefixNs : Nat := 0
+  publicRows : Option Sinter.Tools.PublicTask := none
 
 private abbrev BuildM := StateRefT Build IO
 
@@ -42,11 +43,15 @@ private def readPrefix (imports : Array Import) (isModule : Bool) : BuildM Impor
       modify fun s => {s with paths := s.paths.insert edge id, states := s.states.push state}
   return (← get).states[node]!
 
-private unsafe def load (imports : Array Import) (isModule : Bool) (opts : Options) :
+private unsafe def load (imports : Array Import) (isModule : Bool) (opts : Options)
+    (stagePublic := false) :
     BuildM Environment := do
   enableInitializersExecution
   let go : BuildM Environment := do
     let state ← readPrefix imports isModule
+    if stagePublic then
+      let pending ← Sinter.Tools.startPublic (Sinter.Tools.moduleNames state)
+      modify fun s => {s with publicRows := some pending}
     let level := if isModule then OLeanLevel.exported else OLeanLevel.private
     finalizeImport state imports opts (level := level)
       (leakEnv := false) (loadExts := true)
@@ -186,15 +191,15 @@ private unsafe def build (cfg : Config) (root tmp : FilePath) (started : Nat)
   let state ← prepare root out (#[cfg.app] ++ cfg.laws) (cfg.jobs > 1) deferImports
   IO.FS.createDirAll out
   searchPathRef.modify (out :: ·)
+  let linked ← Sinter.Tools.enable cfg
   let ((env,pass),st) ← IO.withStdout (← IO.getStderr) <| (do
     compile root out {} cfg.app true (!fullIR && cfg.laws.isEmpty)
     for n in cfg.laws do compile root out {} n
     let pass ← IO.monoNanosNow
-    let env ← load (importsFor cfg.app cfg.laws) false options
+    let env ← load (importsFor cfg.app cfg.laws) false options (linked && cfg.jobs > 1)
     return (env,pass) : BuildM (Environment × Nat)).run state
-  let launch ← IO.ofExcept (env.evalConstCheck SourceHost {}
-    `Sinter.Elab.ObservationDriver.SourceHost `Sinter.Elab.ObservationDriver.runSource).run
-  launch env cfg started ((inventory st).setObjVal! "totalMs" (elapsed started pass)
+  let cfg := if linked then Sinter.Tools.attach cfg st.publicRows else cfg
+  runSource env cfg started ((inventory st).setObjVal! "totalMs" (elapsed started pass)
     |>.setObjVal! "requestedDeferral" (toJson requestDeferral)
     |>.setObjVal! "plannerLoadMs" (elapsed pass (← IO.monoNanosNow)))
 

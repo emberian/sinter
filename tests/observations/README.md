@@ -29,8 +29,8 @@ lake env .lake/build/bin/sinter-optimize MyApp --entry MyApp.run -o app --report
 
 The [driver](../../tools/SinterOptimize.lean) imports the planner and
 trusted application modules together, derives a new entry when possible
-and runs `sinterc` with
-`--verify`. Add `--allow-partial` for programs that need Sinter's operational
+and requests native verification through the same backend as `sinterc --verify`.
+Add `--allow-partial` for programs that need Sinter's operational
 path. A search miss uses the original entry. A failed native build of a
 candidate retries the original with the same flags. `--require-change`
 disallows either fallback. An elaboration or link error is reported as an
@@ -108,6 +108,35 @@ the request even when the dependencies needed full compilation.
 `source.totalMs` includes any overlapped work reported in `source.prefixMs`.
 `source.plannerLoadMs` measures the remaining planner load. The overall
 `totalMs` includes all these phases.
+
+### Native handoff
+
+The built `sinter-build` and `sinter-optimize` launchers link the planner
+and native backend. [NativeJob](../../Sinter/NativeJob.lean) carries the
+entry, ordered file and library lists, output, job count and operational
+options. The normal path avoids launching another compiler and writing an
+intermediate file of library paths. It still writes the checked plan module
+when a replacement needs one. [The compiler](../../Sinter/Cli.lean) follows
+the normal dependency selection and verification path.
+
+With multiple jobs the host may read the public headers of the immutable
+Init prefix while other work runs. A later request can use those rows only
+when the exact ordered path prefix and file stamps still agree. Supplied
+file contents take precedence. A mismatch takes the regular reader.
+Prepared rows belong to this invocation and contain no project decisions.
+
+For a separate worker, set `SINTERC` or pass `--sinterc PATH`. The
+`lean --run` entry points also use the external path. For a Lake
+executable the paired planner recognizes its bundled compiler by resolved
+path. Lake uses at most one speculative planner per process for a fresh
+target with several jobs. `LAKE_SINTER_PRELOAD=off` disables that early
+start. `LAKE_SINTER_PLANNER=off` skips the planner altogether.
+
+The brief and full reports expose `nativeHost`. With `--compare-native`,
+inspect `nativeBuilds[].counts.publicModules` for the number of public
+headers actually reused. A missing count means that no prepared input was
+reported. The public index timer measures remaining work after the
+handoff. Use the whole fresh build clock for comparisons.
 
 ### Check what reached the executable
 
@@ -205,7 +234,9 @@ processing and planning. All outputs must agree at 0, 1, 17 and the
 specified input. Output checks are outside the clocks. This harness
 assumes a Linux host with `timeout`, trusted sources, and all application
 dependencies supplied as source. Pass `--allow-partial` for the operational
-path. Use `SINTER_BUILD`, `SINTER_OPTIMIZE` and `SINTERC` to override the tools.
+path. Use `SINTER_BUILD` and `SINTER_OPTIMIZE` to override the launchers.
+Setting `SINTERC` requests a separate backend process for both. Look at
+`nativeHost` and `source.nativeHost` to confirm which route the harness timed.
 
 For runtime differences that may depend on executable placement, compare
 the original files with three independent, byte-checked copies of each.

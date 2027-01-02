@@ -11,7 +11,7 @@ out=$(mktemp -d .lake/cli-bootstrap-XXXXXXXX)
 echo "Artifacts in $out"
 lib=$(lean --print-prefix)/lib/lean
 find "$lib/Init" "$lib/Std" -name '*.olean' | LC_ALL=C sort >"$out/libs"
-python3 tests/compiler_cone.py Sinter.Cli >"$out/cone"
+python3 tests/compiler_cone.py Sinter.CliMain >"$out/cone"
 mapfile -t cone <"$out/cone"
 opts=(--fresh-runtime --allow-partial --target x86_64 --fuel 4096 --profile --exe --verify)
 

@@ -26,6 +26,16 @@ private def absolute (p : FilePath) : IO FilePath := do
 private def native (c : Config) (work lib : FilePath) (entry : String)
     (inputs : Array String) (generated : Bool) (dest : FilePath) : IO IO.Process.Output := do
   let (libs,files) := inputs.partition (·.startsWith (lib.toString ++ "/"))
+  if let some run := c.backend then
+    let rest := if generated then files.push (work / "SinterPlan.olean").toString else files
+    let res ← run {
+      library := libs, files := rest, entry, output := dest
+      jobs := c.jobs, allowPartial := c.allowPartial, profile := c.compareNative
+      allowFfi := c.allowFfi, linkLibs := c.libs.toList }
+    if !c.brief then
+      IO.print res.stdout
+      IO.eprint res.stderr
+    return res
   let catalog := work / "imports.txt"
   IO.FS.writeFile catalog (String.join (libs.toList.map (· ++ "\n")))
   let mut args := #["compile-olean","--lib-list",catalog.toString] ++ files
@@ -64,7 +74,8 @@ private def summary (data : Json) : Json := Id.run do
   let dispatch := get (get data "tuning") "dispatch"
   let source := get data "source"
   return Json.mkObj <| [("selected",get p "selected"),("compiled",get data "compiledEntry"),
-    ("trials",toJson trials.size),("truncated",get p "truncated"),("cuts",toJson cuts.size),
+    ("nativeHost",get data "nativeHost"),("trials",toJson trials.size),
+    ("truncated",get p "truncated"),("cuts",toJson cuts.size),
     ("strategies",.arr (tags.take 8)),("totalMs",get data "totalMs"),("images",.arr images)] ++
     (if rows.isEmpty then [] else [("inputs",get (get data "tuning") "inputs")]) ++
     (if dispatch == .null then [] else [("dispatch",dispatch)]) ++
@@ -104,10 +115,10 @@ def profileFields (log : String) : Json := Id.run do
       if let (some a,some b,some c) := (n.toNat?,r.toNat?,l.toNat?) then
         counts := counts.setObjVal! "anfSlots" (toJson a)
           |>.setObjVal! "reachable" (toJson b) |>.setObjVal! "lowered" (toJson c)
-    | "ERASURE" :: fields | "CONE" :: fields | "SPECIALIZE" :: fields =>
+    | "ERASURE" :: fields | "CONE" :: fields | "SPECIALIZE" :: fields | "PREPARED" :: fields =>
       for field in fields do
         let [name,num] := field.splitOn "=" | continue
-        if ["workers","exports","inputs","modules","reads","companionPairs",
+        if ["workers","exports","inputs","modules","reads","companionPairs","publicModules",
             "workerBuilds","workerReuses","workerImports","workerDeferrals"].contains name then
           if let some n := num.toNat? then counts := counts.setObjVal! name (toJson n)
     | _ => pure ()
@@ -265,6 +276,7 @@ private def execute (c : Config) (started : Nat) (source : Option Json)
       ("skip",toJson c.limit.skip),("prefer",toJson c.limit.prefer)]
     let data ← IO.mkRef (r.setObjVal! "search" search |>.setObjVal! "allowPartial" (toJson c.allowPartial)
       |>.setObjVal! "allowFfi" (toJson c.allowFfi) |>.setObjVal! "linkLibs" (toJson c.libs))
+    data.modify (·.setObjVal! "nativeHost" (toJson c.backend.isSome))
     let save := fun (choice : Option Image) (brief : Bool) => do
       let result := (← data.get).setObjVal! "stagesMs" (← stages.get)
         |>.setObjVal! "compiledEntry" (toJson (choice.map (·.entry)))

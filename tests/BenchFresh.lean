@@ -39,6 +39,11 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
   let direct := tmp / "direct"
   let source := tmp / "source"
   let mut timings := Json.mkObj [("round",toJson round)]
+  -- An explicit --sinterc selects the separate worker and disables the
+  -- typed handoff. Only ask for that mode on an actual user override.
+  let workerArgs := if (← IO.getEnv "SINTERC").isSome then
+      #["--sinterc",compiler.toString]
+    else #[]
   -- Rotate the three independent source builds so each goes first once.
   let modes := if builder.isSome then #["stock","auto","source"] else #["stock","auto"]
   for i in [:modes.size] do
@@ -47,8 +52,8 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
       let src := tmp / "sources"
       discard <| stage src names
       let start ← IO.monoNanosNow
-      run src binary.toString (#[".",app,"--entry",entry,"--sinterc",compiler.toString,
-        "--jobs","2","--brief","--report","plan.json","-o",source.toString] ++ flags)
+      run src binary.toString (#[".",app,"--entry",entry,
+        "--jobs","2","--brief","--report","plan.json","-o",source.toString] ++ workerArgs ++ flags)
         ((← IO.getEnv "LEAN_PATH").getD "")
       let total := ms start (← IO.monoNanosNow)
       let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (src / "plan.json")))
@@ -58,7 +63,7 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
       unless actual.size == names.length && names.all actual.contains do
         throw (IO.userError s!"source closure differs from stock inputs: {actual}")
       timings := timings.setObjVal! tag <| Json.mkObj [("totalMs",toJson total),
-        ("frontend",info),("compiledEntry",j.getObjValD "compiledEntry"),
+        ("frontend",info),("compiledEntry",j.getObjValD "compiledEntry"),("nativeHost",j.getObjValD "nativeHost"),
         ("stagesMs",j.getObjValD "stagesMs")]
       continue
     let stockBuild := tag == "stock"
@@ -74,8 +79,8 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
     if stockBuild then
       run dir "leanc" (#["-O3","-DNDEBUG"] ++ units.map (· ++ ".c") ++ #["-o",stock.toString]) path
     else
-      run dir planner.toString (#[app,"--entry",entry,"--sinterc",compiler.toString,
-        "--jobs","2","--brief","--report","plan.json","-o",auto.toString] ++ flags) full
+      run dir planner.toString (#[app,"--entry",entry,
+        "--jobs","2","--brief","--report","plan.json","-o",auto.toString] ++ workerArgs ++ flags) full
     let finish ← IO.monoNanosNow
     timings := timings.setObjVal! tag <| Json.mkObj [("sourceMs",toJson (ms start mid)),
       ("buildMs",toJson (ms mid finish)),("totalMs",toJson (ms start finish))]
@@ -83,6 +88,7 @@ private def trial (round : Nat) (entry app : String) (n : Nat) (names : List Str
   -- inputs identified by the planner. Never include the generated plan.
   let dir := tmp / "olean"
   let report ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir / "plan.json")))
+  timings := timings.setObjVal! "nativeHost" (report.getObjValD "nativeHost")
   let original : Array String ← IO.ofExcept (report.getObjValAs? (Array String) "originalInputs")
   let lib := ((← findSysroot) / "lib" / "lean").toString ++ "/"
   let (libs, files) := original.partition (·.startsWith lib)

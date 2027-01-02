@@ -41,9 +41,18 @@ def main (args : List String) : IO Unit :=
 LEAN
 compile Producer
 compile Main
+: | timeout 15 "$planner" --await-lake >closed
+grep -Fx 'SINTER_LAKE_READY 1' closed
+packet() {
+  printf '["--lake-inputs","inputs","%s","--entry","main","--require-change","--allow-partial","--jobs","2","--brief","-o","early"]' "$1"
+}
+if packet Main | timeout 15 "$planner" --await-lake >err 2>&1; then exit 1; fi
+grep -F 'incomplete Lake request' err
+test ! -e early
 printf '%s\n' Producer.olean Main.olean > inputs
 "$planner" --lake-inputs inputs Main --entry main --require-change --allow-partial \
-  --sinterc "$worker" --brief -o selected
+  --sinterc "$worker" --brief -o selected >log
+grep -F '"nativeHost":true' log
 test "$(./selected 3)" = 178
 
 echo Main.olean > inputs
@@ -71,5 +80,8 @@ for unit in Legacy Modern; do
   compile "$unit"
   echo "$unit.olean" > inputs
   reject "$unit" "project initializer in $unit"
+  if { packet "$unit"; echo; } | timeout 15 "$planner" --await-lake >err 2>&1; then exit 1; fi
+  grep -F "project initializer in $unit" err
+  test ! -e early && test ! -e ran
 done
 echo 'PASS Lake planner import manifest, main ownership and initializer audit'

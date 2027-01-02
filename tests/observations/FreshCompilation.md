@@ -11,7 +11,26 @@ C and its C toolchain compiling and linking it. Report both times even
 when a deliberate trade improves only one of them. A reused application
 build answers a different question.
 
-## The first implementation
+## Source and planner handoff
+
+The native [source launcher](../../tools/SinterBuild.lean) and
+[optimizer](../../tools/SinterOptimize.lean) pass a [typed request](../../Sinter/NativeJob.lean)
+to the verified compiler. The first includes source elaboration, with an
+isolated subprocess for eligible module-system dependencies. The optimizer
+starts from compiled modules. Both paths retain the exact input order and
+write a temporary module for an accepted replacement. An explicit worker
+override retains the separate process interface.
+
+On the installed path, a fresh Lake executable may start reading the fixed
+planner imports during elaboration. A second overlap prepares public Init
+headers for the backend. Both require the eventual inputs to agree with
+the early view. See [native handoff](README.md#native-handoff) for the
+controls and diagnostics. The next expensive boundary is the remaining
+serialization and decoding of the project and generated plan. A replacement
+has to preserve selected declarations, private companions, overrides,
+rewrite witnesses, source locations and refusal behavior.
+
+## Native analysis and verification
 
 Follow the process path through [Cli](../../Sinter/Cli.lean),
 [ParallelProcess](../../Sinter/Cert/ParallelProcess.lean),
@@ -52,6 +71,7 @@ extending retention to more facts.
 | Public declaration lookup | [Index compact owner chains](../../Sinter/Frontend/OleanGraph.lean) and read public headers directly. | A hash narrows the search. Preserve candidate order, duplicates and the remaining exact checks. |
 | ANF producer search | [Stop at an exact fixed point](../../Sinter/Perceus/Structured.lean). | Compare the entire completed round, including the optional second simplification. A nonempty proposal list can produce no edit. The equality theorem preserves the remaining recurrence. |
 | Worker discovery | [Skip bodies without a request site](../../Sinter/Perceus/Optimize.lean). | Include tail calls, direct calls and indirect applications, even inside a join, case or fallback. Keep refusal controls for each form. |
+| Region materialization | [Ask which edits can reach native code](../../Sinter/Core/RegionDemand.lean) before optimizing a structured region. | [`buildNative_eq`](../../Sinter/Core/RegionLower.lean) proves equality with exhaustive lowering. A call can rule out preheader movement while a nested branch edit remains possible. |
 | Region optimization | [Delay successor updates](../../Sinter/Core/ScopedAeGraph.lean) and limit register bookkeeping. | A binding records support for its destination and its inputs. Writes above the current support bound still advance the clock. Forcing the successor must yield the full invalidation. |
 | Register moves and calls | Use a [small-list schedule](../../Sinter/Backend/RegAlloc.lean) for register-only argument sizes and [one pass over live registers](../../Sinter/Backend/X64.lean) for both volatile banks. | Ordinary equalities relate each implementation to its reference, including missing rows, large colors and cycles. |
 

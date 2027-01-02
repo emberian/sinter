@@ -35,9 +35,12 @@ cone. Keep their exact public and private buffers for the lazy walk.
 The toolchain still opens companions on demand. -/
 def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     (inputs required : List String) (roots : List KName) (snapshots : Array ByteArray)
-    (discovered : Option (String × Cursor.Input) := none) :
+    (discovered : Option (String × Cursor.Input) := none) (library : Option (Array String) := none) (early : Option PublicPrefix := none) :
     IO (DecodedCone × List (KName × KName)) := do
-  let lazyIndex := inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
+  if let some libs := library then
+    unless opts.enabled == some false && opts.libList.isNone && snapshots.isEmpty &&
+        libs.all isToolchain do throw (IO.userError "invalid in-memory library manifest")
+  let lazyIndex := library.isSome || inputs.length > 16 || !required.isEmpty || !opts.compileRules ||
       opts.enabled == some true || opts.libList.isSome
   let localFiles := (inputs.zipIdx.filter fun (path,_) => !lazyIndex || !isToolchain path).toArray
   let scan := fun (lo hi : Nat) => do
@@ -69,7 +72,10 @@ def compileCone (ref : IO.Ref ToolchainOleanCatalog) (opts : CatalogOptions)
     if lazyIndex then project := project.insert path (input.bin,input.siblings)
     else bins := bins.push input
   if lazyIndex then
-    return (← decodeOleanConeLazy ref opts inputs required roots snapshots (project := project), tags.toList)
+    let paths := match library with
+      | some libs => libs.toList ++ inputs
+      | none => inputs
+    return (← decodeOleanConeLazy ref opts paths required roots snapshots (project := project) (early := early), tags.toList)
   let forest ← match OleanForest.build bins true with
     | .ok f => pure f
     | .error e => throw (IO.userError e.describe)

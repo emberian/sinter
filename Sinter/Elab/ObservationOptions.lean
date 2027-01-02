@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
+import Sinter.NativeJob
 import Lean.Environment
 
 /-! A small host interface. The driver can parse import requests before
@@ -46,6 +47,7 @@ structure Config where
   requireChange : Bool := false
   compareNative : Bool := false
   compiler : Option String := none
+  backend : Option Sinter.NativeRunner := none
 
 private def decl (s : String) : Except String Name := do
   unless (s.splitOn ".").all (fun p => p.toList.head?.any (fun c => c.isAlpha || c == '_') &&

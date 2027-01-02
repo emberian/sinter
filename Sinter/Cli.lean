@@ -1,4 +1,5 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
+import Sinter.NativeJob
 import Std.Sync.Mutex
 import Sinter.BatchArgs
 import Sinter.Foundry.ConeXray
@@ -106,6 +107,8 @@ private def nativeTarget : String → Except String NativeTarget
 
 private structure CliOpts where
   quiet : Bool := false
+  library : Option (Array String) := none
+  early : Option PublicPrefix := none
   workers : Option Nat := none
   catalog : CatalogOptions := {}
   units : Option (IO.Ref DeclCache.Store × LibraryUnits) := none
@@ -158,7 +161,7 @@ private structure CliOpts where
 -- Deep application cones otherwise exhaust erasure and trigger Lake's C fallback.
 private def CliOpts.fuel (opts : CliOpts) : Nat :=
   opts.fuelOverride.getD (if opts.mode == "compile-olean" && opts.exe &&
-    opts.catalog.libList.isSome then 2048 else 512)
+    (opts.catalog.libList.isSome || opts.library.isSome) then 2048 else 512)
 
 /-- Preserve module-local ordinals across linking, pruning and function
 folding. The small cursor keeps its input order, the lazy catalog carries
@@ -1419,11 +1422,14 @@ private abbrev JobStore := IO.Ref (List ResidentJob)
 
 private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
     (jobs : Option JobStore := none) (store : Option (IO.Ref DeclCache.Store) := none)
-    (quiet := false) (replay : Option Replay.Session := none) : IO UInt32 := do
+    (quiet := false) (replay : Option Replay.Session := none) (planned : Option CliOpts := none) : IO UInt32 := do
   if let ["emit-continuant", dir] := args then
     Sinter.Splice.Euler.writeKernel dir
     return 0
-  match parseArgs args {quiet := jobs.isSome || quiet, replay} with
+  let config : Except String CliOpts := match planned with
+    | some request => .ok request
+    | none => parseArgs args {quiet := jobs.isSome || quiet, replay}
+  match config with
   | .error "HELP" =>
     unless jobs.isSome do IO.println usageText
     return 0
@@ -1584,7 +1590,7 @@ private def runJob (catalog : IO.Ref ToolchainOleanCatalog) (args : List String)
       let policy := { opts.catalog with profile := opts.profile, compileRules := !opts.noCsimp
                                         workers := opts.workers.getD 1 }
       let result ← (compileCone catalog policy
-        opts.inputs opts.privateInputs roots snapshots targetInput).toBaseIO
+        opts.inputs opts.privateInputs roots snapshots targetInput opts.library opts.early).toBaseIO
       let .ok (cone,tags) := result | do
         if let .error err := result then IO.eprintln s!"sinterc: failed to decode input cone: {err}"
         return 1
@@ -2045,7 +2051,20 @@ def runCli (args : List String) : IO UInt32 := do
     return 2
   | _ => runJob (← IO.mkRef {}) args
 
-end Sinter.Cli
+/-- Execute the verified fresh path. The streams are scoped to the calling
+    thread and returned separately for the planner's ordinary diagnostics. -/
+def runNativeJob (early : Option PublicPrefix) : NativeRunner := fun job => do
+  if job.jobs == 0 then throw (IO.userError "expected positive job count")
+  let opts : CliOpts := {
+    mode := "compile-olean", inputs := job.files.toList
+    catalog := {enabled := some false}, library := some job.library
+    entries := [job.entry], exe := true, requireReplay := true
+    output := some job.output.toString, workers := some (min 64 job.jobs)
+    allowPartial := job.allowPartial, profile := job.profile, early
+    allowFfi := job.allowFfi, linkLibs := job.linkLibs }
+  let err ← IO.mkRef ({} : IO.FS.Stream.Buffer)
+  let (stdout,exitCode) ← IO.withStderr (IO.FS.Stream.ofBuffer err) <|
+    IO.FS.withIsolatedStreams (runJob (← IO.mkRef {}) [] (planned := some opts)) false
+  return {stdout,exitCode,stderr := String.fromUTF8! (← err.get).data}
 
-def main (args : List String) : IO UInt32 :=
-  Sinter.Cli.runCli args
+end Sinter.Cli

@@ -26,7 +26,7 @@ lean_lib «Arm» where
 lean_lib «ZellicX86» where
 lean_lib «Sinter» where
 lean_lib «SinterTools» where
-  roots := #[`tools.SinterTerminal, `tools.ObservationImports]
+  roots := #[`tools.SinterTerminal, `tools.ObservationImports, `tools.NativeHost]
 
 /-- In-process Lean IR compiler. Resolve Lean symbols from the running executable
     so a statically relinked Lean does not load a second runtime. -/
@@ -81,7 +81,7 @@ target sinter_lean_abi.o pkg : FilePath := do
 @[default_target]
 lean_exe «sinterc» where
   needs := if System.Platform.isLinux then #[sinter_lean_abi.o] else #[]
-  root := `Sinter.Cli
+  root := `Sinter.CliMain
   moreLinkObjs := if System.Platform.isLinux then #[sinter_usage.o, sinter_leaf.o, sinter_worker.o, sinter_live.o] else #[]
   moreLinkArgs := if System.Platform.isLinux then #["-Wl,--wrap=main"] else #[]
 
@@ -98,13 +98,14 @@ lean_exe «sinter-ir-plugin» where
 lean_exe «sinter-emit-tables» where
   root := `tests.decision_tree
 
--- The hosts import the planner together with the user's modules at run
--- time. Require the corresponding oleans without natively linking their
--- transitive imports into each executable.
-target sinter_planner pkg : FilePath := do
-  let some mod := pkg.findModule? `Sinter.Elab.ObservationDriver
-    | error "missing observation driver"
-  mod.olean.fetch
+-- The native planner hosts include the verified backend. Resolve Lean
+-- itself from the matching toolchain, both in the checkout and installed.
+private def hostLeanArgs : Array String :=
+  if System.Platform.isLinux then
+    let libDir : String := run_io return ((← Lean.findSysroot) / "lib" / "lean").toString
+    #["-Wl,-rpath,$ORIGIN/../../lib:$ORIGIN/../../lib/lean:" ++ libDir,
+      "-lInit_shared","-lleanshared_3","-lleanshared_2","-lleanshared_1","-lleanshared"]
+  else #[]
 
 target sinter_session pkg : FilePath := do
   let some mod := pkg.findModule? `Sinter.Elab.ObservationSession
@@ -113,12 +114,12 @@ target sinter_session pkg : FilePath := do
 
 lean_exe «sinter-optimize» where
   root := `tools.SinterOptimize
-  needs := #[sinter_planner]
+  moreLinkArgs := hostLeanArgs
   supportInterpreter := true
 
 lean_exe «sinter-build» where
   root := `tools.SinterBuild
-  needs := #[sinter_planner]
+  moreLinkArgs := hostLeanArgs
   supportInterpreter := true
 
 lean_exe «sinter-observe» where

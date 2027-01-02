@@ -13,6 +13,8 @@ set_option autoImplicit false
 
 namespace Sinter.Tools
 
+public def moduleNames (state : ImportState) := state.moduleNames
+
 private def hasInitializer (d : ModuleData) : Bool :=
   d.entries.any fun (n,entries) => n == regularInitAttr.ext.name && !entries.isEmpty
 
