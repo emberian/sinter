@@ -36,6 +36,7 @@ private def wrapper (env : Environment) (e : Expr) : Bool := Id.run do
   let some (.defnInfo d) := env.find? n | return false
   return d.type.getForallBody.isConstOf ``String && d.safety == .safe &&
     d.type.getForallArity == e.getAppNumArgs && d.value.approxDepth ≤ 64 &&
+    e.getAppArgs.all (fun x => x.isFVar || x.isLit) &&
     e.getAppArgs.all (fun x => x.isFVar || x.isConst || x.isLit)
 
 private def expose (env : Environment) (e : Expr) : MetaM Expr := do
@@ -131,6 +132,71 @@ private def tables (v : Expr) : MetaM Simp.Result := do
     return .done {expr := e}})
   return r
 
+private def small? (env : Environment) (e : Expr) (kind : Name) : Bool := Id.run do
+  let some n := e.getAppFn.constName? | return false
+  unless ObservationSynthesis.ordinary env n do return false
+  if let some i := env.getModuleIdxFor? n then
+    if [`Init,`Lean,`Std].contains env.header.moduleNames[i.toNat]!.getRoot then return false
+  let some (.defnInfo d) := env.find? n | return false
+  return (d.type.getForallBody.isAppOf kind || d.type.getForallBody.isConstOf kind) && d.safety == .safe &&
+    d.type.getForallArity == e.getAppNumArgs && d.value.approxDepth ≤ 64 &&
+    e.getAppArgs.all (fun x => x.isFVar || x.isLit)
+
+/-- Transport the consumer into the producer branches without duplicating
+    an intermediate computation used by the guard and by its payload. -/
+private def openChoice (f arg : Expr) : Nat → MetaM (Option Simp.Result)
+  | 0 => pure none
+  | fuel+1 => do
+    if let .letE n t v b _ := arg then
+      return ← withLetDecl n t v fun x => do
+        let some r ← openChoice f (b.instantiate1 x) fuel | return none
+        return some {expr := ← mkLetFVars #[x] r.expr,proof? := ← mkLetFVars #[x] (← r.getProof)}
+    if arg.isAppOfArity ``ite 5 || arg.isAppOfArity ``dite 5 then
+      let a := arg.getAppArgs
+      let law := if arg.isAppOf ``ite then ``apply_ite else ``apply_dite
+      let h ← mkAppOptM law #[none,none,some f,some a[1]!,some a[2]!,some a[3]!,some a[4]!]
+      let some (_,_,rhs) := (← inferType h).eq? | return none
+      return some {expr := rhs,proof? := h}
+    let call := (mkApp f arg).headBeta
+    let some v ← withTransparency .all (reduceRecMatcher? call) | return none
+    return some {expr := v.headBeta}
+
+/-- After splitting a string fold, selecting the fragments can still
+    materialize a record and wrap it in an option. Move the actual
+    one-discriminant matcher through a small ordinary decision. -/
+private def eliminate? (e : Expr) : MetaM (Option Simp.Result) := do
+  let some n := e.getAppFn.constName? | return none
+  let some info ← getMatcherInfo? n | return none
+  unless info.numDiscrs == 1 && e.getAppNumArgs == info.arity do return none
+  let args := e.getAppArgs
+  let pos := info.getFirstDiscrPos
+  let arg := args[pos]!
+  let name := arg.getAppFn.constName?.getD .anonymous
+  let wrapper := small? (← getEnv) arg ``Option
+  unless arg.isLet || wrapper || [``Pure.pure,``ite,``dite,``Option.none,``Option.some].contains name do
+    return none
+  let ty ← inferType arg
+  unless ty.isAppOf ``Option do return none
+  let val ← if wrapper then do
+      if ← isRecursiveDefinition name then return none
+      let some v ← withTransparency .all (unfoldDefinition? arg) | return none
+      pure v.headBeta
+    else pure arg
+  let f ← withLocalDeclD `choice ty fun x =>
+    mkLambdaFVars #[x] (mkAppN e.getAppFn (args.set! pos x))
+  openChoice f val 16
+
+private def project (v : Expr) : MetaM Simp.Result := do
+  let ctx ← Simp.mkContext (config := {maxSteps := 12000,zeta := false,zetaDelta := false})
+    (congrTheorems := ← getSimpCongrTheorems)
+  let (r,_) ← Simp.main v ctx (methods := {pre := fun e => do
+    if e.isApp then
+      if let some r ← eliminate? e then return .visit r
+      if small? (← getEnv) e ``Char then
+        if let some u ← withTransparency .all (unfoldDefinition? e) then return .visit {expr := u.headBeta}
+    return .continue})
+  return r
+
 def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let env ← getEnv
   unless candidate env d && ObservationSynthesis.ordinary env d.name do throwError "expected a string fold"
@@ -145,7 +211,15 @@ def plan (d : DefinitionVal) : MetaM (Expr × Expr) := do
   let out ← if (r.expr.find? (·.isAppOf ``getElem)).isSome then tables r.expr else pure {expr := r.expr}
   unless stats.usedTheorems.toArray.any (fun t => thms.isLemma t) || out.proof?.isSome do
     throwError "no concatenation, character-list conversion or table consumed"
-  return (out.expr,← mkEqTrans (← r.getProof) (← out.getProof))
+  -- Restrict this additional pass to actual table clients. An unsupported
+  -- dependent matcher must not lose an otherwise successful fold rewrite.
+  let q ← if out.proof?.isSome then do
+      try project out.expr catch ex =>
+        if ex.isRuntime then throw ex
+        if let .internal .. := ex then throw ex
+        pure {expr := out.expr}
+    else pure ({expr := out.expr} : Simp.Result)
+  return (q.expr,← mkEqTrans (← mkEqTrans (← r.getProof) (← out.getProof)) (← q.getProof))
 
 def strategy : ObservationSynthesis.Strategy := ⟨"_concat",candidate,plan⟩
 end Sinter.Elab.ObservationConcat

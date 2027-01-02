@@ -92,9 +92,102 @@ private def literalEdge? (back : Bool) (args : List KExpr) : Option KExpr := do
   return .letE .anonymous (.const (.mkSimple "ByteArray") []) (bytes text)
     (KExpr.mkApps (.const (.mkStr2 "ByteArray" "beq") []) [slice,bytes (.lit (.strVal pat))])
 
+namespace LiteralPrefix
+open List
+
+private theorem take_literal_prefix (s p : String) :
+    (s.take p.length == p.toSlice) = true ↔ p.toList <+: s.toList := by
+  rw [String.Slice.beq_eq_true_iff, String.copy_toSlice,
+      ← String.toList_inj, String.toList_copy_take, List.prefix_iff_eq_take]
+  exact eq_comm
+
+private theorem bytes_prefix (s p : String) :
+    p.toList <+: s.toList ↔ p.toByteArray.data.toList <+: s.toByteArray.data.toList := by
+  constructor
+  · rintro ⟨tail, h⟩
+    refine ⟨tail.utf8Encode.data.toList, ?_⟩
+    rw [← ByteArray.toList_data_append, ← String.utf8Encode_toList (b := p),
+        ← List.utf8Encode_append, h, String.utf8Encode_toList]
+  · rintro ⟨tail, h⟩
+    apply List.isPrefix_of_utf8Encode_append_eq_utf8Encode tail.toByteArray
+    rw [String.utf8Encode_toList, String.utf8Encode_toList]
+    ext1
+    apply Array.toList_inj.mp
+    simpa using h
+
+private theorem matches_prefix (xs p : ByteArray) :
+    p.data.toList <+: xs.data.toList ↔
+    (Nat.ble p.size xs.size && (List.range p.size).all fun i =>
+      Nat.beq xs[i]!.toNat p[i]!.toNat) = true := by
+  rw [List.prefix_iff_getElem, Bool.and_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨h, eq⟩
+    refine ⟨by simpa using h, ?_⟩
+    intro i hi
+    have hp := List.mem_range.mp hi
+    have hs : i < xs.size := Nat.lt_of_lt_of_le hp h
+    rw [getElem!_pos xs i hs, getElem!_pos p i hp]
+    have same : p[i] = xs[i] := eq i hp
+    simp [same]
+  · rintro ⟨h,eq⟩
+    have le : p.size ≤ xs.size := by simpa using h
+    refine ⟨le, ?_⟩
+    intro i hi
+    have hp : i < p.size := hi
+    have hs := Nat.lt_of_lt_of_le hp le
+    have same := eq i (List.mem_range.mpr hp)
+    rw [getElem!_pos xs i hs, getElem!_pos p i hp] at same
+    change p[i] = xs[i]
+    exact UInt8.toNat_inj.mp (Nat.eq_of_beq_eq_true same).symm
+
+/-- One traversal describes both the unrolled comparison tree and its Boolean semantics. -/
+def foldTests {α : Type} (pat : ByteArray) (enough : α) (both : α → (Unit → α) → α)
+    (hit : Nat → Nat → α) : α :=
+  (List.range pat.size).foldl (fun acc i => both acc (fun _ => hit i pat[i]!.toNat)) enough
+
+/-- Length counts characters. The guard and the byte comparisons count UTF-8 bytes. -/
+theorem foldTests_spec (s p : String) :
+    (s.take p.length == p.toSlice) =
+      foldTests p.toUTF8 (Nat.ble p.utf8ByteSize s.utf8ByteSize) (fun a b => a && b ())
+        (fun i b => Nat.beq s.toUTF8[i]!.toNat b) := by
+  have all (l : List Nat) (init : Bool) (hit : Nat → Bool) :
+      l.foldl (fun acc i => acc && hit i) init = (init && l.all hit) := by
+    induction l generalizing init with
+    | nil => simp
+    | cons x xs ih => simp [ih, Bool.and_assoc]
+  apply Bool.eq_iff_iff.mpr
+  rw [take_literal_prefix, bytes_prefix, matches_prefix, foldTests]
+  rw [all]
+  rfl
+
+end LiteralPrefix
+
+/-- When the requested character count equals the literal's length, the
+slice comparison is an exact UTF-8 prefix test. Keep the source in one
+let, guard every byte read with the common bound and stop on mismatch. -/
+private def literalTake? (env : CompileEnv) (args : List KExpr) : Option KExpr := do
+  let [.const ty _,.const dict _,left,right] := args | none
+  guard (ty == .mkStr2 "String" "Slice" && dict == .mkStr3 "String" "Slice" "instBEq")
+  let [text,.lit (.natVal n)] ← args? left (.mkStr2 "String" "take") | none
+  let [.lit (.strVal pat)] ← args? right (.mkStr2 "String" "toSlice") | none
+  guard (pat.utf8ByteSize ≤ 16 && 0 < n && n == pat.length)
+  guard ([dict,.mkStr2 "String" "take",.mkStr2 "String" "toSlice",.mkStr3 "String" "Slice" "beq"].all
+    fun name => (env.findDecl? name).any (· matches .defn _ _ _ _ none))
+  let app := fun (a b : String) xs => KExpr.mkApps (.const (.mkStr2 a b) []) xs
+  let bytes := app "String" "toUTF8" [text]
+  let size := app "ByteArray" "size" [.bvar 0]
+  let enough := app "Nat" "ble" [.lit (.natVal pat.utf8ByteSize),size]
+  let both := fun a (b : Unit → KExpr) => app "Bool" "and" [a,b ()]
+  let test := LiteralPrefix.foldTests pat.toUTF8 enough both fun i expected =>
+    let byte := app "ByteArray" "get!" [.bvar 0,.lit (.natVal i)]
+    app "Nat" "beq" [app "UInt8" "toNat" [byte],.lit (.natVal expected)]
+  return .letE .anonymous (.const (.mkSimple "ByteArray") []) bytes test
+
 /-- Specialize concrete dictionaries at the application, before erasure
     of the type and monad parameters. Unknown dictionaries fall through. -/
 def reduce? (env : CompileEnv) (nm : KName) (args : List KExpr) : Option KExpr := do
+  if nm == .mkStr2 "BEq" "beq" then
+    if let some e := literalTake? env args then return e
   if let some v := sharedId? nm args then return v
   if let some v := TypedCore.reduceProjection? env (KExpr.mkApps (.const nm []) args) then
     return v

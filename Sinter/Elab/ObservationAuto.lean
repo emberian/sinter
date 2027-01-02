@@ -4,6 +4,7 @@ import Lean.Compiler.LCNF.Util
 import Sinter.Elab.ObservationOptions
 import Sinter.Elab.ObservationLookup
 import Sinter.Elab.ObservationConcat
+import Sinter.Elab.ObservationContext
 import Sinter.Elab.ObservationLowercase
 import Sinter.Elab.ObservationRuns
 import Sinter.Elab.ObservationBank
@@ -268,6 +269,7 @@ private def localStrategies := residualStrategies ++ [
   route ObservationMappedRange.strategy [``List.range],
   route ObservationIterator.strategy [``Std.Iter.fold,``Std.Iter.length,``Array.range],
   route ObservationGuard.strategy [``Nat.mod,``HMod.hMod],
+  route ObservationContext.strategy,
   route ObservationBounded.strategy [``Nat.log2],
   route ObservationDigits.strategy, route ObservationBytes.roundTripStrategy,
   route ObservationBytes.strategy [``List.foldl,``ByteArray.foldl],
