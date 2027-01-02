@@ -246,7 +246,7 @@ private theorem block_same {a b : Nat → Option SinterFunc}
     block a fn t i blk ss s = block b fn t i blk ss s := by
   have body : Calls a b (ss.take (ss.length - 1)) := fun x hx => h x (List.mem_of_mem_take hx)
   have step := fun r (d : RegMask w) g => ops_same t _ r d g body
-  simp only [block,step]
+  simp only [block,← List.take_eq_takeTR,step]
   cases ht : ss.getLast? with
   | none => rfl
   | some term =>

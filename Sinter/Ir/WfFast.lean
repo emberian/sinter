@@ -16,7 +16,7 @@ private def stream (xs : List SinterSlot) (n : Nat) :
     let hi := b.endOp.toNat
     if lo < hi && hi ≤ n then
       let tail := if lo == i then rest else xs.drop lo
-      let block := tail.take (hi-lo)
+      let block := List.takeTR (hi-lo) tail
       if block.length == hi-lo then stream xs n bs hi (tail.drop (hi-lo)) (block :: rev)
       else none
     else none
@@ -46,7 +46,7 @@ theorem slices_eq (f : SinterFunc) (decoded : Option (List SinterSlot)) :
       induction is generalizing i acc with
       | nil => rfl
       | cons j js ih =>
-        simp only [List.map_cons, stream, List.foldlM_cons]
+        simp only [List.map_cons, stream, List.foldlM_cons, ← List.take_eq_takeTR]
         split
         next h =>
           have le := Nat.le_of_lt (of_decide_eq_true (Bool.and_eq_true_iff.mp h).1)
@@ -350,7 +350,7 @@ def block (mods : Nat → Option SinterFunc) (fn : SinterFunc) (t : Tables) (blk
     if params.contains blk.tokParam || !nodupRegs params then false else
     if params.any (has domIn) then false else
     if !params.all (fun p => match t.ty p with | some ty => ty != .tok && ty != .shapeGuard | none => false) then false else
-    let bodySlots := slots.take (slots.length - 1)
+    let bodySlots := List.takeTR (slots.length - 1) slots
     match slots.getLast? with
     | none => false
     | some term =>
@@ -435,7 +435,7 @@ set_option maxHeartbeats 800000 in
 private theorem block_eq (mods : Array SinterFunc) (f : SinterFunc) (i : Nat) (b : SinterBlock)
     (ss : List SinterSlot) (xs : List VReg) :
     block (lookupList mods.toList) f (tables f) i b ss (bits w xs) = checkBlockWfSlice mods f i b ss xs := by
-  simp only [block, checkBlockWfSlice, params_eq, ty_eq, has_bits, ← bits_append, insert_bits, ops_eq]
+  simp only [block, ← List.take_eq_takeTR, checkBlockWfSlice, params_eq, ty_eq, has_bits, ← bits_append, insert_bits, ops_eq]
   cases hp : f.getArgs b.paramsOff b.paramsCnt with
   | none => rfl
   | some ps =>
@@ -466,13 +466,41 @@ private theorem foldM_map {α β γ : Type} (p : α → β) (f : α → γ → O
     | none => rfl
     | some b => exact ih b
 
+/-- Fold over the body without constructing a list that omits the terminator.
+    Keep a one-slot lookahead so a malformed early terminator is still visited. -/
+private def foldBody {α : Type} (ss : List SinterSlot) (init : α)
+    (step : α → SinterSlot → Option α) : Option α :=
+  match ss with
+  | [] => some init
+  | x :: xs =>
+    if xs.isEmpty then some init else
+    match step init x with
+    | none => none
+    | some acc => foldBody xs acc step
+
+private theorem foldBody_eq {α : Type} (ss : List SinterSlot) (init : α)
+    (step : α → SinterSlot → Option α) :
+    foldBody ss init step = (ss.take (ss.length - 1)).foldlM step init := by
+  induction ss generalizing init with
+  | nil => rfl
+  | cons x xs ih =>
+    cases xs with
+    | nil => rfl
+    | cons y ys =>
+      rw [foldBody]
+      simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.length_cons,
+        Nat.add_sub_cancel, List.take_succ_cons, List.foldlM_cons]
+      cases step init x with
+      | none => rfl
+      | some acc => exact ih acc
+
 /-- Keep the actual destinations too, to enumerate them once for the
     cross-block check. In particular duplicate parameters must still fail. -/
 def locals (t : Tables) (b : SinterBlock) (ss : List SinterSlot) : Option (RegMask w × List VReg) :=
   match t.params b.paramsOff b.paramsCnt with
   | none => none
   | some ps =>
-    (ss.take (ss.length - 1)).foldlM (init := (bits w ps, ps)) fun (s, xs) op =>
+    foldBody ss (init := (bits w ps, ps)) fun (s, xs) op =>
       match op with
       | .const64 _ d _ | .mov _ d _ | .alu _ d _ _ | .aluImm _ d _ _
       | .cmp _ _ d _ _ | .select _ d _ _ _ | .sliceLoad _ _ d _ _ _ _
@@ -490,6 +518,7 @@ def locals (t : Tables) (b : SinterBlock) (ss : List SinterSlot) : Option (RegMa
 private theorem locals_eq (f : SinterFunc) (b : SinterBlock) (ss : List SinterSlot) :
     locals w (tables f) b ss = (blockLocalNonTokDefsSlice f b ss).map fun xs => (bits w xs,xs) := by
   unfold locals blockLocalNonTokDefsSlice
+  simp only [foldBody_eq]
   rw [params_eq]
   cases f.getArgs b.paramsOff b.paramsCnt with
   | none => rfl
@@ -515,7 +544,7 @@ private theorem unique_eq (xs seen : List VReg) :
     · exact ih (x :: seen)
 
 def tokens (ss : List SinterSlot) (seen : RegMask w) : Option (RegMask w) :=
-  (ss.take (ss.length - 1)).foldlM (init := seen) fun acc sl =>
+  foldBody ss (init := seen) fun acc sl =>
     match sl with
     | .atomicLoad64 _ r .. | .atomicStore64 r .. | .atomicCas64 _ r ..
     | .atomicRmw64 _ _ r .. | .atomicFence r ..
@@ -526,6 +555,7 @@ def tokens (ss : List SinterSlot) (seen : RegMask w) : Option (RegMask w) :=
 private theorem tokens_eq (ss : List SinterSlot) (seen : List VReg) :
     tokens ss (bits w seen) = (addBlockTokAndGuardDefsSlice ss seen).map (bits w) := by
   unfold tokens addBlockTokAndGuardDefsSlice
+  simp only [foldBody_eq]
   apply foldM_map
   intro xs op
   cases op <;> simp only [has_bits] <;> first | rfl | split <;> rfl
