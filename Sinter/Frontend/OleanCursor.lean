@@ -151,23 +151,8 @@ needed, even for an adversarial offset and byte string. -/
 theorem ctor_extent {r : OleanRegion} {p : UInt64} {kind : String}
     {c : OleanRegion.CompactCtor} (h : r.readCtor p kind = .ok c) :
     c.off + 8 + 8*c.hdr.other.toNat + c.scalarLen ≤ r.objectEnd c.off ∧
-    r.objectEnd c.off ≤ r.bin.size := by
-  refine ⟨?_,r.objectEnd_le_size _⟩
-  cases e : r.readObjHdr p with
-  | error err => simp [OleanRegion.readCtor,e,bind,Except.bind] at h
-  | ok pair =>
-    obtain ⟨i,hdr⟩ := pair
-    simp only [OleanRegion.readCtor,e,bind,Except.bind] at h
-    split at h
-    · contradiction
-    · split at h
-      · split at h
-        · injection h with w
-          subst c
-          dsimp
-          omega
-        · contradiction
-      · contradiction
+    r.objectEnd c.off ≤ r.bin.size :=
+  OleanRegion.readCtor_extent h
 
 theorem ctor_field_bounds {r : OleanRegion} {p : UInt64} {kind : String}
     {c : OleanRegion.CompactCtor} (h : r.readCtor p kind = .ok c)
