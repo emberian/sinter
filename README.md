@@ -36,6 +36,9 @@ to inspect the optimizer's choices. Add `--compare-native` to an executable
 build to compare the original and selected machine code and see compiler
 phase times for both. See the [source build guide](tests/observations/README.md#build-from-source)
 for import handling, project limitations and fresh comparisons with stock Lean.
+The [fresh compilation plan](tests/observations/FreshCompilation.md) traces
+where the compiler can skip a pass, share a checked analysis or release
+an intermediate result, and describes how to measure each change.
 
 ## Install the Lean toolchain on Linux x86-64
 

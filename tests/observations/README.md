@@ -181,6 +181,9 @@ It never authorizes a rewrite, skips a proof or overrides measured tuning.
 
 ### Compare fresh compilation with stock Lean
 
+See [Making a fresh Sinter build cheaper](FreshCompilation.md) for the
+compiler stages, reuse conditions and measurement plan.
+
 From a source root, supply the entry, a test input and the application's
 modules in dependency order. The last module must provide a standalone
 `main` whose output matches the one-argument Sinter entry.
@@ -878,7 +881,7 @@ lake build Sinter.Core.Observation{Crossing,Dispatch,Fanout,Feedback,Fold,SideIn
   Sinter.Elab.ObservationAuto Sinter.Core.NatRange Sinter.Perceus.Observation{FoldWorker,Project} Sinter.Perceus.RcSound Sinter.Frontend.LeanExpr \
   Sinter.Jit.Open{Query,Boolean,Decision,Network,Evidence,Deadline,Invalidation}
 lake env bash tests/run_observation_contracts.sh
-lake build sinterc
+lake build sinterc sinter-optimize
 lake env bash tests/run_observation_auto.sh
 lake env bash tests/run_observation_spines.sh
 lake env bash tests/run_observation_blocks.sh
