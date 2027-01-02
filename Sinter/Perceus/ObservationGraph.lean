@@ -142,6 +142,7 @@ def Graph.rhsAt? (g : Graph) (site : Nat) : Option (Nat × AnfRhs) := do
 private abbrev Build := StateM Graph
 
 private structure Scope where
+  opaqueCalls : Bool := false
   owner : Nat
   region : Nat
   values : Std.TreeMap Nat Nat := {}
@@ -213,6 +214,9 @@ private def expose (i : Nat) : Build Unit :=
 
 private def direct (s : Scope) (site callee : Nat) (as : List AnfAtom)
     (result : Option Nat) (forward : Bool) : Build Unit := do
+  if s.opaqueCalls then
+    for a in as do discard <| use s site .other a
+    return
   let id := (← get).calls.size
   let mut args := #[]
   for a in as do
@@ -253,17 +257,20 @@ private def recordRhs (s : Scope) (site dst : Nat) (forward : Bool) (r : AnfRhs)
     discard <| use s site .other (.var t) true
     mark as (.field · dst)
   | .mkPap f ar as =>
-    expose f
-    unless as.length ≤ ar && (← get).formals[f]?.any (·.size == ar) do invalid
+    unless s.opaqueCalls do
+      expose f
+      unless as.length ≤ ar && (← get).formals[f]?.any (·.size == ar) do invalid
     mark as (fun _ => .capture)
   | .papData tag ts ar as =>
-    for (f,_) in ts do expose f
-    match ts[tag.toNat]? with
-    | some (f,n) => unless n == as.length && n ≤ ar && (← get).formals[f]?.any (·.size == ar) do invalid
-    | none => invalid
+    unless s.opaqueCalls do
+      for (f,_) in ts do expose f
+      match ts[tag.toNat]? with
+      | some (f,n) => unless n == as.length && n ≤ ar && (← get).formals[f]?.any (·.size == ar) do invalid
+      | none => invalid
     mark as (fun _ => .capture)
   | .dispatch ts a as =>
-    for (f,_) in ts do expose f
+    unless s.opaqueCalls do
+      for (f,_) in ts do expose f
     modify fun g => {g with dynamicCalls := true}
     one a
     as.forM one
@@ -330,6 +337,18 @@ private def visit (l : FieldLayout) : Nat → Scope → AnfExp → Build Unit
       let id ← define s site t (.scannedPtr 0) .token
       let (nested,_) ← bindMany {s with tokens := s.tokens.insert t id} site l ps .reset
       go nested b
+
+/-- Analyze one body at its current point in a local pass. Calls,
+    captures and returns are opaque. IDs from earlier passes are invalid. -/
+def isolated (d : AnfFunDecl) : Graph :=
+  let go : Build Unit := do
+    let site ← freshSite
+    let region ← freshRegion ⟨0,site,none,.entry⟩
+    let (s,ps) ← bindMany {owner := 0,region,opaqueCalls := true}
+      site d.signature (d.params.map Prod.fst) .param
+    modify fun g => {g with formals := #[ps], origins := #[d.origin]}
+    visit d.signature (elabDepth d.body+1) s d.body
+  (go.run {incoming := #[#[]], exposed := #[true]}).2
 
 /-- Build indexes for a complete module, including unreachable functions.
     Supply all externally callable roots in addition to the module entry.

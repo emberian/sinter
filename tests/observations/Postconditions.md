@@ -19,6 +19,23 @@ The key equivalence is **F(P) ⊆ Q iff P ⊆ B(Q)**. For a function R(x,y) give
 
 A target may resolve nondeterminism. These directions are equivalent ways of proving refinement. They do not assert that the target realizes every possible source behavior.
 
+## Changing the effects and the representation together
+
+[Transport.adjunction](../../Sinter/Core/Transport.lean) is shared by the executable demand analysis and [Boundary](../../Sinter/Core/EffectBoundary.lean). A boundary specifies a relation between two worlds and a relation on bills that respects idle and sequencing. The source and target can use different handlers, state types, effect signatures and result types. The result relation takes **both final states**. This allows a reference to be interpreted in the heap where it was allocated.
+
+* `At` checks a pair of initial states. A caller must choose the admitted pairs. `iff_post` gives the equivalent total target obligation conditional on a safe source.
+* `At.bind` sequences two operations. The second pair of continuations must work on related replies in the worlds established by the first pair.
+* `At.trans` composes two changes of implementation. A single middle outcome supplies the result, state and bill. The final relation may hide that witness.
+* `exact_iff` recovers the previous same-handler rule. `observing` permits selected private probes to disappear. It retains every syscall and reply, preserves visible order and bounds target cost by source cost. An arbitrary custom bill relation needs its own justification for what clients can observe.
+
+## When equal objects can share storage
+
+Consider two allocations of the same record passed in either order to a join. Adding the two first fields is independent of storage identity. Comparing their addresses can distinguish one allocation from two. Both programs compute on equal mathematical values. The second can return a wrong answer after unrestricted common subexpression elimination.
+
+[Structured.sharing](../../Sinter/Perceus/Structured.lean) classifies the module once. When there is a pointer comparison, the pass solves [observation flow](../../Sinter/Perceus/ObservationFlow.lean) lazily on the current function body. It indexes every binding of a name, including shadowed ones. A whole use of either object, an escape, a call to an unknown consumer or a failed check denies the local permission. A projection can expose a field while leaving its enclosing record private. Ownership observers such as linear sends and sharing diagnostics still block aggregate sharing throughout the module.
+
+[permitted_pair](../../Sinter/Assurance/ShellObservation.lean) proves that an accepted local pair has a common checked solution in which both abstract probes may disappear. Visibility is defined by paths to actual whole demands in the graph, independently of the solver's upper bound. The proof covers that graph and the probe semantics. Connecting concrete RC heap executions to the graph still requires a simulation. [ShellObservation](../ShellObservation.lean) checks the positive and negative examples with the RC interpreter, including a deliberately unrestricted rewrite that changes the answer.
+
 ## Which distinctions survive?
 
 [Answers](../../Sinter/Core/Observation.lean) gives a strong handler-independent criterion over continuations. Its composition, binding and decoding rules transport observations. [Supplies](../../Sinter/Core/Observation.lean#L90) permits handler-specific refinement. For a pair of answers, [supplies_pair_iff](../../Sinter/Core/ObservationFanout.lean#L108) requires **one** source execution explaining both. Choosing a fresh source execution for each test would incorrectly allow combinations the source can never produce.

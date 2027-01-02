@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 import Sinter.Perceus.ObservationGraph
+import Sinter.Core.Transport
+import Std.Data.TreeMap.Lemmas
 
 /-!
 # Interprocedural observation flow
@@ -291,6 +293,68 @@ def call (s : Solution) (id : Nat) : Demand :=
 theorem covers (s : Solution) {i : Nat} {d : Demand}
     (path : Requires (constraints s.graph) i d) : d.Below (lookup s.values i) :=
   Problem.covers s.checked path
+
+/-- All bindings of a name count, including shadowed uses. -/
+def observes (s : Solution) (x : AnfVar) (d : Demand) : Prop :=
+  ∃ (i : Nat) (b : Binding), s.graph.bindings[i]? = some b ∧ b.name = x ∧
+    Requires (constraints s.graph) i d
+
+private def recordShell (s : Solution) (m : Std.TreeMap Nat Bool) (i : Nat) :=
+  match s.graph.bindings[i]? with
+  | none => m
+  | some b => m.insert b.name (m[b.name]?.getD true && !(lookup s.values i).whole)
+
+/-- Index all bindings once per body. Missing names are refused and
+    one whole use blocks every shadowed binding of that name. -/
+def shells (s : Solution) :=
+  (List.range s.graph.bindings.size).foldl s.recordShell {}
+
+def privateShell (s : Solution) (x : AnfVar) : Bool :=
+  (s.shells[x]?).getD false
+
+private theorem blocked (s : Solution) {x : Nat} (is : List Nat) (m : Std.TreeMap Nat Bool)
+    (h : m[x]? = some false) : (is.foldl s.recordShell m)[x]? = some false := by
+  induction is generalizing m with
+  | nil => exact h
+  | cons i is ih =>
+    apply ih
+    unfold recordShell
+    split
+    · exact h
+    · next b _ =>
+      by_cases e : b.name = x <;>
+        simp [Std.TreeMap.getElem?_insert, Std.LawfulEqCmp.compare_eq_iff_eq,e,h]
+
+private theorem whole_blocked (s : Solution) {i : Nat} {b : Binding}
+    (atSite : s.graph.bindings[i]? = some b) (whole : (lookup s.values i).whole = true)
+    (is : List Nat) (m : Std.TreeMap Nat Bool) (mem : i ∈ is) :
+    (is.foldl s.recordShell m)[b.name]? = some false := by
+  induction is generalizing m with
+  | nil => contradiction
+  | cons j is ih =>
+    rcases List.mem_cons.mp mem with rfl | later
+    · rw [List.foldl_cons]
+      apply s.blocked is
+      simp [recordShell,atSite,Std.TreeMap.getElem?_insert,whole]
+    · exact ih _ later
+
+theorem privateShell_backward (s : Solution) {x : AnfVar} (ok : s.privateShell x = true) :
+    Core.Transport.backward s.observes (fun d => d.whole = false) x := by
+  rintro d ⟨i,b,atSite,rfl,path⟩
+  have hi := (Array.getElem?_eq_some_iff.mp atSite).choose
+  have bound : (lookup s.values i).whole = false := by
+    apply Bool.eq_false_iff.mpr
+    intro whole
+    have denial : s.shells[b.name]? = some false :=
+      s.whole_blocked atSite whole _ _ (List.mem_range.mpr hi)
+    simp [privateShell,denial] at ok
+  have eq := congrArg Demand.whole (s.covers path : d.merge (lookup s.values i) = _)
+  simpa [Demand.merge,bound] using eq
+
+theorem privateShell_forward (s : Solution) :
+    ∀ d, Core.Transport.forward s.observes (fun x => s.privateShell x = true) d →
+      d.whole = false :=
+  (Core.Transport.adjunction ..).mpr (fun _ h => s.privateShell_backward h)
 
 theorem no_hidden_use (s : Solution) {i j : Nat} {d : Demand}
     (path : Requires (constraints s.graph) i d) (needed : d.needs j) :

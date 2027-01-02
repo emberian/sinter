@@ -408,19 +408,21 @@ def forget (Γ : FactCtx) (e : AnfExp) (r : Region {} Γ e) : Pass.Tree Γ e :=
 
 /-- Propagate equality and bit width along a spine. At a fork use
 FactCtx's arm refinement and discard the congruence table. -/
-def visit (share : Bool) : Nat → ∀ g Γ e, Region g Γ e
+def visitWith (share : Option (AnfVar → Bool)) : Nat → ∀ g Γ e, Region g Γ e
   | 0,_,_,e => ⟨e,fun _ _ => Pass.refl _ _ _ _⟩
   | k+1,g,Γ,e =>
     match e with
     | .letVal x r b rep =>
       let aggregate := match r with | .ctorBox .. | .mkPap .. => true | _ => false
-      let candidate := if !aggregate || (share && rep == SlotRep.scannedPtr 0) then
+      let candidate := if !aggregate || (share.isSome && rep == SlotRep.scannedPtr 0) then
         extract g Γ r else unchanged g Γ r
       -- Pure equality alone cannot authorize a copy across physical ABIs.
       let u := match candidate.val with
-        | .atom (.var y) => if Γ.layout.rep y == rep then candidate else unchanged g Γ r
+        | .atom (.var y) =>
+          if Γ.layout.rep y == rep && (!aggregate || share.any fun (allow : AnfVar → Bool) => allow x && allow y)
+          then candidate else unchanged g Γ r
         | _ => candidate
-      let w := visit share k (extend g x u.val) (Γ.bind x (Γ.infer u.val)) b
+      let w := visitWith share k (extend g x u.val) (Γ.bind x (Γ.infer u.val)) b
       ⟨.letVal x u.val w.val rep,by
         intro ds ρ js h hg
         have eq : R ds ρ r = R ds ρ u.val := u.property h hg
@@ -433,16 +435,27 @@ def visit (share : Bool) : Nat → ∀ g Γ e, Region g Γ e
         intro i v hv
         exact w.property (h.bind _ (h.infer hv)) (extend_ok hg hv)⟩
     | other =>
-      let t := Pass.descend {} (fun Δ b => forget Δ b (visit share k {} Δ b)) Γ other
+      let t := Pass.descend {} (fun Δ b => forget Δ b (visitWith share k {} Δ b)) Γ other
       ⟨t.out,fun h _ => t.ok h (Pass.fitsSelf ..)⟩
 
-def spines (share : Bool) : VerifiedAnfPass :=
-  ⟨fun d => (visit share (Inline.depth d.body+1) {}
+def unrestricted (share : Bool) : Option (AnfVar → Bool) :=
+  if share then some (fun _ => true) else none
+
+def visit (share : Bool) := visitWith (unrestricted share)
+
+def spinesWith (policy : AnfFunDecl → Option (AnfVar → Bool)) : VerifiedAnfPass :=
+  ⟨fun d => (visitWith (policy d) (Inline.depth d.body+1) {}
     (({layout := d.layout} : FactCtx).params (d.params.map Prod.fst)) d.body).val,by
       intro d vs hl ds
-      exact (visit share _ _ _ _).property ((FactCtx.empty [] d.layout).params
+      exact (visitWith (policy d) _ _ _ _).property ((FactCtx.empty [] d.layout).params
         (ps := d.params.map Prod.fst) (vs := vs) (by simp [hl])) (nil_valid _ _)⟩
 
-def pipeline (share := false) : VerifiedAnfPass := spines share >>> Pass.build {pre := Supercompile.select}
+def spines (share : Bool) : VerifiedAnfPass := spinesWith (fun _ => unrestricted share)
+
+def pipelineWith (policy : AnfFunDecl → Option (AnfVar → Bool)) : VerifiedAnfPass :=
+  spinesWith policy >>> Pass.build {pre := Supercompile.select}
+
+def pipeline (share := false) : VerifiedAnfPass :=
+  pipelineWith (fun _ => unrestricted share)
 
 end Sinter.Core.SlottedEgglog

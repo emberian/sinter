@@ -320,6 +320,17 @@ inductive RuntimeOp where
   | literal (bytes : List UInt8)
   deriving DecidableEq, Repr, Inhabited
 
+/-- Changing sharing can change a diagnostic, a linear transfer, or a
+    foreign observer's view of an owner, even through a projected field. -/
+def RuntimeOp.observesOwnership : RuntimeOp → Bool
+  | .sendLinear | .promoteShared | .perform
+  | .process .traceIfShared | .process (.foreign _) => true
+  | _ => false
+
+def RuntimeOp.observesIdentity : RuntimeOp → Bool
+  | .ref .ptrEq => true
+  | _ => false
+
 /-- Common UTF-8 decision tree for the intrinsic proof and the frontend.
 The first argument to a builder is a temporary number within the step.
 Only the selected arm reads the indicated number of continuation bytes. -/
@@ -2363,6 +2374,35 @@ def canBorrowWith (ds : DeclLookup) (arr x : AnfVar) : LiveInfo → AnfExp → B
 def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp) :=
   canBorrowWith (fun i => ds[i]?) arr x (.build e) e
 
+/-- A projected field can stay on loan while the enclosing record is
+    pinned. Only inspect a straight pure read spine. A slot read yields
+    a second loan, which may cross a jump only after that jump takes
+    ownership of the result and keeps the record in its capture set. -/
+def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp → Bool
+  | info, .letVal v r k _ =>
+    v != parent && v != x && !jps.captured.contains x && liveWithJps jps info.first parent &&
+    rhsUsesWith (fun _ => none) parent r == 0 &&
+    (if info.first.free.contains x then
+       let safe := match r with
+         | .projField y _ => y != x
+         | .arrayLen .. | .prim .. | .atom (.scalar _) => true
+         | .runtimeCall (.numeric op) as => op != .fromWord && as.length == op.arity
+         | _ => false
+       safe && projectionLoan jps parent x info.first k
+     else
+       match r with
+       | .arrayLen y => y == x
+       | .runtimeCall (.numeric op) as =>
+         op != .fromWord && as.length == op.arity && as.any (atomTouchesVar x)
+       | .arrayGet y _ _ =>
+         y == x && !jps.captured.contains v &&
+           match k with
+           | .jmp j [.var z] =>
+             z == v && ((jps.targets.find? (fun p => p.1 == j)).any fun p => p.2.contains parent)
+           | _ => false
+       | _ => false)
+  | _,_ => false
+
 private def borrowRead (jps : JoinEnv) (dst : Nat)
     (rhs : AnfRhs) (body : AnfExp) (ds : DeclLookup) (info : LiveInfo) : Bool :=
   match rhs with
@@ -2497,7 +2537,10 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
         | .projField obj _ | .arrayGet obj .. => some obj
         | _ => none
       let retain := parent.any (fun obj => ownedVars.contains obj && liveWithJps jps info.first dst) &&
-        !borrowRead jps dst rhs body decls info.first
+        !borrowRead jps dst rhs body decls info.first &&
+        !(eraseScalarRc && match rhs with
+          | .projField obj _ => obj != dst && projectionLoan jps obj dst info.first body
+          | _ => false)
       let (kept,deadAfterBody) := ownedVars.partition (fun v => liveWithJps jps info.first v && v != dst)
       -- A worker call binds a snapshot. Only its individual field reads
       -- acquire ownership. There is no aggregate shell to drop.
@@ -6972,8 +7015,8 @@ private def startTailLoop (i : Nat) (vs : List AnfVar) (rs : List VReg) (body : 
    sharing. Keep producers fresh across calls in either case. -/
 mutual
 private def needsFreshObjects : AnfExp → Bool
-  | .letVal _ (.runtimeCall .sendLinear _) _ _
-  | .letVal _ (.runtimeCall (.ref .ptrEq) _) _ _ => true
+  | .letVal _ (.runtimeCall op _) b _ =>
+    op.observesIdentity || op.observesOwnership || needsFreshObjects b
   | .letVal _ _ b _ | .dup _ b | .drop _ b | .dropReuse _ b | .reset _ _ _ _ b => needsFreshObjects b
   | .ifScalar _ l r | .jp _ _ l r => needsFreshObjects l || needsFreshObjects r
   | .cases _ as d => armsNeedFreshObjects as || (match d with | some b => needsFreshObjects b | none => false)

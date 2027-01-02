@@ -1857,6 +1857,9 @@ def worker (ds : Table) (abi : Bool) (l : Limits) (d : AnfFunDecl) (w : Key)
 
 /-- ABI-preserving emission is also the post-inline simplifier. It works
     independently on each body, including functions supplied by input PAPs. -/
+-- This ABI-only use never accepts an outgoing specialization key. Its
+-- placeholder ordinal cannot select a self edge. Hybrid discovery and
+-- emission instead pass the real caller ordinal to both worker runs.
 def simplifyDecl (ds : Table) (l : Limits) (d : AnfFunDecl) : AnfFunDecl :=
   match worker ds true l d (plain 0 d.params.length) with
   | some a => if a.keys.isEmpty then a.out Key.fn else d
@@ -2199,8 +2202,8 @@ def explore (ds : Table) (l : Limits) (pick : Key → Bool) : Nat → List Key �
       explore ds l pick k (a.code.keys.foldl (extend done) todo) done
 
 private def discoverWith (ds : Table) (l : Limits) (pick : Key → Bool) : List Key :=
-  let todo := ds.foldl (init := []) fun keys d =>
-    match worker ds true l d (plain 0 d.params.length) pick with
+  let todo := ds.zipIdx.foldl (init := []) fun keys (d,f) =>
+    match worker ds true l d (plain f d.params.length) pick with
     | some a => a.keys.foldl (extend []) keys
     | none => keys
   explore ds l pick l.maxWorkers todo []
@@ -2236,8 +2239,8 @@ example :
     crowded 3 ks == [⟨0,[.pap 1 2 [.lit 7,.ref 0],.box 0 [.ref 1,.ref 0]],2⟩] &&
     (crowded 3 (ks.take 7)).isEmpty := by decide +kernel
 
-def original (ds : Table) (l : Limits) (ws : List Key) (d : AnfFunDecl) : AnfFunDecl :=
-  match worker ds true l d (plain 0 d.params.length) ws.contains with
+def original (ds : Table) (l : Limits) (ws : List Key) (f : Nat) (d : AnfFunDecl) : AnfFunDecl :=
+  match worker ds true l d (plain f d.params.length) ws.contains with
   | some code =>
     if code.keys.all ws.contains && !(l.onlyRedirects && code.keys.isEmpty) then
       code.out (index ds.length ws)
@@ -2248,7 +2251,7 @@ def suffix (slots : List (Slot ds)) : Table :=
   slots.map fun a => a.code.out (index ds.length (slots.map Slot.key))
 
 def emit (l : Limits) (slots : List (Slot ds)) : Table :=
-  ds.map (original ds l (slots.map Slot.key)) ++ suffix slots
+  ds.mapIdx (original ds l (slots.map Slot.key)) ++ suffix slots
 
 def Closed (slots : List (Slot ds)) :=
   ∀ a ∈ slots, ∀ w ∈ a.code.keys, w ∈ slots.map Slot.key
@@ -2259,11 +2262,11 @@ def Works (src os : Table) (n : Nat) (idx : Index) (ws : List Key) :=
 
 theorem original_ok (l : Limits) (ws : List Key) (h : World src os i)
     (b : Bodies src os i) (hp : Present ds src) (calls : Works src os n (index ds.length ws) ws) (hi : i = n+1)
-    (d : AnfFunDecl) (vs : List PureVal) :
+    (f : Nat) (d : AnfFunDecl) (vs : List PureVal) :
     let run := fun (ts : Table) (a : AnfFunDecl) =>
       if a.params.length == vs.length then E ts (PureEnv.bindMany [] (a.params.map Prod.fst) vs) [] a.body
       else now none
-    Rel i (run src d) (run os (original ds l ws d)) := by
+    Rel i (run src d) (run os (original ds l ws f d)) := by
   subst i
   have unchanged : Rel (n+1)
       (if d.params.length == vs.length then E src (PureEnv.bindMany [] (d.params.map Prod.fst) vs) [] d.body else now none)
@@ -2272,7 +2275,7 @@ theorem original_ok (l : Limits) (ws : List Key) (h : World src os i)
     · exact b _ _ _
     · exact Rel.const _ _
   unfold original
-  cases worker ds true l d (plain 0 d.params.length) ws.contains with
+  cases worker ds true l d (plain f d.params.length) ws.contains with
   | none => exact unchanged
   | some code =>
     by_cases hc : (code.keys.all ws.contains && !(l.onlyRedirects && code.keys.isEmpty)) = true
@@ -2285,7 +2288,7 @@ theorem original_ok (l : Limits) (ws : List Key) (h : World src os i)
         have run := code.ok (src := src) (os := os) (i := n+1) (idx := index ds.length ws)
           ⟨fun _ => h,hp,fun k hk xs he =>
             (calls _ (List.contains_iff_mem.mp (List.all_eq_true.mp selected _ hk)) xs he).step⟩ vs len
-        have eq : (plain 0 d.params.length).actual vs = vs := by
+        have eq : (plain f d.params.length).actual vs = vs := by
           change (inputs d.params.length).map _ = _
           rw [len,inputs_val]
         rwa [eq] at run
@@ -2301,7 +2304,7 @@ theorem placed (l : Limits) (slots : List (Slot ds)) {w : Key} (hw : w ∈ slots
   refine ⟨slots[(slots.map Slot.key).idxOf w],List.getElem_mem _,?_,?_⟩
   · simpa only [List.getElem_map] using List.getElem_idxOf (List.idxOf_lt_length_iff.mpr hw)
   · unfold emit index
-    rw [List.getElem?_append_right (by simp),List.length_map,Nat.add_sub_cancel_left]
+    rw [List.getElem?_append_right (by simp),List.length_mapIdx,Nat.add_sub_cancel_left]
     simp [suffix,lt]
     rfl
 
@@ -2331,21 +2334,21 @@ theorem linked (l : Limits) {slots : List (Slot ds)} (closed : Closed slots) (n 
       by_cases hf : f < ds.length
       · have hd := List.getElem?_eq_getElem hf
         have ht := PrivateSlots.prefixLookup hd (suffix slots)
-        have ho : out[f]? = some (original ds l ws ds[f]) := by
+        have ho : out[f]? = some (original ds l ws f ds[f]) := by
           unfold out emit ws
-          rw [List.getElem?_append_left (by simpa using hf),List.getElem?_map,hd]; rfl
+          rw [List.getElem?_append_left (by simpa using hf),List.getElem?_mapIdx,hd]; rfl
         change Rel _ (C ts f vs) (C out f vs)
         unfold C evalPureModule
         change ts[f]? = _ at ht
         simp only [ht,ho]
-        have run := original_ok (ds := ds) l ws h b (fun _ _ hy => PrivateSlots.prefixLookup hy _) splitCalls rfl ds[f] vs
+        have run := original_ok (ds := ds) l ws h b (fun _ _ hy => PrivateSlots.prefixLookup hy _) splitCalls rfl f ds[f] vs
         dsimp only at run
         by_cases e : ds[f].params.length = vs.length <;>
-          by_cases g : (original ds l ws ds[f]).params.length = vs.length <;>
+          by_cases g : (original ds l ws f ds[f]).params.length = vs.length <;>
           simp [e,g] at run ⊢ <;> exact run
       · have eq : out[f]? = ts[f]? := by
           unfold out emit ts
-          rw [List.getElem?_append_right (by simp; omega),List.getElem?_append_right (by omega),List.length_map]
+          rw [List.getElem?_append_right (by simp; omega),List.getElem?_append_right (by omega),List.length_mapIdx]
         change Rel _ (C ts _ _) (C out _ _)
         unfold C evalPureModule
         rw [eq]

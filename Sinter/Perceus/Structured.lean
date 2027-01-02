@@ -3,6 +3,7 @@ import Sinter.Core.FipModal
 import Sinter.Core.FlatStructArray
 import Sinter.Core.LoopInvariant
 import Sinter.Core.SlottedEgglog
+import Sinter.Perceus.ObservationFlow
 
 set_option autoImplicit false
 namespace Sinter.Perceus.Structured
@@ -607,9 +608,31 @@ def unpackState (m : AnfModule) : Specialize.Hybrid.ScopedBundle m processArgs :
 def pipeline (share : Bool) : VerifiedAnfPass :=
   basic >>> supercompileJoins >>> virtualizePartialEscape >>> SlottedEgglog.pipeline share >>> basic
 
-private def observesIdentity := anyRhs fun
-  | .runtimeCall (.ref .ptrEq) _ => true
+private def observes (test : RuntimeOp → Bool) := anyRhs fun
+  | .runtimeCall op _ => test op
   | _ => false
+
+inductive Sharing where
+  | unrestricted | localOnly | blocked
+
+/-- Materialize this once before handing the pass to the parallel row
+    editor. Returning a function here can sink the scans into every row. -/
+@[noinline] def sharing (m : AnfModule) : Sharing :=
+  if m.funcs.any (observes RuntimeOp.observesOwnership ·.body) then .blocked
+  else if m.funcs.any (observes RuntimeOp.observesIdentity ·.body) then .localOnly
+  else .unrestricted
+
+/-- In the identity case solve only on demand, after earlier rewrites.
+    Keep every return and external call opaque. A rejected graph cannot
+    authorize sharing. -/
+def Sharing.permit (mode : Sharing) (d : AnfFunDecl) : Option (AnfVar → Bool) :=
+  match mode with
+  | .blocked => none
+  | .localOnly =>
+    let check := Thunk.mk fun _ =>
+      (ObservationFlow.solve? (ObservationGraph.isolated d)).map (·.shells)
+    some fun x => check.get.any fun m => m[x]?.getD false
+  | .unrestricted => SlottedEgglog.unrestricted true
 
 /-- Calling a known closure directly bypasses the generic word
     conversions in the dispatcher. A pure ANF equality does not
@@ -634,7 +657,7 @@ private def basicWithABI (table : Array AnfFunDecl) : VerifiedAnfPass :=
 def passFor (m : AnfModule) :=
   let b := basicWithABI m.funcs.toArray
   b >>> supercompileJoins >>> virtualizePartialEscape >>>
-    SlottedEgglog.pipeline (!m.funcs.any (observesIdentity ·.body)) >>> b
+    SlottedEgglog.pipelineWith (sharing m).permit >>> b
 
 def run (m : AnfModule) :=
   let ready := FlatArrayRep.transform m
