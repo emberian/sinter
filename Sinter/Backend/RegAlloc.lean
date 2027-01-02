@@ -525,10 +525,21 @@ theorem schedule_eq : scheduleParallelMovesSpec = schedule := by
 
 end MoveQueue
 
-def scheduleParallelMoves := MoveQueue.schedule
+/-- Both native ABIs pass at most seven words in registers. For these
+    shuffles the list search is bounded, while constructing the two trees
+    dominates scheduling. Keep the indexed algorithm on wider CFG edges.
+    Testing a bounded prefix avoids traversing a large worklist. -/
+def scheduleParallelMoves (src dst : AllocPlan) (xs ys : List VReg) (simd : Bool) :=
+  if (xs.drop 7).isEmpty then scheduleParallelMovesSpec src dst xs ys simd
+  else MoveQueue.schedule src dst xs ys simd
+
+theorem scheduleParallelMoves_eq :
+    @scheduleParallelMovesSpec = @scheduleParallelMoves := by
+  funext src dst xs ys simd
+  simp only [scheduleParallelMoves,MoveQueue.schedule_eq,ite_self]
 
 theorem moves_refine : (Sinter.Refine.Arrow Eq Eq) scheduleParallelMovesSpec scheduleParallelMoves :=
-  Sinter.Refine.Arrow.of_eq MoveQueue.schedule_eq
+  Sinter.Refine.Arrow.of_eq scheduleParallelMoves_eq
 
 /-- Decidable predicate: `AluOp`s lowered by native `aluImm` emitters (zero wildcards). -/
 def aluOpSupportsImm : AluOp → Bool
@@ -1720,11 +1731,11 @@ variable {m : SinterModule}
 /-- Keep the emitter's row lazy until the structural guards and the
     independent liveness solver have succeeded. The row must belong to
     this exact input function, a fact discharged by ModuleReplay.valid. -/
-private def verifyRow (mods : Array SinterFunc) (f : SinterFunc) (d : ReplayData) : Bool :=
+def verifyRow (mods : Array SinterFunc) (f : SinterFunc) (d : ReplayData) : Bool :=
   WfFast.checkSlicesUsing (fun i => mods[i]?) f (f.opsSlab.size == 16 * f.numOps.toNat)
     d.slices fun _ => Liveness.checkSolution f d.solution d.slots d.calls (fun _ => d.points.calls)
 
-private theorem verifyRow_eq (mods : Array SinterFunc) (f : SinterFunc) :
+theorem verifyRow_eq (mods : Array SinterFunc) (f : SinterFunc) :
     verifyRow mods f (replayData f) = WfFast.replay mods f (replayData f).slices := by
   simp only [verifyRow,WfFast.replay,WfFast.checkSlicesAt,WfFast.checkSlicesUsing,replayData,
     ReplayData.points,ReplayData.solution]

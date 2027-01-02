@@ -275,8 +275,7 @@ private theorem scalarBytes (bound : ScalarLocs p fb) (xs ys : List VReg) :
     (Arm64.emitParallelMoves p p xs ys).view =
       ((scheduleParallelMoves p p xs ys false).encode (encoding p)).view := by
   have none : scheduleParallelMoves p p xs ys true = [] := by
-    unfold scheduleParallelMoves
-    rw [← MoveQueue.schedule_eq]
+    rw [← scheduleParallelMoves_eq]
     unfold scheduleParallelMovesSpec
     have skip (y : VReg) : (p.locOf y).isSimd = false := by
       have hy := scalarLoc bound y

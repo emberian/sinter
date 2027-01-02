@@ -184,6 +184,59 @@ def callerSimdSavesForCall (live : TreeScan.RegRows) (plan : AllocPlan) (tokOut 
     | some liveAcross => liveColors plan liveAcross .physSimd bank
   regs.map physSimdOf
 
+-- Interleave GPR and SIMD indices. Keep all UInt8 values distinct, even
+-- for unvalidated allocation plans, with no truncation at the word size.
+private def colorBit : RegLoc → Nat
+  | .physGpr i => 1 <<< (2 * i.toNat)
+  | .physSimd i => 1 <<< (2 * i.toNat + 1)
+  | _ => 0
+
+private def colors (p : AllocPlan) (rs : Array VReg) : Nat :=
+  rs.foldl (fun bits r => bits ||| colorBit (p.locOf r)) 0
+
+private theorem colors_at (p : AllocPlan) (rs : Array VReg) (i : Nat) (l : RegLoc)
+    (bit : ∀ k, (colorBit k).testBit i = (k == l)) :
+    (colors p rs).testBit i = rs.any (fun r => p.locOf r == l) := by
+  have aux (xs : List VReg) (n : Nat) :
+      (xs.foldl (fun m r => m ||| colorBit (p.locOf r)) n).testBit i =
+        (n.testBit i || xs.any (fun r => p.locOf r == l)) := by
+    induction xs generalizing n with
+    | nil => simp
+    | cons x xs ih => rw [List.foldl_cons,ih,Nat.testBit_or,bit,List.any_cons,Bool.or_assoc]
+  simp only [colors, ← Array.foldl_toList, aux]
+  simp
+
+/-- Collect both volatile register banks in a single live-row traversal. -/
+def callerSaveLists (live : TreeScan.RegRows) (p : AllocPlan) (tok : VReg) :=
+  match live[tok.toNat]? with
+  | none => (callerSaves p, ((List.range 12).map Nat.toUInt8 |>.filter fun i =>
+      p.locs.contains (.physSimd i)).map physSimdOf)
+  | some rs =>
+    let bits := colors p rs
+    let gprs := ([4,5,6,7,8,9] : List UInt8).filter fun (i : UInt8) => bits.testBit (2 * i.toNat)
+    let simd := ((List.range 12).map Nat.toUInt8).filter fun (i : UInt8) => bits.testBit (2 * i.toNat + 1)
+    (callerSavesList gprs, simd.map physSimdOf)
+
+theorem callerSaveLists_eq (live : TreeScan.RegRows) (p : AllocPlan) (tok : VReg) :
+    callerSaveLists live p tok = (callerSavesForCall live p tok, callerSimdSavesForCall live p tok) := by
+  unfold callerSaveLists callerSavesForCall callerSimdSavesForCall
+  cases live[tok.toNat]? with
+  | none => rfl
+  | some rs =>
+    have g (i : UInt8) : (colors p rs).testBit (2*i.toNat) =
+        rs.any (fun r => p.locOf r == .physGpr i) := by
+      apply colors_at
+      intro k
+      cases k <;> apply Bool.eq_iff_iff.mpr <;>
+        simp [colorBit,Nat.shiftLeft_eq,Nat.testBit_two_pow,UInt8.toNat_inj, Nat.mul_right_inj (by decide : 2 ≠ 0)] <;> omega
+    have v (i : UInt8) : (colors p rs).testBit (2*i.toNat+1) =
+        rs.any (fun r => p.locOf r == .physSimd i) := by
+      apply colors_at
+      intro k
+      cases k <;> apply Bool.eq_iff_iff.mpr <;>
+        simp [colorBit,Nat.shiftLeft_eq,Nat.testBit_two_pow,UInt8.toNat_inj, Nat.mul_right_inj (by decide : 2 ≠ 0)] <;> omega
+    simp only [liveColors, g, v]
+
 /-- Save and restore 128-bit XMM registers on the stack in 16-byte-aligned chunks (`0` bytes when empty). -/
 def emitSimdCallerSaves (regs : List PReg) : Encoding × Encoding :=
   if regs.isEmpty then (Encoding.nil, Encoding.nil) else
@@ -1015,8 +1068,7 @@ private def emitBodyWith? (heap : Bool) (live : TreeScan.RegRows) (fn : SinterFu
   | .call retTy dst tokOut calleeId aOff aCnt _ =>
     some <|
     let actuals := (fn.getArgs aOff aCnt).getD []
-    let saves := callerSavesForCall live plan tokOut
-    let simdRegs := callerSimdSavesForCall live plan tokOut
+    let (saves,simdRegs) := callerSaveLists live plan tokOut
     let (saveSimd, restoreSimd) := emitSimdCallerSaves simdRegs
     let (stackArgs, cleanup) := emitStackArgs plan (actuals.drop 5)
     let prep := saves.encode encPush ++ saveSimd ++ stackArgs ++ emitCallRegs plan actuals heap
@@ -1438,6 +1490,20 @@ def emitPacked (plan : AllocPlan) (p : Core.Packed.Pair) : Encoding :=
     encSseRRI (Encoding.one 0x66) (Encoding.two 0x0F 0x73) 3 xmm12 8 ++
     storeSimdFrom plan xmm12 p.hi.dst
 
+/-- A plain slot can retain its own writer through sizing and placement.
+    Only a delayed prologue or a split call needs surrounding writers. -/
+@[inline] private def slotFrame (info : BranchInfo) (delayedSetup : Encoding) (sl : SinterSlot) :
+    Option (Encoding × Encoding) :=
+  let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
+  let frame := if delayed then some (delayedSetup, Encoding.nil) else none
+  match sl with
+  | .call _ _ tok .. =>
+    let (pushes,pops) := callCuts info tok
+    if pushes.isEmpty && pops.isEmpty then frame else
+      let setup := if delayed then delayedSetup else Encoding.nil
+      some (setup ++ pushes.encode encPush, pops.encode encPop)
+  | _ => frame
+
 def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.RegRows) (fn : SinterFunc) (plan : AllocPlan)
     (offs : Array Nat) (info : BranchInfo) (delayedSetup : Encoding) : Nat → SinterSlot → Option Encoding :=
   let normal := if heap then fun pc sl =>
@@ -1453,13 +1519,8 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
     else emitBodySlotWith? live fn plan offs
   if !heap && fn.blocks.size == 1 then normal else
   fun pc sl => do
-    let delayed := info.delayed.any fun r => (slotDefs sl).head? == some r
-    let setup := if delayed then delayedSetup else Encoding.nil
-    let (setup,reload) := match sl with
-      | .call _ _ tok .. =>
-        let (pushes,pops) := callCuts info tok
-        (setup ++ pushes.encode encPush, pops.encode encPop)
-      | _ => (setup,Encoding.nil)
+    let frame := slotFrame info delayedSetup sl
+    let setup := (frame.map Prod.fst).getD Encoding.nil
     match windowOp info.xWindows sl with
     | .packed p => return setup ++ emitPacked plan p
     | .skip => return setup
@@ -1579,7 +1640,9 @@ def bodyWithFrame (heap : Bool) (image : Option SinterModule) (live : TreeScan.R
         some ((Encoding.four (rex true (dst ≥ 8) (idx ≥ 8) (base ≥ 8)) 0x8D (modrm (if disp then 1 else 0) dst 4) (sib 0 idx base)) ++ if disp then (Encoding.one 0) else Encoding.nil)
       | _, _, _ => normal (pc + setup.length) sl
     | _ => normal (pc + setup.length) sl
-    return setup ++ bytes ++ reload
+    return match frame with
+      | none => bytes
+      | some (before,after) => before ++ bytes ++ after
 
 -- With no target table, even direct calls emit a future rel32 patch.
 -- Its PC comes from the destination CodeBuf when the writer is run.

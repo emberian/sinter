@@ -53,9 +53,9 @@ private abbrev Publish := NativeLayout → Option NativeLayout
 /-- Replay one linked body at its claimed address. Placement below checks
 the cursor or a prior complete body in case of identical code folding. -/
 private def row (os : Array Nat) (m : SinterModule) (wf : checkModuleWf m = true)
-    (known : Allocations) (w : X64.X64ModWitness) (port : Nat) (text : List UInt8)
+    (known : Allocations) (cache : Option (ModuleReplay m)) (w : X64.X64ModWitness) (port : Nat) (text : List UInt8)
     (i : Nat) : Option Publish := do
-  let fn ← m.funcs[i]?
+  let ⟨fn,data⟩ ← ParallelProcess.rowAt m cache i
   let fw ← w.funcs[i]?
   guard (Core.preservesPin false fw.alloc)
   if i == port then
@@ -64,17 +64,17 @@ private def row (os : Array Nat) (m : SinterModule) (wf : checkModuleWf m = true
         fw.blkOffs.isEmpty && fw.shortFlags.isEmpty)
       let bytes := X64.processBridge.view ++ text
       return { l with cursor := l.cursor + bytes.length, text := l.text ++ ⟨bytes.toArray⟩ }
-  let d := replayData fn
-  guard (storage m wf known i fn fw.alloc d rfl).val
+  let d := data.val
+  guard (storage m wf known i fn fw.alloc d data.property).val
   let part ← stepX64Cached os (fun _ _ => d) true m w {cursor := fw.entryOff} i
   return fun l => Replay.place true l ⟨fw.entryOff,fn.arity,fw.blkOffs,part⟩
 
 private def publish (l : NativeLayout) (job : Option Publish) := job.bind (· l)
 
 private theorem publish_row (os : Array Nat) (m : SinterModule) (wf : checkModuleWf m = true)
-    (known : Allocations) (w : X64.X64ModWitness) (port : Nat) (text : List UInt8)
+    (known : Allocations) (cache : Option (ModuleReplay m)) (w : X64.X64ModWitness) (port : Nat) (text : List UInt8)
     (l : NativeLayout) (i : Nat) :
-    publish l (row os m wf known w port text i) = (do
+    publish l (row os m wf known cache w port text i) = (do
       let fn ← m.funcs[i]?
       let fw ← w.funcs[i]?
       guard (Core.preservesPin false fw.alloc)
@@ -86,10 +86,11 @@ private theorem publish_row (os : Array Nat) (m : SinterModule) (wf : checkModul
       guard (checkAllocNonAliasing fn fw.alloc 9 12)
       stepX64Cached os (fun _ => replayData) true m w l i) := by
   unfold publish row
-  simp only [(storage ..).property]
+  simp only [(storage ..).property,ParallelProcess.rowAt_eq]
   cases hf : m.funcs[i]? with
   | none => rfl
   | some fn =>
+    simp only [Option.map_some]
     cases hw : w.funcs[i]? with
     | none => rfl
     | some fw =>
@@ -112,20 +113,20 @@ private theorem publish_row (os : Array Nat) (m : SinterModule) (wf : checkModul
 
 def check (jobs : Nat) (p : Perceus.HeapProgram) (wf : checkModuleWf p.ir = true)
     (known : Allocations) (port : Nat) (text : List UInt8) (code : ByteArray)
-    (w : X64.X64ModWitness) : Bool :=
+    (w : X64.X64ModWitness) (cache : Option (ModuleReplay p.ir) := none) : Bool :=
   let m := p.ir
   let os := offsetsX64 true m w
   w.funcs.size == m.funcs.size && port < m.funcs.size && !text.isEmpty &&
   code.size < 2147483648 && w.observeTable.all (fun oe => oe.nativeOff.toNat ≤ code.size) &&
-  checkLayout ((stripedMap jobs (row os m wf known w port text) (List.range m.funcs.size)).foldlM
+  checkLayout ((stripedMap jobs (row os m wf known cache w port text) (List.range m.funcs.size)).foldlM
     publish {}) code w.observeTable
 
 /-- Arbitrary ordering or omission of the supplied evidence cannot change
 acceptance. This includes a mix of relocated stencils and new procedures. -/
 theorem check_eq (jobs : Nat) (p : Perceus.HeapProgram) (wf : checkModuleWf p.ir = true)
     (known : Allocations) (port : Nat) (text : List UInt8) (code : ByteArray)
-    (w : X64.X64ModWitness) :
-    check jobs p wf known port text code w = checkHeapProcessX64 p wf port text code w := by
+    (w : X64.X64ModWitness) (cache : Option (ModuleReplay p.ir) := none) :
+    check jobs p wf known port text code w cache = checkHeapProcessX64 p wf port text code w := by
   simp only [check,stripedMap_eq,List.foldlM_map,publish_row]
   rfl
 

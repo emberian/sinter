@@ -13,8 +13,7 @@ open Sinter.Ir Sinter.Backend Sinter.Cert Sinter.Cert.Compositional
 private theorem empty (p : AllocPlan) (fs : List VReg) :
     Arm64.emitParallelMoves p p [] fs = Encoding.nil := by
   have no (bank : Bool) : scheduleParallelMoves p p [] fs bank = [] := by
-    unfold scheduleParallelMoves
-    rw [← MoveQueue.schedule_eq]
+    rw [← scheduleParallelMoves_eq]
     simp [scheduleParallelMovesSpec,scheduleParallelMovesSpec.loop]
   unfold Arm64.emitParallelMoves
   rw [no,no]

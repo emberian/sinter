@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Cert.ReplayPlans
+import Sinter.Backend.EmitX64
 import Sinter.Runtime.ProcBuilder
 import Sinter.Runtime.Allocator
 
@@ -11,6 +12,9 @@ open Sinter.Ir Sinter.Backend Sinter.Runtime.AllocBuildM
 #print axioms Liveness.validateReplay_eq
 #print axioms ModuleReplay.wf_eq
 #print axioms replay_allocate_eq
+#print axioms Sinter.Cert.ParallelProcess.rowAt_eq
+#print axioms Sinter.Cert.ParallelProcess.inspect
+#print axioms Sinter.Backend.EmitX64.check_eq
 
 -- The join contains no calls. Its use of x must nevertheless reach
 -- both earlier blocks and make x live through the call on the left.
@@ -35,12 +39,28 @@ private def agree (m : SinterModule) (want : Bool) : IO Unit := do
   let c := prepareReplay m
   unless c.wf == want && c.wf == checkModuleWfFast m && c.wf == checkModuleWf m do
     throw (IO.userError "replay and reference differ")
+  for jobs in [1,2,8] do
+    let seen := Sinter.Cert.ParallelProcess.inspect jobs m
+    unless seen.ok == want && seen.replay.rows.size == m.funcs.size do
+      throw (IO.userError "process inspection changed module validity or lost rows")
+    for i in [:m.funcs.size + 1] do
+      let get := fun a => Sinter.Cert.ParallelProcess.rowAt m a i
+      match get (some seen.replay), get none with
+      | none, none => unless i == m.funcs.size do throw (IO.userError "missing job")
+      | some ⟨f,d⟩, some ⟨g,e⟩ =>
+        unless f.name == g.name && d.val.slices == e.val.slices && d.val.slots == e.val.slots do
+          throw (IO.userError "wrong prepared row")
+      | _, _ => throw (IO.userError "replay changed lookup success")
 
 def main : IO Unit := do
   let m : SinterModule := { funcs := #[caller], entryFunc := 0 }
   agree m true
   agree {m with entryFunc := 1} false
   agree {m with funcs := #[sampleValidFunc]} true
+  agree {m with funcs := #[]} false
+  let copies := (Array.range 29).map fun i => {caller with name := s!"caller_{i}"}
+  agree {m with funcs := copies} true
+  agree {m with funcs := copies.set! 14 sampleStaleTokFunc} false
   for f in [sampleStaleTokFunc,sampleUnobservedLoopFunc,sampleStaleShapeGuardFunc] do
     agree {m with funcs := #[f]} false
   let c := prepareReplay m

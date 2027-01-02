@@ -787,9 +787,9 @@ refer to slots in the current callee list. Rebinding them cannot retain
 addresses from the executable that built the bank. -/
 private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
     (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl))
-    (i : Nat) : Option UnitResult := do
-  let f ← m.funcs[i]?
-  let data := replayData f
+    (replay : Option (ModuleReplay m)) (i : Nat) : Option UnitResult := do
+  let ⟨f,candidate⟩ ← Sinter.Cert.ParallelProcess.rowAt m replay i
+  let data := candidate.val
   let replacement := port.bind fun (k,text) => if k == i then some text else none
   -- Try the precise source specialization first. Two different closed
   -- arguments can erase to exactly the same specialization of the same
@@ -831,7 +831,7 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
   -- Keep liveness, allocation and encoding on the same worker. The
   -- large decoded graph never has to cross the task boundary.
   let issued := if heap && !arm && port.isSome && replacement.isNone then
-      some (EmitX64.allocate f data rfl)
+      some (EmitX64.allocate f data candidate.property)
     else none
   let t ← stencil arm heap m f (← data.native) replacement (issued.map (·.plan))
   let records := pending.filterMap fun (id,k) => do
@@ -841,20 +841,23 @@ private def compileRow (m : SinterModule) (arm heap : Bool) (rt : Nat)
   return {piece := ⟨t,none⟩, issued, records}
 
 private def compileRows (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
-    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :=
+    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl))
+    (replay : Option (ModuleReplay m) := none) :=
   let rows := List.range' start (m.funcs.size - start)
   let jobs := min workers (max 1 (rows.length / 8))
-  (Sinter.Core.ParallelScc.stripedMap jobs (compileRow m arm heap rt port library) rows).toArray.mapM id
+  (Sinter.Core.ParallelScc.stripedMap jobs (compileRow m arm heap rt port library replay) rows).toArray.mapM id
 
 private theorem compileRows_eq (workers : Nat) (m : SinterModule) (arm heap : Bool) (start rt : Nat)
-    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl)) :
-    compileRows workers m arm heap start rt port library =
-      compileRows 1 m arm heap start rt port library := by
+    (port : Option (Nat × List UInt8)) (library : Option (StdlibBank × LibraryUnits × Array AnfFunDecl))
+    (replay : Option (ModuleReplay m)) :
+    compileRows workers m arm heap start rt port library replay =
+      compileRows 1 m arm heap start rt port library replay := by
   simp only [compileRows,Sinter.Core.ParallelScc.stripedMap_eq]
 
 private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : SinterModule)
-    (start rt : Nat) (port : Option (Nat × List UInt8)) : IO (Option (Array UnitResult)) := do
-  let some rows := compileRows job.workers m arm heap start rt port (some (bank,job.units,job.summaries))
+    (start rt : Nat) (port : Option (Nat × List UInt8)) (replay : Option (ModuleReplay m) := none) :
+    IO (Option (Array UnitResult)) := do
+  let some rows := compileRows job.workers m arm heap start rt port (some (bank,job.units,job.summaries)) replay
     | return none
   -- A small program often has no candidates. Delay reading the entire
   -- compiler binary until a candidate could actually enter the linker.
@@ -867,7 +870,7 @@ private def prepareBank (job : Job) (bank : StdlibBank) (arm heap : Bool) (m : S
       catch _ => pure false
     unless valid do
       if job.profile then IO.eprintln "STDLIB compiler mismatch"
-      return compileRows job.workers m arm heap start rt port none
+      return compileRows job.workers m arm heap start rt port none replay
   if bank.writing then
     let mut entries := bank.rows
     for row in rows do
@@ -1236,7 +1239,8 @@ as runtime and user procedures. A toolchain hit skips allocation and
 encoding, then takes the very same linker and replay path. -/
 def processX64WithPlans (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
     (port : Nat) (text : List UInt8) (origin : Option (PLift (Sinter.Perceus.HeapOrigin m)))
-    (cache : Option Job) (profile : Bool) (wf : Option (PLift (checkModuleWf m = true)) := none) :
+    (cache : Option Job) (profile : Bool) (wf : Option (PLift (checkModuleWf m = true)) := none)
+    (replay : Option (ModuleReplay m) := none) :
     IO (Option ((ByteArray × X64.X64ModWitness) × EmitX64.Allocations)) := do
   let heap := origin.isSome
   let replacement := some (port,text)
@@ -1244,12 +1248,12 @@ def processX64WithPlans (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
   let rows ← match cache with
     | some job => do
       if let some bank := (← job.store.get).bank then
-        if !job.fast then prepareBank job bank false heap m 0 policy.fixed replacement
+        if !job.fast then prepareBank job bank false heap m 0 policy.fixed replacement replay
         else return none
       else
         let some seed := X64.processPrefix m policy.fixed port text origin | return none
         return ← prepareX64 job m heap seed policy wf true
-    | none => pure (compileRows workers m false heap 0 policy.fixed replacement none)
+    | none => pure (compileRows workers m false heap 0 policy.fixed replacement none replay)
   let some rows := rows | return none
   let emitted ← IO.monoNanosNow
   let image := linkX64 m heap {} policy (rows.map (·.piece))
@@ -1263,9 +1267,9 @@ def processX64 (workers : Nat) (m : SinterModule) (policy : FoldPolicy)
     (cache : Option Job) : IO (Option (ByteArray × X64.X64ModWitness)) := do
   return (← processX64WithPlans workers m policy port text origin cache (cache.any (·.profile))).map Prod.fst
 
-def processArm64 (workers : Nat) (m : SinterModule) (port : Nat) (text : List UInt8) :
-    Option (ByteArray × Arm64.Arm64ModWitness) := do
-  let rows ← compileRows workers m true false 0 0 (some (port,text)) none
+def processArm64 (workers : Nat) (m : SinterModule) (port : Nat) (text : List UInt8)
+    (replay : Option (ModuleReplay m) := none) : Option (ByteArray × Arm64.Arm64ModWitness) := do
+  let rows ← compileRows workers m true false 0 0 (some (port,text)) none replay
   linkArm64 m false {} {} (rows.map (·.piece))
 
 end Sinter.Backend.DeclCache

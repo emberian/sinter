@@ -864,11 +864,12 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     IO.eprintln "sinterc: process entry arity changed during erasure"
     return 1
   let jobs := opts.rowJobs mod.funcs.size
-  let .isTrue checkedWf := (inferInstance : Decidable (ParallelProcess.wellFormed jobs mod = true)) | do
+  let inspected := ParallelProcess.inspect jobs mod
+  let .isTrue checkedWf := (inferInstance : Decidable (inspected.ok = true)) | do
     IO.eprintln "sinterc: ill-formed process SSA"
     if opts.profile then reportRejected mod
     return 1
-  have wf : checkModuleWf mod = true := (ParallelProcess.wellFormed_eq jobs mod).symm.trans checkedWf
+  have wf : checkModuleWf mod = true := inspected.exactCheck.symm.trans checkedWf
   let ready ← phaseTime opts "backend.prepare" middle
   let some imports := ForeignAbi.live opts.foreignTable artifact.managed | do
     IO.eprintln "sinterc: invalid foreign import index"
@@ -885,18 +886,18 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   -- For a process entry, replay both actual ports without packaging or
   -- running an executable. Keep the same heap pin as normal emission.
   if let some top := opts.doctorTop then
-    let some ds := ParallelProcess.decode jobs mod | return 1
+    let some ds := inspected.replay.native | return 1
     let some linux := NativePorts.X64Asm.linuxPortFor mod port (arity != 0) | return 1
     let some darwin := NativePorts.Darwin.processPort | return 1
     let jobs := opts.workers.getD 1
     let some (x,xw) := DeclCache.emitX64 jobs mod pin.isSome {} ⟨p.rtCount,[entry]⟩ ds (some (port,linux))
       | IO.eprintln "sinterc: x86-64 process emission failed"; return 1
     let ok := match pin with
-      | none => ParallelProcess.checkX64 jobs mod wf port linux x xw
-      | some h => ParallelProcess.checkHeap jobs ⟨mod,h.down⟩ wf port linux x xw
+      | none => ParallelProcess.checkX64 jobs mod wf port linux x xw (some inspected.replay)
+      | some h => EmitX64.check jobs ⟨mod,h.down⟩ wf #[] port linux x xw (some inspected.replay)
     let some (a,aw) := DeclCache.emitArm64 jobs mod false {} {} ds (some (port,darwin))
       | IO.eprintln "sinterc: ARM64 process emission failed"; return 1
-    unless ok && ParallelProcess.checkArm64 jobs mod wf port darwin a aw do
+    unless ok && ParallelProcess.checkArm64 jobs mod wf port darwin a aw (some inspected.replay) do
       IO.eprintln "sinterc: doctor failed process certificate replay"
       return 1
     IO.println (Doctor.report artifact mod p.rtCount xw aw top opts.json)
@@ -904,11 +905,11 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
   let some path := opts.output | return 2
   if opts.target == some .arm64 then
     let some bytes := NativePorts.Darwin.processPort | return 1
-    let some (code,layout) := DeclCache.processArm64 jobs mod port bytes | do
+    let some (code,layout) := DeclCache.processArm64 jobs mod port bytes (some inspected.replay) | do
       IO.eprintln "sinterc: ARM64 process emission failed"
       return 1
     let emitted ← phaseTime opts "backend.emitArm64" ready
-    unless opts.fast || ParallelProcess.checkArm64 jobs mod wf port bytes code layout do
+    unless opts.fast || ParallelProcess.checkArm64 jobs mod wf port bytes code layout (some inspected.replay) do
       IO.eprintln "sinterc: rejected ARM64 process machine code"
       return 1
     let checked ← phaseTime opts "backend.checkArm64" emitted
@@ -923,15 +924,15 @@ private def emitProcess (artifact : ExecutableArtifact) (opts : CliOpts) (lowere
     IO.eprintln "sinterc: unsupported foreign call layout"
     return 1
   let image ← DeclCache.processX64WithPlans jobs mod policy port text pin
-    (opts.withSummaries artifact).cache opts.profile (some ⟨wf⟩)
+    (opts.withSummaries artifact).cache opts.profile (some ⟨wf⟩) (some inspected.replay)
   let some ((code,layout),known) := image | do
     IO.eprintln "sinterc: failed to link process port"
     return 1
   let emitted ← phaseTime opts "backend.emitX64" ready
   let ok := match pin with
-    | none => opts.fast || ParallelProcess.checkX64 jobs mod wf port text code layout
+    | none => opts.fast || ParallelProcess.checkX64 jobs mod wf port text code layout (some inspected.replay)
     | some h => if opts.fast then layout.funcs.all (fun fw => Core.preservesPin false fw.alloc)
-      else EmitX64.check jobs ⟨mod,h.down⟩ wf known port text code layout
+      else EmitX64.check jobs ⟨mod,h.down⟩ wf known port text code layout (some inspected.replay)
   unless ok do
     IO.eprintln "sinterc: rejected process machine code"
     return 1

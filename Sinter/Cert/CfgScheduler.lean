@@ -5,7 +5,7 @@ import Sinter.Backend.RegAlloc
 # The parallel-copy algorithm
 
 The allocator proves that its indexed implementation returns exactly
-the list schedule used here (MoveQueue.schedule_eq). This proof needs
+the list schedule used here (scheduleParallelMoves_eq). This proof needs
 only RegAlloc, independently of either instruction set.
 
 Reason at the allocator's physical-location level. A state contains the
@@ -258,7 +258,7 @@ theorem scheduleParallelMoves_correct (xs ys : List VReg) (bank : Bool)
     (∀ u ∈ xs.zip ys, (q.locOf u.2).isSimd = bank → q.locOf u.2 ≠ .erased →
       t.file (q.locOf u.2) = s.file (p.locOf u.1)) ∧
     (∀ r, r ∉ ys.map q.locOf → t.file r = s.file r) := by
-  rw [scheduleParallelMoves, ← MoveQueue.schedule_eq]
+  rw [← scheduleParallelMoves_eq]
   let pairs := xs.zip ys
   let l := pairs.filterMap (prepare p q bank)
   have layout : pairs.map (targetLoc q) = ys.map q.locOf := by
@@ -347,7 +347,7 @@ private theorem operands (xs ys : List VReg) (l : Work) (n : Nat)
 theorem schedule_operands (xs ys : List VReg) (bank : Bool)
     (arity : xs.length = ys.length) (distinct : (ys.map q.locOf).Nodup) :
     ∀ m ∈ scheduleParallelMoves p q xs ys bank, FromEdge xs ys m := by
-  rw [scheduleParallelMoves, ← MoveQueue.schedule_eq]
+  rw [← scheduleParallelMoves_eq]
   let pairs := xs.zip ys
   let l := pairs.filterMap (prepare p q bank)
   have layout : pairs.map (targetLoc q) = ys.map q.locOf := by

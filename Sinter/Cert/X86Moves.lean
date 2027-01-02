@@ -464,8 +464,7 @@ private theorem scalarBytes (edge : Edge p xs ys) :
     view (X64.emitParallelMoves p p xs ys) =
       (scheduleParallelMoves p p xs ys false).flatMap (bytes p) := by
   have none : scheduleParallelMoves p p xs ys true = [] := by
-    unfold scheduleParallelMoves
-    rw [← MoveQueue.schedule_eq]
+    rw [← scheduleParallelMoves_eq]
     unfold scheduleParallelMovesSpec
     have empty : (xs.zip ys).filterMap (fun z =>
         let d := p.locOf z.2
