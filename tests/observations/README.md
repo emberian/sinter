@@ -12,6 +12,10 @@ repository root before building these tools. See the
 theorems, caller-specific proof obligations, session queries and
 backwards reasoning about suspended OpenNbe eliminations.
 
+[Source observations at machine exits](Postconditions.md) explains
+forward and backward transport, the common-source requirement for
+multiple answers and the native projection example.
+
 ## Compile an existing entry
 
 Build the application first. On Linux x86-64, with the application on
@@ -37,6 +41,12 @@ in place of `-o app` to inspect the same search without a native build.
 The report sets `compiledEntry` to null in that case.
 The same arguments work with `lake env lean --run tools/SinterOptimize.lean`.
 The native launcher avoids elaborating the tool itself on each invocation.
+
+Law packs are indexed by head. Eligible heads take turns, with explicit
+skips and preferences applied before the attempt limit. If the limit
+stops a known local candidate, `plan.nextTrial` gives its source and
+strategy. A missing hint does not imply exhaustive search. Other limits,
+early successes and proof refusals have different causes.
 
 The optimizer checks reachable project definitions for executable overrides.
 An equality about a Lean definition can leave its `implemented_by` or

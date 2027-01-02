@@ -385,6 +385,78 @@ def Refines (h : Handler E S) (rel : R → U → Prop) (p : OmniTree E R) (q : O
     (∀ x y u g b, rel x y → Grade.covers g b → P x u g → Q y u b) →
     OmniWP h p s P → OmniWP h q s Q
 
+/-- Push source outcomes across a representation relation. The result,
+    final state and cost bound must come from one common execution. -/
+def Post.forward (rel : R → U → Prop) (P : Post R S) : Post U S :=
+  fun y t d => ∃ x b, P x t b ∧ rel x y ∧ b.covers d
+
+/-- Pull a client's requirement back over every permitted representation. -/
+def Post.backward (rel : R → U → Prop) (Q : Post U S) : Post R S :=
+  fun x t b => ∀ y d, rel x y → b.covers d → Q y t d
+
+theorem Post.adjunction (rel : R → U → Prop) (P : Post R S) (Q : Post U S) :
+    (∀ y t d, Post.forward rel P y t d → Q y t d) ↔
+    (∀ x t b, P x t b → Post.backward rel Q x t b) := by
+  constructor
+  · exact fun f x t b p y d r cov => f y t d ⟨x,b,p,r,cov⟩
+  · rintro f y t d ⟨x,b,p,r,cov⟩
+    exact f x t b p y d r cov
+
+/-- Two passes may change representation twice. The intermediate value
+    can be hidden once both passes agree on it. -/
+def Post.compose (a : R → U → Prop) (b : U → X → Prop) (x : R) (z : X) :=
+  ∃ y, a x y ∧ b y z
+
+theorem Post.forward_compose (a : R → U → Prop) (b : U → X → Prop) (P : Post R S) :
+    Post.forward (Post.compose a b) P = Post.forward b (Post.forward a P) := by
+  funext z s d
+  apply propext
+  constructor
+  · rintro ⟨x,g,p,⟨y,xy,yz⟩,cov⟩
+    exact ⟨y,g,⟨x,g,p,xy,rfl,Nat.le_refl _⟩,yz,cov⟩
+  · rintro ⟨y,e,⟨x,g,p,xy,h₁,k₁⟩,yz,h₂,k₂⟩
+    exact ⟨x,g,p,⟨y,xy,yz⟩,h₁.trans h₂,Nat.le_trans k₂ k₁⟩
+
+theorem Post.backward_compose (a : R → U → Prop) (b : U → X → Prop) (Q : Post X S) :
+    Post.backward (Post.compose a b) Q = Post.backward a (Post.backward b Q) := by
+  funext x s g
+  apply propext
+  constructor
+  · rintro f y e xy ⟨h₁,k₁⟩ z d yz ⟨h₂,k₂⟩
+    exact f z d ⟨y,xy,yz⟩ ⟨h₁.trans h₂,Nat.le_trans k₂ k₁⟩
+  · rintro f z d ⟨y,xy,yz⟩ cov
+    exact f y g xy ⟨rfl,Nat.le_refl _⟩ z d yz cov
+
+/-- One target postcondition suffices to discharge every related client
+    observation. Source safety is essential for total weakest preconditions. -/
+theorem refines_iff_post {rel : R → U → Prop} {p : OmniTree E R} {q : OmniTree E U} :
+    Refines h rel p q ↔ ∀ s, OmniWP h p s (fun _ _ _ => True) →
+      OmniWP h q s (Post.forward rel (Exec h p s)) := by
+  constructor
+  · intro impl s safe
+    exact impl s _ _ (fun x y t b d r cov run => ⟨x,b,run,r,cov⟩) safe.strongest
+  · intro post s P Q imp wp
+    apply (post s (wp.mono (fun _ _ _ _ => trivial))).mono
+    refine (Post.adjunction rel (Exec h p s) Q).mpr ?_
+    intro x t b run y d r cov
+    exact imp x y t b d r cov (wp.sound run)
+
+theorem refines_iff_backward {rel : R → U → Prop} {p : OmniTree E R} {q : OmniTree E U} :
+    Refines h rel p q ↔ ∀ s Q, OmniWP h p s (Post.backward rel Q) → OmniWP h q s Q := by
+  constructor
+  · intro impl s Q wp
+    exact impl s _ Q (fun _ y _ _ d r cov k => k y d r cov) wp
+  · intro pull s P Q imp wp
+    exact pull s Q (wp.mono fun x t b hx y d r cov => imp x y t b d r cov hx)
+
+theorem Refines.compose {a : R → U → Prop} {b : U → X → Prop}
+    {p : OmniTree E R} {q : OmniTree E U} {u : OmniTree E X}
+    (l : Refines h a p q) (r : Refines h b q u) : Refines h (Post.compose a b) p u := by
+  refine refines_iff_backward.mpr ?_
+  intro s Q wp
+  rw [Post.backward_compose] at wp
+  exact refines_iff_backward.mp r s Q (refines_iff_backward.mp l s _ wp)
+
 theorem Refines.refl (h : Handler E S) (p : OmniTree E R) : Refines h Eq p p :=
   fun _ _ _ imp wp => wp.mono fun _ _ _ => imp _ _ _ _ _ rfl ⟨rfl, Nat.le_refl _⟩
 

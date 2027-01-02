@@ -1,8 +1,11 @@
 /- SPDX-License-Identifier: AGPL-3.0-only -/
 import Sinter.Assurance.OleanCallback
+import Sinter.Assurance.ObservationExit
 
 set_option autoImplicit false
 open Sinter Sinter.Assurance Sinter.Frontend Sinter.Ir Sinter.Perceus Sinter.Cert
+
+#print axioms Project.Package.observeExit
 
 def main (args : List String) : IO Unit := do
   let [file,dir] := args | throw (IO.userError "expected input .olean and output directory")
@@ -10,6 +13,7 @@ def main (args : List String) : IO Unit := do
   for name in ["idNat","poly","erasedAfter"] do
     let some ex := Project.Open.expose src (.mkSimple name)
       | throw (IO.userError s!"projection rejected {name}")
+    have _native := ex.pkg.observeExit
     let some ⟨code,_⟩ := ex.linkedClient .tagged63
       | throw (IO.userError s!"open link failed {name}")
     for n in [0,1,42,4611686018427387903] do

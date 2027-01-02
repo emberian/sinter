@@ -110,15 +110,7 @@ theorem supplies_pair_iff {q : OmniTree E (A × B)} :
       ∀ s, OmniWP h p s (fun _ _ _ => True) →
         OmniWP h q s (fun y t d =>
           ∃ x b, Exec h p s x t b ∧ f x = y.1 ∧ g x = y.2 ∧ b.covers d) := by
-  constructor
-  · intro impl s safe
-    apply impl s _ _ _ safe.strongest
-    rintro x _ u b d rfl cost run
-    exact ⟨x,b,run,rfl,rfl,cost⟩
-  · intro joint s P Q imp wp
-    apply (joint s (wp.mono (fun _ _ _ _ => trivial))).mono
-    rintro y t d ⟨x,b,run,l,r,cost⟩
-    exact imp x y t b d (Prod.ext l r) cost (wp.sound run)
+  simp only [supplies_iff_post, Prod.ext_iff, and_assoc]
 
 /-- Safe optimization order. Resolve any choices in a common producer,
     then derive both answers from that single implementation. -/

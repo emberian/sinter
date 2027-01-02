@@ -93,6 +93,11 @@ def Supplies (h : Handler E S) (p : OmniTree E X) (f : X → A) (q : OmniTree E 
 
 variable {h : Handler E S}
 
+theorem supplies_iff_post :
+    Supplies h p f q ↔ ∀ s, OmniWP h p s (fun _ _ _ => True) →
+      OmniWP h q s (fun y t d => ∃ x b, Exec h p s x t b ∧ f x = y ∧ b.covers d) :=
+  refines_iff_post
+
 theorem Answers.supplies (a : Answers p f q) (h : Handler E S) : Supplies h p f q := by
   intro s P Q imp wp
   rw [← answers_iff.mp a, materialize, wp_bind]

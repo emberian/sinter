@@ -11,6 +11,7 @@ import Sinter.Assurance.ClosureExtension
 import Sinter.Assurance.ClosureLinkTest
 import Sinter.Assurance.ClosureRelocateTest
 import Sinter.Assurance.DischargedStages
+import Sinter.Assurance.ObservationExit
 import Sinter.Assurance.FlatProjection
 import Sinter.Assurance.FlatReserve
 import Sinter.Assurance.FlatRows
