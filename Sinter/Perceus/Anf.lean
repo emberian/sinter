@@ -2245,7 +2245,7 @@ def countVarOcc (x : AnfVar) (xs : List AnfVar) : Nat :=
 structure JoinEnv where
   targets : List (Nat × List AnfVar) := []
   captured : VarBits := {}
-  -- Native insertion permits a borrowed unary parameter only with a
+  -- Native insertion permits a borrowed first parameter only with a
   -- closed producer and an observing target. A shadowed label hides it.
   slotLoans : List Nat := []
 
@@ -2379,7 +2379,7 @@ def canBorrowSlot (ds : List AnfFunDecl) (arr x : AnfVar) (e : AnfExp) :=
 
 /-- A projected field can stay on loan while the enclosing record is
     pinned. Only inspect a straight pure read spine. A slot read may
-    feed a unary jump capturing the record. The jump acquires the
+    feed a jump capturing the record. The jump acquires the
     element unless its own continuation separately admits a loan. -/
 def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp → Bool
   | info, .letVal v r k _ =>
@@ -2401,7 +2401,9 @@ def projectionLoan (jps : JoinEnv) (parent x : AnfVar) : LiveInfo → AnfExp →
        | .arrayGet y _ _ =>
          y == x && !jps.captured.contains v &&
            match k with
-           | .jmp j [.var z] =>
+           | .jmp j (.var z :: extra) =>
+             (extra.isEmpty || jps.slotLoans.contains j) &&
+             !extra.any (atomTouchesVar x) && !extra.any (atomTouchesVar v) &&
              z == v && ((jps.targets.find? (fun p => p.1 == j)).any fun p => p.2.contains parent)
            | _ => false
        | _ => false)
@@ -2417,29 +2419,38 @@ def slotTag (jps : JoinEnv) (a x : AnfVar) (info : LiveInfo) : AnfExp → Bool
           !jps.captured.contains p && !expMentionsVar p b
   | _ => false
 
-/-- Every entry must supply either an immediate or an element of a
+/-- When carrying the read index as well as the slot, only the first
+    argument is borrowed. The index transfers by ordinary ownership.
+    Every entry must supply either an immediate or an element of a
     still captured array. Only cross straight read operations and
     ordinary branches. No nested labels, effects or rebinding. -/
-def slotSource (j : Nat) (pinned : List Nat) : List Nat → AnfExp → Bool
-  | _, .jmp k [.scalar _] => k == j
-  | arrays, .ifScalar _ l r => slotSource j pinned arrays l && slotSource j pinned arrays r
+private def slotSourceAux (carry : Bool) (j : Nat) (pinned : List Nat) : List Nat → AnfExp → Bool
+  | _, .jmp k [.scalar _] => !carry && k == j
+  | _, .jmp k [.scalar _,.scalar _] => carry && k == j
+  | arrays, .ifScalar _ l r => slotSourceAux carry j pinned arrays l && slotSourceAux carry j pinned arrays r
   | arrays, .letVal v r b _ =>
     !pinned.contains v && !arrays.contains v &&
     match r with
-    | .arrayGet a .. =>
-      arrays.contains a && (match b with | .jmp k [.var y] => k == j && y == v | _ => false)
-    | .projField x _ => slotSource j pinned (if pinned.contains x then v::arrays else arrays) b
+    | .arrayGet a ix _ =>
+      arrays.contains a && match b with
+        | .jmp k [.var y] => !carry && k == j && y == v
+        | .jmp k [.var y,i] => carry && k == j && y == v && i == ix && !atomTouchesVar v i
+        | _ => false
+    | .projField x _ => slotSourceAux carry j pinned (if pinned.contains x then v::arrays else arrays) b
     | .runtimeCall (.numeric op) xs =>
-      op != .fromWord && op.arity == xs.length && slotSource j pinned arrays b
-    | .arrayLen .. | .prim .. | .atom _ => slotSource j pinned arrays b
+      op != .fromWord && op.arity == xs.length && slotSourceAux carry j pinned arrays b
+    | .arrayLen .. | .prim .. | .atom _ => slotSourceAux carry j pinned arrays b
     | _ => false
   | _,_ => false
+
+def slotSource := slotSourceAux false
 
 /-- Borrow across a join only through a non-recursive observation of a
     field. A numeric call keeps its normal retain. A forwarding jump
     takes ownership of the projected value before releasing the owner. -/
 def slotJoin (j : Nat) (caps ps : List Nat) (use body : AnfExp) : Bool := Id.run do
-  let [x] := ps | return false
+  let x::extra := ps | return false
+  unless extra.length ≤ 1 && !extra.contains x do return false
   let (view,forward) := match use with
     | .jp k [w] cont view => (view,some (k,w,cont))
     | _ => (use,none)
@@ -2457,10 +2468,11 @@ def slotJoin (j : Nat) (caps ps : List Nat) (use body : AnfExp) : Bool := Id.run
       !expMentionsVar x cont && !expMentionsVar y cont && !expMentionsVar v cont &&
       expMentionsVar p cont
     | _,_ => false
-  return !owners.isEmpty && slotSource j owners owners body
+  return !owners.isEmpty && slotSourceAux (!extra.isEmpty) j owners owners body
 
 private def JoinEnv.permitsSlotLoan (jps : JoinEnv) : List Nat → Bool
   | [x] => !jps.captured.contains x
+  | [x,y] => !jps.captured.contains x && !jps.captured.contains y
   | _ => false
 
 private def borrowRead (jps : JoinEnv) (dst : Nat)
@@ -2584,7 +2596,7 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
       (out, if hold.isEmpty then freshId else freshId + 1)
     | .jmp jpId args =>
       let jpCap := ((jps.targets.find? (fun j => j.1 == jpId)).map Prod.snd).getD []
-      let moved := if eraseScalarRc && jps.slotLoans.contains jpId then [] else args.filterMap atomVarOpt
+      let moved := if eraseScalarRc && jps.slotLoans.contains jpId then args.tail.filterMap atomVarOpt else args.filterMap atomVarOpt
       let needed := (moved ++ jpCap).filter needsRc
       let toDrop := ownedVars.filter (fun v => !needed.contains v)
       let e0 := prependDrops toDrop (.jmp jpId args)
@@ -2697,7 +2709,7 @@ def elabLive (eraseScalarRc : Bool) : Nat → DeclLookup → JoinEnv → VarBits
       let jps' := jps.push jpId jpCap
       let lend := eraseScalarRc && jps.permitsSlotLoan params && slotJoin jpId jpCap params jpBody body
       let jps' := if lend then {jps' with slotLoans := jpId :: jps'.slotLoans} else jps'
-      let jpOwned := if lend then jpCap else params ++ jpCap
+      let jpOwned := if lend then params.tail ++ jpCap else params ++ jpCap
       let jpScalars := (knownScalars.remove params).add (joinScalarsWith decls knownScalars jpId params jpBody body)
       -- The jump site transfers the captures into jpOwned. Once inside
       -- the join, keep them reserved for this target only if it can be
@@ -3038,13 +3050,156 @@ theorem tooth_dispatchAfter :
     act (branches 4 y x) = none :=
   ⟨rfl,rfl,rfl,rfl,rfl⟩
 
+namespace SlotIndex
+/-- A structural address recorded relative to a single record. -/
+inductive Term where
+  | field (i : Nat)
+  | len (i : Nat)
+  | pred (a : Term)
+  | plus (a b : Term)
+  | mask (a b : Term)
+  deriving BEq, Inhabited
+
+abbrev Terms := List (Nat × Term)
+
+private def add (positive : Nat) (a b : Term) :=
+  match b with
+  | .pred (.field i) => if i == positive then Term.pred (.plus a (.field i)) else .plus a b
+  | _ => .plus a b
+
+theorem add_pred (a b : Nat) (h : b - 1 < b) : a + (b - 1) = a + b - 1 := by omega
+
+/-- Evaluate an address expression against the original record fields.
+    Arrays contribute their lengths through the corresponding field. -/
+def value (fields sizes : Nat → Nat) : Term → Nat
+  | .field i => fields i
+  | .len i => sizes i
+  | .pred a => value fields sizes a - 1
+  | .plus a b => value fields sizes a + value fields sizes b
+  | .mask a b => value fields sizes a &&& value fields sizes b
+
+theorem add_value (fields sizes : Nat → Nat) (positive : Nat)
+    (h : fields positive - 1 < fields positive) (a b : Term) :
+    value fields sizes (add positive a b) = value fields sizes a + value fields sizes b := by
+  unfold add
+  split
+  · rename_i i
+    split
+    · next same =>
+      have e : i = positive := eq_of_beq same
+      subst i
+      exact (add_pred _ _ h).symm
+    · rfl
+  · rfl
+
+
+private def term (p positive : Nat) (e : Terms) : AnfRhs → Option Term
+  | .projField q i => if p == q then some (.field i) else none
+  | .arrayLen a => do
+    let .field i ← e.lookup a | none
+    return .len i
+  | .runtimeCall (.numeric .sub) [.var a,.scalar 1] => (e.lookup a).map Term.pred
+  | .runtimeCall (.numeric .add) [.var a,.var b] => do
+    return add positive (← e.lookup a) (← e.lookup b)
+  | .runtimeCall (.numeric .band) [.var a,.var b] => do
+    return .mask (← e.lookup a) (← e.lookup b)
+  | _ => none
+
+structure Query where
+  array : Term
+  index : Term
+
+-- Bound expression growth locally. A refusal leaves both reads intact.
+private def producer (p positive j : Nat) : Nat → Terms → AnfExp → Option (Query × AnfExp)
+  | 0,_,_ => none
+  | _+1,env,.letVal x r@(.arrayGet a (.var i) none) (.jmp k [.var y]) rep => do
+    guard (x == y && k == j && x != i && x != p && !rep.wide)
+    let some (.field array) := env.lookup a | none
+    let q := Query.mk (.field array) (← env.lookup i)
+    return (q,.letVal x r (.jmp k [.var y,.var i]) rep)
+  | fuel+1,env,.letVal x r b rep => do
+    guard (p != x && (env.lookup x).isNone && !rep.wide)
+    let v ← term p positive env r
+    let (q,out) ← producer p positive j fuel ((x,v)::env) b
+    return (q,.letVal x r out rep)
+  | _,_,_ => none
+
+/-- Only drop operations that actually compute the repeated index.
+    An unrelated binding, effect, or escaping intermediate declines the edit. -/
+private def consume (p positive ticket : Nat) (tag : UInt16) (q : Query) :
+    Nat → Terms → AnfExp → Option (List Nat × AnfExp)
+  | 0,_,_ => none
+  | _+1,env,.letVal x (.arrayGet a (.var i) none)
+      (.cases u [.mk _ true [] _,.mk t false [y] hit] none) _ => do
+    guard (u == x && tag == t && a != x && i != x && i != y &&
+      env.lookup a == some q.array && env.lookup i == some q.index)
+    guard (!expMentionsVar x hit && !expMentionsVar y hit)
+    let .letVal dst (.arraySetCow b (.var k) v) rest rep := hit | none
+    guard (a == b && i == k)
+    return ([i],.letVal dst (.arraySetCow a (.var ticket) v) rest rep)
+  | fuel+1,env,.letVal x r b rep => do
+    guard (x != p && (env.lookup x).isNone && !rep.wide)
+    let v ← term p positive env r
+    let (need,out) ← consume p positive ticket tag q fuel ((x,v)::env) b
+    guard (need.contains x && !expMentionsVar x out)
+    let more ← match r with
+      | .arrayLen a => some [a]
+      | .runtimeCall (.numeric _) xs => some (xs.filterMap atomVarOpt)
+      | _ => none
+    return (more ++ need,out)
+  | _,_,_ => none
+
+private def seek (p positive ticket : Nat) (tag : UInt16) (q : Query) :
+    Nat → Terms → AnfExp → Option AnfExp
+  | 0,_,_ => none
+  | fuel+1,env,.cases s [.mk t false ps b] none => do
+    guard (s == p && env.isEmpty && !ps.contains p && decide ps.Nodup)
+    let fields := ps.zipIdx.map fun (v,i) => (v,Term.field i)
+    return .cases s [.mk t false ps (← seek p positive ticket tag q fuel fields b)] none
+  | fuel+1,env,.ifScalar a l r =>
+    (do return .ifScalar a (← seek p positive ticket tag q fuel env l) r) <|>
+    (do return .ifScalar a l (← seek p positive ticket tag q fuel env r))
+  | fuel+1,env,e@(.letVal x rhs b rep) => do
+    guard (p != x && (env.lookup x).isNone)
+    match rhs with
+    | .prim .. | .runtimeCall (.numeric .lt) _ | .runtimeCall (.numeric .eq) _ | .projField .. =>
+      return .letVal x rhs (← seek p positive ticket tag q fuel env b) rep
+    | _ => (consume p positive ticket tag q 12 env e).map Prod.snd
+  | _,_,_ => none
+
+/-- The successful arm of a guarded predecessor lookup can forward
+    the witnessed index to an update of the very same array. The
+    failing edge supplies a dummy argument and retains its continuation. -/
+def forward (layout : FieldLayout) (p field old fresh : Nat) : AnfExp → Option AnfExp
+  | .letVal prev sub@(.runtimeCall (.numeric .sub) [.var n,.scalar 1])
+      (.jp j [x] (.cases s [miss,.mk t false [y] hit] none)
+      (.letVal len size@(.projField q i)
+      (.letVal cond cmp@(.runtimeCall (.numeric .lt) [.var a,.var b])
+      (.ifScalar (.var c) yes (.jmp label [.scalar no])) rc) rl)) rp => do
+    guard (old == n && p == q && field == i && prev == a && len == b &&
+      cond == c && s == x && label == j && !rp.wide && !rl.wide &&
+      decide [p,old,prev,len,cond,x,y].Nodup && !jumpsTo j hit)
+    let .mk empty true [] fail := miss | none
+    guard (empty.toUInt64 == no && layout.wide.isEmpty && layout.rawReads.isEmpty &&
+      layout.rawCounts.isEmpty && !layout.hasFloat)
+    guard (!jumpsTo j fail)
+    let (obs,sent) ← producer p field j 12 [(prev,.pred (.field field))] yes
+    guard (fresh > max (maxVarExp hit) (maxVarExp fail) && fresh != x && fresh != y &&
+      fresh != p && !expMentionsVar fresh hit && !expMentionsVar fresh fail)
+    let got ← seek p field fresh t obs 16 [] hit
+    let enter := AnfExp.letVal len size (.letVal cond cmp
+      (.ifScalar (.var c) sent (.jmp label [.scalar no,.scalar 0])) rc) rl
+    return .letVal prev sub (.jp j [x,fresh] (.cases s [miss,.mk t false [y] got] none) enter) rp
+  | _ => none
+end SlotIndex
+
 mutual
 /-- Schedule before liveness. In particular the temporary set consumes
     the original array, so a prior borrow of this slot cannot survive the
     transfer uncounted. A captured outer array keeps its own reference. -/
-private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
+private def scheduleReads (ds : DeclLookup) (layout : FieldLayout) : AnfExp → StateM Nat AnfExp
   | .letVal v rhs k rep => do
-    let body ← scheduleReads ds k
+    let body ← scheduleReads ds layout k
     let normal := AnfExp.letVal v rhs body rep
     match rhs with
     | .directCall f args =>
@@ -3063,6 +3218,11 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
           return .letVal v rhs (.letVal x (.atom b) rest t) rep
       return normal
     | .projField p i =>
+      let ticket ← get
+      if rep == .scannedPtr 0 then
+        if let some plan := SlotIndex.forward layout p i v ticket body then
+          set (ticket + 1)
+          return .letVal v rhs plan rep
       if p != v then
         if let .letVal x (.arrayLen a) b t := body then
           if a == v && x != p && x != v && rep == .scannedPtr 0 && !t.wide then
@@ -3093,25 +3253,25 @@ private def scheduleReads (ds : DeclLookup) : AnfExp → StateM Nat AnfExp
           return .letVal x r (.letVal v rhs rest rep) t
       return normal
     | _ => return normal
-  | .ifScalar c t f => do return .ifScalar c (← scheduleReads ds t) (← scheduleReads ds f)
+  | .ifScalar c t f => do return .ifScalar c (← scheduleReads ds layout t) (← scheduleReads ds layout f)
   | .jp j ps u b => do
-    let u ← scheduleReads ds u
-    let b ← scheduleReads ds b
+    let u ← scheduleReads ds layout u
+    let b ← scheduleReads ds layout b
     -- A recursive back edge cannot enter its own join. Leaving an
     -- unentered cycle in SSA makes the join parameters dominate themselves.
     unless jumpsTo j b do return b
     return (unboxJoin j ps u b).getD (.jp j ps u b)
   | .cases s as d => do
-    let arms ← scheduleReadArms ds as
+    let arms ← scheduleReadArms ds layout as
     let deflt ← match d with
-      | some b => do pure (some (← scheduleReads ds b))
+      | some b => do pure (some (← scheduleReads ds layout b))
       | none => pure none
     return .cases s arms deflt
   | e => pure e
-private def scheduleReadArms (ds : DeclLookup) : List AnfAlt → StateM Nat (List AnfAlt)
+private def scheduleReadArms (ds : DeclLookup) (layout : FieldLayout) : List AnfAlt → StateM Nat (List AnfAlt)
   | [] => pure []
   | .mk tag sc vs b :: rest => do
-    return .mk tag sc vs (← scheduleReads ds b) :: (← scheduleReadArms ds rest)
+    return .mk tag sc vs (← scheduleReads ds layout b) :: (← scheduleReadArms ds layout rest)
 end
 
 mutual
@@ -3141,7 +3301,7 @@ def compileDeclWith (decls : DeclLookup) (d : AnfFunDecl) (fuel : Nat := 256)
   let layout := d.layout
   let facts := VarBits.ofList (layout.scalarParams ++ layout.wide)
   let free := VarBits.ofList ((d.params.map Prod.fst).filter facts.contains)
-  let (body,startFresh) := if eraseScalarRc then (scheduleReads decls d.body).run startFresh
+  let (body,startFresh) := if eraseScalarRc then (scheduleReads decls layout d.body).run startFresh
     else (d.body,startFresh)
   let budget := max fuel (elabDepth body)
   let (body', fresh') := elabLive eraseScalarRc budget decls {} free initOwned startFresh (.build body) body
@@ -4985,9 +5145,51 @@ private def takeSlot (a i : VReg) (fallback : Option UInt64) : LowerM (VReg × V
   enter done
   return (done.regs[0]!,done.regs[1]!)
 
+/-- Match the exact scan and raw counts and RC = 1. Refuse reserved
+    runtime tags, including handles, references and variable-size arrays. -/
+private def exactScanned (hdr : VReg) (n : UInt8) : LowerM VReg := do
+  let layout ← cmp .eq (← alu .and64 hdr (← emitConst 0xffff0000ffffffff))
+    (← emitConst (packSplitObjHdr 1 0 n 0))
+  let tag ← aluImm .and64 (← aluImm .lshr64 hdr 32) 65535
+  alu .and64 layout (← cmp .ult tag (← emitConst handleObjTag.toUInt64))
+
+/-- In a loop clearing array slots, a nested product of immediate leaves
+    can be retired directly. Check the complete chain before freeing
+    either shell. Other layouts, aliases and collection states take the
+    original release path. The shell primitive retains all domain and
+    lease checks, including profiling on the instrumented path. -/
+private def discardSlot (v : VReg) : LowerM Unit := do
+  let slow ← reserve
+  let done ← reserve
+  let child ← reserve
+  let leaves ← reserve
+  let release ← reserve
+  enterBox v done
+  let z ← emitConst 0
+  let h ← emitHeapLoad v 0
+  let epoch ← acquireHeap z 200
+  let inactive ← cmp .eq (← alu .or64 epoch (← acquireHeap z 128)) z
+  branch (← alu .and64 inactive (← exactScanned h 1)) child slow
+  enter child
+  let p ← emitHeapLoad v 8
+  enterBox p slow
+  branch (← exactScanned (← emitHeapLoad p 0) 2) leaves slow
+  enter leaves
+  let items ← alu .and64 (← emitHeapLoad p 8) (← emitHeapLoad p 16)
+  branch (← aluImm .and64 items 1) release slow
+  enter release
+  let row ← getLocalRow z
+  freeLocalShell p row
+  freeLocalShell v row
+  jump done
+  enter slow
+  emitDrop v
+  jump done
+  enter done
+
 /-- The slow path handles aliasing, invalid indices and consumption of a
     rejected value. A valid unique swap transfers the two references. -/
-private def updateArray (swap : Bool) (a i x : VReg) (bounded := false) : LowerM VReg := do
+private def updateArray (swap : Bool) (a i x : VReg) (bounded := false) (clear := false) : LowerM VReg := do
   let op := if swap then ArrayLayout.swap else ArrayLayout.set
   let fast ← reserve
   let slow ← reserve
@@ -5010,7 +5212,9 @@ private def updateArray (swap : Bool) (a i x : VReg) (bounded := false) : LowerM
     emitHeapStore pi other ArrayLayout.dataOff
   else
     emitHeapStore pi x ArrayLayout.dataOff
-    emitDrop old
+    if clear && (← get).tailLoop.isSome && (← get).baseFuncs > runtimeSatbLogIdx.toNat then
+      discardSlot old
+    else emitDrop old
   jump done [a]
   enter slow
   jump done [← arrayCall op [a,i,x]]
@@ -5613,7 +5817,7 @@ def lowerRhs (hasRuntime : Bool) (rhs : AnfRhs) (dst : AnfVar := 0)
   | .arrayGet arr idx fallback =>
     readArray (← resolveAtom (.var arr)) (← resolveIndex idx) fallback
   | .arraySetCow arr idx val =>
-    updateArray false (← resolveAtom (.var arr)) (← resolveIndex idx) (← resolveAtom val)
+    updateArray false (← resolveAtom (.var arr)) (← resolveIndex idx) (← resolveAtom val) false (val matches .scalar _)
   | .arrayPushCow arr val =>
     arrayCall ArrayLayout.push [← resolveAtom (.var arr), ← resolveAtom val]
   | .arraySwapCow arr i j =>
